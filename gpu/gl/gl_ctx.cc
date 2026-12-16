@@ -118,7 +118,7 @@ bool dl_compile_draw(GLenum mode, GLsizei count, const GLint* first, GLenum type
         if (!first && type == GL_UNSIGNED_BYTE) idx = indices[i];
         else if (!first && type == GL_UNSIGNED_SHORT) { uint16_t v; __builtin_memcpy(&v, indices + 2 * i, 2); idx = v; }
         else if (!first) { uint32_t v; __builtin_memcpy(&v, indices + 4 * i, 4); idx = static_cast<GLint>(v); }
-        array_element(idx);
+        array_element(idx + (first ? 0 : g.base_vertex));
     }
     glEnd();
     *sub = g.recording;
@@ -1338,6 +1338,7 @@ void glDestroyContext() {
     g.textures.release();
     g.buffers.release();
     g.queries.release();
+    g.syncs.release();
     for (size_t i = 0; i < g.attrib_stack.count; ++i)
         for (DynArray<float>& pm : g.attrib_stack[i].pixel_maps) pm.release();
     g.attrib_stack.release();
@@ -2275,6 +2276,7 @@ void glFlush() {
 void glFinish() {
     if (begin_reject()) return;
     flush_tris(), present_front(), flush_cs();
+    sync_finish();
 }
 
 GLenum glGetError() {
@@ -2710,7 +2712,7 @@ void glGetIntegerv(GLenum pname, GLint* params) {
         params[0] = static_cast<GLint>(tex_user_name(g.tex_units[g.active_tex_unit].bound[k]));
     } else if ((pname == GL_TEXTURE_BUFFER_DATA_STORE_BINDING || pname == GL_TEXTURE_BUFFER_FORMAT_ARB) && tex_buffer_ok()) {
         const GlTexture* t = find_tex(g, g.tex_units[g.active_tex_unit].bound[kTgtBuffer]);
-        params[0] = static_cast<GLint>(pname == GL_TEXTURE_BUFFER_FORMAT_ARB ? (t && t->ifmt ? t->ifmt : GL_LUMINANCE8) : t ? t->buffer : 0u);
+        params[0] = static_cast<GLint>(pname == GL_TEXTURE_BUFFER_FORMAT_ARB ? (t && t->ifmt ? t->ifmt : g.core ? GL_R8 : GL_LUMINANCE8) : t ? t->buffer : 0u);
     } else if (pname == GL_TEXTURE_BUFFER && tex_buffer_ok()) {
         params[0] = static_cast<GLint>(g.bound_tex_buf);
     } else if (pname == GL_MAX_TEXTURE_BUFFER_SIZE && tex_buffer_ok()) {
@@ -2827,7 +2829,7 @@ void glGetIntegerv(GLenum pname, GLint* params) {
 }
 
 // Number of values a state query returns (GL 2.1 section 6.2)
-static int state_count(GLenum pname) {
+int glint::state_count(GLenum pname) {
     GLfloat fs[16];
     if (const int k = get_float_state(pname, fs)) return k;
     switch (pname) {
@@ -4269,8 +4271,8 @@ void glTexEnvfv(GLenum target, GLenum pname, const GLfloat* params) {
 // each at most 2^(k - level) + 2 border wide. Proxy images only update the proxy state. True to specify the image.
 bool glint::tex_image_args(uint32_t k, bool proxy, GLint level, GLint internalformat, GLsizei width, GLsizei height,
                            GLsizei depth, GLint border, GLenum format, GLenum type) {
-    if (format == GL_STENCIL_INDEX) return set_err(GL_INVALID_ENUM), false;
     if (const GLenum e = px_error(format, type)) return set_err(e), false;
+    if (format == GL_STENCIL_INDEX) return set_err(GL_INVALID_OPERATION), false; // no stencil textures
     if (const GlTexture* t = proxy ? nullptr : find_tex(ctx(), ctx().tex_units[ctx().active_tex_unit].bound[k]); t && t->immutable)
         return set_err(GL_INVALID_OPERATION), false;
     const GLenum base = ifmt_removed(static_cast<GLenum>(internalformat)) ? GL_NONE : base_internal_format(internalformat);
@@ -4439,23 +4441,30 @@ void glint::tex_image_12(GLenum target, GLint level, GLint internalformat, GLsiz
     tex_changed(tex);
 }
 
+// The bound 1D or 2D texture when level is defined and holds the rectangle (GL 2.1 section 3.8.2)
+static GlTexture* sub_rect_tex(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height) {
+    if (level < 0 || level >= static_cast<GLint>(abi::kMaxTexLevels)) return set_err(GL_INVALID_VALUE), nullptr;
+    GlContext& g = ctx();
+    GlTexture* t = find_tex(g, g.tex_units[g.active_tex_unit].bound[tex_tgt(target)]);
+    const uint32_t l = static_cast<uint32_t>(level);
+    if (!t || !t->width || !(g.glsl && t->pipe_handle ? tex_levels(*t, 0) >> l & 1u : t->gem_handle) ||
+        (t->immutable && l >= t->storage_levels))
+        return set_err(GL_INVALID_OPERATION), nullptr;
+    const int64_t lw = t->width >> l ? t->width >> l : 1u, lh = t->height >> l ? t->height >> l : 1u;
+    if (xoffset < 0 || yoffset < 0 || width < 0 || height < 0 || int64_t{xoffset} + width > lw || int64_t{yoffset} + height > lh)
+        return set_err(GL_INVALID_VALUE), nullptr;
+    return t;
+}
+
 static void tex_sub_image_12(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height,
                       GLenum format, GLenum type, const void* pixels) {
     // Argument errors of GL 2.1 section 3.8.2: the level must be defined and hold the rectangle
-    if (const GLenum e = format == GL_STENCIL_INDEX ? GL_INVALID_ENUM : px_error(format, type)) return set_err(e);
-    if (level < 0 || level >= static_cast<GLint>(abi::kMaxTexLevels)) return set_err(GL_INVALID_VALUE);
+    if (const GLenum e = px_error(format, type)) return set_err(e);
+    if (format == GL_STENCIL_INDEX) return set_err(GL_INVALID_OPERATION);
     GlContext& g = ctx();
-    GlTexture* texp = find_tex(g, g.tex_units[g.active_tex_unit].bound[tex_tgt(target)]);
-    const uint32_t l = static_cast<uint32_t>(level);
-    if (!texp || !texp->width || !(g.glsl && texp->pipe_handle ? tex_levels(*texp, 0) >> l & 1u : texp->gem_handle))
-        return set_err(GL_INVALID_OPERATION);
-    if (!sub_format_ok(*texp, format, type)) return;
+    GlTexture* texp = sub_rect_tex(target, level, xoffset, yoffset, width, height);
+    if (!texp || !sub_format_ok(*texp, format, type)) return;
     GlTexture& tex = *texp;
-    if (tex.immutable && l >= tex.storage_levels) return set_err(GL_INVALID_OPERATION);
-    const int64_t lw = tex.width >> l ? tex.width >> l : 1u, lh = tex.height >> l ? tex.height >> l : 1u;
-    if (xoffset < 0 || yoffset < 0 || width < 0 || height < 0 || int64_t{xoffset} + width > lw ||
-        int64_t{yoffset} + height > lh)
-        return set_err(GL_INVALID_VALUE);
     if (!g.ready || !pixels || width == 0 || height == 0 || tex.gem_handle == 0u) return;
     if (comp_find(tex, static_cast<uint32_t>(level), kCubeFaces))
         return comp_tex_sub_image(tex, kTgt2D, kCubeFaces, static_cast<uint32_t>(level), xoffset, yoffset, 0, width, height, 1,
@@ -4551,7 +4560,8 @@ static GlTexture* pipe2d_sub_args(uint32_t k, uint32_t face, GLint level, GLint 
 
 static void tex_sub_image_pipe2d(uint32_t k, uint32_t face, GLint level, GLint xoffset, GLint yoffset, GLsizei width,
                                  GLsizei height, GLenum format, GLenum type, const void* pixels) {
-    if (const GLenum e = format == GL_STENCIL_INDEX ? GL_INVALID_ENUM : px_error(format, type)) return set_err(e);
+    if (const GLenum e = px_error(format, type)) return set_err(e);
+    if (format == GL_STENCIL_INDEX) return set_err(GL_INVALID_OPERATION);
     GlTexture* tp = pipe2d_sub_args(k, face, level, xoffset, yoffset, width, height);
     if (!tp || !sub_format_ok(*tp, format, type) || !pixels || !width || !height) return;
     if (comp_find(*tp, static_cast<uint32_t>(level), face))
@@ -4673,7 +4683,8 @@ static GlTexture* slice_sub_args(uint32_t k, GLint level, GLint x, GLint y, GLin
     GlTexture* t = slice_bound(k);
     if (!t) return nullptr;
     TexPlace p;
-    if (level < 0 || !tex_place(*t, static_cast<uint32_t>(level), kCubeFaces, p)) return set_err(GL_INVALID_OPERATION), nullptr;
+    if (level < 0) return set_err(GL_INVALID_VALUE), nullptr;
+    if (!tex_place(*t, static_cast<uint32_t>(level), kCubeFaces, p)) return set_err(GL_INVALID_OPERATION), nullptr;
     if (x < 0 || y < 0 || z < 0 || w < 0 || h < 0 || d < 0 || int64_t{x} + w > p.w || int64_t{y} + h > p.h || int64_t{z} + d > p.d)
         return set_err(GL_INVALID_VALUE), nullptr;
     return t;
@@ -4681,8 +4692,8 @@ static GlTexture* slice_sub_args(uint32_t k, GLint level, GLint x, GLint y, GLin
 
 static void tex_sub_image_slices(uint32_t k, GLint level, GLint x, GLint y, GLint z, GLsizei w, GLsizei h, GLsizei d,
                                  GLenum format, GLenum type, const void* pixels) {
-    if (format == GL_STENCIL_INDEX) return set_err(GL_INVALID_ENUM);
     if (const GLenum e = px_error(format, type)) return set_err(e);
+    if (format == GL_STENCIL_INDEX) return set_err(GL_INVALID_OPERATION);
     GlTexture* t = slice_sub_args(k, level, x, y, z, w, h, d);
     if (!t || !sub_format_ok(*t, format, type) || !pixels || !w || !h || !d) return;
     if (comp_find(*t, static_cast<uint32_t>(level), kCubeFaces))
@@ -5281,6 +5292,14 @@ void glBufferData(GLenum target, ptrdiff_t size, const void* data, GLenum usage)
         __builtin_memcpy(bo.ptr, data, bo.size);
     }
     glsl_buffer_changed(bid);
+    // Small buffers get their GPU memory with the first draw; large ones may not fit and report that here
+    constexpr size_t kReserve = size_t{16} << 20;
+    if (bo.size >= kReserve && !glsl_buffer_reserve(bid)) {
+        usr::free(bo.ptr);
+        bo.ptr = nullptr, bo.size = bo.cap = 0u;
+        glsl_buffer_changed(bid);
+        set_err(GL_OUT_OF_MEMORY);
+    }
 }
 
 void glBufferSubData(GLenum target, ptrdiff_t offset, ptrdiff_t size, const void* data) {
@@ -5645,9 +5664,9 @@ void glDrawElements(GLenum mode, GLsizei count, GLenum type, const void* indices
     const uint8_t* ibase = resolve_vbo_elem(indices, g.bound_ibo, 0u, idx_bytes, static_cast<size_t>(count) * idx_bytes);
     if (!ibase) return;
     auto get_idx = [&](GLsizei i) -> GLint {
-        if (type == GL_UNSIGNED_BYTE) return static_cast<GLint>(ibase[i]);
-        if (type == GL_UNSIGNED_INT)  return static_cast<GLint>(reinterpret_cast<const uint32_t*>(ibase)[i]);
-        return static_cast<GLint>(reinterpret_cast<const uint16_t*>(ibase)[i]);
+        if (type == GL_UNSIGNED_BYTE) return static_cast<GLint>(ibase[i]) + g.base_vertex;
+        if (type == GL_UNSIGNED_INT)  return static_cast<GLint>(reinterpret_cast<const uint32_t*>(ibase)[i]) + g.base_vertex;
+        return static_cast<GLint>(reinterpret_cast<const uint16_t*>(ibase)[i]) + g.base_vertex;
     };
     if (mode == GL_POINTS) {
         for (GLsizei i = 0; i < count; ++i) submit_model_point(fetch_va_vert(get_idx(i)));
@@ -5855,6 +5874,22 @@ bool glint::query_cmd(abi::GpuCmdOp op, uint32_t id, uint32_t type, uint32_t fla
     return true;
 }
 
+QueryPoll glint::query_poll(uint32_t id, bool wait, uint64_t& v) {
+    constexpr uint32_t kResOff = 128u;
+    GlContext& g = ctx();
+    flush_cs();
+    abi::DrmReq r{};
+    r.op = static_cast<uint32_t>(abi::DrmOp::kPipeQuery);
+    r.handle = id, r.flags = wait ? abi::kPipeQueryWait : 0u;
+    r.cs_shm_id = static_cast<uint32_t>(g.shm_id), r.cs_shm_off = kResOff;
+    abi::DrmResp resp{};
+    if (!drm_call(r, &resp)) return QueryPoll::kLost;
+    const auto* p = reinterpret_cast<const uint8_t*>(g.shm_buf) + kResOff;
+    if (!abi::rd_le32(p + 4)) return QueryPoll::kPending;
+    v = abi::rd_le32(p + 8) | uint64_t{abi::rd_le32(p + 12)} << 32;
+    return QueryPoll::kReady;
+}
+
 void glint::query_pause(bool pause) {
     GlContext& g = ctx();
     const uint32_t id = g.active_query[kQuerySamples];
@@ -5953,20 +5988,10 @@ bool query_value(GLuint id, GLenum pname, uint64_t& v) {
     if (!q || !q->created || q->active) return set_err(GL_INVALID_OPERATION), false;
     if (pname != GL_QUERY_RESULT && pname != GL_QUERY_RESULT_AVAILABLE) return set_err(GL_INVALID_ENUM), false;
     if (q->pending) {
-        constexpr uint32_t kResOff = 128u;
-        flush_cs();
-        abi::DrmReq r{};
-        r.op = static_cast<uint32_t>(abi::DrmOp::kPipeQuery);
-        r.handle = id, r.flags = pname == GL_QUERY_RESULT ? abi::kPipeQueryWait : 0u;
-        r.cs_shm_id = static_cast<uint32_t>(g.shm_id), r.cs_shm_off = kResOff;
-        abi::DrmResp resp{};
-        const auto* p = reinterpret_cast<const uint8_t*>(g.shm_buf) + kResOff;
-        if (!drm_call(r, &resp)) {
-            q->pending = false; // the server lost the count
-        } else if (abi::rd_le32(p + 4)) {
-            q->result = abi::rd_le32(p + 8) | uint64_t{abi::rd_le32(p + 12)} << 32;
-            q->pending = false;
-        }
+        uint64_t r = 0u;
+        const QueryPoll p = query_poll(id, pname == GL_QUERY_RESULT, r);
+        if (p == QueryPoll::kReady) q->result = r;
+        q->pending = p == QueryPoll::kPending;
     }
     v = pname == GL_QUERY_RESULT ? q->result : (q->pending ? GL_FALSE : GL_TRUE);
     return true;
@@ -6259,11 +6284,9 @@ void glCopyTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffse
 
 void glint::copy_tex_sub_12(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint x, GLint y, GLsizei width,
                             GLsizei height) {
-    if (level < 0 || level > 15 || xoffset < 0 || yoffset < 0 || width <= 0 || height <= 0) return;
     GlContext& g = ctx();
-    const uint32_t btex = g.tex_units[g.active_tex_unit].bound[tex_tgt(target)];
-    GlTexture* tp = find_tex(g, btex);
-    if (!tp || tp->gem_handle == 0u || !fb_read_pixels_ok()) return;
+    GlTexture* tp = sub_rect_tex(target, level, xoffset, yoffset, width, height);
+    if (!tp || tp->gem_handle == 0u || !fb_read_pixels_ok() || !width || !height) return;
     if (comp_find(*tp, static_cast<uint32_t>(level), kCubeFaces))
         return comp_copy_sub_image(*tp, kTgt2D, kCubeFaces, static_cast<uint32_t>(level), xoffset, yoffset, 0, x, y, width,
                                    height);
@@ -6833,6 +6856,17 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glGetActiveUniformBlockiv),
         GL_PROC(glGetActiveUniformBlockName),
         GL_PROC(glUniformBlockBinding),
+        GL_PROC(glFenceSync),
+        GL_PROC(glIsSync),
+        GL_PROC(glDeleteSync),
+        GL_PROC(glClientWaitSync),
+        GL_PROC(glWaitSync),
+        GL_PROC(glGetSynciv),
+        GL_PROC(glGetInteger64v),
+        GL_PROC(glDrawElementsBaseVertex),
+        GL_PROC(glDrawRangeElementsBaseVertex),
+        GL_PROC(glDrawElementsInstancedBaseVertex),
+        GL_PROC(glMultiDrawElementsBaseVertex),
         GL_PROC(glTexBuffer),
         GL_PROC_ALIAS(glTexBufferARB, glTexBuffer),
         GL_PROC(glTexBufferRange),

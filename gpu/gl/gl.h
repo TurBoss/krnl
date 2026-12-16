@@ -51,6 +51,9 @@ typedef ptrdiff_t GLintptr;
 typedef ptrdiff_t GLsizeiptr;
 typedef int64_t   GLint64EXT;
 typedef uint64_t  GLuint64EXT;
+typedef int64_t   GLint64;
+typedef uint64_t  GLuint64;
+typedef struct __GLsync* GLsync;
 
 #define GL_FALSE 0u
 #define GL_TRUE  1u
@@ -687,6 +690,17 @@ GLuint    glGetUniformBlockIndex(GLuint program, const GLchar* name);
 void      glGetActiveUniformBlockiv(GLuint program, GLuint index, GLenum pname, GLint* params);
 void      glGetActiveUniformBlockName(GLuint program, GLuint index, GLsizei bufsize, GLsizei* length, GLchar* name);
 void      glUniformBlockBinding(GLuint program, GLuint index, GLuint binding);
+GLsync    glFenceSync(GLenum condition, GLbitfield flags);
+GLboolean glIsSync(GLsync sync);
+void      glDeleteSync(GLsync sync);
+GLenum    glClientWaitSync(GLsync sync, GLbitfield flags, GLuint64 timeout);
+void      glWaitSync(GLsync sync, GLbitfield flags, GLuint64 timeout);
+void      glGetSynciv(GLsync sync, GLenum pname, GLsizei size, GLsizei* length, GLint* values);
+void      glGetInteger64v(GLenum pname, GLint64* params);
+void      glDrawElementsBaseVertex(GLenum mode, GLsizei count, GLenum type, const GLvoid* indices, GLint base);
+void      glDrawRangeElementsBaseVertex(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const GLvoid* indices, GLint base);
+void      glDrawElementsInstancedBaseVertex(GLenum mode, GLsizei count, GLenum type, const GLvoid* indices, GLsizei instances, GLint base);
+void      glMultiDrawElementsBaseVertex(GLenum mode, const GLsizei* count, GLenum type, const GLvoid* const* indices, GLsizei draws, const GLint* base);
 void      glTexBuffer(GLenum target, GLenum internalformat, GLuint buffer);
 void      glTexBufferRange(GLenum target, GLenum internalformat, GLuint buffer, GLintptr offset, GLsizeiptr size);
 void      glPrimitiveRestartIndex(GLuint index);
@@ -1099,6 +1113,22 @@ void   glGetVertexAttribPointerv(GLuint index, GLenum pname, GLvoid** pointer);
 #define GL_TEXTURE_2D_MULTISAMPLE             0x9100
 #define GL_PROXY_TEXTURE_2D_MULTISAMPLE       0x9101
 #define GL_TEXTURE_2D_MULTISAMPLE_ARRAY       0x9102
+// GL 3.2: fence sync objects
+#define GL_MAX_SERVER_WAIT_TIMEOUT            0x9111
+#define GL_OBJECT_TYPE                        0x9112
+#define GL_SYNC_CONDITION                     0x9113
+#define GL_SYNC_STATUS                        0x9114
+#define GL_SYNC_FLAGS                         0x9115
+#define GL_SYNC_FENCE                         0x9116
+#define GL_SYNC_GPU_COMMANDS_COMPLETE         0x9117
+#define GL_UNSIGNALED                         0x9118
+#define GL_SIGNALED                           0x9119
+#define GL_ALREADY_SIGNALED                   0x911A
+#define GL_TIMEOUT_EXPIRED                    0x911B
+#define GL_CONDITION_SATISFIED                0x911C
+#define GL_WAIT_FAILED                        0x911D
+#define GL_SYNC_FLUSH_COMMANDS_BIT            0x00000001
+#define GL_TIMEOUT_IGNORED                    0xFFFFFFFFFFFFFFFFull
 // GL 3.1: buffer textures and primitive restart
 #define GL_TEXTURE_BUFFER                     0x8C2A
 #define GL_TEXTURE_BUFFER_ARB                 GL_TEXTURE_BUFFER

@@ -204,6 +204,7 @@ struct GlslState {
     uint32_t instances = 1; // of the draw being emitted
     uint32_t first_vertex = 0; // vertex the draw starts at, nonzero for programs reading gl_VertexID
     CapPass cap_pass = CapPass::kBoth;
+    uint32_t prims = 0; // primitives of a draw with restart indices, otherwise its vertex count tells
     uint32_t points = 0;    // faces it draws as points: 1 front, 2 back, 3 also for GL_POINTS
     bool quads = false;     // it draws quads, whose provoking vertex is always the last
     Vec<Mirror> mirrors; // per GL buffer id - 1
@@ -1280,6 +1281,7 @@ void link_program(ProgObj& p) {
         if (!o->s->compiled) return set_log(p.log, "error: attached shader is not compiled");
     }
     if (!nvs && !nfs) {
+        if (ctx().core) return set_log(p.log, "error: no shader objects are attached");
         // OpenGL 2.0 compatibility profile allows linking an empty program (fixed-function fallback).
         if (keep) release_link(p), p.exec = false, p.prg = sl::Program{};
         p.linked = true;
@@ -2503,7 +2505,7 @@ bool record_begin(abi::PipePrim prim, uint32_t n) {
     GlslState* st = S();
     GlXfb& x = g.xfb;
     if (st->cap_pass == CapPass::kDraw) return false;
-    const uint64_t np = uint64_t{prim_count(prim, n)} * st->instances;
+    const uint64_t np = uint64_t{st->prims ? st->prims : prim_count(prim, n)} * st->instances;
     x.generated += np;
     if (!x.active || !np) return false;
     const sl::Program& prg = st->cur->prg;
@@ -2598,6 +2600,45 @@ void draw_indexed_stream(abi::PipePrim prim, const void* idx, uint32_t count, ui
 }
 
 // Triangle indices of a non-native primitive over in[0..n) (sequence 0..n-1 when in is null) in st->idx.
+// Appends the independent primitives of n vertices to out, in the vertex order of transform feedback (GL 3.0 section 2.15)
+bool append_list(GLenum mode, const uint32_t* in, uint32_t n, Vec<uint32_t>& out, abi::PipePrim& prim) {
+    const bool first = ctx().provoking == GL_FIRST_VERTEX_CONVENTION;
+    bool ok = true;
+    auto put = [&](uint32_t i) { ok = ok && out.push(in[i]); };
+    switch (mode) {
+    case GL_POINTS:
+        prim = abi::PipePrim::kPoints;
+        for (uint32_t i = 0; i < n; ++i) put(i);
+        return ok;
+    case GL_LINES:
+    case GL_LINE_STRIP:
+    case GL_LINE_LOOP:
+        prim = abi::PipePrim::kLines;
+        for (uint32_t i = 0; i + 1 < n; i += mode == GL_LINES ? 2 : 1) put(i), put(i + 1);
+        if (mode == GL_LINE_LOOP && n > 1) put(n - 1), put(0);
+        return ok;
+    default: prim = abi::PipePrim::kTriangles; break;
+    }
+    if (mode == GL_TRIANGLES) {
+        for (uint32_t i = 0; i < n / 3 * 3; ++i) put(i);
+    } else if (mode == GL_TRIANGLE_STRIP) {
+        for (uint32_t i = 0; i + 2 < n; ++i) {
+            const bool odd = i & 1;
+            if (first) put(i), put(i + 1 + odd), put(i + 2 - odd);
+            else put(i + odd), put(i + 1 - odd), put(i + 2);
+        }
+    } else if (mode == GL_TRIANGLE_FAN) {
+        for (uint32_t i = 1; i + 1 < n; ++i) {
+            if (first) put(i), put(i + 1), put(0);
+            else put(0), put(i), put(i + 1);
+        }
+    } else {
+        Vec<uint32_t> t;
+        return to_triangles(mode, in, n, t) && out.append(t.data(), t.size());
+    }
+    return ok;
+}
+
 bool build_tris(GLenum mode, const uint32_t* in, uint32_t n) {
     GlslState* st = S();
     Vec<uint32_t> seq;
@@ -3938,30 +3979,38 @@ void glsl_draw_elements(GLenum mode, GLsizei count, GLenum type, const void* ind
 #endif
     if (g.bound_ibo && !cached) idx_range_store(g.bound_ibo, ibo_off, n, ib, lo, hi);
     if (lo > hi) return; // only restart indices
+    // Vertices lo + bv .. hi + bv are fetched; the command's base vertex maps index lo to the first of them
+    if (int64_t{lo} + g.base_vertex < 0 || int64_t{hi} + g.base_vertex > 0xffffffffll) return;
+    const uint32_t bv = static_cast<uint32_t>(g.base_vertex);
+    // Calls fn(first, count) for the indices between restart indices
+    auto segments = [&](auto&& fn) {
+        for (uint32_t i = 0, start = 0; i <= n; ++i)
+            if (i == n || (restart && at(i) == cut)) fn(start, i - start), start = i + 1;
+    };
+    GlslState* st = S();
     abi::PipePrim prim;
-    if (!native_prim(mode, prim)) {
+    const bool native = native_prim(mode, prim);
+    // Captured primitives are counted and placed one by one, so restart indices are resolved here
+    if (const bool lists = restart && g.xfb.active && st->cap_pass != CapPass::kDraw; lists || !native) {
         Vec<uint32_t> seq, all;
         if (!seq.resize(n)) return set_err(GL_OUT_OF_MEMORY);
         bool ok = true;
-        uint32_t k = 0;
-        for (uint32_t i = 0; i <= n; ++i) {
-            const uint32_t v = i < n ? at(i) : 0u;
-            if (i < n && !(restart && v == cut)) {
-                seq[k++] = v - lo;
-                continue;
-            }
-            if (!restart) break;
-            ok = ok && build_tris(mode, seq.data(), k) && all.append(S()->idx.data(), S()->idx.size());
-            k = 0;
-        }
-        if (restart) ok = ok && S()->idx.copy_from(all);
-        else ok = build_tris(mode, seq.data(), n);
+        segments([&](uint32_t first, uint32_t k) {
+            for (uint32_t i = 0; i < k; ++i) seq[i] = at(first + i) - lo;
+            if (lists) ok = ok && append_list(mode, seq.data(), k, all, prim);
+            else ok = ok && to_triangles(mode, seq.data(), k, st->idx) && all.append(st->idx.data(), st->idx.size());
+        });
         if (!ok) return set_err(GL_OUT_OF_MEMORY);
-        if (prepare(mode, lo, hi, idx_bytes())) draw_range(mode, n);
+        const uint32_t k = static_cast<uint32_t>(all.size());
+        if (k && prepare(mode, lo + bv, hi + bv, k * 4u + 16u)) draw_indexed_stream(prim, all.data(), k, 4, 0, 0, hi - lo);
         return;
     }
+    struct Prims { // of this draw only
+        ~Prims() { S()->prims = 0; }
+    } const prims_scope;
+    if (restart) segments([&](uint32_t, uint32_t k) { st->prims += prim_count(prim, k); });
     const bool stream_ib = !g.bound_ibo || ib == 1;
-    if (!prepare(mode, lo, hi, stream_ib ? n * (ib == 1 ? 2u : ib) + 16u : 0u)) return;
+    if (!prepare(mode, lo + bv, hi + bv, stream_ib ? n * (ib == 1 ? 2u : ib) + 16u : 0u)) return;
     const int32_t base = -static_cast<int32_t>(lo);
     if (stream_ib) return draw_indexed_stream(prim, src, n, ib, base, lo, hi, restart);
     const uint32_t h = mirror(g.bound_ibo);
@@ -4781,6 +4830,18 @@ void glsl_tex_delete(GlTexture& t) {
     for (size_t i = 0; i < v.size();)
         if (v[i].serial == t.serial) gem_close(v[i].handle), tex_image_remove(i);
         else ++i;
+}
+
+bool glsl_buffer_reserve(uint32_t id) {
+    GlslState* st = S();
+    const GlBuffer* b = find_buf(ctx(), id);
+    if (!st || !b || id > st->mirrors.size()) return true;
+    Mirror& m = st->mirrors[id - 1u];
+    const uint32_t bytes = static_cast<uint32_t>(b->size);
+    if (m.handle && m.bytes >= bytes) return true;
+    gem_close(m.handle);
+    m.handle = gem_buffer(bytes), m.bytes = m.handle ? bytes : 0u, m.dirty = true;
+    return m.handle != 0u;
 }
 
 void glsl_buffer_changed(uint32_t id) {

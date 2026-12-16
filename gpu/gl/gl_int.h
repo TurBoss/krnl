@@ -115,6 +115,15 @@ struct GlBuffer {
     size_t   map_off = 0, map_len = 0;
 };
 
+// Fence sync object (ARB_sync): server query kSyncQuery + index
+struct GlSync {
+    bool allocated, signaled;
+};
+constexpr uint32_t kSyncQuery = 0x80000000u; // above the query names
+constexpr uint32_t kFinishQuery = kSyncQuery - 1u;
+bool glsl_buffer_reserve(uint32_t id); // GPU memory for the buffer's current size, gl_glsl.cc
+void sync_finish(); // waits until the GPU completed every command, gl_sync.cc
+
 struct GlQuery {
     bool     allocated; // name in use (GenQueries or BeginQuery)
     bool     created;   // object exists: BeginQuery was called (IsQuery)
@@ -720,6 +729,8 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     uint32_t  bound_copy_read, bound_copy_write; // ARB_copy_buffer
     uint32_t  bound_tex_buf;
     uint32_t  restart_index; // GL_PRIMITIVE_RESTART
+    GLint     base_vertex;   // added to the indices of the draw in progress (ARB_draw_elements_base_vertex)
+    DynArray<GlSync> syncs;  // fences, the GLsync of entry i is i + 1
     bool      core;          // core profile: fixed function and the other removed features do not exist
     bool      fwd_compat;    // created with the forward-compatible flag
     DynArray<GlFbo>       fbos;
@@ -1001,12 +1012,17 @@ inline uint32_t query_bits(GLenum target) {
     const uint32_t t = query_target(target);
     return t == kQuerySamples ? query_counter_bits() : t == kQueryTime ? query_timer_bits() : 32u;
 }
+// Result of an ended server query; kPending only without wait
+enum class QueryPoll : uint8_t { kPending, kReady, kLost };
+QueryPoll query_poll(uint32_t id, bool wait, uint64_t& v);
+void sleep_ms(uint32_t ms); // gl_drm.cc
 // Queues a pipe query command for query name id (kPipeQueryBegin: the abi::PipeQueryType, flags)
 bool query_cmd(abi::GpuCmdOp op, uint32_t id, uint32_t type = kQuerySamples, uint32_t flags = 0u);
 // Internal passes (stencil image bit planes) are excluded from the active query
 void query_pause(bool pause);
 
 void set_err(GLenum e);
+int state_count(GLenum pname); // values of a glGet state, gl_ctx.cc
 // Errors of the calls in this scope only; an earlier error stays the one that glGetError returns
 struct ErrScope {
     const GLenum prev;
