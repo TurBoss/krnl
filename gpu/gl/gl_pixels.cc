@@ -663,7 +663,7 @@ void pixels_draw(GLsizei w, GLsizei h, GLenum format, GLenum type, const void* p
         if (const GLenum e = px_error(format, type)) return set_err(e);
     if (begin_reject()) return;
     if ((depth && !active_has_depth(g)) || ((stencil || both) && !active_has_stencil(g))) return set_err(GL_INVALID_OPERATION);
-    if (!fb_draw_ok()) return;
+    if (!fb_raster_ok()) return;
     if (!g.raster_valid || fb_raster(GL_DRAW_PIXEL_TOKEN) || !w || !h || !pixels || !g.glsl) return;
     const uint32_t uw = static_cast<uint32_t>(w), uh = static_cast<uint32_t>(h);
     gpu::Vec<uint32_t> img;
@@ -754,7 +754,7 @@ void glint::bitmap_exec(uint32_t w, uint32_t h, const float* om, const uint8_t* 
     GlContext& g = ctx();
     if (g.in_begin) return set_err(GL_INVALID_OPERATION);
     if (!fb_draw_ok() || !g.raster_valid) return;
-    if (!fb_raster(GL_BITMAP_TOKEN) && w && h && bits && g.glsl) {
+    if (!fb_raster(GL_BITMAP_TOKEN) && fb_raster_ok() && w && h && bits && g.glsl) {
         gpu::Vec<uint32_t> img;
         if (!img.resize(size_t{w} * h)) return set_err(GL_OUT_OF_MEMORY);
         for (size_t i = 0; i < size_t{w} * h; ++i) img[i] = bits[i] ? 0xff000000u : 0u;
@@ -1043,7 +1043,7 @@ void glAccum(GLenum op, GLfloat value) {
                              to8(p[2] * value);
         }
     }
-    if (!fb_draw_ok() || !g.glsl) return;
+    if (!fb_raster_ok() || !g.glsl) return;
     const float x0 = static_cast<float>(r[0]), y0 = static_cast<float>(r[1]);
     if (!glsl_draw_image(PixDraw::kRaw, img.data(), static_cast<uint32_t>(w), static_cast<uint32_t>(h), x0, y0,
                          x0 + static_cast<float>(w), y0 + static_cast<float>(h)))

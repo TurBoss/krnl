@@ -195,6 +195,11 @@ GLboolean glIsEnabledIndexedEXT(GLenum target, GLuint index) {
 void glGetBooleanIndexedvEXT(GLenum target, GLuint index, GLboolean* data) {
     if (begin_reject()) return;
     GLint v[4];
+    const ErrScope err;
+    if (xfb_indexed(target, index, v[0])) {
+        if (data && err.ok()) *data = v[0] ? GL_TRUE : GL_FALSE;
+        return;
+    }
     const int n = indexed_state(target, index, v);
     for (int i = 0; data && i < n; ++i) data[i] = v[i] ? GL_TRUE : GL_FALSE;
 }
@@ -202,6 +207,11 @@ void glGetBooleanIndexedvEXT(GLenum target, GLuint index, GLboolean* data) {
 void glGetIntegerIndexedvEXT(GLenum target, GLuint index, GLint* data) {
     if (begin_reject()) return;
     GLint v[4];
+    const ErrScope err;
+    if (xfb_indexed(target, index, v[0])) {
+        if (data && err.ok()) *data = v[0];
+        return;
+    }
     const int n = indexed_state(target, index, v);
     for (int i = 0; data && i < n; ++i) data[i] = v[i];
 }

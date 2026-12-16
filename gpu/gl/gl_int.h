@@ -114,7 +114,23 @@ struct GlQuery {
     bool     active;
     bool     on_server; // gpu-srv holds the query object (counted queries)
     bool     pending;   // ended, result not yet received
+    GLenum   target;    // of the first glBeginQuery
     uint64_t result;
+};
+
+// Transform feedback (gl_xfb.cc)
+struct GlXfbBinding {
+    uint32_t buf;
+    size_t   off, size; // size 0: up to the end of the buffer
+};
+struct GlXfb {
+    bool     active;
+    GLenum   mode;
+    uint32_t bound; // GL_TRANSFORM_FEEDBACK_BUFFER
+    GlXfbBinding bind[abi::kPipeMaxStreamBuffers];
+    uint64_t verts; // recorded since glBeginTransformFeedback
+    uint64_t generated, written; // primitives so far
+    uint32_t query[2];           // active queries of these counts
 };
 
 // Texture targets a unit binds separately (GL 2.1 section 3.8.12); kTgtCount for other enums
@@ -625,6 +641,7 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     float     clip_planes[kMaxClipPlanes][4]; // eye space
     DynArray<GlQuery>     queries;
     uint32_t  active_query;
+    GlXfb     xfb;
     uint32_t  cond_query;   // query of the conditional rendering in progress
     bool      cond_discard; // its result discards rendering commands
     uint32_t  sc_x, sc_y, sc_w, sc_h;
@@ -813,6 +830,15 @@ inline GlBuffer* ensure_buf(GlContext& g, uint32_t id) {
     b.allocated = true;
     return &b;
 }
+bool xfb_ok();
+bool xfb_mode_ok(GLenum mode);   // GL_INVALID_OPERATION for primitives that the active recording does not take
+void xfb_buffer_deleted(uint32_t id);
+bool xfb_indexed(GLenum target, GLuint index, GLint& v);
+uint64_t xfb_count(GLenum target); // primitives counted so far for a primitive query target
+uint32_t* query_slot(GLenum target); // active query of a target, nullptr for unknown ones
+uint32_t glsl_capture_buffers(); // buffers the program in use records to, 0 without captured varyings
+void glsl_buffer_sync(uint32_t id); // makes the CPU copy of a buffer current after the GPU wrote to it
+
 // Binding point of a buffer target, nullptr for an unknown target
 inline uint32_t* buf_binding(GlContext& g, GLenum target) {
     switch (target) {
@@ -822,6 +848,7 @@ inline uint32_t* buf_binding(GlContext& g, GLenum target) {
     case GL_PIXEL_UNPACK_BUFFER:  return &g.bound_unpack_buf;
     case GL_COPY_READ_BUFFER:     return &g.bound_copy_read;
     case GL_COPY_WRITE_BUFFER:    return &g.bound_copy_write;
+    case GL_TRANSFORM_FEEDBACK_BUFFER: return xfb_ok() ? &g.xfb.bound : nullptr;
     default:                      return nullptr;
     }
 }
@@ -1166,7 +1193,7 @@ constexpr GLenum kMiscCaps[] = {
     GL_DITHER, GL_AUTO_NORMAL, GL_COLOR_LOGIC_OP, GL_INDEX_LOGIC_OP, GL_LINE_SMOOTH, GL_LINE_STIPPLE,
     GL_POINT_SMOOTH, GL_POINT_SPRITE, GL_POLYGON_SMOOTH, GL_POLYGON_STIPPLE, GL_SAMPLE_ALPHA_TO_ONE,
     GL_SAMPLE_COVERAGE, GL_VERTEX_PROGRAM_TWO_SIDE, GL_VERTEX_PROGRAM_ARB, GL_FRAGMENT_PROGRAM_ARB, GL_DEPTH_CLAMP,
-    GL_FRAMEBUFFER_SRGB,
+    GL_FRAMEBUFFER_SRGB, GL_RASTERIZER_DISCARD,
 };
 constexpr GLenum kUnitCaps[] = {GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T, GL_TEXTURE_GEN_R, GL_TEXTURE_GEN_Q};
 static_assert(sizeof(kMiscCaps) / sizeof(kMiscCaps[0]) + 18 <= 64);
@@ -1292,6 +1319,7 @@ bool glsl_tex_complete(GlTexture& t, const GlSampling& s);
 // Framebuffer objects (gl_fbo.cc)
 void fb_update();
 bool fb_draw_ok();
+bool fb_raster_ok(); // fb_draw_ok() for commands that GL_RASTERIZER_DISCARD discards altogether
 bool fb_read_ok();
 void fb_apply_coords();
 void fb_color_write();

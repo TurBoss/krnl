@@ -248,7 +248,7 @@ bool clear_args(bool kind_ok, GLenum buffer, GLint drawbuffer) {
     if (!ctx().glsl || !kind_ok) return set_err(GL_INVALID_ENUM), false;
     if (drawbuffer < 0 || drawbuffer >= static_cast<GLint>(buffer == GL_COLOR ? max_draw_buffers(ctx()) : 1u))
         return set_err(GL_INVALID_VALUE), false;
-    if (!fb_draw_ok()) return false;
+    if (!fb_raster_ok()) return false;
     flush_tris();
     return true;
 }

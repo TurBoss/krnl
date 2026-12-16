@@ -573,6 +573,8 @@ void fb_update() {
     fb_color_write();
 }
 
+bool fb_raster_ok() { return fb_draw_ok() && !misc_cap_on<GL_RASTERIZER_DISCARD>(); }
+
 bool fb_draw_ok() {
     const GlContext& g = ctx();
     if (!g.bound_fbo || g.dfb.status == GL_FRAMEBUFFER_COMPLETE) return !g.cond_discard;

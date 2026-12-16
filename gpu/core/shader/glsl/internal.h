@@ -360,6 +360,7 @@ struct Use {
 };
 void collect_uses(const Shader& sh, Vec<Use>& uses, Vec<uint8_t>& fn_used);
 
+Sem out_sem(Bi bi, uint8_t& idx); // semantic of a special variable
 TexTarget samp_target(Samp s);
 TexRet samp_ret(Base b);
 // Spatial coordinates (3 for cube maps), layer and reference of a sampler type

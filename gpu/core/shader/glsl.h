@@ -172,6 +172,29 @@ struct FragOutput {
     bool is_array = false;
 };
 
+// Vertex shader outputs to record by transform feedback, in the order they are stored
+struct Capture {
+    const char* const* names = nullptr;
+    uint32_t count = 0;
+    bool separate = false;    // one buffer per varying instead of a single interleaved one
+    uint32_t max_comps = 0;   // components in total, per varying when separate
+};
+
+struct Captured {
+    uint32_t name = 0;
+    GlType type = GlType::kNone;
+    uint32_t size = 1; // array elements recorded
+};
+
+// Consecutive components of one output stored in a buffer
+struct CaptureDecl {
+    Sem sem = Sem::kGeneric;
+    uint8_t index = 0, first = 0, count = 0, buffer = 0;
+    uint16_t offset = 0; // bytes from the start of the vertex
+};
+
+constexpr uint32_t kMaxCaptureBuffers = 4;
+
 struct SamplerUnit {
     uint32_t uniform = 0; // index into Program::uniforms
     uint32_t element = 0; // array element
@@ -195,6 +218,10 @@ struct Program {
     Vec<SamplerUnit> samplers;   // indexed by sampler index
     Vec<Attribute> attribs;
     Vec<FragOutput> frag_outputs;
+    Vec<Captured> captured;
+    Vec<CaptureDecl> capture_decls; // ascending offsets per buffer
+    uint16_t capture_stride[kMaxCaptureBuffers] = {}; // bytes per vertex, 0 for unused buffers
+    bool capture_separate = false;
     Vec<uint32_t> defaults;      // initial constant buffer image, 4 lanes per vec4 slot
     uint32_t uniform_vec4s = 0;  // constant buffer size in vec4 slots
     uint32_t uniform_bytes = 0;  // = uniform_vec4s * 16
@@ -210,9 +237,9 @@ struct Program {
 };
 
 // Links one vertex and one fragment shader; returns out.ok. binds are glBindAttribLocation pairs,
-// frag glBindFragDataLocation pairs.
+// frag glBindFragDataLocation pairs, capture the varyings of glTransformFeedbackVaryings.
 bool link(const Shader& vs, const Shader& fs, const AttribBinding* binds, size_t nbinds, Program& out,
-          const AttribBinding* frag = nullptr, size_t nfrag = 0);
+          const AttribBinding* frag = nullptr, size_t nfrag = 0, const Capture& capture = {});
 
 // Resolves a glGetUniformLocation name ("a", "a[3]", "s[1].m", "arr[0]") to a uniform entry and
 // array element; returns false if not active.

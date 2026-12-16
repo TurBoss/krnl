@@ -870,6 +870,7 @@ const uint8_t* resolve_vbo_elem(const void* ptr, uint32_t vbo_id, size_t idx, si
     if (vbo_id != 0u) {
         const GlBuffer* bop = find_buf(ctx(), vbo_id);
         if (!bop || !bop->ptr) return nullptr;
+        glsl_buffer_sync(vbo_id);
         const GlBuffer& bo = *bop;
         const size_t off = static_cast<size_t>(reinterpret_cast<uintptr_t>(ptr));
         if (off > bo.size || idx > (bo.size - off) / (stride ? stride : 1u)) return nullptr;
@@ -1506,7 +1507,7 @@ void glClear(GLbitfield mask) {
         return set_err(GL_INVALID_VALUE);
     if (dl_record(DlOp{DlOpKind::kClear, mask, {}})) return;
     if (begin_reject()) return;
-    if (!g.ready || !fb_draw_ok()) return;
+    if (!g.ready || !fb_raster_ok()) return;
     flush_tris();
     if (mask & GL_ACCUM_BUFFER_BIT) accum_clear();
     uint32_t win_bos[kMaxDrawBuffers] = {};
@@ -1648,7 +1649,7 @@ static void set_gl_cap(GLenum cap, bool en) {
     } else {
         bool unit;
         const int b = misc_cap_bit(cap, unit);
-        if (b < 0 || (cap == GL_FRAMEBUFFER_SRGB && !srgb_ok())) return set_err(GL_INVALID_ENUM);
+        if (b < 0 || (cap == GL_FRAMEBUFFER_SRGB && !srgb_ok()) || (cap == GL_RASTERIZER_DISCARD && !xfb_ok())) return set_err(GL_INVALID_ENUM);
         uint8_t& u = g.tex_units[g.active_tex_unit].gen_en;
         flush_tris();
         if (unit) u = static_cast<uint8_t>(en ? u | 1u << b : u & ~(1u << b));
@@ -2524,6 +2525,8 @@ void glGetIntegerv(GLenum pname, GLint* params) {
         params[0] = static_cast<GLint>(g.bound_ibo);
     } else if (pname == GL_PIXEL_PACK_BUFFER_BINDING) {
         params[0] = static_cast<GLint>(g.bound_pack_buf);
+    } else if (pname == GL_TRANSFORM_FEEDBACK_BUFFER_BINDING && xfb_ok()) {
+        params[0] = static_cast<GLint>(g.xfb.bound);
     } else if (pname == GL_PIXEL_UNPACK_BUFFER_BINDING) {
         params[0] = static_cast<GLint>(g.bound_unpack_buf);
     } else if (pname == GL_COPY_READ_BUFFER || pname == GL_COPY_WRITE_BUFFER) {
@@ -3011,10 +3014,10 @@ void glGetTexLevelParameterfv(GLenum target, GLint level, GLenum pname, GLfloat*
 }
 void glGetQueryiv(GLenum target, GLenum pname, GLint* params) {
     if (begin_reject()) return;
-    const GlContext& g = ctx();
-    if (target != GL_SAMPLES_PASSED) return set_err(GL_INVALID_ENUM);
+    const uint32_t* cur = query_slot(target);
+    if (!cur) return set_err(GL_INVALID_ENUM);
     if (pname != GL_QUERY_COUNTER_BITS && pname != GL_CURRENT_QUERY) return set_err(GL_INVALID_ENUM);
-    if (params) *params = static_cast<GLint>(pname == GL_CURRENT_QUERY ? g.active_query : query_counter_bits());
+    if (params) *params = static_cast<GLint>(pname == GL_CURRENT_QUERY ? *cur : target == GL_SAMPLES_PASSED ? query_counter_bits() : 32u);
 }
 
 // Raster position (GL 2.1 section 2.13): the point through the vertex stage drawing would use; the
@@ -4511,6 +4514,7 @@ void glBegin(GLenum mode) {
     if (g.in_begin) return set_err(GL_INVALID_OPERATION);
     // An enabled program that failed to load rejects rendering (ARB_vertex_program section 2.14.1.9)
     if (arb_invalid()) return set_err(GL_INVALID_OPERATION);
+    if (!xfb_mode_ok(mode)) return;
     fb_draw_ok();
     g.in_begin = true;
     g.begin_mode = mode;
@@ -4863,6 +4867,7 @@ void glDeleteBuffers(GLsizei n, const GLuint* buffers) {
             if (g.bound_unpack_buf == id) g.bound_unpack_buf = 0u;
             if (g.bound_copy_read == id) g.bound_copy_read = 0u;
             if (g.bound_copy_write == id) g.bound_copy_write = 0u;
+            xfb_buffer_deleted(id);
             if (g.va_pos_vbo == id)  { g.va_pos_vbo = 0u;  g.va_pos_ptr = nullptr; }
             if (g.va_col_vbo == id)  { g.va_col_vbo = 0u;  g.va_col_ptr = nullptr; }
             if (g.va_norm_vbo == id) { g.va_norm_vbo = 0u; g.va_norm_ptr = nullptr; }
@@ -4951,6 +4956,7 @@ void glBufferSubData(GLenum target, ptrdiff_t offset, ptrdiff_t size, const void
         return set_err(GL_INVALID_VALUE);
     if (bo.mapped) return set_err(GL_INVALID_OPERATION);
     if (!size || !data || !bo.ptr) return;
+    glsl_buffer_sync(bid);
     __builtin_memcpy(bo.ptr + static_cast<size_t>(offset), data, static_cast<size_t>(size));
     glsl_buffer_changed(bid);
 }
@@ -4968,6 +4974,7 @@ void glCopyBufferSubData(GLenum read_target, GLenum write_target, GLintptr read_
         n > dst->size - w || (src_id == dst_id && r < w + n && w < r + n))
         return set_err(GL_INVALID_VALUE);
     if (!n) return;
+    glsl_buffer_sync(src_id), glsl_buffer_sync(dst_id);
     __builtin_memcpy(dst->ptr + w, src->ptr + r, n);
     glsl_buffer_changed(dst_id);
 }
@@ -5183,7 +5190,7 @@ void glDrawArrays(GLenum mode, GLint first, GLsizei count) {
     if (mode > GL_POLYGON) return set_err(GL_INVALID_ENUM);
     if (count < 0) return set_err(GL_INVALID_VALUE);
     if (g.in_begin || arb_invalid()) return set_err(GL_INVALID_OPERATION);
-    if (!fb_draw_ok()) return;
+    if (!xfb_mode_ok(mode) || !fb_draw_ok()) return;
     if (fb_mode()) return fb_draw(mode, count, first, 0u, nullptr);
     if (glsl_active() || ff_pipe_active()) return glsl_draw_arrays(mode, first, count);
     if (!g.ready || !g.va_pos_en || (!g.va_pos_ptr && g.va_pos_vbo == 0u) || count <= 0) return;
@@ -5248,7 +5255,7 @@ void glDrawElements(GLenum mode, GLsizei count, GLenum type, const void* indices
         return set_err(GL_INVALID_ENUM);
     if (count < 0) return set_err(GL_INVALID_VALUE);
     if (g.in_begin || arb_invalid()) return set_err(GL_INVALID_OPERATION);
-    if (!fb_draw_ok()) return;
+    if (!xfb_mode_ok(mode) || !fb_draw_ok()) return;
     if (fb_mode()) {
         const size_t sz = type == GL_UNSIGNED_BYTE ? 1u : type == GL_UNSIGNED_SHORT ? 2u : 4u;
         const uint8_t* ib = resolve_vbo_elem(indices, g.bound_ibo, 0u, sz, static_cast<size_t>(count) * sz);
@@ -5412,13 +5419,16 @@ GLboolean glIsBuffer(GLuint buffer) {
 
 void glGetBufferSubData(GLenum target, ptrdiff_t offset, ptrdiff_t size, void* data) {
     if (begin_reject()) return;
-    const GlBuffer* bp = target_buf(target);
+    uint32_t bid = 0;
+    const GlBuffer* bp = target_buf(target, &bid);
     if (!bp) return;
     if (offset < 0 || size < 0 || static_cast<size_t>(offset) > bp->size ||
         static_cast<size_t>(size) > bp->size - static_cast<size_t>(offset))
         return set_err(GL_INVALID_VALUE);
     if (bp->mapped) return set_err(GL_INVALID_OPERATION);
-    if (data && size && bp->ptr) __builtin_memcpy(data, bp->ptr + static_cast<size_t>(offset), static_cast<size_t>(size));
+    if (!data || !size || !bp->ptr) return;
+    glsl_buffer_sync(bid);
+    __builtin_memcpy(data, bp->ptr + static_cast<size_t>(offset), static_cast<size_t>(size));
 }
 
 void glGetBufferParameteriv(GLenum target, GLenum pname, GLint* params) {
@@ -5469,6 +5479,11 @@ void glint::query_pause(bool pause) {
 static void end_query(GlContext& g, GlQuery& q) {
     flush_tris();
     q.active = false;
+    if (q.target != GL_SAMPLES_PASSED) {
+        q.result = xfb_count(q.target) - q.result;
+        *query_slot(q.target) = 0u;
+        return;
+    }
     q.pending = q.on_server && query_cmd(abi::GpuCmdOp::kPipeQueryEnd, g.active_query);
     g.active_query = 0u;
 }
@@ -5513,23 +5528,28 @@ GLboolean glIsQuery(GLuint id) {
 void glBeginQuery(GLenum target, GLuint id) {
     if (gl_compile([=] { glBeginQuery(target, id); })) return;
     GlContext& g = ctx();
-    if (target != GL_SAMPLES_PASSED) return set_err(GL_INVALID_ENUM);
-    if (id == 0u || g.active_query || id == g.cond_query) return set_err(GL_INVALID_OPERATION);
+    uint32_t* cur = query_slot(target);
+    if (!cur) return set_err(GL_INVALID_ENUM);
+    const GlQuery* old = find_query(g, id);
+    if (id == 0u || *cur || id == g.cond_query || (old && old->created && (old->active || old->target != target)))
+        return set_err(GL_INVALID_OPERATION);
     // Names never generated are accepted (compatibility profile)
     if (id > g.queries.count && !g.queries.resize(id)) return set_err(GL_OUT_OF_MEMORY);
     flush_tris(); // earlier geometry is not counted
     GlQuery& q = g.queries[id - 1u];
     q.allocated = q.created = q.active = true;
-    q.pending = false, q.result = 0u;
-    g.active_query = id;
-    if (query_counter_bits()) q.on_server = query_cmd(abi::GpuCmdOp::kPipeQueryBegin, id);
+    q.pending = false, q.result = 0u, q.target = target;
+    *cur = id;
+    if (target != GL_SAMPLES_PASSED) q.result = xfb_count(target); // counted on the CPU, the difference is the result
+    else if (query_counter_bits()) q.on_server = query_cmd(abi::GpuCmdOp::kPipeQueryBegin, id);
 }
 
 void glEndQuery(GLenum target) {
     if (gl_compile([=] { glEndQuery(target); })) return;
     GlContext& g = ctx();
-    if (target != GL_SAMPLES_PASSED) return set_err(GL_INVALID_ENUM);
-    GlQuery* q = find_query(g, g.active_query);
+    const uint32_t* cur = query_slot(target);
+    if (!cur) return set_err(GL_INVALID_ENUM);
+    GlQuery* q = find_query(g, *cur);
     if (!q) return set_err(GL_INVALID_OPERATION);
     end_query(g, *q);
 }
@@ -5575,7 +5595,7 @@ void glBeginConditionalRender(GLuint id, GLenum mode) {
     if (!q || !q->created) return set_err(GL_INVALID_VALUE);
     uint64_t known = GL_TRUE, samples = 0u;
     const bool wait = mode == GL_QUERY_WAIT || mode == GL_QUERY_BY_REGION_WAIT;
-    if (q->active) return set_err(GL_INVALID_OPERATION);
+    if (q->active || q->target != GL_SAMPLES_PASSED) return set_err(GL_INVALID_OPERATION);
     flush_tris();
     if (!wait && !query_value(id, GL_QUERY_RESULT_AVAILABLE, known)) return;
     if (known && !query_value(id, GL_QUERY_RESULT, samples)) return;
@@ -5936,7 +5956,7 @@ void glCopyPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum type) {
         set_err(GL_INVALID_OPERATION);
         return;
     }
-    if (!fb_draw_ok() || !fb_read_ok() || !g.raster_valid || fb_raster(GL_COPY_PIXEL_TOKEN) || !w || !h) return;
+    if (!fb_raster_ok() || !fb_read_ok() || !g.raster_valid || fb_raster(GL_COPY_PIXEL_TOKEN) || !w || !h) return;
     const bool f32 = read_zs_fmt(g) == abi::PipeFmt::kZ32FloatS8X24Uint;
     const GLenum dtype = both ? (f32 ? GL_FLOAT_32_UNSIGNED_INT_24_8_REV : GL_UNSIGNED_INT_24_8)
                        : type == GL_STENCIL ? GL_UNSIGNED_INT : GL_FLOAT;
@@ -6107,7 +6127,8 @@ void glint::read_pixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum 
 // The data store lives in client memory: a mapping is a pointer into it (GL 2.1 section 2.9.1, ARB_map_buffer_range)
 GLvoid* glMapBufferRange(GLenum target, GLintptr offset, GLsizeiptr length, GLbitfield access) {
     if (begin_reject()) return nullptr;
-    GlBuffer* bp = target_buf(target);
+    uint32_t bid = 0;
+    GlBuffer* bp = target_buf(target, &bid);
     if (!bp) return nullptr;
     GlBuffer& bo = *bp;
     if (offset < 0 || length <= 0 || static_cast<size_t>(offset) > bo.size ||
@@ -6120,6 +6141,7 @@ GLvoid* glMapBufferRange(GLenum target, GLintptr offset, GLsizeiptr length, GLbi
         return set_err(GL_INVALID_OPERATION), nullptr;
     if (!bo.ptr) return set_err(GL_OUT_OF_MEMORY), nullptr;
     flush_tris();
+    glsl_buffer_sync(bid);
     bo.mapped = true, bo.map_access = access;
     bo.map_off = static_cast<size_t>(offset), bo.map_len = static_cast<size_t>(length);
     return bo.ptr + bo.map_off;
@@ -6177,6 +6199,7 @@ bool glint::px_buffer_range(bool pack, uint64_t bytes, uint32_t elem, const void
     const uint64_t off = reinterpret_cast<uintptr_t>(p);
     if (!bp || bp->mapped || (off & (elem - 1u)) || off > bp->size || bytes > bp->size - off)
         return set_err(GL_INVALID_OPERATION), false;
+    glsl_buffer_sync(id);
     p = bp->ptr ? bp->ptr + off : nullptr;
     return true;
 }
@@ -6377,6 +6400,19 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glEndQuery),
         GL_PROC_ALIAS(glEndQueryARB, glEndQuery),
         GL_PROC(glBeginConditionalRender),
+        GL_PROC(glBindBufferBase),
+        GL_PROC_ALIAS(glBindBufferBaseEXT, glBindBufferBase),
+        GL_PROC(glBindBufferOffsetEXT),
+        GL_PROC(glBindBufferRange),
+        GL_PROC_ALIAS(glBindBufferRangeEXT, glBindBufferRange),
+        GL_PROC(glBeginTransformFeedback),
+        GL_PROC_ALIAS(glBeginTransformFeedbackEXT, glBeginTransformFeedback),
+        GL_PROC(glEndTransformFeedback),
+        GL_PROC_ALIAS(glEndTransformFeedbackEXT, glEndTransformFeedback),
+        GL_PROC(glTransformFeedbackVaryings),
+        GL_PROC_ALIAS(glTransformFeedbackVaryingsEXT, glTransformFeedbackVaryings),
+        GL_PROC(glGetTransformFeedbackVarying),
+        GL_PROC_ALIAS(glGetTransformFeedbackVaryingEXT, glGetTransformFeedbackVarying),
         GL_PROC_ALIAS(glBeginConditionalRenderNV, glBeginConditionalRender),
         GL_PROC(glEndConditionalRender),
         GL_PROC_ALIAS(glEndConditionalRenderNV, glEndConditionalRender),

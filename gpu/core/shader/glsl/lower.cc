@@ -1637,30 +1637,6 @@ void Lower::stmt(uint32_t id, bool tail) {
 
 // ---- I/O allocation for linked shaders ----
 
-Sem out_sem(Bi bi, uint8_t& idx) {
-    idx = 0;
-    switch (bi) {
-    case Bi::kPosition: return Sem::kPosition;
-    case Bi::kPointSize: return Sem::kPointSize;
-    case Bi::kFrontColor: return Sem::kColor;
-    case Bi::kFrontSecondaryColor: idx = 1; return Sem::kColor;
-    case Bi::kBackColor: return Sem::kBackColor;
-    case Bi::kBackSecondaryColor: idx = 1; return Sem::kBackColor;
-    case Bi::kTexCoord: return Sem::kTexCoord;
-    case Bi::kFogFragCoord: return Sem::kFog;
-    case Bi::kFragCoord: return Sem::kFragCoord;
-    case Bi::kFrontFacing: return Sem::kFrontFace;
-    case Bi::kInstanceId: return Sem::kInstanceId;
-    case Bi::kVertexId: return Sem::kVertexId;
-    case Bi::kPointCoord: return Sem::kPointCoord;
-    case Bi::kFragColor: case Bi::kFragData: return Sem::kColor;
-    case Bi::kFragDepth: return Sem::kDepth;
-    case Bi::kColor: return Sem::kColor;
-    case Bi::kSecondaryColor: idx = 1; return Sem::kColor;
-    default: return Sem::kGeneric;
-    }
-}
-
 void Lower::prologue() {
     const bool vs = sh.stage == Stage::kVertex;
     const uint32_t ns = static_cast<uint32_t>(sh.syms.size());
@@ -1810,6 +1786,8 @@ void Lower::epilogue() {
         }
         if (sh.syms[i].bi != Bi::kClipVertex || !(uses[i].flags & kSymWritten)) continue;
         const Val cv = var(i);
+        if (links && links[i].slot != kNone) // captured by transform feedback
+            emit(Op::kMov, odst(m.output(Sem::kGeneric, static_cast<uint8_t>(links[i].slot))), src(cv));
         Val planes = sym_by_name("gl_ClipPlane");
         const uint32_t np = planes.t.array > 8 ? 8 : static_cast<uint32_t>(planes.t.array);
         const uint32_t o0 = m.output(Sem::kClipDist, 0), o1 = np > 4 ? m.output(Sem::kClipDist, 1) : 0;
@@ -1937,6 +1915,30 @@ struct UseWalk {
 };
 
 } // namespace
+
+Sem out_sem(Bi bi, uint8_t& idx) {
+    idx = 0;
+    switch (bi) {
+    case Bi::kPosition: return Sem::kPosition;
+    case Bi::kPointSize: return Sem::kPointSize;
+    case Bi::kFrontColor: return Sem::kColor;
+    case Bi::kFrontSecondaryColor: idx = 1; return Sem::kColor;
+    case Bi::kBackColor: return Sem::kBackColor;
+    case Bi::kBackSecondaryColor: idx = 1; return Sem::kBackColor;
+    case Bi::kTexCoord: return Sem::kTexCoord;
+    case Bi::kFogFragCoord: return Sem::kFog;
+    case Bi::kFragCoord: return Sem::kFragCoord;
+    case Bi::kFrontFacing: return Sem::kFrontFace;
+    case Bi::kInstanceId: return Sem::kInstanceId;
+    case Bi::kVertexId: return Sem::kVertexId;
+    case Bi::kPointCoord: return Sem::kPointCoord;
+    case Bi::kFragColor: case Bi::kFragData: return Sem::kColor;
+    case Bi::kFragDepth: return Sem::kDepth;
+    case Bi::kColor: return Sem::kColor;
+    case Bi::kSecondaryColor: idx = 1; return Sem::kColor;
+    default: return Sem::kGeneric;
+    }
+}
 
 void collect_uses(const Shader& sh, Vec<Use>& uses, Vec<uint8_t>& fn_used) {
     uses.clear();

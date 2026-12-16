@@ -20,6 +20,14 @@ struct UniSym {
     uint32_t init_sym = kNone;
 };
 
+// Captured variable, or one element of it
+struct CapSym {
+    uint32_t sym, elem;
+    bool sub;
+};
+
+bool subscript(const char* name, size_t len, size_t& base, uint32_t& idx);
+
 struct Linker {
     const Shader& vs;
     const Shader& fs;
@@ -29,6 +37,7 @@ struct Linker {
     Vec<uint8_t> fused[2];
     Vec<SymLink> links[2];
     Vec<UniSym> unis;
+    Vec<CapSym> caps;
 
     Linker(const Shader& v, const Shader& f, Program& out) : vs(v), fs(f), p(out) {}
 
@@ -66,11 +75,13 @@ struct Linker {
     uint32_t pack_varyings(uint32_t first);
     void attributes(const AttribBinding* binds, size_t nb);
     void clip_distances(uint32_t& next);
+    void capture_symbols(const Capture& c);
+    void capture_decls(const Capture& c);
     void color_qualifiers();
     void frag_outputs(const AttribBinding* binds, size_t nb);
     void io_sizes(int s);
     bool lower(int s, Module& m);
-    bool run(const AttribBinding* binds, size_t nb, const AttribBinding* frag, size_t nf);
+    bool run(const AttribBinding* binds, size_t nb, const AttribBinding* frag, size_t nf, const Capture& cap);
 };
 
 // Uniforms and varyings declared in both stages must agree in type whether used or not (GLSL 1.10 sections 4.3.5, 4.3.6)
@@ -267,12 +278,22 @@ uint32_t Linker::pack_varyings(uint32_t first) {
         }
         first = (comp + 3) / 4;
     }
-    return first;
+    // Captured varyings the fragment shader does not read
+    uint32_t comp = first * 4;
+    for (uint32_t i = 0; i < vs.syms.size(); ++i) {
+        SymLink& v = links[0][i];
+        if (v.slot == kNone || v.packed || vs.syms[i].bi != Bi::kNone || vs.syms[i].qual != Qual::kVarying) continue;
+        v.slot = comp, v.packed = true;
+        comp += slots(vs, vs.syms[i].type) * vs.syms[i].type.rows;
+    }
+    return (comp + 3) / 4;
 }
 
 void Linker::varyings() {
     uint32_t next = 0;
     clip_distances(next);
+    for (const CapSym& c : caps)
+        if (vs.syms[c.sym].bi == Bi::kClipVertex) links[0][c.sym].slot = next++;
     const uint32_t user = next;
     for (uint32_t i = 0; i < fs.syms.size(); ++i) {
         const Symbol& f = fs.syms[i];
@@ -295,6 +316,14 @@ void Linker::varyings() {
         links[1][i].slot = links[0][v].slot = next;
         links[1][i].size = links[0][v].size = f.type.arr() ? static_cast<uint32_t>(f.type.array) : 0;
         next += n;
+    }
+    for (const CapSym& c : caps) {
+        SymLink& v = links[0][c.sym];
+        Type t = vs.syms[c.sym].type;
+        if (vs.syms[c.sym].bi != Bi::kNone || v.slot != kNone) continue;
+        if (t.arr() && v.size) t.array = static_cast<int32_t>(v.size);
+        v.slot = next;
+        next += slots(vs, t);
     }
     color_qualifiers();
     uint32_t tc = 0;
@@ -323,6 +352,80 @@ void Linker::clip_distances(uint32_t& next) {
     }
     links[0][v].slot = links[1][f].slot = next;
     next += (p.clip_distances + 3) / 4;
+}
+
+// Captured varyings are outputs of the vertex shader whether the fragment shader reads them or not
+void Linker::capture_symbols(const Capture& c) {
+    if (c.count && (vs.flags & kShFixedFunction)) return error("transform feedback varyings need a vertex shader");
+    for (uint32_t k = 0; k < c.count; ++k) {
+        const char* nm = c.names[k];
+        size_t len = 0, base;
+        while (nm[len]) ++len;
+        CapSym cs{kNone, 0, false};
+        cs.sub = subscript(nm, len, base, cs.elem);
+        if (cs.sub) len = base;
+        for (uint32_t i = 0; i < vs.syms.size() && cs.sym == kNone; ++i) {
+            const Symbol& s = vs.syms[i];
+            const bool out = s.bi == Bi::kNone ? s.qual == Qual::kVarying
+                                               : s.bi == Bi::kPosition || s.bi == Bi::kPointSize || s.bi == Bi::kClipVertex ||
+                                                 s.bi == Bi::kClipDistance || s.bi == Bi::kFrontColor || s.bi == Bi::kBackColor ||
+                                                 s.bi == Bi::kFrontSecondaryColor || s.bi == Bi::kBackSecondaryColor ||
+                                                 s.bi == Bi::kTexCoord || s.bi == Bi::kFogFragCoord;
+            if (out && (s.flags & (kSymGlobal | kSymBuiltin)) && str_eqn(nm, len, vs.names.str(s.name))) cs.sym = i;
+        }
+        if (cs.sym == kNone) {
+            error("transform feedback varying '", nm, "' is not an output of the vertex shader");
+            continue;
+        }
+        const Type& t = vs.syms[cs.sym].type;
+        const uint32_t limit = t.array > 0 ? static_cast<uint32_t>(t.array)
+                               : vs.syms[cs.sym].bi == Bi::kTexCoord ? vs.opt.max_texture_coords : 8u;
+        if (cs.sub && (!t.arr() || cs.elem >= limit)) {
+            error("transform feedback varying '", nm, "' is not an element of an output array");
+            continue;
+        }
+        for (const CapSym& o : caps)
+            if (o.sym == cs.sym && (!o.sub || !cs.sub || o.elem == cs.elem)) error("transform feedback varying '", nm, "' is captured twice");
+        Use& u = use[0][cs.sym];
+        u.flags |= kSymUsed | (vs.syms[cs.sym].bi == Bi::kClipDistance ? kSymWritten : 0);
+        if (cs.sub && static_cast<int32_t>(cs.elem) > u.max_index) u.max_index = static_cast<int32_t>(cs.elem);
+        caps.push(cs);
+    }
+}
+
+// Places every captured component in its buffer once the outputs are laid out
+void Linker::capture_decls(const Capture& c) {
+    p.capture_separate = c.separate;
+    uint32_t at[kMaxCaptureBuffers] = {};
+    if (c.separate && c.count > kMaxCaptureBuffers) return error("too many transform feedback varyings");
+    for (uint32_t k = 0; k < caps.size(); ++k) {
+        const CapSym& cs = caps[k];
+        const Symbol& s = vs.syms[cs.sym];
+        const SymLink& l = links[0][cs.sym];
+        const Type e = s.type.elem();
+        const uint32_t size = s.bi == Bi::kClipDistance ? p.clip_distances
+                              : !s.type.arr() ? 1u : l.size ? l.size : static_cast<uint32_t>(s.type.array);
+        const uint32_t n = cs.sub ? 1u : size, b = c.separate ? k : 0u, comps = n * e.cols * e.rows;
+        if (at[b] / 4u + comps > c.max_comps) return error("too many transform feedback components in '", c.names[k], "'");
+        p.captured.push({add_str(c.names[k]), gl_type(e), n});
+        uint8_t sidx = 0;
+        const Sem sem = s.bi == Bi::kNone || s.bi == Bi::kClipVertex ? Sem::kGeneric
+                        : s.bi == Bi::kClipDistance ? Sem::kClipDist : out_sem(s.bi, sidx);
+        const uint32_t base = sem == Sem::kGeneric ? l.slot : sidx;
+        for (uint32_t v = cs.elem * e.cols; v < (cs.elem + n) * e.cols; ++v)
+            for (uint32_t r = 0; r < e.rows; ++r, at[b] += 4u) {
+                // Packed varyings and clip distances are laid out by component
+                const uint32_t comp = l.packed || sem == Sem::kClipDist ? (l.packed ? base : 0u) + v * e.rows + r : (base + v) * 4u + r;
+                const uint8_t slot = static_cast<uint8_t>(comp / 4u), lane = static_cast<uint8_t>(comp & 3u);
+                CaptureDecl* last = p.capture_decls.empty() ? nullptr : &p.capture_decls[p.capture_decls.size() - 1u];
+                if (last && last->sem == sem && last->index == slot && last->buffer == b && last->first + last->count == lane) {
+                    ++last->count;
+                    continue;
+                }
+                p.capture_decls.push({sem, slot, lane, 1, static_cast<uint8_t>(b), static_cast<uint16_t>(at[b])});
+            }
+        p.capture_stride[b] = static_cast<uint16_t>(at[b]);
+    }
 }
 
 // Both faces' colors must match the interpolation qualifier of the fragment shader's color
@@ -449,7 +552,7 @@ bool Linker::lower(int s, Module& m) {
     return true;
 }
 
-bool Linker::run(const AttribBinding* binds, size_t nb, const AttribBinding* frag, size_t nf) {
+bool Linker::run(const AttribBinding* binds, size_t nb, const AttribBinding* frag, size_t nf, const Capture& cap) {
     if (!vs.ok || !fs.ok) {
         error("cannot link shaders that failed to compile");
         return false;
@@ -470,6 +573,8 @@ bool Linker::run(const AttribBinding* binds, size_t nb, const AttribBinding* fra
         collect_uses(st(s), use[s], fused[s]);
         links[s].resize(st(s).syms.size());
     }
+    capture_symbols(cap);
+    if (!ok) return false;
     // gl_ClipVertex needs all clip planes
     const uint32_t cv = find_sym(vs, "gl_ClipVertex");
     if (cv != kNone && (use[0][cv].flags & kSymWritten)) {
@@ -489,6 +594,7 @@ bool Linker::run(const AttribBinding* binds, size_t nb, const AttribBinding* fra
     layout_uniforms();
     io_sizes(0), io_sizes(1);
     varyings();
+    capture_decls(cap);
     attributes(binds, nb);
     frag_outputs(frag, nf);
     if (!ok) return false;
@@ -498,13 +604,14 @@ bool Linker::run(const AttribBinding* binds, size_t nb, const AttribBinding* fra
     }
     for (const Io& o : p.fs.outputs)
         if (o.sem == Sem::kColor) p.color_outputs |= 1u << o.index;
-    return ok && !p.strings.failed() && !p.uniforms.failed() && !p.attribs.failed() && !p.frag_outputs.failed();
+    return ok && !p.strings.failed() && !p.uniforms.failed() && !p.attribs.failed() && !p.frag_outputs.failed() &&
+           !p.captured.failed() && !p.capture_decls.failed();
 }
 
 } // namespace
 
 bool link(const Shader& vs, const Shader& fs, const AttribBinding* binds, size_t nbinds, Program& out,
-          const AttribBinding* frag, size_t nfrag) {
+          const AttribBinding* frag, size_t nfrag, const Capture& capture) {
     // Field-wise reset avoids a memset of a large temporary in freestanding builds
     Module* mods[2] = {&out.vs, &out.fs};
     for (Module* m : mods) {
@@ -514,11 +621,12 @@ bool link(const Shader& vs, const Shader& fs, const AttribBinding* binds, size_t
     }
     out.ok = false, out.uniform_vec4s = out.uniform_bytes = out.varying_vec4s = out.color_outputs = out.flags = 0;
     out.int_outputs = out.clip_distances = 0, out.color_qualified[0] = out.color_qualified[1] = false;
-    out.frag_outputs.reset();
+    out.frag_outputs.reset(), out.captured.reset(), out.capture_decls.reset(), out.capture_separate = false;
+    for (uint16_t& s : out.capture_stride) s = 0;
     out.strings.reset(), out.uniforms.reset(), out.samplers.reset(), out.attribs.reset(), out.defaults.reset();
     out.log.reset();
     Linker l(vs, fs, out);
-    out.ok = l.run(binds, nbinds, frag, nfrag);
+    out.ok = l.run(binds, nbinds, frag, nfrag, capture);
     if (out.strings.empty()) out.strings.push(0);
     log_str(out.log, "");
     return out.ok;

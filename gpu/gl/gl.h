@@ -394,6 +394,21 @@ typedef ptrdiff_t GLsizeiptr;
 #define GL_DECR_WRAP                  0x8508u
 #define GL_SAMPLES_PASSED             0x8914u
 #define GL_QUERY_WAIT                 0x8E13u
+#define GL_TRANSFORM_FEEDBACK_VARYING_MAX_LENGTH        0x8C76u
+#define GL_TRANSFORM_FEEDBACK_BUFFER_MODE               0x8C7Fu
+#define GL_MAX_TRANSFORM_FEEDBACK_SEPARATE_COMPONENTS   0x8C80u
+#define GL_TRANSFORM_FEEDBACK_VARYINGS                  0x8C83u
+#define GL_TRANSFORM_FEEDBACK_BUFFER_START              0x8C84u
+#define GL_TRANSFORM_FEEDBACK_BUFFER_SIZE               0x8C85u
+#define GL_PRIMITIVES_GENERATED                         0x8C87u
+#define GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN        0x8C88u
+#define GL_RASTERIZER_DISCARD                           0x8C89u
+#define GL_MAX_TRANSFORM_FEEDBACK_INTERLEAVED_COMPONENTS 0x8C8Au
+#define GL_MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS      0x8C8Bu
+#define GL_INTERLEAVED_ATTRIBS                          0x8C8Cu
+#define GL_SEPARATE_ATTRIBS                             0x8C8Du
+#define GL_TRANSFORM_FEEDBACK_BUFFER                    0x8C8Eu
+#define GL_TRANSFORM_FEEDBACK_BUFFER_BINDING            0x8C8Fu
 #define GL_QUERY_NO_WAIT              0x8E14u
 #define GL_QUERY_BY_REGION_WAIT       0x8E15u
 #define GL_QUERY_BY_REGION_NO_WAIT    0x8E16u
@@ -652,6 +667,14 @@ GLboolean glIsQuery(GLuint id);
 void      glBeginQuery(GLenum target, GLuint id);
 void      glEndQuery(GLenum target);
 void      glBeginConditionalRender(GLuint id, GLenum mode);
+void      glBindBufferBase(GLenum target, GLuint index, GLuint buffer);
+void      glBindBufferOffsetEXT(GLenum target, GLuint index, GLuint buffer, GLintptr offset);
+void      glBindBufferRange(GLenum target, GLuint index, GLuint buffer, GLintptr offset, GLsizeiptr size);
+void      glBeginTransformFeedback(GLenum mode);
+void      glEndTransformFeedback(void);
+void      glTransformFeedbackVaryings(GLuint program, GLsizei count, const GLchar* const* varyings, GLenum mode);
+void      glGetTransformFeedbackVarying(GLuint program, GLuint index, GLsizei bufsize, GLsizei* length, GLsizei* size,
+                                        GLenum* type, GLchar* name);
 void      glEndConditionalRender(void);
 void      glGetQueryObjectiv(GLuint id, GLenum pname, GLint* params);
 void      glGetQueryObjectuiv(GLuint id, GLenum pname, GLuint* params);
