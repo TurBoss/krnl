@@ -1,8 +1,8 @@
-// Intel genxml packer generator for the intel-xe driver
+// Intel genxml packer generator for the intel-xe and intel-gen6 drivers
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
-// usage: genxml <mesa-genxml-dir> <out-driver.h> <out-decode.h>
+// usage: genxml <mesa-genxml-dir> <out-driver.h> <out-decode.h> [gen120 | gen75]
 
 #include <algorithm>
 #include <cctype>
@@ -62,6 +62,10 @@ const char* const kWhitelist[] = {
     "SAMPLER_MODE*", "ROW_CHICKEN*", "HALF_SLICE*", "SLICE_COMMON*", "RCU*", "CHICKEN*", "TCCNTL*", "VFG*",
     "WM_CHICKEN*", "CL_*", "SF_*", "PS_*",
 };
+
+// Dropped by Gfx8
+const char* const kBeforeGfx8[] = {"MI_LOAD_REGISTER_MEM", "3DSTATE_DEPTH_STENCIL_STATE_POINTERS", "DEPTH_STENCIL_STATE"};
+std::vector<std::string_view> selection(std::begin(kWhitelist), std::end(kWhitelist));
 
 [[noreturn]] void fail(const std::string& msg) { throw std::runtime_error(msg); }
 
@@ -541,7 +545,7 @@ std::string cstr(std::string_view s) {
 // ---- item selection ----
 
 bool selected(const Item& it) {
-    for (std::string_view w : kWhitelist) {
+    for (std::string_view w : selection) {
         if (w.ends_with('*')) {
             if (it.kind == Kind::Register && it.name.starts_with(w.substr(0, w.size() - 1))) return true;
         } else if (it.kind != Kind::Register && it.kind != Kind::Enum && it.name == w) {
@@ -570,7 +574,7 @@ void addStructDeps(const Spec& spec, const Group& g, std::vector<const Item*>& o
 std::vector<const Item*> selectItems(const Spec& spec, std::vector<std::string>* notes = nullptr) {
     std::vector<const Item*> out;
     std::set<const Item*> done;
-    for (std::string_view w : kWhitelist) {
+    for (std::string_view w : selection) {
         if (w.ends_with('*')) {
             bool any = false;
             for (const auto& [n, it] : spec.byKind[int(Kind::Register)])
@@ -1028,35 +1032,47 @@ void write(const std::string& path, const std::string& s) {
     if (!out) fail("cannot write " + path);
 }
 
+struct Target {
+    const char *arg, *xml, *title, *ns, *decode_ns;
+};
+const Target kTargets[] = {
+    {"gen120", "gen120.xml", "Intel Gen12 (DG1)", "fb::xe::gx", "xe_decode"},
+    {"gen75", "gen75.xml", "Intel Gen7.5 (Haswell)", "fb::gen6::gx75", "gen75_decode"},
+};
+
 int main(int argc, char** argv) {
-    if (argc != 4) {
-        std::fprintf(stderr, "usage: %s <mesa-genxml-dir> <out-driver.h> <out-decode.h>\n", argv[0]);
+    const Target* t = argc == 4 ? &kTargets[0] : nullptr;
+    for (const Target& k : kTargets)
+        if (argc == 5 && std::string_view(argv[4]) == k.arg) t = &k;
+    if (!t) {
+        std::fprintf(stderr, "usage: %s <mesa-genxml-dir> <out-driver.h> <out-decode.h> [gen120 | gen75]\n", argv[0]);
         return 2;
     }
+    if (t != kTargets) selection.insert(selection.end(), std::begin(kBeforeGfx8), std::end(kBeforeGfx8));
     try {
         const std::string dir = argv[1];
-        const Spec spec = loadSpec(dir, "gen120.xml");
+        const Spec spec = loadSpec(dir, t->xml);
         std::vector<std::string> notes;
         const auto items = selectItems(spec, &notes);
         DriverGen dg(spec);
         const std::string body = dg.run(items);
         const std::string lic = notice(dir);
 
-        std::string o = "// Intel Gen12 (DG1) command and state packers (generated from Mesa genxml)\n"
+        std::string o = std::string("// ") + t->title + " command and state packers (generated from Mesa genxml)\n"
                         "// Copyright (C) 2026 René Rebe <rene@exactco.de>\n// SPDX-License-Identifier: GPL-2.0-only\n//\n";
         o += sources(spec, dg.usedFiles(items), dir);
         o += "// Regenerate with gpu/drivers/intel-xe/gen/genxml.cc; do not edit.\n//\n" + lic;
-        o += "\n#pragma once\n\n#include <stdint.h>\n\nnamespace fb::xe::gx {\n\n";
-        o += kHelpers + body + "} // namespace fb::xe::gx\n";
+        o += "\n#pragma once\n\n#include <stdint.h>\n\nnamespace " + std::string(t->ns) + " {\n\n";
+        o += kHelpers + body + "} // namespace " + t->ns + "\n";
         write(argv[2], o);
 
         std::set<std::string> all(spec.files.begin(), spec.files.end());
-        std::string d = "// Intel Gen12 genxml decode tables for host tests (generated from Mesa genxml)\n"
+        std::string d = std::string("// ") + (t == kTargets ? "Intel Gen12" : t->title) + " genxml decode tables for host tests (generated from Mesa genxml)\n"
                         "// Copyright (C) 2026 René Rebe <rene@exactco.de>\n// SPDX-License-Identifier: GPL-2.0-only\n//\n";
         d += sources(spec, all, dir);
         d += "// Regenerate with gpu/drivers/intel-xe/gen/genxml.cc; do not edit.\n//\n" + lic;
-        d += "\n#pragma once\n\n#include <cstdint>\n\nnamespace xe_decode {\n\n" + DecodeGen(spec).run() +
-             "\n} // namespace xe_decode\n";
+        d += "\n#pragma once\n\n#include <cstdint>\n\nnamespace " + std::string(t->decode_ns) + " {\n\n" + DecodeGen(spec).run() +
+             "\n} // namespace " + t->decode_ns + "\n";
         write(argv[3], d);
 
         for (const auto& n : notes) std::printf("genxml: note: %s\n", n.c_str());
