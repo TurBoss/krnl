@@ -8,7 +8,9 @@
 #include "../../common/boot_mods.h"
 #include "../../common/cmdline.h"
 #include "../../common/report.h"
+#include "../../common/x86_idle.h"
 #include "../../common/x86_stopwatch.h"
+#include "../../common/x86_timer.h"
 #include "../../common/direct_map.h"
 #include "../../common/percpu.h"
 #include "../../common/rtc.h"
@@ -155,7 +157,6 @@ uint64_t g_pcie_ecam_base = 0;
 uint8_t  g_pcie_ecam_start_bus = 0;
 uint8_t  g_pcie_ecam_end_bus = 0;
 uint32_t g_irq_to_gsi[16] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15};
-bool     g_irq_level_low[16]{};
 bool     g_use_ioapic = false;
 hal::x86::Lapic g_lapic{};
 uint32_t boot_apic_id();
@@ -165,10 +166,9 @@ inline void ioapic_w32(uint32_t reg, uint32_t val) {
     *reinterpret_cast<volatile uint32_t*>(g_ioapic_base + 0x10) = val;
 }
 
-void ioapic_set_redir(uint32_t gsi, uint8_t vector, bool masked, bool level_low) {
+void ioapic_set_redir(uint32_t gsi, uint8_t vector, bool masked, uint32_t mode) {
     if (g_ioapic_base == 0 || gsi >= 24) return;
-    uint32_t lo = vector;
-    if (level_low) lo |= (1u << 13) | (1u << 15); // Active-low | Level-triggered
+    uint32_t lo = vector | mode;
     if (masked)    lo |= (1u << 16);              // Mask bit
     ioapic_w32(0x10u + gsi * 2u + 1u, boot_apic_id() << 24);
     ioapic_w32(0x10u + gsi * 2u, lo);
@@ -192,7 +192,6 @@ void init_acpi_from_rsdp(uint64_t rsdp_pa) {
     g_pcie_ecam_end_bus = static_cast<uint8_t>(g_acpi.ecam_end_bus);
     for (uint32_t irq = 0; irq < 16u; ++irq) {
         g_irq_to_gsi[irq]    = g_acpi.iso_gsi[irq];
-        g_irq_level_low[irq] = ((g_acpi.iso_flags[irq] & 0x0Cu) == 0x0Cu);
     }
 }
 
@@ -229,10 +228,10 @@ void init_ioapic() {
     outb(kPic1Data, 0xFF);
     outb(kPic2Data, 0xFF);
     for (uint32_t g = 0; g < 24; ++g) {
-        ioapic_set_redir(g, static_cast<uint8_t>(0x20u + g), true, false);
+        ioapic_set_redir(g, static_cast<uint8_t>(0x20u + g), true, 0);
     }
     // Unmask PIT timer IRQ 0 (mapped through MADT ISO, typically GSI 2 -> vector 0x20).
-    ioapic_set_redir(g_irq_to_gsi[0], 0x20, false, false);
+    ioapic_set_redir(g_irq_to_gsi[0], 0x20, false, 0);
     g_use_ioapic = true;
 }
 
@@ -243,10 +242,7 @@ bool irq_enable(hal::IrqId irq) {
     if (g_use_ioapic) {
         if (irq >= 24u) return false;
         const uint32_t gsi = (irq < 16u) ? g_irq_to_gsi[irq] : irq;
-        const bool level_low = (irq >= 16u)
-            ? true
-            : (g_irq_level_low[irq] || (irq >= 9u && irq <= 11u));
-        ioapic_set_redir(gsi, static_cast<uint8_t>(0x20u + irq), false, level_low);
+        ioapic_set_redir(gsi, static_cast<uint8_t>(0x20u + irq), false, hal::ioapic_line_mode(g_acpi, irq));
         return true;
     }
     if (irq >= 16u) return false;
@@ -954,6 +950,8 @@ uint64_t g_pit_ticks = 0;
 uint32_t g_pit_armed_delta = 0;
 uint64_t g_tsc_base = 0;
 uint64_t g_pit_per_tsc_fp32 = 0;
+bool g_clock_from_pit = false; // no HPET and no usable cycle counter: only the ticks of the boot CPU tell the time
+hal::x86::LapicTimer g_lapic_timer;
 // g_callbacks declared above for dynamic page-table allocation.
 
 inline uint64_t rdtsc64() {
@@ -1018,13 +1016,12 @@ uint64_t timer_now() {
 }
 
 void timer_set_next(uint64_t deadline_ticks) {
-    if (this_cpu().id != 0) {
-        // Secondary CPUs use their own Local APIC one-shot timer (vector 0xF1) so it never touches Core 0's PIT.
-        g_lapic.timer_oneshot(0xF1, 100000u);
-        return;
-    }
     const uint64_t now = timer_now();
     const uint64_t delta = (deadline_ticks > now) ? (deadline_ticks - now) : 1ULL;
+    if (g_lapic_timer.active() && !(g_clock_from_pit && this_cpu().id == 0)) {
+        g_lapic_timer.set(delta);
+        return;
+    }
     uint32_t pit_delta = 1u;
     if (g_hpet.active) {
         pit_delta = hal::hpet_delta_to_pit(delta, g_hpet);
@@ -1035,6 +1032,13 @@ void timer_set_next(uint64_t deadline_ticks) {
     outb(kPitCmd, 0x30);
     outb(kPitCh0, static_cast<uint8_t>(pit_delta & 0xFFu));
     outb(kPitCh0, static_cast<uint8_t>((pit_delta >> 8) & 0xFFu));
+}
+
+// Channel 0 counts down once more and then stays quiet, whatever the firmware left running.
+void pit_stop() {
+    outb(kPitCmd, 0x30);
+    outb(kPitCh0, 0);
+    outb(kPitCh0, 0);
 }
 
 uint8_t cmos_read(uint8_t reg) {
@@ -1367,6 +1371,7 @@ void boot_report(void (*put)(const char* s, size_t len)) {
         r.s("[hal] ").s(g_fb_source).s(" framebuffer at ").x(g_gop_fb_phys).s(" ").u(g_gop_fb_w).s("x").u(g_gop_fb_h);
         r.s(" pitch=").u(g_gop_fb_pitch).s("\n");
     }
+    r.s("[hal] timer=").s(g_lapic_timer.active() ? "lapic hz=" : "pit hz=").u(g_lapic_timer.active() ? g_lapic_timer.hz() : kPitBaseHz).s("\n");
     r.s("[hal] kernel page tables at ").x(reinterpret_cast<uintptr_t>(&g_kern_pml4[0])).s("\n");
     r.s("[hal] rdmsr #GP fixup self-test ").s(g_rdmsr_fixup_ok ? "OK\n" : "FAILED\n");
 }
@@ -1380,6 +1385,15 @@ void boot_report(void (*put)(const char* s, size_t len)) {
 void wait_for_interrupt() {
     asm volatile("sti; hlt; cli" ::: "memory");
 }
+
+hal::x86::IdleStates g_idle;
+hal::x86::IdleStates::Use idle_use() {
+    using Use = hal::x86::IdleStates::Use;
+    return hal::cmdline_has(g_cmdline, "nomwait") ? Use::kNoMwait : hal::cmdline_has(g_cmdline, "mwait") ? Use::kForceMwait : Use::kAuto;
+}
+bool idle_state(uint32_t idx, hal::IdleState* out) { return g_idle.get(idx, out); }
+void idle_enter(uint32_t idx, const volatile uint32_t* wake) { g_idle.enter(idx, wake); }
+bool idle_state_add(const hal::IdleStateSpec& spec) { return g_idle.add_firmware(spec); }
 
 [[noreturn]] void shutdown() {
     if (g_acpi.pm1a_cnt != 0) {
@@ -1898,7 +1912,7 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
         g_pit_ticks += g_pit_armed_delta;
         if (g_use_ioapic) g_lapic.eoi();
         else outb(kPic1Cmd, 0x20);
-        if (g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
+        if ((g_clock_from_pit || !g_lapic_timer.active()) && g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
         if (from_user && me.task) *frame = *me.task;
         return 0;
     }
@@ -1907,10 +1921,7 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
         const uint32_t irq = static_cast<uint32_t>(frame->vector - 0x20);
         if (g_use_ioapic) {
             const uint32_t gsi = (irq < 16u) ? g_irq_to_gsi[irq] : irq;
-            const bool level_low = (irq >= 16u)
-                ? true
-                : (g_irq_level_low[irq] || (irq >= 9u && irq <= 11u));
-            ioapic_set_redir(gsi, static_cast<uint8_t>(frame->vector), true, level_low);
+            ioapic_set_redir(gsi, static_cast<uint8_t>(frame->vector), true, hal::ioapic_line_mode(g_acpi, irq));
             g_lapic.eoi();
         } else if (irq < 16u) {
             if (irq < 8) {
@@ -1999,9 +2010,13 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
     });
     init_hpet();
     if (!g_hpet.active) calibrate_tsc();
+    g_clock_from_pit = !g_hpet.active && g_pit_per_tsc_fp32 == 0;
     init_idt_and_pic();
     const uint64_t apic_base = rdmsr(0x1Bu) & 0x000FFFFFFFFFF000ULL; // IA32_APIC_BASE
     g_lapic.init_boot(apic_base, !g_acpi.x2apic_opt_out && !hal::cmdline_has(g_cmdline, "nox2apic"));
+    g_lapic_timer.calibrate(g_lapic, g_hpet, g_hpet.active ? g_hpet.freq_hz : kPitBaseHz);
+    if (!g_clock_from_pit && g_lapic_timer.active()) pit_stop();
+    g_idle.init(hal::x86::native_source(), idle_use());
     init_cpu_gs(g_cpu[0]);
     init_syscall_msrs();
     init_pat();
@@ -2060,9 +2075,13 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
         .msi_free = msi_free,
         .map_mmio = map_mmio,
         .wait_for_interrupt = wait_for_interrupt,
+        .idle_state = idle_state,
+        .idle_enter = idle_enter,
+        .idle_state_add = idle_state_add,
         .cpu_topology = hal::x86::cpu_topology_op,
         .boot_report = boot_report,
         .cpu_reg_read = hal::x86::cpu_reg_read_op,
+        .cpu_reg_write = hal::x86::cpu_reg_write_op,
         .sideband_read = hal::x86::sideband_read_op,
         .pci_host_info = hal::x86::pci_host_info_op,
         .pci_host_window = hal::x86::pci_host_window_op,
@@ -2091,6 +2110,7 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
         .modules = g_boot_modules,
         .module_count = mod_count,
         .cpu_count = g_cpu.count(),
+        .idle_ticks = g_clock_from_pit,
         .console_kind = g_has_com1 ? 3u : 0u, // kConsoleCom1Io only when serial is active
         .console_io_port = g_has_com1 ? kCom1 : 0u,
         .console_irq = g_has_com1 ? 4u : 0u,
@@ -2125,6 +2145,7 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
         .acpi_s5_valid = g_acpi.s5_valid,
         .acpi_aml_nodes = g_acpi.aml_nodes,
         .acpi_prt_count = g_acpi.prt_count,
+        .acpi_rsdp = g_acpi.rsdp,
         .cmdline = g_cmdline,
         .acpi_bsp_apic_id = boot_apic_id(),
     };

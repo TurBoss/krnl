@@ -98,6 +98,12 @@ struct Report : usr::Vec<char> {
 
 bool nothing(const usr::Vec<char>& t) { return t.size() > 4 && t[0] == 'n' && t[1] == 'o' && t[2] == 'n' && t[3] == 'e'; }
 
+bool contains(const usr::Vec<char>& t, const char* s) {
+    const size_t n = usr::cstr_len(s);
+    for (size_t i = 0; i + n <= t.size(); ++i) if (!__builtin_memcmp(t.data() + i, s, n)) return true;
+    return false;
+}
+
 int32_t find_driver_pid(abi::IoRing& ring, const char* name) {
     usr::Vec<char> buf;
     if (!usr::read_all(ring, "/proc/ps", buf)) return -1;
@@ -235,7 +241,7 @@ int32_t bind_or_reap(abi::IoRing& ring, const char* bdf, const char* drv, int32_
     return rc < 0 ? rc : abi::kErrPerm;
 }
 
-void scan_and_bind(abi::IoRing& ring, Report& report) {
+void scan_and_bind(abi::IoRing& ring, Report& report, const Report& acpi) {
     report.clear();
     char k10_bdf[8]{};
 
@@ -300,6 +306,7 @@ void scan_and_bind(abi::IoRing& ring, Report& report) {
     }
 
     spawn_hwmon(ring, k10_bdf, report);
+    report.append(acpi.data(), acpi.size());
     append_isa_report(ring, report);
     append_dt_report(ring, report);
     if (report.empty()) report << "none\n";
@@ -461,6 +468,45 @@ void spawn_hwmon(abi::IoRing& ring, const char* k10_bdf, Report& report) {
     }
 }
 
+// Drivers of ACPI devices, by _HID or _CID. An empty id stands for any machine with ACPI.
+struct AcpiRule {
+    const char* id;
+    const char* drv;
+    const char* role;
+    uint32_t caps;
+};
+constexpr uint32_t kAcpiCaps = abi::kCapServer | abi::kCapSuper;
+constexpr AcpiRule kAcpiTable[] = {
+    {"", "cpu-power-drv", "cpu-power", kAcpiCaps},
+    {"", "acpi-button-drv", "button", kAcpiCaps}, // the fixed power button has no device
+};
+
+int32_t spawn_acpi(abi::IoRing& ring, const char* drv) {
+    const int32_t pid = spawn_driver_proc(ring, nullptr, drv, true, 0, kAcpiCaps);
+    if (pid > 0) (void)resume_driver(ring, pid);
+    return pid;
+}
+
+// The service parses the tables on its own and asks for its drivers with "acpi" once it answers.
+void spawn_acpi_service(abi::IoRing& ring) {
+    static int32_t pid = -1;
+    usr::Vec<char> text;
+    if (pid > 0 || !usr::read_all(ring, "/dev/acpi", text) || !contains(text, "acpi=ok")) return;
+    pid = spawn_acpi(ring, "acpi-srv");
+}
+
+void spawn_acpi_drivers(abi::IoRing& ring, Report& acpi) {
+    usr::Vec<char> devices;
+    if (!acpi.empty() || !usr::read_all(ring, "/acpi/devices", devices)) return;
+    for (const AcpiRule& r : kAcpiTable) {
+        if (r.id[0] && !contains(devices, r.id)) continue;
+        const int32_t pid = spawn_acpi(ring, r.drv);
+        acpi << "acpi " << (r.id[0] ? r.id : "platform") << " drv=" << r.drv;
+        if (pid > 0) acpi << " pid=" << static_cast<uint32_t>(pid);
+        acpi << " role=" << r.role << (pid > 0 ? " state=bound\n" : " state=avail\n");
+    }
+}
+
 int32_t autospawn_by_role(abi::IoRing& ring, const char* want_role) {
     usr::Vec<char> pci;
     if (!usr::read_all(ring, "/dev/pci", pci)) return -1;
@@ -499,8 +545,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     abi::IoRing ring;
     usr::ring_init(ring);
 
-    Report report;
-    scan_and_bind(ring, report);
+    Report report, acpi;
+    bool scanned = false; // devices are bound when somebody first asks
+    spawn_acpi_service(ring);
 
     static constexpr char kPath[] = "/dev/drivers";
     const int32_t ep = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
@@ -528,6 +575,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         reply_len = 0;
         if (r <= 0) continue;
 
+        if (!scanned && msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) scan_and_bind(ring, report, acpi), scanned = true;
         if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
             if (msg.shm_id != 0) {
                 char* base = shm_cache.map(ring, msg.shm_id);
@@ -565,7 +613,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
             int32_t reply_rc = static_cast<int32_t>(msg.len);
             bool spawn_request = true;
-            if (clen >= 11 && __builtin_memcmp(cmd, "spawn usb ", 10) == 0) {
+            if (clen == 4 && __builtin_memcmp(cmd, "acpi", 4) == 0) {
+                spawn_request = false;
+                spawn_acpi_drivers(ring, acpi);
+            } else if (clen >= 11 && __builtin_memcmp(cmd, "spawn usb ", 10) == 0) {
                 // Driver that finds its device in the USB service: "spawn usb <mod>"
                 char mod[24]{};
                 for (size_t k = 0; k + 1 < sizeof(mod) && cmd[10 + k] > ' '; ++k) mod[k] = cmd[10 + k];
@@ -608,7 +659,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 reply_rc = autospawn_by_role(ring, cmd + 10);
             } else {
                 spawn_request = false;
-                scan_and_bind(ring, report);
+                scanned = true;
+                scan_and_bind(ring, report, acpi);
             }
             // Never return a previous driver's PID after a failed spawn or bind.
             if (spawn_request) {

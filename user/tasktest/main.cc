@@ -124,6 +124,41 @@ bool answers_beside_busy_tasks() {
     return ok;
 }
 
+// Wakeups of the quietest CPU so far; the number of CPUs in cpus.
+unsigned quietest_cpu(const unsigned* before, unsigned* now, unsigned* cpus) {
+    constexpr size_t kCap = 65536;
+    char* const text = static_cast<char*>(malloc(kCap));
+    *cpus = 0;
+    if (!text) return ~0u;
+    const int fd = open("/proc/cpuidle", O_RDONLY);
+    size_t len = 0;
+    for (ssize_t n; fd >= 0 && (n = read(fd, text + len, kCap - 1 - len)) > 0;) len += static_cast<size_t>(n);
+    if (fd >= 0) close(fd);
+    text[len] = 0;
+    unsigned least = ~0u;
+    for (const char* p = text; (p = strstr(p, " wake=")) && *cpus < 256; ++*cpus) {
+        now[*cpus] = static_cast<unsigned>(strtoul(p += 6, nullptr, 10));
+        const unsigned woken = now[*cpus] - (before ? before[*cpus] : 0);
+        if (woken < least) least = woken;
+    }
+    free(text);
+    return least;
+}
+
+// A CPU without work stops its tick, which would wake it 100 times a second.
+bool idle_cpus_sleep() {
+    static unsigned before[256], after[256];
+    unsigned cpus = 0, least = ~0u;
+    for (int round = 0; round < 3 && least >= 50; ++round) {
+        (void)quietest_cpu(nullptr, before, &cpus);
+        if (cpus < 2) return true; // the only CPU has the programs that poll
+        sleep(1);
+        least = quietest_cpu(before, after, &cpus);
+    }
+    printf("[tasktest] idle cpus=%u, quietest woke up %u times in 1 s %s\n", cpus, least, least < 50 ? "ok" : "FAILED");
+    return least < 50;
+}
+
 } // namespace
 
 // tasktest [tasks]
@@ -177,6 +212,6 @@ extern "C" int main(int argc, char** argv) {
     printf("[tasktest] tasks=%u started=%u good=%u fork_errno=%d file_ns=%u with_all_waiting=%u\n",
            made, up, good, fork_errno, cost_few, cost_many);
     unlink(kFile);
-    const bool shared = busy_tasks_share(), answered = answers_beside_busy_tasks();
-    return made == n && up == n && good == n && none_left && shared && answered ? 0 : 1;
+    const bool shared = busy_tasks_share(), answered = answers_beside_busy_tasks(), slept = idle_cpus_sleep();
+    return made == n && up == n && good == n && none_left && shared && answered && slept ? 0 : 1;
 }
