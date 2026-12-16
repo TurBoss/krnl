@@ -1997,6 +1997,7 @@ bool smt_should_move(const Task& t, uint32_t cpu) {
 // Wakes the console server for new log text (kern lock held).
 void kcons_kick_locked() {
     if (!g_kcons_waiting || __atomic_load_n(&g_kcons_pending, __ATOMIC_ACQUIRE) == 0u) return;
+    g_kcons_waiting = false; // an owner that is awake or waits for something else looks before its next wait
     const int32_t id = __atomic_load_n(&g_kcons_owner_id, __ATOMIC_ACQUIRE);
     for (size_t i = 0; id >= 0 && i < g_task_count; ++i) {
         Task& t = g_tasks[i];
@@ -2006,7 +2007,6 @@ void kcons_kick_locked() {
             t.blocked_irq = -1;
             t.blocked_svc_idx = -1;
             t.sleep_until_tick = 0;
-            g_kcons_waiting = false;
             kick_idle_cpu_for(i);
         }
         break;
@@ -2729,6 +2729,7 @@ void schedule_next() {
         g_idle_cpus.clear(cpu);
         g_per_cpu[cpu].idle_ticks += static_cast<uint32_t>(g_timer_ticks - g_per_cpu[cpu].idle_since);
         __atomic_store_n(&g_per_cpu[cpu].idle, 0u, __ATOMIC_RELEASE);
+        kcons_kick_locked();
         clock_work();
     }
 }
