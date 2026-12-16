@@ -179,7 +179,7 @@ void Isel::plan_scratch() {
         once(emit(Op::kAnd, h, g0(dw), imm(dw == 3 ? 0xfu : 0xfffffc00u, Type::kUD))).partial = true;
     }
     const Opnd lane = vreg(new_v(1), Type::kUW);
-    width(emit(Op::kMov, lane, imm(0x76543210u, Type::kUV)), 8).i.nomask = true;
+    width(emit(Op::kMov, lane, imm(0x76543210u, g.verx10 < 70 ? Type::kV : Type::kUV)), 8).i.nomask = true;
     if (simd == 16) {
         VInst& v = width(emit(Op::kAdd, part(lane, 1), lane, Opnd{imm_uw(8), kNoV}), 8);
         v.i.nomask = v.partial = true;

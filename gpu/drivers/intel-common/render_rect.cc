@@ -97,21 +97,22 @@ S::Module mono_fs() {
     return m;
 }
 
-// Average of the layers 0 .. samples - 1 of unit 0
-S::Module resolve_fs(uint32_t samples) {
+// Average of the samples of unit 0: layers of an array, or fetched by number (ms)
+S::Module resolve_fs(uint32_t samples, bool ms) {
     S::Module m;
     m.stage = S::Stage::kFragment;
     const uint32_t tc = m.input(S::Sem::kGeneric, 0, S::Interp::kNoPerspective);
     const uint32_t o = m.output(S::Sem::kColor);
-    m.sampler(0, S::TexTarget::k2DArray);
+    const S::TexTarget target = ms ? S::TexTarget::k2DMS : S::TexTarget::k2DArray;
+    m.sampler(0, target);
     const uint32_t t = m.temp(), v = m.temp(), sum = m.temp();
     m.emit(S::Op::kFloor, S::rdst(t, 3), S::isrc(tc));
     m.emit(S::Op::kF2I, S::rdst(t, 3), S::rsrc(t));
     m.emit(S::Op::kMov, S::rdst(t, 8), S::msrc(m.imm_u(0, 0, 0, 0)));
     for (uint32_t i = 0; i < samples; ++i) {
-        m.emit(S::Op::kMov, S::rdst(t, 4), S::msrc(m.imm_u(i, i, i, i)));
+        m.emit(S::Op::kMov, S::rdst(t, ms ? 8 : 4), S::msrc(m.imm_u(i, i, i, i)));
         S::Inst& f = m.emit(S::Op::kTxf, S::rdst(i ? v : sum), S::rsrc(t), S::rsrc(t, S::swz_rep(3)));
-        f.unit = 0, f.target = S::TexTarget::k2DArray;
+        f.unit = 0, f.target = target;
         if (i) m.emit(S::Op::kAdd, S::rdst(sum), S::rsrc(sum), S::rsrc(v));
     }
     const float k = 1.0f / static_cast<float>(samples);
@@ -334,6 +335,7 @@ bool rect_clear_color(Device& d, const HwSurf& dst, const P::Rect& r, const uint
     if (!rb.ok) return false;
     const float tc[4] = {};
     DrawSetup& s = rb.begin(dst, r, tc, d.r3d->rect_const);
+    s.samples = dst.samples;
     s.blend[0].color_mask = mask;
     s.stage[1].cb[0].cpu = reinterpret_cast<const uint8_t*>(c), s.stage[1].cb[0].bytes = 16;
     return rb.draw() && rb.flush();
@@ -368,7 +370,7 @@ bool rect_clear_zs(Device& d, const HwSurf* depth, float z, const HwSurf* stenci
 bool rect_resolve(Device& d, const HwSurf& dst, const P::Rect& dr, const HwSurf& src, uint32_t samples, const P::Rect& sr,
                   bool mirror_x, bool mirror_y) {
     HwShader*& fs = d.r3d->rect_resolve[__builtin_ctz(samples) - 1];
-    if (!fs && !(fs = build(d, resolve_fs(samples), "resolve_fs"))) return false;
+    if (!fs && !(fs = build(d, resolve_fs(samples, hw_caps(d).ms_blocks), "resolve_fs"))) return false;
     RectBatch rb(d);
     if (!rb.ok) return false;
     const float x0 = static_cast<float>(sr.x), x1 = static_cast<float>(sr.x + sr.w);
@@ -376,7 +378,7 @@ bool rect_resolve(Device& d, const HwSurf& dst, const P::Rect& dr, const HwSurf&
     const float tc[4] = {mirror_x ? x1 : x0, mirror_y ? y1 : y0, mirror_x ? x0 : x1, mirror_y ? y0 : y1};
     DrawSetup& s = rb.begin(dst, dr, tc, fs);
     HwSurf& t = s.stage[1].tex[0] = src;
-    t.layer *= samples, t.samples = 1, t.depth = samples; // the samples are slices of an array
+    if (!hw_caps(d).ms_blocks) t.layer *= samples, t.samples = 1, t.depth = samples; // the samples are slices of an array
     s.stage[1].samp[0].min = s.stage[1].samp[0].mag = abi::PipeFilter::kNearest, s.stage[1].samp[0].mip = abi::PipeMipFilter::kNone;
     return rb.draw() && rb.flush();
 }
