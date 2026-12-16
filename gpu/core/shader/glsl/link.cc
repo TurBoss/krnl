@@ -168,6 +168,7 @@ void Linker::layout_uniforms() {
         for (int s = 0; s < 2; ++s)
             if (u.sym[s] != kNone) links[s][u.sym[s]] = {u.slot, u.samp, size};
     }
+    if (((vs.flags | fs.flags) & kShTexOffset) && nsamp) p.sampler_lod = next, next += nsamp;
     p.uniform_vec4s = next, p.uniform_bytes = next * 16;
     const Options& opt = vs.opt;
     if (next > opt.max_uniform_vec4s) {
@@ -433,7 +434,7 @@ void Linker::attributes(const AttribBinding* binds, size_t nb) {
 bool Linker::lower(int s, Module& m) {
     Vec<uint8_t> targets;
     for (const SamplerUnit& u : p.samplers) targets.push(static_cast<uint8_t>(u.target));
-    LowerIn in{&st(s), links[s].data(), p.uniform_vec4s, targets.data(), static_cast<uint32_t>(targets.size()), &p.log};
+    LowerIn in{&st(s), links[s].data(), p.uniform_vec4s, targets.data(), static_cast<uint32_t>(targets.size()), &p.log, p.sampler_lod};
     if (!lower_shader(in, m)) return false;
     for (uint32_t i = 0; i < p.samplers.size(); ++i) p.samplers[i].scalar |= in.scalar_shadow >> i & 1u;
     optimize(m);
@@ -514,7 +515,7 @@ bool link(const Shader& vs, const Shader& fs, const AttribBinding* binds, size_t
     }
     out.ok = false, out.uniform_vec4s = out.uniform_bytes = out.varying_vec4s = out.color_outputs = out.flags = 0;
     out.int_outputs = out.clip_distances = 0, out.color_qualified[0] = out.color_qualified[1] = false;
-    out.frag_outputs.reset();
+    out.frag_outputs.reset(), out.sampler_lod = kNoSlot;
     out.strings.reset(), out.uniforms.reset(), out.samplers.reset(), out.attribs.reset(), out.defaults.reset();
     out.log.reset();
     Linker l(vs, fs, out);

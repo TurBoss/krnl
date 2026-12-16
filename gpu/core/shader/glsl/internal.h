@@ -347,6 +347,7 @@ struct LowerIn {
     const uint8_t* samp_targets; // per sampler index: TexTarget
     uint32_t nsamplers;
     Vec<char>* log;
+    uint32_t sampler_lod = kNone; // Program::sampler_lod
     uint32_t scalar_shadow = 0; // out: bit per sampler index read by shadow functions returning float
 };
 

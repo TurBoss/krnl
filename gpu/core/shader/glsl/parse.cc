@@ -753,6 +753,8 @@ uint32_t Parser::call(uint32_t name, Vec<uint32_t>& args, const Token& at) {
         if (const uint32_t o = tex_offset_arg(bm.in); o && !is_const(args[o])) {
             error_n(args[o], "texel offset must be a constant expression");
             return err_node(at);
+        } else if (o && bm.in != In::kTexelFetchOffset) {
+            sh.flags |= kShTexOffset;
         }
         const uint32_t n = node(NK::kIntrin, bm.ret, at, kNone, list(args), bm.n, kNone, static_cast<uint8_t>(bm.in));
         // Built-in calls are constant expressions from GLSL 1.20 and ES 1.00 on (section 5.10)

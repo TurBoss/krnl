@@ -104,7 +104,8 @@ struct Edge;
 constexpr uint32_t kShDiscard = 1u << 0, kShFragDepth = 1u << 1, kShFragColor = 1u << 2, kShFragData = 1u << 3,
                    kShInvariantAll = 1u << 4, // #pragma STDGL invariant(all)
                    kShFixedFunction = 1u << 5, // stand-in for a fixed-function stage, set by the caller
-                   kShFragOut = 1u << 6;       // writes a user-defined fragment output
+                   kShFragOut = 1u << 6,       // writes a user-defined fragment output
+                   kShTexOffset = 1u << 7;     // texture lookups with texel offsets
 
 // A compiled shader: log plus the checked AST link() consumes. Move-only.
 struct Shader {
@@ -198,6 +199,7 @@ struct Program {
     Vec<uint32_t> defaults;      // initial constant buffer image, 4 lanes per vec4 slot
     uint32_t uniform_vec4s = 0;  // constant buffer size in vec4 slots
     uint32_t uniform_bytes = 0;  // = uniform_vec4s * 16
+    uint32_t sampler_lod = kNoSlot; // vec4 slots libGL fills with (LOD bias, min, max, 0), one per sampler index
     uint32_t varying_vec4s = 0;  // user varying slots
     uint32_t color_outputs = 0;  // bit n: FS writes color output n
     uint32_t int_outputs = 0;    // bit n: color output n holds signed or unsigned integers
