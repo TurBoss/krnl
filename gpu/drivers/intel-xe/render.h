@@ -67,7 +67,7 @@ struct HwVb {
 };
 
 struct HwElem {
-    uint32_t vb = 0, offset = 0, format = 0;
+    uint32_t vb = 0, offset = 0, format = 0, bytes = 16;
     uint8_t comps = 4;                   // components the format provides
     bool integer = false;                // missing w is 1 as integer
     bool bgra = false;
@@ -142,9 +142,25 @@ struct Shadow {
     bool src_valid = true;    // the linear source holds the current data
     bool shadow_valid = false;
     uint32_t last_use = 0;    // draw serial, for eviction
+    uint32_t small_reads = 0; // since the last write (colour)
+};
+
+// Consecutive draws into the same targets share a batch that is submitted when anything else needs the engine.
+// Small writes to memory the open draws do not touch run before them, from a batch of their own.
+struct OpenDraws {
+    struct Range {
+        uint64_t start, end; // GPU addresses
+    };
+    Batch writes, draws;
+    bool open = false;
+    uint32_t nrt = 0;
+    HwSurf rt[gpu::pipe::kMaxTargets], depth, stencil;
+    bool has_depth = false, has_stencil = false;
+    gpu::Vec<Range> reads;   // textures and buffers
 };
 
 struct Render {
+    OpenDraws od;
     Mem arena;                // batch chunks (CPU-visible, GGTT mapped)
     uint64_t arena_head = 0;
     struct Pending {
@@ -174,7 +190,9 @@ inline constexpr uint32_t kUrbRows = 8, kMaxVueSlots = 4 * kUrbRows;
 // render.cc
 bool render_init(Device& d);
 void render_hook(Device& d);
-bool render_submit(Device& d, Batch& b);
+bool render_submit(Device& d, Batch& b);     // after the open draws
+bool draws_submit(Device& d);                // closes the open draws
+bool render_idle(Device& d);
 void cpu_write(volatile uint8_t* p, const uint8_t* s, uint32_t bytes); // in the widest accesses
 bool gpu_idle(Device& d);                    // both engines idle
 bool engine_order(Device& d, Engine& next);  // waits for the other engine before work on `next`
@@ -183,10 +201,13 @@ XeShader* shader_create(Device& d, const gpu::shader::Module& ir, const eu::CgOp
 void shader_destroy(Device& d, XeShader* s);
 
 // render_state.cc: full pipeline state and the draw command of one DrawSetup
-bool emit_draw(Device& d, Batch& b, const DrawSetup& s);
+// next: follows another draw into the same targets in this batch, the state they share is kept
+bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next = false);
+void emit_finish(Batch& b); // ends a batch of draws
 bool scratch_ready(Device& d, const DrawSetup& s);
 // Stores rows of dwords at a GPU address after all earlier work; va, pitch and row are multiples of 4
-bool emit_store(Batch& b, uint64_t va, uint64_t pitch, const void* data, uint32_t row, uint32_t rows);
+// (first: the batch is empty).
+bool emit_store(Batch& b, uint64_t va, uint64_t pitch, const void* data, uint32_t row, uint32_t rows, bool first = true);
 inline constexpr uint32_t kSurftype1D = 0, kSurftype2D = 1, kSurftype3D = 2, kSurftypeCube = 3, kSurftypeBuffer = 4,
                           kSurftypeNull = 7;
 inline constexpr float kMinPointSize = 1.0f, kMaxPointSize = 255.875f, kMaxLineWidth = 7.9921875f;
@@ -216,7 +237,7 @@ bool color_target(Device& d, const gpu::pipe::Surface& s, bool discard, HwSurf& 
 // Colour surface for a read: the Y-tiled copy while it is current
 bool color_source(Device& d, const gpu::pipe::Surface& s, HwSurf& out);
 // Y-tiled copy that is newer than the linear surface at vram; null if the linear texels are current
-const Shadow* tiled_newer(Device& d, uint64_t vram, uint32_t pitch, uint32_t bytes);
+Shadow* tiled_newer(Device& d, uint64_t vram, uint32_t pitch, uint32_t bytes);
 void shadows_free(Device& d, const gpu::pipe::Mem& m);                // the linear range no longer exists
 void shadows_gpu_wrote(Device& d, const gpu::pipe::Mem& m);           // linear range written by the GPU
 bool before_gpu_read(Device& d, const gpu::pipe::Mem& m);             // linear range read by the GPU next

@@ -156,6 +156,7 @@ struct RectBatch {
 
     bool draw() {
         ok = ok && emit_draw(d, b, *s);
+        if (ok) emit_finish(b);
         if (ok && b.state.size() * 4 >= kRectBatchState) ok = flush();
         return ok;
     }

@@ -200,12 +200,14 @@ bool read_rect_hook(FbDev* self, uint32_t vram_off, uint32_t level_off, uint32_t
                     uint32_t h, uint32_t* dst) {
     const uint32_t off = vram_off + level_off;
     Device& d = dev(self);
-    constexpr uint32_t kMinTexels = 64;
+    constexpr uint32_t kMinTexels = 64, kMaxSmallReads = 8;
     constexpr uint64_t kReadbackBytes = 1u << 20;
     if (w > 0xffff || h > 0x7fff || !d.bcs->ok || !rect_ok(d, 4, off, pitch, x, y, w, h)) return false;
-    const Shadow* t = d.r3d ? tiled_newer(d, off, pitch, 4) : nullptr;
-    if (t && (x + w > t->width || y + h > t->height)) t = nullptr;
-    if (!t && uint64_t{w} * h < kMinTexels) return false;
+    const bool small = uint64_t{w} * h < kMinTexels;
+    Shadow* t = d.r3d ? tiled_newer(d, off, pitch, 4) : nullptr;
+    // many small reads in a row are cheaper from the linear texels
+    if (t && (x + w > t->width || y + h > t->height || (small && ++t->small_reads > kMaxSmallReads))) t = nullptr;
+    if (!t && small) return false;
     if (!t && d.r3d && !before_cpu_access(d, gpu::pipe::Mem{off, uint64_t{pitch} * (y + h)}, false)) return false;
     SysMem& m = d.readback;
     if (!m.size && !sysmem_alloc(d, m, kReadbackBytes)) {
