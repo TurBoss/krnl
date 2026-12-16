@@ -446,6 +446,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice physicalDevice, c
     d->queue.dev = d;
     d->ext_swapchain = sc;
     if (ci->pEnabledFeatures) d->features = *ci->pEnabledFeatures;
+    if (!losses_read(d->cs)) return destroy(a, d), VK_ERROR_DEVICE_LOST;
     *pDevice = d;
     return VK_SUCCESS;
 }
@@ -470,6 +471,7 @@ __attribute__((weak)) void host_sleep_ms(uint32_t ms) {
 VkResult queue_wait(VkDevice_T& d, bool (*done)(VkDevice_T&, const void*), const void* ctx, uint64_t timeout_ns) {
     for (uint64_t waited = 0;; waited += 1000000u) {
         queue_pump(d.queue);
+        if (d.cs.lost) return VK_ERROR_DEVICE_LOST;
         if (done(d, ctx)) return VK_SUCCESS;
         if (waited >= timeout_ns) return VK_TIMEOUT;
         host_sleep_ms(1);
@@ -489,7 +491,8 @@ VKAPI_ATTR VkResult VKAPI_CALL vkQueueWaitIdle(VkQueue queue) {
     VkDevice_T& d = *queue->dev;
     const uint32_t errors = d.cs.errors;
     queue_wait(d, queue_idle, nullptr, ~uint64_t{0});
-    return cs_flush(d) && d.cs.errors == errors ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
+    (void)gpu_idle(d);
+    return device_status(d, errors);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkDeviceWaitIdle(VkDevice device) { return vkQueueWaitIdle(&device->queue); }
@@ -572,6 +575,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkResetFences(VkDevice, uint32_t n, const VkFence
 
 VKAPI_ATTR VkResult VKAPI_CALL vkGetFenceStatus(VkDevice device, VkFence fence) {
     queue_pump(device->queue);
+    if (device->cs.lost) return VK_ERROR_DEVICE_LOST;
     return VKO(Fence, fence)->signaled ? VK_SUCCESS : VK_NOT_READY;
 }
 
@@ -597,7 +601,7 @@ bool fences_or_idle(VkDevice_T& d, const void* ctx) { return fences_done(*static
 VKAPI_ATTR VkResult VKAPI_CALL vkWaitForFences(VkDevice device, uint32_t n, const VkFence* f, VkBool32 waitAll, uint64_t timeout) {
     const FenceWait w{n, f, waitAll != VK_FALSE};
     const VkResult r = queue_wait(*device, fences_or_idle, &w, timeout);
-    return r == VK_SUCCESS && fences_done(w) ? VK_SUCCESS : VK_TIMEOUT;
+    return r != VK_SUCCESS || fences_done(w) ? r : VK_TIMEOUT;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateSemaphore(VkDevice device, const VkSemaphoreCreateInfo*,
@@ -634,7 +638,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkSetEvent(VkDevice device, VkEvent e) {
     VKO(Event, e)->set = true;
     const uint32_t errors = device->cs.errors;
     queue_pump(device->queue);
-    return device->cs.errors == errors ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
+    return device_status(*device, errors);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkResetEvent(VkDevice, VkEvent e) {
@@ -669,6 +673,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkGetQueryPoolResults(VkDevice device, VkQueryPoo
                                                      size_t dataSize, void* pData, VkDeviceSize stride,
                                                      VkQueryResultFlags flags) {
     queue_pump(device->queue);
+    if (device->cs.lost) return VK_ERROR_DEVICE_LOST;
     QueryPool* q = VKO(QueryPool, pool);
     VkResult res = VK_SUCCESS;
     auto* out = static_cast<uint8_t*>(pData);

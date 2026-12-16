@@ -217,8 +217,9 @@ VKAPI_ATTR VkResult VKAPI_CALL vkGetSwapchainImagesKHR(VkDevice, VkSwapchainKHR 
 }
 
 // Presentation completes within vkQueuePresentKHR, so every image is available at once.
-VKAPI_ATTR VkResult VKAPI_CALL vkAcquireNextImageKHR(VkDevice, VkSwapchainKHR swapchain, uint64_t, VkSemaphore sem, VkFence fence,
+VKAPI_ATTR VkResult VKAPI_CALL vkAcquireNextImageKHR(VkDevice device, VkSwapchainKHR swapchain, uint64_t, VkSemaphore sem, VkFence fence,
                                                      uint32_t* pIndex) {
+    if (device->cs.lost) return VK_ERROR_DEVICE_LOST;
     Swapchain* sc = VKO(Swapchain, swapchain);
     *pIndex = sc->next;
     sc->next = (sc->next + 1u) % static_cast<uint32_t>(sc->images.size());

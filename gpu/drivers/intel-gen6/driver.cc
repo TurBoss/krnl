@@ -87,6 +87,17 @@ void render_start(Device& d) {
     add(d, " rcs 3d");
 }
 
+// Shows the firmware's framebuffer, which is not the memory of a process, and gives each engine a second to finish.
+void stop_hook(FbDev* self) {
+    Device& d = dev(self);
+    if (d.hw_cursor_move) (void)d.hw_cursor_move(self, 0, 0, false);
+    if (d.hw_set_scanout) (void)d.hw_set_scanout(self, 0, true);
+    Engine* const engines[] = {d.rcs, d.bcs};
+    for (Engine* e : engines) if (e) (void)d.wait_for([&] { return engine_poll(*e, request_seqno(*e)); }, 1000000);
+    engines_stop(d);
+    gt_stop(d);
+}
+
 } // namespace
 } // namespace gen6
 
@@ -104,15 +115,18 @@ FbDev* probe_intel_gen6_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.hw_present = true;
     clocks_init(d);
     d.power.clock_saving = true;
-    rc6_enable(d, d.snb()); // Haswell: the engine locks up after the first sleep
+    rc6_enable(d, true);
+    if (d.snb()) clock_floor(d, true);
     add(d, chip->name);
     add(d, " pool ");
     add(d, d.vram_bytes >> 20);
     add(d, blt_init(d) ? " MiB blt ok" : " MiB blt failed: ");
     if (!d.bcs || !d.bcs->ok) add(d, d.status);
     render_start(d);
+    work_hook(d);
     d.hw_info = d.info;
     power_hook(d);
+    d.hw_stop = stop_hook;
     return dp;
 }
 

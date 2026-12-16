@@ -5,6 +5,8 @@
 #include "gen6.h"
 #include "regs.h"
 
+#include "core/i2c.h"
+
 namespace fb::gen6 {
 
 namespace {
@@ -20,7 +22,7 @@ template <class... T> void add(gpu::Vec<char>& out, const char* key, T... value)
 }
 
 void status_hook(FbDev* self, gpu::Vec<char>& out) {
-    const Device& d = dev(self);
+    Device& d = dev(self);
     (void)out.append(" pipe=", 6);
     (void)out.push(static_cast<char>('A' + d.disp.pipe / reg::kPipeStride));
     add(out, " scanline=", d.rd(reg::kScanline + d.disp.pipe) & 0x1fff);
@@ -37,6 +39,7 @@ void status_hook(FbDev* self, gpu::Vec<char>& out) {
     add(out, " gt_request_mhz=", d.power.clock * kStepMhz);
     add(out, " rc6=", d.power.rc6 ? 1u : 0u);
     add(out, " rc6_ms=", uint64_t{d.rd(reg::kRc6Time)} * 128 / 100000);
+    if (d.disp.self_refresh) add(out, " self_refresh=1 underrun=", underrun_seen(d) ? 1u : 0u);
 }
 
 bool set_hook(FbDev* self, const char* key, size_t len, uint32_t value) {
@@ -48,11 +51,13 @@ bool set_hook(FbDev* self, const char* key, size_t len, uint32_t value) {
         return true;
     }
     if (is("rc6")) return rc6_enable(d, value != 0), true;
+    if (is("watermarks")) return watermarks(d, value != 0), true;
+    if (is("clock_floor")) return clock_floor(d, value != 0), true;
     return false;
 }
 
 void sleep(Device& d) {
-    // Sent again before the next command: no logical context keeps the state of the pipeline while the GT sleeps.
+    // Sent again before the next command: the state of the pipeline is not kept while the GT sleeps.
     Engine* const engines[] = {d.rcs, d.bcs};
     for (Engine* e : engines) if (e) e->setup_due = e->setup != nullptr;
     const intel::Io& io = d;
@@ -67,8 +72,9 @@ bool rest_hook(FbDev* self) {
     Engine* const engines[] = {d.rcs, d.bcs};
     for (Engine* e : engines)
         if (e && !engine_poll(*e, request_seqno(*e))) return false;
+    const bool may_sleep = d.power.rc6 && d.power.awake && rcs_park(d);
     if (d.power.clock_saving) clock_request(d, d.power.rpn);
-    if (d.power.rc6 && d.power.awake) sleep(d);
+    if (may_sleep) sleep(d);
     return true;
 }
 
@@ -164,6 +170,26 @@ void rc6_enable(Device& d, bool on) {
     if (d.snb()) rc6_voltage(d);
     d.wr(reg::kRcControl, reg::kRcHwEnable | reg::kRcEventMode | reg::kRcRc6);
     d.power.rc6 = true;
+}
+
+// A CPU that waits for the GT runs slowly, and with it the ring to the memory: gen6_update_ring_freq() of i915.
+void clock_floor(Device& d, bool on) {
+    constexpr uint32_t kMhz = 100, kLeastCpu = 8, kFastGt = 750 / kStepMhz, kCpuDropMhz = 90;
+    const uint32_t cpu_mhz = i2c::counter_khz() / 1000;
+    if (!d.power.rp0 || (!cpu_mhz && !d.hsw())) return;
+    const uint32_t dram = (d.rd(reg::kDramClock) & 0xf) * 8 / 3; // in steps of 100 MHz, from 266 MHz
+    for (uint32_t gt = d.power.rpn; gt <= d.power.rp0; ++gt) {
+        uint32_t cpu = 0, ring = 0;
+        if (on && d.hsw()) {
+            ring = gt * 5 / 4 > dram ? gt * 5 / 4 : dram;
+        } else if (on) {
+            const uint32_t drop = (d.power.rp0 - gt) * kCpuDropMhz;
+            cpu = gt < kFastGt || cpu_mhz < drop + kLeastCpu * kMhz ? kLeastCpu : (cpu_mhz - drop + kMhz / 2) / kMhz;
+        }
+        uint32_t entry = ring << 16 | cpu << 8 | gt;
+        if (!pcode(d, reg::kPcodeWriteClockFloor, entry)) return d.log("gt: no lowest CPU clock for GT clock ", gt);
+    }
+    if (on) d.log("gt: lowest CPU clock set for a CPU of MHz ", cpu_mhz);
 }
 
 void gt_stop(Device& d) {

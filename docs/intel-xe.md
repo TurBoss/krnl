@@ -238,7 +238,7 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
   - Each request starts with `MI_FLUSH_DW` + TLB invalidate (`gen12_emit_flush_xcs`). It ends with a stalling
     `MI_FLUSH_DW`, a post-sync seqno store to HWSP dword 0x40 through the GGTT, `MI_USER_INTERRUPT`,
     `MI_ARB_ON_OFF` and `MI_ARB_CHECK` (`gen12_emit_fini_breadcrumb_xcs`), with the tail 8-byte aligned.
-  - `hw_wait_idle` polls the seqno. A 2 s timeout logs HEAD/ACTHD/EIR/ESR/EXECLIST_STATUS and disables the
+  - `hw_wait_idle` polls the seqno. A lock-up logs HEAD/ACTHD/EIR/ESR/EXECLIST_STATUS and disables the
     blitter; the hooks then return false and gpu-srv uses the CPU.
 - **Ring:** 64 KiB. As in i915, a request stays below half the ring. Only moving to the other ring half waits, for the
   last request that used it. The wrap is padded with `MI_NOOP`.
@@ -611,7 +611,11 @@ Gfx12.0 still runs compute shaders on the media pipeline (`GPGPU_WALKER`, not th
   one thread only needs the fence.
 - **Indirect dispatch:** the command streamer loads `GPGPU_DISPATCHDIM*` from the buffer. `MI_MATH` and `MI_PREDICATE` skip
   the walker when a count exceeds 65535, and gl_NumWorkGroups is copied into the push constants.
-- **Time limit:** two seconds without progress count as a lock-up (`intel-common/hang.h`); long draws and dispatches go on.
+- **Time limit:** four seconds without progress count as a lock-up (`intel-common/hang.h`, `kHangUs` in `gt.h`).
+  - Progress is a fence, ACTHD or a pipeline counter that moves, so any number of draws may follow each other.
+  - A single primitive or dispatch must end within the limit. Measured on the DG1: the counters (0x2318-0x2350, per slice
+    0x22c8-0x22f8) and SC/SAMPLER_INSTDONE stand still until a draw is complete; ROW_INSTDONE moves back and forth.
+  - The kernel ends a server call after 5 s, so the limit stays below it.
 
 ## Generic layers
 

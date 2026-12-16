@@ -3031,7 +3031,7 @@ bool query_end(FbDev* self, P::Query* q) {
     return true;
 }
 
-bool query_result(FbDev* self, P::Query* q, bool wait, uint64_t& value) {
+QueryState query_result(FbDev* self, P::Query* q, bool wait, uint64_t& value) {
     Device& d = dev(self);
     PipeCtx& c = ctx(d);
     HwQuery* h = hwq(q);
@@ -3068,12 +3068,12 @@ bool query_result(FbDev* self, P::Query* q, bool wait, uint64_t& value) {
         if (!wait && h->prims >= 0 && !h->pend.empty() && !fence_done(d, h->pend.back().seq) &&
             d.chan.seq < h->pend.back().seq)
             (void)fence_emit(d); // the reports' fence
-        if (!wait) return push_kick(d), false;
-        if (!fence_wait(d, fence_emit(d))) return false;
-        if (!d.mmio.wait(2000 * kMsec, collect)) return d.fail("pipe: query report timeout"), false;
+        if (!wait) return push_kick(d), QueryState::kPending;
+        if (!fence_wait(d, fence_emit(d))) return QueryState::kLost;
+        if (!d.mmio.wait(2000 * kMsec, collect)) return d.fail("pipe: query report timeout"), QueryState::kLost;
     }
     value = h->total;
-    return true;
+    return QueryState::kReady;
 }
 
 void shader_destroy(FbDev* self, P::Shader* sh) {

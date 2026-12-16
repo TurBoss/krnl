@@ -6,6 +6,8 @@
 #include "drivers/common/edid.h"
 #include "drivers/common/gpu_util.h"
 #include "drivers/fb_drv.h"
+#include "drivers/intel-i915/mmio.h"
+#include "drivers/intel-i915/state.h"
 
 // Native Intel Gen3 (i915G/GV/GM, i945G/GM/GME, Q35/G33/Q33, Pineview D/M)
 // KMS Modesetting, Primary Ring Buffer (PRB0), Hardware 2D Blitter, 3D Engine with
@@ -15,6 +17,8 @@
 
 namespace fb {
 namespace {
+
+using namespace i915;
 
 // --- Chipset Family ---
 enum class I915Gen : uint8_t {
@@ -140,7 +144,7 @@ uintptr_t i915_dma_va_base() {
 // --- MI Command Opcodes ---
 constexpr uint32_t kMiNoop            = 0x00000000u;
 constexpr uint32_t kMiUserInterrupt   = 0x02u << 23;
-constexpr uint32_t kMiFlush           = (0x04u << 23) | (1u << 1); // Write flush + read/tex invalidate
+constexpr uint32_t kMiFlush           = (0x04u << 23) | (1u << 1) | 1u; // render cache written, instruction and map cache dropped
 constexpr uint32_t kMiStoreDataIndex  = (0x21u << 23) | 1u;        // 3 dwords (len-2 = 1)
 
 // --- 2D Blitter Command Opcodes ---
@@ -371,12 +375,17 @@ struct I915Dev {
     uint32_t     last_tex0_off = 0xFFFFFFFFu, last_tex0_w = 0u, last_tex0_h = 0u;
     uint32_t     last_tex1_off = 0xFFFFFFFFu, last_tex1_w = 0u, last_tex1_h = 0u;
     uint32_t     last_tex_flags = 0xFFFFFFFFu;
+
+    // What the pipe commands sent last
+    bool         pipe_valid = false;
+    Commands     pipe_state;
 };
 
 I915Dev g_i915{};
 
 void i915_invalidate_cache(I915Dev* d) {
     d->cache_valid    = false;
+    d->pipe_valid     = false;
     d->last_ps_key    = 0xFFFFFFFFu;
     d->last_dst_off   = 0xFFFFFFFFu;
     d->last_pitch     = 0xFFFFFFFFu;
@@ -391,18 +400,6 @@ void i915_invalidate_cache(I915Dev* d) {
     d->last_tex1_w    = 0u;
     d->last_tex1_h    = 0u;
     d->last_tex_flags = 0xFFFFFFFFu;
-}
-
-// --- MMIO & Memory Barrier Helpers ---
-inline void i915_mb() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
-
-inline uint32_t r32(uintptr_t mmio, uintptr_t off) {
-    return mmio_r32(mmio, off);
-}
-
-inline void w32(uintptr_t mmio, uintptr_t off, uint32_t v) {
-    mmio_w32(mmio, off, v);
-    i915_mb();
 }
 
 inline uint32_t f32_to_u32(float f) {
@@ -1469,6 +1466,7 @@ void i915_emit_3d_pipeline(I915Dev* d, uint32_t dst_vram_off, uint32_t pitch_px,
     const uint32_t w = d->base.width ? d->base.width : 1024u;
     const uint32_t h = d->base.height ? d->base.height : 768u;
     const uint32_t st = d->state_flags;
+    d->pipe_valid = false;
 
     if (d->last_engine == 1u) {
         i915_ring_emit(d, kMiFlush);
@@ -2004,6 +2002,263 @@ bool i915_hw_bind_shader(FbDev* self, uint32_t stage, uint32_t shader_id) {
     return true;
 }
 
+// --- PipeLevel::kFixed: triangles of the shared T&L layer, clears, textures and blits of the pipe commands ---
+
+// Address of the first pixel of a surface and its pitch in bytes
+bool i915_surface(const I915Dev* d, const pipe::Surface& s, uint32_t& off, uint32_t& pitch) {
+    uint64_t at = s.mem.vram;
+    pitch = s.pitch;
+    if (!s.pitch) {
+        pipe::Texture t;
+        t.fmt = s.fmt, t.target = s.target, t.width = s.tex_width, t.height = s.tex_height, t.depth = s.depth, t.levels = s.levels;
+        const Layout layout(t, d->gen != I915Gen::kI915);
+        at += layout.offset(s.level, s.layer), pitch = layout.pitch;
+    }
+    off = static_cast<uint32_t>(at);
+    return !(pitch & 3u) && pitch <= kMaxPitch && s.width <= kMaxDim && s.height <= kMaxDim && at + uint64_t{pitch} * s.height <= d->base.vram_bytes;
+}
+
+// Part of a w x h target inside the scissor, false: none
+bool i915_clip_rect(const pipe::State& st, uint32_t w, uint32_t h, pipe::Rect& r) {
+    r = {0, 0, w, h};
+    if (!st.scissor_en) return w && h;
+    const pipe::Rect& s = st.scissor;
+    if (s.x >= w || s.y >= h || !s.w || !s.h) return false;
+    r = {s.x, s.y, s.w < w - s.x ? s.w : w - s.x, s.h < h - s.y ? s.h : h - s.y};
+    return true;
+}
+
+// Size of the target, false: none. Without a colour buffer the depth buffer is in its place, and not written as one.
+bool i915_targets(const I915Dev* d, const pipe::Surface& color, const pipe::Surface& zs, pipe::Rect& size, Commands& c) {
+    const pipe::Surface& first = color.valid() ? color : zs;
+    uint32_t off, pitch, formats = color.valid() ? color_format(color.fmt) : color_format(PipeFmt::kB8G8R8A8Unorm);
+    if (!first.valid()) return pipe_decline(d->base, "draw: no target");
+    if (!formats) return pipe_decline(d->base, "draw: colour format", static_cast<uint32_t>(color.fmt));
+    if (!i915_surface(d, first, off, pitch)) return pipe_decline(d->base, "draw: colour buffer", first.width);
+    size = {0, 0, first.width, first.height};
+    c.put(k3dCmdBufInfo), c.put(kBuf3dIdColorBack | pitch), c.put(off);
+    if (zs.valid()) {
+        if (!i915_surface(d, zs, off, pitch)) return pipe_decline(d->base, "draw: depth buffer", zs.width);
+        c.put(k3dCmdBufInfo), c.put(kBuf3dIdDepth | pitch), c.put(off);
+        if (zs.fmt == PipeFmt::kZ24UnormS8Uint) formats |= kDepthFrmt24Fixed8Other;
+        size.w = size.w < zs.width ? size.w : zs.width, size.h = size.h < zs.height ? size.h : zs.height;
+    }
+    constexpr uint32_t kLodClampFirst = 1u << 28, kNoDepthOffset = 1u << 30;
+    c.put(k3dCmdDstBufVars), c.put(kDstOrgHortBiasHalf | kDstOrgVertBiasHalf | kLodClampFirst | formats);
+    c.put(k3dCmdDrawRect), c.put(kNoDepthOffset), c.put(0), c.put((size.h - 1u) << 16 | (size.w - 1u)), c.put(0);
+    c.close(kTargets);
+    return true;
+}
+
+// Sends what the hardware does not have yet; the caller has reserved the space
+constexpr uint32_t kPipeStateDwords = Commands::kMost + sizeof(kInvariant) / 4u + 1u;
+void i915_pipe_state(I915Dev* d, const Commands& c) {
+    const bool all = !d->pipe_valid;
+    // the old target may be a texture now
+    if (all || d->last_engine != 2u || !c.same(d->pipe_state, kTargets)) i915_ring_emit(d, kMiFlush);
+    i915_invalidate_cache(d);
+    if (all)
+        for (const uint32_t v : kInvariant) i915_ring_emit(d, v);
+    for (uint32_t g = 0; g < kGroups; ++g)
+        if (all || !c.same(d->pipe_state, g))
+            for (uint32_t i = c.begin(g); i < c.end[g]; ++i) i915_ring_emit(d, c.dw[i]);
+    d->pipe_state = c, d->pipe_valid = true, d->last_engine = 2u;
+}
+
+// Triangles of verts vertices. vertex(i, put) puts the dwords of one.
+template <typename F>
+bool i915_pipe_tris(I915Dev* d, const Commands& c, uint32_t vtx_dwords, uint32_t verts, F&& vertex) {
+    const uint32_t most = kRingDwords / 2u / vtx_dwords / 3u * 3u;
+    for (uint32_t done = 0; done < verts;) {
+        const uint32_t n = verts - done < most ? verts - done : most;
+        if (!i915_ring_wait_space(d, kPipeStateDwords + 1u + n * vtx_dwords)) return pipe_decline(d->base, "draw: no ring");
+        i915_pipe_state(d, c); // again after each wait, which can end in a reset
+        i915_ring_emit(d, k3dCmdPrimitive | (n * vtx_dwords - 1u));
+        auto put = [d](uint32_t v) { i915_ring_emit(d, v); };
+        for (uint32_t i = 0; i < n; ++i) vertex(done + i, put);
+        i915_ring_commit(d);
+        done += n;
+    }
+    return true;
+}
+
+// Colour, depth and stencil as one rectangle of the 3D engine, with all masks
+bool i915_pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& c) {
+    auto* d = reinterpret_cast<I915Dev*>(self);
+    const bool all = c.mask & abi::kPipeClearNoMasks;
+    const pipe::Surface none{};
+    const pipe::Surface &color = (c.mask & abi::kPipeClearColor) && st.ncolor ? st.color[0] : none;
+    const pipe::Surface &zs = c.mask & (abi::kPipeClearDepth | abi::kPipeClearStencil) ? st.zs : none;
+    if (!color.valid() && !zs.valid()) return true;
+    Commands to;
+    Fragment f;
+    VertexFormat v;
+    pipe::Rect size, clip;
+    if (color.valid()) f.s6 |= kS6Color, f.s5 |= write_disables(all ? 15u : st.blend[0].color_mask);
+    if (zs.valid() && (c.mask & abi::kPipeClearDepth) && (all || st.ds.depth_write)) f.s6 |= kS6DepthTest | kS6DepthWrite;
+    if (zs.fmt == PipeFmt::kZ24UnormS8Uint && (c.mask & abi::kPipeClearStencil)) {
+        f.s5 |= kS5Stencil | uint32_t{c.stencil} << 16 | 0222u << 4; // replace in every case
+        f.modes4 = (f.modes4 & ~255u) | (all ? 255u : st.ds.front.writemask);
+    }
+    if (!i915_targets(d, color, zs, size, to)) return false;
+    if (!i915_clip_rect(st, size.w, size.h, clip)) return true;
+    immediate_state(v, f, to), dynamic_state(f, clip, to);
+    to.close(kMaps), to.close(kSamplers);
+    to.put(k3dCmdPixelShaderConst | 4u), to.put(1), put_constant(to, c.color), to.close(kConstants);
+    Program p(to);
+    p.result({kRegC, 0}), p.finish(), to.close(kProgram);
+    const float x[2] = {static_cast<float>(clip.x), static_cast<float>(clip.x + clip.w)}, y[2] = {static_cast<float>(clip.y), static_cast<float>(clip.y + clip.h)};
+    return i915_pipe_tris(d, to, v.dwords, 6, [&](uint32_t i, auto& put) {
+        const uint32_t corner = i < 3u ? i : i - 2u; // 0 1 2, 1 2 3
+        put(fm::bits(x[corner & 1u])), put(fm::bits(y[corner >> 1])), put(fm::bits(fm::clamp(c.depth, 0.0f, 1.0f))), put(fm::bits(1.0f)), put(0);
+    });
+}
+
+bool i915_draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
+    auto* d = reinterpret_cast<I915Dev*>(self);
+    const pipe::Surface none{};
+    const pipe::Fixed& ff = *st.ff;
+    Commands c;
+    pipe::Rect size, clip;
+    if (!i915_targets(d, st.ncolor ? st.color[0] : none, st.zs, size, c)) return false;
+    if (!i915_clip_rect(st, size.w, size.h, clip)) return true;
+
+    uint32_t units = tnl::tex_units(st), components[kUnits] = {}, projected = 0;
+    if (units >> kUnits) note(self, "another texture unit"), units &= (1u << kUnits) - 1u;
+    VertexFormat v;
+    const bool sum = pipe::color_sum(ff), fog = ff.fog != abi::PipeFog::kOff;
+    if (sum) v.specular();
+    if (fog) v.fog();
+    uint32_t maps[3 * kUnits], samplers[3 * kUnits], n = 0;
+    for (uint32_t u = 0; u < kUnits; ++u) {
+        if (!(units >> u & 1u)) continue;
+        const pipe::TexBinding& tb = st.tex[1][u];
+        if (!texture_ok(tb.tex)) {
+            note(self, "texture of this size or format"), units &= ~(1u << u);
+            continue;
+        }
+        const bool cube = tb.tex.target == PipeTexTarget::kCube;
+        bool q = false;
+        for (uint32_t i = 0; i < b.verts && !q && !cube; ++i) q = b.tex(i, u)[3] != 1.0f;
+        components[u] = q ? 4u : coords(tb.tex.target), projected |= uint32_t{q} << u;
+        v.texture(u, components[u]);
+        texture_state(self, tb, u, d->gen != I915Gen::kI915, maps + n, samplers + n), n += 3u;
+    }
+    Fragment f;
+    fragment_state(self, st, b.fill, size.h, f);
+    immediate_state(v, f, c), dynamic_state(f, clip, c);
+    auto tables = [&](uint32_t cmd, const uint32_t* dw, Group g) {
+        if (n) c.put(cmd | n), c.put(units);
+        for (uint32_t i = 0; i < n; ++i) c.put(dw[i]);
+        c.close(g);
+    };
+    tables(k3dCmdMapState, maps, kMaps), tables(k3dCmdSamplerState, samplers, kSamplers);
+    fragment_constants(st, units, c), c.close(kConstants);
+    fragment_program(st, units, projected, c), c.close(kProgram);
+
+    return i915_pipe_tris(d, c, v.dwords, b.verts, [&](uint32_t i, auto& put) {
+        const tnl::Vertex& t = b.vertex(i);
+        put(fm::bits(t.x)), put(fm::bits(t.y)), put(fm::bits(t.z)), put(fm::bits(t.rhw)), put(t.argb);
+        if (sum) put(t.spec);
+        if (fog) put(fm::bits(static_cast<float>(t.spec >> 24) * (1.0f / 255.0f)));
+        for (uint32_t u = 0; u < kUnits; ++u)
+            for (uint32_t k = 0; k < components[u]; ++k) put(fm::bits(b.tex(i, u)[k]));
+    });
+}
+
+uint64_t i915_pipe_tex_size(FbDev* self, const pipe::Texture& t) {
+    const auto* d = reinterpret_cast<const I915Dev*>(self);
+    const bool depth = t.fmt == PipeFmt::kZ16Unorm || t.fmt == PipeFmt::kZ24UnormS8Uint;
+    if (t.samples > 1 || !(map_format(t.fmt) || depth)) return 0;
+    uint32_t most = kMaxDim, layers = 1;
+    switch (t.target) {
+    case PipeTexTarget::k1D:
+    case PipeTexTarget::k2D:
+    case PipeTexTarget::kRect: break;
+    case PipeTexTarget::k3D: most = kMaxDim3d, layers = kMaxDim3d; break;
+    case PipeTexTarget::kCube:
+        most = kMaxCubeDim, layers = 6;
+        if (!pow2(t.width) || t.height != t.width || t.depth != 6u) return 0;
+        break;
+    default: return 0;
+    }
+    if (t.width > most || t.height > most || t.depth > layers || (depth && (layers > 1u || t.levels > 1u))) return 0;
+    if (t.target == PipeTexTarget::k3D && pipe::fmt_info(t.fmt).compressed) return 0;
+    return Layout(t, d->gen != I915Gen::kI915).size();
+}
+
+// Region of a level in rows of memory order
+bool i915_tex_rows(I915Dev* d, const pipe::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                   uint8_t* data, bool write) {
+    const Layout layout(t, d->gen != I915Gen::kI915);
+    const uint32_t row = (w + layout.block - 1u) / layout.block * layout.bytes, rows = (h + layout.block - 1u) / layout.block;
+    if (t.mem.vram + layout.size() > d->base.vram_bytes) return false;
+    auto* at = const_cast<uint8_t*>(reinterpret_cast<volatile uint8_t*>(d->base.pixels)) + t.mem.vram + layout.offset(level, layer)
+               + y / layout.block * layout.pitch + x / layout.block * layout.bytes;
+    for (uint32_t j = 0; j < rows; ++j, data += row, at += layout.pitch) __builtin_memcpy(write ? at : data, write ? data : at, row);
+    i915_mb();
+    return true;
+}
+
+// The flush of the wait is followed by another one before the next draw, which then reads the texture again
+bool i915_pipe_tex_write(FbDev* self, const pipe::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                         const void* data) {
+    i915_wait_idle(self);
+    return i915_tex_rows(reinterpret_cast<I915Dev*>(self), t, level, layer, x, y, w, h, const_cast<uint8_t*>(static_cast<const uint8_t*>(data)), true);
+}
+
+bool i915_pipe_tex_read(FbDev* self, const pipe::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                        void* data) {
+    i915_wait_idle(self);
+    return i915_tex_rows(reinterpret_cast<I915Dev*>(self), t, level, layer, x, y, w, h, static_cast<uint8_t*>(data), false);
+}
+
+// Copies of one format and size; gpu-srv does the others on the CPU
+bool i915_pipe_blit(FbDev* self, const pipe::Surface& ds, const pipe::Rect& dr, const pipe::Surface& ss, const pipe::Rect& sr,
+                    abi::PipeFilter, bool mirror_x, bool mirror_y) {
+    auto* d = reinterpret_cast<I915Dev*>(self);
+    const pipe::FmtInfo& fi = pipe::fmt_info(ds.fmt);
+    uint32_t dst, dpitch, src, spitch;
+    if (mirror_x || mirror_y || ds.fmt != ss.fmt || dr.w != sr.w || dr.h != sr.h) return pipe_decline(*self, "blit: scaled, mirrored or converting");
+    if (fi.compressed || (fi.bytes != 2u && fi.bytes != 4u)) return pipe_decline(*self, "blit: format", pipe_ev(ds.fmt));
+    if (!i915_surface(d, ds, dst, dpitch) || !i915_surface(d, ss, src, spitch)) return pipe_decline(*self, "blit: layout");
+    if (!dr.w || !dr.h) return true;
+    if (!i915_ring_wait_space(d, 9u)) return pipe_decline(*self, "blit: no ring");
+    if (d->last_engine == 2u) i915_ring_emit(d, kMiFlush), d->cache_valid = false;
+    i915_ring_emit(d, kXySrcCopyBlt | (fi.bytes == 4u ? kBltWriteRgb | kBltWriteAlpha : 0u) | 6u);
+    i915_ring_emit(d, (fi.bytes == 4u ? kBltDepth32 : kBltDepth16) | 0xCCu << 16 | dpitch);
+    i915_ring_emit(d, dr.y << 16 | dr.x), i915_ring_emit(d, (dr.y + dr.h) << 16 | (dr.x + dr.w));
+    i915_ring_emit(d, dst), i915_ring_emit(d, sr.y << 16 | sr.x), i915_ring_emit(d, spitch), i915_ring_emit(d, src);
+    i915_ring_commit(d);
+    d->last_engine = 1u;
+    return true;
+}
+
+void i915_pipe_caps(FbDev*, abi::PipeCaps& c) {
+    c.level = static_cast<uint32_t>(abi::PipeLevel::kFixed);
+    c.features = abi::kPipeFeatHw | abi::kPipeFeatNpot | abi::kPipeFeatTex3d | abi::kPipeFeatTexCube | abi::kPipeFeatCubeFaces | abi::kPipeFeatTexCompressed;
+    c.max_tex_size = kMaxDim, c.max_tex3d_size = kMaxDim3d, c.max_cube_size = kMaxCubeDim;
+    c.max_fs_units = kUnits, c.max_targets = 1, c.max_attribs = pipe::kMaxAttribs;
+    c.max_point_size = c.max_line_width = fm::bits(64.0f), c.max_aniso = 4;
+    c.env_ops = 0xff, c.blend_src = 0x7fff, c.blend_dst = 0x3fff, c.blend_eqs = 0x1f, c.stencil_ops = 0xff;
+    c.tex_wraps = 0x1f; // all but GL_CLAMP
+    c.fixed_flags = abi::kPipeFixedCrossbar | abi::kPipeFixedSepAlpha | abi::kPipeFixedLogicOp | abi::kPipeFixedColorMask | abi::kPipeFixedTwoStencil | abi::kPipeFixedRect;
+    c.target_align = 32; // rows of 64 bytes
+}
+
+uint32_t i915_pipe_fmt_caps(FbDev*, PipeFmt f) {
+    uint32_t c = pipe::fmt_is_vertex(f) ? abi::kFmtCapVertex : 0u; // the CPU reads vertices
+    if (map_format(f)) c |= abi::kFmtCapFilter;
+    if (color_format(f)) c |= abi::kFmtCapRender | abi::kFmtCapBlend;
+    return f == PipeFmt::kZ16Unorm || f == PipeFmt::kZ24UnormS8Uint ? c | abi::kFmtCapRender : c;
+}
+
+void i915_init_pipe(FbDev& b) {
+    b.pipe_caps = i915_pipe_caps, b.pipe_fmt_caps = i915_pipe_fmt_caps;
+    b.pipe_tex_size = i915_pipe_tex_size, b.pipe_tex_write = i915_pipe_tex_write, b.pipe_tex_read = i915_pipe_tex_read;
+    b.pipe_clear = i915_pipe_clear, b.pipe_blit = i915_pipe_blit, b.draw_tris = i915_draw_tris;
+}
+
 const char* i915_chip_name(uint16_t dev_id, I915Gen* out_gen) {
     switch (dev_id) {
         case abi::kPciDevIntelI915G:
@@ -2120,6 +2375,7 @@ FbDev* probe_intel_i915_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.hw_bind_shader          = i915_hw_bind_shader;
     d.base.hw_cursor_set           = i915_hw_cursor_set;
     d.base.hw_cursor_move          = i915_hw_cursor_move;
+    i915_init_pipe(d.base);
 
     // Claim PCI IRQ line for MI_USER_INTERRUPT fence wakeups (safe poll fallback if unavailable).
     if (pinfo.irq != 0u) {
