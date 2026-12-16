@@ -2228,13 +2228,21 @@ const GLubyte* glGetString(GLenum name) {
     if (name == GL_VENDOR)     return reinterpret_cast<const GLubyte*>("krnl");
     if (name == GL_RENDERER)   return reinterpret_cast<const GLubyte*>(ctx().driver[0] ? ctx().driver : "krnl-sw");
     if (name == GL_VERSION)
-        return reinterpret_cast<const GLubyte*>(ctx().glsl ? "2.1 krnl-gl" : "1.5 krnl-gl");
+        return reinterpret_cast<const GLubyte*>(gl30() ? "3.0 krnl-gl" : ctx().glsl ? "2.1 krnl-gl" : "1.5 krnl-gl");
     if (name == GL_SHADING_LANGUAGE_VERSION && ctx().glsl) 
         return reinterpret_cast<const GLubyte*>(glsl_max_version() >= 130u ? "1.30" : "1.20");
     if (name == GL_PROGRAM_ERROR_STRING_ARB && ctx().arb) return reinterpret_cast<const GLubyte*>(arb_error_string());
     if (name == GL_EXTENSIONS) return reinterpret_cast<const GLubyte*>(extension_string());
     set_err(GL_INVALID_ENUM);
     return nullptr;
+}
+
+const GLubyte* glGetStringi(GLenum name, GLuint index) {
+    if (begin_reject()) return nullptr;
+    if (name != GL_EXTENSIONS) return set_err(GL_INVALID_ENUM), nullptr;
+    const char* s = extension_name(index);
+    if (!s) set_err(GL_INVALID_VALUE);
+    return reinterpret_cast<const GLubyte*>(s);
 }
 
 // Float-valued GL 2.1 state without its own query path; returns the number of values, 0 if unknown.
@@ -2692,9 +2700,13 @@ void glGetIntegerv(GLenum pname, GLint* params) {
     } else if (pname == GL_INDEX_MODE || pname == GL_STEREO) {
         params[0] = 0;
     } else if (pname == GL_MAJOR_VERSION) {
-        params[0] = g.glsl ? 2 : 1;
+        params[0] = gl30() ? 3 : g.glsl ? 2 : 1;
     } else if (pname == GL_MINOR_VERSION) {
-        params[0] = g.glsl ? 1 : 5;
+        params[0] = gl30() ? 0 : g.glsl ? 1 : 5;
+    } else if (pname == GL_NUM_EXTENSIONS) {
+        params[0] = static_cast<GLint>(extension_count());
+    } else if (pname == GL_CONTEXT_FLAGS) {
+        params[0] = 0;
     } else {
         set_err(GL_INVALID_ENUM);
     }
@@ -6548,6 +6560,7 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glGetQueryObjectuiv),
         GL_PROC_ALIAS(glGetQueryObjectuivARB, glGetQueryObjectuiv),
         GL_PROC(glGetString),
+        GL_PROC(glGetStringi),
         GL_PROC(glGetTexParameterfv),
         GL_PROC(glHint),
         GL_PROC(glAreTexturesResident),

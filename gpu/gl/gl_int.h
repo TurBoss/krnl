@@ -1272,7 +1272,11 @@ void glsl_draw_elements(GLenum mode, GLsizei count, GLenum type, const void* ind
 // Vertex array objects (gl_vao.cc)
 void arrays_init(GlClientArrays& a, GlTexCoordArray* tex, GlVertexAttrib* attribs); // initial values
 void vao_release();
-const char* extension_string(); // gl_ext.cc
+// gl_ext.cc
+const char* extension_string();
+uint32_t extension_count();
+const char* extension_name(uint32_t i); // null past the last one
+bool gl30(); // the device has everything OpenGL 3.0 requires
 uint32_t max_cube_size(); // 0 without cube maps
 uint32_t max_tex_layers(); // 0 without array textures
 bool vao_is_apple();                    // rules of the bound object: APPLE or ARB

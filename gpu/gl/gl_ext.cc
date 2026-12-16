@@ -135,6 +135,26 @@ bool has(Need n) {
 
 } // namespace
 
+uint32_t extension_count() {
+    uint32_t n = 0;
+    for (const Ext& e : kExts) n += has(e.need);
+    return n;
+}
+
+const char* extension_name(uint32_t i) {
+    for (const Ext& e : kExts)
+        if (has(e.need) && i-- == 0u) return e.name;
+    return nullptr;
+}
+
+bool gl30() {
+    constexpr Need kNeeds[] = {kQuery, kIndepBlend, kDepthFloat, kColorFloat, kSrgb, kPackedFloat, kTexArray, kInteger, kXfb,
+                               kTexLod, kRgtc, kNpot, kTex3d, kCube, kShadow};
+    for (Need n : kNeeds)
+        if (!has(n)) return false;
+    return glsl_max_version() >= 130u && max_samples(ctx()) >= 4u;
+}
+
 const char* extension_string() {
     DynArray<char>& s = ctx().extensions;
     if (s.count) return s.data;

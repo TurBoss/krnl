@@ -512,6 +512,7 @@ void           glFlush(void);
 void           glFinish(void);
 GLenum         glGetError(void);
 const GLubyte* glGetString(GLenum name);
+const GLubyte* glGetStringi(GLenum name, GLuint index);
 void           glGetIntegerv(GLenum pname, GLint* params);
 void           glGetFloatv(GLenum pname, GLfloat* params);
 void           glGetBooleanv(GLenum pname, GLboolean* params);
@@ -2028,6 +2029,58 @@ void   glStencilMaskSeparate(GLenum face, GLuint mask);
 #define GL_COMPRESSED_SIGNED_RED_RGTC1          0x8DBCu
 #define GL_COMPRESSED_RG_RGTC2                  0x8DBDu
 #define GL_COMPRESSED_SIGNED_RG_RGTC2           0x8DBEu
+// Remaining names of GL 3.0
+#define GL_COMPARE_REF_TO_TEXTURE               0x884Eu
+#define GL_CLIP_DISTANCE0                       0x3000u
+#define GL_CLIP_DISTANCE1                       0x3001u
+#define GL_CLIP_DISTANCE2                       0x3002u
+#define GL_CLIP_DISTANCE3                       0x3003u
+#define GL_CLIP_DISTANCE4                       0x3004u
+#define GL_CLIP_DISTANCE5                       0x3005u
+#define GL_CLIP_DISTANCE6                       0x3006u
+#define GL_CLIP_DISTANCE7                       0x3007u
+#define GL_MAX_CLIP_DISTANCES                   0x0D32u
+#define GL_NUM_EXTENSIONS                       0x821Du
+#define GL_CONTEXT_FLAGS                        0x821Eu
+#define GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT  0x0001u
+#define GL_MAX_VARYING_COMPONENTS               0x8B4Bu
+#define GL_SAMPLER_1D_ARRAY                     0x8DC0u
+#define GL_SAMPLER_2D_ARRAY                     0x8DC1u
+#define GL_SAMPLER_1D_ARRAY_SHADOW              0x8DC3u
+#define GL_SAMPLER_2D_ARRAY_SHADOW              0x8DC4u
+#define GL_SAMPLER_CUBE_SHADOW                  0x8DC5u
+#define GL_UNSIGNED_INT_VEC2                    0x8DC6u
+#define GL_UNSIGNED_INT_VEC3                    0x8DC7u
+#define GL_UNSIGNED_INT_VEC4                    0x8DC8u
+#define GL_INT_SAMPLER_1D                       0x8DC9u
+#define GL_INT_SAMPLER_2D                       0x8DCAu
+#define GL_INT_SAMPLER_3D                       0x8DCBu
+#define GL_INT_SAMPLER_CUBE                     0x8DCCu
+#define GL_INT_SAMPLER_1D_ARRAY                 0x8DCEu
+#define GL_INT_SAMPLER_2D_ARRAY                 0x8DCFu
+#define GL_UNSIGNED_INT_SAMPLER_1D              0x8DD1u
+#define GL_UNSIGNED_INT_SAMPLER_2D              0x8DD2u
+#define GL_UNSIGNED_INT_SAMPLER_3D              0x8DD3u
+#define GL_UNSIGNED_INT_SAMPLER_CUBE            0x8DD4u
+#define GL_UNSIGNED_INT_SAMPLER_1D_ARRAY        0x8DD6u
+#define GL_UNSIGNED_INT_SAMPLER_2D_ARRAY        0x8DD7u
+#define GL_COLOR_ATTACHMENT16                   0x8CF0u
+#define GL_COLOR_ATTACHMENT17                   0x8CF1u
+#define GL_COLOR_ATTACHMENT18                   0x8CF2u
+#define GL_COLOR_ATTACHMENT19                   0x8CF3u
+#define GL_COLOR_ATTACHMENT20                   0x8CF4u
+#define GL_COLOR_ATTACHMENT21                   0x8CF5u
+#define GL_COLOR_ATTACHMENT22                   0x8CF6u
+#define GL_COLOR_ATTACHMENT23                   0x8CF7u
+#define GL_COLOR_ATTACHMENT24                   0x8CF8u
+#define GL_COLOR_ATTACHMENT25                   0x8CF9u
+#define GL_COLOR_ATTACHMENT26                   0x8CFAu
+#define GL_COLOR_ATTACHMENT27                   0x8CFBu
+#define GL_COLOR_ATTACHMENT28                   0x8CFCu
+#define GL_COLOR_ATTACHMENT29                   0x8CFDu
+#define GL_COLOR_ATTACHMENT30                   0x8CFEu
+#define GL_COLOR_ATTACHMENT31                   0x8CFFu
+#define GL_INDEX                                0x8222u
 #define GL_RED_SNORM                            0x8F90u
 #define GL_RG_SNORM                             0x8F91u
 #define GL_RGB_SNORM                            0x8F92u
