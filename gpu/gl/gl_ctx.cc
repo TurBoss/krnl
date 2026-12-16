@@ -2384,7 +2384,7 @@ int get_float_state(GLenum pname, GLfloat* p) {
     case GL_POLYGON_MODE:
         return p[0] = static_cast<float>(g.poly_mode_front), p[1] = static_cast<float>(g.poly_mode_back), 2;
     case GL_PROVOKING_VERTEX:              return p[0] = static_cast<float>(g.provoking), 1;
-    case GL_QUADS_FOLLOW_PROVOKING_VERTEX_CONVENTION: return p[0] = 0.0f, 1;
+    case GL_QUADS_FOLLOW_PROVOKING_VERTEX_CONVENTION: return p[0] = 0.0f, !(g.core && gl33()); // not in core profiles since 3.3
     case GL_INDEX_BITS:                    return p[0] = 0.0f, 1;
     case GL_ATTRIB_STACK_DEPTH:            return p[0] = static_cast<float>(g.attrib_stack.count), 1;
     case GL_MODELVIEW_STACK_DEPTH:         return p[0] = static_cast<float>(g.mv_top + 1u), 1;
@@ -2497,6 +2497,7 @@ int get_float_state(GLenum pname, GLfloat* p) {
     }
     case GL_MAX_PIXEL_MAP_TABLE: p[0] = static_cast<float>(kMaxPixelMapTable); return 1;
     case GL_MAX_TEXTURE_LOD_BIAS: p[0] = kMaxTexLodBias; return 1;
+    case GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT: return p[0] = static_cast<float>(max_aniso()), max_aniso() != 0u;
     case GL_VERTEX_ARRAY_COUNT_EXT: return p[0] = static_cast<float>(g.va_count[0]), 1;
     case GL_NORMAL_ARRAY_COUNT_EXT: return p[0] = static_cast<float>(g.va_count[1]), 1;
     case GL_COLOR_ARRAY_COUNT_EXT: return p[0] = static_cast<float>(g.va_count[2]), 1;
@@ -3454,7 +3455,6 @@ void glTexParameterfv(GLenum target, GLenum pname, const GLfloat* v) {
     case GL_DEPTH_TEXTURE_MODE:
         if ((ok = e == GL_LUMINANCE || e == GL_INTENSITY || e == GL_ALPHA || e == GL_RED)) t.depth_mode = e;
         break;
-    case GL_TEXTURE_MAX_ANISOTROPY_EXT: ok = v[0] >= 1.0f; break;
     case GL_TEXTURE_SWIZZLE_R: case GL_TEXTURE_SWIZZLE_G: case GL_TEXTURE_SWIZZLE_B: case GL_TEXTURE_SWIZZLE_A:
         if ((ok = ctx().glsl && swizzle_ok(e))) t.swizzle[pname - GL_TEXTURE_SWIZZLE_R] = e;
         break;
@@ -3497,7 +3497,6 @@ void glGetTexParameterfv(GLenum target, GLenum pname, GLfloat* params) {
     case GL_TEXTURE_MAX_LEVEL:    *params = static_cast<float>(t.max_level); break;
     case GL_GENERATE_MIPMAP:      *params = t.auto_mips ? 1.0f : 0.0f; break;
     case GL_DEPTH_TEXTURE_MODE:   *params = static_cast<float>(t.depth_mode); break;
-    case GL_TEXTURE_MAX_ANISOTROPY_EXT: *params = 1.0f; break;
     case GL_TEXTURE_SWIZZLE_R: case GL_TEXTURE_SWIZZLE_G: case GL_TEXTURE_SWIZZLE_B: case GL_TEXTURE_SWIZZLE_A:
     case GL_TEXTURE_SWIZZLE_RGBA: {
         if (!ctx().glsl) return set_err(GL_INVALID_ENUM);

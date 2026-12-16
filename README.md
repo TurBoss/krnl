@@ -31,6 +31,7 @@ Responsibilities kept in the HAL are strictly minimal:
 A minimal, ISA-specific microkernel built on top of the HAL contract. It provides:
 - Address space and memory protection primitives
 - Thread/execution contexts and scheduling (see [docs/scheduling.md](docs/scheduling.md) and [docs/power-management.md](docs/power-management.md))
+- Debugging of user processes (see [docs/debugging.md](docs/debugging.md))
 - Capability-based, fast-path IPC
 - IRQ and MMIO delegation to user-space servers
 

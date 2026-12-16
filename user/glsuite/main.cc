@@ -1868,6 +1868,37 @@ extern "C" int main(int argc, char** argv) {
             glUseProgram(0), glDeleteShader(vs), glDeleteProgram(p);
         }
 
+        if (ext && strstr(ext, "GL_EXT_texture_filter_anisotropic")) {
+            // Stripes squeezed 16:1 along their length: grey with trilinear filtering, distinct with 16 samples
+            const char* fs_s = "#version 120\nuniform sampler2D t;\nvoid main() { gl_FragColor = texture2D(t, gl_FragCoord.xy / vec2(256.0, 16.0)); }\n";
+            const GLuint fs = glCreateShader(GL_FRAGMENT_SHADER), p = glCreateProgram();
+            glShaderSource(fs, 1, &fs_s, nullptr), glCompileShader(fs);
+            glAttachShader(p, fs), glLinkProgram(p), glUseProgram(p);
+            static uint8_t img[256 * 256 * 4];
+            for (int i = 0; i < 256 * 256 * 4; ++i) img[i] = (i / 4 & 2) ? 255 : 0;
+            GLuint tex = 0;
+            glGenTextures(1, &tex), glBindTexture(GL_TEXTURE_2D, tex);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_GENERATE_MIPMAP, GL_TRUE);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 256, 256, 0, GL_RGBA, GL_UNSIGNED_BYTE, img);
+            float most = 0.0f;
+            glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &most);
+            int spread[2];
+            for (int k = 0; k < 2; ++k) {
+                glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, k ? most : 1.0f);
+                glRecti(0, 0, 256, 16);
+                uint8_t row[256 * 4];
+                glReadPixels(0, 8, 256, 1, GL_RGBA, GL_UNSIGNED_BYTE, row);
+                int lo = 255, hi = 0;
+                for (int x = 8; x < 248; ++x) lo = row[x * 4] < lo ? row[x * 4] : lo, hi = row[x * 4] > hi ? row[x * 4] : hi;
+                spread[k] = hi - lo;
+            }
+            ok = most >= 2.0f && spread[0] < 32 && spread[1] > (most >= 16.0f ? 160 : spread[0]) && glGetError() == GL_NO_ERROR;
+            if (!ok) printf("  contrast %d without, %d with %d samples\n", spread[0], spread[1], static_cast<int>(most));
+            check("anisotropic_filter", ok);
+            glUseProgram(0), glDeleteTextures(1, &tex), glDeleteShader(fs), glDeleteProgram(p);
+        }
+
         if (ext && strstr(ext, "GL_ARB_texture_multisample") && strstr(ext, "GL_EXT_transform_feedback")) {
             // One pixel covered sample by sample: a vertex shader records its samples, a fragment shader shows them
             constexpr int kSteps = 8;

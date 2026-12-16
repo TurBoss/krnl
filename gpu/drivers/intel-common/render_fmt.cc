@@ -17,6 +17,7 @@ enum : uint16_t {
     kR32G32B32A32Float = 0, kR32G32B32A32Sint = 1, kR32G32B32A32Uint = 2, kR32G32B32Float = 64, kR32G32B32Sint = 65,
     kR32G32B32Uint = 66, kR16G16B16A16Unorm = 128, kR16G16B16A16Snorm = 129, kR16G16B16A16Sint = 130,
     kR16G16B16A16Uint = 131, kR16G16B16A16Float = 132, kR32G32Float = 133, kR32G32Sint = 134, kR32G32Uint = 135, kR16G16B16A16Sscaled = 147,
+    kR32G32FloatLd = 151,
     kB8G8R8A8Unorm = 192, kB8G8R8A8Srgb = 193, kR10G10B10A2Unorm = 194, kR10G10B10A2Uint = 196, kR8G8B8A8Unorm = 199, kR8G8B8A8Srgb = 200,
     kR8G8B8A8Snorm = 201, kR8G8B8A8Sint = 202,
     kR8G8B8A8Uint = 203, kR16G16Unorm = 204, kR16G16Snorm = 205, kR16G16Sint = 206, kR16G16Uint = 207,
@@ -112,6 +113,15 @@ const FmtMap& map(PipeFmt f) { return kMap[f < PipeFmt::kCount ? static_cast<uin
 } // namespace
 
 uint32_t fmt_tex(PipeFmt f) { return map(f).tex; }
+
+// gather4 of 32 bit RG formats cannot select green: the format for ld messages has it in blue (crocus_state.c), and in alpha.
+// Its ones are floats.
+bool gather_surface(HwSurf& s) {
+    if (s.format != kR32G32Float && s.format != kR32G32Sint && s.format != kR32G32Uint) return false;
+    s.format = kR32G32FloatLd;
+    for (uint8_t& c : s.swizzle) c = c == 5 ? 6 : c == 6 ? 0 : c == 7 ? 1 : c;
+    return true;
+}
 uint32_t fmt_vtx(PipeFmt f) { return map(f).vtx; }
 bool fmt_render(PipeFmt f) { return map(f).render; }
 bool fmt_filter(PipeFmt f) { return map(f).filter; }
