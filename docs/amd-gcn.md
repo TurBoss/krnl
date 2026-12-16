@@ -171,6 +171,9 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
   kBackColor outputs. Without one, SPI_PS_INPUT_CNTL routes the front colour.
 - **Colour clamp:** an FS variant clamps the outputs of float and normalized targets other than
   UNORM to [0, 1] (v_max / v_min, NaN to 0). The CB clamps UNORM targets itself.
+- **FragCoord:** x and z come from the SPI as given. y = POS_Y * s5 + s4, where the PS user
+  SGPRs s4 and s5 hold the pipe::coord_rows offset and scale (kPipeRsFragCoordLowerLeft,
+  coord_row). w = 1 / POS_W, since POS_W_FLOAT holds clip w (as in radeonsi's frag_coord_w_rcp).
 - **Polygon stipple:** an FS variant, one per filled face (kGcnFsStippleFront / Back), reads
   bit x % 32 of row y % 32 from a stipple V# after the scratch V# in the FS texture table.
   The rows are stored bit-reversed and in target row order; with kPipeRsFragCoordLowerLeft

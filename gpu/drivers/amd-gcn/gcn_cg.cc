@@ -3061,8 +3061,13 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
         }
         for (uint32_t i = 0; i < n_in; ++i) {
             const S::Io& in = ir.inputs[i];
-            if (in.sem == S::Sem::kFragCoord) {
-                for (uint8_t c = 0; c < 4; ++c) g.copy(R(g.io_reg(g.in_vr, i, c)), R(g.fixed(Rc::kV, 2u + c)));
+            if (in.sem == S::Sem::kFragCoord) { // y = POS_Y * s5 + s4 (pipe::coord_rows), w = 1 / POS_W
+                const Opd ty = g.tv();
+                g.copy(R(g.io_reg(g.in_vr, i, 0)), R(g.fixed(Rc::kV, 2u)));
+                g.valu(VOp::kMulF, ty, R(g.fixed(Rc::kS, 5)), R(g.fixed(Rc::kV, 3u)));
+                g.valu(VOp::kAddF, R(g.io_reg(g.in_vr, i, 1)), R(g.fixed(Rc::kS, 4)), ty);
+                g.copy(R(g.io_reg(g.in_vr, i, 2)), R(g.fixed(Rc::kV, 4u)));
+                g.valu(VOp::kRcp, R(g.io_reg(g.in_vr, i, 3)), R(g.fixed(Rc::kV, 5u)));
                 continue;
             }
             if (in.sem == S::Sem::kFrontFace) {

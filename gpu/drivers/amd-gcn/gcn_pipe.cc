@@ -1475,13 +1475,15 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
                                                    // SCRATCH_EN: wave offset in s7
     };
     pm4_set_sh_reg_seq(emit, kShSpiPgmLoPs, ps_pgm, 4u);
+    // s4, s5: FragCoord.y offset and scale
+    const P::CoordRows fc = P::coord_rows(st.rs.flags, st.rs.coord_row, fb_h);
     const uint32_t ps_ud[6] = {
         static_cast<uint32_t>(fs_tex_mc & 0xFFFFFFFFu),
         static_cast<uint32_t>(fs_tex_mc >> 32),
         static_cast<uint32_t>(fs_cb_mc & 0xFFFFFFFFu),
         static_cast<uint32_t>(fs_cb_mc >> 32),
-        0u,
-        0u,
+        f32_bits(fc.offset),
+        f32_bits(fc.scale),
     };
     pm4_set_sh_reg_seq(emit, kShSpiUserDataPs0, ps_ud, 6u);
 
