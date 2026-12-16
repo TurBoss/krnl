@@ -364,7 +364,8 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
   Chaitin-Briggs colouring over a dynamically sized interference graph, for registers of one or more GRFs.
   Thread payload registers are free after their last use. Message payloads and responses are registers of
   several GRFs; a payload that ends the thread goes to g112 and up. A write without an execution mask inside
-  flow control conflicts with every value that waiting channels still hold.
+  flow control conflicts with every value that waiting channels still hold. Messages of SIMD16 programs do the
+  same, because their registers hold other channels than a value in the same place does.
 - **Spilling** (`spill.cc`): when a register finds no place, colouring runs again with fixed message registers
   and six value registers set aside. The values with the lowest use count per conflict (loops weigh 8 times)
   live in scratch memory. Five of the registers cache spilled values within a basic block, the sixth is the

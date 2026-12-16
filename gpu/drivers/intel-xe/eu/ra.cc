@@ -350,6 +350,9 @@ const char* allocate(Vec<VInst>& code, const Vec<VReg>& regs, uint32_t payload, 
     if (!live.resize(L.out.words) || !G.cost.resize(N.nv)) return "out of memory";
     Spans span;
     if (!span.init(code, N, L)) return kNoMem;
+    bool wide = false;
+    for (const VReg& r : regs) wide |= r.kind == RegKind::kValue && r.size > 1;
+    auto message = [&](uint32_t x) { return x < N.nv && regs[x].kind != RegKind::kValue; };
     uint32_t weight = 1;
     for (const VInst& v : code) {
         if (v.i.op == Op::kDo && weight < 1u << 15) weight <<= 3;
@@ -371,9 +374,12 @@ const char* allocate(Vec<VInst>& code, const Vec<VReg>& regs, uint32_t payload, 
                     last = x;
                 };
                 for_bits(live.data(), live.size(), conflict);
-                if (v.i.nomask)
-                    for (uint32_t x = 0; x < N.base.size(); ++x)
-                        if (x != v.vd && span.across(x, static_cast<uint32_t>(b))) E.add(v.vd, x);
+                // NoMask writes reach the disabled channels of values that span this block, and so do 16 channel messages:
+                // their channels are not where a value in the same registers has them.
+                for (uint32_t x = 0; x < N.base.size(); ++x)
+                    if (x != v.vd && (v.i.nomask || (wide && (message(v.vd) || message(x)))) &&
+                        span.across(x, static_cast<uint32_t>(b)))
+                        E.add(v.vd, x);
                 if (v.i.exec > 8 || is_send(v.i.op))
                     for (uint32_t s = 0; s < 3; ++s)
                         if (halves_overlap(v, s, N)) N.src(v, s, conflict);
