@@ -343,7 +343,8 @@ struct StageState {
 };
 
 // Push buffer: eu::Program::push vec4s gathered from the constant buffers and the driver values.
-bool push_constants(Batch& b, const eu::Program& p, const HwCbuf* cb, const uint32_t drv[4], uint32_t& out) {
+// copied: the command streamer fills in some of them
+bool push_constants(Batch& b, const eu::Program& p, const HwCbuf* cb, const uint32_t drv[4], uint32_t& out, bool& copied) {
     if (!p.push_regs) return true;
     uint32_t* q = nullptr;
     out = b.alloc(p.push_regs * 32, 32, &q);
@@ -364,6 +365,7 @@ bool push_constants(Batch& b, const eu::Program& p, const HwCbuf* cb, const uint
         } else if (c.addr) {
             // UBO data in VRAM: copied by the command streamer ahead of the constant fetch
             // UNVERIFIED: visibility to the push constant fetch after the CS-stall / constant-invalidate PIPE_CONTROL
+            copied = true;
             for (uint32_t w = 0; w < 4; ++w) {
                 MI_COPY_MEM_MEM m;
                 m.DestinationMemoryAddress = out + 16 * k + 4 * w;
@@ -618,7 +620,7 @@ bool scratch_ready(Device& d, const DrawSetup& s) {
     return true;
 }
 
-bool emit_draw(Device& d, Batch& b, const DrawSetup& s) {
+bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next) {
     Render& r = *d.r3d;
     if (!s.vs || !s.fs) return false;
     const eu::Program& vs = s.vs->prog;
@@ -633,7 +635,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s) {
         if (!q) return false;
     }
     uint32_t scratch = 0;
-    {
+    if (!next) {
         uint32_t* q = nullptr;
         scratch = b.alloc(16, 16, &q);
     }
@@ -645,56 +647,58 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s) {
     if (!nq) return false;
     fill_rss(nq, null_surf, true);
 
-    // pipeline flush, then state base addresses (iris_emit_end_of_pipe_sync around STATE_BASE_ADDRESS)
-    end_of_pipe(b, scratch, true);
-    STATE_BASE_ADDRESS sba;
-    sba.GeneralStateBaseAddressModifyEnable = sba.SurfaceStateBaseAddressModifyEnable = true;
-    sba.DynamicStateBaseAddressModifyEnable = sba.IndirectObjectBaseAddressModifyEnable = true;
-    sba.InstructionBaseAddressModifyEnable = true;
-    sba.GeneralStateMOCS = sba.StatelessDataPortAccessMOCS = sba.SurfaceStateMOCS = sba.DynamicStateMOCS = kMocs;
-    sba.IndirectObjectMOCS = sba.InstructionMOCS = sba.BindlessSurfaceStateMOCS = kMocs;
-    sba.BindlessSamplerStateMOCS = kMocs;
-    sba.InstructionBaseAddress = r.kernels.gtt;
-    sba.GeneralStateBufferSizeModifyEnable = sba.DynamicStateBufferSizeModifyEnable = true;
-    sba.IndirectObjectBufferSizeModifyEnable = sba.InstructionBuffersizeModifyEnable = true;
-    sba.GeneralStateBufferSize = sba.DynamicStateBufferSize = 0xfffff;
-    sba.IndirectObjectBufferSize = sba.InstructionBufferSize = 0xfffff;
-    if (uint32_t* x = put_cmd(b, sba)) b.reloc_cmd(x + 4), b.reloc_cmd(x + 6); // chunk start
-    PIPE_CONTROL inv;
-    inv.CommandStreamerStallEnable = true, inv.TextureCacheInvalidationEnable = true;
-    inv.ConstantCacheInvalidationEnable = true, inv.StateCacheInvalidationEnable = true;
-    inv.VFCacheInvalidationEnable = true, inv.L3ReadOnlyCacheInvalidationEnable = true;
-    inv.PostSyncOperation = PIPE_CONTROL::WriteImmediateData;
-    pipe_control(b, inv, scratch);
+    if (!next) {
+        // pipeline flush, then state base addresses (iris_emit_end_of_pipe_sync around STATE_BASE_ADDRESS)
+        end_of_pipe(b, scratch, true);
+        STATE_BASE_ADDRESS sba;
+        sba.GeneralStateBaseAddressModifyEnable = sba.SurfaceStateBaseAddressModifyEnable = true;
+        sba.DynamicStateBaseAddressModifyEnable = sba.IndirectObjectBaseAddressModifyEnable = true;
+        sba.InstructionBaseAddressModifyEnable = true;
+        sba.GeneralStateMOCS = sba.StatelessDataPortAccessMOCS = sba.SurfaceStateMOCS = sba.DynamicStateMOCS = kMocs;
+        sba.IndirectObjectMOCS = sba.InstructionMOCS = sba.BindlessSurfaceStateMOCS = kMocs;
+        sba.BindlessSamplerStateMOCS = kMocs;
+        sba.InstructionBaseAddress = r.kernels.gtt;
+        sba.GeneralStateBufferSizeModifyEnable = sba.DynamicStateBufferSizeModifyEnable = true;
+        sba.IndirectObjectBufferSizeModifyEnable = sba.InstructionBuffersizeModifyEnable = true;
+        sba.GeneralStateBufferSize = sba.DynamicStateBufferSize = 0xfffff;
+        sba.IndirectObjectBufferSize = sba.InstructionBufferSize = 0xfffff;
+        if (uint32_t* x = put_cmd(b, sba)) b.reloc_cmd(x + 4), b.reloc_cmd(x + 6); // chunk start
+        PIPE_CONTROL inv;
+        inv.CommandStreamerStallEnable = true, inv.TextureCacheInvalidationEnable = true;
+        inv.ConstantCacheInvalidationEnable = true, inv.StateCacheInvalidationEnable = true;
+        inv.VFCacheInvalidationEnable = true, inv.L3ReadOnlyCacheInvalidationEnable = true;
+        inv.PostSyncOperation = PIPE_CONTROL::WriteImmediateData;
+        pipe_control(b, inv, scratch);
 
-    // context-level state, re-emitted per batch (iris_init_render_context)
-    T3DSTATE_DRAWING_RECTANGLE dr;
-    dr.ClippedDrawingRectangleXMax = s.fb_width - 1, dr.ClippedDrawingRectangleYMax = s.fb_height - 1;
-    put_cmd(b, dr);
-    T3DSTATE_SAMPLE_PATTERN sp;
-    sp._1xSample0XOffset = sp._1xSample0YOffset = 0.5f;
-    put_cmd(b, sp);
-    put_cmd(b, T3DSTATE_AA_LINE_PARAMETERS{});
-    put_cmd(b, T3DSTATE_WM_CHROMAKEY{});
-    put_cmd(b, T3DSTATE_WM_HZ_OP{});
-    put_cmd(b, T3DSTATE_POLY_STIPPLE_OFFSET{});
-    // push constant split of iris_init_render_context: VS 0/6, HS 6/6, DS 12/6, GS 18/6, PS 24/8 KB
-    {
-        T3DSTATE_PUSH_CONSTANT_ALLOC_VS a0;
-        a0.ConstantBufferOffset = 0, a0.ConstantBufferSize = 6;
-        put_cmd(b, a0);
-        T3DSTATE_PUSH_CONSTANT_ALLOC_HS a1;
-        a1.ConstantBufferOffset = 6, a1.ConstantBufferSize = 6;
-        put_cmd(b, a1);
-        T3DSTATE_PUSH_CONSTANT_ALLOC_DS a2;
-        a2.ConstantBufferOffset = 12, a2.ConstantBufferSize = 6;
-        put_cmd(b, a2);
-        T3DSTATE_PUSH_CONSTANT_ALLOC_GS a3;
-        a3.ConstantBufferOffset = 18, a3.ConstantBufferSize = 6;
-        put_cmd(b, a3);
-        T3DSTATE_PUSH_CONSTANT_ALLOC_PS a4;
-        a4.ConstantBufferOffset = 24, a4.ConstantBufferSize = 8;
-        put_cmd(b, a4);
+        // context-level state, re-emitted per batch (iris_init_render_context)
+        T3DSTATE_DRAWING_RECTANGLE dr;
+        dr.ClippedDrawingRectangleXMax = s.fb_width - 1, dr.ClippedDrawingRectangleYMax = s.fb_height - 1;
+        put_cmd(b, dr);
+        T3DSTATE_SAMPLE_PATTERN sp;
+        sp._1xSample0XOffset = sp._1xSample0YOffset = 0.5f;
+        put_cmd(b, sp);
+        put_cmd(b, T3DSTATE_AA_LINE_PARAMETERS{});
+        put_cmd(b, T3DSTATE_WM_CHROMAKEY{});
+        put_cmd(b, T3DSTATE_WM_HZ_OP{});
+        put_cmd(b, T3DSTATE_POLY_STIPPLE_OFFSET{});
+        // push constant split of iris_init_render_context: VS 0/6, HS 6/6, DS 12/6, GS 18/6, PS 24/8 KB
+        {
+            T3DSTATE_PUSH_CONSTANT_ALLOC_VS a0;
+            a0.ConstantBufferOffset = 0, a0.ConstantBufferSize = 6;
+            put_cmd(b, a0);
+            T3DSTATE_PUSH_CONSTANT_ALLOC_HS a1;
+            a1.ConstantBufferOffset = 6, a1.ConstantBufferSize = 6;
+            put_cmd(b, a1);
+            T3DSTATE_PUSH_CONSTANT_ALLOC_DS a2;
+            a2.ConstantBufferOffset = 12, a2.ConstantBufferSize = 6;
+            put_cmd(b, a2);
+            T3DSTATE_PUSH_CONSTANT_ALLOC_GS a3;
+            a3.ConstantBufferOffset = 18, a3.ConstantBufferSize = 6;
+            put_cmd(b, a3);
+            T3DSTATE_PUSH_CONSTANT_ALLOC_PS a4;
+            a4.ConstantBufferOffset = 24, a4.ConstantBufferSize = 8;
+            put_cmd(b, a4);
+        }
     }
 
     // viewport, depth range, scissor
@@ -735,7 +739,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s) {
     put_cmd(b, vpp);
 
     // URB: VS only (intel_get_urb_config)
-    {
+    if (!next) {
         T3DSTATE_URB_VS u;
         u.VSNumberofURBEntries = vs_urb_entries(), u.VSURBEntryAllocationSize = kUrbRows - 1;
         u.VSURBStartingAddress = kPushKb / 8;
@@ -782,9 +786,10 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s) {
         const uint32_t vdrv[4] = {base, 0, 0, 0};
         const bool ll = s.rs.flags & abi::kPipeRsFragCoordLowerLeft;
         const uint32_t fdrv[4] = {fbits(ll ? -1.0f : 1.0f), fbits(ll ? static_cast<float>(s.fb_height) : 0.0f), 0, 0};
-        if (!push_constants(b, vs, s.cb[0], vdrv, st[0].push) || !push_constants(b, fs, s.cb[1], fdrv, st[1].push))
+        bool copied = false;
+        if (!push_constants(b, vs, s.cb[0], vdrv, st[0].push, copied) || !push_constants(b, fs, s.cb[1], fdrv, st[1].push, copied))
             return false;
-        if (vs.push_regs || fs.push_regs) {
+        if (copied) {
             // the copies above must land before the constant fetch
             PIPE_CONTROL pc;
             pc.CommandStreamerStallEnable = true, pc.ConstantCacheInvalidationEnable = true;
@@ -812,9 +817,11 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s) {
         T3DSTATE_BINDING_TABLE_POINTERS_PS bp;
         bp.PointertoPSBindingTable = st[1].bt;
         put_cmd(b, bp);
-        PIPE_CONTROL rtc; // render target binding changes (iris, I:5893)
-        rtc.RenderTargetCacheFlushEnable = true, rtc.StallAtPixelScoreboard = true;
-        put_cmd(b, rtc);
+        if (!next) {
+            PIPE_CONTROL rtc; // render target binding changes (iris, I:5893)
+            rtc.RenderTargetCacheFlushEnable = true, rtc.StallAtPixelScoreboard = true;
+            put_cmd(b, rtc);
+        }
         if (st[0].nsamp) {
             T3DSTATE_SAMPLER_STATE_POINTERS_VS sv;
             sv.PointertoVSSamplerState = st[0].samplers;
@@ -826,7 +833,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s) {
             put_cmd(b, sps);
         }
     }
-    {
+    if (!next) {
         T3DSTATE_MULTISAMPLE ms;
         ms.PixelLocation = T3DSTATE_MULTISAMPLE::CENTER;
         put_cmd(b, ms);
@@ -1010,7 +1017,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s) {
     }
 
     // depth buffer; D16 needs the HiZ plane optimisation off (Wa_14010455700, Wa_1806527549)
-    {
+    if (!next) {
         const bool d16 = s.has_depth && s.depth.format == T3DSTATE_DEPTH_BUFFER::D16_UNORM;
         if (r.d16 != static_cast<int8_t>(d16)) {
             end_of_pipe(b, scratch, true);
@@ -1085,19 +1092,22 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s) {
         put_cmd(b, p);
     }
     if (s.count_end) depth_count(b, s.count_end);
-    // gen12: the constant state pointers must not be reused by the next batch (iris_batch.c)
-    PIPE_CONTROL fin;
-    fin.IndirectStatePointersDisable = true, fin.StallAtPixelScoreboard = true, fin.CommandStreamerStallEnable = true;
-    put_cmd(b, fin);
     if (st[0].bt >= 0x10000 || st[1].bt >= 0x10000) return false;
     return !b.oom;
 }
 
+// gen12: the constant state pointers must not be reused by the next batch (iris_batch.c)
+void emit_finish(Batch& b) {
+    PIPE_CONTROL fin;
+    fin.IndirectStatePointersDisable = true, fin.StallAtPixelScoreboard = true, fin.CommandStreamerStallEnable = true;
+    put_cmd(b, fin);
+}
+
 // The flush and invalidation at the start of every draw batch make the stores visible to it.
-bool emit_store(Batch& b, uint64_t va, uint64_t pitch, const void* data, uint32_t row, uint32_t rows) {
+bool emit_store(Batch& b, uint64_t va, uint64_t pitch, const void* data, uint32_t row, uint32_t rows, bool first) {
     constexpr uint32_t kHeader = 3, kMaxQwords = 510; // per command, the limit xe_migrate.c uses
     uint32_t* q = nullptr;
-    end_of_pipe(b, b.alloc(16, 16, &q), true);
+    if (first) end_of_pipe(b, b.alloc(16, 16, &q), true);
     const auto* s = static_cast<const uint8_t*>(data);
     for (uint32_t r = 0; r < rows; ++r, va += pitch) {
         uint64_t at = va;

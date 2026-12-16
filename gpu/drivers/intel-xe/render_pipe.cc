@@ -210,7 +210,7 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s) {
         if (a.location >= P::kMaxAttribs) continue;
         HwElem& e = s.elem[a.location];
         const P::FmtInfo& fi = P::fmt_info(a.fmt);
-        e.vb = a.slot, e.offset = a.offset, e.format = fmt_vtx(a.fmt), e.comps = fi.comps;
+        e.vb = a.slot, e.offset = a.offset, e.format = fmt_vtx(a.fmt), e.comps = fi.comps, e.bytes = fi.bytes;
         e.integer = fi.kind == P::kUint || fi.kind == P::kSint, e.bgra = fi.bgra;
         s.elem_valid[a.location] = true;
     }
@@ -225,6 +225,128 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s) {
     return true;
 }
 
+// Open draws share a batch until its state reaches this size (binding tables stay below 64 KB).
+constexpr uint32_t kOpenBatchState = 32 * 1024;
+
+using Range = OpenDraws::Range;
+
+// Textures with several levels only exist as shadows, which draws do not write.
+Range range_of(const HwSurf& s) {
+    const uint32_t rows = s.qpitch > s.height ? s.qpitch : s.height;
+    return {s.addr, s.addr + uint64_t{s.pitch} * (s.tiled_y ? (rows + 31) & ~31u : rows) * (s.depth ? s.depth : 1)};
+}
+bool meet(const Range& a, const Range& b) { return a.start < b.end && b.start < a.end; }
+bool same_surf(const HwSurf& a, const HwSurf& b) {
+    return a.addr == b.addr && a.format == b.format && a.pitch == b.pitch && a.width == b.width && a.height == b.height &&
+           a.tiled_y == b.tiled_y;
+}
+
+// Undoes a partly written addition to a batch
+struct BatchMark {
+    size_t cmd, state, relocs;
+    explicit BatchMark(const Batch& b) : cmd(b.cmd.size()), state(b.state.size()), relocs(b.relocs.size()) {}
+    void rewind(Batch& b) const { b.oom = !(b.cmd.resize(cmd) && b.state.resize(state) && b.relocs.resize(relocs)); }
+};
+
+// A draw without depth or stencil tests leaves the buffers of the draws before it bound, if they cover its targets.
+void keep_zs(const OpenDraws& o, DrawSetup& s) {
+    if (!o.open) return;
+    auto covers = [&](const HwSurf& z) { return z.width >= s.fb_width && z.height >= s.fb_height; };
+    if (!s.has_depth && o.has_depth && covers(o.depth)) s.has_depth = true, s.depth = o.depth, s.ds.depth_test = s.ds.depth_write = false;
+    if (!s.has_stencil && o.has_stencil && covers(o.stencil)) s.has_stencil = true, s.stencil = o.stencil, s.ds.stencil = false;
+}
+
+bool same_targets(const OpenDraws& o, const DrawSetup& s) {
+    if (o.nrt != s.nrt || o.has_depth != s.has_depth || o.has_stencil != s.has_stencil) return false;
+    for (uint32_t i = 0; i < s.nrt; ++i)
+        if (!same_surf(o.rt[i], s.rt[i])) return false;
+    return (!s.has_depth || same_surf(o.depth, s.depth)) && (!s.has_stencil || same_surf(o.stencil, s.stencil));
+}
+
+// The open draws write into r
+bool draws_write(const OpenDraws& o, const Range& r) {
+    for (uint32_t i = 0; i < o.nrt; ++i)
+        if (o.rt[i].addr && meet(range_of(o.rt[i]), r)) return true;
+    return (o.has_depth && meet(range_of(o.depth), r)) || (o.has_stencil && meet(range_of(o.stencil), r));
+}
+
+bool draws_read(const OpenDraws& o, const Range& r) {
+    for (const Range& x : o.reads)
+        if (meet(x, r)) return true;
+    return false;
+}
+
+// Bytes of a vertex buffer the draw fetches
+Range vertex_range(const DrawSetup& s, uint32_t vb) {
+    const HwVb& v = s.vb[vb];
+    const Range all{v.addr, v.addr + v.size};
+    uint64_t first, last, tail = 0;
+    if (v.divisor) {
+        first = s.draw.base_instance, last = first + (s.draw.instances ? s.draw.instances - 1 : 0) / v.divisor;
+    } else if (!s.draw.indexed) {
+        first = s.draw.first, last = first + (s.draw.count ? s.draw.count - 1 : 0);
+    } else {
+        const int64_t lo = int64_t{s.draw.min_index} + s.draw.base_vertex, hi = int64_t{s.draw.max_index} + s.draw.base_vertex;
+        if (s.draw.max_index == 0xffffffffu || lo < 0) return all;
+        first = static_cast<uint64_t>(lo), last = static_cast<uint64_t>(hi);
+    }
+    for (uint32_t l = 0; l < P::kMaxAttribs; ++l)
+        if (const HwElem& e = s.elem[l]; s.elem_valid[l] && e.vb == vb && e.offset + e.bytes > tail) tail = e.offset + e.bytes;
+    const uint64_t a = v.addr + first * v.stride, b = v.addr + last * v.stride + tail;
+    return {a < all.end ? a : all.end, b < all.end ? b : all.end};
+}
+
+// Memory the draw reads, appended to out
+bool read_ranges(const DrawSetup& s, gpu::Vec<Range>& out) {
+    bool ok = true;
+    auto add = [&](const Range& r) {
+        if (r.start == r.end) return;
+        if (!out.empty() && out.back().start <= r.start && r.start <= out.back().end) { // streamed data
+            if (r.end > out.back().end) out.back().end = r.end;
+            return;
+        }
+        ok = out.push(r) && ok;
+    };
+    for (uint32_t i = 0; i < P::kMaxVertexBuffers; ++i)
+        if (s.vb[i].addr) add(vertex_range(s, i));
+    if (s.edge_flags) add({s.edge.addr, s.edge.addr + s.edge.size});
+    if (s.draw.indexed) {
+        const uint64_t a = s.ib_addr + uint64_t{s.draw.first} * s.ib_bytes, e = s.ib_addr + s.ib_size;
+        const uint64_t b = a + uint64_t{s.draw.count} * s.ib_bytes;
+        add({a < e ? a : e, b < e ? b : e});
+    }
+    for (uint32_t stg = 0; stg < P::kStages; ++stg) {
+        for (uint32_t b = 0; b < P::kMaxCbufs; ++b)
+            if (s.cb[stg][b].addr) add({s.cb[stg][b].addr, s.cb[stg][b].addr + s.cb[stg][b].bytes});
+        for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u)
+            if (s.tex[stg][u].addr) add(range_of(s.tex[stg][u]));
+    }
+    return ok;
+}
+
+// Adds the draw to the open batch, or to a new one where it cannot follow the draws in there.
+bool append_draw(Device& d, const DrawSetup& s) {
+    OpenDraws& o = d.r3d->od;
+    gpu::Vec<Range> reads;
+    if (!read_ranges(s, reads)) return false;
+    bool next = o.open && same_targets(o, s) && o.draws.state.size() * 4 < kOpenBatchState;
+    for (const Range& r : reads) next = next && !draws_write(o, r);
+    if (o.open && !next && !draws_submit(d)) return false;
+    const BatchMark at(o.draws);
+    if (!emit_draw(d, o.draws, s, next)) { // the draws before it stay complete
+        at.rewind(o.draws);
+        if (!next) d.r3d->d16 = -1;
+        return false;
+    }
+    o.open = true;
+    o.nrt = s.nrt, o.depth = s.depth, o.stencil = s.stencil, o.has_depth = s.has_depth, o.has_stencil = s.has_stencil;
+    for (uint32_t i = 0; i < s.nrt; ++i) o.rt[i] = s.rt[i];
+    for (const Range& r : reads)
+        if (o.reads.empty() || r.start < o.reads.back().start || r.end > o.reads.back().end)
+            if (!o.reads.push(r)) return draws_submit(d);
+    return true;
+}
+
 bool draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     Device& d = dev(self);
     if (!d.r3d || !d.r3d->ok || !st.vs) return false;
@@ -233,10 +355,10 @@ bool draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     if (!s) return false;
     ++d.r3d->serial;
     bool ok = setup_draw(d, st, dr, *s) && scratch_ready(d, *s);
-    Batch b;
     XeQuery* q = st.count_samples ? d.r3d->query : nullptr;
     if (q) s->count = true, s->count_begin = q->counted ? 0 : q->open.gtt, s->count_end = q->open.gtt + 8;
-    ok = ok && emit_draw(d, b, *s) && render_submit(d, b);
+    if (ok) keep_zs(d.r3d->od, *s);
+    ok = ok && append_draw(d, *s) && (!q || draws_submit(d));
     if (ok && q) q->counted = true, q->open.seqno = request_seqno(*d.rcs);
     if (ok)
         for (uint32_t i = 0; i < st.ncolor; ++i)
@@ -343,6 +465,7 @@ bool mono_hook(FbDev* self, uint32_t dst_off, uint32_t pitch_px, uint32_t x, uin
 // Writes in order with the draws, without waiting for them: the data travels in the batch.
 bool write_rows_hook(FbDev* self, uint64_t dst, uint64_t pitch, const void* data, uint32_t row, uint32_t rows) {
     constexpr uint64_t kMaxStore = 16 * 1024; // the command streamer stores slower than a draw copies
+    constexpr uint64_t kMaxOpenWrites = 256 * 1024;
     Device& d = dev(self);
     if (!row || !rows) return true;
     if (pitch < row && rows > 1) return false;
@@ -357,10 +480,16 @@ bool write_rows_hook(FbDev* self, uint64_t dst, uint64_t pitch, const void* data
     }
     if (!before_gpu_write(d, m)) return false;
     const uint64_t va = d.scanout.gtt + dst;
-    Batch b;
-    const bool store = !((dst | pitch | row) & 3) && uint64_t{row} * rows <= kMaxStore;
-    if (store ? !emit_store(b, va, pitch, s, row, rows) || !render_submit(d, b) : !rect_upload(d, va, pitch, s, row, rows))
+    if (!((dst | pitch | row) & 3) && uint64_t{row} * rows <= kMaxStore) {
+        OpenDraws& o = d.r3d->od;
+        const Range r{va, va + span};
+        if ((o.open && (draws_read(o, r) || draws_write(o, r))) || o.writes.cmd.size() * 4 > kMaxOpenWrites)
+            if (!draws_submit(d)) return false;
+        const BatchMark at(o.writes);
+        if (!emit_store(o.writes, va, pitch, s, row, rows, !o.writes.cmd.size())) return at.rewind(o.writes), false;
+    } else if (!rect_upload(d, va, pitch, s, row, rows)) {
         return false;
+    }
     shadows_gpu_wrote(d, m);
     return true;
 }
@@ -384,7 +513,7 @@ bool sync_read_hook(FbDev* self, uint32_t vram_off, uint32_t, uint32_t, uint32_t
 
 void flush_hook(FbDev* self) {
     Device& d = dev(self);
-    if (d.rcs && d.rcs->ok) (void)request_flush(*d.rcs);
+    if (d.rcs && d.rcs->ok && (!d.r3d || draws_submit(d))) (void)request_flush(*d.rcs);
 }
 
 void wait_idle_hook(FbDev* self) {

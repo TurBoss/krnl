@@ -78,15 +78,17 @@ uint32_t Batch::put(const void* data, uint32_t bytes, uint32_t align) {
 
 bool engine_order(Device& d, Engine& next) {
     Engine* other = &next == d.rcs ? d.bcs : d.rcs;
-    return !other || !other->ok || engine_idle(*other);
+    return !other || !other->ok || (other == d.rcs ? render_idle(d) : engine_idle(*other));
 }
 
 bool gpu_idle(Device& d) {
     bool ok = true;
     if (d.bcs && d.bcs->ok) ok &= engine_idle(*d.bcs);
-    if (d.rcs && d.rcs->ok) ok &= engine_idle(*d.rcs);
+    if (d.rcs && d.rcs->ok) ok &= render_idle(d);
     return ok;
 }
+
+bool render_idle(Device& d) { return (!d.r3d || draws_submit(d)) && engine_idle(*d.rcs); }
 
 void cpu_write(volatile uint8_t* p, const uint8_t* s, uint32_t bytes) {
     uint32_t i = 0;
@@ -103,9 +105,25 @@ void cpu_write(volatile uint8_t* p, const uint8_t* s, uint32_t bytes) {
 bool submit(Device& d, Batch& b);
 
 bool render_submit(Device& d, Batch& b) {
-    if (submit(d, b)) return true;
+    if (draws_submit(d) && submit(d, b)) return true;
     d.r3d->d16 = -1; // the batch may not have programmed what emit_draw recorded
     return false;
+}
+
+bool draws_submit(Device& d) {
+    OpenDraws& o = d.r3d->od;
+    bool ok = true;
+    if (o.writes.cmd.size()) {
+        ok = submit(d, o.writes);
+        o.writes.reset();
+    }
+    if (!o.open) return ok;
+    o.open = false;
+    emit_finish(o.draws);
+    ok = submit(d, o.draws) && ok;
+    o.draws.reset(), o.reads.clear();
+    if (!ok) d.r3d->d16 = -1;
+    return ok;
 }
 
 bool submit(Device& d, Batch& b) {
@@ -166,6 +184,7 @@ XeShader* shader_create(Device& d, const gpu::shader::Module& ir, const eu::CgOp
         gpu::destroy(s);
         return nullptr;
     }
+    (void)draws_submit(d); // the next batch invalidates the instruction cache
     volatile uint32_t* p = reinterpret_cast<volatile uint32_t*>(cpu_ptr(d, r.kernels.lmem + s->ksp));
     for (size_t i = 0; i < s->prog.code.size(); ++i) p[i] = abi::cpu_to_le32(s->prog.code[i]);
     wmb();
@@ -174,7 +193,7 @@ XeShader* shader_create(Device& d, const gpu::shader::Module& ir, const eu::CgOp
 
 void shader_destroy(Device& d, XeShader* s) {
     if (!s) return;
-    (void)engine_idle(*d.rcs); // the kernel may still execute
+    (void)render_idle(d); // the kernel may still execute
     d.r3d->kheap.release(s->ksp, s->size);
     gpu::destroy(s);
 }

@@ -114,7 +114,7 @@ uint64_t image_offset(const P::Texture& t, const Layout& y, uint32_t l, uint32_t
 
 void shadow_free(Device& d, Shadow* s) {
     if (!s) return;
-    (void)engine_idle(*d.rcs);
+    (void)render_idle(d);
     if (s->mem) lmem_free(d, s->mem);
     gpu::destroy(s);
 }
@@ -338,8 +338,8 @@ HwSurf rt_surf(const Device& d, const P::Surface& s) {
     return h;
 }
 
-const Shadow* tiled_newer(Device& d, uint64_t vram, uint32_t pitch, uint32_t bytes) {
-    const Shadow* s = d.blt_tiled && d.bcs->ok ? current_color(d, vram, pitch, bytes) : nullptr;
+Shadow* tiled_newer(Device& d, uint64_t vram, uint32_t pitch, uint32_t bytes) {
+    Shadow* s = d.blt_tiled && d.bcs->ok ? current_color(d, vram, pitch, bytes) : nullptr;
     return s && !s->src_valid ? s : nullptr;
 }
 
@@ -366,7 +366,7 @@ bool color_target(Device& d, const P::Surface& s, bool discard, HwSurf& out) {
         if (!(t = create_tiled(d, s, ShadowKind::kColor, bytes))) return true; // no memory: linear
     }
     t->last_use = d.r3d->serial;
-    t->shadow_valid = true, t->src_valid = false;
+    t->shadow_valid = true, t->src_valid = false, t->small_reads = 0;
     out.addr = t->mem.gtt, out.pitch = t->pitch, out.tiled_y = true;
     return true;
 }
