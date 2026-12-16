@@ -169,6 +169,8 @@ MEASURED on the G86 (tgt17): it differs from the ideal rectangle coverage that p
 `general-line-smooth-coverage` (255 at (0,1), 127 expected; each 1/4-pixel segment adds a full pixel) and
 `general-line-smooth-stipple` (24/94/24 at (9,1), 0/127/0 expected; stipple edges are blurred over about a pixel)
 fail. These are expected hardware coverage differences, not regressions. The software pipe computes exact coverage.
+Mesa nv50 programs the same state (LINE_WIDTH, LINE_SMOOTH_ENABLE, MULTISAMPLE_ENABLE 0 for single-sample targets),
+so it gets the same coverage; an in-driver analytic AA-line conversion (like Mesa's draw aaline stage) is not planned.
 
 ## 5. Programs
 
