@@ -113,11 +113,22 @@ instructions). They are not corrected, as step 5 removes them.
 
 | Drivers | Change |
 |---|---|
-| matrox-mga, ati-radeon, intel-i915, amd-r300, amd-r600, intel-i965 | old hooks become the one draw function |
+| matrox-mga, ati-radeon, intel-i915 | old hooks become the one draw function |
+| amd-r300, amd-r600, intel-i965 | old hooks are replaced by the pipe |
 | nv-tesla, nv-fermi, amd-gcn, virtio-gpu | old hooks are removed, they have the pipe |
 | intel-xe, intel-gen6 | none |
 
-amd-r300, amd-r600 and intel-i965 have programmable hardware and can get shaders later.
+amd-r300, amd-r600 and intel-i965 have programmable hardware and get the pipe like the other cards with shaders. None of
+them compiles the shader IR today. Their drivers translate fragment programs line by line from TGSI text, without flow
+control, and have no vertex shaders. What is missing, with rough sizes in lines of code:
+
+| Driver | Shader compiler | Pipe hooks and state | Note |
+|---|---|---|---|
+| amd-r300 | vertex and fragment programs, two fragment instruction sets (R300, R500): 3000 | 2500 | no integers, flow control on R500 only |
+| amd-r600 | VLIW5 instruction groups, clauses, control flow stack, register allocation: 3500 | 3000 | no code generator of another driver fits; instruction encoding is there |
+| intel-i965 | `intel-xe/eu` encodes Gfx4 and Gfx4.5, but selects no code for them: 1000 for messages, payloads and flow control, and 1000 for the programs that set up, clip and split primitives | 2000 with ring and memory | `intel-common` starts at Gen6; the simulator of the shader tests can be extended |
+
+The sizes are estimates from nv-tesla and amd-gcn (compilers of 2700 and 3300 lines, 3300 and 2800 for the hooks).
 
 ## Steps
 
