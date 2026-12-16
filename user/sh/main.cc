@@ -2613,6 +2613,16 @@ bool sh_exec_path(abi::IoRing& ring, const char* name, ShBuf& path);
     sh_print(ring, cons_fd, shm_id, shm_buf, rc == 0 ? "[sh] debug OK\n" : "[sh] debug FAIL\n");
 }
 
+[[gnu::noinline]] void run_waittest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
+    static constexpr char kMod[] = "polltest";
+    const int32_t tid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
+                                                           reinterpret_cast<uintptr_t>(kMod),
+                                                           sizeof(kMod) - 1, 0, 268));
+    const int32_t rc = (tid >= 0) ? wait_retry(ring, tid) : -1;
+    sh_print(ring, cons_fd, shm_id, shm_buf,
+             rc == 0 ? "[sh] poll_waits OK\n" : "[sh] poll_waits FAIL\n");
+}
+
 [[gnu::noinline]] void run_cxxtest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
     static constexpr char kMod[] = "cxxtest";
     const int32_t tid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
@@ -2642,6 +2652,9 @@ LoadWindow load_window(abi::IoRing& ring, uint32_t shm_id, const char* shm_buf) 
     }
     return w.va ? w : LoadWindow{shm_id, 1536u, 2560u, shm_buf + 2560};
 }
+
+// The debugger may attach to any process; other programs never get kCapSuper from the shell.
+uint32_t sh_program_caps(const char* path) { return cmd_eq(path, "/boot/dbg") ? ~0u : 0u; }
 
 [[gnu::noinline]] int32_t spawn_file_elf_bg(abi::IoRing& ring, uint32_t shm_id, char* shm_buf,
                                             const char* path, const char* args,
@@ -2686,7 +2699,7 @@ LoadWindow load_window(abi::IoRing& ring, uint32_t shm_id, const char* shm_buf) 
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, mapped_va, static_cast<uint32_t>(map_len), 0, 251));
         return -1;
     }
-    abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, 0,
+    abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, sh_program_caps(path),
                                 reinterpret_cast<uintptr_t>(elf_buf),
                                 static_cast<uint32_t>(rtot),
                                 2u | abi::kSpawnElfBuf, 250);
@@ -3645,7 +3658,7 @@ LoadWindow load_window(abi::IoRing& ring, uint32_t shm_id, const char* shm_buf) 
 // A yield can immediately return on SMP while the new server is still
 // probing hardware on another CPU. Wait for its endpoint to appear.
 int32_t open_device_when_ready(abi::IoRing& ring, const char* path, uint32_t flags) {
-    for (unsigned i = 0; i < 100; ++i) {
+    for (unsigned i = 0; i < 1000; ++i) {
         const int32_t fd = open_retry(ring, path, flags);
         if (fd != abi::kErrNoEnt) return fd;
         (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 87));
@@ -4736,7 +4749,7 @@ int32_t sh_launch(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const ShWor
     if (pipeline && cmd_eq(name, "upper")) return sh_spawn_module(ring, "hello", nullptr, 4, infile, outfile, errfile);
     ShText path;
     if (!sh_exec_path(ring, name, path)) return abi::kErrNoEnt;
-    if (pipeline && starts_with(path.p, "/boot/")) {
+    if (pipeline && starts_with(path.p, "/boot/") && !sh_program_caps(path.p)) {
         ShText tail;
         size_t need = 1;
         for (size_t i = 1; i < words.count; ++i) need += usr::cstr_len(words.words[i]) + 1;
@@ -5558,6 +5571,8 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         run_tasktest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "filetest")) {
         run_filetest(ring, cons_fd, shm_id, shm_buf);
+    } else if (cmd_eq(cmd, "waittest")) {
+        run_waittest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "pthreadtest")) {
         run_pthreadtest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "debugtest")) {
@@ -7219,11 +7234,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "filetest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "pthreadtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "debugtest");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "waittest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "nstest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "rootfstest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "net2test");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cxxtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "ext2test");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf,
+            "dbg -c 'b main' -c c -c bt -c 's 3' -c 'd main' -c c /ext2/bin/env");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "libctest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "pcitest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "hidtest");

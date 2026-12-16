@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "common/ready_files.h"
 #include "common/ring_client.h"
 #include "parport.h"
 #include "usr/usr.h"
@@ -20,6 +21,7 @@ public:
 
     uint32_t size() const { return len_; }
     bool empty() const { return len_ == 0; }
+    bool full() const { return len_ >= limit_; }
     char at(uint32_t i) const { return buf_[(head_ + i) & (cap_ - 1u)]; }
     char back() const { return at(len_ - 1u); }
 
@@ -270,7 +272,27 @@ public:
         for (uint32_t i = 0; i < kReserved; ++i) (void)add(true);
     }
 
+    // The events of an open file that are true now
+    uint32_t events(uint32_t fid) const {
+        const uint32_t idx = (fid - 1u) / 3u, role = (fid - 1u) % 3u;
+        if (fid == 0 || idx >= ptys_.size() || !ptys_[idx]->used) return abi::kPollHup;
+        const Pty& p = *ptys_[idx];
+        if (role == kCtl) return abi::kPollIn | abi::kPollOut;
+        if (p.hup) return abi::kPollHup | (role == kSlave || !p.s2m.empty() ? uint32_t{abi::kPollIn} : 0u);
+        const bool in = role == kMaster ? !p.s2m.empty() : p.raw ? !p.m2s.empty() : p.line_ready() || (p.eof && p.eof_bytes == 0);
+        const bool out = role == kMaster ? !p.m2s.full() : !p.s2m.full();
+        return (in ? uint32_t{abi::kPollIn} : 0u) | (out ? uint32_t{abi::kPollOut} : 0u);
+    }
+
     uint32_t handle(const abi::IpcMsg& msg, char* client_page) {
+        const uint32_t status = answer(msg, client_page);
+        if (!usr::msg_nonblock(msg) || msg.len == 0) return status;
+        const bool nothing = status == 0 && msg.op == static_cast<uint32_t>(abi::OpCode::kRead) && (msg.fid - 1u) % 3u == kMaster;
+        return nothing || status == static_cast<uint32_t>(abi::kErrAgain) ? static_cast<uint32_t>(abi::kErrWouldBlock) : status;
+    }
+
+private:
+    uint32_t answer(const abi::IpcMsg& msg, char* client_page) {
         if (msg.op == static_cast<uint32_t>(abi::OpCode::kOpen)) return open(msg);
         if (msg.fid == 0) return static_cast<uint32_t>(abi::kErrBadFd);
         const uint32_t idx = (msg.fid - 1u) / 3u, role = (msg.fid - 1u) % 3u;
@@ -301,7 +323,6 @@ public:
         return static_cast<uint32_t>(got);
     }
 
-private:
     static constexpr uint32_t kReserved = 2; // pts 0 and 1 are fixed for term and the self-tests
     static constexpr uint32_t kMaster = 0, kSlave = 1, kCtl = 2;
     static constexpr uint32_t kInputLimit = 64u * 1024u, kOutputLimit = 1024u * 1024u;
@@ -554,7 +575,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                               sizeof(kCtlPath) - 1, 0, 107));
     const int32_t ep_pts = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                               reinterpret_cast<uintptr_t>(kPtsPath),
-                                                              sizeof(kPtsPath) - 1, abi::kServePrefix | abi::kServeTerminal, 108));
+                                                              sizeof(kPtsPath) - 1, abi::kServePrefix | abi::kServeTerminal | abi::kServePoll, 108));
     const int32_t ep_lp = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                              reinterpret_cast<uintptr_t>(kLpPath),
                                                              sizeof(kLpPath) - 1, 0, 111));
@@ -563,7 +584,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                                 sizeof(kLpCtlPath) - 1, 0, 112));
     const int32_t ep_tty = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                               reinterpret_cast<uintptr_t>(kTtyPath),
-                                                              sizeof(kTtyPath) - 1, abi::kServeTerminal, 114));
+                                                              sizeof(kTtyPath) - 1, abi::kServeTerminal | abi::kServePoll, 114));
 
     parport::ParPort lp0{};
     if (dev.io_port != 0) (void)parport::probe(lp0);
@@ -625,7 +646,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (!uarts[i].present) continue;
         uarts[i].ep_data = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                               reinterpret_cast<uintptr_t>(kTtySPaths[i]),
-                                                              10, abi::kServeTerminal, static_cast<uint32_t>(120 + i * 2)));
+                                                              10, abi::kServeTerminal | abi::kServePoll, static_cast<uint32_t>(120 + i * 2)));
         uarts[i].ep_ctl = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                              reinterpret_cast<uintptr_t>(kTtySCtlPaths[i]),
                                                              13, 0, static_cast<uint32_t>(121 + i * 2)));
@@ -643,7 +664,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     // init uses /dev/cons as the signal that the UART banner is complete.
     const int32_t ep = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                           reinterpret_cast<uintptr_t>(kPath),
-                                                          sizeof(kPath) - 1, abi::kServeTerminal, 101));
+                                                          sizeof(kPath) - 1, abi::kServeTerminal | abi::kServePoll, 101));
     usr::init_heap(&ring);
     PtyTable ptys;
     ptys.init(ring);
@@ -762,6 +783,22 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         }
     };
 
+    auto uart_of = [&](uint32_t endpoint) -> UartPort& {
+        for (size_t i = 1; i < kMaxUarts; ++i)
+            if (uarts[i].present && static_cast<int32_t>(endpoint) == uarts[i].ep_data) return uarts[i];
+        return uarts[0];
+    };
+    usr::ReadyFiles polled;
+    auto events_of = [&](uint32_t endpoint, uint32_t fid) -> uint32_t {
+        if (static_cast<int32_t>(endpoint) == ep_pts) return ptys.events(fid);
+        return abi::kPollOut | (rx_has_line(uart_of(endpoint)) ? uint32_t{abi::kPollIn} : 0u);
+    };
+    auto input_polled = [&](const UartPort& u) {
+        return (u.ep_data >= 0 && polled.waiting_for(static_cast<uint32_t>(u.ep_data), abi::kPollIn)) ||
+               (&u == &uarts[0] && (polled.waiting_for(static_cast<uint32_t>(ep), abi::kPollIn) ||
+                                    polled.waiting_for(static_cast<uint32_t>(ep_tty), abi::kPollIn)));
+    };
+
     abi::IpcMsg msg;
     for (;;) {
         drain_klog();
@@ -772,10 +809,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (!uarts[i].present) continue;
             drain_uart_rx(uarts[i]);
             reply_parked(uarts[i]);
-            parked = parked || !uarts[i].parked.empty();
+            parked = parked || !uarts[i].parked.empty() || input_polled(uarts[i]);
         }
+        polled.update(ring, events_of);
         // The console IRQ ends the wait so the 16-byte receive FIFO is drained in time. With
-        // reads parked, a timeout keeps input working where that IRQ is missing or silent.
+        // reads or polls waiting, a timeout keeps input working where that IRQ is missing or silent.
         abi::Sqe recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny,
                                       reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 102);
         if (irq_ok == 0) {
@@ -791,6 +829,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         // Kernel lines logged before this request was sent print before its text.
         drain_klog();
         if (r > 0) {
+            if (msg.op == static_cast<uint32_t>(abi::OpCode::kPoll)) {
+                polled.add(ring, msg, events_of(usr::msg_endpoint(msg), msg.fid));
+                continue;
+            }
+            const bool nonblock = usr::msg_nonblock(msg);
+            if (msg.op == static_cast<uint32_t>(abi::OpCode::kClose) && msg.fid != 0) polled.closed(msg);
             char* client_page = usr::map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
             if (msg.shm_id && !client_page) {
                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0, abi::kErrInval, 104));
@@ -802,18 +846,19 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 return op == static_cast<uint32_t>(abi::OpCode::kClose) ? static_cast<uint32_t>(abi::kErrOk)
                                                                          : static_cast<uint32_t>(abi::kErrNotImpl);
             };
-            if (static_cast<int32_t>(msg.reserved) == ep_pts) {
+            if (static_cast<int32_t>(usr::msg_endpoint(msg)) == ep_pts) {
                 reply_status = ptys.handle(msg, client_page);
+                polled.update(ring, events_of);
                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
                                                    0, 0, reply_status, 103));
                 continue;
             } else {
                 // Match /dev/consctl or /dev/ttyS<0..3>ctl
                 int32_t ctl_u = -1;
-                if (static_cast<int32_t>(msg.reserved) == ep_ctl) ctl_u = 0;
+                if (static_cast<int32_t>(usr::msg_endpoint(msg)) == ep_ctl) ctl_u = 0;
                 else {
                     for (size_t i = 0; i < kMaxUarts; ++i) {
-                        if (uarts[i].present && static_cast<int32_t>(msg.reserved) == uarts[i].ep_ctl) {
+                        if (uarts[i].present && static_cast<int32_t>(usr::msg_endpoint(msg)) == uarts[i].ep_ctl) {
                             ctl_u = static_cast<int32_t>(i);
                             break;
                         }
@@ -924,14 +969,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     } else {
                         reply_status = other_op(msg.op);
                     }
+                    polled.update(ring, events_of);
                     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
                                                        0, 0, reply_status, 103));
                     continue;
                 }
             }
-            if (static_cast<int32_t>(msg.reserved) == ep_lp ||
-                static_cast<int32_t>(msg.reserved) == ep_lpctl) {
-                const bool is_ctl = (static_cast<int32_t>(msg.reserved) == ep_lpctl);
+            if (static_cast<int32_t>(usr::msg_endpoint(msg)) == ep_lp ||
+                static_cast<int32_t>(usr::msg_endpoint(msg)) == ep_lpctl) {
+                const bool is_ctl = (static_cast<int32_t>(usr::msg_endpoint(msg)) == ep_lpctl);
                 if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
                     if (msg.file_offset > 0) {
                         reply_status = 0u;
@@ -1001,16 +1047,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                    0, 0, reply_status, 113));
                 continue;
             }
-            (void)ep;
-            (void)ep_tty;
-            size_t data_u = 0;
-            for (size_t i = 1; i < kMaxUarts; ++i) {
-                if (uarts[i].present && static_cast<int32_t>(msg.reserved) == uarts[i].ep_data) {
-                    data_u = i;
-                    break;
-                }
-            }
-            UartPort& u = uarts[data_u];
+            UartPort& u = uart_of(usr::msg_endpoint(msg));
+            const bool console = &u == &uarts[0];
             if (msg.op == static_cast<uint32_t>(abi::OpCode::kIsatty)) {
                 reply_status = 1u;
             } else if (msg.op != static_cast<uint32_t>(abi::OpCode::kRead) &&
@@ -1022,11 +1060,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 } else {
                     drain_uart_rx(u);
                     // Interactive reads wait for input in order, without holding up other clients.
-                    if (data_u == 0 && msg.file_offset == 1 && (!rx_has_line(u) || !u.parked.empty()) &&
+                    const bool waits = !rx_has_line(u) || !u.parked.empty();
+                    if (console && msg.file_offset == 1 && waits && !nonblock &&
                         u.parked.push({msg.req_id, msg.shm_id, msg.shm_offset, msg.len})) {
                         continue;
                     }
-                    reply_status = rx_take(u, client_page + msg.shm_offset, msg.len);
+                    reply_status = waits && nonblock ? static_cast<uint32_t>(abi::kErrWouldBlock)
+                                                     : rx_take(u, client_page + msg.shm_offset, msg.len);
+                    polled.update(ring, events_of);
                 }
             } else {
                 const char* src = client_page ? client_page + msg.shm_offset : msg.data;
@@ -1034,7 +1075,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 if (!client_page && n > sizeof(msg.data)) {
                     n = sizeof(msg.data);
                 }
-                if (u.raw && data_u != 0) {
+                if (u.raw && !console) {
                     for (size_t i = 0; i < n; ++i) hw_putc_raw(u.dev, src[i], &u.stage);
                 } else {
                     hw_write(u.dev, src, n, &u.stage);
