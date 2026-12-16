@@ -1234,6 +1234,13 @@ void glsl_tex_delete(GlTexture& t);
 // Mip image (of a cube face) stored apart from the mip chain: its one-level pipe texture and size, 0 for none
 uint32_t glsl_tex_stored(const GlTexture& t, uint32_t level, uint32_t face, uint32_t& w, uint32_t& h, uint32_t& d);
 void tex_pipe_refresh(GlTexture& t);
+// Where the image of a level (of a cube face) lives, in the mip chain or apart from it; false if undefined
+struct TexPlace {
+    uint32_t handle, level, w, h, d;
+    abi::PipeFmt fmt;
+    bool     stored; // apart from the chain, where a cube face has no layer
+};
+bool tex_place(const GlTexture& t, uint32_t level, uint32_t face, TexPlace& o);
 // Compressed textures (gl_compress.cc)
 abi::PipeFmt comp_fmt(GLint internalformat);  // kNone unless an S3TC format
 uint32_t comp_query_formats(GLint* out);      // GL_COMPRESSED_TEXTURE_FORMATS, returns their count

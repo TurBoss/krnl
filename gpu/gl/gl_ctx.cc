@@ -3786,7 +3786,8 @@ void glMultiTexCoord4f(GLenum target, GLfloat s, GLfloat t, GLfloat r, GLfloat q
 
 void glGenTextures(GLsizei n, GLuint* textures) {
     if (begin_reject()) return;
-    if (!textures || n <= 0) return;
+    if (n < 0) return set_err(GL_INVALID_VALUE);
+    if (!textures) return;
     GlContext& g = ctx();
     GLsizei out = 0;
     for (size_t i = 0; i < g.textures.count && out < n; ++i) {
@@ -3805,7 +3806,8 @@ void glGenTextures(GLsizei n, GLuint* textures) {
 
 void glDeleteTextures(GLsizei n, const GLuint* textures) {
     if (begin_reject()) return;
-    if (!textures || n <= 0) return;
+    if (n < 0) return set_err(GL_INVALID_VALUE);
+    if (!textures) return;
     GlContext& g = ctx();
     flush_tris();
     flush_cs();
@@ -3983,7 +3985,7 @@ bool glint::tex_image_args(uint32_t k, bool proxy, GLint level, GLint internalfo
         (border && (width < 2 || (k != kTgt1D && k != kTgt1DArray && height < 2) || (k == kTgt3D && depth < 2))))
         return set_err(GL_INVALID_VALUE), false;
     // Depth and depth/stencil data go into either depth base format (like Mesa's texture_formats_agree)
-    if (depth_base(base) != depth_base(format) || ((k == kTgt3D || k == kTgtCube) && depth_base(base)) ||
+    if (depth_base(base) != depth_base(format) || (k == kTgt3D && depth_base(base)) ||
         int_pixels(format) != fmt_is_int(color_fmt(static_cast<GLenum>(internalformat))))
         return set_err(GL_INVALID_OPERATION), false;
     const int64_t lim = max ? int64_t{max >> level} + 2 * border : 0;
@@ -4224,12 +4226,11 @@ static GlTexture* pipe2d_sub_args(uint32_t k, uint32_t face, GLint level, GLint 
                                   GLsizei height) {
     GlTexture* tp = pipe2d_bound(k);
     if (!tp) return nullptr;
-    if (level < 0 || level >= 32 || !(tex_levels(*tp, face) >> level & 1u))
+    TexPlace p;
+    if (level < 0 || !tex_place(*tp, static_cast<uint32_t>(level), face, p))
         return set_err(level < 0 || (k == kTgtRect && level) ? GL_INVALID_VALUE : GL_INVALID_OPERATION), nullptr;
-    const uint32_t l = static_cast<uint32_t>(level);
-    const int64_t lw = tp->width >> l ? tp->width >> l : 1u, lh = tp->height >> l ? tp->height >> l : 1u;
-    if (xoffset < 0 || yoffset < 0 || width < 0 || height < 0 || int64_t{xoffset} + width > lw ||
-        int64_t{yoffset} + height > lh)
+    if (xoffset < 0 || yoffset < 0 || width < 0 || height < 0 || int64_t{xoffset} + width > p.w ||
+        int64_t{yoffset} + height > p.h)
         return set_err(GL_INVALID_VALUE), nullptr;
     return tp;
 }
@@ -4353,11 +4354,9 @@ static void tex_image_slices(uint32_t k, GLint level, GLint internalformat, GLsi
 static GlTexture* slice_sub_args(uint32_t k, GLint level, GLint x, GLint y, GLint z, GLsizei w, GLsizei h, GLsizei d) {
     GlTexture* t = slice_bound(k);
     if (!t) return nullptr;
-    if (level < 0 || level >= 32 || !(t->pipe_defined >> level & 1u)) return set_err(GL_INVALID_OPERATION), nullptr;
-    const uint32_t l = static_cast<uint32_t>(level);
-    const int64_t lw = t->width >> l ? t->width >> l : 1u, lh = t->height >> l ? t->height >> l : 1u;
-    if (x < 0 || y < 0 || z < 0 || w < 0 || h < 0 || d < 0 || int64_t{x} + w > lw || int64_t{y} + h > lh ||
-        int64_t{z} + d > tex_slices(*t, t->depth, l))
+    TexPlace p;
+    if (level < 0 || !tex_place(*t, static_cast<uint32_t>(level), kCubeFaces, p)) return set_err(GL_INVALID_OPERATION), nullptr;
+    if (x < 0 || y < 0 || z < 0 || w < 0 || h < 0 || d < 0 || int64_t{x} + w > p.w || int64_t{y} + h > p.h || int64_t{z} + d > p.d)
         return set_err(GL_INVALID_VALUE), nullptr;
     return t;
 }
@@ -4428,7 +4427,11 @@ static void copy_to_pipe(GlTexture& t, uint32_t l, uint32_t layer, GLint xoffset
                          GLsizei width, GLsizei height) {
     if (!fb_read_ok() || !width || !height) return;
     GlContext& g = ctx();
-    if (!depth_base(t.base_fmt) && !fmt_renderable(t.pipe_fmt)) {
+    const bool cube = t.target == GL_TEXTURE_CUBE_MAP;
+    TexPlace at;
+    if (!tex_place(t, l, cube ? layer : kCubeFaces, at)) return;
+    const abi::PipeFmt fmt = at.fmt;
+    if (!depth_base(t.base_fmt) && !fmt_renderable(fmt)) {
         gpu::Vec<float> px;
         if (!px.resize(size_t(width) * size_t(height) * 4u)) return set_err(GL_OUT_OF_MEMORY);
         raw_read(x, y, width, height, GL_RGBA, GL_FLOAT, px.data());
@@ -4438,22 +4441,21 @@ static void copy_to_pipe(GlTexture& t, uint32_t l, uint32_t layer, GLint xoffset
     }
     // Depth images copy the depth buffer, packed depth/stencil images the stencil too
     const bool depth = depth_base(t.base_fmt);
-    if (!depth && !read_class_ok(t.pipe_fmt)) return;
+    if (!depth && !read_class_ok(fmt)) return;
     const uint32_t src = depth ? (read_has_depth(g) ? fb_read_zs(g) : 0u) : fb_read_color(g);
     if (!src) return set_err(GL_INVALID_OPERATION);
     // Whole texels of one depth format copy fastest; the stencil of depth textures has no meaning
-    const bool stencil = t.base_fmt == GL_DEPTH_STENCIL ? read_has_stencil(g) : read_zs_fmt(g) == t.pipe_fmt;
+    const bool stencil = t.base_fmt == GL_DEPTH_STENCIL ? read_has_stencil(g) : read_zs_fmt(g) == fmt;
     const uint32_t mask = !depth ? abi::kPipeBlitColor : abi::kPipeBlitDepth | (stencil ? abi::kPipeBlitStencil : 0u);
     flush_tris();
-    const uint32_t lw = t.width >> l ? t.width >> l : 1u, lh = t.height >> l ? t.height >> l : 1u;
     const int32_t fb_h = static_cast<int32_t>(fb_read_height(g));
     const int32_t d[4] = {xoffset, yoffset, xoffset + width, yoffset + height};
     const int32_t s[4] = {x, fb_h - y, x + width, fb_h - (y + height)};
-    const uint32_t clip[4] = {0u, 0u, lw, lh};
+    const uint32_t clip[4] = {0u, 0u, at.w, at.h};
     // Colour copies keep the stored values
-    const abi::PipeFmt df = depth ? abi::PipeFmt::kNone : raw_fmt(t.pipe_fmt);
+    const abi::PipeFmt df = depth ? abi::PipeFmt::kNone : raw_fmt(fmt);
     const abi::PipeFmt sf = depth ? abi::PipeFmt::kNone : g.read_fbo ? raw_fmt(g.rfb.color_fmt) : kColorFmt;
-    glsl_blit(t.pipe_handle, l, src, 0u, d, s, clip, mask, false, layer, 0u, df, sf);
+    glsl_blit(at.handle, at.level, src, 0u, d, s, clip, mask, false, cube && at.stored ? 0u : layer, 0u, df, sf);
     g.state_dirty = true;
     tex_changed(t);
 }
@@ -4688,7 +4690,8 @@ GLuint glGenLists(GLsizei range) {
 
 void glDeleteLists(GLuint list, GLsizei range) {
     if (begin_reject()) return;
-    if (list == 0u || range <= 0) return;
+    if (range < 0) return set_err(GL_INVALID_VALUE);
+    if (list == 0u) return;
     for (GLsizei i = 0; i < range; ++i, ++list) {
         if (DisplayList* dl = dlist(list)) release_list(*dl);
     }
@@ -4825,7 +4828,8 @@ GLboolean glIsList(GLuint list) {
 
 void glGenBuffers(GLsizei n, GLuint* buffers) {
     if (begin_reject()) return;
-    if (!buffers || n <= 0) return;
+    if (n < 0) return set_err(GL_INVALID_VALUE);
+    if (!buffers) return;
     GlContext& g = ctx();
     GLsizei out = 0;
     for (size_t i = 0u; i < g.buffers.count && out < n; ++i) {
@@ -4844,7 +4848,8 @@ void glGenBuffers(GLsizei n, GLuint* buffers) {
 
 void glDeleteBuffers(GLsizei n, const GLuint* buffers) {
     if (begin_reject()) return;
-    if (!buffers || n <= 0) return;
+    if (n < 0) return set_err(GL_INVALID_VALUE);
+    if (!buffers) return;
     GlContext& g = ctx();
     for (GLsizei i = 0; i < n; ++i) {
         const GLuint id = buffers[i];

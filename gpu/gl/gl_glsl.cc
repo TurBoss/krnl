@@ -1641,7 +1641,7 @@ void emit_textures(const ProgObj& p) {
             ++last;
         using T = gpu::shader::TexTarget;
         const bool shadow = su.target == T::kShadow1D || su.target == T::kShadow2D || su.target == T::kShadowCube ||
-                            su.target == T::kShadowRect;
+                            su.target == T::kShadowRect || su.target == T::kShadow1DArray || su.target == T::kShadow2DArray;
         const uint32_t handle = t ? t->pipe_handle : absent_tex(k, shadow);
         for (uint32_t s = 0; s < 2; ++s) {
             if (!(su.stages & (1u << s))) continue;
@@ -3682,6 +3682,15 @@ void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32
     if (face < kCubeFaces && dst != t.pipe_handle) z = 0;
     if (!pixels || !dst || (dst == t.pipe_handle && level >= t.pipe_levels)) return;
     tex_upload(t, dst, dst_level, z, x, y, w, h, img_w, format, type, pixels, use_pixel_store, d);
+}
+
+bool tex_place(const GlTexture& t, uint32_t level, uint32_t face, TexPlace& o) {
+    if (level < 32u && t.pipe_handle && tex_levels(t, face) >> level & 1u) {
+        auto dim = [level](uint32_t v) { return v >> level ? v >> level : 1u; };
+        return o = {t.pipe_handle, level, dim(t.width), dim(t.height), tex_slices(t, t.depth, level), t.pipe_fmt, false}, true;
+    }
+    o = {0u, 0u, 0u, 0u, 1u, tex_pipe_fmt(t), true};
+    return (o.handle = glsl_tex_stored(t, level, face, o.w, o.h, o.d)) != 0u;
 }
 
 uint32_t glsl_tex_stored(const GlTexture& t, uint32_t level, uint32_t face, uint32_t& w, uint32_t& h, uint32_t& d) {
