@@ -390,7 +390,6 @@ int fcntl(int fd, int cmd, ...) {
 
 int ioctl(int /*fd*/, unsigned long /*request*/, ...) { return 0; }
 int isatty(int fd) { return (fd >= 0 && fd <= 2) ? 1 : 0; }
-int dup(int oldfd) { return oldfd; }
 int rmdir(const char* path) { return unlink(path); }
 uid_t getuid(void) { return 0; }
 uid_t geteuid(void) { return 0; }

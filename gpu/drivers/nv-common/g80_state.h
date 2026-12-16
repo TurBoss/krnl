@@ -170,6 +170,10 @@ inline uint32_t blend_fac(abi::PipeBlendFactor f, bool alpha) {
     case F::kOneMinusConstColor: return alpha ? 0xc004 : 0xc002;
     case F::kConstAlpha: return 0xc003;
     case F::kOneMinusConstAlpha: return 0xc004;
+    case F::kSrc1Color: return alpha ? 0xc902 : 0xc900;
+    case F::kOneMinusSrc1Color: return alpha ? 0xc903 : 0xc901;
+    case F::kSrc1Alpha: return 0xc902;
+    case F::kOneMinusSrc1Alpha: return 0xc903;
     }
     return 0x4001;
 }

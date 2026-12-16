@@ -5493,21 +5493,22 @@ void glDisableClientState(GLenum array) {
 
 void glVertexPointer(GLint size, GLenum type, GLsizei stride, const GLvoid* ptr) {
     if (core_rejects()) return;
-    if (begin_reject() || !array_args(kArrCoord, 2, 4, false, size, type, stride, ptr)) return;
+    if (begin_reject() || !array_args(kArrCoord | kArrPacked, 2, 4, false, size, type, stride, ptr)) return;
     ctx().va_pos_sz = size; ctx().va_pos_type = type; ctx().va_pos_stride = stride;
     ctx().va_pos_ptr = ptr; ctx().va_pos_vbo = ctx().bound_vbo;
 }
 
 void glColorPointer(GLint size, GLenum type, GLsizei stride, const GLvoid* ptr) {
     if (core_rejects()) return;
-    if (begin_reject() || !array_args(kArrAll, 3, 4, true, size, type, stride, ptr)) return;
+    if (begin_reject() || !array_args(kArrAll | kArrPacked, 3, 4, true, size, type, stride, ptr)) return;
     ctx().va_col_sz = size; ctx().va_col_type = type; ctx().va_col_stride = stride;
     ctx().va_col_ptr = ptr; ctx().va_col_vbo = ctx().bound_vbo;
 }
 
 void glNormalPointer(GLenum type, GLsizei stride, const GLvoid* ptr) {
     if (core_rejects()) return;
-    if (begin_reject() || !array_args(kArrNormal, 3, 3, false, 3, type, stride, ptr)) return;
+    const GLint n = attr_packed(type) ? 4 : 3; // a word holds four components
+    if (begin_reject() || !array_args(kArrNormal | kArrPacked, n, n, false, n, type, stride, ptr)) return;
     ctx().va_norm_type = type; ctx().va_norm_stride = stride;
     ctx().va_norm_ptr = ptr; ctx().va_norm_vbo = ctx().bound_vbo;
 }
@@ -5515,7 +5516,7 @@ void glNormalPointer(GLenum type, GLsizei stride, const GLvoid* ptr) {
 void glTexCoordPointer(GLint size, GLenum type, GLsizei stride, const GLvoid* ptr) {
     if (core_rejects()) return;
     if (begin_reject()) return;
-    if (!array_args(kArrCoord, 1, 4, false, size, type, stride, ptr)) return;
+    if (!array_args(kArrCoord | kArrPacked, 1, 4, false, size, type, stride, ptr)) return;
     GlTexUnit& tu = ctx().tex_units[ctx().client_tex_unit];
     tu.va_uv_sz = size, tu.va_uv_type = type, tu.va_uv_stride = stride, tu.va_uv_ptr = ptr, tu.va_uv_vbo = ctx().bound_vbo;
 }
@@ -5744,7 +5745,7 @@ void glSecondaryColor3fv(const GLfloat* v) {
 void glSecondaryColorPointer(GLint size, GLenum type, GLsizei stride, const void* ptr) {
     if (core_rejects()) return;
     if (begin_reject()) return;
-    if (!array_args(kArrAll, 3, 3, true, size, type, stride, ptr)) return;
+    if (!array_args(kArrAll | kArrPacked, 3, 3, true, size, type, stride, ptr)) return;
     GlContext& g = ctx();
     g.va_sec_sz = size;
     g.va_sec_type = type;
@@ -7327,6 +7328,8 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glGetUniformuiv),
         GL_PROC(glBindFragDataLocation),
         GL_PROC(glGetFragDataLocation),
+        GL_PROC(glBindFragDataLocationIndexed),
+        GL_PROC(glGetFragDataIndex),
         GL_PROC(glUniformMatrix2fv),
         GL_PROC(glUniformMatrix3fv),
         GL_PROC(glUniformMatrix4fv),
@@ -7678,6 +7681,44 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glVertexAttrib4sv),
         GL_PROC_ALIAS(glVertexAttrib4svARB, glVertexAttrib4sv),
         GL_PROC(glVertexAttrib4ubv),
+        GL_PROC(glVertexAttribP1ui),
+        GL_PROC(glVertexAttribP1uiv),
+        GL_PROC(glVertexAttribP2ui),
+        GL_PROC(glVertexAttribP2uiv),
+        GL_PROC(glVertexAttribP3ui),
+        GL_PROC(glVertexAttribP3uiv),
+        GL_PROC(glVertexAttribP4ui),
+        GL_PROC(glVertexAttribP4uiv),
+        GL_PROC(glVertexP2ui),
+        GL_PROC(glVertexP2uiv),
+        GL_PROC(glVertexP3ui),
+        GL_PROC(glVertexP3uiv),
+        GL_PROC(glVertexP4ui),
+        GL_PROC(glVertexP4uiv),
+        GL_PROC(glTexCoordP1ui),
+        GL_PROC(glTexCoordP1uiv),
+        GL_PROC(glTexCoordP2ui),
+        GL_PROC(glTexCoordP2uiv),
+        GL_PROC(glTexCoordP3ui),
+        GL_PROC(glTexCoordP3uiv),
+        GL_PROC(glTexCoordP4ui),
+        GL_PROC(glTexCoordP4uiv),
+        GL_PROC(glMultiTexCoordP1ui),
+        GL_PROC(glMultiTexCoordP1uiv),
+        GL_PROC(glMultiTexCoordP2ui),
+        GL_PROC(glMultiTexCoordP2uiv),
+        GL_PROC(glMultiTexCoordP3ui),
+        GL_PROC(glMultiTexCoordP3uiv),
+        GL_PROC(glMultiTexCoordP4ui),
+        GL_PROC(glMultiTexCoordP4uiv),
+        GL_PROC(glColorP3ui),
+        GL_PROC(glColorP3uiv),
+        GL_PROC(glColorP4ui),
+        GL_PROC(glColorP4uiv),
+        GL_PROC(glNormalP3ui),
+        GL_PROC(glNormalP3uiv),
+        GL_PROC(glSecondaryColorP3ui),
+        GL_PROC(glSecondaryColorP3uiv),
         GL_PROC_ALIAS(glVertexAttrib4ubvARB, glVertexAttrib4ubv),
         GL_PROC(glVertexAttrib4uiv),
         GL_PROC_ALIAS(glVertexAttrib4uivARB, glVertexAttrib4uiv),

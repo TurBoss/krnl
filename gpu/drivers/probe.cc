@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "drivers/fb_drv.h"
+#include "common/read_all.h"
 
 namespace fb {
 namespace {
@@ -160,14 +161,9 @@ FbDev* map_and_probe(abi::IoRing& ring, const char* ln, FbDev* (*probe)(abi::IoR
 } // namespace
 
 FbDev* probe_pci_table(abi::IoRing& ring, const PciFbDriverEntry* table, size_t count) {
-    const int32_t pfd = usr::p9_open(ring, "/dev/pci", abi::kOpenRead);
-    if (pfd < 0) return nullptr;
-    static char pbuf[4096];
-    const int32_t pn = usr::p9_read(ring, pfd, pbuf, sizeof(pbuf) - 1);
-    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(pfd), 0, 0, 0, 108));
-    if (pn <= 0) return nullptr;
-    pbuf[pn] = '\0';
-    const char* p = pbuf;
+    usr::Vec<char> pbuf;
+    if (!usr::read_all(ring, "/dev/pci", pbuf)) return nullptr;
+    const char* p = pbuf.data();
     while (*p != '\0') {
         const char* ln = p;
         while (*p != '\0' && *p != '\n') ++p;

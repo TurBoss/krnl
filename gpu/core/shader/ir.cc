@@ -45,14 +45,14 @@ bool sem_ok(Stage st, bool out, Sem s) {
     if (!out)
         return s == Sem::kGeneric || s == Sem::kColor || s == Sem::kTexCoord || s == Sem::kFog || s == Sem::kPrimitiveId ||
                s == Sem::kFragCoord || s == Sem::kFrontFace || s == Sem::kPointCoord || s == Sem::kLayer;
-    return s == Sem::kColor || s == Sem::kDepth;
+    return s == Sem::kColor || s == Sem::kDepth || s == Sem::kColor1;
 }
 
 bool io_ok(const Module& m, const Vec<Io>& v, bool out) {
     if (v.size() > kMaxIo) return false;
     for (size_t i = 0; i < v.size(); ++i) {
         const Io& a = v[i];
-        if (a.sem > Sem::kLayer || a.interp > Interp::kNoPerspective || a.mask > kMaskAll ||
+        if (a.sem > Sem::kColor1 || a.interp > Interp::kNoPerspective || a.mask > kMaskAll ||
             !sem_ok(m.stage, out, a.sem))
             return false;
         for (size_t j = 0; j < i; ++j)

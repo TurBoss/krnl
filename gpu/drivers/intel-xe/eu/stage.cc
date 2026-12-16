@@ -724,11 +724,12 @@ void Isel::rt_writes() {
     if (halts) emit(Op::kHalt, Opnd{null_reg(Type::kD), kNoV}); // halted channels resume here
     const uint32_t no = static_cast<uint32_t>(m.outputs.size());
     constexpr uint32_t kNone = ~0u;
-    uint32_t color[8] = {kNone, kNone, kNone, kNone, kNone, kNone, kNone, kNone}, depth_out = kNone;
+    uint32_t color[8] = {kNone, kNone, kNone, kNone, kNone, kNone, kNone, kNone}, depth_out = kNone, src1 = kNone;
     for (uint32_t i = 0; i < no; ++i) {
         const S::Io& io = m.outputs[i];
         if (io.sem == S::Sem::kColor && io.index < 8) color[io.index] = i;
         else if (io.sem == S::Sem::kDepth) depth_out = i;
+        else if (io.sem == S::Sem::kColor1) src1 = i;
         else return fail("unsupported fragment output");
     }
     if (m.color0_all && color[0] != kNone)
@@ -737,20 +738,23 @@ void Isel::rt_writes() {
     uint32_t last = kNone;
     for (uint32_t r = 0; r < 8; ++r)
         if (color[r] != kNone) p.color_mask |= static_cast<uint8_t>(1u << r), last = r;
+    p.dual_source = src1 != kNone && !last; // the second colour is dropped beside further targets
     for (uint32_t r = 0; r < 8; ++r) {
         const bool null_rt = last == kNone;
         if (!null_rt && color[r] == kNone) continue;
         const bool is_last = null_rt || r == last;
         const bool a0 = o.src0_alpha && !null_rt && r && color[0] != kNone && color[r] != color[0];
-        const uint32_t at = a0 ? wr : 0, mlen = at + (depth_out != kNone ? 5 : 4) * wr; // alpha, colour, depth
+        const uint32_t at = a0 ? wr : 0, zat = at + (p.dual_source ? 8 : 4) * wr; // alpha, colours, depth
+        const uint32_t mlen = zat + (depth_out != kNone ? wr : 0);
         const Opnd msg = payload(mlen, is_last);
         if (a0) msg_mov(msg, 0, vreg(out_v(color[0], 3), Type::kUD));
         for (uint32_t c = 0; c < 4; ++c)
             msg_mov(msg, at + c * wr, null_rt ? imm(0, Type::kUD) : vreg(out_v(color[r], c), Type::kUD));
-        if (depth_out != kNone) msg_mov(msg, at + 4 * wr, vreg(out_v(depth_out, 0), Type::kUD));
+        for (uint32_t c = 0; p.dual_source && c < 4; ++c) msg_mov(msg, at + (4 + c) * wr, vreg(out_v(src1, c), Type::kUD));
+        if (depth_out != kNone) msg_mov(msg, zat, vreg(out_v(depth_out, 0), Type::kUD));
         RtMsg rt;
         rt.bti = rt.index = static_cast<uint8_t>(r), rt.simd = static_cast<uint8_t>(simd);
-        rt.last = is_last, rt.null_rt = null_rt, rt.src0_alpha = a0;
+        rt.last = is_last, rt.null_rt = null_rt, rt.src0_alpha = a0, rt.dual_source = p.dual_source;
         send(rt_write(rt), msg, mlen, 0);
         code.back().i.op = Op::kSendc, code.back().i.eot = is_last;
         if (p.kills) code.back().i.pred = kPredNormal, code.back().i.flag = 2;

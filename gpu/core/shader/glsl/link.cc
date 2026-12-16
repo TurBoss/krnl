@@ -768,37 +768,39 @@ void Linker::color_qualifiers() {
     }
 }
 
-// User-defined fragment outputs: layout(location, index), then glBindFragDataLocation, then the lowest free locations
+// User-defined fragment outputs: layout(location, index), then glBindFragDataLocation(Indexed), then the lowest free
+// locations of index 0
 // (GL 3.0 section 3.9.2, GL_ARB_explicit_attrib_location)
 void Linker::frag_outputs(const AttribBinding* binds, size_t nb) {
     const uint32_t max = fs.opt.max_draw_buffers < 32 ? fs.opt.max_draw_buffers : 32;
-    uint32_t used = 0;
+    uint32_t used[2] = {};
     for (uint32_t pass = 0; pass < 3; ++pass)
         for (uint32_t i = 0; i < fs.syms.size(); ++i) {
             const Symbol& s = fs.syms[i];
             if (s.qual != Qual::kFragOut || s.bi != Bi::kNone || !(use[1][i].flags & kSymUsed)) continue;
             const char* nm = fs.names.str(s.name);
-            uint32_t loc = s.loc;
+            uint32_t loc = s.loc, index = s.loc != kNone ? s.index : 0;
             for (size_t b = 0; s.loc == kNone && b < nb; ++b)
-                if (binds[b].name && str_eq(binds[b].name, nm)) loc = binds[b].location;
+                if (binds[b].name && str_eq(binds[b].name, nm)) loc = binds[b].location, index = binds[b].index;
             if (pass != (s.loc != kNone ? 0u : loc != kNone ? 1u : 2u)) continue;
-            if (s.index > 0) { // no dual-source blending: MAX_DUAL_SOURCE_DRAW_BUFFERS is 0
+            const uint32_t limit = index ? fs.opt.max_dual_source_draw_buffers : max;
+            if (!limit) {
                 error("fragment shader output '", nm, "' uses index 1 without dual-source blending");
                 continue;
             }
             const uint32_t n = !s.type.arr() ? 1 : links[1][i].size ? links[1][i].size : static_cast<uint32_t>(s.type.array);
             const uint64_t bits = n < 32 ? (uint64_t{1} << n) - 1 : 0xffffffffu;
             if (pass == 2)
-                for (loc = 0; loc + n <= max && (used & (bits << loc));) ++loc;
-            if (loc >= max || n > max - loc) {
+                for (loc = 0; loc + n <= max && (used[0] & (bits << loc));) ++loc;
+            if (loc >= limit || n > limit - loc) {
                 error("fragment shader output '", nm, "' does not fit into the available draw buffers");
                 continue;
             }
-            if (used & (bits << loc)) error("fragment shader output '", nm, "' overlaps the location of another output");
-            used |= static_cast<uint32_t>(bits << loc);
+            if (used[index] & (bits << loc)) error("fragment shader output '", nm, "' overlaps the location of another output");
+            used[index] |= static_cast<uint32_t>(bits << loc);
             if (s.type.integer()) p.int_outputs |= static_cast<uint32_t>(bits << loc);
-            links[1][i].slot = loc;
-            p.frag_outputs.push({add_str(nm), gl_type(s.type.elem()), loc, n, s.type.arr()});
+            links[1][i].slot = loc, links[1][i].index = static_cast<uint8_t>(index);
+            p.frag_outputs.push({add_str(nm), gl_type(s.type.elem()), loc, n, s.type.arr(), static_cast<uint8_t>(index)});
         }
 }
 
@@ -1045,13 +1047,15 @@ int32_t find_attrib(const Program& p, const char* name, size_t len) {
     return -1;
 }
 
-int32_t find_frag_output(const Program& p, const char* name, size_t len) {
+int32_t find_frag_output(const Program& p, const char* name, size_t len, uint32_t* index) {
     size_t lb = len;
     uint32_t idx = 0;
     const bool sub = subscript(name, len, lb, idx);
     for (const FragOutput& o : p.frag_outputs)
-        if (str_eqn(name, sub ? lb : len, p.str(o.name)) && (!sub || (o.is_array && idx < o.array)))
+        if (str_eqn(name, sub ? lb : len, p.str(o.name)) && (!sub || (o.is_array && idx < o.array))) {
+            if (index) *index = o.index;
             return static_cast<int32_t>(o.location + idx);
+        }
     return -1;
 }
 

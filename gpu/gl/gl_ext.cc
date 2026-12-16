@@ -9,7 +9,7 @@ namespace glint {
 namespace {
 
 // Requirements besides the programmable pipeline (kGlsl)
-enum Need : uint8_t { kNone, kGlsl, kCube, kQuery, kNpot, kShadow, kTex3d, kInstancing, kIndepBlend, kIndepEnable, kDepthClamp, kDepthFloat, kColorFloat, kSrgb, kPackedFloat, kTexArray,
+enum Need : uint8_t { kNone, kGlsl, kCube, kQuery, kNpot, kShadow, kTex3d, kInstancing, kIndepBlend, kIndepEnable, kDualSrc, kDepthClamp, kDepthFloat, kColorFloat, kSrgb, kPackedFloat, kTexArray,
                       kInteger, kXfb, kTexLod, kRgtc, kSamples, kNormWide, kTexMs, kCubeFaces, kTexBuffer, kTimer, kCompat };
 
 struct Ext {
@@ -44,6 +44,7 @@ constexpr Ext kExts[] = {
     {"GL_EXT_vertex_array", kNone, true},
     {"GL_SGIS_generate_mipmap", kNone, true},
     {"GL_ARB_ES2_compatibility", kGlsl},
+    {"GL_ARB_blend_func_extended", kDualSrc},
     {"GL_ARB_color_buffer_float", kColorFloat},
     {"GL_ARB_compatibility", kCompat},
     {"GL_ARB_depth_buffer_float", kDepthFloat},
@@ -88,6 +89,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_uniform_buffer_object", kGlsl},
     {"GL_ARB_vertex_program", kGlsl, true},
     {"GL_ARB_vertex_shader", kGlsl},
+    {"GL_ARB_vertex_type_2_10_10_10_rev", kGlsl},
     {"GL_EXT_abgr", kNone},
     {"GL_EXT_blend_color", kGlsl, true},
     {"GL_EXT_blend_equation_separate", kGlsl},
@@ -139,6 +141,7 @@ bool has(Need n) {
     case kTex3d: return f & abi::kPipeFeatTex3d;
     case kInstancing: return f & abi::kPipeFeatInstancing;
     case kIndepBlend: return f & abi::kPipeFeatIndepBlend;
+    case kDualSrc: return max_dual_source(g);
     case kIndepEnable: return f & (abi::kPipeFeatIndepBlend | abi::kPipeFeatIndepEnable);
     case kDepthClamp: return f & abi::kPipeFeatDepthClamp;
     case kDepthFloat: return f & abi::kPipeFeatDepthFloat;

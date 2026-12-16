@@ -550,7 +550,7 @@ struct GcnDev {
     abi::IoRing* ring = nullptr;
     GcnGen       gen = GcnGen::kCik;
     uint16_t     device_id = 0;
-    uint8_t      irq = 0;
+    uint32_t     irq = 0;
     bool         irq_claimed = false;
     bool         ih_enabled = false;
     bool         irq_wait_broken = false;

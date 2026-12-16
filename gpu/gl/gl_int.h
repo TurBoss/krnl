@@ -1320,6 +1320,7 @@ inline uint32_t active_color_bo(const GlContext& g) {
         if (b[i]) return b[i];
     return g.bo[g.cur_buf];
 }
+uint32_t max_dual_source(const GlContext& g); // draw buffers blending takes a second source colour for, or 0
 // Draw buffers the context provides: several with the programmable pipeline, which then runs every draw
 inline uint32_t max_draw_buffers(const GlContext& g) {
     if (!g.glsl) return 1u;
@@ -1403,7 +1404,8 @@ void arb_shutdown();
 // Enabled stage program, nullptr when disabled; draws fail while an enabled program is not loaded
 const ArbProg* arb_stage(uint32_t stage);
 bool arb_active();  // an ARB program replaces a stage and no GLSL program is in use
-bool draw_invalid(); // arb_invalid(), or fixed-function fragments for integer colour buffers
+bool dual_source_invalid(const GlContext& g);
+bool draw_invalid(); // arb_invalid(), fixed-function fragments for integer colour buffers, second sources for further targets
 bool arb_invalid(); // an enabled stage has no valid program (GL_INVALID_OPERATION on draws)
 bool glsl_stage_owned(uint32_t stage); // the GLSL program in use has its own vertex (0) or fragment (1) shader
 // Raster position vertex from the vertex stage drawing would use, run on the CPU (GL 2.1 section 2.13)
@@ -1493,6 +1495,10 @@ constexpr uint32_t arr_type(GLenum t) { return 1u << (t - GL_BYTE); }
 constexpr uint32_t kArrFloats = arr_type(GL_FLOAT) | arr_type(GL_DOUBLE) | arr_type(GL_HALF_FLOAT);
 constexpr uint32_t kArrCoord = kArrFloats | arr_type(GL_SHORT) | arr_type(GL_INT), kArrNormal = kArrCoord | arr_type(GL_BYTE);
 constexpr uint32_t kArrAll = kArrNormal | arr_type(GL_UNSIGNED_BYTE) | arr_type(GL_UNSIGNED_SHORT) | arr_type(GL_UNSIGNED_INT);
+// GL_ARB_vertex_type_2_10_10_10_rev: four components in one word
+constexpr uint32_t kArrPacked = 1u << 31;
+inline bool attr_packed(GLenum t) { return t == GL_INT_2_10_10_10_REV || t == GL_UNSIGNED_INT_2_10_10_10_REV; }
+float packed_comp(uint32_t v, GLenum type, uint32_t c, bool norm);
 bool array_args(uint32_t types, GLint min_size, GLint max_size, bool bgra, GLint size, GLenum type, GLsizei stride, const void* ptr);
 void buffer_free(uint32_t id);
 void glsl_imm_begin(GLenum mode);

@@ -4,6 +4,7 @@
 
 #include "libc/fcntl.h"
 #include "libc/stdio.h"
+#include "libc/stdlib.h"
 #include "libc/sys/stat.h"
 #include "libc/unistd.h"
 
@@ -11,21 +12,24 @@ extern "C" int main(void) {
     uint32_t ticks = 0;
     readfile(AT_FDCWD, "/dev/ticks", &ticks, sizeof(ticks), 0);
 
-    char kbuf[384]{};
-    ssize_t klen = readfile(AT_FDCWD, "/dev/klog", kbuf, sizeof(kbuf) - 1, 0);
-    if (klen < 0) klen = 0;
-    kbuf[klen] = '\0';
+    // The log may grow while it is read.
+    size_t cap = 65536, len = 0;
+    char* text = static_cast<char*>(malloc(cap));
+    if (!text) return 1;
+    len = static_cast<size_t>(snprintf(text, cap, "[syslogd] t=%u\n", static_cast<unsigned>(ticks)));
+    const int fd = open("/dev/klog", O_RDONLY);
+    for (ssize_t n; fd >= 0 && (n = read(fd, text + len, cap - len)) > 0;) {
+        len += static_cast<size_t>(n);
+        if (len < cap) continue;
+        char* more = static_cast<char*>(realloc(text, cap * 2u));
+        if (!more) break;
+        text = more;
+        cap *= 2u;
+    }
+    if (fd >= 0) close(fd);
 
     mkdir("/fs/var", 0755);
-
-    char out[512]{};
-    const int n = snprintf(out, sizeof(out), "[syslogd] t=%u\n%s",
-                           static_cast<unsigned>(ticks), kbuf);
-    if (n <= 0) return 1;
-    const size_t len = (static_cast<size_t>(n) < sizeof(out)) ? static_cast<size_t>(n) : (sizeof(out) - 1);
-    if (writefile(AT_FDCWD, "/fs/var/syslog", out, len, O_WRONLY | O_CREAT) < 0) {
-        return 2;
-    }
+    if (writefile(AT_FDCWD, "/fs/var/syslog", text, len, O_WRONLY | O_CREAT | O_TRUNC) < 0) return 2;
 
     // FIFO sync barrier via stat before exiting.
     struct stat st{};

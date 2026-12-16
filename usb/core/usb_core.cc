@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "core/usb.h"
+#include "common/read_all.h"
 
 namespace usb {
 namespace {
@@ -371,22 +372,18 @@ void write_row(char row[8], const abi::PciDevInfo& p) {
 
 // True while another USB service has the controller claimed only for probing.
 bool being_probed(abi::IoRing& ring, const char row[8]) {
-    const int32_t fd = usr::p9_open(ring, "/dev/pci", abi::kOpenRead);
-    if (fd < 0) return false;
-    constexpr size_t kCap = 16384u;
-    auto* buf = static_cast<char*>(usr::malloc(kCap));
-    const int32_t n = buf ? usr::p9_read(ring, fd, buf, kCap - 1u) : 0;
-    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 202));
+    usr::Vec<char> buf;
+    if (!usr::read_all(ring, "/dev/pci", buf)) return false;
+    const auto n = static_cast<int32_t>(buf.size()) - 1;
     bool found = false;
     for (int32_t i = 0; i < n && !found;) {
         int32_t e = i;
         while (e < n && buf[e] != '\n') ++e;
         bool match = e - i > 7;
         for (int32_t k = 0; match && k < 7; ++k) match = buf[i + k] == row[k];
-        if (match) found = usr::pci_driver_is(buf + i, static_cast<size_t>(e - i), kProbing);
+        if (match) found = usr::pci_driver_is(buf.data() + i, static_cast<size_t>(e - i), kProbing);
         i = e + 1;
     }
-    usr::free(buf);
     return found;
 }
 

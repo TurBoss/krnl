@@ -148,6 +148,10 @@ struct Blend {
     uint8_t color_mask = 0xf;
     bool logic = false; // kPipeSetLogicOp, the same for every target
     abi::PipeLogicOp logic_op = abi::PipeLogicOp::kCopy;
+    bool dual_source() const { // reads the second fragment colour
+        constexpr auto kFirst = abi::PipeBlendFactor::kSrc1Color;
+        return enable && (src_rgb >= kFirst || dst_rgb >= kFirst || src_a >= kFirst || dst_a >= kFirst);
+    }
 };
 
 struct Stencil {

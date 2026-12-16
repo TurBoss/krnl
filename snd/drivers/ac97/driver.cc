@@ -80,7 +80,7 @@ struct Ac97Dev {
     uint16_t nabm = 0;
     uint16_t po_base = 0;
     uint16_t po_sr_off = kPoSr;
-    uint8_t  irq = 0;
+    uint32_t irq = 0;
     bool     irq_claimed = false;
     bool     is_ali_5455 = false;
     bool     bdl_in_bytes = false;
@@ -386,7 +386,7 @@ SndDev* probe_ac97_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     outw(static_cast<uint16_t>(po_base + po_sr_off), kPoSrClearMask);
     outl(static_cast<uint16_t>(po_base + kPoBdbar), g_ac97.bdl_pa);
 
-    if (pinfo.irq != 0u && pinfo.irq < 32u) {
+    if (pinfo.irq != 0u) {
         g_ac97.irq_claimed =
             (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, pinfo.irq, 0, 0, 0, 245)) == 0);
         if (is_ali && g_ac97.irq_claimed) {

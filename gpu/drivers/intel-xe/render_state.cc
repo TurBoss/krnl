@@ -290,6 +290,10 @@ uint32_t blend_factor(abi::PipeBlendFactor f, bool dst_alpha_one) {
     case F::kConstAlpha: return 0x08;
     case F::kOneMinusConstAlpha: return 0x18;
     case F::kSrcAlphaSaturate: return dst_alpha_one ? 0x11 : 0x06; // min(As, 1 - 1) = 0
+    case F::kSrc1Color: return 0x09;
+    case F::kOneMinusSrc1Color: return 0x19;
+    case F::kSrc1Alpha: return 0x0a;
+    case F::kOneMinusSrc1Alpha: return 0x1a;
     }
     return 0x01;
 }

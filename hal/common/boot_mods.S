@@ -168,6 +168,12 @@ g_mod_tasktest_start:
     .incbin "tasktest.elf"
 g_mod_tasktest_end:
 
+.global g_mod_filetest_start
+.global g_mod_filetest_end
+g_mod_filetest_start:
+    .incbin "filetest.elf"
+g_mod_filetest_end:
+
 .balign 16
 .global g_mod_ext2_srv_start
 .global g_mod_ext2_srv_end

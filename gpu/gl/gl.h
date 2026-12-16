@@ -454,6 +454,10 @@ typedef struct __GLsync* GLsync;
 #define GL_SRC0_RGB                   0x8580u
 #define GL_SRC1_RGB                   0x8581u
 #define GL_SRC2_RGB                   0x8582u
+#define GL_SRC1_COLOR                 0x88F9u
+#define GL_ONE_MINUS_SRC1_COLOR       0x88FAu
+#define GL_ONE_MINUS_SRC1_ALPHA       0x88FBu
+#define GL_MAX_DUAL_SOURCE_DRAW_BUFFERS 0x88FCu
 #define GL_SRC0_ALPHA                 0x8588u
 #define GL_SRC1_ALPHA                 0x8589u
 #define GL_SRC2_ALPHA                 0x858Au
@@ -1072,6 +1076,8 @@ void   glUniform4uiv(GLint location, GLsizei count, const GLuint* value);
 void   glGetUniformuiv(GLuint program, GLint location, GLuint* params);
 void   glBindFragDataLocation(GLuint program, GLuint color, const GLchar* name);
 GLint  glGetFragDataLocation(GLuint program, const GLchar* name);
+void   glBindFragDataLocationIndexed(GLuint program, GLuint colorNumber, GLuint index, const GLchar* name);
+GLint  glGetFragDataIndex(GLuint program, const GLchar* name);
 void   glUniformMatrix2fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat* value);
 void   glUniformMatrix3fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat* value);
 void   glUniformMatrix4fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat* value);
@@ -2503,6 +2509,46 @@ void glVertexAttrib4iv(GLuint index, const GLint *v);
 void glVertexAttrib4s(GLuint index, GLshort x, GLshort y, GLshort z, GLshort w);
 void glVertexAttrib4sv(GLuint index, const GLshort *v);
 void glVertexAttrib4ubv(GLuint index, const GLubyte *v);
+// GL_ARB_vertex_type_2_10_10_10_rev
+#define GL_INT_2_10_10_10_REV                   0x8D9Fu
+void glVertexAttribP1ui(GLuint index, GLenum type, GLboolean normalized, GLuint value);
+void glVertexAttribP1uiv(GLuint index, GLenum type, GLboolean normalized, const GLuint* value);
+void glVertexAttribP2ui(GLuint index, GLenum type, GLboolean normalized, GLuint value);
+void glVertexAttribP2uiv(GLuint index, GLenum type, GLboolean normalized, const GLuint* value);
+void glVertexAttribP3ui(GLuint index, GLenum type, GLboolean normalized, GLuint value);
+void glVertexAttribP3uiv(GLuint index, GLenum type, GLboolean normalized, const GLuint* value);
+void glVertexAttribP4ui(GLuint index, GLenum type, GLboolean normalized, GLuint value);
+void glVertexAttribP4uiv(GLuint index, GLenum type, GLboolean normalized, const GLuint* value);
+void glVertexP2ui(GLenum type, GLuint value);
+void glVertexP2uiv(GLenum type, const GLuint* value);
+void glVertexP3ui(GLenum type, GLuint value);
+void glVertexP3uiv(GLenum type, const GLuint* value);
+void glVertexP4ui(GLenum type, GLuint value);
+void glVertexP4uiv(GLenum type, const GLuint* value);
+void glTexCoordP1ui(GLenum type, GLuint coords);
+void glTexCoordP1uiv(GLenum type, const GLuint* coords);
+void glTexCoordP2ui(GLenum type, GLuint coords);
+void glTexCoordP2uiv(GLenum type, const GLuint* coords);
+void glTexCoordP3ui(GLenum type, GLuint coords);
+void glTexCoordP3uiv(GLenum type, const GLuint* coords);
+void glTexCoordP4ui(GLenum type, GLuint coords);
+void glTexCoordP4uiv(GLenum type, const GLuint* coords);
+void glMultiTexCoordP1ui(GLenum texture, GLenum type, GLuint coords);
+void glMultiTexCoordP1uiv(GLenum texture, GLenum type, const GLuint* coords);
+void glMultiTexCoordP2ui(GLenum texture, GLenum type, GLuint coords);
+void glMultiTexCoordP2uiv(GLenum texture, GLenum type, const GLuint* coords);
+void glMultiTexCoordP3ui(GLenum texture, GLenum type, GLuint coords);
+void glMultiTexCoordP3uiv(GLenum texture, GLenum type, const GLuint* coords);
+void glMultiTexCoordP4ui(GLenum texture, GLenum type, GLuint coords);
+void glMultiTexCoordP4uiv(GLenum texture, GLenum type, const GLuint* coords);
+void glColorP3ui(GLenum type, GLuint color);
+void glColorP3uiv(GLenum type, const GLuint* color);
+void glColorP4ui(GLenum type, GLuint color);
+void glColorP4uiv(GLenum type, const GLuint* color);
+void glNormalP3ui(GLenum type, GLuint coords);
+void glNormalP3uiv(GLenum type, const GLuint* coords);
+void glSecondaryColorP3ui(GLenum type, GLuint color);
+void glSecondaryColorP3uiv(GLenum type, const GLuint* color);
 void glVertexAttrib4uiv(GLuint index, const GLuint *v);
 void glVertexAttrib4usv(GLuint index, const GLushort *v);
 void glWindowPos2d(GLdouble x, GLdouble y);
