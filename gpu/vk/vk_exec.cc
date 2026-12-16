@@ -4,6 +4,7 @@
 
 #include "vk/vk_cmd.h"
 #include "abi/endian.h"
+#include "core/util/sw_fmt.h"
 
 using abi::GpuCmdOp;
 using namespace vki;
@@ -284,9 +285,11 @@ struct Exec {
         cs_words(d, t.data(), t.size());
     }
 
-    void raw_targets(uint32_t color_gem, uint32_t zs_gem, uint32_t level, uint32_t layer) {
+    // view: format the colour image is accessed in, kNone for its own
+    void raw_targets(uint32_t color_gem, uint32_t zs_gem, uint32_t level, uint32_t layer, abi::PipeFmt view = abi::PipeFmt::kNone) {
         if (color_gem) {
-            const uint32_t t[8] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetTargets, 8), 1, abi::kPipeNone, 0, 0, color_gem, level, layer};
+            const uint32_t t[9] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetTargets, 9), 1, abi::kPipeNone, 0, 0, color_gem, level, layer,
+                                   static_cast<uint32_t>(view)};
             emit(t);
         } else {
             const uint32_t t[5] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetTargets, 5), 0, zs_gem, level, layer};
@@ -421,6 +424,11 @@ struct Exec {
         const auto* r = static_cast<const VkImageSubresourceRange*>(trailing(&c, sizeof(c)));
         Image& img = *c.img;
         if (!img.gem) return; // linear images: clears unsupported (no format packing on the client)
+        // Formats without render support clear as packed integer texels
+        VkClearValue value = c.value;
+        abi::PipeFmt view = abi::PipeFmt::kNone;
+        if (color && format_info(img.format).pipe == abi::PipeFmt::kR9G9B9E5Float)
+            view = abi::PipeFmt::kR32Uint, value.color.uint32[0] = gpu::sw::pack_rgb9e5(c.value.color.float32);
         for (uint32_t i = 0; i < c.n; ++i) {
             const uint32_t nl = r[i].levelCount == VK_REMAINING_MIP_LEVELS ? img.levels - r[i].baseMipLevel : r[i].levelCount;
             for (uint32_t lv = r[i].baseMipLevel; lv < r[i].baseMipLevel + nl; ++lv) {
@@ -435,9 +443,9 @@ struct Exec {
                     if (r[i].aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) mask |= abi::kPipeClearStencil;
                 }
                 for (uint32_t l = first; l < first + n; ++l) {
-                    raw_targets(color ? img.gem : 0, img.gem, lv, l);
+                    raw_targets(color ? img.gem : 0, img.gem, lv, l, view);
                     scissor_rect(0, 0, mip(img.extent.width, lv), mip(img.extent.height, lv));
-                    if (color) clear(mask, c.value);
+                    if (color) clear(mask, value);
                     else clear_ds_values(mask, c.value);
                 }
             }

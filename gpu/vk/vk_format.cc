@@ -68,6 +68,8 @@ const FormatInfo& format_info(VkFormat f) {
         t[VK_FORMAT_BC3_SRGB_BLOCK] = mk(PipeFmt::kBc3Srgb, 16, kTex | kFlt | kSrgb, kAspColor, 4);
         t[VK_FORMAT_R8G8B8A8_SRGB] = mk(PipeFmt::kR8G8B8A8Srgb, 4, kSoftNorm | kSrgb);
         t[VK_FORMAT_B8G8R8A8_SRGB] = mk(PipeFmt::kB8G8R8A8Srgb, 4, kSoftNorm | kSrgb);
+        t[VK_FORMAT_B10G11R11_UFLOAT_PACK32] = mk(PipeFmt::kR11G11B10Float, 4, kSoftNorm);
+        t[VK_FORMAT_E5B9G9R9_UFLOAT_PACK32] = mk(PipeFmt::kR9G9B9E5Float, 4, kTex | kFlt | kSoft);
         t[VK_FORMAT_R8_UINT] = mk(PipeFmt::kR8Uint, 1, kSoftInt);
         t[VK_FORMAT_R8_SINT] = mk(PipeFmt::kR8Sint, 1, kSoftInt);
         t[VK_FORMAT_R8G8_UINT] = mk(PipeFmt::kR8G8Uint, 2, kSoftInt);

@@ -26,7 +26,7 @@ uint32_t format_comps(GLenum format) {
 // Bit widths of packed types in component order; reversed types start at the least significant bit.
 struct Packed {
     GLenum type;
-    uint8_t bytes, n, rev, bits[4];
+    uint8_t bytes, n, rev, bits[4]; // zero bits: packed floats
 };
 constexpr Packed kPacked[] = {
     {GL_UNSIGNED_BYTE_3_3_2, 1, 3, 0, {3, 3, 2, 0}},
@@ -41,11 +41,13 @@ constexpr Packed kPacked[] = {
     {GL_UNSIGNED_INT_8_8_8_8_REV, 4, 4, 1, {8, 8, 8, 8}},
     {GL_UNSIGNED_INT_10_10_10_2, 4, 4, 0, {10, 10, 10, 2}},
     {GL_UNSIGNED_INT_2_10_10_10_REV, 4, 4, 1, {10, 10, 10, 2}},
+    {GL_UNSIGNED_INT_10F_11F_11F_REV, 4, 3, 1, {}},
+    {GL_UNSIGNED_INT_5_9_9_9_REV, 4, 3, 1, {}},
 };
 
 const Packed* packed(GLenum type) {
     for (const Packed& p : kPacked)
-        if (p.type == type) return &p;
+        if (p.type == type) return p.bits[0] || packed_float_ok() ? &p : nullptr;
     return nullptr;
 }
 
@@ -179,7 +181,11 @@ void px_unpack(GLenum format, GLenum type, const void* src, float rgba[4]) {
         __builtin_memcpy(sw, p, nb), swap_elems(sw, nb, swap_elem(type)), p = sw;
     }
     float c[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-    if (const Packed* pk = packed(type)) {
+    const Packed* pk = packed(type);
+    if (pk && !pk->bits[0]) {
+        if (type == GL_UNSIGNED_INT_5_9_9_9_REV) gpu::sw::unpack_rgb9e5(load<uint32_t>(p), c);
+        else gpu::sw::unpack_r11g11b10f(load<uint32_t>(p), c);
+    } else if (pk) {
         uint32_t v = pk->bytes == 1 ? p[0] : pk->bytes == 2 ? load<uint16_t>(p) : load<uint32_t>(p);
         uint32_t shift = pk->rev ? 0u : pk->bytes * 8u;
         for (uint32_t i = 0; i < pk->n; ++i) {
@@ -293,7 +299,8 @@ void px_pack(GLenum format, GLenum type, const float v[4], void* dst, bool tex_i
         c[0] = clamp01(v[0] * g.depth_scale + g.depth_bias);
     } else {
         float x[4];
-        const bool all = !clamp && (type == GL_FLOAT || type == GL_HALF_FLOAT);
+        const bool all = !clamp && (type == GL_FLOAT || type == GL_HALF_FLOAT || type == GL_UNSIGNED_INT_10F_11F_11F_REV ||
+                                    type == GL_UNSIGNED_INT_5_9_9_9_REV);
         auto lim = [all](float f) { return all ? f : clamp01(f); };
         for (int i = 0; i < 4; ++i) x[i] = lim(v[i] * g.px_scale[i] + g.px_bias[i]);
         if (g.map_color)
@@ -315,7 +322,10 @@ void px_pack(GLenum format, GLenum type, const float v[4], void* dst, bool tex_i
                       break;
         }
     }
-    if (const Packed* pk = packed(type)) {
+    const Packed* pk = packed(type);
+    if (pk && !pk->bits[0]) {
+        store(p, type == GL_UNSIGNED_INT_5_9_9_9_REV ? gpu::sw::pack_rgb9e5(c) : gpu::sw::pack_r11g11b10f(c));
+    } else if (pk) {
         uint32_t w = 0, shift = pk->rev ? 0u : pk->bytes * 8u;
         for (uint32_t i = 0; i < pk->n; ++i) {
             const uint32_t b = pk->bits[i], mask = (1u << b) - 1u;
@@ -385,6 +395,7 @@ GLenum base_internal_format(GLint f) {
     case GL_LUMINANCE16F_ARB: case GL_LUMINANCE32F_ARB: return color_float() ? GL_LUMINANCE : GL_NONE;
     case GL_LUMINANCE_ALPHA16F_ARB: case GL_LUMINANCE_ALPHA32F_ARB: return color_float() ? GL_LUMINANCE_ALPHA : GL_NONE;
     case GL_INTENSITY16F_ARB: case GL_INTENSITY32F_ARB: return color_float() ? GL_INTENSITY : GL_NONE;
+    case GL_R11F_G11F_B10F: case GL_RGB9_E5: return packed_float_ok() ? GL_RGB : GL_NONE;
     case GL_R16F: case GL_R32F: return color_float() ? GL_RED : GL_NONE;
     case GL_RG16F: case GL_RG32F: return color_float() ? GL_RG : GL_NONE;
     case GL_DEPTH_COMPONENT32F: return depth_float() ? GL_DEPTH_COMPONENT : GL_NONE;
@@ -423,6 +434,8 @@ bool px_plain() {
 
 bool srgb_ok() { return ctx().glsl && (ctx().pipe_caps.features & abi::kPipeFeatSrgb); }
 
+bool packed_float_ok() { return color_float() && (ctx().pipe_caps.features & abi::kPipeFeatFmtWide); }
+
 abi::PipeFmt color_fmt(GLenum ifmt) {
     switch (ifmt) {
     case GL_SRGB: case GL_SRGB8: case GL_SRGB_ALPHA: case GL_SRGB8_ALPHA8: case GL_SLUMINANCE: case GL_SLUMINANCE8:
@@ -441,17 +454,28 @@ abi::PipeFmt color_fmt(GLenum ifmt) {
     case GL_RGBA32F: case GL_RGB32F: case GL_ALPHA32F_ARB: case GL_INTENSITY32F_ARB: case GL_LUMINANCE32F_ARB:
     case GL_LUMINANCE_ALPHA32F_ARB: case GL_R32F: case GL_RG32F:
         return abi::PipeFmt::kR32G32B32A32Float;
+    case GL_R11F_G11F_B10F: return packed_float_ok() ? abi::PipeFmt::kR11G11B10Float : kColorFmt;
+    case GL_RGB9_E5: return packed_float_ok() ? abi::PipeFmt::kR9G9B9E5Float : kColorFmt;
     default: return kColorFmt;
     }
 }
 
-GLint color_fmt_bits(abi::PipeFmt f) { return static_cast<GLint>(fmt_words(f) * 8u); }
+void color_fmt_bits(abi::PipeFmt f, GLint bits[4]) {
+    const bool r11 = f == abi::PipeFmt::kR11G11B10Float;
+    const GLint n = r11 ? 11 : f == abi::PipeFmt::kR9G9B9E5Float ? 9 : static_cast<GLint>(fmt_words(f) * 8u);
+    bits[0] = bits[1] = bits[2] = bits[3] = n;
+    if (r11) bits[2] = 10;
+}
 
 void color_load(abi::PipeFmt f, const uint32_t* p, float v[4]) {
     if (f == abi::PipeFmt::kR32G32B32A32Float) {
         __builtin_memcpy(v, p, 16);
     } else if (f == abi::PipeFmt::kR16G16B16A16Float) {
         for (uint32_t i = 0; i < 4; ++i) v[i] = gpu::sw::h2f(static_cast<uint16_t>(p[i / 2u] >> (i & 1u) * 16u));
+    } else if (f == abi::PipeFmt::kR11G11B10Float) {
+        gpu::sw::unpack_r11g11b10f(p[0], v), v[3] = 1.0f;
+    } else if (f == abi::PipeFmt::kR9G9B9E5Float) {
+        gpu::sw::unpack_rgb9e5(p[0], v), v[3] = 1.0f;
     } else {
         constexpr float k = 1.0f / 255.0f;
         v[0] = ((p[0] >> 16) & 0xffu) * k, v[1] = ((p[0] >> 8) & 0xffu) * k, v[2] = (p[0] & 0xffu) * k, v[3] = (p[0] >> 24) * k;
@@ -463,6 +487,10 @@ void color_store(abi::PipeFmt f, uint32_t* p, const float v[4]) {
         __builtin_memcpy(p, v, 16);
     } else if (f == abi::PipeFmt::kR16G16B16A16Float) {
         for (uint32_t i = 0; i < 2; ++i) p[i] = gpu::sw::f2h(v[2 * i]) | uint32_t{gpu::sw::f2h(v[2 * i + 1])} << 16;
+    } else if (f == abi::PipeFmt::kR11G11B10Float) {
+        p[0] = gpu::sw::pack_r11g11b10f(v);
+    } else if (f == abi::PipeFmt::kR9G9B9E5Float) {
+        p[0] = gpu::sw::pack_rgb9e5(v);
     } else {
         p[0] = to8(v[3]) << 24 | to8(v[0]) << 16 | to8(v[1]) << 8 | to8(v[2]);
     }

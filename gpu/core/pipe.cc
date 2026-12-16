@@ -30,6 +30,7 @@ constexpr FmtInfo kFmt[] = {
     {8, 4, kUint, false, false},  {4, 4, kUnorm, false, false, true},                         // RGBA16u, RGBA8 sRGB
     {4, 4, kUnorm, false, true, true},  {8, 2, kDepth, false, false},                          // BGRA8 sRGB, Z32F S8X24
     {8, 4, kUnorm, true, false, true}, {16, 4, kUnorm, true, false, true}, {16, 4, kUnorm, true, false, true}, // BC1-3 sRGB
+    {4, 3, kFloat, false, false}, {4, 3, kFloat, false, false},                                // R11G11B10F, R9G9B9E5
 };
 static_assert(sizeof(kFmt) / sizeof(kFmt[0]) == static_cast<size_t>(PipeFmt::kCount));
 
@@ -42,9 +43,9 @@ const FmtInfo& fmt_info(PipeFmt f) { return kFmt[f < PipeFmt::kCount ? static_ca
 bool fmt_is_texture(PipeFmt f) {
     if (f > PipeFmt::kNone && f <= PipeFmt::kBc3Unorm) return true;
     if (f >= PipeFmt::kCount) return false;
-    // vertex-only: three-component and scaled formats
+    // vertex-only: three whole components and scaled formats
     const FmtInfo& i = fmt_info(f);
-    return i.comps != 3 && i.kind != kUscaled && i.kind != kSscaled;
+    return (i.comps != 3 || i.bytes == 4) && i.kind != kUscaled && i.kind != kSscaled;
 }
 
 bool fmt_view_ok(PipeFmt image, PipeFmt view) {
@@ -61,7 +62,7 @@ bool fmt_is_vertex(PipeFmt f) {
     if (f == PipeFmt::kNone || f >= PipeFmt::kCount) return false;
     const FmtInfo& i = fmt_info(f);
     return !i.compressed && i.kind != kDepth && f != PipeFmt::kB5G6R5Unorm && f != PipeFmt::kB4G4R4A4Unorm &&
-           f != PipeFmt::kB5G5R5A1Unorm;
+           f != PipeFmt::kB5G5R5A1Unorm && f != PipeFmt::kR11G11B10Float && f != PipeFmt::kR9G9B9E5Float;
 }
 
 uint64_t level_bytes(PipeFmt f, uint32_t width, uint32_t height, uint32_t l) {

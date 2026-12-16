@@ -270,7 +270,7 @@ else
                    arb_occlusion_query arb_point_parameters arb_point_sprite arb_provoking_vertex arb_shader_objects \
                    arb_texture_compression arb_texture_cube_map arb_texture_float arb_texture_rectangle arb_texture_rg arb_vertex_array_object \
                    arb_vertex_buffer_object arb_vertex_program ext_draw_instanced ext_framebuffer_blit ext_framebuffer_object \
-                   ext_packed_depth_stencil; do
+                   ext_packed_depth_stencil ext_packed_float ext_texture_swizzle; do
             SUITE_DIRS+=("$ext:$PIGLIT_SRC/tests/spec/$ext")
         done
     fi

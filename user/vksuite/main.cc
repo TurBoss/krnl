@@ -1116,6 +1116,9 @@ void test_formats() {
     g_test = "formats";
     const VkFormatFeatureFlags kSample = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT, kRender = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
     const VkFormat need[4] = {VK_FORMAT_R32_UINT, VK_FORMAT_R8G8B8A8_SNORM, VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_R8G8B8A8_UINT};
+    check(format_has(VK_FORMAT_E5B9G9R9_UFLOAT_PACK32, kSample | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) &&
+              format_has(VK_FORMAT_B10G11R11_UFLOAT_PACK32, kSample | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT),
+          "mandatory packed float sampling");
     for (VkFormat f : need)
         if (!check(format_has(f, kSample | kRender | VK_FORMAT_FEATURE_TRANSFER_DST_BIT), "mandatory format features")) return;
     VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
@@ -1132,17 +1135,20 @@ void test_formats() {
     plci.setLayoutCount = 1, plci.pSetLayouts = &dsl;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     vkCreatePipelineLayout(C.dev, &plci, nullptr, &layout);
-    const VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 6};
+    const VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 10};
     VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    pci.maxSets = 6, pci.poolSizeCount = 1, pci.pPoolSizes = &ps;
+    pci.maxSets = 10, pci.poolSizeCount = 1, pci.pPoolSizes = &ps;
     VkDescriptorPool pool = VK_NULL_HANDLE;
     vkCreateDescriptorPool(C.dev, &pci, nullptr, &pool);
 
     const uint32_t u32 = 0xfffffff0u;
     const uint8_t sn[4] = {0x7f, 0x81, 0x40, 0x80}, sr[4] = {188, 188, 188, 255};
-    Img tex[4] = {make_texel(VK_FORMAT_R32_UINT, &u32, 4), make_texel(VK_FORMAT_R8G8B8A8_SNORM, sn, 4),
+    // 1, 0.5 and 0.25 in both packed float formats
+    const uint32_t r11 = 15u << 6 | (14u << 6) << 11 | (13u << 5) << 22, e5 = 16u << 27 | 256u | 128u << 9 | 64u << 18;
+    Img tex[6] = {make_texel(VK_FORMAT_R32_UINT, &u32, 4), make_texel(VK_FORMAT_R8G8B8A8_SNORM, sn, 4),
                   make_texel(VK_FORMAT_R8G8B8A8_SRGB, sr, 4),
-                  make_texel(VK_FORMAT_R8G8B8A8_UNORM, sr, 4, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)};
+                  make_texel(VK_FORMAT_R8G8B8A8_UNORM, sr, 4, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT),
+                  make_texel(VK_FORMAT_B10G11R11_UFLOAT_PACK32, &r11, 4), make_texel(VK_FORMAT_E5B9G9R9_UFLOAT_PACK32, &e5, 4)};
     review(tex[3], VK_FORMAT_R8G8B8A8_SRGB);
     // pass: texture, fragment shader, target format, clear value
     struct Pass {
@@ -1153,7 +1159,7 @@ void test_formats() {
         const char* what;
         VkFormat view = VK_FORMAT_UNDEFINED; // of the target, when not its own
     };
-    Pass passes[6]{};
+    Pass passes[9]{};
     passes[0] = {0, G.uint_fs, VK_FORMAT_R32_UINT, {}, "R32_UINT sample, render and clear"};
     passes[0].clear.color.uint32[0] = 0x7f800001u; // a signalling NaN pattern stays exact
     passes[1] = {1, G.tex_fs, kColorFmt, clear_color(0, 0, 0, 0), "R8G8B8A8_SNORM sampling"};
@@ -1161,6 +1167,9 @@ void test_formats() {
     passes[3] = {2, G.tex_fs, VK_FORMAT_R8G8B8A8_SRGB, clear_color(0, 0, 0, 0), "R8G8B8A8_SRGB render target"};
     passes[4] = {3, G.tex_fs, kColorFmt, clear_color(0, 0, 0, 0), "sRGB view of an unorm image"};
     passes[5] = {2, G.tex_fs, VK_FORMAT_R8G8B8A8_UNORM, clear_color(0.5f, 0.5f, 0.5f, 1), "sRGB view of an unorm target", VK_FORMAT_R8G8B8A8_SRGB};
+    passes[6] = {4, G.tex_fs, kColorFmt, clear_color(0, 0, 0, 0), "B10G11R11 sampling"};
+    passes[7] = {5, G.tex_fs, kColorFmt, clear_color(0, 0, 0, 0), "E5B9G9R9 sampling"};
+    passes[8] = {5, G.tex_fs, VK_FORMAT_B10G11R11_UFLOAT_PACK32, clear_color(4, -1, 0.25f, 1), "B10G11R11 render target"};
     // left half covered by the draw, right half keeps the clear
     const float pos[12] = {-1, -1, 0, -1, 0, 1, -1, -1, 0, 1, -1, 1};
     for (const Pass& p : passes) {
@@ -1200,6 +1209,15 @@ void test_formats() {
             char msg[96];
             snprintf(msg, sizeof(msg), "drawn %08x expected fffffff1, cleared %08x expected 7f800001", a, b);
             check(a == 0xfffffff1u && b == 0x7f800001u, msg);
+        } else if (p.rt == VK_FORMAT_B10G11R11_UFLOAT_PACK32) {
+            uint32_t a, b;
+            memcpy(&a, &px[4 * W + 4], 4), memcpy(&b, &px[4 * W + 28], 4);
+            const uint32_t clr = 17u << 6 | (13u << 5) << 22;
+            char msg[96];
+            snprintf(msg, sizeof(msg), "drawn %08x expected %08x, cleared %08x expected %08x", a, r11, b, clr);
+            check(a == r11 && b == clr, msg);
+        } else if (p.tex >= 4) {
+            expect_px(px, W, 4, 4, {255, 128, 64, 255}, 1);
         } else if (p.tex == 1) {
             expect_px(px, W, 4, 4, {255, 0, 128, 0});
         } else if (p.rt == kColorFmt && !viewed) {
@@ -1226,6 +1244,20 @@ void test_formats() {
     Rgba px[W * H];
     readback(ui, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, px);
     expect_px(px, W, 9, 7, {1, 2, 3, 250}, 0);
+    free_image(ui);
+    g_test = "E5B9G9R9 image clear";
+    ui = make_image(VK_FORMAT_E5B9G9R9_UFLOAT_PACK32, W, H, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    cv.float32[0] = 1, cv.float32[1] = 0.5f, cv.float32[2] = 0.25f, cv.float32[3] = 1;
+    begin();
+    barrier(ui, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    vkCmdClearColorImage(C.cmd, ui.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &cv, 1, &r);
+    submit();
+    readback(ui, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, px);
+    uint32_t e;
+    memcpy(&e, &px[7 * W + 9], 4);
+    char msg[64];
+    snprintf(msg, sizeof(msg), "cleared %08x expected %08x", e, e5);
+    check(e == e5, msg);
     free_image(ui);
     for (Img& t : tex) free_image(t);
     vkDestroyDescriptorPool(C.dev, pool, nullptr);

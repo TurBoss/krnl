@@ -431,6 +431,10 @@ bool blit_hook(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::S
     P::Surface ds = dst, ss = src;
     if (ds.fmt != ss.fmt && (blit_fmt(ds.fmt) != ds.fmt || blit_fmt(ss.fmt) != ss.fmt)) return false;
     ds.fmt = blit_fmt(ds.fmt), ss.fmt = blit_fmt(ss.fmt);
+    // Unfiltered blits copy texels of a colour format without render support as integers
+    if (ds.fmt == ss.fmt && !fmt_render(ds.fmt) && !P::fmt_info(ds.fmt).compressed && P::fmt_info(ds.fmt).bytes == 4 &&
+        (f == abi::PipeFilter::kNearest || (dr.w == sr.w && dr.h == sr.h)))
+        ds.fmt = ss.fmt = abi::PipeFmt::kR32Uint;
     if (!d.r3d || !d.r3d->ok || !fmt_render(ds.fmt) || fmt_tex(ss.fmt) == kNoSurfaceFormat) return false;
     const P::FmtInfo &di = P::fmt_info(ds.fmt), &si = P::fmt_info(ss.fmt);
     const bool dint = di.kind == P::kUint || di.kind == P::kSint, sint = si.kind == P::kUint || si.kind == P::kSint;

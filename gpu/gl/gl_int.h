@@ -161,6 +161,7 @@ struct GlTexture {
     uint32_t gem_handle, width, height, depth;
     GLenum   wrap_s, wrap_t, wrap_r, min_filter, mag_filter;
     GLenum   compare_mode, compare_func, depth_mode, base_fmt, ifmt;
+    GLenum   swizzle[4]; // GL_RED .. GL_ALPHA, GL_ZERO, GL_ONE
     float    border[4], min_lod, max_lod, lod_bias, priority;
     int32_t  base_level, max_level;
     uint8_t  tex_fmt; // 0=ARGB8888, 1=RGB565, 2=ARGB4444, 3=ARGB1555
@@ -722,6 +723,7 @@ inline void init_tex(GlTexture& t) {
     t.min_filter = GL_NEAREST_MIPMAP_LINEAR;
     t.mag_filter = GL_LINEAR;
     t.compare_mode = GL_NONE, t.compare_func = GL_LEQUAL, t.depth_mode = GL_LUMINANCE, t.base_fmt = GL_RGBA;
+    for (uint32_t i = 0; i < 4; ++i) t.swizzle[i] = GL_RED + i;
     t.min_lod = -1000.0f, t.max_lod = 1000.0f, t.priority = 1.0f;
     t.max_level = 1000;
 }
@@ -1284,16 +1286,21 @@ abi::PipeFmt ds_fmt(GLenum ifmt);
 inline bool fmt_is_ds(abi::PipeFmt f) {
     return f == abi::PipeFmt::kZ24UnormS8Uint || f == abi::PipeFmt::kZ32FloatS8X24Uint;
 }
-// Storage of colour images: 8 bits per component, sRGB encoded for the GL_EXT_texture_sRGB formats, or half / float
-// RGBA for the GL_ARB_texture_float formats
+// Storage of colour images: 8 bits per component, sRGB encoded for the GL_EXT_texture_sRGB formats, half / float
+// RGBA for the GL_ARB_texture_float formats, or the packed float formats
 constexpr abi::PipeFmt kColorFmt = abi::PipeFmt::kB8G8R8A8Unorm, kSrgbFmt = abi::PipeFmt::kB8G8R8A8Srgb;
 bool srgb_ok();
+bool packed_float_ok(); // GL_EXT_packed_float and GL_EXT_texture_shared_exponent
+inline bool fmt_renderable(abi::PipeFmt f) { return f != abi::PipeFmt::kR9G9B9E5Float; }
 // Format that accesses the stored values without sRGB conversion
 inline abi::PipeFmt raw_fmt(abi::PipeFmt f) { return f == kSrgbFmt ? kColorFmt : f; }
 abi::PipeFmt color_fmt(GLenum ifmt);
-GLint color_fmt_bits(abi::PipeFmt f);
+void color_fmt_bits(abi::PipeFmt f, GLint bits[4]);
+inline bool base_lum(GLenum b) { return b == GL_LUMINANCE || b == GL_LUMINANCE_ALPHA || b == GL_INTENSITY; }
+void color_bits(GLenum base, abi::PipeFmt fmt, GLint out[4]); // of the components a base format has
 inline bool fmt_is_float(abi::PipeFmt f) {
-    return f == abi::PipeFmt::kR16G16B16A16Float || f == abi::PipeFmt::kR32G32B32A32Float;
+    return f == abi::PipeFmt::kR16G16B16A16Float || f == abi::PipeFmt::kR32G32B32A32Float ||
+           f == abi::PipeFmt::kR11G11B10Float || f == abi::PipeFmt::kR9G9B9E5Float;
 }
 inline uint32_t fmt_words(abi::PipeFmt f) {
     return f == abi::PipeFmt::kR32G32B32A32Float ? 4u

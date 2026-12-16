@@ -1545,7 +1545,7 @@ void emit_raster() {
 }
 
 // Components a texture of the base format returns (GL 2.1 table 3.23); rendered images store plain RGBA.
-uint32_t swizzle(const GlTexture& t) {
+uint32_t base_swizzle(const GlTexture& t) {
     using abi::kPipeSwzR, abi::kPipeSwzG, abi::kPipeSwzB, abi::kPipeSwzA, abi::kPipeSwz0, abi::kPipeSwz1;
     auto sw = [](uint32_t r, uint32_t gg, uint32_t b, uint32_t a) { return r | gg << 8 | b << 16 | a << 24; };
     // Depth textures return depth (or the comparison result) as GL_DEPTH_TEXTURE_MODE selects (section 3.8.14)
@@ -1565,6 +1565,17 @@ uint32_t swizzle(const GlTexture& t) {
     case GL_RG: return sw(kPipeSwzR, kPipeSwzG, kPipeSwz0, kPipeSwz1);
     default: return sw(kPipeSwzR, kPipeSwzG, kPipeSwzB, kPipeSwzA);
     }
+}
+
+// GL_EXT_texture_swizzle selects among the components of the base format
+uint32_t swizzle(const GlTexture& t) {
+    const uint32_t b = base_swizzle(t);
+    uint32_t r = 0u;
+    for (uint32_t i = 0; i < 4; ++i) {
+        const GLenum s = t.swizzle[i];
+        r |= (s == GL_ZERO ? uint32_t{abi::kPipeSwz0} : s == GL_ONE ? uint32_t{abi::kPipeSwz1} : b >> (s - GL_RED) * 8u & 0xffu) << i * 8u;
+    }
+    return r;
 }
 
 // Pipe target of a texture object's typed copy
@@ -2340,14 +2351,17 @@ bool glsl_active() {
 
 // Without a GPU pipe, fixed function runs on the software pipe while a query counts samples.
 namespace {
-// A fixed-function unit textures from a depth texture by comparison (ARB_shadow) or an sRGB image: pipe only
+// A fixed-function unit textures from a depth texture by comparison (ARB_shadow), an image the 8-bit copy does not
+// represent or through a swizzle: pipe only
 bool ff_pipe_tex_bound(const GlContext& g) {
     for (uint32_t u = 0; u < kFfPipeUnits; ++u) {
         const GlTexUnit& tu = g.tex_units[u];
         const uint32_t k = tu.tex_en[kTgtCube] ? kTgtCube : tu.tex_en[kTgt3D] ? kTgt3D : tu.tex_en[kTgtRect] ? kTgtRect : tu.tex_en[kTgt2D] ? kTgt2D : tu.tex_en[kTgt1D] ? kTgt1D : kTgtCount;
         const GlTexture* t = k < kTgtCount ? find_tex(g, tu.bound[k]) : nullptr;
         if (t && depth_base(t->base_fmt) && t->compare_mode == GL_COMPARE_R_TO_TEXTURE) return true;
-        if (t && !depth_base(t->base_fmt) && color_fmt(t->ifmt) == kSrgbFmt) return true;
+        if (t && !depth_base(t->base_fmt) && color_fmt(t->ifmt) != kColorFmt) return true;
+        for (uint32_t i = 0; t && i < 4; ++i)
+            if (t->swizzle[i] != GL_RED + i) return true;
     }
     return false;
 }
@@ -4005,7 +4019,7 @@ void glsl_tex_gen_mips(GlTexture& t) {
     // Depth images reduce depth alone with the linear filter, like Mesa's util_gen_mipmap
     const bool zs = fmt_is_ds(t.pipe_fmt);
     // 3D textures and other storage reduce on the CPU through float images
-    if ((raw_fmt(t.pipe_fmt) != kColorFmt && !fmt_is_float(t.pipe_fmt) && !zs) || (t.pipe_d > 1u && !cube)) return tex_gen_mips_cpu(t);
+    if ((raw_fmt(t.pipe_fmt) != kColorFmt && !fmt_is_float(t.pipe_fmt) && !zs) || !fmt_renderable(t.pipe_fmt) || (t.pipe_d > 1u && !cube)) return tex_gen_mips_cpu(t);
     flush_tris();
     // Levels base + 1 .. q from the base level (GL 2.1 section 3.8.8)
     const uint32_t base = t.base_level > 0 ? static_cast<uint32_t>(t.base_level) : 0u;

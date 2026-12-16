@@ -65,6 +65,48 @@ inline float h2f(uint16_t h) {
     return fmath::from_bits(s | ((e + 112u) << 23) | (m << 13));
 }
 
+// Unsigned floats with a 5-bit exponent and M mantissa bits (EXT_packed_float): negative values become 0, values
+// above the largest finite one saturate, rounding is to nearest even.
+template <uint32_t M> inline uint32_t f2uf(float f) {
+    const uint32_t x = fmath::bits(f), e = x >> 23, max = (31u << M) - 1u;
+    if ((x & 0x7fffffffu) > 0x7f800000u) return max + 2u; // NaN
+    if (x >> 31) return 0u;
+    if (e == 255u) return max + 1u;
+    const bool denorm = e < 113u;
+    const uint32_t sh = denorm ? 136u - M - e : 23u - M;
+    if (sh > 25u) return 0u;
+    const uint32_t v = denorm ? (x & 0x7fffffu) | 0x800000u : x - (112u << 23), rem = v & ((1u << sh) - 1u), half = 1u << (sh - 1u);
+    const uint32_t r = v >> sh, n = r + (rem > half || (rem == half && (r & 1u)) ? 1u : 0u);
+    return n < max ? n : max;
+}
+template <uint32_t M> inline float uf2f(uint32_t v) {
+    const uint32_t e = v >> M & 31u, m = v & ((1u << M) - 1u);
+    if (!e) return static_cast<float>(m) * fmath::from_bits((113u - M) << 23);
+    return fmath::from_bits((e == 31u ? 255u : e + 112u) << 23 | m << (23u - M));
+}
+inline uint32_t pack_r11g11b10f(const float c[3]) { return f2uf<6>(c[0]) | f2uf<6>(c[1]) << 11 | f2uf<5>(c[2]) << 22; }
+inline void unpack_r11g11b10f(uint32_t v, float o[3]) { o[0] = uf2f<6>(v & 0x7ffu), o[1] = uf2f<6>(v >> 11 & 0x7ffu), o[2] = uf2f<5>(v >> 22); }
+
+// Nine mantissa bits per component with a shared 5-bit exponent (EXT_texture_shared_exponent)
+inline uint32_t pack_rgb9e5(const float c[3]) {
+    float v[3], top = 0.0f;
+    for (int i = 0; i < 3; ++i) {
+        v[i] = !(c[i] > 0.0f) ? 0.0f : c[i] < 65408.0f ? c[i] : 65408.0f;
+        top = v[i] > top ? v[i] : top;
+    }
+    const uint32_t te = fmath::bits(top) >> 23; // biased floor(log2(top))
+    uint32_t e = te > 111u ? te - 111u : 0u;
+    auto scale = [&e] { return fmath::from_bits((151u - e) << 23); }; // 2^(24 - e)
+    if (static_cast<uint32_t>(top * scale() + 0.5f) == 512u) ++e;
+    uint32_t r = e << 27;
+    for (int i = 0; i < 3; ++i) r |= static_cast<uint32_t>(v[i] * scale() + 0.5f) << 9 * i;
+    return r;
+}
+inline void unpack_rgb9e5(uint32_t v, float o[3]) {
+    const float s = fmath::from_bits((103u + (v >> 27)) << 23); // 2^(e - 24)
+    for (int i = 0; i < 3; ++i) o[i] = static_cast<float>(v >> 9 * i & 0x1ffu) * s;
+}
+
 namespace detail {
 struct U8Table {
     float v[256];
@@ -377,6 +419,19 @@ template <> struct Px<PipeFmt::kR16G16Float> {
     static void pack(const float c[4], uint8_t* p) { st16(p, f2h(c[0])), st16(p + 2, f2h(c[1])); }
 };
 
+template <> struct Px<PipeFmt::kR11G11B10Float> {
+    static constexpr uint32_t kBytes = 4;
+    static constexpr bool kUnorm = false;
+    static void unpack(const uint8_t* p, float o[4]) { unpack_r11g11b10f(ld32(p), o), o[3] = 1.0f; }
+    static void pack(const float c[4], uint8_t* p) { st32(p, pack_r11g11b10f(c)); }
+};
+template <> struct Px<PipeFmt::kR9G9B9E5Float> {
+    static constexpr uint32_t kBytes = 4;
+    static constexpr bool kUnorm = false;
+    static void unpack(const uint8_t* p, float o[4]) { unpack_rgb9e5(ld32(p), o), o[3] = 1.0f; }
+    static void pack(const float c[4], uint8_t* p) { st32(p, pack_rgb9e5(c)); }
+};
+
 // Applies X(name) to every colour format with a Px specialization.
 #define SW_COLOR_FORMATS(X)                                                                                            \
     X(kB8G8R8A8Unorm) X(kR8G8B8A8Unorm) X(kB5G6R5Unorm) X(kB4G4R4A4Unorm) X(kB5G5R5A1Unorm) X(kR8Unorm) X(kR8G8Unorm) \
@@ -385,7 +440,7 @@ template <> struct Px<PipeFmt::kR16G16Float> {
     X(kR16G16Snorm) X(kR16G16B16A16Snorm) X(kR8Uint) X(kR8Sint) X(kR8G8Uint) X(kR8G8Sint) X(kR8G8B8A8Uint)           \
     X(kR8G8B8A8Sint) X(kR16Uint) X(kR16Sint) X(kR16G16Uint) X(kR16G16Sint) X(kR16G16B16A16Uint) X(kR16G16B16A16Sint) \
     X(kR32Uint) X(kR32Sint) X(kR32G32Uint) X(kR32G32Sint) X(kR32G32B32A32Uint) X(kR32G32B32A32Sint) X(kR8G8B8A8Srgb)  \
-    X(kB8G8R8A8Srgb)
+    X(kB8G8R8A8Srgb) X(kR11G11B10Float) X(kR9G9B9E5Float)
 
 // Bit ranges of the R, G, B, A channels inside a pixel (width 0 = absent).
 struct ChanLayout {
@@ -405,6 +460,7 @@ inline bool chan_layout(PipeFmt f, ChanLayout& l) {
     case PipeFmt::kR32Float: l = {{0, 0, 0, 0}, {32, 0, 0, 0}}; return true;
     case PipeFmt::kR16Float: l = {{0, 0, 0, 0}, {16, 0, 0, 0}}; return true;
     case PipeFmt::kR10G10B10A2Unorm: l = {{0, 10, 20, 30}, {10, 10, 10, 2}}; return true;
+    case PipeFmt::kR11G11B10Float: l = {{0, 11, 22, 0}, {11, 11, 10, 0}}; return true;
     case PipeFmt::kB8G8R8A8Srgb: l = {{16, 8, 0, 24}, {8, 8, 8, 8}}; return true;
     default: break;
     }

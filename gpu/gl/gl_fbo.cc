@@ -20,7 +20,7 @@ uint32_t gem_new(uint32_t w, uint32_t h, abi::PipeFmt fmt) {
     abi::DrmReq r{};
     r.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
     r.width = w, r.height = h;
-    if (fmt_words(fmt) > 1u || fmt == kSrgbFmt) {
+    if (fmt_words(fmt) > 1u || fmt == kSrgbFmt || fmt_is_float(fmt)) {
         r.flags = abi::kGemFlagTexture, r.fmt = static_cast<uint32_t>(fmt), r.levels = r.depth = 1u;
         r.target = static_cast<uint32_t>(abi::PipeTexTarget::k2D);
     } else {
@@ -116,6 +116,7 @@ GLenum rb_base(GLenum f) {
         return GL_LUMINANCE_ALPHA;
     case GL_INTENSITY: case GL_INTENSITY4: case GL_INTENSITY8: case GL_INTENSITY12: case GL_INTENSITY16:
         return GL_INTENSITY;
+    case GL_R11F_G11F_B10F: return base_internal_format(static_cast<GLint>(f));
     case GL_RED: case GL_R8: case GL_R16: return GL_RED;
     case GL_RG: case GL_RG8: case GL_RG16: return GL_RG;
     case GL_DEPTH_COMPONENT: case GL_DEPTH_COMPONENT16: case GL_DEPTH_COMPONENT24: case GL_DEPTH_COMPONENT32:
@@ -135,16 +136,20 @@ GLenum rb_base(GLenum f) {
 // Depth and stencil renderbuffers are packed, Z16 on fixed-function hardware without 24-bit depth
 bool zs_packed(const GlContext& g) { return g.glsl || (g.caps & abi::kDrmCapDepth24); }
 
+} // namespace
+
 // Colour channel sizes of a base format (R, G, B, A)
 void color_bits(GLenum base, abi::PipeFmt fmt, GLint out[4]) {
-    const GLint n = color_fmt_bits(fmt);
+    GLint n[4];
+    color_fmt_bits(fmt, n);
     const bool rgb = base == GL_RGB || base == GL_RGBA;
-    const bool lum = base == GL_LUMINANCE || base == GL_LUMINANCE_ALPHA || base == GL_INTENSITY;
-    out[0] = rgb || lum || base == GL_RED || base == GL_RG ? n : 0;
-    out[1] = rgb || base == GL_RG ? n : 0;
-    out[2] = rgb ? n : 0;
-    out[3] = base == GL_RGBA || base == GL_ALPHA || base == GL_LUMINANCE_ALPHA ? n : 0;
+    out[0] = rgb || base_lum(base) || base == GL_RED || base == GL_RG ? n[0] : 0;
+    out[1] = rgb || base == GL_RG ? n[1] : 0;
+    out[2] = rgb ? n[2] : 0;
+    out[3] = base == GL_RGBA || base == GL_ALPHA || base == GL_LUMINANCE_ALPHA ? n[3] : 0;
 }
+
+namespace {
 
 uint32_t level_dim(uint32_t d, uint32_t level) { return d >> level ? d >> level : 1u; }
 
@@ -178,11 +183,11 @@ bool att_image(GlContext& g, const GlAttach& a, Image& im) {
     const uint32_t face = t && t->target == GL_TEXTURE_CUBE_MAP ? a.layer : kCubeFaces;
     if (!t || !tex_image(g, *t, a.level, im.w, im.h, face)) return false;
     if (face == kCubeFaces && a.layer >= (t->target == GL_TEXTURE_3D ? level_dim(t->depth, a.level) : 1u)) return false;
-    // Compressed images are not renderable
-    im.base = comp_find(*t, a.level, face) ? GL_NONE : t->base_fmt;
     const GlTexRt* rt = find_rt(g, a.name, a.level, a.layer);
     im.rows = rt && rt->width == im.w && rt->height == im.h ? rt->rows : im.h;
     im.fmt = image_fmt(t->base_fmt, face < kCubeFaces ? t->face_ifmt[face] : t->ifmt);
+    // Compressed and shared exponent images are not renderable
+    im.base = comp_find(*t, a.level, face) || !fmt_renderable(im.fmt) ? GL_NONE : t->base_fmt;
     return true;
 }
 

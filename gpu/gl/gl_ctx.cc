@@ -2339,6 +2339,16 @@ int get_float_state(GLenum pname, GLfloat* p) {
     case GL_CLAMP_VERTEX_COLOR: case GL_CLAMP_FRAGMENT_COLOR: case GL_CLAMP_READ_COLOR:
         return p[0] = static_cast<float>(g.clamp_color[pname - GL_CLAMP_VERTEX_COLOR]), 1;
     case GL_RGBA_FLOAT_MODE_ARB: return p[0] = draw_float(g) ? 1.0f : 0.0f, 1;
+    case GL_RGBA_SIGNED_COMPONENTS_EXT: {
+        if (!packed_float_ok()) return 0;
+        const bool sgn = g.bound_fbo && g.dfb.colors[0] && fmt_is_float(g.dfb.fmts[0]) && g.dfb.fmts[0] != abi::PipeFmt::kR11G11B10Float;
+        GLint bits[4] = {};
+        if (sgn) color_bits(g.dfb.bases[0], g.dfb.fmts[0], bits);
+        // Luminance counts as red, green and blue
+        if (!bits[1] && base_lum(g.dfb.bases[0])) bits[1] = bits[2] = bits[0];
+        for (int i = 0; i < 4; ++i) p[i] = bits[i] ? 1.0f : 0.0f;
+        return 4;
+    }
     case GL_FRAMEBUFFER_SRGB_CAPABLE_EXT:
         if (!srgb_ok()) return 0;
         return p[0] = g.bound_fbo && g.dfb.any_srgb ? 1.0f : 0.0f, 1;
@@ -2915,7 +2925,9 @@ void glGetTexLevelParameteriv(GLenum target, GLint level, GLenum pname, GLint* p
     }
     const bool rgb = base == GL_RGB || base == GL_RGBA;
     const abi::PipeFmt fmt = color_fmt(ifmt);
-    const GLint bits = color_fmt_bits(fmt), ctype = static_cast<GLint>(fmt_is_float(fmt) ? GL_FLOAT : GL_UNSIGNED_NORMALIZED);
+    GLint bits[4];
+    color_fmt_bits(fmt, bits);
+    const GLint ctype = static_cast<GLint>(fmt_is_float(fmt) ? GL_FLOAT : GL_UNSIGNED_NORMALIZED);
     switch (pname) {
     case GL_TEXTURE_WIDTH: *params = static_cast<GLint>(w); break;
     case GL_TEXTURE_HEIGHT: *params = static_cast<GLint>(h); break;
@@ -2928,23 +2940,24 @@ void glGetTexLevelParameteriv(GLenum target, GLint level, GLenum pname, GLint* p
         *params = static_cast<GLint>(comp_size(*ci));
         break;
     case GL_TEXTURE_RED_SIZE: case GL_TEXTURE_RED_TYPE:
-        *params = !rgb && base != GL_RED && base != GL_RG ? 0 : pname == GL_TEXTURE_RED_SIZE ? bits : ctype;
+        *params = !rgb && base != GL_RED && base != GL_RG ? 0 : pname == GL_TEXTURE_RED_SIZE ? bits[0] : ctype;
         break;
     case GL_TEXTURE_GREEN_SIZE: case GL_TEXTURE_GREEN_TYPE:
-        *params = !rgb && base != GL_RG ? 0 : pname == GL_TEXTURE_GREEN_SIZE ? bits : ctype;
+        *params = !rgb && base != GL_RG ? 0 : pname == GL_TEXTURE_GREEN_SIZE ? bits[1] : ctype;
         break;
     case GL_TEXTURE_BLUE_SIZE: case GL_TEXTURE_BLUE_TYPE:
-        *params = !rgb ? 0 : pname == GL_TEXTURE_BLUE_SIZE ? bits : ctype;
+        *params = !rgb ? 0 : pname == GL_TEXTURE_BLUE_SIZE ? bits[2] : ctype;
         break;
     case GL_TEXTURE_ALPHA_SIZE: case GL_TEXTURE_ALPHA_TYPE:
-        *params = base != GL_RGBA && base != GL_ALPHA && base != GL_LUMINANCE_ALPHA ? 0 : pname == GL_TEXTURE_ALPHA_SIZE ? bits : ctype;
+        *params = base != GL_RGBA && base != GL_ALPHA && base != GL_LUMINANCE_ALPHA ? 0 : pname == GL_TEXTURE_ALPHA_SIZE ? bits[3] : ctype;
         break;
     case GL_TEXTURE_LUMINANCE_SIZE: case GL_TEXTURE_LUMINANCE_TYPE:
-        *params = base != GL_LUMINANCE && base != GL_LUMINANCE_ALPHA ? 0 : pname == GL_TEXTURE_LUMINANCE_SIZE ? bits : ctype;
+        *params = base != GL_LUMINANCE && base != GL_LUMINANCE_ALPHA ? 0 : pname == GL_TEXTURE_LUMINANCE_SIZE ? bits[0] : ctype;
         break;
     case GL_TEXTURE_INTENSITY_SIZE: case GL_TEXTURE_INTENSITY_TYPE:
-        *params = base != GL_INTENSITY ? 0 : pname == GL_TEXTURE_INTENSITY_SIZE ? bits : ctype;
+        *params = base != GL_INTENSITY ? 0 : pname == GL_TEXTURE_INTENSITY_SIZE ? bits[0] : ctype;
         break;
+    case GL_TEXTURE_SHARED_SIZE: *params = fmt == abi::PipeFmt::kR9G9B9E5Float ? 5 : 0; break;
     case GL_TEXTURE_DEPTH_TYPE:
         *params = !depth_base(base) ? 0 : static_cast<GLint>(ds_depth_bits(ds_fmt(ifmt)) == 32 ? GL_FLOAT : GL_UNSIGNED_NORMALIZED);
         break;
@@ -3104,6 +3117,7 @@ bool min_filter_ok(GLenum f) {
     return f == GL_NEAREST || f == GL_LINEAR || f == GL_NEAREST_MIPMAP_NEAREST || f == GL_LINEAR_MIPMAP_NEAREST ||
            f == GL_NEAREST_MIPMAP_LINEAR || f == GL_LINEAR_MIPMAP_LINEAR;
 }
+bool swizzle_ok(GLenum s) { return (s >= GL_RED && s <= GL_ALPHA) || s == GL_ZERO || s == GL_ONE; }
 GlTexture* param_tex(GLenum target) {
     const uint32_t k = tex_tgt(target);
     if (k == kTgtCount) { set_err(GL_INVALID_ENUM); return nullptr; }
@@ -3114,7 +3128,7 @@ GlTexture* param_tex(GLenum target) {
 
 // Texture parameters (GL 2.1 table 3.19); enum values arrive converted to float.
 void glTexParameterfv(GLenum target, GLenum pname, const GLfloat* v) {
-    if (gl_compile_data(v, (pname == GL_TEXTURE_BORDER_COLOR ? 4u : 1u) * sizeof(GLfloat), [=](const void* d_) { glTexParameterfv(target, pname, static_cast<const GLfloat*>(d_)); })) return;
+    if (gl_compile_data(v, (pname == GL_TEXTURE_BORDER_COLOR || pname == GL_TEXTURE_SWIZZLE_RGBA ? 4u : 1u) * sizeof(GLfloat), [=](const void* d_) { glTexParameterfv(target, pname, static_cast<const GLfloat*>(d_)); })) return;
     if (!v) return;
     GlTexture* tp = param_tex(target);
     if (!tp) return;
@@ -3151,6 +3165,14 @@ void glTexParameterfv(GLenum target, GLenum pname, const GLfloat* v) {
         if ((ok = e == GL_LUMINANCE || e == GL_INTENSITY || e == GL_ALPHA || e == GL_RED)) t.depth_mode = e;
         break;
     case GL_TEXTURE_MAX_ANISOTROPY_EXT: ok = v[0] >= 1.0f; break;
+    case GL_TEXTURE_SWIZZLE_R: case GL_TEXTURE_SWIZZLE_G: case GL_TEXTURE_SWIZZLE_B: case GL_TEXTURE_SWIZZLE_A:
+        if ((ok = ctx().glsl && swizzle_ok(e))) t.swizzle[pname - GL_TEXTURE_SWIZZLE_R] = e;
+        break;
+    case GL_TEXTURE_SWIZZLE_RGBA:
+        ok = ctx().glsl;
+        for (int i = 0; i < 4; ++i) ok = ok && swizzle_ok(static_cast<GLenum>(v[i]));
+        for (int i = 0; ok && i < 4; ++i) t.swizzle[i] = static_cast<GLenum>(v[i]);
+        break;
     default:                      ok = false; break;
     }
     if (!ok) { set_err(GL_INVALID_ENUM); return; }
@@ -3160,6 +3182,7 @@ void glTexParameterfv(GLenum target, GLenum pname, const GLfloat* v) {
 
 void glTexParameterf(GLenum target, GLenum pname, GLfloat param) {
     if (gl_compile([=] { glTexParameterf(target, pname, param); })) return;
+    if (pname == GL_TEXTURE_SWIZZLE_RGBA) return set_err(GL_INVALID_ENUM);
     const GLfloat v[4] = {param, 0.0f, 0.0f, 0.0f}; // GL_TEXTURE_BORDER_COLOR takes param as red
     glTexParameterfv(target, pname, v);
 }
@@ -3195,6 +3218,14 @@ void glGetTexParameterfv(GLenum target, GLenum pname, GLfloat* params) {
     case GL_TEXTURE_COMPARE_FUNC: *params = static_cast<float>(t.compare_func); break;
     case GL_DEPTH_TEXTURE_MODE:   *params = static_cast<float>(t.depth_mode); break;
     case GL_TEXTURE_MAX_ANISOTROPY_EXT: *params = 1.0f; break;
+    case GL_TEXTURE_SWIZZLE_R: case GL_TEXTURE_SWIZZLE_G: case GL_TEXTURE_SWIZZLE_B: case GL_TEXTURE_SWIZZLE_A:
+    case GL_TEXTURE_SWIZZLE_RGBA: {
+        if (!ctx().glsl) return set_err(GL_INVALID_ENUM);
+        const bool all = pname == GL_TEXTURE_SWIZZLE_RGBA;
+        for (uint32_t i = 0; i < (all ? 4u : 1u); ++i)
+            params[i] = static_cast<float>(t.swizzle[all ? i : pname - GL_TEXTURE_SWIZZLE_R]);
+        break;
+    }
     default:                      set_err(GL_INVALID_ENUM); break;
     }
 }
@@ -3209,6 +3240,8 @@ void glGetTexParameteriv(GLenum target, GLenum pname, GLint* params) {
     // Border colour components map to the full integer range (GL 2.1 section 6.1.2).
     if (pname == GL_TEXTURE_BORDER_COLOR) {
         for (int i = 0; i < 4; ++i) params[i] = static_cast<GLint>(f[i] * 2147483647.0f);
+    } else if (pname == GL_TEXTURE_SWIZZLE_RGBA) {
+        for (int i = 0; i < 4; ++i) params[i] = static_cast<GLint>(f[i]);
     } else {
         params[0] = static_cast<GLint>(f[0]);
     }
@@ -4333,6 +4366,14 @@ static void copy_to_pipe(GlTexture& t, uint32_t l, uint32_t layer, GLint xoffset
                          GLsizei width, GLsizei height) {
     if (!fb_read_ok() || !width || !height) return;
     GlContext& g = ctx();
+    if (!depth_base(t.base_fmt) && !fmt_renderable(t.pipe_fmt)) {
+        gpu::Vec<float> px;
+        if (!px.resize(size_t(width) * size_t(height) * 4u)) return set_err(GL_OUT_OF_MEMORY);
+        raw_read(x, y, width, height, GL_RGBA, GL_FLOAT, px.data());
+        glsl_tex_image(t, l, static_cast<uint32_t>(xoffset), static_cast<uint32_t>(yoffset), static_cast<uint32_t>(width),
+                       static_cast<uint32_t>(height), static_cast<uint32_t>(width), GL_RGBA, GL_FLOAT, px.data(), false, false, layer, 1u);
+        return tex_changed(t);
+    }
     // Depth images copy the depth buffer, packed depth/stencil images the stencil too
     const bool depth = depth_base(t.base_fmt);
     const uint32_t src = depth ? (read_has_depth(g) ? fb_read_zs(g) : 0u) : fb_read_color(g);
@@ -5719,7 +5760,7 @@ void glint::copy_tex_sub_12(GLenum target, GLint level, GLint xoffset, GLint yof
     // Level 0 copies stay on the GPU: the read framebuffer rect goes straight into the texture BO.
     const uint32_t fb_w = fb_read_width(g), fb_h = fb_read_height(g);
     const uint32_t tw = tp->width, th = tp->height;
-    if (level == 0 && g.ready && x >= 0 && y >= 0 && static_cast<uint32_t>(x) <= fb_w &&
+    if (level == 0 && g.ready && fmt_renderable(color_fmt(tp->ifmt)) && x >= 0 && y >= 0 && static_cast<uint32_t>(x) <= fb_w &&
         static_cast<uint32_t>(width) <= fb_w - static_cast<uint32_t>(x) && static_cast<uint32_t>(y) <= fb_h &&
         static_cast<uint32_t>(height) <= fb_h - static_cast<uint32_t>(y) && static_cast<uint32_t>(xoffset) <= tw &&
         static_cast<uint32_t>(width) <= tw - static_cast<uint32_t>(xoffset) && static_cast<uint32_t>(yoffset) <= th &&

@@ -9,7 +9,7 @@ namespace glint {
 namespace {
 
 // Requirements besides the programmable pipeline (kGlsl)
-enum Need : uint8_t { kNone, kGlsl, kCube, kQuery, kNpot, kShadow, kTex3d, kInstancing, kIndepBlend, kDepthClamp, kDepthFloat, kColorFloat, kSrgb };
+enum Need : uint8_t { kNone, kGlsl, kCube, kQuery, kNpot, kShadow, kTex3d, kInstancing, kIndepBlend, kDepthClamp, kDepthFloat, kColorFloat, kSrgb, kPackedFloat };
 
 struct Ext {
     const char* name;
@@ -62,6 +62,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_texture_float", kColorFloat},
     {"GL_ARB_texture_non_power_of_two", kNpot},
     {"GL_ARB_texture_rectangle", kGlsl},
+    {"GL_ARB_texture_swizzle", kGlsl},
     {"GL_ARB_vertex_program", kGlsl},
     {"GL_ARB_vertex_shader", kGlsl},
     {"GL_EXT_blend_color", kGlsl},
@@ -74,6 +75,7 @@ constexpr Ext kExts[] = {
     {"GL_EXT_framebuffer_blit", kGlsl},
     {"GL_EXT_framebuffer_sRGB", kSrgb},
     {"GL_EXT_packed_depth_stencil", kGlsl},
+    {"GL_EXT_packed_float", kPackedFloat},
     {"GL_EXT_provoking_vertex", kGlsl},
     {"GL_EXT_shadow_funcs", kShadow},
     {"GL_EXT_stencil_wrap", kGlsl},
@@ -83,6 +85,8 @@ constexpr Ext kExts[] = {
     {"GL_EXT_texture_lod_bias", kGlsl},
     {"GL_EXT_texture_rectangle", kGlsl},
     {"GL_EXT_texture_sRGB", kSrgb},
+    {"GL_EXT_texture_shared_exponent", kPackedFloat},
+    {"GL_EXT_texture_swizzle", kGlsl},
     {"GL_EXT_vertex_array_bgra", kGlsl},
     {"GL_NV_texture_rectangle", kGlsl},
 };
@@ -102,6 +106,7 @@ bool has(Need n) {
     case kIndepBlend: return f & abi::kPipeFeatIndepBlend;
     case kDepthClamp: return f & abi::kPipeFeatDepthClamp;
     case kDepthFloat: return f & abi::kPipeFeatDepthFloat;
+    case kPackedFloat: return packed_float_ok();
     case kSrgb: return f & abi::kPipeFeatSrgb;
     case kColorFloat: return (f & abi::kPipeFeatTexFloat) && (f & abi::kPipeFeatRtFloat);
     default: return true;

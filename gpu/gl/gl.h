@@ -1013,6 +1013,17 @@ void   glGetVertexAttribPointerv(GLuint index, GLenum pname, GLvoid** pointer);
 #define GL_LUMINANCE32F_ARB                   0x8818
 #define GL_LUMINANCE_ALPHA32F_ARB             0x8819
 #define GL_RGBA16F                            0x881A
+#define GL_R11F_G11F_B10F                     0x8C3A
+#define GL_UNSIGNED_INT_10F_11F_11F_REV       0x8C3B
+#define GL_RGBA_SIGNED_COMPONENTS_EXT         0x8C3C
+#define GL_RGB9_E5                            0x8C3D
+#define GL_UNSIGNED_INT_5_9_9_9_REV           0x8C3E
+#define GL_TEXTURE_SHARED_SIZE                0x8C3F
+#define GL_TEXTURE_SWIZZLE_R                  0x8E42
+#define GL_TEXTURE_SWIZZLE_G                  0x8E43
+#define GL_TEXTURE_SWIZZLE_B                  0x8E44
+#define GL_TEXTURE_SWIZZLE_A                  0x8E45
+#define GL_TEXTURE_SWIZZLE_RGBA               0x8E46
 #define GL_RGB16F                             0x881B
 #define GL_ALPHA16F_ARB                       0x881C
 #define GL_INTENSITY16F_ARB                   0x881D
