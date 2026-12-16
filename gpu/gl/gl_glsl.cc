@@ -1061,7 +1061,8 @@ uint32_t poly_mode(GLenum m) {
 uint32_t wrap(GLenum w) {
     using W = abi::PipeWrap;
     W r = W::kRepeat;
-    if (w == GL_CLAMP || w == GL_CLAMP_TO_EDGE) r = W::kClampToEdge;
+    if (w == GL_CLAMP) r = W::kClamp;
+    else if (w == GL_CLAMP_TO_EDGE) r = W::kClampToEdge;
     else if (w == kGlClampToBorder) r = W::kClampToBorder;
     else if (w == GL_MIRRORED_REPEAT) r = W::kMirroredRepeat;
     return static_cast<uint32_t>(r);

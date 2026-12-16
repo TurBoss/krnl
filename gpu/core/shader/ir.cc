@@ -210,6 +210,57 @@ bool Module::failed() const {
            imm.failed() || code.failed();
 }
 
+bool clamp_tex_coords(const Module& in, const uint8_t* clamp, uint32_t units, Module& out) {
+    out.stage = in.stage, out.early_depth = in.early_depth, out.color0_all = in.color0_all, out.temps = in.temps;
+    if (!out.inputs.copy_from(in.inputs) || !out.outputs.copy_from(in.outputs) || !out.cbufs.copy_from(in.cbufs) ||
+        !out.samplers.copy_from(in.samplers) || !out.arrays.copy_from(in.arrays) || !out.imm.copy_from(in.imm))
+        return false;
+    out.code.clear();
+    const uint32_t zero_f = out.imm_f(0.0f, 0.0f, 0.0f, 0.0f), zero_i = out.imm_u(0, 0, 0, 0);
+    for (const Inst& i : in.code) {
+        Inst t = i;
+        const bool coords = i.op == Op::kTex || i.op == Op::kTxb || i.op == Op::kTxl || i.op == Op::kTxd || i.op == Op::kTxp;
+        // Coordinate components: s for 1D, s and t for 2D and rectangles, s, t and r for 3D; cube maps never clamp
+        uint8_t dims = 0;
+        switch (i.target) {
+        case TexTarget::k1D: case TexTarget::k1DArray: case TexTarget::kShadow1D: dims = 0x1; break;
+        case TexTarget::k3D: dims = 0x7; break;
+        case TexTarget::kCube: case TexTarget::kCubeArray: case TexTarget::kShadowCube: break;
+        default: dims = 0x3; break;
+        }
+        const uint8_t mask = coords && i.unit < units ? static_cast<uint8_t>(clamp[i.unit] & dims) : 0u;
+        if (!mask) {
+            out.code.push(t);
+            continue;
+        }
+        const uint32_t c = out.temp();
+        if (i.op == Op::kTxp) { // the projective divide moves ahead of the clamp
+            const uint32_t r = out.temp();
+            out.emit(Op::kRcp, rdst(r, 0x1), swizzled(i.src[0], swz_rep(3)));
+            out.emit(Op::kMul, rdst(c), i.src[0], rsrc(r, swz_rep(0)));
+            t.op = Op::kTex;
+        } else {
+            out.emit(Op::kMov, rdst(c), i.src[0]);
+        }
+        const bool rect = i.target == TexTarget::kRect || i.target == TexTarget::kShadowRect;
+        if (rect) {
+            const uint32_t sz = out.temp();
+            Inst& q = out.emit(Op::kTxs, rdst(sz), msrc(zero_i));
+            q.unit = i.unit, q.target = i.target;
+            out.emit(Op::kI2F, rdst(sz), rsrc(sz));
+            out.emit(Op::kMax, rdst(c, mask), rsrc(c), msrc(zero_f));
+            out.emit(Op::kMin, rdst(c, mask), rsrc(c), rsrc(sz));
+        } else {
+            Dst d = rdst(c, mask);
+            d.sat = true;
+            out.emit(Op::kMov, d, rsrc(c));
+        }
+        t.src[0] = rsrc(c);
+        out.code.push(t);
+    }
+    return !out.failed();
+}
+
 bool validate(const Module& m, const char** err) {
     auto fail = [&](const char* e) {
         if (err) *err = e;

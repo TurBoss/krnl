@@ -809,7 +809,7 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
     case GpuCmdOp::kPipeSetSampler: {
         const uint32_t stage = arg(1), unit = arg(2);
         if (!need(18) || stage >= pipe::kStages || unit >= pipe::kMaxUnits) return abi::kErrInval;
-        constexpr uint32_t kWrap = static_cast<uint32_t>(abi::PipeWrap::kMirrorClampToEdge);
+        constexpr uint32_t kWrap = static_cast<uint32_t>(abi::PipeWrap::kClamp);
         if (arg(3) > kWrap || arg(4) > kWrap || arg(5) > kWrap || arg(6) > 1 || arg(7) > 1 || arg(8) > 2 ||
             (arg(13) != kPipeNone && arg(13) > 7))
             return abi::kErrInval;

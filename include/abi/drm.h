@@ -333,7 +333,9 @@ enum class PipeLogicOp : uint32_t {
     kClear, kAnd, kAndReverse, kCopy, kAndInverted, kNoop, kXor, kOr, kNor, kEquiv, kInvert, kOrReverse, kCopyInverted,
     kOrInverted, kNand, kSet,
 };
-enum class PipeWrap : uint32_t { kRepeat, kMirroredRepeat, kClampToEdge, kClampToBorder, kMirrorClampToEdge };
+// kClamp: GL_CLAMP (GL 2.1 section 3.8.7), coordinates clamped to [0, 1] (rectangles [0, size]); linear filtering
+// at the edges blends with the border colour, nearest filtering acts as clamp to edge.
+enum class PipeWrap : uint32_t { kRepeat, kMirroredRepeat, kClampToEdge, kClampToBorder, kMirrorClampToEdge, kClamp };
 enum class PipeFilter : uint32_t { kNearest, kLinear };
 enum class PipeMipFilter : uint32_t { kNone, kNearest, kLinear };
 enum class PipeTexTarget : uint32_t { k1D, k2D, k3D, kCube, k1DArray, k2DArray, kCubeArray, kRect };

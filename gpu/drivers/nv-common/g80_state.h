@@ -84,8 +84,9 @@ inline uint32_t lod_fixed(float f, float lo_, float hi_, uint32_t mask) {
 }
 
 inline void make_tsc(const P::Sampler& s, uint32_t* w) {
-    constexpr uint32_t kWrap[] = {0, 1, 2, 3, 5}; // repeat, mirrored repeat, clamp to edge, border, mirror clamp to edge
-    auto wrap = [&](abi::PipeWrap m) { return kWrap[static_cast<uint32_t>(m) < 5 ? static_cast<uint32_t>(m) : 0]; };
+    // repeat, mirrored repeat, clamp to edge, border, mirror once clamp to edge, CLAMP_OGL (G80_TSC_WRAP_*)
+    constexpr uint32_t kWrap[] = {0, 1, 2, 3, 5, 4};
+    auto wrap = [&](abi::PipeWrap m) { return kWrap[static_cast<uint32_t>(m) < 6 ? static_cast<uint32_t>(m) : 0]; };
     w[0] = 0x00026000 | wrap(s.wrap[0]) | wrap(s.wrap[1]) << 3 | wrap(s.wrap[2]) << 6;
     w[1] = (s.mag == abi::PipeFilter::kLinear ? 2u : 1u) | (s.min == abi::PipeFilter::kLinear ? 0x20u : 0x10u) |
            (s.mip == abi::PipeMipFilter::kLinear ? 0xc0u : s.mip == abi::PipeMipFilter::kNearest ? 0x80u : 0x40u);
