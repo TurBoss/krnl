@@ -1533,7 +1533,7 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
         pitch = static_cast<uint32_t>(pitch64);
         if (is_depth_bo && !(req.flags & abi::kGemFlagMipmap)) {
             const uint64_t zb = gpusrv::zs_layout_bytes(dev, is_z24s8 ? gpu::pipe::PipeFmt::kZ24UnormS8Uint
-                                                                       : gpu::pipe::PipeFmt::kZ16Unorm, w, h, pitch);
+                                                                       : gpu::pipe::PipeFmt::kZ16Unorm, w, h, pitch, cctx.pipe);
             if (zb > bytes) bytes = zb;
         }
         if (bytes > kMaxBoBytes) return;
@@ -1854,7 +1854,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
             gpusrv::BoView v;
             const bool viewed = gpusrv::bo_view(dev, target_h, cctx.client_pid, v);
             const bool as_2d = viewed && v.fmt != abi::Fmt2d::kNative && (raw || (v.flags & abi::kGemFlag2d) != 0u);
-            const bool driver_zs = viewed && gpusrv::bo_driver_zs(dev, v); // only hw_read_rect can read it
+            const bool driver_zs = viewed && gpusrv::bo_driver_zs(dev, v, cctx.pipe); // only the driver can read it
             const bool fmt_ok = as_2d ? !req.levels && !(raw && s.bpp < 8u && (req.x & 7u))
                                       : !raw && (s.bpp == 128u || s.bpp == 64u || s.bpp == 32u || s.bpp == 16u);
             const uint32_t words = !as_2d && s.bpp > 32u ? s.bpp / 32u : 1u; // of a texel in the client's buffer
@@ -1873,7 +1873,9 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
                                                       rw * words, rh, out);
                 // Only the read rectangle of level 0 needs to be current; other cases wait for all GPU work
                 if (driver_zs && !copied) {
-                    resp.status = abi::kErrNotImpl;
+                    const bool read = fits && !req.levels && gpusrv::pipe_is_fixed(cctx.pipe) && gpusrv::bo_read_zs(dev, v, {req.x, req.y, rw, rh}, out);
+                    resp.status = read ? 0 : abi::kErrNotImpl;
+                    if (read) resp.width = rw, resp.height = rh, resp.size = static_cast<uint32_t>(need64);
                     cctx.last_resp = resp;
                     return;
                 }
