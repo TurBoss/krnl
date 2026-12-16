@@ -409,7 +409,7 @@ enum class FdKind : uint8_t {
     kProcMeminfo = 15,// Virtual /proc/meminfo (PMM, SHM, Core 1 cache, active task counts)
     kProcFds     = 16,// Virtual /proc/<pid>/fds (open file descriptor table)
     kProcTop     = 17,// Virtual /proc/top (per-task CPU ticks, switches, pages, fds)
-    kProcEnv     = 18,// Virtual /proc/env (per-task inherited environment KEY=VAL)
+    kProcEnv     = 18,// Virtual /proc/env (inherited environment, NUL-terminated NAME=value strings)
     kDevKlog     = 19,// Virtual /dev/klog (kernel ring buffer log)
     kDevRtc      = 20,// Virtual /dev/rtc (platform wall-clock RTC)
     kSocket      = 21,// Bidirectional local stream socket (service_idx=in_pipe, server_fid=out_pipe)
@@ -536,7 +536,7 @@ bool pci_configure_msi(PciDevice& d) {
         const uint32_t toff = tbl & ~0x7u;
         const uint64_t bar_pa = (bir < abi::kPciNumBars && (d.bars[bir].flags & abi::kPciBarIo) == 0u)
                               ? d.bars[bir].addr : 0ULL;
-        auto* ent = bar_pa != 0 ? static_cast<volatile uint32_t*>(g_hal->map_mmio(bar_pa + toff, 16)) : nullptr;
+        auto* ent = bar_pa != 0 ? static_cast<volatile uint32_t*>(g_hal->map_mmio(g_boot->pci_mem_phys + bar_pa + toff, 16)) : nullptr;
         if (ent) {
             if (!alloc_msi(&route)) return false;
             const uint32_t cmd = g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand);
@@ -3449,7 +3449,7 @@ int32_t forward_open(Task* t, uint32_t svc_idx, const char* sub, size_t sub_len,
     msg.client_uid = t->uid;
     msg.client_gid = t->gid;
     msg.op = static_cast<uint32_t>(abi::OpCode::kOpen);
-    msg.file_offset = sqe.op_flags;
+    msg.file_offset = sqe.op_flags & ~abi::kOpenCloseOnExec;
     msg.fid = 0;
     if (!fill_ipc_path(t, svc, msg, sub, sub_len)) {
         return abi::kErrNoMem;
@@ -3498,8 +3498,7 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     for (size_t i = 0; i < g_services.size(); ++i) {
         if (g_services[i].active && !g_services[i].is_prefix &&
             str_eq(resolved, resolved_len, g_services[i].path.data())) {
-            if ((sqe.op_flags & (abi::kOpenCreate | abi::kOpenExclusive)) ==
-                (abi::kOpenCreate | abi::kOpenExclusive)) return abi::kErrExists;
+            if (abi::must_create(sqe.op_flags)) return abi::kErrExists;
             if (g_services[i].open_notify) return forward_open(t, static_cast<uint32_t>(i), ".", 1, sqe, should_resched);
             return alloc_fd(t, FdKind::kService, static_cast<uint32_t>(i), sqe.op_flags);
         }
@@ -4179,11 +4178,10 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         const size_t n = sqe.len;
         if (n > arg_max_bytes()) return abi::kErrTooBig;
         if (!process_of(t).env.reserve(n)) return abi::kErrNoMem;
-        if (n > 0 && !copy_from_user(process_of(t).env.data(), static_cast<hal::VirtAddr>(sqe.addr), n)) {
-            process_of(t).env.clear();
-            return abi::kErrPerm;
-        }
-        process_of(t).env.set_size(n);
+        const bool copied = n == 0 || copy_from_user(process_of(t).env.data(), static_cast<hal::VirtAddr>(sqe.addr), n);
+        const bool whole = copied && (n == 0 || process_of(t).env.data()[n - 1] == '\0');
+        process_of(t).env.set_size(whole ? n : 0);
+        if (!whole) return copied ? abi::kErrInval : abi::kErrPerm;
         return static_cast<int32_t>(n);
     }
     if (fd.kind == FdKind::kPipeWrite || fd.kind == FdKind::kSocket) {
@@ -5151,6 +5149,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 target->id, target->name, st, core, static_cast<uint32_t>(target->owned.size()),
                 target->caps, target->uid, target->gid, static_cast<int>(target->nice));
         cpuset_hex(affinity(*target), [&](char c) { out += c; });
+        out.fmt(" sw=%u", target->switches);
         return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kVfsDir) {
@@ -5438,6 +5437,19 @@ int32_t handle_close(Task* t, const abi::Sqe& sqe) {
     return abi::kErrOk;
 }
 
+void set_close_on_exec(FdEntry& fd, uint32_t open_flags) {
+    fd.flags = (fd.flags & ~abi::kOpenCloseOnExec) | (open_flags & abi::kOpenCloseOnExec);
+}
+
+// What another program must not get, for kExec.
+void close_marked(Task& t) {
+    for (size_t i = t.fds.size(); i > 0; --i) {
+        if (!t.fds.open(i - 1u) || (t.fds[i - 1u].flags & abi::kOpenCloseOnExec) == 0) continue;
+        close_entry(t, i - 1u);
+        t.fds.drop(i - 1u);
+    }
+}
+
 int32_t handle_dup2(Task* t, const abi::Sqe& sqe) {
     const uint32_t oldfd = sqe.handle;
     if (!process_of(t).fds.open(oldfd)) return abi::kErrBadFd;
@@ -5448,7 +5460,8 @@ int32_t handle_dup2(Task* t, const abi::Sqe& sqe) {
     if (!lowest && (newfd < 0 || static_cast<size_t>(newfd) >= g_fd_limit)) return abi::kErrBadFd;
     if (!lowest && !process_of(t).fds.reserve(static_cast<size_t>(newfd) + 1u)) return abi::kErrNoMem;
     if (!retain_open(process_of(t).fds[oldfd])) return abi::kErrNoMem;
-    const FdEntry src = process_of(t).fds[oldfd];
+    FdEntry src = process_of(t).fds[oldfd];
+    set_close_on_exec(src, static_cast<uint32_t>(sqe.aux[1]));
     if (lowest) {
         const size_t from = static_cast<size_t>(sqe.aux[0]);
         newfd = process_of(t).fds.add(src, t->reserve_stdio && from < 3 ? 3 : from);
@@ -5617,16 +5630,24 @@ int32_t handle_file_status(Task* t, const abi::Sqe& sqe) {
         bool* set = is_pipe(fd) ? pipe_nonblock(fd) : f ? &f->nonblock : nullptr;
         if (!set) return abi::kErrNoMem;
         *set = on;
+    } else if ((sqe.op_flags & abi::kStatusSetFd) != 0) {
+        if ((sqe.op_flags & ~(abi::kStatusSetFd | abi::kOpenCloseOnExec)) != 0) return abi::kErrInval;
+        set_close_on_exec(fd, sqe.op_flags);
     } else if (sqe.op_flags != abi::kStatusGet) {
         return abi::kErrInval;
     }
-    constexpr uint32_t kOpenBits = abi::kOpenRead | abi::kOpenWrite | abi::kOpenAppend;
+    constexpr uint32_t kOpenBits = abi::kOpenRead | abi::kOpenWrite | abi::kOpenAppend | abi::kOpenCloseOnExec;
+    const bool server = fd.kind == FdKind::kService, terminal = server && fd.service_idx < g_services.size() && g_services[fd.service_idx].terminal;
     return static_cast<int32_t>((fd.flags & kOpenBits) | (nonblocking(fd, abi::Sqe{}) ? abi::kStatusNonBlock : 0u) |
-                                (is_pipe(fd) ? abi::kStatusPipe : 0u));
+                                (is_pipe(fd) ? abi::kStatusPipe : 0u) | (server ? abi::kStatusServer : 0u) |
+                                (terminal ? abi::kStatusTerminal : 0u));
 }
 
 // Hands two new descriptors to the caller, or opens none.
-int32_t open_fd_pair(Task* t, hal::VirtAddr dst, const FdEntry& a, const FdEntry& b) {
+int32_t open_fd_pair(Task* t, const abi::Sqe& sqe, FdEntry a, FdEntry b) {
+    const hal::VirtAddr dst = static_cast<hal::VirtAddr>(sqe.addr);
+    set_close_on_exec(a, sqe.op_flags);
+    set_close_on_exec(b, sqe.op_flags);
     const size_t lowest = t->reserve_stdio ? 3 : 0;
     const int32_t first = process_of(t).fds.add(a, lowest);
     if (first < 0) return first;
@@ -5641,7 +5662,7 @@ int32_t handle_pipe(Task* t, const abi::Sqe& sqe) {
     if (sqe.len < sizeof(int32_t) * 2) return abi::kErrInval;
     const uint32_t p = pipe_create();
     if (p == kNoPipe) return abi::kErrNoMem;
-    const int32_t res = open_fd_pair(t, static_cast<hal::VirtAddr>(sqe.addr), FdEntry{FdKind::kPipeRead, p, abi::kOpenRead, 0, 0},
+    const int32_t res = open_fd_pair(t, sqe, FdEntry{FdKind::kPipeRead, p, abi::kOpenRead, 0, 0},
                                      FdEntry{FdKind::kPipeWrite, p, abi::kOpenWrite, 0, 0});
     if (res < 0) pipe_free(p);
     return res;
@@ -5654,7 +5675,7 @@ int32_t handle_socketpair(Task* t, const abi::Sqe& sqe) {
     int32_t res = abi::kErrNoMem;
     if (b != kNoPipe) {
         constexpr uint32_t rw = abi::kOpenRead | abi::kOpenWrite;
-        res = open_fd_pair(t, static_cast<hal::VirtAddr>(sqe.addr), FdEntry{FdKind::kSocket, b, rw, a, 0},
+        res = open_fd_pair(t, sqe, FdEntry{FdKind::kSocket, b, rw, a, 0},
                            FdEntry{FdKind::kSocket, a, rw, b, 0});
     }
     if (res < 0) {
@@ -5881,13 +5902,14 @@ int32_t dev_map_mmio_range(Task* t, hal::VirtAddr va, hal::PhysAddr pa,
                            size_t num_pages, bool* out_newly_mapped = nullptr) {
     if (out_newly_mapped) *out_newly_mapped = false;
     if (num_pages == 0) return abi::kErrOk;
+    const size_t page = g_boot->page_size;
     if (task_va_range_busy(t, va, num_pages)) {
         bool same = (g_hal->aspace_query_page != nullptr);
         if (same) {
             for (size_t p = 0; p < num_pages; ++p) {
                 hal::PhysAddr cur_pa = 0;
-                if (!g_hal->aspace_query_page(t->aspace, va + static_cast<hal::VirtAddr>(p) * 4096u, &cur_pa, nullptr) ||
-                    cur_pa != pa + static_cast<hal::PhysAddr>(p) * 4096u) {
+                if (!g_hal->aspace_query_page(t->aspace, va + static_cast<hal::VirtAddr>(p) * page, &cur_pa, nullptr) ||
+                    cur_pa != pa + static_cast<hal::PhysAddr>(p) * page) {
                     same = false;
                     break;
                 }
@@ -5896,11 +5918,11 @@ int32_t dev_map_mmio_range(Task* t, hal::VirtAddr va, hal::PhysAddr pa,
         return same ? abi::kErrOk : abi::kErrExists;
     }
     for (size_t p = 0; p < num_pages; ++p) {
-        if (!g_hal->aspace_map_page(t->aspace, va + static_cast<hal::VirtAddr>(p) * 4096u,
-                                    pa + static_cast<hal::PhysAddr>(p) * 4096u,
+        if (!g_hal->aspace_map_page(t->aspace, va + static_cast<hal::VirtAddr>(p) * page,
+                                    pa + static_cast<hal::PhysAddr>(p) * page,
                                     hal::kMapRead | hal::kMapWrite | hal::kMapDevice)) {
             for (size_t u = 0; u < p; ++u) {
-                g_hal->aspace_map_page(t->aspace, va + static_cast<hal::VirtAddr>(u) * 4096u, 0, 0);
+                g_hal->aspace_map_page(t->aspace, va + static_cast<hal::VirtAddr>(u) * page, 0, 0);
             }
             return abi::kErrNoMem;
         }
@@ -6018,7 +6040,7 @@ void pci_map_bar(Task* t, const PciDevice& d, uint32_t n, bool wc, abi::PciBar& 
     const bool io = (b.flags & abi::kPciBarIo) != 0u;
     if ((io && g_boot->pci_io_phys == 0) || b.size == 0 || b.addr == 0) return;
     const uint64_t page_sz = g_boot->page_size;
-    const uint64_t phys = io ? g_boot->pci_io_phys + b.addr : b.addr;
+    const uint64_t phys = (io ? g_boot->pci_io_phys : g_boot->pci_mem_phys) + b.addr;
     const hal::PhysAddr pa = static_cast<hal::PhysAddr>(phys & ~(page_sz - 1u));
     const uint64_t sub = phys - pa;
     const bool pref = (b.flags & abi::kPciBarPrefetch) != 0u;
@@ -6342,8 +6364,8 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
         const uint32_t dev_irq = is_net ? g_boot->net_irq : g_boot->blk_irq;
         abi::BlkDevInfo info{0, 0, 0, dev_irq, 0};
         if (dev_phys != 0) {
-            const hal::PhysAddr page_pa = dev_phys & ~0xFFFULL;
-            const uint64_t sub_off = dev_phys & 0xFFFULL;
+            const hal::PhysAddr page_pa = dev_phys & ~static_cast<hal::PhysAddr>(g_boot->page_size - 1u);
+            const uint64_t sub_off = dev_phys - page_pa;
             const hal::VirtAddr mmio_va = g_boot->user_vbase + (is_net ? 0x108000 : 0x104000);
             const int32_t rc = dev_map_mmio_range(t, mmio_va, page_pa, 1u);
             if (rc != abi::kErrOk) {
@@ -7139,8 +7161,8 @@ void reap_task(Task& child) {
     child.set_state(TaskState::kUnused);
 }
 
-// A run of argv or envp strings as kept per task: packed NUL-terminated strings
-// (the block ends in NUL), or whitespace-separated text split like a command line.
+// A run of argv or envp strings as kept per task: packed NUL-terminated strings (the block
+// ends in NUL), or, for argv alone, whitespace-separated text split like a command line.
 struct StrBlock {
     const char* s;
     size_t len;
@@ -7222,7 +7244,7 @@ int32_t copy_spawn_args(const abi::Sqe& sqe, bool packed, const kern::ByteBuf* e
     }
     out.set_size(len);
     const StrBlock argv{out.data(), len, packed};
-    const StrBlock envp{env ? env->data() : "", env ? env->size() : 0u, false};
+    const StrBlock envp{env ? env->data() : "", env ? env->size() : 0u, true};
     return startup_frame_bytes(argv, envp) > budget ? abi::kErrTooBig : abi::kErrOk;
 }
 
@@ -7415,7 +7437,7 @@ struct DynamicElfStage {
     if (release_lock) kern_lock_acquire();
     // Build the startup stack under the kernel lock: it reads the parent's environment.
     hal::VirtAddr init_sp = 0, stack_lazy_end = 0;
-    const StrBlock envp{parent ? process_of(parent).env.data() : "", parent ? process_of(parent).env.size() : 0u, false};
+    const StrBlock envp{parent ? process_of(parent).env.data() : "", parent ? process_of(parent).env.size() : 0u, true};
     if (build_user_stack(aspace, elf.pages, args, name, envp, &init_sp, &stack_lazy_end) != abi::kErrOk) {
         g_hal->aspace_destroy(aspace);
         elf.pages.free_all_and_clear(g_pmm);
@@ -7592,7 +7614,9 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
         // bit 33 enables fd 2 (bits 48-63). Pipe/socket ends take a reference per inherited fd.
         auto inherit_fd = [&](size_t child_fd, uint32_t parent_fd) {
             if (!process_of(caller).fds.open(parent_fd) || !retain_open(process_of(caller).fds[parent_fd])) return;
-            (void)child->fds.put(child_fd, process_of(caller).fds[parent_fd]); // one of the first three needs no memory
+            FdEntry copy = process_of(caller).fds[parent_fd];
+            set_close_on_exec(copy, 0);
+            (void)child->fds.put(child_fd, copy); // one of the first three needs no memory
             retain_pipe_fd(process_of(caller).fds[parent_fd]);
         };
         if ((sqe.aux[2] & abi::kSpawnStdio) != 0) {
@@ -7700,6 +7724,9 @@ int32_t handle_kill(Task* caller, const abi::Sqe& sqe) {
     return abi::kErrOk;
 }
 
+// Stack pointer for a function that starts on the stack below top.
+hal::VirtAddr call_sp(hal::VirtAddr top) { return (top - g_boot->call_frame) & ~static_cast<hal::VirtAddr>(15); }
+
 // Below what a thread without a signal stack uses of its own stack (the largest red zone has 288 bytes).
 hal::VirtAddr own_signal_stack(const Task& t) {
     hal::CtxReg r{};
@@ -7750,7 +7777,7 @@ void deliver_signal(size_t task_idx, uint32_t sig) {
         Task* cur = current_task();
         const hal::AspaceId prev_as = cur ? cur->aspace : hal::kInvalidAspace;
         if (t.aspace != prev_as) g_hal->aspace_switch(t.aspace);
-        g_hal->task_init_context(&t.ctx, handler, stack, static_cast<hal::Word>(sig));
+        g_hal->task_init_context(&t.ctx, handler, call_sp(stack), static_cast<hal::Word>(sig));
         g_hal->ctx_set_tls(&t.ctx, g_hal->ctx_get_tls(&t.saved_sig_ctx));
         if (t.aspace != prev_as) g_hal->aspace_switch(prev_as);
         if (t.state == TaskState::kBlocked) {
@@ -8927,7 +8954,7 @@ int32_t handle_thread_spawn(Task* parent, const abi::Sqe& sqe) {
     join_process(t, process_of(parent));
     t.set_state(TaskState::kRunnable);
 
-    g_hal->task_init_context(&t.ctx, entry, stack_top, arg0);
+    g_hal->task_init_context(&t.ctx, entry, call_sp(stack_top), arg0);
     g_hal->ctx_set_tls(&t.ctx, static_cast<hal::Word>(sqe.aux[2]));
     if (t.caps & (abi::kCapConsole | abi::kCapBlk | abi::kCapNet)) {
         g_hal->task_grant_io(&t.ctx);
@@ -9293,7 +9320,7 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
     }
     kern_lock_acquire();
     hal::VirtAddr init_sp = 0, stack_lazy_end = 0;
-    const StrBlock envp{process_of(t).env.data(), process_of(t).env.size(), false};
+    const StrBlock envp{process_of(t).env.data(), process_of(t).env.size(), true};
     const int32_t stack_rc = build_user_stack(new_aspace, elf.pages, args_blk, name, envp,
                                               &init_sp, &stack_lazy_end);
     if (stack_rc != abi::kErrOk) {
@@ -9317,6 +9344,7 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
         return abi::kErrReset;
     }
 
+    close_marked(p);
     // Tear down the old address space while preserving PID, FDs, CWD, env, binds, and credentials!
     const hal::AspaceId old_aspace = p.aspace;
     release_task_shm(p);
@@ -10184,6 +10212,10 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
                 ring.cq[processed++] = abi::Cqe{.user_data = sqe.user_data, .result = abi::kErrInval, .flags = 0};
                 continue;
             }
+            // It gets no completion, but leaves the queue: the next handler with this ring must not find it.
+            const uint32_t sq_head = ring.sq_head + processed + 1u;
+            if (!write_ring_batch(ring_user_addr, ring, processed) ||
+                !copy_to_user(ring_user_addr + offsetof(abi::IoRing, sq_head), &sq_head, sizeof(sq_head))) return abi::kErrPerm;
             leave_signal(*t);
             if (t->pending_sig_mask != 0) {
                 for (uint32_t s = 1; s < 32; ++s) {
@@ -10319,6 +10351,19 @@ void expire_deadlines(bool busy) {
 }
 
 // Adds the load samples that are due. Without any CPU awake to take them, nothing was running.
+// Says what the clock is, at boot and when the HAL had to change it.
+void log_clock_source() {
+    static const char* logged = nullptr;
+    const char* const source = g_hal->clock_source ? g_hal->clock_source() : nullptr;
+    if (!source || source == logged) return;
+    logged = source;
+    KlogBuf log;
+    log.puts("[kern] clock: ");
+    log.puts(source);
+    log.puts("\n");
+    klog_emit_unlocked_kern(log);
+}
+
 void sample_load() {
     constexpr uint32_t kPeriod = 500;
     const uint32_t samples = (static_cast<uint32_t>(g_timer_ticks) - g_load_due) / kPeriod + 1u;
@@ -10333,6 +10378,7 @@ void sample_load() {
         for (uint32_t n = 1; n < samples && g_load_avg[i] >= 2048u / (2048u - decay[i]); ++n) g_load_avg[i] = g_load_avg[i] * decay[i] / 2048;
         g_load_avg[i] = (g_load_avg[i] * decay[i] + 1024) / 2048 + active * (2048 - decay[i]);
     }
+    log_clock_source(); // last: it lets go of the kernel lock
 }
 
 bool load_sample_due() { return static_cast<int32_t>(static_cast<uint32_t>(g_timer_ticks) - __atomic_load_n(&g_load_due, __ATOMIC_RELAXED)) >= 0; }
@@ -11152,7 +11198,7 @@ const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name) 
 
     const StrBlock empty_args{"", 0, false};
     const StrBlock& args_blk = args ? *args : empty_args;
-    const StrBlock envp{parent ? process_of(parent).env.data() : "", parent ? process_of(parent).env.size() : 0u, false};
+    const StrBlock envp{parent ? process_of(parent).env.data() : "", parent ? process_of(parent).env.size() : 0u, true};
     hal::VirtAddr init_sp = 0, stack_lazy_end = 0;
     if (build_user_stack(aspace, loaded.pages, args_blk, mod_name, envp, &init_sp, &stack_lazy_end) != abi::kErrOk) {
         g_hal->aspace_destroy(aspace);
@@ -11346,6 +11392,7 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
         // More devices than the boot CPU has vectors.
         for (PciDevice& d : g_pci_devs) if (!d.msi_enabled) (void)pci_configure_msi(d);
     }
+    log_clock_source();
 
     // Minimal microkernel boot: spawn ONLY the user-space init supervisor (#0).
     // init delegates least-privilege capabilities to servers & clients and serves /proc/svc.

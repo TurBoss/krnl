@@ -184,6 +184,7 @@ inline void mem_free(Device& d, Mem& m) { lmem_free(d, m); }
 // display/*.cc
 bool display_init(Device& d);
 void display_hook(Device& d);
+bool display_connected(const Device& d); // a monitor shows the framebuffer
 
 // blt.cc
 bool blt_init(Device& d);

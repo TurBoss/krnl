@@ -405,15 +405,16 @@ int fcntl(int fd, int cmd, ...) {
     }
     va_list ap;
     va_start(ap, cmd);
-    const int arg = cmd == F_SETFL || cmd == F_DUPFD || cmd == F_SETFD ? va_arg(ap, int) : 0;
+    const int arg = cmd == F_SETFL || cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC || cmd == F_SETFD ? va_arg(ap, int) : 0;
     va_end(ap);
     const int access = krnl_libc::is_sock(fd) ? O_RDWR : status & (O_RDWR | O_APPEND);
     switch (cmd) {
     case F_DUPFD: return krnl_libc::dup_from(fd, arg);
-    case F_GETFD: return 0;
+    case F_DUPFD_CLOEXEC: return krnl_libc::dup_from(fd, arg, true);
+    case F_GETFD: return static_cast<uint32_t>(status) & abi::kOpenCloseOnExec ? FD_CLOEXEC : 0;
     case F_SETFD:
-        if (!(arg & FD_CLOEXEC)) return 0;
-        break; // kExec passes on every descriptor
+        (void)krnl_libc::file_status(fd, abi::kStatusSetFd | (arg & FD_CLOEXEC ? abi::kOpenCloseOnExec : 0u)); // is open
+        return 0;
     case F_GETFL: return access | (static_cast<uint32_t>(status) & abi::kStatusNonBlock ? O_NONBLOCK : 0);
     case F_SETFL:
         if ((arg ^ access) & O_APPEND) break;

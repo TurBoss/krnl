@@ -234,7 +234,8 @@ inline uint32_t fill_mode(abi::PipePolyMode m) {
     return m == abi::PipePolyMode::kLine ? 1 : m == abi::PipePolyMode::kPoint ? 2 : 0;
 }
 
-// Binding table size: render targets 0..7, textures from kBtTex, pulled constants from kBtCbuf, gathers from kBtGather.
+// Binding table size: render targets 0..7, textures from kBtTex, pulled constants from kBtCbuf, storage buffers from kBtBuf,
+// gathers from kBtGather.
 inline uint32_t bt_entries(const eu::Program& p, bool fs, uint32_t nrt) {
     uint32_t n = fs ? 1 : 0;
     if (fs) {
@@ -245,6 +246,7 @@ inline uint32_t bt_entries(const eu::Program& p, bool fs, uint32_t nrt) {
     for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u)
         if (p.tex_mask >> u & 1) n = n > eu::kBtTex + u + 1 ? n : eu::kBtTex + u + 1;
     if (p.pull.size()) n = eu::kBtCbuf + static_cast<uint32_t>(p.pull.size());
+    if (p.sbuf_mask) n = eu::kBtBuf + 32 - static_cast<uint32_t>(__builtin_clz(p.sbuf_mask));
     if (p.gather_mask) n = eu::kBtGather + 32 - static_cast<uint32_t>(__builtin_clz(p.gather_mask));
     return n;
 }
@@ -345,6 +347,14 @@ bool stage_surfaces(Batch& b, const HwSurf* rt, uint32_t nrt, const StageBind& b
         if (c.cpu) b.reloc_state(off + Hw::kAddr);
         b.state[st.bt / 4 + eu::kBtCbuf + k] = off;
     }
+    for (uint32_t k = 0; k < eu::kMaxBufs; ++k) {
+        if (!(p.sbuf_mask >> k & 1) || !bind.buf[k].bytes) continue;
+        uint32_t* q = nullptr;
+        const uint32_t off = b.alloc(Hw::kSurf, Hw::kSurf, &q);
+        if (!q) return false;
+        Hw::raw(q, bind.buf[k].addr, bind.buf[k].bytes);
+        b.state[st.bt / 4 + eu::kBtBuf + k] = off;
+    }
     // samplers and border colours
     uint32_t n = 0;
     for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u)
@@ -398,6 +408,7 @@ bool stream_decls(const P::StreamOut& so, const eu::Program& vs, gpu::Vec<SO_DEC
         int32_t slot = vue_slot(vs, {d.sem, d.index});
         if (d.sem == S::Sem::kPosition) slot = 1;
         if (d.sem == S::Sem::kLayer) slot = vs.layer ? 0 : -1, first = 1; // header dword
+        if (d.sem == S::Sem::kViewport) slot = vs.viewport ? 0 : -1, first = 2;
         if (d.sem == S::Sem::kPointSize) slot = vs.point_size ? 0 : -1, first = 3;
         e.HoleFlag = slot < 0, e.RegisterIndex = slot < 0 ? 0 : static_cast<uint32_t>(slot);
         e.ComponentMask = ((1u << d.count) - 1) << (slot < 0 ? 0 : first);
@@ -455,8 +466,7 @@ bool sbe_attributes(const DrawSetup& s, const eu::Program& vs, const eu::Program
 }
 
 // Viewport transform and guardband of SF_CLIP_VIEWPORT, half: pixels from its centre to the edges
-template <class SF_CLIP_VIEWPORT> SF_CLIP_VIEWPORT sf_viewport(const DrawSetup& s, float half = 16384.0f) {
-    const P::Viewport& v = s.vp;
+template <class SF_CLIP_VIEWPORT> SF_CLIP_VIEWPORT sf_viewport(const DrawSetup& s, const P::Viewport& v, float half = 16384.0f) {
     const bool halfz = s.rs.flags & abi::kPipeRsClipHalfZ;
     SF_CLIP_VIEWPORT vp;
     vp.ViewportMatrixElementm00 = v.w * 0.5f, vp.ViewportMatrixElementm11 = v.h * 0.5f;
@@ -480,8 +490,8 @@ template <class SF_CLIP_VIEWPORT> SF_CLIP_VIEWPORT sf_viewport(const DrawSetup& 
 }
 
 // viewport: also cut at the viewport, as the guardband is larger and the extents test only exists since Gen8
-template <class SCISSOR_RECT> SCISSOR_RECT scissor_rect(const DrawSetup& s, bool viewport = false) {
-    uint64_t x0 = 0, y0 = 0, x1 = 0x10000, y1 = 0x10000; // x1, y1 exclusive
+template <class SCISSOR_RECT> SCISSOR_RECT scissor_rect(const P::View& s, bool viewport = false) {
+    uint64_t x0 = 0, y0 = 0, x1 = 0x10000, y1 = 0x10000; // x1, y1 exclusive; the whole range without both
     if (s.scissor_en) {
         x0 = s.scissor.x, y0 = s.scissor.y;
         x1 = minu(x1, x0 + s.scissor.w), y1 = minu(y1, y0 + s.scissor.h);
@@ -499,7 +509,7 @@ template <class SCISSOR_RECT> SCISSOR_RECT scissor_rect(const DrawSetup& s, bool
     SCISSOR_RECT sc;
     if (x0 >= x1 || y0 >= y1) {
         sc.ScissorRectangleXMin = sc.ScissorRectangleYMin = 1; // empty (iris)
-    } else if (s.scissor_en || viewport) {
+    } else {
         sc.ScissorRectangleXMin = static_cast<uint32_t>(x0), sc.ScissorRectangleXMax = static_cast<uint32_t>(x1 - 1);
         sc.ScissorRectangleYMin = static_cast<uint32_t>(y0), sc.ScissorRectangleYMax = static_cast<uint32_t>(y1 - 1);
     }

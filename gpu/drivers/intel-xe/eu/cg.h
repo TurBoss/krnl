@@ -15,7 +15,8 @@ struct Gen; // gen.h
 
 // Driver contract:
 //  - Binding table: FS render target n at n; texture unit u at kBtTex + u (sampler state u);
-//    pulled constant buffer Program::pull[k] at kBtCbuf + k (RAW buffer surface, 16 byte granular).
+//    pulled constant buffer Program::pull[k] at kBtCbuf + k (RAW buffer surface, 16 byte granular);
+//    storage buffer b of Program::sbuf_mask at kBtBuf + b (RAW buffer surface of whole dwords).
 //  - Push constants: Program::push lists the vec4s of the push buffer in order (two per GRF); the
 //    driver gathers them from the bound constant buffers into one 3DSTATE_CONSTANT_XS buffer. Entries
 //    with binding kDriverCb hold driver values: VS (vertex id base u32 = indexed ? base_vertex : first,
@@ -25,15 +26,14 @@ struct Gen; // gen.h
 //    components 2 / 3 receive VertexID / InstanceID (3DSTATE_VF_SGVS) when either is used. Outputs go to
 //    the VUE: slot 0 header (point size in dword 3), slot 1 position, then Program::vue from slot 2.
 //  - GS: compiled for the vertex shader's VUE (CgOptions::prev_vue), which it reads through the vertex handles; writes the
-//    same kind of VUE per vertex, with the layer in dword 1 of the header.
+//    same kind of VUE per vertex, with the layer and the viewport index in dwords 1 and 2 of the header.
 //  - FS: attribute k of 3DSTATE_SBE_SWIZ is Program::fs_inputs[k], matched to a VUE slot by the driver;
 //    from attribute kSwizAttrs on, attribute k is VUE slot fs_first_slot + k. With no attributes and no push constants SBE must still declare one attribute (Mesa
 //    gfx9_ps_header_only_workaround).
-//  - CS: storage buffer b at kBtBuf + b (RAW buffer surface of whole dwords), image unit u at ImageAccess::bti (buffer
-//    surfaces of kImageTexels texels each from the start of the level). The push constants are cross-thread constants, followed
-//    per thread by a GRF of 16-bit local ids for each dimension in local_ids; invocation n runs on channel n % simd of
-//    thread n / simd. Images with ImageAccess::bytes are one RAW buffer surface instead, what generations before Gfx9 take, whose
-//    typed messages read too few formats.
+//  - CS: image unit u at ImageAccess::bti (buffer surfaces of kImageTexels texels each from the start of the level). The push
+//    constants are cross-thread constants, followed per thread by a GRF of 16-bit local ids for each dimension in local_ids;
+//    invocation n runs on channel n % simd of thread n / simd. Images with ImageAccess::bytes are one RAW buffer surface
+//    instead, what generations before Gfx9 take, whose typed messages read too few formats.
 // Gfx7.5 differs in (docs/intel-xe.md, Gfx7.5 programs):
 //  - VS: SIMD4x2 dispatch, grf_start 1; two vertex elements per 32 bytes of URB read length.
 //  - GS: SIMD4x2 dispatch of two primitives, or one; reads the pushed vertex entries from their start, no vertex handles.
@@ -106,6 +106,10 @@ struct CgOptions {
     bool gs_strip = false;        // a triangle strip, with or without adjacency, is drawn with this GS
     bool gs_polygon = false;      // and is a triangle of a quad or polygon
     uint32_t max_grfs = 0;        // when set, values use only this many GRFs after the payload (tests spilling)
+    // FS on Gfx12: samples per pixel and their positions in it; per_sample: shaded one by one even if the shader does not ask
+    uint32_t samples = 1;
+    const float (*sample_pos)[2] = nullptr;
+    bool per_sample = false;
     const ImageAccess* images = nullptr; // CS: per unit; native (before Gfx9: R32_UINT) at kBtImage + unit without it
 };
 
@@ -135,6 +139,7 @@ struct Program {
     uint32_t push_regs = 0;       // constant URB read length in GRFs
     gpu::Vec<PushRef> push;       // 2 * push_regs entries (padding repeats the last)
     gpu::Vec<uint16_t> pull;      // constant buffer bindings read through the data port
+    uint32_t sbuf_mask = 0;       // storage buffers declared
     uint32_t tex_mask = 0;        // texture units sampled
     uint32_t gather_mask = 0;     // Gfx7.5: and of these, gathered from at kBtGather + unit
     uint32_t rect_mask = 0;       // and of these, with coordinates in texels
@@ -155,6 +160,7 @@ struct Program {
     bool gs_fixed = false;        // the vertex count is known: not in the URB entry, where it never is on Gfx7.5
     bool gs_dual = false;         // Gfx7.5: DUAL_OBJECT dispatch; otherwise DUAL_INSTANCE with invocations, SINGLE without
     bool gs_prim_id = false, layer = false; // reads the primitive id; writes the layer
+    bool viewport = false;                  // and the viewport index
     // FS
     gpu::Vec<FsInput> fs_inputs;  // setup attributes in SBE order
     uint32_t fs_first_slot = 0;   // VUE slot of the first attribute read in order, 0: the swizzles reach all
@@ -163,6 +169,11 @@ struct Program {
     bool src_depth = false, src_w = false; // FS: payload pieces requested
     bool kills = false, writes_depth = false;
     uint8_t color_mask = 0;       // FS: render targets written
+    bool per_sample = false;      // FS: one invocation per sample, only one of the programs is dispatched
+    bool pos_offset = false, sample_mask_in = false; // FS: payload pieces requested
+    bool sample_mask = false;     // FS: writes the sample mask
+    bool pulls_bary = false;      // FS: sends messages to the pixel interpolator
+    bool sample_table = false;    // FS: depends on CgOptions::samples without per_sample
     bool dual_source = false;     // FS: target 0 gets two colours, which only SIMD8 messages carry
     // CS
     uint32_t simd = 8;            // channels per thread

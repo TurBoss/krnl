@@ -74,7 +74,7 @@ constexpr const char* kExtNames[] = {"GL_ARB_texture_rectangle", "GL_OES_standar
                                      "GL_ARB_uniform_buffer_object", "GL_ARB_fragment_coord_conventions", "GL_ARB_compatibility",
                                      "GL_ARB_shader_bit_encoding", "GL_ARB_texture_gather", "GL_ARB_texture_query_lod",
                                      "GL_ARB_texture_query_levels", "GL_ARB_texture_cube_map_array", "GL_ARB_explicit_uniform_location",
-                                     "GL_ARB_shading_language_packing", "GL_ARB_arrays_of_arrays"};
+                                     "GL_ARB_shading_language_packing", "GL_ARB_arrays_of_arrays", "GL_ARB_sample_shading"};
 static_assert(sizeof(kExtNames) / sizeof(kExtNames[0]) == kNumExt);
 
 struct Lexer {
@@ -975,6 +975,7 @@ void Pp::do_extension(const Token* t, size_t n) {
         (id == kExtTexLod && (sh.es || !sh.opt.texture_lod)) || (id == kExtTexMs && (sh.es || !sh.opt.texture_ms)) ||
         ((id == kExtBitEnc || id == kExtTexLevels || id == kExtPacking) && (sh.es || sh.opt.max_version < 130)) ||
         (id == kExtCubeArray && (sh.es || !sh.opt.cube_array)) || (id == kExtAoA && (sh.es || sh.opt.max_version < 120)) ||
+        (id == kExtSampleShading && (sh.es || !sh.opt.sample_shading)) ||
         ((id == kExtTexGather || id == kExtTexLodq) && (sh.es || !sh.opt.texture_gather)) ||
         (id == kExtUbo && (sh.es || !sh.opt.uniform_blocks)) || (id == kExtCompat && (sh.es || !ctx_compat || sh.opt.max_version < 140))) {
         Str s;
@@ -1163,6 +1164,7 @@ bool Pp::run(Vec<Token>& out) {
         predefine("GL_ARB_fragment_coord_conventions", 1);
         if (sh.opt.max_version >= 130) predefine("GL_ARB_shader_bit_encoding", 1), predefine("GL_ARB_texture_query_levels", 1),
                                          predefine("GL_ARB_shading_language_packing", 1);
+        if (sh.opt.sample_shading) predefine("GL_ARB_sample_shading", 1);
         if (sh.opt.cube_array) predefine("GL_ARB_texture_cube_map_array", 1);
         if (sh.opt.max_version >= 120) predefine("GL_ARB_arrays_of_arrays", 1);
         if (sh.opt.texture_gather) predefine("GL_ARB_texture_gather", 1), predefine("GL_ARB_texture_query_lod", 1);

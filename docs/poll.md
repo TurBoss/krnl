@@ -19,6 +19,22 @@
   `kSqeFlagNonBlock` does the same for one request.
 - libc builds `poll`, `select`, `fcntl`, `O_NONBLOCK` and `MSG_DONTWAIT` on these.
 
+### Reads and writes in libc
+
+- A read waits for data. It gives 0 only at the end of a file: for a terminal that is Ctrl-D or a hang-up. On the
+  raw interface, a read of an idle `/dev/cons` still gives 0 at once, unless it asks with `kSqeFlagNonBlock` or
+  waits in the server with file offset 1.
+- `write` and `pwrite` write everything. After an error or on a full non-blocking file they return a short count,
+  and -1 with `errno` when nothing was written. Pipes, sockets and terminals have no position: `ESPIPE`.
+
+### Close-on-exec
+
+`kOpenCloseOnExec` belongs to a descriptor, not to the open file. `kOpen`, `kPipe`, `kSocketPair` and `kDup2` take
+it, `kFileStatus` with `kStatusSetFd` changes it. `kFork` copies it, other copies start without it. `kExec` closes
+these descriptors once the new program is loaded. `kSpawn` passes on only the standard streams of its request, and
+the new program keeps those. In libc: `O_CLOEXEC`, `SOCK_CLOEXEC`, `F_SETFD`, `F_DUPFD_CLOEXEC`, `pipe2`, `dup3`,
+`accept4` and `fopen` mode `e`.
+
 ## Services
 
 The kernel knows the state of pipes. For the files of a service it has to be told:
@@ -38,9 +54,9 @@ The terminals (`/dev/cons`, `/dev/tty*`, `/dev/pts`), `/net` and the input event
 ## Limits
 
 - There is no `kPollErr`. An error of a socket shows as readable and writable with `kPollHup`.
-- The kernel has no close-on-exec flag: `F_SETFD` with `FD_CLOEXEC` fails with `EINVAL`.
 - `F_SETFL` changes only `O_NONBLOCK`.
 
 ## Test
 
 `polltest` (`waittest` in the shell) runs in the boot test. It ends with the time of a round trip through pipes and TCP.
+`filetest` checks large reads and writes and close-on-exec, `debugtest` stops processes that wait in poll.

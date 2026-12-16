@@ -63,7 +63,9 @@ bool start(abi::IoRing& ring, Device& d, const abi::PciDevInfo& p) {
         if (ap.map_size != ap.size || ap.size > (256u << 20)) return d.fail("probe: unsupported Sandy Bridge aperture");
         if (!snb_display_init(d, fb)) return false;
     }
-    if (!forcewake_get(d) || !gtt_init(d, cfg_read(ring, p, reg::kCfgGmch), cfg_read(ring, p, reg::kCfgBdsm)) ||
+    if (!forcewake_init(d)) return false;
+    engines_stop(d); // the memory they write to may belong to others already
+    if (!gtt_init(d, cfg_read(ring, p, reg::kCfgGmch), cfg_read(ring, p, reg::kCfgBdsm)) ||
         (!d.snb() && !display_take(d, fb)) || !pool_init(d, fb, bytes, ap.map_size, usr::query_system_ram_bytes(ring))) return false;
     d.aperture = reinterpret_cast<volatile uint8_t*>(abi::pci_bar_va(p, 2)) + fb;
     d.pixels = reinterpret_cast<volatile uint32_t*>(d.aperture);
@@ -101,6 +103,8 @@ FbDev* probe_intel_gen6_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.name = "intel-gen6";
     d.hw_present = true;
     clocks_init(d);
+    d.power.clock_saving = d.snb(); // not tested on Haswell yet
+    rc6_enable(d, d.snb());
     add(d, chip->name);
     add(d, " pool ");
     add(d, d.vram_bytes >> 20);
@@ -108,6 +112,7 @@ FbDev* probe_intel_gen6_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if (!d.bcs || !d.bcs->ok) add(d, d.status);
     render_start(d);
     d.hw_info = d.info;
+    power_hook(d);
     return dp;
 }
 

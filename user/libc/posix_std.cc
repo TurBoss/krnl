@@ -348,6 +348,7 @@ int execvp(const char* file, char* const argv[]) {
         memcpy(cand + pos, file, flen + 1u);
         execv(cand, argv);
         free(cand);
+        if (errno != ENOENT && errno != EACCES) return -1;
         if (*colon == '\0') break;
         p = colon + 1;
     }
@@ -447,14 +448,6 @@ void srand48(long seedval) {
     g_rand48_state = (static_cast<uint64_t>(static_cast<uint32_t>(seedval)) << 16) | 0x330eULL;
 }
 
-int unsetenv(const char* name) {
-    if (!name || *name == '\0' || strchr(name, '=')) {
-        errno = EINVAL;
-        return -1;
-    }
-    return setenv(name, "", 1);
-}
-
 int putenv(char* string) {
     if (!string) {
         errno = EINVAL;
@@ -549,7 +542,7 @@ int mkstemp(char* tmpl) {
             tmpl[len - 6 + static_cast<size_t>(i)] = kAlpha[static_cast<size_t>(random()) % 36u];
         }
         const int fd = open(tmpl, O_RDWR | O_CREAT | O_EXCL, 0600);
-        if (fd >= 0) return fd;
+        if (fd >= 0 || errno != EEXIST) return fd;
     }
     errno = EEXIST;
     return -1;

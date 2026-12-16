@@ -15,6 +15,7 @@ using namespace reg;
 constexpr uint32_t kScanoutAlign = 256 * 1024; // linear planes (skl_plane_min_alignment)
 constexpr uint32_t kCursorBytes = 64 * 64 * 4;
 constexpr uint32_t kHdmiMaxTmds = 340000; // no SCDC scrambling, so TMDS character rates above 340 MHz are not used
+constexpr uint32_t kMaxHeadless = 8192; // pixels in either direction
 constexpr uint32_t kDviMaxTmds = 165000;  // hdmi_port_clock_limit() for sinks without an HDMI block
 
 bool parse_edid(Output& o, gpu::Vec<uint8_t>& raw) {
@@ -59,32 +60,58 @@ bool pick_mode(const Output& o, uint32_t w, uint32_t h, ModeTiming& m) {
     return modes::mode_pick(e, w, h, o.max_clock, m);
 }
 
-// The framebuffer pool starts at FbDev::pixels; pitch in 64 byte units for PLANE_STRIDE.
-bool apply_mode(Device& d, Output& o, const ModeTiming& m) {
+// The first port that reports a sink: DP AUX first, then GMBUS DDC (docs/intel-xe.md).
+Output* detect_output(Device& d) {
+    Display& ds = disp(d);
+    Output* use = nullptr;
+    for (uint32_t i = 0; i < kNumPorts; ++i) {
+        Output& o = ds.outputs[i];
+        o = {};
+        o.port = &kPorts[i];
+        const bool hpd = hpd_connected(d, kPorts[i]);
+        if (!detect_dp(d, o) && !detect_tmds(d, o)) {
+            if (hpd) d.log("display: HPD set but no DDC/AUX answer on port ", kPorts[i].port);
+            continue;
+        }
+        if (!use || (!use->edid.valid && o.edid.valid)) use = &o;
+    }
+    const bool edid = use && use->edid.valid && !use->edid.raw.empty();
+    d.base.edid_data = edid ? use->edid.raw.data() : nullptr, d.base.edid_len = edid ? use->edid.raw.size() : 0;
+    return use;
+}
+
+// The framebuffer pool starts at FbDev::pixels; pitch in 64 byte units for PLANE_STRIDE. Without an output only the
+// framebuffer takes the size.
+bool apply_mode(Device& d, Output* o, const ModeTiming& m) {
     const uint32_t pitch = (static_cast<uint32_t>(m.hdisplay) * 4 + 63) & ~63u;
     if (static_cast<uint64_t>(pitch) * m.vdisplay > d.scanout.size) return d.fail("display: mode exceeds the pool");
     // LMEM holds arbitrary data after power-up
     auto* px = reinterpret_cast<volatile uint64_t*>(cpu_ptr(d, d.scanout.lmem));
     for (size_t i = 0, n = static_cast<size_t>(pitch) * m.vdisplay / 8; i < n; ++i) px[i] = 0;
-    if (!modeset(d, o, m) || !plane_enable(d, d.scanout.gtt, pitch)) return false;
+    if (o && (!modeset(d, *o, m) || !plane_enable(d, d.scanout.gtt, pitch))) return false;
     FbDev& b = d.base;
     b.width = m.hdisplay;
     b.height = m.vdisplay;
     b.pitch = pitch;
     b.bpp = 32;
     b.fb_bytes = static_cast<size_t>(pitch) * m.vdisplay;
-    d.log("display: mode ", m.hdisplay, " x ", m.vdisplay);
+    d.log(o ? "display: mode " : "display: no monitor, framebuffer ", m.hdisplay, " x ", m.vdisplay);
     return true;
 }
 
 bool set_mode_hook(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp) {
     Device& d = dev(self);
     Display& ds = disp(d);
+    if (bpp != 32) return false;
+    Output* o = ds.active ? ds.active : detect_output(d); // a monitor may be connected by now
     ModeTiming m;
-    if (bpp != 32 || !ds.active || !pick_mode(*ds.active, width, height, m) || m.hdisplay != width ||
-        m.vdisplay != height)
-        return false;
-    return apply_mode(d, *ds.active, m);
+    if (o) {
+        if (!pick_mode(*o, width, height, m) || m.hdisplay != width || m.vdisplay != height) return false;
+    } else {
+        if (!width || !height || width > kMaxHeadless || height > kMaxHeadless) return false;
+        m.hdisplay = static_cast<uint16_t>(width), m.vdisplay = static_cast<uint16_t>(height);
+    }
+    return apply_mode(d, o, m);
 }
 
 bool set_scanout_hook(FbDev* self, uint32_t vram_off, bool vsync) {
@@ -92,7 +119,7 @@ bool set_scanout_hook(FbDev* self, uint32_t vram_off, bool vsync) {
     if (static_cast<uint64_t>(vram_off) + d.base.fb_bytes > d.scanout.size || vram_off % kScanoutAlign) return false;
     if (d.r3d && !before_gpu_read(d, {vram_off, d.base.fb_bytes})) return false;
     if (!gpu_idle(d)) return false; // the picture must be complete before the plane shows it
-    if (!plane_flip(d, d.scanout.gtt + vram_off, vsync)) return false;
+    if (disp(d).active && !plane_flip(d, d.scanout.gtt + vram_off, vsync)) return false;
     d.shown = vram_off;
     return true;
 }
@@ -114,7 +141,7 @@ bool cursor_move_hook(FbDev* self, int32_t x, int32_t y, bool visible) {
 
 } // namespace
 
-// Cold display init, then the first port that reports a sink: DP AUX first, then GMBUS DDC (docs/intel-xe.md).
+// Cold display init. Without a monitor the GPU works on a framebuffer nobody sees; setting a mode looks for one again.
 bool display_init(Device& d) {
     d.disp = gpu::make<Display>();
     if (!d.disp) return d.fail("display: out of memory");
@@ -123,38 +150,25 @@ bool display_init(Device& d) {
     wm_read_latency(d);
     hpd_init(d);
 
-    Output* use = nullptr;
-    for (uint32_t i = 0; i < kNumPorts; ++i) {
-        Output& o = ds.outputs[i];
-        o.port = &kPorts[i];
-        const bool hpd = hpd_connected(d, kPorts[i]);
-        if (!detect_dp(d, o) && !detect_tmds(d, o)) {
-            if (hpd) d.log("display: HPD set but no DDC/AUX answer on port ", kPorts[i].port);
-            continue;
-        }
-        if (!use || (!use->edid.valid && o.edid.valid)) use = &o;
-    }
-    if (!use) return d.fail("display: no connected output found");
-
     ds.cursor.mem = lmem_alloc(d, kCursorBytes, kPage, true);
     if (!ds.cursor.mem || !ggtt_map(d, ds.cursor.mem)) return d.fail("display: cursor memory");
     auto* cur = reinterpret_cast<volatile uint32_t*>(cpu_ptr(d, ds.cursor.mem.lmem));
     for (uint32_t i = 0; i < 64 * 64; ++i) cur[i] = 0;
 
+    Output* use = detect_output(d);
     ModeTiming m;
-    if (!pick_mode(*use, 0, 0, m)) return d.fail("display: no usable mode");
-    return apply_mode(d, *use, m);
+    if (!use) m.hdisplay = 1920, m.vdisplay = 1080;
+    else if (!pick_mode(*use, 0, 0, m)) return d.fail("display: no usable mode");
+    return apply_mode(d, use, m);
 }
+
+bool display_connected(const Device& d) { return d.disp && d.disp->active; }
 
 void display_hook(Device& d) {
     FbDev& b = d.base;
     b.hw_set_mode = set_mode_hook;
     b.hw_set_scanout = set_scanout_hook;
     b.scanout_align = kScanoutAlign;
-    if (d.disp && d.disp->active && d.disp->active->edid.valid && !d.disp->active->edid.raw.empty()) {
-        b.edid_data = d.disp->active->edid.raw.data();
-        b.edid_len  = d.disp->active->edid.raw.size();
-    }
     b.hw_cursor = true;
     b.hw_cursor_set = cursor_set_hook;
     b.hw_cursor_move = cursor_move_hook;
