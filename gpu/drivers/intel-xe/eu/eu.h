@@ -198,8 +198,8 @@ struct CfgEdge {
 const char* build_cfg(const gpu::Vec<Inst>& prog, gpu::Vec<CfgBlock>& blocks, gpu::Vec<CfgEdge>& edges,
                       gpu::Vec<uint32_t>& block_of);
 
-// Gen12 software scoreboard: assigns RegDist/SBID annotations and inserts SYNC.NOP where needed
-// (port of Mesa brw_fs_scoreboard.cpp for the single in-order ALU pipe of verx10 120).
-const char* lower_scoreboard(gpu::Vec<Inst>& prog);
+// Software scoreboard from Gen12 on: assigns RegDist / SBID annotations and inserts SYNC.NOP where they cannot express a
+// dependency. Nothing to do on earlier generations.
+const char* lower_scoreboard(gpu::Vec<Inst>& prog, const Gen& g = gfx12());
 
 } // namespace fb::xe::eu

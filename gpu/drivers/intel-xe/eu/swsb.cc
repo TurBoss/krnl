@@ -1,11 +1,11 @@
-// Intel Gen12 software scoreboard: RegDist / SBID annotation of EU programs
+// Intel software scoreboard from Gen12 on: RegDist / SBID annotation of EU programs
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
-// Port of Mesa 21.3.9 brw_fs_scoreboard.cpp (lower_scoreboard) restricted to Gfx12.0, which has a single
-// in-order ALU pipe (TGL_PIPE_FLOAT) for RegDist; sends and extended math are out-of-order and use SBIDs.
+// After Mesa brw_fs_scoreboard.cpp and brw_lower_scoreboard.cpp. Gfx12.0 has one in-order ALU pipe for RegDist; Gfx12.5 has
+// float, integer and long pipes that run independently, Xe2 a math pipe as well. Everything else is out of order and uses SBIDs.
 
-#include "eu.h"
+#include "gen.h"
 
 namespace fb::xe::eu {
 
@@ -13,18 +13,79 @@ namespace {
 
 using gpu::Vec;
 
+constexpr const char kNoMem[] = "out of memory";
 constexpr int kNoJp = -0x7fffffff - 1;
 constexpr uint8_t kRdSrc = 1, kRdDst = 2;
-constexpr uint32_t kMaxDist = 10; // in-order dependencies further back are complete
+constexpr uint32_t kPipes = 4; // kPipeFloat .. kPipeMath
 
-// ordered_unit(): in-order instructions advance the RegDist counter; SYNC, pseudo and unordered ones do not.
-uint32_t ordered_unit(const Inst& i) { return i.op == Op::kSync || is_pseudo(i.op) || is_unordered(i) ? 0 : 1; }
+// In-order dependencies further back are complete
+constexpr uint32_t max_dist(uint32_t pipe) { return pipe == kPipeLong - kPipeFloat ? 14 : 10; }
+
+bool is_float(Type t) { return t == Type::kF || t == Type::kHF || t == Type::kDF || t == Type::kVF || t == Type::kBF; }
+
+// The ALU pipe an instruction executes on; kPipeNone when it is out of order, and for branches from Gfx12.5 on: theirs is
+// not documented, so they wait for every pipe and are not counted by RegDist, which at worst waits too long.
+Pipe exec_pipe(const Inst& i, const Gen& g) {
+    if (is_unordered(i, g)) return kPipeNone;
+    if (g.swsb == SwsbModel::kGfx12) return kPipeFloat;
+    if (is_flow(i.op)) return kPipeNone;
+    const bool xe2 = g.swsb == SwsbModel::kXe2;
+    const bool wide = type_size(i.dst.type) >= 8;
+    if (xe2) {
+        if (i.op == Op::kMath) return kPipeMath;
+        if (wide && is_float(i.dst.type)) return kPipeLong;
+    } else {
+        bool wide_src = false;
+        for (const Reg& r : i.src) wide_src |= r.file != File::kArf && type_size(r.type) >= 8;
+        auto dwords = [&](uint32_t a, uint32_t b) {
+            return !is_float(i.src[a].type) && type_size(i.src[a].type) >= 4 && type_size(i.src[b].type) >= 4;
+        };
+        if (wide || wide_src || (i.op == Op::kMul && dwords(0, 1)) || (i.op == Op::kMad && dwords(1, 2))) return kPipeLong;
+    }
+    return is_float(i.dst.type) ? kPipeFloat : kPipeInt;
+}
+
+// The pipe an annotation without one refers to: the hardware goes by the source types.
+Pipe sync_pipe(const Inst& i, const Gen& g) {
+    if (g.swsb == SwsbModel::kGfx12) return kPipeFloat;
+    if (is_send(i.op)) return kPipeNone;
+    bool wide = false, integer = false;
+    for (const Reg& r : i.src) {
+        if (r.file == File::kArf && r.nr == kArfNull) continue;
+        wide |= type_size(r.type) >= 8, integer |= !is_float(r.type);
+    }
+    return wide ? kPipeLong : integer ? kPipeInt : kPipeFloat;
+}
+
+// RegDist counts in-order instructions of a pipe.
+uint32_t ordered_unit(const Inst& i, uint32_t pipe, const Gen& g) {
+    if (i.op == Op::kSync || is_pseudo(i.op, g) || is_unordered(i, g)) return 0;
+    return exec_pipe(i, g) == kPipeFloat + pipe;
+}
+
+// Position in the instruction stream of every pipe
+struct Jp {
+    int v[kPipes] = {kNoJp, kNoJp, kNoJp, kNoJp};
+    bool operator==(const Jp& o) const {
+        for (uint32_t p = 0; p < kPipes; ++p)
+            if (v[p] != o.v[p]) return false;
+        return true;
+    }
+    void max(const Jp& o) {
+        for (uint32_t p = 0; p < kPipes; ++p) v[p] = v[p] > o.v[p] ? v[p] : o.v[p];
+    }
+    bool only(Pipe pipe) const { // nothing to wait for on another pipe
+        for (uint32_t p = 0; p < kPipes; ++p)
+            if (v[p] != kNoJp && pipe != kPipeFloat + p) return false;
+        return true;
+    }
+};
 
 struct Dep {
     uint8_t ordered = 0;   // kRd* mode of an in-order dependency
     uint8_t unordered = 0; // kSbid* mode of an out-of-order dependency
     bool exec_all = false;
-    int jp = kNoJp;
+    Jp jp;
     uint32_t id = 0;
     bool valid() const { return ordered || unordered; }
     bool operator==(const Dep& o) const {
@@ -32,7 +93,7 @@ struct Dep {
     }
 };
 
-Dep ordered_dep(uint8_t mode, int jp, bool exec_all) {
+Dep ordered_dep(uint8_t mode, const Jp& jp, bool exec_all) {
     Dep d;
     d.ordered = mode, d.jp = jp, d.exec_all = exec_all;
     return d;
@@ -42,7 +103,6 @@ Dep unordered_dep(uint8_t mode, uint32_t id, bool exec_all) {
     d.unordered = mode, d.id = id, d.exec_all = exec_all;
     return d;
 }
-const Dep kDone = ordered_dep(kRdSrc, kNoJp, false);
 
 // Union-find of out-of-order dependency ids that must share one hardware SBID.
 struct Equiv {
@@ -76,7 +136,8 @@ Dep merge(Equiv& eq, const Dep& a, const Dep& b) {
     Dep d;
     if (a.ordered || b.ordered) {
         d.ordered = a.ordered | b.ordered;
-        d.jp = a.jp > b.jp ? a.jp : b.jp;
+        if (a.ordered) d.jp = a.jp;
+        if (b.ordered) d.jp.max(b.jp);
     }
     if (a.unordered || b.unordered) {
         d.unordered = a.unordered | b.unordered;
@@ -85,53 +146,36 @@ Dep merge(Equiv& eq, const Dep& a, const Dep& b) {
     d.exec_all = a.exec_all || b.exec_all;
     return d;
 }
-Dep shadow(const Dep& a, const Dep& b) { return b.valid() ? b : a; }
-Dep transport(Dep d, int delta) {
-    if (d.ordered && d.jp > kNoJp) d.jp += delta;
+// A later access replaces an earlier one it has waited for. In-order reads do not wait for each other, so that a write has
+// to wait for all of them.
+Dep shadow(const Dep& a, const Dep& b) {
+    if (!b.valid()) return a;
+    if (!(a.ordered & kRdSrc) || (b.unordered & kSbidDst) || (b.ordered & kRdDst)) return b;
+    Dep d = b;
+    d.ordered |= kRdSrc, d.jp.max(a.jp), d.exec_all |= a.exec_all;
+    return d;
+}
+Dep transport(Dep d, const int delta[kPipes]) {
+    if (d.ordered)
+        for (uint32_t p = 0; p < kPipes; ++p)
+            if (d.jp.v[p] > kNoJp) d.jp.v[p] += delta[p];
     return d;
 }
 Dep for_read(Dep d) {
     d.ordered &= kRdDst;
     return d;
 }
-// Writes from the single in-order pipe cannot race earlier in-order reads (dependency_for_write).
-Dep for_write(const Inst& i, Dep d) {
-    if (!is_unordered(i)) d.ordered &= kRdDst;
+// Writes cannot pass earlier reads of the same in-order pipe.
+Dep for_write(Dep d, Pipe pipe) {
+    if (pipe && d.jp.only(pipe)) d.ordered &= kRdDst;
     return d;
 }
 
-// GRF granular scoreboard plus the address and accumulator registers.
-struct Board {
-    Dep grf[kGrfs];
-    Dep addr, accum;
-    bool operator==(const Board& o) const {
-        for (uint32_t r = 0; r < kGrfs; ++r)
-            if (!(grf[r] == o.grf[r])) return false;
-        return addr == o.addr && accum == o.accum;
-    }
+// Scoreboard slots: the register file, then the special registers
+struct Slots {
+    uint32_t grfs, addr, accum, flag, n;
+    explicit Slots(const Gen& g) : grfs(g.large_grfs > g.grfs ? g.large_grfs : g.grfs), addr(grfs), accum(grfs + 1), flag(grfs + 2), n(grfs + 6) {}
 };
-
-Board merge(Equiv& eq, const Board& a, const Board& b) {
-    Board s;
-    for (uint32_t r = 0; r < kGrfs; ++r) s.grf[r] = merge(eq, a.grf[r], b.grf[r]);
-    s.addr = merge(eq, a.addr, b.addr);
-    s.accum = merge(eq, a.accum, b.accum);
-    return s;
-}
-Board shadow(const Board& a, const Board& b) {
-    Board s;
-    for (uint32_t r = 0; r < kGrfs; ++r) s.grf[r] = shadow(a.grf[r], b.grf[r]);
-    s.addr = shadow(a.addr, b.addr);
-    s.accum = shadow(a.accum, b.accum);
-    return s;
-}
-Board transport(const Board& a, int delta) {
-    Board s;
-    for (uint32_t r = 0; r < kGrfs; ++r) s.grf[r] = transport(a.grf[r], delta);
-    s.addr = transport(a.addr, delta);
-    s.accum = transport(a.accum, delta);
-    return s;
-}
 
 bool reads_acc(const Inst& i) {
     if (i.op == Op::kMac || i.op == Op::kMach || i.op == Op::kSada2) return true;
@@ -148,34 +192,63 @@ bool reads_addr(const Inst& i) {
 }
 bool writes_addr(const Inst& i) { return i.dst.file == File::kArf && i.dst.nr == kArfAddr; }
 
-template <class F> void for_src_grfs(const Inst& i, F f) {
-    for (uint32_t s = 0; s < 3; ++s) {
-        uint32_t first, n;
-        if (!src_grfs(i, s, first, n)) continue;
-        for (uint32_t r = first; r < first + n && r < kGrfs; ++r) f(s, r);
-    }
+// Flag register (f0 .. f3) read or written, or -1; only tracked where several pipes use them
+bool flag_arf(const Reg& r) { return r.file == File::kArf && (r.nr & 0xf0) == kArfFlag; }
+int flag_read(const Inst& i, const Gen& g) {
+    if (g.swsb == SwsbModel::kGfx12) return -1;
+    if (i.pred) return i.flag / 2;
+    for (const Reg& r : i.src)
+        if (flag_arf(r)) return r.nr & 3;
+    return -1;
 }
-template <class F> void for_dst_grfs(const Inst& i, F f) {
-    uint32_t first, n;
-    if (!dst_grfs(i, first, n)) return;
-    for (uint32_t r = first; r < first + n && r < kGrfs; ++r) f(r);
+int flag_written(const Inst& i, const Gen& g) {
+    if (g.swsb == SwsbModel::kGfx12) return -1;
+    if (flag_arf(i.dst)) return i.dst.nr & 3;
+    const bool other = i.op == Op::kMath || i.op == Op::kSync || i.op == Op::kSel || i.op == Op::kCsel || is_send(i.op) || is_flow(i.op);
+    return i.cmod && !other ? i.flag / 2 : -1;
 }
 
-// update_inst_scoreboard()
-void update(const Inst& i, uint32_t ip, int jp_ip, Board& sb) {
-    const bool ex = i.nomask, ordered = ordered_unit(i) != 0;
-    const int jp = is_unordered(i) ? kNoJp : jp_ip;
-    for_src_grfs(i, [&](uint32_t s, uint32_t r) {
-        const bool async = (is_send(i.op) && s < 2) || i.op == Op::kMath;
-        sb.grf[r] = async ? unordered_dep(kSbidSrc, ip, ex) : ordered ? ordered_dep(kRdSrc, jp, ex) : kDone;
+template <class F> void for_src_grfs(const Inst& i, const Gen& g, uint32_t grfs, F f) {
+    for (uint32_t s = 0; s < 3; ++s) {
+        uint32_t first, n;
+        if (!src_grfs(i, s, first, n, g)) continue;
+        for (uint32_t r = first; r < first + n && r < grfs; ++r) f(s, r);
+    }
+}
+template <class F> void for_dst_grfs(const Inst& i, const Gen& g, uint32_t grfs, F f) {
+    uint32_t first, n;
+    if (!dst_grfs(i, first, n, g)) return;
+    for (uint32_t r = first; r < first + n && r < grfs; ++r) f(r);
+}
+
+// Accounts for the execution of an instruction in the scoreboard sb.
+void update(const Inst& i, uint32_t ip, const Jp& at, Dep* sb, const Slots& sl, const Gen& g) {
+    const bool ex = i.nomask;
+    const Pipe pipe = exec_pipe(i, g);
+    const bool async = is_unordered(i, g);
+    bool ordered = false;
+    for (uint32_t p = 0; p < kPipes; ++p) ordered |= ordered_unit(i, p, g) != 0;
+    Jp jp;
+    if (pipe) jp.v[pipe - kPipeFloat] = at.v[pipe - kPipeFloat];
+    const Dep rd = ordered_dep(kRdSrc, ordered ? jp : Jp(), ordered && ex);
+    auto see = [&](uint32_t slot, const Dep& d) { sb[slot] = shadow(sb[slot], d); };
+    // Flags and accumulators: an access from the same pipe has not waited for a NoMask one it replaces
+    auto interlocked = [&](uint32_t slot, Dep d) {
+        if (d.ordered && sb[slot].ordered && pipe && sb[slot].jp.only(pipe)) d.exec_all |= sb[slot].exec_all;
+        sb[slot] = d.valid() ? d : sb[slot];
+    };
+    for_src_grfs(i, g, sl.grfs, [&](uint32_t s, uint32_t r) {
+        see(r, async && (!is_send(i.op) || s < 2) ? unordered_dep(kSbidSrc, ip, ex) : rd);
     });
-    if (reads_addr(i)) sb.addr = ordered ? ordered_dep(kRdSrc, jp, ex) : kDone;
-    if (reads_acc(i)) sb.accum = ordered_dep(kRdSrc, jp, ex);
-    const Dep wr = is_unordered(i) ? unordered_dep(kSbidDst, ip, ex) : ordered ? ordered_dep(kRdDst, jp, ex) : Dep();
-    if (writes_acc(i)) sb.accum = wr;
+    if (reads_addr(i)) see(sl.addr, is_send(i.op) ? unordered_dep(kSbidSrc, ip, ex) : rd);
+    if (reads_acc(i)) interlocked(sl.accum, rd);
+    if (const int f = flag_read(i, g); f >= 0) interlocked(sl.flag + f, rd);
+    const Dep wr = async ? unordered_dep(kSbidDst, ip, ex) : ordered ? ordered_dep(kRdDst, jp, ex) : Dep();
     if (!wr.valid()) return;
-    if (writes_addr(i)) sb.addr = wr;
-    for_dst_grfs(i, [&](uint32_t r) { sb.grf[r] = wr; });
+    if (writes_acc(i)) interlocked(sl.accum, wr);
+    if (writes_addr(i)) sb[sl.addr] = wr;
+    if (const int f = flag_written(i, g); f >= 0) interlocked(sl.flag + f, wr);
+    for_dst_grfs(i, g, sl.grfs, [&](uint32_t r) { sb[r] = wr; });
 }
 
 uint32_t new_block(Vec<CfgBlock>& bl) {
@@ -337,9 +410,6 @@ const char* build_cfg(const Vec<Inst>& p, Vec<CfgBlock>& bl, Vec<CfgEdge>& edges
 
 namespace {
 
-using Block = CfgBlock;
-using Edge = CfgEdge;
-
 // Per instruction dependency lists, filled in instruction order into one array.
 struct DepList {
     Dep* b;
@@ -353,7 +423,7 @@ struct DepLists {
     DepList at(uint32_t ip) { return {d.data() + start[ip], d.data() + start[ip + 1]}; }
 };
 
-// add_dependency() into the list currently being built (the tail of l.d from `from`)
+// Adds dep to the list being built (the tail of l from `from`), combined with what is there already.
 void add_dep(const uint32_t* ids, Vec<Dep>& l, uint32_t from, Dep dep) {
     if (!dep.valid()) return;
     if (dep.unordered) dep.id = ids[dep.id];
@@ -363,7 +433,7 @@ void add_dep(const uint32_t* ids, Vec<Dep>& l, uint32_t from, Dep dep) {
             (!dep.exec_all || (e.unordered & kSbidSet)))
             continue;
         if (dep.ordered && e.ordered) {
-            e.jp = e.jp > dep.jp ? e.jp : dep.jp;
+            e.jp.max(dep.jp);
             e.ordered |= dep.ordered;
             e.exec_all |= dep.exec_all;
             dep.ordered = 0;
@@ -377,38 +447,63 @@ void add_dep(const uint32_t* ids, Vec<Dep>& l, uint32_t from, Dep dep) {
     if (dep.valid()) l.push(dep);
 }
 
-// ordered_dependency_swsb(): smallest RegDist within the in-order pipe depth.
-uint8_t ordered_regdist(const DepList& l, int jp, bool exec_all) {
-    uint32_t min = ~0u;
-    for (const Dep& d : l) {
-        if (!d.ordered || exec_all < d.exec_all || d.jp == kNoJp) continue;
-        const int64_t dist = static_cast<int64_t>(jp) - d.jp;
-        if (dist >= 1 && dist <= kMaxDist) min = static_cast<uint32_t>(dist) < min ? static_cast<uint32_t>(dist) : min;
+// What one instruction's annotation can express, given its dependencies
+struct Baker {
+    const Inst& i;
+    const DepList l;
+    const Jp& jp;
+    const Gen& g;
+    // Wa_1407528679: before Xe2 an instruction without enabled channels does not wait for NoMask ones
+    const bool ex = i.nomask || g.swsb == SwsbModel::kXe2;
+
+    // Smallest distance and the pipe it is on, kPipeAll when several have to be waited for
+    Swsb distance(bool exec_all) const {
+        uint32_t min = ~0u;
+        Pipe pipe = kPipeNone;
+        for (const Dep& d : l) {
+            if (!d.ordered || exec_all < d.exec_all) continue;
+            for (uint32_t p = 0; p < kPipes; ++p) {
+                if (d.jp.v[p] == kNoJp) continue;
+                const int64_t dist = static_cast<int64_t>(jp.v[p]) - d.jp.v[p];
+                if (dist < 1 || dist > max_dist(p)) continue;
+                pipe = pipe && pipe != kPipeFloat + p ? kPipeAll : static_cast<Pipe>(kPipeFloat + p);
+                min = static_cast<uint32_t>(dist) < min ? static_cast<uint32_t>(dist) : min;
+            }
+        }
+        Swsb s;
+        if (pipe) s.regdist = static_cast<uint8_t>(min < 7 ? min : 7), s.pipe = pipe;
+        return s;
     }
-    return min == ~0u ? 0 : static_cast<uint8_t>(min < 7 ? min : 7);
-}
+    uint8_t find(uint8_t mode) const {
+        for (const Dep& d : l)
+            if ((mode & d.unordered) && ex >= d.exec_all) return d.unordered;
+        return 0;
+    }
+    // A distance next to an SBID has no room for a pipe: the one the sources imply, or all pipes on Xe2
+    bool implied(uint8_t pipe) const { return (pipe == kPipeFloat || pipe == kPipeInt) && pipe == sync_pipe(i, g); }
 
-uint8_t find_unordered(const DepList& l, uint8_t mode, bool exec_all) {
-    for (const Dep& d : l)
-        if ((mode & d.unordered) && exec_all >= d.exec_all) return d.unordered;
-    return 0;
-}
-
-// baked_unordered_dependency_mode() with a single RegDist pipe.
-uint8_t baked_unordered(const Inst& i, const DepList& l, int jp) {
-    const bool ex = i.nomask, has_ordered = ordered_regdist(l, jp, ex) != 0;
-    if (uint8_t m = find_unordered(l, kSbidSet, ex)) return m;
-    if (has_ordered && is_unordered(i)) return 0;
-    if (uint8_t m = find_unordered(l, kSbidDst, ex)) return m;
-    if (!has_ordered) return find_unordered(l, kSbidSrc, ex);
-    return 0;
-}
-
-bool baked_ordered(const Inst& i, const DepList& l, int jp) {
-    if (!ordered_regdist(l, jp, i.nomask)) return false;
-    const uint8_t um = baked_unordered(i, l, jp);
-    return !um || um == (is_unordered(i) ? kSbidSet : kSbidDst);
-}
+    uint8_t unordered() const {
+        const bool xe2 = g.swsb == SwsbModel::kXe2;
+        const Swsb o = distance(ex);
+        if (const uint8_t m = find(kSbidSet)) return m;
+        if (o.regdist && is_unordered(i, g)) return 0;
+        if (xe2 && is_send(i.op)) return 0;
+        const uint8_t dst = find(kSbidDst);
+        if (dst && (!o.regdist || implied(o.pipe) || (xe2 && o.pipe == kPipeAll))) return dst;
+        if (!o.regdist || (xe2 && implied(o.pipe))) return find(kSbidSrc);
+        return 0;
+    }
+    bool ordered() const {
+        const Swsb o = distance(ex);
+        if (!o.regdist) return false;
+        const uint8_t m = unordered();
+        if (!m) return true;
+        if (g.swsb != SwsbModel::kXe2) return implied(o.pipe) && m == (is_unordered(i, g) ? kSbidSet : kSbidDst);
+        if (is_send(i.op)) return m == kSbidSet && (o.pipe == kPipeFloat || o.pipe == kPipeInt || o.pipe == kPipeAll);
+        if (i.op == Op::kDpas) return implied(o.pipe);
+        return implied(o.pipe) || (o.pipe == kPipeAll && (m & kSbidDst));
+    }
+};
 
 Inst sync_nop() {
     Inst s;
@@ -419,101 +514,131 @@ Inst sync_nop() {
 
 } // namespace
 
-const char* lower_scoreboard(Vec<Inst>& p) {
+const char* lower_scoreboard(Vec<Inst>& p, const Gen& g) {
     const uint32_t n = static_cast<uint32_t>(p.size());
-    if (!n) return nullptr;
+    if (!n || g.swsb == SwsbModel::kNone) return nullptr;
+    const Slots sl(g);
     for (Inst& i : p) i.swsb = Swsb{};
-    // ordered_inst_addresses()
-    Vec<int> jps;
-    if (!jps.resize(n)) return "out of memory";
-    int jp = 0;
+    Vec<Jp> jps;
+    if (!jps.resize(n)) return kNoMem;
+    Jp at;
+    for (int& v : at.v) v = 0;
     for (uint32_t ip = 0; ip < n; ++ip) {
-        jps[ip] = jp;
-        jp += static_cast<int>(ordered_unit(p[ip]));
+        jps[ip] = at;
+        for (uint32_t q = 0; q < kPipes; ++q) at.v[q] += static_cast<int>(ordered_unit(p[ip], q, g));
     }
-    Vec<Block> bl;
-    Vec<Edge> edges;
+    Vec<CfgBlock> bl;
+    Vec<CfgEdge> edges;
     Vec<uint32_t> block_of;
     if (const char* e = build_cfg(p, bl, edges, block_of)) return e;
     const uint32_t nb = static_cast<uint32_t>(bl.size());
 
-    // gather_block_scoreboards() and propagate_block_scoreboards() to a fixed point.
-    Board* delta = static_cast<Board*>(usr::malloc(sizeof(Board) * nb * 3));
-    if (!delta) return "out of memory";
-    Board *in = delta + nb, *out = in + nb;
-    for (uint32_t k = 0; k < 3 * nb; ++k) delta[k] = Board();
-    for (uint32_t ip = 0; ip < n; ++ip) update(p[ip], ip, jps[ip], delta[block_of[ip]]);
+    // Dependencies pending at the start of every block, to a fixed point
+    Vec<Dep> boards;
+    if (!boards.resize(size_t{sl.n} * nb * 3)) return kNoMem;
+    for (Dep& d : boards) d = Dep();
+    Dep *delta = boards.data(), *in = delta + size_t{sl.n} * nb, *out = in + size_t{sl.n} * nb;
+    for (uint32_t ip = 0; ip < n; ++ip) update(p[ip], ip, jps[ip], delta + size_t{sl.n} * block_of[ip], sl, g);
     Equiv eq;
-    const char* err = eq.init(n) ? nullptr : "out of memory";
-    for (bool progress = !err; progress;) {
+    if (!eq.init(n)) return kNoMem;
+    for (bool progress = true; progress;) {
         progress = false;
         for (uint32_t b = 0; b < nb; ++b) {
-            const Board sb = shadow(in[b], delta[b]);
-            if (sb == out[b]) continue;
-            for (const Edge& ed : edges) {
-                if (ed.from != b) continue;
-                const uint32_t c = ed.to;
-                const int d = jps[bl[c].start] - jps[bl[b].end] - static_cast<int>(ordered_unit(p[bl[b].end]));
-                in[c] = merge(eq, in[c], transport(sb, d));
+            Dep *bi = in + size_t{sl.n} * b, *bo = out + size_t{sl.n} * b, *bd = delta + size_t{sl.n} * b;
+            bool same = true;
+            for (uint32_t r = 0; r < sl.n; ++r) {
+                const Dep d = shadow(bi[r], bd[r]);
+                if (d == bo[r]) continue;
+                bo[r] = d, same = false;
             }
-            out[b] = sb;
+            if (same) continue;
             progress = true;
+            for (const CfgEdge& ed : edges) {
+                if (ed.from != b) continue;
+                int d[kPipes];
+                for (uint32_t q = 0; q < kPipes; ++q)
+                    d[q] = jps[bl[ed.to].start].v[q] - jps[bl[b].end].v[q] - static_cast<int>(ordered_unit(p[bl[b].end], q, g));
+                Dep* ci = in + size_t{sl.n} * ed.to;
+                for (uint32_t r = 0; r < sl.n; ++r) ci[r] = merge(eq, ci[r], transport(bo[r], d));
+            }
         }
     }
 
-    // gather_inst_dependencies(); blocks are in program order so lists fill instruction by instruction.
+    // Dependencies of every instruction; blocks are in program order so lists fill instruction by instruction.
     DepLists deps0, deps1;
-    Vec<uint32_t> ids;
-    if (err || !deps0.start.resize(n + 1) || !deps1.start.resize(n + 1) || !ids.resize(n)) err = "out of memory";
-    if (!err) {
-        for (uint32_t k = 0; k < n; ++k) ids[k] = eq.lookup(k);
-        for (uint32_t b = 0; b < nb; ++b) {
-            Board& sb = in[b];
-            for (uint32_t ip = bl[b].start; ip <= bl[b].end; ++ip) {
-                const Inst& i = p[ip];
-                const bool ex = i.nomask;
-                Vec<Dep>& l = deps0.d;
-                const uint32_t from = deps0.start[ip] = static_cast<uint32_t>(l.size());
-                for_src_grfs(i, [&](uint32_t, uint32_t r) { add_dep(ids.data(), l, from, for_read(sb.grf[r])); });
-                if (reads_addr(i)) add_dep(ids.data(), l, from, for_read(sb.addr));
-                // Wa_22012725308 only matters across pipes; Gfx12.0 has one in-order pipe.
-                if (is_unordered(i)) add_dep(ids.data(), l, from, unordered_dep(kSbidSet, ip, ex));
-                for_dst_grfs(i, [&](uint32_t r) { add_dep(ids.data(), l, from, for_write(i, sb.grf[r])); });
-                if (writes_addr(i)) add_dep(ids.data(), l, from, for_write(i, sb.addr));
-                update(i, ip, jps[ip], sb);
-            }
-        }
-        deps0.start[n] = static_cast<uint32_t>(deps0.d.size());
-        // allocate_inst_dependencies(): round-robin hardware SBIDs.
-        for (uint32_t k = 0; k < n; ++k) ids[k] = ~0u;
-        uint32_t next_id = 0;
-        for (uint32_t ip = 0; ip < n && !deps0.d.failed(); ++ip) {
-            const uint32_t from = deps1.start[ip] = static_cast<uint32_t>(deps1.d.size());
-            for (const Dep& d : deps0.at(ip)) {
-                if (d.unordered && ids[d.id] == ~0u) ids[d.id] = (next_id++) & 0xf;
-                add_dep(ids.data(), deps1.d, from, d);
-            }
-        }
-        deps1.start[n] = static_cast<uint32_t>(deps1.d.size());
-    }
-    usr::free(delta);
-    if (err) return err;
-    if (deps0.d.failed() || deps1.d.failed()) return "out of memory";
+    Vec<uint32_t> ids, hw;
+    Vec<uint8_t> waited[2]; // per id: modes waited for in this block, by masked and by NoMask instructions
+    Vec<uint32_t> touched;
+    if (!deps0.start.resize(n + 1) || !deps1.start.resize(n + 1) || !ids.resize(n) || !hw.resize(n) || !waited[0].resize(n) ||
+        !waited[1].resize(n))
+        return kNoMem;
+    for (uint32_t k = 0; k < n; ++k) ids[k] = eq.lookup(k), hw[k] = ~0u;
+    uint32_t next_id = 0;
+    for (uint32_t b = 0; b < nb; ++b) {
+        Dep* sb = in + size_t{sl.n} * b;
+        for (const uint32_t id : touched) waited[0][id] = waited[1][id] = 0;
+        touched.clear();
+        for (uint32_t ip = bl[b].start; ip <= bl[b].end; ++ip) {
+            const Inst& i = p[ip];
+            const Pipe pipe = exec_pipe(i, g);
+            const bool ex = i.nomask || g.swsb == SwsbModel::kXe2;
+            Vec<Dep>& l = deps0.d;
+            const uint32_t from = deps0.start[ip] = static_cast<uint32_t>(l.size());
+            auto add = [&](const Dep& d) { add_dep(ids.data(), l, from, d); };
+            // Flags and accumulators are interlocked within a pipe, not between pipes (Wa_22012725308).
+            auto cross = [&](uint32_t slot) {
+                Dep d = sb[slot];
+                d.unordered = 0;
+                if (d.ordered && g.swsb != SwsbModel::kGfx12 && !d.jp.only(pipe)) add(d);
+            };
+            for_src_grfs(i, g, sl.grfs, [&](uint32_t, uint32_t r) { add(for_read(sb[r])); });
+            if (reads_addr(i)) add(for_read(sb[sl.addr]));
+            if (reads_acc(i)) cross(sl.accum);
+            if (const int f = flag_read(i, g); f >= 0) cross(sl.flag + f);
+            if (is_unordered(i, g) && !(i.eot && g.swsb != SwsbModel::kGfx12)) add(unordered_dep(kSbidSet, ip, i.nomask));
+            for_dst_grfs(i, g, sl.grfs, [&](uint32_t r) { add(for_write(sb[r], pipe)); });
+            if (writes_addr(i)) add(for_write(sb[sl.addr], pipe));
+            if (writes_acc(i)) cross(sl.accum);
+            if (const int f = flag_written(i, g); f >= 0) cross(sl.flag + f);
+            update(i, ip, jps[ip], sb, sl, g);
 
-    // emit_inst_dependencies()
+            // Drop what an earlier instruction of the block has waited for, then give out hardware SBIDs round robin.
+            const uint32_t to = deps1.start[ip] = static_cast<uint32_t>(deps1.d.size());
+            for (uint32_t k = from; k < l.size(); ++k) {
+                Dep d = l[k];
+                if (d.unordered & (kSbidSrc | kSbidDst)) d.unordered &= static_cast<uint8_t>(~waited[ex || d.exec_all][d.id]);
+                if (d.unordered && hw[d.id] == ~0u) hw[d.id] = next_id++ & (g.sbids - 1u);
+                l[k] = d;
+                add_dep(hw.data(), deps1.d, to, d);
+            }
+            for (uint32_t k = from; k < l.size(); ++k) {
+                const Dep& d = l[k];
+                if (!d.unordered || ex < d.exec_all) continue;
+                const uint8_t m = d.unordered & kSbidDst ? kSbidDst | kSbidSrc : kSbidSrc;
+                waited[0][d.id] |= m;
+                if (ex) waited[1][d.id] |= m;
+                touched.push(d.id);
+            }
+            for (uint32_t k = from; k < l.size(); ++k) // a token given to this instruction is pending again
+                if (l[k].unordered & kSbidSet) waited[0][l[k].id] = waited[1][l[k].id] = 0;
+        }
+    }
+    deps0.start[n] = static_cast<uint32_t>(deps0.d.size()), deps1.start[n] = static_cast<uint32_t>(deps1.d.size());
+    if (deps0.d.failed() || deps1.d.failed() || touched.failed()) return kNoMem;
+
+    // What an instruction cannot express goes to SYNC.NOPs before it.
     Vec<Inst> res;
-    if (!res.reserve(n)) return "out of memory";
+    if (!res.reserve(n)) return kNoMem;
     for (uint32_t ip = 0; ip < n; ++ip) {
         Inst i = p[ip];
-        const DepList l = deps1.at(ip);
-        const bool ex = i.nomask;
-        const bool om = baked_ordered(i, l, jps[ip]);
-        const uint8_t um = baked_unordered(i, l, jps[ip]);
+        const Baker k{p[ip], deps1.at(ip), jps[ip], g};
+        const bool om = k.ordered();
+        const uint8_t um = k.unordered();
         Swsb sw;
-        if (om) sw.regdist = ordered_regdist(l, jps[ip], ex);
-        for (const Dep& d : l) {
+        if (om) sw = k.distance(k.ex);
+        for (const Dep& d : k.l) {
             if (!d.unordered) continue;
-            if (um == d.unordered && ex >= d.exec_all && !sw.mode) {
+            if (um == d.unordered && k.ex >= d.exec_all && !sw.mode) {
                 sw.sbid = static_cast<uint8_t>(d.id), sw.mode = d.unordered;
             } else {
                 if (d.unordered & kSbidSet) return "SBID allocation conflict";
@@ -522,18 +647,22 @@ const char* lower_scoreboard(Vec<Inst>& p) {
                 res.push(s);
             }
         }
-        for (const Dep& d : l) {
-            if (d.ordered && ordered_regdist(l, jps[ip], true) && (!om || d.exec_all > ex)) {
+        const Swsb all = k.distance(true);
+        for (const Dep& d : k.l) {
+            if (d.ordered && all.regdist && (!om || d.exec_all > k.ex)) {
                 Inst s = sync_nop();
-                s.swsb.regdist = ordered_regdist(l, jps[ip], true);
+                s.swsb = all;
+                if (g.swsb == SwsbModel::kGfx12) s.swsb.pipe = kPipeNone;
                 res.push(s);
                 break;
             }
         }
+        // the pipe is implied on Gfx12.0 and next to an SBID, except for sends and kPipeAll on Xe2
+        if (g.swsb == SwsbModel::kGfx12 || (sw.mode && !is_send(i.op) && sw.pipe != kPipeAll)) sw.pipe = kPipeNone;
         i.swsb = sw;
         res.push(i);
     }
-    if (res.failed()) return "out of memory";
+    if (res.failed()) return kNoMem;
     p = static_cast<Vec<Inst>&&>(res);
     return nullptr;
 }

@@ -300,7 +300,7 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
 - **Flow control (`flow.cc`):** `assemble()` resolves structured blocks, HALT, and label branches (JMPI, BRD,
   BRC, CALL, GOTO, JOIN) to the targets and units of the generation. CALLA takes an absolute address.
 - **Scoreboard CFG:** HALT and label branches get edges to every place control can arrive, which is
-  conservative. `lower_scoreboard()` models the single in-order pipe of Gfx12.0.
+  conservative.
 - **Verified against Mesa** (host, `tmp/eu-isa/isa_test`): 4000 random instructions for every opcode of Gfx9,
   Gfx11, Gfx12, Gfx12.5 and Xe2 compared bit for bit with Mesa 27's `gen_encode`, plus the round trip
   (1240000 checks). Deliberate exceptions, all masked in the test and commented there:
@@ -315,10 +315,17 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
   CASE are not described: the references only give their numbers.
 - **HALT** (`tmp/eu-isa/flow_test`): 6000 structured programs on Gfx9, Gfx11 and Gfx12 equal Mesa 21.3.9, whose
   rule that every channel must reach one final HALT applies to callers of `assemble()` too.
-- **SWSB:** a port of Mesa's `brw_fs_scoreboard.cpp` for the single in-order pipe of Gfx12.0:
-  - RegDist for in-order dependencies;
-  - round-robin SBIDs for SEND and MATH;
-  - propagation across the CFG and `SYNC.NOP` insertion.
+- **SWSB (`swsb.cc`):** `lower_scoreboard()` after Mesa's `brw_fs_scoreboard.cpp` and `brw_lower_scoreboard.cpp`:
+  - RegDist for in-order dependencies: one pipe on Gfx12.0, float, integer and long pipes on Gfx12.5, and a math
+    pipe on Xe2;
+  - round-robin SBIDs for what is out of order: SEND, DPAS and, before Xe2, MATH;
+  - propagation across the CFG and `SYNC.NOP` for what an annotation cannot express;
+  - no second wait for a token within a block, except for NoMask instructions after a masked wait (Wa_1407528679).
+  - The references do not say in which pipe Gfx12.5 and later count branches. Branches wait for all pipes and are not
+    counted, which can only wait longer than needed.
+- **Scoreboard test** (`tmp/eu-isa/swsb_test`): random programs with flow control on Gfx12, Gfx12.5 and Xe2, followed
+  along random paths by a model that keeps every unfinished access until an annotation ends it (156000 checks).
+  Gfx12.5 and Xe2 annotations have not run on hardware.
 - Gen12 has no hardware interlock between in-order ALU instructions. Missing annotations give wrong results,
   not just slower code, so the hazard model below is part of the test set.
 - **Cross-check method** (host, `tmp/eu-test`):
@@ -391,7 +398,7 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
   without loops. Fragment programs run at both widths. All programs run again with 6, 8, 12 and 20 registers
   for values, and once without the optimizer. The simulated sampler takes cube coordinates as sent and checks their scale.
   `opt_test` runs random programs on virtual registers (flow control, predication, NoMask code, 8 channel halves,
-  sampler messages) as they are and optimized, scheduled or spilled (29447 checks).
+  sampler and scratch messages) as they are and optimized, scheduled or spilled (29333 checks).
 - **Not verified on hardware:** the OWORD block spill messages and SIMD16 dispatch,
   the optimizer and the scheduler.
 

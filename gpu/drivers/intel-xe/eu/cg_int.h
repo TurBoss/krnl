@@ -25,7 +25,7 @@ struct VReg {
 };
 
 // One EU instruction; the nr of an operand with a virtual register counts GRFs from its start until allocation.
-// Registers NoMask instructions write or read are written by NoMask instructions only, values of f0.0 stay in their block.
+// GRFs NoMask instructions write or read are written by NoMask instructions only, values of f0.0 stay in their block.
 struct VInst {
     Inst i;
     uint32_t vd = kNoV, vs[3] = {kNoV, kNoV, kNoV};

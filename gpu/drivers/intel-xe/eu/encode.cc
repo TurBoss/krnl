@@ -88,9 +88,9 @@ constexpr PipeCode kPipeCodes[] = {
 
 // Two bit mode of an Xe2 RegDist + SBID pair; its meaning depends on the instruction class.
 uint32_t xe2_pair_mode(const Swsb& s, Op op) {
-    if (op == Op::kDpas) return s.mode & kSbidSet ? 1 : s.mode & kSbidSrc ? 2 : 3;
+    if (op == Op::kDpas) return s.mode & kSbidSet ? 1 : s.mode & kSbidDst ? 3 : 2;
     if (s.mode & kSbidSet) return s.pipe == kPipeInt ? 3 : s.pipe == kPipeFloat ? 2 : 1;
-    return s.pipe == kPipeAll ? 3 : s.mode & kSbidSrc ? 2 : 1;
+    return s.pipe == kPipeAll ? 3 : s.mode & kSbidDst ? 1 : 2;
 }
 
 } // namespace
