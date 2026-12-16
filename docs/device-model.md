@@ -19,7 +19,7 @@ In `krnl`, the kernel + HAL layer only **enumerates buses** and **enforces least
 - Reads `/dev/pci`, decodes each device's `vendor:device` and `class:subclass`, and matches it against a declarative driver table (exact `vendor:device` match first, then `class:subclass` fallback):
   - `1af4:1001` / `1af4:1042` (`virtio-blk`), `8086:7010` (`piix3-ide`), `8086:2922` (`ich9-ahci`), `1b36:0010` (`qemu-nvme`) → `blk-srv`
   - `1af4:1000` / `1af4:1041` (`virtio-net`), `8086:100e` (`intel-e1000`), `10ec:8139` (`rtl8139`), `106b:0021` (`apple-sungem`), `14e4:1682` (`tg3`) → `net-srv`
-  - `1234:1111` (`qemu-vga`), `1af4:1050` (`virtio-gpu`) → `fb-srv`
+  - `1234:1111` (`qemu-vga`), `1af4:1050` (`virtio-gpu`) → `gpu-srv`
   - `106b:0022` (`keylargo-macio`) → `macio`
 - Binds active drivers via `/dev/pci` (enabling Bus Master + BAR decode) and serves `/dev/drivers` for live inspection of every discovered device, its matched driver, and binding status (`bound`, `available`, `unmatched`).
 
