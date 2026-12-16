@@ -3418,6 +3418,101 @@ void test_compute_graphics() {
     free_cs(c);
 }
 
+// Storage buffers read in the vertex, geometry and fragment stage: the last element of a range up to 80 KiB, one
+// past it (0 with robustBufferAccess), then the fragment one after a compute shader wrote it
+void test_storage_graphics() {
+    g_test = "storage-graphics";
+    const bool gs = C.features.geometryShader, cs = g_compute;
+    const uint32_t range = (C.props.limits.maxStorageBufferRange < 80 * 1024 ? C.props.limits.maxStorageBufferRange : 80 * 1024) & ~15u;
+    const float last[3][4] = {{0.25f, 0, 0, 1}, {0, 0.25f, 0, 0}, {0, 0, 0.25f, 0}};
+    Buf b[3];
+    VkDescriptorSetLayoutBinding lb[3];
+    const VkShaderStageFlags stages[3] = {VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_GEOMETRY_BIT, VK_SHADER_STAGE_FRAGMENT_BIT};
+    for (uint32_t i = 0; i < 3; ++i) {
+        b[i] = make_buffer(range + 256, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        auto* f = reinterpret_cast<float*>(b[i].map);
+        for (uint32_t k = 0; k < (range + 256) / 4; ++k) f[k] = k < range / 4 ? 0.0f : 1.0f; // past the range: 1
+        memcpy(b[i].map + range - 16, last[i], 16);
+        lb[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, stages[i], nullptr};
+    }
+    VkDescriptorSetLayoutCreateInfo lci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    lci.bindingCount = 3, lci.pBindings = lb;
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    check_vk(vkCreateDescriptorSetLayout(C.dev, &lci, nullptr, &dsl), "vkCreateDescriptorSetLayout");
+    VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    plci.setLayoutCount = 1, plci.pSetLayouts = &dsl;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    vkCreatePipelineLayout(C.dev, &plci, nullptr, &layout);
+    const VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3};
+    VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    pci.maxSets = 1, pci.poolSizeCount = 1, pci.pPoolSizes = &ps;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    vkCreateDescriptorPool(C.dev, &pci, nullptr, &pool);
+    VkDescriptorSetAllocateInfo sai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    sai.descriptorPool = pool, sai.descriptorSetCount = 1, sai.pSetLayouts = &dsl;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    check_vk(vkAllocateDescriptorSets(C.dev, &sai, &set), "vkAllocateDescriptorSets");
+    VkDescriptorBufferInfo bi[3];
+    for (uint32_t i = 0; i < 3; ++i) bi[i] = {b[i].buf, 0, range};
+    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    w.dstSet = set, w.descriptorCount = 3, w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, w.pBufferInfo = bi;
+    vkUpdateDescriptorSets(C.dev, 1, &w, 0, nullptr);
+    VkShaderModule vs = module(kSpv_sbuf_vert, sizeof(kSpv_sbuf_vert)), fs = module(kSpv_sbuf_frag, sizeof(kSpv_sbuf_frag));
+    VkShaderModule gsm = gs ? module(kSpv_sbuf_geom, sizeof(kSpv_sbuf_geom)) : VK_NULL_HANDLE;
+    Img rt[2] = {make_image(kColorFmt, W, H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT),
+                 make_image(kColorFmt, W, H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)};
+    VkRenderPass rp = make_pass(1, VK_FORMAT_UNDEFINED);
+    VkFramebuffer fb[2] = {make_fb(rp, &rt[0].view, 1), make_fb(rp, &rt[1].view, 1)};
+    PipeDesc pd;
+    pd.vs = vs, pd.gs = gsm, pd.fs = fs, pd.layout = layout, pd.rp = rp;
+    VkPipeline p = make_pipeline(pd);
+    const VkDescriptorType st = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    CsPipe c;
+    if (cs) {
+        c = make_cs(kSpv_sbuf_comp, sizeof(kSpv_sbuf_comp), &st, 1, 0);
+        cs_buffer(c, 0, st, b[2], 0, range);
+    }
+    quad(reinterpret_cast<Vtx*>(G.vb.map), -1, -1, 1, 1, 0, 0, 0, 0);
+    const VkClearValue cc = clear_color(0, 0, 0, 0);
+    begin();
+    for (uint32_t k = 0; k < (cs ? 2u : 1u); ++k) {
+        if (k) {
+            bind_cs(c);
+            vkCmdDispatch(C.cmd, 1, 1, 1);
+            VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            vkCmdPipelineBarrier(C.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &mb, 0,
+                                 nullptr, 0, nullptr);
+        }
+        begin_pass(rp, fb[k], &cc, 1);
+        vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+        vkCmdBindDescriptorSets(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
+        bind_vb();
+        vkCmdDraw(C.cmd, 6, 1, 0, 0);
+        vkCmdEndRenderPass(C.cmd);
+    }
+    submit();
+    Rgba px[W * H];
+    const uint8_t g = gs ? 64 : 0;
+    readback(rt[0], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, px);
+    expect_px(px, W, W / 2, H / 2, {64, g, 64, 255});
+    if (cs) {
+        readback(rt[1], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, px);
+        expect_px(px, W, 3, H - 2, {64, g, 128, 255});
+        free_cs(c);
+    }
+    vkDestroyPipeline(C.dev, p, nullptr);
+    for (uint32_t k = 0; k < 2; ++k) vkDestroyFramebuffer(C.dev, fb[k], nullptr), free_image(rt[k]);
+    vkDestroyRenderPass(C.dev, rp, nullptr);
+    vkDestroyShaderModule(C.dev, vs, nullptr);
+    vkDestroyShaderModule(C.dev, fs, nullptr);
+    if (gsm) vkDestroyShaderModule(C.dev, gsm, nullptr);
+    vkDestroyDescriptorPool(C.dev, pool, nullptr);
+    vkDestroyPipelineLayout(C.dev, layout, nullptr);
+    vkDestroyDescriptorSetLayout(C.dev, dsl, nullptr);
+    for (Buf& x : b) free_buffer(x);
+}
+
 // Each group of a 3D grid and of a grid beyond one launch of VRAM shared memory runs exactly once
 void test_compute_groups() {
     g_test = "compute-groups";
@@ -3528,6 +3623,7 @@ bool init() {
     want.geometryShader = C.features.geometryShader;
     want.shaderTessellationAndGeometryPointSize = C.features.shaderTessellationAndGeometryPointSize;
     want.shaderClipDistance = C.features.shaderClipDistance;
+    want.robustBufferAccess = C.features.robustBufferAccess;
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.queueCreateInfoCount = 1, dci.pQueueCreateInfos = &qci, dci.pEnabledFeatures = &want;
     if (!check_vk(vkCreateDevice(C.phys, &dci, nullptr, &C.dev), "vkCreateDevice")) return false;
@@ -3622,6 +3718,7 @@ extern "C" int main() { // krnl libc entry
         test_compute_exchange();
         test_compute_formats();
         test_compute_graphics();
+        test_storage_graphics();
         shutdown();
     }
     printf("[vksuite] %d checks, %d failures\n", g_checks, g_failures);
