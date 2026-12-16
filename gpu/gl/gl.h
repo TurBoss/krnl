@@ -1019,6 +1019,11 @@ void   glGetVertexAttribPointerv(GLuint index, GLenum pname, GLvoid** pointer);
 #define GL_RGB9_E5                            0x8C3D
 #define GL_UNSIGNED_INT_5_9_9_9_REV           0x8C3E
 #define GL_TEXTURE_SHARED_SIZE                0x8C3F
+#define GL_TEXTURE_SRGB_DECODE_EXT            0x8A48
+#define GL_DECODE_EXT                         0x8A49
+#define GL_SKIP_DECODE_EXT                    0x8A4A
+#define GL_SAMPLER_BINDING                    0x8919
+#define GL_TEXTURE_IMMUTABLE_FORMAT           0x912F
 #define GL_TEXTURE_SWIZZLE_R                  0x8E42
 #define GL_TEXTURE_SWIZZLE_G                  0x8E43
 #define GL_TEXTURE_SWIZZLE_B                  0x8E44
@@ -1126,6 +1131,23 @@ void   glGenRenderbuffers(GLsizei n, GLuint* renderbuffers);
 void   glDeleteRenderbuffers(GLsizei n, const GLuint* renderbuffers);
 void   glBindRenderbuffer(GLenum target, GLuint renderbuffer);
 GLboolean glIsRenderbuffer(GLuint renderbuffer);
+void glGenSamplers(GLsizei count, GLuint* samplers);
+void glDeleteSamplers(GLsizei count, const GLuint* samplers);
+GLboolean glIsSampler(GLuint sampler);
+void glBindSampler(GLuint unit, GLuint sampler);
+void glSamplerParameteri(GLuint sampler, GLenum pname, GLint param);
+void glSamplerParameterf(GLuint sampler, GLenum pname, GLfloat param);
+void glSamplerParameteriv(GLuint sampler, GLenum pname, const GLint* params);
+void glSamplerParameterfv(GLuint sampler, GLenum pname, const GLfloat* params);
+void glSamplerParameterIiv(GLuint sampler, GLenum pname, const GLint* params);
+void glSamplerParameterIuiv(GLuint sampler, GLenum pname, const GLuint* params);
+void glGetSamplerParameteriv(GLuint sampler, GLenum pname, GLint* params);
+void glGetSamplerParameterfv(GLuint sampler, GLenum pname, GLfloat* params);
+void glGetSamplerParameterIiv(GLuint sampler, GLenum pname, GLint* params);
+void glGetSamplerParameterIuiv(GLuint sampler, GLenum pname, GLuint* params);
+void glTexStorage1D(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width);
+void glTexStorage2D(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height);
+void glTexStorage3D(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height, GLsizei depth);
 void   glRenderbufferStorage(GLenum target, GLenum internalformat, GLsizei width, GLsizei height);
 void   glRenderbufferStorageMultisample(GLenum target, GLsizei samples, GLenum internalformat, GLsizei width,
                                         GLsizei height);

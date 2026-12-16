@@ -155,14 +155,31 @@ struct GlProxy {
     GLenum   ifmt, base;
 };
 
-struct GlTexture {
+// Sampling state of a texture or sampler object (GL 2.1 table 3.19)
+struct GlSampling {
+    GLenum wrap_s, wrap_t, wrap_r, min_filter, mag_filter, compare_mode, compare_func, srgb_decode;
+    float  border[4], min_lod, max_lod, lod_bias;
+};
+inline void init_sampling(GlSampling& s) {
+    s = GlSampling{};
+    s.wrap_s = s.wrap_t = s.wrap_r = GL_REPEAT;
+    s.min_filter = GL_NEAREST_MIPMAP_LINEAR, s.mag_filter = GL_LINEAR;
+    s.compare_mode = GL_NONE, s.compare_func = GL_LEQUAL, s.srgb_decode = GL_DECODE_EXT;
+    s.min_lod = -1000.0f, s.max_lod = 1000.0f;
+}
+struct GlSampler : GlSampling {
+    bool allocated;
+};
+
+struct GlTexture : GlSampling {
     bool     allocated;
+    bool     immutable;      // glTexStorage*: the images stay as they were specified
+    uint32_t storage_levels; // of an immutable texture, 0 for a full mipmap chain
     GLenum   target; // set by the first bind
     uint32_t gem_handle, width, height, depth;
-    GLenum   wrap_s, wrap_t, wrap_r, min_filter, mag_filter;
-    GLenum   compare_mode, compare_func, depth_mode, base_fmt, ifmt;
+    GLenum   depth_mode, base_fmt, ifmt;
     GLenum   swizzle[4]; // GL_RED .. GL_ALPHA, GL_ZERO, GL_ONE
-    float    border[4], min_lod, max_lod, lod_bias, priority;
+    float    priority;
     int32_t  base_level, max_level;
     uint8_t  tex_fmt; // 0=ARGB8888, 1=RGB565, 2=ARGB4444, 3=ARGB1555
     bool     has_mips;
@@ -240,6 +257,7 @@ struct GlTexUnit : GlTexCoordArray, GlTexEnv {
     GLenum      gen_mode[4];               // GL_TEXTURE_GEN_MODE of S, T, R, Q
     float       gen_obj[4][4], gen_eye[4][4]; // GL_OBJECT_PLANE, GL_EYE_PLANE (eye space)
     uint32_t    bound[kTgtCount];
+    uint32_t    sampler; // sampler object in place of the textures' own state
     Mat4        tex_stack[kMatrixStackDepth];
     size_t      tex_top;
     bool        tex_non_ident;
@@ -450,6 +468,7 @@ struct SavedAttrib {
     // GL_TEXTURE_BIT
     uint32_t active_tex_unit;
     uint32_t bound_tex[kMaxTexUnits][kTgtCount];
+    uint32_t sampler[kMaxTexUnits];
     GlTexEnv env[kMaxTexUnits];
     GLenum gen_mode[kMaxTexUnits][4];
     float gen_obj[kMaxTexUnits][4][4], gen_eye[kMaxTexUnits][4][4];
@@ -645,6 +664,7 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
 
     // Textures, VBOs, GLSL
     DynArray<GlTexture> textures;
+    DynArray<GlSampler> samplers;
     uint32_t  tex_serial;
     DynArray<GlBuffer>  buffers;
     GlslState* glsl;      // GLSL objects and programmable pipeline state, nullptr without kDrmCapPipe
@@ -719,12 +739,10 @@ inline void init_tex(GlTexture& t) {
     t = GlTexture{};
     t.allocated = true;
     t.serial = ++ctx().tex_serial;
-    t.wrap_s = t.wrap_t = t.wrap_r = GL_REPEAT;
-    t.min_filter = GL_NEAREST_MIPMAP_LINEAR;
-    t.mag_filter = GL_LINEAR;
-    t.compare_mode = GL_NONE, t.compare_func = GL_LEQUAL, t.depth_mode = GL_LUMINANCE, t.base_fmt = GL_RGBA;
+    init_sampling(t);
+    t.depth_mode = GL_LUMINANCE, t.base_fmt = GL_RGBA;
     for (uint32_t i = 0; i < 4; ++i) t.swizzle[i] = GL_RED + i;
-    t.min_lod = -1000.0f, t.max_lod = 1000.0f, t.priority = 1.0f;
+    t.priority = 1.0f;
     t.max_level = 1000;
 }
 // Levels defined on one image: a face of a cube map, else the texture
@@ -810,6 +828,13 @@ bool query_cmd(abi::GpuCmdOp op, uint32_t id, uint32_t flags = 0u);
 void query_pause(bool pause);
 
 void set_err(GLenum e);
+// Errors of the calls in this scope only; an earlier error stays the one that glGetError returns
+struct ErrScope {
+    const GLenum prev;
+    ErrScope() : prev(ctx().last_error) { ctx().last_error = GL_NO_ERROR; }
+    ~ErrScope() { if (prev != GL_NO_ERROR) ctx().last_error = prev; }
+    bool ok() const { return ctx().last_error == GL_NO_ERROR; }
+};
 // Pixel map lookups (GL 2.1 section 3.6.5): index maps wrap with mask size - 1, colour maps scale [0, 1]
 float pixel_map_index(GLenum map, int64_t index);
 float pixel_map_color(GLenum map, float c);
@@ -1232,7 +1257,7 @@ void glsl_blit(uint32_t dst, uint32_t dst_level, uint32_t src, uint32_t src_leve
 void glsl_tex_gen_mips(GlTexture& t);
 bool glsl_tex_base_ready(GlTexture& t);
 // Texture completeness for sampling (GL 2.1 section 3.8.10): mipmap filters need levels base..q defined
-bool glsl_tex_complete(GlTexture& t);
+bool glsl_tex_complete(GlTexture& t, const GlSampling& s);
 // Framebuffer objects (gl_fbo.cc)
 void fb_update();
 bool fb_draw_ok();
@@ -1293,7 +1318,10 @@ bool srgb_ok();
 bool packed_float_ok(); // GL_EXT_packed_float and GL_EXT_texture_shared_exponent
 inline bool fmt_renderable(abi::PipeFmt f) { return f != abi::PipeFmt::kR9G9B9E5Float; }
 // Format that accesses the stored values without sRGB conversion
-inline abi::PipeFmt raw_fmt(abi::PipeFmt f) { return f == kSrgbFmt ? kColorFmt : f; }
+inline abi::PipeFmt raw_fmt(abi::PipeFmt f) {
+    using F = abi::PipeFmt;
+    return f == kSrgbFmt ? kColorFmt : f == F::kBc1Srgb ? F::kBc1Unorm : f == F::kBc2Srgb ? F::kBc2Unorm : f == F::kBc3Srgb ? F::kBc3Unorm : f;
+}
 abi::PipeFmt color_fmt(GLenum ifmt);
 void color_fmt_bits(abi::PipeFmt f, GLint bits[4]);
 inline bool base_lum(GLenum b) { return b == GL_LUMINANCE || b == GL_LUMINANCE_ALPHA || b == GL_INTENSITY; }
@@ -1350,5 +1378,35 @@ enum class PixDraw : uint32_t { kColor, kDepth, kStencil, kBitmap, kRaw, kDepthD
 // Depth texels are 24-bit unorm, or floats for a float depth buffer
 bool glsl_draw_image(PixDraw kind, const uint32_t* texels, uint32_t w, uint32_t h, float x0, float y0, float x1,
                      float y1, abi::PipeFmt fmt = kColorFmt);
+
+// gl_sampler.cc: the sampling state a unit applies to a texture
+const GlSampling& unit_sampling(const GlContext& g, uint32_t unit, const GlTexture& t);
+bool sampling_set(GlSampling& s, GLenum pname, const float* v, bool rect, bool& ok);
+uint32_t sampling_get(const GlSampling& s, GLenum pname, float* v); // number of values, 0 for other names
+void clamp_levels(GlTexture& t);
+
+// Reserves n names of a growable table whose entries start with `bool allocated`.
+template <typename T> void gen_names(DynArray<T>& tab, GLsizei n, GLuint* out) {
+    if (n < 0) return set_err(GL_INVALID_VALUE);
+    if (!out) return;
+    size_t s = 0;
+    for (GLsizei i = 0; i < n; ++i) {
+        while (s < tab.count && tab[s].allocated) ++s;
+        if (s == tab.count && !tab.resize(s + 1u)) return set_err(GL_OUT_OF_MEMORY);
+        tab[s] = T{};
+        tab[s].allocated = true;
+        out[i] = static_cast<GLuint>(++s);
+    }
+}
+
+// Object of a name, created when bound first (names need not come from Gen in the compatibility profile)
+template <typename T> T* bind_name(DynArray<T>& tab, GLuint id, bool& first) {
+    if (id > tab.count && !tab.resize(id)) return nullptr;
+    T& o = tab[id - 1u];
+    if (!o.allocated) o = T{}, o.allocated = true;
+    first = !o.created;
+    o.created = true;
+    return &o;
+}
 
 } // namespace glint

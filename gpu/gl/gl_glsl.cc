@@ -1625,8 +1625,9 @@ void emit_textures(const ProgObj& p) {
         const uint32_t unit = p.units[i], k = sampler_tgt(su.target);
         if (unit == kPixImageUnit) continue;
         GlTexture* t = sampler_tex(g, unit, su.target);
-        if (t && !glsl_tex_complete(*t)) t = nullptr;
-        const bool mip = t && t->min_filter != GL_NEAREST && t->min_filter != GL_LINEAR;
+        if (t && !glsl_tex_complete(*t, unit_sampling(g, unit, *t))) t = nullptr;
+        const GlSampling* sm = t ? &unit_sampling(g, unit, *t) : nullptr;
+        const bool mip = t && sm->min_filter != GL_NEAREST && sm->min_filter != GL_LINEAR;
         // Sampled level range: [base_level, max_level] within the defined chain (GL 2.1 section 3.8.10)
         const uint32_t base = t && t->base_level > 0 ? static_cast<uint32_t>(t->base_level) : 0u;
         uint32_t last = base;
@@ -1645,7 +1646,10 @@ void emit_textures(const ProgObj& p) {
             w[4] = static_cast<uint32_t>(k < kTgtCount ? pipe_target(tgt_enum(k)) : abi::PipeTexTarget::k2D);
             w[5] = t ? swizzle(*t) : abi::kPipeSwz0 | abi::kPipeSwz0 << 8 | abi::kPipeSwz0 << 16 | abi::kPipeSwz1 << 24;
             w[6] = base, w[7] = last;
-            emit(kKeyTex + s * kMaxUnits + i, w, 8);
+            // Stored values of sRGB images without decoding (EXT_texture_sRGB_decode)
+            const bool raw = t && sm->srgb_decode == GL_SKIP_DECODE_EXT && raw_fmt(t->pipe_fmt) != t->pipe_fmt;
+            if (raw) hdr(w, GpuCmdOp::kPipeSetTexture, 11), w[8] = w[9] = 0u, w[10] = static_cast<uint32_t>(raw_fmt(t->pipe_fmt));
+            emit(kKeyTex + s * kMaxUnits + i, w, raw ? 11u : 8u);
             hdr(w, GpuCmdOp::kPipeSetSampler, 18);
             if (!t) {
                 const uint32_t edge = wrap(GL_CLAMP_TO_EDGE), nearest = static_cast<uint32_t>(abi::PipeFilter::kNearest);
@@ -1656,23 +1660,23 @@ void emit_textures(const ProgObj& p) {
                 emit(kKeySamp + s * kMaxUnits + i, w, 18);
                 continue;
             }
-            w[1] = s, w[2] = i, w[3] = wrap(t->wrap_s), w[4] = wrap(t->wrap_t), w[5] = wrap(t->wrap_r);
-            const GLenum mf = t->min_filter;
+            w[1] = s, w[2] = i, w[3] = wrap(sm->wrap_s), w[4] = wrap(sm->wrap_t), w[5] = wrap(sm->wrap_r);
+            const GLenum mf = sm->min_filter;
             const bool min_lin = mf == GL_LINEAR || mf == GL_LINEAR_MIPMAP_NEAREST || mf == GL_LINEAR_MIPMAP_LINEAR;
             w[6] = static_cast<uint32_t>(min_lin ? abi::PipeFilter::kLinear : abi::PipeFilter::kNearest);
-            w[7] = static_cast<uint32_t>(t->mag_filter == GL_NEAREST ? abi::PipeFilter::kNearest : abi::PipeFilter::kLinear);
+            w[7] = static_cast<uint32_t>(sm->mag_filter == GL_NEAREST ? abi::PipeFilter::kNearest : abi::PipeFilter::kLinear);
             abi::PipeMipFilter mp = abi::PipeMipFilter::kNone;
             if (mf == GL_NEAREST_MIPMAP_NEAREST || mf == GL_LINEAR_MIPMAP_NEAREST) mp = abi::PipeMipFilter::kNearest;
             else if (mf == GL_NEAREST_MIPMAP_LINEAR || mf == GL_LINEAR_MIPMAP_LINEAR) mp = abi::PipeMipFilter::kLinear;
             w[8] = static_cast<uint32_t>(mp);
             // Object plus unit bias, clamped to GL_MAX_TEXTURE_LOD_BIAS (GL 2.1 equation 3.17)
-            const float bias = t->lod_bias + (unit < kMaxTexUnits ? g.tex_units[unit].lod_bias : 0.0f);
+            const float bias = sm->lod_bias + (unit < kMaxTexUnits ? g.tex_units[unit].lod_bias : 0.0f);
             w[9] = fbits(bias < -kMaxTexLodBias ? -kMaxTexLodBias : bias > kMaxTexLodBias ? kMaxTexLodBias : bias);
-            w[10] = fbits(t->min_lod), w[11] = fbits(t->max_lod), w[12] = 1;
+            w[10] = fbits(sm->min_lod), w[11] = fbits(sm->max_lod), w[12] = 1;
             // GL compare functions share the PipeCompare order starting at GL_NEVER.
-            w[13] = t->compare_mode == GL_COMPARE_R_TO_TEXTURE ? t->compare_func - GL_NEVER : abi::kPipeNone;
+            w[13] = sm->compare_mode == GL_COMPARE_R_TO_TEXTURE ? sm->compare_func - GL_NEVER : abi::kPipeNone;
             const bool border_float = fmt_is_float(t->pipe_fmt);
-            for (int c = 0; c < 4; ++c) w[14 + c] = fbits(border_float ? t->border[c] : sat(t->border[c]));
+            for (int c = 0; c < 4; ++c) w[14 + c] = fbits(border_float ? sm->border[c] : sat(sm->border[c]));
             emit(kKeySamp + s * kMaxUnits + i, w, 18);
         }
     }
@@ -2352,12 +2356,13 @@ bool glsl_active() {
 // Without a GPU pipe, fixed function runs on the software pipe while a query counts samples.
 namespace {
 // A fixed-function unit textures from a depth texture by comparison (ARB_shadow), an image the 8-bit copy does not
-// represent or through a swizzle: pipe only
+// represent, through a swizzle or with a sampler object: pipe only
 bool ff_pipe_tex_bound(const GlContext& g) {
     for (uint32_t u = 0; u < kFfPipeUnits; ++u) {
         const GlTexUnit& tu = g.tex_units[u];
         const uint32_t k = tu.tex_en[kTgtCube] ? kTgtCube : tu.tex_en[kTgt3D] ? kTgt3D : tu.tex_en[kTgtRect] ? kTgtRect : tu.tex_en[kTgt2D] ? kTgt2D : tu.tex_en[kTgt1D] ? kTgt1D : kTgtCount;
         const GlTexture* t = k < kTgtCount ? find_tex(g, tu.bound[k]) : nullptr;
+        if (t && tu.sampler) return true;
         if (t && depth_base(t->base_fmt) && t->compare_mode == GL_COMPARE_R_TO_TEXTURE) return true;
         if (t && !depth_base(t->base_fmt) && color_fmt(t->ifmt) != kColorFmt) return true;
         for (uint32_t i = 0; t && i < 4; ++i)
@@ -2406,7 +2411,7 @@ uint32_t ff_tex_target(GlContext& g, uint32_t unit) {
     const uint32_t k = tu.tex_en[kTgtCube] ? kTgtCube : tu.tex_en[kTgtRect] ? kTgtRect : tu.tex_en[kTgt3D] ? kTgt3D
                      : tu.tex_en[kTgt2D] ? kTgt2D : tu.tex_en[kTgt1D] ? kTgt1D : kTgtCount;
     GlTexture* t = k < kTgtCount ? find_tex(g, tu.bound[k]) : nullptr;
-    return t && glsl_tex_complete(*t) ? k : kTgtCount;
+    return t && glsl_tex_complete(*t, unit_sampling(g, unit, *t)) ? k : kTgtCount;
 }
 
 // 0 off, 1 object linear, 2 eye linear, 3 sphere map, 4 normal map, 5 reflection map
@@ -2444,7 +2449,7 @@ FfKey ff_state_key(uint32_t pix = 0, uint32_t pvm = 0) {
         FfUnitKey& f = k.unit[u];
         f.mode = tu.env_mode, f.base = ff_tex_base(g, u, tgt), f.target = tgt;
         const GlTexture* t = find_tex(g, tu.bound[tgt]);
-        f.shadow = tgt != kTgt3D && tgt != kTgtCube && depth_base(t->base_fmt) && t->compare_mode == GL_COMPARE_R_TO_TEXTURE;
+        f.shadow = tgt != kTgt3D && tgt != kTgtCube && depth_base(t->base_fmt) && unit_sampling(g, u, *t).compare_mode == GL_COMPARE_R_TO_TEXTURE;
         if (tu.env_mode != GL_COMBINE) continue;
         f.comb_rgb = tu.combine_rgb, f.comb_a = tu.combine_alpha, f.rgb_scale = tu.rgb_scale, f.a_scale = tu.alpha_scale;
         for (int i = 0; i < 3; ++i)
@@ -3583,9 +3588,9 @@ bool glsl_tex_base_ready(GlTexture& t) {
     return (t.pipe_defined >> b & 1u) != 0u;
 }
 
-bool glsl_tex_complete(GlTexture& t) {
+bool glsl_tex_complete(GlTexture& t, const GlSampling& s) {
     if (!glsl_tex_base_ready(t)) return false;
-    if (t.min_filter == GL_NEAREST || t.min_filter == GL_LINEAR) return true;
+    if (s.min_filter == GL_NEAREST || s.min_filter == GL_LINEAR) return true;
     const uint32_t base = t.base_level > 0 ? static_cast<uint32_t>(t.base_level) : 0u;
     if (t.max_level < static_cast<int32_t>(base)) return false;
     // q: the smaller of the chain's last level and GL_TEXTURE_MAX_LEVEL; defined levels match the base size
@@ -3624,6 +3629,7 @@ void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32
         uint32_t levels = 1;
         const bool mips = t.target != GL_TEXTURE_RECTANGLE;
         while (mips && ((w >> levels) || (h >> levels) || (is3d && (dd >> levels)))) ++levels;
+        if (t.storage_levels) levels = t.storage_levels;
         const uint32_t max_tex = g.pipe_caps.max_tex_size;
         if (max_tex && (w > max_tex || h > max_tex || dd > max_tex)) return;
         if (!t.pipe_handle || t.pipe_w != w || t.pipe_h != h || t.pipe_d != dd || t.pipe_fmt != fmt) {
@@ -4036,6 +4042,15 @@ void glsl_tex_gen_mips(GlTexture& t) {
                 const uint32_t clip[4] = {0u, 0u, dw, dh};
                 glsl_blit(t.pipe_handle, l, t.pipe_handle, l - 1, d, s, clip, abi::kPipeBlitDepth, dw != sw || dh != sh,
                           f, f);
+                tex_mark_defined(t, f, l);
+                continue;
+            }
+            if (t.srgb_decode == GL_SKIP_DECODE_EXT && raw_fmt(t.pipe_fmt) != t.pipe_fmt) { // averages the stored values
+                const int32_t d[4] = {0, 0, static_cast<int32_t>(dw), static_cast<int32_t>(dh)};
+                const int32_t s[4] = {0, 0, static_cast<int32_t>(sw), static_cast<int32_t>(sh)};
+                const uint32_t clip[4] = {0u, 0u, dw, dh};
+                glsl_blit(t.pipe_handle, l, t.pipe_handle, l - 1, d, s, clip, abi::kPipeBlitColor, dw != sw || dh != sh, f, f,
+                          raw_fmt(t.pipe_fmt), raw_fmt(t.pipe_fmt));
                 tex_mark_defined(t, f, l);
                 continue;
             }
@@ -4645,9 +4660,9 @@ void glGetObjectParameterivARB(GLuint obj, GLenum pname, GLint* params) {
 void glGetObjectParameterfvARB(GLuint obj, GLenum pname, GLfloat* params) {
     if (begin_reject()) return;
     GLint v = 0;
-    const GLenum prev = ctx().last_error;
+    const ErrScope err;
     glGetObjectParameterivARB(obj, pname, &v);
-    if (params && ctx().last_error == prev) *params = static_cast<GLfloat>(v);
+    if (params && err.ok()) *params = static_cast<GLfloat>(v);
 }
 
 void glGetInfoLogARB(GLuint obj, GLsizei maxlen, GLsizei* length, GLchar* log) {

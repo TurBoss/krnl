@@ -46,30 +46,6 @@ void gem_free(uint32_t& h) {
 
 GlRbo* find_rbo(GlContext& g, uint32_t id) { return (id > 0u && id <= g.rbos.count) ? &g.rbos[id - 1u] : nullptr; }
 
-// Reserves n names of a growable table whose entries start with `bool allocated`.
-template <typename T> void gen_names(DynArray<T>& tab, GLsizei n, GLuint* out) {
-    if (n < 0) return set_err(GL_INVALID_VALUE);
-    if (!out) return;
-    size_t s = 0;
-    for (GLsizei i = 0; i < n; ++i) {
-        while (s < tab.count && tab[s].allocated) ++s;
-        if (s == tab.count && !tab.resize(s + 1u)) return set_err(GL_OUT_OF_MEMORY);
-        tab[s] = T{};
-        tab[s].allocated = true;
-        out[i] = static_cast<GLuint>(++s);
-    }
-}
-
-// Object of a name, created when bound first (names need not come from Gen in the compatibility profile)
-template <typename T> T* bind_name(DynArray<T>& tab, GLuint id, bool& first) {
-    if (id > tab.count && !tab.resize(id)) return nullptr;
-    T& o = tab[id - 1u];
-    if (!o.allocated) o = T{}, o.allocated = true;
-    first = !o.created;
-    o.created = true;
-    return &o;
-}
-
 GlFbo* bound_fbo(GlContext& g, GLenum target) {
     const uint32_t id = target == GL_READ_FRAMEBUFFER ? g.read_fbo : g.bound_fbo;
     return find_fbo(g, id);
@@ -1112,7 +1088,7 @@ void tex_gen_mips_cpu(GlTexture& t) {
     const uint32_t q = t.max_level >= 0 && static_cast<uint32_t>(t.max_level) < top ? static_cast<uint32_t>(t.max_level) : top;
     if (base >= q) return;
     const PlainTransfer plain;
-    const bool srgb = color_fmt(t.ifmt) == kSrgbFmt; // averages in linear space
+    const bool srgb = color_fmt(t.ifmt) == kSrgbFmt && t.srgb_decode == GL_DECODE_EXT; // averages in linear space
     gpu::Vec<float> src, dst, enc;
     if (!src.resize(size_t{w} * h * d * 4u)) return set_err(GL_OUT_OF_MEMORY);
     const size_t row = size_t{w} * 16u;
