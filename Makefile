@@ -109,7 +109,11 @@ else ifeq ($(ARCH),sparc64)
   USER_LD     := user/user32_8k.ld
   RIVR_TARGET := sparc64-krnl
   QEMU        := qemu-system-sparc64
-  QEMUFLAGS   := -machine sun4u -nographic -m 128M
+  QEMUFLAGS   := -machine sun4u -nographic -m 128M -global virtio-device.iommu_platform=off \
+                 -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 \
+                 -device virtio-blk-pci,bus=pciB,drive=hd0,disable-legacy=off,disable-modern=on \
+                 -netdev $(QEMU_USER_NET) \
+                 -device virtio-net-pci,bus=pciB,netdev=net0,mac=52:54:00:12:34:56,disable-legacy=off,disable-modern=on
 else ifeq ($(ARCH),mips64)
   PLATFORM    ?= sgi-ip32
   TRIPLE      := mips64-unknown-none-elf
