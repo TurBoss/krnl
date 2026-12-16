@@ -621,15 +621,21 @@ int32_t resolve(fb::FbDev* dev, PipeClient& pc, uint32_t pid, bool draw, bool in
 
 // Built-in values that take a feature of the driver
 bool sems_ok(fb::FbDev* dev, const shader::Module& m) {
-    bool view = false, vertex = false;
-    for (const shader::Io& i : m.inputs) view |= i.sem == shader::Sem::kViewport;
+    bool view = false, vertex = false, cull = false;
+    uint32_t clip_n = 0, cull_n = 0;
+    for (const shader::Io& i : m.inputs) view |= i.sem == shader::Sem::kViewport, cull |= i.sem == shader::Sem::kCullDist;
     for (const shader::Io& i : m.outputs) {
         view |= i.sem == shader::Sem::kViewport;
         vertex |= m.stage == shader::Stage::kVertex && (i.sem == shader::Sem::kViewport || i.sem == shader::Sem::kLayer);
+        const uint32_t n = static_cast<uint32_t>(__builtin_popcount(i.mask & 0xfu));
+        if (i.sem == shader::Sem::kClipDist) clip_n += n;
+        if (i.sem == shader::Sem::kCullDist) cull = true, cull_n += n;
     }
-    if (!view && !vertex) return true;
+    if (!view && !vertex && !cull) return true;
     abi::PipeCaps c;
     pipe_caps(dev, c);
+    // cull distances share the 8 distances of the hardware with the clip distances
+    if (cull && (!(c.features2 & abi::kPipeFeat2CullDistance) || clip_n + cull_n > 8)) return false;
     return (!view || c.features2 & abi::kPipeFeat2MultiViewport) && (!vertex || c.features2 & abi::kPipeFeat2VertexLayer);
 }
 
