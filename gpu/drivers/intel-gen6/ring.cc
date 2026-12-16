@@ -139,7 +139,8 @@ bool make_space(Engine& e, uint32_t bytes) {
 } // namespace
 
 // An earlier instance of the driver may have left engines running on memory that is gone.
-void engines_stop(Device& d) {
+bool engines_stop(Device& d) {
+    bool stopped = true;
     static constexpr uint32_t kEngines[][2] = {{reg::kRcsBase, reg::kResetRender}, {reg::kBcsBase, reg::kResetBlt}};
     for (const auto& [base, reset] : kEngines) {
         // Shaders may still run when the ring is empty or disabled.
@@ -148,11 +149,13 @@ void engines_stop(Device& d) {
         // An idle engine keeps state, too, that the next commands would meet.
         d.wr(reg::kGdrst, reset);
         const bool done = d.wait(reg::kGdrst, reset, 0, 5000);
+        stopped = stopped && (idle || done);
         if (!idle || !done) d.log(idle ? "ring: reset of engine " : "ring: reset of a busy engine ", base, " done ", done);
         d.wr(base + reg::kRingCtl, 0);
         if (base == reg::kRcsBase && d.hsw()) d.wr(reg::kCcid, 0); // the GT saves to it when it sleeps
         (void)d.rd(base + reg::kRingCtl);
     }
+    return stopped;
 }
 
 void ring_emit(Engine& e, uint32_t v) {

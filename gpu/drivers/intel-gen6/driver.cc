@@ -28,10 +28,10 @@ const Chip* chip_for(uint16_t device) {
     return nullptr;
 }
 
-uint32_t cfg_read(abi::IoRing& ring, const abi::PciDevInfo& p, uint32_t reg) {
+uint32_t cfg_read(abi::IoRing& ring, const Device& d, uint32_t reg) {
     uint32_t v = 0;
     abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&v), sizeof(v), 4, 0);
-    q.aux[0] = abi::pci_encode_bdf(p.bus, p.slot, p.func);
+    q.aux[0] = d.bdf;
     q.aux[1] = reg;
     return usr::ring_call(ring, q) == 0 ? v : 0;
 }
@@ -64,9 +64,13 @@ bool start(abi::IoRing& ring, Device& d, const abi::PciDevInfo& p) {
         if (!snb_display_init(d, fb)) return false;
     }
     if (!forcewake_init(d)) return false;
-    engines_stop(d); // the memory they write to may belong to others already
-    if (!gtt_init(d, cfg_read(ring, p, reg::kCfgGmch), cfg_read(ring, p, reg::kCfgBdsm)) ||
-        (!d.snb() && !display_take(d, fb)) || !pool_init(d, fb, bytes, ap.map_size, usr::query_system_ram_bytes(ring))) return false;
+    if (!engines_stop(d)) return d.fail("probe: an engine does not stop");
+    if (!gtt_init(d, cfg_read(ring, d, reg::kCfgGmch), cfg_read(ring, d, reg::kCfgBdsm)) || (!d.snb() && !display_take(d, fb))) return false;
+    // Neither engines nor planes use memory of an earlier driver now. They ignore the bus master bit.
+    const int32_t kept = d.sys.dma_keep(d.bdf, true);
+    if (kept == abi::kErrPerm) return d.fail("probe: another driver has the device");
+    if (kept < 0) d.log("probe: memory is not kept after a crash, error ", static_cast<uint32_t>(-kept));
+    if (!pool_init(d, fb, bytes, ap.map_size, usr::query_system_ram_bytes(ring))) return false;
     d.aperture = reinterpret_cast<volatile uint8_t*>(abi::pci_bar_va(p, 2)) + fb;
     d.pixels = reinterpret_cast<volatile uint32_t*>(d.aperture);
     return d.snb() ? display_make_linear(d, fb) : display_init(d);
@@ -94,8 +98,9 @@ void stop_hook(FbDev* self) {
     if (d.hw_set_scanout) (void)d.hw_set_scanout(self, 0, true);
     Engine* const engines[] = {d.rcs, d.bcs};
     for (Engine* e : engines) if (e) (void)d.wait_for([&] { return engine_poll(*e, request_seqno(*e)); }, 1000000);
-    engines_stop(d);
+    const bool stopped = engines_stop(d);
     gt_stop(d);
+    if (stopped) (void)d.sys.dma_keep(d.bdf, false);
 }
 
 } // namespace
@@ -110,6 +115,7 @@ FbDev* probe_intel_gen6_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.sys.init(&ring);
     d.tag = "[intel-gen6] ";
     d.chip = chip;
+    d.bdf = abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func);
     if (!start(ring, d, pinfo)) return nullptr; // its memory may be in the GTT already
     d.name = "intel-gen6";
     d.hw_present = true;

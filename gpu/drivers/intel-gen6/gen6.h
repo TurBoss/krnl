@@ -91,6 +91,7 @@ struct Display {
 
 struct Device : FbDev, intel::Io {
     const Chip* chip = nullptr;
+    uint32_t bdf = 0;                     // PCI address
     uint32_t pte_base = 0;                // of the GTT in BAR0
     uint64_t gtt_size = 0;
     uint32_t scratch_pte = 0;             // entry of everything nobody has allocated
@@ -192,7 +193,7 @@ inline bool no_else(const Device& d, const char* why) { return d.pipe_reason ? f
 // ring.cc
 inline constexpr uint32_t kHwsSeqno = 0x40 * 4;  // offset in the status page (I915_GEM_HWS_SEQNO)
 inline constexpr uint32_t kHwsScratch = kHwsSeqno + 0x40; // written, never read
-void engines_stop(Device& d);
+bool engines_stop(Device& d); // false: one still runs
 bool engine_start(Device& d, Engine& e);
 bool ring_begin(Engine& e, uint32_t dwords); // contiguous space, false when the engine is lost
 void ring_emit(Engine& e, uint32_t v);

@@ -223,9 +223,10 @@ array variants need more memory than the pool has, and so does `--fp16`: the tes
 
 ## Testing without a reboot
 
-`echo load gpu-srv /nfs/<path>/gpu-srv > /proc/svc` replaces a running `gpu-srv`. The new one stops the engines first.
+`echo load gpu-srv /nfs/<path>/gpu-srv > /proc/svc` replaces a running `gpu-srv`. Init asks the old one to stop first: it shows
+the firmware's framebuffer, gives the engines a second to finish and stops them. The new one stops them again.
 
-Stop all drawing before. After a kill the engines go on and write into memory that has other owners by then. Measured with
-bus mastering still on: 0xffff80ff, the colour of a long draw, was in pages handed out after the kill, and a page table entry had
-reserved bits set. The kernel clears the bus master bit when a loaded driver ends. That does not stop the engines of
-Sandy Bridge, see the measurement above. On Haswell it is not tested.
+A `gpu-srv` that crashes or is killed leaves its engines running, and those of Sandy Bridge and Haswell ignore the bus master
+bit: with the bit cleared, the memory a long draw wrote to still changed in all of 100 samples. Such writes once hit a page table.
+So the kernel keeps the DMA memory of the driver (`kDevMapPciDmaKeep`, see device-model.md) until the next one has stopped the
+engines and the planes show the firmware's framebuffer again.
