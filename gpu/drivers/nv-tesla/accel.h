@@ -166,7 +166,7 @@ enum : uint32_t {
     mCbDefAddress = 0x1280, mFpResultCount = 0x1298, mDepthTest = 0x12cc, mShadeModel = 0x12d4,
     mLocalAddress = 0x12d8, mBlendIndependent = 0x12e4, mDepthWrite = 0x12e8, mAlphaTest = 0x12ec,
     mDepthFunc = 0x130c, mAlphaRef = 0x1310, mTscFlush = 0x1330, mTicFlush = 0x1334, mTexCacheCtl = 0x1338,
-    mBlendSeparateAlpha = 0x133c, mBlendEquationRgb = 0x1340, mBlendFuncDstAlpha = 0x1358, mBlendEnable = 0x1360,
+    mBlendSeparateAlpha = 0x133c, mBlendEquationRgb = 0x1340, mBlendFuncDstAlpha = 0x1358, mBlendEnableCommon = 0x135c, mBlendEnable = 0x1360,
     mStencilEnable = 0x1380, mStencilFrontRef = 0x1394, mFragColorClamp = 0x13a8, mScreenYControl = 0x13ac,
     mLineWidth = 0x13b0, mTexLimits = 0x13b4, mLanes = 0x1400, mVpStartId = 0x140c, mFpStartId = 0x1414,
     mVtxArrayFlush = 0x142c, mVbElementBase = 0x1434, mClearFlags = 0x143c, mCodeCbFlush = 0x1440,

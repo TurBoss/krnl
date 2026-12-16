@@ -9,7 +9,7 @@ namespace glint {
 namespace {
 
 // Requirements besides the programmable pipeline (kGlsl)
-enum Need : uint8_t { kNone, kGlsl, kCube, kQuery, kNpot, kShadow, kTex3d, kInstancing, kIndepBlend, kDepthClamp, kDepthFloat, kColorFloat, kSrgb, kPackedFloat, kTexArray, kTimer };
+enum Need : uint8_t { kNone, kGlsl, kCube, kQuery, kNpot, kShadow, kTex3d, kInstancing, kIndepBlend, kIndepEnable, kDepthClamp, kDepthFloat, kColorFloat, kSrgb, kPackedFloat, kTexArray, kTimer };
 
 struct Ext {
     const char* name;
@@ -72,7 +72,7 @@ constexpr Ext kExts[] = {
     {"GL_EXT_blend_equation_separate", kGlsl},
     {"GL_EXT_blend_minmax", kGlsl},
     {"GL_EXT_blend_subtract", kGlsl},
-    {"GL_EXT_draw_buffers2", kIndepBlend},
+    {"GL_EXT_draw_buffers2", kIndepEnable},
     {"GL_EXT_draw_instanced", kInstancing},
     {"GL_EXT_fog_coord", kGlsl},
     {"GL_EXT_framebuffer_blit", kGlsl},
@@ -112,6 +112,7 @@ bool has(Need n) {
     case kTex3d: return f & abi::kPipeFeatTex3d;
     case kInstancing: return f & abi::kPipeFeatInstancing;
     case kIndepBlend: return f & abi::kPipeFeatIndepBlend;
+    case kIndepEnable: return f & (abi::kPipeFeatIndepBlend | abi::kPipeFeatIndepEnable);
     case kDepthClamp: return f & abi::kPipeFeatDepthClamp;
     case kDepthFloat: return f & abi::kPipeFeatDepthFloat;
     case kPackedFloat: return packed_float_ok();

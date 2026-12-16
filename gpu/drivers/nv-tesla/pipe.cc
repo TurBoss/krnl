@@ -314,17 +314,16 @@ uint32_t valid_targets(const P::State& st) {
     return m;
 }
 
-// G80 blends with one function (BLEND_INDEPENDENT is NVA3+, Mesa nv50_state.c); bound targets must agree on
-// it and on the enable, which is written to every BLEND_ENABLE(i) whatever 0x135c selects.
+// G80 blends with one function (BLEND_INDEPENDENT is NVA3+, Mesa nv50_state.c) but enables per target: bound
+// targets that blend must agree on the function. Returns the blending target's state, else target 0's.
 const P::Blend* common_blend(const P::State& st) {
     const P::Blend* f = nullptr;
     for (uint32_t i = 0; i < st.ncolor; ++i) {
         const P::Blend& b = st.blend[i];
-        if (!st.color[i].valid()) continue;
+        if (!st.color[i].valid() || !b.enable) continue;
         if (!f) f = &b;
-        else if (b.enable != f->enable) return nullptr;
-        else if (b.enable && (b.eq_rgb != f->eq_rgb || b.src_rgb != f->src_rgb || b.dst_rgb != f->dst_rgb || b.eq_a != f->eq_a ||
-                 b.src_a != f->src_a || b.dst_a != f->dst_a))
+        else if (b.eq_rgb != f->eq_rgb || b.src_rgb != f->src_rgb || b.dst_rgb != f->dst_rgb || b.eq_a != f->eq_a ||
+                 b.src_a != f->src_a || b.dst_a != f->dst_a)
             return nullptr;
     }
     return f ? f : &st.blend[0];
@@ -415,7 +414,7 @@ bool draw_ok(Device& d, const P::State& st, const P::Draw& dr) {
     if (!dr.count) return no(d, "empty draw");
     if (!targets_ok(d, st)) return false;
     if (!valid_targets(st) && !st.zs.valid()) return no(d, "no render target");
-    if (!common_blend(st)) return no(d, "per-target blend state");
+    if (!common_blend(st)) return no(d, "per-target blend function");
     // Per-vertex edge flags need the EDGEFLAG method between pushed vertices (nv50_push.c); not implemented
     if (st.edge.on && (dr.prim == abi::PipePrim::kTriangles || dr.prim == abi::PipePrim::kQuads ||
                        dr.prim == abi::PipePrim::kPolygon))
@@ -663,9 +662,9 @@ void emit_raster(Pb& pb, const P::Raster& rs, uint8_t vp_clip, uint32_t fb_h) {
 }
 constexpr uint32_t kRasterWords = 2 * 12 + 4 + 4 + 2 + 33 + 4 + 2 * 3 + 2 * 4;
 
-// One blend state (common_blend); independent blend (BLEND_INDEPENDENT) traps on G86. Several targets take
-// per-target colour masks (COLOR_MASK_COMMON 0, Mesa nv50_blend_state_create). 0x135c, Mesa's BLEND_ENABLE_COMMON,
-// is SET_SINGLE_ROP_CONTROL in NVIDIA's class headers and stays as the single-target path leaves it.
+// One blend function (common_blend); independent blend (BLEND_INDEPENDENT) traps on G86. Several targets take
+// per-target enables and colour masks: BLEND_ENABLE_COMMON (0x135c) and COLOR_MASK_COMMON 0, as Mesa's
+// nv50_blend_state_create writes them for independent_blend_enable; every other draw sets both to 1 again.
 void emit_blend(Device& d, Pb& pb, const P::State& st) {
     const P::Blend& b = *common_blend(st);
     const uint32_t valid = valid_targets(st);
@@ -675,9 +674,11 @@ void emit_blend(Device& d, Pb& pb, const P::State& st) {
     if (d.chip->cls_3d >= 0x8597) pb.mthd(k3d, mBlendIndependent, 0);
     const bool blend = b.enable;
     if (st.ncolor > 1) {
+        pb.mthd(k3d, mBlendEnableCommon, 0);
         pb.hdr(k3d, mBlendEnable, P::kMaxTargets);
-        for (uint32_t i = 0; i < P::kMaxTargets; ++i) pb.word(blend ? 1 : 0);
+        for (uint32_t i = 0; i < P::kMaxTargets; ++i) pb.word(valid >> i & 1 && st.blend[i].enable ? 1 : 0);
     } else {
+        pb.mthd(k3d, mBlendEnableCommon, 1);
         pb.mthd(k3d, mBlendEnable, blend ? 1 : 0);
     }
     if (blend) {
@@ -698,7 +699,7 @@ void emit_blend(Device& d, Pb& pb, const P::State& st) {
     pb.mthd(k3d, mAlphaTest, 0);
 }
 uint32_t blend_words(uint32_t n) {
-    return n > 1 ? 3 + 2 + 1 + P::kMaxTargets + 6 + 2 + 2 + 1 + P::kMaxTargets + 5 + 2 : 3 + 2 + 2 + 6 + 2 + 2 + 2 + 5 + 2;
+    return n > 1 ? 3 + 2 + 2 + 1 + P::kMaxTargets + 6 + 2 + 2 + 1 + P::kMaxTargets + 5 + 2 : 3 + 2 + 2 + 2 + 6 + 2 + 2 + 2 + 5 + 2;
 }
 
 // GL and Vulkan: without a depth (stencil) buffer the test passes and nothing is written.
@@ -1617,7 +1618,7 @@ void pipe_caps(FbDev*, abi::PipeCaps& c) {
     c.features = abi::kPipeFeatVertexHw | abi::kPipeFeatFlowControl | abi::kPipeFeatVsTexture | abi::kPipeFeatInteger |
                  abi::kPipeFeatNpot | abi::kPipeFeatTex3d | abi::kPipeFeatTexCube | abi::kPipeFeatTexArray |
                  abi::kPipeFeatTexFloat | abi::kPipeFeatRtFloat | abi::kPipeFeatTexCompressed |
-                 abi::kPipeFeatInstancing | abi::kPipeFeatIndepBlend | abi::kPipeFeatDepthClamp | abi::kPipeFeatShadow;
+                 abi::kPipeFeatInstancing | abi::kPipeFeatIndepEnable | abi::kPipeFeatDepthClamp | abi::kPipeFeatShadow;
     c.max_tex_size = c.max_cube_size = 8192, c.max_tex3d_size = 2048, c.max_layers = 512;
     c.max_fs_units = c.max_vs_units = kHwUnits, c.max_targets = P::kMaxTargets, c.max_attribs = P::kMaxAttribs;
     c.max_varyings = kVaryingSlots / 4, c.max_cbuf_vec4s = kCbBytes / 16;

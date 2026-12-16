@@ -1017,6 +1017,7 @@ void emit_blend_zsa(Device& d, Pb& pb, bool has_z, bool z_write) {
         pb.mthd(k3d, mBlendEquationRgb, 0x8006, src, dst, 0x8006, src);
         pb.mthd(k3d, mBlendFuncDstAlpha, dst);
     }
+    pb.mthd(k3d, mBlendEnableCommon, 1);
     pb.mthd(k3d, mBlendEnable, blend ? 1 : 0);
     pb.mthd(k3d, mColorMaskCommon, 1);
     pb.mthd(k3d, mColorMask, (st & abi::k3dStateNoColorWrite) ? 0 : 0x1111);
@@ -1050,7 +1051,7 @@ void emit_blend_zsa(Device& d, Pb& pb, bool has_z, bool z_write) {
     pb.mthd(k3d, mAlphaTest, at ? 1 : 0);
     if (at) pb.mthd(k3d, mAlphaRef, fu(static_cast<float>(a.alpha_ref) / 255.0f), nv_cmp(a.alpha_func));
 }
-constexpr uint32_t kBlendWords = 48;
+constexpr uint32_t kBlendWords = 50;
 
 struct Attr {
     uint32_t loc, fmt, offset;
