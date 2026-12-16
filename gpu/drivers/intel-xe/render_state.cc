@@ -305,7 +305,7 @@ void emit_vertex_fetch(Batch& b, const DrawSetup& s, const eu::Program& vs) {
         VERTEX_BUFFER_STATE v;
         v.VertexBufferIndex = i, v.AddressModifyEnable = true, v.MOCS = kMocs, v.L3BypassDisable = true;
         v.BufferPitch = s.vb[i].stride, v.BufferStartingAddress = s.vb[i].addr, v.BufferSize = s.vb[i].size;
-        v.NullVertexBuffer = !s.vb[i].addr && !s.vb[i].local;
+        v.NullVertexBuffer = !s.vb[i].size;
         if (uint32_t* x = put_cmd(b, v); x && s.vb[i].local) b.reloc_cmd(x + 1);
     }
     if (s.edge_flags) {

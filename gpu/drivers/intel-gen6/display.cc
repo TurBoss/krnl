@@ -72,7 +72,7 @@ bool show_size(Device& d, uint32_t w, uint32_t h) {
     if (w < 64 || h < 64 || w > s.width || h > s.height || uint64_t{pitch} * h > d.vram_bytes) return false;
     const bool native = w == s.width && h == s.height;
     if (!native && !s.can_scale) return false;
-    (void)engine_idle(*d.bcs);
+    (void)gpu_idle(d);
     uint32_t fw = s.width, fh = s.height;
     if (w * s.height > h * s.width) fh = (h * s.width / w) & ~1u;
     else fw = (w * s.height / h) & ~1u;

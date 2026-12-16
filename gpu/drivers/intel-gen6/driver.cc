@@ -75,6 +75,7 @@ void render_start(Device& d) {
         add(d, " rcs failed: ");
         return add(d, d.status);
     }
+    if (!d.hsw()) return add(d, " rcs");
     if (!render_init(d) || !rect_init(d)) {
         add(d, " rcs 3d failed: ");
         return add(d, d.status);
@@ -106,7 +107,7 @@ FbDev* probe_intel_gen6_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     add(d, d.vram_bytes >> 20);
     add(d, blt_init(d) ? " MiB blt ok" : " MiB blt failed: ");
     if (!d.bcs || !d.bcs->ok) add(d, d.status);
-    if (d.hsw()) render_start(d);
+    render_start(d);
     d.hw_info = d.info;
     return dp;
 }

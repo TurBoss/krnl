@@ -615,7 +615,7 @@ bool emit_pixel(Device& d, Batch& b, const DrawSetup& s, const StageState& st, c
 void put_vb(Batch& b, uint32_t slot, const HwVb& v) {
     VERTEX_BUFFER_STATE x;
     x.VertexBufferIndex = slot, x.AddressModifyEnable = true, x.MOCS = kMocs, x.BufferPitch = v.stride;
-    x.NullVertexBuffer = !v.size || (!v.addr && !v.local);
+    x.NullVertexBuffer = !v.size;
     if (!x.NullVertexBuffer) x.BufferStartingAddress = v.addr, x.EndAddress = v.addr + v.size - 1;
     if (v.divisor) x.BufferAccessType = VERTEX_BUFFER_STATE::INSTANCEDATA, x.InstanceDataStepRate = v.divisor;
     if (uint32_t* p = put_cmd(b, x); p && v.local) b.reloc_cmd(p + 1), b.reloc_cmd(p + 2);

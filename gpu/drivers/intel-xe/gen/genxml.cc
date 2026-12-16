@@ -2,7 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
-// usage: genxml <mesa-genxml-dir> <out-driver.h> <out-decode.h> [gen120 | gen75]
+// usage: genxml <mesa-genxml-dir> <out-driver.h> <out-decode.h> [gen120 | gen75 | gen60]
 
 #include <algorithm>
 #include <cctype>
@@ -62,6 +62,10 @@ const char* const kWhitelist[] = {
     "SAMPLER_MODE*", "ROW_CHICKEN*", "HALF_SLICE*", "SLICE_COMMON*", "RCU*", "CHICKEN*", "TCCNTL*", "VFG*",
     "WM_CHICKEN*", "CL_*", "SF_*", "PS_*",
 };
+
+// Only Gfx6 has
+const char* const kOnlyGfx6[] = {"3DSTATE_URB", "3DSTATE_BINDING_TABLE_POINTERS", "3DSTATE_SAMPLER_STATE_POINTERS",
+    "3DSTATE_VIEWPORT_STATE_POINTERS", "3DSTATE_GS_SVB_INDEX", "SF_VIEWPORT", "CLIP_VIEWPORT"};
 
 // Dropped by Gfx8
 const char* const kBeforeGfx8[] = {"MI_LOAD_REGISTER_MEM", "3DSTATE_DEPTH_STENCIL_STATE_POINTERS", "DEPTH_STENCIL_STATE"};
@@ -1038,6 +1042,7 @@ struct Target {
 const Target kTargets[] = {
     {"gen120", "gen120.xml", "Intel Gen12 (DG1)", "fb::xe::gx", "xe_decode"},
     {"gen75", "gen75.xml", "Intel Gen7.5 (Haswell)", "fb::gen6::gx75", "gen75_decode"},
+    {"gen60", "gen60.xml", "Intel Gen6 (Sandy Bridge)", "fb::gen6::gx60", "gen60_decode"},
 };
 
 int main(int argc, char** argv) {
@@ -1045,10 +1050,11 @@ int main(int argc, char** argv) {
     for (const Target& k : kTargets)
         if (argc == 5 && std::string_view(argv[4]) == k.arg) t = &k;
     if (!t) {
-        std::fprintf(stderr, "usage: %s <mesa-genxml-dir> <out-driver.h> <out-decode.h> [gen120 | gen75]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s <mesa-genxml-dir> <out-driver.h> <out-decode.h> [gen120 | gen75 | gen60]\n", argv[0]);
         return 2;
     }
     if (t != kTargets) selection.insert(selection.end(), std::begin(kBeforeGfx8), std::end(kBeforeGfx8));
+    if (std::string_view(t->arg) == "gen60") selection.insert(selection.end(), std::begin(kOnlyGfx6), std::end(kOnlyGfx6));
     try {
         const std::string dir = argv[1];
         const Spec spec = loadSpec(dir, t->xml);
