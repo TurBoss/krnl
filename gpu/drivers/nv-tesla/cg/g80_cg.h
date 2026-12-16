@@ -50,6 +50,8 @@ inline constexpr uint32_t kG80SharedBase = 0x20;   // after the hardware words a
 inline constexpr uint32_t kG80CsBufs = 14, kG80SharedSlot = 14, kG80FlushSlot = 15;
 inline constexpr uint32_t kG80FlushBytes = 0x800;
 inline constexpr uint32_t kG80MaxImages = 8, kG80ImgInfo = 0x60, kG80ImgInfoStride = 0x20;
+// Graphics stages read storage buffer b (read only) through an R32UI buffer TIC bound at slot kG80SbufTic + b, TSC 0
+inline constexpr uint32_t kG80GfxSbufs = 16, kG80SbufTic = 16;
 
 // Storage image texel layout of the bound format: components from bit 0 in memory order
 enum G80ImgKind : uint8_t { kImgUnorm, kImgSnorm, kImgUint, kImgSint, kImgFloat };
@@ -112,7 +114,7 @@ struct G80Program {
     // CS
     uint32_t shared_bytes = 0; // SHARED_SIZE, 0x40 aligned
     uint32_t vram_shared = 0;  // shared memory bytes per group in g[kG80SharedSlot], 0: in s[]
-    uint32_t gmem_mask = 0;    // g[] slots of storage buffers used
+    uint32_t gmem_mask = 0;    // g[] slots of storage buffers used; VP / GP / FP: their buffer TICs
     uint32_t img_units = 0;    // IR image units used, at most kG80MaxImages
     uint8_t img_slot[kG80MaxImages] = {}; // g[] slot of the k-th image
     bool flush_slot = false;

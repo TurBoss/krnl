@@ -636,6 +636,7 @@ private:
     void alu(const Inst& in);
     void tex(const Inst& in);
     void mem(const Inst& in);
+    void ldg_tic(const Inst& in);
     void image(const Inst& in);
     Val img_unpack(const G80ImgFmt& f, const Val* raw, uint8_t m);
     Val img_pack(const G80ImgFmt& f, Val v, uint8_t m);
@@ -716,7 +717,9 @@ bool Isel::prepass() {
             p_.img_units |= 1u << in.unit;
         }
         if (in.op == Op::kLdG || in.op == Op::kStG || in.op == Op::kAtomG) {
-            if (in.unit >= kG80CsBufs) return fail("storage buffer binding >= 14 (G80 has g[0..15], two are the driver's)");
+            if (!cs_ && in.op != Op::kLdG) return fail("storage buffer stores outside compute shaders");
+            if (!cs_ && in.unit >= kG80GfxSbufs) return fail("storage buffer binding >= 16 (buffer TIC slots 16..31)");
+            if (cs_ && in.unit >= kG80CsBufs) return fail("storage buffer binding >= 14 (G80 has g[0..15], two are the driver's)");
             p_.gmem_mask |= 1u << in.unit;
         }
         if (in.op == Op::kAtomS) p_.vram_shared = m_.shared_bytes;
@@ -1775,6 +1778,33 @@ void Isel::cs_entry() {
     }
 }
 
+// Graphics storage buffer loads: dword s0.x / 4 + c is texel s0.x / 4 + c of the R32UI buffer TIC at slot
+// kG80SbufTic + unit; fetches past the texel count read 0 (verified on the G86)
+void Isel::ldg_tic(const Inst& in) {
+    const bool alias = aliases(in);
+    const Val a = reg(src(in, 0, 0), false), q = vr(vnew());
+    emit(shift_imm(0, rf(a), 2, true, false), q, a);
+    uint32_t res[4] = {kNoV, kNoV, kNoV, kNoV};
+    for (uint8_t c = 0; c < 4 && !err_; ++c) {
+        if (!(in.dst.mask & (1u << c))) continue;
+        Val qc = q;
+        if (c) {
+            qc = vr(vnew());
+            emit(iadd_imm(0, 0, c), qc, q);
+        }
+        const uint32_t tv = L_.vreg(2); // x, lod 0; the texel returns in .x
+        mov_to(vr(tv, 0), qc);
+        mov_to(vr(tv, 1), kZ);
+        L_.code.back().partial = true;
+        const Insn bits = g80::with_tic(g80::tex(0, kTexFetch, 0, 2, 1, false), static_cast<uint8_t>(kG80SbufTic + in.unit));
+        emit(bits, vr(tv), kZ, kZ, kZ, 1).partial = true;
+        res[c] = res_vreg(in, c, alias);
+        mov_to(vr(res[c]), vr(tv, 0));
+    }
+    for (uint8_t c = 0; c < 4; ++c)
+        if (res[c] != kNoV) commit(in, c, res[c]);
+}
+
 // Pending global stores are flushed by loads from other addresses (Mesa nv50 handleMEMBAR)
 void Isel::gflush() {
     p_.flush_slot = true;
@@ -1789,6 +1819,7 @@ void Isel::gflush() {
 // outside the bound range read 0 and are dropped (the dword index avoids address wrap around)
 void Isel::mem(const Inst& in) {
     if (in.op == Op::kLdImg || in.op == Op::kStImg || in.op == Op::kAtomImg) return image(in);
+    if (!cs_) return ldg_tic(in);
     const bool g = in.op == Op::kLdG || in.op == Op::kStG || in.op == Op::kAtomG;
     const bool st = in.op == Op::kStG || in.op == Op::kStS, atom = in.op == Op::kAtomG || in.op == Op::kAtomS;
     const bool vram = !g && p_.vram_shared;
