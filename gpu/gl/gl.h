@@ -2871,6 +2871,30 @@ void glProgramBinary(GLuint program, GLenum binaryFormat, const GLvoid *binary, 
 #define GL_BUFFER_STORAGE_FLAGS                0x8220
 void glBufferStorage(GLenum target, GLsizeiptr size, const GLvoid *data, GLbitfield flags);
 
+// GL_ARB_vertex_attrib_binding
+#define GL_VERTEX_ATTRIB_BINDING               0x82D4
+#define GL_VERTEX_ATTRIB_RELATIVE_OFFSET       0x82D5
+#define GL_VERTEX_BINDING_DIVISOR              0x82D6
+#define GL_VERTEX_BINDING_OFFSET               0x82D7
+#define GL_VERTEX_BINDING_STRIDE               0x82D8
+#define GL_MAX_VERTEX_ATTRIB_RELATIVE_OFFSET   0x82D9
+#define GL_MAX_VERTEX_ATTRIB_BINDINGS          0x82DA
+#define GL_VERTEX_BINDING_BUFFER               0x8F4F
+void glBindVertexBuffer(GLuint bindingindex, GLuint buffer, GLintptr offset, GLsizei stride);
+void glVertexAttribFormat(GLuint attribindex, GLint size, GLenum type, GLboolean normalized, GLuint relativeoffset);
+void glVertexAttribIFormat(GLuint attribindex, GLint size, GLenum type, GLuint relativeoffset);
+void glVertexAttribLFormat(GLuint attribindex, GLint size, GLenum type, GLuint relativeoffset);
+void glVertexAttribBinding(GLuint attribindex, GLuint bindingindex);
+void glVertexBindingDivisor(GLuint bindingindex, GLuint divisor);
+
+// GL_ARB_multi_bind
+void glBindBuffersBase(GLenum target, GLuint first, GLsizei count, const GLuint *buffers);
+void glBindBuffersRange(GLenum target, GLuint first, GLsizei count, const GLuint *buffers, const GLintptr *offsets, const GLsizeiptr *sizes);
+void glBindTextures(GLuint first, GLsizei count, const GLuint *textures);
+void glBindSamplers(GLuint first, GLsizei count, const GLuint *samplers);
+void glBindImageTextures(GLuint first, GLsizei count, const GLuint *textures);
+void glBindVertexBuffers(GLuint first, GLsizei count, const GLuint *buffers, const GLintptr *offsets, const GLsizei *strides);
+
 // Extension lookup helper (used by SDL_GL_GetProcAddress / eglGetProcAddress)
 void*  krnl_gl_get_proc_address(const char* name);
 

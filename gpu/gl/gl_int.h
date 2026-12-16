@@ -621,13 +621,21 @@ struct GlClientArrays {
 };
 
 // Generic vertex attribute array
+// Vertex buffer binding point (GL_ARB_vertex_attrib_binding)
+struct GlVertexBinding {
+    uint32_t  buf;
+    uintptr_t off; // client address without a buffer
+    uint32_t  stride, divisor; // divisor: instances per element, 0 advances per vertex
+};
+
 struct GlVertexAttrib {
     bool        enabled, normalized, integer; // integer: glVertexAttribIPointer, read without conversion
     GLint       size;
     GLenum      type;
-    GLsizei     stride;
+    GLsizei     stride; // as given to gl*Pointer, with ptr
     const void* ptr;
-    uint32_t    vbo, divisor; // divisor: instances per element, 0 advances per vertex
+    uint32_t    rel, binding; // offset in the elements of a binding point
+    GlVertexBinding bind;     // the binding point of the same index
 };
 
 // Contents of a vertex array object (gl_vao.cc)
@@ -1536,6 +1544,22 @@ bool ff_pipe_active();
 void glsl_draw_arrays(GLenum mode, GLint first, GLsizei count, uint32_t instances = 1);
 void glsl_draw_elements(GLenum mode, GLsizei count, GLenum type, const void* indices, uint32_t instances = 1);
 // Vertex array objects (gl_vao.cc)
+void attribs_init(GlVertexAttrib* a);
+// State of gl{Vertex,VertexAttrib,VertexAttribI}Pointer for a generic array; the arguments are valid
+void attrib_pointer(GLuint index, GLint size, GLenum type, bool norm, bool integer, GLsizei stride, const void* ptr);
+uint32_t attrib_bytes(GLint size, GLenum type);
+bool vertex_indexed(GLenum target, GLuint index, GLint64& v); // as xfb_indexed
+bool vertex_binding_get(const GlVertexBinding& b, GLenum pname, GLint64& v);
+// Calls on the arrays a of an array object (gl_bind.cc)
+constexpr uint32_t kMaxVertexStride = 2048; // of buffers the pipe reads directly; offsets in an element are below it
+void attrib_format(GlVertexAttrib* a, GLuint index, GLint size, GLenum type, bool norm, bool integer, GLuint rel);
+void attrib_binding(GlVertexAttrib* a, GLuint index, GLuint binding);
+void vertex_divisor(GlVertexAttrib* a, GLuint binding, GLuint divisor);
+void vertex_buffer(GlVertexAttrib* a, GLuint binding, GLuint buffer, GLintptr offset, GLsizei stride);
+void vertex_buffers(GlVertexAttrib* a, GLuint first, GLsizei count, const GLuint* buffers, const GLintptr* offsets, const GLsizei* strides);
+void bind_unit_texture(GLuint unit, GLuint texture);
+// Attributes and element buffer binding of an array object, the bound one's live in the context; nullptr for other names
+GlVertexAttrib* vao_attribs(uint32_t id, uint32_t** ibo = nullptr);
 void arrays_init(GlClientArrays& a, GlTexCoordArray* tex, GlVertexAttrib* attribs); // initial values
 void vao_release();
 // gl_ext.cc

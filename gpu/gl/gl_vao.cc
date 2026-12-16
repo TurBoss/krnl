@@ -31,7 +31,7 @@ bool uses(const GlArrayState& s, uint32_t buf) {
     bool used = s.ibo == buf || a.va_pos_vbo == buf || a.va_col_vbo == buf || a.va_norm_vbo == buf || a.va_sec_vbo == buf ||
                 a.va_fog_vbo == buf || a.va_edge_vbo == buf || a.va_idx_vbo == buf;
     for (size_t i = 0; i < kMaxTexUnits; ++i) used |= s.tex[i].va_uv_vbo == buf;
-    for (size_t i = 0; i < gpu::pipe::kMaxAttribs; ++i) used |= s.attribs[i].vbo == buf;
+    for (size_t i = 0; i < gpu::pipe::kMaxAttribs; ++i) used |= s.attribs[i].bind.buf == buf;
     return used;
 }
 
@@ -84,7 +84,16 @@ void arrays_init(GlClientArrays& a, GlTexCoordArray* tex, GlVertexAttrib* attrib
     a.va_pos_sz = a.va_col_sz = 4, a.va_sec_sz = 3;
     a.va_pos_type = a.va_col_type = a.va_norm_type = a.va_sec_type = a.va_fog_type = a.va_idx_type = GL_FLOAT;
     for (size_t i = 0; tex && i < kMaxTexUnits; ++i) tex[i] = GlTexCoordArray{}, tex[i].va_uv_sz = 4, tex[i].va_uv_type = GL_FLOAT;
-    for (size_t i = 0; i < gpu::pipe::kMaxAttribs; ++i) attribs[i] = GlVertexAttrib{}, attribs[i].size = 4, attribs[i].type = GL_FLOAT;
+    attribs_init(attribs);
+}
+
+GlVertexAttrib* vao_attribs(uint32_t id, uint32_t** ibo) {
+    GlContext& g = ctx();
+    GlVao* v = find_vao(g, id);
+    const bool bound = id == g.bound_vao;
+    if (!bound && (!v || !v->created)) return nullptr;
+    if (ibo) *ibo = bound ? &g.bound_ibo : &v->state.ibo;
+    return bound ? g.attribs : v->state.attribs;
 }
 
 void vao_release() {
@@ -307,7 +316,8 @@ GLboolean glIsVertexArray(GLuint array) {
 void glVertexAttribDivisor(GLuint index, GLuint divisor) {
     if (begin_reject()) return;
     if (index >= gpu::pipe::kMaxAttribs) return set_err(GL_INVALID_VALUE);
-    ctx().attribs[index].divisor = divisor;
+    GlVertexAttrib& a = ctx().attribs[index];
+    a.binding = index, a.bind.divisor = divisor;
 }
 
 void glDrawArraysInstanced(GLenum mode, GLint first, GLsizei count, GLsizei instances) {

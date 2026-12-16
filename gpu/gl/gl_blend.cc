@@ -221,7 +221,7 @@ namespace {
 int indexed_values(GLenum target, GLuint index, GLint64 out[4]) {
     if (begin_reject()) return 0;
     const ErrScope err;
-    if (xfb_indexed(target, index, out[0]) || ubo_indexed(target, index, out[0])) return err.ok();
+    if (xfb_indexed(target, index, out[0]) || ubo_indexed(target, index, out[0]) || vertex_indexed(target, index, out[0])) return err.ok();
     if (target == GL_SAMPLE_MASK_VALUE && tex_ms_ok()) {
         if (index) return set_err(GL_INVALID_VALUE), 0;
         return out[0] = static_cast<GLint>(ctx().sample_mask), 1;

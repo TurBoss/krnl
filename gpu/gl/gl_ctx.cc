@@ -1162,7 +1162,7 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     g.mvp_dirty = true;
     g.cull_face = GL_BACK;
     for (auto& a : g.attr_cur) a[3] = __builtin_bit_cast(uint32_t, 1.0f);
-    for (auto& a : g.attribs) a.size = 4, a.type = GL_FLOAT;
+    attribs_init(g.attribs);
     g.cur_r = g.cur_g = g.cur_b = g.cur_a = 1.0f;
     g.cur_nz = 1.0f;
     g.edge_flag = true;
@@ -5276,7 +5276,7 @@ void glDeleteBuffers(GLsizei n, const GLuint* buffers) {
                 }
             }
             for (GlVertexAttrib& a : g.attribs)
-                if (a.vbo == id) a.vbo = 0u, a.ptr = nullptr;
+                if (a.bind.buf == id) a.bind.buf = 0u, a.bind.off = 0u, a.ptr = nullptr;
             if (bp->mapped) buffer_unmap(id, *bp);
             if (buffer_in_vao(id) || buffer_in_texture(id)) bp->deleted = true, ++g.deleted_bufs;
             else buffer_free(id);
@@ -6863,6 +6863,18 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glValidateProgramPipeline),
         GL_PROC(glGetProgramPipelineInfoLog),
         GL_PROC(glBufferStorage),
+        GL_PROC(glBindVertexBuffer),
+        GL_PROC(glVertexAttribFormat),
+        GL_PROC(glVertexAttribIFormat),
+        GL_PROC(glVertexAttribLFormat),
+        GL_PROC(glVertexAttribBinding),
+        GL_PROC(glVertexBindingDivisor),
+        GL_PROC(glBindBuffersBase),
+        GL_PROC(glBindBuffersRange),
+        GL_PROC(glBindTextures),
+        GL_PROC(glBindSamplers),
+        GL_PROC(glBindImageTextures),
+        GL_PROC(glBindVertexBuffers),
         GL_PROC(glGetProgramBinary),
         GL_PROC(glProgramBinary),
         GL_PROC(glGetProgramInterfaceiv),
