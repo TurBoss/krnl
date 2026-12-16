@@ -80,7 +80,13 @@ def test_guest(command):
             guest.stdin.write(keys)
             guest.stdin.flush()
 
+        recent = []
+
         def check(line, *expected, codes=(0,)):
+            # The kernel logs at most 50 exits a second.
+            while len(recent) + len(codes) > 25 and recent:
+                time.sleep(max(0, recent[0] + 1 - time.monotonic()))
+                del recent[0]
             send(line.encode() + b"\n")
             output = receive(15)
             # The shell echoes both the command and its arguments.
@@ -91,6 +97,7 @@ def test_guest(command):
             tasks = set(re.findall(rb"spawned task #(\d+) \(elf-exec\)", body))
             exits = re.findall(rb"task #(\d+) exited \(code=(\d+)\)", body)
             status = [int(n) for task, n in exits if task in tasks]
+            recent.extend([time.monotonic()] * len(exits))
             # A task ended by a signal reports 128 + signal, as a POSIX shell does.
             killed = re.findall(rb"signal (\d+) -> task #(\d+) ", body)
             status += [128 + int(sig) for sig, task in killed if task in tasks]

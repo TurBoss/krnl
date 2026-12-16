@@ -157,7 +157,8 @@ constexpr size_t kEthHdr = 14;
 constexpr size_t kMinFrame = 60;
 
 bool ifaces_init();
-void scan_nics(bool usb);
+void scan_nics();
+void check_hotplug(); // USB adapters that came or went
 bool iface_remove(Iface* ifc);
 Iface* iface_named(const char* s, size_t n); // by name or PCI address
 Iface* iface_of(const Ip& ip);               // the interface with that address

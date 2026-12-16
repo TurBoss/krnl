@@ -49,7 +49,8 @@ Verify there, merge to `main`, then `git worktree remove ../krnl-<topic>`.
 | `make ARCH=x86_64 run-gui` | Graphical boot, serial on stdio |
 | `make ARCH=x86_64 run-kvm` | KVM with `-cpu host` |
 | `make ARCH=<a> gdb` | Paused QEMU with a GDB stub on tcp::1234 |
-| `make test` | All QEMU and GXemul targets through `scripts/test.sh` |
+| `make test` | All architectures and emulated devices through `scripts/test.sh` |
+| `scripts/test.sh <arch>...` | Only these architectures; `--smp` adds the runs with 4 to 128 CPUs, for scheduler and boot changes |
 | `make ARCH=<a> test-rivr` | rivr tool tests on a snapshot disk |
 | `make ARCH=x86_64 run-pxe` | UEFI PXE boot from `build/pxe` |
 
@@ -137,6 +138,16 @@ The firmware leaves the 4 GiB BAR unassigned; the kernel places it and logs ever
 | Access | `rshd` on TCP port 2323. There is no serial port: a locked up machine needs its power button |
 
 `docs/intel-gen6.md` shows how to replace `gpu-srv` without a reboot.
+
+### Broadcom Ethernet (`tg3`)
+
+- `net/drivers/tg3` drives the BCM57765 and BCM57766 chips: Apple's Thunderbolt to Gigabit Ethernet adapter (BCM57762,
+  `14e4:1682`) and the Ethernet port of many Intel Macs (`14e4:16b4`, `14e4:1686`). QEMU has no model of them and the
+  driver has not run on hardware yet.
+- There is no Thunderbolt driver: the firmware has to set up the PCIe tunnel, so plug the adapter in before power-on.
+  `lspci` then shows it behind several bridges.
+- The stack polls the link twice a second; that poll also sets the MAC to the negotiated speed, duplex mode and flow
+  control. Jumbo frames, checksum offload, Energy Efficient Ethernet and Wake-on-LAN are not implemented.
 
 ## 4. Console limitations
 

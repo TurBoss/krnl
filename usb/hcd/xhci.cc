@@ -28,6 +28,7 @@ constexpr uint32_t kTrbNormal       = 1u;
 constexpr uint32_t kTrbSetup        = 2u;
 constexpr uint32_t kTrbData         = 3u;
 constexpr uint32_t kTrbStatus       = 4u;
+constexpr uint32_t kTrbIsoch        = 5u;
 constexpr uint32_t kTrbLink         = 6u;
 constexpr uint32_t kTrbEnableSlot   = 9u;
 constexpr uint32_t kTrbDisableSlot  = 10u;
@@ -41,11 +42,12 @@ constexpr uint32_t kTrbXferEvent    = 32u;
 constexpr uint32_t kTrbCmdCompEvent = 33u;
 
 constexpr uint32_t kTrbIsp = 1u << 2, kTrbIoc = 1u << 5, kTrbIdt = 1u << 6;
+constexpr uint32_t kTrbSia = 1u << 31; // start isochronous ASAP
 
 constexpr uint32_t kCcSuccess = 1u, kCcShort = 13u, kCcStopped = 26u, kCcStoppedShort = 28u;
 
 constexpr uint32_t kPortCcs = 1u << 0, kPortPed = 1u << 1, kPortPr = 1u << 4, kPortPp = 1u << 9;
-constexpr uint32_t kPortPrc = 1u << 21, kPortWrc = 1u << 19, kPortWpr = 1u << 31;
+constexpr uint32_t kPortCsc = 1u << 17, kPortPrc = 1u << 21, kPortWrc = 1u << 19, kPortWpr = 1u << 31;
 constexpr uint32_t kPortKeep = 0x0E00C200u;    // read/write bits to preserve; PLS is only written with LWS
 constexpr uint32_t kPortChanges = 0x00FE0000u; // write-1-to-clear change bits
 
@@ -132,8 +134,14 @@ struct XhciHcd {
         for (UsbPipe* p = base.pipes; p; p = p->next) {
             if (p->hc_id != ((static_cast<uint32_t>(slot) << 8) | dci)) continue;
             if (p->done == p->tail || (cc >= kCcStopped && cc <= kCcStoppedShort)) return;
-            UsbXfer& x = p->slot(p->done);
-            if (trb != p->hc_pa + x.hw * sizeof(XhciTrb)) return; // left over from before a reset
+            uint32_t n = p->done;
+            while (n != p->tail && trb != p->hc_pa + p->slot(n).hw * sizeof(XhciTrb)) ++n;
+            if (n == p->tail) return; // left over from before a reset
+            for (; p->done != n; ++p->done) { // isochronous packets without an event missed their frame
+                p->slot(p->done).len = 0u;
+                p->slot(p->done).state = XferState::kError;
+            }
+            UsbXfer& x = p->slot(n);
             const bool ok = cc == kCcSuccess || cc == kCcShort;
             x.len = ok && rem <= x.len ? x.len - rem : 0u;
             x.state = ok ? XferState::kDone : XferState::kError;
@@ -208,7 +216,8 @@ struct XhciHcd {
                 uint32_t esit) {
         uint32_t* c = in_ctx(dci + 1u);
         c[0] = abi::cpu_to_le32(interval << 16);
-        c[1] = abi::cpu_to_le32((3u << 1) | (type << 3) | (burst << 8) | (mps << 16)); // CErr = 3
+        const uint32_t errors = (type & 3u) == 1u ? 0u : 3u; // isochronous packets are not repeated
+        c[1] = abi::cpu_to_le32((errors << 1) | (type << 3) | (burst << 8) | (mps << 16));
         c[2] = abi::cpu_to_le32(static_cast<uint32_t>(ring) | 1u);
         c[3] = abi::cpu_to_le32(static_cast<uint32_t>(ring >> 32));
         c[4] = abi::cpu_to_le32(average | (esit << 16));
@@ -273,18 +282,19 @@ struct XhciHcd {
         if (dci > s.max_dci) s.max_dci = static_cast<uint8_t>(dci);
         begin_ctx(s, 1u << dci, again ? 1u << dci : 0u);
         uint32_t interval = 0;
-        if (p->is_intr) {
+        if (p->is_intr || p->is_isoc) {
             // Service interval as 2^n * 125 us. High and super speed descriptors hold n + 1, the others frames.
-            if (!p->interval) interval = 6u;
+            if (!p->interval) interval = p->is_isoc ? 3u : 6u;
+            else if (p->is_isoc && s.speed_id < 3u) interval = p->interval + 2u;
             else if (s.speed_id >= 3u) interval = p->interval - 1u;
             else interval = 31u - static_cast<uint32_t>(__builtin_clz(p->interval * 8u));
             if (interval > 15u) interval = 15u;
             if (s.speed_id < 3u) interval = interval < 3u ? 3u : interval > 10u ? 10u : interval;
         }
         const uint32_t burst = s.speed_id >= 4u ? p->max_burst : 0u;
-        const uint32_t type = (p->is_intr ? 3u : 2u) + (p->is_in ? 4u : 0u);
-        const uint32_t esit = p->is_intr ? p->max_pkt * (burst + 1u) : 0u;
-        ep_ctx(dci, type, p->max_pkt, burst, interval, p->hc_pa, p->is_intr ? p->max_pkt : p->buf_size, esit);
+        const uint32_t type = (p->is_isoc ? 1u : p->is_intr ? 3u : 2u) + (p->is_in ? 4u : 0u);
+        const uint32_t esit = p->is_intr || p->is_isoc ? p->max_pkt * (burst + 1u) : 0u;
+        ep_ctx(dci, type, p->max_pkt, burst, interval, p->hc_pa, esit ? p->max_pkt : p->buf_size, esit);
         return command(pa + kInCtx, kTrbCfgEp, static_cast<uint32_t>(s.slot_id) << 24);
     }
 };
@@ -294,6 +304,14 @@ inline uintptr_t port_reg(XhciHcd* x, uint8_t port) { return x->op + 0x400u + po
 
 bool xhci_port_connected(UsbHcd* hcd, uint8_t port) {
     return port < hcd->num_ports && (mm32(port_reg(self(hcd), port)) & kPortCcs) != 0u;
+}
+
+bool xhci_port_changed(UsbHcd* hcd, uint8_t port) {
+    const uintptr_t reg = port_reg(self(hcd), port);
+    const uint32_t st = mm32(reg);
+    if (!(st & kPortCsc)) return false;
+    w32(reg, (st & kPortKeep) | kPortCsc);
+    return true;
 }
 
 bool xhci_port_reset(UsbHcd* hcd, uint8_t port, UsbSpeed* out_speed) {
@@ -427,7 +445,7 @@ bool xhci_pipe_open(UsbHcd* hcd, UsbPipe* p) {
 void xhci_pipe_queue(UsbHcd* hcd, UsbPipe* p, uint32_t n) {
     UsbXfer& t = p->slot(n);
     t.hw = XhciHcd::push(p->hc_va, p->hc_pa, &p->hc_enq, &p->hc_cycle, t.buf == kNoBuf ? 0u : p->data_pa(t.buf), t.len,
-                         (kTrbNormal << 10) | kTrbIoc | (p->is_in ? kTrbIsp : 0u));
+                         (p->is_isoc ? (kTrbIsoch << 10) | kTrbSia : kTrbNormal << 10) | kTrbIoc | (p->is_in ? kTrbIsp : 0u));
     self(hcd)->doorbell(static_cast<uint8_t>(p->hc_id >> 8), p->hc_id & 0xFFu);
 }
 
@@ -445,6 +463,20 @@ bool xhci_pipe_reset(UsbHcd* hcd, UsbPipe* p) {
     x->poll();
     p->done = p->tail;
     return x->configure_pipe(*s, p, true); // dropping and adding the endpoint also restarts its data toggle
+}
+
+void xhci_pipe_close(UsbHcd* hcd, UsbPipe* p) {
+    auto* x = self(hcd);
+    XhciSlot* s = x->find(p->dev_addr);
+    if (!s || s->slot_id != p->hc_id >> 8) return; // went with its device
+    const uint32_t dci = p->hc_id & 0xFFu, id = static_cast<uint32_t>(s->slot_id) << 24;
+    if (x->ep_state(*s, dci) == 1u) (void)x->command(0, kTrbStopEp, id | (dci << 16));
+    x->begin_ctx(*s, 0u, 1u << dci);
+    (void)x->command(x->pa + XhciHcd::kInCtx, kTrbCfgEp, id);
+}
+
+void xhci_detach(UsbHcd* hcd, uint8_t addr) {
+    if (XhciSlot* s = addr ? self(hcd)->find(addr) : nullptr) self(hcd)->drop_slot(s);
 }
 
 void xhci_irq_ack(UsbHcd* hcd) {
@@ -605,17 +637,17 @@ UsbHcd* probe_xhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     }
 
     b.name = "xhci-usb";
-    b.max_ctrl = kPage;
     b.port_connected = xhci_port_connected;
+    b.port_changed = xhci_port_changed;
     b.port_reset = xhci_port_reset;
     b.control_xfer = xhci_control_xfer;
-    b.intr_in = usb_intr_in;
-    b.bulk_xfer = usb_bulk_xfer;
     b.hub_child_attach = xhci_hub_child_attach;
     b.pipe_open = xhci_pipe_open;
     b.pipe_queue = xhci_pipe_queue;
     b.pipe_poll = xhci_pipe_poll;
     b.pipe_reset = xhci_pipe_reset;
+    b.pipe_close = xhci_pipe_close;
+    b.detach = xhci_detach;
     b.irq_enable = xhci_irq_enable;
     b.irq_ack = xhci_irq_ack;
     b.stop = xhci_stop;

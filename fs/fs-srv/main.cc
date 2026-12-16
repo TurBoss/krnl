@@ -124,7 +124,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     usr::init_heap(&ring); // directory listings are built in growing buffers
 
     int32_t blk_fd = abi::kErrNoEnt;
-    for (int attempt = 0; attempt < 50; ++attempt) {
+    for (int attempt = 0; attempt < 750; ++attempt) { // disks behind USB take seconds
         blk_fd = usr::p9_open(ring, "/dev/blk0", abi::kOpenRead | abi::kOpenWrite);
         if (blk_fd >= 0) break;
         blk_retry_sleep(ring, 20u);
