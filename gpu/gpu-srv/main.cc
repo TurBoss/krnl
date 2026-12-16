@@ -4,6 +4,7 @@
 
 #include "abi/cursor.h"
 #include "abi/drm.h"
+#include "common/lru_cache.h"
 #include "common/ring_client.h"
 #include "core/i2c.h"
 #include "core/util/range_heap.h"
@@ -148,13 +149,14 @@ struct GemBo {
     uint32_t  bpp      = 32;
     uint32_t  size     = 0;
     uint32_t  shm_id   = 0;
-    uint32_t  vram_off = 0;
+    uint64_t  vram_off = 0;
     uint8_t   tex_fmt  = 0; // 0=ARGB8888, 1=RGB565, 2=ARGB4444, 3=ARGB1555
     abi::Fmt2d fmt    = abi::Fmt2d::kNative; // as a 2D surface; kNative: buffers, depth buffers, pipe textures
     uint8_t   mip_levels = 1;
     uint32_t  mip_rel[abi::kMaxTexLevels - 1]{}; // byte offsets of levels 1.. from the BO start
     bool      is_kmap  = false;
-    bool      in_vram  = false; // allocated from g_vram_heap (else g_slab_heap or SHM)
+    bool      in_vram  = false; // the GPU reaches it at vram_off; allocated from g_vram_heap (else g_slab_heap or SHM)
+    bool      sys      = false; // ... or by hw_sys_take
     uint64_t  alloc    = 0;     // heap range start (VRAM offset or slab VA)
     uint64_t  alloc_sz = 0;
     gpu::pipe::Texture tex;     // kGemFlagTexture metadata
@@ -166,8 +168,8 @@ constexpr uint64_t kMaxBoBytes = 0xfffff000u; // sizes and offsets of the ABI ar
 constinit gpu::RangeHeap g_vram_heap; // [fb_bytes, vram_total): offscreen VRAM
 // Freed VRAM BO ranges the GPU may still access: back to g_vram_heap once their fence token passed
 struct Retiring {
-    uint64_t alloc, alloc_sz, token;
-    uint32_t vram_off;
+    uint64_t alloc, alloc_sz, token, vram_off;
+    bool sys;
 };
 gpu::Vec<Retiring> g_retiring;
 constinit gpu::RangeHeap g_slab_heap;
@@ -227,7 +229,7 @@ void warn_bo_alloc(abi::IoRing& ring, const char* what, uint64_t bytes) {
     for (const GemBo& bo : g_gem_bos) {
         if (!bo.used) continue;
         ++nbo;
-        (bo.in_vram ? vram : sys) += bo.alloc_sz;
+        (bo.in_vram && !bo.sys ? vram : sys) += bo.alloc_sz;
     }
     static constexpr const char* kL[] = {" bytes=", " bos=", " vram_kib=", " sys_kib="};
     const uint64_t v[] = {bytes, nbo, vram >> 10, sys >> 10};
@@ -342,7 +344,7 @@ struct SurfaceView {
     uint32_t stride   = 0; // pixels per row
     uint32_t bpp      = 32;
     uint32_t size     = 0;
-    uint32_t vram_off = 0;
+    uint64_t vram_off = 0;
     uint8_t  tex_fmt  = 0;
     uint8_t  mip_levels = 1;
     uint32_t mip_rel[abi::kMaxTexLevels - 1]{};
@@ -664,7 +666,7 @@ void buf_read(fb::FbDev* dev, const gpusrv::BoView& v, uint32_t off, uint32_t n,
         const uint32_t h = x || left < kRow ? 1u : left / kRow < kMaxRows ? left / kRow : kMaxRows;
         const uint32_t w = h > 1u || left >= kRow - x ? kRow - x : left & ~3u;
         auto* d = reinterpret_cast<uint32_t*>(out + done);
-        if (!dev->hw_read_rect(dev, static_cast<uint32_t>(at - x), 0, kRow, x / 4u, 0, w / 4u, h, d)) break;
+        if (!dev->hw_read_rect(dev, at - x, 0, kRow, x / 4u, 0, w / 4u, h, d)) break;
         for (uint32_t i = 0; i < w / 4u * h; ++i) d[i] = abi::le32_to_cpu(d[i]);
         at += uint64_t{w} * h, done += w * h;
     }
@@ -1343,6 +1345,11 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
 
 } // namespace
 
+static void gpu_release(fb::FbDev* dev, uint64_t off, uint64_t bytes, bool sys) {
+    if (!sys) return g_vram_heap.release(off, bytes);
+    if (dev->hw_sys_give) dev->hw_sys_give(dev, off);
+}
+
 // Returns retired ranges to the heap: those whose token passed, all of them when `all` (waiting for the GPU).
 // Without the fence hooks (a lost channel withdraws them) the GPU no longer runs.
 static void vram_reap(fb::FbDev* dev, bool all) {
@@ -1354,7 +1361,7 @@ static void vram_reap(fb::FbDev* dev, bool all) {
             continue;
         }
         if (dev->hw_vram_free) dev->hw_vram_free(dev, r.vram_off, r.alloc_sz);
-        g_vram_heap.release(r.alloc, r.alloc_sz);
+        gpu_release(dev, r.alloc, r.alloc_sz, r.sys);
         g_retiring[i] = g_retiring.back();
         g_retiring.pop();
     }
@@ -1559,10 +1566,15 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
             can_access_scanout(cctx.client_pid, cctx.client_uid)) {
             bo.in_vram = true, bo.vram_off = 0; // aliases the boot scanout, not heap-owned
         } else if (want_vram && gpusrv::vram_alloc(dev, aligned, off, flippable ? dev->scanout_align : 4096u)) {
-            bo.in_vram = true, bo.alloc = off, bo.alloc_sz = aligned, bo.vram_off = static_cast<uint32_t>(off);
+            bo.in_vram = true, bo.alloc = off, bo.alloc_sz = aligned, bo.vram_off = off;
             if (is_2d) bo.flags |= abi::kGemFlagVram;
             // No data from the previous owner; drivers may also round reads up within the 4 KiB allocation.
             gpusrv::vram_zero(dev, off, aligned);
+        } else if (uint8_t* cpu = nullptr; want_vram && pipe_bo && dev->hw_sys_take && dev->hw_sys_take(dev, aligned, off, cpu)) {
+            static bool warned = false;
+            if (!warned) warned = true, warn_bo_alloc(ring, "VRAM full, BO in system memory:", aligned);
+            bo.in_vram = bo.sys = true, bo.alloc = bo.vram_off = off, bo.alloc_sz = aligned;
+            bo.pixels = reinterpret_cast<volatile uint32_t*>(cpu);
         } else if (!(req.flags & abi::kGemFlagScanout) && !((req.flags & abi::kGemFlagTexture) && (dev->pipe_tex_vram || fixed)) &&
                    slab_alloc(ring, aligned, va)) {
             static bool warned = false;
@@ -1576,7 +1588,7 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
             if (!warned) warned = true, warn_bo_alloc(ring, "BO allocation failed:", aligned);
             return;
         }
-        if (bo.in_vram) {
+        if (bo.in_vram && !bo.sys) {
             bo.pixels = dev->pixels + bo.vram_off / 4u;
         }
     } else {
@@ -1595,7 +1607,7 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
     g_gem_bos[slot] = bo;
     resp.status = 0;
     resp.handle = bo.handle, resp.width = bo.width, resp.height = bo.height, resp.pitch = bo.pitch, resp.bpp = bo.bpp;
-    resp.size = bo.size, resp.shm_id = bo.shm_id, resp.vram_off = bo.in_vram ? bo.vram_off : 0u;
+    resp.size = bo.size, resp.shm_id = bo.shm_id, resp.vram_off = bo.in_vram && !bo.sys ? static_cast<uint32_t>(bo.vram_off) : 0u;
 }
 
 int32_t gem_close(abi::IoRing& ring, fb::FbDev* dev, uint32_t pid, uint32_t handle) {
@@ -1611,7 +1623,7 @@ int32_t gem_close(abi::IoRing& ring, fb::FbDev* dev, uint32_t pid, uint32_t hand
         const uint64_t vbytes = bo.alloc_sz ? bo.alloc_sz : bo.size;
         bool deferred = false;
         if (bo.in_vram && bo.alloc_sz && dev->hw_fence && dev->hw_fence_passed)
-            if (const uint64_t token = dev->hw_fence(dev)) deferred = g_retiring.push({bo.alloc, bo.alloc_sz, token, bo.vram_off});
+            if (const uint64_t token = dev->hw_fence(dev)) deferred = g_retiring.push({bo.alloc, bo.alloc_sz, token, bo.vram_off, bo.sys});
         if (!deferred && bo.in_vram && dev->hw_vram_retire) {
             dev->hw_vram_retire(dev, bo.vram_off, vbytes);
         } else if (!deferred && bo.in_vram) {
@@ -1621,7 +1633,10 @@ int32_t gem_close(abi::IoRing& ring, fb::FbDev* dev, uint32_t pid, uint32_t hand
         if (bo.is_kmap && bo.pixels)
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, reinterpret_cast<uintptr_t>(bo.pixels),
                                                (bo.size + 4095u) & ~4095u, 0, 203));
-        if (bo.alloc_sz && !deferred) (bo.in_vram ? g_vram_heap : g_slab_heap).release(bo.alloc, bo.alloc_sz);
+        if (bo.alloc_sz && !deferred) {
+            if (bo.in_vram) gpu_release(dev, bo.alloc, bo.alloc_sz, bo.sys);
+            else g_slab_heap.release(bo.alloc, bo.alloc_sz);
+        }
         bo = GemBo{};
         return 0;
     }
@@ -2044,6 +2059,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     fb::FbDev* dev = fb::probe_fb(ring);
     g_dev = dev;
     if (dev) dev->vram_take = vram_take, dev->vram_give = vram_give, dev->mode_missing = gpusrv::mode_missing;
+    if (dev && dev->hw_sys_take) dev->sys_limit = usr::query_system_ram_bytes(ring) / 2; // the rest stays for programs
 
     static constexpr char kCtlPath[]   = "/dev/fb0/ctl";
     static constexpr char kDataPath[]  = "/dev/fb0/data";
@@ -2136,7 +2152,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     for (const GemBo& bo : g_gem_bos) {
                         if (!bo.used) continue;
                         ++nbo;
-                        (bo.in_vram ? vram : sys) += bo.alloc_sz;
+                        (bo.in_vram && !bo.sys ? vram : sys) += bo.alloc_sz;
                     }
                     app_s(" bos="), app_u(nbo), app_s(" bo_vram_kib="), app_u(vram >> 10);
                     app_s(" bo_sys_kib="), app_u(sys >> 10);

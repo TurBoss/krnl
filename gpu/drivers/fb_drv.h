@@ -88,10 +88,10 @@ struct FbDev {
     void (*hw_flush)(FbDev* self) = nullptr;
     void (*hw_wait_idle)(FbDev* self) = nullptr;
     // The BO range [vram_off, vram_off + bytes) is freed after hw_wait_idle: driver copies of it must not outlive it.
-    void (*hw_vram_free)(FbDev* self, uint32_t vram_off, uint64_t bytes) = nullptr;
+    void (*hw_vram_free)(FbDev* self, uint64_t vram_off, uint64_t bytes) = nullptr;
     // Optional, replaces hw_wait_idle and hw_vram_free when a BO goes: returns once queued GPU work no longer
     // accesses [vram_off, vram_off + bytes), with driver copies of it dropped and other surfaces left as they are.
-    void (*hw_vram_retire)(FbDev* self, uint32_t vram_off, uint64_t bytes) = nullptr;
+    void (*hw_vram_retire)(FbDev* self, uint64_t vram_off, uint64_t bytes) = nullptr;
     // Optional pair: a token (0: none now) that passes once the GPU finished the work queued so far, and its test.
     // With them a freed BO range returns to the heap (after hw_vram_free) once its token passed, without waiting.
     uint64_t (*hw_fence)(FbDev* self) = nullptr;
@@ -101,13 +101,18 @@ struct FbDev {
     void (*vram_give)(FbDev* self, uint64_t off, uint64_t bytes) = nullptr;
     // Video memory is full: returns some of what vram_take handed out, false when nothing can go.
     bool (*hw_vram_reclaim)(FbDev* self) = nullptr;
+    // Optional pair: zeroed system memory for BOs that video memory has no room for. The GPU reaches it at off, an offset
+    // like vram_off past the end of video memory; cpu is the mapping for the CPU. Given back once no GPU work uses it.
+    bool (*hw_sys_take)(FbDev* self, uint64_t bytes, uint64_t& off, uint8_t*& cpu) = nullptr;
+    void (*hw_sys_give)(FbDev* self, uint64_t off) = nullptr;
+    uint64_t sys_limit = 0; // set by gpu-srv: bytes hw_sys_take may hold at once
     bool pipe_tex_vram = false; // textures in system memory cannot be drawn with: creating one fails instead
     // Brings rectangle (x, y, w, h) of the surface at vram_off up to date for a CPU read; GPU copies stay valid.
-    bool (*hw_sync_read)(FbDev* self, uint32_t vram_off, uint32_t x, uint32_t y, uint32_t w, uint32_t h) = nullptr;
+    bool (*hw_sync_read)(FbDev* self, uint64_t vram_off, uint32_t x, uint32_t y, uint32_t w, uint32_t h) = nullptr;
     // Copies rectangle (x, y, w, h) of 32-bit texels to dst, tightly packed and in video memory byte order, after all
     // GPU work on it. The image starts level_off bytes into the surface at vram_off, its rows are pitch bytes apart.
     // False: the caller reads through the CPU mapping.
-    bool (*hw_read_rect)(FbDev* self, uint32_t vram_off, uint32_t level_off, uint32_t pitch, uint32_t x, uint32_t y,
+    bool (*hw_read_rect)(FbDev* self, uint64_t vram_off, uint32_t level_off, uint32_t pitch, uint32_t x, uint32_t y,
                          uint32_t w, uint32_t h, uint32_t* dst) = nullptr;
     // Refresh the CPU view of a host-only primary/back surface before a pixel read or SW draw.
     bool (*hw_sync_front)(FbDev* self, uint32_t vram_off, uint32_t x, uint32_t y, uint32_t w, uint32_t h) = nullptr;

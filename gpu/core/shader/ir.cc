@@ -669,14 +669,18 @@ const char* lower_gs_invocations(const Module& in, Module& out) {
     for (uint32_t i = 0; i < in.inputs.size(); ++i)
         if (in.inputs[i].sem == Sem::kInvocationId) inv = i;
     // RET inside a loop of the body leaves through a flag tested after each loop
-    bool nested_ret = false;
+    bool nested_ret = false, emit_loop = false;
+    uint32_t emits = 0;
     for (uint32_t i = 0, depth = 0; i < in.code.size(); ++i) {
         const Op op = in.code[i].op;
         depth += op == Op::kLoop, depth -= op == Op::kEndLoop;
         nested_ret = nested_ret || (op == Op::kRet && depth);
+        emits += op == Op::kEmit, emit_loop = emit_loop || (op == Op::kEmit && depth);
     }
-    const uint32_t cnt = out.temp(), cond = out.temp(), done = nested_ret ? out.temp() : 0;
-    const uint32_t c = out.imm_u(~0u, 1, n, 0);
+    // gs_max_vertices holds for each run: count where one may emit more
+    const bool counted = emit_loop || emits > in.gs_max_vertices;
+    const uint32_t cnt = out.temp(), cond = out.temp(), done = nested_ret ? out.temp() : 0, verts = counted ? out.temp() : 0;
+    const uint32_t c = out.imm_u(~0u, 1, n, 0), room = counted ? out.imm_u(in.gs_max_vertices, 0, 0, 0) : 0;
     out.emit(Op::kMov, rdst(cnt, 1), msrc(c, swz_rep(0)));
     out.emit(Op::kLoop);
     out.emit(Op::kEndPrim);
@@ -686,6 +690,7 @@ const char* lower_gs_invocations(const Module& in, Module& out) {
     out.emit(Op::kBreak);
     out.emit(Op::kEndIf);
     if (nested_ret) out.emit(Op::kMov, rdst(done, 1), msrc(c, swz_rep(3)));
+    if (counted) out.emit(Op::kMov, rdst(verts, 1), msrc(c, swz_rep(3)));
     uint32_t depth = 0;
     for (const Inst& i : in.code) {
         if (i.op == Op::kRet) {
@@ -696,6 +701,14 @@ const char* lower_gs_invocations(const Module& in, Module& out) {
         Inst t = i;
         for (Src& sr : t.src)
             if (sr.file == File::kInput && sr.index == inv && sr.rel == kNoRel) sr.file = File::kTemp, sr.index = cnt, sr.buf = 0;
+        if (counted && i.op == Op::kEmit) {
+            out.emit(Op::kULt, rdst(cond, 1), rsrc(verts, swz_rep(0)), msrc(room, swz_rep(0)));
+            out.emit(Op::kIf, {}, rsrc(cond, swz_rep(0)));
+            out.code.push(t);
+            out.emit(Op::kIAdd, rdst(verts, 1), rsrc(verts, swz_rep(0)), msrc(c, swz_rep(1)));
+            out.emit(Op::kEndIf);
+            continue;
+        }
         out.code.push(t);
         depth += i.op == Op::kLoop;
         if (i.op != Op::kEndLoop) continue;

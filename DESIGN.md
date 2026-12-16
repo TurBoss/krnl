@@ -373,11 +373,11 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
 
 ---
 
-## 14. Dynamic Virtual Memory Manager (1 GiB 4-Level Page Tables, VMA Table, `mremap`, `madvise`, Demand-Paged File `mmap`)
+## 14. Dynamic Virtual Memory Manager (4-Level Page Tables, VMA Table, `mremap`, `madvise`, Demand-Paged File `mmap`)
 
 - **Dynamic Multi-Level Page Table Allocation (`include/hal/hal.h`, `hal/x86_64/efi/hal.cc`, `kern/pmm.h`)**:
   - Added `alloc_pt_page`/`free_pt_page` callbacks to `hal::KernelCallbacks` and `aspace_query_page()` to `hal::HalOps`, and scaled 64-bit `kern::Pmm::kMaxPages` to `131072` (512 MiB at 4 KiB / 1 GiB at 8 KiB).
-  - Upgraded `hal/x86_64/efi/hal.cc` from a fixed 2 MiB static PT to a **1 GiB per-process user VA space** (`0x10_0000_0000 .. 0x10_4000_0000`) plus a dynamically allocated 16 MiB high-res FB aperture in `PDPT[65]`, allocating PD/PT pages on demand from PMM and reclaiming every PT/PD page in `aspace_destroy()`. Updated `translate_user_page()` to walk the full 4-level table.
+  - Upgraded `hal/x86_64/efi/hal.cc` from a fixed 2 MiB static PT to a **256 GiB per-process user VA space** (from `0x10_0000_0000`, `PDPT[64..319]`) plus a dynamically allocated 16 MiB high-res FB aperture behind it (device window, `PDPT[320..383]`), allocating PD/PT pages on demand from PMM and reclaiming every PT/PD page in `aspace_destroy()`. Updated `translate_user_page()` to walk the full 4-level table.
 - **Per-Task VMA Manager, `mremap`, `madvise`, Guard Pages & Demand-Paged File `mmap` (`include/abi/ring.h`, `kern/main.cc`)**:
   - Added a 32-entry per-task VMA table (`VmaKind::kAnon`, `VmaKind::kFile`) with automatic VMA splitting/shrinking on `kUnmap`, W^X `kProtect`, `kMapGuard` unmapped guard pages, VMA-aware CoW `kFork` and teardown (`free_task_vmas` on `reap_task`/`kExec`), and `pt=` dynamic PT accounting in `/proc/meminfo`.
   - Added `OpCode::kRemap` (`mremap` — in-place shrink or zero-copy VA relocation moving resident frames without copying + lazy grown tail) and `OpCode::kAdvise` (`madvise` — `kAdvDontNeed` releasing resident pages back to PMM as lazy demand-zero, and `kAdvWillNeed` prefaulting).
