@@ -839,8 +839,8 @@ GcnPipeShader* fs_for_targets(GcnDev* d, GcnPipeShader* fs, const P::State& st, 
     const uint32_t written = rt > 1u ? (1u << rt) - 1u : fs->mrt_mask;
     for (uint32_t i = 0u; i < kPipeMaxTargets; ++i)
         if (!(written >> i & 1u)) key &= ~(0xFu << (i * 4u));
-    const bool dual = dual_src(st) && fs->writes_color1;
-    if (dual) key = (key & 0xFu) | (key & 0xFu) << 4; // MRT1 in target 0's format
+    const bool dual = dual_src(st) && ((fs->mrt_mask & 1u) || fs->writes_color1);
+    if (dual) key = map_cb_fmt(st.color[0].fmt).col_fmt * 0x11u; // MRT0 and MRT1 in target 0's format
     if (!fs->mrt_mask && !dual) key = fs->col_fmt; // no colour exports to adjust
     // raster state in the code: two-sided colour inputs, the colour clamp of float and normalized targets
     // but UNORM ones, which the CB clamps
@@ -1279,7 +1279,9 @@ bool pipe_draw_supported_hook(FbDev* self, const P::State& st, const P::Draw& dr
     if (!fs) return false;
     if (const char* why = raster_refusal(st, dr.prim, fs)) return no(d, why);
     if (dual_src(st)) { // the second colour takes MRT1, target 1's slot
-        if (!fs->writes_color1) return no(d, "dual-source blending without a second colour");
+        // a shader without colours draws nothing (CB_TARGET_MASK 0)
+        if (fs->dual_src ? !(fs->mrt_mask & 2u) : (fs->mrt_mask & 1u) || fs->writes_color1)
+            return no(d, "dual-source blending export");
         for (uint32_t i = 1u; i < st.ncolor; ++i)
             if (st.color[i].valid()) return no(d, "dual-source blending with several targets");
     }
@@ -2732,10 +2734,10 @@ const char* blit_draw_refusal(const P::Surface& ds, const P::Surface& ss, uint32
     return nullptr;
 }
 
-bool blit_draw(GcnDev* d, const P::Surface& ds, const P::Rect& dr, const P::Surface& ss, const P::Rect& sr,
-               abi::PipeFilter filter, bool mirror_x, bool mirror_y) {
+// tc: source pixels at the rectangle's corners (x0, y0, x1, y1)
+bool blit_draw_tc(GcnDev* d, const P::Surface& ds, const P::Rect& dr, const P::Surface& ss, const float tc_px[4],
+                  abi::PipeFilter filter, bool scaled) {
     const bool depth = is_draw_depth(ds.fmt);
-    const bool scaled = dr.w != sr.w || dr.h != sr.h;
     P::State* st = meta_state(d);
     if (!st) return no(d, "out of memory");
     const MetaSh fs = depth ? (scaled ? kMetaSampleZ : kMetaFetchZ) : scaled ? kMetaSample : kMetaFetch;
@@ -2766,13 +2768,18 @@ bool blit_draw(GcnDev* d, const P::Surface& ds, const P::Rect& dr, const P::Surf
     // Depth and unscaled blits sample the nearest texel; linear filtering only for scaled colour
     tb.samp.min = tb.samp.mag = depth || !scaled ? abi::PipeFilter::kNearest : filter;
     tb.samp.mip = abi::PipeMipFilter::kNone, tb.samp.min_lod = tb.samp.max_lod = 0.0f;
-    float tc[4] = {static_cast<float>(sr.x + (mirror_x ? sr.w : 0u)), static_cast<float>(sr.y + (mirror_y ? sr.h : 0u)),
-                   static_cast<float>(sr.x + (mirror_x ? 0u : sr.w)), static_cast<float>(sr.y + (mirror_y ? 0u : sr.h))};
+    float tc[4] = {tc_px[0], tc_px[1], tc_px[2], tc_px[3]};
     if (scaled) {
         tc[0] /= static_cast<float>(ss.width), tc[2] /= static_cast<float>(ss.width);
         tc[1] /= static_cast<float>(ss.height), tc[3] /= static_cast<float>(ss.height);
     }
     return rect_draw(d, *st, dr, ds.width, ds.height, 0.0f, tc);
+}
+bool blit_draw(GcnDev* d, const P::Surface& ds, const P::Rect& dr, const P::Surface& ss, const P::Rect& sr,
+               abi::PipeFilter filter, bool mirror_x, bool mirror_y) {
+    const float tc[4] = {static_cast<float>(sr.x + (mirror_x ? sr.w : 0u)), static_cast<float>(sr.y + (mirror_y ? sr.h : 0u)),
+                         static_cast<float>(sr.x + (mirror_x ? 0u : sr.w)), static_cast<float>(sr.y + (mirror_y ? 0u : sr.h))};
+    return blit_draw_tc(d, ds, dr, ss, tc, filter, dr.w != sr.w || dr.h != sr.h);
 }
 
 // Nearest-texel view of memory: tiled is the DB layout (tile index 0), else LINEAR_GENERAL
@@ -3189,9 +3196,58 @@ bool ms_color_copy(GcnDev* d, const P::Surface& ds, const P::Rect& dr, const P::
     return rect_draw(d, *st, dr, ds.width, ds.height, 0.0f, tc);
 }
 
+// Single-sampled depth/stencil into the DB layout between depth formats or of one aspect (nearest texels, scaled or
+// mirrored): the depth pass and the stencil bit passes; whole copies of one format go to pipe_blit
+bool zs_convert_blit(GcnDev* d, const P::Surface& ds, const P::Surface& ss, const P::Blit& b) {
+    uint32_t aspects = b.mask & (abi::kPipeBlitDepth | abi::kPipeBlitStencil);
+    if (!P::fmt_has_stencil(ds.fmt) || !P::fmt_has_stencil(ss.fmt)) aspects &= ~abi::kPipeBlitStencil;
+    const uint32_t all = abi::kPipeBlitDepth | (P::fmt_has_stencil(ds.fmt) ? abi::kPipeBlitStencil : 0u);
+    if (!aspects || P::fmt_info(ds.fmt).kind != P::kDepth || P::fmt_info(ss.fmt).kind != P::kDepth ||
+        (ds.fmt == ss.fmt && aspects == all) || !db_layout(ds))
+        return false;
+    if (!d->ring_ready) return no(d, "no command ring");
+    GcnZsLayout l;
+    uint32_t val = FbDev::kPipeNoReasonVal;
+    if (const char* why = zs_refusal(nullptr, ds, l, val)) return no(d, why, val);
+    if (db_layout(ss) ? zs_refusal(nullptr, ss, l, val) != nullptr : ((ss.mem.vram & 255u) || (ss.pitch & 255u)))
+        return no(d, "depth blit source layout");
+    const P::BlitSpan x = P::blit_span(b, 0u, ds.width, ss.width), y = P::blit_span(b, 1u, ds.height, ss.height);
+    if (x.empty() || y.empty()) return true;
+    const P::Rect dr{x.p0, y.p0, x.p1 - x.p0, y.p1 - y.p0};
+    const float tc[4] = {x.s0, y.s0, x.s1, y.s1};
+    gcn_pipe_flush_rt(d);
+    return ms_zs_copy(d, ds, dr, ss, tc, aspects, 0u, 0u);
+}
+
+// Scaled single-sampled colour blits that the clip or the surface edges cut (no rectangles for pipe_blit): one draw
+// over the clipped pixels with the source coordinates at their ends
+bool col_span_blit(GcnDev* d, const P::Surface& dsurf, const P::Surface& ssurf, const P::Blit& b) {
+    if (!(b.mask & abi::kPipeBlitColor) || P::unscaled(b) || P::fmt_info(dsurf.fmt).kind == P::kDepth ||
+        P::fmt_info(ssurf.fmt).kind == P::kDepth)
+        return false;
+    auto lo_hi = [](int32_t a, int32_t z, int64_t& l, int64_t& h) { l = a < z ? a : z, h = a < z ? z : a; };
+    int64_t dx0, dx1, dy0, dy1, sx0, sx1, sy0, sy1;
+    lo_hi(b.dst[0], b.dst[2], dx0, dx1), lo_hi(b.dst[1], b.dst[3], dy0, dy1);
+    lo_hi(b.src[0], b.src[2], sx0, sx1), lo_hi(b.src[1], b.src[3], sy0, sy1);
+    if (dx0 >= b.clip.x && dy0 >= b.clip.y && dx1 <= int64_t{b.clip.x} + b.clip.w && dy1 <= int64_t{b.clip.y} + b.clip.h &&
+        dx1 <= dsurf.width && dy1 <= dsurf.height && sx0 >= 0 && sy0 >= 0 && sx1 <= ssurf.width && sy1 <= ssurf.height)
+        return false;
+    if (!d->ring_ready) return no(d, "no command ring");
+    const P::Surface ds = col_linear(dsurf), ss = col_linear(ssurf);
+    if (col_layout(ds) || col_layout(ss)) return no(d, "blit surface layout");
+    uint32_t val = FbDev::kPipeNoReasonVal;
+    if (const char* why = blit_draw_refusal(ds, ss, val)) return no(d, why, val);
+    const P::BlitSpan x = P::blit_span(b, 0u, ds.width, ss.width), y = P::blit_span(b, 1u, ds.height, ss.height);
+    if (x.empty() || y.empty()) return true;
+    const P::Rect dr{x.p0, y.p0, x.p1 - x.p0, y.p1 - y.p0};
+    const float tc[4] = {x.s0, y.s0, x.s1, y.s1};
+    gcn_pipe_flush_rt(d);
+    return blit_draw_tc(d, ds, dr, ss, tc, b.filter, true);
+}
+
 bool pipe_blit_region_hook(FbDev* self, const P::Surface& ds, const P::Surface& ss, const P::Blit& b) {
     GcnDev* d = gcn_dev(self);
-    if (ds.samples <= 1u && ss.samples <= 1u) return false; // pipe_blit
+    if (ds.samples <= 1u && ss.samples <= 1u) return zs_convert_blit(d, ds, ss, b) || col_span_blit(d, ds, ss, b);
     if (!d->ring_ready) return no(d, "no command ring");
     if (!P::unscaled(b)) return no(d, "scaled multisampled blit");
     if (ds.samples > 1u && ss.samples > 1u && ds.samples != ss.samples) return no(d, "multisampled blit between sample counts");
@@ -3760,7 +3816,7 @@ QueryState query_result_hook(FbDev* self, P::Query* hq, bool wait, uint64_t& val
         return q->pend.empty();
     };
     if (!collect()) {
-        if (!wait) return QueryState::kPending;
+        if (!wait && d->ring_ready) return QueryState::kPending;
         gcn_wait_idle(&d->base);
         if (!collect()) return (void)no(d, "query results lost"), QueryState::kLost;
     }
