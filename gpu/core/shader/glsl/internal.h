@@ -23,6 +23,7 @@ struct Type {
     Base ret = Base::kFloat; // component type a sampler returns
     uint32_t strct = 0;
     int32_t array = 0; // 0 none, > 0 size, -1 unsized
+    int32_t outer = 0; // the same for a dimension around array: arrays in an array of interface blocks
 
     bool operator==(const Type&) const = default;
     bool err() const { return base == Base::kError; }
@@ -33,9 +34,17 @@ struct Type {
     bool scalar() const { return !array && basic() && rows == 1 && cols == 1; }
     bool vector() const { return !array && basic() && rows > 1 && cols == 1; }
     bool matrix() const { return !array && cols > 1; }
+    // The type an index selects from an array
     Type elem() const {
         Type t = *this;
-        t.array = 0;
+        (t.outer ? t.outer : t.array) = 0;
+        return t;
+    }
+    int32_t length() const { return outer ? outer : array; }
+    uint32_t count() const { return (array > 0 ? static_cast<uint32_t>(array) : 1u) * (outer > 0 ? static_cast<uint32_t>(outer) : 1u); }
+    Type base_elem() const {
+        Type t = *this;
+        t.array = t.outer = 0;
         return t;
     }
     Type col() const {
@@ -67,8 +76,8 @@ inline Type mk_struct(uint32_t s) {
 }
 inline Type err_type() { return mk(Base::kError); }
 
-// kFragOut: user-defined fragment shader output
-enum class Qual : uint8_t { kNone, kConst, kAttribute, kUniform, kVarying, kFragOut, kIn, kOut, kInout };
+// kFragOut: user-defined fragment shader output. kGeomIn: geometry shader input, an array of one element per vertex
+enum class Qual : uint8_t { kNone, kConst, kAttribute, kUniform, kVarying, kFragOut, kIn, kOut, kInout, kGeomIn };
 
 // Built-in variables with special IR semantics
 enum class Bi : uint8_t {
@@ -79,6 +88,7 @@ enum class Bi : uint8_t {
     kAttrib,                 // VS built-in attribute; location in Symbol::loc
     kInstanceId,             // GL_ARB_draw_instanced
     kVertexId, kClipDistance, // GLSL 1.30
+    kPrimitiveIdIn, kPrimitiveId, kLayer, // GLSL 1.50
 };
 
 namespace detail {
@@ -105,6 +115,15 @@ struct Block {
     uint32_t sym = 0;       // the instance, or the first member's symbol
 };
 
+// in / out Name { ... } [instance[array]]; every member is a symbol of its own called "Name.member"
+struct IoBlock {
+    uint32_t name;
+    Qual qual = Qual::kNone;
+    int32_t array = 0;
+    bool instance = false;
+    uint32_t first = 0, count = 0; // symbols of the members
+};
+
 // Symbol flags
 constexpr uint16_t kSymInvariant = 1, kSymCentroid = 2, kSymWritten = 4, kSymGlobal = 8, kSymBuiltin = 16,
                    kSymParam = 32, kSymReadOnly = 64, kSymDynIndex = 128, kSymUsed = 256, kSymInitialized = 512,
@@ -119,15 +138,18 @@ struct Symbol {
     uint16_t flags = 0;
     uint32_t value = kNone; // const pool offset: const value or uniform initializer
     int32_t max_index = -1; // highest constant array index used
+    int32_t max_vertex = -1; // highest vertex number used, of a geometry shader input
+    bool hidden = false;     // left out of a gl_PerVertex redeclaration
     uint32_t loc = kNone;   // built-in attribute location, or layout(location) of a user input / output
     uint8_t index = 0;      // layout(index) of a fragment output
     uint32_t line = 0;
     uint32_t block = kNone, memb = kNone; // uniform block and the member declared without an instance name
+    uint32_t io_block = kNone, io_name = kNone; // interface block and the member's own name
 };
 
 enum class NK : uint8_t {
     // expressions
-    kConst, kVar, kIndex, kSwizzle, kField, kUnary, kBinary, kAssign, kCond, kComma, kAnd, kOr, kCall, kIntrin, kCtor,
+    kConst, kVar, kIndex, kSwizzle, kField, kUnary, kBinary, kAssign, kCond, kComma, kAnd, kOr, kCall, kIntrin, kCtor, kIoBlock,
     // statements
     kBlock, kDecl, kExpr, kIf, kFor, kDo, kBreak, kCont, kReturn, kDiscard, kSwitch, kCase,
 };
@@ -141,6 +163,7 @@ enum Bop : uint8_t {
 // kConst: a = const offset. kVar: a = symbol. kIndex: a base, b index. kSwizzle: a base, b packed swizzle, op count.
 // kField: a base, b member. kUnary: op, a. kBinary/kAssign: op, a, b. kCond: a ? b : c. kComma/kAnd/kOr: a, b.
 // kCall: a function, b list, c count. kIntrin: op intrinsic, b list, c count. kCtor: b list, c count.
+// kIoBlock: a interface block, b index of the instance, only until a member is selected.
 // kBlock: b list, c count. kDecl: a symbol, b initializer. kExpr: a. kIf: a cond, b then, c else.
 // kFor: a init, b cond, c step, d body. kDo: a body, b cond. kReturn: a value.
 // kSwitch: a selector, b list of statements and kCase labels, c count. kCase: a constant, kNone for default.
@@ -172,6 +195,12 @@ struct Edge {
 } // namespace detail
 
 using namespace detail;
+
+// Members of gl_PerVertex
+inline bool per_vertex_member(Bi b) {
+    return b == Bi::kPosition || b == Bi::kPointSize || b == Bi::kClipDistance || b == Bi::kClipVertex || b == Bi::kFrontColor || b == Bi::kBackColor ||
+           b == Bi::kFrontSecondaryColor || b == Bi::kBackSecondaryColor || b == Bi::kTexCoord || b == Bi::kFogFragCoord;
+}
 
 // Small string builder for diagnostics and names
 struct Str {
@@ -307,6 +336,7 @@ enum class In : uint8_t {
     kOuterProduct, kTranspose, kLessThan, kLessThanEqual, kGreaterThan, kGreaterThanEqual, kEqual, kNotEqual,
     kAny, kAll, kNot, kDFdx, kDFdy, kFwidth, kNoise1, kNoise2, kNoise3, kNoise4,
     kSinh, kCosh, kTanh, kAsinh, kAcosh, kAtanh, kTrunc, kRound, kIsnan, kIsinf, kModf, kMixSel,
+    kEmitVertex, kEndPrimitive,
     kTex, // sampling: kTex + TexMode + kTexProj + kTexOffset
     kTexelFetch = kTex + 16, kTexelFetchOffset, kTexSize,
 };
@@ -376,6 +406,7 @@ struct LowerIn {
     uint32_t nsamplers;
     Vec<char>* log;
     uint32_t sampler_lod = kNone; // Program::sampler_lod
+    const Vec<Io>* need = nullptr; // outputs the next stage reads, written as zero if the shader leaves them out
     uint32_t scalar_shadow = 0; // out: bit per sampler index read by shadow functions returning float
 };
 

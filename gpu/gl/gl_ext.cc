@@ -187,6 +187,10 @@ bool gl31() {
     return gl30() && has(kInstancing) && has(kNormWide) && has(kTexBuffer) && ubo_ok() && restart_ok() && glsl_max_version() >= 140u;
 }
 
+bool gl32() {
+    return gl31() && gs_ok() && fbo_direct(ctx()) && has(kDepthClamp) && has(kTexMs) && has(Need::kCubeFaces) && glsl_max_version() >= 150u;
+}
+
 const char* extension_string() {
     DynArray<char>& s = ctx().extensions;
     if (s.count) return s.data;

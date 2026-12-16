@@ -614,6 +614,7 @@ VkResult compile_stage(VkDevice device, PipelineCache* cache, const VkPipelineSh
     opt.stage = stage;
     opt.entry = st.pName;
     opt.cube_arrays = device->features.imageCubeArray == VK_TRUE; // ImageCubeArray needs the feature enabled
+    opt.tex_offsets = device->phys->inst->conn.pipe.features & abi::kPipeFeatTexOffset;
     Vec<gpu::shader::SpecEntry> spec;
     if (const VkSpecializationInfo* si = st.pSpecializationInfo) {
         for (uint32_t i = 0; i < si->mapEntryCount; ++i)

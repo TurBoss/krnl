@@ -90,10 +90,22 @@ struct HwCbuf {
     uint32_t bytes = 0;
 };
 
+// Resources of one shader stage
+struct StageBind {
+    HwSurf tex[eu::kMaxTexUnits];
+    gpu::pipe::Sampler samp[eu::kMaxTexUnits];
+    HwCbuf cb[gpu::pipe::kMaxCbufs];
+};
+
+// Draws counting what passes them: samples, primitives after the last vertex stage, primitives streamed out
+enum CountKind : uint32_t { kCountSamples, kCountGenerated, kCountWritten, kCountKinds };
+
 // Complete hardware state of one draw; pipe draws and internal rect draws both build one.
 struct DrawSetup {
     const struct XeShader* vs = nullptr;
     const struct XeShader* fs = nullptr;
+    const struct XeShader* gs = nullptr;  // optional
+    gpu::shader::GsPrim gs_in = gpu::shader::GsPrim::kPoints, gs_out = gpu::shader::GsPrim::kPoints;
     HwSurf rt[gpu::pipe::kMaxTargets];
     bool rt_alpha_one[gpu::pipe::kMaxTargets] = {}; // format without alpha: destination alpha reads 1
     uint32_t nrt = 0;
@@ -106,11 +118,10 @@ struct DrawSetup {
     gpu::pipe::Viewport vp;
     bool scissor_en = false;
     gpu::pipe::Rect scissor;
-    uint32_t fb_width = 1, fb_height = 1, samples = 1;
+    uint32_t fb_width = 1, fb_height = 1, samples = 1, layers = 1;
     gpu::pipe::Multisample ms;
-    HwSurf tex[gpu::pipe::kGfxStages][eu::kMaxTexUnits];
-    gpu::pipe::Sampler samp[gpu::pipe::kGfxStages][eu::kMaxTexUnits];
-    HwCbuf cb[gpu::pipe::kGfxStages][gpu::pipe::kMaxCbufs];
+    StageBind stage[gpu::pipe::kGfxStages];
+    const StageBind* gs_stage = nullptr;  // with gs
     HwVb vb[gpu::pipe::kMaxVertexBuffers];
     HwElem elem[gpu::pipe::kMaxAttribs];  // by VS input location
     bool elem_valid[gpu::pipe::kMaxAttribs] = {};
@@ -119,16 +130,18 @@ struct DrawSetup {
     bool edge_flags = false;
     gpu::pipe::StreamOut so;              // addr of its buffers in so_addr
     uint64_t so_addr[abi::kPipeMaxStreamBuffers] = {};
+    uint64_t so_offset[abi::kPipeMaxStreamBuffers] = {}; // GPU address of the dword that keeps the write position
     uint64_t ib_addr = 0;
     uint32_t ib_size = 0, ib_bytes = 0;
     bool ib_restart = false;
     uint32_t restart_index = 0;
     gpu::pipe::Draw draw;
-    bool count = false;                   // samples passed advance PS_DEPTH_COUNT
-    uint64_t count_begin = 0, count_end = 0; // GPU addresses of its value before and after the draw (0: not stored)
+    struct {
+        uint64_t begin = 0, end = 0; // GPU addresses of the value before and after the draw, 0: not stored, not counted
+    } count[kCountKinds];
 };
 
-// Counter values at the begin and end of one occlusion query interval, complete once seqno passed.
+// Counter values at the begin and end of one interval of a draw query, complete once seqno passed.
 struct QuerySlot {
     uint64_t gtt = 0, lmem = 0;
     uint32_t seqno = 0;
@@ -141,6 +154,7 @@ struct XeQuery {
     bool fence = false;                   // kFence: only the completion
     bool stamp = false;                   // kTimestamp: the end value alone, near the clock's value expected
     uint64_t expected = 0;
+    uint8_t kind = kCountKinds;           // queries of draws: what they count
     uint32_t end_seqno = 0; // last work before the end: results become available in submission order
     uint32_t blt_seqno = 0; // of the blitter, for fences
     uint64_t total = 0;
@@ -154,6 +168,8 @@ struct Shadow {
     gpu::pipe::PipeFmt fmt = gpu::pipe::PipeFmt::kNone;
     uint32_t width = 0, height = 0, depth = 1, levels = 1, dim = 2, serial = 0;
     uint32_t src_pitch = 0;   // linear row pitch (all but textures)
+    uint32_t layers = 1, qpitch = 0; // targets with several layers: rows from one to the next in the shadow
+    uint64_t layer_stride = 0;       // and bytes in the linear texels
     Mem mem;                  // shadow storage (GPU only)
     uint32_t pitch = 0;
     ShadowKind kind = ShadowKind::kTexture;
@@ -162,6 +178,13 @@ struct Shadow {
     uint32_t last_use = 0;    // draw serial, for eviction
     uint32_t small_reads = 0; // since the last write (colour)
 };
+
+// Entry sizes the URB is divided by, in rows of 512 bits or 4 VUE slots, the same for all draws of a batch
+struct UrbRows {
+    uint32_t vs = 8, gs = 0; // gs 0: without a geometry shader
+    bool holds(const UrbRows& r) const { return vs >= r.vs && gs >= r.gs; }
+};
+inline constexpr uint32_t kMaxVsRows = 16, kMaxGsRows = 512;
 
 // Consecutive draws into the same targets share a batch that is submitted when anything else needs the engine.
 // Small writes to memory the open draws do not touch run before them, from a batch of their own.
@@ -172,6 +195,7 @@ struct OpenDraws {
     Batch writes, draws;
     bool open = false;
     uint32_t nrt = 0, samples = 1;
+    UrbRows urb;
     HwSurf rt[gpu::pipe::kMaxTargets], depth, stencil;
     bool has_depth = false, has_stencil = false;
     gpu::Vec<Range> reads;   // textures and buffers
@@ -195,18 +219,20 @@ struct Render {
     XeShader *rect_vs = nullptr, *rect_sample = nullptr, *rect_fetch = nullptr, *rect_const = nullptr,
              *rect_mono = nullptr, *rect_zs = nullptr;
     XeShader* rect_resolve[4] = {}; // by log2(samples) - 1, created on first use
-    Mem scratch[2];               // shader scratch memory per stage (VS, PS), grown on demand
-    uint32_t scratch_thread[2] = {}; // bytes per thread, a power of two
-    XeQuery* query = nullptr;     // open samples interval
+    Mem scratch[3];               // shader scratch memory per stage (VS, PS, GS), grown on demand
+    uint32_t scratch_thread[3] = {}; // bytes per thread, a power of two
+    XeQuery* query[kCountKinds] = {}; // open intervals of draw queries
+    struct StreamPos {
+        uint64_t start, end; // of the stream buffer
+        QuerySlot pos;
+    };
+    gpu::Vec<StreamPos> stream_pos; // where draws that append to stream buffers go on, these do not overlap
     uint32_t clock_hz = 0;        // timestamp frequency
     uint64_t clock_ticks = 0, clock_cpu_us = 0; // a timestamp extended to 64 bits and the CPU time it belongs to
     gpu::Vec<QuerySlot> qfree;
     int8_t d16 = -1;              // D16 workaround registers as last programmed (-1 unknown)
     bool ok = false;
 };
-
-// URB partition: every VS entry is kUrbRows 512-bit rows (4 VUE slots each), fixed for all draws.
-inline constexpr uint32_t kUrbRows = 8, kMaxVueSlots = 4 * kUrbRows;
 
 // render.cc
 bool render_init(Device& d);
@@ -223,7 +249,7 @@ void shader_destroy(Device& d, XeShader* s);
 
 // render_state.cc: full pipeline state and the draw command of one DrawSetup
 // next: follows another draw into the same targets in this batch, the state they share is kept
-bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next = false);
+bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next = false, const UrbRows& rows = {});
 void emit_finish(Batch& b); // ends a batch of draws
 bool scratch_ready(Device& d, const DrawSetup& s);
 // Stores rows of dwords at a GPU address after all earlier work; va, pitch and row are multiples of 4
@@ -241,6 +267,13 @@ uint32_t fmt_vtx(gpu::pipe::PipeFmt f);
 bool fmt_render(gpu::pipe::PipeFmt f);
 bool fmt_filter(gpu::pipe::PipeFmt f);
 uint32_t fmt_uint_alias(uint32_t bytes);
+
+// One layer of a render target with several
+inline HwSurf layer_of(HwSurf s, uint32_t layer) {
+    s.addr += uint64_t{layer} * s.pitch * s.qpitch * (s.interleaved || s.samples == 1 ? 1 : s.samples);
+    s.bytes /= s.depth, s.depth = 1;
+    return s;
+}
 
 // render_shadow.cc: Y-tiled colour / depth / stencil and Intel mip layout copies of linear gpu::pipe surfaces
 bool depth_supported(Device& d, const gpu::pipe::Surface& zs);
@@ -284,6 +317,7 @@ bool blit_region(Device& d, const gpu::pipe::Surface& dst, const gpu::pipe::Surf
 
 // render_query.cc
 void query_hook(Device& d);
+bool slot_alloc(Device& d, QuerySlot& s); // 16 bytes of GPU and CPU visible memory, returned to Render::qfree
 void timestamp(Batch& b, uint64_t addr); // render_state.cc: stores the time the commands before it completed
 
 // render_rect.cc: internal rectangle draws

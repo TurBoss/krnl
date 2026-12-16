@@ -78,6 +78,29 @@ typedef struct __GLsync* GLsync;
 #define GL_QUADS          0x0007u
 #define GL_QUAD_STRIP     0x0008u
 #define GL_POLYGON        0x0009u
+// GL 3.2: geometry shaders
+#define GL_LINES_ADJACENCY          0x000Au
+#define GL_LINE_STRIP_ADJACENCY     0x000Bu
+#define GL_TRIANGLES_ADJACENCY      0x000Cu
+#define GL_TRIANGLE_STRIP_ADJACENCY 0x000Du
+#define GL_GEOMETRY_SHADER          0x8DD9u
+#define GL_GEOMETRY_VERTICES_OUT    0x8916u
+#define GL_GEOMETRY_INPUT_TYPE      0x8917u
+#define GL_GEOMETRY_OUTPUT_TYPE     0x8918u
+#define GL_MAX_GEOMETRY_TEXTURE_IMAGE_UNITS     0x8C29u
+#define GL_MAX_GEOMETRY_UNIFORM_COMPONENTS      0x8DDFu
+#define GL_MAX_GEOMETRY_OUTPUT_VERTICES         0x8DE0u
+#define GL_MAX_GEOMETRY_TOTAL_OUTPUT_COMPONENTS 0x8DE1u
+#define GL_MAX_VERTEX_OUTPUT_COMPONENTS         0x9122u
+#define GL_MAX_GEOMETRY_INPUT_COMPONENTS        0x9123u
+#define GL_MAX_GEOMETRY_OUTPUT_COMPONENTS       0x9124u
+#define GL_MAX_FRAGMENT_INPUT_COMPONENTS        0x9125u
+#define GL_CONTEXT_PROFILE_MASK                 0x9126u
+#define GL_CONTEXT_CORE_PROFILE_BIT             0x00000001u
+#define GL_CONTEXT_COMPATIBILITY_PROFILE_BIT    0x00000002u
+#define GL_PROGRAM_POINT_SIZE                   0x8642u
+#define GL_FRAMEBUFFER_ATTACHMENT_LAYERED       0x8DA7u
+#define GL_FRAMEBUFFER_INCOMPLETE_LAYER_TARGETS 0x8DA8u
 
 // Clear buffer bits
 #define GL_DEPTH_BUFFER_BIT   0x00000100u
@@ -496,6 +519,7 @@ GLboolean      glIsEnabledIndexedEXT(GLenum target, GLuint index);
 void           glColorMaskIndexedEXT(GLuint buf, GLboolean r, GLboolean g, GLboolean b, GLboolean a);
 void           glGetBooleanIndexedvEXT(GLenum target, GLuint index, GLboolean* data);
 void           glGetIntegerIndexedvEXT(GLenum target, GLuint index, GLint* data);
+void           glGetInteger64i_v(GLenum target, GLuint index, GLint64* data);
 void           glBlendEquationiARB(GLuint buf, GLenum mode);
 void           glBlendEquationSeparateiARB(GLuint buf, GLenum modeRGB, GLenum modeAlpha);
 void           glBlendFunciARB(GLuint buf, GLenum src, GLenum dst);
@@ -656,6 +680,7 @@ void      glGetBufferPointerv(GLenum target, GLenum pname, GLvoid** params);
 GLboolean glIsBuffer(GLuint buffer);
 void      glGetBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, GLvoid* data);
 void      glGetBufferParameteriv(GLenum target, GLenum pname, GLint* params);
+void      glGetBufferParameteri64v(GLenum target, GLenum pname, GLint64* params);
 
 // GL 1.4 / 1.5 entry points
 void      glBlendFuncSeparate(GLenum sfactorRGB, GLenum dfactorRGB, GLenum sfactorAlpha, GLenum dfactorAlpha);
@@ -1181,6 +1206,7 @@ void   glGetVertexAttribPointerv(GLuint index, GLenum pname, GLvoid** pointer);
 #define GL_MAX_UNIFORM_BUFFER_BINDINGS        0x8A2F
 #define GL_MAX_UNIFORM_BLOCK_SIZE             0x8A30
 #define GL_MAX_COMBINED_VERTEX_UNIFORM_COMPONENTS 0x8A31
+#define GL_MAX_COMBINED_GEOMETRY_UNIFORM_COMPONENTS 0x8A32
 #define GL_MAX_COMBINED_FRAGMENT_UNIFORM_COMPONENTS 0x8A33
 #define GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT    0x8A34
 #define GL_ACTIVE_UNIFORM_BLOCK_MAX_NAME_LENGTH 0x8A35
@@ -1199,6 +1225,7 @@ void   glGetVertexAttribPointerv(GLuint index, GLenum pname, GLvoid** pointer);
 #define GL_UNIFORM_BLOCK_ACTIVE_UNIFORMS      0x8A42
 #define GL_UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES 0x8A43
 #define GL_UNIFORM_BLOCK_REFERENCED_BY_VERTEX_SHADER 0x8A44
+#define GL_UNIFORM_BLOCK_REFERENCED_BY_GEOMETRY_SHADER 0x8A45
 #define GL_UNIFORM_BLOCK_REFERENCED_BY_FRAGMENT_SHADER 0x8A46
 #define GL_INVALID_INDEX                      0xFFFFFFFFu
 #define GL_MAX_DEPTH_TEXTURE_SAMPLES          0x910F
@@ -1363,6 +1390,7 @@ void   glFramebufferTexture2D(GLenum target, GLenum attachment, GLenum textarget
 void   glFramebufferTexture3D(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level,
                               GLint zoffset);
 void   glFramebufferTextureLayer(GLenum target, GLenum attachment, GLuint texture, GLint level, GLint layer);
+void   glFramebufferTexture(GLenum target, GLenum attachment, GLuint texture, GLint level);
 void   glFramebufferRenderbuffer(GLenum target, GLenum attachment, GLenum rbtarget, GLuint renderbuffer);
 void   glGetFramebufferAttachmentParameteriv(GLenum target, GLenum attachment, GLenum pname, GLint* params);
 GLenum glCheckFramebufferStatus(GLenum target);

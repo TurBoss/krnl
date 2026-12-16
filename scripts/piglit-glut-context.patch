@@ -6,12 +6,26 @@ Tests that list both a core and a compatibility version skip when the core versi
 
 Try the compatibility version next, as the waffle framework does.
 
+Keep the viewport of piglit_init() in the first reshape, the X11 framework does not touch it either:
+
+  sample 0 position incorrect (x axis): observed 0.000000, expected 0.375000
+
 Signed-off-by: René Rebe <rene@exactco.de>
 
 --- a/tests/util/piglit-framework-gl/piglit_glut_framework.c
 +++ b/tests/util/piglit-framework-gl/piglit_glut_framework.c
-@@ -174,6 +174,9 @@ default_reshape_func(int w, int h)
- 	glViewport(0, 0, w, h);
+@@ -168,12 +168,17 @@ default_reshape_func(int w, int h)
+ 		piglit_report_result(PIGLIT_WARN);
+ 	}
+ 
++	/* The first call follows piglit_init(), which may have set its own viewport */
++	if (w != piglit_width || h != piglit_height)
++		glViewport(0, 0, w, h);
++
+ 	piglit_width = w;
+ 	piglit_height = h;
+-
+-	glViewport(0, 0, w, h);
  }
  
 +/** The core version was not available, the window has a compatibility context */
@@ -20,7 +34,7 @@ Signed-off-by: René Rebe <rene@exactco.de>
  static void
  error_func(const char *fmt, va_list ap)
  {
-@@ -268,6 +271,22 @@ init_glut(void)
+@@ -268,6 +273,22 @@ init_glut(void)
  #endif
  
  	glut_fw.window = glutCreateWindow("Piglit");
@@ -43,7 +57,7 @@ Signed-off-by: René Rebe <rene@exactco.de>
  
  	glutDisplayFunc(display);
  	glutReshapeFunc(default_reshape_func);
-@@ -326,7 +345,7 @@ check_gl_version(const struct piglit_gl_
+@@ -326,7 +347,7 @@ check_gl_version(const struct piglit_gl_
  {
  	int actual_version = piglit_get_gl_version();
  

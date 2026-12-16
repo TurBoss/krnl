@@ -6,6 +6,7 @@
 // (src/gallium/drivers/iris/iris_state.c). Field values follow iris / anv / isl unless noted.
 
 #include "render.h"
+#include "regs.h"
 #include "xe_genxml.h"
 
 namespace fb::xe {
@@ -20,7 +21,8 @@ using namespace gx;
 constexpr uint32_t kMocs = 10;
 // DG1 (Mesa intel_device_info.c): 546 VS threads, 768 KB URB in 8 L3 banks, 32 KB push constants
 constexpr uint32_t kVsThreads = 546, kPsThreadsPerPsd = 63, kUrbKb = 768, kL3Banks = 8, kPushKb = 32;
-constexpr uint32_t kVsUrbMin = 64, kVsUrbMax = 3576;
+constexpr uint32_t kGsThreads = 336;
+constexpr uint32_t kVsUrbMin = 64, kVsUrbMax = 3576, kGsUrbMin = 16, kGsUrbMax = 1548;
 constexpr uint32_t kEdgeVb = 30;       // vertex buffer slot of the polygon edge flags
 constexpr uint32_t kConstVb = 31;       // vertex buffer slot of constant attributes and the SGVS element
 static_assert(P::kMaxVertexBuffers <= kEdgeVb);
@@ -46,17 +48,31 @@ float roundf_(float v) {
     return static_cast<float>(static_cast<int32_t>(v >= 0 ? v + 0.5f : v - 0.5f));
 }
 
-// Mesa intel_get_urb_config with only the VS active: entries for kUrbRows-row entries.
-uint32_t vs_urb_entries() {
-    const uint32_t chunks_total = (kUrbKb - 4 * kL3Banks) / 8, push_chunks = kPushKb / 8;
-    const uint32_t entry_bytes = 64 * kUrbRows;
-    uint32_t chunks = (kVsUrbMin * entry_bytes + 8191) / 8192;
-    const uint32_t wants = (kVsUrbMax * entry_bytes + 8191) / 8192 - chunks;
-    const uint32_t room = chunks_total - push_chunks - chunks;
-    chunks += room < wants ? room : wants;
-    uint32_t n = chunks * 8192 / entry_bytes;
-    if (n > kVsUrbMax) n = kVsUrbMax;
-    return kUrbRows < 9 ? n & ~7u : n;
+// The URB behind the push constants in chunks of 8 KB: vertex, then geometry shader entries
+struct UrbSplit {
+    uint32_t vs = 0, gs = 0, vs_start = 0, gs_start = 0;
+};
+
+// Each stage gets its minimum and a share of the rest by what it could use (intel_get_urb_config).
+UrbSplit urb_split(const UrbRows& rows) {
+    struct Stage {
+        uint32_t rows, min, max;
+        uint32_t chunks(uint32_t n) const { return (n * rows * 64 + 8191) / 8192; }
+        uint32_t entries(uint32_t c) const {
+            uint32_t n = c * 8192 / (rows * 64);
+            n = n < max ? n : max;
+            return rows < 9 ? n & ~7u : n;
+        }
+    };
+    const uint32_t gs_rows = rows.gs;
+    const Stage vs{rows.vs, kVsUrbMin, kVsUrbMax}, gs{gs_rows, kGsUrbMin, kGsUrbMax};
+    uint32_t nv = vs.chunks(vs.min), ng = gs_rows ? gs.chunks(gs.min) : 0;
+    const uint32_t wv = vs.chunks(vs.max) - nv, wg = gs_rows ? gs.chunks(gs.max) - ng : 0;
+    uint32_t room = (kUrbKb - 4 * kL3Banks - kPushKb) / 8 - nv - ng;
+    room = room < wv + wg ? room : wv + wg;
+    const uint32_t more = (wv * room + (wv + wg) / 2) / (wv + wg);
+    nv += more, ng += room - more;
+    return {vs.entries(nv), gs_rows ? gs.entries(ng) : 0, kPushKb / 8, kPushKb / 8 + (gs_rows ? nv : 0)};
 }
 
 template <class T> uint32_t* put_cmd(Batch& b, const T& s) {
@@ -91,6 +107,24 @@ void depth_count(Batch& b, uint64_t addr) {
     put_cmd(b, pc);
 }
 
+// Stores a 64-bit counter of the command streamer once the work before it is done (iris_query.c write_value)
+void store_counter(Batch& b, uint32_t reg, uint64_t addr) {
+    PIPE_CONTROL pc;
+    pc.CommandStreamerStallEnable = pc.StallAtPixelScoreboard = true;
+    put_cmd(b, pc);
+    for (uint32_t k = 0; k < 8; k += 4) {
+        MI_STORE_REGISTER_MEM m;
+        m.RegisterAddress = reg + k, m.MemoryAddress = addr + k;
+        put_cmd(b, m);
+    }
+}
+
+void store_count(Batch& b, uint32_t kind, uint64_t addr) {
+    if (!addr) return;
+    if (kind == kCountSamples) depth_count(b, addr);
+    else store_counter(b, kind == kCountGenerated ? reg::kClInvocationCount : reg::kSoNumPrimsWritten0, addr);
+}
+
 void lri(Batch& b, uint32_t reg, uint32_t v) {
     MI_LOAD_REGISTER_IMM l;
     l.RegisterOffset = reg, l.DataDWord = v;
@@ -107,6 +141,7 @@ void fill_rss(uint32_t* p, const HwSurf& h, bool rt) {
         r.SurfaceFormat = 215; // R32_UINT (isl_null_fill_state)
         r.TileMode = RENDER_SURFACE_STATE::YMAJOR;
         r.Width = h.width - 1, r.Height = h.height - 1;
+        r.Depth = r.RenderTargetViewExtent = h.depth - 1, r.SurfaceArray = h.depth > 1;
         r.pack(p);
         return;
     }
@@ -139,7 +174,7 @@ void fill_rss(uint32_t* p, const HwSurf& h, bool rt) {
     r.SurfaceArray = h.type != kSurftype3D && layers > 1; // Wa_1806565034
     if (rt) {
         r.MIPCountLOD = h.lod, r.MinimumArrayElement = h.layer;
-        r.Depth = r.RenderTargetViewExtent = 0;
+        r.Depth = r.RenderTargetViewExtent = h.depth - 1;
     } else {
         r.MIPCountLOD = h.levels - 1, r.SurfaceMinLOD = h.min_lod, r.MinimumArrayElement = h.layer;
         r.Depth = h.type == kSurftypeCube ? h.depth / 6 - 1 : h.depth - 1;
@@ -218,6 +253,7 @@ void fill_sampler(uint32_t* p, const P::Sampler& s, const HwSurf& t, uint32_t bo
     if (s.compare != abi::kPipeNone) x.ShadowFunction = cmp_func(static_cast<abi::PipeCompare>(s.compare), kShadowCmp);
     x.LODPreClampMode = SAMPLER_STATE::CLAMP_MODE_OGL;
     x.MinLOD = clampf(s.min_lod, 0.0f, kHwMaxLod), x.MaxLOD = clampf(s.max_lod, 0.0f, kHwMaxLod);
+    if (s.mip == abi::PipeMipFilter::kNone && x.MinLOD > 0.0f) x.MinLOD = 0.0f, x.MagModeFilter = x.MinModeFilter; // always the base level
     x.TextureLODBias = clampf(s.lod_bias, -16.0f, 15.0f);
     if (t.type == kSurftypeCube && !s.cube_faces) {
         // seamless cube filtering, all coordinates in CUBE mode (i965 genX_state_upload.c)
@@ -321,14 +357,19 @@ uint32_t topology(abi::PipePrim p) {
     case abi::PipePrim::kQuads: return 7;      // _3DPRIM_QUADLIST
     case abi::PipePrim::kQuadStrip: return 8;  // _3DPRIM_QUADSTRIP
     case abi::PipePrim::kPolygon: return 0x0e; // _3DPRIM_POLYGON
+    case abi::PipePrim::kLinesAdj: return 9;   // _3DPRIM_LINELIST_ADJ and following
+    case abi::PipePrim::kLineStripAdj: return 10;
+    case abi::PipePrim::kTrianglesAdj: return 11;
+    case abi::PipePrim::kTriangleStripAdj: return 12;
     }
     return 4;
 }
 
 bool points_or_lines(const DrawSetup& s) {
+    if (s.gs) return s.gs_out != S::GsPrim::kTriangles || s.rs.poly_front != abi::PipePolyMode::kFill || s.rs.poly_back != abi::PipePolyMode::kFill;
     const abi::PipePrim p = s.draw.prim;
     if (p == abi::PipePrim::kPoints || p == abi::PipePrim::kLines || p == abi::PipePrim::kLineLoop ||
-        p == abi::PipePrim::kLineStrip)
+        p == abi::PipePrim::kLineStrip || p == abi::PipePrim::kLinesAdj || p == abi::PipePrim::kLineStripAdj)
         return true;
     return s.rs.poly_front != abi::PipePolyMode::kFill || s.rs.poly_back != abi::PipePolyMode::kFill;
 }
@@ -409,9 +450,9 @@ bool push_constants(Batch& b, const eu::Program& p, const HwCbuf* cb, const uint
 }
 
 // Surface states and binding table of one stage.
-bool stage_surfaces(Batch& b, const DrawSetup& s, uint32_t stage, const eu::Program& p, uint32_t null_ss,
+bool stage_surfaces(Batch& b, const DrawSetup& s, const StageBind& bind, const eu::Program& p, uint32_t null_ss,
                     StageState& st) {
-    const bool fs = stage == 1;
+    const bool fs = p.stage == S::Stage::kFragment;
     for (uint32_t i = 0; i < st.nbt; ++i) b.state[st.bt / 4 + i] = null_ss;
     if (fs)
         for (uint32_t i = 0; i < s.nrt && i < st.nbt; ++i) {
@@ -427,14 +468,14 @@ bool stage_surfaces(Batch& b, const DrawSetup& s, uint32_t stage, const eu::Prog
         uint32_t* q = nullptr;
         const uint32_t off = b.alloc(64, 64, &q);
         if (!q) return false;
-        fill_rss(q, s.tex[stage][u], false);
-        if (s.tex[stage][u].local) b.reloc_state(off + 32, true);
+        fill_rss(q, bind.tex[u], false);
+        if (bind.tex[u].local) b.reloc_state(off + 32, true);
         b.state[st.bt / 4 + eu::kBtTex + u] = off;
     }
     for (uint32_t k = 0; k < p.pull.size(); ++k) {
-        const uint16_t bind = p.pull[k];
-        if (bind >= P::kMaxCbufs) continue;
-        const HwCbuf& c = s.cb[stage][bind];
+        const uint16_t n = p.pull[k];
+        if (n >= P::kMaxCbufs) continue;
+        const HwCbuf& c = bind.cb[n];
         if (!c.bytes || (!c.cpu && !c.addr)) continue;
         uint64_t addr = c.addr;
         uint32_t data = 0;
@@ -460,7 +501,7 @@ bool stage_surfaces(Batch& b, const DrawSetup& s, uint32_t stage, const eu::Prog
     for (uint32_t u = 0; u < n; ++u) {
         if (!(p.tex_mask >> u & 1)) continue;
         SAMPLER_BORDER_COLOR_STATE bc;
-        const float* c = s.samp[stage][u].border;
+        const float* c = bind.samp[u].border;
         bc.BorderColorFloatRed = c[0], bc.BorderColorFloatGreen = c[1];
         bc.BorderColorFloatBlue = c[2], bc.BorderColorFloatAlpha = c[3];
         border[u] = b.state_of(bc, 64);
@@ -469,7 +510,7 @@ bool stage_surfaces(Batch& b, const DrawSetup& s, uint32_t stage, const eu::Prog
     st.samplers = b.alloc(16 * n, 32, &q);
     if (!q) return false;
     for (uint32_t u = 0; u < n; ++u)
-        if (p.tex_mask >> u & 1) fill_sampler(&b.state[st.samplers / 4 + 4 * u], s.samp[stage][u], s.tex[stage][u], border[u]);
+        if (p.tex_mask >> u & 1) fill_sampler(&b.state[st.samplers / 4 + 4 * u], bind.samp[u], bind.tex[u], border[u]);
     return !b.oom;
 }
 
@@ -485,7 +526,7 @@ bool emit_streamout(Batch& b, const DrawSetup& s, const eu::Program& vs) {
     const P::StreamOut& so = s.so;
     if (!so.nbuf) {
         T3DSTATE_STREAMOUT off;
-        off.RenderingDisable = s.rs.flags & abi::kPipeRsDiscard;
+        off.RenderingDisable = (s.rs.flags & abi::kPipeRsDiscard) && !s.count[kCountGenerated].end;
         put_cmd(b, off);
         return !b.oom;
     }
@@ -495,7 +536,9 @@ bool emit_streamout(Batch& b, const DrawSetup& s, const eu::Program& vs) {
         if (i < so.nbuf && so.buf[i].mem.size) {
             x.SOBufferEnable = true, x.MOCS = kMocs;
             x.SurfaceBaseAddress = s.so_addr[i], x.SurfaceSize = static_cast<uint32_t>(so.buf[i].mem.size / 4 - 1);
-            x.StreamOffsetWriteEnable = true, x.StreamOffset = 0;
+            // all ones: go on from the position the hardware stored
+            x.StreamOffsetWriteEnable = true, x.StreamOffset = so.append ? 0xffffffffu : 0;
+            x.StreamOutputBufferOffsetAddressEnable = true, x.StreamOutputBufferOffsetAddress = s.so_offset[i];
         }
         put_cmd(b, x);
     }
@@ -516,6 +559,7 @@ bool emit_streamout(Batch& b, const DrawSetup& s, const eu::Program& vs) {
         uint32_t first = d.first;
         int32_t slot = vue_slot(vs, {d.sem, d.index});
         if (d.sem == S::Sem::kPosition) slot = 1;
+        if (d.sem == S::Sem::kLayer) slot = vs.layer ? 0 : -1, first = 1; // header dword
         if (d.sem == S::Sem::kPointSize) slot = vs.point_size ? 0 : -1, first = 3;
         e.HoleFlag = slot < 0, e.RegisterIndex = slot < 0 ? 0 : static_cast<uint32_t>(slot);
         e.ComponentMask = ((1u << d.count) - 1) << (slot < 0 ? 0 : first);
@@ -536,7 +580,8 @@ bool emit_streamout(Batch& b, const DrawSetup& s, const eu::Program& vs) {
     put_cmd(b, pc);
     T3DSTATE_STREAMOUT x;
     x.SOFunctionEnable = x.SOStatisticsEnable = true;
-    x.RenderingDisable = s.rs.flags & abi::kPipeRsDiscard;
+    // Without rendering nothing reaches the clipper, whose counter the primitive query reads; it discards then
+    x.RenderingDisable = (s.rs.flags & abi::kPipeRsDiscard) && !s.count[kCountGenerated].end;
     x.ReorderMode = s.rs.flags & abi::kPipeRsFlatFirst ? T3DSTATE_STREAMOUT::LEADING : T3DSTATE_STREAMOUT::TRAILING;
     x.Stream0VertexReadLength = (vs.vue_slots + 1) / 2 - 1;
     x.Buffer0SurfacePitch = so.buf[0].stride, x.Buffer1SurfacePitch = so.nbuf > 1 ? so.buf[1].stride : 0;
@@ -545,7 +590,7 @@ bool emit_streamout(Batch& b, const DrawSetup& s, const eu::Program& vs) {
     return !b.oom;
 }
 
-void emit_sbe(Batch& b, const DrawSetup& s, const eu::Program& vs, const eu::Program& fs) {
+bool emit_sbe(Batch& b, const DrawSetup& s, const eu::Program& vs, const eu::Program& fs) {
     T3DSTATE_SBE sbe;
     T3DSTATE_SBE_SWIZ sw;
     uint32_t nattr = static_cast<uint32_t>(fs.fs_inputs.size());
@@ -556,22 +601,38 @@ void emit_sbe(Batch& b, const DrawSetup& s, const eu::Program& vs, const eu::Pro
         sw.Attribute[0].ComponentOverrideZ = sw.Attribute[0].ComponentOverrideW = true;
         sw.Attribute[0].ConstantSource = SF_OUTPUT_ATTRIBUTE_DETAIL::CONST_0000;
     }
-    int32_t last = 2;
-    for (uint32_t k = 0; k < fs.fs_inputs.size() && k < 16; ++k) {
+    // The attributes are read from 32 slots at most
+    int32_t first = static_cast<int32_t>(fs.fs_first_slot);
+    if (!first) {
+        for (const eu::FsInput& in : fs.fs_inputs)
+            if (const int32_t slot = vue_slot(vs, in); slot >= 0 && (!first || slot < first)) first = slot;
+        first = first ? first & ~1 : 2;
+    }
+    int32_t last = first;
+    for (uint32_t k = 0; k < fs.fs_inputs.size(); ++k) {
         const eu::FsInput& in = fs.fs_inputs[k];
-        SF_OUTPUT_ATTRIBUTE_DETAIL& a = sw.Attribute[k];
+        if (in.hole) continue;
+        SF_OUTPUT_ATTRIBUTE_DETAIL none; // attributes without swizzle are placed where they are read
+        SF_OUTPUT_ATTRIBUTE_DETAIL& a = k < eu::kSwizAttrs ? sw.Attribute[k] : none;
         if (in.flat) sbe.ConstantInterpolationEnable |= 1u << k;
         if (in.sem == S::Sem::kPointCoord) {
             sbe.PointSpriteTextureCoordinateEnable |= 1u << k;
             continue;
         }
         const int32_t slot = vue_slot(vs, in);
+        if (slot < 0 && in.sem == S::Sem::kPrimitiveId) {
+            sbe.PrimitiveIDOverrideAttributeSelect = k;
+            sbe.PrimitiveIDOverrideComponentX = sbe.PrimitiveIDOverrideComponentY = true;
+            sbe.PrimitiveIDOverrideComponentZ = sbe.PrimitiveIDOverrideComponentW = true;
+            continue;
+        }
         if (slot < 0) {
             a.ComponentOverrideX = a.ComponentOverrideY = a.ComponentOverrideZ = a.ComponentOverrideW = true;
             a.ConstantSource = SF_OUTPUT_ATTRIBUTE_DETAIL::CONST_0001_FLOAT;
             continue;
         }
-        a.SourceAttribute = static_cast<uint32_t>(slot - 2);
+        a.SourceAttribute = static_cast<uint32_t>(slot - first);
+        if (k >= eu::kSwizAttrs && slot != first + static_cast<int32_t>(k)) return false;
         const bool facing = (s.rs.flags & abi::kPipeRsTwoSide) && in.sem == S::Sem::kColor &&
                             vue_slot(vs, {S::Sem::kBackColor, in.index}) == slot + 1;
         if (facing) a.SwizzleSelect = SF_OUTPUT_ATTRIBUTE_DETAIL::INPUTATTR_FACING;
@@ -580,13 +641,15 @@ void emit_sbe(Batch& b, const DrawSetup& s, const eu::Program& vs, const eu::Pro
     sbe.AttributeSwizzleEnable = true;
     sbe.NumberofSFOutputAttributes = nattr;
     sbe.ForceVertexURBEntryReadOffset = sbe.ForceVertexURBEntryReadLength = true;
-    sbe.VertexURBEntryReadOffset = 1;
-    sbe.VertexURBEntryReadLength = static_cast<uint32_t>(last - 2) / 2 + 1;
+    if (last - first >= 32) return false;
+    sbe.VertexURBEntryReadOffset = static_cast<uint32_t>(first) / 2;
+    sbe.VertexURBEntryReadLength = static_cast<uint32_t>(last - first) / 2 + 1;
     sbe.PointSpriteTextureCoordinateOrigin =
         s.rs.flags & abi::kPipeRsPointSpriteLowerLeft ? T3DSTATE_SBE::LOWERLEFT : T3DSTATE_SBE::UPPERLEFT;
     for (uint32_t& f : sbe.AttributeActiveComponentFormat) f = T3DSTATE_SBE::ACTIVE_COMPONENT_XYZW;
     put_cmd(b, sbe);
     put_cmd(b, sw);
+    return true;
 }
 
 void emit_vertex_fetch(Batch& b, const DrawSetup& s, const eu::Program& vs) {
@@ -697,10 +760,10 @@ void emit_vertex_fetch(Batch& b, const DrawSetup& s, const eu::Program& vs) {
 // Grows the stages' scratch memory to what the bound programs need; runs before the draw batch is built.
 // The hardware indexes it by thread ID: max_vs_threads, and 128 per PSD for 8 subslices (intel_device_info.c).
 bool scratch_ready(Device& d, const DrawSetup& s) {
-    constexpr uint32_t kIds[2] = {kVsThreads, 128 * 8};
+    constexpr uint32_t kIds[3] = {kVsThreads, 128 * 8, kGsThreads};
     Render& r = *d.r3d;
-    const uint32_t need[2] = {s.vs->prog.scratch, s.fs->prog.scratch};
-    for (uint32_t k = 0; k < 2; ++k) {
+    const uint32_t need[3] = {s.vs->prog.scratch, s.fs->prog.scratch, s.gs ? s.gs->prog.scratch : 0};
+    for (uint32_t k = 0; k < 3; ++k) {
         if (need[k] <= r.scratch_thread[k]) continue;
         uint32_t bytes = 1024;
         while (bytes < need[k]) bytes *= 2;
@@ -716,15 +779,21 @@ bool scratch_ready(Device& d, const DrawSetup& s) {
     return true;
 }
 
-bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next) {
+bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows& rows) {
     Render& r = *d.r3d;
-    if (!s.vs || !s.fs) return false;
+    if (!s.vs || !s.fs || (s.gs && (!s.gs_stage || s.gs->prog.gs_entry_rows > rows.gs)) ||
+        s.vs->prog.vue_slots > 4 * rows.vs)
+        return false;
     const eu::Program& vs = s.vs->prog;
     const eu::Program& fs = s.fs->prog;
-    StageState st[2];
+    const eu::Program* gs = s.gs ? &s.gs->prog : nullptr;
+    const eu::Program& last = gs ? *gs : vs; // feeds stream output, the clipper and the fragment shader
+    const UrbSplit urb = urb_split(rows);
+    StageState st[3]; // VS, PS, GS
 
     // binding tables first: their pointers are 64 KB offsets from the surface state base
     st[0].nbt = bt_entries(vs, false, 0), st[1].nbt = bt_entries(fs, true, s.nrt);
+    if (gs) st[2].nbt = bt_entries(*gs, false, 0);
     for (StageState& x : st) {
         uint32_t* q = nullptr;
         x.bt = b.alloc((x.nbt ? x.nbt : 1) * 4, 32, &q);
@@ -737,7 +806,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next) {
     }
     HwSurf null_surf;
     null_surf.type = kSurftypeNull;
-    null_surf.width = s.fb_width, null_surf.height = s.fb_height;
+    null_surf.width = s.fb_width, null_surf.height = s.fb_height, null_surf.depth = s.layers;
     uint32_t* nq = nullptr;
     const uint32_t null_ss = b.alloc(64, 64, &nq);
     if (!nq) return false;
@@ -832,15 +901,21 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next) {
     put_cmd(b, ccp);
     put_cmd(b, vpp);
 
-    // URB: VS only (intel_get_urb_config)
     if (!next) {
         T3DSTATE_URB_VS u;
-        u.VSNumberofURBEntries = vs_urb_entries(), u.VSURBEntryAllocationSize = kUrbRows - 1;
-        u.VSURBStartingAddress = kPushKb / 8;
+        u.VSNumberofURBEntries = urb.vs, u.VSURBEntryAllocationSize = rows.vs - 1;
+        u.VSURBStartingAddress = urb.vs_start;
         put_cmd(b, u);
-        put_cmd(b, T3DSTATE_URB_HS{});
-        put_cmd(b, T3DSTATE_URB_DS{});
-        put_cmd(b, T3DSTATE_URB_GS{});
+        T3DSTATE_URB_HS h; // disabled stages start in the valid range too
+        h.HSURBStartingAddress = urb.vs_start;
+        put_cmd(b, h);
+        T3DSTATE_URB_DS ds;
+        ds.DSURBStartingAddress = urb.vs_start;
+        put_cmd(b, ds);
+        T3DSTATE_URB_GS g;
+        g.GSNumberofURBEntries = urb.gs, g.GSURBEntryAllocationSize = rows.gs ? rows.gs - 1 : 0;
+        g.GSURBStartingAddress = urb.gs_start;
+        put_cmd(b, g);
     }
 
     const bool multisample = s.samples > 1 && (s.rs.flags & abi::kPipeRsMultisample);
@@ -884,7 +959,9 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next) {
         const bool ll = s.rs.flags & abi::kPipeRsFragCoordLowerLeft;
         const uint32_t fdrv[4] = {fbits(ll ? -1.0f : 1.0f), fbits(ll ? static_cast<float>(s.fb_height) : 0.0f), 0, 0};
         bool copied = false;
-        if (!push_constants(b, vs, s.cb[0], vdrv, st[0].push, copied) || !push_constants(b, fs, s.cb[1], fdrv, st[1].push, copied))
+        if (!push_constants(b, vs, s.stage[0].cb, vdrv, st[0].push, copied) ||
+            !push_constants(b, fs, s.stage[1].cb, fdrv, st[1].push, copied) ||
+            (gs && !push_constants(b, *gs, s.gs_stage->cb, fdrv, st[2].push, copied)))
             return false;
         if (copied) {
             // the copies above must land before the constant fetch
@@ -898,7 +975,10 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next) {
         if (uint32_t* x = put_cmd(b, cv); x && vs.push_regs) b.reloc_cmd(x + 9);
         put_cmd(b, T3DSTATE_CONSTANT_HS{});
         put_cmd(b, T3DSTATE_CONSTANT_DS{});
-        put_cmd(b, T3DSTATE_CONSTANT_GS{});
+        T3DSTATE_CONSTANT_GS cg;
+        const uint32_t gs_push = gs ? gs->push_regs : 0;
+        if (gs_push) cg.MOCS = kMocs, cg.ConstantBody.ReadLength[3] = gs_push, cg.ConstantBody.Buffer[3] = st[2].push;
+        if (uint32_t* x = put_cmd(b, cg); x && gs_push) b.reloc_cmd(x + 9);
         T3DSTATE_CONSTANT_PS cp;
         cp.MOCS = kMocs;
         cp.ConstantBody.ReadLength[3] = fs.push_regs, cp.ConstantBody.Buffer[3] = fs.push_regs ? st[1].push : 0;
@@ -906,11 +986,17 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next) {
     }
 
     // surfaces, binding tables, samplers
-    if (!stage_surfaces(b, s, 0, vs, null_ss, st[0]) || !stage_surfaces(b, s, 1, fs, null_ss, st[1])) return false;
+    if (!stage_surfaces(b, s, s.stage[0], vs, null_ss, st[0]) || !stage_surfaces(b, s, s.stage[1], fs, null_ss, st[1])) return false;
+    if (gs && !stage_surfaces(b, s, *s.gs_stage, *gs, null_ss, st[2])) return false;
     {
         T3DSTATE_BINDING_TABLE_POINTERS_VS bv;
         bv.PointertoVSBindingTable = st[0].bt;
         put_cmd(b, bv);
+        if (gs) {
+            T3DSTATE_BINDING_TABLE_POINTERS_GS bg;
+            bg.PointertoGSBindingTable = st[2].bt;
+            put_cmd(b, bg);
+        }
         T3DSTATE_BINDING_TABLE_POINTERS_PS bp;
         bp.PointertoPSBindingTable = st[1].bt;
         put_cmd(b, bp);
@@ -923,6 +1009,11 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next) {
             T3DSTATE_SAMPLER_STATE_POINTERS_VS sv;
             sv.PointertoVSSamplerState = st[0].samplers;
             put_cmd(b, sv);
+        }
+        if (st[2].nsamp) {
+            T3DSTATE_SAMPLER_STATE_POINTERS_GS sg;
+            sg.PointertoGSSamplerState = st[2].samplers;
+            put_cmd(b, sg);
         }
         if (st[1].nsamp) {
             T3DSTATE_SAMPLER_STATE_POINTERS_PS sps;
@@ -941,7 +1032,8 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next) {
     put_cmd(b, sm);
 
     // shader stages
-    const uint32_t clip_written = (vs.clip_slots & 1 ? 0x0fu : 0) | (vs.clip_slots & 2 ? 0xf0u : 0);
+    const bool last_pv = !(s.rs.flags & abi::kPipeRsFlatFirst);
+    const uint32_t clip_written = (last.clip_slots & 1 ? 0x0fu : 0) | (last.clip_slots & 2 ? 0xf0u : 0);
     const uint32_t clip_mask = s.rs.clip_mask & clip_written;
     {
         T3DSTATE_VS x;
@@ -955,15 +1047,36 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next) {
             x.PerThreadScratchSpace = scratch_code(r.scratch_thread[0]);
             x.ScratchSpaceBasePointer = r.scratch[0].gtt;
         }
-        x.UserClipDistanceClipTestEnableBitmask = clip_mask;
+        if (!gs) x.UserClipDistanceClipTestEnableBitmask = clip_mask;
         put_cmd(b, x);
         put_cmd(b, T3DSTATE_HS{});
         put_cmd(b, T3DSTATE_TE{});
         put_cmd(b, T3DSTATE_DS{});
-        put_cmd(b, T3DSTATE_GS{});
-        if (!emit_streamout(b, s, vs)) return false;
+        T3DSTATE_GS g;
+        if (gs) {
+            g.KernelStartPointer = s.gs->ksp;
+            g.BindingTableEntryCount = st[2].nbt, g.SamplerCount = sampler_count(st[2].nsamp);
+            g.Enable = g.StatisticsEnable = g.IncludeVertexHandles = true, g.IncludePrimitiveID = gs->gs_prim_id;
+            g.DispatchMode = T3DSTATE_GS::DISPATCH_MODE_SIMD8, g.MaximumNumberofThreads = kGsThreads - 1;
+            g.DispatchGRFStartRegisterForURBData = gs->grf_start & 15, g.DispatchGRFStartRegisterForURBData54 = gs->grf_start >> 4;
+            g.ExpectedVertexCount = S::gs_prim_vertices(s.gs_in);
+            g.OutputTopology = s.gs_out == S::GsPrim::kPoints ? 1 : s.gs_out == S::GsPrim::kLines ? 3 : 5; // list or strips
+            g.OutputVertexSize = (gs->vue_slots + 1) / 2 * 2 - 1;
+            g.ControlDataFormat = s.gs_out == S::GsPrim::kPoints ? T3DSTATE_GS::SID : T3DSTATE_GS::CUT;
+            g.ControlDataHeaderSize = gs->gs_ctl_hwords;
+            g.StaticOutput = gs->gs_fixed, g.StaticOutputVertexCount = gs->gs_fixed ? gs->gs_vertices : 0;
+            g.ReorderMode = last_pv ? T3DSTATE_GS::TRAILING : T3DSTATE_GS::LEADING;
+            const uint32_t out = (gs->vue_slots + 1) / 2 - 1;
+            g.VertexURBEntryOutputReadOffset = 1, g.VertexURBEntryOutputLength = out ? out : 1;
+            g.UserClipDistanceClipTestEnableBitmask = clip_mask;
+            if (gs->scratch) {
+                g.PerThreadScratchSpace = scratch_code(r.scratch_thread[2]);
+                g.ScratchSpaceBasePointer = r.scratch[2].gtt;
+            }
+        }
+        put_cmd(b, g);
+        if (!emit_streamout(b, s, last)) return false;
     }
-    const bool last_pv = !(s.rs.flags & abi::kPipeRsFlatFirst);
     {
         T3DSTATE_CLIP c;
         c.ClipEnable = c.EarlyCullEnable = c.GuardbandClipTestEnable = c.StatisticsEnable = true;
@@ -972,7 +1085,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next) {
         c.MinimumPointWidth = kMinPointSize, c.MaximumPointWidth = 255.875f;
         c.UserClipDistanceClipTestEnableBitmask = clip_mask, c.ForceUserClipDistanceClipTestEnableBitmask = true;
         c.NonPerspectiveBarycentricEnable = (fs.bary_mask & kBaryNonPersp) != 0;
-        c.ForceZeroRTAIndexEnable = true;
+        c.ForceZeroRTAIndexEnable = s.layers == 1 || !last.layer;
         if (s.rs.flags & abi::kPipeRsDiscard) c.ClipMode = T3DSTATE_CLIP::CLIPMODE_REJECT_ALL;
         c.TriangleStripListProvokingVertexSelect = last_pv ? 2 : 0;
         c.TriangleFanProvokingVertexSelect = last_pv ? 2 : 1;
@@ -1000,10 +1113,10 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next) {
         sf.LineEndCapAntialiasingRegionWidth = smooth ? T3DSTATE_SF::_10pixels : T3DSTATE_SF::_05pixels;
         const float width = smooth || multisample ? s.rs.line_width : roundf_(s.rs.line_width);
         sf.LineWidth = width < 1.5f && !multisample ? 0.0f : minf(width, kMaxLineWidth); // 0: one pixel wide (iris get_line_width)
-        const bool prog_ps = (s.rs.flags & abi::kPipeRsProgPointSize) && vs.point_size;
+        const bool prog_ps = (s.rs.flags & abi::kPipeRsProgPointSize) && last.point_size;
         sf.PointWidthSource = prog_ps ? T3DSTATE_SF::Vertex : T3DSTATE_SF::State;
         sf.PointWidth = clampf(s.rs.point_size, kMinPointSize, kMaxPointSize);
-        sf.DerefBlockSize = vs_urb_entries() < 192 ? T3DSTATE_SF::PerPolyDerefMode : T3DSTATE_SF::BlockDerefSize32;
+        sf.DerefBlockSize = gs || urb.vs < 192 ? T3DSTATE_SF::PerPolyDerefMode : T3DSTATE_SF::BlockDerefSize32;
         sf.TriangleStripListProvokingVertexSelect = last_pv ? 2 : 0;
         sf.TriangleFanProvokingVertexSelect = last_pv ? 2 : 1;
         sf.LineStripListProvokingVertexSelect = last_pv ? 1 : 0;
@@ -1011,7 +1124,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next) {
     }
     {
         T3DSTATE_WM wm;
-        wm.StatisticsEnable = s.count;
+        wm.StatisticsEnable = s.count[kCountSamples].end != 0;
         wm.BarycentricInterpolationMode = fs.bary_mask;
         wm.ForceThreadDispatchEnable = fs.kills ? T3DSTATE_WM::ForceON : 0;
         wm.PointRasterizationRule = T3DSTATE_WM::RASTRULE_UPPER_RIGHT;
@@ -1035,7 +1148,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next) {
             put_cmd(b, pc);
         }
     }
-    emit_sbe(b, s, vs, fs);
+    if (!emit_sbe(b, s, last, fs)) return false;
     {
         T3DSTATE_PS x;
         x.KernelStartPointer0 = s.fs->ksp;
@@ -1136,6 +1249,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next) {
             db.SurfaceType = T3DSTATE_DEPTH_BUFFER::SURFTYPE_2D, db.SurfaceFormat = s.depth.format;
             db.Width = s.depth.width - 1, db.Height = s.depth.height - 1, db.SurfacePitch = s.depth.pitch - 1;
             db.SurfaceBaseAddress = s.depth.addr, db.DepthWriteEnable = true;
+            db.Depth = db.RenderTargetViewExtent = s.depth.depth - 1, db.SurfaceQPitch = s.depth.qpitch >> 2;
         } else {
             db.SurfaceType = T3DSTATE_DEPTH_BUFFER::SURFTYPE_NULL, db.SurfaceFormat = T3DSTATE_DEPTH_BUFFER::D32_FLOAT;
         }
@@ -1146,6 +1260,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next) {
             sb.SurfaceType = T3DSTATE_STENCIL_BUFFER::SURFTYPE_2D, sb.StencilWriteEnable = true;
             sb.Width = s.stencil.width - 1, sb.Height = s.stencil.height - 1, sb.SurfacePitch = s.stencil.pitch - 1;
             sb.SurfaceBaseAddress = s.stencil.addr, sb.MOCS = kMocs;
+            sb.Depth = sb.RenderTargetViewExtent = s.stencil.depth - 1, sb.SurfaceQPitch = s.stencil.qpitch >> 2;
         } else {
             sb.SurfaceType = T3DSTATE_STENCIL_BUFFER::SURFTYPE_NULL;
         }
@@ -1180,7 +1295,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next) {
         ib.BufferStartingAddress = s.ib_addr, ib.BufferSize = s.ib_size;
         put_cmd(b, ib);
     }
-    if (s.count_begin) depth_count(b, s.count_begin);
+    for (uint32_t k = 0; k < kCountKinds; ++k) store_count(b, k, s.count[k].begin);
     {
         T3DPRIMITIVE p;
         p.PrimitiveTopologyType = topology(s.draw.prim);
@@ -1196,8 +1311,8 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next) {
         pc.PostSyncOperation = PIPE_CONTROL::WriteImmediateData;
         pipe_control(b, pc, scratch);
     }
-    if (s.count_end) depth_count(b, s.count_end);
-    if (st[0].bt >= 0x10000 || st[1].bt >= 0x10000) return false;
+    for (uint32_t k = 0; k < kCountKinds; ++k) store_count(b, k, s.count[k].end);
+    if (st[0].bt >= 0x10000 || st[1].bt >= 0x10000 || st[2].bt >= 0x10000) return false;
     return !b.oom;
 }
 

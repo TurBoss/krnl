@@ -128,9 +128,9 @@ void forget(Device& d, size_t k) {
     r.shadows.pop();
 }
 
-HwSurf linear_view(const Device& d, const Shadow& s, const Aspect& a) {
+HwSurf linear_view(const Device& d, const Shadow& s, const Aspect& a, uint32_t layer) {
     HwSurf h;
-    h.addr = pool_va(d, s.src.vram), h.format = a.linear, h.integer = true;
+    h.addr = pool_va(d, s.src.vram) + layer * s.layer_stride, h.format = a.linear, h.integer = true;
     h.width = s.width, h.height = s.height, h.pitch = s.src_pitch;
     return h;
 }
@@ -139,43 +139,46 @@ HwSurf tiled_view(const Shadow& s, const Aspect& a) {
     HwSurf h;
     h.addr = s.mem.gtt, h.format = a.view, h.integer = true, h.tiled_y = true;
     h.width = s.width, h.height = s.height, h.pitch = s.pitch;
+    if (s.layers > 1) h.depth = s.layers, h.qpitch = s.qpitch;
     return h;
+}
+
+// All layers of a target between its linear texels, of which a shadow has some channels, and the Y tiles
+bool copy_target(Device& d, const Shadow& s, bool upload) {
+    Aspect a;
+    if (!aspect(s.fmt, s.kind, a)) return false;
+    bool blt = s.kind == ShadowKind::kColor && d.blt_tiled;
+    const HwSurf all = tiled_view(s, a);
+    gpu::Vec<CopyRect> list;
+    for (uint32_t l = 0; l < s.layers; ++l) {
+        const HwSurf linear = linear_view(d, s, a, l), tiled = layer_of(all, l);
+        const BltSurf bl{linear.addr, linear.pitch}, bt{tiled.addr, tiled.pitch, true};
+        if (blt && (blt = blt_copy(d, a.bytes, upload ? bt : bl, 0, 0, upload ? bl : bt, 0, 0, s.width, s.height))) continue;
+        CopyRect c;
+        c.dst = upload ? tiled : linear, c.src = upload ? linear : tiled;
+        if (upload) c.src.swizzle[0] = static_cast<uint8_t>(4 + a.channel); // SCS_RED ..
+        else if (a.channel) c.src.swizzle[a.channel] = 4;
+        c.w = s.width, c.h = s.height;
+        if (!upload) c.mask = a.mask;
+        if (!list.push(c)) return false;
+    }
+    return list.empty() || rect_copies(d, list.data(), static_cast<uint32_t>(list.size()));
 }
 
 // Y-tiled shadow -> its channels of the linear texels.
 bool resolve(Device& d, Shadow& s) {
     if (s.src_valid) return true;
-    Aspect a;
-    if (!aspect(s.fmt, s.kind, a)) return false;
-    const bool color = s.kind == ShadowKind::kColor;
-    if (!color || !d.blt_tiled ||
-        !blt_copy(d, a.bytes, {pool_va(d, s.src.vram), s.src_pitch}, 0, 0, {s.mem.gtt, s.pitch, true}, 0, 0, s.width, s.height)) {
-        CopyRect c;
-        c.dst = linear_view(d, s, a), c.src = tiled_view(s, a);
-        if (a.channel) c.src.swizzle[a.channel] = 4; // SCS_RED
-        c.w = s.width, c.h = s.height, c.mask = a.mask;
-        if (!rect_copies(d, &c, 1)) return false;
-    }
+    if (!copy_target(d, s, false)) return false;
     s.src_valid = true;
-    if (color) s.shadow_valid = false; // linear until the next full clear
+    if (s.kind == ShadowKind::kColor && s.layers == 1) s.shadow_valid = false; // linear until the next full clear
     for (Shadow* t : d.r3d->shadows)
-        if ((t->kind == ShadowKind::kTexture || t->kind == ShadowKind::kColor) && t->src_valid && overlaps(t->src, s.src))
+        if ((t->kind == ShadowKind::kTexture || t->kind == ShadowKind::kColor || t->kind == s.kind) && t != &s && t->src_valid &&
+            overlaps(t->src, s.src))
             t->shadow_valid = false;
     return true;
 }
 
-// Linear texels -> Y-tiled depth or stencil shadow.
-bool upload_zs(Device& d, Shadow& s) {
-    Aspect a;
-    if (!aspect(s.fmt, s.kind, a)) return false;
-    CopyRect c;
-    c.dst = tiled_view(s, a), c.src = linear_view(d, s, a);
-    c.src.swizzle[0] = static_cast<uint8_t>(4 + a.channel);
-    c.w = s.width, c.h = s.height;
-    if (!rect_copies(d, &c, 1)) return false;
-    s.shadow_valid = true;
-    return true;
-}
+bool upload_target(Device& d, Shadow& s) { return s.shadow_valid = copy_target(d, s, true); }
 
 // Linear texture levels / layers -> Intel layout.
 bool upload_tex(Device& d, Shadow& s, const P::Texture& t) {
@@ -256,13 +259,27 @@ bool resolve_range(Device& d, const P::Mem& m, const Shadow* except = nullptr) {
     return true;
 }
 
+// The same for one kind: other surfaces may hold some of the layers of m
+bool resolve_kind(Device& d, const P::Mem& m, ShadowKind kind, const Shadow* except) {
+    for (Shadow* s : d.r3d->shadows)
+        if (s != except && s->kind == kind && !s->src_valid && overlaps(s->src, m) && !resolve(d, *s)) return false;
+    return true;
+}
+
+// Is s the shadow of z?
+bool same_target(const Shadow& s, const P::Surface& z) {
+    return s.width == z.width && s.height == z.height && s.src_pitch == z.pitch && s.layers == z.layers &&
+           (z.layers == 1 || s.layer_stride == z.layer_stride);
+}
+
 // The size of one Y tile is 128 bytes x 32 rows (isl_tiled_memcpy.c); the pitch is a multiple of 128.
 Shadow* create_tiled(Device& d, const P::Surface& z, ShadowKind kind, uint32_t bytes) {
     const uint32_t pitch = align(z.width * bytes, 128), rows = align(z.height, 32);
-    Shadow* s = create(d, z.mem, uint64_t{pitch} * rows);
+    Shadow* s = create(d, z.mem, uint64_t{pitch} * rows * z.layers);
     if (!s) return nullptr;
     s->fmt = z.fmt, s->width = z.width, s->height = z.height, s->src_pitch = z.pitch;
     s->pitch = pitch, s->kind = kind;
+    s->layers = z.layers, s->layer_stride = z.layer_stride, s->qpitch = rows;
     return s;
 }
 
@@ -340,19 +357,24 @@ bool zs_target(Device& d, const P::Surface& zs, ShadowKind kind, bool write, boo
     if (zs.samples > 1) return ms_target(d, zs, kind, out);
     if (!aspect(zs.fmt, kind, a)) return false;
     Shadow* s = find(d, zs.mem.vram, kind);
-    if (s && (s->fmt != zs.fmt || s->width != zs.width || s->height != zs.height || s->src_pitch != zs.pitch)) {
+    if (s && (s->fmt != zs.fmt || !same_target(*s, zs))) {
         if (!resolve(d, *s)) return false;
         drop(d, s);
         s = nullptr;
     }
+    if (!resolve_kind(d, zs.mem, kind, s)) return false;
     if (!s) {
         s = create_tiled(d, zs, kind, a.bytes);
         if (!s) return false;
     }
     s->last_use = r.serial;
     if (discard) s->shadow_valid = true;
-    if (!s->shadow_valid && !upload_zs(d, *s)) return false;
-    if (write) s->src_valid = false;
+    if (!s->shadow_valid && !upload_target(d, *s)) return false;
+    if (write) {
+        s->src_valid = false;
+        for (Shadow* t : r.shadows)
+            if (t != s && t->kind == kind && overlaps(t->src, zs.mem)) t->shadow_valid = false;
+    }
     out = tiled_view(*s, a);
     out.format = a.hw, out.integer = false;
     return true;
@@ -384,19 +406,23 @@ bool color_target(Device& d, const P::Surface& s, bool discard, HwSurf& out) {
     if (s.samples > 1) return ms_target(d, s, ShadowKind::kColor, out);
     const uint32_t bytes = P::fmt_info(s.fmt).bytes;
     Shadow* t = find(d, s.mem.vram, ShadowKind::kColor);
-    const bool fits = t && t->src_pitch == s.pitch && t->width == s.width && t->height == s.height &&
-                      P::fmt_info(t->fmt).bytes == bytes;
-    const bool tiled = worth_tiling(d, s) && fmt_uint_alias(bytes) != kNoSurfaceFormat && (discard || (fits && t->shadow_valid));
+    const bool fits = t && same_target(*t, s) && P::fmt_info(t->fmt).bytes == bytes;
+    const bool layered = s.layers > 1; // the surface state needs aligned rows between layers: always in Y tiles
+    const bool tiled = (layered || worth_tiling(d, s)) && fmt_uint_alias(bytes) != kNoSurfaceFormat &&
+                       (layered || discard || (fits && t->shadow_valid));
+    if (layered && !tiled) return false;
     out = rt_surf(d, s);
     if (!resolve_range(d, s.mem, tiled && fits ? t : nullptr)) return false;
     if (!tiled) return true;
     if (!fits) {
         if (t) drop(d, t);
-        if (!(t = create_tiled(d, s, ShadowKind::kColor, bytes))) return true; // no memory: linear
+        if (!(t = create_tiled(d, s, ShadowKind::kColor, bytes))) return !layered; // no memory: linear
     }
+    if (layered && !discard && !t->shadow_valid && !upload_target(d, *t)) return false;
     t->last_use = d.r3d->serial;
     t->shadow_valid = true, t->src_valid = false, t->small_reads = 0;
     out.addr = t->mem.gtt, out.pitch = t->pitch, out.tiled_y = true;
+    if (layered) out.depth = t->layers, out.qpitch = t->qpitch;
     return true;
 }
 
@@ -412,7 +438,11 @@ bool depth_clear(Device& d, const P::Surface& zs, const P::Rect& r, bool depth, 
         if ((depth && !zs_target(d, zs, ShadowKind::kDepth, true, full, t)) ||
             (sten && !zs_target(d, zs, ShadowKind::kStencil, true, false, st)))
             return false;
-        return rect_clear_zs(d, depth ? &t : nullptr, z, sten ? &st : nullptr, smask, sval, r);
+        for (uint32_t l = 0; l < zs.layers; ++l) {
+            const HwSurf tl = layer_of(t, l), sl = layer_of(st, l);
+            if (!rect_clear_zs(d, depth ? &tl : nullptr, z, sten ? &sl : nullptr, smask, sval, r)) return false;
+        }
+        return true;
     }
     if (depth) {
         Aspect a;
@@ -428,11 +458,15 @@ bool depth_clear(Device& d, const P::Surface& zs, const P::Rect& r, bool depth, 
             c[0] = v & 0xff, c[1] = v >> 8 & 0xff, c[2] = v >> 16 & 0xff;
         }
         t.format = a.view, t.integer = true;
-        if (!rect_clear_color(d, t, r, c, 0xf)) return false;
+        for (uint32_t l = 0; l < zs.layers; ++l)
+            if (!rect_clear_color(d, layer_of(t, l), r, c, 0xf)) return false;
     }
     if (smask && has_stencil(zs)) {
         if (!zs_target(d, zs, ShadowKind::kStencil, true, full && smask == 0xff, t)) return false;
-        if (!rect_clear_zs(d, nullptr, 0, &t, smask, sval, r)) return false;
+        for (uint32_t l = 0; l < zs.layers; ++l) {
+            const HwSurf tl = layer_of(t, l);
+            if (!rect_clear_zs(d, nullptr, 0, &tl, smask, sval, r)) return false;
+        }
     }
     return true;
 }
@@ -507,6 +541,13 @@ void shadows_free(Device& d, const P::Mem& m) {
     Render& r = *d.r3d;
     for (size_t k = r.shadows.size(); k-- > 0;)
         if (overlaps(r.shadows[k]->src, m)) forget(d, k);
+    for (size_t k = r.stream_pos.size(); k-- > 0;) {
+        const uint64_t start = pool_va(d, m.vram);
+        if (r.stream_pos[k].start >= start + m.size || r.stream_pos[k].end <= start) continue;
+        (void)r.qfree.push(r.stream_pos[k].pos);
+        r.stream_pos[k] = r.stream_pos.back();
+        r.stream_pos.pop();
+    }
 }
 
 bool before_gpu_read(Device& d, const P::Mem& m) { return resolve_range(d, m); }

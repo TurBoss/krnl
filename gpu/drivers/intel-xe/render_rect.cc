@@ -258,7 +258,7 @@ bool rect_clear_color(Device& d, const HwSurf& dst, const P::Rect& r, const uint
     const float tc[4] = {};
     DrawSetup& s = rb.begin(dst, r, tc, d.r3d->rect_const);
     s.blend[0].color_mask = mask;
-    s.cb[1][0].cpu = reinterpret_cast<const uint8_t*>(c), s.cb[1][0].bytes = 16;
+    s.stage[1].cb[0].cpu = reinterpret_cast<const uint8_t*>(c), s.stage[1].cb[0].bytes = 16;
     return rb.draw() && rb.flush();
 }
 
@@ -298,9 +298,9 @@ bool rect_resolve(Device& d, const HwSurf& dst, const P::Rect& dr, const HwSurf&
     const float y0 = static_cast<float>(sr.y), y1 = static_cast<float>(sr.y + sr.h);
     const float tc[4] = {mirror_x ? x1 : x0, mirror_y ? y1 : y0, mirror_x ? x0 : x1, mirror_y ? y0 : y1};
     DrawSetup& s = rb.begin(dst, dr, tc, fs);
-    HwSurf& t = s.tex[1][0] = src;
+    HwSurf& t = s.stage[1].tex[0] = src;
     t.samples = 1, t.depth = samples; // the samples are slices of an array
-    s.samp[1][0].min = s.samp[1][0].mag = abi::PipeFilter::kNearest, s.samp[1][0].mip = abi::PipeMipFilter::kNone;
+    s.stage[1].samp[0].min = s.stage[1].samp[0].mag = abi::PipeFilter::kNearest, s.stage[1].samp[0].mip = abi::PipeMipFilter::kNone;
     return rb.draw() && rb.flush();
 }
 
@@ -322,9 +322,9 @@ bool rect_copy_zs(Device& d, const ZsCopy& c) {
                            static_cast<int32_t>(c.r.y + c.r.h)};
     DrawSetup& s = rb.begin(c.dst, r, tc, d.r3d->rect_zs);
     s.blend[0].color_mask = c.mask;
-    s.cb[1][0].cpu = reinterpret_cast<const uint8_t*>(k), s.cb[1][0].bytes = sizeof(k);
-    s.tex[1][0] = c.src;
-    s.samp[1][0].min = s.samp[1][0].mag = abi::PipeFilter::kNearest, s.samp[1][0].mip = abi::PipeMipFilter::kNone;
+    s.stage[1].cb[0].cpu = reinterpret_cast<const uint8_t*>(k), s.stage[1].cb[0].bytes = sizeof(k);
+    s.stage[1].tex[0] = c.src;
+    s.stage[1].samp[0].min = s.stage[1].samp[0].mag = abi::PipeFilter::kNearest, s.stage[1].samp[0].mip = abi::PipeMipFilter::kNone;
     return rb.draw() && rb.flush();
 }
 
@@ -342,8 +342,8 @@ bool rect_blit(Device& d, const HwSurf& dst, const P::Rect& dr, const HwSurf& sr
         tc[1] /= static_cast<float>(src.height), tc[3] /= static_cast<float>(src.height);
     }
     DrawSetup& s = rb.begin(dst, dr, tc, fetch ? d.r3d->rect_fetch : d.r3d->rect_sample);
-    s.tex[1][0] = src;
-    P::Sampler& sm = s.samp[1][0];
+    s.stage[1].tex[0] = src;
+    P::Sampler& sm = s.stage[1].samp[0];
     sm.wrap[0] = sm.wrap[1] = sm.wrap[2] = abi::PipeWrap::kClampToEdge;
     sm.min = sm.mag = f, sm.mip = abi::PipeMipFilter::kNone;
     sm.min_lod = sm.max_lod = 0;
@@ -375,8 +375,8 @@ bool rect_upload(Device& d, uint64_t va, uint64_t pitch, const uint8_t* data, ui
         src = dst, src.addr = 0, src.pitch = row, src.local = true;
         const float tc[4] = {0, 0, static_cast<float>(dst.width), static_cast<float>(n)};
         DrawSetup& s = rb.begin(dst, P::Rect{0, 0, dst.width, n}, tc, d.r3d->rect_fetch);
-        s.tex[1][0] = src;
-        s.samp[1][0].min = s.samp[1][0].mag = abi::PipeFilter::kNearest, s.samp[1][0].mip = abi::PipeMipFilter::kNone;
+        s.stage[1].tex[0] = src;
+        s.stage[1].samp[0].min = s.stage[1].samp[0].mag = abi::PipeFilter::kNearest, s.stage[1].samp[0].mip = abi::PipeMipFilter::kNone;
         rb.b.bulk = data + size_t{y} * row, rb.b.bulk_bytes = row * n;
         rb.draw(), rb.flush();
     }
@@ -391,8 +391,8 @@ bool rect_copies(Device& d, const CopyRect* c, uint32_t n) {
         const float tc[4] = {0, 0, static_cast<float>(c[i].w), static_cast<float>(c[i].h)};
         DrawSetup& s = rb.begin(c[i].dst, r, tc, d.r3d->rect_fetch);
         s.blend[0].color_mask = c[i].mask;
-        s.tex[1][0] = c[i].src;
-        P::Sampler& sm = s.samp[1][0];
+        s.stage[1].tex[0] = c[i].src;
+        P::Sampler& sm = s.stage[1].samp[0];
         sm.min = sm.mag = abi::PipeFilter::kNearest, sm.mip = abi::PipeMipFilter::kNone;
         rb.draw();
     }
@@ -419,7 +419,7 @@ bool rect_mono(Device& d, const HwSurf& dst, const P::Rect& r, uint32_t fg, uint
             for (uint32_t b = 0; b < row; ++b) c[4 + size_t{y} * words + b / 4] |= uint32_t{bits[b]} << (24 - 8 * (b % 4));
         const float tc[4] = {0, 0, static_cast<float>(r.w), static_cast<float>(n)};
         DrawSetup& s = rb.begin(dst, P::Rect{r.x, r.y + y0, r.w, n}, tc, d.r3d->rect_mono);
-        s.cb[1][0].cpu = reinterpret_cast<const uint8_t*>(c.data()), s.cb[1][0].bytes = static_cast<uint32_t>(c.size() * 4);
+        s.stage[1].cb[0].cpu = reinterpret_cast<const uint8_t*>(c.data()), s.stage[1].cb[0].bytes = static_cast<uint32_t>(c.size() * 4);
         rb.draw();
     }
     return rb.flush();

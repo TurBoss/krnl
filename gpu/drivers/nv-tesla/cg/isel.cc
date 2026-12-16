@@ -669,8 +669,9 @@ bool Isel::prepass() {
             if (in.op == Op::kTxf && t.cube) return fail("texel fetch from cube maps is not supported on G80");
             if ((in.op == Op::kTxb || in.op == Op::kTxl) && t.nc + t.array + t.shadow + 1 > 4)
                 return fail("texture lookup needs more than 4 arguments (shadow cube / shadow 2D array with lod or bias)");
-            if (!fp_ && (in.op == Op::kTxb || in.op == Op::kTxd))
-                return fail("vertex stage texture bias / explicit derivatives are not supported on G80");
+            if (!fp_ && in.op == Op::kTxb) return fail("vertex stage texture bias is not supported on G80");
+            if (!fp_ && in.op == Op::kTxd && t.nc + t.array + t.shadow + 1 > 4)
+                return fail("vertex stage gradient lookup needs more than 4 arguments (shadow 2D array)");
             p_.tex_mask |= 1u << hw_unit(in.unit);
         }
     }
@@ -1280,8 +1281,8 @@ void Isel::tex(const Inst& in) {
         }
         return tv;
     };
-    auto texinst = [&](Insn bits, uint32_t tv, Pred p = Pred{}) -> LInst& {
-        LInst& i = emit(with_pred(bits, p), vr(tv), kZ, kZ, kZ, 1);
+    auto texinst = [&](Insn bits, uint32_t tv, Pred p = Pred{}, bool offs = true) -> LInst& {
+        LInst& i = emit(with_pred(offs ? g80::tex_offsets(bits, in.offset) : bits, p), vr(tv), kZ, kZ, kZ, 1);
         i.partial = true; // arguments in, results out of the same tuple
         return i;
     };
@@ -1338,7 +1339,7 @@ void Isel::tex(const Inst& in) {
         emit(iminmax(0, 0, R(0), false, false), l, li, lim);
         return l;
     };
-    if (t.array && in.op != Op::kTxd) layer = to_layer(layer);
+    if (t.array && (in.op != Op::kTxd || !fp_)) layer = to_layer(layer);
     auto normalize = [&](Val* c3) { // cube coordinates divided by the major axis magnitude
         Val ab[3];
         for (uint8_t k = 0; k < 3; ++k) {
@@ -1356,7 +1357,55 @@ void Isel::tex(const Inst& in) {
         }
     };
 
-    if (in.op == Op::kTxd) { // per lane sampling of an explicit derivative quad (NV50LoweringPreSSA::handleTXD)
+    // Vertex stage gradients: no quads, so an explicit lod from the gradients in texels of level 0 (GL 4.6 equations
+    // 8.4 to 8.6 with the scale factor from the longer gradient); cube maps scale by the face coordinate derivative
+    Val vs_lod = kZ;
+    if (in.op == Op::kTxd && !fp_) {
+        Val sz[3];
+        if (in.target == TexTarget::kRect || in.target == TexTarget::kShadowRect) {
+            for (uint8_t k = 0; k < t.nc; ++k) sz[k] = imm(f2u(1.0f));
+        } else {
+            const uint8_t dims = t.cube ? 2 : t.nc, m = static_cast<uint8_t>((1u << dims) - 1);
+            const Val z = kZ;
+            const uint32_t tv = tuple(&z, 1, dims);
+            texinst(g80::tex(0, kTexSize, unit, 1, m, false), tv, Pred{}, false);
+            for (uint8_t k = 0; k < t.nc; ++k) {
+                const uint32_t f = vnew();
+                emit(cvt(0, 0, kF32S32, kRn), vr(f), vr(tv, k < dims ? k : 0));
+                sz[k] = vr(f);
+            }
+        }
+        if (t.cube) { // 0.5 * size / |major axis|
+            Val ab[3];
+            for (uint8_t k = 0; k < 3; ++k) ab[k] = reg(fmods(crd[k]), false), ab[k].abs = true;
+            const uint32_t mx = vnew(), mx2 = vnew(), rc = vnew(), hs = vnew();
+            op_fminmax(mx, ab[0], ab[1], true, false);
+            op_fminmax(mx2, ab[2], vr(mx), true, false);
+            op_sfu(rc, kRcp, vr(mx2), false);
+            op_fmul(hs, vr(rc), imm(f2u(0.5f)), false);
+            const uint32_t v = vnew();
+            op_fmul(v, sz[0], vr(hs), false);
+            for (uint8_t k = 0; k < 3; ++k) sz[k] = vr(v);
+        }
+        uint32_t rho[2];
+        for (uint8_t g = 0; g < 2; ++g) {
+            rho[g] = vnew();
+            for (uint8_t k = 0; k < t.nc; ++k) {
+                const uint32_t d = vnew();
+                op_fmul(d, src(in, static_cast<uint8_t>(1 + g), k), sz[k], false);
+                if (k) op_fmad(rho[g], vr(d), vr(d), vr(rho[g]), false);
+                else op_fmul(rho[g], vr(d), vr(d), false);
+            }
+        }
+        const uint32_t r2 = vnew(), r2f = vnew(), lg = vnew(), lod = vnew();
+        op_fminmax(r2, vr(rho[0]), vr(rho[1]), true, false);
+        op_fminmax(r2f, vr(r2), imm(f2u(0x1p-60f)), true, false);
+        op_sfu(lg, kLg2, vr(r2f), false);
+        op_fmul(lod, vr(lg), imm(f2u(0.5f)), false);
+        vs_lod = vr(lod);
+    }
+
+    if (in.op == Op::kTxd && fp_) { // per lane sampling of an explicit derivative quad (NV50LoweringPreSSA::handleTXD)
         static constexpr uint8_t kQ[4][2] = {
             {quadop_ops(kQopMov2, kQopAdd, kQopMov2, kQopAdd), quadop_ops(kQopMov2, kQopMov2, kQopAdd, kQopAdd)},
             {quadop_ops(kQopSubr, kQopMov2, kQopSubr, kQopMov2), quadop_ops(kQopMov2, kQopMov2, kQopAdd, kQopAdd)},
@@ -1375,22 +1424,22 @@ void Isel::tex(const Inst& in) {
             Val cl[3];
             for (uint8_t k = 0; k < t.nc; ++k) {
                 cl[k] = vr(vnew());
-                emit(quadop(0, 0, kRZ, 0x00, l), cl[k], c0[k]);
+                emit(quadop(0, rf(c0[k]), kRZ, 0x00, l), cl[k], c0[k]);
             }
-            for (uint8_t k = 0; k < t.nc; ++k) emit(quadop(0, 0, 0, kQ[l][0], l), cl[k], ddx[k], kZ, cl[k]);
-            for (uint8_t k = 0; k < t.nc; ++k) emit(quadop(0, 0, 0, kQ[l][1], l), cl[k], ddy[k], kZ, cl[k]);
+            for (uint8_t k = 0; k < t.nc; ++k) emit(quadop(0, rf(ddx[k]), 0, kQ[l][0], l), cl[k], ddx[k], kZ, cl[k]);
+            for (uint8_t k = 0; k < t.nc; ++k) emit(quadop(0, rf(ddy[k]), 0, kQ[l][1], l), cl[k], ddy[k], kZ, cl[k]);
             if (t.cube) normalize(cl);
             Val a[5];
             unsigned n = 0;
             for (uint8_t k = 0; k < t.nc; ++k) a[n++] = cl[k];
             if (t.array) { // float layer broadcast, converted per lane
                 const Val lv = vr(vnew());
-                emit(quadop(0, 0, kRZ, 0x00, l), lv, layer);
+                emit(quadop(0, rf(layer), kRZ, 0x00, l), lv, layer);
                 a[n++] = to_layer(lv);
             }
             if (t.shadow) {
                 const Val rv = vr(vnew());
-                emit(quadop(0, 0, kRZ, 0x00, l), rv, dc);
+                emit(quadop(0, rf(dc), kRZ, 0x00, l), rv, dc);
                 a[n++] = rv;
             }
             const uint32_t tv = tuple(a, n, nres);
@@ -1413,9 +1462,9 @@ void Isel::tex(const Inst& in) {
     if (t.shadow) a[n++] = fmods(dc);
     TexKind kind = kTexAuto;
     Val lb = kZ;
-    if (in.op == Op::kTxb || in.op == Op::kTxl) {
+    if (in.op == Op::kTxb || in.op == Op::kTxl || vs_lod.k == kVReg) {
         kind = in.op == Op::kTxb ? kTexBias : kTexLod;
-        lb = fmods(src(in, 1, 0));
+        lb = vs_lod.k == kVReg ? vs_lod : fmods(src(in, 1, 0));
         a[n++] = lb;
     }
     const Insn ti = g80::tex(0, kind, unit, n, hwmask, t.cube);

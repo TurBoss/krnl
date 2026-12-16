@@ -148,7 +148,7 @@ const GlSampling& unit_sampling(const GlContext& g, uint32_t unit, const GlTextu
 
 // Sampler parameters of GL 2.1 table 3.19; false for other names, ok false for a bad value
 bool sampling_set(GlSampling& s, GLenum pname, const float* v, bool rect, bool& ok) {
-    const GLenum e = static_cast<GLenum>(v[0]);
+    const GLenum e = float_enum(v[0]);
     // Rectangles only clamp and do not filter between mipmaps (ARB_texture_rectangle)
     const bool wrap = wrap_ok(e) && (!rect || e == GL_CLAMP || e == GL_CLAMP_TO_EDGE || e == GL_CLAMP_TO_BORDER);
     switch (pname) {

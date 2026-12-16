@@ -213,19 +213,23 @@ const char* Isel::prologue() {
         return p.vs_attrs.failed() ? "out of memory" : nullptr;
     }
 
+    if (m.stage == S::Stage::kGeometry) return gs_prologue();
+
     // FS: g0, g1, barycentrics (x, y GRFs per 8 pixels, in mode order), source depth / W, push constants, setup data
     bool fragcoord = false;
     Vec<uint32_t> mode;
-    if (!mode.resize(ni)) return "out of memory";
+    if (!mode.resize(ni) || !attr_at.resize(ni)) return "out of memory";
     for (uint32_t i = 0; i < ni; ++i) {
+        attr_at[i] = kNoV;
         const S::Io& io = m.inputs[i];
         mode[i] = ~0u;
         if (io.sem == S::Sem::kFragCoord) {
             fragcoord = true;
             continue;
         }
-        if (io.sem == S::Sem::kFrontFace) continue;
-        const bool flat = io.interp == S::Interp::kFlat || (o.flatshade && io.sem == S::Sem::kColor);
+        if (io.sem == S::Sem::kFrontFace || io.sem == S::Sem::kLayer) continue;
+        const bool flat = io.interp == S::Interp::kFlat || io.sem == S::Sem::kPrimitiveId || (o.flatshade && io.sem == S::Sem::kColor);
+        attr_at[i] = static_cast<uint32_t>(p.fs_inputs.size());
         p.fs_inputs.push({io.sem, io.index, flat});
         if (!flat)
             mode[i] = io.interp == S::Interp::kNoPerspective ? (io.centroid ? kNonPerspCentroid : kNonPerspPixel)
@@ -233,7 +237,8 @@ const char* Isel::prologue() {
         if (!flat) p.bary_mask |= 1u << mode[i];
     }
     if (p.fs_inputs.failed()) return "out of memory";
-    if (p.fs_inputs.size() > 16) return "more than 16 varyings";
+    if (p.fs_inputs.size() > kSwizAttrs)
+        if (const char* err = place_attrs()) return err;
     uint32_t next = 2;
     for (uint32_t b = 0; b < 6; ++b)
         if (p.bary_mask >> b & 1) bary_reg[b] = next, next += 2 * wr;
@@ -266,7 +271,6 @@ const char* Isel::prologue() {
                 for (uint32_t c = 0; c < 4; ++c) used[x.src[k].index] |= 1u << S::swz_comp(x.src[k].swizzle, c);
     }
 
-    uint32_t n = 0;
     for (uint32_t i = 0; i < ni; ++i) {
         const S::Io& io = m.inputs[i];
         if (io.sem == S::Sem::kFragCoord) {
@@ -303,8 +307,16 @@ const char* Isel::prologue() {
             for (uint32_t c = 0; c < 4; ++c) in[i * 4 + c] = f;
             continue;
         }
-        const FsInput& fi = p.fs_inputs[n];
-        const uint32_t setup = setup_base + 2 * n++;
+        if (io.sem == S::Sem::kLayer) { // render target array index in bits 26:16 of g1.1
+            if (!used[i]) continue;
+            const Opnd l = vtmp(Type::kUD);
+            emit(Op::kShr, l, Opnd{scalar(grf(1, Type::kUD, 4)), kNoV}, imm(16, Type::kUD));
+            emit(Op::kAnd, l, l, imm(0x7ff, Type::kUD));
+            for (uint32_t c = 0; c < 4; ++c) in[i * 4 + c] = l;
+            continue;
+        }
+        const FsInput& fi = p.fs_inputs[attr_at[i]];
+        const uint32_t setup = setup_base + 2 * attr_at[i];
         for (uint32_t c = 0; c < 4; ++c) {
             if (!(used[i] >> c & 1)) continue;
             // component c: dwords 4 * (c % 2) .. +3 of GRF setup + c / 2 hold (dx, dy, -, a0)
@@ -352,13 +364,13 @@ void Isel::kill(const S::Inst& x) {
 }
 
 // One sampler message for all channels, or one per 8 channels where SIMD16 has none (gradients) or it is too long.
-// gather: header dword 2 of gather4 (sampler_header), which always has a header (brw shader_opcode_needs_header)
-void Isel::sample(const SamplerMsg& s, const Vec<Opnd>& arg, Opnd res[4], uint32_t mask, bool sat, uint32_t gather) {
+// dw2: header dword 2 (sampler_header); gather4 always has a header (brw shader_opcode_needs_header)
+void Isel::sample(const SamplerMsg& s, const Vec<Opnd>& arg, Opnd res[4], uint32_t mask, bool sat, uint32_t dw2) {
     SamplerMsg d = s;
     if (s.op == Sample::kLd || s.op == Sample::kLd2dmsW || s.op == Sample::kResinfo) d.sampler = 0; // without sampler state
     // the descriptor has 4 bits for the sampler: a header moves the state pointer of g0.3 for higher ones
     const bool g4 = s.op == Sample::kGather4 || s.op == Sample::kGather4C;
-    const uint32_t n = static_cast<uint32_t>(arg.size()), bank = d.sampler / 16u, hdr = bank || g4 ? 1 : 0;
+    const uint32_t n = static_cast<uint32_t>(arg.size()), bank = d.sampler / 16u, hdr = bank || g4 || dw2 ? 1 : 0;
     d.sampler &= 15;
     const bool split = simd == 16 && (s.op == Sample::kDerivs || s.op == Sample::kDerivCompare || hdr + n * wr > kMaxMlen);
     const uint32_t parts = split ? 2 : 1, g = wr / parts;
@@ -374,10 +386,10 @@ void Isel::sample(const SamplerMsg& s, const Vec<Opnd>& arg, Opnd res[4], uint32
         Opnd from = ptr;
         from.r = scalar(ptr.r);
         if (bank) once(emit(Op::kAdd, ptr, from, imm(bank * 16 * kSamplerStateBytes, Type::kUD))).partial = true;
-        if (gather) {
-            Opnd dw2 = head;
-            dw2.r = grf(0, Type::kUD, 8);
-            once(emit(Op::kMov, dw2, imm(gather, Type::kUD))).partial = true;
+        if (dw2) {
+            Opnd d2 = head;
+            d2.r = grf(0, Type::kUD, 8);
+            once(emit(Op::kMov, d2, imm(dw2, Type::kUD))).partial = true;
         }
     }
     for (uint32_t c = 0; c < 4; ++c)
@@ -506,6 +518,21 @@ void Isel::tex(const S::Inst& x) {
         }
     }
     if (rect) p.rect_mask |= 1u << x.unit;
+    uint32_t dw2 = 0;
+    if (S::has_tex_offset(x)) {
+        if (txf || rect) { // not applied by the sampler (brw_nir.c lower_txf_offset, lower_rect_offset)
+            for (uint32_t c = 0; c < sh.coords && c < 3; ++c) {
+                if (!x.offset[c]) continue;
+                if (coord[c].r.is_imm()) coord[c] = materialize(coord[c]);
+                const Opnd t = vtmp(ct);
+                const uint32_t v = txf ? static_cast<uint32_t>(int32_t{x.offset[c]}) : __builtin_bit_cast(uint32_t, static_cast<float>(x.offset[c]));
+                emit(Op::kAdd, t, coord[c], imm(v, ct));
+                coord[c] = t;
+            }
+        } else {
+            dw2 = sampler_header(x.offset[0], x.offset[1], x.offset[2], 0, 0);
+        }
+    }
     Opnd size[4]; // of level 0
     if (cube && op == S::Op::kTxd) {
         Vec<Opnd> lod;
@@ -518,10 +545,9 @@ void Isel::tex(const S::Inst& x) {
     // all operands first: fetching one may need a message of its own
     Vec<Opnd> arg;
     auto put = [&](Opnd v) { arg.push(v); };
-    uint32_t gather = 0;
     if (op == S::Op::kTg4) { // reference first for gather4_c, like sample_c
         sm.op = sh.shadow ? Sample::kGather4C : Sample::kGather4;
-        if (!sh.shadow) gather = sampler_header(0, 0, 0, m.imm[x.src[1].index * 4 + S::swz_comp(x.src[1].swizzle, 0)] & 3, 0);
+        if (!sh.shadow) dw2 = sampler_header(0, 0, 0, m.imm[x.src[1].index * 4 + S::swz_comp(x.src[1].swizzle, 0)] & 3, 0);
         if (sh.shadow) put(ref);
         for (uint32_t c = 0; c < sh.coords; ++c) put(coord[c]);
     } else if (op == S::Op::kLodq) {
@@ -580,7 +606,7 @@ void Isel::tex(const S::Inst& x) {
         for (uint32_t c = 0; c < sh.coords; ++c) put(coord[c]);
     }
     Opnd res[4];
-    sample(sm, arg, res, x.dst.mask & S::kMaskAll, x.dst.sat && !txs, gather);
+    sample(sm, arg, res, x.dst.mask & S::kMaskAll, x.dst.sat && !txs, dw2);
     if (err) return;
     for (uint32_t c = 0; c < 4; ++c) {
         if (!(x.dst.mask >> c & 1)) continue;
@@ -591,58 +617,105 @@ void Isel::tex(const S::Inst& x) {
 
 // ------------------------------------------------------------------------------------------- outputs
 
-void Isel::urb_writes() {
-    // VUE: header, position, clip distances in slots 2 / 3 when written, padded to an even slot, varyings
+// VUE: header, position, clip distances in slots 2 / 3 when written, varyings
+// Attributes without a swizzle follow the slots of the stage before; inputs from elsewhere fill the holes
+const char* Isel::place_attrs() {
+    if (!o.prev_vue) return "more than 16 varyings without a vertex layout";
+    const Vec<VueSlot>& vue = *o.prev_vue;
+    Vec<FsInput> list;
+    Vec<uint32_t> slot;
+    uint32_t first = ~0u, n = 0;
+    for (const FsInput& in : p.fs_inputs) {
+        uint32_t s = 0;
+        for (uint32_t k = 0; k < vue.size() && !s; ++k)
+            if (vue[k].sem == in.sem && vue[k].index == in.index) s = k + 2;
+        if (!slot.push(s)) return "out of memory";
+        if (s && s < first) first = s;
+    }
+    p.fs_first_slot = first == ~0u ? 2 : first & ~1u;
+    for (uint32_t k = 0; k < kMaxAttrs; ++k)
+        if (!list.push({S::Sem::kGeneric, 0, false, true})) return "out of memory";
+    for (uint32_t pass = 0; pass < 2; ++pass)
+        for (uint32_t k = 0; k < slot.size(); ++k) {
+            if (!slot[k] != (pass == 1)) continue;
+            uint32_t at = slot[k] - p.fs_first_slot;
+            if (pass)
+                for (at = 0; at < kMaxAttrs && !list[at].hole;) ++at;
+            if (at >= kMaxAttrs) return "more varyings than attributes";
+            list[at] = p.fs_inputs[k], n = n > at + 1 ? n : at + 1;
+            for (uint32_t& a : attr_at)
+                if (a == k) a = S::kMaxIo + at; // marked as final
+        }
+    for (uint32_t& a : attr_at)
+        if (a != kNoV) a -= S::kMaxIo;
+    p.fs_inputs.clear();
+    for (uint32_t k = 0; k < n; ++k)
+        if (!p.fs_inputs.push(list[k])) return "out of memory";
+    return nullptr;
+}
+
+void Isel::plan_vue() {
     const uint32_t no = static_cast<uint32_t>(m.outputs.size());
-    constexpr uint32_t kNone = ~0u;
-    Vec<uint32_t> slot; // output index per VUE slot
-    uint32_t pos = kNone, psize = kNone, clip[2] = {kNone, kNone};
+    Vec<uint32_t>& slot = vue_out;
+    uint32_t pos = kNoV, clip[2] = {kNoV, kNoV};
     for (uint32_t i = 0; i < no; ++i) {
         const S::Io& io = m.outputs[i];
         if (io.sem == S::Sem::kPosition) pos = i;
-        else if (io.sem == S::Sem::kPointSize) psize = i;
+        else if (io.sem == S::Sem::kPointSize) point_out = i;
+        else if (io.sem == S::Sem::kLayer) layer_out = i;
         else if (io.sem == S::Sem::kClipDist && io.index < 2) clip[io.index] = i;
     }
-    slot.push(kNone), slot.push(pos);
-    if (clip[0] != kNone || clip[1] != kNone) {
+    slot.push(kNoV), slot.push(pos);
+    if (clip[0] != kNoV || clip[1] != kNoV) {
         slot.push(clip[0]), slot.push(clip[1]);
-        p.clip_slots = static_cast<uint8_t>((clip[0] != kNone ? 1 : 0) | (clip[1] != kNone ? 2 : 0));
+        p.clip_slots = static_cast<uint8_t>((clip[0] != kNoV ? 1 : 0) | (clip[1] != kNoV ? 2 : 0));
         p.vue.push({S::Sem::kClipDist, 0}), p.vue.push({S::Sem::kClipDist, 1});
     }
     auto find = [&](S::Sem sem, uint8_t index) {
         for (uint32_t i = 0; i < no; ++i)
             if (m.outputs[i].sem == sem && m.outputs[i].index == index) return i;
-        return kNone;
+        return kNoV;
     };
-    for (uint32_t i = 0; i < no; ++i) {
+    // Colours first: the facing selects between them only in the first attributes of a fragment shader
+    Vec<uint32_t> order;
+    for (uint32_t pass = 0; pass < 2; ++pass)
+        for (uint32_t i = 0; i < no; ++i)
+            if ((m.outputs[i].sem == S::Sem::kColor || m.outputs[i].sem == S::Sem::kBackColor) == !pass) order.push(i);
+    if (order.failed()) return fail("out of memory");
+    for (uint32_t i : order) {
         const S::Io& io = m.outputs[i];
-        if (io.sem == S::Sem::kPosition || io.sem == S::Sem::kPointSize || io.sem == S::Sem::kClipDist) {
-            if (io.sem == S::Sem::kClipDist && io.index >= 2) return fail("clip distance index beyond 7");
+        if (io.sem == S::Sem::kClipDist && io.index >= 2) return fail("clip distance index beyond 7");
+        if (io.sem == S::Sem::kPosition || io.sem == S::Sem::kPointSize || io.sem == S::Sem::kClipDist || io.sem == S::Sem::kLayer)
             continue;
-        }
-        if (io.sem == S::Sem::kBackColor && find(S::Sem::kColor, io.index) != kNone) continue;
+        if (io.sem == S::Sem::kBackColor && find(S::Sem::kColor, io.index) != kNoV) continue;
         slot.push(i);
         p.vue.push({io.sem, io.index});
         // INPUTATTR_FACING reads the back colour from the slot after the front colour
-        const uint32_t back = io.sem == S::Sem::kColor ? find(S::Sem::kBackColor, io.index) : kNone;
-        if (back != kNone) slot.push(back), p.vue.push({S::Sem::kBackColor, io.index});
+        const uint32_t back = io.sem == S::Sem::kColor ? find(S::Sem::kBackColor, io.index) : kNoV;
+        if (back != kNoV) slot.push(back), p.vue.push({S::Sem::kBackColor, io.index});
     }
-    p.point_size = psize != kNone;
+    p.point_size = point_out != kNoV, p.layer = layer_out != kNoV;
     p.vue_slots = static_cast<uint32_t>(slot.size());
-    if (slot.failed() || p.vue.failed()) return fail("out of memory");
+    if (slot.failed() || p.vue.failed()) fail("out of memory");
+}
 
-    auto comp = [&](uint32_t s, uint32_t c) -> Opnd {
-        if (s == 0) return c == 3 && psize != kNone ? vreg(out_v(psize, 0), Type::kUD) : imm(0, Type::kUD);
-        return slot[s] == kNone ? imm(0, Type::kUD) : vreg(out_v(slot[s], c), Type::kUD);
-    };
-    for (uint32_t s = 0; s < slot.size(); s += 2) {
-        const uint32_t ns = slot.size() - s >= 2 ? 2 : 1;
-        const bool last = s + ns >= slot.size();
-        const Opnd msg = payload(1 + 4 * ns, last);
-        msg_header(msg, phys(1, Type::kUD));
+Opnd Isel::vue_comp(uint32_t slot, uint32_t comp) {
+    const uint32_t from = slot ? vue_out[slot] : comp == 3 ? point_out : comp == 1 ? layer_out : kNoV;
+    return from == kNoV ? imm(0, Type::kUD) : vreg(out_v(from, slot ? comp : 0), Type::kUD);
+}
+
+// Writes the outputs as a VUE at OWORD at of the URB entry, plus off per channel.
+void Isel::vue_write(Opnd handle, uint32_t at, const Opnd* off, bool eot) {
+    const uint32_t hdr = off ? 2 : 1;
+    for (uint32_t s = 0; s < vue_out.size(); s += 2) {
+        const uint32_t ns = vue_out.size() - s >= 2 ? 2 : 1;
+        const bool last = eot && s + ns >= vue_out.size();
+        const Opnd msg = payload(hdr + 4 * ns, last);
+        msg_header(msg, handle);
+        if (off) msg_mov(msg, 1, *off);
         for (uint32_t j = 0; j < ns; ++j)
-            for (uint32_t c = 0; c < 4; ++c) msg_mov(msg, 1 + 4 * j + c, comp(s + j, c));
-        send(urb(Urb::kWrite, s, false, false), msg, 1 + 4 * ns, 0, true);
+            for (uint32_t c = 0; c < 4; ++c) msg_mov(msg, hdr + 4 * j + c, vue_comp(s + j, c));
+        send(urb(Urb::kWrite, at + s, off, false), msg, hdr + 4 * ns, 0, true);
         code.back().i.eot = last;
     }
 }
@@ -686,7 +759,8 @@ void Isel::rt_writes() {
 }
 
 const char* Isel::epilogue() {
-    if (m.stage == S::Stage::kVertex) urb_writes();
+    if (m.stage == S::Stage::kVertex) plan_vue(), err ? void() : vue_write(phys(1, Type::kUD), 0, nullptr, true);
+    else if (m.stage == S::Stage::kGeometry) gs_end();
     else rt_writes();
     return err;
 }

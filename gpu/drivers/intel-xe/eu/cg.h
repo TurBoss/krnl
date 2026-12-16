@@ -1,4 +1,4 @@
-// Intel Gen12 shader compiler: vendor-neutral shader IR to EU programs (SIMD8 VS, SIMD8 and SIMD16 FS)
+// Intel Gen12 shader compiler: vendor-neutral shader IR to EU programs (SIMD8 VS and GS, SIMD8 and SIMD16 FS)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -20,12 +20,20 @@ namespace fb::xe::eu {
 //  - VS: inputs are vertex elements in Program::vs_attrs order, 4 dwords each, then one element whose
 //    components 2 / 3 receive VertexID / InstanceID (3DSTATE_VF_SGVS) when either is used. Outputs go to
 //    the VUE: slot 0 header (point size in dword 3), slot 1 position, then Program::vue from slot 2.
+//  - GS: compiled for the vertex shader's VUE (CgOptions::prev_vue), which it reads through the vertex handles; writes the
+//    same kind of VUE per vertex, with the layer in dword 1 of the header.
 //  - FS: attribute k of 3DSTATE_SBE_SWIZ is Program::fs_inputs[k], matched to a VUE slot by the driver;
-//    with no attributes and no push constants SBE must still declare one attribute (Mesa
+//    from attribute kSwizAttrs on, attribute k is VUE slot fs_first_slot + k. With no attributes and no push constants SBE must still declare one attribute (Mesa
 //    gfx9_ps_header_only_workaround).
 inline constexpr uint16_t kDriverCb = 0xffff;
 inline constexpr uint32_t kSamplerStateBytes = 16;
+inline constexpr uint32_t kMaxAttrs = 32, kSwizAttrs = 16; // of a fragment shader, and those 3DSTATE_SBE_SWIZ covers
 inline constexpr uint32_t kBtTex = 8, kMaxTexUnits = 32, kBtCbuf = kBtTex + kMaxTexUnits, kMaxPullBufs = 16;
+
+struct VueSlot {
+    gpu::shader::Sem sem = gpu::shader::Sem::kGeneric;
+    uint8_t index = 0;
+};
 
 struct CgOptions {
     uint32_t max_push_regs = 32;  // GRFs of push constants (8 dwords each), the rest is pulled
@@ -35,6 +43,7 @@ struct CgOptions {
     uint32_t max_array_regs = 48; // GRFs for temp arrays, larger ones live in scratch memory
     bool optimize = true;         // false: selected code as it is, to narrow down code generation problems
     bool simd16 = true;           // FS: also build a 16 pixel program when it needs no spilling
+    const gpu::Vec<VueSlot>* prev_vue = nullptr; // GS, FS with more than kSwizAttrs inputs: Program::vue of the stage before
     uint32_t max_grfs = 0;        // when set, values use only this many GRFs after the payload (tests spilling)
 };
 
@@ -48,15 +57,11 @@ struct VsAttr {
     uint8_t index = 0;
 };
 
-struct VueSlot {
-    gpu::shader::Sem sem = gpu::shader::Sem::kGeneric;
-    uint8_t index = 0;
-};
-
 struct FsInput {
     gpu::shader::Sem sem = gpu::shader::Sem::kGeneric;
     uint8_t index = 0;
     bool flat = false;
+    bool hole = false; // attribute nothing reads
 };
 
 struct Program {
@@ -72,15 +77,22 @@ struct Program {
     uint32_t rect_mask = 0;       // and of these, with coordinates in texels
     uint32_t grfs = 0;            // registers used
     uint32_t insts = 0;
-    // VS
+    // VS and GS
     gpu::Vec<VsAttr> vs_attrs;    // vertex elements read, in payload order
     gpu::Vec<VueSlot> vue;        // VUE slots from 2 on
     uint32_t urb_read_regs = 0;   // VS: vertex URB entry read length in 256-bit units
-    uint32_t vue_slots = 0;       // VS: total VUE slots including the header and position
+    uint32_t vue_slots = 0;       // total VUE slots including the header and position
     bool point_size = false, vertex_id = false, instance_id = false;
-    uint8_t clip_slots = 0;       // VS: VUE slots 2 / 3 hold clip distances 0-3 / 4-7 (bit per slot)
+    uint8_t clip_slots = 0;       // VUE slots 2 / 3 hold clip distances 0-3 / 4-7 (bit per slot)
+    // GS
+    uint32_t gs_entry_rows = 0;   // URB entry size in 64 byte rows
+    uint32_t gs_ctl_hwords = 0;   // control data header: a bit per vertex that ends the strip after it, 0 without
+    uint32_t gs_vertices = 0;     // vertices written when gs_fixed, the most otherwise
+    bool gs_fixed = false;        // the vertex count is not in the URB entry
+    bool gs_prim_id = false, layer = false; // reads the primitive id; writes the layer
     // FS
     gpu::Vec<FsInput> fs_inputs;  // setup attributes in SBE order
+    uint32_t fs_first_slot = 0;   // VUE slot of the first attribute read in order, 0: the swizzles reach all
     uint32_t bary_mask = 0;       // FS: barycentric modes delivered in the payload (kBary* bits)
     bool src_depth = false, src_w = false; // FS: payload pieces requested
     bool kills = false, writes_depth = false;

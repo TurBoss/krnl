@@ -15,13 +15,13 @@
 namespace gpu::shader {
 
 // Enums carried by serialize() are defined through macros whose text feeds kWireVersion (see below).
-#define GPU_SHADER_STAGES kVertex, kFragment, kCompute
+#define GPU_SHADER_STAGES kVertex, kFragment, kCompute, kGeometry
 enum class Stage : uint8_t { GPU_SHADER_STAGES };
 
 #define GPU_SHADER_FILES                                                                                               \
     kNone,   /* unused operand */                                                                                      \
     kTemp,   /* r[index] */                                                                                            \
-    kInput,  /* in[index] = Module::inputs[index] */                                                                   \
+    kInput,  /* in[index] = Module::inputs[index]; geometry shaders: of vertex Src::buf of the primitive */            \
     kOutput, /* out[index] = Module::outputs[index] */                                                                 \
     kConst,  /* c[buf][index]: vec4 slot of a bound constant buffer */                                                 \
     kImm     /* immediate vec4 Module::imm[index] */
@@ -36,9 +36,11 @@ constexpr uint8_t kSwzId = swz(0, 1, 2, 3);
 constexpr uint8_t kMaskAll = 0xf;
 constexpr uint32_t kNoRel = 0xffffffffu;
 constexpr uint32_t kMaxCode = 1u << 20; // instructions per module
+constexpr uint32_t kMaxIo = 48;         // inputs, and outputs, of a module
 
 // Source operand. neg/abs apply to float ops only (abs first). rel adds the i32 in
-// r[rel].rel_comp to index (kTemp inside a declared array, or kConst).
+// r[rel].rel_comp to index (kTemp inside a declared array, or kConst), or to the vertex number of a geometry
+// shader input.
 struct Src {
     File file = File::kNone;
     uint8_t swizzle = kSwzId;
@@ -81,7 +83,9 @@ struct Dst {
     X(LdG, 1, kMem) X(StG, 2, kMem) X(LdS, 1, kMem) X(StS, 2, kMem) X(AtomG, 3, kMem) X(AtomS, 3, kMem)               \
     /* images: s0 = i32 coordinates and layer, s1 = texel / atomic operand, s2.x = comparand */                      \
     X(LdImg, 1, kMem) X(StImg, 2, kMem) X(AtomImg, 3, kMem)                                                            \
-    X(Barrier, 0, kCtl) /* workgroup execution and memory barrier */ X(MemBar, 0, kCtl) /* memory ordering */
+    X(Barrier, 0, kCtl) /* workgroup execution and memory barrier */ X(MemBar, 0, kCtl) /* memory ordering */                                                                              \
+    /* geometry shaders: output a vertex of all outputs, which are undefined afterwards; end the strip */              \
+    X(Emit, 0, kCtl) X(EndPrim, 0, kCtl)
 
 enum class Op : uint8_t {
 #define GPU_SHADER_OP_ENUM(n, s, c) k##n,
@@ -117,6 +121,16 @@ enum class TexTarget : uint8_t { GPU_SHADER_TEX_TARGETS };
 inline constexpr bool is_ms(TexTarget t) { return t == TexTarget::k2DMS || t == TexTarget::k2DMSArray; }
 // Targets addressed by one coordinate
 inline constexpr bool is_1d(TexTarget t) { return t == TexTarget::k1D || t == TexTarget::kBuffer; }
+// Texel coordinate axes that take offsets: 1D 1, 2D / rect 2, 3D 3, none for cube maps, buffers and multisampling
+inline constexpr uint8_t offset_axes(TexTarget t) {
+    switch (t) {
+    case TexTarget::k1D: case TexTarget::k1DArray: case TexTarget::kShadow1D: case TexTarget::kShadow1DArray: return 1;
+    case TexTarget::k2D: case TexTarget::k2DArray: case TexTarget::kRect: case TexTarget::kShadow2D: case TexTarget::kShadow2DArray:
+    case TexTarget::kShadowRect: return 2;
+    case TexTarget::k3D: return 3;
+    default: return 0;
+    }
+}
 #define GPU_SHADER_TEX_RETS kFloat, kInt, kUint
 enum class TexRet : uint8_t { GPU_SHADER_TEX_RETS };
 
@@ -124,14 +138,19 @@ enum class TexRet : uint8_t { GPU_SHADER_TEX_RETS };
 #define GPU_SHADER_ATOMS kAdd, kIMin, kIMax, kUMin, kUMax, kAnd, kOr, kXor, kXchg, kCmpXchg
 enum class AtomOp : uint8_t { GPU_SHADER_ATOMS };
 
+// Texel offsets are added to the integer texel coordinates of every level sampled (GLSL textureOffset)
+constexpr int8_t kMinTexelOffset = -8, kMaxTexelOffset = 7;
+
 struct Inst {
     Op op = Op::kNop;
     uint8_t unit = 0;                      // sampler unit for texture ops
     TexTarget target = TexTarget::k2D;     // texture and image ops
     AtomOp atom = AtomOp::kAdd;            // atomic ops
+    int8_t offset[3] = {};                 // constant texel offsets of Tex/Txb/Txl/Txd/Txf, kMinTexelOffset..kMaxTexelOffset
     Dst dst;                               // stores: kNone with the components to store in mask
     Src src[3];
 };
+bool has_tex_offset(const Inst& i);
 
 #define GPU_SHADER_SEMS                                                                                                \
     kGeneric,    /* VS input: attribute location; VS output / FS input: user varying index */                          \
@@ -152,7 +171,9 @@ struct Inst {
     kGroupId,    /* CS input: u32 workgroup in .xyz */                                                                 \
     kNumGroups,  /* CS input: u32 workgroup counts in .xyz */                                                          \
     kGlobalId,   /* CS input: u32 group * size + local in .xyz */                                                      \
-    kLocalIndex  /* CS input: u32 flattened local invocation in .x */
+    kLocalIndex, /* CS input: u32 flattened local invocation in .x */                                                 \
+    kPrimitiveId, /* GS / FS input, GS output: i32 in .x; a GS input of the primitive, not per vertex */               \
+    kLayer       /* GS output / FS input: i32 in .x, layer of the render targets */
 enum class Sem : uint8_t { GPU_SHADER_SEMS };
 
 #define GPU_SHADER_INTERPS kSmooth, kFlat, kNoPerspective
@@ -196,8 +217,19 @@ struct TempArray {
     uint32_t first = 0, len = 0;
 };
 
+// Primitives a geometry shader takes and outputs (points, line strips or triangle strips)
+#define GPU_SHADER_GS_PRIMS kPoints, kLines, kLinesAdj, kTriangles, kTrianglesAdj
+enum class GsPrim : uint8_t { GPU_SHADER_GS_PRIMS };
+constexpr uint32_t kMaxGsVertices = 1024;
+constexpr uint32_t gs_prim_vertices(GsPrim p) {
+    constexpr uint8_t kN[] = {1, 2, 4, 3, 6};
+    return kN[static_cast<uint8_t>(p)];
+}
+
 struct Module {
     Stage stage = Stage::kVertex;
+    GsPrim gs_in = GsPrim::kPoints, gs_out = GsPrim::kPoints;
+    uint16_t gs_max_vertices = 0; // later ones are dropped
     bool early_depth = false; // FS without discard / depth write may run depth test first
     bool color0_all = false;  // FS kColor 0 is written to every bound render target (gl_FragColor)
     uint32_t temps = 0;
@@ -229,11 +261,13 @@ struct Module {
     void image(uint8_t unit, TexTarget target, TexRet ret, bool writes);
     Inst& emit(Op op, const Dst& d = {}, const Src& a = {}, const Src& b = {}, const Src& c = {});
     bool failed() const;
+    bool copy_header(const Module& m); // everything but the code
 };
 
 // Operand helpers
 inline Src rsrc(uint32_t r, uint8_t s = kSwzId) { return {File::kTemp, s, false, false, 0, 0, r, kNoRel}; }
 inline Src isrc(uint32_t i, uint8_t s = kSwzId) { return {File::kInput, s, false, false, 0, 0, i, kNoRel}; }
+inline Src gsrc(uint32_t vertex, uint32_t i, uint8_t s = kSwzId) { return {File::kInput, s, false, false, static_cast<uint16_t>(vertex), 0, i, kNoRel}; }
 inline Src csrc(uint16_t buf, uint32_t i, uint8_t s = kSwzId) { return {File::kConst, s, false, false, buf, 0, i, kNoRel}; }
 inline Src msrc(uint32_t i, uint8_t s = kSwzId) { return {File::kImm, s, false, false, 0, 0, i, kNoRel}; }
 inline Src neg(Src s) { s.neg = !s.neg; return s; }
@@ -277,7 +311,7 @@ bool deserialize(const uint8_t* p, size_t n, Module& m, const char** err = nullp
 // Wire format version: derived from the text of every serialized enum (names, order, op sources and classes),
 // so inserting, reordering or renaming any of them changes it without a manual bump. kWireLayout is the
 // record layout of serialize() and must change with it. Clients and gpu-srv built apart refuse each other.
-constexpr uint32_t kWireLayout = 2;
+constexpr uint32_t kWireLayout = 3;
 constexpr uint32_t wire_hash(const char* s, uint32_t h) {
     for (; *s; ++s) h = (h ^ static_cast<uint8_t>(*s)) * 16777619u; // FNV-1a
     return (h ^ 0x2cu) * 16777619u;
@@ -293,8 +327,9 @@ constexpr uint32_t kWireVersion =
                                             wire_hash(GPU_SHADER_XSTR(GPU_SHADER_INTERPS),
                                                       wire_hash(GPU_SHADER_XSTR(GPU_SHADER_TEX_RETS),
                                                                 wire_hash(GPU_SHADER_XSTR(GPU_SHADER_STAGES),
+                                                                          wire_hash(GPU_SHADER_XSTR(GPU_SHADER_GS_PRIMS),
                                                                           wire_hash(GPU_SHADER_XSTR(GPU_SHADER_ATOMS),
-                                                                                    2166136261u ^ kWireLayout))))))));
+                                                                                    2166136261u ^ kWireLayout)))))))));
 #undef GPU_SHADER_OP_TEXT
 
 // Human-readable listing for debugging; returns bytes written excluding NUL (truncates).
