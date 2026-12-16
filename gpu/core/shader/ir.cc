@@ -159,7 +159,7 @@ const OpInfo& op_info(Op op) { return kOps[static_cast<uint8_t>(op) < static_cas
 
 uint32_t Module::input(Sem sem, uint8_t index, Interp in, uint8_t mask) {
     for (uint32_t i = 0; i < inputs.size(); ++i)
-        if (inputs[i].sem == sem && inputs[i].index == index) return i;
+        if (inputs[i].sem == sem && inputs[i].index == index) return inputs[i].mask |= mask, i;
     inputs.push({sem, index, in, false, mask});
     return static_cast<uint32_t>(inputs.size() - 1);
 }

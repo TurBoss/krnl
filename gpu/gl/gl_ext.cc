@@ -43,6 +43,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_draw_buffers", kGlsl},
     {"GL_ARB_draw_buffers_blend", kIndepBlend},
     {"GL_ARB_draw_instanced", kInstancing},
+    {"GL_ARB_explicit_attrib_location", kGlsl},
     {"GL_ARB_fragment_program", kGlsl},
     {"GL_ARB_fragment_shader", kGlsl},
     {"GL_ARB_framebuffer_object", kGlsl},

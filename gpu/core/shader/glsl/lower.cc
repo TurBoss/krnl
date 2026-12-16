@@ -1389,6 +1389,22 @@ Sem out_sem(Bi bi, uint8_t& idx) {
 void Lower::prologue() {
     const bool vs = sh.stage == Stage::kVertex;
     const uint32_t ns = static_cast<uint32_t>(sh.syms.size());
+    // Attribute inputs in ascending location order: aliased attributes share them and matrices stay contiguous
+    if (vs) {
+        Vec<uint32_t> locs; // location << 8 | component mask
+        for (uint32_t i = 0; i < ns; ++i) {
+            const Symbol& s = sh.syms[i];
+            if (!(uses[i].flags & kSymUsed) || !(s.qual == Qual::kAttribute || s.bi == Bi::kAttrib)) continue;
+            const Type t = eff_type(i);
+            for (uint32_t k = 0, n = slots(sh, t); k < n; ++k) locs.push((links[i].slot + k) << 8 | mask_n(t.rows));
+        }
+        for (uint32_t a = 1; a < locs.size(); ++a)
+            for (uint32_t b = a; b > 0 && locs[b - 1] > locs[b]; --b) {
+                const uint32_t x = locs[b];
+                locs[b] = locs[b - 1], locs[b - 1] = x;
+            }
+        for (uint32_t l : locs) m.input(Sem::kGeneric, static_cast<uint8_t>(l >> 8), Interp::kSmooth, static_cast<uint8_t>(l & 0xff));
+    }
     for (uint32_t i = 0; i < ns && ok; ++i) {
         const Symbol& s = sh.syms[i];
         if (!(uses[i].flags & kSymUsed) || !(s.flags & kSymGlobal || s.flags & kSymBuiltin)) continue;
@@ -1409,7 +1425,7 @@ void Lower::prologue() {
             bind(i, v);
             continue;
         }
-        const bool user_var = s.qual == Qual::kVarying && s.bi == Bi::kNone;
+        const bool user_var = (s.qual == Qual::kVarying || s.qual == Qual::kFragOut) && s.bi == Bi::kNone;
         const bool special = s.bi != Bi::kNone && s.bi != Bi::kState && s.bi != Bi::kAttrib && s.bi != Bi::kClipVertex;
         if (!user_var && !special) continue;
         if (user_var && links[i].slot == kNone) {
@@ -1423,9 +1439,11 @@ void Lower::prologue() {
             continue;
         }
         uint8_t sidx = 0;
-        const Sem sem = user_var ? Sem::kGeneric : out_sem(s.bi, sidx);
+        const bool fout = s.qual == Qual::kFragOut;
+        const Sem sem = fout ? Sem::kColor : user_var ? Sem::kGeneric : out_sem(s.bi, sidx);
         const uint32_t base = user_var ? links[i].slot : sidx;
-        const bool output = (vs && s.bi != Bi::kInstanceId) || s.bi == Bi::kFragColor || s.bi == Bi::kFragData || s.bi == Bi::kFragDepth;
+        const bool output = (vs && s.bi != Bi::kInstanceId) || fout || s.bi == Bi::kFragColor || s.bi == Bi::kFragData ||
+                            s.bi == Bi::kFragDepth;
         uint32_t first = 0;
         for (uint32_t k = 0; k < nslots; ++k) {
             uint32_t idx;

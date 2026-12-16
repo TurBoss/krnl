@@ -66,6 +66,7 @@ struct Linker {
     void defaults(const UniSym& u);
     void varyings();
     void attributes(const AttribBinding* binds, size_t nb);
+    void frag_outputs();
     void io_sizes(int s);
     bool lower(int s, Module& m);
     bool run(const AttribBinding* binds, size_t nb);
@@ -342,13 +343,12 @@ void Linker::attributes(const AttribBinding* binds, size_t nb) {
     Vec<Pending> autos;
     auto take = [&](uint32_t sym, uint32_t loc, uint32_t locs) {
         const char* nm = vs.names.str(vs.syms[sym].name);
-        if (loc + locs > kMaxAttribLocs || loc + locs > vs.opt.max_vertex_attribs) {
+        if (loc >= kMaxAttribLocs || loc + locs > kMaxAttribLocs || loc + locs > vs.opt.max_vertex_attribs) {
             error("attribute '", nm, "' location out of range");
             return;
         }
-        const uint32_t bits = ((1u << locs) - 1) << loc;
-        if (used & bits) error("attribute '", nm, "' overlaps another active attribute location");
-        used |= bits;
+        // Aliased locations are allowed (GL 2.1 section 2.15.3); automatic locations avoid every taken one
+        used |= ((1u << locs) - 1) << loc;
         links[0][sym].slot = loc;
         Attribute a;
         a.name = add_str(nm), a.type = gl_type(vs.syms[sym].type), a.location = static_cast<uint8_t>(loc);
@@ -360,9 +360,15 @@ void Linker::attributes(const AttribBinding* binds, size_t nb) {
         if (!(use[0][i].flags & kSymUsed)) continue;
         if (s.bi == Bi::kAttrib) take(i, s.loc, 1);
     }
+    // layout(location) takes precedence over glBindAttribLocation (ARB_explicit_attrib_location, section 2.11.3)
     for (uint32_t i = 0; i < vs.syms.size(); ++i) {
         const Symbol& s = vs.syms[i];
-        if (s.qual != Qual::kAttribute || s.bi == Bi::kAttrib || !(use[0][i].flags & kSymUsed)) continue;
+        if (s.qual == Qual::kAttribute && s.bi != Bi::kAttrib && s.loc != kNone && (use[0][i].flags & kSymUsed))
+            take(i, s.loc, s.type.cols);
+    }
+    for (uint32_t i = 0; i < vs.syms.size(); ++i) {
+        const Symbol& s = vs.syms[i];
+        if (s.qual != Qual::kAttribute || s.bi == Bi::kAttrib || s.loc != kNone || !(use[0][i].flags & kSymUsed)) continue;
         const char* nm = vs.names.str(s.name);
         uint32_t loc = kNone;
         for (size_t b = 0; b < nb; ++b)
@@ -380,6 +386,39 @@ void Linker::attributes(const AttribBinding* binds, size_t nb) {
         }
         take(a.sym, loc, a.locs);
     }
+}
+
+// User-defined fragment outputs: layout(location, index) or the lowest free locations (ARB_explicit_attrib_location 3.9.2)
+void Linker::frag_outputs() {
+    const uint32_t maxdb = fs.opt.max_draw_buffers < 32 ? fs.opt.max_draw_buffers : 32;
+    uint32_t used = 0, n = 0;
+    for (uint32_t pass = 0; pass < 2; ++pass)
+        for (uint32_t i = 0; i < fs.syms.size(); ++i) {
+            const Symbol& s = fs.syms[i];
+            if (s.qual != Qual::kFragOut || !(use[1][i].flags & kSymUsed) || (s.loc != kNone) != (pass == 0)) continue;
+            const char* nm = fs.names.str(s.name);
+            uint32_t locs = !s.type.arr() ? 1u : s.type.array > 0 ? static_cast<uint32_t>(s.type.array) : links[1][i].size;
+            if (!locs) locs = 1;
+            n += locs;
+            uint32_t loc = s.loc;
+            if (loc == kNone) {
+                loc = 0;
+                while (loc + locs <= maxdb && (used & (((1ull << locs) - 1) << loc))) ++loc;
+            }
+            if (s.index > 0) { // no dual-source blending: MAX_DUAL_SOURCE_DRAW_BUFFERS is 0
+                error("fragment output '", nm, "' uses index 1 without dual-source blending");
+                continue;
+            }
+            if (loc >= maxdb || locs > maxdb - loc) {
+                error("fragment output '", nm, s.loc != kNone ? "' location out of range" : "' does not fit the free draw buffers");
+                continue;
+            }
+            const uint32_t bits = static_cast<uint32_t>(((1ull << locs) - 1) << loc);
+            if (used & bits) error("fragment output '", nm, "' shares its location and index with another output");
+            used |= bits;
+            links[1][i].slot = loc;
+        }
+    if (n > maxdb) error("more active fragment outputs than draw buffers");
 }
 
 bool Linker::lower(int s, Module& m) {
@@ -439,6 +478,7 @@ bool Linker::run(const AttribBinding* binds, size_t nb) {
     io_sizes(0), io_sizes(1);
     varyings();
     attributes(binds, nb);
+    frag_outputs();
     if (!ok) return false;
     if (!lower(0, p.vs) || !lower(1, p.fs)) {
         ok = false;
