@@ -587,13 +587,19 @@ void close_on_exec() {
 
 } // namespace
 
-// filetest [files] [pipes]; with --after-exec, --arguments, --copy, --wait and --line it is the program that the test executes
+// filetest [files] [pipes], or --directory for the checks of one file system; with --after-exec, --arguments, --copy, --wait and --line it is the program that the test executes
 extern "C" int main(int argc, char** argv) {
     if (argc > 1 && strcmp(argv[1], "--after-exec") == 0) return after_exec(argc, argv);
     if (argc > 1 && strcmp(argv[1], "--arguments") == 0) return long_arguments(argc, argv);
     if (argc > 1 && strcmp(argv[1], "--copy") == 0) return argc > 2 ? copy(argc, argv) : 7;
     if (argc > 1 && strcmp(argv[1], "--wait") == 0) return getchar() == EOF && feof(stdin) ? 0 : 1;
     if (argc > 1 && strcmp(argv[1], "--line") == 0) return one_line();
+    if (argc > 2 && strcmp(argv[1], "--directory") == 0) {
+        creation(argv[2]);
+        positions(argv[2]);
+        printf("[filetest] %s failed=%d\n", argv[2], g_bad);
+        return g_bad ? 1 : 0;
+    }
     struct rlimit rl = {};
     getrlimit(RLIMIT_NOFILE, &rl);
     const int nf = argc > 1 ? atoi(argv[1]) : 400, np = argc > 2 ? atoi(argv[2]) : 150;
