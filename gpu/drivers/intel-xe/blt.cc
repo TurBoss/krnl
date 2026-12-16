@@ -202,7 +202,7 @@ bool read_rect_hook(FbDev* self, uint32_t vram_off, uint32_t level_off, uint32_t
         self->hw_read_rect = nullptr;
         return false;
     }
-    const uint32_t row = (w * 4 + 63) & ~63u, rows = static_cast<uint32_t>(m.size / row);
+    const uint32_t row = (w * 4 + 63) & ~63u, rows = static_cast<uint32_t>(m.size) / row;
     for (uint32_t at = 0; at < h;) {
         const uint32_t n = h - at < rows ? h - at : rows;
         if (row >= 0x10000 || !ring_begin(d, 10)) return false;
