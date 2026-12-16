@@ -427,6 +427,9 @@ bool rect_upload(Device& d, uint64_t va, uint64_t pitch, const uint8_t* data, ui
 bool rect_copies(Device& d, const CopyRect* c, uint32_t n);
 bool rect_blit(Device& d, const HwSurf& dst, const gpu::pipe::Rect& dr, const HwSurf& src, const gpu::pipe::Rect& sr,
                abi::PipeFilter f, bool integer, bool mirror_x, bool mirror_y);
+// The same from the texel coordinates x0, y0, x1, y1
+bool rect_blit(Device& d, const HwSurf& dst, const gpu::pipe::Rect& dr, const HwSurf& src, const float at[4],
+               abi::PipeFilter f, bool integer);
 // Average of the samples planes of src (single-level array, filterable format); a mirrored axis runs from sr's far edge
 bool rect_resolve(Device& d, const HwSurf& dst, const gpu::pipe::Rect& dr, const HwSurf& src, uint32_t samples,
                   const gpu::pipe::Rect& sr, bool mirror_x, bool mirror_y);

@@ -126,4 +126,22 @@ void sample_position(const abi::PipeCaps& c, uint32_t samples, uint32_t i, float
     xy[0] = sample_positions(samples)[i][0], xy[1] = sample_positions(samples)[i][1];
 }
 
+BlitSpan blit_span(const Blit& b, uint32_t axis, uint32_t dst_size, uint32_t src_size) {
+    const int64_t d0 = b.dst[axis], d1 = b.dst[axis + 2], s0 = b.src[axis], s1 = b.src[axis + 2];
+    if (d0 == d1 || s0 == s1) return {};
+    const uint32_t clip = axis ? b.clip.y : b.clip.x;
+    const int64_t end = int64_t{clip} + (axis ? b.clip.h : b.clip.w);
+    int64_t p0 = d0 < d1 ? d0 : d1, p1 = d0 < d1 ? d1 : d0;
+    p0 = p0 < clip ? clip : p0, p1 = p1 > end ? end : p1;
+    if (p1 > dst_size) p1 = dst_size;
+    const double scale = static_cast<double>(s1 - s0) / static_cast<double>(d1 - d0); // edges up to INT_MAX stay exact
+    const auto at = [&](double p) { return static_cast<double>(s0) + (p - static_cast<double>(d0)) * scale; };
+    const auto in = [&](int64_t p) { const double s = at(static_cast<double>(p) + 0.5); return s >= 0.0 && s < src_size; };
+    while (p0 < p1 && !in(p0)) ++p0;
+    while (p0 < p1 && !in(p1 - 1)) --p1;
+    if (p0 >= p1) return {};
+    return {static_cast<uint32_t>(p0), static_cast<uint32_t>(p1), static_cast<float>(at(static_cast<double>(p0))),
+            static_cast<float>(at(static_cast<double>(p1)))};
+}
+
 } // namespace gpu::pipe
