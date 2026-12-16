@@ -266,32 +266,41 @@ bool fence_done(Device& d, uint32_t seq) {
 
 namespace {
 
-// Method headers of the IB entry PFIFO stopped in, up to its DMA get pointer: the command the GPU hangs on. An entry
-// outside the push ring is data (index buffers, push_data): the headers of the ring entry before it lead to it.
+// Method headers of the IB entry PFIFO stopped in, up to its DMA get pointer, and of the push ring entries before
+// it; entries outside the ring are data (index buffers, push_data). Then a pending VM fault (nv50_fb_intr).
 void log_stuck_entry(Device& d) {
     const Mmio& m = d.mmio;
     const Chan& c = d.chan;
     const uint32_t get = m.rd(userd(d, kUserdGpGet));
     const uint64_t dget = uint64_t{m.rd(0x003328)} << 32 | m.rd(0x003244);
-    d.log("fifo: dma get ", dget);
-    for (uint32_t back = 1; back <= 2; ++back) {
+    d.log("fifo: dma get ", dget, " trapped data ", m.rd(0x400708));
+    for (uint32_t back = 1, rings = 0; back <= 8 && rings < 3; ++back) {
         const uint32_t e = (get - back) & (c.gp_entries - 1);
         const uint32_t w1 = d.vrd32(c.gpfifo.vram + e * 8ull + 4);
         const uint64_t va = d.vrd32(c.gpfifo.vram + e * 8ull) | uint64_t{w1 & 0xff} << 32, words = w1 >> 10;
-        d.log(back == 1 ? "fifo: stuck entry " : "fifo: entry before ", va, " words ", words);
+        d.log("fifo: entry ", va, " words ", words);
         if (va < c.push.va() || va + words * 4 > c.push.va() + c.push.size) continue;
-        // Headers: count 28:18, subchannel 15:13, method 12:2; the last 24 before the get pointer
-        uint64_t hdr[24];
-        uint32_t n = 0;
-        for (uint64_t i = 0; i < words;) {
-            const uint64_t at = va + i * 4;
-            if (back == 1 && at >= dget) break;
-            const uint32_t h = d.vrd32(c.push.vram + (at - c.push.va()));
-            hdr[n++ % 24] = uint64_t{(h >> 13 & 7)} << 16 | (h & 0x1ffc) | uint64_t{h >> 18 & 0x7ff} << 32;
-            i += 1 + (h >> 18 & 0x7ff);
+        ++rings;
+        // NV50 headers: increasing, non-increasing (0x40000000), long non-increasing (0x00030000, count next)
+        constexpr uint32_t kKeep = 16;
+        uint32_t hdr[kKeep], val[kKeep], n = 0;
+        auto rd = [&](uint64_t i) { return i < words ? d.vrd32(c.push.vram + (va + i * 4 - c.push.va())) : 0u; };
+        for (uint64_t i = 0; i < words && !(back == 1 && va + i * 4 >= dget);) {
+            const uint32_t h = rd(i);
+            const bool inc = (h & 0xe0030003u) == 0, ni = (h & 0xe0030003u) == 0x40000000u;
+            const bool lng = (h & 0xffff0003u) == 0x00030000u;
+            hdr[n % kKeep] = h, val[n % kKeep] = rd(i + 1), ++n;
+            if (!inc && !ni && !lng) break; // not a method header: the walk lost the stream
+            i += lng ? 2 + rd(i + 1) : 1 + (h >> 18 & 0x7ff);
         }
-        for (uint32_t k = n > 24 ? n - 24 : 0; k < n; ++k) d.log("fifo:  count/subc/mthd ", hdr[k % 24]);
-        return;
+        for (uint32_t k = n > kKeep ? n - kKeep : 0; k < n; ++k)
+            d.log("fifo:  header ", hdr[k % kKeep], " data ", val[k % kKeep]);
+    }
+    const uint32_t vm = m.rd(0x100c90);
+    if (!(vm & 0x80000000u)) return;
+    for (uint32_t i = 0; i < 6; ++i) {
+        m.wr(0x100c90, (vm & 0x00ffffffu) | i << 24);
+        d.log("fifo: vm fault ", i, " ", m.rd(0x100c94));
     }
 }
 
