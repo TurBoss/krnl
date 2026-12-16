@@ -145,13 +145,18 @@ bool login(Client& c, int port, const char* pw) {
     return c.expect("$ ");
 }
 
-// How often the process has run
-long switches(Client& c, const char* name) {
+std::string top(Client& c) {
     const size_t from = c.text().size();
     c.send("cat /proc/top\r");
-    if (!c.expect(" c0(t=") || !c.expect("$ ")) return 0;
-    const size_t at = c.text().find(std::string(":") + name + "(", from), sw = at == std::string::npos ? at : c.text().find("sw=", at);
-    return sw == std::string::npos ? 0 : std::atol(c.text().c_str() + sw + 3);
+    return c.expect(" c0(t=") && c.expect("$ ") ? c.text().substr(from) : std::string();
+}
+
+// How often the processes with that name have run
+long switches(const std::string& list, const std::string& name) {
+    long sum = 0;
+    for (size_t at = 0; (at = list.find(":" + name + "(", at)) != std::string::npos; ++at)
+        if (const size_t sw = list.find("sw=", at); sw != std::string::npos) sum += std::atol(list.c_str() + sw + 3);
+    return sum;
 }
 
 } // namespace
@@ -169,11 +174,14 @@ int main(int argc, char** argv) {
         check(login(a, port, pw), "telnet login");
         check(a.negotiations() >= 2, "server offered WILL ECHO / WILL SGA");
         constexpr int kIdle = 10; // seconds
-        const long first = switches(a, "rshd"), before = switches(a, "rshd"); // what the question itself takes
+        const std::string first = top(a), before = top(a); // what the question itself takes
         sleep(kIdle);
-        const long idle = switches(a, "rshd") - before - (before - first);
-        std::printf("  rshd with an idle session: %.1f task switches per second\n", static_cast<double>(idle) / kIdle);
-        check(first > 0 && idle < 5 * kIdle, "an idle session costs nothing");
+        const std::string after = top(a);
+        for (const char* name : {"rshd", "cons-srv", "net-srv", "sh"}) {
+            const long start = switches(before, name), idle = switches(after, name) - start - (start - switches(first, name));
+            std::printf("  %s with an idle session: %.1f task switches per second\n", name, static_cast<double>(idle) / kIdle);
+            if (std::string(name) == "rshd") check(start > 0 && idle < 5 * kIdle, "rshd does nothing for an idle session");
+        }
         a.send("ls\r");
         check(a.expect("dev/") && a.expect("$ "), "ls");
         a.send("cat /proc/cmdline\r");
