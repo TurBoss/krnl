@@ -300,33 +300,35 @@ struct VtxFmtDesc {
     bool     valid = false;
 };
 
+// Vertex attribute formats by component size and kind (ac_get_vtx_format_info): 8 / 16 / 32-bit components, one,
+// two or four of them (three only of 32 bits); missing components read 0, 0, 1
 VtxFmtDesc map_vtx_fmt(P::PipeFmt f) {
-    switch (f) {
-        case P::PipeFmt::kR32Float:          return {kGcnBufFmt32,          kGcnBufNumFloat, {4u, 0u, 0u, 1u}, true};
-        case P::PipeFmt::kR32G32Float:       return {kGcnBufFmt32_32,       kGcnBufNumFloat, {4u, 5u, 0u, 1u}, true};
-        case P::PipeFmt::kR32G32B32Float:    return {kGcnBufFmt32_32_32,    kGcnBufNumFloat, {4u, 5u, 6u, 1u}, true};
-        case P::PipeFmt::kR32G32B32A32Float: return {kGcnBufFmt32_32_32_32, kGcnBufNumFloat, {4u, 5u, 6u, 7u}, true};
-        case P::PipeFmt::kR16G16Float:       return {kGcnBufFmt16_16,       kGcnBufNumFloat, {4u, 5u, 0u, 1u}, true};
-        case P::PipeFmt::kR16G16B16A16Float: return {kGcnBufFmt16_16_16_16, kGcnBufNumFloat, {4u, 5u, 6u, 7u}, true};
-        case P::PipeFmt::kR16G16Unorm:       return {kGcnBufFmt16_16,       kGcnBufNumUnorm, {4u, 5u, 0u, 1u}, true};
-        case P::PipeFmt::kR16G16Snorm:       return {kGcnBufFmt16_16,       kGcnBufNumSnorm, {4u, 5u, 0u, 1u}, true};
-        case P::PipeFmt::kR16G16B16A16Unorm: return {kGcnBufFmt16_16_16_16, kGcnBufNumUnorm, {4u, 5u, 6u, 7u}, true};
-        case P::PipeFmt::kR16G16B16A16Snorm: return {kGcnBufFmt16_16_16_16, kGcnBufNumSnorm, {4u, 5u, 6u, 7u}, true};
-        case P::PipeFmt::kR8G8B8A8Unorm:     return {kGcnBufFmt8_8_8_8,     kGcnBufNumUnorm, {4u, 5u, 6u, 7u}, true};
-        case P::PipeFmt::kB8G8R8A8Unorm:     return {kGcnBufFmt8_8_8_8,     kGcnBufNumUnorm, {6u, 5u, 4u, 7u}, true};
-        case P::PipeFmt::kR8G8B8A8Snorm:     return {kGcnBufFmt8_8_8_8,     kGcnBufNumSnorm, {4u, 5u, 6u, 7u}, true};
-        case P::PipeFmt::kR8G8B8A8Uint:      return {kGcnBufFmt8_8_8_8,     kGcnBufNumUint,  {4u, 5u, 6u, 7u}, true};
-        case P::PipeFmt::kR8G8B8A8Sint:      return {kGcnBufFmt8_8_8_8,     kGcnBufNumSint,  {4u, 5u, 6u, 7u}, true};
-        case P::PipeFmt::kR32Uint:           return {kGcnBufFmt32,          kGcnBufNumUint,  {4u, 0u, 0u, 1u}, true};
-        case P::PipeFmt::kR32G32Uint:        return {kGcnBufFmt32_32,       kGcnBufNumUint,  {4u, 5u, 0u, 1u}, true};
-        case P::PipeFmt::kR32G32B32Uint:     return {kGcnBufFmt32_32_32,    kGcnBufNumUint,  {4u, 5u, 6u, 1u}, true};
-        case P::PipeFmt::kR32G32B32A32Uint:  return {kGcnBufFmt32_32_32_32, kGcnBufNumUint,  {4u, 5u, 6u, 7u}, true};
-        case P::PipeFmt::kR32Sint:           return {kGcnBufFmt32,          kGcnBufNumSint,  {4u, 0u, 0u, 1u}, true};
-        case P::PipeFmt::kR32G32Sint:        return {kGcnBufFmt32_32,       kGcnBufNumSint,  {4u, 5u, 0u, 1u}, true};
-        case P::PipeFmt::kR32G32B32Sint:     return {kGcnBufFmt32_32_32,    kGcnBufNumSint,  {4u, 5u, 6u, 1u}, true};
-        case P::PipeFmt::kR32G32B32A32Sint:  return {kGcnBufFmt32_32_32_32, kGcnBufNumSint,  {4u, 5u, 6u, 7u}, true};
-        default:                             return {};
+    if (!P::fmt_is_vertex(f)) return {};
+    const P::FmtInfo& fi = P::fmt_info(f);
+    const uint32_t cb = fi.comps ? fi.bytes / fi.comps : 0u;
+    if (fi.srgb || fi.comps * cb != fi.bytes || (fi.comps == 3u && cb != 4u) || (cb == 1u && fi.kind == P::kFloat))
+        return {};
+    static constexpr uint8_t kData[3][4] = {
+        {kGcnBufFmt8, kGcnBufFmt8_8, 0u, kGcnBufFmt8_8_8_8},
+        {kGcnBufFmt16, kGcnBufFmt16_16, 0u, kGcnBufFmt16_16_16_16},
+        {kGcnBufFmt32, kGcnBufFmt32_32, kGcnBufFmt32_32_32, kGcnBufFmt32_32_32_32}};
+    const uint32_t row = cb == 1u ? 0u : cb == 2u ? 1u : cb == 4u ? 2u : 3u;
+    if (row > 2u || fi.comps < 1u || fi.comps > 4u) return {};
+    uint32_t num = 0u;
+    switch (fi.kind) {
+        case P::kUnorm:   num = kGcnBufNumUnorm; break;
+        case P::kSnorm:   num = kGcnBufNumSnorm; break;
+        case P::kUscaled: num = kGcnBufNumUscaled; break;
+        case P::kSscaled: num = kGcnBufNumSscaled; break;
+        case P::kUint:    num = kGcnBufNumUint; break;
+        case P::kSint:    num = kGcnBufNumSint; break;
+        case P::kFloat:   num = kGcnBufNumFloat; break;
+        default:          return {};
     }
+    VtxFmtDesc d{kData[row][fi.comps - 1u], num, {4u, 0u, 0u, 1u}, true};
+    for (uint32_t c = 1u; c < fi.comps; ++c) d.swz[c] = static_cast<uint8_t>(4u + c);
+    if (fi.bgra) d.swz[0] = 6u, d.swz[2] = 4u;
+    return d;
 }
 
 uint32_t map_cmp(abi::PipeCompare c) {
@@ -725,6 +727,24 @@ uint64_t pipe_tex_size_hook(FbDev*, const P::Texture& t) {
     return gcn_zs_level(t.fmt, t.width, t.height, t.levels, 0u, l, t.depth) ? l.total : 0u;
 }
 
+// Format capabilities from the maps draws use; blending as radeonsi offers it (colour targets but integer ones),
+// no multisampling yet
+uint32_t pipe_fmt_caps_hook(FbDev*, abi::PipeFmt f) {
+    if (f == P::PipeFmt::kNone || f >= P::PipeFmt::kCount) return 0u;
+    const P::FmtInfo& fi = P::fmt_info(f);
+    uint32_t c = 0u;
+    if (map_vtx_fmt(f).valid) c |= abi::kFmtCapVertex;
+    if (map_img_fmt(f).valid) c |= abi::kFmtCapTexBuffer;
+    const ImgFmtDesc tf = map_tex_fmt(f);
+    if (tf.valid && !tf.internal && !P::fmt_is_integer(f)) c |= abi::kFmtCapFilter;
+    const CbFmtDesc cf = map_cb_fmt(f);
+    GcnZsLayout l;
+    if (fi.kind == P::kDepth ? gcn_zs_layout(f, 8u, 8u, 8u * fi.bytes, l) : cf.valid && !cf.internal)
+        c |= abi::kFmtCapRender;
+    if (fi.kind != P::kDepth && cf.valid && !cf.internal && !P::fmt_is_integer(f)) c |= abi::kFmtCapBlend;
+    return c;
+}
+
 // Textures a stage samples: targets, formats and layouts the T# describes
 bool tex_stage_ok(GcnDev* d, const P::State& st, uint32_t stg, const GcnPipeShader* sh) {
     const uint32_t mask = sh->tex_mask;
@@ -1063,8 +1083,13 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         const VtxFmtDesc vf = map_vtx_fmt(a.fmt);
         if (!vf.valid || vb.mem.size <= a.offset) continue;
         const uint64_t mc = d->vram_mc_base + vb.mem.vram + a.offset;
-        const uint32_t num_rec = static_cast<uint32_t>(
-            (vb.mem.size - a.offset > 0xFFFFFFFFu) ? 0xFFFFFFFFu : (vb.mem.size - a.offset));
+        // NUM_RECORDS: bytes on GFX8, whole vertices of STRIDE on GFX6-7
+        uint64_t avail = vb.mem.size - a.offset;
+        if (d->gen != GcnGen::kVi && vb.stride) {
+            const uint32_t fb = P::fmt_info(a.fmt).bytes;
+            avail = avail < fb ? 0u : (avail - fb) / vb.stride + 1u;
+        }
+        const uint32_t num_rec = static_cast<uint32_t>(avail > 0xFFFFFFFFu ? 0xFFFFFFFFu : avail);
         write_vsharp(vtab + a.location * 4u, mc, vb.stride, num_rec, vf.data_fmt, vf.num_fmt, vf.swz);
         loc_bound[a.location] = true;
     }
@@ -2512,6 +2537,7 @@ void gcn_pipe_attach(GcnDev* d) {
     if (!d || !d->ring_ready) return;
     FbDev& b = d->base;
     b.pipe_caps           = pipe_caps_hook;
+    b.pipe_fmt_caps       = pipe_fmt_caps_hook;
     b.pipe_shader_create  = pipe_shader_create_hook;
     b.pipe_shader_destroy = pipe_shader_destroy_hook;
     b.pipe_draw           = pipe_draw_hook;

@@ -85,6 +85,21 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
 - **LOD queries:** IMAGE_GET_LOD in fragment shaders, on the coordinates sampling uses.
 - **Compute shaders:** their textures are checked as draws check theirs (target, format, layout).
 
+## Vertex attributes and format capabilities
+
+- **Vertex formats:** every vertex format but sRGB fetches with a buffer DATA_FORMAT /
+  NUM_FORMAT pair: 1, 2 or 4 components of 8, 16 or 32 bits (3 only of 32 bits), UNORM, SNORM,
+  USCALED, SSCALED, UINT, SINT and FLOAT (not of 8 bits). BGRA swaps through DST_SEL.
+- **NUM_RECORDS:** bytes on GFX8. On GFX6-7 it counts whole vertices of STRIDE, as radeonsi
+  sets it.
+- **pipe_fmt_caps:** derived from the maps draws use:
+  - Render: CB formats and the DB's depth formats.
+  - Blend: CB formats but integer ones.
+  - Filter: sampled formats but integer ones.
+  - TexBuffer: texel buffer formats.
+  - Vertex: the vertex formats above.
+  - No Multisample yet.
+
 ## Rasterization
 
 - **Primitives:** points, lines, line strips and loops, triangles, strips, fans, quads, quad
