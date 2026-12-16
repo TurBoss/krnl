@@ -29,7 +29,7 @@ enum SpvOp : uint16_t {
     OpImageSampleDrefExplicitLod = 90, OpImageSampleProjImplicitLod = 91, OpImageSampleProjExplicitLod = 92,
     OpImageSampleProjDrefImplicitLod = 93, OpImageSampleProjDrefExplicitLod = 94, OpImageFetch = 95, OpImageGather = 96, OpImageDrefGather = 97,
     OpImageRead = 98, OpImageWrite = 99, OpImage = 100,
-    OpImageQuerySizeLod = 103, OpImageQuerySize = 104, OpImageQueryLod = 105, OpImageQueryLevels = 106, OpConvertFToU = 109,
+    OpImageQuerySizeLod = 103, OpImageQuerySize = 104, OpImageQueryLod = 105, OpImageQueryLevels = 106, OpImageQuerySamples = 107, OpConvertFToU = 109,
     OpConvertFToS = 110, OpConvertSToF = 111, OpConvertUToF = 112, OpUConvert = 113, OpSConvert = 114,
     OpFConvert = 115, OpQuantizeToF16 = 116, OpBitcast = 124, OpSNegate = 126, OpFNegate = 127, OpIAdd = 128,
     OpFAdd = 129, OpISub = 130, OpFSub = 131, OpIMul = 132, OpFMul = 133, OpUDiv = 134, OpSDiv = 135, OpFDiv = 136,
@@ -48,7 +48,7 @@ enum SpvOp : uint16_t {
     OpBitwiseAnd = 199, OpNot = 200, OpBitFieldInsert = 201, OpBitFieldSExtract = 202, OpBitFieldUExtract = 203,
     OpBitReverse = 204, OpBitCount = 205, OpDPdx = 207, OpDPdy = 208, OpFwidth = 209, OpDPdxFine = 210,
     OpDPdyFine = 211, OpFwidthFine = 212, OpDPdxCoarse = 213, OpDPdyCoarse = 214, OpFwidthCoarse = 215,
-    OpControlBarrier = 224, OpMemoryBarrier = 225, OpAtomicLoad = 227, OpAtomicStore = 228, OpAtomicExchange = 229,
+    OpEmitVertex = 218, OpEndPrimitive = 219, OpControlBarrier = 224, OpMemoryBarrier = 225, OpAtomicLoad = 227, OpAtomicStore = 228, OpAtomicExchange = 229,
     OpAtomicCompareExchange = 230, OpAtomicCompareExchangeWeak = 231, OpAtomicIIncrement = 232,
     OpAtomicIDecrement = 233, OpAtomicIAdd = 234, OpAtomicISub = 235, OpAtomicSMin = 236, OpAtomicUMin = 237,
     OpAtomicSMax = 238, OpAtomicUMax = 239, OpAtomicAnd = 240, OpAtomicOr = 241, OpAtomicXor = 242,
@@ -60,7 +60,7 @@ enum SpvOp : uint16_t {
 };
 
 enum Capability : uint32_t {
-    CapMatrix = 0, CapShader = 1, CapClipDistance = 32, CapCullDistance = 33, CapImageCubeArray = 34,
+    CapMatrix = 0, CapShader = 1, CapGeometry = 2, CapGeometryPointSize = 24, CapClipDistance = 32, CapCullDistance = 33, CapImageCubeArray = 34,
     CapUniformBufferArrayDynamicIndexing = 28, CapSampledImageArrayDynamicIndexing = 29, CapSampled1D = 43,
     CapInputAttachment = 40, CapImage1D = 44, CapSampledCubeArray = 45, CapSampledBuffer = 46, CapImageBuffer = 47,
     CapStorageImageExtendedFormats = 49, CapImageQuery = 50,
@@ -77,13 +77,16 @@ enum Decoration : uint32_t {
 
 enum BuiltIn : uint32_t {
     BiPosition = 0, BiPointSize = 1, BiClipDistance = 3, BiCullDistance = 4, BiVertexId = 5, BiInstanceId = 6,
+    BiPrimitiveId = 7, BiInvocationId = 8, BiLayer = 9,
     BiFragCoord = 15, BiPointCoord = 16, BiFrontFacing = 17, BiFragDepth = 22, BiVertexIndex = 42,
     BiInstanceIndex = 43, BiNumWorkgroups = 24, BiWorkgroupSize = 25, BiWorkgroupId = 26, BiLocalInvocationId = 27,
     BiGlobalInvocationId = 28, BiLocalInvocationIndex = 29,
 };
 
 enum ExecMode : uint32_t {
-    ModePixelCenterInteger = 6, ModeOriginUpperLeft = 7, ModeOriginLowerLeft = 8, ModeEarlyFragmentTests = 9,
+    ModeInvocations = 0, ModeInputPoints = 19, ModeInputLines = 20, ModeInputLinesAdjacency = 21, ModeTriangles = 22,
+    ModeInputTrianglesAdjacency = 23, ModeOutputVertices = 26, ModeOutputPoints = 27, ModeOutputLineStrip = 28,
+    ModeOutputTriangleStrip = 29, ModePixelCenterInteger = 6, ModeOriginUpperLeft = 7, ModeOriginLowerLeft = 8, ModeEarlyFragmentTests = 9,
     ModeDepthReplacing = 12, ModeDepthGreater = 14, ModeDepthLess = 15, ModeDepthUnchanged = 16,
     ModeLocalSize = 17, ModeLocalSizeId = 38,
 };

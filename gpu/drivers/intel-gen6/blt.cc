@@ -302,7 +302,8 @@ bool blt_copy_linear(Device& d, uint64_t dst, uint64_t src, uint64_t bytes) {
     return true;
 }
 
-// No copies from or to Y tiles yet, the render engine does them
+// The render engine copies Y tiles: the blitter can as well (BCS_SWCTRL), but the engines wait for each other.
+// glgears at 2160x1440 on HD 5000 fell from 126 to 55 frames per second with it.
 bool blt_copy(Device&, uint32_t, const BltSurf&, uint32_t, uint32_t, const BltSurf&, uint32_t, uint32_t, uint32_t, uint32_t) {
     return false;
 }
