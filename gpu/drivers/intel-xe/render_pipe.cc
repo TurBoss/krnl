@@ -577,6 +577,8 @@ void wait_idle_hook(FbDev* self) {
     (void)gpu_idle(d);
 }
 
+bool vram_reclaim_hook(FbDev* self) { return vram_reclaim(dev(self)); }
+
 void vram_free_hook(FbDev* self, uint32_t vram_off, uint64_t bytes) { shadows_free(dev(self), {vram_off, bytes}); }
 
 } // namespace
@@ -602,6 +604,7 @@ void render_hook(Device& d) {
     b.hw_wait_idle = wait_idle_hook;
     b.hw_sync_read = sync_read_hook;
     b.hw_vram_free = vram_free_hook;
+    b.hw_vram_reclaim = vram_reclaim_hook, b.pipe_tex_vram = true;
 }
 
 } // namespace fb::xe

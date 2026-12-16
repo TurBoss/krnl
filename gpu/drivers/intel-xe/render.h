@@ -267,6 +267,7 @@ bool color_target(Device& d, const gpu::pipe::Surface& s, bool discard, HwSurf& 
 bool color_source(Device& d, const gpu::pipe::Surface& s, HwSurf& out);
 // Y-tiled copy that is newer than the linear surface at vram; null if the linear texels are current
 Shadow* tiled_newer(Device& d, uint64_t vram, uint32_t pitch, uint32_t bytes);
+bool vram_reclaim(Device& d); // gives a surface copy's memory back to gpu-srv
 void shadows_free(Device& d, const gpu::pipe::Mem& m);                // the linear range no longer exists
 void shadows_gpu_wrote(Device& d, const gpu::pipe::Mem& m);           // linear range written by the GPU
 bool before_gpu_read(Device& d, const gpu::pipe::Mem& m);             // linear range read by the GPU next

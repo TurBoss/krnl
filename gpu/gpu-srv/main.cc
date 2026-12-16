@@ -1320,8 +1320,7 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
 
 } // namespace
 
-// Offscreen VRAM for BOs and the 2D engine; returns false when the device has none (or it is exhausted).
-bool gpusrv::vram_alloc(fb::FbDev* dev, uint64_t bytes, uint64_t& off, uint64_t align) {
+static bool vram_take(fb::FbDev* dev, uint64_t bytes, uint64_t align, uint64_t& off) {
     if (!dev->pixels) return false;
     if (!g_vram_heap_ready) {
         const uint64_t base = (dev->fb_bytes + 4095u) & ~uint64_t{4095};
@@ -1331,6 +1330,15 @@ bool gpusrv::vram_alloc(fb::FbDev* dev, uint64_t bytes, uint64_t& off, uint64_t 
     }
     off = g_vram_heap.alloc(bytes, align);
     return off != 0;
+}
+
+static void vram_give(fb::FbDev*, uint64_t off, uint64_t bytes) { g_vram_heap.release(off, bytes); }
+
+// Offscreen VRAM for BOs and the 2D engine; returns false when the device has none (or it is exhausted).
+bool gpusrv::vram_alloc(fb::FbDev* dev, uint64_t bytes, uint64_t& off, uint64_t align) {
+    while (!vram_take(dev, bytes, align, off))
+        if (!dev->hw_vram_reclaim || !dev->hw_vram_reclaim(dev)) return false;
+    return true;
 }
 
 void gpusrv::vram_free(uint64_t off, uint64_t bytes) { g_vram_heap.release(off, bytes); }
@@ -1497,7 +1505,8 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
             // No data from the previous owner; drivers may also round reads up within the 4 KiB allocation.
             volatile uint64_t* z = reinterpret_cast<volatile uint64_t*>(dev->pixels + off / 4u);
             for (uint64_t i = 0; i < aligned / 8; ++i) z[i] = 0;
-        } else if (!(req.flags & abi::kGemFlagScanout) && slab_alloc(ring, aligned, va)) {
+        } else if (!(req.flags & abi::kGemFlagScanout) && !((req.flags & abi::kGemFlagTexture) && dev->pipe_tex_vram) &&
+                   slab_alloc(ring, aligned, va)) {
             static bool warned = false;
             if (!warned && want_vram) warned = true, warn_bo_alloc(ring, "VRAM full, BO in system memory:", aligned);
             bo.flags &= ~abi::kGemFlagVram;
@@ -1915,6 +1924,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     fb::FbDev* dev = fb::probe_fb(ring);
     g_dev = dev;
+    if (dev) dev->vram_take = vram_take, dev->vram_give = vram_give;
 
     static constexpr char kCtlPath[]   = "/dev/fb0/ctl";
     static constexpr char kDataPath[]  = "/dev/fb0/data";
