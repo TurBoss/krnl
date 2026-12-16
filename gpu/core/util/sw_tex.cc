@@ -271,6 +271,18 @@ void fetch_texel_i(const TexUnit& u, const TexLevel& lv, uint32_t x, uint32_t y,
     Px<F>::unpack_i(u.base + lv.off + layer * lv.slice + uint64_t{y} * lv.pitch + uint64_t{x} * Px<F>::kBytes, o);
 }
 
+// kS8Uint views: the stencil byte at O of B-byte depth/stencil texels
+template <uint32_t B, uint32_t O>
+void fetch_stencil_i(const TexUnit& u, const TexLevel& lv, uint32_t x, uint32_t y, uint32_t layer, uint32_t o[4]) {
+    o[0] = u.base[lv.off + layer * lv.slice + uint64_t{y} * lv.pitch + uint64_t{x} * B + O], o[1] = o[2] = 0, o[3] = 1;
+}
+template <uint32_t B, uint32_t O>
+void fetch_stencil(const TexUnit& u, const TexLevel& lv, uint32_t x, uint32_t y, uint32_t layer, float o[4]) {
+    uint32_t v[4];
+    fetch_stencil_i<B, O>(u, lv, x, y, layer, v);
+    for (int k = 0; k < 4; ++k) o[k] = static_cast<float>(v[k]);
+}
+
 struct FmtFns {
     TexLevelFn sample;
     TexFetchFn fetch;
@@ -337,6 +349,9 @@ void init_unit(TexStage& ts, uint32_t un) {
     u.cube = cube && t.width == t.height && !b.samp.cube_faces;
     u.compare = b.samp.compare <= static_cast<uint32_t>(PipeCompare::kAlways);
     u.sample = fn.sample, u.fetch = fn.fetch, u.fetch_i = fn.fetch_i;
+    if (t.stencil && t.fmt == PipeFmt::kZ24UnormS8Uint) u.fetch = fetch_stencil<4, 3>, u.fetch_i = fetch_stencil_i<4, 3>;
+    else if (t.stencil && t.fmt == PipeFmt::kZ32FloatS8X24Uint) u.fetch = fetch_stencil<8, 4>, u.fetch_i = fetch_stencil_i<8, 4>;
+    else if (t.stencil) return;
     u.ok = true;
 }
 

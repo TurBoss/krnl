@@ -685,7 +685,11 @@ bool Ctx::setup_targets() {
         }
     }
     if (!ds_on && s.zs.fmt != PipeFmt::kZ32Float && s.zs.fmt != PipeFmt::kZ32FloatS8X24Uint) zres = zres ? zres : 2.0f / 16777216.0f;
-    return any && (nrt || ds_on || samples);
+    // without targets the area is the viewport cut by the scissor (kMaxDim), all layers
+    bool bound = s.zs.valid();
+    for (uint32_t i = 0; i < s.ncolor && i < pipe::kMaxTargets; ++i) bound |= s.color[i].valid();
+    any |= !bound;
+    return any && (nrt || ds_on || samples || (fi && fi->stores));
 }
 
 bool Ctx::setup_link() {
@@ -1867,6 +1871,7 @@ UnpackFn unpack_fn(PipeFmt fmt) {
 
 void sw_pipe_caps(abi::PipeCaps& c) {
     c.level = static_cast<uint32_t>(abi::PipeLevel::kSm4);
+    c.features2 = abi::kPipeFeat2EmptySamples; // a pass per sample also without targets
     c.features = abi::kPipeFeatVertexHw | abi::kPipeFeatFlowControl | abi::kPipeFeatVsTexture | abi::kPipeFeatInteger |
                  abi::kPipeFeatNpot | abi::kPipeFeatTex3d | abi::kPipeFeatTexCube | abi::kPipeFeatTexArray |
                  abi::kPipeFeatTexFloat | abi::kPipeFeatRtFloat | abi::kPipeFeatTexCompressed |
@@ -1894,6 +1899,7 @@ void sw_pipe_caps(abi::PipeCaps& c) {
 // Every texture format samples with filtering; uncompressed ones render, blend unless integer, and serve as texel
 // buffers; the shared exponent format only samples
 uint32_t sw_pipe_fmt_caps(abi::PipeFmt f) {
+    if (f == abi::PipeFmt::kS8Uint) return abi::kFmtCapTexture; // sw_tex fetch_stencil
     uint32_t c = pipe::fmt_is_vertex(f) ? abi::kFmtCapVertex : 0u;
     if (!pipe::fmt_is_texture(f)) return c;
     const pipe::FmtInfo& i = pipe::fmt_info(f);
