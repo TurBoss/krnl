@@ -428,9 +428,10 @@ bool arm_wait(abi::Sqe& recv, uint32_t timeout) {
         if (nic->arm) {
             if (!event) seen = nic->arm(nic);
             event = nic->event;
-        } else if (nic->irq_id && !nic->irq_wait_broken) {
-            irq = true;
-        } else {
+            continue;
+        }
+        irq |= nic->irq_id != 0; // also while the card is polled: its first interrupt ends that
+        if (!nic->irq_id || nic->irq_wait_broken) {
             if (timeout > 10) timeout = 10;
             hot |= g_now - i->active < 3;
         }
@@ -455,9 +456,15 @@ void note_wakeup(bool expired, uint32_t timeout) {
     nic_mb();
     for (const Iface* i : g_ifaces) {
         NicDev* nic = i->nic;
-        if (!nic || !nic->irq_id || nic->irq_wait_broken || !nic->rx_has_pending || !nic->rx_has_pending(nic)) continue;
-        if (!expired) ++nic->irq_wakeups;
-        else if (++nic->irq_timeouts >= 3 && !nic->irq_wakeups) nic->irq_wait_broken = true; // the line never fires: poll
+        if (!nic || !nic->irq_id || !nic->rx_has_pending || !nic->rx_has_pending(nic)) continue;
+        if (expired) {
+            ++nic->irq_timeouts;
+            nic->irq_wait_broken = ++nic->irq_silent >= 3; // the line does not fire: poll
+        } else {
+            ++nic->irq_wakeups;
+            nic->irq_silent = 0;
+            nic->irq_wait_broken = false;
+        }
     }
 }
 
