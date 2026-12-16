@@ -13,7 +13,7 @@ namespace {
 namespace P = gpu::pipe;
 namespace S = gpu::shader;
 
-constexpr uint32_t kPipeMaxUnits   = 8u;
+constexpr uint32_t kPipeMaxUnits   = kGcnTexUnits;
 constexpr uint32_t kPipeMaxCbufs   = P::kMaxCbufs; // uniforms in 0, uniform blocks bound as buffers after it
 constexpr uint32_t kPipeMaxTargets = 4u;
 
