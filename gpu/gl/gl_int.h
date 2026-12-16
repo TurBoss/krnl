@@ -544,7 +544,7 @@ struct GlContext : GlClientArrays {
     float      light_model_amb[4];
     bool       light_two_side, light_local_viewer;
     GLenum     fog_mode;
-    float      fog_start, fog_end, fog_density;
+    float      fog_start, fog_end, fog_density, fog_index;
     float      fog_color[4];
 
     // Matrix stacks
