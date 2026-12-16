@@ -86,11 +86,11 @@ bool starts_with(const char* s, size_t len, const char* pre) {
 
 } // namespace
 
-extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
+extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
     abi::IoRing ring;
     usr::ring_init(ring);
 
-    hid::HidDev* drv = hid::probe_hid(ring, static_cast<uint32_t>(task_id));
+    hid::HidDev* drv = hid::probe_hid(ring);
     HidState state{};
     const hid::EventSink sink{sink_push_kbd, sink_push_mouse, &state};
 

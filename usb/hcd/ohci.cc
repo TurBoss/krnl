@@ -1,4 +1,4 @@
-// USB 1.1 OHCI host controller driver (control, interrupt, bulk)
+// USB 1.1 OHCI host controller driver (control, queued bulk/interrupt/isochronous pipes)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -15,13 +15,16 @@ constexpr uintptr_t kOhciRevision     = 0x00;
 constexpr uintptr_t kOhciControl      = 0x04;
 constexpr uintptr_t kOhciCmdStatus    = 0x08;
 constexpr uintptr_t kOhciIntrStatus   = 0x0C;
+constexpr uintptr_t kOhciIntrEnable   = 0x10;
 constexpr uintptr_t kOhciIntrDisable  = 0x14;
 constexpr uintptr_t kOhciHcca         = 0x18;
 constexpr uintptr_t kOhciCtrlHeadEd   = 0x20;
 constexpr uintptr_t kOhciCtrlCurEd    = 0x24;
 constexpr uintptr_t kOhciBulkHeadEd   = 0x28;
+constexpr uintptr_t kOhciBulkCurEd    = 0x2C;
 constexpr uintptr_t kOhciFmInterval   = 0x34;
 constexpr uintptr_t kOhciPeriodicSt   = 0x40;
+constexpr uint32_t  kOhciCtrlRwc      = 1u << 9; // remote wakeup connected, set by the firmware
 constexpr uintptr_t kOhciRhDescA      = 0x48;
 constexpr uintptr_t kOhciRhStatus     = 0x50;
 constexpr uintptr_t kOhciRhPortStatus = 0x54;
@@ -29,14 +32,17 @@ constexpr uintptr_t kOhciRhPortStatus = 0x54;
 constexpr uint32_t kOhciCtrlPle  = 1u << 2;
 constexpr uint32_t kOhciCtrlIe   = 1u << 3;
 constexpr uint32_t kOhciCtrlCle  = 1u << 4;
+constexpr uint32_t kOhciCtrlBle  = 1u << 5;
 constexpr uint32_t kOhciCtrlOper = 2u << 6;
 constexpr uint32_t kOhciCtrlIr   = 1u << 8;
 
 constexpr uint32_t kOhciCmdHcr   = 1u << 0;
 constexpr uint32_t kOhciCmdClf   = 1u << 1;
+constexpr uint32_t kOhciCmdBlf   = 1u << 2;
 constexpr uint32_t kOhciCmdOcr   = 1u << 3;
 
-constexpr uint32_t kOhciIntrSf   = 1u << 2;
+constexpr uint32_t kOhciIntrWdh  = 1u << 1;
+constexpr uint32_t kOhciIntrMie  = 1u << 31;
 
 struct [[gnu::packed]] OhciHcca {
     uint32_t int_table[32];
@@ -73,24 +79,22 @@ struct [[gnu::packed]] OhciIsoTd {
 static_assert(sizeof(OhciIsoTd) == 32);
 
 constexpr size_t kOhciCtrlTds = 3; // setup, data, status
+constexpr uint32_t kSkip = 1u << 14, kHalt = 1u;
+constexpr uint32_t kPage = 4096;
 
 struct OhciDmaMem {
     OhciHcca  hcca;                     // 0x000..0x0FF (256-byte aligned)
-    OhciEd    ctrl_ed;                  // 0x100..0x10F
-    OhciEd    intr_ed;                  // 0x110..0x11F
-    OhciTd    dummy_td;                 // 0x120..0x12F
-    OhciTd    intr_dummy_td;            // 0x130..0x13F
-    OhciTd    ctrl_tds[kOhciCtrlTds];   // 0x140..0x16F
-    OhciTd    intr_td;                  // 0x170..0x17F
-    OhciEd    isoc_ed;                  // 0x180..0x18F
-    uint8_t   setup_buf[8];             // 0x190..0x197
-    alignas(32) OhciIsoTd isoc_td;
-    OhciIsoTd isoc_dummy_td;
-    uint8_t   intr_buf[64];
-    uint8_t   isoc_buf[512];
-    alignas(4096) uint8_t data_buf[4096];
+    OhciEd    ctrl_ed;
+    OhciEd    isoc_head;                // every frame: start of the isochronous endpoints, end of the interrupt list
+    OhciTd    dummy_td;
+    OhciTd    ctrl_tds[kOhciCtrlTds];
+    uint8_t   setup_buf[8];
+    alignas(kPage) uint8_t data_buf[kPage];
 };
-static_assert(sizeof(OhciDmaMem) == 8192);
+static_assert(sizeof(OhciDmaMem) == 2 * kPage);
+
+// Page of a pipe: the endpoint descriptor, then a ring of transfer descriptors whose last one stays empty.
+constexpr uint32_t kTdStart = 32;
 
 struct OhciDev {
     UsbHcd       base;
@@ -115,6 +119,14 @@ inline uint32_t dma_off(const OhciDev* d, const void* ptr) {
 bool ohci_port_connected(UsbHcd* hcd, uint8_t port) {
     const auto* d = reinterpret_cast<const OhciDev*>(hcd);
     return port < hcd->num_ports && (r32(d->mmio, kOhciRhPortStatus + static_cast<uintptr_t>(port) * 4u) & 1u) != 0u;
+}
+
+bool ohci_port_changed(UsbHcd* hcd, uint8_t port) {
+    const uintptr_t reg = kOhciRhPortStatus + static_cast<uintptr_t>(port) * 4u;
+    const auto* d = reinterpret_cast<const OhciDev*>(hcd);
+    if (!(r32(d->mmio, reg) & (1u << 16))) return false;
+    w32(d->mmio, reg, 1u << 16);
+    return true;
 }
 
 bool ohci_port_reset(UsbHcd* hcd, uint8_t port, UsbSpeed* out_speed) {
@@ -208,26 +220,21 @@ int32_t ohci_control_xfer(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint16_t ma
     w32(d->mmio, kOhciCtrlCurEd,  0u);
     w32(d->mmio, kOhciCmdStatus,  kOhciCmdClf);
 
-    // Poll until HeadP == TailP or Halted (bit 0 of HeadP), bounded by ~50 SOF frames
-    w32(d->mmio, kOhciIntrStatus, kOhciIntrSf);
-    uint32_t frames = 0;
-    const uint32_t max_frames = 50u + len / max_pkt;
     bool ok = false;
-    for (uint32_t spin = 0; spin < 2000000u; ++spin) {
+    for (uint32_t t = 0; t < 4096u + 500u; ++t) {
         const uint32_t hp = abi::le32_to_cpu(*reinterpret_cast<volatile uint32_t*>(&d->dma->ctrl_ed.head_p));
-        if ((hp & 1u) != 0u) break; // Halted (error)
-        if ((hp & ~0xFu) == dummy_pa) { ok = true; break; }
-        if ((r32(d->mmio, kOhciIntrStatus) & kOhciIntrSf) != 0u) {
-            w32(d->mmio, kOhciIntrStatus, kOhciIntrSf);
-            if (++frames >= max_frames) break;
-        }
+        ok = (hp & ~0xFu) == dummy_pa && !(hp & kHalt);
+        if (ok || (hp & kHalt)) break;
+        if (t < 4096u) usb_delay(*hcd->ring, 1u); else usb_sleep_ms(*hcd->ring, 10u);
     }
 
     // Stop ED
-    d->dma->ctrl_ed.flags = abi::cpu_to_le32(ed_flags | (1u << 14));
+    d->dma->ctrl_ed.flags = abi::cpu_to_le32(ed_flags | kSkip);
     usb_mb();
-
-    if (!ok) return -1;
+    if (!ok) {
+        usb_sleep_ms(*hcd->ring, 2u); // takes effect with the next frame
+        return -1;
+    }
     const uint32_t st_cc = (abi::le32_to_cpu(d->dma->ctrl_tds[last_idx].flags) >> 28) & 0xFu;
     if (st_cc != 0u) return -1;
 
@@ -237,197 +244,145 @@ int32_t ohci_control_xfer(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint16_t ma
     return static_cast<int32_t>(got);
 }
 
-int32_t ohci_intr_in(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint8_t ep_num,
-                     uint16_t max_pkt, uint8_t* toggle, void* buf, uint16_t len) {
-    auto* d = reinterpret_cast<OhciDev*>(hcd);
-    if (!buf || len == 0u || len > sizeof(d->dma->intr_buf)) return -1;
-    if (len > max_pkt) len = max_pkt;
-
-    const uint32_t dummy_pa = dma_off(d, &d->dma->intr_dummy_td);
-    const uint32_t td_pa    = dma_off(d, &d->dma->intr_td);
-    const uint32_t buf_pa   = dma_off(d, d->dma->intr_buf);
-    const uint32_t tog      = toggle ? (*toggle & 1u) : 0u;
-
-    const uint32_t td_flags = (0xFu << 28) | ((2u | tog) << 24) | (7u << 21) | (2u << 19) | (1u << 18);
-    d->dma->intr_td.flags   = abi::cpu_to_le32(td_flags);
-    d->dma->intr_td.cbp     = abi::cpu_to_le32(buf_pa);
-    d->dma->intr_td.next_td = abi::cpu_to_le32(dummy_pa);
-    d->dma->intr_td.be      = abi::cpu_to_le32(buf_pa + len - 1u);
-
-    const uint32_t ed_flags = (static_cast<uint32_t>(addr) & 0x7Fu) |
-                              ((static_cast<uint32_t>(ep_num) & 0xFu) << 7) |
-                              (2u << 11) | // D = IN
-                              ((speed == UsbSpeed::kLow ? 1u : 0u) << 13) |
-                              ((static_cast<uint32_t>(max_pkt) & 0x7FFu) << 16);
-    d->dma->intr_ed.flags   = abi::cpu_to_le32(ed_flags | (1u << 14));
-    d->dma->intr_ed.tail_p  = abi::cpu_to_le32(dummy_pa);
-    d->dma->intr_ed.head_p  = abi::cpu_to_le32(td_pa);
-    d->dma->intr_ed.next_ed = abi::cpu_to_le32(dma_off(d, &d->dma->isoc_ed));
+inline OhciEd* ed_of(const UsbPipe* p) { return reinterpret_cast<OhciEd*>(p->hc_va); }
+inline uint32_t td_size(const UsbPipe* p) { return p->is_isoc ? sizeof(OhciIsoTd) : sizeof(OhciTd); }
+inline uint32_t td_pa(const UsbPipe* p, uint32_t i) { return static_cast<uint32_t>(p->hc_pa) + kTdStart + i * td_size(p); }
+template <class T> T* td_of(const UsbPipe* p, uint32_t i) { return reinterpret_cast<T*>(p->hc_va + kTdStart + i * sizeof(T)); }
+inline uint32_t peek(const uint32_t& v) { return abi::le32_to_cpu(*const_cast<const volatile uint32_t*>(&v)); }
+inline void poke(uint32_t& v, uint32_t x) {
     usb_mb();
-    d->dma->intr_ed.flags   = abi::cpu_to_le32(ed_flags);
+    *const_cast<volatile uint32_t*>(&v) = abi::cpu_to_le32(x);
     usb_mb();
-
-    // Wait up to 2 SOF frames (~2 ms) for Interrupt-IN data; if NAK, cancel cleanly and return 0.
-    w32(d->mmio, kOhciIntrStatus, kOhciIntrSf);
-    uint32_t frames = 0;
-    bool done = false;
-    for (uint32_t spin = 0; spin < 200000u; ++spin) {
-        const uint32_t hp = abi::le32_to_cpu(*reinterpret_cast<volatile uint32_t*>(&d->dma->intr_ed.head_p));
-        if ((hp & ~0xFu) == dummy_pa || (hp & 1u) != 0u) {
-            done = true;
-            break;
-        }
-        if ((r32(d->mmio, kOhciIntrStatus) & kOhciIntrSf) != 0u) {
-            w32(d->mmio, kOhciIntrStatus, kOhciIntrSf);
-            if (++frames >= 2u) break;
-        }
-    }
-
-    d->dma->intr_ed.flags  = abi::cpu_to_le32(ed_flags | (1u << 14));
-    usb_mb();
-    if (!done) {
-        // The controller honours the skip bit from the next frame on; data may still arrive in this one.
-        w32(d->mmio, kOhciIntrStatus, kOhciIntrSf);
-        for (uint32_t spin = 0; spin < 200000u && (r32(d->mmio, kOhciIntrStatus) & kOhciIntrSf) == 0u; ++spin) {}
-        const uint32_t hp = abi::le32_to_cpu(*reinterpret_cast<volatile uint32_t*>(&d->dma->intr_ed.head_p));
-        done = (hp & ~0xFu) == dummy_pa || (hp & 1u) != 0u;
-    }
-    d->dma->intr_ed.head_p = abi::cpu_to_le32(dummy_pa);
-    usb_mb();
-
-    if (!done) return 0; // NAK / no event
-    const uint32_t final_flags = abi::le32_to_cpu(d->dma->intr_td.flags);
-    const uint32_t cc = (final_flags >> 28) & 0xFu;
-    if (cc != 0u && cc != 9u) return -1; // 0 = NoError, 9 = DataUnderrun (short packet)
-
-    if (toggle) *toggle ^= 1u;
-    const uint32_t final_cbp = abi::le32_to_cpu(d->dma->intr_td.cbp);
-    const uint16_t got = (final_cbp == 0u) ? len : static_cast<uint16_t>(final_cbp - buf_pa);
-    auto* dst = static_cast<uint8_t*>(buf);
-    for (uint16_t i = 0; i < got && i < len; ++i) dst[i] = d->dma->intr_buf[i];
-    return static_cast<int32_t>(got);
 }
 
-int32_t ohci_bulk_xfer(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint8_t ep_num, bool is_in,
-                       uint16_t max_pkt, uint8_t* toggle, void* buf, uint32_t len) {
-    auto* d = reinterpret_cast<OhciDev*>(hcd);
-    if (len > 0 && !buf) return -1;
-    if (max_pkt == 0) max_pkt = 64u;
-    const uint32_t max_chunk = (max_pkt < sizeof(d->dma->intr_buf)) ? max_pkt : static_cast<uint32_t>(sizeof(d->dma->intr_buf));
-    const uint32_t dummy_pa = dma_off(d, &d->dma->intr_dummy_td);
-    const uint32_t td_pa    = dma_off(d, &d->dma->intr_td);
-    const uint32_t buf_pa   = dma_off(d, d->dma->intr_buf);
-    const uint32_t dir_code = is_in ? 2u : 1u; // 2=IN, 1=OUT
-    const uint32_t ed_flags = (static_cast<uint32_t>(addr) & 0x7Fu) |
-                              ((static_cast<uint32_t>(ep_num) & 0xFu) << 7) |
-                              (dir_code << 11) |
-                              ((speed == UsbSpeed::kLow ? 1u : 0u) << 13) |
-                              ((static_cast<uint32_t>(max_pkt) & 0x7FFu) << 16);
-
-    uint32_t done_bytes = 0;
-    auto* user_p = static_cast<uint8_t*>(buf);
-    while (done_bytes < len) {
-        const uint32_t chunk = (len - done_bytes > max_chunk) ? max_chunk : (len - done_bytes);
-        if (!is_in) {
-            for (uint32_t i = 0; i < chunk; ++i) d->dma->intr_buf[i] = user_p[done_bytes + i];
-        }
-        const uint32_t tog = toggle ? (*toggle & 1u) : 0u;
-        const uint32_t td_flags = (0xFu << 28) | ((2u | tog) << 24) | (7u << 21) | (dir_code << 19) | (1u << 18);
-        d->dma->intr_td.flags   = abi::cpu_to_le32(td_flags);
-        d->dma->intr_td.cbp     = abi::cpu_to_le32(buf_pa);
-        d->dma->intr_td.next_td = abi::cpu_to_le32(dummy_pa);
-        d->dma->intr_td.be      = abi::cpu_to_le32(buf_pa + chunk - 1u);
-
-        d->dma->intr_ed.flags   = abi::cpu_to_le32(ed_flags | (1u << 14));
-        d->dma->intr_ed.tail_p  = abi::cpu_to_le32(dummy_pa);
-        d->dma->intr_ed.head_p  = abi::cpu_to_le32(td_pa);
-        d->dma->intr_ed.next_ed = abi::cpu_to_le32(dma_off(d, &d->dma->isoc_ed));
-        usb_mb();
-        d->dma->intr_ed.flags   = abi::cpu_to_le32(ed_flags);
-        usb_mb();
-
-        w32(d->mmio, kOhciIntrStatus, kOhciIntrSf);
-        uint32_t frames = 0;
-        bool ok = false;
-        for (uint32_t spin = 0; spin < 2000000u; ++spin) {
-            const uint32_t hp = abi::le32_to_cpu(*reinterpret_cast<volatile uint32_t*>(&d->dma->intr_ed.head_p));
-            if ((hp & ~0xFu) == dummy_pa || (hp & 1u) != 0u) { ok = true; break; }
-            if ((r32(d->mmio, kOhciIntrStatus) & kOhciIntrSf) != 0u) {
-                w32(d->mmio, kOhciIntrStatus, kOhciIntrSf);
-                if (++frames >= 100u) break;
-            }
-        }
-        d->dma->intr_ed.flags  = abi::cpu_to_le32(ed_flags | (1u << 14));
-        d->dma->intr_ed.head_p = abi::cpu_to_le32(dummy_pa);
-        usb_mb();
-        if (!ok) return -1;
-
-        const uint32_t cc = (abi::le32_to_cpu(d->dma->intr_td.flags) >> 28) & 0xFu;
-        if (cc != 0u && cc != 9u) return -1;
-        if (toggle) *toggle ^= 1u;
-
-        const uint32_t final_cbp = abi::le32_to_cpu(d->dma->intr_td.cbp);
-        const uint32_t got = (final_cbp == 0u) ? chunk : (final_cbp - buf_pa);
-        if (is_in) {
-            for (uint32_t i = 0; i < got && i < chunk; ++i) user_p[done_bytes + i] = d->dma->intr_buf[i];
-        }
-        done_bytes += got;
-        if (got < chunk) break;
-    }
-    return static_cast<int32_t>(done_bytes);
+void start_pipe(UsbPipe* p) {
+    __builtin_memset(reinterpret_cast<void*>(p->hc_va), 0, kPage);
+    OhciEd* ed = ed_of(p);
+    p->hc_enq = 0;
+    ed->tail_p = ed->head_p = abi::cpu_to_le32(td_pa(p, 0));
+    ed->flags = abi::cpu_to_le32(p->dev_addr | (static_cast<uint32_t>(p->ep_num) << 7) | ((p->is_in ? 2u : 1u) << 11) |
+                                 (p->speed == UsbSpeed::kLow ? 1u << 13 : 0u) | (p->is_isoc ? 1u << 15 : 0u) |
+                                 (static_cast<uint32_t>(p->max_pkt) << 16));
 }
 
-int32_t ohci_isoc_out(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint8_t ep_num,
-                      uint16_t max_pkt, const void* buf, uint16_t len) {
-    auto* d = reinterpret_cast<OhciDev*>(hcd);
-    if (!buf || len == 0u || len > sizeof(d->dma->isoc_buf) || speed == UsbSpeed::kLow) return -1;
-    if (len > max_pkt) len = max_pkt;
-
-    const auto* src = static_cast<const uint8_t*>(buf);
-    for (uint16_t i = 0; i < len; ++i) d->dma->isoc_buf[i] = src[i];
-
-    const uint32_t bp0      = dma_off(d, d->dma->isoc_buf);
-    const uint32_t dummy_pa = dma_off(d, &d->dma->isoc_dummy_td);
-    const uint32_t td_pa    = dma_off(d, &d->dma->isoc_td);
-    const uint16_t cur_fn   = abi::le16_to_cpu(*reinterpret_cast<volatile uint16_t*>(&d->dma->hcca.frame_num));
-    const uint16_t sf       = static_cast<uint16_t>(cur_fn + 2u);
-
-    d->dma->isoc_td.flags         = abi::cpu_to_le32((0xFu << 28) | (0u << 24) | (7u << 21) | sf); // FC=0 (1 pkt)
-    d->dma->isoc_td.bp0           = abi::cpu_to_le32(bp0 & ~0x0FFFu);
-    d->dma->isoc_td.next_td       = abi::cpu_to_le32(dummy_pa);
-    d->dma->isoc_td.be            = abi::cpu_to_le32(bp0 + len - 1u);
-    d->dma->isoc_td.offset_psw[0] = abi::cpu_to_le16(static_cast<uint16_t>((0xEu << 12) | (bp0 & 0x0FFFu)));
-
-    // Isochronous ED: F=1 (bit 15), D=1 (OUT, bits 12:11)
-    const uint32_t ed_flags = (static_cast<uint32_t>(addr) & 0x7Fu) |
-                              ((static_cast<uint32_t>(ep_num) & 0xFu) << 7) |
-                              (1u << 11) | (1u << 15) |
-                              ((static_cast<uint32_t>(max_pkt) & 0x7FFu) << 16);
-    d->dma->isoc_ed.flags   = abi::cpu_to_le32(ed_flags | (1u << 14));
-    d->dma->isoc_ed.tail_p  = abi::cpu_to_le32(dummy_pa);
-    d->dma->isoc_ed.head_p  = abi::cpu_to_le32(td_pa);
-    d->dma->isoc_ed.next_ed = 0u;
-    usb_mb();
-    d->dma->isoc_ed.flags   = abi::cpu_to_le32(ed_flags);
-    usb_mb();
-
-    // Wait up to 4 SOF frames (~4 ms) for the 1-frame Isochronous TD to retire
-    w32(d->mmio, kOhciIntrStatus, kOhciIntrSf);
-    uint32_t frames = 0;
-    for (uint32_t spin = 0; spin < 400000u; ++spin) {
-        const uint32_t hp = abi::le32_to_cpu(*reinterpret_cast<volatile uint32_t*>(&d->dma->isoc_ed.head_p));
-        if ((hp & ~0xFu) == dummy_pa || (hp & 1u) != 0u) break;
-        if ((r32(d->mmio, kOhciIntrStatus) & kOhciIntrSf) != 0u) {
-            w32(d->mmio, kOhciIntrStatus, kOhciIntrSf);
-            if (++frames >= 4u) break;
-        }
+void link_pipe(OhciDev* d, UsbPipe* p) {
+    const uint32_t pa = static_cast<uint32_t>(p->hc_pa);
+    OhciEd* ed = ed_of(p);
+    if (p->is_isoc) {
+        ed->next_ed = d->dma->isoc_head.next_ed;
+        poke(d->dma->isoc_head.next_ed, pa);
+    } else if (p->is_intr) { // visited every eight frames
+        ed->next_ed = d->dma->hcca.int_table[0];
+        for (uint32_t i = 0; i < 32u; i += 8u) poke(d->dma->hcca.int_table[i], pa);
+    } else {
+        ed->next_ed = abi::cpu_to_le32(r32(d->mmio, kOhciBulkHeadEd));
+        w32(d->mmio, kOhciBulkHeadEd, pa);
     }
-
-    d->dma->isoc_ed.flags  = abi::cpu_to_le32(ed_flags | (1u << 14));
-    d->dma->isoc_ed.head_p = abi::cpu_to_le32(dummy_pa);
-    usb_mb();
-    return static_cast<int32_t>(len);
 }
+
+// Afterwards the controller holds no reference to the pipe.
+void unlink_pipe(OhciDev* d, UsbPipe* p) {
+    OhciEd* ed = ed_of(p);
+    const uint32_t pa = static_cast<uint32_t>(p->hc_pa), next = peek(ed->next_ed);
+    auto relink = [&](uint32_t& at) { if (peek(at) == pa) poke(at, next); };
+    poke(ed->flags, peek(ed->flags) | kSkip);
+    const bool bulk = !p->is_isoc && !p->is_intr;
+    const uint32_t ctl = r32(d->mmio, kOhciControl);
+    if (bulk) w32(d->mmio, kOhciControl, ctl & ~kOhciCtrlBle);
+    usb_sleep_ms(*d->base.ring, 2u); // both take effect with the next frame
+    for (UsbPipe* o = d->base.pipes; o; o = o->next) if (o != p && o->hc_va) relink(ed_of(o)->next_ed);
+    if (bulk) {
+        if (r32(d->mmio, kOhciBulkHeadEd) == pa) w32(d->mmio, kOhciBulkHeadEd, next);
+        if (r32(d->mmio, kOhciBulkCurEd) == pa) w32(d->mmio, kOhciBulkCurEd, next);
+        w32(d->mmio, kOhciControl, ctl);
+        return;
+    }
+    relink(d->dma->isoc_head.next_ed);
+    for (uint32_t i = 0; i < 32u; i += 8u) relink(d->dma->hcca.int_table[i]);
+    usb_sleep_ms(*d->base.ring, 2u);
+}
+
+bool ohci_pipe_open(UsbHcd* hcd, UsbPipe* p) {
+    if (!p->ep_num || p->ep_num > 15u || p->dev_addr > 127u || p->speed > UsbSpeed::kFull || !p->max_pkt || p->max_pkt > 1023u ||
+        (p->slots + 1u) * td_size(p) > kPage - kTdStart) return false;
+    p->hc_va = usb_dma_alloc(*hcd->ring, kPage, &p->hc_pa, hcd->dma_limit);
+    if (!p->hc_va) return false;
+    start_pipe(p);
+    link_pipe(reinterpret_cast<OhciDev*>(hcd), p);
+    return true;
+}
+
+void ohci_pipe_queue(UsbHcd* hcd, UsbPipe* p, uint32_t n) {
+    auto* d = reinterpret_cast<OhciDev*>(hcd);
+    UsbXfer& t = p->slot(n);
+    const uint32_t at = p->hc_enq, next = at == p->slots ? 0u : at + 1u;
+    const uint32_t pa = t.len ? static_cast<uint32_t>(p->data_pa(t.buf)) : 0u;
+    p->hc_enq = next;
+    t.hw = at;
+    if (p->is_isoc) {
+        // One packet per frame; after a pause the next frames that can still be reached
+        const uint16_t now = abi::le16_to_cpu(*const_cast<volatile uint16_t*>(&d->dma->hcca.frame_num));
+        if (p->done == n || static_cast<int16_t>(p->hc_cycle - now) < 2) p->hc_cycle = static_cast<uint16_t>(now + 2u);
+        auto* td = td_of<OhciIsoTd>(p, at);
+        td->flags = abi::cpu_to_le32((0xFu << 28) | (p->hc_cycle & 0xFFFFu));
+        td->bp0 = abi::cpu_to_le32(pa & ~(kPage - 1u));
+        td->next_td = abi::cpu_to_le32(td_pa(p, next));
+        td->be = abi::cpu_to_le32(pa + t.len - 1u);
+        td->offset_psw[0] = abi::cpu_to_le16(static_cast<uint16_t>(0xE000u | (pa & (kPage - 1u))));
+        p->hc_cycle = static_cast<uint16_t>(p->hc_cycle + 1u);
+    } else {
+        auto* td = td_of<OhciTd>(p, at);
+        td->flags = abi::cpu_to_le32((0xFu << 28) | ((p->is_in ? 2u : 1u) << 19) | (1u << 18)); // data toggle of the endpoint
+        td->cbp = abi::cpu_to_le32(pa);
+        td->next_td = abi::cpu_to_le32(td_pa(p, next));
+        td->be = abi::cpu_to_le32(t.len ? pa + t.len - 1u : 0u);
+    }
+    poke(ed_of(p)->tail_p, td_pa(p, next));
+    if (!p->is_isoc && !p->is_intr) w32(d->mmio, kOhciCmdStatus, kOhciCmdBlf);
+}
+
+// The head pointer passes a descriptor once its transfer is over; the condition code alone changes with every packet.
+void ohci_pipe_poll(UsbHcd* /*hcd*/, UsbPipe* p) {
+    const uint32_t head = ((peek(ed_of(p)->head_p) & ~0xFu) - td_pa(p, 0)) / td_size(p);
+    usb_mb();
+    while (p->done != p->tail && p->slot(p->done).hw != head) {
+        UsbXfer& x = p->slot(p->done);
+        bool ok = true;
+        if (p->is_isoc) {
+            const uint16_t psw = abi::le16_to_cpu(td_of<OhciIsoTd>(p, x.hw)->offset_psw[0]);
+            ok = (psw >> 12) == 0u || (p->is_in && (psw >> 12) == 9u);
+            if (p->is_in) x.len = psw & 0x7FFu;
+        } else {
+            const OhciTd* td = td_of<OhciTd>(p, x.hw);
+            const uint32_t cbp = peek(td->cbp); // 0 = all of it
+            ok = (peek(td->flags) >> 28) == 0u;
+            if (cbp && x.len) x.len = cbp - static_cast<uint32_t>(p->data_pa(x.buf));
+        }
+        if (!ok) x.len = 0u;
+        x.state = ok ? XferState::kDone : XferState::kError;
+        ++p->done;
+    }
+}
+
+bool ohci_pipe_reset(UsbHcd* hcd, UsbPipe* p) {
+    unlink_pipe(reinterpret_cast<OhciDev*>(hcd), p);
+    start_pipe(p);
+    link_pipe(reinterpret_cast<OhciDev*>(hcd), p);
+    return true;
+}
+
+void ohci_pipe_close(UsbHcd* hcd, UsbPipe* p) { unlink_pipe(reinterpret_cast<OhciDev*>(hcd), p); }
+
+bool ohci_irq_enable(UsbHcd* hcd, uint32_t irq) {
+    auto* d = reinterpret_cast<OhciDev*>(hcd);
+    if (!irq || usr::ring_call(*hcd->ring, usr::make_sqe(abi::OpCode::kIrqClaim, irq, 0, 0, 0, 216)) != 0) return false;
+    hcd->irq_id = irq;
+    w32(d->mmio, kOhciIntrStatus, kOhciIntrWdh);
+    w32(d->mmio, kOhciIntrEnable, kOhciIntrWdh | kOhciIntrMie);
+    return true;
+}
+
+void ohci_irq_ack(UsbHcd* hcd) { w32(reinterpret_cast<OhciDev*>(hcd)->mmio, kOhciIntrStatus, kOhciIntrWdh); }
 
 void ohci_stop(UsbHcd* hcd) {
     auto* d = reinterpret_cast<OhciDev*>(hcd);
@@ -477,28 +432,29 @@ UsbHcd* probe_ohci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         }
     }
 
-    // Software reset OHCI controller
+    // USB reset returns the root hub to its initial state: the firmware may have turned ports off.
     w32(d.mmio, kOhciIntrDisable, 0xFFFFFFFFu);
+    w32(d.mmio, kOhciControl,     r32(d.mmio, kOhciControl) & kOhciCtrlRwc);
+    (void)r32(d.mmio, kOhciControl);
+    usb_sleep_ms(ring, 50u);
+
+    // Software reset, after which the controller has to be started within 2 ms
     w32(d.mmio, kOhciCmdStatus,   kOhciCmdHcr);
     for (uint32_t spin = 0; spin < 200000u; ++spin) {
         if ((r32(d.mmio, kOhciCmdStatus) & kOhciCmdHcr) == 0u) break;
     }
 
-    // Link Periodic Interrupt Table (all 32 slots -> intr_ed -> isoc_ed, both sKip=1)
-    d.dma->isoc_ed.flags   = abi::cpu_to_le32(1u << 14); // sKip=1
-    d.dma->isoc_ed.next_ed = 0u;
-    d.dma->intr_ed.flags   = abi::cpu_to_le32(1u << 14); // sKip=1
-    d.dma->intr_ed.next_ed = abi::cpu_to_le32(dma_off(&d, &d.dma->isoc_ed));
-    const uint32_t intr_ed_pa = dma_off(&d, &d.dma->intr_ed);
-    for (size_t i = 0; i < 32u; ++i) d.dma->hcca.int_table[i] = abi::cpu_to_le32(intr_ed_pa);
+    d.dma->isoc_head.flags = abi::cpu_to_le32(kSkip);
+    for (size_t i = 0; i < 32u; ++i) d.dma->hcca.int_table[i] = abi::cpu_to_le32(dma_off(&d, &d.dma->isoc_head));
     usb_mb();
 
     w32(d.mmio, kOhciHcca,       d.dma_pa);
     w32(d.mmio, kOhciCtrlHeadEd, 0u);
     w32(d.mmio, kOhciBulkHeadEd, 0u);
+    w32(d.mmio, kOhciBulkCurEd,  0u);
     w32(d.mmio, kOhciFmInterval, (0x2778u << 16) | 0x2EDFu);
     w32(d.mmio, kOhciPeriodicSt, 0x2A2Fu);
-    w32(d.mmio, kOhciControl,    kOhciCtrlOper | kOhciCtrlCle | kOhciCtrlPle | kOhciCtrlIe);
+    w32(d.mmio, kOhciControl,    kOhciCtrlOper | kOhciCtrlCle | kOhciCtrlBle | kOhciCtrlPle | kOhciCtrlIe);
 
     // Global power on root hub ports
     const uint8_t ndp = static_cast<uint8_t>(r32(d.mmio, kOhciRhDescA) & 0xFFu);
@@ -509,12 +465,18 @@ UsbHcd* probe_ohci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.max_ctrl     = sizeof(d.dma->data_buf);
     d.base.num_ports    = (ndp > 0u && ndp <= 15u) ? ndp : 2u;
     d.base.port_connected = ohci_port_connected;
+    d.base.port_changed = ohci_port_changed;
     d.base.port_reset   = ohci_port_reset;
     d.base.control_xfer = ohci_control_xfer;
-    d.base.intr_in      = ohci_intr_in;
-    d.base.isoc_out     = ohci_isoc_out;
+    d.base.max_buf      = 2u * kPage; // a descriptor covers two pages
+    d.base.pipe_open    = ohci_pipe_open;
+    d.base.pipe_queue   = ohci_pipe_queue;
+    d.base.pipe_poll    = ohci_pipe_poll;
+    d.base.pipe_reset   = ohci_pipe_reset;
+    d.base.pipe_close   = ohci_pipe_close;
+    d.base.irq_enable   = ohci_irq_enable;
+    d.base.irq_ack      = ohci_irq_ack;
     d.base.stop         = ohci_stop;
-    d.base.bulk_xfer    = ohci_bulk_xfer;
     return &d.base;
 }
 

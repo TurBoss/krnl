@@ -748,7 +748,7 @@ extern "C" [[noreturn]] void hal_main() {
         .word_bits        = 64,
         .boot_cpu_id      = 0,
         .page_size        = 4096,
-        .platform_blob    = kArcsSpbAddr,
+        .platform_blob    = kArcsSpbAddr - kKseg0Base,
         .timer_freq_hz    = kMipsTimerFreqHz,
         .user_vbase       = kUserVirtBase,
         .user_vsize       = kUserVirtSize,

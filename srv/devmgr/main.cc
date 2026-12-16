@@ -45,15 +45,12 @@ constexpr DriverRule kDriverTable[] = {
     {abi::kPciVendBochs,   abi::kPciDevBochsVga,        0, 0xFFu, 0, "fb-srv",   "gpu",    "bochs-vbe-drv"},
     {abi::kPciVendVirtio,  abi::kPciDevVirtioGpuModern, 0, 0xFFu, 0, "fb-srv",   "gpu",    "virtio-gpu-drv"},
     {abi::kPciVendVirtio,  abi::kPciDevVirtioInpModern, 0, 0xFFu, 0, "hid-srv",  "hid",    "virtio-input-drv"},
-    {abi::kPciVendQemu,    abi::kPciDevQemuXhci,        0, 0xFFu, 0, "hid-srv",  "usb",    "xhci-drv"},
-    {abi::kPciVendApple,   abi::kPciDevAppleOhciUsb,    0, 0xFFu, 0, "usb-srv",  "usb",    nullptr},
-    {abi::kPciVendApple,   abi::kPciDevAppleOhciUsb2,   0, 0xFFu, 0, "usb-srv",  "usb",    nullptr},
     // Class-based fallbacks
     {0, 0, abi::kPciClassStorage, 0xFFu, 1, "blk-srv",  "blk",    nullptr},
     {0, 0, abi::kPciClassNetwork, 0xFFu, 1, "net-srv",  "net",    nullptr},
     {0, 0, abi::kPciClassDisplay, 0xFFu, 0, "fb-srv",   "gpu",    nullptr},
     {0, 0, abi::kPciClassSerial,  0x00u, 1, "blk-srv",  "firewire", nullptr},
-    {0, 0, abi::kPciClassSerial,  0x03u, 0, "hid-srv",  "usb",    "xhci-drv"},
+    {0, 0, abi::kPciClassSerial,  0x03u, 0, "usb-srv",  "usb",    nullptr},
     {0, 0, abi::kPciClassBridge,  0xFFu, 1, "pci-host", "bridge", nullptr},
 };
 
@@ -394,10 +391,11 @@ size_t load_drv_elf_from_ext2(abi::IoRing& ring, const char* mod, uint64_t* out_
 
 int32_t spawn_driver_proc(abi::IoRing& ring, const char* bdf_str, const char* mod, bool as_srv, uint32_t smode,
                           uint32_t caps) {
-    char args[16];
-    args[0] = 'p'; args[1] = 'c'; args[2] = 'i'; args[3] = '=';
-    for (size_t k = 0; k < 7; ++k) args[4 + k] = bdf_str[k];
-    args[11] = '\0';
+    char args[16]{};
+    if (bdf_str) {
+        args[0] = 'p'; args[1] = 'c'; args[2] = 'i'; args[3] = '=';
+        for (size_t k = 0; k < 7; ++k) args[4 + k] = bdf_str[k];
+    }
 
     uint64_t elf_va = 0;
     size_t elf_map_len = 0;
@@ -422,8 +420,10 @@ int32_t spawn_driver_proc(abi::IoRing& ring, const char* bdf_str, const char* mo
                            (smode & 0xFFu) | abi::kSpawnNoCaps, 108);
     }
     sp.op_flags |= abi::kSpawnStopped;
-    sp.aux[0] = reinterpret_cast<uintptr_t>(args);
-    sp.aux[1] = 11;
+    if (bdf_str) {
+        sp.aux[0] = reinterpret_cast<uintptr_t>(args);
+        sp.aux[1] = 11;
+    }
     const int32_t rc = usr::ring_call(ring, sp);
     if (elf_va != 0 && elf_map_len != 0) {
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, elf_va, static_cast<uint32_t>(elf_map_len), 0, 116));
@@ -565,7 +565,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
             int32_t reply_rc = static_cast<int32_t>(msg.len);
             bool spawn_request = true;
-            if (clen >= 15 && cmd[0] == 's' && cmd[1] == 'p' && cmd[2] == 'a' &&
+            if (clen >= 11 && __builtin_memcmp(cmd, "spawn usb ", 10) == 0) {
+                // Driver that finds its device in the USB service: "spawn usb <mod>"
+                char mod[24]{};
+                for (size_t k = 0; k + 1 < sizeof(mod) && cmd[10 + k] > ' '; ++k) mod[k] = cmd[10 + k];
+                reply_rc = spawn_driver_proc(ring, nullptr, mod, true, 0);
+                if (reply_rc > 0 && resume_driver(ring, reply_rc) != abi::kErrOk) {
+                    kill_and_reap(ring, reply_rc);
+                    reply_rc = abi::kErrPerm;
+                }
+            } else if (clen >= 15 && cmd[0] == 's' && cmd[1] == 'p' && cmd[2] == 'a' &&
                 cmd[3] == 'w' && cmd[4] == 'n' && cmd[5] == ' ' &&
                 cmd[8] == ':' && cmd[11] == '.' && cmd[13] == ' ') {
                 // Dynamic driver spawn: "spawn BB:SS.F <mod> [mode]"
@@ -606,6 +615,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 report.clear();
                 report << "spawn_pid=" << static_cast<uint32_t>(reply_rc > 0 ? reply_rc : 0) << '\n';
             }
+            // The PID is in the report; a write returns the bytes taken.
+            if (reply_rc > 0) reply_rc = static_cast<int32_t>(msg.len);
             has_reply = true;
             reply_req_id = msg.req_id;
             reply_status = static_cast<uint32_t>(reply_rc);

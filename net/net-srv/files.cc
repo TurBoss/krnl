@@ -450,6 +450,7 @@ void status_text(Iface* i, Text& t) {
             usr::pci_format_bdf(row, i->nic->unit);
             t.str(" pci ").bytes(row, 7);
         }
+        if (i->nic->bus == NicBus::kUsb) t.str(" usb ").num(i->nic->unit);
     }
     t.str(" mtu ").num(i->mtu4).str(i->up ? " up" : " down").str(i->link ? " link\n" : " no link\n");
     for (const IfAddr& a : i->addrs) {
@@ -638,7 +639,7 @@ int32_t net_command(Words& w) {
     const char* p;
     size_t n;
     if (w.next_is("scan")) {
-        scan_nics(true);
+        scan_nics();
         return abi::kErrOk;
     }
     if (w.next_is("detach")) {

@@ -10,6 +10,7 @@
 namespace abi {
 
 // PCI Capability IDs
+constexpr uint8_t kPciCapIdPm            = 0x01u;
 constexpr uint8_t kPciCapIdMsi           = 0x05u;
 constexpr uint8_t kPciCapIdVendor        = 0x09u;
 constexpr uint8_t kPciCapIdExp           = 0x10u; // PCI Express
@@ -159,6 +160,7 @@ constexpr uint16_t kPciVendTi       = 0x104Cu; // Texas Instruments
 constexpr uint16_t kPciVendNec      = 0x1033u; // NEC
 constexpr uint16_t kPciVendAgere    = 0x11C1u; // Agere / LSI
 constexpr uint16_t kPciVendRicoh    = 0x1180u; // Ricoh
+constexpr uint16_t kPciVendBroadcom = 0x14E4u;
 constexpr uint16_t kPciDevAliM5455  = 0x5455u; // ALi / ULi M5455 AC'97 Audio Controller
 
 // IEEE 1394 OHCI FireWire Controller PCI Device IDs
@@ -236,6 +238,16 @@ constexpr uint16_t kPciDevRtl8161          = 0x8161u; // RTL8111/8168 variant
 constexpr uint16_t kPciDevRtl8136          = 0x8136u; // RTL8101E/8102E/8106E PCIe FE
 constexpr uint16_t kPciDevRtl8169          = 0x8169u; // RTL8169 PCI GbE
 constexpr uint16_t kPciDevRtl8167          = 0x8167u; // RTL8169SC/8110SC GbE
+constexpr uint16_t kPciDevBcm57761         = 0x16B0u; // Broadcom NetXtreme PCIe GbE, BCM57765 family
+constexpr uint16_t kPciDevBcm57762         = 0x1682u; // Apple Thunderbolt to Gigabit Ethernet adapter
+constexpr uint16_t kPciDevBcm57765         = 0x16B4u;
+constexpr uint16_t kPciDevBcm57766         = 0x1686u;
+constexpr uint16_t kPciDevBcm57781         = 0x16B1u;
+constexpr uint16_t kPciDevBcm57782         = 0x16B7u;
+constexpr uint16_t kPciDevBcm57785         = 0x16B5u;
+constexpr uint16_t kPciDevBcm57786         = 0x16B3u;
+constexpr uint16_t kPciDevBcm57791         = 0x16B2u; // 10/100 only
+constexpr uint16_t kPciDevBcm57795         = 0x16B6u; // 10/100 only
 constexpr uint16_t kPciDev3Com3c905B       = 0x9055u; // 3Com 3c905B-TX Cyclone
 constexpr uint16_t kPciDev3Com3c905BCombo  = 0x9058u; // 3Com 3c905B-Combo
 constexpr uint16_t kPciDev3Com3c905BFx     = 0x905Au; // 3Com 3c905B-FX
@@ -466,6 +478,21 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
             case kPciDevTiTsb43Ab22:     return "ti-tsb43ab22-fw";
             case kPciDevTiTsb43Ab23:     return "ti-tsb43ab23-fw";
             case kPciDevTiTsb82Aa2:      return "ti-tsb82aa2-fw";
+            default: break;
+        }
+    }
+    if (vendor == kPciVendBroadcom) {
+        switch (device) {
+            case kPciDevBcm57761:
+            case kPciDevBcm57762:
+            case kPciDevBcm57765:
+            case kPciDevBcm57766:
+            case kPciDevBcm57781:
+            case kPciDevBcm57782:
+            case kPciDevBcm57785:
+            case kPciDevBcm57786:
+            case kPciDevBcm57791:
+            case kPciDevBcm57795:    return "tg3";
             default: break;
         }
     }
