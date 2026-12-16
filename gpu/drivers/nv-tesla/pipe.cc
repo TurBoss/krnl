@@ -528,7 +528,7 @@ void make_tic(const Device& d, const P::Texture& t, uint32_t level, uint32_t* w)
     w[0] = nv::g80::tic_format(t);
     w[1] = lo(va);
     // 0x1000 | BORDER_SOURCE_COLOR | NORMALIZED_COORDS (not for RECT) | LAYOUT_PITCH | TWO_D_NO_MIPMAP
-    w[2] = 0x4005d000u | (t.target == abi::PipeTexTarget::kRect ? 0u : 0x80000000u) | hi(va);
+    w[2] = 0x4005d000u | (t.target == abi::PipeTexTarget::kRect ? 0u : 0x80000000u) | hi(va) | nv::g80::tic2_srgb(t.fmt);
     w[3] = lw * P::fmt_info(t.fmt).bytes;
     w[4] = lw;
     w[5] = 0x00010000u | lh;
@@ -547,7 +547,7 @@ void make_tic_chain(const Device& d, const P::Texture& t, const TexMip& m, uint3
                         : t.target == abi::PipeTexTarget::kRect ? 0x1c000u : 0x4000u;
     w[0] = nv::g80::tic_format(t);
     w[1] = lo(va);
-    w[2] = 0x40001000u | type | (t.target == abi::PipeTexTarget::kRect ? 0u : 0x80000000u) | hi(va);
+    w[2] = 0x40001000u | type | (t.target == abi::PipeTexTarget::kRect ? 0u : 0x80000000u) | hi(va) | nv::g80::tic2_srgb(t.fmt);
     w[3] = 0x00300000u;
     w[4] = 0x80000000u | m.w;
     w[5] = last << 28 | (m.layers > 1 ? m.layers / 6 : m.d) << 16 | m.h;

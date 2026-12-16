@@ -162,7 +162,7 @@ void make_tic(const Device& d, const P::Texture& t, uint32_t* w) {
     }
     w[1] = lo(va);
     w[2] = 0x00001000 | 0x40000000 | (t.target == T::kRect ? 0u : 0x80000000u) | hi(va) | type |
-           (ly.tile0 & 0x0f0) << 18 | (ly.tile0 & 0xf00) << 17;
+           (ly.tile0 & 0x0f0) << 18 | (ly.tile0 & 0xf00) << 17 | nv::g80::tic2_srgb(t.fmt);
     w[3] = 0x00300000;
     w[4] = 0x80000000 | t.width;
     w[5] = (t.height & 0xffff) | (depth_field & 0xfff) << 16 | (t.levels - 1) << 28;
@@ -782,7 +782,7 @@ bool pipe_copy(FbDev* self, uint64_t dst, uint64_t src, uint64_t bytes) {
 }
 
 uint64_t pipe_tex_size(FbDev*, const P::Texture& t) {
-    if (!P::fmt_is_texture(t.fmt) || !t.levels || t.levels > 15) return 0;
+    if (!P::fmt_is_texture(t.fmt) || !tex_fmt(t.fmt).size || !t.levels || t.levels > 15) return 0;
     return align_up(tex_layout(t).size, 4096);
 }
 

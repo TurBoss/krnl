@@ -225,6 +225,164 @@ template <> struct Px<PipeFmt::kZ32Float> {
     static void unpack(const uint8_t* p, float o[4]) { o[0] = ldf(p), o[1] = o[2] = 0.0f, o[3] = 1.0f; }
 };
 
+// sRGB transfer functions (IEC 61966-2-1); decoding of 8-bit values through a table filled on first use.
+inline float srgb_decode(float c) {
+    return c <= 0.04045f ? c * (1.0f / 12.92f) : fmath::pow((c + 0.055f) * (1.0f / 1.055f), 2.4f);
+}
+inline float srgb8(uint32_t v) {
+    static float t[256];
+    static bool ready;
+    if (!ready) {
+        for (uint32_t i = 0; i < 256; ++i) t[i] = srgb_decode(un8(i));
+        ready = true;
+    }
+    return t[v & 0xff];
+}
+inline uint32_t srgb_encode8(float c) {
+    if (!(c > 0.0031308f)) return unorm(c * 12.92f, 255);
+    return unorm(1.055f * fmath::pow(c < 1.0f ? c : 1.0f, 1.0f / 2.4f) - 0.055f, 255);
+}
+
+template <> struct Px<PipeFmt::kR8G8B8A8Srgb> {
+    static constexpr uint32_t kBytes = 4;
+    static constexpr bool kUnorm = true;
+    static void unpack(const uint8_t* p, float o[4]) { o[0] = srgb8(p[0]), o[1] = srgb8(p[1]), o[2] = srgb8(p[2]), o[3] = un8(p[3]); }
+    static void pack(const float c[4], uint8_t* p) {
+        for (int i = 0; i < 3; ++i) p[i] = static_cast<uint8_t>(srgb_encode8(c[i]));
+        p[3] = static_cast<uint8_t>(unorm(c[3], 255));
+    }
+};
+template <> struct Px<PipeFmt::kB8G8R8A8Srgb> {
+    static constexpr uint32_t kBytes = 4;
+    static constexpr bool kUnorm = true;
+    static void unpack(const uint8_t* p, float o[4]) { o[0] = srgb8(p[2]), o[1] = srgb8(p[1]), o[2] = srgb8(p[0]), o[3] = un8(p[3]); }
+    static void pack(const float c[4], uint8_t* p) {
+        p[0] = static_cast<uint8_t>(srgb_encode8(c[2])), p[1] = static_cast<uint8_t>(srgb_encode8(c[1]));
+        p[2] = static_cast<uint8_t>(srgb_encode8(c[0])), p[3] = static_cast<uint8_t>(unorm(c[3], 255));
+    }
+};
+
+// N components of B bytes each, little endian; S: signed. Missing components read as 0, alpha as 1.
+template <uint32_t N, uint32_t B, bool S> struct PxComps {
+    static constexpr uint32_t kBytes = N * B;
+    static uint32_t ld(const uint8_t* p, uint32_t i) {
+        const uint8_t* q = p + i * B;
+        const uint32_t v = B == 1 ? q[0] : B == 2 ? ld16(q) : ld32(q);
+        if (!S || B == 4) return v;
+        const uint32_t sign = 1u << (8 * B - 1);
+        return (v ^ sign) - sign;
+    }
+    static void st(uint8_t* p, uint32_t i, uint32_t v) {
+        uint8_t* q = p + i * B;
+        if (B == 1) q[0] = static_cast<uint8_t>(v);
+        else if (B == 2) st16(q, static_cast<uint16_t>(v));
+        else st32(q, v);
+    }
+};
+
+// Normalized 8/16-bit components: unsigned [0, 1], signed [-1, 1] with the most negative value at -1.
+template <uint32_t N, uint32_t B, bool S> struct PxNorm : PxComps<N, B, S> {
+    using C = PxComps<N, B, S>;
+    static constexpr uint32_t kMax = S ? (1u << (8 * B - 1)) - 1 : (1u << (8 * B)) - 1;
+    static constexpr bool kUnorm = !S;
+    static void unpack(const uint8_t* p, float o[4]) {
+        for (uint32_t i = 0; i < 4; ++i) {
+            if (i >= N) {
+                o[i] = i == 3 ? 1.0f : 0.0f;
+                continue;
+            }
+            const uint32_t v = C::ld(p, i);
+            const float f = S ? static_cast<float>(static_cast<int32_t>(v)) / static_cast<float>(kMax) : unorm_f(v, kMax);
+            o[i] = f < -1.0f ? -1.0f : f;
+        }
+    }
+    static void pack(const float c[4], uint8_t* p) {
+        for (uint32_t i = 0; i < N; ++i) {
+            if (!S) {
+                C::st(p, i, unorm(c[i], kMax));
+                continue;
+            }
+            const float v = fmath::isnan(c[i]) ? 0.0f : fmath::clamp(c[i], -1.0f, 1.0f) * static_cast<float>(kMax);
+            C::st(p, i, static_cast<uint32_t>(static_cast<int32_t>(fmath::floor(v + 0.5f))));
+        }
+    }
+};
+
+// Integer components: unpack_i / pack_i move raw (sign-extended) values, pack_i keeps the low bits.
+template <uint32_t N, uint32_t B, bool S> struct PxInt : PxComps<N, B, S> {
+    using C = PxComps<N, B, S>;
+    static constexpr bool kUnorm = false, kInt = true;
+    static void unpack_i(const uint8_t* p, uint32_t o[4]) {
+        for (uint32_t i = 0; i < 4; ++i) o[i] = i < N ? C::ld(p, i) : i == 3 ? 1u : 0u;
+    }
+    static void pack_i(const uint32_t c[4], uint8_t* p) {
+        for (uint32_t i = 0; i < N; ++i) C::st(p, i, c[i]);
+    }
+    static void unpack(const uint8_t* p, float o[4]) {
+        uint32_t v[4];
+        unpack_i(p, v);
+        for (uint32_t i = 0; i < 4; ++i)
+            o[i] = S ? static_cast<float>(static_cast<int32_t>(v[i])) : static_cast<float>(v[i]);
+    }
+    static void pack(const float c[4], uint8_t* p) {
+        for (uint32_t i = 0; i < N; ++i) {
+            const float v = fmath::isnan(c[i]) ? 0.0f : c[i];
+            C::st(p, i, S ? static_cast<uint32_t>(static_cast<int32_t>(fmath::clamp(v, -2147483648.0f, 2147483520.0f)))
+                          : static_cast<uint32_t>(fmath::clamp(v, 0.0f, 4294967040.0f)));
+        }
+    }
+};
+
+template <PipeFmt F> constexpr bool px_int() { return requires { Px<F>::kInt; }; }
+
+template <> struct Px<PipeFmt::kR8Snorm> : PxNorm<1, 1, true> {};
+template <> struct Px<PipeFmt::kR8G8Snorm> : PxNorm<2, 1, true> {};
+template <> struct Px<PipeFmt::kR8G8B8A8Snorm> : PxNorm<4, 1, true> {};
+template <> struct Px<PipeFmt::kR16G16Unorm> : PxNorm<2, 2, false> {};
+template <> struct Px<PipeFmt::kR16G16B16A16Unorm> : PxNorm<4, 2, false> {};
+template <> struct Px<PipeFmt::kR16G16Snorm> : PxNorm<2, 2, true> {};
+template <> struct Px<PipeFmt::kR16G16B16A16Snorm> : PxNorm<4, 2, true> {};
+template <> struct Px<PipeFmt::kR8Uint> : PxInt<1, 1, false> {};
+template <> struct Px<PipeFmt::kR8Sint> : PxInt<1, 1, true> {};
+template <> struct Px<PipeFmt::kR8G8Uint> : PxInt<2, 1, false> {};
+template <> struct Px<PipeFmt::kR8G8Sint> : PxInt<2, 1, true> {};
+template <> struct Px<PipeFmt::kR8G8B8A8Uint> : PxInt<4, 1, false> {};
+template <> struct Px<PipeFmt::kR8G8B8A8Sint> : PxInt<4, 1, true> {};
+template <> struct Px<PipeFmt::kR16Uint> : PxInt<1, 2, false> {};
+template <> struct Px<PipeFmt::kR16Sint> : PxInt<1, 2, true> {};
+template <> struct Px<PipeFmt::kR16G16Uint> : PxInt<2, 2, false> {};
+template <> struct Px<PipeFmt::kR16G16Sint> : PxInt<2, 2, true> {};
+template <> struct Px<PipeFmt::kR16G16B16A16Uint> : PxInt<4, 2, false> {};
+template <> struct Px<PipeFmt::kR16G16B16A16Sint> : PxInt<4, 2, true> {};
+template <> struct Px<PipeFmt::kR32Uint> : PxInt<1, 4, false> {};
+template <> struct Px<PipeFmt::kR32Sint> : PxInt<1, 4, true> {};
+template <> struct Px<PipeFmt::kR32G32Uint> : PxInt<2, 4, false> {};
+template <> struct Px<PipeFmt::kR32G32Sint> : PxInt<2, 4, true> {};
+template <> struct Px<PipeFmt::kR32G32B32A32Uint> : PxInt<4, 4, false> {};
+template <> struct Px<PipeFmt::kR32G32B32A32Sint> : PxInt<4, 4, true> {};
+template <> struct Px<PipeFmt::kR32G32Float> {
+    static constexpr uint32_t kBytes = 8;
+    static constexpr bool kUnorm = false;
+    static void unpack(const uint8_t* p, float o[4]) { o[0] = ldf(p), o[1] = ldf(p + 4), o[2] = 0.0f, o[3] = 1.0f; }
+    static void pack(const float c[4], uint8_t* p) { stf(p, c[0]), stf(p + 4, c[1]); }
+};
+template <> struct Px<PipeFmt::kR16G16Float> {
+    static constexpr uint32_t kBytes = 4;
+    static constexpr bool kUnorm = false;
+    static void unpack(const uint8_t* p, float o[4]) { o[0] = h2f(ld16(p)), o[1] = h2f(ld16(p + 2)), o[2] = 0.0f, o[3] = 1.0f; }
+    static void pack(const float c[4], uint8_t* p) { st16(p, f2h(c[0])), st16(p + 2, f2h(c[1])); }
+};
+
+// Applies X(name) to every colour format with a Px specialization.
+#define SW_COLOR_FORMATS(X)                                                                                            \
+    X(kB8G8R8A8Unorm) X(kR8G8B8A8Unorm) X(kB5G6R5Unorm) X(kB4G4R4A4Unorm) X(kB5G5R5A1Unorm) X(kR8Unorm) X(kR8G8Unorm) \
+    X(kR16G16B16A16Float) X(kR32G32B32A32Float) X(kR32Float) X(kR16Float) X(kR10G10B10A2Unorm) X(kR32G32Float)        \
+    X(kR16G16Float) X(kR8Snorm) X(kR8G8Snorm) X(kR8G8B8A8Snorm) X(kR16G16Unorm) X(kR16G16B16A16Unorm)                 \
+    X(kR16G16Snorm) X(kR16G16B16A16Snorm) X(kR8Uint) X(kR8Sint) X(kR8G8Uint) X(kR8G8Sint) X(kR8G8B8A8Uint)           \
+    X(kR8G8B8A8Sint) X(kR16Uint) X(kR16Sint) X(kR16G16Uint) X(kR16G16Sint) X(kR16G16B16A16Uint) X(kR16G16B16A16Sint) \
+    X(kR32Uint) X(kR32Sint) X(kR32G32Uint) X(kR32G32Sint) X(kR32G32B32A32Uint) X(kR32G32B32A32Sint) X(kR8G8B8A8Srgb)  \
+    X(kB8G8R8A8Srgb)
+
 // Bit ranges of the R, G, B, A channels inside a pixel (width 0 = absent).
 struct ChanLayout {
     uint8_t off[4], bits[4];
@@ -243,8 +401,16 @@ inline bool chan_layout(PipeFmt f, ChanLayout& l) {
     case PipeFmt::kR32Float: l = {{0, 0, 0, 0}, {32, 0, 0, 0}}; return true;
     case PipeFmt::kR16Float: l = {{0, 0, 0, 0}, {16, 0, 0, 0}}; return true;
     case PipeFmt::kR10G10B10A2Unorm: l = {{0, 10, 20, 30}, {10, 10, 10, 2}}; return true;
-    default: return false;
+    case PipeFmt::kB8G8R8A8Srgb: l = {{16, 8, 0, 24}, {8, 8, 8, 8}}; return true;
+    default: break;
     }
+    // byte-aligned components in R, G, B, A order
+    const pipe::FmtInfo& i = pipe::fmt_info(f);
+    if (!pipe::fmt_is_texture(f) || i.compressed || i.kind == pipe::kDepth || !i.comps || i.bytes % i.comps) return false;
+    const uint32_t b = i.bytes / i.comps * 8;
+    for (uint32_t c = 0; c < 4; ++c)
+        l.off[c] = static_cast<uint8_t>(c < i.comps ? c * b : 0), l.bits[c] = static_cast<uint8_t>(c < i.comps ? b : 0);
+    return true;
 }
 
 // Little-endian byte mask of the channels selected by cmask (bit 0 = R .. bit 3 = A).

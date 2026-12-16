@@ -22,10 +22,12 @@ struct FmtInfo {
     uint8_t kind;      // kUnorm, kSnorm, kUint, kSint, kFloat, kUscaled, kSscaled, kDepth
     bool compressed;
     bool bgra;         // vertex color data stored B, G, R, A
+    bool srgb = false; // colour components sRGB encoded (alpha linear)
 };
 enum : uint8_t { kUnorm, kSnorm, kUint, kSint, kFloat, kUscaled, kSscaled, kDepth };
 const FmtInfo& fmt_info(PipeFmt f);
 bool fmt_is_texture(PipeFmt f); // usable as texture / render target
+bool fmt_is_integer(PipeFmt f); // unnormalized integer components
 bool fmt_is_vertex(PipeFmt f);  // usable as vertex attribute
 
 constexpr uint32_t kMaxTargets = 8, kMaxVertexBuffers = 16, kMaxAttribs = 16, kMaxCbufs = 16, kMaxUnits = 32;
@@ -219,6 +221,7 @@ struct Draw {
 struct Clear {
     uint32_t mask = 0; // abi::kPipeClear*
     float color[4] = {};
+    uint32_t color_bits[4] = {}; // the colour words as sent: values of integer targets
     float depth = 1.0f;
     uint8_t stencil = 0;
 };
