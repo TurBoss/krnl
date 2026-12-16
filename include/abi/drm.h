@@ -535,6 +535,8 @@ constexpr uint32_t kPipeRsDiscard       = 1u << 16; // primitives are not raster
 constexpr uint32_t kPipeRsMultisample   = 1u << 17; // multisampled targets: coverage and depth per sample position, else
                                                     // all samples of a pixel follow its centre
 constexpr uint32_t kPipeRsPointSmooth   = 1u << 18; // antialiased round points, without sprite coordinates
+constexpr uint32_t kPipeRsClampFragColor = 1u << 19; // colour outputs clamp to [0, 1] before blending (ARB_color_buffer_float);
+                                                     // pipes that ignore it rely on the clamp in the shader
 
 // kPipeSetSamples flags, applied to the fragment before the depth and stencil tests. The alpha of colour output 0
 // selects the covered samples; afterwards alpha becomes 1 in all colour outputs.

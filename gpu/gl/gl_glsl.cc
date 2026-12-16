@@ -1907,7 +1907,8 @@ void emit_raster() {
            ((glsl_active() || (arb_active() && arb_stage(0)) ? misc_cap_on<GL_VERTEX_PROGRAM_TWO_SIDE>() : g.lighting_en && g.light_two_side)
                 ? abi::kPipeRsTwoSide : 0u) |
            (g.provoking == GL_FIRST_VERTEX_CONVENTION && !S()->quads ? abi::kPipeRsFlatFirst : 0u) |
-           (misc_cap_on<GL_DEPTH_CLAMP>() ? abi::kPipeRsDepthClamp : 0u) | (upper ? 0u : abi::kPipeRsFragCoordLowerLeft);
+           (misc_cap_on<GL_DEPTH_CLAMP>() ? abi::kPipeRsDepthClamp : 0u) | (upper ? 0u : abi::kPipeRsFragCoordLowerLeft) |
+           (fragment_clamp(g) ? abi::kPipeRsClampFragColor : 0u);
     abi::PipeCull cull = abi::PipeCull::kNone;
     if (g.cull_en)
         cull = g.cull_face == GL_FRONT ? abi::PipeCull::kFront

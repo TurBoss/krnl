@@ -318,7 +318,7 @@ void emit_raster(Pb& pb, const P::Raster& rs) {
     pb.imm(k3d, 0x1684, (f & abi::kPipeRsFlatFirst) ? 0 : 1);
     pb.imm(k3d, 0x1688, 0);
     pb.imm(k3d, 0x2600, 0);
-    pb.sq(k3d, 0x13a8, 0);
+    pb.sq(k3d, 0x13a8, (f & abi::kPipeRsClampFragColor) ? 0x11111111u : 0u); // FRAG_COLOR_CLAMP_EN (nvc0_state.c)
     pb.imm(k3d, 0x1534, 0);
     const bool smooth = f & abi::kPipeRsLineSmooth;
     pb.imm(k3d, 0x1570, smooth ? 1 : 0);

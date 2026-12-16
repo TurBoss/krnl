@@ -945,8 +945,9 @@ void emit_raster(Pb& pb, const P::Raster& rs, uint8_t vp_clip, uint32_t fb_h) {
     pb.mthd(k3d, mPixelCenterInteger, 0);
     pb.mthd(k3d, mClipDistanceEnable, rs.clip_mask & vp_clip);
     pb.mthd(k3d, mRasterizeEnable, (f & abi::kPipeRsDiscard) ? 0 : 1);
+    pb.mthd(k3d, mFragColorClamp, (f & abi::kPipeRsClampFragColor) ? 0x11111111u : 0u); // nv50_rasterizer_state_create
 }
-constexpr uint32_t kRasterWords = 2 * 12 + 4 + 4 + 2 + 33 + 4 + 2 * 3 + 2 * 5;
+constexpr uint32_t kRasterWords = 2 * 12 + 4 + 4 + 2 + 33 + 4 + 2 * 3 + 2 * 6;
 
 // One blend function (common_blend); independent blend (BLEND_INDEPENDENT) traps on G86. Several targets take
 // per-target enables and colour masks: BLEND_ENABLE_COMMON (0x135c) and COLOR_MASK_COMMON 0, as Mesa's
@@ -2640,6 +2641,7 @@ void pipe_leave(Device& d, Pb& pb) {
     a.fetch_mask = 0;
     a.pipe_state = false;
     pb.mthd(k3d, mRasterizeEnable, 1);
+    pb.mthd(k3d, mFragColorClamp, 0x11111111);
     pb.mthd(k3d, mMsMode, 0);
     pb.mthd(k3d, mMsEnable, 0);
     if (PipeCtx* c = a.pipe) {

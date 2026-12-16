@@ -376,6 +376,6 @@ inline uint64_t native_base(uint32_t bpp) { return bpp == 16 ? kVmColor128Base :
 bool pipe_init(Device& d);
 void pipe_hook(Device& d);
 void pipe_leave(Device& d, Pb& pb); // restores the state accel3d.cc expects; Pb needs kPipeLeaveWords
-inline constexpr uint32_t kPipeLeaveWords = 162 + 2 + 6 + 4 + 2 * kCbSlots * 4; // + constant buffer object restores
+inline constexpr uint32_t kPipeLeaveWords = 162 + 2 + 2 + 6 + 4 + 2 * kCbSlots * 4; // + constant buffer object restores
 
 } // namespace fb::nvt
