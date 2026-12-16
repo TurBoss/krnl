@@ -286,6 +286,7 @@ const char* lower_gs6(const S::Module& in, const CgOptions& o, S::Module& out) {
 // g0 header with the primitive id and topology, g1 stream output indices and their maxima, push constants, then the slots of
 // every input vertex, two to a register
 const char* Isel::gs6_prologue() {
+    if (m.gs_invocations > 1) return "geometry shader invocations";
     uint32_t last = 0;
     for (size_t i = 0; i < m.inputs.size(); ++i) {
         if (m.inputs[i].sem != S::Sem::kPrimitiveId) {
@@ -315,6 +316,11 @@ void Isel::gs6(const S::Inst& x) {
     // dwords of a payload; the first write to a register without a header defines it
     auto put = [&](Opnd msg, uint32_t dw, Opnd v, bool first = false) { once(emit(Op::kMov, dword(msg, dw), one(v))).partial = !first; };
     auto arg = [&](uint32_t k, uint32_t c) { return fetch(x.src[k], c, Type::kUD, false); };
+    auto write = [&](const Msg& d, Opnd msg, uint32_t mlen, uint32_t rlen) { // stays in order although it may have a response
+        const Opnd r = send(d, msg, mlen, rlen, true);
+        code.back().order = kOrderWrite;
+        return r;
+    };
     auto next_handle = [&](Opnd r) { width(emit(Op::kMov, gs.handle, one(r)), 8).i.nomask = true; };
     switch (static_cast<Gs6>(x.unit)) {
     case Gs6::kEmit: return fail("vertex output that was not lowered");
@@ -329,7 +335,7 @@ void Isel::gs6(const S::Inst& x) {
     case Gs6::kSync: {
         const Opnd sizes = arg(0, 0), prims = arg(1, 0), msg = payload(1);
         msg_header(msg, g0), put(msg, 0, sizes), put(msg, 1, prims);
-        const Opnd r = send(ff_sync(g), msg, 1, 1, true);
+        const Opnd r = write(ff_sync(g), msg, 1, 1);
         next_handle(r);
         if (x.dst.file != S::File::kNone) emit(Op::kMov, dst_comp(x.dst, 0), Opnd{scalar(grf(0, Type::kUD, 4)), r.v});
         return;
@@ -360,7 +366,7 @@ void Isel::gs6(const S::Inst& x) {
                     const uint32_t slot = at * 2 + k;
                     put(msg, 8 + k * 4 + c, slot < n ? vue_comp(slot, c) : imm(0, Type::kUD), !(k & 1) && !c);
                 }
-            const Opnd r = send(urb_vertex(at, last, g), msg, 1 + nr, last ? 1 : 0, true);
+            const Opnd r = write(urb_vertex(at, last, g), msg, 1 + nr, last ? 1 : 0);
             if (last) next_handle(r);
         }
         return;
@@ -371,7 +377,7 @@ void Isel::gs6(const S::Inst& x) {
         const Opnd index = arg(1, 0), msg = payload(1);
         for (uint32_t c = 0; c < 4; ++c) put(msg, c, v[c], !c);
         put(msg, 5, index);
-        const Opnd r = send(svb_write(static_cast<uint8_t>(kBtStream + x.dst.index), x.dst.sat, g), msg, 1, x.dst.sat, true);
+        const Opnd r = write(svb_write(static_cast<uint8_t>(kBtStream + x.dst.index), x.dst.sat, g), msg, 1, x.dst.sat);
         if (x.dst.sat) once(emit(Op::kMov, Opnd{null_reg(Type::kUD), kNoV}, one(r))); // waits for the write
         return;
     }

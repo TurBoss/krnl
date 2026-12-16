@@ -86,9 +86,11 @@ const char* Isel::plan_constants() {
     bool driver = false;
     for (const S::Io& io : m.inputs)
         driver |= (m.stage == S::Stage::kVertex && io.sem == S::Sem::kVertexId) ||
-                  (m.stage == S::Stage::kFragment && io.sem == S::Sem::kFragCoord);
+                  (m.stage == S::Stage::kFragment && io.sem == S::Sem::kFragCoord) || io.sem == S::Sem::kNumGroups;
     Vec<PushRef> cand;
     if (driver) cand.push({kDriverCb, 0});
+    for (const S::Image& i : m.images) cand.push({kDriverCb, 1u + i.unit});
+    const size_t fixed = cand.size(); // never pulled
     auto note_pull = [&](uint16_t b) {
         for (uint16_t x : p.pull)
             if (x == b) return;
@@ -108,7 +110,7 @@ const char* Isel::plan_constants() {
             if (!seen) cand.push({s.buf, s.index});
         }
     }
-    const size_t max = size_t{o.max_push_regs} * 2;
+    const size_t max = size_t{o.max_push_regs} * 2 > fixed ? size_t{o.max_push_regs} * 2 : fixed;
     for (size_t k = 0; k < cand.size(); ++k) {
         if (k < max) p.push.push(cand[k]);
         else note_pull(cand[k].binding);
@@ -170,6 +172,17 @@ Opnd Isel::pulled_comp(const S::Src& s, uint32_t comp) {
 
 Opnd Isel::input(uint32_t idx, uint32_t comp) { return in[idx * 4 + comp]; }
 
+bool Isel::used_inputs(Vec<uint8_t>& used) const {
+    const size_t ni = m.inputs.size();
+    if (!used.resize(ni)) return false;
+    for (uint8_t& u : used) u = 0;
+    for (const S::Inst& x : m.code)
+        for (uint32_t k = 0; k < S::op_info(x.op).srcs; ++k)
+            if (x.src[k].file == S::File::kInput && x.src[k].index < ni)
+                for (uint32_t c = 0; c < 4; ++c) used[x.src[k].index] |= 1u << S::swz_comp(x.src[k].swizzle, c);
+    return true;
+}
+
 const char* Isel::prologue() {
     const uint32_t ni = static_cast<uint32_t>(m.inputs.size());
     if (!in.resize(size_t{ni} * 4)) return "out of memory";
@@ -219,6 +232,7 @@ const char* Isel::prologue() {
     }
 
     if (m.stage == S::Stage::kGeometry) return gs_prologue();
+    if (m.stage == S::Stage::kCompute) return cs_prologue();
 
     // FS: g0, g1, barycentrics (x, y GRFs per 8 pixels, in mode order), source depth / W, push constants, setup data
     bool fragcoord = false;
@@ -265,16 +279,8 @@ const char* Isel::prologue() {
         once(emit(Op::kMov, f, Opnd{scalar(grf(1, Type::kUW, 28)), kNoV}));
     }
 
-    // components read anywhere
     Vec<uint8_t> used;
-    if (!used.resize(ni)) return "out of memory";
-    for (uint8_t& u : used) u = 0;
-    for (const S::Inst& x : m.code) {
-        const uint32_t ns = S::op_info(x.op).srcs;
-        for (uint32_t k = 0; k < ns; ++k)
-            if (x.src[k].file == S::File::kInput && x.src[k].index < ni)
-                for (uint32_t c = 0; c < 4; ++c) used[x.src[k].index] |= 1u << S::swz_comp(x.src[k].swizzle, c);
-    }
+    if (!used_inputs(used)) return "out of memory";
 
     const Reg facing = g.verx10 >= 120 ? grf(1, Type::kUD, 4) : grf(0, Type::kUD);
     for (uint32_t i = 0; i < ni; ++i) {
@@ -742,11 +748,8 @@ void Isel::tex(const S::Inst& x) {
         emit(Op::kSel, t, typed(res[2], Type::kD), imm(1, Type::kD)).i.cmod = kCmGe;
         res[2] = typed(t, Type::kUD);
     }
-    for (uint32_t c = 0; c < 4; ++c) {
-        if (!(x.dst.mask >> c & 1)) continue;
-        if (in_memory(x.dst)) array_write(x.dst, c, res[c]);
-        else emit(Op::kMov, dst_comp(x.dst, c), res[c]);
-    }
+    for (uint32_t c = 0; c < 4; ++c)
+        if (x.dst.mask >> c & 1) store(x.dst, c, res[c]);
 }
 
 // ------------------------------------------------------------------------------------------- outputs
@@ -975,6 +978,8 @@ const char* Isel::epilogue() {
         else vue_write(phys(1, Type::kUD), 0, nullptr, true);
     } else if (m.stage == S::Stage::kGeometry) {
         gs_end();
+    } else if (m.stage == S::Stage::kCompute) {
+        cs_end();
     } else {
         rt_writes();
     }

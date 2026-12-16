@@ -162,6 +162,24 @@ struct DrawSetup {
     } count[kCountKinds];
 };
 
+// A dispatch: program, resources and workgroup counts
+struct ComputeSetup {
+    const HwShader* cs = nullptr;
+    StageBind stage;
+    uint32_t groups[3] = {};
+    uint64_t indirect = 0;         // GPU address of the counts when set
+    uint32_t local_size[3] = {1, 1, 1}, shared_bytes = 0;
+    uint32_t driver[1 + eu::kMaxImageUnits][4] = {}; // eu::kDriverCb
+    uint32_t buf_mask = 0;         // storage buffers the program declares
+    HwCbuf buf[eu::kMaxBufs];      // 0 bytes: unbound
+    struct ImageSurf {
+        uint32_t bti = 0;
+        HwSurf surf;
+    };
+    gpu::Vec<ImageSurf> images;
+    uint32_t image_end = 0;        // binding table entries up to the last image
+};
+
 // Counter values at the begin and end of one interval of a draw query, complete once seqno passed.
 struct QuerySlot {
     uint64_t gtt = 0;
@@ -208,6 +226,8 @@ struct UrbRows {
     bool holds(const UrbRows& r) const { return vs >= r.vs && gs >= r.gs; }
 };
 inline constexpr uint32_t kMaxGsRows = 512;
+enum ScratchStage : uint32_t { kScratchVs, kScratchFs, kScratchGs, kScratchCs, kScratchStages };
+inline constexpr uint32_t kCsThreads = 112 * 6; // per dual subslice (Mesa intel_device_info.c)
 
 // Consecutive draws into the same targets share a batch that is submitted when anything else needs the engine.
 // Small writes to memory the open draws do not touch run before them, from a batch of their own.
@@ -244,8 +264,8 @@ struct Render {
     HwShader* rect_zs_w = nullptr;   // the same between W tiles, created on first use
     HwShader* rect_w[2] = {};        // texel copies from and to W tiles, created on first use
     HwShader* rect_resolve[4] = {}; // by log2(samples) - 1, created on first use
-    Mem scratch[3];               // shader scratch memory per stage (VS, PS, GS), grown on demand
-    uint32_t scratch_thread[3] = {}; // bytes per thread, a power of two
+    Mem scratch[kScratchStages];  // shader scratch memory, grown on demand
+    uint32_t scratch_thread[kScratchStages] = {}; // bytes per thread, a power of two
     HwQuery* query[kCountKinds] = {}; // open intervals of draw queries
     struct StreamPos {
         uint64_t start, end; // of the stream buffer
@@ -277,6 +297,7 @@ void shader_destroy(Device& d, HwShader* s);
 bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next = false, const UrbRows& rows = {});
 void emit_finish(Batch& b); // ends a batch of draws
 bool scratch_ready(Device& d, const DrawSetup& s);
+bool scratch_grow(Device& d, ScratchStage stage, uint32_t need);
 // Stores rows of dwords at a GPU address after all earlier work; va, pitch and row are multiples of 4
 // (first: the batch is empty).
 bool emit_store(Device& d, Batch& b, uint64_t va, uint64_t pitch, const void* data, uint32_t row, uint32_t rows, bool first = true);
@@ -285,6 +306,9 @@ inline constexpr uint32_t kSurftype1D = 0, kSurftype2D = 1, kSurftype3D = 2, kSu
                           kSurftypeNull = 7;
 inline constexpr float kMinPointSize = 1.0f, kMaxPointSize = 255.875f, kMaxLineWidth = 7.9921875f;
 
+// render_compute.cc: the commands of one dispatch, a batch of their own
+bool emit_compute(Device& d, Batch& b, const ComputeSetup& s);
+
 // render_fmt.cc
 inline constexpr uint32_t kNoSurfaceFormat = 0xffff;
 uint32_t fmt_tex(gpu::pipe::PipeFmt f);
@@ -292,6 +316,14 @@ uint32_t fmt_vtx(gpu::pipe::PipeFmt f);
 bool fmt_render(gpu::pipe::PipeFmt f);
 bool fmt_filter(gpu::pipe::PipeFmt f);
 uint32_t fmt_uint_alias(uint32_t bytes);
+bool fmt_image(gpu::pipe::PipeFmt f, eu::ImageAccess& a, uint32_t& surface);
+
+// One level of a linear image as compute shaders address it: texel (x, y, z) at (z * height + y) * row + x from offset on
+struct ImageLevel {
+    uint64_t offset = 0, texels = 0; // bytes from the start of the texture; up to the end of the last row
+    uint32_t width = 0, height = 0, depth = 0, row = 0;
+};
+bool image_level(const gpu::pipe::Image& im, ImageLevel& l);
 
 // layout.cc of each driver: where the hardware expects the levels and layers of linear textures and tiled targets
 struct TexLayout {

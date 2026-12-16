@@ -117,6 +117,7 @@ void sysmem_free(Device& d, Mem& m);
 // What drivers/intel-common asks for, see its device.h
 inline constexpr bool kWideAddr = false;
 inline constexpr bool kStencilW = true;
+inline constexpr bool kCompute = false; // whether the driver has emit_compute()
 inline constexpr uint32_t kBigPage = kPage; // the GTT has one page size
 inline constexpr uint32_t kMiBatchEnd = 0xau << 23;
 inline uint32_t verx10(const Device& d) { return d.chip->verx10; }

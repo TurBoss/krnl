@@ -31,7 +31,7 @@ uint64_t linear_level_offset(const Image& img, uint32_t level, uint32_t layer, V
 
 uint64_t image_size(const Image& img) {
     VkDeviceSize rp, lp;
-    return linear_level_offset(img, img.levels, 0, rp, lp);
+    return linear_level_offset(img, img.levels, 0, rp, lp) * img.samples;
 }
 
 bool image_alloc(VkDevice_T& d, Image& img) {
@@ -43,6 +43,7 @@ bool image_alloc(VkDevice_T& d, Image& img) {
     r.levels = img.levels;
     r.depth = img.type == VK_IMAGE_TYPE_3D ? img.extent.depth : img.layers;
     r.target = static_cast<uint32_t>(img.target);
+    if (img.samples > 1) r.pitch = img.samples;
     cs_flush(d);
     img.gem = gem_create(r);
     return img.gem != 0;
@@ -128,12 +129,12 @@ VKAPI_ATTR void VKAPI_CALL vkDestroyBufferView(VkDevice device, VkBufferView vie
 
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateImage(VkDevice device, const VkImageCreateInfo* ci, const VkAllocationCallbacks* pAllocator,
                                              VkImage* pImage) {
-    if (format_info(ci->format).pipe == abi::PipeFmt::kNone || ci->samples != VK_SAMPLE_COUNT_1_BIT)
+    if (format_info(ci->format).pipe == abi::PipeFmt::kNone || !(sample_counts(device->phys->inst->conn, false) & ci->samples))
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     auto* img = make<Image>(pick(device, pAllocator));
     if (!img) return VK_ERROR_OUT_OF_HOST_MEMORY;
     img->type = ci->imageType, img->format = ci->format, img->extent = ci->extent;
-    img->levels = ci->mipLevels, img->layers = ci->arrayLayers;
+    img->levels = ci->mipLevels, img->layers = ci->arrayLayers, img->samples = static_cast<uint32_t>(ci->samples);
     img->tiling = ci->tiling, img->usage = ci->usage, img->flags = ci->flags;
     img->target = storage_target(*ci);
     *pImage = handle<VkImage>(img);
@@ -615,6 +616,7 @@ VkResult compile_stage(VkDevice device, PipelineCache* cache, const VkPipelineSh
     opt.entry = st.pName;
     opt.cube_arrays = device->features.imageCubeArray == VK_TRUE; // ImageCubeArray needs the feature enabled
     opt.tex_offsets = device->phys->inst->conn.pipe.features & abi::kPipeFeatTexOffset;
+    opt.layered_inputs = device->phys->inst->conn.pipe.features & abi::kPipeFeatGeometry;
     Vec<gpu::shader::SpecEntry> spec;
     if (const VkSpecializationInfo* si = st.pSpecializationInfo) {
         for (uint32_t i = 0; i < si->mapEntryCount; ++i)
@@ -650,13 +652,18 @@ abi::PipePrim map_prim(VkPrimitiveTopology t, bool& ok) {
     case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST: return abi::PipePrim::kTriangles;
     case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP: return abi::PipePrim::kTriangleStrip;
     case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN: return abi::PipePrim::kTriangleFan;
-    default: ok = false; return abi::PipePrim::kTriangles; // adjacency and patches need geometry/tessellation
+    case VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY: return abi::PipePrim::kLinesAdj;
+    case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY: return abi::PipePrim::kLineStripAdj;
+    case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY: return abi::PipePrim::kTrianglesAdj;
+    case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY: return abi::PipePrim::kTriangleStripAdj;
+    default: ok = false; return abi::PipePrim::kTriangles; // patches need tessellation
     }
 }
 
 void pipeline_free(VkDevice device, Pipeline* p, const VkAllocationCallbacks* a) {
     if (!p) return;
     shader_destroy(*device, p->vs.id);
+    shader_destroy(*device, p->gs.id);
     shader_destroy(*device, p->fs.id);
     shader_destroy(*device, p->cs.id);
     destroy(a, p);
@@ -672,7 +679,9 @@ VkResult create_graphics(VkDevice device, PipelineCache* cache, const VkGraphics
         const VkPipelineShaderStageCreateInfo& st = ci.pStages[i];
         if (st.stage == VK_SHADER_STAGE_VERTEX_BIT) r = compile_stage(device, cache, st, gpu::shader::Stage::kVertex, p->vs);
         else if (st.stage == VK_SHADER_STAGE_FRAGMENT_BIT) r = compile_stage(device, cache, st, gpu::shader::Stage::kFragment, p->fs);
-        else r = VK_ERROR_INITIALIZATION_FAILED; // geometry and tessellation features are not supported
+        else if (st.stage == VK_SHADER_STAGE_GEOMETRY_BIT && device->features.geometryShader)
+            r = compile_stage(device, cache, st, gpu::shader::Stage::kGeometry, p->gs);
+        else r = VK_ERROR_INITIALIZATION_FAILED; // the tessellation feature is not supported
     }
     if (r != VK_SUCCESS) return pipeline_free(device, p, a), r;
     if (const auto* vi = ci.pVertexInputState) {
@@ -680,6 +689,7 @@ VkResult create_graphics(VkDevice device, PipelineCache* cache, const VkGraphics
         copy_array(p->attribs, vi->pVertexAttributeDescriptions, vi->vertexAttributeDescriptionCount);
     }
     p->prim = map_prim(ci.pInputAssemblyState->topology, p->prim_ok);
+    if (p->prim >= abi::PipePrim::kLinesAdj && !device->features.geometryShader) p->prim_ok = false;
     p->restart = ci.pInputAssemblyState->primitiveRestartEnable;
     if (ci.pDynamicState)
         for (uint32_t i = 0; i < ci.pDynamicState->dynamicStateCount; ++i)
@@ -693,9 +703,14 @@ VkResult create_graphics(VkDevice device, PipelineCache* cache, const VkGraphics
             if (ci.pViewportState->pViewports) p->viewport = ci.pViewportState->pViewports[0];
             if (ci.pViewportState->pScissors) p->scissor = ci.pViewportState->pScissors[0];
         }
-        // one sample: a cleared sample mask bit drops every fragment
-        if (ci.pMultisampleState && ci.pMultisampleState->pSampleMask && !(ci.pMultisampleState->pSampleMask[0] & 1u))
-            p->discard = true;
+        if (const VkPipelineMultisampleStateCreateInfo* ms = ci.pMultisampleState) {
+            p->samples = static_cast<uint32_t>(ms->rasterizationSamples);
+            if (ms->pSampleMask) p->sample_mask = ms->pSampleMask[0];
+            p->sample_flags = (ms->alphaToCoverageEnable ? abi::kPipeMsAlphaToCoverage : 0u) |
+                              (ms->alphaToOneEnable ? abi::kPipeMsAlphaToOne : 0u);
+            // no covered sample is left
+            if (!(p->sample_mask & ((uint64_t{1} << p->samples) - 1u))) p->discard = true;
+        }
         if (ci.pDepthStencilState) p->ds = *ci.pDepthStencilState;
         if (ci.pColorBlendState) {
             p->cb = *ci.pColorBlendState;
