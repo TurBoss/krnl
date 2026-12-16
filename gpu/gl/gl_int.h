@@ -1347,6 +1347,8 @@ inline uint32_t max_samples(const GlContext& g) {
     return c ? 1u << (31 - __builtin_clz(c)) : 0u;
 }
 bool tex_ms_ok();                   // GL_ARB_texture_multisample
+// Pixel as a texel of a buffer texture format, zeros without data; its size or 0 with an error set
+uint32_t clear_texel(GLenum ifmt, GLenum format, GLenum type, const void* data, uint8_t out[16]);
 bool cube_array_ok();               // GL_ARB_texture_cube_map_array
 bool tgt_ok(uint32_t k);            // whether the context has the texture target
 bool gather_ok();                   // GL_ARB_texture_gather, GL_ARB_texture_query_lod

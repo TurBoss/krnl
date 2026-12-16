@@ -5360,6 +5360,38 @@ void glCopyBufferSubData(GLenum read_target, GLenum write_target, GLintptr read_
     glsl_buffer_changed(dst_id);
 }
 
+// GL_ARB_clear_buffer_object
+static void clear_buffer(GLenum target, bool all, GLenum ifmt, GLintptr offset, GLsizeiptr size, GLenum format, GLenum type,
+                         const void* data) {
+    if (begin_reject()) return;
+    uint32_t id = 0;
+    GlBuffer* b = target_buf(target, &id);
+    uint8_t texel[16];
+    const uint32_t n = b ? clear_texel(ifmt, format, type, data, texel) : 0u;
+    if (!n) return;
+    if (all) offset = 0, size = static_cast<GLsizeiptr>(b->size);
+    const size_t at = static_cast<size_t>(offset), bytes = static_cast<size_t>(size);
+    if (offset < 0 || size < 0 || at > b->size || bytes > b->size - at || at % n || bytes % n) return set_err(GL_INVALID_VALUE);
+    if (b->mapped) return set_err(GL_INVALID_OPERATION);
+    if (!bytes || !b->ptr) return;
+    glsl_buffer_sync(id);
+    uint8_t* p = b->ptr + at;
+    __builtin_memcpy(p, texel, n);
+    for (size_t done = n; done < bytes;) { // the cleared part doubles
+        const size_t k = done < bytes - done ? done : bytes - done;
+        __builtin_memcpy(p + done, p, k);
+        done += k;
+    }
+    glsl_buffer_changed(id);
+}
+void glClearBufferData(GLenum target, GLenum internalformat, GLenum format, GLenum type, const void* data) {
+    clear_buffer(target, true, internalformat, 0, 0, format, type, data);
+}
+void glClearBufferSubData(GLenum target, GLenum internalformat, GLintptr offset, GLsizeiptr size, GLenum format, GLenum type,
+                          const void* data) {
+    clear_buffer(target, false, internalformat, offset, size, format, type, data);
+}
+
 // Client attribute stack (GL 2.1 section 6.1.14)
 void glPushClientAttrib(GLbitfield mask) {
     if (core_rejects()) return;
@@ -6761,6 +6793,7 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glColorMaskIndexedEXT),
         GL_PROC_ALIAS(glColorMaski, glColorMaskIndexedEXT),
         GL_PROC(glCopyBufferSubData),
+        GL_PROC(glClearBufferData), GL_PROC(glClearBufferSubData),
         GL_PROC(glDisableIndexedEXT),
         GL_PROC_ALIAS(glDisablei, glDisableIndexedEXT),
         GL_PROC(glEnableIndexedEXT),

@@ -49,6 +49,7 @@ constexpr Ext kExts[] = {
     {"GL_SGIS_generate_mipmap", kNone, true},
     {"GL_ARB_ES2_compatibility", kGlsl},
     {"GL_ARB_blend_func_extended", kDualSrc},
+    {"GL_ARB_clear_buffer_object", kGlsl},
     {"GL_ARB_color_buffer_float", kColorFloat},
     {"GL_ARB_compatibility", kCompat},
     {"GL_ARB_depth_buffer_float", kDepthFloat},

@@ -674,6 +674,9 @@ void      glDeleteBuffers(GLsizei n, const GLuint* buffers);
 void      glBindBuffer(GLenum target, GLuint buffer);
 void      glBufferData(GLenum target, GLsizeiptr size, const GLvoid* data, GLenum usage);
 // GL_ARB_copy_buffer
+void      glClearBufferData(GLenum target, GLenum internalformat, GLenum format, GLenum type, const void* data);
+void      glClearBufferSubData(GLenum target, GLenum internalformat, GLintptr offset, GLsizeiptr size, GLenum format,
+                               GLenum type, const void* data);
 void      glCopyBufferSubData(GLenum readTarget, GLenum writeTarget, GLintptr readOffset, GLintptr writeOffset,
                               GLsizeiptr size);
 void      glBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, const GLvoid* data);
