@@ -3889,8 +3889,11 @@ void test_texture_units() {
     g_test = "texture-units";
     const VkPhysicalDeviceLimits& l = C.props.limits;
     if (l.maxPerStageDescriptorSampledImages < 16 || l.maxPerStageDescriptorSamplers < 16 ||
-        l.maxPerStageDescriptorStorageImages < 4 || !format_has(VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
+        l.maxPerStageDescriptorStorageImages < 4 || !format_has(VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
+        printf("[vksuite] skip %s: %u sampled, %u storage images\n", g_test, l.maxPerStageDescriptorSampledImages,
+               l.maxPerStageDescriptorStorageImages);
         return;
+    }
     Img t[20];
     for (uint32_t i = 0; i < 20; ++i) { // sampled: red i + 1, storage: green i - 15
         const uint8_t v[4] = {uint8_t(i < 16 ? i + 1 : 0), uint8_t(i < 16 ? 0 : i - 15), 0, 0};
