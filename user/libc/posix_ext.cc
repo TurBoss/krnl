@@ -366,37 +366,69 @@ size_t strftime(char* s, size_t max, const char* format, const struct tm* tm) {
 }
 
 // POSIX misc
-int select(int nfds, fd_set* readfds, fd_set* writefds, fd_set* /*exceptfds*/, struct timeval* timeout) {
+int select(int nfds, fd_set* readfds, fd_set* writefds, fd_set* exceptfds, struct timeval* timeout) {
     int count = 0;
-    const int limit = (nfds > FD_SETSIZE) ? FD_SETSIZE : nfds;
-    auto* pfds = static_cast<struct pollfd*>(calloc(limit > 0 ? static_cast<size_t>(limit) : 1u, sizeof(struct pollfd)));
-    if (!pfds) return -1;
-    for (int fd = 0; fd < limit; ++fd) {
+    if (nfds < 0 || nfds > FD_SETSIZE || (timeout && (timeout->tv_sec < 0 || timeout->tv_usec < 0))) {
+        errno = EINVAL;
+        return -1;
+    }
+    auto* pfds = static_cast<struct pollfd*>(calloc(nfds > 0 ? static_cast<size_t>(nfds) : 1u, sizeof(struct pollfd)));
+    if (!pfds) {
+        errno = ENOMEM;
+        return -1;
+    }
+    for (int fd = 0; fd < nfds; ++fd) {
         int16_t ev = 0;
         if (readfds && FD_ISSET(fd, readfds))   ev |= POLLIN;
         if (writefds && FD_ISSET(fd, writefds)) ev |= POLLOUT;
         if (ev) { pfds[count].fd = fd; pfds[count].events = ev; pfds[count].revents = 0; ++count; }
     }
-    const int ms = timeout ? static_cast<int>(timeout->tv_sec * 1000 + timeout->tv_usec / 1000) : -1;
-    const int rc = poll(pfds, static_cast<uint32_t>(count), ms);
-    if (readfds)  FD_ZERO(readfds);
-    if (writefds) FD_ZERO(writefds);
-    int ready = rc < 0 ? rc : 0;
-    for (int i = 0; i < count && rc > 0; ++i) {
-        if (readfds && (pfds[i].revents & POLLIN))   { FD_SET(pfds[i].fd, readfds); ++ready; }
-        if (writefds && (pfds[i].revents & POLLOUT)) { FD_SET(pfds[i].fd, writefds); ++ready; }
+    const int64_t wait = timeout ? static_cast<int64_t>(timeout->tv_sec) * 1000 + (timeout->tv_usec + 999) / 1000 : -1;
+    const int rc = poll(pfds, static_cast<nfds_t>(count), wait > INT32_MAX ? INT32_MAX : static_cast<int>(wait));
+    int ready = rc < 0 ? -1 : 0;
+    for (int i = 0; i < count && rc > 0; ++i) if (pfds[i].revents & POLLNVAL) ready = -1, errno = EBADF;
+    if (ready == 0) {
+        if (readfds)   FD_ZERO(readfds);
+        if (writefds)  FD_ZERO(writefds);
+        if (exceptfds) FD_ZERO(exceptfds);
+        for (int i = 0; i < count; ++i) { // reading or writing after a hang-up does not wait
+            const auto done = [&](short event) { return (pfds[i].events & event) && (pfds[i].revents & (event | POLLHUP)); };
+            if (done(POLLIN))  { FD_SET(pfds[i].fd, readfds); ++ready; }
+            if (done(POLLOUT)) { FD_SET(pfds[i].fd, writefds); ++ready; }
+        }
     }
     free(pfds);
     return ready;
 }
 
 int fcntl(int fd, int cmd, ...) {
-    if (!krnl_libc::is_sock(fd)) return 0;
+    static_assert(O_RDWR == (abi::kOpenRead | abi::kOpenWrite) && O_APPEND == abi::kOpenAppend);
+    const int32_t status = krnl_libc::file_status(fd, abi::kStatusGet);
+    if (status < 0) {
+        errno = EBADF;
+        return -1;
+    }
     va_list ap;
     va_start(ap, cmd);
-    const long arg = cmd == F_SETFL ? va_arg(ap, int) : 0;
+    const int arg = cmd == F_SETFL || cmd == F_DUPFD || cmd == F_SETFD ? va_arg(ap, int) : 0;
     va_end(ap);
-    return krnl_libc::sock_fcntl(fd, cmd, arg);
+    const int access = krnl_libc::is_sock(fd) ? O_RDWR : status & (O_RDWR | O_APPEND);
+    switch (cmd) {
+    case F_DUPFD: return krnl_libc::dup_from(fd, arg);
+    case F_GETFD: return 0;
+    case F_SETFD:
+        if (!(arg & FD_CLOEXEC)) return 0;
+        break; // kExec passes on every descriptor
+    case F_GETFL: return access | (static_cast<uint32_t>(status) & abi::kStatusNonBlock ? O_NONBLOCK : 0);
+    case F_SETFL:
+        if ((arg ^ access) & O_APPEND) break;
+        if (krnl_libc::file_status(fd, abi::kStatusSet | (arg & O_NONBLOCK ? abi::kStatusNonBlock : 0u)) >= 0) return 0;
+        errno = ENOMEM;
+        return -1;
+    default: break;
+    }
+    errno = EINVAL;
+    return -1;
 }
 
 int ioctl(int /*fd*/, unsigned long /*request*/, ...) { return 0; }

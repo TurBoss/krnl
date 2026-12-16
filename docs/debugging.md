@@ -4,6 +4,71 @@
 Drivers and services are processes too, so this also serves for drivers that hang. The kernel
 only has the mechanism; everything else is in the library `user/libdbg`.
 
+## The Tool: `dbg`
+
+```
+dbg [-c command]... [-y file] -p pid
+dbg [-c command]... program [argument]...
+```
+
+It attaches to a process or starts a program, and then reads commands from the terminal or a pipe.
+With `-c` it executes those and detaches. Its exit status is 0 if all commands succeeded. The shell starts `/boot/dbg` with
+`kCapSuper`, so it may attach to any process but init. A copy at another path only gets the usual
+rights and can debug the programs it starts.
+
+| Command | | |
+|---|---|---|
+| `info` | `i` | process, capabilities and threads; `*` marks the one the other commands refer to |
+| `thread id` | `t` | chooses a thread |
+| `registers [name value]` | `r` | shows all or sets one |
+| `examine address [bytes]` | `x` | shows memory |
+| `write address byte...` | `w` | changes memory |
+| `break [address]` | `b` | sets a breakpoint or lists all |
+| `delete address` | `d` | deletes a breakpoint |
+| `step [count]` | `s` | executes instructions of the thread |
+| `continue` | `c` | runs until there is an event; Ctrl-C stops the process |
+| `backtrace` | `bt` | program counter, and the addresses in the code found in the link register and on the stack |
+| `symbols file` | `y` | reads the symbols of a program file |
+| `kill` | `k` | ends the process |
+| `quit` | `q` | detaches, also at the end of the input; the process continues |
+
+Addresses and values are numbers (hexadecimal with `0x`), symbols or registers (`$sp`), also with an
+offset: `main+0x10`.
+
+A program started by `dbg` stops at its first instruction, with the symbols of its file:
+
+```
+krnl$ dbg -c 'b main' -c c -c bt -c 's 3' -c 'd main' -c c /ext2/bin/env
+thread 2573: program started at 0x1000000000 _start+0x0
+breakpoint at 0x10000000f0 main+0x0
+thread 2573: breakpoint at 0x10000000f0 main+0x0
+pc    0x10000000f0 main+0x0
+stack 0x10000018a4 _ZL5startv+0x3d4
+stack 0x10000000e7
+thread 2573: step at 0x10000000f6 main+0x6
+PATH=/ext2/bin:/fs/bin:/boot
+TMPDIR=/ext2/tmp
+process 2573 ended, code 0
+```
+
+A driver or service that hangs: where is it, and for what does it wait?
+
+```
+krnl$ dbg -y /ext2/drv/acpi-srv -c info -c bt -p 11
+thread 11: stopped at 0x1000001fe9
+process 11 (elf-exec), parent 7, capabilities 0x42, code 0x1000000000-0x1000018e12
+* thread 11 B 0x1000001fe9 _ZN4acpi12_GLOBAL__N_17Service5serveEv+0x7b9
+pc    0x1000001fe9 _ZN4acpi12_GLOBAL__N_17Service5serveEv+0x7b9
+...
+process 11 continues
+```
+
+Programs in the boot image have no symbols. `-y` takes them from a file that has: those on the disk,
+or `build/<arch>/user/*.elf` of the same build. A file whose code has another size is refused. On the
+host, `llvm-addr2line` finds the source lines of addresses.
+The backtrace uses no unwind tables: old return addresses on the stack appear in it as well.
+Do not stop the console service, or the service behind the terminal in use: `dbg` needs it too.
+
 ## Operations
 
 `op_flags` selects the operation, `handle` is the id of the process or one of its threads.
@@ -112,4 +177,5 @@ temporary breakpoints where the instruction can lead to instead. Some details:
 ## Tests
 
 `debugtest` runs in the boot test (`debug OK`), once with the rights of a plain program and once
-with `kCapSuper` for services and processes that are not its children.
+with `kCapSuper` for services and processes that are not its children. The second run also uses
+`dbg` on a process. The boot test then runs the first example above.

@@ -130,8 +130,8 @@ inline uint32_t verx10(const Device& d) { return d.chip->verx10; }
 inline FbDev& fbdev(Device& d) { return d; }
 inline const FbDev& fbdev(const Device& d) { return d; }
 inline uint64_t pool_gtt(const Device& d) { return d.pool; }
-inline uint64_t pool_size(const Device& d) { return d.vram_bytes; }
-inline volatile uint8_t* pool_cpu(const Device& d) { return d.aperture; }
+inline bool pool_has(const Device& d, uint64_t off, uint64_t bytes) { return off <= d.vram_bytes && bytes <= d.vram_bytes - off; }
+inline volatile uint8_t* pool_cpu(const Device& d, uint64_t off) { return d.aperture + off; }
 inline Mem pool_mem(const Device& d, uint64_t off, uint64_t bytes) { return {nullptr, d.pool + off, bytes, 0, true}; }
 inline volatile uint8_t* mem_cpu(const Device& d, const Mem& m) { return m.pooled ? d.aperture + (m.gtt - d.pool) : m.cpu; }
 // The driver's own memory is for data the CPU writes; what only the engines use comes from the pool.
@@ -140,6 +140,7 @@ inline Mem mem_alloc(Device& d, uint64_t bytes, bool cpu_visible) {
     if (cpu_visible) (void)sysmem_alloc(d, m, bytes);
     return m;
 }
+inline Mem sys_alloc(Device& d, uint64_t bytes) { return mem_alloc(d, bytes, true); }
 inline void mem_free(Device& d, Mem& m) {
     if (!m.pooled) return sysmem_free(d, m);
     d.vram_give(&d, m.gtt - d.pool, m.size);

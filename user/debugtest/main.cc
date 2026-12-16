@@ -107,9 +107,11 @@ unsigned now_us() {
     return static_cast<unsigned>(t.tv_sec) * 1000000u + static_cast<unsigned>(t.tv_nsec / 1000);
 }
 
+// 128 + the signal for a process that one has ended
 int exit_code(pid_t pid) {
     int st = -1;
-    return waitpid(pid, &st, 0) == pid ? st : -1;
+    if (waitpid(pid, &st, 0) != pid) return -1;
+    return WIFSIGNALED(st) ? 128 + WTERMSIG(st) : WEXITSTATUS(st);
 }
 
 bool expect(dbg::Process& p, uint32_t kind, abi::DebugEvent& ev, const char* what) {
@@ -226,7 +228,26 @@ void blocked_process() {
     check(p.info(info, &threads) == 1 && threads[0].state == 'B', "blocked state", threads.empty() ? 0 : threads[0].state);
     p.cont();
     sleep_ms(20);
-    check(p.wait(ev, 10) == abi::kErrTimedOut, "still blocked");
+    // The wait ends in time, also after a receive with a lazy timeout.
+    static abi::IpcMsg msg;
+    abi::Sqe lazy = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg),
+                                  abi::kIpcRecvTimeout | abi::kIpcRecvLazy, 1);
+    lazy.aux[1] = 10;
+    const pid_t busy = fork(); // the lazy timeout waits for a CPU with work
+    if (busy == 0) for (volatile unsigned i = 0;;) i = i + 1;
+    if (check(busy > 0, "fork of the busy process")) {
+        check(usr::ring_call(g_ring, lazy) == abi::kErrAgain, "lazy receive");
+        kill(busy, SIGKILL);
+        check(exit_code(busy) >= 0, "end of the busy process");
+    }
+    unsigned longest = 0;
+    for (int i = 0; i < 20; ++i) {
+        const unsigned t0 = now_us();
+        check(p.wait(ev, 15) == abi::kErrTimedOut, "still blocked");
+        if (const unsigned us = now_us() - t0; us > longest) longest = us;
+    }
+    printf("[debugtest] waits of 15 ms took up to %u us\n", longest);
+    check(longest >= 15000 && longest < 200000, "time of the waits", longest);
     check(p.stop() == 0 && expect(p, abi::kDebugStopped, ev, "stop again"), "stop");
     const char c = 55;
     check(write(data[1], &c, 1) == 1, "write");
@@ -726,6 +747,78 @@ void traps_alone() {
 #endif
 }
 
+// The command-line tool on a process that is not its child
+// The debugger as a program. Its output goes to out, the result is its exit status.
+int run_tool(const char* args, size_t len, int in, char* out, size_t cap) {
+    int ends[2];
+    if (!check(pipe(ends) == 0, "pipe", errno)) return -1;
+    static constexpr char kMod[] = "dbg";
+    abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, abi::kCapSuper, reinterpret_cast<uintptr_t>(kMod), sizeof(kMod) - 1, abi::kSpawnArgv, 0);
+    sp.aux[0] = reinterpret_cast<uintptr_t>(args), sp.aux[1] = len;
+    sp.aux[2] = abi::spawn_stdio(in, ends[1], ends[1]);
+    const int32_t started = usr::ring_call(g_ring, sp);
+    close(ends[1]);
+    size_t n = 0;
+    for (ssize_t got = 1; got > 0 && n + 1 < cap; n += got > 0 ? static_cast<size_t>(got) : 0u) got = read(ends[0], out + n, cap - 1 - n);
+    out[n] = '\0';
+    close(ends[0]);
+    return started > 0 ? exit_code(started) : started;
+}
+
+void tool() {
+    const pid_t pid = start([] {
+        work_thread(nullptr);
+        _exit(51);
+    });
+    check(moves(g_shared->count[0]), "process works");
+    const auto at = static_cast<unsigned long long>(work_address());
+    char args[256];
+    size_t len = 0;
+    auto add = [&](const char* format, auto value) {
+        len += static_cast<size_t>(snprintf(args + len, sizeof(args) - len, format, value)) + 1u;
+        if (len > sizeof(args)) len = sizeof(args);
+    };
+    add("%s", "dbg");
+    static constexpr const char* kCommands[] = {"b 0x%llx", "c", "x 0x%llx 4", "s 3", "bt", "d 0x%llx", "d 0x%llx", "q"};
+    for (const char* c : kCommands) add("%s", "-c"), add(c, at);
+    add("%s", "-p"), add("%d", static_cast<int>(pid));
+    static char out[4096];
+    int st = run_tool(args, len, -1, out, sizeof(out));
+    check(st == 1, "the second delete fails", st); // as the only command
+    char want[64];
+    auto has = [&](const char* format, unsigned long long value) {
+        snprintf(want, sizeof(want), format, value);
+        check(strstr(out, want) != nullptr, want);
+    };
+    has("breakpoint at 0x%llx", at);
+    has(": breakpoint at 0x%llx\n", at);
+    has(": step at 0x%llx", at >> 12); // the same page
+    has("pc    0x%llx", at >> 12);
+    has("0x%llx: does not exist", at);
+    has("process %llu continues", static_cast<unsigned long long>(pid));
+
+    // The same from a pipe, whose last line has no end
+    int script[2];
+    if (check(pipe(script) == 0, "pipe", errno)) {
+        char text[96];
+        const int size = snprintf(text, sizeof(text), "b 0x%llx\nc\n\nd 0x%llx\nx 0x%llx 4", at, at, at);
+        check(write(script[1], text, static_cast<size_t>(size)) == size, "write of the commands");
+        close(script[1]);
+        len = 0;
+        add("%s", "dbg"), add("%s", "-p"), add("%d", static_cast<int>(pid));
+        st = run_tool(args, len, script[0], out, sizeof(out));
+        close(script[0]);
+        check(st == 0, "commands from a pipe", st);
+        has(": breakpoint at 0x%llx\n", at);
+        has(sizeof(uintptr_t) == 8 ? "0x%016llx  " : "0x%08llx  ", at);
+        check(strstr(out, "(dbg)") == nullptr, "no prompt without a terminal");
+    }
+    if (g_bad != 0) printf("%s\n", out);
+    check(moves(g_shared->count[0]), "process goes on");
+    g_shared->go = 1;
+    check(exit_code(pid) == 51, "exit");
+}
+
 } // namespace
 
 // debugtest [super]: the argument tells that it has kCapSuper, and "attach" that it runs under another debugtest
@@ -743,7 +836,9 @@ extern "C" int main(int argc, char** argv) {
     }
     refused(super);
     debugger_ends();
-    if (!super) {
+    if (super) {
+        tool();
+    } else {
         running_process();
         blocked_process();
         registers();

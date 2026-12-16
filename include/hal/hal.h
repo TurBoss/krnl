@@ -246,7 +246,7 @@ struct HalOps {
     // Physical-memory byte copy (for ELF loading into non-active aspaces) & user-VA copy.
     void (*phys_write)(PhysAddr pa, const void* src, size_t len);
     void (*phys_zero)(PhysAddr pa, size_t len);
-    // Makes all CPUs fetch code changed with phys_write; null where that needs nothing more.
+    // Makes all CPUs fetch the code now in memory; null where the hardware does that.
     void (*icache_sync)(PhysAddr pa, size_t len) = nullptr;
     bool (*copy_from_user)(void* dst, VirtAddr src_user, size_t len);
     bool (*copy_to_user)(VirtAddr dst_user, const void* src, size_t len);

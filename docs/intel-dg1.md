@@ -33,6 +33,11 @@ Research notes for a new krnl `intel-dg1` driver. Citations point at Linux i915
 - **Tiling:** Linear, X or Y only. Tile4 and Tile64 are XeHP and later (`isl/isl.c:465-477`).
 - **Compression:** skipped. DG1 has no flat CCS; its CCS goes through the AUX-TT.
 
+**When LMEM is full:** surfaces exist as linear texels and, for depth, mipmaps, arrays and large colour targets, as a
+tiled copy (`gpu/drivers/intel-common/render_shadow.cc`). The least recently used copies go first. After that, gpu-srv
+asks the driver for system memory (`FbDev::hw_sys_take`): scattered, snooped pages at PPGTT addresses from 1 TiB, at
+most half of the RAM. They work like LMEM for every engine, only slower, and stay there until the buffer is freed.
+
 ## Bring-up
 
 - **GOP framebuffer adoption:** `PLANE_SURF` → GGTT PTE → LMEM offset (`i915_initial_plane.c:20-75`).

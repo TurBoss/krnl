@@ -108,18 +108,24 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     abi::IpcMsg msg{};
     const bool hw_poll = (drv && drv->hw_present && drv->poll_hw);
     for (;;) {
-        const int32_t r = usr::ring_call(ring, usr::make_sqe(
-            abi::OpCode::kIpcRecv, abi::kIpcRecvAny,
-            reinterpret_cast<uintptr_t>(&msg), sizeof(msg), hw_poll ? 1u : 0u, 104));
-        if (r <= 0) {
-            if (hw_poll) {
-                drv->poll_hw(drv, ring, sink);
-                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 2u, 106));
+        abi::Sqe recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 104);
+        if (hw_poll) {
+            recv.op_flags = abi::kIpcRecvWakeIrq;
+            recv.aux[0] = abi::kIrqAny;
+            if (drv->event) {
+                recv.op_flags |= abi::kIpcRecvWakeFutex;
+                recv.aux[2] = reinterpret_cast<uintptr_t>(drv->event);
+                recv.offset = drv->arm(drv);
             }
-            continue;
+            if (drv->poll_ms) {
+                recv.op_flags |= abi::kIpcRecvTimeout;
+                recv.aux[1] = drv->poll_ms;
+            }
+            drv->poll_hw(drv, ring, sink);
         }
-
-        if (drv && drv->poll_hw) drv->poll_hw(drv, ring, sink);
+        const int32_t r = usr::ipc_recv(ring, recv);
+        if (r <= 0) continue;
+        if (hw_poll) drv->poll_hw(drv, ring, sink);
 
         const int32_t ep = static_cast<int32_t>(msg.reserved);
         int32_t reply_code = 0;
