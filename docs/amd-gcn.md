@@ -50,6 +50,12 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
 
 ## Textures
 
+- **Anisotropy:** Sampler::max_aniso maps as radeonsi does:
+  - MAX_ANISO_RATIO = log2 of 1x..16x, ANISO_THRESHOLD ratio / 2, ANISO_BIAS ratio;
+  - PERF_MIP ratio + 6;
+  - ANISO_POINT / ANISO_BILINEAR filters;
+  - ANISO_OVERRIDE on GFX8.
+  PipeCaps::max_aniso (16) follows once the field is in the ABI.
 - **Rectangles:** 2D T#s sampled with MIMG UNRM. Unnormalized samplers set FORCE_UNNORMALIZED in
   the S#.
 - **Formats:** R, RG and RGBA with 8-, 16- and 32-bit UNORM / SNORM / UINT / SINT / FLOAT

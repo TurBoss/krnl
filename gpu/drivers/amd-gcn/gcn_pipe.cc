@@ -1006,23 +1006,31 @@ uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t m
         const uint32_t cl_x = map_wrap(tb.samp.wrap[0]);
         const uint32_t cl_y = map_wrap(tb.samp.wrap[1]);
         const uint32_t cl_z = map_wrap(tb.samp.wrap[2]);
-        const uint32_t mag_f = (tb.samp.mag == abi::PipeFilter::kLinear) ? 1u : 0u;
-        const uint32_t min_f = (tb.samp.min == abi::PipeFilter::kLinear) ? 1u : 0u;
+        // anisotropy as radeonsi: ratio log2 (1x..16x), ANISO_POINT / ANISO_BILINEAR filters, PERF_MIP ratio + 6
+        const uint32_t an = tb.samp.max_aniso;
+        const uint32_t ratio = an < 2u ? 0u : an < 4u ? 1u : an < 8u ? 2u : an < 16u ? 3u : 4u;
+        const uint32_t aniso_f = an > 1u ? 2u : 0u;
+        const uint32_t mag_f = ((tb.samp.mag == abi::PipeFilter::kLinear) ? 1u : 0u) | aniso_f;
+        const uint32_t min_f = ((tb.samp.min == abi::PipeFilter::kLinear) ? 1u : 0u) | aniso_f;
         const uint32_t cmp_f = (tb.samp.compare != abi::kPipeNone)
                                    ? map_cmp(static_cast<abi::PipeCompare>(tb.samp.compare)) : 0u;
         sm[0] = abi::cpu_to_le32(cl_x | (cl_y << 3) | (cl_z << 6) | (cmp_f << 12) | // DEPTH_COMPARE_FUNC
                                  (tb.samp.unnormalized ? (1u << 15) : 0u) |        // FORCE_UNNORMALIZED
-                                 (tb.samp.cube_faces ? (1u << 28) : 0u));          // DISABLE_CUBE_WRAP
+                                 (tb.samp.cube_faces ? (1u << 28) : 0u) |          // DISABLE_CUBE_WRAP
+                                 ratio << 9 | (ratio >> 1) << 16 | ratio << 21);   // MAX_ANISO_RATIO, THRESHOLD, BIAS
         // LOD clamp (u4.8) and MIP_FILTER (NONE / POINT / LINEAR) for mip chains; others sample level 0
         auto lod8 = [](float v) { return v > 0.0f ? (v < 15.0f ? static_cast<uint32_t>(v * 256.0f) : 15u << 8) : 0u; };
         const uint32_t mip_f = !last_lvl || tb.samp.mip == abi::PipeMipFilter::kNone ? 0u
                                : tb.samp.mip == abi::PipeMipFilter::kNearest       ? 1u : 2u;
-        sm[1] = abi::cpu_to_le32(last_lvl ? lod8(tb.samp.min_lod) | (lod8(tb.samp.max_lod) << 12) : 0u);
+        sm[1] = abi::cpu_to_le32((last_lvl ? lod8(tb.samp.min_lod) | (lod8(tb.samp.max_lod) << 12) : 0u) |
+                                 (ratio ? (ratio + 6u) << 24 : 0u)); // PERF_MIP
         // LOD_BIAS s5.8 within [-16, 16] (as radeonsi on GFX6-8)
         const float lb = tb.samp.lod_bias;
         const float bias = !(lb > -16.0f) ? (lb == lb ? -16.0f : 0.0f) : lb > 16.0f ? 16.0f : lb;
         const uint32_t bias8 = static_cast<uint32_t>(static_cast<int32_t>(bias * 256.0f)) & 0x3FFFu;
-        sm[2] = abi::cpu_to_le32(bias8 | (mag_f << 20) | (min_f << 22) | (mip_f << 26));
+        // GFX8 ANISO_OVERRIDE: single-level textures filter without anisotropy (radeonsi's default)
+        sm[2] = abi::cpu_to_le32(bias8 | (mag_f << 20) | (min_f << 22) | (mip_f << 26) |
+                                 (d->gen == GcnGen::kVi ? 1u << 31 : 0u));
         sm[3] = 0u;
     }
     return ttab_mc;
