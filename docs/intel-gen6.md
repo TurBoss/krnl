@@ -133,7 +133,7 @@ What differs from Gen7.5:
 - `:uv` immediates do not work, although Mesa lists them for Gfx6: lanes 4 to 7 numbered with one shared the scratch memory
   of lanes 0 to 3. `:v` does, and the encoder refuses `:uv`. Scattered dword messages work for scratch memory, where Mesa
   uses them from Gfx7 on only.
-- The sampler filters in steps of 1/64, 65 levels between two texels in all formats; Haswell is finer.
+- The sampler filters in steps of 1/64, 65 levels between two texels in the three formats measured.
 - `gl_PrimitiveID` without a geometry shader counts the triangles of quads and polygons (`HwCaps::polygon_ids`). Behind the
   program for stream output it is 0 for triangles, so that program writes the ids itself.
 
