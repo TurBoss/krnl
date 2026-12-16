@@ -2012,25 +2012,19 @@ void gcn_emit_3d_state(GcnDev* d, uint32_t dst_vram_off, uint32_t pitch_px,
         if (has_z && d->last_z_clear_off == z_vram_off && d->last_z_clear_h > 0u && d->last_z_clear_h < z_h) {
             z_h = d->last_z_clear_h;
         }
-        const uint32_t pitch_tile = ((pitch_px + 7u) >> 3);
-        const uint32_t height_tile = ((z_h + 7u) >> 3);
+        // The depth BO's layout (pipe_zs_size); the depth pitch is taken to match the colour pitch, as before
+        GcnZsLayout l;
+        const gpu::pipe::PipeFmt zf = d->z24s8 ? gpu::pipe::PipeFmt::kZ24UnormS8Uint : gpu::pipe::PipeFmt::kZ16Unorm;
+        const bool z_fits = has_z && gcn_zs_layout(zf, pitch_px, z_h, pitch_px * (d->z24s8 ? 4u : 2u), l) &&
+                            static_cast<uint64_t>(z_vram_off) + l.total <= d->base.vram_bytes;
+        const uint32_t pitch_tile = l.pitch_px >> 3, height_tile = l.height_px >> 3;
         const uint32_t slice_tile = pitch_tile * height_tile;
-        // Inside a 4B/px Z24S8 BO, place Z_16 (2B/px) at offset 0 and S_8 (1B/px) right after it (256B aligned).
-        const uint64_t z16_bytes = ((static_cast<uint64_t>(pitch_tile) * 8u * height_tile * 8u * 2u) + 255u) & ~uint64_t(255u);
-        const uint64_t s8_bytes  = d->z24s8 ? (static_cast<uint64_t>(pitch_tile) * 8u * height_tile * 8u) : 0u;
-        const uint64_t bo_limit  = static_cast<uint64_t>(pitch_px) * z_h * (d->z24s8 ? 4u : 2u);
-        const bool z_fits = has_z &&
-                            (static_cast<uint64_t>(z_vram_off) + z16_bytes <= d->base.vram_bytes) &&
-                            (z16_bytes <= bo_limit);
-        const bool s_fits = z_fits && d->z24s8 &&
-                            (static_cast<uint64_t>(z_vram_off) + z16_bytes + s8_bytes <= d->base.vram_bytes) &&
-                            (z16_bytes + s8_bytes <= bo_limit);
         if (z_fits) {
             const uint64_t db_mc = d->vram_mc_base + z_vram_off;
-            const uint64_t st_mc = db_mc + z16_bytes;
+            const uint64_t st_mc = db_mc + l.s_off;
             pm4_set_context_reg(emit, 0x2803Cu, 0u); // DB_DEPTH_INFO
-            pm4_set_context_reg(emit, kCtxDbZInfo, kGcnDepthFmt16);
-            pm4_set_context_reg(emit, kCtxDbStencilInfo, s_fits ? 1u : 0u);
+            pm4_set_context_reg(emit, kCtxDbZInfo, l.db_fmt | (kGcnDbTileModeIndex << 20));
+            pm4_set_context_reg(emit, kCtxDbStencilInfo, l.stencil ? 1u | (kGcnDbTileModeIndex << 20) : 0u);
             pm4_set_context_reg(emit, kCtxDbZReadBase, static_cast<uint32_t>(db_mc >> 8));
             pm4_set_context_reg(emit, kCtxDbZWriteBase, static_cast<uint32_t>(db_mc >> 8));
             pm4_set_context_reg(emit, kCtxDbStencilReadBase, static_cast<uint32_t>(st_mc >> 8));
@@ -2396,20 +2390,13 @@ bool gcn_hw_clear_z16(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
     }
     d->last_z_clear_off = z_vram_off;
     d->last_z_clear_h   = h;
+    // The whole Z plane of the BO's layout (pipe_zs_size): a constant fill does not depend on the tiling
+    GcnZsLayout l;
+    if (!gcn_zs_layout(gpu::pipe::PipeFmt::kZ16Unorm, w, h, pitch_px * 2u, l) || l.z_bytes > 0xFFFFFFFFu ||
+        static_cast<uint64_t>(z_vram_off) + l.z_bytes > d->base.vram_bytes)
+        return false;
     const uint32_t zpair = static_cast<uint32_t>(z16) | (static_cast<uint32_t>(z16) << 16);
-    if (w == pitch_px) {
-        const uint64_t total64 = ((static_cast<uint64_t>(w) * h * 2u) + 3u) & ~uint64_t(3u);
-        if (total64 <= 0xFFFFFFFFu && static_cast<uint64_t>(z_vram_off) + total64 <= d->base.vram_bytes) {
-            if (!gcn_emit_dma_fill(d, d->vram_mc_base + z_vram_off, zpair, static_cast<uint32_t>(total64))) return false;
-            gcn_emit_cache_sync(d, kCoherDbActionEna | kCoherDbDestBaseEna);
-            return true;
-        }
-    }
-    for (uint32_t row = 0; row < h; ++row) {
-        const uint64_t dst_mc = d->vram_mc_base + z_vram_off + static_cast<uint64_t>(row) * pitch_px * 2u;
-        if (!gcn_emit_dma_fill(d, dst_mc, zpair, ((w + 1u) & ~1u) * 2u)) return false;
-        if ((row & 63u) == 63u) gcn_ring_commit(d);
-    }
+    if (!gcn_emit_dma_fill(d, d->vram_mc_base + z_vram_off, zpair, static_cast<uint32_t>(l.z_bytes))) return false;
     gcn_emit_cache_sync(d, kCoherDbActionEna | kCoherDbDestBaseEna);
     return true;
 }
@@ -2419,31 +2406,22 @@ bool gcn_hw_clear_z24s8(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
     auto* d = reinterpret_cast<GcnDev*>(self);
     if (!d->ring_ready || w == 0u || h == 0u || pitch_px == 0u || z_vram_off >= d->base.vram_bytes) return false;
     gcn_pipe_flush_rt(d);
-    const uint32_t pitch_tile = ((pitch_px + 7u) >> 3);
-    const uint32_t height_tile = ((h + 7u) >> 3);
-    const uint64_t z16_bytes = ((static_cast<uint64_t>(pitch_tile) * 8u * height_tile * 8u * 2u) + 255u) & ~uint64_t(255u);
-    const uint64_t s8_bytes  = ((static_cast<uint64_t>(pitch_tile) * 8u * height_tile * 8u) + 3u) & ~uint64_t(3u);
-    const uint64_t bo_bytes  = static_cast<uint64_t>(pitch_px) * h * 4u;
-    if (z16_bytes + s8_bytes > bo_bytes ||
-        static_cast<uint64_t>(z_vram_off) + z16_bytes + s8_bytes > d->base.vram_bytes ||
-        z16_bytes > 0xFFFFFFFFu || s8_bytes > 0xFFFFFFFFu) {
+    GcnZsLayout l;
+    if (!gcn_zs_layout(gpu::pipe::PipeFmt::kZ24UnormS8Uint, w, h, pitch_px * 4u, l) || l.total > 0xFFFFFFFFu ||
+        static_cast<uint64_t>(z_vram_off) + l.total > d->base.vram_bytes)
         return false;
-    }
     if (d->last_z_clear_off != z_vram_off || d->last_z_clear_h != h) {
         d->last_z_off = 0xFFFFFFFFu;
     }
     d->last_z_clear_off = z_vram_off;
     d->last_z_clear_h   = h;
-    if (clear_mask & 1u) {
-        const uint16_t z16 = static_cast<uint16_t>((z24_s8 >> 8) & 0xFFFFu);
-        const uint32_t zpair = static_cast<uint32_t>(z16) | (static_cast<uint32_t>(z16) << 16);
-        if (!gcn_emit_dma_fill(d, d->vram_mc_base + z_vram_off, zpair, static_cast<uint32_t>(z16_bytes))) return false;
-    }
-    if (clear_mask & 2u) {
-        const uint32_t s8 = (z24_s8 >> 24) & 0xFFu;
-        const uint32_t s32 = s8 | (s8 << 8) | (s8 << 16) | (s8 << 24);
-        if (!gcn_emit_dma_fill(d, d->vram_mc_base + z_vram_off + z16_bytes, s32, static_cast<uint32_t>(s8_bytes))) return false;
-    }
+    // Z_24 words hold the depth in bits 0-23; the stencil plane follows the Z plane
+    if ((clear_mask & 1u) &&
+        !gcn_emit_dma_fill(d, d->vram_mc_base + z_vram_off, z24_s8 & 0xFFFFFFu, static_cast<uint32_t>(l.z_bytes)))
+        return false;
+    if ((clear_mask & 2u) && !gcn_emit_dma_fill(d, d->vram_mc_base + z_vram_off + l.s_off, (z24_s8 >> 24) * 0x01010101u,
+                                                 static_cast<uint32_t>(l.s_bytes)))
+        return false;
     gcn_emit_cache_sync(d, kCoherDbActionEna | kCoherDbDestBaseEna);
     return true;
 }

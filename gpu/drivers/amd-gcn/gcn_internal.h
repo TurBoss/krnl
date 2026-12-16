@@ -346,6 +346,32 @@ constexpr uint32_t  kGcnBufNumFloat             = 7u;
 constexpr uint32_t  kGcnDepthFmt16              = 1u; // Z_16
 constexpr uint32_t  kGcnDepthFmt24              = 2u; // Z_24
 constexpr uint32_t  kGcnDepthFmt32F             = 3u; // Z_32_FLOAT
+constexpr uint32_t  kGcnDbTileModeIndex         = 0u; // DB_Z_INFO / DB_STENCIL_INFO TILE_MODE_INDEX: GB_TILE_MODE0
+
+// Depth/stencil layout of a BO (FbDev::pipe_zs_size): the Z plane (Z_16, Z_24 in 32-bit words, Z_32_FLOAT), then
+// for Z24S8 the separate STENCIL_8 plane as Mesa places it (zs.stencil_offset); rows and height in 8x8 tiles.
+struct GcnZsLayout {
+    uint32_t pitch_px = 0, height_px = 0, z_bpp = 0, db_fmt = 0;
+    uint64_t z_bytes = 0, s_off = 0, s_bytes = 0, total = 0;
+    bool stencil = false;
+};
+inline bool gcn_zs_layout(gpu::pipe::PipeFmt fmt, uint32_t width, uint32_t height, uint32_t pitch, GcnZsLayout& o) {
+    o = {};
+    switch (fmt) {
+    case gpu::pipe::PipeFmt::kZ16Unorm:       o.z_bpp = 2, o.db_fmt = kGcnDepthFmt16; break;
+    case gpu::pipe::PipeFmt::kZ32Float:       o.z_bpp = 4, o.db_fmt = kGcnDepthFmt32F; break;
+    case gpu::pipe::PipeFmt::kZ24UnormS8Uint: o.z_bpp = 4, o.db_fmt = kGcnDepthFmt24, o.stencil = true; break;
+    default: return false;
+    }
+    if (!width || !height) return false;
+    const uint32_t row_px = pitch / o.z_bpp > width ? pitch / o.z_bpp : width; // packed texels as wide as Z words
+    o.pitch_px = (row_px + 7u) & ~7u, o.height_px = (height + 7u) & ~7u;
+    const uint64_t px = uint64_t{o.pitch_px} * o.height_px;
+    o.z_bytes = (px * o.z_bpp + 255u) & ~uint64_t{255};
+    o.s_off = o.z_bytes, o.s_bytes = o.stencil ? (px + 255u) & ~uint64_t{255} : 0u;
+    o.total = o.s_off + o.s_bytes;
+    return true;
+}
 
 // Compare / Blend / Stencil enums (matching GCN hardware encodings)
 constexpr uint32_t  kGcnCmpNever                = 0u;
