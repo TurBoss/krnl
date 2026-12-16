@@ -10,7 +10,7 @@ namespace {
 constexpr uint32_t kMaxMemBytes = 1u << 28;
 
 uint8_t image_coords(TexTarget t) {
-    return t == TexTarget::k1D ? 1 : t == TexTarget::k2D || t == TexTarget::k1DArray ? 2 : 3;
+    return is_1d(t) ? 1 : t == TexTarget::k2D || t == TexTarget::k1DArray ? 2 : 3;
 }
 
 } // namespace
@@ -76,7 +76,7 @@ bool Front::img_unit(const Res& r, bool writes, uint8_t& unit, const Type*& it) 
         if (arr && !opt_.cube_arrays) return fail("cube map arrays not supported by the device");
         b.target = TexTarget::k2DArray;
         break;
-    case DimBuffer: if (arr) return fail("arrayed texel buffer"); b.target = TexTarget::k1D, b.buffer = true; break;
+    case DimBuffer: if (arr) return fail("arrayed texel buffer"); b.target = TexTarget::kBuffer, b.buffer = true; break;
     default: return fail("unsupported storage image dimension", it->dim);
     }
     b.ret = it->scalar == kTFloat ? TexRet::kFloat : it->sign ? TexRet::kInt : TexRet::kUint;

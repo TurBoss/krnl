@@ -109,11 +109,14 @@ const OpInfo& op_info(Op op);
 // kShadowCubeArray has no room for the reference in s0 (direction, layer): it is s1.y, so only TXB, TXL and TG4
 // (besides TXS and LODQ) sample it; TG4 then has no component immediate.
 // The multisampled k2DMS and k2DMSArray only take TXF, whose s1.x is the sample index, and TXS with lod 0.
+// kBuffer (texel buffers) only takes TXF with s0.x the texel index and lod 0, and TXS with lod 0.
 #define GPU_SHADER_TEX_TARGETS                                                                                         \
     k1D, k2D, k3D, kCube, k1DArray, k2DArray, kCubeArray, kRect, kShadow1D, kShadow2D, kShadowCube, kShadow2DArray,    \
-        kShadowRect, kShadow1DArray, kShadowCubeArray, k2DMS, k2DMSArray
+        kShadowRect, kShadow1DArray, kShadowCubeArray, k2DMS, k2DMSArray, kBuffer
 enum class TexTarget : uint8_t { GPU_SHADER_TEX_TARGETS };
 inline constexpr bool is_ms(TexTarget t) { return t == TexTarget::k2DMS || t == TexTarget::k2DMSArray; }
+// Targets addressed by one coordinate
+inline constexpr bool is_1d(TexTarget t) { return t == TexTarget::k1D || t == TexTarget::kBuffer; }
 #define GPU_SHADER_TEX_RETS kFloat, kInt, kUint
 enum class TexRet : uint8_t { GPU_SHADER_TEX_RETS };
 
