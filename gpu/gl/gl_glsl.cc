@@ -72,7 +72,7 @@ struct ProgObj {
     bool own_vs = false, own_fs = false;             // GLSL: shaders of the stage attached at link
     const ProgObj* mix_src = nullptr;                // GLSL program whose missing stage an ARB program fills
     uint32_t mix_gen[2] = {};                        // mix_src constants copied as of its cb_gen per stage
-    uint64_t sg_seen[kSgCount] = {}; // state generations the built-in uniforms were updated for
+    uint64_t sg_seen[kSgCount] = {}; // state generations the built-in uniforms and ARB parameters were updated for
     uint32_t sg_stale = kSgAll;      // groups to update regardless of sg_seen (constants replaced)
 };
 
@@ -866,8 +866,32 @@ uint32_t builtin_groups(uint16_t kind) {
     return kind == kBiNormalMatrix || kind == kBiNormalScale ? kSgMatMv : kSgBuiltin;
 }
 
-// Parameter slots of the ARB programs of p: constants, program.env / program.local and state
-void update_arb_params(ProgObj& p) {
+// State groups an ARB state binding reads
+uint32_t arb_state_groups(const gpu::shader::arb::State& st) {
+    namespace A = gpu::shader::arb;
+    if (st.kind != A::StateKind::kMatrix) return kSgBuiltin;
+    return st.a == A::kMatProgram ? kSgArb : builtin_groups(static_cast<uint16_t>(st.a * 4u + st.b));
+}
+
+// Stores the four words of a parameter slot; GL_STATE_VERIFY: check stores a skipped slot would have kept
+bool store_slot(uint32_t* w, const float* src, bool check) {
+    bool changed = false;
+    for (uint32_t c = 0; c < 4; ++c) {
+        const uint32_t nv = fbits(src[c]);
+#ifdef GL_STATE_VERIFY
+        if (check && w[c] != nv) sg_verify_failed("ARB parameter", c);
+#else
+        (void)check;
+#endif
+        changed |= w[c] != nv;
+        w[c] = nv;
+    }
+    return changed;
+}
+
+// Parameter slots of the ARB programs of p that read the state groups changed: constants, program.env /
+// program.local and state
+void update_arb_params(ProgObj& p, uint32_t changed_groups) {
     namespace A = gpu::shader::arb;
     const ArbState* as = ctx().arb;
     bool changed = false;
@@ -878,6 +902,11 @@ void update_arb_params(ProgObj& p) {
         const Vec<A::Param>& ps = ap->prg.params;
         for (uint32_t k = 0; k < ps.size(); ++k) {
             const A::Param& q = ps[k];
+            const bool state = q.kind != A::ParamKind::kConst && q.kind != A::ParamKind::kEnv && q.kind != A::ParamKind::kLocal;
+            const bool skip = !((state ? arb_state_groups(q.state) : kSgArb) & changed_groups);
+#ifndef GL_STATE_VERIFY
+            if (skip) continue;
+#endif
             const float* src = v;
             const size_t at = size_t{q.index} * 4u;
             set4(v, 0.0f, 0.0f, 0.0f, 0.0f);
@@ -885,24 +914,18 @@ void update_arb_params(ProgObj& p) {
             else if (q.kind == A::ParamKind::kEnv) src = at < as->env[s].size() ? as->env[s].data() + at : v;
             else if (q.kind == A::ParamKind::kLocal) src = at < ap->local.size() ? ap->local.data() + at : v;
             else arb_state_value(q.state, v);
-            uint32_t* w = p.cb[s].data() + size_t{p.arb_base[s] + k} * 4u;
-            for (uint32_t c = 0; c < 4; ++c) {
-                const uint32_t nv = fbits(src[c]);
-                changed |= w[c] != nv;
-                w[c] = nv;
-            }
+            changed |= store_slot(p.cb[s].data() + size_t{p.arb_base[s] + k} * 4u, src, skip);
         }
         if (changed) ++p.cb_gen[s], changed = false;
     }
     // Colour-material state of the vertex program, after its parameters in the vertex stage buffer
     for (uint32_t k = 0; k < p.arb_extra.size(); ++k) {
+        const bool skip = !(arb_state_groups(p.arb_extra[k]) & changed_groups);
+#ifndef GL_STATE_VERIFY
+        if (skip) continue;
+#endif
         arb_state_value(p.arb_extra[k], v);
-        uint32_t* w = p.cb[0].data() + size_t{p.arb_extra_base + k} * 4u;
-        for (uint32_t c = 0; c < 4; ++c) {
-            const uint32_t nv = fbits(v[c]);
-            changed |= w[c] != nv;
-            w[c] = nv;
-        }
+        changed |= store_slot(p.cb[0].data() + size_t{p.arb_extra_base + k} * 4u, v, skip);
     }
     if (changed) ++p.cb_gen[0];
 }
@@ -922,7 +945,6 @@ uint32_t load_uniform(const ProgObj& p, const sl::Uniform& u, uint32_t i) {
 }
 
 void update_builtins(ProgObj& p) {
-    if (p.arb[0] || p.arb[1]) update_arb_params(p);
     // Only uniforms reading a state group changed since the last update; generations are read first
     const GlContext& g = ctx();
     uint32_t changed = p.sg_stale;
@@ -932,8 +954,9 @@ void update_builtins(ProgObj& p) {
         if (gen[i] != p.sg_seen[i]) changed |= 1u << i;
     }
 #ifndef GL_STATE_VERIFY
-    if (!(changed & (kSgBuiltin | kSgMatMv | kSgMatProj | kSgMatTex))) return;
+    if (!(changed & (kSgBuiltin | kSgMatMv | kSgMatProj | kSgMatTex | kSgArb))) return;
 #endif
+    if (p.arb[0] || p.arb[1]) update_arb_params(p, changed);
     float v[16];
     for (const BuiltinRef& b : p.builtins) {
         const bool current = !(builtin_groups(b.kind) & changed);

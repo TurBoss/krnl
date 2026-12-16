@@ -54,6 +54,7 @@ float* param_ptr(GLenum target, GLuint index, bool local, bool write) {
 void set_param(GLenum target, GLuint index, bool local, float x, float y, float z, float w) {
     if (float* v = param_ptr(target, index, local, true)) {
         flush_tris();
+        state_changed(kSgArb);
         v[0] = x, v[1] = y, v[2] = z, v[3] = w;
     }
 }
