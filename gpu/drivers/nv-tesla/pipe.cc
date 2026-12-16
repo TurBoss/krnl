@@ -926,6 +926,22 @@ struct Targets {
 bool acquire(Device& d, const P::State& st, Targets& t, uint32_t fill, bool fill_z, bool count = false) {
     Accel& a = *d.accel;
     t.w = t.h = 8192;
+    // without targets: the viewports cut by their scissors, not the whole 8192 window
+    if (!valid_targets(st) && !st.zs.valid()) {
+        uint32_t w = 1, h = 1;
+        for (uint32_t i = 0; i < st.views; ++i) {
+            const P::View v = P::view(st, i);
+            const float x1 = v.vp.x + (v.vp.w > 0 ? v.vp.w : 0.0f), y1 = v.vp.y + (v.vp.h > 0 ? v.vp.h : 0.0f);
+            uint32_t vw = x1 <= 1.0f ? 1u : x1 >= 8192.0f ? 8192u : static_cast<uint32_t>(x1 + 0.999f);
+            uint32_t vh = y1 <= 1.0f ? 1u : y1 >= 8192.0f ? 8192u : static_cast<uint32_t>(y1 + 0.999f);
+            if (v.scissor_en) {
+                const uint64_t sw = uint64_t{v.scissor.x} + v.scissor.w, sh = uint64_t{v.scissor.y} + v.scissor.h;
+                vw = sw < vw ? static_cast<uint32_t>(sw ? sw : 1) : vw, vh = sh < vh ? static_cast<uint32_t>(sh ? sh : 1) : vh;
+            }
+            w = vw > w ? vw : w, h = vh > h ? vh : h;
+        }
+        t.w = w, t.h = h;
+    }
     MsShape ms{0, 0, 0};
     (void)ms_shape(P::target_samples(st), ms);
     t.ms_mode = ms.mode;
@@ -984,12 +1000,19 @@ bool acquire(Device& d, const P::State& st, Targets& t, uint32_t fill, bool fill
         t.block |= (cs && (cs->active || cs->clean)) || !pitch_aligned(d, s);
     }
     // samples are counted with a zeta surface bound only, so a counted draw without depth gets one
-    if (count && !t.z && ms.mode) return no(d, "counted multisampled draw without depth");
+    if (count && !t.z && ms.mode) { // sample-sized, bound through the view of the multisampled Z24S8 storage type
+        const uint64_t base = kind_base(d, kKindZ24S8 + ms.sx + ms.sy);
+        if (!base) return no(d, "multisampled counting zeta view");
+        if (!(t.z = zeta_count(d, t.w << ms.sx, t.h << ms.sy, t.layers))) return false;
+        t.z->va = base + t.z->vram;
+        t.block = true;
+    }
     for (uint32_t i = 0; count && !t.z && i < t.n; ++i) {
         const Rt& r = t.rt[i];
         if (!r.col && !r.blk) continue;
         // RT_HORIZ of the copy: its 4-byte row units in texels
         if (!(t.z = zeta_count(d, r.col ? (r.pitch + 3) / 4 * 4 / r.bytes : r.pitch, r.h, t.layers))) return false;
+        t.z->va = 0;
         t.block = true;
     }
     if (!t.block) { // drawn in the pitch surface: copies of other ranges over it (layered ones) go back first
