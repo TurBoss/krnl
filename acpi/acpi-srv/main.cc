@@ -7,6 +7,7 @@
 #include "acpi/client/value.h"
 #include "acpi/core/aml_util.h"
 #include "acpi/core/events.h"
+#include "user/common/klog.h"
 #include "user/common/read_all.h"
 #include "user/common/shm_map.h"
 
@@ -59,7 +60,6 @@ struct Service {
     Ptr decode(Reader& r, uint32_t depth);
 
     abi::IoRing& ring;
-    int32_t cons = -1;
     Hardware hw;
     Fadt fadt;
     Aml aml;
@@ -93,12 +93,9 @@ bool sum_ok(const uint8_t* p, size_t n) {
 }
 
 void Service::log(const Text& t) {
-    for (uint32_t i = 0; i < 100 && cons < 0; ++i) cons = usr::p9_open(ring, "/dev/cons", abi::kOpenWrite);
     Text line;
-    add_text(line, "[acpi] ");
     line.append(t.data(), t.size());
-    line.push('\n');
-    if (cons >= 0) (void)usr::write(ring, cons, line.data(), line.size());
+    if (line.push('\0')) usr::KlogLine(ring).s("[acpi] ").s(line.data());
 }
 
 // --- Tables and start ---

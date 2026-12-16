@@ -159,6 +159,28 @@ bool idle_cpus_sleep() {
     return least < 50;
 }
 
+// Sleeps end at their time and not with a tick of 10 ms, beside a busy program too.
+bool short_sleeps() {
+    constexpr unsigned kSleeps = 50, kUs = 1000;
+    unsigned took[2];
+    for (unsigned& us : took) {
+        const pid_t busy = &us == took ? -1 : fork();
+        if (busy == 0) for (volatile unsigned i = 0;;) i = i + 1;
+        const unsigned t0 = now_us();
+        for (unsigned i = 0; i < kSleeps; ++i) usleep(kUs);
+        us = now_us() - t0;
+        if (busy > 0) { kill(busy, SIGKILL); waitpid(busy, nullptr, 0); }
+    }
+#if defined(__mips__)
+    constexpr unsigned kLongest = 20u * kUs; // GXemul's timer does not fire more often than every 10 ms
+#else
+    constexpr unsigned kLongest = 8u * kUs;
+#endif
+    const bool ok = took[0] >= kSleeps * kUs && took[1] >= kSleeps * kUs && took[0] < kSleeps * kLongest;
+    printf("[tasktest] %u sleeps of 1 ms took %u us, beside a busy task %u us %s\n", kSleeps, took[0], took[1], ok ? "ok" : "FAILED");
+    return ok;
+}
+
 } // namespace
 
 // tasktest [tasks]
@@ -212,6 +234,6 @@ extern "C" int main(int argc, char** argv) {
     printf("[tasktest] tasks=%u started=%u good=%u fork_errno=%d file_ns=%u with_all_waiting=%u\n",
            made, up, good, fork_errno, cost_few, cost_many);
     unlink(kFile);
-    const bool shared = busy_tasks_share(), answered = answers_beside_busy_tasks(), slept = idle_cpus_sleep();
-    return made == n && up == n && good == n && none_left && shared && answered && slept ? 0 : 1;
+    const bool shared = busy_tasks_share(), answered = answers_beside_busy_tasks(), slept = idle_cpus_sleep(), exact = short_sleeps();
+    return made == n && up == n && good == n && none_left && shared && answered && slept && exact ? 0 : 1;
 }
