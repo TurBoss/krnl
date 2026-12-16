@@ -5,7 +5,7 @@
 // Every batch programs the whole pipeline, in the order of Mesa iris_upload_dirty_render_state
 // (src/gallium/drivers/iris/iris_state.c). Field values follow iris / anv / isl unless noted.
 
-#include "render.h"
+#include "drivers/intel-common/render.h"
 #include "regs.h"
 #include "xe_genxml.h"
 

@@ -4,6 +4,7 @@
 
 #include "gen6.h"
 #include "regs.h"
+#include "core/mem.h"
 
 namespace fb::gen6 {
 
@@ -36,26 +37,26 @@ void emit_rect(Engine& e, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
 }
 
 bool fill(Device& d, const Surf& s, uint32_t w, uint32_t h, uint32_t bytes, uint32_t pixel) {
-    if (!rect_ok(d, s, w, h, bytes) || !ring_begin(d.bcs, 6)) return false;
-    ring_emit(d.bcs, reg::kXyColorBlt | rgba(bytes));
-    ring_emit(d.bcs, depth(bytes) | reg::kRopColorCopy | s.pitch);
-    emit_rect(d.bcs, s.x, s.y, w, h);
-    ring_emit(d.bcs, d.pool + static_cast<uint32_t>(s.off));
-    ring_emit(d.bcs, pixel);
-    ring_submit(d.bcs);
+    if (!rect_ok(d, s, w, h, bytes) || !ring_begin(*d.bcs, 6)) return false;
+    ring_emit(*d.bcs, reg::kXyColorBlt | rgba(bytes));
+    ring_emit(*d.bcs, depth(bytes) | reg::kRopColorCopy | s.pitch);
+    emit_rect(*d.bcs, s.x, s.y, w, h);
+    ring_emit(*d.bcs, d.pool + static_cast<uint32_t>(s.off));
+    ring_emit(*d.bcs, pixel);
+    ring_submit(*d.bcs);
     return true;
 }
 
 bool emit_copy(Device& d, uint32_t dst, const Surf& to, const Surf& from, uint32_t w, uint32_t h, uint32_t bytes) {
-    if (!ring_begin(d.bcs, 8)) return false;
-    ring_emit(d.bcs, reg::kXySrcCopyBlt | rgba(bytes));
-    ring_emit(d.bcs, depth(bytes) | reg::kRopSrcCopy | to.pitch);
-    emit_rect(d.bcs, to.x, to.y, w, h);
-    ring_emit(d.bcs, dst);
-    ring_emit(d.bcs, from.y << 16 | from.x);
-    ring_emit(d.bcs, from.pitch);
-    ring_emit(d.bcs, d.pool + static_cast<uint32_t>(from.off));
-    ring_submit(d.bcs);
+    if (!ring_begin(*d.bcs, 8)) return false;
+    ring_emit(*d.bcs, reg::kXySrcCopyBlt | rgba(bytes));
+    ring_emit(*d.bcs, depth(bytes) | reg::kRopSrcCopy | to.pitch);
+    emit_rect(*d.bcs, to.x, to.y, w, h);
+    ring_emit(*d.bcs, dst);
+    ring_emit(*d.bcs, from.y << 16 | from.x);
+    ring_emit(*d.bcs, from.pitch);
+    ring_emit(*d.bcs, d.pool + static_cast<uint32_t>(from.off));
+    ring_submit(*d.bcs);
     return true;
 }
 
@@ -75,7 +76,7 @@ bool blit_2d_hook(FbDev* self, uint32_t dst, uint32_t src, uint32_t pitch_px, ui
                   uint32_t w, uint32_t h) {
     Device& d = dev(self);
     if (copy(d, {dst, pitch_px * 4, dx, dy}, {src, pitch_px * 4, sx, sy}, w, h, 4)) return true;
-    (void)engine_idle(d.bcs); // the CPU does it instead
+    (void)engine_idle(*d.bcs); // the CPU does it instead
     return false;
 }
 
@@ -99,22 +100,22 @@ bool mono_hook(FbDev* self, uint32_t off, uint32_t pitch_px, uint32_t x, uint32_
     for (uint32_t at = 0, n; at < h; at += n, bits += size_t{n} * row) {
         n = h - at < rows ? h - at : rows;
         const uint32_t bytes = n * padded, dwords = (bytes + 7) / 8 * 2;
-        if (!ring_begin(d.bcs, 7 + dwords)) return false;
-        ring_emit(d.bcs, (reg::kXyMonoSrcCopyImm + dwords) | reg::kBltRgba);
-        ring_emit(d.bcs, depth(4) | reg::kRopSrcCopy | s.pitch);
-        emit_rect(d.bcs, x, y + at, w, n);
-        ring_emit(d.bcs, d.pool + off);
-        ring_emit(d.bcs, bg);
-        ring_emit(d.bcs, fg);
+        if (!ring_begin(*d.bcs, 7 + dwords)) return false;
+        ring_emit(*d.bcs, (reg::kXyMonoSrcCopyImm + dwords) | reg::kBltRgba);
+        ring_emit(*d.bcs, depth(4) | reg::kRopSrcCopy | s.pitch);
+        emit_rect(*d.bcs, x, y + at, w, n);
+        ring_emit(*d.bcs, d.pool + off);
+        ring_emit(*d.bcs, bg);
+        ring_emit(*d.bcs, fg);
         for (uint32_t i = 0; i < dwords; ++i) {
             uint32_t v = 0;
             for (uint32_t b = 0; b < 4; ++b) {
                 const uint32_t y0 = (i * 4 + b) / padded, x0 = (i * 4 + b) % padded;
                 if (y0 < n && x0 < row) v |= uint32_t{bits[y0 * row + x0]} << 8 * b;
             }
-            ring_emit(d.bcs, v);
+            ring_emit(*d.bcs, v);
         }
-        ring_submit(d.bcs);
+        ring_submit(*d.bcs);
     }
     return true;
 }
@@ -128,18 +129,18 @@ bool read_rect_hook(FbDev* self, uint32_t vram_off, uint32_t level_off, uint32_t
     const uint32_t row = (w * 4 + 63) & ~63u;
     if (!rect_ok(d, s, w, h, 4) || row > kMaxPitch || uint64_t{w} * h < kMinTexels) return false;
     if (!d.readback && !sysmem_alloc(d, d.readback, kReadbackBytes)) return false;
-    const uint32_t rows = d.readback.size / row;
+    const auto rows = static_cast<uint32_t>(d.readback.size) / row;
     for (uint32_t at = 0, n; at < h; at += n) {
         n = h - at < rows ? h - at : rows;
         Surf from = s;
         from.y += at;
-        if (!emit_copy(d, d.readback.gtt, {0, row, 0, 0}, from, w, n, 4) || !engine_idle(d.bcs)) return false;
+        if (!emit_copy(d, static_cast<uint32_t>(d.readback.gtt), {0, row, 0, 0}, from, w, n, 4) || !engine_idle(*d.bcs)) return false;
         for (uint32_t i = 0; i < n; ++i, dst += w) __builtin_memcpy(dst, d.readback.cpu + size_t{i} * row, size_t{w} * 4);
     }
     return true;
 }
 
-void wait_idle_hook(FbDev* self) { (void)engine_idle(dev(self).bcs); }
+void wait_idle_hook(FbDev* self) { (void)engine_idle(*dev(self).bcs); }
 
 // --- Self-test in the last pages of the pool; the CPU checks every byte ---
 
@@ -159,7 +160,7 @@ bool copy_test(Device& d, uint64_t off, uint32_t bytes, bool same, uint32_t ax, 
     pattern(p);
     if (!same) pattern(p + kTestBytes);
     for (uint32_t i = 0; i < kTestBytes; ++i) before[i] = p[i];
-    if (!copy(d, {to, kTestPitch, bx, by}, {off, kTestPitch, ax, ay}, kW, kH, bytes) || !engine_idle(d.bcs)) return false;
+    if (!copy(d, {to, kTestPitch, bx, by}, {off, kTestPitch, ax, ay}, kW, kH, bytes) || !engine_idle(*d.bcs)) return false;
     p = d.aperture + to;
     for (uint32_t y = 0; y < kTestRows; ++y)
         for (uint32_t i = 0; i < kTestPitch; ++i) {
@@ -175,7 +176,7 @@ bool fill_test(Device& d, uint64_t off, uint32_t bytes) {
     constexpr uint32_t kPixel = 0x5aa5c3e1;
     volatile uint8_t* p = d.aperture + off;
     for (uint32_t i = 0; i < kTestBytes; ++i) p[i] = 0x11;
-    if (!fill(d, {off, kTestPitch, 3, 2}, 37, 7, bytes, kPixel) || !engine_idle(d.bcs)) return false;
+    if (!fill(d, {off, kTestPitch, 3, 2}, 37, 7, bytes, kPixel) || !engine_idle(*d.bcs)) return false;
     for (uint32_t y = 0; y < kTestRows; ++y)
         for (uint32_t i = 0; i < kTestPitch; ++i) {
             const uint32_t x = i / bytes;
@@ -192,7 +193,7 @@ bool mono_test(Device& d, uint32_t off) {
         uint8_t bits[3 * kH];
         const uint32_t row = (w + 7) / 8;
         for (uint32_t i = 0; i < sizeof(bits); ++i) bits[i] = static_cast<uint8_t>(i * 37 + 0x81);
-        if (!mono_hook(&d, off, kTestPitch / 4, 5, 3, w, kH, kFg, kBg, bits, row * kH) || !engine_idle(d.bcs)) return false;
+        if (!mono_hook(&d, off, kTestPitch / 4, 5, 3, w, kH, kFg, kBg, bits, row * kH) || !engine_idle(*d.bcs)) return false;
         auto* p = reinterpret_cast<volatile uint32_t*>(d.aperture + off);
         for (uint32_t y = 0; y < kH; ++y)
             for (uint32_t x = 0; x < w; ++x) {
@@ -219,18 +220,21 @@ bool overlap_test(Device& d, uint64_t off) {
 } // namespace
 
 bool blt_init(Device& d) {
-    d.bcs.name = "bcs", d.bcs.base = reg::kBcsBase, d.bcs.reset = 1u << 3;
-    d.bcs.hws_pga = d.gen7() ? reg::kBcsHwsPgaGen7 : reg::kBcsBase + reg::kHwsPgaGen6;
-    if (!engine_start(d, d.bcs)) return false;
+    auto* e = gpu::make<Engine>();
+    if (!e) return d.fail("blt: out of memory");
+    d.bcs = e;
+    e->name = "bcs", e->base = reg::kBcsBase, e->reset = 1u << 3;
+    e->hws_pga = d.gen7() ? reg::kBcsHwsPgaGen7 : reg::kBcsBase + reg::kHwsPgaGen6;
+    if (!engine_start(d, *e)) return false;
     const uint64_t off = (d.vram_bytes - 4 * kTestBytes) & ~uint64_t{kPage - 1};
     for (uint32_t bytes = 1; bytes <= 4; bytes *= 2) {
         if (fill_test(d, off, bytes) && copy_test(d, off, bytes, false, 1, 2, 5, 3)) continue;
         d.log("blt: wrong pixels, bytes per pixel ", bytes);
-        d.bcs.ok = false;
+        d.bcs->ok = false;
         return d.fail("blt: self-test failed");
     }
     d.overlap = overlap_test(d, off);
-    if (!d.bcs.ok) return d.fail("blt: engine lost in the self-test");
+    if (!d.bcs->ok) return d.fail("blt: engine lost in the self-test");
 
     d.hw_2d_accel = true;
     d.hw_fill_rect = fill_rect_hook;
@@ -241,7 +245,7 @@ bool blt_init(Device& d) {
     d.hw_wait_idle = wait_idle_hook;
     if (mono_test(d, static_cast<uint32_t>(off))) d.hw_blit_mono1bpp = mono_hook;
     else d.log("blt: text needs the CPU");
-    return d.bcs.ok;
+    return d.bcs->ok;
 }
 
 } // namespace fb::gen6

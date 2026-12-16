@@ -22,27 +22,31 @@ struct Chip {
 
 enum class Cache : uint8_t { kNone, kLlc };
 
-// Driver memory: CPU-cached system pages, coherent with the engines through the last level cache
-struct SysMem {
+// Driver memory: CPU-cached system pages, coherent with the engines through the last level cache, or a part of the pool
+struct Mem {
     uint8_t* cpu = nullptr;
-    uint32_t gtt = 0, size = 0;
+    uint64_t gtt = 0, size = 0;
+    uint32_t handle = 0; // of the system pages
+    bool     pooled = false;
     explicit operator bool() const { return size != 0; }
 };
 
 struct Device;
 
-// Ring buffer engine. Commands take effect at the next ring_submit(); a fence is only written when somebody waits.
+// Ring buffer engine. Commands take effect at the next ring_submit(). The blitter writes a fence when somebody waits,
+// the render engine behind every batch.
 struct Engine {
     const char* name = "";
     Device*  d = nullptr;
     uint32_t base = 0, hws_pga = 0, reset = 0; // reset: its bit in GDRST
     bool     render = false;
-    SysMem   ring, hws;
+    Mem      ring, hws;
     uint32_t tail = 0, space = 0; // bytes
     uint32_t seqno = 0;           // last fence
     bool     dirty = false;       // commands behind the last fence
     bool     stale_tlb = false;
     bool     ok = false;
+    bool   (*setup)(Device&) = nullptr; // first commands after a start
 };
 
 struct Display {
@@ -63,9 +67,10 @@ struct Device : FbDev, intel::Io {
     volatile uint8_t* aperture = nullptr; // CPU view of `pool`
     uint64_t stolen = 0, stolen_size = 0; // memory the firmware set aside
     gpu::RangeHeap gtt_heap;              // addresses behind the aperture
-    Engine bcs;
+    Engine* bcs = nullptr;
+    Engine* rcs = nullptr;
     Display disp;
-    SysMem readback;
+    Mem readback;
     bool overlap = false;                 // the blitter orders overlapping copies itself
     char info[256]{};
     size_t info_len = 0;
@@ -85,7 +90,8 @@ void clocks_init(Device& d);
 // gtt.cc
 bool gtt_init(Device& d, uint32_t gmch, uint32_t bdsm);
 bool pool_init(Device& d, uint32_t fb_off, uint32_t fb_bytes, uint64_t aperture, uint64_t ram);
-bool sysmem_alloc(Device& d, SysMem& m, uint32_t bytes);
+bool sysmem_alloc(Device& d, Mem& m, uint64_t bytes);
+void sysmem_free(Device& d, Mem& m);
 
 // ring.cc
 bool engine_start(Device& d, Engine& e);
@@ -93,6 +99,16 @@ bool ring_begin(Engine& e, uint32_t dwords); // contiguous space, false when the
 void ring_emit(Engine& e, uint32_t v);
 void ring_submit(Engine& e);
 bool engine_idle(Engine& e);
+bool engine_wait(Engine& e, uint32_t seqno);
+bool seqno_passed(const Engine& e, uint32_t seqno);
+bool request_batch(Engine& e, uint64_t gtt); // render engine: runs a batch buffer with a fence behind it
+inline bool request_flush(Engine&) { return true; }
+inline uint32_t request_seqno(const Engine& e) { return e.seqno + (e.dirty ? 1u : 0u); } // covers everything submitted
+
+// rcs.cc
+void pipe_control(Engine& e, uint32_t flags, uint32_t gtt = 0, uint32_t value = 0);
+inline constexpr uint32_t kPipeControlDwords = 4;
+bool rcs_init(Device& d);
 
 // blt.cc
 bool blt_init(Device& d);

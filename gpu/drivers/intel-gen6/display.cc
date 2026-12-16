@@ -17,7 +17,8 @@ void wr(const Device& d, uint32_t r, uint32_t v) { d.wr(d.disp.pipe + r, v); }
 bool set_scanout_hook(FbDev* self, uint32_t off, bool vsync) {
     Device& d = dev(self);
     if (off & (kPage - 1) || uint64_t{off} + uint64_t{d.pitch} * d.height > d.vram_bytes) return false;
-    (void)engine_idle(d.bcs); // the image is complete
+    if (d.r3d && !before_gpu_read(d, {off, uint64_t{d.pitch} * d.height})) return false;
+    (void)gpu_idle(d); // the image is complete
     const uint32_t at = d.pool + off;
     wr(d, reg::kDspSurf, at); // taken up at the next vertical blank
     if (vsync) (void)d.wait_for([&] { return rd(d, reg::kDspSurfLive) == at; }, kFrameUs);
@@ -70,7 +71,7 @@ bool show_size(Device& d, uint32_t w, uint32_t h) {
     if (w < 64 || h < 64 || w > s.width || h > s.height || uint64_t{pitch} * h > d.vram_bytes) return false;
     const bool native = w == s.width && h == s.height;
     if (!native && !s.can_scale) return false;
-    (void)engine_idle(d.bcs);
+    (void)engine_idle(*d.bcs);
     uint32_t fw = s.width, fh = s.height;
     if (w * s.height > h * s.width) fh = (h * s.width / w) & ~1u;
     else fw = (w * s.height / h) & ~1u;

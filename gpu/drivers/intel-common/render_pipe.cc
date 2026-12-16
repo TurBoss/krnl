@@ -1,11 +1,11 @@
-// Intel Xe (DG1) gpu::pipe hooks: capabilities, shaders, draws, clears, blits and ordered memory access
+// Intel gpu::pipe hooks: capabilities, shaders, draws, clears, blits and ordered memory access
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "render.h"
 #include "core/mem.h"
 
-namespace fb::xe {
+namespace fb::INTEL_NS {
 
 namespace {
 
@@ -23,13 +23,13 @@ struct VarKey {
 struct Variant {
     VarKey key;
     gpu::Vec<eu::VueSlot> prev; // outputs of the stage before
-    XeShader* sh = nullptr;
+    HwShader* sh = nullptr;
 };
 
 // pipe::Shader handle: programs by flat colour inputs and render target count of a broadcast colour, and
 // variants, also by the outputs of the stage before where the program depends on them (linked).
 struct PipeShader {
-    XeShader* var[2][P::kMaxTargets] = {};
+    HwShader* var[2][P::kMaxTargets] = {};
     gpu::Vec<Variant*> variants;
     bool color0_all = false, color_in = false, linked = false;
 };
@@ -42,9 +42,9 @@ uint32_t fbits(float f) {
     return u;
 }
 
-uint64_t pool_va(const Device& d, const P::Mem& m) { return d.scanout.gtt + m.vram; }
+uint64_t pool_va(const Device& d, const P::Mem& m) { return pool_gtt(d) + m.vram; }
 
-// Gen12 limits: 16 samplers without a message header (cg.h), 16 KiB surfaces (RENDER_SURFACE_STATE Width/Height).
+// Limits since Gen7: 16 samplers without a message header (cg.h), 16 KiB surfaces (RENDER_SURFACE_STATE Width/Height).
 void caps_hook(FbDev*, abi::PipeCaps& c) {
     c.level = static_cast<uint32_t>(abi::PipeLevel::kSm4);
     c.features = abi::kPipeFeatVertexHw | abi::kPipeFeatFlowControl | abi::kPipeFeatVsTexture | abi::kPipeFeatInteger |
@@ -52,8 +52,9 @@ void caps_hook(FbDev*, abi::PipeCaps& c) {
                  abi::kPipeFeatTexFloat | abi::kPipeFeatRtFloat | abi::kPipeFeatTexCompressed |
                  abi::kPipeFeatInstancing | abi::kPipeFeatIndepBlend | abi::kPipeFeatDepthClamp | abi::kPipeFeatShadow |
                  abi::kPipeFeatDepthFloat | abi::kPipeFeatSrgb | abi::kPipeFeatFmtWide | abi::kPipeFeatStreamOut |
-                 abi::kPipeFeatTexRgtc | abi::kPipeFeatTexCubeArray | abi::kPipeFeatTexMs |
-                 abi::kPipeFeatCubeFaces | abi::kPipeFeatTexOffset | abi::kPipeFeatGeometry;
+                 abi::kPipeFeatTexRgtc | abi::kPipeFeatTexCubeArray | abi::kPipeFeatCubeFaces | abi::kPipeFeatTexOffset;
+    if (kSampleCounts > 1) c.features |= abi::kPipeFeatTexMs;
+    if (kGeometry) c.features |= abi::kPipeFeatGeometry;
     c.max_gs_vertices = 256, c.max_gs_vec4s = 256, c.max_gs_inputs = c.max_gs_outputs = eu::kMaxAttrs;
     c.max_tex_size = c.max_cube_size = 16384, c.max_tex3d_size = 2048, c.max_layers = 2048;
     c.max_fs_units = c.max_vs_units = eu::kMaxTexUnits, c.max_targets = P::kMaxTargets;
@@ -62,11 +63,11 @@ void caps_hook(FbDev*, abi::PipeCaps& c) {
     c.max_vs_insts = c.max_fs_insts = c.max_temps = 0; // registers spill to scratch memory
     c.max_point_size = fbits(kMaxPointSize), c.max_line_width = fbits(kMaxLineWidth);
     c.point_size_gran = fbits(0.125f), c.line_width_gran = fbits(1.0f / 128.0f); // SF U8.3 / U3.7 fields
-    c.samples_bits = c.timer_bits = 64, c.sample_counts = 1 | 2 | 4 | 8 | 16;
+    c.samples_bits = c.timer_bits = 64, c.sample_counts = kSampleCounts;
 }
 
 // Program for a key and, when linked, outputs of the stage before in this order; compiled on first use
-XeShader* variant(Device& d, PipeShader* p, const S::Module& ir, const VarKey& key, const gpu::Vec<eu::VueSlot>& prev) {
+HwShader* variant(Device& d, PipeShader* p, const S::Module& ir, const VarKey& key, const gpu::Vec<eu::VueSlot>& prev) {
     for (const Variant* v : p->variants) {
         bool same = v->key == key && (!p->linked || v->prev.size() == prev.size());
         for (size_t i = 0; same && p->linked && i < prev.size(); ++i)
@@ -125,7 +126,7 @@ P::Shader* shader_create_hook(FbDev* self, const S::Module& ir) {
 void shader_destroy_hook(FbDev* self, P::Shader* s) {
     if (!s) return;
     for (auto& group : ps(s)->var)
-        for (XeShader* v : group) shader_destroy(dev(self), v);
+        for (HwShader* v : group) shader_destroy(dev(self), v);
     for (Variant* v : ps(s)->variants) shader_destroy(dev(self), v->sh), gpu::destroy(v);
     gpu::destroy(ps(s));
 }
@@ -143,13 +144,13 @@ uint64_t clamp_mask(const P::State& st, uint32_t stage) {
 }
 
 // Program for the bound render target count, shade model and GL_CLAMP samplers, compiled on first use.
-const XeShader* fs_variant(Device& d, P::Shader* s, const S::Module* ir, uint32_t ncolor, bool flat, uint64_t clamp,
+const HwShader* fs_variant(Device& d, P::Shader* s, const S::Module* ir, uint32_t ncolor, bool flat, uint64_t clamp,
                            bool a0, const gpu::Vec<eu::VueSlot>& prev) {
     PipeShader* p = ps(s);
     const uint32_t n = p->color0_all && ncolor > 1 ? ncolor : 1;
     a0 = a0 && !p->color0_all && ncolor > 1;
     if (clamp || a0 || p->linked) return ir ? variant(d, p, *ir, {clamp, n, flat && p->color_in, a0}, prev) : nullptr;
-    XeShader*& v = p->var[flat && p->color_in][n - 1];
+    HwShader*& v = p->var[flat && p->color_in][n - 1];
     if (!v && ir) {
         eu::CgOptions o;
         o.rt_count = static_cast<uint8_t>(n), o.flatshade = flat;
@@ -318,7 +319,8 @@ using Range = OpenDraws::Range;
 Range range_of(const HwSurf& s) {
     if (s.bytes) return {s.addr, s.addr + s.bytes};
     const uint32_t rows = s.qpitch > s.height ? s.qpitch : s.height;
-    return {s.addr, s.addr + uint64_t{s.pitch} * (s.tiled_y ? (rows + 31) & ~31u : rows) * (s.depth ? s.depth : 1)};
+    const uint64_t all = uint64_t{rows} * (s.depth ? s.depth : 1) + uint64_t{s.layer} * s.qpitch;
+    return {s.addr, s.addr + s.pitch * (s.tiled_y ? (all + 31) & ~uint64_t{31} : all)};
 }
 bool meet(const Range& a, const Range& b) { return a.start < b.end && b.start < a.end; }
 bool same_surf(const HwSurf& a, const HwSurf& b) {
@@ -457,7 +459,7 @@ bool draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     if (!s || (st.gs && !gs_stage)) return gpu::destroy(s), gpu::destroy(gs_stage), no(d, "out of memory");
     ++d.r3d->serial;
     bool ok = setup_draw(d, st, dr, *s, gs_stage), counts = false;
-    XeQuery* q[kCountKinds];
+    HwQuery* q[kCountKinds];
     for (uint32_t k = 0; k < kCountKinds; ++k) {
         q[k] = (k == kCountSamples ? st.count_samples : st.count_prims) ? d.r3d->query[k] : nullptr;
         if (!q[k]) continue;
@@ -466,7 +468,7 @@ bool draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     if (ok) keep_zs(d.r3d->od, *s);
     if (ok && !scratch_ready(d, *s)) ok = no(d, "scratch space");
     ok = ok && (append_draw(d, *s) || no(d, "draw batch")) && (!counts || draws_submit(d) || no(d, "query submission"));
-    for (XeQuery* x : q)
+    for (HwQuery* x : q)
         if (ok && x) x->counted = true, x->open.seqno = request_seqno(*d.rcs);
     if (ok)
         for (uint32_t i = 0; i < st.ncolor; ++i)
@@ -592,10 +594,10 @@ bool mono_hook(FbDev* self, uint32_t dst_off, uint32_t pitch_px, uint32_t x, uin
     if (x > pitch_px || w > pitch_px - x || y > kMaxSize || h > kMaxSize - y || (uint64_t{w} + 7) / 8 * h > len) return false;
     const uint32_t pitch = pitch_px * 4;
     const uint64_t first = dst_off + uint64_t{y} * pitch, bytes = uint64_t{h} * pitch;
-    if (first > d.scanout.size || bytes > d.scanout.size - first) return false;
+    if (first > pool_size(d) || bytes > pool_size(d) - first) return false;
     const P::Mem m{first, bytes};
     HwSurf s;
-    s.addr = d.scanout.gtt + first, s.format = fmt_uint_alias(4), s.integer = true;
+    s.addr = pool_gtt(d) + first, s.format = fmt_uint_alias(4), s.integer = true;
     s.width = pitch_px, s.height = h, s.pitch = pitch;
     if (!before_gpu_write(d, m) || !rect_mono(d, s, P::Rect{x, 0, w, h}, fg & 0xffffff, bg & 0xffffff, bits)) return false;
     shadows_gpu_wrote(d, m);
@@ -610,16 +612,16 @@ bool write_rows_hook(FbDev* self, uint64_t dst, uint64_t pitch, const void* data
     if (!row || !rows) return true;
     if (pitch < row && rows > 1) return false;
     const uint64_t span = pitch * (rows - 1) + row;
-    if (dst > d.scanout.size || span > d.scanout.size - dst) return false;
+    if (dst > pool_size(d) || span > pool_size(d) - dst) return false;
     const P::Mem m{dst, span};
     const auto* s = static_cast<const uint8_t*>(data);
     if (!d.r3d || !d.r3d->ok || !d.rcs->ok) {
         if (!before_cpu_access(d, m, true) || !gpu_idle(d)) return false;
-        for (uint32_t r = 0; r < rows; ++r) cpu_write(cpu_ptr(d, d.scanout.lmem + dst + r * pitch), s + size_t{r} * row, row);
+        for (uint32_t r = 0; r < rows; ++r) cpu_write(pool_cpu(d) + dst + r * pitch, s + size_t{r} * row, row);
         return true;
     }
     if (!before_gpu_write(d, m)) return false;
-    const uint64_t va = d.scanout.gtt + dst;
+    const uint64_t va = pool_gtt(d) + dst;
     if (!((dst | pitch | row) & 3) && uint64_t{row} * rows <= kMaxStore) {
         OpenDraws& o = d.r3d->od;
         const Range r{va, va + span};
@@ -670,7 +672,7 @@ void vram_free_hook(FbDev* self, uint32_t vram_off, uint64_t bytes) { shadows_fr
 
 void render_hook(Device& d) {
     if (!d.r3d || !d.r3d->ok) return;
-    FbDev& b = d.base;
+    FbDev& b = fbdev(d);
     b.pipe_caps = caps_hook;
     b.hw_stencil = true;
     b.pipe_shader_create = shader_create_hook;
@@ -692,4 +694,4 @@ void render_hook(Device& d) {
     b.hw_vram_reclaim = vram_reclaim_hook, b.pipe_tex_vram = true;
 }
 
-} // namespace fb::xe
+} // namespace fb::INTEL_NS

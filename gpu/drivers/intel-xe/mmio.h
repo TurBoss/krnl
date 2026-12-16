@@ -47,7 +47,7 @@ public:
     }
     uint64_t now_us() const { return ring_ ? usr::clock_us(*ring_) : 0; }
     // Zeroed memory the device reaches as well; bus[i] is the address of its i-th 4 KiB page
-    uint8_t* dma_alloc(uint32_t pages, uint64_t* bus) const {
+    uint8_t* dma_alloc(uint32_t pages, uint64_t* bus, uint32_t* handle = nullptr) const {
         if (!ring_) return nullptr;
         const int32_t id = usr::ring_call(*ring_, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, pages * 4096u, 0, 0));
         if (id <= 0) return nullptr;
@@ -60,7 +60,11 @@ public:
             pin.offset = uint64_t{i} * 4096u, pin.aux[0] = reinterpret_cast<uintptr_t>(&bus[i]);
             if (usr::ring_call(*ring_, pin) < 0 || !bus[i]) return nullptr;
         }
+        if (handle) *handle = static_cast<uint32_t>(id);
         return reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(va));
+    }
+    void dma_free(uint32_t handle) const {
+        if (ring_) usr::ring_call(*ring_, usr::make_sqe(abi::OpCode::kShmUnmap, handle, 0, 0, 0, 0));
     }
     void log(const char* msg, size_t len) const {
         if (!ring_) return;
