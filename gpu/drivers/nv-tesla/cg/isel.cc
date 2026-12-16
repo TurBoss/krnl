@@ -171,6 +171,11 @@ private:
         size_t at = ~size_t{0}; // LIR size right after the setup
     };
     RelIdx rel_last_;
+    struct ImmReg {
+        uint32_t bits, v;
+    };
+    Vec<ImmReg> imm_cache_; // immediates in registers since the block start
+    size_t imm_scan_ = 0;
     uint32_t a1_vtx_ = kNoV; // GP: vertex whose address $a1 holds from LIR index a1_at_ on
     size_t a1_at_ = 0;
     uint32_t w_ = kNoV;      // FP perspective multiplier w = 1 / interpolated (1 / w)
@@ -251,11 +256,28 @@ private:
         mov_to(vr(t), s);
         emit(mov(0, 0, lanes), d, vr(t));
     }
+    // Immediate in a register: the block's earlier copy if any (CSE). Labels, branches, joins and quadon / quadpop
+    // end the block: lanes reaching code from elsewhere did not run the copy
+    Val imm_reg(uint32_t bits) {
+        for (; imm_scan_ < L_.code.size(); ++imm_scan_) {
+            const LInst& in = L_.code[imm_scan_];
+            const uint32_t l = lo(in.bits), h = hi(in.bits);
+            if (in.kind != Kind::kNormal || (l & 3) == 3 || ((l & 3) == 1 && (h & 3) == 2)) imm_cache_.clear();
+        }
+        for (const ImmReg& e : imm_cache_)
+            if (e.bits == bits) return vr(e.v);
+        const uint32_t t = vnew();
+        emit(mov_imm(0, bits), vr(t));
+        imm_cache_.push(ImmReg{bits, t});
+        imm_scan_ = L_.code.size();
+        return vr(t);
+    }
     // Register (vreg) or zero, float modifiers applied when flt
     Val reg(Val x, bool flt) {
         if (flt) x = fmods(x);
         x.neg = x.abs = false;
         if (x.k == kVReg || x.k == kZero) return x;
+        if (x.k == kImm) return imm_reg(x.v);
         const uint32_t t = vnew();
         mov_to(vr(t), x);
         return vr(t);
@@ -280,10 +302,7 @@ private:
     // Memory store / atomic data: $r63 there is not zero (G86 stored junk), so zero takes a register
     Val data_reg(Val x) {
         x = reg(x, false);
-        if (x.k != kZero) return x;
-        const Val t = vr(vnew());
-        emit(mov_imm(0, 0), t);
-        return t;
+        return x.k != kZero ? x : imm_reg(0);
     }
     // B / C field operand: register, zero or a directly addressable c[] word
     Val opnd(Val x, bool flt) {
@@ -1250,6 +1269,16 @@ void Isel::alu(const Inst& in) {
         Val s1 = ns > 1 ? src(in, 1, c) : kZ;
         Val s2 = ns > 2 ? src(in, 2, c) : kZ;
         if (int_op) s0.neg = s0.abs = s1.neg = s1.abs = s2.neg = s2.abs = false;
+        // constants only stored (l[] arrays, direct o[] results) come from the block's immediate registers
+        const bool stored = (in.dst.file == File::kTemp && in_local(in.dst.index)) ||
+                            (in.dst.file == File::kOutput && out_direct_[in.dst.index]);
+        if (in.op == Op::kMov && !sat && stored) {
+            const Val k = fmods(s0);
+            if (k.k == kImm || k.k == kZero) {
+                res[c] = imm_reg(k.v).v;
+                continue;
+            }
+        }
         switch (in.op) {
         case Op::kMov: op_mov(d, s0, sat); break;
         case Op::kSel: {
