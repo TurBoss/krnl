@@ -1706,7 +1706,8 @@ inline abi::PipeFmt tex_view_fmt(const GlTexture& t) { return t.shared && !fmt_i
 constexpr abi::PipeFmt kColorFmt = abi::PipeFmt::kB8G8R8A8Unorm, kSrgbFmt = abi::PipeFmt::kB8G8R8A8Srgb;
 bool srgb_ok();
 bool packed_float_ok(); // GL_EXT_packed_float and GL_EXT_texture_shared_exponent
-inline bool fmt_renderable(abi::PipeFmt f) { return f != abi::PipeFmt::kR9G9B9E5Float; }
+// What framebuffer completeness and the format queries answer: GL leaves only the signed normalized formats to the pipe
+bool fmt_renderable(abi::PipeFmt f);
 // Storage of an image that is drawn to: a texture's own where the pipe renders into it, else a render target copy
 abi::PipeFmt target_fmt(GLenum base, GLenum ifmt, bool rbo);
 abi::PipeFmt tex_pipe_fmt(const GlTexture& t); // storage of a texture

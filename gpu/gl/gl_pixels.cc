@@ -575,6 +575,11 @@ abi::PipeFmt store_fmt(GLenum base, abi::PipeFmt f) {
     return f;
 }
 
+bool fmt_renderable(abi::PipeFmt f) {
+    if (gpu::pipe::fmt_info(f).compressed || f == PF::kR9G9B9E5Float) return false;
+    return !fmt_is_snorm(f) || fmt_can(f, abi::kFmtCapRender);
+}
+
 abi::PipeFmt target_fmt(GLenum base, GLenum ifmt, bool rbo) {
     const abi::PipeFmt f = image_fmt(base, ifmt);
     return rbo || !fbo_direct(ctx()) ? f : store_fmt(base, f);

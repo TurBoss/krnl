@@ -184,7 +184,7 @@ bool att_image(GlContext& g, const GlAttach& a, Image& im) {
     // Cube map faces attach as their layer
     const uint32_t face = t && t->target == GL_TEXTURE_CUBE_MAP ? a.layer : kCubeFaces;
     if (!t || !tex_image(g, *t, a.level, im.w, im.h, face)) return false;
-    TexPlace at;
+    TexPlace at{};
     const uint32_t slices = fbo_direct(g) && tex_place(*t, a.level, face, at) ? at.d : tex_slices(*t, t->depth, a.level);
     if (face == kCubeFaces && a.layer >= slices) return false;
     // All faces of a layered cube map: alike and in the chain
@@ -194,8 +194,8 @@ bool att_image(GlContext& g, const GlAttach& a, Image& im) {
     im.rows = rt && rt->width == im.w && rt->height == im.h ? rt->rows : im.h;
     im.samples = t->samples, im.fixed = t->fixed_samples;
     im.fmt = image_fmt(t->base_fmt, face < kCubeFaces ? t->face_ifmt[face] : t->ifmt);
-    // Compressed and shared exponent images are not renderable
-    im.base = comp_find(*t, a.level, face) || !fmt_renderable(im.fmt) ? GL_NONE : t->base_fmt;
+    const abi::PipeFmt used = !at.handle ? im.fmt : at.view != abi::PipeFmt::kNone ? at.view : at.fmt;
+    im.base = comp_find(*t, a.level, face) || !fmt_renderable(used) ? GL_NONE : t->base_fmt;
     return true;
 }
 
