@@ -1646,6 +1646,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
     resp.pitch = dev->pitch;
     resp.bpp = dev->bpp;
     resp.caps = abi::kDrmCapDumbBuffer | abi::kDrmCapVramBo | abi::kDrmCapPageFlip | abi::kDrmCap2dAccel |
+                (dev->hw_set_scanout ? abi::kDrmCapHwScanout : 0u) |
                 (dev->hw_3d_accel ? abi::kDrmCap3dAccel : 0u) |
                 (dev->hw_dual_tex ? abi::kDrmCapDualTex : 0u) |
                 (dev->hw_warp1    ? abi::kDrmCapWarp1   : 0u) |
