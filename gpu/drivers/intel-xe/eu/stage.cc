@@ -99,7 +99,7 @@ const char* Isel::plan_constants() {
         for (uint32_t k = 0; k < ns; ++k) {
             const S::Src& s = in.src[k];
             if (s.file != S::File::kConst) continue;
-            if (s.rel != S::kNoRel) {
+            if (s.rel != S::kNoRel || (s.buf < 32 && o.pull_bufs >> s.buf & 1)) {
                 note_pull(s.buf);
                 continue;
             }

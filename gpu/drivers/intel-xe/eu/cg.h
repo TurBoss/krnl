@@ -48,6 +48,7 @@ struct VueSlot {
 struct CgOptions {
     const Gen* gen = nullptr;     // hardware generation: Gfx12.0 when not set, gen_for(75) or gen_for(60)
     uint32_t max_push_regs = 32;  // GRFs of push constants (8 dwords each), the rest is pulled
+    uint32_t pull_bufs = 0;       // constant buffer bindings that are only pulled, a bit each
     uint8_t rt_count = 1;         // FS: render targets written by a color0_all shader
     bool src0_alpha = false;      // FS: targets after the first get the alpha of output 0 for alpha to coverage
     bool flatshade = false;       // FS: smooth kColor inputs are flat (glShadeModel(GL_FLAT))
