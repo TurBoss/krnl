@@ -134,6 +134,20 @@ bool make_space(Engine& e, uint32_t bytes) {
 
 } // namespace
 
+// An earlier instance of the driver may have left engines running on memory that is gone.
+void engines_stop(Device& d) {
+    static constexpr uint32_t kEngines[][2] = {{reg::kRcsBase, reg::kResetRender}, {reg::kBcsBase, reg::kResetBlt}};
+    for (const auto& [base, reset] : kEngines) {
+        if (!(d.rd(base + reg::kRingCtl) & reg::kRingValid)) continue;
+        if ((d.rd(base + reg::kRingHead) ^ d.rd(base + reg::kRingTail)) & reg::kHeadAddr) {
+            d.wr(reg::kGdrst, reset);
+            d.log("ring: reset of a busy engine ", base, " done ", d.wait(reg::kGdrst, reset, 0, 5000));
+        }
+        d.wr(base + reg::kRingCtl, 0);
+        (void)d.rd(base + reg::kRingCtl);
+    }
+}
+
 void ring_emit(Engine& e, uint32_t v) {
     *reinterpret_cast<volatile uint32_t*>(e.ring.cpu + e.tail) = abi::cpu_to_le32(v);
     e.tail = (e.tail + 4) & (static_cast<uint32_t>(e.ring.size) - 1);

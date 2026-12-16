@@ -49,9 +49,12 @@ const char* compile_width(const gpu::shader::Module& m, const CgOptions& o, uint
     gpu::Vec<Inst> prog;
     CgOptions opt = o;
     const bool gs6 = g.verx10 < 70 && m.stage == gpu::shader::Stage::kGeometry;
-    gpu::shader::Module steps;
-    if (gs6)
-        if (const char* bad = lower_gs6(m, o, steps)) return bad;
+    gpu::shader::Module looped, steps;
+    if (gs6) {
+        const bool loop = m.gs_invocations > 1; // the hardware has no instances
+        if (const char* bad = loop ? gpu::shader::lower_gs_invocations(m, looped) : nullptr) return bad;
+        if (const char* bad = lower_gs6(loop ? looped : m, o, steps)) return bad;
+    }
     uint32_t effort = o.optimize ? 2 : 0; // 2: scheduled, 1: message results used in place, 0: spilling
     uint32_t pushed = ~0u;
     for (;;) {
