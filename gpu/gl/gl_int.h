@@ -1842,7 +1842,8 @@ abi::PipeFmt tex_pipe_fmt(const GlTexture& t); // storage of a texture
 // Format that accesses the stored values without sRGB conversion
 inline abi::PipeFmt raw_fmt(abi::PipeFmt f) {
     using F = abi::PipeFmt;
-    return f == kSrgbFmt ? kColorFmt : f == F::kR8G8B8A8Srgb ? F::kR8G8B8A8Unorm : f == F::kBc1Srgb ? F::kBc1Unorm : f == F::kBc2Srgb ? F::kBc2Unorm : f == F::kBc3Srgb ? F::kBc3Unorm : f;
+    return f == kSrgbFmt ? kColorFmt : f == F::kR8G8B8A8Srgb ? F::kR8G8B8A8Unorm : f == F::kBc1Srgb ? F::kBc1Unorm : f == F::kBc2Srgb ? F::kBc2Unorm : f == F::kBc3Srgb ? F::kBc3Unorm
+         : f == F::kBc7Srgb ? F::kBc7Unorm : f;
 }
 // The same as a view of an image, kNone: the image's own format
 inline abi::PipeFmt raw_view(abi::PipeFmt f) { return raw_fmt(f) == f ? abi::PipeFmt::kNone : raw_fmt(f); }
