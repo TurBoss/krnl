@@ -8,6 +8,7 @@
 #include "../../common/boot_mods.h"
 #include "../../common/cmdline.h"
 #include "../../common/report.h"
+#include "../../common/x86_ioapic.h"
 #include "../../common/x86_idle.h"
 #include "../../common/x86_stopwatch.h"
 #include "../../common/x86_timer.h"
@@ -207,31 +208,14 @@ hal::AcpiInfo g_acpi{};
 hal::HpetState g_hpet{};
 hal::x86::Lapic g_lapic{};
 uint32_t g_ioapic_base = 0;
-bool g_use_ioapic = false;
+hal::x86::IoApic g_ioapic{};
 uint32_t g_bsp_cr4_bits = 0x00000010u;
-
-inline void ioapic_w32(uint32_t reg, uint32_t val) {
-    *reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(g_ioapic_base)) = reg;
-    *reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(g_ioapic_base + 0x10u)) = val;
-}
-
-void ioapic_set_redir(uint32_t gsi, uint8_t vector, bool masked, uint32_t mode) {
-    if (g_ioapic_base == 0 || gsi >= 24u) return;
-    uint32_t lo = vector | mode;
-    if (masked)    lo |= (1u << 16);
-    ioapic_w32(0x10u + gsi * 2u + 1u, g_cpu[0].hw_id << 24);
-    ioapic_w32(0x10u + gsi * 2u, lo);
-}
 
 void init_ioapic() {
     if (g_ioapic_base == 0 || !g_lapic.active()) return;
     outb(kPic1Data, 0xFF);
     outb(kPic2Data, 0xFF);
-    for (uint32_t g = 0; g < 24u; ++g) {
-        ioapic_set_redir(g, static_cast<uint8_t>(0x20u + g), true, 0);
-    }
-    ioapic_set_redir(g_acpi.iso_gsi[0], 0x20u, false, 0);
-    g_use_ioapic = true;
+    g_ioapic.init(g_ioapic_base, g_acpi, g_cpu[0].hw_id);
 }
 
 void tss_set_io_bitmap(Cpu& c, bool allow) {
@@ -406,12 +390,7 @@ bool irq_enable(hal::IrqId irq) {
     if (irq >= hal::x86::kMsiFirstIrq) {
         return g_lapic.active(); // Edge-triggered MSI/MSI-X delivered directly to LAPIC
     }
-    if (g_use_ioapic) {
-        if (irq >= 24u) return false;
-        const uint32_t gsi = (irq < 16u) ? g_acpi.iso_gsi[irq] : irq;
-        ioapic_set_redir(gsi, static_cast<uint8_t>(0x20u + irq), false, hal::ioapic_line_mode(g_acpi, irq));
-        return true;
-    }
+    if (g_ioapic.active()) return g_ioapic.open(irq);
     if (irq >= 16u) return false;
     if (irq < 8) {
         outb(kPic1Data, static_cast<uint8_t>(inb(kPic1Data) & ~(1u << irq)));
@@ -1315,7 +1294,7 @@ uint32_t pci_route_irq(uint8_t bus, uint8_t slot, uint8_t /*func*/, uint8_t pin,
     if (cur_bus == 0u) {
         uint32_t gsi = 0;
         if (hal::acpi_lookup_pci_gsi(g_acpi, cur_slot, cur_pin, &gsi)) {
-            if (g_use_ioapic ? (gsi < 24u) : (gsi < 16u)) {
+            if (gsi < (g_ioapic.active() ? hal::x86::IoApic::kLines : 16u)) {
                 return gsi;
             }
         }
@@ -1377,7 +1356,7 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
     }
 
     if (frame->vector == 0x20) {
-        if (g_use_ioapic) g_lapic.eoi();
+        if (g_ioapic.active()) g_lapic.eoi();
         else outb(kPic1Cmd, 0x20);
         if (!(g_hpet.active && g_lapic_timer.active()) && g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
         if (from_user && me.task) *frame = *me.task;
@@ -1386,9 +1365,8 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
 
     if (frame->vector >= 0x21 && frame->vector <= 0x37) {
         const uint32_t irq = frame->vector - 0x20;
-        if (g_use_ioapic) {
-            const uint32_t gsi = (irq < 16u) ? g_acpi.iso_gsi[irq] : irq;
-            ioapic_set_redir(gsi, static_cast<uint8_t>(frame->vector), true, hal::ioapic_line_mode(g_acpi, irq));
+        if (g_ioapic.active()) {
+            g_ioapic.mask(irq);
             g_lapic.eoi();
         } else if (irq < 16u) {
             if (irq < 8) {
