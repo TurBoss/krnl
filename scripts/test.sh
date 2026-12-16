@@ -426,7 +426,7 @@ q35_out="$(timeout 60 qemu-system-x86_64 -machine q35 -smp 4 -nographic -no-rebo
     -netdev user,id=net1 -device e1000,netdev=net1,bus=rp1,mac=52:54:00:12:34:57 \
     -netdev user,id=net0 -device e1000,netdev=net0,bus=rp0,mac=52:54:00:12:34:56 < /dev/null 2>&1 || true)"
 for pat in \
-    '\[acpi\] madt cpus=4 lapic=0xfee00000 ioapic=0xfec00000 iso0=2 ecam=0x[0-9a-f]+ buses=0\.\.[0-9]+' \
+    '\[acpi\] madt cpus=4 lapic=0xfee00000 ioapic=0xfec00000 ioapics=1 lines=24 iso0=2 ecam=0x[0-9a-f]+ buses=0\.\.[0-9]+' \
     '\[smp\] online_cpus=4 mask=0xf ipi_all=OK' \
     '\[sh\] persistent-disk-ok' \
     '\[sh\] acpi=ok cpus=4 lapic=0xfee00000 ioapic=0xfec00000 hpet=0x[0-9a-f]+( hpet_hz=[1-9][0-9]*)? ecam=0x[0-9a-f]+ bus=0\.\.[0-9]+' \
@@ -449,6 +449,21 @@ do
 done
 rm -f build/test-spare.img
 echo "PASS (x86_64-q35)"
+
+echo "=== Testing x86_64 with a second I/O APIC (microvm) ==="
+microvm_out="$(timeout 20 qemu-system-x86_64 -machine microvm,ioapic2=on,acpi=on,pcie=on,rtc=on -smp 2 -nographic -no-reboot -m 128M \
+    -kernel build/x86_64-efi/krnl.bzImage -append console=ttyS0 < /dev/null 2>&1 || true)"
+for pat in \
+    '\[acpi\] madt cpus=2 lapic=0xfee00000 ioapic=0xfec00000 ioapics=2 lines=48 ' \
+    '\[smp\] online_cpus=2 mask=0x3 ipi_all=OK'
+do
+    if ! grep -Eq "${pat}" <<<"${microvm_out}"; then
+        echo "FAIL (x86_64-microvm): missing expected pattern: ${pat}"
+        echo "${microvm_out}"
+        exit 1
+    fi
+done
+echo "PASS (x86_64-microvm)"
 
 if [[ $INTEL_PCI == 1 ]]; then
     exit 0
