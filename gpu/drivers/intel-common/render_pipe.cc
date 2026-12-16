@@ -108,7 +108,7 @@ void caps_hook(FbDev* self, abi::PipeCaps& c) {
     }
     c.max_gs_vertices = 256, c.max_gs_vec4s = 256, c.max_gs_inputs = c.max_gs_outputs = eu::kMaxAttrs;
     c.max_tex_size = c.max_cube_size = hw.max_dim, c.max_tex3d_size = 2048, c.max_layers = hw.max_layers;
-    c.max_fs_units = c.max_vs_units = hw.max_units, c.max_targets = P::kMaxTargets;
+    c.max_fs_units = c.max_vs_units = c.max_tex_bindings = hw.max_units, c.max_targets = P::kMaxTargets;
     c.max_attribs = P::kMaxAttribs, c.max_varyings = eu::kMaxAttrs, c.max_cbuf_vec4s = 4096;
     c.max_texel_buffer = kMaxTexelBuffer;
     c.max_vs_insts = c.max_fs_insts = c.max_temps = 0; // registers spill to scratch memory
