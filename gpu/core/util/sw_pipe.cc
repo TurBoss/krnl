@@ -413,6 +413,58 @@ struct Setup {
     float z0, dz1, dz2, q0, q1, q2;
 };
 
+// Storage buffers of one graphics stage (State::gfx_sbuf), clipped to VRAM
+struct GfxSbufs {
+    uint8_t* p[pipe::kMaxGfxStorageBufs] = {};
+    uint64_t n[pipe::kMaxGfxStorageBufs] = {};
+};
+
+uint32_t gfx_atom(shader::AtomOp op, uint32_t old, uint32_t v, uint32_t cmp) {
+    using A = shader::AtomOp;
+    switch (op) {
+    case A::kAdd: return old + v;
+    case A::kIMin: return static_cast<int32_t>(v) < static_cast<int32_t>(old) ? v : old;
+    case A::kIMax: return static_cast<int32_t>(v) > static_cast<int32_t>(old) ? v : old;
+    case A::kUMin: return v < old ? v : old;
+    case A::kUMax: return v > old ? v : old;
+    case A::kAnd: return old & v;
+    case A::kOr: return old | v;
+    case A::kXor: return old ^ v;
+    case A::kXchg: return v;
+    case A::kCmpXchg: return old == cmp ? v : old;
+    }
+    return old;
+}
+
+// Storage buffer accesses of graphics stages: whole dwords inside the range, reads outside return 0
+void gfx_mem(void* user, const ip::MemReq& q) {
+    const GfxSbufs& b = *static_cast<const GfxSbufs*>(user);
+    if (q.op != shader::Op::kLdG && q.op != shader::Op::kStG && q.op != shader::Op::kAtomG) return;
+    uint8_t* base = q.unit < pipe::kMaxGfxStorageBufs ? b.p[q.unit] : nullptr;
+    const uint64_t n = base ? b.n[q.unit] : 0;
+    auto dw = [&](uint32_t a) -> uint8_t* { return (a & 3) || uint64_t{a} + 4 > n ? nullptr : base + a; };
+    for (uint32_t l = 0; l < ip::kLanes; ++l) {
+        if (!(q.lanes >> l & 1)) continue;
+        const uint32_t a = q.src[0]->v[0][l];
+        if (q.op == shader::Op::kAtomG) {
+            uint8_t* p = dw(a);
+            const uint32_t old = p ? ld32(p) : 0;
+            if (p) st32(p, gfx_atom(q.atom, old, q.src[1]->v[0][l], q.src[2]->v[0][l]));
+            q.dst->v[0][l] = old;
+            continue;
+        }
+        for (uint32_t c = 0; c < 4; ++c) {
+            if (!(q.mask >> c & 1)) continue;
+            uint8_t* p = dw(a + 4 * c);
+            if (q.op == shader::Op::kStG) {
+                if (p) st32(p, q.src[1]->v[c][l]);
+            } else {
+                q.dst->v[c][l] = p ? ld32(p) : 0;
+            }
+        }
+    }
+}
+
 struct Ctx {
     uint8_t* vram = nullptr;
     uint64_t vram_size = 0;
@@ -432,6 +484,7 @@ struct Ctx {
     int32_t hist[kHistory]; // last vertices of primitives with adjacency, the latest at an - 1
     pipe::PrimCount* prims = nullptr;
     TexStage* tex[pipe::kStages] = {};
+    GfxSbufs gsb[pipe::kStages];
 
     Vec<VsIn> vins;
     Vec<VsOut> vouts;
@@ -524,7 +577,7 @@ struct Ctx {
     Vtx* lerp_vtx(const Vtx* a, const Vtx* b, float t);
     void polygon(Vtx* const* pv, const uint8_t* fl, uint32_t n, const Vtx* prov);
     void line(const Vtx* a, const Vtx* b, bool front, float offset, const float* flat);
-    void point(const Vtx* v, bool front, float offset);
+    void point(const Vtx* v, bool front, float offset, const float* flat = nullptr);
     float poly_offset(const float* x, const float* y, const float* z, float zmax) const;
 
     void raster(Tri& t);
@@ -558,6 +611,14 @@ bool Ctx::setup_stage(ip::Machine& m, const ip::Program* p, uint32_t stage) {
     if (!tex[stage]) return false;
     tex_stage_init(*tex[stage], vram, vram_size, st->tex[stage]);
     m.set_tex(tex_sample, tex[stage]);
+    GfxSbufs& g = gsb[stage];
+    for (uint32_t b = 0; b < pipe::kMaxGfxStorageBufs; ++b) {
+        const pipe::Mem& mm = st->gfx_sbuf[stage][b];
+        g.p[b] = nullptr, g.n[b] = 0;
+        if (!mm.size || mm.vram >= vram_size) continue;
+        g.p[b] = mem_at(vram, mm.vram), g.n[b] = mm.size < vram_size - mm.vram ? mm.size : vram_size - mm.vram;
+    }
+    m.set_mem(gfx_mem, &g);
     return true;
 }
 
@@ -1407,7 +1468,7 @@ void Ctx::polygon(Vtx* const* pv, const uint8_t* fl, uint32_t n, const Vtx* prov
     } else {
         // Vertices starting a boundary edge (GL 2.1 section 3.5.4)
         for (uint32_t i = 0; i < n; ++i)
-            if ((fl[i] & 3) == 3) point(pv[i], front, offset);
+            if ((fl[i] & 3) == 3) point(pv[i], front, offset, flat);
     }
 }
 
@@ -1457,11 +1518,12 @@ void Ctx::line(const Vtx* a, const Vtx* b, bool front, float offset, const float
     }
 }
 
-void Ctx::point(const Vtx* v, bool front, float offset) {
+// flat: the provoking vertex's attributes for the points of an unfilled polygon (GL 3.2 section 2.19.7)
+void Ctx::point(const Vtx* v, bool front, float offset, const float* flat) {
     const float s = v->psize, h = s * 0.5f + (point_aa ? 1.0f : 0.0f), x = v->win[0], y = v->win[1];
     const float cxs[4] = {x - h, x + h, x + h, x - h}, cys[4] = {y - h, y - h, y + h, y + h};
     Tri t;
-    t.flat = attr(v), t.front = front, t.kind = kPrimPoint, t.offset = offset, t.rect = &r_point;
+    t.flat = flat ? flat : attr(v), t.front = front, t.kind = kPrimPoint, t.offset = offset, t.rect = &r_point;
     t.px = x, t.py = y, t.psize = s, t.aa = point_aa;
     constexpr int kIdx[2][3] = {{0, 1, 2}, {0, 2, 3}};
     for (const auto& tri : kIdx) {
@@ -1825,6 +1887,8 @@ void sw_pipe_caps(abi::PipeCaps& c) {
     c.max_texel_buffer = 1u << 27; // byte offsets of 16-byte texels stay below 2^31
     c.max_cs_threads = 1024, c.max_cs_size_x = c.max_cs_size_y = 1024, c.max_cs_size_z = 64;
     c.max_cs_shared = 32768, c.max_cs_storage_bufs = pipe::kMaxStorageBufs, c.max_cs_images = pipe::kMaxImages;
+    c.max_gfx_storage_bufs = pipe::kMaxGfxStorageBufs;
+    c.max_storage_range = 1u << 31; // 32-bit byte addresses of the interpreter
 }
 
 // Every texture format samples with filtering; uncompressed ones render, blend unless integer, and serve as texel

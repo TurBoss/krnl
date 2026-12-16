@@ -1023,7 +1023,7 @@ bool validate(const Module& m, const char** err) {
     const bool cs = m.stage == Stage::kCompute;
     const uint64_t threads = uint64_t{m.local_size[0]} * m.local_size[1] * m.local_size[2];
     if (cs ? (!threads || threads > kMaxLocal || m.shared_bytes > kMaxShared || m.shared_bytes % 4 || !m.outputs.empty())
-           : (threads != 1 || m.shared_bytes || !m.sbufs.empty() || !m.images.empty()))
+           : (threads != 1 || m.shared_bytes || !m.images.empty()))
         return fail("bad compute declaration");
     if (m.sbufs.size() > kMaxSbufs || m.images.size() > kMaxImages) return fail("too many storage resources");
     for (size_t i = 0; i < m.sbufs.size(); ++i) {
@@ -1089,7 +1089,7 @@ bool validate(const Module& m, const char** err) {
         if (oi.cls == OpClass::kMem) {
             const bool g = in.op == Op::kLdG || in.op == Op::kStG || in.op == Op::kAtomG;
             const bool img = in.op == Op::kLdImg || in.op == Op::kStImg || in.op == Op::kAtomImg;
-            if (!cs) return fail("compute-only op");
+            if (!cs && !g) return fail("compute-only op"); // storage buffers in every stage, writes as the caps allow
             if ((g && !sbuf_ok(m, in)) || (img && !image_ok(m, in))) return fail("undeclared or read-only resource");
             if (!g && !img && !m.shared_bytes) return fail("shared memory access without shared memory");
             if (in.atom > AtomOp::kCmpXchg) return fail("bad atomic op");

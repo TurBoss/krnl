@@ -26,7 +26,7 @@ const char* encode(const Lir& L, const Vec<uint8_t>& phys, Vec<uint32_t>& out, V
             if (r.v == kNoV) continue;
             const uint32_t p = phys[r.v] + r.sub;
             if (p >= g80::kMaxGpr) return "internal: register out of range";
-            w |= Insn{p} << kSlotPos[s];
+            w |= Insn{r.half ? 2 * p + (r.half - 1u) : p} << kSlotPos[s];
         }
         // Absolute code addresses from the program start, relocated by the upload offset
         if (in.kind == Kind::kBra || in.kind == Kind::kJoinAt || in.kind == Kind::kPreBrk) {

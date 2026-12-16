@@ -327,14 +327,15 @@ bool tokenize_plain(Shader& sh, const char* src, size_t len, Vec<Token>& out);
 uint32_t ext_id(const char* name); // known extension index or kNone
 constexpr uint32_t kExtTexRect = 0, kExtDerivatives = 1, kExtDrawBuffers = 2, kExtInstanced = 3, kExtTexArray = 4, kExtTexLod = 5,
                    kExtExplicitAttribLoc = 6, kExtTexMs = 7, kExtUbo = 8, kExtFragCoord = 9, kExtCompat = 10, kExtBitEnc = 11, kExtTexGather = 12,
-                   kExtTexLodq = 13, kExtTexLevels = 14, kExtCubeArray = 15, kExtUniformLoc = 16, kNumExt = 17;
+                   kExtTexLodq = 13, kExtTexLevels = 14, kExtCubeArray = 15, kExtUniformLoc = 16, kExtPacking = 17, kNumExt = 18;
 
 // Built-in functions
 enum class In : uint8_t {
     kRadians, kDegrees, kSin, kCos, kTan, kAsin, kAcos, kAtan, kAtan2, kPow, kExp, kLog, kExp2, kLog2, kSqrt,
     kInvSqrt, kAbs, kSign, kFloor, kCeil, kFract, kMod, kMin, kMax, kClamp, kMix, kStep, kSmoothstep, kLength,
     kDistance, kDot, kCross, kNormalize, kFtransform, kFaceforward, kReflect, kRefract, kMatrixCompMult,
-    kOuterProduct, kTranspose, kLessThan, kLessThanEqual, kGreaterThan, kGreaterThanEqual, kEqual, kNotEqual,
+    kOuterProduct, kTranspose, kDeterminant, kInverse, kPackUnorm2x16, kPackSnorm2x16, kPackUnorm4x8,
+    kPackSnorm4x8, kUnpackUnorm2x16, kUnpackSnorm2x16, kUnpackUnorm4x8, kUnpackSnorm4x8, kPackHalf2x16, kUnpackHalf2x16, kLessThan, kLessThanEqual, kGreaterThan, kGreaterThanEqual, kEqual, kNotEqual,
     kAny, kAll, kNot, kDFdx, kDFdy, kFwidth, kNoise1, kNoise2, kNoise3, kNoise4,
     kSinh, kCosh, kTanh, kAsinh, kAcosh, kAtanh, kTrunc, kRound, kIsnan, kIsinf, kModf, kMixSel, kBitcast,
     kEmitVertex, kEndPrimitive,

@@ -169,6 +169,8 @@ MEASURED on the G86 (tgt17): it differs from the ideal rectangle coverage that p
 `general-line-smooth-coverage` (255 at (0,1), 127 expected; each 1/4-pixel segment adds a full pixel) and
 `general-line-smooth-stipple` (24/94/24 at (9,1), 0/127/0 expected; stipple edges are blurred over about a pixel)
 fail. These are expected hardware coverage differences, not regressions. The software pipe computes exact coverage.
+Mesa nv50 programs the same state (LINE_WIDTH, LINE_SMOOTH_ENABLE, MULTISAMPLE_ENABLE 0 for single-sample targets),
+so it gets the same coverage; an in-driver analytic AA-line conversion (like Mesa's draw aaline stage) is not planned.
 
 ## 5. Programs
 
@@ -350,6 +352,15 @@ pipe_sw=0` in /dev/fb0/ctl; before the block-linear copies, 2x2 and 8x8 BGRA8 te
 software). UNVERIFIED: multiple render targets, point sprites, non-2D textures, 16-bit
 render targets and Z16 stay in software; GPU writes by fixed-function draws into pipe BOs are not ordered
 against BAR1 writes.
+
+Vulkan 1.0 limits (`pipe_caps`, libvk `vk_device.cc`):
+- Compute storage buffers (dense from g[0]) and storage images share the 14 free g[] slots: caps report 7 + 7, so
+  every combination within both limits compiles. Storage images are pitch linear with per-format compiled variants
+  (`pipe_cp_variant`), sRGB through the transfer function in the shader.
+- Open: graphics stages read storage buffers through c[1..15] (maxStorageBufferRange 64 KiB, spec 2^27), and
+  sampled images, storage images, texel buffers and input attachments share the 16 units, so the per-stage
+  descriptor minimums cannot all hold at once. Plan: fetch-only resources on TIC slots above 16 (TEX TIC index
+  bits 9-16, Mesa E:1715; UNVERIFIED on the G86).
 
 # Part S: shaders (G80 / Tesla sm_1x code generator)
 
