@@ -308,6 +308,7 @@ ACPI_DRVS :=
 ifneq ($(filter x86 x86_64,$(ARCH)),)
 ACPI_DRVS := acpi-srv acpi-button-drv cpu-power-drv
 EXT2_DRV_ELFS += $(ACPI_DRVS:%=$(USER_DIR)/%.elf)
+USER_ELFS += $(ACPI_DRVS:%=$(USER_DIR)/%.elf) # as above
 endif
 
 RIVR_TOOLS := \
