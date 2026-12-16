@@ -550,8 +550,13 @@ struct EvalMap {
 };
 
 // Groups of GL state whose pipe commands are kept between draws; the setters of a group mark it changed
-enum : uint32_t { kSgRaster = 1u, kSgFrag = 2u, kSgTex = 4u, kSgFf = 8u, kSgBuiltin = 16u, kSgAll = 31u };
-constexpr uint32_t kSgCount = 5;
+// kSgBuiltin: uniform state other than matrices; kSgMat*: matrix stacks; kSgArb: ARB env and local parameters and
+// program matrices
+enum : uint32_t {
+    kSgRaster = 1u, kSgFrag = 2u, kSgTex = 4u, kSgFf = 8u, kSgBuiltin = 16u,
+    kSgMatMv = 32u, kSgMatProj = 64u, kSgMatTex = 128u, kSgArb = 256u, kSgAll = 511u
+};
+constexpr uint32_t kSgCount = 9;
 // Texture objects feed the samplers, the fixed-function program (completeness, base format) and render targets
 constexpr uint32_t kSgTexObj = kSgTex | kSgFf | kSgFrag;
 

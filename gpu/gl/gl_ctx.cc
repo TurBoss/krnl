@@ -468,8 +468,15 @@ int prog_matrix(GLenum mode) {
                                                                                : -1;
 }
 
+// State group of the current matrix stack
+static uint32_t mat_group() {
+    const GlContext& g = ctx();
+    return g.mat_mode == GL_PROJECTION ? kSgMatProj : g.mat_mode == GL_TEXTURE ? kSgMatTex
+         : prog_matrix(g.mat_mode) >= 0 ? kSgArb : kSgMatMv;
+}
+
 Mat4& cur_matrix() {
-    state_changed(kSgBuiltin);
+    state_changed(mat_group());
     GlContext& g = ctx();
     if (g.mat_mode == GL_PROJECTION) return g.proj_stack[g.proj_top];
     if (const int i = prog_matrix(g.mat_mode); i >= 0) return g.prog_stack[i][g.prog_top[i]];
@@ -3454,7 +3461,6 @@ void glLoadTransposeMatrixf(const GLfloat* m16) {
 }
 
 void glPushMatrix() {
-    state_changed(kSgBuiltin);
     if (dl_record(DlOp{DlOpKind::kPushMat, 0u, {}})) return;
     if (begin_reject()) return;
     if (!tex_matrix_ok()) return;
@@ -3480,7 +3486,7 @@ void glPushMatrix() {
 }
 
 void glPopMatrix() {
-    state_changed(kSgBuiltin);
+    state_changed(mat_group());
     if (dl_record(DlOp{DlOpKind::kPopMat, 0u, {}})) return;
     if (begin_reject()) return;
     if (!tex_matrix_ok()) return;

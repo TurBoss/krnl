@@ -72,8 +72,8 @@ struct ProgObj {
     bool own_vs = false, own_fs = false;             // GLSL: shaders of the stage attached at link
     const ProgObj* mix_src = nullptr;                // GLSL program whose missing stage an ARB program fills
     uint32_t mix_gen[2] = {};                        // mix_src constants copied as of its cb_gen per stage
-    uint64_t sg_builtin = ~uint64_t{0};              // built-in uniforms hold the kSgBuiltin state of this change
-    uint32_t sg_cb[2] = {};                          // and cb_gen after their update
+    uint64_t sg_seen[kSgCount] = {}; // state generations the built-in uniforms were updated for
+    uint32_t sg_stale = kSgAll;      // groups to update regardless of sg_seen (constants replaced)
 };
 
 enum : uint8_t { kObjFree, kObjShader, kObjProgram };
@@ -471,7 +471,7 @@ void release_link(ProgObj& p) {
     flush_tris();
     // Cached commands may name the program's shaders and samplers; its address may be reused
     state_changed(kSgAll);
-    p.sg_builtin = ~uint64_t{0};
+    p.sg_stale = kSgAll;
     if (GlslState* st = S()) {
         for (size_t i = 0; i < st->pix_var.size();) {
             PixVariant& v = st->pix_var[i];
@@ -857,6 +857,15 @@ void arb_state_value(const gpu::shader::arb::State& st, float* out) {
     }
 }
 
+// State groups a built-in uniform kind reads
+uint32_t builtin_groups(uint16_t kind) {
+    if (kind < kBiNormalMatrix) {
+        constexpr uint32_t kMat[4] = {kSgMatMv, kSgMatProj, kSgMatMv | kSgMatProj, kSgMatTex};
+        return kMat[kind / 4u];
+    }
+    return kind == kBiNormalMatrix || kind == kBiNormalScale ? kSgMatMv : kSgBuiltin;
+}
+
 // Parameter slots of the ARB programs of p: constants, program.env / program.local and state
 void update_arb_params(ProgObj& p) {
     namespace A = gpu::shader::arb;
@@ -914,14 +923,23 @@ uint32_t load_uniform(const ProgObj& p, const sl::Uniform& u, uint32_t i) {
 
 void update_builtins(ProgObj& p) {
     if (p.arb[0] || p.arb[1]) update_arb_params(p);
-    // Unchanged when no built-in state and no constant of the program changed since the last update
-    const uint64_t gen = ctx().sg_gen[sg_index(kSgBuiltin)];
-    const bool current = p.sg_builtin == gen && p.sg_cb[0] == p.cb_gen[0] && p.sg_cb[1] == p.cb_gen[1];
+    // Only uniforms reading a state group changed since the last update; generations are read first
+    const GlContext& g = ctx();
+    uint32_t changed = p.sg_stale;
+    uint64_t gen[kSgCount];
+    for (uint32_t i = 0; i < kSgCount; ++i) {
+        gen[i] = g.sg_gen[i];
+        if (gen[i] != p.sg_seen[i]) changed |= 1u << i;
+    }
 #ifndef GL_STATE_VERIFY
-    if (current) return;
+    if (!(changed & (kSgBuiltin | kSgMatMv | kSgMatProj | kSgMatTex))) return;
 #endif
     float v[16];
     for (const BuiltinRef& b : p.builtins) {
+        const bool current = !(builtin_groups(b.kind) & changed);
+#ifndef GL_STATE_VERIFY
+        if (current) continue;
+#endif
         const sl::Uniform& u = p.prg.uniforms[b.uniform];
         for (uint32_t e = 0; e < u.array; ++e) {
             const uint32_t cols = builtin_value(b.kind, b.index + e, v);
@@ -935,7 +953,8 @@ void update_builtins(ProgObj& p) {
                 }
         }
     }
-    p.sg_builtin = gen, p.sg_cb[0] = p.cb_gen[0], p.sg_cb[1] = p.cb_gen[1];
+    for (uint32_t i = 0; i < kSgCount; ++i) p.sg_seen[i] = gen[i];
+    p.sg_stale = 0;
 }
 
 // --- Shader transport ---------------------------------------------------------------------------
@@ -1196,6 +1215,7 @@ void link_program(ProgObj& p) {
         p.cb[s].append(p.prg.defaults[s].data(), p.prg.defaults[s].size());
         cb_ok &= !p.cb[s].failed();
     }
+    p.sg_stale = kSgAll;
     p.units.clear();
     p.units.resize(p.prg.samplers.size());
     p.builtins.clear();
@@ -3340,7 +3360,7 @@ ProgObj* mix_resolve_program(ProgObj& glsl) {
         if (p->mix_gen[s] == glsl.cb_gen[s]) continue;
         const size_t n = size_t{glsl.prg.uniform_vec4s[s]} * 4u;
         for (size_t i = 0; i < n && i < glsl.cb[s].size() && i < p->cb[s].size(); ++i) p->cb[s][i] = glsl.cb[s][i];
-        p->mix_gen[s] = glsl.cb_gen[s], ++p->cb_gen[s];
+        p->mix_gen[s] = glsl.cb_gen[s], ++p->cb_gen[s], p->sg_stale = kSgAll;
     }
     for (uint32_t i = 0; i < glsl.units.size() && i < p->units.size(); ++i) p->units[i] = glsl.units[i];
     return st->ff_cur = p;
@@ -4099,7 +4119,7 @@ void pix_variant_constants(ProgObj& src, ProgObj& p) {
     const GlContext& g = ctx();
     update_builtins(src);
     for (uint32_t i = 0; i < src.cb[1].size() && i < p.cb[1].size(); ++i) p.cb[1][i] = src.cb[1][i];
-    ++p.cb_gen[1];
+    ++p.cb_gen[1], p.sg_stale = kSgAll;
     float v[kPixRasterSlots * 4] = {};
     cpy4(v, g.raster_color), cpy4(v + 4, g.raster_color2), v[8] = g.raster_dist;
     for (uint32_t u = 0; u < kMaxTexCoords; ++u) cpy4(v + 12 + u * 4, g.raster_tex[u]);
