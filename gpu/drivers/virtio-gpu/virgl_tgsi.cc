@@ -46,7 +46,7 @@ const char* tex_target_name(TexTarget t) {
         case TexTarget::kCube:          return "CUBE";
         case TexTarget::k1DArray:       return "1D_ARRAY";
         case TexTarget::k2DArray:       return "2D_ARRAY";
-        case TexTarget::kCubeArray:     return "CUBE_ARRAY";
+        case TexTarget::kCubeArray:     return "CUBEARRAY";
         case TexTarget::kRect:          return "RECT";
         case TexTarget::kShadow1D:      return "SHADOW1D";
         case TexTarget::kShadow2D:      return "SHADOW2D";
@@ -422,6 +422,20 @@ bool compile_ir_to_tgsi(const gpu::shader::Module& m, gpu::Vec<char>& out) {
                 emit_dst(e, m, in.dst, false);
                 e.str(", ");
                 emit_src(e, m, in.src[0], sv_map.data(), fface_temp, true);
+                e.str(", SAMP["); e.u32(in.unit); e.str("], "); e.str(tname); e.nl();
+            } else if ((in.op == Op::kTxb || in.op == Op::kTxl) &&
+                       (in.target == TexTarget::kCubeArray || in.target == TexTarget::kShadowCube ||
+                        in.target == TexTarget::kShadow2DArray)) {
+                // four coordinate components: TXB2 / TXL2 with bias / lod in src1.x
+                if (in.src[1].rel != kNoRel && in.src[0].rel != kNoRel) return false; // one address register
+                if (in.src[0].rel != kNoRel) emit_rel_addr(e, in.src[0].rel, in.src[0].rel_comp);
+                else if (in.src[1].rel != kNoRel) emit_rel_addr(e, in.src[1].rel, in.src[1].rel_comp);
+                e.str(in.op == Op::kTxb ? "TXB2 " : "TXL2 ");
+                emit_dst(e, m, in.dst, false);
+                e.str(", ");
+                emit_src(e, m, in.src[0], sv_map.data(), fface_temp, true);
+                e.str(", ");
+                emit_src(e, m, in.src[1], sv_map.data(), fface_temp, true, swz_rep(swz_comp(in.src[1].swizzle, 0)));
                 e.str(", SAMP["); e.u32(in.unit); e.str("], "); e.str(tname); e.nl();
             } else if (in.op == Op::kTxb || in.op == Op::kTxl || in.op == Op::kTxf) {
                 // Pack coords (.xyz) + bias/lod (.w) into scr_temp
