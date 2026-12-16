@@ -1343,6 +1343,7 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_gcn_cg.o \
 	$(USER_DIR)/fb_gcn_pipe.o \
 	$(USER_DIR)/fb_gcn_gart.o \
+	$(USER_DIR)/fb_gcn_tiling.o \
 	$(USER_DIR)/fb_common_mode.o \
 	$(USER_DIR)/fb_common_tnl.o \
 	$(NVC_OBJS) \
@@ -1436,6 +1437,10 @@ $(USER_DIR)/fb_gcn_pipe.o: gpu/drivers/amd-gcn/gcn_pipe.cc $(GCN_HDRS)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
 $(USER_DIR)/fb_gcn_gart.o: gpu/drivers/amd-gcn/gcn_gart.cc $(GCN_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+$(USER_DIR)/fb_gcn_tiling.o: gpu/drivers/amd-gcn/gcn_tiling.cc $(GCN_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 

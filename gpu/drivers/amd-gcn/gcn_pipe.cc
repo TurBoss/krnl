@@ -1386,8 +1386,8 @@ uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t m
                                 (static_cast<uint32_t>(s1) << 3) |
                                 (static_cast<uint32_t>(s2) << 6) |
                                 (static_cast<uint32_t>(s3) << 9) | (base_lvl << 12) | (last_lvl << 16) |
-                                // TILING_INDEX: 0 DB, 8 LINEAR_ALIGNED chain, 9 LINEAR_GENERAL
-                                ((db_tiled ? 0u : col_drv ? kGcnTileLinearAligned : 9u) << 20) |
+                                // TILING_INDEX: 1D depth for DB layouts, LINEAR_ALIGNED chains, else LINEAR_GENERAL
+                                ((db_tiled ? kGcnDbTileModeIndex : col_drv ? kGcnTileLinearAligned : kGcnTileLinearGeneral) << 20) |
                                 ((chain && tb.tex.levels > 1u ? 1u : 0u) << 25) | // POW2_PAD: stored mip chains
                                 (hw_type << 28));  // TYPE: SQ_RSRC_IMG_*
         t[4] = abi::cpu_to_le32(((t_depth - 1u) & 0x1FFFu) | (((pitch_px * blk - 1u) & 0x3FFFu) << 13));
@@ -1785,7 +1785,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         const uint32_t zslice = (pitch_tile * height_tile > 0u) ? (pitch_tile * height_tile - 1u) : 0u;
         const uint64_t db_mc = d->vram_mc_base + st.zs.mem.vram;
         const uint32_t zbase = static_cast<uint32_t>((db_mc + l.z_off) >> 8);
-        pm4_set_context_reg(emit, 0x2803Cu, 0u); // DB_DEPTH_INFO
+        pm4_set_context_reg(emit, 0x2803Cu, gcn_db_depth_info(d)); // DB_DEPTH_INFO
         pm4_set_context_reg(emit, kCtxDbZInfo, l.db_fmt | (kGcnDbTileModeIndex << 20));
         if (is_z24s8) {
             const uint32_t sbase = static_cast<uint32_t>((db_mc + l.s_off) >> 8);

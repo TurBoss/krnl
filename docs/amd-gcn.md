@@ -219,14 +219,34 @@ counts as a vec4 of the GSVS stride), 32 inputs and 32 outputs.
 - **Earlier bug, now fixed:** when firmware left the system aperture at zero, the driver opened it
   in 256 KiB units (`>> 18`, the gfx9 format). It now uses 4 KiB units (`>> 12`).
 
+## Address config and tile modes (CIK / VI)
+
+- **GB_ADDR_CONFIG:** amdgpu's golden value of the chip (Hawaii 0x12011003, the other CIK
+  0x12010001; VI per chip), with ROW_SIZE as amdgpu's gpu_init computes it:
+  - APUs (Kaveri, Kabini, Mullins, Carrizo, Stoney): 2 KiB when one of the DIMM address maps in
+    MC_FUS_DRAM0/1_BANK_ADDR_MAPPING is 11 (8 GiB), else 1 KiB.
+  - Boards: 4 << NOOFCOLS of MC_ARB_RAMCFG KiB, at most 4 KiB.
+  - Kabini used to get 0x02010000 (1 pipe, 1 KiB rows), which the PIPE_CONFIG P2 tables contradict.
+- **GB_TILE_MODE0..31, GB_MACROTILE_MODE0..15:** amdgpu's tiling_mode_table_init values of the
+  chip (gcn_tiling.cc: Bonaire, Hawaii, Kaveri / Kabini / Mullins, Topaz, Fiji, Tonga / Polaris 10,
+  Polaris 11 / 12, Carrizo / Stoney), with the row-size TILE_SPLIT entries from ROW_SIZE. The index
+  semantics are those addrlib and radeonsi assume: 1D depth 5 (kGcnDbTileModeIndex), LINEAR_ALIGNED 8,
+  2D depth 0-4, 2D non-displayable colour 14. The one exception is index 9 (1D displayable in
+  amdgpu's table), which the driver uses as LINEAR_GENERAL for tightly packed textures. Until this
+  change the driver programmed only indices 0 (1D, DISPLAY micro tiling, which the texture unit
+  applies when reading depth surfaces), 8 and 9, and left the rest unset.
+- **DB_DEPTH_INFO:** ARRAY_MODE and PIPE_CONFIG of the tile mode (radeonsi on GFX7+); it was 0.
+  SI keeps DB_Z_INFO / DB_STENCIL_INFO TILE_MODE_INDEX.
+- These three changed together in one commit, so a regression in 1x rendering on hardware can be
+  reverted alone.
+
 ## Multisampling (planned)
 
 - **Shader side:** done. TXF on k2DMS / k2DMSArray is IMAGE_LOAD with the sample index after x,
   y (and the layer), which addresses the samples directly without FMASK (radeonsi's no-FMASK
   path). Other sampling ops on these targets are refused.
 - **Surfaces:** must be 2D (macro) tiled on GFX6-8 (radeonsi si_choose_tiling, addrlib: no
-  linear or 1D MSAA on real hardware). Today the driver has only LINEAR_ALIGNED / GENERAL and
-  1D_TILED_THIN1 (GB_TILE_MODE 0, 8, 9).
+  linear or 1D MSAA on real hardware).
 - **Plan, waiting for a GCN board to test on:**
   - Per-ASIC GB_TILE_MODE (SI) and GB_MACROTILE_MODE (CIK+) entries: PIPE_CONFIG, TILE_SPLIT,
     bank width / height, number of banks, macro tile aspect. Values from amdgpu's golden tiling

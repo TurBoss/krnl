@@ -440,7 +440,8 @@ constexpr uint32_t  kGcnBufNumFloat             = 7u;
 constexpr uint32_t  kGcnDepthFmt16              = 1u; // Z_16
 constexpr uint32_t  kGcnDepthFmt24              = 2u; // Z_24
 constexpr uint32_t  kGcnDepthFmt32F             = 3u; // Z_32_FLOAT
-constexpr uint32_t  kGcnDbTileModeIndex         = 0u; // DB_Z_INFO / DB_STENCIL_INFO TILE_MODE_INDEX: GB_TILE_MODE0
+constexpr uint32_t  kGcnDbTileModeIndex         = 5u; // 1D depth (amdgpu's tables): DB_Z_INFO TILE_MODE_INDEX, T#s
+constexpr uint32_t  kGcnTileModes = 32u, kGcnMacroTileModes = 16u; // GB_TILE_MODE0..31, GB_MACROTILE_MODE0..15
 
 // Depth/stencil level in Mesa's GFX6-8 1D tiled layout (ac_surface gfx6_compute_level on addrlib's micro tiled
 // rules): every Z level (Z_16, Z_24 in 32-bit words, Z_32_FLOAT), then every STENCIL_8 level (zs.stencil_offset).
@@ -508,6 +509,7 @@ inline bool gcn_zs_layout(gpu::pipe::PipeFmt fmt, uint32_t width, uint32_t heigh
 }
 
 constexpr uint32_t  kGcnTileLinearAligned       = 8u; // GB_TILE_MODE8: ARRAY_LINEAR_ALIGNED
+constexpr uint32_t  kGcnTileLinearGeneral       = 9u; // GB_TILE_MODE9: the driver's ARRAY_LINEAR_GENERAL
 
 // Colour mip chain in addrlib's GFX6-8 LINEAR_ALIGNED layout with pow2Pad (the T# POW2_PAD addressing): level 0
 // pow2-padded, later levels from the level 0 pitch; pitch in max(8, 64 / bpe) texel steps until a slice is a
@@ -670,6 +672,7 @@ struct GcnDev {
     abi::IoRing* ring = nullptr;
     GcnGen       gen = GcnGen::kCik;
     uint16_t     device_id = 0;
+    uint32_t     gb_addr_config = 0; // GB_ADDR_CONFIG as programmed (gcn_init_gfx_regs)
     uint32_t     irq = 0;
     bool         irq_claimed = false;
     bool         ih_enabled = false;
@@ -820,6 +823,18 @@ void     gcn_emit_static_init(GcnDev* d);
 // Zeroed pages the GPU reaches (bus[i]: address of page i), freed by handle
 uint8_t* gcn_dma_alloc(GcnDev* d, uint32_t pages, uint64_t* bus, uint32_t* handle);
 void     gcn_dma_free(GcnDev* d, uint32_t handle);
+
+// --- Tiling (gcn_tiling.cc) ---
+// GB_TILE_MODE PIPE_CONFIG of the chip
+uint32_t gcn_pipe_config(const GcnDev* d);
+// GB_TILE_MODE / GB_MACROTILE_MODE of CIK / VI: amdgpu's table of the chip, TILE_SPLIT from ROW_SIZE, and index
+// kGcnTileLinearGeneral LINEAR_GENERAL
+uint32_t gcn_tile_mode(const GcnDev* d, uint32_t index);
+uint32_t gcn_macrotile_mode(const GcnDev* d, uint32_t index);
+// Whether gcn_init_gfx_regs writes the entry (amdgpu leaves the unused entries of some VI chips alone)
+bool     gcn_tile_programmed(const GcnDev* d, uint32_t index);
+// DB_DEPTH_INFO of DB surfaces (CIK / VI; 0 on SI, which takes the tile mode index)
+uint32_t gcn_db_depth_info(const GcnDev* d);
 
 // --- GART (gcn_gart.cc) ---
 // Places the GART after the FB in MC space with up to `want` bytes and sets hw_sys_take/give; nullptr or the refusal

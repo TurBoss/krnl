@@ -604,38 +604,44 @@ bool gcn_load_fw_blob(abi::IoRing& ring, const char* chip, const char* part,
     return false;
 }
 
-uint32_t gcn_gb_addr_config(const GcnDev* d) {
-    if (d->gen == GcnGen::kVi) {
-        const uint16_t did = d->device_id;
-        uint32_t cfg = 0x22011002u; // POLARIS11_GB_ADDR_CONFIG_GOLDEN
-        bool is_apu = false;
-        if (did >= 0x9870u && did <= 0x987Fu)      { cfg = 0x22010001u; is_apu = true; } // Carrizo
-        else if (did == 0x98E4u)                   { cfg = 0x22010001u; is_apu = true; } // Stoney
-        else if (did >= 0x6900u && did <= 0x691Fu) { cfg = 0x22010001u; }                // Topaz
-        else if (did >= 0x6920u && did <= 0x693Fu) { cfg = 0x22011003u; }                // Tonga
-        else if (did == 0x7300u)                   { cfg = 0x22011003u; }                // Fiji
-        else if (did >= 0x67C0u && did <= 0x67DFu) { cfg = 0x22011003u; }                // Polaris 10
-        else if (did >= 0x67E0u && did <= 0x67FFu) { cfg = 0x22011002u; }                // Polaris 11
-        else if (did >= 0x6980u && did <= 0x699Fu) { cfg = 0x22011002u; }                // Polaris 12
-        if (!is_apu) {
-            // Adjust ROW_SIZE (bits 30:28) from MC_ARB_RAMCFG (0x2760).NOOFCOLS (bits 10:9)
-            const uint32_t ramcfg = r32(d, 0x2760u);
-            if (ramcfg != 0u && ramcfg != 0xFFFFFFFFu) {
-                const uint32_t noofcols = (ramcfg >> 9) & 3u;
-                uint32_t row_kb = (4u * (1u << (8u + noofcols))) / 1024u;
-                if (row_kb > 4u) row_kb = 4u;
-                const uint32_t row_enc = (row_kb == 4u) ? 2u : (row_kb == 2u ? 1u : 0u);
-                cfg = (cfg & ~(7u << 28)) | (row_enc << 28);
-            }
-        }
-        return cfg;
-    }
-    // CIK (GFX7): Kabini / Mullins / Kaveri / Bonaire / Hawaii
+namespace {
+// APUs (Kaveri, Kabini, Mullins, Carrizo, Stoney): the DRAM row size comes from the DIMM address maps
+bool gcn_is_apu(const GcnDev* d) {
     const uint16_t did = d->device_id;
-    if (did >= 0x67A0u && did <= 0x67BFu) return 0x12011003u; // Hawaii
-    if (did >= 0x6640u && did <= 0x665Fu) return 0x12010001u; // Bonaire
-    if (did >= 0x1304u && did <= 0x131Du) return 0x12010001u; // Kaveri
-    return 0x02010000u;                                       // Kabini / Mullins
+    return (did >= 0x1304u && did <= 0x131Du) || (did >= 0x9830u && did <= 0x985Fu) ||
+           (did >= 0x9870u && did <= 0x987Fu) || did == 0x98E4u;
+}
+
+// GB_ADDR_CONFIG ROW_SIZE (0: 1 KiB, 1: 2 KiB, 2: 4 KiB) as amdgpu's gfx_v7/v8 gpu_init: APUs take 2 KiB when a
+// DIMM address map is 11 (8 GiB), else 1 KiB; boards 4 << NOOFCOLS of MC_ARB_RAMCFG KiB, at most 4
+uint32_t gcn_row_size_field(const GcnDev* d, uint32_t golden) {
+    if (gcn_is_apu(d)) {
+        const uint32_t m0 = r32(d, 0x2844u), m1 = r32(d, 0x2848u); // MC_FUS_DRAM0/1_BANK_ADDR_MAPPING
+        const uint32_t maps[4] = {m0 & 0xFu, m0 >> 4 & 0xFu, m1 & 0xFu, m1 >> 4 & 0xFu};
+        bool big = false;
+        for (uint32_t m : maps) big |= m == 11u;
+        return big ? 1u : 0u;
+    }
+    const uint32_t ramcfg = r32(d, 0x2760u); // MC_ARB_RAMCFG
+    if (ramcfg == 0u || ramcfg == 0xFFFFFFFFu) return golden >> 28 & 3u;
+    const uint32_t cols = ramcfg >> 9 & 3u; // NOOFCOLS
+    return cols >= 2u ? 2u : cols;          // (4 << cols) KiB rows: 1, 2, then 4 KiB
+}
+} // namespace
+
+uint32_t gcn_gb_addr_config(const GcnDev* d) {
+    const uint16_t did = d->device_id;
+    uint32_t cfg;
+    if (d->gen == GcnGen::kVi) {
+        cfg = 0x22011002u; // Polaris 11 / 12
+        if ((did >= 0x9870u && did <= 0x987Fu) || did == 0x98E4u) cfg = 0x22010001u;   // Carrizo, Stoney
+        else if (did >= 0x6900u && did <= 0x691Fu) cfg = 0x22010001u;                   // Topaz
+        else if ((did >= 0x6920u && did <= 0x693Fu) || did == 0x7300u || (did >= 0x67C0u && did <= 0x67DFu))
+            cfg = 0x22011003u;                                                          // Tonga, Fiji, Polaris 10
+    } else {
+        cfg = did >= 0x67A0u && did <= 0x67BFu ? 0x12011003u : 0x12010001u; // Hawaii; Bonaire, Kaveri, Kabini, Mullins
+    }
+    return (cfg & ~(3u << 28)) | gcn_row_size_field(d, cfg) << 28;
 }
 
 void gcn_raster_config(const GcnDev* d, uint32_t* out_rc0, uint32_t* out_rc1) {
@@ -685,12 +691,14 @@ void gcn_init_gfx_regs(GcnDev* d) {
     w32(d, 0x9834u, 0x00000000u);  // DB_DEBUG2
     w32(d, 0x9838u, 0x00000000u);  // DB_DEBUG3
     w32(d, 0x8A14u, 0x00000007u);  // PA_CL_ENHANCE (CLIP_VTX_REORDER_ENA | NUM_CLIP_SEQ=3)
-    const uint32_t gb_addr_cfg = gcn_gb_addr_config(d);
-    w32(d, 0x98F8u, gb_addr_cfg);  // GB_ADDR_CONFIG
-    w32(d, 0x2F4Cu, gb_addr_cfg);  // HDP_ADDR_CONFIG
-    w32(d, 0x9910u, 0x00000008u);  // GB_TILE_MODE0 = ARRAY_1D_TILED_THIN1 (DEPTH micro-tiling for DB Z16)
-    w32(d, 0x9930u, 0x00000004u);  // GB_TILE_MODE8 = ARRAY_LINEAR_ALIGNED (for CB0 linear framebuffer)
-    w32(d, 0x9934u, 0x00000000u);  // GB_TILE_MODE9 = ARRAY_LINEAR_GENERAL (for tightly packed linear textures)
+    d->gb_addr_config = gcn_gb_addr_config(d);
+    w32(d, 0x98F8u, d->gb_addr_config); // GB_ADDR_CONFIG
+    w32(d, 0x2F4Cu, d->gb_addr_config); // HDP_ADDR_CONFIG
+    // GB_TILE_MODE0..31 and GB_MACROTILE_MODE0..15 (but 7) as amdgpu's tiling_mode_table_init
+    for (uint32_t i = 0u; i < kGcnTileModes; ++i)
+        if (gcn_tile_programmed(d, i)) w32(d, 0x9910u + i * 4u, gcn_tile_mode(d, i));
+    for (uint32_t i = 0u; i < kGcnMacroTileModes; ++i)
+        if (i != 7u) w32(d, 0x9990u + i * 4u, gcn_macrotile_mode(d, i));
     const uint32_t sc_fifo = (d->gen == GcnGen::kVi)
         ? ((0x20u << 0) | (0x100u << 6) | (0x30u << 15) | (0x130u << 21))
         : ((0x20u << 0) | (0x40u  << 6) | (0x30u << 15) | (0x30u  << 21));
@@ -1201,11 +1209,12 @@ bool gcn_ring_probe_init(abi::IoRing& ring, GcnDev* d, uint16_t dev_id, uint8_t 
             emit(0u);
             emit(val);
         };
-        const uint32_t gb_addr_cfg = gcn_gb_addr_config(d);
-        pm4_wreg(0x98F8u, gb_addr_cfg); // GB_ADDR_CONFIG
-        pm4_wreg(0x9910u, 0x00000008u); // GB_TILE_MODE0 = ARRAY_1D_TILED_THIN1 + DEPTH micro-tiling
-        pm4_wreg(0x9930u, 0x00400004u); // GB_TILE_MODE8 = ARRAY_LINEAR_ALIGNED + DISPLAY micro-tiling
-        pm4_wreg(0x9934u, 0x00000000u); // GB_TILE_MODE9 = ARRAY_LINEAR_GENERAL
+        if (!d->gb_addr_config) d->gb_addr_config = gcn_gb_addr_config(d);
+        pm4_wreg(0x98F8u, d->gb_addr_config); // GB_ADDR_CONFIG
+        for (uint32_t i = 0u; i < kGcnTileModes; ++i)
+            if (gcn_tile_programmed(d, i)) pm4_wreg(0x9910u + i * 4u, gcn_tile_mode(d, i));
+        for (uint32_t i = 0u; i < kGcnMacroTileModes; ++i)
+            if (i != 7u) pm4_wreg(0x9990u + i * 4u, gcn_macrotile_mode(d, i));
     }
     emit(pm4_type3(kPm4Nop, 1u));
     emit(0u);
@@ -2058,7 +2067,7 @@ void gcn_emit_3d_state(GcnDev* d, uint32_t dst_vram_off, uint32_t pitch_px,
             gcn_zs_seen(d, z_vram_off, zf, pitch_px, z_h, pitch_px * (d->z24s8 ? 4u : 2u));
             const uint64_t db_mc = d->vram_mc_base + z_vram_off;
             const uint64_t st_mc = db_mc + l.s_off;
-            pm4_set_context_reg(emit, 0x2803Cu, 0u); // DB_DEPTH_INFO
+            pm4_set_context_reg(emit, 0x2803Cu, gcn_db_depth_info(d)); // DB_DEPTH_INFO
             pm4_set_context_reg(emit, kCtxDbZInfo, l.db_fmt | (kGcnDbTileModeIndex << 20));
             pm4_set_context_reg(emit, kCtxDbStencilInfo, l.stencil ? 1u | (kGcnDbTileModeIndex << 20) : 0u);
             pm4_set_context_reg(emit, kCtxDbZReadBase, static_cast<uint32_t>(db_mc >> 8));
