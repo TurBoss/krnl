@@ -25,7 +25,7 @@ bool parse_fadt(const uint8_t* t, size_t len, Fadt& out) {
     out.dsdt = get(140, 8) ? get(140, 8) : get(40, 4);
     out.sci = static_cast<uint16_t>(get(46, 2));
     out.smi_command = static_cast<uint32_t>(get(48, 4));
-    out.enable = t[52];
+    out.enable = t[52], out.pstates = t[55];
     out.flags = static_cast<uint32_t>(get(112, 4));
     if (out.hw_reduced()) return true;
     out.pm1_event[0] = block(56, 148, t[88]), out.pm1_event[1] = block(60, 160, t[88]);

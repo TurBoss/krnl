@@ -11,6 +11,9 @@ Anything that has to happen at a later time needs a deadline the idle timer know
 for a task, `note_timer_deadline()` for the kernel itself. A value that only the tick handler compares is
 noticed late on an idle machine.
 
+A receive with `kIpcRecvLazy` has a timeout that sets no timer. Only the tick of a CPU that runs a task ends the
+wait, so a service can look at the load periodically without waking an idle machine.
+
 `BootInfo::idle_ticks` keeps the tick of the boot CPU on boards that sample their serial port from it.
 
 ## Idle states
@@ -39,8 +42,10 @@ noticed late on an idle machine.
 ```
 state0 C1 latency_us=2 residency_us=2
 state1 C2 latency_us=100 residency_us=300
-cpu0 wake=324 C1=51/90ms C2=273/18116ms
+cpu0 busy_us=48211 idle_us=18206144 wake=324 C1=51/90ms C2=273/18116ms
 ```
+
+`busy_us` and `idle_us` include the current sleep, so two reads give the load of each CPU.
 
 A driver adds a state by writing an `abi::IdleStateSpec` there (superuser).
 
@@ -49,24 +54,79 @@ Boot options on x86: `nomwait` uses `HLT` only, `mwait` uses `MWAIT` although CP
 
 ## CPU speed
 
-With Intel HWP and AMD CPPC the CPU chooses its own speed within limits and with a preference.
-`cpu-power-drv` turns this on at boot with the full range and the balanced preference.
+`cpu-power-drv` takes the first method that works on the machine:
+
+| | Control | Who chooses the speed |
+|---|---|---|
+| `HWP` | MSRs, Intel | CPU |
+| `CPPC` | MSRs, AMD with CPUID 8000_0008 EBX bit 27 | CPU |
+| `_CPC` | registers in memory, I/O ports, MSRs or PCC channels that the firmware describes | platform with autonomous selection, else the governor |
+| `_PSS` | P-states through `_PCT`: an I/O port, `IA32_PERF_CTL`, the P-state MSRs of AMD family 10h and later, FID/VID on K8 | governor |
+
+It turns the control on with the full range and the balanced preference. For the first two it ends after that. For
+the others it stays and serves `/dev/cpupower`, which `cpupower` uses then:
 
 ```sh
-cpupower                 # range, preference and actual speed of each CPU
+cpupower                 # range, preference and speed of each CPU
 cpupower performance     # or balanced, powersave, 0..255
 ```
 
-The registers are written through `kDevMapCpuRegWrite` (superuser), which accepts only the few registers of
-this interface (`msr_writable()` in `hal/common/x86_cpu.h`).
+The boot log has one line with the method, and in brackets the reason when an object of the firmware was not used.
 
-Older CPUs stay at the speed the firmware chose: P-states through `_PSS` are not implemented, nor is
-CPPC through `_CPC` on CPUs without the registers.
+### Firmware objects
+
+- `Processors` in `power/cpu/processor.cc` is the only place that tells the firmware what the OS can do: `_PDC` or `_OSC` of
+  each processor, and `\_SB._OSC` for `_CPC`. It runs once, before `_CST`, `_PSS` and `_CPC` are read.
+- CPUs that `_PSD` couples in software change together, and `SW_ANY` is treated like `SW_ALL`. On AMD before family 19h
+  `_PSD` is ignored for the P-state MSRs, since the hardware coordinates them. Without `_PSD`, K8 cores of a package are one domain.
+- `_PPC` limits the range. `Notify(cpu, 0x80)` makes the driver read it again and answer with `_OST`.
+- PCC: subspace types 0 to 2, polled, within the turnaround time and command rate the PCCT asks for. The CPUs of a channel share
+  the commands: turning 32 CPUs on takes as many as one CPU.
+
+### Governor
+
+Every 30 ms it takes the busy share of each CPU from `/proc/cpuidle` and asks for the lowest speed at which the work
+would fill 75 % of the time (60 to 90 % by preference). A CPU that was busy for 95 % gets the highest speed, because nothing tells
+how much it could use. The higher need of the last two intervals counts, so one quiet interval does not slow a CPU down.
+A domain follows its busiest CPU. APERF and MPERF correct the load of a CPU above its nominal speed. They are only
+read on CPUs that were busy for a quarter of the interval: a read is an IPI, which would wake an idle one.
+
+An idle machine is not woken for it. Once all CPUs are at the lowest speed, only new load can change anything, so the
+driver waits with a lazy timeout. The load until then is of an unknown length, so a short interval of 10 ms follows before
+the next decision. At preference 0 the speed is fixed and the driver has no timeout at all.
+
+The interval grows when the PCC command rate or the latency in `_PSS` ask for it. A change that fails is tried again;
+after 10 failures in a row the CPUs of that domain are given up, with a line in the kernel log.
+
+### Checks on values
+
+A wrong voltage can damage a K8 or K10, so there are two checks:
+
+- The driver only writes control values that `_PSS` lists and `_PPC` allows. The FID and VID of K8 must also agree with the frequency in
+  `_PSS`, and their steps follow AMD's manuals 26094 and 32559 (`K8Transition` in `power/cpu/pstate.cc`).
+- The kernel (`msr_writable()` in `hal/common/x86_cpu.h`, `msr_value_ok()` in `hal/common/x86_pstate.h`) accepts the few registers of these
+  interfaces. `PStateCtl` takes numbers up to `PstateMaxVal`. `FIDVID_CTL` takes one step the hardware allows at a time: no change pending,
+  either FID or VID, not beyond `MaxFID` and `MaxVID`. `IA32_PERF_CTL` keeps its upper bits. The kernel cannot know which ratio and
+  voltage belong together on Intel.
+
+### Limits
+
+- Nothing of `_CPC` and `_PSS` has run on real hardware yet.
+- PCC subspace types 3 to 5 and functional fixed hardware other than the allowed MSRs are refused, also on ARM.
+- 64-bit kernels without HPET use the cycle counter as the clock. `_PSS` is not used there on CPUs whose counter follows the speed.
+- K8 with an I/O port in `_PCT`, and tables with more than one K8 state below 1600 MHz, are refused.
+- `_PCT` of the first processor counts for all. `_CPC` has to work on all processors, or none of it is used.
+- All CPUs have the same preference.
 
 ## Tests
 
 - `tasktest` in the boot test: the quietest CPU may wake up 50 times a second at most. A tick would wake it 100 times.
+- `tasktest`: a lazy timeout ends while a CPU has work.
 - `scripts/test-acpi.cc`: which idle states are taken on different CPUs.
+- `scripts/test-cpu-speed.cc`, a part of it: registers and PCC against a modelled platform, the K8 steps against a CPU model that checks
+  the rules of the manual and the filter of the kernel, limits, domains, failures and the decisions of the governor.
+- QEMU with extra SSDTs: `_PSS` on the scratch register of COM1, `_CPC` with and without autonomous selection on the HPET interrupt
+  routes, `_PPC` changed with a `Notify`, and a PCC channel without a platform, after which `_PSS` is used. QEMU has no P-state MSRs.
 - aarch64 in QEMU with `idle-states` added to its device tree (`-dtb`). QEMU does not power CPUs down, so the resume
   path was tested by turning CPUs off and on again at its entry.
 - MWAIT states beyond `C1`, HWP and CPPC have not run on real hardware yet.
@@ -86,3 +146,6 @@ What still wakes an idle machine:
 
 `/proc/cpuidle` counts the wakeups of each CPU (`wake=`), `/proc/perf` the switches to each task. A remote shell that
 reads them adds wakeups of its own.
+
+Before these changes, with 2 CPUs (KVM), idle at the text shell for 22 s: 893 wakeups with autonomous `_CPC`, where the
+driver has no timeout, 1087 with `_PSS` and the governor, and 2622 with an ordinary timeout in its place.

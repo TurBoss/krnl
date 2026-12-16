@@ -2013,6 +2013,10 @@ unsigned int sleep(unsigned int seconds) {
 void* mmap(void* /*addr*/, size_t length, int prot, int flags, int /*fd*/, off_t /*offset*/) {
     if (length == 0) return MAP_FAILED;
     const size_t aligned = (length + 4095u) & ~static_cast<size_t>(4095u);
+    if (aligned < length || aligned > 0xFFFFFFFFu) { // the length of a request has 32 bits
+        errno = ENOMEM;
+        return MAP_FAILED;
+    }
     uint32_t kprot = 0;
     if (prot & PROT_READ)  kprot |= abi::kProtRead;
     if (prot & PROT_WRITE) kprot |= abi::kProtWrite;
