@@ -166,6 +166,19 @@ constexpr Insn shl_a(uint8_t areg, uint8_t a, uint32_t cnt) { // $a(areg) = $r(a
 }
 constexpr Insn nop() { return W(0xf0000001, 0xe0000000); }
 
+// --- geometry programs (Mesa nv50 emitPFETCH / emitLOAD / emitOUT): a[v] holds the address of vertex v of the
+// primitive, a[$a + slot] then reads input slot `slot` of the vertex at $a; a[6] is the primitive id ---
+inline constexpr uint32_t kGpPrimIdWord = 6;
+constexpr Insn pfetch_a(uint8_t areg, uint32_t v) { return normal((areg & 7u) << 2 | (v & 0x7fu) << 9, 0xc0200000); } // shl $a a[v] 0
+constexpr Insn ld_a_rel(uint8_t d, uint32_t word, uint8_t areg) { // b32 a[$a + word * 4]
+    return field(normal((word & 0x7fu) << 9 | (areg & 3u) << 26, 0x0423c000u | (areg & 4u)), kPosD, d);
+}
+constexpr Insn ld_a_vtx(uint8_t d, uint32_t slot, uint8_t areg) {
+    return field(normal(0x11800000 | (slot & 0x7fu) << 9 | (areg & 3u) << 26, 0x0423c000u | (areg & 4u)), kPosD, d);
+}
+constexpr Insn gp_emit() { return normal(0xf0000200, 0xc0000000); }
+constexpr Insn gp_restart() { return normal(0xf0000400, 0xc0000000); }
+
 // --- compute (G84+, Mesa emitLOAD / emitSTORE / emitATOM / emitBAR, checked with envydis -O cp) ---
 constexpr Insn ld_s(uint8_t d, uint32_t off, uint8_t areg) { // b32 at s[$a + off], off bytes, 4 aligned
     return field(normal(0x10000000 | (off >> 2 & 0x3fffu) << 9 | (areg & 3u) << 26, 0x4400c000u | (areg & 4u)), kPosD, d);

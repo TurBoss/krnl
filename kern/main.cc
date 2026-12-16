@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "abi/acpi.h"
 #include "abi/hwreg.h"
 #include "abi/isa.h"
 #include "abi/pci.h"
@@ -39,6 +40,13 @@ volatile uint32_t g_smp_sched_ready = 0;
 uint64_t g_tick_interval = 0;
 volatile uint64_t g_timer_ticks = 0;
 volatile uint32_t g_earliest_wake_tick = 0;
+// CPUs without work have no tick. Whoever is awake moves the clock, and of the sleeping ones g_alarm_cpu wakes for
+// the next deadline.
+kern::SpinLock g_clock_lock;  // innermost
+uint64_t g_clock_due = 0;     // timer_now() at the next tick
+uint32_t g_alarm_cpu = kern::CpuSet::kNone;
+uint32_t g_alarm_tick = 0;
+uint32_t g_load_due = 500;    // tick of the next load sample
 // Runnable tasks, sampled every five seconds in units of 1/2048 task.
 uint32_t g_load_avg[3]{};
 uint64_t g_rtc_base_secs = 0;
@@ -121,6 +129,7 @@ constexpr int32_t kBlockedAnyIrq = -2; // Task::blocked_irq: every line the task
 struct IrqClaim {
     uint32_t slot;
     bool pending; // fired since this task last looked
+    bool woken;   // and the task, which waited for it, is about to
 };
 // An interrupt some task has claimed (kern lock held).
 struct IrqLine {
@@ -428,6 +437,7 @@ enum class FdKind : uint8_t {
     kProcArgv    = 37,// Virtual /proc/argv (exact NUL-separated argv block)
     kDevKcons    = 38,// Virtual /dev/kcons (console server's feed of unprinted kernel log text)
     kProcLimits  = 39,// Virtual /proc/limits (sizes derived from the memory: descriptors per task, tasks, pipe memory)
+    kProcCpuidle = 40,// Virtual /proc/cpuidle (idle states of the CPUs and their use; a state can be added by writing an IdleStateSpec)
 };
 
 struct PciDevice {
@@ -1113,7 +1123,8 @@ using kern::Vma;
 using kern::VmaKind;
 static uint32_t g_stack_grows = 0;
 constexpr size_t kServiceQueueMin = 16; // messages, a power of two
-constexpr size_t kPipePages = 4; // a write of up to 4 KiB has to fit
+constexpr size_t kPipePages = 4;
+constexpr uint32_t kPipeBuf = 4096; // PIPE_BUF: writes of up to this size are not split
 
 struct Pipe {
     bool active;
@@ -1162,6 +1173,7 @@ struct ServiceEndpoint {
     bool supports_batch;
     bool terminal;
     bool open_notify; // exact-path server that tracks opens (kServeOpenNotify)
+    bool streaming;   // kServeStreaming
     uint32_t remote_cpu;
     kern::ByteBuf path;
     uint32_t owner_task_idx;
@@ -1213,7 +1225,7 @@ void ServiceEndpoint::free_queue() {
 }
 
 bool service_is_streaming(const ServiceEndpoint& svc) {
-    return str_eq(svc.path.data(), svc.path.size(), "/dev/cons") ||
+    return svc.streaming || str_eq(svc.path.data(), svc.path.size(), "/dev/cons") ||
            str_starts_with(svc.path.data(), svc.path.size(), "/dev/tty") ||
            str_starts_with(svc.path.data(), svc.path.size(), "/dev/hid") ||
            str_starts_with(svc.path.data(), svc.path.size(), "/dev/pty") ||
@@ -1305,6 +1317,7 @@ struct Task {
     uint32_t switches;
     int8_t nice;
     uint8_t time_slice;
+    bool computes; // a timer tick has passed since it last waited
     int32_t running_on_cpu;
     uint32_t last_cpu;
     hal::VirtAddr blocked_futex_va; // in shared memory offset | 1, 0 = none
@@ -1346,6 +1359,7 @@ public:
 };
 TaskTable g_tasks;
 kern::TaskSet g_timed;       // slots that may have a timeout, an alarm or a sleep
+kern::TaskSet g_woken;       // tasks that have finished waiting and not run since: they go first, once
 kern::TaskSet g_unreclaimed; // slots of exited processes that still have their memory
 kern::TaskSet g_in_state[5]; // slots by TaskState, written by set_state() under the kern lock
 
@@ -1377,6 +1391,9 @@ void Task::set_state(TaskState s) {
         wait_kind = WaitOn::kNothing;
     }
     if (s == state) return;
+    // A wait that ended before the CPU was given up is no wakeup.
+    if (s == TaskState::kRunnable && state == TaskState::kBlocked && running_on_cpu == -1) g_woken.set(slot);
+    else g_woken.clear(slot);
     g_in_state[static_cast<size_t>(state)].clear(slot);
     __atomic_store_n(reinterpret_cast<uint8_t*>(&state), static_cast<uint8_t>(s), __ATOMIC_RELEASE);
     g_in_state[static_cast<size_t>(s)].set(slot);
@@ -1573,7 +1590,10 @@ size_t arg_max_bytes() {
 }
 
 struct alignas(64) PerCpu {
-    size_t current_idx = kNoTask;
+    volatile uint32_t need_resched = 0; // in a cache line of its own, a sleeping CPU may watch it
+    volatile uint32_t watching = 0;     // it does: a write wakes it, no IPI needed
+    alignas(64) size_t current_idx = kNoTask;
+    size_t robin_idx = kNoTask; // the last task pick_ready() chose
     uint32_t switches = 0;
     uint32_t ticks = 0;
     uint32_t syscalls = 0;
@@ -1581,10 +1601,14 @@ struct alignas(64) PerCpu {
     uint32_t tlb_flushes = 0;
     volatile uint32_t online = 0;
     volatile uint32_t idle = 0; // waiting in schedule_next(); g_idle_cpus also drops CPUs already chosen for a task
-    volatile uint32_t need_resched = 0;
     volatile uint32_t tlb_req = 0; // flushes asked for, tlb_ack follows it
     volatile uint32_t tlb_ack = 0;
     uint64_t tick_deadline = 0;
+    uint64_t timer_at = 0;         // what the timer is set for
+    bool ticking = false;          // the timer is set for the next tick
+    uint64_t idle_since = 0;       // g_timer_ticks
+    uint32_t idle_ticks = 0;       // spent in finished idle periods
+    uint32_t wakeups = 0;          // from idle, also without work
     uint32_t smt_next = 0;         // ring of the online threads of this core
     InterCoreRing to_cpu{};
     uint32_t reply_val = 0;
@@ -1594,6 +1618,7 @@ struct alignas(64) PerCpu {
     volatile uint32_t reg_req_seq = 0;
     volatile uint32_t reg_ack_seq = 0;
     uint32_t reg_num = 0;
+    bool reg_write = false;
     int32_t reg_rc = 0;
     uint64_t reg_val = 0;
 };
@@ -1678,8 +1703,8 @@ inline void service_cpu_reg_request(hal::CpuId cpu_id) {
     PerCpu& pc = g_per_cpu[cpu_id];
     const uint32_t req = __atomic_load_n(&pc.reg_req_seq, __ATOMIC_ACQUIRE);
     if (req == __atomic_load_n(&pc.reg_ack_seq, __ATOMIC_RELAXED)) return;
-    uint64_t v = 0;
-    pc.reg_rc = g_hal->cpu_reg_read(pc.reg_num, &v);
+    uint64_t v = pc.reg_val;
+    pc.reg_rc = pc.reg_write ? g_hal->cpu_reg_write(pc.reg_num, v) : g_hal->cpu_reg_read(pc.reg_num, &v);
     pc.reg_val = v;
     __atomic_store_n(&pc.reg_ack_seq, req, __ATOMIC_RELEASE);
 }
@@ -1937,9 +1962,10 @@ uint32_t pick_idle_cpu(const Task& t, bool whole_core_only = false) {
     return near_thread != kern::CpuSet::kNone ? near_thread : thread;
 }
 
+// Makes CPU c look for work.
 void kick_cpu(uint32_t c) {
-    __atomic_store_n(&g_per_cpu[c].need_resched, 1u, __ATOMIC_RELEASE);
-    g_hal->ipi_send(c);
+    __atomic_store_n(&g_per_cpu[c].need_resched, 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&g_per_cpu[c].watching, __ATOMIC_SEQ_CST) == 0u) g_hal->ipi_send(c);
 }
 
 void kick_idle_cpu_for(size_t task_idx) {
@@ -1995,14 +2021,23 @@ inline bool task_eligible_for_cpu(size_t idx, hal::CpuId cpu) {
     return affinity(t).test(cpu);
 }
 
-// Lock-free hint for an idle CPU: something to run here, or another CPU asked for a look. May be stale, so the
-// caller decides again under the kern lock; a missed change is seen at the next tick.
+bool deadline_due() {
+    const uint32_t earliest = __atomic_load_n(&g_earliest_wake_tick, __ATOMIC_ACQUIRE);
+    return earliest != 0u && static_cast<uint32_t>(g_timer_ticks) >= earliest;
+}
+
+// A ready task that no CPU runs.
+bool waits_for_cpu(const Task& t) {
+    return !__atomic_load_n(&t.stopped, __ATOMIC_RELAXED) && __atomic_load_n(&t.running_on_cpu, __ATOMIC_ACQUIRE) == -1;
+}
+
+// Lock-free hint for an idle CPU: something to run here, a deadline, or another CPU asked for a look. May be
+// stale, so the caller decides again under the kern lock.
 bool idle_cpu_has_work(hal::CpuId cpu) {
-    if (__atomic_load_n(&g_per_cpu[cpu].need_resched, __ATOMIC_ACQUIRE) != 0u) return true;
+    if (__atomic_load_n(&g_per_cpu[cpu].need_resched, __ATOMIC_ACQUIRE) != 0u || deadline_due()) return true;
+    if (__atomic_load_n(&g_kcons_pending, __ATOMIC_ACQUIRE) != 0u && __atomic_load_n(&g_kcons_waiting, __ATOMIC_ACQUIRE)) return true;
     for (uint32_t i : tasks_in(TaskState::kRunnable)) {
-        const Task& t = g_tasks[i];
-        if (!__atomic_load_n(&t.stopped, __ATOMIC_RELAXED) &&
-            __atomic_load_n(&t.running_on_cpu, __ATOMIC_ACQUIRE) == -1 && affinity(t).test(cpu)) return true;
+        if (waits_for_cpu(g_tasks[i]) && affinity(g_tasks[i]).test(cpu)) return true;
     }
     return false;
 }
@@ -2234,6 +2269,171 @@ inline uint8_t slice_for_nice(int8_t nice) {
 }
 
 
+// Counts the ticks since the last call, on any CPU.
+void advance_clock() {
+    const uint64_t now = g_hal->timer_now();
+    if constexpr (sizeof(uintptr_t) == 8) {
+        if (now < __atomic_load_n(&g_clock_due, __ATOMIC_ACQUIRE)) return;
+    }
+    kern::SpinLockGuard guard(g_clock_lock);
+    if (now < g_clock_due) return;
+    const uint64_t passed = abi::divmod_u64_u32(now - g_clock_due, static_cast<uint32_t>(g_tick_interval)) + 1u;
+    g_timer_ticks = g_timer_ticks + passed;
+    const uint64_t due = g_clock_due + passed * g_tick_interval;
+    if constexpr (sizeof(uintptr_t) == 8) __atomic_store_n(&g_clock_due, due, __ATOMIC_RELEASE);
+    else g_clock_due = due;
+}
+
+// The first tick that comes no earlier than ms milliseconds from now.
+uint64_t tick_after_ms(uint64_t ms) {
+    advance_clock();
+    const uint64_t until = g_hal->timer_now() + abi::divmod_u64_u32(ms * g_tick_interval, 10u);
+    kern::SpinLockGuard guard(g_clock_lock);
+    if (until <= g_clock_due) return g_timer_ticks + 1u;
+    return g_timer_ticks + 1u +
+           abi::divmod_u64_u32(until - g_clock_due + g_tick_interval - 1u, static_cast<uint32_t>(g_tick_interval));
+}
+
+void set_timer(PerCpu& pc, uint64_t at) {
+    pc.timer_at = at;
+    g_hal->timer_set_next(at);
+}
+
+// Sets the timer of this CPU for the next tick and returns how many have passed since the last one.
+uint32_t arm_next_tick(PerCpu& pc) {
+    const uint64_t now = g_hal->timer_now();
+    uint32_t passed = 1;
+    pc.tick_deadline += g_tick_interval;
+    if (now >= pc.tick_deadline) {
+        const uint64_t missed = abi::divmod_u64_u32(now - pc.tick_deadline, static_cast<uint32_t>(g_tick_interval)) + 1u;
+        pc.tick_deadline += missed * g_tick_interval;
+        passed += static_cast<uint32_t>(missed);
+    }
+    set_timer(pc, pc.tick_deadline);
+    return passed;
+}
+
+void start_ticks(uint32_t cpu) {
+    PerCpu& pc = g_per_cpu[cpu];
+    {
+        kern::SpinLockGuard guard(g_clock_lock);
+        if (g_alarm_cpu == cpu) g_alarm_cpu = kern::CpuSet::kNone; // deadlines are checked at every tick
+    }
+    pc.tick_deadline = g_hal->timer_now() + g_tick_interval;
+    pc.ticking = true;
+    set_timer(pc, pc.tick_deadline);
+}
+
+// Whether another sleeping CPU wakes for the next deadline, or a later one only.
+bool alarm_covers(uint32_t earliest) {
+    return earliest == 0u || (g_alarm_cpu != kern::CpuSet::kNone && g_alarm_tick <= earliest);
+}
+
+// Stops the tick of this idle CPU. Its timer is set for the next deadline unless another sleeping CPU has it.
+void arm_idle_timer(uint32_t cpu) {
+    constexpr uint32_t kLongestSleep = 20u * 100u; // ticks; 32-bit counters need a look at times
+    advance_clock();
+    const uint32_t earliest = __atomic_load_n(&g_earliest_wake_tick, __ATOMIC_ACQUIRE);
+    uint64_t at = 0;
+    {
+        kern::SpinLockGuard guard(g_clock_lock);
+        const uint32_t now = static_cast<uint32_t>(g_timer_ticks);
+        uint32_t sleep = kLongestSleep;
+        if (g_alarm_cpu == cpu) g_alarm_cpu = kern::CpuSet::kNone;
+        if (earliest > now && !alarm_covers(earliest)) { // one that is due is handled before this CPU sleeps
+            g_alarm_cpu = cpu;
+            g_alarm_tick = earliest;
+            if (earliest - now < sleep) sleep = earliest - now;
+        }
+        at = g_clock_due + (sleep - 1u) * g_tick_interval;
+    }
+    g_per_cpu[cpu].ticking = false;
+    set_timer(g_per_cpu[cpu], at);
+}
+
+// Idle states of the CPUs, shallow ones first, and what each CPU did with them.
+struct IdleChoice {
+    hal::IdleState info{};
+    uint64_t residency = 0; // in timer ticks
+};
+struct IdleUse {
+    uint32_t entries = 0;
+    uint32_t seen = 0;      // decaying count of sleeps this long that no longer state would have suited
+    uint64_t time = 0;
+};
+IdleChoice* g_idle_choices = nullptr;
+IdleUse* g_idle_use = nullptr;  // g_idle_limit per CPU
+uint32_t g_idle_count = 0, g_idle_limit = 0;
+
+uint64_t us_to_timer(uint32_t us) { return abi::divmod_u64_u32(g_boot->timer_freq_hz * us, 1000000u); }
+
+// Takes the states the HAL knows about that are not in the list yet.
+void update_idle_states() {
+    hal::IdleState info{};
+    while (g_hal->idle_state && g_idle_count < g_idle_limit && g_hal->idle_state(g_idle_count, &info)) {
+        g_idle_choices[g_idle_count].info = info;
+        g_idle_choices[g_idle_count].residency = us_to_timer(info.residency_us);
+        __atomic_store_n(&g_idle_count, g_idle_count + 1u, __ATOMIC_RELEASE);
+    }
+}
+
+// The deepest state that pays off before the timer, unless most recent sleeps of this CPU were shorter.
+uint32_t choose_idle_state(const IdleUse* use, uint32_t states, uint64_t until_timer, uint32_t* deepest) {
+    uint32_t best = 0, total = 0, shorter = 0;
+    for (uint32_t i = 0; i < states; ++i) {
+        if (g_idle_choices[i].residency <= until_timer) best = i;
+        total += use[i].seen;
+    }
+    *deepest = best;
+    for (uint32_t i = 0; i < best; ++i) {
+        shorter += use[i].seen;
+        if (shorter * 2u > total) return i;
+    }
+    return best;
+}
+
+void count_idle(IdleUse* use, uint32_t states, uint32_t state, uint64_t slept) {
+    ++use[state].entries;
+    use[state].time += slept;
+    uint32_t suited = 0;
+    for (uint32_t i = 0; i < states; ++i) {
+        use[i].seen -= use[i].seen >> 3;
+        if (g_idle_choices[i].residency <= slept) suited = i;
+    }
+    use[suited].seen += 1024u;
+}
+
+void sleep_once(hal::CpuId cpu) {
+    PerCpu& pc = g_per_cpu[cpu];
+    const uint32_t states = __atomic_load_n(&g_idle_count, __ATOMIC_ACQUIRE);
+    if (states == 0) {
+        g_hal->wait_for_interrupt();
+        return;
+    }
+    IdleUse* use = g_idle_use + static_cast<size_t>(cpu) * g_idle_limit;
+    const uint64_t from = g_hal->timer_now();
+    uint32_t deepest = 0;
+    const uint32_t state = choose_idle_state(use, states, pc.timer_at > from ? pc.timer_at - from : 0, &deepest);
+    // Without a tick, a sleep that turns out long would stay in the shallow state: look again once it is.
+    if (state < deepest && !pc.ticking) g_hal->timer_set_next(from + 2u * g_idle_choices[deepest].residency);
+    if (g_idle_choices[state].info.watches) __atomic_store_n(&pc.watching, 1u, __ATOMIC_SEQ_CST);
+    if (!idle_cpu_has_work(cpu)) g_hal->idle_enter(state, &pc.need_resched);
+    __atomic_store_n(&pc.watching, 0u, __ATOMIC_SEQ_CST);
+    count_idle(use, states, state, g_hal->timer_now() - from);
+}
+
+// Sleeps until there may be work. Enters and returns without the kern lock and with interrupts masked.
+void wait_for_work(hal::CpuId cpu) {
+    PerCpu& pc = g_per_cpu[cpu];
+    if (!pc.ticking) arm_idle_timer(cpu);
+    while (!idle_cpu_has_work(cpu)) {
+        sleep_once(cpu);
+        ++pc.wakeups;
+        advance_clock();
+        if (!pc.ticking && !alarm_covers(__atomic_load_n(&g_earliest_wake_tick, __ATOMIC_ACQUIRE))) arm_idle_timer(cpu);
+    }
+}
+
 void shutdown_if_finished() {
     if (g_seen_client_task && !any_client_alive() && !any_pending_service_msgs() && !any_server_runnable()) {
         static bool started = false;
@@ -2287,8 +2487,7 @@ void reap_task(Task& child);
 void interrupt_task(const Task& t) {
     const int32_t cpu = __atomic_load_n(&t.running_on_cpu, __ATOMIC_ACQUIRE);
     if (cpu < 0 || cpu == static_cast<int32_t>(current_cpu()) || !g_hal->ipi_send) return;
-    __atomic_store_n(&g_per_cpu[cpu].need_resched, 1u, __ATOMIC_RELEASE);
-    g_hal->ipi_send(static_cast<hal::CpuId>(cpu));
+    kick_cpu(static_cast<uint32_t>(cpu));
 }
 
 // Drops whatever an ending task waits for.
@@ -2358,13 +2557,36 @@ void task_left_cpu(Task& t) {
     }
 }
 
-// Next task for the CPU: best priority first, then round robin from the old task on. Among the next few
+// Programs make way for woken services at once. Other services finish what they are doing, unless it takes long.
+bool makes_way(const Task& t) { return !t.is_server || t.computes; }
+
+// The next task of g_woken after old_idx that may run on cpu and that ok() accepts.
+template <class Ok>
+size_t pick_woken(hal::CpuId cpu, size_t old_idx, Ok ok) {
+    const uint32_t start = old_idx < g_task_count ? static_cast<uint32_t>(old_idx) + 1u : 0u;
+    for (uint32_t i = g_woken.next(start); i != kern::TaskSet::kNone; i = g_woken.next(i + 1u)) {
+        if (ok(g_tasks[i]) && task_eligible_for_cpu(i, cpu)) return i;
+    }
+    for (uint32_t i = g_woken.next(0); i < start; i = g_woken.next(i + 1u)) {
+        if (ok(g_tasks[i]) && task_eligible_for_cpu(i, cpu)) return i;
+    }
+    return kNoTask;
+}
+
+// Next task for the CPU: best priority first, then round robin after the last one chosen. Among the next few
 // candidates one that last ran here is preferred; the old task only runs again when its priority has no other.
-size_t pick_ready(hal::CpuId cpu, size_t old_idx, bool leave) {
+size_t pick_ready(hal::CpuId cpu, size_t old_idx, bool expired, bool leave) {
     constexpr uint32_t kWarmWindow = 32;
-    const uint32_t start = old_idx < g_task_count ? static_cast<uint32_t>(old_idx) : 0u;
+    const size_t last = g_per_cpu[cpu].robin_idx;
+    const uint32_t start = last < g_task_count ? static_cast<uint32_t>(last) : 0u;
+    // A task that a service has interrupted goes on with the rest of its slice.
+    const bool resume = last != old_idx && task_eligible_for_cpu(last, cpu) && g_tasks[last].time_slice != 0;
     for (uint64_t levels = g_ready_levels; levels != 0; levels &= levels - 1u) {
-        const kern::TaskSet& ready = g_ready[__builtin_ctzll(levels)];
+        const int level = __builtin_ctzll(levels);
+        const size_t woken = expired ? kNoTask : pick_woken(cpu, old_idx, [level](const Task& t) { return t.ready_level == level + 1; });
+        if (woken != kNoTask) return woken;
+        if (resume && g_tasks[last].ready_level == level + 1) return last;
+        const kern::TaskSet& ready = g_ready[level];
         size_t found = kNoTask;
         uint32_t seen = 0;
         bool wrapped = false, any = false;
@@ -2392,20 +2614,29 @@ size_t pick_ready(hal::CpuId cpu, size_t old_idx, bool leave) {
 
 // Unified symmetric SMP scheduler: called with g_kern_lock held, returns with g_kern_lock held.
 // Drops g_kern_lock while halted in idle so other CPUs run freely.
+void clock_work();
+
 void schedule_next() {
     const hal::CpuId cpu = current_cpu();
     reclaim_exited_tasks();
     // IPC handoffs donate the remaining slice, so a client/server pair cannot outrun round robin.
     auto switch_to = [&](size_t next_idx, bool donate = false) {
         const size_t old_idx = g_per_cpu[cpu].current_idx;
+        g_woken.clear(static_cast<uint32_t>(next_idx));
         if (next_idx != old_idx) {
             bool left = false;
-            const uint8_t slice_left = (donate && old_idx < g_task_count) ? g_tasks[old_idx].time_slice : 0;
+            uint8_t slice_left = g_tasks[next_idx].time_slice;
+            if (donate) slice_left = old_idx < g_task_count ? g_tasks[old_idx].time_slice : 0;
+            if (old_idx < g_task_count && !g_tasks[old_idx].runnable()) { // waiting ends a slice
+                g_tasks[old_idx].time_slice = 0;
+                g_tasks[old_idx].computes = false;
+            }
             if (old_idx < g_task_count && g_tasks[old_idx].running_on_cpu == static_cast<int32_t>(cpu)) {
                 g_tasks[old_idx].running_on_cpu = -1;
                 left = true;
             }
             g_per_cpu[cpu].current_idx = next_idx;
+            if (!g_per_cpu[cpu].ticking) start_ticks(cpu);
             g_tasks[next_idx].running_on_cpu = static_cast<int32_t>(cpu);
             g_tasks[next_idx].last_cpu = cpu;
             g_tasks[next_idx].time_slice = slice_left ? slice_left : slice_for_nice(g_tasks[next_idx].nice);
@@ -2430,6 +2661,12 @@ void schedule_next() {
         const size_t old_idx = g_per_cpu[cpu].current_idx;
         // An expired slice goes to round robin; IPC preferences would hand the CPU straight back.
         const bool expired = old_idx < g_task_count && g_tasks[old_idx].runnable() && g_tasks[old_idx].time_slice == 0;
+        // 0. Woken services, such as drivers with an interrupt. They use up the slice, so programs get their turn.
+        const size_t woken = expired ? kNoTask : pick_woken(cpu, old_idx, [](const Task& t) { return t.is_server; });
+        if (woken != kNoTask) {
+            switch_to(woken, true);
+            return;
+        }
         // 1. Direct IPC handoff (L4-style fast path) if eligible on this CPU.
         if (!expired && g_handoff_target < g_task_count) {
             const size_t target = g_handoff_target;
@@ -2462,9 +2699,11 @@ void schedule_next() {
         }
         // 3. Priority + cache-warm affinity + round-robin load balancing across all online CPUs.
         const bool leave = expired && smt_should_move(g_tasks[old_idx], cpu);
-        const size_t best_idx = pick_ready(cpu, old_idx, leave);
+        const size_t best_idx = pick_ready(cpu, old_idx, expired, leave);
         if (best_idx != kNoTask) {
-            switch_to(best_idx);
+            const bool head_start = !expired && g_woken.test(static_cast<uint32_t>(best_idx));
+            if (!head_start) g_per_cpu[cpu].robin_idx = best_idx;
+            switch_to(best_idx, head_start);
             return;
         }
         // No runnable task eligible for this CPU: release current task, drop g_kern_lock, and sleep.
@@ -2474,28 +2713,23 @@ void schedule_next() {
         g_hal->task_set_current(nullptr, hal::kInvalidAspace);
         if (left && g_tasks[old_idx].ending) {
             task_left_cpu(g_tasks[old_idx]);
-            if (pick_ready(cpu, kNoTask, false) != kNoTask) continue; // its end may have made another task ready
+            if (pick_ready(cpu, kNoTask, false, false) != kNoTask) continue; // its end may have made another task ready
         }
         if (old_idx < g_task_count && g_tasks[old_idx].runnable()) kick_idle_cpu_for(old_idx);
         shutdown_if_finished();
-        if (g_hal->wait_for_interrupt) {
-            __atomic_store_n(&g_per_cpu[cpu].need_resched, 0u, __ATOMIC_RELEASE);
-            __atomic_store_n(&g_per_cpu[cpu].idle, 1u, __ATOMIC_RELEASE);
-            if (g_online_cpus.test(cpu)) g_idle_cpus.set(cpu);
-            kern_lock_release();
-            // Ticks wake every idle CPU: only the boot CPU, which also looks for shutdown, always takes the lock.
-            do {
-                g_hal->wait_for_interrupt();
-            } while (cpu != g_boot->boot_cpu_id && !idle_cpu_has_work(cpu));
-            kern_lock_acquire();
-            g_idle_cpus.clear(cpu);
-            __atomic_store_n(&g_per_cpu[cpu].idle, 0u, __ATOMIC_RELEASE);
-        } else {
-            kern_lock_release();
-            service_pending_tlb_shootdown(cpu);
-            kern::cpu_relax();
-            kern_lock_acquire();
-        }
+        // Whoever made other tasks ready may have left them to CPUs that sleep now.
+        for (uint32_t i : tasks_in(TaskState::kRunnable)) if (waits_for_cpu(g_tasks[i])) kick_idle_cpu_for(i);
+        __atomic_store_n(&g_per_cpu[cpu].need_resched, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_per_cpu[cpu].idle, 1u, __ATOMIC_RELEASE);
+        g_per_cpu[cpu].idle_since = g_timer_ticks;
+        if (g_online_cpus.test(cpu)) g_idle_cpus.set(cpu);
+        kern_lock_release();
+        wait_for_work(cpu);
+        kern_lock_acquire();
+        g_idle_cpus.clear(cpu);
+        g_per_cpu[cpu].idle_ticks += static_cast<uint32_t>(g_timer_ticks - g_per_cpu[cpu].idle_since);
+        __atomic_store_n(&g_per_cpu[cpu].idle, 0u, __ATOMIC_RELEASE);
+        clock_work();
     }
 }
 
@@ -2544,6 +2778,7 @@ int32_t handle_serve(Task* t, const abi::Sqe& sqe) {
     svc.is_prefix = (sqe.op_flags & abi::kServePrefix) != 0;
     svc.supports_batch = (sqe.op_flags & abi::kServeBatch) != 0;
     svc.terminal = (sqe.op_flags & abi::kServeTerminal) != 0;
+    svc.streaming = (sqe.op_flags & abi::kServeStreaming) != 0;
     svc.open_notify = !svc.is_prefix && (sqe.op_flags & abi::kServeOpenNotify) != 0;
     svc.active = true;
     return static_cast<int32_t>(i);
@@ -2975,6 +3210,9 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (str_eq(resolved, resolved_len, "/proc/limits")) {
         return alloc_fd(t, FdKind::kProcLimits, 0, sqe.op_flags);
     }
+    if (str_eq(resolved, resolved_len, "/proc/cpuidle")) {
+        return alloc_fd(t, FdKind::kProcCpuidle, 0, sqe.op_flags);
+    }
     if (str_eq(resolved, resolved_len, "/proc/loadavg")) {
         return alloc_fd(t, FdKind::kProcLoadAvg, 0, sqe.op_flags);
     }
@@ -3357,6 +3595,15 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         kwrite_buf(line, n);
         return static_cast<int32_t>(n);
     }
+    if (fd.kind == FdKind::kProcCpuidle) {
+        hal::IdleStateSpec spec{};
+        if ((t->caps & kCapSuper) == 0) return abi::kErrPerm;
+        if (sqe.len != sizeof(spec) || !copy_from_user(&spec, static_cast<hal::VirtAddr>(sqe.addr), sizeof(spec))) return abi::kErrInval;
+        spec.name[sizeof(spec.name) - 1u] = '\0';
+        if (!g_hal->idle_state_add || !g_hal->idle_state_add(spec)) return abi::kErrInval;
+        update_idle_states();
+        return static_cast<int32_t>(sizeof(spec));
+    }
     if (fd.kind == FdKind::kProcPerf) {
         char cmd[32]{};
         size_t clen = 0;
@@ -3558,7 +3805,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             src_va = sva + static_cast<hal::VirtAddr>(sqe.offset);
         }
         const uint32_t avail = p.space();
-        if (n > avail) n = avail;
+        if (n > avail) n = n <= kPipeBuf ? 0 : avail;
         if (n == 0) {
             // A producer may fill the pipe before the shell has spawned the
             // next stage on another CPU. Wake on a read or last reader close.
@@ -3833,10 +4080,11 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 g_cow_faults, g_demand_faults, g_online_cpu_count,
                 static_cast<unsigned long long>(__atomic_load_n(&g_kern_lock_spins, __ATOMIC_RELAXED)));
         for (uint32_t c = g_online_cpus.next(0); c != kern::CpuSet::kNone; c = g_online_cpus.next(c + 1u)) {
-            out.fmt("cpu%u t=%u sw=%u sys=%u ipi=%u idle=%u\n",
+            const bool idle = __atomic_load_n(&g_per_cpu[c].idle, __ATOMIC_RELAXED) != 0u;
+            const uint32_t idle_ticks = g_per_cpu[c].idle_ticks + (idle ? static_cast<uint32_t>(g_timer_ticks - g_per_cpu[c].idle_since) : 0u);
+            out.fmt("cpu%u t=%u sw=%u sys=%u ipi=%u idle=%u it=%u wake=%u\n",
                     c, g_per_cpu[c].ticks, g_per_cpu[c].switches, g_per_cpu[c].syscalls,
-                    g_per_cpu[c].ipi_count,
-                    static_cast<uint32_t>(__atomic_load_n(&g_per_cpu[c].idle, __ATOMIC_RELAXED)));
+                    g_per_cpu[c].ipi_count, idle ? 1u : 0u, idle_ticks, g_per_cpu[c].wakeups);
         }
         for (size_t i = 0; i < g_task_count; ++i) {
             if (g_tasks[i].state == TaskState::kUnused || g_tasks[i].state == TaskState::kExited) continue;
@@ -4055,6 +4303,24 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             out.fmt("%u.%02u", hundredths / 100, hundredths % 100);
         }
         out += "\n";
+        return emit_read_result(sqe, out.c_str(), out.size());
+    }
+    if (fd.kind == FdKind::kProcCpuidle) {
+        kern::String out;
+        for (uint32_t i = 0; i < g_idle_count; ++i) {
+            const hal::IdleState& st = g_idle_choices[i].info;
+            out.fmt("state%u %s latency_us=%u residency_us=%u%s\n", i, st.name, st.latency_us, st.residency_us, st.watches ? " watches" : "");
+        }
+        const uint32_t khz = static_cast<uint32_t>(abi::divmod_u64_u32(g_boot->timer_freq_hz, 1000u));
+        for (uint32_t c = g_online_cpus.next(0); c != kern::CpuSet::kNone; c = g_online_cpus.next(c + 1u)) {
+            out.fmt("cpu%u wake=%u", c, g_per_cpu[c].wakeups);
+            for (uint32_t i = 0; i < g_idle_count; ++i) {
+                const IdleUse& u = g_idle_use[static_cast<size_t>(c) * g_idle_limit + i];
+                out.fmt(" %s=%u/%llums", g_idle_choices[i].info.name, u.entries,
+                        static_cast<unsigned long long>(abi::divmod_u64_u32(u.time, khz ? khz : 1u)));
+            }
+            out += '\n';
+        }
         return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kProcLimits) {
@@ -4284,7 +4550,8 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                     g_boot->acpi_ecam_end_bus,
                     static_cast<unsigned long long>(g_boot->acpi_pm1a_cnt));
             if (g_boot->acpi_s5_valid) out.fmt(" s5=%u", g_boot->acpi_s5_typa);
-            out.fmt(" aml_objs=%u prt=%u\n", g_boot->acpi_aml_nodes, g_boot->acpi_prt_count);
+            out.fmt(" aml_objs=%u prt=%u rsdp=0x%llx\n", g_boot->acpi_aml_nodes, g_boot->acpi_prt_count,
+                    static_cast<unsigned long long>(g_boot->acpi_rsdp));
         } else {
             out.fmt("acpi=none cpus=%u\n", g_boot->cpu_count);
         }
@@ -4777,7 +5044,7 @@ uint16_t poll_fd(const FdEntry& fd) {
         if (p.write_open == 0) rev |= abi::kPollHup;
     };
     auto writable = [&](const Pipe& p, bool room_needs_reader) {
-        if (p.space() > 0 && (!room_needs_reader || p.read_open > 0)) rev |= abi::kPollOut;
+        if (p.space() >= kPipeBuf && (!room_needs_reader || p.read_open > 0)) rev |= abi::kPollOut;
         if (p.read_open == 0) rev |= abi::kPollHup;
     };
     if (fd.kind == FdKind::kPipeRead || fd.kind == FdKind::kPipeWrite || fd.kind == FdKind::kSocket) {
@@ -4873,19 +5140,22 @@ int32_t dequeue_ipc_msg(uint32_t endpoint, hal::VirtAddr dst) {
     return static_cast<int32_t>(sizeof(msg));
 }
 
-// Shared lines unmask once every owner serviced its device since the last interrupt. An owner that does not
-// wait may have nothing to service, so they also open early, but seldom enough to bound an interrupt storm.
+// Shared lines unmask once every owner serviced its device since the last interrupt, at least those it woke. One
+// that did not wait may have nothing to service: lines open without it, but seldom enough to bound an interrupt storm.
 void irq_unmask_if_serviced(uint32_t irq) {
-    bool outstanding = false;
+    bool outstanding = false, woken = false;
     IrqLine& line = g_irq_lines[irq];
-    for (const IrqClaim& c : line.claims) outstanding |= c.pending;
+    for (const IrqClaim& c : line.claims) {
+        outstanding |= c.pending;
+        woken |= c.pending && c.woken;
+    }
     const uint64_t grace_end = line.fire_tick + kIrqShareGraceTicks;
     if (outstanding && g_timer_ticks < grace_end) {
         if (line.early_tick != g_timer_ticks) {
             line.early_tick = g_timer_ticks;
             line.early = 0;
         }
-        if (line.early >= kIrqEarlyPerTick && (line.held || g_held_irqs.push_back(irq))) {
+        if ((woken || line.early >= kIrqEarlyPerTick) && (line.held || g_held_irqs.push_back(irq))) {
             line.held = true;
             note_timer_deadline(grace_end);
             return;
@@ -4917,7 +5187,7 @@ uint64_t irq_release_held() {
 bool irq_consume(uint32_t irq, uint32_t slot) {
     IrqClaim* c = irq_claim(irq, slot);
     if (!c || !c->pending) return false;
-    c->pending = false;
+    c->pending = c->woken = false;
     irq_unmask_if_serviced(irq);
     return true;
 }
@@ -5015,8 +5285,7 @@ int32_t handle_ipc_recv(Task* t, const abi::Sqe& sqe) {
         if (!timed) {
             t->sleep_until_tick = 0;
         } else if (t->sleep_until_tick == 0 || t->sleep_op != sqe.opcode) {
-            const uint64_t ticks = (sqe.aux[1] + 9u) / 10u; // 100 Hz tick
-            t->sleep_until_tick = g_timer_ticks + ticks;
+            t->sleep_until_tick = tick_after_ms(sqe.aux[1]);
             t->sleep_op = sqe.opcode;
             note_task_deadline(*t, t->sleep_until_tick);
         }
@@ -5251,13 +5520,13 @@ int32_t hw_reg_status(int32_t rc) {
 }
 
 // Runs the HAL CPU register read on `cpu`: directly, or by IPI into its PerCpu mailbox.
-int32_t cpu_reg_read_on(hal::CpuId cpu, uint32_t reg, uint64_t* out) {
-    if (!g_hal->cpu_reg_read) return abi::kErrNotImpl;
+int32_t cpu_reg_on(hal::CpuId cpu, uint32_t reg, uint64_t* val, bool write = false) {
+    if (write ? !g_hal->cpu_reg_write : !g_hal->cpu_reg_read) return abi::kErrNotImpl;
     if (!g_online_cpus.test(cpu)) {
         return abi::kErrNoEnt;
     }
     const hal::CpuId me = current_cpu();
-    if (cpu == me) return hw_reg_status(g_hal->cpu_reg_read(reg, out));
+    if (cpu == me) return hw_reg_status(write ? g_hal->cpu_reg_write(reg, *val) : g_hal->cpu_reg_read(reg, val));
     if (!g_hal->ipi_send) return abi::kErrNotImpl;
     auto poll = [me]() {
         service_pending_tlb_shootdown(me);
@@ -5265,7 +5534,7 @@ int32_t cpu_reg_read_on(hal::CpuId cpu, uint32_t reg, uint64_t* out) {
     };
     g_cpu_reg_lock.lock_polling(poll);
     PerCpu& pc = g_per_cpu[cpu];
-    pc.reg_num = reg;
+    pc.reg_num = reg, pc.reg_write = write, pc.reg_val = *val;
     const uint32_t seq = pc.reg_req_seq + 1u;
     __atomic_store_n(&pc.reg_req_seq, seq, __ATOMIC_RELEASE);
     g_hal->ipi_send(cpu);
@@ -5278,7 +5547,7 @@ int32_t cpu_reg_read_on(hal::CpuId cpu, uint32_t reg, uint64_t* out) {
         }
     }
     const int32_t rc = done ? hw_reg_status(pc.reg_rc) : abi::kErrTimedOut;
-    if (done) *out = pc.reg_val;
+    if (done) *val = pc.reg_val;
     g_cpu_reg_lock.unlock();
     return rc;
 }
@@ -5355,7 +5624,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
         if (sqe.op_flags == abi::kDevMapCpuReg) {
             if (sqe.len < sizeof(uint64_t)) return abi::kErrInval;
             uint64_t v = 0;
-            rc = cpu_reg_read_on(static_cast<hal::CpuId>(sqe.aux[0]), static_cast<uint32_t>(sqe.aux[1]), &v);
+            rc = cpu_reg_on(static_cast<hal::CpuId>(sqe.aux[0]), static_cast<uint32_t>(sqe.aux[1]), &v);
             if (rc == abi::kErrOk && !copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &v, sizeof(v))) {
                 rc = abi::kErrPerm;
             }
@@ -5591,8 +5860,29 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
         return abi::kErrNoEnt;
     }
 
+    if (sqe.op_flags == abi::kDevMapCpuRegWrite) {
+        uint64_t v = 0;
+        if ((t->caps & abi::kCapSuper) == 0) return abi::kErrPerm;
+        if (sqe.len != sizeof(v) || !copy_from_user(&v, static_cast<hal::VirtAddr>(sqe.addr), sizeof(v))) return abi::kErrInval;
+        return cpu_reg_on(static_cast<hal::CpuId>(sqe.aux[0]), static_cast<uint32_t>(sqe.aux[1]), &v, true);
+    }
+    if (sqe.op_flags == abi::kDevMapPhys) {
+        const uint64_t page = g_boot->page_size, pa = sqe.aux[0] & ~(page - 1u);
+        const uint64_t end = (sqe.aux[0] + sqe.aux[1] + page - 1u) & ~(page - 1u);
+        if ((t->caps & abi::kCapSuper) == 0) return abi::kErrPerm;
+        if (sqe.len != sizeof(uint64_t) || sqe.aux[1] == 0 || end <= pa || end - 1u > ~static_cast<hal::PhysAddr>(0)) return abi::kErrInval;
+        for (uint32_t i = 0; i < g_boot->mem_region_count; ++i) {
+            const hal::MemRegion& r = g_boot->mem_regions[i];
+            if (r.kind == hal::kMemUsable && pa < r.base + r.size && r.base < end) return abi::kErrPerm;
+        }
+        hal::VirtAddr va = 0;
+        const int32_t rc = dev_map_alloc(t, static_cast<hal::PhysAddr>(pa), end - pa, hal::kMapDevice, &va);
+        if (rc != abi::kErrOk) return rc;
+        const uint64_t out = static_cast<uint64_t>(va) + (sqe.aux[0] - pa);
+        return copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &out, sizeof(out)) ? abi::kErrOk : abi::kErrPerm;
+    }
     if (sqe.op_flags == 5) {
-        if ((t->caps & kCapConsole) == 0) {
+        if ((t->caps & (kCapConsole | abi::kCapSuper)) == 0) {
             return abi::kErrPerm;
         }
         g_hal->task_grant_io(&t->ctx);
@@ -7104,9 +7394,7 @@ int32_t handle_chdir(Task* t, const abi::Sqe& sqe, bool* should_resched) {
 
 int32_t handle_sleep(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (t->sleep_until_tick == 0) {
-        uint32_t delta_ticks = (sqe.op_flags + 9u) / 10u;
-        if (delta_ticks == 0) delta_ticks = 1;
-        t->sleep_until_tick = g_timer_ticks + static_cast<uint64_t>(delta_ticks);
+        t->sleep_until_tick = tick_after_ms(sqe.op_flags);
         t->sleep_op = sqe.opcode;
         note_task_deadline(*t, t->sleep_until_tick);
     }
@@ -7884,7 +8172,7 @@ int32_t handle_futex_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return abi::kErrOk;
     }
     if (ms != 0 && t->sleep_until_tick == 0) {
-        t->sleep_until_tick = g_timer_ticks + (static_cast<uint64_t>(ms) + 9u) / 10u;
+        t->sleep_until_tick = tick_after_ms(ms);
         t->sleep_op = sqe.opcode;
         note_task_deadline(*t, t->sleep_until_tick);
     }
@@ -8322,7 +8610,7 @@ int32_t handle_irq_claim(Task* t, const abi::Sqe& sqe) {
         c->pending = false;
     } else {
         if (!g_irq_lines.reserve(irq + 1u) || !t->irqs.reserve(t->irqs.size() + 1u) ||
-            !g_irq_lines[irq].claims.push_back(IrqClaim{t->slot, false})) return abi::kErrNoMem;
+            !g_irq_lines[irq].claims.push_back(IrqClaim{t->slot, false, false})) return abi::kErrNoMem;
         t->irqs.push_back(irq);
     }
     return g_hal->irq_enable(irq) ? abi::kErrOk : abi::kErrInval;
@@ -8353,9 +8641,7 @@ int32_t handle_irq_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return 0;
         }
         if (t->sleep_until_tick == 0) {
-            uint32_t delta_ticks = (sqe.op_flags + 9u) / 10u;
-            if (delta_ticks == 0) delta_ticks = 1;
-            t->sleep_until_tick = g_timer_ticks + static_cast<uint64_t>(delta_ticks);
+            t->sleep_until_tick = tick_after_ms(sqe.op_flags);
             t->sleep_op = sqe.opcode;
             note_task_deadline(*t, t->sleep_until_tick);
         }
@@ -8529,9 +8815,7 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             if (sqe.op_flags == 0) {
                 process_of(t).alarm_tick = 0;
             } else {
-                uint32_t dt = (sqe.op_flags + 9u) / 10u;
-                if (dt == 0) dt = 1;
-                process_of(t).alarm_tick = g_timer_ticks + static_cast<uint64_t>(dt);
+                process_of(t).alarm_tick = tick_after_ms(sqe.op_flags);
                 note_task_deadline(process_of(t), process_of(t).alarm_tick);
             }
             return abi::kErrOk;
@@ -9166,53 +9450,120 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
     return static_cast<intptr_t>(processed);
 }
 
-// Arms the tick after the one due, counted from its deadline so delays do not add up. Returns the ticks passed.
-uint32_t arm_next_tick(PerCpu& pc) {
-    const uint64_t now = g_hal->timer_now();
-    uint32_t passed = 1;
-    pc.tick_deadline += g_tick_interval;
-    if (now >= pc.tick_deadline) {
-        const uint64_t missed = abi::divmod_u64_u32(now - pc.tick_deadline, static_cast<uint32_t>(g_tick_interval)) + 1u;
-        pc.tick_deadline += missed * g_tick_interval;
-        passed += static_cast<uint32_t>(missed);
+// Wakes the tasks whose deadline has passed and finds the next one.
+void expire_deadlines() {
+    uint32_t next_earliest = 0u;
+    auto track_wake = [&](uint64_t tk) {
+        if (tk == 0) return;
+        const uint32_t t32 = (tk > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : static_cast<uint32_t>(tk);
+        if (next_earliest == 0u || t32 < next_earliest) next_earliest = t32;
+    };
+    track_wake(irq_release_held());
+    for (uint32_t i : g_timed) {
+        bool woke = false;
+        if (g_tasks[i].state == TaskState::kBlocked &&
+            g_tasks[i].sleep_until_tick != 0 &&
+            g_timer_ticks >= g_tasks[i].sleep_until_tick) {
+            g_tasks[i].blocked_irq = -1;
+            g_tasks[i].set_state(TaskState::kRunnable);
+            woke = true;
+        }
+        if (g_tasks[i].state == TaskState::kBlocked &&
+            g_tasks[i].blocked_deadline_ticks != 0 &&
+            g_timer_ticks >= g_tasks[i].blocked_deadline_ticks) {
+            if (g_tasks[i].blocked_needs_reply) {
+                g_tasks[i].blocked_needs_reply = false;
+                g_tasks[i].blocked_deadline_ticks = 0;
+                g_tasks[i].blocked_req_id = 0;
+                g_tasks[i].blocked_req_owner = 0;
+                g_tasks[i].blocked_xcore = false;
+                g_tasks[i].blocked_space_svc1 = 0;
+                g_tasks[i].pending_ipc_done = true;
+                g_tasks[i].pending_ipc_status = abi::kErrTimedOut;
+                g_tasks[i].set_state(TaskState::kRunnable);
+                woke = true;
+            } else if (g_tasks[i].batch_count > 0) {
+                for (uint8_t k = 0; k < g_tasks[i].batch_count; ++k) {
+                    if (g_tasks[i].batch_req_ids[k] != 0) {
+                        g_tasks[i].batch_results[k] = abi::kErrTimedOut;
+                        g_tasks[i].batch_req_ids[k] = 0;
+                    }
+                }
+                g_tasks[i].batch_done = g_tasks[i].batch_count;
+                g_tasks[i].batch_ready = true;
+                g_tasks[i].blocked_deadline_ticks = 0;
+                g_tasks[i].blocked_req_owner = 0;
+                g_tasks[i].set_state(TaskState::kRunnable);
+                woke = true;
+            }
+        }
+        if (woke) kick_idle_cpu_for(i);
+        Task& t = g_tasks[i];
+        const bool live = t.state == TaskState::kRunnable || t.state == TaskState::kBlocked;
+        if (live && t.alarm_tick != 0 && g_timer_ticks >= t.alarm_tick) {
+            t.alarm_tick = 0;
+            deliver_signal(i, abi::kSigAlrm);
+            kick_idle_cpu_for(i);
+        }
+        bool pending = false;
+        const uint64_t ticks[] = {t.sleep_until_tick, t.blocked_deadline_ticks, t.alarm_tick};
+        for (const uint64_t tick : ticks) {
+            if (!live || tick <= g_timer_ticks) continue;
+            track_wake(tick);
+            pending = true;
+        }
+        if (!pending) g_timed.clear(i);
     }
-    g_hal->timer_set_next(pc.tick_deadline);
-    return passed;
+    __atomic_store_n(&g_earliest_wake_tick, next_earliest, __ATOMIC_RELEASE);
 }
 
-void start_ticks(PerCpu& pc) {
-    pc.tick_deadline = g_hal->timer_now() + g_tick_interval;
-    g_hal->timer_set_next(pc.tick_deadline);
+// Adds the load samples that are due. Without any CPU awake to take them, nothing was running.
+void sample_load() {
+    constexpr uint32_t kPeriod = 500;
+    const uint32_t samples = (static_cast<uint32_t>(g_timer_ticks) - g_load_due) / kPeriod + 1u;
+    g_load_due += samples * kPeriod;
+    uint32_t active = 0;
+    for (uint32_t i : tasks_in(TaskState::kRunnable)) {
+        if (!g_tasks[i].stopped) ++active;
+    }
+    // exp(-5 / period_seconds) in Q11 fixed point.
+    constexpr uint32_t decay[] = {1884, 2014, 2037};
+    for (unsigned i = 0; i < 3; ++i) {
+        for (uint32_t n = 1; n < samples && g_load_avg[i] >= 2048u / (2048u - decay[i]); ++n) g_load_avg[i] = g_load_avg[i] * decay[i] / 2048;
+        g_load_avg[i] = (g_load_avg[i] * decay[i] + 1024) / 2048 + active * (2048 - decay[i]);
+    }
+}
+
+bool load_sample_due() { return static_cast<int32_t>(static_cast<uint32_t>(g_timer_ticks) - __atomic_load_n(&g_load_due, __ATOMIC_RELAXED)) >= 0; }
+
+// What the time brings, on any CPU that is awake (kern lock held).
+void clock_work() {
+    if (deadline_due()) expire_deadlines();
+    if (load_sample_due()) sample_load();
 }
 
 void on_timer_tick() {
     const hal::CpuId cpu = current_cpu();
+    const bool is_boot_cpu = cpu == g_boot->boot_cpu_id;
+    const bool idle = __atomic_load_n(&g_per_cpu[cpu].idle, __ATOMIC_ACQUIRE) != 0u;
+    if (idle && !(is_boot_cpu && g_boot->idle_ticks)) {
+        arm_idle_timer(cpu);
+        service_pending_tlb_shootdown(cpu);
+        return;
+    }
     __atomic_fetch_add(&g_per_cpu[cpu].ticks, 1u, __ATOMIC_RELAXED);
-    const uint32_t passed = arm_next_tick(g_per_cpu[cpu]);
+    (void)arm_next_tick(g_per_cpu[cpu]);
+    advance_clock();
     service_pending_tlb_shootdown(cpu);
 
-    const bool is_boot_cpu = (cpu == g_boot->boot_cpu_id);
-    uint64_t now_tick = 0;
-    bool timer_due = false;
-    bool sample_load = false;
-    if (is_boot_cpu) {
-        now_tick = g_timer_ticks + passed;
-        g_timer_ticks = now_tick;
-        static uint32_t sample_ticks = 0;
-        if (++sample_ticks == 500) {
-            sample_ticks = 0;
-            sample_load = true;
-        }
-        const uint32_t earliest = __atomic_load_n(&g_earliest_wake_tick, __ATOMIC_ACQUIRE);
-        timer_due = (earliest != 0u) && (static_cast<uint32_t>(now_tick) >= earliest);
-    }
-
-    const bool idle = (__atomic_load_n(&g_per_cpu[cpu].idle, __ATOMIC_ACQUIRE) != 0u);
     const size_t cur_idx = __atomic_load_n(&g_per_cpu[cpu].current_idx, __ATOMIC_ACQUIRE);
     constexpr bool ready_mask_lock_free = __atomic_always_lock_free(sizeof(g_ready_services), nullptr);
-    const bool kcons_due = is_boot_cpu && __atomic_load_n(&g_kcons_pending, __ATOMIC_ACQUIRE) != 0u &&
+    const bool kcons_due = __atomic_load_n(&g_kcons_pending, __ATOMIC_ACQUIRE) != 0u &&
                            __atomic_load_n(&g_kcons_waiting, __ATOMIC_ACQUIRE);
-    bool fast_ok = ready_mask_lock_free && !timer_due && !sample_load && !kcons_due;
+    bool fast_ok = ready_mask_lock_free && !deadline_due() && !load_sample_due() && !kcons_due;
+    if (g_idle_cpus.next(0) != kern::CpuSet::kNone) {
+        for (uint32_t i : tasks_in(TaskState::kRunnable)) if (waits_for_cpu(g_tasks[i])) fast_ok = false;
+    }
     if (!idle && cur_idx < kNoTask) {
         __atomic_fetch_add(&g_tasks[cur_idx].cpu_ticks, 1u, __ATOMIC_RELAXED);
         __atomic_fetch_add(&g_pc_users, 1u, __ATOMIC_ACQ_REL);
@@ -9244,6 +9595,7 @@ void on_timer_tick() {
             if constexpr (ready_mask_lock_free) {
                 if (__atomic_load_n(&g_ready_services, __ATOMIC_ACQUIRE) != 0u) fast_ok = false;
             }
+            if (g_woken.next(0) != kern::TaskSet::kNone || !g_tasks[cur_idx].computes) fast_ok = false;
         }
     } else if (!idle) {
         fast_ok = false;
@@ -9254,84 +9606,9 @@ void on_timer_tick() {
 
     KernLockGuard guard;
     kcons_kick_locked();
-    if (is_boot_cpu && timer_due) {
-        uint32_t next_earliest = 0u;
-        auto track_wake = [&](uint64_t tk) {
-            if (tk == 0) return;
-            const uint32_t t32 = (tk > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : static_cast<uint32_t>(tk);
-            if (next_earliest == 0u || t32 < next_earliest) next_earliest = t32;
-        };
-        track_wake(irq_release_held());
-        for (uint32_t i : g_timed) {
-            bool woke = false;
-            if (g_tasks[i].state == TaskState::kBlocked &&
-                g_tasks[i].sleep_until_tick != 0 &&
-                g_timer_ticks >= g_tasks[i].sleep_until_tick) {
-                g_tasks[i].blocked_irq = -1;
-                g_tasks[i].set_state(TaskState::kRunnable);
-                woke = true;
-            }
-            if (g_tasks[i].state == TaskState::kBlocked &&
-                g_tasks[i].blocked_deadline_ticks != 0 &&
-                g_timer_ticks >= g_tasks[i].blocked_deadline_ticks) {
-                if (g_tasks[i].blocked_needs_reply) {
-                    g_tasks[i].blocked_needs_reply = false;
-                    g_tasks[i].blocked_deadline_ticks = 0;
-                    g_tasks[i].blocked_req_id = 0;
-                    g_tasks[i].blocked_req_owner = 0;
-                    g_tasks[i].blocked_xcore = false;
-                    g_tasks[i].blocked_space_svc1 = 0;
-                    g_tasks[i].pending_ipc_done = true;
-                    g_tasks[i].pending_ipc_status = abi::kErrTimedOut;
-                    g_tasks[i].set_state(TaskState::kRunnable);
-                    woke = true;
-                } else if (g_tasks[i].batch_count > 0) {
-                    for (uint8_t k = 0; k < g_tasks[i].batch_count; ++k) {
-                        if (g_tasks[i].batch_req_ids[k] != 0) {
-                            g_tasks[i].batch_results[k] = abi::kErrTimedOut;
-                            g_tasks[i].batch_req_ids[k] = 0;
-                        }
-                    }
-                    g_tasks[i].batch_done = g_tasks[i].batch_count;
-                    g_tasks[i].batch_ready = true;
-                    g_tasks[i].blocked_deadline_ticks = 0;
-                    g_tasks[i].blocked_req_owner = 0;
-                    g_tasks[i].set_state(TaskState::kRunnable);
-                    woke = true;
-                }
-            }
-            if (woke) kick_idle_cpu_for(i);
-            Task& t = g_tasks[i];
-            const bool live = t.state == TaskState::kRunnable || t.state == TaskState::kBlocked;
-            if (live && t.alarm_tick != 0 && g_timer_ticks >= t.alarm_tick) {
-                t.alarm_tick = 0;
-                deliver_signal(i, abi::kSigAlrm);
-                kick_idle_cpu_for(i);
-            }
-            bool pending = false;
-            const uint64_t ticks[] = {t.sleep_until_tick, t.blocked_deadline_ticks, t.alarm_tick};
-            for (const uint64_t tick : ticks) {
-                if (!live || tick <= g_timer_ticks) continue;
-                track_wake(tick);
-                pending = true;
-            }
-            if (!pending) g_timed.clear(i);
-        }
-        __atomic_store_n(&g_earliest_wake_tick, next_earliest, __ATOMIC_RELEASE);
-    }
-    if (sample_load) {
-        uint32_t active = 0;
-        for (uint32_t i : tasks_in(TaskState::kRunnable)) {
-            if (!g_tasks[i].stopped) ++active;
-        }
-        // exp(-5 / period_seconds) in Q11 fixed point.
-        constexpr uint32_t decay[] = {1884, 2014, 2037};
-        for (unsigned i = 0; i < 3; ++i) {
-            g_load_avg[i] = (g_load_avg[i] * decay[i] + 1024) / 2048 + active * (2048 - decay[i]);
-        }
-    }
-    // The interrupted scheduler idle loop will rescan the run queue after this IRQ.
-    if (idle) return;
+    clock_work();
+    for (uint32_t i : tasks_in(TaskState::kRunnable)) if (waits_for_cpu(g_tasks[i])) kick_idle_cpu_for(i);
+    if (idle) return; // the idle loop looks at the run queue
     const size_t locked_cur = g_per_cpu[cpu].current_idx;
     if (locked_cur < g_task_count && !g_tasks[locked_cur].in_signal && g_tasks[locked_cur].pending_sig_mask != 0) {
         for (uint32_t s = 1; s < 32; ++s) {
@@ -9342,9 +9619,12 @@ void on_timer_tick() {
             }
         }
     }
+    const auto goes_first = [&](const Task& t) { return t.is_server || t.nice <= g_tasks[locked_cur].nice; };
     bool need_preempt = (locked_cur >= g_task_count ||
                          !g_tasks[locked_cur].runnable() ||
-                         g_tasks[locked_cur].time_slice == 0);
+                         g_tasks[locked_cur].time_slice == 0 ||
+                         (makes_way(g_tasks[locked_cur]) && pick_woken(cpu, locked_cur, goes_first) != kNoTask));
+    if (locked_cur < g_task_count) g_tasks[locked_cur].computes = true;
     if (!need_preempt) {
         for (uint32_t i : tasks_in(TaskState::kRunnable)) {
             if (i != locked_cur && task_eligible_for_cpu(i, cpu) &&
@@ -9729,14 +10009,10 @@ void secondary_kernel_main(hal::CpuId cpu_id) {
     __atomic_store_n(&g_per_cpu[cpu_id].idle, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&g_per_cpu[cpu_id].online, 1u, __ATOMIC_RELEASE);
     while (__atomic_load_n(&g_smp_sched_ready, __ATOMIC_ACQUIRE) == 0u) {
-        if (g_hal->wait_for_interrupt) {
-            g_hal->wait_for_interrupt();
-        } else {
-            kern::cpu_relax();
-        }
+        g_hal->wait_for_interrupt();
     }
     __atomic_store_n(&g_per_cpu[cpu_id].idle, 0u, __ATOMIC_RELEASE);
-    start_ticks(g_per_cpu[cpu_id]);
+    start_ticks(cpu_id);
     kern_lock_acquire();
     schedule_next();
     kern_lock_release();
@@ -9760,6 +10036,13 @@ void init_per_cpu(uint32_t cpus) {
     constexpr size_t kSets = 3u;
     auto* bits = boot_array<kern::CpuSet::Word>(words * kSets);
     auto* per_cpu = boot_array<PerCpu>(cpus);
+    if (g_hal->idle_state) {
+        constexpr uint32_t kIdleStates = 16;
+        g_idle_choices = boot_array<IdleChoice>(kIdleStates);
+        g_idle_use = boot_array<IdleUse>(static_cast<size_t>(cpus) * kIdleStates);
+        if (g_idle_choices && g_idle_use) g_idle_limit = kIdleStates;
+        update_idle_states();
+    }
     g_fault_detail = boot_array<FaultDetail>(cpus);
     if (!bits || !per_cpu || !g_fault_detail) {
         if (cpus <= 1u) {
@@ -9786,13 +10069,14 @@ void init_per_cpu(uint32_t cpus) {
 bool TaskTable::init(size_t limit, uint32_t cpus) {
     const size_t words = kern::TaskSet::words_for(static_cast<uint32_t>(limit));
     constexpr size_t kStates = sizeof(g_in_state) / sizeof(g_in_state[0]);
-    auto* bits = boot_array<kern::TaskSet::Word>(words * (kStates + 2u + kNiceLevels));
+    auto* bits = boot_array<kern::TaskSet::Word>(words * (kStates + 3u + kNiceLevels));
     chunks_ = boot_array<Task*>((limit + kChunk - 1u) / kChunk);
     if (!bits || !chunks_) return false;
     for (size_t i = 0; i < kStates; ++i) g_in_state[i].attach(bits + i * words, static_cast<uint32_t>(limit));
     g_timed.attach(bits + kStates * words, static_cast<uint32_t>(limit));
     g_unreclaimed.attach(bits + (kStates + 1u) * words, static_cast<uint32_t>(limit));
-    for (size_t i = 0; i < kNiceLevels; ++i) g_ready[i].attach(bits + (kStates + 2u + i) * words, static_cast<uint32_t>(limit));
+    g_woken.attach(bits + (kStates + 2u) * words, static_cast<uint32_t>(limit));
+    for (size_t i = 0; i < kNiceLevels; ++i) g_ready[i].attach(bits + (kStates + 3u + i) * words, static_cast<uint32_t>(limit));
     limit_ = limit;
     cpu_words_ = kern::CpuSet::words_for(cpus);
     return true;
@@ -9949,16 +10233,23 @@ void on_irq(hal::IrqId irq) {
     KernLockGuard guard;
     if (irq >= g_irq_lines.size()) return;
     g_irq_lines[irq].fire_tick = g_timer_ticks;
+    const hal::CpuId cpu = current_cpu();
+    const size_t cur = g_per_cpu[cpu].current_idx;
+    bool preempt = false;
     for (IrqClaim& c : g_irq_lines[irq].claims) {
         c.pending = true;
         Task& t = g_tasks[c.slot];
         if (t.state != TaskState::kBlocked || (t.blocked_irq != static_cast<int32_t>(irq) && t.blocked_irq != kBlockedAnyIrq)) continue;
         t.set_state(TaskState::kRunnable);
+        c.woken = true;
         t.blocked_irq = -1;
         t.blocked_svc_idx = -1;
         t.sleep_until_tick = 0;
+        preempt |= task_eligible_for_cpu(c.slot, cpu) && pick_idle_cpu(t) == kern::CpuSet::kNone;
         kick_idle_cpu_for(c.slot);
     }
+    const bool idle = __atomic_load_n(&g_per_cpu[cpu].idle, __ATOMIC_ACQUIRE) != 0u;
+    if (preempt && !idle && cur < g_task_count && makes_way(g_tasks[cur])) schedule_next();
 }
 
 hal::PhysAddr pmm_alloc_pt_page() {
@@ -10147,6 +10438,7 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
     g_hal = &ops;
     g_boot = &boot;
     g_tick_interval = abi::divmod_u64_u32(boot.timer_freq_hz, 100);
+    g_clock_due = ops.timer_now() + g_tick_interval;
     if (g_hal->rtc_unix_secs) g_rtc_base_secs = g_hal->rtc_unix_secs();
 
 #ifndef KRNL_VERSION
@@ -10234,7 +10526,7 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
         });
     }
 
-    start_ticks(g_per_cpu[boot.boot_cpu_id]);
+    start_ticks(boot.boot_cpu_id);
 
     kwrite("[kern] starting multi-server user space...\n");
     ops.task_run_current();

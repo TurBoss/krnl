@@ -847,11 +847,9 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
             // Mask level-triggered IRQ until user driver clears device & calls kIrqWait.
             volatile uint32_t* en = reinterpret_cast<volatile uint32_t*>(g_plic_base + 0x2000 + ctx * 0x80 + (irq / 32) * 4);
             *en &= ~(1u << (irq % 32));
-            if (g_callbacks && g_callbacks->on_irq) {
-                g_callbacks->on_irq(irq);
-            }
         }
-        *claim = irq;
+        *claim = irq; // before the callback, which may switch to another task
+        if (irq != 0 && g_callbacks && g_callbacks->on_irq) g_callbacks->on_irq(irq);
         if (from_user && me.task) *frame = *me.task;
         return;
     }

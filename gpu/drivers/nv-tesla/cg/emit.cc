@@ -47,7 +47,11 @@ bool g80_compile(const gpu::shader::Module& m, const G80Options& o, G80Program& 
     };
     p = G80Program{};
     cg::Lir L;
-    const char* e = cg::select(m, o, L, p);
+    // G80 has no GS instancing: the invocations run in a loop
+    gpu::shader::Module looped;
+    const bool loop = m.stage == gpu::shader::Stage::kGeometry && m.gs_invocations > 1;
+    const char* e = loop ? gpu::shader::lower_gs_invocations(m, looped) : nullptr;
+    if (!e) e = cg::select(loop ? looped : m, o, L, p);
     cg::Vec<uint8_t> phys;
     if (!e) e = cg::allocate(L, o.max_gprs, phys, p.alloc_temp, p.spills);
     if (!e) {

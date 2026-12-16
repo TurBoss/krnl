@@ -1,0 +1,62 @@
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+//
+// Page table of one address space for CPUs whose hardware table is only a cache of translations, as the hashed
+// one of PowerPC is. Two levels of 4 KiB pages from the kernel's allocator map up to 1 GiB.
+#pragma once
+
+#include "hal/hal.h"
+
+namespace hal {
+
+class SoftPageTable {
+public:
+    using ToVirt = uintptr_t (*)(PhysAddr); // 0 for physical pages the kernel cannot reach
+    static constexpr size_t kFan = 4096 / sizeof(uint64_t), kMaxPages = kFan * kFan;
+
+    bool init(const KernelCallbacks* cb, ToVirt to_virt) { return (root_ = page(cb, to_virt)) != 0; }
+
+    void release(const KernelCallbacks* cb, ToVirt to_virt) {
+        if (!root_) return;
+        const uint64_t* const root = table(root_, to_virt);
+        for (size_t i = 0; i < kFan; ++i)
+            if (root[i]) cb->free_pt_page(static_cast<PhysAddr>(root[i]));
+        cb->free_pt_page(root_);
+        root_ = 0;
+    }
+
+    // The page address with its kMap* flags; 0 = not mapped.
+    uint64_t get(size_t idx, ToVirt to_virt) const {
+        if (!root_ || idx >= kMaxPages) return 0;
+        const uint64_t leaf = table(root_, to_virt)[idx / kFan];
+        return leaf ? table(static_cast<PhysAddr>(leaf), to_virt)[idx % kFan] : 0;
+    }
+
+    // Returns false when there is no memory for the table.
+    bool set(size_t idx, uint64_t entry, const KernelCallbacks* cb, ToVirt to_virt) {
+        if (!root_ || idx >= kMaxPages) return false;
+        uint64_t& leaf = table(root_, to_virt)[idx / kFan];
+        if (!leaf) {
+            if (!entry) return true;
+            leaf = page(cb, to_virt);
+            if (!leaf) return false;
+        }
+        table(static_cast<PhysAddr>(leaf), to_virt)[idx % kFan] = entry;
+        return true;
+    }
+
+private:
+    static uint64_t* table(PhysAddr pa, ToVirt to_virt) { return reinterpret_cast<uint64_t*>(to_virt(pa)); }
+
+    static PhysAddr page(const KernelCallbacks* cb, ToVirt to_virt) {
+        const PhysAddr pa = cb && cb->alloc_pt_page ? cb->alloc_pt_page() : 0;
+        if (!pa) return 0;
+        if (!to_virt(pa)) return cb->free_pt_page(pa), 0;
+        for (size_t i = 0; i < kFan; ++i) table(pa, to_virt)[i] = 0;
+        return pa;
+    }
+
+    PhysAddr root_ = 0;
+};
+
+} // namespace hal

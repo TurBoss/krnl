@@ -1932,6 +1932,7 @@ void   glStencilMaskSeparate(GLenum face, GLuint mask);
 #define GL_RGB16                                0x8054u
 #define GL_RGB565                               0x8D62u
 #define GL_RGB10_A2                             0x8059u
+#define GL_RGB10_A2UI                           0x906Fu
 #define GL_RGBA12                               0x805Au
 #define GL_RGBA16                               0x805Bu
 #define GL_CLIENT_PIXEL_STORE_BIT               0x00000001u

@@ -271,7 +271,9 @@ int32_t tcp_file(Request& r, uint32_t id, uint32_t leaf) {
         break;
     case kListen: { // each read takes one connection
         if (!m.len) return d->c && tcp_pending(d->c) ? 1 : 0;
-        Conn* c = d->c && tcp_listening(d->c) ? tcp_accept(d->c) : nullptr;
+        const bool listening = d->c && tcp_listening(d->c);
+        Conn* c = listening ? tcp_accept(d->c) : nullptr;
+        if (listening && !c && !d->nonblock && waits(r, kReadMs)) return kPend;
         const int32_t a = c ? new_tcp(c) : -1;
         if (a >= 0) {
             g_tcp[static_cast<uint32_t>(a)]->accepted = g_now;

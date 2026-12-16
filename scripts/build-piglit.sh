@@ -321,6 +321,7 @@ else
             "glsl-1.40:$PIGLIT_SRC/tests/spec/glsl-1.40"
             "gl-3.2:$PIGLIT_SRC/tests/spec/gl-3.2"
             "gl-3.2-layered:$PIGLIT_SRC/tests/spec/gl-3.2/layered-rendering"
+            "gl-3.3:$PIGLIT_SRC/tests/spec/gl-3.3"
             "glsl-1.50:$PIGLIT_SRC/tests/spec/glsl-1.50/execution"
             "glsl-1.50-geometry:$PIGLIT_SRC/tests/spec/glsl-1.50/execution/geometry"
             "glsl-1.50-compiler:$PIGLIT_SRC/tests/spec/glsl-1.50/compiler"
