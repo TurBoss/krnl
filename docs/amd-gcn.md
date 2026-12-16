@@ -26,7 +26,21 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
     it writes all three as 0.
   - Then PFP_SYNC_ME, SET_BASE and DISPATCH_INDIRECT read the copied counts.
 - **After every dispatch:** CS_PARTIAL_FLUSH, then L2 write-back and invalidate.
-- **Storage images:** not implemented yet; max_cs_images is 0.
+- **Storage images:**
+  - Accessed as typed buffers, not through MIMG. s[8:9] points to a table of up to 16 entries, one
+    per image the shader declares. Each entry holds a format V# of the bound level and its geometry:
+    width, height, layers or slices, pitch, slice size, log2 of the texel size, and whether atomics
+    are allowed. buffer_load/store_format_xyzw and buffer_atomic_* use the byte offset
+    (x << shift) + y * pitch + z * slice.
+  - EXEC is limited to lanes whose coordinates are inside the level; loads of other lanes return 0.
+    Atomics only work on R32 integer texels.
+  - Linear textures are addressed as gpu::sw does. The driver's colour chains are addressed through
+    gcn_tex_level, and buffer images directly.
+  - The texture unit's linear modes need a 256-byte base and are not used for single-level tight
+    pitches.
+  - Format conversion is done by the hardware. Formats without a typed buffer equivalent in R, G, B, A
+    order (BGRA, sRGB, 565 and similar) are refused as "storage image format". Texels not aligned
+    to their component size are refused as "storage image alignment".
 
 ## Open items for big-endian hosts
 
