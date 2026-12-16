@@ -1591,7 +1591,10 @@ bool emit_vertices(const ProgObj& p, uint32_t lo, uint32_t hi, uint32_t extra) {
             if (b.s.size < 1 || b.s.size > 4 || (b.s.vbo && (!vb || b.s.off + end > vb->size))) return false;
             b.fmt = direct_fmt(b.s);
             b.direct = b.s.vbo && b.fmt != abi::PipeFmt::kNone && !(b.s.off & 3u) && !(b.s.stride & 3u);
-            if (!b.direct) stream_bytes += ((nverts * static_cast<uint32_t>(b.s.size) * 4u) + 15u) & ~15u;
+            // Streamed in the source format when the pipe fetches it, else converted to floats
+            const uint32_t elem = b.fmt != abi::PipeFmt::kNone ? static_cast<uint32_t>(b.s.size) * type_bytes(b.s.type)
+                                                               : static_cast<uint32_t>(b.s.size) * 4u;
+            if (!b.direct) stream_bytes += ((nverts * elem) + 15u) & ~15u;
         }
     if ((stream_bytes || extra) && !stream_reserve(stream_bytes + extra)) return false;
     uint32_t w[2 + 4 * kMaxAttribs];
@@ -1611,6 +1614,16 @@ bool emit_vertices(const ProgObj& p, uint32_t lo, uint32_t hi, uint32_t extra) {
         if (b.direct) {
             handle = mirror(b.s.vbo), off = b.s.off + lo * b.s.stride, stride = b.s.stride;
             if (!handle) return false;
+        } else if (fmt != abi::PipeFmt::kNone) {
+            const uint32_t elem = static_cast<uint32_t>(b.s.size) * type_bytes(b.s.type);
+            const uint8_t* src = b.s.cpu + size_t{lo} * b.s.stride;
+            if (b.s.stride != elem) {
+                if (!st->scratch.resize(size_t{nverts} * elem)) return false;
+                for (uint32_t vi = 0; vi < nverts; ++vi)
+                    __builtin_memcpy(st->scratch.data() + size_t{vi} * elem, src + size_t{vi} * b.s.stride, elem);
+                src = st->scratch.data();
+            }
+            handle = st->stream_h, off = stream_put(src, nverts * elem), stride = elem;
         } else {
             const uint32_t n = static_cast<uint32_t>(b.s.size);
             if (!st->scratch.resize(size_t{nverts} * n * 4u)) return false;
