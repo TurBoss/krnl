@@ -101,6 +101,7 @@ VkPhysicalDeviceFeatures supported_features(VkPhysicalDevice p) {
     s.textureCompressionBC = bc_formats(p->inst->conn) ? VK_TRUE : VK_FALSE;
     s.shaderSampledImageArrayDynamicIndexing = VK_TRUE;
     s.shaderClipDistance = VK_TRUE;
+    s.shaderCullDistance = (p->inst->conn.pipe.features2 & abi::kPipeFeat2CullDistance) ? VK_TRUE : VK_FALSE;
     s.shaderStorageImageExtendedFormats = extended_storage_formats(p->inst->conn) ? VK_TRUE : VK_FALSE;
     s.occlusionQueryPrecise = caps(p).samples_bits ? VK_TRUE : VK_FALSE; // the pipe counts samples exactly
     return s;
@@ -374,6 +375,7 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
     }
     l.timestampPeriod = 1.0f; // the pipe reports nanoseconds
     l.maxClipDistances = 8;
+    l.maxCullDistances = (c.features2 & abi::kPipeFeat2CullDistance) ? 8u : 0u;
     l.maxCombinedClipAndCullDistances = 8;
     l.discreteQueuePriorities = 2;
     l.pointSizeRange[0] = 1.0f, l.pointSizeRange[1] = cap_f32(c.max_point_size, 1.0f);
