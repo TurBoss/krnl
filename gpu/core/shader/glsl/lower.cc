@@ -1408,7 +1408,13 @@ void Lower::prologue() {
         const bool special = s.bi != Bi::kNone && s.bi != Bi::kState && s.bi != Bi::kAttrib && s.bi != Bi::kClipVertex;
         if (!user_var && !special) continue;
         if (user_var && links[i].slot == kNone) {
-            if (!vs) fail("internal error: unlinked varying");
+            if (!vs) {
+                // No producer (fixed-function vertex stage): the value is undefined, read zero
+                Val z = tmp(t);
+                if (dyn) declare_array(z.index);
+                for (uint32_t k = 0; k < nslots; ++k) emit(Op::kMov, dst(z, k, rmask), src(fimm(0.0f)));
+                bind(i, z);
+            }
             continue;
         }
         uint8_t sidx = 0;

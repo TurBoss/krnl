@@ -1590,6 +1590,28 @@ bool blit_span(int32_t a, int32_t b, uint32_t lo, uint32_t n, int32_t dim, int32
 
 } // namespace
 
+namespace {
+// Depth of a depth texel as a [0, 1] value and back (glCopyTexImage from a 16-bit depth buffer into Z24S8)
+double depth_load(PipeFmt f, const uint8_t* p) {
+    if (f == PipeFmt::kZ16Unorm) return (p[0] | p[1] << 8) / 65535.0;
+    if (f == PipeFmt::kZ24UnormS8Uint) return (ld32(p) & 0xffffffu) / 16777215.0;
+    float v;
+    __builtin_memcpy(&v, p, 4);
+    return v < 0.0f ? 0.0 : v > 1.0f ? 1.0 : v;
+}
+void depth_store(PipeFmt f, uint8_t* p, double v) {
+    if (f == PipeFmt::kZ16Unorm) {
+        const uint32_t z = static_cast<uint32_t>(v * 65535.0 + 0.5);
+        p[0] = static_cast<uint8_t>(z), p[1] = static_cast<uint8_t>(z >> 8);
+    } else if (f == PipeFmt::kZ24UnormS8Uint) {
+        st32(p, (ld32(p) & 0xff000000u) | static_cast<uint32_t>(v * 16777215.0 + 0.5));
+    } else {
+        const float x = static_cast<float>(v);
+        __builtin_memcpy(p, &x, 4);
+    }
+}
+} // namespace
+
 bool sw_pipe_blit_region(uint8_t* vram, uint64_t vram_size, const pipe::Surface& dst, const pipe::Surface& src,
                          const pipe::Blit& b) {
     const uint32_t dbpp = pipe::fmt_info(dst.fmt).bytes, sbpp = pipe::fmt_info(src.fmt).bytes;
@@ -1598,7 +1620,10 @@ bool sw_pipe_blit_region(uint8_t* vram, uint64_t vram_size, const pipe::Surface&
     int32_t dw, dh, sw, sh;
     if (color == zs || !surface_extent(dst, vram_size, dbpp, dw, dh) || !surface_extent(src, vram_size, sbpp, sw, sh))
         return false;
-    if (zs && (dst.fmt != src.fmt || b.filter != abi::PipeFilter::kNearest)) return false;
+    // Depth alone converts between depth formats and filters linearly (mipmap reduction like Mesa's
+    // util_gen_mipmap); stencil copies whole packed texels
+    const bool zconv = zs && (dst.fmt != src.fmt || b.filter == abi::PipeFilter::kLinear);
+    if (zconv && b.mask != abi::kPipeBlitDepth) return false;
     if (b.dst[0] == b.dst[2] || b.dst[1] == b.dst[3] || b.src[0] == b.src[2] || b.src[1] == b.src[3]) return true;
     int32_t x0, x1, y0, y1;
     if (!blit_span(b.dst[0], b.dst[2], b.clip.x, b.clip.w, dw, x0, x1) ||
@@ -1619,7 +1644,7 @@ bool sw_pipe_blit_region(uint8_t* vram, uint64_t vram_size, const pipe::Surface&
     if (color && !raw && (!unpack || !pack_any(dst.fmt, probe, tmp))) return false;
     // Packed depth/stencil aspects: depth in the low 24 bits, stencil in the high 8
     uint32_t keep = 0;
-    if (zs && dst.fmt == PipeFmt::kZ24UnormS8Uint) {
+    if (zs && dst.fmt == PipeFmt::kZ24UnormS8Uint && !zconv) {
         if (!(b.mask & abi::kPipeBlitDepth)) keep |= 0xffffffu;
         if (!(b.mask & abi::kPipeBlitStencil)) keep |= 0xff000000u;
     } else if (zs && !(b.mask & abi::kPipeBlitDepth)) {
@@ -1640,7 +1665,20 @@ bool sw_pipe_blit_region(uint8_t* vram, uint64_t vram_size, const pipe::Surface&
             if (sx < 0 || sx >= sw) continue;
             uint8_t* d = row + uint64_t(x) * dbpp;
             const uint8_t* s = sb + uint64_t(sy) * src.pitch + uint64_t(sx) * sbpp;
-            if (keep) {
+            if (zconv && b.filter == abi::PipeFilter::kLinear && (scaled || scaled_y)) {
+                const double ux = fx - 0.5, uy = fy - 0.5;
+                const int64_t lx = floor_i64(ux), ly = floor_i64(uy);
+                const double fax = ux - static_cast<double>(lx), fay = uy - static_cast<double>(ly);
+                auto z = [&](int64_t tx, int64_t ty) {
+                    tx = tx < 0 ? 0 : (tx >= sw ? sw - 1 : tx), ty = ty < 0 ? 0 : (ty >= sh ? sh - 1 : ty);
+                    return depth_load(src.fmt, sb + uint64_t(ty) * src.pitch + uint64_t(tx) * sbpp);
+                };
+                const double top = z(lx, ly) + (z(lx + 1, ly) - z(lx, ly)) * fax;
+                const double bot = z(lx, ly + 1) + (z(lx + 1, ly + 1) - z(lx, ly + 1)) * fax;
+                depth_store(dst.fmt, d, top + (bot - top) * fay);
+            } else if (zconv) {
+                depth_store(dst.fmt, d, depth_load(src.fmt, s));
+            } else if (keep) {
                 st32(d, (ld32(d) & keep) | (ld32(s) & ~keep));
             } else if (raw) {
                 __builtin_memcpy(d, s, dbpp);

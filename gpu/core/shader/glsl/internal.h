@@ -224,6 +224,7 @@ enum class T : uint8_t {
     kBang, kTilde, kAmp, kPipe, kCaret, kShl, kShr, kInc, kDec,
     kAssign, kAddAssign, kSubAssign, kMulAssign, kDivAssign, kModAssign, kShlAssign, kShrAssign,
     kAndAssign, kOrAssign, kXorAssign,
+    kPragma, // #pragma debug / optimize: only allowed outside function definitions
     // keywords (classified after preprocessing)
     kAttribute, kConst, kUniform, kVarying, kCentroid, kInvariant, kBreak, kContinue, kDo, kFor, kWhile, kIf,
     kElse, kIn, kOut, kInout, kTrue, kFalse, kDiscard, kReturn, kStruct, kVoid, kPrecision, kLowp, kMediump,
