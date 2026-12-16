@@ -11,15 +11,16 @@ namespace {
 enum P : uint8_t {
     pVoid, pF, pB, pV2, pV3, pV4,
     pG,              // float genType, N = 1..4
+    pGO,             // out float genType, N = 1..4
+    pGB,             // bool genType, N = 1..4
     pGI, pI,         // int genType, N = 1..4 / int
-    pVN, pIN, pBN,   // vecN / ivecN / bvecN, N = 2..4
+    pGU, pU,         // uint genType, N = 1..4 / uint
+    pVN, pIN, pUN, pBN, // vecN / ivecN / uvecN / bvecN, N = 2..4
     pM, pMT,         // matCxR / matRxC
     pMR, pMC,        // vecR / vecC (outerProduct)
-    pS1, pS2, pS3, pSC, pS1S, pS2S, pS2R, pS2RS,
-    pS1A, pS2A, pS1AS, pS2AS,
 };
 
-constexpr uint8_t fFrag = 1, fVert = 2, fDesk = 4, f120 = 8, fDeriv = 16, fArr = 32;
+constexpr uint8_t fFrag = 1, fVert = 2, fDesk = 4, f120 = 8, fDeriv = 16, fArr = 32, f130 = 64;
 
 struct Fn {
     const char* name;
@@ -63,6 +64,12 @@ constexpr Fn kFns[] = {
     {"max", In::kMax, pGI, 2, {pGI, pI}, 0},
     {"clamp", In::kClamp, pGI, 3, {pGI, pGI, pGI}, 0},
     {"clamp", In::kClamp, pGI, 3, {pGI, pI, pI}, 0},
+    {"min", In::kMin, pGU, 2, {pGU, pGU}, f130},
+    {"min", In::kMin, pGU, 2, {pGU, pU}, f130},
+    {"max", In::kMax, pGU, 2, {pGU, pGU}, f130},
+    {"max", In::kMax, pGU, 2, {pGU, pU}, f130},
+    {"clamp", In::kClamp, pGU, 3, {pGU, pGU, pGU}, f130},
+    {"clamp", In::kClamp, pGU, 3, {pGU, pU, pU}, f130},
     {"min", In::kMin, pG, 2, {pG, pG}, 0},
     {"min", In::kMin, pG, 2, {pG, pF}, 0},
     {"max", In::kMax, pG, 2, {pG, pG}, 0},
@@ -71,6 +78,19 @@ constexpr Fn kFns[] = {
     {"clamp", In::kClamp, pG, 3, {pG, pF, pF}, 0},
     {"mix", In::kMix, pG, 3, {pG, pG, pG}, 0},
     {"mix", In::kMix, pG, 3, {pG, pG, pF}, 0},
+    {"mix", In::kMixSel, pG, 3, {pG, pG, pGB}, f130},
+    {"sinh", In::kSinh, pG, 1, {pG}, f130},
+    {"cosh", In::kCosh, pG, 1, {pG}, f130},
+    {"tanh", In::kTanh, pG, 1, {pG}, f130},
+    {"asinh", In::kAsinh, pG, 1, {pG}, f130},
+    {"acosh", In::kAcosh, pG, 1, {pG}, f130},
+    {"atanh", In::kAtanh, pG, 1, {pG}, f130},
+    {"trunc", In::kTrunc, pG, 1, {pG}, f130},
+    {"round", In::kRound, pG, 1, {pG}, f130},
+    {"roundEven", In::kRound, pG, 1, {pG}, f130},
+    {"isnan", In::kIsnan, pGB, 1, {pG}, f130},
+    {"isinf", In::kIsinf, pGB, 1, {pG}, f130},
+    {"modf", In::kModf, pG, 2, {pG, pGO}, f130},
     {"step", In::kStep, pG, 2, {pG, pG}, 0},
     {"step", In::kStep, pG, 2, {pF, pG}, 0},
     {"smoothstep", In::kSmoothstep, pG, 3, {pG, pG, pG}, 0},
@@ -104,60 +124,12 @@ constexpr Fn kFns[] = {
     {"any", In::kAny, pB, 1, {pBN}, 0},
     {"all", In::kAll, pB, 1, {pBN}, 0},
     {"not", In::kNot, pBN, 1, {pBN}, 0},
-    {"texture1D", In::kTex, pV4, 2, {pS1, pF}, fDesk},
-    {"texture1D", In::kTexBias, pV4, 3, {pS1, pF, pF}, fDesk | fFrag},
-    {"texture1DProj", In::kTexProj, pV4, 2, {pS1, pV2}, fDesk},
-    {"texture1DProj", In::kTexProj, pV4, 2, {pS1, pV4}, fDesk},
-    {"texture1DProj", In::kTexProjBias, pV4, 3, {pS1, pV2, pF}, fDesk | fFrag},
-    {"texture1DProj", In::kTexProjBias, pV4, 3, {pS1, pV4, pF}, fDesk | fFrag},
-    {"texture1DLod", In::kTexLod, pV4, 3, {pS1, pF, pF}, fDesk | fVert},
-    {"texture1DProjLod", In::kTexProjLod, pV4, 3, {pS1, pV2, pF}, fDesk | fVert},
-    {"texture1DProjLod", In::kTexProjLod, pV4, 3, {pS1, pV4, pF}, fDesk | fVert},
-    {"texture2D", In::kTex, pV4, 2, {pS2, pV2}, 0},
-    {"texture2D", In::kTexBias, pV4, 3, {pS2, pV2, pF}, fFrag},
-    {"texture2DProj", In::kTexProj, pV4, 2, {pS2, pV3}, 0},
-    {"texture2DProj", In::kTexProj, pV4, 2, {pS2, pV4}, 0},
-    {"texture2DProj", In::kTexProjBias, pV4, 3, {pS2, pV3, pF}, fFrag},
-    {"texture2DProj", In::kTexProjBias, pV4, 3, {pS2, pV4, pF}, fFrag},
-    {"texture2DLod", In::kTexLod, pV4, 3, {pS2, pV2, pF}, fVert},
-    {"texture2DProjLod", In::kTexProjLod, pV4, 3, {pS2, pV3, pF}, fVert},
-    {"texture2DProjLod", In::kTexProjLod, pV4, 3, {pS2, pV4, pF}, fVert},
-    {"texture3D", In::kTex, pV4, 2, {pS3, pV3}, fDesk},
-    {"texture3D", In::kTexBias, pV4, 3, {pS3, pV3, pF}, fDesk | fFrag},
-    {"texture3DProj", In::kTexProj, pV4, 2, {pS3, pV4}, fDesk},
-    {"texture3DProj", In::kTexProjBias, pV4, 3, {pS3, pV4, pF}, fDesk | fFrag},
-    {"texture3DLod", In::kTexLod, pV4, 3, {pS3, pV3, pF}, fDesk | fVert},
-    {"texture3DProjLod", In::kTexProjLod, pV4, 3, {pS3, pV4, pF}, fDesk | fVert},
-    {"textureCube", In::kTex, pV4, 2, {pSC, pV3}, 0},
-    {"textureCube", In::kTexBias, pV4, 3, {pSC, pV3, pF}, fFrag},
-    {"textureCubeLod", In::kTexLod, pV4, 3, {pSC, pV3, pF}, fVert},
-    {"shadow1D", In::kTex, pV4, 2, {pS1S, pV3}, fDesk},
-    {"shadow1D", In::kTexBias, pV4, 3, {pS1S, pV3, pF}, fDesk | fFrag},
-    {"shadow2D", In::kTex, pV4, 2, {pS2S, pV3}, fDesk},
-    {"shadow2D", In::kTexBias, pV4, 3, {pS2S, pV3, pF}, fDesk | fFrag},
-    {"shadow1DProj", In::kTexProj, pV4, 2, {pS1S, pV4}, fDesk},
-    {"shadow1DProj", In::kTexProjBias, pV4, 3, {pS1S, pV4, pF}, fDesk | fFrag},
-    {"shadow2DProj", In::kTexProj, pV4, 2, {pS2S, pV4}, fDesk},
-    {"shadow2DProj", In::kTexProjBias, pV4, 3, {pS2S, pV4, pF}, fDesk | fFrag},
-    {"shadow1DLod", In::kTexLod, pV4, 3, {pS1S, pV3, pF}, fDesk | fVert},
-    {"shadow2DLod", In::kTexLod, pV4, 3, {pS2S, pV3, pF}, fDesk | fVert},
-    {"shadow1DProjLod", In::kTexProjLod, pV4, 3, {pS1S, pV4, pF}, fDesk | fVert},
-    {"shadow2DProjLod", In::kTexProjLod, pV4, 3, {pS2S, pV4, pF}, fDesk | fVert},
-    {"texture2DRect", In::kTex, pV4, 2, {pS2R, pV2}, fDesk},
-    {"texture2DRectProj", In::kTexProj, pV4, 2, {pS2R, pV3}, fDesk},
-    {"texture2DRectProj", In::kTexProj, pV4, 2, {pS2R, pV4}, fDesk},
-    {"shadow2DRect", In::kTex, pV4, 2, {pS2RS, pV3}, fDesk},
-    {"shadow2DRectProj", In::kTexProj, pV4, 2, {pS2RS, pV4}, fDesk},
-    {"texture1DArray", In::kTex, pV4, 2, {pS1A, pV2}, fDesk | fArr},
-    {"texture1DArray", In::kTexBias, pV4, 3, {pS1A, pV2, pF}, fDesk | fArr | fFrag},
-    {"texture1DArrayLod", In::kTexLod, pV4, 3, {pS1A, pV2, pF}, fDesk | fArr | fVert},
-    {"texture2DArray", In::kTex, pV4, 2, {pS2A, pV3}, fDesk | fArr},
-    {"texture2DArray", In::kTexBias, pV4, 3, {pS2A, pV3, pF}, fDesk | fArr | fFrag},
-    {"texture2DArrayLod", In::kTexLod, pV4, 3, {pS2A, pV3, pF}, fDesk | fArr | fVert},
-    {"shadow1DArray", In::kTex, pV4, 2, {pS1AS, pV3}, fDesk | fArr},
-    {"shadow1DArray", In::kTexBias, pV4, 3, {pS1AS, pV3, pF}, fDesk | fArr | fFrag},
-    {"shadow1DArrayLod", In::kTexLod, pV4, 3, {pS1AS, pV3, pF}, fDesk | fArr | fVert},
-    {"shadow2DArray", In::kTex, pV4, 2, {pS2AS, pV4}, fDesk | fArr},
+    {"lessThan", In::kLessThan, pBN, 2, {pUN, pUN}, f130},
+    {"lessThanEqual", In::kLessThanEqual, pBN, 2, {pUN, pUN}, f130},
+    {"greaterThan", In::kGreaterThan, pBN, 2, {pUN, pUN}, f130},
+    {"greaterThanEqual", In::kGreaterThanEqual, pBN, 2, {pUN, pUN}, f130},
+    {"equal", In::kEqual, pBN, 2, {pUN, pUN}, f130},
+    {"notEqual", In::kNotEqual, pBN, 2, {pUN, pUN}, f130},
     {"dFdx", In::kDFdx, pG, 1, {pG}, fFrag | fDeriv},
     {"dFdy", In::kDFdy, pG, 1, {pG}, fFrag | fDeriv},
     {"fwidth", In::kFwidth, pG, 1, {pG}, fFrag | fDeriv},
@@ -167,7 +139,82 @@ constexpr Fn kFns[] = {
     {"noise4", In::kNoise4, pV4, 1, {pG}, fDesk},
 };
 
-bool uses_n(P p) { return p == pG || p == pGI || p == pVN || p == pIN || p == pBN; }
+// Texture functions: one entry per name and coordinate form; the parameters follow from the sampler type
+constexpr uint8_t tProj = kTexProj, tOff = kTexOffset;
+struct TexFn {
+    const char* name;
+    uint8_t form; // TexMode | tProj | tOff
+    uint8_t flags;
+    uint16_t samps; // bit per Samp
+    bool old;       // names before GLSL 1.30: shadow lookups return vec4, float samplers only
+};
+constexpr uint16_t sb(Samp s) { return static_cast<uint16_t>(1u << static_cast<uint8_t>(s)); }
+constexpr uint16_t s1 = sb(Samp::k1D), s2 = sb(Samp::k2D), s3 = sb(Samp::k3D), sC = sb(Samp::kCube), s1S = sb(Samp::k1DShadow),
+                   s2S = sb(Samp::k2DShadow), sR = sb(Samp::k2DRect), sRS = sb(Samp::k2DRectShadow), sCS = sb(Samp::kCubeShadow),
+                   s1A = sb(Samp::k1DArray), s2A = sb(Samp::k2DArray), s1AS = sb(Samp::k1DArrayShadow),
+                   s2AS = sb(Samp::k2DArrayShadow);
+constexpr uint16_t sPlain = s1 | s2 | s3, sArr = s1A | s2A, sProj = sPlain | s1S | s2S;
+constexpr TexFn kTexFns[] = {
+    {"texture1D", kTexImplicit, fDesk, s1, true},
+    {"texture1DProj", kTexImplicit | tProj, fDesk, s1, true},
+    {"texture1DLod", kTexLod, fDesk | fVert, s1, true},
+    {"texture1DProjLod", kTexLod | tProj, fDesk | fVert, s1, true},
+    {"texture2D", kTexImplicit, 0, s2, true},
+    {"texture2DProj", kTexImplicit | tProj, 0, s2, true},
+    {"texture2DLod", kTexLod, fVert, s2, true},
+    {"texture2DProjLod", kTexLod | tProj, fVert, s2, true},
+    {"texture3D", kTexImplicit, fDesk, s3, true},
+    {"texture3DProj", kTexImplicit | tProj, fDesk, s3, true},
+    {"texture3DLod", kTexLod, fDesk | fVert, s3, true},
+    {"texture3DProjLod", kTexLod | tProj, fDesk | fVert, s3, true},
+    {"textureCube", kTexImplicit, 0, sC, true},
+    {"textureCubeLod", kTexLod, fVert, sC, true},
+    {"shadow1D", kTexImplicit, fDesk, s1S, true},
+    {"shadow1DProj", kTexImplicit | tProj, fDesk, s1S, true},
+    {"shadow1DLod", kTexLod, fDesk | fVert, s1S, true},
+    {"shadow1DProjLod", kTexLod | tProj, fDesk | fVert, s1S, true},
+    {"shadow2D", kTexImplicit, fDesk, s2S, true},
+    {"shadow2DProj", kTexImplicit | tProj, fDesk, s2S, true},
+    {"shadow2DLod", kTexLod, fDesk | fVert, s2S, true},
+    {"shadow2DProjLod", kTexLod | tProj, fDesk | fVert, s2S, true},
+    {"texture2DRect", kTexImplicit, fDesk, sR, true},
+    {"texture2DRectProj", kTexImplicit | tProj, fDesk, sR, true},
+    {"shadow2DRect", kTexImplicit, fDesk, sRS, true},
+    {"shadow2DRectProj", kTexImplicit | tProj, fDesk, sRS, true},
+    {"texture1DArray", kTexImplicit, fDesk | fArr, s1A, true},
+    {"texture1DArrayLod", kTexLod, fDesk | fArr | fVert, s1A, true},
+    {"texture2DArray", kTexImplicit, fDesk | fArr, s2A, true},
+    {"texture2DArrayLod", kTexLod, fDesk | fArr | fVert, s2A, true},
+    {"shadow1DArray", kTexImplicit, fDesk | fArr, s1AS, true},
+    {"shadow1DArrayLod", kTexLod, fDesk | fArr | fVert, s1AS, true},
+    {"shadow2DArray", kTexImplicit, fDesk | fArr, s2AS, true},
+    {"texture", kTexImplicit, f130, sPlain | sC | sArr | s1S | s2S | sCS | s1AS | s2AS, false},
+    {"textureProj", kTexImplicit | tProj, f130, sProj, false},
+    {"textureLod", kTexLod, f130, sPlain | sC | sArr | s1S | s2S | s1AS, false},
+    {"textureOffset", kTexImplicit | tOff, f130, sPlain | sArr | s1S | s2S | s1AS, false},
+    {"textureProjOffset", kTexImplicit | tProj | tOff, f130, sProj, false},
+    {"textureLodOffset", kTexLod | tOff, f130, sPlain | sArr | s1S | s2S | s1AS, false},
+    {"textureProjLod", kTexLod | tProj, f130, sProj, false},
+    {"textureProjLodOffset", kTexLod | tProj | tOff, f130, sProj, false},
+    {"textureGrad", kTexGrad, f130, sPlain | sC | sArr | s1S | s2S | sCS | s1AS | s2AS, false},
+    {"textureGradOffset", kTexGrad | tOff, f130, sPlain | sArr | s1S | s2S | s1AS | s2AS, false},
+    {"textureProjGrad", kTexGrad | tProj, f130, sProj, false},
+    {"textureProjGradOffset", kTexGrad | tProj | tOff, f130, sProj, false},
+};
+
+// texelFetch, texelFetchOffset and textureSize
+struct TexelFn {
+    const char* name;
+    In in;
+    uint16_t samps;
+};
+constexpr TexelFn kTexelFns[] = {
+    {"texelFetch", In::kTexelFetch, sPlain | sArr},
+    {"texelFetchOffset", In::kTexelFetchOffset, sPlain | sArr},
+    {"textureSize", In::kTexSize, sPlain | sC | sArr | s1S | s2S | sCS | s1AS | s2AS},
+};
+
+bool uses_n(P p) { return p == pG || p == pGO || p == pGB || p == pGI || p == pGU || p == pVN || p == pIN || p == pUN || p == pBN; }
 bool uses_m(P p) { return p == pM || p == pMT || p == pMR || p == pMC; }
 
 Type concrete(P p, uint8_t n, uint8_t c, uint8_t r) {
@@ -178,43 +225,111 @@ Type concrete(P p, uint8_t n, uint8_t c, uint8_t r) {
     case pV2: return mk(Base::kFloat, 2);
     case pV3: return mk(Base::kFloat, 3);
     case pV4: return mk(Base::kFloat, 4);
-    case pG: case pVN: return mk(Base::kFloat, n);
+    case pG: case pGO: case pVN: return mk(Base::kFloat, n);
     case pIN: case pGI: return mk(Base::kInt, n);
     case pI: return mk(Base::kInt);
-    case pBN: return mk(Base::kBool, n);
+    case pUN: case pGU: return mk(Base::kUint, n);
+    case pU: return mk(Base::kUint);
+    case pBN: case pGB: return mk(Base::kBool, n);
     case pM: return mk(Base::kFloat, r, c);
     case pMT: return mk(Base::kFloat, c, r);
     case pMR: return mk(Base::kFloat, r);
     case pMC: return mk(Base::kFloat, c);
-    case pS1: return mk_samp(Samp::k1D);
-    case pS2: return mk_samp(Samp::k2D);
-    case pS3: return mk_samp(Samp::k3D);
-    case pSC: return mk_samp(Samp::kCube);
-    case pS1S: return mk_samp(Samp::k1DShadow);
-    case pS2S: return mk_samp(Samp::k2DShadow);
-    case pS2R: return mk_samp(Samp::k2DRect);
-    case pS2RS: return mk_samp(Samp::k2DRectShadow);
-    case pS1A: return mk_samp(Samp::k1DArray);
-    case pS2A: return mk_samp(Samp::k2DArray);
-    case pS1AS: return mk_samp(Samp::k1DArrayShadow);
-    case pS2AS: return mk_samp(Samp::k2DArrayShadow);
     }
     return mk(Base::kVoid);
 }
 
-const char* unavailable(const Shader& sh, const Fn& f, const uint32_t* exts) {
-    if ((f.flags & fDesk) && sh.es) return "is not available in GLSL ES";
-    if ((f.flags & fArr) && !exts[kExtTexArray]) return "requires '#extension GL_EXT_texture_array'";
-    if ((f.flags & f120) && (sh.es || sh.version < 120)) return "requires GLSL 1.20";
-    if ((f.flags & fFrag) && sh.stage != Stage::kFragment) return "is only available in fragment shaders";
-    if ((f.flags & fVert) && sh.stage != Stage::kVertex) return "is only available in vertex shaders";
-    if ((f.flags & fDeriv) && sh.es && !exts[kExtDerivatives]) return "requires GL_OES_standard_derivatives";
+const char* unavailable(const Shader& sh, uint8_t flags, const uint32_t* exts) {
+    const bool v13 = !sh.es && sh.version >= 130;
+    if ((flags & fDesk) && sh.es) return "is not available in GLSL ES";
+    if ((flags & f130) && !v13) return "requires GLSL 1.30";
+    if ((flags & fArr) && !v13 && !exts[kExtTexArray]) return "requires '#extension GL_EXT_texture_array'";
+    if ((flags & f120) && (sh.es || sh.version < 120)) return "requires GLSL 1.20";
+    if ((flags & fFrag) && sh.stage != Stage::kFragment) return "is only available in fragment shaders";
+    if ((flags & fVert) && sh.stage != Stage::kVertex) return "is only available in vertex shaders";
+    if ((flags & fDeriv) && sh.es && !exts[kExtDerivatives]) return "requires GL_OES_standard_derivatives";
     return nullptr;
 }
 
 bool conv_ok(const Type& from, const Type& to) {
-    return from.base == Base::kInt && to.base == Base::kFloat && !from.arr() && from.cols == 1 && to.cols == 1 &&
+    return from.integer() && to.base == Base::kFloat && !from.arr() && from.cols == 1 && to.cols == 1 &&
            from.rows == to.rows;
+}
+
+// Matches the arguments against n parameters: 0 no match, 1 match with the needed conversions in mask
+bool match_args(const Type* params, const Type* args, uint32_t n, bool conv, uint8_t& mask) {
+    mask = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (params[i] == args[i]) continue;
+        if (!conv || !conv_ok(args[i], params[i])) return false;
+        mask |= static_cast<uint8_t>(1u << i);
+    }
+    return true;
+}
+
+// Resolves a texture function; result as resolve_builtin()
+int resolve_texture(const Shader& sh, const char* name, const Type* args, uint32_t n, bool allow_conv,
+                    const uint32_t* exts, BuiltinMatch& out, const char** msg) {
+    bool named = false;
+    const bool samp = n && args[0].base == Base::kSampler && !args[0].arr();
+    const Samp sk = samp ? args[0].samp : Samp::k2D;
+    const SampShape ss = samp_shape(sk);
+    const bool cube = sk == Samp::kCube || sk == Samp::kCubeShadow;
+    auto finish = [&](In in, const Type& ret, uint32_t np) {
+        for (int pass = 0; pass < (allow_conv ? 2 : 1); ++pass)
+            if (np == n && match_args(out.params, args, n, pass, out.conv_mask)) {
+                out.in = in, out.ret = ret, out.n = n;
+                return true;
+            }
+        return false;
+    };
+    for (const TexelFn& f : kTexelFns) {
+        if (!str_eq(f.name, name)) continue;
+        named = true;
+        if (const char* u = unavailable(sh, f130, exts)) {
+            *msg = u;
+            return -3;
+        }
+        if (!samp || !(f.samps & sb(sk))) continue;
+        const uint8_t nc = static_cast<uint8_t>((cube ? 2 : ss.dims) + ss.array);
+        uint32_t np = 0;
+        out.params[np++] = args[0];
+        if (f.in != In::kTexSize) out.params[np++] = mk(Base::kInt, nc);
+        out.params[np++] = mk(Base::kInt);
+        if (f.in == In::kTexelFetchOffset) out.params[np++] = mk(Base::kInt, ss.dims);
+        if (finish(f.in, f.in == In::kTexSize ? mk(Base::kInt, nc) : mk(args[0].ret, 4), np)) return 1;
+    }
+    for (const TexFn& f : kTexFns) {
+        if (!str_eq(f.name, name)) continue;
+        named = true;
+        if (const char* u = unavailable(sh, f.flags, exts)) {
+            *msg = u;
+            return -3;
+        }
+        if (!samp || !(f.samps & sb(sk)) || (f.old && args[0].ret != Base::kFloat)) continue;
+        const bool proj = f.form & tProj, off = f.form & tOff;
+        const uint8_t mode = f.form & 3;
+        // 1D shadow coordinates leave .y unused; projective 1D and 2D lookups also take a vec4 with q in .w
+        const uint8_t nc = static_cast<uint8_t>((sk == Samp::k1DShadow ? 2 : ss.dims) + ss.array + ss.shadow);
+        for (uint8_t q = proj ? static_cast<uint8_t>(nc + 1) : nc; q <= (proj ? 4 : nc); q = proj && q < 4 ? 4 : 5) {
+            uint32_t np = 0;
+            out.params[np++] = args[0], out.params[np++] = mk(Base::kFloat, q);
+            if (mode == kTexLod) out.params[np++] = mk(Base::kFloat);
+            if (mode == kTexGrad) out.params[np] = out.params[np + 1] = mk(Base::kFloat, ss.dims), np += 2;
+            if (off) out.params[np++] = mk(Base::kInt, ss.dims);
+            const Type ret = ss.shadow && !f.old ? mk(Base::kFloat) : mk(args[0].ret, 4);
+            const uint32_t in = static_cast<uint32_t>(In::kTex) + f.form;
+            if (finish(static_cast<In>(in), ret, np)) return 1;
+            // The optional bias argument; rectangles have no mipmaps, 2D array shadow lookups no room for it
+            if (mode != kTexImplicit || sk == Samp::k2DRect || sk == Samp::k2DRectShadow || sk == Samp::k2DArrayShadow) continue;
+            out.params[np++] = mk(Base::kFloat);
+            if (!finish(static_cast<In>(in + kTexBias), ret, np)) continue;
+            if (sh.stage == Stage::kFragment) return 1;
+            *msg = "takes a bias only in fragment shaders";
+            return -3;
+        }
+    }
+    return named ? -1 : 0;
 }
 
 // Built-in variable semantics
@@ -249,6 +364,9 @@ constexpr BiVar kBiVars[] = {
     {"gl_MultiTexCoord6", Bi::kAttrib, 1, 14, true},
     {"gl_MultiTexCoord7", Bi::kAttrib, 1, 15, true},
     {"gl_InstanceIDARB", Bi::kInstanceId, 1, 0, true},
+    {"gl_VertexID", Bi::kVertexId, 1, 0, true},
+    {"gl_ClipDistance", Bi::kClipDistance, 1, 0, false},
+    {"gl_ClipDistance", Bi::kClipDistance, 2, 0, true},
     {"gl_FragCoord", Bi::kFragCoord, 2, 0, true},
     {"gl_FrontFacing", Bi::kFrontFacing, 2, 0, true},
     {"gl_PointCoord", Bi::kPointCoord, 2, 0, true},
@@ -265,6 +383,7 @@ void line(Str& s, const char* a, uint32_t v) { s << a << v << ";\n"; }
 
 int resolve_builtin(const Shader& sh, const char* name, const Type* args, uint32_t n, bool allow_conv,
                     const uint32_t* exts, BuiltinMatch& out, const char** msg) {
+    if (const int r = resolve_texture(sh, name, args, n, allow_conv, exts, out, msg)) return r;
     bool named = false;
     const char* why = nullptr;
     for (int pass = 0; pass < 2; ++pass) {
@@ -275,7 +394,7 @@ int resolve_builtin(const Shader& sh, const char* name, const Type* args, uint32
             named = true;
             if (f.np != n) continue;
             // genType patterns include the scalar (N = 1), vecN patterns start at 2
-            auto gen = [](P p) { return p == pG || p == pGI; };
+            auto gen = [](P p) { return p == pG || p == pGI || p == pGU; };
             bool gn = uses_n(f.ret), gm = uses_m(f.ret), g1 = gen(f.ret);
             for (uint8_t i = 0; i < f.np; ++i) gn |= uses_n(f.p[i]), gm |= uses_m(f.p[i]), g1 |= gen(f.p[i]);
             for (uint8_t nn = gn ? (g1 ? 1 : 2) : 1; nn <= (gn ? 4 : 1); ++nn)
@@ -286,11 +405,11 @@ int resolve_builtin(const Shader& sh, const char* name, const Type* args, uint32
                         for (uint8_t i = 0; i < f.np && ok; ++i) {
                             const Type pt = concrete(f.p[i], nn, c, r);
                             if (pt == args[i]) continue;
-                            if (pass && conv_ok(args[i], pt)) mask |= static_cast<uint8_t>(1u << i);
+                            if (pass && f.p[i] != pGO && conv_ok(args[i], pt)) mask |= static_cast<uint8_t>(1u << i);
                             else ok = false;
                         }
                         if (!ok) continue;
-                        if (const char* u = unavailable(sh, f, exts)) {
+                        if (const char* u = unavailable(sh, f.flags, exts)) {
                             why = u;
                             continue;
                         }
@@ -319,13 +438,17 @@ int resolve_builtin(const Shader& sh, const char* name, const Type* args, uint32
 bool is_builtin_fn(const char* name) {
     for (const Fn& f : kFns)
         if (str_eq(f.name, name)) return true;
+    for (const TexFn& f : kTexFns)
+        if (str_eq(f.name, name)) return true;
+    for (const TexelFn& f : kTexelFns)
+        if (str_eq(f.name, name)) return true;
     return false;
 }
 
 bool intrin_const_foldable(In in) {
+    if (is_texture(in)) return false;
     switch (in) {
-    case In::kTex: case In::kTexBias: case In::kTexLod: case In::kTexProj: case In::kTexProjBias:
-    case In::kTexProjLod: case In::kFtransform:
+    case In::kFtransform: case In::kModf:
     case In::kNoise1: case In::kNoise2: case In::kNoise3: case In::kNoise4:
         return false;
     default: return true;
@@ -375,6 +498,13 @@ void prelude_text(const Shader& sh, Str& s) {
     line(s, "const int gl_MaxTextureImageUnits = ", o.max_texture_image_units);
     line(s, "const int gl_MaxFragmentUniformComponents = ", stage_uniform_components(o));
     line(s, "const int gl_MaxDrawBuffers = ", o.max_draw_buffers);
+    const bool v13 = sh.version >= 130;
+    if (v13) {
+        line(s, "const int gl_MaxVaryingComponents = ", o.max_varying_vec4s * 4);
+        line(s, "const int gl_MaxClipDistances = ", o.max_clip_planes);
+        s << "const int gl_MinProgramTexelOffset = " << o.min_texel_offset << ";\n"
+          << "const int gl_MaxProgramTexelOffset = " << o.max_texel_offset << ";\n";
+    }
     constexpr const char* kMats[] = {"ModelView", "Projection", "ModelViewProjection"};
     constexpr const char* kVariants[] = {"", "Inverse", "Transpose", "InverseTranspose"};
     for (const char* v : kVariants) {
@@ -416,10 +546,12 @@ void prelude_text(const Shader& sh, Str& s) {
         s << "int gl_InstanceIDARB;\nvec4 gl_Position;\nfloat gl_PointSize;\nvec4 gl_ClipVertex;\n"
              "varying vec4 gl_FrontColor;\nvarying vec4 gl_BackColor;\nvarying vec4 gl_FrontSecondaryColor;\n"
              "varying vec4 gl_BackSecondaryColor;\nvarying vec4 gl_TexCoord[];\nvarying float gl_FogFragCoord;\n";
+        if (v13) s << "int gl_VertexID;\nvarying float gl_ClipDistance[];\n";
     } else {
         s << "vec4 gl_FragCoord;\nbool gl_FrontFacing;\nvec4 gl_FragColor;\nvec4 gl_FragData[gl_MaxDrawBuffers];\n"
              "float gl_FragDepth;\nvec2 gl_PointCoord;\nvarying vec4 gl_Color;\nvarying vec4 gl_SecondaryColor;\n"
              "varying vec4 gl_TexCoord[];\nvarying float gl_FogFragCoord;\n";
+        if (v13) s << "varying float gl_ClipDistance[];\n";
     }
 }
 

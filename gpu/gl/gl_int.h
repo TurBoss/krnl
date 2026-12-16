@@ -1400,6 +1400,7 @@ inline uint32_t int_bits(float f) {
     return static_cast<uint32_t>(f >= 2147483648.0f ? 0x7fffffff : f > -2147483648.0f ? static_cast<int32_t>(f) : f == f ? -0x7fffffff - 1 : 0);
 }
 // Integer images (gl_integer.cc), stored as RGBA of 8, 16 or 32 bits
+uint32_t glsl_max_version(); // highest #version accepted
 bool integer_ok();                // GL_EXT_texture_integer
 abi::PipeFmt int_fmt(GLenum ifmt); // storage, kNone unless an integer internal format
 GLenum int_base(GLenum ifmt);      // base format, GL_NONE unless an integer internal format

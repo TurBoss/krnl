@@ -1,4 +1,4 @@
-// GLSL 1.10/1.20 and GLSL ES 1.00 compiler front end and program linker producing shader IR
+// GLSL 1.10/1.20/1.30 and GLSL ES 1.00 compiler front end and program linker producing shader IR
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -13,7 +13,7 @@
 // Uniform layout: every uniform leaf occupies whole vec4 slots: scalars and vectors use one slot
 // (components 0..n-1), matrices one slot per column (rows in components 0..r-1), arrays one slot
 // (matrices: one slot per column) per element. Structs are flattened member by member. Booleans
-// are any non-zero 32-bit pattern (libGL should store 0 / 1), ints are i32, floats f32.
+// are any non-zero 32-bit pattern (libGL should store 0 / 1), ints are i32, uints u32, floats f32.
 // Built-in uniform state uses the GLSL names, struct members flattened with GL syntax
 // ("gl_LightSource[0].diffuse", "gl_DepthRange.near"); only statically used built-ins are
 // allocated, arrays only up to the highest constant index used unless indexed dynamically.
@@ -24,7 +24,11 @@
 // Attributes: built-ins alias the conventional NV locations gl_Vertex 0, gl_Normal 2, gl_Color 3,
 // gl_SecondaryColor 4, gl_FogCoord 5, gl_MultiTexCoordN 8+N. User attributes use the caller's
 // bindings (glBindAttribLocation) or are assigned to the lowest free locations; a matCxR takes C
-// consecutive locations. In the IR they are Sem::kGeneric inputs with index = location.
+// consecutive locations. In the IR they are Sem::kGeneric inputs with index = location. Integer
+// attributes read the raw 32-bit lanes.
+//
+// Fragment outputs: user-defined outputs (GLSL 1.30) use the caller's bindings (glBindFragDataLocation)
+// or are assigned to the lowest free locations; location n is FS output kColor n, the nth draw buffer.
 //
 // Varyings: user varyings become Sem::kGeneric with linker-assigned indices (VS out == FS in);
 // gl_FrontColor/gl_Color kColor 0, gl_FrontSecondaryColor/gl_SecondaryColor kColor 1,
@@ -32,7 +36,8 @@
 // gl_FogFragCoord kFog, gl_PointSize kPointSize, gl_Position kPosition, gl_FragCoord kFragCoord,
 // gl_FrontFacing kFrontFace, gl_PointCoord kPointCoord, gl_FragColor / gl_FragData[n] FS output
 // kColor 0 / n, gl_FragDepth kDepth. A written gl_ClipVertex becomes clip distances
-// dot(gl_ClipVertex, gl_ClipPlane[i]) for i = 0..7 in kClipDist 0 (planes 0-3) and 1 (4-7).
+// dot(gl_ClipVertex, gl_ClipPlane[i]) for i = 0..7 in kClipDist 0 (planes 0-3) and 1 (4-7); a written
+// gl_ClipDistance supplies elements 0..Program::clip_distances-1 of them instead.
 namespace gpu::shader::glsl {
 
 constexpr uint32_t kNoSlot = 0xffffffffu;
@@ -44,11 +49,13 @@ struct Options {
     bool es = false; // GLSL ES context: #version defaults to 100 and desktop versions are rejected
     bool instancing = false; // GL_ARB_draw_instanced
     bool texture_array = false; // GL_EXT_texture_array
+    uint32_t max_version = 120; // highest desktop #version accepted; 130 needs integer shader support
     uint32_t max_uniform_vec4s = 4096; // per program (one shared constant buffer)
     // Built-in constants (gl_Max*)
     uint32_t max_lights = 8, max_clip_planes = 8, max_texture_units = 8, max_texture_coords = 8;
     uint32_t max_vertex_attribs = 16, max_varying_vec4s = kMaxVaryingVec4s, max_vertex_texture_units = 16;
     uint32_t max_combined_texture_units = 32, max_texture_image_units = 16, max_draw_buffers = 8;
+    int32_t min_texel_offset = -8, max_texel_offset = 7;
 };
 
 // Per-stage uniform components (gl_MaxVertexUniformComponents): half of the shared buffer, so both stages at
@@ -58,7 +65,7 @@ inline uint32_t stage_uniform_components(const Options& o) { return o.max_unifor
 // GL type enums as returned by glGetActiveUniform / glGetActiveAttrib
 enum class GlType : uint32_t {
     kNone = 0,
-    kInt = 0x1404, kFloat = 0x1406,
+    kInt = 0x1404, kUint = 0x1405, kFloat = 0x1406,
     kVec2 = 0x8B50, kVec3 = 0x8B51, kVec4 = 0x8B52, kIVec2 = 0x8B53, kIVec3 = 0x8B54, kIVec4 = 0x8B55,
     kBool = 0x8B56, kBVec2 = 0x8B57, kBVec3 = 0x8B58, kBVec4 = 0x8B59,
     kMat2 = 0x8B5A, kMat3 = 0x8B5B, kMat4 = 0x8B5C,
@@ -67,6 +74,11 @@ enum class GlType : uint32_t {
     kSampler2DRectShadow = 0x8B64,
     kSampler1DArray = 0x8DC0, kSampler2DArray = 0x8DC1, kSampler1DArrayShadow = 0x8DC3, kSampler2DArrayShadow = 0x8DC4,
     kMat2x3 = 0x8B65, kMat2x4 = 0x8B66, kMat3x2 = 0x8B67, kMat3x4 = 0x8B68, kMat4x2 = 0x8B69, kMat4x3 = 0x8B6A,
+    kSamplerCubeShadow = 0x8DC5, kUVec2 = 0x8DC6, kUVec3 = 0x8DC7, kUVec4 = 0x8DC8,
+    kISampler1D = 0x8DC9, kISampler2D = 0x8DCA, kISampler3D = 0x8DCB, kISamplerCube = 0x8DCC,
+    kISampler1DArray = 0x8DCE, kISampler2DArray = 0x8DCF,
+    kUSampler1D = 0x8DD1, kUSampler2D = 0x8DD2, kUSampler3D = 0x8DD3, kUSamplerCube = 0x8DD4,
+    kUSampler1DArray = 0x8DD6, kUSampler2DArray = 0x8DD7,
 };
 
 // Interned identifier pool
@@ -91,7 +103,8 @@ struct Edge;
 // Shader flags
 constexpr uint32_t kShDiscard = 1u << 0, kShFragDepth = 1u << 1, kShFragColor = 1u << 2, kShFragData = 1u << 3,
                    kShInvariantAll = 1u << 4, // #pragma STDGL invariant(all)
-                   kShFixedFunction = 1u << 5; // stand-in for a fixed-function stage, set by the caller
+                   kShFixedFunction = 1u << 5, // stand-in for a fixed-function stage, set by the caller
+                   kShFragOut = 1u << 6;       // writes a user-defined fragment output
 
 // A compiled shader: log plus the checked AST link() consumes. Move-only.
 struct Shader {
@@ -125,6 +138,7 @@ bool compile(Stage stage, const char* src, size_t len, const Options& opt, Shade
 // preprocessed on its own and globals declared in several units are one variable.
 bool compile_units(Stage stage, const char* const* src, const size_t* len, uint32_t n, const Options& opt, Shader& out);
 
+// glBindAttribLocation / glBindFragDataLocation pair
 struct AttribBinding {
     const char* name;
     uint32_t location;
@@ -150,16 +164,28 @@ struct Attribute {
     bool builtin = false;
 };
 
+// User-defined fragment output; element k of an array is draw buffer location + k
+struct FragOutput {
+    uint32_t name = 0;
+    GlType type = GlType::kNone;
+    uint32_t location = 0, array = 1;
+    bool is_array = false;
+};
+
 struct SamplerUnit {
     uint32_t uniform = 0; // index into Program::uniforms
     uint32_t element = 0; // array element
     TexTarget target = TexTarget::k2D;
     uint8_t stages = 0;
+    TexRet ret = TexRet::kFloat; // isampler* / usampler* read integer textures
+    bool scalar = false; // shadow lookups return the comparison result itself instead of a vec4 (GLSL 1.30)
 };
 
 // Program flags
 constexpr uint32_t kPrgPointSize = 1u << 0, kPrgClipVertex = 1u << 1, kPrgDiscard = 1u << 2,
-                   kPrgFragDepth = 1u << 3, kPrgFragData = 1u << 4;
+                   kPrgFragDepth = 1u << 3, kPrgFragData = 1u << 4,
+                   kPrgVertexId = 1u << 5,     // reads gl_VertexID, which counts from the first array element
+                   kPrgClipDistance = 1u << 6; // writes gl_ClipDistance[0..clip_distances-1]
 
 struct Program {
     bool ok = false;
@@ -168,18 +194,25 @@ struct Program {
     Vec<Uniform> uniforms;       // one entry per uniform leaf (struct members flattened)
     Vec<SamplerUnit> samplers;   // indexed by sampler index
     Vec<Attribute> attribs;
+    Vec<FragOutput> frag_outputs;
     Vec<uint32_t> defaults;      // initial constant buffer image, 4 lanes per vec4 slot
     uint32_t uniform_vec4s = 0;  // constant buffer size in vec4 slots
     uint32_t uniform_bytes = 0;  // = uniform_vec4s * 16
     uint32_t varying_vec4s = 0;  // user varying slots
     uint32_t color_outputs = 0;  // bit n: FS writes color output n
+    uint32_t int_outputs = 0;    // bit n: color output n holds signed or unsigned integers
+    uint32_t clip_distances = 0; // gl_ClipDistance elements the VS provides
+    // Interpolation qualifier of gl_Color / gl_SecondaryColor in the FS; without one the shade model applies
+    bool color_qualified[2] = {false, false};
     uint32_t flags = 0;
     Vec<char> log;               // NUL-terminated link log
     const char* str(uint32_t off) const { return strings.data() + off; }
 };
 
-// Links one vertex and one fragment shader; returns out.ok. binds are glBindAttribLocation pairs.
-bool link(const Shader& vs, const Shader& fs, const AttribBinding* binds, size_t nbinds, Program& out);
+// Links one vertex and one fragment shader; returns out.ok. binds are glBindAttribLocation pairs,
+// frag glBindFragDataLocation pairs.
+bool link(const Shader& vs, const Shader& fs, const AttribBinding* binds, size_t nbinds, Program& out,
+          const AttribBinding* frag = nullptr, size_t nfrag = 0);
 
 // Resolves a glGetUniformLocation name ("a", "a[3]", "s[1].m", "arr[0]") to a uniform entry and
 // array element; returns false if not active.
@@ -187,5 +220,8 @@ bool find_uniform(const Program& p, const char* name, size_t len, uint32_t& unif
 
 // Resolves a glGetAttribLocation name; returns -1 if not active.
 int32_t find_attrib(const Program& p, const char* name, size_t len);
+
+// Resolves a glGetFragDataLocation name ("a", "a[0]", "a[2]"); returns -1 if not active.
+int32_t find_frag_output(const Program& p, const char* name, size_t len);
 
 } // namespace gpu::shader::glsl

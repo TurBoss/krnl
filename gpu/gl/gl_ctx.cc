@@ -2170,7 +2170,8 @@ const GLubyte* glGetString(GLenum name) {
     if (name == GL_RENDERER)   return reinterpret_cast<const GLubyte*>(ctx().driver[0] ? ctx().driver : "krnl-sw");
     if (name == GL_VERSION)
         return reinterpret_cast<const GLubyte*>(ctx().glsl ? "2.1 krnl-gl" : "1.5 krnl-gl");
-    if (name == GL_SHADING_LANGUAGE_VERSION && ctx().glsl) return reinterpret_cast<const GLubyte*>("1.20");
+    if (name == GL_SHADING_LANGUAGE_VERSION && ctx().glsl) 
+        return reinterpret_cast<const GLubyte*>(glsl_max_version() >= 130u ? "1.30" : "1.20");
     if (name == GL_PROGRAM_ERROR_STRING_ARB && ctx().arb) return reinterpret_cast<const GLubyte*>(arb_error_string());
     if (name == GL_EXTENSIONS) return reinterpret_cast<const GLubyte*>(extension_string());
     set_err(GL_INVALID_ENUM);
@@ -6750,6 +6751,17 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glUniform2iv),
         GL_PROC(glUniform3iv),
         GL_PROC(glUniform4iv),
+        GL_PROC(glUniform1ui),
+        GL_PROC(glUniform2ui),
+        GL_PROC(glUniform3ui),
+        GL_PROC(glUniform4ui),
+        GL_PROC(glUniform1uiv),
+        GL_PROC(glUniform2uiv),
+        GL_PROC(glUniform3uiv),
+        GL_PROC(glUniform4uiv),
+        GL_PROC(glGetUniformuiv),
+        GL_PROC(glBindFragDataLocation),
+        GL_PROC(glGetFragDataLocation),
         GL_PROC(glUniformMatrix2fv),
         GL_PROC(glUniformMatrix3fv),
         GL_PROC(glUniformMatrix4fv),
