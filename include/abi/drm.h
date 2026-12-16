@@ -41,6 +41,7 @@ constexpr uint32_t kFmtCapFilter      = 1u << 2; // linear texture filtering
 constexpr uint32_t kFmtCapMultisample = 1u << 3; // multisampled target at the PipeCaps sample counts
 constexpr uint32_t kFmtCapTexBuffer   = 1u << 4; // texel buffer format
 constexpr uint32_t kFmtCapVertex      = 1u << 5; // vertex attribute format
+constexpr uint32_t kFmtCapTexture     = 1u << 6; // kS8Uint: stencil views can be sampled (other formats: fmt_is_texture)
 
 // Capability bits reported in DrmResp::caps
 constexpr uint32_t kDrmCapDumbBuffer = 1u << 0; // CPU-accessible SHM GEM buffers
@@ -254,6 +255,10 @@ enum class GpuCmdOp : uint16_t {
                                   //  (color_handle, level, layer) * ncolor]; layer = array layer, cube face or 3D slice;
                                   //  a kPipeNone colour handle leaves target i unbound; FS colour i goes to target i;
                                   //  optional view format * ncolor (PipeFmt, kNone: the image's);
+                                  //  optional samples of draws without targets at 5 + 4 * ncolor (0 = 1; 1, 2, 4, 8, 16
+                                  //  within PipeCaps::sample_counts, above 1 needs kPipeFeat2EmptySamples; with a target
+                                  //  bound 0 or its count): such draws cover the viewport cut by the scissor up to
+                                  //  max_tex_size, all layers;
                                   //  layer kPipeAllLayers or pipe_layers(first, n): clears reach every such layer of the
                                   //  level, draws the one the geometry shader selects from the first on (that without)
     kPipeSetViewport    = 0x0204, // [hdr, x, y, w, h (f32, h < 0 flips), znear, zfar (f32)]
@@ -454,6 +459,8 @@ constexpr uint32_t kPipeFeatTexOffset    = 1u << 21; // constant texel offsets o
 constexpr uint32_t kPipeFeatGeometry    = 1u << 22; // geometry shaders, adjacency, layered targets, primitive queries
 constexpr uint32_t kPipeFeatDualSrc     = 1u << 23; // second fragment colour for target 0 (PipeBlendFactor::kSrc1Color ...)
 constexpr uint32_t kPipeFeatFmtWide      = 1u << 26; // snorm, 16-bit normalized, packed float and integer formats
+// PipeCaps::features2
+constexpr uint32_t kPipeFeat2EmptySamples = 1u << 4; // kPipeSetTargets samples of draws without targets
 
 // Limits of the executing backend; 0 = no fixed limit. Point size and line width are f32 bits.
 struct PipeCaps {
@@ -474,7 +481,7 @@ struct PipeCaps {
     uint32_t max_cs_size_x, max_cs_size_y, max_cs_size_z; // workgroup size limits
     uint32_t max_cs_shared; // shared memory bytes per workgroup
     uint32_t max_cs_storage_bufs, max_cs_images; // kPipeSetStorageBuffer / kPipeSetImage slots of the compute stage
-    uint32_t features2;
+    uint32_t features2; // kPipeFeat2*
     uint32_t max_gs_vertices, max_gs_vec4s; // a geometry shader's output vertices, and vec4s over all of them
     uint32_t max_gs_inputs, max_gs_outputs; // vec4s per vertex
     uint32_t max_gather_comps; // texture gather (with texel offsets) and LOD queries work on every target and format; 0 = no
@@ -515,6 +522,9 @@ enum class PipeFmt : uint32_t {
     kR10G10B10A2Uint, // packed 10/10/10/2-bit integer, after the formats above to keep their numbers
     kBc4Unorm, kBc4Snorm, kBc5Unorm, kBc5Snorm, // RGTC: red, red and green
     kR16Unorm, kR16Snorm,
+    // kPipeSetTexture view format of a kZ24UnormS8Uint / kZ32FloatS8X24Uint texture: its stencil as uint in R (G, B 0,
+    // A 1); drivers able to sample it report kFmtCapTexture for it
+    kS8Uint,
     kCount
 };
 
