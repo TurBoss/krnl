@@ -107,8 +107,6 @@ void sysmem_free(Device& d, Mem& m);
 // What drivers/intel-common asks for, see its device.h
 inline constexpr bool kWideAddr = false;
 inline constexpr bool kStencilW = true;
-inline constexpr bool kGeometry = true;
-inline constexpr bool kDualSource = true;
 inline constexpr uint32_t kSampleCounts = 1;
 inline constexpr uint32_t kBigPage = kPage; // the GTT has one page size
 inline constexpr uint32_t kMiBatchEnd = 0xau << 23;

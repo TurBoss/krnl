@@ -5,6 +5,7 @@
 // Field values follow Mesa crocus (crocus_state.c) and isl unless noted. All addresses are in the global GTT.
 
 #include "drivers/intel-common/render_state.h"
+#include "render_gen.h"
 #include "regs.h"
 #include "gen75_genxml.h"
 
@@ -672,31 +673,7 @@ void emit_vertex_fetch(Batch& b, const DrawSetup& s, const eu::Program& vs) {
     }
 }
 
-} // namespace
-
-// Grows the stages' scratch memory to what the bound programs need, before the batch is built
-bool scratch_ready(Device& d, const DrawSetup& s) {
-    const Limits& l = limits(d);
-    const uint32_t threads[3] = {l.vs_threads, l.wm_threads, l.gs_threads};
-    Render& r = *d.r3d;
-    const uint32_t need[3] = {s.vs->prog.scratch, s.fs->prog.scratch, s.gs ? s.gs->prog.scratch : 0};
-    for (uint32_t k = 0; k < 3; ++k) {
-        if (need[k] <= r.scratch_thread[k]) continue;
-        uint32_t bytes = 1024;
-        while (bytes < need[k]) bytes *= 2;
-        if (r.scratch[k]) {
-            if (!gpu_idle(d)) return false;
-            mem_free(d, r.scratch[k]);
-            r.scratch_thread[k] = 0;
-        }
-        r.scratch[k] = driver_alloc(d, uint64_t{bytes} * threads[k]);
-        if (!r.scratch[k]) return false;
-        r.scratch_thread[k] = bytes;
-    }
-    return true;
-}
-
-bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows& rows) {
+bool draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows& rows) {
     if (!s.vs || !s.fs || (s.gs && (!s.gs_stage || s.gs->prog.gs_entry_rows > rows.gs)) || s.vs->prog.vue_slots > 4 * rows.vs)
         return false;
     const eu::Program& last = (s.gs ? s.gs : s.vs)->prog; // feeds stream output, the clipper and the fragment shader
@@ -754,25 +731,6 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
     return !b.oom;
 }
 
-void emit_finish(Batch&) {} // the fence behind every batch flushes
-
-bool emit_store(Batch& b, uint64_t va, uint64_t pitch, const void* data, uint32_t row, uint32_t rows, bool first) {
-    constexpr uint32_t kStore = 0x20u << 23 | 1u << 22; // MI_STORE_DATA_IMM to the global GTT
-    if (first) end_of_pipe(b);
-    const auto* s = static_cast<const uint8_t*>(data);
-    for (uint32_t r = 0; r < rows; ++r, va += pitch) {
-        uint64_t at = va;
-        for (uint32_t bytes = row, n; bytes; at += n * 4, bytes -= n * 4) {
-            n = !(at & 7) && bytes >= 8 ? 2 : 1;
-            uint32_t* p = b.dw(3 + n);
-            if (!p) return false;
-            p[0] = kStore | (1 + n), p[2] = static_cast<uint32_t>(at);
-            for (uint32_t i = 0; i < n; ++i, s += 4) p[3 + i] = abi::rd_le32(s);
-        }
-    }
-    return !b.oom;
-}
-
 // Written once the commands before it have finished and their targets are flushed
 void timestamp(Batch& b, uint64_t addr) {
     PIPE_CONTROL pc;
@@ -780,5 +738,14 @@ void timestamp(Batch& b, uint64_t addr) {
     pc.PostSyncOperation = PIPE_CONTROL::WriteTimestamp;
     flush(b, pc, addr);
 }
+
+void threads(const Device& d, uint32_t n[3]) {
+    const Limits& l = limits(d);
+    n[0] = l.vs_threads, n[1] = l.wm_threads, n[2] = l.gs_threads;
+}
+
+} // namespace
+
+constexpr StateGen kState75 = {draw, end_of_pipe, timestamp, threads};
 
 } // namespace fb::gen6

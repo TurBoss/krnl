@@ -80,8 +80,12 @@ bool zs_aspect_blit(Device& d, const P::Surface& dst, const P::Surface& src, Sha
     Aspect da, sa;
     if (!aspect(dst.fmt, kind, da) || !aspect(src.fmt, kind, sa) || da.hw != sa.hw) return false;
     ZsCopy c;
+    const bool both = hw_caps(d).zs_combined && has_stencil(dst);
+    if (both) c.mask = da.mask;
+    if (hw_caps(d).zs_combined && da.channel != sa.channel) return false;
+    if (!target_aspect(d, dst.fmt, kind, da) || !target_aspect(d, src.fmt, kind, sa)) return false;
     c.r = {x.at(), y.at(), x.size(), y.size()};
-    const bool full = c.r.w == dst.width && c.r.h == dst.height;
+    const bool full = !both && c.r.w == dst.width && c.r.h == dst.height;
     if (!zs_target(d, src, kind, false, false, c.src) || !zs_target(d, dst, kind, true, full, c.dst)) return false;
     zs_log2(dst.samples, c.dl), zs_log2(src.samples, c.sl);
     c.scale[0] = x.scale, c.scale[1] = y.scale;

@@ -113,7 +113,8 @@ template <class SAMPLER_STATE> SAMPLER_STATE sampler_state(const P::Sampler& s, 
                       : s.mip == abi::PipeMipFilter::kNearest || !filter ? SAMPLER_STATE::MIPFILTER_NEAREST
                                                                          : SAMPLER_STATE::MIPFILTER_LINEAR;
     if (s.max_aniso >= 2 && filter) {
-        if (lin_min) x.MinModeFilter = SAMPLER_STATE::MAPFILTER_ANISOTROPIC, x.AnisotropicAlgorithm = 1;
+        if (lin_min) x.MinModeFilter = SAMPLER_STATE::MAPFILTER_ANISOTROPIC;
+        if constexpr (requires { x.AnisotropicAlgorithm; }) x.AnisotropicAlgorithm = lin_min; // since Gen7
         if (lin_mag) x.MagModeFilter = SAMPLER_STATE::MAPFILTER_ANISOTROPIC;
         const uint32_t r = (s.max_aniso - 2) / 2;
         x.MaximumAnisotropy = r > SAMPLER_STATE::RATIO161 ? SAMPLER_STATE::RATIO161 : r;
@@ -127,7 +128,7 @@ template <class SAMPLER_STATE> SAMPLER_STATE sampler_state(const P::Sampler& s, 
     if (t.type == kSurftypeCube && !s.cube_faces) {
         // seamless cube filtering, all coordinates in CUBE mode (i965 genX_state_upload.c)
         // UNVERIFIED: edge texels against the software pipe's cube sampling
-        x.CubeSurfaceControlMode = SAMPLER_STATE::OVERRIDE;
+        x.CubeSurfaceControlMode = 1; // override
         x.TCXAddressControlMode = x.TCYAddressControlMode = x.TCZAddressControlMode = 3;
     } else {
         const bool linear = s.min == abi::PipeFilter::kLinear || s.mag == abi::PipeFilter::kLinear;
@@ -435,8 +436,8 @@ bool sbe_attributes(const DrawSetup& s, const eu::Program& vs, const eu::Program
     return true;
 }
 
-// Viewport transform and guardband of SF_CLIP_VIEWPORT
-template <class SF_CLIP_VIEWPORT> SF_CLIP_VIEWPORT sf_viewport(const DrawSetup& s) {
+// Viewport transform and guardband of SF_CLIP_VIEWPORT, half: pixels from its centre to the edges
+template <class SF_CLIP_VIEWPORT> SF_CLIP_VIEWPORT sf_viewport(const DrawSetup& s, float half = 16384.0f) {
     const P::Viewport& v = s.vp;
     const bool halfz = s.rs.flags & abi::kPipeRsClipHalfZ;
     SF_CLIP_VIEWPORT vp;
@@ -444,15 +445,15 @@ template <class SF_CLIP_VIEWPORT> SF_CLIP_VIEWPORT sf_viewport(const DrawSetup& 
     vp.ViewportMatrixElementm22 = halfz ? v.zfar - v.znear : (v.zfar - v.znear) * 0.5f;
     vp.ViewportMatrixElementm30 = v.x + v.w * 0.5f, vp.ViewportMatrixElementm31 = v.y + v.h * 0.5f;
     vp.ViewportMatrixElementm32 = halfz ? v.znear : (v.zfar + v.znear) * 0.5f;
-    // intel_calculate_guardband_size: 16K guardband centred on the render area
+    // intel_calculate_guardband_size: guardband centred on the render area
     const float m00 = vp.ViewportMatrixElementm00, m11 = vp.ViewportMatrixElementm11;
     const float m30 = vp.ViewportMatrixElementm30, m31 = vp.ViewportMatrixElementm31;
     const float fw = static_cast<float>(s.fb_width), fh = static_cast<float>(s.fb_height);
     if (m00 != 0 && m11 != 0) {
         const float x0 = minf(0, minf(m30 + m00, m30 - m00)), x1 = maxf(fw, maxf(m30 + m00, m30 - m00));
         const float y0 = minf(0, minf(m31 + m11, m31 - m11)), y1 = maxf(fh, maxf(m31 + m11, m31 - m11));
-        const float gx0 = (x0 + x1) / 2 - 16384.0f, gx1 = (x0 + x1) / 2 + 16384.0f;
-        const float gy0 = (y0 + y1) / 2 - 16384.0f, gy1 = (y0 + y1) / 2 + 16384.0f;
+        const float gx0 = (x0 + x1) / 2 - half, gx1 = (x0 + x1) / 2 + half;
+        const float gy0 = (y0 + y1) / 2 - half, gy1 = (y0 + y1) / 2 + half;
         vp.XMinClipGuardband = (gx0 - m30) / m00, vp.XMaxClipGuardband = (gx1 - m30) / m00;
         const float ya = (gy0 - m31) / m11, yb = (gy1 - m31) / m11;
         vp.YMinClipGuardband = minf(ya, yb), vp.YMaxClipGuardband = maxf(ya, yb);
