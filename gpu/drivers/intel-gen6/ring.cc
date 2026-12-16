@@ -146,11 +146,9 @@ void engines_stop(Device& d) {
         d.wr(base + reg::kMiMode, intel::masked_en(reg::kStopRing));
         const bool idle = d.wait(base + reg::kMiMode, reg::kModeIdle, reg::kModeIdle, 5000);
         // An idle engine keeps state, too, that the next commands would meet.
-        if (!idle || d.hsw()) {
-            d.wr(reg::kGdrst, reset);
-            const bool done = d.wait(reg::kGdrst, reset, 0, 5000);
-            if (!idle || !done) d.log(idle ? "ring: reset of engine " : "ring: reset of a busy engine ", base, " done ", done);
-        }
+        d.wr(reg::kGdrst, reset);
+        const bool done = d.wait(reg::kGdrst, reset, 0, 5000);
+        if (!idle || !done) d.log(idle ? "ring: reset of engine " : "ring: reset of a busy engine ", base, " done ", done);
         d.wr(base + reg::kRingCtl, 0);
         if (base == reg::kRcsBase && d.hsw()) d.wr(reg::kCcid, 0); // the GT saves to it when it sleeps
         (void)d.rd(base + reg::kRingCtl);
