@@ -1203,14 +1203,20 @@ void glint::read_comp_slice(const GlCompImage& im, uint32_t x, uint32_t y, uint3
                             uint8_t* dst, size_t stride, size_t bpp) {
     const GlContext& g = ctx();
     DynArray<uint32_t> px{};
-    if (!comp_decode(im, x, y, w, h, px)) return px.release();
+    if (!comp_decode_half(im, x, y, w, h, px)) return px.release();
     dst += g.pack_skip_rows * stride + g.pack_skip_px * bpp;
     const GLenum base = base_internal_format(static_cast<GLint>(im.ifmt));
     const bool sgn = gpu::bc::is_signed(im.fmt);
     for (uint32_t r = 0; r < h; ++r)
         for (uint32_t c = 0; c < w; ++c) {
-            const uint32_t t = px[size_t{r} * w + c];
             uint8_t* o = dst + r * stride + c * bpp;
+            if (gpu::bc::is_float(im.fmt)) {
+                const auto* hf = reinterpret_cast<const uint16_t*>(px.data) + 4u * (size_t{r} * w + c);
+                const float v[4] = {gpu::sw::h2f(hf[0]), gpu::sw::h2f(hf[1]), gpu::sw::h2f(hf[2]), 1.0f};
+                px_pack(format, type, v, o, true, false);
+                continue;
+            }
+            const uint32_t t = px[size_t{r} * w + c];
             const float v[4] = {comp_snorm(t >> 16), base == GL_RG ? comp_snorm(t >> 8) : 0.0f, 0.0f, 1.0f};
             if (sgn) px_pack(format, type, v, o, true, false);
             else pack_tex_texel(base, kColorFmt, &t, format, type, o);

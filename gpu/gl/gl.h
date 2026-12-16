@@ -2229,6 +2229,10 @@ void   glStencilMaskSeparate(GLenum face, GLuint mask);
 // GL_ARB_texture_rg (no float or integer formats)
 #define GL_COMPRESSED_RED                       0x8225u
 #define GL_COMPRESSED_RG                        0x8226u
+#define GL_COMPRESSED_RGBA_BPTC_UNORM           0x8E8Cu // GL_ARB_texture_compression_bptc
+#define GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM     0x8E8Du
+#define GL_COMPRESSED_RGB_BPTC_SIGNED_FLOAT     0x8E8Eu
+#define GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT   0x8E8Fu
 #define GL_COMPRESSED_RED_RGTC1                 0x8DBBu
 #define GL_COMPRESSED_SIGNED_RED_RGTC1          0x8DBCu
 #define GL_COMPRESSED_RG_RGTC2                  0x8DBDu

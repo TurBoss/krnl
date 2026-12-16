@@ -39,6 +39,8 @@ constexpr ClassRow kClasses[] = {
     {GL_R8_SNORM, GL_VIEW_CLASS_8_BITS},
     {GL_COMPRESSED_RED_RGTC1, GL_VIEW_CLASS_RGTC1_RED}, {GL_COMPRESSED_SIGNED_RED_RGTC1, GL_VIEW_CLASS_RGTC1_RED},
     {GL_COMPRESSED_RG_RGTC2, GL_VIEW_CLASS_RGTC2_RG}, {GL_COMPRESSED_SIGNED_RG_RGTC2, GL_VIEW_CLASS_RGTC2_RG},
+    {GL_COMPRESSED_RGBA_BPTC_UNORM, GL_VIEW_CLASS_BPTC_UNORM}, {GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM, GL_VIEW_CLASS_BPTC_UNORM},
+    {GL_COMPRESSED_RGB_BPTC_SIGNED_FLOAT, GL_VIEW_CLASS_BPTC_FLOAT}, {GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT, GL_VIEW_CLASS_BPTC_FLOAT},
     {GL_COMPRESSED_RGB_S3TC_DXT1_EXT, GL_VIEW_CLASS_S3TC_DXT1_RGB},
     {GL_COMPRESSED_SRGB_S3TC_DXT1_EXT, GL_VIEW_CLASS_S3TC_DXT1_RGB},
     {GL_COMPRESSED_RGBA_S3TC_DXT1_EXT, GL_VIEW_CLASS_S3TC_DXT1_RGBA},
@@ -105,7 +107,7 @@ Res resource(GLenum target, uint32_t k, GLenum ifmt) {
     r.ok = true;
     if (tgt_ms(k)) r.ok = tex_ms_ok() && r.base != GL_STENCIL_INDEX && r.renderable();
     else if (k == kTgt3D) r.ok = !r.depth();
-    if (r.comp != abi::PipeFmt::kNone && k != kTgt2D && k != kTgtCube && !tgt_depth_layers(k)) r.ok = false;
+    if (r.comp != abi::PipeFmt::kNone && k != kTgt2D && k != kTgtCube && !comp_sliced(k, static_cast<GLint>(ifmt))) r.ok = false;
     return r;
 }
 

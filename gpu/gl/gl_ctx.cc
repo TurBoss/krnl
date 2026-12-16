@@ -4329,9 +4329,9 @@ bool glint::tex_image_args(uint32_t k, bool proxy, GLint level, GLint internalfo
     if (const GlTexture* t = proxy ? nullptr : find_tex(ctx(), ctx().tex_units[ctx().active_tex_unit].bound[k]); t && t->immutable)
         return set_err(GL_INVALID_OPERATION), false;
     const GLenum base = ifmt_removed(static_cast<GLenum>(internalformat)) ? GL_NONE : base_internal_format(internalformat);
-    // S3TC and RGTC images are two-dimensional, in layers too, and without border (EXT_texture_compression_s3tc)
+    // S3TC and RGTC images are two-dimensional, in layers too, BPTC also in slices, all without border
     if (comp_fmt(internalformat) != abi::PipeFmt::kNone) {
-        if (k != kTgt2D && k != kTgtCube && !tgt_depth_layers(k)) return set_err(GL_INVALID_ENUM), false;
+        if (k != kTgt2D && k != kTgtCube && !comp_sliced(k, internalformat)) return set_err(GL_INVALID_ENUM), false;
         if (border) return set_err(GL_INVALID_OPERATION), false;
     }
     const uint32_t max = k == kTgt3D ? max_tex_3d_size() : k == kTgtCube || k == kTgtCubeArray ? max_cube_size()

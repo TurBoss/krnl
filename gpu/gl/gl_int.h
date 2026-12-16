@@ -1674,7 +1674,9 @@ struct TexPlace {
 };
 bool tex_place(const GlTexture& t, uint32_t level, uint32_t face, TexPlace& o);
 // Compressed textures (gl_compress.cc)
-abi::PipeFmt comp_fmt(GLint internalformat);  // kNone unless an S3TC or RGTC format
+abi::PipeFmt comp_fmt(GLint internalformat);  // kNone unless an S3TC, RGTC or BPTC format
+bool comp_sliced(uint32_t k, GLint internalformat); // whether images of target k with depth take the format
+bool bptc_ok();
 bool rgtc_ok();
 uint32_t comp_query_formats(GLint* out);      // GL_COMPRESSED_TEXTURE_FORMATS, returns their count
 const GlCompImage* comp_find(const GlTexture& t, uint32_t level, uint32_t face);
@@ -1685,6 +1687,8 @@ void comp_drop_all(uint32_t serial);
 void comp_release();
 // Texels of a rectangle as tight A8R8G8B8
 bool comp_decode(const GlCompImage& im, uint32_t x, uint32_t y, uint32_t w, uint32_t h, DynArray<uint32_t>& out);
+// BC6H as four half floats R, G, B, A per texel, the others as above
+bool comp_decode_half(const GlCompImage& im, uint32_t x, uint32_t y, uint32_t w, uint32_t h, DynArray<uint32_t>& out);
 inline float comp_snorm(uint32_t biased) { return (static_cast<float>(biased & 0xffu) - 128.0f) / 127.0f; } // signed formats
 void comp_tex_image(GlTexture& t, uint32_t k, uint32_t face, uint32_t level, GLenum ifmt, uint32_t w, uint32_t h,
                     uint32_t d, GLenum format, GLenum type, const void* pixels);

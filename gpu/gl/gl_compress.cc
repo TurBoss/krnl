@@ -1,4 +1,5 @@
-// S3TC and RGTC compressed textures (GL 2.1 section 3.8.3, EXT_texture_compression_s3tc, ARB_texture_compression_rgtc)
+// S3TC, RGTC and BPTC compressed textures (GL 2.1 section 3.8.3, EXT_texture_compression_s3tc, ARB_texture_compression_rgtc,
+// ARB_texture_compression_bptc)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
@@ -7,12 +8,15 @@
 
 #include "gl/gl_int.h"
 #include "core/util/bc.h"
+#include "core/util/sw_fmt.h"
 
 namespace glint {
 
 namespace {
 
 using abi::PipeFmt;
+
+float clamp01(float v) { return v > 0.0f ? (v < 1.0f ? v : 1.0f) : 0.0f; }
 
 // Formats of GL_COMPRESSED_TEXTURE_FORMATS: general purpose ones, so not DXT1 with its one-bit alpha
 constexpr GLenum kQueryFormats[] = {GL_COMPRESSED_RGB_S3TC_DXT1_EXT, GL_COMPRESSED_RGBA_S3TC_DXT3_EXT,
@@ -47,34 +51,56 @@ void remove(GlCompImage& im) {
     --v.count;
 }
 
-// Blocks covering the w x h texel rectangle at (x, y) of im, from a tight A8R8G8B8 image of that size. Blocks
-// reaching over the image edge repeat the edge texels.
+// Words of an uncompressed texel: A8R8G8B8, or for BC6H four half floats R, G, B, A
+uint32_t texel_words(PipeFmt f) { return gpu::bc::is_float(f) ? 2u : 1u; }
+
+// Blocks covering the w x h texel rectangle at (x, y) of im, from a tight image of that size. Blocks reaching over
+// the image edge repeat the edge texels.
 void encode(GlCompImage& im, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint32_t* px) {
     const uint32_t bb = gpu::bc::block_bytes(im.fmt), stride = blocks(im.w) * bb;
+    const bool flt = gpu::bc::is_float(im.fmt);
     const bool punch = im.ifmt == GL_COMPRESSED_RGBA_S3TC_DXT1_EXT || im.ifmt == GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT;
     for (uint32_t by = 0; by < blocks(h); ++by)
         for (uint32_t bx = 0; bx < blocks(w); ++bx) {
-            uint8_t t[64];
+            uint8_t t[64], *const out = im.blocks + size_t{y / 4u + by} * stride + size_t{x / 4u + bx} * bb;
+            uint16_t hf[48];
             for (uint32_t i = 0; i < 16u; ++i) {
                 const uint32_t tx = bx * 4u + i % 4u, ty = by * 4u + i / 4u;
-                const uint32_t p = px[size_t{ty < h ? ty : h - 1u} * w + (tx < w ? tx : w - 1u)];
+                const size_t at = size_t{ty < h ? ty : h - 1u} * w + (tx < w ? tx : w - 1u);
+                if (flt) {
+                    for (uint32_t c = 0; c < 3u; ++c) hf[3u * i + c] = reinterpret_cast<const uint16_t*>(px)[4u * at + c];
+                    continue;
+                }
+                const uint32_t p = px[at];
                 t[4u * i] = static_cast<uint8_t>(p >> 16), t[4u * i + 1u] = static_cast<uint8_t>(p >> 8);
                 t[4u * i + 2u] = static_cast<uint8_t>(p), t[4u * i + 3u] = static_cast<uint8_t>(p >> 24);
             }
-            gpu::bc::encode(im.fmt, t, punch, im.blocks + size_t{y / 4u + by} * stride + size_t{x / 4u + bx} * bb);
+            if (flt) gpu::bc::encode_float(im.fmt, hf, out);
+            else gpu::bc::encode(im.fmt, t, punch, out);
         }
 }
 
-// Image z of client images to tight A8R8G8B8 texels of the base format, with the unpack state
+// Image z of client images to tight texels of the base format, with the unpack state
 bool unpack(GLenum ifmt, uint32_t k, uint32_t w, uint32_t h, uint32_t z, GLenum format, GLenum type, const void* pixels, DynArray<uint32_t>& out) {
     const GlContext& g = ctx();
-    if (!out.resize(size_t{w} * h)) return set_err(GL_OUT_OF_MEMORY), false;
+    const PipeFmt fmt = comp_fmt(static_cast<GLint>(ifmt));
+    if (!out.resize(size_t{w} * h * texel_words(fmt))) return set_err(GL_OUT_OF_MEMORY), false;
     const size_t bpp = px_bytes(format, type), row_px = g.unpack_row_len ? g.unpack_row_len : w;
     const size_t align = g.unpack_align ? g.unpack_align : 1u, stride = (row_px * bpp + align - 1u) & ~(align - 1u);
-    const size_t img = !tgt_depth_layers(k) ? 0u : (g.unpack_img_height ? g.unpack_img_height : h) * (size_t{g.unpack_skip_imgs} + z);
+    const size_t img = !tgt_depth_layers(k) && k != kTgt3D ? 0u : (g.unpack_img_height ? g.unpack_img_height : h) * (size_t{g.unpack_skip_imgs} + z);
     const auto* src = static_cast<const uint8_t*>(pixels) + (img + g.unpack_skip_rows) * stride + g.unpack_skip_px * bpp;
     const GLenum base = base_internal_format(static_cast<GLint>(ifmt));
-    if (gpu::bc::is_signed(comp_fmt(static_cast<GLint>(ifmt)))) {
+    if (gpu::bc::is_float(fmt)) {
+        auto* o = reinterpret_cast<uint16_t*>(out.data);
+        for (uint32_t y = 0; y < h; ++y)
+            for (uint32_t x = 0; x < w; ++x, o += 4) {
+                float v[4];
+                px_unpack(format, type, src + y * stride + x * bpp, v);
+                for (int c = 0; c < 4; ++c) o[c] = gpu::sw::f2h(v[c]);
+            }
+        return true;
+    }
+    if (gpu::bc::is_signed(fmt)) {
         auto snorm = [](float v) {
             v = v > 1.0f ? 1.0f : v > -1.0f ? v : -1.0f;
             return static_cast<uint32_t>(v * 127.0f + 128.5f);
@@ -150,10 +176,10 @@ GlTexture* bound(uint32_t k) {
     return t;
 }
 
-// 2D, cube map face and 2D array targets hold compressed images; kTgtCount for others
-uint32_t comp_target(GLenum target, bool sliced, uint32_t& face) {
+// 2D, cube map face and 2D array targets hold compressed images, 3D ones BPTC only; kTgtCount for others
+uint32_t comp_target(GLenum target, GLenum ifmt, bool sliced, uint32_t& face) {
     face = cube_face(target);
-    if (const uint32_t k = tex_tgt(target); sliced) return tgt_depth_layers(k) && tgt_ok(k) ? k : kTgtCount;
+    if (const uint32_t k = tex_tgt(target); sliced) return comp_sliced(k, static_cast<GLint>(ifmt)) && tgt_ok(k) ? k : kTgtCount;
     return face < kCubeFaces ? kTgtCube : target == GL_TEXTURE_2D ? kTgt2D : kTgtCount;
 }
 
@@ -168,6 +194,9 @@ bool block_rect(const GlCompImage& im, GLint x, GLint y, GLsizei w, GLsizei h) {
 
 } // namespace
 
+bool bptc_ok() { return ctx().glsl && integer_ok() && (ctx().pipe_caps.features2 & abi::kPipeFeat2TexBptc); }
+bool comp_sliced(uint32_t k, GLint ifmt) { return tgt_depth_layers(k) || (k == kTgt3D && comp_fmt(ifmt) >= PipeFmt::kBc6hUfloat); }
+
 bool rgtc_ok() { return ctx().glsl && (ctx().pipe_caps.features & abi::kPipeFeatTexRgtc); }
 
 abi::PipeFmt comp_fmt(GLint ifmt) {
@@ -177,6 +206,10 @@ abi::PipeFmt comp_fmt(GLint ifmt) {
     case GL_COMPRESSED_SIGNED_RED_RGTC1: return rgtc_ok() ? PipeFmt::kBc4Snorm : PipeFmt::kNone;
     case GL_COMPRESSED_RG_RGTC2: return rgtc_ok() ? PipeFmt::kBc5Unorm : PipeFmt::kNone;
     case GL_COMPRESSED_SIGNED_RG_RGTC2: return rgtc_ok() ? PipeFmt::kBc5Snorm : PipeFmt::kNone;
+    case GL_COMPRESSED_RGBA_BPTC_UNORM: return bptc_ok() ? PipeFmt::kBc7Unorm : PipeFmt::kNone;
+    case GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM: return !bptc_ok() ? PipeFmt::kNone : srgb_ok() ? PipeFmt::kBc7Srgb : PipeFmt::kBc7Unorm;
+    case GL_COMPRESSED_RGB_BPTC_SIGNED_FLOAT: return bptc_ok() ? PipeFmt::kBc6hSfloat : PipeFmt::kNone;
+    case GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT: return bptc_ok() ? PipeFmt::kBc6hUfloat : PipeFmt::kNone;
     case GL_COMPRESSED_RGB_S3TC_DXT1_EXT: case GL_COMPRESSED_RGBA_S3TC_DXT1_EXT: return PipeFmt::kBc1Unorm;
     case GL_COMPRESSED_RGBA_S3TC_DXT3_EXT: return PipeFmt::kBc2Unorm;
     case GL_COMPRESSED_RGBA_S3TC_DXT5_EXT: return PipeFmt::kBc3Unorm;
@@ -257,21 +290,42 @@ void comp_release() {
     v.release();
 }
 
-bool comp_decode(const GlCompImage& im, uint32_t x, uint32_t y, uint32_t w, uint32_t h, DynArray<uint32_t>& out) {
-    if (!out.resize(size_t{w} * h)) return set_err(GL_OUT_OF_MEMORY), false;
+// Texels of texel_words(); 8 bits for all formats when bytes
+static bool comp_texels(const GlCompImage& im, uint32_t x, uint32_t y, uint32_t w, uint32_t h, DynArray<uint32_t>& out, bool bytes) {
+    const bool flt = gpu::bc::is_float(im.fmt) && !bytes;
+    if (!out.resize(size_t{w} * h * (flt ? 2u : 1u))) return set_err(GL_OUT_OF_MEMORY), false;
     const uint32_t bb = gpu::bc::block_bytes(im.fmt), stride = blocks(im.w) * bb;
     for (uint32_t by = y / 4u; by * 4u < y + h; ++by)
         for (uint32_t bx = x / 4u; bx * 4u < x + w; ++bx) {
             uint8_t t[64];
-            gpu::bc::decode(im.fmt, im.blocks + size_t{by} * stride + size_t{bx} * bb, t);
+            uint16_t hf[48];
+            const uint8_t* const blk = im.blocks + size_t{by} * stride + size_t{bx} * bb;
+            if (gpu::bc::is_float(im.fmt)) gpu::bc::decode_float(im.fmt, blk, hf);
+            else gpu::bc::decode(im.fmt, blk, t);
+            for (uint32_t i = 0; gpu::bc::is_float(im.fmt) && bytes && i < 16u; ++i) {
+                for (uint32_t c = 0; c < 3u; ++c) t[4u * i + c] = static_cast<uint8_t>(clamp01(gpu::sw::h2f(hf[3u * i + c])) * 255.0f + 0.5f);
+                t[4u * i + 3u] = 255;
+            }
             for (uint32_t i = 0; i < 16u; ++i) {
                 const uint32_t tx = bx * 4u + i % 4u, ty = by * 4u + i / 4u;
                 if (tx < x || ty < y || tx >= x + w || ty >= y + h) continue;
+                if (flt) {
+                    auto* o = reinterpret_cast<uint16_t*>(out.data) + 4u * (size_t{ty - y} * w + (tx - x));
+                    o[0] = hf[3u * i], o[1] = hf[3u * i + 1u], o[2] = hf[3u * i + 2u], o[3] = 0x3c00u;
+                    continue;
+                }
                 out[size_t{ty - y} * w + (tx - x)] = uint32_t{t[4u * i + 3u]} << 24 | uint32_t{t[4u * i]} << 16 |
                                                      uint32_t{t[4u * i + 1u]} << 8 | t[4u * i + 2u];
             }
         }
     return true;
+}
+
+bool comp_decode(const GlCompImage& im, uint32_t x, uint32_t y, uint32_t w, uint32_t h, DynArray<uint32_t>& out) {
+    return comp_texels(im, x, y, w, h, out, true);
+}
+bool comp_decode_half(const GlCompImage& im, uint32_t x, uint32_t y, uint32_t w, uint32_t h, DynArray<uint32_t>& out) {
+    return comp_texels(im, x, y, w, h, out, false);
 }
 
 void comp_tex_image(GlTexture& t, uint32_t k, uint32_t face, uint32_t level, GLenum ifmt, uint32_t w, uint32_t h,
@@ -315,10 +369,12 @@ void comp_copy_sub_image(GlTexture& t, uint32_t k, uint32_t face, uint32_t level
     const GlCompImage* im = find(t.serial, level, face);
     if (!im || !fb_read_pixels_ok() || !block_rect(*im, xoff, yoff, w, h) || !w || !h) return;
     DynArray<uint32_t> px{};
-    if (!px.resize(static_cast<size_t>(w) * static_cast<size_t>(h))) return set_err(GL_OUT_OF_MEMORY);
-    raw_read(x, y, w, h, GL_BGRA, GL_UNSIGNED_BYTE, px.data);
+    const uint32_t words = texel_words(im->fmt);
+    const GLenum format = words > 1u ? GL_RGBA : GL_BGRA, type = words > 1u ? GL_HALF_FLOAT : GL_UNSIGNED_BYTE;
+    if (!px.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * words)) return set_err(GL_OUT_OF_MEMORY);
+    raw_read(x, y, w, h, format, type, px.data);
     with_packed_transfer([&] {
-        comp_tex_sub_image(t, k, face, level, xoff, yoff, zoff, w, h, 1, GL_BGRA, GL_UNSIGNED_BYTE, px.data);
+        comp_tex_sub_image(t, k, face, level, xoff, yoff, zoff, w, h, 1, format, type, px.data);
     });
     px.release();
 }
@@ -326,41 +382,53 @@ void comp_copy_sub_image(GlTexture& t, uint32_t k, uint32_t face, uint32_t level
 // Each level a 2x2 box reduction of the decoded one above, compressed again
 void comp_gen_mips(GlTexture& t) {
     const bool cube = t.target == GL_TEXTURE_CUBE_MAP;
-    const uint32_t k = cube ? kTgtCube : tex_layered(t) ? tex_tgt(t.target) : kTgt2D;
+    const uint32_t k = cube ? kTgtCube : tex_layered(t) || t.target == GL_TEXTURE_3D ? tex_tgt(t.target) : kTgt2D;
     for (uint32_t f = cube ? 0u : kCubeFaces; f < (cube ? kCubeFaces : kCubeFaces + 1u); ++f) {
         const GlCompImage* base = comp_find(t, 0u, f);
         if (!base) continue;
         const GLenum ifmt = base->ifmt;
-        const uint32_t d = base->d;
-        uint32_t w = base->w, h = base->h;
+        const uint32_t n = texel_words(base->fmt);
+        uint32_t w = base->w, h = base->h, d = base->d;
         DynArray<uint32_t> px{}, one{}; // all layers, and one
         auto quit = [&](GLenum e) { px.release(), one.release(), set_err(e); };
-        if (!px.resize(size_t{w} * h * d)) return quit(GL_OUT_OF_MEMORY);
+        if (!px.resize(size_t{w} * h * d * n)) return quit(GL_OUT_OF_MEMORY);
         for (uint32_t z = 0; z < d; ++z) {
-            if (!comp_decode(comp_layer(*base, z), 0u, 0u, w, h, one)) return quit(GL_OUT_OF_MEMORY);
-            __builtin_memcpy(px.data + size_t{z} * w * h, one.data, size_t{w} * h * 4u);
+            if (!comp_decode_half(comp_layer(*base, z), 0u, 0u, w, h, one)) return quit(GL_OUT_OF_MEMORY);
+            __builtin_memcpy(px.data + size_t{z} * w * h * n, one.data, size_t{w} * h * n * 4u);
         }
-        for (uint32_t l = 1; (w > 1u || h > 1u) && l < t.pipe_levels; ++l) {
-            const uint32_t nw = w > 1u ? w / 2u : 1u, nh = h > 1u ? h / 2u : 1u, sx = w > 1u ? 1u : 0u, sy = h > 1u ? 1u : 0u;
-            for (uint32_t z = 0; z < d; ++z)
+        for (uint32_t l = 1; (w > 1u || h > 1u || (k == kTgt3D && d > 1u)) && l < t.pipe_levels; ++l) {
+            const bool deep = k == kTgt3D && d > 1u;
+            const uint32_t nw = w > 1u ? w / 2u : 1u, nh = h > 1u ? h / 2u : 1u, nd = deep ? d / 2u : d, sx = w > 1u ? 1u : 0u, sy = h > 1u ? 1u : 0u;
+            for (uint32_t z = 0; z < nd; ++z)
                 for (uint32_t y = 0; y < nh; ++y)
                     for (uint32_t x = 0; x < nw; ++x) {
                         // In place: the destination never passes the source texels still to be read
-                        const uint32_t* a = px.data + (size_t{z} * h + (size_t{y} << sy)) * w + (size_t{x} << sx);
-                        const uint32_t p[4] = {a[0], a[sx], a[size_t{sy} * w], a[size_t{sy} * w + sx]};
-                        uint32_t o = 0u;
-                        for (uint32_t s = 0; s < 32u; s += 8u) {
-                            uint32_t sum = 2u;
-                            for (uint32_t q : p) sum += q >> s & 0xffu;
-                            o |= sum / 4u << s;
+                        const size_t a = ((size_t{z} << deep) * h + (size_t{y} << sy)) * w + (size_t{x} << sx), o = (size_t{z} * nh + y) * nw + x;
+                        const size_t p[8] = {a, a + sx, a + size_t{sy} * w, a + size_t{sy} * w + sx, a + size_t{w} * h, a + size_t{w} * h + sx,
+                                             a + size_t{w} * h + size_t{sy} * w, a + size_t{w} * h + size_t{sy} * w + sx};
+                        const uint32_t cnt = deep ? 8u : 4u;
+                        if (n > 1u) {
+                            auto* hf = reinterpret_cast<uint16_t*>(px.data);
+                            float sum[4] = {};
+                            for (uint32_t q = 0; q < cnt; ++q)
+                                for (uint32_t c = 0; c < 4u; ++c) sum[c] += gpu::sw::h2f(hf[4u * p[q] + c]);
+                            for (uint32_t c = 0; c < 4u; ++c) hf[4u * o + c] = gpu::sw::f2h(sum[c] / static_cast<float>(cnt));
+                            continue;
                         }
-                        px[(size_t{z} * nh + y) * nw + x] = o;
+                        uint32_t v = 0u;
+                        for (uint32_t b = 0; b < 32u; b += 8u) {
+                            uint32_t sum = cnt / 2u;
+                            for (uint32_t q = 0; q < cnt; ++q) sum += px[p[q]] >> b & 0xffu;
+                            v |= sum / cnt << b;
+                        }
+                        px[o] = v;
                     }
+            d = nd;
             w = nw, h = nh;
             if (const GlCompImage* have = t.immutable ? comp_find(t, l, f) : nullptr) { // in place, for the views of it
                 for (uint32_t z = 0; z < d; ++z) {
                     GlCompImage lay = comp_layer(*have, z);
-                    encode(lay, 0u, 0u, w, h, px.data + size_t{z} * w * h);
+                    encode(lay, 0u, 0u, w, h, px.data + size_t{z} * w * h * n);
                     glsl_comp_upload(t, lay, 0u, 0u, w, h);
                 }
                 continue;
@@ -369,7 +437,7 @@ void comp_gen_mips(GlTexture& t) {
             if (!(im.blocks = mem_new(comp_size(im)))) return quit(GL_OUT_OF_MEMORY);
             for (uint32_t z = 0; z < d; ++z) {
                 GlCompImage lay = comp_layer(im, z);
-                encode(lay, 0u, 0u, w, h, px.data + size_t{z} * w * h);
+                encode(lay, 0u, 0u, w, h, px.data + size_t{z} * w * h * n);
             }
             define(t, k, l, f, ifmt, w, h, d, im.blocks);
         }
@@ -386,7 +454,7 @@ namespace {
 
 void comp_image(bool sliced, GLenum target, GLint level, GLenum ifmt, GLsizei width, GLsizei height, GLsizei depth,
                 GLint border, GLsizei size, const void* data) {
-    const bool proxy = sliced ? tgt_depth_layers(proxy_tgt(target)) && tgt_ok(proxy_tgt(target))
+    const bool proxy = sliced ? comp_sliced(proxy_tgt(target), static_cast<GLint>(ifmt)) && tgt_ok(proxy_tgt(target))
                               : target == GL_PROXY_TEXTURE_2D || target == GL_PROXY_TEXTURE_CUBE_MAP;
     if (size < 0) return set_err(GL_INVALID_VALUE);
     if (proxy) {
@@ -402,7 +470,7 @@ void comp_image(bool sliced, GLenum target, GLint level, GLenum ifmt, GLsizei wi
         return;
     if (begin_reject()) return;
     uint32_t face;
-    const uint32_t k = comp_target(target, sliced, face);
+    const uint32_t k = comp_target(target, ifmt, sliced, face);
     const PipeFmt f = comp_fmt(static_cast<GLint>(ifmt));
     if (k == kTgtCount || f == PipeFmt::kNone) return set_err(GL_INVALID_ENUM);
     if (border) return set_err(GL_INVALID_VALUE);
@@ -430,7 +498,7 @@ void comp_sub_image(bool sliced, GLenum target, GLint level, GLint xoffset, GLin
         return;
     if (begin_reject()) return;
     uint32_t face;
-    const uint32_t k = comp_target(target, sliced, face);
+    const uint32_t k = comp_target(target, format, sliced, face);
     const PipeFmt f = comp_fmt(static_cast<GLint>(format));
     if (k == kTgtCount || f == PipeFmt::kNone) return set_err(GL_INVALID_ENUM);
     if (level < 0 || level >= 32) return set_err(GL_INVALID_VALUE);
