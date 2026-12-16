@@ -242,7 +242,9 @@ const char* Isel::prologue() {
     setup_base = push_base + p.push_regs;
     payload_end = setup_base + 2 * static_cast<uint32_t>(p.fs_inputs.size());
 
-    for (const S::Inst& x : m.code) p.kills |= x.op == S::Op::kKill;
+    bool loops = false;
+    for (const S::Inst& x : m.code) p.kills |= x.op == S::Op::kKill, loops |= x.op == S::Op::kLoop;
+    halts = p.kills && loops; // discarded pixels leave loops; elsewhere they go on for the derivatives of the others
     if (p.kills) {
         // f1.0 tracks the live pixels, starting from the dispatch mask in g1.7 (low word)
         Opnd f;
@@ -341,6 +343,9 @@ void Isel::kill(const S::Inst& x) {
     }
     // predicated on and updating f1.0: discarded pixels stay off
     c->i.pred = kPredNormal, c->i.flag = 2;
+    if (!halts) return;
+    VInst& h = emit(Op::kHalt, Opnd{null_reg(Type::kD), kNoV});
+    h.i.pred = kPredNormal, h.i.pred_inv = true, h.i.flag = 2;
 }
 
 // One sampler message for all channels, or one per 8 channels where SIMD16 has none (gradients) or it is too long.
@@ -632,6 +637,7 @@ void Isel::urb_writes() {
 }
 
 void Isel::rt_writes() {
+    if (halts) emit(Op::kHalt, Opnd{null_reg(Type::kD), kNoV}); // halted channels resume here
     const uint32_t no = static_cast<uint32_t>(m.outputs.size());
     constexpr uint32_t kNone = ~0u;
     uint32_t color[8] = {kNone, kNone, kNone, kNone, kNone, kNone, kNone, kNone}, depth_out = kNone;

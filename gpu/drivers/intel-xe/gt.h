@@ -40,7 +40,9 @@ struct Engine {
     uint32_t half_seqno[2]{}, touched = 0, half = 0; // last request in each ring half, halves of the open request, half of the tail
     uint32_t done = 0; // newest seqno seen complete, saves reads over the bus
     uint32_t open = 0; // batches in the request that is not submitted yet
-    bool pending = false, active = false, first = true, ok = false;
+    uint32_t resets = 0;
+    bool (*setup)(Device&) = nullptr; // first request of a new context
+    bool pending = false, active = false, first = true, ok = false, resetting = false;
 };
 
 // engine.cc

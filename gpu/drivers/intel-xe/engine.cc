@@ -28,10 +28,14 @@ namespace T = tables::i915;
 constexpr uint32_t kRingHead = 0x34, kHwsPga = 0x80, kHwstam = 0x98, kMiMode = 0x9c, kEir = 0xb0, kEmr = 0xb4;
 constexpr uint32_t kEsr = 0xb8, kCmdCctl = 0xc4, kExeclistStatusLo = 0x234, kRingMode = 0x29c, kCsbPtr = 0x3a0;
 constexpr uint32_t kActhd = 0x74, kElsq = 0x510, kElCtrl = 0x550, kCsbMmio0 = 0x370, kCsbMmio6 = 0x3c0;
+constexpr uint32_t kResetCtl = 0xd0, kResetRequest = 1, kResetReady = 2, kResetCatError = 4;
+constexpr uint32_t kModeIdle = 1u << 9, kPrefetchDisable = 1u << 10;
 constexpr uint32_t kStopRing = 1u << 8, kDisableLegacyMode = 1u << 3, kElCtrlLoad = 1;
 // GT-level registers (L/gt/intel_gt_regs.h:365, 961, 1052; L/i915_perf_oa_regs.h:93).
+constexpr uint32_t kGdrst = 0x941c, kMsgIdleRcs = 0x8000, kMsgIdleBcs = 0x800c, kPwrgtDomainStatus = 0xa2a0;
 constexpr uint32_t kPatIndex = 0x4800, kLncfMocs = 0xb020, kOaTlbInv = 0xceec;
 constexpr uint32_t kCsbIdle = 0x7ff;
+constexpr uint32_t kHangUs = 2000000; // a request running longer has locked up the engine
 // Engine class in the context descriptor (L/gt/intel_engine_types.h).
 constexpr uint32_t kRenderClass = 0, kCopyClass = 3;
 
@@ -156,6 +160,8 @@ void csb_process(Engine& e) {
     (void)rd(e, kCsbPtr); // "magic delay for tgl" posting read
 }
 
+bool engine_reset(Engine& e);
+
 // Requests stay below half the ring; entering a half waits for the last request of its previous lap.
 bool ring_enter(Engine& e, uint32_t half) {
     if (half != e.half && e.half_seqno[half] && !engine_wait(e, e.half_seqno[half])) return false;
@@ -170,11 +176,10 @@ bool submit(Engine& e) {
     if (!d.wait_for([&] {
             csb_process(e);
             return !e.pending;
-        }, 100000)) {
+        }, kHangUs)) {
         d.log(e.name, ~0ull, ": ELSQ load not promoted");
         engine_dump(e);
-        e.ok = false;
-        return false;
+        return engine_reset(e); // this request is lost with the others
     }
     put(lrc_regs(e) + kCtxRingTail + 1, e.tail);
     wmb();
@@ -262,6 +267,73 @@ void engine_hw_init(Engine& e) {
     wr(e, kEmr, ~1u);
 }
 
+// LNCFCMOCS, which the render domain reset clears (intel_mocs.c:615-684)
+void l3_mocs(Device& d) {
+    auto l3cc = [](uint32_t idx, uint32_t unused) {
+        for (const auto& e : tables::kDg1Mocs)
+            if (e.index == idx) return e.l3cc;
+        return unused;
+    };
+    const uint32_t unused = l3cc(5, 0); // unused entries take entry 5 (L/gt/intel_mocs.c:474-480)
+    for (uint32_t i = 0; i < 32; ++i) d.wr(kLncfMocs + 4 * i, l3cc(2 * i + 1, unused) << 16 | l3cc(2 * i, unused));
+}
+
+void pause_us(Device& d, uint32_t us) {
+    (void)d.wait_for([] { return false; }, us);
+}
+
+// Recovers an engine whose request does not complete: stop, reset request, engine domain reset (i915 gen8_reset_engines,
+// gen6_hw_domain_reset), then a new context. Unfinished requests are lost and count as complete.
+bool engine_reset(Engine& e) {
+    Device& d = *e.d;
+    if (e.resetting) return e.ok = false;
+    e.resetting = true;
+    const uint32_t last = e.seqno + (e.open ? 1u : 0u), lost = last - ld(hws(e) + kHwsSeqno);
+    wr(e, kMiMode, reg::masked_en(kStopRing));
+    wr(e, kRingMode, reg::masked_en(kPrefetchDisable)); // Wa_22011802037, with the wait for pending force wakes
+    (void)d.wait(e.base + kMiMode, kModeIdle, kModeIdle, 100000);
+    const uint32_t idle = d.rd(e.kind == EngineKind::kRender ? kMsgIdleRcs : kMsgIdleBcs);
+    if (const uint32_t fw = (idle & idle >> 16 & 0x3e00) >> 9) {
+        pause_us(d, 1);
+        (void)d.wait(kPwrgtDomainStatus, fw, fw, 5000);
+        pause_us(d, 1);
+    }
+    const uint32_t ctl = rd(e, kResetCtl);
+    bool ok = true;
+    if (ctl & kResetCatError) {
+        wr(e, kResetCtl, reg::masked_en(kResetCatError));
+        ok = d.wait(e.base + kResetCtl, kResetCatError, 0, 700);
+    } else if (!(ctl & kResetReady)) {
+        wr(e, kResetCtl, reg::masked_en(kResetRequest));
+        ok = d.wait(e.base + kResetCtl, kResetReady, kResetReady, 700);
+    }
+    if (!ok) d.log(e.name, ~0ull, ": not ready for reset, RESET_CTL ", rd(e, kResetCtl));
+    const uint32_t domain = e.kind == EngineKind::kRender ? 1u << 1 : 1u << 2;
+    ok = true;
+    for (uint32_t i = 0; ok && i < 2; ++i) { // the second one orders the register state behind the first
+        d.wr(kGdrst, domain);
+        ok = d.wait(kGdrst, domain, 0, 2000);
+    }
+    pause_us(d, 50);
+    wr(e, kResetCtl, reg::masked_dis(kResetRequest));
+    if (ok) {
+        e.seqno = e.done = last;
+        put(hws(e) + kHwsSeqno, last);
+        e.tail = e.touched = e.half = e.open = e.half_seqno[0] = e.half_seqno[1] = 0;
+        e.pending = e.active = false, e.first = true;
+        ++e.resets;
+        if (e.kind == EngineKind::kRender) l3_mocs(d);
+        lrc_init(e);
+        engine_hw_init(e);
+        engine_tlb_invalidate(e);
+        e.ok = true;
+        ok = e.setup(d);
+    }
+    e.ok = ok, e.resetting = false;
+    d.log(e.name, ~0ull, ok ? ": reset, lost requests " : ": reset failed, lost requests ", lost);
+    return ok;
+}
+
 bool on_map(Device& d, const Mem& m) { return ppgtt_map(d, m); }
 void on_unmap(Device& d, const Mem& m) { ppgtt_unmap(d, m); }
 
@@ -318,13 +390,12 @@ bool engine_wait(Engine& e, uint32_t s) {
     for (uint32_t last;;) {
         if (seqno_passed(e, s)) return true;
         last = e.done;
-        if (e.d->wait_for([&] { return seqno_passed(e, s); }, 2000000)) return true;
+        if (e.d->wait_for([&] { return seqno_passed(e, s); }, kHangUs)) return true;
         if (e.done == last) break;
     }
     e.d->log(e.name, ~0ull, ": timeout waiting for seqno ", s);
     engine_dump(e);
-    e.ok = false;
-    return false;
+    return engine_reset(e);
 }
 
 bool engine_idle(Engine& e) { return request_flush(e) && (!e.seqno || engine_wait(e, e.seqno)); }
@@ -334,18 +405,22 @@ void ring_emit(Engine& e, uint32_t v) {
     e.tail = (e.tail + 4) % e.ring_bytes;
 }
 
-// Room for n dwords; at the ring end the rest is padded with NOOPs.
+// Room for n dwords; at the ring end the rest is padded with NOOPs. A reset while waiting starts over.
 bool ring_begin(Engine& e, uint32_t n) {
+    const uint32_t resets = e.resets;
     const uint32_t half = e.ring_bytes / 2;
     const uint32_t bytes = n * 4 + 64;
     if (!e.ok || bytes > half) return false;
     e.touched = 0;
     if (!ring_enter(e, e.tail / half)) return false;
+    if (e.resets != resets) return ring_begin(e, n);
     if (e.tail + bytes > e.ring_bytes) {
         while (e.tail) ring_emit(e, kMiNoop);
         if (!ring_enter(e, 0)) return false;
+        if (e.resets != resets) return ring_begin(e, n);
     }
-    return ring_enter(e, (e.tail + bytes - 1) / half);
+    if (!ring_enter(e, (e.tail + bytes - 1) / half)) return false;
+    return e.resets == resets || ring_begin(e, n);
 }
 
 // RCS: gen12_emit_flush_rcs(EMIT_INVALIDATE) plus Wa_18022495364 (gen12_invalidate_state_cache);
@@ -455,18 +530,12 @@ void gt_set_max_clock(Device& d) {
     d.log("gt: clock MHz ", mhz(before), " raised to ", mhz(current()));
 }
 
-// GT parts every engine depends on: PAT (tgl_setup_private_ppat), LNCFCMOCS (intel_mocs.c:615-684) and the PPGTT.
+// GT parts every engine depends on: PAT (tgl_setup_private_ppat), LNCFCMOCS and the PPGTT.
 bool gt_init(Device& d) {
     if (!fw_get(d, kFwGt | kFwRender)) return d.fail("gt: forcewake failed"); // held while the engines are in use
     static constexpr uint32_t kPat[] = {3, 1, 2, 0, 3, 3, 3, 3}; // WB, WC, WT, UC (L/gt/intel_gtt.c:540-551)
     for (uint32_t i = 0; i < 8; ++i) d.wr(kPatIndex + 4 * i, kPat[i]);
-    auto l3cc = [](uint32_t idx, uint32_t unused) {
-        for (const auto& e : tables::kDg1Mocs)
-            if (e.index == idx) return e.l3cc;
-        return unused;
-    };
-    const uint32_t unused = l3cc(5, 0); // unused entries take entry 5 (L/gt/intel_mocs.c:474-480)
-    for (uint32_t i = 0; i < 32; ++i) d.wr(kLncfMocs + 4 * i, l3cc(2 * i + 1, unused) << 16 | l3cc(2 * i, unused));
+    l3_mocs(d);
     if (!(d.ppgtt = gpu::make<Ppgtt>()) || !(d.ppgtt->pml4 = table_page(d))) return d.fail("gt: PPGTT allocation failed");
     for (const Mem& m : d.maps)
         if (!ppgtt_map(d, m)) return d.fail("gt: PPGTT mapping failed");

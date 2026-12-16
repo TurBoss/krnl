@@ -38,6 +38,7 @@ private:
     Vec<Opnd> in;           // IR input components
     uint32_t push_base = 0, setup_base = 0;
     bool returned = false;
+    bool halts = false; // KILL ends the pixel with HALT
     // structured flow; RET inside it sets ret_v and masks the lane off through BREAK or guard IFs
     struct Flow {
         bool loop, ret;
