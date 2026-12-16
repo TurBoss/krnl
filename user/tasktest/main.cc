@@ -183,9 +183,10 @@ bool short_sleeps() {
 }
 
 abi::IoRing g_ring, g_handler_ring;
+abi::OpCode g_wait_op; // kSleep or kPoll without files
 volatile unsigned g_handler_us = 0;
 
-int32_t sleep_for(abi::IoRing& ring, uint32_t ms) { return usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, ms, 1)); }
+int32_t sleep_for(abi::IoRing& ring, uint32_t ms) { return usr::ring_call(ring, usr::make_sqe(g_wait_op, 0, 0, 0, ms, 1)); }
 
 unsigned timed_sleep(abi::IoRing& ring, uint32_t ms) {
     const unsigned t0 = now_us();
@@ -204,37 +205,55 @@ bool own_timeouts() {
     usr::ring_init(g_handler_ring);
     bool ok = true;
     const auto check = [&](bool good, const char* what, unsigned us) {
-        if (!good) printf("[tasktest] timeouts: %s took %u us FAILED\n", what, us);
+        if (!good) printf("[tasktest] timeouts: %s, %s took %u us FAILED\n", g_wait_op == abi::OpCode::kPoll ? "poll" : "sleep", what, us);
         ok = ok && good;
     };
-    // No other system call between the waits, it would end the first one.
-    unsigned from = now_us();
-    (void)sleep_for(g_ring, 40);
-    while (sleep_for(g_ring, 100) == abi::kErrAgain) {}
-    unsigned us = now_us() - from;
-    check(us >= 135000u, "a sleep given up after 40 ms and one of 100 ms", us);
-
-    static volatile uint32_t word = 0;
-    from = now_us();
-    for (unsigned i = 0; i < 4; ++i) (void)usr::futex_wait(g_ring, &word, 0, 50);
-    us = now_us() - from;
-    check(us >= 195000u, "four futex waits of 50 ms", us);
-
     const auto handle = [](uintptr_t handler) {
         return usr::ring_call(g_ring, usr::make_sqe(abi::OpCode::kSigAction, abi::kSigUsr1, handler, 0, 0, 1));
     };
     if (handle(reinterpret_cast<uintptr_t>(sleep_in_handler)) != abi::kErrOk) return check(false, "setting a signal handler", 0), false;
-    const pid_t self = getpid(), pid = fork();
-    if (pid == 0) {
-        usleep(400000);
-        kill(self, abi::kSigUsr1);
-        _exit(0);
+    constexpr abi::OpCode kOps[] = {abi::OpCode::kSleep, abi::OpCode::kPoll};
+    for (const abi::OpCode op : kOps) {
+        g_wait_op = op;
+        // No other system call between the waits, it would end the first one.
+        unsigned from = now_us();
+        (void)sleep_for(g_ring, 40);
+        while (sleep_for(g_ring, 100) == abi::kErrAgain) {}
+        unsigned us = now_us() - from;
+        check(us >= 135000u, "40 ms without a repetition and then 100 ms", us);
+
+        const pid_t self = getpid(), pid = fork();
+        if (pid == 0) {
+            usleep(400000);
+            kill(self, abi::kSigUsr1);
+            _exit(0);
+        }
+        from = now_us();
+        int32_t r;
+        while ((r = sleep_for(g_ring, 600)) == abi::kErrAgain) {}
+        us = now_us() - from;
+        waitpid(pid, nullptr, 0);
+        const bool poll = op == abi::OpCode::kPoll; // ends with the handler
+        check(g_handler_us >= 115000u && g_handler_us < 400000u, "120 ms in a signal handler", g_handler_us);
+        check(r == (poll ? abi::kErrIntr : abi::kErrOk) && us >= (poll ? 515000u : 595000u) && us < 900000u, "600 ms interrupted by it", us);
     }
-    us = timed_sleep(g_ring, 600);
-    waitpid(pid, nullptr, 0);
     (void)handle(abi::kSigDfl);
-    check(g_handler_us >= 115000u && g_handler_us < 400000u, "sleep in a signal handler", g_handler_us);
-    check(us >= 595000u && us < 900000u, "sleep interrupted by the handler", us);
+
+    static volatile uint32_t word = 0;
+    unsigned from = now_us();
+    for (unsigned i = 0; i < 4; ++i) (void)usr::futex_wait(g_ring, &word, 0, 50);
+    unsigned us = now_us() - from;
+    check(us >= 195000u, "four futex waits of 50 ms", us);
+
+    static abi::IpcMsg msg;
+    abi::Sqe lazy = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg),
+                                  abi::kIpcRecvTimeout | abi::kIpcRecvLazy, 1);
+    lazy.aux[1] = 1;
+    (void)usr::ring_call(g_ring, lazy);
+    from = now_us();
+    for (unsigned i = 0; i < 5; ++i) (void)sleep_for(g_ring, 50);
+    us = now_us() - from;
+    check(us >= 245000u && us < 350000u, "five times 50 ms after a lazy wait", us);
     printf("[tasktest] timeouts %s\n", ok ? "ok" : "FAILED");
     return ok;
 }
