@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "drivers/intel-common/hang.h"
 #include "xe.h"
 
 namespace fb::xe {
@@ -43,6 +44,7 @@ struct Engine {
     uint32_t open = 0; // batches in the request that is not submitted yet
     uint32_t resets = 0;
     bool (*setup)(Device&) = nullptr; // first request of a new context
+    intel::HangWatch watch;
     bool pending = false, active = false, first = true, ok = false, resetting = false;
 };
 
@@ -61,6 +63,7 @@ bool request_flush(Engine& e);
 inline uint32_t request_seqno(const Engine& e) { return e.seqno + (e.open ? 1u : 0u); } // of the newest batch
 bool seqno_passed(Engine& e, uint32_t s);
 bool engine_wait(Engine& e, uint32_t s);
+bool engine_poll(Engine& e, uint32_t s); // engine_wait() without waiting: whether the request completed or is lost
 bool engine_idle(Engine& e);
 void engine_dump(Engine& e);
 void engine_tlb_invalidate(Engine& e);

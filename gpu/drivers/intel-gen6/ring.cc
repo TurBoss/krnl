@@ -13,7 +13,7 @@ constexpr uint32_t kRingBytes = 128 * 1024;
 constexpr uint32_t kHwsSeqno = 0x40 * 4;  // offset in the status page (I915_GEM_HWS_SEQNO)
 constexpr uint32_t kHwsScratch = kHwsSeqno + 0x40; // written, never read
 constexpr uint32_t kGap = 128;            // between tail and head
-constexpr uint32_t kHangUs = 2000000;
+using intel::kHangLookUs;
 constexpr uint32_t kFenceRepeats = 32;    // Gen7 may announce a flush before its write landed (GEN7_XCS_WA)
 constexpr uint32_t kFenceDwords = 3 + kFenceRepeats * 3 + 4 + 1;
 constexpr uint32_t kInvalidateDwords = 3 * kPipeControlDwords;
@@ -74,6 +74,7 @@ bool recover(Engine& e) {
     if (!e.ok) return false; // again during the restart
     dump(e);
     e.ok = false;
+    e.watch.restart();
     d.wr(reg::kGdrst, e.reset);
     if (!d.wait(reg::kGdrst, e.reset, 0, 5000)) return d.fail("ring: engine reset timed out");
     *reinterpret_cast<volatile uint32_t*>(e.hws.cpu + kHwsSeqno) = abi::cpu_to_le32(e.seqno);
@@ -129,7 +130,9 @@ bool make_space(Engine& e, uint32_t bytes) {
         return e.space >= bytes;
     };
     if (e.space >= bytes || free()) return true;
-    return e.d->wait_for(free, kHangUs) || recover(e);
+    while (!e.d->wait_for(free, kHangLookUs))
+        if (e.watch.look(*e.d, e.base, e.render, hws_seqno(e))) return recover(e);
+    return true;
 }
 
 } // namespace
@@ -199,20 +202,30 @@ void ring_submit(Engine& e) {
 
 bool seqno_passed(const Engine& e, uint32_t seqno) { return static_cast<int32_t>(hws_seqno(e) - seqno) >= 0; }
 
+namespace {
+// Commands behind the last fence get one when somebody asks for it.
+bool close_fence(Engine& e, uint32_t seqno) {
+    if (static_cast<int32_t>(seqno - e.seqno) <= 0 || !e.dirty) return true;
+    if (!ring_begin(e, 0)) return false;
+    emit_fence(e);
+    ring_submit(e);
+    e.dirty = false;
+    return true;
+}
+} // namespace
+
 bool engine_wait(Engine& e, uint32_t seqno) {
-    if (!e.ok) return false;
-    if (static_cast<int32_t>(seqno - e.seqno) > 0 && e.dirty) {
-        if (!ring_begin(e, 0)) return false;
-        emit_fence(e);
-        ring_submit(e);
-        e.dirty = false;
-    }
-    // The limit applies to one batch: it starts again whenever a fence is reached.
-    for (uint32_t last;;) {
-        last = hws_seqno(e);
-        if (e.d->wait_for([&] { return seqno_passed(e, seqno); }, kHangUs)) return true;
-        if (hws_seqno(e) == last) return recover(e);
-    }
+    if (!e.ok || !close_fence(e, seqno)) return false;
+    while (!e.d->wait_for([&] { return seqno_passed(e, seqno); }, kHangLookUs))
+        if (e.watch.look(*e.d, e.base, e.render, hws_seqno(e))) return recover(e);
+    return true;
+}
+
+bool engine_poll(Engine& e, uint32_t seqno) {
+    if (!e.ok || seqno_passed(e, seqno) || !close_fence(e, seqno)) return true;
+    if (!e.watch.poll(*e.d, e.base, e.render, hws_seqno(e))) return false;
+    (void)recover(e);
+    return true;
 }
 
 bool engine_idle(Engine& e) { return engine_wait(e, request_seqno(e)); }

@@ -570,7 +570,7 @@ Gfx12.0 still runs compute shaders on the media pipeline (`GPGPU_WALKER`, not th
   one thread only needs the fence.
 - **Indirect dispatch:** the command streamer loads `GPGPU_DISPATCHDIM*` from the buffer. `MI_MATH` and `MI_PREDICATE` skip
   the walker when a count exceeds 65535, and gl_NumWorkGroups is copied into the push constants.
-- **Time limit:** a request that runs longer than two seconds counts as a lock-up (`kHangUs`), also a long dispatch.
+- **Time limit:** two seconds without progress count as a lock-up (`intel-common/hang.h`); long draws and dispatches go on.
 
 ## Generic layers
 
