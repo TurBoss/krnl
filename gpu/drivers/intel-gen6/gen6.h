@@ -54,6 +54,8 @@ struct Engine {
     uint32_t base = 0, hws_pga = 0, reset = 0; // reset: its bit in GDRST
     bool     render = false;
     Mem      ring, hws, empty_batch;
+    Mem      contexts;            // Haswell: one for draws, then one without any for RC6
+    bool     rest_saved = false;  // the latter holds its state
     uint32_t tail = 0, submitted = 0, space = 0; // bytes
     uint32_t seqno = 0;           // last fence
     bool     dirty = false;       // commands behind the last fence
@@ -62,6 +64,8 @@ struct Engine {
     bool   (*setup)(Device&) = nullptr; // first commands after a start and after the GT may have slept
     bool     setup_due = false;
     intel::HangWatch watch;
+    intel::ResetLog reset_log;
+    uint32_t work = 0;            // GpuWork::count
 };
 
 struct Power {
@@ -81,6 +85,8 @@ struct Display {
     uint32_t cursor = 0;                  // pool offset of the cursor image
     uint32_t hot_x = 0, hot_y = 0;
     bool     cursor_on = false;
+    bool     self_refresh = false;        // the LP watermarks are on
+    bool     underrun = false;            // the FIFO ran empty since then
 };
 
 struct Device : FbDev, intel::Io {
@@ -139,6 +145,9 @@ bool forcewake_init(Device& d);
 void gt_stop(Device& d); // after the engines: the GT sleeps until the next access
 void clocks_init(Device& d);
 void rc6_enable(Device& d, bool on);
+void clock_floor(Device& d, bool on);
+void watermarks(Device& d, bool on);
+bool underrun_seen(Device& d);
 void clock_request(Device& d, uint32_t steps);
 void power_hook(Device& d);
 
@@ -181,6 +190,8 @@ inline bool no(const Device& d, const char* why, uint32_t val = FbDev::kPipeNoRe
 inline bool no_else(const Device& d, const char* why) { return d.pipe_reason ? false : no(d, why); }
 
 // ring.cc
+inline constexpr uint32_t kHwsSeqno = 0x40 * 4;  // offset in the status page (I915_GEM_HWS_SEQNO)
+inline constexpr uint32_t kHwsScratch = kHwsSeqno + 0x40; // written, never read
 void engines_stop(Device& d);
 bool engine_start(Device& d, Engine& e);
 bool ring_begin(Engine& e, uint32_t dwords); // contiguous space, false when the engine is lost
@@ -188,6 +199,7 @@ void ring_emit(Engine& e, uint32_t v);
 void ring_submit(Engine& e);
 bool engine_idle(Engine& e);
 bool engine_wait(Engine& e, uint32_t seqno);
+uint32_t seqno_done(const Engine& e); // newest fence reached
 bool seqno_passed(const Engine& e, uint32_t seqno);
 bool engine_poll(Engine& e, uint32_t seqno); // engine_wait() without waiting: whether the fence is reached or lost
 bool request_batch(Engine& e, uint64_t gtt); // render engine: runs a batch buffer with a fence behind it
@@ -202,6 +214,7 @@ struct PipeControl {
 PipeControl pipe_control_words(const Device& d, uint32_t flags, uint32_t gtt = 0, uint32_t value = 0);
 void pipe_control(Engine& e, uint32_t flags, uint32_t gtt = 0, uint32_t value = 0);
 bool rcs_init(Device& d);
+bool rcs_park(Device& d); // before the GT may sleep; false: it must not
 
 // blt.cc
 bool blt_init(Device& d);

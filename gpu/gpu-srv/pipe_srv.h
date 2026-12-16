@@ -5,6 +5,7 @@
 #pragma once
 
 #include "drivers/fb_drv.h"
+#include "gpu-srv/work_log.h"
 
 namespace gpusrv {
 
@@ -53,7 +54,7 @@ bool bo_driver_zs(const fb::FbDev* dev, const BoView& v, const PipeClient* pc = 
 // Reads such a BO through the driver, one word per texel
 bool bo_read_zs(fb::FbDev* dev, const BoView& v, const gpu::pipe::Rect& r, uint32_t* out);
 
-PipeClient* pipe_client_create();
+PipeClient* pipe_client_create(Losses* losses = nullptr); // losses: the client's, they outlive it
 // From now on the client gets PipeLevel::kFixed if that is what the hardware has (abi::kPipeCapsFixed); whether it does
 bool pipe_set_fixed(const fb::FbDev* dev, PipeClient& pc);
 bool pipe_is_fixed(const PipeClient* pc);

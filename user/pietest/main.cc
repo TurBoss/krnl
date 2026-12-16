@@ -5,7 +5,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#include "../common/ring_client.h"
+#include "../common/file_position.h"
 
 namespace {
 
@@ -68,9 +68,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     append_str(out, pos, sizeof(out), str_ok ? tag : "BAD");
     append_str(out, pos, sizeof(out), fn_ok ? " fn=42\n" : " fn=BAD\n");
 
-    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, 1,
-                                       reinterpret_cast<uintptr_t>(out),
-                                       static_cast<uint32_t>(pos), 0, 1));
+    (void)usr::write_all(ring, 1, out, pos);
 
     const uint32_t code = (str_ok && fn_ok && addr_ok) ? 0u : 1u;
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kExit, 0, 0, code, 0, 2));

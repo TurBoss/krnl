@@ -73,7 +73,7 @@ template <typename T> T load(const uint8_t* p) {
     return v;
 }
 
-float clamp01(float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); }
+float clamp01(float v) { return v > 0.0f ? (v < 1.0f ? v : 1.0f) : 0.0f; } // NaN: 0
 
 // Signed normalized values as the stored formats define them (GL 4.2 equation 2.2): zero converts exactly
 float snorm(int32_t c, float max) { return static_cast<float>(c) < -max ? -1.0f : static_cast<float>(c) / max; }

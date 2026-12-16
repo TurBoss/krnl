@@ -1410,7 +1410,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     const int32_t ep_root = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                                reinterpret_cast<uintptr_t>(kExt2Root),
                                                                sizeof(kExt2Root) - 1,
-                                                               abi::kServePrefix | abi::kServeBatch, 102));
+                                                               abi::kServePrefix | abi::kServeBatch | abi::kServeFiles, 102));
 
     abi::IpcMsg msg;
     for (;;) {
@@ -1893,7 +1893,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     if (!client_page && wlen > sizeof(msg.data)) {
                         wlen = sizeof(msg.data);
                     }
-                    const uint32_t foff = msg.file_offset;
+                    const uint32_t foff = (msg.reserved & abi::kIpcFlagAppend) ? rd_le32(ino_raw + ext2::kInoSize) : msg.file_offset;
                     size_t written = 0;
                     while (written < wlen) {
                         const uint32_t cur = foff + static_cast<uint32_t>(written);
@@ -2128,11 +2128,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     }
                 }
             }
+        } else if (op == static_cast<uint32_t>(abi::OpCode::kStat) && msg.fid == kCtlFid) {
+            reply_status = 4 << 28;
         } else if (op == static_cast<uint32_t>(abi::OpCode::kStat)) {
             usr::IpcPathView pv(ring, msg);
-            const uint32_t ino = pv.ok()
-                ? fs.resolve_path(pv.data(), pv.len(), !(msg.file_offset & abi::kStatNoFollow))
-                : 0u;
+            const uint32_t ino = msg.fid != 0 ? (g_fids.open(msg.fid) ? g_fids[msg.fid - 1].ino : 0u)
+                : pv.ok() ? fs.resolve_path(pv.data(), pv.len(), !(msg.file_offset & abi::kStatNoFollow)) : 0u;
             uint8_t raw[128];
             if (ino == 0 || !fs.read_inode(ino, raw)) {
                 reply_status = abi::kErrNoEnt;

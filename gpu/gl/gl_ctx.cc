@@ -5,6 +5,7 @@
 #include "gl/gl_int.h"
 #include "core/util/bc.h"
 #include "core/mem.h"
+#include "core/util/sw_fmt.h"
 #include "core/vec.h"
 
 namespace glint {
@@ -5936,20 +5937,29 @@ bool glint::query_cmd(abi::GpuCmdOp op, uint32_t id, uint32_t type, uint32_t fla
     return true;
 }
 
-QueryPoll glint::query_poll(uint32_t id, bool wait, uint64_t& v) {
+static QueryPoll query_read(uint32_t id, uint64_t& v) {
     constexpr uint32_t kResOff = 128u;
     GlContext& g = ctx();
     flush_cs();
     abi::DrmReq r{};
     r.op = static_cast<uint32_t>(abi::DrmOp::kPipeQuery);
-    r.handle = id, r.flags = wait ? abi::kPipeQueryWait : 0u;
+    r.handle = id;
     r.cs_shm_id = static_cast<uint32_t>(g.shm_id), r.cs_shm_off = kResOff;
     abi::DrmResp resp{};
     if (!drm_call(r, &resp)) return QueryPoll::kLost;
     const auto* p = reinterpret_cast<const uint8_t*>(g.shm_buf) + kResOff;
-    if (!abi::rd_le32(p + 4)) return QueryPoll::kPending;
+    const uint32_t state = abi::rd_le32(p + 4);
+    if (state != abi::kPipeQueryReady) return state ? QueryPoll::kLost : QueryPoll::kPending;
     v = abi::rd_le32(p + 8) | uint64_t{abi::rd_le32(p + 12)} << 32;
     return QueryPoll::kReady;
+}
+
+// Waits here and not in the server: the kernel ends a server call after 5 s, which a legal draw may exceed
+QueryPoll glint::query_poll(uint32_t id, bool wait, uint64_t& v) {
+    QueryPoll p = query_read(id, v);
+    if (!wait || p != QueryPoll::kPending) return p;
+    for (PollWait w; p == QueryPoll::kPending; p = query_read(id, v)) w.pause();
+    return p;
 }
 
 void glint::query_pause(bool pause) {
@@ -6530,12 +6540,24 @@ PxRow glint::px_row_kind(abi::PipeFmt fmt, GLenum base, GLenum format, GLenum ty
     if (raw_fmt(fmt) == kColorFmt && type == GL_UNSIGNED_BYTE && (base == GL_RGBA || base == GL_RGB) &&
         (format == GL_RGBA || format == GL_BGRA || format == GL_RGB || format == GL_BGR))
         return PxRow::kBytes;
-    return fmt == abi::PipeFmt::kR32G32B32A32Float && type == GL_FLOAT && base == GL_RGBA && format == GL_RGBA ? PxRow::kFloats : PxRow::kNone;
+    if (base != GL_RGBA || format != GL_RGBA) return PxRow::kNone;
+    if (fmt == abi::PipeFmt::kR32G32B32A32Float) return type == GL_FLOAT ? PxRow::kFloats : PxRow::kNone;
+    if (fmt != abi::PipeFmt::kR16G16B16A16Float) return PxRow::kNone;
+    return type == GL_FLOAT ? PxRow::kHalfFloats : type == GL_HALF_FLOAT ? PxRow::kHalves : PxRow::kNone;
 }
 
 void glint::px_row(PxRow kind, uint8_t* d, const uint32_t* s, uint32_t n, GLenum format, bool has_alpha) {
-    if (kind == PxRow::kFloats) __builtin_memcpy(d, s, size_t{n} * 16u);
-    else read_row(d, s, n, format == GL_BGRA || format == GL_BGR, has_alpha, format == GL_RGBA || format == GL_BGRA);
+    if (kind == PxRow::kFloats) return void(__builtin_memcpy(d, s, size_t{n} * 16u));
+    if (kind == PxRow::kHalves || kind == PxRow::kHalfFloats) {
+        for (size_t i = 0; i < size_t{n} * 4u; ++i) { // client rows may be unaligned
+            const auto h = static_cast<uint16_t>(s[i / 2] >> (i & 1) * 16);
+            const float f = gpu::sw::h2f(h);
+            if (kind == PxRow::kHalves) __builtin_memcpy(d + i * 2u, &h, 2);
+            else __builtin_memcpy(d + i * 4u, &f, 4);
+        }
+        return;
+    }
+    read_row(d, s, n, format == GL_BGRA || format == GL_BGR, has_alpha, format == GL_RGBA || format == GL_BGRA);
 }
 
 void glint::read_pixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, GLvoid* pixels) {
@@ -6603,7 +6625,7 @@ void glint::read_pixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum 
     }
     const bool clamp = read_clamp(g);
     PxRow direct = depth || stencil ? PxRow::kNone : px_row_kind(zf, base, format, type);
-    if (clamp && direct == PxRow::kFloats) direct = PxRow::kNone;
+    if (clamp && direct != PxRow::kBytes) direct = PxRow::kNone;
     RectReader rd(at.handle ? at.handle : abi::kDrmHandleScanout, at.level, src_x, src_y, static_cast<uint32_t>(clip_w),
                   static_cast<uint32_t>(clip_h), words);
     for (ReadTile tile; rd.next(tile);) {

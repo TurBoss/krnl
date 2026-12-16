@@ -299,7 +299,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     static constexpr char kIsoRoot[] = "/iso";
     const int32_t ep_root = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                                reinterpret_cast<uintptr_t>(kIsoRoot),
-                                                               sizeof(kIsoRoot) - 1, 3, 103));
+                                                               sizeof(kIsoRoot) - 1,
+                                                               abi::kServePrefix | abi::kServeBatch | abi::kServeFiles, 103));
 
     abi::IpcMsg msg;
     for (;;) {
@@ -398,7 +399,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         } else if (op == static_cast<uint32_t>(abi::OpCode::kStat)) {
             usr::IpcPathView pv(ring, msg);
             IsoEntry ent{};
-            if (!pv.ok() || !fs.resolve_path(pv.data(), pv.len(), &ent)) {
+            const bool by_fid = g_fids.open(msg.fid);
+            if (by_fid) ent = g_fids[msg.fid - 1].ent;
+            if (!by_fid && (msg.fid != 0 || !pv.ok() || !fs.resolve_path(pv.data(), pv.len(), &ent))) {
                 reply_status = abi::kErrNoEnt;
             } else {
                 const uint32_t kind = ent.is_dir ? 2u : 1u;

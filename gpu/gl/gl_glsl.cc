@@ -5281,7 +5281,7 @@ namespace {
 
 bool buf_read(uint32_t handle, uint8_t* out, size_t size) {
     GlContext& g = ctx();
-    flush_cs();
+    sync_finish(); // the server would block on the GPU
     constexpr uint32_t kOff = 128u;
     (void)shm_reserve(kOff + size < kMaxReadBytes ? kOff + size : kMaxReadBytes); // smaller parts otherwise
     const size_t cap = g.shm_bytes - kOff;
