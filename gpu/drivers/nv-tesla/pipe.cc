@@ -357,12 +357,25 @@ uint8_t zeta_fmt(PipeFmt f) {
            f == PipeFmt::kZ32FloatS8X24Uint ? kZetaFmtZ32S8 : kZetaFmtNone;
 }
 
+// Colour view of the texels of a depth format, for copies within that format (as Mesa
+// nv50_blit_zeta_to_colour_format); bytes copy exactly through UNORM8 channels, the depth and stencil words of
+// Z32_FLOAT_S8X24 as integers. kNone without one.
+PipeFmt zs_view(PipeFmt f) {
+    if (f == PipeFmt::kZ24UnormS8Uint || f == PipeFmt::kZ32Float) return PipeFmt::kR8G8B8A8Unorm;
+    if (f == PipeFmt::kZ32FloatS8X24Uint) return PipeFmt::kR32G32Uint;
+    return f == PipeFmt::kZ16Unorm ? PipeFmt::kR8G8Unorm : PipeFmt::kNone;
+}
+// Format a colour target draws in: depth formats bound as colour targets by the multisampled depth blits (in place
+// in their zeta storage type, as Mesa nv50_blit_set_dst) take their colour view
+PipeFmt rt_view(PipeFmt f) { return P::fmt_info(f).kind == P::kDepth ? zs_view(f) : f; }
+
 // Pitch targets of 4-byte formats may draw through the colour copies, which hold raw texels of 4 bytes (unaligned
 // pitches, depth). Other texel sizes draw into the pitch surface only (acquire). Native 3D slices are drawn in place,
 // 16-byte ones through the BLOCKLINEAR_128 window (native_base).
 bool colour_ok(const Device& d, const P::Surface& s) {
     const uint32_t bytes = P::fmt_info(s.fmt).bytes;
-    if (!nv::g80::rt_fmt(s.fmt)) return no(d, "colour target format", ev(s.fmt));
+    if (!nv::g80::rt_fmt(rt_view(s.fmt)) || (rt_view(s.fmt) != s.fmt && s.samples < 2))
+        return no(d, "colour target format", ev(s.fmt));
     if (s.samples > 1) return ms_vram(d, s) != ~0ull || no(d, "multisampled colour target");
     if (!s.pitch) return native_slice_va(d, s) || no(d, "colour target in a driver layout"); // native 3D slice
     if (bytes == 4) return pitch_surf_ok(d, s) || no(d, "colour target pitch");
@@ -515,7 +528,7 @@ uint32_t valid_targets(const P::State& st) {
 // Bound targets, then integer ones from bit 16: those change the blend enables
 uint32_t blend_targets(const P::State& st) {
     uint32_t m = valid_targets(st);
-    for (uint32_t i = 0; i < st.ncolor && i < P::kMaxTargets; ++i) m |= P::fmt_is_integer(st.color[i].fmt) ? 1u << (16 + i) : 0u;
+    for (uint32_t i = 0; i < st.ncolor && i < P::kMaxTargets; ++i) m |= P::fmt_is_integer(rt_view(st.color[i].fmt)) ? 1u << (16 + i) : 0u;
     return m;
 }
 
@@ -525,7 +538,7 @@ bool dual_missing(const P::State& st, uint32_t i) {
 }
 // Integer targets do not blend (GL 4.6 section 17.3.6)
 bool blends(const P::State& st, uint32_t i) {
-    return st.color[i].valid() && st.blend[i].enable && !P::fmt_is_integer(st.color[i].fmt) && !dual_missing(st, i);
+    return st.color[i].valid() && st.blend[i].enable && !P::fmt_is_integer(rt_view(st.color[i].fmt)) && !dual_missing(st, i);
 }
 
 // Colour target format without alpha over the same texels (G80_SURFACE_FORMAT_*X*, Mesa nv50_formats.c): blending
@@ -566,7 +579,7 @@ const P::Blend* common_blend(const P::State& st, uint32_t* xmask = nullptr) {
         bool ok = true;
         for (uint32_t i = 0; ok && i < st.ncolor; ++i) {
             if (!blends(st, i) || same_fn(f, st.blend[i], false)) continue;
-            ok = !(st.blend[i].color_mask & 8) && x_fmt(nv::g80::rt_fmt(st.color[i].fmt)) && same_fn(f, st.blend[i], true);
+            ok = !(st.blend[i].color_mask & 8) && x_fmt(nv::g80::rt_fmt(rt_view(st.color[i].fmt))) && same_fn(f, st.blend[i], true);
             xm |= 1u << i;
         }
         if (!ok) continue;
@@ -786,7 +799,7 @@ bool acquire(Device& d, const P::State& st, Targets& t, uint32_t fill, bool fill
         if (!s.valid()) continue;
         Rt& r = t.rt[i];
         t.w = t.w < s.width ? t.w : s.width, t.h = t.h < s.height ? t.h : s.height;
-        r.rt_fmt = nv::g80::rt_fmt(s.fmt), r.h = s.height;
+        r.rt_fmt = nv::g80::rt_fmt(rt_view(s.fmt)), r.h = s.height;
         if (ms.mode) { // multisampled, drawn in place: RT_HORIZ counts samples
             r.blk = ms_va(d, s), r.pitch = s.width << ms.sx, r.h = s.height << ms.sy, t.block = true;
             if (!r.blk) return no(d, "multisampled colour view");
@@ -1808,7 +1821,7 @@ bool pipe_clear(FbDev* self, P::State& st, const P::Clear& cl) {
     // CLEAR_COLOR holds the colour bits: integer targets take the integer values (Mesa nv50_clear, a union)
     int cint = -1;
     auto clear_color = [&](uint32_t i) {
-        const int in = P::fmt_is_integer(st.color[i].fmt);
+        const int in = P::fmt_is_integer(rt_view(st.color[i].fmt));
         if (in == cint) return;
         cint = in;
         pb.mthd(k3d, mClearColor, in ? cl.color_bits[0] : fu(cl.color[0]), in ? cl.color_bits[1] : fu(cl.color[1]),
@@ -2066,30 +2079,35 @@ bool blit_formats(PipeFmt df, PipeFmt sf, bool raw, uint32_t& dfmt, uint32_t& sf
     return rgba8(df) && rgba8(sf) && !nv::g80::noconv_2d(dfmt) && !nv::g80::noconv_2d(sfmt);
 }
 
-// Colour view of the texels of a depth format, for copies within that format (as Mesa
-// nv50_blit_zeta_to_colour_format); bytes copy exactly through UNORM8 channels, the depth and stencil words of
-// Z32_FLOAT_S8X24 as integers. kNone without one.
-PipeFmt zs_view(PipeFmt f) {
-    if (f == PipeFmt::kZ24UnormS8Uint || f == PipeFmt::kZ32Float) return PipeFmt::kR8G8B8A8Unorm;
-    if (f == PipeFmt::kZ32FloatS8X24Uint) return PipeFmt::kR32G32Uint;
-    return f == PipeFmt::kZ16Unorm ? PipeFmt::kR8G8Unorm : PipeFmt::kNone;
+// Zeta memory drawn as a colour target and back: the GPU finishes the draws in the other mode first (Mesa nv50_blit_3d)
+bool zs_serialize(Device& d) {
+    batch_flush(d);
+    Pb pb(d, 2);
+    if (!pb.ok()) return no(d, "push buffer");
+    pb.mthd(k3d, mSerialize, 0);
+    return true;
 }
 
 // Draws the source as a texture into area of the destination (Mesa nv50_blit_3d): unnormalized coordinates
 // c0.xy * pixel centre + c0.zw, mirrored by negative scales; depth texels as their colour view, cmask per channel.
+// Multisampled depth destinations take the value in every sample, drawn in place (rt_view).
 bool blit_draw(FbDev* self, const P::Surface& dst, const P::Rect& area, const P::Surface& src, const float c0[4],
                abi::PipeFilter filter, uint8_t cmask) {
     Device& d = dev(self);
     P::Surface dv = dst, sv = src;
     const bool zs = P::fmt_info(dst.fmt).kind == P::kDepth || P::fmt_info(src.fmt).kind == P::kDepth;
+    const bool zms = zs && dst.samples > 1;
     if (zs) {
-        if (dst.fmt != src.fmt || (dv.fmt = sv.fmt = zs_view(dst.fmt)) == PipeFmt::kNone || filter != abi::PipeFilter::kNearest)
+        if (dst.fmt != src.fmt || src.samples > 1 || (sv.fmt = zs_view(dst.fmt)) == PipeFmt::kNone ||
+            filter != abi::PipeFilter::kNearest)
             return no(d, "blit formats dst<<8|src", ev(dst.fmt) << 8 | ev(src.fmt));
+        if (!zms) dv.fmt = sv.fmt;
         // the newest texels may be in zeta or colour copies; the result lands in the pitch surfaces
         resolve(d, d.scanout_vram + src.mem.vram, src.mem.size);
-        resolve(d, d.scanout_vram + dst.mem.vram, dst.mem.size);
+        if (!zms) resolve(d, d.scanout_vram + dst.mem.vram, dst.mem.size);
+        else if (!zs_serialize(d)) return false;
     }
-    const P::FmtInfo &df = P::fmt_info(dv.fmt), &sf = P::fmt_info(sv.fmt);
+    const P::FmtInfo &df = P::fmt_info(rt_view(dv.fmt)), &sf = P::fmt_info(sv.fmt);
     // sRGB sources decode in the TIC and sRGB targets encode, so filtering is linear (sw_pipe_blit_region)
     if (!src.pitch) return no(d, "blit source without pitch");
     if (df.kind == P::kDepth || sf.kind == P::kDepth || P::fmt_is_integer(dv.fmt) != P::fmt_is_integer(sv.fmt))
@@ -2110,18 +2128,19 @@ bool blit_draw(FbDev* self, const P::Surface& dst, const P::Rect& area, const P:
     P::Draw draw;
     draw.count = 3;
     if (!pipe_draw(self, st, draw)) return false;
+    if (zms) return zs_serialize(d);
     if (zs) resolve_colour(d, d.scanout_vram + dst.mem.vram, dst.mem.size);
     return true;
 }
 
 // Format conversions the 2D engine lacks, and copies within a depth format, draw (blit_draw).
 bool blit_3d(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::Surface& src, const P::Rect& sr,
-             abi::PipeFilter filter, bool mirror_x, bool mirror_y) {
+             abi::PipeFilter filter, bool mirror_x, bool mirror_y, uint8_t cmask = 0xf) {
     const float kx = static_cast<float>(sr.w) / static_cast<float>(dr.w), ky = static_cast<float>(sr.h) / static_cast<float>(dr.h);
     const float c0[4] = {mirror_x ? -kx : kx, mirror_y ? -ky : ky,
                          mirror_x ? static_cast<float>(sr.x + sr.w) + static_cast<float>(dr.x) * kx : static_cast<float>(sr.x) - static_cast<float>(dr.x) * kx,
                          mirror_y ? static_cast<float>(sr.y + sr.h) + static_cast<float>(dr.y) * ky : static_cast<float>(sr.y) - static_cast<float>(dr.y) * ky};
-    return blit_draw(self, dst, dr, src, c0, filter, 0xf);
+    return blit_draw(self, dst, dr, src, c0, filter, cmask);
 }
 
 // Destination span of one axis of a region blit: the edge pair clipped to [lo, lo + n) and the surface, then to the
@@ -2228,24 +2247,29 @@ bool ms_resolve(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::
 }
 
 // Depth resolve to sample 0 (aspects in cmask of the colour view, as pipe_blit_region): the samples are read in their
-// zeta format and packed by zs_fp into the colour view of a pitch depth destination
+// zeta format and packed by zs_fp into the colour view of a pitch depth destination. Multisampled destinations of
+// the same sample count take one draw per sample, limited to it by the sample mask and drawn in place (rt_view).
 bool zs_resolve(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::Surface& src, const P::Rect& sr,
                 bool mirror_x, bool mirror_y, uint8_t cmask) {
     Device& d = dev(self);
     MsShape ms;
     P::Surface dv = dst;
-    if (dst.fmt != src.fmt || dst.samples > 1 || !dst.pitch || (dv.fmt = zs_view(dst.fmt)) == PipeFmt::kNone ||
-        !ms_shape(src.samples, ms) || ms.sx > 1 || ms.sy > 1 || ms_vram(d, src) == ~0ull)
+    const bool zms = dst.samples > 1;
+    if (dst.fmt != src.fmt || (zms ? dst.samples != src.samples || ms_vram(d, dst) == ~0ull : !dst.pitch) ||
+        zs_view(dst.fmt) == PipeFmt::kNone || !ms_shape(src.samples, ms) || ms.sx > 1 || ms.sy > 1 ||
+        ms_vram(d, src) == ~0ull)
         return no(d, "depth resolve formats dst<<8|src", ev(dst.fmt) << 8 | ev(src.fmt));
     Prog *vp = blit_vp(d), *fp = zs_fp(d, src.fmt);
     if (!vp || !fp) return no(d, "blit programs");
-    resolve(d, d.scanout_vram + dst.mem.vram, dst.mem.size);
+    if (!zms) dv.fmt = zs_view(dst.fmt), resolve(d, d.scanout_vram + dst.mem.vram, dst.mem.size);
+    else if (!zs_serialize(d)) return false;
     P::State st;
     st.ncolor = 1, st.color[0] = dv;
     st.blend[0].color_mask = cmask;
     st.vp = {static_cast<float>(dr.x), static_cast<float>(dr.y), static_cast<float>(dr.w), static_cast<float>(dr.h), 0, 1};
     st.scissor_en = true, st.scissor = dr;
     st.vs = reinterpret_cast<P::Shader*>(vp), st.fs = reinterpret_cast<P::Shader*>(fp);
+    if (zms) st.rs.flags |= abi::kPipeRsMultisample;
     for (uint32_t u = 0; u < 2; ++u) {
         P::TexBinding& tb = st.tex[1][u];
         tb.tex.mem = src.mem, tb.tex.fmt = src.fmt, tb.tex.target = abi::PipeTexTarget::kRect;
@@ -2256,16 +2280,22 @@ bool zs_resolve(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::
         tb.samp.min = tb.samp.mag = abi::PipeFilter::kNearest;
         tb.samp.mip = abi::PipeMipFilter::kNone, tb.samp.unnormalized = true;
     }
-    // sample 0 at (source pixel centre) << s, half a sample back (ms_resolve nearest)
+    // sample i of the source pixel at its centre in the sample rectangle (ms_shape), from the destination pixel centre
     const float kx = static_cast<float>(1u << ms.sx), ky = static_cast<float>(1u << ms.sy);
-    const float ay = ms.sy ? 0.5f : 0.0f, fx = static_cast<float>(dr.x), fy = static_cast<float>(dr.y);
-    const float c0[4] = {mirror_x ? -kx : kx, mirror_y ? -ky : ky,
-                         (mirror_x ? static_cast<float>(sr.x + sr.w) + fx : static_cast<float>(sr.x) - fx) * kx - 0.5f,
-                         (mirror_y ? static_cast<float>(sr.y + sr.h) + fy : static_cast<float>(sr.y) - fy) * ky - ay};
-    st.cb[1][0].cpu = reinterpret_cast<const uint8_t*>(c0), st.cb[1][0].bytes = sizeof(c0);
-    P::Draw draw;
-    draw.count = 3;
-    if (!pipe_draw(self, st, draw)) return false;
+    const float fx = static_cast<float>(dr.x), fy = static_cast<float>(dr.y);
+    const float bx = (mirror_x ? static_cast<float>(sr.x + sr.w) + fx : static_cast<float>(sr.x) - fx) * kx - 0.5f * kx + 0.5f;
+    const float by = (mirror_y ? static_cast<float>(sr.y + sr.h) + fy : static_cast<float>(sr.y) - fy) * ky - 0.5f * ky + 0.5f;
+    const uint32_t n = zms ? dst.samples : 1;
+    for (uint32_t i = 0; i < n; ++i) {
+        const float c0[4] = {mirror_x ? -kx : kx, mirror_y ? -ky : ky, bx + static_cast<float>(i & ((1u << ms.sx) - 1)),
+                             by + static_cast<float>(i >> ms.sx)};
+        st.ms.mask = zms ? 1u << i : ~0u;
+        st.cb[1][0].cpu = reinterpret_cast<const uint8_t*>(c0), st.cb[1][0].bytes = sizeof(c0);
+        P::Draw draw;
+        draw.count = 3;
+        if (!pipe_draw(self, st, draw)) return false;
+    }
+    if (zms) return zs_serialize(d);
     resolve_colour(d, d.scanout_vram + dst.mem.vram, dst.mem.size);
     return true;
 }
@@ -2342,7 +2372,7 @@ bool ms_copy(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::Sur
 }
 
 // Region blits with multisampled surfaces: resolves, copies between multisampled surfaces and single-sampled sources
-// drawn into every sample
+// drawn into every sample (depth into its zeta storage type in place, rt_view)
 bool ms_blit_region(FbDev* self, const P::Surface& dst, const P::Surface& src, const P::Blit& b) {
     Device& d = dev(self);
     const bool zs = b.mask != abi::kPipeBlitColor;
@@ -2363,10 +2393,11 @@ bool ms_blit_region(FbDev* self, const P::Surface& dst, const P::Surface& src, c
         return no(d, "multisampled blit rectangles");
     if (!dr.w || !dr.h) return true;
     sr.w = dr.w, sr.h = dr.h;
-    if (zs && cmask != 0xf && dst.samples > 1) return no(d, "multisampled depth or stencil aspect blit");
+    // whole unmirrored texels between samples copy (M2MF), aspects and mirrors draw per sample
+    if (zs && src.samples > 1 && (dst.samples < 2 || cmask != 0xf || mx || my))
+        return zs_resolve(self, dst, dr, src, sr, mx, my, cmask);
     if (dst.samples > 1 && src.samples > 1) return ms_copy(self, dst, dr, src, sr, mx, my);
-    if (zs && src.samples > 1) return zs_resolve(self, dst, dr, src, sr, mx, my, cmask);
-    if (zs) return no(d, "depth blit into samples");
+    if (zs) return blit_3d(self, dst, dr, src, sr, abi::PipeFilter::kNearest, mx, my, cmask);
     if (src.samples > 1) return ms_resolve(self, dst, dr, src, sr, mx, my);
     return blit_3d(self, dst, dr, src, sr, abi::PipeFilter::kNearest, mx, my);
 }
