@@ -342,9 +342,9 @@ void df_hex(const char* name, uint32_t v) {
     for (;;) asm volatile("cli; hlt");
 }
 
-// Per-CPU event log in RAM below the 8 MiB boot reservation; it survives a warm reset and is printed at
-// the next boot, the only trace a triple fault leaves. A deliberate reboot or shutdown clears it.
-constexpr uint32_t kCrumbBase = 0x007F0000u, kCrumbMagic = 0x6b726e6cu, kCrumbEvents = 48;
+// Per-CPU event log in the 64 KiB after the kernel image; it survives a warm reset of the same image and is
+// printed at the next boot, the only trace a triple fault leaves. A deliberate reboot or shutdown clears it.
+constexpr uint32_t kCrumbBytes = 0x10000u, kCrumbMagic = 0x6b726e6cu, kCrumbEvents = 48;
 enum : uint32_t { kCrumbTrap = 1, kCrumbSwitch, kCrumbDestroy };
 struct Crumb {
     uint32_t tsc, kind, a, b;
@@ -353,10 +353,13 @@ struct CrumbCpu {
     uint32_t magic, pos;
     Crumb ev[kCrumbEvents];
 };
-constexpr uint32_t kCrumbCpus = (0x00800000u - kCrumbBase) / sizeof(CrumbCpu);
+constexpr uint32_t kCrumbCpus = kCrumbBytes / sizeof(CrumbCpu);
 bool g_crumbs_on = false;
 
-CrumbCpu* crumbs() { return reinterpret_cast<CrumbCpu*>(kCrumbBase); }
+uint32_t crumb_base() { return (reinterpret_cast<uint32_t>(_kernel_end) + kCrumbBytes - 1u) & ~(kCrumbBytes - 1u); }
+// Boot reservation: kernel image, embedded boot modules and the event log
+uint32_t reserved_end() { return crumb_base() + kCrumbBytes; }
+CrumbCpu* crumbs() { return reinterpret_cast<CrumbCpu*>(crumb_base()); }
 
 void crumb(uint32_t cpu, uint32_t kind, uint32_t a, uint32_t b) {
     if (!g_crumbs_on || cpu >= kCrumbCpus) return;
@@ -372,7 +375,6 @@ void crumbs_clear() {
 }
 
 void crumbs_report_and_arm() {
-    if (reinterpret_cast<uint32_t>(_kernel_end) > kCrumbBase) return;
     static constexpr const char* kKind[] = {"?", "trap", "switch", "destroy"};
     for (uint32_t c = 0; c < kCrumbCpus; ++c) {
         const CrumbCpu& cc = crumbs()[c];
@@ -520,7 +522,7 @@ uint64_t g_mem_beyond_window = 0;
 
 void discover_multiboot_memory(uint32_t magic, uint32_t mb_addr) {
     g_mem_region_count = 0;
-    const uint64_t reserved_end = 0x00800000ULL;
+    const uint64_t resv_end = reserved_end();
 
     if (magic == 0x2BADB002U && mb_addr != 0) {
         const auto* mb = reinterpret_cast<const MultibootInfo*>(mb_addr);
@@ -534,8 +536,8 @@ void discover_multiboot_memory(uint32_t magic, uint32_t mb_addr) {
                         g_mem_beyond_window += end - (e->addr > kUserVirtBase ? e->addr : kUserVirtBase);
                         end = kUserVirtBase; // Clamp to 256 MiB Ring-0 identity window
                     }
-                    if (end > reserved_end) {
-                        uint64_t base = e->addr < reserved_end ? reserved_end : e->addr;
+                    if (end > resv_end) {
+                        uint64_t base = e->addr < resv_end ? resv_end : e->addr;
                         g_mem_regions[g_mem_region_count++] = hal::MemRegion{
                             .base = base,
                             .size = end - base,
@@ -547,7 +549,7 @@ void discover_multiboot_memory(uint32_t magic, uint32_t mb_addr) {
                 off += e->size + sizeof(e->size);
             }
         }
-        if ((mb->flags & (1u << 2)) != 0 && mb->cmdline != 0 && mb->cmdline < 0x00800000u) {
+        if ((mb->flags & (1u << 2)) != 0 && mb->cmdline != 0 && mb->cmdline < kUserVirtBase) {
             const auto* src = reinterpret_cast<const char*>(mb->cmdline);
             size_t i = 0;
             while (i + 1 < sizeof(g_cmdline) && src[i] != '\0') {
@@ -581,7 +583,7 @@ void discover_multiboot_memory(uint32_t magic, uint32_t mb_addr) {
 
     if (g_mem_region_count == 0) {
         g_mem_regions[g_mem_region_count++] = hal::MemRegion{
-            .base = reserved_end,
+            .base = resv_end,
             .size = 64 * 1024 * 1024,
             .kind = hal::kMemUsable,
             .reserved = 0,
