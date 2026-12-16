@@ -348,6 +348,11 @@ bool tls_reserve(Device& d, uint32_t bytes) {
     const uint64_t old = a.tls.size;
     d.gpu_heap.release(a.tls.vram, old);
     Mem m = d.alloc(d.gpu_heap, tls_bytes(a, t), 0x10000);
+    if (!m && a.cp_shared) { // compute shared memory in VRAM regrows on its next dispatch
+        d.gpu_heap.release(a.cp_shared.vram, a.cp_shared.size);
+        a.cp_shared = {}, a.cp_groups = a.cp_group_bytes = 0;
+        m = d.alloc(d.gpu_heap, tls_bytes(a, t), 0x10000);
+    }
     const bool grown = static_cast<bool>(m);
     if (!grown) m = d.alloc(d.gpu_heap, old, 0x10000);
     if (!m) return d.fail("accel3d: TLS area lost");
