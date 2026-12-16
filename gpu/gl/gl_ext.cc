@@ -10,7 +10,7 @@ namespace {
 
 // Requirements besides the programmable pipeline (kGlsl)
 enum Need : uint8_t { kNone, kGlsl, kCube, kQuery, kNpot, kShadow, kTex3d, kInstancing, kIndepBlend, kIndepEnable, kDualSrc, kDepthClamp, kDepthFloat, kColorFloat, kSrgb, kPackedFloat, kTexArray,
-                      kInteger, kXfb, kTexLod, kRgtc, kSamples, kNormWide, kTexMs, kCubeFaces, kTexBuffer, kTimer, kCompat };
+                      kInteger, kXfb, kTexLod, kRgtc, kSamples, kNormWide, kTexMs, kCubeFaces, kTexBuffer, kTimer, kCompat, kGather, kCubeArray };
 
 struct Ext {
     const char* name;
@@ -32,6 +32,10 @@ constexpr Ext kExts[] = {
     {"GL_ARB_texture_compression_rgtc", kRgtc},
     {"GL_ARB_texture_rg", kNone},
     {"GL_ARB_texture_multisample", kTexMs},
+    {"GL_ARB_texture_cube_map_array", kCubeArray},
+    {"GL_ARB_texture_gather", kGather},
+    {"GL_ARB_texture_query_levels", kInteger},
+    {"GL_ARB_texture_query_lod", kGather},
     {"GL_ARB_texture_storage_multisample", kTexMs},
     {"GL_ARB_vertex_array_object", kNone},
     {"GL_ARB_vertex_buffer_object", kNone},
@@ -44,7 +48,9 @@ constexpr Ext kExts[] = {
     {"GL_EXT_vertex_array", kNone, true},
     {"GL_SGIS_generate_mipmap", kNone, true},
     {"GL_ARB_ES2_compatibility", kGlsl},
+    {"GL_ARB_base_instance", kInstancing},
     {"GL_ARB_blend_func_extended", kDualSrc},
+    {"GL_ARB_clear_buffer_object", kGlsl},
     {"GL_ARB_color_buffer_float", kColorFloat},
     {"GL_ARB_compatibility", kCompat},
     {"GL_ARB_depth_buffer_float", kDepthFloat},
@@ -53,8 +59,10 @@ constexpr Ext kExts[] = {
     {"GL_ARB_draw_buffers", kGlsl},
     {"GL_ARB_draw_buffers_blend", kIndepBlend},
     {"GL_ARB_draw_elements_base_vertex", kNone},
+    {"GL_ARB_draw_indirect", kInstancing},
     {"GL_ARB_draw_instanced", kInstancing},
     {"GL_ARB_explicit_attrib_location", kGlsl},
+    {"GL_ARB_explicit_uniform_location", kGlsl},
     {"GL_ARB_fragment_coord_conventions", kGlsl},
     {"GL_ARB_fragment_program", kGlsl, true},
     {"GL_ARB_fragment_program_shadow", kGlsl, true},
@@ -64,6 +72,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_half_float_pixel", kColorFloat},
     {"GL_ARB_half_float_vertex", kGlsl},
     {"GL_ARB_instanced_arrays", kInstancing},
+    {"GL_ARB_multi_draw_indirect", kInstancing},
     {"GL_ARB_occlusion_query", kQuery, true},
     {"GL_ARB_occlusion_query2", kQuery},
     {"GL_NV_conditional_render", kQuery},
@@ -152,6 +161,8 @@ bool has(Need n) {
     case kNormWide: return norm_wide_ok();
     case kSamples: return max_samples(g) != 0u;
     case kTexMs: return tex_ms_ok();
+    case kGather: return gather_ok();
+    case kCubeArray: return cube_array_ok();
     case kTexBuffer: return tex_buffer_ok();
     case kCompat: return !ctx().core && gl31();
     case kCubeFaces: return f & abi::kPipeFeatCubeFaces;

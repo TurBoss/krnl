@@ -7,7 +7,7 @@ share the GTT format, ring buffer submission, the blitter and vec4 vertex shader
 |---|---|---|
 | Haswell GT1 to GT3, ULT, ULX | 75 | 2D and display, tested on `8086:0a26` (HD 5000) |
 | Ivy Bridge, Bay Trail | 70 | no PCI IDs yet: the display differs |
-| Sandy Bridge | 60 | no PCI IDs yet: display, 3D state and shader messages differ |
+| Sandy Bridge desktop GT2 | 60 | 2D on the firmware scanout, tested on `8086:0112` (HD 3000) at 800×600 |
 
 Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt/gen6_engine_cs.c`, `display/`).
 
@@ -18,10 +18,14 @@ Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt
   stolen memory and then system memory, at most an eighth of it.
 - Pool entries are uncached: the display does not see the last level cache. The pages are flushed from the CPU caches
   first, as dirty lines would overwrite them later.
-- Rings, status page and the readback buffer live behind the aperture with cached entries. They are coherent with the CPU.
+- Rings, status pages and the readback buffer live behind the aperture. Sandy Bridge uses uncached GTT entries
+  for the blitter ring and its empty batch. The CPU flushes new commands before each tail update. The status
+  page and readback buffer use the shared last level cache.
 
 ## Engines (`ring.cc`)
 
+- On Sandy Bridge each tail update starts with an empty batch. A NOOP that writes the identification register
+  follows the final flush (Sandy Bridge PRM, vol. 1 part 5, sections 2.1.5 and 2.2.5).
 - Each hook writes its commands and moves the tail. A fence (`MI_FLUSH_DW` with a status page write) is only emitted
   when somebody waits. Gen7 repeats the write 32 times, as i915 does, because the flush can be announced too early.
 - A fence that does not arrive within 2 s dumps the engine registers and resets that engine alone.
@@ -35,6 +39,14 @@ Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt
 - The self-test at the start checks all of this with the CPU. What fails stays on the CPU.
 
 ## Display (`display.cc`)
+
+Sandy Bridge validates a single active linear XRGB8888 primary plane on pipe A or B against the firmware
+framebuffer before changing the GTT. It keeps the firmware mode. Check `pipe`, `scanline`, `bcs` and
+`bcs_seqno` in `/dev/fb0/ctl`. The blitter handles overlapping copies with a 64-byte aligned pitch.
+On Sandy Bridge, immediate monochrome blits split glyphs into groups of whole rows up to 64 bytes
+per command. Larger payloads corrupted terminal text on HD 3000. Wider rows use the CPU.
+
+### Haswell
 
 - The driver keeps the pipe, link and timing of the firmware. It shows the native size of the panel; smaller modes go
   through the panel fitter, which keeps their shape.

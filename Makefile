@@ -188,6 +188,7 @@ USER_CXXFLAGS := \
 	-ffreestanding \
 	-fno-pic \
 	-fno-pie \
+	-ftls-model=local-exec \
 	-Iinclude \
 	-Iuser \
 	-Wall -Wextra -Werror \
@@ -242,6 +243,7 @@ USER_ELFS := \
 	$(USER_DIR)/fs-srv.elf \
 	$(USER_DIR)/net-srv.elf \
 	$(USER_DIR)/tmpfs-srv.elf \
+	$(USER_DIR)/usb-srv.elf \
 	$(USER_DIR)/hello.elf \
 	$(USER_DIR)/sh.elf \
 	$(USER_DIR)/wc.elf \
@@ -260,6 +262,7 @@ USER_ELFS := \
 	$(USER_DIR)/smttest.elf \
 	$(USER_DIR)/tasktest.elf \
 	$(USER_DIR)/filetest.elf \
+	$(USER_DIR)/threadtest.elf \
 	$(USER_DIR)/ext2-srv.elf \
 	$(USER_DIR)/fat-srv.elf \
 	$(USER_DIR)/iso9660-srv.elf \
@@ -288,7 +291,6 @@ EXT2_DRV_ELFS := \
 	$(USER_DIR)/virtio-blk-drv.elf \
 	$(USER_DIR)/ahci-drv.elf \
 	$(USER_DIR)/nvme-drv.elf \
-	$(USER_DIR)/xhci-drv.elf \
 	$(USER_DIR)/virtio-input-drv.elf \
 	$(USER_DIR)/bochs-vbe-drv.elf \
 	$(USER_DIR)/virtio-gpu-drv.elf
@@ -438,7 +440,6 @@ $(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS) $(BENCH_ELFS)
 	@cp $(USER_DIR)/virtio-blk-drv.elf $(IMAGE_DIR)/ext2root/drv/virtio-blk-drv
 	@cp $(USER_DIR)/ahci-drv.elf $(IMAGE_DIR)/ext2root/drv/ahci-drv
 	@cp $(USER_DIR)/nvme-drv.elf $(IMAGE_DIR)/ext2root/drv/nvme-drv
-	@cp $(USER_DIR)/xhci-drv.elf $(IMAGE_DIR)/ext2root/drv/xhci-drv
 	@cp $(USER_DIR)/virtio-input-drv.elf $(IMAGE_DIR)/ext2root/drv/virtio-input-drv
 	@cp $(USER_DIR)/bochs-vbe-drv.elf $(IMAGE_DIR)/ext2root/drv/bochs-vbe-drv
 	@cp $(USER_DIR)/virtio-gpu-drv.elf $(IMAGE_DIR)/ext2root/drv/virtio-gpu-drv
@@ -493,7 +494,7 @@ $(USER_DIR)/libusr_alloc.o: user/libusr/alloc.cc user/common/tlsf.h include/usr/
 $(USER_LIB): $(LIBUSR_OBJS)
 	rm -f $@ && $(AR) rcs $@ $(LIBUSR_OBJS)
 
-$(USER_DIR)/libc.o: user/libc/libc.cc user/common/memops.h user/common/tlsf.h user/libc/fltconv.h user/libc/internal.h include/libc/unistd.h include/libc/fcntl.h include/libc/sys/wait.h include/libc/string.h include/libc/stdlib.h include/libc/stdio.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
+$(USER_DIR)/libc.o: user/libc/libc.cc user/common/memops.h user/common/tlsf.h user/libc/fltconv.h user/libc/internal.h user/libc/lock.h include/libc/unistd.h include/libc/fcntl.h include/libc/sys/wait.h include/libc/string.h include/libc/stdlib.h include/libc/stdio.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
 
@@ -501,7 +502,7 @@ $(USER_DIR)/libc_fltconv.o: user/libc/fltconv.cc user/libc/fltconv.h include/lib
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
 
-$(USER_DIR)/libc_stdlib_ext.o: user/libc/stdlib_ext.cc user/libc/fltconv.h include/libc/stdlib.h include/libc/inttypes.h include/libc/stdio.h include/libc/errno.h
+$(USER_DIR)/libc_stdlib_ext.o: user/libc/stdlib_ext.cc user/libc/fltconv.h user/libc/internal.h user/libc/lock.h include/libc/stdlib.h include/libc/inttypes.h include/libc/stdio.h include/libc/errno.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
 
@@ -525,11 +526,15 @@ $(USER_DIR)/libc_scanf.o: user/libc/scanf.cc user/libc/fltconv.h include/libc/st
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
 
-$(USER_DIR)/libc_posix.o: user/libc/posix_ext.cc include/libc/stdlib.h include/libc/string.h include/libc/time.h include/libc/sys/time.h include/libc/sys/socket.h include/libc/netinet/in.h include/libc/arpa/inet.h include/libc/netdb.h $(ABI_HDRS)
+$(USER_DIR)/libc_posix.o: user/libc/posix_ext.cc user/libc/internal.h user/libc/lock.h include/libc/errno.h include/libc/stdlib.h include/libc/string.h include/libc/time.h include/libc/sys/time.h include/libc/sys/socket.h include/libc/netinet/in.h include/libc/arpa/inet.h include/libc/netdb.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
 
-$(USER_DIR)/libc_socket.o: user/libc/socket.cc user/libc/internal.h include/libc/sys/socket.h include/libc/netinet/in.h include/libc/net/if.h include/libc/ifaddrs.h include/libc/poll.h user/common/ring_client.h $(ABI_HDRS)
+$(USER_DIR)/libc_socket.o: user/libc/socket.cc user/libc/internal.h user/libc/lock.h include/libc/sys/socket.h include/libc/netinet/in.h include/libc/net/if.h include/libc/ifaddrs.h include/libc/poll.h user/common/ring_client.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
+
+$(USER_DIR)/libc_pthread.o: user/libc/pthread.cc user/libc/internal.h user/libc/lock.h include/libc/pthread.h include/libc/semaphore.h include/libc/sched.h include/libc/time.h include/libc/errno.h user/common/ring_client.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
 
@@ -537,7 +542,7 @@ $(USER_DIR)/libc_posix_std.o: user/libc/posix_std.cc include/libc/stdio.h includ
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
 
-$(LIBC_LIB): $(USER_DIR)/libc.o $(USER_DIR)/libc_fltconv.o $(USER_DIR)/libc_stdlib_ext.o $(USER_DIR)/libc_math.o $(USER_DIR)/libc_math_c99.o $(USER_DIR)/libc_fenv.o $(USER_DIR)/libc_softquad.o $(USER_DIR)/libc_scanf.o $(USER_DIR)/libc_posix.o $(USER_DIR)/libc_socket.o $(USER_DIR)/libc_posix_std.o
+$(LIBC_LIB): $(USER_DIR)/libc.o $(USER_DIR)/libc_fltconv.o $(USER_DIR)/libc_stdlib_ext.o $(USER_DIR)/libc_math.o $(USER_DIR)/libc_math_c99.o $(USER_DIR)/libc_fenv.o $(USER_DIR)/libc_softquad.o $(USER_DIR)/libc_scanf.o $(USER_DIR)/libc_posix.o $(USER_DIR)/libc_socket.o $(USER_DIR)/libc_posix_std.o $(USER_DIR)/libc_pthread.o
 	rm -f $@ && $(AR) rcs $@ $^
 
 LIBCXX_HEADERS := $(wildcard include/c++/*)
@@ -547,7 +552,7 @@ $(USER_DIR)/libcxx_new.o: user/libcxx/new.cc $(LIBCXX_HEADERS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(LIBCXX_CXXFLAGS) -c $< -o $@
 
-$(USER_DIR)/libcxx_cxa_abi.o: user/libcxx/cxa_abi.cc $(LIBCXX_HEADERS)
+$(USER_DIR)/libcxx_cxa_abi.o: user/libcxx/cxa_abi.cc user/libc/lock.h $(LIBCXX_HEADERS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(LIBCXX_CXXFLAGS) -c $< -o $@
 
@@ -568,6 +573,13 @@ $(USER_DIR)/cons-srv.elf: srv/cons-srv/main.cc user/common/ring_client.h user/co
 	$(CXX) $(USER_CXXFLAGS) -c srv/cons-srv/main.cc -o $(USER_DIR)/cons-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/cons-srv.o $(USER_LIB)
 
+# Class drivers reach their devices through the USB service
+USB_CLIENT_OBJS := $(USER_DIR)/usb_client.o $(USER_DIR)/usb_desc.o $(USER_DIR)/usb_pipe.o
+USB_SRV_OBJS := $(USER_DIR)/usb_srv.o $(USER_DIR)/usb_bus.o $(USER_DIR)/usb_pipe.o \
+	$(USER_DIR)/usb_ohci.o $(USER_DIR)/usb_uhci.o $(USER_DIR)/usb_ehci.o $(USER_DIR)/usb_xhci.o
+USB_HDRS := user/common/klog.h usb/core/usb.h usb/core/usb_client.h usb/usb-srv/bus.h $(ABI_HDRS) \
+	user/common/vec.h user/common/mem.h user/common/pci_client.h user/common/ring_client.h user/common/shm_map.h
+
 BLK_DRV_OBJS := \
 	$(USER_DIR)/blk_probe.o \
 	$(USER_DIR)/blk_ipc.o \
@@ -581,11 +593,7 @@ BLK_DRV_OBJS := \
 	$(USER_DIR)/scsi_lsi.o \
 	$(USER_DIR)/scsi_aic7xxx.o \
 	$(USER_DIR)/blk_usb_msc.o \
-	$(USER_DIR)/usb_core.o \
-	$(USER_DIR)/usb_ohci.o \
-	$(USER_DIR)/usb_uhci.o \
-	$(USER_DIR)/usb_ehci.o \
-	$(USER_DIR)/usb_xhci.o \
+	$(USB_CLIENT_OBJS) \
 	$(USER_DIR)/firewire_core.o \
 	$(USER_DIR)/firewire_ohci.o \
 	$(USER_DIR)/blk_sbp2.o
@@ -614,7 +622,7 @@ $(USER_DIR)/blk_pata.o: blk/drivers/pata/driver.cc blk/drivers/blk_drv.h user/co
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
-$(USER_DIR)/blk_usb_msc.o: blk/drivers/usb-msc/driver.cc blk/drivers/blk_drv.h usb/core/usb.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
+$(USER_DIR)/blk_usb_msc.o: blk/drivers/usb-msc/driver.cc blk/drivers/blk_drv.h $(USB_HDRS) user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -Iusb -c $< -o $@
 
@@ -675,17 +683,11 @@ $(USER_DIR)/fs-srv.elf: fs/fs-srv/main.cc user/common/open_files.h user/common/r
 	$(CXX) $(USER_CXXFLAGS) -c fs/fs-srv/main.cc -o $(USER_DIR)/fs-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/fs-srv.o $(USER_LIB)
 
-USB_HCD_OBJS := \
-	$(USER_DIR)/usb_core.o \
-	$(USER_DIR)/usb_ohci.o \
-	$(USER_DIR)/usb_uhci.o \
-	$(USER_DIR)/usb_ehci.o \
-	$(USER_DIR)/usb_xhci.o
-
 # Network drivers: net/drivers/<name>/driver.cc
-NET_DRVS := ether-ipc virtio-net e1000 e100 pcnet32 rtl8111 rtl8139 3c90x via-rhine sungem $(USB_NET_DRVS)
-NET_DRV_OBJS := $(USER_DIR)/net_nic.o $(USER_DIR)/net_probe.o $(USER_DIR)/net_usb-net.o $(NET_DRVS:%=$(USER_DIR)/net_%.o) $(USB_HCD_OBJS)
-NET_HDRS := net/drivers/nic.h net/drivers/usb-net.h usb/core/usb.h user/common/pci_client.h user/common/ring_client.h user/common/shm_map.h \
+NET_DRVS := ether-ipc virtio-net e1000 e100 pcnet32 rtl8111 rtl8139 3c90x via-rhine sungem tg3 $(USB_NET_DRVS)
+NET_DRV_OBJS := $(USER_DIR)/net_nic.o $(USER_DIR)/net_probe.o $(USER_DIR)/net_usb-net.o $(NET_DRVS:%=$(USER_DIR)/net_%.o) $(USB_CLIENT_OBJS)
+NET_HDRS := net/drivers/nic.h net/drivers/usb-net.h $(USB_HDRS) user/common/pci_client.h user/common/ring_client.h user/common/shm_map.h \
+	user/common/klog.h \
 	user/common/mem.h user/common/vec.h include/usr/usr.h $(ABI_HDRS)
 
 $(NET_DRVS:%=$(USER_DIR)/net_%.o): $(USER_DIR)/net_%.o: net/drivers/%/driver.cc $(NET_HDRS)
@@ -697,7 +699,7 @@ $(USER_DIR)/net_%.o: net/drivers/%.cc net/drivers/nic_server.h $(NET_HDRS)
 	$(CXX) $(USER_CXXFLAGS) -Inet -Iusb -c $< -o $@
 
 # NIC drivers that also run in a process of their own: net/drivers/<name>/main.cc
-$(USB_NET_DRVS:%=$(USER_DIR)/%-drv.elf): $(USER_DIR)/net_usb-net.o $(USB_HCD_OBJS)
+$(USB_NET_DRVS:%=$(USER_DIR)/%-drv.elf): $(USER_DIR)/net_usb-net.o $(USER_DIR)/net_usb-net-server.o $(USB_CLIENT_OBJS)
 $(USER_DIR)/e1000-drv.elf $(USER_DIR)/virtio-net-drv.elf $(USB_NET_DRVS:%=$(USER_DIR)/%-drv.elf): $(USER_DIR)/%-drv.elf: \
 		net/drivers/%/main.cc $(USER_DIR)/net_%.o $(USER_DIR)/net_nic.o $(USER_DIR)/net_nic_server.o \
 		net/drivers/nic_server.h $(NET_HDRS) $(USER_LIB) $(USER_LD)
@@ -852,6 +854,11 @@ $(USER_DIR)/filetest.elf: user/filetest/main.cc $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/filetest/main.cc -o $(USER_DIR)/filetest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/filetest.o $(LIBC_LIB)
+
+$(USER_DIR)/threadtest.elf: user/threadtest/main.cc include/libc/pthread.h include/libc/semaphore.h $(LIBC_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/threadtest/main.cc -o $(USER_DIR)/threadtest.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/threadtest.o $(LIBC_LIB)
 
 $(USER_DIR)/nc.elf: user/nc/main.cc $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
@@ -1031,7 +1038,7 @@ $(USER_DIR)/devmgr.elf: srv/devmgr/main.cc user/common/pci_client.h hwmon/cpu/am
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/devmgr.o $(USER_LIB)
 
 HID_CORE_HDRS := hid/core/hid_report.h hid/core/hid_input.h hid/drivers/hid_drv.h user/common/vec.h include/usr/usr.h $(ABI_HDRS)
-USB_CORE_OBJS := $(USB_HCD_OBJS) $(USER_DIR)/usb_hid.o $(USER_DIR)/hid_report.o $(USER_DIR)/hid_input.o
+USB_HID_OBJS := $(USB_CLIENT_OBJS) $(USER_DIR)/usb_hid.o $(USER_DIR)/hid_report.o $(USER_DIR)/hid_input.o
 
 $(USER_DIR)/hid_report.o $(USER_DIR)/hid_input.o: $(USER_DIR)/%.o: hid/core/%.cc $(HID_CORE_HDRS)
 	@mkdir -p $(dir $@)
@@ -1042,37 +1049,36 @@ HID_DRV_OBJS := \
 	$(USER_DIR)/hid_ipc.o \
 	$(USER_DIR)/hid_ps2.o \
 	$(USER_DIR)/hid_virtio.o \
-	$(USB_CORE_OBJS)
+	$(USB_HID_OBJS)
 
-$(USER_DIR)/usb_core.o: usb/core/usb_core.cc usb/core/usb.h user/common/vec.h $(ABI_HDRS) user/common/pci_client.h user/common/ring_client.h user/common/shm_map.h
+$(USER_DIR)/usb_client.o $(USER_DIR)/usb_desc.o $(USER_DIR)/usb_pipe.o: $(USER_DIR)/%.o: usb/core/%.cc $(USB_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iusb -c $< -o $@
 
-$(USER_DIR)/usb_hid.o: usb/core/usb_hid.cc usb/core/usb_hid.h usb/core/usb.h user/common/mem.h $(HID_CORE_HDRS) $(ABI_HDRS)
+$(USER_DIR)/usb_hid.o: usb/core/usb_hid.cc usb/core/usb_hid.h $(USB_HDRS) $(HID_CORE_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iusb -Ihid -c $< -o $@
 
-$(USER_DIR)/usb_ohci.o: usb/hcd/ohci.cc usb/core/usb.h $(ABI_HDRS)
+$(USER_DIR)/usb_ohci.o $(USER_DIR)/usb_uhci.o $(USER_DIR)/usb_ehci.o $(USER_DIR)/usb_xhci.o: $(USER_DIR)/usb_%.o: usb/hcd/%.cc $(USB_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iusb -c $< -o $@
 
-$(USER_DIR)/usb_uhci.o: usb/hcd/uhci.cc usb/core/usb.h $(ABI_HDRS)
+$(USER_DIR)/usb_srv.o: usb/usb-srv/main.cc $(USB_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iusb -c $< -o $@
 
-$(USER_DIR)/usb_ehci.o: usb/hcd/ehci.cc usb/core/usb.h $(ABI_HDRS)
+$(USER_DIR)/usb_bus.o: usb/usb-srv/bus.cc $(USB_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iusb -c $< -o $@
 
-$(USER_DIR)/usb_xhci.o: usb/hcd/xhci.cc usb/core/usb.h $(ABI_HDRS)
-	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Iusb -c $< -o $@
+$(USER_DIR)/usb-srv.elf: $(USB_SRV_OBJS) $(USER_LIB) $(USER_LD)
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USB_SRV_OBJS) $(USER_LIB)
 
 $(USER_DIR)/hid_ipc.o: hid/drivers/hid-ipc/driver.cc hid/drivers/hid_drv.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ihid -c $< -o $@
 
-$(USER_DIR)/hid_probe.o: hid/drivers/probe.cc hid/drivers/hid_drv.h usb/core/usb_hid.h usb/core/usb.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+$(USER_DIR)/hid_probe.o: hid/drivers/probe.cc hid/drivers/hid_drv.h usb/core/usb_hid.h $(USB_HDRS) $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ihid -Iusb -c $< -o $@
 
@@ -1083,11 +1089,6 @@ $(USER_DIR)/hid_ps2.o: hid/drivers/ps2/driver.cc hid/drivers/hid_drv.h $(ABI_HDR
 $(USER_DIR)/hid_virtio.o: hid/drivers/virtio-input/driver.cc hid/drivers/hid_drv.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ihid -c $< -o $@
-
-$(USER_DIR)/xhci-drv.elf: hid/drivers/xhci/main.cc $(USB_CORE_OBJS) $(USER_DIR)/hid_ps2.o hid/drivers/hid_drv.h usb/core/usb_hid.h usb/core/usb.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD)
-	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Ihid -Iusb -c hid/drivers/xhci/main.cc -o $(USER_DIR)/xhci-drv.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/xhci-drv.o $(USB_CORE_OBJS) $(USER_DIR)/hid_ps2.o $(USER_LIB)
 
 $(USER_DIR)/virtio-input-drv.elf: hid/drivers/virtio-input/main.cc $(USER_DIR)/hid_virtio.o $(USER_DIR)/hid_ps2.o hid/drivers/hid_drv.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
@@ -1115,11 +1116,7 @@ SND_DRV_OBJS := \
 	$(USER_DIR)/snd_ac97.o \
 	$(USER_DIR)/snd_usb_audio.o \
 	$(USER_DIR)/snd_sb16.o \
-	$(USER_DIR)/usb_core.o \
-	$(USER_DIR)/usb_ohci.o \
-	$(USER_DIR)/usb_uhci.o \
-	$(USER_DIR)/usb_ehci.o \
-	$(USER_DIR)/usb_xhci.o
+	$(USB_CLIENT_OBJS)
 
 $(USER_DIR)/snd_probe.o: snd/drivers/probe.cc snd/drivers/snd_drv.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
 	@mkdir -p $(dir $@)
@@ -1133,7 +1130,7 @@ $(USER_DIR)/snd_ac97.o: snd/drivers/ac97/driver.cc snd/drivers/snd_drv.h $(ABI_H
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
 
-$(USER_DIR)/snd_usb_audio.o: snd/drivers/usb-audio/driver.cc snd/drivers/snd_drv.h usb/core/usb.h $(ABI_HDRS)
+$(USER_DIR)/snd_usb_audio.o: snd/drivers/usb-audio/driver.cc snd/drivers/snd_drv.h $(USB_HDRS) $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Isnd -Iusb -c $< -o $@
 

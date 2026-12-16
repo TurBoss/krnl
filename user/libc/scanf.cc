@@ -383,7 +383,9 @@ int vfscanf(FILE* stream, const char* fmt, va_list ap) {
     in.f = stream;
     va_list cp;
     va_copy(cp, ap);
+    flockfile(stream);
     const int n = do_scan(in, fmt, &cp);
+    funlockfile(stream);
     va_end(cp);
     return n;
 }

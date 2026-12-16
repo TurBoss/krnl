@@ -92,14 +92,14 @@ const uint8_t* query(UsbNet* d, uint32_t oid, uint32_t room, uint32_t want) {
 bool rndis_setup(UsbNet* d) {
     if (!d->rndis.msg.resize(kMsgMax)) return false;
     uint8_t* m = d->rndis.msg.data();
-    d->rx_size = usb::kMaxPipeBuf;
+    d->rx_size = d->hcd->max_buf;
     abi::wr_le32(m + 12, 1u); // version 1.0
     abi::wr_le32(m + 16, 0u);
     abi::wr_le32(m + 20, d->rx_size);
     if (command(d, kMsgInit, 24u) < 44u || abi::rd_le32(m + 28) != 0u) return false; // medium 802.3
     const uint32_t frames = abi::rd_le32(m + 32), size = abi::rd_le32(m + 36), shift = abi::rd_le32(m + 40);
     if (size < kPacketHeader + kEthMin) return false;
-    d->tx_size = size < usb::kMaxPipeBuf ? size : usb::kMaxPipeBuf;
+    d->tx_size = size < d->hcd->max_buf ? size : d->hcd->max_buf;
     d->tx_max_frames = frames ? frames : 1u;
     d->rndis.align = 1u << (shift < 7u ? shift : 7u);
     if (d->max_frame > d->tx_size - kPacketHeader) d->max_frame = d->tx_size - kPacketHeader;

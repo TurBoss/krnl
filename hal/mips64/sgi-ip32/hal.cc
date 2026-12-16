@@ -456,6 +456,7 @@ void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr
     auto* bytes = reinterpret_cast<uint8_t*>(f);
     for (size_t i = 0; i < sizeof(TrapFrame); ++i) bytes[i] = 0;
     ctx->fpu_valid = 0;
+    ctx->tls = 0;
     f->gpr[4]  = static_cast<uint64_t>(arg0);    // $a0
     f->gpr[25] = static_cast<uint64_t>(entry);   // $t9 (MIPS64 PIC entry)
     f->gpr[29] = static_cast<uint64_t>(user_sp); // $sp
@@ -532,17 +533,30 @@ void fpu_restore(const uint8_t* p) {
         : "memory");
 }
 
+void ctx_store(hal::TaskContext* ctx) {
+    if (!ctx || g_current_ctx != ctx) return;
+    fpu_save(ctx->fpu);
+    ctx->fpu_valid = 1;
+}
+
+void ctx_load(const hal::TaskContext* ctx) {
+    if (!ctx || g_current_ctx != ctx) return;
+    fpu_restore(ctx->fpu_valid ? ctx->fpu : g_zero_fpu);
+}
+
+void ctx_set_tls(hal::TaskContext* ctx, hal::Word tls) {
+    ctx_store(ctx);
+    ctx->tls = tls;
+    ctx_load(ctx);
+}
+
+hal::Word ctx_get_tls(const hal::TaskContext* ctx) { return ctx->tls; }
+
 void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
-    if (g_current_ctx && g_current_ctx != ctx) {
-        fpu_save(g_current_ctx->fpu);
-        g_current_ctx->fpu_valid = 1;
-    }
-    // The scheduler clears the current task while waiting for an interrupt.
-    if (ctx && ctx != g_current_ctx) {
-        if (ctx->fpu_valid) fpu_restore(ctx->fpu);
-        else fpu_restore(g_zero_fpu);
-    }
-    g_current_ctx = ctx;
+    const bool changed = g_current_ctx != ctx;
+    if (changed) ctx_store(g_current_ctx);
+    g_current_ctx = ctx; // none while the scheduler waits for an interrupt
+    if (changed) ctx_load(ctx);
     g_current_task = ctx ? reinterpret_cast<TrapFrame*>(ctx->storage) : nullptr;
     g_current_aspace = aspace;
     aspace_switch(aspace);
@@ -679,6 +693,16 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
 
     if (!from_user) halt();
 
+    if (exc_code == 10 && g_current_ctx && (frame->cause >> 31 & 1u) == 0) { // reserved: rdhwr $rt, $29 reads the thread pointer
+        uint32_t insn = 0;
+        if (copy_from_user(&insn, static_cast<hal::VirtAddr>(frame->epc), sizeof(insn)) && (insn & 0xFFE0FFFFu) == 0x7C00E83Bu) {
+            if (const uint32_t rt = insn >> 16 & 31u) frame->gpr[rt] = static_cast<uint64_t>(g_current_ctx->tls);
+            frame->epc += 4;
+            *g_current_task = *frame;
+            return;
+        }
+    }
+
     if (g_callbacks && g_callbacks->on_user_fault) {
         g_callbacks->on_user_fault(
             static_cast<hal::Word>(exc_code),
@@ -726,6 +750,10 @@ extern "C" [[noreturn]] void hal_main() {
         .task_init_context  = task_init_context,
         .ctx_get_retval     = ctx_get_retval,
         .ctx_set_retval     = ctx_set_retval,
+        .ctx_set_tls = ctx_set_tls,
+        .ctx_get_tls = ctx_get_tls,
+        .ctx_store = ctx_store,
+        .ctx_load = ctx_load,
         .ctx_reg = ctx_reg,
         .task_grant_io      = task_grant_io,
         .task_set_current   = task_set_current,
@@ -748,7 +776,7 @@ extern "C" [[noreturn]] void hal_main() {
         .word_bits        = 64,
         .boot_cpu_id      = 0,
         .page_size        = 4096,
-        .platform_blob    = kArcsSpbAddr,
+        .platform_blob    = kArcsSpbAddr - kKseg0Base,
         .timer_freq_hz    = kMipsTimerFreqHz,
         .user_vbase       = kUserVirtBase,
         .user_vsize       = kUserVirtSize,

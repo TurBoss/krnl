@@ -37,6 +37,10 @@ struct krnl_file {
     bool     is_std;
     int      unget_ch;
     uint32_t offset;
+    krnl_libc::Thread* owner; // holds the lock `depth` times
+    uint32_t depth;
+    krnl_libc::Lock lock;
+    krnl_file *next, *prev;   // open streams
     // Read buffer of file bytes [rbuf_off, rbuf_off + rbuf_len); grows on sequential refills.
     uint8_t* rbuf;
     uint32_t rbuf_cap, rbuf_len, rbuf_off;
@@ -44,54 +48,94 @@ struct krnl_file {
 
 namespace {
 
-abi::IoRing g_ring;
-bool g_ring_ready = false;
+using krnl_libc::FileRef;
+using krnl_libc::Guard;
+using krnl_libc::Lock;
+using krnl_libc::OpenFile;
+
 pid_t g_pid = 0;
-uint32_t g_shm_id = 0;
-char* g_shm_buf = nullptr;
+__thread uint32_t t_shm_id; // bounce buffer of one page
+__thread char* t_shm_buf;
 
 int g_cons_fd = -1;
 
-// What libc knows about an open file; descriptors made by dup share it, and with it the offset.
-struct OpenFile {
-    uint32_t refs;
-    uint32_t offset;
-    int sock; // number of the socket + 1, 0 for files
-    char path[];
-};
+// Locks in the order they nest; fork takes all of them.
+Lock g_env_lock, g_streams_lock, g_files_lock, g_heap_lock;
+Lock* const kForkLocks[] = {&krnl_libc::g_exit_list_lock, &krnl_libc::g_clock_lock, &g_env_lock, &g_streams_lock, &g_files_lock, &g_heap_lock};
+
 OpenFile** g_files = nullptr; // by descriptor
 int g_file_slots = 0;
 
-OpenFile* file_of(int fd) { return fd >= 0 && fd < g_file_slots ? g_files[fd] : nullptr; }
-
-const char* get_fd_path(int fd) {
-    const OpenFile* f = file_of(fd);
-    return f ? f->path : "";
+void drop_file(OpenFile* f) {
+    if (!f) return;
+    {
+        Guard g(g_files_lock);
+        if (--f->refs) return;
+    }
+    free(f->sock);
+    free(f);
 }
 
 void set_file(int fd, OpenFile* f) {
     if (fd < 0) return;
-    if (fd >= g_file_slots) {
-        if (!f) return;
-        const int n = fd + 1 > 2 * g_file_slots ? fd + 16 : 2 * g_file_slots;
-        auto** bigger = static_cast<OpenFile**>(realloc(g_files, static_cast<size_t>(n) * sizeof(OpenFile*)));
-        if (!bigger) return;
-        memset(bigger + g_file_slots, 0, static_cast<size_t>(n - g_file_slots) * sizeof(OpenFile*));
-        g_files = bigger;
-        g_file_slots = n;
+    OpenFile* old;
+    {
+        Guard g(g_files_lock);
+        if (fd >= g_file_slots) {
+            if (!f) return;
+            const int n = fd + 1 > 2 * g_file_slots ? fd + 16 : 2 * g_file_slots;
+            auto** bigger = static_cast<OpenFile**>(realloc(g_files, static_cast<size_t>(n) * sizeof(OpenFile*)));
+            if (!bigger) return;
+            memset(bigger + g_file_slots, 0, static_cast<size_t>(n - g_file_slots) * sizeof(OpenFile*));
+            g_files = bigger;
+            g_file_slots = n;
+        }
+        if (f) ++f->refs;
+        old = g_files[fd];
+        g_files[fd] = f;
     }
-    if (f) ++f->refs;
-    if (OpenFile* old = g_files[fd]; old && --old->refs == 0) free(old);
-    g_files[fd] = f;
+    drop_file(old);
 }
 
 void track_fd_path(int fd, const char* path) {
     const size_t len = strlen(path);
     auto* f = static_cast<OpenFile*>(calloc(1, sizeof(OpenFile) + len + 1));
-    if (f) memcpy(f->path, path, len + 1);
+    if (f) {
+        f->refs = 1;
+        memcpy(f->path, path, len + 1);
+    }
     set_file(fd, f);
-    if (f && f->refs == 0) free(f);
+    drop_file(f);
 }
+
+bool tracked(const FileRef& f) { return f && f->path[0] != '\0'; }
+
+bool is_regular(OpenFile& f) {
+    if (f.kind == OpenFile::kUnknown) {
+        abi::StatInfo info{};
+        abi::Sqe sq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(f.path), static_cast<uint32_t>(strlen(f.path)), 0, 11);
+        sq.aux[0] = reinterpret_cast<uintptr_t>(&info);
+        int32_t r;
+        while ((r = usr::ring_call(krnl_libc::ring(), sq)) == abi::kErrAgain) usr::ring_call(krnl_libc::ring(), usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 0));
+        f.kind = r >= 0 && info.kind == 1 ? OpenFile::kRegular : OpenFile::kOther;
+    }
+    return f.kind == OpenFile::kRegular;
+}
+
+// Threads use the position of a regular file one after the other; other files may block.
+class Position {
+    Lock* held_;
+
+public:
+    explicit Position(const FileRef& f) : held_(krnl_libc::g_threaded && tracked(f) && is_regular(*f.get()) ? &f->position : nullptr) {
+        if (held_) held_->lock();
+    }
+    ~Position() {
+        if (held_) held_->unlock();
+    }
+    Position(const Position&) = delete;
+    Position& operator=(const Position&) = delete;
+};
 
 struct JoinedPath {
     char inline_buf[256];
@@ -108,8 +152,9 @@ struct JoinedPath {
             ptr = pathname;
             return ptr;
         }
-        const char* base = get_fd_path(dirfd);
-        if (base[0] == '\0') return nullptr;
+        const FileRef dir(dirfd);
+        if (!tracked(dir)) return nullptr;
+        const char* base = dir->path;
         const size_t blen = strlen(base);
         const size_t plen = strlen(pathname);
         const bool need_slash = (blen > 0 && base[blen - 1] != '/');
@@ -159,13 +204,7 @@ bool ring_batch_3(abi::IoRing& ring, const abi::Sqe& s0, const abi::Sqe& s1, con
     return got == 3;
 }
 
-abi::IoRing& libc_ring() {
-    if (!g_ring_ready) {
-        usr::ring_init(g_ring);
-        g_ring_ready = true;
-    }
-    return g_ring;
-}
+abi::IoRing& libc_ring() { return krnl_libc::ring(); }
 
 int32_t sys_close(int fd) {
     return usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 3));
@@ -173,23 +212,22 @@ int32_t sys_close(int fd) {
 
 int32_t sys_dup(int oldfd, uint32_t newfd) {
     const int32_t r = usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kDup2, static_cast<uint32_t>(oldfd), 0, 0, newfd, 2));
-    if (r >= 0 && r != oldfd) set_file(r, file_of(oldfd));
+    if (r >= 0 && r != oldfd) set_file(r, FileRef(oldfd).get());
     return r;
 }
 
-// The record of an open descriptor, made now for an inherited one; nullptr if it is not open.
-OpenFile* need_file(int fd) {
-    if (OpenFile* f = file_of(fd)) return f;
+// The record of an open descriptor, made now for an inherited one; empty if it is not open.
+FileRef need_file(int fd) {
+    if (FileRef f(fd); f) return f;
     abi::PollFd p{fd, 0, 0};
     if (fd < 0 || usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kPoll, 0, reinterpret_cast<uintptr_t>(&p), 1, 0, 2)) < 0 ||
-        (p.revents & abi::kPollNval)) return nullptr;
+        (p.revents & abi::kPollNval)) return {};
     track_fd_path(fd, "");
-    return file_of(fd);
+    return FileRef(fd);
 }
 
-
 bool ensure_libc_shm() {
-    if (g_shm_id != 0 && g_shm_buf != nullptr) return true;
+    if (t_shm_buf != nullptr) return true;
     const int32_t sid = usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 4096, 0, 9));
     if (sid <= 0) return false;
     const uintptr_t va = usr::shm_map(libc_ring(), static_cast<uint32_t>(sid), 4096);
@@ -197,8 +235,8 @@ bool ensure_libc_shm() {
         usr::shm_unmap(libc_ring(), static_cast<uint32_t>(sid));
         return false;
     }
-    g_shm_id = static_cast<uint32_t>(sid);
-    g_shm_buf = reinterpret_cast<char*>(va);
+    t_shm_id = static_cast<uint32_t>(sid);
+    t_shm_buf = reinterpret_cast<char*>(va);
     return true;
 }
 
@@ -222,11 +260,11 @@ ssize_t read_stream(int fd, void* buf, size_t count) {
     const size_t n = (count > 2048u) ? 2048u : count;
     abi::Sqe sq = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, static_cast<uint32_t>(n), 0, 2);
     sq.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
-    sq.aux[0] = g_shm_id;
+    sq.aux[0] = t_shm_id;
     for (uint32_t idle = 0;; ++idle) {
         const int32_t r = usr::ring_call(libc_ring(), sq);
         if (r > 0) {
-            memcpy(buf, g_shm_buf, static_cast<size_t>(r) < n ? static_cast<size_t>(r) : n);
+            memcpy(buf, t_shm_buf, static_cast<size_t>(r) < n ? static_cast<size_t>(r) : n);
             return static_cast<ssize_t>(r);
         }
         if (r == 0 || r == abi::kErrReset) return 0;
@@ -244,17 +282,17 @@ ssize_t read_stream(int fd, void* buf, size_t count) {
 
 ssize_t read_at(int fd, void* buf, size_t count, uint32_t offset) {
     if (count == 0) return 0;
-    if (get_fd_path(fd)[0] != '\0' && ensure_libc_shm()) {
+    if (tracked(FileRef(fd)) && ensure_libc_shm()) {
         const size_t n = (count > 2048u) ? 2048u : count;
         abi::Sqe sq = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, static_cast<uint32_t>(n), 0, 2);
         sq.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
-        sq.aux[0] = g_shm_id;
+        sq.aux[0] = t_shm_id;
         sq.offset = 0;
         sq.aux[1] = offset;
         const int32_t r = ring_call_retry(libc_ring(), sq);
         if (r > 0) {
             const size_t cp = (static_cast<size_t>(r) < n) ? static_cast<size_t>(r) : n;
-            memcpy(buf, g_shm_buf, cp);
+            memcpy(buf, t_shm_buf, cp);
             return static_cast<ssize_t>(cp);
         }
         if (r == 0) return 0;
@@ -274,14 +312,31 @@ ssize_t read_at(int fd, void* buf, size_t count, uint32_t offset) {
     return static_cast<ssize_t>(r);
 }
 
-krnl_file g_stdin_obj  = {0, false, false, true, -1, 0, nullptr, 0, 0, 0};
-krnl_file g_stdout_obj = {1, false, false, true, -1, 0, nullptr, 0, 0, 0};
-krnl_file g_stderr_obj = {2, false, false, true, -1, 0, nullptr, 0, 0, 0};
+constexpr krnl_file std_stream(int fd) {
+    krnl_file f{};
+    f.fd = fd;
+    f.is_std = true;
+    f.unget_ch = -1;
+    return f;
+}
+krnl_file g_stdin_obj = std_stream(0), g_stdout_obj = std_stream(1), g_stderr_obj = std_stream(2);
+krnl_file* const kStdStreams[] = {&g_stdin_obj, &g_stdout_obj, &g_stderr_obj};
+krnl_file* g_streams = nullptr; // the other open ones
 
-char* g_env_buf = nullptr;
+// Holds a stream; a thread can do so more than once.
+class StreamGuard {
+    FILE* f_;
+
+public:
+    explicit StreamGuard(FILE* f) : f_(f) { if (f_) flockfile(f_); }
+    ~StreamGuard() { if (f_) funlockfile(f_); }
+    StreamGuard(const StreamGuard&) = delete;
+    StreamGuard& operator=(const StreamGuard&) = delete;
+};
+
+char* g_env_buf = nullptr; // NAME=value strings
+size_t g_env_len = 0;
 bool g_env_cached = false;
-char* g_env_val = nullptr;
-size_t g_env_val_cap = 0;
 
 // O(1) heap over kMap pools, growing by half the mapped size (at least 64 KiB) per pool.
 heap::Tlsf g_heap;
@@ -350,24 +405,86 @@ char* read_proc_all(const char* path, size_t* out_len) {
 
 } // namespace
 
-abi::IoRing& krnl_libc::ring() { return libc_ring(); }
+namespace krnl_libc {
 
-int krnl_libc::sock_index(int fd) {
-    const OpenFile* f = file_of(fd);
-    return f ? f->sock - 1 : -1;
+__thread Thread* t_self;
+bool g_threaded = false;
+Thread* g_first = nullptr;
+volatile uint32_t g_others = 0;
+void (*g_thread_fork)(Fork phase) = nullptr;
+
+void futex_wait(volatile uint32_t* at, uint32_t expected, uint32_t ms) { usr::futex_wait(ring(), at, expected, ms); }
+void futex_wake(volatile uint32_t* at, uint32_t count) { usr::futex_wake(ring(), at, count); }
+
+bool word_try_lock(volatile uint32_t* w) {
+    uint32_t is = 0;
+    return __atomic_compare_exchange_n(w, &is, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
 }
 
-bool krnl_libc::set_sock(int fd, int index) {
+void word_lock(volatile uint32_t* w) {
+    if (word_try_lock(w)) return;
+    while (__atomic_exchange_n(w, 2u, __ATOMIC_ACQUIRE) != 0) futex_wait(w, 2u);
+}
+
+void word_unlock(volatile uint32_t* w) {
+    if (__atomic_exchange_n(w, 0u, __ATOMIC_RELEASE) == 2u) futex_wake(w, 1);
+}
+
+void release_buffers() {
+    if (t_shm_buf) usr::shm_unmap(ring(), t_shm_id);
+    t_shm_buf = nullptr;
+    sock_release_buffer(true);
+}
+
+FileRef::FileRef(int fd) {
+    Guard g(g_files_lock);
+    if (fd < 0 || fd >= g_file_slots || !g_files[fd]) return;
+    f_ = g_files[fd];
+    ++f_->refs;
+}
+
+FileRef::~FileRef() { drop_file(f_); }
+
+bool is_sock(int fd) {
+    const FileRef f(fd);
+    return f && f->sock;
+}
+
+bool set_sock(int fd, Sock* s) {
     track_fd_path(fd, "");
-    OpenFile* f = file_of(fd);
-    if (f) f->sock = index + 1;
-    return f != nullptr;
+    const FileRef f(fd);
+    if (f) f->sock = s;
+    else free(s);
+    return static_cast<bool>(f);
 }
 
-bool krnl_libc::last_ref(int fd) {
-    const OpenFile* f = file_of(fd);
-    return f && f->refs == 1;
+// The linker places thread-local data below the thread pointer (variant II) or above it (variant I).
+extern "C" char __tdata_start[], __tdata_end[], __tbss_end[];
+constexpr uintptr_t kTlsAlign = 64; // as in the linker scripts
+
+size_t tls_room() { return ((static_cast<size_t>(__tbss_end - __tdata_start) + kTlsAlign - 1) & ~(kTlsAlign - 1)) + 3 * kTlsAlign; }
+
+uintptr_t make_tls(uintptr_t at) {
+    at = (at + kTlsAlign - 1) & ~(kTlsAlign - 1);
+    const size_t image = static_cast<size_t>(__tdata_end - __tdata_start), all = static_cast<size_t>(__tbss_end - __tdata_start);
+#if defined(__i386__) || defined(__x86_64__) || defined(__sparc__)
+    const uintptr_t data = at, tp = at + ((all + kTlsAlign - 1) & ~(kTlsAlign - 1));
+    *reinterpret_cast<uintptr_t*>(tp) = tp; // read through the segment on x86
+#elif defined(__aarch64__)
+    const uintptr_t data = at + kTlsAlign, tp = at; // after two words, aligned
+#elif defined(__riscv)
+    const uintptr_t data = at, tp = at;
+#elif defined(__powerpc__) || defined(__mips__)
+    const uintptr_t data = at, tp = at + 0x7000;
+#else
+#error "thread-local storage layout of this architecture"
+#endif
+    memcpy(reinterpret_cast<void*>(data), __tdata_start, image);
+    memset(reinterpret_cast<void*>(data + image), 0, all - image);
+    return tp;
 }
+
+} // namespace krnl_libc
 
 bool krnl_libc::replace_fd(int fd, int by) {
     const int32_t r = usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kDup2, static_cast<uint32_t>(by), 0, 0, static_cast<uint32_t>(fd), 2));
@@ -381,16 +498,28 @@ FILE* stdin  = &g_stdin_obj;
 FILE* stdout = &g_stdout_obj;
 FILE* stderr = &g_stderr_obj;
 
+[[noreturn]] static void start();
+
+// Thread-local variables work in functions called from here, not in this one.
 [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
+    static krnl_libc::Thread first;
     g_pid = static_cast<pid_t>(task_id & 0xFFFFFFu);
-    usr::ring_init(g_ring);
-    g_ring_ready = true;
+    first.tid = static_cast<uint32_t>(g_pid);
+    usr::ring_init(first.ring);
+    const uintptr_t tp = krnl_libc::make_tls(reinterpret_cast<uintptr_t>(__builtin_alloca(krnl_libc::tls_room())));
+    usr::ring_call(first.ring, usr::make_sqe(abi::OpCode::kSetTls, 0, tp, 0, 0, 0));
+    krnl_libc::g_first = &first;
+    start();
+}
+
+[[noreturn, gnu::noinline]] static void start() {
+    krnl_libc::t_self = krnl_libc::g_first;
     // Ensure POSIX stdin(0)/stdout(1)/stderr(2) are bound so user open() starts at fd >= 3.
     for (int sfd = 0; sfd < 3; ++sfd) {
-        const int32_t probe = usr::ring_call(g_ring, usr::make_sqe(abi::OpCode::kWrite,
+        const int32_t probe = usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kWrite,
                                                                    static_cast<uint32_t>(sfd), 0, 0, 0, 1));
         if (probe == abi::kErrBadFd) {
-            const int32_t cfd = usr::p9_open(g_ring, "/dev/cons",
+            const int32_t cfd = usr::p9_open(libc_ring(), "/dev/cons",
                                              sfd == 0 ? abi::kOpenRead : abi::kOpenWrite);
             if (cfd >= 0 && cfd != sfd) {
                 (void)sys_dup(cfd, static_cast<uint32_t>(sfd));
@@ -531,10 +660,10 @@ ssize_t readfile(int dirfd, const char* pathname, void* buf, size_t count, int f
     // retry with a single 3-SQE zero-copy SHM batch for up to 2047 bytes.
     if (res[1] == abi::kErrInval && count > 0) {
         if (count <= 2047u && ensure_libc_shm()) {
-            g_shm_buf[0] = '\0';
+            t_shm_buf[0] = '\0';
             abi::Sqe s_rshm = usr::make_sqe(abi::OpCode::kRead, 0, 0, static_cast<uint32_t>(count), 0, 104);
             s_rshm.flags = abi::kSqeFlagShm | abi::kSqeFlagLink | abi::kSqeFlagLastFd;
-            s_rshm.aux[0] = g_shm_id;
+            s_rshm.aux[0] = t_shm_id;
             s_rshm.offset = 0;
             s_rshm.aux[1] = 0;
             int32_t sres[3]{-1, -1, -1};
@@ -542,7 +671,7 @@ ssize_t readfile(int dirfd, const char* pathname, void* buf, size_t count, int f
                 return -1;
             }
             const size_t cp = (static_cast<size_t>(sres[1]) < count) ? static_cast<size_t>(sres[1]) : count;
-            if (cp > 0) memcpy(buf, g_shm_buf, cp);
+            if (cp > 0) memcpy(buf, t_shm_buf, cp);
             return static_cast<ssize_t>(cp);
         }
         // Fallback for large (> 2047B) IPC-backed files.
@@ -590,10 +719,10 @@ ssize_t writefile(int dirfd, const char* pathname, const void* buf, size_t count
 
     // Up to 2048B: single 3-SQE zero-copy SHM batch (kOpen -> kWrite(SHM) -> kClose).
     if (count > 0 && count <= 2048u && ensure_libc_shm()) {
-        memcpy(g_shm_buf + 2048, buf, count);
+        memcpy(t_shm_buf + 2048, buf, count);
         abi::Sqe s_wshm = usr::make_sqe(abi::OpCode::kWrite, 0, 0, static_cast<uint32_t>(count), 0, 114);
         s_wshm.flags = abi::kSqeFlagShm | abi::kSqeFlagLink | abi::kSqeFlagLastFd;
-        s_wshm.aux[0] = g_shm_id;
+        s_wshm.aux[0] = t_shm_id;
         s_wshm.offset = 2048;
         int32_t sres[3]{-1, -1, -1};
         if (ring_batch_3(libc_ring(), s_open, s_wshm, s_close, sres) && sres[0] >= 0 && sres[1] >= 0) {
@@ -618,8 +747,10 @@ ssize_t writefile(int dirfd, const char* pathname, const void* buf, size_t count
 }
 
 ssize_t read(int fd, void* buf, size_t count) {
-    if (krnl_libc::is_sock(fd)) return recv(fd, buf, count, 0);
-    if (OpenFile* f = file_of(fd); f && f->path[0] != '\0') {
+    const FileRef f(fd);
+    if (f && f->sock) return recv(fd, buf, count, 0);
+    if (tracked(f)) {
+        const Position held(f);
         auto* dst = static_cast<uint8_t*>(buf);
         size_t total = 0;
         while (total < count) {
@@ -638,9 +769,10 @@ ssize_t read(int fd, void* buf, size_t count) {
 }
 
 off_t lseek(int fd, off_t offset, int whence) {
-    OpenFile* f = need_file(fd);
+    const FileRef f = need_file(fd);
     if (!f) { errno = EBADF; return -1; }
     if (f->sock) { errno = ESPIPE; return -1; }
+    const Position held(f);
     int64_t base = 0;
     if (whence == SEEK_SET) {
         base = 0;
@@ -648,8 +780,7 @@ off_t lseek(int fd, off_t offset, int whence) {
         base = static_cast<int64_t>(f->offset);
     } else if (whence == SEEK_END) {
         struct stat st{};
-        const char* fp = get_fd_path(fd);
-        if (fp[0] != '\0' && stat(fp, &st) == 0) {
+        if (tracked(f) && stat(f->path, &st) == 0) {
             base = static_cast<int64_t>(st.st_size);
         } else {
             base = static_cast<int64_t>(f->offset);
@@ -665,12 +796,12 @@ off_t lseek(int fd, off_t offset, int whence) {
 }
 
 int fstat(int fd, struct stat* st) {
-    const char* fp = get_fd_path(fd);
-    if (!st || fp[0] == '\0') {
+    const FileRef f(fd);
+    if (!st || !tracked(f)) {
         errno = EBADF;
         return -1;
     }
-    return stat(fp, st);
+    return stat(f->path, st);
 }
 
 int lstat(const char* path, struct stat* st) { return stat(path, st); }
@@ -682,10 +813,10 @@ ssize_t pread(int fd, void* buf, size_t count, size_t offset) {
 ssize_t pwrite(int fd, const void* buf, size_t count, size_t offset) {
     if (count == 0) return 0;
     if (count <= 2048u && ensure_libc_shm()) {
-        memcpy(g_shm_buf + 2048, buf, count);
+        memcpy(t_shm_buf + 2048, buf, count);
         abi::Sqe sq = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd), 0, static_cast<uint32_t>(count), 0, 2);
         sq.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
-        sq.aux[0] = g_shm_id;
+        sq.aux[0] = t_shm_id;
         sq.offset = 2048;
         sq.aux[1] = static_cast<uint32_t>(offset);
         const int32_t r = ring_call_retry(libc_ring(), sq);
@@ -698,7 +829,8 @@ ssize_t pwrite(int fd, const void* buf, size_t count, size_t offset) {
 static ssize_t write_once(int fd, const void* buf, size_t count) {
     int target_fd = fd;
     if (count == 0) return 0;
-    OpenFile* f = need_file(fd);
+    const FileRef f = need_file(fd);
+    const Position held(f);
     int32_t r = 0;
     if (count > sizeof(abi::IpcMsg::data) && ensure_libc_shm()) {
         const auto* p = static_cast<const uint8_t*>(buf);
@@ -728,20 +860,23 @@ static ssize_t write_once(int fd, const void* buf, size_t count) {
         if (r > 0 && f) f->offset += static_cast<uint32_t>(r);
     }
     if (r == abi::kErrBadFd && (fd == 1 || fd == 2)) {
-        if (g_cons_fd < 0) {
-            g_cons_fd = open("/dev/cons", O_WRONLY);
+        int cons = __atomic_load_n(&g_cons_fd, __ATOMIC_ACQUIRE);
+        if (cons < 0) {
+            const int mine = open("/dev/cons", O_WRONLY);
+            if (__atomic_compare_exchange_n(&g_cons_fd, &cons, mine, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) cons = mine;
+            else if (mine >= 0) close(mine);
         }
-        if (g_cons_fd >= 0 && count > 0) {
+        if (cons >= 0 && count > 0) {
             if (count <= sizeof(abi::IpcMsg::data)) {
-                r = ring_call_retry(libc_ring(), usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(g_cons_fd),
+                r = ring_call_retry(libc_ring(), usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(cons),
                                                                reinterpret_cast<uintptr_t>(buf),
                                                                static_cast<uint32_t>(count), 0, 2));
                 if (r == abi::kErrAgain) { errno = EAGAIN; return -1; }
             } else if (count <= 4096u && ensure_libc_shm()) {
-                memcpy(g_shm_buf, buf, count);
-                abi::Sqe sq = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(g_cons_fd), 0, static_cast<uint32_t>(count), 0, 2);
+                memcpy(t_shm_buf, buf, count);
+                abi::Sqe sq = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(cons), 0, static_cast<uint32_t>(count), 0, 2);
                 sq.flags = abi::kSqeFlagShm;
-                sq.aux[0] = g_shm_id;
+                sq.aux[0] = t_shm_id;
                 sq.offset = 0;
                 r = ring_call_retry(libc_ring(), sq);
                 if (r == abi::kErrAgain) { errno = EAGAIN; return -1; }
@@ -754,7 +889,7 @@ static ssize_t write_once(int fd, const void* buf, size_t count) {
 ssize_t write(int fd, const void* buf, size_t count) {
     if (krnl_libc::is_sock(fd)) return send(fd, buf, count, 0);
     // Inherited stdout/stderr may be pipes, which accept less than asked once their buffer fills.
-    if ((fd != 1 && fd != 2) || get_fd_path(fd)[0] != '\0' || count == 0)
+    if ((fd != 1 && fd != 2) || tracked(FileRef(fd)) || count == 0)
         return write_once(fd, buf, count);
     const auto* data = static_cast<const uint8_t*>(buf);
     size_t done = 0;
@@ -767,7 +902,6 @@ ssize_t write(int fd, const void* buf, size_t count) {
 }
 
 int close(int fd) {
-    if (krnl_libc::is_sock(fd) && krnl_libc::last_ref(fd)) krnl_libc::sock_closed(fd);
     set_file(fd, nullptr);
     if (sys_close(fd) >= 0) return 0;
     errno = EBADF;
@@ -776,7 +910,6 @@ int close(int fd) {
 
 int dup2(int oldfd, int newfd) {
     if (oldfd < 0 || newfd < 0) { errno = EBADF; return -1; }
-    if (oldfd != newfd && krnl_libc::is_sock(newfd) && krnl_libc::last_ref(newfd)) krnl_libc::sock_closed(newfd);
     const int32_t r = sys_dup(oldfd, static_cast<uint32_t>(newfd));
     if (r >= 0) return static_cast<int>(r);
     errno = r == abi::kErrNoMem ? EMFILE : EBADF;
@@ -1011,13 +1144,34 @@ int pipe(int fds[2]) {
     return 0;
 }
 
+// The child has the calling thread alone; locks the others held are free in it.
 pid_t fork(void) {
+    using krnl_libc::Fork;
+    if (krnl_libc::g_thread_fork) krnl_libc::g_thread_fork(Fork::kPrepare);
+    for (Lock* l : kForkLocks) l->lock();
     const pid_t r = static_cast<pid_t>(usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kFork, 0, 0, 0, 0, 5)));
     if (r == 0) {
-        g_shm_id = 0;
-        g_shm_buf = nullptr;
-        krnl_libc::sock_forked();
-    } else if (r < 0) {
+        g_pid = usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kGetId, 0, 0, 0, 0, 5));
+        krnl_libc::t_self->tid = static_cast<uint32_t>(g_pid);
+        krnl_libc::g_first = krnl_libc::t_self;
+        krnl_libc::g_others = 0;
+        t_shm_buf = nullptr; // the mappings stayed with the parent
+        krnl_libc::sock_release_buffer(false);
+        const auto free_stream = [](krnl_file& f) {
+            if (f.owner == krnl_libc::t_self) return;
+            f.owner = nullptr;
+            f.lock.reset();
+        };
+        for (krnl_file* f : kStdStreams) free_stream(*f);
+        for (krnl_file* f = g_streams; f; f = f->next) free_stream(*f);
+        for (int i = 0; i < g_file_slots; ++i) if (g_files[i]) g_files[i]->position.reset();
+        for (Lock* l : kForkLocks) l->reset();
+        if (krnl_libc::g_exiting_thread != krnl_libc::t_self) krnl_libc::g_exiting.reset();
+    } else {
+        for (size_t i = sizeof(kForkLocks) / sizeof(kForkLocks[0]); i > 0; --i) kForkLocks[i - 1]->unlock();
+    }
+    if (krnl_libc::g_thread_fork) krnl_libc::g_thread_fork(r == 0 ? Fork::kChild : Fork::kParent);
+    if (r < 0) {
         errno = r == abi::kErrNoMem ? EAGAIN : ENOSYS;
         return -1;
     }
@@ -1068,10 +1222,20 @@ void _exit(int status) {
     for (;;) {}
 }
 
-void* malloc(size_t size) {
-    if (size == 0) return nullptr;
+static void* heap_alloc(size_t size) {
     if (void* p = g_heap.alloc(size)) return p;
     return grow_heap(size) ? g_heap.alloc(size) : nullptr;
+}
+
+void* malloc(size_t size) {
+    if (size == 0) return nullptr;
+    void* p;
+    {
+        Guard g(g_heap_lock);
+        p = heap_alloc(size);
+    }
+    if (!p) errno = ENOMEM;
+    return p;
 }
 
 void* calloc(size_t nmemb, size_t size) {
@@ -1087,8 +1251,12 @@ void* calloc(size_t nmemb, size_t size) {
 void* realloc(void* ptr, size_t size) {
     if (!ptr) return malloc(size);
     if (size == 0) { free(ptr); return nullptr; }
-    if (void* p = g_heap.resize(ptr, size)) return p;
-    const size_t old = g_heap.usable(ptr);
+    size_t old;
+    {
+        Guard g(g_heap_lock);
+        if (void* p = g_heap.resize(ptr, size)) return p;
+        old = g_heap.usable(ptr);
+    }
     if (!old) return nullptr;
     void* np = malloc(size);
     if (!np) return nullptr;
@@ -1097,7 +1265,11 @@ void* realloc(void* ptr, size_t size) {
     return np;
 }
 
-void free(void* ptr) { g_heap.release(ptr); }
+void free(void* ptr) {
+    if (!ptr) return;
+    Guard g(g_heap_lock);
+    g_heap.release(ptr);
+}
 
 static uint64_t u64_divmod(uint64_t n, uint32_t d, uint32_t* rem_out) {
     uint64_t q = 0, r = 0;
@@ -1259,39 +1431,22 @@ int snprintf(char* buf, size_t cap, const char* fmt, ...) {
 
 char* getenv(const char* name) {
     if (!name || name[0] == '\0') return nullptr;
+    Guard g(g_env_lock);
     if (!g_env_cached) {
         free(g_env_buf);
-        size_t elen = 0;
-        g_env_buf = read_proc_all("/proc/env", &elen);
+        g_env_buf = read_proc_all("/proc/env", &g_env_len);
+        for (size_t i = 0; g_env_buf && i < g_env_len; ++i) if (g_env_buf[i] == ' ' || g_env_buf[i] == '\n') g_env_buf[i] = '\0';
         g_env_cached = true;
     }
-    if (!g_env_buf || g_env_buf[0] == '\0') return nullptr;
     const size_t nlen = strlen(name);
-    const char* p = g_env_buf;
-    while (*p != '\0') {
-        while (*p == ' ' || *p == '\n') ++p;
-        if (*p == '\0') break;
-        const char* start = p;
-        while (*p != '\0' && *p != ' ' && *p != '\n') ++p;
-        const size_t tlen = static_cast<size_t>(p - start);
-        if (tlen > nlen && strncmp(start, name, nlen) == 0 && start[nlen] == '=') {
-            const size_t vlen = tlen - nlen - 1;
-            if (vlen + 1 > g_env_val_cap) {
-                auto* grown = static_cast<char*>(realloc(g_env_val, vlen + 1));
-                if (!grown) return nullptr;
-                g_env_val = grown;
-                g_env_val_cap = vlen + 1;
-            }
-            memcpy(g_env_val, start + nlen + 1, vlen);
-            g_env_val[vlen] = '\0';
-            return g_env_val;
-        }
-    }
+    for (size_t at = 0; g_env_buf && at < g_env_len; at += strlen(g_env_buf + at) + 1)
+        if (strncmp(g_env_buf + at, name, nlen) == 0 && g_env_buf[at + nlen] == '=') return g_env_buf + at + nlen + 1;
     return nullptr;
 }
 
 int setenv(const char* name, const char* value, int /*overwrite*/) {
     if (!name || !value) return -1;
+    Guard g(g_env_lock);
     size_t cur_len = 0;
     char* cur = read_proc_all("/proc/env", &cur_len);
     const size_t nlen = strlen(name);
@@ -1322,6 +1477,41 @@ int setenv(const char* name, const char* value, int /*overwrite*/) {
     return (wr >= 0) ? 0 : -1;
 }
 
+void flockfile(FILE* f) {
+    if (__atomic_load_n(&f->owner, __ATOMIC_RELAXED) != krnl_libc::t_self) {
+        f->lock.lock();
+        __atomic_store_n(&f->owner, krnl_libc::t_self, __ATOMIC_RELAXED);
+    }
+    ++f->depth;
+}
+
+int ftrylockfile(FILE* f) {
+    if (__atomic_load_n(&f->owner, __ATOMIC_RELAXED) != krnl_libc::t_self) {
+        if (!krnl_libc::word_try_lock(&f->lock.word)) return -1;
+        __atomic_store_n(&f->owner, krnl_libc::t_self, __ATOMIC_RELAXED);
+    }
+    ++f->depth;
+    return 0;
+}
+
+void funlockfile(FILE* f) {
+    if (--f->depth) return;
+    __atomic_store_n(&f->owner, nullptr, __ATOMIC_RELAXED);
+    f->lock.unlock();
+}
+
+static FILE* new_stream(int fd) {
+    auto* f = static_cast<krnl_file*>(calloc(1, sizeof(krnl_file)));
+    if (!f) return nullptr;
+    f->fd = fd;
+    f->unget_ch = -1;
+    Guard g(g_streams_lock);
+    f->next = g_streams;
+    if (g_streams) g_streams->prev = f;
+    g_streams = f;
+    return f;
+}
+
 FILE* fopen(const char* path, const char* mode) {
     if (!path || !mode) return nullptr;
     int flags = O_RDONLY;
@@ -1330,28 +1520,30 @@ FILE* fopen(const char* path, const char* mode) {
     else if (mode[0] == 'r' && (mode[1] == '+' || (mode[1] == 'b' && mode[2] == '+'))) flags = O_RDWR;
     const int fd = open(path, flags);
     if (fd < 0) return nullptr;
-    auto* f = static_cast<krnl_file*>(calloc(1, sizeof(krnl_file)));
-    if (!f) { close(fd); return nullptr; }
-    f->fd = fd;
-    f->unget_ch = -1;
+    FILE* f = new_stream(fd);
+    if (!f) close(fd);
     return f;
 }
 
 FILE* fdopen(int fd, const char* /*mode*/) {
-    if (fd < 0) return nullptr;
-    auto* f = static_cast<krnl_file*>(calloc(1, sizeof(krnl_file)));
-    if (!f) return nullptr;
-    f->fd = fd;
-    f->unget_ch = -1;
-    return f;
+    return fd < 0 ? nullptr : new_stream(fd);
 }
 
 int fclose(FILE* stream) {
     if (!stream) return -1;
-    free(stream->rbuf);
-    stream->rbuf = nullptr;
-    stream->rbuf_cap = stream->rbuf_len = 0;
-    const int rc = close(stream->fd);
+    if (!stream->is_std) {
+        Guard g(g_streams_lock);
+        (stream->prev ? stream->prev->next : g_streams) = stream->next;
+        if (stream->next) stream->next->prev = stream->prev;
+    }
+    int rc;
+    {
+        StreamGuard g(stream);
+        free(stream->rbuf);
+        stream->rbuf = nullptr;
+        stream->rbuf_cap = stream->rbuf_len = 0;
+        rc = close(stream->fd);
+    }
     if (!stream->is_std) free(stream);
     return rc;
 }
@@ -1367,6 +1559,7 @@ void file_drop_rbuf(FILE* f) {
 } // namespace
 
 int fflush(FILE* stream) {
+    StreamGuard g(stream);
     if (stream) file_drop_rbuf(stream);
     return 0;
 }
@@ -1378,6 +1571,7 @@ void clearerr(FILE* stream) { if (stream) { stream->eof = false; stream->err = f
 
 int fseek(FILE* stream, long offset, int whence) {
     if (!stream) return -1;
+    StreamGuard g(stream);
     int64_t base = 0;
     if (whence == SEEK_SET) base = 0;
     else if (whence == SEEK_CUR) base = static_cast<int64_t>(stream->offset);
@@ -1401,11 +1595,13 @@ long ftell(FILE* stream) {
 }
 
 void rewind(FILE* stream) {
+    StreamGuard g(stream);
     if (stream) { fseek(stream, 0, SEEK_SET); clearerr(stream); }
 }
 
 size_t fread(void* ptr, size_t size, size_t nmemb, FILE* stream) {
     if (!ptr || !stream || size == 0 || nmemb == 0) return 0;
+    StreamGuard g(stream);
     const size_t want = size * nmemb;
     auto* dst = static_cast<uint8_t*>(ptr);
     size_t done = 0;
@@ -1469,6 +1665,7 @@ int getc(FILE* stream) { return fgetc(stream); }
 int getchar(void) { return fgetc(stdin); }
 int ungetc(int c, FILE* stream) {
     if (!stream || c == EOF) return EOF;
+    StreamGuard g(stream);
     stream->unget_ch = static_cast<unsigned char>(c);
     stream->eof = false;
     return c;
@@ -1502,11 +1699,11 @@ ssize_t write_at(int fd, const void* buf, size_t count, uint32_t offset) {
             done += static_cast<size_t>(r);
         } else if (ensure_libc_shm()) {
             const size_t chunk = (rem > 2048u) ? 2048u : rem;
-            memcpy(g_shm_buf + 2048, src + done, chunk);
+            memcpy(t_shm_buf + 2048, src + done, chunk);
             abi::Sqe sq = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd), 0,
                                         static_cast<uint32_t>(chunk), 0, 2);
             sq.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
-            sq.aux[0] = g_shm_id;
+            sq.aux[0] = t_shm_id;
             sq.offset = 2048;
             sq.aux[1] = offset + static_cast<uint32_t>(done);
             const int32_t r = ring_call_retry(libc_ring(), sq);
@@ -1522,6 +1719,7 @@ ssize_t write_at(int fd, const void* buf, size_t count, uint32_t offset) {
 
 size_t fwrite(const void* ptr, size_t size, size_t nmemb, FILE* stream) {
     if (!ptr || !stream || size == 0 || nmemb == 0) return 0;
+    StreamGuard g(stream);
     const size_t total = size * nmemb;
     file_drop_rbuf(stream);
     const ssize_t w = stream->is_std
@@ -1533,6 +1731,7 @@ size_t fwrite(const void* ptr, size_t size, size_t nmemb, FILE* stream) {
 }
 
 char* fgets(char* s, int size, FILE* stream) {
+    StreamGuard g(stream);
     if (!s || size <= 1 || !stream || stream->eof) return nullptr;
     const size_t n = fread(s, 1, static_cast<size_t>(size - 1), stream);
     if (n == 0) return nullptr;
@@ -1606,6 +1805,7 @@ void perror(const char* s) {
 
 int puts(const char* s) {
     const size_t n = strlen(s);
+    StreamGuard g(stdout);
     write(1, s, n);
     const char nl = '\n';
     write(1, &nl, 1);
@@ -1763,7 +1963,7 @@ int system(const char* command) {
                                 sizeof(kShMod) - 1, 2u, 240);
     sp.aux[0] = reinterpret_cast<uintptr_t>(args);
     sp.aux[1] = static_cast<uint64_t>(alen);
-    const int32_t pid = usr::ring_call(g_ring, sp);
+    const int32_t pid = usr::ring_call(libc_ring(), sp);
     if (pid < 0) return -1;
     int st = 0;
     waitpid(pid, &st, 0);
@@ -1772,7 +1972,7 @@ int system(const char* command) {
 
 int kill(pid_t pid, int sig) {
     if (pid <= 0 || sig <= 0 || sig > 31) return -1;
-    const int32_t r = usr::ring_call(g_ring, usr::make_sqe(abi::OpCode::kSignal,
+    const int32_t r = usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kSignal,
                                                            static_cast<uint32_t>(pid), 0, 0,
                                                            static_cast<uint32_t>(sig), 241));
     return (r == 0) ? 0 : -1;
@@ -1780,11 +1980,11 @@ int kill(pid_t pid, int sig) {
 
 int usleep(uint32_t usec) {
     if (usec == 0) {
-        usr::ring_call(g_ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 242));
+        usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 242));
         return 0;
     }
     uint32_t ms = (usec + 999u) / 1000u;
-    (void)ring_call_retry(g_ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, ms, 242));
+    (void)ring_call_retry(libc_ring(), usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, ms, 242));
     return 0;
 }
 
@@ -1817,6 +2017,13 @@ int munmap(void* addr, size_t length) {
     return (usr::ring_call(libc_ring(), um) == 0) ? 0 : -1;
 }
 
-int mprotect(void* /*addr*/, size_t /*len*/, int /*prot*/) { return 0; }
+int mprotect(void* addr, size_t len, int prot) {
+    if (len == 0) return 0;
+    const uint32_t flags = (prot & PROT_READ ? abi::kProtRead : 0u) | (prot & PROT_WRITE ? abi::kProtWrite : 0u) | (prot & PROT_EXEC ? abi::kProtExec : 0u);
+    const int32_t r = usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kProtect, 0, reinterpret_cast<uintptr_t>(addr), static_cast<uint32_t>(len), flags, 252));
+    if (r == 0) return 0;
+    errno = r == abi::kErrPerm ? EACCES : r == abi::kErrNoMem ? ENOMEM : EINVAL;
+    return -1;
+}
 
 } // extern "C"

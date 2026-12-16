@@ -674,6 +674,9 @@ void      glDeleteBuffers(GLsizei n, const GLuint* buffers);
 void      glBindBuffer(GLenum target, GLuint buffer);
 void      glBufferData(GLenum target, GLsizeiptr size, const GLvoid* data, GLenum usage);
 // GL_ARB_copy_buffer
+void      glClearBufferData(GLenum target, GLenum internalformat, GLenum format, GLenum type, const void* data);
+void      glClearBufferSubData(GLenum target, GLenum internalformat, GLintptr offset, GLsizeiptr size, GLenum format,
+                               GLenum type, const void* data);
 void      glCopyBufferSubData(GLenum readTarget, GLenum writeTarget, GLintptr readOffset, GLintptr writeOffset,
                               GLsizeiptr size);
 void      glBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, const GLvoid* data);
@@ -731,6 +734,17 @@ void      glGetSynciv(GLsync sync, GLenum pname, GLsizei size, GLsizei* length, 
 void      glGetInteger64v(GLenum pname, GLint64* params);
 void      glDrawElementsBaseVertex(GLenum mode, GLsizei count, GLenum type, const GLvoid* indices, GLint base);
 void      glDrawRangeElementsBaseVertex(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const GLvoid* indices, GLint base);
+#define GL_DRAW_INDIRECT_BUFFER             0x8F3F
+#define GL_DRAW_INDIRECT_BUFFER_BINDING     0x8F43
+void      glDrawArraysInstancedBaseInstance(GLenum mode, GLint first, GLsizei count, GLsizei instances, GLuint baseinstance);
+void      glDrawElementsInstancedBaseInstance(GLenum mode, GLsizei count, GLenum type, const GLvoid* indices, GLsizei instances,
+                                              GLuint baseinstance);
+void      glDrawElementsInstancedBaseVertexBaseInstance(GLenum mode, GLsizei count, GLenum type, const GLvoid* indices,
+                                                        GLsizei instances, GLint base, GLuint baseinstance);
+void      glDrawArraysIndirect(GLenum mode, const GLvoid* indirect);
+void      glDrawElementsIndirect(GLenum mode, GLenum type, const GLvoid* indirect);
+void      glMultiDrawArraysIndirect(GLenum mode, const GLvoid* indirect, GLsizei drawcount, GLsizei stride);
+void      glMultiDrawElementsIndirect(GLenum mode, GLenum type, const GLvoid* indirect, GLsizei drawcount, GLsizei stride);
 void      glDrawElementsInstancedBaseVertex(GLenum mode, GLsizei count, GLenum type, const GLvoid* indices, GLsizei instances, GLint base);
 void      glMultiDrawElementsBaseVertex(GLenum mode, const GLsizei* count, GLenum type, const GLvoid* const* indices, GLsizei draws, const GLint* base);
 void      glTexBuffer(GLenum target, GLenum internalformat, GLuint buffer);
@@ -797,10 +811,14 @@ void glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, G
 #define GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS     0x8B4C
 #define GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS   0x8B4D
 #define GL_MAX_VERTEX_UNIFORM_COMPONENTS      0x8B4A
+#define GL_MAX_UNIFORM_LOCATIONS              0x826E
 #define GL_MAX_FRAGMENT_UNIFORM_COMPONENTS    0x8B49
 #define GL_MAX_VARYING_FLOATS                 0x8B4B
 #define GL_MIN_PROGRAM_TEXEL_OFFSET           0x8904
 #define GL_MAX_PROGRAM_TEXEL_OFFSET           0x8905
+#define GL_MIN_PROGRAM_TEXTURE_GATHER_OFFSET_ARB     0x8E5E
+#define GL_MAX_PROGRAM_TEXTURE_GATHER_OFFSET_ARB     0x8E5F
+#define GL_MAX_PROGRAM_TEXTURE_GATHER_COMPONENTS_ARB 0x8F9F
 #define GL_MAX_DRAW_BUFFERS                   0x8824
 #define GL_MAX_TEXTURE_COORDS                 0x8871
 #define GL_VERTEX_PROGRAM_POINT_SIZE          0x8642
@@ -1991,6 +2009,14 @@ void   glStencilMaskSeparate(GLenum face, GLuint mask);
 #define GL_PROXY_TEXTURE_2D_ARRAY               0x8C1Bu
 #define GL_TEXTURE_BINDING_1D_ARRAY             0x8C1Cu
 #define GL_TEXTURE_BINDING_2D_ARRAY             0x8C1Du
+// GL_ARB_texture_cube_map_array
+#define GL_TEXTURE_CUBE_MAP_ARRAY               0x9009u
+#define GL_TEXTURE_BINDING_CUBE_MAP_ARRAY       0x900Au
+#define GL_PROXY_TEXTURE_CUBE_MAP_ARRAY         0x900Bu
+#define GL_SAMPLER_CUBE_MAP_ARRAY               0x900Cu
+#define GL_SAMPLER_CUBE_MAP_ARRAY_SHADOW        0x900Du
+#define GL_INT_SAMPLER_CUBE_MAP_ARRAY           0x900Eu
+#define GL_UNSIGNED_INT_SAMPLER_CUBE_MAP_ARRAY  0x900Fu
 #define GL_MAX_ARRAY_TEXTURE_LAYERS             0x88FFu
 #define GL_TEXTURE_DEPTH                        0x8071u
 #define GL_TEXTURE_WRAP_R                       0x8072u

@@ -553,7 +553,8 @@ void Isel::tex(const S::Inst& x) {
     auto put = [&](Opnd v) { arg.push(v); };
     if (op == S::Op::kTg4) { // reference first for gather4_c, like sample_c
         sm.op = sh.shadow ? Sample::kGather4C : Sample::kGather4;
-        if (!sh.shadow) dw2 = sampler_header(0, 0, 0, m.imm[x.src[1].index * 4 + S::swz_comp(x.src[1].swizzle, 0)] & 3, 0);
+        const int8_t none[3] = {0, 0, 0}, *off = rect ? none : x.offset; // rectangles have it in their coordinates
+        if (!sh.shadow) dw2 = sampler_header(off[0], off[1], 0, m.imm[x.src[1].index * 4 + S::swz_comp(x.src[1].swizzle, 0)] & 3, 0);
         if (sh.shadow) put(ref);
         for (uint32_t c = 0; c < sh.coords; ++c) put(coord[c]);
     } else if (op == S::Op::kLodq) {

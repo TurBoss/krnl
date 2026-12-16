@@ -23,6 +23,8 @@ constexpr uint32_t kBltMocs = 1u << 1 << 21;
 constexpr uint32_t kBltDepth32 = 3u << 24, kRopColorCopy = 0xf0u << 16;
 constexpr uint32_t kRingBytes = 64 * 1024, kLrcPages = 4; // PPHWSP, 2 state pages (GEN8_LR_CONTEXT_OTHER_SIZE), WA BB
 
+constexpr uint32_t kMaxBlockPitch = 1u << 18; // of XY_BLOCK_COPY_BLT
+
 void wmb() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 
 Engine& bcs(Device& d) { return *d.bcs; }
@@ -106,6 +108,12 @@ bool rect_ok(const Device& d, uint32_t cpp, uint64_t off, uint32_t pitch, uint32
     return w && h && !(off & 63) && pitch && !(pitch & 3) && pitch < 0x10000 && (uint64_t{x} + w) * cpp <= pitch &&
            uint64_t{x} + w <= 0x7fff && uint64_t{y} + h <= 0x7fff &&
            in_pool(d, off + uint64_t{y} * pitch, uint64_t{h - 1} * pitch + uint64_t{x + w} * cpp);
+}
+
+// The same for 32-bit words of surfaces that only the block copy reaches
+bool wide_ok(const Device& d, uint64_t off, uint32_t pitch, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    return !(off & 63) && !(pitch & 3) && pitch <= kMaxBlockPitch && (uint64_t{x} + w) * 4 <= pitch && uint64_t{y} + h <= 0x7fff &&
+           in_pool(d, off + uint64_t{y} * pitch, uint64_t{h - 1} * pitch + (uint64_t{x} + w) * 4);
 }
 
 bool fill(Device& d, uint32_t cpp, uint64_t off, uint32_t pitch, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t c) {
@@ -200,9 +208,12 @@ bool read_rect_hook(FbDev* self, uint32_t vram_off, uint32_t level_off, uint32_t
                     uint32_t h, uint32_t* dst) {
     const uint32_t off = vram_off + level_off;
     Device& d = dev(self);
-    constexpr uint32_t kMinTexels = 64, kMaxSmallReads = 8;
+    constexpr uint32_t kMinTexels = 64, kMaxSmallReads = 8, kColumn = 8192;
     constexpr uint64_t kReadbackBytes = 1u << 20;
-    if (w > 0xffff || h > 0x7fff || !d.bcs->ok || !rect_ok(d, 4, off, pitch, x, y, w, h)) return false;
+    // Pitches from 64 KiB need the block copy, which takes positions within a column
+    const bool wide = pitch >= 0x10000 || uint64_t{x} + w > 0x7fff;
+    if (!d.bcs->ok || !w || !h || (wide ? !d.blt_tiled || !wide_ok(d, off, pitch, x, y, w, h) : !rect_ok(d, 4, off, pitch, x, y, w, h)))
+        return false;
     const bool small = uint64_t{w} * h < kMinTexels;
     Shadow* t = d.r3d ? tiled_newer(d, off, pitch, 4) : nullptr;
     // many small reads in a row are cheaper from the linear texels
@@ -215,21 +226,26 @@ bool read_rect_hook(FbDev* self, uint32_t vram_off, uint32_t level_off, uint32_t
         self->hw_read_rect = nullptr;
         return false;
     }
-    const uint32_t row = (w * 4 + 63) & ~63u, rows = static_cast<uint32_t>(m.size) / row;
-    for (uint32_t at = 0; at < h;) {
-        const uint32_t n = h - at < rows ? h - at : rows;
-        if (row >= 0x10000) return false;
-        if (t) {
-            if (!blt_copy(d, 4, {m.gtt, row}, 0, 0, {t->mem.gtt, t->pitch, true}, x, y + at, w, n)) return false;
-        } else {
-            if (!ring_begin(d, 10)) return false;
-            emit_invalidate(d);
-            emit_fast_copy(d, m.gtt, row, 0, 0, d.scanout.gtt + off, pitch, x, y + at, w, n);
-            if (!emit_fini(d)) return false;
+    for (uint32_t cx = 0, cw = 0; cx < w; cx += cw) {
+        cw = w - cx < kColumn ? w - cx : kColumn;
+        const uint32_t row = (cw * 4 + 63) & ~63u, rows = static_cast<uint32_t>(m.size) / row, sx = x + cx;
+        for (uint32_t at = 0, n = 0; at < h; at += n) {
+            n = h - at < rows ? h - at : rows;
+            if (t) {
+                if (!blt_copy(d, 4, {m.gtt, row}, 0, 0, {t->mem.gtt, t->pitch, true}, sx, y + at, cw, n)) return false;
+            } else if (wide) {
+                const uint64_t from = d.scanout.gtt + off + uint64_t{sx & ~15u} * 4; // bases are 64-byte aligned
+                if (!blt_copy(d, 4, {m.gtt, row}, 0, 0, {from, pitch}, sx & 15, y + at, cw, n)) return false;
+            } else {
+                if (!ring_begin(d, 10)) return false;
+                emit_invalidate(d);
+                emit_fast_copy(d, m.gtt, row, 0, 0, d.scanout.gtt + off, pitch, sx, y + at, cw, n);
+                if (!emit_fini(d)) return false;
+            }
+            if (!wait_idle(d)) return false;
+            for (uint32_t i = 0; i < n; ++i)
+                __builtin_memcpy(dst + size_t{at + i} * w + cx, m.cpu + size_t{i} * row, size_t{cw} * 4);
         }
-        if (!wait_idle(d)) return false;
-        for (uint32_t i = 0; i < n; ++i, dst += w) __builtin_memcpy(dst, m.cpu + size_t{i} * row, size_t{w} * 4);
-        at += n;
     }
     return true;
 }
@@ -336,8 +352,8 @@ bool tiled_test(Device& d, uint32_t cpp) {
 
 bool blt_copy(Device& d, uint32_t bytes, const BltSurf& dst, uint32_t dx, uint32_t dy, const BltSurf& src, uint32_t sx,
               uint32_t sy, uint32_t w, uint32_t h) {
-    constexpr uint32_t kMaxPitch = 1u << 18, kMaxPos = 0x7fff;
-    if (!w || !h || dst.pitch > kMaxPitch || src.pitch > kMaxPitch || (dst.addr | src.addr) & 63 || dx + w > kMaxPos ||
+    constexpr uint32_t kMaxPos = 0x7fff;
+    if (!w || !h || dst.pitch > kMaxBlockPitch || src.pitch > kMaxBlockPitch || (dst.addr | src.addr) & 63 || dx + w > kMaxPos ||
         sx + w > kMaxPos || dy + h > kMaxPos || sy + h > kMaxPos || !ring_begin(d, 12))
         return false;
     emit_invalidate(d);
