@@ -290,12 +290,11 @@ bool pitch_aligned(const Device& d, const P::Surface& s) { return !(s.pitch & 63
 uint64_t native_slice_va(const Device& d, const P::Surface& s);
 
 // Pitch targets of 4-byte formats may draw through the colour copies, which hold raw texels of 4 bytes (unaligned
-// pitches, depth). Other texel sizes draw into the pitch surface only (acquire). Native 3D slices are drawn in place
-// up to 8-byte texels: the ROP traps on 16-byte formats in the BLOCKLINEAR view (measured on G86; envytools
-// g80-surface: they need storage type 0x74 BLOCKLINEAR_128).
+// pitches, depth). Other texel sizes draw into the pitch surface only (acquire). Native 3D slices are drawn in place,
+// 16-byte ones through the BLOCKLINEAR_128 window (native_base).
 bool colour_ok(const Device& d, const P::Surface& s) {
     const uint32_t bytes = P::fmt_info(s.fmt).bytes;
-    if (!nv::g80::rt_fmt(s.fmt) || (!s.pitch && bytes > 8)) return no(d, "colour target format", ev(s.fmt));
+    if (!nv::g80::rt_fmt(s.fmt)) return no(d, "colour target format", ev(s.fmt));
     if (!s.pitch) return native_slice_va(d, s) || no(d, "colour target in a driver layout"); // native 3D slice
     if (bytes == 4) return pitch_surf_ok(d, s) || no(d, "colour target pitch");
     return (in_fb(d, s.mem.vram, s.mem.size) && s.width && s.height && s.width <= 8192 && s.height <= 8192 &&
@@ -330,7 +329,7 @@ uint64_t native_slice_va(const Device& d, const P::Surface& s) {
         return 0;
     const uint64_t off = native_offset(s.tex_width, s.tex_height, s.depth, bpp, s.level, s.layer);
     if (off + mip_level_bytes(s.tex_width, s.tex_height, bpp, s.level) > s.mem.size) return 0;
-    return kVmColorBase + d.scanout_vram + s.mem.vram + off;
+    return native_base(bpp) + d.scanout_vram + s.mem.vram + off;
 }
 
 bool zs_ok(const Device& d, const P::Surface& s) {
@@ -975,6 +974,7 @@ bool tex_entry(Device& d, uint32_t s, uint32_t u, const P::TexBinding& tb, uint3
         m.mem.vram = d.scanout_vram + t.mem.vram +
                      native_offset(t.width, t.height, t.depth, P::fmt_info(t.fmt).bytes, level, 0);
         m.w = mip(t.width, level), m.h = mip(t.height, level), m.d = tex_slices(t, level), m.levels = levels;
+        m.b128 = P::fmt_info(t.fmt).bytes == 16;
         make_tic_chain(d, t, m, w);
     } else if (levels) {
         const P::Texture& t = tb.tex;
@@ -1665,10 +1665,11 @@ bool pipe_blit(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::S
     if (!dr.w || !dr.h || !sr.w || !sr.h) return true;
     if (dr.w > kMaxDim || dr.h > kMaxDim) return no(d, "blit size");
     const uint32_t sb = P::fmt_info(src.fmt).bytes, db = P::fmt_info(dst.fmt).bytes;
-    // 16-byte texels copy as four 4-byte texels each (mip_chain); scaled or mirrored ones draw (blit_3d)
-    const uint32_t k = sb == 16 ? 4u : 1u;
+    // 16-byte texels copy between pitch surfaces as four 4-byte texels each (mip_chain), to or from the
+    // BLOCKLINEAR_128 window of a native 3D slice as RGBA32_FLOAT; scaled or mirrored ones draw (blit_3d)
+    const uint32_t k = sb == 16 && src.pitch && dst.pitch ? 4u : 1u;
     if (!blit_formats(dst.fmt, src.fmt, dfmt, sfmt) ||
-        (k > 1 && (dr.w != sr.w || dr.h != sr.h || mirror_x || mirror_y || dr.w * k > kMaxDim)))
+        (sb == 16 && (dr.w != sr.w || dr.h != sr.h || mirror_x || mirror_y || dr.w * k > kMaxDim)))
         return blit_3d(self, dst, dr, src, sr, filter, mirror_x, mirror_y);
     if (k > 1) dfmt = sfmt = kFmtBgra8;
     batch_flush(d);
@@ -1947,14 +1948,15 @@ bool pipe_tex_write(FbDev* self, const P::Texture& t, uint32_t level, uint32_t l
                     uint32_t w, uint32_t h, const void* data) {
     Device& d = dev(self);
     Accel& a = *d.accel;
-    // Wide texels as 4-byte texels of their bytes (mip_chain)
-    const uint32_t bpp = P::fmt_info(t.fmt).bytes, cb = bpp > 4 ? 4u : bpp, k = bpp / cb, fmt = raw_2d_fmt(cb);
+    // 8-byte texels as 4-byte texels of their bytes (mip_chain); 16-byte ones as RGBA32_FLOAT into the
+    // BLOCKLINEAR_128 window, which takes only 16-byte formats (envytools g80-surface)
+    const uint32_t bpp = P::fmt_info(t.fmt).bytes, cb = bpp > 4 && bpp < 16 ? 4u : bpp, k = bpp / cb, fmt = raw_2d_fmt(cb);
     if (!native_3d(t) || level >= t.levels || layer >= mip(t.depth, level) || !w || !h ||
         native_size(t) > t.mem.size || !in_fb(d, t.mem.vram, t.mem.size) || ((d.scanout_vram + t.mem.vram) & 0xff))
         return false;
     const uint32_t lw = mip(t.width, level), lh = mip(t.height, level);
     if (uint64_t{x} + w > lw || uint64_t{y} + h > lh) return false;
-    const Surf2d dst{kVmColorBase + d.scanout_vram + t.mem.vram + native_offset(t.width, t.height, t.depth, bpp, level, layer),
+    const Surf2d dst{native_base(bpp) + d.scanout_vram + t.mem.vram + native_offset(t.width, t.height, t.depth, bpp, level, layer),
                      0, lw * k, lh, true, fmt};
     const uint32_t row = w * bpp, pitch = (row + 63) & ~63u;
     const auto* src = static_cast<const uint8_t*>(data);

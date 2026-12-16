@@ -50,11 +50,13 @@ inline constexpr uint32_t kHandleNotify = 0xbeef0301; // NV_DMA_IN_MEMORY over t
 
 // Further channel VM views of all VRAM with block-linear storage types (g80_vm.xml), not bank swizzled so they
 // share VRAM with pitch data (nouveau nv50_mem_new type 1): Z24_S8_MS1 and Z32_MS1 (Mesa
-// nv50_mt_choose_storage_type 0x40 for Z32_FLOAT) for zeta, BLOCKLINEAR for colour.
+// nv50_mt_choose_storage_type 0x40 for Z32_FLOAT) for zeta, BLOCKLINEAR for colour, BLOCKLINEAR_128 for the
+// 16-byte texels of native 3D textures (Mesa: 0x74 for 128-bit formats; the ROP traps on them in BLOCKLINEAR).
 inline constexpr uint64_t kVmZetaBase = 0x2000000000ull, kVmZ32Base = 0x2800000000ull, kVmColorBase = 0x3000000000ull;
+inline constexpr uint64_t kVmColor128Base = 0x3400000000ull;
 // Channel VM window of system memory pages (snooped), 4 KiB pages
 inline constexpr uint64_t kVmSysBase = 0x3800000000ull;
-inline constexpr uint32_t kKindZ24S8 = 0x20, kKindZ32 = 0x40, kKindBlockLinear = 0x70;
+inline constexpr uint32_t kKindZ24S8 = 0x20, kKindZ32 = 0x40, kKindBlockLinear = 0x70, kKindBlockLinear128 = 0x74;
 
 // NV50 PFIFO engine ids for RAMHT contexts (nv04_fifo_runl_ctor): DMA objects 0, PGRAPH 1.
 inline constexpr uint32_t kEngnDma = 0, kEngnGr = 1;

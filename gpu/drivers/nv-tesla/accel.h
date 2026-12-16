@@ -141,6 +141,7 @@ struct TexMip {
     uint64_t layer_stride = 0;
     bool zeta = false;    // depth format: written and sampled through the zeta-kind window
     uint32_t blk = 1;     // texels per block side: 4 for BC formats, whose rows are rows of blocks of bpp bytes
+    bool b128 = false;    // 16-byte texels of a native 3D texture: the BLOCKLINEAR_128 window
     Mem mem;
     uint32_t last_use = 0;
     bool valid = false;
@@ -321,7 +322,9 @@ inline uint32_t raw_2d_fmt(uint32_t bpp) {
 }
 TexMip* mip_chain(Device& d, const uint64_t* lvl, uint32_t levels, uint32_t w, uint32_t h, uint32_t depth, uint32_t bpp,
                   uint64_t span, bool zeta = false, uint32_t layers = 1, uint32_t blk = 1);
-inline uint64_t tex_mip_va(const TexMip& m) { return (m.zeta ? kVmZetaBase : kVmColorBase) + m.mem.vram; }
+inline uint64_t tex_mip_va(const TexMip& m) { return (m.zeta ? kVmZetaBase : m.b128 ? kVmColor128Base : kVmColorBase) + m.mem.vram; }
+// Block-linear window of native 3D textures (pipe_tex_size) with texels of bpp bytes
+inline uint64_t native_base(uint32_t bpp) { return bpp == 16 ? kVmColor128Base : kVmColorBase; }
 
 // pipe.cc
 bool pipe_init(Device& d);
