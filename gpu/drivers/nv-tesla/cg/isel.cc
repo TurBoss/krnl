@@ -689,7 +689,7 @@ bool Isel::prepass() {
         if (in.op == Op::kKill) p_.kills = true;
         if (op_info(in.op).cls == OpClass::kTex) {
             const TexInfo t = tex_info(in.target);
-            if (is_ms(in.target)) return fail("multisampled textures are not implemented");
+            if (is_ms(in.target) && in.op != Op::kTxf && in.op != Op::kTxs) return fail("multisampled texture lookup other than TXF / TXS");
             if (hw_unit(in.unit) >= 16) return fail("sampler unit >= 16 (TIC / TSC binding limit)");
             if (in.target == TexTarget::kCubeArray || in.target == TexTarget::kShadowCubeArray) return fail("cube map arrays need texprep (GT215+), not on G80");
             if (in.op == Op::kTxf && t.cube) return fail("texel fetch from cube maps is not supported on G80");
@@ -699,6 +699,7 @@ bool Isel::prepass() {
             if (!fp_ && in.op == Op::kTxd && t.nc + t.array + t.shadow + 1 > 4)
                 return fail("vertex stage gradient lookup needs more than 4 arguments (shadow 2D array)");
             p_.tex_mask |= 1u << hw_unit(in.unit);
+            if (is_ms(in.target)) p_.ms_units |= 1u << hw_unit(in.unit), p_.cbuf_mask |= 1;
         }
     }
 
@@ -1336,13 +1337,33 @@ void Isel::tex(const Inst& in) {
         return i;
     };
 
+    // Multisampled units: the shape words of the unit in c[0] (g80_cg.h)
+    auto ms_word = [&](uint32_t k) { return reg(cbv(0, 0x20 + 16u * unit + 4 * k), false); };
+    auto shift_reg = [&](const Val& a, const Val& n, bool right) {
+        const Val ra = reg(a, false), d = vr(vnew());
+        emit(shift(0, rf(ra), 0, right, false), d, ra, n);
+        return d;
+    };
+
     if (in.op == Op::kTxs) {
         Val lod = src(in, 0, 0);
         lod.neg = lod.abs = false;
         const uint8_t n = popcount4(mask);
         const uint32_t tv = tuple(&lod, 1, n);
         texinst(g80::tex(0, kTexSize, unit, 1, mask, false), tv);
-        finish([&](uint8_t k) { return vr(tv, k); }, mask);
+        if (!is_ms(in.target)) {
+            finish([&](uint8_t k) { return vr(tv, k); }, mask);
+            return;
+        }
+        // the TIC holds the sample image: width >> sx, height >> sy (Mesa NV50LoweringPreSSA::handleTXQ)
+        Val r[4];
+        for (uint8_t c = 0, k = 0; c < 4; ++c) {
+            if (!(mask >> c & 1)) continue;
+            r[k] = vr(tv, k);
+            if (c < 2) r[k] = shift_reg(r[k], ms_word(c), true);
+            ++k;
+        }
+        finish([&](uint8_t k) { return r[k]; }, mask);
         return;
     }
 
@@ -1357,8 +1378,26 @@ void Isel::tex(const Inst& in) {
         Val a[5];
         unsigned n = 0;
         for (uint8_t k = 0; k < t.nc; ++k) a[n] = crd[k], a[n].neg = a[n].abs = false, ++n;
+        if (is_ms(in.target)) {
+            // sample s of texel (x, y) is texel ((x << sx) + dx, (y << sy) + dy) with Mesa nv50's sample table
+            // (nv50_tex.c msaa_sample_xy_offsets): dx = (s & 1 | (s >> 1) & 2) & ((1 << sx) - 1),
+            // dy = (s >> 1) & ((1 << sy) - 1); the lod is 0
+            Val sm = src(in, 1, 0);
+            sm.neg = sm.abs = false;
+            const Val s = reg(sm, false), s1 = vr(vnew()), lo = vr(vnew()), hi = vr(vnew()), dxr = vr(vnew());
+            const uint32_t dx = vnew(), dy = vnew(), x = vnew(), y = vnew();
+            emit(shift_imm(0, rf(s), 1, true, false), s1, s);
+            op_logic(lo.v, kAnd, s, imm(1));
+            op_logic(hi.v, kAnd, s1, imm(2));
+            op_logic(dxr.v, kOr, lo, hi);
+            op_logic(dx, kAnd, dxr, ms_word(2));
+            op_logic(dy, kAnd, s1, ms_word(3));
+            op_iadd(x, shift_reg(a[0], ms_word(0), false), vr(dx), false);
+            op_iadd(y, shift_reg(a[1], ms_word(1), false), vr(dy), false);
+            a[0] = vr(x), a[1] = vr(y);
+        }
         if (t.array) a[n] = layer, a[n].neg = a[n].abs = false, ++n;
-        a[n] = src(in, 1, 0), a[n].neg = a[n].abs = false, ++n;
+        a[n] = is_ms(in.target) ? kZ : src(in, 1, 0), a[n].neg = a[n].abs = false, ++n;
         const uint32_t tv = tuple(a, n, nres);
         texinst(g80::tex(0, kTexFetch, unit, n, hwmask, false), tv);
         finish([&](uint8_t k) { return vr(tv, k); }, hwmask);

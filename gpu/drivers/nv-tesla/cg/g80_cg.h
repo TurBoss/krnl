@@ -18,6 +18,8 @@ namespace fb::nvt {
 //      0x00 vec4 (rt_width, rt_height, 1 / rt_width, 1 / rt_height)
 //      0x10 vec4 (fragcoord_y_scale, fragcoord_y_offset, pointcoord_t_scale, pointcoord_t_offset)
 //    FP kFragCoord.y and kPointCoord.y (t) are transformed with these.
+//      0x20 + 16 * u, for each unit u in ms_units: (sx, sy, (1 << sx) - 1, (1 << sy) - 1) of its multisampled
+//    texture, whose samples form an image of (w << sx) x (h << sy) texels (TIC TWO_D_NO_MIPMAP / TWO_D_ARRAY).
 //  - IR sampler unit u uses TIC and TSC unit unit_map[u] (u without a map) of the stage (BIND_TIC / BIND_TSC), < 16.
 //  - VP inputs: attribute location L (Sem::kGeneric) with components m enables VP_ATTR_EN[L / 8] nibble
 //    (L % 8) = m; the enabled components of all locations are numbered consecutively in location order.
@@ -60,6 +62,7 @@ struct G80Program {
     uint32_t local_bytes = 0;  // temp arrays + spills per thread, 16 byte aligned
     uint32_t cbuf_mask = 0;    // program c[] slots read (bit 0 = driver c[0])
     uint32_t tex_mask = 0;     // TIC / TSC units used
+    uint32_t ms_units = 0;     // units fetched by sample (k2DMS / k2DMSArray): their shape words in c[0]
     uint32_t insns = 0, spills = 0;
     // VP
     uint32_t attr_en[2] = {};  // VP_ATTR_EN(0..1)
