@@ -200,6 +200,56 @@ int run(char* const argv[]) {
     return waitpid(pid, &st, 0) == pid ? st : -1;
 }
 
+// The other program: its argument i is a letter of i % 50 copies, the last has spaces and the one before nothing.
+constexpr int kArgs = 300;
+
+size_t argument(int i, char* out) {
+    if (i == kArgs - 1) return strlen(strcpy(out, " two  words "));
+    const size_t n = i == kArgs - 2 ? 0 : static_cast<size_t>(i % 50);
+    memset(out, 'a' + i % 26, n);
+    out[n] = '\0';
+    return n;
+}
+
+int long_arguments(int argc, char** argv) {
+    char want[64];
+    for (int i = 2; i < argc; ++i) {
+        (void)argument(i, want);
+        if (strcmp(argv[i], want) != 0) return 1;
+    }
+    const char *env = getenv("LONG"), *last = getenv("LAST");
+    return argc != kArgs ? 2 : !env || strlen(env) != 2000 ? 3 : !last || strcmp(last, "1") != 0 ? 4 : getenv("PATH") ? 5 : 0;
+}
+
+void arguments() {
+    static char text[kArgs][64], env[2006] = "LONG=";
+    static char* argv[kArgs + 1];
+    for (int i = 2; i < kArgs; ++i) (void)argument(i, text[i]), argv[i] = text[i];
+    argv[0] = strcpy(text[0], "filetest"), argv[1] = strcpy(text[1], "--arguments");
+    memset(env + 5, 'e', 2000);
+    char* const envp[] = {env, const_cast<char*>("LAST=1"), nullptr};
+    const pid_t pid = fork();
+    if (pid == 0) {
+        execve(kProgram, argv, envp);
+        _exit(100);
+    }
+    int st = -1;
+    check(pid > 0 && waitpid(pid, &st, 0) == pid && st == 0, "arguments of the other program", st);
+
+    constexpr size_t kTooLong = 16u << 20;
+    auto* big = static_cast<char*>(malloc(kTooLong + 1));
+    if (!big) return check(false, "memory for an argument", 0);
+    memset(big, 'x', kTooLong);
+    big[kTooLong] = '\0';
+    char* const huge[] = {argv[0], big, nullptr};
+    check(fails(execve(kProgram, huge, nullptr), E2BIG), "too long an argument", errno);
+    check(fails(execve(kProgram, huge, envp), E2BIG) && getenv("LAST") == nullptr && getenv("FILETEST") != nullptr, "environment after a failed exec", errno);
+    check(fails(execve("/boot/none", argv, envp), ENOENT), "exec of no file", errno);
+    check(mkdir("/fs/filetest.dir", 0755) == 0 && fails(execve("/fs/filetest.dir", argv, envp), EACCES), "exec of a directory", errno);
+    rmdir("/fs/filetest.dir");
+    free(big);
+}
+
 void close_on_exec() {
     enum { kPlain, kMarked, kOpened, kCopy, kCopy2, kCopy3, kLow, kCleared, kSocket, kBound, kUdp, kPipe, kPipeOut, kTerminal, kCount };
     int fd[kCount];
@@ -274,9 +324,10 @@ void close_on_exec() {
 
 } // namespace
 
-// filetest [files] [pipes]; with --after-exec and --wait it is the program that the test executes
+// filetest [files] [pipes]; with --after-exec, --arguments and --wait it is the program that the test executes
 extern "C" int main(int argc, char** argv) {
     if (argc > 1 && strcmp(argv[1], "--after-exec") == 0) return after_exec(argc, argv);
+    if (argc > 1 && strcmp(argv[1], "--arguments") == 0) return long_arguments(argc, argv);
     if (argc > 1 && strcmp(argv[1], "--wait") == 0) return getchar() == EOF && feof(stdin) ? 0 : 1;
     struct rlimit rl = {};
     getrlimit(RLIMIT_NOFILE, &rl);
@@ -291,6 +342,7 @@ extern "C" int main(int argc, char** argv) {
     if (access("/ext2/tmp", F_OK) == 0) exclusive("/ext2/tmp");
     short_write();
     close_on_exec();
+    arguments();
     unlink(kFile);
     printf("[filetest] files=%d pipes=%d limit=%lu failed=%d\n", nf, np, static_cast<unsigned long>(rl.rlim_cur), g_bad);
     return g_bad ? 1 : 0;

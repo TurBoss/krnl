@@ -487,6 +487,30 @@ char* read_proc_all(const char* path, size_t* out_len) {
     return buf;
 }
 
+// The strings of a list with nothing at its end one after another, each followed by end; malloc'd
+char* joined(char* const list[], char end, size_t* len) {
+    *len = 0;
+    for (size_t i = 0; list && list[i]; ++i) *len += strlen(list[i]) + 1u;
+    auto* text = static_cast<char*>(malloc(*len + 1u));
+    size_t at = 0;
+    for (size_t i = 0; text && list && list[i]; ++i) {
+        const size_t n = strlen(list[i]);
+        memcpy(text + at, list[i], n);
+        text[at + n] = end;
+        at += n + 1u;
+    }
+    return text;
+}
+
+int32_t set_env(const char* text, size_t len) {
+    const int32_t fd = usr::p9_open(libc_ring(), "/proc/env", abi::kOpenWrite | abi::kOpenCloseOnExec);
+    if (fd < 0) return fd;
+    const int32_t r = usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd),
+                                                                reinterpret_cast<uintptr_t>(text), static_cast<uint32_t>(len), 0, 2));
+    (void)sys_close(fd);
+    return r;
+}
+
 } // namespace
 
 namespace krnl_libc {
@@ -965,68 +989,38 @@ char* getcwd(char* buf, size_t size) {
 }
 
 int execve(const char* path, char* const argv[], char* const envp[]) {
-    if (!path || path[0] == '\0') return -1;
     struct stat st{};
-    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 52 ||
-        static_cast<uint64_t>(st.st_size) > 0xFFFFF000ULL) {
-        return -1;
-    }
+    if (!path || path[0] == '\0') { errno = ENOENT; return -1; }
+    if (stat(path, &st) != 0) return -1;
+    if (!S_ISREG(st.st_mode)) { errno = EACCES; return -1; }
+    if (st.st_size < 52 || static_cast<uint64_t>(st.st_size) > 0xFFFFF000ULL) { errno = ENOEXEC; return -1; }
     const size_t total = static_cast<size_t>(st.st_size);
-    uint8_t* elf = static_cast<uint8_t*>(malloc(total));
-    if (!elf) return -1;
+    size_t args_len = 0, env_len = 0, old_len = 0;
+    char* args = joined(argv, '\0', &args_len);
+    char* env = joined(envp, ' ', &env_len);
+    char* old_env = envp ? read_proc_all("/proc/env", &old_len) : nullptr;
+    auto* elf = static_cast<uint8_t*>(malloc(total));
     const int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        free(elf);
-        return -1;
+    int32_t r = abi::kErrNoMem;
+    if (args && env && elf && (old_env || !envp)) r = fd < 0 ? abi::kErrNoEnt : abi::kErrOk;
+    for (size_t at = 0; r == abi::kErrOk && at < total;) {
+        const ssize_t n = read_at(fd, elf + at, total - at, static_cast<uint32_t>(at));
+        if (n <= 0) r = abi::kErrIo;
+        else at += static_cast<size_t>(n);
     }
-    size_t rtot = 0;
-    while (rtot < total) {
-        const ssize_t n = read_at(fd, elf + rtot, total - rtot, static_cast<uint32_t>(rtot));
-        if (n <= 0) break;
-        rtot += static_cast<size_t>(n);
-    }
-    close(fd);
-    if (rtot != total) {
-        free(elf);
-        return -1;
-    }
-    if (envp != nullptr) {
-        char ebuf[256]{};
-        size_t ep = 0;
-        for (size_t i = 0; envp[i] != nullptr; ++i) {
-            if (ep > 0 && ep + 1 < sizeof(ebuf)) ebuf[ep++] = ' ';
-            const size_t l = strlen(envp[i]);
-            for (size_t j = 0; j < l && ep + 1 < sizeof(ebuf); ++j) ebuf[ep++] = envp[i][j];
+    if (fd >= 0) close(fd);
+    if (r == abi::kErrOk) {
+        if (envp) r = set_env(env, env_len);
+        if (r >= 0) {
+            abi::Sqe sq = usr::make_sqe(abi::OpCode::kExec, 0, reinterpret_cast<uintptr_t>(elf), static_cast<uint32_t>(total),
+                                        abi::kSpawnElfBuf | (args_len ? abi::kSpawnArgv : 0u), 2);
+            if (args_len) sq.aux[0] = reinterpret_cast<uintptr_t>(args), sq.aux[1] = args_len;
+            r = usr::ring_call(libc_ring(), sq);
         }
-        ebuf[ep] = '\0';
-        const int efd = open("/proc/env", O_WRONLY | O_CLOEXEC);
-        if (efd >= 0) {
-            write(efd, ebuf, ep);
-            close(efd);
-        }
+        if (envp) (void)set_env(old_env, old_len);
     }
-    char abuf[128]{};
-    size_t ap = 0;
-    if (argv != nullptr) {
-        for (size_t i = 0; argv[i] != nullptr; ++i) {
-            if (ap > 0 && ap + 1 < sizeof(abuf)) abuf[ap++] = ' ';
-            const size_t l = strlen(argv[i]);
-            for (size_t j = 0; j < l && ap + 1 < sizeof(abuf); ++j) abuf[ap++] = argv[i][j];
-        }
-    }
-    abuf[ap] = '\0';
-
-    abi::Sqe sq = usr::make_sqe(abi::OpCode::kExec, 0,
-                                reinterpret_cast<uintptr_t>(elf),
-                                static_cast<uint32_t>(rtot),
-                                abi::kSpawnElfBuf, 2);
-    if (ap > 0) {
-        sq.aux[0] = reinterpret_cast<uintptr_t>(abuf);
-        sq.aux[1] = static_cast<uint64_t>(ap);
-    }
-    usr::ring_call(libc_ring(), sq);
-    free(elf);
-    return -1;
+    free(elf), free(old_env), free(env), free(args);
+    return static_cast<int>(io_result(r < 0 ? r : static_cast<int32_t>(abi::kErrInval)));
 }
 
 int execv(const char* path, char* const argv[]) {
@@ -1473,16 +1467,10 @@ int setenv(const char* name, const char* value, int /*overwrite*/) {
     memcpy(next + pos, value, vlen);
     pos += vlen;
     next[pos] = '\0';
-    const int wfd = open("/proc/env", O_WRONLY);
-    if (wfd < 0) {
-        free(next);
-        return -1;
-    }
-    const ssize_t wr = write(wfd, next, pos);
-    close(wfd);
+    const int32_t r = set_env(next, pos);
     free(next);
     g_env_cached = false;
-    return (wr >= 0) ? 0 : -1;
+    return r >= 0 ? 0 : static_cast<int>(io_result(r));
 }
 
 void flockfile(FILE* f) {
