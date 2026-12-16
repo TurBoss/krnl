@@ -110,7 +110,10 @@ uint32_t g_cur_row = 0;
 bool     g_cur_drawn_on = false;
 uint32_t g_cur_drawn_col = 0;
 uint32_t g_cur_drawn_row = 0;
-uint32_t g_cur_blink_ticks = 0;
+constexpr uint64_t kBlinkTicks = 50; // 500 ms
+constexpr uint32_t kBlinks = 20;     // then the cursor stays on until the next output
+uint64_t g_cur_blink_at = 0;         // next change in ticks, 0 = not set yet
+uint32_t g_cur_blinks = 0;
 
 uint8_t rgb_to_idx(uint32_t rgb, bool is_fg) {
     if (is_fg && rgb == kDefaultFg) return 8u;
@@ -498,7 +501,8 @@ void term_write(abi::IoRing& ring, int32_t cfd, int32_t /*dfd*/, uint32_t shm_id
     g_cur_row = ts.cy / g_font_h;
     if (g_cur_enabled) {
         g_cur_visible = true;
-        g_cur_blink_ticks = 0;
+        g_cur_blink_at = 0;
+        g_cur_blinks = 0;
     }
     term_flush(ring, shm_id, shm_buf);
 }
@@ -743,6 +747,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             krd.aux[0] = static_cast<uint32_t>(shm_id);
             int32_t kn = abi::kErrAgain;
             while (kn == abi::kErrAgain) kn = usr::ring_call(ring, krd);
+            if (kn < 0) close_fd(ring, kfd), kfd = -1; // the server ended, its successor is opened
             if (kn > 0) {
                 const size_t n = static_cast<size_t>(kn) / sizeof(abi::InputEvent);
                 const auto* evs = reinterpret_cast<const abi::InputEvent*>(shm_buf);
@@ -828,6 +833,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             mrd.aux[0] = static_cast<uint32_t>(shm_id);
             int32_t mn = abi::kErrAgain;
             while (mn == abi::kErrAgain) mn = usr::ring_call(ring, mrd);
+            if (mn < 0) close_fd(ring, mfd), mfd = -1;
             const auto* evs = reinterpret_cast<const abi::InputEvent*>(shm_buf);
             if (mn > 0 && evs[0].type != 0) {
                 auto drm_rect = [&](uint32_t rx, uint32_t ry, uint32_t rw, uint32_t rh, uint32_t rgb) {
@@ -993,6 +999,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         for (;;) {}
     }
 
+    const int32_t ticks_fd = usr::p9_open(ring, "/dev/ticks", abi::kOpenRead);
+    int32_t sh_status = -1;
+    if (sh_pid > 0) {
+        char path[32];
+        size_t n = usr::append_str(path, 0, "/proc/");
+        n = usr::append_uint(path, n, static_cast<uint32_t>(sh_pid));
+        path[usr::append_str(path, n, "/status")] = '\0';
+        sh_status = usr::p9_open(ring, path, abi::kOpenRead);
+    }
     while (running) {
         poll_input_once();
         if (sh_pid > 0) {
@@ -1002,18 +1017,23 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 break;
             }
         }
-        if (g_cur_enabled) {
-            if (++g_cur_blink_ticks >= 33u) { // ~500 ms blink toggle (15 ms sleep per tick)
-                g_cur_blink_ticks = 0;
-                g_cur_visible = !g_cur_visible;
+        uint32_t wait_ms = kfd < 0 || mfd < 0 ? 500 : 0; // 0 = until something happens
+        if (g_cur_enabled && g_cur_blinks < kBlinks) {
+            uint64_t now = 0;
+            (void)usr::p9_read(ring, ticks_fd, &now, sizeof(now));
+            if (!g_cur_blink_at) g_cur_blink_at = now + kBlinkTicks;
+            if (now >= g_cur_blink_at) {
+                g_cur_blink_at = now + kBlinkTicks;
+                g_cur_visible = ++g_cur_blinks % 2u == 0;
                 term_flush(ring, static_cast<uint32_t>(shm_id), shm_buf);
             }
+            wait_ms = static_cast<uint32_t>(g_cur_blink_at - now) * 10u;
         }
-        int32_t sr = abi::kErrAgain;
-        while (sr == abi::kErrAgain) {
-            sr = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 15, 23));
-        }
+        abi::PollFd fds[] = {{kfd, abi::kPollIn, 0}, {mfd, abi::kPollIn, 0}, {pty_m, abi::kPollIn, 0}, {sh_status, 0, 0}};
+        (void)usr::poll_wait(ring, fds, sizeof(fds) / sizeof(fds[0]), wait_ms);
     }
+    close_fd(ring, ticks_fd);
+    close_fd(ring, sh_status);
     close_fd(ring, pty_s);
     close_fd(ring, pty_m);
     close_fd(ring, pty_ctl);
