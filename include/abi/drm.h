@@ -487,8 +487,11 @@ struct PipeCaps {
     // through constant buffers (gpu::shader::kMaxStorageBufferBytes)
     uint32_t max_gfx_storage_bufs;
     uint32_t max_storage_range; // bytes of one storage buffer binding in every stage; 0 = kMaxStorageBufferBytes
+    // texture units per stage including those only fetched or size-queried (storage image reads, texel buffers,
+    // input attachments); max_fs_units of them can sample, 0 = max_fs_units
+    uint32_t max_tex_bindings;
 };
-static_assert(sizeof(PipeCaps) == 232);
+static_assert(sizeof(PipeCaps) == 236);
 
 // Pixel and vertex formats of the programmable pipeline (memory order as named, little-endian words).
 enum class PipeFmt : uint32_t {
