@@ -179,9 +179,19 @@ What differs from Gen7.5:
 - Compute shaders run in software because nobody wrote that part, not because the hardware cannot. The PRM documents
   threads through the media pipeline, 16 barriers and atomics on buffers with the old value returned. There is no shared
   local memory, no typed image access, no write below 32 bits and no `GPGPU_WALKER`. Mesa has compute from Gfx7 on.
-  Measured with a probe on the MacBook Air, one `MEDIA_OBJECT` a thread and one workgroup at a time:
+  Measured with a probe on the MacBook Air, one `MEDIA_OBJECT` a thread:
   - All 13 atomic operations from 480 lanes on one dword: old values and result are those of one order of the operations.
-  - Barriers of 8, 48 and 60 threads, eight in a row: no thread went on early. Without them 375 of 384 checks were early.
+  - Barriers of 8 and 48 threads, eight in a row: no thread went on early. Without them 375 of 384 checks were early.
+  - Workgroups side by side, at most 48 threads: 2 of 24, 3 of 16, 6 of 8, 12 of 4 and 16 of 3, their threads started in
+    turns or one group after the other. Each of the 16 barriers and 16 interface descriptors works, also in pairs that differ.
+  - The next workgroup may use a barrier again after `MEDIA_STATE_FLUSH` has waited for all threads to be free: 150 groups of
+    8 on 6 barriers, 40 groups of 48 on one. `n0` was 0 at every start and after every barrier.
+  - Shared memory in a buffer, a part for each barrier id: writes, an atomic counter and reads of all other threads' values
+    between barriers, up to 200 groups of 8 in 6 parts and 40 groups of 48 in one. No value was wrong.
+  - Between the draws of a 3D program, 120 times: its picture stayed the same to the pixel.
+  - A workgroup of 60 threads, all the hardware has, did not end twice, each time the first such group after a load of the
+    driver. After the engine reset 11 of 11 ended, and in an earlier probe all did. The cause is not known. It would fit a
+    thread slot that stays taken until a reset: groups of 48 do not notice it, and the driver did not reset at its start then.
   - 3D to media and back takes 1.9 µs, 2.3 µs with a thread, the same flushes alone 1.2 µs, without setting 3D state again.
   - Data port messages have to have a header, as the PRM says: without it writes are lost and replies never come. It is
     `g0` with dword 2 cleared. A media thread has its barrier id (bits 27:24) and interface descriptor (8:4) there, the
@@ -189,7 +199,7 @@ What differs from Gen7.5:
     such writes are dropped, with absolute addresses they hit other memory; the machine stopped in a run that did that.
   - An engine reset ends a thread that never ends, and the test suites pass after it.
 
-  Open: several workgroups at the same time, using a barrier again for the next group, shared memory, indirect dispatch.
+  Open: indirect dispatch, the group of 60 after a reset at the start, push constants by `MEDIA_CURBE_LOAD`.
 - `:uv` immediates do not work, although Mesa lists them for Gfx6: lanes 4 to 7 numbered with one shared the scratch memory
   of lanes 0 to 3. `:v` does, and the encoder refuses `:uv`. Scattered dword messages work for scratch memory, where Mesa
   uses them from Gfx7 on only.
@@ -218,5 +228,5 @@ array variants need more memory than the pool has, and so does `--fp16`: the tes
 
 Stop all drawing before. After a kill the engines go on and write into memory that has other owners by then. Measured with
 bus mastering still on: 0xffff80ff, the colour of a long draw, was in pages handed out after the kill, and a page table entry had
-reserved bits set. The kernel now clears the bus master bit when a loaded driver ends. Whether that stops the engines on
-Haswell is not tested. The Ivy Bridge PRM (vol. 1 part 6, 1.1.18) says that the bit only enables the interrupt messages there.
+reserved bits set. The kernel clears the bus master bit when a loaded driver ends. That does not stop the engines of
+Sandy Bridge, see the measurement above. On Haswell it is not tested.
