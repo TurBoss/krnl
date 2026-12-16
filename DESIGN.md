@@ -988,7 +988,9 @@ on the session, `Ctrl-C`, and several sessions at once. Setup on real hardware: 
   (`aux[1]` ms). cons-srv waits on its UART IRQ, sets the 16550 FIFO trigger to 8 bytes and moves
   bytes received while it transmits to a staging queue, so input at full baud is not overrun.
   Interactive reads (`file_offset` 1) are parked until a line (cooked) or any byte (raw) arrives;
-  Ctrl-C answers them empty. Where the IRQ is missing, parked reads poll every 10 ms (100 ms with it).
+  Ctrl-C answers them empty. Where the IRQ is missing, parked reads poll every 10 ms; until the first IRQ
+  arrived the UART is checked once a second, and not at all without a UART. Reads of a PTY slave are parked
+  the same way. Before it writes a late answer the server asks with `kReplyQuery` whether the reader still waits.
 - **Shell**: input read past a newline is kept for the next line; `sh_print` waits for each write's
   reply, since 16 queued writes plus the one being transmitted would reuse an output chunk.
 - **Read offsets**: every text file honours the read's `file_offset`, so readers loop to EOF.

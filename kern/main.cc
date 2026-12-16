@@ -2130,6 +2130,21 @@ bool finish_request(size_t i, uint32_t req_id, int32_t reply_status, uint32_t ca
     return true;
 }
 
+// Whether a client still waits for the answer of server `owner` to this request.
+bool request_waits(uint32_t req_id, uint32_t owner) {
+    const auto waits = [&](const Task& t) {
+        if (t.state != TaskState::kBlocked || t.blocked_req_owner != owner) return false;
+        for (uint8_t k = 0; k < t.batch_count; ++k) if (t.batch_req_ids[k] == req_id) return true;
+        return t.blocked_req_id == req_id;
+    };
+    const ReqSender& sender = g_req_senders[req_id & g_req_sender_mask];
+    if (sender.req_id == req_id) return sender.slot < g_task_count && waits(g_tasks[sender.slot]);
+    for (uint32_t i : tasks_in(TaskState::kBlocked)) {
+        if (waits(g_tasks[i])) return true;
+    }
+    return false;
+}
+
 void wake_req_waiters(uint32_t req_id, int32_t reply_status, uint32_t caller_owner) {
     if (req_id == 0) return;
     const ReqSender& sender = g_req_senders[req_id & g_req_sender_mask];
@@ -5361,6 +5376,7 @@ int32_t handle_ipc_reply(Task* t, const abi::Sqe& sqe) {
     if (sqe.handle == 0) {
         return abi::kErrInval;
     }
+    if (sqe.aux[0] == abi::kReplyQuery) return request_waits(sqe.handle, static_cast<uint32_t>(process_idx())) ? 1 : 0;
     ++g_ipc_replies;
     wake_req_waiters(sqe.handle, static_cast<int32_t>(sqe.op_flags), static_cast<uint32_t>(process_idx()));
     return abi::kErrOk;
