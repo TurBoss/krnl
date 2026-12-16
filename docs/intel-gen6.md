@@ -68,8 +68,9 @@ Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt
 - Up to Gen7 the ring to the cache and the memory runs at the clock of the CPUs, which is low while they wait for the GT.
   `clock_floor` tells the power controller the lowest CPU clock for each GT clock. A 1024x768 clear on the MacBook Air
   went from 1.40 to 1.29 ms on the GPU. `set clock_floor 0` turns it off; it starts off on Haswell, too.
-- `set watermarks 1` lets the memory refresh itself while the display reads from its FIFO (`watermark.cc`, Sandy Bridge with
-  one pipe and no scaling). It is off by default. `underrun=1` in the status line: the FIFO ran empty since then.
+- `set watermarks 1` lets the memory refresh itself while the display reads from its FIFO (`watermark.cc`, with
+  one pipe and no scaling). It is off by default. `underrun=1` in the status line: the FIFO ran empty since then. The firmware
+  of the Surface Pro 3 leaves these levels off; on Haswell the code has run only against registers in memory so far.
 - Writes to GT registers (below `0x40000`) pass a queue that drops them when it is full. `Device::wr` waits for room.
 
 ## Blitter (`blt.cc`)
