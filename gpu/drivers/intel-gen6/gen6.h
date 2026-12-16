@@ -22,7 +22,7 @@ struct Chip {
 
 enum class Cache : uint8_t { kNone, kLlc };
 
-// Driver memory: CPU-cached system pages, coherent with the engines through the last level cache
+// Driver memory: CPU-cached pages, normally coherent through the last level cache. The SNB ring needs explicit flushes.
 struct SysMem {
     uint8_t* cpu = nullptr;
     uint32_t gtt = 0, size = 0;
@@ -37,8 +37,8 @@ struct Engine {
     Device*  d = nullptr;
     uint32_t base = 0, hws_pga = 0, reset = 0; // reset: its bit in GDRST
     bool     render = false;
-    SysMem   ring, hws;
-    uint32_t tail = 0, space = 0; // bytes
+    SysMem   ring, hws, empty_batch;
+    uint32_t tail = 0, submitted = 0, space = 0; // bytes
     uint32_t seqno = 0;           // last fence
     bool     dirty = false;       // commands behind the last fence
     bool     stale_tlb = false;
@@ -70,6 +70,7 @@ struct Device : FbDev, intel::Io {
     char info[256]{};
     size_t info_len = 0;
 
+    bool snb() const { return chip->verx10 == 60; }
     bool gen7() const { return chip->verx10 >= 70; }
     bool hsw() const { return chip->verx10 == 75; }
 };
@@ -85,7 +86,8 @@ void clocks_init(Device& d);
 // gtt.cc
 bool gtt_init(Device& d, uint32_t gmch, uint32_t bdsm);
 bool pool_init(Device& d, uint32_t fb_off, uint32_t fb_bytes, uint64_t aperture, uint64_t ram);
-bool sysmem_alloc(Device& d, SysMem& m, uint32_t bytes);
+void cache_flush(const uint8_t* p, size_t n);
+bool sysmem_alloc(Device& d, SysMem& m, uint32_t bytes, Cache cache = Cache::kLlc);
 
 // ring.cc
 bool engine_start(Device& d, Engine& e);
@@ -98,6 +100,7 @@ bool engine_idle(Engine& e);
 bool blt_init(Device& d);
 
 // display.cc
+bool snb_display_init(Device& d, uint32_t fb);
 bool display_init(Device& d);
 
 } // namespace fb::gen6
