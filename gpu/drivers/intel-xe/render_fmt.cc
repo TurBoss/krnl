@@ -78,6 +78,8 @@ constexpr FmtMap kMap[] = {
     {kNoFmt, kNoFmt, false, false}, {kNoFmt, kNoFmt, false, false}, {kNoFmt, kNoFmt, false, false},
     {kNoFmt, kNoFmt, false, false}, {kNoFmt, kNoFmt, false, false}, {kNoFmt, kNoFmt, false, false},
     {kNoFmt, kNoFmt, false, false}, {kNoFmt, kNoFmt, false, false}, {kNoFmt, kNoFmt, false, false},
+    // RGB10A2 uint, RG11B10 float, RGB9E5: not mapped yet
+    {kNoFmt, kNoFmt, false, false}, {kNoFmt, kNoFmt, false, false}, {kNoFmt, kNoFmt, false, false},
 };
 static_assert(sizeof(kMap) / sizeof(kMap[0]) == static_cast<size_t>(PipeFmt::kCount));
 

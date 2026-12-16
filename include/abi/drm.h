@@ -329,6 +329,8 @@ enum class PipeFmt : uint32_t {
     // Further texture formats
     kR8Snorm, kR8G8Snorm, kR8Uint, kR8Sint, kR8G8Uint, kR8G8Sint, kR16Uint, kR16Sint, kR16G16Uint, kR16G16B16A16Uint,
     kR8G8B8A8Srgb, kB8G8R8A8Srgb,
+    // Packed 32-bit formats: R10G10B10A2 integer, unsigned 11/11/10-bit floats, shared-exponent 9/9/9/5
+    kR10G10B10A2Uint, kR11G11B10Float, kR9G9B9E5Float,
     kCount
 };
 
