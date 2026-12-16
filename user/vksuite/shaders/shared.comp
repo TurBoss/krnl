@@ -1,0 +1,19 @@
+#version 450
+// Workgroup reduction through shared memory and barriers, shared atomics
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer B { uint v[]; } buf;
+layout(std430, binding = 1) buffer R { uvec2 r[]; } res;
+shared uint part[64];
+shared uint odd;
+void main() {
+    uint l = gl_LocalInvocationIndex;
+    if (l == 0u) odd = 0u;
+    part[l] = buf.v[gl_GlobalInvocationID.x];
+    barrier();
+    if ((part[l] & 1u) != 0u) atomicAdd(odd, 1u);
+    for (uint s = 32u; s > 0u; s >>= 1) {
+        if (l < s) part[l] += part[l + s];
+        barrier();
+    }
+    if (l == 0u) res.r[gl_WorkGroupID.x] = uvec2(part[0], odd);
+}

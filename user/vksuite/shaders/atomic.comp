@@ -1,0 +1,14 @@
+#version 450
+// Storage buffer atomics from every invocation of a 2D dispatch
+layout(local_size_x = 4, local_size_y = 4) in;
+layout(std430, binding = 0) buffer C { uint count; int smin; int smax; uint bits; uint xr; uint winner; uint hits[]; } c;
+void main() {
+    int id = int(gl_GlobalInvocationID.y * 16u + gl_GlobalInvocationID.x);
+    atomicAdd(c.count, 1u);
+    atomicMin(c.smin, 50 - id);
+    atomicMax(c.smax, id - 3);
+    atomicOr(c.bits, 1u << (uint(id) & 31u));
+    atomicXor(c.xr, uint(id) * 2654435761u);
+    if (atomicCompSwap(c.winner, 0xffffffffu, uint(id)) == 0xffffffffu) atomicAdd(c.hits[0], 1u);
+    atomicAdd(c.hits[1 + (uint(id) % 7u)], 1u);
+}
