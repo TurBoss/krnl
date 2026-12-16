@@ -58,7 +58,8 @@ struct Options {
     bool uniform_blocks = false; // GL_ARB_uniform_buffer_object
     uint32_t max_stage_blocks = 12, max_block_size = 65536;
     bool texture_lod = false;   // GL_ARB_shader_texture_lod: explicit LOD and gradients in both stages
-    uint32_t max_version = 120; // highest desktop #version accepted; 130 needs integer shader support, 140 buffer textures, 150 geometry shaders
+    uint32_t max_version = 120; // highest desktop #version accepted; 130 needs integer shader support, 140 buffer textures, 150 geometry
+                                // shaders, 330 the other OpenGL 3.3 features
     bool compat = true; // GL_ARB_compatibility: the fixed-function built-ins of GLSL 1.30 stay in later versions
     uint32_t max_uniform_vec4s = 4096; // per stage constant buffer
     // Built-in constants (gl_Max*)
@@ -164,6 +165,7 @@ struct Shader {
 
     bool v140() const { return !es && version >= 140; }
     bool v150() const { return !es && version >= 150; }
+    bool v330() const { return !es && version >= 330; }
     bool compat() const { return !es && (version < 140 || opt.compat); } // has the fixed-function built-ins
 };
 

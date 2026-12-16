@@ -928,7 +928,7 @@ void Pp::do_version(const Token* t, size_t n) {
     const uint32_t v = t[0].val;
     if (v == 100) {
         sh.es = true;
-    } else if ((v == 110 || v == 120 || v == 130 || v == 140 || v == 150) && v <= sh.opt.max_version && !sh.opt.es) {
+    } else if ((v == 110 || v == 120 || v == 130 || v == 140 || v == 150 || v == 330) && v <= sh.opt.max_version && !sh.opt.es) {
         sh.es = false;
     } else {
         Str s;
@@ -943,7 +943,8 @@ void Pp::do_version(const Token* t, size_t n) {
 
 // Extensions whose features are part of the shader's version
 bool Pp::in_version(uint32_t id) const {
-    return (sh.v140() && (id == kExtUbo || id == kExtTexRect || id == kExtInstanced)) || (sh.v150() && (id == kExtFragCoord || id == kExtTexMs));
+    return (sh.v140() && (id == kExtUbo || id == kExtTexRect || id == kExtInstanced)) || (sh.v150() && (id == kExtFragCoord || id == kExtTexMs)) ||
+           (sh.v330() && (id == kExtExplicitAttribLoc || id == kExtBitEnc));
 }
 
 void Pp::do_extension(const Token* t, size_t n) {
