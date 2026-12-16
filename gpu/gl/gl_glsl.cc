@@ -44,8 +44,9 @@ struct BuiltinRef {
 
 // Fragment shader with lowered state: alpha function code and replaced texture coordinate sets
 struct FsVariant {
-    // clamp: colour outputs to [0, 1]; flat: the unqualified one of two colours; up: dFdy for bottom-up targets
-    uint32_t af, coords, faces, clamp, flat, up, id;
+    // clamp: colour outputs to [0, 1]; flat: the unqualified one of two colours; up: dFdy for bottom-up targets;
+    // unmask: gl_SampleMask has no effect
+    uint32_t af, coords, faces, clamp, flat, up, unmask, id;
 };
 
 constexpr uint32_t kFragIndex1 = 1u << 31;
@@ -63,6 +64,7 @@ struct ProgObj {
     Vec<char> log;
     uint32_t vs_id = 0, fs_id = 0, gs_id = 0;
     int8_t fs_ddy = -1; // the fragment shader has y derivatives, -1 before the first draw
+    int8_t fs_mask = -1; // the same for gl_SampleMask
     Vec<uint32_t> cb[sl::kLinkStages]; // uniform storage per stage, 4 words per vec4 slot
     Vec<uint8_t> units;  // GL texture unit per sampler index
     int8_t clash = 0;    // samplers of different types share a unit, -1 when units changed
@@ -88,6 +90,7 @@ struct ProgObj {
     bool separable = false, retrievable = false; // glProgramParameteri, used by the next link
     bool linked_retrievable = false;             // GL_PROGRAM_BINARY_RETRIEVABLE_HINT as of the last link
     uint32_t draw_param[3] = {};             // uniform of each DrawParam + 1, 0 if unused
+    uint32_t num_samples = 0;                // the same of gl_NumSamples
     uint32_t pipe_refs = 0;                  // stages of pipeline objects using the program
     ProgObj* join_src[sl::kLinkStages] = {}; // programs this one joins
     uint32_t join_gen[sl::kLinkStages] = {}; // their cb_gen the constants were copied at
@@ -577,7 +580,7 @@ void release_link(ProgObj& p) {
     pipe_shader_destroy(p.gs_id);
     pipe_shader_destroy(p.vs_raw_id);
     for (uint32_t& id : p.vs_clip_id) pipe_shader_destroy(id), id = 0;
-    p.vs_id = p.fs_id = p.gs_id = p.vs_raw_id = 0, p.fs_ddy = -1;
+    p.vs_id = p.fs_id = p.gs_id = p.vs_raw_id = 0, p.fs_ddy = p.fs_mask = -1;
     for (const FsVariant& v : p.fs_variants) pipe_shader_destroy(v.id);
     p.fs_variants.clear();
     gpu::shader::interp::destroy(p.vs_cpu);
@@ -1028,6 +1031,7 @@ bool add_builtin(ProgObj& p, uint32_t i) {
         p.draw_param[nm[3] == 'D' ? kDrawId : nm[7] == 'V' ? kBaseVertex : kBaseInstance] = i + 1u; // gl_DrawID, gl_BaseVertex, gl_BaseInstance
         return true;
     }
+    if (str_eq("gl_NumSamples", 13, nm)) return p.num_samples = i + 1u, true;
     BuiltinRef b{i, 0, 0};
     return !parse_builtin(nm, b.kind, b.index) || p.builtins.push(b);
 }
@@ -1035,8 +1039,9 @@ bool add_builtin(ProgObj& p, uint32_t i) {
 void update_builtins(ProgObj& p) {
     for (uint32_t k = 0; k < 3; ++k)
         if (p.draw_param[k]) store_uniform(p, p.prg.uniforms[p.draw_param[k] - 1u], 0, ctx().draw_param[k]);
-    // Only uniforms reading a state group changed since the last update; generations are read first
     const GlContext& g = ctx();
+    if (p.num_samples) store_uniform(p, p.prg.uniforms[p.num_samples - 1u], 0, draw_samples(g) ? draw_samples(g) : 1u);
+    // Only uniforms reading a state group changed since the last update; generations are read first
     uint32_t changed = p.sg_stale;
     uint64_t gen[kSgCount];
     for (uint32_t i = 0; i < kSgCount; ++i) {
@@ -1433,6 +1438,7 @@ void install_program(ProgObj& p, sl::Program& np, bool keep, bool own_vs, bool o
     p.block_bind.resize(p.prg.blocks.size());
     p.builtins.clear();
     for (uint32_t& d : p.draw_param) d = 0u;
+    p.num_samples = 0u;
     for (uint32_t i = 0; i < p.prg.uniforms.size(); ++i) {
         const sl::Uniform& u = p.prg.uniforms[i];
         if (u.builtin) add_builtin(p, i);
@@ -1897,18 +1903,20 @@ void emit_samples(bool raw) {
     const uint32_t n = draw_samples(g), all = (1u << n) - 1u;
     const bool on = n && g.multisample_en && !raw;
     const uint32_t want = on && misc_cap_on<GL_SAMPLE_MASK>() ? g.sample_mask : ~0u;
-    uint32_t w[3], mask = ~0u;
+    uint32_t w[4], mask = ~0u;
     if (on && misc_cap_on<GL_SAMPLE_COVERAGE>()) {
         mask = (1u << static_cast<uint32_t>(g.sample_cov_val * static_cast<float>(n) + 0.5f)) - 1u;
         if (g.sample_cov_inv) mask = ~mask & all;
     }
     // Integer colours have no alpha value to derive coverage from
     const bool ints = fmt_is_int(g.dfb.fmts[0]);
-    hdr(w, GpuCmdOp::kPipeSetSamples, 3);
+    const uint32_t len = sample_shading_ok() ? 4u : 3u;
+    hdr(w, GpuCmdOp::kPipeSetSamples, len);
     w[1] = mask & want;
     w[2] = (on && !ints && g.sample_cov_en ? abi::kPipeMsAlphaToCoverage : 0u) |
            (on && !ints && misc_cap_on<GL_SAMPLE_ALPHA_TO_ONE>() ? abi::kPipeMsAlphaToOne : 0u);
-    emit(key_of(GpuCmdOp::kPipeSetSamples), w, 3);
+    w[3] = fbits(on && misc_cap_on<GL_SAMPLE_SHADING>() ? g.min_sample_shading : 0.0f);
+    emit(key_of(GpuCmdOp::kPipeSetSamples), w, len);
 }
 
 // raw: only the scissor and colour masks apply, as for glAccum(GL_RETURN) (GL 2.1 section 4.2.4)
@@ -2431,6 +2439,12 @@ void refresh_textures(const ProgObj& p) {
 }
 
 // dFdy is written for top-down targets
+uint32_t sample_mask_output(const gpu::shader::Module& m) {
+    uint32_t o = 0;
+    while (o < m.outputs.size() && m.outputs[o].sem != gpu::shader::Sem::kSampleMask) ++o;
+    return o;
+}
+
 bool reads_ddy(const gpu::shader::Module& m) {
     for (const gpu::shader::Inst& in : m.code)
         if (in.op == gpu::shader::Op::kDdy) return true;
@@ -2452,7 +2466,9 @@ uint32_t fs_variant_id(ProgObj& p) {
     const uint32_t flat = g.shade_model == GL_FLAT && colors_qualified();
     if (p.fs_ddy < 0) p.fs_ddy = reads_ddy(p.prg.fs);
     const uint32_t up = p.fs_ddy && draw_up(g);
-    if (!af && !coords && !clamp && !flat && !up) return p.fs_id;
+    if (p.fs_mask < 0) p.fs_mask = sample_mask_output(p.prg.fs) < p.prg.fs.outputs.size();
+    const uint32_t unmask = p.fs_mask && !(draw_samples(g) && g.multisample_en);
+    if (!af && !coords && !clamp && !flat && !up && !unmask) return p.fs_id;
     // The reference value takes a component no uniform uses, else a vec4 after the fragment stage's uniforms
     const uint32_t at = p.prg.spare[1] != sl::kNoSlot ? p.prg.spare[1] : static_cast<uint32_t>(p.prg.defaults[1].size());
     if (af) {
@@ -2462,7 +2478,7 @@ uint32_t fs_variant_id(ProgObj& p) {
         if (cb[at] != ref) cb[at] = ref, ++p.cb_gen[1];
     }
     for (const FsVariant& v : p.fs_variants)
-        if (v.af == af && v.coords == coords && v.faces == faces && v.clamp == clamp && v.flat == flat && v.up == up) return v.id ? v.id : p.fs_id;
+        if (v.af == af && v.coords == coords && v.faces == faces && v.clamp == clamp && v.flat == flat && v.up == up && v.unmask == unmask) return v.id ? v.id : p.fs_id;
     gpu::shader::Module m;
     uint32_t id = 0;
     if (copy_module(p.prg.fs, m)) {
@@ -2473,9 +2489,14 @@ uint32_t fs_variant_id(ProgObj& p) {
                 in.interp = gpu::shader::Interp::kFlat;
         for (gpu::shader::Inst& in : m.code)
             if (up && in.op == gpu::shader::Op::kDdy) in.src[0].neg = !in.src[0].neg;
-        if (sprite || alpha || sat_out || flat || up) id = create_pipe_shader(m);
+        if (unmask) {
+            namespace SH = gpu::shader;
+            const uint32_t o = sample_mask_output(m), all = m.imm_u(~0u, ~0u, ~0u, ~0u);
+            wrap_output(m, o, m.temp(), [&] { m.emit(SH::Op::kMov, SH::odst(o, m.outputs[o].mask), SH::msrc(all)); });
+        }
+        if (sprite || alpha || sat_out || flat || up || unmask) id = create_pipe_shader(m);
     }
-    p.fs_variants.push(FsVariant{af, coords, faces, clamp, flat, up, id});
+    p.fs_variants.push(FsVariant{af, coords, faces, clamp, flat, up, unmask, id});
     return id ? id : p.fs_id;
 }
 
@@ -3220,6 +3241,7 @@ bool glsl_init() {
     if (o.max_version == 150 && max_dual_source(g) && rgb10_a2ui_ok() && caps.timer_bits) o.max_version = 330;
     o.texture_array = max_tex_layers() != 0u, o.cube_array = cube_array_ok();
     o.texture_ms = tex_ms_ok();
+    o.sample_shading = sample_shading_ok();
     o.max_draw_buffers = max_draw_buffers(g), o.max_dual_source_draw_buffers = max_dual_source(g);
     o.max_uniform_bindings = kMaxUboBindings, o.separate = true;
     o.draw_parameters = (caps.features & abi::kPipeFeatInstancing) && tex_buffer_ok();

@@ -549,7 +549,7 @@ struct SavedAttrib {
     GLenum mat_mode, hints[kHints];
     float clip_planes[kMaxClipPlanes][4];
     uint32_t list_base;
-    float sample_cov_val;
+    float sample_cov_val, min_sample_shading;
     uint32_t sample_mask;
     bool sample_cov_inv;
     GlPixelMode pixel; // GL_PIXEL_MODE_BIT; the pixel maps are copies owned by the entry
@@ -744,7 +744,7 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     uint8_t   stencil_back_ref, stencil_back_mask, stencil_back_writemask;
     uint32_t  clear_z24;
     GLenum    fog_coord_src;
-    float     alpha_ref, line_width, sample_cov_val;
+    float     alpha_ref, line_width, sample_cov_val, min_sample_shading;
     uint32_t  sample_mask; // GL_SAMPLE_MASK_VALUE
     float     poly_offset_factor, poly_offset_units;
     float     blend_color[4];
@@ -1427,6 +1427,7 @@ inline uint32_t max_samples(const GlContext& g) {
     return c ? 1u << (31 - __builtin_clz(c)) : 0u;
 }
 bool tex_ms_ok();                   // GL_ARB_texture_multisample
+bool sample_shading_ok();           // GL_ARB_sample_shading
 // Pixel as a texel of a buffer texture format, zeros without data; its size or 0 with an error set
 uint32_t clear_texel(GLenum ifmt, GLenum format, GLenum type, const void* data, uint8_t out[16]);
 bool cube_array_ok();               // GL_ARB_texture_cube_map_array
@@ -1532,7 +1533,7 @@ constexpr GLenum kMiscCaps[] = {
     GL_POINT_SMOOTH, GL_POINT_SPRITE, GL_POLYGON_SMOOTH, GL_POLYGON_STIPPLE, GL_SAMPLE_ALPHA_TO_ONE,
     GL_SAMPLE_COVERAGE, GL_VERTEX_PROGRAM_TWO_SIDE, GL_VERTEX_PROGRAM_ARB, GL_FRAGMENT_PROGRAM_ARB, GL_DEPTH_CLAMP,
     GL_FRAMEBUFFER_SRGB, GL_RASTERIZER_DISCARD, GL_SAMPLE_MASK, GL_TEXTURE_CUBE_MAP_SEAMLESS,
-    GL_PRIMITIVE_RESTART,
+    GL_PRIMITIVE_RESTART, GL_SAMPLE_SHADING,
 };
 constexpr GLenum kUnitCaps[] = {GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T, GL_TEXTURE_GEN_R, GL_TEXTURE_GEN_Q};
 static_assert(sizeof(kMiscCaps) / sizeof(kMiscCaps[0]) + 18 <= 64);

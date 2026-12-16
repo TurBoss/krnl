@@ -648,7 +648,7 @@ void prelude_text(const Shader& sh, Str& s) {
             s << "varying vec4 gl_Color;\nvarying vec4 gl_SecondaryColor;\nvarying vec4 gl_TexCoord[];\nvarying float gl_FogFragCoord;\n";
         if (v13) s << "varying float gl_ClipDistance[];\n";
         if (sh.v150()) s << "int gl_PrimitiveID;\n";
-        if (sh.opt.sample_shading) s << "int gl_SampleID;\nvec2 gl_SamplePosition;\nint gl_SampleMask[1];\n";
+        if (sh.opt.sample_shading) s << "uniform int gl_NumSamples;\nint gl_SampleID;\nvec2 gl_SamplePosition;\nint gl_SampleMask[1];\n";
     }
 }
 

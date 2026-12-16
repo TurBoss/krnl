@@ -1141,7 +1141,8 @@ uint32_t Parser::primary() {
             error(t, "draw parameters require '#extension GL_ARB_shader_draw_parameters'");
             return err_node(t);
         }
-        if (const Bi b = sh.syms[e->id].bi; b >= Bi::kSampleId && b <= Bi::kSampleMask && !ext[kExtSampleShading]) {
+        if (const Bi b = sh.syms[e->id].bi; !ext[kExtSampleShading] && ((b >= Bi::kSampleId && b <= Bi::kSampleMask) ||
+                                                                         (b == Bi::kState && str_eq(sh.names.str(t.val), "gl_NumSamples")))) {
             Str m;
             m << sh.names.str(t.val) << " requires '#extension GL_ARB_sample_shading'";
             error(t, m.c_str());

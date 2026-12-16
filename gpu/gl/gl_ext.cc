@@ -10,7 +10,7 @@ namespace {
 
 // Requirements besides the programmable pipeline (kGlsl)
 enum Need : uint8_t { kNone, kGlsl, kCube, kQuery, kNpot, kShadow, kTex3d, kInstancing, kIndepBlend, kIndepEnable, kDualSrc, kDepthClamp, kDepthFloat, kColorFloat, kSrgb, kPackedFloat, kTexArray,
-                      kInteger, kXfb, kTexLod, kRgtc, kSamples, kNormWide, kTexMs, kCubeFaces, kTexBuffer, kTimer, kCompat, kGather, kCubeArray, kRgb10Ui, kAniso, kImgRaw, kImgCopy, kTexView, kEnhanced, kDrawParams };
+                      kInteger, kXfb, kTexLod, kRgtc, kSamples, kNormWide, kTexMs, kCubeFaces, kTexBuffer, kTimer, kCompat, kGather, kCubeArray, kRgb10Ui, kAniso, kImgRaw, kImgCopy, kTexView, kEnhanced, kDrawParams, kSampleShading };
 
 struct Ext {
     const char* name;
@@ -99,6 +99,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_multi_bind", kGlsl},
     {"GL_ARB_program_interface_query", kGlsl},
     {"GL_ARB_query_buffer_object", kGlsl},
+    {"GL_ARB_sample_shading", kSampleShading},
     {"GL_ARB_sampler_objects", kGlsl},
     {"GL_ARB_shader_draw_parameters", kDrawParams},
     {"GL_ARB_shader_objects", kGlsl},
@@ -199,6 +200,7 @@ bool has(Need n) {
     case kImgCopy: return classes_ok();
     case kTexView: return view_ok();
     case kDrawParams: return (f & abi::kPipeFeatInstancing) && tex_buffer_ok();
+    case kSampleShading: return sample_shading_ok();
     case kEnhanced: return enhanced_ok();
     case kTexBuffer: return tex_buffer_ok();
     case kCompat: return !ctx().core && gl31();

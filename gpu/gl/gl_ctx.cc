@@ -1678,7 +1678,7 @@ static uint32_t cap_groups(GLenum cap) {
     if (cap == GL_TEXTURE_CUBE_MAP_SEAMLESS) return kSgTex;
     if (cap == GL_PRIMITIVE_RESTART) return 0u;
     if (cap == GL_MULTISAMPLE) return kSgRaster | kSgFrag;
-    if (cap == GL_SAMPLE_ALPHA_TO_COVERAGE || cap == GL_SAMPLE_MASK) return kSgFrag;
+    if (cap == GL_SAMPLE_ALPHA_TO_COVERAGE || cap == GL_SAMPLE_MASK || cap == GL_SAMPLE_SHADING) return kSgFrag;
     return kSgAll;
 }
 
@@ -1735,7 +1735,7 @@ static void set_gl_cap(GLenum cap, bool en) {
         bool unit;
         const int b = misc_cap_bit(cap, unit);
         if (b < 0 || (cap == GL_FRAMEBUFFER_SRGB && !srgb_ok()) || (cap == GL_RASTERIZER_DISCARD && !xfb_ok()) ||
-            (cap == GL_PRIMITIVE_RESTART && !restart_ok())) return set_err(GL_INVALID_ENUM);
+            (cap == GL_PRIMITIVE_RESTART && !restart_ok()) || (cap == GL_SAMPLE_SHADING && !sample_shading_ok())) return set_err(GL_INVALID_ENUM);
         uint8_t& u = g.tex_units[g.active_tex_unit].gen_en;
         flush_tris();
         if (unit) u = static_cast<uint8_t>(en ? u | 1u << b : u & ~(1u << b));
@@ -1794,7 +1794,7 @@ static int cap_state(GLenum cap) {
     if (cap == GL_INDEX_ARRAY)                return g.va_idx_en ? 1 : 0;
     bool unit;
     const int b = misc_cap_bit(cap, unit);
-    if (b < 0) return -1;
+    if (b < 0 || (cap == GL_SAMPLE_SHADING && !sample_shading_ok())) return -1;
     return (unit ? g.tex_units[g.active_tex_unit].gen_en >> b : g.misc_caps >> b) & 1u ? 1 : 0;
 }
 
@@ -2002,7 +2002,7 @@ void glPushAttrib(GLbitfield mask) {
     s.mask = mask;
     s.depth_test = g.depth_test; s.cull_en = g.cull_en;
     s.multisample_en = g.multisample_en; s.sample_cov_en = g.sample_cov_en; s.prog_point_size = g.prog_point_size;
-    s.sample_mask = g.sample_mask;
+    s.sample_mask = g.sample_mask, s.min_sample_shading = g.min_sample_shading;
     s.sample_cov_val = g.sample_cov_val; s.sample_cov_inv = g.sample_cov_inv;
     s.scissor_en = g.scissor_en; s.alpha_test = g.alpha_test; s.color_sum_en = g.color_sum_en;
     s.lighting_en = g.lighting_en; s.color_mat_en = g.color_mat_en;
@@ -2139,7 +2139,8 @@ void glPopAttrib() {
     if (m & GL_MULTISAMPLE_BIT) {
         g.multisample_en = s.multisample_en; g.sample_cov_en = s.sample_cov_en;
         g.sample_cov_val = s.sample_cov_val; g.sample_cov_inv = s.sample_cov_inv; g.sample_mask = s.sample_mask;
-        caps(GL_SAMPLE_ALPHA_TO_ONE, GL_SAMPLE_COVERAGE, GL_SAMPLE_MASK);
+        g.min_sample_shading = s.min_sample_shading;
+        caps(GL_SAMPLE_ALPHA_TO_ONE, GL_SAMPLE_COVERAGE, GL_SAMPLE_MASK, GL_SAMPLE_SHADING);
     }
     if (m & GL_PIXEL_MODE_BIT) {
         static_cast<GlPixelMode&>(g) = s.pixel, g.read_buffer = s.read_buffer;
@@ -2380,6 +2381,7 @@ int get_float_state(GLenum pname, GLfloat* p) {
     case GL_POLYGON_OFFSET_FACTOR:         return put(&g.poly_offset_factor, 1);
     case GL_POLYGON_OFFSET_UNITS:          return put(&g.poly_offset_units, 1);
     case GL_SAMPLE_COVERAGE_VALUE:         return put(&g.sample_cov_val, 1);
+    case GL_MIN_SAMPLE_SHADING_VALUE:      return put(&g.min_sample_shading, sample_shading_ok());
     case GL_SAMPLE_COVERAGE_INVERT:        return p[0] = g.sample_cov_inv ? 1.0f : 0.0f, 1;
     case GL_POLYGON_MODE:
         return p[0] = static_cast<float>(g.poly_mode_front), p[1] = static_cast<float>(g.poly_mode_back), 2;
@@ -6973,6 +6975,8 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glCreateSamplers),
         GL_PROC(glCreateProgramPipelines),
         GL_PROC(glCreateQueries),
+        GL_PROC(glMinSampleShading),
+        GL_PROC_ALIAS(glMinSampleShadingARB, glMinSampleShading),
         GL_PROC(glGetQueryBufferObjecti64v),
         GL_PROC(glGetQueryBufferObjectiv),
         GL_PROC(glGetQueryBufferObjectui64v),

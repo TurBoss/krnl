@@ -11,6 +11,7 @@ uint32_t max_tex_size();
 namespace glint {
 
 bool tex_ms_ok() { return (ctx().pipe_caps.features & abi::kPipeFeatTexMs) && max_samples(ctx()); }
+bool sample_shading_ok() { return (ctx().pipe_caps.features2 & abi::kPipeFeat2SampleShading) && max_samples(ctx()) && integer_ok(); }
 
 uint32_t sample_count(uint32_t n) {
     const uint32_t have = ctx().pipe_caps.sample_counts & ~1u;
@@ -108,6 +109,16 @@ void glGetMultisamplefv(GLenum pname, GLuint index, GLfloat* val) {
     float p[2];
     gpu::pipe::sample_position(ctx().pipe_caps, n, index, p);
     if (val) val[0] = p[0], val[1] = draw_up(ctx()) ? p[1] : 1.0f - p[1];
+}
+
+// GL_ARB_sample_shading
+void glMinSampleShading(GLfloat value) {
+    if (gl_compile([=] { glMinSampleShading(value); })) return;
+    if (begin_reject()) return;
+    if (!sample_shading_ok()) return set_err(GL_INVALID_OPERATION);
+    flush_tris();
+    state_changed(kSgFrag);
+    ctx().min_sample_shading = value > 0.0f ? (value < 1.0f ? value : 1.0f) : 0.0f;
 }
 
 void glSampleMaski(GLuint maskNumber, GLbitfield mask) {

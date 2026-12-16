@@ -3027,6 +3027,13 @@ void glGetQueryBufferObjectiv(GLuint id, GLuint buffer, GLenum pname, GLintptr o
 void glGetQueryBufferObjectui64v(GLuint id, GLuint buffer, GLenum pname, GLintptr offset);
 void glGetQueryBufferObjectuiv(GLuint id, GLuint buffer, GLenum pname, GLintptr offset);
 
+// GL_ARB_sample_shading
+#define GL_SAMPLE_SHADING                      0x8C36
+#define GL_SAMPLE_SHADING_ARB                  0x8C36
+#define GL_MIN_SAMPLE_SHADING_VALUE            0x8C37
+#define GL_MIN_SAMPLE_SHADING_VALUE_ARB        0x8C37
+void glMinSampleShading(GLfloat value);
+
 // Extension lookup helper (used by SDL_GL_GetProcAddress / eglGetProcAddress)
 void*  krnl_gl_get_proc_address(const char* name);
 
