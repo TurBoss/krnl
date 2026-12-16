@@ -286,7 +286,7 @@ uint64_t native_slice_va(const Device& d, const P::Surface& s) {
 }
 
 bool zs_ok(const Device& d, const P::Surface& s) {
-    if (s.fmt != PipeFmt::kZ24UnormS8Uint) return no(d, "depth target format", ev(s.fmt));
+    if (s.fmt != PipeFmt::kZ24UnormS8Uint && s.fmt != PipeFmt::kZ32Float) return no(d, "depth target format", ev(s.fmt));
     return pitch_surf_ok(d, s) || no(d, "depth target pitch or size");
 }
 
@@ -487,7 +487,8 @@ bool acquire(Device& d, const P::State& st, Targets& t, uint32_t fill, bool fill
     t.w = t.h = 8192;
     if (st.zs.valid()) {
         const P::Surface& zs = st.zs;
-        if (!(t.z = zeta_acquire(d, d.scanout_vram + zs.mem.vram, zs.pitch / 4, zs.height, fill_z))) return false;
+        if (!(t.z = zeta_acquire(d, d.scanout_vram + zs.mem.vram, zs.pitch / 4, zs.height, fill_z, zs.fmt == PipeFmt::kZ32Float)))
+            return false;
         t.w = zs.width, t.h = zs.height;
     }
     t.n = st.ncolor;
@@ -723,7 +724,7 @@ void emit_ds(Pb& pb, const P::State& st) {
     pb.mthd(k3d, mDepthWrite, zt && ds.depth_write ? 1 : 0);
     pb.mthd(k3d, mDepthFunc, nv_cmp(static_cast<uint32_t>(ds.depth_func)));
     pb.mthd(k3d, mDepthBounds, 0);
-    if (has_z && ds.stencil) {
+    if (has_z && ds.stencil && P::fmt_has_stencil(st.zs.fmt)) {
         const P::Stencil &f = ds.front, &b = ds.back;
         auto op = [](abi::PipeStencilOp o) { return nv_stencil_op(static_cast<uint32_t>(o)); };
         pb.mthd(k3d, mStencilEnable, 1, op(f.fail), op(f.zfail), op(f.zpass), nv_cmp(static_cast<uint32_t>(f.func)));
@@ -1258,7 +1259,7 @@ bool pipe_clear(FbDev* self, P::State& st, const P::Clear& cl) {
     uint32_t zs_mode = 0;
     if (st.zs.valid()) {
         if ((cl.mask & abi::kPipeClearDepth) && (!masks || st.ds.depth_write)) zs_mode |= 1;
-        if ((cl.mask & abi::kPipeClearStencil) && wm) zs_mode |= 2;
+        if ((cl.mask & abi::kPipeClearStencil) && wm && P::fmt_has_stencil(st.zs.fmt)) zs_mode |= 2;
     }
     // Colour components per target (CLEAR_BUFFERS R..A); several targets clear one by one (nv50_clear)
     uint32_t cmask[P::kMaxTargets] = {}, cany = 0;
@@ -1277,7 +1278,8 @@ bool pipe_clear(FbDev* self, P::State& st, const P::Clear& cl) {
     uint32_t fill_c = 0;
     for (uint32_t i = 0; i < st.ncolor; ++i)
         if (!x0 && !y0 && x1 >= st.color[i].width && y1 >= st.color[i].height && cmask[i] == 0xf) fill_c |= 1u << i;
-    const bool fill_z = st.zs.valid() && !x0 && !y0 && x1 >= st.zs.width && y1 >= st.zs.height && zs_mode == 3 && wm == 0xff;
+    const bool fill_z = st.zs.valid() && !x0 && !y0 && x1 >= st.zs.width && y1 >= st.zs.height &&
+                        zs_mode == (P::fmt_has_stencil(st.zs.fmt) ? 3u : 1u) && wm == 0xff;
     if (!acquire(d, st, t, fill_c, fill_z)) return no(d, "render target copies");
     x1 = x1 < t.w ? x1 : t.w, y1 = y1 < t.h ? y1 : t.h;
     if (x1 <= x0 || y1 <= y0) return true;

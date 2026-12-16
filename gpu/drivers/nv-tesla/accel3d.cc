@@ -474,8 +474,8 @@ void zeta_bind(Pb& pb, const ZSurf* z) {
         pb.mthd(k3d, mZetaEnable, 0);
         return;
     }
-    const uint64_t va = kVmZetaBase + z->vram;
-    pb.mthd(k3d, mZetaAddress, hi(va), lo(va), kZetaZ24S8, 0, 0); // tile mode 0: one GOB per block
+    const uint64_t va = (z->z32 ? kVmZ32Base : kVmZetaBase) + z->vram;
+    pb.mthd(k3d, mZetaAddress, hi(va), lo(va), z->z32 ? kZetaZ32 : kZetaZ24S8, 0, 0); // tile mode 0: one GOB per block
     pb.mthd(k3d, mZetaEnable, 1);
     pb.mthd(k3d, mZetaHoriz, z->width_al, z->height_al, 1u << 16 | 1);
 }
@@ -712,7 +712,7 @@ uint32_t align_up(uint32_t v, uint32_t a) { return (v + a - 1) & ~(a - 1); }
 // Raw 32-bit 2D copies between the pitch BO and the zeta copy (Mesa nv50_2d_format: 4-byte formats copy as
 // colour); the storage type of the zeta view keeps the layout the 3D engine expects.
 Surf2d bo_of(const ZSurf& z) { return {kVmBase + z.key, z.pitch_px * 4, z.pitch_px, z.height, false}; }
-Surf2d zeta_of(const ZSurf& z) { return {kVmZetaBase + z.vram, 0, z.width_al, z.height_al, true}; }
+Surf2d zeta_of(const ZSurf& z) { return {(z.z32 ? kVmZ32Base : kVmZetaBase) + z.vram, 0, z.width_al, z.height_al, true}; }
 
 // Copies between the depth BO and its zeta copy. 2D pitch surfaces need 64-byte pitches and 256-byte bases
 // (DATA_ERROR otherwise, Mesa nv50 aligns linear pitches to 64): other BOs copy row by row, each row as a
@@ -780,11 +780,12 @@ bool evict_oldest(Device& d) {
 
 } // namespace
 
-// The zeta copy of a Z24S8 BO of pitch_px x height, made current (`fill`: the caller overwrites it completely).
-ZSurf* zeta_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t height, bool fill) {
+// The zeta copy of a Z24S8 or Z32F BO of pitch_px x height, made current (`fill`: the caller overwrites it
+// completely).
+ZSurf* zeta_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t height, bool fill, bool z32) {
     Accel& a = *d.accel;
     ZSurf* z = zeta_find(a, key);
-    if (z && (z->pitch_px != pitch_px || z->height != height)) {
+    if (z && (z->pitch_px != pitch_px || z->height != height || z->z32 != z32)) {
         zeta_release(d, *z);
         *z = a.zs[a.zs.size() - 1];
         a.zs.pop();
@@ -792,7 +793,7 @@ ZSurf* zeta_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t height,
     }
     if (!z) {
         ZSurf n;
-        n.key = key, n.pitch_px = pitch_px, n.height = height;
+        n.key = key, n.pitch_px = pitch_px, n.height = height, n.z32 = z32;
         n.width_al = align_up(pitch_px, 16); // GOB: 64 bytes x 4 rows
         n.height_al = align_up(height, 4);
         const uint64_t bytes = uint64_t{n.width_al} * n.height_al * 4;
@@ -1105,7 +1106,7 @@ bool draw_hw(Device& d, const Draw& dr) {
     uint64_t zkey = 0;
     if (has_z) {
         // A depth BO the GPU never cleared has no known size: such draws stay in software.
-        if (!a.z24s8 || !to_vram(d, dr.z_off, 1, zkey) || !(z = zeta_find(a, zkey))) return false;
+        if (!a.z24s8 || !to_vram(d, dr.z_off, 1, zkey) || !(z = zeta_find(a, zkey)) || z->z32) return false;
         if (W > z->pitch_px) W = z->pitch_px;
         if (H > z->height) H = z->height;
         if (!(z = zeta_acquire(d, zkey, z->pitch_px, z->height, false))) return false;
@@ -1333,7 +1334,8 @@ bool gouraud_tri(Device& d, uint32_t dst, uint32_t pitch_px, uint32_t z_off, boo
     if (a.batch.size() && (a.b_dst != dst || a.b_pitch != pitch_px || a.b_z != z_off || a.b_zw != z_write))
         batch_flush(d);
     uint64_t key;
-    if (z_off != 0xffffffffu && (!a.z24s8 || !to_vram(d, z_off, 1, key) || !zeta_find(a, key))) return false;
+    const ZSurf* zsurf = z_off != 0xffffffffu && a.z24s8 && to_vram(d, z_off, 1, key) ? zeta_find(a, key) : nullptr;
+    if (z_off != 0xffffffffu && (!zsurf || zsurf->z32)) return false;
     a.b_dst = dst, a.b_pitch = pitch_px, a.b_z = z_off, a.b_zw = z_write;
     Prog *vp, *fp;
     if (!a.batch.size() && !ff_progs(d, gouraud_draw(a), vp, fp)) return false; // batch only what can be drawn

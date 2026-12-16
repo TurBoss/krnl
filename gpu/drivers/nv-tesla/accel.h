@@ -106,6 +106,7 @@ struct ZSurf {
     uint32_t pitch_px = 0, height = 0, width_al = 0, height_al = 0;
     uint32_t last_use = 0;
     bool active = false;
+    bool z32 = false; // Z32_FLOAT, else Z24_S8
 };
 
 // Block-linear colour copy of a pitch render target: G80 disables zeta while the colour target is pitch
@@ -147,6 +148,7 @@ struct TexMip {
 
 inline constexpr uint32_t kFmtBgra8 = 0xcf; // G80_SURFACE_FORMAT_A8R8G8B8
 inline constexpr uint32_t kZetaZ24S8 = 0x16;              // G80_ZETA_FORMAT_Z24_S8_UNORM: Z in bits 23:0
+inline constexpr uint32_t kZetaZ32 = 0x0a;                // G80_ZETA_FORMAT_Z32_FLOAT
 inline constexpr uint32_t kRtControl1 = 0x0fac6881;        // RT_CONTROL: map i -> i (076543210 << 4), 1 target
 inline constexpr uint32_t kAttrFloat4 = 0x7e080000, kAttrFloat3 = 0x7e100000, kAttrFloat2 = 0x7e200000;
 inline constexpr uint32_t kAttrUnorm4Bgra = 0xa4500000; // UNORM 8_8_8_8 with B/R swap
@@ -303,7 +305,7 @@ inline constexpr uint32_t kZetaWords = 12;
 CSurf* csurf_find(Accel& a, uint64_t key, uint32_t pitch_px);
 CSurf* csurf_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t w, uint32_t h, bool fill);
 ZSurf* zeta_find(Accel& a, uint64_t key);
-ZSurf* zeta_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t height, bool fill);
+ZSurf* zeta_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t height, bool fill, bool z32 = false);
 // Zeta for counting samples of draws without depth: the G86 counts none while zeta is disabled.
 ZSurf* zeta_count(Device& d, uint32_t pitch_px, uint32_t height);
 // The pitch range is about to change behind the colour copies (CPU access, 2D engine).
