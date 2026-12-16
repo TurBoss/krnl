@@ -1128,7 +1128,7 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     g.unpack_align = 4u;
     g.pack_align = 4u;
     g.point_size = 1.0f; g.line_width = 1.0f; g.sample_cov_val = 1.0f;
-    g.point_atten[0] = 1.0f, g.point_fade_thresh = 1.0f;
+    g.point_atten[0] = 1.0f, g.point_fade_thresh = 1.0f, g.sprite_origin = GL_UPPER_LEFT;
     g.mat_mode = GL_MODELVIEW;
     g.state_dirty = true;
     g.mvp_dirty = true;
@@ -2042,6 +2042,8 @@ void glPushAttrib(GLbitfield mask) {
     s.line_width = g.line_width, s.point_size = g.point_size, s.point_size_min = g.point_size_min;
     s.point_size_max = g.point_size_max, s.point_fade_thresh = g.point_fade_thresh;
     for (int i = 0; i < 3; ++i) s.point_atten[i] = g.point_atten[i];
+    s.sprite_origin = g.sprite_origin;
+    for (size_t u = 0; u < kMaxTexCoords; ++u) s.coord_replace[u] = g.tex_units[u].coord_replace;
     for (int i = 0; i < 32; ++i) s.poly_stipple[i] = g.poly_stipple[i];
     s.sample_cov_val = g.sample_cov_val, s.sample_cov_inv = g.sample_cov_inv;
     s.shade_model = g.shade_model; s.color_mat_mode = g.color_mat_mode; s.mat = g.mat;
@@ -2170,6 +2172,8 @@ void glPopAttrib() {
         g.point_size = s.point_size, g.point_size_min = s.point_size_min, g.point_size_max = s.point_size_max;
         g.point_fade_thresh = s.point_fade_thresh;
         for (int i = 0; i < 3; ++i) g.point_atten[i] = s.point_atten[i];
+        g.sprite_origin = s.sprite_origin;
+        for (size_t u = 0; u < kMaxTexCoords; ++u) g.tex_units[u].coord_replace = s.coord_replace[u];
         caps(cap_bits(GL_POINT_SMOOTH, GL_POINT_SPRITE));
     }
     if (m & GL_POLYGON_STIPPLE_BIT)
@@ -2301,7 +2305,8 @@ const GLubyte* glGetString(GLenum name) {
                      " GL_EXT_framebuffer_blit GL_EXT_packed_depth_stencil GL_EXT_stencil_wrap"            \
                      " GL_ARB_texture_rectangle GL_EXT_texture_rectangle GL_NV_texture_rectangle"   \
                      " GL_ARB_texture_non_power_of_two GL_ARB_depth_texture GL_ARB_shadow GL_EXT_shadow_funcs"  \
-                     " GL_ARB_vertex_program GL_ARB_fragment_program GL_EXT_fog_coord GL_ARB_ES2_compatibility"
+                     " GL_ARB_vertex_program GL_ARB_fragment_program GL_EXT_fog_coord GL_ARB_ES2_compatibility"  \
+                     " GL_ARB_point_sprite"
 #define KRNL_GL_EXT_CUBE " GL_ARB_texture_cube_map GL_EXT_texture_cube_map"
 #define KRNL_GL_EXT_OQ " GL_ARB_occlusion_query"
         // Blits, packed depth/stencil, the ARB framebuffer object rules, cube maps and rectangles need the
@@ -2400,6 +2405,7 @@ int get_float_state(GLenum pname, GLfloat* p) {
     case GL_POINT_SIZE_MAX:         return put(&g.point_size_max, 1);
     case GL_POINT_FADE_THRESHOLD_SIZE: return put(&g.point_fade_thresh, 1);
     case GL_POINT_DISTANCE_ATTENUATION: return put(g.point_atten, 3);
+    case GL_POINT_SPRITE_COORD_ORIGIN: return p[0] = static_cast<float>(g.sprite_origin), 1;
     case GL_SAMPLE_COVERAGE_VALUE:  return put(&g.sample_cov_val, 1);
     case GL_SAMPLE_COVERAGE_INVERT: return p[0] = g.sample_cov_inv ? 1.0f : 0.0f, 1;
     case GL_FOG_INDEX:              return put(&g.fog_index, 1);
@@ -3328,6 +3334,12 @@ void glGetTexEnvfv(GLenum target, GLenum pname, GLfloat* params) {
         *params = tu.lod_bias;
         return;
     }
+    if (target == GL_POINT_SPRITE) {
+        if (pname != GL_COORD_REPLACE) return set_err(GL_INVALID_ENUM);
+        if (ctx().active_tex_unit >= kMaxTexCoords) return set_err(GL_INVALID_OPERATION);
+        *params = tu.coord_replace ? 1.0f : 0.0f;
+        return;
+    }
     if (target != GL_TEXTURE_ENV) { set_err(GL_INVALID_ENUM); return; }
     switch (pname) {
     case GL_TEXTURE_ENV_MODE:  *params = static_cast<float>(tu.env_mode); break;
@@ -3963,7 +3975,15 @@ void glBindTexture(GLenum target, GLuint texture) {
 void glTexEnvi(GLenum target, GLenum pname, GLint param) {
     if (gl_compile([=] { glTexEnvi(target, pname, param); })) return;
     if (target == GL_TEXTURE_FILTER_CONTROL) return glTexEnvf(target, pname, static_cast<float>(param));
-    if (target == GL_POINT_SPRITE && pname == GL_COORD_REPLACE) return;
+    if (target == GL_POINT_SPRITE) {
+        // Per texture coordinate set (GL 2.1 section 3.3.1)
+        if (pname != GL_COORD_REPLACE) return set_err(GL_INVALID_ENUM);
+        if (ctx().active_tex_unit >= kMaxTexCoords) return set_err(GL_INVALID_OPERATION);
+        flush_tris();
+        ctx().tex_units[ctx().active_tex_unit].coord_replace = param != 0;
+        ctx().state_dirty = true;
+        return;
+    }
     if (target != GL_TEXTURE_ENV) return set_err(GL_INVALID_ENUM);
     if (pname == GL_RGB_SCALE || pname == GL_ALPHA_SCALE) return glTexEnvf(target, pname, static_cast<float>(param));
     GlTexUnit& tu = ctx().tex_units[ctx().active_tex_unit];
@@ -5380,9 +5400,20 @@ void glMultiDrawElements(GLenum mode, const GLsizei* count, GLenum type, const v
 void glPointParameterf(GLenum pname, GLfloat param) {
     if (gl_compile([=] { glPointParameterf(pname, param); })) return;
     GlContext& g = ctx();
-    if (pname == GL_POINT_SIZE_MIN) g.point_size_min = param;
-    else if (pname == GL_POINT_SIZE_MAX) g.point_size_max = param;
-    else if (pname == GL_POINT_FADE_THRESHOLD_SIZE) g.point_fade_thresh = param;
+    // Errors of GL 2.1 section 3.4
+    if (pname == GL_POINT_SPRITE_COORD_ORIGIN) {
+        const GLenum e = static_cast<GLenum>(param);
+        if (e != GL_LOWER_LEFT && e != GL_UPPER_LEFT) return set_err(GL_INVALID_VALUE);
+        flush_tris();
+        g.sprite_origin = e;
+        g.state_dirty = true;
+        return;
+    }
+    float* dst = pname == GL_POINT_SIZE_MIN ? &g.point_size_min : pname == GL_POINT_SIZE_MAX ? &g.point_size_max
+               : pname == GL_POINT_FADE_THRESHOLD_SIZE ? &g.point_fade_thresh : nullptr;
+    if (!dst) return set_err(GL_INVALID_ENUM);
+    if (param < 0.0f) return set_err(GL_INVALID_VALUE);
+    *dst = param;
 }
 
 void glPointParameterfv(GLenum pname, const GLfloat* params) {

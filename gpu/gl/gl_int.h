@@ -240,6 +240,7 @@ struct GlTexUnit : GlTexCoordArray, GlTexEnv {
     size_t      tex_top;
     bool        tex_non_ident;
     float       cur_u, cur_v, cur_r, cur_q; // current texture coordinates s, t, r, q
+    bool        coord_replace; // GL_COORD_REPLACE: point sprites take the point coordinate (GL_POINT_BIT)
 };
 
 // Projected s and t of the current texture coordinates for the screen-space paths
@@ -389,6 +390,8 @@ struct SavedAttrib {
     // GL_LINE_BIT, GL_POINT_BIT, GL_POLYGON_STIPPLE_BIT, GL_MULTISAMPLE_BIT
     uint16_t line_stipple_pattern, line_stipple_factor;
     float line_width, point_size, point_size_min, point_size_max, point_fade_thresh, point_atten[3];
+    GLenum sprite_origin;
+    bool coord_replace[kMaxTexCoords];
     uint32_t poly_stipple[32];
     float sample_cov_val;
     bool sample_cov_inv;
@@ -500,6 +503,7 @@ struct GlContext : GlClientArrays {
     float     alpha_ref, point_size, point_size_min, point_size_max, point_fade_thresh, line_width, sample_cov_val;
     float     poly_offset_factor, poly_offset_units;
     float     point_atten[3];
+    GLenum    sprite_origin; // GL_POINT_SPRITE_COORD_ORIGIN
     float     blend_color[4];
     GLenum    logic_op; // glLogicOp
     uint16_t  line_stipple_pattern, line_stipple_factor;

@@ -181,6 +181,7 @@ struct GlslState {
     uint8_t imm_locs[kMaxAttribs];
     uint32_t imm_nlocs = 0;
     GLenum imm_mode = 0;
+    bool draw_points = false; // the draw being prepared renders GL_POINTS
     Vec<uint32_t> cache[kKeyCount];
     const ProgObj* cb_owner = nullptr;
     uint32_t cb_owner_gen = 0;
@@ -1353,6 +1354,7 @@ void emit_raster() {
            (g.poly_offset_line ? abi::kPipeRsOffsetLine : 0u) |
            (g.poly_offset_point ? abi::kPipeRsOffsetPoint : 0u) |
            (g.shade_model == GL_FLAT ? abi::kPipeRsFlatShade : 0u) | abi::kPipeRsPointSprite |
+           (g.sprite_origin == GL_LOWER_LEFT ? abi::kPipeRsPointSpriteLowerLeft : 0u) |
            (misc_cap_on(GL_LINE_STIPPLE) ? abi::kPipeRsLineStipple : 0u) |
            (misc_cap_on(GL_LINE_SMOOTH) ? abi::kPipeRsLineSmooth : 0u) |
            (misc_cap_on(GL_POLYGON_STIPPLE) ? abi::kPipeRsPolyStipple : 0u) |
@@ -1617,6 +1619,12 @@ ProgObj* arb_resolve_program();
 
 ProgObj* mix_resolve_program(ProgObj& glsl);
 
+// Points, or polygons rasterized as points on both faces (GL 2.1 section 3.5.4)
+bool point_prim(GLenum mode) {
+    const GlContext& g = ctx();
+    return mode == GL_POINTS || (mode >= GL_TRIANGLES && g.poly_mode_front == GL_POINT && g.poly_mode_back == GL_POINT);
+}
+
 ProgObj* active_prog() {
     GlslState* st = S();
     if (!st) return nullptr;
@@ -1726,6 +1734,7 @@ bool emit_array_edge_flags(GLenum mode, uint32_t lo, uint32_t hi) {
 }
 
 bool prepare(GLenum mode, uint32_t lo, uint32_t hi, uint32_t extra) {
+    S()->draw_points = point_prim(mode);
     ProgObj* p = active_prog();
     if (!p) return false;
     emit_program_state(*p);
@@ -2223,10 +2232,16 @@ FfKey ff_state_key(uint32_t pix = 0, uint32_t pvm = 0) {
                  (g.color_ctrl == GL_SEPARATE_SPECULAR_COLOR ? 4u : 0u) | (cm ? bits << 3 | faces << 7 : 0u);
     }
     const uint32_t sum = g.color_sum_en ? 1u : 0u;
-    for (uint32_t u = 0; u < kFfPipeUnits; ++u)
+    // Point sprites replace the coordinates of GL_COORD_REPLACE units by the point coordinate (section 3.3.1)
+    uint64_t sprite = 0;
+    for (uint32_t u = 0; u < kFfPipeUnits; ++u) {
         if (k.unit[u].mode) k.gen[u] = ff_gen_codes(g.tex_units[u]);
+        if (k.unit[u].mode && S()->draw_points && misc_cap_on(GL_POINT_SPRITE) && g.tex_units[u].coord_replace)
+            sprite |= 1u << u;
+    }
     k.state = (af << 8) | (fm << 11) | (lit << 13) | (lm << 14) | (cm << 22) | (nrm << 23) | (csum << 24) | (clip << 25) |
-              uint64_t{sum} << 31 | lmodel << 32 | uint64_t{g.fog_coord_src == GL_FOG_COORD ? 1u : 0u} << 46;
+              uint64_t{sum} << 31 | lmodel << 32 | uint64_t{g.fog_coord_src == GL_FOG_COORD ? 1u : 0u} << 46 |
+              sprite << 50;
     return k;
 }
 
@@ -2491,7 +2506,12 @@ void build_ff_sources(const FfKey& fk, Vec<char>& vs, Vec<char>& fs) {
         sb_add(fs, "  vec4 t"), fs.push(n), sb_add(fs, fk.unit[u].shadow ? " = shadow" : " = texture");
         sb_add(fs, kDim[fk.unit[u].target]);
         const bool cube = fk.unit[u].target == kTgtCube;
-        sb_add(fs, cube ? "(ff_tex" : "Proj(ff_tex"), fs.push(n), sb_add(fs, ", gl_TexCoord["), fs.push(n);
+        sb_add(fs, cube ? "(ff_tex" : "Proj(ff_tex"), fs.push(n);
+        if (fk.state >> (50u + u) & 1u) {
+            sb_add(fs, cube ? ", vec3(gl_PointCoord, 0.0));\n" : ", vec4(gl_PointCoord, 0.0, 1.0));\n");
+            continue;
+        }
+        sb_add(fs, ", gl_TexCoord["), fs.push(n);
         sb_add(fs, cube ? "].stp);\n" : "]);\n");
     }
     for (uint32_t u = 0; u < kFfPipeUnits; ++u)
@@ -2987,6 +3007,7 @@ void mat_snapshot(const GlMaterial& front, const GlMaterial& back, float* out) {
 
 void glsl_imm_begin(GLenum mode) {
     GlslState* st = S();
+    st->draw_points = point_prim(mode);
     ProgObj* p = active_prog();
     if (!p) return;
     st->imm_mode = mode;
