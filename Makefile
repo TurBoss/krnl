@@ -278,6 +278,7 @@ USER_ELFS := \
 EXT2_DRV_ELFS := \
 	$(USER_DIR)/e1000-drv.elf \
 	$(USER_DIR)/virtio-net-drv.elf \
+	$(USER_DIR)/usb-ecm-drv.elf \
 	$(USER_DIR)/virtio-blk-drv.elf \
 	$(USER_DIR)/ahci-drv.elf \
 	$(USER_DIR)/nvme-drv.elf \
@@ -427,6 +428,7 @@ $(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS) $(BENCH_ELFS)
 	done
 	@cp $(USER_DIR)/e1000-drv.elf $(IMAGE_DIR)/ext2root/drv/e1000-drv
 	@cp $(USER_DIR)/virtio-net-drv.elf $(IMAGE_DIR)/ext2root/drv/virtio-net-drv
+	@cp $(USER_DIR)/usb-ecm-drv.elf $(IMAGE_DIR)/ext2root/drv/usb-ecm-drv
 	@cp $(USER_DIR)/virtio-blk-drv.elf $(IMAGE_DIR)/ext2root/drv/virtio-blk-drv
 	@cp $(USER_DIR)/ahci-drv.elf $(IMAGE_DIR)/ext2root/drv/ahci-drv
 	@cp $(USER_DIR)/nvme-drv.elf $(IMAGE_DIR)/ext2root/drv/nvme-drv
@@ -450,6 +452,15 @@ LIBUSR_OBJS += $(USER_DIR)/libusr_ppc_float.o
 $(LIBC_LIB): $(USER_DIR)/libusr_ppc_float.o
 
 $(USER_DIR)/libusr_ppc_float.o: user/libusr/ppc_float.cc
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
+endif
+
+ifeq ($(ARCH),sparc64)
+LIBUSR_OBJS += $(USER_DIR)/libusr_sparc64_bits.o
+$(LIBC_LIB): $(USER_DIR)/libusr_sparc64_bits.o
+
+$(USER_DIR)/libusr_sparc64_bits.o: user/libusr/sparc64_bits.cc
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
 endif
@@ -643,6 +654,13 @@ $(USER_DIR)/fs-srv.elf: fs/fs-srv/main.cc user/common/ring_client.h user/common/
 	$(CXX) $(USER_CXXFLAGS) -c fs/fs-srv/main.cc -o $(USER_DIR)/fs-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/fs-srv.o $(USER_LIB)
 
+USB_HCD_OBJS := \
+	$(USER_DIR)/usb_core.o \
+	$(USER_DIR)/usb_ohci.o \
+	$(USER_DIR)/usb_uhci.o \
+	$(USER_DIR)/usb_ehci.o \
+	$(USER_DIR)/usb_xhci.o
+
 NET_DRV_OBJS := \
 	$(USER_DIR)/net_probe.o \
 	$(USER_DIR)/net_ether_ipc.o \
@@ -654,7 +672,9 @@ NET_DRV_OBJS := \
 	$(USER_DIR)/net_rtl8139.o \
 	$(USER_DIR)/net_3c90x.o \
 	$(USER_DIR)/net_rhine.o \
-	$(USER_DIR)/net_sungem.o
+	$(USER_DIR)/net_sungem.o \
+	$(USER_DIR)/net_usb_ecm.o \
+	$(USB_HCD_OBJS)
 
 $(USER_DIR)/net_probe.o: net/drivers/probe.cc net/drivers/nic.h user/common/pci_client.h user/common/ring_client.h user/common/shm_map.h include/abi/pci.h include/abi/ring.h
 	@mkdir -p $(dir $@)
@@ -700,15 +720,28 @@ $(USER_DIR)/net_sungem.o: net/drivers/sungem/driver.cc net/drivers/nic.h user/co
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Inet -c $< -o $@
 
-$(USER_DIR)/e1000-drv.elf: net/drivers/e1000/main.cc $(USER_DIR)/net_e1000.o net/drivers/nic.h user/common/ring_client.h user/common/shm_map.h include/abi/pci.h include/abi/ring.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/e1000-drv.elf: net/drivers/e1000/main.cc $(USER_DIR)/net_e1000.o $(USER_DIR)/net_nic_server.o net/drivers/nic_server.h net/drivers/nic.h user/common/ring_client.h user/common/shm_map.h include/abi/pci.h include/abi/ring.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Inet -c net/drivers/e1000/main.cc -o $(USER_DIR)/e1000-drv.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/e1000-drv.o $(USER_DIR)/net_e1000.o $(USER_LIB)
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/e1000-drv.o $(USER_DIR)/net_e1000.o $(USER_DIR)/net_nic_server.o $(USER_LIB)
 
-$(USER_DIR)/virtio-net-drv.elf: net/drivers/virtio-net/main.cc $(USER_DIR)/net_virtio.o net/drivers/nic.h user/common/ring_client.h user/common/shm_map.h include/abi/pci.h include/abi/ring.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/virtio-net-drv.elf: net/drivers/virtio-net/main.cc $(USER_DIR)/net_virtio.o $(USER_DIR)/net_nic_server.o net/drivers/nic_server.h net/drivers/nic.h user/common/ring_client.h user/common/shm_map.h include/abi/pci.h include/abi/ring.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Inet -c net/drivers/virtio-net/main.cc -o $(USER_DIR)/virtio-net-drv.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/virtio-net-drv.o $(USER_DIR)/net_virtio.o $(USER_LIB)
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/virtio-net-drv.o $(USER_DIR)/net_virtio.o $(USER_DIR)/net_nic_server.o $(USER_LIB)
+
+$(USER_DIR)/net_nic_server.o: net/drivers/nic_server.cc net/drivers/nic_server.h net/drivers/nic.h user/common/ring_client.h user/common/shm_map.h include/abi/endian.h include/abi/pci.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Inet -c $< -o $@
+
+$(USER_DIR)/net_usb_ecm.o: net/drivers/usb-ecm/driver.cc net/drivers/nic.h usb/core/usb.h user/common/pci_client.h user/common/ring_client.h user/common/shm_map.h include/abi/endian.h include/abi/pci.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Inet -Iusb -c $< -o $@
+
+$(USER_DIR)/usb-ecm-drv.elf: net/drivers/usb-ecm/main.cc $(USER_DIR)/net_usb_ecm.o $(USER_DIR)/net_nic_server.o $(USB_HCD_OBJS) net/drivers/nic_server.h net/drivers/nic.h user/common/ring_client.h user/common/shm_map.h include/abi/pci.h include/abi/ring.h $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Inet -c net/drivers/usb-ecm/main.cc -o $(USER_DIR)/usb-ecm-drv.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/usb-ecm-drv.o $(USER_DIR)/net_usb_ecm.o $(USER_DIR)/net_nic_server.o $(USB_HCD_OBJS) $(USER_LIB)
 
 $(USER_DIR)/net-srv.elf: net/net-srv/main.cc net/drivers/nic.h $(NET_DRV_OBJS) user/common/ring_client.h user/common/shm_map.h include/abi/ring.h include/abi/syscall.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
@@ -1015,23 +1048,16 @@ $(USER_DIR)/devmgr.elf: srv/devmgr/main.cc user/common/pci_client.h hwmon/cpu/am
 	$(CXX) $(USER_CXXFLAGS) -Ii2c -c srv/devmgr/main.cc -o $(USER_DIR)/devmgr.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/devmgr.o $(USER_LIB)
 
-USB_CORE_OBJS := \
-	$(USER_DIR)/usb_core.o \
-	$(USER_DIR)/usb_hid.o \
-	$(USER_DIR)/usb_ohci.o \
-	$(USER_DIR)/usb_uhci.o \
-	$(USER_DIR)/usb_ehci.o \
-	$(USER_DIR)/usb_xhci.o
+USB_CORE_OBJS := $(USB_HCD_OBJS) $(USER_DIR)/usb_hid.o
 
 HID_DRV_OBJS := \
 	$(USER_DIR)/hid_probe.o \
 	$(USER_DIR)/hid_ipc.o \
 	$(USER_DIR)/hid_ps2.o \
 	$(USER_DIR)/hid_virtio.o \
-	$(USER_DIR)/hid_xhci.o \
 	$(USB_CORE_OBJS)
 
-$(USER_DIR)/usb_core.o: usb/core/usb_core.cc usb/core/usb.h include/abi/pci.h include/abi/endian.h user/common/ring_client.h user/common/shm_map.h
+$(USER_DIR)/usb_core.o: usb/core/usb_core.cc usb/core/usb.h include/abi/pci.h include/abi/endian.h user/common/pci_client.h user/common/ring_client.h user/common/shm_map.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iusb -c $< -o $@
 
@@ -1071,14 +1097,10 @@ $(USER_DIR)/hid_virtio.o: hid/drivers/virtio-input/driver.cc hid/drivers/hid_drv
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ihid -c $< -o $@
 
-$(USER_DIR)/hid_xhci.o: hid/drivers/xhci/driver.cc hid/drivers/hid_drv.h include/abi/input.h include/abi/pci.h include/abi/endian.h user/common/ring_client.h user/common/shm_map.h
+$(USER_DIR)/xhci-drv.elf: hid/drivers/xhci/main.cc $(USB_CORE_OBJS) $(USER_DIR)/hid_ps2.o hid/drivers/hid_drv.h usb/core/usb_hid.h usb/core/usb.h include/abi/input.h include/abi/pci.h user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Ihid -c $< -o $@
-
-$(USER_DIR)/xhci-drv.elf: hid/drivers/xhci/main.cc $(USER_DIR)/hid_xhci.o $(USER_DIR)/hid_ps2.o hid/drivers/hid_drv.h include/abi/input.h include/abi/pci.h user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD)
-	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Ihid -c hid/drivers/xhci/main.cc -o $(USER_DIR)/xhci-drv.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/xhci-drv.o $(USER_DIR)/hid_xhci.o $(USER_DIR)/hid_ps2.o $(USER_LIB)
+	$(CXX) $(USER_CXXFLAGS) -Ihid -Iusb -c hid/drivers/xhci/main.cc -o $(USER_DIR)/xhci-drv.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/xhci-drv.o $(USB_CORE_OBJS) $(USER_DIR)/hid_ps2.o $(USER_LIB)
 
 $(USER_DIR)/virtio-input-drv.elf: hid/drivers/virtio-input/main.cc $(USER_DIR)/hid_virtio.o $(USER_DIR)/hid_ps2.o hid/drivers/hid_drv.h include/abi/input.h include/abi/pci.h user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)

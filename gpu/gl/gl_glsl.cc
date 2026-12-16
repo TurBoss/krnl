@@ -69,7 +69,7 @@ struct Mirror {
 // Command cache keys: global commands by opcode, per-slot ones in their own ranges
 constexpr uint32_t kKeyVb = 0x20, kKeyAttr = kKeyVb + 16, kKeyTex = kKeyAttr + kMaxAttribs,
                    kKeySamp = kKeyTex + 2 * kMaxUnits, kKeyBlend1 = kKeySamp + 2 * kMaxUnits,
-                   kKeyCount = kKeyBlend1 + 1;
+                   kKeyCount = kKeyBlend1 + kMaxDrawBuffers - 1;
 
 } // namespace
 
@@ -1043,21 +1043,22 @@ uint32_t wrap(GLenum w) {
     return static_cast<uint32_t>(r);
 }
 
-// Colour targets of the draw framebuffer: GL_FRONT_AND_BACK and GL_LEFT write both window buffers
-uint32_t draw_targets(uint32_t out[2]) {
+// Colour target of each draw buffer, 0 for none; GL_FRONT_AND_BACK and GL_LEFT write both window buffers.
+// Returns the count up to the last target.
+uint32_t draw_targets(uint32_t out[kMaxDrawBuffers]) {
     const GlContext& g = ctx();
-    if (!g.bound_fbo) return window_draw_bos(g, g.draw_buffer, out);
-    out[0] = g.dfb.color;
-    return g.dfb.color && fb_draw_buffer(g) != GL_NONE ? 1u : 0u;
+    if (!g.bound_fbo) return window_draw_bos(g, out);
+    for (uint32_t i = 0; i < kMaxDrawBuffers; ++i) out[i] = i < g.dfb.ncolors ? g.dfb.colors[i] : 0u;
+    return g.dfb.ncolors;
 }
 
 void emit_targets() {
-    uint32_t color[2] = {};
+    uint32_t color[kMaxDrawBuffers] = {};
     const uint32_t zs = active_zs_bo(ctx()), n = draw_targets(color);
-    uint32_t w[11];
+    uint32_t w[5 + 3 * kMaxDrawBuffers];
     hdr(w, GpuCmdOp::kPipeSetTargets, 5 + 3 * n);
     w[1] = n, w[2] = zs ? zs : abi::kPipeNone, w[3] = 0, w[4] = 0;
-    for (uint32_t i = 0; i < n; ++i) w[5 + 3 * i] = color[i], w[6 + 3 * i] = 0, w[7 + 3 * i] = 0;
+    for (uint32_t i = 0; i < n; ++i) w[5 + 3 * i] = color[i] ? color[i] : abi::kPipeNone, w[6 + 3 * i] = 0, w[7 + 3 * i] = 0;
     emit(key_of(GpuCmdOp::kPipeSetTargets), w, 5 + 3 * n);
 }
 
@@ -1077,23 +1078,23 @@ void emit_fragment_ops(bool raw = false) {
     hdr(w, GpuCmdOp::kPipeSetLogicOp, 3);
     w[1] = logic, w[2] = g.logic_op - GL_CLEAR;
     emit(key_of(GpuCmdOp::kPipeSetLogicOp), w, 3);
-    // Formats without alpha keep it at 1: destination alpha factors read it as 1 (as Mesa st_atom_blend.c)
-    const bool alpha = !g.bound_fbo || g.dfb.color_base == GL_RGBA || g.dfb.color_base == GL_ALPHA ||
-                       g.dfb.color_base == GL_LUMINANCE_ALPHA;
-    auto factor = [alpha](GLenum f) {
-        if (!alpha && f == GL_DST_ALPHA) f = GL_ONE;
-        else if (!alpha && (f == GL_ONE_MINUS_DST_ALPHA || f == GL_SRC_ALPHA_SATURATE)) f = GL_ZERO;
-        return blend_factor(f);
-    };
-    // Every colour target blends alike (both window buffers of GL_FRONT_AND_BACK)
-    uint32_t color[2];
+    // Every colour target blends alike (GL 2.1 section 4.1.8)
+    uint32_t color[kMaxDrawBuffers];
     const uint32_t nrt = draw_targets(color);
     for (uint32_t rt = 0; rt < (nrt > 1u ? nrt : 1u); ++rt) {
+        // Formats without alpha keep it at 1: destination alpha factors read it as 1 (as Mesa st_atom_blend.c)
+        const GLenum base = g.bound_fbo ? g.dfb.bases[rt] : GL_RGBA;
+        const bool alpha = base == GL_RGBA || base == GL_ALPHA || base == GL_LUMINANCE_ALPHA;
+        auto factor = [alpha](GLenum f) {
+            if (!alpha && f == GL_DST_ALPHA) f = GL_ONE;
+            else if (!alpha && (f == GL_ONE_MINUS_DST_ALPHA || f == GL_SRC_ALPHA_SATURATE)) f = GL_ZERO;
+            return blend_factor(f);
+        };
         hdr(w, GpuCmdOp::kPipeSetBlend, 10);
         w[1] = rt, w[2] = g.blend_en && !logic && !raw, w[3] = factor(g.blend_src_rgb), w[4] = factor(g.blend_dst_rgb);
         w[5] = blend_eq(g.blend_eq), w[6] = factor(g.blend_src_a), w[7] = factor(g.blend_dst_a);
         w[8] = blend_eq(g.blend_eq_alpha), w[9] = g.color_mask_all ? g.color_mask & (alpha ? 0xfu : 0x7u) : 0u;
-        emit(rt ? kKeyBlend1 : key_of(GpuCmdOp::kPipeSetBlend), w, 10);
+        emit(rt ? kKeyBlend1 + rt - 1u : key_of(GpuCmdOp::kPipeSetBlend), w, 10);
     }
 
     hdr(w, GpuCmdOp::kPipeSetBlendColor, 5);
@@ -1710,9 +1711,9 @@ bool glsl_init() {
     o.max_vertex_texture_units = caps.features & abi::kPipeFeatVsTexture ? lim(caps.max_vs_units, kMaxStageTexUnits) : 0u;
     // Every combined unit is a context texture unit (glActiveTexture, sampler uniforms)
     o.max_combined_texture_units = lim(o.max_texture_image_units + o.max_vertex_texture_units, kMaxTexUnits);
-    o.max_draw_buffers = kMaxDrawBuffers;
     o.instancing = caps.features & abi::kPipeFeatInstancing;
     g.glsl = st;
+    o.max_draw_buffers = max_draw_buffers(g);
     return true;
 }
 
@@ -1760,7 +1761,8 @@ bool ff_pipe_active() {
     const GlContext& g = ctx();
     const GlslState* st = S();
     const bool counting = g.active_query && query_counter_bits();
-    return g.ready && st != nullptr && ((g.caps & abi::kDrmCapPipeHw) != 0u || counting) && !glsl_active();
+    return g.ready && st != nullptr && ((g.caps & abi::kDrmCapPipeHw) != 0u || counting || multi_target(g)) &&
+           !glsl_active();
 }
 
 namespace {
@@ -2913,12 +2915,12 @@ void glsl_tex_gen_mips(GlTexture& t) {
 
 bool glsl_clear(GLbitfield mask, bool force) {
     GlContext& g = ctx();
-    uint32_t color[2];
+    uint32_t color[kMaxDrawBuffers];
     if (!g.glsl || !(force || glsl_active() || ff_pipe_active() || g.scissor_en || g.color_mask != 0xf || !g.depth_write ||
                     g.stencil_writemask != 0xffu || draw_targets(color) > 1u)) return false;
     emit_fragment_ops();
     emit_depth_stencil(true);
-    const bool clr_c = (mask & GL_COLOR_BUFFER_BIT) != 0u && g.color_mask != 0u && fb_draw_buffer(g) != GL_NONE;
+    const bool clr_c = (mask & GL_COLOR_BUFFER_BIT) != 0u && g.color_mask != 0u && fb_any_draw_buffer(g);
     const bool clr_d = (mask & GL_DEPTH_BUFFER_BIT) != 0u && g.depth_write && active_has_depth(g);
     const bool clr_s = (mask & GL_STENCIL_BUFFER_BIT) != 0u && active_zs_24s8(g) && active_has_stencil(g) &&
                        g.stencil_writemask != 0u;

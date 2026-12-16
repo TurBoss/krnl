@@ -113,11 +113,8 @@ extern "C" int main(void) {
                 if (wlen >= sizeof(resp)) wlen = sizeof(resp) - 1;
                 write(a_data, resp, wlen);
             }
-            close(a_data);
+            close(a_data); // ends the connection
         }
-
-        snprintf(path, sizeof(path), "/net/tcp/%d/ctl", aid);
-        writefile(AT_FDCWD, path, "close", 5, O_WRONLY);
     }
     return 0;
 }

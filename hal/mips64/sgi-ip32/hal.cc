@@ -679,9 +679,9 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
                 static_cast<hal::Word>(frame->gpr[4]),  // $a0
                 static_cast<hal::Word>(frame->gpr[5]),  // $a1
                 static_cast<hal::Word>(frame->gpr[6])); // $a2
-            if (caller) caller->gpr[2] = static_cast<uint64_t>(res);
-            else frame->gpr[2] = static_cast<uint64_t>(res);
-        } else if (caller) {
+            if (caller && g_current_task == caller) caller->gpr[2] = static_cast<uint64_t>(res);
+            else if (!caller) frame->gpr[2] = static_cast<uint64_t>(res);
+        } else if (caller && g_current_task == caller) {
             caller->gpr[2] = static_cast<uint64_t>(-1);
         }
         if (from_user && g_current_task) *frame = *g_current_task;

@@ -31,6 +31,25 @@ On PCI systems, `net-srv` and `blk-srv` bind the e1000 NIC and AHCI controller t
 
 Run `bash scripts/test.sh --intel-pci` from the repository root to exercise e1000, Bochs VBE with VirtIO input, ICH9 AHCI and four-core Q35. Set `OVMF` to the x86_64 firmware image when it is installed outside the default QEMU directory. The isolated NIC has a different MAC address from the boot NIC. The isolated AHCI controller uses a copy of the disk image. This lets each driver program its own hardware queues while the boot services continue to serve clients.
 
+### USB devices
+
+There is no USB service. A service that wants a USB device opens a PCI host controller in its own process and runs the shared USB core (`usb/`) on it:
+
+- Candidates are the PCI functions of class `0c:03` that nobody owns. While a service looks for its device the row in `/dev/pci` reads `usb-probe`, and other services wait for the result.
+- A service that finds its device keeps the controller under its own name, for example `drv=net-srv`. Otherwise it stops the controller and releases it.
+- A controller therefore serves one service. An Ethernet adapter and a keyboard need separate controllers. EHCI and its companion controllers share ports, but each port belongs to one of them at a time.
+
+| Device | Service | Controllers |
+|--------|---------|-------------|
+| HID keyboard, mouse | `hid-srv` | UHCI, OHCI, EHCI, xHCI |
+| Mass storage | `blk-srv` | UHCI, OHCI, EHCI, xHCI |
+| Audio | `snd-srv` | UHCI, OHCI |
+| CDC ECM Ethernet (`usb-ecm`) | `net-srv` | EHCI, xHCI |
+
+Enumeration selects the configuration that holds the wanted class. Realtek RTL8152/RTL8153 adapters need this: their first configuration is vendor specific and a later one is ECM.
+
+`net-srv` uses a USB adapter when it finds no supported PCI NIC. `net=usb` on the kernel command line (x86 and x86_64) tries USB first. Without a command line, the isolated driver `usb-ecm-drv` serves the adapter as `/dev/ether0`, which `net-srv` prefers when it starts.
+
 ## 3. Planned Next Step: Scoped Per-Device Hardware Capabilities
 To move device register I/O completely out of the HAL into standalone user-space PCI drivers (`virtio-blk-drv`, `virtio-net-drv`, `e1000-drv`, `fb-drv`):
 1. `kMapMmio` — map only a bound device's BAR physical range (uncached/device memory) into the driver's address space.

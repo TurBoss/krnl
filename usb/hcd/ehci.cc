@@ -1,4 +1,4 @@
-// USB 2.0 EHCI host controller driver (control, interrupt, bulk)
+// USB 2.0 EHCI host controller driver (control, queued bulk/interrupt pipes, split transactions)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -11,441 +11,395 @@
 namespace usb {
 namespace {
 
-constexpr uintptr_t kEhciOpCmd        = 0x00;
-constexpr uintptr_t kEhciOpSts        = 0x04;
-constexpr uintptr_t kEhciOpIntr       = 0x08;
-constexpr uintptr_t kEhciOpFrIndex    = 0x0C;
-constexpr uintptr_t kEhciOpCtrlDsSeg  = 0x10;
-constexpr uintptr_t kEhciOpAsyncAddr  = 0x18;
-constexpr uintptr_t kEhciOpCfgFlag    = 0x40;
-constexpr uintptr_t kEhciOpPortSc     = 0x44;
+constexpr uintptr_t kOpCmd       = 0x00;
+constexpr uintptr_t kOpSts       = 0x04;
+constexpr uintptr_t kOpIntr      = 0x08;
+constexpr uintptr_t kOpCtrlDsSeg = 0x10;
+constexpr uintptr_t kOpPeriodic  = 0x14;
+constexpr uintptr_t kOpAsyncAddr = 0x18;
+constexpr uintptr_t kOpCfgFlag   = 0x40;
+constexpr uintptr_t kOpPortSc    = 0x44;
 
-constexpr uint32_t kEhciCmdRs    = 1u << 0;
-constexpr uint32_t kEhciCmdReset = 1u << 1;
-constexpr uint32_t kEhciCmdAse   = 1u << 5;
-constexpr uint32_t kEhciCmdIaad  = 1u << 6;
+constexpr uint32_t kCmdRs = 1u << 0, kCmdReset = 1u << 1, kCmdPse = 1u << 4, kCmdAse = 1u << 5, kCmdIaad = 1u << 6;
+constexpr uint32_t kStsInt = 3u << 0, kStsIaa = 1u << 5, kStsHch = 1u << 12;
 
-constexpr uint32_t kEhciStsIaa   = 1u << 5;
-constexpr uint32_t kEhciStsHch   = 1u << 12;
+constexpr uint32_t kPortConnect = 1u << 0, kPortEnable = 1u << 2, kPortReset = 1u << 8, kPortPower = 1u << 12;
+constexpr uint32_t kPortOwner = 1u << 13;
+constexpr uint32_t kPortW1c = 0x2Au;
 
-struct alignas(32) EhciQtd {
-    uint32_t next_qtd;
-    uint32_t alt_next_qtd;
-    uint32_t token;
-    uint32_t buf[5];
+constexpr uint32_t kTerminate = 1u;
+constexpr uint32_t kTypeQh = 2u;
+constexpr uint32_t kActive = 0x80u, kHalted = 0x40u;
+constexpr uint32_t kPidOut = 0u, kPidIn = 1u, kPidSetup = 2u;
+
+// Both structures end with the upper buffer addresses that 64-bit capable controllers fetch.
+struct alignas(64) EhciQtd {
+    uint32_t next, alt_next, token, buf[5], buf_hi[5], pad[3];
 };
-static_assert(sizeof(EhciQtd) == 32);
+static_assert(sizeof(EhciQtd) == 64);
 
-struct alignas(32) EhciQh {
-    uint32_t horiz_link;
-    uint32_t ep_chars;
-    uint32_t ep_caps;
-    uint32_t cur_qtd;
-    uint32_t next_qtd;
-    uint32_t alt_next_qtd;
-    uint32_t token;
-    uint32_t buf[5];
-    uint32_t pad[4];
+struct alignas(64) EhciQh {
+    uint32_t horiz, chars, caps, cur, next, alt_next, token, buf[5], buf_hi[5], pad[15];
 };
-static_assert(sizeof(EhciQh) == 64);
+static_assert(sizeof(EhciQh) == 128);
 
-constexpr size_t kEhciMaxQtds = 16;
+constexpr uint32_t kPage = 4096;
+constexpr uint32_t kPipeMem = 2 * kPage;
+constexpr uint32_t kMaxPipeTds = (kPipeMem - sizeof(EhciQh)) / sizeof(EhciQtd);
 
-struct EhciDmaPage {
-    EhciQh  qh_head;              // 0x000..0x03F (64 B, permanent H=1 head)
-    EhciQh  qh_work;              // 0x040..0x07F (64 B, active transfer QH)
-    EhciQtd qtds[kEhciMaxQtds];   // 0x080..0x27F (16 * 32 = 512 B)
-    uint8_t setup_buf[8];         // 0x280..0x287
-    uint8_t pad[56];              // 0x288..0x2BF
-    uint8_t data_buf[512];        // 0x2C0..0x4BF
-    uint8_t intr_buf[64];         // 0x4C0..0x4FF
+// Controller memory: the periodic frame list page, this page, and the control data page.
+struct EhciShared {
+    EhciQh  head; // permanent start of the asynchronous list
+    EhciQh  ctrl;
+    EhciQtd qtds[3];
+    uint8_t setup[8];
 };
-static_assert(sizeof(EhciDmaPage) <= 4096);
+static_assert(sizeof(EhciShared) <= kPage);
 
-struct EhciDev {
-    UsbHcd       base;
-    uintptr_t    mmio = 0;
-    uintptr_t    op = 0;
-    EhciDmaPage* dma = nullptr;
-    uint32_t     dma_pa = 0;
+struct PipeMem {
+    EhciQh  qh;
+    EhciQtd td[kMaxPipeTds];
 };
+static_assert(sizeof(PipeMem) <= kPipeMem);
 
-EhciDev g_ehci{};
+struct EhciHcd {
+    UsbHcd      base{};
+    uintptr_t   op = 0;
+    uint32_t    companions = 0;
+    uintptr_t   va = 0;
+    uint64_t    pa = 0;
+    EhciShared* sh = nullptr;
+    // Transaction translator (hub address and port) of each device address; entry 0 is the device being enumerated.
+    uint8_t     tt_hub[128]{}, tt_port[128]{};
 
-inline uintptr_t ehci_dma_va() {
-#if __SIZEOF_POINTER__ == 8
-    return 0x00000010001D8000ULL;
-#else
-    return 0x101D8000U;
-#endif
-}
-
-inline uint8_t r8(uintptr_t base, uintptr_t off) {
-    return *reinterpret_cast<volatile uint8_t*>(base + off);
-}
-inline uint32_t r32(uintptr_t base, uintptr_t off) {
-    return abi::le32_to_cpu(*reinterpret_cast<volatile uint32_t*>(base + off));
-}
-inline void w32(uintptr_t base, uintptr_t off, uint32_t v) {
-    *reinterpret_cast<volatile uint32_t*>(base + off) = abi::cpu_to_le32(v);
-    usb_mb();
-}
-
-inline uint32_t dma_off(const EhciDev* d, const void* ptr) {
-    return d->dma_pa + static_cast<uint32_t>(
-        reinterpret_cast<uintptr_t>(ptr) - reinterpret_cast<uintptr_t>(d->dma));
-}
-
-void ehci_unlink_work_qh(EhciDev* d) {
-    const uint32_t head_pa = dma_off(d, &d->dma->qh_head);
-    d->dma->qh_head.horiz_link = abi::cpu_to_le32(head_pa | 2u);
-    usb_mb();
-    // Ring Async Advance Doorbell so HC drops any cached reference to qh_work.
-    w32(d->op, kEhciOpSts, kEhciStsIaa);
-    w32(d->op, kEhciOpCmd, r32(d->op, kEhciOpCmd) | kEhciCmdIaad);
-    for (uint32_t spin = 0; spin < 100000u; ++spin) {
-        if ((r32(d->op, kEhciOpSts) & kEhciStsIaa) != 0u) {
-            w32(d->op, kEhciOpSts, kEhciStsIaa);
-            break;
-        }
+    uint32_t reg(uintptr_t off) const { return abi::le32_to_cpu(*reinterpret_cast<volatile uint32_t*>(op + off)); }
+    void     set(uintptr_t off, uint32_t v) const {
+        usb_mb();
+        *reinterpret_cast<volatile uint32_t*>(op + off) = abi::cpu_to_le32(v);
+        usb_mb();
     }
+    volatile uint32_t* frames() const { return reinterpret_cast<volatile uint32_t*>(va); }
+    uint8_t*  data() const { return reinterpret_cast<uint8_t*>(va + 2 * kPage); }
+    uint32_t  phys(const void* p) const { return static_cast<uint32_t>(pa + (reinterpret_cast<uintptr_t>(p) - va)); }
+
+    void fill_qh(EhciQh& q, uint8_t addr, UsbSpeed speed, uint8_t ep, uint32_t max_pkt, bool control, bool intr) const {
+        const uint32_t eps = speed == UsbSpeed::kHigh ? 2u : speed == UsbSpeed::kLow ? 1u : 0u;
+        const bool split = speed != UsbSpeed::kHigh;
+        q.chars = abi::cpu_to_le32((addr & 0x7Fu) | (static_cast<uint32_t>(ep) << 8) | (eps << 12) | (control ? 1u << 14 : 0u) |
+                                   ((max_pkt & 0x7FFu) << 16) | (split && control ? 1u << 27 : 0u) |
+                                   (split || intr ? 0u : 4u << 28));
+        // Interrupt endpoints start in microframe 0; their split completions follow in 2 to 4.
+        const uint32_t masks = intr ? 0x01u | (split ? 0x1C00u : 0u) : 0u;
+        const uint32_t tt = split ? (static_cast<uint32_t>(tt_hub[addr]) << 16) | (static_cast<uint32_t>(tt_port[addr]) << 23) : 0u;
+        q.caps = abi::cpu_to_le32((1u << 30) | tt | masks);
+        q.cur = 0u;
+        q.alt_next = abi::cpu_to_le32(kTerminate);
+        q.token = 0u;
+        for (uint32_t i = 0; i < 5u; ++i) q.buf[i] = q.buf_hi[i] = 0u;
+    }
+
+    // Everything but the token, which hands the descriptor to the controller.
+    static void fill_qtd(EhciQtd& t, uint32_t next, uint32_t buf) {
+        t.next = abi::cpu_to_le32(next);
+        t.alt_next = abi::cpu_to_le32(kTerminate);
+        t.buf[0] = abi::cpu_to_le32(buf);
+        for (uint32_t i = 1; i < 5u; ++i) t.buf[i] = abi::cpu_to_le32((buf & ~(kPage - 1u)) + i * kPage);
+        for (uint32_t i = 0; i < 5u; ++i) t.buf_hi[i] = 0u;
+    }
+
+    void link_async(EhciQh& q, uint32_t qh_pa) const {
+        q.horiz = sh->head.horiz;
+        usb_mb();
+        *const_cast<volatile uint32_t*>(&sh->head.horiz) = abi::cpu_to_le32(qh_pa | kTypeQh);
+        usb_mb();
+    }
+
+    // Waits until the controller holds no reference to queue heads already taken off the asynchronous list.
+    void async_advance() const {
+        set(kOpSts, kStsIaa);
+        set(kOpCmd, reg(kOpCmd) | kCmdIaad);
+        for (uint32_t t = 0; t < 4096u + 10u && !(reg(kOpSts) & kStsIaa); ++t) {
+            if (t < 4096u) usb_delay(*base.ring, 1u); else usb_sleep_ms(*base.ring, 10u);
+        }
+        set(kOpSts, kStsIaa);
+    }
+};
+
+inline EhciHcd* self(UsbHcd* h) { return reinterpret_cast<EhciHcd*>(h); }
+inline PipeMem* mem(const UsbPipe* p) { return reinterpret_cast<PipeMem*>(p->hc_va); }
+inline uint32_t td_pa(const UsbPipe* p, uint32_t i) {
+    return static_cast<uint32_t>(p->hc_pa + sizeof(EhciQh) + i * sizeof(EhciQtd));
+}
+inline uint32_t peek(const uint32_t& v) { return abi::le32_to_cpu(*const_cast<const volatile uint32_t*>(&v)); }
+
+bool ehci_port_connected(UsbHcd* hcd, uint8_t port) {
+    return port < hcd->num_ports && (self(hcd)->reg(kOpPortSc + port * 4u) & (kPortConnect | kPortOwner)) == kPortConnect;
 }
 
 bool ehci_port_reset(UsbHcd* hcd, uint8_t port, UsbSpeed* out_speed) {
-    auto* d = reinterpret_cast<EhciDev*>(hcd);
-    if (port >= d->base.num_ports) return false;
-    const uintptr_t psc = kEhciOpPortSc + static_cast<uintptr_t>(port) * 4u;
+    auto* d = self(hcd);
+    if (!ehci_port_connected(hcd, port)) return false;
+    const uintptr_t psc = kOpPortSc + port * 4u;
+    d->tt_hub[0] = d->tt_port[0] = 0u;
 
-    uint32_t st = r32(d->op, psc);
-    if ((st & (1u << 12)) == 0u) {
-        w32(d->op, psc, (st & ~0x2Au) | (1u << 12)); // Power port
-        for (uint32_t i = 0; i < 10000u; ++i) {
-            st = r32(d->op, psc);
-            if ((st & 1u) != 0u) break;
+    uint32_t st = d->reg(psc) & ~kPortW1c;
+    if (((st >> 10) & 3u) != 1u) { // line state K before the reset: low speed
+        d->set(psc, (st & ~kPortEnable) | kPortReset);
+        usb_sleep_ms(*hcd->ring, 50u);
+        d->set(psc, d->reg(psc) & ~(kPortReset | kPortW1c));
+        for (uint32_t t = 0; t < 5u; ++t) {
+            usb_sleep_ms(*hcd->ring, 10u);
+            st = d->reg(psc);
+            if (!(st & kPortReset)) break;
+        }
+        if ((st & (kPortConnect | kPortEnable)) == (kPortConnect | kPortEnable)) {
+            if (out_speed) *out_speed = UsbSpeed::kHigh;
+            return true;
         }
     }
-    if ((r32(d->op, psc) & 1u) == 0u) return false; // No device connected
-
-    // Assert Port Reset (bit 8) and clear Port Enable (bit 2)
-    st = r32(d->op, psc);
-    w32(d->op, psc, (st & ~0x2Eu) | (1u << 8));
-    // Wait ~10 ms using FRINDEX (8 microframes = 1 ms -> 80 microframes)
-    uint32_t start_fr = r32(d->op, kEhciOpFrIndex) & 0x3FFFu;
-    for (uint32_t spin = 0; spin < 500000u; ++spin) {
-        const uint32_t cur_fr = r32(d->op, kEhciOpFrIndex) & 0x3FFFu;
-        if (((cur_fr - start_fr) & 0x3FFFu) >= 80u) break;
-    }
-    // Clear Port Reset
-    st = r32(d->op, psc);
-    w32(d->op, psc, st & ~((1u << 8) | 0x2Au));
-    for (uint32_t spin = 0; spin < 200000u; ++spin) {
-        st = r32(d->op, psc);
-        if ((st & (1u << 8)) == 0u) break;
-    }
-
-    st = r32(d->op, psc);
-    if ((st & 1u) == 0u || (st & 4u) == 0u) return false; // Not enabled (e.g. owned by companion)
-    if (out_speed) *out_speed = UsbSpeed::kHigh;
-    return true;
+    // Full and low speed devices belong to the companion controller.
+    if (d->companions && (st & kPortConnect)) d->set(psc, (d->reg(psc) & ~kPortW1c) | kPortOwner);
+    return false;
 }
 
-inline uint32_t ehci_eps(UsbSpeed s) {
-    if (s == UsbSpeed::kHigh) return 2u;
-    if (s == UsbSpeed::kLow)  return 1u;
-    return 0u;
+bool ehci_hub_child_attach(UsbHcd* hcd, uint8_t hub_addr, uint8_t hub_port, uint8_t /*ports*/, UsbSpeed speed) {
+    auto* d = self(hcd);
+    const bool split = speed != UsbSpeed::kHigh;
+    // Below a full speed hub the translator is the one the hub itself is behind.
+    const bool inherit = split && d->tt_hub[hub_addr & 0x7Fu];
+    d->tt_hub[0]  = !split ? 0u : inherit ? d->tt_hub[hub_addr & 0x7Fu] : hub_addr;
+    d->tt_port[0] = !split ? 0u : inherit ? d->tt_port[hub_addr & 0x7Fu] : hub_port;
+    return true;
 }
 
 int32_t ehci_control_xfer(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint16_t max_pkt,
                           const SetupPacket& setup, void* data, uint16_t len) {
-    auto* d = reinterpret_cast<EhciDev*>(hcd);
-    if (len > sizeof(d->dma->data_buf) || max_pkt == 0u) return -1;
-    const bool dir_in = (setup.bmRequestType & 0x80u) != 0u;
+    auto* d = self(hcd);
+    if (len > hcd->max_ctrl || max_pkt == 0u || addr > 127u || (len && !data)) return -1;
+    EhciShared& m = *d->sh;
+    const bool is_in = (setup.bmRequestType & 0x80u) != 0u;
+    __builtin_memcpy(m.setup, &setup, sizeof(m.setup));
+    if (len && !is_in) __builtin_memcpy(d->data(), data, len);
 
-    const auto* sp = reinterpret_cast<const uint8_t*>(&setup);
-    for (size_t i = 0; i < 8u; ++i) d->dma->setup_buf[i] = sp[i];
-    if (!dir_in && data && len > 0u) {
-        const auto* src = static_cast<const uint8_t*>(data);
-        for (uint16_t i = 0; i < len; ++i) d->dma->data_buf[i] = src[i];
-    }
-
-    auto set_qtd = [&](size_t idx, uint32_t next_pa, uint32_t pid, uint32_t dt, uint16_t nbytes, uint32_t buf_pa) {
-        EhciQtd& q = d->dma->qtds[idx];
-        q.next_qtd     = abi::cpu_to_le32(next_pa);
-        q.alt_next_qtd = abi::cpu_to_le32(1u);
-        const uint32_t tok = (dt << 31) | (static_cast<uint32_t>(nbytes) << 16) |
-                             (3u << 10) | (pid << 8) | 0x80u; // Active=0x80, CERR=3
-        q.token  = abi::cpu_to_le32(tok);
-        q.buf[0] = abi::cpu_to_le32(buf_pa);
-        q.buf[1] = q.buf[2] = q.buf[3] = q.buf[4] = 0u;
+    constexpr uint32_t kTok = (3u << 10) | kActive; // three error retries
+    auto token = [](uint32_t pid, uint32_t toggle, uint32_t bytes) {
+        return abi::cpu_to_le32((toggle << 31) | (bytes << 16) | (pid << 8) | kTok);
     };
-
-    size_t n = 0;
-    // 1. SETUP qTD (PID=2, dt=0, 8 bytes)
-    set_qtd(n, dma_off(d, &d->dma->qtds[n + 1u]), 2u, 0u, 8u, dma_off(d, d->dma->setup_buf));
-    ++n;
-
-    // 2. Optional DATA qTD (EHCI handles multi-packet splits inside one qTD up to 16 KiB!)
-    if (len > 0u) {
-        set_qtd(n, dma_off(d, &d->dma->qtds[n + 1u]), dir_in ? 1u : 0u, 1u, len, dma_off(d, d->dma->data_buf));
-        ++n;
+    EhciQtd& status = m.qtds[2];
+    EhciHcd::fill_qtd(m.qtds[0], d->phys(len ? &m.qtds[1] : &status), d->phys(m.setup));
+    m.qtds[0].token = token(kPidSetup, 0u, 8u);
+    if (len) {
+        EhciHcd::fill_qtd(m.qtds[1], d->phys(&status), d->phys(d->data()));
+        // A short answer goes on with the status stage.
+        m.qtds[1].alt_next = abi::cpu_to_le32(d->phys(&status));
+        m.qtds[1].token = token(is_in ? kPidIn : kPidOut, 1u, len);
     }
+    EhciHcd::fill_qtd(status, kTerminate, 0u);
+    status.token = token(len && is_in ? kPidOut : kPidIn, 1u, 0u);
 
-    // 3. STATUS qTD (dt=1, 0 bytes, opposite direction)
-    const uint32_t st_pid = (len > 0u && dir_in) ? 0u : 1u;
-    set_qtd(n, 1u, st_pid, 1u, 0u, 0u);
-    const size_t last_idx = n++;
+    d->fill_qh(m.ctrl, addr, speed, 0u, max_pkt, true, false);
+    m.ctrl.next = abi::cpu_to_le32(d->phys(&m.qtds[0]));
+    d->link_async(m.ctrl, d->phys(&m.ctrl));
 
-    const uint32_t head_pa = dma_off(d, &d->dma->qh_head);
-    const uint32_t work_pa = dma_off(d, &d->dma->qh_work);
-    const uint32_t c_flag  = (speed != UsbSpeed::kHigh) ? (1u << 27) : 0u;
-    const uint32_t chars   = (static_cast<uint32_t>(addr) & 0x7Fu) |
-                             (0u << 8) |
-                             (ehci_eps(speed) << 12) |
-                             (1u << 14) | // DTC = 1
-                             ((static_cast<uint32_t>(max_pkt) & 0x7FFu) << 16) |
-                             c_flag;
-    EhciQh& w = d->dma->qh_work;
-    w.horiz_link   = abi::cpu_to_le32(head_pa | 2u);
-    w.ep_chars     = abi::cpu_to_le32(chars);
-    w.ep_caps      = abi::cpu_to_le32(1u << 30); // Mult = 1
-    w.cur_qtd      = 0u;
-    w.next_qtd     = abi::cpu_to_le32(dma_off(d, &d->dma->qtds[0]));
-    w.alt_next_qtd = abi::cpu_to_le32(1u);
-    w.token        = 0u;
-    w.buf[0] = w.buf[1] = w.buf[2] = w.buf[3] = w.buf[4] = 0u;
-    usb_mb();
-
-    d->dma->qh_head.horiz_link = abi::cpu_to_le32(work_pa | 2u);
-    usb_mb();
-
-    bool ok = false;
-    const uint32_t start_fr = r32(d->op, kEhciOpFrIndex) & 0x3FFFu;
-    for (uint32_t spin = 0; spin < 2000000u; ++spin) {
-        const uint32_t ltok = abi::le32_to_cpu(*reinterpret_cast<volatile uint32_t*>(&d->dma->qtds[last_idx].token));
-        const uint32_t wtok = abi::le32_to_cpu(*reinterpret_cast<volatile uint32_t*>(&d->dma->qh_work.token));
-        if ((wtok & 0x40u) != 0u) break; // Halted
-        if ((ltok & 0x80u) == 0u) {
-            ok = ((ltok & 0x7Cu) == 0u);
-            break;
-        }
-        const uint32_t cur_fr = r32(d->op, kEhciOpFrIndex) & 0x3FFFu;
-        if (((cur_fr - start_fr) & 0x3FFFu) >= 400u) break; // ~50 ms timeout
+    bool done = false;
+    for (uint32_t t = 0; t < 4096u + 500u; ++t) {
+        usb_mb();
+        done = !(peek(status.token) & kActive);
+        if (done || (peek(m.ctrl.token) & kHalted)) break;
+        if (t < 4096u) usb_delay(*hcd->ring, 1u); else usb_sleep_ms(*hcd->ring, 10u);
     }
+    // The control queue head is the first one after the list head.
+    m.head.horiz = m.ctrl.horiz;
+    d->async_advance();
+    if (!done || (peek(status.token) & kHalted)) return -1;
 
-    ehci_unlink_work_qh(d);
-    if (!ok) return -1;
-
-    if (dir_in && data && len > 0u) {
-        auto* dst = static_cast<uint8_t*>(data);
-        for (uint16_t i = 0; i < len; ++i) dst[i] = d->dma->data_buf[i];
+    if (setup.bmRequestType == 0x00u && setup.bRequest == kReqSetAddress) {
+        const uint32_t a = abi::le16_to_cpu(setup.wValue) & 0x7Fu;
+        d->tt_hub[a] = d->tt_hub[0];
+        d->tt_port[a] = d->tt_port[0];
     }
-    return static_cast<int32_t>(len);
-}
-
-int32_t ehci_intr_in(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint8_t ep_num,
-                     uint16_t max_pkt, uint8_t* toggle, void* buf, uint16_t len) {
-    auto* d = reinterpret_cast<EhciDev*>(hcd);
-    if (!buf || len == 0u || len > sizeof(d->dma->intr_buf)) return -1;
-    if (len > max_pkt) len = max_pkt;
-
-    const uint32_t dt = toggle ? (*toggle & 1u) : 0u;
-    EhciQtd& q = d->dma->qtds[0];
-    q.next_qtd     = abi::cpu_to_le32(1u);
-    q.alt_next_qtd = abi::cpu_to_le32(1u);
-    q.token        = abi::cpu_to_le32((dt << 31) | (static_cast<uint32_t>(len) << 16) | (3u << 10) | (1u << 8) | 0x80u);
-    q.buf[0]       = abi::cpu_to_le32(dma_off(d, d->dma->intr_buf));
-    q.buf[1] = q.buf[2] = q.buf[3] = q.buf[4] = 0u;
-
-    const uint32_t head_pa = dma_off(d, &d->dma->qh_head);
-    const uint32_t work_pa = dma_off(d, &d->dma->qh_work);
-    const uint32_t chars   = (static_cast<uint32_t>(addr) & 0x7Fu) |
-                             ((static_cast<uint32_t>(ep_num) & 0xFu) << 8) |
-                             (ehci_eps(speed) << 12) |
-                             (1u << 14) |
-                             ((static_cast<uint32_t>(max_pkt) & 0x7FFu) << 16);
-    EhciQh& w = d->dma->qh_work;
-    w.horiz_link   = abi::cpu_to_le32(head_pa | 2u);
-    w.ep_chars     = abi::cpu_to_le32(chars);
-    w.ep_caps      = abi::cpu_to_le32(1u << 30);
-    w.cur_qtd      = 0u;
-    w.next_qtd     = abi::cpu_to_le32(dma_off(d, &d->dma->qtds[0]));
-    w.alt_next_qtd = abi::cpu_to_le32(1u);
-    w.token        = 0u;
-    w.buf[0] = w.buf[1] = w.buf[2] = w.buf[3] = w.buf[4] = 0u;
-    usb_mb();
-
-    d->dma->qh_head.horiz_link = abi::cpu_to_le32(work_pa | 2u);
-    usb_mb();
-
-    // Poll up to ~3 ms (24 microframes) for Interrupt-IN data
-    const uint32_t start_fr = r32(d->op, kEhciOpFrIndex) & 0x3FFFu;
-    uint32_t final_tok = 0x80u;
-    for (uint32_t spin = 0; spin < 500000u; ++spin) {
-        final_tok = abi::le32_to_cpu(*reinterpret_cast<volatile uint32_t*>(&d->dma->qtds[0].token));
-        if ((final_tok & 0x80u) == 0u) break;
-        const uint32_t cur_fr = r32(d->op, kEhciOpFrIndex) & 0x3FFFu;
-        if (((cur_fr - start_fr) & 0x3FFFu) >= 24u) break;
-    }
-
-    ehci_unlink_work_qh(d);
-    // Re-read token after IAA drain so a transfer completed right on the boundary is never lost.
-    final_tok = abi::le32_to_cpu(*reinterpret_cast<volatile uint32_t*>(&d->dma->qtds[0].token));
-
-    if ((final_tok & 0x80u) != 0u) return 0; // NAK / idle
-    if ((final_tok & 0x7Cu) != 0u) return -1; // Error
-
-    if (toggle) *toggle ^= 1u;
-    const uint16_t rem = static_cast<uint16_t>((final_tok >> 16) & 0x7FFFu);
-    const uint16_t got = (rem <= len) ? static_cast<uint16_t>(len - rem) : 0u;
-    auto* dst = static_cast<uint8_t*>(buf);
-    const auto* src = reinterpret_cast<const volatile uint8_t*>(d->dma->intr_buf);
-    for (uint16_t i = 0; i < got && i < len; ++i) dst[i] = src[i];
+    const uint32_t left = len ? (peek(m.qtds[1].token) >> 16) & 0x7FFFu : 0u;
+    const uint32_t got = left <= len ? len - left : 0u;
+    if (is_in && got) __builtin_memcpy(data, d->data(), got);
     return static_cast<int32_t>(got);
 }
 
-int32_t ehci_bulk_xfer(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint8_t ep_num, bool is_in,
-                       uint16_t max_pkt, uint8_t* toggle, void* buf, uint32_t len) {
-    auto* d = reinterpret_cast<EhciDev*>(hcd);
-    if (len > 0 && !buf) return -1;
-    if (max_pkt == 0) max_pkt = 512u;
-    const uint32_t max_chunk = (max_pkt < sizeof(d->dma->data_buf)) ? max_pkt : static_cast<uint32_t>(sizeof(d->dma->data_buf));
-    const uint32_t pid_code = is_in ? 1u : 0u; // 1=IN, 0=OUT
-
-    const uint32_t head_pa = dma_off(d, &d->dma->qh_head);
-    const uint32_t work_pa = dma_off(d, &d->dma->qh_work);
-    const uint32_t chars   = (static_cast<uint32_t>(addr) & 0x7Fu) |
-                             ((static_cast<uint32_t>(ep_num) & 0xFu) << 8) |
-                             (ehci_eps(speed) << 12) |
-                             (1u << 14) |
-                             ((static_cast<uint32_t>(max_pkt) & 0x7FFu) << 16);
-
-    uint32_t done_bytes = 0;
-    auto* user_p = static_cast<uint8_t*>(buf);
-    while (done_bytes < len) {
-        const uint32_t chunk = (len - done_bytes > max_chunk) ? max_chunk : (len - done_bytes);
-        if (!is_in) {
-            for (uint32_t i = 0; i < chunk; ++i) d->dma->data_buf[i] = user_p[done_bytes + i];
-        }
-        const uint32_t dt = toggle ? (*toggle & 1u) : 0u;
-        EhciQtd& q = d->dma->qtds[0];
-        q.next_qtd     = abi::cpu_to_le32(1u);
-        q.alt_next_qtd = abi::cpu_to_le32(1u);
-        q.token        = abi::cpu_to_le32((dt << 31) | (chunk << 16) | (3u << 10) | (pid_code << 8) | 0x80u);
-        q.buf[0]       = abi::cpu_to_le32(dma_off(d, d->dma->data_buf));
-        q.buf[1] = q.buf[2] = q.buf[3] = q.buf[4] = 0u;
-
-        EhciQh& w = d->dma->qh_work;
-        w.horiz_link   = abi::cpu_to_le32(head_pa | 2u);
-        w.ep_chars     = abi::cpu_to_le32(chars);
-        w.ep_caps      = abi::cpu_to_le32(1u << 30);
-        w.cur_qtd      = 0u;
-        w.next_qtd     = abi::cpu_to_le32(dma_off(d, &d->dma->qtds[0]));
-        w.alt_next_qtd = abi::cpu_to_le32(1u);
-        w.token        = 0u;
-        w.buf[0] = w.buf[1] = w.buf[2] = w.buf[3] = w.buf[4] = 0u;
-        usb_mb();
-
-        d->dma->qh_head.horiz_link = abi::cpu_to_le32(work_pa | 2u);
-        usb_mb();
-
-        const uint32_t start_fr = r32(d->op, kEhciOpFrIndex) & 0x3FFFu;
-        uint32_t final_tok = 0x80u;
-        for (uint32_t spin = 0; spin < 2000000u; ++spin) {
-            final_tok = abi::le32_to_cpu(*reinterpret_cast<volatile uint32_t*>(&d->dma->qtds[0].token));
-            if ((final_tok & 0x80u) == 0u) break;
-            const uint32_t cur_fr = r32(d->op, kEhciOpFrIndex) & 0x3FFFu;
-            if (((cur_fr - start_fr) & 0x3FFFu) >= 800u) break;
-        }
-        ehci_unlink_work_qh(d);
-        final_tok = abi::le32_to_cpu(*reinterpret_cast<volatile uint32_t*>(&d->dma->qtds[0].token));
-
-        if ((final_tok & 0x80u) != 0u || (final_tok & 0x7Cu) != 0u) return -1;
-        if (toggle) *toggle ^= 1u;
-
-        const uint32_t rem = (final_tok >> 16) & 0x7FFFu;
-        const uint32_t got = (rem <= chunk) ? (chunk - rem) : 0u;
-        if (is_in) {
-            const auto* src = reinterpret_cast<const volatile uint8_t*>(d->dma->data_buf);
-            for (uint32_t i = 0; i < got && i < chunk; ++i) user_p[done_bytes + i] = src[i];
-        }
-        done_bytes += got;
-        if (got < chunk) break;
+// The queue ends in an inactive descriptor, which the next transfer fills and follows with a new one.
+void start_pipe(EhciHcd* d, UsbPipe* p) {
+    __builtin_memset(reinterpret_cast<void*>(p->hc_va), 0, kPipeMem);
+    PipeMem* m = mem(p);
+    p->hc_enq = 0;
+    EhciHcd::fill_qtd(m->td[0], kTerminate, 0u);
+    d->fill_qh(m->qh, p->dev_addr, p->speed, p->ep_num, p->max_pkt, false, p->is_intr);
+    m->qh.next = abi::cpu_to_le32(td_pa(p, 0));
+    const uint32_t pa = static_cast<uint32_t>(p->hc_pa);
+    if (!p->is_intr) {
+        d->link_async(m->qh, pa);
+        return;
     }
-    return static_cast<int32_t>(done_bytes);
+    // Interrupt queue heads form one list that the controller visits every eight frames.
+    m->qh.horiz = d->frames()[0];
+    usb_mb();
+    for (uint32_t i = 0; i < 1024u; i += 8u) d->frames()[i] = abi::cpu_to_le32(pa | kTypeQh);
+    usb_mb();
+}
+
+void unlink_pipe(EhciHcd* d, UsbPipe* p) {
+    PipeMem* m = mem(p);
+    const uint32_t link = abi::cpu_to_le32(static_cast<uint32_t>(p->hc_pa) | kTypeQh);
+    auto relink = [&](volatile uint32_t* at) { if (*at == link) *at = m->qh.horiz; };
+    if (p->is_intr) {
+        for (uint32_t i = 0; i < 1024u; i += 8u) relink(&d->frames()[i]);
+    } else {
+        relink(&d->sh->head.horiz);
+    }
+    for (UsbPipe* o = d->base.pipes; o; o = o->next) if (o != p && o->hc_va) relink(&mem(o)->qh.horiz);
+    usb_mb();
+    if (p->is_intr) usb_sleep_ms(*d->base.ring, 10u); else d->async_advance();
+}
+
+bool ehci_pipe_open(UsbHcd* hcd, UsbPipe* p) {
+    if (!p->ep_num || p->ep_num > 15u || p->dev_addr > 127u || p->slots + 1u > kMaxPipeTds || p->buf_size > 4u * kPage) return false;
+    p->hc_va = usb_dma_alloc(*hcd->ring, kPipeMem, &p->hc_pa, hcd->dma_limit);
+    if (!p->hc_va) return false;
+    start_pipe(self(hcd), p);
+    return true;
+}
+
+void ehci_pipe_queue(UsbHcd* /*hcd*/, UsbPipe* p, uint32_t n) {
+    PipeMem* m = mem(p);
+    UsbXfer& t = p->slot(n);
+    const uint32_t at = p->hc_enq, next = at + 1u == p->slots + 1u ? 0u : at + 1u;
+    p->hc_enq = next;
+    t.hw = at;
+    m->td[next].token = 0u;
+    EhciHcd::fill_qtd(m->td[at], td_pa(p, next), t.buf == kNoBuf ? 0u : static_cast<uint32_t>(p->data_pa(t.buf)));
+    usb_mb();
+    // The queue head keeps the data toggle.
+    *const_cast<volatile uint32_t*>(&m->td[at].token) =
+        abi::cpu_to_le32((t.len << 16) | (1u << 15) | (3u << 10) | ((p->is_in ? kPidIn : kPidOut) << 8) | kActive);
+    usb_mb();
+}
+
+void ehci_pipe_poll(UsbHcd* /*hcd*/, UsbPipe* p) {
+    while (p->done != p->tail) {
+        UsbXfer& x = p->slot(p->done);
+        const uint32_t tok = peek(mem(p)->td[x.hw].token);
+        if (tok & kActive) return;
+        usb_mb();
+        const uint32_t left = (tok >> 16) & 0x7FFFu;
+        const bool ok = !(tok & kHalted);
+        x.len = ok && left <= x.len ? x.len - left : 0u;
+        x.state = ok ? XferState::kDone : XferState::kError;
+        ++p->done;
+        if (!ok) return; // the endpoint stays halted until it is reset
+    }
+}
+
+bool ehci_pipe_reset(UsbHcd* hcd, UsbPipe* p) {
+    unlink_pipe(self(hcd), p);
+    start_pipe(self(hcd), p);
+    return true;
+}
+
+bool ehci_irq_enable(UsbHcd* hcd, uint32_t irq) {
+    if (!irq || usr::ring_call(*hcd->ring, usr::make_sqe(abi::OpCode::kIrqClaim, irq, 0, 0, 0, 215)) != 0) return false;
+    hcd->irq_id = irq;
+    self(hcd)->set(kOpSts, kStsInt);
+    self(hcd)->set(kOpIntr, kStsInt);
+    return true;
+}
+
+void ehci_irq_ack(UsbHcd* hcd) { self(hcd)->set(kOpSts, self(hcd)->reg(kOpSts) & kStsInt); }
+
+void halt(EhciHcd* d) {
+    d->set(kOpIntr, 0u);
+    d->set(kOpCmd, d->reg(kOpCmd) & ~kCmdRs);
+    for (uint32_t t = 0; t < 10u && !(d->reg(kOpSts) & kStsHch); ++t) usb_sleep_ms(*d->base.ring, 10u);
+    d->set(kOpCmd, kCmdReset);
+    for (uint32_t t = 0; t < 25u && (d->reg(kOpCmd) & kCmdReset); ++t) usb_sleep_ms(*d->base.ring, 10u);
+}
+
+void ehci_stop(UsbHcd* hcd) {
+    auto* d = self(hcd);
+    halt(d);
+    d->set(kOpCfgFlag, 0u); // ports go back to the companion controllers
+    usb_dma_free(d->va);
+    usr::free(d);
 }
 
 } // namespace
 
 UsbHcd* probe_ehci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
-    if (abi::pci_bar_va(pinfo, 0) == 0 || pinfo.prog_if != kProgIfEhci) return nullptr;
+    const uintptr_t mmio = abi::pci_bar_va(pinfo, 0);
+    if (mmio == 0 || pinfo.prog_if != kProgIfEhci) return nullptr;
+    auto cap32 = [&](uintptr_t off) { return abi::le32_to_cpu(*reinterpret_cast<volatile uint32_t*>(mmio + off)); };
+    const uint8_t caplen = *reinterpret_cast<volatile uint8_t*>(mmio);
+    const uint32_t hcsparams = cap32(0x04u), hccparams = cap32(0x08u);
+    const uint8_t ports = hcsparams & 0x0Fu;
+    if (caplen < 0x0Cu || ports == 0u || caplen + kOpPortSc + ports * 4u > pinfo.bar[0].map_size) return nullptr;
 
-    EhciDev& d = g_ehci;
-    d = EhciDev{};
-    d.mmio = abi::pci_bar_va(pinfo, 0);
-    const uint8_t caplen = r8(d.mmio, 0x00u);
-    if (caplen < 0x10u || caplen > 0x80u) return nullptr;
-    d.op = d.mmio + caplen;
-
-    const uint8_t n_ports = static_cast<uint8_t>(r32(d.mmio, 0x04u) & 0x0Fu);
-    if (n_ports == 0u) return nullptr;
-
-    // Allocate 4 KiB contiguous <4 GiB DMA page
-    uint64_t pa = 0;
-    const uintptr_t va = ehci_dma_va();
-    abi::Sqe sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, va, 4096u, 0, 212);
-    sqe.aux[0] = reinterpret_cast<uintptr_t>(&pa);
-    if (usr::ring_call(ring, sqe) != 0 || pa == 0 || pa + 4096u > 0xFFFFFFFFULL) return nullptr;
-
-    d.dma    = reinterpret_cast<EhciDmaPage*>(va);
-    d.dma_pa = static_cast<uint32_t>(pa);
-    auto* raw = reinterpret_cast<uint8_t*>(va);
-    for (size_t i = 0; i < 4096u; ++i) raw[i] = 0u;
+    auto* d = static_cast<EhciHcd*>(usr::malloc(sizeof(EhciHcd)));
+    if (!d) return nullptr;
+    *d = EhciHcd{};
+    d->base.ring = &ring;
+    d->op = mmio + caplen;
+    d->companions = (hcsparams >> 12) & 0x0Fu;
+    d->va = usb_dma_alloc(ring, 3u * kPage, &d->pa, d->base.dma_limit);
+    if (!d->va) {
+        usr::free(d);
+        return nullptr;
+    }
+    d->sh = reinterpret_cast<EhciShared*>(d->va + kPage);
 
     // Perform EHCI USBLEGSUP BIOS-to-OS handoff via PCI config space before HCRESET.
-    const uint32_t hccparams = r32(d.mmio, 0x08u);
-    const uint8_t eecp = static_cast<uint8_t>((hccparams >> 8) & 0xFFu);
+    const uint8_t eecp = static_cast<uint8_t>(hccparams >> 8);
     if (eecp >= 0x40u) {
         abi::Sqe hsq = usr::make_sqe(abi::OpCode::kDevMap, 0, 0, 0, abi::kDevMapEhciHandoff, 213);
         hsq.aux[0] = abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func);
         hsq.aux[1] = eecp;
         (void)usr::ring_call(ring, hsq);
     }
+    halt(d);
 
-    // Halt controller, then issue HCRESET
-    w32(d.op, kEhciOpCmd, r32(d.op, kEhciOpCmd) & ~kEhciCmdRs);
-    for (uint32_t spin = 0; spin < 200000u; ++spin) {
-        if ((r32(d.op, kEhciOpSts) & kEhciStsHch) != 0u) break;
+    for (uint32_t i = 0; i < 1024u; ++i) d->frames()[i] = abi::cpu_to_le32(kTerminate);
+    EhciQh& head = d->sh->head;
+    head.horiz    = abi::cpu_to_le32(d->phys(&head) | kTypeQh);
+    head.chars    = abi::cpu_to_le32((1u << 15) | (2u << 12) | (64u << 16)); // head of the reclamation list
+    head.caps     = abi::cpu_to_le32(1u << 30);
+    head.next     = abi::cpu_to_le32(kTerminate);
+    head.alt_next = abi::cpu_to_le32(kTerminate);
+    head.token    = abi::cpu_to_le32(kHalted);
+
+    d->set(kOpCtrlDsSeg, 0u);
+    d->set(kOpSts,       0x3Fu);
+    d->set(kOpPeriodic,  static_cast<uint32_t>(d->pa));
+    d->set(kOpAsyncAddr, d->phys(&head));
+    d->set(kOpCmd,       (1u << 16) | kCmdAse | kCmdPse | kCmdRs); // interrupt after at most one microframe
+    d->set(kOpCfgFlag,   1u);
+    for (uint32_t p = 0; p < ports; ++p) {
+        const uint32_t st = d->reg(kOpPortSc + p * 4u);
+        if (!(st & kPortPower)) d->set(kOpPortSc + p * 4u, (st & ~kPortW1c) | kPortPower);
     }
-    w32(d.op, kEhciOpCmd, kEhciCmdReset);
-    for (uint32_t spin = 0; spin < 200000u; ++spin) {
-        if ((r32(d.op, kEhciOpCmd) & kEhciCmdReset) == 0u) break;
-    }
 
-    // Initialize permanent reclamation head QH (H=1, self-looping, Halted)
-    const uint32_t head_pa = dma_off(&d, &d.dma->qh_head);
-    d.dma->qh_head.horiz_link   = abi::cpu_to_le32(head_pa | 2u);
-    d.dma->qh_head.ep_chars     = abi::cpu_to_le32((1u << 15) | (2u << 12) | (64u << 16)); // H=1, HS, MPS=64
-    d.dma->qh_head.ep_caps      = abi::cpu_to_le32(1u << 30);
-    d.dma->qh_head.next_qtd     = abi::cpu_to_le32(1u);
-    d.dma->qh_head.alt_next_qtd = abi::cpu_to_le32(1u);
-    d.dma->qh_head.token        = abi::cpu_to_le32(0x40u); // Halted
-    usb_mb();
-
-    w32(d.op, kEhciOpIntr,      0u);
-    w32(d.op, kEhciOpCtrlDsSeg, 0u);
-    w32(d.op, kEhciOpSts,       0x3Fu);
-    w32(d.op, kEhciOpAsyncAddr, head_pa);
-    w32(d.op, kEhciOpCmd,       (0x08u << 16) | kEhciCmdAse | kEhciCmdRs);
-    w32(d.op, kEhciOpCfgFlag,   1u); // Route all ports to EHCI
-    usb_delay(ring, 4u);
-
-    d.base.name         = "ehci-usb";
-    d.base.num_ports    = (n_ports <= 15u) ? n_ports : 15u;
-    d.base.port_reset   = ehci_port_reset;
-    d.base.control_xfer = ehci_control_xfer;
-    d.base.intr_in      = ehci_intr_in;
-    d.base.bulk_xfer    = ehci_bulk_xfer;
-    return &d.base;
+    UsbHcd& b = d->base;
+    b.name             = "ehci-usb";
+    b.num_ports        = ports;
+    b.max_ctrl         = kPage;
+    b.port_connected   = ehci_port_connected;
+    b.port_reset       = ehci_port_reset;
+    b.control_xfer     = ehci_control_xfer;
+    b.intr_in          = usb_intr_in;
+    b.bulk_xfer        = usb_bulk_xfer;
+    b.hub_child_attach = ehci_hub_child_attach;
+    b.pipe_open        = ehci_pipe_open;
+    b.pipe_queue       = ehci_pipe_queue;
+    b.pipe_poll        = ehci_pipe_poll;
+    b.pipe_reset       = ehci_pipe_reset;
+    b.irq_enable       = ehci_irq_enable;
+    b.irq_ack          = ehci_irq_ack;
+    b.stop             = ehci_stop;
+    return &b;
 }
 
 } // namespace usb

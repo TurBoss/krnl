@@ -376,6 +376,7 @@ bool stage_surfaces(Batch& b, const DrawSetup& s, uint32_t stage, const eu::Prog
     for (uint32_t i = 0; i < st.nbt; ++i) b.state[st.bt / 4 + i] = null_ss;
     if (fs)
         for (uint32_t i = 0; i < s.nrt && i < st.nbt; ++i) {
+            if (!s.rt[i].addr) continue; // unbound target keeps the null surface
             uint32_t* q = nullptr;
             const uint32_t off = b.alloc(64, 64, &q);
             if (!q) return false;

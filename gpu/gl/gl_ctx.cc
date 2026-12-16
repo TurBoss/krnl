@@ -1109,7 +1109,7 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     g.blend_src_rgb = g.blend_src_a = GL_ONE, g.blend_dst_rgb = g.blend_dst_a = GL_ZERO;
     g.color_ctrl = GL_SINGLE_COLOR;
     g.color_mat_mode = GL_AMBIENT_AND_DIFFUSE;
-    g.draw_buffer = double_buffer ? GL_BACK : GL_FRONT;
+    g.draw_bufs[0] = double_buffer ? GL_BACK : GL_FRONT;
     g.read_buffer = double_buffer ? GL_BACK : GL_FRONT;
     g.unpack_align = 4u;
     g.pack_align = 4u;
@@ -1529,8 +1529,8 @@ void glClear(GLbitfield mask) {
     if (!g.ready || !fb_draw_ok()) return;
     flush_tris();
     if (mask & GL_ACCUM_BUFFER_BIT) accum_clear();
-    uint32_t win_bos[2] = {};
-    const uint32_t nwin = g.bound_fbo ? 0u : window_draw_bos(g, g.draw_buffer, win_bos);
+    uint32_t win_bos[kMaxDrawBuffers] = {};
+    const uint32_t nwin = g.bound_fbo ? 0u : window_draw_bos(g, win_bos);
     if ((mask & GL_STENCIL_BUFFER_BIT) != 0u && !g.bound_fbo) ensure_z24s8();
     // Framebuffer objects and both window buffers always clear through the pipe, one window buffer when the clear
     // has to honour a scissor or write masks
@@ -1583,6 +1583,7 @@ void glClear(GLbitfield mask) {
         return;
     }
     for (uint32_t i = 0; (mask & GL_COLOR_BUFFER_BIT) != 0u && i < (g.bound_fbo ? 1u : nwin); ++i) {
+        if (!g.bound_fbo && !win_bos[i]) continue;
         cs_reserve(12u);
         cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::k3dClear, 3u));
         cs_push(g.bound_fbo ? active_color_bo(g) : win_bos[i]);
@@ -1954,7 +1955,8 @@ void glPushAttrib(GLbitfield mask) {
     s.blend_src_rgb = g.blend_src_rgb; s.blend_dst_rgb = g.blend_dst_rgb;
     s.blend_src_a = g.blend_src_a; s.blend_dst_a = g.blend_dst_a;
     s.blend_eq = g.blend_eq; s.blend_eq_alpha = g.blend_eq_alpha;
-    s.alpha_func = g.alpha_func; s.alpha_ref = g.alpha_ref; s.draw_buffer = g.draw_buffer;
+    s.alpha_func = g.alpha_func; s.alpha_ref = g.alpha_ref;
+    for (uint32_t i = 0; i < kMaxDrawBuffers; ++i) s.draw_bufs[i] = g.draw_bufs[i];
     for (int i = 0; i < 4; ++i) { s.blend_color[i] = g.blend_color[i]; s.clear_color[i] = g.clear_color[i]; }
     s.logic_op = g.logic_op;
     s.clear_rgb = g.clear_rgb;
@@ -2031,7 +2033,8 @@ void glPopAttrib() {
         g.blend_src_rgb = s.blend_src_rgb; g.blend_dst_rgb = s.blend_dst_rgb;
         g.blend_src_a = s.blend_src_a; g.blend_dst_a = s.blend_dst_a;
         g.blend_eq = s.blend_eq; g.blend_eq_alpha = s.blend_eq_alpha;
-        g.alpha_func = s.alpha_func; g.alpha_ref = s.alpha_ref; g.draw_buffer = s.draw_buffer;
+        g.alpha_func = s.alpha_func; g.alpha_ref = s.alpha_ref;
+        for (uint32_t i = 0; i < kMaxDrawBuffers; ++i) g.draw_bufs[i] = s.draw_bufs[i];
         fb_color_write();
         for (int i = 0; i < 4; ++i) { g.blend_color[i] = s.blend_color[i]; g.clear_color[i] = s.clear_color[i]; }
         g.logic_op = s.logic_op;
@@ -2099,7 +2102,7 @@ namespace {
 void present_front() {
     GlContext& g = ctx();
     if (!g.ready || !g.front_present || (g.double_buf && !g.front_drawn)) return;
-    g.front_drawn = draws_front(g.draw_buffer);
+    g.front_drawn = draws_front(g);
     cs_reserve(28u);
     cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::kPresent, 7u));
     cs_push(window_bo(g, GL_FRONT));
@@ -2389,13 +2392,15 @@ void glGetIntegerv(GLenum pname, GLint* params) {
     } else if (pname == GL_MAX_RENDERBUFFER_SIZE) {
         params[0] = static_cast<GLint>(max_tex_size());
     } else if (pname == GL_MAX_COLOR_ATTACHMENTS) {
-        params[0] = static_cast<GLint>(kMaxDrawBuffers);
+        params[0] = static_cast<GLint>(max_draw_buffers(g));
     } else if (pname == GL_MAX_SAMPLES) {
         params[0] = 0;
-    } else if (pname == GL_DRAW_BUFFER || pname == GL_DRAW_BUFFER0) {
+    } else if (pname == GL_DRAW_BUFFER) {
         params[0] = static_cast<GLint>(fb_draw_buffer(g));
-    } else if (pname > GL_DRAW_BUFFER0 && pname < GL_DRAW_BUFFER0 + 16u) {
-        params[0] = GL_NONE;
+    } else if (pname >= GL_DRAW_BUFFER0 && pname < GL_DRAW_BUFFER0 + 16u) {
+        // GL_DRAW_BUFFERi below GL_MAX_DRAW_BUFFERS (GL 2.1 table 6.21)
+        if (pname - GL_DRAW_BUFFER0 >= max_draw_buffers(g)) return set_err(GL_INVALID_ENUM);
+        params[0] = static_cast<GLint>(fb_draw_buffer(g, pname - GL_DRAW_BUFFER0));
     } else if (pname == GL_READ_BUFFER) {
         params[0] = static_cast<GLint>(fb_read_buffer(g));
     } else if (pname == GL_ARRAY_BUFFER_BINDING) {
@@ -5248,11 +5253,11 @@ void glPolygonOffset(GLfloat factor, GLfloat units) {
 }
 
 namespace {
-// Colour buffer selection: GL_NONE or COLOR_ATTACHMENT0 on framebuffer objects, front / back on the window
+// Colour buffer selection: GL_NONE or a colour attachment on framebuffer objects, front / back on the window
 bool color_buffer_ok(GLenum mode, bool fbo) {
     if (mode == GL_NONE) return true;
     if (mode >= GL_COLOR_ATTACHMENT0 && mode <= GL_COLOR_ATTACHMENT15) {
-        if (fbo && mode == GL_COLOR_ATTACHMENT0) return true;
+        if (fbo && mode - GL_COLOR_ATTACHMENT0 < max_draw_buffers(ctx())) return true;
         set_err(GL_INVALID_OPERATION);
         return false;
     }
@@ -5267,31 +5272,48 @@ bool color_buffer_ok(GLenum mode, bool fbo) {
 }
 } // namespace
 
+namespace {
+// Draw buffers of the bound draw framebuffer; the rest become GL_NONE
+void set_draw_buffers(GlContext& g, GlFbo* f, const GLenum* bufs, uint32_t n) {
+    flush_tris();
+    GLenum* d = f ? f->draw_bufs : g.draw_bufs;
+    for (uint32_t i = 0; i < kMaxDrawBuffers; ++i) d[i] = i < n ? bufs[i] : GL_NONE;
+    if (f) {
+        fb_update();
+    } else {
+        g.front_drawn |= draws_front(g);
+        g.state_dirty = true;
+        fb_color_write();
+    }
+}
+} // namespace
+
 void glDrawBuffer(GLenum mode) {
     if (gl_compile([=] { glDrawBuffer(mode); })) return;
     GlContext& g = ctx();
     GlFbo* f = find_fbo(g, g.bound_fbo);
     if (!color_buffer_ok(mode, f != nullptr)) return;
-    flush_tris();
-    if (f) {
-        f->draw_buf = mode;
-        fb_update();
-    } else {
-        g.draw_buffer = mode;
-        g.front_drawn |= draws_front(mode);
-        g.state_dirty = true;
-        fb_color_write();
-    }
+    const GLenum bufs[1] = {mode};
+    set_draw_buffers(g, f, bufs, 1u);
 }
 
-// Draw buffer list (GL 2.1 section 4.2.1); one colour output, so at most one buffer
+// Draw buffer list (GL 2.1 section 4.2.1): fragment colour i goes to bufs[i], gl_FragColor to all of them
 void glDrawBuffers(GLsizei n, const GLenum* bufs) {
     if (gl_compile_data(bufs, (n > 0 ? static_cast<size_t>(n) : 0u) * sizeof(GLenum), [=](const void* d_) { glDrawBuffers(n, static_cast<const GLenum*>(d_)); })) return;
-    if (n < 0 || static_cast<uint32_t>(n) > kMaxDrawBuffers) return set_err(GL_INVALID_VALUE);
-    const GLenum b = n && bufs ? bufs[0] : GL_NONE;
-    if (b == GL_FRONT || b == GL_BACK || b == GL_LEFT || b == GL_RIGHT || b == GL_FRONT_AND_BACK)
-        return set_err(GL_INVALID_ENUM);
-    glDrawBuffer(b);
+    GlContext& g = ctx();
+    if (n < 0 || static_cast<uint32_t>(n) > max_draw_buffers(g)) return set_err(GL_INVALID_VALUE);
+    if (n && !bufs) return;
+    GlFbo* f = find_fbo(g, g.bound_fbo);
+    for (GLsizei i = 0; i < n; ++i) {
+        const GLenum b = bufs[i];
+        // Buffers that name several colour buffers are not accepted, nor one buffer twice
+        if (b == GL_FRONT || b == GL_BACK || b == GL_LEFT || b == GL_RIGHT || b == GL_FRONT_AND_BACK)
+            return set_err(GL_INVALID_ENUM);
+        if (!color_buffer_ok(b, f != nullptr)) return;
+        for (GLsizei k = 0; k < i; ++k)
+            if (b != GL_NONE && bufs[k] == b) return set_err(GL_INVALID_OPERATION);
+    }
+    set_draw_buffers(g, f, bufs, static_cast<uint32_t>(n));
 }
 
 void glReadBuffer(GLenum mode) {

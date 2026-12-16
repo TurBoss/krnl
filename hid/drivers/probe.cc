@@ -23,7 +23,7 @@ uint16_t parse_hex_n(const char* s, int digs) {
 
 } // namespace
 
-HidDev* probe_hid(abi::IoRing& ring) {
+HidDev* probe_hid(abi::IoRing& ring, uint32_t pid) {
     // 0. Prefer an already-running isolated USB HID driver (e.g. /ext2/drv/xhci-drv).
     if (HidDev* ipc = probe_hid_ipc(ring)) return ipc;
 
@@ -71,11 +71,7 @@ HidDev* probe_hid(abi::IoRing& ring) {
                                                    sizeof(pinfo), 3, 109);
                         q.aux[0] = abi::pci_encode_bdf(bus, slot, func);
                         if (usr::ring_call(ring, q) == 0 && pinfo.present) {
-                            if (pinfo.prog_if == usb::kProgIfXhci) {
-                                if (HidDev* d = probe_xhci_pci(ring, pinfo)) return d;
-                            } else {
-                                if (HidDev* d = usb::probe_usb_hid_pci(ring, pinfo)) return d;
-                            }
+                            if (HidDev* d = usb::probe_usb_hid_pci(ring, pinfo, pid)) return d;
                         }
                         break;
                     }

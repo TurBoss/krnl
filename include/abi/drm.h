@@ -210,7 +210,8 @@ enum class GpuCmdOp : uint16_t {
     kPipeShaderDestroy  = 0x0201, // [hdr, id]
     kPipeBindShaders    = 0x0202, // [hdr, vs_id, fs_id]
     kPipeSetTargets     = 0x0203, // [hdr, ncolor (0..8), zs_handle (kPipeNone), zs_level, zs_layer,
-                                  //  (color_handle, level, layer) * ncolor]; layer = array layer, cube face or 3D slice
+                                  //  (color_handle, level, layer) * ncolor]; layer = array layer, cube face or 3D slice;
+                                  //  a kPipeNone colour handle leaves target i unbound; FS colour i goes to target i
     kPipeSetViewport    = 0x0204, // [hdr, x, y, w, h (f32, h < 0 flips), znear, zfar (f32)]
     kPipeSetScissor     = 0x0205, // [hdr, enable, x, y, w, h]
     kPipeSetBlend       = 0x0206, // [hdr, rt, enable, src_rgb, dst_rgb, eq_rgb, src_a, dst_a, eq_a, color_mask]

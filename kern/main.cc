@@ -964,7 +964,7 @@ constexpr size_t kMaxBinds = 8;
 constexpr size_t kMaxTaskBinds = 8;
 constexpr size_t kServiceQueueCap = 16;
 constexpr size_t kMaxPipes = 32;
-constexpr size_t kPipeBufCap = 256;
+constexpr size_t kPipePages = 4; // a write of up to 4 KiB has to fit
 
 struct Pipe {
     bool active;
@@ -973,7 +973,12 @@ struct Pipe {
     uint32_t head;
     uint32_t tail;
     uint32_t passed_shm;
-    uint8_t buf[kPipeBufCap];
+    uint8_t* buf;
+    hal::PhysAddr pa;
+    uint32_t cap;       // power of two
+
+    uint32_t used() const { return tail - head; }
+    uint32_t space() const { return cap - used(); }
 };
 
 struct NamespaceBind {
@@ -1499,6 +1504,41 @@ void wake_pipe_waiters(uint8_t pipe_idx, uint8_t dir) {
             kick_idle_cpu_for(i);
         }
     }
+}
+
+bool pipe_init(Pipe& p) {
+    p = Pipe{};
+    size_t pages = kPipePages;
+    while (!(p.pa = g_pmm.alloc_contiguous(pages))) {
+        if (pages == 1) return false;
+        pages /= 2;
+    }
+    p.buf = reinterpret_cast<uint8_t*>(kern::PageHeap::direct_base + static_cast<uintptr_t>(p.pa));
+    p.cap = static_cast<uint32_t>(pages * kern::Pmm::kPageSize);
+    p.read_open = p.write_open = 1;
+    p.active = true;
+    return true;
+}
+
+void pipe_free(Pipe& p) {
+    g_pmm.free_contiguous(p.pa, p.cap / kern::Pmm::kPageSize);
+    p = Pipe{};
+}
+
+void close_pipe_end(uint32_t idx, bool writer) {
+    if (idx >= kMaxPipes || !g_pipes[idx].active) return;
+    Pipe& p = g_pipes[idx];
+    uint32_t& open = writer ? p.write_open : p.read_open;
+    if (open > 0) --open;
+    wake_pipe_waiters(static_cast<uint8_t>(idx), 0);
+    if (p.read_open == 0 && p.write_open == 0) pipe_free(p);
+}
+
+// Closes the pipe ends behind a pipe or socket pair descriptor.
+void close_pipe_fd(const FdEntry& fd) {
+    if (fd.kind == FdKind::kPipeRead || fd.kind == FdKind::kSocket) close_pipe_end(fd.service_idx, false);
+    if (fd.kind == FdKind::kPipeWrite) close_pipe_end(fd.service_idx, true);
+    if (fd.kind == FdKind::kSocket) close_pipe_end(fd.server_fid, true);
 }
 
 void wake_task_waiters(uint32_t exited_tid) {
@@ -2753,7 +2793,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                     (d.cls == abi::kPciClassNetwork && (t->caps & kCapNet) != 0) ||
                     (d.cls == abi::kPciClassDisplay && (t->caps & kCapConsole) != 0) ||
                     (d.cls == abi::kPciClassMultimedia && (t->caps & kCapConsole) != 0) ||
-                    (d.cls == 0x0Cu && d.sub == 0x03u && (t->caps & (kCapConsole | kCapBlk)) != 0) ||
+                    (d.cls == 0x0Cu && d.sub == 0x03u && (t->caps & (kCapConsole | kCapBlk | kCapNet)) != 0) ||
                     (d.vendor == abi::kPciVendVirtio && d.device == abi::kPciDevVirtioInpModern &&
                      (t->caps & kCapConsole) != 0) ||
                     (d.vendor == abi::kPciVendVirtio && (d.device == 0x1009u || d.device == 0x1049u) &&
@@ -2833,7 +2873,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             }
             src_va = sva + static_cast<hal::VirtAddr>(sqe.offset);
         }
-        const uint32_t avail = kPipeBufCap - (p.tail - p.head);
+        const uint32_t avail = p.space();
         if (n > avail) n = avail;
         if (n == 0) {
             // A producer may fill the pipe before the shell has spawned the
@@ -2846,19 +2886,15 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             }
             return abi::kErrAgain;
         }
-        uint8_t tmp[128];
         uint32_t done = 0;
         while (done < n) {
-            uint32_t chunk = n - done;
-            if (chunk > sizeof(tmp)) chunk = sizeof(tmp);
-            if (!copy_from_user(tmp, src_va + done, chunk)) {
+            const uint32_t at = p.tail & (p.cap - 1u);
+            const uint32_t chunk = n - done < p.cap - at ? n - done : p.cap - at;
+            if (!copy_from_user(p.buf + at, src_va + done, chunk)) {
                 if (done == 0) return abi::kErrPerm;
                 break;
             }
-            for (uint32_t i = 0; i < chunk; ++i) {
-                p.buf[p.tail % kPipeBufCap] = tmp[i];
-                ++p.tail;
-            }
+            p.tail += chunk;
             done += chunk;
         }
         if (fd.kind == FdKind::kSocket && !use_shm && sqe.aux[0] != 0) {
@@ -3055,15 +3091,11 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             dst_va = sva + static_cast<hal::VirtAddr>(sqe.offset);
         }
         if (n > avail) n = avail;
-        uint8_t tmp[128];
         uint32_t done = 0;
         while (done < n) {
-            uint32_t chunk = n - done;
-            if (chunk > sizeof(tmp)) chunk = sizeof(tmp);
-            for (uint32_t i = 0; i < chunk; ++i) {
-                tmp[i] = p.buf[(p.head + i) % kPipeBufCap];
-            }
-            if (!copy_to_user(dst_va + done, tmp, chunk)) {
+            const uint32_t at = p.head & (p.cap - 1u);
+            const uint32_t chunk = n - done < p.cap - at ? n - done : p.cap - at;
+            if (!copy_to_user(dst_va + done, p.buf + at, chunk)) {
                 if (done > 0) wake_pipe_waiters(fd.service_idx, 2);
                 return (done > 0) ? static_cast<int32_t>(done) : abi::kErrPerm;
             }
@@ -4008,33 +4040,8 @@ int32_t handle_close(Task* t, const abi::Sqe& sqe) {
         return abi::kErrBadFd;
     }
     const FdEntry& fd = t->fds[sqe.handle];
-    if (fd.kind == FdKind::kPipeRead && fd.service_idx < kMaxPipes && g_pipes[fd.service_idx].active) {
-        if (g_pipes[fd.service_idx].read_open > 0) --g_pipes[fd.service_idx].read_open;
-        wake_pipe_waiters(fd.service_idx, 0);
-        if (g_pipes[fd.service_idx].read_open == 0 && g_pipes[fd.service_idx].write_open == 0) {
-            g_pipes[fd.service_idx].active = false;
-        }
-    } else if (fd.kind == FdKind::kPipeWrite && fd.service_idx < kMaxPipes && g_pipes[fd.service_idx].active) {
-        if (g_pipes[fd.service_idx].write_open > 0) --g_pipes[fd.service_idx].write_open;
-        wake_pipe_waiters(fd.service_idx, 0);
-        if (g_pipes[fd.service_idx].read_open == 0 && g_pipes[fd.service_idx].write_open == 0) {
-            g_pipes[fd.service_idx].active = false;
-        }
-    } else if (fd.kind == FdKind::kSocket) {
-        if (fd.service_idx < kMaxPipes && g_pipes[fd.service_idx].active) {
-            if (g_pipes[fd.service_idx].read_open > 0) --g_pipes[fd.service_idx].read_open;
-            wake_pipe_waiters(fd.service_idx, 0);
-            if (g_pipes[fd.service_idx].read_open == 0 && g_pipes[fd.service_idx].write_open == 0) {
-                g_pipes[fd.service_idx].active = false;
-            }
-        }
-        if (fd.server_fid < kMaxPipes && g_pipes[fd.server_fid].active) {
-            if (g_pipes[fd.server_fid].write_open > 0) --g_pipes[fd.server_fid].write_open;
-            wake_pipe_waiters(static_cast<uint8_t>(fd.server_fid), 0);
-            if (g_pipes[fd.server_fid].read_open == 0 && g_pipes[fd.server_fid].write_open == 0) {
-                g_pipes[fd.server_fid].active = false;
-            }
-        }
+    if (fd.kind == FdKind::kPipeRead || fd.kind == FdKind::kPipeWrite || fd.kind == FdKind::kSocket) {
+        close_pipe_fd(fd);
     } else if (fd.kind == FdKind::kService) {
         notify_service_close(*t, sqe.handle);
     } else if (fd.kind == FdKind::kDevKcons) {
@@ -4102,7 +4109,7 @@ int32_t handle_poll(Task* t, const abi::Sqe& sqe) {
             if (p.write_open == 0) rev |= abi::kPollHup;
         } else if (fd.kind == FdKind::kPipeWrite && fd.service_idx < kMaxPipes && g_pipes[fd.service_idx].active) {
             const Pipe& p = g_pipes[fd.service_idx];
-            if (kPipeBufCap - (p.tail - p.head) > 0) rev |= abi::kPollOut;
+            if (p.space() > 0) rev |= abi::kPollOut;
             if (p.read_open == 0) rev |= abi::kPollHup;
         } else if (fd.kind == FdKind::kSocket) {
             if (fd.service_idx < kMaxPipes && g_pipes[fd.service_idx].active) {
@@ -4112,25 +4119,10 @@ int32_t handle_poll(Task* t, const abi::Sqe& sqe) {
             }
             if (fd.server_fid < kMaxPipes && g_pipes[fd.server_fid].active) {
                 const Pipe& out_p = g_pipes[fd.server_fid];
-                if (kPipeBufCap - (out_p.tail - out_p.head) > 0 && out_p.read_open > 0) rev |= abi::kPollOut;
+                if (out_p.space() > 0 && out_p.read_open > 0) rev |= abi::kPollOut;
                 if (out_p.read_open == 0) rev |= abi::kPollHup;
             }
-        } else if (fd.kind == FdKind::kSocket) {
-        if (fd.service_idx < kMaxPipes && g_pipes[fd.service_idx].active) {
-            if (g_pipes[fd.service_idx].read_open > 0) --g_pipes[fd.service_idx].read_open;
-            wake_pipe_waiters(fd.service_idx, 0);
-            if (g_pipes[fd.service_idx].read_open == 0 && g_pipes[fd.service_idx].write_open == 0) {
-                g_pipes[fd.service_idx].active = false;
-            }
-        }
-        if (fd.server_fid < kMaxPipes && g_pipes[fd.server_fid].active) {
-            if (g_pipes[fd.server_fid].write_open > 0) --g_pipes[fd.server_fid].write_open;
-            wake_pipe_waiters(static_cast<uint8_t>(fd.server_fid), 0);
-            if (g_pipes[fd.server_fid].read_open == 0 && g_pipes[fd.server_fid].write_open == 0) {
-                g_pipes[fd.server_fid].active = false;
-            }
-        }
-    } else if (fd.kind == FdKind::kService && fd.service_idx < kMaxServices && g_services[fd.service_idx].active) {
+        } else if (fd.kind == FdKind::kService && fd.service_idx < kMaxServices && g_services[fd.service_idx].active) {
             rev |= abi::kPollIn;
             if (g_services[fd.service_idx].tail - g_services[fd.service_idx].head < kServiceQueueCap) {
                 rev |= abi::kPollOut;
@@ -4160,17 +4152,16 @@ int32_t handle_pipe(Task* t, const abi::Sqe& sqe) {
                 t->fds[rfd].kind = FdKind::kNone;
                 return wfd;
             }
-            g_pipes[i].active = true;
-            g_pipes[i].read_open = 1;
-            g_pipes[i].write_open = 1;
-            g_pipes[i].head = 0;
-            g_pipes[i].tail = 0;
-            g_pipes[i].passed_shm = 0;
+            if (!pipe_init(g_pipes[i])) {
+                t->fds[rfd].kind = FdKind::kNone;
+                t->fds[wfd].kind = FdKind::kNone;
+                return abi::kErrNoMem;
+            }
             const int32_t pair[2] = {rfd, wfd};
             if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), pair, sizeof(pair))) {
                 t->fds[rfd].kind = FdKind::kNone;
                 t->fds[wfd].kind = FdKind::kNone;
-                g_pipes[i].active = false;
+                pipe_free(g_pipes[i]);
                 return abi::kErrPerm;
             }
             return abi::kErrOk;
@@ -4198,22 +4189,19 @@ int32_t handle_socketpair(Task* t, const abi::Sqe& sqe) {
         t->fds[fd0].kind = FdKind::kNone;
         return fd1;
     }
-    const size_t idxs[2] = {pa, pb};
-    for (size_t k = 0; k < 2; ++k) {
-        const size_t idx = idxs[k];
-        g_pipes[idx].active = true;
-        g_pipes[idx].read_open = 1;
-        g_pipes[idx].write_open = 1;
-        g_pipes[idx].head = 0;
-        g_pipes[idx].tail = 0;
-        g_pipes[idx].passed_shm = 0;
+    const bool first = pipe_init(g_pipes[pa]);
+    if (!first || !pipe_init(g_pipes[pb])) {
+        if (first) pipe_free(g_pipes[pa]);
+        t->fds[fd0].kind = FdKind::kNone;
+        t->fds[fd1].kind = FdKind::kNone;
+        return abi::kErrNoMem;
     }
     const int32_t pair[2] = {fd0, fd1};
     if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), pair, sizeof(pair))) {
         t->fds[fd0].kind = FdKind::kNone;
         t->fds[fd1].kind = FdKind::kNone;
-        g_pipes[pa].active = false;
-        g_pipes[pb].active = false;
+        pipe_free(g_pipes[pa]);
+        pipe_free(g_pipes[pb]);
         return abi::kErrPerm;
     }
     return abi::kErrOk;
@@ -4617,7 +4605,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                     (d.cls == abi::kPciClassNetwork && (t->caps & kCapNet) != 0) ||
                     (d.cls == abi::kPciClassDisplay && (t->caps & kCapConsole) != 0) ||
                     (d.cls == abi::kPciClassMultimedia && (t->caps & kCapConsole) != 0) ||
-                    (d.cls == 0x0Cu && d.sub == 0x03u && (t->caps & (kCapConsole | kCapBlk)) != 0) ||
+                    (d.cls == 0x0Cu && d.sub == 0x03u && (t->caps & (kCapConsole | kCapBlk | kCapNet)) != 0) ||
                     (d.vendor == abi::kPciVendVirtio && d.device == abi::kPciDevVirtioInpModern &&
                      (t->caps & kCapConsole) != 0) ||
                     (d.vendor == abi::kPciVendVirtio && (d.device == 0x1009u || d.device == 0x1049u) &&
@@ -5419,33 +5407,8 @@ Task* find_task_by_id(uint32_t tid) {
 void close_task_fds(Task& t) {
     for (size_t i = 0; i < kMaxFds; ++i) {
         const FdEntry& fd = t.fds[i];
-        if (fd.kind == FdKind::kPipeRead && fd.service_idx < kMaxPipes && g_pipes[fd.service_idx].active) {
-            if (g_pipes[fd.service_idx].read_open > 0) --g_pipes[fd.service_idx].read_open;
-            wake_pipe_waiters(fd.service_idx, 0);
-            if (g_pipes[fd.service_idx].read_open == 0 && g_pipes[fd.service_idx].write_open == 0) {
-                g_pipes[fd.service_idx].active = false;
-            }
-        } else if (fd.kind == FdKind::kPipeWrite && fd.service_idx < kMaxPipes && g_pipes[fd.service_idx].active) {
-            if (g_pipes[fd.service_idx].write_open > 0) --g_pipes[fd.service_idx].write_open;
-            wake_pipe_waiters(fd.service_idx, 0);
-            if (g_pipes[fd.service_idx].read_open == 0 && g_pipes[fd.service_idx].write_open == 0) {
-                g_pipes[fd.service_idx].active = false;
-            }
-        } else if (fd.kind == FdKind::kSocket) {
-            if (fd.service_idx < kMaxPipes && g_pipes[fd.service_idx].active) {
-                if (g_pipes[fd.service_idx].read_open > 0) --g_pipes[fd.service_idx].read_open;
-                wake_pipe_waiters(fd.service_idx, 0);
-                if (g_pipes[fd.service_idx].read_open == 0 && g_pipes[fd.service_idx].write_open == 0) {
-                    g_pipes[fd.service_idx].active = false;
-                }
-            }
-            if (fd.server_fid < kMaxPipes && g_pipes[fd.server_fid].active) {
-                if (g_pipes[fd.server_fid].write_open > 0) --g_pipes[fd.server_fid].write_open;
-                wake_pipe_waiters(static_cast<uint8_t>(fd.server_fid), 0);
-                if (g_pipes[fd.server_fid].read_open == 0 && g_pipes[fd.server_fid].write_open == 0) {
-                    g_pipes[fd.server_fid].active = false;
-                }
-            }
+        if (fd.kind == FdKind::kPipeRead || fd.kind == FdKind::kPipeWrite || fd.kind == FdKind::kSocket) {
+            close_pipe_fd(fd);
         } else if (fd.kind == FdKind::kService) {
             notify_service_close(t, i);
         } else if (fd.kind == FdKind::kDevKcons) {

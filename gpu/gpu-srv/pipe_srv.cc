@@ -209,9 +209,12 @@ bool surface(const fb::FbDev* dev, uint32_t pid, uint32_t handle, bool depth, ui
 // Re-resolves every bound handle; objects may have been closed since binding.
 int32_t resolve(fb::FbDev* dev, PipeClient& pc, uint32_t pid, bool draw, bool indexed = false, bool force_sw = false) {
     pipe::State& st = pc.st;
-    for (uint32_t i = 0; i < st.ncolor; ++i)
-        if (!surface(dev, pid, pc.color_h[i], false, pc.color_level[i], pc.color_layer[i], st.color[i]))
+    for (uint32_t i = 0; i < st.ncolor; ++i) {
+        st.color[i] = {};
+        if (pc.color_h[i] != kPipeNone &&
+            !surface(dev, pid, pc.color_h[i], false, pc.color_level[i], pc.color_layer[i], st.color[i]))
             return abi::kErrInval;
+    }
     st.zs = {};
     if (pc.zs_h != kPipeNone && !surface(dev, pid, pc.zs_h, true, pc.zs_level, pc.zs_layer, st.zs))
         return abi::kErrInval;

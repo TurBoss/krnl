@@ -67,17 +67,16 @@ int32_t usb_audio_write_pcm(SndDev* self, abi::IoRing& /*ring*/, const void* pcm
 
 } // namespace
 
-SndDev* probe_usb_audio_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
-    usb::UsbHcd* hcd = nullptr;
-    if (pinfo.prog_if == usb::kProgIfOhci)      hcd = usb::probe_ohci_pci(ring, pinfo);
-    else if (pinfo.prog_if == usb::kProgIfUhci) hcd = usb::probe_uhci_pci(ring, pinfo);
-    else if (pinfo.prog_if == usb::kProgIfEhci) hcd = usb::probe_ehci_pci(ring, pinfo);
-    else if (pinfo.prog_if == usb::kProgIfXhci) hcd = usb::probe_xhci_pci(ring, pinfo);
-    else return nullptr;
-    if (!hcd || !hcd->isoc_out) return nullptr;
-
+SndDev* probe_usb_audio_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo, uint32_t pid) {
+    // One device, and only OHCI and UHCI have isochronous transfers.
+    if (g_usb_audio.bus.hcd || (pinfo.prog_if != usb::kProgIfOhci && pinfo.prog_if != usb::kProgIfUhci)) return nullptr;
+    usb::UsbHcd* hcd = usb::open_controller(ring, pinfo, pid);
+    if (!hcd) return nullptr;
     usb::UsbBus bus{};
-    if (!usb::enumerate_bus(hcd, ring, &bus) || !bus.audio.present) return nullptr;
+    if (!hcd->isoc_out || !usb::enumerate_bus(hcd, ring, &bus) || !bus.audio.present) {
+        usb::close_controller(hcd);
+        return nullptr;
+    }
 
     const auto& ep = bus.audio;
     uint16_t mps0 = 64u;
@@ -93,8 +92,10 @@ SndDev* probe_usb_audio_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     set_if.wIndex        = abi::cpu_to_le16(ep.iface_num);
     set_if.wLength       = 0u;
     if (hcd->control_xfer(hcd, ep.dev_addr, ep.speed, mps0, set_if, nullptr, 0u) < 0) {
+        usb::close_controller(hcd);
         return nullptr;
     }
+    usb::keep_controller(hcd, "snd-srv");
 
     // 2. Best-effort UAC1 SET_CUR Sampling Frequency Control on the isochronous OUT endpoint
     uint8_t freq3[3] = {
