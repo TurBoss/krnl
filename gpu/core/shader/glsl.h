@@ -206,7 +206,8 @@ struct Attribute {
     GlType type = GlType::kNone;
     uint8_t location = 0, locs = 1; // locs consecutive locations (matrix columns, array elements)
     uint8_t array = 1;              // elements of an array (GLSL 1.50)
-    bool builtin = false;
+    bool builtin = false;           // locs 0: gl_VertexID or gl_InstanceID, without a location
+    bool is_array = false;
 };
 
 // User-defined fragment output; element k of an array is draw buffer location + k
@@ -256,7 +257,8 @@ constexpr uint32_t kPrgPointSize = 1u << 0, kPrgClipVertex = 1u << 1, kPrgDiscar
                    kPrgFragDepth = 1u << 3, kPrgFragData = 1u << 4,
                    kPrgVertexId = 1u << 5,     // reads gl_VertexID, which counts from the first array element
                    kPrgClipDistance = 1u << 6, // writes gl_ClipDistance[0..clip_distances-1]
-                   kPrgUpperLeft = 1u << 7;    // gl_FragCoord.y counts from the top (layout(origin_upper_left))
+                   kPrgUpperLeft = 1u << 7,    // gl_FragCoord.y counts from the top (layout(origin_upper_left))
+                   kPrgPrimitiveId = 1u << 8;  // the fragment shader reads gl_PrimitiveID
 
 struct Program {
     bool ok = false;
