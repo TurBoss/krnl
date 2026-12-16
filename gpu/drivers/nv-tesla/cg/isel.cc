@@ -872,23 +872,24 @@ bool Isel::prepass() {
         p_.img_slot[k++] = static_cast<uint8_t>(slot++);
     }
 
-    // Outputs needing a zero start value: not definitely written at top level before control flow / reads
+    // Outputs needing a zero start value: components observed (read, emitted, stored at an exit) before a definite
+    // write, one outside any IF / LOOP without relative addressing
     {
         Vec<uint8_t> seen;
         if (!seen.resize(m_.outputs.size())) return fail("out of memory");
-        bool straight = true;
+        auto observe = [&]() {
+            for (uint32_t o = 0; o < m_.outputs.size(); ++o) out_init_[o] |= static_cast<uint8_t>(0xf & ~seen[o]);
+        };
+        int depth = 0;
         for (const Inst& in : m_.code) {
-            const OpClass cls = op_info(in.op).cls;
             for (const auto& s : in.src)
                 if (s.file == File::kOutput) out_init_[s.index] |= static_cast<uint8_t>(0xf & ~seen[s.index]);
-            if (in.op == Op::kEmit) // stores every output
-                for (uint32_t o = 0; o < m_.outputs.size(); ++o) out_init_[o] |= static_cast<uint8_t>(0xf & ~seen[o]);
-            if (cls == OpClass::kCtl && in.op != Op::kNop && in.op != Op::kEmit && in.op != Op::kEndPrim) straight = false;
-            if (in.dst.file == File::kOutput) {
-                if (!straight || in.dst.rel != kNoRel) out_init_[in.dst.index] |= static_cast<uint8_t>(in.dst.mask & ~seen[in.dst.index]);
-                seen[in.dst.index] |= in.dst.mask;
-            }
+            if (in.op == Op::kEmit || in.op == Op::kRet) observe();
+            if (in.op == Op::kIf || in.op == Op::kLoop) ++depth;
+            if (in.op == Op::kEndIf || in.op == Op::kEndLoop) --depth;
+            if (in.dst.file == File::kOutput && depth == 0 && in.dst.rel == kNoRel) seen[in.dst.index] |= in.dst.mask;
         }
+        observe();
     }
     // Vertex results go to o[] as they are computed unless the program reads them back (Mesa nv50 writes o[] directly)
     if (!out_direct_.resize(m_.outputs.size())) return fail("out of memory");
