@@ -26,6 +26,8 @@ inline uint32_t fbits(float f) {
 inline float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
 inline float minf(float a, float b) { return a < b ? a : b; }
 inline float maxf(float a, float b) { return a > b ? a : b; }
+inline uint64_t minu(uint64_t a, uint64_t b) { return a < b ? a : b; }
+inline uint64_t maxu(uint64_t a, uint64_t b) { return a > b ? a : b; }
 
 // Round to nearest through int32: 32-bit ppc lacks the 64-bit float conversion helpers.
 inline float roundf_(float v) {
@@ -461,16 +463,29 @@ template <class SF_CLIP_VIEWPORT> SF_CLIP_VIEWPORT sf_viewport(const DrawSetup& 
     return vp;
 }
 
-template <class SCISSOR_RECT> SCISSOR_RECT scissor_rect(const DrawSetup& s) {
+// viewport: also cut at the viewport, as the guardband is larger and the extents test only exists since Gen8
+template <class SCISSOR_RECT> SCISSOR_RECT scissor_rect(const DrawSetup& s, bool viewport = false) {
+    uint64_t x0 = 0, y0 = 0, x1 = 0x10000, y1 = 0x10000; // x1, y1 exclusive
+    if (s.scissor_en) {
+        x0 = s.scissor.x, y0 = s.scissor.y;
+        x1 = minu(x1, x0 + s.scissor.w), y1 = minu(y1, y0 + s.scissor.h);
+    }
+    if (viewport) {
+        auto first = [](float v) { // pixel with its centre at or behind v
+            v = clampf(v, 0.0f, 65536.0f);
+            const auto n = static_cast<uint32_t>(v);
+            return uint64_t{n} + (v - static_cast<float>(n) > 0.5f);
+        };
+        const P::Viewport& v = s.vp;
+        x0 = maxu(x0, first(minf(v.x, v.x + v.w))), x1 = minu(x1, first(maxf(v.x, v.x + v.w)));
+        y0 = maxu(y0, first(minf(v.y, v.y + v.h))), y1 = minu(y1, first(maxf(v.y, v.y + v.h)));
+    }
     SCISSOR_RECT sc;
-    if (s.scissor_en && s.scissor.w && s.scissor.h) {
-        const uint64_t x1 = uint64_t{s.scissor.x} + s.scissor.w - 1, y1 = uint64_t{s.scissor.y} + s.scissor.h - 1;
-        sc.ScissorRectangleXMin = s.scissor.x > 0xffff ? 0xffff : s.scissor.x;
-        sc.ScissorRectangleYMin = s.scissor.y > 0xffff ? 0xffff : s.scissor.y;
-        sc.ScissorRectangleXMax = static_cast<uint32_t>(x1 > 0xffff ? 0xffff : x1);
-        sc.ScissorRectangleYMax = static_cast<uint32_t>(y1 > 0xffff ? 0xffff : y1);
-    } else if (s.scissor_en) {
+    if (x0 >= x1 || y0 >= y1) {
         sc.ScissorRectangleXMin = sc.ScissorRectangleYMin = 1; // empty (iris)
+    } else if (s.scissor_en || viewport) {
+        sc.ScissorRectangleXMin = static_cast<uint32_t>(x0), sc.ScissorRectangleXMax = static_cast<uint32_t>(x1 - 1);
+        sc.ScissorRectangleYMin = static_cast<uint32_t>(y0), sc.ScissorRectangleYMax = static_cast<uint32_t>(y1 - 1);
     }
     return sc;
 }
