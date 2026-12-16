@@ -264,6 +264,11 @@ struct Cg {
     // GS: gs2vs offset, wave id, ESGS and GSVS V#s, emitted vertex count, ESGS slot of each input (-1: primitive)
     uint32_t r_gs2vs = kNone, r_wave = kNone, r_esgs = kNone, r_gsvs = kNone, r_cnt = kNone;
     Vec<int32_t> gs_slot;
+    // FS: parameter of each input (-1: none), copies of the barycentrics (i, j) of each kind (perspective, linear)
+    // and location (sample, center, centroid), the FragCoord.y scale, FRONT_FACE (two-sided colours)
+    Vec<int32_t> in_param;
+    uint32_t ij[2][3][2];
+    uint32_t r_yscale = kNone, r_face = kNone;
     uint32_t cb_desc[kMaxPipeCbufs];
     uint32_t sb_desc[gpu::pipe::kMaxStorageBufs];
     uint32_t im_desc[kGcnMaxImages], im_geo[kGcnMaxImages];
@@ -887,6 +892,33 @@ struct Cg {
         return d;
     }
 
+    // Channel c of parameter p: v_interp_p1 / p2 with (i, j), v_interp_mov P0 without them
+    void intrp(Opd d, uint32_t p, uint8_t c, Opd i, Opd j) {
+        MInst m;
+        m.k = Mk::kIntrp, m.d = d, m.a = p, m.b = c;
+        if (i.k == Opd::kNo) {
+            m.op = 2, m.fl = kFEarly;
+            put(m);
+            return;
+        }
+        m.op = 0, m.s[0] = i, m.fl = kFEarly;
+        put(m);
+        m.op = 1, m.s[0] = j, m.fl = kFDefReads | kFEarly;
+        put(m);
+    }
+    // Quad difference of x along the raster's x or y (ds_swizzle of the lanes)
+    void quad_diff(Opd d, Opd x, bool dx, bool sat) {
+        const Opd vl = tv(), vh = tv();
+        MInst m;
+        m.k = Mk::kDs, m.op = vi() ? 0x3Du : 0x35u, m.d = vl, m.s[0] = vgpr(x), m.a = dx ? 0x80A0u : 0x8044u; // ds_swizzle_b32
+        put(m);
+        m.d = vh, m.a = dx ? 0x80F5u : 0x80EEu;
+        put(m);
+        wait_lgkm();
+        valu(VOp::kSubF, d, vh, vl, {}, sat);
+    }
+    bool emit_interp(const S::Inst& ins);
+
     void exp(uint8_t target, const Opd* v, uint8_t en, uint16_t fl) {
         MInst m;
         m.k = Mk::kExp, m.a = target, m.b = en, m.fl = fl;
@@ -1362,16 +1394,7 @@ bool Cg::emit_alu(const S::Inst& ins) {
             case S::Op::kDdx:
             case S::Op::kDdy: {
                 if (!fs) return false;
-                const uint16_t lo = ins.op == S::Op::kDdx ? 0x80A0u : 0x8044u;
-                const uint16_t hi = ins.op == S::Op::kDdx ? 0x80F5u : 0x80EEu;
-                const Opd x = vgpr(a), vl = tv(), vh = tv();
-                MInst m;
-                m.k = Mk::kDs, m.op = vi() ? 0x3Du : 0x35u, m.d = vl, m.s[0] = x, m.a = lo; // ds_swizzle_b32
-                put(m);
-                m.d = vh, m.a = hi;
-                put(m);
-                wait_lgkm();
-                valu(VOp::kSubF, D, vh, vl, {}, sat);
+                quad_diff(D, a, ins.op == S::Op::kDdx, sat);
                 break;
             }
             case S::Op::kSlt: case S::Op::kSle: case S::Op::kSeq: case S::Op::kSne: case S::Op::kSge:
@@ -1853,8 +1876,78 @@ bool Cg::emit_txd(const S::Inst& ins) {
     return ok;
 }
 
+// InterpC / InterpS / InterpO: the input's parameter at the centroid barycentrics, or at the center ones moved by
+// their quad differences times the offset (Mesa's interp_at_offset); sample positions from opts.samples
+bool Cg::emit_interp(const S::Inst& ins) {
+    const S::Dst& d = ins.dst;
+    const S::Src& s = ins.src[0];
+    if (!fs || s.file != S::File::kInput || s.index >= in_param.size()) return false;
+    const S::Io& io = ir.inputs[s.index];
+    const int32_t p = in_param[s.index];
+    const bool own = p < 0 || io.interp == S::Interp::kFlat || (ins.op == S::Op::kInterpS && opts.samples <= 1u);
+    const uint8_t lin = io.interp == S::Interp::kNoPerspective ? 1u : 0u;
+    Opd bi, bj;
+    if (!own && ins.op == S::Op::kInterpC) {
+        bi = R(ij[lin][2][0]), bj = R(ij[lin][2][1]);
+    } else if (!own) {
+        Opd ox = tv(), oy = tv();
+        if (ins.op == S::Op::kInterpO) { // FragCoord axes to the raster's: y scales with pipe::coord_rows
+            copy(ox, plain(fetch(ins.src[1], S::swz_comp(ins.src[1].swizzle, 0), true)));
+            valu(VOp::kMulF, oy, R(r_yscale), plain(fetch(ins.src[1], S::swz_comp(ins.src[1].swizzle, 1), true)));
+        } else { // standard locations in 4-bit sixteenths, sample k in bits 4k..4k+3
+            if (opts.samples > 8u) return false;
+            const float (*pos)[2] = gpu::pipe::sample_positions(opts.samples);
+            uint32_t nib[2] = {};
+            for (uint32_t k = 0; k < opts.samples; ++k)
+                for (uint32_t a = 0; a < 2; ++a) nib[a] |= (static_cast<uint32_t>(pos[k][a] * 16.0f) & 15u) << (k * 4u);
+            const Opd sid = tv(), sh = tv();
+            valu(VOp::kAnd, sid, L(opts.samples - 1u), plain(fetch(ins.src[1], S::swz_comp(ins.src[1].swizzle, 0), false)));
+            valu(VOp::kLshlrev, sh, H(128u + 2u), sid);
+            for (uint32_t a = 0; a < 2; ++a) {
+                const Opd n = tv(), f = tv(), sx = tv();
+                valu(VOp::kBfeU, n, L(nib[a]), sh, H(128u + 4u));
+                valu(VOp::kCvtF32U32, f, n);
+                valu(VOp::kMulF, sx, L(0x3D800000u), f); // / 16
+                valu(VOp::kAddF, a ? oy : ox, L(0xBF000000u), sx); // - 0.5
+            }
+        }
+        bi = tv(), bj = tv();
+        for (uint32_t k = 0; k < 2; ++k) {
+            const Opd c = R(ij[lin][1][k]), gx = tv(), gy = tv(), t = tv();
+            quad_diff(gx, c, true, false);
+            quad_diff(gy, c, false, false);
+            valu(VOp::kMadF, t, gx, ox, c);
+            valu(VOp::kMadF, k ? bj : bi, gy, oy, t);
+        }
+    }
+    for (uint8_t c = 0; c < 5; ++c) comp_first[c] = static_cast<uint32_t>(src_regs.size());
+    if (!ok || !plan_dst(d, Haz::kNone)) return false;
+    for (uint8_t c = 0; c < 4; ++c) {
+        if (!((d.mask >> c) & 1u)) continue;
+        const uint8_t ch = S::swz_comp(s.swizzle, c);
+        if (own) {
+            write(c, R(io_reg(in_vr, s.index, ch)), d.sat);
+            continue;
+        }
+        const Opd v = tv();
+        intrp(v, static_cast<uint32_t>(p), ch, bi, bj);
+        if (r_face != kNone && io.sem == S::Sem::kColor) { // two-sided: the back colour in the next parameter
+            const Opd b = tv(), f = tv(), front = R(vreg(Rc::kS, 2, 2));
+            intrp(b, static_cast<uint32_t>(p) + 1u, ch, bi, bj);
+            valu(VOp::kCmpNeU, front, H(kInl0), R(r_face));
+            valu(VOp::kCndmask, f, b, v, front);
+            write(c, f, d.sat);
+            continue;
+        }
+        write(c, v, d.sat);
+    }
+    commit_dst(d);
+    return ok;
+}
+
 bool Cg::emit_inst(const S::Inst& ins) {
     begin_inst();
+    if (S::is_interp(ins.op)) return emit_interp(ins);
     // texel offsets only on the ops and axes taking them: none for cubes, TXP and LOD queries
     if (S::has_tex_offset(ins)) {
         const S::Op o = ins.op;
@@ -3032,6 +3125,7 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
     out_meta.rt_count = opts.rt_count;
     out_meta.col_fmt = opts.col_fmt;
     out_meta.raster = opts.raster, out_meta.clamp_mask = opts.clamp_mask, out_meta.dual_src = opts.dual_src;
+    out_meta.samples = opts.samples, out_meta.per_sample = ir.stage == S::Stage::kFragment && S::per_sample(ir);
 
     Cg g(gen, ir, out_meta, opts);
     const uint32_t n_in = static_cast<uint32_t>(ir.inputs.size()), n_out = static_cast<uint32_t>(ir.outputs.size());
@@ -3185,29 +3279,80 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
         if (!cs_prologue(g, out_meta, hw_vgprs)) return false;
     } else {
         g.r_prim = g.fixed(Rc::kS, 6);
-        for (uint32_t i = 0; i < n_in; ++i) {
-            if (ir.inputs[i].sem == S::Sem::kFragCoord) out_meta.uses_frag_coord = true;
-            if (ir.inputs[i].sem == S::Sem::kFrontFace) out_meta.uses_front_face = true;
-            if (ir.inputs[i].sem == S::Sem::kColor && (opts.raster & kGcnFsTwoSide)) out_meta.uses_front_face = true;
-        }
+        const bool per_sample = opts.raster & kGcnFsPerSample;
         const uint8_t stip = opts.raster & kGcnFsStipple;
-        if (stip) out_meta.uses_frag_coord = true, out_meta.uses_kill = true;
-        if (stip && stip != kGcnFsStipple) out_meta.uses_front_face = true;
-        // PERSP_CENTER in v0, v1, POS_X/Y/Z/W_FLOAT in v2..v5, FRONT_FACE after them
-        const uint32_t vi_ = g.fixed(Rc::kV, 0), vj = g.fixed(Rc::kV, 1);
-        hw_vgprs = 2u + (out_meta.uses_frag_coord ? 4u : 0u) + (out_meta.uses_front_face ? 1u : 0u);
+        auto varying = [](S::Sem v) {
+            return v == S::Sem::kGeneric || v == S::Sem::kColor || v == S::Sem::kTexCoord || v == S::Sem::kFog ||
+                   v == S::Sem::kPointCoord || v == S::Sem::kPrimitiveId || v == S::Sem::kLayer;
+        };
+        // primitive id and layer: integer parameters of the GS copy shader, flat; point coordinates interpolate
+        auto flat_in = [](const S::Io& in) {
+            return in.sem == S::Sem::kPrimitiveId || in.sem == S::Sem::kLayer ||
+                   (in.interp == S::Interp::kFlat && in.sem != S::Sem::kPointCoord);
+        };
+        // SPI_PS_INPUT_ENA (= ADDR): barycentrics at bit linear * 4 + location (sample 0, center 1, centroid 2),
+        // POS_X..W_FLOAT, FRONT_FACE, ANCILLARY (sample id), SAMPLE_COVERAGE; their VGPRs follow in bit order
+        auto bary = [](const S::Io& in, uint32_t loc) { return 1u << ((in.interp == S::Interp::kNoPerspective ? 4u : 0u) + loc); };
+        auto loc_of = [&](const S::Io& in) -> uint32_t { return in.sample || per_sample ? 0u : in.centroid ? 2u : 1u; };
+        uint32_t ena = 0;
+        for (uint32_t i = 0; i < n_in; ++i) {
+            const S::Io& in = ir.inputs[i];
+            if (varying(in.sem) && !flat_in(in)) ena |= bary(in, loc_of(in));
+            if (in.sem == S::Sem::kFragCoord || in.sem == S::Sem::kSamplePos) ena |= 0xFu << 8;
+            if (in.sem == S::Sem::kFrontFace || (in.sem == S::Sem::kColor && (opts.raster & kGcnFsTwoSide))) ena |= 1u << 12;
+            if (in.sem == S::Sem::kSampleId) ena |= 1u << 13;
+            if (in.sem == S::Sem::kSampleMask) ena |= 1u << 14 | (per_sample ? 1u << 13 : 0u);
+        }
+        bool interp_ops = false, interp_off = false;
+        for (const S::Inst& x : ir.code) {
+            if (!S::is_interp(x.op) || x.src[0].index >= n_in) continue;
+            const S::Io& in = ir.inputs[x.src[0].index];
+            interp_ops = true;
+            if (flat_in(in) || (x.op == S::Op::kInterpS && opts.samples <= 1u)) continue;
+            interp_off |= x.op != S::Op::kInterpC;
+            ena |= bary(in, x.op == S::Op::kInterpC ? 2u : 1u);
+        }
+        for (const S::Inst& x : ir.code)
+            out_meta.interp_sample |= x.op == S::Op::kInterpS && x.src[0].index < n_in && !flat_in(ir.inputs[x.src[0].index]);
+        if (stip) ena |= 0xFu << 8, out_meta.uses_kill = true;
+        if (stip && stip != kGcnFsStipple) ena |= 1u << 12;
+        if (!(ena & 0x77u)) ena |= 1u << 1; // one barycentric pair at least (radeonsi)
+        out_meta.ps_input_ena = static_cast<uint16_t>(ena);
+        out_meta.uses_frag_coord = ena >> 8 & 1u;
+        out_meta.uses_front_face = ena >> 12 & 1u;
+        static constexpr uint8_t kInVgprs[16] = {2, 2, 2, 3, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+        auto at = [&](uint32_t bit) {
+            uint32_t n = 0;
+            for (uint32_t k = 0; k < bit; ++k) n += (ena >> k & 1u) ? kInVgprs[k] : 0u;
+            return n;
+        };
+        hw_vgprs = at(16);
+        const uint32_t pos = at(8), ff = at(12), anc = at(13), cov = at(14);
         g.sop1(kSMovB32, H(kM0), R(g.r_prim));
         g.sop1(kSWqmB64, H(kExec), H(kExec));
         g.sop1(kSMovB64, R(g.r_live), H(kExec));
         g.sop1(kSMovB64, R(g.r_run), H(kExec));
+        for (uint32_t b = 0; b < 7; ++b)
+            for (uint32_t k = 0; k < 2; ++k) {
+                uint32_t& r = g.ij[b >> 2][b & 3u][k];
+                r = kNone;
+                if (b == 3 || !(ena >> b & 1u)) continue;
+                r = g.vreg(Rc::kV);
+                g.copy(R(r), R(g.fixed(Rc::kV, at(b) + k)));
+            }
+        if (interp_off) g.r_yscale = g.vreg(Rc::kS), g.copy(R(g.r_yscale), R(g.fixed(Rc::kS, 5)));
+        if (interp_ops && (opts.raster & kGcnFsTwoSide)) g.r_face = g.vreg(Rc::kV), g.copy(R(g.r_face), R(g.fixed(Rc::kV, ff)));
+        auto ij_of = [&](const S::Io& in, uint32_t k) {
+            return R(g.ij[in.interp == S::Interp::kNoPerspective ? 1 : 0][loc_of(in)][k]);
+        };
         uint32_t param = 0;
         // stipple: bit x % 32 of the row at (y % 32) * 4 in the stipple V#; the pixel stays a helper lane (only
         // r_live drops it) so derivatives of its quad hold
         if (stip) {
             const Opd xi = g.tv(), yi = g.tv(), off = g.tv(), off4 = g.tv(), row = g.tv(), bit = g.tv(), b1 = g.tv();
             const Opd desc = g.smrd(kSmLoad4, R(g.r_tab), kGcnStippleDescDw * 4u, 4);
-            g.valu(VOp::kCvtU32F32, xi, R(g.fixed(Rc::kV, 2)));
-            g.valu(VOp::kCvtU32F32, yi, R(g.fixed(Rc::kV, 3)));
+            g.valu(VOp::kCvtU32F32, xi, R(g.fixed(Rc::kV, pos)));
+            g.valu(VOp::kCvtU32F32, yi, R(g.fixed(Rc::kV, pos + 1u)));
             g.valu(VOp::kAnd, off, H(128u + 31u), yi);
             g.valu(VOp::kLshlrev, off4, H(128u + 2u), off);
             g.wait_lgkm();
@@ -3219,73 +3364,80 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
             g.valu(VOp::kCmpEqU, gap, H(kInl0), b1);
             if (stip != kGcnFsStipple) { // one face fills: front where FRONT_FACE is not 0
                 const Opd face = R(g.vreg(Rc::kS, 2, 2));
-                g.valu(VOp::kCmpNeU, face, H(kInl0), R(g.fixed(Rc::kV, 6)));
+                g.valu(VOp::kCmpNeU, face, H(kInl0), R(g.fixed(Rc::kV, ff)));
                 g.sop2(stip == kGcnFsStippleFront ? kSAndB64 : kSAndn2B64, gap, gap, face);
             }
             g.has_kill_or_ret = true;
             g.sop2(kSAndn2B64, R(g.r_live), R(g.r_live), gap);
         }
+        if (!g.in_param.resize(n_in)) return false;
         for (uint32_t i = 0; i < n_in; ++i) {
             const S::Io& in = ir.inputs[i];
-            if (in.sem == S::Sem::kFragCoord) { // y = POS_Y * s5 + s4 (pipe::coord_rows), w = 1 / POS_W
-                const Opd ty = g.tv();
-                g.copy(R(g.io_reg(g.in_vr, i, 0)), R(g.fixed(Rc::kV, 2u)));
-                g.valu(VOp::kMulF, ty, R(g.fixed(Rc::kS, 5)), R(g.fixed(Rc::kV, 3u)));
-                g.valu(VOp::kAddF, R(g.io_reg(g.in_vr, i, 1)), R(g.fixed(Rc::kS, 4)), ty);
-                g.copy(R(g.io_reg(g.in_vr, i, 2)), R(g.fixed(Rc::kV, 4u)));
-                g.valu(VOp::kRcp, R(g.io_reg(g.in_vr, i, 3)), R(g.fixed(Rc::kV, 5u)));
+            g.in_param[i] = -1;
+            auto zero = [&](uint8_t from) {
+                for (uint8_t c = from; c < 4; ++c) g.copy(R(g.io_reg(g.in_vr, i, c)), H(kInl0));
+            };
+            if (in.sem == S::Sem::kFragCoord || in.sem == S::Sem::kSamplePos) {
+                // y = POS_Y * s5 + s4 (pipe::coord_rows), w = 1 / POS_W; the sample position: their fractions (POS
+                // at the sample with POS_FLOAT_LOCATION)
+                const bool sp = in.sem == S::Sem::kSamplePos;
+                const Opd ty = g.tv(), y = sp ? g.tv() : R(g.io_reg(g.in_vr, i, 1));
+                g.valu(VOp::kMulF, ty, R(g.fixed(Rc::kS, 5)), R(g.fixed(Rc::kV, pos + 1u)));
+                g.valu(VOp::kAddF, y, R(g.fixed(Rc::kS, 4)), ty);
+                if (sp) {
+                    g.valu(VOp::kFract, R(g.io_reg(g.in_vr, i, 0)), R(g.fixed(Rc::kV, pos)));
+                    g.valu(VOp::kFract, R(g.io_reg(g.in_vr, i, 1)), y);
+                    zero(2);
+                    continue;
+                }
+                g.copy(R(g.io_reg(g.in_vr, i, 0)), R(g.fixed(Rc::kV, pos)));
+                g.copy(R(g.io_reg(g.in_vr, i, 2)), R(g.fixed(Rc::kV, pos + 2u)));
+                g.valu(VOp::kRcp, R(g.io_reg(g.in_vr, i, 3)), R(g.fixed(Rc::kV, pos + 3u)));
                 continue;
             }
             if (in.sem == S::Sem::kFrontFace) {
-                const uint32_t ff = g.fixed(Rc::kV, out_meta.uses_frag_coord ? 6u : 2u);
-                g.valu(VOp::kCmpNeU, H(kVcc), H(kInl0), R(ff));
+                g.valu(VOp::kCmpNeU, H(kVcc), H(kInl0), R(g.fixed(Rc::kV, ff)));
                 g.valu(VOp::kCndmask, R(g.io_reg(g.in_vr, i, 0)), H(kInl0), H(193u), H(kVcc));
-                for (uint8_t c = 1; c < 4; ++c) g.copy(R(g.io_reg(g.in_vr, i, c)), H(kInl0));
+                zero(1);
+                continue;
+            }
+            // ANCILLARY bits 8..11: the sample; the coverage of the pixel, of its sample when shading per sample
+            if (in.sem == S::Sem::kSampleId || (in.sem == S::Sem::kSampleMask && per_sample)) {
+                const Opd sid = in.sem == S::Sem::kSampleId ? R(g.io_reg(g.in_vr, i, 0)) : g.tv();
+                g.valu(VOp::kBfeU, sid, R(g.fixed(Rc::kV, anc)), H(128u + 8u), H(128u + 4u));
+                if (in.sem == S::Sem::kSampleMask) {
+                    const Opd bit = g.tv();
+                    g.valu(VOp::kLshlrev, bit, sid, H(128u + 1u));
+                    g.valu(VOp::kAnd, R(g.io_reg(g.in_vr, i, 0)), bit, R(g.fixed(Rc::kV, cov)));
+                }
+                zero(1);
+                continue;
+            }
+            if (in.sem == S::Sem::kSampleMask) {
+                g.copy(R(g.io_reg(g.in_vr, i, 0)), R(g.fixed(Rc::kV, cov)));
+                zero(1);
                 continue;
             }
             // point coordinates: a parameter the SPI fills with the sprite's (s, t, 0, 1) (PT_SPRITE_TEX)
-            // primitive id and layer: integer parameters of the GS copy shader, flat; unmatched layer reads 0
-            if (in.sem == S::Sem::kGeneric || in.sem == S::Sem::kColor || in.sem == S::Sem::kTexCoord ||
-                in.sem == S::Sem::kFog || in.sem == S::Sem::kPointCoord || in.sem == S::Sem::kPrimitiveId ||
-                in.sem == S::Sem::kLayer) {
+            if (varying(in.sem)) {
                 if (param >= GcnPipeShader::kMaxParams) return false;
                 const bool ints = in.sem == S::Sem::kPrimitiveId || in.sem == S::Sem::kLayer;
                 const S::Interp interp = ints ? S::Interp::kFlat : in.interp;
+                const bool flat = flat_in(in);
                 out_meta.varyings[param] = {in.sem, in.index, interp};
-                for (uint8_t c = 0; c < 4; ++c) {
-                    MInst m;
-                    m.k = Mk::kIntrp, m.d = R(g.io_reg(g.in_vr, i, c)), m.a = param, m.b = c;
-                    if (interp == S::Interp::kFlat && in.sem != S::Sem::kPointCoord) {
-                        m.op = 2, m.fl = kFEarly; // v_interp_mov_f32 P0
-                        g.put(m);
-                        continue;
-                    }
-                    m.op = 0, m.s[0] = R(vi_), m.fl = kFEarly;
-                    g.put(m);
-                    m.op = 1, m.s[0] = R(vj), m.fl = kFDefReads | kFEarly;
-                    g.put(m);
-                }
+                g.in_param[i] = static_cast<int32_t>(param);
+                for (uint8_t c = 0; c < 4; ++c)
+                    g.intrp(R(g.io_reg(g.in_vr, i, c)), param, c, flat ? Opd{} : ij_of(in, 0), flat ? Opd{} : ij_of(in, 1));
                 ++param;
                 // two-sided: the back colour in the next parameter replaces the front one on back faces
                 if (in.sem == S::Sem::kColor && (opts.raster & kGcnFsTwoSide)) {
                     if (param >= GcnPipeShader::kMaxParams) return false;
                     out_meta.varyings[param] = {S::Sem::kBackColor, in.index, in.interp};
-                    const uint32_t ff = g.fixed(Rc::kV, out_meta.uses_frag_coord ? 6u : 2u);
                     const Opd face = R(g.vreg(Rc::kS, 2, 2));
-                    g.valu(VOp::kCmpNeU, face, H(kInl0), R(ff));
+                    g.valu(VOp::kCmpNeU, face, H(kInl0), R(g.fixed(Rc::kV, ff)));
                     for (uint8_t c = 0; c < 4; ++c) {
                         const Opd b = g.tv();
-                        MInst m;
-                        m.k = Mk::kIntrp, m.d = b, m.a = param, m.b = c;
-                        if (in.interp == S::Interp::kFlat) {
-                            m.op = 2, m.fl = kFEarly;
-                            g.put(m);
-                        } else {
-                            m.op = 0, m.s[0] = R(vi_), m.fl = kFEarly;
-                            g.put(m);
-                            m.op = 1, m.s[0] = R(vj), m.fl = kFDefReads | kFEarly;
-                            g.put(m);
-                        }
+                        g.intrp(b, param, c, flat ? Opd{} : ij_of(in, 0), flat ? Opd{} : ij_of(in, 1));
                         const Opd f = R(g.io_reg(g.in_vr, i, c));
                         g.valu(VOp::kCndmask, f, b, f, face);
                     }
@@ -3417,7 +3569,7 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
         g.exp(12u, v, 0xF, kFDone); // POS0
     } else if (!g.cs) {
         Vec<uint32_t> mrt;
-        int32_t depth_idx = -1, color1 = -1;
+        int32_t depth_idx = -1, color1 = -1, mask_idx = -1;
         for (uint32_t i = 0; i < n_out; ++i) {
             const S::Io& o = ir.outputs[i];
             if (o.sem == S::Sem::kColor1) {
@@ -3431,6 +3583,9 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
             } else if (o.sem == S::Sem::kDepth) {
                 depth_idx = static_cast<int32_t>(i);
                 out_meta.writes_depth = true;
+            } else if (o.sem == S::Sem::kSampleMask) {
+                mask_idx = static_cast<int32_t>(i);
+                out_meta.writes_mask = true;
             }
         }
         // MRT exports in the SPI_SHADER_COL_FORMAT of their target (ZERO: none)
@@ -3484,9 +3639,12 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
             const Opd pv[4] = {lo, hi, {}, {}};
             g.exp(e.target, pv, 0xF, static_cast<uint16_t>(fl | kFCompr));
         };
-        if (depth_idx >= 0) {
-            const Opd v[4] = {R(g.io_reg(g.out_vr, static_cast<uint32_t>(depth_idx), 0)), {}, {}, {}};
-            g.exp(8u, v, 0x1, static_cast<uint16_t>(kFVm | (exps.empty() ? kFDone : 0))); // MRTZ
+        if (depth_idx >= 0 || mask_idx >= 0) { // MRTZ: depth in R, the sample mask in B (SPI_SHADER_32_ABGR)
+            Opd v[4] = {};
+            if (depth_idx >= 0) v[0] = R(g.io_reg(g.out_vr, static_cast<uint32_t>(depth_idx), 0));
+            if (mask_idx >= 0) v[2] = R(g.io_reg(g.out_vr, static_cast<uint32_t>(mask_idx), 0));
+            const uint8_t en = static_cast<uint8_t>((depth_idx >= 0 ? 1u : 0u) | (mask_idx >= 0 ? 4u : 0u));
+            g.exp(8u, v, en, static_cast<uint16_t>(kFVm | (exps.empty() ? kFDone : 0)));
         } else if (exps.empty()) {
             const Opd v[4] = {};
             g.exp(9u, v, 0x0, kFVm | kFDone); // NULL target

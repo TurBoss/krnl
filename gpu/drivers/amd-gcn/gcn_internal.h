@@ -670,8 +670,10 @@ struct GcnSysMap {
 
 // PA_SC_AA_CONFIG, PA_SC_LINE_CNTL, DB_EQAA, PA_SC_AA_MASK, DB_ALPHA_TO_MASK and the sample locations of locs_n
 // samples, as gcn_emit_static_init leaves them
+constexpr uint32_t kGcnPaScModeCntl1 = 1u << 26 | 1u << 27; // FORCE_EOV_CNTDWN | FORCE_EOV_REZ
 struct GcnMsaaRegs {
     uint32_t aa_config = 0, line_cntl = 0, eqaa = 0, aa_mask = 0xFFFFFFFFu, a2m = 0, locs_n = 1;
+    bool iter = false; // PA_SC_MODE_CNTL_1 PS_ITER_SAMPLE, SPI_BARYC_CNTL POS_FLOAT_LOCATION at the sample
 };
 
 struct GcnDev {
@@ -1174,6 +1176,7 @@ struct GcnCgOpts {
     uint32_t es_slots = 0u;
     uint16_t gs_copy_max = 0u;
     bool vs_primid = false; // VS without a GS: export the VGT primitive id (v2) for the FS
+    uint8_t samples = 0u;   // FS: sample count InterpS takes the standard locations of (0: the input's value)
 };
 // A per-vertex geometry shader input: its ESGS slot is its position in the list
 struct GcnGsIn {
@@ -1184,6 +1187,7 @@ constexpr uint8_t kGcnFsTwoSide = 1u << 0; // colour inputs take the back colour
 // polygon stipple on front / back faces: pixels whose bit is 0 in the stipple rows are not written
 constexpr uint8_t kGcnFsStippleFront = 1u << 1, kGcnFsStippleBack = 1u << 2;
 constexpr uint8_t kGcnFsStipple = kGcnFsStippleFront | kGcnFsStippleBack;
+constexpr uint8_t kGcnFsPerSample = 1u << 3; // invocations per sample: inputs at their sample (PS_ITER_SAMPLES)
 
 // Stage texture table: T# (8 dwords) and S# (4 dwords) per unit, then the scratch V# (SPI_TMPRING_SIZE ring).
 // 16 units (Vulkan's minimum) keep every table entry below the SI / CIK SMRD offset limit of 256 dwords.
@@ -1240,6 +1244,11 @@ struct GcnPipeShader {
     uint8_t  pos_exports = 1u; // VS: POS0 and the misc and clip vectors after it
     bool     uses_kill = false;
     bool     writes_depth = false;
+    bool     writes_mask = false;    // FS: Sem::kSampleMask output (MRTZ B)
+    bool     per_sample = false;     // FS: gpu::shader::per_sample() of the module
+    bool     interp_sample = false;  // FS: InterpS of an interpolated input, compiled per sample count
+    uint8_t  samples = 0u;           // FS: GcnCgOpts::samples compiled for
+    uint16_t ps_input_ena = 0u;      // FS: SPI_PS_INPUT_ENA and _ADDR
     bool     color0_all = false;
     bool     exp_f32 = false;
     // FS: export formats and broadcast count compiled for, the module to compile variants from, those variants

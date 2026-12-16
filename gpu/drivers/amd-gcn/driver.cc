@@ -1848,7 +1848,7 @@ void gcn_emit_static_init(GcnDev* d) {
     pm4_set_context_reg(emit, kCtxPaScCliprectRule, 0xFFFFu);
     pm4_set_context_reg(emit, kCtxPaScEdgerule, 0xAAAAAAAAu);
     pm4_set_context_reg(emit, kCtxPaScModeCntl0, 0u);
-    pm4_set_context_reg(emit, kCtxPaScModeCntl1, (1u << 26) | (1u << 27)); // FORCE_EOV_CNTDWN | FORCE_EOV_REZ
+    pm4_set_context_reg(emit, kCtxPaScModeCntl1, kGcnPaScModeCntl1);
     pm4_set_context_reg(emit, kCtxPaScAaConfig, 0u);
     pm4_set_context_reg(emit, kCtxPaScAaMaskX0Y0X1Y0, 0xFFFFFFFFu);
     pm4_set_context_reg(emit, kCtxPaScAaMaskX0Y1X1Y1, 0xFFFFFFFFu);

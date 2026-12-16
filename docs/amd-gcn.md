@@ -269,7 +269,7 @@ verified.
   change (GcnDev::msaa; gcn_emit_static_init resets them). DB_COUNT_CONTROL SAMPLE_RATE is set
   for samples queries.
 - **Refused:** targets with different sample counts, alpha to one, alpha to coverage with a
-  depth output.
+  depth or sample mask output.
 - **Textures:** 2D_MSAA / 2D_MSAA_ARRAY T#s with the 2D tile index, LAST_LEVEL log2(samples).
   TXF is IMAGE_LOAD with the sample index last, without FMASK. Internal views of a depth
   texture's stencil slices use kR8Uint with driver_zs.
@@ -279,6 +279,30 @@ verified.
   - One sample into all samples: the usual blit draws, at the pixel centre.
   - Equal sample counts: one pass per sample through PA_SC_AA_MASK.
   - Stencil: a zero pass, then the eight bit passes.
+- **Sample shading (kPipeFeat2SampleShading, CIK / VI):** a draw shades every sample when
+  min_shading asks for more than one invocation per pixel, or when the fragment shader reads
+  kSampleId, kSamplePos or an input with the sample qualifier (gpu::shader::per_sample). Partial
+  rates also shade every sample, which still meets the minimum. The draw then sets DB_EQAA
+  PS_ITER_SAMPLES, PA_SC_MODE_CNTL_1 PS_ITER_SAMPLE and SPI_BARYC_CNTL POS_FLOAT_LOCATION
+  (sample), as radv does. The fragment shader variant (kGcnFsPerSample) interpolates its inputs
+  at the sample.
+  - **Inputs:** SPI_PS_INPUT_ENA and _ADDR enable just the barycentrics in use: perspective or
+    linear (noperspective), each at the center, the centroid or the sample. Then come
+    POS_*_FLOAT, FRONT_FACE, ANCILLARY and SAMPLE_COVERAGE, and the VGPRs follow in bit order.
+    BC_OPTIMIZE_DISABLE (SPI_PS_IN_CONTROL) keeps the centroid barycentrics valid in fully
+    covered quads, so the shader never has to select the center (Mesa does that with
+    PRIM_MASK bit 31).
+  - **Sample values:** kSampleId is ANCILLARY bits 8..11. kSamplePos is the fraction of
+    FragCoord, since POS is at the sample. kSampleMask is SAMPLE_COVERAGE, limited to the
+    invocation's own sample when shading per sample.
+  - **Interpolation functions:** InterpC uses the centroid barycentrics. InterpO moves the
+    center ones by their quad differences times the offset; y follows the FragCoord direction
+    through s5. InterpS does the same with the standard location minus 0.5 of the sample count
+    the variant was compiled for (GcnCgOpts::samples), stored as 4-bit literals. With one sample
+    it returns the input itself.
+  - **Sample mask output:** written to MRTZ channel B (SPI_SHADER_32_ABGR,
+    DB_SHADER_CONTROL MASK_EXPORT_ENABLE, LATE_Z). Alpha to coverage together with a mask
+    output is refused, as it is with a depth output.
 
 ## Queries
 

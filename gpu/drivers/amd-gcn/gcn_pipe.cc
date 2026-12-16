@@ -538,9 +538,13 @@ void pipe_caps_hook(FbDev* self, abi::PipeCaps& c) {
                  abi::kPipeFeatDepthFloat | abi::kPipeFeatDualSrc | abi::kPipeFeatStreamOut |
                  abi::kPipeFeatGeometry;
     c.features2 = abi::kPipeFeat2TexBptc;
-    // multisampled targets and textures in 2D macro tiles on CIK / VI, at the standard sample locations
+    // multisampled targets and textures in 2D macro tiles on CIK / VI, at the standard sample locations; sample
+    // shading runs every sample
     c.sample_counts = 1u;
-    if (gcn_dev(self)->gen != GcnGen::kSi) c.sample_counts |= 2u | 4u | 8u, c.features |= abi::kPipeFeatTexMs;
+    if (gcn_dev(self)->gen != GcnGen::kSi) {
+        c.sample_counts |= 2u | 4u | 8u, c.features |= abi::kPipeFeatTexMs;
+        c.features2 |= abi::kPipeFeat2SampleShading;
+    }
     c.max_tex_size = 8192u;
     c.max_cube_size = 8192u;
     c.samples_bits = 63; // ZPASS_DONE counts below the valid bit
@@ -855,9 +859,14 @@ GcnPipeShader* fs_for_targets(GcnDev* d, GcnPipeShader* fs, const P::State& st, 
                 clamp |= static_cast<uint8_t>(1u << i);
         }
     if (dual && (clamp & 1u)) clamp |= 2u; // the second colour clamps with the first
+    // sample shading: every sample shaded (PS_ITER_SAMPLES), InterpS at the locations of the sample count
+    const uint32_t n = P::target_samples(st);
+    const bool ms = n > 1u && (st.rs.flags & abi::kPipeRsMultisample);
+    if (ms && (fs->per_sample || st.ms.per_sample(n))) raster |= kGcnFsPerSample;
+    const uint8_t samples = ms && fs->interp_sample ? static_cast<uint8_t>(n) : 0u;
     auto same = [&](const GcnPipeShader* v) {
         return v->col_fmt == key && v->rt_count == (fs->mrt_mask ? rt : fs->rt_count) && v->raster == raster &&
-               v->clamp_mask == clamp && v->dual_src == dual;
+               v->clamp_mask == clamp && v->dual_src == dual && v->samples == samples;
     };
     if (same(fs)) return fs;
     if (!fs->variants) return no(d, "fragment shader variant"), nullptr;
@@ -867,7 +876,7 @@ GcnPipeShader* fs_for_targets(GcnDev* d, GcnPipeShader* fs, const P::State& st, 
     if (!S::deserialize(fs->variants->wire.data(), fs->variants->wire.size(), m)) return no(d, "fragment shader variant"), nullptr;
     GcnCgOpts o;
     o.col_fmt = key, o.rt_count = fs->mrt_mask ? rt : fs->rt_count, o.raster = raster, o.clamp_mask = clamp;
-    o.dual_src = dual;
+    o.dual_src = dual, o.samples = samples;
     GcnPipeShader* v = shader_upload(d, m, o);
     if (v && !fs->variants->list.push(v)) {
         pipe_shader_destroy_hook(&d->base, reinterpret_cast<P::Shader*>(v));
@@ -1214,8 +1223,9 @@ const char* samples_refusal(const GcnDev* d, const P::State& st) {
     if (n <= 1u) return nullptr;
     if (d->gen == GcnGen::kSi) return "multisampling on SI";
     if ((st.rs.flags & abi::kPipeRsMultisample) && st.ms.alpha_to_one) return "alpha to one";
-    if ((st.rs.flags & abi::kPipeRsMultisample) && st.ms.alpha_to_coverage && st.fs && gcn_sh(st.fs)->writes_depth)
-        return "alpha to coverage with a depth output";
+    if ((st.rs.flags & abi::kPipeRsMultisample) && st.ms.alpha_to_coverage && st.fs &&
+        (gcn_sh(st.fs)->writes_depth || gcn_sh(st.fs)->writes_mask))
+        return "alpha to coverage with a depth or sample mask output";
     return nullptr;
 }
 
@@ -1658,7 +1668,7 @@ void gs_reset(Emit&& emit) {
 // samples with kPipeRsMultisample, else every sample follows the pixel centre. The standard locations (gpu::pipe)
 // in 1/16 pixel from the centre for all four pixels of the quad, centroid priority by distance from the centre.
 // Registers change only with their values (gcn_emit_static_init resets the copy in GcnDev).
-void emit_msaa(GcnDev* d, const P::State& st, const P::Blend& b0, bool int0) {
+void emit_msaa(GcnDev* d, const P::State& st, const P::Blend& b0, bool int0, bool iter) {
     auto emit = [d](uint32_t dw) { gcn_ring_emit(d, dw); };
     const uint32_t n = P::target_samples(st), ln = static_cast<uint32_t>(__builtin_ctz(n));
     const bool on = n > 1u && (st.rs.flags & abi::kPipeRsMultisample);
@@ -1675,6 +1685,7 @@ void emit_msaa(GcnDev* d, const P::State& st, const P::Blend& b0, bool int0) {
         uint32_t q = 0u;
         for (uint32_t k = 0u; k < 16u; k += n) q |= m << k;
         r.aa_mask = q | q << 16;
+        if (iter) r.eqaa |= ln << 4, r.iter = true; // PS_ITER_SAMPLES: every sample
         if (st.ms.alpha_to_coverage && !int0 && b0.color_mask) r.a2m = 1u | 3u << 8 | 1u << 10 | 2u << 14 | 1u << 16;
     }
     GcnMsaaRegs& c = d->msaa;
@@ -1715,6 +1726,10 @@ void emit_msaa(GcnDev* d, const P::State& st, const P::Blend& b0, bool int0) {
         pm4_set_context_reg_seq(emit, kCtxPaScAaMaskX0Y0X1Y0, v, 2u);
     }
     if (r.a2m != c.a2m) pm4_set_context_reg(emit, 0x28B70u, r.a2m); // DB_ALPHA_TO_MASK
+    if (r.iter != c.iter) {
+        pm4_set_context_reg(emit, kCtxPaScModeCntl1, kGcnPaScModeCntl1 | (r.iter ? 1u << 16 : 0u));
+        pm4_set_context_reg(emit, kCtxSpiBarycCntl, r.iter ? 2u << 16 : 0u);
+    }
     c = r;
 }
 
@@ -2022,10 +2037,11 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         pm4_set_context_reg(emit, kCtxDbStencilInfo, 0u);
         pm4_set_context_reg(emit, kCtxDbDepthControl, 0u);
     }
-    const uint32_t z_order = (fs->uses_kill || fs->writes_depth) ? (2u << 4) : (1u << 4); // LATE_Z vs EARLY_Z_THEN_LATE_Z
-    pm4_set_context_reg(emit, kCtxDbShaderControl,
-                        z_order | (fs->writes_depth ? (1u << 0) : 0u) | (fs->uses_kill ? (1u << 6) : 0u));
-    pm4_set_context_reg(emit, kCtxSpiShaderZFormat, fs->writes_depth ? 1u : 0u);
+    // LATE_Z vs EARLY_Z_THEN_LATE_Z; Z_EXPORT, KILL and MASK_EXPORT_ENABLE; MRTZ 32_R, 32_ABGR with the mask
+    const uint32_t z_order = (fs->uses_kill || fs->writes_depth || fs->writes_mask) ? (2u << 4) : (1u << 4);
+    pm4_set_context_reg(emit, kCtxDbShaderControl, z_order | (fs->writes_depth ? (1u << 0) : 0u) |
+                                                       (fs->uses_kill ? (1u << 6) : 0u) | (fs->writes_mask ? 1u << 8 : 0u));
+    pm4_set_context_reg(emit, kCtxSpiShaderZFormat, fs->writes_mask ? 9u : fs->writes_depth ? 1u : 0u);
     // DB_COUNT_CONTROL: exact sample counts (PERFECT_ZPASS_COUNTS) only for draws of an open samples query
     uint32_t count_ctl = d->gen == GcnGen::kSi ? 1u : 0u; // ZPASS_INCREMENT_DISABLE; ZPASS_ENABLE = 0 from CIK
     if (st.count_samples)
@@ -2102,7 +2118,8 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     }
     const bool msaa = P::target_samples(st) > 1u && (st.rs.flags & abi::kPipeRsMultisample);
     pm4_set_context_reg(emit, kCtxPaScModeCntl0, (stipple ? 1u << 2 : 0u) | (msaa ? 1u : 0u)); // LINE_STIPPLE, MSAA_ENABLE
-    emit_msaa(d, st, st.blend[0], st.ncolor && st.color[0].valid() && P::fmt_is_integer(st.color[0].fmt));
+    emit_msaa(d, st, st.blend[0], st.ncolor && st.color[0].valid() && P::fmt_is_integer(st.color[0].fmt),
+              fs->raster & kGcnFsPerSample);
     // the stipple needs SWITCH_ON_EOP (and WD_SWITCH_ON_EOP from CIK)
     // PARTIAL_VS_WAVE_ON with a GS on GFX8, which radeonsi needs on Tonga, Fiji and Polaris against a hang
     const uint32_t ia_multi = 0x7Fu | (stipple ? (1u << 17) | (d->gen != GcnGen::kSi ? 1u << 20 : 0u) : 0u) |
@@ -2151,12 +2168,10 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
                                  (misc ? 1u << 21 | 1u << 24 : 0u) | ((vs->clip_dist_mask & 0x0Fu) ? 1u << 22 : 0u) |
                                  ((vs->clip_dist_mask & 0xF0u) ? 1u << 23 : 0u);
     pm4_set_context_reg(emit, kCtxPaClVsOutCntl, vs_out_cntl);
-    pm4_set_context_reg(emit, kCtxSpiPsInControl, fs->num_params & 0x3Fu);
-    const uint32_t ps_in_ena = (1u << 1) | // PERSP_CENTER_ENA (v0, v1)
-                               (fs->uses_frag_coord ? (0xFu << 8) : 0u) |  // POS_X/Y/Z/W_FLOAT_ENA (v2..v5)
-                               (fs->uses_front_face ? (1u << 12) : 0u);    // FRONT_FACE_ENA (v6 or v2)
-    pm4_set_context_reg(emit, kCtxSpiPsInputEna, ps_in_ena);
-    pm4_set_context_reg(emit, kCtxSpiPsInputAddr, ps_in_ena);
+    // BC_OPTIMIZE_DISABLE: centroid barycentrics also in fully covered quads (the shader does not pick the center)
+    pm4_set_context_reg(emit, kCtxSpiPsInControl, (fs->num_params & 0x3Fu) | ((fs->ps_input_ena & 0x44u) ? 1u << 14 : 0u));
+    pm4_set_context_reg(emit, kCtxSpiPsInputEna, fs->ps_input_ena);
+    pm4_set_context_reg(emit, kCtxSpiPsInputAddr, fs->ps_input_ena);
     for (uint32_t k = 0u; k < fs->num_params; ++k) {
         const auto& fi = fs->varyings[k];
         uint32_t cntl = (3u << 8) | (1u << 5); // default (0,0,0,1) if unmatched
