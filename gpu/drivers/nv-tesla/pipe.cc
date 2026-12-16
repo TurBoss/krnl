@@ -556,7 +556,8 @@ uint64_t tex_off(const P::Texture& t, uint32_t l) {
 // copy: the draw samples a block-linear copy of levels [level, level + levels) (mip_chain), for mip chains,
 // 1D, 3D, cube and array textures (pitch TICs are TWO_D_NO_MIPMAP only, Mesa nv50_create_texture_view), depth
 // textures and for levels a linear TIC cannot address (pitch not a multiple of 64 bytes, base not 256-byte aligned).
-bool tex_ok(const Device& d, const P::TexBinding& tb, uint32_t& level, uint32_t& levels, bool& copy) {
+// all_levels: texel fetches and size queries address levels by number, whatever the sampler's mipmap filter.
+bool tex_ok(const Device& d, const P::TexBinding& tb, uint32_t& level, uint32_t& levels, bool& copy, bool all_levels = false) {
     const P::Texture& t = tb.tex;
     const P::FmtInfo& fi = P::fmt_info(t.fmt);
     const bool depth = fi.kind == P::kDepth;
@@ -586,7 +587,7 @@ bool tex_ok(const Device& d, const P::TexBinding& tb, uint32_t& level, uint32_t&
     level = t.base_level, levels = 1;
     const uint32_t last = t.levels - 1 < t.max_level ? t.levels - 1 : t.max_level;
     if (level >= t.levels || !in_fb(d, t.mem.vram, t.mem.size)) return no(d, "texture base level or memory");
-    if (tb.samp.mip != abi::PipeMipFilter::kNone && last > level) levels = last - level + 1;
+    if ((all_levels || tb.samp.mip != abi::PipeMipFilter::kNone) && last > level) levels = last - level + 1;
     if (t.driver_layout) { // native 3D layout: sampled in place like a block-linear copy
         copy = true;
         return (native_3d(t) && native_size(t) <= t.mem.size && !((d.scanout_vram + t.mem.vram) & 0xff)) ||
@@ -671,7 +672,7 @@ bool draw_ok(Device& d, const P::State& st, const P::Draw& dr) {
             P::TexBinding g;
             const P::TexBinding& tb = unit_binding(st, *progs[s], s, u, g);
             if (!tb.bound()) return no(d, "unbound texture unit", u);
-            if (!tex_ok(d, tb, level, levels, copy)) return false;
+            if (!tex_ok(d, tb, level, levels, copy, p.level_mask >> u & 1)) return false;
         }
         for (uint32_t b = 1; b < 32; ++b) {
             if (!(p.cbuf_mask >> b & 1) || b == progs[s]->lodq_cb) continue;
@@ -1549,7 +1550,7 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
             bool copy;
             P::TexBinding g;
             const P::TexBinding& tb = unit_binding(st, *progs[s], s, u, g);
-            if (!(progs[s]->p.tex_mask >> u & 1) || !tex_ok(d, tb, level, levels, copy)) continue;
+            if (!(progs[s]->p.tex_mask >> u & 1) || !tex_ok(d, tb, level, levels, copy, progs[s]->p.level_mask >> u & 1)) continue;
             if (!tex_entry(d, s, u, tb, level, copy ? levels : 0, tex_written, tic[s][u])) return false;
             tex_mask[s] |= 1u << u;
         }
@@ -2681,7 +2682,8 @@ bool pipe_cp_textures(Device& d, const P::State& st, const Prog& pr, uint32_t* t
         P::TexBinding g;
         const P::TexBinding& tb = unit_binding(st, pr, s, u, g);
         if (!tb.bound()) return no(d, "unbound texture unit", u);
-        if (!tex_ok(d, tb, level, levels, copy) || !tex_entry(d, s, u, tb, level, copy ? levels : 0, written, tic[u]))
+        if (!tex_ok(d, tb, level, levels, copy, pr.p.level_mask >> u & 1) ||
+            !tex_entry(d, s, u, tb, level, copy ? levels : 0, written, tic[u]))
             return false;
         mask |= 1u << u;
     }
