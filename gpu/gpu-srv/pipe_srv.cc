@@ -163,6 +163,8 @@ struct QueryObj {
     uint64_t t0 = 0; // kTimeElapsed without a driver timer: CPU clock at begin
     bool active = false;
     bool now = false; // kPipeQueryNow
+    bool lost = false; // work without a driver query went with a reset
+    uint32_t losses = 0; // of the client when the query began
 };
 
 // Queries counting draws, whose driver intervals may be open: draws of other clients must not reach them.
@@ -184,6 +186,7 @@ float clampf(float v, float lo, float hi) { return !(v >= lo) ? lo : (v > hi ? h
 
 struct PipeClient {
     pipe::State st;
+    Losses* losses = nullptr;
     bool fixed = false; // drives PipeLevel::kFixed
     pipe::Fixed ff;
     pipe::Draw draw;    // the fixed-function draw that is not finished
@@ -218,7 +221,11 @@ struct PipeClient {
     QueryObj* samples_q() const { return active(abi::PipeQueryType::kSamplesPassed); }
 };
 
-PipeClient* pipe_client_create() { return make<PipeClient>(); }
+PipeClient* pipe_client_create(Losses* losses) {
+    auto* pc = make<PipeClient>();
+    if (pc) pc->losses = losses;
+    return pc;
+}
 
 namespace {
 
@@ -293,7 +300,7 @@ bool query_open(const QueryObj* q) { return q && g_open[static_cast<uint32_t>(q-
 void query_reset(fb::FbDev* dev, QueryObj& q) {
     if (query_open(&q)) query_close(dev, q.type);
     if (q.hw && dev->pipe_query_destroy) dev->pipe_query_destroy(dev, q.hw);
-    q.hw = nullptr, q.sw = 0;
+    q.hw = nullptr, q.sw = 0, q.lost = false;
 }
 
 QueryObj* find_query(PipeClient& pc, uint32_t id) {
@@ -410,16 +417,29 @@ bool view_ok(abi::PipeTexTarget st, abi::PipeTexTarget vt, uint32_t n) {
 
 } // namespace
 
-uint64_t zs_layout_bytes(const fb::FbDev* dev, PipeFmt fmt, uint32_t w, uint32_t h, uint32_t pitch) {
-    if (!hw_mode(dev) || !dev->pipe_zs_size || pipe::fmt_info(fmt).kind != pipe::kDepth) return 0;
+uint64_t zs_layout_bytes(const fb::FbDev* dev, PipeFmt fmt, uint32_t w, uint32_t h, uint32_t pitch, const PipeClient* pc) {
+    if (!(hw_mode(dev) || pipe_is_fixed(pc)) || !dev->pipe_zs_size || pipe::fmt_info(fmt).kind != pipe::kDepth) return 0;
     return dev->pipe_zs_size(const_cast<fb::FbDev*>(dev), fmt, w, h, pitch);
 }
 
-bool bo_driver_zs(const fb::FbDev* dev, const BoView& v) {
-    if (!hw_mode(dev)) return false;
+bool bo_driver_zs(const fb::FbDev* dev, const BoView& v, const PipeClient* pc) {
+    if (!hw_mode(dev) && !pipe_is_fixed(pc)) return false;
     if (v.tex.fmt != PipeFmt::kNone) return v.tex.driver_zs;
-    const uint64_t zb = zs_layout_bytes(dev, legacy_fmt(v), v.width, v.height, v.pitch);
+    const uint64_t zb = zs_layout_bytes(dev, legacy_fmt(v), v.width, v.height, v.pitch, pc);
     return zb && zb <= v.size;
+}
+
+bool bo_read_zs(fb::FbDev* dev, const BoView& v, const pipe::Rect& r, uint32_t* out) {
+    if (!dev->pipe_tex_read || !v.in_vram) return false;
+    pipe::Texture t = v.tex;
+    if (t.fmt == PipeFmt::kNone) t.fmt = legacy_fmt(v), t.width = v.width, t.height = v.height, t.pitch = v.pitch, t.driver_zs = true;
+    t.mem = {v.vram, v.size};
+    const uint32_t cpp = pipe::fmt_info(t.fmt).bytes;
+    if (cpp > 4 || !dev->pipe_tex_read(dev, t, 0, 0, r.x, r.y, r.w, r.h, out)) return false;
+    const auto* b = reinterpret_cast<const uint8_t*>(out);
+    for (size_t i = size_t{r.w} * r.h; i-- > 0;) // in place, from the end as 16 bits grow
+        out[i] = cpp == 2 ? uint32_t{b[i * 2]} | uint32_t{b[i * 2 + 1]} << 8 : abi::rd_le32(b + i * 4);
+    return true;
 }
 
 namespace {
@@ -1277,7 +1297,10 @@ int32_t query_begin(fb::FbDev* dev, PipeClient& pc, uint32_t id, uint32_t type, 
     const auto t = static_cast<abi::PipeQueryType>(type);
     for (abi::PipeQueryType k : kDrawQueries)
         if (g_fixed && t == k) return abi::kErrNotImpl; // nothing counts samples or primitives
-    if (!(flags & abi::kPipeQueryResume) || q->type != t) query_reset(dev, *q);
+    if (!(flags & abi::kPipeQueryResume) || q->type != t) {
+        query_reset(dev, *q);
+        q->losses = pc.losses ? pc.losses->total() : 0;
+    }
     q->type = t, q->now = (flags & abi::kPipeQueryNow) != 0u;
     if (t == abi::PipeQueryType::kTimeElapsed && !timer_begin(dev, *q)) return abi::kErrNotImpl;
     q->active = true;
@@ -1301,6 +1324,7 @@ int32_t query_end(fb::FbDev* dev, PipeClient& pc, uint32_t id) {
     }
     q->active = false;
     pc.active_q[static_cast<uint32_t>(q->type)] = nullptr;
+    if (!q->hw && hw_mode(dev) && pc.losses) q->lost |= pc.losses->since(q->losses);
     return 0;
 }
 
@@ -1955,8 +1979,16 @@ int32_t pipe_query_result(fb::FbDev* dev, PipeClient& pc, uint32_t id, bool wait
     const QueryObj* q = find_query(pc, id);
     if (!q || q->active) return abi::kErrInval;
     uint64_t hw = 0;
-    if (q->hw && hw_queries(dev) && !dev->pipe_query_result(dev, q->hw, wait, hw)) return wait ? abi::kErrIo : 0;
-    out.available = 1, out.value = hw + q->sw;
+    const fb::QueryState s = q->hw && hw_queries(dev) ? dev->pipe_query_result(dev, q->hw, wait, hw) : fb::QueryState::kReady;
+    if (s == fb::QueryState::kPending) return wait ? abi::kErrIo : 0;
+    bool lost = q->lost || s == fb::QueryState::kLost;
+    if (s == fb::QueryState::kLost && pc.losses) {
+        // Requests carry work of several clients: it is lost for those the reset took something from
+        if (!dev->hw_work && !pc.losses->since(q->losses)) ++pc.losses->unknown;
+        lost = pc.losses->since(q->losses);
+    }
+    out.available = lost ? abi::kPipeQueryLost : abi::kPipeQueryReady;
+    if (!lost) out.value = hw + q->sw;
     return 0;
 }
 

@@ -65,3 +65,6 @@ KVM guest with 4 CPUs on a busy host, `bench_ipc`, medians of 12 runs, two boots
 | TSC | 6.5 and 24 µs | 11 and 27 µs |
 
 Over 243 s the guest clock was within 0.2 ppm of the host, with a reading uncertainty of about 25 ppm.
+
+On the DG1 machine (32 CPUs) the clock ran 18.3 ppm slow against another computer over 63 minutes, with a reading
+uncertainty of 1.3 ppm, and did not fall back to the HPET. It is as exact as the HPET that its rate comes from.

@@ -1,0 +1,152 @@
+// Host test: who is told what after a GPU reset (WorkLog), and which work of a driver it took (ResetLog)
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "gpu-srv/work_log.h"
+#include "drivers/intel-common/hang.h"
+
+#include <cstdio>
+#include <cstdlib>
+
+namespace usr {
+void* malloc(size_t n) { return std::malloc(n); }
+void free(void* p) { std::free(p); }
+} // namespace usr
+
+namespace {
+
+int g_checks = 0, g_failed = 0;
+
+void check(bool ok, const char* what) {
+    ++g_checks;
+    if (!ok) ++g_failed, std::printf("FAIL %s\n", what);
+}
+
+// Two engines; a request is open until submit()
+struct Gpu {
+    fb::FbDev dev;
+    fb::GpuWork e[2];
+    gpusrv::WorkLog log;
+    static inline Gpu* self = nullptr;
+
+    explicit Gpu(uint32_t seqno = 0) {
+        self = this;
+        for (fb::GpuWork& w : e) w = {0, seqno + 1, seqno, seqno};
+        dev.hw_work = [](fb::FbDev*, uint32_t n, fb::GpuWork& w) { return n < 2 && (w = self->e[n], true); };
+        dev.gpu_reset = [](fb::FbDev* d, const fb::GpuReset& r) { self->log.reset(d, r); };
+    }
+    void add(uint32_t n) { ++e[n].count, e[n].last = e[n].next; }
+    void submit(uint32_t n) { e[n].last = e[n].next++; }
+    void work(gpusrv::Losses& c, uint32_t n, bool send = true) {
+        log.enter(&dev, c);
+        add(n);
+        if (send) submit(n);
+        log.leave(&dev);
+    }
+    void look(gpusrv::Losses& c) { log.enter(&dev, c), log.leave(&dev); } // a request without work
+    void hang(uint32_t n, bool ok = true) {
+        const uint32_t hung = e[n].done + 1, last = e[n].last;
+        e[n].next = last + 1, e[n].done = last;
+        dev.gpu_reset(&dev, {ok, true, n, hung, last});
+    }
+};
+
+bool is(const gpusrv::Losses& c, uint32_t guilty, uint32_t innocent, uint32_t unknown) {
+    return c.guilty == guilty && c.innocent == innocent && c.unknown == unknown;
+}
+
+void attribution(uint32_t seqno) {
+    {
+        Gpu g(seqno);
+        gpusrv::Losses a, b, c;
+        g.look(c), g.work(a, 0), g.work(b, 0), g.hang(0);
+        check(is(a, 1, 0, 0), "the client of the hung request is guilty");
+        check(is(b, 0, 1, 0), "the client behind it is innocent");
+        check(is(c, 0, 0, 0) && !c.since(0), "a client without work has lost nothing");
+        check(g.log.size() == 0, "no work is left after the reset");
+        g.work(b, 0), g.hang(0);
+        check(is(a, 1, 0, 0) && is(b, 1, 1, 0), "the next reset counts for the next client only");
+    }
+    {
+        Gpu g(seqno);
+        gpusrv::Losses a, b;
+        g.work(a, 0, false), g.work(b, 0), g.hang(0);
+        check(is(a, 0, 0, 1) && is(b, 0, 0, 1), "a shared request hangs: unknown for both");
+    }
+    {
+        Gpu g(seqno);
+        gpusrv::Losses a, b;
+        g.work(a, 0), g.e[0].done = g.e[0].last;
+        g.work(b, 0), g.hang(0);
+        check(is(a, 0, 0, 0) && is(b, 1, 0, 0), "finished work is not lost");
+    }
+    {
+        Gpu g(seqno);
+        gpusrv::Losses a, b;
+        g.work(a, 1), g.work(b, 0), g.hang(0);
+        check(is(a, 0, 0, 0) && is(b, 1, 0, 0), "the other engine goes on");
+    }
+    {
+        Gpu g(seqno);
+        gpusrv::Losses a, b;
+        g.work(b, 0);
+        g.log.enter(&g.dev, a);
+        g.add(0), g.submit(0), g.hang(0), g.add(0), g.submit(0);
+        g.log.leave(&g.dev);
+        check(is(b, 1, 0, 0) && is(a, 0, 1, 0), "a reset during a request counts what was added before");
+        g.hang(0);
+        check(is(a, 1, 1, 0) && is(b, 1, 0, 0), "and later what was added after it");
+    }
+    {
+        Gpu g(seqno);
+        gpusrv::Losses a, b;
+        g.work(a, 0, false), g.work(b, 0);
+        g.log.forget(a), g.hang(0);
+        check(is(a, 0, 0, 0) && is(b, 0, 0, 1), "a client that is gone still shares the request");
+    }
+    {
+        Gpu g(seqno);
+        gpusrv::Losses a;
+        for (int i = 0; i < 1000; ++i) g.work(a, 0);
+        check(g.log.size() == 1, "consecutive work of one client takes one entry");
+    }
+}
+
+void failures() {
+    Gpu g;
+    gpusrv::Losses a, b, idle, late;
+    g.look(idle), g.work(a, 0), g.work(b, 0), g.hang(0, false);
+    check(is(a, 1, 0, 0) && is(b, 0, 1, 0) && is(idle, 0, 1, 0), "a failed reset reaches every client");
+    check(a.since(a.total()) && idle.since(idle.total()), "and everything after it is lost");
+    g.look(late);
+    check(late.down && late.total() == 0, "also for a client that comes later");
+
+    Gpu h;
+    h.dev.hw_work = nullptr;
+    gpusrv::Losses c, d;
+    h.look(c), h.look(d), h.dev.gpu_reset(&h.dev, {});
+    check(is(c, 0, 0, 1) && is(d, 0, 0, 1), "a driver that cannot tell: unknown for all");
+}
+
+void reset_log() {
+    fb::intel::ResetLog l;
+    check(!l.lost(0, 5), "no reset, nothing lost");
+    l.add(10), l.add(20);
+    check(!l.lost(0, 9) && l.lost(0, 10) && l.lost(0, 11), "the first reset took the requests from 10");
+    check(!l.lost(1, 19) && l.lost(1, 20), "work begun after it is judged by the second");
+    check(!l.lost(2, 30), "and work begun after both by none");
+    fb::intel::ResetLog w;
+    w.add(0xfffffffeu);
+    check(!w.lost(0, 0xfffffffdu) && w.lost(0, 1), "numbers wrap");
+}
+
+} // namespace
+
+int main() {
+    attribution(0);
+    attribution(0xfffffffdu);
+    failures();
+    reset_log();
+    std::printf("work_log_test: %d checks, %d failed\n", g_checks, g_failed);
+    return g_failed != 0;
+}

@@ -19,9 +19,20 @@ Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt
 - Pool entries are uncached: the display does not see the last level cache. The pages are flushed from the CPU caches
   first, as dirty lines would overwrite them later.
 - All entries that nobody has allocated point to one zeroed scratch page, after the start and again when memory is freed,
-  so GPU accesses outside of all allocations do no harm. Before entries change, engines that an earlier instance of
-  the driver left running are stopped, with a reset if they do not report idle. Equal ring pointers do not mean idle: shaders
-  may still run.
+  so GPU accesses outside of all allocations do no harm. Before entries change, the engines are stopped and reset
+  (`engines_stop()`), as an earlier instance of the driver may have left them running. Equal ring pointers do not mean
+  idle: shaders may still run. An idle engine keeps state, too.
+- The bus master bit does not stop the engines of Sandy Bridge (the Ivy Bridge PRM, volume 1 part 6, says that it only
+  enables MSI there). Measured on the MacBook Air: a batch writes a counter to system memory, the CPU reads it every
+  millisecond, and the kernel clears the bit for 100 ms by an unbind, `PCICMD` 0x407 to 0x403.
+
+  | Engine | Samples with the bit clear | Memory changed | `ACTHD` moved | Steps per ms, bit set and clear | Whole run, bit left set and cleared |
+  |---|---|---|---|---|---|
+  | blitter, fills of 1024x256 | 101 | 100 of 100 | 100 of 100 | 14.6, 14.6 | 275 ms, 275 ms |
+  | render, `PIPE_CONTROL` writes | 101 | 100 of 100 | 100 of 100 | 4820, 4820 | 333 ms, 333 ms |
+
+  The render engine also finished two requests in that time and started the next ones, so it goes on fetching commands.
+  Memory of a driver that was killed is therefore safe only after the next one has reset the engines.
 - What planes, sprites and cursors read comes from their registers (`display_used()`) and keeps its entries: the pool ends
   before such a surface and does not use its stolen pages, allocations go around it. On Haswell the plane first moves back
   to the firmware framebuffer, as it may show a surface of an earlier instance.
@@ -39,18 +50,26 @@ Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt
   (`intel-common/hang.h`) is a new fence, a change of `ACTHD`, a unit in `INSTDONE` that gets done for the first time, or
   a pipeline counter that moves, so a long batch or draw goes on. The windower counts started pixel threads for this in
   all draws, except in those outside of an open samples query.
-- It is checked when somebody waits for a fence or polls one, never by a timer. A lost fence counts as reached: OpenGL
-  has no robustness status here that would tell the client.
-- The kernel ends a call to the server after 5 s. `glReadPixels` behind a longer draw returns without pixels; `glFinish`
-  and `glClientWaitSync` poll and are not limited.
+- It is checked when somebody waits for a fence or polls one, and by `rest_hook` while work is unfinished. `recover()` names
+  the request that hung and the last one that was lost; see "GPU resets" in `gpu-3d-interface.md`.
+- The kernel ends a call to the server after 5 s. libGL and libvk poll a fence before they read pixels, textures, buffers
+  or query results, so longer draws are fine. Deleting a shader behind one still waits in the server.
 - After a reset the ring runs before the setup commands of the engine go in, then drawing goes on (`rcs: restarted`).
 - The GT clock is RP0 from a submission until gpu-srv had no request for 50 ms and both engines are done, then RPn.
 - Then the GT may sleep (RC6). The first access to a GT register takes forcewake (`Device::wake`), `rest_hook` releases
-  it. There is no logical context, so the next command is preceded by the setup of the engine again.
+  it. No state of the pipeline is kept, so the next command is preceded by the setup of the engine again.
 - GTT entries, display registers, fences in memory and the residency counter (`0x138108`) do not wake the GT. The
   timestamp runs on in RC6 on Sandy Bridge.
 - `/dev/fb0/ctl` shows `gt_mhz` (only while awake), `gt_request_mhz` and `rc6_ms`. Written there, `set clock_saving 0`
-  and `set rc6 0` turn both off. They start off on Haswell until they have been tested there.
+  and `set rc6 0` turn both off.
+- On Haswell the render engine locks up after every sleep when it goes to sleep with the state that draws leave: the restore
+  never ends, with `IPEHR` at a `3DSTATE_VF`. So it has two contexts. `rcs_park` switches to one that has never drawn before
+  the GT may sleep, and the setup after the wake switches back, as i915 does with its kernel context.
+- Up to Gen7 the ring to the cache and the memory runs at the clock of the CPUs, which is low while they wait for the GT.
+  `clock_floor` tells the power controller the lowest CPU clock for each GT clock. A 1024x768 clear on the MacBook Air
+  went from 1.40 to 1.29 ms on the GPU. `set clock_floor 0` turns it off; it starts off on Haswell, too.
+- `set watermarks 1` lets the memory refresh itself while the display reads from its FIFO (`watermark.cc`, Sandy Bridge with
+  one pipe and no scaling). It is off by default. `underrun=1` in the status line: the FIFO ran empty since then.
 - Writes to GT registers (below `0x40000`) pass a queue that drops them when it is full. `Device::wr` waits for room.
 
 ## Blitter (`blt.cc`)
@@ -159,9 +178,19 @@ What differs from Gen7.5:
 - Compute shaders run in software because nobody wrote that part, not because the hardware cannot. The PRM documents
   threads through the media pipeline, 16 barriers and atomics on buffers with the old value returned. There is no shared
   local memory, no typed image access, no write below 32 bits and no `GPGPU_WALKER`. Mesa has compute from Gfx7 on.
-  Measured with a probe on the MacBook Air, one `MEDIA_OBJECT` a thread and one workgroup at a time:
+  Measured with a probe on the MacBook Air, one `MEDIA_OBJECT` a thread:
   - All 13 atomic operations from 480 lanes on one dword: old values and result are those of one order of the operations.
-  - Barriers of 8, 48 and 60 threads, eight in a row: no thread went on early. Without them 375 of 384 checks were early.
+  - Barriers of 8 and 48 threads, eight in a row: no thread went on early. Without them 375 of 384 checks were early.
+  - Workgroups side by side, at most 48 threads: 2 of 24, 3 of 16, 6 of 8, 12 of 4 and 16 of 3, their threads started in
+    turns or one group after the other. Each of the 16 barriers and 16 interface descriptors works, also in pairs that differ.
+  - The next workgroup may use a barrier again after `MEDIA_STATE_FLUSH` has waited for all threads to be free: 150 groups of
+    8 on 6 barriers, 40 groups of 48 on one. `n0` was 0 at every start and after every barrier.
+  - Shared memory in a buffer, a part for each barrier id: writes, an atomic counter and reads of all other threads' values
+    between barriers, up to 200 groups of 8 in 6 parts and 40 groups of 48 in one. No value was wrong.
+  - Between the draws of a 3D program, 120 times: its picture stayed the same to the pixel.
+  - A workgroup of 60 threads, all the hardware has, did not end twice, each time the first such group after a load of the
+    driver. After the engine reset 11 of 11 ended, and in an earlier probe all did. The cause is not known. It would fit a
+    thread slot that stays taken until a reset: groups of 48 do not notice it, and the driver did not reset at its start then.
   - 3D to media and back takes 1.9 µs, 2.3 µs with a thread, the same flushes alone 1.2 µs, without setting 3D state again.
   - Data port messages have to have a header, as the PRM says: without it writes are lost and replies never come. It is
     `g0` with dword 2 cleared. A media thread has its barrier id (bits 27:24) and interface descriptor (8:4) there, the
@@ -169,7 +198,7 @@ What differs from Gen7.5:
     such writes are dropped, with absolute addresses they hit other memory; the machine stopped in a run that did that.
   - An engine reset ends a thread that never ends, and the test suites pass after it.
 
-  Open: several workgroups at the same time, using a barrier again for the next group, shared memory, indirect dispatch.
+  Open: indirect dispatch, the group of 60 after a reset at the start, push constants by `MEDIA_CURBE_LOAD`.
 - `:uv` immediates do not work, although Mesa lists them for Gfx6: lanes 4 to 7 numbered with one shared the scratch memory
   of lanes 0 to 3. `:v` does, and the encoder refuses `:uv`. Scattered dword messages work for scratch memory, where Mesa
   uses them from Gfx7 on only.
@@ -198,5 +227,5 @@ array variants need more memory than the pool has, and so does `--fp16`: the tes
 
 Stop all drawing before. After a kill the engines go on and write into memory that has other owners by then. Measured with
 bus mastering still on: 0xffff80ff, the colour of a long draw, was in pages handed out after the kill, and a page table entry had
-reserved bits set. The kernel now clears the bus master bit when a loaded driver ends. Whether that stops the engines on
-Haswell is not tested. The Ivy Bridge PRM (vol. 1 part 6, 1.1.18) says that the bit only enables the interrupt messages there.
+reserved bits set. The kernel clears the bus master bit when a loaded driver ends. That does not stop the engines of
+Sandy Bridge, see the measurement above. On Haswell it is not tested.

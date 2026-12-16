@@ -865,6 +865,9 @@ extern "C" int main(int argc, char** argv) {
         bench(d);
         return 0;
     }
+    // Tests draw into the screen at handle 0, which another program may have replaced by its own surface.
+    d.begin(GpuCmdOp::kPresent), d.put(0u, 0, 0, d.width, d.height), d.end();
+    if (d.submit() != 0) return printf("[2dsuite] cannot show the screen\n"), 1;
     counters("before");
     fills_and_copies(d);
     operators(d);

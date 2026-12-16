@@ -267,6 +267,7 @@ struct GlTexture : GlTexParams {
     uint8_t  pipe_stale; // kPipeStale*: GPU-side changes not yet in the pipe copy
     bool     gem_mips;   // gem_handle holds a mip chain
     bool     gem_stale;  // GPU-side changes went only into the pipe copy, which pipe drivers sample
+    bool     gem_defer;  // level 0 is defined, the fixed-function BO is created on first use (tex_gem_bo)
     uint32_t gen;        // content generation, render targets reload when it changes
     uint32_t serial;     // unique per texture object, keys its separately stored mip images
     uint32_t samples;    // per texel of multisampled targets, else 0
@@ -816,6 +817,7 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     uint8_t   cs[kGlCsBytes];
     size_t    cs_pos;
     uint32_t  submissions;
+    bool      gpu_idle; // the GPU completed all submissions
 
     // Batched screen-space triangles (pass 0 + multitexture pass 1 + float-native WARP)
     ScreenTri         tri_batch[kMaxBatchTris];
@@ -1058,7 +1060,7 @@ inline uint32_t query_bits(GLenum target) {
     if (target == GL_ANY_SAMPLES_PASSED) return 1u;
     return t == kQuerySamples ? query_counter_bits() : t == kQueryTime ? query_timer_bits() : 32u;
 }
-// Result of an ended server query; kPending only without wait
+// Result of an ended server query; with wait it polls until there is one, kPending only without
 enum class QueryPoll : uint8_t { kPending, kReady, kLost };
 QueryPoll query_poll(uint32_t id, bool wait, uint64_t& v);
 void sleep_ms(uint32_t ms); // gl_drm.cc
@@ -1564,6 +1566,8 @@ void glsl_comp_load(GlTexture& t, const GlCompImage& im);
 void glsl_comp_upload(const GlTexture& t, const GlCompImage& im, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 // Fixed-function BO of a texture: level 0 storage, and texels of one of its levels
 bool tex_gem_alloc(GlTexture& t, uint32_t w, uint32_t h, uint8_t fmt);
+uint32_t tex_gem_bo(GlTexture& t);
+inline bool tex_gem_defined(const GlTexture& t) { return t.gem_handle || t.gem_defer; }
 void tex_gem_write(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h, GLenum format,
                    GLenum type, const void* pixels);
 void tex_gen_mips(GlTexture& t);
@@ -1727,7 +1731,7 @@ void glsl_init_samples(uint32_t tex, bool zs); // initial contents of a multisam
 // Sets the components in mask of a colour target to those of (0, 0, 0, 1) within the rectangle r
 void glsl_fill_components(const GlImagePlace& at, abi::PipeFmt fmt, const uint32_t r[4], uint32_t mask);
 // Rows of stored texels that reach the client without pixel transfer operations or conversion of each component
-enum class PxRow : uint8_t { kNone, kBytes, kFloats };
+enum class PxRow : uint8_t { kNone, kBytes, kFloats, kHalves, kHalfFloats }; // kHalfFloats: stored halves to GL_FLOAT
 PxRow px_row_kind(abi::PipeFmt fmt, GLenum base, GLenum format, GLenum type);
 void px_row(PxRow kind, uint8_t* d, const uint32_t* s, uint32_t n, GLenum format, bool has_alpha);
 void glsl_clear_color(uint32_t i, const uint32_t v[4]); // draw buffer i to values of its type, float unless integer

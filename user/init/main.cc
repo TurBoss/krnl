@@ -104,6 +104,21 @@ int32_t find_live_pid(abi::IoRing& ring, const char* name, int32_t known) {
     return found;
 }
 
+// A server may have to leave its device at rest first; without a handler for the signal it ends at once.
+void stop_service(abi::IoRing& ring, int32_t pid) {
+    constexpr uint32_t kLimitMs = 5000, kStepMs = 10; // longer than a GPU driver waits for a lock-up
+    const auto id = static_cast<uint32_t>(pid);
+    (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSignal, id, 0, 0, abi::kSigTerm, 24));
+    for (uint32_t ms = 0; ms < kLimitMs; ms += kStepMs) {
+        const int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, id, 0, 0, abi::kWaitNoHang, 25));
+        if (r >= 0) return;
+        if (r != abi::kErrAgain) break;
+        usr::sleep_ms(ring, kStepMs);
+    }
+    (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kKill, id, 0, 0, 0, 24));
+    (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kWait, id, 0, 0, 0, 25), 200);
+}
+
 void supervise_core_svcs(abi::IoRing& ring, ManagedSvc svcs[5], uint32_t& restarts) {
     for (size_t i = 0; i < 5; ++i) {
         if (svcs[i].pid <= 0 || svcs[i].exited_clean || svcs[i].gave_up) continue;
@@ -424,11 +439,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         }
                         const int32_t live_pid = find_live_pid(ring, svcs[i].name, svcs[i].pid);
                         if (live_pid >= 0) {
-                            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kKill,
-                                                               static_cast<uint32_t>(live_pid), 0, 0, 0, 24));
-                            (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kWait,
-                                                                      static_cast<uint32_t>(live_pid), 0, 0, 0, 25),
-                                                  200);
+                            stop_service(ring, live_pid);
                         }
                         svcs[i].exited_clean = false;
                         svcs[i].gave_up = false;
@@ -462,11 +473,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         if (daemons[i].pid >= 0) {
                             const int32_t live_pid = find_live_pid(ring, daemons[i].name, daemons[i].pid);
                             if (live_pid >= 0) {
-                                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kKill,
-                                                                   static_cast<uint32_t>(live_pid), 0, 0, 0, 24));
-                                (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kWait,
-                                                                          static_cast<uint32_t>(live_pid), 0, 0, 0, 25),
-                                                      200);
+                                stop_service(ring, live_pid);
                             }
                             daemons[i].pid = -1;
                         }
@@ -535,11 +542,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                     if (daemons[i].pid >= 0) {
                                         const int32_t live_pid = find_live_pid(ring, daemons[i].name, daemons[i].pid);
                                         if (live_pid >= 0) {
-                                            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kKill,
-                                                                               static_cast<uint32_t>(live_pid), 0, 0, 0, 24));
-                                            (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kWait,
-                                                                                      static_cast<uint32_t>(live_pid), 0, 0, 0, 25),
-                                                                  200);
+                                            stop_service(ring, live_pid);
                                         }
                                         daemons[i].pid = -1;
                                     }

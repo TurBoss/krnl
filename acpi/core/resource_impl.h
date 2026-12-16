@@ -63,7 +63,7 @@ template <class F> bool each_resource(const uint8_t* p, size_t n, const F& fn) {
             fn(r);
         } else if (tag == 0x09 && len >= 2) {
             if (len < 2 + size_t{4} * d[1]) return false;
-            r.kind = Kind::kIrq, r.producer = !(d[0] & 1), r.level = !(d[0] & 2), r.low = d[0] & 4, r.shared = d[0] & 8;
+            r.kind = Kind::kIrq, r.large = true, r.producer = !(d[0] & 1), r.level = !(d[0] & 2), r.low = d[0] & 4, r.shared = d[0] & 8;
             for (uint32_t i = 0; i < d[1]; ++i) r.base = get(d + 2 + size_t{4} * i, 4), fn(r);
         } else if (tag == 0x0C || tag == 0x0E) {
             r.kind = tag == 0x0C ? Kind::kGpio : Kind::kSerial;

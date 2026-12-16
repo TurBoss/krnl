@@ -39,6 +39,23 @@ struct Area {
     uint32_t pitch = 0, x = 0, y = 0;
 };
 
+// Requests of one engine, numbered in a sequence of its own that wraps
+struct GpuWork {
+    uint32_t count = 0; // changes with all work that is added
+    uint32_t next = 0;  // the earliest request that takes more work
+    uint32_t last = 0;  // the request that completes everything added so far
+    uint32_t done = 0;  // the newest one known to be complete
+};
+
+// A reset of an engine: requests hung to last are lost, hung is the one that did not complete
+struct GpuReset {
+    bool ok = true;     // the engine works again
+    bool named = false; // the driver can tell what follows
+    uint32_t engine = 0, hung = 0, last = 0;
+};
+
+enum class QueryState : uint8_t { kPending, kReady, kLost };
+
 struct FbDev {
     const char* name = nullptr;
     bool hw_present = false;
@@ -91,6 +108,8 @@ struct FbDev {
     bool (*hw_set_scanout)(FbDev* self, uint32_t vram_off, bool vsync) = nullptr;
     void (*hw_flush)(FbDev* self) = nullptr;
     void (*hw_wait_idle)(FbDev* self) = nullptr;
+    // Optional: the process ends and others get its memory: returns once the device writes to none of it.
+    void (*hw_stop)(FbDev* self) = nullptr;
     // The BO range [vram_off, vram_off + bytes) is freed after hw_wait_idle: driver copies of it must not outlive it.
     void (*hw_vram_free)(FbDev* self, uint64_t vram_off, uint64_t bytes) = nullptr;
     // Optional, replaces hw_wait_idle and hw_vram_free when a BO goes: returns once queued GPU work no longer
@@ -100,6 +119,10 @@ struct FbDev {
     // With them a freed BO range returns to the heap (after hw_vram_free) once its token passed, without waiting.
     uint64_t (*hw_fence)(FbDev* self) = nullptr;
     bool (*hw_fence_passed)(FbDev* self, uint64_t token) = nullptr;
+    // Optional: the requests of engine n (GpuReset::engine), false past the last engine. Only reads the driver's counters.
+    bool (*hw_work)(FbDev* self, uint32_t n, GpuWork& w) = nullptr;
+    // Set by gpu-srv: the driver calls it after every reset. It calls nothing of the driver but hw_work.
+    void (*gpu_reset)(FbDev* self, const GpuReset& r) = nullptr;
     // Set by gpu-srv: offscreen video memory for the driver itself, at an offset like vram_off.
     bool (*vram_take)(FbDev* self, uint64_t bytes, uint64_t align, uint64_t& off) = nullptr;
     void (*vram_give)(FbDev* self, uint64_t off, uint64_t bytes) = nullptr;
@@ -238,8 +261,8 @@ struct FbDev {
     void (*pipe_query_destroy)(FbDev* self, gpu::pipe::Query* q) = nullptr;
     bool (*pipe_query_begin)(FbDev* self, gpu::pipe::Query* q) = nullptr;
     bool (*pipe_query_end)(FbDev* self, gpu::pipe::Query* q) = nullptr;
-    // False while the result is not available; with wait, false only when the GPU is lost.
-    bool (*pipe_query_result)(FbDev* self, gpu::pipe::Query* q, bool wait, uint64_t& value) = nullptr;
+    // With wait never kPending; kLost: a reset took work between creation and end. Both leave value alone.
+    QueryState (*pipe_query_result)(FbDev* self, gpu::pipe::Query* q, bool wait, uint64_t& value) = nullptr;
     // Optional: current time of the clock kTimestamp queries use, in nanoseconds. Without it gpu-srv takes the CPU's.
     uint64_t (*pipe_timestamp)(FbDev* self) = nullptr;
     // Driver texture layout, chosen per texture: 0 (or nullptr) keeps the gpu::pipe linear layout written by gpu-srv.
