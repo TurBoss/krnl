@@ -8,6 +8,7 @@
 #include "core/pipe.h"
 #include "core/vec.h"
 #include "core/shader/ir.h"
+#include "core/util/range_heap.h"
 #include "drivers/common/gpu_util.h"
 #include "drivers/common/pm4.h"
 #include "drivers/fb_drv.h"
@@ -229,6 +230,7 @@ constexpr uint32_t  kCtxSpiPsInputEna           = 0x286CCu;
 constexpr uint32_t  kCtxSpiPsInputAddr          = 0x286D0u;
 constexpr uint32_t  kCtxSpiPsInControl          = 0x286D8u;
 constexpr uint32_t  kCtxSpiBarycCntl            = 0x286E0u;
+constexpr uint32_t  kCtxSpiTmpringSize          = 0x286E8u; // WAVES [11:0], WAVESIZE [24:12] in 1 KiB units
 constexpr uint32_t  kCtxSpiShaderPosFormat      = 0x2870Cu;
 constexpr uint32_t  kCtxSpiShaderZFormat        = 0x28710u;
 constexpr uint32_t  kCtxSpiShaderColFormat      = 0x28714u;
@@ -612,9 +614,13 @@ struct GcnDev {
     bool         shader_valid[kMaxGcnShaders]{};
     uint32_t     bound_fs_id = 0u;
 
-    // gpu::pipe shader pool block allocator (256 blocks x 256 bytes = 64 KiB at kShPipeBase)
-    uint64_t     pipe_sh_bitmap[4]{};
-    uint32_t     pipe_sh_cursor = 0u;
+    // gpu::pipe shader code: the 64 KiB tail pool at kShPipeBase first, then video memory from gpu-srv (vram_take)
+    gpu::RangeHeap* pipe_heap = nullptr;
+    gpu::Vec<GcnPipeShader*> pipe_shaders; // live pipe shaders, least recently drawn evicted first
+    uint32_t     draw_serial = 0u;
+    // SPI_TMPRING_SIZE scratch ring from vram_take: waves * wave_bytes
+    uint64_t     scratch_off = 0u;
+    uint32_t     scratch_wave_bytes = 0u, scratch_waves = 0u;
 };
 
 // --- Shared Driver Helpers (implemented in driver.cc) ---
@@ -918,9 +924,14 @@ constexpr uint32_t kGcnScratchDescDw = kGcnTexUnits * kGcnTexDwords;
 
 struct GcnPipeShader {
     gpu::shader::Stage stage = gpu::shader::Stage::kVertex;
-    uint32_t pool_block = 0u; // block index in [0..kShPipeBlocks)
-    uint32_t block_count = 0u;
-    uint32_t pool_off = 0u;   // byte offset relative to d->shader_vram_off
+    uint64_t code_off = 0u;    // video memory offset of the resident code, 256-byte aligned
+    uint32_t code_bytes = 0u;
+    uint32_t* code = nullptr;  // system memory copy: evicted code is uploaded again
+    bool     resident = false;
+    bool     code_tail = false; // resident in the tail pool, else in vram_take memory
+    uint32_t last_use = 0u;    // draw serial
+    bool     uses_scratch = false;     // SCRATCH_EN: spills and temp arrays in the scratch ring
+    uint32_t scratch_lane_bytes = 0u;  // per invocation
     uint32_t num_vgprs = 0u;
     uint32_t num_sgprs = 0u;
     uint32_t num_params = 0u; // VS: exported PARAM count; FS: interpolated input count
@@ -937,8 +948,6 @@ struct GcnPipeShader {
     bool     color0_all = false;
     bool     exp_f32 = false;
     uint8_t  mrt_mask = 0u;   // FS: bitmask of MRT outputs written
-    bool     uses_scratch = false;     // SCRATCH_EN: spills and temp arrays in the scratch ring
-    uint32_t scratch_lane_bytes = 0u;  // per invocation
 
     // Varying semantic table for VS->FS SPI_PS_INPUT_CNTL matching
     struct VaryingInfo {
