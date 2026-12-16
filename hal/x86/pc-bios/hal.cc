@@ -209,13 +209,6 @@ uint32_t g_ioapic_base = 0;
 hal::x86::IoApic g_ioapic{};
 uint32_t g_bsp_cr4_bits = 0x00000010u;
 
-void init_ioapic() {
-    if (g_ioapic_base == 0 || !g_lapic.active()) return;
-    outb(kPic1Data, 0xFF);
-    outb(kPic2Data, 0xFF);
-    g_ioapic.init(g_ioapic_base, g_acpi, g_cpu[0].hw_id);
-}
-
 void tss_set_io_bitmap(Cpu& c, bool allow) {
     if (allow == c.tss_io_open) return;
     c.tss_io_open = allow;
@@ -385,7 +378,7 @@ hal::MemMap g_mem{kUserVirtBase};
 hal::BootModule g_boot_modules[hal::kMaxBootModules];
 
 bool irq_enable(hal::IrqId irq) {
-    if (irq >= hal::x86::kMsiFirstIrq) {
+    if (irq >= hal::x86::g_msi_first_irq) {
         return g_lapic.active(); // Edge-triggered MSI/MSI-X delivered directly to LAPIC
     }
     if (g_ioapic.active()) return g_ioapic.open(irq);
@@ -753,8 +746,7 @@ void init_idt_and_pic() {
         set_idt_gate(static_cast<uint8_t>(v), reinterpret_cast<void (*)()>(reinterpret_cast<uintptr_t>(hal_exception_entries + v * 16u)), v == 3 ? 0xEE : 0x8E);
     g_idt[8] = IdtEntry{0, static_cast<uint16_t>(kGdtDfTss * 8u), 0, 0x85, 0}; // task gate
     for (uint32_t v = 0x20; v <= hal::x86::kMsiLastVector; ++v) {
-        if (v < 0x38 || v >= hal::x86::kMsiFirstVector)
-            set_idt_gate(static_cast<uint8_t>(v), reinterpret_cast<void (*)()>(reinterpret_cast<uintptr_t>(hal_vector_entries + (v - 0x20) * 16u)), 0x8E);
+        set_idt_gate(static_cast<uint8_t>(v), reinterpret_cast<void (*)()>(reinterpret_cast<uintptr_t>(hal_vector_entries + (v - 0x20) * 16u)), 0x8E);
     }
     set_idt_gate(0x80, hal_syscall_entry, 0xEE);
     set_idt_gate(0xF0, hal_ipi_entry, 0x8E);
@@ -1064,6 +1056,19 @@ void init_cpu_records() {
                      [&](uint32_t c, Cpu& rec) { init_cpu_record(rec, c, ids[c]); });
 }
 
+void init_ioapic() {
+    if (g_ioapic_base == 0 || !g_lapic.active()) return;
+    const uint8_t pic1 = inb(kPic1Data), pic2 = inb(kPic2Data);
+    outb(kPic1Data, 0xFF);
+    outb(kPic2Data, 0xFF);
+    // Only the registers in the page of the APICs are mapped.
+    if (g_ioapic.init(g_acpi, g_cpu[0].hw_id, g_cpu[0].msi,
+                      [](uint32_t pa) { return reinterpret_cast<volatile uint32_t*>(pa >= 0xFEC00000u && pa <= 0xFEFFF000u ? pa : 0u); },
+                      [](size_t bytes) { return g_mem.alloc(bytes, kUserVirtBase); })) return;
+    outb(kPic1Data, pic1);
+    outb(kPic2Data, pic2);
+}
+
 void delay_us(uint32_t us) {
     hal::x86::Stopwatch watch(g_hpet);
     while (watch.us() < us) asm volatile("pause");
@@ -1085,7 +1090,7 @@ bool msi_alloc(hal::CpuId cpu, hal::MsiRoute* out) {
     return g_lapic.active() && g_cpu.has(cpu) && g_cpu[cpu].msi.alloc(cpu, g_cpu[cpu].hw_id, out);
 }
 
-void msi_free(hal::IrqId irq) { g_cpu[(irq - hal::x86::kMsiFirstIrq) / hal::x86::kMsiPerCpu].msi.release(irq); }
+void msi_free(hal::IrqId irq) { g_cpu[(irq - hal::x86::g_msi_first_irq) / hal::x86::kMsiPerCpu].msi.release(irq); }
 
 const char* cpu_start(hal::CpuId cpu, void (*entry)(hal::CpuId)) {
     if (!g_lapic.active()) return "no local APIC";
@@ -1127,7 +1132,7 @@ bool g_rdmsr_fixup_ok = false;
 void boot_report(void (*put)(const char* s, size_t len)) {
     hal::Report r{put};
     if (g_lapic.active()) {
-        r.s("[acpi] madt cpus=").u(g_cpu.count()).s(" lapic=").x(g_acpi.lapic_base).s(" ioapic=").x(g_ioapic_base);
+        r.s("[acpi] madt cpus=").u(g_cpu.count()).s(" lapic=").x(g_acpi.lapic_base).s(" ioapic=").x(g_ioapic_base).s(" ioapics=").u(g_ioapic.count()).s(" lines=").u(g_ioapic.lines());
         r.s(g_lapic.x2apic() ? " x2apic=on\n" : " x2apic=off\n");
     }
     if (g_mem_beyond_window != 0) {
@@ -1303,9 +1308,7 @@ uint32_t pci_route_irq(uint8_t bus, uint8_t slot, uint8_t /*func*/, uint8_t pin,
     if (cur_bus == 0u) {
         uint32_t gsi = 0;
         if (hal::acpi_lookup_pci_gsi(g_acpi, cur_slot, cur_pin, &gsi)) {
-            if (gsi < (g_ioapic.active() ? hal::x86::IoApic::kLines : 16u)) {
-                return gsi;
-            }
+            if (const hal::IrqId irq = irq_of_line(gsi)) return irq;
         }
     }
     return legacy_irq;
@@ -1389,8 +1392,8 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
         return;
     }
 
-    if (frame->vector >= 0x21 && frame->vector <= 0x37) {
-        const uint32_t irq = frame->vector - 0x20;
+    const bool isa = frame->vector >= hal::x86::kIsaFirstVector && frame->vector < hal::x86::kMsiFirstVector;
+    if (const uint32_t irq = isa ? frame->vector - hal::x86::kIsaFirstVector : me.id == 0 ? g_ioapic.irq_at(frame->vector) : 0u) {
         if (g_ioapic.active()) {
             g_ioapic.mask(irq);
             g_lapic.eoi();

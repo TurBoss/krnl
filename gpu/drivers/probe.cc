@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "drivers/fb_drv.h"
+#include "common/pci_client.h"
 #include "common/read_all.h"
 
 namespace fb {
@@ -154,8 +155,12 @@ FbDev* map_and_probe(abi::IoRing& ring, const char* ln, FbDev* (*probe)(abi::IoR
     q.aux[0] = abi::pci_encode_bdf(bus, slot, func);
     // Prefetchable BARs are VRAM apertures: map them write-combining (VirtIO keeps its config BAR uncached).
     q.aux[1] = (parse_hex_n(ln + 8, 4) == abi::kPciVendVirtio) ? 0u : (1u << abi::kPciNumBars) - 1u;
-    if (usr::ring_call(ring, q) != 0 || !pinfo.present) return nullptr;
-    return probe(ring, pinfo);
+    const auto pid = static_cast<uint32_t>(usr::ring_call(ring, usr::make_sqe(abi::OpCode::kGetId, 0, 0, 0, 0, 108)));
+    // Fails when another process drives the function. Its owner keeps bus mastering when an earlier driver ends late.
+    if (usr::pci_bind(ring, ln, "gpu-srv", pid) < 0) return nullptr;
+    FbDev* const d = usr::ring_call(ring, q) == 0 && pinfo.present ? probe(ring, pinfo) : nullptr;
+    if (!d) (void)usr::pci_unbind(ring, ln);
+    return d;
 }
 
 } // namespace

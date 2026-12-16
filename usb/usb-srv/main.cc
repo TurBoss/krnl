@@ -503,7 +503,7 @@ int32_t receive(const abi::Sqe& recv) {
             const bool active = pending(h);
             polled |= active && h->polled();
             unsure |= active && !h->irq_seen;
-            announced &= h->irq_seen && h->hcd->ports_event;
+            announced &= h->irq_seen && h->hcd->announces;
         }
         const uint32_t every = announced ? kCheckAnnouncedMs : kCheckMs;
         look |= hosts_changed();

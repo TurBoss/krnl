@@ -42,11 +42,12 @@ wait, so a service can look at the load periodically without waking an idle mach
 ```
 state0 C1 latency_us=2 residency_us=2
 state1 C2 latency_us=100 residency_us=300
-cpu0 busy_us=48211 idle_us=18206144 brief_us=5120 wake=324 C1=51/90ms C2=273/18116ms
+cpu0 busy_us=48211 idle_us=18206144 brief_us=5120 wake=324 empty=12 C1=51/90ms C2=273/18116ms
 ```
 
 `busy_us` and `idle_us` include the current sleep, so two reads give the load of each CPU. `brief_us` is the part of
-`idle_us` from idle periods under 200 us.
+`idle_us` from idle periods under 200 us that ended with a task to run. `empty` counts how often the CPU woke, looked
+for a task and found none.
 
 A driver adds a state by writing an `abi::IdleStateSpec` there (superuser).
 
@@ -88,7 +89,8 @@ The boot log has one line with the method, and in brackets the reason when an ob
 
 Every 30 ms it takes the busy share of each CPU from `/proc/cpuidle` and asks for the lowest speed at which the work
 would fill 75 % of the time (60 to 90 % by preference). A CPU that was busy for 95 % gets the highest speed, because nothing tells
-how much it could use. The higher need of the last two intervals counts, so one quiet interval does not slow a CPU down.
+how much it could use. The speed rises at once and falls gradually: from the highest speed to 0 it would take 200 ms, or
+60 ms with a preference above 128. So work that comes in bursts finds the CPU fast.
 A domain follows its busiest CPU. APERF and MPERF correct the load of a CPU above its nominal speed. They are only
 read on CPUs that were busy for a quarter of the interval: a read is an IPI, which would wake an idle one.
 
@@ -96,11 +98,11 @@ Two CPUs that wait for each other in turns, such as a program and a service, are
 higher speed would shorten the whole exchange. So idle periods under 200 us (`brief_us`) count as busy, unless the
 preference is above 128.
 
-The decision comes up to 30 ms late, or 40 ms from complete idleness. Work that is over before runs at the old speed, and so do
+The decision comes up to 30 ms late, or 35 ms if the CPUs have just become idle. Work that is over before runs at the old speed, and so do
 short benchmarks: compare them at preference 0.
 
 An idle machine is not woken for it. Once all CPUs are at the lowest speed, only new load can change anything, so the
-driver waits with a lazy timeout. The load until then is of an unknown length, so a short interval of 10 ms follows before
+driver waits with a lazy timeout. The load until then is of an unknown length, so a short interval of 5 ms follows before
 the next decision. At preference 0 the speed is fixed and the driver has no timeout at all.
 
 The interval grows when the PCC command rate or the latency in `_PSS` ask for it. A change that fails is tried again;
@@ -178,6 +180,11 @@ What still wakes an idle machine:
 `usb-srv` tests the interrupt of a controller with three transfers when it finds the first device there. Before that, a
 keyboard nobody used or a controller without devices had it look every 10 ms: 87 wakeups per second, now 4 (QEMU q35,
 EHCI with two UHCI companions).
+
+A USB host controller with a running schedule reads memory every frame, which can keep the package out of its deeper idle states (the effect is not measured yet). EHCI
+runs its periodic and its asynchronous schedule only while something is linked there: an open interrupt pipe or a control transfer and
+open bulk pipes. A UHCI controller without a device is stopped and put into global suspend. A connection raises its resume interrupt,
+and where that does not work the look at the ports finds it. A connected keyboard, mouse or hub still keeps a schedule running.
 
 `/proc/cpuidle` counts the wakeups of each CPU (`wake=`), `/proc/perf` the switches to each task. A remote shell that
 reads them adds wakeups of its own.

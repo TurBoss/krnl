@@ -33,6 +33,7 @@ struct ShmRef {
     hal::VirtAddr va;     // mapped VA (0 = not mapped)
     uint8_t       owned;  // holds the creator/DMA pin reference
     uint8_t       guard;  // 1 = unmapped guard page after the mapping
+    uint8_t       dma;    // 1 = the process knows a bus address of it
 };
 
 // VMAs are sorted by start and never overlap including their guard pages,
@@ -115,7 +116,7 @@ public:
 
     ShmRef* shm_add(uint32_t id) {
         if (ShmRef* r = shm(id)) return r;
-        return shms.insert(shm_index(id), ShmRef{id, 0, 0, 0, 0});
+        return shms.insert(shm_index(id), ShmRef{id, 0, 0, 0, 0, 0});
     }
 
     // Drops the record once it holds neither a mapping nor the pin reference.

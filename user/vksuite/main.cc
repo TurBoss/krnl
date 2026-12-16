@@ -487,6 +487,12 @@ void test_physical_device() {
     check(l.maxImageDimension2D >= 4096 && l.maxPushConstantsSize >= 128 && l.maxBoundDescriptorSets >= 4 &&
               l.maxColorAttachments >= 4 && l.maxUniformBufferRange >= 16384 && l.maxVertexInputAttributes >= 16,
           "minimum limits");
+    const uint64_t res = uint64_t{l.maxPerStageDescriptorUniformBuffers} + l.maxPerStageDescriptorStorageBuffers +
+                         l.maxPerStageDescriptorSampledImages + l.maxPerStageDescriptorStorageImages +
+                         l.maxPerStageDescriptorInputAttachments + l.maxColorAttachments;
+    char msg[128];
+    snprintf(msg, sizeof(msg), "maxPerStageResources %u >= min(128, %llu)", l.maxPerStageResources, static_cast<unsigned long long>(res));
+    check(l.maxPerStageResources >= (res < 128 ? res : 128), msg);
 }
 
 void test_proc_addr() {
@@ -671,6 +677,91 @@ void test_draw() {
     check(C.features.occlusionQueryPrecise ? samples == W / 2 * H : samples > 0, msg);
     vkDestroyQueryPool(C.dev, qp, nullptr);
     vkDestroyPipeline(C.dev, p, nullptr);
+    vkDestroyFramebuffer(C.dev, fb, nullptr);
+    vkDestroyRenderPass(C.dev, rp, nullptr);
+    free_image(rt);
+}
+
+// Subpass without attachments: the pipeline's rasterizationSamples count, the area is the framebuffer's
+void test_no_attachments(uint32_t n) {
+    g_test = n > 1 ? "no-attachments-4x" : "no-attachments-1x";
+    if (!(C.props.limits.framebufferNoAttachmentsSampleCounts & n)) {
+        check(n != 4, "framebufferNoAttachmentsSampleCounts has the required 4 samples");
+        return;
+    }
+    VkRenderPass rp = make_pass(0, VK_FORMAT_UNDEFINED);
+    VkFramebuffer fb = make_fb(rp, nullptr, 0);
+    PipeDesc pd;
+    pd.vs = G.color_vs, pd.fs = G.color_fs, pd.layout = G.push_layout, pd.rp = rp, pd.targets = 0, pd.samples = n;
+    VkPipeline p = make_pipeline(pd);
+    Vtx* v = reinterpret_cast<Vtx*>(G.vb.map);
+    quad(v, -1, -1, 0, 1, 1, 0, 0); // left half
+    VkQueryPoolCreateInfo qci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+    qci.queryType = VK_QUERY_TYPE_OCCLUSION, qci.queryCount = 1;
+    VkQueryPool qp = VK_NULL_HANDLE;
+    check_vk(vkCreateQueryPool(C.dev, &qci, nullptr, &qp), "occlusion query pool");
+    begin();
+    vkCmdResetQueryPool(C.cmd, qp, 0, 1);
+    begin_pass(rp, fb, nullptr, 0);
+    vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+    bind_vb();
+    push(0, 0, 0, kWhite);
+    vkCmdBeginQuery(C.cmd, qp, 0, C.features.occlusionQueryPrecise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
+    vkCmdDraw(C.cmd, 6, 1, 0, 0);
+    vkCmdEndQuery(C.cmd, qp, 0);
+    vkCmdEndRenderPass(C.cmd);
+    submit();
+    uint64_t samples = 0;
+    check_vk(vkGetQueryPoolResults(C.dev, qp, 0, 1, sizeof(samples), &samples, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT),
+             "occlusion result");
+    char msg[96];
+    snprintf(msg, sizeof(msg), "occlusion samples of the left half: %llu expected %u", static_cast<unsigned long long>(samples),
+             W / 2 * H * n);
+    check(C.features.occlusionQueryPrecise ? samples == W / 2 * H * n : samples > 0, msg);
+    vkDestroyQueryPool(C.dev, qp, nullptr);
+    vkDestroyPipeline(C.dev, p, nullptr);
+    vkDestroyFramebuffer(C.dev, fb, nullptr);
+    vkDestroyRenderPass(C.dev, rp, nullptr);
+}
+
+// Cull distances: a primitive with one negative at all its vertices is dropped, one crossing zero is drawn
+// whole; 3 clip and 5 cull distances together, the FS reads them
+void test_cull_distance() {
+    g_test = "cull-distance";
+    if (!C.features.shaderCullDistance) {
+        check(C.props.limits.maxCullDistances == 0, "no cull distances without shaderCullDistance");
+        return;
+    }
+    check(C.props.limits.maxCullDistances >= 8 && C.props.limits.maxCombinedClipAndCullDistances >= 8, "cull distance limits");
+    Img rt = make_image(kColorFmt, W, H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    VkRenderPass rp = make_pass(1, VK_FORMAT_UNDEFINED);
+    VkFramebuffer fb = make_fb(rp, &rt.view, 1);
+    VkShaderModule vs = MODULE(kSpv_cull_vert), fs = MODULE(kSpv_cull_frag);
+    PipeDesc pd;
+    pd.vs = vs, pd.fs = fs, pd.layout = G.push_layout, pd.rp = rp, pd.color_input = false;
+    VkPipeline p = make_pipeline(pd);
+    if (!check(p != VK_NULL_HANDLE, "pipeline with 3 clip and 5 cull distances")) return;
+    // bottom left kept, bottom right culled, top band across the whole width crossing zero
+    const float pos[36] = {-1, 0, 0, 0, 0, 1, -1, 0, 0, 1, -1, 1, /**/ 0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1,
+                           -1, -1, 1, -1, 1, 0, -1, -1, 1, 0, -1, 0};
+    memcpy(G.vb.map, pos, sizeof(pos));
+    begin();
+    const VkClearValue cc = clear_color(0, 0, 1, 1);
+    begin_pass(rp, fb, &cc, 1);
+    vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+    bind_vb();
+    vkCmdDraw(C.cmd, 18, 1, 0, 0);
+    vkCmdEndRenderPass(C.cmd);
+    submit();
+    Rgba px[W * H];
+    readback(rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, px);
+    expect_px(px, W, 4, 24, {0, 0, 64, 255});   // kept, the FS reads cull distance 4 (0.5)
+    expect_px(px, W, 24, 24, {0, 0, 255, 255}); // culled: the clear colour
+    expect_px(px, W, 4, 4, {255, 0, 255, 255}); // crossing zero, also where x < 0: not clipped (distance 0 is 2)
+    expect_px(px, W, 28, 4, {255, 0, 255, 255});
+    vkDestroyPipeline(C.dev, p, nullptr);
+    vkDestroyShaderModule(C.dev, vs, nullptr);
+    vkDestroyShaderModule(C.dev, fs, nullptr);
     vkDestroyFramebuffer(C.dev, fb, nullptr);
     vkDestroyRenderPass(C.dev, rp, nullptr);
     free_image(rt);
@@ -1221,9 +1312,10 @@ void test_anisotropy() {
     free_image(tex);
 }
 
-// 1x1 texture of `fmt` holding `bytes`, ready for sampling.
-Img make_texel(VkFormat fmt, const void* bytes, uint32_t n, VkImageCreateFlags flags = 0) {
-    Img t = make_image(fmt, 1, 1, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_TILING_OPTIMAL, flags);
+// 1x1 texture of `fmt` holding `bytes`, ready for sampling (or as a storage image in the general layout).
+Img make_texel(VkFormat fmt, const void* bytes, uint32_t n, VkImageCreateFlags flags = 0, bool storage = false) {
+    const VkImageUsageFlags use = storage ? VK_IMAGE_USAGE_STORAGE_BIT : VK_IMAGE_USAGE_SAMPLED_BIT;
+    Img t = make_image(fmt, 1, 1, use | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_TILING_OPTIMAL, flags);
     Buf st = make_buffer(16, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
     memcpy(st.map, bytes, n);
     begin();
@@ -1231,7 +1323,7 @@ Img make_texel(VkFormat fmt, const void* bytes, uint32_t n, VkImageCreateFlags f
     VkBufferImageCopy r{};
     r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, r.imageExtent = {1, 1, 1};
     vkCmdCopyBufferToImage(C.cmd, st.buf, t.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
-    barrier(t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    barrier(t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, storage ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     submit();
     free_buffer(st);
     return t;
@@ -2769,6 +2861,61 @@ void test_ms_resolve(uint32_t n) {
     free_image(ms);
 }
 
+// The stencil aspect of a depth/stencil image cleared by a render pass, read through a stencil view (sample 3 when
+// multisampled)
+void test_stencil_sampling(uint32_t n) {
+    static char name[32];
+    snprintf(name, sizeof(name), "stencil-sampling-%ux", n);
+    g_test = name;
+    const VkPhysicalDeviceLimits& l = C.props.limits;
+    if (C.ds_fmt == VK_FORMAT_UNDEFINED || !format_has(C.ds_fmt, VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) ||
+        (n > 1 && !(l.sampledImageStencilSampleCounts & l.framebufferStencilSampleCounts & l.framebufferColorSampleCounts & n)))
+        return;
+    const uint32_t sv = n > 1 ? 0xa5 : 0x5a;
+    Img cl = make_image(kColorFmt, W, H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_TILING_OPTIMAL, 0, n);
+    Img zs = make_image(C.ds_fmt, W, H, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                        VK_IMAGE_TILING_OPTIMAL, 0, n);
+    Img rt = make_image(kColorFmt, W, H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vi.image = zs.img, vi.viewType = VK_IMAGE_VIEW_TYPE_2D, vi.format = C.ds_fmt;
+    vi.subresourceRange = {VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1};
+    VkImageView sview = VK_NULL_HANDLE;
+    check_vk(vkCreateImageView(C.dev, &vi, nullptr, &sview), "stencil aspect view");
+    VkRenderPass rp = n > 1 ? make_ms_pass(n, C.ds_fmt, false) : make_pass(1, C.ds_fmt), out = make_pass(1, VK_FORMAT_UNDEFINED);
+    const VkImageView views[2] = {cl.view, zs.view};
+    VkFramebuffer fb = make_fb(rp, views, 2), ofb = make_fb(out, &rt.view, 1);
+    const VkDescriptorType type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    PipeDesc od;
+    od.rp = out;
+    ImagePass ip = n > 1 ? make_image_pass(kSpv_stencil_ms_frag, sizeof(kSpv_stencil_ms_frag), type, od)
+                         : make_image_pass(kSpv_stencil_frag, sizeof(kSpv_stencil_frag), type, od);
+    image_pass_view(ip, type, sview);
+    begin();
+    const VkClearValue cc[2] = {clear_color(0, 0, 0, 0), clear_ds(0.5f, sv)};
+    begin_pass(rp, fb, cc, 2);
+    vkCmdEndRenderPass(C.cmd);
+    barrier(zs, n > 1 ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    const VkClearValue oc = clear_color(0, 0, 0, 0);
+    begin_pass(out, ofb, &oc, 1);
+    draw_image_pass(ip);
+    vkCmdEndRenderPass(C.cmd);
+    submit();
+    Rgba px[W * H];
+    readback(rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, px);
+    expect_px(px, W, 5, 7, {uint8_t(sv), 0, 0, 1}, 0);
+    expect_px(px, W, 27, 20, {uint8_t(sv), 0, 0, 1}, 0);
+    free_image_pass(ip);
+    vkDestroyFramebuffer(C.dev, fb, nullptr);
+    vkDestroyFramebuffer(C.dev, ofb, nullptr);
+    vkDestroyRenderPass(C.dev, rp, nullptr);
+    vkDestroyRenderPass(C.dev, out, nullptr);
+    vkDestroyImageView(C.dev, sview, nullptr);
+    free_image(rt);
+    free_image(zs);
+    free_image(cl);
+}
+
 // Samples written one by one through the sample mask, then fetched as a texture, from a copy and from array layers
 void test_ms_fetch(uint32_t n) {
     static char name[32];
@@ -3091,6 +3238,8 @@ void test_multisample() {
         test_ms_input(n);
         test_sample_shading(n);
     }
+    test_stencil_sampling(1);
+    test_stencil_sampling(4);
 }
 
 // --- Geometry shaders ---
@@ -4375,6 +4524,86 @@ void test_storage_graphics(bool big) {
     for (uint32_t i = big ? 2 : 0; i < 3; ++i) free_buffer(b[i]);
 }
 
+// 16 sampled and 4 storage images in one fragment shader: 20 texture units, within the per-type minimums
+void test_texture_units() {
+    g_test = "texture-units";
+    const VkPhysicalDeviceLimits& l = C.props.limits;
+    if (l.maxPerStageDescriptorSampledImages < 16 || l.maxPerStageDescriptorSamplers < 16 ||
+        l.maxPerStageDescriptorStorageImages < 4 || !format_has(VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
+        printf("[vksuite] skip %s: %u sampled, %u storage images\n", g_test, l.maxPerStageDescriptorSampledImages,
+               l.maxPerStageDescriptorStorageImages);
+        return;
+    }
+    Img t[20];
+    for (uint32_t i = 0; i < 20; ++i) { // sampled: red i + 1, storage: green i - 15
+        const uint8_t v[4] = {uint8_t(i < 16 ? i + 1 : 0), uint8_t(i < 16 ? 0 : i - 15), 0, 0};
+        t[i] = make_texel(VK_FORMAT_R8G8B8A8_UNORM, v, 4, 0, i >= 16);
+    }
+    VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    VkSampler smp = VK_NULL_HANDLE;
+    vkCreateSampler(C.dev, &sci, nullptr, &smp);
+    const VkDescriptorSetLayoutBinding lb[2] = {{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 16, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+                                                {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
+    VkDescriptorSetLayoutCreateInfo lci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    lci.bindingCount = 2, lci.pBindings = lb;
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    check_vk(vkCreateDescriptorSetLayout(C.dev, &lci, nullptr, &dsl), "vkCreateDescriptorSetLayout");
+    VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    plci.setLayoutCount = 1, plci.pSetLayouts = &dsl;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    vkCreatePipelineLayout(C.dev, &plci, nullptr, &layout);
+    const VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 16}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4}};
+    VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    pci.maxSets = 1, pci.poolSizeCount = 2, pci.pPoolSizes = ps;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    vkCreateDescriptorPool(C.dev, &pci, nullptr, &pool);
+    VkDescriptorSetAllocateInfo sai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    sai.descriptorPool = pool, sai.descriptorSetCount = 1, sai.pSetLayouts = &dsl;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    check_vk(vkAllocateDescriptorSets(C.dev, &sai, &set), "vkAllocateDescriptorSets");
+    VkDescriptorImageInfo ii[20];
+    for (uint32_t i = 0; i < 20; ++i)
+        ii[i] = {smp, t[i].view, i < 16 ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet w[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
+    for (uint32_t k = 0; k < 2; ++k)
+        w[k].dstSet = set, w[k].dstBinding = k, w[k].descriptorCount = lb[k].descriptorCount,
+        w[k].descriptorType = lb[k].descriptorType, w[k].pImageInfo = ii + 16 * k;
+    vkUpdateDescriptorSets(C.dev, 2, w, 0, nullptr);
+    VkShaderModule fs = module(kSpv_units_frag, sizeof(kSpv_units_frag));
+    Img rt = make_image(kColorFmt, W, H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    VkRenderPass rp = make_pass(1, VK_FORMAT_UNDEFINED);
+    VkFramebuffer fb = make_fb(rp, &rt.view, 1);
+    PipeDesc pd;
+    pd.vs = G.tex_vs, pd.fs = fs, pd.layout = layout, pd.rp = rp, pd.color_input = false;
+    VkPipeline p = make_pipeline(pd);
+    if (check(p != VK_NULL_HANDLE, "pipeline with 20 texture units")) {
+        const float pos[12] = {-1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1};
+        memcpy(G.vb.map, pos, sizeof(pos));
+        const VkClearValue cc = clear_color(0, 0, 0, 1);
+        begin();
+        begin_pass(rp, fb, &cc, 1);
+        vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+        vkCmdBindDescriptorSets(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
+        bind_vb();
+        vkCmdDraw(C.cmd, 6, 1, 0, 0);
+        vkCmdEndRenderPass(C.cmd);
+        submit();
+        Rgba px[W * H];
+        readback(rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, px);
+        expect_px(px, W, W / 2, H / 2, {136, 10, 0, 0}); // red 1 + .. + 16, green 1 + .. + 4
+        vkDestroyPipeline(C.dev, p, nullptr);
+    }
+    vkDestroyFramebuffer(C.dev, fb, nullptr);
+    vkDestroyRenderPass(C.dev, rp, nullptr);
+    free_image(rt);
+    vkDestroyShaderModule(C.dev, fs, nullptr);
+    vkDestroyDescriptorPool(C.dev, pool, nullptr);
+    vkDestroyPipelineLayout(C.dev, layout, nullptr);
+    vkDestroyDescriptorSetLayout(C.dev, dsl, nullptr);
+    vkDestroySampler(C.dev, smp, nullptr);
+    for (Img& x : t) free_image(x);
+}
+
 // Each group of a 3D grid and of a grid beyond one launch of VRAM shared memory runs exactly once
 void test_compute_groups() {
     g_test = "compute-groups";
@@ -4486,6 +4715,7 @@ bool init() {
     want.sampleRateShading = C.features.sampleRateShading;
     want.dualSrcBlend = C.features.dualSrcBlend;
     want.multiViewport = C.features.multiViewport;
+    want.shaderCullDistance = C.features.shaderCullDistance;
     want.geometryShader = C.features.geometryShader;
     want.shaderTessellationAndGeometryPointSize = C.features.shaderTessellationAndGeometryPointSize;
     want.shaderClipDistance = C.features.shaderClipDistance;
@@ -4557,6 +4787,9 @@ extern "C" int main() { // krnl libc entry
         test_buffers();
         test_clear_copy_image();
         test_draw();
+    test_no_attachments(1);
+    test_no_attachments(4);
+    test_cull_distance();
         test_depth_stencil();
         test_depth_clear_copy();
         test_ubo_dynamic();
@@ -4603,6 +4836,7 @@ extern "C" int main() { // krnl libc entry
         test_compute_graphics();
         test_storage_graphics(false);
         test_storage_graphics(true);
+        test_texture_units();
         shutdown();
     }
     printf("[vksuite] %d checks, %d failures\n", g_checks, g_failures);

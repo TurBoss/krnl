@@ -178,7 +178,7 @@ public:
 
 private:
     void begin(uint64_t& due) {
-        constexpr uint64_t kFirst = 10'000;
+        constexpr uint64_t kFirst = 5'000;
         control_.begin(platform_.cpu_times());
         fresh_ = false;
         due = platform_.now_us() + kFirst;

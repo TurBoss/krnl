@@ -182,7 +182,9 @@ bool has_tex_offset(const Inst& i);
     kSampleId,   /* FS input: i32 in .x, sample this invocation shades */                                              \
     kSamplePos,  /* FS input: its position in the pixel in .xy, 0 to 1 along the axes of kFragCoord */                 \
     kSampleMask, /* FS input: u32 in .x, covered samples this invocation shades; FS output: samples to keep */ \
-    kViewport    /* GS, VS output / FS input: i32 in .x, viewport index of the primitive */
+    kViewport,   /* GS, VS output / FS input: i32 in .x, viewport index of the primitive */                         \
+    kCullDist    /* VS, GS output / FS input (linear): cull distances 4n..4n+3, numbered apart from kClipDist; always \
+                    active when written: a primitive with one negative or NaN distance at all its vertices is dropped */
 enum class Sem : uint8_t { GPU_SHADER_SEMS };
 
 #define GPU_SHADER_INTERPS kSmooth, kFlat, kNoPerspective
@@ -344,7 +346,7 @@ bool deserialize(const uint8_t* p, size_t n, Module& m, const char** err = nullp
 // Wire format version: derived from the text of every serialized enum (names, order, op sources and classes),
 // so inserting, reordering or renaming any of them changes it without a manual bump. kWireLayout is the
 // record layout of serialize() and must change with it. Clients and gpu-srv built apart refuse each other.
-constexpr uint32_t kWireLayout = 5;
+constexpr uint32_t kWireLayout = 6;
 constexpr uint32_t wire_hash(const char* s, uint32_t h) {
     for (; *s; ++s) h = (h ^ static_cast<uint8_t>(*s)) * 16777619u; // FNV-1a
     return (h ^ 0x2cu) * 16777619u;

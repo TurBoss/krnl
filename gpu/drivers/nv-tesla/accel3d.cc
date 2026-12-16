@@ -540,7 +540,7 @@ uint32_t emit_linkage(Pb* pb_, const Prog& vs, const Prog& fp, uint32_t rs_flags
     uint8_t map[kLinkSlots];
     uint32_t pntc[8] = {};
     uint32_t lin[4] = {};
-    uint32_t primid = 0, layerid = 0;
+    uint32_t primid = 0, layerid = 0, viewportid = 0;
     for (uint8_t& b : map) b = undef;
     const int hpos = vp_output(vp, S::Sem::kPosition, 0);
     uint32_t m = vec4_map(map, 0, lin, 0xf, false, hpos >= 0 ? vp.p.outputs[hpos].mask : 0,
@@ -553,6 +553,15 @@ uint32_t emit_linkage(Pb* pb_, const Prog& vs, const Prog& fp, uint32_t rs_flags
     for (uint32_t c = 0; c < clip_nr && m < kLinkSlots; ++c) {
         const int o = vp_output(vp, S::Sem::kClipDist, static_cast<uint8_t>(c / 4));
         map[m++] = static_cast<uint8_t>(o >= 0 ? vp.p.outputs[o].slot + c % 4 : undef);
+    }
+    // cull distances in the hardware distances after them, CULL in CLIP_DISTANCE_MODE (nv50_program.c)
+    for (uint32_t c = 0; c < 8; ++c) {
+        if (!(vp.p.cull_mask >> c & 1)) continue;
+        if (clip_nr >= 8 || m >= kLinkSlots) return 0;
+        const int o = vp_output(vp, S::Sem::kCullDist, static_cast<uint8_t>(c / 4));
+        const uint8_t om = o >= 0 ? vp.p.outputs[o].mask : 0;
+        map[m++] = static_cast<uint8_t>(o >= 0 ? vp.p.outputs[o].slot + __builtin_popcount(om & ((1u << (c % 4)) - 1)) : undef);
+        ++clip_nr;
     }
     // Two-sided: the back colours precede the front block at BFC0 (nv50_fp_linkage_validate)
     const uint32_t bfc = m;
@@ -582,6 +591,7 @@ uint32_t emit_linkage(Pb* pb_, const Prog& vs, const Prog& fp, uint32_t rs_flags
         }
         if (io.sem == S::Sem::kPrimitiveId) primid = m;
         if (io.sem == S::Sem::kLayer) layerid = m;
+        if (io.sem == S::Sem::kViewport) viewportid = m;
         const int o = vp_output(vp, io.sem, io.index);
         m = vec4_map(map, m, lin, in.mask, in.linear, o >= 0 ? vp.p.outputs[o].mask : 0,
                      o >= 0 ? vp.p.outputs[o].slot : 0);
@@ -589,6 +599,9 @@ uint32_t emit_linkage(Pb* pb_, const Prog& vs, const Prog& fp, uint32_t rs_flags
     // The layer a GP writes selects the target layer, read by the FP or not
     const int layer = gp ? vp_output(vp, S::Sem::kLayer, 0) : -1;
     if (layer >= 0 && !layerid && m < kLinkSlots) layerid = m, map[m++] = vp.p.outputs[layer].slot;
+    // and the viewport index the viewport transform, scissor and depth range (nv50_fp_linkage_validate)
+    const int vport = gp ? vp_output(vp, S::Sem::kViewport, 0) : -1;
+    if (vport >= 0 && !viewportid && m < kLinkSlots) viewportid = m, map[m++] = vp.p.outputs[vport].slot;
     uint32_t psiz = 0;
     if (vp.p.point_size && m < kLinkSlots) {
         const int o = vp_output(vp, S::Sem::kPointSize, 0);
@@ -646,8 +659,8 @@ uint32_t emit_linkage(Pb* pb_, const Prog& vs, const Prog& fp, uint32_t rs_flags
     }
     words(map, m);
     // FFC0 == BFC0 keeps two-sided colour selection off
-    pb.mthd(k3d, mGpViewportIdEnable, 0, start | bfc << 8 | colr_nr << 16, clip_nr << 8 | 4, layerid, psiz);
-    pb.mthd(k3d, mSemanticViewport, 0);
+    pb.mthd(k3d, mGpViewportIdEnable, vport >= 0 ? 1u : 0u, start | bfc << 8 | colr_nr << 16, clip_nr << 8 | 4, layerid, psiz);
+    pb.mthd(k3d, mSemanticViewport, viewportid);
     pb.mthd(k3d, mLayer, layer >= 0 ? 1u << 16 : 0u);
     pb.mthd(k3d, mFpInterpolant, fp.p.interp_ctrl | start << 8);
     pb.mthd(k3d, mNoPerspective, lin[0], lin[1], lin[2], lin[3]);
@@ -1966,7 +1979,7 @@ bool init_classes(Device& d) {
         // Out-of-bounds vertex fetches read zeros from the last 16 bytes of the constant segment.
         const uint64_t runout = a.cb.va() + a.cb.size - 16;
         pb.mthd(k3d, mRunout, hi(runout), lo(runout));
-        for (uint32_t s = 0; s < 3; ++s) pb.mthd(k3d, mTexLimits + s * 4, 0x54);
+        for (uint32_t s = 0; s < 3; ++s) pb.mthd(k3d, mTexLimits + s * 4, 0x64); // 16 samplers, 64 TICs (fetch bindings 32..47)
         pb.mthd(k3d, mTicAddress, hi(tic), lo(tic), kTexEntries - 1);
         pb.mthd(k3d, mTscAddress, hi(tsc), lo(tsc), kTexEntries - 1);
         pb.mthd(k3d, mLinkedTsc, 0);

@@ -227,6 +227,9 @@ constexpr Insn tex(uint8_t r, TexKind k, uint8_t unit, uint32_t argc, uint8_t ma
     return field(W(w0, w1 | 0x780 | (mask & 0xcu) << 12 | (deriv ? 8u : 0)), kPosD, r);
 }
 
+// TIC binding other than the TSC unit (TEX bits 9-16, Mesa E:1715; TIC slots above 15 verified on the G86)
+constexpr Insn with_tic(Insn i, uint8_t tic) { return (i & ~(Insn{0xffu} << 9)) | Insn{tic} << 9; }
+
 // Constant texel offsets of non-cube lookups, 4 bits per axis (Mesa nv50_ir_emit_nv50.cpp emitTEX)
 constexpr Insn tex_offsets(Insn i, const int8_t* o) {
     return i | Insn{(o[0] & 0xfu) << 24 | (o[1] & 0xfu) << 20 | (o[2] & 0xfu) << 16} << 32;

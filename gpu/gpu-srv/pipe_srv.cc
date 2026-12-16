@@ -199,6 +199,7 @@ struct PipeClient {
     uint32_t color_h[pipe::kMaxTargets] = {}, color_level[pipe::kMaxTargets] = {}, color_layer[pipe::kMaxTargets] = {};
     PipeFmt color_fmt[pipe::kMaxTargets] = {}; // kNone: the image's
     uint32_t zs_h = kPipeNone, zs_level = 0, zs_layer = 0;
+    uint32_t empty_samples = 0; // kPipeSetTargets samples of draws without targets, 0 = unset
     VbBind vb[pipe::kMaxVertexBuffers];
     IbBind ib;
     EdgeBind edge;
@@ -499,10 +500,16 @@ int32_t resolve_stage(fb::FbDev* dev, PipeClient& pc, uint32_t pid, uint32_t s, 
             return abi::kErrInval;
         const pipe::Mem m = tb.tex.mem;
         pc.tex_views |= (!ms && vt != v.tex.target) || first || n != depth || st.tex[s][u].samp.unnormalized;
-        if (b.fmt != PipeFmt::kNone && !pipe::fmt_view_ok(v.tex.fmt, b.fmt)) return abi::kErrInval;
+        const bool stencil = b.fmt == PipeFmt::kS8Uint;
+        uint32_t fcaps = 0;
+        if (stencil && (!pipe::fmt_has_stencil(v.tex.fmt) || !pipe_fmt_caps(dev, PipeFmt::kS8Uint, fcaps)))
+            return abi::kErrInval;
+        if (stencil && !(fcaps & abi::kFmtCapTexture)) return abi::kErrNotImpl;
+        if (b.fmt != PipeFmt::kNone && !stencil && !pipe::fmt_view_ok(v.tex.fmt, b.fmt)) return abi::kErrInval;
         tb.tex = v.tex;
         tb.tex.mem = m;
-        if (b.fmt != PipeFmt::kNone) tb.tex.fmt = b.fmt;
+        if (b.fmt != PipeFmt::kNone && !stencil) tb.tex.fmt = b.fmt;
+        tb.tex.stencil = stencil;
         tb.tex.target = vt, tb.tex.first_layer = first, tb.tex.layers = n;
         for (uint32_t k = 0; k < 4; ++k) tb.tex.swizzle[k] = b.swizzle[k];
         tb.tex.base_level = b.base < v.tex.levels ? b.base : v.tex.levels - 1;
@@ -562,9 +569,13 @@ int32_t resolve(fb::FbDev* dev, PipeClient& pc, uint32_t pid, bool draw, bool in
     if (pc.zs_h != kPipeNone && !surface(dev, pid, pc.zs_h, true, pc.zs_level, pc.zs_layer, st.zs))
         return abi::kErrInval;
     const uint32_t samples = pipe::target_samples(st);
-    for (uint32_t i = 0; i < st.ncolor; ++i)
+    bool bound = st.zs.valid();
+    for (uint32_t i = 0; i < st.ncolor; ++i) {
         if (st.color[i].valid() && st.color[i].samples != samples) return abi::kErrInval;
+        bound |= st.color[i].valid();
+    }
     if (st.zs.valid() && st.zs.samples != samples) return abi::kErrInval;
+    if (bound && pc.empty_samples && pc.empty_samples != samples) return abi::kErrInval;
     if (!draw) return 0;
 
     st.ff = pc.fixed ? &pc.ff : nullptr;
@@ -630,15 +641,21 @@ int32_t resolve(fb::FbDev* dev, PipeClient& pc, uint32_t pid, bool draw, bool in
 
 // Built-in values that take a feature of the driver
 bool sems_ok(fb::FbDev* dev, const shader::Module& m) {
-    bool view = false, vertex = false;
-    for (const shader::Io& i : m.inputs) view |= i.sem == shader::Sem::kViewport;
+    bool view = false, vertex = false, cull = false;
+    uint32_t clip_n = 0, cull_n = 0;
+    for (const shader::Io& i : m.inputs) view |= i.sem == shader::Sem::kViewport, cull |= i.sem == shader::Sem::kCullDist;
     for (const shader::Io& i : m.outputs) {
         view |= i.sem == shader::Sem::kViewport;
         vertex |= m.stage == shader::Stage::kVertex && (i.sem == shader::Sem::kViewport || i.sem == shader::Sem::kLayer);
+        const uint32_t n = static_cast<uint32_t>(__builtin_popcount(i.mask & 0xfu));
+        if (i.sem == shader::Sem::kClipDist) clip_n += n;
+        if (i.sem == shader::Sem::kCullDist) cull = true, cull_n += n;
     }
-    if (!view && !vertex) return true;
+    if (!view && !vertex && !cull) return true;
     abi::PipeCaps c;
     pipe_caps(dev, c);
+    // cull distances share the 8 distances of the hardware with the clip distances
+    if (cull && (!(c.features2 & abi::kPipeFeat2CullDistance) || clip_n + cull_n > 8)) return false;
     return (!view || c.features2 & abi::kPipeFeat2MultiViewport) && (!vertex || c.features2 & abi::kPipeFeat2VertexLayer);
 }
 
@@ -727,7 +744,7 @@ bool bo_write_rows(fb::FbDev* dev, const BoView& v, uint64_t off, uint64_t pitch
 }
 
 // Packed rows of a 2D surface; 1 bpp rows start at byte boundaries.
-int32_t surface_write(fb::FbDev* dev, const BoView& v, const uint8_t* cmd, uint32_t words) {
+int32_t surface_write(fb::FbDev* dev, const BoView& v, const uint8_t* cmd, uint32_t words, const uint8_t* src) {
     auto arg = [&](uint32_t i) { return abi::rd_le32(cmd + i * 4); };
     const uint32_t x = arg(4), y = arg(5), w = arg(6), h = arg(7);
     const Fmt2dInfo& f = fmt2d(v.fmt);
@@ -737,20 +754,20 @@ int32_t surface_write(fb::FbDev* dev, const BoView& v, const uint8_t* cmd, uint3
     const auto row = static_cast<uint32_t>(f.row_bytes(w)), first = static_cast<uint32_t>(uint64_t{x} * f.bpp / 8);
     if (uint64_t{row} * h > uint64_t{words - 8u} * 4u) return abi::kErrInval;
     int32_t rc;
-    if (host_write_2d(dev, v, x, y, w, h, cmd + 32, row, rc)) return rc;
+    if (host_write_2d(dev, v, x, y, w, h, src, row, rc)) return rc;
     if (hw_mode(dev) && v.in_vram && dev->pipe_write)
-        return bo_write_rows(dev, v, uint64_t{y} * v.pitch + first, v.pitch, cmd + 32, row, h) ? 0 : abi::kErrInval;
+        return bo_write_rows(dev, v, uint64_t{y} * v.pitch + first, v.pitch, src, row, h) ? 0 : abi::kErrInval;
     if (v.in_vram && dev->hw_wait_idle) dev->hw_wait_idle(dev);
     sw2d::copy({v.cpu, v.pitch, v.height, v.pitch, abi::Fmt2d::kA8}, first, y,
-               {const_cast<uint8_t*>(cmd) + 32, row, h, row, abi::Fmt2d::kA8}, 0, 0, row, h);
+               {const_cast<uint8_t*>(src), row, h, row, abi::Fmt2d::kA8}, 0, 0, row, h);
     return 0;
 }
 
-int32_t tex_write(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd, uint32_t words) {
+int32_t tex_write(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd, uint32_t words, const uint8_t* src) {
     auto arg = [&](uint32_t i) { return abi::rd_le32(cmd + i * 4); };
     BoView v;
     if (!bo_view(dev, arg(1), pid, v)) return abi::kErrInval;
-    if (v.fmt != abi::Fmt2d::kNative) return surface_write(dev, v, cmd, words);
+    if (v.fmt != abi::Fmt2d::kNative) return surface_write(dev, v, cmd, words, src);
     if (v.tex.fmt == PipeFmt::kNone) return abi::kErrInval;
     const pipe::Texture& t = v.tex;
     const uint32_t level = arg(2), layer = arg(3), x = arg(4), y = arg(5), w = arg(6), h = arg(7);
@@ -764,7 +781,6 @@ int32_t tex_write(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd, uint32_t wor
     if (fi.compressed && ((x | y) & 3 || ((w & 3) && x + w != lw) || ((h & 3) && y + h != lh))) return abi::kErrInval;
     const uint64_t row = uint64_t{(w + bw - 1) / bw} * fi.bytes, rows = (h + bw - 1) / bw;
     if (row * rows > uint64_t{words - 8u} * 4u) return abi::kErrInval;
-    const uint8_t* src = cmd + 32;
     if (hw_mode(dev) && (t.driver_layout || t.driver_zs)) { // only the driver can place texels
         if (!dev->pipe_tex_write) return abi::kErrNotImpl;
         if (!v.in_vram) return abi::kErrInval;
@@ -1534,7 +1550,10 @@ int32_t pipe_resume(fb::FbDev* dev, PipeClient& pc, uint32_t pid, uint32_t& budg
     return fixed_draw(dev, pc, pid, budget);
 }
 
-int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* cmd, uint32_t words, uint32_t* slice) {
+uint32_t upload_head(GpuCmdOp op) { return op == GpuCmdOp::kBufWrite ? 4 : op == GpuCmdOp::kTexWrite ? 8 : 0; }
+
+int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* cmd, uint32_t words, uint32_t* slice,
+                  const uint8_t* payload) {
     const FixedScope scope(pc.fixed);
     uint32_t whole = ~0u;
     uint32_t& budget = slice ? *slice : whole;
@@ -1572,7 +1591,9 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
         const uint32_t off = arg(3), n = arg(4);
         if (!need(5) || !bo_view(dev, arg(2), pid, v) || !v.cpu || off > v.size || n > v.size - off) return abi::kErrInval;
         if (hw_mode(dev) && v.in_vram && dev->hw_wait_idle) dev->hw_wait_idle(dev); // written through the GPU
-        return shader_create(dev, pc, arg(1), v.cpu + off, n);
+        gpu::Vec<uint8_t> wire; // the client may have the BO mapped
+        if (!wire.append(v.cpu + off, n)) return abi::kErrNoMem;
+        return shader_create(dev, pc, arg(1), wire.data(), n);
     }
     case GpuCmdOp::kPipeShaderDestroy: return need(2) ? shader_destroy(dev, pc, arg(1)) : abi::kErrInval;
     case GpuCmdOp::kPipeBindShaders: {
@@ -1596,6 +1617,14 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
             pc.color_h[i] = arg(5 + 3 * i), pc.color_level[i] = arg(6 + 3 * i), pc.color_layer[i] = arg(7 + 3 * i);
         const bool views = need(5 + 4 * n);
         for (uint32_t i = 0; i < n; ++i) pc.color_fmt[i] = views ? static_cast<PipeFmt>(arg(5 + 3 * n + i)) : PipeFmt::kNone;
+        const uint32_t es = need(6 + 4 * n) ? arg(5 + 4 * n) : 0;
+        if (es) {
+            abi::PipeCaps caps;
+            pipe_caps(dev, caps);
+            if ((es & (es - 1)) || es > 16 || (es > 1 && !(caps.sample_counts & es))) return abi::kErrInval;
+            if (es > 1 && !(caps.features2 & abi::kPipeFeat2EmptySamples)) return abi::kErrNotImpl;
+        }
+        pc.empty_samples = es, st.empty_samples = es ? es : 1;
         st.dirty |= pipe::kDirtyTargets;
         return resolve(dev, pc, pid, false);
     }
@@ -1958,9 +1987,9 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
         const uint32_t off = arg(2), n = arg(3);
         if (!need(4) || n > (words - 4u) * 4u || !bo_view(dev, arg(1), pid, v) || off > v.size || n > v.size - off)
             return abi::kErrInval;
-        return bo_write(dev, v, off, cmd + 16, n) ? 0 : abi::kErrInval;
+        return bo_write(dev, v, off, payload ? payload : cmd + 16, n) ? 0 : abi::kErrInval;
     }
-    case GpuCmdOp::kTexWrite: return need(8) ? tex_write(dev, pid, cmd, words) : abi::kErrInval;
+    case GpuCmdOp::kTexWrite: return need(8) ? tex_write(dev, pid, cmd, words, payload ? payload : cmd + 32) : abi::kErrInval;
     case GpuCmdOp::kPipeCopyBuffer:
         return need(6) ? buf_copy(dev, pid, arg(1), arg(2), arg(3), arg(4), arg(5)) : abi::kErrInval;
     case GpuCmdOp::kPipeBlit: return need(16) ? blit(dev, pid, cmd) : abi::kErrInval;

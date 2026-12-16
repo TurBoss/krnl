@@ -1114,7 +1114,8 @@ Tables start small and grow on demand. Where a limit is needed, it comes from th
   | riscv64, Sv39 | `0xFFFFFFC000000000` | 256 GiB |
 
 - **Interrupts**: `g_irq_lines` grows to the highest interrupt claimed, and each task lists its own. The GIC and the PLIC report how many they have.
-- **MSI** (`hal/common/x86_msi.h`): each CPU has 175 vectors (`0x40..0xEF` without `0x80`), numbered from 256 on. The boot CPU's are used first, then those of the other CPUs once they run. An MSI-X table above 4 GiB is reached through `map_mmio`.
+- **MSI** (`hal/common/x86_msi.h`): each CPU has 175 vectors (`0x40..0xEF` without `0x80`), numbered from 256 on, or after the last interrupt line if there are more. The boot CPU's are used first, then those of the other CPUs once they run. An MSI-X table above 4 GiB is reached through `map_mmio`.
+- **I/O APICs** (`hal/common/x86_ioapic.h`): all that the MADT lists, each with the number of lines its version register tells. ISA interrupts have the vectors `0x20..0x2F`, every other line gets one of the boot CPU when it is first opened. `0x30..0x3F` are kept for lines.
 - **Device lists**: driver hosts read `/dev/pci` whole with `usr::read_all()`. They had buffers of 2 to 16 KiB and missed the devices after that.
 - **Exit messages** are limited to 50 per second, and the rest is reported as a count.
 
@@ -1122,11 +1123,12 @@ Tested in QEMU:
 - x86_64 with 1 TiB (KVM), aarch64 and riscv64 with 1 TiB (emulated): complete boot test
 - x86_64 with 24 GiB and 8 CPUs: 20000 tasks waiting together, 100000 files and 20000 pipes open in one task
 - x86_64 with an NVMe disk behind 208 MSI devices, its interrupt on the second CPU
+- x86_64 with a second I/O APIC (`microvm`): an interrupt on line 47
 
 Not scaled yet:
 - One kernel lock serializes all system calls.
 - A process has 1 GiB of address space on x86_64, aarch64, riscv64 and ppc64, whatever the RAM, and 4 MiB on ppc, sparc64 and mips64.
-- The I/O APIC driver handles 24 lines. MSI needs APIC ids up to 254.
+- All interrupt lines go to the boot CPU, which has vectors for 191 of them. MSI needs APIC ids up to 254. On 32-bit x86 only I/O APICs at `0xFEC00000..0xFEFFF000` are used.
 - Number of ISA devices, boot modules, partitions per disk and kpfs inodes.
 - ppc, ppc64 and sparc64 use a fixed RAM size instead of asking the firmware.
 
