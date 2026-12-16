@@ -14,6 +14,7 @@
 extern "C" {
 char __user_image_end[16];
 }
+using namespace soft;
 namespace i2c {
 void udelay(uint32_t) {}
 } // namespace i2c
@@ -643,6 +644,7 @@ void test_pattern() {
 int main(int argc, char** argv) {
     const uint32_t rounds = argc > 1 ? static_cast<uint32_t>(atoi(argv[1])) : 300;
     g_seed = argc > 2 ? strtoull(argv[2], nullptr, 0) : 1;
+    g_mem = reinterpret_cast<uint8_t*>(g_vram.data()), g_mem_size = g_vram.size() * sizeof(g_vram[0]);
     test_firmware();
     test_env(20);
     test_pattern();
