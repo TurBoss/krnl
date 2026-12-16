@@ -84,19 +84,22 @@ int32_t spawn_with_caps(abi::IoRing& ring, const char* name, uint32_t caps, uint
     return usr::ring_call(ring, sq);
 }
 
-// The task of that name in /proc/ps ("#<id> <name> <state> ...") which has not exited, otherwise -1
-int32_t find_live_pid(abi::IoRing& ring, const char* name, int32_t fallback) {
+// The known task in /proc/ps ("#<id> <name> <state> ..."), or one of that name, which has not exited; otherwise -1.
+// A program from a file has another name there.
+int32_t find_live_pid(abi::IoRing& ring, const char* name, int32_t known) {
     usr::Vec<char> ps;
-    if (!usr::read_all(ring, "/proc/ps", ps)) return fallback;
+    if (!usr::read_all(ring, "/proc/ps", ps)) return known;
     int32_t found = -1;
     for (const char* p = ps.data(); *p;) {
         if (*p++ != '#') continue;
         int32_t id = 0;
         while (*p >= '0' && *p <= '9') id = id * 10 + (*p++ - '0');
         while (*p == ' ') ++p;
-        if (!starts_with(p, name)) continue;
-        p += usr::cstr_len(name);
-        if (p[0] == ' ' && p[1] != '\0' && p[1] != 'Z') found = id;
+        const char* const word = p;
+        while (*p && *p != ' ') ++p;
+        if (p[0] != ' ' || p[1] == '\0' || p[1] == 'Z') continue;
+        if (id == known) return id;
+        if (starts_with(word, name) && word + usr::cstr_len(name) == p) found = id;
     }
     return found;
 }
