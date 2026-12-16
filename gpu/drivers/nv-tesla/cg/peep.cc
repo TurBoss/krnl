@@ -54,9 +54,10 @@ int st_o_word(const LInst& in) {
     return static_cast<int>((lo(in.bits) >> 9) & 0x3fff);
 }
 
-// Rewrites pairs (x = code[i - 1], y = code[i]) in one block where x writes the register y reads in slot ys and that
-// register is dead after y: apply(x, y) folds y into x, which then loses its register result
-template <class Match, class Apply> const char* fuse_pairs(Lir& L, unsigned ys, Match match, Apply apply) {
+// Rewrites pairs (x = code[i - 1], y = code[i]) in one block where x writes the register y reads in the slots of
+// ys_mask (and no other) and that register is dead after y: apply(x, y) folds y into x
+template <class Match, class Apply> const char* fuse_pairs(Lir& L, unsigned ys_mask, Match match, Apply apply) {
+    const unsigned ys = static_cast<unsigned>(__builtin_ctz(ys_mask));
     Live lv;
     if (const char* e = liveness(L, lv)) return e;
     Vec<uint32_t> live;
@@ -74,7 +75,9 @@ template <class Match, class Apply> const char* fuse_pairs(Lir& L, unsigned ys, 
                 if (x.kind == Kind::kNormal && x.defs == 1 && !x.partial && d.v != kNoV && d.v == r.v && !d.sub && !d.half &&
                     !r.sub && !r.half && !((live[d.v / 32] >> (d.v % 32)) & 1) && L.vregs[d.v].fixed < 0 && match(x, y)) {
                     bool other = false; // y reads the register only in that slot
-                    for (unsigned k = 0; k < kSlots; ++k) other |= k != ys && y.slot[k].v == d.v;
+                    for (unsigned k = 0; k < kSlots; ++k)
+                        other |= ((ys_mask >> k) & 1) ? y.slot[k].v != r.v || y.slot[k].sub || y.slot[k].half
+                                                      : y.slot[k].v == d.v;
                     if (!other) fuse[i] = 1, any = true;
                 }
             }
@@ -90,7 +93,6 @@ template <class Match, class Apply> const char* fuse_pairs(Lir& L, unsigned ys, 
         if (fuse[i]) {
             LInst& x = L.code[w - 1];
             apply(x, L.code[i]);
-            x.slot[0] = Ref{}, x.defs = 0;
             continue;
         }
         L.code[w++] = L.code[i];
@@ -139,9 +141,20 @@ const char* drop_dead(Lir& L) {
 // "set $r cc a b; set $c # ne u32 $r 0" with $r dead after the test becomes "set $c # cc a b": the set results
 // are 0 / ~0, so the flags of either agree (Mesa nv50 emits the compare into $c directly)
 const char* fuse_conditions(Lir& L) {
+    // "set $r cc a b; not $s $r" becomes "set $s !cc a b" (floats: the unordered results flip as well)
+    const char* e = fuse_pairs(
+        L, 6, [](const LInst& x, const LInst& y) { return is_set(x.bits) && y.bits == g80::inot(0, 0); },
+        [](LInst& x, const LInst& y) {
+            x.bits ^= Insn{(lo(x.bits) >> 28) == 0x3 ? 0x7u : 0xfu} << 46;
+            x.slot[0] = y.slot[0];
+        });
+    if (e) return e;
     return fuse_pairs(
-        L, 1, [](const LInst& x, const LInst& y) { return ne0_test(y.bits) >= 0 && is_set(x.bits); },
-        [](LInst& x, const LInst& y) { x.bits = g80::cwrite(g80::discard_dst(x.bits), static_cast<uint8_t>(ne0_test(y.bits))); });
+        L, 2, [](const LInst& x, const LInst& y) { return ne0_test(y.bits) >= 0 && is_set(x.bits); },
+        [](LInst& x, const LInst& y) {
+            x.bits = g80::cwrite(g80::discard_dst(x.bits), static_cast<uint8_t>(ne0_test(y.bits)));
+            x.slot[0] = Ref{}, x.defs = 0;
+        });
 }
 
 // "op $r ...; ...; st b32 o[w] $r" in one block, with $r read only by the store and dead after it, becomes
