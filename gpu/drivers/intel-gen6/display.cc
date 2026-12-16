@@ -1,0 +1,181 @@
+// Intel Haswell display: the pipe the firmware has set up, page flips and the cursor
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "gen6.h"
+#include "regs.h"
+
+namespace fb::gen6 {
+
+namespace {
+
+constexpr uint32_t kCursorBytes = 64 * 64 * 4, kFrameUs = 100000;
+
+uint32_t rd(const Device& d, uint32_t r) { return d.rd(d.disp.pipe + r); }
+void wr(const Device& d, uint32_t r, uint32_t v) { d.wr(d.disp.pipe + r, v); }
+
+bool set_scanout_hook(FbDev* self, uint32_t off, bool vsync) {
+    Device& d = dev(self);
+    if (off & (kPage - 1) || uint64_t{off} + uint64_t{d.pitch} * d.height > d.vram_bytes) return false;
+    (void)engine_idle(d.bcs); // the image is complete
+    const uint32_t at = d.pool + off;
+    wr(d, reg::kDspSurf, at); // taken up at the next vertical blank
+    if (vsync) (void)d.wait_for([&] { return rd(d, reg::kDspSurfLive) == at; }, kFrameUs);
+    return true;
+}
+
+// The cursor fetches 4 cache lines per row; the firmware leaves no watermark for a cursor it does not show.
+void cursor_watermark(Device& d) {
+    constexpr uint32_t kMask = 0xff, kLines = 16;
+    const uint32_t n = d.disp.pipe / reg::kPipeStride, r = n == 0 ? reg::kWm0A : n == 1 ? reg::kWm0B : reg::kWm0C;
+    if ((d.rd(r) & kMask) < kLines) d.rmw(r, kMask, kLines);
+    for (uint32_t i = 0; i < 3; ++i) d.rmw(reg::kWmLp1 + 4 * i, reg::kWmLpEnable, 0);
+}
+
+bool cursor_set_hook(FbDev* self, const uint32_t* argb, uint32_t hot_x, uint32_t hot_y) {
+    Device& d = dev(self);
+    auto* p = reinterpret_cast<volatile uint32_t*>(d.aperture + d.disp.cursor);
+    for (uint32_t i = 0; i < 64 * 64; ++i) p[i] = abi::cpu_to_le32(argb[i]);
+    wmb();
+    d.disp.hot_x = hot_x < 64 ? hot_x : 63;
+    d.disp.hot_y = hot_y < 64 ? hot_y : 63;
+    return true;
+}
+
+bool cursor_move_hook(FbDev* self, int32_t x, int32_t y, bool visible) {
+    Device& d = dev(self);
+    Display& s = d.disp;
+    x -= static_cast<int32_t>(s.hot_x);
+    y -= static_cast<int32_t>(s.hot_y);
+    const bool on = visible && x > -64 && y > -64 && x < static_cast<int32_t>(d.width) && y < static_cast<int32_t>(d.height);
+    if (on != s.cursor_on) {
+        if (on) cursor_watermark(d);
+        // The cursor takes the plane's way through gamma and colour conversion.
+        const uint32_t plane = rd(d, reg::kDspCntr);
+        wr(d, reg::kCurFbc, 0);
+        wr(d, reg::kCurCntr, !on ? 0u : reg::kCurMode64Argb | (plane & reg::kDspGamma ? reg::kCurGamma : 0u) |
+                                        (plane & reg::kDspCsc ? reg::kCurCsc : 0u));
+        s.cursor_on = on;
+    }
+    const auto coord = [](int32_t v) { return v < 0 ? 1u << 15 | static_cast<uint32_t>(-v) : static_cast<uint32_t>(v); };
+    wr(d, reg::kCurPos, coord(y) << 16 | coord(x));
+    wr(d, reg::kCurBase, on ? d.pool + s.cursor : 0u);
+    return true;
+}
+
+// The link keeps its timing: the fitter scales any smaller image to the panel and keeps its shape.
+bool show_size(Device& d, uint32_t w, uint32_t h) {
+    Display& s = d.disp;
+    const uint32_t pitch = (w * 4 + 63) & ~63u, fitter = s.pipe / reg::kPipeStride * reg::kPfStride;
+    if (w < 64 || h < 64 || w > s.width || h > s.height || uint64_t{pitch} * h > d.vram_bytes) return false;
+    const bool native = w == s.width && h == s.height;
+    if (!native && !s.can_scale) return false;
+    (void)engine_idle(d.bcs);
+    uint32_t fw = s.width, fh = s.height;
+    if (w * s.height > h * s.width) fh = (h * s.width / w) & ~1u;
+    else fw = (w * s.height / h) & ~1u;
+
+    for (uint32_t i = 0; i < 3; ++i) d.rmw(reg::kWmLp1 + 4 * i, reg::kWmLpEnable, 0); // computed for the old size
+    d.rmw(reg::kIpsCtl, reg::kIpsEnable, 0); // only allowed with a plane on
+    (void)d.wait(reg::kIpsCtl, reg::kIpsEnable, 0, kFrameUs);
+    const uint32_t frame = rd(d, reg::kFrameCount);
+    wr(d, reg::kDspCntr, rd(d, reg::kDspCntr) & ~reg::kDspEnable);
+    wr(d, reg::kDspSurf, d.pool);
+    (void)d.wait_for([&] { return rd(d, reg::kFrameCount) - frame >= 2; }, kFrameUs);
+    wr(d, reg::kPipeSrc, (w - 1) << 16 | (h - 1));
+    if (!native) d.wr(reg::kPfCtl + fitter, reg::kPfEnable | reg::kPfMedium | s.pipe / reg::kPipeStride << 29);
+    else if (d.rd(reg::kPfCtl + fitter) & reg::kPfEnable) d.wr(reg::kPfCtl + fitter, 0);
+    d.wr(reg::kPfWinPos + fitter, native ? 0 : (s.width - fw) / 2 << 16 | (s.height - fh) / 2);
+    d.wr(reg::kPfWinSize + fitter, native ? 0 : fw << 16 | fh); // arms all three
+    wr(d, reg::kDspStride, pitch);
+    wr(d, reg::kDspOffset, 0);
+    for (uint64_t i = 0; i < uint64_t{pitch} / 4 * h; ++i) reinterpret_cast<volatile uint32_t*>(d.aperture)[i] = 0;
+    wmb();
+    wr(d, reg::kDspCntr, rd(d, reg::kDspCntr) | reg::kDspEnable);
+    wr(d, reg::kDspSurf, d.pool);
+    d.width = w, d.height = h, d.pitch = pitch;
+    d.fb_bytes = size_t{pitch} * h;
+    return true;
+}
+
+bool set_mode_hook(FbDev* self, uint32_t w, uint32_t h, uint32_t bpp) { return bpp == 32 && show_size(dev(self), w, h); }
+
+void get_modes_hook(FbDev* self, gpu::Vec<abi::DrmModeInfo>& out) {
+    static constexpr uint16_t kSizes[][2] = {{1920, 1440}, {1920, 1200}, {1920, 1080}, {1600, 1200}, {1600, 900}, {1440, 960},
+                                             {1280, 1024}, {1280, 960}, {1280, 800}, {1280, 720}, {1080, 720}, {1024, 768}, {800, 600}, {640, 480}};
+    const Display& s = dev(self).disp;
+    abi::DrmModeInfo m{};
+    m.width = s.width, m.height = s.height, m.refresh_hz = s.refresh;
+    m.flags = abi::kDrmModeFlagPreferred;
+    (void)out.push(m);
+    m.flags = 0;
+    for (const auto& z : kSizes) {
+        if (!s.can_scale || z[0] > s.width || z[1] > s.height || (z[0] == s.width && z[1] == s.height)) continue;
+        m.width = z[0], m.height = z[1];
+        (void)out.push(m);
+    }
+}
+
+// Pixel clock from the link clock and its M/N ratio; only the panel's port has a fixed one.
+uint32_t refresh_rate(const Device& d) {
+    static constexpr uint32_t kLinkKhz[] = {540000, 270000, 162000};
+    const uint32_t t = d.disp.trans, sel = d.rd(reg::kPortClkSelA) >> 29, n = d.rd(t + reg::kLinkN1) & 0xffffff;
+    const uint32_t total = ((d.rd(t + reg::kHtotal) >> 16) + 1) * ((d.rd(t + reg::kVtotal) >> 16) + 1);
+    if (t != reg::kTransEdp || sel > 2 || !n) return 60;
+    const uint64_t khz = abi::divmod_u64_u32(uint64_t{kLinkKhz[sel]} * (d.rd(t + reg::kLinkM1) & 0xffffff), n);
+    return static_cast<uint32_t>(abi::divmod_u64_u32(khz * 1000 + total / 2, total));
+}
+
+// Pipe behind the panel transcoder or else the first one a digital port uses.
+bool find_pipe(Device& d) {
+    const uint32_t edp = d.rd(reg::kDdiFuncCtlEdp);
+    d.log("display: power wells ", d.rd(reg::kPowerWellBios), " ", d.rd(reg::kPowerWellDriver));
+    if (edp >> 31) {
+        const uint32_t in = edp >> 12 & 7;
+        d.disp.pipe = (in == 5 ? 1u : in == 6 ? 2u : 0u) * reg::kPipeStride;
+        d.disp.trans = reg::kTransEdp;
+        d.disp.can_scale = in != 0; // input 0 bypasses the power well the fitter sits in
+        d.log("display: panel transcoder ", edp, " pipe ", d.disp.pipe / reg::kPipeStride);
+        return true;
+    }
+    for (uint32_t n = 0; n < 3; ++n) {
+        if (!(d.rd(reg::kDdiFuncCtl + n * reg::kPipeStride) >> 31)) continue;
+        d.disp.pipe = d.disp.trans = n * reg::kPipeStride;
+        d.disp.can_scale = true;
+        return true;
+    }
+    return d.fail("display: no active pipe");
+}
+
+} // namespace
+
+bool display_init(Device& d) {
+    if (!d.hsw()) return d.fail("display: needs a Haswell display engine");
+    if (!find_pipe(d)) return false;
+    Display& s = d.disp;
+    const uint32_t ht = d.rd(s.trans + reg::kHtotal), vt = d.rd(s.trans + reg::kVtotal);
+    s.width = (ht & 0xffff) + 1, s.height = (vt & 0xffff) + 1;
+    s.refresh = refresh_rate(d);
+    d.log("display: panel ", s.width, " x ", s.height);
+    d.log("display: refresh ", s.refresh, " LP watermark ", d.rd(reg::kWmLp1));
+    const uint32_t cntr = rd(d, reg::kDspCntr), surf = rd(d, reg::kDspSurf), src = rd(d, reg::kPipeSrc);
+    d.log("display: plane ", cntr, " stride ", rd(d, reg::kDspStride));
+    d.log("display: surface ", surf, " source size ", src);
+    d.log("display: fitter ", d.rd(reg::kPfCtl + d.disp.pipe / reg::kPipeStride * reg::kPfStride), " watermark ", d.rd(reg::kWm0A));
+    if (cntr & reg::kDspTiled) return d.fail("display: the plane shows a tiled surface");
+    // An earlier instance of the driver may have left another surface and the cursor on.
+    wr(d, reg::kCurCntr, 0);
+    wr(d, reg::kCurBase, 0);
+    d.vram_bytes -= kCursorBytes; // page aligned, as the pool
+    d.disp.cursor = static_cast<uint32_t>(d.vram_bytes);
+    if (!show_size(d, s.width, s.height) && !show_size(d, d.width, d.height)) return d.fail("display: no mode fits");
+    d.hw_set_scanout = set_scanout_hook;
+    d.hw_set_mode = set_mode_hook;
+    d.hw_get_modes = get_modes_hook;
+    d.hw_cursor = true;
+    d.hw_cursor_set = cursor_set_hook;
+    d.hw_cursor_move = cursor_move_hook;
+    return true;
+}
+
+} // namespace fb::gen6
