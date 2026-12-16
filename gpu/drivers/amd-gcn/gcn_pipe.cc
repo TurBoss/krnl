@@ -31,39 +31,77 @@ bool no(const GcnDev* d, const char* why, uint32_t val = FbDev::kPipeNoReasonVal
 }
 GcnPipeShader* gcn_sh(P::Shader* s) { return reinterpret_cast<GcnPipeShader*>(s); }
 
-// --- 256-byte-aligned block allocator in the 64 KiB gpu::pipe shader pool ---
-bool pool_alloc(GcnDev* d, uint32_t blocks, uint32_t* out_block) {
-    if (blocks == 0u || blocks > kShPipeBlocks) return false;
-    auto try_range = [&](uint32_t lo, uint32_t hi) -> bool {
-        uint32_t run = 0u;
-        uint32_t start = lo;
-        for (uint32_t b = lo; b < hi; ++b) {
-            const bool used = ((d->pipe_sh_bitmap[b >> 6] >> (b & 63u)) & 1ULL) != 0ULL;
-            if (!used) {
-                if (run == 0u) start = b;
-                if (++run == blocks) {
-                    for (uint32_t k = 0u; k < blocks; ++k) {
-                        const uint32_t idx = start + k;
-                        d->pipe_sh_bitmap[idx >> 6] |= (1ULL << (idx & 63u));
-                    }
-                    d->pipe_sh_cursor = (start + blocks) % kShPipeBlocks;
-                    *out_block = start;
-                    return true;
-                }
-            } else {
-                run = 0u;
-            }
+void pipe_shader_destroy_hook(FbDev* self, P::Shader* s);
+
+// --- gpu::pipe shader code: the 64 KiB tail pool, then video memory from gpu-srv, least recently drawn evicted ---
+uintptr_t vram_cpu(const GcnDev* d, uint64_t off) { return d->shader_va - d->shader_vram_off + off; }
+
+bool code_alloc(GcnDev* d, GcnPipeShader* sh) {
+    if (!d->pipe_heap) {
+        d->pipe_heap = gpu::make<gpu::RangeHeap>();
+        if (!d->pipe_heap || !d->pipe_heap->init(d->shader_vram_off + kShPipeBase, kShPipeBlocks * 256u)) {
+            gpu::destroy(d->pipe_heap);
+            d->pipe_heap = nullptr;
+            return false;
         }
-        return false;
-    };
-    return try_range(d->pipe_sh_cursor, kShPipeBlocks) || try_range(0u, d->pipe_sh_cursor + blocks - 1u < kShPipeBlocks ? d->pipe_sh_cursor + blocks - 1u : kShPipeBlocks);
+    }
+    uint64_t off = d->pipe_heap->alloc(sh->code_bytes, 256u);
+    sh->code_tail = off != 0;
+    if (!off && (!d->base.vram_take || !d->base.vram_take(&d->base, sh->code_bytes, 256u, off))) return false;
+    sh->code_off = off, sh->resident = true;
+    return true;
 }
 
-void pool_free(GcnDev* d, uint32_t start, uint32_t blocks) {
-    for (uint32_t k = 0u; k < blocks; ++k) {
-        const uint32_t idx = start + k;
-        if (idx < kShPipeBlocks) d->pipe_sh_bitmap[idx >> 6] &= ~(1ULL << (idx & 63u));
+// The GPU may still run the code: callers wait for idle first
+void code_free(GcnDev* d, GcnPipeShader* sh) {
+    if (!sh->resident) return;
+    if (sh->code_tail) d->pipe_heap->release(sh->code_off, sh->code_bytes);
+    else if (d->base.vram_give) d->base.vram_give(&d->base, sh->code_off, sh->code_bytes);
+    sh->resident = false;
+}
+
+// Evicts the least recently drawn resident shader other than keep (tail pool ones only when tail is set)
+bool code_evict(GcnDev* d, const GcnPipeShader* keep0, const GcnPipeShader* keep1, bool tail) {
+    GcnPipeShader* victim = nullptr;
+    for (GcnPipeShader* sh : d->pipe_shaders)
+        if (sh->resident && sh != keep0 && sh != keep1 && (tail || !sh->code_tail) &&
+            (!victim || sh->last_use < victim->last_use))
+            victim = sh;
+    if (!victim) return false;
+    if (d->ring_ready) gcn_wait_idle(&d->base);
+    code_free(d, victim);
+    return true;
+}
+
+// Writes the code and invalidates the shader caches
+void code_upload(GcnDev* d, const GcnPipeShader* sh) {
+    auto* dst = reinterpret_cast<volatile uint32_t*>(vram_cpu(d, sh->code_off));
+    for (uint32_t i = 0; i < sh->code_bytes / 4u; ++i) dst[i] = abi::cpu_to_le32(sh->code[i]);
+    d->sh_ic_dirty = true;
+    gcn_hdp_flush(d);
+    if (gcn_ring_wait_space(d, 20u)) {
+        gcn_ring_emit(d, pm4_type3(kPm4EventWrite, 1u));
+        gcn_ring_emit(d, (4u << 8) | 0x0Fu); // VS_PARTIAL_FLUSH
+        gcn_ring_emit(d, pm4_type3(kPm4EventWrite, 1u));
+        gcn_ring_emit(d, (4u << 8) | 0x10u); // PS_PARTIAL_FLUSH
+        gcn_emit_cache_sync(d, kCoherTcActionEna | kCoherTcl1ActionEna | kCoherShIcActionEna | kCoherShKcActionEna);
+        gcn_ring_commit(d);
     }
+}
+
+// Code in video memory for a draw that also uses keep
+bool code_resident(GcnDev* d, GcnPipeShader* sh, const GcnPipeShader* keep) {
+    sh->last_use = d->draw_serial;
+    if (sh->resident) return true;
+    while (!code_alloc(d, sh))
+        if (!code_evict(d, sh, keep, true)) return false;
+    code_upload(d, sh);
+    return true;
+}
+
+// gpu-srv is out of video memory: evicted shaders give theirs back
+bool gcn_vram_reclaim(FbDev* self) {
+    return code_evict(gcn_dev(self), nullptr, nullptr, false);
 }
 
 // --- Format translation helpers ---
@@ -297,32 +335,20 @@ GcnPipeShader* shader_upload(GcnDev* d, const S::Module& ir, const GcnCgOpts& op
     GcnPipeShader meta{};
     if (!gcn_compile_pipe_shader(d->gen, ir, prog, meta, opts)) return no(d, "GCN shader compile"), nullptr;
 
-    const uint32_t bytes = prog.count * 4u;
-    const uint32_t blocks = (bytes + 255u) >> 8;
-    uint32_t start_blk = 0u;
-    if (!pool_alloc(d, blocks, &start_blk)) return no(d, "shader pool full"), nullptr;
-
     auto* sh = gpu::make<GcnPipeShader>();
-    if (!sh) {
-        pool_free(d, start_blk, blocks);
+    if (!sh) return no(d, "out of memory"), nullptr;
+    *sh = meta;
+    sh->code_bytes = (prog.count * 4u + 255u) & ~255u;
+    sh->code = static_cast<uint32_t*>(usr::malloc(sh->code_bytes));
+    if (!sh->code || prog.overflow || !d->pipe_shaders.push(sh)) {
+        usr::free(sh->code);
+        gpu::destroy(sh);
         return no(d, "out of memory"), nullptr;
     }
-    meta.pool_block = start_blk;
-    meta.block_count = blocks;
-    meta.pool_off = kShPipeBase + start_blk * 256u;
-    *sh = meta;
-
-    prog.upload(d, sh->pool_off);
-    d->sh_ic_dirty = true;
-    gcn_hdp_flush(d);
-    if (gcn_ring_wait_space(d, 20u)) {
-        gcn_ring_emit(d, pm4_type3(kPm4EventWrite, 1u));
-        gcn_ring_emit(d, (4u << 8) | 0x0Fu); // VS_PARTIAL_FLUSH
-        gcn_ring_emit(d, pm4_type3(kPm4EventWrite, 1u));
-        gcn_ring_emit(d, (4u << 8) | 0x10u); // PS_PARTIAL_FLUSH
-        gcn_emit_cache_sync(d, kCoherTcActionEna | kCoherTcl1ActionEna |
-                               kCoherShIcActionEna | kCoherShKcActionEna);
-        gcn_ring_commit(d);
+    for (uint32_t i = 0; i < sh->code_bytes / 4u; ++i) sh->code[i] = i < prog.count ? prog.code[i] : 0xBF810000u;
+    if (!code_resident(d, sh, nullptr)) {
+        pipe_shader_destroy_hook(&d->base, reinterpret_cast<P::Shader*>(sh));
+        return no(d, "shader pool full"), nullptr;
     }
     return sh;
 }
@@ -335,8 +361,15 @@ void pipe_shader_destroy_hook(FbDev* self, P::Shader* s) {
     if (!s) return;
     GcnDev* d = gcn_dev(self);
     GcnPipeShader* sh = gcn_sh(s);
-    if (d->ring_ready) gcn_wait_idle(self);
-    pool_free(d, sh->pool_block, sh->block_count);
+    if (sh->resident && d->ring_ready) gcn_wait_idle(self);
+    code_free(d, sh);
+    for (uint32_t i = 0; i < d->pipe_shaders.size(); ++i)
+        if (d->pipe_shaders[i] == sh) {
+            d->pipe_shaders[i] = d->pipe_shaders.back();
+            d->pipe_shaders.pop();
+            break;
+        }
+    usr::free(sh->code);
     gpu::destroy(sh);
 }
 
@@ -459,8 +492,10 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     if (d->vb_write_off + 65536u > d->vb_pool_bytes) gcn_wait_idle(self);
     if (!d->pipeline_inited) gcn_emit_static_init(d);
 
-    const GcnPipeShader* vs = gcn_sh(st.vs);
-    const GcnPipeShader* fs = gcn_sh(st.fs);
+    GcnPipeShader* vs = gcn_sh(st.vs);
+    GcnPipeShader* fs = gcn_sh(st.fs);
+    ++d->draw_serial;
+    if (!code_resident(d, vs, fs) || !code_resident(d, fs, vs)) return no(d, "shader pool full");
 
     // Flush CB+DB only when switching render targets or sampling a previously rendered target (RTT)
     const uint64_t cur_cb = (st.ncolor > 0u && st.color[0].valid()) ? st.color[0].mem.vram : ~0ULL;
@@ -895,7 +930,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     }
 
     // 8. Bind VS & PS Shaders + User Data SGPRs
-    const uint64_t vs_mc = (d->vram_mc_base + d->shader_vram_off + vs->pool_off) >> 8;
+    const uint64_t vs_mc = (d->vram_mc_base + vs->code_off) >> 8;
     const uint32_t vs_vgpr_blk = (vs->num_vgprs > 0u) ? ((vs->num_vgprs - 1u) >> 2) : 0u;
     const uint32_t vs_sgpr_blk = (vs->num_sgprs + 3u) >> 3;
     const uint32_t vs_pgm[4] = {
@@ -917,7 +952,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     };
     pm4_set_sh_reg_seq(emit, kShSpiUserDataVs0, vs_ud, 7u);
 
-    const uint64_t ps_mc = (d->vram_mc_base + d->shader_vram_off + fs->pool_off) >> 8;
+    const uint64_t ps_mc = (d->vram_mc_base + fs->code_off) >> 8;
     const uint32_t ps_vgpr_blk = (fs->num_vgprs > 0u) ? ((fs->num_vgprs - 1u) >> 2) : 0u;
     const uint32_t ps_sgpr_blk = (fs->num_sgprs + 3u) >> 3;
     const uint32_t ps_pgm[4] = {
@@ -1779,6 +1814,7 @@ void gcn_pipe_attach(GcnDev* d) {
     b.pipe_tex_write      = pipe_tex_write_hook;
     b.pipe_tex_read       = pipe_tex_read_hook;
     b.hw_vram_free        = hw_vram_free_hook;
+    b.hw_vram_reclaim     = gcn_vram_reclaim;
     b.hw_read_rect        = hw_read_rect_hook;
     b.pipe_write          = pipe_write_hook;
     b.pipe_copy           = pipe_copy_hook;
