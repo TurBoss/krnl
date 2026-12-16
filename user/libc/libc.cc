@@ -622,8 +622,8 @@ int32_t krnl_libc::file_call(abi::Sqe sq, bool wait_here) {
             return abi::kErrWouldBlock;
         }
         if (wait_ready(static_cast<int>(sq.handle), event)) idle = 0;
-        const bool sleep = idle >= 64; // only for servers without kServePoll
-        if (idle) (void)usr::ring_call(libc_ring(), usr::make_sqe(sleep ? abi::OpCode::kSleep : abi::OpCode::kYield, 0, 0, 0, sleep ? 10 : 0, 2));
+        if (idle >= 64) usr::sleep_ms(libc_ring(), 10); // only for servers without kServePoll
+        else if (idle) (void)usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 2));
     }
 }
 

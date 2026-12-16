@@ -136,7 +136,7 @@ void udelay(uint32_t us) {
 
 void msleep(abi::IoRing* ring, uint32_t ms) {
     if (ring && ms >= 10) {
-        (void)usr::ring_call(*ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, ms, 0));
+        usr::sleep_ms(*ring, ms);
         g_virtual_us += static_cast<uint64_t>(ms) * 1000u;
         return;
     }

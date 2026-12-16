@@ -13,14 +13,14 @@ namespace hwmon::cpu {
 
 namespace {
 
-struct Text {
+struct Snapshot {
     char*  p = nullptr;
     size_t n = 0;
     size_t cap = 0;
 };
 
 void text_sink(void* ctx, const char* s, size_t len) {
-    auto* t = static_cast<Text*>(ctx);
+    auto* t = static_cast<Snapshot*>(ctx);
     if (t->n + len + 1 > t->cap) {
         size_t cap = t->cap ? t->cap : 1024;
         while (t->n + len + 1 > cap) cap *= 2;
@@ -217,6 +217,10 @@ int32_t param(Runtime& rt, const char* name, int32_t def) {
 }
 
 void serve(Runtime& rt, const char* path, Registry& reg) {
+    serve(rt, path, {[](void* r, Sink sink, void* out) { format(*static_cast<Registry*>(r), sink, out); }, &reg, false});
+}
+
+void serve(Runtime& rt, const char* path, const Text& text) {
     const int32_t ep = usr::ring_call(rt.ring, usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(path),
                                                              static_cast<uint32_t>(usr::cstr_len(path)), 0, 310));
     if (ep < 0) {
@@ -225,7 +229,7 @@ void serve(Runtime& rt, const char* path, Registry& reg) {
         exit(rt, 1);
     }
     usr::ShmVaMap shm{};
-    Text snap;
+    Snapshot snap;
     abi::IpcMsg msg{};
     bool has_reply = false;
     uint32_t reply_id = 0, reply_status = 0, reply_len = 0;
@@ -244,9 +248,13 @@ void serve(Runtime& rt, const char* path, Registry& reg) {
             if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) reply_status = static_cast<uint32_t>(abi::kErrPerm);
             continue;
         }
+        if (text.root_only && msg.client_uid != 0) {
+            reply_status = static_cast<uint32_t>(abi::kErrPerm);
+            continue;
+        }
         if (msg.file_offset == 0) {
             snap.n = 0;
-            format(reg, text_sink, &snap);
+            text.fill(text.ctx, text_sink, &snap);
         }
         const size_t avail = msg.file_offset < snap.n ? snap.n - static_cast<size_t>(msg.file_offset) : 0;
         const size_t n = avail < msg.len ? avail : msg.len;

@@ -1,0 +1,54 @@
+// Host test of the energy and idle state counters: which registers a CPU model reads and how they are shown
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "cpu/intel_power.h"
+#include "hal/common/x86_cpu.h"
+#include <cstdio>
+#include <map>
+#include <string>
+
+using namespace hwmon;
+using namespace hwmon::intel_power;
+
+static int fails;
+#define CHECK(c) do { if (!(c)) { printf("FAIL %s line %d: %s\n", __FILE__, __LINE__, #c); ++fails; } } while (0)
+
+using Msrs = std::map<uint32_t, uint64_t>;
+
+static int32_t read_msr(void* ctx, uint32_t, uint32_t msr, uint64_t* out) {
+    CHECK(hal::x86::msr_allowed(msr) && !hal::x86::msr_writable(msr));
+    const Msrs& m = *static_cast<Msrs*>(ctx);
+    const auto at = m.find(msr);
+    if (at == m.end()) return -5;
+    *out = at->second;
+    return 0;
+}
+
+static void append(void* out, const char* s, size_t n) { static_cast<std::string*>(out)->append(s, n); }
+
+static std::string package(uint32_t model, Msrs m) {
+    cpu::CpuModel c;
+    c.vendor = cpu::Vendor::kIntel, c.family = 6, c.model = model;
+    const PowerModel* p = find_model(c);
+    std::string s;
+    if (p) format_package(*p, read_msr, &m, 0, 2, append, &s);
+    return s;
+}
+
+int main() {
+    Msrs m = {{0x10, 1000}, {0x60D, 1}, {0x3F8, 2}, {0x3F9, 3}, {0x3FA, 4}, {0x630, 5}, {0x631, 6}, {0x632, 7}, {0x606, 0xA1003},
+              {0x611, 0xFFFFFFFF00000008}, {0x639, 9}, {0x641, 10}, {0x619, 11}, {0x614, 136}, {0xE2, 0x1E008004}};
+    CHECK(package(0x2A, m) == "package=0 cpu=2 tsc=1000 c2=1 c3=2 c6=3 c7=4 shift=16 e_package=8 e_cores=9 e_graphics=10 tdp_mw=17000"
+                              " limit=c7 locked=1 demote=c1,c3 undemote=c1,c3");
+    CHECK(package(0x45, m) == "package=0 cpu=2 tsc=1000 c2=1 c3=2 c6=3 c7=4 c8=5 c9=6 c10=7 shift=16 e_package=8 e_cores=9 e_graphics=10"
+                              " e_dram=11 tdp_mw=17000 limit=c7 locked=1 demote=c1,c3 undemote=c1,c3");
+    // The same code stands for different states: 2 is C6 without retention on Sandy Bridge and C3 on Haswell.
+    CHECK(package(0x2A, {{0xE2, 2}}) == "package=0 cpu=2 limit=c6n locked=0" && package(0x3C, {{0xE2, 2}}) == "package=0 cpu=2 limit=c3 locked=0");
+    CHECK(package(0x2A, {{0xE2, 7}}) == "package=0 cpu=2 limit=none locked=0" && package(0x3C, {{0xE2, 8}}) == "package=0 cpu=2 limit=none locked=0");
+    CHECK(package(0x2A, {{0xE2, 6}}) == "package=0 cpu=2 limit=reserved locked=0");
+    CHECK(package(0x2A, {{0x606, 0}, {0x611, 0}}) == "package=0 cpu=2"); // a virtual machine without RAPL
+    CHECK(package(0x17, m).empty());
+    printf("%s test-cpu-power: %d failed\n", fails ? "FAIL" : "ok", fails);
+    return fails != 0;
+}
