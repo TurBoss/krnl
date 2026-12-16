@@ -7,6 +7,7 @@
 #include "core/util/range_heap.h"
 #include "core/vec.h"
 #include "drivers/fb_drv.h"
+#include "drivers/intel-common/hang.h"
 #include "drivers/intel-common/io.h"
 
 namespace fb::xe::eu {}
@@ -16,6 +17,7 @@ namespace fb::gen6 {
 namespace eu = xe::eu; // the shader compiler serves both drivers
 
 inline constexpr uint32_t kPage = 4096;
+inline constexpr uint32_t kGtEnd = 0x40000; // registers below sleep with the GT
 
 struct Chip {
     uint16_t device;
@@ -36,6 +38,11 @@ struct Mem {
     explicit operator bool() const { return size != 0; }
 };
 
+// GTT addresses, whole pages
+struct GttRange {
+    uint64_t at, end;
+};
+
 struct Device;
 struct Render;
 
@@ -52,7 +59,18 @@ struct Engine {
     bool     dirty = false;       // commands behind the last fence
     bool     stale_tlb = false;
     bool     ok = false;
-    bool   (*setup)(Device&) = nullptr; // first commands after a start
+    bool   (*setup)(Device&) = nullptr; // first commands after a start and after the GT may have slept
+    bool     setup_due = false;
+    intel::HangWatch watch;
+};
+
+struct Power {
+    uint32_t rp0 = 0, rpn = 0;            // fastest and slowest clock in steps of 50 MHz
+    uint32_t clock = 0;                   // as requested
+    bool     clock_saving = false;        // slowest clock without work
+    bool     rc6 = false;                 // the GT sleeps without work
+    bool     awake = false;               // forcewake held
+    uint32_t wake_reg = 0, ack_reg = 0;   // of forcewake
 };
 
 struct Display {
@@ -69,6 +87,7 @@ struct Device : FbDev, intel::Io {
     const Chip* chip = nullptr;
     uint32_t pte_base = 0;                // of the GTT in BAR0
     uint64_t gtt_size = 0;
+    uint32_t scratch_pte = 0;             // entry of everything nobody has allocated
     uint32_t pool = 0;                    // GTT address of FbDev::pixels, inside the CPU aperture
     volatile uint8_t* aperture = nullptr; // CPU view of `pool`
     uint64_t stolen = 0, stolen_size = 0; // memory the firmware set aside
@@ -77,6 +96,7 @@ struct Device : FbDev, intel::Io {
     Engine* rcs = nullptr;
     Render* r3d = nullptr;                // 3D pipeline state (pipe hooks)
     Display disp;
+    mutable Power power;
     uint64_t shown = 0;                   // pool offset of the surface on the screen
     Mem readback;
     bool overlap = false;                 // the blitter orders overlapping copies itself
@@ -89,12 +109,23 @@ struct Device : FbDev, intel::Io {
     bool gen7() const { return chip->verx10 >= 70; }
     bool hsw() const { return chip->verx10 == 75; }
 
+    // The first access to a GT register wakes the GT, it may sleep again after rest_hook().
+    [[nodiscard]] uint32_t rd(uint32_t reg) const {
+        if (reg < kGtEnd && !power.awake) (void)wake();
+        return intel::Io::rd(reg);
+    }
     // Writes to GT registers go through a queue that loses them when it is full (__gen6_gt_wait_for_fifo).
     void wr(uint32_t reg, uint32_t v) const {
-        constexpr uint32_t kGtEnd = 0x40000;
-        if (reg < kGtEnd) fifo_wait();
+        if (reg < kGtEnd) {
+            if (!power.awake) (void)wake();
+            fifo_wait();
+        }
         intel::Io::wr(reg, v);
     }
+    bool wait(uint32_t reg, uint32_t mask, uint32_t val, uint32_t timeout_us) const {
+        return wait_for([&] { return (rd(reg) & mask) == val; }, timeout_us);
+    }
+    bool wake() const;
     void rmw(uint32_t reg, uint32_t clr, uint32_t set) const { wr(reg, (rd(reg) & ~clr) | set); }
     void fifo_wait() const;
 };
@@ -104,8 +135,12 @@ inline Device& dev(FbDev* f) { return static_cast<Device&>(*f); }
 inline void wmb() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 
 // gt.cc
-bool forcewake_get(Device& d);
+bool forcewake_init(Device& d);
+void gt_stop(Device& d); // after the engines: the GT sleeps until the next access
 void clocks_init(Device& d);
+void rc6_enable(Device& d, bool on);
+void clock_request(Device& d, uint32_t steps);
+void power_hook(Device& d);
 
 // gtt.cc
 bool gtt_init(Device& d, uint32_t gmch, uint32_t bdsm);
@@ -146,6 +181,7 @@ inline bool no(const Device& d, const char* why, uint32_t val = FbDev::kPipeNoRe
 inline bool no_else(const Device& d, const char* why) { return d.pipe_reason ? false : no(d, why); }
 
 // ring.cc
+void engines_stop(Device& d);
 bool engine_start(Device& d, Engine& e);
 bool ring_begin(Engine& e, uint32_t dwords); // contiguous space, false when the engine is lost
 void ring_emit(Engine& e, uint32_t v);
@@ -153,6 +189,7 @@ void ring_submit(Engine& e);
 bool engine_idle(Engine& e);
 bool engine_wait(Engine& e, uint32_t seqno);
 bool seqno_passed(const Engine& e, uint32_t seqno);
+bool engine_poll(Engine& e, uint32_t seqno); // engine_wait() without waiting: whether the fence is reached or lost
 bool request_batch(Engine& e, uint64_t gtt); // render engine: runs a batch buffer with a fence behind it
 inline bool request_flush(Engine&) { return true; }
 inline uint32_t request_seqno(const Engine& e) { return e.seqno + (e.dirty ? 1u : 0u); } // covers everything submitted
@@ -171,6 +208,8 @@ bool blt_init(Device& d);
 
 // display.cc
 bool snb_display_init(Device& d, uint32_t fb);
+bool display_take(Device& d, uint32_t fb);
+bool display_used(const Device& d, gpu::Vec<GttRange>& used);
 bool display_make_linear(Device& d, uint32_t fb);
 bool display_init(Device& d);
 

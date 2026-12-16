@@ -58,6 +58,21 @@ bool ps2_wait_out_full() {
     }
     return false;
 }
+
+// Reads the answer to an enable command; true once the device has acknowledged it.
+bool ps2_acked(uint8_t aux) {
+    for (int i = 0; i < 16 && ps2_wait_out_full(); ++i) {
+        const uint8_t st = inb(kPs2Stat), d = inb(kPs2Data);
+        if ((st & 0x20u) == aux && d == 0xFAu) return true;
+    }
+    return false;
+}
+
+bool ps2_irq_came(abi::IoRing& ring, uint32_t irq) {
+    int32_t r = abi::kErrAgain;
+    while (r == abi::kErrAgain) r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqWait, irq, 0, 0, 20u, 123));
+    return r > 0;
+}
 #endif
 
 struct Ps2Dev {
@@ -200,10 +215,14 @@ HidDev* probe_ps2(abi::IoRing& ring) {
         g_ps2.base.hw_present = false;
         return &g_ps2.base;
     }
+    if (inb(kPs2Stat) == 0xFFu) return &g_ps2.base; // no controller
     // Flush any stale bytes from i8042 output buffer.
     for (int i = 0; i < 16 && (inb(kPs2Stat) & 0x01u) != 0; ++i) {
         (void)inb(kPs2Data);
     }
+    auto claim = [&](uint32_t irq) { return usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, irq, 0, 0, 0, 120)) == 0 ? irq : 0u; };
+    g_ps2.base.kbd_irq = claim(1);
+    g_ps2.base.mouse_irq = claim(12);
     // Enable primary (keyboard) and auxiliary (mouse) PS/2 ports, Set-1 translation, and IRQ 1 + IRQ 12.
     if (ps2_wait_in_clear()) {
         outb(kPs2Cmd, 0xAE); // Enable keyboard port
@@ -223,34 +242,20 @@ HidDev* probe_ps2(abi::IoRing& ring) {
             }
         }
     }
-    // Send 0xF4 (Enable Scanning) to PS/2 keyboard and drain 0xFA ACK.
-    if (ps2_wait_in_clear()) {
+    // Sends 0xF4 (enable scanning or data reporting). A device that answers without its interrupt has to be polled.
+    auto enable = [&](uint32_t irq, uint8_t aux) {
+        if (irq) (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqPoll, irq, 0, 0, 0, 121));
+        if (!ps2_wait_in_clear()) return;
+        if (aux) {
+            outb(kPs2Cmd, 0xD4);
+            if (!ps2_wait_in_clear()) return;
+        }
         outb(kPs2Data, 0xF4);
-        for (int i = 0; i < 8; ++i) {
-            if (!ps2_wait_out_full()) break;
-            const uint8_t st = inb(kPs2Stat);
-            const uint8_t d = inb(kPs2Data);
-            if ((st & 0x20u) == 0 && d == 0xFAu) break;
-        }
-    }
-    // Send 0xF4 (Enable Data Reporting) to PS/2 mouse and drain 0xFA ACK with AUX bit set.
-    if (ps2_wait_in_clear()) {
-        outb(kPs2Cmd, 0xD4);
-        if (ps2_wait_in_clear()) outb(kPs2Data, 0xF4);
-        for (int i = 0; i < 16; ++i) {
-            if (!ps2_wait_out_full()) break;
-            const uint8_t st = inb(kPs2Stat);
-            const uint8_t d = inb(kPs2Data);
-            if ((st & 0x20u) != 0 && d == 0xFAu) break;
-        }
-    }
+        if (ps2_acked(aux) && (!irq || !ps2_irq_came(ring, irq))) g_ps2.base.poll_ms = 10;
+    };
+    enable(g_ps2.base.kbd_irq, 0u);
+    enable(g_ps2.base.mouse_irq, 0x20u);
     g_ps2.base.hw_present = true;
-    if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, 1, 0, 0, 0, 120)) == 0) {
-        g_ps2.base.kbd_irq = 1;
-    }
-    if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, 12, 0, 0, 0, 121)) == 0) {
-        g_ps2.base.mouse_irq = 12;
-    }
 #else
     (void)ring;
     g_ps2.base.hw_present = false;

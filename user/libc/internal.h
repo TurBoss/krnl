@@ -61,7 +61,8 @@ struct OpenFile {
     uint32_t offset;
     Sock* sock;    // from malloc, nullptr for files
     Lock position; // held over reads and writes of a regular file once there are threads
-    enum : uint8_t { kUnknown, kRegular, kOther } kind;
+    enum : uint8_t { kUnknown, kRegular, kPipe, kOther } kind;
+    enum : uint8_t { kNotAsked, kKernel, kServer, kTerminal } owner;
     char path[];
 };
 
@@ -83,8 +84,14 @@ public:
 // A socket's descriptor is the one of its current file below /net.
 bool is_sock(int fd);
 bool set_sock(int fd, Sock* s);      // owns s from now on, also when it fails
-bool replace_fd(int fd, int by);     // fd stays with what `by` refers to, `by` is closed
-int sock_poll(int fd, int events); // the events that are true now
-int sock_fcntl(int fd, int cmd, long arg);
+bool replace_fd(int fd, int by);     // fd stays with what `by` refers to and its close-on-exec flag, `by` is closed
+
+// Waits until an event of the file is true; false if it was already, as for servers that do not tell.
+bool wait_ready(int fd, uint16_t events, uint16_t* now = nullptr);
+// A read or write that waits as long as it has to. Servers answer kErrAgain while they cannot go on.
+// With kSqeFlagNonBlock it does not wait, with `wait_here` it waits instead of the server, unless the file is non-blocking.
+int32_t file_call(abi::Sqe sq, bool wait_here = false);
+int dup_from(int fd, int lowest, bool close_on_exec = false); // F_DUPFD
+int32_t file_status(int fd, uint32_t flags); // kFileStatus
 
 } // namespace krnl_libc

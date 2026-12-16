@@ -24,7 +24,7 @@ struct Val {
     uint32_t samp = kNone;
     uint32_t dyn = kNone; // register holding a dynamic vector component index (.x)
     uint8_t dyn_n = 0;
-    uint32_t samp_dyn = kNone; // register (.samp_dyn_comp) indexing a sampler array of samp_n units from samp
+    uint32_t samp_dyn = kNone; // register (.samp_dyn_comp) holding the unit offset from samp, among samp_n units
     uint8_t samp_dyn_comp = 0;
     uint32_t samp_n = 0;
     // Location in a uniform block without a slot per vector: static byte offset, rel counts vec4s
@@ -370,9 +370,9 @@ struct Lower {
     Type eff_type(uint32_t sym) const {
         Type t = sh.syms[sym].type;
         // Linker-computed active size (trimmed uniforms, gl_TexCoord/gl_FragData, implicit sizes)
-        if (t.arr() && links && links[sym].size) t.array = static_cast<int32_t>(links[sym].size);
-        else if (t.array < 0 && sh.syms[sym].type.outer) t.array = sh.syms[sym].max_index >= 0 ? sh.syms[sym].max_index + 1 : 1;
-        else if (t.array < 0) t.array = sh.syms[sym].max_index >= 0 ? sh.syms[sym].max_index + 1 : 1;
+        const uint32_t sd = sized_dim(sh, sh.syms[sym]);
+        if (t.dims() > sd && links && links[sym].size) t = t.with_dim(sd, static_cast<int32_t>(links[sym].size));
+        else if (t.dim(sd) < 0) t = t.with_dim(sd, sh.syms[sym].max_index >= 0 ? sh.syms[sym].max_index + 1 : 1);
         return t;
     }
     void bind(uint32_t sym, const Val& v) {
@@ -390,8 +390,8 @@ struct Lower {
                     return v;
                 }
                 const Struct& st = sh.structs[sh.blocks[s.block].strct];
-                const int32_t n = sh.blocks[s.block].array;
-                for (int32_t k = 0; k < (n ? n : 1); ++k)
+                const uint32_t n = sh.blocks[s.block].arr.count();
+                for (uint32_t k = 0; k < n; ++k)
                     m.cbuf(static_cast<uint16_t>(links[sym].cbuf + k), std140_offset(sh, st, st.count, false) / 16);
                 v.file = File::kConst, v.buf = links[sym].cbuf, v.blk = true;
                 if (s.memb != kNone) v.rowm = sh.members[st.first + s.memb].row_major, v.boff = std140_offset(sh, st, s.memb, false);
@@ -440,7 +440,7 @@ struct Lower {
         if (!s.blk) {
             copy(d, s);
         } else if (s.t.arr() || s.t.base == Base::kStruct) {
-            const uint32_t n = s.t.arr() ? static_cast<uint32_t>(s.t.array) : sh.structs[s.t.strct].count;
+            const uint32_t n = s.t.arr() ? static_cast<uint32_t>(s.t.length()) : sh.structs[s.t.strct].count;
             for (uint32_t k = 0; k < n; ++k) {
                 Val a = d, b = s;
                 if (s.t.arr()) static_index(a, k), static_index(b, k);
@@ -549,8 +549,8 @@ struct Lower {
             return;
         }
         if (v.blk) {
-            if (t.arr() && t.base == Base::kStruct && is_block(t)) v.buf = static_cast<uint16_t>(v.buf + k);
-            else if (t.arr()) v.boff += k * std140(sh, t, v.rowm).stride;
+            if (t.arr() && t.base == Base::kStruct && is_block(t)) v.buf = static_cast<uint16_t>(v.buf + k * t.elem().count());
+            else if (t.arr()) v.boff += k * std140_stride(sh, t, v.rowm);
             v.t = t.elem();
             if (!t.arr()) { // column of a matrix stored by rows
                 Val r = tmp(t.col());
@@ -564,7 +564,8 @@ struct Lower {
         if (t.arr()) {
             const Type e = t.elem();
             v.index += k * slots(sh, e);
-            if (v.samp != kNone) v.samp += k * samplers(sh, e);
+            if (v.samp != kNone && v.samp_dyn != kNone) samp_offset(v, iimm(static_cast<int32_t>(k * samplers(sh, e))));
+            else if (v.samp != kNone) v.samp += k * samplers(sh, e);
             if (v.cv != kNone) v.cv += k * comps(sh, e);
             v.t = e;
         } else if (t.matrix()) {
@@ -599,9 +600,10 @@ struct Lower {
             return;
         }
         const Type e = t.arr() ? t.elem() : t.col();
-        if (t.arr() && e.base == Base::kSampler && v.samp != kNone && t.array > 0) {
-            // The texture call selects among the array's units
-            v.samp_dyn = i.index, v.samp_dyn_comp = swz_comp(i.swz, 0), v.samp_n = static_cast<uint32_t>(t.array);
+        if (t.arr() && t.base == Base::kSampler && v.samp != kNone && t.length() > 0) {
+            // The texture call selects among the array's units by the unit offset from samp
+            samp_offset(v, samplers(sh, e) == 1 ? i : alu(Op::kIMul, mk(Base::kInt), i, iimm(static_cast<int32_t>(samplers(sh, e)))));
+            if (v.samp_n == 0) v.samp_n = samplers(sh, t);
             v.t = e;
             return;
         }
@@ -610,6 +612,12 @@ struct Lower {
         if (v.file == File::kTemp) declare_array(v.index);
         add_rel(v, i, t.arr() ? slots(sh, e) : 1);
         v.t = e;
+    }
+    void samp_offset(Val& v, const Val& off) {
+        Val r = off;
+        if (v.samp_dyn != kNone) r = alu(Op::kIAdd, mk(Base::kInt), r, Val{.t = mk(Base::kInt), .file = File::kTemp, .swz = swz_rep(v.samp_dyn_comp), .index = v.samp_dyn});
+        r = reg(r);
+        v.samp_dyn = r.index, v.samp_dyn_comp = swz_comp(r.swz, 0);
     }
     // Adds i * stride vec4s to the relative index
     void add_rel(Val& v, const Val& i, uint32_t stride) {
@@ -624,7 +632,7 @@ struct Lower {
     void block_dyn_index(Val& v, const Val& i) {
         const Type t = v.t;
         if (t.arr()) {
-            add_rel(v, i, std140(sh, t, v.rowm).stride / 16);
+            add_rel(v, i, std140_stride(sh, t, v.rowm) / 16);
             v.t = t.elem();
             v = block_slots(v);
             return;
@@ -2009,8 +2017,9 @@ void Lower::prologue() {
         uint8_t sidx = 0;
         const Sem sem = user_var ? Sem::kGeneric : frag_out ? (links[i].index ? Sem::kColor1 : Sem::kColor) : out_sem(s.bi, sidx);
         const uint32_t base = user_var || frag_out ? links[i].slot : sidx;
-        const Interp ip = s.flags & kSymFlat || s.bi == Bi::kPrimitiveId ? Interp::kFlat : s.flags & kSymNoPersp ? Interp::kNoPerspective : Interp::kSmooth;
-        const bool output = (vs && s.bi != Bi::kInstanceId && s.bi != Bi::kVertexId && s.bi != Bi::kPrimitiveIdIn) || frag_out || s.bi == Bi::kFragColor || s.bi == Bi::kFragData || s.bi == Bi::kFragDepth;
+        const Interp ip = s.flags & kSymFlat || s.bi == Bi::kPrimitiveId || s.bi == Bi::kSampleId || s.bi == Bi::kSamplePos ? Interp::kFlat : s.flags & kSymNoPersp ? Interp::kNoPerspective : Interp::kSmooth;
+        const bool output = (vs && s.bi != Bi::kInstanceId && s.bi != Bi::kVertexId && s.bi != Bi::kPrimitiveIdIn) || frag_out || s.bi == Bi::kFragColor || s.bi == Bi::kFragData || s.bi == Bi::kFragDepth ||
+                            s.bi == Bi::kSampleMask;
         uint32_t first = 0;
         for (uint32_t k = 0; k < nslots; ++k) {
             uint32_t idx;
@@ -2226,7 +2235,7 @@ struct UseWalk {
                 const Symbol& sy = sh.syms[sh.nodes[r].a];
                 const Node& in = sh.nodes[n.b];
                 const bool vertex = r == n.a && sy.qual == Qual::kGeomIn;
-                const bool dim = sy.type.outer ? sh.nodes[n.a].kind == NK::kIndex && sh.nodes[n.a].a == r : r == n.a;
+                const bool dim = index_depth(sh, n.a) == sized_dim(sh, sy);
                 if (vertex) {
                 } else if (in.kind != NK::kConst) x.flags |= kSymDynIndex;
                 else if (dim && static_cast<int32_t>(sh.consts[in.a]) > x.max_index)
@@ -2310,6 +2319,9 @@ Sem out_sem(Bi bi, uint8_t& idx) {
     case Bi::kPointCoord: return Sem::kPointCoord;
     case Bi::kFragColor: case Bi::kFragData: return Sem::kColor;
     case Bi::kFragDepth: return Sem::kDepth;
+    case Bi::kSampleId: return Sem::kSampleId;
+    case Bi::kSamplePos: return Sem::kSamplePos;
+    case Bi::kSampleMask: return Sem::kSampleMask;
     case Bi::kPrimitiveIdIn: case Bi::kPrimitiveId: return Sem::kPrimitiveId;
     case Bi::kLayer: return Sem::kLayer;
     case Bi::kColor: return Sem::kColor;

@@ -1,0 +1,55 @@
+// intel-power: energy and idle state counters of Intel CPUs for powerstat (/dev/intel-power)
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "cpu/intel_power.h"
+#include "cpu/provider.h"
+#include "cpu/topology.h"
+#include "usr/usr.h"
+
+namespace {
+
+using namespace hwmon;
+
+cpu::Runtime g_rt;
+cpu::Zones g_zones;
+const intel_power::PowerModel* g_model;
+
+int32_t read_msr(void*, uint32_t cpu, uint32_t msr, uint64_t* out) { return cpu::rdmsr(g_rt, cpu, msr, out); }
+
+void counters(void*, Sink sink, void* out) {
+    for (uint32_t i = 0; i < g_zones.count; ++i) {
+        const cpu::Zone& z = g_zones.zone[i];
+        intel_power::format_package(*g_model, read_msr, nullptr, z.logical_id, z.cpu, sink, out);
+        sink(out, "\n", 1);
+        for (uint32_t k = 0; k < z.ncores; ++k) {
+            intel_power::format_core(*g_model, read_msr, nullptr, z.cores[k].core_id, z.cores[k].cpu, sink, out);
+            sink(out, "\n", 1);
+        }
+    }
+}
+
+} // namespace
+
+extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
+    cpu::init(g_rt);
+    cpu::Line l;
+    const cpu::CpuModel m = cpu::identify();
+    g_model = intel_power::find_model(m);
+    if (!g_model) {
+        cpu::log(g_rt, l.s("[intel-power] no counters known for family ").u(m.family).s(" model ").hex(m.model));
+        cpu::exit(g_rt, 0);
+    }
+    size_t len = 0, ncpu = 0;
+    char* text = cpu::read_text(g_rt, abi::kCpuTopoPath, &len);
+    abi::CpuTopo* cpus = text ? cpu::parse_cputopo(text, len, usr::malloc, &ncpu) : nullptr;
+    if (!cpus || !cpu::build_zones(cpus, ncpu, usr::malloc, &g_zones)) {
+        cpu::log(g_rt, l.s("[intel-power] cannot read ").s(abi::kCpuTopoPath));
+        cpu::exit(g_rt, 1);
+    }
+    usr::free(text);
+    usr::free(cpus);
+    cpu::log(g_rt, l.s("[intel-power] ").u(g_zones.count).s(" package(s)"));
+    // Precise energy readings tell what other programs compute, so they are not for everybody.
+    cpu::serve(g_rt, "/dev/intel-power", {counters, nullptr, true});
+}

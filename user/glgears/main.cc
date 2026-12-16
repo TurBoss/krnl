@@ -267,7 +267,7 @@ int run(const Options& opts) {
     if (!opts.frames) {
         input = open("/dev/kbd", O_RDONLY);
         keyboard = input >= 0;
-        if (!keyboard) input = open("/dev/cons", O_RDONLY);
+        if (!keyboard) input = open("/dev/cons", O_RDONLY | O_NONBLOCK);
         if (input < 0) {
             printf("[glgears] no input device, specify a frame count\n");
             return 1;

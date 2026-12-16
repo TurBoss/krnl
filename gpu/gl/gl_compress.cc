@@ -115,7 +115,7 @@ void comp_clamp(DynArray<uint32_t>& px) {
 void changed(GlTexture& t, uint32_t k, uint32_t level, uint32_t face) {
     GlContext& g = ctx();
     state_changed(kSgTexObj);
-    if (k == kTgt2D && t.gem_handle) {
+    if (k == kTgt2D && tex_gem_defined(t)) {
         const GlCompImage* im = comp_find(t, level, face);
         DynArray<uint32_t> px{};
         if (tex_pipe_primary(t)) t.gem_stale = true;

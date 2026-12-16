@@ -89,6 +89,22 @@ void log_port(usr::KlogLine& log, const Host* h, const Device* parent, uint8_t p
     }
 }
 
+// Shows with three transfers in a row that the interrupt arrives. A keyboard or a hub may not complete any for long.
+void prove_irq(Device* d) {
+    UsbHcd* hcd = d->host->hcd;
+    if (!hcd->irq_id || d->host->irq_seen) return;
+    uint8_t status[2]{};
+    for (uint32_t i = 0; i < 3u; ++i) {
+        (void)hcd->irq_ack(hcd);
+        (void)usr::ring_call(g_ring, usr::make_sqe(abi::OpCode::kIrqPoll, hcd->irq_id, 0, 0, 0, 110));
+        if (ctrl(*d, make_setup(0x80u, 0x00u, 0u, 0u, 2u), status) < 2) return; // GET_STATUS
+        int32_t arrived = abi::kErrAgain;
+        while (arrived == abi::kErrAgain) arrived = usr::ring_call(g_ring, usr::make_sqe(abi::OpCode::kIrqWait, hcd->irq_id, 0, 0, 20u, 111));
+        if (arrived != 1 || !hcd->irq_ack(hcd)) return;
+    }
+    d->host->irq_seen = true;
+}
+
 // Enumerates the device that answers at address 0.
 bool attach(Host* h, Device* parent, uint8_t port, UsbSpeed speed) {
     UsbHcd* hcd = h->hcd;
@@ -142,6 +158,7 @@ bool attach(Host* h, Device* parent, uint8_t port, UsbSpeed speed) {
     while (*end) end = &(*end)->next;
     *end = d;
     device_list_changed();
+    prove_irq(d);
     if (v.dev_class == kClassHub && d->depth < kMaxDepth) hub_start(d);
     return true;
 }
@@ -342,6 +359,18 @@ void hosts_init(uint32_t pid) {
         }
     }
     if (g_hosts) usb_sleep_ms(g_ring, 100u); // devices show up after the ports have been powered
+}
+
+// Whether a hub or a root port has something to report
+bool hosts_changed() {
+    bool any = false;
+    for (const Host* h = g_hosts; h; h = h->next) any |= h->hcd->ports_event && h->hcd->ports_event(h->hcd);
+    for (Device* d = g_devices; d; d = d->next) {
+        if (!d->hub_ports || !d->status.xfer) continue;
+        d->host->hcd->pipe_poll(d->host->hcd, &d->status);
+        any |= d->status.head != d->status.done;
+    }
+    return any;
 }
 
 void hosts_check() {

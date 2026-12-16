@@ -13,9 +13,9 @@ namespace {
 namespace P = gpu::pipe;
 namespace S = gpu::shader;
 
-constexpr uint32_t kPipeMaxUnits   = 8u;
+constexpr uint32_t kPipeMaxUnits   = kGcnTexUnits;
 constexpr uint32_t kPipeMaxCbufs   = P::kMaxCbufs; // uniforms in 0, uniform blocks bound as buffers after it
-constexpr uint32_t kPipeMaxTargets = 4u;
+constexpr uint32_t kPipeMaxTargets = P::kMaxTargets; // CB_COLOR0..7
 
 uint32_t f32_bits(float f) {
     uint32_t u = 0u;
@@ -32,6 +32,9 @@ bool no(const GcnDev* d, const char* why, uint32_t val = FbDev::kPipeNoReasonVal
 GcnPipeShader* gcn_sh(P::Shader* s) { return reinterpret_cast<GcnPipeShader*>(s); }
 
 void pipe_shader_destroy_hook(FbDev* self, P::Shader* s);
+bool so_position(GcnDev* d, uint64_t start, uint64_t end, bool append, uint64_t& off);
+bool so_appendable(const GcnDev* d, uint64_t start);
+void so_forget(GcnDev* d, uint64_t start, uint64_t end);
 
 // --- gpu::pipe shader code: the 64 KiB tail pool, then video memory from gpu-srv, least recently drawn evicted ---
 uintptr_t vram_cpu(const GcnDev* d, uint64_t off) { return d->shader_va - d->shader_vram_off + off; }
@@ -61,12 +64,14 @@ void code_free(GcnDev* d, GcnPipeShader* sh) {
 }
 
 // Evicts the least recently drawn resident shader other than keep (tail pool ones only when tail is set)
-bool code_evict(GcnDev* d, const GcnPipeShader* keep0, const GcnPipeShader* keep1, bool tail) {
+bool code_evict(GcnDev* d, GcnPipeShader* const* keep, uint32_t nkeep, bool tail) {
     GcnPipeShader* victim = nullptr;
-    for (GcnPipeShader* sh : d->pipe_shaders)
-        if (sh->resident && sh != keep0 && sh != keep1 && (tail || !sh->code_tail) &&
-            (!victim || sh->last_use < victim->last_use))
+    for (GcnPipeShader* sh : d->pipe_shaders) {
+        bool kept = false;
+        for (uint32_t i = 0; i < nkeep; ++i) kept |= keep[i] == sh;
+        if (sh->resident && !kept && (tail || !sh->code_tail) && (!victim || sh->last_use < victim->last_use))
             victim = sh;
+    }
     if (!victim) return false;
     if (d->ring_ready) gcn_wait_idle(&d->base);
     code_free(d, victim);
@@ -90,12 +95,17 @@ void code_upload(GcnDev* d, const GcnPipeShader* sh) {
 }
 
 // Code in video memory for a draw that also uses keep
-bool code_resident(GcnDev* d, GcnPipeShader* sh, const GcnPipeShader* keep) {
-    sh->last_use = d->draw_serial;
-    if (sh->resident) return true;
-    while (!code_alloc(d, sh))
-        if (!code_evict(d, sh, keep, true)) return false;
-    code_upload(d, sh);
+// Makes the shaders of a draw resident (null entries skipped), none evicting another
+bool code_resident(GcnDev* d, GcnPipeShader* const* set, uint32_t n) {
+    for (uint32_t i = 0; i < n; ++i)
+        if (set[i]) set[i]->last_use = d->draw_serial;
+    for (uint32_t i = 0; i < n; ++i) {
+        GcnPipeShader* sh = set[i];
+        if (!sh || sh->resident) continue;
+        while (!code_alloc(d, sh))
+            if (!code_evict(d, set, n, true)) return false;
+        code_upload(d, sh);
+    }
     return true;
 }
 
@@ -121,12 +131,14 @@ bool scratch_ring(GcnDev* d, uint32_t lane_bytes) {
             return true;
         }
         if (waves > kScratchMinWaves) waves /= 2u;
-        else if (!code_evict(d, nullptr, nullptr, false)) return false;
+        else if (!code_evict(d, nullptr, 0u, false)) return false;
     }
 }
 
-// gpu-srv is out of video memory: the scratch ring goes first, then evicted shaders give theirs back
+// gpu-srv is out of video memory: the scratch ring goes first, the geometry rings next, then evicted shaders give
+// theirs back
 bool query_pages_release(GcnDev* d);
+void gs_rings_release(GcnDev* d);
 
 bool gcn_vram_reclaim(FbDev* self) {
     GcnDev* d = gcn_dev(self);
@@ -137,7 +149,11 @@ bool gcn_vram_reclaim(FbDev* self) {
         d->scratch_waves = d->scratch_wave_bytes = 0u;
         return true;
     }
-    return code_evict(d, nullptr, nullptr, false);
+    if (d->esgs_bytes || d->gsvs_bytes) {
+        gs_rings_release(d);
+        return true;
+    }
+    return code_evict(d, nullptr, 0u, false);
 }
 
 // --- Format translation helpers ---
@@ -270,6 +286,11 @@ ImgFmtDesc map_tex_fmt(P::PipeFmt f) {
         case P::PipeFmt::kBc4Snorm:      return {kGcnImgFmtBc1 + 3u, kGcnImgNumSnorm, {4u, 0u, 0u, 1u}, 8u, true};
         case P::PipeFmt::kBc5Unorm:      return {kGcnImgFmtBc1 + 4u, kGcnImgNumUnorm, {4u, 5u, 0u, 1u}, 16u, true};
         case P::PipeFmt::kBc5Snorm:      return {kGcnImgFmtBc1 + 4u, kGcnImgNumSnorm, {4u, 5u, 0u, 1u}, 16u, true};
+        // BC6H: the number format gives the signedness of the half floats (ac_translate_tex_numformat)
+        case P::PipeFmt::kBc6hUfloat:    return {kGcnImgFmtBc1 + 5u, kGcnImgNumUnorm, {4u, 5u, 6u, 1u}, 16u, true};
+        case P::PipeFmt::kBc6hSfloat:    return {kGcnImgFmtBc1 + 5u, kGcnImgNumSnorm, {4u, 5u, 6u, 1u}, 16u, true};
+        case P::PipeFmt::kBc7Unorm:      return {kGcnImgFmtBc1 + 6u, kGcnImgNumUnorm, {4u, 5u, 6u, 7u}, 16u, true};
+        case P::PipeFmt::kBc7Srgb:       return {kGcnImgFmtBc1 + 6u, kGcnImgNumSrgb,  {4u, 5u, 6u, 7u}, 16u, true};
         default: break;
     }
     // R, RG, RGBA of 8-, 16- or 32-bit components (R32 / R16 / R8 UINT are also the raw plane words of internal
@@ -364,6 +385,10 @@ uint32_t map_blend_factor(abi::PipeBlendFactor f) {
         case abi::PipeBlendFactor::kConstAlpha:         return kGcnBlendConstAlpha;
         case abi::PipeBlendFactor::kOneMinusConstAlpha: return kGcnBlendOneMinusConstA;
         case abi::PipeBlendFactor::kSrcAlphaSaturate:   return kGcnBlendSrcAlphaSat;
+        case abi::PipeBlendFactor::kSrc1Color:          return kGcnBlendSrc1Color;
+        case abi::PipeBlendFactor::kOneMinusSrc1Color:  return kGcnBlendInvSrc1Color;
+        case abi::PipeBlendFactor::kSrc1Alpha:          return kGcnBlendSrc1Alpha;
+        case abi::PipeBlendFactor::kOneMinusSrc1Alpha:  return kGcnBlendInvSrc1Alpha;
         default:                                        return kGcnBlendOne;
     }
 }
@@ -403,6 +428,10 @@ uint32_t map_prim(abi::PipePrim p, bool* ok) {
         case abi::PipePrim::kQuads:         return kVgtPrimQuadList;
         case abi::PipePrim::kQuadStrip:     return kVgtPrimQuadStrip;
         case abi::PipePrim::kPolygon:       return kVgtPrimPolygon;
+        case abi::PipePrim::kLinesAdj:      return kVgtPrimLineListAdj; // without a GS the VS skips adjacent vertices
+        case abi::PipePrim::kLineStripAdj:  return kVgtPrimLineStripAdj;
+        case abi::PipePrim::kTrianglesAdj:  return kVgtPrimTriListAdj;
+        case abi::PipePrim::kTriangleStripAdj: return kVgtPrimTriStripAdj;
         default: *ok = false; return kVgtPrimTriList;
     }
 }
@@ -465,6 +494,8 @@ uint32_t img_type(const P::Texture& t) {
         case abi::PipeTexTarget::k2DArray:   return kGcnImgType2DArray;
         case abi::PipeTexTarget::kCube:
         case abi::PipeTexTarget::kCubeArray: return kGcnImgTypeCube;
+        case abi::PipeTexTarget::k2DMS:      return layered ? kGcnImgType2DMsaaArray : kGcnImgType2DMsaa;
+        case abi::PipeTexTarget::k2DMSArray: return kGcnImgType2DMsaaArray;
         default:                             return 0u;
     }
 }
@@ -482,16 +513,34 @@ void write_vsharp(volatile uint32_t* dst, uint64_t mc, uint32_t stride, uint32_t
                               ((data_fmt & 0xFu) << 15));
 }
 
+// Ring V# (radeonsi si_set_ring_buffer / ESGS and GSVS descriptors): 32-bit dwords; swizzled ones with ELEMENT_SIZE 4
+// bytes, INDEX_STRIDE istride (0..3: 8..64 lanes) and ADD_TID, whose DATA_FORMAT field is part of the stride on GFX8
+void write_ring_vsharp(volatile uint32_t* dst, uint64_t mc, uint32_t stride, uint32_t num_records, bool swizzle,
+                       uint32_t istride, GcnGen gen) {
+    const uint8_t swz[4] = {4u, 5u, 6u, 7u};
+    write_vsharp(dst, mc, stride, num_records, kGcnBufFmt32, kGcnBufNumFloat, swz);
+    if (!swizzle) return;
+    dst[1] = abi::cpu_to_le32(abi::le32_to_cpu(dst[1]) | 1u << 31);
+    uint32_t w3 = abi::le32_to_cpu(dst[3]) | 1u << 19 | (istride & 3u) << 21 | 1u << 23;
+    if (gen == GcnGen::kVi) w3 &= ~(0xFu << 15);
+    dst[3] = abi::cpu_to_le32(w3);
+}
+
 // --- gpu::pipe Hooks ---
-void pipe_caps_hook(FbDev*, abi::PipeCaps& c) {
+void pipe_caps_hook(FbDev* self, abi::PipeCaps& c) {
     c.level = static_cast<uint32_t>(abi::PipeLevel::kSm4);
-    c.features = abi::kPipeFeatVertexHw | abi::kPipeFeatFlowControl | abi::kPipeFeatInteger |
+    c.features = abi::kPipeFeatVertexHw | abi::kPipeFeatFlowControl | abi::kPipeFeatVsTexture | abi::kPipeFeatInteger |
                  abi::kPipeFeatNpot | abi::kPipeFeatIndepBlend | abi::kPipeFeatDepthClamp |
                  abi::kPipeFeatTexFloat | abi::kPipeFeatRtFloat | abi::kPipeFeatInstancing |
                  abi::kPipeFeatTex3d | abi::kPipeFeatTexCube | abi::kPipeFeatTexArray | abi::kPipeFeatTexCubeArray |
                  abi::kPipeFeatShadow | abi::kPipeFeatCubeFaces | abi::kPipeFeatTexOffset | abi::kPipeFeatCompute |
                  abi::kPipeFeatTexCompressed | abi::kPipeFeatTexRgtc | abi::kPipeFeatSrgb | abi::kPipeFeatFmtWide |
-                 abi::kPipeFeatDepthFloat;
+                 abi::kPipeFeatDepthFloat | abi::kPipeFeatDualSrc | abi::kPipeFeatStreamOut |
+                 abi::kPipeFeatGeometry;
+    c.features2 = abi::kPipeFeat2TexBptc;
+    // multisampled targets and textures in 2D macro tiles on CIK / VI, at the standard sample locations
+    c.sample_counts = 1u;
+    if (gcn_dev(self)->gen != GcnGen::kSi) c.sample_counts |= 2u | 4u | 8u, c.features |= abi::kPipeFeatTexMs;
     c.max_tex_size = 8192u;
     c.max_cube_size = 8192u;
     c.samples_bits = 63; // ZPASS_DONE counts below the valid bit
@@ -510,7 +559,14 @@ void pipe_caps_hook(FbDev*, abi::PipeCaps& c) {
     c.max_cs_threads = 1024u, c.max_cs_size_x = c.max_cs_size_y = 1024u, c.max_cs_size_z = 64u;
     c.max_cs_shared = 32768u, c.max_cs_storage_bufs = P::kMaxStorageBufs, c.max_cs_images = kGcnMaxImages;
     c.max_texel_buffer = kGcnMaxTexelBuffer;
+    // graphics stages read storage buffers through V#s in their texture table; 32-bit byte offsets
+    c.max_gfx_storage_bufs = kGcnGfxSbufs, c.max_storage_range = 1u << 31;
+    // geometry shaders as radeonsi's legacy GS: 256 vertices of 1024 components; every output takes a vec4 of the
+    // GSVS stride (below 16 KiB per GS lane)
+    c.max_gs_vertices = 256u, c.max_gs_vec4s = 256u, c.max_gs_inputs = 32u, c.max_gs_outputs = GcnPipeShader::kMaxParams;
     c.max_gather_comps = 4u; // TG4 with offsets on every target and format, LODQ
+    c.max_aniso = 16u; // MAX_ANISO_RATIO 16:1
+    c.max_xfb_components = 64u; // the stores of the VS (radeonsi: 4 vec4 x 16 per buffer)
     c.max_point_size = f32_bits(kGcnMaxPointSize);
     c.max_line_width = f32_bits(kGcnMaxPointSize);
 }
@@ -544,12 +600,31 @@ GcnPipeShader* shader_upload(GcnDev* d, const S::Module& ir, const GcnCgOpts& op
         for (uint32_t i = 0u; i < kPipeMaxTargets; ++i)
             if (sh->mrt_mask >> i & 1u) sh->col_fmt |= (opts.exp_f32 ? kGcnSpi32Abgr : kGcnSpiFp16Abgr) << (i * 4u);
     }
-    if (opts.col_fmt == kGcnColFmtAuto && ir.stage == S::Stage::kFragment &&
+    if (opts.so && opts.so->nbuf) { // the stream output a VS variant writes
+        sh->so = gpu::make<GcnSoKey>();
+        if (!sh->so || !sh->so->decl.resize(opts.so->ndecl)) {
+            pipe_shader_destroy_hook(&d->base, reinterpret_cast<P::Shader*>(sh));
+            return no(d, "out of memory"), nullptr;
+        }
+        for (uint32_t i = 0; i < opts.so->ndecl; ++i) sh->so->decl[i] = opts.so->decl[i];
+        sh->so->nbuf = opts.so->nbuf;
+        for (uint32_t b = 0; b < opts.so->nbuf; ++b) sh->so->stride[b] = opts.so->buf[b].stride;
+    }
+    if (opts.es) { // the GS inputs an ES variant stores
+        sh->so = gpu::make<GcnSoKey>();
+        if (!sh->so || !sh->so->es.resize(opts.es_slots)) {
+            pipe_shader_destroy_hook(&d->base, reinterpret_cast<P::Shader*>(sh));
+            return no(d, "out of memory"), nullptr;
+        }
+        for (uint32_t i = 0; i < opts.es_slots; ++i) sh->so->es[i] = opts.es[i];
+    }
+    const bool base = opts.col_fmt == kGcnColFmtAuto && !opts.so && !opts.es && !opts.vs_primid;
+    if (base && (ir.stage == S::Stage::kFragment || ir.stage == S::Stage::kVertex) &&
         (!(sh->variants = gpu::make<GcnPsVariants>()) || !S::serialize(ir, sh->variants->wire))) {
         pipe_shader_destroy_hook(&d->base, reinterpret_cast<P::Shader*>(sh));
         return no(d, "out of memory"), nullptr;
     }
-    if (!code_resident(d, sh, nullptr)) {
+    if (!code_resident(d, &sh, 1u)) {
         pipe_shader_destroy_hook(&d->base, reinterpret_cast<P::Shader*>(sh));
         return no(d, "shader pool full"), nullptr;
     }
@@ -559,6 +634,195 @@ GcnPipeShader* shader_upload(GcnDev* d, const S::Module& ir, const GcnCgOpts& op
 // The fragment shader compiled for the export formats of the bound targets and the broadcast of colour 0 to
 // them (radeonsi's spi_shader_col_format key): fs itself or a variant compiled on first use
 bool tri_prim(abi::PipePrim p);
+
+// The vertex shader writing the bound stream output (radeonsi's legacy streamout in the VS): vs itself without
+// stream output, else a variant compiled on first use for these captured outputs and strides
+bool so_same(const GcnSoKey* k, const P::StreamOut& so) {
+    if (!k || k->nbuf != so.nbuf || k->decl.size() != so.ndecl) return false;
+    for (uint32_t b = 0; b < so.nbuf; ++b)
+        if (k->stride[b] != so.buf[b].stride) return false;
+    for (uint32_t i = 0; i < so.ndecl; ++i) {
+        const P::StreamDecl &a = k->decl[i], &b = so.decl[i];
+        if (a.sem != b.sem || a.index != b.index || a.first != b.first || a.count != b.count || a.buffer != b.buffer ||
+            a.offset != b.offset)
+            return false;
+    }
+    return true;
+}
+// Copy shader of a geometry shader (radeonsi si_generate_gs_copy_shader): GS output i is input i (generic i, as
+// vertex shader inputs are), read from the GSVS ring and exported as a vertex shader would; outputs only a GS
+// writes (primitive id, layer) make it a module that only this driver builds
+void gs_copy_module(const GcnGsInfo& gi, S::Module& cm) {
+    cm.stage = S::Stage::kVertex;
+    for (uint32_t i = 0; i < gi.out.size(); ++i) {
+        const S::Io& o = gi.out[i];
+        const uint32_t in = cm.input(S::Sem::kGeneric, static_cast<uint8_t>(i));
+        cm.emit(S::Op::kMov, S::odst(cm.output(o.sem, o.index, o.mask)), S::isrc(in));
+    }
+    cm.emit(S::Op::kRet);
+}
+// primid: without a GS the VS exports the VGT primitive id for an FS that reads it (radeonsi vs_export_prim_id)
+GcnPipeShader* vs_for_stream(GcnDev* d, GcnPipeShader* vs, const P::State& st, const GcnGsInfo* gi = nullptr,
+                             bool primid = false) {
+    if (!st.so.nbuf && !primid) return vs;
+    if (!vs->variants) return no(d, "stream output variant"), nullptr;
+    for (GcnPipeShader* v : vs->variants->list)
+        if (!v->es && v->vs_primid == primid && (st.so.nbuf ? so_same(v->so, st.so) : !v->so)) return v;
+    S::Module m;
+    if (gi) gs_copy_module(*gi, m);
+    else if (!S::deserialize(vs->variants->wire.data(), vs->variants->wire.size(), m))
+        return no(d, "stream output variant"), nullptr;
+    GcnCgOpts o;
+    o.so = &st.so;
+    o.gs_copy_max = vs->gs_copy ? vs->gs_max_vert : 0u;
+    o.vs_primid = primid;
+    GcnPipeShader* v = shader_upload(d, m, o);
+    if (!v) return no(d, "stream output variant"), nullptr;
+    if (!vs->variants->list.push(v)) {
+        pipe_shader_destroy_hook(&d->base, reinterpret_cast<P::Shader*>(v));
+        return no(d, "out of memory"), nullptr;
+    }
+    return v;
+}
+
+// The vertex shader before a geometry shader (radeonsi's ES): a variant storing the outputs the GS reads to their
+// ESGS ring slots
+GcnPipeShader* es_for(GcnDev* d, GcnPipeShader* vs, const GcnGsInfo& gi) {
+    auto same = [&](const GcnPipeShader* v) {
+        if (!v->es || !v->so || v->so->es.size() != gi.in.size()) return false;
+        for (uint32_t i = 0; i < gi.in.size(); ++i)
+            if (v->so->es[i].sem != gi.in[i].sem || v->so->es[i].index != gi.in[i].index) return false;
+        return true;
+    };
+    if (!vs->variants) return no(d, "vertex shader variant"), nullptr;
+    for (GcnPipeShader* v : vs->variants->list)
+        if (same(v)) return v;
+    S::Module m;
+    if (!S::deserialize(vs->variants->wire.data(), vs->variants->wire.size(), m)) return no(d, "vertex shader variant"), nullptr;
+    GcnCgOpts o;
+    o.es = gi.in.data(), o.es_slots = gi.in.size();
+    GcnPipeShader* v = shader_upload(d, m, o);
+    if (!v) return no(d, "vertex shader variant"), nullptr;
+    if (!vs->variants->list.push(v)) {
+        pipe_shader_destroy_hook(&d->base, reinterpret_cast<P::Shader*>(v));
+        return no(d, "out of memory"), nullptr;
+    }
+    return v;
+}
+
+// Vertices per input primitive of a geometry shader, and whether draws of p feed it
+uint32_t gs_in_verts(S::GsPrim p) {
+    switch (p) {
+        case S::GsPrim::kPoints:        return 1u;
+        case S::GsPrim::kLines:         return 2u;
+        case S::GsPrim::kLinesAdj:      return 4u;
+        case S::GsPrim::kTriangles:     return 3u;
+        case S::GsPrim::kTrianglesAdj:  return 6u;
+    }
+    return 0u;
+}
+bool gs_takes(S::GsPrim g, abi::PipePrim p) {
+    using PP = abi::PipePrim;
+    switch (g) {
+        case S::GsPrim::kPoints:       return p == PP::kPoints;
+        case S::GsPrim::kLines:        return p == PP::kLines || p == PP::kLineStrip || p == PP::kLineLoop;
+        case S::GsPrim::kLinesAdj:     return p == PP::kLinesAdj || p == PP::kLineStripAdj;
+        case S::GsPrim::kTriangles:    return p == PP::kTriangles || p == PP::kTriangleStrip || p == PP::kTriangleFan;
+        case S::GsPrim::kTrianglesAdj: return p == PP::kTrianglesAdj || p == PP::kTriangleStripAdj;
+    }
+    return false;
+}
+
+// The hardware stages of a draw: the vertex shader (as ES before a geometry shader), the GS and the shader in the
+// VS stage (the vertex shader, else the GS copy shader), each with the stream output variant where it applies
+struct DrawShaders {
+    GcnPipeShader *vx = nullptr, *gs = nullptr, *vs = nullptr, *fs = nullptr;
+};
+bool draw_shaders(GcnDev* d, const P::State& st, abi::PipePrim prim, DrawShaders& ds) {
+    if (!st.gs) {
+        bool primid = false;
+        const GcnPipeShader* fs = gcn_sh(st.fs);
+        for (uint32_t k = 0u; k < fs->num_params; ++k) primid |= fs->varyings[k].sem == S::Sem::kPrimitiveId;
+        ds.vx = ds.vs = vs_for_stream(d, gcn_sh(st.vs), st, nullptr, primid);
+        return ds.vs != nullptr;
+    }
+    ds.gs = gcn_sh(st.gs);
+    if (!ds.gs->gsi) return no(d, "geometry shader");
+    if (!gs_takes(ds.gs->gsi->in_prim, prim)) return no(d, "geometry input primitive", pipe_ev(prim));
+    ds.vx = es_for(d, gcn_sh(st.vs), *ds.gs->gsi);
+    ds.vs = ds.vx ? vs_for_stream(d, ds.gs->gsi->copy, st, ds.gs->gsi) : nullptr;
+    return ds.vs != nullptr;
+}
+
+// Shader engines (amdgpu's max_shader_engines) of the GFX6-8 parts; 4 when unknown, which sizes rings large enough
+uint32_t gcn_num_se(const GcnDev* d) {
+    const uint16_t id = d->device_id;
+    auto in = [id](uint16_t lo, uint16_t hi) { return id >= lo && id <= hi; };
+    if (in(0x6780u, 0x679Fu) || in(0x6800u, 0x681Fu) || in(0x6640u, 0x665Fu) || in(0x67E0u, 0x67FFu) ||
+        in(0x6980u, 0x699Fu))
+        return 2u; // Tahiti, Pitcairn, Bonaire, Polaris 11 and 12
+    if (in(0x6820u, 0x683Fu) || in(0x6600u, 0x663Fu) || in(0x6660u, 0x666Fu) || in(0x9830u, 0x983Fu) ||
+        in(0x1304u, 0x131Du) || in(0x9850u, 0x985Fu) || in(0x6900u, 0x691Fu) || in(0x9870u, 0x987Fu) || id == 0x98E4u)
+        return 1u; // Verde, Oland, Hainan, Kabini, Kaveri, Mullins, Topaz, Carrizo, Stoney
+    return 4u;
+}
+
+// ESGS and GSVS ring bytes for the draw's ES and GS (radeonsi si_update_gs_ring_buffers): two waves of 64 lanes
+// for each of 32 GS waves per SE, the ESGS ring at least the VGT's vertex reuse depth, 64 MiB per SE at most
+void gs_ring_bytes(const GcnDev* d, const GcnPipeShader* gs, uint32_t& esgs, uint32_t& gsvs) {
+    const uint64_t se = gcn_num_se(d), waves = 32u * se, align = 256u * se, cap = ((64ull << 20) - 256u) * se;
+    const uint64_t es_stride = uint64_t{gs->esgs_slots} * 16u;
+    const uint64_t reuse = (d->gen == GcnGen::kVi ? 32u : 16u) * se;
+    uint64_t e = waves * 2u * 64u * es_stride * gs_in_verts(gs->gsi->in_prim);
+    const uint64_t emin = es_stride * reuse * 64u;
+    if (e < emin) e = emin;
+    uint64_t g = waves * 2u * 64u * uint64_t{gs->gsvs_comps} * 4u * gs->gs_max_vert;
+    e = (e + align - 1u) / align * align, g = (g + align - 1u) / align * align;
+    esgs = static_cast<uint32_t>(e < cap ? (e ? e : align) : cap);
+    gsvs = static_cast<uint32_t>(g < cap ? g : cap);
+}
+
+void gs_rings_release(GcnDev* d) {
+    if (!d->esgs_bytes && !d->gsvs_bytes) return;
+    if (d->ring_ready) gcn_wait_idle(&d->base);
+    if (d->base.vram_give) {
+        if (d->esgs_bytes) d->base.vram_give(&d->base, d->esgs_off, d->esgs_bytes);
+        if (d->gsvs_bytes) d->base.vram_give(&d->base, d->gsvs_off, d->gsvs_bytes);
+    }
+    d->esgs_bytes = d->gsvs_bytes = 0u;
+}
+
+// Rings of at least these sizes; growing them waits for the GPU and has the next GS draw program the new sizes
+bool gs_rings(GcnDev* d, uint32_t esgs, uint32_t gsvs) {
+    if (d->esgs_bytes >= esgs && d->gsvs_bytes >= gsvs) return true;
+    if (!d->base.vram_take) return false;
+    if (d->esgs_bytes > esgs) esgs = d->esgs_bytes;
+    if (d->gsvs_bytes > gsvs) gsvs = d->gsvs_bytes;
+    gs_rings_release(d);
+    uint64_t eo = 0, go = 0;
+    while (!d->base.vram_take(&d->base, esgs, 256u, eo))
+        if (!code_evict(d, nullptr, 0u, false)) return false;
+    while (!d->base.vram_take(&d->base, gsvs, 256u, go))
+        if (!code_evict(d, nullptr, 0u, false)) {
+            if (d->base.vram_give) d->base.vram_give(&d->base, eo, esgs);
+            return false;
+        }
+    d->esgs_off = eo, d->gsvs_off = go, d->esgs_bytes = esgs, d->gsvs_bytes = gsvs, d->gs_rings_dirty = true;
+    return true;
+}
+
+// Blend state as the CB takes it: MIN and MAX ignore their factors, so second-colour factors there become ONE
+bool min_max(abi::PipeBlendEq e) { return e == abi::PipeBlendEq::kMin || e == abi::PipeBlendEq::kMax; }
+P::Blend cb_blend(const P::Blend& b) {
+    P::Blend o = b;
+    if (min_max(o.eq_rgb)) o.src_rgb = o.dst_rgb = abi::PipeBlendFactor::kOne;
+    if (min_max(o.eq_a)) o.src_a = o.dst_a = abi::PipeBlendFactor::kOne;
+    return o;
+}
+// Target 0 blends with the second colour (MRT1, CB_BLEND1_CONTROL ENABLE only, as radeonsi)
+bool dual_src(const P::State& st) {
+    return st.ncolor && st.color[0].valid() && !P::fmt_is_integer(st.color[0].fmt) && cb_blend(st.blend[0]).dual_source();
+}
 
 GcnPipeShader* fs_for_targets(GcnDev* d, GcnPipeShader* fs, const P::State& st, abi::PipePrim prim) {
     uint32_t key = 0u;
@@ -571,7 +835,9 @@ GcnPipeShader* fs_for_targets(GcnDev* d, GcnPipeShader* fs, const P::State& st, 
     const uint32_t written = rt > 1u ? (1u << rt) - 1u : fs->mrt_mask;
     for (uint32_t i = 0u; i < kPipeMaxTargets; ++i)
         if (!(written >> i & 1u)) key &= ~(0xFu << (i * 4u));
-    if (!fs->mrt_mask) key = fs->col_fmt; // no colour exports to adjust
+    const bool dual = dual_src(st) && fs->writes_color1;
+    if (dual) key = (key & 0xFu) | (key & 0xFu) << 4; // MRT1 in target 0's format
+    if (!fs->mrt_mask && !dual) key = fs->col_fmt; // no colour exports to adjust
     // raster state in the code: two-sided colour inputs, the colour clamp of float and normalized targets
     // but UNORM ones, which the CB clamps
     bool colors = false;
@@ -588,9 +854,10 @@ GcnPipeShader* fs_for_targets(GcnDev* d, GcnPipeShader* fs, const P::State& st, 
             if (s.valid() && (written >> i & 1u) && !P::fmt_is_integer(s.fmt) && P::fmt_info(s.fmt).kind != P::kUnorm)
                 clamp |= static_cast<uint8_t>(1u << i);
         }
+    if (dual && (clamp & 1u)) clamp |= 2u; // the second colour clamps with the first
     auto same = [&](const GcnPipeShader* v) {
         return v->col_fmt == key && v->rt_count == (fs->mrt_mask ? rt : fs->rt_count) && v->raster == raster &&
-               v->clamp_mask == clamp;
+               v->clamp_mask == clamp && v->dual_src == dual;
     };
     if (same(fs)) return fs;
     if (!fs->variants) return no(d, "fragment shader variant"), nullptr;
@@ -600,6 +867,7 @@ GcnPipeShader* fs_for_targets(GcnDev* d, GcnPipeShader* fs, const P::State& st, 
     if (!S::deserialize(fs->variants->wire.data(), fs->variants->wire.size(), m)) return no(d, "fragment shader variant"), nullptr;
     GcnCgOpts o;
     o.col_fmt = key, o.rt_count = fs->mrt_mask ? rt : fs->rt_count, o.raster = raster, o.clamp_mask = clamp;
+    o.dual_src = dual;
     GcnPipeShader* v = shader_upload(d, m, o);
     if (v && !fs->variants->list.push(v)) {
         pipe_shader_destroy_hook(&d->base, reinterpret_cast<P::Shader*>(v));
@@ -608,8 +876,42 @@ GcnPipeShader* fs_for_targets(GcnDev* d, GcnPipeShader* fs, const P::State& st, 
     return v;
 }
 
+// Geometry shader with its copy shader
+GcnPipeShader* gs_create(GcnDev* d, const S::Module& ir) {
+    auto* gi = gpu::make<GcnGsInfo>();
+    if (!gi) return no(d, "out of memory"), nullptr;
+    gi->in_prim = ir.gs_in, gi->out_prim = ir.gs_out, gi->invocations = ir.gs_invocations;
+    bool ok = true;
+    for (const S::Io& in : ir.inputs)
+        if (!S::gs_prim_input(in.sem)) ok &= gi->in.push({in.sem, in.index});
+    for (const S::Io& o : ir.outputs) ok &= gi->out.push(o);
+    S::Module cm;
+    gs_copy_module(*gi, cm);
+    // the GSVS V# stride of a GS lane's vertices takes 14 bits
+    const uint64_t ncomp = uint64_t{ir.outputs.size()} * 4u;
+    if (ncomp * ir.gs_max_vertices * 4u >= 16384u) {
+        gpu::destroy(gi);
+        return no(d, "geometry output size", static_cast<uint32_t>(ncomp * ir.gs_max_vertices)), nullptr;
+    }
+    GcnPipeShader* gs = ok ? shader_upload(d, ir, GcnCgOpts{}) : nullptr;
+    if (gs) {
+        GcnCgOpts co;
+        co.gs_copy_max = ir.gs_max_vertices;
+        gi->copy = shader_upload(d, cm, co);
+    }
+    if (!gs || !gi->copy) {
+        if (gs) pipe_shader_destroy_hook(&d->base, reinterpret_cast<P::Shader*>(gs));
+        gpu::destroy(gi);
+        return ok ? nullptr : (no(d, "out of memory"), nullptr);
+    }
+    gs->gsi = gi;
+    return gs;
+}
+
 P::Shader* pipe_shader_create_hook(FbDev* self, const S::Module& ir) {
-    return reinterpret_cast<P::Shader*>(shader_upload(gcn_dev(self), ir, GcnCgOpts{}));
+    GcnDev* d = gcn_dev(self);
+    if (ir.stage == S::Stage::kGeometry) return reinterpret_cast<P::Shader*>(gs_create(d, ir));
+    return reinterpret_cast<P::Shader*>(shader_upload(d, ir, GcnCgOpts{}));
 }
 
 void pipe_shader_destroy_hook(FbDev* self, P::Shader* s) {
@@ -627,6 +929,11 @@ void pipe_shader_destroy_hook(FbDev* self, P::Shader* s) {
     if (sh->variants) {
         for (GcnPipeShader* v : sh->variants->list) pipe_shader_destroy_hook(self, reinterpret_cast<P::Shader*>(v));
         gpu::destroy(sh->variants);
+    }
+    if (sh->so) gpu::destroy(sh->so);
+    if (sh->gsi) {
+        if (sh->gsi->copy) pipe_shader_destroy_hook(self, reinterpret_cast<P::Shader*>(sh->gsi->copy));
+        gpu::destroy(sh->gsi);
     }
     usr::free(sh->code);
     gpu::destroy(sh);
@@ -671,23 +978,77 @@ uint32_t map_poly_mode(abi::PipePolyMode m) {
     }
 }
 
+// Multisampled textures (pipe_tex_size) in 2D macro tiles, and render targets on their layers
+bool ms_tex_layout(const GcnDev* d, const P::Texture& t, GcnMsLayout& l) {
+    const bool t2d = t.target == abi::PipeTexTarget::k2D || t.target == abi::PipeTexTarget::k2DArray ||
+                     t.target == abi::PipeTexTarget::k2DMS || t.target == abi::PipeTexTarget::k2DMSArray;
+    return t.samples > 1u && t.driver_layout && t2d &&
+           gcn_ms_layout(d, t.fmt, t.samples, t.width, t.height, t.depth, l) && l.bytes <= t.mem.size;
+}
+bool ms_surf_layout(const GcnDev* d, const P::Surface& s, GcnMsLayout& l) {
+    return s.samples > 1u && !s.pitch && s.tex_width == s.width && s.tex_height == s.height && s.level == 0u &&
+           uint64_t{s.layer} + (s.layers ? s.layers : 1u) <= s.depth &&
+           gcn_ms_layout(d, s.fmt, s.samples, s.tex_width, s.tex_height, s.depth, l) && l.bytes <= s.mem.size;
+}
+// GPU address of the first slice of such a texture or surface at BO offset vram
+uint64_t ms_base(const GcnDev* d, uint64_t vram, const GcnMsLayout& l) {
+    const uint64_t mc = d->vram_mc_base + vram;
+    return mc + l.start(mc);
+}
+
+// T# view of a multisampled texture: its colour or depth slices, or with driver_zs and kR8Uint the stencil slices of a
+// depth texture with stencil (the driver's blits): first slice, pitch and tile mode index
+struct MsView {
+    uint64_t mc = 0;
+    uint32_t pitch = 0, tile = 0;
+};
+bool ms_tex_view(const GcnDev* d, const P::Texture& t, MsView& v) {
+    GcnMsLayout l;
+    const bool stencil = t.driver_zs && t.fmt == P::PipeFmt::kR8Uint;
+    P::Texture z = t;
+    if (stencil) z.fmt = P::PipeFmt::kZ24UnormS8Uint, z.driver_layout = true;
+    if (!ms_tex_layout(d, z, l)) return false;
+    v.mc = ms_base(d, t.mem.vram, l) + (stencil ? l.s_off : 0u);
+    v.pitch = l.c.pitch, v.tile = stencil ? l.s.tile_index : l.c.tile_index;
+    return true;
+}
+
 // Depth in the DB layout: a single-level BO (pipe_zs_size) or a level of a depth texture (pipe_tex_size)
 bool db_layout(const P::Surface& s) {
     return s.driver_zs || (!s.pitch && s.tex_width && P::fmt_info(s.fmt).kind == P::kDepth);
 }
+// The 1D layouts of single-sampled depth
 bool zs_surf_layout(const P::Surface& s, GcnZsLayout& l) {
+    if (s.samples > 1u) return false;
     if (s.driver_zs) return gcn_zs_layout(s.fmt, s.width, s.height, s.pitch, l);
     if (db_layout(s)) return gcn_zs_level(s.fmt, s.tex_width, s.tex_height, s.levels, s.level, l, s.depth, s.layer);
     return gcn_zs_layout(s.fmt, s.width, s.height, s.pitch, l);
 }
 
 // Why the DB cannot render zs (layout l); nullptr when it can. Linear depth surfaces stay with the CPU.
-const char* zs_refusal(const P::Surface& zs, GcnZsLayout& l, uint32_t& val) {
+const char* zs_refusal(const GcnDev* d, const P::Surface& zs, GcnZsLayout& l, uint32_t& val) {
+    GcnMsLayout ml;
+    if (zs.samples > 1u) { // draws and clears (d): l holds the planes, no 1D layout
+        if (!d || !ms_surf_layout(d, zs, ml) || !ml.depth) return "multisampled depth target layout";
+        l = {}, l.stencil = ml.stencil, l.db_fmt = ml.db_fmt;
+        return nullptr;
+    }
     if (!zs_surf_layout(zs, l)) return val = pipe_ev(zs.fmt), "depth target format";
     if (!db_layout(zs)) return "depth target layout";
     if (zs.mem.vram & 255u) return "depth target alignment";
     if (l.total > zs.mem.size) return "depth target size";
     return nullptr;
+}
+
+// Layers of a depth texture level for the DB: Z and stencil slices each contiguous at the stride DB_DEPTH_SLICE
+// gives, which needs the stencil plane at the depth pitch
+bool zs_layered_ok(const GcnDev* d, const P::Surface& zs) {
+    GcnZsLayout l;
+    GcnMsLayout ml;
+    if (zs.samples > 1u) return ms_surf_layout(d, zs, ml);
+    if (!db_layout(zs) || zs.driver_zs || zs.layers > 2048u || !zs_surf_layout(zs, l)) return false;
+    const uint32_t slices = zs.levels > 1u ? gcn_next_pow2(zs.depth) : zs.depth;
+    return uint64_t{zs.layer} + zs.layers <= slices && (!l.stencil || l.s_bytes == uint64_t{l.pitch_px} * l.height_px);
 }
 
 uint64_t pipe_zs_size_hook(FbDev*, abi::PipeFmt fmt, uint32_t width, uint32_t height, uint32_t pitch) {
@@ -709,7 +1070,7 @@ bool col_chain_level(const P::Texture& t, uint32_t level, uint32_t layer, GcnTex
 }
 // Colour surface of a level and layer of such a chain (pitch 0)
 bool col_layout(const P::Surface& s) {
-    return s.valid() && !s.pitch && s.tex_width && !s.driver_zs && P::fmt_info(s.fmt).kind != P::kDepth;
+    return s.valid() && !s.pitch && s.tex_width && !s.driver_zs && s.samples <= 1u && P::fmt_info(s.fmt).kind != P::kDepth;
 }
 // The level and layer as the linear rows they are; unchanged when not a chain or out of its range
 P::Surface col_linear(const P::Surface& s) {
@@ -719,10 +1080,31 @@ P::Surface col_linear(const P::Surface& s) {
                                          s.levels, s.level, s.layer, l) || l.total > s.mem.size)
         return s;
     P::Surface o = s;
-    o.mem = {s.mem.vram + l.off, l.slice_bytes}, o.pitch = l.pitch_px * bpe;
+    // layered: the following slices of the level, contiguous at slice_bytes (checked by col_layered_ok)
+    o.mem = {s.mem.vram + l.off, l.slice_bytes * (s.layers ? s.layers : 1u)}, o.pitch = l.pitch_px * bpe;
+    o.layer_stride = l.slice_bytes;
     o.tex_width = o.tex_height = 0u, o.depth = o.levels = 1u, o.level = o.layer = 0u;
     return o;
 }
+// The CB takes the layers of a target as slices of SLICE_TILE_MAX (64-pixel units, rows in 8s) one after the
+// other: chain levels store them so, linear surfaces when their layer stride is that slice
+uint64_t cb_slice_bytes(const P::Surface& s, uint32_t bpp) {
+    const uint32_t pitch_px = s.pitch / bpp;
+    return uint64_t{pitch_px} * ((s.height + 7u) & ~7u) * bpp;
+}
+bool col_layered_ok(const GcnDev* d, const P::Surface& s) {
+    GcnMsLayout ml;
+    if (s.samples > 1u) return ms_surf_layout(d, s, ml);
+    if (s.layers <= 1u) return true;
+    if (col_layout(s)) {
+        const bool is3d = s.target == abi::PipeTexTarget::k3D;
+        const uint32_t n = is3d ? (s.depth >> s.level ? s.depth >> s.level : 1u) : s.depth;
+        return uint64_t{s.layer} + s.layers <= n && s.layers <= 2048u;
+    }
+    const P::FmtInfo& fi = P::fmt_info(s.fmt);
+    return s.layers <= 2048u && fi.bytes && s.pitch % fi.bytes == 0u && s.layer_stride == cb_slice_bytes(s, fi.bytes);
+}
+
 // Colour targets of a draw or clear as linear rows while it runs
 struct ColorViews {
     P::State& st;
@@ -737,8 +1119,15 @@ struct ColorViews {
 
 // Colour mip chains in the LINEAR_ALIGNED chain; depth textures (1D, 2D, their arrays, cube maps, any levels) take
 // the DB layout of every level and layer, as Mesa tiles every depth surface
-uint64_t pipe_tex_size_hook(FbDev*, const P::Texture& t) {
+uint32_t pipe_fmt_caps_hook(FbDev* self, abi::PipeFmt f);
+uint64_t pipe_tex_size_hook(FbDev* self, const P::Texture& t) {
     GcnZsLayout l;
+    if (t.samples > 1u) {
+        GcnMsLayout ml;
+        return (pipe_fmt_caps_hook(self, t.fmt) & abi::kFmtCapMultisample) &&
+                       gcn_ms_layout(gcn_dev(self), t.fmt, t.samples, t.width, t.height, t.depth, ml)
+                   ? ml.bytes : 0u;
+    }
     if (col_chain(t)) {
         GcnTexLevel cl;
         return gcn_tex_level(P::fmt_info(t.fmt).bytes, t.width, t.height, t.depth,
@@ -750,9 +1139,9 @@ uint64_t pipe_tex_size_hook(FbDev*, const P::Texture& t) {
     return gcn_zs_level(t.fmt, t.width, t.height, t.levels, 0u, l, t.depth) ? l.total : 0u;
 }
 
-// Format capabilities from the maps draws use; blending as radeonsi offers it (colour targets but integer ones),
-// no multisampling yet
-uint32_t pipe_fmt_caps_hook(FbDev*, abi::PipeFmt f) {
+// Format capabilities from the maps draws use; blending as radeonsi offers it (colour targets but integer ones);
+// multisampled targets on CIK / VI of the formats the texture unit also fetches
+uint32_t pipe_fmt_caps_hook(FbDev* self, abi::PipeFmt f) {
     if (f == P::PipeFmt::kNone || f >= P::PipeFmt::kCount) return 0u;
     const P::FmtInfo& fi = P::fmt_info(f);
     uint32_t c = 0u;
@@ -765,12 +1154,19 @@ uint32_t pipe_fmt_caps_hook(FbDev*, abi::PipeFmt f) {
     if (fi.kind == P::kDepth ? gcn_zs_layout(f, 8u, 8u, 8u * fi.bytes, l) : cf.valid && !cf.internal)
         c |= abi::kFmtCapRender;
     if (fi.kind != P::kDepth && cf.valid && !cf.internal && !P::fmt_is_integer(f)) c |= abi::kFmtCapBlend;
+    GcnMsLayout ml;
+    if ((c & abi::kFmtCapRender) && tf.valid && !tf.internal && gcn_ms_layout(gcn_dev(self), f, 2u, 8u, 8u, 1u, ml))
+        c |= abi::kFmtCapMultisample;
     return c;
 }
 
 // Textures a stage samples: targets, formats and layouts the T# describes
 bool tex_stage_ok(GcnDev* d, const P::State& st, uint32_t stg, const GcnPipeShader* sh) {
     const uint32_t mask = sh->tex_mask;
+    // graphics storage buffers: dword loads need dword aligned ranges
+    for (uint32_t b = 0u; stg != 2u && b < kGcnGfxSbufs; ++b)
+        if ((sh->sbuf_mask >> b & 1u) && st.gfx_sbuf[stg][b].size && (st.gfx_sbuf[stg][b].vram & 3u))
+            return no(d, "storage buffer alignment", b);
     for (uint32_t u = 0u; u < P::kMaxUnits; ++u) {
         if (!((mask >> u) & 1u)) continue;
         if (u >= kPipeMaxUnits) return no(d, "texture unit", u);
@@ -789,6 +1185,11 @@ bool tex_stage_ok(GcnDev* d, const P::State& st, uint32_t stg, const GcnPipeShad
         if (!img_type(tb.tex)) return no(d, "texture target", pipe_ev(tb.tex.target));
         const ImgFmtDesc tf = map_tex_fmt(tb.tex.fmt);
         if (!tf.valid || tf.internal) return no(d, "texture format", pipe_ev(tb.tex.fmt));
+        MsView mv;
+        if (tb.tex.samples > 1u) {
+            if (!ms_tex_view(d, tb.tex, mv)) return no(d, "multisampled texture layout", u);
+            continue;
+        }
         GcnTexLevel cl;
         if (tb.tex.driver_layout && P::fmt_info(tb.tex.fmt).kind != P::kDepth &&
             (!col_chain(tb.tex) || !col_chain_level(tb.tex, 0u, 0u, cl)))
@@ -801,6 +1202,21 @@ bool tex_stage_ok(GcnDev* d, const P::State& st, uint32_t stg, const GcnPipeShad
             return no(d, "mipmapped linear texture", u);
     }
     return true;
+}
+
+// Multisampled targets: CIK / VI with one sample count for all targets; alpha to one is not done, alpha to coverage
+// takes the colour export (the DB would read a depth export's alpha instead)
+const char* samples_refusal(const GcnDev* d, const P::State& st) {
+    const uint32_t n = P::target_samples(st);
+    for (uint32_t i = 0u; i < st.ncolor && i < P::kMaxTargets; ++i)
+        if (st.color[i].valid() && st.color[i].samples != n) return "targets of different sample counts";
+    if (st.zs.valid() && st.zs.samples != n) return "targets of different sample counts";
+    if (n <= 1u) return nullptr;
+    if (d->gen == GcnGen::kSi) return "multisampling on SI";
+    if ((st.rs.flags & abi::kPipeRsMultisample) && st.ms.alpha_to_one) return "alpha to one";
+    if ((st.rs.flags & abi::kPipeRsMultisample) && st.ms.alpha_to_coverage && st.fs && gcn_sh(st.fs)->writes_depth)
+        return "alpha to coverage with a depth output";
+    return nullptr;
 }
 
 // Raster state the draw would not follow
@@ -823,7 +1239,27 @@ bool pipe_draw_supported_hook(FbDev* self, const P::State& st, const P::Draw& dr
     if (dr.indexed && (st.ib.index_bytes != 2u && st.ib.index_bytes != 4u)) return no(d, "index size", st.ib.index_bytes);
     if (st.ncolor > kPipeMaxTargets) return no(d, "colour targets", st.ncolor);
 
-    const GcnPipeShader* vs = gcn_sh(st.vs);
+    for (uint32_t i = 0u; i < st.ncolor; ++i)
+        if (st.color[i].valid() && !col_layered_ok(d, st.color[i]))
+            return no(d, st.color[i].samples > 1u ? "multisampled colour target layout" : "layered colour target layout", i);
+    if (st.zs.valid() && (st.zs.layers > 1u || st.zs.samples > 1u) && !zs_layered_ok(d, st.zs))
+        return no(d, "layered depth target layout");
+    if (const char* why = samples_refusal(d, st)) return no(d, why);
+    if (st.so.nbuf) { // VGT writes points, lines and triangles; strips decompose, the others are not captured
+        if (!st.gs && (dr.prim == abi::PipePrim::kLineLoop || dr.prim >= abi::PipePrim::kQuads))
+            return no(d, "stream output primitive", pipe_ev(dr.prim));
+        for (uint32_t b = 0u; b < st.so.nbuf; ++b) {
+            const P::StreamBuffer& sb = st.so.buf[b];
+            if ((sb.mem.vram & 3u) || (sb.stride & 3u) || sb.mem.size >= 0x80000000u) return no(d, "stream output buffer", b);
+            if (st.so.append && !so_appendable(d, sb.mem.vram)) return no(d, "stream output appended to nothing");
+            for (uint32_t k = 0u; k < b; ++k) // one position slot each
+                if (st.so.buf[k].mem.vram < sb.mem.vram + sb.mem.size && sb.mem.vram < st.so.buf[k].mem.vram + st.so.buf[k].mem.size)
+                    return no(d, "stream output buffers overlapping", b);
+        }
+    }
+    DrawShaders dsh;
+    if (!draw_shaders(d, st, dr.prim, dsh)) return false;
+    const GcnPipeShader* vs = dsh.vs;
     for (uint32_t i = 0u; i < st.ncolor; ++i) {
         const P::Surface cs = col_linear(st.color[i]);
         if (cs.valid() && (!map_cb_fmt(cs.fmt).valid || map_cb_fmt(cs.fmt).internal))
@@ -832,11 +1268,20 @@ bool pipe_draw_supported_hook(FbDev* self, const P::State& st, const P::Draw& dr
     const GcnPipeShader* fs = fs_for_targets(d, gcn_sh(st.fs), st, dr.prim);
     if (!fs) return false;
     if (const char* why = raster_refusal(st, dr.prim, fs)) return no(d, why);
+    if (dual_src(st)) { // the second colour takes MRT1, target 1's slot
+        if (!fs->writes_color1) return no(d, "dual-source blending without a second colour");
+        for (uint32_t i = 1u; i < st.ncolor; ++i)
+            if (st.color[i].valid()) return no(d, "dual-source blending with several targets");
+    }
+    for (uint32_t i = 1u; i < st.ncolor; ++i)
+        if (st.color[i].valid() && cb_blend(st.blend[i]).dual_source()) return no(d, "dual-source blending on target", i);
     // SPI_TMPRING_SIZE WAVESIZE: 13 bits of 1 KiB per wave
     auto too_big = [](const GcnPipeShader* sh) {
         return sh->uses_scratch && uint64_t{sh->scratch_lane_bytes} * 64u > 0x1FFFu * 1024u - 1024u;
     };
-    if (too_big(vs) || too_big(fs)) return no(d, "scratch space", too_big(vs) ? vs->scratch_lane_bytes : fs->scratch_lane_bytes);
+    const GcnPipeShader* const stages[4] = {dsh.vx, dsh.gs, vs, fs};
+    for (const GcnPipeShader* sh : stages)
+        if (sh && too_big(sh)) return no(d, "scratch space", sh->scratch_lane_bytes);
     if ((st.rs.clip_mask & ~uint32_t(vs->clip_dist_mask)) != 0u) return no(d, "clip planes", st.rs.clip_mask);
     for (uint32_t i = 0u; i < st.ncolor; ++i) {
         const P::Surface cs = col_linear(st.color[i]);
@@ -848,7 +1293,7 @@ bool pipe_draw_supported_hook(FbDev* self, const P::State& st, const P::Draw& dr
     if (st.zs.valid() && (st.ds.depth_test || st.ds.depth_write || st.ds.stencil)) {
         GcnZsLayout l;
         uint32_t val = FbDev::kPipeNoReasonVal;
-        if (const char* why = zs_refusal(st.zs, l, val)) return no(d, why, val);
+        if (const char* why = zs_refusal(d, st.zs, l, val)) return no(d, why, val);
         if (st.ds.stencil && !l.stencil) return no(d, "stencil without a stencil plane", pipe_ev(st.zs.fmt));
     }
 
@@ -859,7 +1304,7 @@ bool pipe_draw_supported_hook(FbDev* self, const P::State& st, const P::Draw& dr
         if (slot >= P::kMaxVertexBuffers) return no(d, "vertex buffer slot", slot);
     }
 
-    return tex_stage_ok(d, st, 0u, vs) && tex_stage_ok(d, st, 1u, fs);
+    return tex_stage_ok(d, st, 0u, dsh.vx) && tex_stage_ok(d, st, 1u, fs) && (!dsh.gs || tex_stage_ok(d, st, P::kStageGs, dsh.gs));
 }
 
 // Constant buffer V# table of a stage (kPipeMaxCbufs x 4 dwords)
@@ -902,8 +1347,9 @@ uint32_t target_rows(const P::State& st) {
 // The scratch V# follows the units (swizzled, 4-byte elements, INDEX_STRIDE 64, ADD_TID as radeonsi/ACO;
 // DATA_FORMAT is part of the stride with ADD_TID on GFX8 and stays 0)
 // The FS stipple V# and rows follow: row r for target rows y % 32 == r, bit i for x % 32 == i
-uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t mask, bool scratch, bool stipple = false) {
-    if (mask == 0u && !scratch && !stipple) return 0u;
+uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t mask, bool scratch, bool stipple = false,
+                         uint32_t sbuf_mask = 0u) {
+    if (mask == 0u && !scratch && !stipple && sbuf_mask == 0u) return 0u;
     volatile uint32_t* ttab = nullptr;
     const uint64_t ttab_mc = gcn_alloc_vb(d, kGcnTexTableDw * 4u, &ttab);
     for (uint32_t i = 0u; i < kGcnTexTableDw; ++i) ttab[i] = 0u;
@@ -919,6 +1365,14 @@ uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t m
         const uint8_t swz[4] = {4u, 0u, 0u, 0u};
         write_vsharp(ttab + kGcnStippleDescDw, ttab_mc + kGcnStippleRowsDw * 4u, 0u, 32u * 4u, kGcnBufFmt32,
                      kGcnBufNumUint, swz);
+    }
+    // Read-only storage buffers of a graphics stage: raw dword V#s clamped to the bound range
+    for (uint32_t b = 0u; b < kGcnGfxSbufs; ++b) {
+        const P::Mem& m = st.gfx_sbuf[stg][b];
+        if (!((sbuf_mask >> b) & 1u) || m.size == 0u) continue;
+        const uint8_t swz[4] = {4u, 5u, 6u, 7u};
+        const uint32_t n = static_cast<uint32_t>(m.size > 0xFFFFFFFCu ? 0xFFFFFFFCu : m.size & ~uint64_t{3});
+        write_vsharp(ttab + kGcnGfxSbufDescDw + b * 4u, d->vram_mc_base + m.vram, 0u, n, kGcnBufFmt32, kGcnBufNumFloat, swz);
     }
     if (scratch) {
         const uint64_t va = d->vram_mc_base + d->scratch_off;
@@ -955,11 +1409,13 @@ uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t m
         uint64_t tex_mc = d->vram_mc_base + tb.tex.mem.vram;
         // DB layout: tile index 0, pitch in 8x8 tiles (Mesa ac_tile_mode_index). Depth textures the shaders
         // sample (pitch 0) take level 0 of their layout and the mip chain the texture unit pow2-pads
-        const bool zs_chain = tb.tex.driver_layout && P::fmt_info(tb.tex.fmt).kind == P::kDepth;
+        MsView mv;
+        const bool ms = tb.tex.samples > 1u && ms_tex_view(d, tb.tex, mv); // checked by tex_stage_ok
+        const bool zs_chain = !ms && tb.tex.driver_layout && P::fmt_info(tb.tex.fmt).kind == P::kDepth;
         const bool db_tiled = tb.tex.driver_zs || zs_chain;
         // Colour chains: level 0 and its pitch, the texture unit finds the other levels (POW2_PAD)
         GcnTexLevel cl;
-        const bool col_drv = tb.tex.driver_layout && !zs_chain && col_chain_level(tb.tex, 0u, 0u, cl);
+        const bool col_drv = !ms && tb.tex.driver_layout && !zs_chain && col_chain_level(tb.tex, 0u, 0u, cl);
         const bool chain = zs_chain || col_drv;
         uint32_t base_lvl = 0u, last_lvl = 0u;
         if (col_drv) pitch_px = cl.base_pitch_px;
@@ -976,18 +1432,19 @@ uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t m
         if (db_tiled) pitch_px = (pitch_px + 7u) & ~7u;
         // GCN LINEAR_GENERAL requires 256-byte row pitch and 256-byte base alignment
         const uint32_t align_px = (tf.bpp >= 256u) ? 1u : (256u / tf.bpp);
-        if (!db_tiled && !col_drv && ((pitch_px & (align_px - 1u)) != 0u || (tb.tex.mem.vram & 255u) != 0u)) {
+        if (ms) tex_mc = mv.mc, pitch_px = mv.pitch, last_lvl = static_cast<uint32_t>(__builtin_ctz(tb.tex.samples));
+        if (!ms && !db_tiled && !col_drv && ((pitch_px & (align_px - 1u)) != 0u || (tb.tex.mem.vram & 255u) != 0u)) {
             const uint32_t apitch = (ew + align_px - 1u) & ~(align_px - 1u);
             const uint32_t total_rows = eh * depth;
             const uint32_t need = apitch * total_rows * tf.bpp;
-            if (need <= (d->vb_pool_bytes >> 2)) {
+            const uint32_t row_bytes = ew * tf.bpp;
+            const volatile uint8_t* src8 =
+                total_rows ? gcn_mem_cpu(d, tb.tex.mem.vram, uint64_t{src_stride} * (total_rows - 1u) + row_bytes) : nullptr;
+            if (need <= (d->vb_pool_bytes >> 2) && src8) {
                 d->vb_write_off = (d->vb_write_off + 255u) & ~255u;
                 volatile uint32_t* scratch = nullptr;
                 tex_mc = gcn_alloc_vb(d, need, &scratch);
                 auto* dst8 = reinterpret_cast<volatile uint8_t*>(scratch);
-                const auto* src8 = reinterpret_cast<const volatile uint8_t*>(
-                    reinterpret_cast<uintptr_t>(d->base.pixels) + static_cast<size_t>(tb.tex.mem.vram));
-                const uint32_t row_bytes = ew * tf.bpp;
                 const uint32_t dst_stride = apitch * tf.bpp;
                 for (uint32_t y = 0u; y < total_rows; ++y) {
                     for (uint32_t x = 0u; x < row_bytes; ++x) {
@@ -1023,8 +1480,10 @@ uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t m
                                 (static_cast<uint32_t>(s1) << 3) |
                                 (static_cast<uint32_t>(s2) << 6) |
                                 (static_cast<uint32_t>(s3) << 9) | (base_lvl << 12) | (last_lvl << 16) |
-                                // TILING_INDEX: 0 DB, 8 LINEAR_ALIGNED chain, 9 LINEAR_GENERAL
-                                ((db_tiled ? 0u : col_drv ? kGcnTileLinearAligned : 9u) << 20) |
+                                // TILING_INDEX: 2D for multisampled, 1D depth for DB layouts, LINEAR_ALIGNED chains,
+                                // else LINEAR_GENERAL; LAST_LEVEL log2 samples for multisampled
+                                ((ms ? mv.tile : db_tiled ? kGcnDbTileModeIndex : col_drv ? kGcnTileLinearAligned
+                                                                                       : kGcnTileLinearGeneral) << 20) |
                                 ((chain && tb.tex.levels > 1u ? 1u : 0u) << 25) | // POW2_PAD: stored mip chains
                                 (hw_type << 28));  // TYPE: SQ_RSRC_IMG_*
         t[4] = abi::cpu_to_le32(((t_depth - 1u) & 0x1FFFu) | (((pitch_px * blk - 1u) & 0x3FFFu) << 13));
@@ -1067,6 +1526,198 @@ uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t m
     return ttab_mc;
 }
 
+// Stream output around a draw (radeonsi si_emit_streamout_begin / _end for GFX6-8): the VGT's offsets start at
+// each range or, appending, after the last vertex written there, and are stored after the draw
+constexpr uint32_t kSoDwords = 2u * 12u + 2u * 4u + abi::kPipeMaxStreamBuffers * 19u; // 2 flushes, configs, buffers
+constexpr uint32_t kGsDwords = 160u; // ring sizes, ES and GS programs, VGT geometry state and its reset
+template <typename Emit>
+void so_flush(GcnDev* d, Emit&& emit) {
+    if (d->gen == GcnGen::kSi) pm4_set_config_reg(emit, kCfgCpStrmoutCntlSi, 0u);
+    else pm4_set_uconfig_reg(emit, kUcCpStrmoutCntl, 0u);
+    emit(pm4_type3(kPm4EventWrite, 1u));
+    emit(kEventSoVgtStreamoutFlush);
+    pm4_wait_reg_mem(emit, 3u /*EQUAL, register*/, (d->gen == GcnGen::kSi ? kCfgCpStrmoutCntlSi : kUcCpStrmoutCntl) >> 2,
+                     0u, 1u, 1u, 4u); // OFFSET_UPDATE_DONE
+}
+template <typename Emit>
+void so_begin(GcnDev* d, const P::State& st, const uint64_t* pos, Emit&& emit) {
+    so_flush(d, emit);
+    const uint32_t cfg[2] = {1u, (1u << st.so.nbuf) - 1u}; // STREAMOUT_0_EN, STREAM_0_BUFFER_EN
+    pm4_set_context_reg_seq(emit, kCtxVgtStrmoutConfig, cfg, 2u);
+    for (uint32_t b = 0u; b < st.so.nbuf; ++b) {
+        const P::StreamBuffer& sb = st.so.buf[b];
+        const uint32_t sz[2] = {static_cast<uint32_t>(sb.mem.size >> 2), sb.stride >> 2}; // dwords
+        pm4_set_context_reg_seq(emit, kCtxVgtStrmoutBufferSize0 + b * 16u, sz, 2u);
+        const uint64_t mc = d->vram_mc_base + pos[b];
+        emit(pm4_type3(kPm4StrmoutBufferUpdate, 5u));
+        if (st.so.append) {
+            emit(b << 8 | 1u << 7 | 2u << 1); // SELECT_BUFFER, DATA_TYPE bytes, OFFSET_FROM_MEM
+            emit(0u), emit(0u);
+            emit(static_cast<uint32_t>(mc)), emit(static_cast<uint32_t>(mc >> 32));
+        } else {
+            emit(b << 8 | 1u << 7); // OFFSET_FROM_PACKET: the start
+            emit(0u), emit(0u), emit(0u), emit(0u);
+        }
+    }
+}
+template <typename Emit>
+void so_end(GcnDev* d, const P::State& st, const uint64_t* pos, Emit&& emit) {
+    so_flush(d, emit);
+    for (uint32_t b = 0u; b < st.so.nbuf; ++b) {
+        const uint64_t mc = d->vram_mc_base + pos[b];
+        emit(pm4_type3(kPm4StrmoutBufferUpdate, 5u));
+        emit(b << 8 | 1u << 7 | 3u << 1 | 1u); // OFFSET_NONE, STORE_BUFFER_FILLED_SIZE
+        emit(static_cast<uint32_t>(mc)), emit(static_cast<uint32_t>(mc >> 32));
+        emit(0u), emit(0u);
+        pm4_set_context_reg(emit, kCtxVgtStrmoutBufferSize0 + b * 16u, 0u);
+    }
+    const uint32_t cfg[2] = {0u, 0u};
+    pm4_set_context_reg_seq(emit, kCtxVgtStrmoutConfig, cfg, 2u);
+}
+
+// Some colour or depth target has layers for the geometry shader to select
+bool layered_targets(const P::State& st) {
+    for (uint32_t i = 0u; i < st.ncolor; ++i)
+        if (st.color[i].valid() && st.color[i].layers > 1u) return true;
+    return st.zs.valid() && st.zs.layers > 1u;
+}
+
+// SPI_SHADER_PGM_* of a stage at lo: address, RSRC1 (VGPR and SGPR granules, FLOAT_MODE, DX10_CLAMP, extra
+// bits), RSRC2
+template <typename Emit>
+void stage_program(GcnDev* d, uint32_t lo, const GcnPipeShader* sh, uint32_t rsrc1, uint32_t rsrc2, Emit&& emit) {
+    const uint64_t mc = (d->vram_mc_base + sh->code_off) >> 8;
+    const uint32_t vg = sh->num_vgprs ? (sh->num_vgprs - 1u) >> 2 : 0u, sg = sh->num_sgprs ? (sh->num_sgprs - 1u) >> 3 : 0u;
+    const uint32_t pgm[4] = {static_cast<uint32_t>(mc), static_cast<uint32_t>(mc >> 32),
+                             (vg & 0x3Fu) | (sg & 0xFu) << 6 | 0xC0u << 12 | 1u << 21 | rsrc1, rsrc2};
+    pm4_set_sh_reg_seq(emit, lo, pgm, 4u);
+}
+
+// The legacy geometry pipeline (radeonsi GFX6-8): ES into the ESGS ring, GS from it into the GSVS ring, the copy
+// shader in the VS stage; ring sizes change only after VS_PARTIAL_FLUSH and VGT_FLUSH
+template <typename Emit>
+void gs_program(GcnDev* d, const GcnPipeShader* es, const GcnPipeShader* gs, const uint32_t* es_ud, uint64_t gstab_mc,
+                uint64_t gs_cb_mc, uint64_t gs_tex_mc, Emit&& emit) {
+    if (d->gs_rings_dirty) {
+        emit(pm4_type3(kPm4EventWrite, 1u));
+        emit(kEventVsPartialFlush | 4u << 8);
+        emit(pm4_type3(kPm4EventWrite, 1u));
+        emit(kEventVgtFlush);
+        for (uint32_t i = 0u; i < 2u; ++i) { // ESGS, GSVS in 256-byte units
+            const uint32_t sz = (i ? d->gsvs_bytes : d->esgs_bytes) >> 8;
+            if (d->gen == GcnGen::kSi) pm4_set_config_reg(emit, kCfgVgtEsgsRingSizeSi + i * 4u, sz);
+            else pm4_set_uconfig_reg(emit, kUcVgtEsgsRingSize + i * 4u, sz);
+        }
+        d->gs_rings_dirty = false;
+    }
+    // ES: VGPR_COMP_CNT 3 for INSTANCE_ID, USER_SGPR as the VS; GS: the GS table, its constants and textures
+    stage_program(d, kShSpiPgmLoEs, es, es->uses_instance_id ? 3u << 24 : 0u,
+                  kGcnVsUserSgprs << 1 | (es->uses_scratch ? 1u : 0u), emit);
+    pm4_set_sh_reg_seq(emit, kShSpiUserDataEs0, es_ud, kGcnVsUserSgprs);
+    stage_program(d, kShSpiPgmLoGs, gs, 0u, kGcnGsUserSgprs << 1 | (gs->uses_scratch ? 1u : 0u), emit);
+    const uint32_t gs_ud[kGcnGsUserSgprs] = {
+        static_cast<uint32_t>(gstab_mc), static_cast<uint32_t>(gstab_mc >> 32),
+        static_cast<uint32_t>(gs_cb_mc), static_cast<uint32_t>(gs_cb_mc >> 32),
+        static_cast<uint32_t>(gs_tex_mc), static_cast<uint32_t>(gs_tex_mc >> 32), 0u,
+    };
+    pm4_set_sh_reg_seq(emit, kShSpiUserDataGs0, gs_ud, kGcnGsUserSgprs);
+    if (d->gen != GcnGen::kSi) { // CU_EN, WAVE_LIMIT as VS and PS
+        pm4_set_sh_reg(emit, kShSpiPgmRsrc3Es, 0x003FFFFFu);
+        pm4_set_sh_reg(emit, kShSpiPgmRsrc3Gs, 0x003FFFFFu);
+    }
+
+    const GcnGsInfo& gi = *gs->gsi;
+    const uint32_t mv = gs->gs_max_vert, item = uint32_t{gs->gsvs_comps} * mv; // dwords per GS lane
+    // ES_EN REAL, GS_EN, VS_EN COPY_SHADER
+    pm4_set_context_reg(emit, kCtxVgtShaderStagesEn, 2u << 3 | 1u << 5 | 2u << 6);
+    // SCENARIO_G, CUT_MODE by the vertex count, ES_WRITE_OPTIMIZE and GS_WRITE_OPTIMIZE
+    const uint32_t cut = mv <= 128u ? 3u : mv <= 256u ? 2u : mv <= 512u ? 1u : 0u;
+    pm4_set_context_reg(emit, kCtxVgtGsMode, 3u | cut << 4 | 1u << 19 | 1u << 20);
+    const uint32_t per[3] = {128u, 64u, 2u}; // GS_PER_ES, ES_PER_GS, GS_PER_VS
+    pm4_set_context_reg_seq(emit, kCtxVgtGsPerEs, per, 3u);
+    const uint32_t offs[3] = {item, item, item}; // stream 0 only
+    pm4_set_context_reg_seq(emit, kCtxVgtGsvsRingOffset1, offs, 3u);
+    pm4_set_context_reg(emit, kCtxVgtGsOutPrimType,
+                        gi.out_prim == S::GsPrim::kPoints ? 0u : gi.out_prim == S::GsPrim::kLines ? 1u : 2u);
+    pm4_set_context_reg(emit, kCtxVgtEsgsRingItemsize, uint32_t{gs->esgs_slots} * 4u);
+    pm4_set_context_reg(emit, kCtxVgtGsvsRingItemsize, item);
+    pm4_set_context_reg(emit, kCtxVgtGsMaxVertOut, mv);
+    const uint32_t vitem[4] = {gs->gsvs_comps, 0u, 0u, 0u};
+    pm4_set_context_reg_seq(emit, kCtxVgtGsVertItemsize, vitem, 4u);
+    const uint32_t inv = gi.invocations ? gi.invocations : 1u;
+    pm4_set_context_reg(emit, kCtxVgtGsInstanceCnt, 1u | (inv < 127u ? inv : 127u) << 2);
+}
+template <typename Emit>
+void gs_reset(Emit&& emit) {
+    pm4_set_context_reg(emit, kCtxVgtShaderStagesEn, 0u);
+    pm4_set_context_reg(emit, kCtxVgtGsMode, 0u);
+    pm4_set_context_reg(emit, kCtxVgtGsInstanceCnt, 0u);
+}
+
+// Multisampling as radeonsi's si_emit_msaa_config and si_emit_sample_locations: the rasterizer takes the targets'
+// samples with kPipeRsMultisample, else every sample follows the pixel centre. The standard locations (gpu::pipe)
+// in 1/16 pixel from the centre for all four pixels of the quad, centroid priority by distance from the centre.
+// Registers change only with their values (gcn_emit_static_init resets the copy in GcnDev).
+void emit_msaa(GcnDev* d, const P::State& st, const P::Blend& b0, bool int0) {
+    auto emit = [d](uint32_t dw) { gcn_ring_emit(d, dw); };
+    const uint32_t n = P::target_samples(st), ln = static_cast<uint32_t>(__builtin_ctz(n));
+    const bool on = n > 1u && (st.rs.flags & abi::kPipeRsMultisample);
+    static constexpr uint32_t kMaxDist[4] = {0u, 4u, 6u, 7u};
+    GcnMsaaRegs r;
+    if (n > 1u) {
+        r.eqaa = ln | ln << 8 | ln << 12 | 1u << 16 | 1u << 17 | 1u << 20; // anchors, mask export, alpha to mask
+        r.locs_n = n;
+    }
+    if (on) {
+        r.aa_config = ln | kMaxDist[ln] << 13 | ln << 20; // MSAA_NUM_SAMPLES, MAX_SAMPLE_DIST, MSAA_EXPOSED_SAMPLES
+        r.line_cntl = 1u << 9;                            // EXPAND_LINE_WIDTH
+        const uint32_t m = st.ms.mask & ((1u << n) - 1u);
+        uint32_t q = 0u;
+        for (uint32_t k = 0u; k < 16u; k += n) q |= m << k;
+        r.aa_mask = q | q << 16;
+        if (st.ms.alpha_to_coverage && !int0 && b0.color_mask) r.a2m = 1u | 3u << 8 | 1u << 10 | 2u << 14 | 1u << 16;
+    }
+    GcnMsaaRegs& c = d->msaa;
+    if (r.locs_n != c.locs_n) {
+        uint32_t locs[16] = {}, dist[16] = {};
+        if (n > 1u) {
+            const float (*pos)[2] = P::sample_positions(n);
+            for (uint32_t i = 0u; i < n; ++i) {
+                const int32_t x = static_cast<int32_t>(pos[i][0] * 16.0f) - 8, y = static_cast<int32_t>(pos[i][1] * 16.0f) - 8;
+                locs[i / 4u] |= (static_cast<uint32_t>(x) & 0xFu) << (i % 4u * 8u) | (static_cast<uint32_t>(y) & 0xFu) << (i % 4u * 8u + 4u);
+                dist[i] = static_cast<uint32_t>(x * x + y * y);
+            }
+        }
+        uint32_t regs[16];
+        for (uint32_t px = 0u; px < 4u; ++px)
+            for (uint32_t k = 0u; k < 4u; ++k) regs[px * 4u + k] = locs[k];
+        uint64_t prio = 0u;
+        uint32_t used = 0u;
+        for (uint32_t k = 0u; k < n && n > 1u; ++k) { // nearest first
+            uint32_t best = 0u;
+            while (used >> best & 1u) ++best;
+            for (uint32_t i = best + 1u; i < n; ++i)
+                if (!(used >> i & 1u) && dist[i] < dist[best]) best = i;
+            used |= 1u << best;
+            for (uint32_t e = k; e < 16u; e += n) prio |= uint64_t{best} << (e * 4u);
+        }
+        const uint32_t cp[2] = {static_cast<uint32_t>(prio), static_cast<uint32_t>(prio >> 32)};
+        pm4_set_context_reg_seq(emit, 0x28BD4u, cp, 2u); // PA_SC_CENTROID_PRIORITY_0/1
+        pm4_set_context_reg_seq(emit, 0x28BF8u, regs, 16u); // PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y0_0 ..
+    }
+    if (r.line_cntl != c.line_cntl || r.aa_config != c.aa_config) {
+        const uint32_t v[2] = {r.line_cntl, r.aa_config};
+        pm4_set_context_reg_seq(emit, 0x28BDCu, v, 2u); // PA_SC_LINE_CNTL, PA_SC_AA_CONFIG
+    }
+    if (r.eqaa != c.eqaa) pm4_set_context_reg(emit, kCtxDbEqaa, r.eqaa);
+    if (r.aa_mask != c.aa_mask) {
+        const uint32_t v[2] = {r.aa_mask, r.aa_mask};
+        pm4_set_context_reg_seq(emit, kCtxPaScAaMaskX0Y0X1Y0, v, 2u);
+    }
+    if (r.a2m != c.a2m) pm4_set_context_reg(emit, 0x28B70u, r.a2m); // DB_ALPHA_TO_MASK
+    c = r;
+}
+
 bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     GcnDev* d = gcn_dev(self);
     if (!d->ring_ready) return no(d, "no command ring");
@@ -1075,16 +1726,24 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     if (d->vb_write_off + 65536u > d->vb_pool_bytes) gcn_wait_idle(self);
     if (!d->pipeline_inited) gcn_emit_static_init(d);
 
-    GcnPipeShader* vs = gcn_sh(st.vs);
+    DrawShaders dsh;
+    if (!draw_shaders(d, st, dr.prim, dsh)) return false;
+    GcnPipeShader *vx = dsh.vx, *gs = dsh.gs, *vs = dsh.vs;
     const ColorViews views(st);
     GcnPipeShader* fs = fs_for_targets(d, gcn_sh(st.fs), st, dr.prim);
     if (!fs) return false;
     ++d->draw_serial;
-    if (vs->uses_scratch || fs->uses_scratch) {
-        const uint32_t lane = vs->scratch_lane_bytes > fs->scratch_lane_bytes ? vs->scratch_lane_bytes : fs->scratch_lane_bytes;
-        if (!scratch_ring(d, lane)) return no(d, "scratch space", lane);
+    GcnPipeShader* const set[4] = {vx, gs, vs == vx ? nullptr : vs, fs};
+    uint32_t lane = 0u;
+    for (const GcnPipeShader* sh : set)
+        if (sh && sh->uses_scratch && sh->scratch_lane_bytes > lane) lane = sh->scratch_lane_bytes;
+    if (lane && !scratch_ring(d, lane)) return no(d, "scratch space", lane);
+    uint32_t esgs_bytes = 0u, gsvs_bytes = 0u;
+    if (gs) {
+        gs_ring_bytes(d, gs, esgs_bytes, gsvs_bytes);
+        if (!gs_rings(d, esgs_bytes, gsvs_bytes)) return no(d, "geometry rings", esgs_bytes + gsvs_bytes);
     }
-    if (!code_resident(d, vs, fs) || !code_resident(d, fs, vs)) return no(d, "shader pool full");
+    if (!code_resident(d, set, 4u)) return no(d, "shader pool full");
 
     // Flush CB+DB only when switching render targets or sampling a previously rendered target (RTT)
     const uint64_t cur_cb = (st.ncolor > 0u && st.color[0].valid()) ? st.color[0].mem.vram : ~0ULL;
@@ -1107,8 +1766,9 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
                     }
                 }
             };
-            check_rtt(0u, vs->tex_mask);
+            check_rtt(0u, vx->tex_mask);
             if (!need_rt_flush) check_rtt(1u, fs->tex_mask);
+            if (!need_rt_flush && gs) check_rtt(P::kStageGs, gs->tex_mask);
         }
     }
     if (need_rt_flush) gcn_pipe_flush_rt(d);
@@ -1121,7 +1781,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     bool loc_bound[16]{};
     for (uint32_t i = 0u; i < st.nattrib; ++i) {
         const P::Attrib& a = st.attrib[i];
-        if (a.location >= 16u || !((vs->attrib_mask >> a.location) & 1u)) continue;
+        if (a.location >= 16u || !((vx->attrib_mask >> a.location) & 1u)) continue;
         const P::VertexBuffer& vb = st.vb[a.slot];
         const VtxFmtDesc vf = map_vtx_fmt(a.fmt);
         if (!vf.valid || vb.mem.size <= a.offset) continue;
@@ -1142,21 +1802,50 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         loc_bound[a.location] = true;
     }
     for (uint32_t loc = 0u; loc < 16u; ++loc) {
-        if (!((vs->attrib_mask >> loc) & 1u) || loc_bound[loc]) continue;
+        if (!((vx->attrib_mask >> loc) & 1u) || loc_bound[loc]) continue;
         volatile uint32_t* cmem = nullptr;
         const uint64_t cmc = gcn_alloc_vb(d, 16u, &cmem);
         for (uint32_t k = 0u; k < 4u; ++k) cmem[k] = abi::cpu_to_le32(st.attrib_value[loc][k]);
         const uint8_t swz[4] = {4u, 5u, 6u, 7u};
         write_vsharp(vtab + loc * 4u, cmc, 0u, 16u, kGcnBufFmt32_32_32_32, kGcnBufNumFloat, swz);
     }
+    // Geometry: the ES stores to the ESGS ring through its table, the copy shader has a table of its own with the
+    // GSVS ring and the stream buffers; the GS table holds the ESGS ring it reads and the GSVS ring it writes
+    volatile uint32_t* cvtab = vtab;
+    uint64_t cvtab_mc = vtab_mc, gstab_mc = 0u;
+    if (gs) {
+        const uint64_t esgs_mc = d->vram_mc_base + d->esgs_off, gsvs_mc = d->vram_mc_base + d->gsvs_off;
+        write_ring_vsharp(vtab + kGcnVtxRingOff / 4u, esgs_mc, 0u, d->esgs_bytes, true, 3u, d->gen);
+        cvtab_mc = gcn_alloc_vb(d, kGcnVtxTabBytes, &cvtab);
+        for (uint32_t i = 0u; i < kGcnVtxTabBytes / 4u; ++i) cvtab[i] = 0u;
+        write_ring_vsharp(cvtab + kGcnVtxRingOff / 4u, gsvs_mc, 0u, d->gsvs_bytes, false, 0u, d->gen);
+        volatile uint32_t* gstab = nullptr;
+        gstab_mc = gcn_alloc_vb(d, kGcnGsTabBytes, &gstab);
+        write_ring_vsharp(gstab, esgs_mc, 0u, d->esgs_bytes, false, 0u, d->gen);
+        write_ring_vsharp(gstab + 4, gsvs_mc, 4u * gs->gsvs_comps * gs->gs_max_vert, 64u, true, 1u, d->gen);
+    }
+    for (uint32_t b = 0u; b < st.so.nbuf; ++b) { // raw V#s of the stream buffers, stores bounded by their size
+        const uint8_t swz[4] = {4u, 5u, 6u, 7u};
+        const P::StreamBuffer& sb = st.so.buf[b];
+        write_vsharp(cvtab + kGcnVtxSoOff / 4u + b * 4u, d->vram_mc_base + sb.mem.vram, 0u,
+                     static_cast<uint32_t>(sb.mem.size), kGcnBufFmt32, kGcnBufNumFloat, swz);
+    }
 
-    // 2. and 3. Constant buffer and texture tables of both stages
-    const uint64_t vs_cb_mc = build_cbuf_table(d, st, 0u, vs->cbuf_mask);
+    // 2. and 3. Constant buffer and texture tables of the stages
+    const uint64_t vs_cb_mc = build_cbuf_table(d, st, 0u, vx->cbuf_mask);
     const uint64_t fs_cb_mc = build_cbuf_table(d, st, 1u, fs->cbuf_mask);
-    const uint64_t vs_tex_mc = build_tex_table(d, st, 0u, vs->tex_mask, vs->uses_scratch);
-    const uint64_t fs_tex_mc = build_tex_table(d, st, 1u, fs->tex_mask, fs->uses_scratch, fs->raster & kGcnFsStipple);
+    const uint64_t vs_tex_mc = build_tex_table(d, st, 0u, vx->tex_mask, vx->uses_scratch, false, vx->sbuf_mask);
+    const uint64_t gs_cb_mc = gs ? build_cbuf_table(d, st, P::kStageGs, gs->cbuf_mask) : 0u;
+    const uint64_t gs_tex_mc = gs ? build_tex_table(d, st, P::kStageGs, gs->tex_mask, gs->uses_scratch, false, gs->sbuf_mask) : 0u;
+    const uint64_t fs_tex_mc =
+        build_tex_table(d, st, 1u, fs->tex_mask, fs->uses_scratch, fs->raster & kGcnFsStipple, fs->sbuf_mask);
 
-    if (!gcn_ring_wait_space(d, 384u)) return false;
+    uint64_t so_pos[abi::kPipeMaxStreamBuffers] = {};
+    for (uint32_t b = 0u; b < st.so.nbuf; ++b)
+        if (!so_position(d, st.so.buf[b].mem.vram, st.so.buf[b].mem.vram + st.so.buf[b].mem.size, st.so.append, so_pos[b]))
+            return false;
+    if (!gcn_ring_wait_space(d, 448u + (st.so.nbuf || st.count_prims ? kSoDwords : 0u) + (gs ? kGsDwords : 0u)))
+        return false;
     auto emit = [d](uint32_t dw) { gcn_ring_emit(d, dw); };
 
     gcn_hdp_flush(d);
@@ -1172,6 +1861,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     uint32_t fb_w = 0u, fb_h = 0u;
     uint32_t target_mask = 0u;
     uint32_t shader_mask = 0u;
+    const bool dual = dual_src(st) && fs->dual_src;
     for (uint32_t i = 0u; i < kPipeMaxTargets; ++i) {
         const uint32_t cb_reg = kCtxCbColor0Base + i * kCtxCbColorStride;
         if (i < st.ncolor && st.color[i].valid()) {
@@ -1180,7 +1870,10 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
             const uint32_t pitch_px = (s.pitch >= cf.bpp) ? (s.pitch / cf.bpp) : s.width;
             const uint32_t p8 = (pitch_px >= 8u) ? ((pitch_px >> 3) - 1u) : 0u;
             const uint32_t h_tiles = (s.height + 7u) >> 3;
-            const uint32_t slice_max = ((pitch_px >> 3) * h_tiles > 0u) ? ((pitch_px >> 3) * h_tiles - 1u) : 0u;
+            // layered: SLICE_TILE_MAX from the slice stride, CB_COLOR_VIEW SLICE_MAX the last layer
+            const uint64_t tiles = s.layers > 1u ? s.layer_stride / cf.bpp / 64u : uint64_t{pitch_px >> 3} * h_tiles;
+            const uint32_t slice_max = tiles ? static_cast<uint32_t>(tiles - 1u) : 0u;
+            const uint32_t view = s.layers > 1u ? (s.layers - 1u) << 13 : 0u;
             const uint64_t dst_mc = d->vram_mc_base + s.mem.vram;
             // CB_COLORi_INFO: FORMAT[6:2], NUMBER_TYPE[10:8], COMP_SWAP[12:11], BLEND_CLAMP[15] (normalized),
             // BLEND_BYPASS[16] (integer), ROUND_MODE[18] (truncate all but normalized)
@@ -1188,21 +1881,34 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
             const bool cb_norm = cf.num_type == kCbNumUnorm || cf.num_type == kCbNumSnorm || cf.num_type == kCbNumSrgb;
             const uint32_t cb_info = (cf.data_fmt << 2) | (cf.num_type << 8) | (cf.comp_swap << 11) |
                                      (cb_norm ? (1u << 15) : 0u) | (cb_int ? (1u << 16) : 0u) | (cb_norm ? 0u : (1u << 18));
-            const uint32_t cb_vals[6] = {
+            uint32_t cb_vals[6] = {
                 static_cast<uint32_t>(dst_mc >> 8),
                 p8,
                 slice_max,
-                0u,
+                view,
                 cb_info,
                 8u, // TILE_MODE_INDEX = 8 (ARRAY_LINEAR_ALIGNED)
             };
+            GcnMsLayout ml;
+            if (ms_surf_layout(d, s, ml)) {
+                // 2D macro tiles without FMASK and compression: FMASK and CMASK registers as radeonsi without FMASK
+                const uint32_t ns = static_cast<uint32_t>(__builtin_ctz(s.samples));
+                const uint32_t pt = ml.c.pitch / 8u - 1u, sl = ml.c.pitch / 8u * (ml.c.height / 8u) - 1u;
+                const uint64_t mbase = ms_base(d, s.mem.vram, ml) + uint64_t{s.layer} * ml.c.slice_bytes;
+                cb_vals[0] = static_cast<uint32_t>(mbase >> 8);
+                cb_vals[1] = pt | pt << 20; // TILE_MAX, FMASK_TILE_MAX
+                cb_vals[2] = sl;
+                cb_vals[5] = ml.c.tile_index | ml.c.tile_index << 5 | ns << 12 | ns << 15; // NUM_SAMPLES, NUM_FRAGMENTS
+                const uint32_t cm[4] = {cb_vals[0], 0u, cb_vals[0], sl}; // CMASK, CMASK_SLICE, FMASK, FMASK_SLICE
+                pm4_set_context_reg_seq(emit, cb_reg + 0x1Cu, cm, 4u);
+            }
             pm4_set_context_reg_seq(emit, cb_reg, cb_vals, 6u);
             // targets without an export are not written
             const uint32_t exp_mask = spi_comp_mask(fs->col_fmt >> (i * 4u) & 0xFu);
             if (exp_mask) target_mask |= (static_cast<uint32_t>(st.blend[i].color_mask & 0xFu) << (i * 4u));
             shader_mask |= exp_mask << (i * 4u);
 
-            const P::Blend& bl = st.blend[i];
+            const P::Blend bl = cb_blend(st.blend[i]);
             uint32_t bctl = 0u;
             if (bl.enable && !cb_int) {
                 bctl = map_blend_factor(bl.src_rgb) |
@@ -1218,9 +1924,14 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
             if (fb_w == 0u) { fb_w = s.width; fb_h = s.height; }
         } else {
             pm4_set_context_reg(emit, cb_reg + 0x10u /*INFO*/, 0u);
-            pm4_set_context_reg(emit, kCtxCbBlend0Control + i * 4u, 0u);
+            // dual-source blending: MRT1 carries the second colour of target 0
+            const bool src1 = i == 1u && dual;
+            if (src1) shader_mask |= spi_comp_mask(fs->col_fmt >> 4 & 0xFu) << 4;
+            pm4_set_context_reg(emit, kCtxCbBlend0Control + i * 4u, src1 ? 1u << 30 : 0u);
         }
     }
+    // no colour export at all hangs with dual-source blending (radeonsi)
+    if (dual && !(fs->mrt_mask & 3u)) target_mask = 0u;
     const uint32_t bcol[4] = {
         f32_bits(st.blend_color[0]), f32_bits(st.blend_color[1]),
         f32_bits(st.blend_color[2]), f32_bits(st.blend_color[3]),
@@ -1229,13 +1940,27 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     pm4_set_context_reg(emit, kCtxCbTargetMask, target_mask);
     pm4_set_context_reg(emit, kCtxCbShaderMask, shader_mask);
     pm4_set_context_reg(emit, kCtxSpiShaderColFormat, fs->mrt_mask ? fs->col_fmt : 0u);
-    pm4_set_context_reg(emit, kCtxCbColorControl, (1u << 4) | (0xCCu << 16)); // NORMAL + COPY ROP
+    // Stoney's RB+ takes dual-source blending without its optimizations (DISABLE_DUAL_QUAD, SX_MRTn_BLEND_OPT 0)
+    const bool rbplus = d->device_id == 0x98E4u;
+    pm4_set_context_reg(emit, kCtxCbColorControl, (1u << 4) | (0xCCu << 16) | (rbplus && dual ? 1u : 0u));
+    if (rbplus && dual) pm4_set_context_reg(emit, kCtxSxMrt0BlendOpt, 0u), pm4_set_context_reg(emit, kCtxSxMrt0BlendOpt + 4u, 0u);
 
     // 5. Depth & Stencil Buffer (DB_Z_INFO + DB_STENCIL_INFO + DB_DEPTH_CONTROL)
     const bool has_zs = st.zs.valid() && (st.ds.depth_test || st.ds.depth_write || st.ds.stencil);
     if (has_zs) {
         GcnZsLayout l;
-        zs_surf_layout(st.zs, l); // checked by pipe_draw_supported
+        GcnMsLayout ml;
+        const bool ms_zs = ms_surf_layout(d, st.zs, ml);
+        if (ms_zs) {
+            // 2D macro tiles: the tile modes' splits, the bank fields of the depth's macro tile mode for both planes
+            l.stencil = ml.stencil, l.db_fmt = ml.db_fmt;
+            l.pitch_px = ml.c.pitch, l.height_px = ml.c.height;
+            const uint64_t first = ms_base(d, st.zs.mem.vram, ml) - d->vram_mc_base - st.zs.mem.vram;
+            l.z_off = first + uint64_t{st.zs.layer} * ml.c.slice_bytes;
+            l.s_off = first + ml.s_off + uint64_t{st.zs.layer} * ml.s.slice_bytes;
+        } else {
+            zs_surf_layout(st.zs, l); // checked by pipe_draw_supported
+        }
         if (st.zs.driver_zs) gcn_zs_seen(d, st.zs.mem.vram, st.zs.fmt, st.zs.width, st.zs.height, st.zs.pitch);
         const bool is_z24s8 = l.stencil;
         const uint32_t pitch_tile = l.pitch_px >> 3, height_tile = l.height_px >> 3;
@@ -1244,11 +1969,15 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         const uint32_t zslice = (pitch_tile * height_tile > 0u) ? (pitch_tile * height_tile - 1u) : 0u;
         const uint64_t db_mc = d->vram_mc_base + st.zs.mem.vram;
         const uint32_t zbase = static_cast<uint32_t>((db_mc + l.z_off) >> 8);
-        pm4_set_context_reg(emit, 0x2803Cu, 0u); // DB_DEPTH_INFO
-        pm4_set_context_reg(emit, kCtxDbZInfo, l.db_fmt | (kGcnDbTileModeIndex << 20));
+        const uint32_t ns = static_cast<uint32_t>(__builtin_ctz(st.zs.samples));
+        auto split = [d](uint32_t index) { return (gcn_tile_mode(d, index) >> 11 & 7u) << 13; }; // TILE_SPLIT
+        pm4_set_context_reg(emit, 0x2803Cu, ms_zs ? gcn_db_depth_info_2d(d, ml.c) : gcn_db_depth_info(d)); // DB_DEPTH_INFO
+        pm4_set_context_reg(emit, kCtxDbZInfo, ms_zs ? l.db_fmt | ns << 2 | split(ml.c.tile_index) // NUM_SAMPLES
+                                                     : l.db_fmt | (kGcnDbTileModeIndex << 20));
         if (is_z24s8) {
             const uint32_t sbase = static_cast<uint32_t>((db_mc + l.s_off) >> 8);
-            pm4_set_context_reg(emit, kCtxDbStencilInfo, 1u | (kGcnDbTileModeIndex << 20)); // STENCIL_8
+            pm4_set_context_reg(emit, kCtxDbStencilInfo, ms_zs ? 1u | split(ml.s.tile_index)
+                                                               : 1u | (kGcnDbTileModeIndex << 20)); // STENCIL_8
             pm4_set_context_reg(emit, kCtxDbStencilReadBase, sbase);
             pm4_set_context_reg(emit, kCtxDbStencilWriteBase, sbase);
         } else {
@@ -1258,7 +1987,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         pm4_set_context_reg(emit, kCtxDbZWriteBase, zbase);
         pm4_set_context_reg(emit, kCtxDbDepthSize, (zp8 & 0x7FFu) | ((zh8 & 0x7FFu) << 11));
         pm4_set_context_reg(emit, kCtxDbDepthSlice, zslice & 0x3FFFFFu);
-        pm4_set_context_reg(emit, kCtxDbDepthView, 0u);
+        pm4_set_context_reg(emit, kCtxDbDepthView, st.zs.layers > 1u ? (st.zs.layers - 1u) << 13 : 0u); // SLICE_MAX
         if (fb_w == 0u) { fb_w = st.zs.width; fb_h = st.zs.height; }
 
         uint32_t db_ctl = 0u;
@@ -1301,6 +2030,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     uint32_t count_ctl = d->gen == GcnGen::kSi ? 1u : 0u; // ZPASS_INCREMENT_DISABLE; ZPASS_ENABLE = 0 from CIK
     if (st.count_samples)
         count_ctl = d->gen == GcnGen::kSi ? 2u : 2u | 1u << 8 | 1u << 24 | 1u << 28; // + ZPASS, SLICE_EVEN / ODD
+    if (st.count_samples) count_ctl |= static_cast<uint32_t>(__builtin_ctz(P::target_samples(st))) << 4; // SAMPLE_RATE
     pm4_set_context_reg(emit, kCtxDbCountControl, count_ctl);
 
     // 6. Viewport, Clip Space, Scissor, Rasterizer/Culling
@@ -1322,7 +2052,8 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     pm4_set_context_reg(emit, kCtxPaScVportZmax0, f32_bits(zmax));
     pm4_set_context_reg(emit, kCtxPaClVteCntl, 0x0000043Fu); // enable X/Y/Z viewport scale+offset, divide by W, VTX_W0_FMT=1 (1/W)
     uint32_t clip_cntl = (half_z ? (1u << 19) : 0u) |
-                         (depth_clamp ? ((1u << 26) | (1u << 27)) : 0u);
+                         (depth_clamp ? ((1u << 26) | (1u << 27)) : 0u) |
+                         ((st.rs.flags & abi::kPipeRsDiscard) ? (1u << 22) : 0u); // DX_RASTERIZATION_KILL
     pm4_set_context_reg(emit, kCtxPaClClipCntl, clip_cntl);
 
     uint32_t su_sc = 0u;
@@ -1369,9 +2100,13 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         pm4_set_context_reg(emit, kCtxPaScLineStipple, st.rs.line_pattern | ((st.rs.line_factor - 1u) & 0xFFu) << 16 |
                                                            (per_line ? 1u : 2u) << 29); // AUTO_RESET_CNTL
     }
-    pm4_set_context_reg(emit, kCtxPaScModeCntl0, stipple ? 1u << 2 : 0u); // LINE_STIPPLE_ENABLE
+    const bool msaa = P::target_samples(st) > 1u && (st.rs.flags & abi::kPipeRsMultisample);
+    pm4_set_context_reg(emit, kCtxPaScModeCntl0, (stipple ? 1u << 2 : 0u) | (msaa ? 1u : 0u)); // LINE_STIPPLE, MSAA_ENABLE
+    emit_msaa(d, st, st.blend[0], st.ncolor && st.color[0].valid() && P::fmt_is_integer(st.color[0].fmt));
     // the stipple needs SWITCH_ON_EOP (and WD_SWITCH_ON_EOP from CIK)
-    const uint32_t ia_multi = 0x7Fu | (stipple ? (1u << 17) | (d->gen != GcnGen::kSi ? 1u << 20 : 0u) : 0u);
+    // PARTIAL_VS_WAVE_ON with a GS on GFX8, which radeonsi needs on Tonga, Fiji and Polaris against a hang
+    const uint32_t ia_multi = 0x7Fu | (stipple ? (1u << 17) | (d->gen != GcnGen::kSi ? 1u << 20 : 0u) : 0u) |
+                              (gs && d->gen == GcnGen::kVi ? 1u << 16 : 0u);
     if (d->gen == GcnGen::kCik) pm4_set_uconfig_reg(emit, kUcIaMultiVgtParam, ia_multi);
     else pm4_set_context_reg(emit, kCtxIaMultiVgtParam, ia_multi);
     // FLAT_SHADE inputs take the provoking vertex; point sprites replace PT_SPRITE_TEX inputs by (s, t, 0, 1)
@@ -1404,12 +2139,17 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     // 7. SPI Varying Routing (VS exports -> FS inputs)
     const uint32_t vs_ec = (vs->num_params > 0u) ? (vs->num_params - 1u) : 0u;
     pm4_set_context_reg(emit, kCtxSpiVsOutConfig, vs_ec << 1);
-    const uint32_t pos_fmt = 4u |
-                             (vs->writes_point_size ? (4u << 4) : 0u) |
-                             ((vs->clip_dist_mask & 0x0Fu) ? (4u << 8) : 0u) |
-                             ((vs->clip_dist_mask & 0xF0u) ? (4u << 12) : 0u);
+    // position exports come packed: 4COMP for each of them
+    uint32_t pos_fmt = 0u;
+    for (uint32_t i = 0u; i < vs->pos_exports && i < 4u; ++i) pos_fmt |= 4u << (i * 4u);
     pm4_set_context_reg(emit, kCtxSpiShaderPosFormat, pos_fmt);
-    const uint32_t vs_out_cntl = (st.rs.clip_mask & 0xFFu) | (vtx_psize ? (1u << 16) : 0u); // USE_VTX_POINT_SIZE
+    // USE_VTX_POINT_SIZE, USE_VTX_RENDER_TARGET_INDX on layered targets, VS_OUT_MISC_VEC_ENA and _SIDE_BUS_ENA,
+    // VS_OUT_CCDIST0/1_VEC_ENA (radeonsi si_get_vs_out_cntl)
+    const bool misc = vs->writes_point_size || vs->writes_layer;
+    const uint32_t vs_out_cntl = (st.rs.clip_mask & 0xFFu) | (vtx_psize ? 1u << 16 : 0u) |
+                                 (vs->writes_layer && layered_targets(st) ? 1u << 18 : 0u) |
+                                 (misc ? 1u << 21 | 1u << 24 : 0u) | ((vs->clip_dist_mask & 0x0Fu) ? 1u << 22 : 0u) |
+                                 ((vs->clip_dist_mask & 0xF0u) ? 1u << 23 : 0u);
     pm4_set_context_reg(emit, kCtxPaClVsOutCntl, vs_out_cntl);
     pm4_set_context_reg(emit, kCtxSpiPsInControl, fs->num_params & 0x3Fu);
     const uint32_t ps_in_ena = (1u << 1) | // PERSP_CENTER_ENA (v0, v1)
@@ -1438,8 +2178,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     }
 
     // 8. Bind VS & PS Shaders + User Data SGPRs
-    if (vs->uses_scratch || fs->uses_scratch)
-        pm4_set_context_reg(emit, kCtxSpiTmpringSize, d->scratch_waves | (d->scratch_wave_bytes >> 10) << 12);
+    if (lane) pm4_set_context_reg(emit, kCtxSpiTmpringSize, d->scratch_waves | (d->scratch_wave_bytes >> 10) << 12);
     const uint64_t vs_mc = (d->vram_mc_base + vs->code_off) >> 8;
     // si_shader_encode_vgprs / _sgprs: allocated registers in granules of 4 VGPRs and 8 SGPRs, minus one
     const uint32_t vs_vgpr_blk = (vs->num_vgprs > 0u) ? ((vs->num_vgprs - 1u) >> 2) : 0u;
@@ -1448,12 +2187,14 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         static_cast<uint32_t>(vs_mc & 0xFFFFFFFFu),
         static_cast<uint32_t>(vs_mc >> 32),
         (vs_vgpr_blk & 0x3Fu) | ((vs_sgpr_blk & 0xFu) << 6) | (0xC0u << 12) | (1u << 21) /*DX10_CLAMP*/ |
-            (vs->uses_instance_id ? (3u << 26) : 0u),
-        (7u << 1) | (vs->uses_scratch ? 1u : 0u), // USER_SGPR = 7 (s[0:1]=vtab, s[2:3]=vs_cb, s[4:5]=vs_tex,
-                                                   // s[6]=base_instance), SCRATCH_EN: wave offset in s7
+            (vs->uses_instance_id ? 3u << 24 : vs->vs_primid ? 2u << 24 : 0u), // VGPR_COMP_CNT: INSTANCE_ID in v3, VSPrimID v2
+        // USER_SGPR (vtab, vs_cb, vs_tex, base_instance), SCRATCH_EN, SO_BASEn_EN and SO_EN: streamout config,
+        // write index and buffer offsets follow the user SGPRs, then the scratch wave offset
+        (kGcnVsUserSgprs << 1) | (vs->uses_scratch ? 1u : 0u) |
+            (vs->so_nbuf ? ((1u << vs->so_nbuf) - 1u) << 8 | 1u << 12 : 0u),
     };
     pm4_set_sh_reg_seq(emit, kShSpiPgmLoVs, vs_pgm, 4u);
-    const uint32_t vs_ud[7] = {
+    const uint32_t vx_ud[7] = {
         static_cast<uint32_t>(vtab_mc & 0xFFFFFFFFu),
         static_cast<uint32_t>(vtab_mc >> 32),
         static_cast<uint32_t>(vs_cb_mc & 0xFFFFFFFFu),
@@ -1462,7 +2203,15 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         static_cast<uint32_t>(vs_tex_mc >> 32),
         dr.base_instance,
     };
-    pm4_set_sh_reg_seq(emit, kShSpiUserDataVs0, vs_ud, 7u);
+    if (gs) { // the copy shader takes its table only
+        const uint32_t cp_ud[7] = {static_cast<uint32_t>(cvtab_mc), static_cast<uint32_t>(cvtab_mc >> 32), 0u, 0u, 0u, 0u, 0u};
+        pm4_set_sh_reg_seq(emit, kShSpiUserDataVs0, cp_ud, 7u);
+        gs_program(d, vx, gs, vx_ud, gstab_mc, gs_cb_mc, gs_tex_mc, emit);
+    } else {
+        pm4_set_sh_reg_seq(emit, kShSpiUserDataVs0, vx_ud, 7u);
+        pm4_set_context_reg(emit, kCtxVgtGsMode, vs->vs_primid ? 1u : 0u); // VSPrimID needs GS SCENARIO_A
+    }
+    pm4_set_context_reg(emit, kCtxVgtPrimitiveIdEn, vs->vs_primid ? 1u : 0u);
 
     const uint64_t ps_mc = (d->vram_mc_base + fs->code_off) >> 8;
     const uint32_t ps_vgpr_blk = (fs->num_vgprs > 0u) ? ((fs->num_vgprs - 1u) >> 2) : 0u;
@@ -1486,6 +2235,9 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         f32_bits(fc.scale),
     };
     pm4_set_sh_reg_seq(emit, kShSpiUserDataPs0, ps_ud, 6u);
+
+    if (st.so.nbuf) so_begin(d, st, so_pos, emit);
+    else if (st.count_prims) pm4_set_context_reg(emit, kCtxVgtStrmoutConfig, 1u); // primitives generated, no buffers
 
     // 9. Issue Draw (Indexed or Non-Indexed)
     bool prim_ok = false;
@@ -1520,6 +2272,10 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         emit(0x2u); // DI_SRC_SEL_AUTO_INDEX
     }
 
+    if (st.so.nbuf) so_end(d, st, so_pos, emit);
+    if (gs) gs_reset(emit); // later draws, blits and the 2D path run VS and PS only
+    else if (st.count_prims) pm4_set_context_reg(emit, kCtxVgtStrmoutConfig, 0u);
+
     // Defer CB+DB flush across back-to-back draws to the same render target, but kick the CP
     // ring every ~2048 dwords so the GPU overlaps execution with CPU command generation.
     if (((d->ring_wptr - d->ring_committed_wptr) & kRingMaskDw) >= 2048u) gcn_ring_commit(d);
@@ -1535,7 +2291,8 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
 // Passthrough VS, then FS (export formats follow the targets through fs_for_targets)
 enum MetaSh : uint32_t {
     kMetaVs, kMetaEmpty, kMetaClear, kMetaFetch, kMetaSample,
-    kMetaFetchZ, kMetaSampleZ, kMetaDetileZS, kMetaStencilBit, kMetaClampGroups,
+    kMetaFetchZ, kMetaSampleZ, kMetaDetileZS, kMetaStencilBit,
+    kMetaFetchMs, kMetaFetchMsZ, kMetaStencilBitMs, kMetaResolve2, kMetaResolve4, kMetaResolve8, kMetaClampGroups,
 };
 static_assert(kMetaClampGroups + 1u == kGcnMetaShaders);
 
@@ -1598,6 +2355,40 @@ S::Module meta_module(MetaSh id) {
         m.emit(S::Op::kAnd, S::rdst(s, 1), S::rsrc(s), S::csrc(0, 0, S::swz_rep(1)));
         m.emit(S::Op::kIEq, S::rdst(s, 1), S::rsrc(s), S::msrc(m.imm_u(0, 0, 0, 0)));
         m.emit(S::Op::kKill, S::Dst{}, S::rsrc(s));
+        return m;
+    }
+    if (id >= kMetaFetchMs && id <= kMetaResolve8) { // multisampled sources: TXF of the samples (k2DMS)
+        const uint32_t c = m.temp(), t = m.temp(), sum = m.temp();
+        m.sampler(0, S::TexTarget::k2DMS);
+        meta_coords(m, c);
+        auto txf = [&](uint32_t dst) {
+            S::Inst& f = m.emit(S::Op::kTxf, S::rdst(dst), S::rsrc(c), S::rsrc(c, S::swz_rep(2)));
+            f.unit = 0, f.target = S::TexTarget::k2DMS;
+        };
+        if (id >= kMetaResolve2) { // the average of all samples
+            const uint32_t n = 2u << (id - kMetaResolve2);
+            for (uint32_t i = 0u; i < n; ++i) {
+                m.emit(S::Op::kMov, S::rdst(c, 4), S::msrc(m.imm_u(0, 0, i, 0)));
+                txf(i ? t : sum);
+                if (i) m.emit(S::Op::kAdd, S::rdst(sum), S::rsrc(sum), S::rsrc(t));
+            }
+            const float k = 1.0f / static_cast<float>(n);
+            m.emit(S::Op::kMul, S::odst(m.output(S::Sem::kColor)), S::rsrc(sum), S::msrc(m.imm_f(k, k, k, k)));
+            return m;
+        }
+        m.cbuf(0, 1); // x: the sample; stencil bits: y shift, z bit
+        m.emit(S::Op::kMov, S::rdst(c, 4), S::csrc(0, 0, S::swz_rep(0)));
+        txf(t);
+        if (id == kMetaStencilBitMs) {
+            m.emit(S::Op::kUShr, S::rdst(t, 1), S::rsrc(t), S::csrc(0, 0, S::swz_rep(1)));
+            m.emit(S::Op::kAnd, S::rdst(t, 1), S::rsrc(t), S::csrc(0, 0, S::swz_rep(2)));
+            m.emit(S::Op::kIEq, S::rdst(t, 1), S::rsrc(t), S::msrc(m.imm_u(0, 0, 0, 0)));
+            m.emit(S::Op::kKill, S::Dst{}, S::rsrc(t));
+        } else if (id == kMetaFetchMsZ) {
+            m.emit(S::Op::kMov, S::odst(m.output(S::Sem::kDepth), 1), S::rsrc(t, S::swz_rep(0)));
+        } else {
+            m.emit(S::Op::kMov, S::odst(m.output(S::Sem::kColor)), S::rsrc(t));
+        }
         return m;
     }
     if (id == kMetaClear) {
@@ -1724,6 +2515,30 @@ uint8_t float_to_unorm8(float v) {
 bool pipe_clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
     GcnDev* d = gcn_dev(self);
     if (!d->ring_ready) return no(d, "no command ring");
+    // layered targets: every layer is cleared, one rectangle each
+    uint32_t layers = st.zs.valid() ? st.zs.layers : 1u;
+    for (uint32_t i = 0u; i < st.ncolor; ++i)
+        if (st.color[i].valid() && st.color[i].layers > layers) layers = st.color[i].layers;
+    if (layers > 1u) {
+        P::Surface col[P::kMaxTargets], zs = st.zs;
+        for (uint32_t i = 0u; i < P::kMaxTargets; ++i) col[i] = st.color[i];
+        bool ok = true;
+        for (uint32_t k = 0u; ok && k < layers; ++k) {
+            auto one = [k](P::Surface& t, const P::Surface& f) {
+                t = f;
+                if (!f.valid() || f.layers <= 1u) return;
+                if (k >= f.layers) t = P::Surface{};
+                else if (!f.pitch || f.tex_width) t.layer = f.layer + k, t.layers = 1u; // levels in a chain
+                else t.mem = {f.mem.vram + k * f.layer_stride, f.layer_stride}, t.layers = 1u;
+            };
+            for (uint32_t i = 0u; i < st.ncolor; ++i) one(st.color[i], col[i]);
+            one(st.zs, zs);
+            ok = pipe_clear_hook(self, st, c);
+        }
+        for (uint32_t i = 0u; i < P::kMaxTargets; ++i) st.color[i] = col[i];
+        st.zs = zs;
+        return ok;
+    }
     const ColorViews views(st);
     const bool nomask = (c.mask & abi::kPipeClearNoMasks) != 0u;
     const char* need_sw = nullptr; // why the clear runs on the CPU: targets the 3D engine cannot render to
@@ -1750,7 +2565,7 @@ bool pipe_clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
     const bool cs = st.zs.valid() && (c.mask & abi::kPipeClearStencil) && P::fmt_has_stencil(st.zs.fmt) && swmask;
     GcnZsLayout l;
     uint32_t zs_val = FbDev::kPipeNoReasonVal;
-    const char* zs_why = (cd || cs) ? zs_refusal(st.zs, l, zs_val) : nullptr;
+    const char* zs_why = (cd || cs) ? zs_refusal(d, st.zs, l, zs_val) : nullptr;
     // Only linear depth may be cleared by the CPU; the DB layout is the GPU's alone
     if (zs_why && db_layout(st.zs)) return no(d, zs_why, zs_val);
     if (need_sw || zs_why) {
@@ -1842,11 +2657,10 @@ bool pipe_clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
 
 bool pipe_write_hook(FbDev* self, uint64_t dst, const void* data, uint32_t bytes) {
     GcnDev* d = gcn_dev(self);
-    if (!d->base.pixels || dst > d->base.vram_bytes || bytes > d->base.vram_bytes - dst) return false;
+    volatile uint8_t* p = gcn_mem_cpu(d, dst, bytes);
+    if (!p) return false;
     if (bytes == 0u) return true;
     if (d->ring_ready) gcn_wait_idle(self);
-    auto* p = reinterpret_cast<volatile uint8_t*>(
-        reinterpret_cast<uintptr_t>(d->base.pixels) + static_cast<size_t>(dst));
     const auto* s = static_cast<const uint8_t*>(data);
     const uint32_t dw = ((dst & 3u) == 0u) ? (bytes >> 2) : 0u;
     if (dw > 0u) {
@@ -1866,8 +2680,7 @@ bool pipe_write_hook(FbDev* self, uint64_t dst, const void* data, uint32_t bytes
 bool pipe_copy_hook(FbDev* self, uint64_t dst, uint64_t src, uint64_t bytes) {
     GcnDev* d = gcn_dev(self);
     if (bytes == 0u) return true;
-    if (dst > d->base.vram_bytes || src > d->base.vram_bytes ||
-        bytes > d->base.vram_bytes - dst || bytes > d->base.vram_bytes - src) return false;
+    if (!gcn_mem_gpu(d, dst, bytes) || !gcn_mem_gpu(d, src, bytes)) return false;
     if (!d->ring_ready || bytes > 0xFFFFFFFFu) return false;
     gcn_pipe_flush_rt(d);
     if (!gcn_emit_dma_copy(d, d->vram_mc_base + dst, d->vram_mc_base + src, static_cast<uint32_t>(bytes))) {
@@ -1890,8 +2703,8 @@ const char* blit_draw_refusal(const P::Surface& ds, const P::Surface& ss, uint32
     if (depth) {
         if (ss.fmt != ds.fmt) return val = pipe_ev(ss.fmt), "depth blit between formats";
         if (!is_draw_depth(ds.fmt)) return val = pipe_ev(ds.fmt), "depth blit format";
-        if (const char* why = zs_refusal(ds, l, val)) return why;
-        if (db_layout(ss) && zs_refusal(ss, l, val)) return "depth blit source layout";
+        if (const char* why = zs_refusal(nullptr, ds, l, val)) return why;
+        if (db_layout(ss) && zs_refusal(nullptr, ss, l, val)) return "depth blit source layout";
     } else if (!map_cb_fmt(ds.fmt).valid || map_cb_fmt(ds.fmt).internal) {
         return val = pipe_ev(ds.fmt), "blit destination format";
     }
@@ -2060,7 +2873,7 @@ bool zs_read(GcnDev* d, const P::Surface& ss, uint32_t x, uint32_t y, uint32_t w
              size_t dpitch) {
     GcnZsLayout l;
     uint32_t val = FbDev::kPipeNoReasonVal;
-    if (const char* why = zs_refusal(ss, l, val)) return no(d, why, val);
+    if (const char* why = zs_refusal(nullptr, ss, l, val)) return no(d, why, val);
     if (uint64_t{x} + w > ss.width || uint64_t{y} + h > ss.height) return no(d, "depth read region");
     // Z32FS8: words of both planes, the stencil plane's after the depth plane's
     const uint32_t bpp = P::fmt_info(ss.fmt).bytes, pitch_px = (w + 63u) & ~63u, planes = bpp / 4u ? bpp / 4u : 1u;
@@ -2097,7 +2910,7 @@ bool zs_write(GcnDev* d, const P::Surface& ds, uint32_t x, uint32_t y, uint32_t 
               size_t spitch) {
     GcnZsLayout l;
     uint32_t val = FbDev::kPipeNoReasonVal;
-    if (const char* why = zs_refusal(ds, l, val)) return no(d, why, val);
+    if (const char* why = zs_refusal(nullptr, ds, l, val)) return no(d, why, val);
     if (uint64_t{x} + w > ds.width || uint64_t{y} + h > ds.height) return no(d, "depth write region");
     const uint32_t bpp = P::fmt_info(ds.fmt).bytes, pitch = (w * bpp + 255u) & ~255u;
     const uint32_t band = zs_band_rows(d, pitch, h);
@@ -2155,6 +2968,7 @@ namespace {
 
 void hw_vram_free_hook(FbDev* self, uint64_t vram_off, uint64_t bytes) {
     GcnDev* d = gcn_dev(self);
+    so_forget(d, vram_off, uint64_t{vram_off} + bytes);
     for (size_t i = 0u; i < d->zs_seen.size();) {
         if (d->zs_seen[i].vram >= vram_off && d->zs_seen[i].vram < uint64_t{vram_off} + bytes) {
             d->zs_seen[i] = d->zs_seen.back();
@@ -2188,15 +3002,14 @@ volatile uint8_t* col_rows(GcnDev* d, const P::Texture& t, uint32_t level, uint3
                            uint32_t w, uint32_t h, uint32_t& pitch) {
     GcnTexLevel l;
     const uint32_t lw = t.width >> level ? t.width >> level : 1u, lh = t.height >> level ? t.height >> level : 1u;
-    if (!d->base.pixels || !t.driver_layout || !col_chain(t) || !col_chain_level(t, level, layer, l) ||
-        x > lw || w > lw - x || y > lh || h > lh - y || t.mem.vram + t.mem.size > d->base.vram_bytes)
+    volatile uint8_t* base = gcn_mem_cpu(d, t.mem.vram, t.mem.size);
+    if (!base || !t.driver_layout || !col_chain(t) || !col_chain_level(t, level, layer, l) ||
+        x > lw || w > lw - x || y > lh || h > lh - y)
         return nullptr;
     const uint32_t bpe = P::fmt_info(t.fmt).bytes, blk = tex_blk(t.fmt);
     if ((x | y) % blk) return nullptr;
     pitch = l.pitch_px * bpe;
-    return reinterpret_cast<volatile uint8_t*>(reinterpret_cast<uintptr_t>(d->base.pixels) +
-                                               static_cast<size_t>(t.mem.vram + l.off) + size_t{y / blk} * pitch +
-                                               x / blk * bpe);
+    return base + static_cast<size_t>(l.off) + size_t{y / blk} * pitch + x / blk * bpe;
 }
 
 bool pipe_tex_write_hook(FbDev* self, const P::Texture& tex, uint32_t level, uint32_t layer, uint32_t x, uint32_t y,
@@ -2253,7 +3066,7 @@ bool zs_blit(GcnDev* d, const P::Surface& ds, const P::Rect& dr, const P::Surfac
     if (db_layout(ds) && P::fmt_has_stencil(ds.fmt)) {
         GcnZsLayout l;
         uint32_t val = FbDev::kPipeNoReasonVal;
-        if (const char* why = zs_refusal(ds, l, val)) return handled = true, no(d, why, val);
+        if (const char* why = zs_refusal(nullptr, ds, l, val)) return handled = true, no(d, why, val);
         if (!db_layout(ss) && ((ss.mem.vram & 255u) || (ss.pitch & 255u))) return false;
         handled = true;
         const float tc[4] = {static_cast<float>(sr.x + (mirror_x ? sr.w : 0u)),
@@ -2268,13 +3081,12 @@ bool zs_blit(GcnDev* d, const P::Surface& ds, const P::Rect& dr, const P::Surfac
     handled = true;
     const uint32_t bpp = P::fmt_info(ds.fmt).bytes;
     const uint32_t dpitch = ds.pitch ? ds.pitch : ds.width * bpp;
-    if (uint64_t{dr.x} + dr.w > ds.width || uint64_t{dr.y} + dr.h > ds.height ||
-        ds.mem.vram + uint64_t{dpitch} * (dr.y + dr.h) > d->base.vram_bytes)
+    volatile uint8_t* const base = gcn_mem_cpu(d, ds.mem.vram, uint64_t{dpitch} * (dr.y + dr.h));
+    if (uint64_t{dr.x} + dr.w > ds.width || uint64_t{dr.y} + dr.h > ds.height || !base)
         return no(d, "blit destination region");
     gpu::Vec<uint8_t> tmp;
     if (!tmp.resize(size_t{sr.w} * sr.h * bpp)) return no(d, "out of memory");
     if (!zs_read(d, ss, sr.x, sr.y, sr.w, sr.h, tmp.data(), size_t{sr.w} * bpp)) return false;
-    auto* base = reinterpret_cast<volatile uint8_t*>(const_cast<uint32_t*>(d->base.pixels)) + ds.mem.vram;
     for (uint32_t i = 0u; i < dr.h; ++i) {
         const uint8_t* srow = tmp.data() + size_t{mirror_y ? dr.h - 1u - i : i} * sr.w * bpp;
         volatile uint8_t* drow = base + size_t{dr.y + i} * dpitch + size_t{dr.x} * bpp;
@@ -2287,6 +3099,121 @@ bool zs_blit(GcnDev* d, const P::Surface& ds, const P::Rect& dr, const P::Surfac
 }
 
 } // namespace
+
+// --- Blits of multisampled surfaces (pipe_blit_region): unscaled; to one sample the average of the colour samples
+// (integer formats, depth and stencil take sample 0), from one sample to all samples, between equal counts sample by
+// sample through the sample mask ---
+P::TexBinding ms_binding(const P::Surface& s, P::PipeFmt f, bool stencil) {
+    P::TexBinding tb;
+    tb.tex.mem = s.mem, tb.tex.fmt = f, tb.tex.target = abi::PipeTexTarget::k2DMS;
+    tb.tex.width = s.tex_width, tb.tex.height = s.tex_height, tb.tex.depth = s.depth, tb.tex.samples = s.samples;
+    tb.tex.driver_layout = true, tb.tex.driver_zs = stencil, tb.tex.first_layer = s.layer, tb.tex.layers = 1u;
+    tb.samp.wrap[0] = tb.samp.wrap[1] = tb.samp.wrap[2] = abi::PipeWrap::kClampToEdge;
+    tb.samp.min = tb.samp.mag = abi::PipeFilter::kNearest;
+    tb.samp.mip = abi::PipeMipFilter::kNone, tb.samp.min_lod = tb.samp.max_lod = 0.0f;
+    return tb;
+}
+P::PipeFmt depth_plane_fmt(P::PipeFmt f) { return f == P::PipeFmt::kZ32FloatS8X24Uint ? P::PipeFmt::kZ32Float : f; }
+
+// Depth and stencil of sample `sample` of ss (single-sampled: its texel) into the samples smask (0: all) of ds
+bool ms_zs_copy(GcnDev* d, const P::Surface& ds, const P::Rect& dr, const P::Surface& ss, const float tc[4],
+                uint32_t aspects, uint32_t sample, uint32_t smask) {
+    const bool ms = ss.samples > 1u;
+    P::TexBinding zv, sv;
+    uint32_t shift = 0u;
+    if (ms) zv = ms_binding(ss, depth_plane_fmt(ss.fmt), false), sv = ms_binding(ss, P::PipeFmt::kR8Uint, true);
+    else shift = zs_views(ss, zv, sv);
+    auto pass = [&](MetaSh fs, const P::TexBinding* tex, uint32_t kind, uint32_t bit) {
+        P::State* st = meta_state(d);
+        if (!st) return no(d, "out of memory");
+        const uint32_t cb[4] = {ms ? sample : shift, ms ? shift : 1u << bit, 1u << bit, 0u};
+        st->vs = reinterpret_cast<P::Shader*>(meta_shader(d, kMetaVs));
+        st->fs = reinterpret_cast<P::Shader*>(meta_shader(d, fs));
+        st->zs = ds;
+        if (smask) st->rs.flags |= abi::kPipeRsMultisample, st->ms.mask = smask;
+        if (kind == 0u) {
+            st->ds.depth_test = st->ds.depth_write = true;
+            st->ds.depth_func = abi::PipeCompare::kAlways;
+        } else { // 1: stencil to 0, 2: set the bit where the source has it
+            st->ds.stencil = true;
+            P::Stencil& f = st->ds.front;
+            f.func = abi::PipeCompare::kAlways;
+            f.fail = f.zfail = abi::PipeStencilOp::kKeep, f.zpass = abi::PipeStencilOp::kReplace;
+            f.ref = kind == 1u ? 0u : 0xFFu, f.mask = 0xFFu, f.writemask = kind == 1u ? 0xFFu : static_cast<uint8_t>(1u << bit);
+            st->ds.back = f;
+        }
+        if (tex) st->tex[1][0] = *tex;
+        st->cb[1][0].cpu = reinterpret_cast<const uint8_t*>(cb), st->cb[1][0].bytes = 16u;
+        return rect_draw(d, *st, dr, ds.width, ds.height, 0.0f, tc);
+    };
+    if ((aspects & abi::kPipeBlitDepth) && !pass(ms ? kMetaFetchMsZ : kMetaFetchZ, &zv, 0u, 0u)) return false;
+    if (!(aspects & abi::kPipeBlitStencil) || !P::fmt_has_stencil(ds.fmt)) return true;
+    if (!pass(kMetaEmpty, nullptr, 1u, 0u)) return false;
+    for (uint32_t bit = 0u; bit < 8u; ++bit)
+        if (!pass(ms ? kMetaStencilBitMs : kMetaStencilBit, &sv, 2u, bit)) return false;
+    return true;
+}
+
+// Colour of sample `sample` of ss (resolve: the average with fs kMetaResolve*) into the samples smask (0: all) of ds
+bool ms_color_copy(GcnDev* d, const P::Surface& ds, const P::Rect& dr, const P::Surface& ss, const float tc[4],
+                   MetaSh fs, uint32_t sample, uint32_t smask) {
+    P::State* st = meta_state(d);
+    if (!st) return no(d, "out of memory");
+    // sRGB copies of one format move the encoded words
+    const bool raw = ds.fmt == ss.fmt && P::fmt_info(ss.fmt).srgb && fs == kMetaFetchMs;
+    const P::PipeFmt f = !raw ? ss.fmt : ss.fmt == P::PipeFmt::kB8G8R8A8Srgb ? P::PipeFmt::kB8G8R8A8Unorm
+                                                                             : P::PipeFmt::kR8G8B8A8Unorm;
+    const uint32_t cb[4] = {sample, 0u, 0u, 0u};
+    st->vs = reinterpret_cast<P::Shader*>(meta_shader(d, kMetaVs));
+    st->fs = reinterpret_cast<P::Shader*>(meta_shader(d, fs));
+    st->color[0] = ds, st->ncolor = 1u;
+    if (raw) st->color[0].fmt = f;
+    if (smask) st->rs.flags |= abi::kPipeRsMultisample, st->ms.mask = smask;
+    st->tex[1][0] = ms_binding(ss, f, false);
+    st->cb[1][0].cpu = reinterpret_cast<const uint8_t*>(cb), st->cb[1][0].bytes = 16u;
+    return rect_draw(d, *st, dr, ds.width, ds.height, 0.0f, tc);
+}
+
+bool pipe_blit_region_hook(FbDev* self, const P::Surface& ds, const P::Surface& ss, const P::Blit& b) {
+    GcnDev* d = gcn_dev(self);
+    if (ds.samples <= 1u && ss.samples <= 1u) return false; // pipe_blit
+    if (!d->ring_ready) return no(d, "no command ring");
+    if (!P::unscaled(b)) return no(d, "scaled multisampled blit");
+    if (ds.samples > 1u && ss.samples > 1u && ds.samples != ss.samples) return no(d, "multisampled blit between sample counts");
+    const bool depth = P::fmt_info(ds.fmt).kind == P::kDepth;
+    if (depth != (P::fmt_info(ss.fmt).kind == P::kDepth) || (depth && ds.fmt != ss.fmt))
+        return no(d, "multisampled blit between formats", pipe_ev(ss.fmt));
+    if (!depth && P::fmt_is_integer(ds.fmt) != P::fmt_is_integer(ss.fmt))
+        return no(d, "blit between integer and other formats", pipe_ev(ss.fmt));
+    GcnMsLayout ml;
+    if (ss.samples > 1u && !ms_surf_layout(d, ss, ml)) return no(d, "multisampled blit source layout");
+    if (ds.samples > 1u && !ms_surf_layout(d, ds, ml)) return no(d, "multisampled blit destination layout");
+    if (ds.samples <= 1u && (depth ? !db_layout(ds) : (ds.mem.vram & 255u) != 0u))
+        return no(d, depth ? "multisampled depth resolve into linear depth" : "blit destination alignment");
+    const P::BlitSpan x = P::blit_span(b, 0u, ds.width, ss.width), y = P::blit_span(b, 1u, ds.height, ss.height);
+    if (x.empty() || y.empty()) return true;
+    const P::Rect dr{x.p0, y.p0, x.p1 - x.p0, y.p1 - y.p0};
+    const float tc[4] = {x.s0, y.s0, x.s1, y.s1};
+    gcn_pipe_flush_rt(d);
+    const uint32_t aspects = b.mask & (abi::kPipeBlitDepth | abi::kPipeBlitStencil);
+    if (ss.samples <= 1u || ds.samples <= 1u) { // every sample of the destination, or sample 0 / the average of the source
+        if (depth) return ms_zs_copy(d, ds, dr, ss, tc, aspects, 0u, 0u);
+        if (!(b.mask & abi::kPipeBlitColor)) return true;
+        if (ss.samples <= 1u) {
+            const P::Rect sr{static_cast<uint32_t>(x.s0 < x.s1 ? x.s0 : x.s1), static_cast<uint32_t>(y.s0 < y.s1 ? y.s0 : y.s1),
+                             dr.w, dr.h};
+            return blit_draw(d, ds, dr, ss, sr, abi::PipeFilter::kNearest, x.s0 > x.s1, y.s0 > y.s1);
+        }
+        const MetaSh fs = P::fmt_is_integer(ss.fmt) ? kMetaFetchMs : static_cast<MetaSh>(kMetaResolve2 + __builtin_ctz(ss.samples) - 1);
+        return ms_color_copy(d, ds, dr, ss, tc, fs, 0u, 0u);
+    }
+    for (uint32_t i = 0u; i < ss.samples; ++i) {
+        const bool ok = depth ? ms_zs_copy(d, ds, dr, ss, tc, aspects, i, 1u << i)
+                              : !(b.mask & abi::kPipeBlitColor) || ms_color_copy(d, ds, dr, ss, tc, kMetaFetchMs, i, 1u << i);
+        if (!ok) return false;
+    }
+    return true;
+}
 
 bool pipe_blit_hook(FbDev* self, const P::Surface& dsurf, const P::Rect& dr,
                     const P::Surface& ssurf, const P::Rect& sr, abi::PipeFilter filter, bool mirror_x, bool mirror_y) {
@@ -2560,7 +3487,8 @@ bool pipe_dispatch_hook(FbDev* self, P::State& st, const P::Dispatch& dp) {
     GcnPipeShader* clamp = indirect ? meta_shader(d, kMetaClampGroups) : nullptr;
     if (indirect && !clamp) return false;
     if (cs->uses_scratch && !scratch_ring(d, cs->scratch_lane_bytes)) return no(d, "scratch space", cs->scratch_lane_bytes);
-    if (!code_resident(d, cs, clamp) || (clamp && !code_resident(d, clamp, cs))) return no(d, "shader pool full");
+    GcnPipeShader* const set[2] = {cs, clamp};
+    if (!code_resident(d, set, 2u)) return no(d, "shader pool full");
     uint64_t img_mc = 0u;
     if (!build_img_table(d, st, cs, img_mc)) return false;
     gcn_pipe_flush_rt(d); // rendered targets the shader reads
@@ -2604,11 +3532,14 @@ constexpr uint32_t kQueryFence = kQueryRbs * 16u;
 constexpr uint32_t kQuerySlot = 512u;
 constexpr uint32_t kQueryPage = 4096u;
 
+// Primitive queries (radeonsi): SAMPLE_STREAMOUTSTATS writes {storage needed, written} of stream 0, 64 bits
+// each with bit 63 set, at the start of the slot and 16 bytes further; generated needs STREAMOUT_0_EN in draws
 struct GcnQuery {
     gpu::Vec<GcnQSlot> pend; // ended intervals whose writes are outstanding
     GcnQSlot open{};
     bool active = false;
     bool fence = false;
+    int8_t prims = -1; // dword of the count in a SAMPLE_STREAMOUTSTATS record: 0 generated, 2 written
     uint64_t total = 0;
 };
 GcnQuery* gq(P::Query* q) { return reinterpret_cast<GcnQuery*>(q); }
@@ -2654,11 +3585,82 @@ bool query_pages_release(GcnDev* d) {
     return true;
 }
 
+bool emit_fence(GcnDev* d, const GcnQSlot& s);
+
+// The slot keeping the write position of a stream buffer range: the range's own when appending, else one
+// replacing those of overlapping ranges, which the draw starts over; the others return after an EOP fence
+// GL moves the range of every draw without a GS: the least recently drawn ranges beyond kSoPosKeep go, so
+// appending to them is refused
+constexpr uint32_t kSoPosKeep = 64u;
+bool so_position(GcnDev* d, uint64_t start, uint64_t end, bool append, uint64_t& off) {
+    int64_t keep = -1;
+    const uint32_t use = ++d->so_serial;
+    for (size_t i = 0; i < d->so_pos.size();) {
+        GcnDev::SoPos& p = d->so_pos[i];
+        if (append && p.start == start) return p.use = use, off = p.slot.off, true;
+        if (append || !(p.start < end && start < p.end)) {
+            ++i;
+            continue;
+        }
+        if (keep < 0) {
+            p.start = start, p.end = end, p.use = use, keep = static_cast<int64_t>(i++);
+            continue;
+        }
+        if (!d->qorphans.reserve(d->qorphans.size() + 1u) || !emit_fence(d, p.slot)) return no(d, "stream output position");
+        (void)d->qorphans.push(p.slot);
+        p = d->so_pos.back(), d->so_pos.pop();
+    }
+    if (keep >= 0) return off = d->so_pos[static_cast<size_t>(keep)].slot.off, true;
+    if (append) return no(d, "stream output appended to nothing");
+    if (d->so_pos.size() >= kSoPosKeep) {
+        size_t old = 0;
+        for (size_t i = 1; i < d->so_pos.size(); ++i)
+            if (static_cast<int32_t>(d->so_pos[i].use - d->so_pos[old].use) < 0) old = i;
+        if (!d->qorphans.reserve(d->qorphans.size() + 1u) || !emit_fence(d, d->so_pos[old].slot))
+            return no(d, "stream output position");
+        (void)d->qorphans.push(d->so_pos[old].slot);
+        d->so_pos[old] = d->so_pos.back(), d->so_pos.pop();
+    }
+    GcnDev::SoPos p{start, end, {}, use};
+    if (!d->so_pos.reserve(d->so_pos.size() + 1u) || !slot_alloc(d, p.slot)) return no(d, "stream output position");
+    (void)d->so_pos.push(p);
+    off = p.slot.off;
+    return true;
+}
+bool so_appendable(const GcnDev* d, uint64_t start) {
+    for (const GcnDev::SoPos& p : d->so_pos)
+        if (p.start == start) return true;
+    return false;
+}
+// Positions in freed memory: the slots return once the GPU is done with them
+void so_forget(GcnDev* d, uint64_t start, uint64_t end) {
+    bool idle = false;
+    for (size_t i = 0; i < d->so_pos.size();) {
+        if (!(d->so_pos[i].start < end && start < d->so_pos[i].end)) {
+            ++i;
+            continue;
+        }
+        if (!idle && d->ring_ready) gcn_wait_idle(&d->base), idle = true;
+        (void)d->qfree.push(d->so_pos[i].slot.off); // reserved with the page
+        d->so_pos[i] = d->so_pos.back();
+        d->so_pos.pop();
+    }
+}
+
 bool emit_zpass(GcnDev* d, uint64_t off) {
     if (!gcn_ring_wait_space(d, 4u)) return false;
     const uint64_t mc = d->vram_mc_base + off;
     gcn_ring_emit(d, pm4_type3(kPm4EventWrite, 3u));
     gcn_ring_emit(d, kEventZpassDone | 1u << 8);
+    gcn_ring_emit(d, static_cast<uint32_t>(mc));
+    gcn_ring_emit(d, static_cast<uint32_t>(mc >> 32) & 0xFFFFu);
+    return true;
+}
+bool emit_streamstats(GcnDev* d, uint64_t off) {
+    if (!gcn_ring_wait_space(d, 4u)) return false;
+    const uint64_t mc = d->vram_mc_base + off;
+    gcn_ring_emit(d, pm4_type3(kPm4EventWrite, 3u));
+    gcn_ring_emit(d, kEventSampleStreamoutStats | 3u << 8);
     gcn_ring_emit(d, static_cast<uint32_t>(mc));
     gcn_ring_emit(d, static_cast<uint32_t>(mc >> 32) & 0xFFFFu);
     return true;
@@ -2671,10 +3673,11 @@ bool emit_fence(GcnDev* d, const GcnQSlot& s) {
 }
 
 P::Query* query_create_hook(FbDev* self, abi::PipeQueryType type) {
-    if (type != abi::PipeQueryType::kSamplesPassed && type != abi::PipeQueryType::kFence)
+    using T = abi::PipeQueryType;
+    if (type != T::kSamplesPassed && type != T::kFence && type != T::kPrimsGenerated && type != T::kPrimsWritten)
         return no(gcn_dev(self), "query type", pipe_ev(type)), nullptr;
     GcnQuery* q = gpu::make<GcnQuery>();
-    if (q) q->fence = type == abi::PipeQueryType::kFence;
+    if (q) q->fence = type == T::kFence, q->prims = type == T::kPrimsGenerated ? 0 : type == T::kPrimsWritten ? 2 : -1;
     return reinterpret_cast<P::Query*>(q);
 }
 
@@ -2695,7 +3698,8 @@ bool query_begin_hook(FbDev* self, P::Query* hq) {
     if (q->active || !q->pend.reserve(q->pend.size() + 1u)) return no(d, "query open");
     if (q->fence) return q->active = true;
     if (!slot_alloc(d, q->open)) return no(d, "query memory");
-    if (!emit_zpass(d, q->open.off)) return (void)d->qfree.push(q->open.off), no(d, "no command ring");
+    if (!(q->prims < 0 ? emit_zpass(d, q->open.off) : emit_streamstats(d, q->open.off)))
+        return (void)d->qfree.push(q->open.off), no(d, "no command ring");
     gcn_ring_commit(d);
     return q->active = true;
 }
@@ -2705,7 +3709,8 @@ bool query_end_hook(FbDev* self, P::Query* hq) {
     GcnQuery* q = gq(hq);
     if (!q->active || !d->ring_ready) return false;
     if (q->fence && !slot_alloc(d, q->open)) return no(d, "query memory");
-    if ((!q->fence && !emit_zpass(d, q->open.off + 8u)) || !emit_fence(d, q->open)) return no(d, "no command ring");
+    const bool sample = q->fence || (q->prims < 0 ? emit_zpass(d, q->open.off + 8u) : emit_streamstats(d, q->open.off + 16u));
+    if (!sample || !emit_fence(d, q->open)) return no(d, "no command ring");
     gcn_ring_commit(d);
     q->active = false;
     (void)q->pend.push(q->open); // reserved at begin
@@ -2724,9 +3729,13 @@ bool query_result_hook(FbDev* self, P::Query* hq, bool wait, uint64_t& value) {
                 continue;
             }
             volatile uint32_t* p = qmem(d, s.off);
-            for (uint32_t rb = 0; !q->fence && rb < kQueryRbs; ++rb) {
-                auto u64 = [&](uint32_t w) { return abi::le32_to_cpu(p[w]) | uint64_t{abi::le32_to_cpu(p[w + 1u])} << 32; };
+            auto u64 = [&](uint32_t w) { return abi::le32_to_cpu(p[w]) | uint64_t{abi::le32_to_cpu(p[w + 1u])} << 32; };
+            for (uint32_t rb = 0; !q->fence && q->prims < 0 && rb < kQueryRbs; ++rb) {
                 const uint64_t b = u64(rb * 4u), e = u64(rb * 4u + 2u);
+                if ((b >> 63) && (e >> 63)) q->total += e - b;
+            }
+            if (q->prims >= 0) {
+                const uint64_t b = u64(static_cast<uint32_t>(q->prims)), e = u64(static_cast<uint32_t>(q->prims) + 4u);
                 if ((b >> 63) && (e >> 63)) q->total += e - b;
             }
             (void)d->qfree.push(s.off);
@@ -2758,6 +3767,7 @@ void gcn_pipe_attach(GcnDev* d) {
     b.pipe_dispatch       = pipe_dispatch_hook;
     b.pipe_clear          = pipe_clear_hook;
     b.pipe_blit           = pipe_blit_hook;
+    b.pipe_blit_region    = pipe_blit_region_hook;
     b.pipe_zs_size        = pipe_zs_size_hook;
     b.pipe_tex_size       = pipe_tex_size_hook;
     b.pipe_tex_write      = pipe_tex_write_hook;

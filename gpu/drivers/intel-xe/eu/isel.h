@@ -61,7 +61,7 @@ private:
     Vec<Flow> flow;
     uint32_t top_guards = 0, ret_v = kNoV;
     // FS payload
-    uint32_t bary_reg[6] = {}, src_depth_reg = 0, src_w_reg = 0;
+    uint32_t bary_reg[6] = {}, src_depth_reg = 0, src_w_reg = 0, pos_reg = 0, mask_reg = 0;
     // temp arrays in scratch memory: components in mask, interleaved by lane
     struct ScratchArray {
         uint32_t first, len, base; // base: byte offset within the thread's scratch space
@@ -79,7 +79,7 @@ private:
     Vec<Pulled> pulled;
     // VUE written: output index per slot, header fields
     Vec<uint32_t> vue_out;
-    uint32_t point_out = kNoV, layer_out = kNoV;
+    uint32_t point_out = kNoV, layer_out = kNoV, view_out = kNoV;
     // geometry shaders
     struct GsVertexIn { // an input vec4 of a vertex
         uint32_t input, vertex, rel;
@@ -171,6 +171,11 @@ private:
     Opnd resp(Opnd r, uint32_t comp, Type t) const; // component comp of a response
     void sample(const SamplerMsg& s, const Vec<Opnd>& arg, Opnd res[4], uint32_t mask, bool sat, uint32_t dw2 = 0);
     void plan_vue();
+    uint32_t bary_mode(const gpu::shader::Io& io) const;
+    Opnd interpolated(uint32_t input, uint32_t comp, const Opnd* x, const Opnd* y); // x and y per 8 channels
+    void interpolate(const gpu::shader::Inst& in);
+    Opnd sample_id();
+    void sample_offsets(Opnd xy[2]); // position of the sample in the pixel
     const char* place_attrs(); // at: attribute of each input
     Vec<uint32_t> attr_at;
     Opnd vue_comp(uint32_t slot, uint32_t comp);

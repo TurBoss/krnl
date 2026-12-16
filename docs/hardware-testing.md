@@ -11,8 +11,7 @@ console and remote reset.
   submodule builds its own compiler (`git submodule update --init rivr`).
 - **Command:** `make ARCH=<arch> all`. `all` is the default goal; `ARCH` defaults to `riscv64`.
   Architectures: `x86_64`, `x86`, `aarch64`, `riscv64`, `mips64`, `ppc64`, `ppc`, `sparc64`.
-  All of them build. In QEMU `sparc64` traps early in the kernel entry code and `ppc64` stops after
-  `cons-srv` starts; the self-tests pass on the others. GXemul lacks the MIPS IV `MOVF`/`MOVT`
+  All of them build and the self-tests pass in QEMU, except on `mips64`: GXemul lacks the MIPS IV `MOVF`/`MOVT`
   instructions, which ends the `mips64` run at `cxxtest`.
 - **Variables:**
   - `INTERACTIVE=1`: boot to the shell instead of running the built-in self-tests and powering off.
@@ -108,8 +107,20 @@ Drivers report bring-up progress and failures on the console (`[nv-tesla] ...`).
 ### Remote login
 
 `rshd` gives a full shell over telnet when the kernel command line carries `rshd.password=`
-(`docs/remote-login.md`). This machine's PXE entry passes no command line, so the serial console is
-the access path until that entry is changed.
+(`docs/remote-login.md`). This machine's PXE entry passes `rshd.password=test`, and it is reached at
+192.168.1.56:2323. With `HW_HOST=<host>[:port]` (port 2323, password `RSHD_PASSWORD` or `test`) the scripts
+use rshd instead of the serial console:
+
+```
+HW_HOST=192.168.1.56 scripts/hw-gpu-up.sh <tag>
+HW_HOST=192.168.1.56 scripts/hw-serial.sh 30 "cat /dev/fb0/ctl"
+```
+
+- hw-cycle.sh waits for the rshd login after the reset and keeps `/dev/klog` as the boot log.
+- hw-gpu-up.sh waits for `/dev/fb0` instead of gpu-srv's console line.
+- Driver and server messages (`[nv-tesla] ...`, `[gpu-srv] ...`) go to the console only, not to telnet or
+  `/dev/klog`: a lost GPU channel is not seen over telnet.
+- The shell prompt is `$ ` instead of `krnl$ `; `HW_UNTIL` works as before.
 
 ### The DG1 machine
 
@@ -171,3 +182,27 @@ The firmware leaves the 4 GiB BAR unassigned; the kernel places it and logs ever
   while it transmits.
 - Text files and reports are read to their end: the shell's `cat`, `dmesg` and `lspci` loop over the
   read offset, which the kernel and the servers honour.
+
+## Kernel Faults on x86
+
+A fault the kernel cannot continue from is printed on the console and stops that CPU:
+
+```
+[hal] KERNEL FAULT: page fault (14) cpu=0
+  rip=0000007770000000 image=000000001c7ea000 error=0000000000000010 cr2=0000007770000000
+  ...
+  stack:
+```
+
+- This covers faults in the kernel, double faults, NMIs and machine checks (`hal/common/x86_fault.h`). On x86_64 the
+  last three have a stack of their own, on x86 the double fault does.
+- `rip` minus `image` is the offset in the kernel image of x86_64, which UEFI loads anywhere. The stack words are
+  raw; those in the range of the image are mostly return addresses.
+- Only the first fault is printed, another CPU that faults meanwhile just stops.
+- `machine check left from before this boot` at the start is an error the CPU kept over the reset. Firmware may
+  clear it, so a missing line proves nothing.
+- A reset without any line came from outside the CPU: the chipset, a watchdog, the power supply, or an error on the
+  PCI Express link.
+
+In QEMU the faults can be raised from outside: `mce 0 2 0xbe00000000000135 5 0x1000 0x8c` and `nmi` in the monitor,
+page and double faults by setting `$rip` and `$rsp` in gdb while a CPU is in the kernel.

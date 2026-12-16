@@ -137,6 +137,8 @@ struct BootInfo {
     VirtAddr dev_vbase = 0;    // Per-process device-mapping VA window for PCI BARs / framebuffers
     size_t   dev_vsize = 0;    // (0 = none, the kernel then carves device mappings from the user window)
     PhysAddr pci_io_phys = 0;  // Memory window onto PCI I/O space (0 = port instructions or none)
+    PhysAddr pci_mem_phys = 0; // CPU address of PCI memory address 0
+    uint32_t call_frame = 0;   // bytes above its stack pointer that a called function may use, by the ABI
     uintptr_t phys_map_base = 0; // Kernel direct-map base for physical RAM (0 = identity, KSEG0 on mips64)
     PhysAddr acpi_lapic_base = 0;  // ACPI MADT Local APIC physical base (or 0)
     PhysAddr acpi_ioapic_base = 0; // ACPI MADT IOAPIC physical base (or 0)
@@ -232,6 +234,8 @@ struct HalOps {
     // console server owns the UART. Null when the console is serial only.
     void (*console_write_screen)(const char* str, size_t len);
     uint64_t (*timer_now)();
+    // What timer_now reads, and why not something better; can change while running, the time does not jump then.
+    const char* (*clock_source)() = nullptr;
     void (*timer_set_next)(uint64_t deadline_ticks);
     uint64_t (*rtc_read_epoch)();
     void (*register_callbacks)(const KernelCallbacks* callbacks);
@@ -246,7 +250,7 @@ struct HalOps {
     // Physical-memory byte copy (for ELF loading into non-active aspaces) & user-VA copy.
     void (*phys_write)(PhysAddr pa, const void* src, size_t len);
     void (*phys_zero)(PhysAddr pa, size_t len);
-    // Makes all CPUs fetch code changed with phys_write; null where that needs nothing more.
+    // Makes all CPUs fetch the code now in memory; null where the hardware does that.
     void (*icache_sync)(PhysAddr pa, size_t len) = nullptr;
     bool (*copy_from_user)(void* dst, VirtAddr src_user, size_t len);
     bool (*copy_to_user)(VirtAddr dst_user, const void* src, size_t len);
@@ -288,6 +292,9 @@ struct HalOps {
     bool (*aspace_query_page)(AspaceId aspace, VirtAddr va, PhysAddr* out_pa, uint32_t* out_flags) = nullptr;
     uint64_t (*rtc_unix_secs)() = nullptr;
     uint32_t (*pci_route_irq)(uint8_t bus, uint8_t slot, uint8_t func, uint8_t pin, uint8_t legacy_irq) = nullptr;
+    // Interrupt number of an input of the interrupt controller, 0 when it has none; and how the input works.
+    IrqId (*irq_of_line)(uint32_t line) = nullptr;
+    void (*irq_set_mode)(IrqId irq, bool level, bool active_low) = nullptr;
     // Message signalled interrupts of a started CPU; false when it has none left.
     bool (*msi_alloc)(CpuId cpu, MsiRoute* out) = nullptr;
     void (*msi_free)(IrqId irq) = nullptr;

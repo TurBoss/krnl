@@ -68,10 +68,15 @@ big, and fragments IPv4 without the DF bit. There is no NAT and no packet filter
 | `/net/tcp/clone`, `/net/tcp/N/{ctl,data,listen,local,remote}` | TCP connections |
 | `/net/udp/clone`, `/net/udp/N/*`, `/net/udp/datagram` | UDP conversations and datagram sockets |
 
+`irq <line> wakeups <n> missed <m>` in the interface state: how often an interrupt ended a wait of `net-srv`, and how
+often a wait of at least 50 ms timed out although a frame was there. After three missed ones without an interrupt between
+them the card is polled every 10 ms, which `polled` behind the counters shows. The next interrupt that comes with a frame
+ends that.
+
 - `connect addr!port[!localport]` takes IPv4 and IPv6 (`[fd00::1]!80`). `announce port` listens on both.
   `nonblock` and `block` set how a connection waits.
 - A read of no bytes from `data` or `listen` consumes nothing and answers 1 when there is something to read;
-  a write of no bytes to `data` does the same for room to write. libc and rivr build `poll` on it.
+  a write of no bytes to `data` does the same for room to write. rivr builds `poll` on it, libc uses [kPoll](poll.md).
 - These files have no size. `kStat` reports them as kind 4 (`include/abi/ring.h`), so that a reader does not
   stop at a size of 0.
 

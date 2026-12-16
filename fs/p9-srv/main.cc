@@ -553,11 +553,17 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
                 bool opened = false;
                 bool is_dir = false;
+                const bool exclusive = abi::must_create(msg.file_offset);
+                if (exclusive) p9_flags |= 0x80u; // O_EXCL of 9P2000.L
+                reply_status = abi::kErrNoEnt;
                 if (dev.p9_walk(kP9RootFid, pfid, pdata, rlen)) {
                     uint32_t mode = 0;
                     dev.p9_getattr(pfid, &mode, nullptr, nullptr);
                     is_dir = ((mode & 0xF000u) == 0x4000u);
-                    if (dev.p9_lopen(pfid, is_dir ? 0u : p9_flags)) {
+                    if (exclusive) {
+                        dev.p9_clunk(pfid);
+                        reply_status = abi::kErrExists;
+                    } else if (dev.p9_lopen(pfid, is_dir ? 0u : p9_flags)) {
                         opened = true;
                     } else {
                         dev.p9_clunk(pfid);
@@ -574,9 +580,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         }
                     }
                 }
-                if (!opened) {
-                    reply_status = abi::kErrNoEnt;
-                } else {
+                if (opened) {
                     g_fids[slot].used = true;
                     g_fids[slot].is_dir = is_dir;
                     g_fids[slot].p9_fid = pfid;

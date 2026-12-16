@@ -7,6 +7,7 @@
 #include "acpi/client/value.h"
 #include "acpi/core/aml_util.h"
 #include "acpi/core/events.h"
+#include "acpi/core/pci_routes.h"
 #include "user/common/klog.h"
 #include "user/common/read_all.h"
 #include "user/common/shm_map.h"
@@ -49,6 +50,7 @@ struct Service {
     void run_init(Node* from);
     void connect(Node* from, Space space);
     void find_ec();
+    void route_interrupts();
 
     int32_t open(const abi::IpcMsg& msg);
     int32_t read(File& f, const abi::IpcMsg& msg, const uint8_t** data);
@@ -204,6 +206,30 @@ void Service::find_ec() {
     });
 }
 
+// Hands the interrupt routes of the PCI buses to the kernel.
+void Service::route_interrupts() {
+    usr::Vec<abi::PciIrqRoute> routes;
+    Text problems, l;
+    const bool complete = pci_routes(aml, hw.machine(), routes, problems);
+    for (const char c : problems) {
+        if (c != '\n') {
+            l.push(c);
+            continue;
+        }
+        log(l);
+        l.clear();
+    }
+    l.clear();
+    if (!complete) return add_text(l, "out of memory for the interrupt routes"), log(l);
+    if (routes.empty()) return;
+    const int32_t n = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(routes.data()),
+                                                         static_cast<uint32_t>(routes.size() * sizeof(abi::PciIrqRoute)), abi::kDevMapPciRoutes, 14));
+    num(l, routes.size()), add_text(l, " interrupt routes");
+    if (n >= 0) add_text(l, ", used by "), num(l, static_cast<uint64_t>(n)), add_text(l, " PCI functions");
+    else add_text(l, ", the kernel cannot use them");
+    log(l);
+}
+
 // "acpi=tables" leaves the hardware to the firmware.
 bool tables_only(const usr::Vec<char>& cmdline) {
     static constexpr char kWord[] = "acpi=tables";
@@ -246,6 +272,7 @@ void Service::start() {
         find_ec();
         if (hw.ec.present()) connect(hw.ec.node, kEmbeddedControl);
     }
+    route_interrupts();
     if (ours) (void)events.enable();
 
     each_device(aml, aml.root(), [this](Node*, uint32_t) { ++device_count; });
@@ -491,7 +518,7 @@ void Service::serve() {
     int32_t drivers = -1;
     for (uint32_t i = 0; i < 200 && drivers < 0; ++i) {
         drivers = usr::p9_open(ring, "/dev/drivers", abi::kOpenWrite);
-        if (drivers < 0) (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 20, 24));
+        if (drivers < 0) usr::sleep_ms(ring, 20);
     }
     if (started && drivers >= 0) (void)usr::write(ring, drivers, "acpi", 4);
     // Data goes through the client's shared memory, the message holds only the status.

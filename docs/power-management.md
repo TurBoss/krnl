@@ -42,14 +42,15 @@ wait, so a service can look at the load periodically without waking an idle mach
 ```
 state0 C1 latency_us=2 residency_us=2
 state1 C2 latency_us=100 residency_us=300
-cpu0 busy_us=48211 idle_us=18206144 wake=324 C1=51/90ms C2=273/18116ms
+cpu0 busy_us=48211 idle_us=18206144 brief_us=5120 wake=324 C1=51/90ms C2=273/18116ms
 ```
 
-`busy_us` and `idle_us` include the current sleep, so two reads give the load of each CPU.
+`busy_us` and `idle_us` include the current sleep, so two reads give the load of each CPU. `brief_us` is the part of
+`idle_us` from idle periods under 200 us.
 
 A driver adds a state by writing an `abi::IdleStateSpec` there (superuser).
 
-Boot options on x86: `nomwait` uses `HLT` only, `mwait` uses `MWAIT` although CPUID does not list its states
+Boot options on x86 (see `timekeeping.md` for the clock): `nomwait` uses `HLT` only, `mwait` uses `MWAIT` although CPUID does not list its states
 (QEMU).
 
 ## CPU speed
@@ -91,6 +92,13 @@ how much it could use. The higher need of the last two intervals counts, so one 
 A domain follows its busiest CPU. APERF and MPERF correct the load of a CPU above its nominal speed. They are only
 read on CPUs that were busy for a quarter of the interval: a read is an IPI, which would wake an idle one.
 
+Two CPUs that wait for each other in turns, such as a program and a service, are each idle a part of the time, although a
+higher speed would shorten the whole exchange. So idle periods under 200 us (`brief_us`) count as busy, unless the
+preference is above 128.
+
+The decision comes up to 30 ms late, or 40 ms from complete idleness. Work that is over before runs at the old speed, and so do
+short benchmarks: compare them at preference 0.
+
 An idle machine is not woken for it. Once all CPUs are at the lowest speed, only new load can change anything, so the
 driver waits with a lazy timeout. The load until then is of an unknown length, so a short interval of 10 ms follows before
 the next decision. At preference 0 the speed is fixed and the driver has no timeout at all.
@@ -113,6 +121,7 @@ A wrong voltage can damage a K8 or K10, so there are two checks:
 
 - `_CPC` with autonomous selection through a PCC channel has run on a Zen 2 (see Measurements). `_PSS`, K8 stepping and `_CPC` with
   the governor have not run on real hardware yet.
+- Firmware may describe a CPU twice. The first object counts for the speed control.
 - Processors with a string as `_UID` are not matched with their local APIC, so they have no speed control. Idle states still work.
 - PCC subspace types 3 to 5 and functional fixed hardware other than the allowed MSRs are refused, also on ARM.
 - 64-bit kernels without HPET use the cycle counter as the clock. `_PSS` is not used there on CPUs whose counter follows the speed.
@@ -133,13 +142,48 @@ A wrong voltage can damage a K8 or K10, so there are two checks:
   path was tested by turning CPUs off and on again at its entry.
 - HWP and the CPPC registers have not run on real hardware yet.
 
+## Power and idle states: `powerstat`
+
+```sh
+powerstat             # over 5 s
+powerstat 30 4        # four times 30 s
+powerstat -u          # the raw counters
+```
+
+It shows the power of the package, the cores and graphics in watts, the share of time in each idle state of the package and the cores, and the
+deepest package state the firmware allows. "other" is the time in C0 and C1. The counters are read before and after and nothing runs in
+between, so the measurement wakes no CPU. With a remote shell open, its own traffic counts.
+
+`intel-power` (`hwmon/drivers/intel-power`) reads the registers. Supported are the client CPUs of Sandy Bridge, Ivy Bridge and Haswell; which
+counters and which codes of the limit they have follows Linux's `turbostat` and `rapl`. Package C8 to C10 exist on Haswell ULT only. The
+energy counters have 32 bits: at 15 W they start over after about 70 minutes, and a longer measurement would be wrong. Only the superuser
+may read them, because precise energy values tell what other programs compute.
+
+`scripts/test-cpu-power.cc` checks the registers of each CPU against the filter of the kernel. QEMU has none of the counters.
+
 ## Measurements
 
-x86_64 in QEMU, 4 CPUs, booted to the shell: about 60 wakeups per second in total, 340 before
-`rshd` and the network server waited for a connection instead of asking for one.
+x86_64 in QEMU, 4 CPUs, graphical terminal, USB keyboard and USB network adapter, idle: about 20 wakeups per
+second in total. There were 1870 while services and programs looked for input at fixed intervals.
 
-The same with 2 CPUs (KVM), idle at the shell for 22 s: 893 wakeups with autonomous `_CPC`, where the driver has no timeout, 1087 with `_PSS` and the
-governor, and 2622 with an ordinary timeout in its place.
+What still wakes an idle machine:
+
+| Source | Interval |
+|--------|----------|
+| `net-srv`: link state and timers (`net/net-srv/iface.cc`) | 500 ms |
+| `usb-srv`: root ports of UHCI, OHCI and EHCI controllers; xHCI reports changes itself | 250 ms |
+| `cons-srv`: UART, until its first interrupts have arrived | 1 s |
+| `usb-srv`: a USB controller without a working interrupt, while transfers wait on it | 10 ms |
+
+`usb-srv` tests the interrupt of a controller with three transfers when it finds the first device there. Before that, a
+keyboard nobody used or a controller without devices had it look every 10 ms: 87 wakeups per second, now 4 (QEMU q35,
+EHCI with two UHCI companions).
+
+`/proc/cpuidle` counts the wakeups of each CPU (`wake=`), `/proc/perf` the switches to each task. A remote shell that
+reads them adds wakeups of its own.
+
+Before these changes, with 2 CPUs (KVM), idle at the text shell for 22 s: 893 wakeups with autonomous `_CPC`, where the
+driver has no timeout, 1087 with `_PSS` and the governor, and 2622 with an ordinary timeout in its place.
 
 Zen 2 with 32 CPUs (the DG1 machine), one boot, `_CPC` through PCC, autonomous. The clock comes from a chain of dependent additions
 over about 0.2 s, in MHz:

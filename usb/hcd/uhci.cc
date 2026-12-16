@@ -198,7 +198,7 @@ int32_t uhci_control_xfer(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint16_t ma
     // 3. STATUS TD
     const uint8_t st_pid = (len > 0u && dir_in) ? kPidOut : kPidIn;
     d->dma->tds[n].link     = 1u; // Terminate
-    d->dma->tds[n].ctrl_sts = base_cs;
+    d->dma->tds[n].ctrl_sts = base_cs | kTdIoc;
     d->dma->tds[n].token    = uhci_token(st_pid, addr, 0u, 1u, 0u);
     d->dma->tds[n].buffer   = 0u;
     const size_t last_idx = n++;
@@ -423,9 +423,10 @@ bool uhci_irq_enable(UsbHcd* hcd, uint32_t irq) {
     return true;
 }
 
-void uhci_irq_ack(UsbHcd* hcd) {
-    const uint16_t sts = static_cast<uint16_t>(self(hcd)->io_base + kUhciSts);
-    outw(sts, inw(sts) & 0x001Fu);
+bool uhci_irq_ack(UsbHcd* hcd) {
+    const uint16_t sts = static_cast<uint16_t>(self(hcd)->io_base + kUhciSts), raised = inw(sts) & 0x001Fu;
+    outw(sts, raised);
+    return (raised & 3u) != 0u;
 }
 
 void uhci_stop(UsbHcd* hcd) {

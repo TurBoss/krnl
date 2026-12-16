@@ -45,7 +45,15 @@ char* read_text(Runtime& rt, const char* path, size_t* len);
 // Linux-style module parameter "<name>" or "<name>=<n>" from /proc/cmdline; def if absent.
 int32_t param(Runtime& rt, const char* name, int32_t def);
 
-// Serves the registry as text node `path`; snapshots on every read at offset 0.
+// What a text node shows.
+struct Text {
+    void (*fill)(void* ctx, Sink sink, void* out);
+    void* ctx;
+    bool root_only;
+};
+
+// Serves `path`; snapshots on every read at offset 0.
+[[noreturn]] void serve(Runtime& rt, const char* path, const Text& text);
 [[noreturn]] void serve(Runtime& rt, const char* path, Registry& reg);
 
 } // namespace hwmon::cpu

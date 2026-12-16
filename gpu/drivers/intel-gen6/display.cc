@@ -162,28 +162,15 @@ bool fenced(const Device& d, uint32_t fb) {
     return false;
 }
 
-void snb_status(FbDev* self, gpu::Vec<char>& out) {
-    const Device& d = dev(self);
-    char buf[96];
-    size_t n = usr::append_str(buf, 0, d.disp.pipe ? " pipe=B" : " pipe=A");
-    n = usr::append_str(buf, n, " scanline=");
-    n = usr::append_uint(buf, n, rd(d, reg::kScanline) & 0x1fff);
-    n = usr::append_str(buf, n, " bcs_seqno=");
-    n = usr::append_uint(buf, n, d.bcs->seqno);
-    n = usr::append_str(buf, n, d.bcs->ok ? " bcs=up" : " bcs=down");
-    (void)out.append(buf, n);
-}
-
 } // namespace
 
 // Sandy Bridge has two fixed plane/pipe pairs and a separate linear offset.
 // Keep firmware timings and accept only a verified XRGB8888 scanout that the CPU sees linear.
 bool snb_display_init(Device& d, uint32_t fb) {
     constexpr uint32_t kFormat = 0xfu << 26, kXrgb = 6u << 26, kRotate = 1u << 15;
-    constexpr uint32_t kCursorMode = 0x27;
     if (!d.width || !d.height || d.width > d.pitch / 4 || d.height > 4096 || d.width > 8192 ||
         d.pitch > 32767 || d.pte_base < 0x200000) return d.fail("display: invalid Sandy Bridge layout");
-    if (((d.rd(reg::kCurCntr) | d.rd(reg::kSnbCurBCntr)) & kCursorMode) ||
+    if (((d.rd(reg::kCurCntr) | d.rd(reg::kSnbCurBCntr)) & reg::kCurMode) ||
         ((d.rd(reg::kDvsCntr) | d.rd(reg::kDvsCntr + reg::kPipeStride)) & reg::kDspEnable))
         return d.fail("display: active cursor or sprite");
     for (uint32_t i = 0; i < 2; ++i) {
@@ -201,7 +188,6 @@ bool snb_display_init(Device& d, uint32_t fb) {
         const bool tiled = ctl & reg::kDspTiled;
         if (surface + (tiled ? 0 : rd(d, reg::kDspLinOff)) != fb) continue;
         if (tiled && (rd(d, reg::kDspOffset) || !fenced(d, fb))) return d.fail("display: tiled surface without a matching fence");
-        d.hw_status = snb_status;
         return true;
     }
     return d.fail("display: no matching Sandy Bridge plane");
@@ -229,9 +215,48 @@ bool display_make_linear(Device& d, uint32_t fb) {
     return true;
 }
 
-bool display_init(Device& d) {
+// An earlier instance of the driver may have left another surface and the cursor on, in memory that is gone.
+bool display_take(Device& d, uint32_t fb) {
     if (!d.hsw()) return d.fail("display: needs a Haswell display engine");
     if (!find_pipe(d)) return false;
+    wr(d, reg::kCurCntr, 0);
+    wr(d, reg::kCurBase, 0);
+    if ((rd(d, reg::kDspSurf) & ~(kPage - 1)) == fb || rd(d, reg::kDspOffset) || rd(d, reg::kDspCntr) & reg::kDspTiled) return true;
+    wr(d, reg::kDspSurf, fb);
+    (void)d.wait_for([&] { return rd(d, reg::kDspSurfLive) == fb; }, kFrameUs);
+    return true;
+}
+
+// What planes, sprites and cursors of all pipes read. The sprites of Sandy Bridge can scale, but none may be on there.
+bool display_used(const Device& d, gpu::Vec<GttRange>& used) {
+    bool ok = true;
+    const auto add = [&](uint64_t at, uint64_t bytes) {
+        ok = used.push({at & ~uint64_t{kPage - 1}, (at + bytes + kPage - 1) & ~uint64_t{kPage - 1}}) && ok;
+    };
+    const auto plane = [&](uint32_t r, uint32_t rows) {
+        const uint32_t ctl = d.rd(r), pitch = d.rd(r + reg::kPlaneStride) & ~63u, y = d.rd(r + reg::kPlaneOffset) >> 16;
+        const bool tiled = ctl & reg::kDspTiled;
+        if (!(ctl & reg::kDspEnable)) return;
+        const uint64_t skip = tiled ? 0 : d.hsw() ? uint64_t{y} * pitch : d.rd(r + reg::kPlaneLinOff);
+        if (tiled) rows = (rows + y + 7) & ~7u;
+        add((d.rd(r + reg::kPlaneSurf) & ~(kPage - 1)) + skip, uint64_t{pitch} * rows);
+        add((d.rd(r + reg::kPlaneLive) & ~(kPage - 1)) + skip, uint64_t{pitch} * rows);
+    };
+    // On Haswell only pipe A works without the power well.
+    const bool well = (d.rd(reg::kPowerWellBios) | d.rd(reg::kPowerWellDriver)) & reg::kPowerWellOn;
+    const uint32_t pipes = d.snb() ? 2 : d.hsw() && !well ? 1 : 3;
+    for (uint32_t i = 0; i < pipes; ++i) {
+        const uint32_t at = i * reg::kPipeStride, sprite = at + (d.snb() ? reg::kDvsCntr : reg::kSprCntr);
+        const uint32_t cur = d.snb() && i ? reg::kSnbCurBCntr : at + reg::kCurCntr, mode = d.rd(cur) & reg::kCurMode;
+        plane(at + reg::kDspCntr, (d.rd(at + reg::kPipeSrc) & 0xfff) + 1);
+        plane(sprite, (d.rd(sprite + reg::kSpriteSize) >> 16 & 0xfff) + 1);
+        const uint32_t size = (mode & 7) == 2 ? 128 : (mode & 7) == 3 ? 256 : 64;
+        if (mode) add(d.rd(cur + reg::kCurBase - reg::kCurCntr) & ~(kPage - 1), size * size * 4);
+    }
+    return ok;
+}
+
+bool display_init(Device& d) {
     Display& s = d.disp;
     const uint32_t ht = d.rd(s.trans + reg::kHtotal), vt = d.rd(s.trans + reg::kVtotal);
     s.width = (ht & 0xffff) + 1, s.height = (vt & 0xffff) + 1;
@@ -243,9 +268,6 @@ bool display_init(Device& d) {
     d.log("display: surface ", surf, " source size ", src);
     d.log("display: fitter ", d.rd(reg::kPfCtl + d.disp.pipe / reg::kPipeStride * reg::kPfStride), " watermark ", d.rd(reg::kWm0A));
     if (cntr & reg::kDspTiled) return d.fail("display: the plane shows a tiled surface");
-    // An earlier instance of the driver may have left another surface and the cursor on.
-    wr(d, reg::kCurCntr, 0);
-    wr(d, reg::kCurBase, 0);
     d.vram_bytes -= kCursorBytes; // page aligned, as the pool
     d.disp.cursor = static_cast<uint32_t>(d.vram_bytes);
     if (!show_size(d, s.width, s.height) && !show_size(d, d.width, d.height)) return d.fail("display: no mode fits");

@@ -31,7 +31,11 @@ struct HwCaps {
     bool ms_blocks = false;      // colour samples are interleaved like those of depth, 64 bits a sample at most
     bool compute = true;
     bool polygon_ids = true;     // primitive ids count quads and polygons, otherwise the triangles of them
+    uint32_t storage_range = 0;  // bytes of a storage buffer when graphics stages read them, too
     bool raw_images = false;     // images of compute shaders are raw buffers (eu::ImageAccess::bytes)
+    bool sample_shading = false; // eu::CgOptions::per_sample and what else programs take from single samples
+    bool bptc = false;           // BC6H and BC7 textures
+    bool multi_viewport = false; // several viewports, vertex shaders write the layer and viewport index
     bool gs_streams = false;     // geometry programs write stream output, vertices are URB entries of their own
 };
 const HwCaps& hw_caps(const Device& d); // of each driver
@@ -55,6 +59,14 @@ struct Batch {
     uint32_t put(const void* data, uint32_t bytes, uint32_t align);
     template <class S> void emit(const S& s) {
         if (uint32_t* p = dw(S::kLength)) s.pack(p);
+    }
+    // n elements get(0) .. get(n - 1) next to each other
+    template <class F> uint32_t states_of(uint32_t n, uint32_t align, F&& get) {
+        using S = decltype(get(0u));
+        uint32_t* p = nullptr;
+        const uint32_t off = alloc(S::kLength * 4 * n, align, &p);
+        for (uint32_t i = 0; p && i < n; ++i) get(i).pack(p + S::kLength * i);
+        return off;
     }
     template <class S> uint32_t state_of(const S& s, uint32_t align) {
         uint32_t* p = nullptr;
@@ -127,6 +139,7 @@ struct StageBind {
     HwSurf tex[eu::kMaxTexUnits];
     gpu::pipe::Sampler samp[eu::kMaxTexUnits];
     HwCbuf cb[gpu::pipe::kMaxCbufs];
+    HwCbuf buf[eu::kMaxBufs]; // storage buffers, 0 bytes: unbound
 };
 
 // Draws counting what passes them: samples, primitives after the last vertex stage, primitives streamed out
@@ -147,9 +160,8 @@ struct DrawSetup {
     HwSurf depth, stencil;
     gpu::pipe::DepthStencil ds;
     gpu::pipe::Raster rs;
-    gpu::pipe::Viewport vp;
-    bool scissor_en = false;
-    gpu::pipe::Rect scissor;
+    gpu::pipe::View view[abi::kPipeMaxViewports];
+    uint32_t views = 1;
     uint32_t fb_width = 1, fb_height = 1, samples = 1, layers = 1;
     gpu::pipe::Multisample ms;
     StageBind stage[gpu::pipe::kGfxStages];
@@ -173,6 +185,7 @@ struct DrawSetup {
     struct {
         uint64_t begin = 0, end = 0; // GPU addresses of the value before and after the draw, 0: not stored, not counted
     } count[kCountKinds];
+    bool statistics = false;              // StatisticsEnable of the windower: PS invocations show that a long draw goes on
 };
 
 // A dispatch: program, resources and workgroup counts
@@ -183,8 +196,6 @@ struct ComputeSetup {
     uint64_t indirect = 0;         // GPU address of the counts when set
     uint32_t local_size[3] = {1, 1, 1}, shared_bytes = 0;
     uint32_t driver[1 + eu::kMaxImageUnits][4] = {}; // eu::kDriverCb
-    uint32_t buf_mask = 0;         // storage buffers the program declares
-    HwCbuf buf[eu::kMaxBufs];      // 0 bytes: unbound
     struct ImageSurf {
         uint32_t bti = 0;
         HwSurf surf; // format 0 with pitch 1: RAW buffer
@@ -274,8 +285,9 @@ struct Render {
     uint32_t serial = 0;
     HwShader* empty_fs = nullptr; // bound when the pipe state has no fragment shader
     HwShader *rect_vs = nullptr, *rect_sample = nullptr, *rect_fetch = nullptr, *rect_const = nullptr,
-             *rect_mono = nullptr, *rect_zs = nullptr;
-    HwShader* rect_zs_w = nullptr;   // the same between W tiles, created on first use
+             *rect_mono = nullptr, *rect_nearest = nullptr;
+    HwShader* rect_zs[4] = {};       // + 1: between W tiles, + 2: scaled; all but the first created on first use
+    HwShader* rect_depth[2] = {};    // depth from a fetched or filtered texel, created on first use
     HwShader* rect_w[2] = {};        // texel copies from and to W tiles, created on first use
     HwShader* rect_resolve[4] = {}; // by log2(samples) - 1, created on first use
     Mem scratch[kScratchStages];  // shader scratch memory, grown on demand
@@ -434,6 +446,9 @@ bool rect_upload(Device& d, uint64_t va, uint64_t pitch, const uint8_t* data, ui
 bool rect_copies(Device& d, const CopyRect* c, uint32_t n);
 bool rect_blit(Device& d, const HwSurf& dst, const gpu::pipe::Rect& dr, const HwSurf& src, const gpu::pipe::Rect& sr,
                abi::PipeFilter f, bool integer, bool mirror_x, bool mirror_y);
+// The pixels dr of the blit b, which read inside the source. depth: into a depth buffer, from a float or UNORM view
+bool rect_blit(Device& d, const HwSurf& dst, const gpu::pipe::Rect& dr, const HwSurf& src, const gpu::pipe::Blit& b,
+               abi::PipeFilter f, bool integer, bool depth = false);
 // Average of the samples of src (filterable format): planes of a single-level array, or HwCaps::ms_blocks. A mirrored axis runs
 // from sr's far edge
 bool rect_resolve(Device& d, const HwSurf& dst, const gpu::pipe::Rect& dr, const HwSurf& src, uint32_t samples,
@@ -445,6 +460,8 @@ struct ZsCopy {
     gpu::pipe::Rect r;            // destination pixels
     uint32_t dl[2] = {}, sl[2] = {};
     int32_t scale[2] = {1, 1}, offset[2] = {}; // source pixel = scale * destination pixel + offset, scale 1 or -1
+    bool scaled = false;
+    gpu::pipe::BlitSteps steps[2]; // and this when scaled
     uint8_t mask = 0xf;
 };
 bool rect_copy_zs(Device& d, const ZsCopy& c);

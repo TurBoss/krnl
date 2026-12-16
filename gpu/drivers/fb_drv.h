@@ -57,6 +57,10 @@ struct FbDev {
     const char* hw_info = nullptr; // Driver bring-up status reported via /dev/fb0/ctl
     // Optional: appends " key=value" pairs of the current state (clocks, limits) to that line.
     void (*hw_status)(FbDev* self, gpu::Vec<char>& out) = nullptr;
+    // Optional: "set <key> <value>" written to /dev/fb0/ctl; false for a key the driver does not have.
+    bool (*hw_set)(FbDev* self, const char* key, size_t len, uint32_t value) = nullptr;
+    // Optional: no request came for a while, the driver may save power. False while the GPU still works: called again later.
+    bool (*hw_rest)(FbDev* self) = nullptr;
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t pitch = 0; // bytes per scanline
@@ -87,6 +91,8 @@ struct FbDev {
     bool (*hw_set_scanout)(FbDev* self, uint32_t vram_off, bool vsync) = nullptr;
     void (*hw_flush)(FbDev* self) = nullptr;
     void (*hw_wait_idle)(FbDev* self) = nullptr;
+    // Optional: the process ends and others get its memory: returns once the device writes to none of it.
+    void (*hw_stop)(FbDev* self) = nullptr;
     // The BO range [vram_off, vram_off + bytes) is freed after hw_wait_idle: driver copies of it must not outlive it.
     void (*hw_vram_free)(FbDev* self, uint64_t vram_off, uint64_t bytes) = nullptr;
     // Optional, replaces hw_wait_idle and hw_vram_free when a BO goes: returns once queued GPU work no longer

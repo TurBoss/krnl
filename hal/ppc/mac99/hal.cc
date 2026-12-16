@@ -8,6 +8,7 @@
 #include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
 #include "../../common/ieee1275.h"
+#include "../../common/rtc.h"
 
 extern "C" {
 extern uint8_t _kernel_end[];
@@ -279,11 +280,13 @@ void phys_write(hal::PhysAddr pa, const void* src, size_t len) {
     auto* d = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(pa));
     const auto* s = static_cast<const uint8_t*>(src);
     for (size_t i = 0; i < len; ++i) d[i] = s[i];
-    // Flush D-cache & invalidate I-cache for loaded ELF code pages on PowerPC!
+}
+
+void icache_sync(hal::PhysAddr pa, size_t len) {
     const uintptr_t start = static_cast<uintptr_t>(pa) & ~31u, end = static_cast<uintptr_t>(pa) + len;
-    for (uintptr_t a = start; a < end; a += 32) {
-        asm volatile("dcbst 0, %0; sync; icbi 0, %0" : : "r"(a) : "memory");
-    }
+    for (uintptr_t a = start; a < end; a += 32) asm volatile("dcbst 0, %0" : : "r"(a) : "memory");
+    asm volatile("sync" ::: "memory");
+    for (uintptr_t a = start; a < end; a += 32) asm volatile("icbi 0, %0" : : "r"(a) : "memory");
     asm volatile("sync; isync" ::: "memory");
 }
 
@@ -353,20 +356,9 @@ const hal::KernelCallbacks* g_callbacks = nullptr;
 TrapFrame* g_current_task = nullptr;
 hal::AspaceId g_current_aspace = hal::kInvalidAspace;
 
-// The CUDA clock is read once; later reads advance it by the timebase.
-uint64_t g_rtc_boot_secs = 0;
-uint64_t g_rtc_boot_tb = 0;
-bool g_rtc_read = false;
-
+hal::BootClock g_clock;
 uint64_t rtc_read_epoch() {
-    if (!g_rtc_read) {
-        g_rtc_boot_secs = hal::ieee1275::cuda_get_time();
-        g_rtc_boot_tb = timer_now();
-        g_rtc_read = true;
-    }
-    if (g_rtc_boot_secs == 0) return 0;
-    return g_rtc_boot_secs + abi::divmod_u64_u32(timer_now() - g_rtc_boot_tb,
-                                                 static_cast<uint32_t>(kPpcTimebaseHz), nullptr);
+    return g_clock.now(hal::ieee1275::cuda_get_time, timer_now(), static_cast<uint32_t>(kPpcTimebaseHz));
 }
 
 void register_callbacks(const hal::KernelCallbacks* callbacks) {
@@ -654,6 +646,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t of_entry) {
         .aspace_switch = aspace_switch,
         .phys_write = phys_write,
         .phys_zero = phys_zero,
+        .icache_sync = icache_sync,
         .copy_from_user = copy_from_user,
         .copy_to_user = copy_to_user,
         .task_init_context = task_init_context,
@@ -717,6 +710,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t of_entry) {
         .dev_vbase = kUserVirtBase + kUserVirtSize,
         .dev_vsize = kFbApertureSize,
         .pci_io_phys = hal::ieee1275::kUniNorthPciIo,
+        .call_frame = 8, // back chain and link register
     };
 
     kern_main(ops, boot);

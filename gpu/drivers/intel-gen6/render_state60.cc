@@ -247,11 +247,11 @@ void emit_depth(Batch& b, const HwSurf* zs) {
 void emit_viewports(Batch& b, const DrawSetup& s) {
     constexpr float kGuardband = 8192.0f;
     struct SfClip : SF_VIEWPORT, CLIP_VIEWPORT {};
-    const P::Viewport& v = s.vp;
+    const P::Viewport& v = s.view[0].vp;
     const bool clamp = s.rs.flags & abi::kPipeRsDepthClamp;
     CC_VIEWPORT cc;
     cc.MinimumDepth = clamp ? minf(v.znear, v.zfar) : 0.0f, cc.MaximumDepth = clamp ? maxf(v.znear, v.zfar) : 1.0f;
-    const auto sf = sf_viewport<SfClip>(s, kGuardband);
+    const auto sf = sf_viewport<SfClip>(s, v, kGuardband);
     T3DSTATE_VIEWPORT_STATE_POINTERS p;
     p.CLIPViewportStateChange = p.SFViewportStateChange = p.CCViewportStateChange = 1;
     p.PointertoCLIP_VIEWPORT = b.state_of(static_cast<const CLIP_VIEWPORT&>(sf), 32);
@@ -259,7 +259,7 @@ void emit_viewports(Batch& b, const DrawSetup& s) {
     p.PointertoCC_VIEWPORT = b.state_of(cc, 32);
     put_cmd(b, p);
     T3DSTATE_SCISSOR_STATE_POINTERS scp;
-    scp.ScissorRectPointer = b.state_of(scissor_rect<SCISSOR_RECT>(s, true), 64);
+    scp.ScissorRectPointer = b.state_of(scissor_rect<SCISSOR_RECT>(s.view[0], true), 64);
     put_cmd(b, scp);
 }
 
@@ -483,7 +483,7 @@ void emit_pixel(Device& d, Batch& b, const DrawSetup& s, const StageState& st) {
     put_constants<T3DSTATE_CONSTANT_PS>(b, fs.push_regs, st.push);
 
     T3DSTATE_WM x;
-    x.StatisticsEnable = s.count[kCountSamples].end != 0;
+    x.StatisticsEnable = s.statistics;
     x.KernelStartPointer0 = s.fs->ksp, x.BindingTableEntryCount = st.nbt, x.SamplerCount = sampler_count(st.nsamp);
     x._8PixelDispatchEnable = true, x.DispatchGRFStartRegisterForConstantSetupData0 = fs.grf_start;
     if (fs.simd16) { // beside SIMD8 the 16 pixel kernel is number 2

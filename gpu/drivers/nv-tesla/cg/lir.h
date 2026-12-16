@@ -83,6 +83,31 @@ private:
     LInst sink_;
 };
 
+inline bool ends_block(Kind k) { return k == Kind::kBra || k == Kind::kBrk || k == Kind::kExit; }
+
+// Per instruction uses and defs (whole vregs; tuples are one unit); partial and predicated defs also read
+template <class F> void for_uses(const Lir& L, const LInst& in, F f) {
+    for (unsigned s = 0; s < kSlots; ++s) {
+        if (in.slot[s].v == kNoV) continue;
+        const bool def = (in.defs >> s) & 1;
+        if (!def || in.partial || in.predicated()) f(in.slot[s].v);
+    }
+    for (uint32_t k = 0; k < in.imp_n; ++k) f(L.imp[in.imp_off + k]);
+}
+template <class F> void for_defs(const LInst& in, F f) {
+    for (unsigned s = 0; s < kSlots; ++s)
+        if (in.slot[s].v != kNoV && ((in.defs >> s) & 1)) f(in.slot[s].v);
+}
+
+// Blocks and per vreg block liveness (bitsets of words per block)
+struct Live {
+    Vec<uint32_t> bstart; // block first instructions, plus the code size
+    Vec<uint32_t> lin, lout;
+    size_t nb = 0, words = 0;
+};
+
+const char* liveness(const Lir& L, Live& lv);
+
 // Heap sort of indices by key (no allocation)
 template <class Key> void sort_idx(uint32_t* a, size_t n, Key key) {
     auto sift = [&](size_t i, size_t m) {
@@ -105,6 +130,17 @@ template <class Key> void sort_idx(uint32_t* a, size_t n, Key key) {
 
 // isel.cc: IR to LIR, fills the program state
 const char* select(const gpu::shader::Module& m, const G80Options& o, Lir& L, G80Program& p);
+// peep.cc: side effect free instructions whose result is never read go
+const char* drop_dead(Lir& L);
+// peep.cc: word stores to l[] in one block merge into b64 / b128 stores of register tuples
+const char* vector_stores(Lir& L);
+const char* vector_loads(Lir& L);
+// peep.cc: compares feeding only a $c test write the $c register themselves
+const char* fuse_conditions(Lir& L);
+// peep.cc: VP results computed right before their o[] store are written to o[] by the computing instruction
+const char* fuse_outputs(Lir& L);
+// ra.cc: scalar moves between vregs with disjoint live ranges vanish (one vreg for both)
+const char* coalesce(Lir& L);
 // ra.cc: liveness based linear scan allocation with spilling; returns per vreg registers in phys
 const char* allocate(Lir& L, uint32_t max_gprs, Vec<uint8_t>& phys, uint32_t& gprs, uint32_t& spills);
 // emit.cc: final instruction words and the relocation list

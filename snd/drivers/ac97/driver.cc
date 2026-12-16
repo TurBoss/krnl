@@ -305,13 +305,13 @@ SndDev* probe_ac97_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
                 codec_ready = true;
                 break;
             }
-            (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 1u, 241));
+            usr::sleep_ms(ring, 1u);
         }
         if (!codec_ready) return nullptr;
     } else {
         // ALi M5455 single-BAR0 cold reset via SCR bit 31, then 2ch 16-bit PCM mode
         outl(static_cast<uint16_t>(nabm + kAliScr), kAliScrReset);
-        (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 1u, 241));
+        usr::sleep_ms(ring, 1u);
         outl(static_cast<uint16_t>(nabm + kAliScr), 0x00000000u);
         outl(static_cast<uint16_t>(nabm + kAliInterruptSr), 0xFFFFFFFFu);
 
@@ -323,7 +323,7 @@ SndDev* probe_ac97_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
                 codec_ready = true;
                 break;
             }
-            (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 1u, 241));
+            usr::sleep_ms(ring, 1u);
         }
         if (!codec_ready) return nullptr;
     }

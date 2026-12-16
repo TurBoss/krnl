@@ -14,6 +14,8 @@ constexpr uint16_t kEtDyn  = 3;
 constexpr uint16_t kEm386     = 3;
 constexpr uint16_t kEmMips    = 8;
 constexpr uint16_t kEmPpc     = 20;
+constexpr uint16_t kEmPpc64   = 21;
+constexpr uint16_t kEmSparcV9 = 43;
 constexpr uint16_t kEmX86_64  = 62;
 constexpr uint16_t kEmAarch64 = 183;
 constexpr uint16_t kEmRiscv   = 243;
@@ -124,7 +126,9 @@ bool is_relative_reloc(uint16_t machine, uint64_t r_info, bool is64) {
         case kEmAarch64: return r_type == 1027u;
         case kEmX86_64:  return r_type == 8u;
         case kEm386:     return r_type == 8u;
-        case kEmPpc:     return r_type == 22u;
+        case kEmPpc:
+        case kEmPpc64:
+        case kEmSparcV9: return r_type == 22u;
         case kEmMips:    return (r_info & 0xFFu) == 3u; // R_MIPS_REL32
         default:         return false;
     }
@@ -179,6 +183,21 @@ void cleanup_loaded_pages(const hal::HalOps& ops, Pmm& pmm, hal::AspaceId aspace
         }
     }
     res.pages.clear(pmm);
+}
+
+// Makes the CPUs fetch the code just written, one call for each run of adjacent frames.
+void sync_code(const hal::HalOps& ops, const ElfLoadResult& res) {
+    if (!ops.icache_sync) return;
+    hal::PhysAddr start = 0, end = 0;
+    for (size_t i = 0; i < res.pages.size(); ++i) {
+        if (!(res.pages[i].flags & hal::kMapExec)) continue;
+        if (res.pages[i].pa != end) {
+            if (end != start) ops.icache_sync(start, static_cast<size_t>(end - start));
+            start = res.pages[i].pa;
+        }
+        end = res.pages[i].pa + Pmm::kPageSize;
+    }
+    if (end != start) ops.icache_sync(start, static_cast<size_t>(end - start));
 }
 
 bool load_segment(const hal::HalOps& ops,
@@ -538,6 +557,7 @@ ElfLoadResult load_elf(const hal::HalOps& ops,
                 return res;
             }
         }
+        sync_code(ops, res);
         res.is_pie = is_pie;
         res.load_bias = static_cast<hal::VirtAddr>(bias);
         res.entry = static_cast<hal::VirtAddr>(entry64);
@@ -590,6 +610,7 @@ ElfLoadResult load_elf(const hal::HalOps& ops,
                 return res;
             }
         }
+        sync_code(ops, res);
         res.is_pie = is_pie;
         res.load_bias = static_cast<hal::VirtAddr>(bias);
         res.entry = static_cast<hal::VirtAddr>(entry64);

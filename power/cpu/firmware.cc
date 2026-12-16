@@ -9,8 +9,12 @@ namespace power {
 void FirmwarePerf::collect(const Processors& processors) {
     names_ = &processors.names;
     cpus_.clear(), index_.clear(), domains_.clear();
+    usr::Vec<bool> seen; // some firmware describes a CPU twice; a second domain for it would not see its load
     for (const Processor& p : processors.list) {
         if (p.cpu == Processor::kUnknown) continue;
+        while (seen.size() <= p.cpu) if (!seen.push(false)) return cpus_.clear();
+        if (seen[p.cpu]) continue;
+        seen[p.cpu] = true;
         Cpu c;
         c.id = p.cpu, c.path = p.path, c.package = p.package;
         cpus_.push(c);
@@ -165,19 +169,19 @@ void FirmwarePerf::judge(Cpu& c, const Domain& d) {
 }
 
 void FirmwarePerf::begin(const usr::Vec<char>& times) {
-    each_cpu_time(times.begin(), times.end(), [&](uint32_t cpu, uint64_t busy, uint64_t idle) {
-        if (Cpu* const c = find(cpu)) c->load.sample(busy, idle), c->counted = false;
+    each_cpu_time(times.begin(), times.end(), [&](uint32_t cpu, uint64_t busy, uint64_t idle, uint64_t brief) {
+        if (Cpu* const c = find(cpu)) c->sample(busy, idle, waiting(brief, preference_)), c->counted = false;
     });
 }
 
 void FirmwarePerf::step(const usr::Vec<char>& times) {
     for (Domain& d : domains_) d.want = preference_ == kPerformance ? d.highest : d.lowest;
-    each_cpu_time(times.begin(), times.end(), [&](uint32_t cpu, uint64_t busy, uint64_t idle) {
+    each_cpu_time(times.begin(), times.end(), [&](uint32_t cpu, uint64_t busy, uint64_t idle, uint64_t brief) {
         Cpu* const c = find(cpu);
         if (!c) return;
         Domain& d = domains_[c->group];
         if (autonomous(d) || d.dead()) return;
-        c->load.sample(busy, idle);
+        c->sample(busy, idle, waiting(brief, preference_));
         judge(*c, d);
         if (c->load.needed() > d.want) d.want = c->load.needed();
     });
