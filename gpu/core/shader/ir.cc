@@ -18,7 +18,6 @@ static_assert(sizeof(kOps) / sizeof(kOps[0]) == static_cast<size_t>(Op::kCount))
 constexpr uint32_t kMaxIo = 32, kMaxTemps = 4096, kMaxImm = 65536;
 constexpr uint32_t kMaxCbufVec4 = 4096, kMaxCbufs = 16, kMaxUnits = 32, kMaxArrays = 64;
 constexpr uint32_t kMagic = 0x31524947; // "GIR1"
-constexpr uint32_t kVersion = 1;
 
 uint32_t f2u(float f) {
     uint32_t u;
@@ -514,7 +513,7 @@ bool validate(const Module& m, const char** err) {
 bool serialize(const Module& m, Vec<uint8_t>& out) {
     out.clear();
     Wr w{out};
-    w.u32(kMagic), w.u32(kVersion);
+    w.u32(kMagic), w.u32(kWireVersion);
     w.u8(static_cast<uint8_t>(m.stage)), w.u8(m.early_depth), w.u8(m.color0_all), w.u8(0), w.u32(m.temps);
     w.u32(static_cast<uint32_t>(m.inputs.size())), w.u32(static_cast<uint32_t>(m.outputs.size()));
     w.u32(static_cast<uint32_t>(m.cbufs.size())), w.u32(static_cast<uint32_t>(m.samplers.size()));
@@ -540,8 +539,12 @@ bool serialize(const Module& m, Vec<uint8_t>& out) {
 
 bool deserialize(const uint8_t* p, size_t n, Module& m, const char** err) {
     Rd r{p, n};
-    if (r.u32() != kMagic || r.u32() != kVersion) {
+    if (r.u32() != kMagic) {
         if (err) *err = "bad header";
+        return false;
+    }
+    if (r.u32() != kWireVersion) {
+        if (err) *err = "IR wire version mismatch: client and gpu-srv were built from different shader IR definitions";
         return false;
     }
     m = Module{};

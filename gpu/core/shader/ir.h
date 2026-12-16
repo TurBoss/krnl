@@ -14,16 +14,18 @@
 // Control flow is structured: IF/ELSE/ENDIF, LOOP/ENDLOOP with BREAK/CONT, KILL, RET.
 namespace gpu::shader {
 
-enum class Stage : uint8_t { kVertex = 0, kFragment = 1 };
+// Enums carried by serialize() are defined through macros whose text feeds kWireVersion (see below).
+#define GPU_SHADER_STAGES kVertex, kFragment
+enum class Stage : uint8_t { GPU_SHADER_STAGES };
 
-enum class File : uint8_t {
-    kNone = 0,
-    kTemp,   // r[index]
-    kInput,  // in[index] = Module::inputs[index]
-    kOutput, // out[index] = Module::outputs[index]
-    kConst,  // c[buf][index]: vec4 slot of a bound constant buffer
-    kImm,    // immediate vec4 Module::imm[index]
-};
+#define GPU_SHADER_FILES                                                                                               \
+    kNone,   /* unused operand */                                                                                      \
+    kTemp,   /* r[index] */                                                                                            \
+    kInput,  /* in[index] = Module::inputs[index] */                                                                   \
+    kOutput, /* out[index] = Module::outputs[index] */                                                                 \
+    kConst,  /* c[buf][index]: vec4 slot of a bound constant buffer */                                                 \
+    kImm     /* immediate vec4 Module::imm[index] */
+enum class File : uint8_t { GPU_SHADER_FILES };
 
 constexpr uint8_t swz(uint8_t x, uint8_t y, uint8_t z, uint8_t w) {
     return static_cast<uint8_t>(x | y << 2 | z << 4 | w << 6);
@@ -101,11 +103,12 @@ const OpInfo& op_info(Op op);
 // LODQ (fragment only) s0 as TEX: result.x = mip level accessed by the sampler, .y = computed LOD (with bias).
 // kShadowCubeArray has no room for the reference in s0 (direction, layer): it is s1.y, so only TXB, TXL and TG4
 // (besides TXS and LODQ) sample it; TG4 then has no component immediate.
-enum class TexTarget : uint8_t {
-    k1D, k2D, k3D, kCube, k1DArray, k2DArray, kCubeArray, kRect, kShadow1D, kShadow2D, kShadowCube, kShadow2DArray,
-    kShadowRect, kShadow1DArray, kShadowCubeArray,
-};
-enum class TexRet : uint8_t { kFloat, kInt, kUint };
+#define GPU_SHADER_TEX_TARGETS                                                                                         \
+    k1D, k2D, k3D, kCube, k1DArray, k2DArray, kCubeArray, kRect, kShadow1D, kShadow2D, kShadowCube, kShadow2DArray,    \
+        kShadowRect, kShadow1DArray, kShadowCubeArray
+enum class TexTarget : uint8_t { GPU_SHADER_TEX_TARGETS };
+#define GPU_SHADER_TEX_RETS kFloat, kInt, kUint
+enum class TexRet : uint8_t { GPU_SHADER_TEX_RETS };
 
 struct Inst {
     Op op = Op::kNop;
@@ -115,24 +118,25 @@ struct Inst {
     Src src[3];
 };
 
-enum class Sem : uint8_t {
-    kGeneric,    // VS input: attribute location; VS output / FS input: user varying index
-    kPosition,   // VS output: clip-space position
-    kColor,      // VS output / FS input: front color (0 primary, 1 secondary); FS output: render target n
-    kBackColor,  // VS output: back-face color for two-sided lighting
-    kTexCoord,   // VS output / FS input: fixed-function texture coordinate set n
-    kFog,        // VS output / FS input: fog coordinate in .x
-    kPointSize,  // VS output: .x
-    kClipDist,   // VS output: clip distances 4n..4n+3 (enabled ones selected by pipeline state)
-    kFragCoord,  // FS input: window x, y, z, 1/w
-    kFrontFace,  // FS input: bool in .x
-    kPointCoord, // FS input: point sprite coordinate in .xy
-    kDepth,      // FS output: depth in .x
-    kVertexId,   // VS input: i32 in .x
-    kInstanceId, // VS input: i32 in .x
-};
+#define GPU_SHADER_SEMS                                                                                                \
+    kGeneric,    /* VS input: attribute location; VS output / FS input: user varying index */                          \
+    kPosition,   /* VS output: clip-space position */                                                                  \
+    kColor,      /* VS output / FS input: front color (0 primary, 1 secondary); FS output: render target n */          \
+    kBackColor,  /* VS output: back-face color for two-sided lighting */                                               \
+    kTexCoord,   /* VS output / FS input: fixed-function texture coordinate set n */                                   \
+    kFog,        /* VS output / FS input: fog coordinate in .x */                                                      \
+    kPointSize,  /* VS output: .x */                                                                                   \
+    kClipDist,   /* VS output: clip distances 4n..4n+3 (enabled ones selected by pipeline state) */                    \
+    kFragCoord,  /* FS input: window x, y, z, 1/w */                                                                   \
+    kFrontFace,  /* FS input: bool in .x */                                                                            \
+    kPointCoord, /* FS input: point sprite coordinate in .xy */                                                        \
+    kDepth,      /* FS output: depth in .x */                                                                          \
+    kVertexId,   /* VS input: i32 in .x */                                                                             \
+    kInstanceId  /* VS input: i32 in .x */
+enum class Sem : uint8_t { GPU_SHADER_SEMS };
 
-enum class Interp : uint8_t { kSmooth, kFlat, kNoPerspective };
+#define GPU_SHADER_INTERPS kSmooth, kFlat, kNoPerspective
+enum class Interp : uint8_t { GPU_SHADER_INTERPS };
 
 struct Io {
     Sem sem = Sem::kGeneric;
@@ -224,6 +228,28 @@ constexpr uint32_t kLodqVec4sPerUnit = 2;
 // Native-endian wire format for the same-host client/server IPC; deserialize() validates.
 bool serialize(const Module& m, Vec<uint8_t>& out);
 bool deserialize(const uint8_t* p, size_t n, Module& m, const char** err = nullptr);
+
+// Wire format version: derived from the text of every serialized enum (names, order, op sources and classes),
+// so inserting, reordering or renaming any of them changes it without a manual bump. kWireLayout is the
+// record layout of serialize() and must change with it. Clients and gpu-srv built apart refuse each other.
+constexpr uint32_t kWireLayout = 1;
+constexpr uint32_t wire_hash(const char* s, uint32_t h) {
+    for (; *s; ++s) h = (h ^ static_cast<uint8_t>(*s)) * 16777619u; // FNV-1a
+    return (h ^ 0x2cu) * 16777619u;
+}
+#define GPU_SHADER_STR(...) #__VA_ARGS__
+#define GPU_SHADER_XSTR(...) GPU_SHADER_STR(__VA_ARGS__)
+#define GPU_SHADER_OP_TEXT(n, s, c) n s c;
+constexpr uint32_t kWireVersion =
+    wire_hash(GPU_SHADER_XSTR(GPU_SHADER_OPS(GPU_SHADER_OP_TEXT)),
+              wire_hash(GPU_SHADER_XSTR(GPU_SHADER_TEX_TARGETS),
+                        wire_hash(GPU_SHADER_XSTR(GPU_SHADER_SEMS),
+                                  wire_hash(GPU_SHADER_XSTR(GPU_SHADER_FILES),
+                                            wire_hash(GPU_SHADER_XSTR(GPU_SHADER_INTERPS),
+                                                      wire_hash(GPU_SHADER_XSTR(GPU_SHADER_TEX_RETS),
+                                                                wire_hash(GPU_SHADER_XSTR(GPU_SHADER_STAGES),
+                                                                          2166136261u ^ kWireLayout)))))));
+#undef GPU_SHADER_OP_TEXT
 
 // Human-readable listing for debugging; returns bytes written excluding NUL (truncates).
 size_t dump(const Module& m, char* out, size_t cap);

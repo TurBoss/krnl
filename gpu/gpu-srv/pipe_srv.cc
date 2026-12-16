@@ -11,6 +11,17 @@ namespace gpusrv {
 
 uint64_t g_pipe_hw_draws = 0, g_pipe_sw_draws = 0;
 
+namespace {
+bool g_wire_noticed = false;
+const char* g_pipe_notice = nullptr;
+} // namespace
+
+const char* pipe_take_notice() {
+    const char* n = g_pipe_notice;
+    g_pipe_notice = nullptr;
+    return n;
+}
+
 using namespace gpu;
 using abi::GpuCmdOp;
 using abi::kPipeNone;
@@ -369,7 +380,12 @@ int32_t shader_create(fb::FbDev* dev, PipeClient& pc, uint32_t id, const uint8_t
     obj.id = id;
     obj.ir = make<shader::Module>();
     if (!obj.ir) return abi::kErrNoMem;
-    if (!shader::deserialize(wire, nbytes, *obj.ir)) {
+    const char* err = nullptr;
+    if (!shader::deserialize(wire, nbytes, *obj.ir, &err)) {
+        // a client built against other IR definitions: report it once, never interpret its modules
+        uint32_t ver = shader::kWireVersion;
+        if (nbytes >= 8) __builtin_memcpy(&ver, wire + 4, 4); // native-endian header (magic, version)
+        if (ver != shader::kWireVersion && !g_wire_noticed) g_wire_noticed = true, g_pipe_notice = err;
         shader_free(dev, obj);
         return abi::kErrInval;
     }
