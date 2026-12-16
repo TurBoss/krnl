@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "abi/drm.h"
+#include "common/lru_cache.h"
 #include "drivers/amd-gcn/gcn_internal.h"
 #include "drivers/common/edid.h"
 #include "drivers/common/gpu_util.h"
@@ -52,6 +53,29 @@ void gcn_hdp_flush(const GcnDev* d) {
     }
     (void)r32(d, kRegHdpRegCoherencyFlush);
     (void)r32(d, kRegHdpNonsurfaceBase);
+}
+
+// Shared memory pinned page by page: zeroed, scattered, bus[i] the device address of page i
+uint8_t* gcn_dma_alloc(GcnDev* d, uint32_t pages, uint64_t* bus, uint32_t* handle) {
+    if (!d->ring || !pages || pages > 0xFFFFFu) return nullptr;
+    abi::IoRing& ring = *d->ring;
+    const int32_t id = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, pages * 4096u, 0, 0));
+    if (id <= 0) return nullptr;
+    const uintptr_t va = usr::shm_map(ring, static_cast<uint32_t>(id), pages * 4096u);
+    bool ok = va != 0u;
+    for (uint32_t i = 0; ok && i < pages; ++i) {
+        bus[i] = 0u;
+        abi::Sqe pin = usr::make_sqe(abi::OpCode::kDmaAlloc, static_cast<uint32_t>(id), 0, 4096u, 1u, 0);
+        pin.offset = uint64_t{i} * 4096u, pin.aux[0] = reinterpret_cast<uintptr_t>(&bus[i]);
+        ok = usr::ring_call(ring, pin) >= 0 && bus[i];
+    }
+    if (!ok) return usr::shm_unmap(ring, static_cast<uint32_t>(id)), nullptr;
+    *handle = static_cast<uint32_t>(id);
+    return reinterpret_cast<uint8_t*>(va);
+}
+
+void gcn_dma_free(GcnDev* d, uint32_t handle) {
+    if (d->ring) usr::shm_unmap(*d->ring, handle);
 }
 
 // --- Clear Framebuffer VRAM (prevent stale VRAM garbage on modeset) ---
@@ -3007,8 +3031,8 @@ FbDev* probe_amd_gcn_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         // Preserve BIOS/GOP GMC aperture if already configured; only open if zeroed.
         if (r32(&d, kRegMcVmSysAperHigh) == 0u) {
             const uint64_t fb_top = (static_cast<uint64_t>((fb_loc >> 16) + 1u) << 24) - 1ULL;
-            w32(&d, kRegMcVmSysAperLow,     static_cast<uint32_t>(d.vram_mc_base >> 18));
-            w32(&d, kRegMcVmSysAperHigh,    static_cast<uint32_t>(fb_top >> 18));
+            w32(&d, kRegMcVmSysAperLow,     static_cast<uint32_t>(d.vram_mc_base >> 12));
+            w32(&d, kRegMcVmSysAperHigh,    static_cast<uint32_t>(fb_top >> 12));
             w32(&d, kRegMcVmSysAperDefault, static_cast<uint32_t>(d.vram_mc_base >> 12));
         }
     } else {
@@ -3098,6 +3122,14 @@ FbDev* probe_amd_gcn_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         d.base.hw_tex16    = true;
         d.base.hw_stencil  = true;
         gcn_pipe_attach(&d);
+        // GPU-reachable system memory for BOs once VRAM is full, sized like gpu-srv's sys_limit
+        if (const char* why = gcn_gart_init(&d, usr::query_system_ram_bytes(ring) / 2u)) {
+            char msg[96]{};
+            size_t p = usr::append_str(msg, 0, "[amd-gcn] no GART: ");
+            p = usr::append_str(msg, p, why);
+            p = usr::append_str(msg, p, "\n");
+            gcn_log_cons(ring, msg, p);
+        }
     }
 
     // Probe EDID non-destructively so /dev/fb0/edid is available even in GOP/BIOS mode

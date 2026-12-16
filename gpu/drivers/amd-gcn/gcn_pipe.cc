@@ -1328,14 +1328,14 @@ uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t m
             const uint32_t apitch = (ew + align_px - 1u) & ~(align_px - 1u);
             const uint32_t total_rows = eh * depth;
             const uint32_t need = apitch * total_rows * tf.bpp;
-            if (need <= (d->vb_pool_bytes >> 2)) {
+            const uint32_t row_bytes = ew * tf.bpp;
+            const volatile uint8_t* src8 =
+                total_rows ? gcn_mem_cpu(d, tb.tex.mem.vram, uint64_t{src_stride} * (total_rows - 1u) + row_bytes) : nullptr;
+            if (need <= (d->vb_pool_bytes >> 2) && src8) {
                 d->vb_write_off = (d->vb_write_off + 255u) & ~255u;
                 volatile uint32_t* scratch = nullptr;
                 tex_mc = gcn_alloc_vb(d, need, &scratch);
                 auto* dst8 = reinterpret_cast<volatile uint8_t*>(scratch);
-                const auto* src8 = reinterpret_cast<const volatile uint8_t*>(
-                    reinterpret_cast<uintptr_t>(d->base.pixels) + static_cast<size_t>(tb.tex.mem.vram));
-                const uint32_t row_bytes = ew * tf.bpp;
                 const uint32_t dst_stride = apitch * tf.bpp;
                 for (uint32_t y = 0u; y < total_rows; ++y) {
                     for (uint32_t x = 0u; x < row_bytes; ++x) {
@@ -2415,11 +2415,10 @@ bool pipe_clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
 
 bool pipe_write_hook(FbDev* self, uint64_t dst, const void* data, uint32_t bytes) {
     GcnDev* d = gcn_dev(self);
-    if (!d->base.pixels || dst > d->base.vram_bytes || bytes > d->base.vram_bytes - dst) return false;
+    volatile uint8_t* p = gcn_mem_cpu(d, dst, bytes);
+    if (!p) return false;
     if (bytes == 0u) return true;
     if (d->ring_ready) gcn_wait_idle(self);
-    auto* p = reinterpret_cast<volatile uint8_t*>(
-        reinterpret_cast<uintptr_t>(d->base.pixels) + static_cast<size_t>(dst));
     const auto* s = static_cast<const uint8_t*>(data);
     const uint32_t dw = ((dst & 3u) == 0u) ? (bytes >> 2) : 0u;
     if (dw > 0u) {
@@ -2439,8 +2438,7 @@ bool pipe_write_hook(FbDev* self, uint64_t dst, const void* data, uint32_t bytes
 bool pipe_copy_hook(FbDev* self, uint64_t dst, uint64_t src, uint64_t bytes) {
     GcnDev* d = gcn_dev(self);
     if (bytes == 0u) return true;
-    if (dst > d->base.vram_bytes || src > d->base.vram_bytes ||
-        bytes > d->base.vram_bytes - dst || bytes > d->base.vram_bytes - src) return false;
+    if (!gcn_mem_gpu(d, dst, bytes) || !gcn_mem_gpu(d, src, bytes)) return false;
     if (!d->ring_ready || bytes > 0xFFFFFFFFu) return false;
     gcn_pipe_flush_rt(d);
     if (!gcn_emit_dma_copy(d, d->vram_mc_base + dst, d->vram_mc_base + src, static_cast<uint32_t>(bytes))) {
@@ -2762,15 +2760,14 @@ volatile uint8_t* col_rows(GcnDev* d, const P::Texture& t, uint32_t level, uint3
                            uint32_t w, uint32_t h, uint32_t& pitch) {
     GcnTexLevel l;
     const uint32_t lw = t.width >> level ? t.width >> level : 1u, lh = t.height >> level ? t.height >> level : 1u;
-    if (!d->base.pixels || !t.driver_layout || !col_chain(t) || !col_chain_level(t, level, layer, l) ||
-        x > lw || w > lw - x || y > lh || h > lh - y || t.mem.vram + t.mem.size > d->base.vram_bytes)
+    volatile uint8_t* base = gcn_mem_cpu(d, t.mem.vram, t.mem.size);
+    if (!base || !t.driver_layout || !col_chain(t) || !col_chain_level(t, level, layer, l) ||
+        x > lw || w > lw - x || y > lh || h > lh - y)
         return nullptr;
     const uint32_t bpe = P::fmt_info(t.fmt).bytes, blk = tex_blk(t.fmt);
     if ((x | y) % blk) return nullptr;
     pitch = l.pitch_px * bpe;
-    return reinterpret_cast<volatile uint8_t*>(reinterpret_cast<uintptr_t>(d->base.pixels) +
-                                               static_cast<size_t>(t.mem.vram + l.off) + size_t{y / blk} * pitch +
-                                               x / blk * bpe);
+    return base + static_cast<size_t>(l.off) + size_t{y / blk} * pitch + x / blk * bpe;
 }
 
 bool pipe_tex_write_hook(FbDev* self, const P::Texture& tex, uint32_t level, uint32_t layer, uint32_t x, uint32_t y,
@@ -2842,13 +2839,12 @@ bool zs_blit(GcnDev* d, const P::Surface& ds, const P::Rect& dr, const P::Surfac
     handled = true;
     const uint32_t bpp = P::fmt_info(ds.fmt).bytes;
     const uint32_t dpitch = ds.pitch ? ds.pitch : ds.width * bpp;
-    if (uint64_t{dr.x} + dr.w > ds.width || uint64_t{dr.y} + dr.h > ds.height ||
-        ds.mem.vram + uint64_t{dpitch} * (dr.y + dr.h) > d->base.vram_bytes)
+    volatile uint8_t* const base = gcn_mem_cpu(d, ds.mem.vram, uint64_t{dpitch} * (dr.y + dr.h));
+    if (uint64_t{dr.x} + dr.w > ds.width || uint64_t{dr.y} + dr.h > ds.height || !base)
         return no(d, "blit destination region");
     gpu::Vec<uint8_t> tmp;
     if (!tmp.resize(size_t{sr.w} * sr.h * bpp)) return no(d, "out of memory");
     if (!zs_read(d, ss, sr.x, sr.y, sr.w, sr.h, tmp.data(), size_t{sr.w} * bpp)) return false;
-    auto* base = reinterpret_cast<volatile uint8_t*>(const_cast<uint32_t*>(d->base.pixels)) + ds.mem.vram;
     for (uint32_t i = 0u; i < dr.h; ++i) {
         const uint8_t* srow = tmp.data() + size_t{mirror_y ? dr.h - 1u - i : i} * sr.w * bpp;
         volatile uint8_t* drow = base + size_t{dr.y + i} * dpitch + size_t{dr.x} * bpp;

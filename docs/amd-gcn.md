@@ -187,6 +187,30 @@ counts as a vec4 of the GSVS stride), 32 inputs and 32 outputs.
 - **Refused by name:** "geometry output size" (a GS lane's vertices reach 16 KiB), "geometry input
   primitive", "geometry rings".
 
+## System memory BOs (GART)
+
+- **Purpose:** gpu-srv's hw_sys_take/hw_sys_give place pipe BOs in system memory once VRAM is
+  full. This matters most on APUs such as Kabini, whose VRAM carve-out is small. The pages come
+  from the server (kShmCreate plus a kDmaAlloc pin per page) and are never mapped by clients.
+- **VM context 0:** a flat page table with one 64-bit PTE per 4 KiB page: bus address |
+  VALID | SYSTEM | SNOOPED | READABLE | WRITEABLE (0x67). The registers are those of gmc_v6/7/8:
+  - MC_VM_MX_L1_TLB_CNTL: SYSTEM_ACCESS_MODE 3, so the system aperture (VRAM) stays physical.
+  - VM_L2_CNTL/2/3, plus VM_L2_CNTL4 on VI.
+  - PAGE_TABLE_START/END/BASE.
+  - Range, valid, read and write faults go to a dummy system page.
+  - Every PTE change is followed by an HDP flush and VM_INVALIDATE_REQUEST bit 0.
+- **Placement:** the range starts at the first 2 MiB boundary past the FB location and the system
+  aperture, and moves past an enabled AGP window. Offsets are relative to the VRAM base, like
+  VRAM offsets, so T#, V#, CB, DB and CP DMA addresses need no special case.
+- **Size:** half the system RAM (gpu-srv's sys_limit), but at most 8 times the VRAM, so the PTEs
+  take at most 1/64 of it. The table sits at the top of gpu-srv's VRAM and lowers vram_bytes.
+- **CPU access:** gcn_mem_cpu() resolves both VRAM and system maps for buffer writes, colour chain
+  rows, realigned linear textures and depth blit rows. CP DMA copies accept both kinds of memory.
+- **Declined:** without an FB location, when the system aperture does not cover VRAM, or past
+  the 40-bit MC address space. The reason is logged and no hooks are set.
+- **Earlier bug, now fixed:** when firmware left the system aperture at zero, the driver opened it
+  in 256 KiB units (`>> 18`, the gfx9 format). It now uses 4 KiB units (`>> 12`).
+
 ## Multisampling (planned)
 
 - **Shader side:** done. TXF on k2DMS / k2DMSArray is IMAGE_LOAD with the sample index after x,

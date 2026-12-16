@@ -30,6 +30,22 @@ constexpr uintptr_t kRegMcVmFbLocation          = 0x2024;
 constexpr uintptr_t kRegMcVmSysAperLow          = 0x2034;
 constexpr uintptr_t kRegMcVmSysAperHigh         = 0x2038;
 constexpr uintptr_t kRegMcVmSysAperDefault      = 0x203C;
+constexpr uintptr_t kRegMcVmAgpTop              = 0x2028; // 4 MiB units
+constexpr uintptr_t kRegMcVmAgpBot              = 0x202C;
+constexpr uintptr_t kRegMcVmMxL1TlbCntl         = 0x2064;
+// VM context 0 serves as the GART (gmc_6_0_d.h, gmc_7_1_d.h, gmc_8_1_d.h)
+constexpr uintptr_t kRegVmL2Cntl                = 0x1400;
+constexpr uintptr_t kRegVmL2Cntl2               = 0x1404;
+constexpr uintptr_t kRegVmL2Cntl3               = 0x1408;
+constexpr uintptr_t kRegVmContext0Cntl          = 0x1410;
+constexpr uintptr_t kRegVmContext0Cntl2         = 0x1430;
+constexpr uintptr_t kRegVmInvalidateRequest     = 0x1478;
+constexpr uintptr_t kRegVmContext0FaultDefault  = 0x1518;
+constexpr uintptr_t kRegVmContext0PtBase        = 0x153C;
+constexpr uintptr_t kRegVmContext0PtStart       = 0x155C;
+constexpr uintptr_t kRegVmContext0PtEnd         = 0x157C;
+constexpr uintptr_t kRegVmL2Cntl4               = 0x15E0; // VI
+constexpr uint64_t  kGcnPteSys                  = 0x67u;  // VALID | SYSTEM | SNOOPED | READABLE | WRITEABLE
 constexpr uintptr_t kRegHdpNonsurfaceBase       = 0x2C04;
 constexpr uintptr_t kRegHdpMemCoherencyFlush    = 0x5480;
 constexpr uintptr_t kRegHdpRegCoherencyFlush    = 0x54A0;
@@ -641,6 +657,13 @@ struct GcnZsSeen {
     uint32_t width = 0, height = 0, pitch = 0;
 };
 
+// System pages of a hw_sys_take BO at GART offset off (like a VRAM offset)
+struct GcnSysMap {
+    uint64_t off = 0u, size = 0u;
+    uint8_t* cpu = nullptr;
+    uint32_t handle = 0u;
+};
+
 struct GcnDev {
     FbDev        base{};
     uintptr_t    mmio = 0;
@@ -771,6 +794,12 @@ struct GcnDev {
     uint32_t     esgs_bytes = 0u, gsvs_bytes = 0u;
     bool         gs_rings_dirty = false; // the VGT ring size registers are behind
     uint32_t     so_serial = 0u;
+    // GART (gcn_gart.cc): system pages at [gart_off, gart_off + gart_bytes) past VRAM, their PTEs at gart_pt_off
+    uint64_t     gart_off = 0u, gart_bytes = 0u, gart_pt_off = 0u, gart_dummy = 0u;
+    uint32_t     gart_dummy_handle = 0u;
+    gpu::RangeHeap*     gart_heap = nullptr;
+    gpu::Vec<GcnSysMap> sys_maps;
+    uint64_t     sys_bytes = 0u;
 };
 
 // --- Shared Driver Helpers (implemented in driver.cc) ---
@@ -788,6 +817,17 @@ bool     gcn_emit_dma_copy(GcnDev* d, uint64_t dst_mc, uint64_t src_mc, uint32_t
 void gcn_reserve_vb(GcnDev* d, uint32_t bytes);
 uint64_t gcn_alloc_vb(GcnDev* d, uint32_t bytes, volatile uint32_t** out_cpu);
 void     gcn_emit_static_init(GcnDev* d);
+// Zeroed pages the GPU reaches (bus[i]: address of page i), freed by handle
+uint8_t* gcn_dma_alloc(GcnDev* d, uint32_t pages, uint64_t* bus, uint32_t* handle);
+void     gcn_dma_free(GcnDev* d, uint32_t handle);
+
+// --- GART (gcn_gart.cc) ---
+// Places the GART after the FB in MC space with up to `want` bytes and sets hw_sys_take/give; nullptr or the refusal
+const char* gcn_gart_init(GcnDev* d, uint64_t want);
+// CPU view of [off, off + bytes) in VRAM or one system map, nullptr otherwise
+volatile uint8_t* gcn_mem_cpu(const GcnDev* d, uint64_t off, uint64_t bytes);
+// [off, off + bytes) lies in VRAM or one system map
+bool     gcn_mem_gpu(const GcnDev* d, uint64_t off, uint64_t bytes);
 
 // --- GCN ISA Shader Encoder (GFX6 SI / GFX7 CIK / GFX8 VI) ---
 struct GcnShaderProg {
