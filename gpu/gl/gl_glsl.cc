@@ -207,7 +207,7 @@ struct GlslState {
     uint32_t prims = 0; // primitives of a draw with restart indices, otherwise its vertex count tells
     uint32_t points = 0;    // faces it draws as points: 1 front, 2 back, 3 also for GL_POINTS
     bool quads = false;     // it draws quads, whose provoking vertex is always the last
-    Vec<Mirror> mirrors; // per GL buffer id - 1
+    NameTable<Mirror> mirrors{}; // per GL buffer
     uint32_t buf_seq = 0;
     Vec<IdxRange> idx_ranges; // open-addressed by buffer range, power-of-two size
     uint32_t idx_used = 0;
@@ -1626,8 +1626,9 @@ uint32_t mirror(uint32_t id) {
     GlslState* st = S();
     const GlBuffer* gb = find_buf(g, id);
     if (!gb || !gb->ptr) return 0;
-    if (st->mirrors.size() < id && !st->mirrors.resize(id)) return 0;
-    Mirror& m = st->mirrors[id - 1u];
+    Mirror* mp = st->mirrors.ensure(id);
+    if (!mp) return 0;
+    Mirror& m = *mp;
     if (m.gpu) return m.handle;
     const uint32_t bytes = static_cast<uint32_t>(gb->size);
     if (!m.handle || m.bytes < bytes) {
@@ -2540,7 +2541,8 @@ bool record_begin(abi::PipePrim prim, uint32_t n) {
         *d++ = c.offset;
     }
     push_words(w.data(), static_cast<uint32_t>(w.size()));
-    for (uint32_t i = 0; i < nb; ++i) st->mirrors[x.bind[i].buf - 1u].gpu = true, st->mirrors[x.bind[i].buf - 1u].gen = ++st->buf_seq;
+    for (uint32_t i = 0; i < nb; ++i)
+        if (Mirror* m = st->mirrors.find(x.bind[i].buf)) m->gpu = true, m->gen = ++st->buf_seq;
     x.verts += wr * vpp, x.written += wr;
     return true;
 }
@@ -2931,7 +2933,8 @@ void glsl_shutdown() {
     for (size_t i = 0; i < st->objs.size(); ++i) {
         if (st->objs[i].kind == kObjShader) free_shader(static_cast<GLuint>(i + 1u));
     }
-    for (Mirror& m : st->mirrors) gem_close(m.handle);
+    st->mirrors.each([](uint32_t, Mirror& m) { gem_close(m.handle); });
+    st->mirrors.release();
     gem_close(st->stream_h);
     for (auto& tgt : st->absent)
         for (const uint32_t h : tgt) gem_close(h);
@@ -3875,7 +3878,8 @@ void glsl_draw_arrays(GLenum mode, GLint first, GLsizei count, uint32_t instance
 namespace {
 uint32_t buf_gen(uint32_t id) {
     const GlslState* st = S();
-    return id && id <= st->mirrors.size() ? st->mirrors[id - 1u].gen : 0u;
+    const Mirror* m = st->mirrors.find(id);
+    return m ? m->gen : 0u;
 }
 
 uint32_t idx_slot(const Vec<IdxRange>& t, uint32_t buf, uint32_t off, uint32_t count, uint32_t ib) {
@@ -4835,8 +4839,9 @@ void glsl_tex_delete(GlTexture& t) {
 bool glsl_buffer_reserve(uint32_t id) {
     GlslState* st = S();
     const GlBuffer* b = find_buf(ctx(), id);
-    if (!st || !b || id > st->mirrors.size()) return true;
-    Mirror& m = st->mirrors[id - 1u];
+    Mirror* mp = st && b ? st->mirrors.find(id) : nullptr;
+    if (!mp) return true;
+    Mirror& m = *mp;
     const uint32_t bytes = static_cast<uint32_t>(b->size);
     if (m.handle && m.bytes >= bytes) return true;
     gem_close(m.handle);
@@ -4846,8 +4851,9 @@ bool glsl_buffer_reserve(uint32_t id) {
 
 void glsl_buffer_changed(uint32_t id) {
     GlslState* st = S();
-    if (!st || !id || (st->mirrors.size() < id && !st->mirrors.resize(id))) return;
-    Mirror& m = st->mirrors[id - 1u];
+    Mirror* mp = st ? st->mirrors.ensure(id) : nullptr;
+    if (!mp) return;
+    Mirror& m = *mp;
     const GlBuffer* b = find_buf(ctx(), id);
     const bool texels = b && b->texels;
     if (ctx().imm_pending && (texels || ubo_is_bound(id))) glsl_imm_flush(); // collected vertices read the old contents
@@ -4857,11 +4863,12 @@ void glsl_buffer_changed(uint32_t id) {
 
 void glsl_buffer_sync(uint32_t id) {
     GlslState* st = S();
-    if (!st || !id || id > st->mirrors.size() || !st->mirrors[id - 1u].gpu) return;
+    Mirror* m = st ? st->mirrors.find(id) : nullptr;
+    if (!m || !m->gpu) return;
     GlContext& g = ctx();
-    const uint32_t h = st->mirrors[id - 1u].handle;
+    const uint32_t h = m->handle;
     GlBuffer* b = find_buf(g, id);
-    st->mirrors[id - 1u].gpu = false;
+    m->gpu = false;
     if (!b || !b->ptr) return;
     flush_cs();
     constexpr uint32_t kOff = 128u;
@@ -4895,10 +4902,11 @@ uint32_t glsl_capture_buffers() {
 
 void glsl_buffer_deleted(uint32_t id) {
     GlslState* st = S();
-    if (!st || !id || id > st->mirrors.size()) return;
-    gem_close(st->mirrors[id - 1u].handle);
-    st->mirrors[id - 1u] = {};
-    st->mirrors[id - 1u].gen = ++st->buf_seq;
+    Mirror* m = st ? st->mirrors.find(id) : nullptr;
+    if (!m) return;
+    gem_close(m->handle);
+    *m = {};
+    m->gen = ++st->buf_seq;
 }
 
 // kPipeBlitRegion in surface coordinates (pipe::Blit)

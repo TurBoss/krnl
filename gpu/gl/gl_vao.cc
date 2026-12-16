@@ -98,10 +98,10 @@ void vao_release() {
 // Frees deleted buffers that no array state and no texture uses any more
 void sweep_buffers() {
     GlContext& g = ctx();
-    for (size_t i = 0; i < g.buffers.count && g.deleted_bufs; ++i) {
-        const uint32_t id = static_cast<uint32_t>(i + 1u);
-        if (g.buffers[i].deleted && !buffer_in_vao(id) && !buffer_in_texture(id)) buffer_free(id), --g.deleted_bufs;
-    }
+    if (!g.deleted_bufs) return;
+    g.buffers.each([&](uint32_t id, const GlBuffer& b) {
+        if (b.deleted && !buffer_in_vao(id) && !buffer_in_texture(id)) buffer_free(id), --g.deleted_bufs;
+    });
 }
 
 // Array objects other than the bound one keep a deleted buffer alive (GL 3.0 appendix D.1.2)

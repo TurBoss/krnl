@@ -1332,11 +1332,10 @@ void glDestroyContext() {
     fb_release_all();
     for (size_t i = 0; i < g.textures.count; ++i) close_bo(g.textures[i].gem_handle);
     for (GlTexture& t : g.def_tex) close_bo(t.gem_handle), t = {};
-    for (size_t i = 0; i < g.buffers.count; ++i) {
-        if (g.buffers[i].ptr) usr::free(g.buffers[i].ptr);
-    }
+    g.buffers.each([](uint32_t, GlBuffer& b) { usr::free(b.ptr); });
     g.textures.release();
     g.buffers.release();
+    g.buf_names.release();
     g.queries.release();
     g.syncs.release();
     for (size_t i = 0; i < g.attrib_stack.count; ++i)
@@ -5182,20 +5181,7 @@ void glGenBuffers(GLsizei n, GLuint* buffers) {
     if (begin_reject()) return;
     if (n < 0) return set_err(GL_INVALID_VALUE);
     if (!buffers || n == 0) return;
-    GlContext& g = ctx();
-    GLsizei out = 0;
-    for (size_t i = 0u; i < g.buffers.count && out < n; ++i) {
-        if (!g.buffers[i].allocated) {
-            g.buffers[i] = GlBuffer{true, nullptr, 0u, 0u, GL_STATIC_DRAW, false};
-            buffers[out++] = static_cast<GLuint>(i + 1u);
-        }
-    }
-    while (out < n) {
-        const size_t idx = g.buffers.count;
-        if (!g.buffers.resize(idx + 1u)) { set_err(GL_OUT_OF_MEMORY); break; }
-        g.buffers[idx] = GlBuffer{true, nullptr, 0u, 0u, GL_STATIC_DRAW, false};
-        buffers[out++] = static_cast<GLuint>(idx + 1u);
-    }
+    if (!ctx().buf_names.take(static_cast<uint32_t>(n), buffers)) set_err(GL_OUT_OF_MEMORY);
 }
 
 void glDeleteBuffers(GLsizei n, const GLuint* buffers) {
@@ -5206,7 +5192,8 @@ void glDeleteBuffers(GLsizei n, const GLuint* buffers) {
     for (GLsizei i = 0; i < n; ++i) {
         const GLuint id = buffers[i];
         GlBuffer* bp = find_buf(g, id);
-        if (bp && bp->allocated && !bp->deleted) {
+        if (!bp || !bp->allocated) g.buf_names.remove(id); // never bound
+        else if (!bp->deleted) {
             if (g.bound_vbo == id) g.bound_vbo = 0u;
             if (g.bound_ibo == id) g.bound_ibo = 0u;
             if (g.bound_pack_buf == id) g.bound_pack_buf = 0u;
@@ -5243,10 +5230,10 @@ void glBindBuffer(GLenum target, GLuint buffer) {
     uint32_t* bind = buf_binding(g, target);
     if (!bind) return set_err(GL_INVALID_ENUM);
     if (!buf_name_ok(g, buffer)) return set_err(GL_INVALID_OPERATION);
+    // The name of a deleted buffer starts a new object
+    if (const GlBuffer* old = find_buf(g, buffer); old && old->deleted) buffer_free(buffer), --g.deleted_bufs;
     GlBuffer* bp = buffer ? ensure_buf(g, buffer) : nullptr;
     if (buffer != 0u && !bp) { set_err(GL_OUT_OF_MEMORY); return; }
-    // The name of a deleted buffer starts a new object
-    if (bp && bp->deleted) buffer_free(buffer), --g.deleted_bufs, bp->allocated = true;
     if (bp) bp->bound = true;
     *bind = buffer;
 }
@@ -6144,6 +6131,7 @@ void glint::buffer_free(uint32_t id) {
     glsl_buffer_deleted(id);
     usr::free(b->ptr);
     *b = GlBuffer{};
+    ctx().buf_names.remove(id);
 }
 
 void glint::tex_gen_mips(GlTexture& t) {

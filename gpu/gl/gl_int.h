@@ -69,6 +69,12 @@ struct DynArray {
 };
 
 
+} // namespace glint
+
+#include "gl/gl_names.h"
+
+namespace glint {
+
 using gpu::core::CullMode;
 using gpu::core::ViewportState;
 using gpu::core::util::ClipVertex;
@@ -775,7 +781,8 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     DynArray<GlTexture> textures;
     DynArray<GlSampler> samplers;
     uint32_t  tex_serial;
-    DynArray<GlBuffer>  buffers;
+    NameSet             buf_names;
+    NameTable<GlBuffer> buffers; // exist once bound
     GlslState* glsl;      // GLSL objects and programmable pipeline state, nullptr without kDrmCapPipe
     ArbState* arb;        // ARB vertex and fragment programs, with glsl
     abi::PipeCaps pipe_caps;
@@ -913,22 +920,21 @@ inline GlTexture* ensure_tex(GlContext& g, uint32_t id) {
     return &t;
 }
 inline GlBuffer* find_buf(GlContext& g, uint32_t id) {
-    return (id > 0u && id <= g.buffers.count) ? &g.buffers[id - 1u] : nullptr;
+    return g.buffers.find(id);
 }
 inline const GlBuffer* find_buf(const GlContext& g, uint32_t id) {
-    return (id > 0u && id <= g.buffers.count) ? &g.buffers[id - 1u] : nullptr;
+    return g.buffers.find(id);
 }
 inline GlBuffer* ensure_buf(GlContext& g, uint32_t id) {
-    if (id == 0u) return nullptr;
-    if (id > g.buffers.count && !g.buffers.resize(id)) return nullptr;
-    GlBuffer& b = g.buffers[id - 1u];
-    b.allocated = true;
-    return &b;
+    GlBuffer* b = g.buffers.ensure(id);
+    if (!b || !g.buf_names.add(id)) return nullptr;
+    b->allocated = true;
+    return b;
 }
 // Names not from glGenBuffers are errors in the core profile
 inline bool buf_name_ok(const GlContext& g, uint32_t id) {
     const GlBuffer* b = find_buf(g, id);
-    return !g.core || !id || (b && b->allocated);
+    return !g.core || !id || (g.buf_names.has(id) && !(b && b->deleted));
 }
 bool xfb_ok();
 void array_element(GLint i); // glArrayElement without GL_PRIMITIVE_RESTART
