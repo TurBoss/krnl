@@ -57,13 +57,14 @@ struct Options {
     bool uniform_blocks = false; // GL_ARB_uniform_buffer_object
     uint32_t max_stage_blocks = 12, max_combined_blocks = 24, max_block_size = 65536;
     bool texture_lod = false;   // GL_ARB_shader_texture_lod: explicit LOD and gradients in both stages
-    uint32_t max_version = 120; // highest desktop #version accepted; 130 needs integer shader support, 140 buffer textures
+    uint32_t max_version = 120; // highest desktop #version accepted; 130 needs integer shader support, 140 buffer textures, 150 geometry shaders
     bool compat = true; // GL_ARB_compatibility: the fixed-function built-ins of GLSL 1.30 stay in later versions
     uint32_t max_uniform_vec4s = 4096; // per stage constant buffer
     // Built-in constants (gl_Max*)
     uint32_t max_lights = 8, max_clip_planes = 8, max_texture_units = 8, max_texture_coords = 8;
     uint32_t max_vertex_attribs = 16, max_varying_vec4s = kMaxVaryingVec4s, max_vertex_texture_units = 16;
     uint32_t max_geometry_texture_units = 16, max_combined_texture_units = 32, max_texture_image_units = 16, max_draw_buffers = 8;
+    uint32_t max_geometry_vertices = 256, max_geometry_components = 1024; // gl_MaxGeometryOutputVertices, total components
     int32_t min_texel_offset = -8, max_texel_offset = 7;
 };
 
@@ -110,6 +111,7 @@ struct Node;
 struct Function;
 struct Edge;
 struct Block;
+struct IoBlock;
 } // namespace detail
 
 // Shader flags
@@ -139,14 +141,23 @@ struct Shader {
     Vec<detail::Function> fns;
     Vec<detail::Edge> edges;
     Vec<detail::Block> blocks;
+    Vec<detail::IoBlock> io_blocks; // of shader inputs and outputs
     Vec<uint32_t> lists;   // child lists of nodes and function parameters
     Vec<uint32_t> consts;  // flattened 32-bit constant components
     Vec<uint32_t> globals; // global symbols in declaration order
     Vec<uint32_t> inits;   // global declarations with initializers, run at the start of main
     uint32_t main = kNoSlot;
+    // Layout qualifiers of a geometry shader
+    bool gs_has_in = false, gs_has_out = false;
+    GsPrim gs_in = GsPrim::kPoints, gs_out = GsPrim::kPoints;
+    uint32_t gs_max_vertices = kNoSlot;
+    // gl_PerVertex of the outputs (0) and geometry shader inputs (1): members of a redeclaration, used without one
+    uint32_t per_vertex[2] = {0, 0};
+    bool per_vertex_bare[2] = {false, false};
     uint32_t prelude_syms = 0; // symbols [0, prelude_syms) are built-in
 
     bool v140() const { return !es && version >= 140; }
+    bool v150() const { return !es && version >= 150; }
     bool compat() const { return !es && (version < 140 || opt.compat); } // has the fixed-function built-ins
 };
 
@@ -191,7 +202,8 @@ struct UniformBlock {
 struct Attribute {
     uint32_t name = 0;
     GlType type = GlType::kNone;
-    uint8_t location = 0, locs = 1; // locs consecutive locations (matrix columns)
+    uint8_t location = 0, locs = 1; // locs consecutive locations (matrix columns, array elements)
+    uint8_t array = 1;              // elements of an array (GLSL 1.50)
     bool builtin = false;
 };
 

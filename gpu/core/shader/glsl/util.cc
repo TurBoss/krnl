@@ -130,7 +130,7 @@ void diag(Vec<char>& log, bool error, uint32_t file, uint32_t line, uint32_t col
 const Member& member(const Shader& sh, const Type& t, uint32_t i) { return sh.members[sh.structs[t.strct].first + i]; }
 
 void type_str(const Shader& sh, const Type& t, Str& out) {
-    const Type e = t.elem();
+    const Type e = t.base_elem();
     if (e.base == Base::kError) out << "<error>";
     else if (e.base == Base::kVoid) out << "void";
     else if (e.base == Base::kStruct) out << sh.names.str(sh.structs[e.strct].name);
@@ -140,6 +140,8 @@ void type_str(const Shader& sh, const Type& t, Str& out) {
                 out << kTypeKws[i].name;
                 break;
             }
+    if (t.outer > 0) out << '[' << static_cast<uint32_t>(t.outer) << ']';
+    else if (t.outer < 0) out << "[]";
     if (t.array > 0) out << '[' << static_cast<uint32_t>(t.array) << ']';
     else if (t.array < 0) out << "[]";
 }
@@ -152,7 +154,7 @@ uint32_t slots(const Shader& sh, const Type& t) {
     } else if (t.basic()) {
         n = t.cols;
     }
-    return n * (t.array > 0 ? static_cast<uint32_t>(t.array) : 1);
+    return n * t.count();
 }
 
 bool has_base(const Shader& sh, const Type& t, Base b) {
@@ -201,7 +203,7 @@ uint32_t samplers(const Shader& sh, const Type& t) {
     } else if (t.base == Base::kSampler) {
         n = 1;
     }
-    return n * (t.array > 0 ? static_cast<uint32_t>(t.array) : 1);
+    return n * t.count();
 }
 
 uint32_t comps(const Shader& sh, const Type& t) {
@@ -212,7 +214,7 @@ uint32_t comps(const Shader& sh, const Type& t) {
     } else if (t.basic()) {
         n = t.rows * t.cols;
     }
-    return n * (t.array > 0 ? static_cast<uint32_t>(t.array) : 1);
+    return n * t.count();
 }
 
 bool has_sampler(const Shader& sh, const Type& t) {
@@ -225,7 +227,7 @@ bool has_sampler(const Shader& sh, const Type& t) {
 }
 
 bool same_struct_types(const Shader& a, const Type& ta, const Shader& b, const Type& tb) {
-    if (ta.base != tb.base || ta.array != tb.array) return false;
+    if (ta.base != tb.base || ta.array != tb.array || ta.outer != tb.outer) return false;
     if (ta.base != Base::kStruct) return ta == tb;
     const Struct& sa = a.structs[ta.strct];
     const Struct& sb = b.structs[tb.strct];
@@ -242,7 +244,7 @@ bool same_struct_types(const Shader& a, const Type& ta, const Shader& b, const T
 
 namespace {
 void slot_walk(const Shader& sh, const Type& t, uint32_t& comp, Vec<SlotDesc>& out) {
-    const uint32_t n = t.array > 0 ? static_cast<uint32_t>(t.array) : 1;
+    const uint32_t n = t.count();
     for (uint32_t e = 0; e < n; ++e) {
         if (t.base == Base::kStruct) {
             const Struct& s = sh.structs[t.strct];

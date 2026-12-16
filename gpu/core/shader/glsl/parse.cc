@@ -7,7 +7,9 @@
 namespace gpu::shader::glsl {
 namespace {
 
-enum EntKind : uint8_t { kEntVar, kEntStruct, kEntFn, kEntBlock };
+enum EntKind : uint8_t { kEntVar, kEntStruct, kEntFn, kEntBlock, kEntIoBlock };
+
+constexpr uint32_t kIoName = 0x80000000u; // Ent::id of a kEntBlock naming an input or output block
 
 struct Ent {
     uint32_t name;
@@ -24,6 +26,8 @@ struct Quals {
     Packing packing = Packing::kNone;    // layout(std140 / shared / packed)
     uint8_t major = 0;                   // layout(column_major: 1, row_major: 2)
     uint8_t coord = 0;                   // layout(origin_upper_left: 1, pixel_center_integer: 2)
+    uint8_t prims = 0;                   // geometry shader primitive: bit in kGsLayouts
+    uint32_t max_vertices = kNone;       // layout(max_vertices = N)
 };
 
 struct Parser {
@@ -32,11 +36,12 @@ struct Parser {
     const Vec<Token>& tk;
     const Vec<uint32_t>& ext;
     size_t p = 0, start = 0; // start: first token of the compilation unit
-    uint32_t unit_syms = 0, unit_structs = 0, unit_blocks = 0; // those of earlier compilation units lie below
+    uint32_t unit_syms = 0, unit_structs = 0, unit_blocks = 0, unit_io = 0; // those of earlier compilation units lie below
     Packing def_packing = Packing::kShared; // layout(...) uniform;
     uint8_t def_major = 1;
     bool coord_used = false, coord_decl = false; // gl_FragCoord used, and redeclared with the layout qualifiers
     uint8_t coord = 0;
+    bool pv_decl[2] = {false, false}, pv_alone = false; // gl_PerVertex redeclared, a member of it redeclared alone
     bool builtin = false, dead = false, failed = false;
     uint32_t cur_fn = kNone;
     bool saw_return = false; // the function body being parsed has a return statement
@@ -239,6 +244,13 @@ struct Parser {
     bool parse_quals(Quals& q);
     bool parse_layout(Quals& q, bool member = false);
     void uniform_block(const Quals& q);
+    void gs_layout(const Quals& q);
+    void gs_sizes(const Token& at);
+    int32_t gs_len = 0; // explicit size of an earlier input array
+    int32_t gs_size(int32_t n, const Token& at);
+    void io_block(const Quals& q);
+    void per_vertex(const Quals& q, const Vec<Symbol>& mem, const Token& nm);
+    bool io_base_ok(const Type& t) const;
     bool block_members(const Quals& q, Vec<Member>& mem);
     Type parse_type(bool& prec, bool allow_array = true);
     Type struct_spec();
@@ -270,7 +282,9 @@ struct Parser {
 uint32_t Parser::sym_ref(uint32_t sid, const Token& at) {
     Symbol& s = sh.syms[sid];
     s.flags |= kSymUsed;
+    if (s.hidden) error(at, "not a member of the redeclared gl_PerVertex");
     coord_used |= s.bi == Bi::kFragCoord;
+    if (const bool in = s.qual == Qual::kGeomIn; sh.stage != Stage::kFragment && per_vertex_member(s.bi) && !pv_decl[in]) sh.per_vertex_bare[in] = true;
     if (s.qual == Qual::kConst && s.value != kNone) {
         const uint32_t n = node(NK::kConst, s.type, at, s.value);
         return n;
@@ -288,6 +302,7 @@ bool Parser::lvalue(uint32_t n, bool mark, const char* what) {
         if (s.qual == Qual::kConst) why = "constant";
         else if (s.qual == Qual::kUniform) why = "uniform";
         else if (s.qual == Qual::kAttribute) why = "attribute";
+        else if (s.qual == Qual::kGeomIn) why = "geometry shader input";
         else if (s.qual == Qual::kVarying && sh.stage == Stage::kFragment) why = "fragment shader varying";
         else if (s.flags & kSymReadOnly) why = (s.flags & kSymParam) ? "read-only parameter" : "read-only built-in variable";
         else if (s.type.base == Base::kSampler || has_sampler(sh, s.type)) why = "sampler";
@@ -465,6 +480,21 @@ uint32_t Parser::logical(T op, uint32_t l, uint32_t r, const Token& at) {
 }
 
 uint32_t Parser::assign(Bop op, uint32_t l, uint32_t r, const Token& at) {
+    // Whole interface blocks copy member by member, which other implementations accept
+    if (const Node a = sh.nodes[l], b = sh.nodes[r]; op == kAssignOp && a.kind == NK::kIoBlock && b.kind == NK::kIoBlock) {
+        const IoBlock x = sh.io_blocks[a.a], y = sh.io_blocks[b.a];
+        bool same = !a.type.arr() && !b.type.arr() && x.name == y.name && x.count == y.count;
+        for (uint32_t k = 0; same && k < x.count; ++k) same = sh.syms[x.first + k].name == sh.syms[y.first + k].name;
+        uint32_t all = kNone;
+        for (uint32_t k = 0; same && k < x.count; ++k) {
+            uint32_t d = sym_ref(x.first + k, at), s = sym_ref(y.first + k, at);
+            if (a.b != kNone) d = index(d, a.b, at);
+            if (b.b != kNone) s = index(s, b.b, at);
+            const uint32_t n = assign(op, d, s, at);
+            all = all == kNone ? n : node(NK::kComma, ty(n), at, all, n);
+        }
+        if (same) return all;
+    }
     if (erroneous(l) || erroneous(r)) return err_node(at);
     if (!lvalue(l, true, "assignment")) return err_node(at);
     const Type lt = ty(l);
@@ -522,20 +552,30 @@ void Parser::note_index(uint32_t base, uint32_t idx) {
         n = sh.nodes[n].a;
     if (sh.nodes[n].kind != NK::kVar) return;
     Symbol& s = sh.syms[sh.nodes[n].a];
+    // Vertices are selected by the operand itself
+    if (n == base && s.qual == Qual::kGeomIn) {
+        if (is_const(idx) && static_cast<int32_t>(cval(idx)) > s.max_vertex) s.max_vertex = static_cast<int32_t>(cval(idx));
+        return;
+    }
+    const bool dim = s.type.outer ? sh.nodes[base].kind == NK::kIndex && sh.nodes[base].a == n : n == base;
     if (!is_const(idx)) s.flags |= kSymDynIndex;
-    else if (n == base && static_cast<int32_t>(cval(idx)) > s.max_index) s.max_index = static_cast<int32_t>(cval(idx));
+    else if (dim && static_cast<int32_t>(cval(idx)) > s.max_index) s.max_index = static_cast<int32_t>(cval(idx));
 }
 
 uint32_t Parser::index(uint32_t base, uint32_t idx, const Token& at) {
     if (erroneous(base) || erroneous(idx)) return err_node(at);
     const Type bt = ty(base);
+    if (sh.nodes[base].kind == NK::kIoBlock && !bt.arr()) {
+        error(at, "interface block is not an array");
+        return err_node(at);
+    }
     if (!ty(idx).integer() || !ty(idx).scalar()) {
         type_error(idx, "array index must be an integer scalar, found", ty(idx));
         return err_node(at);
     }
     Type rt;
     uint32_t size;
-    if (bt.arr()) rt = bt.elem(), size = bt.array > 0 ? static_cast<uint32_t>(bt.array) : 0;
+    if (bt.arr()) rt = bt.elem(), size = bt.length() > 0 ? static_cast<uint32_t>(bt.length()) : 0;
     else if (bt.matrix()) rt = bt.col(), size = bt.cols;
     else if (bt.vector()) rt = mk(bt.base), size = bt.rows;
     else {
@@ -545,7 +585,9 @@ uint32_t Parser::index(uint32_t base, uint32_t idx, const Token& at) {
     if (is_const(idx)) {
         const int32_t v = static_cast<int32_t>(cval(idx));
         // GLSL 1.10 section 7.6: implicitly sized gl_TexCoord holds at most gl_MaxTextureCoords
-        const Node& b = sh.nodes[base];
+        const Node& bn = sh.nodes[base];
+        const Node& b = bn.kind == NK::kIndex && ty(bn.a).outer ? sh.nodes[bn.a] : bn;
+        if (!size && b.kind == NK::kVar && sh.syms[b.a].qual == Qual::kGeomIn && &b == &bn) size = 6; // until the layout is known
         if (!size && b.kind == NK::kVar && sh.syms[b.a].bi == Bi::kTexCoord) size = sh.opt.max_texture_coords;
         if (!size && b.kind == NK::kVar && sh.syms[b.a].bi == Bi::kClipDistance) size = sh.opt.max_clip_planes;
         if (v < 0 || (size && static_cast<uint32_t>(v) >= size)) {
@@ -556,7 +598,7 @@ uint32_t Parser::index(uint32_t base, uint32_t idx, const Token& at) {
         }
     } else {
         // Also gl_TexCoord: a variable index needs a sized redeclaration (GLSL 1.10 section 7.6)
-        if (bt.array < 0) {
+        if (bt.length() < 0) {
             error_n(idx, "implicitly sized array indexed with a non-constant expression");
             return err_node(at);
         }
@@ -571,6 +613,7 @@ uint32_t Parser::index(uint32_t base, uint32_t idx, const Token& at) {
             return err_node(at);
         }
     }
+    if (sh.nodes[base].kind == NK::kIoBlock) return node(NK::kIoBlock, rt, at, sh.nodes[base].a, idx);
     note_index(base, idx);
     return fold(node(NK::kIndex, rt, at, base, idx));
 }
@@ -579,6 +622,22 @@ uint32_t Parser::field(uint32_t base, const Token& nm) {
     if (erroneous(base)) return base;
     const Type bt = ty(base);
     const char* s = sh.names.str(nm.val);
+    if (const Node b = sh.nodes[base]; b.kind == NK::kIoBlock) {
+        const IoBlock& io = sh.io_blocks[b.a];
+        if (bt.arr()) {
+            error(nm, "members of an interface block array need an index");
+            return err_node(nm);
+        }
+        for (uint32_t k = io.first; k < io.first + io.count; ++k) {
+            if (sh.syms[k].io_name != nm.val) continue;
+            const uint32_t v = sym_ref(k, nm);
+            return b.b == kNone ? v : index(v, b.b, nm);
+        }
+        Str m;
+        m << "no member named '" << s << "' in interface block";
+        error(nm, m.c_str());
+        return err_node(nm);
+    }
     if (bt.base == Base::kStruct && !bt.arr()) {
         const Struct& st = sh.structs[bt.strct];
         for (uint32_t i = 0; i < st.count; ++i)
@@ -961,12 +1020,12 @@ uint32_t Parser::postfix() {
                 advance();
                 expect(T::kRParen, "expected ')' after length(");
                 if (sh.es || sh.version < 120) error(nm, "array length() requires GLSL 1.20");
-                if (ty(n).array < 0) {
+                if (ty(n).length() < 0) {
                     error(nm, "length() of an implicitly sized array");
                     n = err_node(at);
                     continue;
                 }
-                const uint32_t v = static_cast<uint32_t>(ty(n).array);
+                const uint32_t v = static_cast<uint32_t>(ty(n).length());
                 n = cnode(mk(Base::kInt), &v, 1, at);
                 continue;
             }
@@ -1037,6 +1096,11 @@ uint32_t Parser::primary() {
             if (dead) return err_node(t);
             return call(t.val, args, t);
         }
+        if (e && e->kind == kEntIoBlock) {
+            Type b = mk(Base::kVoid);
+            b.array = sh.io_blocks[e->id].array;
+            return node(NK::kIoBlock, b, t, e->id);
+        }
         if (!e || e->kind != kEntVar) {
             Str m;
             m << (e ? "function '" : "undeclared identifier '") << sh.names.str(t.val) << (e ? "' used as a variable" : "'");
@@ -1104,6 +1168,18 @@ static bool layout_name(const char* s, const char* name) {
     return *s == *name;
 }
 
+// Primitive names of geometry shader layouts; bit 0 of use: in, bit 1: out
+struct GsLayout {
+    const char* name;
+    GsPrim prim;
+    uint8_t use;
+};
+static constexpr GsLayout kGsLayouts[] = {
+    {"points", GsPrim::kPoints, 3}, {"lines", GsPrim::kLines, 1}, {"lines_adjacency", GsPrim::kLinesAdj, 1},
+    {"triangles", GsPrim::kTriangles, 1}, {"triangles_adjacency", GsPrim::kTrianglesAdj, 1},
+    {"line_strip", GsPrim::kLines, 2}, {"triangle_strip", GsPrim::kTriangles, 2},
+};
+
 // layout(location = N [, index = M]) of GL_ARB_explicit_attrib_location: integer literals only, followed by 'in' or 'out';
 // packing and matrix layout of GL_ARB_uniform_buffer_object for uniform blocks, the latter also for a member
 bool Parser::parse_layout(Quals& q, bool member) {
@@ -1129,13 +1205,25 @@ bool Parser::parse_layout(Quals& q, bool member) {
             if (known) continue;
         }
         if (ext[kExtFragCoord] && !member) {
-            const uint8_t c = str_eq(nm, "origin_upper_left") ? 1 : str_eq(nm, "pixel_center_integer") ? 2 : 0;
+            const uint8_t c = layout_name(nm, "origin_upper_left") ? 1 : layout_name(nm, "pixel_center_integer") ? 2 : 0;
             q.coord |= c;
             if (c) continue;
         }
+        const bool is_max = sh.stage == Stage::kGeometry && sh.v150() && !member && layout_name(nm, "max_vertices");
+        if (sh.stage == Stage::kGeometry && sh.v150() && !member) {
+            uint8_t bit = 0;
+            for (uint32_t k = 0; k < sizeof(kGsLayouts) / sizeof(kGsLayouts[0]); ++k)
+                if (layout_name(nm, kGsLayouts[k].name)) bit = static_cast<uint8_t>(1u << k);
+            if (bit && q.prims) {
+                error(id, "more than one primitive type in a layout qualifier");
+                return false;
+            }
+            q.prims |= bit;
+            if (bit) continue;
+        }
         const bool is_loc = ext[kExtExplicitAttribLoc] && !member && str_eq(nm, "location");
         const bool is_idx = ext[kExtExplicitAttribLoc] && !member && str_eq(nm, "index");
-        if (!is_loc && !is_idx) {
+        if (!is_loc && !is_idx && !is_max) {
             Str m;
             m << "unknown layout qualifier '" << nm << "'";
             error(id, m.c_str());
@@ -1148,10 +1236,17 @@ bool Parser::parse_layout(Quals& q, bool member) {
             return false;
         }
         advance();
-        (is_loc ? q.loc : q.index) = v.val;
+        (is_max ? q.max_vertices : is_loc ? q.loc : q.index) = v.val;
     } while (accept(T::kComma));
     if (!expect(T::kRParen, "expected ')' after layout qualifiers")) return false;
     const bool blk = q.packing != Packing::kNone || q.major;
+    if (q.prims || q.max_vertices != kNone) {
+        if (blk || q.loc != kNone || q.index != kNone || !(is(T::kIn) || is(T::kOut)) || la(1).kind != T::kSemi) {
+            error(at, "geometry shader layout qualifiers only apply to 'in' or 'out' alone");
+            return false;
+        }
+        return true;
+    }
     if (q.coord) {
         const bool in = is(T::kVarying) || is(T::kIn);
         if (!in || blk || q.loc != kNone || q.index != kNone) {
@@ -1210,15 +1305,17 @@ bool Parser::parse_quals(Quals& q) {
             return false;
         }
         const bool in = is(T::kIn);
-        q.io = true, q.q = in ? (vs ? Qual::kAttribute : Qual::kVarying) : vs ? Qual::kVarying : Qual::kFragOut;
+        const bool fs = sh.stage == Stage::kFragment;
+        q.io = true, q.q = in ? (vs ? Qual::kAttribute : fs ? Qual::kVarying : Qual::kGeomIn) : fs ? Qual::kFragOut : Qual::kVarying;
         advance();
     }
-    if (q.interp && !(q.io && q.q == Qual::kVarying)) {
+    const bool between = q.q == Qual::kVarying || q.q == Qual::kGeomIn; // two shader stages
+    if (q.interp && !(q.io && between)) {
         error(t, "interpolation qualifiers require a vertex shader output or fragment shader input");
         return false;
     }
     if (q.invariant && !q.centroid && q.q == Qual::kFragOut) return true;
-    if ((q.invariant || q.centroid) && q.q != Qual::kVarying) {
+    if ((q.invariant || q.centroid) && !between) {
         error(t, q.centroid ? "'centroid' requires a varying" : "'invariant' requires a varying or an output");
         return false;
     }
@@ -1330,7 +1427,7 @@ void Parser::uniform_block(const Quals& q) {
         }
         return clash;
     };
-    if (taken(b.name)) return;
+    if (const Ent* e = lookup_local(b.name); !(e && e->kind == kEntBlock && e->id & kIoName) && taken(b.name)) return;
     declare(b.name, kEntBlock, static_cast<uint32_t>(sh.blocks.size()));
     if (b.instance) {
         if (taken(inst.val)) return;
@@ -1378,6 +1475,214 @@ void Parser::uniform_block(const Quals& q) {
         declare(y.name, kEntVar, sid);
         sh.globals.push(sid);
     }
+}
+
+// The vertex count of the input primitive sizes every input array; sizes and indices used before have to fit
+void Parser::gs_sizes(const Token& at) {
+    const int32_t n = static_cast<int32_t>(gs_prim_vertices(sh.gs_in));
+    for (Symbol& s : sh.syms) {
+        if (s.qual != Qual::kGeomIn || !s.type.arr()) continue;
+        int32_t& len = s.type.outer ? s.type.outer : s.type.array;
+        if ((len > 0 && len != n) || s.max_vertex >= n) error(at, "input array size or index does not match the input primitive");
+        len = n;
+    }
+    for (IoBlock& b : sh.io_blocks)
+        if (b.qual == Qual::kGeomIn) b.array = n;
+}
+
+// Size of an input array: that of the layout if known, all explicit ones have to agree
+int32_t Parser::gs_size(int32_t n, const Token& at) {
+    if (n > 0) {
+        const int32_t want = sh.gs_has_in ? static_cast<int32_t>(gs_prim_vertices(sh.gs_in)) : gs_len;
+        if (want && n != want) error(at, sh.gs_has_in ? "input array size does not match the input primitive" : "input arrays have different sizes");
+        gs_len = n;
+    }
+    return sh.gs_has_in ? static_cast<int32_t>(gs_prim_vertices(sh.gs_in)) : n;
+}
+
+// layout(primitive) in;  layout(primitive, max_vertices = N) out;
+void Parser::gs_layout(const Quals& q) {
+    const Token at = cur();
+    const bool in = is(T::kIn);
+    advance(), advance();
+    const GsLayout* l = nullptr;
+    for (uint32_t k = 0; k < sizeof(kGsLayouts) / sizeof(kGsLayouts[0]); ++k)
+        if (q.prims == 1u << k) l = &kGsLayouts[k];
+    if ((l && !(l->use & (in ? 1 : 2))) || (in && q.max_vertices != kNone)) return error(at, "layout qualifier not allowed here");
+    if (l) {
+        bool& has = in ? sh.gs_has_in : sh.gs_has_out;
+        GsPrim& prim = in ? sh.gs_in : sh.gs_out;
+        if (has && prim != l->prim) return error(at, "conflicting primitive types in layout qualifiers");
+        const bool first = !has;
+        has = true, prim = l->prim;
+        if (in && first) gs_sizes(at);
+    }
+    if (q.max_vertices == kNone) return;
+    if (q.max_vertices > sh.opt.max_geometry_vertices) error(at, "max_vertices exceeds gl_MaxGeometryOutputVertices");
+    else if (sh.gs_max_vertices != kNone && sh.gs_max_vertices != q.max_vertices) error(at, "conflicting max_vertices in layout qualifiers");
+    else sh.gs_max_vertices = q.max_vertices;
+}
+
+// Shader inputs and outputs are numeric, from GLSL 1.50 on also structures of such members
+bool Parser::io_base_ok(const Type& t) const {
+    if (t.base == Base::kStruct) return sh.v150() && !has_base(sh, t, Base::kBool) && !has_sampler(sh, t);
+    return t.base == Base::kFloat || (t.integer() && v130());
+}
+
+// Redeclaration of the built-in block: gives arrays their size and hides the members it leaves out
+void Parser::per_vertex(const Quals& q, const Vec<Symbol>& mem, const Token& nm) {
+    const bool in = q.q == Qual::kGeomIn;
+    Vec<uint32_t> own; // members of the built-in block
+    for (uint32_t k = 0; k < sh.prelude_syms; ++k) {
+        const Symbol& s = sh.syms[k];
+        const Bi b = s.bi;
+        if (per_vertex_member(b) && (s.qual == Qual::kGeomIn) == in) own.push(k);
+    }
+    if (sh.stage == Stage::kFragment) own.clear();
+    if (pv_decl[in]) return error(nm, "gl_PerVertex redeclared twice");
+    if (sh.per_vertex_bare[in]) return error(nm, "gl_PerVertex redeclared after one of its members was used");
+    if (!in && pv_alone) return error(nm, "gl_PerVertex redeclared after one of its members");
+    uint32_t mask = 1u << 31;
+    for (uint32_t k : own) sh.syms[k].hidden = true;
+    for (const Symbol& m : mem) {
+        Symbol* o = nullptr;
+        for (uint32_t k : own)
+            if ((in ? sh.syms[k].io_name : sh.syms[k].name) == m.io_name) o = &sh.syms[k];
+        const bool arr = o && (in ? o->type.outer : o->type.array) != 0;
+        if (!o || o->type.base_elem() != m.type.base_elem() || arr != (m.type.array != 0)) {
+            error(nm, "gl_PerVertex redeclared with a member the built-in block does not have");
+            continue;
+        }
+        const uint32_t max = o->bi == Bi::kTexCoord ? sh.opt.max_texture_coords : sh.opt.max_clip_planes;
+        if (m.type.array > 0 && static_cast<uint32_t>(m.type.array) > max) error(nm, "array in gl_PerVertex exceeds its maximum size");
+        else if (m.type.array > 0 && (in ? o->type.outer : 1)) o->type.array = m.type.array;
+        o->hidden = false, mask |= 1u << static_cast<uint32_t>(o->bi);
+    }
+    pv_decl[in] = true;
+    if (sh.per_vertex[in] && sh.per_vertex[in] != mask) error(nm, "gl_PerVertex redeclared differently in another shader of the stage");
+    sh.per_vertex[in] = mask;
+}
+
+// in / out Name { members } [instance [ '[' size ']' ]];
+void Parser::io_block(const Quals& q) {
+    const Token nm = cur();
+    const bool gin = q.q == Qual::kGeomIn, in = gin || (q.q == Qual::kVarying && sh.stage == Stage::kFragment);
+    advance(), advance();
+    Vec<Symbol> mem;
+    while (!is(T::kRBrace) && !is(T::kEof) && !dead) {
+        Quals mq;
+        for (; qual_start(); advance()) {
+            const uint16_t interp = is(T::kFlat) ? kSymFlat : is(T::kSmooth) ? kSymSmooth : is(T::kNoPerspective) ? kSymNoPersp : 0;
+            if (interp && !mq.interp) mq.interp = interp;
+            else if (is(T::kCentroid) && !mq.centroid) mq.centroid = true;
+            else if (is(T::kInvariant) && !mq.invariant && !in) mq.invariant = true;
+            else if (is(in ? T::kIn : T::kOut) && !mq.io) mq.io = true;
+            else if (dead) break;
+            else {
+                error(cur(), "qualifier not allowed on an interface block member");
+                dead = true;
+            }
+        }
+        if (is(T::kStruct)) error(cur(), "structures cannot be defined in an interface block");
+        const Token mt = cur();
+        bool prec = false;
+        const Type base = parse_type(prec, true);
+        if (dead || base.err()) break;
+        do {
+            const Token n = cur();
+            if (!expect(T::kIdent, "expected member name")) break;
+            Symbol s;
+            s.name = kNone, s.io_name = n.val, s.type = array_suffix(base), s.qual = q.q, s.line = n.line;
+            if (s.type.err()) break;
+            if (!io_base_ok(s.type.base_elem())) error(mt, "interface block members must be numeric");
+            const uint16_t interp = mq.interp ? mq.interp : q.interp;
+            const bool ints = s.type.integer() || (s.type.base == Base::kStruct && (has_base(sh, s.type, Base::kInt) || has_base(sh, s.type, Base::kUint)));
+            if (ints && sh.stage == Stage::kFragment && interp != kSymFlat) error(n, "integer fragment shader inputs must be qualified 'flat'");
+            s.flags = static_cast<uint16_t>(kSymGlobal | interp | (mq.centroid || q.centroid ? kSymCentroid : 0) |
+                                            (mq.invariant || q.invariant ? kSymInvariant : 0));
+            if (is(T::kAssign)) {
+                error(cur(), "interface block members cannot be initialized");
+                dead = true;
+            }
+            const char* ms = sh.names.str(n.val);
+            if (!builtin && starts_with(ms, "gl_") && !str_eq(sh.names.str(nm.val), "gl_PerVertex")) error(n, "identifiers starting with 'gl_' are reserved");
+            for (const Symbol& o : mem)
+                if (o.io_name == n.val) error(n, "duplicate interface block member name");
+            mem.push(s);
+        } while (accept(T::kComma));
+        expect(T::kSemi, "expected ';' after interface block member");
+    }
+    if (!expect(T::kRBrace, "expected '}'")) return;
+    if (mem.empty()) error(nm, "interface block must have at least one member");
+    IoBlock b;
+    b.name = nm.val, b.qual = q.q, b.count = static_cast<uint32_t>(mem.size());
+    Token inst = nm;
+    if (is(T::kIdent)) {
+        inst = cur(), b.instance = true;
+        advance();
+        const Type t = array_suffix(mk(Base::kVoid));
+        if (t.err()) return;
+        b.array = t.array;
+    }
+    expect(T::kSemi, "expected ';' after interface block");
+    if (dead || failed) return;
+    if (gin && !b.array) return error(nm, "geometry shader input blocks must be arrays");
+    if (!gin && b.array < 0) return error(inst, "interface block arrays must be sized");
+    if (gin) b.array = gs_size(b.array, inst);
+    const char* bs = sh.names.str(b.name);
+    if (!builtin && starts_with(bs, "gl_")) {
+        const bool known = str_eq(bs, "gl_PerVertex") && (gin ? str_eq(sh.names.str(inst.val), "gl_in") : !b.instance);
+        if (!known) return error(nm, "identifiers starting with 'gl_' are reserved");
+        return per_vertex(q, mem, nm);
+    }
+    auto taken = [&](uint32_t name) {
+        const char* s = sh.names.str(name);
+        const bool clash = lookup_local(name) != nullptr, res = !builtin && starts_with(s, "gl_");
+        if (clash || res) {
+            Str m;
+            m << (clash ? "redefinition of '" : "identifiers starting with 'gl_' are reserved: '") << s << "'";
+            error(nm, m.c_str());
+        }
+        return clash || res;
+    };
+    // Blocks of different interfaces may share a name, nothing else may reuse it
+    const Ent* e = lookup_local(b.name);
+    if (!(e && e->kind == kEntBlock) && taken(b.name)) return;
+    if (b.instance && taken(inst.val)) return;
+    for (const Symbol& m : mem) {
+        if (b.instance) break;
+        if (taken(m.io_name)) return;
+    }
+    uint32_t id = kNone;
+    for (uint32_t i = 0; i < sh.io_blocks.size(); ++i) {
+        const IoBlock& o = sh.io_blocks[i];
+        if (o.name != b.name || o.qual != b.qual) continue;
+        if (i >= unit_io) return error(nm, "interface block name used twice");
+        // The same block in another compilation unit of the stage has to match
+        bool same = o.count == b.count && o.instance == b.instance && (o.array == b.array || gin);
+        for (uint32_t k = 0; same && k < o.count; ++k) {
+            const Symbol& m = sh.syms[o.first + k];
+            same = m.io_name == mem[k].io_name && m.type.base_elem() == mem[k].type.base_elem() &&
+                   ((m.flags ^ mem[k].flags) & (kSymInterp | kSymCentroid)) == 0;
+        }
+        if (!same) return error(nm, "interface block declared differently in another shader of the stage");
+        id = i;
+    }
+    if (id == kNone) {
+        id = static_cast<uint32_t>(sh.io_blocks.size()), b.first = static_cast<uint32_t>(sh.syms.size());
+        sh.io_blocks.push(b);
+        for (Symbol& m : mem) {
+            Str full;
+            full << bs << '.' << sh.names.str(m.io_name);
+            m.name = sh.names.intern(full.c_str(), full.v.size()), m.io_block = id;
+            if (b.array) (m.type.array ? m.type.outer : m.type.array) = b.array;
+            sh.syms.push(m);
+            sh.globals.push(static_cast<uint32_t>(sh.syms.size() - 1));
+        }
+    }
+    declare(b.name, kEntBlock, id | kIoName);
+    if (b.instance) return declare(inst.val, kEntIoBlock, id);
+    for (uint32_t k = 0; k < b.count; ++k) declare(mem[k].io_name, kEntVar, sh.io_blocks[id].first + k);
 }
 
 Type Parser::struct_spec() {
@@ -1522,6 +1827,10 @@ void Parser::invariant_stmt() {
 void Parser::redeclare_builtin(const Quals& q, const Type& t, const Token& nm, uint32_t init) {
     const Ent* e = lookup(nm.val);
     Symbol* s = e && e->kind == kEntVar && global() && init == kNone && q.q == Qual::kVarying ? &sh.syms[e->id] : nullptr;
+    if (s && sh.stage != Stage::kFragment && per_vertex_member(s->bi)) {
+        pv_alone = true;
+        if (pv_decl[0]) return error(nm, "member of gl_PerVertex redeclared outside of its redeclaration");
+    }
     if (s && (s->bi == Bi::kTexCoord || (s->bi == Bi::kClipDistance && q.io && !q.interp)) && t.arr()) {
         const bool tc = s->bi == Bi::kTexCoord;
         const uint32_t max = tc ? sh.opt.max_texture_coords : sh.opt.max_clip_planes;
@@ -1537,7 +1846,7 @@ void Parser::redeclare_builtin(const Quals& q, const Type& t, const Token& nm, u
     }
     // GL_ARB_fragment_coord_conventions: before any use, and always with the same qualifiers
     if (s && s->bi == Bi::kFragCoord && ext[kExtFragCoord] && t == s->type && !q.interp && !q.centroid && !q.invariant) {
-        if (coord_used) error(nm, "gl_FragCoord redeclared after its first use");
+        if (coord_used && !coord_decl) error(nm, "gl_FragCoord redeclared after its first use");
         else if (coord_decl && coord != q.coord) error(nm, "gl_FragCoord redeclared with different layout qualifiers");
         coord_decl = true, coord = q.coord;
         return;
@@ -1558,17 +1867,23 @@ void Parser::redeclare_builtin(const Quals& q, const Type& t, const Token& nm, u
 
 // Types of shader inputs and outputs (GLSL 1.30 sections 4.3.4 and 4.3.6; only floating point before)
 void Parser::check_io_type(const Quals& q, const Type& t, const Token& nm) {
-    const bool ok_base = t.base == Base::kFloat || (t.integer() && v130());
-    if (q.q == Qual::kAttribute) {
+    const bool ok_base = io_base_ok(t);
+    if (sh.stage == Stage::kGeometry && !q.io && !builtin && (q.q == Qual::kAttribute || (q.q == Qual::kVarying && !sh.compat())))
+        error(nm, "geometry shaders declare inputs and outputs with 'in' and 'out'");
+    if (q.q == Qual::kGeomIn) {
+        if (!ok_base) error(nm, "geometry shader inputs must be arrays of numeric types");
+        else if (!t.arr()) error(nm, "geometry shader inputs must be arrays");
+    } else if (q.q == Qual::kAttribute) {
         if (sh.stage != Stage::kVertex) error(nm, "attributes are only allowed in vertex shaders");
-        if (!ok_base || t.arr()) error(nm, "vertex shader inputs must be numeric scalars, vectors or matrices");
+        if (!ok_base || (t.arr() && !sh.v150()) || t.base == Base::kStruct) error(nm, "vertex shader inputs must be numeric scalars, vectors or matrices");
     } else if (q.q == Qual::kVarying) {
         if (!ok_base) error(nm, "varyings must be numeric scalars, vectors, matrices or arrays of these");
         // GLSL 1.30 asks for flat on the output; later versions and all implementations on the input instead
-        else if (t.integer() && q.interp != kSymFlat && sh.stage == Stage::kFragment)
+        else if ((t.integer() || (t.base == Base::kStruct && (has_base(sh, t, Base::kInt) || has_base(sh, t, Base::kUint)))) && q.interp != kSymFlat &&
+                 sh.stage == Stage::kFragment && !builtin)
             error(nm, "integer fragment shader inputs must be qualified 'flat'");
     } else if (q.q == Qual::kFragOut) {
-        if (!ok_base || t.cols > 1) error(nm, "fragment shader outputs must be numeric scalars, vectors or arrays of these");
+        if (!ok_base || t.cols > 1 || t.base == Base::kStruct) error(nm, "fragment shader outputs must be numeric scalars, vectors or arrays of these");
     }
 }
 
@@ -1628,13 +1943,14 @@ uint32_t Parser::declarator(const Quals& q, Type t, const Token& nm, bool local)
         t.array = 1; // keep declaring to avoid follow-on errors
     }
     const Qual qq = q.q;
-    const bool io = qq == Qual::kAttribute || qq == Qual::kVarying || qq == Qual::kFragOut;
+    const bool io = qq == Qual::kAttribute || qq == Qual::kVarying || qq == Qual::kFragOut || qq == Qual::kGeomIn;
     const bool st_io = io || qq == Qual::kUniform;
     if (local && st_io) {
         error(nm, "storage qualifier not allowed for local variables");
         return kNone;
     }
     check_io_type(q, t, nm);
+    if (qq == Qual::kGeomIn && t.arr()) t.array = gs_size(t.array, nm);
     if (q.loc != kNone && !(q.io && (qq == Qual::kAttribute || qq == Qual::kFragOut)))
         error(nm, "layout(location) only applies to vertex shader inputs and fragment shader outputs");
     if (q.index != kNone && qq != Qual::kFragOut) error(nm, "layout(index) only applies to fragment shader outputs");
@@ -1889,10 +2205,20 @@ void Parser::external() {
         return;
     }
     Quals q;
-    if ((is(T::kLayout) && !parse_layout(q)) || !parse_quals(q)) {
+    bool ok = !is(T::kLayout) || parse_layout(q);
+    if (ok && (q.prims || q.max_vertices != kNone)) {
+        gs_layout(q);
+        return;
+    }
+    if (ok) ok = parse_quals(q);
+    if (!ok) {
         while (!is(T::kSemi) && !is(T::kEof)) advance();
         advance();
         return;
+    }
+    if (q.io && sh.v150() && is(T::kIdent) && la(1).kind == T::kLBrace) {
+        if (q.q == Qual::kVarying || q.q == Qual::kGeomIn) return io_block(q);
+        error(at, q.q == Qual::kAttribute ? "vertex shader inputs cannot be interface blocks" : "fragment shader outputs cannot be interface blocks");
     }
     if (q.q == Qual::kUniform && ext[kExtUbo]) {
         if (is(T::kIdent) && la(1).kind == T::kLBrace) {
@@ -2297,6 +2623,8 @@ bool compile_units(Stage stage, const char* const* src, const size_t* len, uint3
     out.log.reset(), out.names.pool.reset(), out.names.off.reset(), out.names.hash.reset();
     out.structs.reset(), out.members.reset(), out.syms.reset(), out.nodes.reset(), out.fns.reset();
     out.edges.reset(), out.lists.reset(), out.consts.reset(), out.globals.reset(), out.inits.reset();
+    for (int k = 0; k < 2; ++k) out.per_vertex[k] = 0, out.per_vertex_bare[k] = false;
+    out.blocks.reset(), out.io_blocks.reset(), out.gs_has_in = out.gs_has_out = false, out.gs_max_vertices = kNoSlot;
     out.stage = stage, out.opt = opt, out.es = opt.es;
     // Each unit is preprocessed on its own; the token streams follow each other, every one ending in EOF
     Vec<Token> toks;
@@ -2304,15 +2632,19 @@ bool compile_units(Stage stage, const char* const* src, const size_t* len, uint3
     Vec<uint32_t> ext, uext;
     uint16_t version = 0;
     bool ok = true;
+    bool compat = false;
     for (uint32_t u = 0; u < n && ok; ++u) {
         out.version = opt.es ? 100 : 110;
+        out.opt.compat = opt.compat;
         Vec<Token> ut;
         ok = preprocess(out, src[u], len[u], ut, uext) && starts.push(toks.size()) && toks.append(ut.data(), ut.size());
         if (!ok) break;
         if (ext.empty()) ext.copy_from(uext);
         for (size_t i = 0; i < ext.size() && i < uext.size(); ++i) ext[i] = uext[i] > ext[i] ? uext[i] : ext[i];
         version = out.version > version ? out.version : version;
+        compat |= out.opt.compat;
     }
+    out.opt.compat = compat;
     if (!ok || !n) {
         log_str(out.log, "");
         return false;
@@ -2350,7 +2682,7 @@ bool compile_units(Stage stage, const char* const* src, const size_t* len, uint3
         Parser up(out, toks, ext);
         up.start = starts[u];
         up.unit_syms = static_cast<uint32_t>(out.syms.size()), up.unit_structs = static_cast<uint32_t>(out.structs.size());
-        up.unit_blocks = static_cast<uint32_t>(out.blocks.size());
+        up.unit_blocks = static_cast<uint32_t>(out.blocks.size()), up.unit_io = static_cast<uint32_t>(out.io_blocks.size());
         up.ents.copy_from(bp.ents);
         up.marks.copy_from(bp.marks);
         up.precf.push(0);
@@ -2370,6 +2702,15 @@ bool compile_units(Stage stage, const char* const* src, const size_t* len, uint3
         log_str(out.log, "error: gl_FragCoord must be redeclared alike in all fragment shaders using it\n");
         failed = true;
     }
+    for (Symbol& s : out.syms) { // arrays in interface blocks get their size from the highest index
+        if (s.io_block == kNone || s.type.array >= 0 || s.bi != Bi::kNone || (s.qual == Qual::kGeomIn && !s.type.outer)) continue;
+        s.type.array = s.max_index >= 0 ? s.max_index + 1 : 1;
+    }
+    for (int k = 0; k < 2; ++k)
+        if (out.per_vertex[k] && out.per_vertex_bare[k]) {
+            log_str(out.log, "error: gl_PerVertex redeclared by only some shaders of the stage using it\n");
+            failed = true;
+        }
     out.flags |= (coord & 1 ? kShUpperLeft : 0u) | (coord & 2 ? kShPixelInteger : 0u);
     ok = !failed && !out.nodes.failed() && !out.syms.failed() && !out.consts.failed() && !out.lists.failed() &&
          !out.fns.failed() && !out.names.pool.failed();
