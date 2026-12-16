@@ -322,9 +322,10 @@ Prog* zs_fp(Device& d, PipeFmt f) {
             m.emit(S::Op::kMov, S::odst(out, 0x3), S::rsrc(t));
         } else {
             const uint32_t sh = m.imm_u(0, 8, 16, 24), ff = m.imm_u(0xff, 0, 0, 0);
-            const uint32_t kf = m.imm_f(16777215.0f, 0.5f, 1.0f / 255.0f, 0.0f);
-            if (k == 0) { // unorm24 depth rounded, stencil in the top byte
-                m.emit(S::Op::kMad, S::rdst(w, 0x1), S::rsrc(t, S::swz_rep(0)), S::msrc(kf, S::swz_rep(0)), S::msrc(kf, S::swz_rep(1)));
+            const uint32_t kf = m.imm_f(16777215.0f, 0.0f, 1.0f / 255.0f, 0.0f);
+            if (k == 0) { // unorm24 depth rounded (z * (2^24 - 1) + 0.5 rounds 1.0 up to 2^24), stencil in the top byte
+                m.emit(S::Op::kMul, S::rdst(w, 0x1), S::rsrc(t, S::swz_rep(0)), S::msrc(kf, S::swz_rep(0)));
+                m.emit(S::Op::kRound, S::rdst(w, 0x1), S::rsrc(w, S::swz_rep(0)));
                 m.emit(S::Op::kF2U, S::rdst(w, 0x1), S::rsrc(w, S::swz_rep(0)));
                 m.emit(S::Op::kShl, S::rdst(t, 0x2), S::rsrc(t, S::swz_rep(1)), S::msrc(sh, S::swz_rep(3)));
                 m.emit(S::Op::kOr, S::rdst(w, 0x1), S::rsrc(w, S::swz_rep(0)), S::rsrc(t, S::swz_rep(1)));
