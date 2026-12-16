@@ -5,6 +5,7 @@
 #include "hal/hal.h"
 #include "../../common/acpi.h"
 #include "../../common/aspace_registry.h"
+#include "../../common/x86_fault.h"
 #include "../../common/boot_mods.h"
 #include "../../common/cmdline.h"
 #include "../../common/report.h"
@@ -32,12 +33,7 @@ void hal_lapic_timer_entry();
 void hal_spurious_entry();
 void hal_int80_entry();
 void hal_syscall_entry();
-void hal_exc_gp_entry();
-void hal_exc_db_entry();
-void hal_exc_bp_entry();
-void hal_exc_pf_entry();
-void hal_exc_err_entry();
-void hal_exc_default_entry();
+extern const uint8_t hal_exception_entries[];
 extern uint8_t hal_ap_trampoline_start[];
 extern uint8_t hal_ap_trampoline_end[];
 }
@@ -362,6 +358,7 @@ struct alignas(64) Cpu {
     uint64_t gdt[7]; // null, kernel code/data, user data/code, TSS (two slots)
     Tss64 tss;
     alignas(16) uint8_t stack[16384]; // secondary boot stack, then trap stack
+    alignas(16) uint8_t fault_stack[4096]; // NMI, double fault, machine check
 };
 static_assert(__builtin_offsetof(Cpu, id) == 0 && __builtin_offsetof(Cpu, kstack_top) == 8 &&
               __builtin_offsetof(Cpu, user_rsp_scratch) == 16 && __builtin_offsetof(Cpu, self) == 24);
@@ -397,6 +394,7 @@ void init_cpu_record(Cpu& c, uint32_t id, uint32_t hw_id) {
     c.loaded_aspace = 0xFFFFFFFFu;
 
     c.tss.rsp0 = c.kstack_top;
+    c.tss.ist[0] = reinterpret_cast<uint64_t>(&c.fault_stack[sizeof(c.fault_stack)]);
     // Pre-initialize the allowed I/O bitmap once and toggle iomap_base in O(1).
     c.tss.iomap[8192] = 0xFFu;
     auto deny = [&](uint16_t port) { c.tss.iomap[port >> 3] |= static_cast<uint8_t>(1u << (port & 7u)); };
@@ -846,18 +844,19 @@ void set_idt_gate(uint8_t vec, void (*handler)(), uint8_t type_attr) {
     g_idt[vec].zero        = 0;
 }
 
+void init_machine_check(uint32_t cpu) {
+    if (!hal::x86::mca_init(console_putc, cpu)) return;
+    uint64_t cr4 = 0;
+    asm volatile("mov %%cr4, %0" : "=r"(cr4));
+    asm volatile("mov %0, %%cr4" : : "r"(cr4 | hal::x86::kCr4Mce) : "memory");
+}
+
+constexpr uint32_t kFaultStackVectors[3] = {hal::x86::kVecNmi, hal::x86::kVecDoubleFault, hal::x86::kVecMachineCheck};
+
 void init_idt_and_pic() {
-    for (uint16_t i = 0; i < 32; ++i) set_idt_gate(static_cast<uint8_t>(i), hal_exc_default_entry, 0x8E);
-    set_idt_gate(1,  hal_exc_db_entry, 0x8E);
-    set_idt_gate(3,  hal_exc_bp_entry, 0xEE);
-    set_idt_gate(8,  hal_exc_err_entry, 0x8E);
-    set_idt_gate(10, hal_exc_err_entry, 0x8E);
-    set_idt_gate(11, hal_exc_err_entry, 0x8E);
-    set_idt_gate(12, hal_exc_err_entry, 0x8E);
-    set_idt_gate(13, hal_exc_gp_entry, 0x8E);
-    set_idt_gate(14, hal_exc_pf_entry, 0x8E);
-    set_idt_gate(17, hal_exc_err_entry, 0x8E);
-    set_idt_gate(21, hal_exc_err_entry, 0x8E);
+    for (uint32_t v = 0; v < 32; ++v)
+        set_idt_gate(static_cast<uint8_t>(v), reinterpret_cast<void (*)()>(reinterpret_cast<uintptr_t>(hal_exception_entries + v * 16u)), v == 3 ? 0xEE : 0x8E);
+    for (const uint32_t* v = kFaultStackVectors; v != kFaultStackVectors + 3; ++v) g_idt[*v].ist = 1;
     for (uint32_t v = 0x20; v <= hal::x86::kMsiLastVector; ++v) {
         if (v < 0x38 || v >= hal::x86::kMsiFirstVector)
             set_idt_gate(static_cast<uint8_t>(v), reinterpret_cast<void (*)()>(reinterpret_cast<uintptr_t>(hal_vector_entries + (v - 0x20) * 16u)), 0x8E);
@@ -1907,9 +1906,39 @@ extern "C" [[noreturn]] void hal_secondary_main(void (*entry)(hal::CpuId), Cpu* 
     g_lapic.init_cpu();
     init_syscall_msrs();
     init_pat();
+    init_machine_check(cpu->id);
     g_clock.compare(false);
     entry(cpu->id);
     cpu_idle();
+}
+
+void report_kernel_fault(const TrapFrame64& f, uint32_t cpu) {
+    uint64_t cr2 = 0, cr3 = 0;
+    asm volatile("mov %%cr2, %0\n mov %%cr3, %1" : "=r"(cr2), "=r"(cr3));
+    const hal::x86::FaultReg regs[] = {
+        {"rip", f.rip}, {"image", reinterpret_cast<uint64_t>(&__ImageBase[0])}, {"error", f.error_code}, {"cr2", cr2},
+        {"cr3", cr3}, {"cs", f.cs}, {"rflags", f.rflags}, {"rsp", f.rsp},
+        {"rax", f.rax}, {"rbx", f.rbx}, {"rcx", f.rcx}, {"rdx", f.rdx},
+        {"rsi", f.rsi}, {"rdi", f.rdi}, {"rbp", f.rbp}, {"r8", f.r8},
+        {"r9", f.r9}, {"r10", f.r10}, {"r11", f.r11}, {"r12", f.r12},
+        {"r13", f.r13}, {"r14", f.r14}, {"r15", f.r15},
+    };
+    const Cpu& c = g_cpu[cpu];
+    const uint64_t lo = reinterpret_cast<uint64_t>(&c.stack[0]), hi = lo + sizeof(c.stack);
+    uint64_t end = 0;
+    if ((f.cs & 3u) == 0) end = f.rsp >= lo && f.rsp < hi ? hi : g_kernel_identity_limit;
+    hal::x86::fault_report(console_putc, static_cast<uint32_t>(f.vector), cpu, regs, sizeof(regs) / sizeof(regs[0]), f.rsp, end);
+}
+
+extern "C" [[noreturn]] void hal_fatal_handler(const TrapFrame64* frame) {
+    const uintptr_t at = reinterpret_cast<uintptr_t>(frame);
+    uint32_t cpu = 0;
+    for (uint32_t c = 0; c < g_cpu.count(); ++c) {
+        const uintptr_t lo = reinterpret_cast<uintptr_t>(&g_cpu[c].fault_stack[0]);
+        if (at >= lo && at < lo + sizeof(Cpu::fault_stack)) cpu = c;
+    }
+    report_kernel_fault(*frame, cpu);
+    halt();
 }
 
 extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
@@ -2002,6 +2031,7 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
             frame->rip = ip;
             return 0;
         }
+        report_kernel_fault(*frame, me.id);
         halt();
     }
 
@@ -2066,6 +2096,7 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
 
     hal::x86::sideband_init(pci_read32, pci_write32);
     g_rdmsr_fixup_ok = hal::x86::rdmsr_fault_selftest();
+    init_machine_check(0);
 
     const hal::HalOps ops{
         .console_putc = console_putc,

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "hal/hal.h"
+#include "../../common/x86_fault.h"
 #include "../../common/acpi.h"
 #include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
@@ -28,12 +29,7 @@ extern const uint8_t hal_vector_entries[];
 void hal_ipi_entry();
 void hal_lapic_timer_entry();
 void hal_spurious_entry();
-void hal_exc_gp_entry();
-void hal_exc_db_entry();
-void hal_exc_bp_entry();
-void hal_exc_pf_entry();
-void hal_exc_err_entry();
-void hal_exc_default_entry();
+extern const uint8_t hal_exception_entries[];
 extern char hal_ap_trampoline_start[];
 extern char hal_ap_trampoline_end[];
 }
@@ -766,18 +762,17 @@ void set_idt_gate(uint8_t vec, void (*handler)(), uint8_t type_attr) {
     g_idt[vec].offset_high = static_cast<uint16_t>((addr >> 16) & 0xFFFF);
 }
 
+void init_machine_check(uint32_t cpu) {
+    if (!hal::x86::mca_init(console_putc, cpu)) return;
+    uint32_t cr4 = 0;
+    asm volatile("mov %%cr4, %0" : "=r"(cr4));
+    asm volatile("mov %0, %%cr4" : : "r"(cr4 | static_cast<uint32_t>(hal::x86::kCr4Mce)) : "memory");
+}
+
 void init_idt_and_pic() {
-    for (uint16_t i = 0; i < 32; ++i) set_idt_gate(static_cast<uint8_t>(i), hal_exc_default_entry, 0x8E);
+    for (uint32_t v = 0; v < 32; ++v)
+        set_idt_gate(static_cast<uint8_t>(v), reinterpret_cast<void (*)()>(reinterpret_cast<uintptr_t>(hal_exception_entries + v * 16u)), v == 3 ? 0xEE : 0x8E);
     g_idt[8] = IdtEntry{0, static_cast<uint16_t>(kGdtDfTss * 8u), 0, 0x85, 0}; // task gate
-    set_idt_gate(1,  hal_exc_db_entry, 0x8E);
-    set_idt_gate(3,  hal_exc_bp_entry, 0xEE);
-    set_idt_gate(10, hal_exc_err_entry, 0x8E);
-    set_idt_gate(11, hal_exc_err_entry, 0x8E);
-    set_idt_gate(12, hal_exc_err_entry, 0x8E);
-    set_idt_gate(13, hal_exc_gp_entry, 0x8E);
-    set_idt_gate(14, hal_exc_pf_entry, 0x8E);
-    set_idt_gate(17, hal_exc_err_entry, 0x8E);
-    set_idt_gate(21, hal_exc_err_entry, 0x8E);
     for (uint32_t v = 0x20; v <= hal::x86::kMsiLastVector; ++v) {
         if (v < 0x38 || v >= hal::x86::kMsiFirstVector)
             set_idt_gate(static_cast<uint8_t>(v), reinterpret_cast<void (*)()>(reinterpret_cast<uintptr_t>(hal_vector_entries + (v - 0x20) * 16u)), 0x8E);
@@ -1356,9 +1351,24 @@ extern "C" [[noreturn]] void hal_secondary_main(void (*entry)(hal::CpuId), Cpu* 
     g_lapic.init_cpu();
     cpu->loaded_aspace = 0;
     init_pat();
+    init_machine_check(cpu->id);
     g_clock.compare(false);
     entry(cpu->id);
     cpu_idle();
+}
+
+void report_kernel_fault(const TrapFrame& f, uint32_t cpu) {
+    uint32_t cr2 = 0, cr3 = 0;
+    asm volatile("mov %%cr2, %0\n mov %%cr3, %1" : "=r"(cr2), "=r"(cr3));
+    const bool user = (f.cs & 3u) == 3u;
+    const uint32_t esp = user ? f.user_esp : reinterpret_cast<uint32_t>(&f.user_esp); // not pushed without a stack switch
+    const hal::x86::FaultReg regs[] = {
+        {"eip", f.eip}, {"error", f.error_code}, {"cr2", cr2}, {"cr3", cr3},
+        {"cs", f.cs}, {"eflags", f.eflags}, {"esp", esp}, {"ebp", f.ebp},
+        {"eax", f.eax}, {"ebx", f.ebx}, {"ecx", f.ecx}, {"edx", f.edx},
+        {"esi", f.esi}, {"edi", f.edi},
+    };
+    hal::x86::fault_report(console_putc, f.vector, cpu, regs, sizeof(regs) / sizeof(regs[0]), esp, user ? 0u : kUserVirtBase);
 }
 
 extern "C" void hal_trap_handler(TrapFrame* frame) {
@@ -1447,6 +1457,11 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
             frame->eip = ip;
             return;
         }
+        report_kernel_fault(*frame, me.id);
+        halt();
+    }
+    if (frame->vector == hal::x86::kVecNmi || frame->vector == hal::x86::kVecMachineCheck) {
+        report_kernel_fault(*frame, me.id);
         halt();
     }
 
@@ -1520,6 +1535,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
 
     hal::x86::sideband_init(pci_read32, pci_write32);
     g_rdmsr_fixup_ok = hal::x86::rdmsr_fault_selftest();
+    init_machine_check(0);
 
     const hal::HalOps ops{
         .console_putc = console_putc,
