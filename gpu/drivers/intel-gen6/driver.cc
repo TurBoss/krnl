@@ -95,12 +95,12 @@ void render_start(Device& d) {
 void stop_hook(FbDev* self) {
     Device& d = dev(self);
     if (d.hw_cursor_move) (void)d.hw_cursor_move(self, 0, 0, false);
-    if (d.hw_set_scanout) (void)d.hw_set_scanout(self, 0, true);
+    const bool shown = !d.hw_set_scanout || d.hw_set_scanout(self, 0, true);
     Engine* const engines[] = {d.rcs, d.bcs};
     for (Engine* e : engines) if (e) (void)d.wait_for([&] { return engine_poll(*e, request_seqno(*e)); }, 1000000);
     const bool stopped = engines_stop(d);
     gt_stop(d);
-    if (stopped) (void)d.sys.dma_keep(d.bdf, false);
+    if (stopped && shown) (void)d.sys.dma_keep(d.bdf, false);
 }
 
 } // namespace

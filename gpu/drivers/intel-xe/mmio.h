@@ -8,6 +8,7 @@
 #include "abi/pci.h"
 #include "abi/ring.h"
 #include "common/ring_client.h"
+#include "common/stop.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -46,6 +47,7 @@ public:
     void yield() const {
         if (ring_) usr::ring_call(*ring_, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 0));
     }
+    bool stopping() const { return usr::stop_requested(); } // waits for long work have to end
     uint64_t now_us() const { return ring_ ? usr::clock_us(*ring_) : 0; }
     // The device does no DMA now. With `keep` the kernel holds this process's DMA memory if it ends before a call without.
     int32_t dma_keep(uint32_t bdf, bool keep) const {

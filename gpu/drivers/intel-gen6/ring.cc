@@ -131,9 +131,9 @@ bool make_space(Engine& e, uint32_t bytes) {
         return e.space >= bytes;
     };
     if (e.space >= bytes || free()) return true;
-    while (!e.d->wait_for(free, kHangLookUs))
+    while (!e.d->wait_for([&] { return free() || e.d->sys.stopping(); }, kHangLookUs))
         if (e.watch.look(*e.d, e.base, e.render, seqno_done(e))) return recover(e);
-    return true;
+    return free();
 }
 
 } // namespace
@@ -233,9 +233,9 @@ bool close_fence(Engine& e, uint32_t seqno) {
 
 bool engine_wait(Engine& e, uint32_t seqno) {
     if (!e.ok || !close_fence(e, seqno)) return false;
-    while (!e.d->wait_for([&] { return seqno_passed(e, seqno); }, kHangLookUs))
+    while (!e.d->wait_for([&] { return seqno_passed(e, seqno) || e.d->sys.stopping(); }, kHangLookUs))
         if (e.watch.look(*e.d, e.base, e.render, seqno_done(e))) return recover(e);
-    return true;
+    return seqno_passed(e, seqno);
 }
 
 bool engine_poll(Engine& e, uint32_t seqno) {
