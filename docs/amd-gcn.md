@@ -100,6 +100,25 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
   - Vertex: the vertex formats above.
   - No Multisample yet.
 
+## Queries
+
+- **Samples passed:** each interval takes a 512-byte VRAM slot. ZPASS_DONE events write every
+  RB's 64-bit count (bit 63 = valid) at begin and at end, in 16 bytes per RB. Up to 16 RBs
+  (GFX6-8).
+  - Slots start zeroed. RBs that do not exist never set the valid bits and add nothing.
+  - An EOP fence with a sequence number completes the slot.
+  - DB_COUNT_CONTROL counts exactly (PERFECT_ZPASS_COUNTS, ZPASS_ENABLE from CIK) only for
+    draws with State::count_samples. Other draws, and the static init, disable counting
+    (ZPASS_INCREMENT_DISABLE on SI).
+- **Fences:** an EOP fence into a slot.
+- **Slots:** come from 4 KiB pages of vram_take.
+  - Slots of destroyed queries return once their fence passes.
+  - hw_vram_reclaim gives back the pages once no slot is in use.
+- **Open:**
+  - Time elapsed and timestamps stay on gpu-srv's CPU clock. EOP timestamps need the
+    reference clock (xclk), which comes from the ATOM FirmwareInfo table, not parsed yet.
+  - Primitives generated / written wait for streamout (SAMPLE_STREAMOUTSTATS).
+
 ## Rasterization
 
 - **Primitives:** points, lines, line strips and loops, triangles, strips, fans, quads, quad

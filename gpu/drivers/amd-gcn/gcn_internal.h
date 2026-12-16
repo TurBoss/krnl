@@ -298,6 +298,7 @@ constexpr uint32_t  kCoherAll                   = kCoherTcActionEna | kCoherTcl1
 // EOP Event Types & Extra PM4 Opcodes
 constexpr uint32_t  kEventBottomOfPipeTs        = 40u;
 constexpr uint32_t  kEventIdxEop                = 5u;
+constexpr uint32_t  kEventZpassDone             = 21u; // EVENT_INDEX 1: each RB writes its 64-bit sample count
 constexpr uint32_t  kPm4DrawIndex2              = 0x27u;
 constexpr uint32_t  kPm4WriteData               = 0x37u;
 constexpr uint32_t  kPm4DispatchDirect          = 0x15u;
@@ -572,6 +573,11 @@ constexpr uint32_t  kWbFenceIdx                 = 16u;
 constexpr uint32_t  kWbIhWptrIdx                = 32u;
 
 struct GcnPipeShader;
+// A query interval's VRAM slot and the EOP fence value that completes it
+struct GcnQSlot {
+    uint64_t off = 0;
+    uint32_t seq = 0;
+};
 constexpr uint32_t  kGcnMetaShaders             = 10u; // internal clear, blit and compute shaders (gcn_pipe.cc)
 
 // A depth surface the DB has held in its layout (GcnZsLayout), for reads by vram offset (hw_read_rect)
@@ -694,6 +700,11 @@ struct GcnDev {
     // SPI_TMPRING_SIZE scratch ring from vram_take: waves * wave_bytes
     uint64_t     scratch_off = 0u;
     uint32_t     scratch_wave_bytes = 0u, scratch_waves = 0u;
+    // Query slots (gcn_pipe.cc): pages, free slots, those of destroyed queries the GPU may still write, the next fence
+    gpu::Vec<uint64_t>  qfree;
+    gpu::Vec<uint64_t>  qpages; // VRAM pages of the slots
+    gpu::Vec<GcnQSlot>  qorphans;
+    uint32_t     qseq = 0u;
 };
 
 // --- Shared Driver Helpers (implemented in driver.cc) ---

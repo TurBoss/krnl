@@ -126,8 +126,11 @@ bool scratch_ring(GcnDev* d, uint32_t lane_bytes) {
 }
 
 // gpu-srv is out of video memory: the scratch ring goes first, then evicted shaders give theirs back
+bool query_pages_release(GcnDev* d);
+
 bool gcn_vram_reclaim(FbDev* self) {
     GcnDev* d = gcn_dev(self);
+    if (query_pages_release(d)) return true;
     if (d->scratch_waves) {
         if (d->ring_ready) gcn_wait_idle(self);
         if (d->base.vram_give) d->base.vram_give(self, d->scratch_off, uint64_t{d->scratch_waves} * d->scratch_wave_bytes);
@@ -491,6 +494,7 @@ void pipe_caps_hook(FbDev*, abi::PipeCaps& c) {
                  abi::kPipeFeatDepthFloat;
     c.max_tex_size = 8192u;
     c.max_cube_size = 8192u;
+    c.samples_bits = 63; // ZPASS_DONE counts below the valid bit
     c.max_tex3d_size = 2048u;
     c.max_layers = 2048u; // GFX6-8 (Mesa max_texture_array_layers)
     c.max_fs_units = kPipeMaxUnits;
@@ -1249,6 +1253,11 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     pm4_set_context_reg(emit, kCtxDbShaderControl,
                         z_order | (fs->writes_depth ? (1u << 0) : 0u) | (fs->uses_kill ? (1u << 6) : 0u));
     pm4_set_context_reg(emit, kCtxSpiShaderZFormat, fs->writes_depth ? 1u : 0u);
+    // DB_COUNT_CONTROL: exact sample counts (PERFECT_ZPASS_COUNTS) only for draws of an open samples query
+    uint32_t count_ctl = d->gen == GcnGen::kSi ? 1u : 0u; // ZPASS_INCREMENT_DISABLE; ZPASS_ENABLE = 0 from CIK
+    if (st.count_samples)
+        count_ctl = d->gen == GcnGen::kSi ? 2u : 2u | 1u << 8 | 1u << 24 | 1u << 28; // + ZPASS, SLICE_EVEN / ODD
+    pm4_set_context_reg(emit, kCtxDbCountControl, count_ctl);
 
     // 6. Viewport, Clip Space, Scissor, Rasterizer/Culling
     const bool half_z = (st.rs.flags & abi::kPipeRsClipHalfZ) != 0u;
@@ -2533,6 +2542,159 @@ void gcn_pipe_flush_rt(GcnDev* d) {
     d->tc_dirty = true;
 }
 
+namespace {
+
+// ---- Occlusion and fence queries (radeonsi si_query.c) ----
+// A samples interval takes a slot: ZPASS_DONE writes each RB's 64-bit count with bit 63 set at rb * 16 when it
+// begins and 8 bytes further when it ends. RBs that do not exist leave the zeroed pairs without that bit and
+// add nothing. An EOP fence after the end writes the sequence at kQueryFence. Fence queries have only that.
+constexpr uint32_t kQueryRbs = 16u; // RB slots of GFX6-8: up to 4 shader engines of 4 RBs
+constexpr uint32_t kQueryFence = kQueryRbs * 16u;
+constexpr uint32_t kQuerySlot = 512u;
+constexpr uint32_t kQueryPage = 4096u;
+
+struct GcnQuery {
+    gpu::Vec<GcnQSlot> pend; // ended intervals whose writes are outstanding
+    GcnQSlot open{};
+    bool active = false;
+    bool fence = false;
+    uint64_t total = 0;
+};
+GcnQuery* gq(P::Query* q) { return reinterpret_cast<GcnQuery*>(q); }
+
+volatile uint32_t* qmem(GcnDev* d, uint64_t off) { return reinterpret_cast<volatile uint32_t*>(vram_cpu(d, off)); }
+bool slot_done(GcnDev* d, const GcnQSlot& s) { return abi::le32_to_cpu(qmem(d, s.off)[kQueryFence / 4u]) == s.seq; }
+
+bool slot_alloc(GcnDev* d, GcnQSlot& s) {
+    gcn_hdp_flush(d);
+    for (size_t i = 0; i < d->qorphans.size();) {
+        if (!slot_done(d, d->qorphans[i])) {
+            ++i;
+            continue;
+        }
+        if (!d->qfree.push(d->qorphans[i].off)) return false;
+        d->qorphans[i] = d->qorphans.back();
+        d->qorphans.pop();
+    }
+    if (d->qfree.empty()) {
+        uint64_t off = 0;
+        if (!d->base.vram_take || !d->base.vram_take(&d->base, kQueryPage, 256u, off)) return false;
+        if (!d->qfree.reserve(d->qfree.size() + kQueryPage / kQuerySlot) || !d->qpages.push(off))
+            return d->base.vram_give(&d->base, off, kQueryPage), false;
+        for (uint32_t k = 0; k < kQueryPage / kQuerySlot; ++k) (void)d->qfree.push(off + k * kQuerySlot);
+    }
+    s.off = d->qfree.back();
+    d->qfree.pop();
+    if (!++d->qseq) ++d->qseq;
+    s.seq = d->qseq;
+    volatile uint32_t* p = qmem(d, s.off);
+    for (uint32_t k = 0; k < kQueryFence / 4u; ++k) p[k] = 0u;
+    p[kQueryFence / 4u] = abi::cpu_to_le32(~s.seq);
+    gcn_hdp_flush(d);
+    return true;
+}
+
+// All pages go back once no query holds a slot
+bool query_pages_release(GcnDev* d) {
+    if (d->qpages.empty() || !d->qorphans.empty() || d->qfree.size() != d->qpages.size() * (kQueryPage / kQuerySlot))
+        return false;
+    for (uint64_t off : d->qpages) d->base.vram_give(&d->base, off, kQueryPage);
+    d->qpages.clear(), d->qfree.clear();
+    return true;
+}
+
+bool emit_zpass(GcnDev* d, uint64_t off) {
+    if (!gcn_ring_wait_space(d, 4u)) return false;
+    const uint64_t mc = d->vram_mc_base + off;
+    gcn_ring_emit(d, pm4_type3(kPm4EventWrite, 3u));
+    gcn_ring_emit(d, kEventZpassDone | 1u << 8);
+    gcn_ring_emit(d, static_cast<uint32_t>(mc));
+    gcn_ring_emit(d, static_cast<uint32_t>(mc >> 32) & 0xFFFFu);
+    return true;
+}
+bool emit_fence(GcnDev* d, const GcnQSlot& s) {
+    if (!gcn_ring_wait_space(d, 6u)) return false;
+    auto emit = [d](uint32_t dw) { gcn_ring_emit(d, dw); };
+    pm4_event_write_eop(emit, kEventBottomOfPipeTs, kEventIdxEop, d->vram_mc_base + s.off + kQueryFence, 1u, 0u, s.seq);
+    return true;
+}
+
+P::Query* query_create_hook(FbDev* self, abi::PipeQueryType type) {
+    if (type != abi::PipeQueryType::kSamplesPassed && type != abi::PipeQueryType::kFence)
+        return no(gcn_dev(self), "query type", pipe_ev(type)), nullptr;
+    GcnQuery* q = gpu::make<GcnQuery>();
+    if (q) q->fence = type == abi::PipeQueryType::kFence;
+    return reinterpret_cast<P::Query*>(q);
+}
+
+void query_destroy_hook(FbDev* self, P::Query* hq) {
+    GcnDev* d = gcn_dev(self);
+    GcnQuery* q = gq(hq);
+    if (!q) return;
+    // slots the GPU may still write are reused once their fence passes
+    if (q->active && d->ring_ready && emit_fence(d, q->open)) gcn_ring_commit(d), (void)q->pend.push(q->open);
+    for (const GcnQSlot& s : q->pend) (void)d->qorphans.push(s);
+    gpu::destroy(q);
+}
+
+bool query_begin_hook(FbDev* self, P::Query* hq) {
+    GcnDev* d = gcn_dev(self);
+    GcnQuery* q = gq(hq);
+    if (!d->ring_ready) return no(d, "no command ring");
+    if (q->active || !q->pend.reserve(q->pend.size() + 1u)) return no(d, "query open");
+    if (q->fence) return q->active = true;
+    if (!slot_alloc(d, q->open)) return no(d, "query memory");
+    if (!emit_zpass(d, q->open.off)) return (void)d->qfree.push(q->open.off), no(d, "no command ring");
+    gcn_ring_commit(d);
+    return q->active = true;
+}
+
+bool query_end_hook(FbDev* self, P::Query* hq) {
+    GcnDev* d = gcn_dev(self);
+    GcnQuery* q = gq(hq);
+    if (!q->active || !d->ring_ready) return false;
+    if (q->fence && !slot_alloc(d, q->open)) return no(d, "query memory");
+    if ((!q->fence && !emit_zpass(d, q->open.off + 8u)) || !emit_fence(d, q->open)) return no(d, "no command ring");
+    gcn_ring_commit(d);
+    q->active = false;
+    (void)q->pend.push(q->open); // reserved at begin
+    return true;
+}
+
+bool query_result_hook(FbDev* self, P::Query* hq, bool wait, uint64_t& value) {
+    GcnDev* d = gcn_dev(self);
+    GcnQuery* q = gq(hq);
+    auto collect = [&] {
+        gcn_hdp_flush(d);
+        for (size_t i = 0; i < q->pend.size();) {
+            const GcnQSlot s = q->pend[i];
+            if (!slot_done(d, s)) {
+                ++i;
+                continue;
+            }
+            volatile uint32_t* p = qmem(d, s.off);
+            for (uint32_t rb = 0; !q->fence && rb < kQueryRbs; ++rb) {
+                auto u64 = [&](uint32_t w) { return abi::le32_to_cpu(p[w]) | uint64_t{abi::le32_to_cpu(p[w + 1u])} << 32; };
+                const uint64_t b = u64(rb * 4u), e = u64(rb * 4u + 2u);
+                if ((b >> 63) && (e >> 63)) q->total += e - b;
+            }
+            (void)d->qfree.push(s.off);
+            q->pend[i] = q->pend.back();
+            q->pend.pop();
+        }
+        return q->pend.empty();
+    };
+    if (!collect()) {
+        if (!wait) return false;
+        gcn_wait_idle(&d->base);
+        if (!collect()) return no(d, "query results lost");
+    }
+    value = q->total;
+    return true;
+}
+
+} // namespace
+
 void gcn_pipe_attach(GcnDev* d) {
     if (!d || !d->ring_ready) return;
     FbDev& b = d->base;
@@ -2554,6 +2716,11 @@ void gcn_pipe_attach(GcnDev* d) {
     b.hw_read_rect        = hw_read_rect_hook;
     b.pipe_write          = pipe_write_hook;
     b.pipe_copy           = pipe_copy_hook;
+    b.pipe_query_create   = query_create_hook;
+    b.pipe_query_destroy  = query_destroy_hook;
+    b.pipe_query_begin    = query_begin_hook;
+    b.pipe_query_end      = query_end_hook;
+    b.pipe_query_result   = query_result_hook;
     // LINEAR_ALIGNED targets and LINEAR_GENERAL textures; each draw flushes HDP and syncs the texture cache
     b.pipe_2d_pitch = 256u, b.pipe_tex_linear = true, b.pipe_cpu_upload = true;
     b.pipe_tex_views = true; // view targets and layer ranges in the T#, FORCE_UNNORMALIZED samplers
