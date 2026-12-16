@@ -2417,7 +2417,9 @@ void sleep_once(hal::CpuId cpu) {
     uint32_t deepest = 0;
     const uint32_t state = choose_idle_state(use, states, pc.timer_at > from ? pc.timer_at - from : 0, &deepest);
     // Without a tick, a sleep that turns out long would stay in the shallow state: look again once it is.
-    if (state < deepest && !pc.ticking) g_hal->timer_set_next(from + 2u * g_idle_choices[deepest].residency);
+    if (const uint64_t look = from + 2u * g_idle_choices[deepest].residency; state < deepest && !pc.ticking && look < pc.timer_at) {
+        g_hal->timer_set_next(look);
+    }
     if (g_idle_choices[state].info.watches) __atomic_store_n(&pc.watching, 1u, __ATOMIC_SEQ_CST);
     if (!idle_cpu_has_work(cpu)) g_hal->idle_enter(state, &pc.need_resched);
     __atomic_store_n(&pc.watching, 0u, __ATOMIC_SEQ_CST);
