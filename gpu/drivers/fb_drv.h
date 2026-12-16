@@ -70,6 +70,8 @@ struct FbDev {
     bool (*hw_set_scanout)(FbDev* self, uint32_t vram_off, bool vsync) = nullptr;
     void (*hw_flush)(FbDev* self) = nullptr;
     void (*hw_wait_idle)(FbDev* self) = nullptr;
+    // The BO range [vram_off, vram_off + bytes) is freed after hw_wait_idle: driver copies of it must not outlive it.
+    void (*hw_vram_free)(FbDev* self, uint32_t vram_off, uint64_t bytes) = nullptr;
     // Brings rectangle (x, y, w, h) of the surface at vram_off up to date for a CPU read; GPU copies stay valid.
     bool (*hw_sync_read)(FbDev* self, uint32_t vram_off, uint32_t x, uint32_t y, uint32_t w, uint32_t h) = nullptr;
     // Reads rectangle (x, y, w, h) of the 32 bpp surface at vram_off (pitch_px wide rows) current into dst, rows
