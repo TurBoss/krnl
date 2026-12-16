@@ -327,13 +327,30 @@ bool mono_hook(FbDev* self, uint32_t dst_off, uint32_t pitch_px, uint32_t x, uin
     return true;
 }
 
+// Writes in order with the draws, without waiting for them: the data travels in the batch.
+bool store(Device& d, uint64_t dst, const uint8_t* data, uint32_t bytes) {
+    constexpr uint32_t kMaxBatch = 1u << 20;
+    for (uint32_t at = 0; at < bytes;) {
+        const uint32_t n = bytes - at < kMaxBatch ? bytes - at : kMaxBatch;
+        Batch b;
+        if (!emit_store(b, d.scanout.gtt + dst + at, data + at, n) || !render_submit(d, b)) return false;
+        at += n;
+    }
+    return true;
+}
+
 bool write_hook(FbDev* self, uint64_t dst, const void* data, uint32_t bytes) {
     Device& d = dev(self);
     if (dst > d.scanout.size || bytes > d.scanout.size - dst) return false;
     const P::Mem m{dst, bytes};
+    const auto* s = static_cast<const uint8_t*>(data);
+    if (d.r3d && d.r3d->ok && d.rcs->ok && !((dst | bytes) & 3)) {
+        if (!before_gpu_write(d, m) || !store(d, dst, s, bytes)) return false;
+        shadows_gpu_wrote(d, m);
+        return true;
+    }
     if (!before_cpu_access(d, m, true) || !gpu_idle(d)) return false;
     volatile uint8_t* p = cpu_ptr(d, d.scanout.lmem + dst);
-    const auto* s = static_cast<const uint8_t*>(data);
     uint32_t i = 0;
     for (; i < bytes && (reinterpret_cast<uintptr_t>(p + i) & 7); ++i) p[i] = s[i];
     for (; bytes - i >= 8; i += 8) {

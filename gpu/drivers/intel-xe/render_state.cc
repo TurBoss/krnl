@@ -1089,4 +1089,28 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s) {
     return !b.oom;
 }
 
+// The flush and invalidation at the start of every draw batch make the stores visible to it.
+bool emit_store(Batch& b, uint64_t va, const void* data, uint32_t bytes) {
+    constexpr uint32_t kHeader = 3, kMaxQwords = 510; // per command, the limit xe_migrate.c uses
+    uint32_t* q = nullptr;
+    end_of_pipe(b, b.alloc(16, 16, &q), true);
+    const auto* s = static_cast<const uint8_t*>(data);
+    while (bytes) {
+        // qword stores need a qword address, so a dword goes first or last where necessary
+        const bool qwords = !(va & 7) && bytes >= 8;
+        const uint32_t n = !qwords ? 1 : 2 * (bytes / 8 < kMaxQwords ? bytes / 8 : kMaxQwords);
+        uint32_t* p = b.dw(kHeader + n);
+        if (!p) return false;
+        MI_STORE_DATA_IMM c;
+        uint32_t w[MI_STORE_DATA_IMM::kLength];
+        c.DWordLength = kHeader + n - MI_STORE_DATA_IMM::kBias, c.StoreQword = qwords, c.Address = va;
+        c.ForceWriteCompletionCheck = n * 4 == bytes;
+        c.pack(w);
+        for (uint32_t i = 0; i < kHeader; ++i) p[i] = w[i];
+        for (uint32_t i = 0; i < n; ++i, s += 4) p[kHeader + i] = abi::rd_le32(s);
+        va += n * 4, bytes -= n * 4;
+    }
+    return !b.oom;
+}
+
 } // namespace fb::xe

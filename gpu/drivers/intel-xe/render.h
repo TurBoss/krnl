@@ -181,6 +181,8 @@ void shader_destroy(Device& d, XeShader* s);
 // render_state.cc: full pipeline state and the draw command of one DrawSetup
 bool emit_draw(Device& d, Batch& b, const DrawSetup& s);
 bool scratch_ready(Device& d, const DrawSetup& s);
+// Stores dwords at a GPU address after all earlier work; va and bytes are multiples of 4
+bool emit_store(Batch& b, uint64_t va, const void* data, uint32_t bytes);
 inline constexpr uint32_t kSurftype1D = 0, kSurftype2D = 1, kSurftype3D = 2, kSurftypeCube = 3, kSurftypeBuffer = 4,
                           kSurftypeNull = 7;
 inline constexpr float kMinPointSize = 1.0f, kMaxPointSize = 255.875f, kMaxLineWidth = 7.9921875f;
