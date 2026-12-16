@@ -165,9 +165,42 @@ bool pitch_surf_ok(const Device& d, const P::Surface& s) {
 }
 
 // Linear render targets and their 2D copies need 64-byte pitches and 256-byte bases (DATA_ERROR otherwise).
+uint64_t native_slice_va(const Device& d, const P::Surface& s);
+
 bool colour_ok(const Device& d, const P::Surface& s) {
-    return (s.fmt == PipeFmt::kB8G8R8A8Unorm || s.fmt == PipeFmt::kR8G8B8A8Unorm) && pitch_surf_ok(d, s) &&
-           !(s.pitch & 63) && !((d.scanout_vram + s.mem.vram) & 0xff);
+    if (s.fmt != PipeFmt::kB8G8R8A8Unorm && s.fmt != PipeFmt::kR8G8B8A8Unorm) return false;
+    if (!s.pitch) return native_slice_va(d, s) != 0; // slice of a native 3D texture, drawn in place
+    return pitch_surf_ok(d, s) && !(s.pitch & 63) && !((d.scanout_vram + s.mem.vram) & 0xff);
+}
+
+// ---- native 3D layout (pipe_tex_size): the levels of a TexMip copy (mip_chain) in the texture's own storage, so
+// 3D textures need no block-linear copy beside their linear image. Slice z of level l lies z level sizes after it.
+
+bool native_3d(const P::Texture& t) {
+    const P::FmtInfo& fi = P::fmt_info(t.fmt);
+    return t.target == abi::PipeTexTarget::k3D && !fi.compressed && fi.kind != P::kDepth && tex_fmt(t.fmt).size &&
+           tex_fmt(t.fmt).rt && raw_2d_fmt(fi.bytes) && t.width <= 8192 && t.height <= 8192 && t.depth <= 2048;
+}
+
+uint64_t native_offset(uint32_t w, uint32_t h, uint32_t depth, uint32_t bpp, uint32_t level, uint32_t slice) {
+    uint64_t off = 0;
+    for (uint32_t l = 0; l < level; ++l) off += mip_level_bytes(w, h, bpp, l) * mip(depth, l);
+    return off + uint64_t{slice} * mip_level_bytes(w, h, bpp, level);
+}
+
+uint64_t native_size(const P::Texture& t) {
+    return native_offset(t.width, t.height, t.depth, P::fmt_info(t.fmt).bytes, t.levels, 0);
+}
+
+// Block-linear 2D view of slice layer of a driver-layout surface (pitch 0); va 0 if it does not fit its texture.
+uint64_t native_slice_va(const Device& d, const P::Surface& s) {
+    const uint32_t bpp = P::fmt_info(s.fmt).bytes;
+    if (s.pitch || s.target != abi::PipeTexTarget::k3D || !in_fb(d, s.mem.vram, s.mem.size) ||
+        ((d.scanout_vram + s.mem.vram) & 0xff) || !s.width || !s.height || s.width > 8192 || s.height > 8192)
+        return 0;
+    const uint64_t off = native_offset(s.tex_width, s.tex_height, s.depth, bpp, s.level, s.layer);
+    if (off + mip_level_bytes(s.tex_width, s.tex_height, bpp, s.level) > s.mem.size) return 0;
+    return kVmColorBase + d.scanout_vram + s.mem.vram + off;
 }
 
 bool zs_ok(const Device& d, const P::Surface& s) { return s.fmt == PipeFmt::kZ24UnormS8Uint && pitch_surf_ok(d, s); }
@@ -202,6 +235,10 @@ bool tex_ok(const Device& d, const P::TexBinding& tb, uint32_t& level, uint32_t&
     const uint32_t last = t.levels - 1 < t.max_level ? t.levels - 1 : t.max_level;
     if (level >= t.levels || !in_fb(d, t.mem.vram, t.mem.size)) return false;
     if (tb.samp.mip != abi::PipeMipFilter::kNone && last > level) levels = last - level + 1;
+    if (t.driver_layout) { // native 3D layout: sampled in place like a block-linear copy
+        copy = true;
+        return native_3d(t) && native_size(t) <= t.mem.size && !((d.scanout_vram + t.mem.vram) & 0xff);
+    }
     const uint64_t off = tex_off(t, level);
     const uint32_t lw = mip(t.width, level), lh = mip(t.height, level), pitch = lw * fi.bytes;
     const uint32_t ll = level + levels - 1;
@@ -267,9 +304,11 @@ struct Targets {
     CSurf* cs = nullptr;
     ZSurf* z = nullptr;
     uint64_t col = 0;   // pitch colour target (VRAM), when cs is null
+    uint64_t blk = 0;   // block-linear colour target VA (native 3D slice), when cs and col are null
     uint32_t pitch = 0; // bytes
     uint32_t rt_fmt = 0;
     uint32_t w = 0, h = 0; // render area
+    uint32_t rows = 0;     // height of a block-linear target (blk), whose width is in pitch
 };
 
 bool acquire(Device& d, const P::State& st, Targets& t, bool fill_c, bool fill_z) {
@@ -282,6 +321,12 @@ bool acquire(Device& d, const P::State& st, Targets& t, bool fill_c, bool fill_z
     }
     if (!st.ncolor) return true;
     const P::Surface& s = st.color[0];
+    if (!s.pitch) {
+        t.rt_fmt = tex_fmt(s.fmt).rt, t.blk = native_slice_va(d, s);
+        t.w = t.w < s.width ? t.w : s.width, t.h = t.h < s.height ? t.h : s.height;
+        t.pitch = s.width, t.rows = s.height;
+        return t.blk != 0;
+    }
     const uint64_t key = d.scanout_vram + s.mem.vram;
     const uint32_t px = s.pitch / 4;
     t.rt_fmt = tex_fmt(s.fmt).rt, t.pitch = s.pitch, t.col = key;
@@ -302,6 +347,11 @@ void emit_targets(Pb& pb, const Targets& t) {
         pb.mthd(k3d, mRtControl, kRtControl1);
         pb.mthd(k3d, mRtAddress, hi(va), lo(va), t.rt_fmt, 0, 0);
         pb.mthd(k3d, mRtHoriz, t.cs->w, t.cs->h);
+        pb.mthd(k3d, mRtArrayMode, 1);
+    } else if (t.blk) {
+        pb.mthd(k3d, mRtControl, kRtControl1);
+        pb.mthd(k3d, mRtAddress, hi(t.blk), lo(t.blk), t.rt_fmt, 0, 0);
+        pb.mthd(k3d, mRtHoriz, t.pitch, t.rows);
         pb.mthd(k3d, mRtArrayMode, 1);
     } else if (t.col) {
         const uint64_t va = kVmBase + t.col;
@@ -562,7 +612,14 @@ bool tex_entry(Device& d, uint32_t s, uint32_t u, const P::TexBinding& tb, uint3
     PipeCtx& c = ctx(d);
     Accel& a = *d.accel;
     uint32_t w[16];
-    if (levels) {
+    if (levels && tb.tex.driver_layout) {
+        const P::Texture& t = tb.tex;
+        TexMip m;
+        m.mem.vram = d.scanout_vram + t.mem.vram +
+                     native_offset(t.width, t.height, t.depth, P::fmt_info(t.fmt).bytes, level, 0);
+        m.w = mip(t.width, level), m.h = mip(t.height, level), m.d = tex_slices(t, level), m.levels = levels;
+        make_tic_chain(d, t, m, w);
+    } else if (levels) {
         const P::Texture& t = tb.tex;
         const uint32_t bytes = P::fmt_info(t.fmt).bytes;
         uint64_t lvl[abi::kMaxTexLevels];
@@ -1080,6 +1137,12 @@ enum class View { kFail, kDirect, kStaged };
 // otherwise it is resolved first. Pitch views need 64-byte pitches and 256-byte aligned bases; a valid surface
 // that misses only those is staged.
 View blit_view(Device& d, const P::Surface& s, const P::Rect& r, uint32_t fmt, Surf2d& v, CSurf*& cs) {
+    if (!s.pitch) { // slice of a native 3D texture
+        cs = nullptr;
+        const uint64_t va = native_slice_va(d, s);
+        v = {va, 0, s.width, s.height, true, fmt};
+        return va && s.width <= kMaxDim && s.height <= kMaxDim ? View::kDirect : View::kFail;
+    }
     const uint64_t key = d.scanout_vram + s.mem.vram;
     cs = s.pitch && !(s.pitch & 3) ? csurf_find(*d.accel, key, s.pitch / 4) : nullptr;
     if (cs && !cs->active) cs = nullptr;
@@ -1189,7 +1252,7 @@ bool pipe_blit(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::S
     if (svk == View::kStaged) sv = {stage_va + soff, spitch, sr.w, sr.h, false, sfmt}, s2.x = s2.y = 0;
     if (dvk == View::kStaged) dv = {stage_va + doff, dpitch, dr.w, dr.h, false, dfmt}, d2.x = d2.y = 0;
     // A pitch destination changes behind its clean copies and the padded and mip copies of textures
-    if (!dcs) csurf_dirty(d, dkey + uint64_t{dr.y} * dst.pitch, uint64_t{dr.h} * dst.pitch);
+    if (!dcs && dst.pitch) csurf_dirty(d, dkey + uint64_t{dr.y} * dst.pitch, uint64_t{dr.h} * dst.pitch);
     BlitSpan xs[2], ys[2];
     const uint32_t nx = blit_axis(d2.x, dr.w, s2.x, sr.w, mirror_x, xs), ny = blit_axis(d2.y, dr.h, s2.y, sr.h, mirror_y, ys);
     const bool scaled = dr.w != sr.w || dr.h != sr.h;
@@ -1386,6 +1449,52 @@ bool pipe_init(Device& d) {
     return true;
 }
 
+uint64_t pipe_tex_size(FbDev*, const P::Texture& t) { return native_3d(t) ? native_size(t) : 0; }
+
+// Rows staged in the streaming ring, then copied by the 2D engine into the block-linear slice (as mip_chain).
+bool pipe_tex_write(FbDev* self, const P::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y,
+                    uint32_t w, uint32_t h, const void* data) {
+    Device& d = dev(self);
+    Accel& a = *d.accel;
+    const uint32_t bpp = P::fmt_info(t.fmt).bytes, fmt = raw_2d_fmt(bpp);
+    if (!native_3d(t) || level >= t.levels || layer >= mip(t.depth, level) || !w || !h ||
+        native_size(t) > t.mem.size || !in_fb(d, t.mem.vram, t.mem.size) || ((d.scanout_vram + t.mem.vram) & 0xff))
+        return false;
+    const uint32_t lw = mip(t.width, level), lh = mip(t.height, level);
+    if (uint64_t{x} + w > lw || uint64_t{y} + h > lh) return false;
+    const Surf2d dst{kVmColorBase + d.scanout_vram + t.mem.vram + native_offset(t.width, t.height, t.depth, bpp, level, layer),
+                     0, lw, lh, true, fmt};
+    const uint32_t row = w * bpp, pitch = (row + 63) & ~63u;
+    const uint32_t per = static_cast<uint32_t>(a.vtx.seg_bytes()) / pitch;
+    if (!per) return false;
+    batch_flush(d);
+    const auto* src = static_cast<const uint8_t*>(data);
+    for (uint32_t done = 0; done < h;) {
+        const uint32_t n = h - done < per ? h - done : per;
+        uint64_t stage;
+        if (!a.vtx.alloc(d, uint64_t{pitch} * n, 256, stage)) return false;
+        for (uint32_t r = 0; r < n; ++r) {
+            volatile uint8_t* p = d.bar1 + stage + uint64_t{r} * pitch;
+            const uint8_t* q = src + uint64_t{done + r} * row;
+            uint32_t i = 0;
+            for (; i + 4 <= row; i += 4) {
+                uint32_t v;
+                __builtin_memcpy(&v, q + i, 4);
+                *reinterpret_cast<volatile uint32_t*>(p + i) = v;
+            }
+            for (; i < row; ++i) p[i] = q[i];
+        }
+        {
+            Pb pb(d, kCopyWords);
+            if (!pb.ok()) return false;
+            copy_rect(pb, dst, {kVmBase + stage, pitch, w, n, false, fmt}, x, y + done, 0, 0, w, n);
+        }
+        a.vtx.used(d, stage, uint64_t{pitch} * n);
+        done += n;
+    }
+    return true;
+}
+
 void pipe_hook(Device& d) {
     if (!d.accel || !d.accel->pipe) return;
     FbDev& b = d.base;
@@ -1397,6 +1506,8 @@ void pipe_hook(Device& d) {
     b.pipe_clear = pipe_clear;
     b.pipe_write = pipe_write;
     b.pipe_blit = pipe_blit;
+    b.pipe_tex_size = pipe_tex_size;
+    b.pipe_tex_write = pipe_tex_write;
     b.pipe_query_create = query_create;
     b.pipe_query_destroy = query_destroy;
     b.pipe_query_begin = query_begin;
