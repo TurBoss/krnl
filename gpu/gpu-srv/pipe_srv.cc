@@ -212,12 +212,14 @@ bool surface(const fb::FbDev* dev, uint32_t pid, uint32_t handle, bool depth, ui
         const uint32_t slices = is3d ? (t.depth >> level ? t.depth >> level : 1) : t.depth;
         if (fi.compressed || level >= t.levels || layer >= slices) return false;
         s.fmt = t.fmt, s.width = w, s.height = h, s.target = t.target, s.level = level, s.layer = layer;
+        s.samples = t.samples;
         if (hw_mode(dev) && t.driver_layout) {
             s.tex_width = t.width, s.tex_height = t.height, s.depth = t.depth, s.levels = t.levels;
             if (!bo_mem(dev, v, 0, v.size, s.mem)) return false;
         } else {
             s.pitch = w * fi.bytes;
-            if (!bo_mem(dev, v, pipe::linear_offset(t, level, layer), uint64_t{s.pitch} * h, s.mem)) return false;
+            s.sample_stride = uint64_t{s.pitch} * h;
+            if (!bo_mem(dev, v, pipe::linear_offset(t, level, layer), s.sample_stride * s.samples, s.mem)) return false;
         }
     } else {
         if (level || layer) return false;
@@ -256,6 +258,10 @@ int32_t resolve(fb::FbDev* dev, PipeClient& pc, uint32_t pid, bool draw, bool in
     st.zs = {};
     if (pc.zs_h != kPipeNone && !surface(dev, pid, pc.zs_h, true, pc.zs_level, pc.zs_layer, st.zs))
         return abi::kErrInval;
+    const uint32_t samples = pipe::target_samples(st);
+    for (uint32_t i = 0; i < st.ncolor; ++i)
+        if (st.color[i].valid() && st.color[i].samples != samples) return abi::kErrInval;
+    if (st.zs.valid() && st.zs.samples != samples) return abi::kErrInval;
     if (!draw) return 0;
 
     ShaderObj* vs = pc.vs_id ? find_shader(pc, pc.vs_id) : nullptr;
@@ -343,7 +349,8 @@ int32_t resolve(fb::FbDev* dev, PipeClient& pc, uint32_t pid, bool draw, bool in
             tb.tex = {};
             if (b.handle == kPipeNone || !(tex_used[s] >> u & 1u)) continue;
             BoView v;
-            if (!bo_view(dev, b.handle, pid, v) || v.tex.fmt == PipeFmt::kNone || !bo_mem(dev, v, 0, v.size, tb.tex.mem))
+            if (!bo_view(dev, b.handle, pid, v) || v.tex.fmt == PipeFmt::kNone || v.tex.samples > 1 ||
+                !bo_mem(dev, v, 0, v.size, tb.tex.mem))
                 return abi::kErrInval;
             const auto vt = static_cast<abi::PipeTexTarget>(b.target);
             const uint32_t depth = v.tex.depth, first = b.first_layer;
@@ -455,7 +462,7 @@ int32_t tex_write(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd, uint32_t wor
     if (v.tex.fmt == PipeFmt::kNone) return abi::kErrInval;
     const pipe::Texture& t = v.tex;
     const uint32_t level = arg(2), layer = arg(3), x = arg(4), y = arg(5), w = arg(6), h = arg(7);
-    if (level >= t.levels) return abi::kErrInval;
+    if (level >= t.levels || t.samples > 1) return abi::kErrInval;
     const uint32_t lw = (t.width >> level) ? t.width >> level : 1, lh = (t.height >> level) ? t.height >> level : 1;
     const uint32_t ld = t.target == abi::PipeTexTarget::k3D ? ((t.depth >> level) ? t.depth >> level : 1) : t.depth;
     const pipe::FmtInfo& fi = pipe::fmt_info(t.fmt);
@@ -545,7 +552,7 @@ int32_t tex_copy_buffer(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd) {
     uint32_t lw = tv.width, lh = tv.height, slices = 1;
     if (typed) {
         const pipe::Texture& t = tv.tex;
-        if (level >= t.levels) return abi::kErrInval;
+        if (level >= t.levels || t.samples > 1) return abi::kErrInval;
         lw = t.width >> level ? t.width >> level : 1, lh = t.height >> level ? t.height >> level : 1;
         slices = t.target == abi::PipeTexTarget::k3D ? (t.depth >> level ? t.depth >> level : 1) : t.depth;
     } else if (level) {
@@ -607,7 +614,7 @@ int32_t blit(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd) {
     const pipe::Rect dr{arg(4), arg(5), arg(6), arg(7)}, sr{arg(11), arg(12), arg(13), arg(14)};
     const uint32_t filter = arg(15);
     if (!surface(dev, pid, arg(1), false, arg(2), arg(3), ds) || !surface(dev, pid, arg(8), false, arg(9), arg(10), ss) ||
-        !rect_in(dr, ds) || !rect_in(sr, ss) || filter > static_cast<uint32_t>(abi::PipeFilter::kLinear))
+        ds.samples > 1 || ss.samples > 1 || !rect_in(dr, ds) || !rect_in(sr, ss) || filter > static_cast<uint32_t>(abi::PipeFilter::kLinear))
         return abi::kErrInval;
     const SwMem sm(dev);
     if (hw_mode(dev) && dev->pipe_blit && dev->pipe_blit(dev, ds, dr, ss, sr, static_cast<abi::PipeFilter>(filter), false, false))
@@ -695,10 +702,13 @@ int32_t blit_region(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd) {
         !surface(dev, pid, arg(4), zs, arg(5), arg(6), ss, views ? static_cast<PipeFmt>(arg(22)) : PipeFmt::kNone) ||
         !rect_in(b.clip, ds))
         return abi::kErrInval;
+    if ((ds.samples > 1 || ss.samples > 1) && (!pipe::unscaled(b) || (ds.samples > 1 && ss.samples > 1 && ds.samples != ss.samples)))
+        return abi::kErrInval;
     const SwMem sm(dev);
+    if (hw_mode(dev) && dev->pipe_blit_region && dev->pipe_blit_region(dev, ds, ss, b)) return 0;
     // Drivers copy the texels of one depth format as a whole
     const uint32_t aspects = abi::kPipeBlitDepth | (pipe::fmt_has_stencil(ds.fmt) ? abi::kPipeBlitStencil : 0u);
-    const bool texels = !zs || (ds.fmt == ss.fmt && (b.mask & aspects) == aspects);
+    const bool texels = ds.samples == 1 && ss.samples == 1 && (!zs || (ds.fmt == ss.fmt && (b.mask & aspects) == aspects));
     if (texels && hw_mode(dev) && dev->pipe_blit && driver_region_blit(dev, ds, ss, b)) return 0;
     if (hw_mode(dev) && (!sw_fallback(dev) || !sw_linear(ds) || !sw_linear(ss)))
         return dev->pipe_blit ? abi::kErrInval : abi::kErrNotImpl;
@@ -901,6 +911,12 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
         if (!need(35) || arg(1) < 1 || arg(1) > 256) return abi::kErrInval;
         st.rs.line_factor = static_cast<uint16_t>(arg(1)), st.rs.line_pattern = static_cast<uint16_t>(arg(2));
         for (uint32_t i = 0; i < 32; ++i) st.rs.poly_stipple[i] = arg(3 + i);
+        st.dirty |= pipe::kDirtyRaster;
+        return 0;
+    case GpuCmdOp::kPipeSetSamples:
+        if (!need(3) || (arg(2) & ~(abi::kPipeMsAlphaToCoverage | abi::kPipeMsAlphaToOne))) return abi::kErrInval;
+        st.ms.mask = arg(1);
+        st.ms.alpha_to_coverage = arg(2) & abi::kPipeMsAlphaToCoverage, st.ms.alpha_to_one = arg(2) & abi::kPipeMsAlphaToOne;
         st.dirty |= pipe::kDirtyRaster;
         return 0;
     case GpuCmdOp::kPipeSetBlendColor:

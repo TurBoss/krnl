@@ -30,12 +30,8 @@ uint32_t align(uint32_t v, uint32_t a) { return (v + a - 1) / a * a; }
 
 uint64_t pool_va(const Device& d, uint64_t vram) { return d.scanout.gtt + vram; }
 
-// One aspect of a depth / stencil format: its 3DSTATE_DEPTH_BUFFER format, the UINT view of the shadow texels, and
-// how the packed linear texels hold it (UINT view, channels, channel read for shadow red).
-struct Aspect {
-    uint32_t hw = 0, bytes = 0, view = 0, linear = 0;
-    uint8_t mask = 0xf, channel = 0;
-};
+} // namespace
+
 bool aspect(P::PipeFmt f, ShadowKind kind, Aspect& o) {
     constexpr uint32_t kRgba8Uint = 203;
     o = Aspect{};
@@ -61,6 +57,8 @@ bool aspect(P::PipeFmt f, ShadowKind kind, Aspect& o) {
     default: return false;
     }
 }
+
+namespace {
 
 uint32_t layer_count(const P::Texture& t) { return t.target == abi::PipeTexTarget::k3D ? 1 : (t.depth ? t.depth : 1); }
 
@@ -300,7 +298,7 @@ bool has_stencil(const P::Surface& zs) { return P::fmt_has_stencil(zs.fmt); }
 
 bool depth_supported(Device& d, const P::Surface& zs) {
     Aspect a;
-    return d.r3d && aspect(zs.fmt, ShadowKind::kDepth, a) && zs.pitch && zs.width && zs.height && zs.width <= 16384 &&
+    return d.r3d && aspect(zs.fmt, ShadowKind::kDepth, a) && (zs.pitch || zs.samples > 1) && zs.width && zs.height && zs.width <= 16384 &&
            zs.height <= 16384;
 }
 
@@ -314,6 +312,7 @@ bool tex_supported(Device&, const P::Texture& t) {
 bool zs_target(Device& d, const P::Surface& zs, ShadowKind kind, bool write, bool discard, HwSurf& out) {
     Render& r = *d.r3d;
     Aspect a;
+    if (zs.samples > 1) return ms_target(d, zs, kind, out);
     if (!aspect(zs.fmt, kind, a)) return false;
     Shadow* s = find(d, zs.mem.vram, kind);
     if (s && (s->fmt != zs.fmt || s->width != zs.width || s->height != zs.height || s->src_pitch != zs.pitch)) {
@@ -357,6 +356,7 @@ bool color_source(Device& d, const P::Surface& s, HwSurf& out) {
 }
 
 bool color_target(Device& d, const P::Surface& s, bool discard, HwSurf& out) {
+    if (s.samples > 1) return ms_target(d, s, ShadowKind::kColor, out);
     const uint32_t bytes = P::fmt_info(s.fmt).bytes;
     Shadow* t = find(d, s.mem.vram, ShadowKind::kColor);
     const bool fits = t && t->src_pitch == s.pitch && t->width == s.width && t->height == s.height &&
@@ -381,6 +381,14 @@ bool depth_clear(Device& d, const P::Surface& zs, const P::Rect& r, bool depth, 
     ++d.r3d->serial;
     const bool full = !r.x && !r.y && r.w >= zs.width && r.h >= zs.height;
     HwSurf t;
+    if (zs.samples > 1) {
+        HwSurf st;
+        const bool sten = smask && has_stencil(zs);
+        if ((depth && !zs_target(d, zs, ShadowKind::kDepth, true, full, t)) ||
+            (sten && !zs_target(d, zs, ShadowKind::kStencil, true, false, st)))
+            return false;
+        return rect_clear_zs(d, depth ? &t : nullptr, z, sten ? &st : nullptr, smask, sval, r);
+    }
     if (depth) {
         Aspect a;
         if (!aspect(zs.fmt, ShadowKind::kDepth, a) || !zs_target(d, zs, ShadowKind::kDepth, true, full, t)) return false;
@@ -399,7 +407,7 @@ bool depth_clear(Device& d, const P::Surface& zs, const P::Rect& r, bool depth, 
     }
     if (smask && has_stencil(zs)) {
         if (!zs_target(d, zs, ShadowKind::kStencil, true, full && smask == 0xff, t)) return false;
-        if (!rect_clear_stencil(d, t, r, smask, sval)) return false;
+        if (!rect_clear_zs(d, nullptr, 0, &t, smask, sval, r)) return false;
     }
     return true;
 }

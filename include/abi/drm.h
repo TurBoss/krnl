@@ -149,6 +149,7 @@ struct alignas(8) DrmReq {
     uint32_t depth;      // kGemFlagTexture: depth or array layers (0 = 1); 6 * n for cube maps
     uint32_t target;     // kGemFlagTexture: PipeTexTarget
     uint32_t pitch;      // kGemFlag2d: row pitch in bytes, a multiple of the pixel size (0 = the server's choice)
+                         // kGemFlagTexture: samples per texel (0 = 1), one of PipeCaps::sample_counts
 };
 static_assert(sizeof(DrmReq) == 64, "DrmReq must be 64 bytes");
 
@@ -271,7 +272,9 @@ enum class GpuCmdOp : uint16_t {
     kPipeBlitRegion     = 0x021A, // [hdr, dst_handle, dst_level, dst_layer, src_handle, src_level, src_layer, dx0, dy0,
                                   //  dx1, dy1, sx0, sy0, sx1, sy1 (i32, reversed edges mirror), clip x, y, w, h,
                                   //  mask (kPipeBlit*), filter, optional dst and src view format (kNone: the image's)]
-                                  //  glBlitFramebuffer semantics, see pipe::Blit
+                                  //  glBlitFramebuffer semantics, see pipe::Blit; the only blit of multisampled
+                                  //  textures: unscaled, between equal sample counts, from 1 to all samples, or
+                                  //  resolving to 1 (colour: the average, depth, stencil and integers: sample 0)
     kPipeSetLogicOp     = 0x021B, // [hdr, enable, op (PipeLogicOp)] replaces blending on normalized/integer targets
     kPipeSetStipple     = 0x021C, // [hdr, line_factor (1..256), line_pattern (16 bits, bit 0 first), poly rows (32):
                                   //  row 0 at window y % 32 == 0 in the kPipeRsFragCoordLowerLeft orientation,
@@ -290,6 +293,7 @@ enum class GpuCmdOp : uint16_t {
                                   //  PipeStreamDecl * ndecls (ascending offsets per buffer)]: draws write the vertices
                                   //  of their points, lines and triangles from the start of every buffer range, as
                                   //  long as whole primitives fit in all of them
+    kPipeSetSamples     = 0x0223, // [hdr, mask (bit s enables sample s), flags (kPipeMs*)]
 };
 
 constexpr uint32_t kPipeNone = 0xffffffffu;
@@ -416,7 +420,8 @@ struct PipeCaps {
     uint32_t max_point_size, max_line_width; // f32 bits
     uint32_t samples_bits; // counter bits of PipeQueryType::kSamplesPassed, 0 when samples are not counted
     uint32_t point_size_gran, line_width_gran; // antialiased size steps, f32 bits; 0 = integral sizes only
-    uint32_t reserved[10];
+    uint32_t sample_counts; // supported samples per texel of 2D render targets: bit n (a power of two) for n samples
+    uint32_t reserved[9];
 };
 static_assert(sizeof(PipeCaps) == 128);
 
@@ -494,6 +499,13 @@ constexpr uint32_t kPipeRsTwoSide       = 1u << 13; // colour inputs take the ba
 constexpr uint32_t kPipeRsLineStipple   = 1u << 14; // kPipeSetStipple line pattern; counter restarts per primitive
 constexpr uint32_t kPipeRsPolyStipple   = 1u << 15; // kPipeSetStipple pattern masks filled polygons
 constexpr uint32_t kPipeRsDiscard       = 1u << 16; // primitives are not rasterized, only written to stream buffers
+constexpr uint32_t kPipeRsMultisample   = 1u << 17; // multisampled targets: coverage and depth per sample position, else
+                                                    // all samples of a pixel follow its centre
+
+// kPipeSetSamples flags, applied to the fragment before the depth and stencil tests. The alpha of colour output 0
+// selects the covered samples; afterwards alpha becomes 1 in all colour outputs.
+constexpr uint32_t kPipeMsAlphaToCoverage = 1u << 0;
+constexpr uint32_t kPipeMsAlphaToOne      = 1u << 1;
 
 constexpr uint32_t kPipeBlitColor   = 1u << 0;
 constexpr uint32_t kPipeBlitDepth   = 1u << 1;

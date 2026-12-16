@@ -34,6 +34,9 @@ bool fmt_is_vertex(PipeFmt f);  // usable as vertex attribute
 
 constexpr uint32_t kMaxTargets = 8, kMaxVertexBuffers = 16, kMaxAttribs = 16, kMaxCbufs = 16, kMaxUnits = 32;
 constexpr uint32_t kStages = 2;
+constexpr uint32_t kMaxSamples = 16;
+// x, y of each sample in the pixel for 1, 2, 4, 8 or 16 samples: the standard locations of Vulkan and Direct3D
+const float (*sample_positions(uint32_t samples))[2];
 
 // Memory range a driver may access; size is the validated extent from vram.
 struct Mem {
@@ -50,15 +53,22 @@ struct Surface {
     uint32_t level = 0, layer = 0;
     abi::PipeTexTarget target = abi::PipeTexTarget::k2D;
     uint32_t tex_width = 0, tex_height = 0, depth = 1, levels = 1; // driver layout only
+    uint32_t samples = 1;
+    uint64_t sample_stride = 0; // linear: bytes from one sample's plane to the next
     bool valid() const { return fmt != PipeFmt::kNone; }
 };
+// One sample of a linear surface as a surface of its own
+inline Surface sample_plane(Surface s, uint32_t i) {
+    if (s.samples > 1) s.mem = {s.mem.vram + i * s.sample_stride, s.sample_stride}, s.samples = 1;
+    return s;
+}
 
 // Texture as allocated by gpu-srv: levels laid out by the driver's tex_layout() (or linear tightly packed).
 struct Texture {
     Mem mem;
     PipeFmt fmt = PipeFmt::kNone;
     abi::PipeTexTarget target = abi::PipeTexTarget::k2D;
-    uint32_t width = 0, height = 0, depth = 1, levels = 1;
+    uint32_t width = 0, height = 0, depth = 1, levels = 1, samples = 1;
     uint8_t swizzle[4] = {abi::kPipeSwzR, abi::kPipeSwzG, abi::kPipeSwzB, abi::kPipeSwzA};
     uint32_t base_level = 0, max_level = 1000;
     uint32_t serial = 0; // changes when the texture object is re-created
@@ -132,6 +142,12 @@ struct Raster {
     uint32_t poly_stipple[32] = {};
 };
 
+// kPipeSetSamples
+struct Multisample {
+    uint32_t mask = ~0u;
+    bool alpha_to_coverage = false, alpha_to_one = false;
+};
+
 // Framebuffer coordinates: origin top-left, y down. xw = x + (xn + 1) w / 2, yw = y + (yn + 1) h / 2
 // (negative h flips), zw = znear + zn (zfar - znear) with half-z clip, else (zn + 1) / 2 scaled.
 struct Viewport {
@@ -151,6 +167,11 @@ struct Blit {
     uint32_t mask = abi::kPipeBlitColor;
     abi::PipeFilter filter = abi::PipeFilter::kNearest;
 };
+inline bool unscaled(const Blit& b) {
+    const int64_t w = int64_t{b.dst[2]} - b.dst[0], h = int64_t{b.dst[3]} - b.dst[1];
+    const int64_t sw = int64_t{b.src[2]} - b.src[0], sh = int64_t{b.src[3]} - b.src[1];
+    return (w == sw || w == -sw) && (h == sh || h == -sh);
+}
 
 struct VertexBuffer {
     Mem mem; // starts at the bound offset
@@ -214,6 +235,7 @@ struct State {
     float blend_color[4] = {};
     DepthStencil ds;
     Raster rs;
+    Multisample ms;
     Shader* vs = nullptr;
     Shader* fs = nullptr;
     const shader::Module* vs_ir = nullptr; // for drivers or the fallback that need the IR at draw time
@@ -229,6 +251,13 @@ struct State {
     StreamOut so;
     bool count_samples = false; // the draw adds its passing samples to the open kSamplesPassed query
 };
+
+// Samples per pixel of the bound targets
+inline uint32_t target_samples(const State& st) {
+    for (uint32_t i = 0; i < st.ncolor; ++i)
+        if (st.color[i].valid()) return st.color[i].samples;
+    return st.zs.samples;
+}
 
 struct Draw {
     abi::PipePrim prim = abi::PipePrim::kTriangles;
@@ -248,8 +277,10 @@ struct Clear {
 
 // Byte size of mip level `l` for a width x height texture of format f (one layer).
 uint64_t level_bytes(PipeFmt f, uint32_t width, uint32_t height, uint32_t l);
-// Tightly packed linear layout: offset of (level, layer) and total size; depth = layers or 3D depth.
+// Tightly packed linear layout: offset of (level, layer) and total size; depth = layers or 3D depth. Every sample of a
+// layer has a plane of its own.
 uint64_t linear_offset(const Texture& t, uint32_t level, uint32_t layer);
-uint64_t linear_size(PipeFmt f, abi::PipeTexTarget target, uint32_t w, uint32_t h, uint32_t depth, uint32_t levels);
+uint64_t linear_size(PipeFmt f, abi::PipeTexTarget target, uint32_t w, uint32_t h, uint32_t depth, uint32_t levels,
+                     uint32_t samples = 1);
 
 } // namespace gpu::pipe

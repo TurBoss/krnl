@@ -657,14 +657,16 @@ void Isel::rt_writes() {
         const bool null_rt = last == kNone;
         if (!null_rt && color[r] == kNone) continue;
         const bool is_last = null_rt || r == last;
-        const uint32_t mlen = (depth_out != kNone ? 5 : 4) * wr;
+        const bool a0 = o.src0_alpha && !null_rt && r && color[0] != kNone && color[r] != color[0];
+        const uint32_t at = a0 ? wr : 0, mlen = at + (depth_out != kNone ? 5 : 4) * wr; // alpha, colour, depth
         const Opnd msg = payload(mlen, is_last);
+        if (a0) msg_mov(msg, 0, vreg(out_v(color[0], 3), Type::kUD));
         for (uint32_t c = 0; c < 4; ++c)
-            msg_mov(msg, c * wr, null_rt ? imm(0, Type::kUD) : vreg(out_v(color[r], c), Type::kUD));
-        if (depth_out != kNone) msg_mov(msg, 4 * wr, vreg(out_v(depth_out, 0), Type::kUD));
+            msg_mov(msg, at + c * wr, null_rt ? imm(0, Type::kUD) : vreg(out_v(color[r], c), Type::kUD));
+        if (depth_out != kNone) msg_mov(msg, at + 4 * wr, vreg(out_v(depth_out, 0), Type::kUD));
         RtMsg rt;
         rt.bti = rt.index = static_cast<uint8_t>(r), rt.simd = static_cast<uint8_t>(simd);
-        rt.last = is_last, rt.null_rt = null_rt;
+        rt.last = is_last, rt.null_rt = null_rt, rt.src0_alpha = a0;
         send(rt_write(rt), msg, mlen, 0);
         code.back().i.op = Op::kSendc, code.back().i.eot = is_last;
         if (p.kills) code.back().i.pred = kPredNormal, code.back().i.flag = 2;

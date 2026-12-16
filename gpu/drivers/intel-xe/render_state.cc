@@ -117,6 +117,7 @@ void fill_rss(uint32_t* p, const HwSurf& h, bool rt) {
     r.Width = h.width - 1, r.Height = h.height - 1;
     r.SurfacePitch = h.type == kSurftype1D ? 0 : h.pitch - 1; // ignored for 1D
     r.SurfaceQPitch = h.qpitch >> 2;
+    r.NumberofMultisamples = static_cast<uint32_t>(__builtin_ctz(h.samples)); // MSFMT_MSS: a slice per sample
     r.MOCS = kMocs;
     r.EnableUnormPathInColorPipe = !h.integer;
     r.CubeFaceEnablePositiveZ = r.CubeFaceEnableNegativeZ = r.CubeFaceEnablePositiveY = true;
@@ -275,6 +276,23 @@ void blend_entry(BLEND_STATE_ENTRY& e, const P::Blend& bl, bool integer, bool al
 
 bool indep_alpha(const P::Blend& b) {
     return b.enable && (b.src_rgb != b.src_a || b.dst_rgb != b.dst_a || b.eq_rgb != b.eq_a);
+}
+
+// Sample locations (intel_sample_positions.h has the same ones)
+T3DSTATE_SAMPLE_PATTERN sample_pattern() {
+    T3DSTATE_SAMPLE_PATTERN p;
+    p._1xSample0XOffset = p._1xSample0YOffset = 0.5f;
+#define XE_SAMPLE(n, s) p._##n##xSample##s##XOffset = P::sample_positions(n)[s][0], p._##n##xSample##s##YOffset = P::sample_positions(n)[s][1]
+    XE_SAMPLE(2, 0), XE_SAMPLE(2, 1);
+    XE_SAMPLE(4, 0), XE_SAMPLE(4, 1), XE_SAMPLE(4, 2), XE_SAMPLE(4, 3);
+    XE_SAMPLE(8, 0), XE_SAMPLE(8, 1), XE_SAMPLE(8, 2), XE_SAMPLE(8, 3);
+    XE_SAMPLE(8, 4), XE_SAMPLE(8, 5), XE_SAMPLE(8, 6), XE_SAMPLE(8, 7);
+    XE_SAMPLE(16, 0), XE_SAMPLE(16, 1), XE_SAMPLE(16, 2), XE_SAMPLE(16, 3);
+    XE_SAMPLE(16, 4), XE_SAMPLE(16, 5), XE_SAMPLE(16, 6), XE_SAMPLE(16, 7);
+    XE_SAMPLE(16, 8), XE_SAMPLE(16, 9), XE_SAMPLE(16, 10), XE_SAMPLE(16, 11);
+    XE_SAMPLE(16, 12), XE_SAMPLE(16, 13), XE_SAMPLE(16, 14), XE_SAMPLE(16, 15);
+#undef XE_SAMPLE
+    return p;
 }
 
 uint32_t scratch_code(uint32_t bytes) { return static_cast<uint32_t>(__builtin_ctz(bytes)) - 10; } // 1 KiB << code
@@ -739,9 +757,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next) {
         T3DSTATE_DRAWING_RECTANGLE dr;
         dr.ClippedDrawingRectangleXMax = s.fb_width - 1, dr.ClippedDrawingRectangleYMax = s.fb_height - 1;
         put_cmd(b, dr);
-        T3DSTATE_SAMPLE_PATTERN sp;
-        sp._1xSample0XOffset = sp._1xSample0YOffset = 0.5f;
-        put_cmd(b, sp);
+        put_cmd(b, sample_pattern());
         put_cmd(b, T3DSTATE_AA_LINE_PARAMETERS{});
         put_cmd(b, T3DSTATE_WM_CHROMAKEY{});
         put_cmd(b, T3DSTATE_WM_HZ_OP{});
@@ -814,6 +830,8 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next) {
         put_cmd(b, T3DSTATE_URB_GS{});
     }
 
+    const bool multisample = s.samples > 1 && (s.rs.flags & abi::kPipeRsMultisample);
+    const bool a2c = s.samples > 1 && s.ms.alpha_to_coverage;
     // blend state
     {
         const uint32_t n = s.nrt ? s.nrt : 1;
@@ -821,6 +839,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next) {
         bool indep = false;
         for (uint32_t i = 0; i < s.nrt; ++i) indep |= indep_alpha(s.blend[i]);
         h.IndependentAlphaBlendEnable = indep;
+        h.AlphaToCoverageEnable = a2c, h.AlphaToOneEnable = s.samples > 1 && s.ms.alpha_to_one;
         uint32_t* q = nullptr;
         const uint32_t off = b.alloc(4 + 8 * n, 64, &q);
         if (!q) return false;
@@ -901,11 +920,12 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next) {
     if (!next) {
         T3DSTATE_MULTISAMPLE ms;
         ms.PixelLocation = T3DSTATE_MULTISAMPLE::CENTER;
+        ms.NumberofMultisamples = static_cast<uint32_t>(__builtin_ctz(s.samples));
         put_cmd(b, ms);
-        T3DSTATE_SAMPLE_MASK sm;
-        sm.SampleMask = 1;
-        put_cmd(b, sm);
     }
+    T3DSTATE_SAMPLE_MASK sm;
+    sm.SampleMask = s.ms.mask & ((1u << s.samples) - 1);
+    put_cmd(b, sm);
 
     // shader stages
     const uint32_t clip_written = (vs.clip_slots & 1 ? 0x0fu : 0) | (vs.clip_slots & 2 ? 0xf0u : 0);
@@ -958,15 +978,15 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next) {
         rr.GlobalDepthOffsetClamp = s.rs.offset_clamp;
         rr.ScissorRectangleEnable = s.scissor_en;
         rr.ViewportZNearClipTestEnable = rr.ViewportZFarClipTestEnable = !clamp;
-        rr.AntialiasingEnable = s.rs.flags & abi::kPipeRsLineSmooth;
+        const bool smooth = (s.rs.flags & abi::kPipeRsLineSmooth) && !multisample;
+        rr.AntialiasingEnable = smooth, rr.DXMultisampleRasterizationEnable = multisample;
         put_cmd(b, rr);
         T3DSTATE_SF sf;
         sf.ViewportTransformEnable = sf.StatisticsEnable = true;
         sf.AALineDistanceMode = T3DSTATE_SF::AALINEDISTANCE_TRUE;
-        const bool smooth = s.rs.flags & abi::kPipeRsLineSmooth;
         sf.LineEndCapAntialiasingRegionWidth = smooth ? T3DSTATE_SF::_10pixels : T3DSTATE_SF::_05pixels;
-        const float width = smooth ? s.rs.line_width : roundf_(s.rs.line_width);
-        sf.LineWidth = width < 1.5f ? 0.0f : minf(width, kMaxLineWidth); // 0: one pixel wide (iris get_line_width)
+        const float width = smooth || multisample ? s.rs.line_width : roundf_(s.rs.line_width);
+        sf.LineWidth = width < 1.5f && !multisample ? 0.0f : minf(width, kMaxLineWidth); // 0: one pixel wide (iris get_line_width)
         const bool prog_ps = (s.rs.flags & abi::kPipeRsProgPointSize) && vs.point_size;
         sf.PointWidthSource = prog_ps ? T3DSTATE_SF::Vertex : T3DSTATE_SF::State;
         sf.PointWidth = clampf(s.rs.point_size, kMinPointSize, kMaxPointSize);
@@ -1034,7 +1054,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next) {
         T3DSTATE_PS_BLEND pb;
         bool writable = false;
         for (uint32_t i = 0; i < s.nrt; ++i) writable |= s.blend[i].color_mask != 0;
-        pb.HasWriteableRT = writable;
+        pb.HasWriteableRT = writable, pb.AlphaToCoverageEnable = a2c;
         if (s.nrt) {
             BLEND_STATE_ENTRY e;
             blend_entry(e, s.blend[0], s.rt[0].integer, s.rt_alpha_one[0]);

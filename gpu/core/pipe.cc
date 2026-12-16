@@ -78,13 +78,28 @@ uint64_t linear_offset(const Texture& t, uint32_t level, uint32_t layer) {
     const bool is3d = t.target == abi::PipeTexTarget::k3D;
     uint64_t off = 0;
     for (uint32_t l = 0; l < level; ++l) off += level_bytes(t.fmt, t.width, t.height, l) * (is3d ? mip(t.depth, l) : t.depth);
-    return off + level_bytes(t.fmt, t.width, t.height, level) * layer;
+    return (off + level_bytes(t.fmt, t.width, t.height, level) * layer) * t.samples;
 }
 
-uint64_t linear_size(PipeFmt f, abi::PipeTexTarget target, uint32_t w, uint32_t h, uint32_t depth, uint32_t levels) {
+uint64_t linear_size(PipeFmt f, abi::PipeTexTarget target, uint32_t w, uint32_t h, uint32_t depth, uint32_t levels,
+                     uint32_t samples) {
     Texture t;
-    t.fmt = f, t.target = target, t.width = w, t.height = h, t.depth = depth ? depth : 1;
+    t.fmt = f, t.target = target, t.samples = samples, t.width = w, t.height = h, t.depth = depth ? depth : 1;
     return linear_offset(t, levels, 0);
+}
+
+const float (*sample_positions(uint32_t samples))[2] {
+    static constexpr float k1[][2] = {{0.5f, 0.5f}};
+    static constexpr float k2[][2] = {{0.75f, 0.75f}, {0.25f, 0.25f}};
+    static constexpr float k4[][2] = {{0.375f, 0.125f}, {0.875f, 0.375f}, {0.125f, 0.625f}, {0.625f, 0.875f}};
+    static constexpr float k8[][2] = {{0.5625f, 0.3125f}, {0.4375f, 0.6875f}, {0.8125f, 0.5625f}, {0.3125f, 0.1875f},
+                                      {0.1875f, 0.8125f}, {0.0625f, 0.4375f}, {0.6875f, 0.9375f}, {0.9375f, 0.0625f}};
+    static constexpr float k16[][2] = {
+        {0.5625f, 0.5625f}, {0.4375f, 0.3125f}, {0.3125f, 0.6250f}, {0.7500f, 0.4375f},
+        {0.1875f, 0.3750f}, {0.6250f, 0.8125f}, {0.8125f, 0.6875f}, {0.6875f, 0.1875f},
+        {0.3750f, 0.8750f}, {0.5000f, 0.0625f}, {0.2500f, 0.1250f}, {0.1250f, 0.7500f},
+        {0.0000f, 0.5000f}, {0.9375f, 0.2500f}, {0.8750f, 0.9375f}, {0.0625f, 0.0000f}};
+    return samples == 2 ? k2 : samples == 4 ? k4 : samples == 8 ? k8 : samples == 16 ? k16 : k1;
 }
 
 } // namespace gpu::pipe

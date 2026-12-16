@@ -97,6 +97,72 @@ S::Module mono_fs() {
     return m;
 }
 
+// Average of the layers 0 .. samples - 1 of unit 0
+S::Module resolve_fs(uint32_t samples) {
+    S::Module m;
+    m.stage = S::Stage::kFragment;
+    const uint32_t tc = m.input(S::Sem::kGeneric, 0, S::Interp::kNoPerspective);
+    const uint32_t o = m.output(S::Sem::kColor);
+    m.sampler(0, S::TexTarget::k2DArray);
+    const uint32_t t = m.temp(), v = m.temp(), sum = m.temp();
+    m.emit(S::Op::kFloor, S::rdst(t, 3), S::isrc(tc));
+    m.emit(S::Op::kF2I, S::rdst(t, 3), S::rsrc(t));
+    m.emit(S::Op::kMov, S::rdst(t, 8), S::msrc(m.imm_u(0, 0, 0, 0)));
+    for (uint32_t i = 0; i < samples; ++i) {
+        m.emit(S::Op::kMov, S::rdst(t, 4), S::msrc(m.imm_u(i, i, i, i)));
+        S::Inst& f = m.emit(S::Op::kTxf, S::rdst(i ? v : sum), S::rsrc(t), S::rsrc(t, S::swz_rep(3)));
+        f.unit = 0, f.target = S::TexTarget::k2DArray;
+        if (i) m.emit(S::Op::kAdd, S::rdst(sum), S::rsrc(sum), S::rsrc(v));
+    }
+    const float k = 1.0f / static_cast<float>(samples);
+    m.emit(S::Op::kMul, S::odst(o), S::rsrc(sum), S::msrc(m.imm_f(k, k, k, k)));
+    return m;
+}
+
+// Depth and stencil texel copy (ZsCopy): c0 = dl, sl, c1 = scale, offset, c2 = destination pixel bounds.
+S::Module zs_fs() {
+    S::Module m;
+    m.stage = S::Stage::kFragment;
+    const uint32_t tc = m.input(S::Sem::kGeneric, 0, S::Interp::kNoPerspective);
+    const uint32_t o = m.output(S::Sem::kColor);
+    m.sampler(0, S::TexTarget::k2D, S::TexRet::kUint);
+    m.cbuf(0, 3);
+    const uint32_t t = m.temp(), p = m.temp(), s = m.temp(), q = m.temp(), n = m.temp();
+    const uint32_t one = m.imm_u(1, 1, 1, 1);
+    const auto XY = S::swz(0, 1, 0, 1), ZW = S::swz(2, 3, 2, 3);
+    m.emit(S::Op::kFloor, S::rdst(t, 3), S::isrc(tc));
+    m.emit(S::Op::kF2I, S::rdst(t, 3), S::rsrc(t));
+    // pixel p and sample bits s of the destination texel t
+    m.emit(S::Op::kIAdd, S::rdst(n, 3), S::csrc(0, 0, XY), S::msrc(one));
+    m.emit(S::Op::kIShr, S::rdst(p, 3), S::rsrc(t), S::rsrc(n));
+    m.emit(S::Op::kShl, S::rdst(p, 3), S::rsrc(p), S::msrc(one));
+    m.emit(S::Op::kAnd, S::rdst(s, 3), S::rsrc(t), S::msrc(one));
+    m.emit(S::Op::kOr, S::rdst(p, 3), S::rsrc(p), S::rsrc(s));
+    m.emit(S::Op::kIShr, S::rdst(s, 3), S::rsrc(t), S::msrc(one));
+    m.emit(S::Op::kILt, S::rdst(q, 3), S::rsrc(p), S::csrc(0, 2, XY));
+    m.emit(S::Op::kIGe, S::rdst(q, 12), S::rsrc(p, XY), S::csrc(0, 2));
+    m.emit(S::Op::kOr, S::rdst(q, 3), S::rsrc(q), S::rsrc(q, ZW));
+    m.emit(S::Op::kOr, S::rdst(q, 1), S::rsrc(q), S::rsrc(q, S::swz_rep(1)));
+    m.emit(S::Op::kKill, S::Dst{}, S::rsrc(q));
+    // source texel
+    m.emit(S::Op::kIMul, S::rdst(p, 3), S::rsrc(p), S::csrc(0, 1, XY));
+    m.emit(S::Op::kIAdd, S::rdst(p, 3), S::rsrc(p), S::csrc(0, 1, ZW));
+    m.emit(S::Op::kShl, S::rdst(n, 3), S::msrc(one), S::csrc(0, 0, ZW));
+    m.emit(S::Op::kISub, S::rdst(n, 3), S::rsrc(n), S::msrc(one));
+    m.emit(S::Op::kAnd, S::rdst(s, 3), S::rsrc(s), S::rsrc(n));
+    m.emit(S::Op::kShl, S::rdst(s, 3), S::rsrc(s), S::msrc(one));
+    m.emit(S::Op::kAnd, S::rdst(q, 3), S::rsrc(p), S::msrc(one));
+    m.emit(S::Op::kOr, S::rdst(s, 3), S::rsrc(s), S::rsrc(q));
+    m.emit(S::Op::kIShr, S::rdst(p, 3), S::rsrc(p), S::msrc(one));
+    m.emit(S::Op::kIAdd, S::rdst(n, 3), S::csrc(0, 0, ZW), S::msrc(one));
+    m.emit(S::Op::kShl, S::rdst(p, 3), S::rsrc(p), S::rsrc(n));
+    m.emit(S::Op::kOr, S::rdst(p, 3), S::rsrc(p), S::rsrc(s));
+    m.emit(S::Op::kMov, S::rdst(p, 4), S::msrc(m.imm_u(0, 0, 0, 0)));
+    S::Inst& f = m.emit(S::Op::kTxf, S::odst(o), S::rsrc(p), S::rsrc(p, S::swz_rep(2)));
+    f.unit = 0, f.target = S::TexTarget::k2D;
+    return m;
+}
+
 // No outputs: depth-only pipe draws without a fragment shader.
 S::Module empty_fs() {
     S::Module m;
@@ -177,8 +243,9 @@ bool rect_init(Device& d) {
     r.rect_fetch = build(d, fetch_fs(), "fetch_fs");
     r.rect_const = build(d, const_fs(), "const_fs");
     r.rect_mono = build(d, mono_fs(), "mono_fs");
+    r.rect_zs = build(d, zs_fs(), "zs_fs");
     r.empty_fs = build(d, empty_fs(), "empty_fs");
-    return r.rect_vs && r.rect_sample && r.rect_fetch && r.rect_const && r.rect_mono && r.empty_fs;
+    return r.rect_vs && r.rect_sample && r.rect_fetch && r.rect_const && r.rect_mono && r.rect_zs && r.empty_fs;
 }
 
 bool rect_clear_color(Device& d, const HwSurf& dst, const P::Rect& r, const uint32_t c[4], uint8_t mask) {
@@ -192,17 +259,68 @@ bool rect_clear_color(Device& d, const HwSurf& dst, const P::Rect& r, const uint
 }
 
 // Stencil replace without colour target: honours any write mask.
-bool rect_clear_stencil(Device& d, const HwSurf& dst, const P::Rect& r, uint8_t mask, uint8_t v) {
+bool rect_clear_zs(Device& d, const HwSurf* depth, float z, const HwSurf* stencil, uint8_t smask, uint8_t v, const P::Rect& r) {
+    RectBatch rb(d);
+    if (!rb.ok || (!depth && !stencil)) return rb.ok;
+    const float tc[4] = {};
+    const HwSurf& dst = depth ? *depth : *stencil;
+    DrawSetup& s = rb.begin(dst, r, tc, d.r3d->empty_fs);
+    if (rb.b.oom) return false;
+    s.nrt = 0, s.samples = dst.samples;
+    if (depth) {
+        s.depth = *depth, s.has_depth = true;
+        s.ds.depth_test = s.ds.depth_write = true, s.ds.depth_func = abi::PipeCompare::kAlways;
+        s.rs.flags |= abi::kPipeRsClipHalfZ | abi::kPipeRsDepthClamp;
+        const float zc = z < 0.0f ? 0.0f : z > 1.0f ? 1.0f : z;
+        for (uint32_t k = 0; k < 4; ++k) __builtin_memcpy(&rb.b.state[s.vb[0].addr / 4 + 8 * k + 2], &zc, 4);
+    }
+    if (stencil) {
+        s.stencil = *stencil, s.has_stencil = true;
+        s.ds.stencil = true;
+        s.ds.front.zpass = abi::PipeStencilOp::kReplace;
+        s.ds.front.ref = v, s.ds.front.writemask = smask;
+        s.ds.back = s.ds.front;
+    }
+    return rb.draw() && rb.flush();
+}
+
+bool rect_resolve(Device& d, const HwSurf& dst, const P::Rect& dr, const HwSurf& src, uint32_t samples, const P::Rect& sr,
+                  bool mirror_x, bool mirror_y) {
+    XeShader*& fs = d.r3d->rect_resolve[__builtin_ctz(samples) - 1];
+    if (!fs && !(fs = build(d, resolve_fs(samples), "resolve_fs"))) return false;
     RectBatch rb(d);
     if (!rb.ok) return false;
-    const float tc[4] = {};
-    DrawSetup& s = rb.begin(dst, r, tc, d.r3d->empty_fs);
-    s.nrt = 0;
-    s.stencil = dst, s.has_stencil = true;
-    s.ds.stencil = true;
-    s.ds.front.zpass = abi::PipeStencilOp::kReplace;
-    s.ds.front.ref = v, s.ds.front.writemask = mask;
-    s.ds.back = s.ds.front;
+    const float x0 = static_cast<float>(sr.x), x1 = static_cast<float>(sr.x + sr.w);
+    const float y0 = static_cast<float>(sr.y), y1 = static_cast<float>(sr.y + sr.h);
+    const float tc[4] = {mirror_x ? x1 : x0, mirror_y ? y1 : y0, mirror_x ? x0 : x1, mirror_y ? y0 : y1};
+    DrawSetup& s = rb.begin(dst, dr, tc, fs);
+    HwSurf& t = s.tex[1][0] = src;
+    t.samples = 1, t.depth = samples; // the samples are slices of an array
+    s.samp[1][0].min = s.samp[1][0].mag = abi::PipeFilter::kNearest, s.samp[1][0].mip = abi::PipeMipFilter::kNone;
+    return rb.draw() && rb.flush();
+}
+
+bool rect_copy_zs(Device& d, const ZsCopy& c) {
+    RectBatch rb(d);
+    if (!rb.ok) return false;
+    P::Rect r = c.r; // destination texels, whole blocks when samples are interleaved
+    auto span = [](uint32_t& at, uint32_t& n, uint32_t l) {
+        if (!l) return;
+        const uint32_t end = (at + n + 1) & ~1u;
+        at = (at & ~1u) << l, n = (end << l) - at;
+    };
+    span(r.x, r.w, c.dl[0]), span(r.y, r.h, c.dl[1]);
+    const float tc[4] = {static_cast<float>(r.x), static_cast<float>(r.y), static_cast<float>(r.x + r.w),
+                         static_cast<float>(r.y + r.h)};
+    const int32_t k[12] = {static_cast<int32_t>(c.dl[0]), static_cast<int32_t>(c.dl[1]), static_cast<int32_t>(c.sl[0]),
+                           static_cast<int32_t>(c.sl[1]), c.scale[0], c.scale[1], c.offset[0], c.offset[1],
+                           static_cast<int32_t>(c.r.x), static_cast<int32_t>(c.r.y), static_cast<int32_t>(c.r.x + c.r.w),
+                           static_cast<int32_t>(c.r.y + c.r.h)};
+    DrawSetup& s = rb.begin(c.dst, r, tc, d.r3d->rect_zs);
+    s.blend[0].color_mask = c.mask;
+    s.cb[1][0].cpu = reinterpret_cast<const uint8_t*>(k), s.cb[1][0].bytes = sizeof(k);
+    s.tex[1][0] = c.src;
+    s.samp[1][0].min = s.samp[1][0].mag = abi::PipeFilter::kNearest, s.samp[1][0].mip = abi::PipeMipFilter::kNone;
     return rb.draw() && rb.flush();
 }
 

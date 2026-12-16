@@ -1343,7 +1343,7 @@ bool texture_desc(const fb::FbDev* dev, const abi::DrmReq& req, gpu::pipe::Textu
     t.fmt = static_cast<abi::PipeFmt>(req.fmt);
     t.target = static_cast<PipeTexTarget>(req.target);
     t.width = req.width, t.height = req.height ? req.height : 1, t.depth = req.depth ? req.depth : 1;
-    t.levels = req.levels ? req.levels : 1;
+    t.levels = req.levels ? req.levels : 1, t.samples = req.pitch ? req.pitch : 1;
     if (!gpu::pipe::fmt_is_texture(t.fmt) || t.target > PipeTexTarget::kRect || !t.width || t.width > 16384 ||
         t.height > 16384 || t.depth > 2048)
         return false;
@@ -1357,9 +1357,18 @@ bool texture_desc(const fb::FbDev* dev, const abi::DrmReq& req, gpu::pipe::Textu
         (cube && (t.width != t.height || t.depth % 6)) || (t.target == PipeTexTarget::kRect && t.levels != 1) ||
         (gpu::pipe::fmt_info(t.fmt).kind == gpu::pipe::kDepth && t.target == PipeTexTarget::k3D))
         return false;
+    if (t.samples > 1) {
+        abi::PipeCaps caps;
+        gpusrv::pipe_caps(const_cast<fb::FbDev*>(dev), caps);
+        if (t.samples > gpu::pipe::kMaxSamples || (t.samples & (t.samples - 1)) || !(caps.sample_counts & t.samples) ||
+            t.levels != 1 || (t.target != PipeTexTarget::k2D && t.target != PipeTexTarget::k2DArray) ||
+            gpu::pipe::fmt_info(t.fmt).compressed)
+            return false;
+    }
     bytes = dev->pipe_draw && dev->pipe_tex_size ? dev->pipe_tex_size(const_cast<fb::FbDev*>(dev), t) : 0;
     t.driver_layout = bytes != 0;
-    if (!t.driver_layout) bytes = gpu::pipe::linear_size(t.fmt, t.target, t.width, t.height, t.depth, t.levels);
+    if (t.samples > 1 && dev->pipe_draw && !bytes) return false;
+    if (!t.driver_layout) bytes = gpu::pipe::linear_size(t.fmt, t.target, t.width, t.height, t.depth, t.levels, t.samples);
     t.serial = ++g_tex_serial;
     return bytes && bytes <= kMaxBoBytes;
 }

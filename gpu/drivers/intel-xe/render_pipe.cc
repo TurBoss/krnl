@@ -12,11 +12,11 @@ namespace {
 namespace P = gpu::pipe;
 namespace S = gpu::shader;
 
-// Program of a GL_CLAMP coordinate mask (3 bits per unit), render target count and shade model.
+// Program of a GL_CLAMP coordinate mask (3 bits per unit), render target count, shade model and source 0 alpha.
 struct ClampVar {
     uint64_t clamp;
     uint32_t n;
-    bool flat;
+    bool flat, a0;
     XeShader* sh;
 };
 
@@ -53,7 +53,7 @@ void caps_hook(FbDev*, abi::PipeCaps& c) {
     c.max_vs_insts = c.max_fs_insts = c.max_temps = 0; // beyond the register file the shader runs in software
     c.max_point_size = fbits(kMaxPointSize), c.max_line_width = fbits(kMaxLineWidth);
     c.point_size_gran = fbits(0.125f), c.line_width_gran = fbits(1.0f / 128.0f); // SF U8.3 / U3.7 fields
-    c.samples_bits = 64;
+    c.samples_bits = 64, c.sample_counts = 1 | 2 | 4 | 8 | 16;
 }
 
 P::Shader* shader_create_hook(FbDev* self, const S::Module& ir) {
@@ -90,18 +90,18 @@ uint64_t clamp_mask(const P::State& st, uint32_t stage) {
     return m;
 }
 
-// Program with clamped GL_CLAMP coordinates, compiled on first use.
-XeShader* clamp_variant(Device& d, PipeShader* p, const S::Module& ir, uint64_t clamp, uint32_t n, bool flat) {
+// Program with clamped GL_CLAMP coordinates or source 0 alpha (a0), compiled on first use.
+XeShader* clamp_variant(Device& d, PipeShader* p, const S::Module& ir, uint64_t clamp, uint32_t n, bool flat, bool a0) {
     for (const ClampVar& v : p->clamp_var)
-        if (v.clamp == clamp && v.n == n && v.flat == flat) return v.sh;
+        if (v.clamp == clamp && v.n == n && v.flat == flat && v.a0 == a0) return v.sh;
     uint8_t units[eu::kMaxTexUnits];
     for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u) units[u] = static_cast<uint8_t>(clamp >> (u * 3) & 7);
     S::Module m;
     if (!S::clamp_tex_coords(ir, units, eu::kMaxTexUnits, m)) return nullptr;
     eu::CgOptions o;
-    o.rt_count = static_cast<uint8_t>(n), o.flatshade = flat;
+    o.rt_count = static_cast<uint8_t>(n), o.flatshade = flat, o.src0_alpha = a0;
     XeShader* sh = shader_create(d, m, o);
-    if (sh && !p->clamp_var.push({clamp, n, flat, sh})) {
+    if (sh && !p->clamp_var.push({clamp, n, flat, a0, sh})) {
         shader_destroy(d, sh);
         return nullptr;
     }
@@ -109,10 +109,12 @@ XeShader* clamp_variant(Device& d, PipeShader* p, const S::Module& ir, uint64_t 
 }
 
 // Program for the bound render target count, shade model and GL_CLAMP samplers, compiled on first use.
-const XeShader* fs_variant(Device& d, P::Shader* s, const S::Module* ir, uint32_t ncolor, bool flat, uint64_t clamp) {
+const XeShader* fs_variant(Device& d, P::Shader* s, const S::Module* ir, uint32_t ncolor, bool flat, uint64_t clamp,
+                           bool a0) {
     PipeShader* p = ps(s);
     const uint32_t n = p->color0_all && ncolor > 1 ? ncolor : 1;
-    if (clamp) return ir ? clamp_variant(d, p, *ir, clamp, n, flat) : nullptr;
+    a0 = a0 && !p->color0_all && ncolor > 1;
+    if (clamp || a0) return ir ? clamp_variant(d, p, *ir, clamp, n, flat, a0) : nullptr;
     XeShader*& v = p->var[flat && p->color_in][n - 1];
     if (!v && ir) {
         eu::CgOptions o;
@@ -144,8 +146,9 @@ bool supported_hook(FbDev* self, const P::State& st, const P::Draw& dr) {
 
 bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s) {
     const uint64_t vclamp = clamp_mask(st, 0);
-    s.vs = vclamp ? (st.vs_ir ? clamp_variant(d, ps(st.vs), *st.vs_ir, vclamp, 1, false) : nullptr) : ps(st.vs)->var[0][0];
-    s.fs = st.fs ? fs_variant(d, st.fs, st.fs_ir, st.ncolor, st.rs.flags & abi::kPipeRsFlatShade, clamp_mask(st, 1))
+    s.vs = vclamp ? (st.vs_ir ? clamp_variant(d, ps(st.vs), *st.vs_ir, vclamp, 1, false, false) : nullptr) : ps(st.vs)->var[0][0];
+    s.fs = st.fs ? fs_variant(d, st.fs, st.fs_ir, st.ncolor, st.rs.flags & abi::kPipeRsFlatShade, clamp_mask(st, 1),
+                              st.ms.alpha_to_coverage && P::target_samples(st) > 1)
                  : d.r3d->empty_fs;
     if (!s.vs || !s.fs) return false;
     s.nrt = st.ncolor;
@@ -176,6 +179,7 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s) {
         s.fb_width = sized && s.fb_width < st.zs.width ? s.fb_width : st.zs.width;
         s.fb_height = sized && s.fb_height < st.zs.height ? s.fb_height : st.zs.height;
     }
+    s.samples = P::target_samples(st), s.ms = st.ms;
     s.ds = st.ds, s.rs = st.rs, s.vp = st.vp, s.scissor_en = st.scissor_en, s.scissor = st.scissor;
     for (uint32_t stg = 0; stg < P::kStages; ++stg) {
         const XeShader* sh = stg ? s.fs : s.vs;
@@ -237,6 +241,7 @@ using Range = OpenDraws::Range;
 
 // Textures with several levels only exist as shadows, which draws do not write.
 Range range_of(const HwSurf& s) {
+    if (s.bytes) return {s.addr, s.addr + s.bytes};
     const uint32_t rows = s.qpitch > s.height ? s.qpitch : s.height;
     return {s.addr, s.addr + uint64_t{s.pitch} * (s.tiled_y ? (rows + 31) & ~31u : rows) * (s.depth ? s.depth : 1)};
 }
@@ -255,14 +260,14 @@ struct BatchMark {
 
 // A draw without depth or stencil tests leaves the buffers of the draws before it bound, if they cover its targets.
 void keep_zs(const OpenDraws& o, DrawSetup& s) {
-    if (!o.open) return;
+    if (!o.open || o.samples != s.samples) return;
     auto covers = [&](const HwSurf& z) { return z.width >= s.fb_width && z.height >= s.fb_height; };
     if (!s.has_depth && o.has_depth && covers(o.depth)) s.has_depth = true, s.depth = o.depth, s.ds.depth_test = s.ds.depth_write = false;
     if (!s.has_stencil && o.has_stencil && covers(o.stencil)) s.has_stencil = true, s.stencil = o.stencil, s.ds.stencil = false;
 }
 
 bool same_targets(const OpenDraws& o, const DrawSetup& s) {
-    if (o.nrt != s.nrt || o.has_depth != s.has_depth || o.has_stencil != s.has_stencil) return false;
+    if (o.nrt != s.nrt || o.samples != s.samples || o.has_depth != s.has_depth || o.has_stencil != s.has_stencil) return false;
     for (uint32_t i = 0; i < s.nrt; ++i)
         if (!same_surf(o.rt[i], s.rt[i])) return false;
     return (!s.has_depth || same_surf(o.depth, s.depth)) && (!s.has_stencil || same_surf(o.stencil, s.stencil));
@@ -350,7 +355,7 @@ bool append_draw(Device& d, const DrawSetup& s) {
         return false;
     }
     o.open = true;
-    o.nrt = s.nrt, o.depth = s.depth, o.stencil = s.stencil, o.has_depth = s.has_depth, o.has_stencil = s.has_stencil;
+    o.nrt = s.nrt, o.samples = s.samples, o.depth = s.depth, o.stencil = s.stencil, o.has_depth = s.has_depth, o.has_stencil = s.has_stencil;
     for (uint32_t i = 0; i < s.nrt; ++i) o.rt[i] = s.rt[i];
     for (uint32_t i = 0; i < s.so.nbuf; ++i)
         if (!o.streams.push({s.so_addr[i], s.so_addr[i] + s.so.buf[i].mem.size})) return draws_submit(d);
@@ -408,6 +413,10 @@ bool clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
             const bool full = m == 0xf && !r.x && !r.y && r.w == s.width && r.h == s.height;
             HwSurf t;
             ++d.r3d->serial;
+            if (s.samples > 1) {
+                if (!ms_clear_color(d, s, r, bits, m)) return false;
+                continue;
+            }
             if (!color_target(d, s, full, t) || !rect_clear_color(d, t, r, bits, m)) return false;
             shadows_gpu_wrote(d, s.mem);
         }
@@ -469,6 +478,15 @@ bool blit_hook(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::S
         return false;
     shadows_gpu_wrote(d, ds.mem);
     return true;
+}
+
+uint64_t tex_size_hook(FbDev*, const P::Texture& t) { return ms_tex_size(t); }
+
+bool blit_region_hook(FbDev* self, const P::Surface& dst, const P::Surface& src, const P::Blit& b) {
+    Device& d = dev(self);
+    if (!d.r3d || !d.r3d->ok) return false;
+    ++d.r3d->serial;
+    return blit_region(d, dst, src, b);
 }
 
 bool mono_hook(FbDev* self, uint32_t dst_off, uint32_t pitch_px, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
@@ -563,7 +581,7 @@ void render_hook(Device& d) {
     b.pipe_draw = draw_hook;
     b.pipe_draw_supported = supported_hook;
     b.pipe_clear = clear_hook;
-    b.pipe_blit = blit_hook;
+    b.pipe_blit = blit_hook, b.pipe_blit_region = blit_region_hook, b.pipe_tex_size = tex_size_hook;
     b.pipe_write = write_hook, b.pipe_write_rows = write_rows_hook;
     b.pipe_copy = copy_hook;
     // linear surfaces take any multiple of the element size; every batch invalidates the read caches

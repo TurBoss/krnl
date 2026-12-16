@@ -30,6 +30,7 @@ inline constexpr uint32_t kBtTex = 8, kMaxTexUnits = 32, kBtCbuf = kBtTex + kMax
 struct CgOptions {
     uint32_t max_push_regs = 32;  // GRFs of push constants (8 dwords each), the rest is pulled
     uint8_t rt_count = 1;         // FS: render targets written by a color0_all shader
+    bool src0_alpha = false;      // FS: targets after the first get the alpha of output 0 for alpha to coverage
     bool flatshade = false;       // FS: smooth kColor inputs are flat (glShadeModel(GL_FLAT))
     uint32_t max_array_regs = 48; // GRFs for temp arrays, larger ones live in scratch memory
     bool optimize = true;         // false: selected code as it is, to narrow down code generation problems
