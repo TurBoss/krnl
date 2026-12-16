@@ -484,6 +484,12 @@ bool vertex_ok(const Device& d, const P::State& st, const Prog& vp, const P::Dra
            no(d, "index buffer range or count");
 }
 
+// Edge flags matter for polygons only (points and lines have no boundary edges)
+bool edges(const P::State& st, const P::Draw& dr) {
+    return st.edge.on && (dr.prim == abi::PipePrim::kTriangles || dr.prim == abi::PipePrim::kQuads ||
+                          dr.prim == abi::PipePrim::kPolygon);
+}
+
 bool draw_ok(Device& d, const P::State& st, const P::Draw& dr) {
     const Prog* vp = st.vs ? prog(st.vs) : nullptr;
     const Prog* fp = fp_for(d, st);
@@ -492,10 +498,7 @@ bool draw_ok(Device& d, const P::State& st, const P::Draw& dr) {
     if (!targets_ok(d, st)) return false;
     if (!valid_targets(st) && !st.zs.valid()) return no(d, "no render target");
     if (!common_blend(st)) return no(d, "per-target blend function");
-    // Per-vertex edge flags need the EDGEFLAG method between pushed vertices (nv50_push.c); not implemented
-    if (st.edge.on && (dr.prim == abi::PipePrim::kTriangles || dr.prim == abi::PipePrim::kQuads ||
-                       dr.prim == abi::PipePrim::kPolygon))
-        return no(d, "edge flags", ev(dr.prim));
+    if (edges(st, dr) && !in_fb(d, st.edge.mem.vram, st.edge.mem.size)) return no(d, "edge flag buffer range");
     if (!linkage_fits(*vp, *fp, st.rs.flags & abi::kPipeRsTwoSide)) return no(d, "varying slots");
     if (!vertex_ok(d, st, *vp, dr)) return false;
     const Prog* progs[P::kGfxStages] = {vp, fp};
@@ -1165,6 +1168,71 @@ bool draw_indexed(Device& d, const P::State& st, uint32_t prim, uint32_t first, 
     return true;
 }
 
+// Per-vertex edge flags (nvc0_vbo_translate.c disp_vertices_*): runs of vertices with one flag, as vertex ranges or
+// inline indices, with EDGEFLAG between them. The CPU reads flags and indices once GPU writes to them are done.
+bool draw_edges(FbDev* self, const P::State& st, const P::Draw& dr, uint32_t prim) {
+    Device& d = dev(self);
+    const volatile uint8_t* vram = reinterpret_cast<const volatile uint8_t*>(self->pixels);
+    const P::EdgeFlags& ef = st.edge;
+    const uint32_t ib = dr.indexed ? st.ib.index_bytes : 0;
+    writes_wait(d, d.scanout_vram + ef.mem.vram, ef.mem.size);
+    if (ib) writes_wait(d, d.scanout_vram + st.ib.mem.vram, st.ib.mem.size);
+    auto index = [&](uint32_t i) {
+        const volatile uint8_t* p = vram + st.ib.mem.vram + uint64_t{dr.first + i} * ib;
+        uint32_t v = 0;
+        for (uint32_t k = ib; k--;) v = v << 8 | p[k];
+        return v;
+    };
+    // flag of vertex i; a restart index keeps the current one
+    auto flag = [&](uint32_t i, uint32_t cur) -> uint32_t {
+        uint32_t id = dr.first + i;
+        if (ib) {
+            const uint32_t v = index(i);
+            if (st.ib.restart && v == st.ib.restart_index) return cur;
+            id = v + static_cast<uint32_t>(dr.base_vertex);
+        }
+        const uint64_t off = uint64_t{id} * ef.stride;
+        return off < ef.mem.size ? vram[ef.mem.vram + off] != 0 : 1u;
+    };
+    uint32_t cur = flag(0, 1);
+    {
+        Pb pb(d, 4);
+        if (!pb.ok()) return false;
+        pb.mthd(k3d, mVertexBegin, prim);
+        pb.mthd(k3d, mEdgeFlag, cur);
+    }
+    constexpr uint32_t kChunk = 2047; // short header count
+    for (uint32_t pos = 0; pos < dr.count;) {
+        uint32_t nr = 1;
+        while (pos + nr < dr.count && flag(pos + nr, cur) == cur) ++nr;
+        if (!ib) {
+            Pb pb(d, 3);
+            if (!pb.ok()) return false;
+            pb.mthd(k3d, mVbFirst, dr.first + pos, nr);
+        }
+        for (uint32_t done = 0; ib && done < nr;) {
+            const uint32_t k = nr - done < kChunk ? nr - done : kChunk;
+            Pb pb(d, k + 1);
+            if (!pb.ok()) return false;
+            pb.hdr(k3d, mVbElementU32, k, true);
+            for (uint32_t j = 0; j < k; ++j) pb.word(index(pos + done + j));
+            done += k;
+        }
+        pos += nr;
+        if (pos < dr.count) {
+            cur ^= 1;
+            Pb pb(d, 2);
+            if (!pb.ok()) return false;
+            pb.mthd(k3d, mEdgeFlag, cur);
+        }
+    }
+    Pb pb(d, 4);
+    if (!pb.ok()) return false;
+    pb.mthd(k3d, mVertexEnd, 0);
+    pb.mthd(k3d, mEdgeFlag, 1); // the default for later draws
+    return true;
+}
+
 bool pipe_draw_supported(FbDev* self, const P::State& st, const P::Draw& dr) { return draw_ok(dev(self), st, dr); }
 
 bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
@@ -1274,6 +1342,10 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
     const uint32_t prim = static_cast<uint32_t>(dr.prim);
     for (uint32_t i = 0; i < dr.instances; ++i) {
         const uint32_t p = prim | (i ? 0x10000000u : 0u); // VERTEX_BEGIN_GL_INSTANCE_NEXT
+        if (edges(st, dr)) {
+            if (!draw_edges(self, st, dr, p)) return false;
+            continue;
+        }
         if (dr.indexed) {
             if (!draw_indexed(d, st, p, dr.first, dr.count)) return false;
             continue;
