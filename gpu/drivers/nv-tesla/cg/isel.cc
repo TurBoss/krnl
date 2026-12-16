@@ -599,6 +599,9 @@ private:
     void alu(const Inst& in);
     void tex(const Inst& in);
     void mem(const Inst& in);
+    void image(const Inst& in);
+    Val img_unpack(const G80ImgFmt& f, const Val* raw, uint8_t m);
+    Val img_pack(const G80ImgFmt& f, Val v, uint8_t m);
     void gflush();
     void entry();
     void cs_entry();
@@ -663,7 +666,15 @@ bool Isel::prepass() {
         }
         if (in.dst.file == File::kOutput) out_wr_[in.dst.index] |= in.dst.mask;
         if (in.op == Op::kKill) p_.kills = true;
-        if (in.op == Op::kLdImg || in.op == Op::kStImg || in.op == Op::kAtomImg) return fail("compute images are not implemented");
+        if (in.op == Op::kLdImg || in.op == Op::kStImg || in.op == Op::kAtomImg) {
+            if (!cs_) return fail("images outside compute shaders are not implemented");
+            if (in.unit >= 32 || !o_.image_fmt || !o_.image_fmt[in.unit].bits[0]) return fail("image format not supported");
+            if (is_ms(in.target)) return fail("multisampled images are not implemented");
+            const G80ImgFmt& f = o_.image_fmt[in.unit];
+            if (in.op == Op::kAtomImg && (f.bits[0] != 32 || f.bits[1] || (f.kind != kImgUint && f.kind != kImgSint)))
+                return fail("image atomics need an r32ui / r32i format");
+            p_.img_units |= 1u << in.unit;
+        }
         if (in.op == Op::kLdG || in.op == Op::kStG || in.op == Op::kAtomG) {
             if (in.unit >= kG80CsBufs) return fail("storage buffer binding >= 14 (G80 has g[0..15], two are the driver's)");
             p_.gmem_mask |= 1u << in.unit;
@@ -682,6 +693,15 @@ bool Isel::prepass() {
                 return fail("gradient lookup outside the fragment stage needs more than 4 arguments (shadow 2D array)");
             p_.tex_mask |= 1u << hw_unit(in.unit);
         }
+    }
+
+    // Images take the g[] slots storage buffers leave free
+    if (__builtin_popcount(p_.img_units) > static_cast<int>(kG80MaxImages)) return fail("more than 8 images");
+    for (uint32_t u = 0, k = 0, slot = 0; u < 32; ++u) {
+        if (!(p_.img_units >> u & 1)) continue;
+        while (slot < kG80CsBufs && (p_.gmem_mask >> slot & 1)) ++slot;
+        if (slot == kG80CsBufs) return fail("storage buffers and images need more than 14 g[] slots");
+        p_.img_slot[k++] = static_cast<uint8_t>(slot++);
     }
 
     // Outputs needing a zero start value: not definitely written at top level before control flow / reads
@@ -1620,6 +1640,7 @@ void Isel::gflush() {
 // Storage buffer and shared memory dwords: s0.x byte address, component c at dword s0.x / 4 + c, accesses
 // outside the bound range read 0 and are dropped (the dword index avoids address wrap around)
 void Isel::mem(const Inst& in) {
+    if (in.op == Op::kLdImg || in.op == Op::kStImg || in.op == Op::kAtomImg) return image(in);
     const bool g = in.op == Op::kLdG || in.op == Op::kStG || in.op == Op::kAtomG;
     const bool st = in.op == Op::kStG || in.op == Op::kStS, atom = in.op == Op::kAtomG || in.op == Op::kAtomS;
     const bool vram = !g && p_.vram_shared;
@@ -1644,11 +1665,11 @@ void Isel::mem(const Inst& in) {
     if (!g && !vram) emit(shl_a(kA1, rf(a), 0), kZ, a, kZ, kZ, 0);
     uint32_t res[4] = {kNoV, kNoV, kNoV, kNoV};
     for (uint8_t c = 0; c < 4 && !err_; ++c) {
-        if (!(in.dst.mask & (1u << c))) continue;
         if (atom && c) { // the old value goes to .x only
-            emit(mov_imm(0, 0), vr(res[c] = res_vreg(in, c, alias)));
+            if (in.dst.mask & (1u << c)) emit(mov_imm(0, 0), vr(res[c] = res_vreg(in, c, alias)));
             continue;
         }
+        if (!(in.dst.mask & (1u << c)) && !atom) continue;
         Val qc = q;
         if (c) {
             qc = vr(vnew());
@@ -1668,7 +1689,7 @@ void Isel::mem(const Inst& in) {
             else emit(with_pred(st_s(kG80SharedBase + 4u * c, rf(v[c]), kA1), p), kZ, kZ, kZ, v[c], 0);
             continue;
         }
-        const Val d = vr(res[c] = res_vreg(in, c, alias));
+        const Val d = vr(in.dst.mask & 1 || !atom ? res[c] = res_vreg(in, c, alias) : vnew()); // atomics run without .x too
         emit(mov(0, kRZ), d);
         if (!atom) {
             if (g || vram) emitp(ld_g(0, slot, 0), p, d, addr);
@@ -1692,6 +1713,239 @@ void Isel::mem(const Inst& in) {
         // cas: B compared, C stored (Mesa NV50LoweringPreSSA::handleSharedATOM)
         if (op == kAtomCas) emitp(atom_g(0, slot, 0, rf(cmp), op, sgn, rf(v[0])), p, d, addr, cmp, v[0]);
         else emitp(atom_g(0, slot, 0, rf(v[0]), op, sgn), p, d, addr, v[0]);
+    }
+    for (uint8_t c = 0; c < 4; ++c)
+        if (res[c] != kNoV) commit(in, c, res[c]);
+}
+
+// Memory component m of a texel in raw words as a float / integer result (Mesa NV50LoweringPreSSA::handleSULDP)
+Val Isel::img_unpack(const G80ImgFmt& f, const Val* raw, uint8_t m) {
+    uint32_t o = 0;
+    for (uint8_t i = 0; i < m; ++i) o += f.bits[i];
+    const uint32_t b = f.bits[m], sh = o % 32;
+    const Val w = raw[o / 32];
+    if (b == 32) return w;
+    const Val e = vr(vnew());
+    if (f.kind == kImgFloat && b == 16) {
+        emit(cvt(0, 0, kF32F16, kRn), e, w).slot[1].half = sh ? 2 : 1;
+        return e;
+    }
+    if (f.kind == kImgSint || f.kind == kImgSnorm) { // sign extended field
+        const Val t = vr(vnew());
+        emit(shift_imm(0, 0, 32 - sh - b, false, false), t, w);
+        emit(shift_imm(0, 0, 32 - b, true, true), e, t);
+    } else {
+        const Val t = sh ? vr(vnew()) : w;
+        if (sh) emit(shift_imm(0, 0, sh, true, false), t, w);
+        if (sh + b < 32) emit(logic_imm(0, kAnd, 0, (1u << b) - 1), e, t);
+        else emit(mov(0, 0), e, t);
+    }
+    const Val r = vr(vnew());
+    switch (f.kind) {
+    case kImgUnorm: {
+        const Val t = vr(vnew());
+        emit(cvt(0, 0, kF32U32, kRn), t, e);
+        op_fmul(r.v, t, imm(f2u(1.0f / static_cast<float>((1u << b) - 1))), false);
+        return r;
+    }
+    case kImgSnorm: {
+        const Val t = vr(vnew()), s = vr(vnew());
+        emit(cvt(0, 0, kF32S32, kRn), t, e);
+        op_fmul(s.v, t, imm(f2u(1.0f / static_cast<float>((1u << (b - 1)) - 1))), false);
+        op_fminmax(r.v, s, imm(f2u(-1.0f)), true, false);
+        return r;
+    }
+    case kImgFloat: { // unsigned 11 / 10-bit floats: exponent and mantissa moved to the f16 position
+        emit(shift_imm(0, 0, 15 - b, false, false), r, e);
+        const Val x = vr(vnew());
+        emit(cvt(0, 0, kF32F16, kRn), x, r).slot[1].half = 1;
+        return x;
+    }
+    default: return e;
+    }
+}
+
+// Value v converted to memory component m of a texel, in the low bits of a register
+Val Isel::img_pack(const G80ImgFmt& f, Val v, uint8_t m) {
+    const uint32_t b = f.bits[m], mask = b < 32 ? (1u << b) - 1 : ~0u;
+    v = reg(v, false);
+    if (b == 32) return v;
+    const Val r = vr(vnew());
+    switch (f.kind) {
+    case kImgUnorm: {
+        const uint32_t s = vnew(), t = vnew();
+        sat_to(s, v);
+        op_fmul(t, vr(s), imm(f2u(static_cast<float>(mask))), false);
+        emit(cvt(0, 0, kU32F32, kRn), r, vr(t));
+        return r;
+    }
+    case kImgSnorm: {
+        const uint32_t lo = vnew(), c = vnew(), t = vnew();
+        const Val q = vr(vnew());
+        op_fminmax(lo, v, imm(f2u(-1.0f)), true, false);
+        op_fminmax(c, vr(lo), imm(f2u(1.0f)), false, false);
+        op_fmul(t, vr(c), imm(f2u(static_cast<float>(mask >> 1))), false);
+        emit(cvt(0, 0, kS32F32, kRn), q, vr(t));
+        emit(logic_imm(0, kAnd, 0, mask), r, q);
+        return r;
+    }
+    case kImgFloat: {
+        const Val h = vr(vnew());
+        emit(cvt(0, 0, kF16F32, kRn), h, v).slot[0].half = 1;
+        if (b == 16) {
+            emit(logic_imm(0, kAnd, 0, 0xffff), r, h);
+            return r;
+        }
+        // no sign bit: negative values store 0, NaN stays NaN (fmax with 0 would drop it)
+        const Val mag = vr(vnew()), sgn = vr(vnew()), sh = vr(vnew()), nan = vr(vnew()), inf = vr(vnew()), keep = vr(vnew()), t = vr(vnew());
+        emit(logic_imm(0, kAnd, 0, 0x7fff), mag, h);
+        emit(shift_imm(0, 0, 16, false, false), sh, h);
+        emit(shift_imm(0, 0, 31, true, true), sgn, sh);
+        emit(mov_imm(0, 0x7c00), inf);
+        emit(iset(0, kGt, 0, R(0), false), nan, mag, inf);
+        emit(logic(0, kOr, 0, R(0), true), keep, sgn, nan);
+        emit(logic(0, kAnd, 0, R(0)), t, mag, keep);
+        emit(shift_imm(0, 0, 15 - b, true, false), r, t);
+        return r;
+    }
+    default: emit(logic_imm(0, kAnd, 0, mask), r, v); return r;
+    }
+}
+
+// Image k is g[img_slot[k]], pitch-linear with its layout in c[0] (g80_cg.h); conversions per the bound format
+void Isel::image(const Inst& in) {
+    const G80ImgFmt& f = o_.image_fmt[in.unit];
+    const uint8_t k = static_cast<uint8_t>(__builtin_popcount(p_.img_units & ((1u << in.unit) - 1)));
+    const uint8_t slot = p_.img_slot[k];
+    const uint32_t ib = kG80ImgInfo + kG80ImgInfoStride * k;
+    const bool st = in.op == Op::kStImg, atom = in.op == Op::kAtomImg, alias = aliases(in);
+    uint32_t bits = 0;
+    uint8_t nc = 0;
+    while (nc < 4 && f.bits[nc]) bits += f.bits[nc++];
+    const uint32_t bpp = bits / 8, words = bpp < 4 ? 1 : bpp / 4;
+    const GSize sz = bpp == 1 ? kGU8 : bpp == 2 ? kGU16 : kGB32;
+    auto mem_comp = [&](uint8_t c) -> uint8_t { return f.bgra && c != 3 ? static_cast<uint8_t>(2 - c) : c; };
+    // sources first: relative temp array reads take $a1
+    Val v[4] = {kZ, kZ, kZ, kZ};
+    Val cmp = kZ;
+    if (st)
+        for (uint8_t c = 0; c < 4; ++c) v[c] = reg(src(in, 1, c), false);
+    if (atom) {
+        v[0] = data_reg(src(in, 1, 0));
+        if (in.atom == AtomOp::kCmpXchg) cmp = data_reg(src(in, 2, 0));
+    }
+    const Val x = reg(src(in, 0, 0), false);
+    Val y = kZ, z = kZ;
+    switch (in.target) { // as sw_compute texel()
+    case TexTarget::k1D: case TexTarget::kBuffer: break;
+    case TexTarget::k1DArray: z = reg(src(in, 0, 1), false); break;
+    case TexTarget::k2D: case TexTarget::kRect: y = reg(src(in, 0, 1), false); break;
+    default: y = reg(src(in, 0, 1), false), z = reg(src(in, 0, 2), false); break;
+    }
+    // out of bounds: x >= width | y >= height | z >= layers (unsigned)
+    const Val oob = vr(vnew());
+    emit(iset(0, kGe, 0, ob(cbv(0, ib + 0xc)), false), oob, x, cbv(0, ib + 0xc));
+    const Val* cz[2] = {&y, &z};
+    for (uint32_t i = 0; i < 2; ++i) {
+        if (cz[i]->k != kVReg) continue;
+        const Val t = vr(vnew());
+        emit(iset(0, kGe, 0, ob(cbv(0, ib + 0x10 + 4 * i)), false), t, *cz[i], cbv(0, ib + 0x10 + 4 * i));
+        emit(logic(0, kOr, 0, R(0)), oob, oob, t);
+    }
+    // byte address: offset + z * slice + y * pitch + x * bpp (pitch < 2^24)
+    const Val a = vr(vnew());
+    emit(shift_imm(0, 0, static_cast<uint32_t>(__builtin_ctz(bpp)), false, false), a, x);
+    emit(iadd(0, 0, ob(cbv(0, ib))), a, a, kZ, cbv(0, ib));
+    if (y.k == kVReg) emit(imad24(0, 0, ob(cbv(0, ib + 4)), R(0)), a, y, cbv(0, ib + 4), a);
+    if (z.k == kVReg) {
+        const uint32_t t = vnew();
+        op_imul(t, z, cbv(0, ib + 8));
+        emit(iadd(0, 0, R(0)), a, a, kZ, vr(t));
+    }
+    Val aw[4] = {a, kZ, kZ, kZ};
+    for (uint32_t w = 1; w < words; ++w) {
+        aw[w] = vr(vnew());
+        emit(iadd_imm(0, 0, 4 * w), aw[w], a);
+    }
+    if (st) { // pack into words, then the predicated stores
+        Val pw[4] = {kZ, kZ, kZ, kZ};
+        for (uint8_t m = 0, o = 0; m < nc; o += f.bits[m++]) {
+            const Val fld = img_pack(f, v[mem_comp(m)], m);
+            Val& w = pw[o / 32];
+            Val t = fld;
+            if (o % 32) {
+                t = vr(vnew());
+                emit(shift_imm(0, 0, o % 32, false, false), t, fld);
+            }
+            if (w.k != kVReg) {
+                w = t;
+            } else {
+                const Val u = vr(vnew());
+                emit(logic(0, kOr, 0, R(0)), u, w, t);
+                w = u;
+            }
+        }
+        for (uint32_t w = 0; w < words; ++w) pw[w] = data_reg(pw[w]);
+        const uint8_t cc = cnew();
+        emit(discard_dst(cwrite(iset(0, kEq, 0, R(kRZ), false), cc)), kZ, oob);
+        for (uint32_t w = 0; w < words; ++w) emit(with_pred(st_g(slot, 0, rf(pw[w]), sz), kSetTrue(cc)), pw[w], aw[w]);
+        return;
+    }
+    const uint8_t cc = cnew();
+    emit(discard_dst(cwrite(iset(0, kEq, 0, R(kRZ), false), cc)), kZ, oob);
+    const Pred p = kSetTrue(cc);
+    if (atom) {
+        uint32_t res[4] = {kNoV, kNoV, kNoV, kNoV};
+        for (uint8_t c = 0; c < 4; ++c) {
+            if (c) {
+                if (in.dst.mask & (1u << c)) emit(mov_imm(0, 0), vr(res[c] = res_vreg(in, c, alias)));
+                continue;
+            }
+            const Val d = vr(in.dst.mask & 1 ? res[c] = res_vreg(in, c, alias) : vnew()); // runs without .x too
+            emit(mov(0, kRZ), d);
+            AtomSub op = kAtomAdd;
+            bool sgn = false;
+            switch (in.atom) {
+            case AtomOp::kAdd: op = kAtomAdd; break;
+            case AtomOp::kIMin: op = kAtomMin, sgn = true; break;
+            case AtomOp::kIMax: op = kAtomMax, sgn = true; break;
+            case AtomOp::kUMin: op = kAtomMin; break;
+            case AtomOp::kUMax: op = kAtomMax; break;
+            case AtomOp::kAnd: op = kAtomAnd; break;
+            case AtomOp::kOr: op = kAtomOr; break;
+            case AtomOp::kXor: op = kAtomXor; break;
+            case AtomOp::kXchg: op = kAtomExch; break;
+            case AtomOp::kCmpXchg: op = kAtomCas; break;
+            }
+            if (op == kAtomCas) emitp(atom_g(0, slot, 0, rf(cmp), op, sgn, rf(v[0])), p, d, a, cmp, v[0]);
+            else emitp(atom_g(0, slot, 0, rf(v[0]), op, sgn), p, d, a, v[0]);
+        }
+        for (uint8_t c = 0; c < 4; ++c)
+            if (res[c] != kNoV) commit(in, c, res[c]);
+        return;
+    }
+    Val raw[4] = {kZ, kZ, kZ, kZ};
+    for (uint32_t w = 0; w < words; ++w) {
+        raw[w] = vr(vnew());
+        emit(mov(0, kRZ), raw[w]);
+        emitp(ld_g(0, slot, 0, sz), p, raw[w], aw[w]);
+    }
+    // missing components 0, alpha 1 (0 out of bounds, as sw_compute)
+    const bool flt = f.kind == kImgUnorm || f.kind == kImgSnorm || f.kind == kImgFloat;
+    uint32_t res[4] = {kNoV, kNoV, kNoV, kNoV};
+    for (uint8_t c = 0; c < 4; ++c) {
+        if (!(in.dst.mask & (1u << c))) continue;
+        const uint8_t m = mem_comp(c);
+        const Val d = vr(res[c] = res_vreg(in, c, alias));
+        if (m < nc) {
+            emit(mov(0, 0), d, img_unpack(f, raw, m));
+        } else if (c != 3) {
+            emit(mov_imm(0, 0), d);
+        } else {
+            const Val inb = vr(vnew());
+            emit(iset(0, kEq, 0, R(kRZ), false), inb, oob);
+            emit(logic_imm(0, kAnd, 0, flt ? f2u(1.0f) : 1u), d, inb);
+        }
     }
     for (uint8_t c = 0; c < 4; ++c)
         if (res[c] != kNoV) commit(in, c, res[c]);
@@ -1764,11 +2018,11 @@ void Isel::flow(const Inst& in, size_t idx) {
     }
     case Op::kRet: exit_seq(); break;
     case Op::kBarrier:
-        if (p_.gmem_mask || p_.vram_shared) gflush();
+        if (p_.gmem_mask || p_.img_units || p_.vram_shared) gflush();
         L_.put(bar_sync());
         break;
     case Op::kMemBar:
-        if (p_.gmem_mask || p_.vram_shared) gflush();
+        if (p_.gmem_mask || p_.img_units || p_.vram_shared) gflush();
         break;
     default: break;
     }
