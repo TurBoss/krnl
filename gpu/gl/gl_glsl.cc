@@ -182,7 +182,7 @@ struct GlslState {
     GLenum imm_mode = 0;
     // Begin/End draw not yet emitted: a following one with the same pipe state and layout is appended to it
     struct Pending {
-        Vec<float> data;
+        Vec<float> data, packed;
         Vec<uint32_t> idx;
         Vec<uint16_t> idx16;
         GLenum mode = 0;
@@ -3236,24 +3236,60 @@ void imm_emit(GLenum mode, const float* data, uint32_t n, uint32_t nlocs, const 
             for (size_t i = 0; i < idx.size(); ++i) idx16[i] = static_cast<uint16_t>(idx[i]);
         }
     }
-    const uint32_t ib = n <= 0x10000u ? 2u : 4u, stride = nlocs * 16u, bytes = n * stride;
+    // Attributes equal for every vertex become current values; the others keep only the components that
+    // differ from the fetch defaults (0, 0, 0, 1) somewhere
+    constexpr uint32_t kDef[4] = {0u, 0u, 0u, 0x3f800000u};
+    uint32_t comps[kMaxAttribs], sz = 0;
+    bool same[kMaxAttribs];
+    for (uint32_t i = 0; i < nlocs; ++i) {
+        uint32_t v0[4], diff = 0, set = 0;
+        __builtin_memcpy(v0, data + i * 4u, 16);
+        for (uint32_t v = 0; v < n; ++v) {
+            uint32_t q[4];
+            __builtin_memcpy(q, data + (size_t{v} * nlocs + i) * 4u, 16);
+            for (uint32_t c = 0; c < 4; ++c) diff |= (q[c] != v0[c]) << c, set |= (q[c] != kDef[c]) << c;
+        }
+        same[i] = !diff, comps[i] = set ? 32u - static_cast<uint32_t>(__builtin_clz(set)) : 0u;
+    }
+    bool any = false;
+    for (uint32_t i = 0; i < nlocs; ++i) any |= !same[i];
+    if (!any) same[0] = false; // one array carries the vertex count
+    for (uint32_t i = 0; i < nlocs; ++i) {
+        if (!same[i] && !comps[i]) comps[i] = 1u;
+        if (!same[i]) sz += comps[i];
+    }
+    const uint32_t ib = n <= 0x10000u ? 2u : 4u, stride = sz * 4u, bytes = n * stride;
+    Vec<float>& out = st->pend.packed;
+    if (!out.resize(size_t{n} * sz)) return set_err(GL_OUT_OF_MEMORY);
+    for (uint32_t v = 0, k = 0; v < n; ++v)
+        for (uint32_t i = 0; i < nlocs; ++i)
+            for (uint32_t c = 0; !same[i] && c < comps[i]; ++c) out[k++] = data[(size_t{v} * nlocs + i) * 4u + c];
     const uint32_t nidx = native ? 0u : static_cast<uint32_t>(idx.size());
     if (!stream_reserve(bytes + 16u + nidx * ib + 16u + (edges ? edge_bytes(n) : 0u))) return;
-    const uint32_t off = stream_put(data, bytes);
+    const uint32_t off = stream_put(out.data(), bytes);
     emit_edge_flags(edges, n);
     uint32_t w[2 + 4 * kMaxAttribs];
+    uint32_t na = 0, at = 0;
     for (uint32_t i = 0; i < nlocs; ++i) {
         const uint32_t loc = locs[i];
         uint32_t v[6];
+        if (same[i]) {
+            hdr(v, GpuCmdOp::kPipeSetAttribValue, 6);
+            v[1] = loc;
+            for (int c = 0; c < 4; ++c) v[2 + c] = fbits(data[i * 4u + c]);
+            emit(kKeyAttr + loc, v, 6);
+            continue;
+        }
         hdr(v, GpuCmdOp::kPipeSetVertexBuffer, 6);
-        v[1] = loc, v[2] = st->stream_h, v[3] = off + i * 16u, v[4] = stride, v[5] = 0;
+        v[1] = loc, v[2] = st->stream_h, v[3] = off + at * 4u, v[4] = stride, v[5] = 0;
         emit(kKeyVb + loc, v, 6);
-        w[2 + i * 4] = loc, w[3 + i * 4] = loc, w[4 + i * 4] = static_cast<uint32_t>(abi::PipeFmt::kR32G32B32A32Float);
-        w[5 + i * 4] = 0;
+        w[2 + na * 4] = loc, w[3 + na * 4] = loc, w[4 + na * 4] = static_cast<uint32_t>(float_fmt(comps[i]));
+        w[5 + na * 4] = 0;
+        ++na, at += comps[i];
     }
-    hdr(w, GpuCmdOp::kPipeSetVertexAttribs, 2 + nlocs * 4);
-    w[1] = nlocs;
-    emit(key_of(GpuCmdOp::kPipeSetVertexAttribs), w, 2 + nlocs * 4);
+    hdr(w, GpuCmdOp::kPipeSetVertexAttribs, 2 + na * 4);
+    w[1] = na;
+    emit(key_of(GpuCmdOp::kPipeSetVertexAttribs), w, 2 + na * 4);
     if (native) {
         uint32_t d[6];
         hdr(d, GpuCmdOp::kPipeDraw, 6);
