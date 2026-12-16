@@ -74,6 +74,7 @@ TexInfo tex_info(TexTarget t) {
     case TexTarget::kShadow2D: return {2, false, false, true, TexHwDim::k2d};
     case TexTarget::kShadowCube: return {3, false, true, true, TexHwDim::kCube};
     case TexTarget::kShadow2DArray: return {2, true, false, true, TexHwDim::k2dArray};
+    case TexTarget::kShadow1DArray: return {1, true, false, true, TexHwDim::k1dArray};
     case TexTarget::kShadowRect: return {2, false, false, true, TexHwDim::k2d};
     }
     return {2, false, false, false, TexHwDim::k2d};

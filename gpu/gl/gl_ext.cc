@@ -9,7 +9,7 @@ namespace glint {
 namespace {
 
 // Requirements besides the programmable pipeline (kGlsl)
-enum Need : uint8_t { kNone, kGlsl, kCube, kQuery, kNpot, kShadow, kTex3d, kInstancing, kIndepBlend, kDepthClamp, kDepthFloat, kColorFloat, kSrgb, kPackedFloat };
+enum Need : uint8_t { kNone, kGlsl, kCube, kQuery, kNpot, kShadow, kTex3d, kInstancing, kIndepBlend, kDepthClamp, kDepthFloat, kColorFloat, kSrgb, kPackedFloat, kTexArray };
 
 struct Ext {
     const char* name;
@@ -54,6 +54,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_point_parameters", kGlsl},
     {"GL_ARB_point_sprite", kGlsl},
     {"GL_ARB_provoking_vertex", kGlsl},
+    {"GL_ARB_sampler_objects", kGlsl},
     {"GL_ARB_shader_objects", kGlsl},
     {"GL_ARB_shading_language_100", kGlsl},
     {"GL_ARB_shadow", kShadow},
@@ -62,6 +63,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_texture_float", kColorFloat},
     {"GL_ARB_texture_non_power_of_two", kNpot},
     {"GL_ARB_texture_rectangle", kGlsl},
+    {"GL_ARB_texture_storage", kGlsl},
     {"GL_ARB_texture_swizzle", kGlsl},
     {"GL_ARB_vertex_program", kGlsl},
     {"GL_ARB_vertex_shader", kGlsl},
@@ -81,10 +83,12 @@ constexpr Ext kExts[] = {
     {"GL_EXT_stencil_wrap", kGlsl},
     {"GL_EXT_texture3D", kTex3d},
     {"GL_EXT_texture_compression_s3tc", kGlsl},
+    {"GL_EXT_texture_array", kTexArray},
     {"GL_EXT_texture_cube_map", kCube},
     {"GL_EXT_texture_lod_bias", kGlsl},
     {"GL_EXT_texture_rectangle", kGlsl},
     {"GL_EXT_texture_sRGB", kSrgb},
+    {"GL_EXT_texture_sRGB_decode", kSrgb},
     {"GL_EXT_texture_shared_exponent", kPackedFloat},
     {"GL_EXT_texture_swizzle", kGlsl},
     {"GL_EXT_vertex_array_bgra", kGlsl},
@@ -107,6 +111,7 @@ bool has(Need n) {
     case kDepthClamp: return f & abi::kPipeFeatDepthClamp;
     case kDepthFloat: return f & abi::kPipeFeatDepthFloat;
     case kPackedFloat: return packed_float_ok();
+    case kTexArray: return max_tex_layers() != 0u;
     case kSrgb: return f & abi::kPipeFeatSrgb;
     case kColorFloat: return (f & abi::kPipeFeatTexFloat) && (f & abi::kPipeFeatRtFloat);
     default: return true;

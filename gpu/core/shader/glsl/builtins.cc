@@ -16,9 +16,10 @@ enum P : uint8_t {
     pM, pMT,         // matCxR / matRxC
     pMR, pMC,        // vecR / vecC (outerProduct)
     pS1, pS2, pS3, pSC, pS1S, pS2S, pS2R, pS2RS,
+    pS1A, pS2A, pS1AS, pS2AS,
 };
 
-constexpr uint8_t fFrag = 1, fVert = 2, fDesk = 4, f120 = 8, fDeriv = 16;
+constexpr uint8_t fFrag = 1, fVert = 2, fDesk = 4, f120 = 8, fDeriv = 16, fArr = 32;
 
 struct Fn {
     const char* name;
@@ -147,6 +148,16 @@ constexpr Fn kFns[] = {
     {"texture2DRectProj", In::kTexProj, pV4, 2, {pS2R, pV4}, fDesk},
     {"shadow2DRect", In::kTex, pV4, 2, {pS2RS, pV3}, fDesk},
     {"shadow2DRectProj", In::kTexProj, pV4, 2, {pS2RS, pV4}, fDesk},
+    {"texture1DArray", In::kTex, pV4, 2, {pS1A, pV2}, fDesk | fArr},
+    {"texture1DArray", In::kTexBias, pV4, 3, {pS1A, pV2, pF}, fDesk | fArr | fFrag},
+    {"texture1DArrayLod", In::kTexLod, pV4, 3, {pS1A, pV2, pF}, fDesk | fArr | fVert},
+    {"texture2DArray", In::kTex, pV4, 2, {pS2A, pV3}, fDesk | fArr},
+    {"texture2DArray", In::kTexBias, pV4, 3, {pS2A, pV3, pF}, fDesk | fArr | fFrag},
+    {"texture2DArrayLod", In::kTexLod, pV4, 3, {pS2A, pV3, pF}, fDesk | fArr | fVert},
+    {"shadow1DArray", In::kTex, pV4, 2, {pS1AS, pV3}, fDesk | fArr},
+    {"shadow1DArray", In::kTexBias, pV4, 3, {pS1AS, pV3, pF}, fDesk | fArr | fFrag},
+    {"shadow1DArrayLod", In::kTexLod, pV4, 3, {pS1AS, pV3, pF}, fDesk | fArr | fVert},
+    {"shadow2DArray", In::kTex, pV4, 2, {pS2AS, pV4}, fDesk | fArr},
     {"dFdx", In::kDFdx, pG, 1, {pG}, fFrag | fDeriv},
     {"dFdy", In::kDFdy, pG, 1, {pG}, fFrag | fDeriv},
     {"fwidth", In::kFwidth, pG, 1, {pG}, fFrag | fDeriv},
@@ -183,12 +194,17 @@ Type concrete(P p, uint8_t n, uint8_t c, uint8_t r) {
     case pS2S: return mk_samp(Samp::k2DShadow);
     case pS2R: return mk_samp(Samp::k2DRect);
     case pS2RS: return mk_samp(Samp::k2DRectShadow);
+    case pS1A: return mk_samp(Samp::k1DArray);
+    case pS2A: return mk_samp(Samp::k2DArray);
+    case pS1AS: return mk_samp(Samp::k1DArrayShadow);
+    case pS2AS: return mk_samp(Samp::k2DArrayShadow);
     }
     return mk(Base::kVoid);
 }
 
 const char* unavailable(const Shader& sh, const Fn& f, const uint32_t* exts) {
     if ((f.flags & fDesk) && sh.es) return "is not available in GLSL ES";
+    if ((f.flags & fArr) && !exts[kExtTexArray]) return "requires '#extension GL_EXT_texture_array'";
     if ((f.flags & f120) && (sh.es || sh.version < 120)) return "requires GLSL 1.20";
     if ((f.flags & fFrag) && sh.stage != Stage::kFragment) return "is only available in fragment shaders";
     if ((f.flags & fVert) && sh.stage != Stage::kVertex) return "is only available in vertex shaders";
