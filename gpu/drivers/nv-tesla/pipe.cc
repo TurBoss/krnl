@@ -105,6 +105,8 @@ struct PipeCtx {
     bool fp_aa = false;    // and line coverage (draw_aa_lines)
     uint32_t stage_use = 0;
     uint32_t busy_read = 0; // chan.seq when busy_prune last read the fence counter
+    uint32_t busy_done = 0; // chan.seq_done of the last pruning pass: entries since carry later sequences
+    bool busy_pruned = false;
     // State of the last draw that the next one compares with: a copy of all of P::State costs more than the draw
     struct Last {
         P::Viewport vp;
@@ -1870,6 +1872,8 @@ void busy_prune(Device& d, bool fresh = false) {
     gpu::Vec<PipeCtx::Access>& b = c.busy;
     if (b.size() && (fresh || c.busy_read != d.chan.seq) && static_cast<int32_t>(d.chan.seq_done - d.chan.seq) < 0)
         (void)fence_done(d, d.chan.seq), c.busy_read = d.chan.seq;
+    if (c.busy_pruned && c.busy_done == d.chan.seq_done) return;
+    c.busy_pruned = true, c.busy_done = d.chan.seq_done;
     for (size_t i = 0; i < b.size();) {
         if (static_cast<int32_t>(d.chan.seq_done - b[i].seq) >= 0) {
             b[i] = b[b.size() - 1];
