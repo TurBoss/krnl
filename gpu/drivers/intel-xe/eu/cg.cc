@@ -82,7 +82,9 @@ const char* compile_width(const gpu::shader::Module& m, const CgOptions& o, uint
             opt.max_push_regs = p.push_regs / 2, pushed = p.push_regs;
             continue;
         }
-        if (!e && !prog.reserve(is.code.size())) e = "out of memory";
+        if (!e && !prog.reserve(is.code.size() + 1)) e = "out of memory";
+        p.denormals = doubles;
+        if (!e && doubles && m.stage != gpu::shader::Stage::kFragment) prog.push(keep_denormals());
         if (!e)
             for (const VInst& v : is.code) prog.push(v.i);
         break;

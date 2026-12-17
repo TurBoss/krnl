@@ -47,6 +47,14 @@ uint32_t native_doubles(const Gen& g) {
     return g.has(Type::kDF) ? set : 0;
 }
 
+Inst keep_denormals() {
+    constexpr uint32_t kDoubleDenormals = 1u << 6;
+    Inst i;
+    i.op = Op::kOr, i.exec = 1, i.nomask = true, i.thread_ctrl = kThreadSwitch;
+    i.dst = arf(kArfControl, Type::kUD), i.src[0] = scalar(i.dst), i.src[1] = imm_ud(kDoubleDenormals);
+    return i;
+}
+
 Isel::Dbl Isel::dbl_new(Type t) {
     Dbl d;
     for (uint32_t h = 0; h < wr; ++h) d.h[h] = {packed(t), new_v(2)};

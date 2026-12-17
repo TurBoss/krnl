@@ -420,13 +420,14 @@ of floats; those of Haswell were compiled and validated.
 
 ## Doubles of Haswell (`../intel-xe/eu/fp64.cc`)
 
-The compiler takes operations on doubles for Haswell. `kPipeFeat2Doubles` is off until the hardware has shown how it converts
-doubles out of range and NaN to integers, and how large the errors of INV, RSQ and SQRT are. The random programs of the host
+The compiler takes operations on doubles for Haswell. `kPipeFeat2Doubles` is off until control, evaluation and geometry
+shaders have run on the hardware; compute, vertex and pixel shaders have. The random programs of the host
 test ran in the EU simulator for vertex, control, evaluation, geometry and pixel shaders (8 and 16 pixels). Compute programs
 were compiled and validated only.
 
 - The EU has 15 operations: addition, multiplication, MAD, minimum, maximum, the comparisons, and conversions from and to floats
-  and integers. `lower_doubles()` makes the others of these. No `kDFma`: the PRM does not say whether MAD rounds once.
+  and integers. `lower_doubles()` makes the others of these. No `kDFma` yet: the PRM does not say whether MAD rounds
+  once, the hardware does (below).
 - The IR keeps a double as two dwords, in two registers for 8 channels. The EU wants them side by side. An operation therefore
   packs its operands, which takes 4 instructions each, and unpacks its result with 2. `fp.held` remembers the packed form of
   temps and inputs up to their next write, so a chain of operations packs nothing. Dwords that nobody reads are dead code.
@@ -447,9 +448,19 @@ Denormal doubles follow bit 6 of cr0.0, which thread dispatch sets (Haswell PRM,
 - Pixel shaders: bit 26 of 3DSTATE_PS DW 2, Denormal Mode. The field is in no other command or structure of the PRM: bits 15:14
   beside the floating point mode are reserved in 3DSTATE_VS, HS and GS, and INTERFACE_DESCRIPTOR_DATA has a rounding mode only.
 - All other stages, compute included, have to set the bit themselves, with the thread control of the instruction at switch.
+- Programs on doubles keep denormals in every stage: `Program::denormals` for 3DSTATE_PS, `keep_denormals()` as the first
+  instruction elsewhere. All others are left alone.
 - Floats always flush denormals in arithmetic. Conversions and raw moves keep those of either type in any mode.
 
-The IR leaves the choice open, so driver and compiler set nothing.
+Measured on a Surface Pro 3 (GT2, 0x0a26) in compute, vertex and pixel shaders, 4096 operands with all special cases:
+
+- With denormals kept every result is that of the CPU: addition, multiplication, MAD, minimum, maximum, comparisons and
+  conversions. Doubles out of range saturate in the conversion to integers, NaN gives 0.
+- MAD rounds once, in 2000 of 2000 cases that tell the difference.
+- With denormals flushed, a result becomes 0 when it is below the smallest normal number before rounding, also when rounding
+  would lift it there: 0x0010000000000000 times 0xbfefffffffffffff is -0.
+- INV, RSQ and SQRT of floats: the largest error is below 2^-22.6 (0.002 x 2^-14, rounded), for all floats of 1 to 4 and samples with
+  exponents of -125 to 124.
 
 ## Native layouts of Haswell
 

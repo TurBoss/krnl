@@ -730,7 +730,7 @@ bool emit_pixel(Device& d, Batch& b, const DrawSetup& s, const StageState& st, c
     x.PushConstantEnable = fs.push_regs > 0, x.AttributeEnable = fs.fs_inputs.size() > 0, x.PSAccessesUAV = fs.stores;
     x.DualSourceBlendEnable = fs.dual_source && s.nrt && s.blend[0].enable && s.blend[0].dual_source();
     x._8PixelDispatchEnable = true, x.DispatchGRFStartRegisterForConstantSetupData0 = fs.grf_start;
-    x.oMaskPresenttoRenderTarget = fs.sample_mask;
+    x.oMaskPresenttoRenderTarget = fs.sample_mask, x.DenormalMode = fs.denormals;
     if (fs.pos_offset) x.PositionXYOffsetSelect = T3DSTATE_PS::POSOFFSET_SAMPLE;
     if (fs.per_sample && fs.simd16) { // only one width can be dispatched per sample
         x._8PixelDispatchEnable = false, x._16PixelDispatchEnable = true;
