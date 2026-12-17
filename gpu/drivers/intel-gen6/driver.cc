@@ -51,7 +51,8 @@ bool start(abi::IoRing& ring, Device& d, const abi::PciDevInfo& p) {
     d.mmio = xe::Mmio(reinterpret_cast<volatile uint8_t*>(abi::pci_bar_va(p, 0)));
     d.pte_base = static_cast<uint32_t>(regs.size / 2);
     const uint32_t bytes = p.fb_boot_pitch * p.fb_boot_height;
-    d.log("probe: device ", p.device, " aperture mapped ", ap.map_size);
+    d.log("probe: device ", p.device, " revision ", cfg_read(ring, d, reg::kCfgRevision) & 0xff);
+    d.log("probe: aperture mapped ", ap.map_size);
     d.log("probe: firmware framebuffer offset ", p.fb_boot_off, " pitch ", p.fb_boot_pitch);
     if (p.fb_boot_off == ~0ull || p.fb_boot_bar != 2 || p.fb_boot_bpp != 32 || !bytes || p.fb_boot_off & (kPage - 1) ||
         p.fb_boot_off + bytes > ap.map_size) return d.fail("probe: no firmware framebuffer in the aperture");

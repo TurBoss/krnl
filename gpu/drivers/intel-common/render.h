@@ -32,7 +32,7 @@ struct HwCaps {
     bool any_restart = true;     // any restart index with all primitives, otherwise all ones with lists and strips
     bool zs_combined = false;    // depth and stencil are one buffer
     bool zs_apart = false;       // but not in native textures where hierarchical depth always works, see zs_combined()
-    bool smooth_hiz = true;      // hierarchical depth works for antialiased lines
+    bool any_hiz = true;         // hierarchical depth also for smooth lines and stencil of draws that discard or compute depth
     bool logic_int = true;       // logic operations also on targets that are not UNORM
     bool gather = true;          // gather4 of any channel and format
     bool ms_blocks = false;      // colour samples are interleaved like those of depth, 64 bits a sample at most
@@ -369,6 +369,7 @@ struct HizImage {
     gpu::pipe::Texture tex;
     uint32_t layers = 1;
     float clear = 0.0f;
+    bool combined = false;    // not used until the next clear: stencil is in the depth buffer, see zs_combine()
     gpu::Vec<HizState> state; // layers of level 0, of level 1, ...
 };
 
@@ -572,9 +573,10 @@ inline bool same_image(const gpu::pipe::Surface& a, const gpu::pipe::Surface& b)
 }
 uint64_t native_size(const Device& d, const gpu::pipe::Texture& t); // 0: linear
 gpu::pipe::Texture native_texture(const gpu::pipe::Surface& s); // all of the texture that s is an image of
-// Depth and stencil are in one buffer, the same as long as the texture lives
+// Depth and stencil are in one buffer: always, or since zs_combine()
 bool zs_combined(const Device& d, const gpu::pipe::Texture& t);
 bool zs_combined(const Device& d, const gpu::pipe::Surface& s);
+bool zs_combine(Device& d, const gpu::pipe::Surface& s); // moves stencil into the depth buffer, until hiz_clear() of both
 // Stencil can only be bound with hierarchical depth
 inline bool zs_tied(const Device& d, const gpu::pipe::Surface& s) { return hw_caps(d).zs_apart && has_stencil(s) && !zs_combined(d, s); }
 bool native_tex_surface(const Device& d, const gpu::pipe::Texture& t, HwSurf& out); // completes tex_surface()
@@ -608,6 +610,8 @@ bool native_move(Device& d, const gpu::pipe::Surface& dst, const gpu::pipe::Rect
 
 // render_hiz.cc: hierarchical depth of textures and depth buffers in the driver's layout, also with samples
 void hiz_free(Device& d, const gpu::pipe::Mem& m);
+bool hiz_combined(const Device& d, const gpu::pipe::Texture& t); // HizImage::combined
+bool hiz_combine(Device& d, const gpu::pipe::Texture& t);
 // Before anything but a depth test reads or writes these images as they are in memory. whole: all texels are written.
 bool hiz_access(Device& d, const gpu::pipe::Texture& t, uint32_t level, uint32_t levels, uint32_t layer, uint32_t layers, bool write, bool whole);
 // Before depth tests: zs, with depth.hiz if it can be used. allowed: by the draw

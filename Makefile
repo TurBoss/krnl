@@ -60,9 +60,9 @@ else ifeq ($(ARCH),x86)
   PLATFORM    ?= pc-bios
   TRIPLE      := i686-unknown-none-elf
   USER_TRIPLE := i686-unknown-none-elf
-  ARCHFLAGS       := -march=i686 -mno-mmx -mno-sse -mno-sse2 -msoft-float
-  USER_AFLAGS     := -march=i686 -mno-mmx -mno-sse -mno-sse2
-  USER_PIE_AFLAGS := -march=i686 -mno-mmx -mno-sse -mno-sse2
+  ARCHFLAGS       := -march=i586 -mno-mmx -mno-sse -mno-sse2 -msoft-float
+  USER_AFLAGS     := -march=i586 -mno-mmx -mno-sse -mno-sse2
+  USER_PIE_AFLAGS := -march=i586 -mno-mmx -mno-sse -mno-sse2
   USER_LD     := user/user32.ld
   RIVR_TARGET := i386-krnl
   QEMU        := qemu-system-i386
