@@ -6346,7 +6346,7 @@ namespace {
 // Colour buffer selection: GL_NONE or a colour attachment on framebuffer objects, front / back on the window
 bool color_buffer_ok(GLenum mode, bool fbo) {
     if (mode == GL_NONE) return true;
-    if (mode >= GL_COLOR_ATTACHMENT0 && mode <= GL_COLOR_ATTACHMENT15) {
+    if (mode >= GL_COLOR_ATTACHMENT0 && mode < GL_COLOR_ATTACHMENT0 + 32) { // the tokens OpenGL 4.5 defines
         if (fbo && mode - GL_COLOR_ATTACHMENT0 < max_draw_buffers(ctx())) return true;
         set_err(GL_INVALID_OPERATION);
         return false;
@@ -6416,7 +6416,6 @@ void glReadBuffer(GLenum mode) {
     if (gl_compile([=] { glReadBuffer(mode); })) return;
     GlContext& g = ctx();
     GlFbo* f = find_fbo(g, g.read_fbo);
-    if (mode == GL_FRONT_AND_BACK) return set_err(GL_INVALID_ENUM);
     if (!color_buffer_ok(mode, f != nullptr)) return;
     if (f) {
         f->read_buf = mode;

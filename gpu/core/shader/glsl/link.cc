@@ -280,6 +280,11 @@ void Linker::match_stages(uint32_t a, uint32_t b) {
         const uint32_t v = match_out(pr, co, i);
         if (v != kNone && !same_struct_types(pr, in_type(pr.syms[v]), co, in_type(f), f.loc != kNone))
             error_pair("varying '", nm, "' has different types in the ", a, b);
+        // Invariance has to match until GLSL 4.20 and in GLSL ES 1.00 (as Mesa), whether the input is read or not
+        const uint32_t ver = pr.version > co.version ? pr.version : co.version;
+        if (v == kNone || pr.es3 || !(pr.es || (ver >= 120 && ver < 420))) continue;
+        const bool inv = (pr.syms[v].flags & kSymInvariant) || (pr.flags & kShInvariantAll);
+        if (inv != ((f.flags & kSymInvariant) != 0)) error("varying '", nm, "' has mismatched invariant qualifiers");
     }
     if (vertex_arrays(co.stage) && !(pr.flags & kShFixedFunction)) { // gl_PerVertex (GLSL 4.10 section 7.1)
         const uint32_t o = pr.per_vertex[0], i = co.per_vertex[1];
@@ -1162,11 +1167,6 @@ void Linker::connect(uint32_t a, uint32_t b, bool patch) {
         // GLSL 1.20 section 4.3.6: varyings the fragment shader reads must be written; GLSL 1.30 drops the rule (as Mesa)
         if (b == 1 && !pr.es && pr.version <= 120 && co.version <= 120 && !(pr.syms[v].flags & kSymWritten))
             complain("' is not written by the ");
-        const bool inv = (pr.syms[v].flags & kSymInvariant) || (pr.flags & kShInvariantAll);
-        // Invariance has to match until GLSL 4.20 and in GLSL ES 1.00 (as Mesa)
-        const uint32_t ver = pr.version > co.version ? pr.version : co.version;
-        if (!pr.es3 && (pr.es || (ver >= 120 && ver < 420)) && inv != ((f.flags & kSymInvariant) != 0))
-            error("varying '", nm, "' has mismatched invariant qualifiers");
         if ((pr.syms[v].flags ^ f.flags) & kSymInterp) error("varying '", nm, "' has mismatched interpolation qualifiers");
         if ((pr.syms[v].flags ^ f.flags) & kSymSample) error("varying '", nm, "' has mismatched sample qualifiers");
         if (pr.syms[v].stream) error("varying '", nm, "' belongs to a vertex stream that is not rasterized");

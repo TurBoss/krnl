@@ -1112,6 +1112,17 @@ uint32_t Parser::call(uint32_t name, Vec<uint32_t>& args, const Token& at) {
     const int r = args.size() <= kMaxArgs ? resolve_builtin(sh, nm, at_, static_cast<uint32_t>(args.size()), allow_conv(),
                                                      ext.data(), bm, &msg)
                                    : (is_builtin_fn(sh, nm) ? -1 : 0);
+    if (r == 1 && is_interpolate(bm.in) && sh.version >= 440) {
+        // Components selected from an interpolant are those of the result (GLSL 4.40, vector subscripts 4.60)
+        Node sel = sh.nodes[args[0]];
+        if (sel.kind == NK::kSwizzle || (sel.kind == NK::kIndex && ty(sel.a).vector())) {
+            args[0] = sel.a;
+            sel.a = call(name, args, at);
+            if (erroneous(sel.a)) return sel.a;
+            sh.nodes.push(sel);
+            return static_cast<uint32_t>(sh.nodes.size() - 1);
+        }
+    }
     if (r == 1) {
         for (uint32_t i = 0; i < bm.n; ++i)
             if (bm.conv_mask & (1u << i)) args[i] = conv(args[i], bm.params[i]);
@@ -1989,7 +2000,7 @@ bool Parser::block_members(const Quals& q, Vec<Member>& mem) {
             if (!expect(T::kIdent, "expected member name")) return false;
             const Type t = array_suffix(base);
             if (t.err()) return false;
-            if (t.unsized() && !buf) error(nm, "uniform block member arrays must be sized");
+            if (t.unsized() && !buf && sh.es3) error(nm, "uniform block member arrays must be sized");
             if (is(T::kAssign)) {
                 error(cur(), "block members cannot be initialized");
                 return false;
@@ -3884,14 +3895,14 @@ static bool compile_all(Stage stage, const char* const* src, const size_t* len, 
         if (s.io_block == kNone && s.qual != Qual::kVarying && !patch_qual(s.qual)) continue;
         s.type = s.type.with_dim(sd, s.max_index >= 0 ? s.max_index + 1 : 1);
     }
-    // The same holds for arrays of storage blocks other than the last member
+    // The same holds for arrays of uniform and storage blocks, other than the last member of the latter
     for (const Block& b : out.blocks) {
         const Struct& st = out.structs[b.strct];
-        for (uint32_t i = 0; i + 1 < st.count && b.storage; ++i) {
+        for (uint32_t i = 0; i + b.storage < st.count; ++i) {
             Member& m = out.members[st.first + i];
             if (!m.type.unsized()) continue;
-            if (m.max_index < 0 || m.dyn_index) out.flags |= kShNoSize;
-            else m.type = m.type.with_length(m.max_index + 1);
+            if (m.dyn_index || (m.max_index < 0 && b.storage)) out.flags |= kShNoSize;
+            else m.type = m.type.with_length(m.max_index < 0 ? 1 : m.max_index + 1); // 1 without an access
             if (!b.instance) out.syms[b.sym + i].type = m.type;
         }
     }
