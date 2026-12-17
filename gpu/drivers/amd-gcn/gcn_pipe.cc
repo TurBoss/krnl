@@ -3646,7 +3646,9 @@ const char* blit_draw_refusal(const P::Surface& ds, const P::Surface& ss, uint32
     // integer texels pass through as raw words: both sides integer or neither
     if (!depth && P::fmt_is_integer(ss.fmt) != P::fmt_is_integer(ds.fmt))
         return val = pipe_ev(ss.fmt), "blit between integer and other formats";
-    if (ds.mem.vram & 255u) return "blit destination alignment";
+    // linear colour destinations off the CB's 256-byte base alignment take the staged draw (CP DMA rows of dwords)
+    if ((ds.mem.vram & 255u) && (depth || !ds.pitch || col_layout(ds) || ((ds.mem.vram | ds.pitch) & 3u)))
+        return "blit destination alignment";
     if (depth && (ss.mem.vram & 255u)) return "blit source alignment";
     return nullptr;
 }
@@ -3707,7 +3709,8 @@ bool blit_draw_staged(GcnDev* d, const P::Surface& ds, const P::Rect& dr, const 
 bool blit_draw_tc(GcnDev* d, const P::Surface& ds, const P::Rect& dr, const P::Surface& ss, const float tc_px[4],
                   abi::PipeFilter filter, bool scaled) {
     const bool depth = is_draw_depth(ds.fmt);
-    if (!depth && !cb_linear_pitch_ok(ds)) return blit_draw_staged(d, ds, dr, ss, tc_px, filter, scaled);
+    if (!depth && (!cb_linear_pitch_ok(ds) || (ds.mem.vram & 255u)))
+        return blit_draw_staged(d, ds, dr, ss, tc_px, filter, scaled);
     if (col_layout(ss) && !ss.level && !fc_eliminate(d, ss.mem.vram)) return false;
     if (!ss.level && !hz_decompress(d, ss.mem.vram)) return false;
     P::State* st = meta_state(d);
