@@ -120,6 +120,8 @@ tmp/piglit-rshd <host> <list> <outdir> 30 'svc start gpu-srv' 'svc start nfs-srv
 - `<outdir>/results.tsv` has one line per test: label, result, seconds, GPU draws and software draws (from
   `pipe_hw` / `pipe_sw` in `/dev/fb0/ctl`). Output of tests that did not pass is in `<outdir>/<n>.log`.
 - Results beside piglit's own: `timeout`, `noexec` (the program did not start) and `noresult`.
+- `RESUME=1` goes on with the tests that `<outdir>/results.tsv` lacks. `PAUSE_TEMP=88:72` waits at 88 C in the sensor file
+  `TEMP_FILE` (default `/dev/hwmon/intel-temp`) until it shows 72 C. The run stops with status 3 when an engine is down.
 
 ## 5. Expected Failures
 
