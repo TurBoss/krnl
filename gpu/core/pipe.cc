@@ -69,6 +69,10 @@ bool fmt_has_stencil(PipeFmt f) { return f == PipeFmt::kZ24UnormS8Uint || f == P
 
 bool fmt_is_integer(PipeFmt f) { return fmt_info(f).kind == kUint || fmt_info(f).kind == kSint; }
 
+bool fmt_is_texel(PipeFmt f) {
+    return fmt_is_texture(f) || f == PipeFmt::kR32G32B32Float || f == PipeFmt::kR32G32B32Uint || f == PipeFmt::kR32G32B32Sint;
+}
+
 bool fmt_is_vertex(PipeFmt f) {
     if (f == PipeFmt::kNone || f >= PipeFmt::kCount || f == PipeFmt::kS8Uint) return false;
     const FmtInfo& i = fmt_info(f);

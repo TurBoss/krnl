@@ -1073,7 +1073,7 @@ bool blit_rect(Device& d, const P::Surface& dst, const P::Rect& dr, const P::Sur
         if (const abi::PipeFmt bits = uint_fmt(P::fmt_info(ds.fmt).bytes); bits != abi::PipeFmt::kNone && fmt_render(bits))
             ds.fmt = ss.fmt = bits;
     if (!d.r3d || !d.r3d->ok) return no(d, "no render engine");
-    if (!fmt_render(ds.fmt) || fmt_tex(ss.fmt) == kNoSurfaceFormat)
+    if (!fmt_render(ds.fmt) || fmt_tex(ss.fmt) == kNoSurfaceFormat || !P::fmt_is_texture(ss.fmt))
         return no(d, "blit formats dst<<8|src", pipe_ev(ds.fmt) << 8 | pipe_ev(ss.fmt));
     const P::FmtInfo &di = P::fmt_info(ds.fmt), &si = P::fmt_info(ss.fmt);
     const bool dint = di.kind == P::kUint || di.kind == P::kSint, sint = si.kind == P::kUint || si.kind == P::kSint;

@@ -2129,11 +2129,14 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
     case GpuCmdOp::kPipeSetTexBuffer: {
         const uint32_t stage = arg(1), unit = arg(2), fmt = arg(4);
         if (!need(7) || stage >= pipe::kStages || unit >= pipe::kMaxUnits || fmt >= static_cast<uint32_t>(PipeFmt::kCount) ||
-            !pipe::fmt_is_texture(static_cast<PipeFmt>(fmt)) || pipe::fmt_info(static_cast<PipeFmt>(fmt)).compressed)
+            !pipe::fmt_is_texel(static_cast<PipeFmt>(fmt)) || pipe::fmt_info(static_cast<PipeFmt>(fmt)).compressed)
             return abi::kErrInval;
         abi::PipeCaps caps;
         pipe_caps(dev, caps);
-        if (!caps.max_texel_buffer) return abi::kErrNotImpl;
+        uint32_t can = 0;
+        if (!caps.max_texel_buffer || (!pipe::fmt_is_texture(static_cast<PipeFmt>(fmt)) &&
+                                       (!pipe_fmt_caps(dev, static_cast<PipeFmt>(fmt), can) || !(can & abi::kFmtCapTexBuffer))))
+            return abi::kErrNotImpl;
         if (!arg(6) || arg(6) > caps.max_texel_buffer) return abi::kErrInval;
         TexBind& b = pc.tex[stage][unit];
         b = {};

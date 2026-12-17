@@ -2257,7 +2257,7 @@ void sw_pipe_caps(abi::PipeCaps& c) {
 uint32_t sw_pipe_fmt_caps(abi::PipeFmt f) {
     if (f == abi::PipeFmt::kS8Uint) return abi::kFmtCapTexture; // sw_tex fetch_stencil
     uint32_t c = pipe::fmt_is_vertex(f) ? abi::kFmtCapVertex : 0u;
-    if (!pipe::fmt_is_texture(f)) return c;
+    if (!pipe::fmt_is_texture(f)) return pipe::fmt_is_texel(f) ? c | abi::kFmtCapTexBuffer : c;
     const pipe::FmtInfo& i = pipe::fmt_info(f);
     c |= abi::kFmtCapFilter;
     if (i.compressed || f == abi::PipeFmt::kR9G9B9E5Float) return c;
