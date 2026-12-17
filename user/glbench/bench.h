@@ -32,5 +32,7 @@ template <class F> void bench(const char* name, uint32_t per_call, const F& f) {
 
 // Clears, sampling, hidden pixels, multisampling and frames at window size; returns the number of wrong pictures
 uint32_t raster_tests();
+// Fragment shader bound fills at 1024x768; returns the number of programs that do not build
+uint32_t glsl_tests();
 
 } // namespace glbench
