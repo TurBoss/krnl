@@ -1132,7 +1132,7 @@ uint32_t Parser::call(uint32_t name, Vec<uint32_t>& args, const Token& at) {
         if (is_image(bm.in) && !check_image(bm.in, args[0])) return err_node(at);
         if (is_image_query(bm.in)) sh.flags |= kShImageSize;
         if (bm.in == In::kTexSamples) sh.flags |= kShTexSamples;
-        if (const uint32_t o = tex_offset_arg(bm.in); o && !is_const(args[o])) {
+        if (const uint32_t o = args.empty() ? 0 : tex_offset_arg(bm.in, sh.nodes[args[0]].type.samp); o && !is_const(args[o])) {
             error_n(args[o], "texel offset must be a constant expression");
             return err_node(at);
         } else if (o && bm.in < In::kTexelFetch) {

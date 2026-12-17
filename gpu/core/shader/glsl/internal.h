@@ -503,9 +503,9 @@ inline bool has_effects(In in) {
     return in == In::kMemoryBarrier || in == In::kBarrier || is_mem_atomic(in) || (is_counter(in) && in != In::kCounterRead) || in == In::kImageStore ||
            is_image_atomic(in);
 }
-// Argument index of the constant texel offset, 0 without one and for gathers
-inline uint32_t tex_offset_arg(In in) {
-    if (in == In::kTexelFetchOffset) return 3;
+// Argument index of the constant texel offset, 0 without one and for gathers; texelFetchOffset of a rectangle has no lod
+inline uint32_t tex_offset_arg(In in, Samp s) {
+    if (in == In::kTexelFetchOffset) return s == Samp::k2DRect ? 2 : 3;
     const uint32_t k = static_cast<uint32_t>(in) - static_cast<uint32_t>(In::kTex);
     if (in < In::kTex || k >= 16 || !(k & kTexOffset)) return 0;
     return (k & 3) == kTexGrad ? 4 : (k & 3) == kTexLod ? 3 : 2;
