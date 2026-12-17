@@ -1019,15 +1019,22 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
             if ((cctx.cs_held = !g_pace.next(dev, cctx.pace, kind, gpusrv::host_now_ns))) return gpusrv::kPipeMore;
         const uint8_t* cmd = cs + off;
         const uint8_t* payload = nullptr;
+        uint32_t local_cmd[64];
         if (shared) {
             const uint32_t head = gpusrv::upload_head(op);
             const bool upload = head && head < words;
             const size_t n = size_t{upload ? head : words} * 4u;
             if (upload) payload = cmd + n;
-            g_cmd.clear();
-            if (!g_cmd.append(cmd, n)) return abi::kErrNoMem;
-            abi::wr_le32(g_cmd.data(), hdr);
-            cmd = g_cmd.data();
+            if (n <= sizeof(local_cmd)) {
+                __builtin_memcpy(local_cmd, cmd, n);
+                abi::wr_le32(reinterpret_cast<uint8_t*>(local_cmd), hdr);
+                cmd = reinterpret_cast<const uint8_t*>(local_cmd);
+            } else {
+                g_cmd.clear();
+                if (!g_cmd.append(cmd, n)) return abi::kErrNoMem;
+                abi::wr_le32(g_cmd.data(), hdr);
+                cmd = g_cmd.data();
+            }
         }
         auto arg = [&](uint16_t idx) -> uint32_t { return abi::rd_le32(cmd + static_cast<size_t>(idx) * 4u); };
         if (op == abi::GpuCmdOp::kNop) {
@@ -1947,6 +1954,7 @@ int32_t gem_close(abi::IoRing& ring, fb::FbDev* dev, gpusrv::FileId file, uint32
         bo_account(bo, false);
         g_gem_index.erase(handle);
         bo = GemBo{};
+        gpusrv::pipe_bo_destroyed();
         return 0;
     }
     return abi::kErrNoEnt;

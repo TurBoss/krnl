@@ -7,10 +7,14 @@
 #include "core/mem.h"
 #include "core/util/sw_2d.h"
 #include "drivers/common/tnl.h"
+#include "drivers/common/x86_simd.h"
 
 namespace gpusrv {
 
 uint64_t g_pipe_hw_draws = 0, g_pipe_sw_draws = 0, g_pipe_hw_dispatches = 0, g_pipe_sw_dispatches = 0;
+static uint64_t g_bo_gen = 1;
+
+void pipe_bo_destroyed() { ++g_bo_gen; }
 
 namespace {
 bool g_wire_noticed = false;
@@ -255,6 +259,8 @@ struct PipeClient {
     QueryObj* active_q[kQuerySlots] = {};
     QueryObj* active(abi::PipeQueryType t, uint32_t stream = 0) const { return active_q[active_slot(t, stream)]; }
     QueryObj* samples_q() const { return active(abi::PipeQueryType::kSamplesPassed); }
+    uint64_t resolved_bo_gen = 0;
+    bool resolved_draw = false, resolved_indexed = false, resolved_force_sw = false, resolved_hw = false, resolved_samples_q = false;
 };
 
 PipeClient* pipe_client_create(Losses* losses) {
@@ -749,7 +755,7 @@ int32_t resolve_shaders(fb::FbDev* dev, PipeClient& pc, bool force_sw) {
 }
 
 // Re-resolves every bound handle; objects may have been closed since binding.
-int32_t resolve(fb::FbDev* dev, PipeClient& pc, FileId file, bool draw, bool indexed = false, bool force_sw = false) {
+int32_t resolve_uncached(fb::FbDev* dev, PipeClient& pc, FileId file, bool draw, bool indexed, bool force_sw) {
     pipe::State& st = pc.st;
     for (uint32_t i = 0; i < st.ncolor; ++i) {
         st.color[i] = {};
@@ -851,6 +857,28 @@ int32_t resolve(fb::FbDev* dev, PipeClient& pc, FileId file, bool draw, bool ind
         }
     }
     return st.gs_ir ? resolve_stage(dev, pc, file, pipe::kStageGs, st.gs_ir) : 0;
+}
+
+int32_t resolve(fb::FbDev* dev, PipeClient& pc, FileId file, bool draw, bool indexed = false, bool force_sw = false) {
+    constexpr uint32_t kResolveDirty = pipe::kDirtyTargets | pipe::kDirtyShaders | pipe::kDirtyVertex |
+                                       pipe::kDirtyCbufs | pipe::kDirtyTextures | pipe::kDirtyFixed;
+    const bool sq = pc.samples_q() != nullptr;
+    if (draw && pc.resolved_draw && pc.resolved_indexed == indexed && pc.resolved_force_sw == force_sw &&
+        pc.resolved_hw == hw_mode(dev) && pc.resolved_samples_q == sq && pc.resolved_bo_gen == g_bo_gen &&
+        (pc.st.dirty & kResolveDirty) == 0 && !pc.nso) {
+        return 0;
+    }
+    pc.resolved_draw = false;
+    const int32_t r = resolve_uncached(dev, pc, file, draw, indexed, force_sw);
+    if (r == 0 && draw) {
+        pc.resolved_draw = true;
+        pc.resolved_indexed = indexed;
+        pc.resolved_force_sw = force_sw;
+        pc.resolved_hw = hw_mode(dev);
+        pc.resolved_samples_q = sq;
+        pc.resolved_bo_gen = g_bo_gen;
+    }
+    return r;
 }
 
 // Built-in values and operations that take a feature of the driver
@@ -987,8 +1015,12 @@ void copy_bytes(volatile uint8_t* d, const volatile uint8_t* s, uint64_t n) {
 // Ordered CPU-side write into a BO: driver queue when available, else after the GPU is idle.
 bool bo_write(fb::FbDev* dev, const BoView& v, uint64_t off, const uint8_t* src, uint32_t n) {
     if (hw_mode(dev) && v.in_vram && dev->pipe_write) return dev->pipe_write(dev, v.vram + off, src, n);
-    if (v.in_vram) gpu_wait_idle(dev); // the GPU only reaches VRAM BOs
-    copy_bytes(v.cpu + off, src, n);
+    if (v.in_vram) {
+        gpu_wait_idle(dev); // the GPU only reaches VRAM BOs
+        copy_bytes(v.cpu + off, src, n);
+    } else {
+        fb::simd::memcpy_fast(const_cast<uint8_t*>(v.cpu + off), src, n);
+    }
     return true;
 }
 
@@ -1441,11 +1473,12 @@ abi::PipePrim gs_draw_prim(shader::GsPrim in, abi::PipePrim prim) {
 // Runs up to budget vertices of pc.draw from pc.at on
 int32_t fixed_draw(fb::FbDev* dev, PipeClient& pc, FileId file, uint32_t& budget) {
     if (const int32_t r = resolve(dev, pc, file, true, pc.draw.indexed)) return r;
+    pc.st.sync_gens();
     reason_clear(dev);
     const fb::tnl::Result r = fb::tnl::draw(dev, pc.st, pc.draw, pc.at, budget);
     if (r == fb::tnl::Result::kMore) return kPipeMore;
     if (r == fb::tnl::Result::kFailed) return hw_failed(dev, kOpDraw), abi::kErrInval;
-    return ++g_pipe_hw_draws, pc.st.dirty = 0, 0;
+    return ++g_pipe_hw_draws, pc.st.clear_dirty(), 0;
 }
 
 // Primitives the tessellator makes of a patch, as draws of them
@@ -1526,7 +1559,7 @@ int32_t run_draw(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Draw& 
     if (!pc.sw_draw) {
         reason_clear(dev);
         if (dev->pipe_draw && dev->pipe_draw(dev, pc.st, dd))
-            return driver_ok(dev, kOpDraw), ++g_pipe_hw_draws, pc.st.dirty = 0, 0;
+            return driver_ok(dev, kOpDraw), ++g_pipe_hw_draws, pc.st.clear_dirty(), 0;
         return hw_failed(dev, kOpDraw), abi::kErrInval;
     }
     if (!g_sw_backend.draw || (hw_mode(dev) && !sw_linear(pc.st))) {
@@ -1549,7 +1582,7 @@ int32_t run_draw(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Draw& 
     for (uint32_t i = 0; i < abi::kPipeQueryStats; ++i) count |= pc.active_q[abi::kPipeQueryStatFirst + i] != nullptr;
     if (!hw_mode(dev) && dev->pipe_raster && !samples && !count) {
         const auto result = dev->pipe_raster(dev, pc.st, d);
-        if (result == fb::FbDev::RasterResult::kSubmitted) return ++g_pipe_hw_draws, pc.st.dirty = 0, 0;
+        if (result == fb::FbDev::RasterResult::kSubmitted) return ++g_pipe_hw_draws, pc.st.clear_dirty(), 0;
         if (result == fb::FbDev::RasterResult::kFailed) return hw_failed(dev, kOpDraw), abi::kErrInval;
     }
     if (dev->pipe_resolve_host && pc.st.zs.valid() &&
@@ -1564,7 +1597,7 @@ int32_t run_draw(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Draw& 
     }
     for (uint32_t i = 0; i < abi::kPipeQueryStats; ++i)
         if (QueryObj* q = pc.active_q[abi::kPipeQueryStatFirst + i]) q->sw += prims.stats[i];
-    pc.st.dirty = 0;
+    pc.st.clear_dirty();
     return 0;
 }
 
@@ -1895,12 +1928,14 @@ int32_t fixed_state(fb::FbDev* dev, PipeClient& pc, GpuCmdOp op, const uint8_t* 
         pipe::Mat4 m;
         if (words < 18 || which >= kTex + abi::kPipeFixedUnits || !floats(2, 16, m.m)) return abi::kErrInval;
         (which >= kTex ? ff.unit[which - kTex].matrix : which ? ff.projection : ff.modelview) = m;
+        pc.st.dirty |= which >= kTex ? (pipe::kDirtyMatrix | pipe::kDirtyFixed) : pipe::kDirtyMatrix;
         return 0;
     }
     case GpuCmdOp::kPipeSetClipPlane: {
         float p[4];
         if (words < 6 || which >= abi::kPipeFixedClipPlanes || !floats(2, 4, p)) return abi::kErrInval;
         __builtin_memcpy(ff.clip[which], p, sizeof(p));
+        pc.st.dirty |= pipe::kDirtyFixed;
         return 0;
     }
     case GpuCmdOp::kPipeSetLighting: {
@@ -1914,6 +1949,7 @@ int32_t fixed_state(fb::FbDev* dev, PipeClient& pc, GpuCmdOp op, const uint8_t* 
             if (m.shininess < 0.0f || m.shininess > 128.0f) return abi::kErrInval;
         ff.light_flags = which, ff.track = arg(2);
         __builtin_memcpy(ff.ambient, ambient, sizeof(ambient)), __builtin_memcpy(ff.mat, mat, sizeof(mat));
+        pc.st.dirty |= pipe::kDirtyFixed;
         return 0;
     }
     case GpuCmdOp::kPipeSetLight: {
@@ -1924,6 +1960,7 @@ int32_t fixed_state(fb::FbDev* dev, PipeClient& pc, GpuCmdOp op, const uint8_t* 
             return abi::kErrInval;
         ff.light[which] = l;
         ff.lights = (ff.lights & ~(1u << which)) | arg(2) << which;
+        pc.st.dirty |= pipe::kDirtyFixed;
         return 0;
     }
     case GpuCmdOp::kPipeSetTexEnv: {
@@ -1941,6 +1978,7 @@ int32_t fixed_state(fb::FbDev* dev, PipeClient& pc, GpuCmdOp op, const uint8_t* 
                  e.operand_a[i] <= kAlpha + 1;
         if (!ok) return abi::kErrInval;
         ff.unit[which].flags = arg(2), ff.unit[which].env = e;
+        pc.st.dirty |= pipe::kDirtyFixed | pipe::kDirtyTextures;
         return 0;
     }
     case GpuCmdOp::kPipeSetTexGen: {
@@ -1955,6 +1993,7 @@ int32_t fixed_state(fb::FbDev* dev, PipeClient& pc, GpuCmdOp op, const uint8_t* 
         }
         for (uint32_t k = 0; k < 4; ++k) ff.unit[which].gen[k] = static_cast<abi::PipeTexGen>(arg(2) >> (8 * k) & 0xff);
         __builtin_memcpy(ff.unit[which].plane, plane, sizeof(plane));
+        pc.st.dirty |= pipe::kDirtyFixed;
         return 0;
     }
     case GpuCmdOp::kPipeSetFragment: {
@@ -1966,6 +2005,7 @@ int32_t fixed_state(fb::FbDev* dev, PipeClient& pc, GpuCmdOp op, const uint8_t* 
         for (uint32_t i = 0; i < 3; ++i) ff.fog_color[i] = clampf(v[i], 0.0f, 1.0f);
         ff.fog_density = v[3], ff.fog_start = v[4], ff.fog_end = v[5];
         ff.alpha_func = static_cast<abi::PipeCompare>(arg(9)), ff.alpha_ref = clampf(ref, 0.0f, 1.0f);
+        pc.st.dirty |= pipe::kDirtyFixed;
         return 0;
     }
     default: {
@@ -1975,6 +2015,7 @@ int32_t fixed_state(fb::FbDev* dev, PipeClient& pc, GpuCmdOp op, const uint8_t* 
             if (f < 0.0f) return abi::kErrInval;
         ff.point_max = clampf(v[1], 0.0f, pipe::kMaxPointSize), ff.point_min = clampf(v[0], 0.0f, ff.point_max); // the maximum wins
         for (uint32_t i = 0; i < 3; ++i) ff.point_atten[i] = v[2 + i];
+        pc.st.dirty |= pipe::kDirtyFixed;
         return 0;
     }
     }

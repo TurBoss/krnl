@@ -358,10 +358,25 @@ struct Query;
 
 constexpr uint32_t kDirtyTargets = 1u << 0, kDirtyViewport = 1u << 1, kDirtyBlend = 1u << 2, kDirtyDs = 1u << 3,
                    kDirtyRaster = 1u << 4, kDirtyShaders = 1u << 5, kDirtyVertex = 1u << 6, kDirtyCbufs = 1u << 7,
-                   kDirtyTextures = 1u << 8, kDirtyCompute = 1u << 9, kDirtyAll = 0x3ff;
+                   kDirtyTextures = 1u << 8, kDirtyCompute = 1u << 9, kDirtyFixed = 1u << 10, kDirtyMatrix = 1u << 11,
+                   kDirtyAll = 0xfff;
 
 struct State {
     uint32_t dirty = kDirtyAll;
+    uint32_t gen_synced = 0;
+    uint32_t gen_fixed = 0, gen_matrix = 0, gen_vertex = 0, gen_vp = 0, gen_render = 0;
+    void sync_gens() {
+        const uint32_t d = dirty & ~gen_synced;
+        if (!d) return;
+        auto bump = [](uint32_t& g) { if (!++g) ++g; };
+        if (d & (kDirtyFixed | kDirtyRaster | kDirtyTextures)) bump(gen_fixed);
+        if (d & (kDirtyMatrix | kDirtyFixed)) bump(gen_matrix);
+        if (d & (kDirtyVertex | kDirtyFixed | kDirtyTextures)) bump(gen_vertex);
+        if (d & (kDirtyViewport | kDirtyTargets | kDirtyRaster | kDirtyFixed)) bump(gen_vp);
+        if (d & (kDirtyTargets | kDirtyViewport | kDirtyBlend | kDirtyDs | kDirtyRaster | kDirtyTextures | kDirtyFixed)) bump(gen_render);
+        gen_synced |= d;
+    }
+    void clear_dirty() { dirty = 0, gen_synced = 0; }
     Surface color[kMaxTargets];
     uint32_t ncolor = 0;
     Surface zs;

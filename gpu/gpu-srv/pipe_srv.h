@@ -55,6 +55,8 @@ extern const SwBackend g_sw_backend;
 uint64_t host_now_ns();
 
 struct PipeClient;
+// Notifies the pipeline cache that a BO was closed/freed so bound handles are re-resolved on the next draw.
+void pipe_bo_destroyed();
 // Bytes of a depth BO of the client in the driver's depth/stencil layout (FbDev::pipe_zs_size); 0: linear rows
 uint64_t zs_layout_bytes(const fb::FbDev* dev, gpu::pipe::PipeFmt fmt, uint32_t w, uint32_t h, uint32_t pitch, const PipeClient* pc = nullptr);
 // The BO holds depth in that layout: neither the CPU nor the software pipeline may address its texels.

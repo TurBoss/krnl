@@ -40,7 +40,7 @@ class Pace {
 public:
     static constexpr uint64_t kLimit = 30'000'000; // unfinished work of all clients together; each gets an equal share
     static constexpr uint64_t kStall = 5'000'000'000; // without a fence that passes: the driver has to look
-    static constexpr uint32_t kMost = 64; // commands before the next fence: costly ones after many cheap ones show soon
+    static constexpr uint32_t kMost = 256; // commands before the next fence: costly ones after many cheap ones show soon
 
     struct Client {
         Counts queued, fresh; // unfinished commands before and after its last fence
