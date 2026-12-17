@@ -300,7 +300,7 @@ The switches are settings in `/dev/fb0/ctl` for new buffers of drivers with the 
 starts as `FbDev::tile_scanout` says, off unless the driver sets it for hardware where it was tried. `tile_rt` starts on; a
 driver that only wants shown buffers tiled returns false for the others. The status shows both and the number of `tiled`
 buffers. With `tile_scanout` gpu-srv reports `kDrmCapTileScanout`, and libGL takes two new buffers for a window that
-flips, instead of the firmware's framebuffer and one. Linear stay: 2D surfaces, depth, buffers with mipmaps, the buffer that
+flips, even if the firmware's framebuffer is free to be one. Linear stay: 2D surfaces, depth, buffers with mipmaps, the buffer that
 aliases the firmware's framebuffer, and a buffer for which video memory has no room in the tiled size.
 
 Typed textures and depth buffers have their own hooks (`pipe_tex_size`, `pipe_zs_size`, `pipe_tex_write`, `pipe_tex_read`).
