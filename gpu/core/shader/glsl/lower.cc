@@ -3079,6 +3079,13 @@ void Lower::prologue() {
             bind(i, c);
             continue;
         }
+        if (s.bi == Bi::kSamplePos && (sh.flags & kShUpperLeft)) { // the IR has it along the axes of kFragCoord
+            const Val c = tmp(t);
+            emit(Op::kMul, dst(c, 0, 0x3), src(v), msrc(m.imm_f(1.0f, -1.0f, 0.0f, 0.0f)));
+            emit(Op::kAdd, dst(c, 0, 0x3), src(c), msrc(m.imm_f(0.0f, 1.0f, 0.0f, 0.0f)));
+            bind(i, c);
+            continue;
+        }
         if (unwritten)
             for (uint32_t k = 0; k < nslots; ++k) emit(Op::kMov, odst(first + k, lanes(k)), src(fimm(0.0f)));
         if (dyn) {

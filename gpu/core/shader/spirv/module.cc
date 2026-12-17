@@ -1247,10 +1247,14 @@ bool Front::map_input(Var& v) {
         const uint8_t c = l.comp;
         const uint8_t sw = swz(c, static_cast<uint8_t>(c + 1 > 3 ? 3 : c + 1), static_cast<uint8_t>(c + 2 > 3 ? 3 : c + 2), 3);
         for (uint32_t k = 0; k < nv; ++k) srcs_[base + k * v.vslots + l.slot] = gsrc(k, r, sw);
-        if (opt_.opengl && pixel_int_ && sem == Sem::kFragCoord) { // the IR has pixel centres at half-integers
+        // The IR has pixel centres at half-integers, and sample positions along the axes of kFragCoord
+        const bool center = sem == Sem::kFragCoord && pixel_int_, flip = sem == Sem::kSamplePos && upper_left_;
+        if (opt_.opengl && (center || flip)) {
             Vec<Inst>* saved = out_;
             out_ = &pro_;
-            srcs_[base + l.slot] = op2(Op::kAdd, 4, srcs_[base + l.slot], imm4f(-0.5f, -0.5f, 0.0f, 0.0f));
+            Src& s = srcs_[base + l.slot];
+            if (flip) s = op2(Op::kMul, 2, s, imm4f(1.0f, -1.0f, 0.0f, 0.0f));
+            s = center ? op2(Op::kAdd, 4, s, imm4f(-0.5f, -0.5f, 0.0f, 0.0f)) : op2(Op::kAdd, 2, s, imm4f(0.0f, 1.0f, 0.0f, 0.0f));
             out_ = saved;
         }
         if (refl_) {
