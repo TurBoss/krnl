@@ -408,7 +408,8 @@ bool lower_gather_lodq(const Module& in, const uint8_t* gather_unit, uint16_t lo
 constexpr uint32_t kLodqVec4sPerUnit = 5;
 
 // Copy of in where only the operations of native (double_bit() of each) are left of those on doubles. With native DAdd
-// and DMul the others become these, comparisons and conversions: division and roots are Newton steps within 2.5 ulp.
+// and DMul the others become these, comparisons and conversions: division and roots are Newton steps within 2.5 ulp,
+// if kRcp, kRsq and kSqrt have a relative error of at most 2^-14 (1.7 ulp then, 8 with 2^-13): each backend has to check.
 // Without them all is 32-bit integer and float operations, where add, mul, fma, division and root round correctly.
 // Denormals become 0, also in quotients and roots of the first case. in_turn puts the large ones of the second case in a
 // loop over both doubles: less code where each component takes an instruction of its own, but more of it is executed.
