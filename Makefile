@@ -1634,6 +1634,18 @@ sdk: $(SDK_LIBS)
 	echo 'KRNL_HEADERS := $$(shell find $(CURDIR)/include $(CURDIR)/user/common -name "*.h")'; } > $(SDK_MK).new
 	@cmp -s $(SDK_MK).new $(SDK_MK) && rm $(SDK_MK).new || mv $(SDK_MK).new $(SDK_MK)
 
+# The SDL ports in QEMU, x86_64 (docs/sdl-automation.md): their upstream test suites, or the smoke tests
+.PHONY: sdl-test-images test-sdl test-sdl-smoke
+sdl-test-images:
+	$(MAKE) --no-print-directory ARCH=x86_64 INTERACTIVE=1 build/x86_64-efi/esp/EFI/BOOT/BOOTX64.EFI build/x86_64/disk.img
+	$(MAKE) --no-print-directory -C ports ARCH=x86_64 sdl12-compat
+
+test-sdl: sdl-test-images
+	python3 scripts/test-sdl.py auto
+
+test-sdl-smoke: sdl-test-images
+	python3 scripts/test-sdl.py smoke
+
 $(USER_DIR)/gldemo.elf: user/gldemo/main.cc include/usr/usr.h gpu/gl/gl.h $(USER_GL_LIB) user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c user/gldemo/main.cc -o $(USER_DIR)/gldemo.o
