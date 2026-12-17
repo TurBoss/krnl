@@ -219,9 +219,8 @@ struct Stream {
         const uint32_t zfunc = static_cast<uint32_t>(d.depth_func);
         ctx(0x28800, d.depth && d.depth_test ? 2u | (uint32_t{d.depth_write} << 2) | (zfunc << 4) : 0);
         ctx(0x28804, (3u << 16) | (1u << 20)); // DB_EQAA, single sample
-        // Early Z unless the shader exports depth or discards: then late Z.
-        const bool late = d.db_shader & 0x41u;
-        ctx(0x2880c, d.db_shader | (late ? 1u : 0) << 4 | (1u << 11) | (1u << 15)); // no alpha mask or dual quad
+        // EARLY_Z_THEN_LATE_Z as radv: the DB tests late itself for kill and Z export; LATE_Z is for memory writes.
+        ctx(0x2880c, d.db_shader | (1u << 4) | (1u << 11) | (1u << 15)); // no alpha mask or dual quad
     }
 
     void raster(const DrawState& d) {

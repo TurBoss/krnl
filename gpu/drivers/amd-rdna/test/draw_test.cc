@@ -364,6 +364,11 @@ void general(Isa isa) {
     assert(r(0x286c4) == 2 && r(0x28644) == 0 && r(0x28648) == 0x120 && r(0x286d8) == 0x8002);
     assert(r(0x2840c) == 0xffff);
     if (isa == Isa::kGfx11) assert(r(0xb244) == (0x1112u | (32u << 16) | (3u << 30)));
+    // EARLY_Z_THEN_LATE_Z without kill or Z export too, as radv (LATE_Z only for memory writes).
+    s.db_shader = 0;
+    decode(s, reg);
+    assert(r(0x2880c) == ((1u << 4) | (1u << 11) | (1u << 15)));
+    s.db_shader = 0x41;
 
     uint32_t words[kDrawMaxDw]{};
     auto bad = s;
