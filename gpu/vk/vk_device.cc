@@ -328,7 +328,8 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
     l.maxPerStageDescriptorUniformBuffers = 15; // IR constant buffers 1..15
     // graphics stages read storage buffers as their own bindings, else as cbufs 1..15 shared with uniform buffers
     // and range sizes
-    uint32_t sbufs = c.max_gfx_storage_bufs ? (c.max_gfx_storage_bufs < 32 ? c.max_gfx_storage_bufs : 32) : 14;
+    uint32_t sbufs = gpu::pipe::gfx_storage_bufs(c, false) ? (c.max_gfx_storage_bufs < 32 ? c.max_gfx_storage_bufs : 32) : 14;
+    if (c.max_gfx_storage_bufs && c.max_gfx_storage_bufs < sbufs) sbufs = c.max_gfx_storage_bufs; // fragment shaders alone have them
     if (c.max_cs_threads && c.max_cs_storage_bufs < sbufs) sbufs = c.max_cs_storage_bufs;
     l.maxPerStageDescriptorStorageBuffers = sbufs;
     // Sampled images, storage images (graphics reads), texel buffers and input attachments share the stage's
@@ -337,7 +338,8 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
     const uint32_t tex_units = c.max_tex_bindings > units ? (c.max_tex_bindings < 32 ? c.max_tex_bindings : 32u) : units;
     const uint32_t fetch = tex_units - units;
     uint32_t simg = fetch ? fetch - fetch / 2 : units;
-    if (c.max_gfx_images) simg = c.max_gfx_images < 32 ? c.max_gfx_images : 32u; // image slots instead of texture units
+    if (gpu::pipe::gfx_images(c, false)) simg = c.max_gfx_images < 32 ? c.max_gfx_images : 32u; // image slots instead of texture units
+    if (c.max_gfx_images && c.max_gfx_images < simg) simg = c.max_gfx_images;
     if (c.max_cs_threads && c.max_cs_images < simg) simg = c.max_cs_images;
     l.maxPerStageDescriptorSampledImages = units;
     l.maxPerStageDescriptorStorageImages = simg;

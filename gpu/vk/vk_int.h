@@ -8,6 +8,7 @@
 
 #include "abi/drm.h"
 #include "core/mem.h"
+#include "core/pipe.h"
 #include "core/shader/ir.h"
 #include "core/shader/spirv.h"
 #include "core/vec.h"
@@ -51,10 +52,10 @@ struct Conn {
 // VkQueueFamilyProperties::timestampValidBits: 0 when the pipe measures no time, else at least 36
 inline uint32_t timestamp_bits(const abi::PipeCaps& c) { return c.timer_bits < 36 ? 0 : c.timer_bits < 64 ? c.timer_bits : 64; }
 // Bytes of one storage buffer binding in every stage (VkPhysicalDeviceLimits::maxStorageBufferRange); graphics
-// stages without storage buffer bindings read them through constant buffers
+// stages without storage buffer bindings read them through constant buffers, which may be all but the fragment stage
 inline uint32_t storage_range(const abi::PipeCaps& c) {
     const uint32_t r = c.max_storage_range ? c.max_storage_range : gpu::shader::kMaxStorageBufferBytes;
-    return !c.max_gfx_storage_bufs && r > gpu::shader::kMaxStorageBufferBytes ? gpu::shader::kMaxStorageBufferBytes : r;
+    return !gpu::pipe::gfx_storage_bufs(c, false) && r > gpu::shader::kMaxStorageBufferBytes ? gpu::shader::kMaxStorageBufferBytes : r;
 }
 bool drm_open(Conn& c);                                       // connects and fills c; refcounted
 void drm_close();
