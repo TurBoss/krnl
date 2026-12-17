@@ -20,6 +20,10 @@ constexpr uint16_t kUhciFrBase  = 0x08;
 constexpr uint16_t kUhciSofMod  = 0x0C;
 constexpr uint16_t kUhciPortSc1 = 0x10;
 
+constexpr uint16_t kCmdRun = 1u << 0, kCmdSuspend = 1u << 3, kCmdResume = 1u << 4, kCmdConfig = 0x00C0; // 64 byte packets
+constexpr uint16_t kStsResume = 1u << 2, kStsHalted = 1u << 5;
+constexpr uint16_t kIntrTransfers = 0x000D, kIntrResume = 1u << 1; // errors, completion and short packets
+
 constexpr uint8_t kPidSetup = 0x2Du;
 constexpr uint8_t kPidIn    = 0x69u;
 constexpr uint8_t kPidOut   = 0xE1u;
@@ -61,6 +65,8 @@ struct UhciDev {
     UhciDmaMem* dma = nullptr;
     uint32_t    dma_pa = 0;
     uint32_t    intr_first = 0; // link to the first interrupt queue, else to the control queue
+    bool        resting = false; // in global suspend
+    bool        ports = false;   // a resume was detected there
 };
 
 inline UhciDev* self(UsbHcd* h) { return reinterpret_cast<UhciDev*>(h); }
@@ -109,12 +115,47 @@ bool uhci_port_changed(UsbHcd* hcd, uint8_t port) {
     return true;
 }
 
+// Waits for bits of a register to go to `want`, a few milliseconds at most.
+void uhci_wait(UhciDev* d, uint16_t reg, uint16_t bits, uint16_t want) {
+    for (uint32_t t = 0; t < 5u && (inw(static_cast<uint16_t>(d->io_base + reg)) & bits) != want; ++t) usb_sleep_ms(*d->base.ring, 1u);
+}
+
+// A running controller reads the frame list every millisecond. In global suspend it still sees connections.
+void uhci_rest(UsbHcd* hcd) {
+    auto* d = self(hcd);
+    if (d->resting) return;
+    d->resting = true;
+    const uint16_t io = d->io_base;
+    outw(static_cast<uint16_t>(io + kUhciCmd), kCmdConfig);
+    uhci_wait(d, kUhciSts, kStsHalted, kStsHalted);
+    outw(static_cast<uint16_t>(io + kUhciSts), 0x003Fu);
+    outw(static_cast<uint16_t>(io + kUhciIntr), hcd->irq_id ? kIntrResume : uint16_t{0});
+    outw(static_cast<uint16_t>(io + kUhciCmd), kCmdConfig | kCmdSuspend);
+}
+
+void uhci_run(UhciDev* d) {
+    const uint16_t io = d->io_base;
+    if (d->resting) outw(static_cast<uint16_t>(io + kUhciCmd), kCmdConfig);
+    if (d->resting) uhci_wait(d, kUhciCmd, kCmdSuspend | kCmdResume, 0u);
+    d->resting = false;
+    outw(static_cast<uint16_t>(io + kUhciSts), 0x003Fu);
+    outw(static_cast<uint16_t>(io + kUhciIntr), d->base.irq_id ? kIntrTransfers : uint16_t{0});
+    outw(static_cast<uint16_t>(io + kUhciCmd), kCmdConfig | kCmdRun);
+}
+
+bool uhci_ports_event(UsbHcd* hcd) {
+    const bool any = self(hcd)->ports;
+    self(hcd)->ports = false;
+    return any;
+}
+
 bool uhci_port_reset(UsbHcd* hcd, uint8_t port, UsbSpeed* out_speed) {
     auto* d = reinterpret_cast<UhciDev*>(hcd);
     if (port >= d->base.num_ports) return false;
     const uint16_t psc = static_cast<uint16_t>(d->io_base + kUhciPortSc1 + port * 2u);
 
     if ((inw(psc) & 1u) == 0u) return false; // No device connected
+    if (d->resting) uhci_run(d);
 
     // Assert Port Reset (bit 9) for ~10 ms
     outw(psc, 0x0200u);
@@ -419,13 +460,17 @@ bool uhci_irq_enable(UsbHcd* hcd, uint32_t irq) {
     hcd->irq_id = irq;
     const uint16_t io = self(hcd)->io_base;
     outw(static_cast<uint16_t>(io + kUhciSts), 0x003Fu);
-    outw(static_cast<uint16_t>(io + kUhciIntr), 0x000Du); // errors, completion, short packets
+    outw(static_cast<uint16_t>(io + kUhciIntr), kIntrTransfers);
     return true;
 }
 
 bool uhci_irq_ack(UsbHcd* hcd) {
     const uint16_t sts = static_cast<uint16_t>(self(hcd)->io_base + kUhciSts), raised = inw(sts) & 0x001Fu;
     outw(sts, raised);
+    if ((raised & kStsResume) && self(hcd)->resting) { // some chips repeat it without end: once, then the ports are looked at
+        outw(static_cast<uint16_t>(self(hcd)->io_base + kUhciIntr), 0u);
+        self(hcd)->ports = true;
+    }
     return (raised & 3u) != 0u;
 }
 
@@ -485,8 +530,7 @@ UsbHcd* probe_uhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     outw(static_cast<uint16_t>(d.io_base + kUhciFrNum),  0x0000u);
     outl(static_cast<uint16_t>(d.io_base + kUhciFrBase), d.dma_pa);
     outb(static_cast<uint16_t>(d.io_base + kUhciSofMod), 64u);
-    outw(static_cast<uint16_t>(d.io_base + kUhciSts),    0xFFFFu);
-    outw(static_cast<uint16_t>(d.io_base + kUhciCmd),    0x00C1u); // MAXP=64 | CF | RS
+    uhci_run(&d);
 
     d.base.name         = "uhci-usb";
     d.base.max_ctrl     = kUhciMaxCtrl;
@@ -494,6 +538,8 @@ UsbHcd* probe_uhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.port_connected = uhci_port_connected;
     d.base.port_changed = uhci_port_changed;
     d.base.port_reset   = uhci_port_reset;
+    d.base.ports_event  = uhci_ports_event;
+    d.base.rest         = uhci_rest;
     d.base.control_xfer = uhci_control_xfer;
     d.base.max_buf      = kPage;
     d.base.pipe_open    = uhci_pipe_open;

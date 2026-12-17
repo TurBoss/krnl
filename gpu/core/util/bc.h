@@ -1,4 +1,4 @@
-// BC1 - BC3 (S3TC DXT1/3/5), BC4 and BC5 (RGTC) block codec, block sizes of BC6H and BC7 (bptc.h decodes them)
+// BC1 - BC3 (S3TC DXT1/3/5), BC4 and BC5 (RGTC), BC6H and BC7 (BPTC) block codec
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 #pragma once
@@ -28,10 +28,16 @@ constexpr abi::PipeFmt linear_fmt(abi::PipeFmt f) {
 
 constexpr bool is_signed(abi::PipeFmt f) { return f == abi::PipeFmt::kBc4Snorm || f == abi::PipeFmt::kBc5Snorm; }
 
-// Both for BC1 to BC5. 16 texels in row order as R, G, B, A bytes; components of signed formats are stored plus 128
+constexpr bool is_float(abi::PipeFmt f) { return f == abi::PipeFmt::kBc6hUfloat || f == abi::PipeFmt::kBc6hSfloat; }
+
+// All but BC6H: 16 texels in row order as R, G, B, A bytes; components of signed formats are stored plus 128
 void decode(abi::PipeFmt f, const uint8_t* block, uint8_t rgba[64]);
 
 // punch: BC1 stores alpha below 128 as transparent black, otherwise it ignores alpha
 void encode(abi::PipeFmt f, const uint8_t rgba[64], bool punch, uint8_t* block);
+
+// BC6H: 16 texels as R, G, B half floats
+void decode_float(abi::PipeFmt f, const uint8_t* block, uint16_t rgb[48]);
+void encode_float(abi::PipeFmt f, const uint16_t rgb[48], uint8_t* block);
 
 } // namespace gpu::bc

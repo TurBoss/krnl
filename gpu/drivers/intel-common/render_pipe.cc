@@ -64,7 +64,7 @@ bool same_key(const gpu::Vec<uint32_t>& a, const gpu::Vec<uint32_t>& b) {
 
 // pipe::Shader handle: programs by flat colour inputs and render target count of a broadcast colour, and
 // variants, also by the outputs of the stage before where the program depends on them (linked).
-struct PipeShader {
+struct PipeShader : ShaderCache::Node {
     HwShader* var[2][P::kMaxTargets] = {};
     gpu::Vec<Variant*> variants;
     bool color0_all = false, color_in = false, linked = false;
@@ -102,8 +102,8 @@ void caps_hook(FbDev* self, abi::PipeCaps& c) {
     if (hw.cube_arrays) c.features |= abi::kPipeFeatTexCubeArray;
     if (kCompute && hw.compute) {
         c.features |= abi::kPipeFeatCompute;
-        // 64 threads of 16 channels; shared memory of a subslice a workgroup gets at most (INTERFACE_DESCRIPTOR_DATA)
-        c.max_cs_threads = c.max_cs_size_x = c.max_cs_size_y = c.max_cs_size_z = eu::kMaxCsThreads * 16;
+        // threads of 16 channels; shared memory of a subslice a workgroup gets at most (INTERFACE_DESCRIPTOR_DATA)
+        c.max_cs_threads = c.max_cs_size_x = c.max_cs_size_y = c.max_cs_size_z = hw.cs_threads * 16;
         c.max_cs_shared = 65536, c.max_cs_storage_bufs = eu::kMaxBufs, c.max_cs_images = eu::kMaxImageUnits;
     }
     c.max_gs_vertices = 256, c.max_gs_vec4s = 256, c.max_gs_inputs = c.max_gs_outputs = eu::kMaxAttrs;
@@ -190,6 +190,9 @@ bool linked_inputs(const S::Module& ir, gpu::Vec<eu::VueSlot>& out) {
 
 P::Shader* shader_create_hook(FbDev* self, const S::Module& ir) {
     Device& d = dev(self);
+    gpu::Vec<uint8_t> wire;
+    uint64_t hash = 0;
+    if (ShaderCache::Node* n = d.r3d->shaders.find(ir, wire, hash)) return reinterpret_cast<P::Shader*>(static_cast<PipeShader*>(n));
     auto* p = gpu::make<PipeShader>();
     if (!p) return no(d, "out of memory"), nullptr;
     p->color0_all = ir.stage == S::Stage::kFragment && ir.color0_all;
@@ -204,15 +207,29 @@ P::Shader* shader_create_hook(FbDev* self, const S::Module& ir) {
         gpu::destroy(p);
         return nullptr;
     }
+    d.r3d->shaders.add(p, static_cast<gpu::Vec<uint8_t>&&>(wire), hash);
     return reinterpret_cast<P::Shader*>(p);
 }
 
+void pipe_shader_free(PipeShader* p) {
+    for (auto& group : p->var)
+        for (HwShader* v : group) shader_destroy(v);
+    for (Variant* v : p->variants) shader_destroy(v->sh), gpu::destroy(v);
+    gpu::destroy(p);
+}
+
 void shader_destroy_hook(FbDev* self, P::Shader* s) {
+    constexpr size_t kUnusedBytes = 8u << 20; // kept for later programs
     if (!s) return;
+    Device& d = dev(self);
+    size_t bytes = sizeof(PipeShader);
+    const auto add = [&bytes](const HwShader& v) { bytes += sizeof(v) + 2 * v.size; }; // and the copy in Program::code
     for (auto& group : ps(s)->var)
-        for (HwShader* v : group) shader_destroy(dev(self), v);
-    for (Variant* v : ps(s)->variants) shader_destroy(dev(self), v->sh), gpu::destroy(v);
-    gpu::destroy(ps(s));
+        for (const HwShader* v : group)
+            if (v) add(*v);
+    for (const Variant* v : ps(s)->variants) add(*v->sh);
+    if (d.r3d->shaders.release(ps(s), bytes)) return pipe_shader_free(ps(s));
+    if (d.r3d->shaders.unused() > kUnusedBytes) (void)shaders_trim(d, kUnusedBytes / 2);
 }
 
 // Units of a stage whose GL_CLAMP coordinates the shader clamps: linear filtering samples the border (wrap_mode).
@@ -784,18 +801,22 @@ bool setup_dispatch(Device& d, P::State& st, const P::Dispatch& x, ComputeSetup&
     if (!setup_images(d, st, s, images)) return false;
     for (const S::StorageBuf& sb : ir.sbufs)
         if (!storage_buffer(d, st.sbuf[sb.binding], sb.writes, s.stage.buf[sb.binding])) return false;
+        else s.driver[eu::kCsSizes + sb.binding / 4][sb.binding % 4] = s.stage.buf[sb.binding].bytes / 4;
     if (x.indirect.size) {
         if (!before_gpu_read(d, x.indirect)) return no(d, "indirect buffer sync");
         s.indirect = pool_va(d, x.indirect);
     }
     for (uint32_t k = 0; k < 3; ++k) s.groups[k] = s.driver[0][k] = x.groups[k], s.local_size[k] = ir.local_size[k];
     s.shared_bytes = ir.shared_bytes;
-    VarKey key;
-    key.clamp = clamp_mask(st, P::kStageCs);
-    gather_ones(st, P::kStageCs, any_program(ps(st.cs)), key);
+    const VarKey key = stage_key(d, st, P::kStageCs, st.cs);
     s.cs = !key.plain() || !ir.images.empty() ? variant(d, ps(st.cs), ir, key, {}, &images) : ps(st.cs)->var[0][0];
     if (!s.cs) return no_else(d, "compute program variant");
     return setup_stage(d, st, P::kStageCs, *s.cs, s.stage) && (scratch_grow(d, kScratchCs, s.cs->prog.scratch) || no(d, "scratch space"));
+}
+
+[[maybe_unused]] bool dispatch_supported_hook(FbDev* self, const P::State&, const P::Dispatch& x) {
+    Device& d = dev(self);
+    return !x.indirect.size || hw_caps(d).cs_indirect || no(d, "indirect dispatch");
 }
 
 [[maybe_unused]] bool dispatch_hook(FbDev* self, P::State& st, const P::Dispatch& x) {
@@ -810,7 +831,7 @@ bool setup_dispatch(Device& d, P::State& st, const P::Dispatch& x, ComputeSetup&
     ++d.r3d->serial;
     Batch b;
     bool ok = setup_dispatch(d, st, x, *s);
-    ok = ok && ((emit_compute(d, b, *s) && render_submit(d, b)) || no(d, "dispatch batch"));
+    ok = ok && ((emit_compute(d, b, *s) && render_submit(d, b)) || no_else(d, "dispatch batch"));
     gpu::destroy(s);
     if (!ok) return false;
     for (const S::StorageBuf& sb : st.cs_ir->sbufs)
@@ -875,12 +896,15 @@ bool rects_overlap(const P::Surface& a, const P::Rect& ar, const P::Surface& b, 
     return ar.x < br.x + br.w && br.x < ar.x + ar.w && ar.y < br.y + br.h && br.y < ar.y + ar.h;
 }
 
-// Format whose blits copy the texels of a depth format unchanged, other formats as they are
-abi::PipeFmt blit_fmt(abi::PipeFmt f) {
-    if (P::fmt_info(f).kind != P::kDepth) return f;
-    const uint32_t n = P::fmt_info(f).bytes;
-    return n == 2 ? abi::PipeFmt::kR16Uint : n == 4 ? abi::PipeFmt::kR32Uint : abi::PipeFmt::kR32G32Uint;
+// Integer format with texels of that size, kNone without one
+abi::PipeFmt uint_fmt(uint32_t bytes) {
+    using F = abi::PipeFmt;
+    return bytes == 1 ? F::kR8Uint : bytes == 2 ? F::kR16Uint : bytes == 4 ? F::kR32Uint : bytes == 8 ? F::kR32G32Uint
+         : bytes == 16 ? F::kR32G32B32A32Uint : F::kNone;
 }
+
+// Format whose blits copy the texels of a depth format unchanged, other formats as they are
+abi::PipeFmt blit_fmt(abi::PipeFmt f) { return P::fmt_info(f).kind == P::kDepth ? uint_fmt(P::fmt_info(f).bytes) : f; }
 
 // Blit of sr, or of the pixels dr of the blit part, which read texels of sr
 bool blit_rect(Device& d, const P::Surface& dst, const P::Rect& dr, const P::Surface& src, const P::Rect& sr,
@@ -889,10 +913,11 @@ bool blit_rect(Device& d, const P::Surface& dst, const P::Rect& dr, const P::Sur
     if (ds.fmt != ss.fmt && (blit_fmt(ds.fmt) != ds.fmt || blit_fmt(ss.fmt) != ss.fmt))
         return no(d, "depth blit between formats dst<<8|src", pipe_ev(ds.fmt) << 8 | pipe_ev(ss.fmt));
     ds.fmt = blit_fmt(ds.fmt), ss.fmt = blit_fmt(ss.fmt);
-    // Unfiltered blits copy texels of a colour format without render support as integers
-    if (ds.fmt == ss.fmt && !fmt_render(ds.fmt) && !P::fmt_info(ds.fmt).compressed && P::fmt_info(ds.fmt).bytes == 4 &&
+    // Unfiltered blits within a format copy its texels as integers: float formats would change the bits of NaN
+    if (ds.fmt == ss.fmt && !P::fmt_info(ds.fmt).compressed && ds.samples <= 1 && ss.samples <= 1 &&
         (f == abi::PipeFilter::kNearest || (!part && dr.w == sr.w && dr.h == sr.h)))
-        ds.fmt = ss.fmt = abi::PipeFmt::kR32Uint;
+        if (const abi::PipeFmt bits = uint_fmt(P::fmt_info(ds.fmt).bytes); bits != abi::PipeFmt::kNone && fmt_render(bits))
+            ds.fmt = ss.fmt = bits;
     if (!d.r3d || !d.r3d->ok) return no(d, "no render engine");
     if (!fmt_render(ds.fmt) || fmt_tex(ss.fmt) == kNoSurfaceFormat)
         return no(d, "blit formats dst<<8|src", pipe_ev(ds.fmt) << 8 | pipe_ev(ss.fmt));
@@ -1032,6 +1057,13 @@ void vram_free_hook(FbDev* self, uint64_t vram_off, uint64_t bytes) { shadows_fr
 
 } // namespace
 
+bool shaders_trim(Device& d, size_t bytes) {
+    ShaderCache& c = d.r3d->shaders;
+    if (c.unused() <= bytes) return false;
+    while (c.unused() > bytes) pipe_shader_free(static_cast<PipeShader*>(c.evict()));
+    return true;
+}
+
 void render_hook(Device& d) {
     if (!d.r3d || !d.r3d->ok) return;
     FbDev& b = fbdev(d);
@@ -1042,7 +1074,7 @@ void render_hook(Device& d) {
     b.pipe_shader_destroy = shader_destroy_hook;
     b.pipe_draw = draw_hook;
     if constexpr (kCompute)
-        if (hw_caps(d).compute) b.pipe_dispatch = dispatch_hook;
+        if (hw_caps(d).compute) b.pipe_dispatch = dispatch_hook, b.pipe_dispatch_supported = dispatch_supported_hook;
     b.pipe_draw_supported = supported_hook;
     b.pipe_clear = clear_hook;
     b.pipe_blit = blit_hook, b.pipe_blit_region = blit_region_hook, b.pipe_tex_size = tex_size_hook;

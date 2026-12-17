@@ -654,6 +654,7 @@ UsbHcd* probe_xhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     b.port_connected = xhci_port_connected;
     b.port_changed = xhci_port_changed;
     b.ports_event = xhci_ports_event;
+    b.announces = true;
     b.port_reset = xhci_port_reset;
     b.control_xfer = xhci_control_xfer;
     b.hub_child_attach = xhci_hub_child_attach;

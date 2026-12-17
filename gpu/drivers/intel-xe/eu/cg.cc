@@ -85,6 +85,7 @@ const char* compile_width(const gpu::shader::Module& m, const CgOptions& o, uint
             for (const VInst& v : is.code) prog.push(v.i);
         break;
     }
+    if (!e && g.verx10 < 70 && p.scratch && m.stage == gpu::shader::Stage::kCompute) e = cs6_scratch(prog, 1 + p.push_regs);
     if (!e) e = legalize(prog, g);
     if (!e) e = lower_scoreboard(prog, g);
     if (!e && g.swsb != SwsbModel::kNone) e = eot_swsb(prog);
@@ -113,7 +114,7 @@ static const char* add_simd16(const gpu::shader::Module& m, const CgOptions& o, 
 // 16 channels where a workgroup fills them and the registers suffice, else 8 as long as it has threads enough
 static const char* compile_compute(const gpu::shader::Module& m, const CgOptions& o, Program& p) {
     const uint64_t n = uint64_t{m.local_size[0]} * m.local_size[1] * m.local_size[2];
-    const bool fits8 = n <= 8 * kMaxCsThreads;
+    const bool fits8 = n <= 8 * max_cs_threads(o);
     if (n > 8 && o.simd16 && !compile_width(m, o, 16, p, nullptr, false)) return nullptr;
     return compile_width(m, o, fits8 ? 8 : 16, p, nullptr);
 }

@@ -98,6 +98,11 @@ bool tex_buffer_ok() {
     return g.glsl && (g.pipe_caps.features & abi::kPipeFeatInteger) && g.pipe_caps.max_texel_buffer >= 65536u;
 }
 
+abi::PipeFmt tex_buffer_fmt(GLenum ifmt) {
+    const TexelFmt* f = texel_fmt(ifmt);
+    return f && (f->comps == kColor || !ctx().core) ? f->fmt : F::kNone;
+}
+
 bool buffer_in_texture(uint32_t id) {
     GlContext& g = ctx();
     if (g.def_tex[kTgtBuffer].buffer == id) return true;

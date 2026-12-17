@@ -11,6 +11,8 @@
 #include "libc/sys/wait.h"
 #include "libc/time.h"
 #include "libc/unistd.h"
+#include "abi/pci.h"
+#include "common/pci_client.h"
 #include "common/ring_client.h"
 #include "common/stop.h"
 
@@ -271,6 +273,31 @@ bool own_timeouts() {
     return ok;
 }
 
+// The end of .data and the begin of a large .bss are in one page, which must not be freed twice.
+volatile unsigned g_set = 7;
+volatile char g_large[400 * 1024];
+bool forks_keep_data() {
+    const uintptr_t page = reinterpret_cast<uintptr_t>(&g_set) & ~uintptr_t{4095}, size = 4096;
+    bool ok = true;
+    for (unsigned i = 0; i < 24 && ok; ++i) {
+        const pid_t pid = fork();
+        if (pid == 0) {
+            const bool same = g_set == 7u + i && g_large[i * size] == 0;
+            g_set = 0;
+            g_large[i * size] = 1;
+            char* const other = static_cast<char*>(malloc(1u << 18)); // takes what was freed by mistake
+            if (other) memset(other, 0xAA, 1u << 18);
+            _exit(same && other && g_set == 0 ? 0 : 1);
+        }
+        int st = -1;
+        if (pid < 0) printf("[tasktest] fork %u: errno=%d FAILED\n", i, errno);
+        ok = pid > 0 && waitpid(pid, &st, 0) == pid && st == 0 && g_set == 7u + i && g_large[i * size] == 0;
+        g_set = g_set + 1u;
+    }
+    printf("[tasktest] data page %lx after forks %s\n", static_cast<unsigned long>(page), ok ? "ok" : "FAILED");
+    return ok;
+}
+
 // waitpid() tells an exit code from a signal.
 bool exit_statuses() {
     struct Case { int code, signal, seen; } constexpr kCases[] = {
@@ -423,6 +450,99 @@ bool servers_stop() {
     return good == kRounds;
 }
 
+constexpr char kTestDev[] = " 1b36:0005 "; // pci-testdev of QEMU, which nobody drives
+constexpr unsigned kDmaKib = 8u * 256u + 1024u;
+
+// A value behind `key` in the first line of a file with `line`, or `none`
+unsigned value_in(const char* file, const char* line, const char* key, unsigned none) {
+    char text[4096];
+    const int fd = open(file, O_RDONLY);
+    size_t len = 0;
+    for (ssize_t n; fd >= 0 && (n = read(fd, text + len, sizeof(text) - 1 - len)) > 0;) len += static_cast<size_t>(n);
+    if (fd >= 0) close(fd);
+    text[len] = 0;
+    char* const at = strstr(text, line);
+    if (!at) return none;
+    if (char* const end = strchr(at, '\n')) *end = 0;
+    const char* const v = strstr(at, key);
+    return v ? static_cast<unsigned>(strtoul(v + strlen(key), nullptr, 10)) : none;
+}
+unsigned dma_kib() { return value_in("/dev/pci", kTestDev, " kept_kib=", 0); }
+unsigned free_pages() { return value_in("/proc/meminfo", "free_pages=", "free_pages=", 0); }
+
+int32_t dma_keep(abi::IoRing& ring, uint32_t bdf, bool keep) {
+    abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, 0, 0, abi::kDevMapPciDmaKeep, 1);
+    q.aux[0] = bdf, q.aux[1] = keep;
+    return usr::ring_call(ring, q);
+}
+
+// Gives the device memory in both ways, then ends: how 0 = with the device stopped, 1 = without, 2 = waits to be killed.
+int dma_driver(uint32_t bdf, int how, int bound, int ready) {
+    static abi::IoRing ring;
+    usr::ring_init(ring);
+    char up;
+    if (read(bound, &up, 1) != 1) return 7;
+    abi::PciDevInfo info{};
+    abi::Sqe map = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&info), sizeof(info), 3, 1);
+    map.aux[0] = bdf;
+    if (usr::ring_call(ring, map) != 0 || dma_keep(ring, bdf, true) != 0) return 1;
+    uint64_t va = 0, pa = 0;
+    for (unsigned i = 0; i < 8; ++i) {
+        abi::Sqe q = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, 256u * 1024u, 0, 1);
+        q.aux[0] = reinterpret_cast<uintptr_t>(&pa), q.aux[1] = reinterpret_cast<uintptr_t>(&va);
+        if (usr::ring_call(ring, q) != 0) return 2;
+    }
+    const int32_t id = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 1024u * 1024u, 0, 1));
+    const int32_t other = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 1024u * 1024u, 0, 1)); // no bus address
+    if (id <= 0 || other <= 0) return 3;
+    abi::Sqe pin = usr::make_sqe(abi::OpCode::kDmaAlloc, static_cast<uint32_t>(id), 0, 4096u, 1u, 1);
+    pin.aux[0] = reinterpret_cast<uintptr_t>(&pa);
+    if (usr::ring_call(ring, pin) != 0) return 4;
+    if (how == 0 && dma_keep(ring, bdf, false) != 0) return 5;
+    if (write(ready, &up, 1) != 1) return 6;
+    while (how == 2) sleep(1);
+    return 0;
+}
+
+// A device that nobody stopped keeps the memory of its driver until the next driver says that it stands still.
+bool dma_memory_stays() {
+    char row[4096];
+    const int fd = open("/dev/pci", O_RDONLY);
+    size_t len = 0;
+    for (ssize_t n; fd >= 0 && (n = read(fd, row + len, sizeof(row) - 1 - len)) > 0;) len += static_cast<size_t>(n);
+    if (fd >= 0) close(fd);
+    row[len] = 0;
+    const char* const at = strstr(row, kTestDev);
+    if (!at || at - row < 7) return printf("[tasktest] dma memory: no test device, skipped\n"), true;
+    const auto hex = [&](int i) { return strtoul((const char[]){at[i], at[i + 1], 0}, nullptr, 16); };
+    const uint32_t bdf = abi::pci_encode_bdf(static_cast<uint8_t>(hex(-7)), static_cast<uint8_t>(hex(-4)), static_cast<uint8_t>(at[-1] - '0'));
+    static abi::IoRing ring;
+    usr::ring_init(ring);
+    bool ok = dma_keep(ring, bdf, false) == abi::kErrPerm; // not its driver
+    const unsigned before = free_pages();
+    static constexpr int kHow[] = {1, 2, 1, 2, 0, 0, 1, 0};
+    for (const int how : kHow) {
+        int bound[2], ready[2];
+        if (pipe(bound) != 0 || pipe(ready) != 0) return false;
+        const pid_t driver = fork(); // without the rights of this process
+        if (driver == 0) close(bound[1]), _exit(dma_driver(bdf, how, bound[0], ready[1]));
+        close(bound[0]), close(ready[1]);
+        char up = 0;
+        int st = -1;
+        const bool runs = driver > 0 && usr::pci_bind(ring, at - 7, "tasktest", static_cast<uint32_t>(driver)) >= 0 &&
+                          write(bound[1], &up, 1) == 1 && read(ready[0], &up, 1) == 1;
+        close(bound[1]), close(ready[0]);
+        if (runs && how == 2) kill(driver, SIGKILL);
+        if (driver < 0 || waitpid(driver, &st, 0) != driver) return false;
+        const unsigned kept = dma_kib(), want = how == 0 ? 0 : kDmaKib;
+        if (kept != want || (how != 2 && st != 0)) printf("[tasktest] dma memory: %u KiB kept after %d, status 0x%x FAILED\n", kept, how, static_cast<unsigned>(st)), ok = false;
+    }
+    const unsigned after = free_pages();
+    if (after + 256u < before) printf("[tasktest] dma memory: %u free pages, then %u FAILED\n", before, after), ok = false;
+    printf("[tasktest] dma memory of a driver that did not stop its device %s\n", ok ? "ok" : "FAILED");
+    return ok;
+}
+
 // Runs a test in a process of its own and ends one that takes too long.
 bool in_time(const char* name, bool (*test)()) {
     const pid_t pid = fork();
@@ -447,6 +567,7 @@ bool in_time(const char* name, bool (*test)()) {
 
 // tasktest [tasks]
 extern "C" int main(int argc, char** argv) {
+    if (argc > 1 && !strcmp(argv[1], "super")) return dma_memory_stays() ? 0 : 1;
     const unsigned n = argc > 1 ? static_cast<unsigned>(strtoul(argv[1], nullptr, 0)) : 150u;
     pid_t* pid = static_cast<pid_t*>(calloc(n ? n : 1u, sizeof(pid_t)));
     char want[256];
@@ -498,7 +619,7 @@ extern "C" int main(int argc, char** argv) {
     unlink(kFile);
     const bool shared = busy_tasks_share(), answered = answers_beside_busy_tasks(), slept = idle_cpus_sleep();
     const bool exact = short_sleeps(), lazy = lazy_wait_ends();
-    const bool own = in_time("timeouts", own_timeouts), statuses = in_time("exit statuses", exit_statuses);
+    const bool data = in_time("data page", forks_keep_data), own = in_time("timeouts", own_timeouts), statuses = in_time("exit statuses", exit_statuses);
     const bool itself = in_time("signals", signals_to_itself), stopped = in_time("servers stop", servers_stop);
-    return made == n && up == n && good == n && none_left && shared && answered && slept && exact && lazy && own && statuses && itself && stopped ? 0 : 1;
+    return made == n && up == n && good == n && none_left && shared && answered && slept && exact && lazy && data && own && statuses && itself && stopped ? 0 : 1;
 }

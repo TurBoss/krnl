@@ -206,7 +206,7 @@ HwShader* shader_create(Device& d, const gpu::shader::Module& ir, const eu::CgOp
     if (!s) return no(d, "out of memory"), nullptr;
     const char* err = nullptr;
     eu::CgOptions o = options;
-    o.gen = eu::gen_for(verx10(d));
+    o.gen = eu::gen_for(verx10(d)), o.cs_threads = hw_caps(d).cs_threads;
     bool lower = false;
     for (const gpu::shader::Inst& i : ir.code) lower |= i.op == gpu::shader::Op::kTg4 && !hw_caps(d).gather;
     gpu::shader::Module low;
@@ -221,7 +221,7 @@ HwShader* shader_create(Device& d, const gpu::shader::Module& ir, const eu::CgOp
         return nullptr;
     }
     s->size = s->prog.code.size() * 4;
-    if (!kernel_alloc(d, *s)) {
+    if (!kernel_alloc(d, *s) && !(shaders_trim(d, 0) && kernel_alloc(d, *s))) {
         d.log("render: no kernel memory for shader bytes ", s->size);
         (void)no(d, "no kernel memory");
         gpu::destroy(s);
@@ -234,11 +234,25 @@ HwShader* shader_create(Device& d, const gpu::shader::Module& ir, const eu::CgOp
     return s;
 }
 
-void shader_destroy(Device& d, HwShader* s) {
+void shader_destroy(HwShader* s) {
     if (!s) return;
-    (void)render_idle(d); // the kernel may still execute
     s->chunk->heap.release(s->ksp, s->size);
     gpu::destroy(s);
+}
+
+void fence_hook(Device& d) {
+    FbDev& b = fbdev(d);
+    // The last request of either engine; a reset completes what it took
+    b.hw_fence = [](FbDev* self) {
+        Device& dv = dev(self);
+        if (dv.r3d) (void)draws_submit(dv);
+        return uint64_t{dv.bcs ? request_seqno(*dv.bcs) : 0u} << 32 | (dv.rcs ? request_seqno(*dv.rcs) : 0u);
+    };
+    b.hw_fence_passed = [](FbDev* self, uint64_t token) {
+        Device& dv = dev(self);
+        return (!dv.rcs || engine_poll(*dv.rcs, static_cast<uint32_t>(token))) &&
+               (!dv.bcs || engine_poll(*dv.bcs, static_cast<uint32_t>(token >> 32)));
+    };
 }
 
 void work_hook(Device& d) {

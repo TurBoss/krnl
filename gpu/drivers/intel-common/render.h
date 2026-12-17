@@ -6,6 +6,7 @@
 
 #include "device.h"
 #include "core/pipe.h"
+#include "drivers/common/shader_cache.h"
 #include "drivers/intel-xe/eu/cg.h"
 
 namespace fb::INTEL_NS {
@@ -36,6 +37,8 @@ struct HwCaps {
     bool sample_shading = false; // eu::CgOptions::per_sample and what else programs take from single samples
     bool bptc = false;           // BC6H and BC7 textures
     bool multi_viewport = false; // several viewports, vertex shaders write the layer and viewport index
+    uint32_t cs_threads = eu::kMaxCsThreads; // most of a workgroup
+    bool cs_indirect = true;     // the GPU reads the counts of indirect dispatches
     bool gs_streams = false;     // geometry programs write stream output, vertices are URB entries of their own
 };
 const HwCaps& hw_caps(const Device& d); // of each driver
@@ -195,7 +198,7 @@ struct ComputeSetup {
     uint32_t groups[3] = {};
     uint64_t indirect = 0;         // GPU address of the counts when set
     uint32_t local_size[3] = {1, 1, 1}, shared_bytes = 0;
-    uint32_t driver[1 + eu::kMaxImageUnits][4] = {}; // eu::kDriverCb
+    uint32_t driver[eu::kCsSizes + eu::kMaxBufs / 4][4] = {}; // eu::kDriverCb: workgroup counts, images, sizes of storage buffers
     struct ImageSurf {
         uint32_t bti = 0;
         HwSurf surf; // format 0 with pitch 1: RAW buffer
@@ -251,7 +254,7 @@ struct UrbRows {
     bool holds(const UrbRows& r) const { return vs >= r.vs && gs >= r.gs; }
 };
 inline constexpr uint32_t kMaxGsRows = 512;
-enum ScratchStage : uint32_t { kScratchVs, kScratchFs, kScratchGs, kScratchCs, kScratchStages };
+enum ScratchStage : uint32_t { kScratchVs, kScratchFs, kScratchGs, kScratchCs, kScratchShared, kScratchStages }; // kScratchShared: Gfx6
 inline constexpr uint32_t kCsThreads = 112 * 6; // per dual subslice (Mesa intel_device_info.c)
 
 // Consecutive draws into the same targets share a batch that is submitted when anything else needs the engine.
@@ -281,6 +284,7 @@ struct Render {
     gpu::Vec<Pending> pending; // in submission and arena order, entries before pending_first are done
     size_t pending_first = 0;
     gpu::Vec<KernelChunk*> kernels; // instruction memory, grows by chunks
+    ShaderCache shaders;            // those of the pipe hooks
     gpu::Vec<Shadow*> shadows;
     uint32_t serial = 0;
     HwShader* empty_fs = nullptr; // bound when the pipe state has no fragment shader
@@ -317,7 +321,8 @@ bool gpu_idle(Device& d);                    // both engines idle
 bool engine_order(Device& d, Engine& next);  // waits for the other engine before work on `next`
 
 HwShader* shader_create(Device& d, const gpu::shader::Module& ir, const eu::CgOptions& o);
-void shader_destroy(Device& d, HwShader* s);
+void shader_destroy(HwShader* s); // the GPU must be done with it
+bool shaders_trim(Device& d, size_t bytes); // frees unused shaders of the cache until they hold no more; false: nothing freed
 
 // render_state.cc: full pipeline state and the draw command of one DrawSetup
 // next: follows another draw into the same targets in this batch, the state they share is kept
@@ -427,6 +432,7 @@ bool clock_read(Device& d, uint64_t& ticks); // valid bits as in stored timestam
 
 // render_query.cc
 void query_hook(Device& d);
+void fence_hook(Device& d); // gpu-srv releases memory and shaders later instead of waiting
 void work_hook(Device& d); // what gpu-srv needs to tell clients about lost work
 bool slot_alloc(Device& d, QuerySlot& s); // 16 bytes of GPU and CPU visible memory, returned to Render::qfree
 void timestamp(Device& d, Batch& b, uint64_t addr); // render_state.cc: stores the time the commands before it completed

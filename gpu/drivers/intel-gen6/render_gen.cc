@@ -14,18 +14,26 @@ const StateGen& gen(const Device& d) { return d.snb() ? kState60 : kState75; }
 
 const HwCaps& hw_caps(const Device& d) {
     static constexpr HwCaps kGen75 = {.samples = 1 | 4 | 8, .system_copies = true, .polygon_ids = false, .raw_images = true};
+    constexpr uint32_t kGt1Threads = 24, kGt2Threads = 60; // PRM volume 1 part 1, 3.2.1
     // crocus_screen.c, genxml field widths; a vertex URB entry has at most 5 x 128 bytes
     static constexpr HwCaps kGen60 = {
         .max_dim = 8192, .max_layers = 512, .max_pitch = 1u << 17, .max_vs_rows = 10,
         .max_units = 16, .max_tiled_bytes = 8, .samples = 1 | 4,
         .cube_arrays = false, .surface_swizzle = false, .copy_consts = false, .system_copies = true,
         .any_restart = false, .zs_combined = true, .logic_int = false, .gather = false, .ms_blocks = true,
-        .compute = false, .polygon_ids = false, .gs_streams = true,
+        .polygon_ids = false, .cs_threads = kGt2Threads, .cs_indirect = false, .gs_streams = true,
     };
-    return d.snb() ? kGen60 : kGen75;
+    static constexpr HwCaps kGen60Gt1 = [] {
+        HwCaps c = kGen60;
+        c.cs_threads = kGt1Threads;
+        return c;
+    }();
+    return !d.snb() ? kGen75 : d.chip->gt == 1 ? kGen60Gt1 : kGen60;
 }
 
 bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows& rows) { return gen(d).draw(d, b, s, next, rows); }
+
+bool emit_compute(Device& d, Batch& b, const ComputeSetup& s) { return d.snb() ? compute60(d, b, s) : compute75(d, b, s); }
 
 void emit_finish(Batch&) {} // the fence behind every batch flushes
 
@@ -49,13 +57,14 @@ bool emit_store(Device& d, Batch& b, uint64_t va, uint64_t pitch, const void* da
 }
 
 // Grows a stage's scratch memory to what a program needs, before its batch is built. Compute threads find theirs by subslice,
-// 16 units in it and 8 threads in a unit, whether they exist or not (WaCSScratchSize), and have 2 KiB at least.
+// 16 units in it and 8 threads in a unit, whether they exist or not (WaCSScratchSize), and have 2 KiB at least. On Gfx6 it is
+// the same without subslices, and shared memory is a part for each workgroup that can run at the same time.
 bool scratch_grow(Device& d, ScratchStage k, uint32_t need) {
     Render& r = *d.r3d;
     if (need <= r.scratch_thread[k]) return true;
     uint32_t threads[kScratchStages] = {}, bytes = k == kScratchCs ? 2048 : 1024;
     gen(d).threads(d, threads);
-    threads[kScratchCs] = 128u * subslices(d);
+    threads[kScratchCs] = d.snb() ? eu::kCsScratchSlots : 128u * subslices(d), threads[kScratchShared] = hw_caps(d).cs_threads;
     while (bytes < need) bytes *= 2;
     if (r.scratch[k]) {
         if (!gpu_idle(d)) return false;

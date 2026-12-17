@@ -67,12 +67,6 @@ bool ps2_acked(uint8_t aux) {
     }
     return false;
 }
-
-bool ps2_irq_came(abi::IoRing& ring, uint32_t irq) {
-    int32_t r = abi::kErrAgain;
-    while (r == abi::kErrAgain) r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqWait, irq, 0, 0, 20u, 123));
-    return r > 0;
-}
 #endif
 
 struct Ps2Dev {
@@ -83,6 +77,8 @@ struct Ps2Dev {
     uint8_t mouse_pkt[3]{};
     uint8_t mouse_idx = 0;
     uint8_t mouse_btns = 0;
+    // Set while a device has answered and its interrupt has not been seen: until then it is polled.
+    bool kbd_silent = false, mouse_silent = false;
 };
 
 Ps2Dev g_ps2{};
@@ -176,18 +172,19 @@ void ps2_feed_mouse_byte(HidDev* self, uint8_t b, const EventSink& sink) {
 void ps2_poll_hw(HidDev* self, abi::IoRing& ring, const EventSink& sink) {
 #if defined(__i386__) || defined(__x86_64__)
     if (!self->hw_present) return;
-    if (self->kbd_irq != 0) {
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqPoll, self->kbd_irq, 0, 0, 0, 121));
-    }
-    if (self->mouse_irq != 0) {
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqPoll, self->mouse_irq, 0, 0, 0, 122));
-    }
+    auto* d = reinterpret_cast<Ps2Dev*>(self);
+    auto take = [&](uint32_t irq, bool& silent) {
+        if (irq && usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqPoll, irq, 0, 0, 0, 121)) > 0) silent = false;
+    };
+    take(self->kbd_irq, d->kbd_silent);
+    take(self->mouse_irq, d->mouse_silent);
+    self->poll_ms = d->kbd_silent || d->mouse_silent ? 10u : 0u;
     for (int limit = 0; limit < 32; ++limit) {
         const uint8_t st = inb(kPs2Stat);
         if (st == 0xFFu || (st & 0x01u) == 0) break;
         const uint8_t data = inb(kPs2Data);
         if ((st & 0xC0u) != 0) {
-            reinterpret_cast<Ps2Dev*>(self)->mouse_idx = 0;
+            d->mouse_idx = 0;
             continue; // Discard parity/timeout error byte and resync mouse packet
         }
         if ((st & 0x20u) != 0) {
@@ -242,8 +239,8 @@ HidDev* probe_ps2(abi::IoRing& ring) {
             }
         }
     }
-    // Sends 0xF4 (enable scanning or data reporting). A device that answers without its interrupt has to be polled.
-    auto enable = [&](uint32_t irq, uint8_t aux) {
+    // Sends 0xF4 (enable scanning or data reporting). The answer also raises the interrupt, which poll_hw looks for.
+    auto enable = [&](uint32_t irq, uint8_t aux, bool& silent) {
         if (irq) (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqPoll, irq, 0, 0, 0, 121));
         if (!ps2_wait_in_clear()) return;
         if (aux) {
@@ -251,10 +248,10 @@ HidDev* probe_ps2(abi::IoRing& ring) {
             if (!ps2_wait_in_clear()) return;
         }
         outb(kPs2Data, 0xF4);
-        if (ps2_acked(aux) && (!irq || !ps2_irq_came(ring, irq))) g_ps2.base.poll_ms = 10;
+        silent = ps2_acked(aux);
     };
-    enable(g_ps2.base.kbd_irq, 0u);
-    enable(g_ps2.base.mouse_irq, 0x20u);
+    enable(g_ps2.base.kbd_irq, 0u, g_ps2.kbd_silent);
+    enable(g_ps2.base.mouse_irq, 0x20u, g_ps2.mouse_silent);
     g_ps2.base.hw_present = true;
 #else
     (void)ring;

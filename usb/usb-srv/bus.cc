@@ -375,7 +375,12 @@ bool hosts_changed() {
 
 void hosts_check() {
     for (Host* h = g_hosts; h; h = h->next) {
-        for (uint32_t p = 0; p < h->hcd->num_ports; ++p) root_port(h, static_cast<uint8_t>(p));
+        bool used = false;
+        for (uint32_t p = 0; p < h->hcd->num_ports; ++p) {
+            root_port(h, static_cast<uint8_t>(p));
+            used |= h->connected[p] != 0u;
+        }
+        if (!used && h->hcd->rest) h->hcd->rest(h->hcd);
     }
     for (Device* d = g_devices; d;) d = d->hub_ports && hub_check(d) ? g_devices : d->next;
 }

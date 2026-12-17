@@ -15,8 +15,8 @@ constexpr Counter kCoreStates[] = {{"c3", 0x3FC}, {"c6", 0x3FD}, {"c7", 0x3FE}, 
 constexpr Counter kEnergy[] = {{"package", 0x611}, {"cores", 0x639}, {"graphics", 0x641}, {}};
 constexpr Counter kEnergyDram[] = {{"package", 0x611}, {"cores", 0x639}, {"graphics", 0x641}, {"dram", 0x619}, {}};
 
-constexpr const char* kLimitsSnb[16] = {"c0", "c2", "c6n", "c6r", "c7", "c7s", nullptr, "none"};
-constexpr const char* kLimitsHsw[16] = {"c0", "c2", "c3", "c6", "c7", "c7s", "c8", "c9", "none"};
+constexpr const char* kLimitsSnb[16] = {"c0", "c2", "c6n", "c6r", "c7", "c7s", nullptr, "unlimited"};
+constexpr const char* kLimitsHsw[16] = {"c0", "c2", "c3", "c6", "c7", "c7s", "c8", "c9", "unlimited"};
 
 constexpr PowerModel kModels[] = {
     {0x62A, kStatesC7, kCoreStates, kEnergy, kLimitsSnb},      // Sandy Bridge

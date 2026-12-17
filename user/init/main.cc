@@ -105,18 +105,22 @@ int32_t find_live_pid(abi::IoRing& ring, const char* name, int32_t known) {
 }
 
 // A server may have to leave its device at rest first; without a handler for the signal it ends at once.
-void stop_service(abi::IoRing& ring, int32_t pid) {
+// False when it still runs: another one must not be started beside it.
+bool stop_service(abi::IoRing& ring, const char* name, int32_t pid) {
     constexpr uint32_t kLimitMs = 5000, kStepMs = 10; // longer than a GPU driver waits for a lock-up
     const auto id = static_cast<uint32_t>(pid);
+    const auto ended = [&] {
+        for (uint32_t ms = 0; ms < kLimitMs; ms += kStepMs) {
+            const int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, id, 0, 0, abi::kWaitNoHang, 25));
+            if (r >= 0 || (r != abi::kErrAgain && find_live_pid(ring, name, pid) != pid)) return true; // not all are children
+            usr::sleep_ms(ring, kStepMs);
+        }
+        return false;
+    };
     (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSignal, id, 0, 0, abi::kSigTerm, 24));
-    for (uint32_t ms = 0; ms < kLimitMs; ms += kStepMs) {
-        const int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, id, 0, 0, abi::kWaitNoHang, 25));
-        if (r >= 0) return;
-        if (r != abi::kErrAgain) break;
-        usr::sleep_ms(ring, kStepMs);
-    }
+    if (ended()) return true;
     (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kKill, id, 0, 0, 0, 24));
-    (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kWait, id, 0, 0, 0, 25), 200);
+    return ended();
 }
 
 void supervise_core_svcs(abi::IoRing& ring, ManagedSvc svcs[5], uint32_t& restarts) {
@@ -154,7 +158,7 @@ void supervise_daemon(abi::IoRing& ring, ManagedSvc& d, uint32_t& restarts) {
     const int32_t w = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(d.pid), 0, 0, 1u, 34));
     if (w == abi::kErrAgain || w < 0) return;
     d.pid = -1;
-    if (w == 0 || ++d.crash_count > kMaxCrashRestarts) return;
+    if (w == 0 || d.gave_up || ++d.crash_count > kMaxCrashRestarts) return;
     d.pid = spawn_with_caps(ring, d.name, d.caps, abi::kSpawnServer);
     ++restarts;
 }
@@ -438,8 +442,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             sleep_ms(ring, 500u);
                         }
                         const int32_t live_pid = find_live_pid(ring, svcs[i].name, svcs[i].pid);
-                        if (live_pid >= 0) {
-                            stop_service(ring, live_pid);
+                        if (live_pid >= 0 && !stop_service(ring, svcs[i].name, live_pid)) {
+                            failed = true;
+                            break;
                         }
                         svcs[i].exited_clean = false;
                         svcs[i].gave_up = false;
@@ -462,6 +467,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             }
                             const uint32_t fl = ((daemons[i].caps & abi::kCapServer) != 0) ? abi::kSpawnServer : 0u;
                             daemons[i].pid = spawn_with_caps(ring, daemons[i].name, daemons[i].caps, fl);
+                            daemons[i].gave_up = false;
                         }
                         break;
                     }
@@ -472,10 +478,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     if (str_eq(daemons[i].name, target)) {
                         if (daemons[i].pid >= 0) {
                             const int32_t live_pid = find_live_pid(ring, daemons[i].name, daemons[i].pid);
-                            if (live_pid >= 0) {
-                                stop_service(ring, live_pid);
-                            }
-                            daemons[i].pid = -1;
+                            failed = live_pid >= 0 && !stop_service(ring, daemons[i].name, live_pid);
+                            if (failed) daemons[i].gave_up = true; // its late end is no crash
+                            else daemons[i].pid = -1;
                         }
                         break;
                     }
@@ -538,20 +543,18 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                                    static_cast<uint32_t>(efd), 0, 0, 0, 29));
                                 // The running one stops only when the new one is complete in memory.
                                 ok = ok && !__builtin_memcmp(elf_buf, "\177ELF", 4);
+                                if (ok && daemons[i].pid >= 0) {
+                                    const int32_t live_pid = find_live_pid(ring, daemons[i].name, daemons[i].pid);
+                                    ok = live_pid < 0 || stop_service(ring, daemons[i].name, live_pid);
+                                }
                                 if (ok) {
-                                    if (daemons[i].pid >= 0) {
-                                        const int32_t live_pid = find_live_pid(ring, daemons[i].name, daemons[i].pid);
-                                        if (live_pid >= 0) {
-                                            stop_service(ring, live_pid);
-                                        }
-                                        daemons[i].pid = -1;
-                                    }
                                     const uint32_t sfl = abi::kSpawnElfBuf |
                                         (((daemons[i].caps & abi::kCapServer) != 0) ? abi::kSpawnServer : 0u);
                                     abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, daemons[i].caps,
                                                                 reinterpret_cast<uintptr_t>(elf_buf),
                                                                 static_cast<uint32_t>(total), sfl, 30);
                                     daemons[i].pid = usr::ring_call(ring, sp);
+                                    daemons[i].gave_up = false;
                                     failed = daemons[i].pid < 0;
                                 }
                             } else if (efd >= 0) {

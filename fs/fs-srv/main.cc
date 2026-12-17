@@ -150,12 +150,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     char motd[128];
     size_t motd_len = 0;
-    char version[128];
-    size_t version_len = 0;
     char ls_buf[192];
     size_t ls_len = 0;
     for (size_t i = 0; i < sizeof(motd); ++i) motd[i] = 0;
-    for (size_t i = 0; i < sizeof(version); ++i) version[i] = 0;
     for (size_t i = 0; i < sizeof(ls_buf); ++i) ls_buf[i] = 0;
 
     // Scan multi-sector USTAR archive on /dev/blk0.
@@ -192,10 +189,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (read_blk_sector(ring, blk_fd, static_cast<uint32_t>(shm_id), sector + 1)) {
                 copy_line(motd, sizeof(motd), &motd_len, shm_buf, fsize);
             }
-        } else if (name_matches(entry_name, "etc/version") && fsize > 0) {
-            if (read_blk_sector(ring, blk_fd, static_cast<uint32_t>(shm_id), sector + 1)) {
-                copy_line(version, sizeof(version), &version_len, shm_buf, fsize);
-            }
         }
         sector += 1 + data_sectors;
     }
@@ -206,21 +199,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         for (size_t i = 0; i < motd_len; ++i) motd[i] = kDefault[i];
         motd[motd_len] = '\0';
     }
-    if (version_len == 0) {
-        static constexpr char kDefVer[] = "krnl-fallback";
-        version_len = sizeof(kDefVer) - 1;
-        for (size_t i = 0; i < version_len; ++i) version[i] = kDefVer[i];
-        version[version_len] = '\0';
-    }
     if (ls_len == 0) {
-        static constexpr char kDefLs[] = "etc/motd etc/version (fallback)";
+        static constexpr char kDefLs[] = "etc/motd (fallback)";
         ls_len = sizeof(kDefLs) - 1;
         for (size_t i = 0; i < ls_len; ++i) ls_buf[i] = kDefLs[i];
         ls_buf[ls_len] = '\0';
     }
 
     static constexpr char kMotdPath[]    = "/etc/motd";
-    static constexpr char kVerPath[]     = "/etc/version";
     static constexpr char kLsPath[]      = "/fs/ls";
     static constexpr char kCachePath[]   = "/fs/cache";
     static constexpr char kStatfsPath[]  = "/fs/statfs";
@@ -230,9 +216,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     const int32_t ep_motd   = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                                  reinterpret_cast<uintptr_t>(kMotdPath),
                                                                  sizeof(kMotdPath) - 1, 0, 102));
-    const int32_t ep_ver    = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
-                                                                 reinterpret_cast<uintptr_t>(kVerPath),
-                                                                 sizeof(kVerPath) - 1, 0, 103));
     const int32_t ep_ls     = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                                  reinterpret_cast<uintptr_t>(kLsPath),
                                                                  sizeof(kLsPath) - 1, 0, 104));
@@ -948,10 +931,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             char cache_buf[80];
             const char* src = motd;
             size_t src_len = motd_len;
-            if (static_cast<int32_t>(msg.reserved) == ep_ver) {
-                src = version;
-                src_len = version_len;
-            } else if (static_cast<int32_t>(msg.reserved) == ep_ls) {
+            if (static_cast<int32_t>(msg.reserved) == ep_ls) {
                 src = ls_buf;
                 src_len = ls_len;
             } else if (static_cast<int32_t>(msg.reserved) == ep_cache) {

@@ -55,6 +55,9 @@ inline constexpr uint32_t kDevMapPciCfgWrite = 10; // aux[0]=bdf, aux[1]=offset 
 inline constexpr uint32_t kDevMapEhciHandoff = 11; // aux[0]=bdf, aux[1]=EECP
 inline constexpr uint32_t kDevMapPciIntx     = 12; // aux[0]=bdf: MSI/MSI-X off, INTx on; returns the INTx IrqId
 inline constexpr uint32_t kDevMapPciRoutes   = 15; // addr/len=PciIrqRoute[]: all INTx routes, in place of earlier ones (kCapSuper)
+// aux[0]=bdf, from its driver: the device does no DMA now, which frees the memory kept from an earlier driver. For devices that
+// ignore the bus master bit, aux[1]=1: if the caller ends before it calls again with 0, its DMA memory is kept until the next call.
+inline constexpr uint32_t kDevMapPciDmaKeep  = 16;
 
 // Where the INTx pin of a device ends. Bridges without routes for their bus pass the pins of their devices on.
 struct PciIrqRoute {

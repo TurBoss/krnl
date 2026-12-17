@@ -53,11 +53,15 @@ Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt
 - It is checked when somebody waits for a fence or polls one, and by `rest_hook` while work is unfinished. `recover()` names
   the request that hung and the last one that was lost; see "GPU resets" in `gpu-3d-interface.md`.
 - The kernel ends a call to the server after 5 s. libGL and libvk poll a fence before they read pixels, textures, buffers
-  or query results, so longer draws are fine. Deleting a shader behind one still waits in the server.
+  or query results, so longer draws are fine.
 - After a reset the ring runs before the setup commands of the engine go in, then drawing goes on (`rcs: restarted`).
 - The GT clock is RP0 from a submission until gpu-srv had no request for 50 ms and both engines are done, then RPn.
 - Then the GT may sleep (RC6). The first access to a GT register takes forcewake (`Device::wake`), `rest_hook` releases
   it. No state of the pipeline is kept, so the next command is preceded by the setup of the engine again.
+- Shaders and buffers that a client gives back are released when the fence of the work queued by then has passed
+  (`fence_hook()`), by the next request or 50 ms after the last one. The server waits for the GPU only when it needs their
+  memory. MacBook Air, a client that uses and deletes 32 programs while another one draws a second at a time: 2.9 ms for each
+  and 3.7 ms at most, before 121 and 985 ms. Writes to buffers and textures still wait for the GPU.
 - GTT entries, display registers, fences in memory and the residency counter (`0x138108`) do not wake the GT. The
   timestamp runs on in RC6 on Sandy Bridge.
 - `/dev/fb0/ctl` shows `gt_mhz` (only while awake), `gt_request_mhz` and `rc6_ms`. Written there, `set clock_saving 0`
@@ -68,8 +72,9 @@ Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt
 - Up to Gen7 the ring to the cache and the memory runs at the clock of the CPUs, which is low while they wait for the GT.
   `clock_floor` tells the power controller the lowest CPU clock for each GT clock. A 1024x768 clear on the MacBook Air
   went from 1.40 to 1.29 ms on the GPU. `set clock_floor 0` turns it off; it starts off on Haswell, too.
-- `set watermarks 1` lets the memory refresh itself while the display reads from its FIFO (`watermark.cc`, Sandy Bridge with
-  one pipe and no scaling). It is off by default. `underrun=1` in the status line: the FIFO ran empty since then.
+- `set watermarks 1` lets the memory refresh itself while the display reads from its FIFO (`watermark.cc`, with
+  one pipe and no scaling). It is off by default. `underrun=1` in the status line: the FIFO ran empty since then. The firmware
+  of the Surface Pro 3 leaves these levels off; on Haswell the code has run only against registers in memory so far.
 - Writes to GT registers (below `0x40000`) pass a queue that drops them when it is full. `Device::wr` waits for room.
 
 ## Blitter (`blt.cc`)
@@ -137,7 +142,7 @@ per command. Larger payloads corrupted terminal text on HD 3000. Wider rows use 
 | 2dsuite | 2195 passed, nothing on the CPU (`draw_sw=0`) |
 | glsuite, gltest | 101 and 30 passed, no draw or blit on the CPU (`pipe_sw=0`) |
 | vksuite | 1336 checks, 0 failures, 59 dispatches on the GPU (`cs_sw=0`) |
-| piglit, every fourth test, multisampling, geometry shaders and OpenGL 3.3 (2102), commit 578782e3 | 1886 pass, 208 skip, 4 warn, 4 fail: `large-float-texture` |
+| piglit, every fourth test, multisampling, geometry shaders and OpenGL 3.3 (2102), commit b753d612 with RC6 | 1887 pass, 207 skip, 4 warn, 4 fail: `large-float-texture` |
 | piglit, depth and stencil blits, copies and mipmaps (221), commit a72d48fa | 189 pass, 32 skip, no blit on the CPU |
 | piglit, viewport, scissor, clip, line and 3D texture tests (293), older | 252 pass, 37 skip, 4 fail |
 
@@ -175,9 +180,9 @@ What differs from Gen7.5:
 - The hardware has no geometry shader instances: the invocations run in a loop of one thread and collect their vertices in
   scratch memory. Together they may emit up to 1024, the most primitives FF_SYNC counts for a thread (Sandy Bridge PRM,
   volume 4 part 2, 2.4.4.1). Above that the draw runs in software, counted as `geometry shader invocations`.
-- Compute shaders run in software because nobody wrote that part, not because the hardware cannot. The PRM documents
-  threads through the media pipeline, 16 barriers and atomics on buffers with the old value returned. There is no shared
-  local memory, no typed image access, no write below 32 bits and no `GPGPU_WALKER`. Mesa has compute from Gfx7 on.
+- Compute shaders of Sandy Bridge run through the media pipeline, too (`render_compute60.cc`). The PRM documents threads,
+  16 barriers and atomics on buffers with the old value returned. There is no shared local memory, no typed image access, no
+  write below 32 bits and no `GPGPU_WALKER`. Mesa has compute from Gfx7 on.
   Measured with a probe on the MacBook Air, one `MEDIA_OBJECT` a thread:
   - All 13 atomic operations from 480 lanes on one dword: old values and result are those of one order of the operations.
   - Barriers of 8 and 48 threads, eight in a row: no thread went on early. Without them 375 of 384 checks were early.
@@ -188,9 +193,29 @@ What differs from Gen7.5:
   - Shared memory in a buffer, a part for each barrier id: writes, an atomic counter and reads of all other threads' values
     between barriers, up to 200 groups of 8 in 6 parts and 40 groups of 48 in one. No value was wrong.
   - Between the draws of a 3D program, 120 times: its picture stayed the same to the pixel.
-  - A workgroup of 60 threads, all the hardware has, did not end twice, each time the first such group after a load of the
-    driver. After the engine reset 11 of 11 ended, and in an earlier probe all did. The cause is not known. It would fit a
-    thread slot that stays taken until a reset: groups of 48 do not notice it, and the driver did not reset at its start then.
+  - A workgroup of 60 threads, all a GT2 has (12 units of 5, a GT1 has 6 of 4: PRM volume 1 part 1, 3.2.1), did not end twice,
+    each time the first such group after a load of the driver. Since the driver resets the engine at its start, 36 of 36
+    ended in three loads.
+  - After draws, workgroups with a barrier and 52 threads or more never ended, 50 did. Unit numbers in `sr0.0` showed that
+    unit 0 of both rows got no media threads. Sleep in RC6, the clock, an engine reset and `3DSTATE_VS` or `3DSTATE_WM` made no
+    difference, an empty `3DSTATE_GS` did: all 12 units run threads after it. The state that draws leave keeps the units,
+    although it enables no GS. The driver sends an empty one ahead of the media pipeline. Probably the groups of 60 that did
+    not end after a load had the same cause, the state of the driver before; that was not checked.
+    Draws do not get faster with an empty `3DSTATE_GS`: 39.0 ms for pixels and 6.45 ms for vertices with a long loop, both ways.
+  - Threads start with 16 lanes on, dispatch mask `0xffff`. Instructions for lanes 16 to 31 were executed, too, although
+    the mask has no bits for them. Programs of 32 lanes were not tried. Programs of 8 lanes have to switch lanes 8 to 15 off:
+    a loop that only the lower 8 had left never ended.
+  - Constants of `MEDIA_CURBE_LOAD` come behind `g0`, the inline data behind them.
+  - A read of one OWORD block from a null surface never returns, the engine locks up, with the formats `R8G8B8A8_UNORM` and
+    `R32_UINT`. The PRM says that it returns zeros.
+  - The scratch space of `MEDIA_VFE_STATE` counts in KB, 4, 8 and 12 for the codes 3, 7 and 11. Its slots are numbered up to 71
+    with 48 threads allowed, and they are not free again after a thread has ended: after the first 72, nearly all threads of
+    a workgroup got slot 71, also in later batches. The end message was the one of the PRM. So this space is not used.
+    Unit and thread number in `sr0.0` are different for all threads that run at the same time, 60 of 60 below 128. Programs
+    find their part of the scratch memory with them.
+  - Writes of 64 dwords, a fence, a barrier, reads of another thread's: no old data with a read of the same or another surface
+    as the fence nor with the commit bit, 4 runs of 20 workgroups of 48 each. But the runs without any fence had none either,
+    so this does not show that a fence is needed or which one works.
   - 3D to media and back takes 1.9 µs, 2.3 µs with a thread, the same flushes alone 1.2 µs, without setting 3D state again.
   - Data port messages have to have a header, as the PRM says: without it writes are lost and replies never come. It is
     `g0` with dword 2 cleared. A media thread has its barrier id (bits 27:24) and interface descriptor (8:4) there, the
@@ -198,7 +223,17 @@ What differs from Gen7.5:
     such writes are dropped, with absolute addresses they hit other memory; the machine stopped in a run that did that.
   - An engine reset ends a thread that never ends, and the test suites pass after it.
 
-  Open: indirect dispatch, the group of 60 after a reset at the start, push constants by `MEDIA_CURBE_LOAD`.
+  The shader compiler builds such threads (`eu/compute60.cc`, payload in `eu/cg.h`), the driver starts one `MEDIA_OBJECT` for
+  each. Workgroups have at most 60 threads on a GT2 and 24 on a GT1, so 960 and 384 invocations with 16 lanes; larger ones are
+  refused when the pipeline is made. OpenGL asks for 1024, so `GL_ARB_compute_shader` must not be announced. GT1 ran in the
+  host test only. What the programs rely on beyond the probe:
+  - Accesses of a thread are processed in order (PRM volume 4 part 1, 3.4), also on different surfaces. A fence is therefore one
+    read whose answer is waited for, before each barrier and at the end of the thread.
+  - Storage buffers that are not bound need a surface of 16 bytes for the fence, and the program knows that they are empty.
+  - Surfaces check sizes in units of 16 bytes. The program compares every access with the size in dwords from the driver.
+  - Shared memory is a part of a buffer, its start comes with the thread. It is not cleared.
+
+  In software so far: indirect dispatches, each by itself (`pipe_dispatch_supported`), and shaders with images.
 - `:uv` immediates do not work, although Mesa lists them for Gfx6: lanes 4 to 7 numbered with one shared the scratch memory
   of lanes 0 to 3. `:v` does, and the encoder refuses `:uv`. Scattered dword messages work for scratch memory, where Mesa
   uses them from Gfx7 on only.
@@ -206,7 +241,7 @@ What differs from Gen7.5:
 - `gl_PrimitiveID` without a geometry shader counts the triangles of quads and polygons (`HwCaps::polygon_ids`). Behind the
   program for stream output it is 0 for triangles, so that program writes the ids itself.
 
-Results on the MacBook Air (`8086:0116`), 1366×768, piglit with commit 9c6176a0, the others with the geometry shader invocations:
+Results on the MacBook Air (`8086:0116`), 1366×768, piglit with commit dd801b8b, the others with the geometry shader invocations:
 
 | Test | Result |
 |---|---|
@@ -214,18 +249,37 @@ Results on the MacBook Air (`8086:0116`), 1366×768, piglit with commit 9c6176a0
 | `gltest` | 30 pass |
 | `glsuite` | 96 pass |
 | `vksuite` | 1166 checks, 0 failures, no draw in software, 59 dispatches in software |
-| piglit, every fourth test, multisampling, geometry shaders and OpenGL 3.3 (2102) | 1744 pass, 348 skip, 4 warn, 6 fail |
+| piglit, every fourth test, multisampling, geometry shaders and OpenGL 3.3 (2102) | 1745 pass, 347 skip, 4 warn, 6 fail |
 
-The failures: `arb_framebuffer_object-blit-scaled-linear` compares the filter with a float calculation and allows less than its
-steps of 1/64. `arb_texture_multisample-large-float-texture` (4 variants): RGBA32F has too many bits to multisample here, the
-array variants need more memory than the pool has, and so does `--fp16`: the test drops the `GL_OUT_OF_MEMORY` it gets.
-`gl-3.3/fb-null-attachment` wants a window of 1920×1080.
+The failures, from the logs of that run unless stated:
+
+- `arb_framebuffer_object-blit-scaled-linear`: up to 4/255 away from a filter calculated in the shader. The filter steps of 1/64
+  were measured with a program of their own (see above). Volumes 1, 2 and 4 of the PRM give no precision, Mesa gives 8 bits for
+  Gfx7 and 8 (`anv_device.c` of hasvk) and nothing for Gfx6. That the steps are the cause here is inferred.
+- `arb_texture_multisample-large-float-texture`: RGBA32F cannot be created with samples, it has too many bits to multisample
+  here. Both `--array` variants report `GL_OUT_OF_MEMORY`. `--fp16` alone reads zeros and reports no error. Inferred from its
+  source: it runs out of memory as well, and `create_float4_tex()` takes the error.
+- `gl-3.3/fb-null-attachment` wants a window of 1920×1080 and fails at x = 1366, the width of the screen.
+
+Haswell passes 140 tests that are skipped here. 54 ask for `GL_ARB_texture_cube_map_array`, 80 for 6 or 8 samples, and
+`blit-mismatched-samples` for more than one sample count. 5 print no reason, by name they want 8 samples.
 
 ## Testing without a reboot
 
-`echo load gpu-srv /nfs/<path>/gpu-srv > /proc/svc` replaces a running `gpu-srv`. The new one stops the engines first.
+`echo load gpu-srv /nfs/<path>/gpu-srv > /proc/svc` replaces a running `gpu-srv`. Init asks the old one to stop first: it shows
+the firmware's framebuffer, gives the engines a second to finish and stops them. The new one stops them again. The wait for a
+draw ends when init asks: under a draw of 30 s on the Surface Pro 3 a `load` took 1.8 and 3.7 s.
+Not tested on Sandy Bridge yet.
 
-Stop all drawing before. After a kill the engines go on and write into memory that has other owners by then. Measured with
-bus mastering still on: 0xffff80ff, the colour of a long draw, was in pages handed out after the kill, and a page table entry had
-reserved bits set. The kernel clears the bus master bit when a loaded driver ends. That does not stop the engines of
-Sandy Bridge, see the measurement above. On Haswell it is not tested.
+Open: a client does not learn that its draw was cut off. Its wait returns without an error; its contexts and buffers are gone
+with the old server, so later GL calls fail with `GL_INVALID_OPERATION` and later Vulkan calls with `VK_ERROR_DEVICE_LOST`.
+libGL does not read the reset status at all, and the new server counts from zero.
+
+A `gpu-srv` that crashes or is killed leaves its engines running, and those of Sandy Bridge and Haswell ignore the bus master
+bit: with the bit cleared, the memory a long draw wrote to still changed in all of 100 samples. Such writes once hit a page table.
+So the kernel keeps the DMA memory of the driver (`kDevMapPciDmaKeep`, see device-model.md) until the next one has stopped the
+engines and the planes show the firmware's framebuffer again.
+
+Measured on the Surface Pro 3 (9ef52ac5) with a `gpu-srv` that ends at once, under a draw of 30 s: the kernel kept 251284 KiB
+and nothing was written into 7.6 GB of other memory, which test processes held and watched for 40 s. The next `gpu-srv`, started at
+once, met a busy render engine, reset it and released the memory. Two crashes in a row left as much free memory as before.

@@ -508,6 +508,8 @@ void test_pictures(CardKind kind, uint32_t rounds) {
                 b.samp.mip = trap ? abi::PipeMipFilter::kNone : static_cast<abi::PipeMipFilter>(rnd(3));
                 if (!trap && one_in(6)) b.samp.wrap[0] = b.samp.wrap[1] = abi::PipeWrap::kClamp, b.samp.min = b.samp.mag, rand_reg(b.samp.border);
                 if (one_in(5) && b.tex.levels > 3) b.tex.base_level = 1, b.tex.max_level = 2;
+                if (!trap && b.samp.wrap[0] != abi::PipeWrap::kClamp && one_in(4)) // always the filter for magnification
+                    b.samp.max_lod = 0, b.samp.min = b.samp.mag == abi::PipeFilter::kLinear ? abi::PipeFilter::kNearest : abi::PipeFilter::kLinear;
             }
             g_notes.clear();
             const fb::mga::Combine m = g400 ? fb::mga::combine_g400(&g_mga.base, *st, units, true) : fb::mga::combine_g200(&g_mga.base, *st, units);

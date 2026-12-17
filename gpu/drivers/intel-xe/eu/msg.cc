@@ -223,6 +223,13 @@ Msg hdc_dword_scattered(bool write, uint8_t bti, uint32_t simd, const Gen& g) {
     if (g.verx10 == 60) return dp6(write ? 11 : 6, ctrl, bti);
     return dp(kSfidDataCache, write ? 11 : 3, ctrl, bti, g, 75);
 }
+Msg hdc_dword_atomic(Atomic op, uint8_t bti, const Gen& g) {
+    if (g.verx10 != 60) return fail(kNoMsg);
+    constexpr int8_t kOp[] = {-1, 8, 9, 10, 6, 2, 3, 0, 1, -1, 12, 11, 5, 4, 7, -1}; // by Atomic
+    const int32_t code = kOp[static_cast<uint32_t>(op)];
+    if (code < 0) return fail("no such atomic operation on Gfx6");
+    return dp6(7, static_cast<uint32_t>(code) | (op == Atomic::kCmpWr ? 1u << 4 : 0), bti); // bit 4: two operands
+}
 Msg hdc_oword_block(bool write, uint8_t bti, uint32_t owords, bool aligned, const Gen& g) {
     const int32_t n = block_code(owords, g);
     if (n < 0 || (write && !aligned)) return fail(kBadSize);
@@ -432,19 +439,19 @@ Msg pixel_interp(Interp mode, uint32_t data, bool noperspective, bool coarse, ui
 }
 
 Msg gateway(Gateway op, const Gen& g) {
-    if (g.verx10 < 70) return fail(kNoMsg);
+    if (g.verx10 < 60) return fail(kNoMsg);
     Msg m;
-    m.sfid = kSfidGateway, m.desc = static_cast<uint32_t>(op);
+    m.sfid = kSfidGateway, m.desc = static_cast<uint32_t>(op) | (g.verx10 < 70 ? 1u << 15 : 0); // counts on n0
     return m;
 }
 
 uint32_t barrier_id_mask(const Gen& g) {
-    if (g.verx10 < 70 || g.verx10 >= 125) return 0;
+    if (g.verx10 < 60 || g.verx10 >= 125) return 0;
     return g.verx10 >= 110 ? 0x7f000000 : g.verx10 >= 90 ? 0x8f000000 : 0x0f000000;
 }
 
 Msg thread_end(const Gen& g) {
-    if (g.verx10 < 70) return fail(kNoMsg);
+    if (g.verx10 < 60) return fail(kNoMsg);
     Msg m;
     m.sfid = g.verx10 >= 125 ? kSfidGateway : kSfidThreadSpawner;
     m.desc = g.verx10 < 110 ? 1u << 4 : 0; // the fixed function unit releases the URB entry
