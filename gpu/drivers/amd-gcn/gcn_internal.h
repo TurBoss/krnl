@@ -1411,6 +1411,8 @@ struct GcnPipeShader {
     uint8_t  clip_dist_mask = 0u;
     uint8_t  pos_exports = 1u; // VS: POS0 and the misc and clip vectors after it
     bool     uses_kill = false;
+    bool     writes_mem = false;  // stores or atomics on storage buffers or images
+    bool     early_depth = false; // FS: Module::early_depth
     bool     writes_depth = false;
     bool     writes_mask = false;    // FS: Sem::kSampleMask output (MRTZ B)
     bool     per_sample = false;     // FS: gpu::shader::per_sample() of the module

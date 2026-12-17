@@ -2077,7 +2077,7 @@ void gcn_emit_static_init(GcnDev* d) {
     pm4_set_context_reg(emit, 0x28AC8u, 0u); // DB_SRESULTS_COMPARE_STATE0
     pm4_set_context_reg(emit, 0x28ACCu, 0u); // DB_SRESULTS_COMPARE_STATE1
     pm4_set_context_reg(emit, kCtxDbEqaa, kGcnDbEqaa);
-    pm4_set_context_reg(emit, kCtxDbShaderControl, (1u << 4) | (1u << 12)); // EARLY_Z_THEN_LATE_Z | EXEC_ON_NOOP
+    pm4_set_context_reg(emit, kCtxDbShaderControl, (1u << 4) | (1u << 12)); // EARLY_Z_THEN_LATE_Z | DEPTH_BEFORE_SHADER
     pm4_set_context_reg(emit, kCtxPaClVsOutCntl, 0u);
     pm4_set_context_reg(emit, 0x28820u, 0u); // PA_CL_NANINF_CNTL
     pm4_set_context_reg(emit, 0x28A00u, 0x04000400u); // PA_SU_POINT_SIZE (128x128 px)

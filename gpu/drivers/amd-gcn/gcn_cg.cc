@@ -936,10 +936,11 @@ struct Cg {
 // Dword c at s0.x + 4c of storage buffer `unit` or shared memory; unaligned or out-of-range dwords read 0 and are not
 // written (gpu::sw compute). Buffers: unaligned lanes move past the V# range (num_records = size & ~3), which drops
 // the access; atomics also mask their result. Shared memory: EXEC holds the lanes inside for each dword.
-// Graphics stages: loads from their kGcnGfxSbufs V#s in the texture table
+// Graphics stages: their kGcnGfxSbufs V#s in the texture table; fragment shaders store and add only for the live
+// pixels, not the helper lanes (r_live, as ACO's exact mode)
 bool Cg::emit_mem(const S::Inst& ins) {
     const S::Op op = ins.op;
-    if (!cs && op != S::Op::kLdG) return false; // graphics stages load from read-only storage buffers
+    if (!cs && op != S::Op::kLdG && op != S::Op::kStG && op != S::Op::kAtomG && op != S::Op::kMemBar) return false;
     if (op == S::Op::kLdImg || op == S::Op::kStImg || op == S::Op::kAtomImg) return emit_img(ins);
     if (op == S::Op::kBarrier || op == S::Op::kMemBar) {
         sopp(kPWait, 0x0070u); // vmcnt(0) lgkmcnt(0)
@@ -967,6 +968,13 @@ bool Cg::emit_mem(const S::Inst& ins) {
         if ((store || atom) && (mask >> c & 1u)) val[c] = src(1, c);
     if (cx) cmp = src(2, 0);
     if (result && !plan_dst(ins.dst, Haz::kNone)) return false;
+    Opd helpers; // the wave's EXEC while a fragment shader's memory write runs without its helper lanes
+    meta.writes_mem |= store || atom;
+    if (fs && (store || atom)) {
+        helpers = R(vreg(Rc::kS, 2, 2));
+        sop1(kSMovB64, helpers, H(kExec));
+        sop2(kSAndB64, H(kExec), H(kExec), R(r_live));
+    }
     const Opd lo = tv(), al = R(vreg(Rc::kS, 2, 2));
     valu(VOp::kAnd, lo, L(3u), a);
     valu(VOp::kCmpEqU, al, H(kInl0), lo);
@@ -1038,6 +1046,7 @@ bool Cg::emit_mem(const S::Inst& ins) {
                 if (mask >> c & 1u) res[c] = tv(), valu(VOp::kCndmask, res[c], H(kInl0), raw[c], in[c]);
         }
     }
+    if (helpers.k != Opd::kNo) sop1(kSMovB64, H(kExec), helpers);
     if (result) {
         for (uint8_t c = 0; c < 4; ++c)
             if ((ins.dst.mask >> c & 1u) && res[c].k != Opd::kNo) write(c, res[c], false);
@@ -1056,6 +1065,7 @@ bool Cg::emit_img(const S::Inst& ins) {
     if (e >= ir.images.size() || e >= kGcnMaxImages || static_cast<uint8_t>(ins.atom) > 9u) return false;
     const bool atom = op == S::Op::kAtomImg, store = op == S::Op::kStImg;
     const bool cx = atom && ins.atom == S::AtomOp::kCmpXchg;
+    meta.writes_mem |= store || atom;
     const bool result = !store && ins.dst.file != S::File::kNone;
     if (atom && result && (ins.dst.mask & ~1u)) return false;
     uint8_t yc = 0xFF, zc = 0xFF; // coordinate components of y and of the layer / slice
@@ -3154,6 +3164,7 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
     out_meta = GcnPipeShader{};
     out_meta.stage = ir.stage;
     out_meta.color0_all = (ir.stage == S::Stage::kFragment && ir.color0_all);
+    out_meta.early_depth = ir.stage == S::Stage::kFragment && ir.early_depth;
     out_meta.exp_f32 = opts.exp_f32;
     out_meta.rt_count = opts.rt_count;
     out_meta.col_fmt = opts.col_fmt;

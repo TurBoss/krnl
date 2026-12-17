@@ -2122,6 +2122,11 @@ void describe_draw(GcnDev* d, const P::State& st, const P::Draw& dr, const GcnPi
         for (uint32_t i = 0u; i < fs->code_bytes / 4u; ++i) (void)d->dbg_fs.push(fs->code[i]);
 }
 
+// Cache sync after shader stores: L1 and L2 write back and invalidate (TC_ACTION_ENA alone invalidates on VI)
+uint32_t coher_l2(const GcnDev* d) {
+    return kCoherTcActionEna | kCoherTcl1ActionEna | (d->gen == GcnGen::kVi ? kCoherTcWbActionEna : 0u);
+}
+
 bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     gcn_op(gcn_dev(self), 'D');
     GcnDev* d = gcn_dev(self);
@@ -2301,7 +2306,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     for (uint32_t b = 0u; b < st.so.nbuf; ++b)
         if (!so_position(d, st.so.buf[b].mem.vram, st.so.buf[b].mem.vram + st.so.buf[b].mem.size, st.so.append, so_pos[b]))
             return false;
-    if (!gcn_ring_wait_space(d, 456u + (st.so.nbuf || st.count_prims ? kSoDwords : 0u) + (gs ? kGsDwords : 0u)))
+    if (!gcn_ring_wait_space(d, 472u + (st.so.nbuf || st.count_prims ? kSoDwords : 0u) + (gs ? kGsDwords : 0u)))
         return false;
     auto emit = [d](uint32_t dw) { gcn_ring_emit(d, dw); };
 
@@ -2525,9 +2530,13 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         pm4_set_context_reg(emit, kCtxDbStencilInfo, 0u);
         pm4_set_context_reg(emit, kCtxDbDepthControl, 0u);
     }
-    // Z_ORDER as radeonsi: EARLY_Z_THEN_LATE_Z, LATE_Z with EXEC_ON_HIER_FAIL for storage access (never RE_Z: the
-    // Kabini locked up with it in alpha-tested draws); Z_EXPORT, KILL and MASK_EXPORT_ENABLE; MRTZ 32_R, 32_ABGR, UINT16_ABGR
-    const uint32_t z_order = fs->sbuf_mask ? (0u << 4 | 1u << 9) : (1u << 4);
+    // Z_ORDER as radeonsi's si_shader_ps (never RE_Z: the Kabini locked up with it in alpha-tested draws): early tests
+    // DEPTH_BEFORE_SHADER and EARLY_Z_THEN_LATE_Z, EXEC_ON_NOOP for memory writes; memory writes without them LATE_Z
+    // with EXEC_ON_HIER_FAIL; else EARLY_Z_THEN_LATE_Z. Z_EXPORT, KILL and MASK_EXPORT_ENABLE; MRTZ 32_R, 32_ABGR,
+    // UINT16_ABGR
+    const uint32_t z_order = fs->early_depth  ? 1u << 12 | 1u << 4 | (fs->writes_mem ? 1u << 10 : 0u)
+                             : fs->writes_mem ? 0u << 4 | 1u << 9
+                                              : 1u << 4;
     pm4_set_context_reg(emit, kCtxDbShaderControl, z_order | (fs->writes_depth ? (1u << 0) : 0u) |
                                                        (fs->uses_kill ? (1u << 6) : 0u) | (fs->writes_mask ? 1u << 8 : 0u));
     pm4_set_context_reg(emit, kCtxSpiShaderZFormat,
@@ -2781,6 +2790,11 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     if (st.so.nbuf) so_end(d, st, so_pos, emit);
     if (gs) gs_reset(emit); // later draws, blits and the 2D path run VS and PS only
     else if (st.count_prims) pm4_set_context_reg(emit, kCtxVgtStrmoutConfig, 0u);
+    if (st.gfx_stores) { // later commands see the stores: the shaders done, L1 (and L2 write-back) as after dispatches
+        emit(pm4_type3(kPm4EventWrite, 1u)), emit((4u << 8) | 0x0Fu); // VS_PARTIAL_FLUSH
+        emit(pm4_type3(kPm4EventWrite, 1u)), emit((4u << 8) | 0x10u); // PS_PARTIAL_FLUSH
+        gcn_emit_cache_sync(d, coher_l2(d));
+    }
     track_draw(d, st, dr, clean || d->idles != idles); // an idle during the draw passed the work before it
 
     // Defer CB+DB flush across back-to-back draws to the same render target, but kick the CP
@@ -4274,11 +4288,6 @@ bool pipe_blit_hook(FbDev* self, const P::Surface& dsurf, const P::Rect& dr, con
 }
 
 // --- Compute dispatches (Mesa si_emit_dispatch_packets, GFX6-8) ---
-
-// L2 write back and invalidate: TC_ACTION_ENA alone invalidates on VI
-uint32_t coher_l2(const GcnDev* d) {
-    return kCoherTcActionEna | kCoherTcl1ActionEna | (d->gen == GcnGen::kVi ? kCoherTcWbActionEna : 0u);
-}
 
 // Storage buffer V#s: raw dwords with num_records = size & ~3; unbound buffers have none
 uint64_t build_sbuf_table(GcnDev* d, const P::State& st, uint32_t mask) {
