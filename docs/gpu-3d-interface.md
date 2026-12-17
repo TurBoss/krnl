@@ -382,6 +382,9 @@ without them returns `QueryState::kLost` for a query; its clients then see "unkn
 - `gl_glsl_test` (not in the repository) draws the GL tests on the software pipe, on the fixed-function level with the T&L
   layer, and random GL 1.x scenes on both.
 - `glsuite` (`user/glsuite/gl4.cc`): pixels of the OpenGL 4 extensions that the driver has.
+- `glsuite --gl43 [part of a name]` (`user/glsuite/gl43.cc`, also part of the whole `glsuite`): storage buffers, compute
+  shaders, images, atomic counters, stores of fragment and vertex shaders, clip control and texture reads. Tests that need
+  something the context lacks are reported as skipped; `gl43_refusal` checks that it is refused.
 - `gpu/core/util/test/run_tess.sh`: points and triangles of the software tessellator against Mesa's.
 - `gpu/gpu-srv/test/run_work_log.sh`: who is told what after a reset.
 - `gpu/gpu-srv/test/run_fixed.sh`: server and T&L layer. Vertices against the GL 2.1 formulas in double precision,
