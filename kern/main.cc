@@ -442,7 +442,15 @@ enum class FdKind : uint8_t {
     kDevKcons    = 38,// Virtual /dev/kcons (console server's feed of unprinted kernel log text)
     kProcLimits  = 39,// Virtual /proc/limits (sizes derived from the memory: descriptors per task, tasks, pipe memory)
     kProcCpuidle = 40,// Virtual /proc/cpuidle (idle states of the CPUs and their use; a state can be added by writing an IdleStateSpec)
+    kProcVersion = 41,// Virtual /proc/version (kernel version, source revision, build time, architecture)
 };
+
+#ifndef KRNL_VERSION
+#define KRNL_VERSION "0.16"
+#endif
+#ifndef KRNL_GIT_REV
+#define KRNL_GIT_REV "unknown"
+#endif
 
 struct PciDevice {
     uint8_t  bus;
@@ -3773,6 +3781,9 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (str_eq(resolved, resolved_len, "/proc/cmdline")) {
         return alloc_fd(t, FdKind::kProcCmdline, 0, sqe.op_flags);
     }
+    if (str_eq(resolved, resolved_len, "/proc/version")) {
+        return alloc_fd(t, FdKind::kProcVersion, 0, sqe.op_flags);
+    }
     if (str_eq(resolved, resolved_len, "/proc/perf")) {
         return alloc_fd(t, FdKind::kProcPerf, 0, sqe.op_flags);
     }
@@ -5153,6 +5164,15 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         return emit_read_result(sqe, out.c_str(), out.size());
     }
+    if (fd.kind == FdKind::kProcVersion) {
+        kern::String out;
+        out += "krnl " KRNL_VERSION " (" KRNL_GIT_REV ", " __DATE__ " " __TIME__ ") ";
+        out += g_boot->arch_name;
+        out += ' ';
+        out += g_boot->platform_name;
+        out += '\n';
+        return emit_read_result(sqe, out.c_str(), out.size());
+    }
     if (fd.kind == FdKind::kProcCmdline) {
         kern::String out;
         if (g_boot && g_boot->cmdline && g_boot->cmdline[0]) out += g_boot->cmdline;
@@ -5384,7 +5404,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             }
         };
         if (fd.server_fid == 0) { // /proc
-            out += "ps mounts args argv env cwd meminfo top uptime cpuinfo cputopo cmdline rtc perf loadavg limits";
+            out += "ps mounts args argv env cwd meminfo top uptime cpuinfo cputopo cmdline version rtc perf loadavg limits";
             list_svc_prefix("/proc", 5);
             for (size_t i = 0; i < g_task_count; ++i) {
                 if (g_tasks[i].state != TaskState::kUnused) {
@@ -11725,12 +11745,6 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
     g_clock_due = g_clock_start + g_tick_interval;
     if (g_hal->rtc_unix_secs) g_rtc_base_secs = g_hal->rtc_unix_secs();
 
-#ifndef KRNL_VERSION
-#define KRNL_VERSION "0.16"
-#endif
-#ifndef KRNL_GIT_REV
-#define KRNL_GIT_REV "unknown"
-#endif
     kwrite("[kern] krnl booting on ");
     kwrite(boot.arch_name);
     kwrite(" (");
