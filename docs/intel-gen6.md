@@ -162,6 +162,10 @@ What differs from Gen7.5:
 - Depth and stencil share one Y-tiled buffer, `D24_UNORM_S8_UINT` or `D32_FLOAT_S8X24_UINT`, with the same texels as the
   linear surface. A separate stencil buffer forces the hierarchical depth buffer on, which would need its own memory
   and resolves, and neither has a layout for array layers. The price is no hierarchical depth test.
+- Stencil views read the byte out of these texels, also with 4 samples, and the shader moves it to red. Haswell has no
+  stencil views: its multisampled stencil is a W-tiled surface of its own, which the sampler cannot read.
+- Multisampled draws without targets (`HwCaps::empty_samples`) use the null surface in `R32_UINT`. An old Mesa commit
+  (bac43b8bb7a) saw lock-ups with such surfaces on Gen6; the tests here, with 4 samples, ran without one.
 - Surfaces have no channel selects and the command streamer cannot copy constants from memory. Both go into the
   shader variant: `CgOptions::tex_swizzle` and `pull_bufs`.
 - Primitive restart works with an index of all ones and with points, lines, triangles and strips. Logic operations
