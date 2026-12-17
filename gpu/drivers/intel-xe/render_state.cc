@@ -158,11 +158,12 @@ void fill_rss(uint32_t* p, const HwSurf& h, bool rt) {
     r.SurfaceArray = h.type != kSurftype3D && layers > 1; // Wa_1806565034
     if (rt) {
         r.MIPCountLOD = h.lod, r.MinimumArrayElement = h.layer;
-        r.Depth = r.RenderTargetViewExtent = h.depth - 1;
+        r.Depth = h.depth - 1;
     } else {
         r.MIPCountLOD = h.levels - 1, r.SurfaceMinLOD = h.min_lod, r.MinimumArrayElement = h.layer;
         r.Depth = h.type == kSurftypeCube ? h.depth / 6 - 1 : h.depth - 1;
     }
+    r.RenderTargetViewExtent = h.depth - 1; // also of typed access
     r.ShaderChannelSelectRed = h.swizzle[0], r.ShaderChannelSelectGreen = h.swizzle[1];
     r.ShaderChannelSelectBlue = h.swizzle[2], r.ShaderChannelSelectAlpha = h.swizzle[3];
     r.SurfaceBaseAddress = h.addr;

@@ -45,13 +45,14 @@ struct HwCaps {
     bool cull_distance = false;  // Sem::kCullDist
     bool stencil_views = false;  // textures read the stencil of packed depth formats (Texture::stencil)
     bool empty_samples = false;  // multisampled draws without targets (State::empty_samples)
+    bool doubles = false;        // shaders compute with doubles
+    bool double_fma = false;     // also kDFma
     bool statistics = false;     // the stages count for abi::kPipeFeat2PipelineStats
     uint32_t ps_count_shift = 0; // log2 of what PS_INVOCATION_COUNT adds for a pixel
     bool gs_loops = false;       // one thread runs all invocations of a geometry shader
     bool gs_streams = false;     // geometry programs write stream output, vertices are URB entries of their own
     bool tessellation = false;
     bool tess_domain = false;    // control programs depend on the domain and the spacing of the evaluation shader
-    bool doubles = false;        // in registers, and MAD rounds once
     uint32_t vertex_streams = 0; // of geometry shaders, 0: stream 0 only
     bool native_layout = false;  // textures and depth live in the hardware's layout only (render_native.cc)
     uint32_t max_store = 16384;  // bytes of an ordered write with store commands, a draw copies more than that faster

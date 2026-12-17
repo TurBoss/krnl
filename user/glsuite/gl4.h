@@ -9,3 +9,5 @@
 void gl4_tests(void (*check)(const char* name, bool ok), bool (*skip)(const char* name, const char* why));
 // The same for OpenGL 4.3; skip() gets what the context lacks for a test, only (or null) is a part of the names to run
 void gl43_tests(void (*check)(const char* name, bool ok), void (*skip)(const char* name, const char* why), const char* only);
+// Functions of GLSL against its table of precision, with `batches` times 16384 values each, and doubles against the CPU's
+void precision_tests(void (*check)(const char* name, bool ok), bool (*skip)(const char* name, const char* why), int batches);

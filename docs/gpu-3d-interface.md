@@ -123,7 +123,8 @@ stencil images, the capture pass of polygons, the vertex of `glRasterPos`) pause
 the triangles they are drawn with, which the extension leaves undefined.
 
 `kPipeFeat2Doubles` gives an application doubles: ARB_gpu_shader_fp64 and ARB_vertex_attrib_64bit in libGL, `shaderFloat64`
-in libvk. The software pipe has it, and `kPipeFeat2DoubleFma` with it. A driver needs no format and no command for them:
+in libvk. The software pipe and amd-gcn have it, and `kPipeFeat2DoubleFma` with it; intel-xe has the
+first only. A driver needs no format and no command for them:
 
 - Shaders read uniforms, blocks and storage buffers low word first. Uniforms and attributes are set that way on every CPU.
   Doubles that an application on a big-endian CPU writes into a buffer itself have the other order; that is not handled yet.
@@ -227,8 +228,9 @@ specification lists as new, with the conditions of the extension table, and `kLi
 limits, which are read through `glGetIntegerv`. `GL_VERSION`, the numbers, the list of GLSL versions, the `#version` that
 compiles and the choice of a context all follow from it.
 
-The software pipe and Haswell (intel-gen6) reach 4.5. Drivers that do not report doubles stay at 3.3. One limit of 3.2 counts
-from 4.0 on only: the G80 has fewer than 128 components of fragment inputs and everything else of 3.3.
+The software pipe, intel-xe and Haswell (intel-gen6) reach 4.5. The others stay at 3.3 until they have all that 4.0 asks for,
+doubles among it. One limit of 3.2 counts from 4.0 on only: the G80 has fewer than 128 components of fragment inputs and
+everything else of 3.3.
 
 `glContextAttribs()` and GLUT ask for a version by the rules of GLX_ARB_create_context:
 
@@ -255,8 +257,8 @@ section 4.7.1, which are those of Vulkan for single precision:
 | log(), log2() | 3 ulp, 2^-21 absolute in [0.5, 2] | 3 ulp | 0.5 ulp | 2^-21 relative (4 to 8 ulp), absolute in [0.5, 2] |
 | pow() | as exp2(y * log2(x)) | 16 ulp | 0.5 ulp | from the two |
 
-So the manual of DG1 promises less than the table for `inversesqrt` and for `log2` outside [0.5, 2]. That is a bound and not
-a measured error. The manuals at hand give no limits for the functions of NVIDIA.
+So the manual of DG1 promises less than the table for `inversesqrt` and for `log2` outside [0.5, 2]. That is a bound:
+a DG1 measured with `glsuite --precision` stays within the table (docs/intel-xe.md). The manuals at hand give no limits for the functions of NVIDIA.
 
 ### Tessellation
 
@@ -647,6 +649,8 @@ without them returns `QueryState::kLost` for a query; its clients then see "unkn
   also from start values with an error of 2^-14.
 - `f64_test` (not in the repository) runs SPIR-V modules with Float64 from glslang and glslc on the interpreter.
 - `glsuite` (`user/glsuite/gl4.cc`): pixels of the OpenGL 4 extensions that the driver has.
+- `glsuite --precision [batches]` (`user/glsuite/precision.cc`, also part of the whole `glsuite` with fewer values): the
+  functions of GLSL against the table in section 4.7.1 of GLSL 4.60, with the error closest to its limit; doubles against the CPU.
 - `glsuite --gl43 [part of a name]` (`user/glsuite/gl43.cc`, also part of the whole `glsuite`): storage buffers, compute
   shaders, images, atomic counters, stores of fragment and vertex shaders, clip control and texture reads. Tests that need
   something the context lacks are reported as skipped; `gl43_refusal` checks that it is refused.

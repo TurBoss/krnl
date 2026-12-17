@@ -134,12 +134,26 @@ static const char* compile_fragment(const gpu::shader::Module& m, const CgOption
     return e || !o.simd16 ? e : add_simd16(m, o, p);
 }
 
+// Both doubles of a register side by side run fastest. Beyond kMaxInsts one after the other is better: 40 percent less code
+// and a quarter of the time to compile for 13 to 35 percent more instructions executed (docs/intel-xe.md). No compact_temps():
+// every value in a register of its own is what the passes here want.
+const char* integer_doubles(const gpu::shader::Module& m, gpu::shader::Module& out) {
+    constexpr size_t kMaxInsts = 4096;
+    const bool ok = gpu::shader::lower_doubles(m, 0, out) && (out.code.size() <= kMaxInsts || gpu::shader::lower_doubles(m, 0, out, true));
+    return ok ? nullptr : "out of memory";
+}
+
 } // namespace cg
 
-bool compile(const gpu::shader::Module& m, const CgOptions& o, Program& p, const char** err) {
-    const char* e = m.stage == gpu::shader::Stage::kCompute    ? cg::compile_compute(m, o, p)
-                    : m.stage == gpu::shader::Stage::kFragment ? cg::compile_fragment(m, o, p)
-                                                               : cg::compile_width(m, o, 8, p, nullptr);
+bool compile(const gpu::shader::Module& in, const CgOptions& o, Program& p, const char** err) {
+    gpu::shader::Module low;
+    const bool doubles = gpu::shader::double_ops(in) && !(o.gen ? *o.gen : gfx12()).has(Type::kDF);
+    const gpu::shader::Module& m = doubles ? low : in;
+    const char* e = doubles ? cg::integer_doubles(in, low) : nullptr;
+    if (!e)
+        e = m.stage == gpu::shader::Stage::kCompute    ? cg::compile_compute(m, o, p)
+            : m.stage == gpu::shader::Stage::kFragment ? cg::compile_fragment(m, o, p)
+                                                       : cg::compile_width(m, o, 8, p, nullptr);
     if (e && err) *err = e;
     return !e;
 }

@@ -102,12 +102,13 @@ void caps_hook(FbDev* self, abi::PipeCaps& c) {
     c.features2 |= abi::kPipeFeat2MirrorClamp | abi::kPipeFeat2GroupVote | abi::kPipeFeat2FineDerivatives | abi::kPipeFeat2TargetReads |
                    abi::kPipeFeat2HelperInput | abi::kPipeFeat2FloatExchange;
     if (hw.sample_shading) c.features2 |= abi::kPipeFeat2SampleShading;
-    if (hw.doubles) c.features2 |= abi::kPipeFeat2Doubles | abi::kPipeFeat2DoubleFma;
+    if (hw.double_fma) c.features2 |= abi::kPipeFeat2DoubleFma;
     if (hw.bptc) c.features2 |= abi::kPipeFeat2TexBptc;
     if (hw.etc2) c.features2 |= abi::kPipeFeat2TexEtc2;
     if (hw.multi_viewport) c.features2 |= abi::kPipeFeat2MultiViewport | abi::kPipeFeat2VertexLayer;
     if (hw.cull_distance) c.features2 |= abi::kPipeFeat2CullDistance;
     if (hw.statistics) c.features2 |= abi::kPipeFeat2PipelineStats;
+    if (hw.doubles) c.features2 |= abi::kPipeFeat2Doubles;
     if (hw.empty_samples) c.features2 |= abi::kPipeFeat2EmptySamples;
     if (hw.geometry) c.features |= abi::kPipeFeatGeometry, c.max_vertex_streams = hw.vertex_streams;
     if (hw.tessellation) {

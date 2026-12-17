@@ -73,6 +73,9 @@ const char* schedule(Vec<VInst>& code, const Vec<VReg>& regs, uint32_t payload, 
 // CS on Gfx6: the scratch memory of the thread in g0, for programs that use it (compute60.cc). thread: GRF of CsThread6
 const char* cs6_scratch(Vec<Inst>& prog, uint32_t thread);
 
+// Doubles as 32-bit code for hardware without them, before compile_width() and once for both widths (cg.cc).
+const char* integer_doubles(const gpu::shader::Module& m, gpu::shader::Module& out);
+
 // Rewrites instructions to the forms older generations have, with align16 operands for 3 sources (legalize.cc).
 const char* legalize(Vec<Inst>& prog, const Gen& g);
 
