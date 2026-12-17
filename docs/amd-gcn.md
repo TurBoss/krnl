@@ -366,6 +366,8 @@ verified.
 - **Debug settings** (`echo set <key> <value> > /dev/fb0/ctl`): scratch_waves N caps the
   scratch ring at N waves (0: computed). scratch_even 1 drops the extra KiB that makes WAVESIZE
   odd. sync 1 waits for the GPU after every draw, so lost= names the draw that hangs.
+  tex_2d 0 keeps compressed textures created afterwards in 1D tiling (default 1: 2D where radeonsi
+  picks it).
 
 ## Rasterization
 
