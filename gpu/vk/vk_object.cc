@@ -670,7 +670,7 @@ VkResult compile_stage(VkDevice device, PipelineCache* cache, const VkPipelineSh
     gpu::shader::SpirvError err{};
     // shaders the frontend cannot translate are reported like an allocation failure of the driver
     if (!gpu::shader::spirv_to_ir(m->words.data(), m->words.size(), opt, mod, &out.refl, &err))
-        return VK_ERROR_INITIALIZATION_FAILED;
+        return err.no_memory ? VK_ERROR_OUT_OF_HOST_MEMORY : VK_ERROR_INITIALIZATION_FAILED;
     for (const gpu::shader::IoBinding& o : out.refl.outputs)
         if (o.builtin == 1 /* PointSize */) out.point_size = true;
     if (!gpu::shader::serialize(mod, wire) || wire.empty()) return VK_ERROR_OUT_OF_HOST_MEMORY;

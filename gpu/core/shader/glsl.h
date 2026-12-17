@@ -124,8 +124,13 @@ struct Options {
     uint32_t max_compute_texture_units = 0;
 };
 
-// Per-stage uniform components (gl_MaxVertexUniformComponents): the stage's whole buffer
-inline uint32_t stage_uniform_components(const Options& o) { return o.max_uniform_vec4s * 4; }
+// Per-stage uniform components (gl_MaxVertexUniformComponents). An element of an array takes a vec4 of the buffer, but
+// counts with its own components, one for a scalar (GL 4.6 section 7.6).
+inline uint32_t stage_uniform_components(const Options& o) {
+    constexpr uint32_t kRequired = 1024; // by OpenGL, also where scalar arrays of that size do not fit
+    const uint32_t n = o.max_uniform_vec4s;
+    return n >= kRequired ? n : n * 4 < kRequired ? n * 4 : kRequired;
+}
 
 // Uniform blocks of a program (GL_MAX_COMBINED_UNIFORM_BLOCKS): those of every stage
 inline uint32_t combined_blocks(const Options& o) { return o.max_stage_blocks * ((o.max_version >= 150 ? 3u : 2u) + (o.tessellation ? 2u : 0u)); }
