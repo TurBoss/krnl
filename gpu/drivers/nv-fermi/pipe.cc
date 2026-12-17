@@ -406,7 +406,9 @@ void emit_ds(Pb& pb, const P::State& st) {
     pb.imm(k3d, 0x12cc, zt ? 1 : 0);
     pb.imm(k3d, 0x12e8, zt && ds.depth_write ? 1 : 0);
     pb.sq(k3d, 0x130c, nv_cmp(static_cast<uint32_t>(ds.depth_func)));
-    pb.imm(k3d, 0x19bc, 0);
+    // DEPTH_BOUNDS_EN and DEPTH_BOUNDS(0..1) (nvc0_3d.xml.h, Mesa nvc0_zsa_state_create)
+    pb.imm(k3d, 0x19bc, has_z && ds.bounds ? 1 : 0);
+    if (has_z && ds.bounds) pb.sq(k3d, 0x0f9c, fu(ds.zmin), fu(ds.zmax));
     pb.imm(k3d, 0x12ec, 0);
     if (has_s && ds.stencil) {
         const P::Stencil &f = ds.front, &b = ds.back;
@@ -1056,6 +1058,7 @@ void pipe_caps(FbDev*, abi::PipeCaps& c) {
     c.max_point_size = fu(63.0f), c.max_line_width = fu(10.0f);
     c.max_aniso = 16; // TSC MAX_ANISOTROPY up to 16 (make_tsc)
     c.features2 = abi::kPipeFeat2MirrorClamp; // TSC MIRROR_ONCE_CLAMP_TO_EDGE (make_tsc, Mesa nvc0)
+    c.features2 |= abi::kPipeFeat2DepthBounds; // Mesa nvc0: depth_bounds_test
     c.point_size_gran = c.line_width_gran = fu(0.1f);
 }
 
