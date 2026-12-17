@@ -2516,6 +2516,8 @@ void emit_msaa(GcnDev* d, const P::State& st, const P::Blend& b0, bool int0, boo
         r.eqaa |= ln | ln << 8 | ln << 12; // anchors, mask export, alpha to mask
         r.locs_n = n;
     }
+    // DECOMPRESS_Z_ON_FLUSH: "Should be set to 0 for 1xAA and 2xAA and 1 for 4xAA and 8xAA" (CIK register reference)
+    if (n >= 4u) r.ro2 = 1u << 8;
     if (on) {
         r.aa_config = ln | kMaxDist[ln] << 13 | ln << 20; // MSAA_NUM_SAMPLES, MAX_SAMPLE_DIST, MSAA_EXPOSED_SAMPLES
         r.line_cntl = 1u << 9;                            // EXPAND_LINE_WIDTH
@@ -2566,6 +2568,7 @@ void emit_msaa(GcnDev* d, const P::State& st, const P::Blend& b0, bool int0, boo
         pm4_set_context_reg_seq(emit, kCtxPaScAaMaskX0Y0X1Y0, v, 2u);
     }
     if (r.a2m != c.a2m) pm4_set_context_reg(emit, 0x28B70u, r.a2m); // DB_ALPHA_TO_MASK
+    if (r.ro2 != c.ro2) pm4_set_context_reg(emit, 0x28010u, r.ro2); // DB_RENDER_OVERRIDE2
     r.mode1 = gcn_sc_mode_cntl1(gcn_tile_pipes(d), dst_linear, r.iter);
     if (r.mode1 != c.mode1) pm4_set_context_reg(emit, kCtxPaScModeCntl1, r.mode1);
     if (r.iter != c.iter) pm4_set_context_reg(emit, kCtxSpiBarycCntl, r.iter ? 2u << 16 : 0u);

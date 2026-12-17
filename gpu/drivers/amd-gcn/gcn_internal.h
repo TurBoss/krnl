@@ -794,6 +794,7 @@ constexpr uint32_t gcn_sc_mode_cntl1(uint32_t tile_pipes, bool dst_linear, bool 
 constexpr uint32_t kGcnDbEqaa = 1u << 16 | 1u << 17 | 1u << 20;
 struct GcnMsaaRegs {
     uint32_t aa_config = 0, line_cntl = 0, eqaa = kGcnDbEqaa, aa_mask = 0xFFFFFFFFu, a2m = 0, locs_n = 1;
+    uint32_t ro2 = 0; // DB_RENDER_OVERRIDE2
     uint32_t mode1 = gcn_sc_mode_cntl1(2u, true, false); // PA_SC_MODE_CNTL_1
     bool iter = false; // SPI_BARYC_CNTL POS_FLOAT_LOCATION at the sample
 };

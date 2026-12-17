@@ -468,7 +468,9 @@ verified.
   and no out-of-order rasterization (radeonsi uses that only on GFX8-9 with two or more shader
   engines; before 2026-12-17 the driver set OUT_OF_ORDER_PRIMITIVE_ENABLE by mistake). These registers are written only when they
   change (GcnDev::msaa; gcn_emit_static_init resets them). DB_COUNT_CONTROL SAMPLE_RATE is set
-  for samples queries.
+  for samples queries. DB_RENDER_OVERRIDE2 DECOMPRESS_Z_ON_FLUSH is 1 with 4 and 8 samples, as the
+  CIK register reference asks ("Should be set to 0 for 1xAA and 2xAA and 1 for 4xAA and 8xAA";
+  radeonsi does the same). Before 2026-12-17 it was always 0.
 - **Refused:** targets with different sample counts, alpha to one.
 - **Textures:** 2D_MSAA / 2D_MSAA_ARRAY T#s with the 2D tile index, LAST_LEVEL log2(samples).
   TXF is IMAGE_LOAD with the sample index last, without FMASK. Internal views of a depth
