@@ -333,6 +333,7 @@ size_t vram_total(const fb::FbDev* dev) {
 
 fb::FbDev* g_dev = nullptr;
 gpusrv::WorkLog g_work;
+gpusrv::Offenders g_offenders;
 
 // Work that the device gets meanwhile belongs to this client.
 struct WorkScope {
@@ -357,6 +358,7 @@ DrmClientCtx* claim_drm_client(size_t i, uint32_t pid, uint16_t uid) {
     g_drm_clients[i].slot_idx = static_cast<uint32_t>(i);
     g_drm_clients[i].client_pid = pid;
     g_drm_clients[i].client_uid = uid;
+    g_drm_clients[i].losses.guilty = g_offenders.guilty(pid);
     if (g_drm_master_pid == 0u && pid != 0u) g_drm_master_pid = pid;
     return &g_drm_clients[i];
 }
@@ -892,6 +894,7 @@ gpu::Vec<uint8_t> g_cmd; // the command that runs, out of reach of the client
 // shared: the client can write to cs meanwhile, so each command is copied before it is checked, upload data excepted.
 int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_t cs_bytes, size_t& off, bool resume, bool shared) {
     if (!dev || (!resume && (!cs || cs_bytes < 4u))) return abi::kErrInval;
+    if (cctx.losses.refused()) return abi::kErrReset;
     uint32_t slice = kCsVerts;
     struct HwFlushGuard {
         fb::FbDev* d;
@@ -1823,6 +1826,15 @@ void show_previous(fb::FbDev* dev) {
     if (s.color.tiling ? show(dev, s, false) : s.is_vram && set_scanout(dev, s.vram_off, false)) g_active_crtc_handle = last->shown;
 }
 
+bool process_lives(abi::IoRing& ring, uint32_t pid) {
+    char path[32] = "/proc/";
+    size_t n = usr::append_uint(path, 6, pid);
+    for (const char* c = "/status"; *c; ++c) path[n++] = *c;
+    const int32_t fd = usr::p9_open(ring, path, 0);
+    if (fd >= 0) usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 109));
+    return fd >= 0;
+}
+
 void cleanup_drm_client(abi::IoRing& ring, fb::FbDev* dev, uint32_t pid) {
     if (pid == 0u) return;
     bool shows = false;
@@ -1839,6 +1851,7 @@ void cleanup_drm_client(abi::IoRing& ring, fb::FbDev* dev, uint32_t pid) {
         }
         shows = c->shown_turn != 0u && c->shown_turn == g_shown_turn;
         g_work.forget(c->losses);
+        if (c->losses.guilty) g_offenders.keep(pid, c->losses.guilty, [&](uint32_t p) { return process_lives(ring, p); });
         *c = DrmClientCtx{};
     }
     if (shows) show_previous(dev);
@@ -2004,7 +2017,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
     } else if (op == abi::DrmOp::kResetStatus) {
         if (uint8_t* out = client_data(ring, cctx, req, sizeof(abi::DrmResetStatus), resp.status)) {
             const gpusrv::Losses& l = cctx.losses;
-            const uint32_t w[] = {sizeof(abi::DrmResetStatus), l.guilty, l.innocent, l.unknown, l.down ? abi::kResetGpuDown : 0u, 0u};
+            const uint32_t w[] = {sizeof(abi::DrmResetStatus), l.guilty, l.innocent, l.unknown, l.down || l.refused() ? abi::kResetGpuDown : 0u, 0u};
             static_assert(sizeof(w) == sizeof(abi::DrmResetStatus));
             for (size_t i = 0; i < sizeof(w) / 4; ++i) abi::wr_le32(out + i * 4, w[i]);
             resp.size = sizeof(w);

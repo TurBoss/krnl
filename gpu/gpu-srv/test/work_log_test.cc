@@ -129,6 +129,26 @@ void failures() {
     check(is(c, 0, 0, 1) && is(d, 0, 0, 1), "a driver that cannot tell: unknown for all");
 }
 
+void refusal() {
+    Gpu g;
+    gpusrv::Losses a, b;
+    for (uint32_t i = 0; i < gpusrv::kMaxGuilty; ++i) {
+        check(!a.refused(), "not refused before the last reset");
+        g.work(a, 0), g.work(b, 0), g.hang(0);
+    }
+    check(a.refused() && !b.refused(), "only the process that caused them is refused");
+    gpusrv::Losses c, d;
+    for (uint32_t i = 0; i < 3 * gpusrv::kMaxGuilty; ++i) g.work(c, 0, false), g.work(d, 0), g.hang(0);
+    check(c.unknown == 3 * gpusrv::kMaxGuilty && !c.refused() && !d.refused(), "requests of several clients count for none");
+
+    gpusrv::Offenders o;
+    const auto all = [](uint32_t) { return true; };
+    o.keep(7, 2, all), o.keep(9, 1, all), o.keep(7, 3, all), o.keep(5, 0, all);
+    check(o.guilty(7) == 3 && o.guilty(9) == 1 && !o.guilty(5) && o.size() == 2, "the count outlives the open device");
+    o.keep(11, 1, [](uint32_t pid) { return pid != 7; });
+    check(!o.guilty(7) && o.guilty(9) == 1 && o.size() == 2, "but not the process");
+}
+
 void reset_log() {
     fb::intel::ResetLog l;
     check(!l.lost(0, 5), "no reset, nothing lost");
@@ -189,6 +209,7 @@ int main() {
     attribution(0);
     attribution(0xfffffffdu);
     failures();
+    refusal();
     reset_log();
     hang_watch();
     std::printf("work_log_test: %d checks, %d failed\n", g_checks, g_failed);

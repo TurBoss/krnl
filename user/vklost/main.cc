@@ -1,12 +1,14 @@
 // An endless draw in Vulkan: who gets VK_ERROR_DEVICE_LOST and as what the server counts them. Three processes: one hangs
 // the GPU, one has work queued behind it, one has none. The first two go on with a new device. With an argument: only one
-// process that hangs. Needs a driver that resets the GPU, so no test script starts it.
+// process that hangs. "long": a draw that makes progress for hours, "refused": a process that hangs the GPU three times.
+// Needs a driver that resets the GPU, so no test script starts it.
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 #include "vk/vk_int.h"
 #include "abi/endian.h"
 #include "libc/stdio.h"
 #include "libc/stdlib.h"
+#include "libc/string.h"
 #include "libc/sys/wait.h"
 #include "libc/time.h"
 #include "libc/unistd.h"
@@ -148,7 +150,7 @@ struct Dev {
         return true;
     }
     // The copy sends the mapped memory first, for which the server waits: without it draws queue up behind those of others
-    VkResult draw(int k, int n, bool copy = true) {
+    VkResult draw(int k, int n, bool copy = true, uint32_t instances = 1) {
         VkCommandBufferBeginInfo b{};
         b.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         vkResetFences(d, 1, &fence), vkBeginCommandBuffer(cmd, &b);
@@ -160,7 +162,7 @@ struct Dev {
         vkCmdBeginRenderPass(cmd, &r, VK_SUBPASS_CONTENTS_INLINE), vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
         const int push[2] = {k, n};
         vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 8, push);
-        vkCmdBeginQuery(cmd, query, 0, VK_QUERY_CONTROL_PRECISE_BIT), vkCmdDraw(cmd, 3, 1, 0, 0), vkCmdEndQuery(cmd, query, 0);
+        vkCmdBeginQuery(cmd, query, 0, VK_QUERY_CONTROL_PRECISE_BIT), vkCmdDraw(cmd, 3, instances, 0, 0), vkCmdEndQuery(cmd, query, 0);
         vkCmdEndRenderPass(cmd);
         VkBufferImageCopy c{};
         c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, c.imageExtent = {kW, kH, 1};
@@ -276,10 +278,60 @@ int hangs(bool alone) {
     return end();
 }
 
+int takes_long() {
+    who = "long";
+    Dev a, b;
+    if (!begin() || !a.open()) return 1;
+    a.right("before");
+    const uint64_t t = ms();
+    VkResult r = a.draw(0, 1000, false, 3000000000u);
+    if (r == VK_SUCCESS) r = a.wait();
+    const uint64_t took = ms() - t;
+    printf("%s: result %d after %lu ms\n", who, r, static_cast<unsigned long>(took));
+    want(r, VK_ERROR_DEVICE_LOST, "the long draw"), check(took >= 9500 && took < 12000, "the time limit", long(took)), counts(1, 0, 0);
+    if (b.open()) b.right("a new device"), b.close();
+    a.close();
+    return end();
+}
+
+// The other process starts with its work after the last reset
+int refused() {
+    int done[2];
+    if (pipe(done)) return 1;
+    const pid_t other = fork();
+    if (!other) {
+        who = "other process";
+        char c;
+        close(done[1]), (void)read(done[0], &c, 1);
+        Dev a;
+        if (!begin() || !a.open()) exit(1);
+        a.right("after the refusal"), counts(0, 0, 0), a.close(), exit(end());
+    }
+    who = "refused";
+    if (!begin()) return 1;
+    for (uint32_t i = 1; i <= 3; ++i) {
+        Dev a;
+        if (!a.open()) return 1;
+        VkResult r = a.draw(1, 1, false);
+        if (r == VK_SUCCESS) r = a.wait();
+        want(r, VK_ERROR_DEVICE_LOST, "the endless draw"), counts(i, 0, 0), a.close();
+    }
+    const float prio = 1;
+    VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, 0, 1, &prio};
+    VkDeviceCreateInfo di{};
+    di.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, di.queueCreateInfoCount = 1, di.pQueueCreateInfos = &qi;
+    VkDevice d;
+    want(vkCreateDevice(phys, &di, nullptr, &d), VK_ERROR_DEVICE_LOST, "a fourth device");
+    close(done[0]), close(done[1]);
+    int st = -1;
+    waitpid(other, &st, 0), check(!st, "the other process", st);
+    return end();
+}
+
 } // namespace
 
-extern "C" int main(int argc, char**) {
-    if (argc > 1) return hangs(true);
+extern "C" int main(int argc, char** argv) {
+    if (argc > 1) return !strcmp(argv[1], "long") ? takes_long() : !strcmp(argv[1], "refused") ? refused() : hangs(true);
     int (*const others[])() = {queued, without};
     pid_t pid[2];
     for (int i = 0; i < 2; ++i)
