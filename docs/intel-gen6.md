@@ -100,8 +100,10 @@ Buffers with the hints target and scanout in a format of the plane (BGRA8, also 
 - `color_show` writes pitch, offset and `DSPCNTR` only if they change, then `DSPSURF`, which takes up all of them at the next
   vertical blank. `hw_set_scanout`, a mode change and the stop of gpu-srv go back to linear rows in the same way.
 - An instance that was killed may leave tiles on the screen. `display_take` finds them by their address, which is not that of the
-  firmware's framebuffer, and makes the plane linear before any memory is given back. On Haswell it refuses tiles at that
-  address; on Sandy Bridge those are the ones of Apple's firmware. Older versions of the driver do not start in that state.
+  firmware's framebuffer, and makes the plane linear before any memory is given back. Tiles at that
+  address are the firmware's if a fence shows them as rows (Apple), else they are left from half a flip.
+- A gpu-srv from before X tiles stops on such a plane (`the plane shows a tiled surface`) and goes on with `boot-fb`, so the screen
+  cannot be read. Load the present one over rshd: `echo load gpu-srv <file> > /proc/svc`. Tried on the Surface.
 - `color_2d`: the blitter fills, copies (linear to tiles and back, too) and draws text in X tiles, with the pitch in dwords.
   Pixels of 64 and 128 bits are copied as several, fills of them are refused.
 - `color_cpu_begin` waits for the GPU and returns the aperture behind a fence register, 16 on Gen6 and 32 on Gen7.5. The least

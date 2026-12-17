@@ -276,7 +276,8 @@ bool display_take(Device& d, uint32_t fb) {
     const bool tiled = rd(d, reg::kDspCntr) & reg::kDspTiled;
     const uint32_t skip = d.snb() && !tiled ? rd(d, reg::kDspLinOff) : 0;
     if (!d.snb() && rd(d, reg::kDspOffset)) return true;
-    if ((rd(d, reg::kDspSurf) & ~(kPage - 1)) == fb && !skip) return true; // tiles there are the firmware's own
+    // Tiles there are the firmware's own if a fence makes rows of them, else an instance was killed in the middle of a flip.
+    if ((rd(d, reg::kDspSurf) & ~(kPage - 1)) == fb && !skip && (d.snb() || !tiled || fenced(d, fb))) return true;
     if (tiled) plane_layout(d, d.pitch, false), d.log("display: X tiles of an earlier instance were shown");
     else if (skip) wr(d, reg::kDspLinOff, 0);
     wr(d, reg::kDspSurf, fb);
