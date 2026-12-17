@@ -42,18 +42,19 @@ struct Plane {
 };
 
 bool plane_of(const Device& d, const P::Texture& t, ShadowKind kind, Plane& p) {
-    if (!target_aspect(d, t.fmt, kind, p.a)) return false;
-    if (hw_caps(d).zs_combined && kind == ShadowKind::kStencil) kind = ShadowKind::kDepth;
+    const bool one = zs_combined(d, t);
+    if (!target_aspect(t.fmt, kind, one, p.a)) return false;
+    if (one && kind == ShadowKind::kStencil) kind = ShadowKind::kDepth;
     p.kind = kind, p.y = native_layout(d, t, kind, p.a.bytes);
     if (p.y.tiled && !p.y.tiled_x && p.a.bytes > hw_caps(d).max_tiled_bytes) p.parts = 2, p.a.view = p.a.linear = fmt_uint_alias(p.a.bytes / 2);
     if (kind == ShadowKind::kStencil)
-        if (Aspect z; target_aspect(d, t.fmt, ShadowKind::kDepth, z)) p.start = native_layout(d, t, ShadowKind::kDepth, z.bytes).bytes;
+        if (Aspect z; target_aspect(t.fmt, ShadowKind::kDepth, one, z)) p.start = native_layout(d, t, ShadowKind::kDepth, z.bytes).bytes;
     return p.y.bytes != 0;
 }
 
 uint32_t planes(const Device& d, const P::Texture& t, Plane p[2]) {
     uint32_t n = plane_of(d, t, is_color(t) ? ShadowKind::kColor : ShadowKind::kDepth, p[0]);
-    if (n && !is_color(t) && P::fmt_has_stencil(t.fmt) && !hw_caps(d).zs_combined) n += plane_of(d, t, ShadowKind::kStencil, p[1]);
+    if (n && !is_color(t) && P::fmt_has_stencil(t.fmt) && !zs_combined(d, t)) n += plane_of(d, t, ShadowKind::kStencil, p[1]);
     return n;
 }
 
@@ -253,6 +254,19 @@ P::Texture native_texture(const P::Surface& s) {
     return t;
 }
 
+// Sandy Bridge takes stencil apart only together with hierarchical depth, which has no levels and whole blocks of 8 x 4 pixels.
+// Those and the 8 x 8 of W tiles must not reach into another layer, and copies see W tiles as a surface of twice the width.
+bool zs_combined(const Device& d, const P::Texture& t) {
+    const HwCaps& hw = hw_caps(d);
+    if (!hw.zs_combined || !P::fmt_has_stencil(t.fmt)) return false;
+    return !hw.zs_apart || !is_native(t) || t.target == abi::PipeTexTarget::k3D || t.levels > 1 ||
+           align(t.width, kTileW) * 2 > hw.max_dim || (layer_count(t) > 1 && t.height % 8);
+}
+
+bool zs_combined(const Device& d, const P::Surface& s) {
+    return is_native(s) ? zs_combined(d, native_texture(s)) : hw_caps(d).zs_combined && has_stencil(s);
+}
+
 static bool grow(Device& d, Mem& m, uint64_t bytes, bool sys) {
     if (m && m.size >= bytes) return true;
     if (m) (void)gpu_idle(d), mem_free(d, m);
@@ -265,7 +279,7 @@ bool staging(Device& d, uint64_t bytes) { return grow(d, d.r3d->staging, bytes, 
 
 static bool loan_surface(const Device& d, const P::Surface& zs, HwSurf& s, uint64_t& bytes) {
     Aspect a;
-    if (!target_aspect(d, zs.fmt, ShadowKind::kDepth, a)) return false;
+    if (!target_aspect(zs.fmt, ShadowKind::kDepth, true, a)) return false;
     s = HwSurf{};
     s.format = a.hw, s.width = zs.width, s.height = zs.height, s.pitch = align(zs.width * a.bytes, 128);
     s.tiled_y = true, s.depth = zs.layers;
@@ -300,8 +314,10 @@ bool zs_return(Device& d, const P::Surface& zs) {
     return loan_copy(d, zs, s, true);
 }
 
-uint64_t native_size(const Device& d, const P::Texture& t) {
+uint64_t native_size(const Device& d, const P::Texture& of) {
     const HwCaps& hw = hw_caps(d);
+    P::Texture t = of;
+    t.driver_layout = true;
     const P::FmtInfo& fi = P::fmt_info(t.fmt);
     const uint32_t layers = t.depth ? t.depth : 1;
     if (!hw.native_layout || !d.r3d || t.samples > 1 || fmt_tex(t.fmt) == kNoSurfaceFormat || !fi.bytes || (fi.bytes & (fi.bytes - 1)) ||
@@ -310,13 +326,13 @@ uint64_t native_size(const Device& d, const P::Texture& t) {
     Plane p[2];
     const uint32_t n = planes(d, t, p);
     if (!n) return 0;
-    const uint64_t end = p[n - 1].start + p[n - 1].y.bytes, hiz = is_color(t) || hw.zs_combined ? 0 : hiz_size(d, t);
+    const uint64_t end = p[n - 1].start + p[n - 1].y.bytes, hiz = is_color(t) || zs_combined(d, t) ? 0 : hiz_size(d, t);
     return hiz ? hiz_start(end) + hiz : end;
 }
 
 bool native_hiz(const Device& d, const P::Texture& t, uint32_t level, HwSurf& s) {
     Plane p[2];
-    if (is_color(t) || hw_caps(d).zs_combined) return false;
+    if (is_color(t) || zs_combined(d, t)) return false;
     const uint32_t n = is_native(t) ? planes(d, t, p) : 0;
     const uint64_t end = t.samples > 1 ? ms_plane_bytes(d, t) : n ? p[n - 1].start + p[n - 1].y.bytes : 0;
     const uint64_t bytes = end ? hiz_size(d, t) : 0, start = hiz_start(end);
@@ -330,7 +346,8 @@ bool native_tex_surface(const Device& d, const P::Texture& t, HwSurf& out) {
     if (!plane_of(d, t, is_color(t) ? ShadowKind::kColor : t.stencil ? ShadowKind::kStencil : ShadowKind::kDepth, p)) return false;
     place(d, t.mem, p, out);
     out.native = false; // min_lod and layer are those of the view already
-    if (!is_color(t) && !t.stencil && t.fmt == P::PipeFmt::kZ32FloatS8X24Uint && !hw_caps(d).zs_combined) out.format = fmt_tex(P::PipeFmt::kZ32Float);
+    if (!is_color(t) && !t.stencil && t.fmt == P::PipeFmt::kZ32FloatS8X24Uint && !zs_combined(d, t))
+        out.format = fmt_tex(P::PipeFmt::kZ32Float);
     return true;
 }
 

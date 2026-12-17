@@ -415,7 +415,7 @@ bool rect_clear_color(Device& d, const HwSurf& dst, const P::Rect& r, const uint
 }
 
 // Stencil replace without colour target: honours any write mask.
-bool rect_clear_zs(Device& d, const HwSurf* depth, float z, const HwSurf* stencil, uint8_t smask, uint8_t v, const P::Rect& r) {
+bool rect_clear_zs(Device& d, const HwSurf* depth, float z, const HwSurf* stencil, uint8_t smask, uint8_t v, const P::Rect& r, bool write) {
     RectBatch rb(d);
     if (!rb.ok || (!depth && !stencil)) return rb.ok;
     const float tc[4] = {};
@@ -425,13 +425,14 @@ bool rect_clear_zs(Device& d, const HwSurf* depth, float z, const HwSurf* stenci
     s.nrt = 0, s.samples = dst.samples;
     if (depth) {
         s.depth = *depth, s.has_depth = true;
-        s.ds.depth_test = s.ds.depth_write = true, s.ds.depth_func = abi::PipeCompare::kAlways;
+        s.ds.depth_test = s.ds.depth_write = write, s.ds.depth_func = abi::PipeCompare::kAlways;
         s.rs.flags |= abi::kPipeRsClipHalfZ | abi::kPipeRsDepthClamp;
         const float zc = z < 0.0f ? 0.0f : z > 1.0f ? 1.0f : z;
         for (uint32_t k = 0; k < 4; ++k) __builtin_memcpy(&rb.b.state[s.vb[0].addr / 4 + 8 * k + 2], &zc, 4);
     }
     if (stencil) {
-        s.stencil = *stencil, s.has_stencil = true;
+        if (hw_caps(d).zs_combined && !stencil->w_tiled) s.depth = *stencil, s.has_depth = true; // in this buffer
+        else s.stencil = *stencil, s.has_stencil = true;
         s.ds.stencil = true;
         s.ds.front.zpass = abi::PipeStencilOp::kReplace;
         s.ds.front.ref = v, s.ds.front.writemask = smask;

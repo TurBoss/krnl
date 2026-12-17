@@ -699,11 +699,15 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageB
         const P::DepthStencil& ds = st.ds;
         s.has_depth = ds.depth_test || ds.depth_write;
         s.has_stencil = ds.stencil && has_stencil(st.zs);
-        const bool writes = ds.front.writemask || ds.back.writemask, one = hw_caps(d).zs_combined && s.has_stencil;
-        if (one) s.has_depth = true, s.has_stencil = false; // in the same buffer
-        if (s.has_depth && (is_native(st.zs) || st.zs.samples > 1) ? !hiz_draw(d, st.zs, s.depth)
-                                            : s.has_depth && !zs_target(d, st.zs, ShadowKind::kDepth, ds.depth_write || (one && writes), false, s.depth))
+        const bool writes = ds.front.writemask || ds.back.writemask, one = s.has_stencil && zs_combined(d, st.zs);
+        const bool tied = s.has_stencil && zs_tied(d, st.zs);
+        if (one || tied) s.has_depth = true;
+        if (one) s.has_stencil = false; // in the same buffer
+        const bool own = is_native(st.zs) || st.zs.samples > 1;
+        if (s.has_depth && !(own ? hiz_draw(d, st.zs, s.depth)
+                                 : zs_target(d, st.zs, ShadowKind::kDepth, ds.depth_write || (one && writes), false, s.depth)))
             return no(d, "depth target shadow");
+        if (tied && !s.depth.hiz.bound()) return no(d, "stencil without hierarchical depth");
         if (s.has_stencil && !zs_target(d, st.zs, ShadowKind::kStencil, writes, false, s.stencil))
             return no(d, "stencil target shadow");
         if (s.has_depth && s.depth.lod && !hw_caps(d).level_targets && !lower_depth(d, st, s)) return no(d, "depth of a lower level");
@@ -784,14 +788,15 @@ struct BatchMark {
 };
 
 // A draw without depth or stencil tests leaves the buffers of the draws before it bound, if they cover its targets.
-void keep_zs(const OpenDraws& o, DrawSetup& s, bool combined, bool levels) {
-    if (!o.open || o.samples != s.samples || (o.has_depth && o.depth.lod && !levels)) return;
+void keep_zs(const OpenDraws& o, DrawSetup& s, const HwCaps& hw) {
+    if (!o.open || o.samples != s.samples || (o.has_depth && (o.depth.lod || o.depth.depth > 1) && !hw.level_targets)) return;
     auto covers = [&](const HwSurf& z) { return z.level_w() >= s.fb_width && z.level_h() >= s.fb_height && z.depth >= s.layers; };
     if (!s.has_depth && o.has_depth && covers(o.depth)) {
         s.has_depth = true, s.depth = o.depth, s.ds.depth_test = s.ds.depth_write = false;
-        if (combined) s.ds.stencil = false;
+        if (!s.has_stencil) s.ds.stencil = false;
     }
-    if (!s.has_stencil && o.has_stencil && covers(o.stencil)) s.has_stencil = true, s.stencil = o.stencil, s.ds.stencil = false;
+    const bool fits = !hw.zs_apart || (s.has_depth && same_surf(s.depth, o.depth));
+    if (!s.has_stencil && o.has_stencil && fits && covers(o.stencil)) s.has_stencil = true, s.stencil = o.stencil, s.ds.stencil = false;
 }
 
 bool same_targets(const OpenDraws& o, const DrawSetup& s) {
@@ -950,7 +955,7 @@ bool draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         s->count[k] = {q[k]->counted ? 0 : q[k]->open.gtt, q[k]->open.gtt + 8}, counts = true;
     }
     s->statistics = s->count[kCountSamples].end || !d.r3d->query[kCountSamples]; // no draw counts in somebody else's query
-    if (ok) keep_zs(d.r3d->od, *s, hw_caps(d).zs_combined, hw_caps(d).level_targets);
+    if (ok) keep_zs(d.r3d->od, *s, hw_caps(d));
     if (ok && !scratch_ready(d, *s)) ok = no(d, "scratch space");
     ok = ok && (append_draw(d, *s) || no(d, "draw batch")) && (!counts || draws_submit(d) || no(d, "query submission"));
     if (ok && s->loan && (s->ds.depth_write || s->ds.stencil)) ok = draws_submit(d) && (zs_return(d, st.zs) || no(d, "depth of a lower level"));

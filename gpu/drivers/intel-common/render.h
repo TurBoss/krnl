@@ -27,6 +27,7 @@ struct HwCaps {
     bool system_copies = false;  // tiled copies may use system memory when the pool is full
     bool any_restart = true;     // any restart index with all primitives, otherwise all ones with lists and strips
     bool zs_combined = false;    // depth and stencil are one buffer
+    bool zs_apart = false;       // but not in native textures where hierarchical depth always works, see zs_combined()
     bool logic_int = true;       // logic operations also on targets that are not UNORM
     bool gather = true;          // gather4 of any channel and format
     bool ms_blocks = false;      // colour samples are interleaved like those of depth, 64 bits a sample at most
@@ -488,7 +489,7 @@ struct Aspect {
 };
 bool aspect(gpu::pipe::PipeFmt f, ShadowKind kind, Aspect& o);
 // As the tiled buffers of d have it; mask covers all they hold
-bool target_aspect(const Device& d, gpu::pipe::PipeFmt f, ShadowKind kind, Aspect& o);
+bool target_aspect(gpu::pipe::PipeFmt f, ShadowKind kind, bool combined, Aspect& o);
 // Depth or stencil buffer of zs for a draw. write: the draw updates it; discard: it overwrites every texel.
 bool zs_target(Device& d, const gpu::pipe::Surface& zs, ShadowKind kind, bool write, bool discard, HwSurf& out);
 bool depth_clear(Device& d, const gpu::pipe::Surface& zs, const gpu::pipe::Rect& r, bool depth, float z,
@@ -523,6 +524,11 @@ inline bool same_image(const gpu::pipe::Surface& a, const gpu::pipe::Surface& b)
 }
 uint64_t native_size(const Device& d, const gpu::pipe::Texture& t); // 0: linear
 gpu::pipe::Texture native_texture(const gpu::pipe::Surface& s); // all of the texture that s is an image of
+// Depth and stencil are in one buffer, the same as long as the texture lives
+bool zs_combined(const Device& d, const gpu::pipe::Texture& t);
+bool zs_combined(const Device& d, const gpu::pipe::Surface& s);
+// Stencil can only be bound with hierarchical depth
+inline bool zs_tied(const Device& d, const gpu::pipe::Surface& s) { return hw_caps(d).zs_apart && has_stencil(s) && !zs_combined(d, s); }
 bool native_tex_surface(const Device& d, const gpu::pipe::Texture& t, HwSurf& out); // completes tex_surface()
 // The sampler reads no W tiles: a copy of the stencil in Y tiles at gtt, which takes r8_bytes(), and its surface for tex_surface()
 uint64_t native_r8_bytes(const Device& d, const gpu::pipe::Texture& t);
@@ -598,8 +604,9 @@ struct CopyRect {
 bool rect_init(Device& d);
 bool rect_clear_color(Device& d, const HwSurf& dst, const gpu::pipe::Rect& r, const uint32_t c[4], uint8_t mask);
 // Depth and stencil written by a draw, all samples; the stencil is kept where smask is 0
+// write: depth, otherwise it is only bound
 bool rect_clear_zs(Device& d, const HwSurf* depth, float z, const HwSurf* stencil, uint8_t smask, uint8_t v,
-                   const gpu::pipe::Rect& r);
+                   const gpu::pipe::Rect& r, bool write = true);
 // Rows of packed bytes into linear memory at a GPU address; data stays valid until the call returns
 bool rect_upload(Device& d, uint64_t va, uint64_t pitch, const uint8_t* data, uint32_t row, uint32_t rows);
 // bulk: what local sources hold
