@@ -459,8 +459,8 @@ Measured on a Surface Pro 3 (GT2, 0x0a26) in compute, vertex and pixel shaders, 
 - MAD rounds once, in 2000 of 2000 cases that tell the difference.
 - With denormals flushed, a result becomes 0 when it is below the smallest normal number before rounding, also when rounding
   would lift it there: 0x0010000000000000 times 0xbfefffffffffffff is -0.
-- INV, RSQ and SQRT of floats: the largest error is below 2^-22.6 (0.002 x 2^-14, rounded), for all floats of 1 to 4 and samples with
-  exponents of -125 to 124.
+- INV, RSQ and SQRT of floats: the largest error is below 2^-22.6 (0.002 x 2^-14, rounded), for all floats of 1 to 4 and
+  samples with exponents of -125 to 124. The PRM states no accuracy for them.
 
 ## Native layouts of Haswell
 
