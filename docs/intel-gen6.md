@@ -243,7 +243,7 @@ What differs from Gen7.5:
 - 4x multisampling keeps the colour samples interleaved: resolves fetch by sample number, clears draw with all samples.
   Formats up to 64 bits a pixel and surfaces up to 4096×4094.
 - Render targets of 128 bits a pixel cannot be Y-tiled and stay linear, layered ones through a linear shadow.
-- From the errata of the PRM, checked in host tests and not on hardware yet: at most 28 GS threads, a draw of one point after
+- From the errata of the PRM, in use on the MacBook Air: at most 28 GS threads, a draw of one point after
   power up (`power_up60()`), and a rejected draw before the VS takes URB space of the GS (`emit_gs_fence()`).
 - The draw after power up goes ahead of the first batch, whoever sends it, as `request_batch()` runs it. The start of the
   driver draws nothing. It is logged before it runs, has a second, and is given up with a reset of the engine after that. Once
