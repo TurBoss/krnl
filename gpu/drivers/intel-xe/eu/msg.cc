@@ -350,7 +350,9 @@ Msg rt_write(const RtMsg& m, const Gen& g) {
     if (m.replicated && (xe2 || m.simd != 16)) return fail("replicated data needs SIMD16");
     if (m.coarse && g.verx10 < 110) return fail("no coarse pixel writes");
     if (m.index > 7) return fail("render target index out of range");
-    if (g.verx10 < 70 && m.depth && m.simd != 8) return fail("depth writes are SIMD8 on Gfx6");
+    // sample masks need SIMD16, so threads that have both run for single samples
+    if (g.verx10 < 70 && m.depth && !m.omask && m.simd != 8) return fail("depth writes are SIMD8 on Gfx6");
+    if (g.verx10 < 70 && m.omask && m.simd != 16) return fail("sample masks are SIMD16 on Gfx6");
     Msg r = g.verx10 < 70 ? dp6(12, rt_subtype(m, g), m.bti) : dp(kSfidRenderCache, 12, rt_subtype(m, g), m.bti, g, 70, kEnd);
     if (m.last) r.desc |= 1u << 12;
     if (m.group >= 16) r.desc |= 1u << 11; // slot group of SIMD32 threads

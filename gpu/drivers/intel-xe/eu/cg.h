@@ -137,7 +137,7 @@ struct CgOptions {
     bool gs_strip = false;        // a triangle strip, with or without adjacency, is drawn with this GS
     bool gs_polygon = false;      // and is a triangle of a quad or polygon
     uint32_t max_grfs = 0;        // when set, values use only this many GRFs after the payload (tests spilling)
-    // FS on Gfx12: samples per pixel and their positions in it; per_sample: shaded one by one even if the shader does not ask
+    // FS on Gfx6 and Gfx12: samples per pixel and their positions in it; per_sample: shaded one by one even if the shader does not ask
     uint32_t samples = 1;
     const float (*sample_pos)[2] = nullptr;
     bool per_sample = false;
@@ -212,7 +212,7 @@ struct Program {
     bool sample_table = false;    // FS: depends on CgOptions::samples without per_sample
     bool dual_source = false;     // FS: target 0 gets two colours, which only SIMD8 messages carry
     // CS
-    uint32_t simd = 8;            // channels per thread
+    uint32_t simd = 8;            // channels per thread; FS: of the program at 0
     uint8_t local_ids = 0;        // workgroup dimensions whose ids are in the payload
     bool many_threads = false, barrier = false;
     uint32_t scratch = 0;         // scratch bytes per thread (3DSTATE_VS / PS PerThreadScratchSpace)
