@@ -295,11 +295,12 @@ Opnd Isel::y_tiled(const S::Inst& in, const ImageAccess& ia, Opnd x, Opnd y, Opn
     };
     Opnd col = op(Op::kAdd, x, at(0)), row = y.r.is_imm() ? op(Op::kAdd, at(1), y) : op(Op::kAdd, y, at(1));
     if (in.target == S::TexTarget::k3D) { // level l has 2^l slices beside each other
+        if (z.r.is_imm()) z = materialize(z);
         const Opnd l = op(Op::kShr, at(3), num(16)), down = op(Op::kShr, z, l), back = op(Op::kShl, down, l);
         col = op(Op::kAdd, col, mul(op(Op::kXor, z, back), op(Op::kAnd, at(3), num(0xffff))));
         z = down;
     }
-    if (!z.r.is_imm()) row = op(Op::kAdd, row, mul(z, at(2)));
+    if (!z.r.is_imm() || z.r.imm) row = op(Op::kAdd, row, mul(z, at(2)));
     if (ia.bytes > 1) col = op(Op::kShl, col, num(static_cast<uint32_t>(__builtin_ctz(ia.bytes))));
     const Opnd tiles = op(Op::kAdd, mul(op(Op::kShr, row, num(5)), pitch), op(Op::kShl, op(Op::kShr, col, num(7)), num(12)));
     const Opnd column = op(Op::kShl, op(Op::kAnd, col, num(0x70)), num(5)), line = op(Op::kShl, op(Op::kAnd, row, num(31)), num(4));
