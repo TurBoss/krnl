@@ -593,7 +593,8 @@ void pipe_caps_hook(FbDev* self, abi::PipeCaps& c) {
                  abi::kPipeFeatTexCompressed | abi::kPipeFeatTexRgtc | abi::kPipeFeatSrgb | abi::kPipeFeatFmtWide |
                  abi::kPipeFeatDepthFloat | abi::kPipeFeatDualSrc | abi::kPipeFeatStreamOut |
                  abi::kPipeFeatGeometry;
-    c.features2 = abi::kPipeFeat2TexBptc | abi::kPipeFeat2CullDistance | abi::kPipeFeat2FineDerivatives | abi::kPipeFeat2TargetReads;
+    c.features2 = abi::kPipeFeat2TexBptc | abi::kPipeFeat2CullDistance | abi::kPipeFeat2FineDerivatives | abi::kPipeFeat2TargetReads |
+                  abi::kPipeFeat2MultiViewport;
     // multisampled targets and textures in 2D macro tiles on CIK / VI, at the standard sample locations; sample
     // shading runs every sample
     c.sample_counts = 1u;
@@ -2827,21 +2828,22 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     // 6. Viewport, Clip Space, Scissor, Rasterizer/Culling
     const bool half_z = (st.rs.flags & abi::kPipeRsClipHalfZ) != 0u;
     const bool depth_clamp = (st.rs.flags & abi::kPipeRsDepthClamp) != 0u;
-    const float xs = st.vp.w * 0.5f;
-    const float xo = st.vp.x + st.vp.w * 0.5f;
-    const float ys = st.vp.h * 0.5f;
-    const float yo = st.vp.y + st.vp.h * 0.5f;
-    const float zs = half_z ? (st.vp.zfar - st.vp.znear) : ((st.vp.zfar - st.vp.znear) * 0.5f);
-    const float zo = half_z ? st.vp.znear : ((st.vp.zfar + st.vp.znear) * 0.5f);
-    const uint32_t vport[6] = {
-        f32_bits(xs), f32_bits(xo), f32_bits(ys), f32_bits(yo), f32_bits(zs), f32_bits(zo),
-    };
-    pm4_set_context_reg_seq(emit, kCtxPaClVportXscale0, vport, 6u);
+    // the viewport indices the shader selects from (USE_VTX_VIEWPORT_INDX), each with its transform and depth range;
     // the DB clamps depth to the depth range only when clamping, otherwise to [0, 1] (radv RADV_DEPTH_CLAMP_MODE_ZERO_TO_ONE)
-    const float zmin = !depth_clamp ? 0.0f : (st.vp.znear < st.vp.zfar) ? st.vp.znear : st.vp.zfar;
-    const float zmax = !depth_clamp ? 1.0f : (st.vp.znear > st.vp.zfar) ? st.vp.znear : st.vp.zfar;
-    pm4_set_context_reg(emit, kCtxPaScVportZmin0, f32_bits(zmin));
-    pm4_set_context_reg(emit, kCtxPaScVportZmax0, f32_bits(zmax));
+    const uint32_t vp_n = vs->writes_viewport ? (st.views ? (st.views < abi::kPipeMaxViewports ? st.views : abi::kPipeMaxViewports) : 1u) : 1u;
+    for (uint32_t v = 0u; v < vp_n; ++v) {
+        const P::Viewport& vp = P::view(st, v).vp;
+        const float zs = half_z ? (vp.zfar - vp.znear) : ((vp.zfar - vp.znear) * 0.5f);
+        const float zo = half_z ? vp.znear : ((vp.zfar + vp.znear) * 0.5f);
+        const uint32_t vport[6] = {
+            f32_bits(vp.w * 0.5f), f32_bits(vp.x + vp.w * 0.5f), f32_bits(vp.h * 0.5f), f32_bits(vp.y + vp.h * 0.5f),
+            f32_bits(zs), f32_bits(zo),
+        };
+        pm4_set_context_reg_seq(emit, kCtxPaClVportXscale0 + v * 0x18u, vport, 6u);
+        const uint32_t zr[2] = {f32_bits(!depth_clamp ? 0.0f : vp.znear < vp.zfar ? vp.znear : vp.zfar),
+                                f32_bits(!depth_clamp ? 1.0f : vp.znear > vp.zfar ? vp.znear : vp.zfar)};
+        pm4_set_context_reg_seq(emit, kCtxPaScVportZmin0 + v * 8u, zr, 2u);
+    }
     pm4_set_context_reg(emit, kCtxPaClVteCntl, 0x0000043Fu); // enable X/Y/Z viewport scale+offset, divide by W, VTX_W0_FMT=1 (1/W)
     uint32_t clip_cntl = (half_z ? (1u << 19) : 0u) |
                          (depth_clamp ? ((1u << 26) | (1u << 27)) : 0u) |
@@ -2908,27 +2910,32 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
                             1u << 11 | ((st.rs.flags & abi::kPipeRsPointSpriteLowerLeft) ? 1u << 14 : 0u));
 
     if (fb_w == 0u) fb_w = fb_h = kGcnMaxRtDim; // no target: the viewport and the scissor alone limit the draw
-    uint32_t sc_x0 = 0u, sc_y0 = 0u, sc_x1 = fb_w, sc_y1 = fb_h;
-    if (st.scissor_en) {
-        sc_x0 = st.scissor.x;
-        sc_y0 = st.scissor.y;
-        sc_x1 = st.scissor.x + st.scissor.w;
-        sc_y1 = st.scissor.y + st.scissor.h;
-        if (sc_x0 > fb_w) sc_x0 = fb_w;
-        if (sc_y0 > fb_h) sc_y0 = fb_h;
-        if (sc_x1 > fb_w) sc_x1 = fb_w;
-        if (sc_y1 > fb_h) sc_y1 = fb_h;
-    }
-    const uint32_t sc_tl = (sc_x0 & 0x7FFFu) | ((sc_y0 & 0x7FFFu) << 16);
-    const uint32_t sc_br = (sc_x1 & 0x7FFFu) | ((sc_y1 & 0x7FFFu) << 16);
+    // the scissor of viewport index v within the targets; with several indices only the viewport scissors cut
+    auto scissor = [&](uint32_t v, uint32_t& tl, uint32_t& br) {
+        const P::View vw = P::view(st, v);
+        uint32_t x0 = 0u, y0 = 0u, x1 = fb_w, y1 = fb_h;
+        if (vw.scissor_en) {
+            x0 = vw.scissor.x < fb_w ? vw.scissor.x : fb_w, y0 = vw.scissor.y < fb_h ? vw.scissor.y : fb_h;
+            const uint64_t ex = uint64_t{vw.scissor.x} + vw.scissor.w, ey = uint64_t{vw.scissor.y} + vw.scissor.h;
+            x1 = ex < fb_w ? static_cast<uint32_t>(ex) : fb_w, y1 = ey < fb_h ? static_cast<uint32_t>(ey) : fb_h;
+        }
+        tl = (x0 & 0x7FFFu) | ((y0 & 0x7FFFu) << 16), br = (x1 & 0x7FFFu) | ((y1 & 0x7FFFu) << 16);
+    };
+    uint32_t sc_tl = 0u, sc_br = 0u;
+    if (vp_n > 1u) sc_br = (fb_w & 0x7FFFu) | ((fb_h & 0x7FFFu) << 16);
+    else scissor(0u, sc_tl, sc_br);
     pm4_set_context_reg(emit, kCtxPaScScreenScissorTl, sc_tl);
     pm4_set_context_reg(emit, kCtxPaScScreenScissorBr, sc_br);
     pm4_set_context_reg(emit, kCtxPaScWindowScissorTl, sc_tl | (1u << 31));
     pm4_set_context_reg(emit, kCtxPaScWindowScissorBr, sc_br);
     pm4_set_context_reg(emit, kCtxPaScGenericScissorTl, sc_tl | (1u << 31));
     pm4_set_context_reg(emit, kCtxPaScGenericScissorBr, sc_br);
-    pm4_set_context_reg(emit, kCtxPaScVportScissor0Tl, sc_tl | (1u << 31));
-    pm4_set_context_reg(emit, kCtxPaScVportScissor0Br, sc_br);
+    for (uint32_t v = 0u; v < vp_n; ++v) {
+        uint32_t tl = 0u, br = 0u;
+        scissor(v, tl, br);
+        pm4_set_context_reg(emit, kCtxPaScVportScissor0Tl + v * 8u, tl | (1u << 31));
+        pm4_set_context_reg(emit, kCtxPaScVportScissor0Br + v * 8u, br);
+    }
 
     // 7. SPI Varying Routing (VS exports -> FS inputs)
     const uint32_t vs_ec = (vs->num_params > 0u) ? (vs->num_params - 1u) : 0u;
@@ -2940,11 +2947,12 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     // USE_VTX_POINT_SIZE, USE_VTX_RENDER_TARGET_INDX on layered targets, VS_OUT_MISC_VEC_ENA and _SIDE_BUS_ENA,
     // VS_OUT_CCDIST0/1_VEC_ENA, CLIP_DIST_ENA of the enabled clip distances and CULL_DIST_ENA of the written cull
     // distances (radeonsi si_get_vs_out_cntl)
-    const bool misc = vs->writes_point_size || vs->writes_layer || vs->edge_flag;
+    const bool misc = vs->writes_point_size || vs->writes_layer || vs->writes_viewport || vs->edge_flag;
     const uint32_t dists = vs->clip_dist_mask | vs->cull_dist_mask;
     const uint32_t vs_out_cntl = (st.rs.clip_mask & 0xFFu) | uint32_t{vs->cull_dist_mask} << 8 | (vtx_psize ? 1u << 16 : 0u) |
                                  (vs->edge_flag ? 1u << 17 : 0u) | // USE_VTX_EDGE_FLAG
                                  (vs->writes_layer && layered_targets(st) ? 1u << 18 : 0u) |
+                                 (vs->writes_viewport ? 1u << 19 : 0u) | // USE_VTX_VIEWPORT_INDX
                                  (misc ? 1u << 21 | 1u << 24 : 0u) | ((dists & 0x0Fu) ? 1u << 22 : 0u) |
                                  ((dists & 0xF0u) ? 1u << 23 : 0u);
     pm4_set_context_reg(emit, kCtxPaClVsOutCntl, vs_out_cntl);
