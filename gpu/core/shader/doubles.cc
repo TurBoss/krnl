@@ -558,7 +558,8 @@ struct Lower {
         return s;
     }
 
-    // a / b, or 1 / b, on the mantissas: a start value in single precision and two Newton steps
+    // a / b, or 1 / b, on the mantissas. A start value with the error e, rounding to single precision included, has e^2 after a
+    // Newton step. The correction of a quotient squares it once more, so one step is enough there.
     Src newton_div(const Src* a, const Src& b) {
         const Pair y = load(b), x = a ? load(*a) : Pair{k(kOneHi), k(0)};
         auto special = [&](const Src& e) { return op(Op::kUGe, add(e, -1), k(0x7fe)); };
@@ -566,7 +567,7 @@ struct Lower {
         const Src ey = band(shr(y.h, 20), 0x7ff), sy = special(ey), d = mantissa(y, sy);
         const Src start = f(Op::kRcp, D(Op::kD2F, d)), one = kd(kOneHi);
         Src v = D(Op::kF2D, start), sp = sy, other = v;
-        for (uint32_t i = 0; i < 2; ++i) v = mad(v, mad(neg(d), v, one), v);
+        for (uint32_t i = a ? 1 : 0; i < 2; ++i) v = mad(v, mad(neg(d), v, one), v);
         Src ex = k(1023);
         if (a) {
             ex = band(shr(x.h, 20), 0x7ff);
