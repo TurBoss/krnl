@@ -1425,7 +1425,9 @@ void Isel::alu(const Inst& in) {
                             (in.dst.file == File::kOutput && out_direct_[in.dst.index]);
         // and moves of constants into register temps name the block's register of that constant
         const bool reg_temp = in.dst.file == File::kTemp && !in_local(in.dst.index) && in.dst.rel == kNoRel;
-        if (in.op == Op::kMov && !sat && (stored || reg_temp)) {
+        // (fmods emits code for anything but immediates: only those and plain c[] words are looked at)
+        const bool cst = s0.k == kImm || s0.k == kZero || (s0.k == kCb && !s0.neg && !s0.abs);
+        if (in.op == Op::kMov && !sat && (stored || reg_temp) && cst) {
             const Val k = fmods(s0);
             if (k.k == kImm || k.k == kZero || (k.k == kCb && reg_temp)) {
                 res[c] = (k.k == kCb ? const_reg(k, reg_temp) : imm_reg(k.v, reg_temp)).v;
