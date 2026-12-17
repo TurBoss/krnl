@@ -28,6 +28,8 @@ void dump(const Engine& e) {
     d.log("  ipehr ", rd(e, reg::kIpehr), " ipeir ", rd(e, reg::kIpeir));
     d.log("  instdone ", rd(e, reg::kInstdone), " eir ", rd(e, reg::kEir));
     d.log("  fence ", seqno_done(e), " of ", e.seqno);
+    d.log("  request ran ms ", e.watch.ran_us() / 1000, " without progress ", e.watch.still_us() / 1000);
+    d.log("  looks ", e.watch.looks(), " sleeps ", d.irq.sleeps);
 }
 
 // xcs_resume(): an empty, disabled ring first, then the status page, then the ring.

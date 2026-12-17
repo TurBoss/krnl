@@ -121,7 +121,7 @@ FbDev* probe_intel_gen6_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if (!start(ring, d, pinfo)) return nullptr; // its memory may be in the GTT already
     d.name = "intel-gen6";
     d.hw_present = true;
-    irq_start(d, pinfo.irq);
+    d.irq.line = pinfo.irq; // waits poll, which is faster without vsync: `set fence_irq 1`
     clocks_init(d);
     d.power.clock_saving = true;
     rc6_enable(d, true);

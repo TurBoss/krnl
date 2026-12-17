@@ -749,17 +749,25 @@ without depth test 1.16 ms, blended ones 0.08 ms, models 0.04 ms.
 - No fast colour clears. The surface state of Haswell has one bit per channel for the clear value, so 0 or 1, and Quake clears to
   0.5. They also need a whole tiled surface of 32 bits per pixel or more without mip levels and layers, and a resolve before the
   surface is sampled, shown or read. What a program that clears to black would gain is not measured. MCS for samples is another matter.
-- gpu-srv polls the fence for 90 % of a CPU. Sleeping until the interrupt of each fence takes 23 % and is slower: 114.9 instead of
-  139.4 fps, 132.5 with `clock_floor`. A CPU that sleeps slows the ring between the GPU and the memory. (2160x1440, flipped, no vsync)
-  - The package is at its limit of 16.9 W either way. The 1.6 W that the cores save go to the GPU, so a game that draws as fast as
-    it can saves no energy: 121 mJ per frame polling, 127 with interrupts and `clock_floor`.
-  - A frame has 22 fences and the server sleeps 15 times, as each of them wakes it. Only the last one ends the wait. The GPU has
-    nothing to do then until the flip is written, so the time that the CPU takes to wake adds to the frame.
+- gpu-srv polls the fence for 80 to 90 % of a CPU. `set fence_irq 1` lets it sleep until the interrupt of each fence or flip instead.
+  Quake demo1 at 2160x1440, flipped, two runs each (8a62f4b1):
+
+  | waits | no vsync | package | vsync | package |
+  |---|---|---|---|---|
+  | poll (default) | 214 fps | 16.9 W | 59.9 fps | 15.2 and 15.6 W |
+  | sleep, `clock_floor` | 193 fps | 16.9 W | 59.8 fps | 14.1 W |
+  | sleep | 168 fps | 16.9 W | 59.8 fps | 13.7 and 13.8 W |
+
+  - A CPU that sleeps slows the ring between the GPU and the memory. Without vsync the package is at its limit either way, so a game
+    that draws as fast as it can saves no energy: 79 mJ per frame polling, 88 with interrupts and `clock_floor`.
+  - Measured before, at 139 fps: a frame has 22 fences and the server sleeps 15 times, as each of them wakes it. Only the last one
+    ends the wait. The GPU has nothing to do then until the flip is written, so the time that the CPU takes to wake adds to it.
   - With `clock_floor` the ring has at least 1.8 GHz for a GT clock of 750 MHz, more than the 1.7 GHz of a polling CPU. So it does not
     explain the last 5 % (0.37 ms per frame). The time to wake does if the CPU leaves C7, 166 us by the table of the kernel, once
     or twice per frame: not measured yet.
   - A short poll before the sleep does not help, as waits last most of the frame. Polling after it does if the CPU knows that the end
-    is near: `irq_sleep()` sleeps until only the last request is left.
+    is near: `irq_sleep()` sleeps until only the last request is left. That gained nothing (193 fps). Sleeping only for the flip
+    with vsync may keep most of the saving: not measured yet.
 
 ## Testing without a reboot
 
