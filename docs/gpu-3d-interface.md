@@ -566,6 +566,8 @@ without them returns `QueryState::kLost` for a query; its clients then see "unkn
 
 - `gl_glsl_test` (not in the repository) draws the GL tests on the software pipe, on the fixed-function level with the T&L
   layer, and random GL 1.x scenes on both.
+- `fp64_test` (not in the repository) compares every operation on doubles, in the interpreter and after `lower_doubles()` for
+  different sets of native ones, with the host: bit for bit, only division and roots from Newton steps within 2.5 ulp.
 - `glsuite` (`user/glsuite/gl4.cc`): pixels of the OpenGL 4 extensions that the driver has.
 - `glsuite --gl43 [part of a name]` (`user/glsuite/gl43.cc`, also part of the whole `glsuite`): storage buffers, compute
   shaders, images, atomic counters, stores of fragment and vertex shaders, clip control and texture reads. Tests that need
