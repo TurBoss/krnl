@@ -3431,6 +3431,17 @@ bool pipe_copy_hook(FbDev* self, uint64_t dst, uint64_t src, uint64_t bytes) {
 bool is_draw_depth(P::PipeFmt f) { return f == P::PipeFmt::kZ16Unorm || f == P::PipeFmt::kZ32Float; }
 
 // Why a blit cannot draw: formats the CB or the texture unit lacks, depth the DB does not hold
+// The uint format of an element size, kNone without one
+P::PipeFmt raw_uint_fmt(uint32_t bytes) {
+    switch (bytes) {
+    case 1u: return P::PipeFmt::kR8Uint;
+    case 2u: return P::PipeFmt::kR16Uint;
+    case 4u: return P::PipeFmt::kR32Uint;
+    case 8u: return P::PipeFmt::kR32G32Uint;
+    case 16u: return P::PipeFmt::kR32G32B32A32Uint;
+    default: return P::PipeFmt::kNone;
+    }
+}
 const char* blit_draw_refusal(const P::Surface& ds, const P::Surface& ss, uint32_t& val) {
     const bool depth = P::fmt_info(ds.fmt).kind == P::kDepth;
     GcnZsLayout l;
@@ -4177,13 +4188,19 @@ bool pipe_blit_hook_do(FbDev* self, const P::Surface& dsurf, const P::Rect& dr,
             return ok;
         }
     }
-    // Scaled, format-converting, mirrored or unaligned blits draw on the 3D engine
+    // Scaled, format-converting, mirrored or unaligned blits draw on the 3D engine; unscaled copies of a format the CB
+    // does not write move its bits as the uint format of its element size (radeonsi's resource copies)
+    P::Surface rd = ds, rs = ss;
+    if (ds.fmt == ss.fmt && dr.w == sr.w && dr.h == sr.h && !db_zs && (!map_cb_fmt(ds.fmt).valid || map_cb_fmt(ds.fmt).internal)) {
+        const P::PipeFmt raw = raw_uint_fmt(zfi.bytes);
+        if (raw != P::PipeFmt::kNone && !zfi.compressed) rd.fmt = rs.fmt = raw, filter = abi::PipeFilter::kNearest;
+    }
     uint32_t val = FbDev::kPipeNoReasonVal;
-    const char* why = d->ring_ready ? blit_draw_refusal(ds, ss, val) : "no command ring";
+    const char* why = d->ring_ready ? blit_draw_refusal(rd, rs, val) : "no command ring";
     if (!why) {
         gcn_pipe_flush_rt(d);
         d->trace_path = 'R';
-        const bool ok = blit_draw(d, ds, dr, ss, sr, filter, mirror_x, mirror_y);
+        const bool ok = blit_draw(d, rd, dr, rs, sr, filter, mirror_x, mirror_y);
         if (ok && ds.driver_zs) gcn_zs_seen(d, ds.mem.vram, ds.fmt, ds.width, ds.height, ds.pitch);
         return ok;
     }
