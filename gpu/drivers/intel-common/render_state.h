@@ -374,7 +374,7 @@ bool stage_surfaces(Batch& b, const HwSurf* rt, uint32_t nrt, const StageBind& b
         const uint32_t off = b.alloc(Hw::kSurf, Hw::kSurf, &q);
         if (!q) return false;
         if (i.surf.pitch == 1 && !i.surf.format) Hw::raw(q, i.surf.addr, i.surf.width);
-        else Hw::surf(q, i.surf, false);
+        else Hw::surf(q, i.surf, i.surf.native); // one level, as a target
         b.state[st.bt / 4 + i.bti] = off;
     }
     // samplers and border colours

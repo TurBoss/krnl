@@ -220,7 +220,7 @@ bool staged(fb::FbDev* dev, Context& c, Temp& temp, const Surf& s, Region r, Sam
     t.fmt = f.pipe, t.width = w, t.height = h;
     pipe::Surface ts;
     ts.fmt = f.pipe, ts.width = w, ts.height = h;
-    uint64_t size = dev->pipe_tex_size ? dev->pipe_tex_size(dev, t) : 0;
+    uint64_t size = dev->pipe_tex_size && !dev->pipe_tex_linear ? dev->pipe_tex_size(dev, t) : 0;
     const bool laid_out = size != 0;
     if (laid_out) {
         ts.tex_width = w, ts.tex_height = h;

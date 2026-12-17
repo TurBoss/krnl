@@ -4,62 +4,11 @@
 
 #include "GL/gl.h"
 #include "gl4.h"
-#include "libc/stdio.h"
-#include "libc/string.h"
+#include "gltest.h"
+
+using namespace gltest;
 
 namespace {
-
-constexpr int kN = 32;
-using Image = GLfloat[kN][kN][4];
-Image g_px;
-bool g_ok;
-
-const char* const kVs = "#version 150\nvoid main() { gl_Position = vec4(gl_VertexID == 1 ? 3 : -1, gl_VertexID == 2 ? 3 : -1, 0.5, 1); }";
-
-bool has(const char* name) {
-    GLint n = 0;
-    glGetIntegerv(GL_NUM_EXTENSIONS, &n);
-    for (GLint i = 0; i < n; ++i)
-        if (!strcmp(reinterpret_cast<const char*>(glGetStringi(GL_EXTENSIONS, static_cast<GLuint>(i))), name)) return true;
-    return false;
-}
-
-GLuint link(GLuint p) {
-    GLint ok = 0;
-    char log[512] = "";
-    glLinkProgram(p), glGetProgramiv(p, GL_LINK_STATUS, &ok);
-    if (!ok) glGetProgramInfoLog(p, sizeof log, nullptr, log), printf("  link: %s\n", log), g_ok = false;
-    return p;
-}
-void attach(GLuint p, GLenum stage, const char* src) {
-    const GLuint s = glCreateShader(stage);
-    GLint ok = 0;
-    char log[512] = "";
-    glShaderSource(s, 1, &src, nullptr), glCompileShader(s), glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
-    if (!ok) glGetShaderInfoLog(s, sizeof log, nullptr, log), printf("  compile: %s\n", log), g_ok = false;
-    glAttachShader(p, s), glDeleteShader(s);
-}
-GLuint program(const char* vs, const char* fs, const char* gs = nullptr) {
-    const GLuint p = glCreateProgram();
-    attach(p, GL_VERTEX_SHADER, vs), attach(p, GL_FRAGMENT_SHADER, fs);
-    if (gs) attach(p, GL_GEOMETRY_SHADER, gs);
-    return link(p);
-}
-
-void draw() { glDrawArrays(GL_TRIANGLES, 0, 3); }
-void clear(float r = 0, float g = 0, float b = 0) { glClearColor(r, g, b, 0), glClear(GL_COLOR_BUFFER_BIT); }
-void read() { glReadPixels(0, 0, kN, kN, GL_RGBA, GL_FLOAT, g_px); }
-
-bool close(float a, float b, float tol) { return a - b <= tol && b - a <= tol; }
-void expect(int x, int y, float r, float g, float b, float tol = 0.004f) {
-    const GLfloat* p = g_px[y][x];
-    if (close(p[0], r, tol) && close(p[1], g, tol) && close(p[2], b, tol)) return;
-    printf("  pixel %d, %d: %d %d %d, not %d %d %d (1/1000)\n", x, y, static_cast<int>(p[0] * 1000), static_cast<int>(p[1] * 1000), static_cast<int>(p[2] * 1000),
-           static_cast<int>(r * 1000), static_cast<int>(g * 1000), static_cast<int>(b * 1000));
-    g_ok = false;
-}
-
-void nearest(GLenum target) { glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_NEAREST), glTexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_NEAREST); }
 
 void texture_view() {
     GLuint t[2];
