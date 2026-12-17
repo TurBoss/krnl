@@ -58,7 +58,7 @@ bool cursor_move_hook(FbDev* self, int32_t x, int32_t y, bool visible) {
         // The cursor takes the plane's way through gamma and colour conversion.
         const uint32_t plane = rd(d, reg::kDspCntr);
         if (!d.snb()) cur_wr(d, reg::kCurFbc, 0);
-        cur_wr(d, reg::kCurCntr, !on ? 0u : reg::kCurMode64Argb | (d.snb() ? reg::kCurNoTrickle : 0u) |
+        cur_wr(d, reg::kCurCntr, !on ? 0u : reg::kCurMode64Argb | (d.snb() ? reg::kNoTrickle : 0u) |
                                             (plane & reg::kDspGamma ? reg::kCurGamma : 0u) | (plane & reg::kDspCsc ? reg::kCurCsc : 0u));
         s.cursor_on = on;
     }

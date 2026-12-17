@@ -90,7 +90,7 @@ inline constexpr uint32_t kFrameCount = 0x70040;
 inline constexpr uint32_t kDspEnable = 1u << 31, kDspGamma = 1u << 30, kDspCsc = 1u << 24, kDspTiled = 1u << 10;
 inline constexpr uint32_t kCurCntr = 0x70080, kCurBase = 0x70084, kCurPos = 0x70088, kCurFbc = 0x700a0;
 inline constexpr uint32_t kCurMode64Argb = 0x27, kCurGamma = 1u << 26, kCurCsc = 1u << 24;
-inline constexpr uint32_t kCurNoTrickle = 1u << 14; // Sandy Bridge: fetch in bursts only
+inline constexpr uint32_t kNoTrickle = 1u << 14; // planes and cursors of Sandy Bridge: fetch in bursts only
 inline constexpr uint32_t kDpA = 0x64000;            // the panel port of Sandy Bridge
 inline constexpr uint32_t kWm0A = 0x45100, kWm0B = 0x45104, kWm0C = 0x45200, kWmLp1 = 0x45108, kWmLpEnable = 1u << 31;
 inline constexpr uint32_t kWmLpSprite = 0x45120, kArbCtl = 0x45000;
