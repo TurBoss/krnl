@@ -482,7 +482,7 @@ void centroid_inputs(GLuint fb) {
             }
     }
     g_ok = g_ok && n == 4 && edges > 500 && worst < 1 && plain < 0.01f;
-    if (!g_ok) printf("  %d samples, %d edge pixels, centroid off by %d/1000, without by %d/1000\n", n, edges, static_cast<int>(worst * 1000), static_cast<int>(plain * 1000));
+    printf("  %d samples, %d edge pixels, centroid off by %d/1000, without by %d/1000\n", n, edges, static_cast<int>(worst * 1000), static_cast<int>(plain * 1000));
     glDeleteFramebuffers(1, &ms), glDeleteRenderbuffers(1, &rb), glDeleteProgram(p);
 }
 
