@@ -288,6 +288,11 @@ counts as a vec4 of the GSVS stride), 32 inputs and 32 outputs.
   - EMIT stores every output component k at cnt * 4 + k * max_vertices * 4 through a swizzled GSVS V#
     (stride 4 * components * max_vertices, INDEX_STRIDE 16, 64 records) for lanes with cnt below
     max_vertices, then s_sendmsg GS EMIT with M0 = wave id. EndPrim sends CUT, the end GS_DONE.
+    EMIT and CUT are branched around when EXEC is 0 (after a break, an untaken branch or with every
+    lane past max_vertices): an s_sendmsg with EXEC 0 may lock up the SQ (LLVM's
+    hasUnwantedEffectsWhenEXECEmpty). GS_DONE goes with the EXEC the wave started with. Before
+    2026-12-17 82 of the recorded piglit GS pipelines sent EMIT with EXEC 0 (gs-conditional-emit and
+    triangle-strip among them), which hung the Kabini with VGT and SPI busy and the ring idle.
   - The copy shader is a VS reading input i component c at v0 * 4 + (i * 4 + c) * max_vertices * 64
     from the GSVS ring in its own vertex table. It is built from the GS outputs only (GcnGsInfo) and
     carries the stream output: its variants come from that list, not from a serialized module.

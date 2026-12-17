@@ -948,12 +948,25 @@ struct Cg {
         sopp(kPNop); // VI: SALU M0 write before s_sendmsg
         sopp(kPSendmsg, msg);
     }
+    // EMIT and CUT are skipped without lanes: s_sendmsg with EXEC 0 may lock up the SQ (LLVM's
+    // hasUnwantedEffectsWhenEXECEmpty), and code after a break or an untaken branch runs with EXEC 0
+    void gs_msg_lanes(uint16_t msg, bool wait_vm) {
+        const uint32_t pre = cur_blk(), skip = new_label();
+        branch(kPExecz, skip);
+        const uint32_t body = new_block();
+        edge(pre, body);
+        if (wait_vm) sopp(kPWait, 0x0F70u); // vmcnt(0): the vertex is in the ring when the VGT counts it
+        gs_msg(msg);
+        const uint32_t after = new_block();
+        place_label(skip);
+        edge(body, after), edge(pre, after);
+    }
     // Emit: the outputs of lanes below gs_max_vertices go to the stream's GSVS ring at dword (k * max + count) of
     // each output component k, in a V# swizzled across the lanes (radeonsi), then GS EMIT; EndPrim: GS CUT; the
     // stream in bits 8-9 of the message
     bool gs_emit(bool emit, uint8_t stream) {
         if (stream >= S::kMaxVertexStreams || r_cnt[stream] == kNone) return false;
-        if (!emit) return gs_msg(static_cast<uint16_t>(kMsgGsCut | stream << 8)), true;
+        if (!emit) return gs_msg_lanes(static_cast<uint16_t>(kMsgGsCut | stream << 8), false), true;
         const uint32_t n_out = static_cast<uint32_t>(ir.outputs.size()), mx = ir.gs_max_vertices, cnt = r_cnt[stream];
         const Opd in = R(vreg(Rc::kS, 2, 2)), save = R(vreg(Rc::kS, 2, 2)), off = tv();
         valu(VOp::kCmpGtU, in, L(mx), R(cnt));
@@ -974,8 +987,7 @@ struct Cg {
             mubuf(kBufStore1, R(io_reg(out_vr, k / 4u, static_cast<uint8_t>(k % 4u))), a, R(r_gsvs[stream]), R(r_gs2vs),
                   base < 4096u ? base : 0u, static_cast<uint16_t>(kFStore | kFOffen | kFGlc | kFSlc));
         }
-        sopp(kPWait, 0x0F70u); // vmcnt(0): the vertex is in the ring when the VGT counts it
-        gs_msg(static_cast<uint16_t>(kMsgGsEmit | stream << 8));
+        gs_msg_lanes(static_cast<uint16_t>(kMsgGsEmit | stream << 8), true);
         sop1(kSMovB64, H(kExec), save);
         valu(VOp::kAddI, R(cnt), H(128u + 1u), R(cnt));
         return true;
@@ -4089,6 +4101,7 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
                             k * 16u + c * 4u, static_cast<uint16_t>(kFStore | kFGlc | kFSlc));
             }
     } else if (g.gs) {
+        g.sop1(kSMovB64, H(kExec), R(g.r_live)); // GS_DONE never with EXEC 0: every lane that started
         g.sopp(kPWait, 0x0F70u);
         g.gs_msg(kMsgGsDone);
     } else if (g.tcs) {
