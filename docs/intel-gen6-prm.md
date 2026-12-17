@@ -156,12 +156,12 @@ surface messages, byte scattered, scratch block, memory fence.
 
 | Question | Manual | Driver | Gap |
 |---|---|---|---|
-| Which stages may write | No restriction by stage found [inference from absence]. 3.3: "Prior to End of Thread with a URB_WRITE, the kernel must ensure all writes are complete by sending the final write as a committed write for all non-pixel shaders". V2P1 4.5 lists for the GS "data written to memory buffers via the DataPort" | compute only; stage.cc returns "stores of fragment shaders on this hardware generation" | **missing in VS, GS, PS** |
-| Atomics | 3.9.8: add, sub, inc, dec, min, max, signed min and max, exchange, compare and exchange, and, or, xor; 8 lanes; 32 bit | compute only | no float, no 64 bit in hardware |
+| Which stages may write | No restriction by stage found [inference from absence]. 3.3: "Prior to End of Thread with a URB_WRITE, the kernel must ensure all writes are complete by sending the final write as a committed write for all non-pixel shaders". V2P1 4.5 lists for the GS "data written to memory buffers via the DataPort" | compute and fragment shaders, no capability offers the latter yet | VS and GS: no extension of the HD 3000 needs them, their limits stay 0 |
+| Atomics | 3.9.8: add, sub, inc, dec, min, max, signed min and max, exchange, compare and exchange, and, or, xor; 8 lanes; 32 bit | same stages | no float, no 64 bit in hardware |
 | Ordering | 3.4: in order from the same thread | | no fence message; commit writes do it |
 | Image writes | 3.9.9.2.1: "101: SIMD8_IMAGE_WR: SIMD8 2D/3D Image Write ... [DevSNB Only]"; buffers to 8K elements; one layer per message; pixel shader threads only. From a compute thread it wrote nothing on the HD 3000 | raw writes, packed by the shader | formats converted by hardware possible |
 | Stores below 32 bits | no message | read, modify, write | none |
-| Helper pixels | R1.7 pixel mask, "not a duplicate of the Dispatch Mask"; scattered and atomic messages must use it | g1.7 used on newer generations | same method |
+| Helper pixels | R1.7 pixel mask, "not a duplicate of the Dispatch Mask"; scattered and atomic messages must use it | same | none |
 | Early depth | 7.5.2: on DevSNB+ "always enabled", no bit to turn it off | | see below the table |
 
 **Can the depth test be late?** The early test has no disable bit and is called "only a performance feature". Only a shader with
