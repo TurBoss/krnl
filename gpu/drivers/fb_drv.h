@@ -141,6 +141,7 @@ struct FbDev {
     // The token of their last work has passed. When it returns, the GPU cannot reach the pages any more.
     void (*hw_sys_unmap)(FbDev* self, uint64_t off) = nullptr;
     uint64_t sys_max_addr = 0; // set by the driver: highest end address of a page for hw_sys_map, 0 = any
+    uint64_t sys_reach = 0;    // set by the driver: most bytes for sys_limit, what the GPU can address of them, 0 = any
     bool pipe_tex_vram = false; // textures in system memory cannot be drawn with: creating one fails instead
     // Brings rectangle (x, y, w, h) of the surface at vram_off up to date for a CPU read; GPU copies stay valid.
     bool (*hw_sync_read)(FbDev* self, uint64_t vram_off, uint32_t x, uint32_t y, uint32_t w, uint32_t h) = nullptr;
