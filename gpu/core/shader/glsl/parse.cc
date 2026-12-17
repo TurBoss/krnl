@@ -1955,6 +1955,8 @@ Type Parser::struct_spec() {
     advance();
     uint32_t name = kNone;
     if (is(T::kIdent)) name = cur().val, advance();
+    // GLSL 1.10 section 3.7 reserves "gl_" identifiers; Mesa applies it to structure and member names too
+    if (!builtin && name != kNone && starts_with(sh.names.str(name), "gl_")) error(at, "identifiers starting with 'gl_' are reserved");
     if (!expect(T::kLBrace, "expected '{' in structure definition")) return err_type();
     if (!global() && !builtin && name != kNone && lookup_local(name)) {
         error(at, "structure name redefined in this scope");
@@ -1974,6 +1976,7 @@ Type Parser::struct_spec() {
         do {
             const Token nm = cur();
             if (!expect(T::kIdent, "expected member name")) return err_type();
+            if (!builtin && starts_with(sh.names.str(nm.val), "gl_")) error(nm, "identifiers starting with 'gl_' are reserved");
             const Type t = array_suffix(base);
             if (t.unsized()) error(nm, "structure member arrays must be sized");
             for (const Member& m : mem)
