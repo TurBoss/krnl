@@ -34,6 +34,8 @@ inline constexpr uint32_t kDramClock = 0x145e04, kMemLatency = 0x145d10;
 
 // Fences that show a tiled surface linear in the aperture, 8 bytes each
 inline constexpr uint32_t kFenceLo = 0x100000, kFenceHi = 0x100004, kFenceValid = 1, kFenceTileY = 2;
+// Whether the address bits of tiled surfaces are swizzled for two memory channels, for the GPU and the display (kArbCtl bit 13)
+inline constexpr uint32_t kTileCtl = 0x101000, kArbMode = 0x4030, kDimmC0 = 0x145004, kDimmC1 = 0x145008;
 
 // Engines, relative to the ring base
 inline constexpr uint32_t kRcsBase = 0x2000, kVcsBase = 0x12000, kVecsBase = 0x1a000, kBcsBase = 0x22000;

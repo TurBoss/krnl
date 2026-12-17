@@ -228,6 +228,7 @@ bool blt_init(Device& d);
 
 // display.cc
 bool snb_display_init(Device& d, uint32_t fb);
+void tiling_log(const Device& d);
 bool display_take(Device& d, uint32_t fb);
 bool display_used(const Device& d, gpu::Vec<GttRange>& used);
 bool display_make_linear(Device& d, uint32_t fb);
