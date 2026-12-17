@@ -82,6 +82,16 @@ cp -r piglit.git/tests/spec/glsl-1.10/execution /mnt/x86_64/piglit/glsl-1.10
 sync
 ```
 
+Shader tests with SPIR-V in text form need `spirv-as`, which krnl does not have. A host program
+assembles their modules into `spirv/` of the `PIGLIT_TARGET_SOURCE` directory, where piglit finds them
+by the hash of the text (`scripts/piglit-spirv.c`):
+
+```bash
+clang -O1 -DPIGLIT_SPIRV_HOST -Ipiglit.git/tests/shaders -o objs/piglit-spirv scripts/piglit-spirv.c
+mkdir -p /mnt/piglit/spirv
+objs/piglit-spirv /mnt/piglit $(grep -rl 'shader spirv\]' piglit.git/tests --include='*.shader_test')
+```
+
 On the target (via `rshd` or serial console), ensure `nfs-srv` and `gpu-srv` are running, then run
 individual GL C tests or `shader_runner` with `-auto`:
 
