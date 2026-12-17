@@ -84,6 +84,7 @@ struct Options {
     bool vertex_layer = false;  // GL_AMD_vertex_shader_layer, GL_AMD_vertex_shader_viewport_index
     uint32_t max_version = 120; // highest desktop #version accepted; 130 needs integer shader support, 140 buffer textures, 150 geometry
                                 // shaders, 330 the other OpenGL 3.3 features; 400 to 460 take those of their OpenGL version
+    uint32_t max_es = 100; // highest GLSL ES #version accepted: 300 of GL_ARB_ES3_compatibility, 310 of GL_ARB_ES3_1_compatibility
     bool compat = true; // GL_ARB_compatibility: the fixed-function built-ins of GLSL 1.30 stay in later versions
     uint32_t max_uniform_vec4s = 4096; // per stage constant buffer
     uint32_t max_uniform_locations = 65536; // GL_ARB_explicit_uniform_location
@@ -196,6 +197,7 @@ struct Shader {
     bool ok = false;
     bool es = false;
     uint16_t version = 110;
+    uint16_t es3 = 0; // 300 or 310: GLSL ES 3, based on desktop GLSL version with es false
     uint32_t flags = 0;
     Options opt;
     Vec<char> log; // NUL-terminated "0:LINE(COL): error: ..." lines

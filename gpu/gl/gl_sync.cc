@@ -205,6 +205,7 @@ void glGetInteger64v(GLenum pname, GLint64* params) {
     if (query_reject() || !params) return;
     if (pname == GL_TIMESTAMP && gl_timestamp(*params)) return;
     if (pname == GL_MAX_SERVER_WAIT_TIMEOUT) return (void)(*params = 0x7fffffffffffffffll);
+    if (pname == GL_MAX_ELEMENT_INDEX && es3_ok()) return (void)(*params = 0xffffffffll);
     GLint v[16] = {};
     const ErrScope err;
     glGetIntegerv(pname, v);

@@ -121,8 +121,7 @@ struct Mirror {
 struct IdxRange {
     uint32_t buf, off, count, gen, lo, hi;
     uint8_t ib;
-    bool restart; // without the indices equal to restart_index
-    uint32_t restart_index;
+    RestartCut cut; // without the indices equal to it
 };
 
 // Recorded quads and polygons with outlined or point faces need two passes: triangles to record, then the outlines
@@ -3188,12 +3187,12 @@ void draw_indexed(abi::PipePrim prim, uint32_t count, int32_t base_vertex, uint3
 }
 
 void draw_indexed_stream(abi::PipePrim prim, const void* idx, uint32_t count, uint32_t bytes, int32_t base_vertex,
-                         uint32_t lo, uint32_t hi, bool restart = false) {
+                         uint32_t lo, uint32_t hi, RestartCut cut = {}) {
     GlslState* st = S();
     const uint32_t off = stream_put(idx, count * bytes); // reserved by the caller
     uint32_t w[6];
     hdr(w, GpuCmdOp::kPipeSetIndexBuffer, 6);
-    w[1] = st->stream_h, w[2] = off, w[3] = bytes, w[4] = restart, w[5] = restart ? ctx().restart_index : 0u;
+    w[1] = st->stream_h, w[2] = off, w[3] = bytes, w[4] = cut.on, w[5] = cut.on ? cut.index : 0u;
     emit(key_of(GpuCmdOp::kPipeSetIndexBuffer), w, 6);
     draw_indexed(prim, count, base_vertex, lo, hi);
 }
@@ -3542,6 +3541,7 @@ bool glsl_init() {
     }
     // With the extensions OpenGL 3.3 adds to 3.2
     if (o.max_version == 150 && max_dual_source(g) && rgb10_a2ui_ok() && caps.timer_bits) o.max_version = 330;
+    if (o.max_version == 330 && etc2_ok()) o.max_es = 300; // ETC2 is the other part of GL_ARB_ES3_compatibility
     o.texture_array = max_tex_layers() != 0u, o.cube_array = cube_array_ok();
     o.texture_ms = tex_ms_ok();
     o.sample_shading = sample_shading_ok();
@@ -4846,9 +4846,7 @@ bool idx_range_find(uint32_t buf, uint32_t off, uint32_t count, uint32_t ib, uin
     const uint32_t gen = buf_gen(buf);
     if (!gen || st->idx_ranges.empty()) return false;
     const IdxRange& r = st->idx_ranges[idx_slot(st->idx_ranges, buf, off, count, ib)];
-    if (!r.buf || r.gen != gen || r.restart != misc_cap_on<GL_PRIMITIVE_RESTART>() ||
-        (r.restart && r.restart_index != ctx().restart_index))
-        return false;
+    if (!r.buf || r.gen != gen || !(r.cut == restart_cut(ib))) return false;
     lo = r.lo, hi = r.hi;
     return true;
 }
@@ -4872,7 +4870,7 @@ void idx_range_store(uint32_t buf, uint32_t off, uint32_t count, uint32_t ib, ui
     }
     IdxRange& r = t[idx_slot(t, buf, off, count, ib)];
     if (!r.buf) ++st->idx_used;
-    r = IdxRange{buf, off, count, gen, lo, hi, static_cast<uint8_t>(ib), misc_cap_on<GL_PRIMITIVE_RESTART>(), ctx().restart_index};
+    r = IdxRange{buf, off, count, gen, lo, hi, static_cast<uint8_t>(ib), restart_cut(ib)};
 }
 } // namespace
 
@@ -4906,8 +4904,9 @@ void glsl_draw_elements(GLenum mode, GLsizei count, GLenum type, const void* ind
     uint32_t cached_lo = 0, cached_hi = 0;
     const bool cached = g.bound_ibo && idx_range_find(g.bound_ibo, ibo_off, n, ib, cached_lo, cached_hi);
     // One loop per index type, without a size switch per index
-    const bool restart = misc_cap_on<GL_PRIMITIVE_RESTART>();
-    const uint32_t cut = g.restart_index;
+    const RestartCut rc = restart_cut(ib);
+    const bool restart = rc.on;
+    const uint32_t cut = rc.index;
     auto range = [&](const auto* q) {
         for (uint32_t i = 0; i < n; ++i) {
             const uint32_t v = q[i];
@@ -4974,7 +4973,7 @@ void glsl_draw_elements(GLenum mode, GLsizei count, GLenum type, const void* ind
     const bool stream_ib = !g.bound_ibo || ib == 1;
     if (!prepare(mode, lo + bv, hi + bv, stream_ib ? n * (ib == 1 ? 2u : ib) + 16u : 0u)) return;
     const int32_t base = -static_cast<int32_t>(lo);
-    if (stream_ib) return draw_indexed_stream(prim, src, n, ib, base, lo, hi, restart);
+    if (stream_ib) return draw_indexed_stream(prim, src, n, ib, base, lo, hi, rc);
     const uint32_t h = mirror(g.bound_ibo, 0, 0);
     if (!h) return set_err(GL_OUT_OF_MEMORY);
     uint32_t w[7];
@@ -5371,8 +5370,8 @@ uint32_t chain_levels(const GlTexture& t) {
 }
 
 // Storage of level 0 alone is enough while nothing asks for mipmaps, like Mesa's guess in st_AllocTextureImageBuffer
-bool one_level_enough(const GlTexture& t, abi::PipeFmt fmt) {
-    if ((t.min_filter != GL_NEAREST && t.min_filter != GL_LINEAR) || t.auto_mips || t.storage_levels || gpu::bc::block_bytes(fmt)) return false;
+bool one_level_enough(const GlTexture& t) {
+    if ((t.min_filter != GL_NEAREST && t.min_filter != GL_LINEAR) || t.auto_mips || t.storage_levels || comp_fmt(static_cast<GLint>(t.ifmt)) != abi::PipeFmt::kNone) return false;
     for (const TexImage& ti : S()->tex_images)
         if (ti.serial == t.serial && ti.level) return false;
     const DynArray<GlCompImage>& c = ctx().comp_images;
@@ -5494,7 +5493,7 @@ void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32
         const bool mips = t.target != GL_TEXTURE_RECTANGLE;
         while (mips && ((w >> levels) || (h >> levels) || (is3d && (dd >> levels)))) ++levels;
         if (t.storage_levels) levels = t.storage_levels;
-        else if (one_level_enough(t, fmt)) levels = 1;
+        else if (one_level_enough(t)) levels = 1;
         const uint32_t max_tex = g.pipe_caps.max_tex_size;
         if (max_tex && (w > max_tex || h > max_tex || dd > max_tex)) return;
         if (!t.pipe_handle || t.pipe_w != w || t.pipe_h != h || t.pipe_d != dd || t.pipe_fmt != fmt) {
@@ -7184,7 +7183,7 @@ void glVertexAttrib4fv(GLuint i, const GLfloat* v) { if (v) glVertexAttrib4f(i, 
 // GL 2.1 section 2.8: element i of every enabled array as the matching immediate command, the vertex last
 void glArrayElement(GLint i) {
     if (core_rejects()) return;
-    if (misc_cap_on<GL_PRIMITIVE_RESTART>() && static_cast<uint32_t>(i) == ctx().restart_index) return glPrimitiveRestartNV();
+    if (misc_cap_on<GL_PRIMITIVE_RESTART>() && !misc_cap_on<GL_PRIMITIVE_RESTART_FIXED_INDEX>() && static_cast<uint32_t>(i) == ctx().restart_index) return glPrimitiveRestartNV();
     array_element(i);
 }
 

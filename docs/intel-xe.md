@@ -685,6 +685,8 @@ The same backend compiles for Haswell; `Gen` holds the differences. Facts follow
 - **BC6H and BC7** (`kPipeFeat2TexBptc`; with BC1 to BC5 Vulkan `textureCompressionBC`): surface formats 417 to 420, 16 byte
   blocks laid out like BC3. Haswell has the formats too, its driver does not announce them yet. The software pipe decodes
   them with `gpu/core/util/bptc.h`.
+- **ETC2 and EAC** (`kPipeFeat2TexEtc2`, GL_ARB_ES3_compatibility): surface formats 426 to 431 and 448 to 451 of Gfx8 and
+  later, with the block layout of BC1 and BC3. Vulkan `textureCompressionETC2` is not announced yet.
 - **Storage buffers and images of graphics stages** (`PipeCaps::max_gfx_storage_bufs`, `max_gfx_images`; `HwCaps::gfx_stores`,
   Gfx12 only so far, for writes and images): programs of all graphics stages, also hull and domain programs, use the messages and surfaces of compute
   programs (below), with the sizes of images in push constants. Buffers are RAW surfaces at `kBtBuf` + binding. The hardware

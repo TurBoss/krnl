@@ -1094,6 +1094,7 @@ inline GLuint vertex_streams() { return gs5_ok() ? kMaxStreams : 1u; }
 inline GLenum float_enum(GLfloat v) { return v >= 0.0f && v < 65536.0f ? static_cast<GLenum>(v) : 0u; }
 void array_element(GLint i); // glArrayElement without GL_PRIMITIVE_RESTART
 inline bool restart_ok() { return has_glsl(ctx()); } // GL_PRIMITIVE_RESTART
+bool es3_ok();   // GL_ARB_ES3_compatibility
 // Buffer textures (gl_texbuf.cc)
 constexpr GLintptr kTexBufferAlign = 16;
 struct TexBufferView {
@@ -1269,15 +1270,17 @@ constexpr uint32_t kQuerySamples = static_cast<uint32_t>(abi::PipeQueryType::kSa
 constexpr uint32_t kQueryTime    = static_cast<uint32_t>(abi::PipeQueryType::kTimeElapsed);
 constexpr uint32_t kQueryStamp   = static_cast<uint32_t>(abi::PipeQueryType::kTimestamp);
 constexpr uint32_t kNoQueryTarget = abi::kPipeQueryTypes;
+// Occlusion queries with a boolean result; the conservative ones are exact, too
+inline bool any_samples(GLenum target) { return target == GL_ANY_SAMPLES_PASSED || (target == GL_ANY_SAMPLES_PASSED_CONSERVATIVE && es3_ok()); }
 // Query type of a query target; kNoQueryTarget for other enums and GL_TIME_ELAPSED_EXT without EXT_timer_query
 inline uint32_t query_target(GLenum target) {
-    if (target == GL_SAMPLES_PASSED || (target == GL_ANY_SAMPLES_PASSED && query_counter_bits())) return kQuerySamples;
+    if (target == GL_SAMPLES_PASSED || (any_samples(target) && query_counter_bits())) return kQuerySamples;
     return target == GL_TIME_ELAPSED_EXT && query_timer_bits() ? kQueryTime : kNoQueryTarget;
 }
 // GL_QUERY_COUNTER_BITS of a target; primitives are counted by libGL
 inline uint32_t query_bits(GLenum target) {
     const uint32_t t = query_target(target);
-    if (target == GL_ANY_SAMPLES_PASSED || overflow_target(target)) return 1u;
+    if (any_samples(target) || overflow_target(target)) return 1u;
     return t == kQuerySamples ? query_counter_bits() : t == kQueryTime ? query_timer_bits() : 32u;
 }
 // Result of an ended server query; with wait it polls until there is one, kPending only without
@@ -1450,7 +1453,7 @@ struct SavedClientAttrib {
     GlTexCoordArray tex[kMaxTexUnits];
     GlContext::GlAttrib attribs[gpu::pipe::kMaxAttribs];
     uint32_t        client_tex_unit, bound_vbo, bound_ibo, bound_vao, restart_index;
-    bool            vao_apple, restart;
+    bool            vao_apple, restart, restart_fixed;
     uint32_t        bound_pack_buf, bound_unpack_buf; // pixel-store attributes (ARB_pixel_buffer_object)
 };
 constexpr size_t kMaxClientAttribStack = 16; // GL_MAX_CLIENT_ATTRIB_STACK_DEPTH
@@ -1709,7 +1712,7 @@ constexpr GLenum kMiscCaps[] = {
     GL_POINT_SMOOTH, GL_POINT_SPRITE, GL_POLYGON_SMOOTH, GL_POLYGON_STIPPLE, GL_SAMPLE_ALPHA_TO_ONE,
     GL_SAMPLE_COVERAGE, GL_VERTEX_PROGRAM_TWO_SIDE, GL_VERTEX_PROGRAM_ARB, GL_FRAGMENT_PROGRAM_ARB, GL_DEPTH_CLAMP,
     GL_FRAMEBUFFER_SRGB, GL_RASTERIZER_DISCARD, GL_SAMPLE_MASK, GL_TEXTURE_CUBE_MAP_SEAMLESS,
-    GL_PRIMITIVE_RESTART, GL_SAMPLE_SHADING,
+    GL_PRIMITIVE_RESTART, GL_PRIMITIVE_RESTART_FIXED_INDEX, GL_SAMPLE_SHADING,
 };
 constexpr GLenum kUnitCaps[] = {GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T, GL_TEXTURE_GEN_R, GL_TEXTURE_GEN_Q};
 static_assert(sizeof(kMiscCaps) / sizeof(kMiscCaps[0]) + 18 <= 64);
@@ -1738,6 +1741,17 @@ template <GLenum cap> bool misc_cap_on() {
     constexpr int b = [] { bool unit = false; const int n = misc_cap_bit(cap, unit); return unit ? -1 : n; }();
     static_assert(b >= 0);
     return ctx().misc_caps >> b & 1u;
+}
+
+// Index that restarts primitives in draws with indices of ib bytes; the fixed ones win (GL_ARB_ES3_compatibility)
+struct RestartCut {
+    bool     on;
+    uint32_t index;
+    bool operator==(const RestartCut& o) const { return on == o.on && (!on || index == o.index); }
+};
+inline RestartCut restart_cut(uint32_t ib) {
+    if (misc_cap_on<GL_PRIMITIVE_RESTART_FIXED_INDEX>()) return {true, 0xffffffffu >> (32u - 8u * ib)};
+    return {misc_cap_on<GL_PRIMITIVE_RESTART>(), ctx().restart_index};
 }
 uint64_t eval_cap_mask();     // misc_caps bits of GL_EVAL_BIT: the maps and GL_AUTO_NORMAL
 int eval_state(GLenum pname, GLfloat* p); // grid and order limit queries, 0 if pname is none of them
@@ -1844,9 +1858,10 @@ struct TexPlace {
 };
 bool tex_place(const GlTexture& t, uint32_t level, uint32_t face, TexPlace& o);
 // Compressed textures (gl_compress.cc)
-abi::PipeFmt comp_fmt(GLint internalformat);  // kNone unless an S3TC, RGTC or BPTC format
+abi::PipeFmt comp_fmt(GLint internalformat);  // kNone unless an S3TC, RGTC, BPTC, ETC2 or EAC format
 bool comp_sliced(uint32_t k, GLint internalformat); // whether images of target k with depth take the format
 bool bptc_ok();
+bool etc2_ok(); // ETC2 and EAC, the formats of GL_ARB_ES3_compatibility
 abi::PipeFmt comp_store_fmt(abi::PipeFmt f); // pipe copy of format f: f where sampled, its decoded format, kNone
 bool rgtc_ok();
 uint32_t comp_query_formats(GLint* out);      // GL_COMPRESSED_TEXTURE_FORMATS, returns their count
@@ -2019,7 +2034,8 @@ abi::PipeFmt tex_pipe_fmt(const GlTexture& t); // storage of a texture
 inline abi::PipeFmt raw_fmt(abi::PipeFmt f) {
     using F = abi::PipeFmt;
     return f == kSrgbFmt ? kColorFmt : f == F::kR8G8B8A8Srgb ? F::kR8G8B8A8Unorm : f == F::kBc1Srgb ? F::kBc1Unorm : f == F::kBc2Srgb ? F::kBc2Unorm : f == F::kBc3Srgb ? F::kBc3Unorm
-         : f == F::kBc7Srgb ? F::kBc7Unorm : f;
+         : f == F::kBc7Srgb ? F::kBc7Unorm : f == F::kEtc2Rgb8Srgb ? F::kEtc2Rgb8Unorm : f == F::kEtc2Rgb8A1Srgb ? F::kEtc2Rgb8A1Unorm
+         : f == F::kEtc2Rgba8Srgb ? F::kEtc2Rgba8Unorm : f;
 }
 // The same as a view of an image, kNone: the image's own format
 inline abi::PipeFmt raw_view(abi::PipeFmt f) { return raw_fmt(f) == f ? abi::PipeFmt::kNone : raw_fmt(f); }

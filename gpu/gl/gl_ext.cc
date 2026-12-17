@@ -11,7 +11,7 @@ namespace {
 
 // Requirements besides the programmable pipeline (kGlsl)
 enum Need : uint8_t { kNone, kGlsl, kCube, kQuery, kNpot, kShadow, kTex3d, kInstancing, kIndepBlend, kIndepEnable, kDualSrc, kDepthClamp, kDepthFloat, kColorFloat, kSrgb, kPackedFloat, kTexArray,
-                      kInteger, kXfb, kTexLod, kRgtc, kSamples, kNormWide, kTexMs, kCubeFaces, kTexBuffer, kTimer, kCompat, kGather, kCubeArray, kRgb10Ui, kAniso, kImgRaw, kImgCopy, kTexView, kEnhanced, kDrawParams, kSampleShading, kViewports, kVertexLayer, kVertexView, kBptc, kCull, kStencilTex, kNoAttach, kSsbo, kCounters, kImages, kCompute, kTess, kGpuShader5, kSubroutine, kMirrorClamp, kTexBufferRgb, kPrecision, kFineDeriv, kTargetReads };
+                      kInteger, kXfb, kTexLod, kRgtc, kSamples, kNormWide, kTexMs, kCubeFaces, kTexBuffer, kTimer, kCompat, kGather, kCubeArray, kRgb10Ui, kAniso, kImgRaw, kImgCopy, kTexView, kEnhanced, kDrawParams, kSampleShading, kViewports, kVertexLayer, kVertexView, kBptc, kCull, kStencilTex, kNoAttach, kSsbo, kCounters, kImages, kCompute, kTess, kGpuShader5, kSubroutine, kMirrorClamp, kTexBufferRgb, kPrecision, kEs3, kFineDeriv, kTargetReads };
 
 struct Ext {
     const char* name;
@@ -56,6 +56,7 @@ constexpr Ext kExts[] = {
     {"GL_EXT_vertex_array", kNone, true},
     {"GL_SGIS_generate_mipmap", kNone, true},
     {"GL_ARB_ES2_compatibility", kGlsl},
+    {"GL_ARB_ES3_compatibility", kEs3},
     {"GL_ARB_arrays_of_arrays", kGlsl},
     {"GL_ARB_base_instance", kInstancing},
     {"GL_ARB_blend_func_extended", kDualSrc},
@@ -259,6 +260,7 @@ bool has(Need n) {
     case kSubroutine: return subroutine_ok();
     case kFineDeriv: return glsl_options().derivative_control;
     case kTargetReads: return g.pipe_caps.features2 & abi::kPipeFeat2TargetReads;
+    case kEs3: return es3_ok();
     case kPrecision: return g.pipe_caps.features2 & abi::kPipeFeat2ShaderPrecision;
     case kMirrorClamp: return mirror_clamp_ok();
     case kTexBufferRgb: return tex_buffer_rgb_ok();
@@ -319,6 +321,9 @@ bool gl32() {
 
 // Sampler objects, texture swizzles and the packed vertex formats come with every pipe
 bool gl33() { return gl32() && has(kDualSrc) && has(kRgb10Ui) && has(kTimer) && has(kQuery) && glsl_max_version() >= 330u; }
+
+// GLSL ES 3.00 and the ETC2 formats on top of OpenGL 3.3
+bool es3_ok() { return gl33() && etc2_ok() && glsl_options().max_es >= 300; }
 
 const char* extension_string() {
     DynArray<char>& s = ctx().extensions;

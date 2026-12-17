@@ -41,6 +41,7 @@ libGL offers an extension when the caps have what it needs, and nothing has to b
 | ARB_stencil_texturing, ARB_texture_stencil8 (stored with unused depth) | `kFmtCapTexture` of `kS8Uint`, integers in shaders |
 | ARB_framebuffer_no_attachments | `kPipeFeat2EmptySamples` |
 | ARB_texture_compression_bptc | `kPipeFeat2TexBptc`, two- and three-dimensional images |
+| ARB_ES3_compatibility | OpenGL 3.3; without `kPipeFeat2TexEtc2` libGL decodes ETC2 and EAC textures when they are loaded |
 | ARB_shader_draw_parameters | instancing, buffer textures |
 | ARB_shader_storage_buffer_object | `kPipeFeat2FragmentStores`, `max_gfx_storage_bufs` of 16, `max_storage_range` of 16 MiB |
 | ARB_shader_atomic_counters, ARB_shader_atomic_counter_ops | the same: counters are storage buffers 8 to 15 |
@@ -75,7 +76,6 @@ of each version is there as extensions, where the caps have what they need:
 |---|---|
 | 4.0 | ARB_gpu_shader_fp64 |
 | 4.1 | ARB_vertex_attrib_64bit, ARB_shader_precision on hardware |
-| 4.3 | ARB_ES3_compatibility (ETC2 and EAC formats, conservative occlusion queries, fixed restart index) |
 | 4.5 | ARB_ES3_1_compatibility |
 | 4.6 | ARB_pipeline_statistics_query, ARB_gl_spirv, ARB_spirv_extensions |
 
@@ -106,6 +106,20 @@ them (`kPrimsGenerated`, `kPrimsWritten`), with one query of each kind per strea
 
 The GLSL compiler knows `#version` up to 460, with the features of these versions that exist as extensions. `#version 400`
 and later stay errors in libGL as long as it reports 3.3.
+
+It also takes `#version 300 es` and `310 es` up to `Options::max_es`. `Shader::es3` then holds the version, and the shader
+is based on the desktop version with the same features (3.30 or 4.30), so later stages need no distinction. The front end
+applies the rules of GLSL ES: default precisions, no implicit conversions, its reserved words, functions, variables and
+constants, its limits on inputs, outputs, arrays and layout qualifiers. Comments before `#version` only give a warning,
+because applications and piglit have them. Two rules are not checked: an expression without any precision (S0033), and a
+function that can end without a return value. Shaders link with those of the same ES version; uniforms need the same
+precision in all stages.
+
+`kPipeFeat2TexEtc2` has the driver sample the ten ETC2 and EAC formats, of which only the two-dimensional targets, their
+arrays and cube maps take images. Otherwise libGL keeps the blocks for `glGetCompressedTexImage()` and gives the driver
+decoded texels, RGBA8 or half floats for the 11 bits of EAC. `gpu/core/util/etc2.h` is the codec of both cases and of the
+software pipe. The base format of the punchthrough formats is RGBA: the table of the specification says RGB, with which
+the alpha bit could never be seen.
 
 Doubles are the one large part of OpenGL 4.0: types, uniforms, varyings and built-in functions in the compiler, 64-bit
 operations in the IR and in every backend. Mesa lists DG1 without 64-bit floats and integers and builds doubles from 32-bit

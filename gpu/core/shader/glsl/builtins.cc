@@ -36,7 +36,9 @@ constexpr uint32_t fMem = 1u << 16,     // GL_ARB_shader_storage_buffer_object o
 constexpr uint32_t fG4 = 1u << 23,     // GLSL 1.30 or GL_EXT_gpu_shader4
                    fG4Only = 1u << 24, // names of GL_EXT_gpu_shader4
                    fDerCtl = 1u << 25, fTexSmp = 1u << 26, fVote = 1u << 27, // GL_ARB_derivative_control, _shader_texture_image_samples, _shader_group_vote
-                   f460 = 1u << 28;    // names without the suffix of their extension
+                   f460 = 1u << 28,    // names without the suffix of their extension
+                   f310 = 1u << 29,    // also in GLSL ES 3.10
+                   fSel = 1u << 30;    // GLSL ES 3.10, GLSL 4.50 or GL_ARB_ES3_1_compatibility
 
 struct Fn {
     const char* name;
@@ -87,24 +89,24 @@ constexpr Fn kFns[] = {
     {"EmitStreamVertex", In::kEmitStreamVertex, pVoid, 1, {pI}, fGeom | fGs5},
     {"EndStreamPrimitive", In::kEndStreamPrimitive, pVoid, 1, {pI}, fGeom | fGs5},
     {"fma", In::kFma, pG, 3, {pG, pG, pG}, fGs5},
-    {"frexp", In::kFrexp, pG, 2, {pG, pGIO}, fGs5},
-    {"ldexp", In::kLdexp, pG, 2, {pG, pGI}, fGs5},
-    {"bitfieldExtract", In::kBitfieldExtract, pGI, 3, {pGI, pI, pI}, fGs5},
-    {"bitfieldExtract", In::kBitfieldExtract, pGU, 3, {pGU, pI, pI}, fGs5},
-    {"bitfieldInsert", In::kBitfieldInsert, pGI, 4, {pGI, pGI, pI, pI}, fGs5},
-    {"bitfieldInsert", In::kBitfieldInsert, pGU, 4, {pGU, pGU, pI, pI}, fGs5},
-    {"bitfieldReverse", In::kBitfieldReverse, pGI, 1, {pGI}, fGs5},
-    {"bitfieldReverse", In::kBitfieldReverse, pGU, 1, {pGU}, fGs5},
-    {"bitCount", In::kBitCount, pGI, 1, {pGI}, fGs5},
-    {"bitCount", In::kBitCount, pGI, 1, {pGU}, fGs5},
-    {"findLSB", In::kFindLsb, pGI, 1, {pGI}, fGs5},
-    {"findLSB", In::kFindLsb, pGI, 1, {pGU}, fGs5},
-    {"findMSB", In::kFindMsb, pGI, 1, {pGI}, fGs5},
-    {"findMSB", In::kFindMsb, pGI, 1, {pGU}, fGs5},
-    {"uaddCarry", In::kUaddCarry, pGU, 3, {pGU, pGU, pGUO}, fGs5},
-    {"usubBorrow", In::kUsubBorrow, pGU, 3, {pGU, pGU, pGUO}, fGs5},
-    {"umulExtended", In::kUmulExtended, pVoid, 4, {pGU, pGU, pGUO, pGUO}, fGs5},
-    {"imulExtended", In::kImulExtended, pVoid, 4, {pGI, pGI, pGIO, pGIO}, fGs5},
+    {"frexp", In::kFrexp, pG, 2, {pG, pGIO}, fGs5 | f310},
+    {"ldexp", In::kLdexp, pG, 2, {pG, pGI}, fGs5 | f310},
+    {"bitfieldExtract", In::kBitfieldExtract, pGI, 3, {pGI, pI, pI}, fGs5 | f310},
+    {"bitfieldExtract", In::kBitfieldExtract, pGU, 3, {pGU, pI, pI}, fGs5 | f310},
+    {"bitfieldInsert", In::kBitfieldInsert, pGI, 4, {pGI, pGI, pI, pI}, fGs5 | f310},
+    {"bitfieldInsert", In::kBitfieldInsert, pGU, 4, {pGU, pGU, pI, pI}, fGs5 | f310},
+    {"bitfieldReverse", In::kBitfieldReverse, pGI, 1, {pGI}, fGs5 | f310},
+    {"bitfieldReverse", In::kBitfieldReverse, pGU, 1, {pGU}, fGs5 | f310},
+    {"bitCount", In::kBitCount, pGI, 1, {pGI}, fGs5 | f310},
+    {"bitCount", In::kBitCount, pGI, 1, {pGU}, fGs5 | f310},
+    {"findLSB", In::kFindLsb, pGI, 1, {pGI}, fGs5 | f310},
+    {"findLSB", In::kFindLsb, pGI, 1, {pGU}, fGs5 | f310},
+    {"findMSB", In::kFindMsb, pGI, 1, {pGI}, fGs5 | f310},
+    {"findMSB", In::kFindMsb, pGI, 1, {pGU}, fGs5 | f310},
+    {"uaddCarry", In::kUaddCarry, pGU, 3, {pGU, pGU, pGUO}, fGs5 | f310},
+    {"usubBorrow", In::kUsubBorrow, pGU, 3, {pGU, pGU, pGUO}, fGs5 | f310},
+    {"umulExtended", In::kUmulExtended, pVoid, 4, {pGU, pGU, pGUO, pGUO}, fGs5 | f310},
+    {"imulExtended", In::kImulExtended, pVoid, 4, {pGI, pGI, pGIO, pGIO}, fGs5 | f310},
     {"interpolateAtCentroid", In::kInterpCentroid, pG, 1, {pG}, fFrag | fGs5},
     {"interpolateAtSample", In::kInterpSample, pG, 2, {pG, pI}, fFrag | fGs5},
     {"interpolateAtOffset", In::kInterpOffset, pG, 2, {pG, pV2}, fFrag | fGs5},
@@ -155,6 +157,9 @@ constexpr Fn kFns[] = {
     {"mix", In::kMix, pG, 3, {pG, pG, pG}, 0},
     {"mix", In::kMix, pG, 3, {pG, pG, pF}, 0},
     {"mix", In::kMixSel, pG, 3, {pG, pG, pGB}, f130},
+    {"mix", In::kMixSel, pGI, 3, {pGI, pGI, pGB}, fSel},
+    {"mix", In::kMixSel, pGU, 3, {pGU, pGU, pGB}, fSel},
+    {"mix", In::kMixSel, pGB, 3, {pGB, pGB, pGB}, fSel},
     {"sinh", In::kSinh, pG, 1, {pG}, f130},
     {"cosh", In::kCosh, pG, 1, {pG}, f130},
     {"tanh", In::kTanh, pG, 1, {pG}, f130},
@@ -192,12 +197,12 @@ constexpr Fn kFns[] = {
     {"inverse", In::kInverse, pMS, 1, {pMS}, fDesk | f140},
     {"packUnorm2x16", In::kPackUnorm2x16, pU, 1, {pV2}, fDesk | fPack | fGs5},
     {"packSnorm2x16", In::kPackSnorm2x16, pU, 1, {pV2}, fDesk | fPack},
-    {"packUnorm4x8", In::kPackUnorm4x8, pU, 1, {pV4}, fDesk | fPack | fGs5},
-    {"packSnorm4x8", In::kPackSnorm4x8, pU, 1, {pV4}, fDesk | fPack | fGs5},
+    {"packUnorm4x8", In::kPackUnorm4x8, pU, 1, {pV4}, fDesk | fPack | fGs5 | f310},
+    {"packSnorm4x8", In::kPackSnorm4x8, pU, 1, {pV4}, fDesk | fPack | fGs5 | f310},
     {"unpackUnorm2x16", In::kUnpackUnorm2x16, pV2, 1, {pU}, fDesk | fPack | fGs5},
     {"unpackSnorm2x16", In::kUnpackSnorm2x16, pV2, 1, {pU}, fDesk | fPack},
-    {"unpackUnorm4x8", In::kUnpackUnorm4x8, pV4, 1, {pU}, fDesk | fPack | fGs5},
-    {"unpackSnorm4x8", In::kUnpackSnorm4x8, pV4, 1, {pU}, fDesk | fPack | fGs5},
+    {"unpackUnorm4x8", In::kUnpackUnorm4x8, pV4, 1, {pU}, fDesk | fPack | fGs5 | f310},
+    {"unpackSnorm4x8", In::kUnpackSnorm4x8, pV4, 1, {pU}, fDesk | fPack | fGs5 | f310},
     {"packHalf2x16", In::kPackHalf2x16, pU, 1, {pV2}, fDesk | fPack},
     {"unpackHalf2x16", In::kUnpackHalf2x16, pV2, 1, {pU}, fDesk | fPack},
     {"lessThan", In::kLessThan, pBN, 2, {pVN, pVN}, 0},
@@ -432,7 +437,7 @@ constexpr TexelFn kTexelFns[] = {
     {"textureQueryLOD", In::kTexLodq, sPlain | sC | sCA | sCAS | sArr | s1S | s2S | sCS | s1AS | s2AS, fDesk | fFrag | fLodq},
     {"textureGather", In::kTexGather, s2 | s2A | sC | sCA | sGather5 | sCS | sCAS, fDesk | fGather},
     {"textureGatherOffset", In::kTexGatherOffset, s2 | s2A | sGather5, fDesk | fGather},
-    {"textureGatherOffsets", In::kTexGatherOffsets, s2 | s2A | sGather5, fDesk | fGather},
+    {"textureGatherOffsets", In::kTexGatherOffsets, s2 | s2A | sGather5, fDesk | fGather | fGs5},
 };
 
 bool is_out(P p) { return p == pGO || p == pGIO || p == pGUO; }
@@ -463,7 +468,21 @@ Type concrete(P p, uint8_t n, uint8_t c, uint8_t r) {
     return mk(Base::kVoid);
 }
 
+// The same for GLSL ES 3.00 and 3.10, whose functions come without extensions
+const char* es3_unavailable(const Shader& sh, uint32_t flags) {
+    constexpr uint32_t kNever = fGeom | fG4Only | fVote | f460 | fDerCtl | fTexSmp | fLodq | fLevels | fCtrOps | fLod | fVert;
+    constexpr uint32_t k310 = f310 | fSel | fComp | fSync | fMem | fBar | fCtr | fGather;
+    const bool noise = (flags & fDesk) && !(flags & (f120 | f140 | f150 | fBits | fPack | fGather));
+    if ((flags & kNever) || noise || ((flags & fGs5) && !(flags & (f310 | fPack)))) return "is not available in GLSL ES";
+    if ((flags & k310) && sh.es3 < 310) return "requires GLSL ES 3.10";
+    if ((flags & (fComp | fSync)) && sh.stage != Stage::kCompute) return "is only available in compute shaders";
+    if ((flags & fFrag) && sh.stage != Stage::kFragment) return "is only available in fragment shaders";
+    return nullptr;
+}
+
 const char* unavailable(const Shader& sh, uint32_t flags, const uint32_t* exts) {
+    if (sh.es3) return es3_unavailable(sh, flags);
+    if ((flags & fSel) && (sh.es || (sh.version < 450 && !exts[kExtEs31]))) return "for integers requires '#extension GL_ARB_ES3_1_compatibility'";
     const bool v13 = !sh.es && sh.version >= 130;
     if ((flags & fComp) && sh.stage != Stage::kCompute) return "is only available in compute shaders";
     if ((flags & fSync) && sh.stage != Stage::kCompute && sh.stage != Stage::kTessCtrl) return "is only available in compute and tessellation control shaders";
@@ -522,9 +541,10 @@ constexpr struct {
 };
 
 // Resolves an image function; result as resolve_builtin()
-int resolve_image(const char* name, const Type* args, uint32_t n, const uint32_t* exts, BuiltinMatch& out, const char** msg) {
+int resolve_image(const Shader& sh, const char* name, const Type* args, uint32_t n, const uint32_t* exts, BuiltinMatch& out, const char** msg) {
     for (const auto& f : kImageFns) {
         if (!str_eq(f.name, name)) continue;
+        if (sh.es3 && f.in > In::kImageSize) return *msg = "is not available in GLSL ES", -3;
         const uint32_t need = f.in == In::kImageSize ? kExtImageSize : f.in == In::kImageSamples ? kExtTexSamples : kExtImages;
         if (!exts[need]) {
             *msg = need == kExtImages      ? "requires '#extension GL_ARB_shader_image_load_store'"
@@ -547,7 +567,7 @@ int resolve_image(const char* name, const Type* args, uint32_t n, const uint32_t
             out.params[np++] = mk(Base::kInt, nc);
             if (ms) out.params[np++] = mk(Base::kInt);
             if (is_image_atomic(f.in)) {
-                if (im.ret == Base::kFloat) return -1;
+                if (im.ret == Base::kFloat && (f.in != In::kImageExchange || (sh.version < 450 && !exts[kExtEs31]))) return -1;
                 out.params[np++] = out.ret = mk(im.ret);
                 if (f.in == In::kImageCompSwap) out.params[np++] = mk(im.ret);
             } else if (f.in == In::kImageStore) {
@@ -574,6 +594,7 @@ int resolve_texture(const Shader& sh, const char* name, const Type* args, uint32
     const SampShape ss = samp_shape(sk);
     const bool cube = ss.dims == 3 && sk != Samp::k3D, ref_arg = sk == Samp::kCubeArrayShadow; // the reference is an argument of its own
     // The functions come with the types in GL_ARB_texture_cube_map_array, whatever the version
+    const bool gather5 = exts[kExtGpuShader5] || sh.es3 >= 310; // more forms of the gathers
     const uint32_t skip = samp && (sk == Samp::kCubeArray || ref_arg) ? f130 : 0;
     auto finish = [&](In in, const Type& ret, uint32_t np) {
         for (int pass = 0; pass < (allow_conv ? 2 : 1); ++pass)
@@ -592,7 +613,7 @@ int resolve_texture(const Shader& sh, const char* name, const Type* args, uint32
             return -3;
         }
         const bool gather = is_gather(f.in);
-        if (!samp || !(f.samps & sb(sk)) || (gather && !exts[kExtGpuShader5] && (f.in == In::kTexGatherOffsets || ((sGather5 | sCS | sCAS) & sb(sk))))) continue;
+        if (!samp || !(f.samps & sb(sk)) || (gather && !gather5 && (f.in == In::kTexGatherOffsets || ((sGather5 | sCS | sCAS) & sb(sk))))) continue;
         const uint8_t nc = static_cast<uint8_t>((cube ? 2 : ss.dims) + ss.array);
         uint32_t np = 0;
         out.params[np++] = args[0];
@@ -604,7 +625,7 @@ int resolve_texture(const Shader& sh, const char* name, const Type* args, uint32
             if (f.in == In::kTexGatherOffsets) out.params[np++] = mk(Base::kInt, 2).array_of(4);
             const Type ret = f.in == In::kTexLevels ? mk(Base::kInt) : lodq ? mk(Base::kFloat, 2) : mk(args[0].ret, 4);
             if (finish(f.in, ret, np)) return 1;
-            if (!gather || ss.shadow || !exts[kExtGpuShader5]) continue;
+            if (!gather || ss.shadow || !gather5) continue;
             out.params[np++] = mk(Base::kInt); // the component
             if (finish(f.in, ret, np)) return 1;
             continue;
@@ -620,7 +641,7 @@ int resolve_texture(const Shader& sh, const char* name, const Type* args, uint32
         if (finish(f.in, f.in == In::kTexSize ? mk(Base::kInt, nc) : mk(args[0].ret, 4), np)) return 1;
     }
     for (const TexFn& f : kTexFns) {
-        if (!str_eq(f.name, name)) continue;
+        if (!str_eq(f.name, name) || (f.old && sh.es3)) continue;
         named = true;
         if (const char* u = unavailable(sh, f.flags & ~skip, exts)) {
             *msg = u;
@@ -743,12 +764,17 @@ constexpr BiVar kBiVars[] = {
 
 void line(Str& s, const char* a, uint32_t v) { s << a << v << ";\n"; }
 
+void prelude_compute(Str& s) {
+    s << "uvec3 gl_NumWorkGroups;\nconst uvec3 gl_WorkGroupSize = uvec3(0u);\nuvec3 gl_WorkGroupID;\nuvec3 gl_LocalInvocationID;\n"
+         "uvec3 gl_GlobalInvocationID;\nuint gl_LocalInvocationIndex;\n";
+}
+
 } // namespace
 
 int resolve_builtin(const Shader& sh, const char* name, const Type* args, uint32_t n, bool allow_conv,
                     const uint32_t* exts, BuiltinMatch& out, const char** msg) {
     if (const int r = resolve_texture(sh, name, args, n, allow_conv, exts, out, msg)) return r;
-    if (const int r = resolve_image(name, args, n, exts, out, msg)) return r;
+    if (const int r = resolve_image(sh, name, args, n, exts, out, msg)) return r;
     bool named = false, many = false;
     const char* why = nullptr;
     const bool i2u = exts[kExtGpuShader5];
@@ -759,7 +785,7 @@ int resolve_builtin(const Shader& sh, const char* name, const Type* args, uint32
             named = true;
             if (f.np != n) continue;
             // genType patterns include the scalar (N = 1), vecN patterns start at 2
-            auto gen = [](P p) { return p == pG || p == pGI || p == pGU; };
+            auto gen = [](P p) { return p == pG || p == pGI || p == pGU || p == pGB; };
             bool gn = uses_n(f.ret), gm = uses_m(f.ret), g1 = gen(f.ret);
             for (uint8_t i = 0; i < f.np; ++i) gn |= uses_n(f.p[i]), gm |= uses_m(f.p[i]), g1 |= gen(f.p[i]);
             for (uint8_t nn = gn ? (g1 ? 1 : 2) : 1; nn <= (gn ? 4 : 1); ++nn)
@@ -806,15 +832,16 @@ int resolve_builtin(const Shader& sh, const char* name, const Type* args, uint32
     return named ? -1 : 0;
 }
 
-bool is_builtin_fn(const char* name) {
+bool is_builtin_fn(const Shader& sh, const char* name) {
+    auto known = [&](const char* n, uint32_t flags) { return str_eq(n, name) && (!sh.es3 || !es3_unavailable(sh, flags)); };
     for (const Fn& f : kFns)
-        if (str_eq(f.name, name)) return true;
+        if (known(f.name, f.flags)) return true;
     for (const TexFn& f : kTexFns)
-        if (str_eq(f.name, name)) return true;
+        if (known(f.name, f.old ? f.flags | fLod : f.flags)) return true;
     for (const TexelFn& f : kTexelFns)
-        if (str_eq(f.name, name)) return true;
+        if (known(f.name, f.flags)) return true;
     for (const auto& f : kImageFns)
-        if (str_eq(f.name, name)) return true;
+        if (known(f.name, f.in > In::kImageSize ? fVote : f310)) return true;
     return false;
 }
 
@@ -842,10 +869,54 @@ Bi builtin_var(const Shader& sh, const char* name, uint32_t& loc, bool& readonly
 
 namespace {
 void prelude_fixed(Str& s);
+
+// GLSL ES 3.00 and 3.10, section 7
+void prelude_es3(const Shader& sh, Str& s) {
+    const Options& o = sh.opt;
+    line(s, "const mediump int gl_MaxVertexAttribs = ", o.max_vertex_attribs);
+    line(s, "const mediump int gl_MaxVertexUniformVectors = ", stage_uniform_components(o) / 4);
+    line(s, "const mediump int gl_MaxVertexOutputVectors = ", o.max_varying_vec4s);
+    line(s, "const mediump int gl_MaxFragmentInputVectors = ", o.max_varying_vec4s);
+    line(s, "const mediump int gl_MaxVertexTextureImageUnits = ", o.max_vertex_texture_units);
+    line(s, "const mediump int gl_MaxCombinedTextureImageUnits = ", o.max_combined_texture_units);
+    line(s, "const mediump int gl_MaxTextureImageUnits = ", o.max_texture_image_units);
+    line(s, "const mediump int gl_MaxFragmentUniformVectors = ", stage_uniform_components(o) / 4);
+    line(s, "const mediump int gl_MaxDrawBuffers = ", o.max_draw_buffers);
+    s << "const mediump int gl_MinProgramTexelOffset = " << o.min_texel_offset << ";\nconst mediump int gl_MaxProgramTexelOffset = " << o.max_texel_offset
+      << ";\nstruct gl_DepthRangeParameters { highp float near; highp float far; highp float diff; };\nuniform gl_DepthRangeParameters gl_DepthRange;\n";
+    if (sh.es3 >= 310) {
+        auto stages = [&](const char* what, const uint32_t (&v)[kStages], uint32_t all) {
+            constexpr const char* kStage[] = {"Vertex", "Fragment", "Compute"}; // by Stage
+            for (uint32_t k = 0; k < 3; ++k) {
+                s << "const mediump int gl_Max" << kStage[k] << what;
+                line(s, " = ", v[k]);
+            }
+            s << "const mediump int gl_MaxCombined" << what;
+            line(s, " = ", all);
+        };
+        stages("AtomicCounters", o.max_counters, o.max_combined_counters);
+        stages("AtomicCounterBuffers", o.max_counter_buffers, o.max_combined_counter_buffers);
+        stages("ImageUniforms", o.max_images, o.max_combined_images);
+        line(s, "const mediump int gl_MaxAtomicCounterBindings = ", o.max_counter_bindings);
+        line(s, "const mediump int gl_MaxAtomicCounterBufferSize = ", o.max_counter_buffer_size);
+        line(s, "const mediump int gl_MaxImageUnits = ", o.max_image_units);
+        line(s, "const mediump int gl_MaxCombinedShaderOutputResources = ", o.max_shader_outputs);
+        for (uint32_t k = 0; k < 2; ++k) {
+            const uint32_t(&v)[3] = k ? o.max_group_size : o.max_group_count;
+            s << "const highp ivec3 gl_MaxComputeWorkGroup" << (k ? "Size" : "Count") << " = ivec3(" << v[0] << ", " << v[1] << ", " << v[2] << ");\n";
+        }
+        line(s, "const mediump int gl_MaxComputeUniformComponents = ", stage_uniform_components(o));
+        line(s, "const mediump int gl_MaxComputeTextureImageUnits = ", o.max_compute_texture_units);
+    }
+    if (sh.stage == Stage::kVertex) s << "highp int gl_VertexID;\nhighp int gl_InstanceID;\nhighp vec4 gl_Position;\nhighp float gl_PointSize;\n";
+    else if (sh.stage == Stage::kFragment) s << "highp vec4 gl_FragCoord;\nbool gl_FrontFacing;\nmediump vec2 gl_PointCoord;\nhighp float gl_FragDepth;\n";
+    else prelude_compute(s);
+}
 }
 
 void prelude_text(const Shader& sh, bool gpu_shader4, Str& s) {
     const Options& o = sh.opt;
+    if (sh.es3) return prelude_es3(sh, s);
     const bool vs = sh.stage == Stage::kVertex, gs = sh.stage == Stage::kGeometry, tc = sh.stage == Stage::kTessCtrl, te = sh.stage == Stage::kTessEval;
     if (sh.es) {
         line(s, "const mediump int gl_MaxVertexAttribs = ", o.max_vertex_attribs);
@@ -954,11 +1025,7 @@ void prelude_text(const Shader& sh, bool gpu_shader4, Str& s) {
         line(s, "const int gl_MaxComputeTextureImageUnits = ", o.max_compute_texture_units);
     }
     s << "struct gl_DepthRangeParameters { float near; float far; float diff; };\nuniform gl_DepthRangeParameters gl_DepthRange;\n";
-    if (sh.stage == Stage::kCompute) {
-        s << "uvec3 gl_NumWorkGroups;\nconst uvec3 gl_WorkGroupSize = uvec3(0u);\nuvec3 gl_WorkGroupID;\nuvec3 gl_LocalInvocationID;\n"
-             "uvec3 gl_GlobalInvocationID;\nuint gl_LocalInvocationIndex;\n";
-        return;
-    }
+    if (sh.stage == Stage::kCompute) return prelude_compute(s);
     if (cull && !tc) s << "varying float gl_CullDistance[];\n"; // an output or an input in the other stages
     if (compat) prelude_fixed(s);
     if (gs || tc || te) {

@@ -170,6 +170,7 @@ struct Member {
     bool row_major = false; // matrices of a block member
     uint32_t offset = kNone, align = 0; // layout(offset, align) of a block member
     uint8_t mem = 0; // kMem* of a storage block member
+    uint8_t prec = 0; // kPrec* in GLSL ES 3
     int32_t max_index = -1;   // unsized members: highest constant index, which sizes all but the last
     bool dyn_index = false;   // also indexed with other expressions, or asked for its length
 };
@@ -203,6 +204,7 @@ struct IoBlock {
 };
 
 constexpr uint8_t kNoComp = 0xff;
+constexpr uint8_t kPrecLow = 1, kPrecMedium = 2, kPrecHigh = 3; // 0: none
 
 // Symbol flags
 constexpr uint16_t kSymInvariant = 1, kSymCentroid = 2, kSymWritten = 4, kSymGlobal = 8, kSymBuiltin = 16,
@@ -226,6 +228,7 @@ struct Symbol {
     uint32_t binding = kNone; // layout(binding) of a sampler, image or atomic counter
     uint32_t offset = 0;      // layout(offset) of an atomic counter
     uint8_t mem = 0;          // kMem*
+    uint8_t prec = 0;         // kPrec* of a global in GLSL ES 3
     uint16_t format = 0;      // format layout qualifier of an image, a GL enum
     uint32_t xfb_offset = kNone; // layout(xfb_offset) of an output
     uint8_t xfb_buffer = 0;
@@ -448,7 +451,7 @@ constexpr uint32_t kExtTexRect = 0, kExtDerivatives = 1, kExtDrawBuffers = 2, kE
                    kExtEnhanced = 24, kExtDrawParams = 25, kExtViewport = 26, kExtFragLayer = 27, kExtVsLayer = 28,
                    kExtVsViewport = 29, kExtCullDist = 30, kExtSsbo = 31, kExtCounters = 32, kExtCounterOps = 33, kExtImages = 34,
                     kExtImageSize = 35, kExtCompute = 36, kExtTess = 37, kExtGpuShader5 = 38, kExtGpuShader4 = 39,
-                   kExtSubroutine = 40, kExtDerivControl = 41, kExtTexSamples = 42, kExtGroupVote = 43, kNumExt = 44;
+                   kExtSubroutine = 40, kExtDerivControl = 41, kExtTexSamples = 42, kExtGroupVote = 43, kExtEs31 = 44, kNumExt = 45;
 
 // Built-in functions
 enum class In : uint8_t {
@@ -525,7 +528,7 @@ struct BuiltinMatch {
 // -2 ambiguous, -3 not available in this stage/version (msg set).
 int resolve_builtin(const Shader& sh, const char* name, const Type* args, uint32_t n, bool allow_conv,
                     const uint32_t* exts, BuiltinMatch& out, const char** msg);
-bool is_builtin_fn(const char* name);
+bool is_builtin_fn(const Shader& sh, const char* name);
 bool intrin_const_foldable(In in);
 // Builtin declarations parsed before the user source
 void prelude_text(const Shader& sh, bool gpu_shader4, Str& out); // gpu_shader4: GL_EXT_gpu_shader4 enabled

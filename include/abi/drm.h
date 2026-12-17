@@ -524,6 +524,7 @@ constexpr uint32_t kPipeFeat2MirrorClamp = 1u << 11; // PipeWrap::kMirrorClampTo
 constexpr uint32_t kPipeFeat2ShaderPrecision = 1u << 12;
 constexpr uint32_t kPipeFeat2GroupVote = 1u << 13;       // shader::Op::kVoteAny
 constexpr uint32_t kPipeFeat2FineDerivatives = 1u << 14; // kDdx within the pixel's own row of the quad, kDdy within its column
+constexpr uint32_t kPipeFeat2TexEtc2       = 1u << 16;     // ETC2 and EAC textures
 constexpr uint32_t kPipeFeat2TargetReads = 1u << 15;     // a draw may sample texels of its own targets that earlier draws wrote
 
 // Limits of the executing backend; 0 = no fixed limit. Point size and line width are f32 bits.
@@ -615,6 +616,8 @@ enum class PipeFmt : uint32_t {
     // kPipeSetTexture view format of a kZ24UnormS8Uint / kZ32FloatS8X24Uint texture: its stencil as uint in R (G, B 0,
     // A 1); drivers able to sample it report kFmtCapTexture for it
     kS8Uint,
+    kEtc2Rgb8Unorm, kEtc2Rgb8Srgb, kEtc2Rgb8A1Unorm, kEtc2Rgb8A1Srgb, kEtc2Rgba8Unorm, kEtc2Rgba8Srgb, // kPipeFeat2TexEtc2
+    kEacR11Unorm, kEacR11Snorm, kEacRg11Unorm, kEacRg11Snorm,
     kCount
 };
 

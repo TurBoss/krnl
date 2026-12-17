@@ -28,6 +28,8 @@ enum : uint16_t {
     kR16Uint = 269, kR16Float = 270, kR8Unorm = 320, kR8Snorm = 321, kR8Sint = 322, kR8Uint = 323,
     kBc1Unorm = 390, kBc2Unorm = 391, kBc3Unorm = 392, kBc1Srgb = 395, kBc2Srgb = 396, kBc3Srgb = 397,
     kBc4Unorm = 393, kBc4Snorm = 409, kBc5Unorm = 394, kBc5Snorm = 410, kBc6hSfloat = 417, kBc7Unorm = 418, kBc7Srgb = 419, kBc6hUfloat = 420,
+    kEtc2Rgb8 = 426, kEacR11 = 427, kEacRg11 = 428, kEacSignedR11 = 429, kEacSignedRg11 = 430, kEtc2Srgb8 = 431, kEtc2Rgb8A1 = 448, kEtc2Srgb8A1 = 449,
+    kEtc2Rgba8 = 450, kEtc2Srgb8A8 = 451,
     kNoFmt = 0xffff,
 };
 
@@ -111,6 +113,16 @@ constexpr FmtMap kMap[] = {
     {kBc7Unorm, kNoFmt, false, true},                       // kBc7Unorm
     {kBc7Srgb, kNoFmt, false, true},                        // kBc7Srgb
     {kNoFmt, kNoFmt, false, false},                         // kS8Uint (stencil_view)
+    {kEtc2Rgb8, kNoFmt, false, true},                       // kEtc2Rgb8Unorm
+    {kEtc2Srgb8, kNoFmt, false, true},                      // kEtc2Rgb8Srgb
+    {kEtc2Rgb8A1, kNoFmt, false, true},                     // kEtc2Rgb8A1Unorm
+    {kEtc2Srgb8A1, kNoFmt, false, true},                    // kEtc2Rgb8A1Srgb
+    {kEtc2Rgba8, kNoFmt, false, true},                      // kEtc2Rgba8Unorm
+    {kEtc2Srgb8A8, kNoFmt, false, true},                    // kEtc2Rgba8Srgb
+    {kEacR11, kNoFmt, false, true},                         // kEacR11Unorm
+    {kEacSignedR11, kNoFmt, false, true},                   // kEacR11Snorm
+    {kEacRg11, kNoFmt, false, true},                        // kEacRg11Unorm
+    {kEacSignedRg11, kNoFmt, false, true},                  // kEacRg11Snorm
 };
 static_assert(sizeof(kMap) / sizeof(kMap[0]) == static_cast<size_t>(PipeFmt::kCount));
 

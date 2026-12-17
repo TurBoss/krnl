@@ -503,6 +503,9 @@ void glPatchParameterfv(GLenum pname, const GLfloat *values);
 #define GL_DECR_WRAP                  0x8508u
 #define GL_SAMPLES_PASSED             0x8914u
 #define GL_ANY_SAMPLES_PASSED         0x8C2Fu
+#define GL_ANY_SAMPLES_PASSED_CONSERVATIVE 0x8D6Au // GL_ARB_ES3_compatibility
+#define GL_PRIMITIVE_RESTART_FIXED_INDEX 0x8D69u
+#define GL_MAX_ELEMENT_INDEX          0x8D6Bu
 #define GL_QUERY_WAIT                 0x8E13u
 #define GL_TRANSFORM_FEEDBACK_VARYING_MAX_LENGTH        0x8C76u
 #define GL_TRANSFORM_FEEDBACK_BUFFER_MODE               0x8C7Fu
@@ -2373,6 +2376,16 @@ void   glStencilMaskSeparate(GLenum face, GLuint mask);
 #define GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM     0x8E8Du
 #define GL_COMPRESSED_RGB_BPTC_SIGNED_FLOAT     0x8E8Eu
 #define GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT   0x8E8Fu
+#define GL_COMPRESSED_R11_EAC                   0x9270u // GL_ARB_ES3_compatibility
+#define GL_COMPRESSED_SIGNED_R11_EAC            0x9271u
+#define GL_COMPRESSED_RG11_EAC                  0x9272u
+#define GL_COMPRESSED_SIGNED_RG11_EAC           0x9273u
+#define GL_COMPRESSED_RGB8_ETC2                 0x9274u
+#define GL_COMPRESSED_SRGB8_ETC2                0x9275u
+#define GL_COMPRESSED_RGB8_PUNCHTHROUGH_ALPHA1_ETC2 0x9276u
+#define GL_COMPRESSED_SRGB8_PUNCHTHROUGH_ALPHA1_ETC2 0x9277u
+#define GL_COMPRESSED_RGBA8_ETC2_EAC            0x9278u
+#define GL_COMPRESSED_SRGB8_ALPHA8_ETC2_EAC     0x9279u
 #define GL_COMPRESSED_RED_RGTC1                 0x8DBBu
 #define GL_COMPRESSED_SIGNED_RED_RGTC1          0x8DBCu
 #define GL_COMPRESSED_RG_RGTC2                  0x8DBDu

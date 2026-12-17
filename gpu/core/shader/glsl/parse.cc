@@ -19,7 +19,8 @@ struct Ent {
 
 struct Quals {
     Qual q = Qual::kNone;
-    bool invariant = false, centroid = false, prec = false, konst = false;
+    bool invariant = false, centroid = false, konst = false;
+    uint8_t prec = 0;                    // kPrec*
     bool io = false;                     // declared with in / out instead of attribute / varying
     uint16_t interp = 0;                 // kSymFlat, kSymNoPersp or kSymSmooth
     uint32_t loc = kNone, index = kNone; // layout(location = N, index = M)
@@ -87,6 +88,13 @@ struct Parser {
     Vec<Ent> ents;
     Vec<uint32_t> marks;
     Vec<uint8_t> precf; // default float precision set, per scope level
+    struct DefPrec {
+        Type type;
+        uint8_t prec;
+    };
+    Vec<DefPrec> precs;         // default precisions of GLSL ES 3, the last one of a type counts
+    Vec<uint32_t> prec_marks;   // where those of a scope begin
+    uint8_t decl_prec = 0;      // of the declaration being parsed
 
     // Token access
     const Token& cur() const { return tk[p]; }
@@ -153,11 +161,14 @@ struct Parser {
     void push_scope() {
         marks.push(static_cast<uint32_t>(ents.size()));
         precf.push(precf.empty() ? 0 : precf.back());
+        prec_marks.push(static_cast<uint32_t>(precs.size()));
     }
     void pop_scope() {
         ents.resize(marks.back());
         marks.pop();
         precf.pop();
+        precs.resize(prec_marks.back());
+        prec_marks.pop();
     }
     bool global() const { return marks.size() <= 2; }
     // GLSL 1.10 keeps function names apart from variables and types (GLSL 1.20 section 4.2.6 merges them)
@@ -209,7 +220,7 @@ struct Parser {
 
     bool v130() const { return !sh.es && sh.version >= 130; }
     bool int130() const { return v130() || ext[kExtGpuShader4]; } // integer types, operators and varyings
-    bool allow_conv() const { return !sh.es && sh.version >= 120; }
+    bool allow_conv() const { return !sh.es && !sh.es3 && sh.version >= 120; }
     bool can_conv(const Type& from, const Type& to) const {
         return allow_conv() && conv_ok(from, to, ext[kExtGpuShader5]);
     }
@@ -302,6 +313,7 @@ struct Parser {
     uint32_t init_list(Type t);
     // GLSL 4.20: qualifiers in any order and the other changes of GL_ARB_shading_language_420pack
     bool relaxed() const { return ext[kExt420Pack]; }
+    bool any_order() const { return relaxed() || sh.es3 >= 310; }
     void uniform_block(const Quals& q);
     void stage_layout(const Quals& q);
     void local_size(const Quals& q);
@@ -318,13 +330,13 @@ struct Parser {
     void per_vertex(const Quals& q, const Vec<Symbol>& mem, const Token& nm);
     bool io_base_ok(const Type& t) const;
     bool block_members(const Quals& q, Vec<Member>& mem);
-    Type parse_type(bool& prec, bool allow_array = true);
+    Type parse_type(uint8_t& prec, bool allow_array = true);
     Type struct_spec();
     Type array_suffix(Type t);
-    bool check_prec(const Type& t, bool explicit_prec, const Token& at);
+    uint8_t check_prec(const Type& t, uint8_t prec, const Token& at);
 
     void external();
-    uint32_t declaration(const Quals& q, const Type& t, bool prec, const Token& at);
+    uint32_t declaration(const Quals& q, const Type& t, uint8_t prec, const Token& at);
     uint32_t declarator(const Quals& q, Type t, const Token& name, bool local);
     uint32_t max_elems(Bi b) const;
     void sum_distances(const Token& name);
@@ -343,6 +355,12 @@ struct Parser {
     uint32_t condition();
     bool stmt_is_decl() const;
     void precision_stmt();
+    void default_precisions();
+    static uint8_t prec_qual(T k) { return k == T::kLowp ? kPrecLow : k == T::kMediump ? kPrecMedium : k == T::kHighp ? kPrecHigh : 0; }
+    // What a precision statement names for t
+    static Type prec_type(const Type& t) { return has_opaque(t) ? t.base_elem() : mk(t.integer() ? Base::kInt : t.base); }
+    static bool has_opaque(const Type& t) { return t.base == Base::kSampler || t.base == Base::kImage || t.base == Base::kAtomic; }
+    void es3_type(const Quals& q, const Type& t, const Token& nm);
     void invariant_stmt();
     void precise_stmt();
 
@@ -776,13 +794,17 @@ uint32_t Parser::index(uint32_t base, uint32_t idx, const Token& at) {
             return err_node(at);
         }
         // Desktop GLSL before 1.30 allows non-constant indices into plain sampler arrays (as Mesa)
-        const bool samp_dyn = rt.base == Base::kImage || rt.base == Base::kAtomic || (ext[kExtGpuShader5] && bt.arr() && has_sampler(sh, rt)) || (!sh.es && sh.version < 130 && bt.arr() && rt.base == Base::kSampler);
+        const bool samp_dyn = (rt.base == Base::kImage && !sh.es3) || rt.base == Base::kAtomic || (ext[kExtGpuShader5] && bt.arr() && has_sampler(sh, rt)) || (!sh.es && sh.version < 130 && bt.arr() && rt.base == Base::kSampler);
         if (const Node& b = sh.nodes[base]; b.kind == NK::kVar && sh.syms[b.a].block != kNone && sh.syms[b.a].memb == kNone && !ext[kExtGpuShader5]) {
             error_n(idx, "block arrays must be indexed with constant expressions");
             return err_node(at);
         }
         if (has_sampler(sh, rt) && !samp_dyn) {
-            error_n(idx, "sampler arrays must be indexed with constant expressions");
+            error_n(idx, rt.base == Base::kImage ? "image arrays must be indexed with constant expressions" : "sampler arrays must be indexed with constant expressions");
+            return err_node(at);
+        }
+        if (sh.es3 && bs && bs->qual == Qual::kFragOut && bt.arr()) {
+            error_n(idx, "fragment shader output arrays must be indexed with constant expressions");
             return err_node(at);
         }
     }
@@ -1080,7 +1102,7 @@ uint32_t Parser::call(uint32_t name, Vec<uint32_t>& args, const Token& at) {
     const char* msg = nullptr;
     const int r = args.size() <= kMaxArgs ? resolve_builtin(sh, nm, at_, static_cast<uint32_t>(args.size()), allow_conv(),
                                                      ext.data(), bm, &msg)
-                                   : (is_builtin_fn(nm) ? -1 : 0);
+                                   : (is_builtin_fn(sh, nm) ? -1 : 0);
     if (r == 1) {
         for (uint32_t i = 0; i < bm.n; ++i)
             if (bm.conv_mask & (1u << i)) args[i] = conv(args[i], bm.params[i]);
@@ -1148,7 +1170,7 @@ uint32_t Parser::expr() {
         const uint32_t r = assignment();
         if (erroneous(l) || erroneous(r)) l = err_node(at);
         // Desktop GLSL folds a sequence of constants to its last operand (as other compilers); ES 1.00 does not
-        else if (!sh.es && is_const(l) && is_const(r)) l = r, ++seq_folds;
+        else if (!sh.es && !sh.es3 && is_const(l) && is_const(r)) l = r, ++seq_folds;
         else l = node(NK::kComma, ty(r), at, l, r);
     }
     return l;
@@ -1364,7 +1386,7 @@ uint32_t Parser::primary() {
     case T::kHighp: {
         DepthGuard dg(*this);
         if (!dg.ok) return err_node(t);
-        bool prec = false;
+        uint8_t prec = 0;
         const Type ct = parse_type(prec);
         if (!expect(T::kLParen, "expected '(' after type name in constructor")) return err_node(t);
         Vec<uint32_t> args;
@@ -1376,7 +1398,7 @@ uint32_t Parser::primary() {
         if (e && e->kind == kEntStruct) {
             DepthGuard dg(*this);
             if (!dg.ok) return err_node(t);
-            bool prec = false;
+            uint8_t prec = 0;
             const Type ct = parse_type(prec);
             if (!expect(T::kLParen, "expected '(' after structure name in constructor")) return err_node(t);
             Vec<uint32_t> args;
@@ -1503,7 +1525,15 @@ bool Parser::qual_start() const {
     }
 }
 
-// Layout qualifier names are not case sensitive
+// The formats of GLSL ES 3.10 section 4.4.7: rgba32f, rgba16f, r32f, rgba8, rgba8_snorm and the integer ones of the same sizes
+static bool es3_format(uint16_t gl) {
+    constexpr uint16_t kGl[] = {0x8814, 0x881A, 0x822E, 0x8058, 0x8F97, 0x8D82, 0x8D88, 0x8D8E, 0x8235, 0x8D70, 0x8D76, 0x8D7C, 0x8236};
+    for (uint16_t f : kGl)
+        if (f == gl) return true;
+    return false;
+}
+
+// Layout qualifier names are not case sensitive, but in GLSL ES
 static bool layout_name(const char* s, const char* name) {
     for (; *s && *name; ++s, ++name)
         if ((*s >= 'A' && *s <= 'Z' ? *s + 32 : *s) != *name) return false;
@@ -1572,21 +1602,22 @@ bool Parser::parse_layout(Quals& q, uint8_t member) {
         if (!is(T::kReserved) && !is(T::kIdent) && !is(T::kShared)) return expect(T::kIdent, "expected layout qualifier name");
         advance();
         const char* nm = sh.names.str(id.val);
+        auto named = [&](const char* name) { return sh.es3 ? str_eq(nm, name) : layout_name(nm, name); };
         if ((ext[kExtUbo] || ext[kExtSsbo]) && member != kInIo) {
             constexpr const char* kPack[] = {"shared", "packed", "std140", "std430"};
             constexpr const char* kMajor[] = {"column_major", "row_major"};
             bool known = false;
             for (uint8_t k = 0; k < (ext[kExtSsbo] ? 4 : 3); ++k)
-                if (layout_name(nm, kPack[k])) {
+                if (named(kPack[k])) {
                     q.packing = static_cast<Packing>(k + 1), known = true;
                     if (member) error(id, "block packing qualifiers are not allowed on block members");
                 }
             for (uint8_t k = 0; k < 2; ++k)
-                if (layout_name(nm, kMajor[k])) q.major = static_cast<uint8_t>(k + 1), known = true;
+                if (named(kMajor[k])) q.major = static_cast<uint8_t>(k + 1), known = true;
             if (known) continue;
         }
         if (ext[kExtFragCoord] && !member) {
-            const uint8_t c = layout_name(nm, "origin_upper_left") ? 1 : layout_name(nm, "pixel_center_integer") ? 2 : 0;
+            const uint8_t c = named("origin_upper_left") ? 1 : named("pixel_center_integer") ? 2 : 0;
             q.coord |= c;
             if (c) continue;
         }
@@ -1594,14 +1625,14 @@ bool Parser::parse_layout(Quals& q, uint8_t member) {
             constexpr const char* kDepth[] = {"depth_any", "depth_greater", "depth_less", "depth_unchanged"};
             bool known = false;
             for (uint8_t k = 0; k < 4; ++k)
-                if (layout_name(nm, kDepth[k])) q.depth = static_cast<uint8_t>(k + 1), known = true;
+                if (named(kDepth[k])) q.depth = static_cast<uint8_t>(k + 1), known = true;
             if (known) continue;
         }
         if (ext[kExtImages] && !member) {
             uint8_t f = 0;
             for (uint8_t k = 0; k < sizeof(kImageFormats) / sizeof(kImageFormats[0]); ++k)
-                if (layout_name(nm, kImageFormats[k].name)) f = static_cast<uint8_t>(k + 1);
-            const bool early = sh.stage == Stage::kFragment && layout_name(nm, "early_fragment_tests");
+                if (named(kImageFormats[k].name) && (!sh.es3 || es3_format(kImageFormats[k].gl))) f = static_cast<uint8_t>(k + 1);
+            const bool early = sh.stage == Stage::kFragment && named("early_fragment_tests");
             q.early |= early;
             if (f) q.format = f;
             if (f || early) continue;
@@ -1610,7 +1641,7 @@ bool Parser::parse_layout(Quals& q, uint8_t member) {
         if (gs) {
             uint8_t bit = 0;
             for (uint32_t k = 0; k < sizeof(kGsLayouts) / sizeof(kGsLayouts[0]); ++k)
-                if (layout_name(nm, kGsLayouts[k].name)) bit = static_cast<uint8_t>(1u << k);
+                if (named(kGsLayouts[k].name)) bit = static_cast<uint8_t>(1u << k);
             if (bit && q.prims) {
                 error(id, "more than one primitive type in a layout qualifier");
                 return false;
@@ -1621,20 +1652,20 @@ bool Parser::parse_layout(Quals& q, uint8_t member) {
         if (sh.stage == Stage::kTessEval && !member) {
             uint16_t bit = 0;
             for (uint32_t k = 0; k < sizeof(kTessLayouts) / sizeof(kTessLayouts[0]); ++k)
-                if (layout_name(nm, kTessLayouts[k].name)) bit = static_cast<uint16_t>(1u << k);
+                if (named(kTessLayouts[k].name)) bit = static_cast<uint16_t>(1u << k);
             q.tess |= bit;
             if (bit) continue;
         }
-        uint32_t Quals::*at = gs && layout_name(nm, "max_vertices") ? &Quals::max_vertices : nullptr;
-        if (sh.stage == Stage::kTessCtrl && !member && layout_name(nm, "vertices")) at = &Quals::vertices;
+        uint32_t Quals::*at = gs && named("max_vertices") ? &Quals::max_vertices : nullptr;
+        if (sh.stage == Stage::kTessCtrl && !member && named("vertices")) at = &Quals::vertices;
         uint32_t bit = at ? 1u << 31 : 0;
         if (sh.stage == Stage::kGeometry && ext[kExtGpuShader5] && member != kInUniform) {
-            if (layout_name(nm, "stream")) at = &Quals::stream, bit = 1u << 30;
-            if (!member && layout_name(nm, "invocations")) at = &Quals::invocations, bit = 1u << 29;
+            if (named("stream")) at = &Quals::stream, bit = 1u << 30;
+            if (!member && named("invocations")) at = &Quals::invocations, bit = 1u << 29;
         }
         for (uint32_t k = 0; k < sizeof(kLayoutValues) / sizeof(kLayoutValues[0]); ++k) {
             const LayoutValue& v = kLayoutValues[k];
-            if (str_eq(nm, v.name) && (!member || (v.member & member)) && (ext[v.ext[0]] || ext[v.ext[1]] || ext[v.ext[2]] || ext[v.ext[3]])) at = v.at, bit = 1u << k;
+            if (str_eq(nm, v.name) && (!sh.es3 || v.at != &Quals::index) && (!member || (v.member & member)) && (ext[v.ext[0]] || ext[v.ext[1]] || ext[v.ext[2]] || ext[v.ext[3]])) at = v.at, bit = 1u << k;
         }
         if (!at) {
             Str m;
@@ -1747,7 +1778,7 @@ bool Parser::parse_quals(Quals& q) {
         const bool io = (v130() && (is(T::kIn) || is(T::kOut) || is(T::kInout))) || ((is(T::kIn) || is(T::kOut)) && (t.flags & kTokIo) && global()) ||
                         (fs && ext[kExtGpuShader4] && is(T::kOut) && global());
         const bool storage = io || is(T::kConst) || is(T::kAttribute) || is(T::kUniform) || is(T::kVarying) || is(T::kBuffer) || is(T::kShared);
-        const bool prec = relaxed() && (is(T::kLowp) || is(T::kMediump) || is(T::kHighp));
+        const uint8_t prec = any_order() ? prec_qual(t.kind) : 0;
         const bool aux = is(T::kCentroid) || is(T::kSample);
         const uint32_t rank = is(T::kLayout) ? 0 : is(T::kPrecise) ? 1 : is(T::kInvariant) ? 2 : interp || aux || is(T::kPatch) ? 3 : 4;
         // GL_EXT_gpu_shader4 declares fragment shader outputs 'varying out'
@@ -1756,14 +1787,14 @@ bool Parser::parse_quals(Quals& q) {
             continue;
         }
         if ((rank == 4 && !storage && !prec) || (!rank && !global())) break;
-        if (!relaxed() && (rank < last || (rank == last && rank && rank != 3) || (!rank && q.layout))) break;
+        if (!any_order() && (rank < last || (rank == last && rank && rank != 3) || (!rank && q.layout))) break;
         last = rank;
         if (!rank) {
             if (!parse_layout(q)) return false;
             --p; // the loop advances
             continue;
         }
-        const bool twice = interp ? q.interp != 0 : aux ? q.aux() != 0 : is(T::kPrecise) ? q.precise : is(T::kPatch) ? q.patch : is(T::kInvariant) ? q.invariant : prec ? q.prec : q.q != Qual::kNone;
+        const bool twice = interp ? q.interp != 0 : aux ? q.aux() != 0 : is(T::kPrecise) ? q.precise : is(T::kPatch) ? q.patch : is(T::kInvariant) ? q.invariant : prec ? q.prec != 0 : q.q != Qual::kNone;
         if (twice) {
             error(t, interp ? "more than one interpolation qualifier" : aux ? "more than one of 'centroid' and 'sample'" : is(T::kPrecise) ? "duplicate 'precise' qualifier" : is(T::kPatch) ? "duplicate 'patch' qualifier"
                      : is(T::kInvariant) ? "duplicate 'invariant' qualifier" : prec ? "more than one precision qualifier"
@@ -1776,7 +1807,7 @@ bool Parser::parse_quals(Quals& q) {
         else if (is(T::kPrecise)) q.precise = true;
         else if (is(T::kPatch)) q.patch = true;
         else if (is(T::kInvariant)) q.invariant = true;
-        else if (prec) q.prec = true;
+        else if (prec) q.prec = prec;
         else if (is(T::kInout)) {
             error(t, "'inout' is only allowed for function parameters");
             return false;
@@ -1799,6 +1830,10 @@ bool Parser::parse_quals(Quals& q) {
             return false;
         }
         q.q = out ? Qual::kPatchOut : Qual::kPatchIn;
+    }
+    if (sh.es3 && q.invariant && fs && q.q == Qual::kVarying) {
+        error(st, "shader inputs cannot be invariant");
+        return false;
     }
     const bool between = q.q == Qual::kVarying || vertex_qual(q.q) || patch_qual(q.q); // two shader stages
     // GL_EXT_gpu_shader4 allows them on 'varying' too
@@ -1909,7 +1944,7 @@ bool Parser::block_members(const Quals& q, Vec<Member>& mem) {
         Quals mq;
         mq.q = q.q;
         for (bool uni = false;;) { // the only storage qualifier members may repeat
-            if (is(T::kLayout) && (relaxed() || (!uni && !mq.layout))) {
+            if (is(T::kLayout) && (any_order() || (!uni && !mq.layout))) {
                 if (!parse_layout(mq, kInUniform)) return false;
             } else if (const uint8_t m = buf ? mem_qual(cur().kind) : 0) {
                 mq.mem |= m;
@@ -1929,7 +1964,7 @@ bool Parser::block_members(const Quals& q, Vec<Member>& mem) {
         while (la(k).kind == T::kLowp || la(k).kind == T::kMediump || la(k).kind == T::kHighp) ++k;
         if (la(k).kind == T::kStruct) warn(la(k), "GLSL does not allow structure definitions in a block");
         const Token mt = cur();
-        bool prec = false;
+        uint8_t prec = 0;
         const Type base = parse_type(prec, true);
         if (dead || base.err()) return false;
         if (base.base == Base::kVoid) error(mt, "block member cannot be void");
@@ -1947,6 +1982,7 @@ bool Parser::block_members(const Quals& q, Vec<Member>& mem) {
             for (const Member& m : mem)
                 if (m.name == nm.val) error(nm, "duplicate block member name");
             Member m{nm.val, t, (mq.major ? mq.major : major) == 2};
+            m.prec = check_prec(t, prec, mt);
             const Std140 l = std140(sh, t, m.row_major, tight);
             m.mem = mq.mem | q.mem;
             m.align = mq.align != kNone ? mq.align : q.align != kNone ? q.align : 0;
@@ -1961,7 +1997,8 @@ bool Parser::block_members(const Quals& q, Vec<Member>& mem) {
         expect(T::kSemi, "expected ';' after block member");
     }
     for (size_t i = 0; i + 1 < mem.size(); ++i)
-        if (placed && mem[i].type.unsized()) error(cur(), "arrays before members with layout(offset) or layout(align) must be sized");
+        if (sh.es3 && mem[i].type.unsized()) error(cur(), "only the last member of a shader storage block may be an unsized array");
+        else if (placed && mem[i].type.unsized()) error(cur(), "arrays before members with layout(offset) or layout(align) must be sized");
     for (size_t i = 0; !placed && i < mem.size(); ++i) mem[i].offset = kNone;
     return expect(T::kRBrace, "expected '}'");
 }
@@ -2290,7 +2327,7 @@ void Parser::io_block(const Quals& q) {
         if (mq.stream != kNone && mq.stream != stream) error(mq.at, "layout(stream) differs from that of the block");
         if (is(T::kStruct)) error(cur(), "structures cannot be defined in an interface block");
         const Token mt = cur();
-        bool prec = false;
+        uint8_t prec = 0;
         const Type base = parse_type(prec, true);
         if (dead || base.err()) break;
         do {
@@ -2421,7 +2458,7 @@ Type Parser::struct_spec() {
     }
     Vec<Member> mem;
     while (!is(T::kRBrace) && !dead && !is(T::kEof)) {
-        bool prec = false;
+        uint8_t prec = 0;
         if (qual_start()) error(cur(), "qualifiers are not allowed on structure members");
         const Token mt = cur();
         size_t k = 0;
@@ -2440,7 +2477,9 @@ Type Parser::struct_spec() {
             if (t.base == Base::kImage || t.base == Base::kAtomic) error(nm, "images and atomic counters cannot be structure members");
             for (const Member& m : mem)
                 if (m.name == nm.val) error(nm, "duplicate structure member name");
-            mem.push({nm.val, t});
+            Member m{nm.val, t};
+            m.prec = sh.es3 ? check_prec(t, prec, mt) : prec;
+            mem.push(m);
         } while (accept(T::kComma));
         expect(T::kSemi, "expected ';' after structure member");
     }
@@ -2476,9 +2515,9 @@ Type Parser::struct_spec() {
     return mk_struct(id);
 }
 
-Type Parser::parse_type(bool& prec, bool allow_array) {
-    prec = false;
-    while (is(T::kLowp) || is(T::kMediump) || is(T::kHighp)) prec = true, advance();
+Type Parser::parse_type(uint8_t& prec, bool allow_array) {
+    prec = 0;
+    for (; const uint8_t p = prec_qual(cur().kind); advance()) prec = p;
     const Token t = cur();
     Type ty_;
     if (t.kind == T::kTypeName) ty_ = kTypeKws[t.val].type, advance();
@@ -2499,18 +2538,40 @@ Type Parser::parse_type(bool& prec, bool allow_array) {
     return ty_;
 }
 
-bool Parser::check_prec(const Type& t, bool explicit_prec, const Token& at) {
-    if (!sh.es || builtin || explicit_prec || sh.stage != Stage::kFragment) return true;
-    if (t.elem().base != Base::kFloat || precf.back()) return true;
+// Precision of a variable, parameter or result of type t declared with prec; 0 without any
+uint8_t Parser::check_prec(const Type& t, uint8_t prec, const Token& at) {
+    if (builtin || t.err()) return prec;
+    if (sh.es3) {
+        if (t.base == Base::kAtomic && prec && prec != kPrecHigh) error(at, "the precision of atomic counters is highp");
+        if (prec || t.base == Base::kBool || t.base == Base::kVoid || t.base == Base::kStruct) return prec;
+        const Type k = prec_type(t);
+        for (size_t i = precs.size(); i-- > 0;)
+            if (precs[i].type == k) return precs[i].prec;
+        Str m, tn;
+        m << "no precision specified for '" << tname(k, tn) << "' (missing default precision statement)";
+        error(at, m.c_str());
+        return 0;
+    }
+    if (!sh.es || prec || sh.stage != Stage::kFragment || t.elem().base != Base::kFloat || precf.back()) return prec;
     error(at, "no precision specified for float (missing default precision statement)");
-    return false;
+    return 0;
+}
+
+// GLSL ES 3.10 section 4.7.4
+void Parser::default_precisions() {
+    const bool fs = sh.stage == Stage::kFragment;
+    if (!fs) precs.push({mk(Base::kFloat), kPrecHigh});
+    precs.push({mk(Base::kInt), fs ? kPrecMedium : kPrecHigh});
+    precs.push({mk_samp(Samp::k2D), kPrecLow}), precs.push({mk_samp(Samp::kCube), kPrecLow});
+    for (uint32_t k = 0; k < kNumTypeKws; ++k)
+        if (kTypeKws[k].type.base == Base::kAtomic) precs.push({kTypeKws[k].type, kPrecHigh});
 }
 
 void Parser::precision_stmt() {
     const Token at = cur();
     advance();
-    const bool has = is(T::kLowp) || is(T::kMediump) || is(T::kHighp);
-    if (!has) {
+    const uint8_t prec = prec_qual(cur().kind);
+    if (!prec) {
         syntax("expected precision qualifier");
         return;
     }
@@ -2524,7 +2585,8 @@ void Parser::precision_stmt() {
     advance();
     if (t == mk(Base::kFloat)) precf.back() = 1;
     else if (t != mk(Base::kInt) && !has_sampler(sh, t)) error(tt, "precision statement requires float, int or a sampler type");
-    (void)at;
+    if (sh.es3 && t.base == Base::kAtomic && prec != kPrecHigh) error(at, "the precision of atomic counters is highp");
+    precs.push({t, prec});
     expect(T::kSemi, "expected ';' after precision statement");
 }
 
@@ -2543,6 +2605,7 @@ void Parser::invariant_stmt() {
         if (!out && (s.bi == Bi::kNone || s.bi == Bi::kState || s.bi == Bi::kAttrib))
             error(nm, "only varyings and built-in special variables can be declared invariant");
         else if (s.flags & kSymUsed) error(nm, "invariant declaration after a use of the variable"); // GLSL 1.20 section 4.6.1
+        else if (sh.es3 && ((s.flags & kSymReadOnly) || (s.qual == Qual::kVarying && sh.stage == Stage::kFragment))) error(nm, "only shader outputs can be declared invariant");
         s.flags |= kSymInvariant;
     } while (accept(T::kComma));
     expect(T::kSemi, "expected ';'");
@@ -2644,8 +2707,24 @@ void Parser::redeclare_builtin(const Quals& q, const Type& t, const Token& nm, u
     declare(nm.val, kEntVar, static_cast<uint32_t>(sh.syms.size() - 1));
 }
 
+// What GLSL ES 3 forbids besides (GLSL ES 3.10 sections 4.3.4 and 4.3.6)
+void Parser::es3_type(const Quals& q, const Type& t, const Token& nm) {
+    if (q.q == Qual::kAttribute && t.arr()) return error(nm, "vertex shader inputs cannot be arrays");
+    if (q.q == Qual::kFragOut && t.dims() > 1) return error(nm, "fragment shader outputs cannot be arrays of arrays");
+    if (q.q != Qual::kVarying) return;
+    if (t.dims() > 1) return error(nm, "vertex shader outputs and fragment shader inputs cannot be arrays of arrays");
+    const bool st = t.base == Base::kStruct;
+    if (st && t.arr()) return error(nm, "vertex shader outputs and fragment shader inputs cannot be arrays of structures");
+    for (uint32_t i = 0; st && i < sh.structs[t.strct].count; ++i)
+        if (const Type& m = sh.members[sh.structs[t.strct].first + i].type; m.arr() || m.base == Base::kStruct)
+            return error(nm, "structures of vertex shader outputs and fragment shader inputs cannot contain arrays or structures");
+    const bool ints = t.integer() || (st && (has_base(sh, t, Base::kInt) || has_base(sh, t, Base::kUint)));
+    if (ints && q.interp != kSymFlat && sh.stage == Stage::kVertex) error(nm, "integer vertex shader outputs must be qualified 'flat'");
+}
+
 // Types of shader inputs and outputs (GLSL 1.30 sections 4.3.4 and 4.3.6; only floating point before)
 void Parser::check_io_type(const Quals& q, const Type& t, const Token& nm) {
+    if (sh.es3 && !builtin) es3_type(q, t, nm);
     if (sh.stage == Stage::kCompute && (q.q == Qual::kIn || q.q == Qual::kVarying)) error(nm, "compute shaders have no user-defined inputs and outputs");
     const bool ok_base = io_base_ok(t);
     if (vertex_arrays(sh.stage) && !q.io && !builtin && (q.q == Qual::kAttribute || (q.q == Qual::kVarying && (!sh.compat() || sh.stage == Stage::kTessCtrl))))
@@ -2673,7 +2752,10 @@ void Parser::check_io_type(const Quals& q, const Type& t, const Token& nm) {
 void Parser::opaque_uniform(const Quals& q, const Type& t, const Token& nm, Symbol& s) {
     if (t.base == Base::kImage) {
         const ImageFormat* f = q.format ? &kImageFormats[q.format - 1] : nullptr;
-        if (!f && !(q.mem & kMemWriteOnly)) error(nm, "images without a format layout qualifier must be writeonly");
+        const bool r32 = f && (f->gl == 0x822E || f->gl == 0x8235 || f->gl == 0x8236); // GL_R32F, GL_R32I, GL_R32UI
+        if (sh.es3 && !f) error(nm, "images require a format layout qualifier");
+        else if (sh.es3 && !r32 && !(q.mem & (kMemReadOnly | kMemWriteOnly))) error(nm, "images of formats other than r32f, r32i and r32ui must be readonly or writeonly");
+        else if (!f && !(q.mem & kMemWriteOnly)) error(nm, "images without a format layout qualifier must be writeonly");
         if (f && f->base != t.ret) error(nm, "the format layout qualifier does not match the type of the image");
         if (f) s.format = f->gl;
         if (q.binding != kNone && uint64_t{q.binding} + t.count() > sh.opt.max_image_units) error(nm, "layout(binding) exceeds gl_MaxImageUnits");
@@ -2742,7 +2824,7 @@ uint32_t Parser::declarator(const Quals& q, Type t, const Token& nm, bool local)
     if (init != kNone && erroneous(init)) init = kNone;
     if (init != kNone && t.unsized() && ty(init).arr() && ty(init).length() > 0 && ty(init).elem() == t.elem()) t = ty(init);
     // Desktop GLSL sizes local arrays implicitly from their constant indices; GLSL ES requires a size
-    if (t.unsized() && ((local && sh.es) || q.q == Qual::kConst || init != kNone)) {
+    if (t.unsized() && ((local && sh.es) || (sh.es3 && !builtin) || q.q == Qual::kConst || init != kNone)) {
         error(nm, "array must be sized");
         t = t.with_length(1); // keep declaring to avoid follow-on errors
     }
@@ -2786,7 +2868,7 @@ uint32_t Parser::declarator(const Quals& q, Type t, const Token& nm, bool local)
         error(eq, "shader inputs and outputs cannot be initialized");
         init = kNone;
     }
-    if (init != kNone && qq == Qual::kUniform && (sh.es || sh.version < 120)) {
+    if (init != kNone && qq == Qual::kUniform && (sh.es || sh.es3 || sh.version < 120)) {
         error(eq, "uniform initializers require GLSL 1.20");
         init = kNone;
     }
@@ -2802,7 +2884,7 @@ uint32_t Parser::declarator(const Quals& q, Type t, const Token& nm, bool local)
             error(eq, "initializer must be a constant expression");
             init = kNone;
         } else if (!local && qq == Qual::kNone && !is_const(init) && !builtin) {
-            if (sh.es) error(eq, "global initializers must be constant expressions in GLSL ES");
+            if (sh.es || sh.es3) error(eq, "global initializers must be constant expressions in GLSL ES");
             else warn(eq, "non-constant global initializer evaluated at the start of main()");
         }
     }
@@ -2827,6 +2909,10 @@ uint32_t Parser::declarator(const Quals& q, Type t, const Token& nm, bool local)
             }
             if (qq == Qual::kVarying && q.interp != (ps.flags & kSymInterp)) {
                 error(nm, "varying declared with mismatched interpolation qualifiers in another shader of the stage");
+                return kNone;
+            }
+            if (sh.es3 && qq == Qual::kUniform && decl_prec != ps.prec) {
+                error(nm, "uniform declared with a different precision in another shader of the stage");
                 return kNone;
             }
             if (init != kNone && (ps.value != kNone || ps.flags & kSymInitialized)) {
@@ -2888,7 +2974,7 @@ uint32_t Parser::declarator(const Quals& q, Type t, const Token& nm, bool local)
     if (q.invariant) s.flags |= kSymInvariant;
     s.flags |= q.interp | q.aux();
     if (constant) s.flags |= kSymReadOnly;
-    s.binding = q.binding, s.mem = q.mem;
+    s.binding = q.binding, s.mem = q.mem, s.prec = decl_prec;
     if (qq == Qual::kUniform && (t.base == Base::kImage || t.base == Base::kAtomic)) opaque_uniform(q, t, nm, s);
     s.comp = comp, s.xfb_offset = q.xfb_offset, s.xfb_buffer = xfb, s.stream = stream;
     if (q.loc != kNone) s.loc = q.loc, s.index = static_cast<uint8_t>(q.index != kNone ? q.index : 0);
@@ -2904,7 +2990,7 @@ uint32_t Parser::declarator(const Quals& q, Type t, const Token& nm, bool local)
     return kNone;
 }
 
-uint32_t Parser::declaration(const Quals& q, const Type& t, bool prec, const Token& at) {
+uint32_t Parser::declaration(const Quals& q, const Type& t, uint8_t prec, const Token& at) {
     Vec<uint32_t> stmts;
     if (accept(T::kSemi)) {
         if (t.base == Base::kAtomic && q.q == Qual::kUniform && q.offset != kNone) { // where the counters of the binding go on
@@ -2916,7 +3002,7 @@ uint32_t Parser::declaration(const Quals& q, const Type& t, bool prec, const Tok
         if (t.base != Base::kStruct) warn(at, "empty declaration");
         return kNone;
     }
-    check_prec(t, prec || q.prec, at);
+    decl_prec = check_prec(t, prec ? prec : q.prec, at);
     do {
         const Token nm = cur();
         if (!expect(T::kIdent, "expected identifier in declaration")) return kNone;
@@ -2972,7 +3058,7 @@ void Parser::subroutine(Quals& q, const Token& at) {
         declaration(q, mk(Base::kUint), false, at);
         return;
     }
-    bool prec = false;
+    uint8_t prec = 0;
     const Type t = parse_type(prec);
     if (dead || t.err()) return syntax("expected a function after 'subroutine'");
     const Token name = cur();
@@ -3070,7 +3156,7 @@ void Parser::function(const Type& ret, const Token& name, const Quals* sub) {
     advance(); // '('
     const char* nm = sh.names.str(name.val);
     if (!builtin && starts_with(nm, "gl_")) error(name, "identifiers starting with 'gl_' are reserved");
-    if (sh.es && is_builtin_fn(nm)) error(name, "built-in functions cannot be redefined in GLSL ES");
+    if ((sh.es || sh.es3) && is_builtin_fn(sh, nm)) error(name, "built-in functions cannot be redefined in GLSL ES");
     if (const Ent* e = lookup(name.val); e && (type ? e->kind != kEntSubType : e->kind != kEntFn && (e->kind != kEntVar || !fn_namespace()))) {
         Str m;
         m << "'" << nm << "' redeclared as a " << (type ? "subroutine type" : "function");
@@ -3096,15 +3182,15 @@ void Parser::function(const Type& ret, const Token& name, const Quals* sub) {
         Token qt = cur();
         if (accept(T::kPrecise)) q.precise = true;
         for (;; advance()) {
-            const bool prec = relaxed() && (is(T::kLowp) || is(T::kMediump) || is(T::kHighp));
+            const uint8_t prec = any_order() ? prec_qual(cur().kind) : 0;
             if (is(T::kConst)) {
-                if (q.konst || (q.q != Qual::kNone && !relaxed())) break;
+                if (q.konst || (q.q != Qual::kNone && !any_order())) break;
                 q.konst = true;
             } else if (is(T::kIn) || is(T::kOut) || is(T::kInout)) {
                 if (q.q != Qual::kNone) break;
                 qt = cur(), q.q = is(T::kIn) ? Qual::kIn : is(T::kOut) ? Qual::kOut : Qual::kInout;
             } else if (prec && !q.prec) {
-                q.prec = true;
+                q.prec = prec;
             } else if (relaxed() && is(T::kPrecise) && !q.precise) {
                 q.precise = true;
             } else if (const uint8_t m = mem_qual(cur().kind)) {
@@ -3115,7 +3201,7 @@ void Parser::function(const Type& ret, const Token& name, const Quals* sub) {
         }
         if (q.q == Qual::kNone) q.q = Qual::kIn;
         if (q.konst && q.q != Qual::kIn) error(qt, "const parameters must be 'in'");
-        bool prec = false;
+        uint8_t prec = 0;
         const Token tt = cur();
         Type t = parse_type(prec);
         if (t.err()) break;
@@ -3129,7 +3215,7 @@ void Parser::function(const Type& ret, const Token& name, const Quals* sub) {
         if (t.arr() && q.q != Qual::kIn && !sh.es && sh.version < 120) error(qt, "arrays cannot be out or inout parameters before GLSL 1.20");
         if (has_sampler(sh, t) && q.q != Qual::kIn) error(qt, "sampler, image and atomic counter parameters must be 'in'");
         if (q.mem && t.base != Base::kImage) error(qt, "memory qualifiers only apply to images");
-        check_prec(t, prec || q.prec, tt);
+        check_prec(t, prec ? prec : q.prec, tt);
         Symbol s;
         s.name = pname != kNone ? pname : sh.names.intern("", 0);
         s.type = t, s.qual = q.q, s.flags = kSymParam, s.line = pn.line, s.mem = q.mem;
@@ -3237,7 +3323,7 @@ void Parser::external() {
         return;
     }
     if (q.sub) return subroutine(q, at);
-    if (q.io && sh.v150() && is(T::kIdent) && la(1).kind == T::kLBrace) {
+    if (q.io && sh.v150() && !sh.es3 && is(T::kIdent) && la(1).kind == T::kLBrace) {
         if (q.q == Qual::kVarying || vertex_qual(q.q) || patch_qual(q.q)) return io_block(q);
         error(at, q.q == Qual::kAttribute ? "vertex shader inputs cannot be interface blocks" : "fragment shader outputs cannot be interface blocks");
     }
@@ -3267,7 +3353,7 @@ void Parser::external() {
         return stage_layout(q);
     }
     if (q.packing != Packing::kNone || q.major) error(at, "block layout qualifiers require a uniform block");
-    bool prec = false;
+    uint8_t prec = 0;
     const Type t = parse_type(prec);
     if ((q.offset != kNone && t.base != Base::kAtomic) || q.align != kNone) error(at, "layout(offset) and layout(align) require a block");
     if (dead || t.err()) {
@@ -3329,7 +3415,7 @@ uint32_t Parser::simple_or_decl() {
             error(at, "storage qualifier not allowed for local variables");
             q.q = Qual::kNone;
         }
-        bool prec = false;
+        uint8_t prec = 0;
         const Type t = parse_type(prec);
         if (t.err()) return kNone;
         // GLSL 1.10 accepts function prototypes in function bodies; GLSL 1.20 section 6.1 moves them to global scope
@@ -3351,7 +3437,7 @@ uint32_t Parser::simple_or_decl() {
 uint32_t Parser::condition() {
     const Token at = cur();
     if (type_start() && !(la(1).kind == T::kLParen) && !(la(1).kind == T::kLBracket)) {
-        bool prec = false;
+        uint8_t prec = 0;
         const Type t = parse_type(prec, false);
         const Token nm = cur();
         if (!expect(T::kIdent, "expected identifier in condition declaration")) return err_node(at);
@@ -3690,12 +3776,19 @@ bool compile_units(Stage stage, const char* const* src, const size_t* len, uint3
     uint16_t version = 0;
     bool ok = true;
     bool compat = false;
+    uint32_t es = 0; // version of GLSL ES, 0 for desktop GLSL
     for (uint32_t u = 0; u < n && ok; ++u) {
-        out.version = opt.es ? 100 : 110;
+        out.version = opt.es ? 100 : 110, out.es = opt.es, out.es3 = 0;
         out.opt.compat = opt.compat;
         Vec<Token> ut;
         ok = preprocess(out, src[u], len[u], ut, uext) && starts.push(toks.size()) && toks.append(ut.data(), ut.size());
         if (!ok) break;
+        const uint32_t lang = out.es ? 100 : out.es3;
+        if (u && lang != es) {
+            log_str(out.log, "error: shaders of GLSL ES are only linked with shaders of the same version\n");
+            return false;
+        }
+        es = lang;
         if (ext.empty()) ext.copy_from(uext);
         for (size_t i = 0; i < ext.size() && i < uext.size(); ++i) ext[i] = uext[i] > ext[i] ? uext[i] : ext[i];
         version = out.version > version ? out.version : version;
@@ -3750,6 +3843,7 @@ bool compile_units(Stage stage, const char* const* src, const size_t* len, uint3
         up.precf.push(0);
         up.push_scope();
         up.precf.back() = !(out.es && stage == Stage::kFragment);
+        if (out.es3) up.default_precisions();
         up.run(false);
         if (u + 1 == n) up.finish();
         failed |= up.failed;
@@ -3795,6 +3889,14 @@ bool compile_units(Stage stage, const char* const* src, const size_t* len, uint3
             log_str(out.log, "error: gl_PerVertex redeclared by only some shaders of the stage using it\n");
             failed = true;
         }
+    // GLSL ES 3.00 section 4.3.8.2: a single output may leave its location out
+    uint32_t outs = 0, bare = 0;
+    for (uint32_t i = out.prelude_syms; i < out.syms.size() && out.es3; ++i)
+        if (out.syms[i].qual == Qual::kFragOut) ++outs, bare += out.syms[i].loc == kNone;
+    if (outs > 1 && bare) {
+        log_str(out.log, "error: several fragment shader outputs need a layout(location) each\n");
+        failed = true;
+    }
     out.flags |= (coord & 1 ? kShUpperLeft : 0u) | (coord & 2 ? kShPixelInteger : 0u);
     ok = !failed && !out.nodes.failed() && !out.syms.failed() && !out.consts.failed() && !out.lists.failed() &&
          !out.fns.failed() && !out.names.pool.failed();
