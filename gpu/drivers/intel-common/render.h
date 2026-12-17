@@ -39,6 +39,7 @@ struct HwCaps {
     bool multi_viewport = false; // several viewports, vertex shaders write the layer and viewport index
     bool cull_distance = false;  // Sem::kCullDist
     bool stencil_views = false;  // textures read the stencil of packed depth formats (Texture::stencil)
+    bool empty_samples = false;  // multisampled draws without targets (State::empty_samples)
     bool gs_streams = false;     // geometry programs write stream output, vertices are URB entries of their own
 };
 const HwCaps& hw_caps(const Device& d); // of each driver
