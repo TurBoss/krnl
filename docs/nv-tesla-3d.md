@@ -369,6 +369,8 @@ the colour view of its format (Mesa nv50_blit_zeta_to_colour_format: RGBA8 for Z
 R32G32_FLOAT for Z32F_S8X24), as for multisampled depth. MEASURED on the G86: RG32UI in Z32_S8_X24 pages traps
 PROP RT_STORAGE_TYPE_MISMATCH (piglit getteximage-depth). Copies through colour copies and pitch surfaces keep the
 exact views (RGBA8 for Z32F, RG32UI for Z32F_S8X24).
+Scaled linear depth blits (glGenerateMipmap) sample the depth with a linear filter and the stencil nearest;
+scaled linear blits that include stencil are refused, stencil has no filter.
 
 MEASURED on the G86: flips to these buffers (`tile_scanout` on by default); Quake in a 640x480 window 220 fps
 against 175 fps with linear buffers, whose presents copy the colour copy back first.

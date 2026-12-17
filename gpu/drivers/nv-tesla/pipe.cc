@@ -2891,7 +2891,7 @@ bool zs_serialize(Device& d) {
 }
 
 bool zs_convert(FbDev* self, const P::Surface& dst, const P::Rect& area, const P::Surface& src, const float c0[4],
-                uint8_t cmask);
+                uint8_t cmask, abi::PipeFilter filter);
 
 // Draws the source as a texture into area of the destination (Mesa nv50_blit_3d): unnormalized coordinates
 // c0.xy * pixel centre + c0.zw, mirrored by negative scales; depth texels as their colour view, cmask per channel.
@@ -2903,11 +2903,11 @@ bool blit_draw(FbDev* self, const P::Surface& dst, const P::Rect& area, const P:
     const bool zs = P::fmt_info(dst.fmt).kind == P::kDepth || P::fmt_info(src.fmt).kind == P::kDepth;
     const bool zms = zs && dst.samples > 1;
     if (zs) {
-        if (dst.fmt != src.fmt || src.samples > 1 || (sv.fmt = zs_view(dst.fmt)) == PipeFmt::kNone ||
-            filter != abi::PipeFilter::kNearest)
+        if (dst.fmt != src.fmt || src.samples > 1 || (sv.fmt = zs_view(dst.fmt)) == PipeFmt::kNone)
             return no(d, "blit formats dst<<8|src", ev(dst.fmt) << 8 | ev(src.fmt));
-        // zeta storage is sampled in its depth format
-        if (placed(src) || placed(dst)) return zs_convert(self, dst, area, src, c0, cmask);
+        // zeta storage and filtered depth are sampled in the depth format
+        if (placed(src) || placed(dst) || filter != abi::PipeFilter::kNearest)
+            return zs_convert(self, dst, area, src, c0, cmask, filter);
         if (!zms) dv.fmt = sv.fmt;
         // the newest texels may be in zeta or colour copies; the result lands in the pitch surfaces
         resolve(d, d.scanout_vram + src.mem.vram, src.mem.size);
@@ -2986,7 +2986,7 @@ bool ms_blit_region(FbDev* self, const P::Surface& dst, const P::Surface& src, c
 // kSwzStencil view), packed by zs_fp into the colour view of the destination; nearest c0 mapping as blit_draw.
 // Destinations in a driver layout or multisampled are drawn in place in their zeta storage type (rt_view).
 bool zs_convert(FbDev* self, const P::Surface& dst, const P::Rect& area, const P::Surface& src, const float c0[4],
-                uint8_t cmask) {
+                uint8_t cmask, abi::PipeFilter filter) {
     Device& d = dev(self);
     P::Surface dv = dst;
     const bool stencil = P::fmt_has_stencil(dst.fmt) && P::fmt_has_stencil(src.fmt);
@@ -3014,7 +3014,7 @@ bool zs_convert(FbDev* self, const P::Surface& dst, const P::Rect& area, const P
             tb.tex.driver_layout = true, tb.tex.pitch = 0;
         if (u) tb.tex.swizzle[0] = nv::g80::kSwzStencil;
         tb.samp.wrap[0] = tb.samp.wrap[1] = tb.samp.wrap[2] = abi::PipeWrap::kClampToEdge;
-        tb.samp.min = tb.samp.mag = abi::PipeFilter::kNearest;
+        tb.samp.min = tb.samp.mag = u ? abi::PipeFilter::kNearest : filter; // depth filters, stencil does not
         tb.samp.mip = abi::PipeMipFilter::kNone, tb.samp.unnormalized = true;
     }
     st.cb[1][0].cpu = reinterpret_cast<const uint8_t*>(c0), st.cb[1][0].bytes = 16;
@@ -3033,13 +3033,13 @@ bool pipe_blit_region(FbDev* self, const P::Surface& dst, const P::Surface& src,
     if (dst.samples > 1 || src.samples > 1) return ms_blit_region(self, dst, src, b);
     uint8_t cmask = 0xf;
     if (zs) {
-        // scaled linear depth blits filter depth values (sw_pipe_blit_region)
+        // scaled linear blits filter the depth values (mipmaps), stencil has no filter;
         // between depth formats the depth converts and the stencil copies (both formats need stencil for it)
         if (zs_view(dst.fmt) == PipeFmt::kNone || zs_view(src.fmt) == PipeFmt::kNone ||
             (dst.fmt != src.fmt && (b.mask & abi::kPipeBlitStencil) &&
              (!P::fmt_has_stencil(dst.fmt) || !P::fmt_has_stencil(src.fmt))) ||
-            (b.filter == abi::PipeFilter::kLinear && !P::unscaled(b)))
-            return false;
+            (b.filter == abi::PipeFilter::kLinear && !P::unscaled(b) && (b.mask & abi::kPipeBlitStencil)))
+            return no(dev(self), "depth region blit formats dst<<8|src", ev(dst.fmt) << 8 | ev(src.fmt));
         if (dst.fmt == PipeFmt::kZ24UnormS8Uint) // depth in bytes 0-2, stencil in byte 3
             cmask = (b.mask & abi::kPipeBlitDepth ? 7 : 0) | (b.mask & abi::kPipeBlitStencil ? 8 : 0);
         else if (dst.fmt == PipeFmt::kZ32FloatS8X24Uint) // depth in word 0, stencil in word 1
@@ -3066,14 +3066,14 @@ bool pipe_blit_region(FbDev* self, const P::Surface& dst, const P::Surface& src,
         return true;
     if (x1 - x0 > kMaxDim || y1 - y0 > kMaxDim) return false;
     const bool scaled = !P::unscaled(b);
-    const abi::PipeFilter filter = zs || !scaled ? abi::PipeFilter::kNearest : b.filter;
+    const abi::PipeFilter filter = !scaled ? abi::PipeFilter::kNearest : b.filter;
     // GL source positions are multiples of 1 / (2 * extent): a quarter of that keeps edge ties on the upper texel
     // (floor) against float rounding, and moves no other sample across an edge
     if (filter == abi::PipeFilter::kNearest) {
         c0[2] += 0.25f / static_cast<float>(b.dst[2] > b.dst[0] ? b.dst[2] - b.dst[0] : b.dst[0] - b.dst[2]);
         c0[3] += 0.25f / static_cast<float>(b.dst[3] > b.dst[1] ? b.dst[3] - b.dst[1] : b.dst[1] - b.dst[3]);
     }
-    if (zs && dst.fmt != src.fmt) return zs_convert(self, dst, {x0, y0, x1 - x0, y1 - y0}, src, c0, cmask);
+    if (zs && dst.fmt != src.fmt) return zs_convert(self, dst, {x0, y0, x1 - x0, y1 - y0}, src, c0, cmask, filter);
     return blit_draw(self, dst, {x0, y0, x1 - x0, y1 - y0}, src, c0, filter, cmask);
 }
 
