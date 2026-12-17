@@ -22,7 +22,7 @@ void wr(const Engine& e, uint32_t r, uint32_t v) { e.d->wr(e.base + r, v); }
 
 void dump(const Engine& e) {
     Device& d = *e.d;
-    d.log(e.name, ~0ull, ": locked up");
+    d.log(e.name, ~0ull, e.watch.overtime() ? ": request takes too long" : ": locked up");
     d.log("  head ", rd(e, reg::kRingHead), " tail ", rd(e, reg::kRingTail));
     d.log("  ctl ", rd(e, reg::kRingCtl), " acthd ", rd(e, reg::kActhd));
     d.log("  ipehr ", rd(e, reg::kIpehr), " ipeir ", rd(e, reg::kIpeir));

@@ -736,10 +736,18 @@ struct GcnSysMap {
 
 // PA_SC_AA_CONFIG, PA_SC_LINE_CNTL, DB_EQAA, PA_SC_AA_MASK, DB_ALPHA_TO_MASK and the sample locations of locs_n
 // samples, as gcn_emit_static_init leaves them
-constexpr uint32_t kGcnPaScModeCntl1 = 1u << 26 | 1u << 27; // FORCE_EOV_CNTDWN | FORCE_EOV_REZ
+// PA_SC_MODE_CNTL_1 as radeonsi on GFX6-8 (no out-of-order rasterization): walk order, fence for tiled targets,
+// FORCE_EOV_CNTDWN and _REZ, PS_ITER_SAMPLE
+constexpr uint32_t gcn_sc_mode_cntl1(uint32_t tile_pipes, bool dst_linear, bool iter) {
+    return (dst_linear ? 1u : 1u << 3) | (tile_pipes == 2u ? 2u : 3u) << 4 | 1u << 2 | 1u << 7 | 1u << 8 | 1u << 17 |
+           1u << 25 | 1u << 26 | 7u << 28 | (iter ? 1u << 16 : 0u);
+}
+// DB_EQAA HIGH_QUALITY_INTERSECTIONS, INCOHERENT_EQAA_READS, STATIC_ANCHOR_ASSOCIATIONS
+constexpr uint32_t kGcnDbEqaa = 1u << 16 | 1u << 17 | 1u << 20;
 struct GcnMsaaRegs {
-    uint32_t aa_config = 0, line_cntl = 0, eqaa = 0, aa_mask = 0xFFFFFFFFu, a2m = 0, locs_n = 1;
-    bool iter = false; // PA_SC_MODE_CNTL_1 PS_ITER_SAMPLE, SPI_BARYC_CNTL POS_FLOAT_LOCATION at the sample
+    uint32_t aa_config = 0, line_cntl = 0, eqaa = kGcnDbEqaa, aa_mask = 0xFFFFFFFFu, a2m = 0, locs_n = 1;
+    uint32_t mode1 = gcn_sc_mode_cntl1(2u, true, false); // PA_SC_MODE_CNTL_1
+    bool iter = false; // SPI_BARYC_CNTL POS_FLOAT_LOCATION at the sample
 };
 
 struct GcnDev {
@@ -896,6 +904,8 @@ struct GcnDev {
     gpu::Vec<uint32_t> trace_ctx, trace_log;
     gpu::Vec<uint64_t> trace_vb; // with trace: vertex ranges of the draws, summed again for ctl (vbnow=)
     gpu::Vec<char> trace_ops; // with trace: 2D and pipe copies, blits and uploads, each with its result
+    bool         trace_copies = false; // trace 2: only blits and texture writes in the op log
+    char         trace_path = '-'; // with trace: how the blit being traced ran (span, zs convert, DMA, draw, CPU)
     bool         dbg_nobc = false; // debug (set tex_nobc 1): compressed textures sample as 32-bit block channels
     char         dbg_last[256] = {}; // the last draw's state, shown with lost=
     uint32_t     dbg_tex[24] = {};   // the FS T# and S# of units 0 and 1 then
@@ -948,6 +958,7 @@ void     gcn_dma_free(GcnDev* d, uint32_t handle);
 // --- Tiling (gcn_tiling.cc) ---
 // GB_TILE_MODE PIPE_CONFIG of the chip
 uint32_t gcn_pipe_config(const GcnDev* d);
+inline uint32_t gcn_tile_pipes(const GcnDev* d) { return 1u << (d->gb_addr_config & 7u); } // GB_ADDR_CONFIG NUM_PIPES
 // GB_TILE_MODE / GB_MACROTILE_MODE of CIK / VI: amdgpu's table of the chip, TILE_SPLIT from ROW_SIZE, and index
 // kGcnTileLinearGeneral LINEAR_GENERAL
 uint32_t gcn_tile_mode(const GcnDev* d, uint32_t index);
@@ -976,6 +987,8 @@ uint32_t gcn_interleave(const GcnDev* d);
 // 2D_TILED_THIN1 colour textures of bpe bytes per element (CIK / VI): the macro tile layout and the chain
 // alignments for gcn_tex_level
 bool     gcn_tex_2d(const GcnDev* d, uint32_t bpe, GcnMacroLayout& m, GcnTex2d& o);
+// " upload_gpu=1 ring_write=1 tex_2d=1 fast_clear=1 hiz=1" at buf + p (ctl); returns the end
+size_t   gcn_settings_str(const GcnDev* d, char* buf, size_t p);
 // Byte offset of element (x, y) of slice `slice` in a single-sample 2D_TILED_THIN1 level of pitch and height
 // elements (addrlib ComputeSurfaceAddrFromCoordMacroTiled, non-displayable micro tiles, no bank or pipe swizzle)
 uint64_t gcn_tile2d_off(const GcnMacroLayout& m, uint32_t x, uint32_t y, uint32_t slice, uint32_t pitch,

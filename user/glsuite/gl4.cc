@@ -300,16 +300,18 @@ void packed_floats() {
     glDisableVertexAttribArray(at), glBindBuffer(GL_ARRAY_BUFFER, 0), glDeleteBuffers(1, &b), glDeleteProgram(p);
 }
 
-// Texels of three words from a buffer range that starts inside a vec4, in the fragment shader and, for floats, the vertex shader
+// Texels of three words from buffer ranges at several offsets, in both shaders
 void buffer_rgb32() {
     static const struct { GLenum fmt; const char* type; int bias; } kKinds[] = {{GL_RGB32F, "", 0}, {GL_RGB32UI, "u", 0}, {GL_RGB32I, "i", -200}};
     GLint align = 0;
     glGetIntegerv(GL_TEXTURE_BUFFER_OFFSET_ALIGNMENT, &align);
-    const int lead = align / 4 < 1 ? 1 : align / 4;
-    for (const auto& k : kKinds) {
+    const int step = align / 4 < 1 ? 1 : align / 4;
+    for (int n = 0; n < 9; ++n) { // three offsets have all remainders by 12 bytes
+        const auto& k = kKinds[n % 3];
+        const int lead = step * (1 + n / 3);
         GLuint b, t;
         static GLuint word[3 * 256 + 1024];
-        if (lead + 3 * 64 > static_cast<int>(sizeof(word) / sizeof(word[0]))) return;
+        if (lead + 3 * 64 > static_cast<int>(sizeof(word) / sizeof(word[0]))) return void(g_ok = false);
         for (int i = 0; i < 3 * 64; ++i) {
             const GLfloat f = static_cast<GLfloat>(i);
             if (k.fmt == GL_RGB32F) __builtin_memcpy(&word[lead + i], &f, 4);

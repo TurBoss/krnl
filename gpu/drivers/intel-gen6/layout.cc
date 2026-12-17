@@ -82,6 +82,10 @@ TexImage tex_image(const Device&, const P::Texture& t, const TexLayout& y, uint3
 TexLayout native_layout(const Device&, const P::Texture&, ShadowKind, uint32_t) { return {}; }
 TexPos native_pos(const Device&, const P::Texture&, const TexLayout&, uint32_t, uint32_t) { return {}; }
 
+uint64_t hiz_size(const Device&, const P::Texture&) { return 0; }
+bool hiz_place(const Device&, const P::Texture&, uint32_t, HizSurf&) { return false; }
+bool emit_hiz(Device&, Batch&, const HwSurf&, HizOp, const HwSurf*, uint8_t, bool) { return false; }
+
 // Depth and stencil buffers with several layers always have room for a second level.
 uint32_t target_rows(const Device& d, ShadowKind kind, uint32_t height) {
     return kind == ShadowKind::kColor && !d.snb() ? align(height, kAlign) : full_rows(d, height, kind == ShadowKind::kStencil ? kStencilAlign : kAlign);

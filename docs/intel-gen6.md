@@ -56,6 +56,8 @@ Bridge can do after Intel's manual, with the state of the driver, is in [intel-g
   (`intel-common/hang.h`) is a new fence, a change of `ACTHD`, a unit in `INSTDONE` that gets done for the first time, or
   a pipeline counter that moves, so a long batch or draw goes on. The windower counts started pixel threads for this in
   all draws, except in those outside of an open samples query.
+- A request that makes progress has 10 s (`kRequestUs`), from when the one before it was done. Then it counts as locked up, too
+  (`request takes too long`): an endless loop in a shader must not keep the GPU from all other programs.
 - It is checked when somebody waits for a fence or polls one, and by `rest_hook` while work is unfinished. `recover()` names
   the request that hung and the last one that was lost; see "GPU resets" in `gpu-3d-interface.md`.
 - The kernel ends a call to the server after 5 s. libGL and libvk poll a fence before they read pixels, textures, buffers
@@ -176,7 +178,8 @@ per command. Larger payloads corrupted terminal text on HD 3000. Wider rows use 
 - Stream output keeps its write offsets in registers, saved to memory after each draw.
 - Compute shaders run through the media pipeline (`render_compute.cc`): `MEDIA_VFE_STATE`, push constants by `MEDIA_CURBE_LOAD`,
   `GPGPU_WALKER`, shared memory in an L3 partition. Images are raw buffers (`HwCaps::raw_images`), as there are no typed
-  reads but of 32 bit formats; the program packs and unpacks the texels.
+  reads but of 32 bit formats; the program packs and unpacks the texels. Such a surface has at most 1 GiB
+  (`HwCaps::raw_range`, Haswell PRM, `RENDER_SURFACE_STATE`, Height). Sandy Bridge counts 16 bytes an entry, up to 2 GiB.
 - The counts of an indirect dispatch must not be 0 (Haswell PRM volume 7, "MMIO Registers for GPGPU Indirect Dispatch"). With
   0 x 5 x 5 groups the render engine of a Surface Pro 3 did not get done within minutes. A predicate skips such a walker.
 - All graphics stages read and write storage buffers and images (`HwCaps::storage_range`, `gfx_stores`), as compute shaders do.
