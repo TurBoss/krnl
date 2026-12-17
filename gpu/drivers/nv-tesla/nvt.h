@@ -241,8 +241,11 @@ public:
 
     [[nodiscard]] bool ok() const { return p_ != nullptr; }
     void word(uint32_t v) {
-        if (p_ && p_ < end_) *p_++ = abi::cpu_to_le32(v);
-        else if (p_) over_ = true, d_.fail("push: reservation overflow"); // submission is dropped
+        if (p_ < end_) [[likely]] *p_++ = abi::cpu_to_le32(v); // a failed reservation has p_ == end_ == nullptr
+        else overflow();
+    }
+    void words(const uint32_t* v, uint32_t n) {
+        for (uint32_t i = 0; i < n; ++i) word(v[i]);
     }
     void hdr(uint32_t subc, uint32_t mthd, uint32_t n, bool ni = false) {
         word((ni ? 0x40000000u : 0u) | n << 18 | subc << 13 | (mthd & 0x1ffc));
@@ -257,6 +260,9 @@ public:
     }
 
 private:
+    [[gnu::noinline, gnu::cold]] void overflow() {
+        if (p_) over_ = true, d_.fail("push: reservation overflow"); // submission is dropped
+    }
     void trace(uint32_t subc, uint32_t m, uint32_t v) {
         EngTrace& t = d_.trace;
         auto hi_lo = [](const uint32_t* s, uint32_t h, uint32_t l) { return uint64_t{s[h / 4] & 0xff} << 32 | s[l / 4]; };

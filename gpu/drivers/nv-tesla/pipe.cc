@@ -40,6 +40,22 @@ namespace {
 struct HwQuery;
 }
 
+constexpr uint32_t target_words(uint32_t n) { return 2 + 9 * (n ? n : 1) + 2 + kZetaWords + 2 + 3 + 3; }
+
+constexpr uint32_t kMsWords = 2 + 5 + 2;
+
+// Method words collected before they go to a Pb (Pb::mthd layout): state the draws compare with what they emitted
+template <uint32_t N> struct Words {
+    uint32_t w[N];
+    uint32_t n = 0;
+    void word(uint32_t v) { w[n++] = v; }
+    template <class... V> void mthd(uint32_t subc, uint32_t m, V... v) {
+        word(sizeof...(v) << 18 | subc << 13 | (m & 0x1ffc));
+        (word(static_cast<uint32_t>(v)), ...);
+    }
+    bool operator==(const Words& o) const { return n == o.n && !__builtin_memcmp(w, o.w, n * sizeof(w[0])); }
+};
+
 struct PipeCtx {
     struct TexCache {
         uint32_t words[16]{};
@@ -89,6 +105,8 @@ struct PipeCtx {
     uint32_t fetch_mask = 0xffff, inst_mask = 0xffff;
     uint32_t index_bias = 0, instance_base = 0, restart = 0, restart_index = 0;
     uint32_t fb_w = 0, fb_h = 0; // render area the viewport state was emitted for
+    Words<target_words(P::kMaxTargets)> targets; // the target binding emitted last, current while valid
+    Words<kMsWords> ms;                           // and the multisample state
     Prog* null_fs = nullptr; // bound when the state has no fragment shader (depth-only passes)
     Prog* clear_vp = nullptr; // position from attribute 0 (stencil clears with a partial write mask)
     Prog* blit_vp = nullptr;  // conversion blits (blit_3d)
@@ -1062,7 +1080,7 @@ bool acquire(Device& d, const P::State& st, Targets& t, uint32_t fill, bool fill
 
 // RT_CONTROL, then RT_ADDRESS and RT_HORIZ per target with null targets for unbound ones (nv50_validate_fb,
 // nv50_fb_set_null_rt); one target emits as before multiple targets.
-void emit_targets(Pb& pb, const Targets& t) {
+template <class W> void emit_targets(W& pb, const Targets& t) {
     bool any = false;
     for (uint32_t i = 0; i < t.n; ++i) any |= t.rt[i].has_col || t.rt[i].blk;
     if (any) {
@@ -1100,10 +1118,9 @@ void emit_targets(Pb& pb, const Targets& t) {
     pb.mthd(k3d, mScreenScissor, t.w << 16, t.h << 16);
     pb.mthd(k3d, mVpHoriz, t.w << 16, t.h << 16); // clear rectangle and viewport clip (nv50_validate_fb)
 }
-uint32_t target_words(uint32_t n) { return 2 + 9 * (n ? n : 1) + 2 + kZetaWords + 2 + 3 + 3; }
 
 // Per-sample coverage of multisampled targets (Mesa nv50_validate_derived_rs / nv50_set_sample_mask / blend ctrl)
-void emit_ms(Pb& pb, const P::State& st, uint32_t ms_mode) {
+template <class W> void emit_ms(W& pb, const P::State& st, uint32_t ms_mode) {
     const uint32_t m = st.ms.mask & 0xffffu;
     // alpha to coverage and alpha to one also apply to single-sampled targets (Vulkan, pipe contract)
     const bool alpha = st.ms.alpha_to_coverage || st.ms.alpha_to_one;
@@ -1111,8 +1128,6 @@ void emit_ms(Pb& pb, const P::State& st, uint32_t ms_mode) {
     pb.mthd(k3d, mMsaaMask, m, m, m, m);
     pb.mthd(k3d, mMsCtrl, (st.ms.alpha_to_coverage ? 1u : 0u) | (st.ms.alpha_to_one ? 0x10u : 0u));
 }
-constexpr uint32_t kMsWords = 2 + 5 + 2;
-
 void busy_add(Device& d, uint64_t vram, uint64_t bytes, bool write);
 
 void mark_used(Device& d, const Targets& t) {
@@ -1943,7 +1958,10 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
             a.code_dirty = false;
         }
         samplecnt(pb, c, st.count_samples);
-        emit_targets(pb, t);
+        // an unchanged target binding is not emitted again (Mesa nv50 validates the framebuffer on change only)
+        Words<target_words(P::kMaxTargets)> tw;
+        emit_targets(tw, t);
+        if (!c.valid || !(tw == c.targets)) pb.words(tw.w, tw.n), c.targets = tw;
         const PipeCtx::Last& l = c.last;
         bool views_same = l.views == st.views;
         for (uint32_t i = 1; i < st.views && views_same; ++i) {
@@ -1957,9 +1975,10 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
             __builtin_memcmp(&l.scissor, &st.scissor, sizeof(st.scissor)) ||
             ((l.rs.flags ^ st.rs.flags) & abi::kPipeRsClipHalfZ))
             emit_viewport(pb, st, t.w, t.h);
+        bool ms_valid = c.valid;
         if (!c.valid || __builtin_memcmp(&l.rs, &st.rs, sizeof(st.rs)) || c.last_vp != progs[0] || c.last_gp != progs[2] ||
             ((st.rs.flags & abi::kPipeRsPolyStipple) && t.h != c.fb_h))
-            emit_raster(pb, st.rs, last->p.clip_mask, last->p.cull_mask, t.h);
+            emit_raster(pb, st.rs, last->p.clip_mask, last->p.cull_mask, t.h), ms_valid = false; // it clears MS_ENABLE
         if (!c.valid || l.ncolor != st.ncolor || l.blend_targets != blend_targets(st) ||
             __builtin_memcmp(l.blend, st.blend, st.ncolor ? st.ncolor * sizeof(P::Blend) : sizeof(P::Blend)) ||
             __builtin_memcmp(l.blend_color, st.blend_color, sizeof(st.blend_color)) ||
@@ -1976,7 +1995,9 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
             if (!so_keep(c, st.so)) return false;
         }
         if (c.so_on || st.so.nbuf) emit_so(d, pb, c, st, dr);
-        emit_ms(pb, st, t.ms_mode);
+        Words<kMsWords> mw;
+        emit_ms(mw, st, t.ms_mode);
+        if (!ms_valid || !(mw == c.ms)) pb.words(mw.w, mw.n), c.ms = mw;
     }
     a.pipe_state = true;
     if (!emit_cbufs(d, st, t, progs)) return false;

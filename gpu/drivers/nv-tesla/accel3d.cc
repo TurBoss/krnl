@@ -676,19 +676,6 @@ uint32_t emit_linkage(Pb* pb_, const Prog& vs, const Prog& fp, uint32_t rs_flags
     return m;
 }
 
-void zeta_bind(Pb& pb, const ZSurf* z) {
-    if (!z) {
-        pb.mthd(k3d, mZetaEnable, 0);
-        return;
-    }
-    constexpr uint32_t kFmt[] = {kZetaZ24S8, kZetaZ32, kZetaZ32S8};
-    const uint64_t va = z->va ? z->va : zeta_view(z->fmt) + z->vram;
-    // tile mode 0: one GOB per block; layers layer_bytes apart (nv50_validate_fb: bit 16 for a single layer)
-    pb.mthd(k3d, mZetaAddress, hi(va), lo(va), kFmt[z->fmt], 0, static_cast<uint32_t>(z->layer_bytes >> 2));
-    pb.mthd(k3d, mZetaEnable, 1);
-    pb.mthd(k3d, mZetaHoriz, z->width_al, z->height_al, (z->layers > 1 ? 0u : 1u << 16) | z->layers);
-}
-
 namespace {
 
 void rt_pitch(Pb& pb, uint64_t vram, uint32_t pitch_bytes, uint32_t w, uint32_t h) {
