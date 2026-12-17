@@ -11,8 +11,9 @@
 // - Uniform and storage buffers: default IR cbuf binding = 1 + rank of the (set, binding, array element) among
 //   the uniform and storage blocks the entry point reads, ranked together, sorted by set, then binding, then
 //   element (at most 15 including the sizes cbuf below). Both are read through the constant buffer path with
-//   their explicit Offset / ArrayStride / MatrixStride layout. Storage buffers are read-only (Vulkan 1.0 without
-//   vertexPipelineStoresAndAtomics / fragmentStoresAndAtomics): stores and atomics fail the compile.
+//   their explicit Offset / ArrayStride / MatrixStride layout. Storage buffers are read-only unless
+//   SpirvOptions::gfx_stores (vertexPipelineStoresAndAtomics / fragmentStoresAndAtomics): stores and atomics
+//   fail the compile.
 //   With SpirvOptions::gfx_storage_buffers, graphics stages read storage blocks as compute does (IR storage buffer
 //   bindings in SpirvReflection::sbufs, below that count) instead, without the constant buffer size limit.
 // - A storage block ending in a runtime array declares kMaxStorageBufferBytes (all of a bound constant buffer);
@@ -164,6 +165,10 @@ struct SpirvOptions {
     // Graphics stages read storage buffers as IR storage buffers 0..n-1 (read only, PipeCaps::max_gfx_storage_bufs);
     // 0: through constant buffers
     uint8_t gfx_storage_buffers = 0;
+    // Graphics stages address storage images as IR images 0..n-1 (PipeCaps::max_gfx_images) as compute does;
+    // 0: read through texture units
+    uint8_t gfx_images = 0;
+    bool gfx_stores = false; // graphics stages store to and take atomics on storage buffers and images
     SpirvTessModes tess;          // modes of the other tessellation stage (spirv_tess_modes)
     bool tess_upper_left = false; // the origin of the domain is its upper left corner (Vulkan default)
 };

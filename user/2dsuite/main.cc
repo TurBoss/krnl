@@ -685,6 +685,20 @@ void scanout(usr::Drm2d& d) {
     free(save), free(got);
 }
 
+// Waits up to 3 s until two reads of the shown buffer 100 ms apart agree, the last one in ref: another client, as
+// term redrawing after gpu-srv started, may still be drawing
+bool settle(fbshown::Shown& sh, fbshown::Frame& ref, fbshown::Frame& tmp) {
+    if (!sh.capture(ref)) return false;
+    for (int i = 0; i < 30; ++i) {
+        usleep(100000);
+        if (!sh.capture(tmp)) return false;
+        if (!fbshown::compare(tmp, ref, 0).count) return true;
+        for (uint32_t y = 0; y < ref.h; ++y)
+            for (uint32_t x = 0; x < ref.w; ++x) ref.at(x, y) = tmp.at(x, y);
+    }
+    return false;
+}
+
 // Drawing on the screen as the display shows it: every step presented, the whole shown buffer read back through
 // /dev/fb0/data and compared with a CPU model, so pixels outside the drawn rectangles must stay as they were
 void shown(usr::Drm2d& d) {
@@ -701,8 +715,8 @@ void shown(usr::Drm2d& d) {
     auto* save = static_cast<uint8_t*>(malloc(size_t{rw} * rh * 4));
     Surf src(d, Fmt2d::kArgb8888, 37, 23), small(d, Fmt2d::kXrgb8888, 20, 16), atlas(d, Fmt2d::kA1, 32, 32);
     if (sh.w < 160 || sh.h < 160 || !save || !src.ok() || !small.ok() || !atlas.ok() || !d.read(0, f, rx, ry, rw, rh, save, rw * 4) ||
-        !sh.capture(want)) {
-        printf("  FAIL shown setup\n"), free(save);
+        !settle(sh, want, got)) {
+        printf("  FAIL shown setup%s\n", save && src.ok() ? ": the screen does not settle" : ""), free(save);
         return void(result(false));
     }
     auto fill = [&](uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t c) {
@@ -728,11 +742,25 @@ void shown(usr::Drm2d& d) {
             for (uint32_t i = 0; i < uint32_t(s.w) * scale; ++i)
                 want.at(rx + dx + i, ry + dy + j) = s.raw(s.px, static_cast<int>(i / scale), static_cast<int>(j / scale)) & 0xffffffu;
     };
+    // Pixels outside the region change only by another client, or by a present that writes too much. The first
+    // time it happens the run starts over on a settled screen; the checks reported already only rebuild their state.
+    uint32_t step = 0, reported = 0;
+    bool disturbed = false, retried = false;
+    auto outside = [&] {
+        for (uint32_t y = 0; y < sh.h; ++y)
+            for (uint32_t x = 0; x < sh.w; ++x)
+                if ((x < rx || x >= rx + rw || y < ry || y >= ry + rh) && got.at(x, y) != want.at(x, y)) return true;
+        return false;
+    };
     auto check = [&](const char* what) {
+        if (disturbed) return;
         d.begin(GpuCmdOp::kPresent), d.put(0u, rx, ry, rw, rh), d.end();
         const int32_t rc = d.submit();
         const char* why = nullptr;
         bool ok = rc == 0 && sh.capture(got) && sh.same_scanout(&why);
+        if (ok && !retried && outside()) return void(disturbed = true);
+        if (step++ < reported) return;
+        ++reported;
         if (!ok) printf("  FAIL shown %s: status %d%s%s\n", what, rc, why ? ", " : "", why ? why : "");
         const fbshown::Diff df = ok ? fbshown::compare(got, want, 0) : fbshown::Diff{};
         if (df.count) {
@@ -743,33 +771,42 @@ void shown(usr::Drm2d& d) {
         }
         result(ok);
     };
-    fill(0, 0, rw, rh, 0x203040u);
-    fill(1, 1, 1, 1, 0xff0000u), fill(rw - 2, 0, 2, 1, 0x00ff00u), fill(0, rh - 1, 3, 1, 0x0000ffu), fill(rw - 1, rh - 1, 1, 1, 0xffff00u);
-    fill(13, 7, 101, 53, 0xc08040u), fill(127, 3, 1, 97, 0x40c080u), fill(5, 77, 211, 1, 0x8040c0u);
-    check("fills");
-    // copies overlapping downwards and to the right, then upwards and to the left
-    copy(20, 15, 13, 7, 101, 53);
-    copy(3, 1, 20, 15, 90, 40);
-    copy(130, 3, 127, 3, 1, 97);
-    check("overlapping copies");
-    comp(src, 241, 9, 1);
-    comp(small, 160, 110, 3);
-    check("composite and scaled composite");
-    d.begin(GpuCmdOp::kText);
-    d.put(0u, atlas.h, abi::kTextBackground | abi::kTextCells, 0u, 0u, 0u, d.width, d.height, 8u | 16u << 16);
-    d.put((rx + 300) | (ry + 120) << 16, 4u, 0xffffff00u, 0xff0000ffu, 0u | 1u << 16, 2u | 3u << 16), d.end();
-    for (uint32_t j = 0; j < 16; ++j)
-        for (uint32_t i = 0; i < 32; ++i)
-            want.at(rx + 300 + i, ry + 120 + j) = atlas.raw(atlas.px, static_cast<int>(i), static_cast<int>(j)) ? 0xffff00u : 0x0000ffu;
-    check("text");
-    // frames that move: a stale or half presented frame differs
-    for (uint32_t k = 0; k < 4; ++k) {
-        // unequal channels, so that swapped colour bytes show too
-        fill(0, 0, rw, rh, 0x102040u + 0x201008u * k);
-        fill(10 + k * 37, 20 + k * 11, 60, 30, 0xffc080u), fill(rw - 80 - k * 23, rh - 40 - k * 13, 50, 25, 0x2080c0u);
-        char what[32];
-        snprintf(what, sizeof(what), "moving frame %u", k);
-        check(what);
+    auto run = [&] {
+        fill(0, 0, rw, rh, 0x203040u);
+        fill(1, 1, 1, 1, 0xff0000u), fill(rw - 2, 0, 2, 1, 0x00ff00u), fill(0, rh - 1, 3, 1, 0x0000ffu), fill(rw - 1, rh - 1, 1, 1, 0xffff00u);
+        fill(13, 7, 101, 53, 0xc08040u), fill(127, 3, 1, 97, 0x40c080u), fill(5, 77, 211, 1, 0x8040c0u);
+        check("fills");
+        // copies overlapping downwards and to the right, then upwards and to the left
+        copy(20, 15, 13, 7, 101, 53);
+        copy(3, 1, 20, 15, 90, 40);
+        copy(130, 3, 127, 3, 1, 97);
+        check("overlapping copies");
+        comp(src, 241, 9, 1);
+        comp(small, 160, 110, 3);
+        check("composite and scaled composite");
+        d.begin(GpuCmdOp::kText);
+        d.put(0u, atlas.h, abi::kTextBackground | abi::kTextCells, 0u, 0u, 0u, d.width, d.height, 8u | 16u << 16);
+        d.put((rx + 300) | (ry + 120) << 16, 4u, 0xffffff00u, 0xff0000ffu, 0u | 1u << 16, 2u | 3u << 16), d.end();
+        for (uint32_t j = 0; j < 16; ++j)
+            for (uint32_t i = 0; i < 32; ++i)
+                want.at(rx + 300 + i, ry + 120 + j) = atlas.raw(atlas.px, static_cast<int>(i), static_cast<int>(j)) ? 0xffff00u : 0x0000ffu;
+        check("text");
+        // frames that move: a stale or half presented frame differs
+        for (uint32_t k = 0; k < 4; ++k) {
+            // unequal channels, so that swapped colour bytes show too
+            fill(0, 0, rw, rh, 0x102040u + 0x201008u * k);
+            fill(10 + k * 37, 20 + k * 11, 60, 30, 0xffc080u), fill(rw - 80 - k * 23, rh - 40 - k * 13, 50, 25, 0x2080c0u);
+            char what[32];
+            snprintf(what, sizeof(what), "moving frame %u", k);
+            check(what);
+        }
+    };
+    run();
+    if (disturbed) {
+        printf("  note: the screen changed outside the test region, run again on a settled screen\n");
+        disturbed = false, retried = true, step = 0;
+        if (!settle(sh, want, got)) printf("  FAIL shown: the screen does not settle\n"), result(false);
+        else run();
     }
     (void)d.write(0, f, rx, ry, rw, rh, save, rw * 4);
     d.begin(GpuCmdOp::kPresent), d.put(0u, rx, ry, rw, rh), d.end();

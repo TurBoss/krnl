@@ -20,6 +20,7 @@ struct Program {
     uint32_t input_mask = 0;  // VS: generic attribute locations read
     uint8_t clip_mask = 0;    // VS: clip distances written
     bool writes_depth = false, kills = false, early_z = false;
+    bool dual_source = false; // FP: delivers the second colour of dual source blending
 };
 
 inline Program* prog(gpu::pipe::Shader* s) { return reinterpret_cast<Program*>(s); }

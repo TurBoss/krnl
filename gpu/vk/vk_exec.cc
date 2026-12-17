@@ -349,10 +349,29 @@ uint32_t query_id() {
 
 void query_fetch(VkDevice_T& d, QueryPool& q, uint32_t index, bool wait) {
     if (q.avail[index] != kEnded) return;
-    uint64_t value = 0;
-    if (wait) (void)query_wait(d, q.ids[index], value);
-    else if (cs_flush(d), query_poll(d, q.ids[index], value) == Poll::kPending) return;
-    q.value[index] = value, q.avail[index] = kAvailable;
+    if (!wait) cs_flush(d);
+    for (uint32_t j = 0; j < q.nvals; ++j) {
+        const uint32_t i = index * q.nvals + j;
+        uint64_t value = 0;
+        if (wait) (void)query_wait(d, q.ids[i], value);
+        else if (query_poll(d, q.ids[i], value) == Poll::kPending) return;
+        q.value[i] = value;
+    }
+    q.avail[index] = kAvailable;
+}
+
+uint32_t query_bytes(const QueryPool& q, uint32_t k, VkQueryResultFlags flags, uint8_t* dst) {
+    const bool b64 = flags & VK_QUERY_RESULT_64_BIT, av = q.avail[k] == kAvailable;
+    const uint32_t n = q.nvals + ((flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) ? 1u : 0u);
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint64_t v = i < q.nvals ? (av ? q.value[k * q.nvals + i] : 0u) : av ? 1u : 0u;
+        if (b64) __builtin_memcpy(dst + 8 * i, &v, 8);
+        else {
+            const uint32_t x = static_cast<uint32_t>(v);
+            __builtin_memcpy(dst + 4 * i, &x, 4);
+        }
+    }
+    return n * (b64 ? 8u : 4u);
 }
 
 void query_pool_release(VkDevice_T& d, QueryPool& q) {
@@ -493,7 +512,7 @@ struct Exec {
     bool vb_dirty = true, ib_dirty = true, push_dirty = true, desc_dirty = true;
     VkViewport vp[abi::kPipeMaxViewports]{};
     VkRect2D sc[abi::kPipeMaxViewports]{};
-    float line_width = 1.0f, bias[3] = {}, blend_const[4] = {};
+    float line_width = 1.0f, bias[3] = {}, blend_const[4] = {}, zbounds[2] = {0.0f, 1.0f};
     uint32_t stencil[3][2] = {{0xff, 0xff}, {0xff, 0xff}, {0, 0}};
     CVb vb[16]{};
     CBindIndex ib{};
@@ -792,6 +811,7 @@ struct Exec {
         if (!is_dyn(VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK)) stencil[0][0] = p.ds.front.compareMask, stencil[0][1] = p.ds.back.compareMask;
         if (!is_dyn(VK_DYNAMIC_STATE_STENCIL_WRITE_MASK)) stencil[1][0] = p.ds.front.writeMask, stencil[1][1] = p.ds.back.writeMask;
         if (!is_dyn(VK_DYNAMIC_STATE_STENCIL_REFERENCE)) stencil[2][0] = p.ds.front.reference, stencil[2][1] = p.ds.back.reference;
+        if (!is_dyn(VK_DYNAMIC_STATE_DEPTH_BOUNDS)) zbounds[0] = p.ds.minDepthBounds, zbounds[1] = p.ds.maxDepthBounds;
         vp_dirty = sc_dirty = rs_dirty = ds_dirty = bc_dirty = vb_dirty = ib_dirty = push_dirty = desc_dirty = true;
         pipe_dirty = false;
     }
@@ -821,14 +841,16 @@ struct Exec {
 
     void emit_ds() {
         const VkPipelineDepthStencilStateCreateInfo& s = pipe->ds;
-        uint32_t w[17]{};
-        w[0] = abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetDepthStencil, 17);
+        uint32_t w[19]{};
+        const uint16_t n = s.depthBoundsTestEnable ? 19 : 17;
+        w[0] = abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetDepthStencil, n);
         w[1] = (s.depthTestEnable ? abi::kPipeDsDepthTest : 0u) | (s.depthTestEnable && s.depthWriteEnable ? abi::kPipeDsDepthWrite : 0u) |
-               (s.stencilTestEnable ? abi::kPipeDsStencil : 0u);
+               (s.stencilTestEnable ? abi::kPipeDsStencil : 0u) | (s.depthBoundsTestEnable ? abi::kPipeDsDepthBounds : 0u);
         w[2] = static_cast<uint32_t>(s.depthCompareOp) & 7u;
         stencil_words(w + 3, s.front, 0);
         stencil_words(w + 10, s.back, 1);
-        emit(w);
+        w[17] = f32_bits(zbounds[0]), w[18] = f32_bits(zbounds[1]);
+        cs_words(d, w, n);
         ds_dirty = false;
     }
 
@@ -1173,21 +1195,31 @@ struct Exec {
         return true;
     }
 
-    // Host-visible memory of the storage buffers the shader writes is read back after the submission
-    void dispatch_written() {
-        bind_sets = &csets;
-        for (const gpu::shader::SbufBinding& u : cpipe->cs.refl.sbufs) {
+    // Host-visible memory of the storage buffers a stage writes is read back after the submission
+    void stage_written(const StageProgram& prog) {
+        for (const gpu::shader::SbufBinding& u : prog.refl.sbufs) {
             uint32_t h, off, size;
             Memory* mem = nullptr;
             if (u.writes && sbuf_range(u, h, off, size, mem)) mem_written(d, *mem, off, size);
         }
-        for (const gpu::shader::ImageBinding& im : cpipe->cs.refl.images) {
+        for (const gpu::shader::ImageBinding& im : prog.refl.images) {
             uint32_t h, fmt, off, n;
             Memory* mem = nullptr;
             const Descriptor* ds = im.buffer && im.writes ? find_desc(im.set, im.binding, im.index, nullptr, nullptr) : nullptr;
             if (ds && texel_range(ds, h, fmt, off, n, mem)) mem_written(d, *mem, off, n * format_info(ds->texel->format).bytes);
         }
+    }
+
+    void dispatch_written() {
+        bind_sets = &csets;
+        stage_written(cpipe->cs);
         bind_sets = nullptr;
+    }
+
+    void draw_written() {
+        const StageProgram* stages[5] = {&pipe->vs, &pipe->fs, &pipe->gs, &pipe->tcs, &pipe->tes};
+        for (const StageProgram* sp : stages)
+            if (sp->id) stage_written(*sp);
     }
 
     void dispatch(uint32_t x, uint32_t y, uint32_t z) {
@@ -1210,6 +1242,7 @@ struct Exec {
         if (!count || !inst || !prepare_draw(false)) return;
         const uint32_t w[6] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeDraw, 6), static_cast<uint32_t>(pipe->prim), first, count, inst, first_inst};
         emit(w);
+        draw_written();
     }
 
     void draw_indexed(uint32_t count, uint32_t inst, uint32_t first, int32_t vo, uint32_t first_inst) {
@@ -1217,6 +1250,7 @@ struct Exec {
         const uint32_t w[7] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeDrawIndexed, 7), static_cast<uint32_t>(pipe->prim), first, count,
                                static_cast<uint32_t>(vo), inst, first_inst};
         emit(w);
+        draw_written();
     }
 
     void draw_indirect(const CDrawIndirect& c) {
@@ -1417,30 +1451,17 @@ struct Exec {
     }
 
     // --- queries ---
-    void query_bytes(QueryPool& q, uint32_t k, VkQueryResultFlags flags, uint8_t* dst) {
-        const bool b64 = flags & VK_QUERY_RESULT_64_BIT;
-        const uint64_t v[2] = {q.value[k], q.avail[k] == kAvailable ? 1u : 0u};
-        for (int i = 0; i < ((flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) ? 2 : 1); ++i) {
-            if (b64) __builtin_memcpy(dst + 8 * i, &v[i], 8);
-            else {
-                const uint32_t x = static_cast<uint32_t>(v[i]);
-                __builtin_memcpy(dst + 4 * i, &x, 4);
-            }
-        }
-    }
-
     void copy_queries(const CCopyQuery& c) {
-        const uint32_t w = ((c.flags & VK_QUERY_RESULT_64_BIT) ? 8u : 4u) * ((c.flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) ? 2u : 1u);
+        const uint32_t ws = (c.flags & VK_QUERY_RESULT_64_BIT) ? 8u : 4u;
         for (uint32_t i = 0; i < c.count; ++i) {
             const uint32_t k = c.first + i;
             query_fetch(d, *c.pool, k, true);
             if (!c.pool->avail[k] && !(c.flags & (VK_QUERY_RESULT_PARTIAL_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT))) continue;
-            uint8_t b[16];
-            query_bytes(*c.pool, k, c.flags, b);
+            uint8_t b[(abi::kPipeQueryStats + 1) * 8];
+            const uint32_t w = query_bytes(*c.pool, k, c.flags, b);
             // without availability or partial results, unavailable values are not written
-            const uint32_t n = c.pool->avail[k] || (c.flags & VK_QUERY_RESULT_PARTIAL_BIT) ? w : w / 2u;
-            const uint32_t skip = c.pool->avail[k] || (c.flags & VK_QUERY_RESULT_PARTIAL_BIT) ? 0u : w / 2u;
-            buf_write(*c.dst, c.off + i * c.stride + skip, b + skip, n);
+            const uint32_t skip = c.pool->avail[k] || (c.flags & VK_QUERY_RESULT_PARTIAL_BIT) ? 0u : c.pool->nvals * ws;
+            buf_write(*c.dst, c.off + i * c.stride + skip, b + skip, w - skip);
         }
     }
 
@@ -1531,7 +1552,10 @@ void Exec::op(const Hdr& h, const void* a) {
             for (int i = 0; i < 4; ++i) blend_const[i] = static_cast<const CFloat*>(a)->v[i];
             bc_dirty = true;
             break;
-        case Op::kDepthBounds: break; // depthBounds feature not supported
+        case Op::kDepthBounds:
+            zbounds[0] = static_cast<const CFloat*>(a)->v[0], zbounds[1] = static_cast<const CFloat*>(a)->v[1];
+            ds_dirty = true;
+            break;
         case Op::kStencil: {
             const CStencil& s = *static_cast<const CStencil*>(a);
             if (s.faces & VK_STENCIL_FACE_FRONT_BIT) stencil[s.which][0] = s.value;
@@ -1627,26 +1651,37 @@ void Exec::op(const Hdr& h, const void* a) {
         }
         case Op::kResetQuery: {
             const CQuery& c = *static_cast<const CQuery*>(a);
-            for (uint32_t i = 0; i < c.count; ++i) c.pool->avail[c.first + i] = kUnavailable, c.pool->value[c.first + i] = 0;
+            for (uint32_t i = 0; i < c.count; ++i) {
+                c.pool->avail[c.first + i] = kUnavailable;
+                for (uint32_t j = 0; j < c.pool->nvals; ++j) c.pool->value[(c.first + i) * c.pool->nvals + j] = 0;
+            }
             break;
         }
         case Op::kBeginQuery: {
             const CQuery& c = *static_cast<const CQuery*>(a);
             QueryPool& q = *c.pool;
-            if (q.type != VK_QUERY_TYPE_OCCLUSION) break;
-            if (!q.ids[c.first]) q.ids[c.first] = query_id();
+            if (q.type != VK_QUERY_TYPE_OCCLUSION && q.type != VK_QUERY_TYPE_PIPELINE_STATISTICS) break;
             q.avail[c.first] = kUnavailable;
-            const uint32_t w[4] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeQueryBegin, 4), q.ids[c.first],
-                                   static_cast<uint32_t>(abi::PipeQueryType::kSamplesPassed), 0};
-            emit(w);
+            // statistics: one pipe query per flag, in the order of the bits
+            for (uint32_t j = 0, bits = q.stats; j < q.nvals; ++j, bits &= bits - 1) {
+                uint32_t& id = q.ids[c.first * q.nvals + j];
+                if (!id) id = query_id();
+                const uint32_t type = q.type == VK_QUERY_TYPE_OCCLUSION ? static_cast<uint32_t>(abi::PipeQueryType::kSamplesPassed)
+                                                                       : abi::kPipeQueryStatFirst + static_cast<uint32_t>(__builtin_ctz(bits));
+                const uint32_t w[4] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeQueryBegin, 4), id, type, 0};
+                emit(w);
+            }
             break;
         }
         case Op::kEndQuery: {
             const CQuery& c = *static_cast<const CQuery*>(a);
             QueryPool& q = *c.pool;
-            if (q.type != VK_QUERY_TYPE_OCCLUSION || !q.ids[c.first]) break;
-            const uint32_t w[2] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeQueryEnd, 2), q.ids[c.first]};
-            emit(w);
+            if ((q.type != VK_QUERY_TYPE_OCCLUSION && q.type != VK_QUERY_TYPE_PIPELINE_STATISTICS) || (q.nvals && !q.ids[c.first * q.nvals]))
+                break;
+            for (uint32_t j = 0; j < q.nvals; ++j) {
+                const uint32_t w[2] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeQueryEnd, 2), q.ids[c.first * q.nvals + j]};
+                if (w[1]) emit(w);
+            }
             q.avail[c.first] = kEnded;
             break;
         }

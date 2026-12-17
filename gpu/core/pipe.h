@@ -221,8 +221,9 @@ struct Stencil {
 };
 
 struct DepthStencil {
-    bool depth_test = false, depth_write = false, stencil = false;
+    bool depth_test = false, depth_write = false, stencil = false, bounds = false;
     abi::PipeCompare depth_func = abi::PipeCompare::kLess;
+    float zmin = 0.0f, zmax = 1.0f; // kPipeDsDepthBounds
     Stencil front, back;
 };
 
@@ -397,6 +398,7 @@ struct State {
     StreamOut so;
     bool count_samples = false; // the draw adds its passing samples to the open kSamplesPassed query
     bool count_prims = false;   // a primitive query is open
+    bool count_stats = false;   // a statistics query of draws is open
     // Compute: the shader and its storage bindings; constants and textures are stage 2 of cb / tex
     Shader* cs = nullptr;
     const shader::Module* cs_ir = nullptr;
@@ -440,6 +442,8 @@ struct PrimCount {
         uint64_t generated = 0, written = 0;
         uint32_t vertices = 0; // written
     } stream[shader::kMaxVertexStreams];
+    uint64_t stats[abi::kPipeQueryStats] = {}; // by PipeQueryType from kPipeQueryStatFirst
+    uint64_t& stat(abi::PipeQueryType t) { return stats[static_cast<uint32_t>(t) - abi::kPipeQueryStatFirst]; }
 };
 
 struct Clear {
