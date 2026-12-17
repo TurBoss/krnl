@@ -34,6 +34,7 @@ struct HwCaps {
     bool polygon_ids = true;     // primitive ids count quads and polygons, otherwise the triangles of them
     uint32_t storage_range = 0;  // bytes of a storage buffer when graphics stages read them, too
     uint32_t raw_images = 0;     // images of shaders are raw buffers aligned to this (eu::ImageAccess::bytes), 0: typed
+    uint32_t raw_range = 0x7fffffffu; // bytes of a raw buffer surface
     bool gfx_stores = false;     // graphics stages write storage buffers, read and write images
     bool sample_shading = false; // eu::CgOptions::per_sample and what else programs take from single samples
     bool bptc = false;           // BC6H and BC7 textures
