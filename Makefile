@@ -1915,7 +1915,7 @@ test-calendar:
 
 test-input:
 	@mkdir -p build
-	$(CXX) -std=c++20 -O2 -Wall -Wextra -Werror -Iinclude -Iuser -Ihid scripts/test-input.cc -o build/test-input
+	$(CXX) -std=c++20 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections -Iinclude -Iuser -Ihid scripts/test-input.cc -o build/test-input
 	@build/test-input
 
 test: test-calendar test-input test-gl-lists test-glgears
