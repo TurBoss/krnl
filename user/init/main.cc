@@ -232,10 +232,11 @@ int32_t mount_volume(abi::IoRing& ring, usr::Vec<MountedVolume>& volumes, char* 
     VolumeArgs args;
     args.set(dev, usr::cstr_len(dev), words[1], words[2] ? " rw" : "");
     static constexpr const char* kServices[] = {"ext2-srv", "fat-srv", "iso9660-srv", "hfs-srv"};
+    uint32_t ms = 0; // of all services together: init does nothing else meanwhile
     for (const char* name : kServices) {
         const int32_t pid = spawn_with_caps(ring, name, abi::kCapServer, abi::kSpawnServer, args.text.data());
         if (pid < 0) continue;
-        for (uint32_t ms = 0;; ms += 10) {
+        for (;; ms += 10) {
             if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(pid), 0, 0, abi::kWaitNoHang, 36)) != abi::kErrAgain) break;
             if (ms >= 30000u) { // a disk that does not answer must not hold up init
                 (void)stop_service(ring, name, pid);

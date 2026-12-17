@@ -12,6 +12,8 @@ krnl mounts no disk on its own. At boot only the volume that `root=` names on th
 | `UUID=...`, `LABEL=...` | ext2, ext3 or ext4 file system with this ID or label, as `blkid` shows them |
 | `tftp` | `root=` only: the image `ext2-net.img` of the TFTP server, loaded into memory |
 
+`UUID=` and `LABEL=` do not find FAT, ISO 9660 and HFS+ volumes: use `PARTUUID=` or the device path for them.
+
 The order of the disks may change between boots, so prefer an ID to `/dev/blkN`. A name that fits several volumes is refused.
 
 ## root=
@@ -38,6 +40,7 @@ The order of the disks may change between boots, so prefer an ID to `/dev/blkN`.
   are always read only. ext2, ext3 and ext4 stay read only if writing is not safe; the kernel log has the reason
   (see [device-model.md](device-model.md)).
 - `umount` stores all changes and ends the server. It fails while files of the volume are open. `/ext2` cannot be unmounted.
+- A mount is given up after 30 s. init restarts no crashed service and answers no other request on `/proc/svc` while it lasts.
 - The server opens the volume exclusively, so it cannot be mounted twice.
 - The shell passes the command to init through `/proc/svc`: `echo "mount LABEL=data /data" > /proc/svc` does the same.
 
