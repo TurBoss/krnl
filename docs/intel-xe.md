@@ -302,6 +302,19 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
 - **Failure:** a failing RCS is logged and disabled. The display and blitter keep working, and every draw
   runs in software.
 
+### Start, stop and crash of gpu-srv (`driver.cc`, `engine.cc`)
+
+- **Start:** `engines_stop()` resets both engine domains before anything is set up, as an earlier driver may have left them running.
+  Then `kDevMapPciDmaKeep` tells the kernel that this driver gives the GPU memory.
+- **Orderly stop** (`hw_stop`, e.g. `load gpu-srv <path>` in `/proc/svc`): waits up to 1 s for the work of each engine, resets them
+  and releases the hold.
+- **Crash or kill:** the kernel holds the DMA memory until the next driver has reset the engines. The log says so:
+  `pci 07:00.0 was not stopped, keeps 2048 KiB of driver #682`, later `stopped, frees 2048 KiB`.
+- If the engines do not stop, the driver starts without the call, and memory that the kernel holds stays held.
+- The display reads only LMEM and needs no part in this.
+
+Tested on the DG1: several replacements in a row, and a kill followed by a new gpu-srv that passes `gltest`.
+
 ### EU instruction set and SWSB (`eu/gen.cc`, `eu/encode.cc`, `eu/flow.cc`, `eu/swsb.cc`)
 
 - **Generation table (`gen.cc`):** `struct Gen` describes one hardware generation as data: field positions,
