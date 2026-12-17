@@ -38,6 +38,7 @@ struct HwCaps {
     uint32_t raw_images = 0;     // images of shaders are raw buffers aligned to this (eu::ImageAccess::bytes), 0: typed
     uint32_t raw_range = 0x7fffffffu; // bytes of a raw buffer surface
     bool gfx_stores = false;     // graphics stages write storage buffers, read and write images
+    bool early_rejects = false;  // fragments that fail the depth test never run, unless the shader writes their depth
     bool sample_shading = false; // eu::CgOptions::per_sample and what else programs take from single samples
     bool bptc = false;           // BC6H and BC7 textures
     bool etc2 = false;           // ETC2 and EAC textures

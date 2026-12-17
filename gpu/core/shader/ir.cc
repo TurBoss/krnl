@@ -990,6 +990,15 @@ const char* passthrough_control(const Module& tes, uint32_t patch_vertices, Modu
     return out.failed() ? "out of memory" : nullptr;
 }
 
+bool write_own_depth(const Module& in, Module& out) {
+    if (!out.copy_header(in)) return false;
+    out.code.clear();
+    const uint32_t at = out.input(Sem::kFragCoord);
+    out.emit(Op::kMov, odst(out.output(Sem::kDepth)), isrc(at, swz_rep(2))); // first, as the shader may return anywhere
+    for (const Inst& i : in.code) out.code.push(i);
+    return !out.failed();
+}
+
 bool clamp_tex_coords(const Module& in, const uint8_t* clamp, uint32_t units, Module& out) {
     if (!out.copy_header(in)) return false;
     out.code.clear();

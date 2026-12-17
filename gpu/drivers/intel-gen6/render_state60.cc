@@ -159,6 +159,29 @@ void snb::fill_raw(uint32_t* p, uint64_t addr, uint32_t bytes) { raw_surface(p, 
 // V4P1 3.9.3, 3.9.7: reads through the render cache need its read/write mode, which is reserved for the sampler (2.11.2.1.1)
 void snb::fill_storage(uint32_t* p, uint64_t addr, uint32_t bytes) { raw_surface(p, addr, bytes, true); }
 
+bool snb::unbound_surfaces(Batch& b, const StageBind& bind, const eu::Program& p, const StageState& st) {
+    uint32_t surface = 0; // one for all
+    const auto put = [&](uint32_t bti) {
+        uint32_t* q = nullptr;
+        if (!surface) {
+            const uint32_t none = b.alloc(16, 16, &q);
+            if (q) surface = b.alloc(Hw::kSurf, Hw::kSurf, &q);
+            if (!q) return false;
+            Hw::storage(q, none, 16), b.reloc_state(surface + Hw::kAddr);
+        }
+        b.state[st.bt / 4 + bti] = surface;
+        return true;
+    };
+    for (uint32_t k = 0; k < eu::kMaxBufs; ++k)
+        if (p.sbuf_mask >> k & 1 && !bind.buf[k].bytes && !put(eu::kBtBuf + k)) return false;
+    for (uint32_t k = eu::kBtImage; k < bind.image_end; ++k) {
+        bool bound = false;
+        for (const ImageSurf& i : bind.images) bound |= i.bti == k;
+        if (!bound && !put(k)) return false;
+    }
+    return true;
+}
+
 // The colour in every encoding a texel may have
 uint32_t snb::border_color(Batch& b, const P::Sampler& s, const HwSurf&) {
     SAMPLER_BORDER_COLOR_STATE bc;
@@ -468,6 +491,7 @@ void emit_stream_index(Batch& b, const DrawSetup& s) {
 bool emit_tables(Batch& b, const DrawSetup& s, StageState st[3], uint32_t null_ss) {
     if (!stage_surfaces<Hw>(b, s, s.stage[0], s.vs->prog, null_ss, st[0]) ||
         !stage_surfaces<Hw>(b, s, s.stage[1], s.fs->prog, null_ss, st[1]) ||
+        !unbound_surfaces(b, s.stage[1], s.fs->prog, st[1]) ||
         (s.gs && !stage_surfaces<Hw>(b, s, *s.gs_stage, s.gs->prog, null_ss, st[2])) || !stream_surfaces(b, s, st[2]))
         return false;
     T3DSTATE_BINDING_TABLE_POINTERS bt;
@@ -619,7 +643,7 @@ void emit_pixel(Device& d, Batch& b, const DrawSetup& s, const StageState& st, c
     if (fs.at_sample) x.PositionZWInterpolationMode = T3DSTATE_WM::INTERP_SAMPLE;
     x.oMaskPresenttoRenderTarget = fs.sample_mask;
     x.PixelShaderKillsPixel = fs.kills || a2c || fs.sample_mask;
-    x.ThreadDispatchEnable = writable || fs.writes_depth || x.PixelShaderKillsPixel;
+    x.ThreadDispatchEnable = writable || fs.writes_depth || x.PixelShaderKillsPixel || fs.stores;
     x.DualSourceBlendEnable = fs.dual_source && s.nrt && s.blend[0].enable && s.blend[0].dual_source();
     if (s.samples > 1) {
         if (s.rs.flags & abi::kPipeRsMultisample) x.MultisampleRasterizationMode = T3DSTATE_WM::MSRASTMODE_ON_PATTERN;
@@ -691,7 +715,7 @@ bool draw_at(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows& 
     StageState st[3]; // VS, PS, GS
 
     // binding tables first: their pointers are 64 KB offsets from the surface state base
-    st[0].nbt = bt_entries(vs, false, 0), st[1].nbt = bt_entries(s.fs->prog, true, s.nrt);
+    st[0].nbt = bt_entries(vs, false, 0), st[1].nbt = bt_entries(s.fs->prog, true, s.nrt, s.stage[1].image_end);
     if (s.gs) st[2].nbt = s.so.ndecl ? eu::kBtStream + s.so.ndecl : bt_entries(s.gs->prog, false, 0);
     for (StageState& x : st) {
         uint32_t* q = nullptr;

@@ -26,6 +26,7 @@ struct VarKey {
     uint8_t id_shift = 0;           // CgOptions::prim_id_shift
     uint8_t samples = 0;            // CgOptions::samples of programs that depend on them
     bool per_sample = false;
+    bool own_depth = false;         // S::write_own_depth()
     // Control programs: CgOptions::patch_vertices, domain and spacing, only isolines without HwCaps::tess_domain. Evaluation
     // programs: vertices of the patch and how many of the outputs before are values of the patch
     uint8_t patch_vertices = 0, patch_slots = 0;
@@ -36,14 +37,14 @@ struct VarKey {
             if (swizzle[u] != k.swizzle[u]) return false;
         return clamp == k.clamp && targets == k.targets && flat == k.flat && a0 == k.a0 && pull == k.pull && pass == k.pass &&
                pass_id == k.pass_id && polygon == k.polygon && pv_first == k.pv_first && strip == k.strip && id_shift == k.id_shift &&
-               samples == k.samples && per_sample == k.per_sample && patch_vertices == k.patch_vertices && patch_slots == k.patch_slots &&
-               domain == k.domain && spacing == k.spacing;
+               samples == k.samples && per_sample == k.per_sample && own_depth == k.own_depth && patch_vertices == k.patch_vertices &&
+               patch_slots == k.patch_slots && domain == k.domain && spacing == k.spacing;
     }
     // As the program was first compiled, but for targets and flat
     bool plain() const {
         for (uint16_t s : swizzle)
             if (s) return false;
-        return !clamp && !a0 && !pull && !id_shift && !samples;
+        return !clamp && !a0 && !pull && !id_shift && !samples && !own_depth;
     }
 };
 
@@ -179,13 +180,15 @@ HwShader* variant(Device& d, PipeShader* p, const S::Module& ir, const VarKey& k
     for (const eu::VueSlot& s : prev) ok = ok && (!linked || v->prev.push(s));
     for (size_t i = 0; images && i < images->key.size(); ++i) ok = ok && v->images.push(images->key[i]);
     for (size_t i = 0; i < ns; ++i) ok = ok && v->streams.push((*streams)[i]);
-    S::Module m;
+    S::Module clamped, m;
+    const S::Module* from = &ir;
     if (ok && key.clamp) {
         uint8_t units[eu::kMaxTexUnits];
         for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u) units[u] = static_cast<uint8_t>(key.clamp >> (u * 3) & 7);
-        ok = S::clamp_tex_coords(ir, units, eu::kMaxTexUnits, m);
+        ok = S::clamp_tex_coords(ir, units, eu::kMaxTexUnits, clamped), from = &clamped;
     }
-    if (ok && key.pass) ok = eu::stream_pass(ir, static_cast<S::GsPrim>(key.pass - 1), key.pass_id, m);
+    if (ok && key.pass) ok = eu::stream_pass(ir, static_cast<S::GsPrim>(key.pass - 1), key.pass_id, m), from = &m;
+    if (ok && key.own_depth) ok = S::write_own_depth(*from, m), from = &m;
     eu::CgOptions o;
     o.rt_count = static_cast<uint8_t>(key.targets), o.flatshade = key.flat, o.alpha_to_coverage = key.a0;
     o.pull_bufs = key.pull, o.prim_id_shift = key.id_shift;
@@ -202,7 +205,7 @@ HwShader* variant(Device& d, PipeShader* p, const S::Module& ir, const VarKey& k
     if (ns) o.streams = &v->streams, o.gs_pass = key.pass, o.gs_polygon = key.polygon;
     o.pv_first = key.pv_first, o.gs_strip = key.strip;
     if (images) o.images = images->access;
-    if (!ok || !(v->sh = shader_create(d, key.clamp || key.pass ? m : ir, o))) return gpu::destroy(v), nullptr;
+    if (!ok || !(v->sh = shader_create(d, *from, o))) return gpu::destroy(v), nullptr;
     (void)p->variants.push(v);
     return v->sh;
 }
@@ -397,11 +400,12 @@ bool supported_hook(FbDev* self, const P::State& st, const P::Draw& dr) {
     return true;
 }
 
-// Storage buffer of whole dwords, below the 4 GiB of the address space
-bool storage_buffer(Device& d, const P::Mem& m, bool writes, HwCbuf& out) {
+// Storage buffer k of whole dwords, below the 4 GiB of the address space
+bool storage_buffer(Device& d, const P::Mem& m, bool writes, uint32_t k, StageBind& s) {
     if (!m.size) return true;
     if (!(writes ? before_gpu_write(d, m) : before_gpu_read(d, m))) return no(d, "storage buffer sync");
-    out.addr = pool_va(d, m), out.bytes = m.size > 0xfffffffcu ? 0xfffffffcu : uint32_t(m.size) & ~3u;
+    s.buf[k].addr = pool_va(d, m), s.buf[k].bytes = m.size > 0xfffffffcu ? 0xfffffffcu : uint32_t(m.size) & ~3u;
+    s.driver[eu::kCsSizes + k / 4][k % 4] = s.buf[k].bytes / 4;
     return true;
 }
 
@@ -524,7 +528,7 @@ bool setup_stage(Device& d, const P::State& st, uint32_t stage, const HwShader& 
     }
     for (size_t i = 0; ir && i < ir->sbufs.size(); ++i) {
         const S::StorageBuf& b = ir->sbufs[i];
-        if (!storage_buffer(d, st.gfx_sbuf[stage][b.binding], b.writes, out.buf[b.binding])) return false;
+        if (!storage_buffer(d, st.gfx_sbuf[stage][b.binding], b.writes, b.binding, out)) return false;
         out.buf_writes |= uint32_t{b.writes} << b.binding;
     }
     return true;
@@ -726,8 +730,13 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageB
         fkey.id_shift = quads ? 1 : dr.prim == abi::PipePrim::kPolygon ? 31 : 0;
     }
     s.samples = P::target_samples(st), s.ms = st.ms;
+    const bool tests = st.zs.valid() && st.ds.depth_test && st.ds.depth_func != abi::PipeCompare::kAlways;
+    if (st.fs && tests && hw_caps(d).early_rejects) {
+        const eu::Program& fs = any_program(ps(st.fs)); // what it stores does not depend on the test
+        fkey.own_depth = fs.stores && !fs.early_tests && !fs.writes_depth;
+    }
     if (st.fs && st.fs_ir && hw_caps(d).sample_shading && s.samples > 1 && (st.rs.flags & abi::kPipeRsMultisample)) {
-        fkey.per_sample = st.ms.per_sample(s.samples) || S::per_sample(*st.fs_ir);
+        fkey.per_sample = st.ms.per_sample(s.samples) || S::per_sample(*st.fs_ir) || fkey.own_depth; // each has its depth
         if (fkey.per_sample || any_program(ps(st.fs)).sample_table) fkey.samples = static_cast<uint8_t>(s.samples);
     }
     s.fs = st.fs ? fs_variant(d, st.fs, st.fs_ir, fkey, st.ncolor, st.rs.flags & abi::kPipeRsFlatShade,
@@ -1080,8 +1089,7 @@ bool setup_dispatch(Device& d, P::State& st, const P::Dispatch& x, ComputeSetup&
     Images images;
     if (!setup_images(d, ir, st.img, s.stage, images)) return false;
     for (const S::StorageBuf& sb : ir.sbufs)
-        if (!storage_buffer(d, st.sbuf[sb.binding], sb.writes, s.stage.buf[sb.binding])) return false;
-        else s.stage.driver[eu::kCsSizes + sb.binding / 4][sb.binding % 4] = s.stage.buf[sb.binding].bytes / 4;
+        if (!storage_buffer(d, st.sbuf[sb.binding], sb.writes, sb.binding, s.stage)) return false;
     if (x.indirect.size) {
         if (!before_gpu_read(d, x.indirect)) return no(d, "indirect buffer sync");
         s.indirect = pool_va(d, x.indirect);

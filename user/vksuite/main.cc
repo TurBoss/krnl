@@ -999,6 +999,79 @@ void test_depth_bounds() {
     free_image(z), free_image(rt);
 }
 
+// The depth in gl_FragCoord is that of the fixed function to the last bit, and how that rounds it to 16 and 24 bits
+void test_depth_coord() {
+    g_test = "depth-coord";
+    const VkFormat fmts[3] = {VK_FORMAT_D16_UNORM, VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D32_SFLOAT};
+    VkShaderModule vs = MODULE(kSpv_depth_vert), rd = MODULE(kSpv_depth_read_frag), wr = MODULE(kSpv_depth_write_frag);
+    for (const VkFormat f : fmts) {
+        VkFormatProperties fp;
+        vkGetPhysicalDeviceFormatProperties(C.phys, f, &fp);
+        if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)) continue;
+        const double steps = f == VK_FORMAT_D16_UNORM ? 65535.0 : f == VK_FORMAT_D24_UNORM_S8_UINT ? 16777215.0 : 0.0;
+        constexpr VkImageUsageFlags kColor = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        Img z = make_image(VK_FORMAT_R32_SFLOAT, W, H, kColor), mark = make_image(VK_FORMAT_R32_SFLOAT, W, H, kColor);
+        Img ds = make_image(f, W, H, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+        VkRenderPass rp = make_pass(2, f, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_FORMAT_R32_SFLOAT);
+        const VkImageView views[3] = {z.view, mark.view, ds.view};
+        VkFramebuffer fb = make_fb(rp, views, 3);
+        PipeDesc pd;
+        pd.vs = vs, pd.fs = rd, pd.layout = G.push_layout, pd.rp = rp, pd.targets = 2;
+        pd.depth = true, pd.depth_op = VK_COMPARE_OP_ALWAYS;
+        VkPipeline pipes[2] = {make_pipeline(pd)};
+        pd.fs = wr, pd.depth_op = VK_COMPARE_OP_EQUAL, pd.depth_write = false;
+        pipes[1] = make_pipeline(pd);
+        Buf out = make_buffer(W * H * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        uint32_t seen = 0, missed = 0, other = 0, far = 0, seed = 1;
+        for (uint32_t round = 0; round < 32; ++round) {
+            Vtx* v = reinterpret_cast<Vtx*>(G.vb.map);
+            for (uint32_t i = 0; i < 3; ++i) { // clipped by the depth range, or all in the middle of two steps
+                seed = seed * 1664525u + 1013904223u;
+                const float at = round ? static_cast<float>(seed >> 8) / 8388608.0f - 0.5f : 0.5f;
+                v[i] = {i == 1 ? 3.0f : -1.0f, i == 2 ? 3.0f : -1.0f, at, 0, 0, 0};
+            }
+            begin();
+            const VkClearValue cc[3] = {clear_color(-1, 0, 0, 0), clear_color(-1, 0, 0, 0), clear_ds(1.0f, 0)};
+            begin_pass(rp, fb, cc, 3);
+            bind_vb();
+            for (VkPipeline p : pipes) vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p), vkCmdDraw(C.cmd, 3, 1, 0, 0);
+            vkCmdEndRenderPass(C.cmd);
+            barrier(ds, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            VkBufferImageCopy c{};
+            c.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1}, c.imageExtent = {W, H, 1};
+            vkCmdCopyImageToBuffer(C.cmd, ds.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, out.buf, 1, &c);
+            submit();
+            Rgba zp[W * H], mp[W * H];
+            readback(z, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, zp), readback(mark, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, mp);
+            for (uint32_t i = 0; i < W * H; ++i) {
+                float at, hit;
+                memcpy(&at, &zp[i], 4), memcpy(&hit, &mp[i], 4);
+                if (at < 0.0f) continue;
+                ++seen, missed += hit != 1.0f;
+                if (steps == 0.0) continue;
+                uint32_t is = 0;
+                if (f == VK_FORMAT_D16_UNORM) is = reinterpret_cast<const uint16_t*>(out.map)[i];
+                else is = reinterpret_cast<const uint32_t*>(out.map)[i] & 0xffffff;
+                const auto near = static_cast<uint32_t>(static_cast<double>(at) * steps + 0.5);
+                const uint32_t d = is > near ? is - near : near - is;
+                other += d != 0, far = d > far ? d : far;
+            }
+        }
+        char msg[96];
+        snprintf(msg, sizeof(msg), "format %u: %u of %u differ", static_cast<uint32_t>(f), missed, seen);
+        check(seen > 10000 && !missed, msg);
+        if (steps != 0.0) {
+            printf("[vksuite] depth-coord: format %u stores %u of %u not as floor(z * n + 0.5)\n", static_cast<uint32_t>(f), other, seen);
+            check(far <= 1, "stored depth within one step");
+        }
+        free_buffer(out);
+        for (VkPipeline p : pipes) vkDestroyPipeline(C.dev, p, nullptr);
+        vkDestroyFramebuffer(C.dev, fb, nullptr), vkDestroyRenderPass(C.dev, rp, nullptr);
+        free_image(ds), free_image(mark), free_image(z);
+    }
+    vkDestroyShaderModule(C.dev, vs, nullptr), vkDestroyShaderModule(C.dev, rd, nullptr), vkDestroyShaderModule(C.dev, wr, nullptr);
+}
+
 void test_depth_stencil() {
     g_test = "depth-stencil";
     const bool stencil = C.ds_fmt != VK_FORMAT_UNDEFINED;
@@ -6359,6 +6432,7 @@ extern "C" int main() { // krnl libc entry
     test_doubles();
         test_depth_stencil();
         test_depth_bounds();
+        test_depth_coord();
         test_depth_clear_copy();
         test_ubo_dynamic();
         test_texture();
