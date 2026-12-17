@@ -96,7 +96,7 @@ void gr_tlb_flush(Device& d) {
     }
     d.bar_flush();
     m.mask(0x400500, 0x00000001, 0);
-    if (!m.wait(2000 * kMsec, [&] { return !busy(m.rd(0x400380)) && !busy(m.rd(0x400384)) && !busy(m.rd(0x400388)); }))
+    if (!wait_working(m, d.sys, 2000 * kMsec, [&] { return !busy(m.rd(0x400380)) && !busy(m.rd(0x400384)) && !busy(m.rd(0x400388)); }))
         d.fail("gr: tlb flush idle timeout");
     m.wr(0x100c80, 0x00000001);
     (void)m.wait_eq(0x100c80, 1, 0);

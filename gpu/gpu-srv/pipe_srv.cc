@@ -277,17 +277,20 @@ struct Retired {
     ShaderObj shader;
 };
 Vec<Retired> g_retired;
+Vec<pipe::Query*> g_held_queries; // freed while the driver has no ring: the GPU may still write their results
 
 // Passes with the work queued so far; 0: it was waited for
 uint64_t release_token(fb::FbDev* dev) {
+    if (dev->hw_lost) return kHeldToken;
     if (const uint64_t token = dev->hw_fence && dev->hw_fence_passed ? dev->hw_fence(dev) : 0) return token;
-    if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
+    gpu_wait_idle(dev);
     return 0;
 }
 
 void shader_retire(fb::FbDev* dev, ShaderObj& s, uint64_t token) {
     if (token && g_retired.push({token, s})) return void(s = {});
-    if (token && dev->hw_wait_idle) dev->hw_wait_idle(dev);
+    if (token == kHeldToken) return void(s = {}); // no memory to hold it: the GPU may still read it
+    if (token) gpu_wait_idle(dev);
     shader_free(dev, s);
 }
 
@@ -349,7 +352,7 @@ bool hw_queries(const fb::FbDev* dev) {
 bool query_open(const QueryObj* q) { return q && g_open[active_slot(q->type, q->stream)] == q; }
 
 void query_close(fb::FbDev* dev, QueryObj*& q) {
-    if (q && hw_queries(dev)) dev->pipe_query_end(dev, q->hw); // a lost device drops its hooks
+    if (q && hw_queries(dev) && !dev->hw_lost) dev->pipe_query_end(dev, q->hw);
     q = nullptr;
 }
 
@@ -359,6 +362,7 @@ bool query_hw(fb::FbDev* dev, QueryObj& q) { return q.hw || (q.hw = dev->pipe_qu
 // Drops the driver result; software counts restart too.
 void query_reset(fb::FbDev* dev, QueryObj& q) {
     if (query_open(&q)) query_close(dev, g_open[active_slot(q.type, q.stream)]);
+    if (q.hw && dev->hw_lost && g_held_queries.push(q.hw)) q.hw = nullptr;
     if (q.hw && dev->pipe_query_destroy) dev->pipe_query_destroy(dev, q.hw);
     q.hw = nullptr, q.sw = 0, q.lost = false;
 }
@@ -392,7 +396,7 @@ void query_for_draw(fb::FbDev* dev, PipeClient& pc) {
     }
 }
 
-// Software addressing of surfaces resolved now: a lost channel clears pipe_draw and must not switch it later.
+// Software addressing of surfaces resolved now, for the whole command.
 struct SwMem {
     uint8_t* base;
     uint64_t extent;
@@ -971,7 +975,7 @@ void copy_bytes(volatile uint8_t* d, const volatile uint8_t* s, uint64_t n) {
 // Ordered CPU-side write into a BO: driver queue when available, else after the GPU is idle.
 bool bo_write(fb::FbDev* dev, const BoView& v, uint64_t off, const uint8_t* src, uint32_t n) {
     if (hw_mode(dev) && v.in_vram && dev->pipe_write) return dev->pipe_write(dev, v.vram + off, src, n);
-    if (v.in_vram && dev->hw_wait_idle) dev->hw_wait_idle(dev); // the GPU only reaches VRAM BOs
+    if (v.in_vram) gpu_wait_idle(dev); // the GPU only reaches VRAM BOs
     copy_bytes(v.cpu + off, src, n);
     return true;
 }
@@ -1006,7 +1010,7 @@ int32_t surface_write(fb::FbDev* dev, const BoView& v, const uint8_t* cmd, uint3
     }
     if (hw_mode(dev) && v.in_vram && dev->pipe_write)
         return bo_write_rows(dev, v, uint64_t{y} * v.pitch + first, v.pitch, src, row, h) ? 0 : abi::kErrInval;
-    if (v.in_vram && dev->hw_wait_idle) dev->hw_wait_idle(dev);
+    if (v.in_vram) gpu_wait_idle(dev);
     sw2d::copy({v.cpu, v.pitch, v.height, v.pitch, abi::Fmt2d::kA8}, first, y,
                {const_cast<uint8_t*>(src), row, h, row, abi::Fmt2d::kA8}, 0, 0, row, h);
     return 0;
@@ -1056,7 +1060,7 @@ int32_t buf_copy(fb::FbDev* dev, FileId file, uint32_t dh, uint32_t doff, uint32
         reason_clear(dev);
         return dev->pipe_copy(dev, d.vram + doff, s.vram + soff, n) ? 0 : refused(dev, kOpCopy, true);
     }
-    if ((d.in_vram || s.in_vram) && dev->hw_wait_idle) dev->hw_wait_idle(dev);
+    if (d.in_vram || s.in_vram) gpu_wait_idle(dev);
     volatile uint8_t* dp = d.cpu + doff;
     const volatile uint8_t* sp = s.cpu + soff;
     if (dp + n <= sp || sp + n <= dp) {
@@ -1127,7 +1131,7 @@ int32_t color_copy_buffer(fb::FbDev* dev, const BoView& t, const BoView& b, TexC
         if (!budget) return kPipeMore;
         const uint32_t most = budget / cost ? budget / cost : 1, n = most < r.h - c.row ? most : r.h - c.row;
         budget -= budget / cost ? n * cost : budget;
-        if (b.in_vram && dev->hw_wait_idle) dev->hw_wait_idle(dev);
+        if (b.in_vram) gpu_wait_idle(dev);
         ColorView v;
         if (!v.open(dev, t.color, {r.x, r.y + c.row, r.w, n}, to_buf)) return abi::kErrIo;
         for (uint32_t i = 0; i < n; ++i) {
@@ -1200,7 +1204,7 @@ int32_t tex_copy_buffer(fb::FbDev* dev, FileId file, TexCopy& c, uint32_t& budge
             ++c.layer;
     if (c.layer == layers) return 0;
     if (own && ((!to_buf && !dev->pipe_tex_write) || (read && !dev->pipe_tex_read))) return abi::kErrNotImpl;
-    if ((tv.in_vram || bv.in_vram) && dev->hw_wait_idle) dev->hw_wait_idle(dev);
+    if (tv.in_vram || bv.in_vram) gpu_wait_idle(dev);
     constexpr uint32_t kUnit = 64; // bytes that count as one vertex
     const uint32_t cost = (trow + kUnit - 1) / kUnit;
     Vec<uint8_t> packed; // driver layout: whole texel rows go through the driver
@@ -1260,7 +1264,7 @@ int32_t cpu_blit(fb::FbDev* dev, const pipe::Surface& ds, const pipe::Surface& s
                                                                                                                    : static_cast<int>(abi::kErrInval);
     };
     if (!g_sw_backend.blit_region || !dev->pixels) return abi::kErrNotImpl;
-    if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
+    gpu_wait_idle(dev);
     auto lo = [](int32_t x, int32_t y) { return int64_t{x < y ? x : y}; };
     auto hi = [](int32_t x, int32_t y) { return int64_t{x < y ? y : x}; };
     if (b.dst[0] == b.dst[2] || b.dst[1] == b.dst[3] || b.src[0] == b.src[2] || b.src[1] == b.src[3]) return 0;
@@ -1307,7 +1311,7 @@ int32_t blit(fb::FbDev* dev, FileId file, const uint8_t* cmd) {
         return refused(dev, kOpBlit, dev->pipe_blit);
     if (!g_sw_backend.blit) return abi::kErrNotImpl;
     if (hw_mode(dev)) dev->pipe_blit ? sw_used_driver(dev, kOpBlit) : sw_used(dev, kOpBlit, "no driver blits");
-    if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
+    gpu_wait_idle(dev);
     return g_sw_backend.blit(sm.base, sm.extent, ds, dr, ss, sr, static_cast<abi::PipeFilter>(filter))
                ? 0
                : abi::kErrInval;
@@ -1406,7 +1410,7 @@ int32_t blit_region(fb::FbDev* dev, FileId file, const uint8_t* cmd) {
         else if (dev->pipe_reason) sw_used_driver(dev, kOpBlit);
         else sw_used(dev, kOpBlit, "blit region clip or mirror"); // driver_region_blit itself declined
     }
-    if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
+    gpu_wait_idle(dev);
     return g_sw_backend.blit_region(sm.base, sm.extent, ds, ss, b) ? 0 : abi::kErrInval;
 }
 
@@ -1454,7 +1458,9 @@ int32_t run_draw(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Draw& 
     // state the driver cannot execute runs in software for this draw only
     reason_clear(dev);
     const bool views = pc.tex_views && !dev->pipe_tex_views;
-    if (!pc.sw_draw && (views || (dev->pipe_draw_supported && !dev->pipe_draw_supported(dev, pc.st, d)))) {
+    pipe::Draw dd = d;
+    if (!pc.sw_draw && !views && dev->pipe_draw_supported) dd.supported = dev->pipe_draw_supported(dev, pc.st, d);
+    if (!pc.sw_draw && (views || (dev->pipe_draw_supported && !dd.supported))) {
         // refused with no software stand-in: the driver's reason as a failure, never silently
         if (!sw_fallback(dev) || !sw_linear(pc.st)) {
             if (views) note(dev, true, kOpDraw, "texture views without driver support", fb::FbDev::kPipeNoReasonVal);
@@ -1469,10 +1475,13 @@ int32_t run_draw(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Draw& 
                    abi::kErrNotImpl;
         sw_used(dev, kOpDraw, pc.sw_why ? pc.sw_why : "shader in software");
     }
+    const bool counts[] = {pc.st.count_samples, pc.st.count_prims, pc.st.count_stats};
     query_for_draw(dev, pc);
+    // the mark holds for the state pipe_draw_supported saw
+    dd.supported &= counts[0] == pc.st.count_samples && counts[1] == pc.st.count_prims && counts[2] == pc.st.count_stats;
     if (!pc.sw_draw) {
         reason_clear(dev);
-        if (dev->pipe_draw && dev->pipe_draw(dev, pc.st, d))
+        if (dev->pipe_draw && dev->pipe_draw(dev, pc.st, dd))
             return driver_ok(dev, kOpDraw), ++g_pipe_hw_draws, pc.st.dirty = 0, 0;
         return hw_failed(dev, kOpDraw), abi::kErrInval;
     }
@@ -1481,7 +1490,7 @@ int32_t run_draw(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Draw& 
         return abi::kErrNotImpl;
     }
     ++g_pipe_sw_draws;
-    if (dev->hw_wait_idle) dev->hw_wait_idle(dev); // surfaces may be written by the GPU
+    gpu_wait_idle(dev); // surfaces may be written by the GPU
     if (dev->hw_sync_front && pc.st.ncolor > 0) {
         BoView cv;
         if (bo_view(dev, pc.color_h[0], file, cv) && cv.in_vram &&
@@ -1516,7 +1525,7 @@ int32_t run_clear(fb::FbDev* dev, PipeClient& pc, const pipe::Clear& c) {
     if ((hw_mode(dev) && (!sw_fallback(dev) || !sw_linear(st))) || !g_sw_backend.clear)
         return hw_mode(dev) ? refused(dev, kOpClear, dev->pipe_clear) : abi::kErrNotImpl;
     if (hw_mode(dev)) dev->pipe_clear ? sw_used_driver(dev, kOpClear) : sw_used(dev, kOpClear, "no driver clears");
-    if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
+    gpu_wait_idle(dev);
     if (dev->hw_sync_front && st.ncolor > 0 && st.color[0].valid() && st.color[0].width == dev->width &&
         st.color[0].height == dev->height)
         dev->hw_sync_front(dev, static_cast<uint32_t>(st.color[0].mem.vram), 0u, 0u, dev->width, dev->height);
@@ -1580,7 +1589,7 @@ int32_t run_dispatch(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Di
     }
     if (hw_mode(dev)) sw_used(dev, kOpDispatch, dev->pipe_dispatch ? "compute shader in software" : "no driver compute");
     ++g_pipe_sw_dispatches;
-    if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
+    gpu_wait_idle(dev);
     if (!g_sw_backend.dispatch(sm.base, sm.extent, pc.st, d)) return abi::kErrInval;
     if (QueryObj* q = pc.active(abi::PipeQueryType::kCsInvocations)) q->sw += cs_invocations(sm, pc.st, d);
     return 0;
@@ -1590,7 +1599,7 @@ int32_t run_dispatch(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Di
 bool timer_begin(fb::FbDev* dev, QueryObj& q) {
     if (hw_mode(dev) && hw_queries(dev) && query_hw(dev, q))
         return dev->pipe_query_begin(dev, q.hw);
-    if (hw_mode(dev) && dev->hw_wait_idle) dev->hw_wait_idle(dev);
+    if (hw_mode(dev)) gpu_wait_idle(dev);
     q.t0 = host_now_ns();
     return true;
 }
@@ -1600,7 +1609,7 @@ void timer_end(fb::FbDev* dev, QueryObj& q) {
         if (hw_queries(dev)) dev->pipe_query_end(dev, q.hw);
         return;
     }
-    if (hw_mode(dev) && dev->hw_wait_idle) dev->hw_wait_idle(dev);
+    if (hw_mode(dev)) gpu_wait_idle(dev);
     q.sw += host_now_ns() - q.t0;
 }
 
@@ -1611,7 +1620,7 @@ void fence_end(fb::FbDev* dev, QueryObj& q) {
         dev->pipe_query_end(dev, q.hw))
         return;
     if (q.hw) query_reset(dev, q);
-    if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
+    gpu_wait_idle(dev);
 }
 
 // The driver's clock after the GPU, otherwise the same clock or the CPU's read once the GPU idles
@@ -1622,7 +1631,7 @@ void timestamp_end(fb::FbDev* dev, QueryObj& q) {
             dev->pipe_query_end(dev, q.hw))
             return;
         query_reset(dev, q);
-        if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
+        gpu_wait_idle(dev);
     }
     q.sw = clock ? dev->pipe_timestamp(dev) : host_now_ns();
 }
@@ -1715,12 +1724,17 @@ pipe::Stencil stencil(const uint8_t* p) {
 
 } // namespace
 
-// Without the fence hooks (a lost channel withdraws them) the GPU no longer runs.
+// While the driver has no ring nothing goes: the GPU may still use it until the driver has a new one.
 void pipe_reap(fb::FbDev* dev, bool all) {
-    if (all && !g_retired.empty() && dev->hw_wait_idle) dev->hw_wait_idle(dev);
+    if (all && !g_retired.empty()) gpu_wait_idle(dev);
     size_t n = 0;
-    while (n < g_retired.size() && (all || !dev->hw_fence_passed || dev->hw_fence_passed(dev, g_retired[n].token)))
+    while (n < g_retired.size() && token_passed(dev, g_retired[n].token, all))
         shader_free(dev, g_retired[n++].shader);
+    if (!dev->hw_lost) {
+        for (pipe::Query* q : g_held_queries)
+            if (dev->pipe_query_destroy) dev->pipe_query_destroy(dev, q);
+        g_held_queries.clear();
+    }
     if (!n) return;
     for (size_t i = n; i < g_retired.size(); ++i) g_retired[i - n] = g_retired[i];
     while (n--) g_retired.pop();
@@ -1905,6 +1919,38 @@ int32_t pipe_resume(fb::FbDev* dev, PipeClient& pc, FileId file, uint32_t& budge
 
 uint32_t upload_head(GpuCmdOp op) { return op == GpuCmdOp::kBufWrite ? 4 : op == GpuCmdOp::kTexWrite ? 8 : 0; }
 
+int32_t pipe_exec_lost(fb::FbDev* dev, PipeClient& pc, const uint8_t* cmd, uint32_t words) {
+    auto arg = [&](uint32_t i) { return i < words ? abi::rd_le32(cmd + i * 4) : 0u; };
+    switch (abi::gpu_cmd_op(abi::rd_le32(cmd))) {
+    case GpuCmdOp::kPipeShaderDestroy: return words >= 2 ? shader_destroy(dev, pc, arg(1)) : abi::kErrInval;
+    case GpuCmdOp::kPipeQueryDestroy: return words >= 2 ? query_destroy(dev, pc, arg(1)) : abi::kErrInval;
+    case GpuCmdOp::kPipeQueryBegin: {
+        const uint32_t type = arg(2) & 0xffu, stream = arg(2) >> 8;
+        if (words < 4 || !arg(1) || type >= abi::kPipeQueryTypes || stream >= shader::kMaxVertexStreams) return abi::kErrInval;
+        const auto t = static_cast<abi::PipeQueryType>(type);
+        QueryObj* q = find_query(pc, arg(1));
+        if (pc.active(t, stream) || (q && q->active)) return abi::kErrInval;
+        if (!q) {
+            if (!(q = make<QueryObj>())) return abi::kErrNoMem;
+            if (!pc.queries.push(q)) return destroy(q), abi::kErrNoMem;
+            q->id = arg(1);
+        }
+        query_reset(dev, *q);
+        q->type = t, q->stream = stream, q->active = true, q->lost = true;
+        pc.active_q[active_slot(t, stream)] = q;
+        return 0;
+    }
+    case GpuCmdOp::kPipeQueryEnd: {
+        QueryObj* q = find_query(pc, arg(1));
+        if (words < 2 || !q || !q->active) return abi::kErrInval;
+        q->active = false, q->lost = true;
+        pc.active_q[active_slot(q->type, q->stream)] = nullptr;
+        return 0;
+    }
+    default: return abi::kErrReset;
+    }
+}
+
 int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, FileId file, const uint8_t* cmd, uint32_t words, uint32_t* slice,
                   const uint8_t* payload) {
     const FixedScope scope(pc.fixed);
@@ -1943,7 +1989,7 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, FileId file, const uint8_t* cm
         BoView v;
         const uint32_t off = arg(3), n = arg(4);
         if (!need(5) || !bo_view(dev, arg(2), file, v) || !v.cpu || off > v.size || n > v.size - off) return abi::kErrInval;
-        if (hw_mode(dev) && v.in_vram && dev->hw_wait_idle) dev->hw_wait_idle(dev); // written through the GPU
+        if (hw_mode(dev) && v.in_vram) gpu_wait_idle(dev); // written through the GPU
         gpu::Vec<uint8_t> wire; // the client may have the BO mapped
         if (!wire.append(v.cpu + off, n)) return abi::kErrNoMem;
         return shader_create(dev, pc, arg(1), wire.data(), n);
@@ -2392,16 +2438,17 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, FileId file, const uint8_t* cm
     }
 }
 
-int32_t pipe_query_result(fb::FbDev* dev, PipeClient& pc, uint32_t id, bool wait, abi::PipeQueryResult& out) {
+int32_t pipe_query_result(fb::FbDev* dev, PipeClient& pc, uint32_t id, bool wait, abi::PipeQueryResult& out, bool gone) {
     out = {};
     out.size = sizeof(out);
     const QueryObj* q = find_query(pc, id);
     if (!q || q->active) return abi::kErrInval;
     uint64_t hw = 0;
-    // A lost device keeps at most pipe_query_result of its query hooks
-    const fb::QueryState s = !q->hw                 ? fb::QueryState::kReady
-                             : dev->pipe_query_result ? dev->pipe_query_result(dev, q->hw, wait, hw)
-                                                      : fb::QueryState::kLost;
+    gone |= dev->hw_lost;
+    fb::QueryState s = !q->hw                 ? fb::QueryState::kReady
+                       : dev->pipe_query_result ? dev->pipe_query_result(dev, q->hw, wait && !gone, hw)
+                                                : fb::QueryState::kLost;
+    if (gone && s == fb::QueryState::kPending) s = fb::QueryState::kLost;
     if (s == fb::QueryState::kPending) return wait ? abi::kErrIo : 0;
     bool lost = q->lost || s == fb::QueryState::kLost;
     if (s == fb::QueryState::kLost && pc.losses) {

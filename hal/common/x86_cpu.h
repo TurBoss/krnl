@@ -257,7 +257,7 @@ inline bool msr_writable(uint32_t msr) {
     }
 }
 
-// Energy and idle state counters (intel-power).
+// Energy and idle state counters, limits and what holds the clock back (intel-power). Read only.
 inline bool msr_counts_power(uint32_t msr) {
     switch (msr) {
     case 0x010u: // IA32_TIME_STAMP_COUNTER, the unit of the state counters
@@ -266,10 +266,11 @@ inline bool msr_counts_power(uint32_t msr) {
     case 0x3FCu: case 0x3FDu: case 0x3FEu: // core C3, C6, C7
     case 0x606u: // MSR_RAPL_POWER_UNIT
     case 0x60Du: // package C2
-    case 0x611u: case 0x614u: // package energy, MSR_PKG_POWER_INFO
+    case 0x610u: case 0x611u: case 0x614u: // MSR_PKG_POWER_LIMIT, package energy, MSR_PKG_POWER_INFO
     case 0x619u: // DRAM energy
     case 0x630u: case 0x631u: case 0x632u: // package C8, C9, C10
     case 0x639u: case 0x641u: // energy of the cores and of graphics
+    case 0x690u: case 0x6B0u: case 0x6B1u: // limit reasons of the cores, graphics and the ring
         return true;
     default:
         return false;

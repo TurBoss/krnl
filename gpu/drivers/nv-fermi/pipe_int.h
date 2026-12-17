@@ -31,6 +31,7 @@ inline constexpr uint32_t kStageCs = 2, kCbStages = P::kGfxStages + 1; // gpu::p
 // c[0] of every stage: driver words, storage buffer table and image info (Sm20 contract)
 inline constexpr uint32_t kAuxBytes = 1024, kCbMax = 65536, kCbUser = 15;
 inline constexpr uint32_t kCpAuxBytes = kAuxBytes;
+inline constexpr uint32_t kSeamCbBytes = 32 * gpu::shader::kLodqVec4sPerUnit * 16; // pipe::lodq_params of 32 units
 // IMAGE(i) at 0x20 i on 3D and COMPUTE (aliased): address high / low, width, height, format, tile mode
 inline constexpr uint32_t kImageSlots = 0x2700;
 inline constexpr uint32_t kHwUnits = 16;     // TEX_LIMITS 0x54: 16 samplers, 32 textures per stage
@@ -45,7 +46,7 @@ struct PipeCtx {
         uint32_t idx = 0;
         bool valid = false;
     };
-    Mem aux, ucb, cp_aux;
+    Mem aux, ucb, cp_aux, seam_cb; // seam_cb: kSeamCbBytes per stage, compute last
     Ring staging;
     uint32_t aux_shadow[P::kGfxStages][kAuxBytes / 4]{};
     uint32_t aux_shadow_n[P::kGfxStages]{}; // words of aux_shadow uploaded
@@ -67,6 +68,7 @@ struct PipeCtx {
     bool cp_tex_dirty = true;    // texture contents changed since the last dispatch
     uint32_t index_bias = 0, restart = ~0u, restart_index = 0;
     Program* null_fs = nullptr; // bound when the state has no fragment shader (depth-only passes)
+    Program *blit_vs = nullptr, *resolve_fs[3] = {}; // multisampled colour resolves of 2, 4 and 8 samples
     // Query reports: 16-byte slots in CPU-visible VRAM pages
     gpu::Vec<Mem> qpages;
     gpu::Vec<uint64_t> qfree;
@@ -75,14 +77,37 @@ struct PipeCtx {
     HwQuery* prims[kCounters]{}; // open counter intervals, counted per draw
     HwQuery* cs_inv = nullptr;   // open compute invocation interval, counted by the CPU (as Mesa nvc0)
     bool samplecnt = false;      // SAMPLECNT_ENABLE as last emitted
+    int8_t tex_misc = -1, cp_tex_misc = -1; // seamless cube filtering as last emitted on 3D (with `valid`) and compute
+    // Stream output: the report of the write position after the last draw into each buffer range, for draws that append
+    struct SoPos {
+        uint64_t va = 0, size = 0;
+        QSlot q{};
+    };
+    gpu::Vec<SoPos> so_pos;
 };
 
 inline PipeCtx& ctx(Device& d) { return *d.accel->pipe; }
 inline uint64_t gpu_va(const Device& d, uint64_t base, const P::Mem& m) { return base + d.scanout_vram + m.vram; }
+inline bool in_fb(const Device& d, const P::Mem& m, uint64_t bytes) {
+    return bytes && m.vram <= d.base.vram_bytes && bytes <= d.base.vram_bytes - m.vram;
+}
+// Texel buffer elements (Mesa nvc0_screen max_texel_buffer_elements; TIC 4 WIDTH has 30 bits)
+inline constexpr uint32_t kTexelBufferMax = 1u << 27;
 
 // pipe.cc
 // Pipe-owned TIC/TSC pair for (stage, unit); rewritten only when its contents change. May wait.
 bool tex_entry(Device& d, uint32_t stage, uint32_t unit, const P::TexBinding& tb, uint32_t& idx, bool& written);
+// TEX_MISC SEAMLESS_CUBE_MAP is one switch for all units: the filtered cube samplings agree on it (seamless 1, faces
+// apart 0, -1 none yet); false on a conflict
+bool cube_vote(const P::TexBinding& tb, int& seamless);
+// TEX_MISC of a draw (n stages) or dispatch, -1 when no cube map is filtered. When the samplers disagree it keeps
+// the faces apart and the stages with seamless ones switch to Program::seam_variant. May fail.
+bool seam_plan(Device& d, const P::TexBinding* const* tex, const Program** progs, const gpu::shader::Module* const* irs,
+               uint32_t n, int& misc);
+// Binding hardware unit u of p reads: the 2D array of the faces for a seam unit
+const P::TexBinding& unit_binding(const P::TexBinding* tex, const Program& p, uint32_t u, P::TexBinding& tmp);
+// Uploads the seam parameters of p (if any) for stage s into its buffer: va and size to bind at slot p.lodq_cb
+void seam_params(Device& d, uint32_t s, const Program& p, const P::TexBinding* tex, uint64_t& va, uint32_t& size);
 // CB_POS/CB_DATA upload on subchannel subc into the buffer at va
 void cb_data(Device& d, uint32_t subc, uint64_t va, uint32_t size, uint32_t off, const uint32_t* w, uint32_t n);
 // Address and bound size of IR constant buffer b of stage s; user constants are uploaded first. May fail.
@@ -91,8 +116,12 @@ void serialize_if_busy(Device& d);
 bool overlaps(const P::Mem& a, const P::Mem& b);
 void pipe_cs_invocations(Device& d, uint64_t n);
 
+uint32_t pipe_fmt_caps(FbDev*, abi::PipeFmt f);
+
 // compute.cc
 bool pipe_dispatch(FbDev* self, P::State& st, const P::Dispatch& dp);
+// VM address of a storage image's memory for img_slot: textures block-linear, buffers linear
+uint64_t img_va(const Device& d, const P::Image& im);
 // c[0] words a program with nimg images reads
 uint32_t storage_aux_words(uint32_t nimg);
 // c[0] storage buffer table of p from nsbuf bindings and the image info; false: refused
