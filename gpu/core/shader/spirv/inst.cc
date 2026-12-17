@@ -639,7 +639,7 @@ bool Front::bitfield(const In& in) {
         const Src ones = op2(Op::kISub, 1, op2(Op::kShl, 1, imm_s(1), cnt), imm_s(1));
         const Src full = op3(Op::kSel, 1, op2(Op::kUGe, 1, cnt, imm_s(32)), imm_s(~0u), ones);
         const Src mask = op2(Op::kShl, 1, full, off);
-        const Src lo = op2(Op::kAnd, n, v, op1(Op::kNot, 1, comp(mask, 0)));
+        const Src lo = op2(Op::kAnd, n, v, comp(op1(Op::kNot, 1, comp(mask, 0)), 0));
         const Src hi = op2(Op::kAnd, n, op2(Op::kShl, n, ins, comp(off, 0)), comp(mask, 0));
         r = op2(Op::kOr, n, lo, hi);
         break;
@@ -652,7 +652,7 @@ bool Front::bitfield(const In& in) {
         const Src rs = op2(Op::kISub, 1, imm_s(32), cnt);
         const Src x = op2(Op::kShl, n, v, comp(l, 0));
         const Src y = op2(op == OpBitFieldSExtract ? Op::kIShr : Op::kUShr, n, x, comp(rs, 0));
-        r = op3(Op::kSel, n, op2(Op::kIEq, 1, cnt, imm_s(0)), imm_s(0), y);
+        r = op3(Op::kSel, n, comp(op2(Op::kIEq, 1, cnt, imm_s(0)), 0), imm_s(0), y);
         break;
     }
     default: return fail("unsupported bit operation", op);

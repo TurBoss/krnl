@@ -10,8 +10,9 @@
 //    refreshed before the next draw samples them;
 //  - depth and stencil shadows are written by draws and clears: the linear texels are then stale and are
 //    written back before anything else reads or writes the source (CPU, software pipe, sampling, copies);
-//  - colour targets draw several times faster into Y tiles. A full clear starts a tiled shadow, so texels are never
-//    uploaded; blits, sampling and pixel reads use it directly. The first write back ends it until the next full clear.
+//  - colour targets draw several times faster into Y tiles. With HwCaps::color_shadows a full clear starts a tiled shadow, so
+//    texels are never uploaded; blits, sampling and pixel reads use it directly. The first write back ends it until the next
+//    full clear. Without, only targets with several layers have one: linear rows of layers cannot be drawn to at once.
 // UNVERIFIED: shadow level / slice render targets assume linear surfaces accept any 64-byte aligned base address.
 
 #include "render.h"
@@ -119,6 +120,7 @@ bool copy_target(Device& d, const Shadow& s, bool upload) {
         if (!upload) c.mask = a.mask;
         if (!list.push(c)) return false;
     }
+    d.r3d->shadow_bytes += uint64_t{s.width} * s.height * s.layers * a.bytes;
     return list.empty() || rect_copies(d, list.data(), static_cast<uint32_t>(list.size()));
 }
 
@@ -155,6 +157,7 @@ bool upload_tex(Device& d, Shadow& s, const P::Texture& t) {
             c.dst = c.src;
             c.dst.addr = s.mem.gtt + at.offset, c.dst.pitch = at.pitch;
             c.w = w, c.h = h;
+            d.r3d->shadow_bytes += uint64_t{w} * h * fi.bytes;
             if (!list.push(c)) return false;
         }
     }
@@ -185,7 +188,7 @@ Mem pool_alloc(Device& d, uint64_t bytes) {
     return pool_mem(d, off, bytes);
 }
 
-Shadow* create(Device& d, const P::Mem& src, uint64_t bytes) {
+Shadow* create(Device& d, const P::Mem& src, uint64_t bytes, bool stencil = false) {
     Render& r = *d.r3d;
     Mem m = driver_alloc(d, bytes);
     if (!m) return nullptr;
@@ -196,6 +199,7 @@ Shadow* create(Device& d, const P::Mem& src, uint64_t bytes) {
         return nullptr;
     }
     s->src = src, s->mem = m;
+    ++(stencil ? r.stencil_copies : r.shadows_made);
     return s;
 }
 
@@ -376,8 +380,9 @@ bool color_target(Device& d, const P::Surface& s, bool discard, HwSurf& out) {
     Shadow* t = find(d, s.mem.vram, ShadowKind::kColor);
     const bool fits = t && same_target(*t, s) && P::fmt_info(t->fmt).bytes == bytes;
     const bool layered = s.layers > 1; // the surface state needs aligned rows between layers: always in Y tiles
-    const bool tiled = (layered || (bytes <= hw_caps(d).max_tiled_bytes && worth_tiling(d, s))) && fmt_uint_alias(bytes) != kNoSurfaceFormat &&
-                       (layered || discard || (fits && t->shadow_valid));
+    const HwCaps& hw = hw_caps(d);
+    const bool tiled = (layered || (hw.color_shadows && bytes <= hw.max_tiled_bytes && worth_tiling(d, s))) &&
+                       fmt_uint_alias(bytes) != kNoSurfaceFormat && (layered || discard || (fits && t->shadow_valid));
     if (layered && !tiled) return false;
     out = rt_surf(d, s);
     if (!resolve_range(d, s.mem, tiled && fits ? t : nullptr)) return false;
@@ -492,10 +497,11 @@ static bool r8_surface(Device& d, const P::Texture& t, HwSurf& out) {
         drop(d, s), s = nullptr;
     if (!s) {
         const uint64_t bytes = ms ? ms_r8_bytes(d, t) : native_r8_bytes(d, t);
-        if (!bytes || !(s = create(d, t.mem, bytes))) return no(d, "stencil view memory");
+        if (!bytes || !(s = create(d, t.mem, bytes, true))) return no(d, "stencil view memory");
         s->fmt = t.fmt, s->width = t.width, s->height = t.height, s->depth = t.depth, s->levels = t.levels, s->dim = t.samples;
     }
     s->last_use = d.r3d->serial;
+    if (!s->shadow_valid) d.r3d->stencil_bytes += ms ? ms_r8_bytes(d, t) : native_r8_bytes(d, t);
     if (!s->shadow_valid && !(ms ? ms_r8_copy(d, t, s->mem.gtt) : native_r8_copy(d, t, s->mem.gtt))) return no(d, "stencil view copy");
     s->shadow_valid = true;
     return ms ? ms_r8_surface(d, t, s->mem.gtt, out) : native_r8_surface(d, t, s->mem.gtt, out);

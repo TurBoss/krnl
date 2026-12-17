@@ -15,15 +15,27 @@ constexpr Counter kCoreStates[] = {{"c3", 0x3FC}, {"c6", 0x3FD}, {"c7", 0x3FE}, 
 constexpr Counter kEnergy[] = {{"package", 0x611}, {"cores", 0x639}, {"graphics", 0x641}, {}};
 constexpr Counter kEnergyDram[] = {{"package", 0x611}, {"cores", 0x639}, {"graphics", 0x641}, {"dram", 0x619}, {}};
 
+constexpr Counter kNoReasons[] = {{}};
+constexpr Counter kReasonsHsw[] = {{"cores", 0x690}, {"graphics", 0x6B0}, {"ring", 0x6B1}, {}};
+
+// Bits 0 to 15 of a register, each with a copy that stays set (nullptr = not a reason).
+constexpr const char* kReasonNames[16] = {"prochot", "thermal", nullptr, nullptr, "graphics", "utilization", "vr-thermal", nullptr,
+                                          "current", "power", "pl1", "pl2", "turbo", "transitions"};
+struct Event {
+    const char* name;
+    uint32_t bit; // the copy that stays set is the next one
+};
+constexpr Event kPackageEvents[] = {{"thermal", 0}, {"prochot", 2}, {"critical", 4}, {"power", 10}};
+
 constexpr const char* kLimitsSnb[16] = {"c0", "c2", "c6n", "c6r", "c7", "c7s", nullptr, "unlimited"};
 constexpr const char* kLimitsHsw[16] = {"c0", "c2", "c3", "c6", "c7", "c7s", "c8", "c9", "unlimited"};
 
 constexpr PowerModel kModels[] = {
-    {0x62A, kStatesC7, kCoreStates, kEnergy, kLimitsSnb},      // Sandy Bridge
-    {0x63A, kStatesC7, kCoreStates, kEnergy, kLimitsSnb},      // Ivy Bridge
-    {0x63C, kStatesC7, kCoreStates, kEnergyDram, kLimitsHsw},  // Haswell
-    {0x645, kStatesC10, kCoreStates, kEnergyDram, kLimitsHsw}, // Haswell ULT
-    {0x646, kStatesC7, kCoreStates, kEnergyDram, kLimitsHsw},  // Haswell with Iris Pro
+    {0x62A, kStatesC7, kCoreStates, kEnergy, kLimitsSnb, kNoReasons},       // Sandy Bridge
+    {0x63A, kStatesC7, kCoreStates, kEnergy, kLimitsSnb, kNoReasons},       // Ivy Bridge
+    {0x63C, kStatesC7, kCoreStates, kEnergyDram, kLimitsHsw, kReasonsHsw},  // Haswell
+    {0x645, kStatesC10, kCoreStates, kEnergyDram, kLimitsHsw, kReasonsHsw}, // Haswell ULT
+    {0x646, kStatesC7, kCoreStates, kEnergyDram, kLimitsHsw, kReasonsHsw},  // Haswell with Iris Pro
 };
 
 struct Out {
@@ -46,6 +58,27 @@ struct Out {
     // " demote=c1,c3"
     void names(const char* key, bool c1, bool c3) {
         if (c1 || c3) s(key).s(c1 ? "c1" : "").s(c1 && c3 ? "," : "").s(c3 ? "c3" : "");
+    }
+    // " by_ring=pl1,current"
+    void reasons(const char* kind, const char* part, uint64_t bits) {
+        s(kind).s(part).s("=");
+        bool any = false;
+        for (uint32_t i = 0; i < 16; ++i)
+            if (kReasonNames[i] && (bits >> i & 1u)) s(any ? "," : "").s(kReasonNames[i]), any = true;
+        if (!any) s("none");
+    }
+    void events(const char* kind, uint64_t bits) {
+        s(kind).s("package=");
+        bool any = false;
+        for (const Event& e : kPackageEvents)
+            if (bits >> e.bit & 1u) s(any ? "," : "").s(e.name), any = true;
+        if (!any) s("none");
+    }
+    // " pl1_mw=15000 pl1_us=28000000": 15 bits in units of 2^-n W, a switch, and 2^Y * (1 + Z / 4) units of time
+    void power_limit(const char* name, uint32_t v, uint64_t unit) {
+        if (!(v >> 15 & 1u)) return;
+        s(" ").s(name).s("_mw=").u((v & 0x7FFFull) * 1000u >> (unit & 0xFu));
+        s(" ").s(name).s("_us=").u(((4ull + (v >> 22 & 3u)) << (v >> 17 & 0x1Fu)) * 250000u >> (unit >> 16 & 0xFu));
     }
 };
 
@@ -75,12 +108,26 @@ void format_package(const PowerModel& m, ReadMsr read, void* ctx, uint32_t packa
         o.s(" shift=").u((unit >> 8) & 0x1Fu);
         format_counters(m.energy, "e_", 0xFFFFFFFFu, read, ctx, cpu, o);
         if (read(ctx, cpu, kMsrPkgPowerInfo, &v) == 0 && (v & 0x7FFFu) != 0) o.s(" tdp_mw=").u((v & 0x7FFFu) * 1000u >> (unit & 0xFu));
+        if (read(ctx, cpu, kMsrPkgPowerLimit, &v) == 0) {
+            o.power_limit("pl1", static_cast<uint32_t>(v), unit);
+            o.power_limit("pl2", static_cast<uint32_t>(v >> 32) & 0x7FFFFFFFu, unit);
+            o.s(" pl_locked=").u(v >> 63);
+        }
     }
     if (read(ctx, cpu, kMsrPkgCstConfig, &v) == 0) {
         const char* limit = m.limits[v & 0xFu];
         o.s(" limit=").s(limit ? limit : "reserved").s(" locked=").u((v >> 15) & 1u);
         o.names(" demote=", (v >> 26) & 1u, (v >> 25) & 1u);
         o.names(" undemote=", (v >> 28) & 1u, (v >> 27) & 1u);
+    }
+    if (read(ctx, cpu, kMsrPkgThermStatus, &v) == 0) {
+        o.events(" by_", v);
+        o.events(" log_", v >> 1);
+    }
+    for (const Counter* c = m.reasons; c->name; ++c) {
+        if (read(ctx, cpu, c->msr, &v) != 0) continue;
+        o.reasons(" by_", c->name, v);
+        o.reasons(" log_", c->name, v >> 16);
     }
 }
 

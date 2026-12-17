@@ -248,9 +248,9 @@ uint8_t Front::cond_branch(uint32_t from, const In& t, uint32_t merge, uint32_t 
         Scope s;
         s.kind = kSSel, s.merge = merge;
         scopes_.push(s);
-        emit(Op::kIf, {}, c);
+        emit(Op::kIf, {}, tl == fl ? imm_s(~0u) : c); // equal labels: one arm, always taken
         uint8_t p = arm(from, tl, merge);
-        if (fl != blocks_[merge].label || blocks_[merge].body != blocks_[merge].begin) {
+        if (tl != fl && (fl != blocks_[merge].label || blocks_[merge].body != blocks_[merge].begin)) {
             emit(Op::kElse);
             p |= arm(from, fl, merge);
         }

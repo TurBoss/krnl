@@ -307,9 +307,8 @@ TEX_CACHE_CTL (0x1338) and the MEM_BARRIER 0x021c = 0x1011 (in that order), and 
 code uploads. Storage buffers or images that overlap render targets written earlier get the same barrier.
 
 **GL.** gl_storage turns on GL storage buffers with 8 graphics storage buffers and `max_storage_range` >= 2^24, both
-of which nv-fermi now reports. GL images additionally need texel buffers (`max_texel_buffer` >= 65536), which nv-fermi
-lacks, and GL compute needs both. GL compute on nv-fermi therefore turns on once fragment images and storage buffers
-reach 8 (done here) and texel buffers are implemented.
+of which nv-fermi reports. GL images additionally need texel buffers (1.4.3) and renderable raw integer formats
+(`classes_ok`), GL compute both.
 
 **UNVERIFIED on hardware:**
 - Stores of helper invocations dropped by the hardware (neither Mesa nvc0 nor NAK masks them).
@@ -318,6 +317,29 @@ reach 8 (done here) and texel buffers are implemented.
 - L1 coherence of LD.E after SERIALIZE for data written by an earlier draw (default cache mode "ca").
 - SNORM stores of NaN (the shader gives 0, as gpu::sw).
 - API_MANDATED_EARLY_Z with a shader that has a depth output in its SPH (avoided: the output is dropped).
+
+### 1.4.3 Texel buffers (`max_texel_buffer` 2^27)
+
+Sources: envytools rnndb g80_texture.xml / g80_defs.xml (TIC fields, TEXTURE_TYPE ONE_D_BUFFER = 6, R32_G32_B32 = 0x02
+from GF100), Mesa `gf100_create_texture_view` (linear branch) and `nvc0_screen.c` limits; no Mesa code is copied.
+
+**Sampler units.** A kBuffer texture is a TIC over the linear range in the `kVmBase` view: word 0 the format and
+swizzle, 1/2 the address with `0x40059000` (0x1000, BORDER_SOURCE_COLOR, LAYOUT_PITCH, ONE_D_BUFFER, unnormalized),
+word 4 the texel count, words 3 and 5-7 zero. Formats: the TIC table without compressed and depth formats, plus RGB32
+FLOAT/UINT/SINT through R32_G32_B32. texelFetch is TLD.LZ 1D (buffers have one level), textureSize TXQ. Refused:
+ranges past the memory or VRAM, more than 2^27 texels (Mesa's limit; the WIDTH field has 30 bits), addresses not
+16-byte aligned (GL's `kTexBufferAlign`).
+
+**Images.** Buffer images take the global path of 1.4.2 in every stage with a linear address (info word 0 the texel
+count, 8/9 the address of texel 0): no IMAGE slot, so Mesa's 256-byte alignment of IMAGE bindings does not apply,
+only alignment to the texel size, and every format stores (the shader packs).
+
+**UNVERIFIED on hardware:**
+- 16-byte alignment of buffer TIC addresses on GF100 (Mesa nvc0 reports 256 on Fermi, citing IMAGE bindings, and 16
+  from GM107).
+- R32_G32_B32 in buffer TICs (envytools lists it for GF100 and later).
+- Texel buffers above 2^27 texels (not offered).
+- TLD on a buffer past its texel count returning 0, as the gpu::sw reference does.
 
 ### 1.5 Constant buffers
 
@@ -477,6 +499,7 @@ ZETA_FORMAT values (FMT:135-140 via ZX/ZS/SZ, DEF:159-163, C:995-1005):
 | S8_UINT_Z24_UNORM / X8Z24_UNORM (S/X low byte) | S8_Z24_UNORM | **0x14** | Z24S8 |
 | Z24X8_UNORM | Z24_X8_UNORM | 0x15 | X8Z24 |
 | Z32_FLOAT | Z32_FLOAT | 0x0a | ZF32 |
+| Z32_FLOAT_S8X24_UINT | Z32_S8_X24_FLOAT (envytools g80_defs.xml G80_ZETA_FORMAT) | 0x19 | |
 
 **Zeta must be block-linear:**
 - The official SET_ZT_BLOCK_SIZE has only WIDTH/HEIGHT/DEPTH fields and no LAYOUT/PITCH bit, unlike SET_COLOR_TARGET_MEMORY bit12 (C:1007-1019 vs C:631-633).
@@ -509,10 +532,11 @@ The ordering of blocks within the surface (row-major blocks of pitch/64 GOBs?) a
 | X8Z24 / S8X24 / S8_UINT_Z24_UNORM (ZETA 0x14) | **0x46** | 0x51 + ms | MT:105-112 |
 | X24S8 / Z24X8 / Z24_UNORM_S8_UINT (ZETA 0x16 / 0x15) | **0x11** | 0x17 + ms | MT:113-120 |
 | Z32_FLOAT | 0x7b | 0x86 + ms | MT:121-126 |
+| Z32_FLOAT_S8X24_UINT | **0xc3** Z32_S8 (envytools gf100_vm.xml) | 0xce + ms Z32_S8_COMP_MS* | |
 | other color formats, no MSAA | **0xfe** (8/16/32 bpp always; 64/128 bpp when uncompressed) | 64 bpp: 0xe6, 128 bpp: 0xf4 (compressed); 32 bpp compressed only with MSAA | MT:133-178 |
 | linear / cursor | 0x00 | | MT:192-195 |
 
-Mesa passes `compressed = drm->version >= 0x01000101` (MT:451, MT:501), so on a current kernel it allocates the **compressed** kinds. The kernel falls back to the uncompressed kind if no comptags are available (`kind = kindm[kind]`, LNX: nvkm/subdev/mmu/vmmgf100.c:282-311). Our driver has no comptag allocator, so use the uncompressed kinds 0x01/0x11/0x46 and preferably ZETA_COMP_ENABLE=0 / RT_COMP_ENABLE=0. That compression-enable is harmless with uncompressed kinds is **UNVERIFIED**.
+Mesa passes `compressed = drm->version >= 0x01000101` (MT:451, MT:501), so on a current kernel it allocates the **compressed** kinds. The kernel falls back to the uncompressed kind if no comptags are available (`kind = kindm[kind]`, LNX: nvkm/subdev/mmu/vmmgf100.c:282-311). Our driver has no comptag allocator, so use the uncompressed kinds 0x01/0x11/0x46/0x7b/0xc3 and preferably ZETA_COMP_ENABLE=0 / RT_COMP_ENABLE=0. That compression-enable is harmless with uncompressed kinds is **UNVERIFIED**.
 
 **Where the kind lives:** on Fermi it is a GPU page-table entry field, `PTE |= kind << 36` (LNX: vmmgf100.c:314-319: bit0 valid, bit1 priv, bit2 ro, bit32 vol, bits 33+ aperture, bits 36+ kind, comptag at 44). All 3D surface addresses are GPU virtual addresses, so a page table is used in every case. No 3D method carries the kind; Mesa only ties "tiled layout" to "memtype != 0" (V:180, SU:325). Whether block-linear ZT/CT render correctly through a PTE with kind 0x00 (pitch) or 0xfe is **UNVERIFIED**. Follow Mesa: map Z24S8 with 0x11 (or 0x46 to match ZETA 0x14), Z16 with 0x01, and block-linear color with 0xfe.
 
@@ -830,6 +854,133 @@ Mesa's rnndb calls 0x1114 `WRCACHE_FLUSH` (X:786), but the official header names
 - Compute storage images: e2d layer offsets, slot zeta field, SUST.P conversion and raw slot formats (§1.4.1).
 
 ---
+
+### 4.5 Colour target formats, integer targets, logic op and clears (programmable pipe)
+
+Sources: Mesa nv50_formats.c (render target codes and U_IC = U_IB on 0xc0: the snorm and 16-bit normalized
+targets blend), nvc0_blend_state_create, nvc0_clear; envytools gf100_3d.xml (FRAMEBUFFER_SRGB 0x15b8, LOGIC_OP_ENABLE
+0x19c4, LOGIC_OP 0x19c8). No Mesa code is copied.
+
+- **Formats.** RT_FORMAT comes from `nv::g80::rt_fmt`: the TIC table targets plus sRGB (0xd6, 0xd0), snorm, 16-bit
+  normalized, RG16F, RG32F and the integer formats (0xf6 R8UI ... 0xc1 RGBA32I, 0xd2 RGB10A2UI). Every non-integer
+  one blends (kFmtCapBlend), integer ones render only. The 2D engine blit still takes only the TIC table targets.
+- **sRGB.** Every framebuffer emission writes FRAMEBUFFER_SRGB = 1, so sRGB targets encode (and blend in linear
+  space); Mesa nvc0 never writes the method and relies on its default. With sRGB textures decoding (TIC and TSC
+  SRGB_CONVERSION) the driver reports kPipeFeatSrgb, and with the wide formats sampling and rendering,
+  kPipeFeatFmtWide.
+- **Integer targets** do not blend: their BLEND_ENABLE(i) is 0 whatever the blend state (Mesa's state tracker
+  clears them, nvc0 does not), and a draw whose targets change between integer and not re-emits the enables. Dual
+  source blending only reaches target 0 and is off for an integer target 0 like any blending.
+- **Logic op.** kPipeSetLogicOp sets LOGIC_OP_ENABLE and LOGIC_OP = 0x1500 + op (the GL enum order of PipeLogicOp)
+  and clears every BLEND_ENABLE, as nvc0_blend_state_create does. It applies to every bound target.
+- **Clears.** CLEAR_COLOR 0x0d80 holds float bits for float and normalized targets and, for integer targets,
+  `Clear::color_bits` clamped to each component's range (as gpu::sw), so the hardware never sees out-of-range
+  values. Targets with the same words share one CLEAR_COLOR, then one CLEAR_BUFFERS each.
+
+**UNVERIFIED on hardware:**
+- FRAMEBUFFER_SRGB = 1 as the switch for sRGB encoding and linear blending of sRGB targets.
+- Logic op on float targets bound together with normalized ones (the APIs leave float targets unchanged by the
+  logic op; nothing here keeps the hardware from applying it).
+- CLEAR_COLOR words taken as raw integers by integer targets (Mesa nvc0_clear relies on it).
+
+### 4.6 The OpenGL 3.0 features (programmable pipe)
+
+`gl_glsl_test caps` on the caps that `nvf_pipe_test` dumps shows the GL version these caps give and what is still
+missing. Each step below has to keep its extensions in that list (tmp/run_tests.sh).
+
+- **RGTC** (kPipeFeatTexRgtc): TIC formats DXN1 0x27 (BC4) and DXN2 0x28 (BC5) of envytools g80_texture.xml, SNORM or
+  UNORM components, swizzles (r, 0, 0, 1) and (r, g, 0, 1); the block-linear layout of the other 4x4 block formats.
+- **Depth float** (kPipeFeatDepthFloat): Z32_FLOAT_S8X24_UINT renders through ZETA_FORMAT 0x19 Z32_S8_X24_FLOAT
+  (g80_defs.xml) and the VM alias kVmZ32S8Base, whose PTEs carry the uncompressed storage kind 0xc3 Z32_S8
+  (gf100_vm.xml); textures read it as ZF32_X24S8 0x30, its stencil as format 0x05 like the G80. Stencil tests and
+  clears apply to it as to Z24_S8.
+- **Seamless cube maps** (kPipeFeatCubeFaces): TEX_MISC 0x1664 is one switch for all units, SEAMLESS_CUBE_MAP in bit 2
+  on the 3D class (gf100_3d.xml) and in bit 1 on the compute class (gf100_compute.xml). Each draw or dispatch sets it
+  from its cube and cube array samplings with linear filtering of a non-integer format (nearest filtering never reads
+  across an edge); kPipeSamplerCubeFaces asks for faces apart. The TSC has no per-sampler bit before GK104
+  (CUBEMAP_INTERFACE_FILTERING, g80_texture.xml, GK104-). When samplings disagree in one draw, the switch keeps the
+  faces apart and each stage with a seamless one runs Program::seam_variant: shader::lower_gather_lodq() with seam
+  units (as nv-tesla before NVA0) filters cube maps from the footprint texels, fetched from the faces bound as a 2D
+  array on free units, whenever pipe::lodq_params() of the unit says seamless. Its parameters live in a driver
+  constant buffer (seam_cb) bound at a free slot. Seamless cube map arrays mixed with per-face samplers are refused:
+  the lowering covers kCube only.
+- **Transform feedback** (kPipeFeatStreamOut, gf100_3d.xml): per buffer b TFB_STREAM 0x0700+0x10b (0),
+  TFB_VARYING_COUNT 0x0704+0x10b (components), TFB_BUFFER_STRIDE 0x0708+0x10b (bytes), TFB_VARYING_LOCS
+  0x2800+0x80b (one byte per component: the output word, attribute address / 4 of sm20_attr_addr; 32 words, so
+  `max_xfb_components` 128), and TFB(b) 0x0380+0x20b {BUFFER_ENABLE, ADDRESS_HIGH, ADDRESS_LOW, BUFFER_SIZE,
+  BUFFER_OFFSET}; TFB_ENABLE 0x0744 around the draw. A component whose output the program does not write gets
+  location 0xff, which Mesa nvc0 uses to skip one (the memory keeps its value; GL leaves such values undefined).
+  The compiler reports the written output words (Sm20Program::out_words). Every draw records from the start of
+  its ranges (BUFFER_OFFSET 0); after it a QUERY_GET 0x0d005002 | b << 5 (envytools: "TFB query 0xd", the report's
+  second word the position in bytes) keeps the write position per range, which a draw with kPipeStreamAppend
+  reads back (waiting for it) as its BUFFER_OFFSET. Recording a range drops the positions of ranges it overlaps.
+  Quads and polygons are refused, as on nv-tesla; RASTERIZE_ENABLE 0x037c follows kPipeRsDiscard. Later reads of
+  the buffers go through the SERIALIZE and cache invalidations that stores take.
+- **Multisampling** (sample_counts 1|2|4|8, kFmtCapMultisample on every colour and depth target format,
+  kPipeFeatTexMs): a multisampled image is a block-linear image of (w << sx) x (h << sy) samples, sample s of a
+  pixel at (s & 1 | s >> 1 & 2, s >> 1 & 1) of its block (envytools g80-surface: MS2 2x1, MS4 2x2, MS8 4x2); one
+  level, targets k2D, k2DMS and k2DMSArray. The uncompressed storage kinds do not depend on the count (Mesa
+  nvc0_choose_tiled_storage_type). RT and ZETA sizes count samples, SCREEN_SCISSOR and the viewport pixels;
+  MULTISAMPLE_MODE 0x15d0 (g80_msaa_mode 0, 1, 2, 3) follows the targets, which have to agree.
+  MULTISAMPLE_ENABLE 0x1534 follows kPipeRsMultisample on multisampled targets and alpha to coverage / one on
+  single-sampled ones (as nv-tesla), MSAA_MASK 0x0fbc x4 holds the low 16 bits of the sample mask,
+  MULTISAMPLE_CTRL 0x153c alpha to coverage (bit 0) and alpha to one (bit 4).
+  Textures are fetched natively: the TIC keeps the pixel sizes with MULTI_SAMPLE_COUNT in word 7 bits 12-15
+  (g80_texture.xml, "dimensions are unaffected"), texelFetch is TLD with the ms flag (bit 55, envydis `texms`)
+  and the sample index after lod and offset in the second tuple (envydis texfsrc2 "l, o, ms"), textureSize a
+  TXQ of level 0. Storage images stay single-sampled (that would take the coordinate math in the shader).
+  Sample locations as Mesa nvc0_get_sample_locations reports them (2x and 8x differ from the standard ones).
+  kPipeBlitRegion blits run in sample space on the 2D engine with point sampling: equal counts sample by
+  sample, single to multisampled with GL nearest upscaling (each sample gets its pixel), and sample 0 of each
+  pixel for depth/stencil and integer resolves (a step of 2^sx samples from the block's corner). Depth/stencil
+  formats copy raw through a colour format of their size (as Mesa's equal-format 2D copies) at their zeta VM
+  alias; a single aspect of a packed depth/stencil format is refused. Colour resolves draw a triangle whose
+  fragment program averages the n samples fetched with TLD (resolve_fs).
+
+UNVERIFIED on hardware:
+- Multisampling: the sample positions, TLD's ms operand order, MULTISAMPLE_ENABLE on single-sampled targets for
+  alpha to coverage, the 2D engine reading and writing zeta kind aliases with colour formats, and point-sampled
+  2D positions on exact sample centres picking that sample.
+- Kind 0xc3 together with ZETA_FORMAT 0x19, and the texture unit reading that kind as ZF32_X24S8 and as 0x05.
+- SEAMLESS_CUBE_MAP in bit 1 of the compute class's TEX_MISC (envytools names it there, Mesa never writes it).
+- That nothing before GK104 has a per-sampler seamless bit (envytools lists only the GK104 TSC bit; Mesa nvc0 takes
+  the last sampler's choice for the whole draw).
+- TFB stops at the first primitive that does not fit into every buffer (D3D10 semantics; BUFFER_SIZE is all the
+  hardware gets) and records line loops with their closing segment.
+- Location 0xff skips a component, the QUERY_GET encoding 0x0d005002 with the buffer in bits 5-7, and its result in
+  the second word of the report.
+
+### 4.7 Geometry programs (SM20 compiler done, driver open)
+
+The SM20 compiler builds geometry programs (gpu/drivers/nv-fermi/cg, checked in sm20_test against the IR
+interpreter):
+- SPH (envytools gf100_shaders.xml): KIND 4, word 0 bits 28-31 0xf for points and 0x1 for strips (as Mesa
+  nvc0_gp_gen_header), THREADS_PER_PRIM = gs_invocations in word 2, OUTPUT_PRIM 1/6/7 in word 3,
+  MAX_OUTPUT_VERTS in word 4 (at least 1); the input and output enables as for vertex programs.
+- Inputs: `ld p[$r + v]` (PFETCH, envydis VBASRC) gives a vertex address once per constant vertex number; per
+  component `ld a[addr] $vtx`. A relative vertex number is checked against the primitive's vertex count and
+  reads 0 outside it. gl_PrimitiveIDIn is a[0x060] without a vertex, gl_InvocationID is S2R SR 0x11.
+- Outputs: on EmitVertex every written output goes out with `st a[addr] $v $handle`, then `out emit` returns the
+  next handle; EndPrimitive is `out restart`; the stream is the immediate of OUT. The handle starts at 0 and the
+  last one is in R0 at EXIT (Mesa nvc0 lowering). Vertices past max_vertices are dropped by a counter, only
+  where the program can emit more (an emit in a loop, or more emits than max_vertices).
+- gs_invocations run natively (THREADS_PER_PRIM), not through shader::lower_gs_invocations.
+- Output addresses: primitive id 0x040, layer 0x064, viewport 0x068; the fragment program reads primitive id,
+  layer and viewport at 0x060/0x064/0x068 (flat). Output components are limited to 1024 over max_vertices.
+
+Open (parked on branch fermi-gs-wip, not building, not landing): the driver side. That is the GP slot (SP 4:
+SELECT 0x41/0x40 at 0x2100, START_ID, GPR_ALLOC; UNK02EC 0 with a GP, as Mesa's GP_SELECT macro writes),
+pipe-stage indexed state with the GP bind group 3, the primitive check against the program's input type,
+LAYER.USE_GP (0x15cc bit 16) when the last stage writes the layer, layered targets (ARRAY_MODE = first layer +
+layers), stream output and clip distances from the last stage, kPrimsWritten (QUERY_GET 0x05805002), and the
+caps (kPipeFeatGeometry, max_gs_*). After that come the GL 3.3 items (rgb10_a2ui, timer queries).
+
+UNVERIFIED on hardware (no Fermi card here):
+- The GP SPH words above; THREADS_PER_PRIM as the invocation count; R0 holding the final output handle at EXIT;
+  OUT's stream immediate encoding (bits 46-47 = 3, stream at bit 26, as Mesa emitOUT).
+- PFETCH's vertex number in bits 26-41 and a register added from bits 20-25; the order of the invocations' output.
+- Hardware never needing the guard: whether emits past MAX_OUTPUT_VERTS would be dropped by the GPU itself.
+- gl_PrimitiveID in fragment programs without a geometry program.
 
 # Part B: push buffer, 2D class 0x902D, M2MF 0x9039, TIC/TSC
 

@@ -129,6 +129,15 @@ bool msc_write_sector(BlkDev* self, abi::IoRing& /*ring*/, uint64_t sector, cons
     return msc_bot_cmd(d, cdb, 10u, const_cast<char*>(in_buf), static_cast<uint32_t>(len), false);
 }
 
+bool msc_sync(BlkDev* self, abi::IoRing& /*ring*/) {
+    auto* d = reinterpret_cast<UsbMscDev*>(self);
+    const uint8_t cdb[10] = {0x35u}; // SCSI SYNCHRONIZE CACHE(10)
+    if (msc_bot_cmd(d, cdb, 10u, nullptr, 0, true)) return true;
+    const uint8_t why[6] = {0x03u, 0, 0, 0, 18u, 0}; // REQUEST SENSE
+    uint8_t sense[18]{};
+    return msc_bot_cmd(d, why, 6u, sense, sizeof(sense), true) && (sense[2] & 0xFu) == 5u; // does not know it: has no cache
+}
+
 uint32_t rd_be32(const uint8_t* p) {
     return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) | (static_cast<uint32_t>(p[2]) << 8) | p[3];
 }
@@ -169,6 +178,7 @@ BlkDev* open_disk(const abi::UsbDevInfo& info, const usb::UsbMscEndpoint& ep) {
     d->base.max_copy_bytes = 4096u;
     d->base.read_sector = msc_read_sector;
     d->base.write_sector = msc_write_sector;
+    d->base.sync = msc_sync;
     d->base.release = msc_release;
     return &d->base;
 }

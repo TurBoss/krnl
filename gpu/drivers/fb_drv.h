@@ -93,6 +93,9 @@ enum class QueryState : uint8_t { kPending, kReady, kLost };
 struct FbDev {
     const char* name = nullptr;
     bool hw_present = false;
+    // Set by the driver when it gives its ring or channel up (after gpu_reset with ok false), cleared once it has a new
+    // one. Meanwhile gpu-srv asks it for no GPU work and no wait; the pipe hooks stay, as a driver has them from its start.
+    bool hw_lost = false;
     bool hw_2d_accel = false;
     bool hw_3d_accel = false;
     bool hw_dual_tex = false;
@@ -271,7 +274,7 @@ struct FbDev {
     // Compute (abi::kPipeFeatCompute in pipe_caps): st.cs with the stage 2 constants and textures, sbuf and img
     bool (*pipe_dispatch)(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Dispatch& d) = nullptr;
     // Optional: false when the driver cannot execute this resolved draw; gpu-srv then runs it in software
-    // (same conditions as the per-shader fallback).
+    // (same conditions as the per-shader fallback). A pipe_draw it accepted right before comes with Draw::supported.
     bool (*pipe_draw_supported)(FbDev* self, const gpu::pipe::State& st, const gpu::pipe::Draw& draw) = nullptr;
     bool (*pipe_clear)(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Clear& clear) = nullptr;
     // Writes and copies ordered with previously submitted GPU work.
@@ -338,6 +341,8 @@ struct FbDev {
     // needed. One view at a time; false: no view now, gpu-srv copies through a linear BO.
     bool (*color_cpu_begin)(FbDev* self, const ColorSurf& s, const gpu::pipe::Rect& r, bool keep, CpuRows& out) = nullptr;
     void (*color_cpu_end)(FbDev* self, const ColorSurf& s, const gpu::pipe::Rect& r, bool written) = nullptr;
+    // Optional: pixels of r to rows of the CPU that are `pitch` apart, for large reads. False: through a view.
+    bool (*color_read)(FbDev* self, const ColorSurf& s, const gpu::pipe::Rect& r, uint8_t* out, uint32_t pitch) = nullptr;
     // Optional: the 2D engine, if dst or src is tiled; queued in order with other work. Copies handle overlap like memmove
     // or refuse it. False leaves dst alone: not this operation on these surfaces, the pipe takes it.
     bool (*color_2d)(FbDev* self, const ColorOp& op) = nullptr;

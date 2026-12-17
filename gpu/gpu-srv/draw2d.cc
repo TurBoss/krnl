@@ -85,7 +85,7 @@ Context* context(fb::FbDev* dev) {
 }
 
 void wait_idle(fb::FbDev* dev) {
-    if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
+    if (dev->hw_wait_idle && !dev->hw_lost) dev->hw_wait_idle(dev);
 }
 
 // Range of the ring for data no queued command references, aligned to a power of two; 0 when there is no VRAM for it.
@@ -147,7 +147,8 @@ bool is_bytes24(const Surf& s) { return s.info().bpp == 24; }
 uint32_t texels(const Fmt2dInfo& f, uint32_t w) { return f.bpp == 24 ? w * 3 : f.bpp == 1 ? (w + 7) / 8 : w; }
 
 bool target_ok(const fb::FbDev* dev, const Context& c, const Surf& d) {
-    if (!dev->pipe_2d_pitch || !dev->pipe_draw || !(dev->pipe_cpu_upload || dev->pipe_write) || !d.v.in_vram) return false;
+    if (dev->hw_lost || !dev->pipe_2d_pitch || !dev->pipe_draw || !(dev->pipe_cpu_upload || dev->pipe_write) || !d.v.in_vram)
+        return false;
     const uint32_t bytes = pipe::fmt_info(d.info().pipe).bytes, w = texels(d.info(), d.v.width);
     if ((!d.tiled() && (d.v.pitch % dev->pipe_2d_pitch || d.v.pitch % bytes)) || w > c.caps.max_tex_size || d.v.height > c.caps.max_tex_size)
         return false;
@@ -684,7 +685,7 @@ fb::ColorSurf color_of(const Surf& s) {
 
 // The driver's 2D engine, for operations on a tiled surface
 bool engine_2d(fb::FbDev* dev, fb::ColorOp op, const Surf& d, const Surf* s = nullptr) {
-    if (!dev->color_2d || !d.v.in_vram || (s && !s->v.in_vram)) return false;
+    if (dev->hw_lost || !dev->color_2d || !d.v.in_vram || (s && !s->v.in_vram)) return false;
     const fb::ColorSurf dst = color_of(d), src = s ? color_of(*s) : fb::ColorSurf{};
     op.bytes = d.info().bytes(), op.dst = &dst, op.src = s ? &src : nullptr;
     return dev->color_2d(dev, op);

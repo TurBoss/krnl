@@ -141,13 +141,25 @@ struct IrqLine {
     uint32_t fires;
     uint32_t stray; // looks in a row that found no source
     uint64_t stray_tick; // of the first one
+    // MSI source of a PCI function: masked here until claimed, and while its claimants do not look
+    uint8_t msi;           // MsiMask: 0 none
+    bool msi_masked;
+    bool msi_logged;       // the storm was reported
+    bool msi_storm;        // masked for firing while no claimant looked
+    uint8_t msi_bus, msi_slot, msi_func;
+    uint16_t msi_reg;      // mask register (kMsiPerVector) or capability (kMsiEnableOnly)
+    volatile uint32_t* msix_ctrl; // vector control word (kMsiX)
+    uint32_t unserviced;   // fires in msi_tick while every claim was still pending
+    uint64_t msi_tick;
 };
+enum MsiMask : uint8_t { kMsiNone, kMsiPerVector, kMsiEnableOnly, kMsiX };
 kern::Table<IrqLine, 0> g_irq_lines; // by interrupt number, up to the highest one claimed
 kern::Vec<uint32_t> g_held_irqs;     // lines the timer opens after the grace period
 constexpr uint64_t kIrqShareGraceTicks = 2;
 constexpr uint32_t kIrqEarlyPerTick = 32;
 constexpr uint32_t kIrqLookEvery = 64, kIrqStrayLooks = 16; // 1024 interrupts without a source
 constexpr uint64_t kIrqStrayTicks = 100;                    // in this time limit the line
+constexpr uint32_t kIrqMsiStorm = 32; // MSI fires without a claimant looking before the source is held
 
 IrqClaim* irq_claim(uint64_t irq, uint32_t slot) {
     if (irq >= g_irq_lines.size()) return nullptr;
@@ -525,6 +537,32 @@ bool alloc_msi(hal::MsiRoute* out) {
     return false;
 }
 
+// Masks or unmasks an MSI source (kern lock held); config writes are single ECAM accesses on PCIe hosts
+void msi_set_masked(IrqLine& line, bool masked) {
+    if (line.msi == kMsiNone || line.msi_masked == masked) return;
+    line.msi_masked = masked;
+    if (line.msi == kMsiX) {
+        line.msix_ctrl[0] = (line.msix_ctrl[0] & ~1u) | (masked ? 1u : 0u);
+        return;
+    }
+    const uint32_t v = g_hal->pci_read32(line.msi_bus, line.msi_slot, line.msi_func, line.msi_reg);
+    if (line.msi == kMsiPerVector) {
+        g_hal->pci_write32(line.msi_bus, line.msi_slot, line.msi_func, line.msi_reg, masked ? v | 1u : v & ~1u);
+        return;
+    }
+    const uint32_t en = 1u << 16; // MSI Enable: without mask bits interrupts are lost while it is off
+    g_hal->pci_write32(line.msi_bus, line.msi_slot, line.msi_func, line.msi_reg, masked ? v & ~en : v | en);
+}
+
+// The MSI irq of d, masked until a driver claims it; lines that cannot be recorded stay unprotected and open
+void msi_record(const PciDevice& d, uint32_t irq, MsiMask kind, uint16_t reg, volatile uint32_t* msix_ctrl) {
+    if (!g_irq_lines.reserve(irq + 1u)) return;
+    IrqLine& line = g_irq_lines[irq];
+    line.msi = kind, line.msi_masked = line.msi_logged = line.msi_storm = false, line.unserviced = 0;
+    line.msi_bus = d.bus, line.msi_slot = d.slot, line.msi_func = d.func, line.msi_reg = reg, line.msix_ctrl = msix_ctrl;
+    if (line.claims.empty()) msi_set_masked(line, true);
+}
+
 bool pci_configure_msi(PciDevice& d) {
     if (!g_hal->pci_read32 || !g_hal->pci_write32) return false;
     if (d.hdr_type != 0 || d.cls == abi::kPciClassBridge || d.vendor == abi::kPciVendVirtio) {
@@ -569,6 +607,10 @@ bool pci_configure_msi(PciDevice& d) {
         d.cmd = static_cast<uint16_t>(new_cmd);
         d.irq = route.irq;
         d.msi_enabled = 1u;
+        // Mask Bits at cap+0x0C (32-bit address) or cap+0x10 (64-bit)
+        const uint16_t mask_reg = static_cast<uint16_t>(d.msi_cap + (is64 ? 16u : 12u));
+        if (has_pvm && mask_reg <= 0xFCu) msi_record(d, route.irq, kMsiPerVector, mask_reg, nullptr);
+        else msi_record(d, route.irq, kMsiEnableOnly, d.msi_cap, nullptr);
         return true;
     }
     if (d.msix_cap >= 0x40u && d.msix_cap <= 0xF0u && g_hal->map_mmio) {
@@ -593,6 +635,7 @@ bool pci_configure_msi(PciDevice& d) {
             g_hal->pci_write32(d.bus, d.slot, d.func, d.msix_cap, (w0 & 0xFFFFu) | ((mc | (1u << 15)) << 16));
             d.irq = route.irq;
             d.msi_enabled = 1u;
+            msi_record(d, route.irq, kMsiX, 0u, ent + 3);
             return true;
         }
     }
@@ -6175,6 +6218,22 @@ int32_t dequeue_ipc_msg(uint32_t endpoint, hal::VirtAddr dst) {
     return static_cast<int32_t>(sizeof(msg));
 }
 
+bool irq_wake_claims(uint32_t irq, hal::CpuId cpu);
+void msi_log_storm(uint32_t irq, IrqLine& line);
+
+// Opens a line for its claimants: a masked MSI source too, whose interrupts were lost if it had no mask bits
+bool irq_open(uint32_t irq) {
+    if (irq < g_irq_lines.size()) {
+        IrqLine& line = g_irq_lines[irq];
+        if (line.msi_masked && !line.claims.empty()) {
+            msi_set_masked(line, false);
+            if (line.msi_storm && line.msi == kMsiEnableOnly) (void)irq_wake_claims(irq, current_cpu());
+            line.msi_storm = false;
+        }
+    }
+    return g_hal->irq_enable(static_cast<hal::IrqId>(irq));
+}
+
 // Shared lines unmask once every owner serviced its device since the last interrupt, at least those it woke. One
 // that did not wait may have nothing to service: lines open without it, but seldom enough to bound an interrupt storm.
 void irq_unmask_if_serviced(uint32_t irq) {
@@ -6197,7 +6256,7 @@ void irq_unmask_if_serviced(uint32_t irq) {
         }
         ++line.early;
     }
-    g_hal->irq_enable(static_cast<hal::IrqId>(irq));
+    (void)irq_open(irq);
 }
 
 // Opens the held lines whose grace period is over and returns the end of the next one, 0 without any.
@@ -6209,6 +6268,7 @@ uint64_t irq_release_held() {
         if (g_timer_ticks >= grace_end) {
             g_held_irqs.erase(i);
             g_irq_lines[irq].held = false;
+            msi_log_storm(irq, g_irq_lines[irq]);
             irq_unmask_if_serviced(irq);
             continue;
         }
@@ -6969,6 +7029,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                     const uint32_t w0 = g_hal->pci_read32(d.bus, d.slot, d.func, d.msix_cap);
                     g_hal->pci_write32(d.bus, d.slot, d.func, d.msix_cap, w0 & ~(1u << 31));
                 }
+                if (d.irq < g_irq_lines.size()) g_irq_lines[d.irq].msi = kMsiNone, g_irq_lines[d.irq].msi_masked = false;
                 g_hal->msi_free(d.irq);
                 d.msi_enabled = 0;
             }
@@ -7724,6 +7785,7 @@ void release_task_resources(Task& child) {
         kern::Vec<IrqClaim>& claims = g_irq_lines[irq].claims;
         claims.erase(static_cast<size_t>(c - claims.begin()));
         if (pending && !claims.empty()) irq_unmask_if_serviced(irq);
+        if (claims.empty()) msi_set_masked(g_irq_lines[irq], true); // until the next claim
     }
     child.irqs.release();
     {
@@ -10099,7 +10161,7 @@ int32_t handle_irq_claim(Task* t, const abi::Sqe& sqe) {
         g_irq_lines[irq].limited = false;
         log_driver_without_dma(t->pid, irq);
     }
-    return g_hal->irq_enable(irq) ? abi::kErrOk : abi::kErrInval;
+    return irq_open(irq) ? abi::kErrOk : abi::kErrInval;
 }
 
 int32_t handle_irq_poll(Task* t, const abi::Sqe& sqe) {
@@ -11811,13 +11873,40 @@ void irq_look_for_stray(uint32_t irq, IrqLine& line) {
     kwrite(out.c_str());
 }
 
-void on_irq(hal::IrqId irq) {
-    KernLockGuard guard;
-    if (irq >= g_irq_lines.size()) return;
-    g_irq_lines[irq].fire_tick = g_timer_ticks;
-    irq_look_for_stray(irq, g_irq_lines[irq]);
-    const hal::CpuId cpu = current_cpu();
-    const size_t cur = g_per_cpu[cpu].current_idx;
+// An MSI source that keeps firing while no claimant looks is masked and held like a shared line (kern lock held)
+void msi_check_storm(uint32_t irq, IrqLine& line) {
+    if (line.msi == kMsiNone) return;
+    for (const IrqClaim& c : line.claims) {
+        if (!c.pending) {
+            line.unserviced = 0; // a claimant has looked since the last
+            return;
+        }
+    }
+    if (line.msi_tick != g_timer_ticks) {
+        line.msi_tick = g_timer_ticks;
+        line.unserviced = 0;
+    }
+    if (++line.unserviced < kIrqMsiStorm) return;
+    msi_set_masked(line, true);
+    if (line.claims.empty()) return;
+    if (!line.held && !g_held_irqs.push_back(irq)) return msi_set_masked(line, false);
+    line.msi_storm = line.held = true;
+    note_timer_deadline(time_of_tick(line.fire_tick + kIrqShareGraceTicks));
+}
+
+// Reports once that a stormy MSI source is still unserviced when its grace period ends
+void msi_log_storm(uint32_t irq, IrqLine& line) {
+    if (!line.msi_storm || line.msi_logged) return;
+    for (const IrqClaim& c : line.claims) if (!c.pending) return;
+    line.msi_logged = true;
+    kern::String out;
+    out.fmt("[kern] irq %u (%02x:%02x.%u): MSI fires without its driver looking, now opened every %u ms only\n", irq,
+            line.msi_bus, line.msi_slot, line.msi_func, static_cast<uint32_t>(kIrqShareGraceTicks * 10u));
+    kwrite(out.c_str());
+}
+
+// Marks the interrupt pending for every claimant and wakes those waiting for it; true when one should preempt
+bool irq_wake_claims(uint32_t irq, hal::CpuId cpu) {
     bool preempt = false;
     for (IrqClaim& c : g_irq_lines[irq].claims) {
         c.pending = true;
@@ -11831,6 +11920,19 @@ void on_irq(hal::IrqId irq) {
         preempt |= task_eligible_for_cpu(c.slot, cpu) && pick_idle_cpu(t) == kern::CpuSet::kNone;
         kick_idle_cpu_for(c.slot);
     }
+    return preempt;
+}
+
+void on_irq(hal::IrqId irq) {
+    KernLockGuard guard;
+    if (irq >= g_irq_lines.size()) return;
+    IrqLine& line = g_irq_lines[irq];
+    line.fire_tick = g_timer_ticks;
+    irq_look_for_stray(irq, line);
+    msi_check_storm(irq, line);
+    const hal::CpuId cpu = current_cpu();
+    const size_t cur = g_per_cpu[cpu].current_idx;
+    const bool preempt = irq_wake_claims(irq, cpu);
     const bool idle = __atomic_load_n(&g_per_cpu[cpu].idle, __ATOMIC_ACQUIRE) != 0u;
     if (preempt && !idle && cur < g_task_count && makes_way(g_tasks[cur])) schedule_next();
 }
