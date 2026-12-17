@@ -669,11 +669,13 @@ Surf native(const BoView& v) {
 bool is_8888(const Surf& s) { return s.info().bpp == 32 && s.info().r.bits == 8; }
 bool is_xrgb(const Surf& s) { return is_8888(s) && s.info().r.shift == 16; } // channel order of the mono hook
 
+// Not in system pages that the GPU reaches behind it: only pipe operations know those
+bool in_video_memory(const fb::FbDev* dev, const BoView& v) { return v.in_vram && (!dev->vram_bytes || v.vram < dev->vram_bytes); }
 
 // The 32-bit hooks address surfaces by VRAM offset and pixel pitch; a host GPU takes any surface with the
 // display's pitch for the front or back buffer.
 bool hook_ok(const fb::FbDev* dev, const BoView& v) {
-    return v.in_vram && !(v.pitch & 3) && (!dev->pipe_2d_host || host_only(dev, v) || v.pitch / 4 != dev->width);
+    return in_video_memory(dev, v) && !(v.pitch & 3) && (!dev->pipe_2d_host || host_only(dev, v) || v.pitch / 4 != dev->width);
 }
 
 fb::ColorSurf color_of(const Surf& s) {
@@ -704,7 +706,7 @@ bool hw_fill(fb::FbDev* dev, const Surf& d, uint32_t x, uint32_t y, uint32_t w, 
     if (is_8888(d) && !(px >> 24) && dev->hw_fill_rect && hook_ok(dev, d.v) &&
         dev->hw_fill_rect(dev, static_cast<uint32_t>(d.v.vram), d.v.pitch / 4, x, y, w, h, px))
         return true;
-    if (!dev->hw_fill_area) return false;
+    if (!dev->hw_fill_area || !in_video_memory(dev, d.v)) return false;
     if (bytes == 3) // grey levels are equal bytes
         return (px & 0xff) == (px >> 8 & 0xff) && (px & 0xff) == px >> 16 &&
                dev->hw_fill_area(dev, {d.v.vram, d.v.pitch, x * 3, y}, w * 3, h, 1, px & 0xff);
@@ -725,7 +727,7 @@ bool hw_copy(fb::FbDev* dev, const Surf& d, const Surf& s, uint32_t dx, uint32_t
         dev->hw_blit_2d(dev, static_cast<uint32_t>(d.v.vram), static_cast<uint32_t>(s.v.vram), d.v.pitch / 4, dx, dy, sx,
                         sy, w, h))
         return true;
-    if (!dev->hw_copy_area) return false;
+    if (!dev->hw_copy_area || !in_video_memory(dev, d.v) || !in_video_memory(dev, s.v)) return false;
     const uint32_t k = bytes == 3 ? 3 : 1;
     return dev->hw_copy_area(dev, {d.v.vram, d.v.pitch, dx * k, dy}, {s.v.vram, s.v.pitch, sx * k, sy}, w * k, h, bytes / k);
 }
