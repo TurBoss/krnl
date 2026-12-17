@@ -785,6 +785,60 @@ void test_no_attachments(uint32_t n) {
     vkDestroyRenderPass(C.dev, rp, nullptr);
 }
 
+// variableMultisampleRate: pipelines of 1 and 4 samples in one subpass without attachments, each counting its own
+void test_variable_rate() {
+    g_test = "variable-multisample-rate";
+    if (!C.features.variableMultisampleRate) return;
+    check((C.props.limits.framebufferNoAttachmentsSampleCounts & (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT)) ==
+              (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT), "no-attachment sample counts 1 and 4");
+    VkRenderPass rp = make_pass(0, VK_FORMAT_UNDEFINED);
+    VkFramebuffer fb = make_fb(rp, nullptr, 0);
+    VkPipeline p[2];
+    const uint32_t n[2] = {1, 4};
+    for (int i = 0; i < 2; ++i) {
+        PipeDesc pd;
+        pd.vs = G.color_vs, pd.fs = G.color_fs, pd.layout = G.push_layout, pd.rp = rp, pd.targets = 0, pd.samples = n[i];
+        p[i] = make_pipeline(pd);
+    }
+    Vtx* v = reinterpret_cast<Vtx*>(G.vb.map);
+    quad(v, -1, -1, 0, 1, 1, 0, 0);    // left half
+    quad(v + 6, 0, -1, 1, 1, 1, 0, 0); // right half
+    VkQueryPoolCreateInfo qci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+    qci.queryType = VK_QUERY_TYPE_OCCLUSION, qci.queryCount = 3;
+    VkQueryPool qp = VK_NULL_HANDLE;
+    check_vk(vkCreateQueryPool(C.dev, &qci, nullptr, &qp), "occlusion query pool");
+    const VkQueryControlFlags precise = C.features.occlusionQueryPrecise ? VK_QUERY_CONTROL_PRECISE_BIT : 0;
+    begin();
+    vkCmdResetQueryPool(C.cmd, qp, 0, 3);
+    begin_pass(rp, fb, nullptr, 0);
+    bind_vb();
+    push(0, 0, 0, kWhite);
+    // 1, 4 and again 1 sample: the second switch back must not keep the 4
+    const uint32_t first[3] = {0, 6, 0};
+    for (uint32_t q = 0; q < 3; ++q) {
+        vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p[q == 1]);
+        vkCmdBeginQuery(C.cmd, qp, q, precise);
+        vkCmdDraw(C.cmd, 6, 1, first[q], 0);
+        vkCmdEndQuery(C.cmd, qp, q);
+    }
+    vkCmdEndRenderPass(C.cmd);
+    submit();
+    uint64_t s[3] = {};
+    check_vk(vkGetQueryPoolResults(C.dev, qp, 0, 3, sizeof(s), s, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT),
+             "occlusion results");
+    for (uint32_t q = 0; q < 3; ++q) {
+        const uint64_t want = uint64_t{W / 2} * H * (q == 1 ? 4 : 1);
+        char msg[96];
+        snprintf(msg, sizeof(msg), "draw %u with %u samples counts %llu, expected %llu", q, q == 1 ? 4u : 1u,
+                 static_cast<unsigned long long>(s[q]), static_cast<unsigned long long>(want));
+        check(precise ? s[q] == want : s[q] > 0, msg);
+    }
+    vkDestroyQueryPool(C.dev, qp, nullptr);
+    for (VkPipeline x : p) vkDestroyPipeline(C.dev, x, nullptr);
+    vkDestroyFramebuffer(C.dev, fb, nullptr);
+    vkDestroyRenderPass(C.dev, rp, nullptr);
+}
+
 // Cull distances: a primitive with one negative at all its vertices is dropped, one crossing zero is drawn
 // whole; 3 clip and 5 cull distances together, the FS reads them
 void test_cull_distance() {
@@ -4707,9 +4761,11 @@ void test_compute_exchange() {
     }
 }
 
-void test_compute_formats() {
-    g_test = "compute-formats";
+// unknown: the shader declares no formats, the views decide (shaderStorageImageRead/WriteWithoutFormat)
+void test_compute_formats(bool unknown) {
+    g_test = unknown ? "compute-formats-unknown" : "compute-formats";
     if (!g_compute || C.props.limits.maxPerStageDescriptorStorageImages < 7) return;
+    if (unknown && !(C.features.shaderStorageImageReadWithoutFormat && C.features.shaderStorageImageWriteWithoutFormat)) return;
     constexpr uint32_t kImages = 7;
     const VkFormat fmts[kImages] = {VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R8G8B8A8_SNORM,
                                     VK_FORMAT_R32_SFLOAT,          VK_FORMAT_R16G16B16A16_SINT,   VK_FORMAT_R8G8B8A8_UINT,
@@ -4723,7 +4779,8 @@ void test_compute_formats() {
         t[k] = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     }
     t[kImages] = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    CsPipe c = make_cs(kSpv_imgfmt_comp, sizeof(kSpv_imgfmt_comp), t, kImages + 1, 8);
+    CsPipe c = unknown ? make_cs(kSpv_imgnofmt_comp, sizeof(kSpv_imgnofmt_comp), t, kImages + 1, 8)
+                       : make_cs(kSpv_imgfmt_comp, sizeof(kSpv_imgfmt_comp), t, kImages + 1, 8);
     // rows read back per dispatch: the buffer stays within maxStorageBufferRange
     const uint32_t row_bytes = W * kImages * 16, max_rows = C.props.limits.maxStorageBufferRange / row_bytes;
     const uint32_t rows = max_rows < H ? max_rows : H;
@@ -5817,6 +5874,7 @@ extern "C" int main() { // krnl libc entry
         test_draw();
     test_no_attachments(1);
     test_no_attachments(4);
+    test_variable_rate();
     test_cull_distance();
         test_depth_stencil();
         test_depth_bounds();
@@ -5863,7 +5921,8 @@ extern "C" int main() { // krnl libc entry
         test_compute_groups();
         test_compute_texel_buffer();
         test_compute_exchange();
-        test_compute_formats();
+        test_compute_formats(false);
+        test_compute_formats(true);
         test_compute_packed_formats();
         test_compute_gather();
         test_compute_scratch();
