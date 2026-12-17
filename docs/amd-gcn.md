@@ -257,6 +257,19 @@ counts as a vec4 of the GSVS stride), 32 inputs and 32 outputs.
   - The copy shader is a VS reading input i component c at v0 * 4 + (i * 4 + c) * max_vertices * 64
     from the GSVS ring in its own vertex table. It is built from the GS outputs only (GcnGsInfo) and
     carries the stream output: its variants come from that list, not from a serialized module.
+- **Vertex streams** (max_vertex_streams 4, as radeonsi si_shader_gs and ac_nir_create_gs_copy_shader):
+  - Every stream the GS emits to holds all outputs. A GS lane's region of a stream is
+    components * max_vertices dwords, and the streams follow one another (RING_OFFSET_n, GSVS_RING_ITEMSIZE
+    the sum, GS_VERT_ITEMSIZE_n components of each stream used).
+  - The GS table holds one GSVS V# per stream, at the stream's region of a wave. EMIT and CUT of stream n
+    carry n in message bits 8-9, each stream with its own vertex count.
+  - The copy shader takes the stream of its wave from streamout config bits 24-25 when it writes stream
+    output. VGPR0 already points into that stream's region. Buffers of other streams store nothing, and
+    waves of streams above 0 end without exports.
+  - VGT_STRMOUT_CONFIG enables all four streams with RAST_STREAM 0, and VGT_STRMOUT_BUFFER_CONFIG the
+    buffers of each stream. Primitive queries of stream n sample SAMPLE_STREAMOUTSTATS1..3.
+  - A vertex shader that writes no position (in front of a GS that makes its own vertices) exports
+    (0, 0, 0, 1).
 - **VGT state:** GS_MODE SCENARIO_G with CUT_MODE by max_vertices and ES/GS_WRITE_OPTIMIZE;
   GS_PER_ES 128, ES_PER_GS 64, GS_PER_VS 2; ESGS_RING_ITEMSIZE slots * 4, GSVS_RING_ITEMSIZE and
   RING_OFFSET_1..3 components * max_vertices, GS_VERT_ITEMSIZE components, GS_MAX_VERT_OUT,
