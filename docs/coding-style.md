@@ -47,6 +47,14 @@ Every component (kernel, HAL, servers, libraries and all drivers, including GPU 
 - **Constants & namespaces**: Prefer `constexpr` over `#define` in C++ code; keep file-local helpers in anonymous `namespace { ... }`.
 - **Zero warnings**: All 8 architectures (`riscv64`, `aarch64`, `x86`, `x86_64`, `ppc`, `ppc64`, `mips64`, `sparc64`) must compile cleanly with `-Wall -Wextra -Werror`.
 
+## Small Code, Shared Between Components
+Decided by the maintainer on 2026-12-17, for the kernel, servers, libraries, compilers and drivers.
+- **Design and build minimal code**: Solve the task with the least code that is complete and correct. No layers, options or abstractions without a present use, and no code kept for later. When a change replaces something, the old code goes in the same change.
+- **Share instead of copying**: Common algorithms, compiler passes, support code and glue exist once and are used by the drivers of all vendors and by other components. Look for an existing version first, and extend it rather than writing a second one.
+- **Where shared code lives**: `gpu/core/` for everything independent of the vendor (shader IR and its passes, formats, allocators, software paths), `gpu/drivers/common/` for what several drivers use, `gpu/drivers/<vendor>-common/` for one vendor, `user/common/` for servers. A driver's own directory only has what is specific to its hardware: registers, command and instruction encodings, limits.
+- **Move code up with its second user**: When a second driver needs something, move it to the shared place in that change and convert the first user. Differences between chips are data (tables, capabilities), not copies of functions.
+- **Shared code stays neutral**: No special cases for one vendor in it, and no sharing that makes both sides more complicated than two short versions would be.
+
 ## Memory, Buffers & Dynamic Scaling
 - **Avoid statically sized buffers**: Do not bake large fixed-size arrays (e.g. static `.bss` ring buffers, socket/RPC buffers, caches, or formatted-string scratch buffers) into the kernel, servers, or drivers.
 - **Scale dynamically to system resources & hardware capabilities**: Size DMA/descriptor rings, I/O windows, block/page caches, and SHM/socket buffers dynamically at runtime using `kMap` / `kDmaAlloc` / `kShmCreate` (or `kern::String` / dynamic allocators) based on available system RAM, `user_vsize`, and queried hardware capabilities (e.g., NIC/NVMe/VirtIO/AHCI queue depths, maximum transfer sizes, and negotiated protocol limits) rather than hardcoded compile-time constants.

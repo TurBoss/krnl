@@ -367,9 +367,9 @@ and depth buffers got system pages, each draw to a renderbuffer failed with GL_I
 renderbuffers with a depth buffer have no wrong texel on the Air, also while the program holds 1792 MiB more, and `fbsuite`, `glsuite` and `gltest`
 pass while another client keeps the pool full.
 
-Open: that client's blits of 2048×2048 RGBA32F take 13.2 ms each, the ring holds about 2000 of them, and the GPU finishes them
-although the client is dead. The first allocation of the next client, which is cleared, then waited 26 to 28 s in `gpu_idle()`, and
-gpu-srv answered nobody meanwhile. The server has no limit for the time of the work that one client may queue.
+That client's blits of 2048×2048 RGBA32F take 13.2 ms each on the Surface and the ring holds about 2000 of them, so the server once
+answered nobody for 26 to 28 s. It now limits the unfinished work of each client, see "Unfinished work of a client" in
+`docs/gpu-3d-interface.md`: the next client after such a kill waits 0.1 s.
 
 ## 3D on Sandy Bridge (`render_state60.cc`)
 
