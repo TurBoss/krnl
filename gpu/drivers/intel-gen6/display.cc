@@ -245,6 +245,17 @@ bool display_make_linear(Device& d, uint32_t fb) {
     return true;
 }
 
+// How the firmware, or an earlier instance, left swizzling, memory channels and fences
+void tiling_log(const Device& d) {
+    d.log("tiling: control ", d.rd(reg::kTileCtl), " arbiter mode ", d.rd(reg::kArbMode));
+    d.log("tiling: display arbiter ", d.rd(reg::kArbCtl));
+    d.log("tiling: memory channels ", d.rd(reg::kDimmC0), " ", d.rd(reg::kDimmC1));
+    for (uint32_t i = 0; i < fence_count(d); ++i) {
+        const uint32_t lo = d.rd(reg::kFenceLo + i * 8);
+        if (lo & reg::kFenceValid) d.log("tiling: fence ", lo, " ", d.rd(reg::kFenceHi + i * 8));
+    }
+}
+
 // An earlier instance of the driver may have left another surface and the cursor on, in memory that is gone.
 bool display_take(Device& d, uint32_t fb) {
     if (!d.snb() && !d.hsw()) return d.fail("display: needs a Sandy Bridge or Haswell display engine");

@@ -222,7 +222,10 @@ struct PushBlock {
 };
 
 struct PipeDesc {
-    VkShaderModule vs = VK_NULL_HANDLE, fs = VK_NULL_HANDLE, gs = VK_NULL_HANDLE;
+    VkShaderModule vs = VK_NULL_HANDLE, fs = VK_NULL_HANDLE, gs = VK_NULL_HANDLE, tcs = VK_NULL_HANDLE, tes = VK_NULL_HANDLE;
+    uint32_t patch = 3; // vertices, with tessellation shaders
+    VkCullModeFlags cull = VK_CULL_MODE_NONE;
+    VkFrontFace front = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkRenderPass rp = VK_NULL_HANDLE;
     uint32_t subpass = 0, targets = 1;
@@ -251,11 +254,16 @@ struct PipeDesc {
 };
 
 VkPipeline make_pipeline(const PipeDesc& d) {
-    VkPipelineShaderStageCreateInfo st[3]{};
-    for (int i = 0; i < 3; ++i) st[i].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, st[i].pName = "main";
+    VkPipelineShaderStageCreateInfo st[5]{};
+    uint32_t nst = 2;
+    for (int i = 0; i < 5; ++i) st[i].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, st[i].pName = "main";
     st[0].stage = VK_SHADER_STAGE_VERTEX_BIT, st[0].module = d.vs;
     st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT, st[1].module = d.fs, st[1].pSpecializationInfo = d.fs_spec;
-    st[2].stage = VK_SHADER_STAGE_GEOMETRY_BIT, st[2].module = d.gs;
+    if (d.gs) st[nst].stage = VK_SHADER_STAGE_GEOMETRY_BIT, st[nst++].module = d.gs;
+    if (d.tcs) st[nst].stage = VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, st[nst++].module = d.tcs;
+    if (d.tes) st[nst].stage = VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, st[nst++].module = d.tes;
+    VkPipelineTessellationStateCreateInfo ts{VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO};
+    ts.patchControlPoints = d.patch;
     const VkVertexInputBindingDescription bind[2] = {{0, d.color_input ? uint32_t{sizeof(Vtx)} : 8u, VK_VERTEX_INPUT_RATE_VERTEX},
                                                      {1, 24, VK_VERTEX_INPUT_RATE_INSTANCE}};
     const VkVertexInputAttributeDescription attr[2] = {{0, 0, VK_FORMAT_R32G32_SFLOAT, 0}, {1, 0, d.color_fmt, 8}};
@@ -273,7 +281,7 @@ VkPipeline make_pipeline(const PipeDesc& d) {
     vps.viewportCount = vps.scissorCount = d.nviewports;
     vps.pViewports = d.viewports ? d.viewports : &vp, vps.pScissors = d.scissors ? d.scissors : &sc;
     VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
-    rs.polygonMode = VK_POLYGON_MODE_FILL, rs.cullMode = VK_CULL_MODE_NONE, rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rs.polygonMode = VK_POLYGON_MODE_FILL, rs.cullMode = d.cull, rs.frontFace = d.front;
     rs.lineWidth = 1.0f;
     rs.depthBiasEnable = d.depth_bias, rs.depthBiasConstantFactor = d.bias_constant;
     VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
@@ -306,7 +314,7 @@ VkPipeline make_pipeline(const PipeDesc& d) {
     VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
     dy.dynamicStateCount = ndyn, dy.pDynamicStates = dyn;
     VkGraphicsPipelineCreateInfo ci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
-    ci.stageCount = d.gs ? 3 : 2, ci.pStages = st, ci.pVertexInputState = &vi, ci.pInputAssemblyState = &ia, ci.pViewportState = &vps;
+    ci.stageCount = nst, ci.pStages = st, ci.pTessellationState = d.tes ? &ts : nullptr, ci.pVertexInputState = &vi, ci.pInputAssemblyState = &ia, ci.pViewportState = &vps;
     ci.pRasterizationState = &rs, ci.pMultisampleState = &ms, ci.pDepthStencilState = &ds, ci.pColorBlendState = &cb;
     ci.pDynamicState = &dy, ci.layout = d.layout, ci.renderPass = d.rp, ci.subpass = d.subpass;
     VkPipeline p = VK_NULL_HANDLE;
@@ -3742,6 +3750,350 @@ void test_geometry() {
     test_gs_layers();
 }
 
+// --- Tessellation ---
+
+void test_tess_limits() {
+    g_test = "tessellation-limits";
+    const VkPhysicalDeviceLimits& l = C.props.limits;
+    check(l.maxTessellationGenerationLevel >= 64 && l.maxTessellationPatchSize >= 32, "levels >= 64, patches of 32 vertices");
+    check(l.maxTessellationControlPerVertexInputComponents >= 64 && l.maxTessellationControlPerVertexOutputComponents >= 64,
+          "control components >= 64");
+    check(l.maxTessellationControlPerPatchOutputComponents >= 120, "patch components >= 120");
+    check(l.maxTessellationControlTotalOutputComponents >= 2048, "total control components >= 2048");
+    check(l.maxTessellationEvaluationInputComponents >= 64 && l.maxTessellationEvaluationOutputComponents >= 64,
+          "evaluation components >= 64");
+}
+
+struct TessRun {
+    GsDraw g;
+    VkPipelineLayout layout;
+    VkShaderModule vs, tcs, fs;
+};
+
+// One draw of nv vertices in patches of four with the levels outer[4], inner[2]
+void tess_draw(const TessRun& t, VkPipeline p, const float* levels, uint32_t nv, Rgba* px) {
+    gs_begin(t.g, p);
+    vkCmdPushConstants(C.cmd, t.layout, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, 0, 24, levels);
+    vkCmdDraw(C.cmd, nv, 1, 0, 0);
+    gs_end(t.g, px);
+}
+
+void fill_quad(float lo, float hi, const float* rgb, Vtx* v) {
+    const float at[4][2] = {{lo, lo}, {hi, lo}, {hi, hi}, {lo, hi}};
+    for (uint32_t i = 0; i < 4; ++i) v[i] = {at[i][0] / 16 - 1, at[i][1] / 16 - 1, rgb[0], rgb[1], rgb[2], 1};
+}
+
+// Every domain point of quads and triangles as a pixel, where integral levels put it on one
+void test_tess_points(const TessRun& t) {
+    struct Case {
+        const uint32_t* code;
+        size_t size;
+        const char* name;
+        float level[6];
+        uint32_t points; // distinct domain points
+    };
+    static constexpr Case kCases[] = {
+        {kSpv_tess_pt_quad_tese, sizeof(kSpv_tess_pt_quad_tese), "tessellation-quads-equal", {6, 3, 2, 4, 4, 3}, 6 + 3 + 2 + 4 + 6},
+        {kSpv_tess_pt_quad_tese, sizeof(kSpv_tess_pt_quad_tese), "tessellation-quads-rounded", {5.2f, 2.5f, 1.1f, 3.9f, 3.1f, 2.01f}, 21},
+        {kSpv_tess_pt_odd_tese, sizeof(kSpv_tess_pt_odd_tese), "tessellation-quads-odd", {3, 1, 3, 3, 3, 3}, 3 + 1 + 3 + 3 + 4},
+        {kSpv_tess_pt_even_tese, sizeof(kSpv_tess_pt_even_tese), "tessellation-quads-even", {6, 4, 2, 2, 4, 6}, 6 + 4 + 2 + 2 + 15},
+        {kSpv_tess_pt_tri_tese, sizeof(kSpv_tess_pt_tri_tese), "tessellation-triangles", {4, 4, 4, 4, 4, 4}, 12 + 6 + 1},
+        {kSpv_tess_pt_tri_tese, sizeof(kSpv_tess_pt_tri_tese), "tessellation-triangles-outer", {2, 6, 3, 0, 1, 0}, 2 + 6 + 3 + 1},
+        {kSpv_tess_pt_tri_tese, sizeof(kSpv_tess_pt_tri_tese), "tessellation-dropped", {4, 0, 4, 4, 4, 4}, 0},
+    };
+    for (const Case& k : kCases) {
+        g_test = k.name;
+        VkShaderModule te = module(k.code, k.size);
+        PipeDesc pd;
+        pd.vs = t.vs, pd.tcs = t.tcs, pd.tes = te, pd.fs = t.fs, pd.layout = t.layout, pd.rp = t.g.rp;
+        pd.topo = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST, pd.patch = 4;
+        VkPipeline p = make_pipeline(pd);
+        Rgba px[W * H];
+        tess_draw(t, p, k.level, 4, px);
+        const bool tri = k.code == kSpv_tess_pt_tri_tese;
+        uint32_t lit = 0, off = 0, edge[3] = {}; // pixels on u = 0, v = 0 and w = 0 or u = 1
+        for (uint32_t y = 0; y < H; ++y)
+            for (uint32_t x = 0; x < W; ++x) {
+                const Rgba& c = px[y * W + x];
+                if (!c.r && !c.g && !c.b) continue;
+                const int i = static_cast<int>(x) - 4, j = static_cast<int>(y) - 4;
+                ++lit, edge[0] += !i, edge[1] += !j, edge[2] += tri ? i + j == 24 : i == 24;
+                const int w = tri ? 24 - i - j : 0;
+                const bool in = i >= 0 && j >= 0 && i <= 24 && j <= 24 && w >= 0;
+                // the pixel nearest to the point, half a pixel away from it at most
+                off += !in || !near(c.r, static_cast<uint8_t>(i * 255 / 24), 6) || !near(c.g, static_cast<uint8_t>(j * 255 / 24), 6) ||
+                       !near(c.b, static_cast<uint8_t>(w * 255 / 24), 11);
+            }
+        // (0, 0) itself is black for quads
+        const uint32_t want = k.points && !tri ? k.points - 1 : k.points;
+        char msg[96];
+        snprintf(msg, sizeof(msg), "%u points, not %u; %u with a wrong coordinate", lit, want, off);
+        check(lit == want && !off, msg);
+        if (k.points) {
+            auto up = [](float f) { return static_cast<uint32_t>(f) + (f > static_cast<float>(static_cast<uint32_t>(f))); };
+            const uint32_t o = !tri;
+            snprintf(msg, sizeof(msg), "%u, %u and %u points on the outer edges", edge[0] + o, edge[1] + o, edge[2]);
+            check(edge[0] + o == up(k.level[0]) + 1 && edge[1] + o == up(k.level[1]) + 1 && edge[2] == up(k.level[2]) + 1, msg);
+        }
+        if (k.code == kSpv_tess_pt_quad_tese) {
+            expect_px(px, W, 8, 28, {0, 0, 0, 255}); // the edge v = 1 has 4 segments, not 6
+            expect_px(px, W, 10, 28, {64, 255, 0, 255}, 1);
+            expect_px(px, W, 10, 12, {64, 85, 0, 255}, 1); // inner points (1, 1) and (3, 2)
+            expect_px(px, W, 22, 20, {191, 170, 0, 255}, 1);
+            expect_px(px, W, 28, 16, {255, 128, 0, 255}, 1);
+        }
+        vkDestroyPipeline(C.dev, p, nullptr);
+        vkDestroyShaderModule(C.dev, te, nullptr);
+    }
+}
+
+// Triangles with fractional levels cover each pixel of the patch once, and face as the vertex order says
+void test_tess_fill(const TessRun& t) {
+    struct Case {
+        const uint32_t* code;
+        size_t size;
+        const char* name;
+        bool cw; // a patch with corners in clockwise order on the screen
+    };
+    static constexpr Case kCases[] = {
+        {kSpv_tess_fill_tri_tese, sizeof(kSpv_tess_fill_tri_tese), "tessellation-fill-triangles", false},
+        {kSpv_tess_fill_quad_tese, sizeof(kSpv_tess_fill_quad_tese), "tessellation-fill-quads", true},
+    };
+    static constexpr float kLevels[][6] = {{1, 1, 1, 1, 1, 1}, {3.3f, 7.9f, 2.2f, 5, 4.4f, 9.1f}, {64, 17.5f, 33, 2, 21, 64}, {1, 12, 5, 1, 1, 1.5f}};
+    for (const Case& k : kCases) {
+        g_test = k.name;
+        VkShaderModule te = module(k.code, k.size);
+        const bool tri = k.code == kSpv_tess_fill_tri_tese;
+        PipeDesc pd;
+        pd.vs = t.vs, pd.tcs = t.tcs, pd.tes = te, pd.fs = t.fs, pd.layout = t.layout, pd.rp = t.g.rp;
+        pd.topo = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST, pd.patch = 4;
+        pd.blend = true, pd.dst = VK_BLEND_FACTOR_ONE;
+        pd.cull = VK_CULL_MODE_BACK_BIT, pd.front = k.cw ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        VkPipeline front = make_pipeline(pd);
+        pd.cull = VK_CULL_MODE_FRONT_BIT;
+        VkPipeline back = make_pipeline(pd);
+        const float rgb[3] = {80 / 255.0f, 40 / 255.0f, 20 / 255.0f};
+        Vtx v[4];
+        fill_quad(4, 28, rgb, v);
+        if (tri) { // (u, v) = (1, 0), (0, 1), (0, 0): the x axis is u and y is v
+            const Vtx o = v[0], x = v[1], y = v[3];
+            v[0] = x, v[1] = y, v[2] = o;
+        }
+        memcpy(G.vb.map, v, sizeof(v));
+        for (const auto& lv : kLevels) {
+            Rgba px[W * H];
+            tess_draw(t, front, lv, 4, px);
+            uint32_t bad = 0;
+            for (uint32_t y = 0; y < H; ++y)
+                for (uint32_t x = 0; x < W; ++x) {
+                    if (tri && x + y == 31) continue; // centres on the long edge
+                    const bool in = x >= 4 && y >= 4 && x < 28 && y < 28 && (!tri || x + y < 31);
+                    const Rgba& c = px[y * W + x];
+                    bad += in ? !near(c.r, 80, 1) || !near(c.g, 40, 1) || !near(c.b, 20, 1) : c.r || c.g || c.b;
+                }
+            char msg[64];
+            snprintf(msg, sizeof(msg), "%u pixels wrong with levels %.1f, %.1f, ...", bad, static_cast<double>(lv[0]), static_cast<double>(lv[1]));
+            check(!bad, msg);
+            tess_draw(t, back, lv, 4, px);
+            bad = 0;
+            for (const Rgba& c : px) bad += c.r != 0;
+            check(!bad, "triangles with the wrong vertex order");
+        }
+        vkDestroyPipeline(C.dev, front, nullptr);
+        vkDestroyPipeline(C.dev, back, nullptr);
+        vkDestroyShaderModule(C.dev, te, nullptr);
+    }
+}
+
+void test_tess_lines(const TessRun& t) {
+    g_test = "tessellation-isolines";
+    VkShaderModule te = MODULE(kSpv_tess_lines_tese);
+    PipeDesc pd;
+    pd.vs = t.vs, pd.tcs = t.tcs, pd.tes = te, pd.fs = t.fs, pd.layout = t.layout, pd.rp = t.g.rp;
+    pd.topo = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST, pd.patch = 4;
+    VkPipeline p = make_pipeline(pd);
+    const float level[6] = {4, 3, 0, 0, 0, 0};
+    Rgba px[W * H];
+    tess_draw(t, p, level, 4, px);
+    for (uint32_t i = 0; i < 4; ++i) {
+        const uint8_t g = static_cast<uint8_t>(i * 64);
+        expect_px(px, W, 5, 4 + 6 * i, {255, g, 255, 255}, 1);
+        expect_px(px, W, 16, 4 + 6 * i, {255, g, 255, 255}, 1);
+        expect_px(px, W, 26, 4 + 6 * i, {255, g, 255, 255}, 1);
+        expect_px(px, W, 16, 7 + 6 * i, {0, 0, 0, 255});
+    }
+    expect_px(px, W, 16, 28, {0, 0, 0, 255}); // no line at v = 1
+    vkDestroyPipeline(C.dev, p, nullptr);
+    vkDestroyShaderModule(C.dev, te, nullptr);
+}
+
+// Outputs read after barriers, patch outputs, uniform buffers of both stages, an indexed draw of several patches
+void test_tess_patch(const TessRun& t) {
+    g_test = "tessellation-patch-data";
+    VkShaderModule tc = MODULE(kSpv_tess_patch_tesc), te = MODULE(kSpv_tess_patch_tese);
+    const VkDescriptorSetLayoutBinding lb[2] = {
+        {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, nullptr}};
+    VkDescriptorSetLayoutCreateInfo lci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    lci.bindingCount = 2, lci.pBindings = lb;
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    vkCreateDescriptorSetLayout(C.dev, &lci, nullptr, &dsl);
+    VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    plci.setLayoutCount = 1, plci.pSetLayouts = &dsl;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    vkCreatePipelineLayout(C.dev, &plci, nullptr, &layout);
+    const VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2};
+    VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    pci.maxSets = 1, pci.poolSizeCount = 1, pci.pPoolSizes = &ps;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    vkCreateDescriptorPool(C.dev, &pci, nullptr, &pool);
+    VkDescriptorSetAllocateInfo sai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    sai.descriptorPool = pool, sai.descriptorSetCount = 1, sai.pSetLayouts = &dsl;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    check_vk(vkAllocateDescriptorSets(C.dev, &sai, &set), "vkAllocateDescriptorSets");
+    Buf ub = make_buffer(512, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT), ib = make_buffer(64, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+    const float level[4] = {5, 5, 5, 5}, scale[4] = {0.5f, 1, 1, 1};
+    memcpy(ub.map, level, 16), memcpy(static_cast<uint8_t*>(ub.map) + 256, scale, 16);
+    const VkDescriptorBufferInfo bi[2] = {{ub.buf, 0, 16}, {ub.buf, 256, 16}};
+    VkWriteDescriptorSet w[2];
+    for (uint32_t i = 0; i < 2; ++i) {
+        w[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w[i].dstSet = set, w[i].dstBinding = i, w[i].descriptorCount = 1, w[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        w[i].pBufferInfo = &bi[i];
+    }
+    vkUpdateDescriptorSets(C.dev, 2, w, 0, nullptr);
+    PipeDesc pd;
+    pd.vs = t.vs, pd.tcs = tc, pd.tes = te, pd.fs = t.fs, pd.layout = layout, pd.rp = t.g.rp;
+    pd.topo = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST, pd.patch = 3;
+    VkPipeline p = make_pipeline(pd);
+    Vtx v[9] = {{-1, -1, 1, 0, 0, 1}, {0, -1, 0, 1, 0, 1}, {1, -1, 1, 1, 0, 1}, {-1, 0, 1, 0, 0, 1}, {0, 0, 0, 1, 0, 1}, {1, 0, 1, 1, 0, 1}};
+    memcpy(G.vb.map, v, sizeof(v));
+    // three triangles and an incomplete patch
+    const uint16_t idx[11] = {0, 1, 3, 4, 3, 1, 5, 4, 2, 0, 1};
+    memcpy(ib.map, idx, sizeof(idx));
+    gs_begin(t.g, p);
+    vkCmdBindDescriptorSets(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
+    vkCmdBindIndexBuffer(C.cmd, ib.buf, 0, VK_INDEX_TYPE_UINT16);
+    vkCmdDrawIndexed(C.cmd, 11, 1, 0, 0, 0);
+    Rgba px[W * H];
+    gs_end(t.g, px);
+    expect_px(px, W, 4, 4, {128, 0, 0, 255}, 1);   // colour of vertex 0
+    expect_px(px, W, 12, 12, {128, 0, 1, 255}, 1); // patch 1, its second index is vertex 3
+    expect_px(px, W, 26, 11, {128, 255, 2, 255}, 1); // patch 2, its third index is vertex 2
+    expect_px(px, W, 17, 1, {0, 0, 0, 255});
+    expect_px(px, W, 8, 24, {0, 0, 0, 255});
+    vkDestroyPipeline(C.dev, p, nullptr);
+    free_buffer(ub), free_buffer(ib);
+    vkDestroyDescriptorPool(C.dev, pool, nullptr);
+    vkDestroyPipelineLayout(C.dev, layout, nullptr);
+    vkDestroyDescriptorSetLayout(C.dev, dsl, nullptr);
+    vkDestroyShaderModule(C.dev, tc, nullptr);
+    vkDestroyShaderModule(C.dev, te, nullptr);
+}
+
+// Patches of 32 vertices, 64 components of every kind, level 64
+void test_tess_big(const TessRun& t) {
+    g_test = "tessellation-limits-used";
+    VkShaderModule m[3] = {MODULE(kSpv_tess_big_vert), MODULE(kSpv_tess_big_tesc), MODULE(kSpv_tess_big_tese)};
+    PipeDesc pd;
+    pd.vs = m[0], pd.tcs = m[1], pd.tes = m[2], pd.fs = t.fs, pd.layout = t.layout, pd.rp = t.g.rp;
+    pd.topo = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST, pd.patch = 32;
+    VkPipeline p = make_pipeline(pd);
+    gs_begin(t.g, p);
+    vkCmdDraw(C.cmd, 128, 1, 0, 0);
+    Rgba px[W * H];
+    gs_end(t.g, px);
+    uint32_t bad = 0;
+    for (uint32_t y = 0; y < H; ++y)
+        for (uint32_t x = 0; x < W; ++x) bad += px[y * W + x].r || px[y * W + x].g != 64 + y / 8 * 16;
+    char msg[48];
+    snprintf(msg, sizeof(msg), "%u pixels wrong", bad);
+    check(!bad, msg);
+    vkDestroyPipeline(C.dev, p, nullptr);
+    for (VkShaderModule x : m) vkDestroyShaderModule(C.dev, x, nullptr);
+}
+
+void test_tess_geometry(const TessRun& t) {
+    g_test = "tessellation-geometry";
+    VkShaderModule te = MODULE(kSpv_tess_fill_quad_tese), gs = MODULE(kSpv_tess_quad_geom);
+    PipeDesc pd;
+    pd.vs = t.vs, pd.tcs = t.tcs, pd.tes = te, pd.gs = gs, pd.fs = t.fs, pd.layout = t.layout, pd.rp = t.g.rp;
+    pd.topo = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST, pd.patch = 4;
+    VkPipeline p = make_pipeline(pd);
+    Vtx v[12];
+    const float rgb[3][3] = {{1, 0, 0}, {0, 1, 0}, {1, 1, 0}}, at[4] = {2, 10, 18, 26};
+    for (uint32_t i = 0; i < 3; ++i) fill_quad(at[i], at[i + 1], rgb[i], v + 4 * i);
+    memcpy(G.vb.map, v, sizeof(v));
+    const float level[6] = {2, 2, 2, 2, 2, 2};
+    Rgba px[W * H];
+    tess_draw(t, p, level, 12, px);
+    uint32_t bad = 0;
+    for (uint32_t y = 0; y < H; ++y)
+        for (uint32_t x = 0; x < W; ++x) {
+            const Rgba& c = px[y * W + x];
+            const uint32_t i = x >= 2 && x < 26 && y >= 2 && y < 26 && (x - 2) / 8 == (y - 2) / 8 ? (x - 2) / 8 : 3;
+            bad += i < 3 ? c.r != rgb[i][0] * 255 || c.g != rgb[i][1] * 255 || c.b != i : c.r || c.g || c.b;
+        }
+    char msg[48];
+    snprintf(msg, sizeof(msg), "%u pixels wrong", bad);
+    check(!bad, msg);
+    vkDestroyPipeline(C.dev, p, nullptr);
+    vkDestroyShaderModule(C.dev, te, nullptr);
+    vkDestroyShaderModule(C.dev, gs, nullptr);
+}
+
+// The size and the clip distance an evaluation shader writes, for points
+void test_tess_point_size(const TessRun& t) {
+    g_test = "tessellation-point-size";
+    if (!C.features.shaderTessellationAndGeometryPointSize || !C.features.shaderClipDistance || C.props.limits.pointSizeRange[1] < 4) return;
+    VkShaderModule te = MODULE(kSpv_tess_size_tese);
+    PipeDesc pd;
+    pd.vs = t.vs, pd.tcs = t.tcs, pd.tes = te, pd.fs = t.fs, pd.layout = t.layout, pd.rp = t.g.rp;
+    pd.topo = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST, pd.patch = 4;
+    VkPipeline p = make_pipeline(pd);
+    const float level[6] = {1, 1, 1, 1, 1, 1};
+    Rgba px[W * H];
+    tess_draw(t, p, level, 4, px);
+    uint32_t lit = 0;
+    for (const Rgba& c : px) lit += c.b == 255;
+    char msg[48];
+    snprintf(msg, sizeof(msg), "%u pixels of 3 points", lit);
+    check(lit == 48, msg);
+    expect_px(px, W, 6, 6, {0, 0, 255, 255});
+    expect_px(px, W, 9, 9, {0, 0, 255, 255});
+    expect_px(px, W, 25, 6, {255, 0, 255, 255});
+    expect_px(px, W, 6, 25, {0, 255, 255, 255});
+    expect_px(px, W, 24, 24, {0, 0, 0, 255});
+    vkDestroyPipeline(C.dev, p, nullptr);
+    vkDestroyShaderModule(C.dev, te, nullptr);
+}
+
+void test_tessellation() {
+    if (!C.features.tessellationShader) {
+        printf("[vksuite] no tessellation shaders\n");
+        return;
+    }
+    test_tess_limits();
+    TessRun t;
+    t.g = make_gs_draw();
+    const VkPushConstantRange pcr{VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, 0, 24};
+    VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    plci.pushConstantRangeCount = 1, plci.pPushConstantRanges = &pcr;
+    vkCreatePipelineLayout(C.dev, &plci, nullptr, &t.layout);
+    t.vs = MODULE(kSpv_gs_adj_vert), t.tcs = MODULE(kSpv_tess_levels_tesc), t.fs = MODULE(kSpv_gs_color_frag);
+    test_tess_points(t);
+    test_tess_fill(t);
+    test_tess_lines(t);
+    test_tess_patch(t);
+    test_tess_big(t);
+    if (C.features.geometryShader) test_tess_geometry(t);
+    test_tess_point_size(t);
+    const VkShaderModule mods[3] = {t.vs, t.tcs, t.fs};
+    for (VkShaderModule m : mods) vkDestroyShaderModule(C.dev, m, nullptr);
+    vkDestroyPipelineLayout(C.dev, t.layout, nullptr);
+    free_gs_draw(t.g);
+}
+
 // --- Compute ---
 
 bool g_compute = false; // queue family 0 supports compute
@@ -4863,6 +5215,7 @@ bool init() {
     want.multiViewport = C.features.multiViewport;
     want.shaderCullDistance = C.features.shaderCullDistance;
     want.geometryShader = C.features.geometryShader;
+    want.tessellationShader = C.features.tessellationShader;
     want.shaderTessellationAndGeometryPointSize = C.features.shaderTessellationAndGeometryPointSize;
     want.shaderClipDistance = C.features.shaderClipDistance;
     want.robustBufferAccess = C.features.robustBufferAccess;
@@ -4971,6 +5324,7 @@ extern "C" int main() { // krnl libc entry
         test_dual_source();
         test_multisample();
         test_geometry();
+        test_tessellation();
         test_compute_limits();
         test_compute_ssbo();
         test_compute_event();

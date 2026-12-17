@@ -15,12 +15,14 @@
 #include "drivers/common/mode.h"
 #include "drivers/fb_drv.h"
 #include "gpu-srv/draw2d.h"
+#include "gpu-srv/shared_buf.h"
 #include "gpu-srv/vram_zero.h"
 
 namespace {
 
 
 usr::ShmVaMap g_shm; // Mapping::owner = client pid
+gpusrv::SharedBufs g_shared;
 
 bool shm_used_by_gem_bo(uint32_t shm_id);
 
@@ -37,6 +39,7 @@ void release_client_shms(abi::IoRing& ring, uint32_t pid) {
 }
 
 char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t client_pid = 0u) {
+    if (g_shared.has(shm_id)) return nullptr; // for the GPU, not for requests
     const usr::ShmVaMap::Mapping* e = g_shm.entry(shm_id);
     if (e && client_pid != 0u && e->owner != 0u && e->owner != client_pid && !shm_used_by_gem_bo(shm_id)) {
         // Stale mapping from an exited client whose shm_id was recycled by the kernel.
@@ -157,10 +160,12 @@ struct GemBo {
     uint32_t  mip_rel[abi::kMaxTexLevels - 1]{}; // byte offsets of levels 1.. from the BO start
     bool      is_kmap  = false;
     bool      in_vram  = false; // the GPU reaches it at vram_off; allocated from g_vram_heap (else g_slab_heap or SHM)
-    bool      sys      = false; // ... or by hw_sys_take
+    bool      sys      = false; // ... or by hw_sys_take, hw_sys_map
+    bool      shared   = false; // pages of g_shared
     uint64_t  alloc    = 0;     // heap range start (VRAM offset or slab VA)
     uint64_t  alloc_sz = 0;
     gpu::pipe::Texture tex;     // kGemFlagTexture metadata
+    uint32_t  use      = 0;     // abi::kTexUse* hint of textures, VRAM colour and depth buffers (0: not known)
     volatile uint32_t* pixels = nullptr;
 };
 
@@ -171,6 +176,7 @@ constinit gpu::RangeHeap g_vram_heap; // [fb_bytes, vram_total): offscreen VRAM
 struct Retiring {
     uint64_t alloc, alloc_sz, token, vram_off;
     bool sys;
+    uint32_t shared; // SHM id of a shared buffer, or 0
 };
 gpu::Vec<Retiring> g_retiring;
 constinit gpu::RangeHeap g_slab_heap;
@@ -874,13 +880,14 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                 if (perm_denied) return abi::kErrPerm;
             } else if (resolve_surface(dev, arg(1), &src, cctx.client_pid, cctx.client_uid, &perm_denied)) {
                 const bool vsync = (words >= 7u) ? ((arg(6) & abi::kPageFlipFlagVsync) != 0u) : true;
-                if (flippable(dev, src) && set_scanout(dev, src.vram_off, vsync)) {
+                const uint32_t w = arg(4) ? arg(4) : src.width, h = arg(5) ? arg(5) : src.height;
+                // around a smaller rectangle the screen stays as it is
+                const bool whole = !arg(2) && !arg(3) && w >= dst.width && h >= dst.height;
+                if (whole && flippable(dev, src) && set_scanout(dev, src.vram_off, vsync)) {
                     ++g_flips;
                     note_shown(cctx, arg(1));
                 } else if (src.pixels != dst.pixels) {
                     ++g_copies;
-                    const uint32_t w = arg(4) ? arg(4) : src.width;
-                    const uint32_t h = arg(5) ? arg(5) : src.height;
                     gpusrv::BoView dv, sv;
                     if (gpusrv::bo_view(dev, abi::kDrmHandleScanout, cctx.client_pid, dv) &&
                         gpusrv::bo_view(dev, arg(1), cctx.client_pid, sv))
@@ -1407,7 +1414,8 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
 
 } // namespace
 
-static void gpu_release(fb::FbDev* dev, uint64_t off, uint64_t bytes, bool sys) {
+static void gpu_release(fb::FbDev* dev, uint64_t off, uint64_t bytes, bool sys, uint32_t shared) {
+    if (shared) return g_shared.release(*g_ring, dev, shared);
     if (!sys) return g_vram_heap.release(off, bytes);
     if (dev->hw_sys_give) dev->hw_sys_give(dev, off);
 }
@@ -1422,8 +1430,9 @@ static void vram_reap(fb::FbDev* dev, bool all) {
         const Retiring r = g_retiring[n];
         if (!all && dev->hw_fence_passed && !dev->hw_fence_passed(dev, r.token)) break;
         if (dev->hw_vram_free) dev->hw_vram_free(dev, r.vram_off, r.alloc_sz);
-        gpu_release(dev, r.alloc, r.alloc_sz, r.sys);
+        gpu_release(dev, r.alloc, r.alloc_sz, r.sys, r.shared);
     }
+    g_shared.reap(*g_ring, dev);
     if (!n) return;
     for (size_t i = n; i < g_retiring.size(); ++i) g_retiring[i - n] = g_retiring[i];
     while (n--) g_retiring.pop();
@@ -1480,9 +1489,9 @@ bool texture_desc(const fb::FbDev* dev, const abi::DrmReq& req, const gpusrv::Pi
     t.fmt = static_cast<abi::PipeFmt>(req.fmt);
     t.target = static_cast<PipeTexTarget>(req.target);
     t.width = req.width, t.height = req.height ? req.height : 1, t.depth = req.depth ? req.depth : 1;
-    t.levels = req.levels ? req.levels : 1, t.samples = req.pitch ? req.pitch : 1;
-    if (!gpu::pipe::fmt_is_texture(t.fmt) || t.target > PipeTexTarget::kRect || !t.width || t.width > 16384 ||
-        t.height > 16384 || t.depth > 2048)
+    t.levels = req.levels ? req.levels : 1, t.samples = req.pitch ? req.pitch : 1, t.use = req.x;
+    if (!gpu::pipe::fmt_is_texture(t.fmt) || (t.use & ~abi::kTexUseAll) || t.target > PipeTexTarget::kRect || !t.width ||
+        t.width > 16384 || t.height > 16384 || t.depth > 2048)
         return false;
     uint32_t max_levels = 1;
     for (uint32_t m = t.width | t.height | (t.target == PipeTexTarget::k3D ? t.depth : 0); m > 1; m >>= 1) ++max_levels;
@@ -1541,6 +1550,9 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
     const bool host_2d = is_2d && dev->pipe_2d_host;
     if (is_2d) req.flags &= abi::kGemFlag2d | abi::kGemFlagShm | (host_2d ? 0u : abi::kGemFlagVram);
     const bool pipe_bo = (req.flags & (abi::kGemFlagBuffer | abi::kGemFlagTexture)) != 0u;
+    const bool shared = (req.flags & abi::kGemFlagBuffer) && (req.flags & abi::kGemFlagShm) && !(req.flags & abi::kGemFlagTexture) &&
+                        gpusrv::SharedBufs::offered(dev);
+    if (pipe_bo && !shared) req.flags &= ~abi::kGemFlagShm;
     uint32_t w = req.width ? req.width : dev->width, h = req.height ? req.height : dev->height;
     uint32_t bpp = 32, pitch = 0;
     uint64_t bytes = 0;
@@ -1549,6 +1561,11 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
     uint32_t mip_rel[abi::kMaxTexLevels - 1]{};
     gpu::pipe::Texture tex;
     resp.status = abi::kErrInval;
+    // Uses hint the layout of textures and of the colour and depth buffers clients draw to and flip
+    const bool hinted = (req.flags & abi::kGemFlagTexture) ||
+                        ((req.flags & (abi::kGemFlagVram | abi::kGemFlagDepth | abi::kGemFlagDepth24S8)) && !pipe_bo &&
+                         !is_2d);
+    if (hinted && (req.x & ~abi::kTexUseAll)) return;
     if (req.flags & abi::kGemFlagBuffer) {
         bytes = req.width, w = req.width, h = 1, bpp = 8, pitch = req.width;
         if (!bytes || bytes > kMaxBoBytes) return;
@@ -1612,14 +1629,23 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
     GemBo bo{};
     bo.used = true, bo.owner_pid = cctx.client_pid, bo.flags = req.flags;
     bo.width = w, bo.height = h, bo.pitch = pitch, bo.bpp = bpp, bo.size = static_cast<uint32_t>(bytes);
-    bo.tex_fmt = tex_fmt, bo.fmt = fmt, bo.mip_levels = mip_levels, bo.tex = tex;
+    bo.tex_fmt = tex_fmt, bo.fmt = fmt, bo.mip_levels = mip_levels, bo.tex = tex, bo.use = hinted ? req.x : 0u;
     for (uint32_t k = 0; k + 1u < mip_levels; ++k) bo.mip_rel[k] = mip_rel[k];
     const uint64_t aligned = (bytes + 4095u) & ~uint64_t{4095};
     // Fixed-function cards sample their own VRAM, the server reads vertices and indices.
     const bool fixed = pipe_bo && gpusrv::pipe_is_fixed(cctx.pipe), fixed_buf = fixed && (req.flags & abi::kGemFlagBuffer);
     const BoHome home = fixed_buf ? BoHome::kSystem : bo_home(req.flags, dev->pipe_draw || fixed, host_2d);
     const bool want_vram = home == BoHome::kVram;
-    if (home != BoHome::kShm) {
+    if (shared) {
+        gpusrv::SharedBuf s;
+        vram_reap(dev, false);
+        int32_t r = g_shared.create(ring, dev, cctx.client_pid, bytes, s);
+        if (r == abi::kErrNoMem && g_retiring.size()) vram_reap(dev, true), r = g_shared.create(ring, dev, cctx.client_pid, bytes, s);
+        if (r) return void(resp.status = r);
+        bo.shared = true, bo.shm_id = s.shm_id, bo.alloc = bo.vram_off = s.off, bo.alloc_sz = s.bytes;
+        bo.in_vram = bo.sys = s.off != 0;
+        bo.pixels = reinterpret_cast<volatile uint32_t*>(s.cpu);
+    } else if (home != BoHome::kShm) {
         uint64_t off = 0, va = 0;
         bool front_taken = false;
         const bool flippable = !pipe_bo && bo.bpp == 32u && bytes >= dev->fb_bytes; // may become the scanout
@@ -1687,7 +1713,7 @@ int32_t gem_close(abi::IoRing& ring, fb::FbDev* dev, uint32_t pid, uint32_t hand
         const uint64_t vbytes = bo.alloc_sz ? bo.alloc_sz : bo.size;
         bool deferred = false;
         if (bo.in_vram && bo.alloc_sz && dev->hw_fence && dev->hw_fence_passed)
-            if (const uint64_t token = dev->hw_fence(dev)) deferred = g_retiring.push({bo.alloc, bo.alloc_sz, token, bo.vram_off, bo.sys});
+            if (const uint64_t token = dev->hw_fence(dev)) deferred = g_retiring.push({bo.alloc, bo.alloc_sz, token, bo.vram_off, bo.sys, bo.shared ? bo.shm_id : 0u});
         if (!deferred && bo.in_vram && dev->hw_vram_retire) {
             dev->hw_vram_retire(dev, bo.vram_off, vbytes);
         } else if (!deferred && bo.in_vram) {
@@ -1698,7 +1724,7 @@ int32_t gem_close(abi::IoRing& ring, fb::FbDev* dev, uint32_t pid, uint32_t hand
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, reinterpret_cast<uintptr_t>(bo.pixels),
                                                (bo.size + 4095u) & ~4095u, 0, 203));
         if (bo.alloc_sz && !deferred) {
-            if (bo.in_vram) gpu_release(dev, bo.alloc, bo.alloc_sz, bo.sys);
+            if (bo.in_vram || bo.shared) gpu_release(dev, bo.alloc, bo.alloc_sz, bo.sys, bo.shared ? bo.shm_id : 0u);
             else g_slab_heap.release(bo.alloc, bo.alloc_sz);
         }
         bo_account(bo, false);
@@ -1770,7 +1796,8 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
                 (dev->hw_tex_any  ? abi::kDrmCapTexAny  : 0u) |
                 ((dev->pipe_draw || gpusrv::g_sw_backend.draw) ? abi::kDrmCapPipe : 0u) |
                 (dev->pipe_draw   ? abi::kDrmCapPipeHw  : 0u) | abi::kDrmCapComposite |
-                (dev->pipe_draw && dev->pipe_2d_pitch ? abi::kDrmCapCompositeHw : 0u);
+                (dev->pipe_draw && dev->pipe_2d_pitch ? abi::kDrmCapCompositeHw : 0u) |
+                (gpusrv::SharedBufs::offered(dev) ? abi::kDrmCapShmBuffer : 0u);
     const char* dname = dev->name ? dev->name : "none";
     for (size_t i = 0; i < sizeof(resp.driver) - 1 && dname[i] != '\0'; ++i) resp.driver[i] = dname[i];
 
@@ -1780,6 +1807,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
         resp.status = 0;
         resp.handle = g_active_crtc_handle;
         resp.size = static_cast<uint32_t>(vram_total(dev));
+        resp.vram_off = static_cast<uint32_t>(gpusrv::SharedBufs::client_limit(dev) >> 20);
         resp.fence_seq = g_drm_fence_seq;
     } else if (op == abi::DrmOp::kGemCreate) {
         gem_create(ring, dev, cctx, req, resp);
@@ -2159,8 +2187,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     fb::FbDev* dev = fb::probe_fb(ring);
     g_dev = dev;
     if (dev) dev->vram_take = vram_take, dev->vram_give = vram_give, dev->mode_missing = gpusrv::mode_missing;
-    if (dev) dev->gpu_reset = [](fb::FbDev* d, const fb::GpuReset& r) { g_work.reset(d, r); };
-    if (dev && dev->hw_sys_take) dev->sys_limit = usr::query_system_ram_bytes(ring) / 2; // the rest stays for programs
+    if (dev) dev->gpu_reset = [](fb::FbDev* d, const fb::GpuReset& r) { g_work.reset(d, r), g_shared.reset(r); };
+    if (dev) {
+        dev->sys_limit = usr::query_system_ram_bytes(ring) / 2; // the rest stays for programs
+        if (dev->sys_reach && dev->sys_reach < dev->sys_limit) dev->sys_limit = dev->sys_reach;
+    }
 
     static constexpr char kCtlPath[]   = "/dev/fb0/ctl";
     static constexpr char kDataPath[]  = "/dev/fb0/data";
@@ -2272,7 +2303,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         (bo.in_vram && !bo.sys ? vram : sys) += bo.alloc_sz;
                     }
                     app_s(" bos="), app_u(nbo), app_s(" bo_vram_kib="), app_u(vram >> 10);
-                    app_s(" bo_sys_kib="), app_u(sys >> 10);
+                    app_s(" bo_sys_kib="), app_u(sys >> 10), app_s(" shared_kib="), app_u(g_shared.bytes() >> 10);
                     app_s(" bo_vram_peak_kib="), app_u(g_bo_peak[0] >> 10), app_s(" bo_sys_peak_kib="), app_u(g_bo_peak[1] >> 10);
                     app_s(" pipe_hw="), app_u(gpusrv::g_pipe_hw_draws), app_s(" pipe_sw="), app_u(gpusrv::g_pipe_sw_draws);
                     app_s(" cs_hw="), app_u(gpusrv::g_pipe_hw_dispatches), app_s(" cs_sw="), app_u(gpusrv::g_pipe_sw_dispatches);

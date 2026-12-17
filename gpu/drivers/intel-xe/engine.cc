@@ -356,7 +356,9 @@ void stop_hook(FbDev* self) {
     Engine* const engines[] = {d.rcs, d.bcs};
     for (Engine* e : engines)
         if (e) (void)d.wait_for([&] { return engine_poll(*e, request_seqno(*e)); }, 1000000);
-    d.log(engines_stop(d) ? "gt: engines stopped" : "gt: engines do not stop");
+    const bool stopped = engines_stop(d);
+    d.log(stopped ? "gt: engines stopped" : "gt: engines do not stop");
+    if (stopped) (void)d.sys.dma_keep(d.bdf, false);
 }
 
 bool on_map(Device& d, const Mem& m) { return ppgtt_map(d, m); }

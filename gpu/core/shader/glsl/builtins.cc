@@ -19,15 +19,19 @@ enum P : uint8_t {
     pM, pMT,         // matCxR / matRxC
     pMR, pMC,        // vecR / vecC (outerProduct)
     pMS,             // square matCxC
+    pA,              // atomic_uint
 };
 
 constexpr uint8_t fFrag = 1, fVert = 2, fDesk = 4, f120 = 8, fDeriv = 16, fArr = 32, f130 = 64,
                   fLod = 128; // GL_ARB_shader_texture_lod
 constexpr uint32_t fGeom = 256, fBits = 512, // GL_ARB_shader_bit_encoding
                    fGather = 1024, fLodq = 2048, fLevels = 4096, // GL_ARB_texture_gather, _query_lod, _query_levels
-                   f140 = 8192, f150 = 16384, fPack = 32768, // GL_ARB_shading_language_packing
-                   fG4 = 1u << 16,     // GLSL 1.30 or GL_EXT_gpu_shader4
-                   fG4Only = 1u << 17; // names of GL_EXT_gpu_shader4
+                   f140 = 8192, f150 = 16384, fPack = 32768; // GL_ARB_shading_language_packing
+constexpr uint32_t fMem = 1u << 16,     // GL_ARB_shader_storage_buffer_object or GL_ARB_compute_shader
+                   fBar = 1u << 17,     // or GL_ARB_shader_image_load_store
+                   fComp = 1u << 18, fCtr = 1u << 19, fCtrOps = 1u << 20; // compute shaders, GL_ARB_shader_atomic_counters and _ops
+constexpr uint32_t fG4 = 1u << 21,     // GLSL 1.30 or GL_EXT_gpu_shader4
+                   fG4Only = 1u << 22; // names of GL_EXT_gpu_shader4
 
 struct Fn {
     const char* name;
@@ -39,6 +43,31 @@ struct Fn {
 };
 
 constexpr Fn kFns[] = {
+#define ATOMIC(name, in) {name, In::in, pI, 2, {pI, pI}, fMem}, {name, In::in, pU, 2, {pU, pU}, fMem}
+    ATOMIC("atomicAdd", kAtomicAdd), ATOMIC("atomicMin", kAtomicMin), ATOMIC("atomicMax", kAtomicMax), ATOMIC("atomicAnd", kAtomicAnd),
+    ATOMIC("atomicOr", kAtomicOr), ATOMIC("atomicXor", kAtomicXor), ATOMIC("atomicExchange", kAtomicExchange),
+#undef ATOMIC
+    {"atomicCompSwap", In::kAtomicCompSwap, pI, 3, {pI, pI, pI}, fMem},
+    {"atomicCompSwap", In::kAtomicCompSwap, pU, 3, {pU, pU, pU}, fMem},
+    {"memoryBarrier", In::kMemoryBarrier, pVoid, 0, {}, fMem | fBar},
+    {"memoryBarrierBuffer", In::kMemoryBarrier, pVoid, 0, {}, fMem},
+    {"memoryBarrierAtomicCounter", In::kMemoryBarrier, pVoid, 0, {}, fMem},
+    {"memoryBarrierImage", In::kMemoryBarrier, pVoid, 0, {}, fMem},
+    {"memoryBarrierShared", In::kMemoryBarrier, pVoid, 0, {}, fComp},
+    {"groupMemoryBarrier", In::kMemoryBarrier, pVoid, 0, {}, fComp},
+    {"barrier", In::kBarrier, pVoid, 0, {}, fComp},
+    {"atomicCounter", In::kCounterRead, pU, 1, {pA}, fCtr},
+    {"atomicCounterIncrement", In::kCounterInc, pU, 1, {pA}, fCtr},
+    {"atomicCounterDecrement", In::kCounterDec, pU, 1, {pA}, fCtr},
+    {"atomicCounterAddARB", In::kCounterAdd, pU, 2, {pA, pU}, fCtrOps},
+    {"atomicCounterSubtractARB", In::kCounterSub, pU, 2, {pA, pU}, fCtrOps},
+    {"atomicCounterMinARB", In::kCounterMin, pU, 2, {pA, pU}, fCtrOps},
+    {"atomicCounterMaxARB", In::kCounterMax, pU, 2, {pA, pU}, fCtrOps},
+    {"atomicCounterAndARB", In::kCounterAnd, pU, 2, {pA, pU}, fCtrOps},
+    {"atomicCounterOrARB", In::kCounterOr, pU, 2, {pA, pU}, fCtrOps},
+    {"atomicCounterXorARB", In::kCounterXor, pU, 2, {pA, pU}, fCtrOps},
+    {"atomicCounterExchangeARB", In::kCounterExchange, pU, 2, {pA, pU}, fCtrOps},
+    {"atomicCounterCompSwapARB", In::kCounterCompSwap, pU, 3, {pA, pU, pU}, fCtrOps},
     {"EmitVertex", In::kEmitVertex, pVoid, 0, {}, fGeom},
     {"EndPrimitive", In::kEndPrimitive, pVoid, 0, {}, fGeom},
     {"radians", In::kRadians, pG, 1, {pG}, 0},
@@ -376,12 +405,19 @@ Type concrete(P p, uint8_t n, uint8_t c, uint8_t r) {
     case pMR: return mk(Base::kFloat, r);
     case pMC: return mk(Base::kFloat, c);
     case pMS: return c == r ? mk(Base::kFloat, r, c) : mk(Base::kVoid);
+    case pA: return mk(Base::kAtomic);
     }
     return mk(Base::kVoid);
 }
 
 const char* unavailable(const Shader& sh, uint32_t flags, const uint32_t* exts) {
     const bool v13 = !sh.es && sh.version >= 130;
+    if ((flags & fComp) && sh.stage != Stage::kCompute) return "is only available in compute shaders";
+    if ((flags & fBar) ? !exts[kExtSsbo] && !exts[kExtCompute] && !exts[kExtImages] && !exts[kExtCounters]
+                       : (flags & fMem) && !exts[kExtSsbo] && !exts[kExtCompute])
+        return "requires '#extension GL_ARB_shader_storage_buffer_object'";
+    if ((flags & fCtr) && !exts[kExtCounters]) return "requires '#extension GL_ARB_shader_atomic_counters'";
+    if ((flags & fCtrOps) && !exts[kExtCounterOps]) return "requires '#extension GL_ARB_shader_atomic_counter_ops'";
     if ((flags & fGeom) && sh.stage != Stage::kGeometry) return "is only available in geometry shaders";
     if ((flags & fDesk) && sh.es) return "is not available in GLSL ES";
     const bool g4 = exts[kExtGpuShader4];
@@ -417,6 +453,54 @@ bool match_args(const Type* params, const Type* args, uint32_t n, bool conv, uin
         mask |= static_cast<uint8_t>(1u << i);
     }
     return true;
+}
+
+constexpr struct {
+    const char* name;
+    In in;
+} kImageFns[] = {
+    {"imageLoad", In::kImageLoad}, {"imageStore", In::kImageStore}, {"imageSize", In::kImageSize}, {"imageAtomicAdd", In::kImageAdd},
+    {"imageAtomicMin", In::kImageMin}, {"imageAtomicMax", In::kImageMax}, {"imageAtomicAnd", In::kImageAnd}, {"imageAtomicOr", In::kImageOr},
+    {"imageAtomicXor", In::kImageXor}, {"imageAtomicExchange", In::kImageExchange}, {"imageAtomicCompSwap", In::kImageCompSwap},
+};
+
+// Resolves an image function; result as resolve_builtin()
+int resolve_image(const char* name, const Type* args, uint32_t n, const uint32_t* exts, BuiltinMatch& out, const char** msg) {
+    for (const auto& f : kImageFns) {
+        if (!str_eq(f.name, name)) continue;
+        const uint32_t need = f.in == In::kImageSize ? kExtImageSize : kExtImages;
+        if (!exts[need]) {
+            *msg = need == kExtImages ? "requires '#extension GL_ARB_shader_image_load_store'" : "requires '#extension GL_ARB_shader_image_size'";
+            return -3;
+        }
+        if (!n || args[0].base != Base::kImage || args[0].arr()) return -1;
+        const Type& im = args[0];
+        const uint8_t nc = image_coords(im.samp);
+        const bool ms = im.samp == Samp::k2DMS || im.samp == Samp::k2DMSArray;
+        uint32_t np = 0;
+        out.params[np++] = im, out.in = f.in, out.conv_mask = 0;
+        if (f.in == In::kImageSize) {
+            out.ret = mk(Base::kInt, im.samp == Samp::kCube ? 2 : nc);
+        } else {
+            out.params[np++] = mk(Base::kInt, nc);
+            if (ms) out.params[np++] = mk(Base::kInt);
+            if (is_image_atomic(f.in)) {
+                if (im.ret == Base::kFloat) return -1;
+                out.params[np++] = out.ret = mk(im.ret);
+                if (f.in == In::kImageCompSwap) out.params[np++] = mk(im.ret);
+            } else if (f.in == In::kImageStore) {
+                out.params[np++] = mk(im.ret, 4), out.ret = mk(Base::kVoid);
+            } else {
+                out.ret = mk(im.ret, 4);
+            }
+        }
+        out.n = np;
+        if (np != n) return -1;
+        for (uint32_t i = 0; i < n; ++i)
+            if (out.params[i] != args[i]) return -1;
+        return 1;
+    }
+    return 0;
 }
 
 // Resolves a texture function; result as resolve_builtin()
@@ -500,7 +584,7 @@ int resolve_texture(const Shader& sh, const char* name, const Type* args, uint32
 struct BiVar {
     const char* name;
     Bi bi;
-    uint8_t stage; // 1 VS, 2 FS, 4 GS
+    uint8_t stage; // 1 VS, 2 FS, 4 GS, 8 CS
     uint8_t loc;
     bool ro;
 };
@@ -555,6 +639,12 @@ constexpr BiVar kBiVars[] = {
     {"gl_PerVertex.gl_BackSecondaryColor", Bi::kBackSecondaryColor, 4, 0, true},
     {"gl_PerVertex.gl_TexCoord", Bi::kTexCoord, 4, 0, true},
     {"gl_PerVertex.gl_FogFragCoord", Bi::kFogFragCoord, 4, 0, true},
+    {"gl_NumWorkGroups", Bi::kNumGroups, 8, 0, true},
+    {"gl_WorkGroupSize", Bi::kGroupSize, 8, 0, true},
+    {"gl_WorkGroupID", Bi::kGroupId, 8, 0, true},
+    {"gl_LocalInvocationID", Bi::kLocalId, 8, 0, true},
+    {"gl_GlobalInvocationID", Bi::kGlobalId, 8, 0, true},
+    {"gl_LocalInvocationIndex", Bi::kLocalIndex, 8, 0, true},
     {"gl_FragCoord", Bi::kFragCoord, 2, 0, true},
     {"gl_FrontFacing", Bi::kFrontFacing, 2, 0, true},
     {"gl_PointCoord", Bi::kPointCoord, 2, 0, true},
@@ -575,6 +665,7 @@ void line(Str& s, const char* a, uint32_t v) { s << a << v << ";\n"; }
 int resolve_builtin(const Shader& sh, const char* name, const Type* args, uint32_t n, bool allow_conv,
                     const uint32_t* exts, BuiltinMatch& out, const char** msg) {
     if (const int r = resolve_texture(sh, name, args, n, allow_conv, exts, out, msg)) return r;
+    if (const int r = resolve_image(name, args, n, exts, out, msg)) return r;
     bool named = false;
     const char* why = nullptr;
     for (int pass = 0; pass < 2; ++pass) {
@@ -635,12 +726,15 @@ bool is_builtin_fn(const char* name) {
         if (str_eq(f.name, name)) return true;
     for (const TexelFn& f : kTexelFns)
         if (str_eq(f.name, name)) return true;
+    for (const auto& f : kImageFns)
+        if (str_eq(f.name, name)) return true;
     return false;
 }
 
 bool intrin_const_foldable(In in) {
-    if (is_texture(in)) return false;
+    if (is_texture(in) || is_image(in) || has_effects(in)) return false;
     switch (in) {
+    case In::kBufLen: case In::kCounterRead:
     case In::kFtransform: case In::kModf: case In::kEmitVertex: case In::kEndPrimitive:
     case In::kNoise1: case In::kNoise2: case In::kNoise3: case In::kNoise4:
         return false;
@@ -649,7 +743,7 @@ bool intrin_const_foldable(In in) {
 }
 
 Bi builtin_var(const Shader& sh, const char* name, uint32_t& loc, bool& readonly) {
-    const uint8_t st = sh.stage == Stage::kVertex ? 1 : sh.stage == Stage::kFragment ? 2 : 4;
+    const uint8_t st = sh.stage == Stage::kVertex ? 1 : sh.stage == Stage::kFragment ? 2 : sh.stage == Stage::kGeometry ? 4 : 8;
     for (const BiVar& v : kBiVars)
         if ((v.stage & st) && str_eq(v.name, name)) {
             loc = v.bi == Bi::kDrawParam ? kNone : v.loc, readonly = v.ro;
@@ -725,7 +819,45 @@ void prelude_text(const Shader& sh, bool gpu_shader4, Str& s) {
         line(s, "const int gl_MaxGeometryUniformComponents = ", stage_uniform_components(o));
         line(s, "const int gl_MaxGeometryVaryingComponents = ", o.max_varying_vec4s * 4);
     }
+    // Limits of writable memory; per-stage ones are indexed by Stage
+    auto stages = [&](const char* what, const uint32_t (&v)[4], uint32_t all) {
+        constexpr const char* kStage[4] = {"Vertex", "Fragment", "Compute", "Geometry"};
+        for (uint32_t k = 0; k < 4; ++k) {
+            if (k == 2 && !o.compute) continue;
+            s << "const int gl_Max" << kStage[k] << what;
+            line(s, " = ", v[k]);
+        }
+        s << "const int gl_MaxCombined" << what;
+        line(s, " = ", all);
+    };
+    if (o.atomic_counters && v13) {
+        stages("AtomicCounters", o.max_counters, o.max_combined_counters);
+        // Named by the extension, the stages do not exist
+        s << "const int gl_MaxTessControlAtomicCounters = 0;\nconst int gl_MaxTessEvaluationAtomicCounters = 0;\n";
+        stages("AtomicCounterBuffers", o.max_counter_buffers, o.max_combined_counter_buffers);
+        line(s, "const int gl_MaxAtomicCounterBindings = ", o.max_counter_bindings);
+        line(s, "const int gl_MaxAtomicCounterBufferSize = ", o.max_counter_buffer_size);
+    }
+    if (o.images && v13) {
+        stages("ImageUniforms", o.max_images, o.max_combined_images);
+        s << "const int gl_MaxTessControlImageUniforms = 0;\nconst int gl_MaxTessEvaluationImageUniforms = 0;\n";
+        line(s, "const int gl_MaxImageUnits = ", o.max_image_units);
+        line(s, "const int gl_MaxCombinedImageUnitsAndFragmentOutputs = ", o.max_shader_outputs);
+        line(s, "const int gl_MaxCombinedShaderOutputResources = ", o.max_shader_outputs);
+        line(s, "const int gl_MaxImageSamples = ", 0);
+    }
+    if (o.compute && v13) {
+        s << "const ivec3 gl_MaxComputeWorkGroupCount = ivec3(" << o.max_group_count[0] << ", " << o.max_group_count[1] << ", " << o.max_group_count[2]
+          << ");\nconst ivec3 gl_MaxComputeWorkGroupSize = ivec3(" << o.max_group_size[0] << ", " << o.max_group_size[1] << ", " << o.max_group_size[2] << ");\n";
+        line(s, "const int gl_MaxComputeUniformComponents = ", stage_uniform_components(o));
+        line(s, "const int gl_MaxComputeTextureImageUnits = ", o.max_compute_texture_units);
+    }
     s << "struct gl_DepthRangeParameters { float near; float far; float diff; };\nuniform gl_DepthRangeParameters gl_DepthRange;\n";
+    if (sh.stage == Stage::kCompute) {
+        s << "uvec3 gl_NumWorkGroups;\nconst uvec3 gl_WorkGroupSize = uvec3(0u);\nuvec3 gl_WorkGroupID;\nuvec3 gl_LocalInvocationID;\n"
+             "uvec3 gl_GlobalInvocationID;\nuint gl_LocalInvocationIndex;\n";
+        return;
+    }
     if (cull) s << "varying float gl_CullDistance[];\n"; // an output or an input in every stage
     if (compat) prelude_fixed(s);
     if (gs) {

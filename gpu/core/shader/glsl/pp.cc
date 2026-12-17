@@ -70,7 +70,21 @@ constexpr const char* kReserved130[] = {
 };
 // Extensions that make 'layout' a keyword
 constexpr uint32_t kLayoutExts[] = {kExtExplicitAttribLoc, kExtUniformLoc, kExtUbo, kExtFragCoord, kExt420Pack,
-                                    kExtConsDepth, kExtAmdConsDepth, kExtSeparate, kExtEnhanced};
+                                    kExtConsDepth, kExtAmdConsDepth, kExtSeparate, kExtEnhanced, kExtSsbo, kExtCounters, kExtImages,
+                                    kExtCompute};
+// Keywords that come with an extension
+struct ExtKw {
+    const char* s;
+    T t;
+    uint32_t ext[2];
+};
+constexpr ExtKw kExtKws[] = {
+    {"buffer", T::kBuffer, {kExtSsbo, kExtSsbo}},       {"shared", T::kShared, {kExtCompute, kExtCompute}},
+    {"coherent", T::kCoherent, {kExtSsbo, kExtImages}}, {"volatile", T::kVolatile, {kExtSsbo, kExtImages}},
+    {"restrict", T::kRestrict, {kExtSsbo, kExtImages}}, {"readonly", T::kReadOnly, {kExtSsbo, kExtImages}},
+    {"writeonly", T::kWriteOnly, {kExtSsbo, kExtImages}},
+};
+constexpr uint32_t kNumExtKws = sizeof(kExtKws) / sizeof(kExtKws[0]);
 constexpr const char* kExtNames[] = {"GL_ARB_texture_rectangle", "GL_OES_standard_derivatives", "GL_ARB_draw_buffers",
                                      "GL_ARB_draw_instanced", "GL_EXT_texture_array", "GL_ARB_shader_texture_lod",
                                      "GL_ARB_explicit_attrib_location", "GL_ARB_texture_multisample",
@@ -81,7 +95,9 @@ constexpr const char* kExtNames[] = {"GL_ARB_texture_rectangle", "GL_OES_standar
                                      "GL_ARB_shading_language_420pack", "GL_ARB_conservative_depth", "GL_AMD_conservative_depth",
                                      "GL_ARB_separate_shader_objects", "GL_ARB_enhanced_layouts", "GL_ARB_shader_draw_parameters",
                                      "GL_ARB_viewport_array", "GL_ARB_fragment_layer_viewport", "GL_AMD_vertex_shader_layer",
-                                     "GL_AMD_vertex_shader_viewport_index", "GL_ARB_cull_distance", "GL_EXT_gpu_shader4"};
+                                     "GL_AMD_vertex_shader_viewport_index", "GL_ARB_cull_distance",
+                                     "GL_ARB_shader_storage_buffer_object", "GL_ARB_shader_atomic_counters", "GL_ARB_shader_atomic_counter_ops",
+                                     "GL_ARB_shader_image_load_store", "GL_ARB_shader_image_size", "GL_ARB_compute_shader", "GL_EXT_gpu_shader4"};
 static_assert(sizeof(kExtNames) / sizeof(kExtNames[0]) == kNumExt);
 
 struct Lexer {
@@ -313,6 +329,7 @@ struct Pp {
     Vec<uint16_t> kw_of; // per name id: T | type index << 8, 0 = identifier
     Vec<uint8_t> gs4_of; // per name id: a keyword of this version only with GL_EXT_gpu_shader4
     uint32_t layout_id = kNoSlot; // name id of 'layout' (desktop)
+    uint32_t ext_kw[kNumExtKws];  // and of kExtKws
     uint32_t unsigned_id = kNoSlot; // 'unsigned int' of GL_EXT_gpu_shader4
     Token unsigned_at{};
     bool unsigned_pending = false;
@@ -625,6 +642,7 @@ void Pp::init_keywords() {
         set(k.s, static_cast<uint16_t>(k.t));
     }
     layout_id = sh.es ? kNoSlot : name("layout");
+    for (uint32_t k = 0; k < kNumExtKws; ++k) ext_kw[k] = sh.es ? kNoSlot : name(kExtKws[k].s);
     // GL_EXT_gpu_shader4 brings these 1.30 words to GLSL 1.10 and 1.20 from its #extension on
     const bool gs4 = !es && !v13 && !unsupported(kExtGpuShader4);
     auto set_gs4 = [&](const char* s, uint16_t v) {
@@ -695,7 +713,12 @@ void Pp::emit(const Token& in, Vec<Token>& out) {
             t.kind = kind;
             if (t.kind == T::kTypeName) t.val = k >> 8;
         }
+        if ((ty.base == Base::kImage && !ext[kExtImages]) || (ty.base == Base::kAtomic && !ext[kExtCounters]))
+            t.kind = kTypeKws[k >> 8].avail & kAvReserved ? T::kReserved : T::kIdent, t.val = in.val;
     }
+    if (t.kind == T::kIdent || t.kind == T::kReserved)
+        for (uint32_t k = 0; k < kNumExtKws; ++k)
+            if (t.val == ext_kw[k] && (ext[kExtKws[k].ext[0]] || ext[kExtKws[k].ext[1]])) t.kind = kExtKws[k].t;
     // GL_ARB_explicit_attrib_location: 'layout' and global 'in' / 'out' from the #extension on
     if (t.kind == T::kIdent && t.val == layout_id)
         for (const uint32_t e : kLayoutExts)
@@ -1037,6 +1060,10 @@ bool Pp::unsupported(uint32_t id) const {
     case kExtVsLayer: return !o.vertex_layer;
     case kExtVsViewport: return !o.vertex_layer || !o.max_viewports;
     case kExtCullDist: return !o.max_cull_distances;
+    case kExtSsbo: return !o.storage_buffers;
+    case kExtCounters: case kExtCounterOps: return !o.atomic_counters;
+    case kExtImages: case kExtImageSize: return !o.images;
+    case kExtCompute: return !o.compute;
     case kExtGpuShader4: return o.max_version < 130;
     default: return false;
     }
@@ -1269,7 +1296,7 @@ bool Pp::run(Vec<Token>& out) {
         predefine("GL_ARB_fragment_coord_conventions", 1);
         if (sh.opt.max_version >= 130) predefine("GL_ARB_shader_bit_encoding", 1), predefine("GL_ARB_texture_query_levels", 1),
                                          predefine("GL_ARB_shading_language_packing", 1);
-        for (uint32_t i = kExtAoA; i <= kExtDrawParams; ++i)
+        for (uint32_t i = kExtAoA; i < kNumExt; ++i)
             if (!unsupported(i)) predefine(kExtNames[i], 1);
         if (sh.opt.cube_array) predefine("GL_ARB_texture_cube_map_array", 1);
         if (!unsupported(kExtGpuShader4)) predefine("GL_EXT_gpu_shader4", 1);
