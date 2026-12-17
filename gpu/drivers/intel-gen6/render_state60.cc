@@ -107,7 +107,7 @@ void snb::fill_surface(uint32_t* p, const HwSurf& h, bool rt) {
         buffer_size(r, h.width);
         return r.pack(p);
     }
-    r.TiledSurface = h.tiled_y;
+    r.TiledSurface = h.tiled_y || h.tiled_x;
     r.TileWalk = h.tiled_y ? RENDER_SURFACE_STATE::TILEWALK_YMAJOR : RENDER_SURFACE_STATE::TILEWALK_XMAJOR;
     r.SurfaceVerticalAlignment = h.valign == 4 ? RENDER_SURFACE_STATE::VALIGN_4 : RENDER_SURFACE_STATE::VALIGN_2;
     r.Width = h.width - 1, r.Height = h.height - 1;

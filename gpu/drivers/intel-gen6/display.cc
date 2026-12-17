@@ -16,16 +16,30 @@ void wr(const Device& d, uint32_t r, uint32_t v) { d.wr(d.disp.pipe + r, v); }
 uint32_t cursor_stride(const Device& d) { return d.snb() ? reg::kSnbCurStride : reg::kPipeStride; }
 void cur_wr(const Device& d, uint32_t r, uint32_t v) { d.wr(d.disp.pipe / reg::kPipeStride * cursor_stride(d) + r, v); }
 
-bool set_scanout_hook(FbDev* self, uint32_t off, bool vsync) {
-    Device& d = dev(self);
-    if (off & (kPage - 1) || uint64_t{off} + uint64_t{d.pitch} * d.height > d.vram_bytes) return false;
-    if (d.r3d && !before_gpu_read(d, {off, uint64_t{d.pitch} * d.height})) return false;
+// Taken up with the next write of the address
+void plane_layout(Device& d, uint32_t pitch, bool tiled) {
+    wr(d, reg::kDspStride, pitch);
+    if (d.snb()) wr(d, reg::kDspLinOff, 0);
+    wr(d, reg::kDspOffset, 0); // Sandy Bridge: of tiles only
+    wr(d, reg::kDspCntr, (rd(d, reg::kDspCntr) & ~reg::kDspTiled) | (tiled ? reg::kDspTiled : 0u));
+    d.disp.stride = pitch, d.disp.tiled = tiled;
+}
+
+bool show(Device& d, uint64_t off, uint64_t bytes, uint32_t pitch, bool tiled, bool vsync) {
+    if (off & (kPage - 1) || off > d.vram_bytes || bytes > d.vram_bytes - off) return false;
+    if (d.r3d && !before_gpu_read(d, {off, bytes})) return false;
     (void)gpu_idle(d); // the image is complete
-    const uint32_t at = d.pool + off;
+    const uint32_t at = d.pool + static_cast<uint32_t>(off);
+    if (pitch != d.disp.stride || tiled != d.disp.tiled) plane_layout(d, pitch, tiled);
     d.shown = off;
     wr(d, reg::kDspSurf, at); // taken up at the next vertical blank
     if (vsync) (void)d.wait_for([&] { return rd(d, reg::kDspSurfLive) == at; }, kFrameUs);
     return true;
+}
+
+bool set_scanout_hook(FbDev* self, uint32_t off, bool vsync) {
+    Device& d = dev(self);
+    return show(d, off, uint64_t{d.pitch} * d.height, d.pitch, false, vsync);
 }
 
 // The cursor fetches 4 cache lines per row; the firmware leaves no watermark for a cursor it does not show.
@@ -92,13 +106,12 @@ bool show_size(Device& d, uint32_t w, uint32_t h) {
     else if (d.rd(reg::kPfCtl + fitter) & reg::kPfEnable) d.wr(reg::kPfCtl + fitter, 0);
     d.wr(reg::kPfWinPos + fitter, native ? 0 : (s.width - fw) / 2 << 16 | (s.height - fh) / 2);
     d.wr(reg::kPfWinSize + fitter, native ? 0 : fw << 16 | fh); // arms all three
-    wr(d, reg::kDspStride, pitch);
-    wr(d, reg::kDspOffset, 0);
+    plane_layout(d, pitch, false);
     for (uint64_t i = 0; i < uint64_t{pitch} / 4 * h; ++i) reinterpret_cast<volatile uint32_t*>(d.aperture)[i] = 0;
     wmb();
     wr(d, reg::kDspCntr, rd(d, reg::kDspCntr) | reg::kDspEnable);
     wr(d, reg::kDspSurf, d.pool);
-    d.width = w, d.height = h, d.pitch = pitch;
+    d.width = w, d.height = h, d.pitch = pitch, d.shown = 0;
     d.fb_bytes = size_t{pitch} * h;
     if (s.self_refresh) watermarks(d, true);
     return true;
@@ -160,8 +173,6 @@ bool find_pipe(Device& d) {
     return d.fail("display: no active pipe");
 }
 
-uint32_t fence_count(const Device& d) { return d.gen7() ? 32 : 16; }
-
 // Whether an X-tiled fence shows the surface at `fb` linear to the CPU.
 bool fenced(const Device& d, uint32_t fb) {
     const uint64_t end = uint64_t{fb} + uint64_t{d.pitch} * d.height;
@@ -195,7 +206,7 @@ void flips_and_cursor(Device& d) {
 } // namespace
 
 // Sandy Bridge has two fixed plane/pipe pairs. Firmware timings stay, and only XRGB8888 that the CPU sees linear is accepted.
-// A linear plane may show another surface, from an earlier instance of the driver.
+// A plane that shows another surface has it from an earlier instance of the driver, in X tiles with a pitch of its own.
 bool snb_display_init(Device& d, uint32_t fb) {
     constexpr uint32_t kFormat = 0xfu << 26, kXrgb = 6u << 26, kRotate = 1u << 15;
     if (!d.width || !d.height || d.width > d.pitch / 4 || d.height > 4096 || d.width > 8192 ||
@@ -210,18 +221,17 @@ bool snb_display_init(Device& d, uint32_t fb) {
         if ((ctl & (reg::kDspEnable | kFormat | kRotate)) != (reg::kDspEnable | kXrgb)) continue;
         if (d.rd(reg::kDspCntr + (1 - i) * reg::kPipeStride) & reg::kDspEnable) continue;
         const uint32_t src = rd(d, reg::kPipeSrc);
+        const bool tiled = ctl & reg::kDspTiled, window = tiled && (rd(d, reg::kDspSurf) & ~(kPage - 1)) != fb;
         if (((src >> 16) & 0x1fff) + 1 != d.width || (src & 0xfff) + 1 != d.height ||
-            (rd(d, reg::kDspStride) & ~63u) != d.pitch) continue;
-        if (ctl & reg::kDspTiled) {
-            if ((rd(d, reg::kDspSurf) & ~(kPage - 1)) != fb) continue;
-            if (rd(d, reg::kDspOffset) || !fenced(d, fb)) return d.fail("display: tiled surface without a matching fence");
-        }
+            (!window && (rd(d, reg::kDspStride) & ~63u) != d.pitch)) continue;
+        if (tiled && !window && (rd(d, reg::kDspOffset) || !fenced(d, fb)))
+            return d.fail("display: tiled surface without a matching fence");
         return true;
     }
     return d.fail("display: no matching Sandy Bridge plane");
 }
 
-// Apple's firmware shows an X-tiled surface behind a fence; the pool, the blitter and page flips are linear.
+// Apple's firmware shows an X-tiled surface behind a fence; the kernel writes linear rows there.
 bool display_make_linear(Device& d, uint32_t fb) {
     const uint32_t ctl = rd(d, reg::kDspCntr), words = d.pitch / 4 * d.height;
     const bool tiled = ctl & reg::kDspTiled;
@@ -231,15 +241,13 @@ bool display_make_linear(Device& d, uint32_t fb) {
         for (uint32_t i = 0; i < words; ++i) image[i] = d.pixels[i];
         for (uint32_t i = 0; i < 2; ++i) d.rmw(reg::kDpfcCtl + i * reg::kDpfcStride, reg::kDpfcEnable, 0);
     }
-    for (uint32_t i = 0; i < fence_count(d); ++i) d.wr(reg::kFenceLo + i * 8, 0);
-    (void)d.rd(reg::kFenceLo);
+    fences_clear(d);
     read_timing(d);
     flips_and_cursor(d);
     if (!tiled) return true;
     for (uint32_t i = 0; i < words; ++i) d.pixels[i] = image[i];
     wmb();
-    wr(d, reg::kDspLinOff, 0);
-    wr(d, reg::kDspCntr, ctl & ~reg::kDspTiled);
+    plane_layout(d, d.pitch, false);
     wr(d, reg::kDspSurf, fb);
     d.log("display: firmware surface made linear, plane ", rd(d, reg::kDspCntr));
     return true;
@@ -265,10 +273,13 @@ bool display_take(Device& d, uint32_t fb) {
         d.wr(reg::kCurCntr + at, 0);
         d.wr(reg::kCurBase + at, 0);
     }
-    const uint32_t skip = d.snb() ? rd(d, reg::kDspLinOff) : 0;
-    if (rd(d, reg::kDspCntr) & reg::kDspTiled || (!d.snb() && rd(d, reg::kDspOffset))) return true;
-    if ((rd(d, reg::kDspSurf) & ~(kPage - 1)) == fb && !skip) return true;
-    if (skip) wr(d, reg::kDspLinOff, 0);
+    const bool tiled = rd(d, reg::kDspCntr) & reg::kDspTiled;
+    const uint32_t skip = d.snb() && !tiled ? rd(d, reg::kDspLinOff) : 0;
+    if (!d.snb() && rd(d, reg::kDspOffset)) return true;
+    // Tiles there are the firmware's own if a fence makes rows of them, else an instance was killed in the middle of a flip.
+    if ((rd(d, reg::kDspSurf) & ~(kPage - 1)) == fb && !skip && (d.snb() || !tiled || fenced(d, fb))) return true;
+    if (tiled) plane_layout(d, d.pitch, false), d.log("display: X tiles of an earlier instance were shown");
+    else if (skip) wr(d, reg::kDspLinOff, 0);
     wr(d, reg::kDspSurf, fb);
     (void)d.wait_for([&] { return rd(d, reg::kDspSurfLive) == fb; }, kFrameUs);
     return true;
@@ -311,11 +322,25 @@ bool display_init(Device& d) {
     d.log("display: surface ", surf, " source size ", src);
     d.log("display: fitter ", d.rd(reg::kPfCtl + d.disp.pipe / reg::kPipeStride * reg::kPfStride), " watermark ", d.rd(reg::kWm0A));
     if (cntr & reg::kDspTiled) return d.fail("display: the plane shows a tiled surface");
+    fences_clear(d);
     flips_and_cursor(d);
     if (!show_size(d, s.width, s.height) && !show_size(d, d.width, d.height)) return d.fail("display: no mode fits");
     d.hw_set_mode = set_mode_hook;
     d.hw_get_modes = get_modes_hook;
     return true;
+}
+
+bool show_untiled(Device& d) {
+    if (!d.disp.tiled) return false;
+    plane_layout(d, d.disp.stride, false);
+    wr(d, reg::kDspSurf, d.pool + static_cast<uint32_t>(d.shown));
+    return true;
+}
+
+bool color_show_hook(FbDev* self, const ColorSurf& s, bool vsync) {
+    Device& d = dev(self);
+    if (s.tiling != kTilesX || !s.shows || s.width != d.width || s.height < d.height) return false;
+    return show(d, s.vram_off, s.bytes, s.pitch, true, vsync);
 }
 
 } // namespace fb::gen6

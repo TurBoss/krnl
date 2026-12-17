@@ -319,9 +319,16 @@ struct FbDev {
     // Reads the region back as packed rows (the pipe_tex_write data layout), ordered after submitted GPU work.
     bool (*pipe_tex_read)(FbDev* self, const gpu::pipe::Texture& tex, uint32_t level, uint32_t layer,
                           uint32_t x, uint32_t y, uint32_t w, uint32_t h, void* data) = nullptr;
+    // Optional, for textures in the driver's layout: copy by the GPU, in order with its other work, between region r of an
+    // image and rows of packed texels in VRAM at vram_off, pitch bytes apart. aspect: 0 or abi::kPipeCopyDepth / Stencil.
+    // False leaves both alone: gpu-srv goes through pipe_tex_read and pipe_tex_write.
+    bool (*pipe_tex_copy)(FbDev* self, const gpu::pipe::Texture& tex, uint32_t level, uint32_t layer, const gpu::pipe::Rect& r,
+                          uint32_t aspect, uint64_t vram_off, uint32_t pitch, bool to_mem) = nullptr;
     // Driver depth/stencil layout of single-level 2D depth BOs (pitch: their linear row bytes): bytes, 0 (or nullptr)
     // keeps linear rows. Such surfaces and textures carry driver_zs; only the driver (pipe_tex_write/read) touches them.
     uint64_t (*pipe_zs_size)(FbDev* self, abi::PipeFmt fmt, uint32_t width, uint32_t height, uint32_t pitch) = nullptr;
+    bool linear_tex = false;   // the driver takes single-sampled textures in linear rows, too (`set tile_tex 0`)
+    bool tile_scanout = false; // whether BOs for the display get the layout of color_layout() before `set tile_scanout`
     // Optional, all four or none: driver layout of plain colour BOs, see docs/gpu-3d-interface.md. Chosen once from the usage
     // hints, when the BO is made; false keeps linear rows. hw_set_scanout always shows linear rows of the screen's pitch.
     bool (*color_layout)(FbDev* self, ColorSurf& s) = nullptr;

@@ -9,7 +9,7 @@
 
 namespace gpusrv {
 
-// A GEM object as the pipeline sees it. cpu is always valid; vram only when in_vram.
+// A GEM object as the pipeline sees it. cpu is null for a tiled one (color_view.h) and else always valid; vram only when in_vram.
 struct BoView {
     uint8_t* cpu = nullptr;
     uint64_t vram = 0;
@@ -19,6 +19,8 @@ struct BoView {
     uint8_t tex_fmt = 0;
     abi::Fmt2d fmt = abi::Fmt2d::kNative; // format as a 2D surface; kNative: not one
     gpu::pipe::Texture tex; // typed textures (fmt != kNone)
+    fb::ColorSurf color;    // plain colour buffers in the driver's layout
+    bool tiled() const { return color.tiling != 0; }
 };
 
 // Implemented by the server core (BO table owner).
@@ -51,8 +53,10 @@ struct PipeClient;
 uint64_t zs_layout_bytes(const fb::FbDev* dev, gpu::pipe::PipeFmt fmt, uint32_t w, uint32_t h, uint32_t pitch, const PipeClient* pc = nullptr);
 // The BO holds depth in that layout: neither the CPU nor the software pipeline may address its texels.
 bool bo_driver_zs(const fb::FbDev* dev, const BoView& v, const PipeClient* pc = nullptr);
-// Reads such a BO through the driver, one word per texel
-bool bo_read_zs(fb::FbDev* dev, const BoView& v, const gpu::pipe::Rect& r, uint32_t* out);
+// Such a depth BO or a texture in the driver's layout: only the driver can reach the texels
+bool bo_driver_layout(const fb::FbDev* dev, const BoView& v, const PipeClient* pc = nullptr);
+// Reads a level (first layer) of such a BO through the driver, texels of up to 4 bytes as one word each
+bool bo_read_zs(fb::FbDev* dev, const BoView& v, const gpu::pipe::Rect& r, uint32_t* out, uint32_t level = 0);
 
 PipeClient* pipe_client_create(Losses* losses = nullptr); // losses: the client's, they outlive it
 // From now on the client gets PipeLevel::kFixed if that is what the hardware has (abi::kPipeCapsFixed); whether it does

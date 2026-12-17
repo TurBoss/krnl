@@ -324,11 +324,12 @@ const char* Ra::rewrite(const Vec<uint32_t>& spill) {
 // share one vreg
 class Coalescer {
 public:
-    explicit Coalescer(Lir& L) : L_(L) {}
+    Coalescer(Lir& L, bool into_fixed) : L_(L), into_fixed_(into_fixed) {}
     const char* run();
 
 private:
     Lir& L_;
+    bool into_fixed_;
     Vec<uint32_t> rep_, head_, ss_, se_, next_;
 
     uint32_t find(uint32_t v) {
@@ -416,8 +417,13 @@ const char* Coalescer::run() {
         if (d.v == kNoV || s.v == kNoV || d.sub || s.sub || d.half || s.half) continue;
         uint32_t a = find(s.v), b = find(d.v);
         if (a == b || L_.vregs[a].size != 1 || L_.vregs[b].size != 1 || quad[s.v] != quad[d.v]) continue;
-        // precolored values are unspillable: they get allocation hints instead
-        if (L_.vregs[a].fixed >= 0 || L_.vregs[b].fixed >= 0 || interfere(a, b)) continue;
+        // a value copied into a precolored register (FP result) becomes that register where they do not overlap
+        const bool xa = L_.vregs[a].fixed >= 0, xb = L_.vregs[b].fixed >= 0;
+        if ((xa && xb) || ((xa || xb) && !into_fixed_) || interfere(a, b)) continue;
+        if (L_.vregs[b].fixed >= 0) {
+            const uint32_t t = a;
+            a = b, b = t;
+        }
         merge(a, b);
         any = true;
     }
@@ -464,8 +470,8 @@ const char* Ra::run(uint32_t& gprs, uint32_t& spills) {
 
 } // namespace
 
-const char* coalesce(Lir& L) {
-    Coalescer co(L);
+const char* coalesce(Lir& L, bool into_fixed) {
+    Coalescer co(L, into_fixed);
     return co.run();
 }
 

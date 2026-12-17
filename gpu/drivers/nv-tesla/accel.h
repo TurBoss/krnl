@@ -345,6 +345,7 @@ void gpu_wait_idle(Device& d); // accel3d.cc
 // pipe.cc helpers for compute
 bool pipe_resident(Device& d, const Prog* p);
 void pipe_busy(Device& d, uint64_t vram, uint64_t bytes, bool write = false);
+void pipe_texels(Device& d, uint64_t vram, uint64_t bytes); // texels written there; bytes 0: anywhere
 void pipe_writes_wait(Device& d, uint64_t vram, uint64_t bytes);
 void pipe_order(Device& d, Pb& pb);
 void pipe_after_cp(Device& d, Pb& pb);
@@ -389,7 +390,19 @@ inline constexpr uint32_t kGpOutputComponents = 1024; // PipeCaps max_gs_vec4s *
 static_assert(kLinkSlots <= 17 * 4, "VP_RESULT_MAP words in kLinkageWords");
 void emit_program(Pb& pb, const Prog& pr);
 inline constexpr uint32_t kProgramWords = 16; // a GP takes 10
-void zeta_bind(Pb& pb, const ZSurf* z);
+// W: a Pb or another method writer
+template <class W> void zeta_bind(W& pb, const ZSurf* z) {
+    if (!z) {
+        pb.mthd(k3d, mZetaEnable, 0);
+        return;
+    }
+    constexpr uint32_t kFmt[] = {kZetaZ24S8, kZetaZ32, kZetaZ32S8};
+    const uint64_t va = z->va ? z->va : zeta_view(z->fmt) + z->vram;
+    // tile mode 0: one GOB per block; layers layer_bytes apart (nv50_validate_fb: bit 16 for a single layer)
+    pb.mthd(k3d, mZetaAddress, hi(va), lo(va), kFmt[z->fmt], 0, static_cast<uint32_t>(z->layer_bytes >> 2));
+    pb.mthd(k3d, mZetaEnable, 1);
+    pb.mthd(k3d, mZetaHoriz, z->width_al, z->height_al, (z->layers > 1 ? 0u : 1u << 16) | z->layers);
+}
 inline constexpr uint32_t kZetaWords = 12;
 // Colour copy of a pitch target / zeta copy of a Z24S8 BO, made current (`fill`: overwritten completely by the caller).
 CSurf* csurf_find(Accel& a, uint64_t key, uint32_t pitch);
