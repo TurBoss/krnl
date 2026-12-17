@@ -2231,7 +2231,7 @@ extern "C" int main(int argc, char** argv) {
             constexpr int w = 1500, h = 800;
             auto* in = static_cast<float*>(malloc(w * h * 16));
             auto* out = static_cast<float*>(calloc(w * h, 16));
-            bool ok = in && out;
+            bool ok = in && out, short_of_memory = !ok;
             for (int i = 0; ok && i < w * h * 4; ++i) in[i] = static_cast<float>((i * 7) % 65521);
             GLuint tex = 0;
             glGenTextures(1, &tex), glBindTexture(GL_TEXTURE_2D, tex);
@@ -2242,11 +2242,12 @@ extern "C" int main(int argc, char** argv) {
                 int first = -1, n = 0;
                 for (int i = 0; i < w * h * 4; ++i)
                     if (memcmp(&in[i], &out[i], 4)) n++, first = first < 0 ? i : first;
-                ok = !n && err == GL_NO_ERROR;
+                ok = !n && err == GL_NO_ERROR, short_of_memory = err == GL_OUT_OF_MEMORY;
                 if (!ok) printf("  error %x, %d floats differ, first at texel (%d, %d) channel %d: %g, read %g\n", err, n,
                                 first < 0 ? 0 : first / 4 % w, first < 0 ? 0 : first / 4 / w, first < 0 ? 0 : first % 4,
                                 first < 0 ? 0.0 : in[first], first < 0 ? 0.0 : out[first]);
             }
+            if (short_of_memory) printf("  no memory\n");
             check("tex_image_bands", ok);
             glDeleteTextures(1, &tex), free(in), free(out);
         }

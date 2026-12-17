@@ -165,13 +165,10 @@ Z bit 0, S bit 1, RGBA bits 2-5, RT 9:6, LAYER 20:10 (R3:1201-1211). The clear r
 | Scissor | SCISSOR_ENABLE(0): enable, `x1<<16 \| x0`, `y1<<16 \| y0` | S:621-625 |
 | Lines | LINE_WIDTH (float, GL clamps it to [1, 10]), LINE_SMOOTH_ENABLE, LINE_STIPPLE_ENABLE, LINE_STIPPLE `pattern << 8 \| factor - 1`; LINE_SMOOTH_BLUR (0x1668) stays at its init value, as Mesa leaves it. Point and line width granularity 0.1 | nv50_state.c rasterizer, nv50_screen.c caps |
 
-Antialiased line coverage is the hardware's own (GL 2.1 section 3.4.2 leaves it implementation dependent).
-MEASURED on the G86 (tgt17): it differs from the ideal rectangle coverage that piglit probes, so
-`general-line-smooth-coverage` (255 at (0,1), 127 expected; each 1/4-pixel segment adds a full pixel) and
-`general-line-smooth-stipple` (24/94/24 at (9,1), 0/127/0 expected; stipple edges are blurred over about a pixel)
-fail. These are expected hardware coverage differences, not regressions. The software pipe computes exact coverage.
-Mesa nv50 programs the same state (LINE_WIDTH, LINE_SMOOTH_ENABLE, MULTISAMPLE_ENABLE 0 for single-sample targets),
-so it gets the same coverage; an in-driver analytic AA-line conversion (like Mesa's draw aaline stage) is not planned.
+The hardware's antialiased line coverage, MEASURED on the G86 (tgt17), differs from the rectangle coverage of
+GL 4.6 compatibility section 14.5.2.2 that piglit probes: `general-line-smooth-coverage` got 255 at (0,1) where
+127 is expected (each 1/4-pixel segment adds a full pixel), `general-line-smooth-stipple` 24/94/24 at (9,1) where
+0/127/0 is expected (stipple edges switch per pixel). So the programmable tier draws smooth lines as quads (see "OpenGL 3.3 limits and known piglit differences").
 
 ## 5. Programs
 
@@ -464,13 +461,24 @@ Hardware limits below the GL 3.3 minimums (Mesa nv50 has the same ones):
   MAX_FRAGMENT_INPUT_COMPONENTS 60 (minimum 128). Mesa nv50 reports 64 for vertex and geometry outputs
   (16 outputs including the position) and 60 for geometry and fragment inputs.
 
+The G86 limit was MEASURED (commit 965b1c75): with 64 components (VP_REG_ALLOC_RESULT 68) glsl-max-varyings
+lost the GPU (gr status 0x100000, data 0x44 at method 0x16b8), so gl-3.0-minmax and gl-3.1-minmax are expected
+failures on the G86.
+
 Rasterization the hardware does its own way (Mesa nv50 programs the same state; not emulated):
 - Smooth points (POINT_SMOOTH_ENABLE): edge coverage 0.322 where piglit's analytic disc gives 0.341, so
   gl-2.1-point-smooth warns.
-- Smooth lines (LINE_WIDTH, LINE_SMOOTH_ENABLE, LINE_STIPPLE as nv50_rasterizer_state_create): the coverage of
-  abutting segments overlaps (general-line-smooth-coverage: 255 where 127 adds up to one), and stippled smooth
-  lines switch per pixel instead of with piglit's one-pixel analytic ramp (general-line-smooth-stipple: 24 94 24
-  where 0 127 0 is expected).
+- Smooth lines are drawn as quads instead (Mesa nv50 uses LINE_SMOOTH_ENABLE): the line geometry program
+  (`cg/line_aa.cc` line_aa_gs, one per vertex program, flat output mask and provoking vertex) clips each segment
+  to w > 0 and emits a strip one pixel beyond its ends and half the width plus one pixel to its sides, with the
+  varyings at their perspective-correct values there and the flat ones from the provoking vertex. It adds the
+  varying (across, along, length, half width) in pixels. The fragment variant (line_aa_fs, Prog::variants with
+  kVariantLineAa) multiplies the colour alpha by the box-filter coverage across times the stippled share of
+  [along - 0.5, along + 0.5] within the segment. The quads are not culled, offset or two-sided, and front facing
+  reads true. Both programs read c[line_cb], filled by line_aa_params(). The hardware LINE_SMOOTH still draws
+  stippled strips and loops (their stipple counter runs on across segments), lines with an application geometry
+  shader, transform feedback or several viewports, and multisampled draws (GL 4.6 section 14.5.4). UNVERIFIED on
+  the G86.
 
 Blending of norm16 and snorm8 targets (beyond Mesa nv50, which marks them non-blendable and lets piglit skip the
 fbo-blending-formats / fbo-blending-snorm subtests through ARB_internalformat_query2 FRAMEBUFFER_BLEND):
