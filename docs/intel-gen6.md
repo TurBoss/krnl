@@ -191,8 +191,9 @@ per command. Larger payloads corrupted terminal text on HD 3000. Wider rows use 
 - Sample shading (PRM, `MSDISPMODE_PERSAMPLE`): subspans of a thread hold consecutive samples, from the pair in bits 7:6
   of g0.0 on, so the number of a sample follows from its slot. Only one of the SIMD8 and SIMD16 programs may run. The
   coverage of the pixel is in the payload, a sample mask goes with the colours in either width, and the pixel interpolator
-  gives the barycentrics for `interpolateAtSample()` and `interpolateAtOffset()`, as on Gfx12. Those of the centroid are
-  not valid for unlit pixels, which take the pixel centre.
+  gives the barycentrics for `interpolateAtSample()` and `interpolateAtOffset()`, as on Gfx12. Those of the centroid
+  may be wrong for unlit pixels (PRM, `3DSTATE_WM`, Barycentric Interpolation Mode), which take the pixel centre. This follows
+  the PRM only: on a Surface Pro 3 `centroid_inputs()` of glsuite gives the same largest error with and without it.
 - There is no viewport extents test before Gen8. The scissor rectangle is always on and cut at the viewport, as drawing
   inside the guardband would reach the pixels around it.
 - Tiled copies of textures and targets come from the pool. When it is full and no copy can go, they use system memory
