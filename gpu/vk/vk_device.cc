@@ -91,7 +91,8 @@ VkPhysicalDeviceFeatures supported_features(VkPhysicalDevice p) {
     s.drawIndirectFirstInstance = VK_TRUE;
     s.depthClamp = (f & abi::kPipeFeatDepthClamp) ? VK_TRUE : VK_FALSE;
     s.geometryShader = (f & abi::kPipeFeatGeometry) ? VK_TRUE : VK_FALSE;
-    s.shaderTessellationAndGeometryPointSize = s.geometryShader;
+    s.tessellationShader = (p->inst->conn.pipe.features2 & abi::kPipeFeat2Tessellation) ? VK_TRUE : VK_FALSE;
+    s.shaderTessellationAndGeometryPointSize = s.geometryShader || s.tessellationShader ? VK_TRUE : VK_FALSE;
     s.alphaToOne = sample_counts(p->inst->conn, false) > VK_SAMPLE_COUNT_1_BIT ? VK_TRUE : VK_FALSE;
     s.depthBiasClamp = VK_TRUE;
     s.fillModeNonSolid = VK_TRUE;
@@ -332,6 +333,13 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
         l.maxGeometryShaderInvocations = gpu::shader::kMaxGsInvocations;
         l.maxGeometryInputComponents = c.max_gs_inputs * 4, l.maxGeometryOutputComponents = c.max_gs_outputs * 4;
         l.maxGeometryOutputVertices = c.max_gs_vertices, l.maxGeometryTotalOutputComponents = c.max_gs_vec4s * 4;
+    }
+    if (c.features2 & abi::kPipeFeat2Tessellation) {
+        l.maxTessellationGenerationLevel = c.max_tess_level, l.maxTessellationPatchSize = c.max_patch_vertices;
+        l.maxTessellationControlPerVertexInputComponents = l.maxTessellationControlPerVertexOutputComponents = c.max_tess_vec4s * 4;
+        l.maxTessellationControlPerPatchOutputComponents = c.max_patch_vec4s * 4;
+        l.maxTessellationControlTotalOutputComponents = c.max_tess_total_vec4s * 4;
+        l.maxTessellationEvaluationInputComponents = l.maxTessellationEvaluationOutputComponents = c.max_tess_vec4s * 4;
     }
     l.maxFragmentOutputAttachments = c.max_targets ? c.max_targets : 1u;
     l.maxFragmentDualSrcAttachments = (c.features & abi::kPipeFeatDualSrc) ? 1 : 0;
