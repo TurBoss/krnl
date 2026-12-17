@@ -397,11 +397,12 @@ bool supported_hook(FbDev* self, const P::State& st, const P::Draw& dr) {
     return true;
 }
 
-// Storage buffer of whole dwords, below the 4 GiB of the address space
-bool storage_buffer(Device& d, const P::Mem& m, bool writes, HwCbuf& out) {
+// Storage buffer k of whole dwords, below the 4 GiB of the address space
+bool storage_buffer(Device& d, const P::Mem& m, bool writes, uint32_t k, StageBind& s) {
     if (!m.size) return true;
     if (!(writes ? before_gpu_write(d, m) : before_gpu_read(d, m))) return no(d, "storage buffer sync");
-    out.addr = pool_va(d, m), out.bytes = m.size > 0xfffffffcu ? 0xfffffffcu : uint32_t(m.size) & ~3u;
+    s.buf[k].addr = pool_va(d, m), s.buf[k].bytes = m.size > 0xfffffffcu ? 0xfffffffcu : uint32_t(m.size) & ~3u;
+    s.driver[eu::kCsSizes + k / 4][k % 4] = s.buf[k].bytes / 4;
     return true;
 }
 
@@ -524,7 +525,7 @@ bool setup_stage(Device& d, const P::State& st, uint32_t stage, const HwShader& 
     }
     for (size_t i = 0; ir && i < ir->sbufs.size(); ++i) {
         const S::StorageBuf& b = ir->sbufs[i];
-        if (!storage_buffer(d, st.gfx_sbuf[stage][b.binding], b.writes, out.buf[b.binding])) return false;
+        if (!storage_buffer(d, st.gfx_sbuf[stage][b.binding], b.writes, b.binding, out)) return false;
         out.buf_writes |= uint32_t{b.writes} << b.binding;
     }
     return true;
@@ -1080,8 +1081,7 @@ bool setup_dispatch(Device& d, P::State& st, const P::Dispatch& x, ComputeSetup&
     Images images;
     if (!setup_images(d, ir, st.img, s.stage, images)) return false;
     for (const S::StorageBuf& sb : ir.sbufs)
-        if (!storage_buffer(d, st.sbuf[sb.binding], sb.writes, s.stage.buf[sb.binding])) return false;
-        else s.stage.driver[eu::kCsSizes + sb.binding / 4][sb.binding % 4] = s.stage.buf[sb.binding].bytes / 4;
+        if (!storage_buffer(d, st.sbuf[sb.binding], sb.writes, sb.binding, s.stage)) return false;
     if (x.indirect.size) {
         if (!before_gpu_read(d, x.indirect)) return no(d, "indirect buffer sync");
         s.indirect = pool_va(d, x.indirect);
