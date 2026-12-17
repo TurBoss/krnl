@@ -566,11 +566,16 @@ int32_t present(fb::FbDev* dev, DrmClientCtx& cctx, uint32_t handle, const Surfa
     ++g_copies;
     gpusrv::BoView dv, sv;
     if (!gpusrv::bo_view(dev, abi::kDrmHandleScanout, cctx.client_pid, dv) || !gpusrv::bo_view(dev, handle, cctx.client_pid, sv)) return 0;
+    // The client flipped before: the screen goes back to the framebuffer, around a part with the image shown so far
+    const bool back = g_scanout && cctx.shown == g_active_crtc_handle;
+    const uint32_t cw = w < src.width ? w : src.width, ch = h < src.height ? h : src.height;
+    if (back && (x || y || cw < dev->width || ch < dev->height)) {
+        gpusrv::BoView shown;
+        if (!gpusrv::bo_view(dev, cctx.shown, cctx.client_pid, shown)) return abi::kErrInval;
+        if (const int32_t r = gpusrv::blit_2d(dev, dv, shown, 0, 0, 0, 0, dev->width, dev->height)) return r;
+    }
     const int32_t r = gpusrv::blit_2d(dev, dv, sv, x, y, sx, sy, w, h);
-    // The client flipped before: its new image is on the screen, not in the surface shown
-    if (!r && g_scanout && cctx.shown == g_active_crtc_handle && !x && !y && w >= dev->width && h >= dev->height &&
-        set_scanout(dev, 0u, vsync))
-        note_shown(cctx, abi::kDrmHandleScanout);
+    if (!r && back && set_scanout(dev, 0u, vsync)) note_shown(cctx, abi::kDrmHandleScanout);
     return r;
 }
 

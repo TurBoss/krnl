@@ -316,6 +316,10 @@ A hint is never a promise. Every use has to give the correct picture, only the s
 | any tiled one | `kFillRect`, `kBlit2d`, `kComposite`, text | see "2D operations" |
 | any tiled one | `kReadPixels`, reads of `/dev/fb0/data` | `color_cpu_begin` |
 
+`kPresent` of a part of the screen is a copy to the firmware's framebuffer. If the display shows a buffer that the same client
+flipped, its image is copied there first and the display goes back to the framebuffer; later parts cost only their own copy.
+A buffer that another client flipped stays on the screen.
+
 There is no conversion for the flip of a target: one copy per frame is what it costs, and a client that flips sets the hint.
 
 ### 2D operations

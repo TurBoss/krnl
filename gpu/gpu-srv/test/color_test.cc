@@ -719,6 +719,52 @@ void display() {
     e.leave();
 }
 
+// A part is presented while the display shows a buffer that the client flipped
+void parts() {
+    constexpr uint32_t kShown = abi::kTexUseTarget | abi::kTexUseScanout;
+    for (const bool tiled : {false, true}) {
+        const char* kind = tiled ? "tiled" : "linear";
+        Client a(40), b(41);
+        const uint32_t full = a.make(kW, kH, abi::kGemFlagVram, tiled ? kShown : 0u), part = a.make(100, 60, abi::kGemFlagVram, tiled ? kShown : 0u);
+        const uint32_t other = b.make(kW, kH, abi::kGemFlagVram, tiled ? kShown : 0u);
+        check((bo(full).color.tiling != 0) == tiled && (bo(part).color.tiling != 0) == tiled, "%s buffers", kind);
+        paint(full, 1), paint(part, 2), paint(other, 3);
+        const GemBo& f = bo(full);
+        const std::vector<uint8_t> was(at(f.vram_off), at(f.vram_off) + f.alloc_sz);
+        auto screen = [&](uint32_t parts_x) { // the part at (0, 0), later also at (parts_x, 0)
+            for (uint32_t y = 0; y < kH; ++y)
+                for (uint32_t x = 0; x < kW; ++x) {
+                    const bool one = x < 50 && y < 40, two = parts_x && x >= parts_x && x < parts_x + 10 && y < 30;
+                    if ((on_screen(x, y) & 0xffffff) != ((one || two ? 2u : 1u) << 16 | (y & 0xff) << 8 | (x & 0xff))) return false;
+                }
+            return true;
+        };
+        for (const uint32_t off : {0u, uint32_t{kEngine}, uint32_t{kEngine | kPipe}, uint32_t{kEngine | kPipe | kView}}) {
+            memset(at(0), 0x77, kPitch * kH);
+            check(a.flip(full) == 0 && screen_is(1), "%s: a flip", kind);
+            const uint64_t flips = g_flips;
+            g_off = off;
+            check(a.submit(GpuCmdOp::kPresent, {part, 0, 0, 50, 40, 0}) >= 0, "%s: a part (off %x)", kind, off), g_off = 0;
+            check(!g_display.tiled && !g_display.off && screen(0) && g_flips == flips, "%s: the part is seen on the image shown before (off %x)", kind, off);
+            for (uint32_t y = 0; y < 30; ++y) memset(at(uint64_t{y} * kPitch + 1000), 0x55, 8); // a second copy of the whole image would remove it
+            check(a.submit(GpuCmdOp::kPresent, {part, 60, 0, 10, 30, 0}) >= 0 && on_screen(250, 5) == 0x55555555, "%s: the next part costs only its own copy", kind);
+            for (uint32_t y = 0; y < 30; ++y)
+                for (uint32_t x = 250; x < 252; ++x) *reinterpret_cast<uint32_t*>(at(uint64_t{y} * kPitch + x * 4)) = 0xff010000u | y << 8 | x;
+            check(screen(60), "%s: both parts", kind);
+            check(!memcmp(was.data(), at(f.vram_off), was.size()), "%s: the client's buffer is not written", kind);
+        }
+        memset(at(0), 0x77, kPitch * kH);
+        check(a.flip(full) == 0 && a.submit(GpuCmdOp::kPresent, {part, 0, 0, kW, kH, 0}) >= 0 && !g_display.tiled && !g_display.off &&
+              (on_screen(99, 59) >> 16 & 0xff) == 2 && (on_screen(100, 59) >> 16 & 0xff) == 1 && (on_screen(99, 60) >> 16 & 0xff) == 1, "%s: a rectangle larger than its buffer", kind);
+        if (tiled) {
+            check(a.flip(full) == 0, "flip"), g_off = kEngine | kPipe | kView | kBlit;
+            check(a.submit(GpuCmdOp::kPresent, {part, 0, 0, 50, 40, 0}) < 0 && g_display.tiled && screen_is(1), "nobody can copy: an error, and the screen stays"), g_off = 0;
+        }
+        check(b.flip(other) == 0 && screen_is(3) && a.submit(GpuCmdOp::kPresent, {part, 0, 0, 50, 40, 0}) >= 0 && screen_is(3), "%s: the buffer of another client stays", kind);
+        a.leave(), b.leave();
+    }
+}
+
 } // namespace
 
 fb::FbDev* fb::probe_fb(abi::IoRing&) {
@@ -756,6 +802,7 @@ int main(int argc, char** argv) {
     if (argc > 2) g_seed = strtoull(argv[2], nullptr, 0);
     std::thread(server_main, 0).detach();
     display();
+    g_tile_scanout = true, parts();
     paths();
     g_card.pipe_tex_linear = true, commands(argc > 1 ? static_cast<uint32_t>(atoi(argv[1])) : 39);
     g_card.pipe_tex_linear = false, commands(13); // sources are copied before they are sampled
