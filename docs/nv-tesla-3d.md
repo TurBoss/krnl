@@ -359,7 +359,9 @@ Colour BOs (`color_layout`, docs/gpu-3d-interface.md) with the target hint and a
 `ColorSurf::tiling` = 0x100 | tile mode, pitch `align(w * 4, 64)`. Buffers that are also shown get tile mode 0, the
 one-GOB blocks of the display's block-linear scanout (`disp_flip`, G84+ cores only); the others the tile mode of their
 height. They are drawn, sampled and copied in place like driver-layout textures. `color_show` waits for the queued
-rendering and flips; `color_cpu_begin` gives no view, so gpu-srv copies through a linear BO with the pipe's blit.
+rendering and flips. `color_cpu_begin` reads the rectangle through the DMA staging (M2MF) into cached rows and
+`color_cpu_end` writes them back through staging slots with the 2D engine. MEASURED on the G86: the earlier linear
+copy read through uncached BAR1 cost 2.3 ms of gpu-srv CPU per 40x40 glReadPixels (piglit lodbias 32 s).
 Depth textures (Z24S8, Z32F, Z32F_S8X24) take the same layout in the window of their zeta storage type (`bl_base`:
 0x20, 0x40, 0x60 views); depth BOs without a typed texture (window and renderbuffer depth, `pipe_zs_size`, gpu-srv
 `driver_zs`) are one such level. Both are bound in place as ZETA with the level's tile mode in ZETA_ADDRESS word 3,
