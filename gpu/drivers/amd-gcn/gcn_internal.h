@@ -688,7 +688,7 @@ struct GcnQSlot {
     uint64_t off = 0;
     uint32_t seq = 0;
 };
-constexpr uint32_t  kGcnMetaShaders             = 17u; // internal clear, blit and compute shaders (gcn_pipe.cc)
+constexpr uint32_t  kGcnMetaShaders             = 18u; // internal clear, blit and compute shaders (gcn_pipe.cc)
 
 // A depth surface the DB has held in its layout (GcnZsLayout), for reads by vram offset (hw_read_rect)
 struct GcnZsSeen {
@@ -747,7 +747,7 @@ struct GcnDev {
     uint32_t     vb_write_off = 0;
     uint32_t     vb_hold = 0;      // draws being built: gcn_wait_idle keeps their pool allocations
     bool         tex_2d = true;    // compressed textures in 2D_TILED_THIN1 where radeonsi picks it, else 1D
-    bool         upload_gpu = true; // texture uploads by CP DMA and image_store, else CPU copies after an idle wait
+    bool         upload_gpu = true; // texture uploads and tiled reads on the GPU, else CPU copies and detiling
     bool         fast_clear = true; // CMASK fast clears of tiled level 0 (new textures), else clear draws
     bool         cb_eliminate = false; // the next draws run CB_ELIMINATE_FAST_CLEAR
     uint32_t     shader_vram_off = 0;

@@ -2464,9 +2464,9 @@ enum MetaSh : uint32_t {
     kMetaVs, kMetaEmpty, kMetaClear, kMetaFetch, kMetaSample,
     kMetaFetchZ, kMetaSampleZ, kMetaDetileZS, kMetaStencilBit,
     kMetaFetchMs, kMetaFetchMsZ, kMetaStencilBitMs, kMetaResolve2, kMetaResolve4, kMetaResolve8, kMetaClampGroups,
-    kMetaUpload,
+    kMetaUpload, kMetaDownload,
 };
-static_assert(kMetaUpload + 1u == kGcnMetaShaders);
+static_assert(kMetaDownload + 1u == kGcnMetaShaders);
 
 // Integer texel coordinates of the floored interpolated coordinate (generic 0) into temp t.xy, lod 0 in t.z
 void meta_coords(S::Module& m, uint32_t t) {
@@ -2483,6 +2483,22 @@ S::Inst& meta_txf(S::Module& m, uint32_t dst, uint32_t coords, uint8_t unit) {
 
 S::Module meta_module(MetaSh id) {
     S::Module m;
+    if (id == kMetaDownload) { // texels of image 1 at the invocation plus cbuf 0 (x, y, layer) to image 0 there
+        m.stage = S::Stage::kCompute;
+        m.local_size[0] = m.local_size[1] = 8;
+        m.image(0, S::TexTarget::k2DArray, S::TexRet::kUint, false);
+        m.image(1, S::TexTarget::k2DArray, S::TexRet::kUint, false);
+        m.images[0].writes = true;
+        m.cbuf(0, 1);
+        const uint32_t gid = m.input(S::Sem::kGlobalId), c = m.temp(), a = m.temp(), v = m.temp();
+        m.emit(S::Op::kMov, S::rdst(c, 7), S::isrc(gid));
+        m.emit(S::Op::kIAdd, S::rdst(a, 7), S::rsrc(c), S::csrc(0, 0));
+        S::Inst& ld = m.emit(S::Op::kLdImg, S::rdst(v), S::rsrc(a));
+        ld.unit = 1, ld.target = S::TexTarget::k2DArray;
+        S::Inst& st = m.emit(S::Op::kStImg, S::Dst{S::File::kNone, 0xF, false, 0, 0, S::kNoRel}, S::rsrc(c), S::rsrc(v));
+        st.unit = 0, st.target = S::TexTarget::k2DArray;
+        return m;
+    }
     if (id == kMetaUpload) { // texels of image 1 at the invocation to image 0 there plus cbuf 0 (x, y, layer)
         m.stage = S::Stage::kCompute;
         m.local_size[0] = m.local_size[1] = 8;
@@ -3249,6 +3265,8 @@ bool zs_tex(const P::Texture& t, uint32_t level, uint32_t layer) {
 
 bool col_upload(GcnDev* d, const P::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w,
                 uint32_t h, const uint8_t* data, bool& done);
+bool col_download(GcnDev* d, const P::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w,
+                  uint32_t h, uint8_t* data, bool& done);
 
 void gcn_zs_seen(GcnDev* d, uint64_t vram, P::PipeFmt fmt, uint32_t width, uint32_t height, uint32_t pitch) {
     for (GcnZsSeen& z : d->zs_seen)
@@ -3295,8 +3313,8 @@ bool hw_read_rect_hook(FbDev* self, uint64_t vram_off, uint32_t level_off, uint3
 
 // Copies a region of a colour chain level and layer from or to rows of whole elements at data; false outside the
 // level or without a CPU view of VRAM. Linear chains are rows of the level pitch, compressed ones 1D or 2D tiled.
-// Uploads go through col_upload on the GPU; this CPU copy remains for reads (a GPU detile into staging rows would
-// replace it) and for uploads col_upload leaves to it (no ring, texel sizes without a UINT format).
+// Uploads and reads of tiled levels go through the GPU (col_upload, col_download); this CPU copy remains for reads
+// of linear levels and as their fallback (no ring, texel sizes without a UINT format, upload_gpu off).
 bool col_copy(GcnDev* d, const P::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w,
               uint32_t h, uint8_t* data, bool to_tex) {
     GcnTexLevel l;
@@ -3355,6 +3373,9 @@ bool pipe_tex_read_hook(FbDev* self, const P::Texture& tex, uint32_t level, uint
         GcnTexLevel l;
         if (!col_chain(tex) || !col_chain_level(d, tex, level, layer, l)) return no(d, "texture region");
         if (!level && !fc_eliminate(d, tex.mem.vram)) return false;
+        bool done = false;
+        if (!col_download(d, tex, level, layer, x, y, w, h, static_cast<uint8_t*>(data), done)) return false;
+        if (done) return true;
         gcn_wait_idle(self); // after the draws that rendered to it
         gcn_hdp_flush(d);
         if (!col_copy(d, tex, level, layer, x, y, w, h, static_cast<uint8_t*>(data), false)) return no(d, "texture region");
@@ -3878,6 +3899,29 @@ bool cs_launch(GcnDev* d, const P::State& st, const GcnPipeShader* cs, const uin
     return true;
 }
 
+// One dispatch of the copy shader cs over w x h invocations: image entries e (T#s, bounds), offset off in cbuf 0
+bool img_copy_launch(GcnDev* d, GcnPipeShader* cs, GcnImgEntry e[2], const uint32_t off[4], uint32_t w, uint32_t h) {
+    e[0].tsharp = e[1].tsharp = abi::cpu_to_le32(1u);
+    volatile uint32_t* it = nullptr;
+    const uint64_t img_mc = gcn_alloc_vb(d, cs->img_count * kGcnImgEntryBytes, &it);
+    for (uint32_t i = 0u; i < cs->img_count; ++i) {
+        const auto* src = reinterpret_cast<const uint32_t*>(&e[cs->img_units[i] ? 1 : 0]);
+        for (uint32_t k = 0u; k < kGcnImgEntryBytes / 4u; ++k) it[i * kGcnImgEntryBytes / 4u + k] = src[k];
+    }
+    if (!d->up_st && !(d->up_st = gpu::make<P::State>())) return no(d, "out of memory");
+    P::State* ms = new (d->up_st) P::State();
+    ms->cb[2][0].cpu = reinterpret_cast<const uint8_t*>(off), ms->cb[2][0].bytes = 16u;
+    if (!d->pipeline_inited) gcn_emit_static_init(d);
+    ++d->draw_serial;
+    GcnPipeShader* const set[1] = {cs};
+    if (!code_resident(d, set, 1u)) return no(d, "shader pool full");
+    const uint32_t groups[3] = {(w + 7u) / 8u, (h + 7u) / 8u, 1u};
+    volatile uint32_t* ng = nullptr;
+    const uint64_t ng_mc = gcn_alloc_vb(d, 16u, &ng);
+    for (uint32_t c = 0u; c < 4u; ++c) ng[c] = abi::cpu_to_le32(c < 3u ? groups[c] : 0u);
+    return cs_launch(d, *ms, cs, groups, ng_mc, img_mc);
+}
+
 // Uploads a region of a colour chain level and layer on the GPU, ordered on the ring after the work that may still
 // read it: rows staged in the vertex pool, then CP DMA for whole rows of linear levels, else image_store through the
 // level's T# (tiled levels; blocks as UINT texels as radeonsi). done unset: the caller copies with the CPU (no ring,
@@ -3938,30 +3982,63 @@ bool col_upload(GcnDev* d, const P::Texture& t, uint32_t level, uint32_t layer, 
         // the target's lanes end at the region: x, y, layer below w, h, d
         e[0].w = abi::cpu_to_le32(ex + ew), e[0].h = abi::cpu_to_le32(ey + r + nr), e[0].d = abi::cpu_to_le32(layer + 1u);
         e[1].w = abi::cpu_to_le32(ew), e[1].h = abi::cpu_to_le32(nr), e[1].d = abi::cpu_to_le32(1u);
-        e[0].tsharp = e[1].tsharp = abi::cpu_to_le32(1u);
-        volatile uint32_t* it = nullptr;
-        const uint64_t img_mc = gcn_alloc_vb(d, cs->img_count * kGcnImgEntryBytes, &it);
-        for (uint32_t i = 0u; i < cs->img_count; ++i) {
-            const auto* src = reinterpret_cast<const uint32_t*>(&e[cs->img_units[i] ? 1 : 0]);
-            for (uint32_t k = 0u; k < kGcnImgEntryBytes / 4u; ++k) it[i * kGcnImgEntryBytes / 4u + k] = src[k];
-        }
-        if (!d->up_st && !(d->up_st = gpu::make<P::State>())) return no(d, "out of memory");
-        P::State* ms = new (d->up_st) P::State();
         const uint32_t off[4] = {ex, ey + r, layer, 0u};
-        ms->cb[2][0].cpu = reinterpret_cast<const uint8_t*>(off), ms->cb[2][0].bytes = 16u;
-        if (!d->pipeline_inited) gcn_emit_static_init(d);
-        ++d->draw_serial;
-        GcnPipeShader* const set[1] = {cs};
-        if (!code_resident(d, set, 1u)) return no(d, "shader pool full");
-        const uint32_t groups[3] = {(ew + 7u) / 8u, (nr + 7u) / 8u, 1u};
-        volatile uint32_t* ng = nullptr;
-        const uint64_t ng_mc = gcn_alloc_vb(d, 16u, &ng);
-        for (uint32_t c = 0u; c < 4u; ++c) ng[c] = abi::cpu_to_le32(c < 3u ? groups[c] : 0u);
-        if (!cs_launch(d, *ms, cs, groups, ng_mc, img_mc)) return false;
+        if (!img_copy_launch(d, cs, e, off, ew, nr)) return false;
     }
     if (dma) gcn_emit_cache_sync(d, kCoherTcActionEna | kCoherTcl1ActionEna);
     gcn_ring_commit(d);
     d->tc_dirty = true;
+    return true;
+}
+
+// Reads a region of a tiled colour chain level and layer through the GPU: image loads through the level's T# into
+// linear staging rows in the vertex pool, then rows to data. done unset: the caller detiles with the CPU (linear
+// levels, no ring, texel sizes without a UINT format). The copy out of staging remains while the hook takes a CPU
+// pointer.
+bool col_download(GcnDev* d, const P::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w,
+                  uint32_t h, uint8_t* data, bool& done) {
+    done = false;
+    const uint32_t bpe = P::fmt_info(t.fmt).bytes, blk = tex_blk(t.fmt);
+    const P::PipeFmt uf = bpe == 1u ? P::PipeFmt::kR8Uint : bpe == 2u ? P::PipeFmt::kR16Uint : bpe == 4u ? P::PipeFmt::kR32Uint
+                        : bpe == 8u ? P::PipeFmt::kR32G32Uint : bpe == 16u ? P::PipeFmt::kR32G32B32A32Uint : P::PipeFmt::kNone;
+    GcnTexLevel cl;
+    if (!d->ring_ready || !d->upload_gpu || uf == P::PipeFmt::kNone || !col_chain_level(d, t, level, 0u, cl) ||
+        cl.tile_index == kGcnTileLinearAligned || !gcn_mem_gpu(d, t.mem.vram, cl.total))
+        return true;
+    auto mip = [level](uint32_t v) { return v >> level ? v >> level : 1u; };
+    const bool is3d = t.target == abi::PipeTexTarget::k3D;
+    const uint32_t lw = mip(t.width), lh = mip(t.height), n = is3d ? mip(t.depth ? t.depth : 1u) : (t.depth ? t.depth : 1u);
+    if (x > lw || w > lw - x || y > lh || h > lh - y || (x | y) % blk || layer >= n || !w || !h) return true;
+    const uint32_t ex = x / blk, ey = y / blk, ew = (w + blk - 1u) / blk, eh = (h + blk - 1u) / blk;
+    const uint32_t lew = (lw + blk - 1u) / blk, leh = (lh + blk - 1u) / blk;
+    const uint32_t row = ew * bpe, pitch = (row + 255u) & ~255u;
+    const uint32_t band = zs_band_rows(d, pitch, eh);
+    GcnPipeShader* cs = meta_shader(d, kMetaDownload);
+    if (!band || !cs || pitch / bpe > 0x4000u) return true;
+    const uint64_t lvl_mc = d->vram_mc_base + t.mem.vram + cl.off;
+    const ImgFmtDesc tf = map_tex_fmt(uf);
+    gcn_pipe_flush_rt(d); // draws that rendered to it
+    for (uint32_t r = 0u; r < eh; r += band) {
+        const uint32_t nr = eh - r < band ? eh - r : band;
+        volatile uint32_t* stg = nullptr;
+        const uint64_t sv = zs_staging(d, pitch * nr, &stg);
+        const VbHold hold(d);
+        GcnImgEntry e[2] = {};
+        write_img_tsharp(e[0].desc, tf, {d->vram_mc_base + sv, ew, nr, 1u, pitch / bpe, kGcnTileLinearGeneral,
+                                         kGcnImgType2DArray, 0u, 0u, false});
+        write_img_tsharp(e[1].desc, tf, {lvl_mc, lew, leh, n, cl.pitch_px, cl.tile_index, kGcnImgType2DArray, 0u, n - 1u,
+                                         t.levels > 1u});
+        e[0].w = abi::cpu_to_le32(ew), e[0].h = abi::cpu_to_le32(nr), e[0].d = abi::cpu_to_le32(1u);
+        e[1].w = abi::cpu_to_le32(lew), e[1].h = abi::cpu_to_le32(leh), e[1].d = abi::cpu_to_le32(n);
+        const uint32_t off[4] = {ex, ey + r, layer, 0u};
+        if (!img_copy_launch(d, cs, e, off, ew, nr)) return false;
+        gcn_wait_idle(&d->base); // the staged rows reach memory (the hold keeps them)
+        gcn_hdp_flush(d);
+        const auto* s8 = reinterpret_cast<const volatile uint8_t*>(stg);
+        for (uint32_t i = 0u; i < nr; ++i)
+            for (uint32_t b = 0u; b < row; ++b) data[size_t{r + i} * row + b] = s8[size_t{i} * pitch + b];
+    }
+    done = true;
     return true;
 }
 

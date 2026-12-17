@@ -103,7 +103,10 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
     leaves the CMASK out of new chains.
   - Clears and blits of tiled levels draw. A source level is a 2D view of the chain (BASE_LEVEL,
     BASE_ARRAY). CP DMA and the CPU handle linear rows only.
-  - Uploads write tiled levels with image_store (col_upload). Reads detile with the CPU.
+  - Uploads write tiled levels with image_store (col_upload). Reads of tiled levels detile on the GPU
+    (col_download): image loads through the level's T# into linear staging rows in the vertex pool,
+    an idle wait, then one copy of the rows to the caller. The CPU detile stays as the fallback, and
+    upload_gpu 0 makes both directions CPU copies.
   - Window colour buffers that are shown need the DISPLAY micro tile mode, not 13 or 14; they are
     not driver layouts yet.
 - **Texel buffers (kBuffer):** the unit's T# slot holds a V#: stride = element bytes, NUM_RECORDS =
