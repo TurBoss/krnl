@@ -1957,10 +1957,13 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
                 // 2D macro tiles without FMASK and compression: FMASK and CMASK registers as radeonsi without FMASK
                 const uint32_t ns = static_cast<uint32_t>(__builtin_ctz(s.samples));
                 const uint32_t pt = ml.c.pitch / 8u - 1u, sl = ml.c.pitch / 8u * (ml.c.height / 8u) - 1u;
-                const uint64_t mbase = ms_base(d, s.mem.vram, ml) + uint64_t{s.layer} * ml.c.slice_bytes;
+                // the first slice and SLICE_START: 2D tiles rotate their banks by the slice index
+                const uint64_t mbase = ms_base(d, s.mem.vram, ml);
+                const uint32_t n = s.layers > 1u ? s.layers : 1u;
                 cb_vals[0] = static_cast<uint32_t>(mbase >> 8);
                 cb_vals[1] = pt | pt << 20; // TILE_MAX, FMASK_TILE_MAX
                 cb_vals[2] = sl;
+                cb_vals[3] = s.layer | (s.layer + n - 1u) << 13;
                 cb_vals[5] = ml.c.tile_index | ml.c.tile_index << 5 | ns << 12 | ns << 15; // NUM_SAMPLES, NUM_FRAGMENTS
                 const uint32_t cm[4] = {cb_vals[0], 0u, cb_vals[0], sl}; // CMASK, CMASK_SLICE, FMASK, FMASK_SLICE
                 pm4_set_context_reg_seq(emit, cb_reg + 0x1Cu, cm, 4u);
@@ -2019,8 +2022,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
             l.stencil = ml.stencil, l.db_fmt = ml.db_fmt;
             l.pitch_px = ml.c.pitch, l.height_px = ml.c.height;
             const uint64_t first = ms_base(d, st.zs.mem.vram, ml) - d->vram_mc_base - st.zs.mem.vram;
-            l.z_off = first + uint64_t{st.zs.layer} * ml.c.slice_bytes;
-            l.s_off = first + ml.s_off + uint64_t{st.zs.layer} * ml.s.slice_bytes;
+            l.z_off = first, l.s_off = first + ml.s_off; // the first slices, DB_DEPTH_VIEW SLICE_START the layer
         } else {
             zs_surf_layout(st.zs, l); // checked by pipe_draw_supported
         }
@@ -2050,7 +2052,8 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         pm4_set_context_reg(emit, kCtxDbZWriteBase, zbase);
         pm4_set_context_reg(emit, kCtxDbDepthSize, (zp8 & 0x7FFu) | ((zh8 & 0x7FFu) << 11));
         pm4_set_context_reg(emit, kCtxDbDepthSlice, zslice & 0x3FFFFFu);
-        pm4_set_context_reg(emit, kCtxDbDepthView, st.zs.layers > 1u ? (st.zs.layers - 1u) << 13 : 0u); // SLICE_MAX
+        const uint32_t zfirst = ms_zs ? st.zs.layer : 0u, zn = st.zs.layers > 1u ? st.zs.layers : 1u;
+        pm4_set_context_reg(emit, kCtxDbDepthView, zfirst | (zfirst + zn - 1u) << 13); // SLICE_START, SLICE_MAX
         if (fb_w == 0u) { fb_w = st.zs.width; fb_h = st.zs.height; }
 
         uint32_t db_ctl = 0u;
