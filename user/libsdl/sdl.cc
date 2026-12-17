@@ -280,8 +280,15 @@ void SDL_FreeSurface(SDL_Surface* surface) {
 
 SDL_Window* SDL_CreateWindow(const char* /*title*/, int /*x*/, int /*y*/, int w, int h, Uint32 flags) {
     if (!g_gl_ready) g_gl_ready = glCreateContext();
-    g_win.w = (g_gl_ready && glGetWidth() > 0) ? static_cast<int>(glGetWidth()) : w;
-    g_win.h = (g_gl_ready && glGetHeight() > 0) ? static_cast<int>(glGetHeight()) : h;
+    const int sw = g_gl_ready ? static_cast<int>(glGetWidth()) : 0, sh = g_gl_ready ? static_cast<int>(glGetHeight()) : 0;
+    const bool screen = (flags & SDL_WINDOW_FULLSCREEN) || w <= 0 || h <= 0 || w > sw || h > sh;
+    if (sw > 0 && sh > 0 && screen) w = sw, h = sh;
+    const bool same = g_win.w ? g_win.w == w && g_win.h == h : w == sw && h == sh;
+    if (g_gl_ready && !same) { // the context holds the size
+        glDestroyContext();
+        g_gl_ready = glCreateWindowContext(GL_TRUE, w, h);
+    }
+    g_win.w = w, g_win.h = h;
     g_win.flags = flags;
     return &g_win;
 }
