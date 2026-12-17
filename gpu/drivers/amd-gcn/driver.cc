@@ -3370,6 +3370,7 @@ FbDev* probe_amd_gcn_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.ring_vram_off   = tail_base + kRingOffRel;
     d.ring_va         = vram_va + d.ring_vram_off;
     d.cursor_vram_off = tail_base + kCursorOffRel;
+    d.mc_default_off  = tail_base + kMcDefaultPageRel;
     d.cursor_va       = vram_va + d.cursor_vram_off;
 
     d.base.hw_fill_rect            = gcn_hw_fill_rect;

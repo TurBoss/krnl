@@ -120,8 +120,16 @@ void gcn_sh_mem_init(GcnDev* d) {
     wr(d, kRegSrbmGfxCntl, 0u);
 }
 
+// Firmware leaves AGP 0..0 live: MC [0, 4 MiB) would reach host RAM 0..4 MiB; BOT above TOP closes it.
+// Misses of the system aperture went to VRAM offset 0 (the scanout), now to a reserved page as amdgpu's mem_scratch
+void gcn_mc_apertures(GcnDev* d) {
+    wr(d, kRegMcVmAgpBase, 0u), wr(d, kRegMcVmAgpTop, 0u), wr(d, kRegMcVmAgpBot, 0x3FFFFu);
+    if (d->mc_default_off) wr(d, kRegMcVmSysAperDefault, static_cast<uint32_t>((d->vram_mc_base + d->mc_default_off) >> 12));
+}
+
 const char* gcn_gart_init(GcnDev* d, uint64_t want) {
     if (d->gart_heap) return nullptr;
+    gcn_mc_apertures(d);
     const uint32_t fb_loc = rd(d, kRegMcVmFbLocation);
     if (!d->base.pixels || !fb_loc || fb_loc == ~0u) return "no FB location";
     const uint64_t fb_end = uint64_t{(fb_loc >> 16) + 1u} << 24;
@@ -131,8 +139,6 @@ const char* gcn_gart_init(GcnDev* d, uint64_t want) {
     bytes &= ~(kGartAlign - 1u);
     if (!bytes) return "no system memory for the GART";
     uint64_t start = ((ap_end > fb_end ? ap_end : fb_end) + kGartAlign - 1u) & ~(kGartAlign - 1u);
-    // Firmware leaves AGP 0..0 live: MC [0, 4 MiB) would reach host RAM 0..4 MiB; BOT above TOP closes it
-    wr(d, kRegMcVmAgpBase, 0u), wr(d, kRegMcVmAgpTop, 0u), wr(d, kRegMcVmAgpBot, 0x3FFFFu);
     if (start + bytes > kMcLimit) return "MC address space";
     uint64_t dummy = 0u;
     uint32_t dh = 0u;

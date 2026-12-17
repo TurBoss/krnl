@@ -401,9 +401,9 @@ the Kabini boot script keeps it at 0.
   [0, 4 MiB) live and mapped to host physical memory 0..4 MiB. A null or small GPU address would
   then read or write host RAM. gcn_gart_init writes AGP_BASE 0, AGP_TOP 0, AGP_BOT 0x3FFFF (BOT above
   TOP disables the aperture, as gmc_v7_0_mc_program does without AGP; the fields are 18 bits in
-  4 MiB units, gmc_7_1_sh_mask.h). Such accesses now go to MC_VM_SYSTEM_APERTURE_DEFAULT_ADDR,
-  which firmware leaves at the VRAM base. amdgpu points it at a reserved VRAM scratch page; that is
-  still open here.
+  4 MiB units, gmc_7_1_sh_mask.h). Such accesses go to MC_VM_SYSTEM_APERTURE_DEFAULT_ADDR. Firmware
+  leaves that at the VRAM base, the scanout. gcn_mc_apertures points it at a 4 KiB page reserved
+  in the VRAM tail (kMcDefaultPageRel), like amdgpu's mem_scratch. Both happen at GART init.
 - **Placement:** the range starts at the first 2 MiB boundary past the FB location and the system
   aperture. Offsets are relative to the VRAM base, like
   VRAM offsets, so T#, V#, CB, DB and CP DMA addresses need no special case.

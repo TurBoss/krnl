@@ -667,14 +667,16 @@ constexpr uint32_t  kGcnStencilInvert           = 7u;
 constexpr uint32_t  kGcnStencilIncrWrap         = 8u;
 constexpr uint32_t  kGcnStencilDecrWrap         = 9u;
 
-// --- VRAM Reserved Tail Layout (top 384 KiB fixed + dynamically sized VB pool below it) ---
+// --- VRAM Reserved Tail Layout (top 388 KiB fixed + dynamically sized VB pool below it) ---
 // [tail_base + 0x00000 .. +0x20000): 128 KiB Legacy GCN ISA Shader Pool
 // [tail_base + 0x20000 .. +0x30000):  64 KiB gpu::pipe Programmable Shader Pool (256 x 256B blocks)
 // [tail_base + 0x30000 .. +0x50000): 128 KiB Mono 1bpp Scratch Texture Buffer
 // [tail_base + 0x50000 .. +0x58000):  32 KiB CP PM4 Ring Buffer (8192 dwords)
 // [tail_base + 0x58000 .. +0x5C000):  16 KiB 64x64 ARGB8888 HW Cursor Surface
 // [tail_base + 0x5C000 .. +0x60000):  16 KiB Fallback WB/Fence Scratch Page
-constexpr uint32_t  kTailFixedBytes             = 384u * 1024u;
+// [tail_base + 0x60000 .. +0x61000):   4 KiB MC default page (system aperture misses)
+constexpr uint32_t  kTailFixedBytes             = 388u * 1024u;
+constexpr uint32_t  kMcDefaultPageRel           = 0x60000u;
 constexpr uint32_t  kShaderPoolOffRel           = 0x00000u;
 constexpr uint32_t  kShPipeBase                 = 0x20000u;
 constexpr uint32_t  kShPipeBlocks               = 256u; // 256 * 256B = 64 KiB
@@ -1004,6 +1006,7 @@ struct GcnDev {
     bool         tess_rings_dirty = false; // VGT_TF_RING_SIZE, HS_OFFCHIP_PARAM, TF_MEMORY_BASE are behind
     uint32_t     so_serial = 0u;
     // GART (gcn_gart.cc): system pages at [gart_off, gart_off + gart_bytes) past VRAM, their PTEs at gart_pt_off
+    uint64_t     mc_default_off = 0u; // VRAM page for MC accesses outside every aperture
     uint64_t     gart_off = 0u, gart_bytes = 0u, gart_pt_off = 0u, gart_dummy = 0u;
     uint32_t     gart_dummy_handle = 0u;
     gpu::RangeHeap*     gart_heap = nullptr;
@@ -1095,6 +1098,8 @@ bool gcn_ms_layout(const GcnDev* d, gpu::pipe::PipeFmt fmt, uint32_t samples, ui
 // --- GART (gcn_gart.cc) ---
 // SH_MEM_* apertures of all 16 VMIDs, SRBM_GFX_CNTL back at VMID 0
 void gcn_sh_mem_init(GcnDev* d);
+// AGP aperture closed, system aperture misses to the reserved default page
+void gcn_mc_apertures(GcnDev* d);
 // Places the GART after the FB in MC space with up to `want` bytes and sets hw_sys_take/give; nullptr or the refusal
 const char* gcn_gart_init(GcnDev* d, uint64_t want);
 // CPU view of [off, off + bytes) in VRAM or one system map, nullptr otherwise
