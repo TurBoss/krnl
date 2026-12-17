@@ -83,6 +83,14 @@ constexpr Chip kChips[] = {
 
 constinit Device g_dev;
 
+// What the display reads; a colour copy stands for its pitch surface
+void status_hook(FbDev* self, gpu::Vec<char>& out) {
+    Device& d = *reinterpret_cast<Device*>(self);
+    nv::disp_scanout_status(d, out, [](nv::Gpu& g, uint64_t surf, uint64_t& key, uint32_t& pitch) {
+        return accel3d_scanout_copy(static_cast<Device&>(g), surf, key, pitch);
+    });
+}
+
 // PTIMER must advance or every timeout loop below would spin forever.
 bool timer_runs(const Mmio& m) {
     const uint64_t t0 = m.ns();
@@ -248,6 +256,7 @@ FbDev* probe_nv_tesla_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
 
     // The firmware framebuffer stays usable without display takeover.
     const bool disp = nv::disp_init(d, *d.chip->disp);
+    d.base.hw_status = status_hook;
     if (disp) {
         nv::disp_hook(d);
         if (accel3d) accel3d_hook_scanout(d);

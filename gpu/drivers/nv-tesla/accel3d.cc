@@ -2547,6 +2547,13 @@ void hw_vram_retire(FbDev* self, uint64_t vram_off, uint64_t bytes) {
 
 } // namespace
 
+bool accel3d_scanout_copy(Device& d, uint64_t copy, uint64_t& key, uint32_t& pitch) {
+    if (!d.accel) return false;
+    for (const CSurf& c : d.accel->cs)
+        if (c.mem.vram == copy && !c.b128) return key = c.key, pitch = c.pitch, true;
+    return false;
+}
+
 void accel3d_hook_scanout(Device& d) {
     FbDev& b = d.base;
     if (!b.hw_3d_accel || !b.hw_set_scanout || b.hw_set_scanout == set_scanout) return;

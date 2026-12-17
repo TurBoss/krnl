@@ -221,6 +221,8 @@ uint16_t cp_class(uint32_t chipset);
 void accel3d_hook(Device& d);
 void accel3d_lost(Device& d);
 void accel3d_hook_scanout(Device& d); // after nv::disp_hook: flips wait for resolved, finished rendering
+// Pitch surface (VRAM address and pitch) whose colour copy at VRAM address copy the display may read
+bool accel3d_scanout_copy(Device& d, uint64_t copy, uint64_t& key, uint32_t& pitch);
 
 // Push buffer writer: NV50 method headers (subchannel 13:15, method 2:12, count 18:28; 0x40000000 non-incr).
 class Pb {
