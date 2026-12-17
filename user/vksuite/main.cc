@@ -4761,9 +4761,11 @@ void test_compute_exchange() {
     }
 }
 
-void test_compute_formats() {
-    g_test = "compute-formats";
+// unknown: the shader declares no formats, the views decide (shaderStorageImageRead/WriteWithoutFormat)
+void test_compute_formats(bool unknown) {
+    g_test = unknown ? "compute-formats-unknown" : "compute-formats";
     if (!g_compute || C.props.limits.maxPerStageDescriptorStorageImages < 7) return;
+    if (unknown && !(C.features.shaderStorageImageReadWithoutFormat && C.features.shaderStorageImageWriteWithoutFormat)) return;
     constexpr uint32_t kImages = 7;
     const VkFormat fmts[kImages] = {VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R8G8B8A8_SNORM,
                                     VK_FORMAT_R32_SFLOAT,          VK_FORMAT_R16G16B16A16_SINT,   VK_FORMAT_R8G8B8A8_UINT,
@@ -4777,7 +4779,8 @@ void test_compute_formats() {
         t[k] = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     }
     t[kImages] = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    CsPipe c = make_cs(kSpv_imgfmt_comp, sizeof(kSpv_imgfmt_comp), t, kImages + 1, 8);
+    CsPipe c = unknown ? make_cs(kSpv_imgnofmt_comp, sizeof(kSpv_imgnofmt_comp), t, kImages + 1, 8)
+                       : make_cs(kSpv_imgfmt_comp, sizeof(kSpv_imgfmt_comp), t, kImages + 1, 8);
     // rows read back per dispatch: the buffer stays within maxStorageBufferRange
     const uint32_t row_bytes = W * kImages * 16, max_rows = C.props.limits.maxStorageBufferRange / row_bytes;
     const uint32_t rows = max_rows < H ? max_rows : H;
@@ -5918,7 +5921,8 @@ extern "C" int main() { // krnl libc entry
         test_compute_groups();
         test_compute_texel_buffer();
         test_compute_exchange();
-        test_compute_formats();
+        test_compute_formats(false);
+        test_compute_formats(true);
         test_compute_packed_formats();
         test_compute_gather();
         test_compute_scratch();
