@@ -282,15 +282,35 @@ S::Module empty_fs() {
     return m;
 }
 
-HwShader* build(Device& d, const S::Module& m, const char* name) {
+HwShader* build(Device& d, const S::Module& m, const char* name, const eu::CgOptions& o = {}) {
     const char* err = nullptr;
     if (!S::validate(m, &err)) {
         d.log("render: internal shader invalid:", ~0ull, name);
         return nullptr;
     }
-    HwShader* s = shader_create(d, m, eu::CgOptions{});
+    HwShader* s = shader_create(d, m, o);
     if (!s) d.log("render: internal shader did not compile:", ~0ull, name);
     return s;
+}
+
+// The program of a texel copy from src. Where surfaces select no channels, there is one for each selection.
+const HwShader* copy_fs(Device& d, const HwSurf& src, bool from_w, bool to_w) {
+    constexpr uint32_t kIdentity = 4 | 5 << 3 | 6 << 6 | 7 << 9;
+    Render& r = *d.r3d;
+    uint32_t swz = 0;
+    for (uint32_t c = 0; c < 4; ++c) swz |= uint32_t{src.swizzle[c]} << (3 * c);
+    if (hw_caps(d).surface_swizzle || swz == kIdentity) {
+        if (!from_w && !to_w) return r.rect_fetch;
+        HwShader*& x = r.rect_w[to_w];
+        return x ? x : x = build(d, w_fs(to_w), "w_fs");
+    }
+    const uint32_t key = swz | (to_w ? 2u : from_w ? 1u : 0u) << 12;
+    for (const Render::CopyFs& x : r.rect_swizzled)
+        if (x.key == key) return x.fs;
+    eu::CgOptions o;
+    o.tex_swizzle[0] = static_cast<uint16_t>(swz | eu::CgOptions::kTexSwizzle);
+    HwShader* x = build(d, from_w || to_w ? w_fs(to_w) : fetch_fs(), "copy_fs", o);
+    return x && r.rect_swizzled.push({key, x}) ? x : nullptr;
 }
 
 float ndc(uint32_t v, uint32_t size) { return 2.0f * static_cast<float>(v) / static_cast<float>(size) - 1.0f; }
@@ -436,7 +456,7 @@ bool rect_clear_color(Device& d, const HwSurf& dst, const P::Rect& r, const uint
 }
 
 // Stencil replace without colour target: honours any write mask.
-bool rect_clear_zs(Device& d, const HwSurf* depth, float z, const HwSurf* stencil, uint8_t smask, uint8_t v, const P::Rect& r) {
+bool rect_clear_zs(Device& d, const HwSurf* depth, float z, const HwSurf* stencil, uint8_t smask, uint8_t v, const P::Rect& r, bool write) {
     RectBatch rb(d);
     if (!rb.ok || (!depth && !stencil)) return rb.ok;
     const float tc[4] = {};
@@ -446,13 +466,14 @@ bool rect_clear_zs(Device& d, const HwSurf* depth, float z, const HwSurf* stenci
     s.nrt = 0, s.samples = dst.samples;
     if (depth) {
         s.depth = *depth, s.has_depth = true;
-        s.ds.depth_test = s.ds.depth_write = true, s.ds.depth_func = abi::PipeCompare::kAlways;
+        s.ds.depth_test = s.ds.depth_write = write, s.ds.depth_func = abi::PipeCompare::kAlways;
         s.rs.flags |= abi::kPipeRsClipHalfZ | abi::kPipeRsDepthClamp;
         const float zc = z < 0.0f ? 0.0f : z > 1.0f ? 1.0f : z;
         for (uint32_t k = 0; k < 4; ++k) __builtin_memcpy(&rb.b.state[s.vb[0].addr / 4 + 8 * k + 2], &zc, 4);
     }
     if (stencil) {
-        s.stencil = *stencil, s.has_stencil = true;
+        if (hw_caps(d).zs_combined && !stencil->w_tiled) s.depth = *stencil, s.has_depth = true; // in this buffer
+        else s.stencil = *stencil, s.has_stencil = true;
         s.ds.stencil = true;
         s.ds.front.zpass = abi::PipeStencilOp::kReplace;
         s.ds.front.ref = v, s.ds.front.writemask = smask;
@@ -640,16 +661,15 @@ bool rect_copies(Device& d, const CopyRect* c, uint32_t n, const void* bulk, uin
     if (!rb.ok) return false;
     const uint32_t max_dim = hw_caps(d).max_dim;
     const auto draw = [&](HwSurf dst, HwSurf src, P::Rect r, P::Rect from, uint8_t mask) {
-        const HwShader* fs = d.r3d->rect_fetch;
         uint32_t k[8] = {r.w, r.h};
         const bool to = dst.w_tiled;
+        const HwShader* fs = copy_fs(d, src, src.w_tiled, to);
+        if (!fs) return false;
         if (to || src.w_tiled) {
             HwSurf& w = to ? dst : src;
             const TexPos at = w_pos(w);
             k[2] = at.x, k[3] = at.y;
-            HwShader*& x = d.r3d->rect_w[to];
-            if (!x && !(x = build(d, w_fs(to), "w_fs"))) return false;
-            fs = x, w = w_view(w, max_dim);
+            w = w_view(w, max_dim);
             if (to) k[2] += r.x, k[3] += r.y, k[4] = from.x, k[5] = from.y, from = r = w_rect(r, at);
         }
         const float tc[4] = {static_cast<float>(from.x), static_cast<float>(from.y), static_cast<float>(from.x + from.w),

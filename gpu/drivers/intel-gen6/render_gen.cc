@@ -19,21 +19,29 @@ const HwCaps& hw_caps(const Device& d) {
                                       .statistics = true, .ps_count_shift = 2, .tessellation = true, .tess_domain = true,
                                       .vertex_streams = gpu::shader::kMaxVertexStreams, .native_layout = true, .max_store = 1024};
     constexpr uint32_t kGt1Threads = 24, kGt2Threads = 60; // PRM volume 1 part 1, 3.2.1
-    // crocus_screen.c, genxml field widths; a vertex URB entry has at most 5 x 128 bytes
+    // PRM volume 4 part 1, 2.2.1 and 2.11.2.1.1 (surfaces), 2.12 (samplers, gather4), 3.9.2.1.1 (messages), volume 2 part 1,
+    // 1.4.7 (a vertex URB entry has at most 5 x 128 bytes), 2.2.1 (restart), 8.1.11 (logic operations); gx60 for field widths
     static constexpr HwCaps kGen60 = {
         .max_dim = 8192, .max_layers = 512, .max_pitch = 1u << 17, .max_vs_rows = 10,
         .max_units = 16, .max_tiled_bytes = 8, .samples = 1 | 4,
-        .cube_arrays = false, .surface_swizzle = false, .copy_consts = false, .system_copies = true,
-        .any_restart = false, .zs_combined = true, .logic_int = false, .gather = false, .ms_blocks = true,
-        .polygon_ids = false, .raw_images = 16, .cs_threads = kGt2Threads, .cs_indirect = false, .stencil_views = true,
-        .empty_samples = true, .statistics = true, .gs_loops = true, .gs_streams = true, .max_store = 2048,
+        .surface_swizzle = false, .copy_consts = false, .system_copies = true,
+        .any_restart = false, .zs_combined = true, .zs_apart = true, .smooth_hiz = false,
+        .logic_int = false, .gather = false, .ms_blocks = true,
+        .polygon_ids = false, .raw_images = 16, .sample_shading = true, .multi_viewport = true, .cs_threads = kGt2Threads, .cs_indirect = false,
+        .cull_distance = true, .stencil_views = true, .empty_samples = true, .statistics = true, .gs_loops = true, .gs_streams = true,
+        .native_layout = true, .max_store = 2048, .level_targets = false,
     };
     static constexpr HwCaps kGen60Gt1 = [] {
         HwCaps c = kGen60;
         c.cs_threads = kGt1Threads;
         return c;
     }();
-    return !d.snb() ? kGen75 : d.chip->gt == 1 ? kGen60Gt1 : kGen60;
+    constexpr auto linear = [](HwCaps c) {
+        c.native_layout = false;
+        return c;
+    };
+    static constexpr HwCaps kCaps[3][2] = {{kGen75, linear(kGen75)}, {kGen60Gt1, linear(kGen60Gt1)}, {kGen60, linear(kGen60)}};
+    return kCaps[!d.snb() ? 0 : d.chip->gt == 1 ? 1 : 2][d.swizzled];
 }
 
 bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows& rows) { return gen(d).draw(d, b, s, next, rows); }
@@ -41,7 +49,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
 bool emit_compute(Device& d, Batch& b, const ComputeSetup& s) { return d.snb() ? compute60(d, b, s) : compute75(d, b, s); }
 
 bool emit_hiz(Device& d, Batch& b, const HwSurf& depth, HizOp op, const HwSurf* stencil, uint8_t value, bool) {
-    return !d.snb() && emit_hiz75(d, b, depth, op, stencil, value);
+    return d.snb() ? emit_hiz60(d, b, depth, op, stencil, value) : emit_hiz75(d, b, depth, op, stencil, value);
 }
 
 void emit_finish(Batch&) {} // the fence behind every batch flushes

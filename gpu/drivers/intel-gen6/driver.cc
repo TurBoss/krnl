@@ -2,7 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "drivers/intel-common/render.h"
+#include "render_gen.h"
 #include "regs.h"
 #include "common/lru_cache.h"
 #include "core/mem.h"
@@ -74,7 +74,9 @@ bool start(abi::IoRing& ring, Device& d, const abi::PciDevInfo& p) {
     if (!pool_init(d, fb, bytes, ap.map_size, usr::query_system_ram_bytes(ring))) return false;
     d.aperture = reinterpret_cast<volatile uint8_t*>(abi::pci_bar_va(p, 2)) + fb;
     d.pixels = reinterpret_cast<volatile uint32_t*>(d.aperture);
-    return d.snb() ? display_make_linear(d, fb) : display_init(d);
+    if (!(d.snb() ? display_make_linear(d, fb) : display_init(d))) return false;
+    swizzle_off(d);
+    return true;
 }
 
 void render_start(Device& d) {
@@ -86,6 +88,7 @@ void render_start(Device& d) {
         add(d, " rcs 3d failed: ");
         return add(d, d.status);
     }
+    if (d.snb()) power_up60(d);
     const auto text = d.hw_blit_mono1bpp; // the blitter needs no change of engines for text
     render_hook(d);
     if (text) d.hw_blit_mono1bpp = text;
