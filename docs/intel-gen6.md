@@ -55,6 +55,8 @@ Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt
   (`intel-common/hang.h`) is a new fence, a change of `ACTHD`, a unit in `INSTDONE` that gets done for the first time, or
   a pipeline counter that moves, so a long batch or draw goes on. The windower counts started pixel threads for this in
   all draws, except in those outside of an open samples query.
+- A request that makes progress has 10 s (`kRequestUs`), from when the one before it was done. Then it counts as locked up, too
+  (`request takes too long`): an endless loop in a shader must not keep the GPU from all other programs.
 - It is checked when somebody waits for a fence or polls one, and by `rest_hook` while work is unfinished. `recover()` names
   the request that hung and the last one that was lost; see "GPU resets" in `gpu-3d-interface.md`.
 - The kernel ends a call to the server after 5 s. libGL and libvk poll a fence before they read pixels, textures, buffers

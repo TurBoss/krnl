@@ -1,4 +1,4 @@
-// Host test: who is told what after a GPU reset (WorkLog), and which work of a driver it took (ResetLog)
+// Host test: who is told what after a GPU reset (WorkLog), which work of a driver it took (ResetLog), and when there is one (HangWatch)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -7,6 +7,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
 
 namespace usr {
 void* malloc(size_t n) { return std::malloc(n); }
@@ -140,6 +141,48 @@ void reset_log() {
     check(!w.lost(0, 0xfffffffdu) && w.lost(0, 1), "numbers wrap");
 }
 
+// An engine whose registers move, or not, while the clock runs
+struct Busy {
+    struct {
+        const uint64_t* t;
+        uint64_t now_us() const { return *t; }
+    } sys{&now};
+    uint64_t now = 1;
+    bool moves = true;
+    uint32_t rd(uint32_t) const { return moves ? static_cast<uint32_t>(now) : 7; }
+
+    // Time until the watch gives up the request behind fence, 0: never within a minute
+    template <class Ask> uint64_t given_up(uint32_t step, Ask&& ask) {
+        for (const uint64_t from = now; now < from + 60000000; now += step)
+            if (ask()) return now - from;
+        return 0;
+    }
+};
+
+void hang_watch() {
+    using namespace fb::intel;
+    for (const bool polls : {false, true}) {
+        const uint32_t step = polls ? 50000 : kHangLookUs;
+        Busy b;
+        HangWatch w;
+        uint32_t fence = 5;
+        const auto ask = [&] { return polls ? w.poll(b, 0x2000, true, fence) : w.look(b, 0x2000, true, fence); };
+        const auto near = [&](uint64_t t, uint64_t want) { return t >= want && t <= want + 4 * step; };
+        check(near(b.given_up(step, ask), kRequestUs) && w.overtime(), "a request that makes progress without end");
+        w.restart();
+        check(near(b.given_up(step, ask), kRequestUs), "the next one has the same time");
+        w.restart(), b.moves = false;
+        check(near(b.given_up(step, ask), kHangUs) && !w.overtime(), "no progress: the short limit");
+        w.restart(), b.moves = true;
+        uint64_t last = b.now;
+        check(!b.given_up(step, [&] { return b.now - last > 9000000 ? ++fence, last = b.now, ask() : ask(); }), "long requests one after the other");
+        w.restart();
+        check(!ask(), "a new request");
+        b.now += 3600000000ull, ++fence;
+        check(!ask() && near(b.given_up(step, ask), kRequestUs), "time without work does not count");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -147,6 +190,7 @@ int main() {
     attribution(0xfffffffdu);
     failures();
     reset_log();
+    hang_watch();
     std::printf("work_log_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed != 0;
 }
