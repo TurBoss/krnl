@@ -390,7 +390,7 @@ Msg urb(Urb op, uint32_t offset, bool per_slot, bool channel_mask, const Gen& g)
 }
 
 Msg urb_vec4(const UrbVec4Msg& u, const Gen& g) {
-    if (g.verx10 < 60 || g.verx10 > 75 || (g.verx10 < 70 && (u.read || u.per_slot || u.oword))) return fail(kNoMsg);
+    if (g.verx10 < 60 || g.verx10 > 75 || (g.verx10 < 70 && (u.read || u.per_slot || u.oword || u.single))) return fail(kNoMsg);
     if (u.offset > (g.verx10 < 70 ? 0x3fu : 0x7ffu)) return fail("URB offset out of range");
     Msg m;
     m.sfid = kSfidUrb;
@@ -398,7 +398,15 @@ Msg urb_vec4(const UrbVec4Msg& u, const Gen& g) {
         m.desc = u.offset << 4 | 1u << 10 | 1u << 14 | (u.complete ? 1u << 15 : 0);
         return m;
     }
-    m.desc = (u.read ? 2u : 0) | (u.oword ? 1u : 0) | u.offset << 3 | 1u << 14 | (u.complete ? 1u << 15 : 0) | (u.per_slot ? 1u << 16 : 0);
+    m.desc = (u.read ? 2u : 0) | (u.oword ? 1u : 0) | u.offset << 3 | (u.single ? 0 : 1u << 14) | (u.complete ? 1u << 15 : 0) |
+             (u.per_slot ? 1u << 16 : 0);
+    return m;
+}
+
+Msg urb_atomic(Urb op, const Gen& g) {
+    if (g.verx10 != 75 || (op != Urb::kAtomicMov && op != Urb::kAtomicInc)) return fail(kNoMsg);
+    Msg m;
+    m.sfid = kSfidUrb, m.desc = static_cast<uint32_t>(op);
     return m;
 }
 

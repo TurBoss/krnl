@@ -46,6 +46,7 @@ struct HwCaps {
     bool empty_samples = false;  // multisampled draws without targets (State::empty_samples)
     bool gs_streams = false;     // geometry programs write stream output, vertices are URB entries of their own
     bool tessellation = false;
+    bool tess_domain = false;    // control programs depend on the domain and the spacing of the evaluation shader
     uint32_t vertex_streams = 0; // of geometry shaders, 0: stream 0 only
     bool native_layout = false;  // textures and depth live in the hardware's layout only (render_native.cc)
     uint32_t max_store = 16384;  // bytes of an ordered write with store commands, a draw copies more than that faster

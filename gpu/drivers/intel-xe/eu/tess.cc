@@ -24,8 +24,8 @@ constexpr uint32_t kPreload = 12; // input vec4s read at the start of an evaluat
 // Place of an output in the entry, of vertex 0 if it has one per vertex; kNoV when the control shader has none
 uint32_t Isel::patch_slot(const S::Io& io) const {
     const PatchLayout& l = *tess.layout;
-    if (io.sem == S::Sem::kTessOuter) return 0;
-    if (io.sem == S::Sem::kTessInner) return 1;
+    if (!g.vec4_dispatch && io.sem == S::Sem::kTessOuter) return 0;
+    if (!g.vec4_dispatch && io.sem == S::Sem::kTessInner) return 1;
     const bool whole = S::patch_io(io.sem);
     const Vec<VueSlot>& slots = whole ? l.patch : l.vertex;
     for (uint32_t s = 0; s < slots.size(); ++s)
@@ -35,15 +35,16 @@ uint32_t Isel::patch_slot(const S::Io& io) const {
 
 // g0 header, g1 URB handles of the patches, the primitive ids, a GRF of URB handles per input vertex, push constants
 const char* Isel::hs_prologue() {
-    if (g.verx10 != 120) return "tessellation on this hardware generation";
+    if (g.verx10 != 120 && g.verx10 != 75) return "tessellation on this hardware generation";
     if (!o.prev_vue || !o.patch_vertices || o.patch_vertices > S::kMaxPatchVertices) return "control shader without a vertex layout";
+    if (g.vec4_dispatch) return hs_vec4_prologue();
     p.patch.vertices = m.patch_vertices, p.gs_invocations = m.patch_vertices;
     for (const S::Io& io : m.outputs)
         if (io.sem != S::Sem::kTessOuter && io.sem != S::Sem::kTessInner) (S::patch_io(io.sem) ? p.patch.patch : p.patch.vertex).push({io.sem, io.index});
     if (p.patch.patch.failed() || p.patch.vertex.failed()) return "out of memory";
     if (p.patch.owords() > kMaxPatchOwords) return "control shader output exceeds a URB entry";
     p.gs_entry_rows = (p.patch.owords() + 3) / 4;
-    tess.layout = &p.patch, tess.flip = o.isolines, tess.patch = phys(1, Type::kUD);
+    tess.layout = &p.patch, tess.flip = o.domain == S::Domain::kIsolines, tess.patch = phys(1, Type::kUD);
 
     const Opnd id = vreg(new_v(1), Type::kUD);
     width(emit(Op::kShr, id, Opnd{scalar(grf(0, Type::kUD, 8)), kNoV}, imm(16, Type::kUD)), 8).i.nomask = true;
@@ -61,6 +62,10 @@ const char* Isel::hs_prologue() {
     gs.vertices = next, next += o.patch_vertices;
     p.grf_start = push_base = next;
     payload_end = next + p.push_regs;
+    return hs_ids(id);
+}
+
+const char* Isel::hs_ids(Opnd id) {
     if (m.patch_vertices > 1 && !p.patch.vertex.empty())
         imul(tess.own = vtmp(Type::kUD), id, imm(static_cast<uint32_t>(p.patch.vertex.size()), Type::kUD));
 
@@ -90,10 +95,10 @@ bool Isel::by_id(const S::Src& s) const {
 // URB handles of the input vertices first + idx; an index out of range reads vertex 0
 Opnd Isel::hs_handle(Opnd idx, uint32_t first) {
     const Opnd sel = vtmp(Type::kUD);
-    emit(Op::kMov, sel, phys(gs.vertices, Type::kUD));
+    emit(Op::kMov, sel, vertex_handle(0));
     for (uint32_t k = 1; k < o.patch_vertices; ++k) {
         cmp(kCmZ, typed(idx, Type::kD), imm(k - first, Type::kD));
-        pmov(sel, phys(gs.vertices + k, Type::kUD));
+        pmov(sel, vertex_handle(k));
     }
     return sel;
 }
@@ -110,6 +115,7 @@ Opnd Isel::vertex_offset(const S::Src& s) {
 
 // An output of the control shader, in either stage
 void Isel::patch_read(const S::Io& io, const S::Src& s, Opnd c[4]) {
+    if (g.vec4_dispatch) return patch_read_vec4(io, s, c);
     for (uint32_t k = 0; k < 4; ++k) c[k] = imm(0, Type::kUD);
     uint32_t at = patch_slot(io);
     const bool whole = S::patch_io(io.sem), rel = !whole && s.rel != S::kNoRel;
@@ -133,9 +139,10 @@ void Isel::tess_read(const S::Src& s, GsVertexIn& e) {
         for (Opnd& c : e.c) c = imm(0, Type::kUD);
         return;
     }
-    gs_read(s.rel == S::kNoRel ? phys(gs.vertices + s.buf, Type::kUD)
-            : by_id(s)         ? tess.own_in
-                               : hs_handle(vreg(temp_v(s.rel, s.rel_comp & 3), Type::kUD), s.buf), e);
+    const Opnd h = s.rel == S::kNoRel ? vertex_handle(s.buf)
+                   : by_id(s)         ? tess.own_in
+                                      : hs_handle(vreg(temp_v(s.rel, s.rel_comp & 3), Type::kUD), s.buf);
+    g.vec4_dispatch ? vertex_read_vec4(h, e) : gs_read(h, e);
 }
 
 Opnd Isel::hs_output(const S::Src& s, uint32_t comp) {
@@ -149,6 +156,7 @@ Opnd Isel::hs_output(const S::Src& s, uint32_t comp) {
 
 // Writes the components an instruction left in the registers of an output
 void Isel::hs_store(const S::Dst& d) {
+    if (g.vec4_dispatch) return hs_store_vec4(d);
     const S::Io& io = m.outputs[d.index];
     const bool flip = tess.flip && io.sem == S::Sem::kTessOuter, off = !S::patch_io(io.sem) && tess.own.v != kNoV;
     uint32_t mask = d.mask & S::kMaskAll;
@@ -168,6 +176,7 @@ void Isel::hs_store(const S::Dst& d) {
 
 // The thread ends with a write, here to a dword after the levels that nobody reads
 void Isel::hs_end() {
+    if (g.vec4_dispatch) return hs_end_vec4();
     const Opnd msg = payload(5, true);
     msg_header(msg, tess.patch), msg_mov(msg, 1, imm(4u << 16, Type::kUD));
     for (uint32_t c = 0; c < 3; ++c) msg_mov(msg, 2 + c, imm(0, Type::kUD));
@@ -177,8 +186,9 @@ void Isel::hs_end() {
 
 // g0 header with the URB handle of the patch and the primitive id, the coordinate, g4 URB handles, push constants
 const char* Isel::ds_prologue() {
-    if (g.verx10 != 120) return "tessellation on this hardware generation";
+    if (g.verx10 != 120 && g.verx10 != 75) return "tessellation on this hardware generation";
     if (!o.prev_patch) return "evaluation shader without a patch layout";
+    if (g.vec4_dispatch) return ds_vec4_prologue();
     tess.layout = o.prev_patch, tess.flip = m.domain == S::Domain::kIsolines, tess.patch = Opnd{scalar(grf(0, Type::kUD)), kNoV};
     p.grf_start = push_base = 5;
     payload_end = push_base + p.push_regs;

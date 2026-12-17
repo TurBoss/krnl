@@ -130,11 +130,16 @@ Msg urb(Urb op, uint32_t offset, bool per_slot, bool channel_mask, const Gen& g 
 // only, of whole units, without per_slot and channel masks.
 struct UrbVec4Msg {
     bool read = false, oword = false, per_slot = false;
-    bool complete = false; // last write of a vertex shader
+    bool complete = false; // last write of a vertex shader; reads: the last one of the entries
+    bool single = false;   // one entry with two vec4s to a register, per_slot and OWORD as for vertex 0
     uint32_t offset = 0;
 };
 inline constexpr uint32_t kUrbAllChannels = 0xff00;
 Msg urb_vec4(const UrbVec4Msg& m, const Gen& g);
+// Gfx7.5: kAtomicMov of header dword 2 or kAtomicInc, which returns the value before, of a dword of the entry in header dword 0.
+// Its index is in the descriptor from this bit on.
+inline constexpr uint32_t kUrbAtomicIndexShift = 3;
+Msg urb_atomic(Urb op, const Gen& g);
 
 // Gfx6 geometry threads: header dword 0 is the handle of one vertex whose vec4s follow each other, two to a register, dword 2
 // the kUrbPrim flags. Offset in 32 byte units; next: the vertex is complete, the response is the handle for another one.

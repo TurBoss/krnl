@@ -26,17 +26,18 @@ struct VarKey {
     uint8_t id_shift = 0;           // CgOptions::prim_id_shift
     uint8_t samples = 0;            // CgOptions::samples of programs that depend on them
     bool per_sample = false;
-    // Control programs: CgOptions::patch_vertices and isolines. Evaluation programs: vertices of the patch and how many of the
-    // outputs before are values of the patch
+    // Control programs: CgOptions::patch_vertices, domain and spacing, only isolines without HwCaps::tess_domain. Evaluation
+    // programs: vertices of the patch and how many of the outputs before are values of the patch
     uint8_t patch_vertices = 0, patch_slots = 0;
-    bool isolines = false;
+    S::Domain domain = S::Domain::kTriangles;
+    S::Spacing spacing = S::Spacing::kEqual;
     bool operator==(const VarKey& k) const {
         for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u)
             if (swizzle[u] != k.swizzle[u]) return false;
         return clamp == k.clamp && targets == k.targets && flat == k.flat && a0 == k.a0 && pull == k.pull && pass == k.pass &&
                pass_id == k.pass_id && polygon == k.polygon && pv_first == k.pv_first && strip == k.strip && id_shift == k.id_shift &&
                samples == k.samples && per_sample == k.per_sample && patch_vertices == k.patch_vertices && patch_slots == k.patch_slots &&
-               isolines == k.isolines;
+               domain == k.domain && spacing == k.spacing;
     }
     // As the program was first compiled, but for targets and flat
     bool plain() const {
@@ -184,7 +185,7 @@ HwShader* variant(Device& d, PipeShader* p, const S::Module& ir, const VarKey& k
     o.pull_bufs = key.pull, o.prim_id_shift = key.id_shift;
     if (key.samples) o.samples = key.samples, o.sample_pos = P::sample_positions(key.samples), o.per_sample = key.per_sample;
     for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u) o.tex_swizzle[u] = key.swizzle[u];
-    o.patch_vertices = key.patch_vertices, o.isolines = key.isolines;
+    o.patch_vertices = key.patch_vertices, o.domain = key.domain, o.spacing = key.spacing;
     eu::PatchLayout patch;
     if (ir.stage == S::Stage::kTessEval) {
         for (size_t i = 0; i < v->prev.size(); ++i) ok = ok && (i < key.patch_slots ? patch.patch : patch.vertex).push(v->prev[i]);
@@ -610,7 +611,9 @@ bool setup_tess(Device& d, const P::State& st, DrawSetup& s, TessBind& bind, con
     if (!st.tcs || !st.tcs_ir || !st.tes_ir) return no(d, "no control shader");
     const S::Module& ir = *st.tes_ir;
     VarKey hkey = stage_key(d, st, P::kStageTcs, st.tcs), dkey = stage_key(d, st, P::kStageTes, st.tes);
-    hkey.patch_vertices = static_cast<uint8_t>(st.patch_vertices), hkey.isolines = ir.domain == S::Domain::kIsolines;
+    hkey.patch_vertices = static_cast<uint8_t>(st.patch_vertices);
+    if (hw_caps(d).tess_domain) hkey.domain = ir.domain, hkey.spacing = ir.spacing;
+    else if (ir.domain == S::Domain::kIsolines) hkey.domain = ir.domain;
     s.tcs = variant(d, ps(st.tcs), *st.tcs_ir, hkey, s.vs->prog.vue, tcs_img);
     if (!s.tcs) return no(d, "control program variant");
     gpu::Vec<eu::VueSlot> out;

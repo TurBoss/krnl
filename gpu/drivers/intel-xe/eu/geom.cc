@@ -178,13 +178,8 @@ Opnd Isel::gs_input(const S::Src& s, uint32_t comp) {
     for (const GsVertexIn& e : gs.used)
         if (same(e)) return e.c[comp];
     GsVertexIn e{s.index, s.buf, s.rel, s.rel_comp, {}};
-    if (g.vec4_dispatch) {
-        gs_read_vec4(e);
-        if (!gs.used.push(e)) fail("out of memory");
-        return e.c[comp];
-    }
-    if (m.stage != S::Stage::kGeometry) {
-        tess_read(s, e);
+    if (m.stage != S::Stage::kGeometry || g.vec4_dispatch) {
+        m.stage != S::Stage::kGeometry ? tess_read(s, e) : gs_read_vec4(e);
         if (!gs.used.push(e)) fail("out of memory");
         return e.c[comp];
     }

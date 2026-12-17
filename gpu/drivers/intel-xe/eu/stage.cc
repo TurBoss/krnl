@@ -1257,7 +1257,7 @@ void Isel::vue_write_vec4(uint32_t at, const Opnd* off, bool eot) {
             urb_row_vec4(msg, 1 + j, v);
         }
         UrbVec4Msg u;
-        u.offset = at + s / 2, u.per_slot = off, u.complete = last && m.stage == S::Stage::kVertex;
+        u.offset = at + s / 2, u.per_slot = off, u.complete = last && m.stage != S::Stage::kGeometry;
         send(urb_vec4(u, g), msg, 1 + rows, 0, true);
         code.back().i.eot = last;
     }
