@@ -11,7 +11,7 @@ using namespace detail;
 namespace {
 
 constexpr uint32_t kMagic = 0x474c5042; // "GLPB", native byte order: binaries do not move between machines
-constexpr uint32_t kFormat = 5;         // bumped when Program gets a field or one changes its meaning but not its size
+constexpr uint32_t kFormat = 6;         // bumped when Program gets a field or one changes its meaning but not its size
 
 uint32_t hash(const uint8_t* p, size_t n, uint32_t h) {
     for (size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 0x01000193u;
@@ -74,7 +74,7 @@ template <class A, class P> void fields(A& a, P& p) {
     a.vec(p.storage), a.vec(p.counters), a.vec(p.buffer_vars), a.vec(p.images);
     a.vec(p.attribs), a.vec(p.frag_outputs), a.vec(p.captured), a.vec(p.capture_decls), a.pod(p.capture_stride);
     for (auto& d : p.defaults) a.vec(d);
-    a.pod(p.uniform_vec4s), a.pod(p.spare), a.pod(p.sampler_lod), a.pod(p.sbuf_size), a.pod(p.image_size);
+    a.pod(p.uniform_vec4s), a.pod(p.spare), a.pod(p.sampler_lod), a.pod(p.sbuf_size), a.pod(p.image_size), a.pod(p.tex_samples);
     a.pod(p.varying_vec4s), a.pod(p.color_outputs), a.pod(p.int_outputs), a.pod(p.clip_distances), a.pod(p.cull_distances), a.pod(p.flags);
     a.vec(p.io_in), a.vec(p.io_out), a.vec(p.inputs), a.vec(p.outputs);
     a.vec(p.subroutines), a.vec(p.sub_uniforms), a.vec(p.sub_compat);
@@ -100,7 +100,7 @@ bool save(const Program& p, uint32_t key, Vec<uint8_t>& out) {
     return true;
 }
 
-bool load(const uint8_t* data, size_t n, uint32_t key, Program& p) {
+static bool load_all(const uint8_t* data, size_t n, uint32_t key, Program& p) {
     Load a{data, n};
     Header h{};
     a.pod(h);
@@ -109,7 +109,11 @@ bool load(const uint8_t* data, size_t n, uint32_t key, Program& p) {
     if (hash(a.p, a.left, 0x811c9dc5u) != h.sum) return false;
     fields(a, p);
     if (a.ok) log_str(p.log, "");
-    return p.ok = a.ok && !a.left && !p.log.failed();
+    return a.ok && !a.left;
+}
+
+bool load(const uint8_t* data, size_t n, uint32_t key, Program& p) {
+    return fill(p, [&](Program& made) { return load_all(data, n, key, made); });
 }
 
 } // namespace gpu::shader::glsl

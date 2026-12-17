@@ -1085,6 +1085,7 @@ bool Front::map_input(Var& v) {
             case BiInstanceIndex: case BiInstanceId: if (fs) return fail("bad input built-in", l.builtin); sem = Sem::kInstanceId; break;
             case BiFragCoord: if (!fs) return fail("bad input built-in", l.builtin); sem = Sem::kFragCoord; break;
             case BiFrontFacing: if (!fs) return fail("bad input built-in", l.builtin); sem = Sem::kFrontFace; break;
+            case BiHelperInvocation: if (!fs) return fail("bad input built-in", l.builtin); sem = Sem::kHelper; break;
             case BiPointCoord: if (!fs) return fail("bad input built-in", l.builtin); sem = Sem::kPointCoord; break;
             case BiPrimitiveId: if (!fs) return fail("bad input built-in", l.builtin); sem = Sem::kPrimitiveId; break;
             case BiLayer: if (!fs) return fail("bad input built-in", l.builtin); sem = Sem::kLayer; break;
@@ -1113,7 +1114,7 @@ bool Front::map_input(Var& v) {
             index = l.loc;
         }
         Interp ip = Interp::kSmooth;
-        if (m_.stage == Stage::kCompute || sem == Sem::kPrimitiveId || sem == Sem::kLayer || (sem >= Sem::kSampleId && sem < Sem::kPatch)) ip = Interp::kFlat;
+        if (m_.stage == Stage::kCompute || sem == Sem::kPrimitiveId || sem == Sem::kLayer || sem == Sem::kHelper || (sem >= Sem::kSampleId && sem < Sem::kPatch)) ip = Interp::kFlat;
         else if (l.flags & kDFlat || (fs && l.scalar != kTFloat && l.builtin == kNo)) ip = Interp::kFlat;
         else if (l.flags & kDNoPersp) ip = Interp::kNoPerspective;
         const uint8_t mask = static_cast<uint8_t>(mask_n(l.n) << l.comp);
@@ -1438,26 +1439,31 @@ namespace gpu::shader {
 
 bool spirv_to_ir(const uint32_t* words, size_t count, const SpirvOptions& opt, Module& out, SpirvReflection* refl,
                  SpirvError* err) {
+    out = Module{}; // what both had is from before the session
     if (refl) *refl = SpirvReflection{};
-    // Opposite byte order (SPIR-V 2.3: the magic number gives the endianness): parse a swapped copy.
-    Vec<uint32_t> swapped;
-    if (words && count && words[0] == __builtin_bswap32(spv::kMagic)) {
-        if (!swapped.resize(count)) {
-            if (err) *err = SpirvError{"out of memory", 0, 0};
-            out = Module{};
-            return false;
+    SpirvError e;
+    bool ok = false;
+    const bool fits = usr::Session::run([&] {
+        // Opposite byte order (SPIR-V 2.3: the magic number gives the endianness): parse a swapped copy.
+        const uint32_t* w = words;
+        Vec<uint32_t> swapped;
+        if (w && count && w[0] == __builtin_bswap32(spv::kMagic)) {
+            (void)swapped.resize(count);
+            for (size_t i = 0; i < swapped.size(); ++i) swapped[i] = __builtin_bswap32(w[i]);
+            w = swapped.data();
         }
-        for (size_t i = 0; i < count; ++i) swapped[i] = __builtin_bswap32(words[i]);
-        words = swapped.data();
-    }
-    spv::Front f(words, count, opt, out, refl);
-    const bool r = f.run();
-    if (err) *err = f.err;
-    if (!r) {
-        out = Module{};
-        if (refl) *refl = SpirvReflection{};
-    }
-    return r;
+        Module made;
+        SpirvReflection r;
+        spv::Front f(w, count, opt, made, refl ? &r : nullptr);
+        ok = f.run();
+        e = f.err;
+        if (!ok) return;
+        out = static_cast<Module&&>(made); // the moves allocate nothing
+        if (refl) *refl = static_cast<SpirvReflection&&>(r);
+    });
+    if (!fits) e.msg = "out of memory", e.no_memory = true;
+    if (err) *err = e;
+    return fits && ok;
 }
 
 } // namespace gpu::shader

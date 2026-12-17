@@ -523,6 +523,16 @@ constexpr uint32_t kPipeFeat2VertexStores = 1u << 8;   // vertex, control, evalu
 constexpr uint32_t kPipeFeat2PipelineStats = 1u << 9;  // the statistics queries, PipeQueryType::kIaVertices to kCsInvocations
 constexpr uint32_t kPipeFeat2DepthBounds = 1u << 10;   // kPipeDsDepthBounds
 constexpr uint32_t kPipeFeat2MirrorClamp = 1u << 11;   // PipeWrap::kMirrorClampToEdge
+// Math operations keep the error limits of GL_ARB_shader_precision: kDiv 2.5 ulp, kRsq 2, kSqrt, kExp2 and kLog2 3, kPow 16
+constexpr uint32_t kPipeFeat2ShaderPrecision = 1u << 12;
+constexpr uint32_t kPipeFeat2GroupVote = 1u << 13;       // shader::Op::kVoteAny
+constexpr uint32_t kPipeFeat2FineDerivatives = 1u << 14; // kDdx within the pixel's own row of the quad, kDdy within its column
+constexpr uint32_t kPipeFeat2TargetReads = 1u << 15;     // a draw may sample texels of its own targets that earlier draws wrote
+constexpr uint32_t kPipeFeat2TexEtc2 = 1u << 16;         // ETC2 and EAC textures
+constexpr uint32_t kPipeFeat2HelperInput = 1u << 17;     // Sem::kHelper
+constexpr uint32_t kPipeFeat2FloatExchange = 1u << 18;   // kAtomImg with AtomOp::kXchg on images of kR32Float
+constexpr uint32_t kPipeFeat2Doubles = 1u << 19;         // shader ops of class kD except kDFma
+constexpr uint32_t kPipeFeat2DoubleFma = 1u << 20;       // shader::Op::kDFma, rounded once; only with kPipeFeat2Doubles
 
 // Limits of the executing backend; 0 = no fixed limit. Point size and line width are f32 bits.
 struct PipeCaps {
@@ -613,6 +623,8 @@ enum class PipeFmt : uint32_t {
     // kPipeSetTexture view format of a kZ24UnormS8Uint / kZ32FloatS8X24Uint texture: its stencil as uint in R (G, B 0,
     // A 1); drivers able to sample it report kFmtCapTexture for it
     kS8Uint,
+    kEtc2Rgb8Unorm, kEtc2Rgb8Srgb, kEtc2Rgb8A1Unorm, kEtc2Rgb8A1Srgb, kEtc2Rgba8Unorm, kEtc2Rgba8Srgb, // kPipeFeat2TexEtc2
+    kEacR11Unorm, kEacR11Snorm, kEacRg11Unorm, kEacRg11Snorm,
     kCount
 };
 

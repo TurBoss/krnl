@@ -1287,7 +1287,7 @@ void glint::read_comp_slice(const GlCompImage& im, uint32_t x, uint32_t y, uint3
     for (uint32_t r = 0; r < h; ++r)
         for (uint32_t c = 0; c < w; ++c) {
             uint8_t* o = dst + r * stride + c * bpp;
-            if (gpu::bc::is_float(im.fmt)) {
+            if (gpu::bc::is_wide(im.fmt)) {
                 const auto* hf = reinterpret_cast<const uint16_t*>(px.data) + 4u * (size_t{r} * w + c);
                 const float v[4] = {gpu::sw::h2f(hf[0]), gpu::sw::h2f(hf[1]), gpu::sw::h2f(hf[2]), 1.0f};
                 px_pack(format, type, v, o, true, false);

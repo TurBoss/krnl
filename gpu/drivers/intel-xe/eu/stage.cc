@@ -208,8 +208,28 @@ Opnd Isel::interpolated(uint32_t input, uint32_t comp, const Opnd* x, const Opnd
     return typed(r, Type::kUD);
 }
 
-// Four bits for each subspan from g1.0 on
+// Words 0 to 15 for the channels of the thread
+Opnd Isel::slot_numbers() {
+    const Opnd t = vreg(new_v(1), Type::kUW);
+    width(emit(Op::kMov, t, Opnd{imm_v(0x76543210), kNoV}), 8).i.nomask = true;
+    if (wr > 1) {
+        VInst& v = width(emit(Op::kAdd, part(t, 1), t, imm(8, Type::kUW)), 8);
+        v.i.nomask = v.partial = true;
+    }
+    return t;
+}
+
+// Four bits for each subspan from g1.0 on. Before Gfx8 subspans hold consecutive samples, from the pair in g0.0 on
 Opnd Isel::sample_id() {
+    if (g.verx10 < 80) {
+        const Opnd id = vtmp(Type::kUD), first = vtmp(Type::kUD);
+        emit(Op::kShr, id, slot_numbers(), imm(2, Type::kUW));
+        if (wr > 1 && o.samples <= 4) return id; // a thread has them all
+        emit(Op::kAnd, first, Opnd{scalar(grf(0, Type::kUD)), kNoV}, imm((g.verx10 < 70 ? 7u : 3u) << 6, Type::kUD));
+        emit(Op::kShr, first, first, imm(5, Type::kUD));
+        emit(Op::kOr, id, id, first);
+        return id;
+    }
     const Opnd w = vtmp(Type::kUW), id = vtmp(Type::kUD);
     width(emit(Op::kShr, w, Opnd{region(grf(1, Type::kUB), 1, 8, 0), kNoV}, Opnd{imm_v(0x44440000), kNoV}), simd).i.nomask = true;
     emit(Op::kAnd, id, w, imm(0xf, Type::kUD));
@@ -221,9 +241,88 @@ void Isel::sample_offsets(Opnd xy[2]) {
     for (uint32_t k = 0; k < 2; ++k) {
         const Opnd i = vtmp(Type::kUD);
         xy[k] = vtmp(Type::kF);
-        emit(Op::kMov, i, Opnd{region(grf(pos_reg, Type::kUB, k), 16, 8, 2), kNoV});
+        if (g.verx10 < 80) // a source of two register results spans two registers
+            for (uint32_t h = 0; h < wr; ++h) width(emit(Op::kMov, part(i, h), Opnd{region(grf(pos_reg, Type::kUB, 16 * h + k), 16, 8, 2), kNoV}), 8, 8 * h);
+        else emit(Op::kMov, i, Opnd{region(grf(pos_reg, Type::kUB, k), 16, 8, 2), kNoV});
         emit(Op::kMov, xy[k], i);
         emit(Op::kMul, xy[k], xy[k], Opnd{imm_f(1.0f / 16.0f), kNoV});
+    }
+}
+
+// Barycentrics for interpolate() without a pixel interpolator, and of the centroid before Gfx8. i/w, j/w and 1/w are linear
+// in the window.
+void Isel::bary_at(const S::Inst& x, bool np, Opnd xy[2]) {
+    const uint32_t mode = (np ? kNonPerspPixel : kPerspPixel) + (p.per_sample ? 2 : 0);
+    const auto load = [&](uint32_t k, uint32_t from, Opnd to) {
+        for (uint32_t h = 0; h < wr; ++h) width(emit(Op::kMov, part(to, h), phys(bary_reg[from] + 2 * h + k, Type::kF)), 8, 8 * h);
+    };
+    if (x.op == S::Op::kInterpC) {
+        for (uint32_t k = 0; k < 2; ++k) {
+            load(k, mode, xy[k] = vtmp(Type::kF));
+            if (p.per_sample) continue; // a covered sample is in the primitive
+            const size_t at = code.size();
+            load(k, mode + 1, xy[k]);
+            for (size_t i = at; i < code.size(); ++i) code[i].i.pred = kPredNormal, code[i].i.flag = live_flag, code[i].partial = true;
+        }
+        return;
+    }
+    // The values of the payload and their slopes, for all pixels of a quad whatever the flow
+    const size_t quads = code.size();
+    Opnd v[3], slope[3][2];
+    const uint32_t n = np ? 2 : 3;
+    if (!np) math(kMathInv, v[2] = vtmp(Type::kF), phys(src_w_reg, Type::kF));
+    for (uint32_t k = 0; k < 2; ++k) {
+        load(k, mode, v[k] = vtmp(Type::kF));
+        if (!np) emit(Op::kMul, v[k], v[k], v[2]);
+    }
+    for (uint32_t k = 0; k < n; ++k)
+        for (uint32_t a = 0; a < 2; ++a) quad_diff(slope[k][a] = vtmp(Type::kF), v[k], a ? 0x44 : 0xa0, a ? 0xee : 0xf5, false);
+    for (size_t i = quads; i < code.size(); ++i) code[i].i.nomask = true;
+    Opnd d[2], from[2]; // from the position of the barycentrics to the one asked for
+    if (p.per_sample) sample_offsets(from);
+    if (x.op == S::Op::kInterpS) {
+        const Opnd sel = fetch(x.src[1], 0, Type::kUD, true);
+        for (uint32_t k = 0; k < 2; ++k) {
+            d[k] = vtmp(Type::kF);
+            if (sel.r.is_imm()) {
+                emit(Op::kMov, d[k], Opnd{imm_f(o.sample_pos[sel.r.imm & (o.samples - 1)][k]), kNoV});
+                continue;
+            }
+            const Opnd num = vtmp(Type::kUD);
+            emit(Op::kAnd, num, sel, imm(o.samples - 1, Type::kUD));
+            emit(Op::kMov, d[k], Opnd{imm_f(o.sample_pos[0][k]), kNoV});
+            for (uint32_t s = 1; s < o.samples; ++s) {
+                cmp(kCmZ, num, imm(s, Type::kUD));
+                pmov(d[k], Opnd{imm_f(o.sample_pos[s][k]), kNoV});
+            }
+        }
+    } else {
+        for (uint32_t k = 0; k < 2; ++k) {
+            Opnd at = fetch(x.src[1], k, Type::kF, true);
+            if (at.r.is_imm()) at = materialize(at);
+            d[k] = vtmp(Type::kF);
+            if (k) emit(Op::kMul, d[k], at, push_const(0, 0, Type::kF)); // turned around the pixel centre with the rows
+            else emit(Op::kMov, d[k], at);
+        }
+    }
+    const bool corner = x.op == S::Op::kInterpS; // sample positions count from the pixel's corner, offsets from its centre
+    for (uint32_t k = 0; k < 2; ++k) {
+        if (p.per_sample) {
+            from[k].r.neg = !from[k].r.neg;
+            emit(Op::kAdd, d[k], d[k], from[k]);
+        }
+        if (corner != p.per_sample) emit(Op::kAdd, d[k], d[k], Opnd{imm_f(corner ? -0.5f : 0.5f), kNoV});
+    }
+    for (uint32_t k = 0; k < n; ++k)
+        for (uint32_t a = 0; a < 2; ++a) {
+            const Opnd r = vtmp(Type::kF);
+            emit(Op::kMad, r, v[k], slope[k][a], d[a]);
+            v[k] = r;
+        }
+    if (!np) math(kMathInv, v[2], v[2]);
+    for (uint32_t k = 0; k < 2; ++k) {
+        xy[k] = np ? v[k] : vtmp(Type::kF);
+        if (!np) emit(Op::kMul, xy[k], v[k], v[2]);
     }
 }
 
@@ -238,6 +337,10 @@ void Isel::interpolate(const S::Inst& x) {
     Opnd bx[2], by[2];
     if (own) {
         // nothing to ask for
+    } else if (g.verx10 < 70 || (g.verx10 < 80 && x.op == S::Op::kInterpC)) {
+        Opnd xy[2];
+        bary_at(x, np, xy);
+        for (uint32_t h = 0; h < wr; ++h) bx[h] = part(xy[0], h), by[h] = part(xy[1], h);
     } else if (x.op == S::Op::kInterpC) {
         const uint32_t r = bary_reg[np ? kNonPerspCentroid : kPerspCentroid];
         for (uint32_t h = 0; h < wr; ++h) bx[h] = phys(r + 2 * h, Type::kF), by[h] = phys(r + 2 * h + 1, Type::kF);
@@ -362,8 +465,11 @@ const char* Isel::prologue() {
 
     // FS: g0, g1, barycentrics (x, y GRFs per 8 pixels, in mode order), source depth / W, sample positions, coverage masks,
     // push constants, setup data
-    bool fragcoord = false, sample_input = false, unlit = false;
+    bool fragcoord = false, unlit = false;
     p.per_sample = o.samples > 1 && (o.per_sample || S::per_sample(m));
+    if (g.verx10 < 70) // the payload has the coverage of a pixel only as its samples, one by one
+        for (const S::Io& io : m.inputs)
+            if (io.sem == S::Sem::kSampleMask) p.sample_table = true, p.per_sample = o.samples > 1;
     Vec<uint32_t> mode;
     if (!mode.resize(ni) || !attr_at.resize(ni)) return "out of memory";
     for (uint32_t i = 0; i < ni; ++i) {
@@ -374,9 +480,8 @@ const char* Isel::prologue() {
             fragcoord = true;
             continue;
         }
-        if (io.sem == S::Sem::kFrontFace || io.sem == S::Sem::kLayer || io.sem == S::Sem::kViewport) continue;
+        if (io.sem == S::Sem::kFrontFace || io.sem == S::Sem::kLayer || io.sem == S::Sem::kViewport || io.sem == S::Sem::kHelper) continue;
         if (io.sem == S::Sem::kSampleId || io.sem == S::Sem::kSamplePos || io.sem == S::Sem::kSampleMask) {
-            sample_input = true;
             p.pos_offset |= io.sem == S::Sem::kSamplePos, p.sample_mask_in |= io.sem == S::Sem::kSampleMask;
             continue;
         }
@@ -386,15 +491,20 @@ const char* Isel::prologue() {
         p.prim_id |= io.sem == S::Sem::kPrimitiveId;
         if (!flat) mode[i] = bary_mode(io), p.bary_mask |= 1u << mode[i];
         // no centroid values for unlit pixels, which the derivatives of the others need (PRM, Barycentric Interpolation Mode)
-        if (!flat && io.centroid && g.verx10 < 80) p.bary_mask |= 1u << (mode[i] - 1), unlit = true;
+        if (!flat && io.centroid && !p.per_sample && g.verx10 < 80) p.bary_mask |= 1u << (mode[i] - 1), unlit = true;
     }
     for (const S::Inst& x : m.code) {
         if (!S::is_interp(x.op) || mode[x.src[0].index] == ~0u) continue;
-        sample_input = true;
-        if (x.op == S::Op::kInterpC)
-            p.bary_mask |= 1u << (m.inputs[x.src[0].index].interp == S::Interp::kNoPerspective ? kNonPerspCentroid : kPerspCentroid);
+        const bool np = m.inputs[x.src[0].index].interp == S::Interp::kNoPerspective;
+        if (g.verx10 < 70 || (g.verx10 < 80 && x.op == S::Op::kInterpC)) {
+            const uint32_t base = np ? kNonPerspPixel : kPerspPixel;
+            p.bary_mask |= 1u << (base + (p.per_sample ? 2 : 0));
+            if (x.op != S::Op::kInterpC) p.src_w |= !np, p.pos_offset = true;
+            else if (!p.per_sample) p.bary_mask |= 1u << (base + 1), unlit = true;
+        } else if (x.op == S::Op::kInterpC) {
+            p.bary_mask |= 1u << (np ? kNonPerspCentroid : kPerspCentroid);
+        }
     }
-    if ((sample_input || p.per_sample) && g.verx10 != 120) return "sample shading on this hardware generation";
     p.pos_offset = p.per_sample && (p.pos_offset || fragcoord);
     if (p.fs_inputs.failed()) return "out of memory";
     if (p.fs_inputs.size() > kSwizAttrs)
@@ -402,12 +512,11 @@ const char* Isel::prologue() {
     uint32_t next = 2;
     for (uint32_t b = 0; b < 6; ++b)
         if (p.bary_mask >> b & 1) bary_reg[b] = next, next += 2 * wr;
-    if (fragcoord) {
-        p.src_depth = p.src_w = true;
-        src_depth_reg = next, src_w_reg = next + wr, next += 2 * wr;
-    }
+    p.src_depth |= fragcoord, p.src_w |= fragcoord;
+    if (p.src_depth) src_depth_reg = next, next += wr;
+    if (p.src_w) src_w_reg = next, next += wr;
     if (p.pos_offset) pos_reg = next++;
-    if (p.sample_mask_in) mask_reg = next, next += wr;
+    if (p.sample_mask_in && g.verx10 >= 70) mask_reg = next, next += wr;
     p.grf_start = next, push_base = next;
     setup_base = push_base + p.push_regs;
     payload_end = setup_base + 2 * static_cast<uint32_t>(p.fs_inputs.size());
@@ -486,6 +595,16 @@ const char* Isel::prologue() {
             for (uint32_t c = 0; c < 4; ++c) in[i * 4 + c] = l;
             continue;
         }
+        if (io.sem == S::Sem::kHelper) { // not in the mask of lit pixels or samples in g1.7 (low word)
+            if (!used[i]) continue;
+            const Opnd r = vtmp(Type::kUD);
+            once(emit(Op::kMov, Opnd{flag(0), kNoV}, Opnd{scalar(grf(1, Type::kUW, 28)), kNoV}));
+            emit(Op::kMov, r, imm(~0u, Type::kUD));
+            VInst& lit = emit(Op::kMov, r, imm(0, Type::kUD));
+            lit.i.pred = kPredNormal, lit.partial = true;
+            for (uint32_t c = 0; c < 4; ++c) in[i * 4 + c] = r;
+            continue;
+        }
         if (io.sem == S::Sem::kSampleId) {
             if (!used[i] || !p.per_sample) continue; // 0
             const Opnd id = sample_id();
@@ -507,8 +626,17 @@ const char* Isel::prologue() {
         }
         if (io.sem == S::Sem::kSampleMask) {
             if (!used[i]) continue;
-            Opnd v = phys(mask_reg, Type::kUD);
-            if (p.per_sample) { // the mask is that of the pixel
+            Opnd v;
+            if (g.verx10 < 70) { // a bit for each slot in g1.7
+                const Opnd lit = vreg(new_v(1), Type::kUW);
+                v = vtmp(Type::kUD);
+                emit(Op::kShr, lit, Opnd{scalar(grf(1, Type::kUW, 28)), kNoV}, slot_numbers());
+                emit(Op::kAnd, v, lit, imm(1, Type::kUW));
+                if (p.per_sample) emit(Op::kShl, v, v, sample_id());
+            } else {
+                v = phys(mask_reg, Type::kUD);
+            }
+            if (p.per_sample && g.verx10 >= 70) { // the mask is that of the pixel
                 const Opnd bit = vtmp(Type::kUD);
                 emit(Op::kShl, bit, materialize(imm(1, Type::kUD)), sample_id());
                 emit(Op::kAnd, bit, bit, v);
@@ -533,7 +661,7 @@ const char* Isel::prologue() {
             } else if (g.has(Op::kPln)) {
                 const Opnd plane{scalar(grf(at, Type::kF, b)), kNoV}, r = vtmp(Type::kF);
                 emit(Op::kPln, r, plane, phys(bary_reg[mode[i]], Type::kF));
-                if (unlit && io.centroid) {
+                if (unlit && io.centroid && !p.per_sample) {
                     VInst& v = emit(Op::kPln, r, plane, phys(bary_reg[mode[i] - 1], Type::kF));
                     v.i.pred = kPredNormal, v.i.pred_inv = true, v.i.flag = live_flag, v.partial = true;
                 }
@@ -1139,7 +1267,7 @@ void Isel::vue_write_vec4(uint32_t at, const Opnd* off, bool eot) {
             urb_row_vec4(msg, 1 + j, v);
         }
         UrbVec4Msg u;
-        u.offset = at + s / 2, u.per_slot = off, u.complete = last && m.stage == S::Stage::kVertex;
+        u.offset = at + s / 2, u.per_slot = off, u.complete = last && m.stage != S::Stage::kGeometry;
         send(urb_vec4(u, g), msg, 1 + rows, 0, true);
         code.back().i.eot = last;
     }
@@ -1155,7 +1283,7 @@ void Isel::rt_writes() {
         if (io.sem == S::Sem::kColor && io.index < 8) color[io.index] = i;
         else if (io.sem == S::Sem::kDepth) depth_out = m.early_depth ? kNone : i; // without effect after the test
         else if (io.sem == S::Sem::kColor1) src1 = i;
-        else if (io.sem == S::Sem::kSampleMask && g.verx10 == 120) omask = i;
+        else if (io.sem == S::Sem::kSampleMask) omask = i;
         else return fail("unsupported fragment output");
     }
     if (m.color0_all && color[0] != kNone)
@@ -1199,7 +1327,7 @@ void Isel::rt_writes() {
         RtMsg rt;
         rt.bti = rt.index = static_cast<uint8_t>(r), rt.simd = static_cast<uint8_t>(simd);
         rt.last = is_last, rt.null_rt = null_rt && g.verx10 >= 110, rt.src0_alpha = a0, rt.header = hdr;
-        rt.dual_source = p.dual_source, rt.depth = p.writes_depth;
+        rt.dual_source = p.dual_source, rt.depth = p.writes_depth, rt.omask = p.sample_mask;
         send(rt_write(rt, g), msg, mlen, 0, hdr);
         code.back().i.op = Op::kSendc, code.back().i.eot = is_last;
         if (p.kills && g.verx10 >= 70) code.back().i.pred = kPredNormal, code.back().i.flag = live_flag;

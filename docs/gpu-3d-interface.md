@@ -41,6 +41,8 @@ libGL offers an extension when the caps have what it needs, and nothing has to b
 | ARB_stencil_texturing, ARB_texture_stencil8 (stored with unused depth) | `kFmtCapTexture` of `kS8Uint`, integers in shaders |
 | ARB_framebuffer_no_attachments | `kPipeFeat2EmptySamples` |
 | ARB_texture_compression_bptc | `kPipeFeat2TexBptc`, two- and three-dimensional images |
+| ARB_ES3_compatibility | OpenGL 3.3; without `kPipeFeat2TexEtc2` libGL decodes ETC2 and EAC textures when they are loaded |
+| ARB_ES3_1_compatibility | the former, compute shaders, atomic counters, ARB_gpu_shader5, storage buffers of 128 MiB, `kPipeFeat2HelperInput`, `kPipeFeat2FloatExchange` |
 | ARB_shader_draw_parameters | instancing, buffer textures |
 | ARB_shader_storage_buffer_object | `kPipeFeat2FragmentStores`, `max_gfx_storage_bufs` of 16, `max_storage_range` of 16 MiB |
 | ARB_shader_atomic_counters, ARB_shader_atomic_counter_ops | the same: counters are storage buffers 8 to 15 |
@@ -48,6 +50,18 @@ libGL offers an extension when the caps have what it needs, and nothing has to b
 | ARB_tessellation_shader | `kPipeFeat2Tessellation`, geometry shaders; blocks, counters and images in both stages with `kPipeFeat2VertexStores` |
 | ARB_gpu_shader5 | `max_vertex_streams` of 4, stream output, `kPipeFeat2SampleShading`, `max_gather_comps` of 4; the IR's `kInterp*` operations |
 | ARB_shader_subroutine | geometry shaders (GLSL 1.50), nothing else |
+| ARB_conditional_render_inverted | occlusion queries: libGL decides from the result |
+| ARB_map_buffer_alignment | nothing: buffer contents start at a multiple of 64 bytes |
+| KHR_context_flush_control | nothing: there is one context, whose end submits its commands |
+| KHR_no_error | nothing: `glContextNoError()` asks for such a context, whose `glGetError` reports only a lack of memory |
+| ARB_shader_precision | `kPipeFeat2ShaderPrecision` |
+| ARB_derivative_control | `kPipeFeat2FineDerivatives` |
+| ARB_shader_texture_image_samples | multisampled textures in shaders |
+| ARB_shader_group_vote | integers in shaders; groups of more than one invocation with `kPipeFeat2GroupVote` |
+| ARB_texture_barrier, NV_texture_barrier | `kPipeFeat2TargetReads` |
+| ARB_pipeline_statistics_query | OpenGL 3.0, `kPipeFeat2PipelineStats` |
+| ARB_indirect_parameters | instancing: libGL reads the number of draws from the buffer |
+| ARB_transform_feedback_overflow_query | stream output; with geometry shaders the two primitive queries of each stream |
 | ARB_compute_shader | the same as for images, `kPipeFeatCompute`, 1024 invocations, 32 KiB of shared memory, more than 8 storage buffers, 8 images |
 
 Subroutines never reach a driver. The GLSL compiler makes a function of each subroutine type that compares the index in
@@ -63,20 +77,106 @@ of each version is there as extensions, where the caps have what they need:
 | Version | Missing |
 |---|---|
 | 4.0 | ARB_gpu_shader_fp64 |
-| 4.1 | ARB_vertex_attrib_64bit, a check of the precision that ARB_shader_precision asks for |
-| 4.2 | ARB_map_buffer_alignment |
-| 4.3 | ARB_ES3_compatibility (ETC2 and EAC formats, conservative occlusion queries, fixed restart index), 96 combined texture units (80 now) |
-| 4.4 | `#version 440` and later |
-| 4.5 | ARB_ES3_1_compatibility, ARB_conditional_render_inverted, KHR_context_flush_control, ARB_derivative_control, ARB_shader_texture_image_samples, ARB_texture_barrier |
-| 4.6 | ARB_indirect_parameters, ARB_pipeline_statistics_query, ARB_shader_group_vote, ARB_gl_spirv, ARB_spirv_extensions, ARB_transform_feedback_overflow_query, KHR_no_error |
+| 4.1 | ARB_vertex_attrib_64bit, ARB_shader_precision on hardware |
+| 4.6 | ARB_gl_spirv, ARB_spirv_extensions |
 
-Doubles are the one large part of OpenGL 4.0: types, uniforms, varyings and built-in functions in the compiler, 64-bit
-operations in the IR and in every backend. Mesa lists DG1 without 64-bit floats and integers and builds doubles from 32-bit
-integer operations there; intel-xe would need the same.
+`kPipeFeat2ShaderPrecision` promises the error limits of ARB_shader_precision: 2.5 ulp for a division, 2 for an inverse
+square root, 3 for a square root, exponent and logarithm, 16 for a power. The software pipe has it: at most 1.5 ulp for
+the inverse square root and half an ulp for the others, measured against extended precision. No hardware driver has the
+bit. They build a power as `exp2(y * log2(x))` from single precision steps, where half an ulp of a product near 100 is
+already an error of 22 to 44 ulp in the result, and the manuals at hand give no limits for the functions of Intel and NVIDIA.
+
+`kPipeFeat2FineDerivatives` says that `kDdx` takes the difference within the pixel's own row of the 2x2 quad and `kDdy`
+within its own column. The coarse functions may return the same, so the three kinds of derivatives are one operation. The
+driver for virtio-gpu lacks the bit: the host decides there.
+
+`kPipeFeat2GroupVote` is for `Op::kVoteAny`: whether the operand is not 0 in this or another invocation that runs together
+with it and executes the instruction. The compiler makes all three functions of ARB_shader_group_vote of it. The extension
+leaves the groups to the implementation, so without the bit each invocation is a group of its own and returns its own
+value. The software pipe and the Intel drivers have the bit.
+
+`textureSamples()` and `imageSamples()` read words that libGL writes into the constants before each draw, like the sizes of
+images. Multisampled images cannot be accessed (`GL_MAX_IMAGE_SAMPLES` is 0), but their samples can be asked for.
+
+`kPipeFeat2TargetReads` allows a texture that is also a target of the draw. The draw sees what earlier draws wrote to it,
+without a command in between. `glTextureBarrier` only ends libGL's own batch of immediate geometry.
+
+An overflow of transform feedback is the difference between the primitives a stream made and those it recorded while
+recording was on. libGL knows both numbers for plain draws. With geometry and tessellation shaders it has the driver count
+them (`kPrimsGenerated`, `kPrimsWritten`), with one query of each kind per stream for all GL queries together.
+
+The GLSL compiler knows `#version` up to 460, with the features of these versions that exist as extensions. `#version 400`
+and later stay errors in libGL as long as it reports 3.3.
+
+It also takes `#version 300 es` and `310 es` up to `Options::max_es`. `Shader::es3` then holds the version, and the shader
+is based on the desktop version with the same features (3.30 or 4.30), so later stages need no distinction. The front end
+applies the rules of GLSL ES: default precisions, no implicit conversions, its reserved words, functions, variables and
+constants, its limits on inputs, outputs, arrays and layout qualifiers. Comments before `#version` only give a warning,
+because applications and piglit have them. Two rules are not checked: an expression without any precision (S0033), and a
+function that can end without a return value. Shaders link with those of the same ES version; uniforms need the same
+precision in all stages.
+
+`kPipeFeat2TexEtc2` has the driver sample the ten ETC2 and EAC formats, of which only the two-dimensional targets, their
+arrays and cube maps take images. Otherwise libGL keeps the blocks for `glGetCompressedTexImage()` and gives the driver
+decoded texels, RGBA8 or half floats for the 11 bits of EAC. `gpu/core/util/etc2.h` is the codec of both cases and of the
+software pipe. The base format of the punchthrough formats is RGBA: the table of the specification says RGB, with which
+the alpha bit could never be seen.
+
+`kPipeFeat2HelperInput` is for `Sem::kHelper`: an invocation that only runs for the derivatives of its neighbours
+(`gl_HelperInvocation`). `kPipeFeat2FloatExchange` lets `kAtomImg` exchange texels of a `kR32Float` image
+(`imageAtomicExchange()`). The software pipe and the Intel drivers have both bits.
+
+The eleven targets of ARB_pipeline_statistics_query are the query types from `kIaVertices` on. Targets of geometry,
+tessellation and compute shaders are errors in contexts without these stages. Internal passes of libGL (bit planes of
+stencil images, the capture pass of polygons, the vertex of `glRasterPos`) pause the queries. Quads and polygons count as
+the triangles they are drawn with, which the extension leaves undefined.
+
+Doubles (ARB_gpu_shader_fp64) are the one large part of OpenGL 4.0 that is missing. The IR, its interpreter and the shared
+lowering have them. The compiler does not, so no driver reports `kPipeFeat2Doubles` yet, the software pipe neither.
+
+- A double is two 32-bit components of a register, low word first: `xy` is double 0, `zw` double 1. A dvec3 or dvec4 takes
+  two registers. Plain moves, selects, loads, stores, constants, inputs and outputs carry the words, so there are no
+  operations to pack or unpack a double.
+- The operations of class `kD` work on whole doubles. Bits 0 and 1 of their write mask are doubles 0 and 1, and the first two
+  swizzle entries pick double 0 or 1 of the source; `validate()` refuses anything else. A comparison or a conversion to 32 bits
+  writes component k for double k, a conversion from 32 bits reads component k. `neg` and `abs` apply to sources that
+  are doubles, `sat` to results that are doubles. `double_words()` and `double_swizzle()` give the components behind them.
+- Section 4.7.1 of GLSL 4.60 and the precision tables of Vulkan ask of doubles no more than of floats, let denormals become
+  0 and leave the rounding mode open within one ulp. The IR rounds to nearest even and wants division and roots within 2.5 ulp
+  of a double. The comment at `is_double()` in `ir.h` lists what is open.
+- `kDMad` may round after the multiplication or not, `kDFma` rounds once and has its own bit, `kPipeFeat2DoubleFma`. GLSL
+  `fma()` takes either. The server refuses modules with operations the driver does not report.
+
+`lower_doubles()` (`gpu/core/shader/doubles.cc`) is a pass for backends: it leaves the operations that the hardware has and
+replaces the others. With native addition and multiplication, division and roots are two Newton steps from a single
+precision start value on the mantissas alone. Without them everything is 32-bit code. That is large. These are the
+instructions of one operation on a register, thus on two doubles; a scalar backend needs about twice as many:
+
+| Operation | Integers | Add, mul, mad, compare, convert native |
+|---|---|---|
+| add; mul; mad; fma | 118; 133; 252; 297 | native; native; native; 297 |
+| div; rcp | 140; 121, with a loop of 5 rounds | 47; 31 |
+| sqrt; rsq | 118; 237, with loops of 4 and 5 rounds | 28; 27 |
+| floor; ceil; trunc; round; fract | 34; 35; 21; 45; 158 | 14; 17; 14; 11; 20 |
+| min, max; sign | 23; 8 | 3; 8 |
+| compare: less, equal | 33; 16 | native |
+| float, int, uint to double | 14; 20; 17 | native |
+| double to float, int, uint | 22; 17; 16 | native |
+
+`in_turn` puts the large ones in a loop over both doubles: for a scalar backend 150 instead of 236 instructions for an
+addition, 165 instead of 266 for a multiplication, 291 instead of 506 for `kDMad`, but 11 to 20 percent more are executed.
+The multiplications in it have factors of 14 bits.
 
 Denormal 32-bit floats may be kept or flushed to zero, GLSL and SPIR-V allow both and the IR does not choose. Sandy Bridge,
 Haswell and DG1 as we set it up flush them, the software pipe keeps them. No pass may depend on either. piglit's
 `fs-underflow-fma-compare-zero` expects the flush and fails on the software pipe; that is no fault of it.
+
+Three IR operations are defined loosely, as GLSL and SPIR-V allow, so that backends need no extra instructions. `Fract`
+is x - floor(x) as computed and may give 1.0 for tiny negative x; ARB `FRC` is [0, 1) and arb.cc clamps it itself. `F2I`
+and `F2U` saturate; NaN gives one unspecified value for each execution, so that all uses of the result see the same one
+(a bounds check and the access it guards agree). `Pow` is undefined for x < 0 and for x = 0 with y <= 0; for finite
+x > 0, pow(x, 0) = 1 comes from exp2(y * log2 x). Constant folding and the interpreter keep their exact results; tests
+that compare a backend with the interpreter leave these inputs out.
 
 Shader writes follow these rules:
 
@@ -155,6 +255,14 @@ libvk records commands and sends them with vkQueueSubmit, which does not wait fo
 - Mapped memory is memory of the program. `Memory::known` is what the GPU buffer holds. A submission sends the bytes that
   the host changed, reading back takes only the bytes that the GPU changed, so both may write into the same memory object.
 - A command the server refuses makes the call return `VK_ERROR_UNKNOWN`, the device stays usable.
+- Draws of pipelines with rasterizer discard run their vertex stages (stores, statistics) with `kPipeRsDiscard`.
+
+Threads: every thread sends its requests through a ring and a shared memory window of its own, taken from a pool that
+grows with the number of threads at once. A lock per open of `/dev/dri/card0` keeps each request together with its
+answer, as gpu-srv answers the descriptor. Entry points that change device state (memory, objects that upload, the
+queue, fences, events, queries, pipeline caches) take the device lock; `vkWaitForFences` and `vkQueueWaitIdle` drop it
+between polls, so another thread can set an event the queue waits for. Recording into command buffers takes no lock,
+as Vulkan has the application keep a pool to one thread. Locks wait on `usr::heap_ring()`, the calling thread's ring.
 
 ## Commands
 
@@ -431,6 +539,19 @@ Open: libGL creates the first of its two buffers with `kGemFlagScanout`. One of 
 display would change its tiling with every flip. Proposal: libGL sets the flag only for windows with a single buffer. Then
 both are tiled, for one screen more of video memory (4 MB at 1366x768, 12 MB at 2160x1440).
 
+## Clients
+
+A client of gpu-srv is an open of `/dev/dri/card0`, not a process. The server serves the path with `kServeOpenNotify`,
+answers each `kOpen` with a new fid and gets one `kClose` when the last descriptor of that open is closed, also when a
+fork inherited it and closes last. Buffers, pipe state, shaders, queries and losses belong to the open
+(`gpusrv::FileId`); handles are numbered for all clients but only the open that made one can use it. Two opens of one
+process share nothing, except through shared buffers (`docs/gpu-shared-memory.md`). libGL keeps one open for all its
+contexts; libvk opens one per VkDevice (`vki::DrmFile`) beside the instance's, which only asks what the device offers.
+The screen (`can_access_scanout`), the memory objects that the server maps and
+the guilty resets stay with the process: the screen and the mappings are given up with its last open. A request with a
+fid the server does not know, from an open of a server before it, is answered with `kErrReset`. Unfinished command
+streams take turns by process first, then by open.
+
 ## GPU resets
 
 A reset takes all queued work of an engine, also that of other clients. Each client learns about its own losses:
@@ -446,11 +567,12 @@ A reset takes all queued work of an engine, also that of other clients. Each cli
   `glGetGraphicsResetStatus()`. From a reported reset on it is lost: commands raise GL_CONTEXT_LOST. libGL looks for
   resets in this query only.
 - Work that makes progress without end is stopped, too: on Intel one request has 10 s (`intel-common/hang.h`).
-  Until then the server may wait and answer nobody. The kernel ends a request after 5 s (`kErrTimedOut`), so a program beside it
-  can lose a frame with an error before the reset comes: in GL `GL_INVALID_OPERATION`, and glgears ends.
-- After three guilty resets (`kMaxGuilty`) the server refuses all commands of that process with `kErrReset` and reports
-  `kResetGpuDown` to it: a new Vulkan device fails with `VK_ERROR_DEVICE_LOST`, a GL context with reset notification is lost.
-  Closing the device does not help, the count stays until the process ends. Requests shared by several clients count for none.
+  Until then the server may wait and answer nobody. It tells the kernel that it works (`kReplyWorking`), so programs beside it
+  wait for up to 30 s instead of 5 s and lose no frame. A driver does that in its blocking waits, on Intel in `HangWatch::look()`.
+- After three guilty resets (`kMaxGuilty`) of all opens of a process the server refuses all its commands with `kErrReset`
+  and reports `kResetGpuDown` to it: a new Vulkan device fails with `VK_ERROR_DEVICE_LOST`, a GL context with reset
+  notification is lost. Each open reports only its own guilty resets. Closing the device does not help, the count stays
+  until the process ends (`Offenders`). Requests shared by several clients count for none.
 - Known limit: a child process starts at 0, and work of a process that has ended or closed the device before the reset is not
   counted. A program that wants to do harm can still take the GPU for 10 s at a time. GPU time would have to be shared out
   fairly between processes; more counting does not solve it.
@@ -465,12 +587,17 @@ without them returns `QueryState::kLost` for a query; its clients then see "unkn
 
 - `gl_glsl_test` (not in the repository) draws the GL tests on the software pipe, on the fixed-function level with the T&L
   layer, and random GL 1.x scenes on both.
+- `fp64_test` (not in the repository) compares every operation on doubles, in the interpreter and after `lower_doubles()` for
+  different sets of native ones, with the host: bit for bit, only division and roots from Newton steps within 2.5 ulp.
 - `glsuite` (`user/glsuite/gl4.cc`): pixels of the OpenGL 4 extensions that the driver has.
 - `glsuite --gl43 [part of a name]` (`user/glsuite/gl43.cc`, also part of the whole `glsuite`): storage buffers, compute
   shaders, images, atomic counters, stores of fragment and vertex shaders, clip control and texture reads. Tests that need
   something the context lacks are reported as skipped; `gl43_refusal` checks that it is refused.
+  `wide_*` and `tall_stencil` copy depth and stencil that take more than one surface of 16384 texels on Intel GPUs.
 - `gpu/core/util/test/run_tess.sh`: points and triangles of the software tessellator against Mesa's.
 - `gpu/gpu-srv/test/run_work_log.sh`: who is told what after a reset, when there is one, and who is refused.
+- `gpu/gpu-srv/test/run_file.sh`: two opens of one process, forks that close first or last, handles of another open,
+  guilty resets over two opens, the screen until the last open.
 - `vklost` (`user/vklost/main.cc`): an endless draw on real hardware with two other processes (`vklost busy` while
   other programs draw); `vklost long`: a draw that makes progress for hours; `vklost refused`: three resets, then the refusal.
 - `gpu/gpu-srv/test/run_fixed.sh`: server and T&L layer. Vertices against the GL 2.1 formulas in double precision,

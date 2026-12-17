@@ -93,6 +93,17 @@ uint8_t logical_read(const Inst& in, int s) {
     case Op::kDp4: return 0xf;
     default: break;
     }
+    if (op_info(in.op).cls == OpClass::kMem) { // as mem() / image(): address or coordinates, store data, atomic operands
+        const bool img = in.op == Op::kLdImg || in.op == Op::kStImg || in.op == Op::kAtomImg;
+        const bool st = in.op == Op::kStImg || in.op == Op::kStG || in.op == Op::kStS;
+        if (s == 0 && img)
+            switch (in.target) {
+            case TexTarget::k1D: case TexTarget::kBuffer: return 1;
+            case TexTarget::k1DArray: case TexTarget::k2D: case TexTarget::kRect: return 3;
+            default: return 7;
+            }
+        return s == 1 && st ? (in.op == Op::kStImg ? 0xf : in.dst.mask) : 1;
+    }
     if (op_info(in.op).cls != OpClass::kTex) return in.dst.mask;
     const TexInfo t = tex_info(in.target);
     const unsigned crd = t.nc + t.array;
@@ -132,7 +143,7 @@ Cc swap_cc(Cc c) {
     }
 }
 
-constexpr uint8_t kA1 = 1;   // $a1, loaded right before each indexed access
+constexpr uint8_t kA1 = 1;   // $a1: GP vertex addresses and s[] accesses (rel_index() picks among $a1..$a4)
 constexpr Pred kSetTrue(uint8_t c) { return Pred{kNe, c}; }  // set result != 0
 constexpr Pred kSetFalse(uint8_t c) { return Pred{kEq, c}; } // set result == 0
 
@@ -154,6 +165,13 @@ private:
     Vec<uint32_t> tcanon_;   // IR temp component -> vreg it is in at control flow (tv_ renamed in between)
     Vec<uint32_t> renamed_;  // temp components with tv_ != tcanon_
     Vec<uint32_t> tlast_;    // IR temp -> last instruction reading it (past the end of the outermost loop around a read)
+    struct MadFuse {
+        uint32_t mul = kNoV; // IR multiply whose product this add lane takes, kNoV: none
+        uint8_t lane = 0, slot = 0;
+    };
+    Vec<MadFuse> mad_;       // per IR instruction lane: add fused with a multiply into one MAD
+    Vec<uint8_t> mad_skip_;  // per IR instruction: multiply lanes computed by the MAD of a later add
+    size_t cur_ = 0;         // IR instruction being selected
     Vec<int32_t> tarr_;      // IR temp -> local array index or -1
     Vec<uint32_t> abase_;    // local array byte base (per Module::arrays entry, ~0 if in registers)
     Vec<uint8_t> acomp_, ashift_; // per array: components used, log2 of the element stride in l[]
@@ -186,8 +204,12 @@ private:
         uint8_t shift = 0, c = 0;
         bool inb = false;       // known in bounds: no check
         size_t at = ~size_t{0}; // LIR size right after the setup
+        Val idx;                // index register the check compares
+        size_t used = 0;        // LIR size at the last access through it
     };
-    RelIdx rel_last_;
+    static constexpr uint8_t kAregs = 4; // $a1..$a4 (Mesa nv50 TargetNV50 FILE_ADDRESS)
+    RelIdx rel_[kAregs];      // per address register: the index it holds
+    uint8_t rel_a_ = kA1;     // address register of the last rel_index()
     // Signed value range of ALU results, for bounds checks known to pass: valid in the block of the definition
     // until the vreg is written again
     struct Range {
@@ -417,27 +439,45 @@ private:
     }
 
     bool in_local(uint32_t t) const { return tarr_[t] >= 0; }
-    // Loads $a1 with (rel + index - first) << shift and sets $c to the bounds check against len; the components of
-    // an access reuse both while nothing in between writes them or the index. True: the index is known in bounds,
-    // no check (c unset)
+    // Loads an address register (rel_a_) with (rel + index - first) << shift and sets $c to the bounds check against
+    // len. Accesses reuse a register holding the same index while nothing in between writes it, the index or a
+    // label or branch; the check is repeated when its $c changed. True: the index is known in bounds, no check
     bool rel_index(const Val& rv, uint32_t delta, uint32_t len, uint8_t shift, uint8_t& c) {
-        RelIdx& k = rel_last_;
-        if (k.at <= L_.code.size() && k.rv.k == rv.k && k.rv.v == rv.v && k.rv.sub == rv.sub && k.delta == delta &&
-            k.len == len && k.shift == shift && rv.k == kVReg) {
-            bool ok = true;
-            for (size_t i = k.at; i < L_.code.size() && ok; ++i) {
+        // address registers written since `at`, and whether $c `cc` or the index vreg were
+        auto scan = [&](size_t at, uint8_t cc, uint32_t v, bool& c_ok, bool& v_ok) {
+            uint8_t aw = 0;
+            c_ok = v_ok = true;
+            for (size_t i = at; i < L_.code.size(); ++i) {
                 const LInst& in = L_.code[i];
                 const uint32_t l = lo(in.bits), h = hi(in.bits);
-                ok = in.kind == Kind::kNormal && !((l & 3) == 1 && (h & 3) == 2) && !((l & 0xf0000003u) == 1 && (h >> 29) == 6) &&
-                     !((l & 3) == 1 && (h & 3) != 3 && (h & 0x40) && ((h >> 4) & 3) == k.c);
-                for (unsigned sl = 0; sl < kSlots && ok; ++sl)
-                    if (((in.defs >> sl) & 1) && in.slot[sl].v == rv.v) ok = false;
+                // a conditional branch's fall through and joinat keep the registers; labels and joins do not
+                if (in.kind == Kind::kJoinAt || (in.kind == Kind::kBra && in.predicated())) continue;
+                if (in.kind != Kind::kNormal || ((l & 3) == 1 && (h & 3) == 2)) return uint8_t{0xff};
+                if ((l & 0xf0000003u) == 1 && (h >> 29) == 6) aw |= static_cast<uint8_t>(1u << ((l >> 2) & 7));
+                if ((l & 3) == 1 && (h & 3) != 3 && (h & 0x40) && ((h >> 4) & 3) == cc) c_ok = false;
+                for (unsigned sl = 0; sl < kSlots; ++sl)
+                    if (((in.defs >> sl) & 1) && in.slot[sl].v == v) v_ok = false;
             }
-            if (ok) {
+            return aw;
+        };
+        if (rv.k == kVReg)
+            for (uint8_t a = 1; a <= kAregs; ++a) {
+                RelIdx& k = rel_[a - 1];
+                if (k.at > L_.code.size() || k.rv.k != rv.k || k.rv.v != rv.v || k.rv.sub != rv.sub || k.delta != delta ||
+                    k.len != len || k.shift != shift)
+                    continue;
+                bool c_ok, v_ok;
+                const uint8_t aw = scan(k.at, k.c, rv.v, c_ok, v_ok);
+                if ((aw >> a) & 1 || !v_ok) continue;
+                rel_a_ = a, k.used = L_.code.size();
+                if (!k.inb && !c_ok) { // the index is unchanged, only its check went
+                    k.c = cnew();
+                    emit(discard_dst(cwrite(iset(0, kLt, rf(k.idx), R(0), false), k.c)), kZ, k.idx, imm_reg(len), kZ, 0);
+                    k.at = L_.code.size();
+                }
                 c = k.c;
                 return k.inb;
             }
-        }
         Val idx = rv;
         if (delta) {
             idx = vr(vnew());
@@ -450,8 +490,14 @@ private:
             c = cnew();
             emit(discard_dst(cwrite(iset(0, kLt, rf(idx), R(0), false), c)), kZ, idx, imm_reg(len), kZ, 0);
         }
-        emit(shl_a(kA1, 0, shift), kZ, idx, kZ, kZ, 0);
-        k = RelIdx{rv, delta, len, shift, c, inb, L_.code.size()};
+        // a free or the longest unused address register
+        uint8_t a = 1;
+        auto age = [&](uint8_t k) { return rel_[k - 1].at > L_.code.size() ? size_t{0} : rel_[k - 1].used + 1; };
+        for (uint8_t k = 2; k <= kAregs; ++k)
+            if (age(k) < age(a)) a = k;
+        emit(shl_a(a, 0, shift), kZ, idx, kZ, kZ, 0);
+        rel_[a - 1] = RelIdx{rv, delta, len, shift, c, inb, L_.code.size(), idx, L_.code.size()};
+        rel_a_ = a;
         return inb;
     }
     Val read_temp(uint32_t t, uint8_t c) {
@@ -477,13 +523,13 @@ private:
         const bool inb = rel_index(read_temp(x.rel, x.rel_comp), x.buf, gpu::shader::gs_prim_vertices(m_.gs_in), 2, cc);
         const uint32_t t = vnew();
         if (inb) {
-            emit(ld_a_rel(0, 0, kA1), vr(t));
+            emit(ld_a_rel(0, 0, rel_a_), vr(t));
             emit(shl_a(kA1, 0, 0), kZ, vr(t), kZ, kZ, 0);
             emit(ld_a_vtx(0, slot, kA1), vr(d));
             return vr(d);
         }
         emit(mov(0, kRZ), vr(t));
-        emitp(ld_a_rel(0, 0, kA1), kSetTrue(cc), vr(t));
+        emitp(ld_a_rel(0, 0, rel_a_), kSetTrue(cc), vr(t));
         emit(shl_a(kA1, 0, 0), kZ, vr(t), kZ, kZ, 0);
         emit(mov(0, kRZ), vr(d));
         emitp(ld_a_vtx(0, slot, kA1), kSetTrue(cc), vr(d));
@@ -525,10 +571,10 @@ private:
                 if (x.rel != kNoRel) {
                     uint8_t cc = 0;
                     if (rel_local(x.index, x.rel, x.rel_comp, cc)) {
-                        emit(ld_l(0, local_off(x.index, c, true), kA1), vr(d));
+                        emit(ld_l(0, local_off(x.index, c, true), rel_a_), vr(d));
                     } else {
                         emit(mov(0, kRZ), vr(d));
-                        emitp(ld_l(0, local_off(x.index, c, true), kA1), kSetTrue(cc), vr(d));
+                        emitp(ld_l(0, local_off(x.index, c, true), rel_a_), kSetTrue(cc), vr(d));
                     }
                 } else {
                     emit(ld_l(0, local_off(x.index, c, false)), vr(d));
@@ -554,10 +600,10 @@ private:
                 uint8_t cc = 0;
                 const uint32_t d = vnew();
                 if (rel_index(read_temp(x.rel, x.rel_comp), x.index, cbuf_vec4s(x.buf), 4, cc)) {
-                    emit(ld_c(0, bank, c, kA1), vr(d));
+                    emit(ld_c(0, bank, c, rel_a_), vr(d));
                 } else {
                     emit(mov(0, kRZ), vr(d));
-                    emitp(ld_c(0, bank, c, kA1), kSetTrue(cc), vr(d));
+                    emitp(ld_c(0, bank, c, rel_a_), kSetTrue(cc), vr(d));
                 }
                 v = vr(d);
             }
@@ -625,8 +671,9 @@ private:
         }
         if (d.rel != kNoRel) {
             uint8_t cc = 0;
-            const Insn st = st_l(local_off(d.index, c, true), 0, kA1);
-            emit(rel_local(d.index, d.rel, d.rel_comp, cc) ? st : with_pred(st, kSetTrue(cc)), vr(r), kZ, kZ, kZ, 0);
+            const bool inb = rel_local(d.index, d.rel, d.rel_comp, cc);
+            const Insn st = st_l(local_off(d.index, c, true), 0, rel_a_);
+            emit(inb ? st : with_pred(st, kSetTrue(cc)), vr(r), kZ, kZ, kZ, 0);
         } else {
             emit(st_l(local_off(d.index, c, false), 0), vr(r), kZ, kZ, kZ, 0);
         }
@@ -665,8 +712,17 @@ private:
         }
         if (sat) sat_to(d, vr(t));
     }
+    // Commutative multiply operands: registers and zero ($r63) take the A slot, c[] the B slot, immediates go to a
+    // register in A (Mesa nv50 lowering puts c[] in src1 the same way)
+    static void mul_order(Val& a, Val& b) {
+        auto rank = [](const Val& v) { return v.k == kVReg || v.k == kZero ? 0 : v.k == kImm ? 1 : 2; };
+        if (rank(b) < rank(a)) {
+            const Val t = a;
+            a = b, b = t;
+        }
+    }
     void op_fmul(uint32_t d, Val a, Val b, bool sat) {
-        if (a.k != kVReg && b.k == kVReg) {
+        if ((a.k != kVReg && b.k == kVReg) || (a.k == kCb && b.k == kZero)) {
             const Val t = a;
             a = b, b = t;
         }
@@ -688,10 +744,7 @@ private:
         if (sat) sat_to(d, vr(t));
     }
     void op_fmad(uint32_t d, Val a, Val b, Val c, bool sat) {
-        if (a.k != kVReg && b.k == kVReg) {
-            const Val t = a;
-            a = b, b = t;
-        }
+        mul_order(a, b);
         if (a.abs) a = fmods(a);
         if (a.k != kVReg && a.k != kZero) a = reg(a, true);
         if (b.abs) b = fmods(b);
@@ -812,6 +865,8 @@ private:
     }
     void op_imul(uint32_t d, Val a, Val b);
     void op_idiv(uint32_t d, Val a, Val b, bool sgn, bool mod);
+    bool op_idiv_const(uint32_t d, Val a, uint32_t dbits, bool sgn, bool mod);
+    Val mulhi_const(const Val& n, uint32_t m);
     void op_f2i(uint32_t d, Val a, bool sgn);
 
     void alu(const Inst& in);
@@ -829,6 +884,7 @@ private:
     void exit_seq();
     void store_outputs();
     bool prepass();
+    bool mad_scan();
     bool assign_fp_outputs();
     void flow(const Inst& in, size_t idx);
 };
@@ -905,8 +961,10 @@ bool Isel::prepass() {
             if (in.unit >= 32 || !o_.image_fmt || !o_.image_fmt[in.unit].bits[0]) return fail("image format not supported");
             if (is_ms(in.target)) return fail("multisampled images are not implemented");
             const G80ImgFmt& f = o_.image_fmt[in.unit];
-            if (in.op == Op::kAtomImg && (f.bits[0] != 32 || f.bits[1] || (f.kind != kImgUint && f.kind != kImgSint)))
-                return fail("image atomics need an r32ui / r32i format");
+            // exchange moves the 32 bits unchanged, so r32f takes it too
+            const bool xchg_f = in.atom == AtomOp::kXchg && f.kind == kImgFloat;
+            if (in.op == Op::kAtomImg && (f.bits[0] != 32 || f.bits[1] || (f.kind != kImgUint && f.kind != kImgSint && !xchg_f)))
+                return fail("image atomics need an r32ui / r32i format (r32f: exchange only)");
             p_.img_units |= 1u << in.unit;
         }
         if (in.op == Op::kLdG || in.op == Op::kStG || in.op == Op::kAtomG) {
@@ -1039,7 +1097,124 @@ bool Isel::prepass() {
         p_.shared_bytes = (kG80SharedBase + (p_.vram_shared ? 0 : m_.shared_bytes) + 0x3f) & ~0x3fu;
         p_.cbuf_mask |= 1;
     }
+    if (!mad_scan()) return false;
     return fp_ ? assign_fp_outputs() : true;
+}
+
+// Mul + Add -> MAD (GLSL allows contraction unless exact): a multiply lane whose temp result is read once, by an
+// add later in the same block, and is dead after it; neither the result nor the multiply's sources change between
+bool Isel::mad_scan() {
+    const size_t n = m_.code.size();
+    if (!mad_.resize(n * 4) || !mad_skip_.resize(n)) return fail("out of memory");
+    for (uint8_t& k : mad_skip_) k = 0;
+    auto reads_of = [](const Inst& in, int s) -> uint8_t {
+        const OpClass c = op_info(in.op).cls;
+        if (c != OpClass::kMem && c != OpClass::kCtl) return phys_read(in, s);
+        uint8_t m = 0;
+        for (uint8_t k = 0; k < 4; ++k) m |= static_cast<uint8_t>(1u << swz_comp(in.src[s].swizzle, k));
+        return m;
+    };
+    auto in_array = [&](uint32_t t, uint32_t at) { // temp t in the array of temp at (relative access base)
+        for (const TempArray& a : m_.arrays)
+            if (at >= a.first && at - a.first < a.len) return t >= a.first && t - a.first < a.len;
+        return t == at;
+    };
+    // reads of temp component (t, c) by an instruction
+    auto reads = [&](const Inst& in, uint32_t t, uint8_t c) {
+        unsigned r = 0;
+        for (int s = 0; s < op_info(in.op).srcs && s < 3; ++s) {
+            const auto& x = in.src[s];
+            if (x.file == File::kTemp && (x.rel != kNoRel ? in_array(t, x.index) : x.index == t && (reads_of(in, s) & (1u << c))))
+                ++r;
+            if (x.rel == t && x.rel_comp == c) ++r;
+        }
+        return r + (in.dst.rel == t && in.dst.rel_comp == c);
+    };
+    // structured flow targets: IF -> ELSE or ENDIF, ELSE -> ENDIF, ENDLOOP -> LOOP, BREAK / CONT -> ENDLOOP
+    Vec<uint32_t> tgt, st, loops;
+    if (!tgt.resize(n)) return fail("out of memory");
+    for (size_t k = 0; k < n; ++k) {
+        tgt[k] = kNoV;
+        switch (m_.code[k].op) {
+        case Op::kIf: st.push(static_cast<uint32_t>(k)); break;
+        case Op::kElse: tgt[st.back()] = static_cast<uint32_t>(k), st.back() = static_cast<uint32_t>(k); break;
+        case Op::kEndIf: tgt[st.back()] = static_cast<uint32_t>(k), st.pop(); break;
+        case Op::kLoop: st.push(static_cast<uint32_t>(k)), loops.push(static_cast<uint32_t>(k)); break;
+        case Op::kEndLoop: tgt[k] = st.back(), tgt[st.back()] = static_cast<uint32_t>(k), st.pop(), loops.pop(); break;
+        case Op::kBreak: case Op::kCont: tgt[k] = loops.back(); break;
+        default: break;
+        }
+    }
+    if (st.failed() || loops.failed()) return fail("out of memory");
+    for (size_t k = 0; k < n; ++k) // BREAK / CONT: the ENDLOOP of their loop
+        if (m_.code[k].op == Op::kBreak || m_.code[k].op == Op::kCont) tgt[k] = tgt[tgt[k]];
+    // (t, c) is read on some path from instruction `from` before a write of it
+    Vec<uint32_t> seen, work;
+    if (!seen.resize(n)) return fail("out of memory");
+    for (uint32_t& v : seen) v = kNoV;
+    uint32_t query = 0;
+    auto live = [&](size_t from, uint32_t t, uint8_t c) {
+        ++query, work.clear();
+        auto go = [&](size_t k) {
+            if (k < n && seen[k] != query) seen[k] = query, work.push(static_cast<uint32_t>(k));
+        };
+        go(from);
+        while (!work.empty()) {
+            const uint32_t k = work.back();
+            work.pop();
+            const Inst& in = m_.code[k];
+            if (reads(in, t, c)) return true;
+            const auto& d = in.dst;
+            if (d.file == File::kTemp && d.rel == kNoRel && d.index == t && (d.mask & (1u << c)) && op_info(in.op).cls != OpClass::kCtl)
+                continue;
+            switch (in.op) {
+            case Op::kIf: go(k + 1), go(m_.code[tgt[k]].op == Op::kElse ? tgt[k] + 1 : tgt[k]); break;
+            case Op::kElse: go(tgt[k]); break;
+            case Op::kEndLoop: go(tgt[k]); break;
+            case Op::kBreak: go(tgt[k] + 1); break;
+            case Op::kCont: go(tgt[k]); break;
+            case Op::kRet: break;
+            default: go(k + 1); break;
+            }
+        }
+        return work.failed();
+    };
+    auto same = [](File f, uint32_t i, const gpu::shader::Src& x) { return x.file == f && x.index == i; };
+    for (size_t i = 0; i < n; ++i) {
+        const Inst& mu = m_.code[i];
+        const auto& md = mu.dst;
+        if (mu.op != Op::kMul || mu.exact || md.sat || md.file != File::kTemp || md.rel != kNoRel || in_local(md.index) ||
+            aliases(mu) || mu.src[0].rel != kNoRel || mu.src[1].rel != kNoRel)
+            continue;
+        for (uint8_t c = 0; c < 4; ++c) {
+            if (!(md.mask & (1u << c))) continue;
+            for (size_t j = i + 1; j < n; ++j) {
+                const Inst& y = m_.code[j];
+                if (op_info(y.op).cls == OpClass::kCtl) break;
+                if (reads(y, md.index, c)) { // the first read of the product, the only one in y
+                    int hit = -1;
+                    unsigned lanes = 0;
+                    uint8_t lane = 0;
+                    for (int s = 0; s < 2 && s < op_info(y.op).srcs; ++s)
+                        if (same(File::kTemp, md.index, y.src[s]) && y.src[s].rel == kNoRel)
+                            for (uint8_t k = 0; k < 4; ++k)
+                                if ((y.dst.mask & (1u << k)) && swz_comp(y.src[s].swizzle, k) == c) hit = s, lane = k, ++lanes;
+                    if (y.op == Op::kAdd && !y.exact && lanes == 1 && reads(y, md.index, c) == 1 && !y.src[hit].abs &&
+                        mad_[j * 4 + lane].mul == kNoV && !live(j + 1, md.index, c)) {
+                        mad_[j * 4 + lane] = MadFuse{static_cast<uint32_t>(i), c, static_cast<uint8_t>(hit)};
+                        mad_skip_[i] |= static_cast<uint8_t>(1u << c);
+                    }
+                    break;
+                }
+                // the product or a multiply source changes before the read
+                const auto& yd = y.dst;
+                if (yd.file == File::kTemp && (yd.rel != kNoRel || in_local(yd.index))) break;
+                if (yd.file == File::kTemp && yd.index == md.index && (yd.mask & (1u << c))) break;
+                if (yd.file != File::kNone && (same(yd.file, yd.index, mu.src[0]) || same(yd.file, yd.index, mu.src[1]))) break;
+            }
+        }
+    }
+    return !work.failed();
 }
 
 // FP results: colour n in $r(4n + c), depth after the last colour block (nv50_fragprog_assign_slots)
@@ -1370,18 +1545,97 @@ void Isel::op_idiv(uint32_t d, Val a, Val b, bool sgn, bool mod) {
     emitp(mov(0, kRZ), kSetTrue(z), vr(d));
 }
 
-// Truncating saturating conversion; NaN -> 0 by masking with (x == x)
+// High word of the 64-bit product n * m from 16-bit halves through imad24 (every partial sum fits 32 bits)
+Val Isel::mulhi_const(const Val& n, uint32_t m) {
+    const Val ml = imm_reg(m & 0xffffu), mh = imm_reg(m >> 16);
+    const Val nl = vr(vnew()), nh = vr(vnew()), p0 = vr(vnew()), t = vr(vnew()), m1 = vr(vnew()), u = vr(vnew());
+    const Val m2 = vr(vnew()), a = vr(vnew()), b = vr(vnew()), h = vr(vnew()), r = vr(vnew());
+    emit(logic_imm(0, kAnd, 0, 0xffffu), nl, n);
+    emit(shift_imm(0, 0, 16, true, false), nh, n);
+    emit(imad24(0, 0, R(rf(ml)), R(kRZ)), p0, nl, ml);
+    emit(shift_imm(0, 0, 16, true, false), t, p0);
+    emit(imad24(0, 0, R(rf(mh)), R(0)), m1, nl, mh, t);
+    emit(logic_imm(0, kAnd, 0, 0xffffu), u, m1);
+    emit(imad24(0, 0, R(rf(ml)), R(0)), m2, nh, ml, u);
+    emit(shift_imm(0, 0, 16, true, false), a, m1);
+    emit(shift_imm(0, 0, 16, true, false), b, m2);
+    emit(imad24(0, 0, R(rf(mh)), R(0)), h, nh, mh, a);
+    emit(iadd(0, 0, R(0)), r, h, kZ, b);
+    return r;
+}
+
+// Division and remainder by a constant (not 0): the magnitude quotient as a multiply-high by a magic number
+// (Granlund, Montgomery: Division by Invariant Integers using Multiplication, 1994), signs as op_idiv
+bool Isel::op_idiv_const(uint32_t d, Val a, uint32_t dbits, bool sgn, bool mod) {
+    const bool dneg = sgn && static_cast<int32_t>(dbits) < 0;
+    const uint32_t D = dneg ? 0u - dbits : dbits;
+    if (!D) return false;
+    a = reg(a, false);
+    Val n = a;
+    if (sgn) {
+        const Val na = vr(vnew());
+        n = vr(vnew());
+        emit(iadd(0, kRZ, R(rf(a)), false, true), na, kZ, kZ, a);
+        emit(iminmax(0, rf(a), R(0), true, true), n, a, na);
+    }
+    Val q = n;
+    if (!(D & (D - 1))) {
+        if (D > 1) emit(shift_imm(0, 0, static_cast<uint32_t>(__builtin_ctz(D)), true, false), q = vr(vnew()), n);
+    } else {
+        const uint32_t l = 32u - static_cast<uint32_t>(__builtin_clz(D - 1)), p = l - 1; // l = ceil(log2 D)
+        const uint64_t m = ((uint64_t{1} << (32 + p)) + D - 1) / D;
+        if (m >> 32 == 0 && m * D - (uint64_t{1} << (32 + p)) <= (uint64_t{1} << p)) { // q = mulhi(n, m) >> p
+            const Val t = mulhi_const(n, static_cast<uint32_t>(m));
+            q = vr(vnew());
+            emit(shift_imm(0, 0, p, true, false), q, t);
+        } else { // 33-bit magic: q = (t + ((n - t) >> 1)) >> (l - 1)
+            const uint32_t m2 = static_cast<uint32_t>(((uint64_t{1} << 32) * ((uint64_t{1} << l) - D)) / D + 1);
+            const Val t = mulhi_const(n, m2), u = vr(vnew()), v = vr(vnew()), w = vr(vnew());
+            emit(iadd(0, 0, R(0), false, true), u, n, kZ, t);
+            emit(shift_imm(0, 0, 1, true, false), v, u);
+            emit(iadd(0, 0, R(0)), w, v, kZ, t);
+            q = vr(vnew());
+            emit(shift_imm(0, 0, l - 1, true, false), q, w);
+        }
+    }
+    Val res = q;
+    if (mod) {
+        const Val pr = vr(vnew()), dv = imm_reg(D);
+        res = vr(vnew());
+        if (D > 0xffu && D < 0x1000000u) emit(imad24(0, 0, R(rf(dv)), R(kRZ)), pr, q, dv); // q < 2^24
+        else op_imul(pr.v, q, dv);
+        emit(iadd(0, 0, R(0), false, true), res, n, kZ, pr);
+    }
+    if (!sgn) {
+        mov_to(vr(d), res);
+        return true;
+    }
+    // quotient sign: a ^ D, remainder sign: a
+    Val s = res;
+    if (!mod && dneg) emit(iadd(0, kRZ, R(0), false, true), s = vr(vnew()), kZ, kZ, res);
+    const uint8_t c = cnew();
+    emit(discard_dst(cwrite(iset(0, kLt, 0, R(kRZ), true), c)), kZ, a, kZ, kZ, 0);
+    mov_to(vr(d), s);
+    emitp(iadd(0, kRZ, R(0), false, true), kSetTrue(c), vr(d), kZ, kZ, vr(d));
+    return true;
+}
+
+// Truncating saturating conversion; NaN gives the hardware's one value (the IR leaves it unspecified)
 void Isel::op_f2i(uint32_t d, Val a, bool sgn) {
     a.neg = a.abs = false;
     a = reg(a, false);
-    const Val t = vr(vnew()), ok = vr(vnew());
-    emit(cvt(0, rf(a), sgn ? kS32F32 : kU32F32, kRz), t, a);
-    emit(fset(0, kEq, rf(a), R(rf(a)), FMods{}), ok, a, a);
-    emit(logic(0, kAnd, 0, R(0)), vr(d), t, ok);
+    emit(cvt(0, rf(a), sgn ? kS32F32 : kU32F32, kRz), vr(d), a);
 }
 
 void Isel::alu(const Inst& in) {
-    const bool alias = aliases(in);
+    bool alias = aliases(in);
+    if (in.op == Op::kAdd) // a fused multiply's sources are read by the add too
+        for (uint8_t c = 0; c < 4; ++c)
+            if (const uint32_t f = mad_[cur_ * 4 + c].mul; f != kNoV) {
+                Inst t = m_.code[f];
+                t.dst = in.dst;
+                alias |= aliases(t);
+            }
     // neg / abs and saturation apply to float class ops only (Mov / Sel included, compares excluded)
     const OpClass cls = op_info(in.op).cls;
     const bool int_op = cls == OpClass::kI;
@@ -1406,7 +1660,7 @@ void Isel::alu(const Inst& in) {
     }
 
     for (uint8_t c = 0; c < 4; ++c) {
-        if (!(mask & (1u << c))) continue;
+        if (!(mask & (1u << c)) || (mad_skip_[cur_] & (1u << c))) continue;
         cnext_ = 0;
         const uint32_t d = res[c] = res_vreg(in, c, alias);
         const uint8_t ns = op_info(in.op).srcs;
@@ -1419,7 +1673,9 @@ void Isel::alu(const Inst& in) {
                             (in.dst.file == File::kOutput && out_direct_[in.dst.index]);
         // and moves of constants into register temps name the block's register of that constant
         const bool reg_temp = in.dst.file == File::kTemp && !in_local(in.dst.index) && in.dst.rel == kNoRel;
-        if (in.op == Op::kMov && !sat && (stored || reg_temp)) {
+        // (fmods emits code for anything but immediates: only those and plain c[] words are looked at)
+        const bool cst = s0.k == kImm || s0.k == kZero || (s0.k == kCb && !s0.neg && !s0.abs);
+        if (in.op == Op::kMov && !sat && (stored || reg_temp) && cst) {
             const Val k = fmods(s0);
             if (k.k == kImm || k.k == kZero || (k.k == kCb && reg_temp)) {
                 res[c] = (k.k == kCb ? const_reg(k, reg_temp) : imm_reg(k.v, reg_temp)).v;
@@ -1443,7 +1699,18 @@ void Isel::alu(const Inst& in) {
             if (sat) sat_to(d, vr(t));
             break;
         }
-        case Op::kAdd: op_fadd(d, s0, s1, sat); break;
+        case Op::kAdd: {
+            const MadFuse& f = mad_[cur_ * 4 + c];
+            if (f.mul == kNoV) {
+                op_fadd(d, s0, s1, sat);
+                break;
+            }
+            const Inst& mu = m_.code[f.mul];
+            Val a = src(mu, 0, f.lane);
+            a.neg = a.neg != (f.slot ? s1 : s0).neg;
+            op_fmad(d, a, src(mu, 1, f.lane), f.slot ? s0 : s1, sat);
+            break;
+        }
         case Op::kMul: op_fmul(d, s0, s1, sat); break;
         case Op::kMad: op_fmad(d, s0, s1, s2, sat); break;
         case Op::kDiv: { // a * rcp(b) (NV50LoweringPreSSA::handleDIV)
@@ -1473,20 +1740,11 @@ void Isel::alu(const Inst& in) {
         }
         case Op::kExp2: op_pre_sfu(d, kEx2, s0, sat); break;
         case Op::kLog2: op_sfu(d, kLg2, s0, sat); break;
-        case Op::kPow: { // ex2(lg2(x) * y), pow(x, 0) = 1
-            const uint32_t l = vnew(), mm = vnew(), t = vnew();
-            const Val y = reg(fmods(s1), false);
+        case Op::kPow: { // ex2(lg2(x) * y): pow(x > 0, 0) = 1 and pow(0, y > 0) = 0 follow (IR: undefined otherwise)
+            const uint32_t l = vnew(), mm = vnew();
             op_sfu(l, kLg2, s0, false);
-            op_fmul(mm, vr(l), y, false);
-            op_pre_sfu(t, kEx2, vr(mm), false);
-            const uint32_t isz = vnew();
-            emit(fset(0, kEq, rf(y), R(kRZ), FMods{}), vr(isz), y);
-            const Val one = vr(vnew());
-            emit(mov_imm(0, f2u(1.0f)), one);
-            const uint8_t cc = cond_ne0(vr(isz));
-            emitp(mov(0, 0), kSetTrue(cc), vr(t), one);
-            if (sat) sat_to(d, vr(t));
-            else mov_to(vr(d), vr(t));
+            op_fmul(mm, vr(l), s1, false);
+            op_pre_sfu(d, kEx2, vr(mm), sat);
             break;
         }
         case Op::kSin: op_pre_sfu(d, kSin, s0, sat); break;
@@ -1504,14 +1762,11 @@ void Isel::alu(const Inst& in) {
             if (sat) sat_to(d, vr(t));
             break;
         }
-        case Op::kFract: { // x - floor(x), at most the largest float below 1 (as the IR)
+        case Op::kFract: { // x - floor(x) (the IR does not clamp below 1)
             const Val x = reg(fmods(s0), false);
-            const uint32_t fl = vnew(), df = vnew(), one = vnew();
+            const uint32_t fl = vnew(), t = sat ? vnew() : d;
             emit(cvt(0, rf(x), kF32F32, kRmi), vr(fl), x);
-            emit(fadd(0, rf(x), R(0), false, true), vr(df), x, kZ, vr(fl));
-            emit(mov_imm(0, 0x3f7fffffu), vr(one));
-            const uint32_t t = sat ? vnew() : d;
-            emit(fminmax(0, 0, R(0), false, FMods{}), vr(t), vr(df), vr(one));
+            emit(fadd(0, rf(x), R(0), false, true), vr(t), x, kZ, vr(fl));
             if (sat) sat_to(d, vr(t));
             break;
         }
@@ -1561,10 +1816,14 @@ void Isel::alu(const Inst& in) {
         case Op::kIMax: op_bin(d, s0, s1, true, [](uint8_t a, Opnd b) { return iminmax(0, a, b, true, true); }); break;
         case Op::kUMin: op_bin(d, s0, s1, true, [](uint8_t a, Opnd b) { return iminmax(0, a, b, false, false); }); break;
         case Op::kUMax: op_bin(d, s0, s1, true, [](uint8_t a, Opnd b) { return iminmax(0, a, b, true, false); }); break;
-        case Op::kIDiv: op_idiv(d, s0, s1, true, false); break;
-        case Op::kUDiv: op_idiv(d, s0, s1, false, false); break;
-        case Op::kIMod: op_idiv(d, s0, s1, true, true); break;
-        case Op::kUMod: op_idiv(d, s0, s1, false, true); break;
+        case Op::kIDiv:
+        case Op::kUDiv:
+        case Op::kIMod:
+        case Op::kUMod: {
+            const bool sg = in.op == Op::kIDiv || in.op == Op::kIMod, md = in.op == Op::kIMod || in.op == Op::kUMod;
+            if (s1.k != kImm || !op_idiv_const(d, s0, s1.v, sg, md)) op_idiv(d, s0, s1, sg, md);
+            break;
+        }
         case Op::kShl:
         case Op::kIShr:
         case Op::kUShr: { // count & 31 made explicit
@@ -2588,6 +2847,7 @@ const char* Isel::run() {
     for (size_t i = 0; i < m_.code.size() && !err_; ++i) {
         const Inst& in = m_.code[i];
         const OpClass cls = op_info(in.op).cls;
+        cur_ = i;
         if (cls == OpClass::kCtl) flow(in, i), i += skip_, skip_ = 0;
         else if (cls == OpClass::kTex) tex(in);
         else if (cls == OpClass::kMem) mem(in);

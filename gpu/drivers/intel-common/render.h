@@ -38,14 +38,19 @@ struct HwCaps {
     bool gfx_stores = false;     // graphics stages write storage buffers, read and write images
     bool sample_shading = false; // eu::CgOptions::per_sample and what else programs take from single samples
     bool bptc = false;           // BC6H and BC7 textures
+    bool etc2 = false;           // ETC2 and EAC textures
     bool multi_viewport = false; // several viewports, vertex shaders write the layer and viewport index
     uint32_t cs_threads = eu::kMaxCsThreads; // most of a workgroup
     bool cs_indirect = true;     // the GPU reads the counts of indirect dispatches
     bool cull_distance = false;  // Sem::kCullDist
     bool stencil_views = false;  // textures read the stencil of packed depth formats (Texture::stencil)
     bool empty_samples = false;  // multisampled draws without targets (State::empty_samples)
+    bool statistics = false;     // the stages count for abi::kPipeFeat2PipelineStats
+    uint32_t ps_count_shift = 0; // log2 of what PS_INVOCATION_COUNT adds for a pixel
+    bool gs_loops = false;       // one thread runs all invocations of a geometry shader
     bool gs_streams = false;     // geometry programs write stream output, vertices are URB entries of their own
     bool tessellation = false;
+    bool tess_domain = false;    // control programs depend on the domain and the spacing of the evaluation shader
     uint32_t vertex_streams = 0; // of geometry shaders, 0: stream 0 only
     bool native_layout = false;  // textures and depth live in the hardware's layout only (render_native.cc)
     uint32_t max_store = 16384;  // bytes of an ordered write with store commands, a draw copies more than that faster
@@ -192,8 +197,13 @@ enum CountKind : uint32_t {
     kCountSamples,
     kCountGenerated,
     kCountWritten = kCountGenerated + gpu::shader::kMaxVertexStreams,
-    kCountKinds = kCountWritten + gpu::shader::kMaxVertexStreams
+    kCountStats = kCountWritten + gpu::shader::kMaxVertexStreams, // the statistics of draws, in the order of abi::PipeQueryType
+    kCountKinds = kCountStats + abi::kPipeQueryStats - 1,
+    kCountDispatched = kCountKinds, // the last statistic: compute shader invocations
+    kNoCount
 };
+constexpr uint32_t stat_kind(abi::PipeQueryType t) { return kCountStats + static_cast<uint32_t>(t) - abi::kPipeQueryStatFirst; }
+static_assert(stat_kind(abi::PipeQueryType::kCsInvocations) == kCountDispatched);
 
 // Complete hardware state of one draw; pipe draws and internal rect draws both build one.
 struct DrawSetup {
@@ -242,7 +252,7 @@ struct DrawSetup {
     struct {
         uint64_t begin = 0, end = 0; // GPU addresses of the value before and after the draw, 0: not stored, not counted
     } count[kCountKinds];
-    bool statistics = false;              // StatisticsEnable of the windower: PS invocations show that a long draw goes on
+    bool statistics = false;              // StatisticsEnable of the stages: PS invocations show that a long draw goes on
 };
 
 // A dispatch: program, resources and workgroup counts
@@ -251,6 +261,7 @@ struct ComputeSetup {
     StageBind stage;
     uint32_t groups[3] = {};
     uint64_t indirect = 0;         // GPU address of the counts when set
+    uint64_t count = 0;            // and where its invocations before and after it are stored, 0: not counted
     uint32_t local_size[3] = {1, 1, 1}, shared_bytes = 0;
 };
 
@@ -258,6 +269,7 @@ struct ComputeSetup {
 struct QuerySlot {
     uint64_t gtt = 0;
     volatile uint32_t* cpu = nullptr;
+    uint32_t weight = 1; // of the counted
 };
 struct HwQuery {
     gpu::Vec<QuerySlot> pend; // ended intervals not summed yet
@@ -267,7 +279,7 @@ struct HwQuery {
     bool fence = false;                   // kFence: only the completion
     bool stamp = false;                   // kTimestamp: the end value alone, near the clock's value expected
     uint64_t expected = 0;
-    uint8_t kind = kCountKinds;           // queries of draws: what they count
+    uint8_t kind = kNoCount;              // CountKind of draws and dispatches
     uint32_t end_seqno = 0; // last work before the end: results become available in submission order
     uint32_t blt_seqno = 0; // of the blitter, for fences
     uint32_t since = 0, blt_since = 0; // resets of both engines when the query was made, a fence begun
@@ -364,7 +376,7 @@ struct Render {
     HwShader* rect_resolve[4] = {}; // by log2(samples) - 1, created on first use
     Mem scratch[kScratchStages];  // shader scratch memory, grown on demand
     uint32_t scratch_thread[kScratchStages] = {}; // bytes per thread, a power of two
-    HwQuery* query[kCountKinds] = {}; // open intervals of draw queries
+    HwQuery* query[kNoCount] = {}; // open intervals, by CountKind
     struct StreamPos {
         uint64_t start, end; // of the stream buffer
         QuerySlot pos;
@@ -498,6 +510,8 @@ Shadow* tiled_newer(Device& d, uint64_t vram, uint32_t pitch, uint32_t bytes);
 bool vram_reclaim(Device& d); // gives a surface copy's memory back to gpu-srv
 void shadows_free(Device& d, const gpu::pipe::Mem& m);                // the linear range no longer exists
 void shadows_gpu_wrote(Device& d, const gpu::pipe::Mem& m);           // linear range written by the GPU
+// A target that is a shadow has the newest texels, also after the draw sampled them from the linear range
+void shadow_drawn(Device& d, const HwSurf& target);
 void stencil_wrote(Device& d, const gpu::pipe::Mem& m);               // in the driver's layout, also by draws
 bool before_gpu_read(Device& d, const gpu::pipe::Mem& m);             // linear range read by the GPU next
 bool before_gpu_write(Device& d, const gpu::pipe::Mem& m);            // ... written next (partially)
@@ -571,6 +585,8 @@ bool clock_read(Device& d, uint64_t& ticks); // valid bits as in stored timestam
 void query_hook(Device& d);
 void fence_hook(Device& d); // gpu-srv releases memory and shaders later instead of waiting
 void work_hook(Device& d); // what gpu-srv needs to tell clients about lost work
+uint32_t stat_register(uint32_t kind); // of Gen6 to Gen7.5, for kCountStats to kCountDispatched
+bool query_cut(Device& d, HwQuery& h);   // ends the interval of a counting query at its last draw, the next one begins another
 bool slot_alloc(Device& d, QuerySlot& s); // 16 bytes of GPU and CPU visible memory, returned to Render::qfree
 void timestamp(Device& d, Batch& b, uint64_t addr); // render_state.cc: stores the time the commands before it completed
 

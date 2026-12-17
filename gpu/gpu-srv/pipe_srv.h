@@ -23,8 +23,14 @@ struct BoView {
     bool tiled() const { return color.tiling != 0; }
 };
 
+// An open of /dev/dri/card0, the fid gpu-srv answered its kOpen with: objects belong to it, not to a process
+struct FileId {
+    uint32_t fid = 0;
+    bool operator==(const FileId&) const = default;
+};
+
 // Implemented by the server core (BO table owner).
-bool bo_view(fb::FbDev* dev, uint32_t handle, uint32_t pid, BoView& out);
+bool bo_view(fb::FbDev* dev, uint32_t handle, FileId file, BoView& out);
 
 // Software execution of the pipeline: for drivers without pipe hooks (Mem = CPU addresses, base nullptr),
 // and per draw for shaders a linear-layout driver rejects (Mem relative to base = mapped VRAM).
@@ -78,9 +84,9 @@ constexpr bool is_pipe_op(abi::GpuCmdOp op) {
 // Executes one validated-length command (words includes the header). Returns 0 or a negative kErr*. Vertex work and
 // texel copies of the server are taken off *slice; when it runs out it returns kPipeMore and pipe_resume() goes on.
 constexpr int32_t kPipeMore = 1;
-int32_t pipe_resume(fb::FbDev* dev, PipeClient& pc, uint32_t pid, uint32_t& slice);
+int32_t pipe_resume(fb::FbDev* dev, PipeClient& pc, FileId file, uint32_t& slice);
 // payload: the data of an upload_head() command, nullptr when it follows its head in cmd.
-int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* cmd, uint32_t words, uint32_t* slice = nullptr,
+int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, FileId file, const uint8_t* cmd, uint32_t words, uint32_t* slice = nullptr,
                   const uint8_t* payload = nullptr);
 // Words before the data of a command whose data is only copied to a BO, never interpreted; 0: any other command
 uint32_t upload_head(abi::GpuCmdOp op);

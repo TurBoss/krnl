@@ -166,8 +166,11 @@ struct Busy {
     struct {
         const uint64_t* t;
         uint64_t now_us() const { return *t; }
-    } sys{&now};
+        void still_working() const { ++*told; }
+        uint32_t* told;
+    } sys{&now, &told};
     uint64_t now = 1;
+    uint32_t told = 0;
     bool moves = true;
     uint32_t rd(uint32_t) const { return moves ? static_cast<uint32_t>(now) : 7; }
 
@@ -204,6 +207,7 @@ void hang_watch() {
         check(!ask(), "a request reached between two looks");
         b.now += 3600000000ull, ++want;
         check(!ask() && near(b.given_up(step, ask), kRequestUs), "nor does it after such a request");
+        check(polls == !b.told, "the kernel hears of waits that block, and only of them");
     }
 }
 

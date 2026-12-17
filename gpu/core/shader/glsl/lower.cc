@@ -555,6 +555,7 @@ struct Lower {
         const TexTarget tt = image_target(iv.t.samp);
         const bool ms = ms_image(iv);
         if (in == In::kImageSize) return Val{.t = rt, .file = File::kConst, .index = image_size + unit};
+        if (in == In::kImageSamples) return Val{.t = rt, .file = File::kConst, .swz = swz_rep(3), .index = image_size + unit};
         m.image(static_cast<uint8_t>(unit), tt, samp_ret(iv.t.ret), in != In::kImageLoad);
         const Src at = src(plain(a[1]));
         Inst* i;
@@ -1176,7 +1177,7 @@ struct Lower {
     void packed_io(uint32_t sym, const Val& v, bool out);
     const Vec<Io>* need = nullptr;
     bool clip_out = true; // clip distances of this stage reach the clipper
-    uint32_t scalar_shadow = 0, sampler_lod = kNone, sbuf_size = kNone, image_size = kNone;
+    uint32_t scalar_shadow = 0, sampler_lod = kNone, sbuf_size = kNone, image_size = kNone, tex_samples = kNone;
 };
 
 uint32_t list_at(const Shader& sh, const Node& n, uint32_t i) { return sh.lists[n.b + i]; }
@@ -1734,6 +1735,7 @@ Val Lower::sample_unit(In in, const Type& rt, const Val* a) {
     if (ss.shadow && rt.rows == 1) scalar_shadow |= 1u << unit;
     const bool one = sk == Samp::k2DRect || sk == Samp::k2DRectShadow || sk == Samp::kBuffer; // a single level
     if (in == In::kTexSize) return with_type(txs(sv, is_ms(tt) || one ? iimm(0) : a[1]), rt);
+    if (in == In::kTexSamples) return Val{.t = rt, .file = File::kConst, .swz = swz_rep(unit & 3), .index = tex_samples + unit / 4u};
     if (in == In::kTexLevels) return with_type(comp(txs(sv, iimm(0)), 3), rt);
     if (in == In::kTexLodq) {
         const Val q = tmp(mk(Base::kFloat, 4));
@@ -1762,7 +1764,7 @@ Val Lower::sample_unit(In in, const Type& rt, const Val* a) {
     const uint8_t mode = form & 3;
     Val extra[2];
     for (int i = 0; i < (mode == kTexGrad ? 2 : mode != kTexImplicit ? 1 : 0); ++i) extra[i] = plain(a[2 + i]);
-    const uint32_t oi = tex_offset_arg(in);
+    const uint32_t oi = tex_offset_arg(in, a[0].t.samp);
     Val off;
     if (oi) {
         off = a[mode == kTexBias ? 2 : oi];
@@ -2086,6 +2088,13 @@ Val Lower::intrin(const Node& n) {
     case In::kAny: return reduce(a[0], Op::kOr);
     case In::kAll: return reduce(a[0], Op::kAnd);
     case In::kNot: return alu(Op::kNot, rt, a[0]);
+    case In::kVoteAny: case In::kVoteAll: case In::kVoteEqual: {
+        if (!sh.opt.group_vote) return in == In::kVoteEqual ? with_type(iimm(-1), rt) : a[0];
+        const Val v = plain(a[0]);
+        if (in == In::kVoteAny) return alu(Op::kVoteAny, rt, v);
+        const Val all = alu(Op::kNot, rt, alu(Op::kVoteAny, rt, alu(Op::kNot, rt, v)));
+        return in == In::kVoteAll ? all : alu(Op::kOr, rt, all, alu(Op::kNot, rt, alu(Op::kVoteAny, rt, v)));
+    }
     case In::kDFdx: return f1(Op::kDdx, a[0]);
     case In::kDFdy: {
         Val y = f1(Op::kDdy, a[0]);
@@ -2776,7 +2785,8 @@ void Lower::tess_io(uint32_t i) {
     const Symbol& s = sh.syms[i];
     const SymLink& l = links[i];
     const bool vertex = vertex_qual(s.qual), patch = patch_qual(s.qual), out = s.qual == Qual::kVertOut || s.qual == Qual::kPatchOut;
-    const bool dist = is_distance(s.bi), user = s.bi == Bi::kNone || s.bi == Bi::kClipVertex, level = patch && !user;
+    const bool dist = is_distance(s.bi), user = s.bi == Bi::kNone || s.bi == Bi::kClipVertex || s.bi == Bi::kBoundingBox;
+    const bool level = s.bi == Bi::kTessOuter || s.bi == Bi::kTessInner;
     const Type t = eff_type(i);
     Vec<SlotDesc> sl;
     slot_list(sh, vertex ? t.elem() : t, sl);
@@ -2869,7 +2879,7 @@ bool Lower::run(LowerIn& in) {
     log = in.log;
     cbuf_vec4s = in.cbuf_vec4s;
     const_data = &in.const_data, max_vec4s = sh.opt.max_uniform_vec4s;
-    sampler_lod = in.sampler_lod, sbuf_size = in.sbuf_size, image_size = in.image_size;
+    sampler_lod = in.sampler_lod, sbuf_size = in.sbuf_size, image_size = in.image_size, tex_samples = in.tex_samples;
     for (uint32_t k = 0; k < 3 && sh.stage == Stage::kCompute; ++k) m.local_size[k] = sh.local_size[k];
     need = in.need, clip_out = !in.need;
     m.gs_in = sh.gs_in, m.gs_out = sh.gs_out, m.gs_max_vertices = static_cast<uint16_t>(sh.gs_max_vertices == kNoSlot ? 0 : sh.gs_max_vertices);
@@ -3021,6 +3031,7 @@ Sem out_sem(Bi bi, uint8_t& idx) {
     case Bi::kFogFragCoord: return Sem::kFog;
     case Bi::kFragCoord: return Sem::kFragCoord;
     case Bi::kFrontFacing: return Sem::kFrontFace;
+    case Bi::kHelper: return Sem::kHelper;
     case Bi::kInstanceId: return Sem::kInstanceId;
     case Bi::kVertexId: return Sem::kVertexId;
     case Bi::kPointCoord: return Sem::kPointCoord;
@@ -3080,7 +3091,7 @@ bool pure_expr(const Shader& sh, uint32_t id) {
     case NK::kIndex: return pure(n.a) && pure(n.b);
     case NK::kField: case NK::kSwizzle: return pure(n.a);
     case NK::kIntrin: case NK::kCtor:
-        if (n.kind == NK::kIntrin && (out_args(static_cast<In>(n.op)) != kNone || is_emit(static_cast<In>(n.op)) || has_effects(static_cast<In>(n.op))))
+        if (n.kind == NK::kIntrin && (out_args(static_cast<In>(n.op)) != kNone || is_emit(static_cast<In>(n.op)) || has_effects(static_cast<In>(n.op)) || is_vote(static_cast<In>(n.op))))
             return false;
         for (uint32_t i = 0; i < n.c; ++i)
             if (!pure(list_at(sh, n, i))) return false;
