@@ -343,6 +343,10 @@ constexpr uint32_t  kPm4DrawIndex2              = 0x27u;
 constexpr uint32_t  kEventSoVgtStreamoutFlush   = 31u;
 constexpr uint32_t  kEventSampleStreamoutStats  = 32u; // EVENT_INDEX 3: stream 0 {storage needed, written}
 constexpr uint32_t  kPm4StrmoutBufferUpdate     = 0x34u;
+constexpr uint32_t  kCtxTaBcBaseAddr            = 0x28080u; // _HI at 0x28084 from CIK
+constexpr uint32_t  kUcTaCsBcBaseAddr           = 0x30E00u; // CIK / VI, _HI at 0x30E04; SI config 0x0950C
+constexpr uint32_t  kCfgTaCsBcBaseAddrSi        = 0x0950Cu;
+constexpr uint32_t  kGcnMaxBorders              = 4096u;    // BORDER_COLOR_PTR, 12 bits
 constexpr uint32_t  kCfgCpStrmoutCntlSi         = 0x084FCu; // SI config register, CIK / VI 0x300FC uconfig
 constexpr uint32_t  kUcCpStrmoutCntl            = 0x300FCu;
 constexpr uint32_t  kCtxVgtStrmoutBufferSize0   = 0x28AD0u; // then VTX_STRIDE_0, 16 bytes per buffer
@@ -713,6 +717,11 @@ struct GcnZsSeen {
     uint32_t width = 0, height = 0, pitch = 0;
 };
 
+// Border colour of samplers (BORDER_COLOR_PTR): r, g, b, a as the sampler gives them
+struct GcnBorder {
+    uint32_t c[4] = {};
+};
+
 // A fast-cleared level 0 of a colour chain (level 0 of surf, all layers): CMASK says cleared to the words
 struct GcnFastClear {
     gpu::pipe::Surface surf;
@@ -794,6 +803,8 @@ struct GcnDev {
     bool         fast_clear = true; // CMASK fast clears of tiled level 0 (new textures), else clear draws
     bool         cb_eliminate = false; // the next draws run CB_ELIMINATE_FAST_CLEAR
     bool         blit_draw = true;  // large 2D copies draw, else CP DMA
+    bool         gfx_stores = true; // caps offer stores and images in graphics stages (read at context creation)
+    bool         msaa_caps = true;  // caps and format caps offer sample counts above 1 (read at context creation)
     bool         dma_clear = false; // whole RGBA8 targets and depth planes clear by CP DMA, else by draws
     bool         hiz = true;        // HTILE (HiZ, fast depth clears) on single-sampled depth level 0 (new binds)
     bool         db_decompress = false; // the next draws decompress the bound depth in place
@@ -847,6 +858,9 @@ struct GcnDev {
     gpu::pipe::State*   up_st = nullptr;                // state of texture upload dispatches, apart from meta_st
     gpu::Vec<GcnZsSeen> zs_seen;                        // DB layout depth surfaces by vram offset
     gpu::Vec<GcnFastClear> fc;                          // fast-cleared level 0s awaiting elimination
+    gpu::Vec<GcnBorder> bc;                             // border colour table entries (TA_BC_BASE_ADDR)
+    uint64_t            bc_off = 0;                     // table in video memory, room for bc_cap entries
+    uint32_t            bc_cap = 0;
     gpu::pipe::State*   fce_st = nullptr;               // state of fast clear eliminate draws, apart from meta_st
     gpu::Vec<GcnHiz>    hz;                             // depth level 0s with HTILE
     gpu::pipe::State*   hz_st = nullptr;                // state of depth decompress draws, apart from meta_st
@@ -1357,12 +1371,12 @@ constexpr uint8_t kGcnFsPerSample = 1u << 3; // invocations per sample: inputs a
 constexpr uint32_t kGcnTexUnits = 32u, kGcnTexUnitsLow = 16u;
 constexpr uint32_t kGcnTexDwords = 12u;
 constexpr uint32_t kGcnScratchDescDw = kGcnTexUnitsLow * kGcnTexDwords;
-// Stage texture table after the scratch V#: the stipple V#, the V#s of the graphics stage's read-only storage
-// buffers, then the 32 stipple rows, row r for pixel rows y % 32 == r with bit i for x % 32 == i (gcn_pipe.cc
-// orients them)
+// Stage texture table after the scratch V#: the stipple V#, the addresses of the graphics stage's storage buffer table
+// (a V# per binding, as radeonsi's descriptor lists) and storage image table (GcnImgEntry per image of the shader),
+// then the 32 stipple rows, row r for pixel rows y % 32 == r with bit i for x % 32 == i (gcn_pipe.cc orients them)
 constexpr uint32_t kGcnStippleDescDw = kGcnScratchDescDw + 4u;
-constexpr uint32_t kGcnGfxSbufs = 8u, kGcnGfxSbufDescDw = kGcnStippleDescDw + 4u;
-constexpr uint32_t kGcnStippleRowsDw = kGcnGfxSbufDescDw + kGcnGfxSbufs * 4u;
+constexpr uint32_t kGcnGfxSbufs = 16u, kGcnGfxSbufPtrDw = kGcnStippleDescDw + 4u, kGcnGfxImgPtrDw = kGcnGfxSbufPtrDw + 2u;
+constexpr uint32_t kGcnStippleRowsDw = kGcnGfxSbufPtrDw + 4u;
 constexpr uint32_t kGcnTexHighDw = kGcnStippleRowsDw + 32u;
 constexpr uint32_t kGcnTexTableDw = kGcnTexHighDw + (kGcnTexUnits - kGcnTexUnitsLow) * kGcnTexDwords;
 // Dword offset of unit u's T# in the stage texture table
@@ -1370,6 +1384,7 @@ constexpr uint32_t gcn_tex_dw(uint32_t u) {
     return u < kGcnTexUnitsLow ? u * kGcnTexDwords : kGcnTexHighDw + (u - kGcnTexUnitsLow) * kGcnTexDwords;
 }
 static_assert(kGcnStippleRowsDw <= 256u, "SMRD dword offsets of the texture table");
+static_assert(kGcnGfxSbufs <= gpu::pipe::kMaxGfxStorageBufs && kGcnGfxSbufs <= gpu::pipe::kMaxStorageBufs);
 // CS user SGPRs: s[0:1] texture table, s[2:3] constant buffer table, s[4:5] storage buffer V#s, s[6:7] workgroup
 // counts, s[8:9] storage image table; the system SGPRs TGID X, Y, Z and the scratch wave offset follow
 constexpr uint32_t kGcnCsUserSgprs = 10u;
@@ -1408,9 +1423,11 @@ struct GcnPipeShader {
     bool     uses_instance_id = false;
     bool     vs_primid = false; // VS: exports VSPrimID, needs VGT_PRIMITIVEID_EN and VGPR_COMP_CNT 2
     bool     writes_point_size = false, writes_layer = false;
-    uint8_t  clip_dist_mask = 0u;
-    uint8_t  pos_exports = 1u; // VS: POS0 and the misc and clip vectors after it
+    uint8_t  clip_dist_mask = 0u, cull_dist_mask = 0u; // VS: the slots of the 8 distances, clip ones first
+    uint8_t  pos_exports = 1u; // VS: POS0 and the misc and distance vectors after it
     bool     uses_kill = false;
+    bool     writes_mem = false;  // stores or atomics on storage buffers or images
+    bool     early_depth = false; // FS: Module::early_depth
     bool     writes_depth = false;
     bool     writes_mask = false;    // FS: Sem::kSampleMask output (MRTZ B)
     bool     per_sample = false;     // FS: gpu::shader::per_sample() of the module

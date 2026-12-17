@@ -109,11 +109,19 @@ struct Prog {
     bool img_shell = false, img_failed = false;
     G80ImgFmt img_key[32] = {}; // per IR image unit
     gpu::Vec<Prog*> img_variants;
-    // Fragment programs with colour results clamped per render target (blend shadows):
-    // clamp_unorm | clamp_snorm << 8 | broadcast targets << 16
-    uint32_t clamp_key = 0;
-    gpu::Vec<Prog*> clamp_variants;
+    // Fragment program variants: colour results clamped per render target (blend shadows), antialiased line
+    // coverage (line_aa_fs); key clamp_unorm | clamp_snorm << 8 | broadcast targets << 16 | kVariantLineAa
+    uint32_t variant_key = 0;
+    gpu::Vec<Prog*> variants;
+    uint32_t line_cb = 0; // program c[line_cb] (0 = none) holds the line_aa_params() constants
+    // Vertex programs: geometry programs for antialiased lines (line_aa_gs), per flat output mask and provoking vertex
+    struct LineGs {
+        uint64_t key;
+        Prog* gs;
+    };
+    gpu::Vec<LineGs> line_gs;
 };
+inline constexpr uint32_t kVariantLineAa = 1u << 24;
 
 // Zeta surface: a block-linear Z24S8 copy (storage type 0x20) of a pitch Z24S8 gpu-srv BO. The BO stays the
 // CPU-visible layout; `active` means the copy is newer and resolve() writes it back with a 2D copy.

@@ -108,10 +108,15 @@ VkPhysicalDeviceFeatures supported_features(VkPhysicalDevice p) {
     s.shaderClipDistance = VK_TRUE;
     s.shaderCullDistance = (p->inst->conn.pipe.features2 & abi::kPipeFeat2CullDistance) ? VK_TRUE : VK_FALSE;
     s.shaderStorageImageExtendedFormats = extended_storage_formats(p->inst->conn) ? VK_TRUE : VK_FALSE;
+    // IR image units convert texels per the bound view's format, whatever the shader declares
+    s.shaderStorageImageReadWithoutFormat = s.shaderStorageImageWriteWithoutFormat = VK_TRUE;
     s.occlusionQueryPrecise = caps(p).samples_bits ? VK_TRUE : VK_FALSE; // the pipe counts samples exactly
     s.pipelineStatisticsQuery = (caps(p).features2 & abi::kPipeFeat2PipelineStats) ? VK_TRUE : VK_FALSE;
     s.inheritedQueries = VK_TRUE; // secondaries run inline, within the queries of the primary
     s.depthBounds = (caps(p).features2 & abi::kPipeFeat2DepthBounds) ? VK_TRUE : VK_FALSE;
+    // each pipeline bound in a subpass without attachments sends its own sample count with the targets
+    const bool empty_ms = (caps(p).features2 & abi::kPipeFeat2EmptySamples) && sample_counts(p->inst->conn, false) > VK_SAMPLE_COUNT_1_BIT;
+    s.variableMultisampleRate = empty_ms ? VK_TRUE : VK_FALSE;
     // stores need storage buffer bindings in the stages
     const bool gsb = caps(p).max_gfx_storage_bufs != 0;
     s.vertexPipelineStoresAndAtomics = gsb && (caps(p).features2 & abi::kPipeFeat2VertexStores) ? VK_TRUE : VK_FALSE;
