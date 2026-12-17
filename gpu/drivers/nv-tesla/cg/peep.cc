@@ -637,6 +637,63 @@ const char* tuple_moves(Lir& L, bool results) {
     return nullptr;
 }
 
+namespace {
+bool reads_c(const LInst& in, uint8_t c) { return in.predicated() && ((in.bits >> 44) & 3) == c; }
+bool writes_c(const LInst& in, uint8_t c) {
+    const uint32_t l = lo(in.bits), h = hi(in.bits);
+    return in.kind == Kind::kNormal && (l & 3) == 1 && (h & 3) != 3 && (h & 0x40) && ((h >> 4) & 3) == c;
+}
+
+// "set $c # ne u32 $r 0" after the set that wrote $r in the block moves onto that set when nothing in between
+// reads or writes the $c; the set keeps $r if anything else reads it
+const char* fuse_tests(Lir& L) {
+    Live lv;
+    if (const char* e = liveness(L, lv)) return e;
+    Vec<uint32_t> live;
+    Vec<uint8_t> drop;
+    if (!live.resize(lv.words) || !drop.resize(L.code.size())) return "out of memory";
+    for (uint8_t& d : drop) d = 0;
+    bool any = false;
+    for (size_t b = 0; b < lv.nb; ++b) {
+        for (size_t w = 0; w < lv.words; ++w) live[w] = lv.lout[b * lv.words + w];
+        for (uint32_t i = lv.bstart[b + 1]; i-- > lv.bstart[b];) {
+            LInst& y = L.code[i];
+            const int c = y.kind == Kind::kNormal ? ne0_test(y.bits) : -1;
+            const Ref r = y.slot[1];
+            if (c >= 0 && r.v != kNoV && !r.sub && !r.half && L.vregs[r.v].fixed < 0) {
+                bool used = (live[r.v / 32] >> (r.v % 32)) & 1;
+                for (uint32_t j = i; j-- > lv.bstart[b];) {
+                    LInst& x = L.code[j];
+                    bool def = false;
+                    for_defs(x, [&](uint32_t v) { def |= v == r.v; });
+                    if (def) {
+                        if (is_set(x.bits) && x.kind == Kind::kNormal && x.defs == 1 && !x.partial && x.slot[0].v == r.v &&
+                            !x.slot[0].sub && !x.slot[0].half) {
+                            x.bits = g80::cwrite(used ? x.bits : g80::discard_dst(x.bits), static_cast<uint8_t>(c));
+                            if (!used) x.slot[0] = Ref{}, x.defs = 0;
+                            drop[i] = 1, any = true;
+                        }
+                        break;
+                    }
+                    if (reads_c(x, static_cast<uint8_t>(c)) || writes_c(x, static_cast<uint8_t>(c)) || x.kind != Kind::kNormal) break;
+                    for_uses(L, x, [&](uint32_t v) { used |= v == r.v; });
+                }
+            }
+            if (drop[i]) continue;
+            for_defs(y, [&](uint32_t v) {
+                if (!y.partial && !y.predicated()) live[v / 32] &= ~(1u << (v % 32));
+            });
+            for_uses(L, y, [&](uint32_t v) { live[v / 32] |= 1u << (v % 32); });
+        }
+    }
+    if (!any) return nullptr;
+    size_t w = 0;
+    for (size_t i = 0; i < L.code.size(); ++i)
+        if (!drop[i]) L.code[w++] = L.code[i];
+    return L.code.resize(w) ? nullptr : "out of memory";
+}
+} // namespace
+
 // "set $r cc a b; set $c # ne u32 $r 0" with $r dead after the test becomes "set $c # cc a b": the set results
 // are 0 / ~0, so the flags of either agree (Mesa nv50 emits the compare into $c directly)
 const char* fuse_conditions(Lir& L) {
@@ -648,12 +705,7 @@ const char* fuse_conditions(Lir& L) {
             x.slot[0] = y.slot[0];
         });
     if (e) return e;
-    return fuse_pairs(
-        L, 2, [](const LInst& x, const LInst& y) { return ne0_test(y.bits) >= 0 && is_set(x.bits); },
-        [](LInst& x, const LInst& y) {
-            x.bits = g80::cwrite(g80::discard_dst(x.bits), static_cast<uint8_t>(ne0_test(y.bits)));
-            x.slot[0] = Ref{}, x.defs = 0;
-        });
+    return fuse_tests(L);
 }
 
 // "op $r ...; ...; st b32 o[w] $r" in one block, with $r read only by the store and dead after it, becomes
