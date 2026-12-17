@@ -430,8 +430,11 @@ struct Opt {
             }
             mv.op = Op::kNop, mv.dst = Dst{}, mv.src[0] = Src{};
             changed = true;
-            analyze();
+            // What the loop reads, as analyze() would leave it; the full analysis follows once at the end
+            if (x.file == File::kTemp) rel_use[x.index] |= rel_use[t];
+            defs[t] = def_at[t] = 0, rel_use[t] = 0;
         }
+        if (changed) analyze();
         return changed;
     }
 
