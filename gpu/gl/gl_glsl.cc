@@ -5764,7 +5764,7 @@ bool glsl_tex_view(GlTexture& t, GlTexture& v, const ViewRange& r) {
     while (t.shared && i < all.size() && all[i].handle != t.pipe_handle) ++i;
     if (!t.shared) {
         SharedImages s{t.pipe_handle, 1u, {}};
-        s.req.flags = abi::kGemFlagTexture, s.req.x = abi::kTexUseSampled | (t.samples > 1u ? abi::kTexUseTarget : 0u);
+        s.req.flags = abi::kGemFlagTexture, s.req.x = abi::kTexUseSampled | (t.samples ? abi::kTexUseTarget : 0u);
         s.req.width = t.pipe_w, s.req.height = t.pipe_h, s.req.depth = t.pipe_d;
         s.req.levels = t.pipe_levels, s.req.pitch = t.samples, s.req.fmt = static_cast<uint32_t>(t.pipe_fmt);
         s.req.target = static_cast<uint32_t>(pipe_target(t.target));
