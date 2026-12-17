@@ -576,6 +576,7 @@ const char* Isel::vs_vec4_prologue() {
     if (!slots) slots = 1; // a read length of 0 locks up the hardware
     p.urb_read_regs = (slots + 1) / 2;
     payload_end = base + slots < kFirstGrf ? kFirstGrf : base + slots;
+    live_vec4(false);
     return p.vs_attrs.failed() ? "out of memory" : nullptr;
 }
 

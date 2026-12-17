@@ -180,6 +180,19 @@ per command. Larger payloads corrupted terminal text on HD 3000. Wider rows use 
   formats, too. Which one is for Haswell is open.
 - The counts of an indirect dispatch must not be 0 (Haswell PRM volume 7, "MMIO Registers for GPGPU Indirect Dispatch"). With
   0 x 5 x 5 groups the render engine of a Surface Pro 3 did not get done within minutes. A predicate skips such a walker.
+- All graphics stages read and write storage buffers and images (`HwCaps::storage_range`, `gfx_stores`), as compute shaders do.
+  From the Haswell PRM (2b: command reference, 2d: structures, 7: 3D media GPGPU engine):
+  - Raw buffer surfaces have 1 to 2^30 bytes (2d, `RENDER_SURFACE_STATE`), which is the limit of a storage buffer.
+  - Untyped messages need no header outside of pixel shaders, and without one only the execution mask selects the channels
+    (7, data port messages). Pixel shaders leave out helper and discarded pixels with a predicate instead of the header.
+  - `VS accesses UAV`, `GS accesses UAV` and `PS Accesses UAV` are set for stages that store, `PS UAV-only` when no target and no
+    depth is written. With `UAV Coherency Required` in `3DPRIMITIVE` the hardware would flush between draws. The driver does not
+    set it: a draw that reads or writes what an earlier one of the batch wrote starts a new batch, behind a flush.
+  - `Early Depth/Stencil Control` is `EDSC_PREPS` with `early_fragment_tests`, and `EDSC_PSEXEC` for others that store: they
+    run for pixels that fail the tests, too.
+  - Vertex and geometry threads hold two vertices or primitives, four channels each, and all four have the same values. The
+    first channel stores for them and its answer goes to the others. The VS unit switches off the half without a vertex in the
+    execution mask (7, "Vertex Shader Stage"), the GS unit in its dispatch mask (2b, `3DSTATE_GS`, Dispatch Mode).
 - Without a geometry shader the hardware counts the triangles of quads and polygons in `gl_PrimitiveID`
   (`HwCaps::polygon_ids`); a fragment program variant shifts the id.
 - `gather4` cannot select green of R32G32 surfaces. Programs gather from surfaces of their own (`kBtGather`) with the format
@@ -234,6 +247,16 @@ What differs from Gen7.5:
 - The hardware has no geometry shader instances: the invocations run in a loop of one thread and collect their vertices in
   scratch memory. Together they may emit up to 1024, the most primitives FF_SYNC counts for a thread (Sandy Bridge PRM,
   volume 4 part 2, 2.4.4.1). Above that the draw runs in software, counted as `geometry shader invocations`.
+- Stores of graphics stages are not implemented for Sandy Bridge. What its PRM says about them:
+  - `DWord Scattered Write` has 8 or 16 channels (volume 4 part 1, 3.9.7), `DWord Atomic write` has 8, 13 operations and returns
+    the old value (3.9.8). Both go through the render cache to buffer surfaces that are not tiled, take the channels from the
+    execution mask and check sizes in units of 16 bytes. The list of render cache messages has no typed surface write for it.
+  - Vertex shaders may write to memory; with the vertex cache disabled every vertex is processed by a thread (volume 2 part 1,
+    3.1.1).
+  - `Thread Dispatch Enable` in `3DSTATE_WM` says that the program may write a target; without it no pixel threads start.
+  - The early depth test is always on, and how it works is "not visible to software". It discards pixels that would have no impact
+    on the colour and depth buffers (volume 2 part 1, 7.5.2). `3DSTATE_WM` has no field that moves the tests.
+  - The pixel mask of a thread is in its payload (R1.7, with a copy for kills).
 - Compute shaders of Sandy Bridge run through the media pipeline, too (`render_compute60.cc`). The PRM documents threads,
   16 barriers and atomics on buffers with the old value returned. There is no shared local memory, no typed image access, no
   write below 32 bits and no `GPGPU_WALKER`. Mesa has compute from Gfx7 on.
