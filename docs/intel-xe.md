@@ -522,6 +522,13 @@ The same backend compiles for Haswell; `Gen` holds the differences. Facts follow
   - Storage images are typed 2D surfaces with texel coordinates, 1D ones buffers of texels. The bounds are still compared in
     the shader.
   - Linear remain: formats with 3, 6 or 12 bytes, sizes above the limits, and everything after `set tile_tex 0`.
+- **Window buffers** (`tiles.cc`, see "Colour buffers in the driver's layout" in gpu-3d-interface.md) are in Y tiles, too, so
+  drawing, sampling, 2D fills and copies use them in place.
+  - The plane shows Y tiles with `PLANE_CTL` tiling 4, a stride in tiles and its own watermarks, which count whole groups of
+    four lines. A flip to another layout waits for `PLANE_SURFLIVE`, so that stride and address change together.
+  - The CPU has no linear view of tiles in LMEM. Its rows are blitter copies in system memory.
+  - Copies that overlap go in bands of rows, or through system memory within the same rows.
+  - `tile_rt` is on. `tile_scanout` is off until `tiletest` ran on a DG1 with a monitor.
 - **Order:** a batch ends before a draw that samples what the open draws wrote, for which a native texture counts with all its
   levels. Depth and stencil that draws only test do not end it.
 - **Shadows** (`render_shadow.cc`) serve the surfaces that are still linear, with levels outer and layers inner
