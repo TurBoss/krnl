@@ -180,6 +180,7 @@ enum class Bi : uint8_t {
     kInvocationId, kPatchVertices, kTessCoord, kTessOuter, kTessInner, // GL_ARB_tessellation_shader
     kSampleMaskIn,           // GL_ARB_gpu_shader5
     kHelper,                 // GL_ARB_ES3_1_compatibility
+    kBoundingBox,            // GLSL ES 3.20: control shader patch output without a fixed semantic
     kNumGroups, kGroupSize, kGroupId, kLocalId, kGlobalId, kLocalIndex, // GL_ARB_compute_shader
 };
 
@@ -212,6 +213,7 @@ struct Block {
     Packing packing = Packing::kShared;
     uint32_t sym = 0;       // the instance, or the first member's symbol
     uint32_t binding = kNone; // layout(binding) of the first instance
+    bool oversize = false;  // larger than 2 GiB: past any GL_MAX_*_BLOCK_SIZE, a link error
     bool tight() const { return packing == Packing::kStd430; }
 };
 
@@ -297,6 +299,7 @@ constexpr uint8_t kFnSubType = 16; // a subroutine type: calls the function of i
 struct Function {
     uint32_t name;
     Type ret;
+    uint8_t ret_prec = 0;     // GLSL ES precision of the result
     uint32_t params, nparams; // symbol ids in Shader::lists
     uint32_t body = kNone;
     uint32_t line = 0;
@@ -366,6 +369,8 @@ const Member& member(const Shader& sh, const Type& t, uint32_t i);
 
 // std140 layout in bytes (GL_ARB_uniform_buffer_object); rowm: matrices are stored by rows; tight: std430, where arrays
 // and structures are not padded to multiples of a vec4
+// Sizes saturate here: a block or structure this large is past every GL_MAX_*_BLOCK_SIZE
+constexpr uint32_t kMaxBlockBytes = 0x80000000u;
 struct Std140 {
     uint32_t align = 4, size = 0, stride = 0; // stride: distance of array elements
 };

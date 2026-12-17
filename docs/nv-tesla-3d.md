@@ -469,7 +469,7 @@ Rasterization the hardware does its own way (Mesa nv50 programs the same state; 
 - Smooth points (POINT_SMOOTH_ENABLE): edge coverage 0.322 where piglit's analytic disc gives 0.341, so
   gl-2.1-point-smooth warns.
 - Smooth lines are drawn as quads instead (Mesa nv50 uses LINE_SMOOTH_ENABLE): the line geometry program
-  (`cg/line_aa.cc` line_aa_gs, one per vertex program, flat output mask and provoking vertex) clips each segment
+  (`gpu/core/util/prim_aa.cc` line_aa_gs, one per vertex program, flat output mask and provoking vertex) clips each segment
   to w > 0 and emits a strip one pixel beyond its ends and half the width plus one pixel to its sides, with the
   varyings at their perspective-correct values there and the flat ones from the provoking vertex. It adds the
   varying (across, along, length, half width) in pixels. The fragment variant (line_aa_fs, Prog::variants with

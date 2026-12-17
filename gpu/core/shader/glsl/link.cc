@@ -724,7 +724,7 @@ void Linker::blocks(bool buf) {
                 }
             }
             const Struct& sd = sh.structs[b.strct];
-            const uint32_t size = std140_offset(sh, sd, sd.count, false, b.tight());
+            const uint32_t size = b.oversize ? kNone : std140_offset(sh, sd, sd.count, false, b.tight());
             if (size > (buf ? sh.opt.max_storage_block_size : sh.opt.max_block_size))
                 error(kind_name, nm, buf ? "' is larger than GL_MAX_SHADER_STORAGE_BLOCK_SIZE" : "' is larger than GL_MAX_UNIFORM_BLOCK_SIZE");
             if (at == kNone) {
@@ -1083,6 +1083,10 @@ void Linker::connect(uint32_t a, uint32_t b, bool patch) {
             links[a][v].slot = next++;
             if (read) links[b][i].slot = links[a][v].slot;
         }
+    } else if (control) {
+        // Patch slots of gl_BoundingBox, which only the control shader's invocations read
+        const uint32_t v = find_bi(pr, Bi::kBoundingBox, from);
+        if (v != kNone && (use[a][v].flags & kSymUsed)) links[a][v].slot = next, next += slots(pr, pr.syms[v].type);
     }
     const uint32_t user = next;
     const bool open = open_out(a, b), open_b = open_in(a);

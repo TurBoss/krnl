@@ -99,7 +99,7 @@ To move device register I/O completely out of the HAL into standalone user-space
 - A descriptor names its server by endpoint and epoch (`service_of()` in `kern/main.cc`). Once the server has ended it
   reaches no server of another path, even when one takes the endpoint.
 - A descriptor without a fid (exact path without `kServeOpenNotify`, such as `/dev/cons`) goes on with the next server of
-  the same path.
+  the same path. While there are such descriptors, no server of another path takes the endpoint.
 - A descriptor with a fid (`kServePrefix`, `kServeOpenNotify`) ends with its server, as fids mean nothing to the next one.
   Once there is one, reads and writes fail with `kErrReset`; closing it tells the new server nothing. Open the file again.
 - `kIpcRecvAny` hands out the messages of all endpoints of a server in the order of arrival. A read of one file thus
