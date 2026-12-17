@@ -49,6 +49,30 @@ sends them with the next command that reads the buffer. Persistent maps (ARB_buf
 libGL compares it with the last state before each draw and sends what changed. Writes of the GPU are visible after a
 fence or glFinish.
 
+### Tessellation
+
+`kPipeFeat2Tessellation` adds control and evaluation shaders, stages 4 and 5 in commands that name a stage.
+
+- `kPipeBindShaders` has optional ids for both. With an evaluation shader all draws are `PipePrim::kPatches`, and no others
+  take it. `kPipeSetTessellation` sets the vertices of an input patch and the default levels.
+- The control shader is optional for clients, not for drivers: gpu-srv makes one that passes the vertices and has the default
+  levels as its constants (`shader::passthrough_control`). `State::tcs` and `State::tes` are both set or both null.
+- **Control shader:** one invocation per output vertex, `Module::patch_vertices` of them. It writes the outputs of its own vertex
+  and those of the patch: `Sem::kPatch` n, `kTessOuter`, `kTessInner`. `Op::kBarrier` waits for the other invocations of the
+  patch, after it their outputs can be read.
+- **Evaluation shader:** `Module::domain`, `spacing`, `ccw` (with v up, as OpenGL has it) and `point_mode`. `kTessCoord` is the
+  place in the domain. Vertices of the patch are read like those of a geometry shader's primitive. Outputs are those
+  of a vertex shader.
+- `kPrimitiveId` counts patches, in later stages too.
+- Caps: `max_patch_vertices`, `max_tess_level`, `max_tess_vec4s`, `max_patch_vec4s`, `max_tess_total_vec4s`.
+
+The software pipe has all of it. Its tessellator (`gpu/core/util/sw_tess.h`) follows the rules of Vulkan; where these leave the
+choice, it makes the triangles of D3D11 hardware, as Mesa's software tessellator does. Of the drivers only intel-xe has it.
+
+libvk reports `tessellationShader` and `tessellationShader` together with `geometryShader`; point size in both stages is
+`shaderTessellationAndGeometryPointSize`. The origin of the domain is the upper left corner: libvk is Vulkan 1.0 without
+VK_KHR_maintenance2, which has the choice. libGL does not offer ARB_tessellation_shader yet.
+
 ### Vulkan submissions
 
 libvk records commands and sends them with vkQueueSubmit, which does not wait for the GPU:
@@ -187,6 +211,7 @@ without them returns `QueryState::kLost` for a query; its clients then see "unkn
 ## Tests
 
 - `glsuite` (`user/glsuite/gl4.cc`): pixels of the OpenGL 4 extensions that the driver has.
+- `gpu/core/util/test/run_tess.sh`: points and triangles of the software tessellator against Mesa's.
 - `gpu/gpu-srv/test/run_work_log.sh`: who is told what after a reset.
 - `gpu/gpu-srv/test/run_fixed.sh`: server and T&L layer. Vertices against the GL 2.1 formulas in double precision,
   pictures against GLSL that does the same on the software pipe, split draws, two clients, random commands.
