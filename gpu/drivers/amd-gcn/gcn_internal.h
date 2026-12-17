@@ -86,6 +86,7 @@ constexpr uintptr_t kRegGrphSurfOffY            = 0x6828;
 constexpr uintptr_t kRegGrphXStart              = 0x682C;
 constexpr uintptr_t kRegGrphYStart              = 0x6830;
 constexpr uintptr_t kRegGrphXEnd                = 0x6834;
+constexpr uint32_t  kGrphSurfaceUpdatePending   = 1u << 2; // GRPH_UPDATE (bit 8 is SURFACE_XDMA_PENDING_ENABLE)
 constexpr uintptr_t kRegGrphYEnd                = 0x6838;
 constexpr uintptr_t kRegGrphUpdate              = 0x6844;
 constexpr uintptr_t kRegGrphFlipControl         = 0x6848;

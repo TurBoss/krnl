@@ -1358,7 +1358,7 @@ void gcn_ring_disable(GcnDev* d, char where) {
 // /dev/fb0/ctl: ring timeouts, the registers of the last one, the GART size
 void gcn_hw_status(FbDev* self, gpu::Vec<char>& out) {
     const auto* d = reinterpret_cast<const GcnDev*>(self);
-    char buf[320]{};
+    char buf[480]{};
     size_t p = usr::append_str(buf, 0, " resets=");
     p = usr::append_uint(buf, p, d->reset_count);
     p = usr::append_str(buf, p, " gart_kib=");
@@ -1366,6 +1366,25 @@ void gcn_hw_status(FbDev* self, gpu::Vec<char>& out) {
     p = usr::append_str(buf, p, " scratch="), p = usr::append_uint(buf, p, d->scratch_waves);
     p = usr::append_str(buf, p, "x"), p = usr::append_uint(buf, p, d->scratch_wave_bytes);
     p = usr::append_str(buf, p, " cus="), p = usr::append_uint(buf, p, d->num_cu);
+    if (d->mmio && d->base.width) { // the DCE registers: displayed surface and cursor plane
+        const uintptr_t o = d->crtc_off;
+        const uint64_t prim = uint64_t{r32(d, kRegGrphPrimaryAddrHi + o) & 0xFFu} << 32 | r32(d, kRegGrphPrimaryAddr + o);
+        const uint64_t cur = uint64_t{r32(d, kRegCurSurfaceAddrHi + o) & 0xFFu} << 32 | r32(d, kRegCurSurfaceAddr + o);
+        auto hex = [&](const char* k, uint64_t v) {
+            p = usr::append_str(buf, p, k);
+            for (int sh = 36; sh >= 0; sh -= 4) {
+                const uint32_t nib = static_cast<uint32_t>(v >> sh) & 0xFu;
+                buf[p++] = static_cast<char>(nib < 10u ? ('0' + nib) : ('a' + nib - 10u));
+            }
+        };
+        p = usr::append_str(buf, p, " scanout="), p = usr::append_uint(buf, p, prim - d->vram_mc_base);
+        p = usr::append_str(buf, p, ":"), p = usr::append_uint(buf, p, r32(d, kRegGrphPitch + o));
+        hex(":", r32(d, kRegGrphControl + o)), hex(":", r32(d, kRegGrphUpdate + o));
+        p = usr::append_str(buf, p, ":"), p = usr::append_uint(buf, p, r32(d, kRegGrphXEnd + o));
+        p = usr::append_str(buf, p, "x"), p = usr::append_uint(buf, p, r32(d, kRegGrphYEnd + o));
+        hex(" cursor=", cur - d->vram_mc_base), hex(":", r32(d, kRegCurControl + o));
+        hex(":", r32(d, kRegCurPosition + o)), hex(":", r32(d, kRegCurSize + o));
+    }
     if (d->lost.where) buf[p++] = ' ', p = gcn_lost_str(d, buf, p);
     for (size_t i = 0; i < p; ++i) (void)out.push(buf[i]);
     if (d->lost.where && d->lost.draw[0]) {
@@ -1669,7 +1688,7 @@ bool gcn_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp)
 
     // Bounded wait for GRPH update latch
     for (uint32_t i = 0; i < 50000u; ++i) {
-        if ((r32(d, kRegGrphUpdate + off) & (1u << 8)) == 0u) break;
+        if ((r32(d, kRegGrphUpdate + off) & kGrphSurfaceUpdatePending) == 0u) break;
         asm volatile("" ::: "memory");
     }
 
@@ -1701,9 +1720,9 @@ bool gcn_hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync) {
     w32(d, kRegGrphUpdate + off, 0u); // UNLOCK
 
     if (vsync) {
-        // Waiting for GRPH_SURFACE_UPDATE_PENDING (bit 8) to clear already waits until vblank.
+        // GRPH_SURFACE_UPDATE_PENDING clears once the address is taken at vblank
         for (uint32_t i = 0; i < 200000u; ++i) {
-            if ((r32(d, kRegGrphUpdate + off) & (1u << 8)) == 0u) break;
+            if ((r32(d, kRegGrphUpdate + off) & kGrphSurfaceUpdatePending) == 0u) break;
             asm volatile("" ::: "memory");
         }
     }

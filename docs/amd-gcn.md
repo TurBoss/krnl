@@ -359,6 +359,9 @@ verified.
   G blit region, X dispatch, and i idle fence. draw= describes the last draw: primitive, count,
   indexed, instances; colour 0 and depth format:size; VS and FS VGPRs/SGPRs/scratch/params; and
   the fragment textures unit:format:size:target:levels:layout:pitch.
+- **Display:** scanout=<offset in VRAM, decimal>:<GRPH_PITCH>:<GRPH_CONTROL>:<GRPH_UPDATE>:<X
+  end>x<Y end>, and cursor=<offset>:<CUR_CONTROL>:<CUR_POSITION>:<CUR_SIZE>. Both are read back
+  from the DCE registers. A flip with vsync waits until GRPH_SURFACE_UPDATE_PENDING (bit 2) clears.
 - **Debug settings** (`echo set <key> <value> > /dev/fb0/ctl`): scratch_waves N caps the
   scratch ring at N waves (0: computed). scratch_even 1 drops the extra KiB that makes WAVESIZE
   odd. sync 1 waits for the GPU after every draw, so lost= names the draw that hangs.
