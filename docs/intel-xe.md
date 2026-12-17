@@ -513,9 +513,9 @@ The same backend compiles for Haswell; `Gen` holds the differences. Facts follow
 - **Instructions** (`legalize.cc`): MAD, BFE and BFI2 only exist with align16 operands; derivatives are align16 ADDs.
   There is no CSEL, and BFI2 stays SIMD8 (WaForceSIMD8ForBFIInstruction). There is no SWSB and no split SEND, so spill
   writes copy their data behind the header.
-- **Test:** `cg_test 75` runs the programs above on the simulator in SIMD4x2 (VS, GS with two or one primitives) and at both
-  FS widths, with elk's validator, a decode and encode round trip, and the region rules of compressed instructions.
-  2949238 checks; `tmp/mut75.sh` seeds faults to show that they are found.
+- **Test:** `cg_test 75` (`tmp/xe-cg-test75`) runs the programs above on the simulator in SIMD4x2 (VS, GS with two or one
+  primitives) and at both FS widths, with elk's validator, a decode and encode round trip, and the region rules of compressed
+  instructions. 11288749 checks; `tmp/mut75.sh` seeds faults to show that they are found.
 - **On hardware:** the results are in [intel-gen6.md](intel-gen6.md).
 
 ### 3D pipe (`render*.cc`, phase 4)

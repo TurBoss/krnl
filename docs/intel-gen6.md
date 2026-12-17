@@ -135,7 +135,10 @@ speed was not measured yet.
   cannot be read. Load the present one over rshd: `echo load gpu-srv <file> > /proc/svc`. Tried on the Surface.
 - `color_2d`: the blitter fills, copies (linear to tiles and back, too) and draws text in X tiles, with the pitch in dwords.
   Pixels of 64 and 128 bits are copied as several, fills of them are refused.
-- `color_cpu_begin` waits for the GPU and returns the aperture behind a fence register, 16 on Gen6 and 32 on Gen7.5. The least
+- `color_cpu_begin` copies what the CPU reads to cached memory with the blitter, and `color_cpu_end` copies it back if the CPU wrote.
+  Fewer than 24 texels are read one by one without a fence. An uncached read of 32 bits takes 83 ns on the HD 3000, with a fence or without.
+  Reading the window of 1366x768 took 94 ms that way and takes 3.2 ms now, 3.0 ms from linear rows (`glbench read`).
+- Pixels that the CPU only writes go to the aperture behind a fence register, 16 on Gen6 and 32 on Gen7.5. The least
   recently used one is taken, freeing the buffer gives its register back. All are cleared at the start.
 - The self-test of the blitter runs again in X tiles, with the CPU behind a fence. If both do not see the same tiles, or if
   the GPU swizzles address bits in another way than the display (`tiling:` in the log), all buffers stay linear.
@@ -407,8 +410,12 @@ Haswell passes 140 tests that are skipped here. 54 ask for `GL_ARB_texture_cube_
 
 `caps_hook()` reports these for every Intel chip. Checked for Haswell and Sandy Bridge against the PRM, programs of the compiler
 in the EU simulator and the batches of host tests, not yet on hardware. The simulator ran votes in all graphics stages, helper
-invocations, derivatives and conversions for both chips. It ran compute programs of Sandy Bridge only, with votes and the exchange
-of floats; those of Haswell were compiled and validated.
+invocations, derivatives and conversions for both chips, and their compute programs with votes and the exchange of floats.
+
+The simulator runs all threads of a workgroup up to each barrier in a random order (`cs_test 60` and `75` of `tmp/xe-cg-test75`).
+It has shared memory, the fences before a barrier, scratch memory and raw images, also in the tiles of the native layout. On
+Haswell it has doubles and messages for bytes, too. 29 faults seeded in the compiler for Haswell were all found, the last one
+after a change of the test: a missing fence shows only in programs without storage buffers.
 
 - `kPipeFeat2GroupVote`: a thread is the group. That is 8 or 16 pixels or work items, and two vertices, also of
   evaluation shaders. Two control shader invocations. Two primitives in geometry shaders of Haswell, or one where a thread has
