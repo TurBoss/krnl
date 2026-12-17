@@ -247,6 +247,34 @@ void cube_arrays() {
     glDeleteTextures(2, t), glDeleteProgram(p);
 }
 
+// A quarter for each instance: in front of all planes, behind one, behind two in part only, and clipped in the middle
+void cull_distances() {
+    const char* vs = "#version 150\n#extension GL_ARB_cull_distance : require\nout gl_PerVertex { vec4 gl_Position; float gl_ClipDistance[1]; float gl_CullDistance[3]; }; out vec3 vc;\n"
+                     "void main() { int q = gl_InstanceID; vec2 c = vec2(gl_VertexID & 1, gl_VertexID >> 1); gl_Position = vec4(vec2(q & 1, q >> 1) - 1 + c, 0.5, 1);\n"
+                     " gl_ClipDistance[0] = q == 3 ? 0.5 - c.x : 1; gl_CullDistance[0] = q == 2 ? c.y - 0.5 : 1; gl_CullDistance[1] = q == 2 ? 0.5 - c.y : 1;\n"
+                     " gl_CullDistance[2] = q == 1 ? -0.25 : c.x; vc = vec3(float(q + 1) / 4, 1, 0.5); }";
+    const char* fs = "#version 150\n#extension GL_ARB_cull_distance : require\nin vec3 fc; in float gl_CullDistance[3]; out vec4 o; void main() { o = vec4(fc.xy, gl_CullDistance[2], 1); }";
+    const char* gs = "#version 150\n#extension GL_ARB_cull_distance : require\nlayout(triangles) in; layout(triangle_strip, max_vertices = 3) out;\n"
+                     "in gl_PerVertex { vec4 gl_Position; float gl_ClipDistance[1]; float gl_CullDistance[3]; } gl_in[]; in vec3 vc[]; out vec3 fc;\n"
+                     "out gl_PerVertex { vec4 gl_Position; float gl_ClipDistance[1]; float gl_CullDistance[3]; };\n"
+                     "void main() { for (int i = 0; i < 3; ++i) { gl_Position = gl_in[i].gl_Position; gl_ClipDistance[0] = gl_in[i].gl_ClipDistance[0];\n"
+                     " for (int k = 0; k < 3; ++k) gl_CullDistance[k] = gl_in[i].gl_CullDistance[k]; fc = vc[i]; EmitVertex(); } }";
+    const char* plain = "#version 150\n#extension GL_ARB_cull_distance : require\nin vec3 vc; in float gl_CullDistance[3]; out vec4 o; void main() { o = vec4(vc.xy, gl_CullDistance[2], 1); }";
+    glEnable(GL_CLIP_DISTANCE0);
+    for (int k = 0; k < 2; ++k) {
+        const GLuint p = k ? program(vs, fs, gs) : program(vs, plain);
+        glUseProgram(p), clear(), glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, 4), read();
+        for (int y = 2; y < 16; y += 11)
+            for (int x = 2; x < 16; x += 11) {
+                const float c = (static_cast<float>(x) + 0.5f) / 16;
+                expect(x, y, 0.25f, 1, c), expect(x + 16, y, 0, 0, 0), expect(x, y + 16, 0.75f, 1, c);
+                expect(x + 16, y + 16, x < 8 ? 1 : 0, x < 8 ? 1 : 0, x < 8 ? c : 0);
+            }
+        glDeleteProgram(p);
+    }
+    glDisable(GL_CLIP_DISTANCE0);
+}
+
 void feedback() {
     // Feedback objects: paused, resumed and drawn without a count
     const GLuint p = glCreateProgram();
@@ -480,6 +508,7 @@ void gl4_tests(void (*check)(const char* name, bool ok), bool (*skip)(const char
     run("GL_ARB_vertex_attrib_binding", vertex_buffers);
     run("GL_ARB_transform_feedback2", feedback);
     run("GL_ARB_texture_cube_map_array", cube_arrays);
+    run("GL_ARB_cull_distance", cull_distances);
     run("GL_ARB_sample_shading", [&] { sample_shading(fb); });
     run("GL_ARB_viewport_array", [&] { viewports(fb); });
     run("GL_ARB_tessellation_shader", tessellation);
