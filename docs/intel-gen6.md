@@ -176,9 +176,9 @@ What differs from Gen7.5:
 - The hardware has no geometry shader instances: the invocations run in a loop of one thread and collect their vertices in
   scratch memory. Together they may emit up to 1024, the most primitives FF_SYNC counts for a thread (Sandy Bridge PRM,
   volume 4 part 2, 2.4.4.1). Above that the draw runs in software, counted as `geometry shader invocations`.
-- Compute shaders run in software because nobody wrote that part, not because the hardware cannot. The PRM documents
-  threads through the media pipeline, 16 barriers and atomics on buffers with the old value returned. There is no shared
-  local memory, no typed image access, no write below 32 bits and no `GPGPU_WALKER`. Mesa has compute from Gfx7 on.
+- Compute shaders of Sandy Bridge run through the media pipeline, too (`render_compute60.cc`). The PRM documents threads,
+  16 barriers and atomics on buffers with the old value returned. There is no shared local memory, no typed image access, no
+  write below 32 bits and no `GPGPU_WALKER`. Mesa has compute from Gfx7 on.
   Measured with a probe on the MacBook Air, one `MEDIA_OBJECT` a thread:
   - All 13 atomic operations from 480 lanes on one dword: old values and result are those of one order of the operations.
   - Barriers of 8 and 48 threads, eight in a row: no thread went on early. Without them 375 of 384 checks were early.
@@ -191,9 +191,16 @@ What differs from Gen7.5:
   - Between the draws of a 3D program, 120 times: its picture stayed the same to the pixel.
   - A workgroup of 60 threads, all a GT2 has (12 units of 5, a GT1 has 6 of 4: PRM volume 1 part 1, 3.2.1), did not end twice,
     each time the first such group after a load of the driver. Since the driver resets the engine at its start, 36 of 36
-    ended in three loads. The cause before is not known.
+    ended in three loads.
+  - After draws, workgroups with a barrier and 52 threads or more never ended, 50 did. Unit numbers in `sr0.0` showed that
+    unit 0 of both rows got no media threads. Sleep in RC6, the clock, an engine reset and `3DSTATE_VS` or `3DSTATE_WM` made no
+    difference, an empty `3DSTATE_GS` did: all 12 units run threads after it. The state that draws leave keeps the units,
+    although it enables no GS. The driver sends an empty one ahead of the media pipeline. Probably the groups of 60 that did
+    not end after a load had the same cause, the state of the driver before; that was not checked.
+    Draws do not get faster with an empty `3DSTATE_GS`: 39.0 ms for pixels and 6.45 ms for vertices with a long loop, both ways.
   - Threads start with 16 lanes on, dispatch mask `0xffff`. Instructions for lanes 16 to 31 were executed, too, although
-    the mask has no bits for them. Programs of 32 lanes were not tried.
+    the mask has no bits for them. Programs of 32 lanes were not tried. Programs of 8 lanes have to switch lanes 8 to 15 off:
+    a loop that only the lower 8 had left never ended.
   - Constants of `MEDIA_CURBE_LOAD` come behind `g0`, the inline data behind them.
   - A read of one OWORD block from a null surface never returns, the engine locks up, with the formats `R8G8B8A8_UNORM` and
     `R32_UINT`. The PRM says that it returns zeros.
@@ -212,15 +219,17 @@ What differs from Gen7.5:
     such writes are dropped, with absolute addresses they hit other memory; the machine stopped in a run that did that.
   - An engine reset ends a thread that never ends, and the test suites pass after it.
 
-  The shader compiler builds such threads (`eu/compute60.cc`, payload in `eu/cg.h`), the driver does not start them yet. So far
-  they ran on the simulator of the host test only. What they rely on beyond the probe:
+  The shader compiler builds such threads (`eu/compute60.cc`, payload in `eu/cg.h`), the driver starts one `MEDIA_OBJECT` for
+  each. Workgroups have at most 60 threads on a GT2 and 24 on a GT1, so 960 and 384 invocations with 16 lanes; larger ones are
+  refused when the pipeline is made. OpenGL asks for 1024, so `GL_ARB_compute_shader` must not be announced. GT1 ran in the
+  host test only. What the programs rely on beyond the probe:
   - Accesses of a thread are processed in order (PRM volume 4 part 1, 3.4), also on different surfaces. A fence is therefore one
     read whose answer is waited for, before each barrier and at the end of the thread.
   - Storage buffers that are not bound need a surface of 16 bytes for the fence, and the program knows that they are empty.
   - Surfaces check sizes in units of 16 bytes. The program compares every access with the size in dwords from the driver.
   - Shared memory is a part of a buffer, its start comes with the thread. It is not cleared.
 
-  Open: indirect dispatch, images.
+  In software so far: indirect dispatches, each by itself (`pipe_dispatch_supported`), and shaders with images.
 - `:uv` immediates do not work, although Mesa lists them for Gfx6: lanes 4 to 7 numbered with one shared the scratch memory
   of lanes 0 to 3. `:v` does, and the encoder refuses `:uv`. Scattered dword messages work for scratch memory, where Mesa
   uses them from Gfx7 on only.
