@@ -194,7 +194,15 @@ bool block_rect(const GlCompImage& im, GLint x, GLint y, GLsizei w, GLsizei h) {
 } // namespace
 
 bool s3tc_ok() { return has_glsl(ctx()) || (hw_fixed(ctx()) && (ctx().pipe_caps.features & abi::kPipeFeatTexCompressed)); }
-bool bptc_ok() { return ctx().glsl && integer_ok() && (ctx().pipe_caps.features2 & abi::kPipeFeat2TexBptc); }
+// Pipes without BPTC get it decoded at upload, as Mesa's state tracker does, here into RGBA8 and RGBA16F
+static bool bptc_native() { return ctx().pipe_caps.features2 & abi::kPipeFeat2TexBptc; }
+bool bptc_ok() { return ctx().glsl && integer_ok() && (bptc_native() || (ctx().pipe_caps.features & abi::kPipeFeatTexFloat)); }
+
+PipeFmt comp_store_fmt(PipeFmt f) {
+    if (f < PipeFmt::kBc4Unorm) return f != PipeFmt::kNone && (ctx().pipe_caps.features & abi::kPipeFeatTexCompressed) ? f : PipeFmt::kNone;
+    if (f < PipeFmt::kBc6hUfloat || bptc_native()) return f;
+    return gpu::bc::is_float(f) ? PipeFmt::kR16G16B16A16Float : f == PipeFmt::kBc7Srgb ? kSrgbFmt : kColorFmt;
+}
 bool comp_sliced(uint32_t k, GLint ifmt) { return tgt_depth_layers(k) || (k == kTgt3D && comp_fmt(ifmt) >= PipeFmt::kBc6hUfloat); }
 
 bool rgtc_ok() { return ctx().glsl && (ctx().pipe_caps.features & abi::kPipeFeatTexRgtc); }

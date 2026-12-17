@@ -1715,6 +1715,7 @@ bool tex_place(const GlTexture& t, uint32_t level, uint32_t face, TexPlace& o);
 abi::PipeFmt comp_fmt(GLint internalformat);  // kNone unless an S3TC, RGTC or BPTC format
 bool comp_sliced(uint32_t k, GLint internalformat); // whether images of target k with depth take the format
 bool bptc_ok();
+abi::PipeFmt comp_store_fmt(abi::PipeFmt f); // pipe copy of format f: f where sampled, its decoded format, kNone
 bool rgtc_ok();
 uint32_t comp_query_formats(GLint* out);      // GL_COMPRESSED_TEXTURE_FORMATS, returns their count
 const GlCompImage* comp_find(const GlTexture& t, uint32_t level, uint32_t face);
