@@ -110,8 +110,9 @@ User space (`user/common/shm_map.h`, included by `ring_client.h`):
   those whose creator has ended or dropped them (`kShmUnmap` with
   `kShmGivenUp`). What a driver pins for DMA has to be mapped here too, so that
   the pin ends with it. Entries with an `owner` tag stay until the server
-  unmaps them: `gpu-srv` tags with the client pid and drops them on client exit;
-  per-client allowed SHM ids are a sorted `gpu::Vec` instead of a 64-bit mask.
+  unmaps them: `gpu-srv` tags with the client pid and drops them with the last
+  open of `/dev/dri/card0` of that process; per-open allowed SHM ids are a sorted
+  `gpu::Vec` instead of a 64-bit mask.
 - `usr::ClientShmWindow` / `usr::map_client_shm<Bytes>()`: one live client
   mapping, swapped when another id arrives (fat, hfs, iso9660, p9, nfs,
   ext2, fs, tmpfs, cons, wm). `net-srv` keeps eight such windows, one on 32-bit

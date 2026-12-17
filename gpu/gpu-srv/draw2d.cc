@@ -646,8 +646,8 @@ int32_t composite_cpu(fb::FbDev* dev, const Surf& d, const Paint& p, const Surf&
 
 // ---- commands ----
 
-bool surface(fb::FbDev* dev, uint32_t pid, uint32_t handle, uint32_t fmt, Surf& s) {
-    if (!bo_view(dev, handle, pid, s.v) || s.v.fmt == Fmt2d::kNative) return false;
+bool surface(fb::FbDev* dev, FileId file, uint32_t handle, uint32_t fmt, Surf& s) {
+    if (!bo_view(dev, handle, file, s.v) || s.v.fmt == Fmt2d::kNative) return false;
     s.fmt = s.v.fmt;
     if (fmt) {
         if (fmt >= static_cast<uint32_t>(Fmt2d::kCount)) return false;
@@ -1014,7 +1014,7 @@ bool map_axis(int64_t d, int64_t dn, uint32_t at, int64_t s, int64_t sn, uint32_
     return true;
 }
 
-int32_t cmd_composite(fb::FbDev* dev, uint32_t pid, const Args& a, uint32_t words) {
+int32_t cmd_composite(fb::FbDev* dev, FileId file, const Args& a, uint32_t words) {
     if (words < abi::kCompositeWords) return abi::kErrInval;
     const bool has_src = a[2] != kPipeNone, has_mask = a[3] != kPipeNone;
     const uint32_t op = a[4], flags = a[5], fmts = a[6], per = abi::comp_rect_words(has_src, has_mask);
@@ -1022,9 +1022,9 @@ int32_t cmd_composite(fb::FbDev* dev, uint32_t pid, const Args& a, uint32_t word
         (words - abi::kCompositeWords) % per)
         return abi::kErrInval;
     Surf d, s, m;
-    if (!surface(dev, pid, a[1], fmts & 0xff, d) || d.info().bpp < 8 ||
-        (has_src && (!surface(dev, pid, a[2], fmts >> 8 & 0xff, s) || s.info().bpp < 8)) ||
-        (has_mask && !surface(dev, pid, a[3], fmts >> 16 & 0xff, m)))
+    if (!surface(dev, file, a[1], fmts & 0xff, d) || d.info().bpp < 8 ||
+        (has_src && (!surface(dev, file, a[2], fmts >> 8 & 0xff, s) || s.info().bpp < 8)) ||
+        (has_mask && !surface(dev, file, a[3], fmts >> 16 & 0xff, m)))
         return abi::kErrInval;
     const Clip c = clip_to(d, a.i(8), a.i(9), a[10], a[11]);
     const uint32_t n = (words - abi::kCompositeWords) / per;
@@ -1050,13 +1050,13 @@ int32_t cmd_composite(fb::FbDev* dev, uint32_t pid, const Args& a, uint32_t word
     return run_composite(dev, d, p, s, m, quads.data(), quads.size());
 }
 
-int32_t cmd_text(fb::FbDev* dev, uint32_t pid, const Args& a, uint32_t words) {
+int32_t cmd_text(fb::FbDev* dev, FileId file, const Args& a, uint32_t words) {
     if (words < abi::kTextWords) return abi::kErrInval;
     const uint32_t flags = a[3], fmts = a[4], cw = a[9] & 0xffff, ch = a[9] >> 16;
     const bool cells = flags & abi::kTextCells, background = flags & abi::kTextBackground;
     Surf d, at;
-    if ((flags & ~(abi::kTextBackground | abi::kTextCells)) || fmts >> 16 || !surface(dev, pid, a[1], fmts & 0xff, d) ||
-        d.info().bpp < 8 || !surface(dev, pid, a[2], fmts >> 8, at) || !at.info().a.bits)
+    if ((flags & ~(abi::kTextBackground | abi::kTextCells)) || fmts >> 16 || !surface(dev, file, a[1], fmts & 0xff, d) ||
+        d.info().bpp < 8 || !surface(dev, file, a[2], fmts >> 8, at) || !at.info().a.bits)
         return abi::kErrInval;
     const uint32_t cols = cells && cw ? at.v.width / cw : 0, rows = cells && ch ? at.v.height / ch : 0;
     if (cells && (!cols || !rows)) return abi::kErrInval;
@@ -1117,20 +1117,20 @@ bool host_write_2d(fb::FbDev* dev, const BoView& d, uint32_t x, uint32_t y, uint
     return true;
 }
 
-int32_t exec_2d(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd, uint32_t words) {
+int32_t exec_2d(fb::FbDev* dev, FileId file, const uint8_t* cmd, uint32_t words) {
     const Args a{cmd};
     Surf d, s;
     switch (abi::gpu_cmd_op(a[0])) {
-    case GpuCmdOp::kComposite: return cmd_composite(dev, pid, a, words);
-    case GpuCmdOp::kText: return cmd_text(dev, pid, a, words);
+    case GpuCmdOp::kComposite: return cmd_composite(dev, file, a, words);
+    case GpuCmdOp::kText: return cmd_text(dev, file, a, words);
     case GpuCmdOp::kFillRect:
-        return words >= 7 && surface(dev, pid, a[1], 0, d) ? fill_fmt(dev, d, a[2], a[3], a[4], a[5], a[6]) : 0;
+        return words >= 7 && surface(dev, file, a[1], 0, d) ? fill_fmt(dev, d, a[2], a[3], a[4], a[5], a[6]) : 0;
     case GpuCmdOp::kBlit2d:
-        if (words >= 9 && surface(dev, pid, a[1], 0, d) && surface(dev, pid, a[2], 0, s))
+        if (words >= 9 && surface(dev, file, a[1], 0, d) && surface(dev, file, a[2], 0, s))
             return blit_fmt(dev, d, s, a[3], a[4], a[5], a[6], a[7], a[8]);
         return 0;
     case GpuCmdOp::kBlitMono1bpp:
-        if (words >= 8 && surface(dev, pid, a[1], 0, d))
+        if (words >= 8 && surface(dev, file, a[1], 0, d))
             return mono_1bpp(dev, d, a[2], a[3], a[4], a[5], a[6], a[7], cmd + 32, uint64_t{words - 8} * 4);
         return 0;
     default: return abi::kErrInval;
