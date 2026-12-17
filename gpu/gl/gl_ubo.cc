@@ -240,6 +240,10 @@ void glGetActiveUniformBlockiv(GLuint program, GLuint index, GLenum pname, GLint
         *params = p->compute;
         break;
     case GL_UNIFORM_BLOCK_REFERENCED_BY_GEOMETRY_SHADER: *params = b.stages >> 2 & 1u; break;
+    case GL_UNIFORM_BLOCK_REFERENCED_BY_TESS_CONTROL_SHADER: case GL_UNIFORM_BLOCK_REFERENCED_BY_TESS_EVALUATION_SHADER:
+        if (!tess_ok()) return set_err(GL_INVALID_ENUM);
+        *params = b.stages >> (pname == GL_UNIFORM_BLOCK_REFERENCED_BY_TESS_CONTROL_SHADER ? 3 : 4) & 1u;
+        break;
     case GL_UNIFORM_BLOCK_REFERENCED_BY_FRAGMENT_SHADER: *params = b.stages >> 1 & 1u; break;
     default: set_err(GL_INVALID_ENUM); break;
     }
