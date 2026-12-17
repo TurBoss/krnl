@@ -134,7 +134,9 @@ an atomic counter) locked up the whole machine. The cause is not known yet.
   border table, as radeonsi does. The table has one entry per distinct colour and lives in video
   memory from vram_take. It doubles from 64 entries up to the hardware's 4096; old entries are
   copied and the old table is freed after an idle wait. Draws set TA_BC_BASE_ADDR(_HI) and
-  dispatches TA_CS_BC_BASE_ADDR.
+  dispatches TA_CS_BC_BASE_ADDR. Colours are compared as bits. For integer formats and stencil only
+  all zero takes a preset: the manual gives the presets as floats, so OPAQUE_BLACK's alpha of 1 is not
+  sure to read as integer 1, and 0x3f800000 must not become it either; the table holds the bits.
 - **Rectangles:** 2D T#s sampled with MIMG UNRM. Unnormalized samplers set FORCE_UNNORMALIZED in
   the S#.
 - **Formats:** R, RG and RGBA with 8-, 16- and 32-bit UNORM / SNORM / UINT / SINT / FLOAT

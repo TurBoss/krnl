@@ -1966,15 +1966,16 @@ uint32_t target_rows(const P::State& st) {
 bool wrap_border(abi::PipeWrap w, bool linear) {
     return w == abi::PipeWrap::kClampToBorder || (linear && w == abi::PipeWrap::kClamp);
 }
-uint32_t border_word(GcnDev* d, const P::Sampler& s) {
+uint32_t border_word(GcnDev* d, const P::Sampler& s, bool integer) {
     const bool lin = s.min == abi::PipeFilter::kLinear || s.mag == abi::PipeFilter::kLinear;
     if (!wrap_border(s.wrap[0], lin) && !wrap_border(s.wrap[1], lin) && !wrap_border(s.wrap[2], lin)) return 0u;
     constexpr uint32_t kOne = 0x3f800000u;
     GcnBorder b; // compared as bits, integers may look like any float
     static_assert(sizeof b.c == sizeof s.border);
     __builtin_memcpy(b.c, s.border, sizeof b.c);
-    if (!(b.c[0] | b.c[1] | b.c[2]) && (!b.c[3] || b.c[3] == kOne)) return b.c[3] ? 1u << 30 : 0u;
-    if (b.c[0] == kOne && b.c[1] == kOne && b.c[2] == kOne && b.c[3] == kOne) return 2u << 30;
+    // integer formats and stencil: a preset's 1 would read as 1.0 or as integer 1, so only all zero is one
+    if (!(b.c[0] | b.c[1] | b.c[2]) && (!b.c[3] || (b.c[3] == kOne && !integer))) return b.c[3] ? 1u << 30 : 0u;
+    if (!integer && b.c[0] == kOne && b.c[1] == kOne && b.c[2] == kOne && b.c[3] == kOne) return 2u << 30;
     uint32_t i = 0u;
     while (i < d->bc.size() && __builtin_memcmp(d->bc[i].c, b.c, sizeof b.c)) ++i;
     if (i == d->bc.size()) {
@@ -2210,7 +2211,7 @@ uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t m
         // GFX8 ANISO_OVERRIDE: single-level textures filter without anisotropy (radeonsi's default)
         sm[2] = abi::cpu_to_le32(bias8 | (mag_f << 20) | (min_f << 22) | (mip_f << 26) |
                                  (d->gen == GcnGen::kVi ? 1u << 31 : 0u));
-        sm[3] = abi::cpu_to_le32(border_word(d, tb.samp));
+        sm[3] = abi::cpu_to_le32(border_word(d, tb.samp, P::fmt_is_integer(tb.tex.fmt) || tb.tex.stencil));
     }
     if (stg == 1u) for (uint32_t i = 0u; i < 24u; ++i) d->dbg_tex[i] = ttab[i]; // T# and S# of units 0, 1 for ctl
     return ttab_mc;
