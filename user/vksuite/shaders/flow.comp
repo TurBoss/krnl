@@ -1,0 +1,29 @@
+#version 450
+// Barriers in loops and branches that a whole workgroup takes, between some that the invocations take on their own
+layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;
+layout(std430, binding = 0) buffer V { uint v[]; } b;
+layout(push_constant) uniform P { uint round; } pc;
+shared uint s[1024];
+void main() {
+    uint n = gl_WorkGroupSize.x * gl_WorkGroupSize.y * gl_WorkGroupSize.z, l = gl_LocalInvocationIndex;
+    uvec3 w = gl_WorkGroupID;
+    uint at = ((w.z * gl_NumWorkGroups.y + w.y) * gl_NumWorkGroups.x + w.x) * n + l, x = b.v[at];
+    for (uint i = 0u; i < 3u + pc.round; ++i) {
+        s[l] = x + i;
+        barrier();
+        uint y = s[(l + 1u + i) % n];
+        barrier();
+        if (((w.x + i) & 1u) == 0u) {
+            if ((l & 3u) == 0u) y ^= 85u * i;
+            s[l] = y * 3u;
+            barrier();
+            x += s[(l * 7u + i) % n];
+            barrier();
+        } else {
+            x ^= y;
+            for (uint k = 0u; k < (l & 7u); ++k) x = x * 5u + k;
+        }
+        if (i == 2u + w.y) break;
+    }
+    b.v[at] = x;
+}

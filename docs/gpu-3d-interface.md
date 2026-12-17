@@ -89,6 +89,9 @@ value. The software pipe and the Intel drivers have the bit.
 `textureSamples()` and `imageSamples()` read words that libGL writes into the constants before each draw, like the sizes of
 images. Multisampled images cannot be accessed (`GL_MAX_IMAGE_SAMPLES` is 0), but their samples can be asked for.
 
+Colour formats without `kFmtCapMultisample` have multisampled textures and renderbuffers with one sample. Images with one
+sample can be bound as `k2D` or `k2DArray` and as `k2DMS` or `k2DMSArray`; those with more only as the latter.
+
 `kPipeFeat2TargetReads` allows a texture that is also a target of the draw. The draw sees what earlier draws wrote to it,
 without a command in between. `glTextureBarrier` only ends libGL's own batch of immediate geometry.
 
