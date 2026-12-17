@@ -74,7 +74,7 @@ template <typename T> void sampler_get(GLuint name, GLenum pname, T* out, bool n
         return void(__builtin_memcpy(out, s->border_int, 16));
     const uint32_t n = sampling_get(*s, pname, v);
     for (uint32_t i = 0; i < n; ++i)
-        out[i] = norm && pname == GL_TEXTURE_BORDER_COLOR ? static_cast<T>(static_cast<double>(v[i]) * 2147483647.0)
+        out[i] = norm && pname == GL_TEXTURE_BORDER_COLOR ? static_cast<T>(to_snorm32(v[i]))
                                                           : static_cast<T>(v[i]);
 }
 
@@ -269,7 +269,7 @@ void glSamplerParameteriv(GLuint sampler, GLenum pname, const GLint* params) {
     if (compile_vec(params, pname, [=](const GLint* v) { glSamplerParameteriv(sampler, pname, v); })) return;
     if (pname != GL_TEXTURE_BORDER_COLOR || !params) return sampler_set_raw(sampler, pname, params);
     float f[4];
-    for (int i = 0; i < 4; ++i) f[i] = static_cast<float>((2.0 * params[i] + 1.0) / 4294967295.0); // GL 2.1 table 2.9
+    for (int i = 0; i < 4; ++i) f[i] = static_cast<float>(from_snorm(params[i], 32));
     sampler_set(sampler, pname, f);
 }
 void glSamplerParameterIiv(GLuint sampler, GLenum pname, const GLint* params) {
