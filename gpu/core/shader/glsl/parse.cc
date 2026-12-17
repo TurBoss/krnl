@@ -330,7 +330,7 @@ struct Parser {
     void need_ext(const Token& at, const Symbol& s, const char* ext_name);
     void per_vertex(const Quals& q, const Vec<Symbol>& mem, const Token& nm);
     bool io_base_ok(const Type& t) const;
-    bool block_members(const Quals& q, Vec<Member>& mem);
+    bool block_members(const Quals& q, Vec<Member>& mem, bool& oversize);
     Type parse_type(uint8_t& prec, bool allow_array = true);
     Type struct_spec();
     Type array_suffix(Type t);
@@ -1958,7 +1958,7 @@ Type Parser::array_suffix(Type t) {
 }
 
 // Members between the braces of a uniform or storage block
-bool Parser::block_members(const Quals& q, Vec<Member>& mem) {
+bool Parser::block_members(const Quals& q, Vec<Member>& mem, bool& oversize) {
     const bool buf = q.q == Qual::kBuffer;
     const uint8_t major = q.major ? q.major : def_major[buf];
     const Packing pack = q.packing != Packing::kNone ? q.packing : def_packing[buf];
@@ -2017,8 +2017,10 @@ bool Parser::block_members(const Quals& q, Vec<Member>& mem) {
             if (mq.offset != kNone && mq.offset < end) error(nm, "layout(offset) lies before the end of the previous member");
             if (mq.offset != kNone) end = mq.offset;
             const uint32_t to = m.align > l.align ? m.align : l.align;
-            m.offset = (end + to - 1) & ~(to - 1), end = m.offset + l.size;
-            if (end > 0x7fffffffu) return error(nm, "the block is too large"), false;
+            m.offset = (end + to - 1) & ~(to - 1);
+            const uint64_t e = uint64_t{m.offset} + l.size;
+            oversize |= e > kMaxBlockBytes;
+            end = oversize ? kMaxBlockBytes : static_cast<uint32_t>(e);
             mem.push(m);
         } while (accept(T::kComma));
         expect(T::kSemi, "expected ';' after block member");
@@ -2036,7 +2038,8 @@ void Parser::uniform_block(const Quals& q) {
     const Token nm = cur();
     advance(), advance();
     Vec<Member> mem;
-    if (!block_members(q, mem)) {
+    bool oversize = false;
+    if (!block_members(q, mem, oversize)) {
         while (!is(T::kSemi) && !is(T::kEof)) advance();
         advance();
         return;
@@ -2044,7 +2047,7 @@ void Parser::uniform_block(const Quals& q) {
     if (mem.empty()) error(nm, "block must have at least one member");
     if (q.mem && !buf) error(nm, "memory qualifiers do not apply to uniform blocks");
     Block b;
-    b.name = nm.val, b.packing = q.packing != Packing::kNone ? q.packing : def_packing[buf], b.binding = q.binding, b.storage = buf;
+    b.name = nm.val, b.packing = q.packing != Packing::kNone ? q.packing : def_packing[buf], b.binding = q.binding, b.storage = buf, b.oversize = oversize;
     Token inst = nm;
     if (is(T::kIdent)) {
         inst = cur(), b.instance = true;

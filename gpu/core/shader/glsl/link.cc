@@ -724,7 +724,7 @@ void Linker::blocks(bool buf) {
                 }
             }
             const Struct& sd = sh.structs[b.strct];
-            const uint32_t size = std140_offset(sh, sd, sd.count, false, b.tight());
+            const uint32_t size = b.oversize ? kNone : std140_offset(sh, sd, sd.count, false, b.tight());
             if (size > (buf ? sh.opt.max_storage_block_size : sh.opt.max_block_size))
                 error(kind_name, nm, buf ? "' is larger than GL_MAX_SHADER_STORAGE_BLOCK_SIZE" : "' is larger than GL_MAX_UNIFORM_BLOCK_SIZE");
             if (at == kNone) {

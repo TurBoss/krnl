@@ -213,6 +213,7 @@ struct Block {
     Packing packing = Packing::kShared;
     uint32_t sym = 0;       // the instance, or the first member's symbol
     uint32_t binding = kNone; // layout(binding) of the first instance
+    bool oversize = false;  // larger than 2 GiB: past any GL_MAX_*_BLOCK_SIZE, a link error
     bool tight() const { return packing == Packing::kStd430; }
 };
 
@@ -368,6 +369,8 @@ const Member& member(const Shader& sh, const Type& t, uint32_t i);
 
 // std140 layout in bytes (GL_ARB_uniform_buffer_object); rowm: matrices are stored by rows; tight: std430, where arrays
 // and structures are not padded to multiples of a vec4
+// Sizes saturate here: a block or structure this large is past every GL_MAX_*_BLOCK_SIZE
+constexpr uint32_t kMaxBlockBytes = 0x80000000u;
 struct Std140 {
     uint32_t align = 4, size = 0, stride = 0; // stride: distance of array elements
 };
