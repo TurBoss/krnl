@@ -459,11 +459,20 @@ bool color_layout(fb::FbDev* dev, abi::Fmt2d fmt, uint32_t w, uint32_t h, uint32
     return ok;
 }
 
+bool sys_take(abi::IoRing& ring, fb::FbDev* dev, uint64_t bytes, uint64_t& off, uint8_t*& cpu) {
+    if (!dev->hw_sys_take) return false;
+    if (dev->hw_sys_take(dev, bytes, off, cpu)) return true;
+    static constexpr const char* kL[] = {" bytes=", " sys_used="};
+    const uint64_t v[] = {bytes, dev->sys_used};
+    static bool warned = false;
+    if (!warned) warned = true, cons_log(ring, "no system pages for a BO:", kL, v, 2);
+    return false;
+}
+
 // System pages for a colour BO that video memory has no room for. No plane reads them, so the layout is that of a target only.
-bool color_sys_take(fb::FbDev* dev, abi::Fmt2d fmt, uint32_t w, uint32_t h, uint32_t use, fb::ColorSurf& s, uint64_t& off) {
+bool color_sys_take(abi::IoRing& ring, fb::FbDev* dev, abi::Fmt2d fmt, uint32_t w, uint32_t h, uint32_t use, fb::ColorSurf& s, uint64_t& off) {
     uint8_t* cpu = nullptr;
-    if (!dev->hw_sys_take || !color_layout(dev, fmt, w, h, use & ~abi::kTexUseScanout, s) ||
-        !dev->hw_sys_take(dev, (s.bytes + 4095u) & ~uint64_t{4095}, off, cpu))
+    if (!color_layout(dev, fmt, w, h, use & ~abi::kTexUseScanout, s) || !sys_take(ring, dev, (s.bytes + 4095u) & ~uint64_t{4095}, off, cpu))
         return false;
     if (!(off & (s.align - 1u))) return true;
     return dev->hw_sys_give(dev, off), false;
@@ -1819,6 +1828,7 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
         bool front_taken = false;
         const bool depth = hinted && !pipe_bo && (req.flags & (abi::kGemFlagDepth | abi::kGemFlagDepth24S8));
         const bool plain_color = want_vram && hinted && fmt != abi::Fmt2d::kNative && mip_levels == 1;
+        const bool gpu_only = (req.flags & abi::kGemFlagTexture) || (hinted && req.x & (abi::kTexUseTarget | abi::kTexUseDepth));
         const auto warn_full = [&](uint64_t n) {
             static bool warned = false;
             if (!warned) warned = true, warn_bo_alloc(ring, "VRAM full, BO in system memory:", n);
@@ -1843,14 +1853,14 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
             if (is_2d) bo.flags |= abi::kGemFlagVram;
             // No data from the previous owner; drivers may also round reads up within the 4 KiB allocation.
             gpusrv::vram_zero(dev, off, aligned);
-        } else if (plain_color && !(req.flags & abi::kGemFlagScanout) && color_sys_take(dev, fmt, w, h, req.x, color, off)) {
+        } else if (plain_color && !(req.flags & abi::kGemFlagScanout) && color_sys_take(ring, dev, fmt, w, h, req.x, color, off)) {
             place_color(), bo.sys = true, warn_full(bo.alloc_sz);
         } else if (uint8_t* cpu = nullptr; want_vram && (pipe_bo || depth || (plain_color && !(req.flags & abi::kGemFlagScanout))) &&
-                   dev->hw_sys_take && dev->hw_sys_take(dev, aligned, off, cpu)) {
+                   sys_take(ring, dev, aligned, off, cpu)) {
             warn_full(aligned);
             bo.in_vram = bo.sys = true, bo.alloc = bo.vram_off = off, bo.alloc_sz = aligned;
             bo.pixels = reinterpret_cast<volatile uint32_t*>(cpu);
-        } else if (!(req.flags & abi::kGemFlagScanout) && !((req.flags & abi::kGemFlagTexture) && (dev->pipe_tex_vram || fixed)) &&
+        } else if (!(req.flags & abi::kGemFlagScanout) && !((req.flags & abi::kGemFlagTexture) && fixed) && !(gpu_only && dev->pipe_tex_vram) &&
                    slab_alloc(ring, aligned, va)) {
             if (want_vram) warn_full(aligned);
             bo.flags &= ~abi::kGemFlagVram;

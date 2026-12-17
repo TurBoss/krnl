@@ -649,7 +649,7 @@ The same backend compiles for Haswell; `Gen` holds the differences. Facts follow
   stage (thread bytes x hardware thread IDs) before the draw batch is built. Out-of-range reads return 0 and
   writes are dropped; elements never written are undefined.
 - **Raster state:** logic op, line and polygon stipple, flat and two-sided colours (front and back colours
-  take adjacent VUE slots, `INPUTATTR_FACING`) and smooth lines are 3D state, not shader variants.
+  take adjacent VUE slots, `INPUTATTR_FACING`) are 3D state, not shader variants. Smooth lines are quads, see "Smooth lines" in `intel-gen6.md`.
 - **Edge flags** (`kPipeSetEdgeFlags`): vertex buffer 30 and a last vertex element with `EdgeFlagEnable`.
   The vertex fetcher consumes the flag, so shaders do not change.
 - **Occlusion queries** (`render_query.cc`): `PIPE_CONTROL` stores `PS_DEPTH_COUNT`, after a depth stall of its own

@@ -4,6 +4,7 @@
 
 #include "render.h"
 #include "core/mem.h"
+#include "core/util/prim_aa.h"
 
 namespace fb::INTEL_NS {
 
@@ -73,10 +74,18 @@ bool same_key(const gpu::Vec<uint32_t>& a, const gpu::Vec<uint32_t>& b) {
 
 // pipe::Shader handle: programs by flat colour inputs and render target count of a broadcast colour, and
 // variants, also by the outputs of the stage before where the program depends on them (linked).
+struct LineProgram;
 struct PipeShader : ShaderCache::Node {
     HwShader* var[2][P::kMaxTargets] = {};
     gpu::Vec<Variant*> variants;
+    gpu::Vec<LineProgram*> lines; // what replaces it, or goes behind it, for smooth lines
     bool color0_all = false, color_in = false, linked = false;
+};
+struct LineProgram {
+    uint64_t key = 0;
+    PipeShader* sh = nullptr;
+    S::Module ir;
+    uint16_t cb = 0; // constants of util::line_aa_params()
 };
 
 PipeShader* ps(P::Shader* s) { return reinterpret_cast<PipeShader*>(s); }
@@ -232,11 +241,15 @@ bool linked_inputs(const S::Module& ir, gpu::Vec<eu::VueSlot>& out) {
     return true;
 }
 
-P::Shader* shader_create_hook(FbDev* self, const S::Module& ir) {
-    Device& d = dev(self);
-    gpu::Vec<uint8_t> wire;
-    uint64_t hash = 0;
-    if (ShaderCache::Node* n = d.r3d->shaders.find(ir, wire, hash)) return reinterpret_cast<P::Shader*>(static_cast<PipeShader*>(n));
+void pipe_shader_free(PipeShader* p) {
+    for (auto& group : p->var)
+        for (HwShader* v : group) shader_destroy(v);
+    for (Variant* v : p->variants) shader_destroy(v->sh), gpu::destroy(v);
+    for (LineProgram* l : p->lines) pipe_shader_free(l->sh), gpu::destroy(l);
+    gpu::destroy(p);
+}
+
+PipeShader* pipe_shader_make(Device& d, const S::Module& ir) {
     auto* p = gpu::make<PipeShader>();
     if (!p) return no(d, "out of memory"), nullptr;
     p->color0_all = ir.stage == S::Stage::kFragment && ir.color0_all;
@@ -255,19 +268,18 @@ P::Shader* shader_create_hook(FbDev* self, const S::Module& ir) {
         ok = ok && patch_outputs(l, key, in) && variant(d, p, ir, key, in);
     } else if (p->linked) ok = linked_inputs(ir, in) && variant(d, p, ir, key, in);
     else ok = (p->var[0][0] = shader_create(d, ir, eu::CgOptions{})) != nullptr;
-    if (!ok) {
-        gpu::destroy(p);
-        return nullptr;
-    }
-    d.r3d->shaders.add(p, static_cast<gpu::Vec<uint8_t>&&>(wire), hash);
-    return reinterpret_cast<P::Shader*>(p);
+    if (!ok) gpu::destroy(p), p = nullptr;
+    return p;
 }
 
-void pipe_shader_free(PipeShader* p) {
-    for (auto& group : p->var)
-        for (HwShader* v : group) shader_destroy(v);
-    for (Variant* v : p->variants) shader_destroy(v->sh), gpu::destroy(v);
-    gpu::destroy(p);
+P::Shader* shader_create_hook(FbDev* self, const S::Module& ir) {
+    Device& d = dev(self);
+    gpu::Vec<uint8_t> wire;
+    uint64_t hash = 0;
+    if (ShaderCache::Node* n = d.r3d->shaders.find(ir, wire, hash)) return reinterpret_cast<P::Shader*>(static_cast<PipeShader*>(n));
+    PipeShader* p = pipe_shader_make(d, ir);
+    if (p) d.r3d->shaders.add(p, static_cast<gpu::Vec<uint8_t>&&>(wire), hash);
+    return reinterpret_cast<P::Shader*>(p);
 }
 
 void shader_destroy_hook(FbDev* self, P::Shader* s) {
@@ -1091,8 +1103,46 @@ bool draw_one(Device& d, P::State& st, const P::Draw& dr, const IndexList* list 
     return ok;
 }
 
+// `build` makes the module and returns whether it could
+template <class Build> const LineProgram* line_program(Device& d, P::Shader* of, uint64_t key, Build&& build) {
+    for (const LineProgram* l : ps(of)->lines)
+        if (l->key == key) return l;
+    auto* l = gpu::make<LineProgram>();
+    if (!l) return nullptr;
+    l->key = key;
+    if (!build(*l) || l->cb >= P::kMaxCbufs || !(l->sh = pipe_shader_make(d, l->ir))) return gpu::destroy(l), nullptr;
+    if (!ps(of)->lines.push(l)) return pipe_shader_free(l->sh), gpu::destroy(l), nullptr;
+    return l;
+}
+
+// Smooth lines as quads with the coverage GL asks for; the antialiasing of the hardware gives short segments full pixels.
+// False: the hardware draws them, as it does when queries count primitives or statistics.
+bool line_quads(Device& d, const P::State& st, P::State& quads, uint32_t* consts) {
+    namespace U = gpu::core::util;
+    if (!st.vs_ir || !st.fs_ir || st.vs_ir->outputs.size() > 63) return false;
+    const bool first = st.rs.flags & abi::kPipeRsFlatFirst;
+    const uint64_t flat = U::line_aa_flat(st.vs_ir->outputs, st.fs_ir->inputs, st.rs.flags);
+    const LineProgram* gs = line_program(d, st.vs, flat | uint64_t{first} << 63, [&](LineProgram& l) { return U::line_aa_gs(st.vs_ir->outputs, flat, first, l.ir); });
+    const LineProgram* fs = gs ? line_program(d, st.fs, 0, [&](LineProgram& l) { return U::line_aa_fs(*st.fs_ir, l.ir, &l.cb); }) : nullptr;
+    if (!fs) return false;
+    U::line_aa_params(st.vp.w, st.vp.h, st.rs.line_width, st.rs.flags & abi::kPipeRsLineStipple, st.rs.line_factor, st.rs.line_pattern, consts);
+    quads = st, U::line_aa_raster(quads.rs);
+    quads.gs = reinterpret_cast<P::Shader*>(gs->sh), quads.gs_ir = &gs->ir, quads.fs = reinterpret_cast<P::Shader*>(fs->sh), quads.fs_ir = &fs->ir;
+    P::CBuf cb;
+    cb.cpu = reinterpret_cast<const uint8_t*>(consts), cb.bytes = 16 * U::kLineAaVec4s;
+    quads.cb[P::kStageGs][0] = cb, quads.cb[1][fs->cb] = cb;
+    return true;
+}
+
 bool draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     Device& d = dev(self);
+    if (d.r3d && d.r3d->line_quads && gpu::core::util::line_aa_draw(st, dr) && !st.count_prims && !st.count_stats) {
+        uint32_t consts[4 * gpu::core::util::kLineAaVec4s];
+        P::State* quads = gpu::make<P::State>();
+        const bool can = quads && line_quads(d, st, *quads, consts), ok = can && draw_hook(self, *quads, dr);
+        gpu::destroy(quads);
+        if (can) return ok;
+    }
     if (indices_native(d, st, dr)) return draw_one(d, st, dr);
     if (!d.r3d || !d.r3d->ok) return no(d, "no render engine");
     IndexList list;

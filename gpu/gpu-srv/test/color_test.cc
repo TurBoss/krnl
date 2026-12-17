@@ -274,10 +274,13 @@ struct Client {
         (void)call(r), post(abi::OpCode::kRead, sizeof(a));
         return memcpy(&a, mem(), sizeof(a)), a;
     }
-    uint32_t make(uint32_t w, uint32_t h, uint32_t flags, uint32_t use = 0, Fmt2d fmt = Fmt2d::kNative) {
+    abi::DrmResp create(uint32_t w, uint32_t h, uint32_t flags, uint32_t use = 0, Fmt2d fmt = Fmt2d::kNative) {
         abi::DrmReq r{};
         r.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate), r.flags = flags, r.width = w, r.height = h, r.x = use, r.fmt = static_cast<uint32_t>(fmt);
-        const abi::DrmResp a = ask(r);
+        return ask(r);
+    }
+    uint32_t make(uint32_t w, uint32_t h, uint32_t flags, uint32_t use = 0, Fmt2d fmt = Fmt2d::kNative) {
+        const abi::DrmResp a = create(w, h, flags, use, fmt);
         check(!a.status && a.handle, "create %ux%u flags %x", w, h, flags);
         return a.handle;
     }
@@ -831,7 +834,13 @@ void full_pool() {
         a.control("set tile_rt 1");
         std::vector<uint32_t> all; // until the system has none left, too
         while (bo(all.emplace_back(a.make(1000, 1000, abi::kGemFlagVram, abi::kTexUseTarget))).color.tiling) {}
-        check(all.size() > 3 && !bo(all.back()).sys && bo(all.back()).pixels, "no system pages: rows");
+        check(all.size() > 3 && !bo(all.back()).sys && bo(all.back()).pixels, "no system pages: rows, if the driver can draw there");
+        g_card.pipe_tex_vram = true;
+        constexpr uint32_t kDepth = abi::kGemFlagVram | abi::kGemFlagDepth24S8;
+        check(a.create(1000, 1000, abi::kGemFlagVram, abi::kTexUseTarget).status == abi::kErrNoMem && a.create(1000, 1000, kDepth, abi::kTexUseDepth).status == abi::kErrNoMem,
+              "otherwise colour and depth targets fail");
+        check(bo(a.make(1000, 1000, abi::kGemFlagVram)).pixels, "what is no target gets memory of the server");
+        g_card.pipe_tex_vram = false;
         a.leave();
     }
     pages_back("full_pool");
