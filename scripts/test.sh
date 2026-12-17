@@ -19,6 +19,8 @@ Not testable in QEMU (known limits, no need to analyze them again):
   usb-uas, full speed    the device has high and super speed descriptors only: no UHCI or OHCI
   usb-uas, reset         CLEAR_FEATURE(ENDPOINT_HALT) is refused ("unhandled control request (req 0x201"), so the driver
                          always goes on to its second step, which selects the interface setting again
+  USB port reset         with a request held back by block_set_io_throttle QEMU stops altogether, monitor included: it waits
+                         for that request with its lock held. Make the driver break a transfer instead
   aic7xxx, fw-sbp2       QEMU has no such adapter: real hardware only
 Guest shell: dd skip= reads everything before the offset. Use a partition to reach far into a disk.
 LIMITS

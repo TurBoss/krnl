@@ -156,6 +156,8 @@ bool client_attach(abi::IoRing& ring, uint32_t wait_ms) {
     return g_events != nullptr;
 }
 
+abi::IoRing& client_ring() { return *g_ring; }
+
 uint32_t client_generation() { return g_events ? __atomic_load_n(&g_events->devices, __ATOMIC_ACQUIRE) : 0u; }
 
 bool client_next(uint32_t after, abi::UsbDevInfo* info) {
@@ -229,6 +231,16 @@ bool client_claim(UsbHcd* hcd, uint8_t iface, const char* driver) {
     for (; i + 1u < sizeof(g_req->name) && driver[i]; ++i) g_req->name[i] = driver[i];
     g_req->name[i] = '\0';
     return request(abi::UsbOp::kClaim, self(hcd)->id, iface) == abi::kErrOk;
+}
+
+bool client_reset(UsbHcd* hcd) {
+    while (hcd->pipes) usb_pipe_close(hcd, hcd->pipes);
+    return request(abi::UsbOp::kReset, self(hcd)->id) == abi::kErrOk;
+}
+
+bool client_present(uint32_t id) {
+    abi::UsbDevInfo info{};
+    return id && client_next(id - 1u, &info) && info.id == id;
 }
 
 const uint32_t* client_event() { return g_events ? &g_events->event : nullptr; }

@@ -353,15 +353,31 @@ public:
 
     // Stops at the first slot that cannot be written and returns false; it and the rest stay dirty.
     template <typename FlushCb>
-    bool flush_all(FlushCb&& flush_cb) {
+    bool flush_all(FlushCb&& flush_cb) { return flush_if([](uint64_t) { return true; }, flush_cb); }
+
+    // The same for the keys that `match` accepts
+    template <typename Match, typename FlushCb>
+    bool flush_if(Match&& match, FlushCb&& flush_cb) {
         if (!ready() || stats_.dirty_slots == 0) return true;
         uint32_t idx = lru_tail_;
         while (idx != kCacheNil && stats_.dirty_slots > 0) {
             const uint32_t prev = slots_[idx].lru_prev;
-            if (is_dirty(idx) && !write_back(idx, flush_cb)) return false;
+            if (is_dirty(idx) && match(slots_[idx].key) && !write_back(idx, flush_cb)) return false;
             idx = prev;
         }
         return true;
+    }
+
+    // Drops the keys that `match` accepts; returns how many of them were dirty.
+    template <typename Match>
+    uint32_t invalidate_if(Match&& match) {
+        uint32_t lost = 0;
+        for (uint32_t i = 0; i < slot_count_; ++i) {
+            if (!is_valid(i) || !match(slots_[i].key)) continue;
+            lost += is_dirty(i) ? 1u : 0u;
+            (void)invalidate(slots_[i].key);
+        }
+        return lost;
     }
 
     template <typename FlushCb>
@@ -524,6 +540,12 @@ public:
 
     template <typename FlushCb>
     bool flush_all(FlushCb&& flush_cb) { return core_.flush_all(flush_cb); }
+
+    template <typename Match, typename FlushCb>
+    bool flush_if(Match&& match, FlushCb&& flush_cb) { return core_.flush_if(match, flush_cb); }
+
+    template <typename Match>
+    uint32_t invalidate_if(Match&& match) { return core_.invalidate_if(match); }
 
     template <typename FlushCb>
     void invalidate_all(FlushCb&& flush_cb) { core_.invalidate_all(flush_cb); }

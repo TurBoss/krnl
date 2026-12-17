@@ -468,13 +468,19 @@ const char* optimize(Vec<VInst>& code, Vec<VReg>& regs, uint32_t payload, uint32
 const char* lower_constants(Vec<VInst>& code, Vec<VReg>& regs) {
     Vec<uint32_t> value, pool;
     for (VInst& v : code) {
-        if (!is_3src(v.i.op) && v.i.op != Op::kMath) continue;
+        const bool all = is_3src(v.i.op) || v.i.op == Op::kMath;
         for (uint32_t s = 0; s < 3; ++s) {
             Reg& r = v.i.src[s];
-            if (!r.is_imm()) continue;
+            const uint32_t n = r.type == Type::kDF ? 2 : 1;
+            const uint32_t want[2] = {static_cast<uint32_t>(r.imm), static_cast<uint32_t>(r.imm >> 32)};
+            if (!r.is_imm() || (!all && n == 1)) continue;
+            auto has = [&](uint32_t k) { return value[k] == want[0] && (n == 1 || value[k + 1] == want[1]); };
             uint32_t k = 0;
-            while (k < value.size() && value[k] != r.imm) ++k;
-            if (k == value.size()) value.push(static_cast<uint32_t>(r.imm));
+            while (k + n <= value.size() && !has(k)) k += n;
+            if (k + n > value.size()) {
+                if (value.size() % n) value.push(0);
+                k = static_cast<uint32_t>(value.size()), value.append(want, n);
+            }
             if (k / 8 == pool.size()) pool.push(static_cast<uint32_t>(regs.size())), regs.push({});
             if (value.failed() || pool.failed() || regs.failed()) return kNoMem;
             r = scalar(grf(0, r.type, k % 8 * 4)), v.vs[s] = pool[k / 8];

@@ -148,14 +148,15 @@ In the IR:
   `fma()` takes either. The server refuses modules with operations the driver does not report.
 
 `lower_doubles()` (`gpu/core/shader/doubles.cc`) is a pass for backends: it leaves the operations that the hardware has and
-replaces the others. With native addition and multiplication, division and roots are two Newton steps from a single
-precision start value on the mantissas alone. Without them everything is 32-bit code. That is large. These are the
-instructions of one operation on a register, thus on two doubles; a scalar backend needs about twice as many:
+replaces the others. With native addition and multiplication, division and roots are Newton steps from a single
+precision start value on the mantissas alone: one and a correction for the quotient, two for the others. Without them
+everything is 32-bit code. That is large. These are the instructions of one operation on a register, thus on two doubles; a
+scalar backend needs about twice as many:
 
 | Operation | Integers | Add, mul, mad, compare, convert native |
 |---|---|---|
 | add; mul; mad; fma | 118; 133; 252; 297 | native; native; native; 297 |
-| div; rcp | 140; 121, with a loop of 5 rounds | 47; 31 |
+| div; rcp | 140; 121, with a loop of 5 rounds | 45; 31 |
 | sqrt; rsq | 118; 237, with loops of 4 and 5 rounds | 28; 27 |
 | floor; ceil; trunc; round; fract | 34; 35; 21; 45; 158 | 14; 17; 14; 11; 20 |
 | min, max; sign | 23; 8 | 3; 8 |
@@ -168,8 +169,19 @@ addition, 165 instead of 266 for a multiplication, 291 instead of 506 for `kDMad
 The multiplications in it have factors of 14 bits.
 
 The Newton steps need start values from `kRcp`, `kRsq` and `kSqrt` with a relative error of at most 2^-14. The results stay
-within 1.7 ulp then. With 2^-13 the reciprocal is 3 ulp off and the roots 8, only division stays within its limit. Each
-backend with native addition and multiplication has to check its functions against this.
+within 1.7 ulp then. For the quotient: the error e of the start value is at most 2^-14 + 2^-24 with the rounding of the
+divisor to a float. One step leaves e^2 < 2^-27.9 in the reciprocal and as much in the first quotient. The correction
+q + (n - d q) v multiplies both: 2^-55.9, or 0.14 ulp, next to the rounding. With 2^-13 the quotient is
+3.5 ulp off, the reciprocal 3 and the roots 8. Each backend with native addition and multiplication has to check its functions
+against this.
+
+A backend states a smaller error as `start_error`. From 2^-22 on one step is enough for the others, too, and the results stay
+within 1.5 ulp. The start value has an error e below 2^-21.6 with the rounding of the operand:
+
+- Reciprocal, 30 instead of 31 instructions: v + v (r + r^2) with r = 1 - d v leaves e^3 < 2^-64.
+- Square root, 27 instead of 28: h, half the inverse root, keeps the error e. After a step the root has 1.5 e^2, and the
+  correction g + (n - g^2) h leaves the product of both, below 2^-64.
+- Inverse square root, 24 instead of 27: v + v r (1/2 + 3/8 r) with r = 1 - n v^2 leaves 5/16 r^3, 2.5 e^3 < 2^-63.
 
 Denormal 32-bit floats may be kept or flushed to zero, GLSL and SPIR-V allow both and the IR does not choose. Sandy Bridge,
 Haswell and DG1 as we set it up flush them, the software pipe keeps them. No pass may depend on either. piglit's
@@ -216,8 +228,9 @@ specification lists as new, with the conditions of the extension table, and `kLi
 limits, which are read through `glGetIntegerv`. `GL_VERSION`, the numbers, the list of GLSL versions, the `#version` that
 compiles and the choice of a context all follow from it.
 
-The software pipe and intel-xe reach 4.5. The others stay at 3.3 until they have all that 4.0 asks for, doubles among
-it. One limit of 3.2 counts from 4.0 on only: the G80 has fewer than 128 components of fragment inputs and everything else of 3.3.
+The software pipe, intel-xe and Haswell (intel-gen6) reach 4.5. The others stay at 3.3 until they have all that 4.0 asks for,
+doubles among it. One limit of 3.2 counts from 4.0 on only: the G80 has fewer than 128 components of fragment inputs and
+everything else of 3.3.
 
 `glContextAttribs()` and GLUT ask for a version by the rules of GLX_ARB_create_context:
 

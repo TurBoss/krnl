@@ -1766,6 +1766,71 @@ void float_exchange() {
     glDeleteProgram(swap), glDeleteProgram(look), glDeleteTextures(1, &t);
 }
 
+// Doubles in storage buffers and uniforms. The factors have 26 bits, so squares and products are exact
+void compute_doubles() {
+    constexpr GLuint kItems = 64, kRes = 12;
+    const GLuint p = compute(
+        "#extension GL_ARB_gpu_shader_fp64 : enable\nlayout(local_size_x = 8) in;\nuniform dvec2 k;\n"
+        "layout(std430, binding = 0) readonly buffer A { dvec2 v[]; };\nlayout(std430, binding = 1) writeonly buffer B { double o[]; };\n"
+        "void main() { uint n = gl_GlobalInvocationID.x * 12u; double a = v[gl_GlobalInvocationID.x].x, b = v[gl_GlobalInvocationID.x].y;\n"
+        "  o[n] = a + b; o[n + 1u] = a - b; o[n + 2u] = a * b; o[n + 3u] = a / b; o[n + 4u] = 1.0LF / b; o[n + 5u] = sqrt(a * a);\n"
+        "  o[n + 6u] = inversesqrt(b * b); o[n + 7u] = min(a, b); o[n + 8u] = floor(a); o[n + 9u] = double(float(a));\n"
+        "  o[n + 10u] = dot(dvec2(a, b), k); o[n + 11u] = (dmat2(a, 0.0LF, 0.0LF, b) * k).y;\n}");
+    static const GLdouble kK[2] = {3, 0.5};
+    static constexpr int64_t kUlps[kRes] = {0, 0, 0, 3, 3, 3, 3, 0, 0, 0, 0, 0};
+    Words in(kItems * 4), got(kItems * kRes * 2);
+    static GLdouble a[kItems], b[kItems];
+    GLuint seed = 1;
+    const auto factor = [&] {
+        const GLuint m = (seed = seed * 1664525u + 1013904223u) >> 6 | 1u << 25; // an odd last bit in half of them
+        return static_cast<double>(m) * (seed & 32 ? -0x1p-20 : 0x1p-24);
+    };
+    for (GLuint i = 0; i < kItems && in.n; ++i) a[i] = factor(), b[i] = factor(), memcpy(&in[i * 4], &a[i], 8), memcpy(&in[i * 4 + 2], &b[i], 8);
+    Buffer src(in), dst(kItems * kRes * 2);
+    src.bind(0), dst.bind(1), glUseProgram(p), glUniform2dv(glGetUniformLocation(p, "k"), 1, kK), dispatch(p, kItems / 8);
+    glBindBuffer(GL_COPY_READ_BUFFER, dst.id), glGetBufferSubData(GL_COPY_READ_BUFFER, 0, static_cast<GLsizeiptr>(got.n * 4), got.w);
+    int bad = 0;
+    for (GLuint i = 0; i < kItems && got.n; ++i) {
+        const double x = a[i], y = b[i], whole = static_cast<double>(static_cast<int64_t>(x));
+        const double want[kRes] = {x + y, x - y, x * y, x / y, 1 / y, __builtin_fabs(x), 1 / __builtin_fabs(y), x < y ? x : y, whole > x ? whole - 1 : whole,
+                                   static_cast<double>(static_cast<float>(x)), x * 3 + y * 0.5, y * 0.5};
+        for (GLuint k = 0; k < kRes; ++k) {
+            int64_t g, w;
+            memcpy(&g, &got[(i * kRes + k) * 2], 8), memcpy(&w, &want[k], 8);
+            if ((g > w ? g - w : w - g) > kUlps[k] && bad++ < 8) printf("  item %u, result %u: %08x %08x, not %08x %08x\n", i, k, static_cast<GLuint>(g >> 32), static_cast<GLuint>(g), static_cast<GLuint>(w >> 32), static_cast<GLuint>(w));
+        }
+    }
+    that(!bad, "doubles differ");
+    glDeleteProgram(p);
+}
+
+// Doubles as attributes, uniforms and varyings: one in a 2^-40 more than a float holds
+void attrib_doubles() {
+    const char* const head = "#version 150\n#extension GL_ARB_gpu_shader_fp64 : enable\n#extension GL_ARB_vertex_attrib_64bit : enable\n"
+                             "#extension GL_ARB_explicit_attrib_location : enable\n";
+    const GLuint p = glCreateProgram();
+    attach(p, GL_VERTEX_SHADER, "layout(location = 0) in vec2 pos; layout(location = 1) in dvec3 a; uniform dvec3 k; flat out dvec3 v;\n"
+                                "void main() { v = a * k; gl_Position = vec4(pos, 0.5, 1); }", head);
+    attach(p, GL_FRAGMENT_SHADER, "flat in dvec3 v; uniform dvec3 want; out vec4 o;\nvoid main() { o = vec4(equal(v, want), 1); }", head);
+    struct Vertex {
+        GLfloat  pos[2];
+        GLdouble a[3];
+    };
+    static const GLdouble kA[3] = {1 + 0x1p-40, -3, 1e300}, kK[3] = {3, 0x1p-60, 1e-300}, kWant[3] = {kA[0] * 3, kA[1] * 0x1p-60, kA[2] * 1e-300};
+    Vertex v[3];
+    for (int i = 0; i < 3; ++i) v[i] = {{i == 1 ? 3.0f : -1.0f, i == 2 ? 3.0f : -1.0f}, {kA[0], kA[1], kA[2]}};
+    GLuint b;
+    glGenBuffers(1, &b), glBindBuffer(GL_ARRAY_BUFFER, b), glBufferData(GL_ARRAY_BUFFER, sizeof v, v, GL_STATIC_DRAW);
+    glUseProgram(link(p)), glUniform3dv(glGetUniformLocation(p, "k"), 1, kK), glUniform3dv(glGetUniformLocation(p, "want"), 1, kWant);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), nullptr), glEnableVertexAttribArray(0);
+    glVertexAttribLPointer(1, 3, GL_DOUBLE, sizeof(Vertex), reinterpret_cast<const void*>(offsetof(Vertex, a))), glEnableVertexAttribArray(1);
+    clear(), draw(), read();
+    for (int y = 0; y < kN; ++y)
+        for (int x = 0; x < kN; ++x) expect(x, y, 1, 1, 1);
+    glDisableVertexAttribArray(0), glDisableVertexAttribArray(1), glBindBuffer(GL_ARRAY_BUFFER, 0), glDeleteBuffers(1, &b);
+    glDeleteProgram(p);
+}
+
 void refusal() {
     const char* const kPlainFs = "out vec4 o; void main() { o = vec4(1); }";
     static const struct { const char *ext, *use; } kExt[] = {
@@ -1901,6 +1966,8 @@ constexpr Test kTests[] = {
     {"group_vote", votes, {"GL_ARB_shader_group_vote"}},
     {"compute_group_vote", compute_votes, {COMPUTE, SSBO, "GL_ARB_shader_group_vote"}},
     {"float_exchange", float_exchange, {IMAGE, "GL_ARB_ES3_1_compatibility"}, GL_MAX_FRAGMENT_IMAGE_UNIFORMS},
+    {"compute_doubles", compute_doubles, {COMPUTE, SSBO, "GL_ARB_gpu_shader_fp64"}},
+    {"attrib_doubles", attrib_doubles, {"GL_ARB_gpu_shader_fp64", "GL_ARB_vertex_attrib_64bit"}},
     {"gl43_refusal", refusal, {}},
 };
 
@@ -1911,6 +1978,7 @@ void gl43_tests(void (*check)(const char* name, bool ok), void (*skip)(const cha
     glGetIntegerv(GL_MAJOR_VERSION, &major), glGetIntegerv(GL_MINOR_VERSION, &minor), glGetIntegerv(GL_VIEWPORT, vp);
     while (glGetError()) {}
     const bool gl32 = major * 10 + minor >= 32;
+    printf("[glsuite] OpenGL %s, GLSL %s\n", reinterpret_cast<const char*>(glGetString(GL_VERSION)), reinterpret_cast<const char*>(glGetString(GL_SHADING_LANGUAGE_VERSION)));
     if (gl32) glPushAttrib(GL_ALL_ATTRIB_BITS), glDisable(GL_DEPTH_TEST), glDisable(GL_SCISSOR_TEST), glDisable(GL_BLEND), glDisable(GL_CULL_FACE), glDisable(GL_STENCIL_TEST);
     for (const Test& t : kTests) {
         if (only && !strstr(t.name, only)) continue;
