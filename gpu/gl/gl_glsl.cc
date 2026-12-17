@@ -2116,6 +2116,7 @@ void emit_raster() {
 uint32_t base_swizzle(const GlTexture& t, bool scalar) {
     using abi::kPipeSwzR, abi::kPipeSwzG, abi::kPipeSwzB, abi::kPipeSwzA, abi::kPipeSwz0, abi::kPipeSwz1;
     auto sw = [](uint32_t r, uint32_t gg, uint32_t b, uint32_t a) { return r | gg << 8 | b << 16 | a << 24; };
+    if (tex_stencil_view(t)) return sw(kPipeSwzR, kPipeSwz0, kPipeSwz0, kPipeSwz1);
     // Depth textures return depth (or the comparison result) as GL_DEPTH_TEXTURE_MODE selects (section 3.8.14)
     if (depth_base(t.base_fmt)) {
         // GLSL 1.30 shadow lookups return one float, the comparison result for every mode
@@ -2272,11 +2273,11 @@ void emit_textures(const ProgObj& p) {
             w[6] = first + base, w[7] = first + last;
             // Stored values of sRGB images without decoding (EXT_texture_sRGB_decode)
             const bool raw = t && sm->srgb_decode == GL_SKIP_DECODE_EXT && raw_fmt(t->pipe_fmt) != t->pipe_fmt;
-            const bool view = raw || (t && t->shared);
+            const bool stencil = t && tex_stencil_view(*t), view = raw || stencil || (t && t->shared);
             if (view) {
                 hdr(w, GpuCmdOp::kPipeSetTexture, 11);
                 w[8] = t->view_layer, w[9] = t->shared && t->target != GL_TEXTURE_3D ? tex_layer_count(*t) : 0u;
-                w[10] = static_cast<uint32_t>(raw ? raw_fmt(t->pipe_fmt) : fmt_is_ds(t->pipe_fmt) ? abi::PipeFmt::kNone : t->pipe_fmt);
+                w[10] = static_cast<uint32_t>(raw ? raw_fmt(t->pipe_fmt) : stencil ? abi::PipeFmt::kS8Uint : fmt_is_ds(t->pipe_fmt) ? abi::PipeFmt::kNone : t->pipe_fmt);
             }
             emit(kKeyTex + s * kMaxUnits + at, w, view ? 11u : 8u);
             hdr(w, GpuCmdOp::kPipeSetSampler, 18);
@@ -2301,10 +2302,10 @@ void emit_textures(const ProgObj& p) {
             w[9] = fbits(sampling_lod_bias(g, unit, *sm));
             w[10] = fbits(sm->min_lod), w[11] = fbits(sm->max_lod), w[12] = static_cast<uint32_t>(sm->max_aniso);
             // GL compare functions share the PipeCompare order starting at GL_NEVER.
-            w[13] = sm->compare_mode == GL_COMPARE_R_TO_TEXTURE ? sm->compare_func - GL_NEVER : abi::kPipeNone;
+            w[13] = sm->compare_mode == GL_COMPARE_R_TO_TEXTURE && !stencil ? sm->compare_func - GL_NEVER : abi::kPipeNone;
             const bool border_float = fmt_is_float(t->pipe_fmt) || fmt_is_snorm(t->pipe_fmt);
             for (int c = 0; c < 4; ++c)
-                w[14 + c] = fmt_is_int(t->pipe_fmt) ? sm->border_int[c] : fbits(border_float ? sm->border[c] : sat(sm->border[c]));
+                w[14 + c] = stencil || fmt_is_int(t->pipe_fmt) ? sm->border_int[c] : fbits(border_float ? sm->border[c] : sat(sm->border[c]));
             // Faces of cube maps filter by themselves without GL_TEXTURE_CUBE_MAP_SEAMLESS
             const bool faces = (k == kTgtCube || k == kTgtCubeArray) && (g.pipe_caps.features & abi::kPipeFeatCubeFaces) && !misc_cap_on<GL_TEXTURE_CUBE_MAP_SEAMLESS>();
             if (faces) hdr(w, GpuCmdOp::kPipeSetSampler, 19), w[18] = abi::kPipeSamplerCubeFaces;
@@ -5066,8 +5067,8 @@ bool glsl_tex_base_ready(GlTexture& t) {
 bool glsl_tex_complete(GlTexture& t, const GlSampling& s) {
     if (!glsl_tex_base_ready(t)) return false;
     if (t.samples) return true; // fetched without filters
-    // Integer texels do not filter (EXT_texture_integer, section 3.8.10)
-    if (fmt_is_int(t.pipe_fmt) && (s.mag_filter != GL_NEAREST || (s.min_filter != GL_NEAREST && s.min_filter != GL_NEAREST_MIPMAP_NEAREST)))
+    // Integer texels and stencil do not filter (EXT_texture_integer, section 3.8.10)
+    if ((fmt_is_int(t.pipe_fmt) || tex_stencil_view(t)) && (s.mag_filter != GL_NEAREST || (s.min_filter != GL_NEAREST && s.min_filter != GL_NEAREST_MIPMAP_NEAREST)))
         return false;
     if (s.min_filter == GL_NEAREST || s.min_filter == GL_LINEAR) return true;
     const uint32_t base = t.base_level > 0 ? static_cast<uint32_t>(t.base_level) : 0u;

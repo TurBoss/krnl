@@ -279,6 +279,7 @@ struct GlSampler : GlSampling {
 // Texture object parameters (GL 2.1 table 6.16), GL_TEXTURE_BIT state of the bound objects
 struct GlTexParams : GlSampling {
     GLenum   depth_mode;
+    GLenum   ds_mode;    // GL_DEPTH_STENCIL_TEXTURE_MODE
     GLenum   swizzle[4]; // GL_RED .. GL_ALPHA, GL_ZERO, GL_ONE
     float    priority;
     int32_t  base_level, max_level;
@@ -949,7 +950,7 @@ inline void init_tex(GlTexture& t) {
     t.allocated = true;
     t.serial = ++ctx().tex_serial;
     init_sampling(t);
-    t.depth_mode = ctx().core ? GL_RED : GL_LUMINANCE, t.base_fmt = GL_RGBA;
+    t.depth_mode = ctx().core ? GL_RED : GL_LUMINANCE, t.ds_mode = GL_DEPTH_COMPONENT, t.base_fmt = GL_RGBA;
     for (uint32_t i = 0; i < 4; ++i) t.swizzle[i] = GL_RED + i;
     t.priority = 1.0f;
     t.max_level = 1000;
@@ -1064,6 +1065,7 @@ void xfb_release();
 // gl_viewport.cc
 bool viewports_ok(); // GL_ARB_viewport_array
 bool cull_distance_ok(); // GL_ARB_cull_distance
+bool stencil_tex_ok(); // GL_ARB_stencil_texturing
 uint32_t max_viewports();
 bool vertex_layer_ok(); // gl_Layer and gl_ViewportIndex in vertex shaders
 GlViewRect view_rect(const GlContext& g, uint32_t i);
@@ -1833,6 +1835,8 @@ abi::PipeFmt ds_fmt(GLenum ifmt);
 inline bool fmt_is_ds(abi::PipeFmt f) {
     return f == abi::PipeFmt::kZ24UnormS8Uint || f == abi::PipeFmt::kZ32FloatS8X24Uint;
 }
+// Whether samplers read the stencil of a texture, as unsigned integers
+inline bool tex_stencil_view(const GlTexture& t) { return t.base_fmt == GL_DEPTH_STENCIL && t.ds_mode == GL_STENCIL_INDEX; }
 inline abi::PipeFmt tex_view_fmt(const GlTexture& t) { return t.shared && !fmt_is_ds(t.pipe_fmt) ? t.pipe_fmt : abi::PipeFmt::kNone; }
 // Storage of colour images: 8 bits per component, sRGB encoded for the GL_EXT_texture_sRGB formats, half / float
 // RGBA for the GL_ARB_texture_float formats, the packed float formats, 16-bit or 10/10/10/2-bit normalized, or signed

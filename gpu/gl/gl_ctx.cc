@@ -3463,6 +3463,9 @@ void glTexParameterfv(GLenum target, GLenum pname, const GLfloat* v) {
     case GL_DEPTH_TEXTURE_MODE:
         if ((ok = e == GL_LUMINANCE || e == GL_INTENSITY || e == GL_ALPHA || e == GL_RED)) t.depth_mode = e;
         break;
+    case GL_DEPTH_STENCIL_TEXTURE_MODE:
+        if ((ok = stencil_tex_ok() && (e == GL_DEPTH_COMPONENT || e == GL_STENCIL_INDEX))) t.ds_mode = e;
+        break;
     case GL_TEXTURE_SWIZZLE_R: case GL_TEXTURE_SWIZZLE_G: case GL_TEXTURE_SWIZZLE_B: case GL_TEXTURE_SWIZZLE_A:
         if ((ok = ctx().glsl && swizzle_ok(e))) t.swizzle[pname - GL_TEXTURE_SWIZZLE_R] = e;
         break;
@@ -3517,6 +3520,10 @@ void glGetTexParameterfv(GLenum target, GLenum pname, GLfloat* params) {
     case GL_TEXTURE_MAX_LEVEL:    *params = static_cast<float>(t.max_level); break;
     case GL_GENERATE_MIPMAP:      *params = t.auto_mips ? 1.0f : 0.0f; break;
     case GL_DEPTH_TEXTURE_MODE:   *params = static_cast<float>(t.depth_mode); break;
+    case GL_DEPTH_STENCIL_TEXTURE_MODE:
+        if (!stencil_tex_ok()) return set_err(GL_INVALID_ENUM);
+        *params = static_cast<float>(t.ds_mode);
+        break;
     case GL_TEXTURE_SWIZZLE_R: case GL_TEXTURE_SWIZZLE_G: case GL_TEXTURE_SWIZZLE_B: case GL_TEXTURE_SWIZZLE_A:
     case GL_TEXTURE_SWIZZLE_RGBA: {
         if (!ctx().glsl) return set_err(GL_INVALID_ENUM);
