@@ -81,7 +81,7 @@ enum BuiltIn : uint32_t {
     BiPrimitiveId = 7, BiInvocationId = 8, BiLayer = 9, BiViewportIndex = 10, BiTessLevelOuter = 11,
     BiTessLevelInner = 12, BiTessCoord = 13, BiPatchVertices = 14,
     BiFragCoord = 15, BiPointCoord = 16, BiFrontFacing = 17, BiSampleId = 18, BiSamplePosition = 19, BiSampleMask = 20,
-    BiFragDepth = 22, BiVertexIndex = 42,
+    BiFragDepth = 22, BiHelperInvocation = 23, BiVertexIndex = 42,
     BiInstanceIndex = 43, BiNumWorkgroups = 24, BiWorkgroupSize = 25, BiWorkgroupId = 26, BiLocalInvocationId = 27,
     BiGlobalInvocationId = 28, BiLocalInvocationIndex = 29,
 };

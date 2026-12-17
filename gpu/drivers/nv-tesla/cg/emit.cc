@@ -130,6 +130,7 @@ bool g80_compile(const gpu::shader::Module& m, const G80Options& o, G80Program& 
         e = cg::select(loop ? looped : m, o, L, p);
         if (!e) e = cg::zero_copies(L);
         if (!e) e = cg::drop_dead(L);
+        if (!e && pass == 0) e = cg::hoist_consts(L); // longer live ranges: not when allocation failed
         if (!e) e = cg::vector_stores(L);
         if (!e) e = cg::vector_loads(L);
         if (!e) e = cg::tuple_moves(L, pass == 0);

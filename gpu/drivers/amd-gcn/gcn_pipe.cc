@@ -590,7 +590,7 @@ void pipe_caps_hook(FbDev* self, abi::PipeCaps& c) {
                  abi::kPipeFeatTexCompressed | abi::kPipeFeatTexRgtc | abi::kPipeFeatSrgb | abi::kPipeFeatFmtWide |
                  abi::kPipeFeatDepthFloat | abi::kPipeFeatDualSrc | abi::kPipeFeatStreamOut |
                  abi::kPipeFeatGeometry;
-    c.features2 = abi::kPipeFeat2TexBptc | abi::kPipeFeat2CullDistance;
+    c.features2 = abi::kPipeFeat2TexBptc | abi::kPipeFeat2CullDistance | abi::kPipeFeat2FineDerivatives | abi::kPipeFeat2TargetReads;
     // multisampled targets and textures in 2D macro tiles on CIK / VI, at the standard sample locations; sample
     // shading runs every sample
     c.sample_counts = 1u;
@@ -2545,11 +2545,12 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     if (!code_resident(d, set, 6u)) return no(d, "shader pool full");
 
     // Flush CB+DB only when switching render targets or sampling a previously rendered target (RTT)
-    const uint64_t cur_cb = (st.ncolor > 0u && st.color[0].valid()) ? st.color[0].mem.vram : ~0ULL;
+    uint64_t cur_cb[kPipeMaxTargets];
+    for (uint32_t i = 0u; i < kPipeMaxTargets; ++i) cur_cb[i] = i < st.ncolor && st.color[i].valid() ? st.color[i].mem.vram : ~0ULL;
     const uint64_t cur_zs = st.zs.valid() ? st.zs.mem.vram : ~0ULL;
     bool need_rt_flush = false;
     if (d->pipe_cb_dirty) {
-        if (cur_cb != d->last_pipe_cb_vram || cur_zs != d->last_pipe_zs_vram) {
+        if (__builtin_memcmp(cur_cb, d->last_pipe_cb_vram, sizeof(cur_cb)) || cur_zs != d->last_pipe_zs_vram) {
             need_rt_flush = true;
         } else {
             auto check_rtt = [&](uint32_t stg, uint32_t mask) {
@@ -2559,7 +2560,9 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
                     // the target may be a level or layer inside the texture
                     const uint64_t b = tb.tex.mem.vram;
                     auto in = [&](uint64_t v) { return v == b || (v > b && v - b < tb.tex.mem.size); };
-                    if (tb.bound() && (in(d->last_pipe_cb_vram) || in(d->last_pipe_zs_vram))) {
+                    bool own = in(d->last_pipe_zs_vram);
+                    for (const uint64_t cb : d->last_pipe_cb_vram) own = own || in(cb);
+                    if (tb.bound() && own) {
                         need_rt_flush = true;
                         return;
                     }
@@ -3211,7 +3214,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     if (((d->ring_wptr - d->ring_committed_wptr) & kRingMaskDw) >= 2048u) gcn_ring_commit(d);
     d->pipe_active = true;
     d->pipe_cb_dirty = true;
-    d->last_pipe_cb_vram = cur_cb;
+    __builtin_memcpy(d->last_pipe_cb_vram, cur_cb, sizeof(cur_cb));
     d->last_pipe_zs_vram = cur_zs;
     gcn_invalidate_cache(d);
     if (d->dbg_sync) gcn_wait_idle(self);
