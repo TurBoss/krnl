@@ -1698,9 +1698,6 @@ const char* samples_refusal(const GcnDev* d, const P::State& st) {
     if (n <= 1u) return nullptr;
     if (d->gen == GcnGen::kSi) return "multisampling on SI";
     if ((st.rs.flags & abi::kPipeRsMultisample) && st.ms.alpha_to_one) return "alpha to one";
-    if ((st.rs.flags & abi::kPipeRsMultisample) && st.ms.alpha_to_coverage && st.fs &&
-        (gcn_sh(st.fs)->writes_depth || gcn_sh(st.fs)->writes_mask))
-        return "alpha to coverage with a depth or sample mask output";
     return nullptr;
 }
 

@@ -469,8 +469,7 @@ verified.
   engines; before 2026-12-17 the driver set OUT_OF_ORDER_PRIMITIVE_ENABLE by mistake). These registers are written only when they
   change (GcnDev::msaa; gcn_emit_static_init resets them). DB_COUNT_CONTROL SAMPLE_RATE is set
   for samples queries.
-- **Refused:** targets with different sample counts, alpha to one, alpha to coverage with a
-  depth or sample mask output.
+- **Refused:** targets with different sample counts, alpha to one.
 - **Textures:** 2D_MSAA / 2D_MSAA_ARRAY T#s with the 2D tile index, LAST_LEVEL log2(samples).
   TXF is IMAGE_LOAD with the sample index last, without FMASK. Internal views of a depth
   texture's stencil slices use kR8Uint with driver_zs.
@@ -508,8 +507,12 @@ verified.
     the variant was compiled for (GcnCgOpts::samples), stored as 4-bit literals. With one sample
     it returns the input itself.
   - **Sample mask output:** written to MRTZ channel B (SPI_SHADER_32_ABGR,
-    DB_SHADER_CONTROL MASK_EXPORT_ENABLE, LATE_Z). Alpha to coverage together with a mask
-    output is refused, as it is with a depth output.
+    DB_SHADER_CONTROL MASK_EXPORT_ENABLE, LATE_Z). Alpha to coverage beside a mask or
+    depth output stays in hardware. The CIK register reference, DB_ALPHA_TO_MASK.ALPHA_TO_MASK_ENABLE:
+    "If enabled, the sample mask is ANDed with a mask produced from the alpha value", from COL0's
+    alpha (non-integer COL0 export format), unless DB_SHADER_CONTROL.ALPHA_TO_MASK_DISABLE is set.
+    radeonsi does the same on GFX6-10 without alpha to one. Not yet checked on hardware: it is on
+    the MSAA list for after the partial-coverage hang is fixed.
 
 ## Queries
 
