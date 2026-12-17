@@ -83,8 +83,59 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
     of 32_32.
   - Readback and uploads go through detile and blit draws. Z32FS8 detiles one plane per draw into
     the packed 8-byte texel.
+  - **HTILE (HiZ, fast depth clears)**, as radeonsi does it on GFX6-8:
+    - Who gets one: single-sampled depth gets an HTILE for level 0 only. GFX6-7 have no
+      TC-compatible HTILE, so every compressed level would need its own decompress before sampling.
+    - Layout (gcn_db_htile): placed after all levels at interleave x pipes. It is addrlib's shape
+      without TC compatibility: a dword per 8x8 tile, over pitch and rows aligned to the cache shape
+      of the depth tile mode's pipes. Each slice is aligned to 2 KiB x the pipes of GB_TILE_MODE0
+      (addrlib's m_pipes), and mip chains pow2-pad the slices. tmp/private/addr compares it with
+      addrlib on every chip table, interleave and NUM_PIPES.
+    - First bind: the HTILE is filled with HTILE_Z/ZS_UNCOMPRESSED. Binds of level 0 set:
+      - DB_Z_INFO: ALLOW_EXPCLEAR, TILE_SURFACE_ENABLE, ZRANGE_PRECISION (on unless the clear
+        value is 0), and on VI DECOMPRESS_ON_N_ZPLANES 15;
+      - DB_STENCIL_INFO: ALLOW_EXPCLEAR, or TILE_STENCIL_DISABLE without stencil;
+      - DB_DEPTH_INFO ADDR5_SWIZZLE_MASK;
+      - DB_HTILE_DATA_BASE at the layer's slice, DB_HTILE_SURFACE FULL_CACHE, DB_RENDER_OVERRIDE 0
+        (HiZ and HiS not forced off), and DB_DEPTH_CLEAR / DB_STENCIL_CLEAR.
+    - Fast clear: an unmasked clear of all of level 0 and all its layers (depth, plus stencil
+      where present) flushes the DB with FLUSH_AND_INV_DB_META. It then fills the HTILE with
+      HTILE_Z_CLEAR_REG or HTILE_ZS_CLEAR_REG by CP DMA and keeps the clear values. Other clears
+      of such a level draw, so the DB keeps the HTILE current; they never fill the planes by DMA.
+    - Decompress: before level 0 is sampled, stored to, read back, blitted from or DMA-copied
+      after draws, it is decompressed in place. This is si_blit_decompress_zs_in_place: one
+      rectangle per layer with no tests, DB_RENDER_CONTROL DEPTH_COMPRESS_DISABLE and
+      STENCIL_COMPRESS_DISABLE. radeonsi sets no RESUMMARIZE_ENABLE for it.
+    - A whole-surface DMA copy into a driver_zs drops that surface's HTILE, so its next bind
+      starts uncompressed.
+    - The debug setting hiz 0 leaves the HTILE out of new depth BOs. Existing ones keep theirs.
 - **Block-compressed layout:** elements are 4x4 blocks. Linear rows and chains count blocks, and the
   T# PITCH is in texels. Chains pow2-pad level sizes in texels first, as addrlib does.
+- **Colour chain tiling (col_tiled):** as radeonsi's si_choose_tiling. Chains are 2D_TILED_THIN1
+  (tile index 14) over 16 texels each way and ARRAY_1D_TILED_THIN1 (13) below, a 2D chain starting
+  at its base alignment in the BO. 3D, 1D and chains of at most 2 rows stay linear (LINEAR_ALIGNED).
+  - The debug setting tex_2d 0 keeps new uncompressed chains linear and compressed ones 1D.
+  - Levels are render targets: CB_COLOR_BASE at the level start, PITCH and SLICE in 8x8 tiles of
+    the level, layers as SLICE_START..SLICE_MAX, the tile index in ATTRIB.
+  - **Fast clears** (radeonsi on GFX6-8): chains over 512x512 texels with elements of at most 8
+    bytes get a CMASK for level 0 after the chain (ac_compute_cmask: a nibble per 8x8 tile, pitch
+    and rows padded to the pipes' cache lines, a slice per layer). An unmasked clear of all of level
+    0 and all its layers flushes the CB with its metadata (FLUSH_AND_INV_CB_META), fills the CMASK
+    with CLEAR_REG (0) by CP DMA and keeps the colour for CLEAR_WORD0/1. Draws to level 0 then set
+    FAST_CLEAR. Before level 0 is sampled, stored to as an image, read, written by an upload or
+    blitted from, the eliminate pass (a rectangle per layer with CB_ELIMINATE_FAST_CLEAR) writes the
+    colour into the cleared tiles; afterwards FAST_CLEAR is off until the next fast clear, which
+    writes all of the CMASK, so it never needs an initial value. The debug setting fast_clear 0
+    first runs the eliminate pass of every pending fast clear, then leaves the CMASK out of new chains
+    and stops fast clears.
+  - Clears and blits of tiled levels draw. A source level is a 2D view of the chain (BASE_LEVEL,
+    BASE_ARRAY). CP DMA and the CPU handle linear rows only.
+  - Uploads write tiled levels with image_store (col_upload). Reads of tiled levels detile on the GPU
+    (col_download): image loads through the level's T# into linear staging rows in the vertex pool,
+    an idle wait, then one copy of the rows to the caller. The CPU detile stays as the fallback, and
+    upload_gpu 0 makes both directions CPU copies.
+  - Window colour buffers that are shown need the DISPLAY micro tile mode, not 13 or 14; they are
+    not driver layouts yet.
 - **Texel buffers (kBuffer):** the unit's T# slot holds a V#: stride = element bytes, NUM_RECORDS =
   elements, BUF formats, view swizzle. TXF is BUFFER_LOAD_FORMAT_XYZW with IDXEN, so indices past
   NUM_RECORDS read 0. TXS returns NUM_RECORDS. max_texel_buffer is 2^27.

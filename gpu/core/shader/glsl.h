@@ -43,8 +43,24 @@
 namespace gpu::shader::glsl {
 
 constexpr uint32_t kNoSlot = 0xffffffffu;
-// Stage index of per-stage arrays and bit of stage masks: 0 vertex, 1 fragment, 2 geometry
-constexpr uint32_t kLinkStages = 3;
+// Stage index of per-stage arrays and bit of stage masks
+enum LinkStage : uint32_t { kLinkVertex, kLinkFragment, kLinkGeometry, kLinkControl, kLinkEval, kLinkStages };
+// They in the order of the pipeline
+constexpr uint32_t kPipeOrder[kLinkStages] = {kLinkVertex, kLinkControl, kLinkEval, kLinkGeometry, kLinkFragment};
+
+// One word per stage, kNoSlot until set
+struct StageWords {
+    uint32_t v[kLinkStages];
+    constexpr StageWords() : v{} {
+        for (uint32_t& x : v) x = kNoSlot;
+    }
+    uint32_t& operator[](uint32_t s) { return v[s]; }
+    const uint32_t& operator[](uint32_t s) const { return v[s]; }
+    const uint32_t* begin() const { return v; }
+    const uint32_t* end() const { return v + kLinkStages; }
+};
+
+constexpr uint32_t kStages = static_cast<uint32_t>(Stage::kTessEval) + 1u;
 constexpr uint32_t kMaxCaptureBuffers = 4; // of transform feedback
 // Varying vec4s, which always fit the IR I/O slots next to the vertex outputs not counted as varyings
 // (position, point size, three clip and cull distance vectors, front and back colours, fog coordinate)
@@ -81,14 +97,20 @@ struct Options {
     uint32_t max_dual_source_draw_buffers = 0; // GL_ARB_blend_func_extended
     uint32_t max_geometry_vertices = 256, max_geometry_components = 1024; // gl_MaxGeometryOutputVertices, total components
     int32_t min_texel_offset = -8, max_texel_offset = 7;
+    // GL_ARB_tessellation_shader; vec4s without the built-in variables
+    bool tessellation = false;
+    uint32_t max_patch_vertices = 32, max_tess_level = 64, max_patch_vec4s = 30, max_control_vec4s = 1024;
+    uint32_t max_control_texture_units = 16, max_eval_texture_units = 16;
+    bool gpu_shader5 = false; // GL_ARB_gpu_shader5
+    uint32_t max_geometry_invocations = 32, max_vertex_streams = 4;
     bool tex_offsets = false; // the driver takes constant texel offsets in ir::Inst::offset (else coordinate shifts)
-    // Writable memory. Per-stage limits are indexed by Stage (vertex, fragment, compute, geometry).
+    // Writable memory. Per-stage limits are indexed by Stage.
     // GL_ARB_shader_storage_buffer_object, GL_ARB_shader_atomic_counters and _ops, GL_ARB_shader_image_load_store and _size
     bool storage_buffers = false, atomic_counters = false, images = false;
-    uint32_t max_storage_blocks[4] = {}, max_combined_storage_blocks = 0, max_storage_bindings = 0, max_storage_block_size = 0;
-    uint32_t max_counter_buffers[4] = {}, max_combined_counter_buffers = 0, max_counters[4] = {}, max_combined_counters = 0;
+    uint32_t max_storage_blocks[kStages] = {}, max_combined_storage_blocks = 0, max_storage_bindings = 0, max_storage_block_size = 0;
+    uint32_t max_counter_buffers[kStages] = {}, max_combined_counter_buffers = 0, max_counters[kStages] = {}, max_combined_counters = 0;
     uint32_t max_counter_bindings = 0, max_counter_buffer_size = 0;
-    uint32_t max_images[4] = {}, max_combined_images = 0, max_image_units = 0, max_shader_outputs = 0;
+    uint32_t max_images[kStages] = {}, max_combined_images = 0, max_image_units = 0, max_shader_outputs = 0;
     // GL_ARB_compute_shader
     bool compute = false;
     uint32_t max_group_count[3] = {}, max_group_size[3] = {}, max_group_invocations = 0, max_shared_bytes = 0;
@@ -99,7 +121,7 @@ struct Options {
 inline uint32_t stage_uniform_components(const Options& o) { return o.max_uniform_vec4s * 4; }
 
 // Uniform blocks of a program (GL_MAX_COMBINED_UNIFORM_BLOCKS): those of every stage
-inline uint32_t combined_blocks(const Options& o) { return o.max_stage_blocks * (o.max_version >= 150 ? kLinkStages : 2u); }
+inline uint32_t combined_blocks(const Options& o) { return o.max_stage_blocks * ((o.max_version >= 150 ? 3u : 2u) + (o.tessellation ? 2u : 0u)); }
 
 // GL type enums as returned by glGetActiveUniform / glGetActiveAttrib
 enum class GlType : uint32_t {
@@ -149,6 +171,9 @@ struct Block;
 struct IoBlock;
 } // namespace detail
 
+// Layout qualifiers of evaluation shaders
+constexpr uint8_t kTessDomain = 1, kTessSpacing = 2, kTessWinding = 4;
+
 // Shader flags
 constexpr uint32_t kShDiscard = 1u << 0, kShFragDepth = 1u << 1, kShFragColor = 1u << 2, kShFragData = 1u << 3,
                    kShInvariantAll = 1u << 4, // #pragma STDGL invariant(all)
@@ -158,7 +183,8 @@ constexpr uint32_t kShDiscard = 1u << 0, kShFragDepth = 1u << 1, kShFragColor = 
                    kShUpperLeft = 1u << 8, kShPixelInteger = 1u << 9, // layout qualifiers of gl_FragCoord
                    kShEarlyTests = 1u << 10,  // layout(early_fragment_tests) in
                    kShBufLength = 1u << 11, kShImageSize = 1u << 12, // length() of runtime-sized arrays, imageSize()
-                   kShNoSize = 1u << 13; // a storage block array that is not the last member has no size
+                   kShNoSize = 1u << 13, // a storage block array that is not the last member has no size
+                   kShStreams = 1u << 14, kShBadStream = 1u << 15; // emits to a vertex stream other than 0, beyond the limit
 
 // A compiled shader: log plus the checked AST link() consumes. Move-only.
 struct Shader {
@@ -188,10 +214,16 @@ struct Shader {
     // Layout qualifiers of a geometry shader
     bool gs_has_in = false, gs_has_out = false;
     GsPrim gs_in = GsPrim::kPoints, gs_out = GsPrim::kPoints;
-    uint32_t gs_max_vertices = kNoSlot;
+    uint32_t gs_max_vertices = kNoSlot, gs_invocations = kNoSlot;
+    // Layout qualifiers of the tessellation stages; tess_set: kTess* declared by an evaluation shader
+    uint32_t patch_vertices = kNoSlot;
+    uint8_t tess_set = 0;
+    Domain domain = Domain::kTriangles;
+    Spacing spacing = Spacing::kEqual;
+    bool ccw = true, point_mode = false;
     uint32_t local_size[3] = {0, 0, 0}; // of a compute shader, 0 without a layout qualifier
     uint32_t xfb_stride[kMaxCaptureBuffers] = {kNoSlot, kNoSlot, kNoSlot, kNoSlot}; // layout(xfb_stride)
-    // gl_PerVertex of the outputs (0) and geometry shader inputs (1): members of a redeclaration, used without one
+    // gl_PerVertex of the outputs (0) and of inputs with an element per vertex (1): members of a redeclaration, used without one
     uint32_t per_vertex[2] = {0, 0};
     bool per_vertex_bare[2] = {false, false};
     uint32_t prelude_syms = 0; // symbols [0, prelude_syms) are built-in
@@ -222,7 +254,7 @@ struct Uniform {
     bool is_array = false;
     // First word in each stage's constant buffer, kNoSlot if the stage does not use it and for samplers;
     // element k, column c, row r at offset[stage] + (k * cols + c) * 4 + r
-    uint32_t offset[kLinkStages] = {kNoSlot, kNoSlot, kNoSlot};
+    StageWords offset;
     uint8_t cols = 1, rows = 1; // matrix columns (slots per element) and components per slot
     uint32_t sampler = kNoSlot; // first sampler index (element k uses sampler + k)
     uint32_t location = kNoSlot; // first index into Program::locations, none for built-ins and block members
@@ -312,6 +344,7 @@ struct CaptureDecl {
     Sem sem = Sem::kGeneric;
     uint8_t index = 0, first = 0, count = 0, buffer = 0;
     uint16_t offset = 0; // bytes from the start of the vertex
+    uint8_t stream = 0, unused = 0; // vertex stream, the same for all of a buffer
 };
 
 // Varying at the interface of a separable program to another one
@@ -320,6 +353,7 @@ struct IoVar {
     uint32_t location = kNoSlot;
     uint8_t component = 0;
     uint32_t slot = 0, slots = 1; // Sem::kGeneric indices
+    bool patch = false;           // Sem::kPatch indices instead
 };
 
 // Active input of a program's first stage or output of its last one, one per basic type or array of it
@@ -330,7 +364,7 @@ struct Resource {
     uint32_t location = kNoSlot; // none for built-ins and variables of inner interfaces without a layout qualifier
     uint32_t step = 0;           // locations from one array element to the next
     uint8_t component = 0, index = 0, stages = 0;
-    bool is_array = false, builtin = false;
+    bool is_array = false, builtin = false, patch = false;
 };
 
 struct SamplerUnit {
@@ -355,8 +389,13 @@ constexpr uint32_t kPrgPointSize = 1u << 0, kPrgClipVertex = 1u << 1, kPrgDiscar
 struct Program {
     bool ok = false;
     bool compute = false;        // vs is a compute shader, the program's only stage with the index 0 of per-stage arrays
-    Module vs, fs, gs;           // validated IR
-    bool has_gs = false;
+    Module vs, fs, gs, tc, te;   // validated IR
+    bool has_gs = false, has_tc = false, has_te = false;
+    Module& stage(uint32_t s) { return s == kLinkVertex ? vs : s == kLinkFragment ? fs : s == kLinkGeometry ? gs : s == kLinkControl ? tc : te; }
+    const Module& stage(uint32_t s) const { return const_cast<Program*>(this)->stage(s); }
+    bool has(uint32_t s) const { return s <= kLinkFragment ? !s || !compute : s == kLinkGeometry ? has_gs : s == kLinkControl ? has_tc : has_te; }
+    // The stage whose primitives are rasterized
+    uint32_t last() const { return has_gs ? kLinkGeometry : has_te ? kLinkEval : has_tc ? kLinkControl : kLinkVertex; }
     Vec<char> strings;           // NUL-terminated names referenced by offset
     Vec<Uniform> uniforms;       // one entry per uniform leaf (struct members flattened)
     uint32_t active_uniforms = 0; // those before it; the rest belong to fixed-function stand-ins only or are draw parameters
@@ -374,11 +413,11 @@ struct Program {
     bool capture_separate = false;
     Vec<uint32_t> defaults[kLinkStages];   // initial constant buffer image per stage, 4 lanes per vec4 slot
     uint32_t uniform_vec4s[kLinkStages] = {}; // constant buffer size per stage in vec4 slots
-    uint32_t spare[kLinkStages] = {kNoSlot, kNoSlot, kNoSlot}; // word of a component no uniform uses, per stage (kNoSlot: none)
+    StageWords spare; // word of a component no uniform uses, per stage (kNoSlot: none)
     // First of the vec4 slots libGL fills with (LOD bias, min, max, 0), one per sampler of the stage's IR
-    uint32_t sampler_lod[kLinkStages] = {kNoSlot, kNoSlot, kNoSlot};
+    StageWords sampler_lod;
     // The same for a word per storage buffer with the bytes bound, and a vec4 per image with the result of imageSize()
-    uint32_t sbuf_size[kLinkStages] = {kNoSlot, kNoSlot, kNoSlot}, image_size[kLinkStages] = {kNoSlot, kNoSlot, kNoSlot};
+    StageWords sbuf_size, image_size;
     uint32_t varying_vec4s = 0;  // user varying slots
     uint32_t color_outputs = 0;  // bit n: FS writes color output n
     uint32_t int_outputs = 0;    // bit n: color output n holds signed or unsigned integers
@@ -393,16 +432,17 @@ struct Program {
     const char* str(uint32_t off) const { return strings.data() + off; }
 };
 
-// Links one vertex and one fragment shader with an optional geometry shader between them; returns out.ok. binds are glBindAttribLocation pairs,
+// Links one vertex and one fragment shader with optional tessellation and geometry shaders between them; returns out.ok. binds are glBindAttribLocation pairs,
 // frag glBindFragDataLocation pairs, capture the varyings of glTransformFeedbackVaryings. A separable program
 // (GL_ARB_separate_shader_objects) keeps the interface of the stages that fixed-function stand-ins replace.
 bool link(const Shader& vs, const Shader& fs, const AttribBinding* binds, size_t nbinds, Program& out,
-          const AttribBinding* frag = nullptr, size_t nfrag = 0, const Capture& capture = {}, const Shader* gs = nullptr, bool separable = false);
+          const AttribBinding* frag = nullptr, size_t nfrag = 0, const Capture& capture = {}, const Shader* gs = nullptr, bool separable = false,
+          const Shader* tc = nullptr, const Shader* te = nullptr);
 
 // Links a compute shader
 bool link_compute(const Shader& cs, Program& out, bool separable = false);
 
-// Combines the stages of linked separable programs, src per stage (null: no geometry shader), into one that draws:
+// Combines the stages of linked separable programs, src per stage (null: without the optional ones), into one that draws:
 // inputs are renumbered to the outputs of the stage before them. Uniforms, samplers and blocks of every distinct
 // program follow each other in stage order and keep their places in the stages' constant buffers.
 bool join(const Program* const (&src)[kLinkStages], Program& out);

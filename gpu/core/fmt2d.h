@@ -62,4 +62,16 @@ constexpr uint32_t fmt2d_pack_rgb(abi::Fmt2d f, uint32_t rgb) {
     return ch(rgb >> 16, i.r) | ch(rgb >> 8, i.g) | ch(rgb, i.b);
 }
 
+// The colour bits of a pixel word as 0x00RRGGBB, each channel the 8-bit value nearest to it: a GPU that converts
+// it back, rounding or through 8 bits truncated, writes the same bits.
+constexpr uint32_t fmt2d_expand_rgb(abi::Fmt2d f, uint32_t px) {
+    const Fmt2dInfo& i = fmt2d(f);
+    if (!i.r.bits) return px & 0xffu;
+    auto ch = [px](Chan2d c, uint32_t at) {
+        const uint32_t max = (1u << c.bits) - 1u;
+        return ((px >> c.shift & max) * 255u + max / 2u) / max << at;
+    };
+    return ch(i.r, 16) | ch(i.g, 8) | ch(i.b, 0);
+}
+
 } // namespace gpu

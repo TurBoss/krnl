@@ -353,6 +353,8 @@ constexpr uint32_t  kPm4DispatchIndirect        = 0x16u;
 constexpr uint32_t  kPm4PfpSyncMe               = 0x42u;
 constexpr uint32_t  kPm4ShaderTypeCompute       = 1u << 1; // type 3 header SHADER_TYPE of compute packets
 constexpr uint32_t  kEventCsPartialFlush        = 7u;
+constexpr uint32_t  kEventFlushAndInvCbMeta     = 46u; // EVENT_INDEX 0
+constexpr uint32_t  kEventFlushAndInvDbMeta     = 44u; // EVENT_INDEX 0
 
 // VGT Primitive Types
 constexpr uint32_t  kVgtPrimPointList           = 1u;
@@ -512,6 +514,14 @@ inline bool gcn_zs_layout(gpu::pipe::PipeFmt fmt, uint32_t width, uint32_t heigh
     const uint32_t bpp = fmt == gpu::pipe::PipeFmt::kZ16Unorm ? 2u : fmt == gpu::pipe::PipeFmt::kZ32FloatS8X24Uint ? 8u : 4u;
     return gcn_zs_level(fmt, pitch / bpp > width ? pitch / bpp : width, height, 1u, 0u, o);
 }
+
+// HTILE of a depth level 0 in the DB's 1D tile mode as addrlib computes it for radeonsi on GFX6-8 (not TC-compatible,
+// useHtileSliceAlign): a dword per 8x8 tile over pitch and rows aligned to the cache shape of the tile mode's pipes,
+// slices aligned to 2 KiB x the chip's pipes, the base to interleave x pipes (gcn_tiling.cc)
+struct GcnHtile {
+    uint64_t slice = 0, bytes = 0;
+    uint32_t align = 0;
+};
 
 constexpr uint32_t  kGcnTileLinearAligned       = 8u; // GB_TILE_MODE8: ARRAY_LINEAR_ALIGNED
 constexpr uint32_t  kGcnTileLinearGeneral       = 9u; // GB_TILE_MODE9: the driver's ARRAY_LINEAR_GENERAL
@@ -691,13 +701,30 @@ struct GcnQSlot {
     uint64_t off = 0;
     uint32_t seq = 0;
 };
-constexpr uint32_t  kGcnMetaShaders             = 17u; // internal clear, blit and compute shaders (gcn_pipe.cc)
+constexpr uint32_t  kGcnMetaShaders             = 18u; // internal clear, blit and compute shaders (gcn_pipe.cc)
 
 // A depth surface the DB has held in its layout (GcnZsLayout), for reads by vram offset (hw_read_rect)
 struct GcnZsSeen {
     uint64_t vram = 0;
     gpu::pipe::PipeFmt fmt = gpu::pipe::PipeFmt::kNone;
     uint32_t width = 0, height = 0, pitch = 0;
+};
+
+// A fast-cleared level 0 of a colour chain (level 0 of surf, all layers): CMASK says cleared to the words
+struct GcnFastClear {
+    gpu::pipe::Surface surf;
+    uint32_t words[2] = {};
+};
+
+// Depth level 0 with HTILE (level 0 of surf, all slices): its HTILE at off from the BO start, slice bytes per layer;
+// the DB_DEPTH_CLEAR and DB_STENCIL_CLEAR of its cleared tiles; dirty: drawn since the last decompress
+struct GcnHiz {
+    gpu::pipe::Surface surf;
+    uint64_t off = 0, slice = 0;
+    uint32_t slices = 0;
+    float zclear = 1.0f;
+    uint8_t sclear = 0;
+    bool dirty = false;
 };
 
 // System pages of a hw_sys_take BO at GART offset off (like a VRAM offset)
@@ -752,8 +779,12 @@ struct GcnDev {
     uint32_t     vb_write_off = 0;
     uint32_t     vb_hold = 0;      // draws being built: gcn_wait_idle keeps their pool allocations
     bool         tex_2d = true;    // compressed textures in 2D_TILED_THIN1 where radeonsi picks it, else 1D
-    bool         upload_gpu = true; // texture uploads by CP DMA and image_store, else CPU copies after an idle wait
+    bool         upload_gpu = true; // texture uploads and tiled reads on the GPU, else CPU copies and detiling
     bool         ring_write = true; // pipe_write in ring order (WRITE_DATA, staged CP DMA), else CPU copies after an idle wait
+    bool         fast_clear = true; // CMASK fast clears of tiled level 0 (new textures), else clear draws
+    bool         cb_eliminate = false; // the next draws run CB_ELIMINATE_FAST_CLEAR
+    bool         hiz = true;        // HTILE (HiZ, fast depth clears) on single-sampled depth level 0 (new binds)
+    bool         db_decompress = false; // the next draws decompress the bound depth in place
     uint32_t     shader_vram_off = 0;
     uintptr_t    shader_va = 0;
     uint32_t     mono_vram_off = 0;
@@ -796,6 +827,10 @@ struct GcnDev {
     gpu::pipe::State*   meta_st = nullptr;              // state of internal rectangle draws
     gpu::pipe::State*   up_st = nullptr;                // state of texture upload dispatches, apart from meta_st
     gpu::Vec<GcnZsSeen> zs_seen;                        // DB layout depth surfaces by vram offset
+    gpu::Vec<GcnFastClear> fc;                          // fast-cleared level 0s awaiting elimination
+    gpu::pipe::State*   fce_st = nullptr;               // state of fast clear eliminate draws, apart from meta_st
+    gpu::Vec<GcnHiz>    hz;                             // depth level 0s with HTILE
+    gpu::pipe::State*   hz_st = nullptr;                // state of depth decompress draws, apart from meta_st
 
     int32_t      cur_x = 0;
     int32_t      cur_y = 0;
@@ -930,6 +965,7 @@ uint32_t gcn_macrotile_mode(const GcnDev* d, uint32_t index);
 bool     gcn_tile_programmed(const GcnDev* d, uint32_t index);
 // DB_DEPTH_INFO of DB surfaces (CIK / VI; 0 on SI, which takes the tile mode index)
 uint32_t gcn_db_depth_info(const GcnDev* d);
+bool gcn_db_htile(const GcnDev* d, uint32_t pitch_px, uint32_t height_px, uint32_t slices, GcnHtile& h);
 
 // One 2D_TILED_THIN1 surface level of CIK / VI (multisampled targets): the GB_TILE_MODE index and its macro tile
 // mode, pitch and height in pixels padded to whole macro tiles, the base alignment and bytes per slice

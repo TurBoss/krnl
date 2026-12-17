@@ -176,6 +176,8 @@ per command. Larger payloads corrupted terminal text on HD 3000. Wider rows use 
 - Compute shaders run through the media pipeline (`render_compute.cc`): `MEDIA_VFE_STATE`, push constants by `MEDIA_CURBE_LOAD`,
   `GPGPU_WALKER`, shared memory in an L3 partition. Images are raw buffers (`HwCaps::raw_images`), as there are no typed
   reads but of 32 bit formats; the program packs and unpacks the texels.
+- The counts of an indirect dispatch must not be 0 (Haswell PRM volume 7, "MMIO Registers for GPGPU Indirect Dispatch"). With
+  0 x 5 x 5 groups the render engine of a Surface Pro 3 did not get done within minutes. A predicate skips such a walker.
 - Without a geometry shader the hardware counts the triangles of quads and polygons in `gl_PrimitiveID`
   (`HwCaps::polygon_ids`); a fragment program variant shifts the id.
 - `gather4` cannot select green of R32G32 surfaces. Programs gather from surfaces of their own (`kBtGather`) with the format

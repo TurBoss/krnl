@@ -287,6 +287,7 @@ bool query(const Res& r, GLenum pname, int64_t& v) {
     case GL_FILTER: return full(r.image() && r.base != GL_STENCIL_INDEX && fmt_can(r.store, abi::kFmtCapFilter));
     case GL_VERTEX_TEXTURE: return full(!r.rbo() && (g.pipe_caps.features & abi::kPipeFeatVsTexture) && g.pipe_caps.max_vs_units);
     case GL_GEOMETRY_TEXTURE: return full(!r.rbo() && gs_ok());
+    case GL_TESS_CONTROL_TEXTURE: case GL_TESS_EVALUATION_TEXTURE: return full(!r.rbo() && tess_ok() && g.pipe_caps.max_vs_units);
     case GL_FRAGMENT_TEXTURE: return full(!r.rbo());
     case GL_TEXTURE_SHADOW: return full(r.image() && r.depth());
     case GL_TEXTURE_GATHER: return full(gathers(r));
@@ -299,8 +300,8 @@ bool query(const Res& r, GLenum pname, int64_t& v) {
     case GL_IMAGE_PIXEL_FORMAT: return num(img, pixel_param(r, false));
     case GL_IMAGE_PIXEL_TYPE: return num(img, pixel_param(r, true));
     case GL_IMAGE_FORMAT_COMPATIBILITY_TYPE: return num(images_ok() && !r.rbo(), GL_IMAGE_FORMAT_COMPATIBILITY_BY_SIZE);
-    // Without shaders of these stages or defined feedback loops
-    case GL_TESS_CONTROL_TEXTURE: case GL_TESS_EVALUATION_TEXTURE: case GL_SIMULTANEOUS_TEXTURE_AND_DEPTH_TEST:
+    // Without defined feedback loops
+    case GL_SIMULTANEOUS_TEXTURE_AND_DEPTH_TEST:
     case GL_SIMULTANEOUS_TEXTURE_AND_STENCIL_TEST: case GL_SIMULTANEOUS_TEXTURE_AND_DEPTH_WRITE:
     case GL_SIMULTANEOUS_TEXTURE_AND_STENCIL_WRITE:
         return v = GL_NONE, true;
