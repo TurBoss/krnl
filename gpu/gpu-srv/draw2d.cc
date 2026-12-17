@@ -808,7 +808,8 @@ int32_t fill_fmt(fb::FbDev* dev, const Surf& d, uint32_t x, uint32_t y, uint32_t
     Quad q;
     q.x = x, q.y = y, q.w = w, q.h = h;
     Paint p;
-    p.color = d.info().r.bits ? (rgb & 0xffffffu) | a : rgb << 24;
+    // the packed colour, so the draw writes the bits of the CPU fill; alpha bits are cleared unless kept
+    p.color = d.info().r.bits ? fmt2d_expand_rgb(d.fmt, px) | a : rgb << 24;
     const Region dr{x, y, x + w, y + h};
     const int32_t r = composite_pipe(dev, d, p, {}, {}, &q, 1, dr);
     if (r != kCpuPath) return ++g_2d_hw, tiled_rc(d, r);
@@ -942,6 +943,8 @@ int32_t mono_1bpp(fb::FbDev* dev, const Surf& d, uint32_t x, uint32_t y, uint32_
                               static_cast<size_t>(len))) {
         return ++g_2d_hw, 0;
     }
+    // draws write the bits of the CPU path (fill_fmt)
+    if (d.info().r.bits) fg = fmt2d_expand_rgb(d.fmt, fmt2d_pack_rgb(d.fmt, fg)), bg = fmt2d_expand_rgb(d.fmt, fmt2d_pack_rgb(d.fmt, bg));
     // one glyph of a system memory atlas; destination alpha bits are cleared like kFillRect does
     Surf a;
     a.v.cpu = const_cast<uint8_t*>(bits), a.v.size = len, a.v.width = w, a.v.height = h, a.v.pitch = w / 8;
