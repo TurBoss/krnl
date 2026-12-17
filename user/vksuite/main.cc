@@ -5602,6 +5602,96 @@ void test_graphics_stores() {
     free_image(rt), free_image(img), free_buffer(vb), free_buffer(fb);
 }
 
+// Two devices of one process are two gpu-srv clients: they draw in turn with objects of their own, then one is
+// destroyed and the other goes on
+void test_two_devices() {
+    g_test = "two-devices";
+    struct Side {
+        Ctx c;
+        Common g;
+        Img rt;
+        VkRenderPass rp = VK_NULL_HANDLE;
+        VkFramebuffer fb = VK_NULL_HANDLE;
+        VkPipeline p = VK_NULL_HANDLE;
+    };
+    const Ctx c0 = C;
+    const Common g0 = G;
+    Side s[2];
+    s[0].c = s[1].c = C, s[0].g = G;
+    const float prio = 1;
+    VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+    qci.queueCount = 1, qci.pQueuePriorities = &prio;
+    VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+    dci.queueCreateInfoCount = 1, dci.pQueueCreateInfos = &qci;
+    if (!check_vk(vkCreateDevice(C.phys, &dci, nullptr, &s[1].c.dev), "a second vkCreateDevice")) return;
+    C = s[1].c;
+    vkGetDeviceQueue(C.dev, 0, 0, &C.queue);
+    VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    vkCreateCommandPool(C.dev, &cpci, nullptr, &C.pool);
+    VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    ai.commandPool = C.pool, ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, ai.commandBufferCount = 1;
+    vkAllocateCommandBuffers(C.dev, &ai, &C.cmd);
+    VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    vkCreateFence(C.dev, &fci, nullptr, &C.fence);
+    G = Common{};
+    G.color_vs = MODULE(kSpv_color_vert), G.color_fs = MODULE(kSpv_color_frag);
+    const VkPushConstantRange pcr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(PushBlock)};
+    VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    plci.pushConstantRangeCount = 1, plci.pPushConstantRanges = &pcr;
+    vkCreatePipelineLayout(C.dev, &plci, nullptr, &G.push_layout);
+    G.vb = make_buffer(64 * 6 * sizeof(Vtx), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+    s[1].c = C, s[1].g = G;
+    for (Side& d : s) {
+        C = d.c, G = d.g;
+        d.rt = make_image(kColorFmt, W, H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+        d.rp = make_pass(1, VK_FORMAT_UNDEFINED);
+        d.fb = make_fb(d.rp, &d.rt.view, 1);
+        PipeDesc pd;
+        pd.vs = G.color_vs, pd.fs = G.color_fs, pd.layout = G.push_layout, pd.rp = d.rp;
+        d.p = make_pipeline(pd);
+    }
+    // a quad of the side's colour over the left half of a cleared target, then its pixels
+    auto draw = [&](Side& d, uint32_t round, uint32_t i) {
+        C = d.c, G = d.g;
+        const float r = i ? 0.0f : 1.0f, g = round & 1 ? 1.0f : 0.0f;
+        quad(reinterpret_cast<Vtx*>(G.vb.map), -1, -1, 0, 1, r, g, 1.0f - r);
+        begin();
+        const VkClearValue cc = clear_color(0, 0, 0, 1);
+        begin_pass(d.rp, d.fb, &cc, 1);
+        vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, d.p);
+        bind_vb();
+        push(0, 0, 0, kWhite);
+        vkCmdDraw(C.cmd, 6, 1, 0, 0);
+        vkCmdEndRenderPass(C.cmd);
+        submit();
+        Rgba px[W * H];
+        readback(d.rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, px);
+        const uint8_t want_r = i ? 0 : 255, want_g = round & 1 ? 255 : 0;
+        return expect_px(px, W, 4, 4, {want_r, want_g, static_cast<uint8_t>(255 - want_r), 255}) &&
+               expect_px(px, W, 24, 4, {0, 0, 0, 255});
+    };
+    for (uint32_t round = 0; round < 3; ++round)
+        for (uint32_t i = 0; i < 2; ++i) draw(s[i], round, i);
+    auto release = [&](Side& d) {
+        C = d.c, G = d.g;
+        vkDestroyPipeline(C.dev, d.p, nullptr);
+        vkDestroyFramebuffer(C.dev, d.fb, nullptr);
+        vkDestroyRenderPass(C.dev, d.rp, nullptr);
+        free_image(d.rt);
+    };
+    release(s[1]);
+    free_buffer(G.vb);
+    vkDestroyPipelineLayout(C.dev, G.push_layout, nullptr);
+    vkDestroyShaderModule(C.dev, G.color_vs, nullptr), vkDestroyShaderModule(C.dev, G.color_fs, nullptr);
+    vkDestroyFence(C.dev, C.fence, nullptr);
+    vkDestroyCommandPool(C.dev, C.pool, nullptr);
+    vkDestroyDevice(C.dev, nullptr);
+    check(draw(s[0], 3, 0), "the first device draws after the second is gone");
+    release(s[0]);
+    C = c0, G = g0;
+}
+
 // Threads at once on one device: each creates buffers, memory, shader modules and pipelines, records copies in a
 // command buffer of its own pool and submits them (the queue under a lock, as Vulkan requires), then waits on its
 // fence while the others go on
@@ -6131,6 +6221,7 @@ extern "C" int main() { // krnl libc entry
         test_texture_units();
         test_graphics_stores();
         test_discard_stores();
+        test_two_devices();
         test_threads();
         shutdown();
     }

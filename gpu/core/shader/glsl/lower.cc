@@ -2108,7 +2108,7 @@ Val Lower::sample_unit(In in, const Type& rt, const Val* a) {
     const uint8_t mode = form & 3;
     Val extra[2];
     for (int i = 0; i < (mode == kTexGrad ? 2 : mode != kTexImplicit ? 1 : 0); ++i) extra[i] = plain(a[2 + i]);
-    const uint32_t oi = tex_offset_arg(in);
+    const uint32_t oi = tex_offset_arg(in, a[0].t.samp);
     Val off;
     if (oi) {
         off = a[mode == kTexBias ? 2 : oi];

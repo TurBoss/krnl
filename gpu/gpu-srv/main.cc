@@ -2336,8 +2336,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     i2c::clock_init(ring);  // calibrated delays for DDC bit-banging
 
     fb::FbDev* dev = fb::probe_fb(ring);
-    // descriptors of a server before this one should not name files of this one
-    g_next_fid = static_cast<uint32_t>(usr::clock_us(ring) % 0x7fff0000u) + 1u;
     if (dev) dev->vram_take = vram_take, dev->vram_give = vram_give, dev->mode_missing = gpusrv::mode_missing;
     if (dev) g_tile_scanout = dev->tile_scanout;
     if (dev) dev->gpu_reset = [](fb::FbDev* d, const fb::GpuReset& r) { g_work.reset(d, r), g_shared.reset(r); };
