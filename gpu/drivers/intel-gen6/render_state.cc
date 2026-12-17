@@ -450,7 +450,9 @@ bool emit_tables(const Render& r, Batch& b, const DrawSetup& s, StageState st[5]
         for (uint32_t i = st[k].nbt; i < kFullTable; ++i) b.state[st[k].bt / 4 + i] = null_ss;
         return scratch_surface(r, b, h->prog, k, st[k]);
     };
-    if (!scratch(s.vs, kScratchVs) || !scratch(s.fs, kScratchFs) || !scratch(s.gs, kScratchGs) || !scratch(s.tcs, kScratchHs) || !scratch(s.tes, kScratchDs)) return false;
+    if (!scratch(s.vs, kScratchVs) || !scratch(s.fs, kScratchFs) || !scratch(s.gs, kScratchGs) ||
+        (s.tes && (!scratch(s.tcs, kScratchHs) || !scratch(s.tes, kScratchDs))))
+        return false;
     T3DSTATE_BINDING_TABLE_POINTERS_VS bv;
     bv.PointertoVSBindingTable = st[0].bt;
     put_cmd(b, bv);
