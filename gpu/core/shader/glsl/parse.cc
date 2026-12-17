@@ -2433,7 +2433,7 @@ void Parser::io_block(const Quals& q) {
         sh.io_blocks.push(b);
         for (Symbol& m : mem) {
             Str full;
-            full << bs << '.' << sh.names.str(m.io_name);
+            full << sh.names.str(b.name) << '.' << sh.names.str(m.io_name); // intern() may move the names
             m.name = sh.names.intern(full.c_str(), full.v.size()), m.io_block = id;
             m.type = m.type.wrap(b.arr);
             sh.syms.push(m);
