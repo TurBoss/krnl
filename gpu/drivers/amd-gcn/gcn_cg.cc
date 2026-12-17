@@ -269,7 +269,8 @@ struct Cg {
     uint32_t r_gs2vs = kNone, r_wave = kNone, r_esgs = kNone, r_gsvs = kNone, r_cnt = kNone;
     Vec<int32_t> gs_slot;
     // FS: parameter of each input (-1: none), copies of the barycentrics (i, j) of each kind (perspective, linear)
-    // and location (sample, center, centroid), the FragCoord.y scale, FRONT_FACE (two-sided colours)
+    // and location (sample, center, centroid), the FragCoord.y scale, FRONT_FACE (two-sided colours; a float,
+    // positive on front faces with FRONT_FACE_ALL_BITS 0, as ACO compares it)
     Vec<int32_t> in_param;
     uint32_t ij[2][3][2];
     uint32_t r_yscale = kNone, r_face = kNone;
@@ -1981,7 +1982,7 @@ bool Cg::emit_interp(const S::Inst& ins) {
         if (r_face != kNone && io.sem == S::Sem::kColor) { // two-sided: the back colour in the next parameter
             const Opd b = tv(), f = tv(), front = R(vreg(Rc::kS, 2, 2));
             intrp(b, static_cast<uint32_t>(p) + 1u, ch, bi, bj);
-            valu(VOp::kCmpNeU, front, H(kInl0), R(r_face));
+            valu(VOp::kCmpLtF, front, H(kInl0), R(r_face));
             valu(VOp::kCndmask, f, b, v, front);
             write(c, f, d.sat);
             continue;
@@ -3003,8 +3004,29 @@ struct Enc {
                 ++seen;
             }
         }
+        // exports (and SI buffer stores) read their VGPRs after issue: writes to them wait for expcnt(0) first
+        uint64_t exp_busy[4] = {};
+        auto busy_range = [&](const Opd& o, bool set) {
+            if (o.k != Opd::kReg || g.regs[o.v].rc != Rc::kV) return false;
+            const uint32_t first = static_cast<uint32_t>(a.phys[o.v]), last = first + g.regs[o.v].size;
+            bool hit = false;
+            for (uint32_t r = first; r < last && r < 256u; ++r) {
+                hit |= exp_busy[r >> 6] >> (r & 63u) & 1u;
+                if (set) exp_busy[r >> 6] |= 1ull << (r & 63u);
+            }
+            return hit;
+        };
         for (uint32_t i = 0; i < n; ++i) {
             wfirst[i] = static_cast<uint32_t>(words.size());
+            const MInst& mi = g.code[i];
+            const bool any = exp_busy[0] | exp_busy[1] | exp_busy[2] | exp_busy[3];
+            if (any && (mi.k == Mk::kLabel || mi.k == Mk::kBranch || (mi.k != Mk::kExp && busy_range(mi.d, false)))) {
+                words.push(0xBF8C0000u | 0x0F0Fu); // s_waitcnt expcnt(0)
+                exp_busy[0] = exp_busy[1] = exp_busy[2] = exp_busy[3] = 0;
+            }
+            if (mi.k == Mk::kExp)
+                for (uint8_t k = 0; k < 4; ++k) busy_range(mi.s[k], true);
+            if (mi.k == Mk::kMubuf && (mi.fl & kFStore) && g.gen == GcnGen::kSi) busy_range(mi.s[0], true);
             if (!encode(g.code[i])) return false;
             if (nop_after[i]) words.push(0xBF800000u | 4u); // s_nop 4
             wcount[i] = static_cast<uint32_t>(words.size()) - wfirst[i];
@@ -3348,7 +3370,8 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
         const uint8_t stip = opts.raster & kGcnFsStipple;
         auto varying = [](S::Sem v) {
             return v == S::Sem::kGeneric || v == S::Sem::kColor || v == S::Sem::kTexCoord || v == S::Sem::kFog ||
-                   v == S::Sem::kPointCoord || v == S::Sem::kPrimitiveId || v == S::Sem::kLayer;
+                   v == S::Sem::kPointCoord || v == S::Sem::kPrimitiveId || v == S::Sem::kLayer ||
+                   v == S::Sem::kClipDist || v == S::Sem::kCullDist;
         };
         // primitive id and layer: integer parameters of the GS copy shader, flat; point coordinates interpolate
         auto flat_in = [](const S::Io& in) {
@@ -3429,9 +3452,9 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
             g.valu(VOp::kAnd, b1, H(128u + 1u), bit);
             const Opd gap = R(g.vreg(Rc::kS, 2, 2));
             g.valu(VOp::kCmpEqU, gap, H(kInl0), b1);
-            if (stip != kGcnFsStipple) { // one face fills: front where FRONT_FACE is not 0
+            if (stip != kGcnFsStipple) { // one face fills: front where FRONT_FACE is positive
                 const Opd face = R(g.vreg(Rc::kS, 2, 2));
-                g.valu(VOp::kCmpNeU, face, H(kInl0), R(g.fixed(Rc::kV, ff)));
+                g.valu(VOp::kCmpLtF, face, H(kInl0), R(g.fixed(Rc::kV, ff)));
                 g.sop2(stip == kGcnFsStippleFront ? kSAndB64 : kSAndn2B64, gap, gap, face);
             }
             g.has_kill_or_ret = true;
@@ -3463,7 +3486,7 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
                 continue;
             }
             if (in.sem == S::Sem::kFrontFace) {
-                g.valu(VOp::kCmpNeU, H(kVcc), H(kInl0), R(g.fixed(Rc::kV, ff)));
+                g.valu(VOp::kCmpLtF, H(kVcc), H(kInl0), R(g.fixed(Rc::kV, ff)));
                 g.valu(VOp::kCndmask, R(g.io_reg(g.in_vr, i, 0)), H(kInl0), H(193u), H(kVcc));
                 zero(1);
                 continue;
@@ -3501,7 +3524,7 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
                     if (param >= GcnPipeShader::kMaxParams) return false;
                     out_meta.varyings[param] = {S::Sem::kBackColor, in.index, in.interp};
                     const Opd face = R(g.vreg(Rc::kS, 2, 2));
-                    g.valu(VOp::kCmpNeU, face, H(kInl0), R(g.fixed(Rc::kV, ff)));
+                    g.valu(VOp::kCmpLtF, face, H(kInl0), R(g.fixed(Rc::kV, ff)));
                     for (uint8_t c = 0; c < 4; ++c) {
                         const Opd b = g.tv();
                         g.intrp(b, param, c, flat ? Opd{} : ij_of(in, 0), flat ? Opd{} : ij_of(in, 1));
@@ -3557,7 +3580,7 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
         g.sopp(kPWait, 0x0F70u);
         g.gs_msg(kMsgGsDone);
     } else if (g.vs) {
-        int32_t pos_idx = -1, psize_idx = -1, layer_idx = -1, clip_idx[2] = {-1, -1};
+        int32_t pos_idx = -1, psize_idx = -1, layer_idx = -1, clip_idx[2] = {-1, -1}, cull_idx[2] = {-1, -1};
         uint32_t params = 0;
         auto outv = [&](uint32_t o, uint8_t c) { return R(g.io_reg(g.out_vr, o, c)); };
         // Stream output (radeonsi's legacy streamout): lanes below the VGT's vertex count store their captured
@@ -3605,9 +3628,12 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
             } else if (o.sem == S::Sem::kClipDist && o.index < 2u) {
                 clip_idx[o.index] = static_cast<int32_t>(i);
                 out_meta.clip_dist_mask |= static_cast<uint8_t>(0xFu << (o.index * 4u));
-            } else if (o.sem == S::Sem::kGeneric || o.sem == S::Sem::kColor || o.sem == S::Sem::kTexCoord ||
-                       o.sem == S::Sem::kFog || o.sem == S::Sem::kBackColor || o.sem == S::Sem::kPrimitiveId ||
-                       o.sem == S::Sem::kLayer) {
+            } else if (o.sem == S::Sem::kCullDist && o.index < 2u) {
+                cull_idx[o.index] = static_cast<int32_t>(i);
+            }
+            if (o.sem == S::Sem::kGeneric || o.sem == S::Sem::kColor || o.sem == S::Sem::kTexCoord ||
+                o.sem == S::Sem::kFog || o.sem == S::Sem::kBackColor || o.sem == S::Sem::kPrimitiveId ||
+                o.sem == S::Sem::kLayer) {
                 if (o.sem == S::Sem::kLayer) layer_idx = static_cast<int32_t>(i), out_meta.writes_layer = true;
                 if (params >= GcnPipeShader::kMaxParams) return false;
                 out_meta.varyings[params] = {o.sem, o.index, o.interp};
@@ -3623,6 +3649,14 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
             const Opd v[4] = {R(g.r_vsprim), {}, {}, {}};
             g.exp(static_cast<uint8_t>(32u + params++), v, 0x1, 0); // .x, an integer
         }
+        // distances also as parameters for fragment shaders that read them, while parameters are left
+        for (uint32_t i = 0; i < n_out && params < GcnPipeShader::kMaxParams; ++i) {
+            const S::Io& o = ir.outputs[i];
+            if (o.sem != S::Sem::kClipDist && o.sem != S::Sem::kCullDist) continue;
+            out_meta.varyings[params] = {o.sem, o.index, o.interp};
+            const Opd v[4] = {outv(i, 0), outv(i, 1), outv(i, 2), outv(i, 3)};
+            g.exp(static_cast<uint8_t>(32u + params++), v, 0xF, 0);
+        }
         out_meta.num_params = params;
         // position vectors after POS0 come packed in the order the PA takes them: misc (point size x, layer z),
         // then clip distances 0..3 and 4..7 (radeonsi's VS_OUT_MISC_VEC_ENA, VS_OUT_CCDIST0/1_VEC_ENA)
@@ -3632,12 +3666,35 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
                               layer_idx >= 0 ? outv(static_cast<uint32_t>(layer_idx), 0) : Opd{}, {}};
             g.exp(static_cast<uint8_t>(12u + pos_n++), v, (psize_idx >= 0 ? 0x1u : 0u) | (layer_idx >= 0 ? 0x4u : 0u), 0);
         }
+        // the 8 distances of the PA: clip distance k in slot k, cull distances packed behind the written clip
+        // components (radeonsi's culldist_mask << num_clipdist)
+        Opd dist[8] = {};
         for (uint32_t c = 0; c < 2; ++c)
-            if (clip_idx[c] >= 0) {
-                const uint32_t o = static_cast<uint32_t>(clip_idx[c]);
-                const Opd v[4] = {outv(o, 0), outv(o, 1), outv(o, 2), outv(o, 3)};
-                g.exp(static_cast<uint8_t>(12u + pos_n++), v, 0xF, 0);
-            }
+            if (clip_idx[c] >= 0)
+                for (uint8_t k = 0; k < 4; ++k) dist[c * 4u + k] = outv(static_cast<uint32_t>(clip_idx[c]), k);
+        if (cull_idx[0] >= 0 || cull_idx[1] >= 0) {
+            uint32_t clip_n = 0;
+            for (uint32_t c = 0; c < 2; ++c)
+                if (clip_idx[c] >= 0) {
+                    const uint8_t m = ir.outputs[static_cast<uint32_t>(clip_idx[c])].mask & 0xFu;
+                    if (m) clip_n = c * 4u + (32u - static_cast<uint32_t>(__builtin_clz(m)));
+                }
+            out_meta.clip_dist_mask &= static_cast<uint8_t>((1u << clip_n) - 1u);
+            for (uint32_t c = 0; c < 2; ++c)
+                for (uint8_t k = 0; cull_idx[c] >= 0 && k < 4; ++k) {
+                    if (!(ir.outputs[static_cast<uint32_t>(cull_idx[c])].mask >> k & 1u)) continue;
+                    const uint32_t slot = clip_n + c * 4u + k;
+                    if (slot >= 8u) return false;
+                    dist[slot] = outv(static_cast<uint32_t>(cull_idx[c]), k);
+                    out_meta.cull_dist_mask |= static_cast<uint8_t>(1u << slot);
+                }
+        }
+        for (uint32_t c = 0; c < 2; ++c) {
+            const uint32_t m = ((out_meta.clip_dist_mask | out_meta.cull_dist_mask) >> (c * 4u)) & 0xFu;
+            if (!m) continue;
+            const Opd v[4] = {dist[c * 4u], dist[c * 4u + 1u], dist[c * 4u + 2u], dist[c * 4u + 3u]};
+            g.exp(static_cast<uint8_t>(12u + pos_n++), v, static_cast<uint8_t>(m), 0);
+        }
         out_meta.pos_exports = pos_n;
         const uint32_t o = static_cast<uint32_t>(pos_idx);
         const Opd v[4] = {outv(o, 0), outv(o, 1), outv(o, 2), outv(o, 3)};
