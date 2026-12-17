@@ -159,7 +159,6 @@ private:
     void mul_word(Opnd d, Opnd a, Opnd w);
     void imul(Opnd d, Opnd a, Opnd b);
     void idiv(Opnd d, Opnd a, Opnd b, bool sign, bool rem);
-    void f2int(Opnd d, Opnd x, bool sign);
     void quad_diff(Opnd d, Opnd s, uint32_t from, uint32_t to, bool sat);
     void alu(const gpu::shader::Inst& in, uint32_t c, Opnd d);
     void inst(const gpu::shader::Inst& in);
