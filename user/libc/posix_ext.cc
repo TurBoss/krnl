@@ -315,52 +315,6 @@ int nanosleep(const struct timespec* req, struct timespec* rem) {
     return 0;
 }
 
-struct tm* gmtime_r(const time_t* timep, struct tm* result) {
-    if (!result) return nullptr;
-    struct tm& out = *result;
-    const int64_t t = timep ? *timep : 0;
-    int64_t days = t / 86400;
-    int64_t rem = t % 86400;
-    if (rem < 0) { rem += 86400; --days; }
-    out.tm_hour = static_cast<int>(rem / 3600);
-    out.tm_min  = static_cast<int>((rem % 3600) / 60);
-    out.tm_sec  = static_cast<int>(rem % 60);
-    out.tm_wday = static_cast<int>((days + 4) % 7);
-    if (out.tm_wday < 0) out.tm_wday += 7;
-    int64_t z = days + 719468;
-    int64_t era = (z >= 0 ? z : z - 146096) / 146097;
-    unsigned doe = static_cast<unsigned>(z - era * 146097);
-    unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    int64_t y = static_cast<int64_t>(yoe) + era * 400;
-    unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    unsigned mp = (5 * doy + 2) / 153;
-    unsigned d = doy - (153 * mp + 2) / 5 + 1;
-    unsigned m = mp < 10 ? mp + 3 : mp - 9;
-    y += (m <= 2);
-    out.tm_year = static_cast<int>(y - 1900);
-    out.tm_mon  = static_cast<int>(m - 1);
-    out.tm_mday = static_cast<int>(d);
-    out.tm_yday = static_cast<int>(doy);
-    out.tm_isdst = 0;
-    return result;
-}
-
-struct tm* gmtime(const time_t* timep) {
-    static struct tm buf;
-    return gmtime_r(timep, &buf);
-}
-
-struct tm* localtime(const time_t* timep) { return gmtime(timep); }
-struct tm* localtime_r(const time_t* timep, struct tm* result) { return gmtime_r(timep, result); }
-
-size_t strftime(char* s, size_t max, const char* format, const struct tm* tm) {
-    if (!s || max == 0 || !format || !tm) return 0;
-    const int n = snprintf(s, max, "%04d-%02d-%02d %02d:%02d:%02d",
-                           tm->tm_year + 1900, tm->tm_mon + 1, tm->tm_mday,
-                           tm->tm_hour, tm->tm_min, tm->tm_sec);
-    return (n > 0) ? (static_cast<size_t>(n) < max ? static_cast<size_t>(n) : max - 1) : 0;
-}
-
 // POSIX misc
 int select(int nfds, fd_set* readfds, fd_set* writefds, fd_set* exceptfds, struct timeval* timeout) {
     int count = 0;

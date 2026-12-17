@@ -18,6 +18,22 @@ struct EventSink {
     void* ctx = nullptr;
 };
 
+struct KeyboardState {
+    // Track each side independently, even when the device repeats a key press.
+    uint8_t left = 0, right = 0;
+    bool ext_e0 = false;
+    uint8_t ext_e1_skip = 0;
+
+    void set_modifier(uint8_t mod, bool is_right, bool down) {
+        uint8_t& side = is_right ? right : left;
+        if (down) side |= mod;
+        else side &= static_cast<uint8_t>(~mod);
+    }
+
+    uint8_t modifiers() const { return left | right; }
+    void feed_set1(uint8_t sc, const EventSink& sink);
+};
+
 struct HidDev {
     const char* name = nullptr;
     bool hw_present = false;
