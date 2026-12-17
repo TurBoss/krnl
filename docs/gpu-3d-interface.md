@@ -44,8 +44,21 @@ makes framebuffers with the format incomplete. Vulkan's format properties follow
 `kFmtCapTexture` for `kS8Uint`, formats with depth and stencil have no `VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT`, because
 views may select either aspect; D16, X8_D24 and D32 stay sampled.
 
-Persistent maps (ARB_buffer_storage) are memory of the program. libGL compares it with the last state before each draw
-and sends what changed. Writes of the GPU are visible after a fence or glFinish.
+Buffer objects exist twice, in the program and on the GPU. libGL keeps the ranges that changed (`gpu/gl/gl_spans.h`) and
+sends them with the next command that reads the buffer. Persistent maps (ARB_buffer_storage) are memory of the program.
+libGL compares it with the last state before each draw and sends what changed. Writes of the GPU are visible after a
+fence or glFinish.
+
+### Vulkan submissions
+
+libvk records commands and sends them with vkQueueSubmit, which does not wait for the GPU:
+
+- Each submission ends with a fence query of the server. A submission with vkCmdWaitEvents is cut there; what follows is
+  sent when the host sets the event.
+- When the fence passes, libvk reads results back and then signals the VkFence, in the order of the submissions.
+- Mapped memory is memory of the program. `Memory::known` is what the GPU buffer holds. A submission sends the bytes that
+  the host changed, reading back takes only the bytes that the GPU changed, so both may write into the same memory object.
+- A command the server refuses makes the call return `VK_ERROR_UNKNOWN`, the device stays usable.
 
 ## Commands
 
