@@ -751,13 +751,20 @@ pass on the MacBook Air.
   from the first level 0 of a 2D array are copies of its size for the draw, colour as well (`fit_targets()`). Targets with
   several samples cannot be copied that way, such draws are refused.
 - The PRM allows separate stencil only together with hierarchical depth, and that only with separate stencil (volume 2 part 1,
-  3DSTATE_DEPTH_BUFFER). Neither has levels. So `zs_combined()` chooses once for each texture, from its format and size only, and
+  3DSTATE_DEPTH_BUFFER). Neither has levels. So `zs_combined()` chooses for each texture from its format and size, and
   `set hiz 0` turns hierarchical depth off just where no stencil depends on it.
+- A draw with a stencil test whose shader discards, writes depth or a sample mask, or has alpha to coverage, must not have
+  hierarchical depth. The PRM (volume 2 part 1, 7.5.3.3) says so for stepping A0 only. The HD 3000 of the MacBook Air
+  (revision 9) stopped in such draws as well, after some thousand of them, with only the HiZ unit busy in `INSTDONE`. Ten
+  thousand draws each with discard alone, with stencil alone, and with both in a buffer without hierarchical depth did not.
+- Before such a draw `zs_combine()` resolves depth and moves stencil into its free byte. Both stay together until a clear of the
+  whole buffer, so a frame pays for it once: 1.1 ms at 1024x1024. 32 bit float depth with stencil has no room for that and
+  is always one buffer, without hierarchical depth.
 - Each level has a hierarchical buffer of its own, with 16 bytes for 8x4 pixels. Its layers are apart by the height of level 0 (7.5.3).
   A smaller level whose size is no multiple of 8x4 has none, nor has `Z16` of a width that is no multiple of 16 (7.5.3.1), nor
   have buffers with 4 samples.
-- Antialiased lines must not have hierarchical depth. Where they use the stencil of such a texture, the draw gets a copy with both in one
-  buffer. Other draws with `GL_LINE_SMOOTH` draw no lines and go without the bit.
+- Antialiased lines must not have hierarchical depth. Where they use stencil, `zs_combine()` comes first as well. Other
+  draws with `GL_LINE_SMOOTH` draw no lines and go without the bit.
 - A draw that does not count samples while others do has to set bit 7 of 0x2084 with an idle pipeline (3DSTATE_WM, DevSNBCO+).
 - Copies of compressed blocks of 16 bytes draw them as two texels of 64 bits.
 - The host test computes the place of each texel with the formulas of the PRM, for random sizes, levels and layers, and compares

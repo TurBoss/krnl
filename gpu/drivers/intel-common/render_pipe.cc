@@ -878,20 +878,22 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageB
     }
     for (uint32_t k = 0; k < 4; ++k) s.blend_color[k] = st.blend_color[k];
     s.rs = st.rs;
-    if (has_int || (!hw_caps(d).smooth_hiz && !draws_lines(st, dr, s))) // not allowed by the hardware, costs hierarchical depth
+    if (has_int || (!hw_caps(d).any_hiz && !draws_lines(st, dr, s))) // not allowed by the hardware, costs hierarchical depth
         s.rs.flags &= ~abi::kPipeRsLineSmooth;
     const P::DepthStencil& ds = st.ds;
     const P::Surface& sten = P::stencil_target(st);
     s.has_stencil = sten.valid() && ds.stencil && has_stencil(sten);
+    const eu::Program& fs = s.fs->prog;
+    const bool raw = in_shader.depth || in_shader.stencil, smooth = !hw_caps(d).any_hiz && s.rs.flags & abi::kPipeRsLineSmooth;
+    const bool late = !hw_caps(d).any_hiz && (fs.kills || fs.writes_depth || fs.sample_mask || s.ms.alpha_to_coverage);
+    const bool move = (raw || (s.has_stencil && (smooth || late))) && zs_tied(d, st.zs);
+    if (move && !zs_combine(d, st.zs)) return no(d, "stencil into the depth buffer");
     const bool one = s.has_stencil && zs_combined(d, st.zs), tied = s.has_stencil && zs_tied(d, st.zs);
     s.has_depth = st.zs.valid() && (ds.depth_test || ds.depth_write || one || tied);
     TargetSize size;
     if (!hw_caps(d).level_targets && !fit_targets(d, st, s, size)) return false;
     if (st.zs.valid()) {
-        const bool writes = ds.front.writemask || ds.back.writemask, smooth = !hw_caps(d).smooth_hiz && s.rs.flags & abi::kPipeRsLineSmooth;
-        const bool raw = in_shader.depth || in_shader.stencil; // stencil apart is in tiles that the program does not know
-        const bool copy = raw ? is_native(st.zs) && has_stencil(st.zs) && !zs_combined(d, st.zs) : tied && smooth;
-        if (copy && !(s.loan & kLoanZs)) s.loan |= kLoanZs, size = {st.zs.width, st.zs.height, st.zs.layers};
+        const bool writes = ds.front.writemask || ds.back.writemask;
         const bool lent = s.loan & kLoanZs;
         if (lent && !borrow(d, st.zs, size, P::kMaxTargets, s.depth)) return no(d, "copy of depth");
         if (one || lent) s.has_stencil = false; // in the same buffer
@@ -987,7 +989,7 @@ struct BatchMark {
 // A draw without depth or stencil tests leaves the buffers of the draws before it bound, if they cover its targets.
 void keep_zs(const OpenDraws& o, DrawSetup& s, const HwCaps& hw) {
     if (!o.open || o.samples != s.samples || (o.has_depth && (o.depth.lod || o.depth.depth > 1) && !hw.level_targets)) return;
-    if (o.has_depth && o.depth.hiz.bound() && !hw.smooth_hiz && s.rs.flags & abi::kPipeRsLineSmooth) return;
+    if (o.has_depth && o.depth.hiz.bound() && !hw.any_hiz && s.rs.flags & abi::kPipeRsLineSmooth) return;
     auto covers = [&](const HwSurf& z) { return z.level_w() >= s.fb_width && z.level_h() >= s.fb_height && z.depth >= s.layers; };
     if (!s.has_depth && o.has_depth && covers(o.depth) && (!s.has_stencil || zs_fit(o.depth, s.stencil))) {
         s.has_depth = true, s.depth = o.depth, s.ds.depth_test = s.ds.depth_write = false;
