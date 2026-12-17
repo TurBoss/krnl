@@ -3142,6 +3142,7 @@ uint8_t float_to_unorm8(float v) {
     return static_cast<uint8_t>(v * 255.0f + 0.5f);
 }
 
+bool cb_linear_pitch_ok(const P::Surface& s);
 bool pipe_clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
     gcn_op(gcn_dev(self), 'C');
     GcnDev* d = gcn_dev(self);
@@ -3243,8 +3244,8 @@ bool pipe_clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
     const bool gpu_zs = !zs_why && (cd || cs);
     gcn_pipe_flush_rt(d);
 
-    // Clears draw rectangles as radeonsi's (the CB and DB write faster than CP DMA); dma_clear: whole unmasked RGBA8
-    // rows fill by CP DMA
+    // Clears draw rectangles as radeonsi's (the CB and DB write faster than CP DMA); whole unmasked RGBA8 rows fill by
+    // CP DMA with dma_clear and at linear pitches the CB does not take
     if (gpu_color) {
         for (uint32_t i = 0u; i < st.ncolor; ++i) {
             const P::Surface& s = st.color[i];
@@ -3253,7 +3254,7 @@ bool pipe_clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
             if (m == 0u) continue;
             const P::Rect r = clear_rect(st, s.width, s.height);
             if (r.w == 0u || r.h == 0u) continue;
-            if (!d->dma_clear || m != 0xFu || col_layout(s) ||
+            if (!(d->dma_clear || !cb_linear_pitch_ok(s)) || m != 0xFu || col_layout(s) ||
                 (s.fmt != P::PipeFmt::kR8G8B8A8Unorm && s.fmt != P::PipeFmt::kB8G8R8A8Unorm)) {
                 if (!clear_color_draw(d, s, m, r, c)) return false;
                 continue;
@@ -3284,14 +3285,14 @@ bool pipe_clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
         }
     }
 
-    // dma_clear: whole planes fill by CP DMA (a constant does not depend on the tiling); else, and scissored or
-    // stencil-masked clears and those of level 0s with HTILE (which the DB keeps up to date), draw
+    // Whole planes of multisampled depth and with dma_clear fill by CP DMA (a constant does not depend on the
+    // tiling); others, scissored or stencil-masked clears and level 0s with HTILE (the DB keeps it current) draw
     if (gpu_zs) {
         if (st.zs.driver_zs) gcn_zs_seen(d, st.zs.mem.vram, st.zs.fmt, st.zs.width, st.zs.height, st.zs.pitch);
         const P::Rect r = clear_rect(st, st.zs.width, st.zs.height);
         const bool whole = r.x == 0u && r.y == 0u && r.w == st.zs.width && r.h == st.zs.height;
         if (r.w == 0u || r.h == 0u) {
-        } else if (!d->dma_clear || !whole || (cs && swmask != 0xFFu) || hz_of(d, st.zs, true)) {
+        } else if (!(d->dma_clear || st.zs.samples > 1u) || !whole || (cs && swmask != 0xFFu) || hz_of(d, st.zs, true)) {
             if (!clear_zs_draw(d, st.zs, cd, cs, swmask, r, c)) return false;
         } else {
             const uint64_t db_mc = d->vram_mc_base + st.zs.mem.vram;
