@@ -1956,23 +1956,13 @@ void vb_read_range(const P::State& st, const P::Draw& dr, uint32_t b, uint64_t& 
 }
 
 void track_draw(GcnDev* d, const P::State& st, const P::Draw& dr, bool clean) {
-    if (!d->wb_va) return void(d->untracked = true);
-    auto emit = [d](uint32_t dw) { gcn_ring_emit(d, dw); };
-    ++d->draw_fence;
-    pm4_event_write_eop(emit, kEventBottomOfPipeTs, kEventIdxEop, d->wb_mc + kWbDrawIdx * 4u, 1u, 0u, d->draw_fence, 0u, 0u);
-    const auto* wb = reinterpret_cast<const volatile uint32_t*>(d->wb_va);
-    const uint32_t passed = abi::le32_to_cpu(wb[kWbDrawIdx]);
-    size_t keep = 0u;
-    for (size_t i = 0u; i < d->busy.size(); ++i)
-        if (static_cast<int32_t>(d->busy[i].seq - passed) > 0) d->busy[keep++] = d->busy[i];
-    d->busy.resize(keep);
-    bool ok = clean && !st.so.nbuf && !st.gfx_stores && !st.count_samples && !st.count_prims;
+    bool ok = gcn_track_fence(d) && clean && !st.so.nbuf && !st.gfx_stores && !st.count_samples && !st.count_prims;
     for (const auto& stage : st.gfx_sbuf)
         for (const P::Mem& m : stage) ok = ok && !m.size;
     for (const auto& stage : st.gfx_img)
         for (const P::Image& im : stage) ok = ok && !im.bound();
     auto add = [&](const P::Mem& m, bool write) {
-        if (ok && m.size) ok = d->busy.push({m.vram, m.vram + m.size, d->draw_fence, write});
+        if (ok && m.size) ok = gcn_track_add(d, m.vram, m.vram + m.size, write);
     };
     for (uint32_t b = 0u; b < P::kMaxVertexBuffers; ++b) {
         if (!st.vb[b].mem.size) continue;
@@ -1993,23 +1983,34 @@ void track_draw(GcnDev* d, const P::State& st, const P::Draw& dr, bool clean) {
     for (uint32_t i = 0u; i < st.ncolor; ++i)
         if (st.color[i].valid()) add(st.color[i].mem, true);
     if (st.zs.valid()) add(st.zs.mem, true);
-    d->untracked = !ok;
-    d->tracked_work = d->ring_work;
+    gcn_track_done(d, ok);
 }
 
-// Before a CPU write of [lo, hi): the tracked draws that read the range have passed their fences; idle after
-// untracked work or for a range a draw renders to (its data may still sit in the CB and DB caches)
+// Before a CPU write of [lo, hi): the tracked operations that read the range have passed their fences; idle after
+// untracked work or for a range the GPU writes (its data may still sit in the CB, DB and L2 caches)
 void cpu_write_wait(GcnDev* d, uint64_t lo, uint64_t hi) {
     if (!d->ring_ready) return;
-    if (d->untracked || d->ring_work != d->tracked_work) return gcn_wait_idle(&d->base);
+    if (d->untracked) return ++d->cpu_waits[0], gcn_wait_idle(&d->base);
+    if (d->ring_work != d->tracked_work) {
+        char first = '_';
+        for (uint32_t i = 2u; i <= sizeof(d->ops) && i <= d->nops; ++i) {
+            const char c = d->ops[(d->nops - i) % sizeof(d->ops)];
+            if (c == 'D' || c == 'b') break;
+            if (c != 'W') first = c;
+        }
+        ++d->cpu_wait_op[static_cast<uint8_t>(first) & 63u];
+        return gcn_wait_idle(&d->base);
+    }
     uint32_t need = 0u;
     bool used = false;
     for (size_t i = 0u; i < d->busy.size(); ++i) {
         const GcnBusy& b = d->busy[i];
         if (b.lo >= hi || lo >= b.hi) continue;
-        if (b.write) return gcn_wait_idle(&d->base);
-        need = b.seq, used = true; // in fence order
+        if (b.write) return ++d->cpu_waits[1], gcn_wait_idle(&d->base);
+        if (!used || static_cast<int32_t>(b.seq - need) > 0) need = b.seq;
+        used = true;
     }
+    ++d->cpu_waits[used ? 2 : 3];
     if (!used) return;
     const auto* wb = reinterpret_cast<const volatile uint32_t*>(d->wb_va);
     if (d->ring_wptr != d->ring_committed_wptr) gcn_ring_commit(d);
@@ -2126,7 +2127,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     if (!st.vs || !st.fs) return no(d, "program pair");
     if (dr.count == 0u) return true;
     if (!fc_resolve_state(d, st) || !hz_resolve_state(d, st)) return false;
-    const bool clean = !d->untracked && d->ring_work == d->tracked_work; // resolves are untracked work
+    const bool clean = gcn_track_clean(d); // resolves are untracked work
     const uint32_t idles = d->idles;
     const bool has_zs = st.zs.valid() && (st.ds.depth_test || st.ds.depth_write || st.ds.stencil || d->db_decompress);
     if (has_zs) hz_of(d, st.zs, true);
@@ -4651,6 +4652,7 @@ bool pipe_dispatch_hook(FbDev* self, P::State& st, const P::Dispatch& dp) {
 void gcn_pipe_flush_rt(GcnDev* d) {
     if (!d || !d->ring_ready || !d->pipe_cb_dirty) return;
     if (!gcn_ring_wait_space(d, 26u)) return;
+    const bool clean = gcn_track_clean(d); // it writes back what tracked draws rendered: their targets stay busy
     auto emit = [d](uint32_t dw) { gcn_ring_emit(d, dw); };
     emit(pm4_type3(kPm4EventWrite, 1u));
     emit((4u << 8) | 0x0Fu); // VS_PARTIAL_FLUSH
@@ -4663,6 +4665,7 @@ void gcn_pipe_flush_rt(GcnDev* d) {
     gcn_emit_cache_sync(d, kCoherCbActionEna | kCoherCb0DestBaseEna | kCoherDbActionEna | kCoherDbDestBaseEna);
     d->pipe_cb_dirty = false;
     d->tc_dirty = true;
+    if (clean) d->tracked_work = d->ring_work;
 }
 
 namespace {
@@ -4965,4 +4968,35 @@ void gcn_pipe_attach(GcnDev* d) {
     b.pipe_tex_views = true; // view targets and layer ranges in the T#, FORCE_UNNORMALIZED samplers
 }
 
+} // namespace fb::gcn
+
+namespace fb::gcn {
+// Busy tracking of ring operations for CPU writes without ring_write (cpu_write_wait): an operation emits its
+// bottom-of-pipe fence, adds the ranges it reads and writes, and is done. Read ranges leave once their fence
+// passed; written ones stay until the next idle, which flushes the caches.
+bool gcn_track_clean(const GcnDev* d) { return !d->untracked && d->ring_work == d->tracked_work; }
+
+bool gcn_track_fence(GcnDev* d) {
+    if (!d->wb_va) return false;
+    auto emit = [d](uint32_t dw) { gcn_ring_emit(d, dw); };
+    ++d->draw_fence;
+    pm4_event_write_eop(emit, kEventBottomOfPipeTs, kEventIdxEop, d->wb_mc + kWbDrawIdx * 4u, 1u, 0u, d->draw_fence, 0u, 0u);
+    const uint32_t passed = abi::le32_to_cpu(reinterpret_cast<const volatile uint32_t*>(d->wb_va)[kWbDrawIdx]);
+    size_t keep = 0u;
+    for (size_t i = 0u; i < d->busy.size(); ++i)
+        if (d->busy[i].write || static_cast<int32_t>(d->busy[i].seq - passed) > 0) d->busy[keep++] = d->busy[i];
+    d->busy.resize(keep);
+    return true;
+}
+
+bool gcn_track_add(GcnDev* d, uint64_t lo, uint64_t hi, bool write) {
+    for (size_t i = 0u; i < d->busy.size(); ++i)
+        if (d->busy[i].lo == lo && d->busy[i].hi == hi && d->busy[i].write == write) return d->busy[i].seq = d->draw_fence, true;
+    return d->busy.push({lo, hi, d->draw_fence, write});
+}
+
+void gcn_track_done(GcnDev* d, bool ok) {
+    d->untracked = !ok;
+    d->tracked_work = d->ring_work;
+}
 } // namespace fb::gcn
