@@ -356,6 +356,34 @@ void viewports(GLuint fb) {
     glBindFramebuffer(GL_FRAMEBUFFER, fb), glDeleteFramebuffers(1, &lf), glDeleteTextures(1, &t), glDeleteProgram(l);
 }
 
+// The vertex shader picks one of 16 viewports for each instance, each with its scissor, and the layer
+void vertex_layers(GLuint fb) {
+    const GLuint p = program("#version 150\n#extension GL_AMD_vertex_shader_viewport_index : require\n#extension GL_AMD_vertex_shader_layer : require\nflat out vec3 c;\n"
+                             "void main() { int v = gl_InstanceID; gl_ViewportIndex = v; gl_Layer = v % 3; c = vec3(float(v + 1) / 16, float(v % 3 + 1) / 4, 1);\n"
+                             " gl_Position = vec4(gl_VertexID == 1 ? 3 : -1, gl_VertexID == 2 ? 3 : -1, 0, 1); }",
+                             "#version 150\nflat in vec3 c; out vec4 o; void main() { o = vec4(c, 1); }");
+    GLuint t, lf;
+    glGenTextures(1, &t), glBindTexture(GL_TEXTURE_2D_ARRAY, t), glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA16F, kN, kN, 3, 0, GL_RGBA, GL_FLOAT, nullptr), nearest(GL_TEXTURE_2D_ARRAY);
+    glGenFramebuffers(1, &lf), glBindFramebuffer(GL_FRAMEBUFFER, lf), glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, t, 0);
+    for (int v = 0; v < 16; ++v) {
+        const int x = 8 * (v & 3), y = 8 * (v >> 2);
+        glViewportIndexedf(static_cast<GLuint>(v), static_cast<float>(x), static_cast<float>(y), 8, 8);
+        glScissorIndexed(static_cast<GLuint>(v), x, y, v & 1 ? 4 : 8, 8);
+    }
+    glUseProgram(p), clear(), glEnable(GL_SCISSOR_TEST);
+    glDrawArraysInstanced(GL_TRIANGLES, 0, 3, 16), glDisable(GL_SCISSOR_TEST);
+    for (int l = 0; l < 3; ++l) {
+        glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, t, 0, l), read();
+        for (int v = 0; v < 16; ++v)
+            for (int k = 0; k < 2; ++k) {
+                const bool hit = v % 3 == l && !(k && v & 1);
+                expect(8 * (v & 3) + 2 + 4 * k, 8 * (v >> 2) + 5, hit ? static_cast<float>(v + 1) / 16 : 0, hit ? static_cast<float>(l + 1) / 4 : 0, hit);
+            }
+    }
+    glViewport(0, 0, kN, kN), glScissor(0, 0, kN, kN);
+    glBindFramebuffer(GL_FRAMEBUFFER, fb), glDeleteFramebuffers(1, &lf), glDeleteTextures(1, &t), glDeleteProgram(p);
+}
+
 // A quad, triangles and lines of evaluation shaders with and without a control shader, and what they count
 void tessellation() {
 #define TESS_HEAD "#version 150\n#extension GL_ARB_tessellation_shader : require\n"
@@ -511,6 +539,7 @@ void gl4_tests(void (*check)(const char* name, bool ok), bool (*skip)(const char
     run("GL_ARB_cull_distance", cull_distances);
     run("GL_ARB_sample_shading", [&] { sample_shading(fb); });
     run("GL_ARB_viewport_array", [&] { viewports(fb); });
+    run("GL_AMD_vertex_shader_viewport_index", [&] { vertex_layers(fb); });
     run("GL_ARB_tessellation_shader", tessellation);
     run("GL_ARB_gpu_shader5", gpu_shader5);
     run("GL_ARB_direct_state_access", direct_state);
