@@ -510,12 +510,17 @@ PipeFmt zs_view(PipeFmt f) {
     if (f == PipeFmt::kZ32FloatS8X24Uint) return PipeFmt::kR32G32Uint;
     return f == PipeFmt::kZ16Unorm ? PipeFmt::kR8G8Unorm : PipeFmt::kNone;
 }
-// Format a colour target draws in: depth formats bound as colour targets by the multisampled depth blits (in place
-// in their zeta storage type, as Mesa nv50_blit_set_dst) take their colour view
+// Format a colour target draws in: depth formats bound as colour targets by the depth blits (in place in their zeta
+// storage type, as Mesa nv50_blit_set_dst) take their colour view
 // Colour BOs in the driver layout (ColorSurf::tiling): kTiled | tile mode, one block-linear level
 constexpr uint32_t kTiled = 0x100;
-inline bool placed(const P::Surface& s) { return !s.pitch || s.tiling; }
-inline bool placed(const P::Texture& t) { return t.driver_layout || t.tiling; }
+inline bool placed(const P::Surface& s) { return !s.pitch || s.tiling || s.driver_zs; }
+inline bool placed(const P::Texture& t) { return t.driver_layout || t.tiling || t.driver_zs; }
+// Window of the storage type of a driver-layout format: zeta kinds for depth (the 3D and texture units trap on others)
+inline uint64_t bl_base(PipeFmt f) {
+    const uint8_t z = zeta_fmt(f);
+    return z != kZetaFmtNone ? zeta_view(z) : native_base(P::fmt_info(f).bytes);
+}
 
 PipeFmt rt_view(PipeFmt f) { return P::fmt_info(f).kind == P::kDepth ? zs_view(f) : f; }
 
@@ -524,7 +529,7 @@ PipeFmt rt_view(PipeFmt f) { return P::fmt_info(f).kind == P::kDepth ? zs_view(f
 // BLOCKLINEAR_128 window (native_base).
 bool colour_ok(const Device& d, const P::Surface& s) {
     const uint32_t bytes = P::fmt_info(s.fmt).bytes;
-    if (!nv::g80::rt_fmt(rt_view(s.fmt)) || (rt_view(s.fmt) != s.fmt && s.samples < 2))
+    if (!nv::g80::rt_fmt(rt_view(s.fmt)) || (rt_view(s.fmt) != s.fmt && s.samples < 2 && !placed(s)))
         return no(d, "colour target format", ev(s.fmt));
     if (s.samples > 1) return ms_vram(d, s) != ~0ull || no(d, "multisampled colour target");
     if (placed(s)) return native_slice_va(d, s) || no(d, "colour target in a driver layout");
@@ -549,10 +554,12 @@ struct BlLevel {
 };
 
 BlDims bl_dims(const P::Texture& t) {
+    if (t.driver_zs) return {t.width, t.height, 1, 1, P::fmt_info(t.fmt).bytes, false};
     if (t.tiling) return {t.width, t.height, 1, 1, P::fmt_info(t.fmt).bytes, false, t.tiling & 0xff};
     return {t.width, t.height, t.depth, t.levels, P::fmt_info(t.fmt).bytes, t.target == abi::PipeTexTarget::k3D};
 }
 BlDims bl_dims(const P::Surface& s) {
+    if (s.driver_zs) return {s.width, s.height, 1, 1, P::fmt_info(s.fmt).bytes, false};
     if (s.tiling) return {s.width, s.height, 1, 1, P::fmt_info(s.fmt).bytes, false, s.tiling & 0xff};
     return {s.tex_width, s.tex_height, s.depth, s.levels, P::fmt_info(s.fmt).bytes, s.target == abi::PipeTexTarget::k3D};
 }
@@ -593,10 +600,10 @@ bool layered_target(abi::PipeTexTarget t) {
     return t == T::k1DArray || t == T::k2DArray || t == T::kCube || t == T::kCubeArray;
 }
 
-// Uncompressed colour textures of a raw 2D copy format
+// Uncompressed colour textures of a raw 2D copy format, depth formats with a zeta storage type
 bool native_fmt(const P::Texture& t) {
     const P::FmtInfo& fi = P::fmt_info(t.fmt);
-    return t.samples == 1 && !fi.compressed && fi.kind != P::kDepth && tex_fmt(t.fmt).size && raw_2d_fmt(fi.bytes) &&
+    return t.samples == 1 && !fi.compressed && (fi.kind != P::kDepth || zeta_fmt(t.fmt) != kZetaFmtNone) && tex_fmt(t.fmt).size && raw_2d_fmt(fi.bytes) &&
            t.width && t.width <= 8192 && t.height <= 8192 && t.depth && t.depth <= 2048 && t.levels <= abi::kMaxTexLevels;
 }
 
@@ -628,7 +635,7 @@ BlSlice native_slice(const Device& d, const P::Surface& s) {
     BlLevel lv;
     o.off = bl_offset(b, s.level, s.layer, lv);
     o.stride = b.d3 ? lv.slice : bl_layer_stride(b), o.pitch = lv.pitch, o.rows = lv.rows, o.tile = lv.tile;
-    o.va = native_base(b.bpp) + d.scanout_vram + s.mem.vram + o.off;
+    o.va = bl_base(s.fmt) + d.scanout_vram + s.mem.vram + o.off;
     return o;
 }
 uint64_t native_slice_va(const Device& d, const P::Surface& s) { return native_slice(d, s).va; }
@@ -725,6 +732,7 @@ bool zs_ok(const Device& d, const P::Surface& s) {
     if (s.fmt != PipeFmt::kZ24UnormS8Uint && s.fmt != PipeFmt::kZ32Float && s.fmt != PipeFmt::kZ32FloatS8X24Uint)
         return no(d, "depth target format", ev(s.fmt));
     if (s.samples > 1) return ms_vram(d, s) != ~0ull || no(d, "multisampled depth target");
+    if (placed(s)) return native_slice_va(d, s) || no(d, "depth target in a driver layout");
     return pitch_surf_ok(d, s) || no(d, "depth target pitch or size");
 }
 
@@ -1055,7 +1063,7 @@ struct Targets {
     uint32_t n = 0;     // RT_CONTROL count
     bool block = false; // every bound target is a block-linear copy
     ZSurf* z = nullptr;
-    ZSurf msz;             // multisampled depth, bound in place
+    ZSurf inplace;         // depth bound in place: multisampled or in the driver layout
     uint32_t w = 0, h = 0; // render area
     uint32_t ms_mode = 0;  // MULTISAMPLE_MODE
     uint32_t layers = 1;   // RT_ARRAY_MODE: the fewest layers of the targets
@@ -1086,7 +1094,7 @@ bool acquire(Device& d, const P::State& st, Targets& t, uint32_t fill, bool fill
     t.ms_mode = ms.mode;
     if (st.zs.valid() && ms.mode) {
         const P::Surface& zs = st.zs;
-        ZSurf& z = t.msz;
+        ZSurf& z = t.inplace;
         z.fmt = zeta_fmt(zs.fmt);
         z.vram = ms_vram(d, zs);
         z.va = ms_va(d, zs);
@@ -1094,6 +1102,15 @@ bool acquire(Device& d, const P::State& st, Targets& t, uint32_t fill, bool fill
         z.width_al = (((zs.width << ms.sx) * zeta_bpp(z) + 63) & ~63u) / zeta_bpp(z); // GOB: 64 bytes x 4 rows
         z.height_al = ((zs.height << ms.sy) + 3) & ~3u;
         z.pitch_px = zs.width << ms.sx, z.height = zs.height << ms.sy;
+        z.layers = zs.layers, z.layer_bytes = inplace_stride(d, zs);
+        t.z = &z, t.w = zs.width, t.h = zs.height;
+    } else if (st.zs.valid() && placed(st.zs)) {
+        const P::Surface& zs = st.zs;
+        const BlSlice o = native_slice(d, zs);
+        ZSurf& z = t.inplace;
+        if (!o.va) return no(d, "depth target in a driver layout");
+        z.fmt = zeta_fmt(zs.fmt), z.va = o.va, z.tile = o.tile;
+        z.pitch_px = z.width_al = zs.width, z.height = z.height_al = zs.height;
         z.layers = zs.layers, z.layer_bytes = inplace_stride(d, zs);
         t.z = &z, t.w = zs.width, t.h = zs.height;
     } else if (st.zs.valid()) {
@@ -1662,7 +1679,7 @@ bool tex_entry(Device& d, uint32_t s, uint32_t u, const P::TexBinding& tb, uint3
         BlLevel lv;
         TexMip m;
         m.mem.vram = d.scanout_vram + t.mem.vram + (rebase ? bl_offset(b, level, 0, lv) : bl_offset(b, 0, b.d3 ? 0 : t.first_layer, lv));
-        m.tile = lv.tile, m.b128 = b.bpp == 16;
+        m.tile = lv.tile, m.b128 = b.bpp == 16, m.zeta = zeta_fmt(t.fmt);
         m.w = mip(t.width, rebase ? level : 0), m.h = mip(t.height, rebase ? level : 0);
         m.d = b.d3 ? mip(t.depth, rebase ? level : 0) : 1, m.layers = tex_layers(t);
         m.levels = rebase ? levels : b.levels, m.first = rebase ? 0 : level, m.count = levels;
@@ -2744,6 +2761,9 @@ bool zs_serialize(Device& d) {
     return true;
 }
 
+bool zs_convert(FbDev* self, const P::Surface& dst, const P::Rect& area, const P::Surface& src, const float c0[4],
+                uint8_t cmask);
+
 // Draws the source as a texture into area of the destination (Mesa nv50_blit_3d): unnormalized coordinates
 // c0.xy * pixel centre + c0.zw, mirrored by negative scales; depth texels as their colour view, cmask per channel.
 // Multisampled depth destinations take the value in every sample, drawn in place (rt_view).
@@ -2757,6 +2777,8 @@ bool blit_draw(FbDev* self, const P::Surface& dst, const P::Rect& area, const P:
         if (dst.fmt != src.fmt || src.samples > 1 || (sv.fmt = zs_view(dst.fmt)) == PipeFmt::kNone ||
             filter != abi::PipeFilter::kNearest)
             return no(d, "blit formats dst<<8|src", ev(dst.fmt) << 8 | ev(src.fmt));
+        // zeta storage is sampled in its depth format
+        if (placed(src) || placed(dst)) return zs_convert(self, dst, area, src, c0, cmask);
         if (!zms) dv.fmt = sv.fmt;
         // the newest texels may be in zeta or colour copies; the result lands in the pitch surfaces
         resolve(d, d.scanout_vram + src.mem.vram, src.mem.size);
@@ -2832,18 +2854,22 @@ bool region_span(int32_t d0, int32_t d1, int32_t s0, int32_t s1, uint32_t lo, ui
 bool ms_blit_region(FbDev* self, const P::Surface& dst, const P::Surface& src, const P::Blit& b);
 
 // Depth blits between depth formats (Mesa nv50_blit_3d ZS modes): the source sampled as depth (and stencil through a
-// kSwzStencil view), packed by zs_fp into the colour view of the destination; nearest c0 mapping as blit_draw
+// kSwzStencil view), packed by zs_fp into the colour view of the destination; nearest c0 mapping as blit_draw.
+// Destinations in a driver layout or multisampled are drawn in place in their zeta storage type (rt_view).
 bool zs_convert(FbDev* self, const P::Surface& dst, const P::Rect& area, const P::Surface& src, const float c0[4],
                 uint8_t cmask) {
     Device& d = dev(self);
     P::Surface dv = dst;
     const bool stencil = P::fmt_has_stencil(dst.fmt) && P::fmt_has_stencil(src.fmt);
-    if ((dv.fmt = zs_view(dst.fmt)) == PipeFmt::kNone || placed(src) || src.samples > 1 || dst.samples > 1)
+    const bool inplace = placed(dst) || dst.samples > 1;
+    const BlSlice so = placed(src) ? native_slice(d, src) : BlSlice{};
+    if (zs_view(dst.fmt) == PipeFmt::kNone || (placed(src) && !so.va) || src.samples > 1)
         return no(d, "depth conversion formats dst<<8|src", ev(dst.fmt) << 8 | ev(src.fmt));
     Prog *vp = blit_vp(d), *fp = zs_fp(d, dst.fmt, stencil);
     if (!vp || !fp) return no(d, "blit programs");
     resolve(d, d.scanout_vram + src.mem.vram, src.mem.size);
-    resolve(d, d.scanout_vram + dst.mem.vram, dst.mem.size);
+    if (!inplace) dv.fmt = zs_view(dst.fmt), resolve(d, d.scanout_vram + dst.mem.vram, dst.mem.size);
+    else if (!zs_serialize(d)) return false;
     P::State st;
     st.ncolor = 1, st.color[0] = dv;
     st.blend[0].color_mask = cmask;
@@ -2854,6 +2880,9 @@ bool zs_convert(FbDev* self, const P::Surface& dst, const P::Rect& area, const P
         P::TexBinding& tb = st.tex[1][u];
         tb.tex.mem = src.mem, tb.tex.fmt = src.fmt, tb.tex.width = src.width, tb.tex.height = src.height;
         tb.tex.pitch = src.pitch;
+        if (placed(src)) // the slice as a single-level texture of its size (blit_draw)
+            tb.tex.mem = {src.mem.vram + so.off, src.mem.size - so.off}, tb.tex.target = abi::PipeTexTarget::kRect,
+            tb.tex.driver_layout = true, tb.tex.pitch = 0;
         if (u) tb.tex.swizzle[0] = nv::g80::kSwzStencil;
         tb.samp.wrap[0] = tb.samp.wrap[1] = tb.samp.wrap[2] = abi::PipeWrap::kClampToEdge;
         tb.samp.min = tb.samp.mag = abi::PipeFilter::kNearest;
@@ -2863,17 +2892,16 @@ bool zs_convert(FbDev* self, const P::Surface& dst, const P::Rect& area, const P
     P::Draw draw;
     draw.count = 3;
     if (!pipe_draw(self, st, draw)) return false;
+    if (inplace) return zs_serialize(d);
     resolve_colour(d, d.scanout_vram + dst.mem.vram, dst.mem.size);
     return true;
 }
-
 
 // Region blits the 2D engine path cannot do (gpu-srv driver_region_blit): single depth/stencil aspects and depth
 // copies through colour views with channel masks, and clipped scaled colour blits, drawn with a scissor.
 bool pipe_blit_region(FbDev* self, const P::Surface& dst, const P::Surface& src, const P::Blit& b) {
     const bool zs = b.mask & (abi::kPipeBlitDepth | abi::kPipeBlitStencil);
     if (dst.samples > 1 || src.samples > 1) return ms_blit_region(self, dst, src, b);
-    if (zs && (placed(src) || placed(dst))) return false;
     uint8_t cmask = 0xf;
     if (zs) {
         // scaled linear depth blits filter depth values (sw_pipe_blit_region)
@@ -3046,21 +3074,22 @@ bool ms_resolve(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::
 }
 
 // Depth resolve to sample 0 (aspects in cmask of the colour view, as pipe_blit_region): the samples are read in their
-// zeta format and packed by zs_fp into the colour view of a pitch depth destination. Multisampled destinations of
-// the same sample count take one draw per sample, limited to it by the sample mask and drawn in place (rt_view).
+// zeta format and packed by zs_fp into the colour view of the depth destination, drawn in place in a driver layout.
+// Multisampled destinations of the same sample count take one draw per sample, limited to it by the sample mask and
+// drawn in place (rt_view).
 bool zs_resolve(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::Surface& src, const P::Rect& sr,
                 bool mirror_x, bool mirror_y, uint8_t cmask) {
     Device& d = dev(self);
     MsShape ms;
     P::Surface dv = dst;
-    const bool zms = dst.samples > 1;
-    if (dst.fmt != src.fmt || (zms ? dst.samples != src.samples || ms_vram(d, dst) == ~0ull : !dst.pitch) ||
+    const bool zms = dst.samples > 1, inplace = zms || placed(dst);
+    if (dst.fmt != src.fmt || (zms ? dst.samples != src.samples || ms_vram(d, dst) == ~0ull : placed(dst) && !native_slice_va(d, dst)) ||
         zs_view(dst.fmt) == PipeFmt::kNone || !ms_shape(src.samples, ms) || ms.sx > 1 || ms.sy > 1 ||
         ms_vram(d, src) == ~0ull)
         return no(d, "depth resolve formats dst<<8|src", ev(dst.fmt) << 8 | ev(src.fmt));
     Prog *vp = blit_vp(d), *fp = zs_fp(d, src.fmt, P::fmt_has_stencil(src.fmt));
     if (!vp || !fp) return no(d, "blit programs");
-    if (!zms) dv.fmt = zs_view(dst.fmt), resolve(d, d.scanout_vram + dst.mem.vram, dst.mem.size);
+    if (!inplace) dv.fmt = zs_view(dst.fmt), resolve(d, d.scanout_vram + dst.mem.vram, dst.mem.size);
     else if (!zs_serialize(d)) return false;
     P::State st;
     st.ncolor = 1, st.color[0] = dv;
@@ -3094,7 +3123,7 @@ bool zs_resolve(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::
         draw.count = 3;
         if (!pipe_draw(self, st, draw)) return false;
     }
-    if (zms) return zs_serialize(d);
+    if (inplace) return zs_serialize(d);
     resolve_colour(d, d.scanout_vram + dst.mem.vram, dst.mem.size);
     return true;
 }
@@ -3220,10 +3249,11 @@ bool pipe_blit(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::S
     if (dst.fmt == src.fmt && P::fmt_info(cf).srgb &&
         (filter == abi::PipeFilter::kNearest || (dr.w == sr.w && dr.h == sr.h)))
         cf = cf == PipeFmt::kB8G8R8A8Srgb ? PipeFmt::kB8G8R8A8Unorm : cf == PipeFmt::kR8G8B8A8Srgb ? PipeFmt::kR8G8B8A8Unorm : cf;
-    if (sb == 16 && plain && dst.fmt == src.fmt && (placed(src) || placed(dst))) {
+    // depth in a driver layout as well: its zeta storage types take no 2D copies (zeta_m2mf), others draw (blit_3d)
+    if ((sb == 16 || zeta_fmt(dst.fmt) != kZetaFmtNone) && plain && dst.fmt == src.fmt && (placed(src) || placed(dst))) {
         if (raw_copy_ok(d, dst, dr, src, sr)) return raw_copy(d, dst, dr, src, sr);
         // rows past the M2MF limit: RGBA32_FLOAT on the 2D engine for every 16-byte format, as Mesa nv50_2d_format
-        cf = PipeFmt::kR32G32B32A32Float;
+        if (sb == 16) cf = PipeFmt::kR32G32B32A32Float;
     }
     if (!blit_formats(cf, cf == dst.fmt ? src.fmt : cf, raw, dfmt, sfmt) ||
         (sb == 16 && (dr.w != sr.w || dr.h != sr.h || mirror_x || mirror_y || dr.w * k > kMaxDim)) ||
@@ -3613,6 +3643,12 @@ uint64_t pipe_tex_size(FbDev* self, const P::Texture& t) {
     return native_ok(dev(self), t) ? bl_size(bl_dims(t)) : 0;
 }
 
+// Depth BOs without a typed texture (windows, renderbuffers): one block-linear level in their zeta storage type
+uint64_t pipe_zs_size(FbDev* self, PipeFmt fmt, uint32_t width, uint32_t height, uint32_t) {
+    if (!dev(self).tiling || zeta_fmt(fmt) == kZetaFmtNone || !width || !height || width > 8192 || height > 8192) return 0;
+    return bl_size({width, height, 1, 1, P::fmt_info(fmt).bytes, false});
+}
+
 // Block-linear slice of a driver-layout texture holding the region, false if it is outside
 bool tex_slice(const Device& d, const P::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w,
                uint32_t h, BlSlice& o) {
@@ -3623,7 +3659,7 @@ bool tex_slice(const Device& d, const P::Texture& t, uint32_t level, uint32_t la
         return false;
     BlLevel lv;
     o.off = bl_offset(b, level, layer, lv), o.pitch = lv.pitch, o.rows = lv.rows, o.tile = lv.tile;
-    o.va = native_base(b.bpp) + d.scanout_vram + t.mem.vram + o.off;
+    o.va = bl_base(t.fmt) + d.scanout_vram + t.mem.vram + o.off;
     return true;
 }
 
@@ -3640,6 +3676,20 @@ bool pipe_tex_write(FbDev* self, const P::Texture& t, uint32_t level, uint32_t l
     const Surf2d dst{o.va, 0, mip(t.width, level) * k, mip(t.height, level), true, fmt, o.tile};
     const uint32_t row = w * bpp, pitch = (row + 63) & ~63u;
     const auto* src = static_cast<const uint8_t*>(data);
+    // depth goes on M2MF, the 2D engine traps in ZF32_X24S8 pages (zeta_m2mf)
+    const bool zeta = zeta_fmt(t.fmt) != kZetaFmtNone;
+    auto rows_in = [&](uint64_t from, uint32_t done, uint32_t n) {
+        Pb pb(d, zeta ? 4 + m2mf_tiled_words(n) : kCopyWords);
+        if (!pb.ok()) return false;
+        if (zeta) { // as raw_copy: draws reading the level finish first, later ones see the rows
+            pb.mthd(k3d, mSerialize, 0);
+            m2mf_tiled(pb, o.va, o.pitch, o.rows, x * bpp, y + done, from, pitch, row, n, false, o.tile);
+            pb.mthd(k3d, mSerialize, 0);
+        } else {
+            copy_rect(pb, dst, {from, pitch, w * k, n, false, fmt}, x * k, y + done, 0, 0, w * k, n);
+        }
+        return true;
+    };
     // Rows fill staging slots with wide stores; the 2D engine copies each slot into the block-linear level
     if (stage_map(d) && pitch <= Staging::kSlotBytes) {
         batch_flush(d);
@@ -3650,11 +3700,7 @@ bool pipe_tex_write(FbDev* self, const P::Texture& t, uint32_t level, uint32_t l
             uint8_t* cpu;
             if (!stage_slot(d, off, cpu)) return false;
             for (uint32_t r = 0; r < n; ++r) __builtin_memcpy(cpu + r * pitch, src + uint64_t{done + r} * row, row);
-            {
-                Pb pb(d, kCopyWords);
-                if (!pb.ok()) return false;
-                copy_rect(pb, dst, {kVmSysBase + off, pitch, w * k, n, false, fmt}, x * k, y + done, 0, 0, w * k, n);
-            }
+            if (!rows_in(kVmSysBase + off, done, n)) return false;
             if (!stage_used(d, n * pitch)) return false;
             done += n;
         }
@@ -3679,11 +3725,7 @@ bool pipe_tex_write(FbDev* self, const P::Texture& t, uint32_t level, uint32_t l
             }
             for (; i < row; ++i) p[i] = q[i];
         }
-        {
-            Pb pb(d, kCopyWords);
-            if (!pb.ok()) return false;
-            copy_rect(pb, dst, {kVmBase + stage, pitch, w * k, n, false, fmt}, x * k, y + done, 0, 0, w * k, n);
-        }
+        if (!rows_in(kVmBase + stage, done, n)) return false;
         a.vtx.used(d, stage, uint64_t{pitch} * n);
         done += n;
     }
@@ -3859,7 +3901,7 @@ void pipe_hook(Device& d) {
     b.pipe_blit = pipe_blit;
     b.pipe_blit_region = pipe_blit_region;
     b.pipe_2d_pitch = 64, b.pipe_tex_linear = true;
-    b.pipe_tex_size = pipe_tex_size;
+    b.pipe_tex_size = pipe_tex_size, b.pipe_zs_size = pipe_zs_size;
     b.pipe_tex_write = pipe_tex_write;
     b.pipe_tex_read = pipe_tex_read;
     // "set tiling 0" keeps new textures other than 3D ones pitch, for comparisons
