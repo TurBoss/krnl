@@ -352,9 +352,14 @@ DrmClientCtx* find_drm_file(gpusrv::FileId file) {
     return nullptr;
 }
 
+// Whether an open still serves the process, as its opener or as a user (a fork that inherited it): until then its
+// mappings stay, open files keep their ids in allowed_shms
 bool has_drm_file(uint32_t pid) {
-    for (const DrmClientCtx* c : g_drm_clients)
+    for (const DrmClientCtx* c : g_drm_clients) {
         if (c->client_pid == pid) return true;
+        for (uint32_t u : c->users)
+            if (u == pid) return true;
+    }
     return false;
 }
 
@@ -368,12 +373,16 @@ bool process_refused(uint32_t pid) { return process_guilty(pid) >= gpusrv::kMaxG
 
 // kOpen: a new file, answered with its fid (> 0) or an error
 int32_t open_drm_file(uint32_t pid, uint16_t uid) {
-    uint32_t slot = 0;
-    for (bool taken = true; taken && slot < 0xffffu; slot += taken) {
-        taken = false;
-        for (const DrmClientCtx* c : g_drm_clients) taken |= c->slot_idx == slot;
-    }
-    if (slot >= 0xffffu) return abi::kErrNoMem; // ns_shader_id() has 16 bits for it
+    static uint32_t next_slot = 0;
+    if (g_drm_clients.size() >= 0xffffu) return abi::kErrNoMem; // ns_shader_id() has 16 bits for the slot
+    auto taken = [](uint32_t slot) {
+        for (const DrmClientCtx* c : g_drm_clients)
+            if (c->slot_idx == slot) return true;
+        return false;
+    };
+    uint32_t slot = next_slot;
+    while (taken(slot)) slot = (slot + 1u) % 0xffffu;
+    next_slot = (slot + 1u) % 0xffffu;
     uint32_t fid = g_next_fid;
     while (fid == 0u || fid > 0x7fffffffu || find_drm_file({fid})) fid = fid > 0x7fffffffu ? 1u : fid + 1u;
     DrmClientCtx* c = usr::make<DrmClientCtx>();
@@ -384,14 +393,16 @@ int32_t open_drm_file(uint32_t pid, uint16_t uid) {
     return static_cast<int32_t>(fid);
 }
 
-// The file of a request; it also counts the sender as a user
-DrmClientCtx* drm_file_of(const abi::IpcMsg& msg) {
+// The file of a request; it also counts the sender as a user. nullptr leaves the reason in status.
+DrmClientCtx* drm_file_of(const abi::IpcMsg& msg, int32_t& status) {
     DrmClientCtx* c = find_drm_file({msg.fid});
+    status = abi::kErrReset; // a file of the server before this one: its objects are gone
     if (!c) return nullptr;
-    c->client_uid = msg.client_uid;
     bool known = msg.client_id == c->client_pid;
     for (uint32_t u : c->users) known |= u == msg.client_id;
-    if (!known) (void)c->users.push(msg.client_id);
+    status = abi::kErrNoMem; // unknown users would lose their mappings while they still use the file
+    if (!known && !c->users.push(msg.client_id)) return nullptr;
+    c->client_uid = msg.client_uid;
     return c;
 }
 
@@ -2548,10 +2559,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 for (size_t i = 0; i < n; ++i) buf[i] = static_cast<char>(dev->edid_data[off + i]);
                 reply_code = static_cast<int32_t>(n);
             } else if (ep == ep_drm && buf) {
-                DrmClientCtx* cctx = drm_file_of(msg);
-                if (!cctx) {
-                    reply_code = abi::kErrReset; // a file of the server before this one: its objects are gone
-                } else {
+                DrmClientCtx* cctx = drm_file_of(msg, reply_code);
+                if (cctx) {
                     allow_client_shm(*cctx, msg.shm_id);
                     const size_t n = (sizeof(cctx->last_resp) < msg.len) ? sizeof(cctx->last_resp) : msg.len;
                     const auto* src = reinterpret_cast<const uint8_t*>(&cctx->last_resp);
@@ -2709,10 +2718,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     reply_code = abi::kErrInval;
                 }
             } else if (ep == ep_drm && buf) {
-                DrmClientCtx* cctx = drm_file_of(msg);
-                if (!cctx) {
-                    reply_code = abi::kErrReset; // a file of the server before this one: its objects are gone
-                } else {
+                DrmClientCtx* cctx = drm_file_of(msg, reply_code);
+                if (cctx) {
                     allow_client_shm(*cctx, msg.shm_id);
                     handle_drm_req(ring, dev, *cctx, buf, msg.len);
                     if (cctx->cs_busy) {

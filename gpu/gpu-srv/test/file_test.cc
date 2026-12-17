@@ -129,6 +129,23 @@ void forks() {
     u.fid = fid, u.leave();
 }
 
+bool mapped(uint32_t shm) { return g_shm.find(shm) != 0; } // by the server, the test runs in its process
+
+// A fork that uses two opens of its parent keeps its memory objects while one of them is open
+void inherited() {
+    File a(26), b(26);
+    File ca(a, 27), cb(b, 27);
+    const uint32_t x = cb.buffer(0x6666);
+    check(x && ca.holds(x, 0) == false && mapped(cb.shm), "the child uses both");
+    a.leave();
+    check(mapped(cb.shm) && cb.holds(x, 0x6666), "one closed: the child's object stays mapped and usable through the other");
+    mock::Request r;
+    mock::g_kernel.post(r, 27, abi::OpCode::kClose, 0, 0, "/dev/fb0/ctl"), (void)mock::g_kernel.wait(r);
+    check(mapped(cb.shm) && cb.holds(x, 0x6666), "the child closes /dev/fb0/ctl: still mapped");
+    b.leave();
+    check(!mapped(cb.shm), "the last open went: unmapped");
+}
+
 void guilty() {
     File a(30), b(30), c(31);
     const uint32_t xa = a.buffer(1), xb = b.buffer(2), xc = c.buffer(3);
@@ -185,6 +202,7 @@ int main() {
     std::thread(server_main, 0).detach();
     two_files();
     forks();
+    inherited();
     guilty();
     screen();
     printf("file_test: %d checks, %d failed\n", g_checks, g_failed);
