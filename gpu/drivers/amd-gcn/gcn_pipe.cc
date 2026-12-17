@@ -8,6 +8,19 @@
 
 namespace fb::gcn {
 
+constexpr size_t kTraceOpsBytes = 6144u;
+
+void gcn_trace_op(GcnDev* d, const char* name, const uint32_t* v, uint32_t n, bool ok) {
+    if (!d->dbg_trace || d->trace_ops.size() > kTraceOpsBytes) return;
+    char b[160];
+    size_t p = usr::append_str(b, 0, " op=");
+    p = usr::append_str(b, p, name);
+    for (uint32_t i = 0u; i < n && p < sizeof(b) - 16u; ++i) b[p++] = i ? ',' : ':', p = usr::append_uint(b, p, v[i]);
+    p = usr::append_str(b, p, ok ? "/ok" : "/no");
+    if (!ok && d->base.pipe_reason) b[p++] = '(', p = usr::append_str(b, p, d->base.pipe_reason), b[p++] = ')';
+    for (size_t i = 0; i < p; ++i) (void)d->trace_ops.push(b[i] == ' ' && i ? '_' : b[i]);
+}
+
 namespace {
 
 namespace P = gpu::pipe;

@@ -335,6 +335,7 @@ constexpr uint32_t  kCoherAll                   = kCoherTcActionEna | kCoherTcl1
 
 // EOP Event Types & Extra PM4 Opcodes
 constexpr uint32_t  kEventBottomOfPipeTs        = 40u;
+constexpr uint32_t  kEventCacheFlushAndInvTs    = 0x14u; // CB and DB flushed and invalidated at the end of the pipe
 constexpr uint32_t  kEventIdxEop                = 5u;
 constexpr uint32_t  kEventZpassDone             = 21u; // EVENT_INDEX 1: each RB writes its 64-bit sample count
 constexpr uint32_t  kPm4DrawIndex2              = 0x27u;

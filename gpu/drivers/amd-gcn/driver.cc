@@ -349,19 +349,6 @@ void gcn_trace_ring(GcnDev* d) {
     d->trace_parsed = i & kRingMaskDw;
 }
 
-constexpr size_t kTraceOpsBytes = 6144u;
-
-void gcn_trace_op(GcnDev* d, const char* name, const uint32_t* v, uint32_t n, bool ok) {
-    if (!d->dbg_trace || d->trace_ops.size() > kTraceOpsBytes) return;
-    char b[160];
-    size_t p = usr::append_str(b, 0, " op=");
-    p = usr::append_str(b, p, name);
-    for (uint32_t i = 0u; i < n && p < sizeof(b) - 16u; ++i) b[p++] = i ? ',' : ':', p = usr::append_uint(b, p, v[i]);
-    p = usr::append_str(b, p, ok ? "/ok" : "/no");
-    if (!ok && d->base.pipe_reason) b[p++] = '(', p = usr::append_str(b, p, d->base.pipe_reason), b[p++] = ')';
-    for (size_t i = 0; i < p; ++i) (void)d->trace_ops.push(b[i] == ' ' && i ? '_' : b[i]);
-}
-
 // trace= in ctl: per draw serial:REG=value of the traced registers that are not 0
 size_t gcn_trace_str(const GcnDev* d, gpu::Vec<char>& out) {
     const uint32_t cnt = trace_count();
@@ -1470,6 +1457,15 @@ void gcn_hw_status(FbDev* self, gpu::Vec<char>& out) {
             for (int sh = 28; sh >= 0; sh -= 4) (void)out.push("0123456789abcdef"[(v >> sh) & 0xFu]);
             if (i + 1u < 7u) (void)out.push(':');
         }
+        // VGA_RENDER_CONTROL, VGA_HDP_CONTROL, VGA_MEMORY_BASE_ADDRESS(_HIGH), D1..D6VGA_CONTROL
+        static constexpr uintptr_t kVga[10] = {kRegVgaRenderControl, kRegVgaHdpControl, 0x0310u, 0x0324u, 0x0330u, 0x0338u,
+                                               0x03E0u, 0x03E4u, 0x03E8u, 0x03ECu};
+        for (const char* c = " vga="; *c; ++c) (void)out.push(*c);
+        for (uint32_t i = 0; i < 10u; ++i) {
+            const uint32_t v = r32(d, kVga[i]);
+            for (int sh = 28; sh >= 0; sh -= 4) (void)out.push("0123456789abcdef"[(v >> sh) & 0xFu]);
+            if (i + 1u < 10u) (void)out.push(':');
+        }
     }
     if (d->dbg_trace) {
         (void)gcn_trace_str(d, out);
@@ -1599,9 +1595,9 @@ void gcn_wait_idle(FbDev* self) {
     const uint32_t seq = ++d->fence_seq, work = d->ring_work;
 
     auto emit = [d](uint32_t dw) { gcn_ring_emit(d, dw); };
-    // Flush CB+DB+TC and write EOP fence after cache flush completes
+    // Flush CB+DB+TC; the EOP fence flushes CB and DB again at the end of the pipe (amdgpu's gfx fences)
     gcn_emit_cache_sync(d, kCoherAll);
-    pm4_event_write_eop(emit, kEventBottomOfPipeTs, kEventIdxEop,
+    pm4_event_write_eop(emit, kEventCacheFlushAndInvTs, kEventIdxEop,
                         fence_mc, 1u, 0u, seq, 0u, 0u);
     gcn_ring_commit(d);
     d->ring_work = work, d->fence_wptr = d->ring_wptr; // the fence itself is no work
@@ -1704,6 +1700,12 @@ uintptr_t gcn_pipe_offset(const GcnDev* d, uint32_t pipe) {
                                    : kDcePipeOffsetsDce68[pipe];
 }
 
+// Legacy VGA off when the driver takes the display: its render engine redraws the text buffer into VRAM on a timer
+void gcn_vga_off(GcnDev* d) {
+    w32(d, kRegVgaHdpControl, r32(d, kRegVgaHdpControl) | (1u << 4));         // VGA_MEMORY_DISABLE
+    w32(d, kRegVgaRenderControl, r32(d, kRegVgaRenderControl) & ~0x30000u);  // VGA_VSTATUS_CNTL
+}
+
 void gcn_detect_active_pipe(GcnDev* d) {
     d->crtc_id  = 0u;
     d->crtc_off = 0u;
@@ -1741,8 +1743,7 @@ bool gcn_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp)
     const uintptr_t vga_reg = (d->crtc_id < kMaxDcePipes) ? kDceVgaControlRegs[d->crtc_id]
                                                           : kRegD1VgaControl;
     w32(d, vga_reg, r32(d, vga_reg) & ~1u);
-    w32(d, kRegVgaHdpControl, (1u << 4)); // VGA_MEMORY_DISABLE
-    w32(d, kRegVgaRenderControl, 0u);
+    gcn_vga_off(d);
     w32(d, kRegCrtcMasterUpdateLock + off, 1u);
     w32(d, kRegCrtcUpdateLock + off, 1u);
 
@@ -1831,7 +1832,7 @@ bool gcn_hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync) {
         };
         w32(d, kRegGrphFlipControl + o, 0u);
         gcn_emit_cache_sync(d, kCoherAll);
-        pm4_event_write_eop(emit, kEventBottomOfPipeTs, kEventIdxEop, wb, 1u, 0u, seq, 0u, 0u);
+        pm4_event_write_eop(emit, kEventCacheFlushAndInvTs, kEventIdxEop, wb, 1u, 0u, seq, 0u, 0u);
         pm4_wait_reg_mem(emit, 3u | 1u << 4, static_cast<uint32_t>(wb), static_cast<uint32_t>(wb >> 32), seq,
                          0xFFFFFFFFu);
         wreg(kRegGrphPrimaryAddrHi + o, static_cast<uint32_t>(surf_mc >> 32) & 0xFFu);
@@ -2642,10 +2643,8 @@ bool gcn_hw_blit_2d(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, u
     return ok;
 }
 
-bool gcn_hw_blit_mono1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                          uint32_t x, uint32_t y, uint32_t w, uint32_t h,
-                          uint32_t fg_rgb, uint32_t bg_rgb,
-                          const uint8_t* bits, size_t bits_len) {
+bool mono_1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+               uint32_t fg_rgb, uint32_t bg_rgb, const uint8_t* bits, size_t bits_len) {
     auto* d = reinterpret_cast<GcnDev*>(self);
     if (!d->ring_ready || !bits || w == 0u || h == 0u || pitch_px == 0u) return false;
     if (dst_vram_off >= d->base.vram_bytes || d->mono_va == 0) return false;
@@ -2677,6 +2676,14 @@ bool gcn_hw_blit_mono1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     gcn_emit_cache_sync(d, kCoherCbActionEna | kCoherCb0DestBaseEna);
     gcn_ring_commit(d);
     return true;
+}
+
+bool gcn_hw_blit_mono1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px, uint32_t x, uint32_t y, uint32_t w,
+                          uint32_t h, uint32_t fg_rgb, uint32_t bg_rgb, const uint8_t* bits, size_t bits_len) {
+    const bool ok = mono_1bpp(self, dst_vram_off, pitch_px, x, y, w, h, fg_rgb, bg_rgb, bits, bits_len);
+    const uint32_t v[8] = {dst_vram_off, pitch_px, x, y, w, h, fg_rgb, bg_rgb};
+    gcn_trace_op(reinterpret_cast<GcnDev*>(self), "mono", v, 8u, ok);
+    return ok;
 }
 
 bool gcn_hw_clear_z16(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
@@ -3314,6 +3321,7 @@ FbDev* probe_amd_gcn_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     const uintptr_t vram_va  = abi::pci_bar_va(pinfo, 0);
 
     gcn_detect_active_pipe(&d);
+    gcn_vga_off(&d);
 
     d.base.name       = name;
     d.base.hw_present = true;
