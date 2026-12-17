@@ -2076,14 +2076,16 @@ void emit_targets() {
     bool views = raw;
     for (uint32_t i = 0; i < n; ++i) views |= color[i].view != abi::PipeFmt::kNone;
     const uint32_t samples = no_targets(g) && no_attach_ok() ? g.dfb.samples : 0u;
-    const uint32_t len = samples ? 6u : 5 + (views ? 4 : 3) * n;
-    uint32_t w[6 + 4 * kMaxDrawBuffers];
+    const bool apart = g.bound_fbo && g.dfb.zs_apart;
+    const uint32_t len = apart ? 9 + 4 * n : samples ? 6u : 5 + (views ? 4 : 3) * n;
+    uint32_t w[9 + 4 * kMaxDrawBuffers];
     hdr(w, GpuCmdOp::kPipeSetTargets, static_cast<uint16_t>(len));
     w[1] = n, w[2] = zs.handle ? zs.handle : abi::kPipeNone, w[3] = zs.level, w[4] = zs.layer, w[5] = samples;
     for (uint32_t i = 0; i < n; ++i)
         w[5 + 3 * i] = color[i].handle ? color[i].handle : abi::kPipeNone, w[6 + 3 * i] = color[i].level, w[7 + 3 * i] = color[i].layer;
-    for (uint32_t i = 0; views && i < n; ++i)
-        w[5 + 3 * n + i] = color[i].handle ? static_cast<uint32_t>(raw ? raw_view(color[i].view, g.dfb.fmts[i]) : color[i].view) : 0u;
+    for (uint32_t i = 0; (views || apart) && i < n; ++i)
+        w[5 + 3 * n + i] = color[i].handle && views ? static_cast<uint32_t>(raw ? raw_view(color[i].view, g.dfb.fmts[i]) : color[i].view) : 0u;
+    if (apart) w[5 + 4 * n] = 0, w[6 + 4 * n] = g.dfb.s_at.handle, w[7 + 4 * n] = g.dfb.s_at.level, w[8 + 4 * n] = g.dfb.s_at.layer;
     emit(key_of(GpuCmdOp::kPipeSetTargets), w, len);
 }
 

@@ -39,6 +39,7 @@ libGL offers an extension when the caps have what it needs, and nothing has to b
 | KHR_robustness, ARB_robustness | `DrmOp::kResetStatus`; robust buffer access is what gpu-srv does for every context |
 | KHR_debug, ARB_debug_output | nothing: libGL reports its errors with the command that raised them, `glContextDebug()` asks for a debug context |
 | ARB_stencil_texturing, ARB_texture_stencil8 (stored with unused depth) | `kFmtCapTexture` of `kS8Uint`, integers in shaders |
+| ARB_framebuffer_object, depth and stencil attachments from two images | `kPipeFeat2StencilTarget`, else `GL_FRAMEBUFFER_UNSUPPORTED`; only level 0, images of the same size and layer, not layered |
 | ARB_framebuffer_no_attachments | `kPipeFeat2EmptySamples` |
 | ARB_texture_compression_bptc | `kPipeFeat2TexBptc`, two- and three-dimensional images |
 | ARB_ES3_compatibility | OpenGL 3.3; without `kPipeFeat2TexEtc2` libGL decodes ETC2 and EAC textures when they are loaded |
