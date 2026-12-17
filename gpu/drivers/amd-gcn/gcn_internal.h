@@ -689,7 +689,7 @@ struct GcnQSlot {
     uint64_t off = 0;
     uint32_t seq = 0;
 };
-constexpr uint32_t  kGcnMetaShaders             = 16u; // internal clear, blit and compute shaders (gcn_pipe.cc)
+constexpr uint32_t  kGcnMetaShaders             = 17u; // internal clear, blit and compute shaders (gcn_pipe.cc)
 
 // A depth surface the DB has held in its layout (GcnZsLayout), for reads by vram offset (hw_read_rect)
 struct GcnZsSeen {
@@ -782,6 +782,7 @@ struct GcnDev {
     GcnMsaaRegs  msaa; // multisampling registers as last written
     GcnPipeShader*      meta_sh[kGcnMetaShaders] = {}; // built on first use
     gpu::pipe::State*   meta_st = nullptr;              // state of internal rectangle draws
+    gpu::pipe::State*   up_st = nullptr;                // state of texture upload dispatches, apart from meta_st
     gpu::Vec<GcnZsSeen> zs_seen;                        // DB layout depth surfaces by vram offset
 
     int32_t      cur_x = 0;
