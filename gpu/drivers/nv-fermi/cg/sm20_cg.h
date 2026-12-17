@@ -40,6 +40,7 @@ struct Sm20Program {
     uint8_t clip_mask = 0;     // VP: clip distances written
     uint8_t color_mask = 0;    // FP: render targets written
     bool kills = false;        // FP: discard (SPH kill flag set)
+    bool dual_source = false;  // FP: writes the second colour, in the registers of render target 1
     bool writes_depth = false; // FP: depth output (SPH flag set; deactivate ZCULL as Mesa does)
     bool early_depth = false;  // FP: module allows early fragment tests (no discard / depth write)
     bool point_size = false;   // VP: writes point size

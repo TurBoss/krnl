@@ -10,6 +10,7 @@ namespace fb::gen6 {
 namespace {
 
 constexpr uint32_t kSleepMs = 20, kMissed = 4;
+constexpr uint32_t kWakeUs = 1000; // what an interrupt takes of the time, so that the hang watch looks also when many arrive
 constexpr uint32_t kNearUs = 1000, kSettleUs = 20; // polls for the end of the last requests, and of a flip after its interrupt
 
 uint32_t flip_bit(const Device& d) { return 1u << (3 + 5 * (d.disp.pipe / reg::kPipeStride)); }
@@ -23,18 +24,19 @@ void acknowledge(Device& d) {
     d.wr(reg::kDeIer, reg::kIrqMaster | flip_bit(d));
 }
 
-// Until cond(), which the interrupt that the caller has unmasked announces; false: not within the time.
-template <class Cond> bool sleep_until(Device& d, Cond&& cond, uint32_t timeout_us) {
-    for (uint32_t ms = 0; ms < timeout_us / 1000;) {
+// Until cond(), which the interrupt that the caller has unmasked announces; false: not within the time that is left.
+template <class Cond> bool sleep_until(Device& d, Cond&& cond, uint32_t& left_us) {
+    while (left_us) {
         if (cond() || d.sys.stopping()) return true;
         const int32_t r = d.sys.irq_wait(d.irq.line, kSleepMs);
         acknowledge(d);
         ++d.irq.sleeps;
+        const uint32_t took = r > 0 ? kWakeUs : kSleepMs * 1000;
+        left_us -= left_us < took ? left_us : took;
         if (r > 0) {
             d.irq.missed = 0;
             continue;
         }
-        ms += kSleepMs;
         if (cond() && ++d.irq.missed >= kMissed) {
             d.log("irq: no interrupts arrive, waits poll, line ", d.irq.line);
             irq_stop(d);
@@ -77,8 +79,7 @@ bool irq_sleep(Engine& e, uint32_t seqno, uint32_t timeout_us) {
     if (near() && d.wait_for(passed, kNearUs)) return true;
     d.wr(e.base + reg::kImr, ~(e.render ? reg::kIrqRcs : reg::kIrqBcs));
     (void)d.rd(e.base + reg::kImr);
-    (void)sleep_until(d, near, timeout_us);
-    if (!d.wait_for(passed, kNearUs)) (void)sleep_until(d, passed, timeout_us);
+    if (sleep_until(d, near, timeout_us) && !d.wait_for(passed, kNearUs)) (void)sleep_until(d, passed, timeout_us);
     d.wr(e.base + reg::kImr, ~0u);
     return passed() || d.sys.stopping();
 }

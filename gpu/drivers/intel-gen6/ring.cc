@@ -253,7 +253,7 @@ bool engine_wait(Engine& e, uint32_t seqno) {
     };
     const bool timed = e.d->irq.trace && e.render && !seqno_passed(e, seqno);
     while (!wait())
-        if (e.watch.look(*e.d, e.base, e.render, seqno_done(e))) return recover(e);
+        if (e.watch.look(*e.d, e.base, e.render, seqno_done(e), seqno)) return recover(e);
     if (timed && seqno_done(e) == seqno) {
         Irq& irq = e.d->irq;
         const uint32_t late = e.d->rd(reg::kRcsTimestamp) - abi::le32_to_cpu(*reinterpret_cast<volatile uint32_t*>(e.hws.cpu + kHwsStamp));
@@ -264,7 +264,7 @@ bool engine_wait(Engine& e, uint32_t seqno) {
 
 bool engine_poll(Engine& e, uint32_t seqno) {
     if (!e.ok || seqno_passed(e, seqno) || !close_fence(e, seqno)) return true;
-    if (!e.watch.poll(*e.d, e.base, e.render, seqno_done(e))) return false;
+    if (!e.watch.poll(*e.d, e.base, e.render, seqno_done(e), seqno)) return false;
     (void)recover(e);
     return true;
 }
