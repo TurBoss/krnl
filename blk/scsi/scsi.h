@@ -20,20 +20,44 @@ enum class ScsiDir : uint8_t {
 // Standard SCSI status bytes
 constexpr uint8_t kScsiStatusGood           = 0x00u;
 constexpr uint8_t kScsiStatusCheckCondition = 0x02u;
+constexpr uint8_t kScsiStatusTaskAborted    = 0x40u;
 
 // Standard SCSI CDB opcodes
 constexpr uint8_t kScsiOpTestUnitReady  = 0x00u;
 constexpr uint8_t kScsiOpRequestSense   = 0x03u;
 constexpr uint8_t kScsiOpInquiry        = 0x12u;
+constexpr uint8_t kScsiOpStartStopUnit  = 0x1Bu;
 constexpr uint8_t kScsiOpReadCapacity10 = 0x25u;
 constexpr uint8_t kScsiOpRead10         = 0x28u;
 constexpr uint8_t kScsiOpWrite10        = 0x2Au;
+constexpr uint8_t kScsiOpRead16         = 0x88u;
+constexpr uint8_t kScsiOpWrite16        = 0x8Au;
+constexpr uint8_t kScsiOpServiceIn16    = 0x9Eu;
+constexpr uint8_t kScsiSaReadCapacity16 = 0x10u;
+
+struct ScsiCmd {
+    uint8_t  cdb[16];
+    uint8_t  cdb_len;
+    ScsiDir  dir;
+    void*    buf;
+    uint32_t len;
+    // Results
+    uint32_t moved;     // bytes of the data stage
+    uint8_t  status;    // 0xFF without one
+    uint8_t  sense[18]; // zero if there is none
+};
 
 struct ScsiHba {
     const char* name = "scsi-hba";
     uint8_t     max_targets = 8u;
     uint8_t     host_id = 7u;
     uint32_t    max_dma_bytes = 4096u;
+    uint32_t    max_cmd_bytes = 512u; // largest data stage of exec_cdb and exec_queue
+    uint32_t    queue_depth = 1u;     // commands exec_queue runs at the same time
+    bool        cdb16 = false;        // takes 16-byte CDBs
+
+    // Optional: runs up to queue_depth commands of a unit at the same time and stores their results with the sense data.
+    void (*exec_queue)(ScsiHba* hba, abi::IoRing& ring, uint8_t target, uint8_t lun, ScsiCmd* cmds, size_t count) = nullptr;
 
     // Execute a single SCSI CDB on (target, lun).
     // Returns true if command completed with SCSI status GOOD (0x00).

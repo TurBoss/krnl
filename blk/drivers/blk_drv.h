@@ -29,6 +29,7 @@ struct BlkDev {
     uint32_t irq_wakeups = 0;
     uint32_t pci_bdf = 0; // set when bound in /dev/pci
     uint32_t max_dma_bytes = 4096u;
+    uint32_t max_copy_bytes = 512u; // largest read_sector/write_sector, a multiple of 512
 
     bool (*read_sector)(BlkDev* self, abi::IoRing& ring, uint64_t sector, char* out_buf, size_t len) = nullptr;
     bool (*write_sector)(BlkDev* self, abi::IoRing& ring, uint64_t sector, const char* in_buf, size_t len) = nullptr;
@@ -61,7 +62,7 @@ BlkDev* probe_virtio_blk_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 BlkDev* probe_ahci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 BlkDev* probe_nvme_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 BlkDev* probe_pata_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
-// Disks of the USB service, at most `max`; returns their number.
+// Disks of the USB service (USB Attached SCSI or Bulk-Only), at most `max`; returns their number.
 size_t  probe_usb_msc(abi::IoRing& ring, BlkDev** out, size_t max);
 
 namespace sbp2 {

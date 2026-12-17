@@ -53,6 +53,12 @@ inline void fast_copy(void* dst, const void* src, size_t n) {
     }
 }
 
+// Next part of `left` bytes for read_sector/write_sector: whole sectors first, then a partial one
+uint32_t copy_chunk(const blk::BlkDev* dev, uint32_t left) {
+    if (left > dev->max_copy_bytes) return dev->max_copy_bytes;
+    return left > 512u ? left & ~511u : left;
+}
+
 // The pins end with the mapping.
 char* map_client_shm(abi::IoRing& ring, uint32_t shm_id) {
     if (!g_shm.find(shm_id)) g_shm_pins.erase(shm_id);
@@ -434,11 +440,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
             }
             return true;
         } else if (dev) {
-            for (uint32_t i = 0; i < nsec; ++i) {
-                const uint32_t chunk = (bytes - i * 512u > 512u) ? 512u : (bytes - i * 512u);
-                if (!dev->write_sector(dev, ring, sec + i, reinterpret_cast<const char*>(s + i * 512u), chunk)) {
-                    return false;
-                }
+            for (uint32_t off = 0, chunk; off < bytes; off += chunk) {
+                chunk = copy_chunk(dev, bytes - off);
+                if (!dev->write_sector(dev, ring, sec + off / 512u, reinterpret_cast<const char*>(s + off), chunk)) return false;
             }
             return true;
         } else if (ramdisk && sec >= kRamdiskBaseSec &&
@@ -480,10 +484,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                 off += chunk;
             }
         } else if (dev) {
-            for (uint32_t i = 0; i < nsec; ++i) {
-                const uint32_t chunk = (bytes - i * 512u > 512u) ? 512u : (bytes - i * 512u);
-                if (!dev->read_sector(dev, ring, sec + i, reinterpret_cast<char*>(d + i * 512u), chunk)) {
-                    for (uint32_t b = 0; b < chunk; ++b) d[i * 512u + b] = 0;
+            for (uint32_t off = 0, chunk; off < bytes; off += chunk) {
+                chunk = copy_chunk(dev, bytes - off);
+                if (!dev->read_sector(dev, ring, sec + off / 512u, reinterpret_cast<char*>(d + off), chunk)) {
+                    __builtin_memset(d + off, 0, chunk);
                     ok = false;
                 }
             }
@@ -667,15 +671,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                     char* dst = map_client_shm(ring, msg.shm_id);
                     if (dst) {
                         const uint64_t lba_start = msg.file_offset >> 9;
-                        const uint32_t nsecs = (msg.len + 511u) / 512u;
                         char* ptr = dst + msg.shm_offset;
                         bool io_ok = true;
-                        for (uint32_t s = 0; s < nsecs; ++s) {
-                            const uint32_t ch = (msg.len - s * 512u > 512u) ? 512u : (msg.len - s * 512u);
-                            const bool step_ok = is_w
-                                ? dev1->write_sector(dev1, ring, lba_start + s, ptr + s * 512u, ch)
-                                : dev1->read_sector(dev1, ring, lba_start + s, ptr + s * 512u, ch);
-                            if (!step_ok) { io_ok = false; break; }
+                        for (uint32_t off = 0, ch; io_ok && off < msg.len; off += ch) {
+                            ch = copy_chunk(dev1, msg.len - off);
+                            io_ok = is_w ? dev1->write_sector(dev1, ring, lba_start + off / 512u, ptr + off, ch)
+                                         : dev1->read_sector(dev1, ring, lba_start + off / 512u, ptr + off, ch);
                         }
                         reply_code = io_ok ? static_cast<int32_t>(msg.len) : abi::kErrInval;
                     } else {
