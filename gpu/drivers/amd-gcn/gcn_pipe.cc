@@ -1457,7 +1457,7 @@ uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t m
     }
     if (scratch) {
         const uint64_t va = d->vram_mc_base + d->scratch_off;
-        volatile uint32_t* v = ttab + kPipeMaxUnits * 12u;
+        volatile uint32_t* v = ttab + kGcnScratchDescDw;
         v[0] = abi::cpu_to_le32(static_cast<uint32_t>(va));
         v[1] = abi::cpu_to_le32(static_cast<uint32_t>(va >> 32) | 1u << 31); // SWIZZLE_ENABLE
         v[2] = abi::cpu_to_le32(0xFFFFFFFFu);
@@ -1472,7 +1472,7 @@ uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t m
             const VtxFmtDesc bf = map_img_fmt(tb.tex.fmt);
             uint8_t swz[4];
             for (uint32_t k = 0u; k < 4u; ++k) swz[k] = compose_swz(bf.swz, tb.tex.swizzle[k]);
-            write_vsharp(ttab + u * 12u, d->vram_mc_base + tb.tex.mem.vram, P::fmt_info(tb.tex.fmt).bytes,
+            write_vsharp(ttab + gcn_tex_dw(u), d->vram_mc_base + tb.tex.mem.vram, P::fmt_info(tb.tex.fmt).bytes,
                          tb.tex.width, bf.data_fmt, bf.num_fmt, swz);
             continue;
         }
@@ -1559,7 +1559,7 @@ uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t m
                               : first + P::view_layers(tb.tex) - 1u;
         const uint32_t t_depth = cube ? (depth / 6u ? depth / 6u : 1u) : depth;
 
-        volatile uint32_t* t = ttab + u * 12u;
+        volatile uint32_t* t = ttab + gcn_tex_dw(u);
         const uint64_t base256 = tex_mc >> 8;
         // debug (set tex_nobc 1): compressed textures sample their blocks as 32-bit channels
         const bool nobc = d->dbg_nobc && P::fmt_info(tb.tex.fmt).compressed;

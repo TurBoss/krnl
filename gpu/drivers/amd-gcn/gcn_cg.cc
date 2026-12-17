@@ -866,15 +866,15 @@ struct Cg {
     // V# of a texel buffer unit, in place of its T#
     Opd texbuf_desc(uint8_t unit) {
         meta.tex_mask |= 1u << unit;
-        const Opd v = smrd(kSmLoad4, tab_ptr(), unit * kGcnTexDwords * 4u, 4);
+        const Opd v = smrd(kSmLoad4, tab_ptr(), gcn_tex_dw(unit) * 4u, 4);
         wait_lgkm();
         return v;
     }
     // T# (and S#) of a unit as S vregs
     void tex_desc(uint8_t unit, bool sampler, Opd& t, Opd& s) {
         meta.tex_mask |= 1u << unit;
-        t = smrd(kSmLoad8, tab_ptr(), unit * kGcnTexDwords * 4u, 8);
-        s = sampler ? smrd(kSmLoad4, tab_ptr(), (unit * kGcnTexDwords + 8u) * 4u, 4) : Opd{};
+        t = smrd(kSmLoad8, tab_ptr(), gcn_tex_dw(unit) * 4u, 8);
+        s = sampler ? smrd(kSmLoad4, tab_ptr(), (gcn_tex_dw(unit) + 8u) * 4u, 4) : Opd{};
         wait_lgkm();
     }
     // Collects values into a contiguous address group for MIMG
