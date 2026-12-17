@@ -13,6 +13,8 @@ namespace fb::INTEL_NS {
 
 inline constexpr uint32_t kRelocState = 1u << 31, kRelocBulk = 1u << 30;
 
+inline constexpr uint32_t kMaxSlices = 2048; // of 3D textures
+
 // What differs between the generations of a driver
 struct HwCaps {
     uint32_t max_dim = 16384, max_layers = 2048; // of surfaces, and the layers of a render target

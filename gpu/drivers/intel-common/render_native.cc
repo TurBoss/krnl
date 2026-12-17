@@ -328,7 +328,8 @@ uint64_t native_size(const Device& d, const P::Texture& of) {
     const P::FmtInfo& fi = P::fmt_info(t.fmt);
     const uint32_t layers = t.depth ? t.depth : 1;
     if (!hw.native_layout || !d.r3d || t.samples > 1 || fmt_tex(t.fmt) == kNoSurfaceFormat || !fi.bytes || (fi.bytes & (fi.bytes - 1)) ||
-        (is_1d(t) && fi.compressed) || t.width > hw.max_dim || t.height > hw.max_dim || layers > hw.max_layers)
+        (is_1d(t) && fi.compressed) || t.width > hw.max_dim || t.height > hw.max_dim ||
+        layers > (t.target == abi::PipeTexTarget::k3D ? kMaxSlices : hw.max_layers))
         return 0;
     Plane p[2];
     const uint32_t n = planes(d, t, p);

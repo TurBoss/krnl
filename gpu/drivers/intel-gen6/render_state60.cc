@@ -121,6 +121,7 @@ void raw_surface(uint32_t* p, uint64_t addr, uint32_t bytes, bool read_write) {
 
 // V4P1 2.11.2.1.1. The shaders select the channels.
 void snb::fill_surface(uint32_t* p, const HwSurf& h, bool rt) {
+    constexpr uint32_t kMaxExtent = 512; // of the slices of a volume
     constexpr uint32_t kRgba8Unorm = 0xc7; // the only format of null surfaces
     RENDER_SURFACE_STATE r;
     r.SurfaceType = h.type;
@@ -148,7 +149,7 @@ void snb::fill_surface(uint32_t* p, const HwSurf& h, bool rt) {
     }
     r.MinimumArrayElement = h.layer, r.XOffset = h.x_off / 4, r.YOffset = h.y_off / 2;
     r.Depth = h.type == kSurftypeCube ? h.depth / 6 - 1 : (rt && h.volume ? h.volume : h.depth) - 1;
-    if (rt) r.MIPCountLOD = h.lod, r.RenderTargetViewExtent = h.depth - 1;
+    if (rt) r.MIPCountLOD = h.lod, r.RenderTargetViewExtent = (h.depth < kMaxExtent ? h.depth : kMaxExtent) - 1;
     else r.MIPCountLOD = h.levels - 1, r.SurfaceMinLOD = h.min_lod;
     r.pack(p);
 }
