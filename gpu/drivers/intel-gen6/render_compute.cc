@@ -78,7 +78,7 @@ bool compute75(Device& d, Batch& b, const ComputeSetup& s) {
     ComputeThreads t;
     StageState st;
     uint32_t scratch = 0;
-    if (!t.init(s) || !compute_surfaces<Hw>(b, s, st, scratch)) return false;
+    if (!t.init(s) || !compute_surfaces<Hw>(b, s, st, scratch, table_entries(p, 0)) || !scratch_surface(r, b, p, kScratchCs, st)) return false;
 
     emit_base(b);
     bool copied = false;
@@ -94,10 +94,8 @@ bool compute75(Device& d, Batch& b, const ComputeSetup& s) {
     vfe.BypassGatewayControl = MEDIA_VFE_STATE::BypassingOpenGatewayCloseGatewayprotocol;
     vfe.ResetGatewayTimer = MEDIA_VFE_STATE::Resettingrelativetimerandlatchingtheglobaltimestamp;
     vfe.CURBEAllocationSize = (t.regs + 1) & ~1u;
-    if (p.scratch) { // 2 KiB << code, unlike the other stages
+    if (p.scratch) // 2 KiB << code, unlike the other stages
         vfe.PerThreadScratchSpace = static_cast<uint32_t>(__builtin_ctz(r.scratch_thread[kScratchCs])) - 11;
-        vfe.ScratchSpaceBasePointer = r.scratch[kScratchCs].gtt;
-    }
     put_cmd(b, vfe);
     if (t.regs) {
         MEDIA_CURBE_LOAD c;
@@ -107,7 +105,8 @@ bool compute75(Device& d, Batch& b, const ComputeSetup& s) {
     INTERFACE_DESCRIPTOR_DATA idd;
     idd.KernelStartPointer = s.cs->ksp;
     idd.SamplerCount = sampler_count(st.nsamp), idd.SamplerStatePointer = st.samplers;
-    idd.BindingTableEntryCount = st.nbt < 31 ? st.nbt : 31, idd.BindingTablePointer = st.bt;
+    const uint32_t used = bt_entries(p, false, 0, s.stage.image_end);
+    idd.BindingTableEntryCount = used < 31 ? used : 31, idd.BindingTablePointer = st.bt;
     idd.ConstantURBEntryReadLength = t.ids, idd.CrossThreadConstantDataReadLength = p.push_regs;
     idd.NumberofThreadsinGPGPUThreadGroup = t.n;
     idd.SharedLocalMemorySize = slm_code(s.shared_bytes), idd.BarrierEnable = p.barrier;
