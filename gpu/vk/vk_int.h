@@ -431,6 +431,7 @@ const uint8_t* cache_find(const PipelineCache& c, const CacheKey& key, uint32_t&
 bool cache_add(PipelineCache& c, const CacheKey& key, const uint8_t* blob, uint32_t bytes);
 void shader_destroy(VkDevice_T& d, uint32_t id);
 bool image_alloc(VkDevice_T& d, Image& img);
+uint32_t image_use(VkImageUsageFlags usage); // abi::kTexUse* hint of the storage
 uint64_t image_size(const Image& img);
 uint64_t linear_level_offset(const Image& img, uint32_t level, uint32_t layer, VkDeviceSize& row_pitch,
                              VkDeviceSize& layer_pitch);

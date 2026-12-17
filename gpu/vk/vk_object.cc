@@ -34,6 +34,13 @@ uint64_t image_size(const Image& img) {
     return linear_level_offset(img, img.levels, 0, rp, lp) * img.samples;
 }
 
+uint32_t image_use(VkImageUsageFlags u) {
+    return (u & (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) ? abi::kTexUseSampled : 0u) |
+           (u & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT ? abi::kTexUseTarget : 0u) |
+           (u & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT ? abi::kTexUseDepth : 0u) |
+           (u & VK_IMAGE_USAGE_STORAGE_BIT ? abi::kTexUseStorage : 0u);
+}
+
 bool image_alloc(VkDevice_T& d, Image& img) {
     abi::DrmReq r{};
     r.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
@@ -44,6 +51,7 @@ bool image_alloc(VkDevice_T& d, Image& img) {
     r.depth = img.type == VK_IMAGE_TYPE_3D ? img.extent.depth : img.layers;
     r.target = static_cast<uint32_t>(img.target);
     if (img.samples > 1) r.pitch = img.samples;
+    r.x = image_use(img.usage);
     cs_flush(d);
     img.gem = gem_create(r);
     return img.gem != 0;
