@@ -955,7 +955,7 @@ void prelude_es3(const Shader& sh, Str& s) {
     case Stage::kTessCtrl:
         s << "in gl_PerVertex { highp vec4 gl_Position; } gl_in[];\nout gl_PerVertex { highp vec4 gl_Position; } gl_out[];\nhighp int gl_PatchVerticesIn;\n"
              "highp int gl_PrimitiveID;\nhighp int gl_InvocationID;\npatch out highp float gl_TessLevelOuter[4];\npatch out highp float gl_TessLevelInner[2];\n"
-             "highp vec4 gl_BoundingBox[2];\n"; // the primitive bounding box is a hint without use here: shader-private
+             "patch out highp vec4 gl_BoundingBox[2];\n";
         break;
     case Stage::kTessEval:
         s << "in gl_PerVertex { highp vec4 gl_Position; } gl_in[];\nhighp int gl_PatchVerticesIn;\nhighp int gl_PrimitiveID;\nhighp vec3 gl_TessCoord;\n"
