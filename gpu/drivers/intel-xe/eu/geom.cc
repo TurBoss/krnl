@@ -55,7 +55,7 @@ const char* Isel::gs_prologue() {
         const uint32_t ns = S::op_info(x.op).srcs;
         for (uint32_t k = 0; k < ns; ++k) {
             const S::Src& s = x.src[k];
-            if (s.file != S::File::kInput || s.rel != S::kNoRel || S::gs_prim_input(m.inputs[s.index].sem)) continue;
+            if (s.file != S::File::kInput || s.rel != S::kNoRel || S::prim_input(m.inputs[s.index].sem)) continue;
             bool seen = false;
             for (const GsVertexIn& e : need) seen |= e.input == s.index && e.vertex == s.buf;
             if (!seen) need.push({s.index, s.buf, S::kNoRel, 0, {}});
@@ -161,7 +161,7 @@ void Isel::gs_read(Opnd handle, GsVertexIn& e) {
 }
 
 Opnd Isel::gs_input(const S::Src& s, uint32_t comp) {
-    if (S::gs_prim_input(m.inputs[s.index].sem)) return input(s.index, comp);
+    if (S::prim_input(m.inputs[s.index].sem)) return input(s.index, comp);
     auto same = [&](const GsVertexIn& e) {
         return e.input == s.index && e.vertex == s.buf && e.rel == s.rel && e.rel_comp == s.rel_comp;
     };

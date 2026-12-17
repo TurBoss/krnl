@@ -9,8 +9,9 @@
 namespace gpu::shader::interp {
 namespace {
 
-enum : uint8_t { kSNone, kSReg, kSUni, kSRegRel, kSUniRel };
-enum : uint8_t { kDNone, kDReg, kDRegRel };
+// kSPatch, kDPatch: outputs of a control shader, idx = output; hi = vertices, 1 for outputs of the patch
+enum : uint8_t { kSNone, kSReg, kSUni, kSRegRel, kSUniRel, kSPatch };
+enum : uint8_t { kDNone, kDReg, kDRegRel, kDPatch };
 constexpr uint8_t kModAbs = 1, kModNeg = 2;
 constexpr uint32_t kNone = 0xffffffffu;
 
@@ -110,11 +111,17 @@ bool decode_src(const Module& m, const Program& p, const Src& s, bool mods, DSrc
         return array_of(m, s.index, d.lo, d.hi);
     case File::kInput:
         d.kind = kSReg, d.idx = in_base + s.index;
-        if (m.stage != Stage::kGeometry) return s.rel == kNoRel;
+        if (!vertex_arrays(m.stage)) return s.rel == kNoRel;
         d.idx += s.buf * nin;
         if (s.rel != kNoRel) d.kind = kSRegRel, d.stride = nin, d.lo = in_base, d.hi = out_base;
         return s.buf < p.info.vertices;
-    case File::kOutput: d.kind = kSReg, d.idx = out_base + s.index; return s.rel == kNoRel;
+    case File::kOutput:
+        if (m.stage == Stage::kTessCtrl) {
+            d.kind = kSPatch, d.idx = s.index, d.lo = s.buf, d.hi = patch_io(m.outputs[s.index].sem) ? 1 : m.patch_vertices;
+            return true;
+        }
+        d.kind = kSReg, d.idx = out_base + s.index;
+        return s.rel == kNoRel;
     case File::kImm: d.kind = kSUni, d.idx = s.index; return s.rel == kNoRel;
     case File::kConst: {
         const Program::Cb* cb = find_cb(p, s.buf);
@@ -144,6 +151,10 @@ bool decode_dst(const Module& m, const Program& p, const Dst& s, bool sat, DDst&
         d.kind = kDRegRel;
         return array_of(m, s.index, d.lo, d.hi);
     case File::kOutput:
+        if (m.stage == Stage::kTessCtrl) {
+            d.kind = kDPatch, d.idx = s.index, d.hi = patch_io(m.outputs[s.index].sem) ? 1 : m.patch_vertices;
+            return s.rel == kNoRel;
+        }
         d.kind = kDReg, d.idx = m.temps + static_cast<uint32_t>(m.inputs.size()) * p.info.vertices + s.index;
         return s.rel == kNoRel;
     default: return false;
@@ -199,9 +210,16 @@ bool link_cf(Program& p) {
     return true;
 }
 
+// Memory of a control shader's output patch
+struct PatchMem {
+    uint32_t* words;
+    const uint32_t* vertex; // of the lanes
+    uint32_t outputs;
+};
+
 inline float sat(float x) { return x > 0.0f ? (x < 1.0f ? x : 1.0f) : 0.0f; }
 
-__attribute__((always_inline)) inline void fetch(const DSrc& s, uint32_t fm, const Reg* R, const uint32_t* U, V& o) {
+__attribute__((always_inline)) inline void fetch(const DSrc& s, uint32_t fm, const Reg* R, const uint32_t* U, const PatchMem& P, V& o) {
     switch (s.kind) {
     case kSReg: {
         const Reg& r = R[s.idx];
@@ -231,6 +249,13 @@ __attribute__((always_inline)) inline void fetch(const DSrc& s, uint32_t fm, con
                     o.u[c][l] = !ok ? 0 : s.kind == kSRegRel ? R[i].v[s.swz[c]][l] : U[i * 4 + s.swz[c]];
         }
         break;
+    case kSPatch:
+        for (uint32_t l = 0; l < kLanes; ++l) {
+            const uint32_t v = s.lo + (s.rel == kNoRel ? 0 : R[s.rel].v[s.rel_comp][l]);
+            for (uint32_t c = 0; c < 4; ++c)
+                if (fm >> c & 1) o.u[c][l] = v < s.hi && P.words ? P.words[(v * P.outputs + s.idx) * 4 + s.swz[c]] : 0;
+        }
+        break;
     default:
         for (uint32_t c = 0; c < 4; ++c) o.u[c][0] = o.u[c][1] = o.u[c][2] = o.u[c][3] = 0;
         return;
@@ -243,7 +268,7 @@ __attribute__((always_inline)) inline void fetch(const DSrc& s, uint32_t fm, con
     }
 }
 
-__attribute__((always_inline)) inline void store(const DDst& d, V& r, uint32_t exec, Reg* R) {
+__attribute__((always_inline)) inline void store(const DDst& d, V& r, uint32_t exec, Reg* R, const PatchMem& P) {
     const uint32_t dm = d.mask;
     if (d.sat)
         for (uint32_t c = 0; c < 4; ++c)
@@ -267,6 +292,13 @@ __attribute__((always_inline)) inline void store(const DDst& d, V& r, uint32_t e
             if (i - d.lo >= d.hi - d.lo) continue;
             for (uint32_t c = 0; c < 4; ++c)
                 if (dm >> c & 1) R[i].v[c][l] = r.u[c][l];
+        }
+    } else if (d.kind == kDPatch && P.words) {
+        for (uint32_t l = 0; l < kLanes; ++l) {
+            const uint32_t v = d.hi == 1 ? 0 : P.vertex[l];
+            if (!(exec >> l & 1) || v >= d.hi) continue;
+            for (uint32_t c = 0; c < 4; ++c)
+                if (dm >> c & 1) P.words[(v * P.outputs + d.idx) * 4 + c] = r.u[c][l];
         }
     }
 }
@@ -296,7 +328,8 @@ Program* create(const Module& m) {
     for (uint32_t k = 0; k < 3; ++k) inf.local_size[k] = m.local_size[k];
     inf.shared_bytes = m.shared_bytes;
     inf.gs_in = m.gs_in, inf.gs_out = m.gs_out, inf.gs_max_vertices = m.gs_max_vertices, inf.gs_invocations = m.gs_invocations;
-    inf.vertices = m.stage == Stage::kGeometry ? gs_prim_vertices(m.gs_in) : 1;
+    inf.vertices = m.stage == Stage::kGeometry ? gs_prim_vertices(m.gs_in) : vertex_arrays(m.stage) ? kMaxPatchVertices : 1;
+    inf.patch_vertices = m.patch_vertices, inf.domain = m.domain, inf.spacing = m.spacing, inf.ccw = m.ccw, inf.point_mode = m.point_mode;
     p->ins.append(m.inputs.data(), m.inputs.size());
     p->outs.append(m.outputs.data(), m.outputs.size());
     p->imm.append(m.imm.data(), m.imm.size());
@@ -430,14 +463,15 @@ bool Machine::resume() {
     Frame* const st = stack_.data();
     uint32_t sp = s_.sp, loop = s_.loop, n = s_.n, pc = s_.pc;
     const bool quad = s_.quad;
+    const PatchMem pm{patch_, patch_vtx_, P.info.outputs};
     const DInst* const code = P.code.data();
     const uint32_t len = static_cast<uint32_t>(P.code.size());
     bool waiting = false;
     V a, b, c, r;
 
-#define F1 fetch(in.s[0], in.fm[0], R, U, a)
-#define F2 F1, fetch(in.s[1], in.fm[1], R, U, b)
-#define F3 F2, fetch(in.s[2], in.fm[2], R, U, c)
+#define F1 fetch(in.s[0], in.fm[0], R, U, pm, a)
+#define F2 F1, fetch(in.s[1], in.fm[1], R, U, pm, b)
+#define F3 F2, fetch(in.s[2], in.fm[2], R, U, pm, c)
 #define EACH(expr)                                                                                                     \
     for (uint32_t k = 0; k < 4; ++k)                                                                                   \
         if (dm >> k & 1)                                                                                               \
@@ -687,7 +721,7 @@ bool Machine::resume() {
         }
         default: ++pc; continue;
         }
-        store(in.d, r, exec, R);
+        store(in.d, r, exec, R, pm);
         ++pc;
     }
 out:
