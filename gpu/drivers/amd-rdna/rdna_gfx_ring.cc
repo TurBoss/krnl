@@ -1,0 +1,243 @@
+// AMD RDNA graphics CP, legacy RB0 submission on ME0/pipe 0.
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "drivers/amd-rdna/rdna_gfx_ring.h"
+#include "drivers/amd-rdna/rdna_device.h"
+#include "drivers/common/pm4.h"
+#include "abi/endian.h"
+
+namespace fb::rdna {
+namespace {
+
+// GC 10.3 register offsets in dwords. RB0 writes the read pointer to memory,
+// while the driver advances WPTR directly through MMIO. The MEC's separate
+// doorbell range and queue state survive graphics startup and shutdown.
+constexpr uint32_t kGc = 0x1260, kSelect = kGc + 0xdc2, kCpStat = kGc + 0xf40, kMe = kGc + 0xf56;
+constexpr uint32_t kRptr = kGc + 0xf60, kDelay = kGc + 0xf61, kBase = kGc + 0x1de0;
+constexpr uint32_t kControl = kGc + 0x1de1, kRptrWr = kGc + 0x1de2, kReport = kGc + 0x1de3;
+constexpr uint32_t kDeviceId = kGc + 0x1deb, kVmid = kGc + 0x1df1, kWptr = kGc + 0x1df4;
+constexpr uint32_t kMaxContext = kGc + 0x1e4e, kBaseHi = kGc + 0x1e51, kPoll = kGc + 0x1e8b;
+constexpr uint32_t kDoorbell = kGc + 0x1e8d, kActive = kGc + 0x1f40, kActive1 = kGc + 0x1f41;
+constexpr uint32_t kCsib = 0xa000 + 0x4ca2, kCsibLength = kCsib + 2;
+constexpr uint32_t kHalt = (1u << 24) | (1u << 26) | (1u << 28); // CE, PFP, ME
+constexpr uint32_t kRingDw = 1u << 14, kMask = kRingDw - 1;
+constexpr uint32_t kRptrMem = kRingDw * 4, kWptrMem = kRptrMem + 128, kFence = kWptrMem + 128;
+constexpr uint32_t kClear = kRptrMem + 4096, kBytes = kClear + 4096;
+constexpr uint32_t kAlignDw = 256;
+static_assert(kGfxMaxDwords + kAlignDw + 24 < kRingDw);
+
+// GFX10 context register map as described by AMD's clearstate_gfx10.h.
+// The CP captures the power-on context in its preamble and restores it on
+// CLEAR_STATE. Specify every register in each defined extent, including
+// zeros, so a previous server's render targets cannot survive a restart.
+uint32_t initial_context(uint32_t n) {
+    constexpr uint32_t tl = 1u << 31, br = (16384u << 16) | 16384u, one = 0x3f800000;
+    if (n >= 0x094 && n < 0x0b4) return (n & 1) ? br : tl; // viewport scissors
+    if (n >= 0x0b4 && n < 0x0d4) return (n & 1) ? one : 0; // viewport depth ranges
+    switch (n) {
+    case 0x00d: case 0x082: case 0x091: return br; // screen, window, generic
+    case 0x085: case 0x087: case 0x089: case 0x08b: return br; // clip rectangles
+    case 0x081: case 0x090: return tl;
+    case 0x01f: return 0x00150055; // DB_RMI_L2_CACHE_CONTROL
+    case 0x083: return 0xffff; // CLIPRECT_RULE
+    case 0x08c: return 0xaa99aaaa; // EDGERULE
+    case 0x08e: case 0x08f: case 0x100: return ~0u; // target, shader, max vertex
+    case 0x104: return 0x00550055; // CB_RMI_GL2_CACHE_CONTROL
+    case 0x10c: case 0x10d: return 1u << 24; // front and back stencil ref masks
+    case 0x1b6: return 2; // SPI_PS_IN_CONTROL
+    case 0x204: return 0x90000; // PA_CL_CLIP_CNTL
+    case 0x205: return 4; // PA_SU_SC_MODE_CNTL
+    case 0x295: return 256; // GS_PER_ES
+    case 0x296: return 128; // ES_PER_GS
+    case 0x297: return 2; // GS_PER_VS
+    case 0x2aa: return 255; // IA_MULTI_VGT_PARAM
+    case 0x2f7: return 0x1000; // PA_SC_LINE_CNTL
+    case 0x2f9: return 5; // PA_SU_VTX_CNTL
+    case 0x2fa: case 0x2fb: case 0x2fc: case 0x2fd: return one; // guard band
+    case 0x30e: case 0x30f: return ~0u; // AA masks
+    case 0x311: return 3; // PA_SC_BINNER_CNTL_0
+    case 0x313: return 1u << 20; // conservative rasterization control
+    case 0x316: return 30; // vertex reuse
+    case 0x317: return 32; // output deallocation
+    default: return 0;
+    }
+}
+
+struct Stream {
+    volatile uint32_t* mem;
+    uint64_t pos;
+    void operator()(uint32_t word) { mem[pos++ & kMask] = abi::cpu_to_le32(word); }
+};
+
+// One copy for the RLC clear-state IB, the same sequence for the CP.
+void clear_preamble(Stream& s) {
+    s(pm4_type3(0x4a, 1)); s(2u << 28); // BEGIN_CLEAR_STATE
+    s(pm4_type3(0x28, 2)); s(1u << 31); s(1u << 31); // CONTEXT_CONTROL, no shadowing
+    struct Span { uint16_t first, count; };
+    constexpr Span spans[] = {{0, 215}, {0xd8, 272}, {0x1f5, 4}, {0x1ff, 158},
+                              {0x2a0, 2}, {0x2a3, 1}, {0x2a5, 66}, {0x2f5, 203}};
+    static_assert([](const auto& ranges) {
+        uint32_t words = 12; // preamble, context control, tile steering, end, clear
+        for (const auto& range : ranges) words += 2 + range.count;
+        return words <= (kBytes - kClear) / 4;
+    }(spans));
+    for (const auto& span : spans) {
+        s(pm4_type3(kPm4SetContextReg, span.count + 1));
+        s(span.first);
+        for (uint32_t i = 0; i < span.count; ++i) s(initial_context(span.first + i));
+    }
+    pm4_set_context_reg(s, 0x2835c, 0); // GFX10.3 PA_SC_TILE_STEERING_OVERRIDE
+    s(pm4_type3(0x4a, 1)); s(3u << 28); // END_CLEAR_STATE
+    s(pm4_type3(0x12, 1)); s(0);
+}
+
+uint64_t pair(Device& d, uint32_t reg) {
+    return d.read(reg) | (uint64_t{d.read(reg + 1)} << 32);
+}
+
+void set_pair(Device& d, uint32_t reg, uint64_t addr) {
+    d.write(reg, static_cast<uint32_t>(addr));
+    d.write(reg + 1, static_cast<uint32_t>(addr >> 32));
+}
+
+void halt(Device& d, GfxRing& r, bool completed) {
+    r.ready = false;
+    const uint32_t saved = d.read(kSelect);
+    d.write(kSelect, 0);
+    r.rptr = d.read(kRptr);
+    r.status = d.read(kCpStat);
+    d.write(kMe, d.read(kMe) | kHalt);
+    // Keep an unconfirmed batch identifiable across a service restart.
+    // RPTR can reach WPTR before its draws finish writing memory.
+    if (d.wait(kCpStat, ~0u, 0, 100000) && completed) {
+        d.write(kActive, 0);
+        d.write(kCsibLength, 0);
+    }
+    d.write(kSelect, saved);
+}
+
+bool finish(Device& d, GfxRing& r, Stream& s) {
+    const uint64_t addr = d.mc + r.offset + kFence;
+    // Put padding before the fence. A zero-length TYPE3 NOP is special on
+    // GFX10, so use a full extra alignment unit for one dword of padding.
+    uint32_t pad = static_cast<uint32_t>(0 - s.pos - 8) & (kAlignDw - 1);
+    if (pad == 1) pad += kAlignDw;
+    if (pad) {
+        s(pm4_type3(kPm4Nop, pad - 1));
+        for (uint32_t i = 1; i < pad; ++i) s(0);
+    }
+    const uint32_t seq = static_cast<uint32_t>(s.pos + 8);
+    s(pm4_type3(0x49, 7)); // RELEASE_MEM, CACHE_FLUSH_AND_INV_TS_EVENT, EOP
+    s(0x14u | (5u << 8) | (3u << 12) | (1u << 21) | (1u << 22) | (3u << 25));
+    s(1u << 29); // 32-bit write, no interrupt
+    s(static_cast<uint32_t>(addr));
+    s(static_cast<uint32_t>(addr >> 32));
+    s(seq); s(0); s(0);
+    r.wptr = s.pos;
+    const uintptr_t base = d.vram + r.offset;
+    *reinterpret_cast<volatile uint64_t*>(base + kWptrMem) = abi::cpu_to_le64(r.wptr);
+    d.flush();
+    set_pair(d, kWptr, r.wptr);
+    const auto* fence = reinterpret_cast<volatile uint32_t*>(base + kFence);
+    for (unsigned i = 0; i < 100000; ++i) {
+        d.invalidate();
+        if (abi::le32_to_cpu(*fence) == seq) {
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            return true;
+        }
+        d.delay(10);
+    }
+    halt(d, r, false);
+    return false;
+}
+
+} // namespace
+
+bool gfx_ring_init(Device& d, GfxRing& r) {
+    if (r.offset || !d.mmio || !d.vram || sizeof(uintptr_t) < 8 || d.isa != Isa::kGfx103 ||
+        (d.mc & 4095u) || d.bytes < kBytes || d.mc > (1ull << 48) - d.bytes) return false;
+    const uint32_t saved = d.read(kSelect), me = d.read(kMe);
+    if (saved == ~0u || me == ~0u || (me & kHalt) != kHalt || d.read(kCpStat)) return false;
+    const uint32_t offset = (d.bytes - kBytes) & ~4095u;
+    if (!offset || offset < d.floor) return false;
+    const uint64_t mc = d.mc + offset;
+    d.write(kSelect, 0);
+    // Halt applies to both graphics pipes. Never take over another active
+    // ring, even if its owner left the command processors halted.
+    const uint64_t old = d.read(kBase) | (uint64_t{d.read(kBaseHi)} << 32);
+    if (d.read(kActive1) & 1) {
+        d.write(kSelect, saved);
+        return false;
+    }
+    if ((d.read(kActive) & 1) || d.read(kCsibLength)) {
+        const bool ours = old == (mc >> 8) && pair(d, kReport) == mc + kRptrMem &&
+                          pair(d, kPoll) == mc + kWptrMem && !(d.read(kDoorbell) & (1u << 30)) &&
+                          (!d.read(kCsibLength) || pair(d, kCsib) == mc + kClear);
+        if (!ours || ((d.read(kRptr) ^ d.read(kWptr)) & kMask)) {
+            d.write(kSelect, saved);
+            return false;
+        }
+        d.invalidate();
+        auto* prior = reinterpret_cast<const volatile uint32_t*>(d.vram + offset);
+        if (prior[kFence / 4] != prior[kWptrMem / 4]) {
+            d.write(kSelect, saved);
+            return false;
+        }
+    }
+    r.offset = d.alloc(kBytes, 4096);
+    if (!r.offset) {
+        d.write(kSelect, saved);
+        return false;
+    }
+    d.write(kActive, 0);
+    d.write(kCsibLength, 0);
+    auto* cpu = reinterpret_cast<volatile uint32_t*>(d.vram + r.offset);
+    for (uint32_t i = 0; i < kBytes / 4; ++i) cpu[i] = 0;
+    Stream csib{cpu + kClear / 4, 0};
+    clear_preamble(csib);
+    d.flush();
+    d.write(kCsib + 1, static_cast<uint32_t>((mc + kClear) >> 32));
+    d.write(kCsib, static_cast<uint32_t>(mc + kClear));
+    d.write(kCsibLength, static_cast<uint32_t>(csib.pos));
+    d.write(kDelay, 0);
+    d.write(kVmid, 0);
+    d.write(kDoorbell, 0);
+    constexpr uint32_t control = 13u | (11u << 8); // log2(ring bytes / 8), 1/4-ring report
+    d.write(kControl, control | (1u << 27) | (1u << 31)); // NO_UPDATE and RPTR_WR_ENA
+    d.write(kRptrWr, 0);
+    set_pair(d, kWptr, 0);
+    set_pair(d, kReport, mc + kRptrMem);
+    set_pair(d, kPoll, mc + kWptrMem);
+    d.delay(1000);
+    d.write(kControl, control);
+    d.write(kBase, static_cast<uint32_t>(mc >> 8));
+    d.write(kBaseHi, static_cast<uint32_t>(mc >> 40));
+    d.write(kActive, 1);
+    d.write(kMaxContext, 7);
+    d.write(kDeviceId, 1);
+    d.write(kSelect, saved);
+    d.write(kMe, me & ~kHalt);
+    Stream s{cpu, 0};
+    clear_preamble(s);
+    s(pm4_type3(kPm4SetBase, 3)); s(3); s(0x8000); s(0x8000); // CE partition
+    r.ready = finish(d, r, s);
+    return r.ready;
+}
+
+bool gfx_ring_submit(Device& d, GfxRing& r, const uint32_t* pm4, uint32_t count) {
+    if (!r.ready || !pm4 || !count || count > kGfxMaxDwords) return false;
+    Stream s{reinterpret_cast<volatile uint32_t*>(d.vram + r.offset), r.wptr};
+    s(pm4_type3(kPm4AcquireMem, 7));
+    s(0); s(~0u); s(0xffffff); s(0); s(0); s(10);
+    s(1u | (3u << 4) | (7u << 7) | (3u << 14)); // GLI, GLM, GLK, GLV, GL1, GL2
+    s(pm4_type3(0x42, 1)); s(0); // PFP_SYNC_ME
+    s(pm4_type3(0x12, 1)); s(0); // CLEAR_STATE
+    for (uint32_t i = 0; i < count; ++i) s(pm4[i]);
+    return finish(d, r, s);
+}
+
+void gfx_ring_stop(Device& d, GfxRing& r) {
+    if (r.ready) halt(d, r, true);
+}
+
+} // namespace fb::rdna

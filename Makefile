@@ -1359,6 +1359,9 @@ XE_HDRS := gpu/drivers/intel-xe/xe.h gpu/drivers/intel-xe/render_cmd.h gpu/drive
 	gpu/core/util/range_heap.h gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h gpu/core/pipe.h $(FB_DRV_H) \
 	$(ABI_HDRS) user/common/ring_client.h user/common/stop.h user/common/shm_map.h
 
+RDNA_SRCS := driver rdna_device rdna_cg rdna_queue rdna_fw rdna_pipe rdna_gfx_ring rdna_graphics_cg rdna_draw rdna_raster
+RDNA_OBJS := $(patsubst %,$(USER_DIR)/fb_rdna_%.o,$(RDNA_SRCS))
+
 FB_DRV_OBJS := \
 	$(USER_DIR)/fb_probe.o \
 	$(USER_DIR)/fb_boot.o \
@@ -1366,6 +1369,7 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_radeon.o \
 	$(USER_DIR)/fb_r300.o \
 	$(USER_DIR)/fb_r600.o \
+	$(RDNA_OBJS) \
 	$(USER_DIR)/fb_gcn.o \
 	$(USER_DIR)/fb_gcn_cg.o \
 	$(USER_DIR)/fb_gcn_pipe.o \
@@ -1458,9 +1462,15 @@ $(USER_DIR)/fb_r600.o: gpu/drivers/amd-r600/driver.cc $(FB_DRV_H) gpu/drivers/co
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
+RDNA_HDRS := $(wildcard gpu/drivers/amd-rdna/*.h) gpu/drivers/common/wc_read.h gpu/drivers/common/linear_blit.h gpu/drivers/common/pm4.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h gpu/drivers/common/amd_fw.h $(ABI_HDRS) user/common/ring_client.h
+
+$(USER_DIR)/fb_rdna_%.o: gpu/drivers/amd-rdna/%.cc $(RDNA_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
 GCN_HDRS := gpu/drivers/amd-gcn/gcn_internal.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h gpu/drivers/common/pm4.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
 
-$(USER_DIR)/fb_gcn.o: gpu/drivers/amd-gcn/driver.cc $(GCN_HDRS)
+$(USER_DIR)/fb_gcn.o: gpu/drivers/amd-gcn/driver.cc $(GCN_HDRS) gpu/drivers/common/amd_fw.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
@@ -1819,7 +1829,7 @@ test-gl-lists:
 	@mkdir -p build
 	$(CXX) -std=c++20 -O2 -Wall -Wextra -Werror -Igpu -Iinclude -Iuser -ffunction-sections -Wl,--gc-sections \
 		scripts/test_gl_lists.cc gpu/gl/gl_ctx.cc gpu/gl/gl_drm.cc gpu/gl/gl_fbo.cc gpu/gl/gl_glsl.cc gpu/gl/gl_variants.cc gpu/gl/gl_pixels.cc gpu/gl/gl_eval.cc gpu/gl/gl_select.cc gpu/gl/gl_compress.cc gpu/gl/gl_vao.cc gpu/gl/gl_ext.cc gpu/gl/gl_sampler.cc gpu/gl/gl_multisample.cc gpu/gl/gl_integer.cc gpu/gl/gl_xfb.cc gpu/gl/gl_ubo.cc gpu/gl/gl_storage.cc gpu/gl/gl_tess.cc gpu/gl/gl_subroutine.cc gpu/gl/gl_debug.cc gpu/gl/gl_robust.cc gpu/gl/gl_texbuf.cc gpu/gl/gl_core.cc gpu/gl/gl_sync.cc gpu/gl/gl_blend.cc gpu/gl/gl_arb.cc gpu/gl/gl_ifmt.cc gpu/gl/gl_sso.cc gpu/gl/gl_bind.cc gpu/gl/gl_dsa.cc gpu/gl/gl_viewport.cc gpu/gl/gl_resource.cc gpu/gl/gl_image.cc gpu/gl/gl_fixed.cc gpu/core/util/bc.cc gpu/core/util/sw_tnl.cc \
-		$(patsubst %,gpu/core/shader/glsl/%.cc,$(GLSL_SRCS)) gpu/core/shader/spirv.cc gpu/core/shader/ir.cc gpu/core/shader/interp.cc gpu/core/shader/arb.cc \
+		$(patsubst %,gpu/core/shader/glsl/%.cc,$(GLSL_SRCS)) gpu/core/shader/spirv.cc gpu/core/shader/ir.cc gpu/core/shader/interp.cc gpu/core/shader/arb.cc gpu/core/pipe.cc \
 		-o build/test_gl_lists
 	@build/test_gl_lists
 

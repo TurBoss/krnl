@@ -1,0 +1,47 @@
+// AMD RDNA graphics pipeline for single-sample filled primitives.
+// SPDX-License-Identifier: GPL-2.0-only
+#pragma once
+
+#include "abi/drm.h"
+#include <stdint.h>
+
+namespace fb::rdna {
+
+// GFX10.3 uses 64 KiB Z-order depth tiles. The surface and each row of
+// tiles start on a 64 KiB boundary. No mip chain, HTILE or base XOR.
+struct DepthLayout {
+    uint32_t tiles = 0; // 128x128 tiles per row
+    uint32_t bytes = 0;
+    uint16_t xmask[10]{}, ymask[10]{};
+    bool init(uint32_t gb_addr_config, uint32_t width, uint32_t height);
+    uint32_t offset(uint32_t x, uint32_t y) const; // byte offset, checked coordinates
+};
+
+struct DrawState {
+    uint64_t color = 0, depth = 0, vs = 0, ps = 0; // MC byte addresses, zero depth is unbound
+    uint32_t width = 0, height = 0, pitch = 0; // linear color pitch in bytes, multiple of 256
+    uint32_t x0 = 0, y0 = 0, x1 = 0, y1 = 0; // exclusive scissor
+    abi::PipePrim prim = abi::PipePrim::kTriangles;
+    uint32_t vertices = 0;
+    uint32_t vs_user[32]{}, vs_user_count = 4; // user SGPRs, default raw vertex descriptor
+    uint32_t vs_vgprs = 16; // register count, including the vertex ID
+    uint32_t ps_user[12]{}, ps_user_count = 0; // optional image and sampler
+    // A native VS exports clip coordinates. The shared frontend instead
+    // supplies pre-clipped window coordinates and reciprocal W.
+    bool native_vs = false, front_ccw = false, flat_first = false, half_z = false;
+    abi::PipeCull cull = abi::PipeCull::kNone;
+    float vp_x = 0, vp_y = 0, vp_w = 0, vp_h = 0, vp_near = 0, vp_far = 1;
+    abi::PipeCompare depth_func = abi::PipeCompare::kLess;
+    uint8_t color_mask = 15;
+    bool depth_write = false, flat = false, bgra = true;
+    // A packed, prevalidated index array with 'vertices' entries, no base
+    // vertex or primitive restart. Leave both fields zero for sequential IDs.
+    uint64_t index_mc = 0;
+    uint32_t index_bytes = 0; // 2 or 4 bytes per little-endian index
+};
+
+// Emit native-endian PM4 after CLEAR_STATE, returning dword count or 0 on error.
+constexpr uint32_t kDrawMaxDw = 512;
+uint32_t emit_draw(uint32_t* words, uint32_t capacity, const DrawState& d);
+
+} // namespace fb::rdna

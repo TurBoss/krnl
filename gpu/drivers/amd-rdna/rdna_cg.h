@@ -1,0 +1,34 @@
+// AMD RDNA wave32 compiler for the shared shader IR
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include "core/shader/ir.h"
+
+namespace fb::rdna {
+
+enum class Isa : uint8_t { kGfx101, kGfx103, kGfx11 };
+
+// Physical wave32 allocation. PGM_RSRC1 encodes VGPRS in units of 8 on GFX10.x.
+constexpr uint32_t wave32_vgpr_alloc(Isa isa, uint32_t count) {
+    const uint32_t granule = isa == Isa::kGfx101 ? 8 : 16;
+    return (count + granule - 1) & ~(granule - 1);
+}
+
+// GFX10.x raw byte addressing, XYZW, BUF_FMT_32_UINT, RESOURCE_LEVEL,
+// OOB_SELECT_RAW. A zero descriptor denotes an unbound resource.
+constexpr uint32_t kRawBufferControl = 0xfacu | (20u << 12) | (1u << 24) | (3u << 28);
+
+struct ComputeShader {
+    gpu::Vec<uint32_t> code;
+    uint32_t num_vgprs = 0, lds_bytes = 0;
+};
+
+// Wave32, USER_SGPR = 8: s[0:1] storage and s[2:3] constant buffer descriptor tables,
+// s[4:6] group counts, s7 reserved. Each table has one raw V# per pipe binding, with
+// STRIDE = 0, OOB_SELECT = 3, NUM_RECORDS = byte size rounded down to complete dwords.
+// Enable all TGID inputs (s8..10) and TIDIG_COMP_CNT = 2 (v0..2, packed in v0 on GFX11).
+// Unsupported modules and allocation failures return false with an empty output.
+bool compile_compute(Isa isa, const gpu::shader::Module& ir, ComputeShader& out);
+
+} // namespace fb::rdna

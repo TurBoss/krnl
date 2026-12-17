@@ -289,6 +289,21 @@ void compute_ids() {
     glDeleteProgram(p);
 }
 
+// Two bindings of one buffer must see a single allocation. Each invocation
+// writes disjoint words, including a partial final subgroup.
+void compute_alias() {
+    const GLuint p = compute("layout(local_size_x = 17) in;\n"
+                             "layout(std430, binding = 0) buffer A { uint a[]; };\n"
+                             "layout(std430, binding = 1) buffer B { uint b[]; };\n"
+                             "void main() { uint i = gl_GlobalInvocationID.x;\n"
+                             "  a[2u*i] = 3u*i+1u; b[2u*i+1u] = 5u*i+2u; }\n");
+    Words want(17 * 3 * 2);
+    for (GLuint i = 0; 2 * i < want.n; ++i) want[i * 2] = 3 * i + 1, want[i * 2 + 1] = 5 * i + 2;
+    Buffer b(want.n);
+    b.bind(0), b.bind(1), dispatch(p, 3), holds("aliased storage", b, want);
+    glDeleteProgram(p);
+}
+
 void compute_shared() {
     GLuint p = compute("layout(local_size_x = 128) in;\nshared uint a[128], total;\nshared int low;\nlayout(std430, binding = 0) writeonly buffer B { uvec4 o[]; };\nvoid main() {\n"
                        "  uint l = gl_LocalInvocationIndex, g = gl_WorkGroupID.x;\n  if (l == 0u) { total = 0u; low = 1000000; }\n"
@@ -2367,6 +2382,7 @@ constexpr Test kTests[] = {
     {"ssbo_atomics", atomics, {COMPUTE, SSBO}},
     {"ssbo_vertex_data", vertex_data, {COMPUTE, SSBO}},
     {"compute_ids", compute_ids, {COMPUTE, SSBO}},
+    {"compute_alias", compute_alias, {COMPUTE, SSBO}},
     {"compute_shared_barrier", compute_shared, {COMPUTE, SSBO}},
     {"compute_indirect", compute_indirect, {COMPUTE, SSBO}},
     {"compute_chain", compute_chain, {COMPUTE, SSBO}},

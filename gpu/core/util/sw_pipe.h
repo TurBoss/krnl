@@ -28,6 +28,20 @@ const shader::interp::Program* sw_shader_program(const pipe::Shader* sh);
 // st.sbuf and st.img; accesses outside a bound range read 0 and are not written.
 bool sw_pipe_dispatch(uint8_t* vram, uint64_t vram_size, const pipe::State& st, const pipe::Dispatch& d);
 
+// Shared vertex processing for drivers with hardware triangle rasterization.
+// A batch contains whole triangles after assembly, clipping and culling. The
+// requested fragment input already accounts for provoking and back colours.
+struct RasterVertex {
+    float x, y, z, inv_w; // window coordinates and reciprocal clip w
+    float value[4];
+};
+struct RasterBatch {
+    Vec<RasterVertex> vertices;
+    uint32_t input = 0, limit = 0;
+    pipe::Rect clip{};
+};
+bool prepare_triangles(const pipe::State& st, const pipe::Draw& draw, RasterBatch& batch);
+
 // samples: when set, the samples that pass the depth/stencil tests and are not discarded are added to it
 bool sw_pipe_draw(uint8_t* vram, uint64_t vram_size, const pipe::State& st, const pipe::Draw& draw,
                   uint64_t* samples = nullptr, pipe::PrimCount* prims = nullptr);

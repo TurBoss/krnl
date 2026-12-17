@@ -313,7 +313,7 @@ struct FixedScope {
 bool hw_mode(const fb::FbDev* dev) { return dev->pipe_draw || g_fixed; }
 
 bool hw_compute(fb::FbDev* dev) {
-    if (!dev->pipe_dispatch || !dev->pipe_caps) return false;
+    if (!dev->pipe_dispatch || !dev->pipe_caps || (!hw_mode(dev) && !dev->pipe_compute_host)) return false;
     abi::PipeCaps c{};
     dev->pipe_caps(dev, c);
     return (c.features & abi::kPipeFeatCompute) && c.max_cs_threads;
@@ -434,9 +434,9 @@ uint32_t layer_range(uint32_t& layer, uint32_t slices) {
 
 // Render or blit surface of one level and layer (array layer, cube face or 3D slice), seen as view unless kNone.
 bool surface(const fb::FbDev* dev, FileId file, uint32_t handle, bool depth, uint32_t level, uint32_t layer,
-             pipe::Surface& s, PipeFmt view = PipeFmt::kNone) {
+             pipe::Surface& s, PipeFmt view = PipeFmt::kNone, bool attachment = false) {
     BoView v;
-    if (!bo_view(const_cast<fb::FbDev*>(dev), handle, file, v)) return false;
+    if (!bo_view(const_cast<fb::FbDev*>(dev), handle, file, v, depth && attachment)) return false;
     s = {};
     if (v.tex.fmt != PipeFmt::kNone) {
         const pipe::Texture& t = v.tex;
@@ -669,9 +669,10 @@ int32_t resolve_stage(fb::FbDev* dev, PipeClient& pc, FileId file, uint32_t s, c
 
 // Driver program of a module, or the software one; 0 or an error, after which the object is freed
 int32_t shader_compile(fb::FbDev* dev, ShaderObj& obj) {
-    if (hw_mode(dev)) {
+    const bool compute = obj.ir->stage == shader::Stage::kCompute;
+    const bool offer = !compute || hw_compute(dev);
+    if (hw_mode(dev) || (compute && offer)) {
         reason_clear(dev);
-        const bool offer = obj.ir->stage != shader::Stage::kCompute || hw_compute(dev);
         if (!offer) dev->pipe_reason = "compute stage"; // the driver has no compute dispatch
         pipe_reap(dev, false);
         obj.hw = dev->pipe_shader_create && offer ? dev->pipe_shader_create(dev, *obj.ir) : nullptr;
@@ -680,7 +681,8 @@ int32_t shader_compile(fb::FbDev* dev, ShaderObj& obj) {
             reason_clear(dev);
             obj.hw = dev->pipe_shader_create ? dev->pipe_shader_create(dev, *obj.ir) : nullptr;
         }
-        if (!obj.hw && sw_fallback(dev) && (obj.sw = g_sw_backend.shader_create(*obj.ir)))
+        if (!obj.hw && (!hw_mode(dev) || sw_fallback(dev)) && g_sw_backend.shader_create &&
+            (obj.sw = g_sw_backend.shader_create(*obj.ir)))
             dev->pipe_shader_create ? sw_used_driver(dev, kOpShader) : sw_used(dev, kOpShader, "no driver shaders");
         if (!obj.hw && !obj.sw) return shader_free(dev, obj), abi::kErrNotImpl;
     } else if (g_sw_backend.shader_create) {
@@ -757,7 +759,8 @@ int32_t resolve(fb::FbDev* dev, PipeClient& pc, FileId file, bool draw, bool ind
             return abi::kErrInval;
     }
     st.zs = {};
-    if (pc.zs_h != kPipeNone && !surface(dev, file, pc.zs_h, true, pc.zs_level, pc.zs_layer, st.zs))
+    if (pc.zs_h != kPipeNone && !surface(dev, file, pc.zs_h, true, pc.zs_level, pc.zs_layer, st.zs, PipeFmt::kNone,
+                                          !hw_mode(dev) && dev->pipe_raster && dev->pipe_raster_clear))
         return abi::kErrInval;
     st.stencil = {};
     if (pc.stencil_h != kPipeNone) {
@@ -1450,6 +1453,38 @@ abi::PipePrim tess_prim(const shader::Module& tes) {
     return tes.point_mode ? abi::PipePrim::kPoints : tes.domain == shader::Domain::kIsolines ? abi::PipePrim::kLines : abi::PipePrim::kTriangles;
 }
 
+// Stencil does a read/modify/write per covered sample. Scalar reads from
+// a write-combined aperture can stall a software draw for seconds. Read
+// the packed plane in bulk and write it back before the next command.
+// Only host-addressed, single-plane attachments with no other writers.
+struct HostStencil {
+    pipe::Surface& z;
+    pipe::Mem saved;
+    Vec<uint32_t> words;
+
+    HostStencil(fb::FbDev* dev, pipe::State& st) : z(st.zs), saved(z.mem) {
+        if (hw_mode(dev) || !dev->hw_read_rect || !st.ds.stencil || st.gfx_stores || st.so.nbuf ||
+            z.fmt != PipeFmt::kZ24UnormS8Uint || z.layers != 1 || z.samples != 1 || !sw_linear(z) ||
+            !z.width || !z.height || z.pitch != 4ull * z.width) return;
+        const uintptr_t base = reinterpret_cast<uintptr_t>(dev->pixels);
+        const uint64_t size = uint64_t{z.pitch} * z.height;
+        if (saved.vram < base || saved.vram - base >= dev->vram_bytes ||
+            size > dev->vram_bytes - (saved.vram - base) || size > saved.size || size > SIZE_MAX) return;
+        for (uint32_t i = 0; i < st.ncolor; ++i) {
+            const auto& m = st.color[i].mem;
+            if (m.size && m.vram < saved.vram + size && saved.vram < m.vram + m.size) return;
+        }
+        if (words.resize(size / 4) &&
+            dev->hw_read_rect(dev, saved.vram - base, 0, z.pitch, 0, 0, z.width, z.height, words.data()))
+            z.mem = {reinterpret_cast<uintptr_t>(words.data()), size};
+    }
+    ~HostStencil() {
+        if (z.mem.vram == saved.vram) return;
+        __builtin_memcpy(reinterpret_cast<void*>(uintptr_t(saved.vram)), words.data(), z.mem.size);
+        z.mem = saved;
+    }
+};
+
 int32_t run_draw(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Draw& d, uint32_t& budget) {
     if (d.prim > abi::PipePrim::kPatches || !d.count || !d.instances || d.instances > kMaxInstances)
         return abi::kErrInval;
@@ -1498,7 +1533,6 @@ int32_t run_draw(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Draw& 
         if (hw_mode(dev)) note(dev, true, kOpDraw, "software draw into driver layouts", fb::FbDev::kPipeNoReasonVal);
         return abi::kErrNotImpl;
     }
-    ++g_pipe_sw_draws;
     gpu_wait_idle(dev); // surfaces may be written by the GPU
     if (dev->hw_sync_front && pc.st.ncolor > 0) {
         BoView cv;
@@ -1513,6 +1547,15 @@ int32_t run_draw(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Draw& 
     for (uint32_t i = 0; i < shader::kMaxVertexStreams; ++i)
         count |= pc.active(abi::PipeQueryType::kPrimsGenerated, i) || pc.active(abi::PipeQueryType::kPrimsWritten, i);
     for (uint32_t i = 0; i < abi::kPipeQueryStats; ++i) count |= pc.active_q[abi::kPipeQueryStatFirst + i] != nullptr;
+    if (!hw_mode(dev) && dev->pipe_raster && !samples && !count) {
+        const auto result = dev->pipe_raster(dev, pc.st, d);
+        if (result == fb::FbDev::RasterResult::kSubmitted) return ++g_pipe_hw_draws, pc.st.dirty = 0, 0;
+        if (result == fb::FbDev::RasterResult::kFailed) return hw_failed(dev, kOpDraw), abi::kErrInval;
+    }
+    if (dev->pipe_resolve_host && pc.st.zs.valid() &&
+        !dev->pipe_resolve_host(dev, pc.st.zs.mem.vram, pc.st.zs.mem.size)) return abi::kErrInval;
+    HostStencil stencil(dev, pc.st);
+    ++g_pipe_sw_draws;
     if (!g_sw_backend.draw(sm.base, sm.extent, pc.st, d, samples, count ? &prims : nullptr)) return abi::kErrInval;
     for (uint32_t i = 0; i < shader::kMaxVertexStreams; ++i) {
         if (QueryObj* q = pc.active(abi::PipeQueryType::kPrimsGenerated, i)) q->sw += prims.stream[i].generated;
@@ -1530,6 +1573,13 @@ int32_t run_clear(fb::FbDev* dev, PipeClient& pc, const pipe::Clear& c) {
     const SwMem sm(dev);
     // targets the driver cannot clear are cleared in software when its layouts are linear
     reason_clear(dev);
+    if (!hw_mode(dev) && dev->pipe_raster_clear) {
+        const auto result = dev->pipe_raster_clear(dev, st, c);
+        if (result == fb::FbDev::RasterResult::kSubmitted) return 0;
+        if (result == fb::FbDev::RasterResult::kFailed) return hw_failed(dev, kOpClear), abi::kErrInval;
+    }
+    if (dev->pipe_resolve_host && st.zs.valid() &&
+        !dev->pipe_resolve_host(dev, st.zs.mem.vram, st.zs.mem.size)) return abi::kErrInval;
     if (hw_mode(dev) && dev->pipe_clear && dev->pipe_clear(dev, st, c)) return driver_ok(dev, kOpClear), 0;
     if ((hw_mode(dev) && (!sw_fallback(dev) || !sw_linear(st))) || !g_sw_backend.clear)
         return hw_mode(dev) ? refused(dev, kOpClear, dev->pipe_clear) : abi::kErrNotImpl;
@@ -1546,7 +1596,7 @@ int32_t resolve_compute(fb::FbDev* dev, PipeClient& pc, FileId file, bool force_
     pipe::State& st = pc.st;
     ShaderObj* cs = pc.cs_id ? find_shader(pc, pc.cs_id) : nullptr;
     if (!cs) return abi::kErrInval;
-    pc.sw_dispatch = force_sw || !hw_mode(dev) || !cs->hw || !dev->pipe_dispatch;
+    pc.sw_dispatch = force_sw || !cs->hw || !dev->pipe_dispatch || (!hw_mode(dev) && !dev->pipe_compute_host);
     if (pc.sw_dispatch && !cs->sw && (!g_sw_backend.shader_create || !(cs->sw = g_sw_backend.shader_create(*cs->ir))))
         return abi::kErrNotImpl;
     st.cs = pc.sw_dispatch ? static_cast<pipe::Shader*>(cs->sw) : cs->hw, st.cs_ir = cs->ir;
@@ -1586,10 +1636,19 @@ uint64_t cs_invocations(const SwMem& sm, const pipe::State& st, const pipe::Disp
 int32_t run_dispatch(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Dispatch& d) {
     if (const int32_t r = resolve_compute(dev, pc, file, false)) return r;
     const SwMem sm(dev);
+    if (!pc.sw_dispatch && dev->pipe_dispatch_supported && !dev->pipe_dispatch_supported(dev, pc.st, d)) {
+        if (const int32_t r = resolve_compute(dev, pc, file, true)) return r;
+    }
     query_for(dev, pc, dispatch_query, pc.sw_dispatch);
     if (!pc.sw_dispatch) {
         reason_clear(dev);
-        if (dev->pipe_dispatch(dev, pc.st, d)) return driver_ok(dev, kOpDispatch), ++g_pipe_hw_dispatches, 0;
+        // A compute-only queue has no graphics query hooks. Indirect counts may alias a shader output.
+        QueryObj* q = hw_mode(dev) ? nullptr : pc.active(abi::PipeQueryType::kCsInvocations);
+        const uint64_t invocations = q ? cs_invocations(sm, pc.st, d) : 0;
+        if (dev->pipe_dispatch(dev, pc.st, d)) {
+            if (q) q->sw += invocations;
+            return driver_ok(dev, kOpDispatch), ++g_pipe_hw_dispatches, 0;
+        }
         return hw_failed(dev, kOpDispatch), abi::kErrInval;
     }
     if (!g_sw_backend.dispatch || (hw_mode(dev) && (!sw_fallback(dev) || !sw_linear_compute(pc.st)))) {
@@ -1786,6 +1845,7 @@ void pipe_caps(fb::FbDev* dev, abi::PipeCaps& c, const PipeClient* pc) {
     } else {
         if (g_sw_backend.caps) g_sw_backend.caps(c);
         c.features &= ~(abi::kPipeFeatHw | abi::kPipeFeatFallback);
+        if (dev->pipe_raster) c.features |= abi::kPipeFeatHw | abi::kPipeFeatFallback;
         c.hw_level = static_cast<uint32_t>(dev->hw_3d_accel ? abi::PipeLevel::kFixed : abi::PipeLevel::kNone);
         c.samples_bits = g_sw_backend.draw ? 64 : 0;
         c.timer_bits = 64; // the CPU clock

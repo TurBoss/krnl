@@ -87,6 +87,7 @@ Messages carry up to `kDrmShmMaxBytes` (64 KiB; 4 KiB on sparc, mips and 32-bit 
 | intel-gen6, Sandy Bridge | blitter, 1, 2 and 4 bytes per pixel | CPU | blitter, opaque 1 bpp |
 | intel-xe | blitter, 1, 2, 3 and 4 bytes per pixel | 3D engine | 3D engine, also `kBlitMono1bpp` |
 | amd-gcn | hooks for 32 bpp, else 3D engine | 3D engine | 3D engine |
+| [amd-rdna](amd-rdna.md) | compute for aligned screen fills and disjoint screen copies, else CPU | CPU | CPU |
 | nv-fermi | hooks for 32 bpp, else 3D engine | 3D engine | 3D engine |
 | nv-tesla | hooks for 32 bpp, else 3D engine | 3D engine for 8888 targets, else CPU | as composite |
 | virtio-gpu (virgl) | host GPU on the screen, else CPU | host GPU on the screen, else CPU | as composite |

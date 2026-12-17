@@ -1,0 +1,392 @@
+// Synchronous RDNA compute on the shared pipe's linear system-memory buffers.
+// SPDX-License-Identifier: GPL-2.0-only
+#include "drivers/amd-rdna/rdna_device.h"
+#include "drivers/amd-rdna/rdna_depth.h"
+#include "core/mem.h"
+#include "core/shader/linear_image.h"
+#include "drivers/common/linear_blit.h"
+
+namespace fb::rdna {
+namespace {
+namespace P = gpu::pipe;
+namespace S = gpu::shader;
+
+constexpr uint32_t kArena = 16u << 20;
+constexpr uint32_t kBuffers = P::kMaxStorageBufs + P::kMaxCbufs;
+constexpr uint32_t kCode = (16u * kBuffers + 255u) & ~255u;
+
+// Image formats and strides are resolved at dispatch time. Keep one
+// specialization for each shader. Buffer addresses are never part of the key.
+struct Program {
+    ComputeShader cs;
+    S::LinearImages key;
+
+    bool specialize(Isa isa, const S::Module& ir, const P::State& st) {
+        if (ir.images.empty()) return true;
+        S::LinearImages next;
+        if (!next.plan(ir, st.img)) return false;
+        if (!cs.code.empty() && key == next) return true;
+        S::Module lowered;
+        if (!next.lower(ir, lowered) || !compile_compute(isa, lowered, cs)) return false;
+        key = next;
+        return true;
+    }
+};
+
+struct Range {
+    uintptr_t ptr = 0;
+    uint32_t size = 0, off = 0;
+    bool writes = false;
+    bool direct = false; // off is a validated byte offset in the VRAM aperture
+};
+
+// One private allocation per queue, reused only after RELEASE_MEM completes.
+// Each buffer has its own aligned copy. Decline overlapping views before submission
+// so aliasing and writes through more than one binding retain software semantics.
+struct Layout {
+    Range ranges[kBuffers]{};
+    uint32_t end = kCode;
+    const Device* device = nullptr;
+
+    bool add(uint32_t i, uint64_t ptr, uint64_t size, bool writes) {
+        if (!size) return true;
+        if (i >= kBuffers || !ptr || ptr > UINTPTR_MAX || size > UINTPTR_MAX - ptr || size > UINT32_MAX)
+            return false;
+        for (const Range& r : ranges)
+            if (r.size && (writes || r.writes) && ptr < r.ptr + r.size && r.ptr < ptr + size) return false;
+        if (device && !(ptr & 3u) && device->resident(ptr, size)) {
+            ranges[i] = {static_cast<uintptr_t>(ptr), static_cast<uint32_t>(size),
+                         static_cast<uint32_t>(ptr - device->vram), writes, true};
+            return true;
+        }
+        if (size > kArena - end) return false;
+        ranges[i] = {static_cast<uintptr_t>(ptr), static_cast<uint32_t>(size), end, writes};
+        end = (end + static_cast<uint32_t>(size) + 255u) & ~255u;
+        return true;
+    }
+
+    bool reserve(const ComputeShader& cs) {
+        if (cs.code.empty() || cs.code.size() > (kArena - kCode) / 4) return false;
+        end = (kCode + static_cast<uint32_t>(cs.code.size()) * 4u + 255u) & ~255u;
+        return true;
+    }
+
+    bool plan(const S::Module& ir, const Program& prog, const P::State& st) {
+        if (!reserve(prog.cs)) return false;
+        for (const auto& sb : ir.sbufs) {
+            if (sb.binding >= P::kMaxStorageBufs) return false;
+            const auto& m = st.sbuf[sb.binding];
+            if (!add(sb.binding, m.vram, m.size, sb.writes)) return false;
+        }
+        for (const auto& im : ir.images) {
+            const auto& v = prog.key.views[im.unit];
+            const uint64_t ptr = st.img[im.unit].tex.mem.vram;
+            if (v.offset > UINTPTR_MAX - ptr ||
+                !add(prog.key.slot[im.unit], ptr + v.offset, v.slice * v.d, im.writes)) return false;
+        }
+        for (const auto& cb : ir.cbufs) {
+            if (cb.binding >= P::kMaxCbufs) return false;
+            const auto& c = st.cb[2][cb.binding];
+            if (!add(P::kMaxStorageBufs + cb.binding, reinterpret_cast<uintptr_t>(c.cpu), c.bytes, false)) return false;
+        }
+        return true;
+    }
+};
+
+bool launch(Device& d, const ComputeShader& cs, const uint32_t local[3], const Layout& layout, const P::Dispatch& dp) {
+    QueueDispatch a{};
+    for (unsigned i = 0; i < 3; ++i) {
+        const uint32_t n = dp.indirect.size >= 12
+            ? abi::rd_le32(reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(dp.indirect.vram)) + 4u * i)
+            : dp.groups[i];
+        if (!n || n > P::kMaxGroups) return true;
+        a.groups[i] = a.user[4 + i] = n;
+        a.local[i] = local[i];
+    }
+    const uint64_t table = d.mc + d.arena;
+    const uint64_t constants = table + 16u * P::kMaxStorageBufs;
+    a.user[0] = static_cast<uint32_t>(table), a.user[1] = static_cast<uint32_t>(table >> 32);
+    a.user[2] = static_cast<uint32_t>(constants), a.user[3] = static_cast<uint32_t>(constants >> 32);
+    a.user_count = 8;
+    a.shader = table + kCode;
+    a.vgprs = cs.num_vgprs;
+    a.lds_bytes = cs.lds_bytes;
+
+    auto* cpu = reinterpret_cast<uint8_t*>(d.vram + d.arena);
+    __builtin_memset(cpu, 0, kCode);
+    for (uint32_t i = 0; i < cs.code.size(); ++i) abi::wr_le32(cpu + kCode + i * 4, cs.code[i]);
+    for (uint32_t i = 0; i < kBuffers; ++i) {
+        const auto& r = layout.ranges[i];
+        if (r.size < 4) continue;
+        raw_buffer(cpu + 16u * i, (r.direct ? d.mc : table) + r.off, r.size);
+        if (!r.direct) __builtin_memcpy(cpu + r.off, reinterpret_cast<const void*>(r.ptr), r.size);
+    }
+    if (!queue_dispatch(d, d.queue, a)) {
+        if (!d.queue.ready) d.base.hw_info = "compute queue lost";
+        return false;
+    }
+    d.invalidate();
+    for (const Range& r : layout.ranges)
+        if (!r.direct && r.writes && r.size >= 4) __builtin_memcpy(reinterpret_cast<void*>(r.ptr), cpu + r.off, r.size & ~3u);
+    return true;
+}
+
+P::Shader* create(FbDev* self, const S::Module& ir) {
+    auto& d = *reinterpret_cast<Device*>(self);
+    if (!d.queue.ready || !ir.samplers.empty()) {
+        self->pipe_reason = d.queue.ready ? "compute sampler" : "compute queue lost";
+        return nullptr;
+    }
+    auto* cs = gpu::make<Program>();
+    if (!cs) return nullptr;
+    if (ir.images.empty() && !compile_compute(d.isa, ir, cs->cs)) {
+        self->pipe_reason = "unsupported compute IR or register pressure";
+        gpu::destroy(cs);
+        return nullptr;
+    }
+    return reinterpret_cast<P::Shader*>(cs);
+}
+
+bool supported(FbDev* self, const P::State& st, const P::Dispatch&) {
+    Layout layout;
+    auto& d = *reinterpret_cast<Device*>(self);
+    auto& prog = *reinterpret_cast<Program*>(st.cs);
+    layout.device = &d;
+    return d.queue.ready && prog.specialize(d.isa, *st.cs_ir, st) && layout.plan(*st.cs_ir, prog, st);
+}
+
+bool dispatch(FbDev* self, P::State& st, const P::Dispatch& dp) {
+    auto& d = *reinterpret_cast<Device*>(self);
+    const auto& prog = *reinterpret_cast<const Program*>(st.cs);
+    Layout layout;
+    layout.device = &d;
+    return d.queue.ready && layout.plan(*st.cs_ir, prog, st) && launch(d, prog.cs, st.cs_ir->local_size, layout, dp);
+}
+
+bool dispatch_blit(Device& d, Layout& layout, uint32_t width, uint32_t h, uint32_t dst_pitch,
+                   uint32_t src_pitch, uint32_t pixel) {
+    const uint32_t params[] = {abi::cpu_to_le32(width), abi::cpu_to_le32(dst_pitch),
+                               abi::cpu_to_le32(src_pitch), abi::cpu_to_le32(pixel)};
+    const auto& cs = src_pitch ? d.copy : d.fill;
+    if (!layout.reserve(cs) || !layout.add(P::kMaxStorageBufs, reinterpret_cast<uintptr_t>(params), sizeof(params), false))
+        return false;
+    const uint32_t local[] = {linear_blit::kThreads, 1, 1};
+    P::Dispatch dp;
+    dp.groups[0] = (width + local[0] - 1) / local[0];
+    dp.groups[1] = h;
+    return launch(d, cs, local, layout, dp);
+}
+
+// Use the same native compiler and VMID 0 descriptors for linear video memory.
+// Refuse sub-dword edges and overlapping spans before touching the destination.
+bool blit(FbDev* self, const Area& dst, const Area* src, uint32_t w, uint32_t h, uint32_t bytes, uint32_t pixel) {
+    auto& d = *reinterpret_cast<Device*>(self);
+    if (!d.queue.ready || !w || !h || h > P::kMaxGroups || (bytes != 1 && bytes != 2 && bytes != 4)) return false;
+    const uint64_t row = uint64_t{w} * bytes;
+    if ((row & 3u) || row > P::kMaxGroups * linear_blit::kThreads * 4u) return false;
+    Layout layout;
+    auto area = [&](const Area& a, Range& r) {
+        const uint64_t x = uint64_t{a.x} * bytes;
+        if (x + row > a.pitch || a.off >= self->vram_bytes || (a.pitch & 3u)) return false;
+        const uint64_t y = uint64_t{a.y} * a.pitch;
+        if (y >= self->vram_bytes) return false;
+        const uint64_t off = a.off + y + x, size = (h - 1ull) * a.pitch + row;
+        if ((off & 3u) || off + size > self->vram_bytes) return false;
+        const auto origin = reinterpret_cast<uintptr_t>(self->pixels) - d.vram;
+        r = {0, static_cast<uint32_t>(size), static_cast<uint32_t>(origin + off), false, true};
+        return true;
+    };
+    Range& to = layout.ranges[0];
+    Range& from = layout.ranges[1];
+    if (!area(dst, to)) return false;
+    if (src && (!area(*src, from) || (to.off < from.off + from.size && from.off < to.off + to.size))) return false;
+    if (bytes == 1) pixel = (pixel & 255u) * 0x01010101u;
+    if (bytes == 2) pixel = (pixel & 65535u) * 0x00010001u;
+    const auto width = static_cast<uint32_t>(row / 4);
+    return dispatch_blit(d, layout, width, h, dst.pitch, src ? src->pitch : 0, pixel);
+}
+
+void attach_blits(Device& d) {
+    S::Module fill, copy;
+    if (!linear_blit::build(fill, false) || !linear_blit::build(copy, true) ||
+        !compile_compute(d.isa, fill, d.fill) || !compile_compute(d.isa, copy, d.copy)) return;
+    d.base.hw_fill_area = [](FbDev* b, const Area& a, uint32_t w, uint32_t h, uint32_t bytes, uint32_t pixel) {
+        return blit(b, a, nullptr, w, h, bytes, pixel);
+    };
+    d.base.hw_copy_area = [](FbDev* b, const Area& a, const Area& src, uint32_t w, uint32_t h, uint32_t bytes) {
+        return blit(b, a, &src, w, h, bytes, 0);
+    };
+    d.base.hw_2d_accel = true;
+}
+
+// Test the same IR, descriptor, queue and readback path the clients will use.
+// Two partial waves exercise group and local IDs, and the final store is out of bounds.
+bool smoke(Device& d) {
+    S::Module ir;
+    ir.stage = S::Stage::kCompute;
+    ir.local_size[0] = 8;
+    ir.sbuf(0, true);
+    const auto id = S::isrc(ir.input(S::Sem::kGlobalId));
+    const auto offset = ir.temp(), result = ir.temp();
+    ir.emit(S::Op::kShl, S::rdst(offset, 1), id, S::msrc(ir.imm_u(2, 0, 0, 0)));
+    ir.emit(S::Op::kIAdd, S::rdst(result, 1), id, S::msrc(ir.imm_u(41, 0, 0, 0)));
+    S::Dst dst{};
+    dst.mask = 1;
+    ir.emit(S::Op::kStG, dst, S::rsrc(offset), S::rsrc(result));
+    uint32_t data[16]{};
+    Layout layout;
+    ComputeShader cs;
+    if (ir.failed() || !compile_compute(d.isa, ir, cs)) return false;
+    if (!layout.reserve(cs)) return false;
+    if (!layout.add(0, reinterpret_cast<uintptr_t>(data), 15 * 4, true)) return false;
+    P::Dispatch dp;
+    dp.groups[0] = 2;
+    auto* guard = reinterpret_cast<volatile uint32_t*>(d.vram + d.arena + layout.ranges[0].off + 60);
+    *guard = 0xdecafbad;
+    if (!launch(d, cs, ir.local_size, layout, dp) || *guard != 0xdecafbad) return false;
+    for (uint32_t i = 0; i < 15; ++i)
+        if (abi::le32_to_cpu(data[i]) != 41u + i) return false;
+    return true;
+}
+// Linear windows use the host-addressed pipe, including buffers backed by
+// the exposed VRAM heap. Never put a CPU address into a GPU descriptor.
+bool linear_depth(Device& d, const P::Surface& zs, Range& out) {
+    const uint64_t begin = reinterpret_cast<uintptr_t>(d.base.pixels);
+    if (!d.queue.ready || !d.vram || begin < d.vram || zs.mem.vram < begin || (zs.mem.vram & 3u) ||
+        !zs.width || !zs.height || zs.width > 16384 || zs.height > 16384 || zs.samples != 1 ||
+        zs.layers != 1 || zs.tiling || zs.driver_zs || zs.pitch < zs.width * 4u || (zs.pitch & 3u) ||
+        (zs.fmt != abi::PipeFmt::kZ24UnormS8Uint && zs.fmt != abi::PipeFmt::kZ32Float)) return false;
+    const uint64_t off = zs.mem.vram - begin, absolute = zs.mem.vram - d.vram;
+    const uint64_t bytes = (zs.height - 1ull) * zs.pitch + 4ull * zs.width;
+    if (off >= d.base.vram_bytes || bytes > d.base.vram_bytes - off || bytes > zs.mem.size ||
+        absolute >= d.bytes || bytes > d.bytes - absolute) return false;
+    out = {0, static_cast<uint32_t>(bytes), static_cast<uint32_t>(absolute), false, true};
+    return true;
+}
+
+bool depth_program(Device& d, ComputeShader& cs, depth::OpKind kind, bool packed) {
+    if (!cs.code.empty()) return true;
+    S::Module ir;
+    return depth::build(ir, kind, packed) && compile_compute(d.isa, ir, cs);
+}
+} // namespace
+
+bool depth_convert(Device& d, const P::Surface& zs, uint32_t tiled_offset,
+                   const DepthLayout& layout, bool store) {
+    Layout l;
+    if (!linear_depth(d, zs, l.ranges[0]) || !d.render || tiled_offset < d.render || (tiled_offset & 65535) ||
+        layout.tiles != (zs.width + 127) / 128 || layout.bytes != layout.tiles * ((zs.height + 127) / 128) * 65536 ||
+        uint64_t{tiled_offset} + layout.bytes > uint64_t{d.render} + d.render_bytes) return false;
+    l.ranges[1] = {0, layout.bytes, tiled_offset, false, true};
+    const bool packed = zs.fmt == abi::PipeFmt::kZ24UnormS8Uint;
+    auto& cs = store ? d.depth_store[packed] : d.depth_load[packed];
+    if (!depth_program(d, cs, store ? depth::OpKind::kStore : depth::OpKind::kLoad, packed)) return false;
+    const uint32_t params[] = {abi::cpu_to_le32(zs.width), abi::cpu_to_le32(zs.pitch), abi::cpu_to_le32(zs.height), 0};
+    gpu::Vec<uint32_t> lut;
+    if (!lut.resize(zs.width + zs.height)) return false;
+    for (uint32_t x = 0; x < zs.width; ++x) lut[x] = abi::cpu_to_le32(layout.offset(x, 0));
+    for (uint32_t y = 0; y < zs.height; ++y) lut[zs.width + y] = abi::cpu_to_le32(layout.offset(0, y));
+    if (!l.reserve(cs) || !l.add(2, reinterpret_cast<uintptr_t>(lut.data()), 4u * zs.width, false) ||
+        !l.add(3, reinterpret_cast<uintptr_t>(lut.data() + zs.width), 4u * zs.height, false) ||
+        !l.add(P::kMaxStorageBufs, reinterpret_cast<uintptr_t>(params), sizeof(params), false)) return false;
+    const uint32_t local[] = {8, 8, 1};
+    P::Dispatch dp;
+    dp.groups[0] = (zs.width + 7) / 8;
+    dp.groups[1] = (zs.height + 7) / 8;
+    return launch(d, cs, local, l, dp);
+}
+
+bool depth_fill(Device& d, const P::Surface& zs, uint32_t value, uint32_t mask) {
+    Layout l;
+    if (!linear_depth(d, zs, l.ranges[0])) return false;
+    if (!mask) return true;
+    auto& cs = d.depth_mask;
+    const uint32_t params[] = {abi::cpu_to_le32(zs.width), abi::cpu_to_le32(zs.pitch),
+                               abi::cpu_to_le32(~mask), abi::cpu_to_le32(value & mask)};
+    if (!depth_program(d, cs, depth::OpKind::kFill, false) ||
+        !l.reserve(cs) || !l.add(P::kMaxStorageBufs, reinterpret_cast<uintptr_t>(params), sizeof(params), false))
+        return false;
+    const uint32_t local[] = {64, 1, 1};
+    P::Dispatch dp;
+    dp.groups[0] = (zs.width + 63) / 64;
+    dp.groups[1] = zs.height;
+    return launch(d, cs, local, l, dp);
+}
+
+void depth_discard(Device& d) {
+    d.cached_z = {};
+    d.z_dirty = false;
+}
+
+bool depth_resolve(Device& d) {
+    if (d.z_dirty) {
+        DepthLayout layout;
+        if (!layout.init(d.read(0x263e), d.cached_z.width, d.cached_z.height) ||
+            !depth_convert(d, d.cached_z, d.render, layout, true)) return false;
+        ++d.z_stores;
+    }
+    depth_discard(d);
+    return true;
+}
+
+static bool same_depth(const P::Surface& z, const P::Surface& zs) {
+    return z.valid() && z.mem.vram == zs.mem.vram && z.mem.size == zs.mem.size && z.fmt == zs.fmt &&
+           z.width == zs.width && z.height == zs.height && z.pitch == zs.pitch &&
+           z.samples == zs.samples && z.layers == zs.layers && !zs.tiling && !zs.driver_zs;
+}
+
+// A full depth clear makes the previous depth contents unobservable. The
+// stencil byte stays in the linear surface and is merged on writeback.
+bool depth_clear_tiles(Device& d, const P::Surface& zs, uint32_t bits) {
+    DepthLayout layout;
+    Range linear;
+    if (!d.render || zs.mem.vram < reinterpret_cast<uintptr_t>(d.base.pixels) + d.base.fb_bytes ||
+        !linear_depth(d, zs, linear) || !layout.init(d.read(0x263e), zs.width, zs.height) ||
+        layout.bytes > d.render_bytes || (!same_depth(d.cached_z, zs) && !depth_resolve(d))) return false;
+    Layout l;
+    l.ranges[0] = {0, layout.bytes, d.render, false, true};
+    constexpr uint32_t tile = 65536;
+    if (!dispatch_blit(d, l, tile / 4, layout.bytes / tile, tile, 0, bits)) return false;
+    d.cached_z = zs;
+    d.z_dirty = true;
+    return true;
+}
+
+bool depth_acquire(Device& d, const P::Surface& zs, const DepthLayout& layout) {
+    if (same_depth(d.cached_z, zs)) return d.queue.ready;
+    if (!depth_resolve(d) || !depth_convert(d, zs, d.render, layout, false)) return false;
+    ++d.z_loads;
+    d.cached_z = zs;
+    return true;
+}
+
+const char* attach_compute(Device& d) {
+    d.arena = d.alloc(kArena, 4096);
+    if (!d.arena) return "compute VRAM";
+    if (!queue_init(d, d.queue)) return "queue fence";
+    if (!smoke(d)) {
+        queue_stop(d, d.queue);
+        return "compute self-test";
+    }
+    auto& b = d.base;
+    b.hw_stop = [](FbDev* self) {
+        Device& dev = *reinterpret_cast<Device*>(self);
+        gfx_ring_stop(dev, dev.gfx);
+        queue_stop(dev, dev.queue);
+    };
+    b.pipe_caps = [](FbDev* self, abi::PipeCaps& c) {
+        if (!reinterpret_cast<Device*>(self)->queue.ready) return;
+        c.features = abi::kPipeFeatCompute;
+        c.max_cs_threads = c.max_cs_size_x = c.max_cs_size_y = c.max_cs_size_z = 1024;
+        c.max_cs_shared = 65536;
+        c.max_cs_storage_bufs = P::kMaxStorageBufs;
+    };
+    b.pipe_compute_host = true;
+    b.pipe_shader_create = create;
+    b.pipe_shader_destroy = [](FbDev*, P::Shader* sh) { gpu::destroy(reinterpret_cast<Program*>(sh)); };
+    b.pipe_dispatch_supported = supported;
+    b.pipe_dispatch = dispatch;
+    attach_blits(d);
+    return nullptr;
+}
+} // namespace fb::rdna
