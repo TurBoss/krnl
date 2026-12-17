@@ -3158,7 +3158,9 @@ bool record_split(GLenum mode) {
 template <typename F> void record_passes(F draw) {
     GlslState* st = S();
     st->cap_pass = CapPass::kRecord;
+    query_pause(true); // the draw counts once
     draw();
+    query_pause(false);
     st->cap_pass = CapPass::kDraw;
     draw();
     st->cap_pass = CapPass::kBoth;
@@ -6119,7 +6121,9 @@ bool raster_vertex_gpu(ProgObj& p, const float pos[4], RasterVertex& out) {
         for (uint32_t k = 0; k < a.locs && jn.nlocs < kMaxAttribs; ++k) put(a.location + k, a.builtin);
     if (!jn.nlocs) put(0, true);
     jn.prog = &p, jn.prim = abi::PipePrim::kPoints, jn.native = true, jn.n = ok ? 1u : 0u;
+    query_pause(true);
     imm_draw(nullptr);
+    query_pause(false);
     record_end(true);
     st->cap_pass = CapPass::kBoth, st->points = points, st->quads = quads;
     if (!ok || !buf_read(st->probe_h, reinterpret_cast<uint8_t*>(v.data()), stride)) return false;

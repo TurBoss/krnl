@@ -59,6 +59,7 @@ libGL offers an extension when the caps have what it needs, and nothing has to b
 | ARB_shader_texture_image_samples | multisampled textures in shaders |
 | ARB_shader_group_vote | integers in shaders; groups of more than one invocation with `kPipeFeat2GroupVote` |
 | ARB_texture_barrier, NV_texture_barrier | `kPipeFeat2TargetReads` |
+| ARB_pipeline_statistics_query | OpenGL 3.0, `kPipeFeat2PipelineStats` |
 | ARB_indirect_parameters | instancing: libGL reads the number of draws from the buffer |
 | ARB_transform_feedback_overflow_query | stream output; with geometry shaders the two primitive queries of each stream |
 | ARB_compute_shader | the same as for images, `kPipeFeatCompute`, 1024 invocations, 32 KiB of shared memory, more than 8 storage buffers, 8 images |
@@ -77,7 +78,7 @@ of each version is there as extensions, where the caps have what they need:
 |---|---|
 | 4.0 | ARB_gpu_shader_fp64 |
 | 4.1 | ARB_vertex_attrib_64bit, ARB_shader_precision on hardware |
-| 4.6 | ARB_pipeline_statistics_query, ARB_gl_spirv, ARB_spirv_extensions |
+| 4.6 | ARB_gl_spirv, ARB_spirv_extensions |
 
 `kPipeFeat2ShaderPrecision` promises the error limits of ARB_shader_precision: 2.5 ulp for a division, 2 for an inverse
 square root, 3 for a square root, exponent and logarithm, 16 for a power. The software pipe has it: at most 1.5 ulp for
@@ -124,6 +125,11 @@ the alpha bit could never be seen.
 `kPipeFeat2HelperInput` is for `Sem::kHelper`: an invocation that only runs for the derivatives of its neighbours
 (`gl_HelperInvocation`). `kPipeFeat2FloatExchange` lets `kAtomImg` exchange texels of a `kR32Float` image
 (`imageAtomicExchange()`). The software pipe and the Intel drivers have both bits.
+
+The eleven targets of ARB_pipeline_statistics_query are the query types from `kIaVertices` on. Targets of geometry,
+tessellation and compute shaders are errors in contexts without these stages. Internal passes of libGL (bit planes of
+stencil images, the capture pass of polygons, the vertex of `glRasterPos`) pause the queries. Quads and polygons count as
+the triangles they are drawn with, which the extension leaves undefined.
 
 Doubles are the one large part of OpenGL 4.0: types, uniforms, varyings and built-in functions in the compiler, 64-bit
 operations in the IR and in every backend. Mesa lists DG1 without 64-bit floats and integers and builds doubles from 32-bit

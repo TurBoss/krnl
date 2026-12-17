@@ -11,7 +11,7 @@ namespace {
 
 // Requirements besides the programmable pipeline (kGlsl)
 enum Need : uint8_t { kNone, kGlsl, kCube, kQuery, kNpot, kShadow, kTex3d, kInstancing, kIndepBlend, kIndepEnable, kDualSrc, kDepthClamp, kDepthFloat, kColorFloat, kSrgb, kPackedFloat, kTexArray,
-                      kInteger, kXfb, kTexLod, kRgtc, kSamples, kNormWide, kTexMs, kCubeFaces, kTexBuffer, kTimer, kCompat, kGather, kCubeArray, kRgb10Ui, kAniso, kImgRaw, kImgCopy, kTexView, kEnhanced, kDrawParams, kSampleShading, kViewports, kVertexLayer, kVertexView, kBptc, kCull, kStencilTex, kNoAttach, kSsbo, kCounters, kImages, kCompute, kTess, kGpuShader5, kSubroutine, kMirrorClamp, kTexBufferRgb, kPrecision, kEs3, kEs31, kFineDeriv, kTargetReads };
+                      kInteger, kXfb, kTexLod, kRgtc, kSamples, kNormWide, kTexMs, kCubeFaces, kTexBuffer, kTimer, kCompat, kGather, kCubeArray, kRgb10Ui, kAniso, kImgRaw, kImgCopy, kTexView, kEnhanced, kDrawParams, kSampleShading, kViewports, kVertexLayer, kVertexView, kBptc, kCull, kStencilTex, kNoAttach, kSsbo, kCounters, kImages, kCompute, kTess, kGpuShader5, kSubroutine, kMirrorClamp, kTexBufferRgb, kPrecision, kEs3, kEs31, kFineDeriv, kTargetReads, kStats };
 
 struct Ext {
     const char* name;
@@ -58,6 +58,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_ES2_compatibility", kGlsl},
     {"GL_ARB_ES3_compatibility", kEs3},
     {"GL_ARB_ES3_1_compatibility", kEs31},
+    {"GL_ARB_pipeline_statistics_query", kStats},
     {"GL_ARB_arrays_of_arrays", kGlsl},
     {"GL_ARB_base_instance", kInstancing},
     {"GL_ARB_blend_func_extended", kDualSrc},
@@ -263,6 +264,7 @@ bool has(Need n) {
     case kTargetReads: return g.pipe_caps.features2 & abi::kPipeFeat2TargetReads;
     case kEs3: return es3_ok();
     case kEs31: return es31_ok();
+    case kStats: return stats_ok();
     case kPrecision: return g.pipe_caps.features2 & abi::kPipeFeat2ShaderPrecision;
     case kMirrorClamp: return mirror_clamp_ok();
     case kTexBufferRgb: return tex_buffer_rgb_ok();
@@ -326,6 +328,7 @@ bool gl33() { return gl32() && has(kDualSrc) && has(kRgb10Ui) && has(kTimer) && 
 
 // GLSL ES 3.00 and the ETC2 formats on top of OpenGL 3.3
 bool es3_ok() { return gl33() && etc2_ok() && glsl_options().max_es >= 300; }
+bool stats_ok() { return (ctx().pipe_caps.features2 & abi::kPipeFeat2PipelineStats) && gl30(); }
 bool es31_ok() { return es3_ok() && glsl_options().max_es >= 310; }
 
 const char* extension_string() {

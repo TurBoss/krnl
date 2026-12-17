@@ -6123,11 +6123,34 @@ QueryPoll glint::query_poll(uint32_t id, bool wait, uint64_t& v) {
 
 void glint::query_pause(bool pause) {
     GlContext& g = ctx();
-    const uint32_t id = g.active_query[kQuerySamples];
-    const GlQuery* q = find_query(g, id);
-    if (!q || !q->on_server) return;
-    if (pause) query_cmd(abi::GpuCmdOp::kPipeQueryEnd, id);
-    else query_cmd(abi::GpuCmdOp::kPipeQueryBegin, id, kQuerySamples, abi::kPipeQueryResume);
+    for (uint32_t t = 0; t < abi::kPipeQueryTypes; ++t) {
+        const uint32_t id = t == kQuerySamples || t >= abi::kPipeQueryStatFirst ? g.active_query[t] : 0u;
+        const GlQuery* q = find_query(g, id);
+        if (!q || !q->on_server) continue;
+        if (pause) query_cmd(abi::GpuCmdOp::kPipeQueryEnd, id);
+        else query_cmd(abi::GpuCmdOp::kPipeQueryBegin, id, t, abi::kPipeQueryResume);
+    }
+}
+
+uint32_t glint::stat_target(GLenum target) {
+    using QT = abi::PipeQueryType;
+    QT t;
+    bool stage = true;
+    switch (target) {
+    case GL_VERTICES_SUBMITTED:                 t = QT::kIaVertices; break;
+    case GL_PRIMITIVES_SUBMITTED:               t = QT::kIaPrims; break;
+    case GL_VERTEX_SHADER_INVOCATIONS:          t = QT::kVsInvocations; break;
+    case GL_TESS_CONTROL_SHADER_PATCHES:        t = QT::kTcsPatches, stage = tess_ok(); break;
+    case GL_TESS_EVALUATION_SHADER_INVOCATIONS: t = QT::kTesInvocations, stage = tess_ok(); break;
+    case GL_GEOMETRY_SHADER_INVOCATIONS:        t = QT::kGsInvocations, stage = gs_ok(); break;
+    case GL_GEOMETRY_SHADER_PRIMITIVES_EMITTED: t = QT::kGsPrims, stage = gs_ok(); break;
+    case GL_FRAGMENT_SHADER_INVOCATIONS:        t = QT::kFsInvocations; break;
+    case GL_COMPUTE_SHADER_INVOCATIONS:         t = QT::kCsInvocations, stage = compute_ok(); break;
+    case GL_CLIPPING_INPUT_PRIMITIVES:          t = QT::kClipInvocations; break;
+    case GL_CLIPPING_OUTPUT_PRIMITIVES:         t = QT::kClipPrims; break;
+    default:                                    return kNoQueryTarget;
+    }
+    return stage && stats_ok() ? static_cast<uint32_t>(t) : kNoQueryTarget;
 }
 
 // Query objects (GL 2.1 section 4.1.7, EXT_timer_query): names from GenQueries become objects at their first

@@ -1096,6 +1096,7 @@ void array_element(GLint i); // glArrayElement without GL_PRIMITIVE_RESTART
 inline bool restart_ok() { return has_glsl(ctx()); } // GL_PRIMITIVE_RESTART
 bool es3_ok();   // GL_ARB_ES3_compatibility
 bool es31_ok();  // GL_ARB_ES3_1_compatibility
+bool stats_ok(); // GL_ARB_pipeline_statistics_query
 // Buffer textures (gl_texbuf.cc)
 constexpr GLintptr kTexBufferAlign = 16;
 struct TexBufferView {
@@ -1271,18 +1272,19 @@ constexpr uint32_t kQuerySamples = static_cast<uint32_t>(abi::PipeQueryType::kSa
 constexpr uint32_t kQueryTime    = static_cast<uint32_t>(abi::PipeQueryType::kTimeElapsed);
 constexpr uint32_t kQueryStamp   = static_cast<uint32_t>(abi::PipeQueryType::kTimestamp);
 constexpr uint32_t kNoQueryTarget = abi::kPipeQueryTypes;
+uint32_t stat_target(GLenum target); // query type of a pipeline statistic, kNoQueryTarget for those of missing stages, too
 // Occlusion queries with a boolean result; the conservative ones are exact, too
 inline bool any_samples(GLenum target) { return target == GL_ANY_SAMPLES_PASSED || (target == GL_ANY_SAMPLES_PASSED_CONSERVATIVE && es3_ok()); }
 // Query type of a query target; kNoQueryTarget for other enums and GL_TIME_ELAPSED_EXT without EXT_timer_query
 inline uint32_t query_target(GLenum target) {
     if (target == GL_SAMPLES_PASSED || (any_samples(target) && query_counter_bits())) return kQuerySamples;
-    return target == GL_TIME_ELAPSED_EXT && query_timer_bits() ? kQueryTime : kNoQueryTarget;
+    return target == GL_TIME_ELAPSED_EXT && query_timer_bits() ? kQueryTime : stat_target(target);
 }
 // GL_QUERY_COUNTER_BITS of a target; primitives are counted by libGL
 inline uint32_t query_bits(GLenum target) {
     const uint32_t t = query_target(target);
     if (any_samples(target) || overflow_target(target)) return 1u;
-    return t == kQuerySamples ? query_counter_bits() : t == kQueryTime ? query_timer_bits() : 32u;
+    return t == kQuerySamples ? query_counter_bits() : t == kQueryTime ? query_timer_bits() : t != kNoQueryTarget ? 64u : 32u;
 }
 // Result of an ended server query; with wait it polls until there is one, kPending only without
 enum class QueryPoll : uint8_t { kPending, kReady, kLost };
@@ -1302,7 +1304,7 @@ void query_stop(GLenum target, uint32_t stream);
 void query_info(GLenum target, uint32_t stream, GLenum pname, GLint* params);
 // Queues a pipe query command for query name id (kPipeQueryBegin: the abi::PipeQueryType, flags)
 bool query_cmd(abi::GpuCmdOp op, uint32_t id, uint32_t type = kQuerySamples, uint32_t flags = 0u);
-// Internal passes (stencil image bit planes) are excluded from the active query
+// Keeps internal passes out of the active occlusion and statistics queries
 void query_pause(bool pause);
 
 void set_err(GLenum e, const char* where = __builtin_FUNCTION());
