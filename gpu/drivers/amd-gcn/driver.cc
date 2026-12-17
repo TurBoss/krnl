@@ -1547,7 +1547,7 @@ void gcn_wait_idle(FbDev* self) {
     pm4_event_write_eop(emit, kEventCacheFlushAndInvTs, kEventIdxEop,
                         fence_mc, 1u, 0u, seq, 0u, 0u);
     gcn_ring_commit(d);
-    d->ring_work = work, d->fence_wptr = d->ring_wptr; // the fence itself is no work
+    d->ring_work = work, d->fence_wptr = d->ring_wptr, d->fence_work = work; // the fence itself is no work
 
     auto* wb = reinterpret_cast<volatile uint32_t*>(d->wb_va);
     // Low-latency poll on VRAM writeback fence (avoids 200ms+ kIrqWait stalls on lines without EOP IRQ)

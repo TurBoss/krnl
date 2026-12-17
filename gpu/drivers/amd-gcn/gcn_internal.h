@@ -357,6 +357,9 @@ constexpr uint32_t  kCoherAll                   = kCoherTcActionEna | kCoherTcl1
 constexpr uint32_t  kEventBottomOfPipeTs        = 40u;
 constexpr uint32_t  kEventCacheFlushAndInvTs    = 0x14u; // CB and DB flushed and invalidated at the end of the pipe
 constexpr uint32_t  kEventIdxEop                = 5u;
+constexpr uint32_t  kEopTcWbActionEn            = 1u << 15; // GFX8: write back L2
+constexpr uint32_t  kEopTcl1ActionEn            = 1u << 16;
+constexpr uint32_t  kEopTcActionEn              = 1u << 17;
 constexpr uint32_t  kEventZpassDone             = 21u; // EVENT_INDEX 1: each RB writes its 64-bit sample count
 constexpr uint32_t  kPm4DrawIndex2              = 0x27u;
 // Stream output (legacy, GFX6-8): VGT counts what fits, the VS stores
@@ -893,6 +896,7 @@ struct GcnDev {
     uint32_t     ring_committed_wptr = 0;
     uint32_t     fence_seq = 0;
     uint32_t     fence_wptr = 0; // ring_wptr after the newest fence: work past it completes with fence_seq + 1
+    uint32_t     fence_work = 0; // ring_work at the newest fence
     // CPU writes without ring_write wait for the draws that use their range (gcn_cpu_write_wait); untracked work
     // since the last idle (anything but draws) waits for idle
     gpu::Vec<GcnBusy> busy;
@@ -1077,6 +1081,8 @@ template <class Cond> bool gcn_poll(const GcnDev* d, uint32_t spins, uint32_t fl
 bool     gcn_track_fence(GcnDev* d);
 bool     gcn_track_add(GcnDev* d, uint64_t lo, uint64_t hi, bool write);
 void     gcn_track_done(GcnDev* d, bool ok);
+uint64_t gcn_fence(FbDev* self);
+bool     gcn_fence_passed(FbDev* self, uint64_t token);
 bool     gcn_blit_2d_draw(GcnDev* d, uint32_t dst_off, uint32_t src_off, uint32_t pitch_px, uint32_t dx, uint32_t dy,
                           uint32_t sx, uint32_t sy, uint32_t w, uint32_t h);
 void     gcn_invalidate_cache(GcnDev* d);

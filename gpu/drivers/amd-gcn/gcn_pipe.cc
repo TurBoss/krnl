@@ -17,7 +17,8 @@ size_t gcn_settings_str(const GcnDev* d, char* buf, size_t p) {
         bool on;
     } set[] = {{" upload_gpu=", d->upload_gpu}, {" ring_write=", d->ring_write}, {" tex_2d=", d->tex_2d},
                {" fast_clear=", d->fast_clear}, {" hiz=", d->hiz}, {" dma_clear=", d->dma_clear}, {" blit_draw=", d->blit_draw},
-               {" gfx_stores=", d->gfx_stores}, {" msaa=", d->msaa_caps}, {" tess=", d->tess}};
+               {" gfx_stores=", d->gfx_stores}, {" msaa=", d->msaa_caps}, {" tess=", d->tess},
+               {" fences=", d->base.hw_fence != nullptr}};
     for (const auto& s : set) p = usr::append_str(buf, p, s.key), buf[p++] = s.on ? '1' : '0';
     return p;
 }
@@ -5602,7 +5603,7 @@ QueryState query_result_hook(FbDev* self, P::Query* hq, bool wait, uint64_t& val
 
 // Debug settings of /dev/fb0/ctl "set <key> <value>": scratch_waves (cap, 0 = computed), scratch_even, sync, tex_2d,
 // tex_nobc, cpu_flip, novsync, upload_gpu, ring_write, fast_clear, hiz, dma_clear, blit_draw, gfx_stores, msaa and tess
-// (caps of contexts created afterwards), trace
+// (caps of contexts created afterwards), fences (hw_fence and hw_fence_passed), trace
 bool hw_set_hook(FbDev* self, const char* key, size_t len, uint32_t v) {
     GcnDev* d = gcn_dev(self);
     auto is = [&](const char* k) {
@@ -5630,6 +5631,11 @@ bool hw_set_hook(FbDev* self, const char* key, size_t len, uint32_t v) {
     if (is("gfx_stores")) return d->gfx_stores = v != 0u, true;
     if (is("msaa")) return d->msaa_caps = v != 0u, true;
     if (is("tess")) return d->tess = v != 0u, true;
+    if (is("fences")) { // off: gpu-srv waits for idle instead, and no token of the hooks is pending
+        if (!v) gcn_wait_idle(self);
+        self->hw_fence = v ? gcn_fence : nullptr, self->hw_fence_passed = v ? gcn_fence_passed : nullptr;
+        return true;
+    }
     if (is("trace")) {
         d->dbg_trace = v != 0u, d->trace_copies = v == 2u, d->trace_next = 0u, d->trace_parsed = d->ring_wptr, d->trace_ops.clear(), d->trace_vb.clear();
         return true;
@@ -5656,6 +5662,8 @@ void gcn_pipe_attach(GcnDev* d) {
     b.pipe_tex_write      = pipe_tex_write_hook;
     b.pipe_tex_read       = pipe_tex_read_hook;
     b.hw_vram_free        = hw_vram_free_hook;
+    b.hw_fence            = gcn_fence;
+    b.hw_fence_passed     = gcn_fence_passed;
     b.hw_vram_reclaim     = gcn_vram_reclaim;
     b.hw_read_rect        = hw_read_rect_hook;
     b.pipe_write          = pipe_write_hook;
@@ -5701,6 +5709,35 @@ bool gcn_track_add(GcnDev* d, uint64_t lo, uint64_t hi, bool write) {
 void gcn_track_done(GcnDev* d, bool ok) {
     d->untracked = !ok;
     d->tracked_work = d->ring_work;
+}
+
+// FbDev::hw_fence: amdgpu's gfx fence without a wait. Caches are flushed with it, so gpu-srv may reuse the memory of
+// the work before once it passed. GFX7-8 send a first EOP with seq - 1 as amdgpu does against cache flush problems.
+uint64_t gcn_fence(FbDev* self) {
+    GcnDev* d = gcn_dev(self);
+    if (!d->ring_ready || !d->wb_va) return 0u;
+    if (d->ring_work == d->fence_work && d->ring_wptr == d->fence_wptr) return d->fence_seq;
+    if (!gcn_ring_wait_space(d, 20u)) return 0u;
+    const uint32_t seq = ++d->fence_seq, work = d->ring_work;
+    const uint64_t at = d->wb_mc + kWbFenceIdx * 4u;
+    auto emit = [d](uint32_t dw) { gcn_ring_emit(d, dw); };
+    if (d->gen == GcnGen::kSi) {
+        gcn_emit_cache_sync(d, kCoherAll);
+        pm4_event_write_eop(emit, kEventCacheFlushAndInvTs, kEventIdxEop, at, 1u, 0u, seq);
+    } else {
+        const uint32_t tc = kEopTcl1ActionEn | kEopTcActionEn | (d->gen == GcnGen::kVi ? kEopTcWbActionEn : 0u);
+        pm4_event_write_eop(emit, kEventCacheFlushAndInvTs, kEventIdxEop, at, 1u, 0u, seq - 1u, 0u, tc);
+        pm4_event_write_eop(emit, kEventCacheFlushAndInvTs, kEventIdxEop, at, 1u, 0u, seq, 0u, tc);
+    }
+    gcn_ring_commit(d);
+    d->ring_work = work, d->fence_wptr = d->ring_wptr, d->fence_work = work;
+    return seq;
+}
+
+bool gcn_fence_passed(FbDev* self, uint64_t token) {
+    const GcnDev* d = gcn_dev(self);
+    const uint32_t done = abi::le32_to_cpu(reinterpret_cast<const volatile uint32_t*>(d->wb_va)[kWbFenceIdx]);
+    return static_cast<int32_t>(done - static_cast<uint32_t>(token)) >= 0;
 }
 } // namespace fb::gcn
 

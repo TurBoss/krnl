@@ -552,6 +552,12 @@ verified.
 - **Requests:** wait_idle EOP fences at kWbFenceIdx, numbered by fence_seq. Work emitted after the
   newest fence (fence_wptr) completes with fence_seq + 1. hw_work reports engine 0. Its count
   (ring_work) changes with every dword the ring takes, except the fence itself.
+- **hw_fence:** the same fence without a wait, as amdgpu's gfx fence: SURFACE_SYNC with the TC
+  actions then a CACHE_FLUSH_AND_INV_TS EOP on GFX6; from GFX7 on the EOP's TCL1/TC actions
+  (TC_WB on GFX8), sent twice with seq - 1 first against cache flush problems. With nothing queued
+  since the newest fence its number is returned and nothing is emitted. hw_fence_passed compares
+  kWbFenceIdx. gpu-srv uses them for freed memory and shaders and to limit the unfinished work of
+  each client (gpu/gpu-srv/pace.h); a down ring gives no token and gpu-srv waits for idle.
 - **Ring timeout:** the ring stays down, and 2D/3D acceleration is disabled. Queued work is
   lost and its fences count as reached. gpu_reset reports {ok = false, hung = completed + 1,
   last = fence_seq} (fence_seq is bumped for unfenced work). hw_lost is set until a ring init
@@ -609,7 +615,9 @@ verified.
   With ring_write 1 (the default) writes go in ring order as radeonsi's buffer uploads: the shaders of earlier draws drained, then
   WRITE_DATA with the bytes inline up to 1 KiB, else staged in the vertex pool and copied by CP DMA (the pool waits for
   idle only when it wraps). Quake spent ~80% of gpu-srv's time in the idle wait of every buffer write before. novsync 1 makes every flip immediate (Quake timedemo: 45.3 fps, 30.8 with vsync).
-  ctl also shows the settings (upload_gpu= ring_write= tex_2d= fast_clear= hiz= dma_clear= blit_draw= gfx_stores= msaa=), mc= (MC_VM_FB_LOCATION, AGP_TOP/BOT/BASE, system aperture low/high/default) and vga=
+  fences 0 drops hw_fence and hw_fence_passed after an idle wait (gpu-srv then waits for idle and has no limit
+  for the unfinished work of a client), 1 brings them back: the A/B switch for their cost.
+  ctl also shows the settings (upload_gpu= ring_write= tex_2d= fast_clear= hiz= dma_clear= blit_draw= gfx_stores= msaa= tess= fences=), mc= (MC_VM_FB_LOCATION, AGP_TOP/BOT/BASE, system aperture low/high/default) and vga=
   (VGA_RENDER_CONTROL, VGA_HDP_CONTROL, VGA_MEMORY_BASE_ADDRESS and _HIGH, D1..D6VGA_CONTROL). Init turns the legacy
   VGA render engine and its memory access off as amdgpu does; left on, it redraws its text buffer into VRAM on a timer.
 
