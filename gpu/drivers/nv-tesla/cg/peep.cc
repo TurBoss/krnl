@@ -730,6 +730,16 @@ const char* fuse_conditions(Lir& L) {
             x.slot[0] = y.slot[0];
         });
     if (e) return e;
+    // "(p) op $a ...; (p) mov $c $a" (an if-converted arm result and its commit) becomes "(p) op $c ..."
+    e = fuse_pairs(
+        L, 2,
+        [](const LInst& x, const LInst& y) {
+            const Insn pm = Insn{0x7f} << 39;
+            return x.predicated() && y.predicated() && (x.bits & pm) == (y.bits & pm) && pure(x.bits) &&
+                   (y.bits & ~pm) == (g80::mov(0, 0) & ~pm) && !y.partial;
+        },
+        [](LInst& x, const LInst& y) { x.slot[0] = y.slot[0]; });
+    if (e) return e;
     return fuse_tests(L);
 }
 
