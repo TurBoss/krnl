@@ -3052,7 +3052,7 @@ void push_stream_out(const sl::Program& prg, const uint32_t* bufs, uint32_t nb, 
     uint32_t* d = w.data() + 3u + nb * 4u;
     for (const sl::CaptureDecl& c : prg.capture_decls) {
         *d++ = static_cast<uint32_t>(c.sem) | uint32_t{c.index} << 8;
-        *d++ = c.first | uint32_t{c.count} << 8 | at[c.buffer] << 16;
+        *d++ = c.first | uint32_t{c.count} << 8 | at[c.buffer] << 16 | uint32_t{c.stream} << 24;
         *d++ = c.offset;
     }
     push_words(w.data(), static_cast<uint32_t>(w.size()));
@@ -3069,19 +3069,25 @@ bool record_begin_counted() {
     const uint32_t used = glsl_capture_buffers();
     const bool append = x.started && x.appends == x.object + 1u;
     // Appends within the ranges of the first draw; after recording for another object in new ones behind what it has
-    if (x.recording() && !append) x.range_at = x.started ? xfb_verts(x, x.object) : 0u;
-    const uint64_t done = x.range_at;
+    for (uint32_t s = 0; s < kMaxStreams && x.recording() && !append; ++s) x.range_at[s] = x.started ? xfb_verts(x, x.object, s) : 0u;
     prim_queries(true);
     if (!x.recording()) return false;
-    for (uint32_t i = 0; i < sl::kMaxCaptureBuffers; ++i)
-        if ((used >> i & 1u) && done && (done + 1u) * prg.capture_stride[i] > xfb_room(x.bind[i])) return false;
+    uint32_t full = 0, open = 0; // streams
+    for (uint32_t i = 0; i < sl::kMaxCaptureBuffers; ++i) {
+        if (!(used >> i & 1u)) continue;
+        const uint32_t s = glsl_capture_stream(i);
+        const uint64_t done = x.range_at[s];
+        (done && (done + 1u) * prg.capture_stride[i] > xfb_room(x.bind[i]) ? full : open) |= 1u << s;
+    }
+    if (!(open & ~full)) return false;
     uint32_t bufs[abi::kPipeMaxStreamBuffers * 4], nb = 0;
     for (uint32_t i = 0; i < sl::kMaxCaptureBuffers; ++i) {
         if (!(used >> i & 1u)) continue;
         const uint32_t h = mirror(x.bind[i].buf, x.bind[i].off, xfb_room(x.bind[i]));
         if (!h) return set_err(GL_OUT_OF_MEMORY), false;
-        const uint32_t skip = static_cast<uint32_t>(done * prg.capture_stride[i]);
-        const uint32_t b[4] = {h, static_cast<uint32_t>(x.bind[i].off) + skip, static_cast<uint32_t>(xfb_room(x.bind[i])) - skip, prg.capture_stride[i]};
+        const uint32_t s = glsl_capture_stream(i), room = static_cast<uint32_t>(xfb_room(x.bind[i]));
+        const uint32_t skip = full >> s & 1u ? room : static_cast<uint32_t>(x.range_at[s] * prg.capture_stride[i]); // no room for a full stream
+        const uint32_t b[4] = {h, static_cast<uint32_t>(x.bind[i].off) + (skip & ~3u), (room & ~3u) - (skip & ~3u), prg.capture_stride[i]};
         __builtin_memcpy(bufs + nb++ * 4u, b, sizeof(b));
     }
     push_stream_out(prg, bufs, nb, append);
@@ -3536,6 +3542,9 @@ bool glsl_init() {
     o.max_uniform_bindings = kMaxUboBindings, o.separate = true;
     o.draw_parameters = (caps.features & abi::kPipeFeatInstancing) && tex_buffer_ok();
     o.max_xfb_buffers = xfb_ok() ? sl::kMaxCaptureBuffers : 0u, o.max_xfb_components = max_cap_comps();
+    o.max_geometry_invocations = gpu::shader::kMaxGsInvocations, o.max_vertex_streams = gpu::shader::kMaxVertexStreams;
+    // Its gathers, interpolation functions and gl_SampleMaskIn come with these
+    o.gpu_shader5 = o.max_version >= 150 && caps.max_vertex_streams >= o.max_vertex_streams && caps.max_gather_comps >= 4u && o.sample_shading && xfb_ok();
     tess_limits(o), storage_limits(o);
     o.uniform_blocks = true, o.max_block_size = lim(caps.max_cbuf_vec4s, 4096) * 16u;
     auto grp = [st](uint32_t key, uint32_t n, uint32_t bit) {
@@ -3842,6 +3851,7 @@ bool glsl_active() {
 
 bool vertex_layer_ok() { return gs_ok() && (ctx().pipe_caps.features2 & abi::kPipeFeat2VertexLayer); }
 bool gs_ok() { return S() && S()->opt.max_version >= 150u; }
+bool gs5_ok() { return S() && S()->opt.gpu_shader5; }
 bool units_invalid() {
     if (glsl_active()) return units_clash(*S()->cur);
     return S() && !S()->cur_name && S()->pipe_bad; // a pipeline object that cannot draw
@@ -3874,7 +3884,7 @@ bool ff_pipe_active() {
     const GlslState* st = S();
     const bool counting = g.active_query[kQuerySamples] && query_counter_bits();
     return g.ready && st != nullptr &&
-           (!old_3d(g) || counting || g.win_rgb || multi_target(g) || draw_wide(g) || draw_int(g) || (g.bound_fbo && g.dfb.any_srgb) || no_targets(g) || g.xfb.query[0] || misc_cap_on<GL_RASTERIZER_DISCARD>() || draw_samples(g) || ff_pipe_tex_bound(g) || arb_active()) &&
+           (!old_3d(g) || counting || g.win_rgb || multi_target(g) || draw_wide(g) || draw_int(g) || (g.bound_fbo && g.dfb.any_srgb) || no_targets(g) || g.xfb.query[0][0] || misc_cap_on<GL_RASTERIZER_DISCARD>() || draw_samples(g) || ff_pipe_tex_bound(g) || arb_active()) &&
            !glsl_active();
 }
 
@@ -6111,6 +6121,12 @@ void glsl_programs_used(GLuint (&prog)[kGlStages]) {
     else pipeline_stages(prog);
 }
 
+uint32_t glsl_capture_stream(uint32_t buffer) {
+    for (const sl::CaptureDecl& d : S()->cur->prg.capture_decls)
+        if (d.buffer == buffer) return d.stream;
+    return 0u;
+}
+
 uint32_t glsl_capture_buffers() {
     if (!glsl_active()) return 0u;
     uint32_t mask = 0;
@@ -6429,7 +6445,9 @@ bool glsl_get_integer(GLenum pname, GLint* params) {
     case GL_MAX_TRANSFORM_FEEDBACK_INTERLEAVED_COMPONENTS: *params = static_cast<GLint>(max_cap_comps()); return xfb_ok();
     case GL_MAX_TRANSFORM_FEEDBACK_SEPARATE_COMPONENTS: *params = static_cast<GLint>(max_cap_sep_comps()); return xfb_ok();
     case GL_MAX_TRANSFORM_FEEDBACK_BUFFERS: case GL_MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS: *params = sl::kMaxCaptureBuffers; return xfb_ok();
-    case GL_MAX_VERTEX_STREAMS: *params = kVertexStreams; return xfb_ok();
+    case GL_MAX_VERTEX_STREAMS: *params = static_cast<GLint>(vertex_streams()); return xfb_ok();
+    case GL_MAX_GEOMETRY_SHADER_INVOCATIONS: *params = static_cast<GLint>(o.max_geometry_invocations); return o.gpu_shader5;
+    case GL_FRAGMENT_INTERPOLATION_OFFSET_BITS: *params = 4; return o.gpu_shader5;
     case GL_MAX_GEOMETRY_TEXTURE_IMAGE_UNITS: *params = static_cast<GLint>(o.max_geometry_texture_units); return gs_ok();
     case GL_MAX_GEOMETRY_UNIFORM_COMPONENTS: *params = static_cast<GLint>(sl::stage_uniform_components(o)); return gs_ok();
     case GL_MAX_GEOMETRY_OUTPUT_VERTICES: *params = static_cast<GLint>(o.max_geometry_vertices); return gs_ok();
@@ -6702,10 +6720,11 @@ void glGetProgramiv(GLuint prog, GLenum pname, GLint* params) {
         }
         *params = p->linked ? maxlen : 0;
         break;
-    case GL_GEOMETRY_VERTICES_OUT: case GL_GEOMETRY_INPUT_TYPE: case GL_GEOMETRY_OUTPUT_TYPE: {
-        if (!gs_ok()) return set_err(GL_INVALID_ENUM);
+    case GL_GEOMETRY_VERTICES_OUT: case GL_GEOMETRY_INPUT_TYPE: case GL_GEOMETRY_OUTPUT_TYPE: case GL_GEOMETRY_SHADER_INVOCATIONS: {
+        if (!(pname == GL_GEOMETRY_SHADER_INVOCATIONS ? gs5_ok() : gs_ok())) return set_err(GL_INVALID_ENUM);
         if (!p->linked || !g.has_gs) return set_err(GL_INVALID_OPERATION);
         *params = static_cast<GLint>(pname == GL_GEOMETRY_VERTICES_OUT ? g.gs.gs_max_vertices
+                                     : pname == GL_GEOMETRY_SHADER_INVOCATIONS ? g.gs.gs_invocations
                                      : pname == GL_GEOMETRY_INPUT_TYPE ? gs_mode(g.gs.gs_in)
                                      : g.gs.gs_out == gpu::shader::GsPrim::kPoints ? GL_POINTS
                                      : g.gs.gs_out == gpu::shader::GsPrim::kLines ? GL_LINE_STRIP : GL_TRIANGLE_STRIP);

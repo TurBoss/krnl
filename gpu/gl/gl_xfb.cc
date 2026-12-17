@@ -8,17 +8,18 @@ namespace glint {
 
 bool xfb_ok() { return ctx().glsl && (ctx().pipe_caps.features & abi::kPipeFeatStreamOut); }
 
-uint32_t* query_slot(GLenum target) {
+uint32_t* query_slot(GLenum target, uint32_t stream) {
     GlContext& g = ctx();
     const uint32_t t = query_target(target);
     if (t != kNoQueryTarget) return &g.active_query[t];
     if (!xfb_ok()) return nullptr;
-    return target == GL_PRIMITIVES_GENERATED ? &g.xfb.query[0]
-         : target == GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN ? &g.xfb.query[1] : nullptr;
+    return target == GL_PRIMITIVES_GENERATED ? &g.xfb.query[0][stream]
+         : target == GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN ? &g.xfb.query[1][stream] : nullptr;
 }
 
-uint64_t xfb_count(GLenum target) {
+uint64_t xfb_count(GLenum target, uint32_t stream) {
     glsl_imm_flush(); // counted when drawn
+    if (stream) return 0u; // only of geometry shaders
     const GlXfb& x = ctx().xfb;
     return target == GL_PRIMITIVES_GENERATED ? x.generated : x.written;
 }
@@ -45,14 +46,14 @@ bool count_result(GlXfbCount& c, bool wait) {
     return c.ready = p != QueryPoll::kPending;
 }
 
-// Index of the open count, opened when there is none
-bool count_open(uint32_t& i) {
+// Index of the open count of a vertex stream, opened when there is none
+bool count_open(uint32_t stream, uint32_t& i) {
     GlContext& g = ctx();
-    if (g.xfb.count) return i = g.xfb.count - 1u, true;
+    if (g.xfb.count[stream]) return i = g.xfb.count[stream] - 1u, true;
     for (i = 0; i < g.xfb_counts.count && g.xfb_counts[i].allocated;) ++i;
     if (i == g.xfb_counts.count && !g.xfb_counts.resize(i + 1u)) return set_err(GL_OUT_OF_MEMORY), false;
-    g.xfb_counts[i] = GlXfbCount{true, false, false, g.xfb.object + 1u, g.xfb.query[1], 0u};
-    g.xfb.count = i + 1u;
+    g.xfb_counts[i] = GlXfbCount{true, false, false, g.xfb.object + 1u, g.xfb.query[1][stream], 0u, stream};
+    g.xfb.count[stream] = i + 1u;
     return true;
 }
 } // namespace
@@ -69,10 +70,10 @@ void xfb_query_drop(uint32_t id) {
     each_count([=](GlXfbCount& c) { if (c.query == id) c.query = 0u, count_drop(c); });
 }
 
-uint64_t xfb_verts(const GlXfbObject& o, uint32_t name) {
+uint64_t xfb_verts(const GlXfbObject& o, uint32_t name, uint32_t stream) {
     uint64_t n = 0;
-    each_count([&](GlXfbCount& c) { if (c.object == name + 1u && count_result(c, true)) n += c.value; });
-    return o.verts + n * (o.mode == GL_POINTS ? 1u : o.mode == GL_LINES ? 2u : 3u);
+    each_count([&](GlXfbCount& c) { if (c.object == name + 1u && c.stream == stream && count_result(c, true)) n += c.value; });
+    return (stream ? 0u : o.verts) + n * (o.mode == GL_POINTS ? 1u : o.mode == GL_LINES ? 2u : 3u);
 }
 
 GlXfbObject* xfb_object(GLuint name) {
@@ -139,20 +140,25 @@ size_t xfb_room(const GlXfbBinding& b) {
 
 void prim_queries(bool on) {
     GlContext& g = ctx();
-    auto cmd = [&](uint32_t id, abi::PipeQueryType t, bool resume) {
-        if (on) query_cmd(abi::GpuCmdOp::kPipeQueryBegin, id, static_cast<uint32_t>(t), resume ? abi::kPipeQueryResume : 0u);
+    auto cmd = [&](uint32_t id, abi::PipeQueryType t, uint32_t stream, bool resume) {
+        if (on) query_cmd(abi::GpuCmdOp::kPipeQueryBegin, id, static_cast<uint32_t>(t) | stream << 8, resume ? abi::kPipeQueryResume : 0u);
         else query_cmd(abi::GpuCmdOp::kPipeQueryEnd, id);
     };
-    if (GlQuery* q = find_query(g, g.xfb.query[0])) {
-        cmd(g.xfb.query[0], abi::PipeQueryType::kPrimsGenerated, q->gpu_part);
-        q->on_server = q->gpu_part = true;
+    uint32_t written = g.xfb.recording() ? 1u : 0u; // streams with buffers, and the first
+    for (uint32_t b = 0, used = written ? glsl_capture_buffers() : 0u; used >> b; ++b)
+        if (used >> b & 1u) written |= 1u << glsl_capture_stream(b);
+    for (uint32_t s = 0; s < kMaxStreams; ++s) {
+        if (GlQuery* q = find_query(g, g.xfb.query[0][s])) {
+            cmd(g.xfb.query[0][s], abi::PipeQueryType::kPrimsGenerated, s, q->gpu_part);
+            q->on_server = q->gpu_part = true;
+        }
+        uint32_t i;
+        if (!(written >> s & 1u) || !count_open(s, i)) continue;
+        GlXfbCount& c = g.xfb_counts[i];
+        cmd(kCountQuery + i, abi::PipeQueryType::kPrimsWritten, s, c.used);
+        c.used = true, c.ready = false;
+        if (GlQuery* q = find_query(g, c.query)) q->gpu_part = true;
     }
-    uint32_t i;
-    if (!g.xfb.recording() || !count_open(i)) return;
-    GlXfbCount& c = g.xfb_counts[i];
-    cmd(kCountQuery + i, abi::PipeQueryType::kPrimsWritten, c.used);
-    c.used = true, c.ready = false;
-    if (GlQuery* q = find_query(g, c.query)) q->gpu_part = true;
 }
 
 void xfb_buffer_deleted(uint32_t id) {
@@ -320,47 +326,44 @@ void glResumeTransformFeedback() {
     g.xfb.paused = false;
 }
 
-void glDrawTransformFeedback(GLenum mode, GLuint id) { glDrawTransformFeedbackInstanced(mode, id, 1); }
+void glDrawTransformFeedback(GLenum mode, GLuint id) { glDrawTransformFeedbackStreamInstanced(mode, id, 0, 1); }
 
 // GL_ARB_transform_feedback3
 namespace {
 bool stream_ok(GLenum target, GLuint index) {
     const bool per_stream = xfb_ok() && (target == GL_PRIMITIVES_GENERATED || target == GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN);
-    return index < (per_stream ? kVertexStreams : 1u) || !query_slot(target) || (set_err(GL_INVALID_VALUE), false);
+    return index < (per_stream ? vertex_streams() : 1u) || !query_slot(target) || (set_err(GL_INVALID_VALUE), false);
 }
 } // namespace
 
 void glBeginQueryIndexed(GLenum target, GLuint index, GLuint id) {
     if (gl_compile([=] { glBeginQueryIndexed(target, index, id); })) return;
-    if (stream_ok(target, index)) glBeginQuery(target, id);
+    if (stream_ok(target, index)) query_start(target, index, id);
 }
 
 void glEndQueryIndexed(GLenum target, GLuint index) {
     if (gl_compile([=] { glEndQueryIndexed(target, index); })) return;
-    if (stream_ok(target, index)) glEndQuery(target);
+    if (stream_ok(target, index)) query_stop(target, index);
 }
 
 void glGetQueryIndexediv(GLenum target, GLuint index, GLenum pname, GLint* params) {
-    if (!begin_reject() && stream_ok(target, index)) glGetQueryiv(target, pname, params);
+    if (!begin_reject() && stream_ok(target, index)) query_info(target, index, pname, params);
 }
 
 void glDrawTransformFeedbackStream(GLenum mode, GLuint id, GLuint stream) { glDrawTransformFeedbackStreamInstanced(mode, id, stream, 1); }
 
 void glDrawTransformFeedbackStreamInstanced(GLenum mode, GLuint id, GLuint stream, GLsizei instances) {
     if (gl_compile([=] { glDrawTransformFeedbackStreamInstanced(mode, id, stream, instances); })) return;
-    if (stream >= kVertexStreams) return set_err(GL_INVALID_VALUE);
-    glDrawTransformFeedbackInstanced(mode, id, instances);
-}
-
-// GL_ARB_transform_feedback_instanced
-void glDrawTransformFeedbackInstanced(GLenum mode, GLuint id, GLsizei instances) {
-    if (gl_compile([=] { glDrawTransformFeedbackInstanced(mode, id, instances); })) return;
+    if (stream >= vertex_streams()) return set_err(GL_INVALID_VALUE);
     if (instances < 0 || (id && !glIsTransformFeedback(id))) return set_err(GL_INVALID_VALUE);
     const GlXfbObject* o = xfb_object(id);
     if (!o || !o->ended) return set_err(GL_INVALID_OPERATION);
     glsl_imm_flush(), flush_tris();
-    const uint64_t n = xfb_verts(*o, id);
+    const uint64_t n = xfb_verts(*o, id, stream);
     glDrawArraysInstanced(mode, 0, n < 0x7fffffffu ? static_cast<GLsizei>(n) : 0x7fffffff, instances);
 }
+
+// GL_ARB_transform_feedback_instanced
+void glDrawTransformFeedbackInstanced(GLenum mode, GLuint id, GLsizei instances) { glDrawTransformFeedbackStreamInstanced(mode, id, 0, instances); }
 
 } // extern "C"

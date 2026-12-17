@@ -2405,6 +2405,8 @@ int get_float_state(GLenum pname, GLfloat* p) {
     case GL_PROVOKING_VERTEX:              return p[0] = static_cast<float>(g.provoking), 1;
     case GL_PATCH_DEFAULT_OUTER_LEVEL:     return tess_ok() ? put(g.patch_levels, 4) : 0;
     case GL_PATCH_DEFAULT_INNER_LEVEL:     return tess_ok() ? put(g.patch_levels + 4, 2) : 0;
+    case GL_MIN_FRAGMENT_INTERPOLATION_OFFSET: return p[0] = -0.5f, gs5_ok();
+    case GL_MAX_FRAGMENT_INTERPOLATION_OFFSET: return p[0] = 0.5f, gs5_ok();
     case GL_QUADS_FOLLOW_PROVOKING_VERTEX_CONVENTION: return p[0] = 0.0f, !(g.core && gl33()); // not in core profiles since 3.3
     case GL_INDEX_BITS:                    return p[0] = 0.0f, 1;
     case GL_ATTRIB_STACK_DEPTH:            return p[0] = static_cast<float>(g.attrib_stack.count), 1;
@@ -3312,10 +3314,11 @@ void glGetTexLevelParameterfv(GLenum target, GLint level, GLenum pname, GLfloat*
     glGetTexLevelParameteriv(target, level, pname, &v);
     if (params && err.ok()) *params = static_cast<GLfloat>(v);
 }
-void glGetQueryiv(GLenum target, GLenum pname, GLint* params) {
+void glGetQueryiv(GLenum target, GLenum pname, GLint* params) { query_info(target, 0u, pname, params); }
+void glint::query_info(GLenum target, uint32_t stream, GLenum pname, GLint* params) {
     if (begin_reject()) return;
     const bool stamp = target == GL_TIMESTAMP && query_timer_bits();
-    const uint32_t* cur = query_slot(target);
+    const uint32_t* cur = query_slot(target, stream);
     if (!cur && !stamp) return set_err(GL_INVALID_ENUM);
     if (pname != GL_QUERY_COUNTER_BITS && pname != GL_CURRENT_QUERY) return set_err(GL_INVALID_ENUM);
     if (stamp) return params ? (void)(*params = pname == GL_CURRENT_QUERY ? 0 : 64) : void();
@@ -6093,9 +6096,9 @@ void glint::query_pause(bool pause) {
 // BeginQuery, which fixes their target.
 static void end_query(GlQuery& q) {
     flush_tris();
-    uint32_t& id = *query_slot(q.target);
+    uint32_t& id = *query_slot(q.target, q.stream);
     q.active = false;
-    if (query_target(q.target) == kNoQueryTarget) q.result = xfb_count(q.target) - q.result, q.pending = q.gpu_part, xfb_count_close();
+    if (query_target(q.target) == kNoQueryTarget) q.result = xfb_count(q.target, q.stream) - q.result, q.pending = q.gpu_part, xfb_count_close();
     else q.pending = q.on_server && query_cmd(abi::GpuCmdOp::kPipeQueryEnd, id);
     id = 0u;
 }
@@ -6141,8 +6144,11 @@ GLboolean glIsQuery(GLuint id) {
 
 void glBeginQuery(GLenum target, GLuint id) {
     if (gl_compile([=] { glBeginQuery(target, id); })) return;
+    query_start(target, 0u, id);
+}
+void glint::query_start(GLenum target, uint32_t stream, GLuint id) {
     GlContext& g = ctx();
-    uint32_t* cur = query_slot(target);
+    uint32_t* cur = query_slot(target, stream);
     if (!cur) return set_err(GL_INVALID_ENUM);
     if (id == 0u || *cur || id == g.cond_query) return set_err(GL_INVALID_OPERATION);
     if (g.core && !(find_query(g, id) && find_query(g, id)->allocated)) return set_err(GL_INVALID_OPERATION);
@@ -6153,11 +6159,11 @@ void glBeginQuery(GLenum target, GLuint id) {
     if (q.active || (q.created && q.target != target)) return set_err(GL_INVALID_OPERATION);
     flush_tris(); // earlier geometry is not counted
     q.allocated = q.created = q.active = true;
-    q.pending = q.gpu_part = false, q.result = 0u, q.target = target;
+    q.pending = q.gpu_part = false, q.result = 0u, q.target = target, q.stream = stream;
     *cur = id;
     const uint32_t t = query_target(target);
     xfb_query_drop(id);
-    if (t == kNoQueryTarget) q.result = xfb_count(target); // counted on the CPU, the difference is the result
+    if (t == kNoQueryTarget) q.result = xfb_count(target, stream); // counted on the CPU, the difference is the result
     else if (query_bits(target)) q.on_server = query_cmd(abi::GpuCmdOp::kPipeQueryBegin, id, t);
 }
 
@@ -6175,8 +6181,11 @@ void glQueryCounter(GLuint id, GLenum target) {
 
 void glEndQuery(GLenum target) {
     if (gl_compile([=] { glEndQuery(target); })) return;
+    query_stop(target, 0u);
+}
+void glint::query_stop(GLenum target, uint32_t stream) {
     GlContext& g = ctx();
-    const uint32_t* cur = query_slot(target);
+    const uint32_t* cur = query_slot(target, stream);
     if (!cur) return set_err(GL_INVALID_ENUM);
     GlQuery* q = find_query(g, *cur);
     if (!q || q->target != target) return set_err(GL_INVALID_OPERATION); // both occlusion targets share a slot

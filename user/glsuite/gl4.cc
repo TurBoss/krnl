@@ -383,6 +383,50 @@ void tessellation() {
     glDeleteBuffers(1, &b), glDeleteQueries(1, &q), glDeleteProgram(quad), glDeleteProgram(flat), glDeleteProgram(lines), glDeleteProgram(points), glDeleteProgram(behind);
 }
 
+// Vertex streams, interpolation at an offset and units picked by a uniform
+void gpu_shader5() {
+#define GS5_HEAD "#version 150\n#extension GL_ARB_gpu_shader5 : require\n"
+    const GLuint p = glCreateProgram();
+    attach(p, GL_VERTEX_SHADER, "#version 150\nflat out int id; void main() { id = gl_VertexID; gl_Position = vec4(0); }");
+    attach(p, GL_GEOMETRY_SHADER, GS5_HEAD "layout(points, invocations = 2) in; layout(points, max_vertices = 3) out;\n"
+                                           "flat in int id[]; layout(stream = 0) out float a; layout(stream = 1) out float b;\n"
+                                           "void main() { a = id[0] * 2 + gl_InvocationID; EmitStreamVertex(0); EndStreamPrimitive(0);\n"
+                                           "  for (int i = 0; i < 2; ++i) { b = 100 + id[0] * 4 + gl_InvocationID * 2 + i; EmitStreamVertex(1); EndStreamPrimitive(1); } }");
+    const char* names[3] = {"a", "gl_NextBuffer", "b"};
+    glTransformFeedbackVaryings(p, 3, names, GL_INTERLEAVED_ATTRIBS), link(p);
+    GLuint b[2], q[2], made[2] = {0, 0};
+    glGenBuffers(2, b), glGenQueries(2, q);
+    for (GLuint i = 0; i < 2; ++i) glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, i, b[i]), glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, 64, nullptr, GL_DYNAMIC_COPY);
+    for (GLuint i = 0; i < 2; ++i) glBeginQueryIndexed(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, i, q[i]);
+    glEnable(GL_RASTERIZER_DISCARD);
+    glUseProgram(p), glBeginTransformFeedback(GL_POINTS), glDrawArrays(GL_POINTS, 0, 3), glEndTransformFeedback();
+    glDisable(GL_RASTERIZER_DISCARD);
+    for (GLuint i = 0; i < 2; ++i) {
+        GLfloat v[12] = {};
+        const GLuint n = i ? 12 : 6;
+        glEndQueryIndexed(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, i), glGetQueryObjectuiv(q[i], GL_QUERY_RESULT, &made[i]);
+        glBindBuffer(GL_COPY_READ_BUFFER, b[i]), glGetBufferSubData(GL_COPY_READ_BUFFER, 0, n * 4, v);
+        bool ok = made[i] == n;
+        for (GLuint k = 0; k < n; ++k) ok = ok && v[k] == static_cast<GLfloat>(i * 100 + k);
+        if (!ok) printf("  stream %u: %u primitives, first %g %g\n", i, made[i], static_cast<double>(v[0]), static_cast<double>(v[1])), g_ok = false;
+    }
+    const GLuint f = program("#version 150\nout float x; void main() { gl_Position = vec4(gl_VertexID == 1 ? 3 : -1, gl_VertexID == 2 ? 3 : -1, 0.5, 1); x = gl_Position.x * 16; }",
+                             GS5_HEAD "in float x; struct S { sampler2D t; float k; }; uniform S s[2]; uniform int n; out vec4 o;\n"
+                                      "void main() { o = vec4(interpolateAtOffset(x, vec2(0.25, 0)) - x, texture(s[n].t, vec2(0.5)).r * s[n].k, ldexp(0.75, n) / 2, 1); }");
+    GLuint t[2];
+    glGenTextures(2, t), glUseProgram(f);
+    for (GLuint i = 0; i < 2; ++i) {
+        const GLfloat c[4] = {i ? 0.5f : 1.0f, 0, 0, 1};
+        glActiveTexture(GL_TEXTURE0 + i), glBindTexture(GL_TEXTURE_2D, t[i]), glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, 1, 1, 0, GL_RGBA, GL_FLOAT, c), nearest(GL_TEXTURE_2D);
+        glUniform1i(glGetUniformLocation(f, i ? "s[1].t" : "s[0].t"), static_cast<GLint>(i)), glUniform1f(glGetUniformLocation(f, i ? "s[1].k" : "s[0].k"), i ? 0.5f : 1.0f);
+    }
+    for (int n = 0; n < 2; ++n) {
+        glUniform1i(glGetUniformLocation(f, "n"), n), clear(), draw(), read();
+        expect(9, 20, 0.25f, n ? 0.25f : 1, n ? 0.75f : 0.375f);
+    }
+    glActiveTexture(GL_TEXTURE0), glDeleteTextures(2, t), glDeleteBuffers(2, b), glDeleteQueries(2, q), glDeleteProgram(p), glDeleteProgram(f);
+}
+
 // State created, filled and read without a binding
 void direct_state() {
     static GLfloat texel[8][8][4];
@@ -435,6 +479,7 @@ void gl4_tests(void (*check)(const char* name, bool ok)) {
     run("GL_ARB_sample_shading", [&] { sample_shading(fb); });
     run("GL_ARB_viewport_array", [&] { viewports(fb); });
     run("GL_ARB_tessellation_shader", tessellation);
+    run("GL_ARB_gpu_shader5", gpu_shader5);
     run("GL_ARB_direct_state_access", direct_state);
     glPopAttrib();
     glViewport(vp[0], vp[1], vp[2], vp[3]);

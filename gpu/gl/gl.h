@@ -79,6 +79,13 @@ typedef struct __GLsync* GLsync;
 #define GL_QUADS          0x0007u
 #define GL_QUAD_STRIP     0x0008u
 #define GL_POLYGON        0x0009u
+// GL_ARB_gpu_shader5
+#define GL_GEOMETRY_SHADER_INVOCATIONS         0x887F
+#define GL_MAX_GEOMETRY_SHADER_INVOCATIONS     0x8E5A
+#define GL_MIN_FRAGMENT_INTERPOLATION_OFFSET   0x8E5B
+#define GL_MAX_FRAGMENT_INTERPOLATION_OFFSET   0x8E5C
+#define GL_FRAGMENT_INTERPOLATION_OFFSET_BITS  0x8E5D
+
 // GL_ARB_tessellation_shader
 #define GL_PATCHES                  0x000Eu
 #define GL_PATCH_VERTICES                                    0x8E72

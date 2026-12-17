@@ -148,10 +148,12 @@ struct GlQuery {
     bool     pending;   // ended, result not yet received
     bool     gpu_part;  // primitive query: gpu-srv counted draws with a geometry shader, added to result
     GLenum   target;    // of the first glBeginQuery
+    uint32_t stream;    // primitive query: vertex stream of the last glBeginQueryIndexed
     uint64_t result;
 };
 
 // Transform feedback (gl_xfb.cc)
+constexpr uint32_t kMaxStreams = gpu::shader::kMaxVertexStreams;
 struct GlXfbBinding {
     uint32_t buf;
     size_t   off, size; // size 0: up to the end of the buffer
@@ -165,7 +167,7 @@ struct GlXfbObject {
     GLuint   prog[kGlStages]; // programs it records with, referenced while active
     GlXfbBinding bind[abi::kPipeMaxStreamBuffers];
     uint64_t verts;   // recorded since glBeginTransformFeedback by other draws
-    uint64_t range_at; // vertices ahead of the ranges that draws with one append to
+    uint64_t range_at[kMaxStreams]; // vertices ahead of the ranges that draws with one append to
     bool recording() const { return active && !paused; }
 };
 // Primitives that draws with a geometry shader recorded: counted by server query kCountQuery + index on behalf of a
@@ -174,14 +176,15 @@ struct GlXfbCount {
     bool     allocated, ready, used; // used: the server has its query
     uint32_t object, query;          // object: name + 1; 0 for none or gone
     uint64_t value;
+    uint32_t stream;
 };
 constexpr uint32_t kCountQuery = 0x40000000u; // above the query names
 struct GlXfb : GlXfbObject {
     uint32_t object; // its name
     uint32_t bound;  // GL_TRANSFORM_FEEDBACK_BUFFER
     uint64_t generated, written; // primitives so far, without those of GlXfbCount
-    uint32_t query[2];           // active queries of these counts
-    uint32_t count;              // index + 1 of the open GlXfbCount
+    uint32_t query[2][kMaxStreams]; // active queries of these counts by vertex stream
+    uint32_t count[kMaxStreams];    // index + 1 of the open GlXfbCount
     uint32_t appends;            // name + 1 of the object the pipe can append to
 };
 
@@ -1078,7 +1081,8 @@ inline bool buf_name_ok(const GlContext& g, uint32_t id) {
     return !g.core || !id || (g.buf_names.has(id) && !(b && b->deleted));
 }
 bool xfb_ok();
-constexpr GLuint kVertexStreams = 1; // of geometry shaders
+bool gs5_ok(); // GL_ARB_gpu_shader5
+inline GLuint vertex_streams() { return gs5_ok() ? kMaxStreams : 1u; }
 // Enum passed as a float parameter; 0 for values that are none
 inline GLenum float_enum(GLfloat v) { return v >= 0.0f && v < 65536.0f ? static_cast<GLenum>(v) : 0u; }
 void array_element(GLint i); // glArrayElement without GL_PRIMITIVE_RESTART
@@ -1103,9 +1107,9 @@ size_t xfb_room(const GlXfbBinding& b); // bytes of the buffer range
 void prim_queries(bool on);
 bool xfb_query_result(uint32_t id, bool wait, uint64_t& v); // adds the counts of query id, false while one is pending
 void xfb_query_drop(uint32_t id);
-inline void xfb_count_close() { ctx().xfb.count = 0u; } // the next draw with a geometry shader starts another
+inline void xfb_count_close() { for (uint32_t& c : ctx().xfb.count) c = 0u; } // the next draw with a geometry shader starts another
 GlXfbObject* xfb_object(GLuint name); // object of a name, 0 for the default one; nullptr with an error for others
-uint64_t xfb_verts(const GlXfbObject& o, uint32_t name); // vertices recorded, waits for those of geometry shaders
+uint64_t xfb_verts(const GlXfbObject& o, uint32_t name, uint32_t stream); // vertices recorded, waits for those of geometry shaders
 bool xfb_uses_buffer(uint32_t id);     // by an object other than the bound one
 bool xfb_uses_program(GLuint prog);    // by an active object
 void xfb_release();
@@ -1142,9 +1146,10 @@ constexpr GLenum kNoDrawClass = 0xffffffffu;
 GLenum glsl_draw_class(GLenum mode);
 void xfb_buffer_deleted(uint32_t id);
 bool xfb_indexed(GLenum target, GLuint index, GLint64& v);
-uint64_t xfb_count(GLenum target); // primitives counted so far for a primitive query target
-uint32_t* query_slot(GLenum target); // active query of a target, nullptr for unknown ones
+uint64_t xfb_count(GLenum target, uint32_t stream); // primitives counted so far for a primitive query target
+uint32_t* query_slot(GLenum target, uint32_t stream = 0); // active query of a target, nullptr for unknown ones
 uint32_t glsl_capture_buffers();
+uint32_t glsl_capture_stream(uint32_t buffer); // vertex stream of a buffer
 void glsl_programs_used(GLuint (&prog)[kGlStages]); // names in use: the program, or those of the pipeline's stages // bit per buffer the program in use records to, 0 without captured varyings
 bool bind_range(GLuint first, GLsizei count, GLuint limit); // of the bind commands for several objects, gl_bind.cc
 void glsl_buffer_sync(uint32_t id); // makes the CPU copy of a buffer current after the GPU wrote to it
@@ -1266,6 +1271,10 @@ struct PollWait {
     void pause();
     uint64_t elapsed_us() const { return now - start; }
 };
+// Query calls with the vertex stream of a primitive query
+void query_start(GLenum target, uint32_t stream, GLuint id);
+void query_stop(GLenum target, uint32_t stream);
+void query_info(GLenum target, uint32_t stream, GLenum pname, GLint* params);
 // Queues a pipe query command for query name id (kPipeQueryBegin: the abi::PipeQueryType, flags)
 bool query_cmd(abi::GpuCmdOp op, uint32_t id, uint32_t type = kQuerySamples, uint32_t flags = 0u);
 // Internal passes (stencil image bit planes) are excluded from the active query

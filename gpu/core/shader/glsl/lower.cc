@@ -10,6 +10,15 @@ namespace {
 constexpr float kPi = 3.14159265358979323846f;
 
 
+// Greatest common divisor, 0 for no value yet
+uint32_t divisor(uint32_t a, uint32_t b) {
+    while (b) {
+        const uint32_t r = a % b;
+        a = b, b = r;
+    }
+    return a;
+}
+
 // A value or location: registers (file/index/rel/swizzle), a constant (cv into Shader::consts or an
 // immediate index), sampler index, or a dynamically selected vector component.
 struct Val {
@@ -23,7 +32,8 @@ struct Val {
     uint32_t samp = kNone;
     uint32_t dyn = kNone; // register holding a dynamic vector component index (.x)
     uint8_t dyn_n = 0;
-    uint32_t samp_dyn = kNone; // register (.samp_dyn_comp) holding the unit offset from samp, among samp_n units
+    uint32_t samp_dyn = kNone; // register (.samp_dyn_comp) holding the unit offset from samp, below samp_n
+    uint32_t samp_step = 0;   // that the offset is a multiple of
     uint8_t samp_dyn_comp = 0;
     uint32_t samp_n = 0;
     // Location in a uniform block without a slot per vector: static byte offset, rel counts vec4s
@@ -570,7 +580,7 @@ struct Lower {
         const bool value = in != In::kImageStore;
         const Val r = value ? tmp(rt) : Val{};
         if (value) emit(Op::kMov, dst(r, 0, mask_n(rt.rows)), src(iimm(0)));
-        for (uint32_t k = 0; k < a[0].samp_n; ++k) {
+        for (uint32_t k = 0; k < a[0].samp_n; k += a[0].samp_step) {
             emit(Op::kIf, {}, src(bcast(alu(Op::kIEq, mk(Base::kBool), idx, iimm(static_cast<int32_t>(k))), 4)));
             const Val x = image_unit(in, rt, a, a[0].samp + k);
             if (value) emit(Op::kMov, dst(r, 0, mask_n(rt.rows)), src(x));
@@ -931,8 +941,7 @@ struct Lower {
         if (t.arr()) {
             const Type e = t.elem();
             v.index += k * slots(sh, e);
-            if (v.samp != kNone && v.samp_dyn != kNone) samp_offset(v, iimm(static_cast<int32_t>(k * samplers(sh, e))));
-            else if (v.samp != kNone) v.samp += k * samplers(sh, e);
+            if (v.samp != kNone) v.samp += k * samplers(sh, e);
             if (v.cv != kNone) v.cv += k * comps(sh, e);
             v.t = e;
         } else if (t.matrix()) {
@@ -975,12 +984,13 @@ struct Lower {
             v.t = e;
             return;
         }
-        if (t.arr() && (t.base == Base::kSampler || t.base == Base::kImage) && v.samp != kNone && t.length() > 0) {
+        if (t.arr() && v.samp != kNone && t.length() > 0 && samplers(sh, e)) {
             // The texture call selects among the array's units by the unit offset from samp
-            samp_offset(v, samplers(sh, e) == 1 ? i : alu(Op::kIMul, mk(Base::kInt), i, iimm(static_cast<int32_t>(samplers(sh, e)))));
-            if (v.samp_n == 0) v.samp_n = samplers(sh, t);
-            v.t = e;
-            return;
+            const uint32_t step = samplers(sh, e);
+            samp_offset(v, step == 1 ? i : alu(Op::kIMul, mk(Base::kInt), i, iimm(static_cast<int32_t>(step))));
+            v.samp_n = (v.samp_n ? v.samp_n : 1) + static_cast<uint32_t>(t.length() - 1) * step;
+            v.samp_step = divisor(v.samp_step, step);
+            if (t.base != Base::kStruct || !slots(sh, e)) return void(v.t = e);
         }
         if (v.file == File::kImm || v.file == File::kInput || v.file == File::kOutput || v.neg || v.abs)
             v = materialize(v);
@@ -1513,10 +1523,7 @@ Val Lower::interp_at(In in, uint32_t arg, const Type& rt, const Val& at) {
         if (sh.nodes[x.b].kind == NK::kConst) return slot += sh.consts[sh.nodes[x.b].a] * n1, e;
         const Val o = alu(Op::kIMul, I, load(expr(x.b)), iimm(static_cast<int32_t>(n1)));
         dyn = step ? alu(Op::kIAdd, I, dyn, o) : o;
-        for (uint32_t g = n1; g;) { // the greatest common divisor
-            const uint32_t r = step % g;
-            step = g, g = r;
-        }
+        step = divisor(step, n1);
         return e;
     };
     scan(scan, arg);
@@ -1577,7 +1584,7 @@ Val Lower::sample(In in, const Type& rt, const Val* a) {
     Val one[5] = {a[0], a[1], a[2], a[3], a[4]};
     one[0].samp_dyn = kNone;
     Val r = sample_unit(in, rt, one);
-    for (uint32_t k = 1; k < a[0].samp_n; ++k) {
+    for (uint32_t k = a[0].samp_step; k < a[0].samp_n; k += a[0].samp_step) {
         one[0].samp = a[0].samp + k;
         r = sel(alu(Op::kIEq, mk(Base::kBool), idx, iimm(static_cast<int32_t>(k))), sample_unit(in, rt, one), r);
     }
@@ -2005,14 +2012,16 @@ Val Lower::intrin(const Node& n) {
         return r;
     }
     case In::kFma: return alu(Op::kMad, rt, a[0], a[1], a[2]);
-    case In::kLdexp: { // in two steps, as 2^e alone may not be a normal number
-        const Type ti = rt.with(Base::kInt);
-        const Val half = alu(Op::kIShr, ti, a[1], iimm(1)), rest = alu(Op::kISub, ti, a[1], half);
-        auto scale = [&](const Val& e) {
-            const Val k = alu(Op::kIMin, ti, alu(Op::kIMax, ti, e, iimm(-126)), iimm(127));
-            return with_type(alu(Op::kShl, ti, alu(Op::kIAdd, ti, k, iimm(127)), iimm(23)), rt);
-        };
-        return f2(Op::kMul, f2(Op::kMul, a[0], scale(half)), scale(rest));
+    case In::kLdexp: { // on the exponent; denormal results and operands are zero, as where the hardware flushes them
+        const Type ti = rt.with(Base::kInt), tb = rt.with(Base::kBool), tu = rt.with(Base::kUint);
+        auto u = [&](uint32_t x) { return uimm(x, mk(Base::kUint)); };
+        const Val bits = with_type(a[0], tu), sign = alu(Op::kAnd, tu, bits, u(0x80000000u));
+        const Val from = with_type(alu(Op::kAnd, tu, alu(Op::kUShr, tu, bits, u(23)), u(0xff)), ti);
+        const Val e = alu(Op::kIAdd, ti, from, alu(Op::kIMin, ti, alu(Op::kIMax, ti, a[1], iimm(-512)), iimm(512)));
+        Val r = alu(Op::kOr, tu, alu(Op::kAnd, tu, bits, u(0x807fffffu)), alu(Op::kShl, tu, e, u(23)));
+        r = sel(alu(Op::kIGe, tb, e, iimm(255)), alu(Op::kOr, tu, sign, u(0x7f800000u)), r);
+        r = sel(alu(Op::kOr, tb, alu(Op::kILt, tb, e, iimm(1)), alu(Op::kIEq, tb, from, iimm(0))), sign, r);
+        return with_type(sel(alu(Op::kIEq, tb, from, iimm(255)), bits, r), rt); // infinities and NaN
     }
     case In::kBitfieldExtract: case In::kBitfieldInsert: case In::kBitfieldReverse: case In::kBitCount: case In::kFindLsb: case In::kFindMsb:
         return bit_op(in, rt, a);

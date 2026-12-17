@@ -323,18 +323,20 @@ struct EdgeFlags {
 struct StreamBuffer {
     Mem mem;
     uint32_t stride = 0;
+    uint32_t stream = 0; // the vertex stream written to it
 };
 struct StreamDecl {
     shader::Sem sem;
     uint8_t index, first, count, buffer;
     uint16_t offset; // bytes in the vertex of the buffer
+    uint8_t stream = 0;
 };
 struct StreamOut {
     StreamBuffer buf[abi::kPipeMaxStreamBuffers];
     uint32_t nbuf = 0, ndecl = 0; // nbuf 0: off
     const StreamDecl* decl = nullptr;
     bool append = false;   // continue where the previous draw ended: drivers keep the position,
-    uint32_t vertices = 0; // the software pipe starts after these
+    uint32_t vertices[shader::kMaxVertexStreams] = {}; // the software pipe starts after these
 };
 
 struct IndexBuffer {
@@ -429,10 +431,12 @@ struct Draw {
     uint32_t min_index = 0, max_index = 0xffffffffu; // indexed: index values used, as glDrawRangeElements
 };
 
-// Primitives after the last vertex stage, and those written to the stream buffers
+// Primitives after the last vertex stage, and those written to the stream buffers, of every vertex stream
 struct PrimCount {
-    uint64_t generated = 0, written = 0;
-    uint32_t vertices = 0; // written
+    struct {
+        uint64_t generated = 0, written = 0;
+        uint32_t vertices = 0; // written
+    } stream[shader::kMaxVertexStreams];
 };
 
 struct Clear {

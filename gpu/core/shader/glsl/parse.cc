@@ -242,6 +242,25 @@ struct Parser {
     Type arith(Bop op, uint32_t& l, uint32_t& r, const Token& at);
     Type int_arith(Bop op, uint32_t& l, uint32_t& r, const Token& at);
     bool to_uint(uint32_t& l, uint32_t& r, Type& a, Type& b);
+    // The only function found or, since GLSL 4.00, the one that converts fewer of n arguments than any other and none
+    // that the other does not; kNone if it is ambiguous
+    template <class F> uint32_t best_of(const Vec<uint32_t>& found, uint32_t n, const F& exact) const {
+        if (found.size() == 1) return found[0];
+        auto better = [&](uint32_t f, uint32_t g) {
+            bool less = false;
+            for (uint32_t i = 0; i < n; ++i) {
+                if (!exact(f, i) && exact(g, i)) return false;
+                less |= exact(f, i) && !exact(g, i);
+            }
+            return less;
+        };
+        for (uint32_t f : found) {
+            bool first = ext[kExtGpuShader5];
+            for (uint32_t g : found) first = first && (f == g || better(f, g));
+            if (first) return f;
+        }
+        return kNone;
+    }
     uint32_t logical(T op, uint32_t l, uint32_t r, const Token& at);
     uint32_t assign(Bop op, uint32_t l, uint32_t r, const Token& at);
     uint32_t ternary(uint32_t c, uint32_t a, uint32_t b, const Token& at);
@@ -747,7 +766,7 @@ uint32_t Parser::index(uint32_t base, uint32_t idx, const Token& at) {
             return err_node(at);
         }
         // Desktop GLSL before 1.30 allows non-constant indices into plain sampler arrays (as Mesa)
-        const bool samp_dyn = rt.base == Base::kImage || rt.base == Base::kAtomic || (ext[kExtGpuShader5] && bt.arr() && rt.base == Base::kSampler) || (!sh.es && sh.version < 130 && bt.arr() && rt.base == Base::kSampler);
+        const bool samp_dyn = rt.base == Base::kImage || rt.base == Base::kAtomic || (ext[kExtGpuShader5] && bt.arr() && has_sampler(sh, rt)) || (!sh.es && sh.version < 130 && bt.arr() && rt.base == Base::kSampler);
         if (const Node& b = sh.nodes[base]; b.kind == NK::kVar && sh.syms[b.a].block != kNone && sh.syms[b.a].memb == kNone && !ext[kExtGpuShader5]) {
             error_n(idx, "block arrays must be indexed with constant expressions");
             return err_node(at);
@@ -932,21 +951,7 @@ uint32_t Parser::user_call(uint32_t name, Vec<uint32_t>& args, const Token& at) 
         }
     }
     auto exact = [&](uint32_t f, uint32_t i) { return sh.syms[sh.lists[sh.fns[f].params + i]].type == ty(args[i]); };
-    // GLSL 4.00: f converts fewer arguments than g and none that g does not
-    auto better = [&](uint32_t f, uint32_t g) {
-        bool less = false;
-        for (uint32_t i = 0; i < args.size(); ++i) {
-            if (!exact(f, i) && exact(g, i)) return false;
-            less |= exact(f, i) && !exact(g, i);
-        }
-        return less;
-    };
-    uint32_t best = kNone;
-    for (uint32_t f : found) {
-        bool first = found.size() == 1 || ext[kExtGpuShader5];
-        for (uint32_t g : found) first = first && (f == g || better(f, g));
-        if (first) best = f;
-    }
+    const uint32_t best = best_of(found, static_cast<uint32_t>(args.size()), exact);
     if (found.empty()) {
         Str m;
         m << "no matching overload for call to '" << sh.names.str(name) << "'";
@@ -2170,6 +2175,7 @@ void Parser::per_vertex(const Quals& q, const Vec<Symbol>& mem, const Token& nm)
         o->hidden = false;
         if (per_vertex_member(o->bi)) mask |= 1u << static_cast<uint32_t>(o->bi); // geometry shaders do not read the others
         if (m.xfb_offset != kNone) o->xfb_offset = m.xfb_offset, o->xfb_buffer = m.xfb_buffer;
+        o->stream = m.stream;
     }
     sum_distances(nm);
     pv_decl[in] = true;
@@ -2517,6 +2523,7 @@ void Parser::redeclare_builtin(const Quals& q, const Type& t, const Token& nm, u
         if (q.xfb_offset != kNone) s->xfb_offset = q.xfb_offset, s->xfb_buffer = b;
         if (q.xfb_offset != kNone && t.unsized()) error(nm, "unsized arrays cannot be captured by transform feedback");
     }
+    if (s && sh.stage == Stage::kGeometry && q.stream != kNone) s->stream = stream_of(q);
     if (s && sh.stage != Stage::kFragment && per_vertex_member(s->bi)) {
         pv_alone = true;
         if (pv_decl[0]) return error(nm, "member of gl_PerVertex redeclared outside of its redeclaration");
@@ -3353,7 +3360,7 @@ void Parser::resolve_prototypes() {
         to[f] = kNone;
         const Function& a = sh.fns[f];
         if (a.body != kNone || !allow_conv()) continue;
-        uint32_t found = kNone, n = 0;
+        Vec<uint32_t> found;
         for (uint32_t g = 0; g < nf; ++g) {
             const Function& b = sh.fns[g];
             if (b.body == kNone || b.name != a.name || b.nparams != a.nparams || b.ret != a.ret) continue;
@@ -3364,9 +3371,10 @@ void Parser::resolve_prototypes() {
                 ok = pa.qual == pb.qual && (pa.type == pb.type || (pa.qual == Qual::kIn && can_conv(pa.type, pb.type)) ||
                                             (pa.qual == Qual::kOut && can_conv(pb.type, pa.type)));
             }
-            if (ok) found = g, ++n;
+            if (ok) found.push(g);
         }
-        if (n == 1) to[f] = found, any = true;
+        auto exact = [&](uint32_t g, uint32_t i) { return sh.syms[sh.lists[sh.fns[g].params + i]].type == sh.syms[sh.lists[a.params + i]].type; };
+        if (const uint32_t g = best_of(found, a.nparams, exact); g != kNone) to[f] = g, any = true;
     }
     if (!any) return;
     for (uint32_t i = 0, nn = static_cast<uint32_t>(sh.nodes.size()); i < nn; ++i) {

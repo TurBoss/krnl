@@ -1322,7 +1322,7 @@ void Linker::capture_symbols(const Capture& c) {
 void Linker::capture_decls(const Capture& c) {
     const bool placed = !caps.empty() && caps[0].offset != kNone;
     p.capture_separate = c.separate;
-    uint32_t at[kMaxCaptureBuffers] = {};
+    uint32_t at[kMaxCaptureBuffers] = {}, stream[kMaxCaptureBuffers] = {kNone, kNone, kNone, kNone};
     if (!placed && c.separate && c.count > kMaxCaptureBuffers) return error("too many transform feedback varyings");
     const uint32_t max = placed ? ls().opt.max_xfb_components : c.max_comps;
     for (uint32_t k = 0; k < caps.size(); ++k) {
@@ -1339,6 +1339,8 @@ void Linker::capture_decls(const Capture& c) {
         const uint32_t size = s.bi == Bi::kClipDistance ? p.clip_distances : s.bi == Bi::kCullDistance ? p.cull_distances : l.size ? l.size : cs.type.count();
         const uint32_t n = !cs.type.arr() ? 1u : cs.type == s.type ? size : cs.type.count();
         const uint32_t b = cs.buffer, comps = n * e.cols * e.rows;
+        if (stream[b] != kNone && stream[b] != s.stream) return error("transform feedback varying '", p.str(cs.name), "' belongs to another vertex stream than those before it in the buffer");
+        stream[b] = s.stream;
         if (placed && cs.offset < at[b]) return error("transform feedback varying '", p.str(cs.name), "' overlaps another one in the buffer");
         if (placed) at[b] = cs.offset;
         if (at[b] / 4u + comps > max) return error("too many transform feedback components in '", p.str(cs.name), "'");
@@ -1364,7 +1366,7 @@ void Linker::capture_decls(const Capture& c) {
                     ++last->count;
                     continue;
                 }
-                p.capture_decls.push({sem, slot, lane, 1, static_cast<uint8_t>(b), static_cast<uint16_t>(at[b])});
+                p.capture_decls.push({sem, slot, lane, 1, static_cast<uint8_t>(b), static_cast<uint16_t>(at[b]), s.stream});
             }
         p.capture_stride[b] = static_cast<uint16_t>(stride != kNone ? stride : at[b]);
     }

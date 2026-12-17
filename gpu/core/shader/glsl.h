@@ -344,6 +344,7 @@ struct CaptureDecl {
     Sem sem = Sem::kGeneric;
     uint8_t index = 0, first = 0, count = 0, buffer = 0;
     uint16_t offset = 0; // bytes from the start of the vertex
+    uint8_t stream = 0, unused = 0; // vertex stream, the same for all of a buffer
 };
 
 // Varying at the interface of a separable program to another one
