@@ -269,7 +269,8 @@ struct Cg {
     uint32_t r_gs2vs = kNone, r_wave = kNone, r_esgs = kNone, r_gsvs = kNone, r_cnt = kNone;
     Vec<int32_t> gs_slot;
     // FS: parameter of each input (-1: none), copies of the barycentrics (i, j) of each kind (perspective, linear)
-    // and location (sample, center, centroid), the FragCoord.y scale, FRONT_FACE (two-sided colours)
+    // and location (sample, center, centroid), the FragCoord.y scale, FRONT_FACE (two-sided colours; a float,
+    // positive on front faces with FRONT_FACE_ALL_BITS 0, as ACO compares it)
     Vec<int32_t> in_param;
     uint32_t ij[2][3][2];
     uint32_t r_yscale = kNone, r_face = kNone;
@@ -1966,7 +1967,7 @@ bool Cg::emit_interp(const S::Inst& ins) {
         if (r_face != kNone && io.sem == S::Sem::kColor) { // two-sided: the back colour in the next parameter
             const Opd b = tv(), f = tv(), front = R(vreg(Rc::kS, 2, 2));
             intrp(b, static_cast<uint32_t>(p) + 1u, ch, bi, bj);
-            valu(VOp::kCmpNeU, front, H(kInl0), R(r_face));
+            valu(VOp::kCmpLtF, front, H(kInl0), R(r_face));
             valu(VOp::kCndmask, f, b, v, front);
             write(c, f, d.sat);
             continue;
@@ -3398,9 +3399,9 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
             g.valu(VOp::kAnd, b1, H(128u + 1u), bit);
             const Opd gap = R(g.vreg(Rc::kS, 2, 2));
             g.valu(VOp::kCmpEqU, gap, H(kInl0), b1);
-            if (stip != kGcnFsStipple) { // one face fills: front where FRONT_FACE is not 0
+            if (stip != kGcnFsStipple) { // one face fills: front where FRONT_FACE is positive
                 const Opd face = R(g.vreg(Rc::kS, 2, 2));
-                g.valu(VOp::kCmpNeU, face, H(kInl0), R(g.fixed(Rc::kV, ff)));
+                g.valu(VOp::kCmpLtF, face, H(kInl0), R(g.fixed(Rc::kV, ff)));
                 g.sop2(stip == kGcnFsStippleFront ? kSAndB64 : kSAndn2B64, gap, gap, face);
             }
             g.has_kill_or_ret = true;
@@ -3432,7 +3433,7 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
                 continue;
             }
             if (in.sem == S::Sem::kFrontFace) {
-                g.valu(VOp::kCmpNeU, H(kVcc), H(kInl0), R(g.fixed(Rc::kV, ff)));
+                g.valu(VOp::kCmpLtF, H(kVcc), H(kInl0), R(g.fixed(Rc::kV, ff)));
                 g.valu(VOp::kCndmask, R(g.io_reg(g.in_vr, i, 0)), H(kInl0), H(193u), H(kVcc));
                 zero(1);
                 continue;
@@ -3470,7 +3471,7 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
                     if (param >= GcnPipeShader::kMaxParams) return false;
                     out_meta.varyings[param] = {S::Sem::kBackColor, in.index, in.interp};
                     const Opd face = R(g.vreg(Rc::kS, 2, 2));
-                    g.valu(VOp::kCmpNeU, face, H(kInl0), R(g.fixed(Rc::kV, ff)));
+                    g.valu(VOp::kCmpLtF, face, H(kInl0), R(g.fixed(Rc::kV, ff)));
                     for (uint8_t c = 0; c < 4; ++c) {
                         const Opd b = g.tv();
                         g.intrp(b, param, c, flat ? Opd{} : ij_of(in, 0), flat ? Opd{} : ij_of(in, 1));
