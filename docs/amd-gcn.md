@@ -372,7 +372,9 @@ verified.
   picks it).
   tex_nobc 1 samples compressed textures as 32-bit block channels. cpu_flip 1 waits for vsync flips
   on the CPU. trace 1 follows the ring's context registers and shows, for the last 12 draws, trace=<draw
-  serial>,<register>=<value> of the DB, scissor, viewport 0, CB_COLOR0 and MSAA registers that are not 0. upload_gpu 0 makes texture uploads CPU copies after an idle wait. novsync 1 makes every flip immediate (Quake timedemo: 45.3 fps, 30.8 with vsync).
+  serial>,<register>=<value> of the DB, scissor, viewport 0, CB_COLOR0 and MSAA registers that are not 0. It also logs
+  op=<name>:<values>/ok|no(reason) for the 2D fills and blits, pipe blits, texture writes and draws (vertex and
+  index sums as the CPU sees them), and vbnow= the vertex sums read again. upload_gpu 0 makes texture uploads CPU copies after an idle wait. novsync 1 makes every flip immediate (Quake timedemo: 45.3 fps, 30.8 with vsync).
 
 ## Rasterization
 

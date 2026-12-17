@@ -856,6 +856,8 @@ struct GcnDev {
     bool         dbg_trace = false;
     uint32_t     trace_parsed = 0u, trace_next = 0u;
     gpu::Vec<uint32_t> trace_ctx, trace_log;
+    gpu::Vec<uint64_t> trace_vb; // with trace: vertex ranges of the draws, summed again for ctl (vbnow=)
+    gpu::Vec<char> trace_ops; // with trace: 2D and pipe copies, blits and uploads, each with its result
     bool         dbg_nobc = false; // debug (set tex_nobc 1): compressed textures sample as 32-bit block channels
     char         dbg_last[256] = {}; // the last draw's state, shown with lost=
     uint32_t     dbg_tex[24] = {};   // the FS T# and S# of units 0 and 1 then
@@ -961,6 +963,8 @@ bool gcn_ms_layout(const GcnDev* d, gpu::pipe::PipeFmt fmt, uint32_t samples, ui
 const char* gcn_gart_init(GcnDev* d, uint64_t want);
 // CPU view of [off, off + bytes) in VRAM or one system map, nullptr otherwise
 volatile uint8_t* gcn_mem_cpu(const GcnDev* d, uint64_t off, uint64_t bytes);
+// With the debug setting trace: one operation of the op log (ops= in ctl), name and values; ok: drawn, else refused
+void gcn_trace_op(GcnDev* d, const char* name, const uint32_t* v, uint32_t n, bool ok);
 // [off, off + bytes) lies in VRAM or one system map
 bool     gcn_mem_gpu(const GcnDev* d, uint64_t off, uint64_t bytes);
 

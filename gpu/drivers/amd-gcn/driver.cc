@@ -353,6 +353,19 @@ void gcn_trace_ring(GcnDev* d) {
     d->trace_parsed = i & kRingMaskDw;
 }
 
+constexpr size_t kTraceOpsBytes = 6144u;
+
+void gcn_trace_op(GcnDev* d, const char* name, const uint32_t* v, uint32_t n, bool ok) {
+    if (!d->dbg_trace || d->trace_ops.size() > kTraceOpsBytes) return;
+    char b[160];
+    size_t p = usr::append_str(b, 0, " op=");
+    p = usr::append_str(b, p, name);
+    for (uint32_t i = 0u; i < n && p < sizeof(b) - 16u; ++i) b[p++] = i ? ',' : ':', p = usr::append_uint(b, p, v[i]);
+    p = usr::append_str(b, p, ok ? "/ok" : "/no");
+    if (!ok && d->base.pipe_reason) b[p++] = '(', p = usr::append_str(b, p, d->base.pipe_reason), b[p++] = ')';
+    for (size_t i = 0; i < p; ++i) (void)d->trace_ops.push(b[i] == ' ' && i ? '_' : b[i]);
+}
+
 // trace= in ctl: per draw serial:REG=value of the traced registers that are not 0
 size_t gcn_trace_str(const GcnDev* d, gpu::Vec<char>& out) {
     const uint32_t cnt = trace_count();
@@ -1462,7 +1475,19 @@ void gcn_hw_status(FbDev* self, gpu::Vec<char>& out) {
             if (i + 1u < 7u) (void)out.push(':');
         }
     }
-    if (d->dbg_trace) (void)gcn_trace_str(d, out);
+    if (d->dbg_trace) {
+        (void)gcn_trace_str(d, out);
+        for (size_t i = 0; i < d->trace_ops.size(); ++i) (void)out.push(d->trace_ops[i]);
+        for (size_t i = 0; i + 1u < d->trace_vb.size() && i < 64u; i += 2u) {
+            const volatile uint8_t* m = gcn_mem_cpu(d, d->trace_vb[i], d->trace_vb[i + 1u]);
+            uint32_t sum = 0u;
+            for (uint64_t k = 0; m && k + 4u <= d->trace_vb[i + 1u]; k += 4u)
+                sum += static_cast<uint32_t>(m[k]) | m[k + 1] << 8 | m[k + 2] << 16 | uint32_t{m[k + 3]} << 24;
+            char b[24];
+            const size_t p2 = usr::append_uint(b, usr::append_str(b, 0, " vbnow="), sum);
+            for (size_t k = 0; k < p2; ++k) (void)out.push(b[k]);
+        }
+    }
     if (d->lost.where && d->lost.draw[0]) {
         for (const char* c = " draw="; *c; ++c) (void)out.push(*c);
         for (const char* c = d->lost.draw; *c; ++c) (void)out.push(*c);
@@ -2540,7 +2565,7 @@ bool gcn_emit_dma_fill(GcnDev* d, uint64_t dst_mc, uint32_t data32, uint32_t byt
     return true;
 }
 
-bool gcn_hw_fill_rect(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
+bool fill_rect_2d(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
                       uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb) {
     auto* d = reinterpret_cast<GcnDev*>(self);
     if (!d->ring_ready || w == 0u || h == 0u || pitch_px == 0u) return false;
@@ -2567,7 +2592,7 @@ bool gcn_hw_fill_rect(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     return true;
 }
 
-bool gcn_hw_blit_2d(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, uint32_t pitch_px,
+bool blit_2d(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, uint32_t pitch_px,
                     uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h) {
     auto* d = reinterpret_cast<GcnDev*>(self);
     if (!d->ring_ready || w == 0u || h == 0u || pitch_px == 0u) return false;
@@ -2603,6 +2628,22 @@ bool gcn_hw_blit_2d(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, u
     }
     gcn_emit_cache_sync(d, kCoherCbActionEna | kCoherCb0DestBaseEna);
     return true;
+}
+
+bool gcn_hw_fill_rect(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                      uint32_t rgb) {
+    const bool ok = fill_rect_2d(self, dst_vram_off, pitch_px, x, y, w, h, rgb);
+    const uint32_t v[7] = {dst_vram_off, pitch_px, x, y, w, h, rgb};
+    gcn_trace_op(reinterpret_cast<GcnDev*>(self), "fill", v, 7u, ok);
+    return ok;
+}
+
+bool gcn_hw_blit_2d(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, uint32_t pitch_px, uint32_t dx, uint32_t dy,
+                    uint32_t sx, uint32_t sy, uint32_t w, uint32_t h) {
+    const bool ok = blit_2d(self, dst_vram_off, src_vram_off, pitch_px, dx, dy, sx, sy, w, h);
+    const uint32_t v[9] = {dst_vram_off, src_vram_off, pitch_px, dx, dy, sx, sy, w, h};
+    gcn_trace_op(reinterpret_cast<GcnDev*>(self), "blit2d", v, 9u, ok);
+    return ok;
 }
 
 bool gcn_hw_blit_mono1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,

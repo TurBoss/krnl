@@ -1868,6 +1868,33 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     if (!fs) return false;
     ++d->draw_serial;
     describe_draw(d, st, dr, vs, fs);
+    if (d->dbg_trace) { // the draw's first vertex buffer and a word sum of its vertices as the CPU sees them
+        const P::VertexBuffer& vb = st.vb[0];
+        uint32_t maxi = dr.first + dr.count;
+        if (dr.indexed && st.ib.index_bytes == 2u)
+            if (const volatile uint8_t* e = gcn_mem_cpu(d, st.ib.mem.vram + uint64_t{dr.first} * 2u, uint64_t{dr.count} * 2u)) {
+                maxi = 0u;
+                for (uint32_t i = 0; i < dr.count; ++i) maxi = (e[i * 2] | e[i * 2 + 1] << 8) + 1u > maxi ? (e[i * 2] | e[i * 2 + 1] << 8) + 1u : maxi;
+            }
+        const uint64_t bytes = uint64_t{vb.stride} * maxi;
+        const volatile uint8_t* m = bytes && bytes <= vb.mem.size ? gcn_mem_cpu(d, vb.mem.vram, bytes) : nullptr;
+        if (m) (void)d->trace_vb.push(vb.mem.vram), (void)d->trace_vb.push(bytes);
+        uint32_t sum = 0u;
+        for (uint64_t i = 0; m && i + 4u <= bytes; i += 4u) sum += static_cast<uint32_t>(m[i]) | m[i + 1] << 8 | m[i + 2] << 16 | uint32_t{m[i + 3]} << 24;
+        uint32_t isum = 0u, i0 = ~0u, ilast = ~0u;
+        const uint64_t ib = uint64_t{st.ib.index_bytes} * dr.count;
+        const volatile uint8_t* im = dr.indexed && ib ? gcn_mem_cpu(d, st.ib.mem.vram + uint64_t{st.ib.index_bytes} * dr.first, ib) : nullptr;
+        for (uint32_t i = 0; im && i < dr.count; ++i) {
+            const volatile uint8_t* e = im + uint64_t{i} * st.ib.index_bytes;
+            const uint32_t x = st.ib.index_bytes == 1u ? e[0] : st.ib.index_bytes == 2u ? (e[0] | e[1] << 8)
+                                                                   : (e[0] | e[1] << 8 | e[2] << 16 | uint32_t{e[3]} << 24);
+            isum += x, ilast = x, i0 = i ? i0 : x;
+        }
+        const uint32_t v[14] = {d->draw_serial, static_cast<uint32_t>(dr.prim), dr.first, dr.count, static_cast<uint32_t>(vb.mem.vram),
+                                static_cast<uint32_t>(vb.mem.size), vb.stride, st.nattrib, sum, static_cast<uint32_t>(st.ib.mem.vram),
+                                st.ib.index_bytes, isum, i0, ilast};
+        gcn_trace_op(d, "draw", v, 14u, true);
+    }
     GcnPipeShader* const set[4] = {vx, gs, vs == vx ? nullptr : vs, fs};
     uint32_t lane = 0u;
     for (const GcnPipeShader* sh : set)
@@ -3199,7 +3226,7 @@ bool col_copy(GcnDev* d, const P::Texture& t, uint32_t level, uint32_t layer, ui
     return true;
 }
 
-bool pipe_tex_write_hook(FbDev* self, const P::Texture& tex, uint32_t level, uint32_t layer, uint32_t x, uint32_t y,
+bool pipe_tex_write_hook_do(FbDev* self, const P::Texture& tex, uint32_t level, uint32_t layer, uint32_t x, uint32_t y,
                          uint32_t w, uint32_t h, const void* data) {
     gcn_op(gcn_dev(self), 'T');
     GcnDev* d = gcn_dev(self);
@@ -3414,7 +3441,7 @@ bool col_span_blit(GcnDev* d, const P::Surface& dsurf, const P::Surface& ssurf, 
     return blit_draw_tc(d, ds, dr, ss, tc, b.filter, true);
 }
 
-bool pipe_blit_region_hook(FbDev* self, const P::Surface& ds, const P::Surface& ss, const P::Blit& b) {
+bool pipe_blit_region_hook_do(FbDev* self, const P::Surface& ds, const P::Surface& ss, const P::Blit& b) {
     gcn_op(gcn_dev(self), 'G');
     GcnDev* d = gcn_dev(self);
     if (ds.samples <= 1u && ss.samples <= 1u) return zs_convert_blit(d, ds, ss, b) || col_span_blit(d, ds, ss, b);
@@ -3456,7 +3483,7 @@ bool pipe_blit_region_hook(FbDev* self, const P::Surface& ds, const P::Surface& 
     return true;
 }
 
-bool pipe_blit_hook(FbDev* self, const P::Surface& dsurf, const P::Rect& dr,
+bool pipe_blit_hook_do(FbDev* self, const P::Surface& dsurf, const P::Rect& dr,
                     const P::Surface& ssurf, const P::Rect& sr, abi::PipeFilter filter, bool mirror_x, bool mirror_y) {
     gcn_op(gcn_dev(self), 'B');
     GcnDev* d = gcn_dev(self);
@@ -3549,6 +3576,37 @@ bool pipe_blit_hook(FbDev* self, const P::Surface& dsurf, const P::Rect& dr,
     const bool ok = gpu::sw::sw_pipe_blit(base, d->base.vram_bytes, ds, dr, ss, sr, filter);
     gcn_hdp_flush(d);
     d->tc_dirty = true;
+    return ok;
+}
+
+bool pipe_tex_write_hook(FbDev* self, const P::Texture& tex, uint32_t level, uint32_t layer, uint32_t x, uint32_t y,
+                         uint32_t w, uint32_t h, const void* data) {
+    const bool ok = pipe_tex_write_hook_do(self, tex, level, layer, x, y, w, h, data);
+    const uint32_t v[11] = {static_cast<uint32_t>(tex.fmt), tex.width, tex.height, tex.levels, tex.driver_layout,
+                            level, layer, x, y, w, h};
+    gcn_trace_op(gcn_dev(self), "texw", v, 11u, ok);
+    return ok;
+}
+
+bool pipe_blit_region_hook(FbDev* self, const P::Surface& ds, const P::Surface& ss, const P::Blit& b) {
+    const bool ok = pipe_blit_region_hook_do(self, ds, ss, b);
+    const uint32_t v[22] = {static_cast<uint32_t>(ds.mem.vram >> 10), static_cast<uint32_t>(ds.fmt), ds.width, ds.height,
+                            ds.samples, static_cast<uint32_t>(ss.mem.vram >> 10), static_cast<uint32_t>(ss.fmt), ss.width,
+                            ss.height, ss.samples, static_cast<uint32_t>(b.dst[0]), static_cast<uint32_t>(b.dst[1]),
+                            static_cast<uint32_t>(b.dst[2]), static_cast<uint32_t>(b.dst[3]), static_cast<uint32_t>(b.src[0]),
+                            static_cast<uint32_t>(b.src[1]), static_cast<uint32_t>(b.src[2]), static_cast<uint32_t>(b.src[3]),
+                            b.clip.x, b.clip.y, b.clip.w << 16 | b.clip.h, b.mask << 4 | static_cast<uint32_t>(b.filter)};
+    gcn_trace_op(gcn_dev(self), "blitr", v, 22u, ok);
+    return ok;
+}
+
+bool pipe_blit_hook(FbDev* self, const P::Surface& dsurf, const P::Rect& dr, const P::Surface& ssurf, const P::Rect& sr,
+                    abi::PipeFilter filter, bool mirror_x, bool mirror_y) {
+    const bool ok = pipe_blit_hook_do(self, dsurf, dr, ssurf, sr, filter, mirror_x, mirror_y);
+    const uint32_t v[14] = {static_cast<uint32_t>(dsurf.mem.vram >> 10), static_cast<uint32_t>(dsurf.fmt), dr.x, dr.y, dr.w, dr.h,
+                            static_cast<uint32_t>(ssurf.mem.vram >> 10), static_cast<uint32_t>(ssurf.fmt), sr.x, sr.y, sr.w, sr.h,
+                            static_cast<uint32_t>(filter), (mirror_x ? 1u : 0u) | (mirror_y ? 2u : 0u)};
+    gcn_trace_op(gcn_dev(self), "blit", v, 14u, ok);
     return ok;
 }
 
@@ -4141,7 +4199,7 @@ bool hw_set_hook(FbDev* self, const char* key, size_t len, uint32_t v) {
     if (is("novsync")) return d->dbg_novsync = v != 0u, true;
     if (is("upload_gpu")) return d->upload_gpu = v != 0u, true;
     if (is("trace")) {
-        d->dbg_trace = v != 0u, d->trace_next = 0u, d->trace_parsed = d->ring_wptr;
+        d->dbg_trace = v != 0u, d->trace_next = 0u, d->trace_parsed = d->ring_wptr, d->trace_ops.clear(), d->trace_vb.clear();
         return true;
     }
     return false;
