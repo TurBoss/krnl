@@ -36,6 +36,33 @@ constexpr uintptr_t kSdCbl   = 0x08;
 constexpr uintptr_t kSdLvi   = 0x0C;
 constexpr uintptr_t kSdFmt   = 0x12;
 constexpr uintptr_t kSdBdpl  = 0x18;
+
+// Controller quirks by PCI id; the driver never writes TCSEL and always reads LPIB, as these controllers need
+constexpr uint8_t kQuirkAtiSnoop = 1u << 0; // snoop enable in config byte 0x42 (ATI SB450 MISC_CNTR2)
+
+struct HdaQuirk {
+    uint16_t vendor, device;
+    uint8_t flags;
+};
+
+constexpr HdaQuirk kHdaQuirks[] = {
+    {0x1022, 0x780d, kQuirkAtiSnoop}, // AMD Hudson FCH (Kabini, Kaveri)
+};
+
+uint8_t hda_quirks(const abi::PciDevInfo& p) {
+    for (const HdaQuirk& q : kHdaQuirks) {
+        if (q.vendor == p.vendor && q.device == p.device) return q.flags;
+    }
+    return 0;
+}
+
+// ATI snoop: bits 0-2 of config byte 0x42 cleared, then bit 1 set, so DMA sees cached memory
+void hda_ati_snoop(abi::IoRing& ring, const abi::PciDevInfo& p) {
+    abi::PciCfgWrite w{0x02u << 16, 0x07u << 16};
+    abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&w), sizeof(w), abi::kDevMapPciCfgWrite, 223);
+    q.aux[0] = abi::pci_encode_bdf(p.bus, p.slot, p.func), q.aux[1] = 0x40u;
+    (void)usr::ring_call(ring, q);
+}
 constexpr uintptr_t kSdBdpu  = 0x1C;
 
 // 48 kHz, 16-bit, 2 channels: BASE=0(48k), MULT=0, DIV=0, BITS=1(16-bit), CHAN=1(2ch)
@@ -402,6 +429,7 @@ SndDev* probe_hda_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     HdaDev& d = g_hda;
     d = HdaDev{};
     d.mmio = abi::pci_bar_va(pinfo, 0);
+    if (hda_quirks(pinfo) & kQuirkAtiSnoop) hda_ati_snoop(ring, pinfo);
 
     const uint16_t gcap = r16(d.mmio, kHdaGcap);
     const uint8_t iss = static_cast<uint8_t>((gcap >> 8) & 0x0Fu);
