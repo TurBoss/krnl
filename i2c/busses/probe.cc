@@ -102,17 +102,16 @@ bool read_pci_list(abi::IoRing& ring, Vec<char>& buf) {
     return false;
 }
 
-// devmgr binds the controller to this task after spawning it; wait up to ~2 s.
-bool map_owned(abi::IoRing& ring, uint32_t bdf, abi::PciDevInfo* info) {
-    for (uint32_t tries = 0; tries < 200; ++tries) {
-        *info = abi::PciDevInfo{};
-        abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(info), sizeof(*info), 3, 0);
-        q.aux[0] = bdf;
-        const int32_t r = usr::ring_call(ring, q);
-        if (r == 0 && info->present) return true;
-        if (r != abi::kErrPerm) return false;
-        msleep(&ring, 10);
-    }
+// kErrPerm before devmgr has bound the controller to this task; it asks for a scan afterwards.
+int32_t map_owned(abi::IoRing& ring, uint32_t bdf, abi::PciDevInfo* info) {
+    abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(info), sizeof(*info), 3, 0);
+    q.aux[0] = bdf;
+    const int32_t r = usr::ring_call(ring, q);
+    return r == 0 && !info->present ? static_cast<int32_t>(abi::kErrNoEnt) : r;
+}
+
+bool known(const Vec<SmbusHost*>& hosts, uint32_t bdf) {
+    for (const SmbusHost* h : hosts) if (h->ad.pci_bdf == bdf) return true;
     return false;
 }
 
@@ -136,8 +135,9 @@ size_t probe_pci_hosts(abi::IoRing& ring, Vec<SmbusHost*>& out) {
         PciFn fn;
         fn.ring = &ring;
         fn.bdf = abi::pci_encode_bdf(static_cast<uint8_t>(bus), static_cast<uint8_t>(slot), static_cast<uint8_t>(func));
-        if (!map_owned(ring, fn.bdf, &fn.info)) {
-            Line().s("[i2c] ").hex(bus, 2).s(":").hex(slot, 2).s(".").hex(func, 1).s(" not bound to i2c-srv, skipped").log();
+        if (known(out, fn.bdf)) continue;
+        if (const int32_t r = map_owned(ring, fn.bdf, &fn.info); r < 0) {
+            if (r != abi::kErrPerm) Line().s("[i2c] ").hex(bus, 2).s(":").hex(slot, 2).s(".").hex(func, 1).s(" cannot be used").log();
             continue;
         }
         added += i801_lookup(fn.info.vendor, fn.info.device) ? i801_probe(fn, out) : piix4_probe(fn, out);

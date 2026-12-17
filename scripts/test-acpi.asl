@@ -19,6 +19,23 @@ DefinitionBlock ("", "DSDT", 2, "KRNL", "ECTEST", 1)
     Method (_Q1A) { LOG = LOG * 16 + 0xA BIT3 = 1 }
     Method (RD) { Return (TMP0) }
   }
+  Name (RSRC, Buffer () { 0x4C, 0x49, 0x4F, 0x4E, 5 })
+  Name (RINT, 5)
+  Method (PUT, 2) { Arg0 = Arg1 }
+  Method (REFS) { // what is stored through a reference keeps its type, except in fields
+    Local0 = 5
+    PUT (RefOf (Local0), RSRC)
+    PUT (RefOf (RINT), RSRC)
+    Local1 = Buffer () { 0, 0, 0, 0 }
+    CreateWordField (Local1, 1, WRD1)
+    PUT (RefOf (WRD1), 0x1234)
+    RSRC [0] = 0
+    Local2 = Package (3) {}
+    Local2 [0] = Local0
+    Local2 [1] = RINT
+    Local2 [2] = Local1
+    Return (Local2)
+  }
   Name (PICM, 0)
   Method (_PIC, 1) { PICM = Arg0 }
   Name (PRTA, 0x80) // disabled

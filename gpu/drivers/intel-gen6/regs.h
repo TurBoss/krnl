@@ -46,7 +46,12 @@ inline constexpr uint32_t kHwsPgaGen6 = 0x2080, kRcsHwsPgaGen7 = 0x4080, kBcsHws
 inline constexpr uint32_t kRingValid = 1, kHeadAddr = 0x1ffffc, kStopRing = 1u << 8, kModeIdle = 1u << 9;
 inline constexpr uint32_t kSyncFlush = 1u << 5, kTlbInvalidate = 1u << 9;
 
+// Interrupts of the display and the GT; the first enable register has the switch for all of them
+inline constexpr uint32_t kGtImr = 0x44014, kGtIir = 0x44018, kGtIer = 0x4401c, kPmIer = 0x4402c;
+inline constexpr uint32_t kSdeIer = 0xc400c, kIrqMaster = 1u << 31, kIrqRcs = 1u << 0, kIrqBcs = 1u << 22; // user interrupts
+
 // Command streamer and blitter commands
+inline constexpr uint32_t kMiUserInterrupt = 0x2u << 23;
 inline constexpr uint32_t kMiNoop = 0, kMiStoreDwordIndex = 0x21u << 23 | 1, kMiFlushDw = 0x26u << 23 | 1;
 inline constexpr uint32_t kFlushInvalidateTlb = 1u << 18, kFlushStoreDw = 1u << 14, kFlushStoreIndex = 1u << 21, kFlushUseGtt = 1u << 2;
 inline constexpr uint32_t kBatchStart = 0x31u << 23, kBatchEnd = 0xau << 23, kNoopWriteId = 1u << 22;

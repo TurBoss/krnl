@@ -53,7 +53,7 @@ constexpr uint32_t sampler_header(int32_t off_u, int32_t off_v, int32_t off_r, u
 
 // --- legacy data port (Gfx7.5 to Gfx12.5; on Gfx6 scratch memory is reached through the render cache) ---
 
-// Before Gfx8 kBtiCoherent is the only stateless surface (Gen::stateless_bti)
+// Before Gfx8 kBtiCoherent is the only stateless surface. Haswell now and then looks it up in the binding table: not for scratch
 inline constexpr uint8_t kBtiCoherent = 255, kBtiSlm = 254, kBtiStateless = 253, kBtiBindless = 252;
 
 enum class Atomic : uint8_t { // integer operations

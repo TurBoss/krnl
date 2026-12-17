@@ -177,7 +177,7 @@ void Isel::plan_scratch() {
     }
     if (all.failed() || mem.failed()) return fail("out of memory");
     if (mem.empty()) return;
-    port_header();
+    if (!g.scratch_surface) port_header();
     lane_off = vtmp(Type::kUD);
     const Opnd lane = vreg(new_v(1), Type::kUW);
     width(emit(Op::kMov, lane, imm(0x76543210u, g.verx10 < 70 ? Type::kV : Type::kUV)), 8).i.nomask = true;
@@ -187,6 +187,10 @@ void Isel::plan_scratch() {
     }
     if (g.verx10 < 70) emit(Op::kMov, lane_off, lane).i.nomask = true;
     else emit(Op::kShl, lane_off, lane, imm(2, Type::kUD)).i.nomask = true;
+    if (!g.scratch_surface) return;
+    const Opnd at = vreg(new_v(1), Type::kUD); // the part of the thread
+    once(emit(Op::kAnd, at, Opnd{scalar(grf(0, Type::kUD, 20)), kNoV}, imm(0xfffffc00u, Type::kUD)));
+    emit(Op::kAdd, lane_off, lane_off, Opnd{scalar(at.r), at.v}).i.nomask = true;
 }
 
 const Isel::ScratchArray* Isel::scratch_array(uint32_t idx) const {
@@ -218,9 +222,9 @@ bool Isel::scratch_addr(const ScratchArray& a, uint32_t idx, uint32_t rel, uint3
     return true;
 }
 
-// Scratch accesses are scattered messages on the stateless surface; elements out of range read 0.
+// Scratch accesses are scattered messages, which need a header on the stateless surface; elements out of range read 0.
 static Msg scratch_msg(bool write, uint32_t simd, const Gen& g) {
-    return g.verx10 < 70 ? hdc_dword_scattered(write, g.stateless_bti, simd, g) : hdc_byte_scattered(write, g.stateless_bti, 32, simd, g);
+    return g.verx10 < 70 ? hdc_dword_scattered(write, g.scratch_bti, simd, g) : hdc_byte_scattered(write, g.scratch_bti, 32, simd, g);
 }
 
 Opnd Isel::scratch_read(const ScratchArray& a, const S::Src& s, uint32_t comp) {
@@ -229,9 +233,11 @@ Opnd Isel::scratch_read(const ScratchArray& a, const S::Src& s, uint32_t comp) {
     const bool ranged = scratch_addr(a, s.index, s.rel, s.rel_comp, comp, off);
     const Opnd r = vtmp(Type::kUD);
     if (ranged) emit(Op::kMov, r, imm(0, Type::kUD));
-    const Opnd msg = payload(1 + wr);
-    msg_header(msg, scratch_hdr), msg_mov(msg, 1, off);
-    const Opnd v = resp(send(scratch_msg(false, simd, g), msg, 1 + wr, wr, true), 0, Type::kUD);
+    const uint32_t hdr = !g.scratch_surface;
+    const Opnd msg = payload(hdr + wr);
+    if (hdr) msg_header(msg, scratch_hdr);
+    msg_mov(msg, hdr, off);
+    const Opnd v = resp(send(scratch_msg(false, simd, g), msg, hdr + wr, wr, hdr), 0, Type::kUD);
     if (ranged) code.back().i.pred = kPredNormal, pmov(r, v);
     else emit(Op::kMov, r, v);
     return r;
@@ -240,9 +246,11 @@ Opnd Isel::scratch_read(const ScratchArray& a, const S::Src& s, uint32_t comp) {
 void Isel::scratch_write(const ScratchArray& a, const S::Dst& d, uint32_t comp, Opnd val) {
     Opnd off;
     const bool ranged = scratch_addr(a, d.index, d.rel, d.rel_comp, comp, off);
-    const Opnd msg = payload(1 + 2 * wr);
-    msg_header(msg, scratch_hdr), msg_mov(msg, 1, off), msg_mov(msg, 1 + wr, typed(val, Type::kUD));
-    send(scratch_msg(true, simd, g), msg, 1 + 2 * wr, 0, true);
+    const uint32_t hdr = !g.scratch_surface;
+    const Opnd msg = payload(hdr + 2 * wr);
+    if (hdr) msg_header(msg, scratch_hdr);
+    msg_mov(msg, hdr, off), msg_mov(msg, hdr + wr, typed(val, Type::kUD));
+    send(scratch_msg(true, simd, g), msg, hdr + 2 * wr, 0, hdr);
     if (ranged) code.back().i.pred = kPredNormal;
 }
 
@@ -392,6 +400,38 @@ void Isel::math(uint8_t fn, Opnd d, Opnd a, bool sat) {
         v.i.cmod = fn, v.i.sat = sat;
         if (old) width(v, 8, 8 * h);
     }
+}
+
+// The LOG of Gfx6 is up to 2.9 ulp off, which log() doubles below a power of two: exponent + log2 of a mantissa in [sqrt(0.5), sqrt(2)),
+// with s = (m - 1) / (m + 1) and a least squares fit of atanh(s) / s. Zero, denormals, negative values, infinity and NaN keep LOG.
+void Isel::log2_60(Opnd d, Opnd x, bool sat) {
+    constexpr uint32_t kOne = 0x3f800000, kRoot = 0x3f3504f3, kMinNormal = 0x00800000, kNormals = 0x7f000000;
+    constexpr float kFit[] = {2.88539004f, 0.961798847f, 0.576714516f, 0.431733012f};
+    const auto f = [&](Op op, Opnd a, Opnd b) {
+        const Opnd r = vtmp(Type::kF);
+        emit(op, r, a, b);
+        return r;
+    };
+    const auto u = [&](Op op, Opnd a, uint32_t b) {
+        const Opnd r = vtmp(Type::kUD);
+        emit(op, r, a, imm(b, Type::kUD));
+        return r;
+    };
+    const auto k = [&](float v) { return imm(__builtin_bit_cast(uint32_t, v), Type::kF); };
+    x = whole(x);
+    const Opnd bits = typed(x, Type::kUD), moved = u(Op::kAdd, bits, kOne - kRoot), log = vtmp(Type::kF), inv = vtmp(Type::kF), e = vtmp(Type::kF);
+    emit(Op::kMov, e, u(Op::kShr, moved, 23));
+    const Opnd m = typed(u(Op::kAdd, u(Op::kAnd, moved, 0x7fffff), kRoot), Type::kF);
+    math(kMathInv, inv, f(Op::kAdd, m, k(1)));
+    const Opnd s = f(Op::kMul, f(Op::kAdd, m, k(-1)), inv), z = f(Op::kMul, s, s);
+    Opnd sum = k(kFit[3]);
+    for (int i = 2; i >= 0; --i) sum = f(Op::kAdd, f(Op::kMul, z, sum), k(kFit[i]));
+    const Opnd r = vtmp(Type::kF);
+    emit(Op::kMad, r, f(Op::kAdd, e, k(-127)), s, sum);
+    math(kMathLog, log, x);
+    cmp(kCmL, u(Op::kAdd, bits, 0u - kMinNormal), imm(kNormals, Type::kUD));
+    VInst& v = emit(Op::kSel, d, r, log);
+    v.i.pred = kPredNormal, v.i.sat = sat;
 }
 
 void Isel::pmov(Opnd d, Opnd s) {
@@ -576,6 +616,10 @@ void Isel::alu(const S::Inst& in, uint32_t c, Opnd d) {
     case S::Op::kSin: case S::Op::kCos: {
         uint8_t fn = 0;
         math_op(in.op, fn);
+        if (fn == kMathLog && g.verx10 < 70) {
+            log2_60(df, F(0), sat);
+            break;
+        }
         math(fn, df, F(0), sat);
         break;
     }

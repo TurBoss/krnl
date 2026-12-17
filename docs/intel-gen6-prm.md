@@ -168,6 +168,19 @@ Kill Pixel prevents early writes of depth, not early rejection. For the stencil 
 In the other direction nothing guarantees the early test: the WM "will attempt to discard". `early_fragment_tests` may need
 a test in the shader or cannot be promised [inference].
 
+Measured on HD 3000 with a probe that offers stores, 1024 pixels with one store each, without `early_fragment_tests`:
+
+| Shader | Tests pass, or no colour mask | Depth test fails | Stencil test fails |
+|---|---|---|---|
+| plain, or with `discard` | 1024 | 0 | 0 |
+| writes its own depth | 1024 | 1024 | 0 |
+| OpenGL asks for | 1024 | 1024 | 1024 |
+
+So the driver has to do this once it offers stores (it does not today, `gfx_stores` is off on Gen6): write the interpolated depth if a
+depth test may fail. If a stencil test may fail, draw twice [inference]: first with the stores alone, without tests and without writes of
+colour, depth and stencil, then with the tests and without the stores. That is no way for shaders whose colour, depth or `discard`
+depends on what a store or an atomic operation returned, or on memory the draw itself writes.
+
 ## Compute through the media pipeline (V2P2)
 
 | Feature | Manual | Driver | Gap |
@@ -224,6 +237,7 @@ which the ring starts after a flush. The same serves indirect draws, whose comma
 | Integer division | math INT DIV, quotient and remainder, not in 16 lanes | native |
 | Wide multiply | mach, 32 x 32 to 64 bits through the accumulator | enough for umulExtended |
 | Bit fields | no bfe, bfi, bfrev, fbl, fbh, cbit, addc, subb; lzd exists | all GLSL functions can be emulated |
+| LOG | no precision given. Measured over all mantissas of 15 exponents: 3.02 ulp, and 4.58 for log(); GLSL allows 3 | the exponent and a polynomial: 1.30 and 2.08 ulp. Haswell not measured, try log(2.40562844) |
 | mad, lrp | float, three sources, align16 | mad native |
 | Denormals | "[DevSNB] Denorms are flushed to sign-preserved zero"; IEEE and ALT mode | flushed |
 | Scratch | 1 KB to 2 MB for each 3D thread | used |

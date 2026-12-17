@@ -455,7 +455,7 @@ void centroid_inputs(GLuint fb) {
     if (max < 4) return;
     GLuint ms, rb;
     glGenFramebuffers(1, &ms), glBindFramebuffer(GL_FRAMEBUFFER, ms);
-    glGenRenderbuffers(1, &rb), glBindRenderbuffer(GL_RENDERBUFFER, rb), glRenderbufferStorageMultisample(GL_RENDERBUFFER, 4, GL_RGBA32F, kN, kN);
+    glGenRenderbuffers(1, &rb), glBindRenderbuffer(GL_RENDERBUFFER, rb), glRenderbufferStorageMultisample(GL_RENDERBUFFER, 4, GL_RGBA16F, kN, kN);
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb);
     glGetIntegerv(GL_SAMPLES, &n);
     const GLuint p = program("#version 130\nuniform float turn; centroid out vec2 c; out vec2 v;\n"
