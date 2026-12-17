@@ -77,6 +77,7 @@ struct Chan {
     uint32_t seq_done = 0; // last completed sequence read from USERD, refreshed only when it is behind
     bool work = false; // methods or data queued after the last fence
     bool lost = false; // a fence timed out: the channel is not used again
+    uint64_t waits = 0, wait_ns = 0, yields = 0, slow = 0; // fence_poll calls that waited, their time, yields, waits over 1 ms
 };
 
 struct Gr {

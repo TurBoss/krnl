@@ -83,9 +83,19 @@ constexpr Chip kChips[] = {
 
 constinit Device g_dev;
 
-// What the display reads; a colour copy stands for its pitch surface
+// Fence wait counters, and what the display reads; a colour copy stands for its pitch surface
 void status_hook(FbDev* self, gpu::Vec<char>& out) {
     Device& d = *reinterpret_cast<Device*>(self);
+    {
+        const Chan& c = d.chan;
+        char buf[128];
+        size_t n = usr::append_str(buf, 0, " fence_waits=");
+        n = usr::append_uint(buf, n, c.waits), n = usr::append_str(buf, n, " fence_wait_us=");
+        n = usr::append_uint(buf, n, c.wait_ns / 1000), n = usr::append_str(buf, n, " fence_yields=");
+        n = usr::append_uint(buf, n, c.yields), n = usr::append_str(buf, n, " fence_slow=");
+        n = usr::append_uint(buf, n, c.slow);
+        (void)out.append(buf, n);
+    }
     nv::disp_scanout_status(d, out, [](nv::Gpu& g, uint64_t surf, uint64_t& key, uint32_t& pitch) {
         return accel3d_scanout_copy(static_cast<Device&>(g), surf, key, pitch);
     });
