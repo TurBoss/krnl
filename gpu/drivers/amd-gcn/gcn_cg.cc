@@ -160,7 +160,7 @@ constexpr uint16_t kPNop = 0, kPSendmsg = 16;
 // s_sendmsg GS (2) with EMIT (2 << 4) / CUT (1 << 4) of stream 0, GS_DONE (3); M0 holds the GS wave id
 constexpr uint16_t kMsgGsEmit = 0x22u, kMsgGsCut = 0x12u, kMsgGsDone = 0x03u;
 // SMRD: s_load_dword{,x2,x4,x8}, s_buffer_load_dword{,x2,x4}
-constexpr uint16_t kSmLoad4 = 2, kSmLoad8 = 3, kSmBuf4 = 10;
+constexpr uint16_t kSmLoad2 = 1, kSmLoad4 = 2, kSmLoad8 = 3, kSmBuf4 = 10;
 // MUBUF: buffer_load_format_xyzw, buffer_load_dword(x4), buffer_store_dword
 constexpr SOp kBufLoadFmt4{3, 3}, kBufStoreFmt4{7, 7}, kBufLoad1{0x0C, 0x14}, kBufLoad4{0x0E, 0x17}, kBufStore1{0x1C, 0x1C};
 // buffer_atomic_* in AtomOp order (add, smin, smax, umin, umax, and, or, xor, swap, cmpswap)
@@ -940,7 +940,7 @@ struct Cg {
 // pixels, not the helper lanes (r_live, as ACO's exact mode)
 bool Cg::emit_mem(const S::Inst& ins) {
     const S::Op op = ins.op;
-    if (!cs && op != S::Op::kLdG && op != S::Op::kStG && op != S::Op::kAtomG && op != S::Op::kMemBar) return false;
+    if (!cs && (op == S::Op::kLdS || op == S::Op::kStS || op == S::Op::kAtomS || op == S::Op::kBarrier)) return false;
     if (op == S::Op::kLdImg || op == S::Op::kStImg || op == S::Op::kAtomImg) return emit_img(ins);
     if (op == S::Op::kBarrier || op == S::Op::kMemBar) {
         sopp(kPWait, 0x0070u); // vmcnt(0) lgkmcnt(0)
@@ -1098,6 +1098,11 @@ bool Cg::emit_img(const S::Inst& ins) {
         const Opd ok32 = R(vreg(Rc::kS, 2, 2)), both = R(vreg(Rc::kS, 2, 2));
         valu(VOp::kCmpNeU, ok32, R(geo.v, 6), vgpr(H(kInl0)));
         sop2(kSAndB64, both, in, ok32);
+        in = both;
+    }
+    if (fs && (store || atom)) { // the live pixels only, not the helper lanes
+        const Opd both = R(vreg(Rc::kS, 2, 2));
+        sop2(kSAndB64, both, in, R(r_live));
         in = both;
     }
     // the T# lanes and the V# lanes
@@ -3214,6 +3219,15 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
         g.put(m);
         g.wait_lgkm();
         out_meta.uses_scratch = true;
+    }
+    if (!g.cs && !ir.images.empty()) { // graphics stages: the image table at the address in the texture table
+        if (ir.images.size() > kGcnMaxImages) return false;
+        out_meta.img_count = static_cast<uint32_t>(ir.images.size());
+        for (uint32_t i = 0; i < out_meta.img_count; ++i) out_meta.img_units[i] = ir.images[i].unit;
+        const Opd t = g.smrd(kSmLoad2, R(g.r_tab), kGcnGfxImgPtrDw * 4u, 2);
+        g.r_img = t.v;
+        g.regs[g.r_img].flags |= kRegWhole;
+        g.wait_lgkm();
     }
 
     if (g.vs) {

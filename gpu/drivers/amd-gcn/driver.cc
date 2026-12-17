@@ -1458,7 +1458,7 @@ void gcn_hw_status(FbDev* self, gpu::Vec<char>& out) {
         if (d->cpu_wait_op[i]) buf[p++] = static_cast<char>(i | 64u), p = usr::append_uint(buf, p, d->cpu_wait_op[i]), buf[p++] = ',';
     for (size_t i = 0; i < p; ++i) (void)out.push(buf[i]);
     if (d->mmio) { // MC_VM_FB_LOCATION, AGP_TOP, AGP_BOT, AGP_BASE, SYSTEM_APERTURE_LOW, _HIGH, _DEFAULT
-        char sw[96];
+        char sw[128];
         const size_t n = gcn_settings_str(d, sw, 0u);
         for (size_t i = 0; i < n; ++i) (void)out.push(sw[i]);
         for (const char* c = " mc="; *c; ++c) (void)out.push(*c);
