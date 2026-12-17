@@ -7139,6 +7139,22 @@ int32_t dma_pin_shm(Task* t, const abi::Sqe& sqe) {
     return abi::kErrOk;
 }
 
+// Whether a request of t may have this many pages. Pmm's margin is for first touches, and for processes below 1 MiB:
+// with little memory a shell still has to start the program that ends the one using it.
+bool may_take(const Task* t, size_t pages) {
+    if (g_pmm.can_spare(pages)) return true;
+    constexpr size_t kSmall = (1u << 20) / kern::Pmm::kPageSize;
+    const Task& p = process_of(t);
+    size_t n = p.owned.size();
+    if (pages > kSmall || n > kSmall - pages) return false;
+    for (const Vma& v : p.vm.vmas)
+        if ((v.flags & kPageFlagLazy) == 0) n += static_cast<size_t>(v.end - v.start) / kern::Pmm::kPageSize;
+    kern::SpinLockGuard sg(g_shm_lock);
+    for (size_t i = 0; i < g_shm.size(); ++i)
+        if (g_shm[i].pa0 != 0 && g_shm[i].owner == t->pid) n += g_shm[i].npages;
+    return n <= kSmall - pages;
+}
+
 int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
     if ((t->caps & (kCapConsole | kCapBlk | kCapNet)) == 0 && !task_owns_pci_dev(t->pid)) {
         return abi::kErrPerm;
@@ -7149,6 +7165,7 @@ int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
     if (num_pages > abi::kDmaAllocMaxPages || (sqe.addr & (page_sz - 1u)) != 0) {
         return abi::kErrInval;
     }
+    if (!may_take(t, num_pages)) return abi::kErrNoMem;
     hal::VirtAddr base_va = static_cast<hal::VirtAddr>(sqe.addr);
     if (base_va == 0) {
         const hal::VirtAddr lo = process_of(t).vm.mmap_base ? process_of(t).vm.mmap_base : default_mmap_base();
@@ -7322,6 +7339,7 @@ int32_t handle_shm_create(Task* t, const abi::Sqe& sqe) {
     const bool dma = (sqe.op_flags & abi::kShmDma) != 0, pages = (sqe.op_flags & abi::kShmDmaPages) != 0;
     if (dma && (pages || npages64 > abi::kDmaAllocMaxPages || sqe.aux[0] == 0)) return abi::kErrInval;
     if ((dma || pages) && (t->caps & (kCapConsole | kCapBlk | kCapNet)) == 0 && !task_owns_pci_dev(t->pid)) return abi::kErrPerm;
+    if (npages64 > ~size_t{0} || !may_take(t, static_cast<size_t>(npages64))) return abi::kErrNoMem;
     SlotList allow;
     (void)allow.add(static_cast<uint32_t>(process_idx()));
     if (dma || pages) {
@@ -8894,6 +8912,7 @@ int32_t handle_map(Task* t, const abi::Sqe& sqe) {
         return abi::kErrInval;
     }
     const size_t num_pages = static_cast<size_t>(num_pages64);
+    if (!is_lazy && !may_take(t, num_pages)) return abi::kErrNoMem;
     const size_t reserve_pages = num_pages + (is_guard ? 1u : 0u);
     const size_t map_bytes = static_cast<size_t>(map_bytes64);
     const size_t reserve_bytes = static_cast<size_t>(reserve_bytes64);

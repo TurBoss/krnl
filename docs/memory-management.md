@@ -143,6 +143,16 @@ mapping is not charged against free memory when it is created. Running out
 of memory surfaces at the first touch (the task is killed), not as
 `MAP_FAILED`.
 
+Requests that can return an error (eager `kMap`, SHM, DMA) therefore leave the
+last pages alone: `Pmm::can_spare()` keeps 1/16 of the memory, 16 MiB at most,
+for first touches of memory a program already has. Without it the heaps took
+the last free page and the program was killed at its next stack or BSS page.
+Processes below 1 MiB (own pages and SHM) and the path buffers of the kernel
+may use the margin (`may_take()`), so that a shell still opens files, starts
+programs and ends the one that took the memory.
+This is a margin, not accounting: a program that touches more lazy memory than
+the margin for the first time can still be killed.
+
 ## Physical memory (`kern::Pmm`)
 
 - Order-0: one magazine (32 pages) per CPU in front of a bitmap. The magazines
