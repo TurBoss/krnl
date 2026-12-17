@@ -440,8 +440,8 @@ without them returns `QueryState::kLost` for a query; its clients then see "unkn
   something the context lacks are reported as skipped; `gl43_refusal` checks that it is refused.
 - `gpu/core/util/test/run_tess.sh`: points and triangles of the software tessellator against Mesa's.
 - `gpu/gpu-srv/test/run_work_log.sh`: who is told what after a reset, when there is one, and who is refused.
-- `vklost` (`user/vklost/main.cc`): an endless draw on real hardware with two other processes; `vklost long`: a draw that makes
-  progress for hours; `vklost refused`: three resets, then the refusal.
+- `vklost` (`user/vklost/main.cc`): an endless draw on real hardware with two other processes (`vklost busy` while
+  other programs draw); `vklost long`: a draw that makes progress for hours; `vklost refused`: three resets, then the refusal.
 - `gpu/gpu-srv/test/run_fixed.sh`: server and T&L layer. Vertices against the GL 2.1 formulas in double precision,
   pictures against GLSL that does the same on the software pipe, split draws, two clients, random commands.
 - `gpu/drivers/matrox-mga/test/run_mga.sh`: registers and vertices of the Matrox driver on a model of the card, pictures

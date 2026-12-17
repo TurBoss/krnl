@@ -1,6 +1,7 @@
 // An endless draw in Vulkan: who gets VK_ERROR_DEVICE_LOST and as what the server counts them. Three processes: one hangs
 // the GPU, one has work queued behind it, one has none. The first two go on with a new device. With an argument: only one
-// process that hangs. "long": a draw that makes progress for hours, "refused": a process that hangs the GPU three times.
+// process that hangs. "busy": all three while other programs draw. "long": a draw that makes progress for hours, "refused": a
+// process that hangs the GPU three times.
 // Needs a driver that resets the GPU, so no test script starts it.
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
@@ -18,6 +19,7 @@ namespace {
 
 constexpr uint32_t kW = 64, kH = 64;
 const char* who = "";
+bool others_draw = false;
 int checks, failed;
 
 uint64_t ms() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return uint64_t(t.tv_sec) * 1000 + t.tv_nsec / 1000000; }
@@ -228,6 +230,7 @@ bool begin() {
 int end() { return printf("%s: %d checks, %d failed\n", who, checks, failed), failed != 0; }
 
 // Draws all the time, one draw after the other, so one waits behind the endless one
+// others_draw: the server may have waited for another program, then nothing of this one was on the engine
 int queued() {
     who = "queued";
     Dev a, b;
@@ -247,7 +250,8 @@ int queued() {
     printf("%s: longest draw %lu ms, number %lu\n", who, static_cast<unsigned long>(longest), static_cast<unsigned long>(at));
     check(!wrong, "wrong samples without an error", wrong);
     printf("%s: result %d after %u draws and %lu ms\n", who, r, n, static_cast<unsigned long>(ms() - t));
-    want(r, VK_ERROR_DEVICE_LOST, "its work was lost"), a.lost(), counts(0, 1, 0);
+    if (others_draw && r == VK_SUCCESS) a.right("nothing was lost"), counts(0, 0, 0);
+    else want(r, VK_ERROR_DEVICE_LOST, "its work was lost"), a.lost(), counts(0, 1, 0);
     if (b.open()) b.right("a new device"), b.close();
     a.close();
     return end();
@@ -331,7 +335,8 @@ int refused() {
 } // namespace
 
 extern "C" int main(int argc, char** argv) {
-    if (argc > 1) return !strcmp(argv[1], "long") ? takes_long() : !strcmp(argv[1], "refused") ? refused() : hangs(true);
+    others_draw = argc > 1 && !strcmp(argv[1], "busy");
+    if (argc > 1 && !others_draw) return !strcmp(argv[1], "long") ? takes_long() : !strcmp(argv[1], "refused") ? refused() : hangs(true);
     int (*const others[])() = {queued, without};
     pid_t pid[2];
     for (int i = 0; i < 2; ++i)
