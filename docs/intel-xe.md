@@ -240,6 +240,8 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
     `MI_ARB_ON_OFF` and `MI_ARB_CHECK` (`gen12_emit_fini_breadcrumb_xcs`), with the tail 8-byte aligned.
   - `hw_wait_idle` polls the seqno. A lock-up logs HEAD/ACTHD/EIR/ESR/EXECLIST_STATUS and disables the
     blitter; the hooks then return false and gpu-srv uses the CPU.
+- **Time limits** (`intel-common/hang.h`): an engine without any progress for 4 s is reset, and so is one whose request takes
+  10 s, even with progress. `rest_hook` looks every 50 ms while work is unfinished, also when no program waits.
 - **Ring:** 64 KiB. As in i915, a request stays below half the ring. Only moving to the other ring half waits, for the
   last request that used it. The wrap is padded with `MI_NOOP`.
 - **PPGTT mirror:** `d.on_map`/`d.on_unmap` mirror every GGTT mapping. A change while the engine runs is
