@@ -559,7 +559,7 @@ void emit_pixel(Device& d, Batch& b, const DrawSetup& s, const StageState& st) {
     x.LineStippleEnable = s.rs.flags & abi::kPipeRsLineStipple, x.PolygonStippleEnable = s.rs.flags & abi::kPipeRsPolyStipple;
     x.PixelShaderUsesSourceDepth = fs.src_depth, x.PixelShaderUsesSourceW = fs.src_w, x.PixelShaderComputedDepth = fs.writes_depth;
     if (fs.pos_offset) x.PositionXYOffsetSelect = T3DSTATE_WM::POSOFFSET_SAMPLE;
-    if (fs.per_sample) x.PositionZWInterpolationMode = T3DSTATE_WM::INTERP_SAMPLE;
+    if (fs.at_sample) x.PositionZWInterpolationMode = T3DSTATE_WM::INTERP_SAMPLE;
     x.oMaskPresenttoRenderTarget = fs.sample_mask;
     x.PixelShaderKillsPixel = fs.kills || a2c || fs.sample_mask;
     x.ThreadDispatchEnable = writable || fs.writes_depth || x.PixelShaderKillsPixel;

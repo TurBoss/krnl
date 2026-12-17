@@ -189,6 +189,7 @@ private:
     void plan_distances();
     void plan_vue();
     uint32_t bary_mode(const gpu::shader::Io& io) const;
+    bool at_sample(bool centroid) const { return p.at_sample || (p.per_sample && centroid); } // barycentrics to take
     Opnd interpolated(uint32_t input, uint32_t comp, const Opnd* x, const Opnd* y); // x and y per 8 channels
     void interpolate(const gpu::shader::Inst& in);
     void bary_at(const gpu::shader::Inst& in, bool np, Opnd xy[2]);

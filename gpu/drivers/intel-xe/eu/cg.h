@@ -207,6 +207,7 @@ struct Program {
     bool early_tests = false;     // FS: depth and stencil tests come before the program
     uint8_t color_mask = 0;       // FS: render targets written
     bool per_sample = false;      // FS: one invocation per sample, only one of the programs is dispatched
+    bool at_sample = false;       // FS: positions and inputs are those of the sample; not where only the hardware asks for per_sample
     bool pos_offset = false, sample_mask_in = false; // FS: payload pieces requested
     bool sample_mask = false;     // FS: writes the sample mask
     bool pulls_bary = false;      // FS: sends messages to the pixel interpolator
