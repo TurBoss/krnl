@@ -1009,7 +1009,6 @@ bool mono_hook(FbDev* self, uint32_t dst_off, uint32_t pitch_px, uint32_t x, uin
 
 // Writes in order with the draws, without waiting for them: the data travels in the batch.
 bool write_rows_hook(FbDev* self, uint64_t dst, uint64_t pitch, const void* data, uint32_t row, uint32_t rows) {
-    constexpr uint64_t kMaxStore = 16 * 1024; // the command streamer stores slower than a draw copies
     constexpr uint64_t kMaxOpenWrites = 256 * 1024;
     Device& d = dev(self);
     if (!row || !rows) return true;
@@ -1025,7 +1024,7 @@ bool write_rows_hook(FbDev* self, uint64_t dst, uint64_t pitch, const void* data
     }
     if (!before_gpu_write(d, m)) return false;
     const uint64_t va = pool_gtt(d) + dst;
-    if (!((dst | pitch | row) & 3) && uint64_t{row} * rows <= kMaxStore) {
+    if (!((dst | pitch | row) & 3) && uint64_t{row} * rows <= hw_caps(d).max_store) {
         OpenDraws& o = d.r3d->od;
         const Range r{va, va + span};
         if ((o.open && (draws_read(o, r) || draws_write(o, r))) || o.writes.cmd.size() * 4 > kMaxOpenWrites)
