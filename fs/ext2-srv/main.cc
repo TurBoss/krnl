@@ -1467,6 +1467,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     // Prefer MBR-discovered partition /dev/blk0p2 (zero hardcoded LBA!); fall back to /dev/blk0.
     // Exclusive: the mounted partition is refused to mkfs; whole disk only when no partition table exists
     constexpr uint32_t kDevFlags = abi::kOpenRead | abi::kOpenWrite | abi::kOpenExclusive;
+    // blk-srv serves the partition list last: before that a missing partition may just not be there yet (USB disks).
+    int32_t list = -1;
+    while ((list = usr::p9_open(ring, "/dev/blk0.parts", abi::kOpenRead)) < 0) usr::sleep_ms(ring, 10u);
+    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(list), 0, 0, 0, 0));
     int32_t blk_fd = usr::p9_open(ring, "/dev/blk0p2", kDevFlags);
     if (blk_fd >= 0) {
         g_ext2_base_sector = 0u;
