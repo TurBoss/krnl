@@ -149,6 +149,45 @@ const char* zero_copies(Lir& L) {
     return nullptr;
 }
 
+// "mov $d $s; ...; [(p)] mov $d $s" in one block with neither register written in between: the second move goes
+// (results set to a default and set again in an if-converted arm)
+const char* same_moves(Lir& L) {
+    Live lv;
+    if (const char* e = liveness(L, lv)) return e;
+    Vec<uint8_t> drop;
+    if (!drop.resize(L.code.size())) return "out of memory";
+    for (uint8_t& d : drop) d = 0;
+    bool any = false;
+    const Insn pm = Insn{0x7f} << 39;
+    auto is_mov = [&](const LInst& in) {
+        const Insn b = in.bits & ~pm;
+        return in.kind == Kind::kNormal && in.defs == 1 && !in.slot[0].sub && !in.slot[0].half && !in.slot[1].sub &&
+               !in.slot[1].half && in.slot[0].v != kNoV &&
+               ((b == (g80::mov(0, 0) & ~pm) && in.slot[1].v != kNoV) || (b == (g80::mov(0, g80::kRZ) & ~pm) && in.slot[1].v == kNoV));
+    };
+    for (size_t b = 0; b < lv.nb; ++b)
+        for (uint32_t i = lv.bstart[b]; i < lv.bstart[b + 1]; ++i) {
+            const LInst& y = L.code[i];
+            if (!is_mov(y) || y.partial) continue;
+            for (uint32_t j = i; j-- > lv.bstart[b];) {
+                const LInst& x = L.code[j];
+                if (drop[j]) continue;
+                bool defs = false;
+                for_defs(x, [&](uint32_t v) { defs |= v == y.slot[0].v || v == y.slot[1].v; });
+                if (!defs) continue;
+                if (is_mov(x) && !x.predicated() && !x.partial && x.slot[0].v == y.slot[0].v && x.slot[1].v == y.slot[1].v &&
+                    (x.bits & ~pm) == (y.bits & ~pm))
+                    drop[i] = 1, any = true;
+                break;
+            }
+        }
+    if (!any) return nullptr;
+    size_t w = 0;
+    for (size_t i = 0; i < L.code.size(); ++i)
+        if (!drop[i]) L.code[w++] = L.code[i];
+    return L.code.resize(w) ? nullptr : "out of memory";
+}
+
 const char* drop_dead(Lir& L) {
     Vec<uint32_t> live;
     Vec<uint8_t> dead;
