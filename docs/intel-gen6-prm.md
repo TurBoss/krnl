@@ -199,6 +199,29 @@ Plan, not built yet (`gfx_stores` is off on Gen6). Everything here is an [infere
 - To be measured first: whether the depth in the payload equals the one of the fixed function to the last bit, with polygon offset
   and depth clamping too. If not, the depth test takes the pass over failing pixels as well.
 
+**Helper and killed pixels.** The payload has the pixel mask twice. The first one "must not be modified by the Pixel Shader
+kernel"; the copy "can be modified as the pixel shader thread executes in order to turn off pixels based on kill instructions"
+(V2P1, pixel shader payload, R1.7). Stores have to take the copy as their execution mask.
+
+**Barriers.** What the manual says about the caches:
+
+| Passage | Content |
+|---|---|
+| V4P1 3.3 | a write can return a commit; a committed write "cannot be passed by another read or write issued subsequently" |
+| V4P1 3.4 | one thread's reads and writes are in order; software has to order different threads |
+| V2P1 1.7.4.1 bit 12 | Render Target Cache Flush: the render cache is in memory before the synchronization point completes |
+| V2P1 1.7.4.1 bits 10, 4, 3 | texture, address based vertex and constant cache: invalidated "at the top of the pipe i.e. at the parsing time" |
+| V2P1 1.7.4.1 bit 1 | Stall At Pixel Scoreboard: "the render cache is not flushed even if Write Cache Flush Enable bit is set" |
+| V2P1 1.7.4.2.3 bit 20 | the stall waits "until the pipe is completely flushed" and needs another bit, of which bit 12 is one |
+
+What follows from it [inference]:
+
+- `memoryBarrier()` in a shader waits for the commits of the thread's writes. Other threads read them through the same render
+  cache, so `coherent` and `volatile` loads must not go through the sampler or the constant cache.
+- `glMemoryBarrier()` takes two PIPE_CONTROL: one with bits 20 and 12, then one with the read caches that the barrier bits
+  name. In a single one the read caches would be invalid before the writes are in memory. Bit 1 must not be in the first.
+- Between two draws that store to the same buffer without a barrier OpenGL promises no order, so nothing is needed.
+
 ## Compute through the media pipeline (V2P2)
 
 | Feature | Manual | Driver | Gap |
