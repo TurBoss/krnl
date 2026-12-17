@@ -65,13 +65,13 @@ table of the CPU cannot be shared. Memory has to be present while the GPU uses i
 **gpu-srv and drivers**
 - `kGemCreate` with `kGemFlagBuffer | kGemFlagShm` returns a BO of any size with `shm_id`; the client maps it. gpu-srv allocates the
   pages. For kinds 1 and 2 a client never names memory to hold, and it never sees bus or GPU addresses.
-- A pair of hooks beside `hw_sys_take`/`hw_sys_give`: `hw_sys_map(pages, count, flags, off)` and `hw_sys_unmap(off)`. The BO gets
+- A pair of hooks beside `hw_sys_take`/`hw_sys_give`: `hw_sys_map` and `hw_sys_unmap` (see Shared buffers). The BO gets
   an offset past the end of video memory like those of `hw_sys_take`, so draws and copies need no change.
 - `hw_sys_unmap` does not wait. gpu-srv calls it once the token of `hw_fence` has passed; a driver needs that pair of hooks first.
 - A flag for memory that the GPU only reads. It is a wish, not a guarantee: not every page table has a bit for it (to check on Gfx12).
 - No new commands for uploads: `kPipeCopyTexBuffer` and `kPipeCopyBuffer` with the shared BO as the source, and as the target for reads.
   A driver without the hooks copies with the CPU from the shared memory, one copy less than today.
-- A cap bit tells the client that such BOs exist, a second one that CPU and GPU see each other's writes without a flush.
+- A cap bit, `kDrmCapShmBuffer`, tells the client that such BOs exist. CPU and GPU always see each other's writes in them.
 - The fence of `kPipeQuery` tells the client when a piece of staging memory is free again.
 
 **libGL and libvk**
@@ -81,6 +81,70 @@ table of the CPU cannot be shared. Memory has to be present while the GPU uses i
   released by its fence. Persistent mappings (`GL_ARB_buffer_storage`, branch `gl4`) are the first user: libGL compares them with
   their last state before each draw there, which shared buffers make unnecessary.
 - Textures: converted once, straight into a staging ring. Pixel buffer objects are the source without any copy.
+
+## Shared buffers
+
+The interface of step 2 (`include/abi/drm.h`, `gpu/drivers/fb_drv.h`). Declared, not implemented yet.
+
+**Create.** `kGemCreate` with `kGemFlagBuffer | kGemFlagShm` and `width` bytes. The client may ask for it when `DrmResp::caps` of
+`kGetResources` has `kDrmCapShmBuffer`.
+- The answer has the handle and `shm_id`. The client maps that with `kShmMap`. The object has whole pages, filled with 0.
+- `kErrInval`: no size, or more than a BO can have. `kErrNoMem`: no pages, no room in the page table of the GPU, or the limit
+  of the client is reached. The client can then create a buffer without `kGemFlagShm`.
+- Without the cap bit gpu-srv ignores the flag, as it does today: the buffer is an ordinary one and `shm_id` is 0.
+- With `kGemFlagTexture` the flag is ignored in every case.
+
+**Use.** The handle works in every command that takes a buffer: vertices, indices, constants, storage, texel buffers, stream output,
+indirect arguments, both sides of copies, `kBufWrite`, `kBufRead`. There are no new commands.
+- `shm_id` is no `cs_shm_id`: gpu-srv refuses it for commands and results.
+
+**Order between CPU and GPU.** Commands among each other keep their order as with any buffer. For the CPU:
+- What the client wrote before `kCsSubmit` is seen by the commands of that submit.
+- From then until a fence behind the last command that uses a byte, gpu-srv and the GPU may read it at any time and more than once.
+  The client does not write bytes that those commands read, and does not touch bytes that they write. If it does, the
+  values are undefined for this client, and nothing else is harmed.
+- What commands wrote is in memory for the CPU once the result of a later `kPipeQuery` of type `kFence` is available.
+- A client that wants to write earlier takes other memory. gpu-srv does not copy a shared buffer because it is in use.
+- There is no flush and no invalidation, so Vulkan can report the memory as `HOST_COHERENT` and `HOST_CACHED`.
+
+**Life.** The pages stay until three things are done: `kGemClose`, the fence of the last work that uses the buffer, and the `kShmUnmap`
+of the client. The order of the first and the last does not matter.
+- The end of the client counts as `kGemClose` and `kShmUnmap`.
+- The object is never used for a second buffer, as a client may still have the first one mapped.
+- After a reset that failed, no fence passes. gpu-srv holds the pages, and they still count for the limits (see Rules).
+- When gpu-srv ends, the kernel holds the pages until the next driver has stopped the GPU, if the driver has asked for that with
+  `kDevMapPciDmaKeep` (see Rules). This covers every object whose bus addresses gpu-srv has asked for, also while a client has it
+  mapped: `release_task_shm()` moves the reference of gpu-srv, and the client only has one of its own. An object without that
+  request is freed, and the GPU cannot know it. Read in the code; tasktest has no case with a client yet.
+
+**Limits.** Both end in `kErrNoMem`, and gpu-srv checks both before it creates the object.
+- All clients: `sys_limit`, half of the RAM, is one budget for shared buffers and `hw_sys_take` together. `sys_used` is the only count
+  of it. gpu-srv adds the shared buffers, the driver what `hw_sys_take` holds, its own uses included, and both compare with it.
+- amd-gcn and intel-xe count in a `sys_bytes` of their own today. Each changes to `sys_used` in the commit that adds its
+  `hw_sys_map`; before that the driver has no shared buffers that could be missing in its count.
+- One client: a quarter of the RAM in shared buffers, counted by gpu-srv alone.
+- Bytes count until gpu-srv has let go of the pages, not only until `kGemClose`. Whole pages count.
+
+**Who may map it.** gpu-srv creates the object (`kShmCreate` with `kShmDmaPages`) and grants it to one client, the one that sent
+`kGemCreate`. No other program can map it.
+
+**Driver.**
+- `hw_sys_map(bus, count, page, cpu, off)`: `bus` has the address of each page. No page ends above `sys_max_addr`. `page` is the
+  page size of the CPU, so 8 KiB need two entries of 4 KiB. When it returns `false`, also after some of the pages, the driver has
+  left no entry behind and the TLB is clear; gpu-srv then frees the pages and answers `kErrNoMem`.
+- `hw_sys_unmap(off)`: called once the token of `hw_fence` has passed, and the pages go back to the kernel when it returns. The
+  entries are clear by then, and no request that starts later uses old ones from a TLB. Running work cannot name the pages.
+- What the client wrote before `kCsSubmit` has to be seen by that submit, even if the GPU read other bytes of the same cache line in
+  an earlier one. So a driver with `hw_sys_map` invalidates the read caches of the GPU (vertex, index, constant, texture, data)
+  between two submits of which the first read shared memory, and keeps no copy of the contents of a shared buffer across submits.
+- A reset of the GPU keeps the mappings. After one that failed, `hw_sys_unmap` is not called any more.
+- gpu-srv sets `kDrmCapShmBuffer` when the driver has the pair and `hw_fence`, or when the pipe runs in software, which reads the
+  pages directly. A driver with neither keeps the paths of today.
+
+**Not part of this step**
+- A flag for memory that the GPU only reads: nothing would use it yet.
+- Shared memory only as the source and target of copies, for cards that cannot draw from it (step 4). It needs a cap bit
+  of its own, as `kDrmCapShmBuffer` promises all uses.
 
 ## Rules
 
@@ -92,15 +156,15 @@ table of the CPU cannot be shared. Memory has to be present while the GPU uses i
   client or from shared indices only helps to order the work; it is never a limit, as the program can make it untrue.
 - **Pages are free again only after the fence**, also when the client ends, and after a driver crash only when the next
   driver has stopped the GPU. After a reset that failed (`kResetGpuDown`) no fence passes any more: the pages stay held until a
-  reset of the device works. The kernel part for a crash exists (`kDevMapPciDmaKeep`, branch `hsw-dma`) and covers pinned
-  shared memory.
+  reset of the device works. The kernel part for a crash exists (`kDevMapPciDmaKeep`) and covers shared memory whose
+  bus addresses the driver has asked for.
 - **Whole pages only.** The GPU sees the rest of a page too, so nothing of gpu-srv or another program may be in it.
-- **A limit per client** that counts held pages of all kinds, beside `sys_limit` for all clients together.
+- **A limit per client** that counts held pages of all kinds, beside `sys_limit` for all clients together (see Shared buffers).
 - **Addresses.** A page above the limit of the card is not mapped but goes through staging.
 - **Page size.** A CPU page of 8 KiB needs two GPU entries.
 - **Byte order.** Shared buffers hold what the program wrote. On big-endian machines the card must swap, or the data goes
   through staging with a swap. Comes with the big-endian work.
-- **Caches.** Where the GPU does not see the CPU cache, the client flushes the range before the submit.
+- **Caches.** Where the GPU does not see the CPU cache, the driver has no `hw_sys_map`, and nothing is shared.
   The caches of the GPU itself are flushed between batches: it may miss what the CPU writes during one, which GL and Vulkan allow.
 
 ## Steps
