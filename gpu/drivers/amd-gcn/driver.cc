@@ -763,10 +763,7 @@ void gcn_init_gfx_regs(GcnDev* d) {
     d->num_cu = gcn_count_cus(d);
     w32(d, 0x30800u, 0xE0000000u); // GRBM_GFX_INDEX = SE/SH/INSTANCE broadcast
     w32(d, 0x8C00u, 0x00000000u);  // SQ_CONFIG
-    w32(d, 0x8C28u, 0x00000000u);  // SH_MEM_BASES
-    w32(d, 0x8C30u, 0x00000001u);  // SH_MEM_APE1_BASE
-    w32(d, 0x8C34u, 0x00000001u);  // SH_MEM_CONFIG (UNALIGNED)
-    w32(d, 0x8C38u, 0x00000000u);  // SH_MEM_APE1_LIMIT
+    gcn_sh_mem_init(d);
     w32(d, 0x9060u, 0x00000020u);  // SX_DEBUG_1
     w32(d, 0x9100u, 0x00000000u);  // SPI_CONFIG_CNTL
     w32(d, 0x9508u, 0x00010000u);  // TA_CNTL_AUX
@@ -1550,7 +1547,7 @@ void gcn_wait_idle(FbDev* self) {
     pm4_event_write_eop(emit, kEventCacheFlushAndInvTs, kEventIdxEop,
                         fence_mc, 1u, 0u, seq, 0u, 0u);
     gcn_ring_commit(d);
-    d->ring_work = work, d->fence_wptr = d->ring_wptr; // the fence itself is no work
+    d->ring_work = work, d->fence_wptr = d->ring_wptr, d->fence_work = work; // the fence itself is no work
 
     auto* wb = reinterpret_cast<volatile uint32_t*>(d->wb_va);
     // Low-latency poll on VRAM writeback fence (avoids 200ms+ kIrqWait stalls on lines without EOP IRQ)
@@ -1974,11 +1971,10 @@ void gcn_emit_static_init(GcnDev* d) {
     pm4_set_context_reg(emit, 0x28A94u, 0u);     // VGT_MULTI_PRIM_IB_RESET_EN
     pm4_set_context_reg(emit, 0x28AA0u, 0u);     // VGT_INSTANCE_STEP_RATE_0
     pm4_set_context_reg(emit, 0x28AA4u, 0u);     // VGT_INSTANCE_STEP_RATE_1
-    if (d->gen == GcnGen::kCik) {
-        pm4_set_uconfig_reg(emit, 0x30960u, 0x7Fu); // CIK IA_MULTI_VGT_PARAM (PRIMGROUP_SIZE=127)
-    } else {
-        pm4_set_context_reg(emit, 0x28AA8u, 0x7Fu); // SI/VI IA_MULTI_VGT_PARAM (PRIMGROUP_SIZE=127)
-    }
+    // IA_MULTI_VGT_PARAM PRIMGROUP_SIZE 128: a context register up to GFX8, INDEX 1 from GFX7 on
+    emit(pm4_type3(kPm4SetContextReg, 2u));
+    emit(((kCtxIaMultiVgtParam - kPm4ContextRegBase) >> 2) | (d->gen != GcnGen::kSi ? 1u << 28 : 0u));
+    emit(0x7Fu);
     pm4_set_context_reg(emit, 0x28A6Cu, 0u);         // VGT_GS_OUT_PRIM_TYPE
     pm4_set_context_reg(emit, 0x28C40u, 0u);         // PA_SC_SHADER_CONTROL
     for (uint32_t i = 1u; i < 8u; ++i) {
@@ -3306,6 +3302,7 @@ FbDev* probe_amd_gcn_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.ring_vram_off   = tail_base + kRingOffRel;
     d.ring_va         = vram_va + d.ring_vram_off;
     d.cursor_vram_off = tail_base + kCursorOffRel;
+    d.mc_default_off  = tail_base + kMcDefaultPageRel;
     d.cursor_va       = vram_va + d.cursor_vram_off;
 
     d.base.hw_fill_rect            = gcn_hw_fill_rect;

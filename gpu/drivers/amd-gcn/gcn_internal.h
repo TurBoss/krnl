@@ -32,6 +32,12 @@ constexpr uintptr_t kRegMcVmSysAperHigh         = 0x2038;
 constexpr uintptr_t kRegMcVmSysAperDefault      = 0x203C;
 constexpr uintptr_t kRegMcVmAgpTop              = 0x2028; // 4 MiB units
 constexpr uintptr_t kRegMcVmAgpBot              = 0x202C;
+constexpr uintptr_t kRegMcVmAgpBase             = 0x2030;
+constexpr uintptr_t kRegSrbmGfxCntl             = 0x0E44; // PIPEID, MEID, VMID bits 7:4, QUEUEID
+constexpr uintptr_t kRegShMemBases              = 0x8C28;
+constexpr uintptr_t kRegShMemApe1Base           = 0x8C2C;
+constexpr uintptr_t kRegShMemApe1Limit          = 0x8C30;
+constexpr uintptr_t kRegShMemConfig             = 0x8C34;
 constexpr uintptr_t kRegMcVmMxL1TlbCntl         = 0x2064;
 // VM context 0 serves as the GART (gmc_6_0_d.h, gmc_7_1_d.h, gmc_8_1_d.h)
 constexpr uintptr_t kRegVmL2Cntl                = 0x1400;
@@ -314,8 +320,7 @@ constexpr uint32_t  kCtxPaSuPointMinmax         = 0x28A04u;
 constexpr uint32_t  kCtxPaSuLineCntl            = 0x28A08u;
 constexpr uint32_t  kCtxPaScLineStipple         = 0x28A0Cu;
 constexpr uint32_t  kCtxSpiInterpControl0       = 0x286D4u;
-constexpr uint32_t  kCtxIaMultiVgtParam         = 0x28AA8u; // SI, VI
-constexpr uint32_t  kUcIaMultiVgtParam          = 0x30960u; // CIK
+constexpr uint32_t  kCtxIaMultiVgtParam         = 0x28AA8u;
 constexpr float     kGcnMaxPointSize            = 2048.0f;  // point sizes and line widths (radeonsi)
 constexpr uint32_t  kCtxPaScModeCntl1           = 0x28A4Cu;
 constexpr uint32_t  kCtxVgtPrimitiveIdEn        = 0x28A84u;
@@ -352,6 +357,9 @@ constexpr uint32_t  kCoherAll                   = kCoherTcActionEna | kCoherTcl1
 constexpr uint32_t  kEventBottomOfPipeTs        = 40u;
 constexpr uint32_t  kEventCacheFlushAndInvTs    = 0x14u; // CB and DB flushed and invalidated at the end of the pipe
 constexpr uint32_t  kEventIdxEop                = 5u;
+constexpr uint32_t  kEopTcWbActionEn            = 1u << 15; // GFX8: write back L2
+constexpr uint32_t  kEopTcl1ActionEn            = 1u << 16;
+constexpr uint32_t  kEopTcActionEn              = 1u << 17;
 constexpr uint32_t  kEventZpassDone             = 21u; // EVENT_INDEX 1: each RB writes its 64-bit sample count
 constexpr uint32_t  kPm4DrawIndex2              = 0x27u;
 // Stream output (legacy, GFX6-8): VGT counts what fits, the VS stores
@@ -676,14 +684,16 @@ constexpr uint32_t  kGcnStencilInvert           = 7u;
 constexpr uint32_t  kGcnStencilIncrWrap         = 8u;
 constexpr uint32_t  kGcnStencilDecrWrap         = 9u;
 
-// --- VRAM Reserved Tail Layout (top 384 KiB fixed + dynamically sized VB pool below it) ---
+// --- VRAM Reserved Tail Layout (top 388 KiB fixed + dynamically sized VB pool below it) ---
 // [tail_base + 0x00000 .. +0x20000): 128 KiB Legacy GCN ISA Shader Pool
 // [tail_base + 0x20000 .. +0x30000):  64 KiB gpu::pipe Programmable Shader Pool (256 x 256B blocks)
 // [tail_base + 0x30000 .. +0x50000): 128 KiB Mono 1bpp Scratch Texture Buffer
 // [tail_base + 0x50000 .. +0x58000):  32 KiB CP PM4 Ring Buffer (8192 dwords)
 // [tail_base + 0x58000 .. +0x5C000):  16 KiB 64x64 ARGB8888 HW Cursor Surface
 // [tail_base + 0x5C000 .. +0x60000):  16 KiB Fallback WB/Fence Scratch Page
-constexpr uint32_t  kTailFixedBytes             = 384u * 1024u;
+// [tail_base + 0x60000 .. +0x61000):   4 KiB MC default page (system aperture misses)
+constexpr uint32_t  kTailFixedBytes             = 388u * 1024u;
+constexpr uint32_t  kMcDefaultPageRel           = 0x60000u;
 constexpr uint32_t  kShaderPoolOffRel           = 0x00000u;
 constexpr uint32_t  kShPipeBase                 = 0x20000u;
 constexpr uint32_t  kShPipeBlocks               = 256u; // 256 * 256B = 64 KiB
@@ -801,6 +811,7 @@ constexpr uint32_t gcn_sc_mode_cntl1(uint32_t tile_pipes, bool dst_linear, bool 
 constexpr uint32_t kGcnDbEqaa = 1u << 16 | 1u << 17 | 1u << 20;
 struct GcnMsaaRegs {
     uint32_t aa_config = 0, line_cntl = 0, eqaa = kGcnDbEqaa, aa_mask = 0xFFFFFFFFu, a2m = 0, locs_n = 1;
+    uint32_t ro2 = 0; // DB_RENDER_OVERRIDE2
     uint32_t mode1 = gcn_sc_mode_cntl1(2u, true, false); // PA_SC_MODE_CNTL_1
     bool iter = false; // SPI_BARYC_CNTL POS_FLOAT_LOCATION at the sample
 };
@@ -866,6 +877,7 @@ struct GcnDev {
     bool         gfx_stores = true; // caps offer stores and images in graphics stages (read at context creation)
     bool         msaa_caps = true;  // caps and format caps offer sample counts above 1 (read at context creation)
     bool         tess = true;       // caps offer tessellation (read at context creation)
+    bool         compute = true;    // caps offer compute shaders (read at context creation)
     bool         dma_clear = false; // whole RGBA8 targets and depth planes clear by CP DMA, else by draws
     bool         hiz = true;        // HTILE (HiZ, fast depth clears) on single-sampled depth level 0 (new binds)
     bool         db_decompress = false; // the next draws decompress the bound depth in place
@@ -885,6 +897,7 @@ struct GcnDev {
     uint32_t     ring_committed_wptr = 0;
     uint32_t     fence_seq = 0;
     uint32_t     fence_wptr = 0; // ring_wptr after the newest fence: work past it completes with fence_seq + 1
+    uint32_t     fence_work = 0; // ring_work at the newest fence
     // CPU writes without ring_write wait for the draws that use their range (gcn_cpu_write_wait); untracked work
     // since the last idle (anything but draws) waits for idle
     gpu::Vec<GcnBusy> busy;
@@ -1030,6 +1043,7 @@ struct GcnDev {
     bool         tess_rings_dirty = false; // VGT_TF_RING_SIZE, HS_OFFCHIP_PARAM, TF_MEMORY_BASE are behind
     uint32_t     so_serial = 0u;
     // GART (gcn_gart.cc): system pages at [gart_off, gart_off + gart_bytes) past VRAM, their PTEs at gart_pt_off
+    uint64_t     mc_default_off = 0u; // VRAM page for MC accesses outside every aperture
     uint64_t     gart_off = 0u, gart_bytes = 0u, gart_pt_off = 0u, gart_dummy = 0u;
     uint32_t     gart_dummy_handle = 0u;
     gpu::RangeHeap*     gart_heap = nullptr;
@@ -1068,6 +1082,8 @@ template <class Cond> bool gcn_poll(const GcnDev* d, uint32_t spins, uint32_t fl
 bool     gcn_track_fence(GcnDev* d);
 bool     gcn_track_add(GcnDev* d, uint64_t lo, uint64_t hi, bool write);
 void     gcn_track_done(GcnDev* d, bool ok);
+uint64_t gcn_fence(FbDev* self);
+bool     gcn_fence_passed(FbDev* self, uint64_t token);
 bool     gcn_blit_2d_draw(GcnDev* d, uint32_t dst_off, uint32_t src_off, uint32_t pitch_px, uint32_t dx, uint32_t dy,
                           uint32_t sx, uint32_t sy, uint32_t w, uint32_t h);
 void     gcn_invalidate_cache(GcnDev* d);
@@ -1144,6 +1160,10 @@ bool gcn_ms_layout(const GcnDev* d, gpu::pipe::PipeFmt fmt, uint32_t samples, ui
                    uint32_t layers, GcnMsLayout& o);
 
 // --- GART (gcn_gart.cc) ---
+// SH_MEM_* apertures of all 16 VMIDs, SRBM_GFX_CNTL back at VMID 0
+void gcn_sh_mem_init(GcnDev* d);
+// AGP aperture closed, system aperture misses to the reserved default page
+void gcn_mc_apertures(GcnDev* d);
 // Places the GART after the FB in MC space with up to `want` bytes and sets hw_sys_take/give; nullptr or the refusal
 const char* gcn_gart_init(GcnDev* d, uint64_t want);
 // CPU view of [off, off + bytes) in VRAM or one system map, nullptr otherwise
@@ -1618,8 +1638,8 @@ struct GcnPsVariants {
     GcnPipeShader* line_fs = nullptr;
     uint16_t line_cb = 0u;
     GcnPipeShader* point_fs = nullptr; // FS: the smooth point coverage variant (point_aa_fs)
-    bool outs_read = false;
-    gpu::Vec<gpu::shader::Io> outs;
+    bool io_read = false;
+    gpu::Vec<gpu::shader::Io> io; // VS: its outputs, FS: its inputs (shader_io)
     gpu::Vec<GcnLineGs> line_gs;
 };
 
