@@ -54,3 +54,4 @@ Every component (kernel, HAL, servers, libraries and all drivers, including GPU 
 ## Git Workflow
 - **Always develop in an isolated `git worktree`**: Create a dedicated worktree and branch (`git worktree add -b <topic> ../krnl-<topic> main`) for every task so the primary checkout (`main`) stays clean and concurrent peer agents never collide.
 - **Verify, merge to `main`, and clean up**: Build and test inside the worktree, commit cleanly on the topic branch, merge into `main` once verified, and remove the temporary worktree and merged branch (`git worktree remove` / `git branch -d`) so stale build trees do not accumulate on disk.
+- **No whole suite for minor merges without conflicts**: When `main` moved after the branch was tested, rebase or merge, build, and merge into `main`. Repeat tests only after conflicts or when both sides changed the same code, and then only those that cover it.

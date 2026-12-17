@@ -37,7 +37,8 @@ git worktree add -b <topic> ../krnl-<topic> main
 cd ../krnl-<topic> && git submodule update --init rivr
 ```
 
-Verify there, merge to `main`, then `git worktree remove ../krnl-<topic>`.
+Verify there, merge to `main`, then `git worktree remove ../krnl-<topic>`. A minor merge without conflicts needs a
+build, not the whole suite again.
 
 ## 2. QEMU
 
