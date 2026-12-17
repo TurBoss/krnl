@@ -1033,6 +1033,7 @@ void pipe_shader_destroy_hook(FbDev* self, P::Shader* s) {
         for (GcnPipeShader* v : sh->variants->list) pipe_shader_destroy_hook(self, reinterpret_cast<P::Shader*>(v));
         for (const GcnLineGs& g : sh->variants->line_gs) pipe_shader_destroy_hook(self, reinterpret_cast<P::Shader*>(g.gs));
         pipe_shader_destroy_hook(self, reinterpret_cast<P::Shader*>(sh->variants->line_fs));
+        pipe_shader_destroy_hook(self, reinterpret_cast<P::Shader*>(sh->variants->point_fs));
         gpu::destroy(sh->variants);
     }
     if (sh->so) gpu::destroy(sh->so);
@@ -1627,12 +1628,39 @@ P::State* aa_line_state(GcnDev* d, const P::State& st, const P::Draw& dr) {
     return &as;
 }
 
+// Smooth points: the rasterizer's squares with a fragment shader variant weighting alpha by the circle
+// (point_aa_fs), for points and polygons drawn as points on both sides
+bool aa_points(const P::State& st, const P::Draw& dr) {
+    const bool poly = tri_prim(dr.prim) && st.rs.poly_front == abi::PipePolyMode::kPoint && st.rs.poly_back == abi::PipePolyMode::kPoint;
+    return (st.rs.flags & abi::kPipeRsPointSmooth) && !ms_raster(st) && (dr.prim == abi::PipePrim::kPoints || poly);
+}
+P::State* aa_point_state(GcnDev* d, const P::State& st) {
+    if (st.gs || st.tes_ir) return no(d, "smooth points after a geometry or tessellation shader"), nullptr;
+    GcnPsVariants* fv = gcn_sh(st.fs)->variants;
+    if (!fv) return no(d, "smooth point fragment shader"), nullptr;
+    if (!fv->point_fs) {
+        S::Module m, pm;
+        if (!S::deserialize(fv->wire.data(), fv->wire.size(), m) || !gpu::core::util::point_aa_fs(m, pm))
+            return no(d, "smooth point fragment shader"), nullptr;
+        if (!(fv->point_fs = shader_upload(d, pm, GcnCgOpts{}))) return nullptr;
+    }
+    if (!d->aa_st && !(d->aa_st = gpu::make<P::State>())) return no(d, "out of memory"), nullptr;
+    P::State& as = *d->aa_st;
+    as = st;
+    as.fs = reinterpret_cast<P::Shader*>(fv->point_fs), as.rs.flags &= ~abi::kPipeRsPointSmooth;
+    return &as;
+}
+
 bool pipe_draw_supported_hook(FbDev* self, const P::State& st, const P::Draw& dr) {
     GcnDev* d = gcn_dev(self);
     if (!d->ring_ready) return no(d, "no command ring");
     if (!st.vs || !st.fs) return no(d, "program pair");
     if (aa_lines(st, dr)) {
         const P::State* as = aa_line_state(d, st, dr);
+        return as && pipe_draw_supported_hook(self, *as, dr);
+    }
+    if (aa_points(st, dr)) {
+        const P::State* as = aa_point_state(d, st);
         return as && pipe_draw_supported_hook(self, *as, dr);
     }
     if (dr.instances == 0u) return no(d, "no instances");
@@ -2352,6 +2380,10 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     if (dr.count == 0u) return true;
     if (aa_lines(st, dr)) {
         P::State* as = aa_line_state(d, st, dr);
+        return as && pipe_draw_hook(self, *as, dr);
+    }
+    if (aa_points(st, dr)) {
+        P::State* as = aa_point_state(d, st);
         return as && pipe_draw_hook(self, *as, dr);
     }
     if (!fc_resolve_state(d, st) || !hz_resolve_state(d, st)) return false;

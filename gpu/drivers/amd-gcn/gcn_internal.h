@@ -920,7 +920,7 @@ struct GcnDev {
 
     // gpu::pipe shader code: the 64 KiB tail pool at kShPipeBase first, then video memory from gpu-srv (vram_take)
     gpu::RangeHeap* pipe_heap = nullptr;
-    gpu::pipe::State* aa_st = nullptr; // the draw of antialiased line quads, and its constants (line_aa_params)
+    gpu::pipe::State* aa_st = nullptr; // the draw of antialiased lines or points, the line constants (line_aa_params)
     uint32_t     aa_cb[8] = {};
     gpu::Vec<GcnPipeShader*> pipe_shaders; // live pipe shaders, least recently drawn evicted first
     uint32_t     draw_serial = 0u;
@@ -1501,6 +1501,7 @@ struct GcnPsVariants {
     // buffer; the VS outputs and the line geometry shaders made for them
     GcnPipeShader* line_fs = nullptr;
     uint16_t line_cb = 0u;
+    GcnPipeShader* point_fs = nullptr; // FS: the smooth point coverage variant (point_aa_fs)
     bool outs_read = false;
     gpu::Vec<gpu::shader::Io> outs;
     gpu::Vec<GcnLineGs> line_gs;
