@@ -946,12 +946,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             const uint32_t fid = msg.fid;
             if (fid == kCtlFid) {
                 char* dst = (msg.shm_id != 0) ? map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len) : nullptr;
-                if (dst && msg.len >= 3) {
-                    dst[msg.shm_offset + 0] = 'o';
-                    dst[msg.shm_offset + 1] = 'k';
-                    dst[msg.shm_offset + 2] = '\n';
-                    if (msg.len > 3) dst[msg.shm_offset + 3] = '\0';
-                    reply_status = 3;
+                if (dst) {
+                    reply_status = static_cast<int32_t>(usr::read_slice("ok\n", 3, msg.file_offset, dst + msg.shm_offset, msg.len));
                 } else {
                     reply_status = abi::kErrInval;
                 }

@@ -34,7 +34,7 @@ Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt
   The render engine also finished two requests in that time and started the next ones, so it goes on fetching commands.
   Memory of a driver that was killed is therefore safe only after the next one has reset the engines.
 - What planes, sprites and cursors read comes from their registers (`display_used()`) and keeps its entries: the pool ends
-  before such a surface and does not use its stolen pages, allocations go around it. On Haswell the plane first moves back
+  before such a surface and does not use its stolen pages, allocations go around it. The plane first moves back
   to the firmware framebuffer, as it may show a surface of an earlier instance.
 - Rings, status pages and the readback buffer live behind the aperture. Sandy Bridge uses uncached GTT entries
   for the blitter ring and its empty batch. The CPU flushes new commands before each tail update. The status
@@ -45,7 +45,12 @@ Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt
 - On Sandy Bridge each tail update starts with an empty batch. A NOOP that writes the identification register
   follows the final flush (Sandy Bridge PRM, vol. 1 part 5, sections 2.1.5 and 2.2.5).
 - Each hook writes its commands and moves the tail. A fence (`MI_FLUSH_DW` with a status page write) is only emitted
-  when somebody waits. Gen7 repeats the write 32 times, as i915 does, because the flush can be announced too early.
+  when somebody waits, or after 32 KiB of commands. Gen7 repeats the write 32 times, as i915 does, because the flush can be
+  announced too early.
+- Free space in the ring is counted from the positions of the fences that were reached, not from `RING_HEAD`: on the
+  MacBook Air (HD 3000) that register returned a wrong value in 41 of 1.6 million reads while the ring was full, with
+  forcewake held. `RING_START` and `RING_CTL`, read in the same loop, were never wrong. The reason is not known.
+  Haswell ran the test that failed there 30 times each with and without this change, all runs passed. A wrong value made the driver overwrite commands that had not run, or refuse new ones.
 - An engine without progress for 2 s is locked up: its registers are dumped and that engine alone is reset. Progress
   (`intel-common/hang.h`) is a new fence, a change of `ACTHD`, a unit in `INSTDONE` that gets done for the first time, or
   a pipeline counter that moves, so a long batch or draw goes on. The windower counts started pixel threads for this in
@@ -74,7 +79,8 @@ Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt
   went from 1.40 to 1.29 ms on the GPU. `set clock_floor 0` turns it off; it starts off on Haswell, too.
 - `set watermarks 1` lets the memory refresh itself while the display reads from its FIFO (`watermark.cc`, with
   one pipe and no scaling). It is off by default. `underrun=1` in the status line: the FIFO ran empty since then. The firmware
-  of the Surface Pro 3 leaves these levels off; on Haswell the code has run only against registers in memory so far.
+  of the Surface Pro 3 leaves these levels off. The levels have room for a cursor. So far they were only written to registers
+  in memory, never to hardware: until the driver read the timing of Sandy Bridge, it refused the command there.
 - Writes to GT registers (below `0x40000`) pass a queue that drops them when it is full. `Device::wr` waits for room.
 
 ## Blitter (`blt.cc`)
@@ -95,6 +101,12 @@ the fences, and switches the plane to linear. Check `pipe`, `scanline`, `bcs` an
 `bcs_seqno` in `/dev/fb0/ctl`. The blitter handles overlapping copies with a 64-byte aligned pitch.
 On Sandy Bridge, immediate monochrome blits split glyphs into groups of whole rows up to 64 bytes
 per command. Larger payloads corrupted terminal text on HD 3000. Wider rows use the CPU.
+
+- Page flips write `DSPSURF`, with the linear offset at 0 and no fence left; with vsync they wait for `DSPSURFLIVE`.
+- The cursor of pipe B has its registers at `0x700c0`, not a pipe further. There is no `CUR_FBC_CTL`, and i915 switches
+  trickle feed off for it. The watermark field has 5 bits (i915 sets 6 for 64 pixels, the driver 16).
+- A start finds the cursor and the surface of an instance that was killed, and puts the firmware's framebuffer back.
+- Flips and cursor have run only against simulated registers so far, not on the MacBook Air.
 
 ### Haswell
 
@@ -162,6 +174,10 @@ What differs from Gen7.5:
 - Depth and stencil share one Y-tiled buffer, `D24_UNORM_S8_UINT` or `D32_FLOAT_S8X24_UINT`, with the same texels as the
   linear surface. A separate stencil buffer forces the hierarchical depth buffer on, which would need its own memory
   and resolves, and neither has a layout for array layers. The price is no hierarchical depth test.
+- Stencil views read the byte out of these texels, also with 4 samples, and the shader moves it to red. Haswell has no
+  stencil views: its multisampled stencil is a W-tiled surface of its own, which the sampler cannot read.
+- Multisampled draws without targets (`HwCaps::empty_samples`) use the null surface in `R32_UINT`. An old Mesa commit
+  (bac43b8bb7a) saw lock-ups with such surfaces on Gen6; the tests here, with 4 samples, ran without one.
 - Surfaces have no channel selects and the command streamer cannot copy constants from memory. Both go into the
   shader variant: `CgOptions::tex_swizzle` and `pull_bufs`.
 - Primitive restart works with an index of all ones and with points, lines, triangles and strips. Logic operations
@@ -205,6 +221,8 @@ What differs from Gen7.5:
   - Threads start with 16 lanes on, dispatch mask `0xffff`. Instructions for lanes 16 to 31 were executed, too, although
     the mask has no bits for them. Programs of 32 lanes were not tried. Programs of 8 lanes have to switch lanes 8 to 15 off:
     a loop that only the lower 8 had left never ended.
+  - 32 lanes are not worth building: 16 lanes instead of 8 saved 0 to 2 % with real work and 7 to 14 % with short programs.
+    They would halve the registers per lane on top, which is an estimate, not a measurement.
   - Constants of `MEDIA_CURBE_LOAD` come behind `g0`, the inline data behind them.
   - A read of one OWORD block from a null surface never returns, the engine locks up, with the formats `R8G8B8A8_UNORM` and
     `R32_UINT`. The PRM says that it returns zeros.
@@ -233,7 +251,13 @@ What differs from Gen7.5:
   - Surfaces check sizes in units of 16 bytes. The program compares every access with the size in dwords from the driver.
   - Shared memory is a part of a buffer, its start comes with the thread. It is not cleared.
 
-  In software so far: indirect dispatches, each by itself (`pipe_dispatch_supported`), and shaders with images.
+  Counts of indirect dispatches are read by the CPU (`HwCaps::cs_indirect`), as each thread needs a command of its own. The
+  server waits for the GPU before that. Without the wait a dispatch saw the counts from before the one that wrote them.
+
+  Images are raw buffers as on Haswell (`HwCaps::raw_images`), read and written dword by dword. A texel of 8 or 16 bits is written
+  by two atomics, which clear its bits and then set them, so texels beside it are not touched. A read of the same texel at the
+  same time may see 0 and two different writes may mix; both need synchronisation in the API anyway. The base of a surface is
+  aligned to 16 bytes, the program adds the rest. Gfx6 has no `f16to32` and `f32to16`, integer instructions convert half floats.
 - `:uv` immediates do not work, although Mesa lists them for Gfx6: lanes 4 to 7 numbered with one shared the scratch memory
   of lanes 0 to 3. `:v` does, and the encoder refuses `:uv`. Scattered dword messages work for scratch memory, where Mesa
   uses them from Gfx7 on only.
@@ -248,7 +272,7 @@ Results on the MacBook Air (`8086:0116`), 1366×768, piglit with commit dd801b8b
 | `2dsuite` | 2195 pass |
 | `gltest` | 30 pass |
 | `glsuite` | 96 pass |
-| `vksuite` | 1166 checks, 0 failures, no draw in software, 59 dispatches in software |
+| `vksuite` (2026-12-17) | 1405 checks, 0 failures, 57 dispatches on the GPU (`cs_sw=0`) |
 | piglit, every fourth test, multisampling, geometry shaders and OpenGL 3.3 (2102) | 1745 pass, 347 skip, 4 warn, 6 fail |
 
 The failures, from the logs of that run unless stated:

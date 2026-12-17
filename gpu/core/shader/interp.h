@@ -1,4 +1,4 @@
-// CPU interpreter for the shader IR: 4 lanes in lockstep with per-lane execution masks
+// CPU interpreter for the shader IR: groups of 4 lanes in lockstep with per-lane execution masks
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -7,14 +7,15 @@
 #include "core/shader/ir.h"
 
 // A Program is a validated Module pre-decoded once (swizzles, operand files, jump targets).
-// A Machine holds the mutable per-thread state (SoA register file, constants, CF stack) and runs
-// one 4-lane group at a time: a 2x2 fragment quad (lane = x + 2 y, Ddx/Ddy use the quad) or
-// four vertices. Untrusted shaders are bounded by kBudget executed instructions per group:
-// lanes still running when a loop back-edge exceeds it are terminated and reported as not
-// completed (vertex: clipped, fragment: killed).
+// A Machine holds the mutable per-thread state (SoA register file, constants, CF stack) and runs up to
+// kGroups 4-lane groups at a time: 2x2 fragment quads (lane = x + 2 y, Ddx/Ddy use the quad) or vertices.
+// Lane masks have bit 4 * group + lane. Callbacks get one group each. Untrusted shaders are bounded by
+// kBudget executed instructions per run: lanes still running when a loop back-edge exceeds it are
+// terminated and reported as not completed (vertex: clipped, fragment: killed).
 namespace gpu::shader::interp {
 
 constexpr uint32_t kLanes = 4, kAllLanes = 0xf;
+constexpr uint32_t kGroups = 4, kRunLanes = kGroups * kLanes;
 constexpr uint32_t kBudget = 1u << 22;
 
 // vec4 register for 4 lanes: v[component][lane], raw 32-bit values.
@@ -69,6 +70,8 @@ struct Info {
     bool kills, writes_depth, early_depth, derivs; // derivs: Ddx/Ddy or implicit-LOD texturing
     bool per_sample;                               // FS: see per_sample(const Module&)
     bool color0_all;                               // FS: kColor 0 goes to every render target
+    bool straight;                                 // no control flow, kills or stores: idle lanes may run
+    bool pass;                                     // every output is an input as it is, see pass_input()
     bool barrier;                                  // CS: has Barrier instructions
     bool stores;                                   // writes global memory or images (stores, atomics)
     uint32_t local_size[3], shared_bytes;          // CS: workgroup size and shared memory
@@ -80,6 +83,7 @@ const Info& info(const Program* p);
 const Io& input(const Program* p, uint32_t i);
 const Io& output(const Program* p, uint32_t i);
 uint32_t find_output(const Program* p, Sem sem, uint8_t index); // ~0u if not written
+uint32_t pass_input(const Program* p, uint32_t output);         // Info::pass: the input an output is
 
 class Machine {
 public:
@@ -96,8 +100,10 @@ public:
     void set_interp(InterpFn fn, void* user) { interp_ = fn, interp_user_ = user; } // without: the value in the register
     void set_emit(EmitFn fn, void* user) { emit_ = fn, emit_user_ = user; }
 
-    Reg* in(uint32_t i, uint32_t vertex = 0);
-    Reg* out(uint32_t i) { return file_.data() + out_base_ + i; }
+    // Registers of lane group `group`; the groups of a register follow each other
+    Reg* in(uint32_t i, uint32_t vertex = 0, uint32_t group = 0) { return file_.data() + (in_base_ + vertex * inputs_ + i) * kGroups + group; }
+    Reg* out(uint32_t i, uint32_t group = 0) { return file_.data() + (out_base_ + i) * kGroups + group; }
+    uint32_t group() const { return group_; } // of the callback running
 
     // Runs the lanes in `lanes` (quad: fragment 2x2 quad semantics). Outputs are zeroed first.
     // Returns the lanes that completed: not killed and within the instruction budget.
@@ -113,7 +119,7 @@ private:
         uint32_t saved, alt, cont, loop;
     };
     struct State {
-        uint32_t exec = 0, done = 0, killed = 0, sp = 0, loop = 0, n = 0, pc = 0;
+        uint32_t lanes = 0, exec = 0, done = 0, killed = 0, sp = 0, loop = 0, n = 0, pc = 0, ng = 1;
         bool quad = false, barriers = false;
     };
 
@@ -139,10 +145,10 @@ private:
     EmitFn emit_ = nullptr;
     void* emit_user_ = nullptr;
     const Program* p_ = nullptr;
-    Vec<Reg> file_;     // temps | inputs | outputs
+    Vec<Reg> file_;     // temps | inputs | outputs, kGroups each
     Vec<uint32_t> uni_; // immediates | constant buffers, 4 words per vec4
     Vec<Frame> stack_;
-    uint32_t in_base_ = 0, out_base_ = 0, executed_ = 0;
+    uint32_t in_base_ = 0, out_base_ = 0, executed_ = 0, group_ = 0, inputs_ = 0;
     TexFn tex_ = nullptr;
     void* tex_user_ = nullptr;
 };

@@ -32,12 +32,13 @@ struct Levels {
     uint32_t latency[4]; // of LP1 to LP4 in steps of 0.5 us
     uint32_t count;
     uint32_t entries;    // most for the plane
+    uint32_t cursor;     // and for the cursor
 };
 
 Levels levels(const Device& d) {
     const uint32_t lo = d.rd(reg::kMemLatency);
-    if (d.hsw()) return {{lo >> 4 & 0xff, lo >> 12 & 0xff, lo >> 20 & 0x1ff, d.rd(reg::kMemLatency + 4) & 0x1ff}, 4, 768};
-    Levels l{{lo >> 8 & 0x3f, lo >> 16 & 0x3f, 0, 0}, 2, 511}; // i915 leaves LP3 off, it can lose interrupts
+    if (d.hsw()) return {{lo >> 4 & 0xff, lo >> 12 & 0xff, lo >> 20 & 0x1ff, d.rd(reg::kMemLatency + 4) & 0x1ff}, 4, 768, 255};
+    Levels l{{lo >> 8 & 0x3f, lo >> 16 & 0x3f, 0, 0}, 2, 511, 63}; // i915 leaves LP3 off, it can lose interrupts
     for (uint32_t i = 0; i < l.count && (lo & 0x3f) < 12; ++i)
         if (l.latency[i] && l.latency[i] < 3) l.latency[i] = 3; // snb_wm_latency_quirk()
     return l;
@@ -87,8 +88,8 @@ void watermarks(Device& d, bool on) {
     uint32_t level[4]{}, n = 0;
     for (; n < l.count && l.latency[n]; ++n) {
         const uint32_t latency = l.latency[n] * 5, entries = plane_entries(t, latency), fbc = div_up(entries * 64, t.width * kCpp) + 2;
-        const uint32_t cursor = d.hsw() ? line_entries(t, kCursor, latency) : 0; // Sandy Bridge: off while a cursor is shown
-        if (entries > l.entries || cursor > 255) break;
+        const uint32_t cursor = line_entries(t, kCursor, latency);
+        if (entries > l.entries || cursor > l.cursor) break;
         level[n] = reg::kWmLpEnable | (d.hsw() ? 2 * (n + 1) : l.latency[n]) << 24 | (fbc > kMaxFbc ? 0 : fbc) << 20 | entries << 8 | cursor;
     }
     if (n < (d.snb() ? l.count : 1)) return d.log("display: no self refresh, latencies ", d.rd(reg::kMemLatency));

@@ -23,6 +23,8 @@ inline constexpr uint32_t kIpcRecvTimeout = 4u; // kIpcRecvAny op_flags: wait at
 inline constexpr uint32_t kIpcRecvLazy = 32u; // with kIpcRecvTimeout: the timeout wakes no idle CPU, it waits for one that has work
 inline constexpr uint32_t kIpcRecvWakeFutex = 16u; // kIpcRecvAny op_flags: a change of the uint32_t at aux[2] from `offset`, with kFutexWake, ends the wait -> 0
 inline constexpr uint32_t kShmDma = 1u; // kShmCreate op_flags: contiguous memory, at most kDmaAllocMaxPages
+inline constexpr uint32_t kShmDmaPages = 2u; // kShmCreate op_flags: single pages that a device can reach, of any number
+inline constexpr uint32_t kDmaShm = 1u, kDmaIsa = 2u, kDmaShmPages = 3u; // kDmaAlloc op_flags
 inline constexpr uint32_t kIpcRecvWakeKlog = 8u; // kIpcRecvAny op_flags, /dev/kcons owner: unprinted kernel log text ends the wait -> 0
 
 enum class Syscall : uint32_t {
@@ -44,12 +46,15 @@ enum class OpCode : uint8_t {
     kShmCreate = 10, // allocates a shared memory object of len bytes (min one page) -> shm_id
                      // op_flags = kShmDma, needs the rights of kDmaAlloc: for the caller and task `handle` alone,
                      // writes uint64_t phys to aux[0], aux[2] = highest end address (0 = any)
+                     // op_flags = kShmDmaPages: the same without phys, each page ends at or below aux[2]
     kShmMap    = 11, // handle = shm_id, addr = VA or 0 (kernel first fit), len = bytes (0 = all), op_flags = kMapGuard,
                      // aux[0] = uint64_t* va_out, aux[1] = uint64_t* bytes_out (mapped length) -> 0;
                      // re-mapping a mapped id returns its VA
     kBind      = 12, // Plan 9 namespace bind: addr=alias, len=alias_len, aux[0]=target, aux[1]=target_len
     kDmaAlloc  = 13, // capability-gated: maps len bytes of contiguous DMA memory at addr, writes uint64_t phys to aux[0];
                      // addr 0 = kernel first fit, uint64_t VA to aux[1]; aux[2] = highest end address (0 = any)
+                     // kDmaIsa: below 16 MiB, within 64 KiB. kDmaShm: pins shm `handle` until kShmUnmap or exit, phys of
+                     // byte `offset`, len ends in that page. kDmaShmPages: the same for whole pages, aux[0] = uint64_t[len / page]
     kSpawn     = 14, // spawns a new user task from boot module name (addr, len) -> task_id
     kIrqClaim  = 15, // capability-gated: claims hardware IRQ (handle = irq) -> 0
     kIrqPoll   = 16, // returns pending IRQ count for claimed IRQ (handle = irq)

@@ -143,6 +143,18 @@ void query_buffer(GLuint buffer, GLintptr offset, void (*get)(GLuint, GLenum, vo
 
 } // namespace
 
+// Parameters of every framebuffer, also the window's (GL 4.5 table 23.73)
+bool glint::fb_state_get(GLuint framebuffer, GLenum pname, GLint* param) {
+    switch (pname) {
+    case GL_DOUBLEBUFFER: case GL_STEREO: case GL_SAMPLES: case GL_SAMPLE_BUFFERS:
+    case GL_IMPLEMENTATION_COLOR_READ_FORMAT: case GL_IMPLEMENTATION_COLOR_READ_TYPE: break;
+    default: return false;
+    }
+    const NamedFbo f(framebuffer, GL_FRAMEBUFFER);
+    if (f.ok && param) glGetIntegerv(pname, param);
+    return true;
+}
+
 extern "C" {
 
 // Transform feedback objects
@@ -252,9 +264,11 @@ void glNamedFramebufferRenderbuffer(GLuint framebuffer, GLenum attachment, GLenu
     if (f.ok) glFramebufferRenderbuffer(GL_READ_FRAMEBUFFER, attachment, renderbuffertarget, renderbuffer);
 }
 // The parameters of framebuffers without attachments (GL_ARB_framebuffer_no_attachments) are the only ones
-void glNamedFramebufferParameteri(GLuint framebuffer, GLenum, GLint) {
-    if (begin_reject()) return;
-    set_err(framebuffer && glIsFramebuffer(framebuffer) ? GL_INVALID_ENUM : GL_INVALID_OPERATION);
+void glNamedFramebufferParameteri(GLuint framebuffer, GLenum pname, GLint param) {
+    const NamedFbo f(framebuffer, GL_READ_FRAMEBUFFER);
+    if (!f.ok) return;
+    if (!no_attach_ok()) return set_err(framebuffer ? GL_INVALID_ENUM : GL_INVALID_OPERATION);
+    glFramebufferParameteri(GL_READ_FRAMEBUFFER, pname, param);
 }
 void glNamedFramebufferTexture(GLuint framebuffer, GLenum attachment, GLuint texture, GLint level) {
     const NamedFbo f(framebuffer, GL_READ_FRAMEBUFFER);
@@ -262,11 +276,7 @@ void glNamedFramebufferTexture(GLuint framebuffer, GLenum attachment, GLuint tex
 }
 void glNamedFramebufferTextureLayer(GLuint framebuffer, GLenum attachment, GLuint texture, GLint level, GLint layer) {
     const NamedFbo f(framebuffer, GL_READ_FRAMEBUFFER);
-    if (!f.ok) return;
-    const GlTexture* t = user_tex(texture);
-    if (!t || t->target != GL_TEXTURE_CUBE_MAP) return glFramebufferTextureLayer(GL_READ_FRAMEBUFFER, attachment, texture, level, layer);
-    if (layer < 0 || layer >= static_cast<GLint>(kCubeFaces)) return set_err(GL_INVALID_VALUE);
-    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, attachment, GL_TEXTURE_CUBE_MAP_POSITIVE_X + static_cast<GLenum>(layer), texture, level);
+    if (f.ok) glFramebufferTextureLayer(GL_READ_FRAMEBUFFER, attachment, texture, level, layer);
 }
 void glNamedFramebufferDrawBuffer(GLuint framebuffer, GLenum buf) {
     const NamedFbo f(framebuffer, GL_DRAW_FRAMEBUFFER);
@@ -316,13 +326,10 @@ GLenum glCheckNamedFramebufferStatus(GLuint framebuffer, GLenum target) {
     return f.ok ? glCheckFramebufferStatus(target) : 0u;
 }
 void glGetNamedFramebufferParameteriv(GLuint framebuffer, GLenum pname, GLint* param) {
-    switch (pname) {
-    case GL_DOUBLEBUFFER: case GL_STEREO: case GL_SAMPLES: case GL_SAMPLE_BUFFERS:
-    case GL_IMPLEMENTATION_COLOR_READ_FORMAT: case GL_IMPLEMENTATION_COLOR_READ_TYPE: break;
-    default: return set_err(GL_INVALID_ENUM);
-    }
-    const NamedFbo f(framebuffer, GL_FRAMEBUFFER);
-    if (f.ok) glGetIntegerv(pname, param);
+    if (fb_state_get(framebuffer, pname, param)) return;
+    if (!no_attach_ok()) return set_err(GL_INVALID_ENUM);
+    const NamedFbo f(framebuffer, GL_READ_FRAMEBUFFER);
+    if (f.ok) glGetFramebufferParameteriv(GL_READ_FRAMEBUFFER, pname, param);
 }
 void glGetNamedFramebufferAttachmentParameteriv(GLuint framebuffer, GLenum attachment, GLenum pname, GLint* params) {
     const NamedFbo f(framebuffer, GL_READ_FRAMEBUFFER);

@@ -148,6 +148,23 @@ extern "C" int main(int, char**) {
         for (int i = 0; i < 100; ++i, ++k) glBlendFunc(k & 1u ? GL_ONE : GL_SRC_ALPHA, k & 2u ? GL_ZERO : GL_ONE), quad(10, 10, 8);
     });
     glDisable(GL_BLEND);
+    // One triangle from a part of a vertex buffer that changes each time
+    for (uint32_t i = 0; i < 4096u; ++i) px[i] = 0;
+    GLuint vbo = 0;
+    glGenBuffers(1, &vbo), glBindBuffer(GL_ARRAY_BUFFER, vbo), glEnableClientState(GL_VERTEX_ARRAY);
+    for (uint32_t kib = 64; kib <= 16384; kib *= 16u) {
+        glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(kib) << 10, nullptr, GL_DYNAMIC_DRAW);
+        char name[40];
+        snprintf(name, sizeof(name), "update 4 KiB of %u KiB + draw", kib);
+        uint32_t at = 0;
+        bench(name, 1, [&] {
+            glBufferSubData(GL_ARRAY_BUFFER, at, 4096, px);
+            glVertexPointer(2, GL_FLOAT, 8, reinterpret_cast<const void*>(static_cast<uintptr_t>(at)));
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            at = at + 4096u < kib << 10 ? at + 4096u : 0u;
+        });
+    }
+    glDisableClientState(GL_VERTEX_ARRAY), glBindBuffer(GL_ARRAY_BUFFER, 0), glDeleteBuffers(1, &vbo);
     // Float images: definition without data, and reads of the whole image
     if (auto* f = static_cast<GLfloat*>(malloc(1024u * 1024u * 16u))) {
         const auto define = [&](GLenum fmt, int n) { glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(fmt), n, n, 0, GL_RGBA, GL_FLOAT, nullptr); };
