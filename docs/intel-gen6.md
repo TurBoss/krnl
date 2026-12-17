@@ -385,6 +385,10 @@ What differs from Gen7.5:
 - Every flush of the render cache and every depth stall follows a stall and a write without flush bits.
 - 4x multisampling keeps the colour samples interleaved: resolves fetch by sample number, clears draw with all samples.
   Formats up to 64 bits a pixel and surfaces up to 4096×4094.
+- RGBA32F, RGBA32UI and RGBA32I have one sample only: the PRM allows no "format with greater than 64 bits per element" on
+  surfaces with several (volume 4 part 1, SURFACE_STATE). `GL_MAX_COLOR_TEXTURE_SAMPLES`, `GL_MAX_INTEGER_SAMPLES` and
+  `GL_MAX_SAMPLES` stay at 4 for the other formats, though GL 4.6 section 22.3 then asks for 4 samples in every one.
+  `glGetInternalformativ` with `GL_SAMPLES` returns the right count for each format.
 - Render targets of 128 bits a pixel cannot be Y-tiled and are X-tiled.
 - From the errata of the PRM, in use on the MacBook Air: at most 28 GS threads, a draw of one point after
   power up (`power_up60()`), and a rejected draw before the VS takes URB space of the GS (`emit_gs_fence()`).
