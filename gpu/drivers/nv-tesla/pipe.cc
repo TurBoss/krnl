@@ -1198,8 +1198,26 @@ float fabs_(float f) { return f < 0 ? -f : f; }
 int32_t to_px(float f) { return static_cast<int32_t>(f < -1.0f ? -1.0f : f > 8193.0f ? 8193.0f : f); }
 int32_t clampi(int32_t v, int32_t lo, int32_t hi) { return v < lo ? lo : v > hi ? hi : v; }
 
-// Per viewport index (arrays of 16): VIEWPORT_HORIZ is the target size; the scissor (or the target) intersected
-// with the viewport clips, within the 8192 limit of the scissor (nv50_validate_scissor, nv50_validate_viewport).
+// Window of viewport index i: the scissor (or the target) intersected with the viewport, within the 8192 limit of
+// the scissor (nv50_validate_scissor, nv50_validate_viewport); no fragment lands outside it
+P::Rect view_window(const P::View& w, uint32_t fb_w, uint32_t fb_h) {
+    const P::Viewport& v = w.vp;
+    const float sx = v.w * 0.5f, sy = v.h * 0.5f, tx = v.x + sx, ty = v.y + sy;
+    int32_t x0 = 0, y0 = 0, x1 = static_cast<int32_t>(fb_w), y1 = static_cast<int32_t>(fb_h);
+    if (w.scissor_en) {
+        const P::Rect& r = w.scissor;
+        x0 = static_cast<int32_t>(r.x < 8192 ? r.x : 8192), y0 = static_cast<int32_t>(r.y < 8192 ? r.y : 8192);
+        x1 = static_cast<int32_t>(r.x + uint64_t{r.w} < 8192 ? r.x + r.w : 8192);
+        y1 = static_cast<int32_t>(r.y + uint64_t{r.h} < 8192 ? r.y + r.h : 8192);
+    }
+    const int32_t vx0 = to_px(tx - fabs_(sx)), vx1 = to_px(tx + fabs_(sx));
+    const int32_t vy0 = to_px(ty - fabs_(sy)), vy1 = to_px(ty + fabs_(sy));
+    x0 = clampi(x0 > vx0 ? x0 : vx0, 0, 8192), y0 = clampi(y0 > vy0 ? y0 : vy0, 0, 8192);
+    x1 = clampi(x1 < vx1 ? x1 : vx1, x0, 8192), y1 = clampi(y1 < vy1 ? y1 : vy1, y0, 8192);
+    return {static_cast<uint32_t>(x0), static_cast<uint32_t>(y0), static_cast<uint32_t>(x1 - x0), static_cast<uint32_t>(y1 - y0)};
+}
+
+// Per viewport index (arrays of 16): VIEWPORT_HORIZ is the target size, SCISSOR the window
 void emit_viewport(Pb& pb, const P::State& st, uint32_t fb_w, uint32_t fb_h) {
     const bool halfz = st.rs.flags & abi::kPipeRsClipHalfZ;
     for (uint32_t i = 0; i < st.views; ++i) {
@@ -1212,18 +1230,8 @@ void emit_viewport(Pb& pb, const P::State& st, uint32_t fb_w, uint32_t fb_h) {
         const float zmin = v.znear < v.zfar ? v.znear : v.zfar, zmax = v.znear < v.zfar ? v.zfar : v.znear;
         if (i) pb.mthd(k3d, mVpHoriz + 16 * i, fb_w << 16, fb_h << 16);
         pb.mthd(k3d, mDepthRange + 16 * i, fu(zmin), fu(zmax));
-        int32_t x0 = 0, y0 = 0, x1 = static_cast<int32_t>(fb_w), y1 = static_cast<int32_t>(fb_h);
-        if (w.scissor_en) {
-            const P::Rect& r = w.scissor;
-            x0 = static_cast<int32_t>(r.x < 8192 ? r.x : 8192), y0 = static_cast<int32_t>(r.y < 8192 ? r.y : 8192);
-            x1 = static_cast<int32_t>(r.x + uint64_t{r.w} < 8192 ? r.x + r.w : 8192);
-            y1 = static_cast<int32_t>(r.y + uint64_t{r.h} < 8192 ? r.y + r.h : 8192);
-        }
-        const int32_t vx0 = to_px(tx - fabs_(sx)), vx1 = to_px(tx + fabs_(sx));
-        const int32_t vy0 = to_px(ty - fabs_(sy)), vy1 = to_px(ty + fabs_(sy));
-        x0 = clampi(x0 > vx0 ? x0 : vx0, 0, 8192), y0 = clampi(y0 > vy0 ? y0 : vy0, 0, 8192);
-        x1 = clampi(x1 < vx1 ? x1 : vx1, x0, 8192), y1 = clampi(y1 < vy1 ? y1 : vy1, y0, 8192);
-        pb.mthd(k3d, mScissorEnable + 16 * i, 1, static_cast<uint32_t>(x1 << 16 | x0), static_cast<uint32_t>(y1 << 16 | y0));
+        const P::Rect r = view_window(w, fb_w, fb_h);
+        pb.mthd(k3d, mScissorEnable + 16 * i, 1, (r.x + r.w) << 16 | r.x, (r.y + r.h) << 16 | r.y);
     }
 }
 constexpr uint32_t kViewportWords = (7 + 3 + 3 + 4) * abi::kPipeMaxViewports;
@@ -2825,6 +2833,8 @@ bool pipe_blit_region(FbDev* self, const P::Surface& dst, const P::Surface& src,
 // ---- blending of formats the hardware does not blend: beyond Mesa nv50, which leaves them unblended ----
 // 16-bit normalized and 8-bit snorm targets render without blending (hw_blend). A blended draw renders into an
 // RGBA32F shadow of each such target, copied in before and converted back after it: values clamp between draws.
+// Only the viewport windows are copied, on the GPU. Hardware blending of these formats would make it unnecessary;
+// RGBA16F storage would not, it cannot hold every 16-bit unorm value.
 
 uint32_t shadow_mask(const P::State& st) {
     uint32_t m = 0;
@@ -2856,9 +2866,9 @@ bool shadow_surface(Device& d, uint32_t i, const P::Surface& t, P::Surface& sh) 
     return true;
 }
 
-bool shadow_copy(FbDev* self, const P::Surface& dst, const P::Surface& src) {
+bool shadow_copy(FbDev* self, const P::Surface& dst, const P::Rect& r, const P::Surface& src) {
     const float c0[4] = {1, 1, 0, 0};
-    return blit_draw(self, dst, {0, 0, dst.width, dst.height}, src, c0, abi::PipeFilter::kNearest, 0xf);
+    return blit_draw(self, dst, r, src, c0, abi::PipeFilter::kNearest, 0xf);
 }
 
 bool draw_shadowed(FbDev* self, const P::State& st, const P::Draw& dr, uint32_t mask) {
@@ -2869,13 +2879,24 @@ bool draw_shadowed(FbDev* self, const P::State& st, const P::Draw& dr, uint32_t 
     bool snorm_only = true, all_unorm = true;
     for (uint32_t i = 0; i < st.ncolor; ++i)
         if (st.color[i].valid()) all_unorm = all_unorm && P::fmt_info(st.color[i].fmt).kind == P::kUnorm;
+    // Only the union of the viewport windows can change
+    uint32_t x0 = 8192, y0 = 8192, x1 = 0, y1 = 0;
+    for (uint32_t i = 0; i < st.views; ++i) {
+        const P::Rect r = view_window(P::view(st, i), 8192, 8192);
+        if (!r.w || !r.h) continue;
+        x0 = r.x < x0 ? r.x : x0, y0 = r.y < y0 ? r.y : y0;
+        x1 = r.x + r.w > x1 ? r.x + r.w : x1, y1 = r.y + r.h > y1 ? r.y + r.h : y1;
+    }
+    P::Rect win[P::kMaxTargets];
     for (uint32_t m = mask; m; m &= m - 1) {
         const auto i = static_cast<uint32_t>(__builtin_ctz(m));
         const P::Surface& t = st.color[i];
         P::Surface sh;
         if (t.samples > 1 || t.layers > 1 || !t.pitch) return no(d, "blend shadow of a multisampled, layered or 3D target", i);
         if (!shadow_surface(d, i, t, sh)) return no(d, "blend shadow memory", i);
-        if (!shadow_copy(self, sh, t)) return false;
+        const uint32_t w1 = x1 < t.width ? x1 : t.width, h1 = y1 < t.height ? y1 : t.height;
+        win[i] = {x0, y0, w1 > x0 ? w1 - x0 : 0, h1 > y0 ? h1 - y0 : 0};
+        if (win[i].w && win[i].h && !shadow_copy(self, sh, win[i], t)) return false;
         const P::FmtInfo& fi = P::fmt_info(t.fmt);
         ss.color[i] = sh;
         ss.blend[i].color_mask &= static_cast<uint8_t>((1u << fi.comps) - 1); // missing components stay 0, 0, 1
@@ -2888,7 +2909,7 @@ bool draw_shadowed(FbDev* self, const P::State& st, const P::Draw& dr, uint32_t 
     if (!pipe_draw(self, ss, dr)) return false;
     for (uint32_t m = mask; m; m &= m - 1) {
         const auto i = static_cast<uint32_t>(__builtin_ctz(m));
-        if (!shadow_copy(self, st.color[i], ss.color[i])) return false;
+        if (win[i].w && win[i].h && !shadow_copy(self, st.color[i], win[i], ss.color[i])) return false;
         c.shadow_use[i] = next_seq(d);
     }
     return true;
