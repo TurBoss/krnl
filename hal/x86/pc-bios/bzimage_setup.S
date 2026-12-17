@@ -12,8 +12,8 @@
  *   2. Queries BIOS INT 15h E820 and builds a Multiboot 1 info + mmap table
  *      at physical 0x00005000 (cmdline at 0x00005080, mmap at 0x00005100,
  *      optional VBE mode info at 0x00005800).
- *   3. Copies Linux boot_params cmd_line_ptr (if present) and, if "vbe=1"
- *      is in cmdline, sets VBE 1024x768x32 linear framebuffer mode (0x4118).
+ *   3. Copies Linux boot_params cmd_line_ptr (if present) and selects a 32-bit VBE
+ *      linear framebuffer for vbe=WIDTHxHEIGHT or vbe=1 (1024x768).
  *   4. Switches to 32-bit flat protected mode and jumps to code32_start
  *      (_start at 0x00100030) with eax = 0x2BADB002, ebx = 0x00005000.
  */
@@ -173,48 +173,162 @@ cmdline_nul:
     movl $0x00005080, %es:(0x10)/* MultibootInfo::cmdline */
     orl $(1 << 2), %es:(0x00)   /* flags |= MULTIBOOT_INFO_CMDLINE */
 
-    /* Optional BIOS VBE 1024x768x32 modeset: ONLY if "vbe=1" is in cmdline */
-    movw $0x0080, %bx
+    /* Match a whole command-line option. Keep vbe=1 as the legacy default. */
+    movw $0x0080, %si
 vbe_scan:
-    movb %es:(%bx), %al
+    cmpb $0, %es:(%si)
+    je vbe_done
+    cmpl $0x3D656276, %es:(%si) /* "vbe=" */
+    je vbe_option
+vbe_scan_next:
+    movb %es:(%si), %al
+    incw %si
     testb %al, %al
     jz vbe_done
-    cmpl $0x3D656276, %es:(%bx) /* "vbe=" little-endian */
+    cmpb $' ', %al
     jne vbe_scan_next
-    cmpb $'1', %es:4(%bx)
-    je vbe_modeset
-vbe_scan_next:
-    incw %bx
     jmp vbe_scan
 
-vbe_modeset:
-    movw $0x0800, %di           /* zero 256-byte VbeModeInfo at phys 0x5800 */
+vbe_option:
+    addw $4, %si
+    call vbe_number
+    cmpw $1, %ax
+    jne vbe_size
+    cmpb $' ', %es:(%si)
+    je vbe_legacy
+    cmpb $0, %es:(%si)
+    je vbe_legacy
+    jmp vbe_done
+
+/* Read a decimal dimension into AX. Stop before a fifth significant digit. */
+vbe_number:
+    xorw %ax, %ax
+1:
+    movzbw %es:(%si), %dx
+    subw $'0', %dx
+    cmpw $9, %dx
+    ja 2f
+    cmpw $1000, %ax
+    jae 2f
+    imulw $10, %ax
+    addw %dx, %ax
+    incw %si
+    jmp 1b
+2:
+    ret
+
+vbe_size:
+    testw %ax, %ax
+    jz vbe_done
+    movw %ax, %bp
+    cmpb $'x', %es:(%si)
+    jne vbe_done
+    incw %si
+    call vbe_number
+    testw %ax, %ax
+    jz vbe_done
+    cmpb $0, %es:(%si)
+    je 1f
+    cmpb $' ', %es:(%si)
+    jne vbe_done
+1:
+    movw %ax, %dx
+    jmp vbe_lookup
+vbe_legacy:
+    movw $1024, %bp
+    movw $768, %dx
+vbe_lookup:
+    /* VBE2 controller block at 0x5a00, separate from mode info at 0x5800. */
+    movw $0x0a00, %di
+    movl $0, %es:0x0a0e
+    movl $0x32454256, %es:(%di)
+    movw $0x4f00, %ax
+    call vbe_bios
+    jne vbe_default
+    cmpl $0x41534556, %es:0x0a00  /* "VESA" */
+    jne vbe_default
+    cmpl $0, %es:0x0a0e
+    je vbe_default
+    /* BP:DX = width:height, FS:SI = mode list, BX bounds the walk. */
+    movw %es:0x0a0e, %si
+    movw %es:0x0a10, %fs
+    movw $256, %bx
+vbe_next_mode:
+    movw %fs:(%si), %cx
+    cmpw $-1, %cx
+    je vbe_missing
+    addw $2, %si
+    call vbe_info
+    jne 2f
+    cmpw %bp, %es:0x0812
+    jne 2f
+    cmpw %dx, %es:0x0814
+    je vbe_set
+2:
+    decw %bx
+    jnz vbe_next_mode
+vbe_missing:
+    cmpw $1024, %bp
+    jne vbe_legacy
+    cmpw $768, %dx
+    jne vbe_legacy
+vbe_default:
+    /* Old firmware may support the original mode without a usable list. */
+    movw $0x0118, %cx
+    call vbe_info
+    jne vbe_done
+vbe_set:
+    movw %cx, %bx
+    orw $0x4000, %bx           /* linear framebuffer */
+    movw $0x4f02, %ax
+    call vbe_bios
+    je vbe_ready
+    cmpw $0x0118, %cx
+    jne vbe_missing
+    jmp vbe_done
+
+/* Return ZF set for a usable 32-bit linear graphics mode. */
+vbe_info:
+    movw $0x0800, %di
+    pushw %cx
     xorw %ax, %ax
     movw $128, %cx
     rep stosw
+    popw %cx
+    movw $0x0800, %di
+    movw $0x4f01, %ax
+    call vbe_bios
+    jne 1f
+    movb %es:0x0800, %al
+    andb $0x91, %al
+    cmpb $0x91, %al            /* supported graphics mode with linear framebuffer */
+    jne 1f
+    cmpl $1, %es:0x0828        /* physical base must be nonzero */
+    jb 1f
+    movw %es:0x0812, %ax
+    shlw $2, %ax
+    cmpw %ax, %es:0x0810
+    jb 1f
+    cmpb $32, %es:0x0819
+1:
+    ret
+
+/* Preserve the mode-list cursor, requested dimensions and loop counter. */
+vbe_bios:
     pushw %ds
     pushw %es
-    movw $0x4F01, %ax           /* VBE Get Mode Info */
-    movw $0x0118, %cx           /* 1024x768x32 */
-    movw $0x0800, %di           /* es:di = 0x0500:0x0800 = phys 0x5800 */
+    pushw %fs
+    pushaw
     int $0x10
+    cmpw $0x004f, %ax
+    popaw
+    popw %fs
     popw %es
     popw %ds
-    cmpw $0x004F, %ax
-    jne vbe_done
-    testb $0x80, %es:(0x0800)   /* ModeAttributes bit 7: linear framebuffer */
-    jz vbe_done
-    cmpb $32, %es:(0x0819)      /* BitsPerPixel == 32 */
-    jne vbe_done
-    pushw %ds
-    pushw %es
-    movw $0x4F02, %ax           /* VBE Set Mode */
-    movw $0x4118, %bx           /* 0x0118 | 0x4000 (linear FB) */
-    int $0x10
-    popw %es
-    popw %ds
-    cmpw $0x004F, %ax
-    jne vbe_done
+    cld
+    ret
+
+vbe_ready:
     movl $0x00005800, %es:(0x4C)/* MultibootInfo::vbe_mode_info */
     orl $(1 << 11), %es:(0x00)  /* flags |= MULTIBOOT_INFO_VBE */
 vbe_done:
