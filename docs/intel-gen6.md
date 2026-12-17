@@ -356,6 +356,12 @@ On the Air (9eda5633) 1 GiB of render targets that were drawn to, sampled, copie
 five such kills the next client waited 10 s each time; free pages: 938599 before, then 938314, 938313, 938241, 938240, 938240. The
 same program ended normally five times: 938370 each time after the next allocation. What took the pages of the first round is not known.
 
+`dbits` draws triangles with the depth of the fixed function, then again with `gl_FragDepth = gl_FragCoord.z` and `GL_EQUAL`, and
+counts the samples. It covers 16, 24 and 32F bits, 1 and 4 samples (these shaded per sample), two polygon offsets, depth clamping
+alone and with an offset, a reversed depth range, and triangles of 3 to 256 pixels or clipped ones. On the MacBook Air
+(`8086:0116`) with the server of main c74b1f31, one run of 1.15 s, all samples were equal in all 180 cases. A control one step
+beside the right depth passed for none. Not covered: lines, points, and 4 samples shaded per pixel.
+
 `bigbuf [MiB [held MiB [kind [seconds]]]]` draws to, copies, uploads to and reads back more targets than the pool holds. Before colour
 and depth buffers got system pages, each draw to a renderbuffer failed with GL_INVALID_OPERATION once the pool was full. Now 640 MiB of
 renderbuffers with a depth buffer have no wrong texel on the Air, also while the program holds 1792 MiB more, and `fbsuite`, `glsuite` and `gltest`
@@ -384,6 +390,13 @@ What differs from Gen7.5:
   valign` rows apart.
 - Every flush of the render cache and every depth stall follows a stall and a write without flush bits.
 - 4x multisampling keeps the colour samples interleaved: resolves fetch by sample number, clears draw with all samples.
+
+**Left out: tessellation and 64 bit numbers.** The pipeline goes from the vertex shader to the geometry shader, with no hull
+shader, tessellator or domain shader (PRM volume 2 part 1, 1.2.1). Register operands have no type for doubles (volume 4 part 2,
+fields `SrcType` and `DstType`). The text names doubles twice, for `NibCtrl` and as opcode `dim`, but describes no arithmetic.
+Tessellation would need its own passes that write patches and vertices to memory and read them again, and each double operation
+would be a sequence of 32 bit integer ones. Both are large, and neither was measured. Without them the driver stays at OpenGL
+3.3. The rule is in coding-style.md, "Features the Hardware Has Only in Part".
   Formats up to 64 bits a pixel and surfaces up to 4096×4094.
 - RGBA32F, RGBA32UI and RGBA32I have one sample only: the PRM allows no "format with greater than 64 bits per element" on
   surfaces with several (volume 4 part 1, SURFACE_STATE). `GL_MAX_COLOR_TEXTURE_SAMPLES`, `GL_MAX_INTEGER_SAMPLES` and

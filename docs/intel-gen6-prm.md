@@ -196,8 +196,7 @@ Plan, not built yet (`gfx_stores` is off on Gen6). Everything here is an [infere
 - With 4 samples, computed depth has restrictions on the dispatch width per pixel (V2P1 3DSTATE_WM), and the interpolated depth is
   one value for all samples. Such draws run per sample, which GL 4.6 allows (7.13.1: 1 to N invocations for N covered samples).
 - Computed Depth must be off without a depth buffer (V2P1 3DSTATE_WM).
-- To be measured first: whether the depth in the payload equals the one of the fixed function to the last bit, with polygon offset
-  and depth clamping too. If not, the depth test takes the pass over failing pixels as well.
+- The depth in the payload is the one of the fixed function to the last bit, measured with `dbits` (see intel-gen6.md).
 
 **No fragment runs twice.** Neither kind of two passes repeats the shader, so a linked list per pixel or a counter that numbers
 the fragments gives colours that fit its stores:
