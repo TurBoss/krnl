@@ -347,6 +347,296 @@ const char* vector_loads(Lir& L) {
     return L.code.resize(w) ? nullptr : "out of memory";
 }
 
+// Predicable: long forms with a predicate field and no $c write; no interpolation or quadop (they read other
+// lanes), texture or flow (Mesa TargetNV50::mayPredicate)
+bool predicable(const LInst& in) {
+    const uint32_t l = lo(in.bits), h = hi(in.bits);
+    if (in.kind != Kind::kNormal || (l & 3) != 1 || (h & 3) != 0 || (h & 0x40) || in.predicated()) return false;
+    switch (l >> 28) {
+    case 0x0: return (h & 0xffc00000u) == 0x80c00000u; // st o[]
+    case 0x1: case 0x2: case 0x3: case 0x6: case 0x9: case 0xa: case 0xb: case 0xe: return true;
+    case 0xc: return !(h & 0x80000000u); // not quadop
+    case 0xd: return (h >> 29) == 0 || (h >> 29) == 2 || (h >> 29) == 3; // logic, ld / st l[]
+    default: return false;
+    }
+}
+
+// Small IF / ELSE arms become instructions predicated on the branch condition (Mesa
+// FlatteningPass::tryPredicateConditional): "[joinat E] ($c) bra L; then; [bra E;] L: else; E: [join]". Pure
+// instructions whose results live only within their arm stay unpredicated (also the immediate forms, which have
+// no predicate field): only that arm's lanes use them. Not inside quadon regions or at quad keep-alive labels.
+const char* if_convert(Lir& L) {
+    const size_t n = L.code.size(), nv = L.vregs.size();
+    Vec<uint32_t> refs, label_at, first, last;
+    Vec<uint8_t> drop;
+    if (!refs.resize(L.labels) || !label_at.resize(L.labels) || !first.resize(nv) || !last.resize(nv) || !drop.resize(n))
+        return "out of memory";
+    for (uint32_t& r : refs) r = 0;
+    for (uint8_t& d : drop) d = 0;
+    for (size_t v = 0; v < nv; ++v) first[v] = ~0u, last[v] = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const LInst& in = L.code[i];
+        if (in.kind == Kind::kLabel) label_at[in.target] = static_cast<uint32_t>(i);
+        else if (in.kind == Kind::kBra || in.kind == Kind::kJoinAt || in.kind == Kind::kPreBrk || in.kind == Kind::kBrk)
+            ++refs[in.target];
+        auto see = [&](uint32_t v) {
+            if (first[v] == ~0u) first[v] = static_cast<uint32_t>(i);
+            last[v] = static_cast<uint32_t>(i);
+        };
+        for (unsigned s = 0; s < kSlots; ++s)
+            if (in.slot[s].v != kNoV) see(in.slot[s].v);
+        for (uint32_t k = 0; k < in.imp_n; ++k) see(L.imp[in.imp_off + k]);
+    }
+    for (const uint32_t v : L.imp) first[v] = 0, last[v] = static_cast<uint32_t>(n); // fixed uses: never local
+    for (size_t v = 0; v < nv; ++v)
+        if (L.vregs[v].fixed >= 0) first[v] = 0, last[v] = static_cast<uint32_t>(n);
+    // instructions of an arm [a, b): 1 predicate it, 2 leave it (results local to the arm); count or -1
+    Vec<uint8_t> how, split;
+    Vec<Insn> spred;
+    if (!how.resize(n) || !split.resize(n) || !spred.resize(n)) return "out of memory";
+    for (uint8_t& x : split) x = 0;
+    // seen: per vreg the IF (its branch index + 1) that last named it; live_in: live into that IF
+    Vec<uint32_t> seen;
+    if (!seen.resize(nv)) return "out of memory";
+    for (uint32_t& x : seen) x = 0;
+    Live lv;
+    if (const char* e = liveness(L, lv)) return e;
+    const uint32_t* live_in = nullptr;
+    uint32_t region = 0;
+    auto arm = [&](size_t a, size_t b) {
+        int cnt = 0;
+        for (size_t k = a; k < b; ++k) {
+            const LInst& in = L.code[k];
+            if (in.kind != Kind::kNormal) return -1;
+            // results local to the arm, or the first write in the IF of a value not live into it
+            bool local = in.defs != 0 && !in.partial && pure(in.bits) && !in.predicated();
+            for (unsigned s = 0; s < kSlots && local; ++s)
+                if ((in.defs >> s) & 1) {
+                    const uint32_t v = in.slot[s].v;
+                    bool reads = false;
+                    for (unsigned u = 0; u < kSlots; ++u) reads |= !((in.defs >> u) & 1) && in.slot[u].v == v;
+                    local = (first[v] == k && last[v] < b) ||
+                            (seen[v] != region && !((live_in[v / 32] >> (v % 32)) & 1) && !reads && L.vregs[v].fixed < 0);
+                }
+            for (unsigned s = 0; s < kSlots; ++s)
+                if (in.slot[s].v != kNoV) seen[in.slot[s].v] = region;
+            const bool mov_imm = (lo(in.bits) >> 28) == 1 && (lo(in.bits) & 3) == 1 && (hi(in.bits) & 3) == 3 && in.defs == 1 &&
+                                 !in.partial && in.slot[0].v != kNoV && !in.slot[0].sub && !in.slot[0].half &&
+                                 L.vregs[in.slot[0].v].size == 1 && in.slot[1].v == kNoV;
+            if (local) how[k] = 2;
+            else if (predicable(in)) how[k] = 1;
+            else if (mov_imm) how[k] = 3, ++cnt; // immediate into a fresh register, then a predicated copy
+            else return -1;
+            ++cnt;
+        }
+        return cnt;
+    };
+    // the condition depends on immediates and constants only: one path for all lanes, so only short arms pay off
+    auto uniform = [&](size_t br, uint8_t c) {
+        size_t w = br;
+        while (w-- > 0 && L.code[w].kind == Kind::kNormal && !((hi(L.code[w].bits) & 0x40) && ((hi(L.code[w].bits) >> 4) & 3) == c)) {}
+        if (w >= br || L.code[w].kind != Kind::kNormal) return false;
+        for (unsigned s = 0; s < kSlots; ++s) {
+            const uint32_t u = L.code[w].slot[s].v;
+            if (u == kNoV || ((L.code[w].defs >> s) & 1)) continue;
+            size_t d = w;
+            bool found = false;
+            while (!found && d-- > 0 && L.code[d].kind == Kind::kNormal) for_defs(L.code[d], [&](uint32_t x) { found |= x == u; });
+            if (!found) return false;
+            for (unsigned t = 0; t < kSlots; ++t)
+                if (L.code[d].slot[t].v != kNoV && !((L.code[d].defs >> t) & 1)) return false;
+        }
+        return true;
+    };
+    auto run = [&](size_t at, uint32_t& nref, bool& kept) {
+        nref = 0, kept = false;
+        for (; at < n && L.code[at].kind == Kind::kLabel; ++at) nref += refs[L.code[at].target], kept |= L.code[at].imp_n != 0;
+        return at;
+    };
+    auto in_run = [&](size_t at, uint32_t t) {
+        for (; at < n && L.code[at].kind == Kind::kLabel; ++at)
+            if (L.code[at].target == t) return true;
+        return false;
+    };
+    const Insn kQuadOn = g80::flow(g80::kQuadOn, false), kQuadPop = g80::flow(g80::kQuadPop, false);
+    bool any = false;
+    int quad = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (L.code[i].kind == Kind::kNormal && L.code[i].bits == kQuadOn) ++quad;
+        if (L.code[i].kind == Kind::kNormal && L.code[i].bits == kQuadPop) --quad;
+        const LInst& br = L.code[i];
+        if (quad || br.kind != Kind::kBra || !br.predicated() || refs[br.target] != 1) continue;
+        const uint8_t cc = static_cast<uint8_t>((br.bits >> 39) & 0x1f), c = static_cast<uint8_t>((br.bits >> 44) & 3);
+        if (cc >= 0x10 || cc == g80::kAlways) continue;
+        const size_t le = label_at[br.target];
+        if (le <= i) continue;
+        const bool has_else = le > i + 1 && L.code[le - 1].kind == Kind::kBra && !L.code[le - 1].predicated();
+        const size_t then_end = has_else ? le - 1 : le;
+        uint32_t nl, ne;
+        bool kl, ke;
+        const size_t l_end = run(le, nl, kl);
+        size_t e_lab = le, e_end = l_end;
+        if (has_else) {
+            e_lab = label_at[L.code[le - 1].target];
+            if (e_lab < l_end || nl != 1 || kl) continue;
+            e_end = run(e_lab, ne, ke);
+        } else {
+            ne = nl, ke = kl;
+        }
+        if (ke) continue;
+        size_t blk = 0;
+        while (lv.bstart[blk + 1] <= i) ++blk;
+        live_in = &lv.lout[blk * lv.words], region = static_cast<uint32_t>(i + 1);
+        const int nt = arm(i + 1, then_end), nel = has_else && nt >= 0 ? arm(l_end, e_lab) : 0;
+        if (nt < 0 || nel < 0) continue;
+        const int limit = uniform(i, c) ? 4 : 12;
+        if (nt > limit || nel > limit || nt + nel == 0) continue;
+        const bool joined = i > 0 && L.code[i - 1].kind == Kind::kJoinAt && in_run(e_lab, L.code[i - 1].target);
+        if (ne != 1u + (joined ? 1u : 0u)) continue; // then's bra, or ours without else; the joinat
+        const bool join_nop = e_end < n && L.code[e_end].kind == Kind::kNormal && L.code[e_end].bits == g80::set_join(g80::nop());
+        if (joined != join_nop) continue;
+        unsigned splits = 0; // each costs a copy; the branches, joinat and join go
+        for (size_t k = i + 1; k < e_lab; ++k) splits += k < then_end || (has_else && k >= l_end) ? how[k] == 3 : 0;
+        if (splits >= 1u + (has_else ? 1u : 0u) + (joined ? 2u : 0u)) continue;
+        const Insn keep = ~(Insn{0x7f} << 39);
+        auto pred = [&](size_t k, uint8_t pcc) {
+            const Insn p = Insn{pcc} << 39 | Insn{c} << 44;
+            if (how[k] == 1) L.code[k].bits = (L.code[k].bits & keep) | p;
+            if (how[k] == 3) split[k] = 1, spred[k] = p; // the immediate form has no predicate field
+        };
+        for (size_t k = i + 1; k < then_end; ++k) pred(k, static_cast<uint8_t>(cc ^ 0xfu));
+        if (has_else)
+            for (size_t k = l_end; k < e_lab; ++k) pred(k, cc);
+        drop[i] = 1, any = true;
+        if (has_else) drop[le - 1] = 1;
+        if (joined) drop[i - 1] = drop[e_end] = 1;
+        for (size_t k = le; k < l_end; ++k) drop[k] = 1; // the labels were reached only from this IF
+        for (size_t k = e_lab; k < e_end; ++k) drop[k] = 1;
+        i = e_end;
+    }
+    if (!any) return nullptr;
+    Vec<LInst> out;
+    for (size_t i = 0; i < n; ++i) {
+        if (drop[i]) continue;
+        LInst in = L.code[i];
+        if (split[i]) {
+            const uint32_t t = L.vreg(1);
+            if (L.vregs.failed()) return "out of memory";
+            LInst imm = in, cp = in;
+            imm.slot[0] = Ref{t, 0, 0};
+            cp.bits = (g80::mov(0, 0) & ~(Insn{0x7f} << 39)) | spred[i], cp.slot[1] = Ref{t, 0, 0};
+            if (!out.push(imm)) return "out of memory";
+            in = cp;
+        }
+        if (!out.push(in)) return "out of memory";
+    }
+    L.code = static_cast<Vec<LInst>&&>(out);
+    return nullptr;
+}
+
+// Copies into and out of texture tuples (Mesa nv50 RA coalesces the TEX operands with their values):
+// "op $r ..; mov tuple.k $r" with $r dead after the copy becomes "op tuple.k ..", and "mov $d tuple.k" with the
+// uses of $d in the block before $d dies renamed to tuple.k disappears. Only within a block and only for values
+// that die there, so no live range grows beyond what the copies already held.
+const char* tuple_moves(Lir& L, bool results) {
+    Live lv;
+    if (const char* e = liveness(L, lv)) return e;
+    const size_t nv = L.vregs.size(), n = L.code.size();
+    Vec<uint8_t> pinned, drop, touched;
+    if (!pinned.resize(nv) || !drop.resize(n) || !touched.resize(nv)) return "out of memory";
+    for (uint8_t& x : pinned) x = 0;
+    for (uint8_t& x : touched) x = 0;
+    for (uint8_t& x : drop) x = 0;
+    for (const uint32_t v : L.imp) pinned[v] = 1;
+    const g80::Insn kMov = g80::mov(0, 0);
+    auto scalar = [&](const Ref& r) { return r.v != kNoV && !r.sub && !r.half && L.vregs[r.v].size == 1 && L.vregs[r.v].fixed < 0 && !pinned[r.v]; };
+    auto reads = [&](const LInst& in, uint32_t v) {
+        bool u = false;
+        for_uses(L, in, [&](uint32_t x) { u |= x == v; });
+        return u;
+    };
+    auto writes = [&](const LInst& in, uint32_t v) {
+        bool d = false;
+        for_defs(in, [&](uint32_t x) { d |= x == v; });
+        return d;
+    };
+    // v holds no value needed after instruction i of block b: killed later in the block before a read, or not live out
+    auto dead_after = [&](size_t b, uint32_t i, uint32_t v, uint32_t& stop) {
+        const uint32_t end = lv.bstart[b + 1];
+        for (uint32_t j = i + 1; j < end; ++j) {
+            const LInst& in = L.code[j];
+            if (drop[j]) continue;
+            if (reads(in, v)) return false;
+            if (writes(in, v)) {
+                stop = j;
+                return !in.partial && !in.predicated();
+            }
+        }
+        stop = end;
+        return !((lv.lout[b * lv.words + v / 32] >> (v % 32)) & 1);
+    };
+    bool any = false;
+    for (size_t b = 0; b < lv.nb; ++b)
+        for (uint32_t i = lv.bstart[b]; i < lv.bstart[b + 1]; ++i) {
+            LInst& mv = L.code[i];
+            if (mv.kind != Kind::kNormal || mv.bits != kMov || mv.defs != 1 || mv.predicated()) continue;
+            const Ref d = mv.slot[0], s = mv.slot[1];
+            if (d.v == kNoV || s.v == kNoV || d.half || s.half) continue;
+            uint32_t stop;
+            if (L.vregs[d.v].size > 1 && scalar(s)) { // argument: the def of s writes the component
+                uint32_t j = i;
+                while (j-- > lv.bstart[b] && !writes(L.code[j], s.v) && !reads(L.code[j], d.v)) {}
+                if (j + 1 == lv.bstart[b] || j >= i) continue;
+                LInst& x = L.code[j];
+                if (x.kind != Kind::kNormal || x.defs != 1 || x.slot[0].v != s.v || x.slot[0].sub || x.partial || x.predicated() ||
+                    drop[j] || reads(x, d.v) || !dead_after(b, i, s.v, stop))
+                    continue;
+                bool other = false; // s read only by the copy since its def
+                for (uint32_t k = j + 1; k < i && !other; ++k) other = reads(L.code[k], s.v);
+                for (unsigned k = 1; k < kSlots && !other; ++k) other = x.slot[k].v == s.v;
+                if (other) continue;
+                x.slot[0] = Ref{d.v, d.sub, 0};
+                drop[i] = 1, touched[d.v] = 1, any = true;
+            } else if (results && L.vregs[s.v].size > 1 && scalar(d) && !mv.partial) { // result: uses of d read the component
+                // reads of d up to its next full write (renamed there too) or the block end, where d must be dead;
+                // the tuple unwritten meanwhile
+                const uint32_t end = lv.bstart[b + 1];
+                bool ok = true;
+                stop = end;
+                for (uint32_t k = i + 1; k < end && ok; ++k) {
+                    if (drop[k]) continue;
+                    const LInst& x = L.code[k];
+                    if (writes(x, d.v)) {
+                        stop = k;
+                        ok = !x.partial && !x.predicated() && !writes(x, s.v);
+                        break;
+                    }
+                    ok = !writes(x, s.v);
+                }
+                if (ok && stop == end) ok = !((lv.lout[b * lv.words + d.v / 32] >> (d.v % 32)) & 1);
+                if (!ok) continue;
+                for (uint32_t k = i + 1; k <= stop && k < end; ++k)
+                    for (unsigned sl = 0; sl < kSlots; ++sl) {
+                        Ref& r = L.code[k].slot[sl];
+                        if (r.v == d.v && !((L.code[k].defs >> sl) & 1)) r = Ref{s.v, static_cast<uint8_t>(s.sub + r.sub), r.half};
+                    }
+                drop[i] = 1, any = true;
+            }
+        }
+    if (!any) return nullptr;
+    size_t w = 0;
+    for (size_t i = 0; i < n; ++i)
+        if (!drop[i]) L.code[w++] = L.code[i];
+    if (!L.code.resize(w)) return "out of memory";
+    // The first write of a tuple whose arguments moved starts its value, the later ones keep the other components
+    for (LInst& in : L.code)
+        if ((in.defs & 1) && in.slot[0].v != kNoV && touched[in.slot[0].v] && in.kind == Kind::kNormal) {
+            in.partial = touched[in.slot[0].v] == 2 || in.partial;
+            if (touched[in.slot[0].v] == 1) in.partial = false, touched[in.slot[0].v] = 2;
+        }
+    return nullptr;
+}
+
 // "set $r cc a b; set $c # ne u32 $r 0" with $r dead after the test becomes "set $c # cc a b": the set results
 // are 0 / ~0, so the flags of either agree (Mesa nv50 emits the compare into $c directly)
 const char* fuse_conditions(Lir& L) {

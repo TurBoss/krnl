@@ -1314,7 +1314,7 @@ NVT_HDRS := gpu/drivers/nv-tesla/nvt.h gpu/drivers/nv-tesla/accel.h $(wildcard g
 	gpu/core/mem.h user/common/mem.h gpu/core/shader/ir.h gpu/core/pipe.h $(NVC_HDRS) user/common/ring_client.h user/common/shm_map.h
 
 # Render code shared by the Intel drivers, built for each of them
-INTEL_RENDER := render render_rect render_shadow render_ms render_pipe render_query render_fmt
+INTEL_RENDER := render render_rect render_shadow render_native render_ms render_pipe render_query render_fmt
 INTEL_RENDER_HDRS := gpu/drivers/intel-common/render.h gpu/drivers/common/shader_cache.h gpu/drivers/intel-common/render_state.h gpu/drivers/intel-common/render_compute.h gpu/drivers/intel-common/device.h gpu/drivers/intel-common/hang.h gpu/core/util/sw_fmt.h gpu/core/pipe.h gpu/drivers/intel-xe/eu/cg.h
 
 GEN6_OBJS := $(patsubst %,$(USER_DIR)/fb_gen6_%.o,driver gt gtt ring blt rcs display tiles crc render_gen render_state render_state60 render_compute render_compute60 layout watermark $(INTEL_RENDER)) $(USER_DIR)/fb_intel_io.o

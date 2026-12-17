@@ -103,6 +103,7 @@ struct ImageAccess {
     bool srgb = false, integer = false;
     bool atomic = true;             // a 32-bit integer format
     uint8_t bti = 0, surfaces = 1;  // binding table entries
+    bool tiled = false;             // a 2D surface with layers, addressed by texel
     uint8_t bytes = 0, skew = 0;    // raw buffers: texel size, 0 for typed ones, and the offset of the first texel
 };
 

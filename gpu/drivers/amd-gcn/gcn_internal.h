@@ -86,6 +86,7 @@ constexpr uintptr_t kRegGrphSurfOffY            = 0x6828;
 constexpr uintptr_t kRegGrphXStart              = 0x682C;
 constexpr uintptr_t kRegGrphYStart              = 0x6830;
 constexpr uintptr_t kRegGrphXEnd                = 0x6834;
+constexpr uint32_t  kGrphSurfaceUpdatePending   = 1u << 2; // GRPH_UPDATE (bit 8 is SURFACE_XDMA_PENDING_ENABLE)
 constexpr uintptr_t kRegGrphYEnd                = 0x6838;
 constexpr uintptr_t kRegGrphUpdate              = 0x6844;
 constexpr uintptr_t kRegGrphFlipControl         = 0x6848;
@@ -334,6 +335,7 @@ constexpr uint32_t  kCoherAll                   = kCoherTcActionEna | kCoherTcl1
 
 // EOP Event Types & Extra PM4 Opcodes
 constexpr uint32_t  kEventBottomOfPipeTs        = 40u;
+constexpr uint32_t  kEventCacheFlushAndInvTs    = 0x14u; // CB and DB flushed and invalidated at the end of the pipe
 constexpr uint32_t  kEventIdxEop                = 5u;
 constexpr uint32_t  kEventZpassDone             = 21u; // EVENT_INDEX 1: each RB writes its 64-bit sample count
 constexpr uint32_t  kPm4DrawIndex2              = 0x27u;
@@ -444,6 +446,7 @@ constexpr uint32_t  kGcnBufNumFloat             = 7u;
 constexpr uint32_t  kGcnDepthFmt16              = 1u; // Z_16
 constexpr uint32_t  kGcnDepthFmt24              = 2u; // Z_24
 constexpr uint32_t  kGcnDepthFmt32F             = 3u; // Z_32_FLOAT
+constexpr uint32_t  kGcnMaxRtDim                = 16384u; // PA_SC scissors and CB/DB surfaces
 constexpr uint32_t  kGcnDbTileModeIndex         = 5u; // 1D depth (amdgpu's tables): DB_Z_INFO TILE_MODE_INDEX, T#s
 constexpr uint32_t  kGcnTileModes = 32u, kGcnMacroTileModes = 16u; // GB_TILE_MODE0..31, GB_MACROTILE_MODE0..15
 
@@ -673,6 +676,7 @@ constexpr size_t    kMaxDynPsCache              = 64u;
 constexpr uint32_t  kWbRptrIdx                  = 0u;
 constexpr uint32_t  kWbFenceIdx                 = 16u;
 constexpr uint32_t  kWbIhWptrIdx                = 32u;
+constexpr uint32_t  kWbFlipIdx                  = 48u; // EOP fence of the frame a ring flip shows
 
 struct GcnPipeShader;
 // VS vertex table: 16 V#s, then per location the instance divisor {enabled, m, s1, s2} (gcn_vtx_divisor)
@@ -790,6 +794,17 @@ struct GcnDev {
     uint32_t     fence_wptr = 0; // ring_wptr after the newest fence: work past it completes with fence_seq + 1
     uint32_t     ring_work = 0;  // changes with every dword of work, see FbDev::hw_work
     uint32_t     reset_count = 0;
+    char         ops[32] = {}; // the last pipe operations (gcn_op), shown with lost=
+    uint32_t     nops = 0;
+    // Registers at the last ring timeout, for /dev/fb0/ctl (lost=)
+    struct {
+        uint32_t grbm = 0, grbm2 = 0, cp_stat = 0, sh = 0, rptr = 0, wptr = 0, pkt = 0, done = 0, wait = 0;
+        char where = 0; // s: ring space, i: idle fence
+        char ops[32] = {};  // GcnDev::ops then, oldest first from nops
+        char draw[256] = {}; // GcnDev::dbg_last then
+        uint32_t tex[24] = {}; // GcnDev::dbg_tex then
+        uint32_t nops = 0;
+    } lost;
     bool         ring_ready = false;
     bool         shaders_inited = false;
     bool         pipeline_inited = false;
@@ -867,6 +882,23 @@ struct GcnDev {
     // SPI_TMPRING_SIZE scratch ring from vram_take: waves * wave_bytes
     uint64_t     scratch_off = 0u;
     uint32_t     scratch_wave_bytes = 0u, scratch_waves = 0u;
+    uint32_t     num_cu = 0u; // active compute units (gcn_count_cus)
+    uint32_t     scratch_cap = 0u; // debug (set scratch_waves N in /dev/fb0/ctl): at most N waves, 0 = computed
+    bool         scratch_even = false; // debug (set scratch_even 1): WAVESIZE without the odd extra KiB
+    bool         dbg_sync = false; // debug (set sync 1): wait for the GPU after every draw
+    bool         dbg_cpu_flip = false; // debug (set cpu_flip 1): vsync flips wait on the CPU, not in the ring
+    uint32_t     flip_seq = 0u, cp_flips = 0u;
+    bool         dbg_novsync = false; // debug (set novsync 1): every flip immediate
+    // debug (set trace 1): the context registers of the ring, and per draw those of DB, CB0 and MSAA (trace= in ctl)
+    bool         dbg_trace = false;
+    uint32_t     trace_parsed = 0u, trace_next = 0u;
+    gpu::Vec<uint32_t> trace_ctx, trace_log;
+    gpu::Vec<uint64_t> trace_vb; // with trace: vertex ranges of the draws, summed again for ctl (vbnow=)
+    gpu::Vec<char> trace_ops; // with trace: 2D and pipe copies, blits and uploads, each with its result
+    bool         dbg_nobc = false; // debug (set tex_nobc 1): compressed textures sample as 32-bit block channels
+    char         dbg_last[256] = {}; // the last draw's state, shown with lost=
+    uint32_t     dbg_tex[24] = {};   // the FS T# and S# of units 0 and 1 then
+    gpu::Vec<uint32_t> dbg_fs, lost_fs; // with sync: the last draw's FS code, and that at the timeout (fscode=)
     // Query slots (gcn_pipe.cc): pages, free slots, those of destroyed queries the GPU may still write, the next fence
     gpu::Vec<uint64_t>  qfree;
     gpu::Vec<uint64_t>  qpages; // VRAM pages of the slots
@@ -894,6 +926,7 @@ struct GcnDev {
 
 // --- Shared Driver Helpers (implemented in driver.cc) ---
 void     gcn_hdp_flush(const GcnDev* d);
+inline void gcn_op(GcnDev* d, char c) { d->ops[d->nops++ % sizeof(d->ops)] = c; }
 void     gcn_ring_emit(GcnDev* d, uint32_t dw);
 void     gcn_ring_commit(GcnDev* d);
 bool     gcn_ring_wait_space(GcnDev* d, uint32_t dwords);
@@ -968,6 +1001,8 @@ bool gcn_ms_layout(const GcnDev* d, gpu::pipe::PipeFmt fmt, uint32_t samples, ui
 const char* gcn_gart_init(GcnDev* d, uint64_t want);
 // CPU view of [off, off + bytes) in VRAM or one system map, nullptr otherwise
 volatile uint8_t* gcn_mem_cpu(const GcnDev* d, uint64_t off, uint64_t bytes);
+// With the debug setting trace: one operation of the op log (ops= in ctl), name and values; ok: drawn, else refused
+void gcn_trace_op(GcnDev* d, const char* name, const uint32_t* v, uint32_t n, bool ok);
 // [off, off + bytes) lies in VRAM or one system map
 bool     gcn_mem_gpu(const GcnDev* d, uint64_t off, uint64_t bytes);
 

@@ -127,8 +127,8 @@ void fill_rss(uint32_t* p, const HwSurf& h, bool rt) {
         return;
     }
     r.TileMode = h.tiled_y ? RENDER_SURFACE_STATE::YMAJOR : RENDER_SURFACE_STATE::LINEAR;
-    r.SurfaceHorizontalAlignment = RENDER_SURFACE_STATE::HALIGN_4;
-    r.SurfaceVerticalAlignment = RENDER_SURFACE_STATE::VALIGN_4;
+    r.SurfaceHorizontalAlignment = static_cast<uint32_t>(__builtin_ctz(h.halign)) - 1; // HALIGN_4 is 1, 8 and 16 follow
+    r.SurfaceVerticalAlignment = static_cast<uint32_t>(__builtin_ctz(h.valign)) - 1;
     r.Width = h.width - 1, r.Height = h.height - 1;
     r.SurfacePitch = h.type == kSurftype1D ? 0 : h.pitch - 1; // ignored for 1D
     r.SurfaceQPitch = h.qpitch >> 2;
@@ -939,6 +939,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
             db.Width = s.depth.width - 1, db.Height = s.depth.height - 1, db.SurfacePitch = s.depth.pitch - 1;
             db.SurfaceBaseAddress = s.depth.addr, db.DepthWriteEnable = true;
             db.Depth = db.RenderTargetViewExtent = s.depth.depth - 1, db.SurfaceQPitch = s.depth.qpitch >> 2;
+            db.LOD = s.depth.lod, db.MinimumArrayElement = s.depth.layer;
         } else {
             db.SurfaceType = T3DSTATE_DEPTH_BUFFER::SURFTYPE_NULL, db.SurfaceFormat = T3DSTATE_DEPTH_BUFFER::D32_FLOAT;
         }
@@ -950,6 +951,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
             sb.Width = s.stencil.width - 1, sb.Height = s.stencil.height - 1, sb.SurfacePitch = s.stencil.pitch - 1;
             sb.SurfaceBaseAddress = s.stencil.addr, sb.MOCS = kMocs;
             sb.Depth = sb.RenderTargetViewExtent = s.stencil.depth - 1, sb.SurfaceQPitch = s.stencil.qpitch >> 2;
+            sb.SurfLOD = s.stencil.lod, sb.MinimumArrayElement = s.stencil.layer;
         } else {
             sb.SurfaceType = T3DSTATE_STENCIL_BUFFER::SURFTYPE_NULL;
         }

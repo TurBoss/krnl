@@ -208,6 +208,9 @@ struct PipeClient {
     bool sw_draw = false; // resolved draw runs in software on mapped VRAM (shader beyond the hardware)
     const char* sw_why = nullptr; // why, for a hardware driver
     bool tex_views = false; // resolved textures use views or unnormalized samplers
+    uint32_t cb_set[pipe::kStages] = {};  // st.cb entries resolve_stage may have filled
+    uint64_t tex_set[pipe::kStages] = {}; // st.tex entries it may have filled
+    static_assert(pipe::kMaxUnits < 64 && pipe::kMaxCbufs <= 32, "the masks of cb_set, tex_set and resolve_stage");
     Vec<ShaderObj> shaders;
     Vec<PassControl> pass;
     uint32_t vs_id = 0, fs_id = 0, gs_id = 0, tcs_id = 0, tes_id = 0;
@@ -473,15 +476,26 @@ bool bo_driver_zs(const fb::FbDev* dev, const BoView& v, const PipeClient* pc) {
     return zb && zb <= v.size;
 }
 
-bool bo_read_zs(fb::FbDev* dev, const BoView& v, const pipe::Rect& r, uint32_t* out) {
-    if (!dev->pipe_tex_read || !v.in_vram) return false;
+bool bo_driver_layout(const fb::FbDev* dev, const BoView& v, const PipeClient* pc) {
+    return bo_driver_zs(dev, v, pc) || (v.tex.driver_layout && (hw_mode(dev) || pipe_is_fixed(pc)));
+}
+
+// A BO in the driver's layout as the texture hooks take it, also a depth buffer without a typed texture
+static pipe::Texture driver_texture(const BoView& v) {
     pipe::Texture t = v.tex;
     if (t.fmt == PipeFmt::kNone) t.fmt = legacy_fmt(v), t.width = v.width, t.height = v.height, t.pitch = v.pitch, t.driver_zs = true;
     t.mem = {v.vram, v.size};
+    return t;
+}
+
+bool bo_read_zs(fb::FbDev* dev, const BoView& v, const pipe::Rect& r, uint32_t* out, uint32_t level) {
+    if (!dev->pipe_tex_read || !v.in_vram) return false;
+    const pipe::Texture t = driver_texture(v);
     const uint32_t cpp = pipe::fmt_info(t.fmt).bytes;
-    if (cpp > 4 || !dev->pipe_tex_read(dev, t, 0, 0, r.x, r.y, r.w, r.h, out)) return false;
+    if ((cpp != 2 && cpp % 4) || t.samples > 1 || level >= t.levels || !dev->pipe_tex_read(dev, t, level, 0, r.x, r.y, r.w, r.h, out))
+        return false;
     const auto* b = reinterpret_cast<const uint8_t*>(out);
-    for (size_t i = size_t{r.w} * r.h; i-- > 0;) // in place, from the end as 16 bits grow
+    for (size_t i = size_t{r.w} * r.h * (cpp > 4 ? cpp / 4 : 1); i-- > 0;) // in place, from the end as 16 bits grow
         out[i] = cpp == 2 ? uint32_t{b[i * 2]} | uint32_t{b[i * 2 + 1]} << 8 : abi::rd_le32(b + i * 4);
     return true;
 }
@@ -537,7 +551,11 @@ int32_t resolve_stage(fb::FbDev* dev, PipeClient& pc, uint32_t pid, uint32_t s, 
         for (const shader::Sampler& sm : mod->samplers)
             if (sm.unit < pipe::kMaxUnits) tex_used |= uint64_t{1} << sm.unit;
     }
-    for (uint32_t b = 0; b < pipe::kMaxCbufs; ++b) {
+    // Entries resolved before are cleared, the used ones filled: the others are still empty
+    const uint32_t cb_visit = pc.cb_set[s] | cb_used;
+    pc.cb_set[s] = cb_visit;
+    for (uint32_t left = cb_visit; left; left &= left - 1) {
+        const auto b = static_cast<uint32_t>(__builtin_ctz(left));
         pipe::CBuf& c = st.cb[s][b];
         c = {};
         const CbBind& cb = pc.cb[s][b];
@@ -551,7 +569,12 @@ int32_t resolve_stage(fb::FbDev* dev, PipeClient& pc, uint32_t pid, uint32_t s, 
             c.cpu = pc.cb_data[s][b].data(), c.bytes = static_cast<uint32_t>(pc.cb_data[s][b].size());
         }
     }
-    for (uint32_t u = 0; u < pipe::kMaxUnits; ++u) {
+    pc.cb_set[s] = cb_used;
+    tex_used &= (uint64_t{1} << pipe::kMaxUnits) - 1;
+    const uint64_t tex_visit = pc.tex_set[s] | tex_used;
+    pc.tex_set[s] = tex_visit;
+    for (uint64_t left = tex_visit; left; left &= left - 1) {
+        const auto u = static_cast<uint32_t>(__builtin_ctzll(left));
         pipe::TexBinding& tb = st.tex[s][u];
         const TexBind& b = pc.tex[s][u];
         tb.tex = {};
@@ -596,6 +619,7 @@ int32_t resolve_stage(fb::FbDev* dev, PipeClient& pc, uint32_t pid, uint32_t s, 
         tb.tex.base_level = b.base < v.tex.levels ? b.base : v.tex.levels - 1;
         tb.tex.max_level = b.max < v.tex.levels - 1 ? b.max : v.tex.levels - 1;
     }
+    pc.tex_set[s] = tex_used;
     if (s == pipe::kStageCs) return 0;
     for (pipe::Mem& m : st.gfx_sbuf[s]) m = {};
     if (mod)
@@ -1109,12 +1133,10 @@ int32_t tex_copy_buffer(fb::FbDev* dev, uint32_t pid, TexCopy& c, uint32_t& budg
     if (boff > bv.size || span > bv.size - boff || bv.tiled()) return abi::kErrInval;
     if (tv.tiled()) return color_copy_buffer(dev, tv, bv, c, budget, {x, y, w, h}, boff, row_bytes, to_buf);
     const uint64_t pitch = typed ? uint64_t{(lw + bw - 1) / bw} * fi.bytes : tv.pitch;
-    const bool own = hw_mode(dev) && (typed ? tv.tex.driver_layout || tv.tex.driver_zs : bo_driver_zs(dev, tv));
+    const bool own = hw_mode(dev) && bo_driver_layout(dev, tv);
     const bool read = to_buf || aspect; // aspect writes keep the other bits
-    if (own) {
-        // depth renderbuffers have no texture for the driver hooks
-        if (!typed || !tv.in_vram || (!to_buf && !dev->pipe_tex_write) || (read && !dev->pipe_tex_read)) return abi::kErrNotImpl;
-    }
+    const pipe::Texture tt = own ? driver_texture(tv) : pipe::Texture{};
+    if (own && !tv.in_vram) return abi::kErrNotImpl;
     auto buf_at = [&](uint32_t l, uint32_t r) { return boff + uint64_t{l} * layer_bytes + uint64_t{r} * row_bytes; };
     auto tex_at = [&](uint32_t l, uint32_t r) {
         return (typed ? pipe::linear_offset(tv.tex, level, layer + l) : 0) + (uint64_t{y / bw} + r) * pitch + uint64_t{x / bw} * fi.bytes;
@@ -1127,13 +1149,15 @@ int32_t tex_copy_buffer(fb::FbDev* dev, uint32_t pid, TexCopy& c, uint32_t& budg
                 break;
         }
     }
+    if (own && bv.in_vram && dev->pipe_tex_copy && !c.row)
+        while (c.layer < layers && dev->pipe_tex_copy(dev, tt, level, layer + c.layer, {x, y, w, h}, aspect, bv.vram + buf_at(c.layer, 0), row_bytes, to_buf))
+            ++c.layer;
     if (c.layer == layers) return 0;
+    if (own && ((!to_buf && !dev->pipe_tex_write) || (read && !dev->pipe_tex_read))) return abi::kErrNotImpl;
     if ((tv.in_vram || bv.in_vram) && dev->hw_wait_idle) dev->hw_wait_idle(dev);
     constexpr uint32_t kUnit = 64; // bytes that count as one vertex
     const uint32_t cost = (trow + kUnit - 1) / kUnit;
     Vec<uint8_t> packed; // driver layout: whole texel rows go through the driver
-    pipe::Texture tt = tv.tex;
-    tt.mem = {tv.vram, tv.size};
     while (c.layer < layers) {
         if (!budget) return kPipeMore;
         const uint32_t most = budget / cost ? budget / cost : 1, l = c.layer, r0 = c.row;
@@ -2260,7 +2284,10 @@ int32_t pipe_query_result(fb::FbDev* dev, PipeClient& pc, uint32_t id, bool wait
     const QueryObj* q = find_query(pc, id);
     if (!q || q->active) return abi::kErrInval;
     uint64_t hw = 0;
-    const fb::QueryState s = q->hw && hw_queries(dev) ? dev->pipe_query_result(dev, q->hw, wait, hw) : fb::QueryState::kReady;
+    // A lost device keeps at most pipe_query_result of its query hooks
+    const fb::QueryState s = !q->hw                 ? fb::QueryState::kReady
+                             : dev->pipe_query_result ? dev->pipe_query_result(dev, q->hw, wait, hw)
+                                                      : fb::QueryState::kLost;
     if (s == fb::QueryState::kPending) return wait ? abi::kErrIo : 0;
     bool lost = q->lost || s == fb::QueryState::kLost;
     if (s == fb::QueryState::kLost && pc.losses) {

@@ -3496,6 +3496,14 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
     g.edge(last, endb);
     for (uint32_t b : g.rets) g.edge(b, endb);
     if (g.has_kill_or_ret) g.sop1(kSMovB64, H(kExec), R(g.r_live));
+    if (g.fs && out_meta.uses_kill) { // all lanes killed: the NULL export with DONE and EXEC 0, as LLVM and ACO
+        const uint32_t live = g.new_label();
+        g.branch(kPExecnz, live);
+        const Opd v[4] = {};
+        g.exp(9u, v, 0x0, kFVm | kFDone);
+        g.sopp(kPEnd);
+        g.place_label(live);
+    }
 
     // Exports. ES: the outputs the GS reads to their ESGS slots, k * 16 + c * 4 in a V# swizzled across the lanes
     // at the es2gs offset (radeonsi gfx6 layout); GS: GS_DONE
@@ -3678,7 +3686,10 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
             const Opd pv[4] = {lo, hi, {}, {}};
             g.exp(e.target, pv, 0xF, static_cast<uint16_t>(fl | kFCompr));
         };
-        if (depth_idx >= 0 || mask_idx >= 0) { // MRTZ: depth in R, the sample mask in B (SPI_SHADER_32_ABGR)
+        if (depth_idx < 0 && mask_idx >= 0) { // MRTZ of the sample mask alone: UINT16_ABGR, B in vsrc1 (radeonsi)
+            const Opd v[4] = {{}, R(g.io_reg(g.out_vr, static_cast<uint32_t>(mask_idx), 0)), {}, {}};
+            g.exp(8u, v, 0xC, static_cast<uint16_t>(kFVm | kFCompr | (exps.empty() ? kFDone : 0)));
+        } else if (depth_idx >= 0 || mask_idx >= 0) { // MRTZ: depth in R, the sample mask in B (SPI_SHADER_32_ABGR)
             Opd v[4] = {};
             if (depth_idx >= 0) v[0] = R(g.io_reg(g.out_vr, static_cast<uint32_t>(depth_idx), 0));
             if (mask_idx >= 0) v[2] = R(g.io_reg(g.out_vr, static_cast<uint32_t>(mask_idx), 0));

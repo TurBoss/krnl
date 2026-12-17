@@ -25,7 +25,7 @@ uint8_t* vram() { return reinterpret_cast<uint8_t*>(g_vram.data()); }
 fb::FbDev g_card;
 bool g_own_layout;            // the driver keeps textures inverted
 uint64_t g_read;              // bytes by hw_read_rect
-int g_linear, g_rows, g_refuse; // refuse: calls of the copy hooks that succeed before one fails, -1: none fails
+int g_linear, g_rows, g_own, g_refuse; // refuse: calls of the copy hooks that succeed before one fails, -1: none fails
 
 bool refused() { return g_refuse >= 0 && g_refuse-- == 0; }
 
@@ -95,7 +95,8 @@ bool check_bo(const abi::DrmResp& b) {
     return ok;
 }
 
-enum Mode { kDriver, kRefusing, kCpu, kOwnLayout };
+enum Mode { kDriver, kRefusing, kCpu, kOwnLayout, kOwnCopy, kOwnRefusing };
+constexpr bool own(Mode m) { return m >= kOwnLayout; }
 
 // One random region against a copy byte by byte
 void random_copy(Client& c, std::mt19937& rng, Mode mode) {
@@ -122,7 +123,7 @@ void random_copy(Client& c, std::mt19937& rng, Mode mode) {
     std::vector<uint8_t> tex(img.size), mem(bytes);
     for (uint8_t& v : tex) v = static_cast<uint8_t>(rng());
     for (uint8_t& v : mem) v = static_cast<uint8_t>(rng());
-    const uint8_t flip = mode == kOwnLayout ? 0xff : 0;
+    const uint8_t flip = own(mode) ? 0xff : 0;
     for (size_t i = 0; i < tex.size(); ++i) t[i] = tex[i] ^ flip;
     memcpy(b, mem.data(), bytes);
     const uint32_t pitch = (lw + bw - 1) / bw * fi.bytes;
@@ -137,7 +138,7 @@ void random_copy(Client& c, std::mt19937& rng, Mode mode) {
                     if (to_buf) m = none ? 0 : v;
                     else if (!none) v = m;
                 }
-    g_refuse = mode == kRefusing ? static_cast<int>(up_to(1)) : -1;
+    g_refuse = mode == kRefusing || mode == kOwnRefusing ? static_cast<int>(up_to(1)) : -1;
     const int32_t rc = c.call(c.stream({(to_buf ? abi::kPipeCopyToBuffer : 0) | aspect, img.bo.handle, level, layer, x, y, w, h, n,
                                         buf.handle, off, row_bytes, layer_bytes}));
     bool ok = rc >= 0 && !memcmp(b, mem.data(), bytes);
@@ -187,9 +188,93 @@ void reads(Client& c, std::mt19937& rng) {
     c.close(buf.handle);
 }
 
+// Rows of a region of an inverted texture
+template <typename Fn> bool own_rows(const P::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h, Fn fn) {
+    const P::FmtInfo& fi = P::fmt_info(t.fmt);
+    const uint32_t bw = fi.compressed ? 4 : 1, lw = t.width >> level ? t.width >> level : 1, row = (w + bw - 1) / bw * fi.bytes;
+    const uint64_t pitch = t.pitch ? t.pitch : (lw + bw - 1) / bw * fi.bytes;
+    for (uint32_t r = 0; r < (h + bw - 1) / bw; ++r) {
+        uint8_t* at = vram() + t.mem.vram + P::linear_offset(t, level, layer) + (y / bw + r) * pitch + x / bw * fi.bytes;
+        for (uint32_t i = 0; i < row; ++i) fn(at[i], size_t{r} * row + i);
+    }
+    return true;
+}
+
+bool tex_copy(fb::FbDev*, const P::Texture& t, uint32_t level, uint32_t layer, const P::Rect& r, uint32_t aspect, uint64_t at, uint32_t pitch, bool to_mem) {
+    if (refused()) return false;
+    const P::FmtInfo& fi = P::fmt_info(t.fmt);
+    const uint32_t bw = fi.compressed ? 4 : 1, cols = (r.w + bw - 1) / bw, skip = aspect == abi::kPipeCopyStencil ? 3 : 0;
+    const uint32_t tb = aspect == abi::kPipeCopyStencil ? 1 : fi.bytes;
+    return ++g_own, own_rows(t, level, layer, r.x, r.y, r.w, r.h, [&](uint8_t& v, size_t i) {
+        const uint32_t k = static_cast<uint32_t>(i % fi.bytes);
+        if (k < skip || k >= skip + tb) return;
+        uint8_t& m = vram()[at + i / (size_t{cols} * fi.bytes) * pitch + i / fi.bytes % cols * tb + k - skip];
+        const bool none = aspect == abi::kPipeCopyDepth && k == 3;
+        if (to_mem) m = none ? 0 : static_cast<uint8_t>(~v);
+        else if (!none) v = static_cast<uint8_t>(~m);
+    });
+}
+
+abi::DrmReq read_pixels(const Client& c, uint32_t handle, uint32_t level, const P::Rect& r) {
+    abi::DrmReq q{};
+    q.op = static_cast<uint32_t>(abi::DrmOp::kReadPixels), q.handle = handle, q.levels = level;
+    q.x = r.x, q.y = r.y, q.width = r.w, q.height = r.h, q.cs_shm_id = c.shm, q.cs_shm_off = 4096;
+    return q;
+}
+
+P::Rect part(std::mt19937& rng, uint32_t w, uint32_t h) {
+    const auto x = static_cast<uint32_t>(rng() % w), y = static_cast<uint32_t>(rng() % h);
+    return {x, y, 1 + static_cast<uint32_t>(rng() % (w - x)), 1 + static_cast<uint32_t>(rng() % (h - y))};
+}
+
+// Reads of a level of a texture in the driver's layout
+void pixels(Client& c, std::mt19937& rng) {
+    constexpr PipeFmt kFmts[] = {PipeFmt::kR16Float, PipeFmt::kB8G8R8A8Unorm, PipeFmt::kR32G32Uint, PipeFmt::kR32G32B32A32Float, PipeFmt::kZ24UnormS8Uint};
+    const PipeFmt f = kFmts[rng() % std::size(kFmts)];
+    const Image img = image(c, f, 40 + static_cast<uint32_t>(rng() % 90), 40 + static_cast<uint32_t>(rng() % 90), 1, 3);
+    if (!check_bo(img.bo)) return;
+    for (uint64_t i = 0; i < img.size; ++i) vram()[img.bo.vram_off + i] = static_cast<uint8_t>(rng());
+    const uint32_t level = static_cast<uint32_t>(rng() % 3), bytes = P::fmt_info(f).bytes, out = bytes < 4 ? 4 : bytes;
+    const uint32_t lw = img.t.width >> level;
+    const P::Rect r = part(rng, lw, img.t.height >> level);
+    bool ok = c.call(read_pixels(c, img.bo.handle, level, r)) >= 0;
+    for (uint32_t y = 0; y < r.h; ++y)
+        for (uint32_t x = 0; x < r.w; ++x)
+            for (uint32_t k = 0; k < out; ++k) {
+                const uint8_t v = vram()[img.bo.vram_off + P::linear_offset(img.t, level, 0) + ((r.y + y) * uint64_t{lw} + r.x + x) * bytes + k];
+                ok &= c.mem()[4096 + (size_t{y} * r.w + x) * out + k] == (k < bytes ? static_cast<uint8_t>(~v) : 0);
+            }
+    check(ok, "pixels of a texture in the driver's layout");
+    c.close(img.bo.handle);
+}
+
+// Depth buffers of windows have no typed texture
+void depth_buffer(Client& c, std::mt19937& rng) {
+    const bool z16 = rng() & 1, to_buf = rng() & 1;
+    const uint32_t w = 30 + static_cast<uint32_t>(rng() % 60), h = 20 + static_cast<uint32_t>(rng() % 60), bytes = z16 ? 2 : 4;
+    abi::DrmReq q{};
+    q.flags = (z16 ? abi::kGemFlagDepth : abi::kGemFlagDepth24S8) | abi::kGemFlagVram, q.width = w, q.height = h;
+    const abi::DrmResp zs = c.create(q), buf = buffer(c, w * h * bytes);
+    if (!check_bo(zs) || !check_bo(buf)) return;
+    uint8_t *z = vram() + zs.vram_off, *b = vram() + buf.vram_off;
+    for (uint32_t i = 0; i < w * h * bytes; ++i) z[i] = static_cast<uint8_t>(rng()), b[i] = static_cast<uint8_t>(rng());
+    const P::Rect r = part(rng, w, h);
+    g_refuse = -1;
+    bool ok = c.call(c.stream({to_buf ? abi::kPipeCopyToBuffer : 0, zs.handle, 0, 0, r.x, r.y, r.w, r.h, 1, buf.handle, 0, r.w * bytes, r.w * r.h * bytes})) >= 0;
+    for (uint32_t y = 0; y < r.h; ++y)
+        for (uint32_t i = 0; i < r.w * bytes; ++i) ok &= b[size_t{y} * r.w * bytes + i] == static_cast<uint8_t>(~z[(size_t{r.y + y} * w + r.x) * bytes + i]);
+    check(ok, "copy of a depth buffer");
+    ok = c.call(read_pixels(c, zs.handle, 0, r)) >= 0;
+    for (uint32_t i = 0; i < r.w * r.h; ++i)
+        for (uint32_t k = 0; k < 4; ++k) ok &= c.mem()[4096 + i * 4 + k] == (k < bytes ? static_cast<uint8_t>(~z[(size_t{r.y + i / r.w} * w + r.x + i % r.w) * bytes + k]) : 0);
+    check(ok, "pixels of a depth buffer");
+    c.close(zs.handle), c.close(buf.handle);
+}
+
 void set_mode(Mode m) {
     const bool gpu = m == kDriver || m == kRefusing;
-    g_own_layout = m == kOwnLayout;
+    g_own_layout = own(m);
+    g_card.pipe_tex_copy = m < kOwnCopy ? nullptr : tex_copy;
     g_card.pipe_copy = !gpu ? nullptr : [](fb::FbDev*, uint64_t d, uint64_t s, uint64_t n) {
         if (refused()) return false;
         return ++g_linear, memcpy(vram() + d, vram() + s, n), true;
@@ -199,17 +284,6 @@ void set_mode(Mode m) {
         for (uint32_t r = 0; r < rows; ++r) memcpy(vram() + d + r * dp, vram() + s + r * sp, row);
         return ++g_rows, true;
     };
-}
-
-// Rows of a region of an inverted texture
-template <typename Fn> bool own_rows(const P::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h, Fn fn) {
-    const P::FmtInfo& fi = P::fmt_info(t.fmt);
-    const uint32_t bw = fi.compressed ? 4 : 1, lw = t.width >> level ? t.width >> level : 1, row = (w + bw - 1) / bw * fi.bytes;
-    for (uint32_t r = 0; r < (h + bw - 1) / bw; ++r) {
-        uint8_t* at = vram() + t.mem.vram + P::linear_offset(t, level, layer) + (y / bw + r) * uint64_t{(lw + bw - 1) / bw * fi.bytes} + x / bw * fi.bytes;
-        for (uint32_t i = 0; i < row; ++i) fn(at[i], size_t{r} * row + i);
-    }
-    return true;
 }
 
 } // namespace
@@ -227,6 +301,7 @@ fb::FbDev* fb::probe_fb(abi::IoRing&) {
     d.pipe_tex_size = [](fb::FbDev*, const P::Texture& t) {
         return g_own_layout ? P::linear_size(t.fmt, t.target, t.width, t.height, t.depth, t.levels) : 0;
     };
+    d.pipe_zs_size = [](fb::FbDev*, PipeFmt, uint32_t, uint32_t h, uint32_t pitch) { return g_own_layout ? uint64_t{pitch} * h : 0; };
     d.pipe_tex_write = [](fb::FbDev*, const P::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const void* p) {
         return own_rows(t, level, layer, x, y, w, h, [&](uint8_t& v, size_t i) { v = ~static_cast<const uint8_t*>(p)[i]; });
     };
@@ -240,12 +315,15 @@ int main() {
     std::thread(server_main, 0).detach();
     std::mt19937 rng(1);
     Client c(10);
-    for (const Mode m : {kDriver, kRefusing, kCpu, kOwnLayout}) {
+    for (const Mode m : {kDriver, kRefusing, kCpu, kOwnLayout, kOwnCopy, kOwnRefusing}) {
         const int copies = g_linear, rows = g_rows;
         set_mode(m);
         for (int i = 0; i < 400; ++i) random_copy(c, rng, m);
         if (m == kDriver) check(g_linear > copies && g_rows > rows, "the driver copied");
         if (m == kCpu || m == kOwnLayout) turns(m);
+        if (m == kOwnCopy) check(g_own >= 400, "the driver copied its own layout");
+        if (own(m))
+            for (int i = 0; i < 60; ++i) pixels(c, rng), depth_buffer(c, rng);
     }
     reads(c, rng);
     printf("copy_test: %d checks, %d failed, %d + %d copies by the driver\n", g_checks, g_failed, g_linear, g_rows);
