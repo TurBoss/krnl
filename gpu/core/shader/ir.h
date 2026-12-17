@@ -67,7 +67,8 @@ struct Dst {
     X(Nop, 0, kCtl) X(Mov, 1, kAny) X(Sel, 3, kAny) /* dst = s0 != 0 ? s1 : s2 */                                      \
     X(Add, 2, kF) X(Mul, 2, kF) X(Mad, 3, kF) X(Div, 2, kF) X(Dp2, 2, kF) X(Dp3, 2, kF) X(Dp4, 2, kF)                  \
     X(Min, 2, kF) X(Max, 2, kF) X(Rcp, 1, kF) X(Rsq, 1, kF) X(Sqrt, 1, kF) X(Exp2, 1, kF) X(Log2, 1, kF)               \
-    X(Pow, 2, kF) X(Sin, 1, kF) X(Cos, 1, kF) X(Floor, 1, kF) X(Ceil, 1, kF) X(Fract, 1, kF) X(Trunc, 1, kF)           \
+    X(Pow, 2, kF) /* undefined for x < 0 and for x = 0, y <= 0 */ X(Sin, 1, kF) X(Cos, 1, kF) X(Floor, 1, kF)          \
+    X(Ceil, 1, kF) X(Fract, 1, kF) /* x - floor(x): 1.0 for tiny negative x */ X(Trunc, 1, kF)                          \
     X(Round, 1, kF) /* half to even */ X(Sign, 1, kF) X(Ddx, 1, kF) X(Ddy, 1, kF)                                      \
     X(Slt, 2, kF) X(Sle, 2, kF) X(Seq, 2, kF) X(Sne, 2, kF) X(Sge, 2, kF) X(Sgt, 2, kF) /* -> bool */                  \
     X(IAdd, 2, kI) X(ISub, 2, kI) X(IMul, 2, kI) X(INeg, 1, kI) X(IAbs, 1, kI) X(IMin, 2, kI) X(IMax, 2, kI)           \
@@ -75,7 +76,8 @@ struct Dst {
     X(Shl, 2, kI) X(IShr, 2, kI) X(UShr, 2, kI) /* shift count & 31 */                                                 \
     X(And, 2, kI) X(Or, 2, kI) X(Xor, 2, kI) X(Not, 1, kI)                                                             \
     X(ILt, 2, kI) X(IGe, 2, kI) X(IEq, 2, kI) X(INe, 2, kI) X(ULt, 2, kI) X(UGe, 2, kI) /* -> bool */                  \
-    X(I2F, 1, kI) X(U2F, 1, kI) X(F2I, 1, kI) X(F2U, 1, kI) /* saturating, NaN -> 0 */                                 \
+    /* F2I / F2U saturate; NaN gives one unspecified value for each execution, so that all uses of the result see the same one */ \
+    X(I2F, 1, kI) X(U2F, 1, kI) X(F2I, 1, kI) X(F2U, 1, kI)                                                            \
     X(Tex, 1, kTex) X(Txb, 2, kTex) X(Txl, 2, kTex) X(Txp, 1, kTex) X(Txd, 3, kTex) X(Txf, 2, kTex) X(Txs, 1, kTex)   \
     X(If, 1, kCtl) X(Else, 0, kCtl) X(EndIf, 0, kCtl) X(Loop, 0, kCtl) X(EndLoop, 0, kCtl) X(Break, 0, kCtl)           \
     X(Cont, 0, kCtl) X(Kill, 1, kCtl) /* discard if s0.x != 0, or always when s0 is kNone */ X(Ret, 0, kCtl)           \
