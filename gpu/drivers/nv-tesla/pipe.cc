@@ -3858,34 +3858,6 @@ bool tex_slice(const Device& d, const P::Texture& t, uint32_t level, uint32_t la
     return true;
 }
 
-// Byte offset of (xb bytes, y) in a block-linear slice: GOBs of 64 bytes x 4 rows, stacked 1 << ty high per block
-inline uint64_t bl_byte(uint32_t xb, uint32_t y, uint32_t pitch, uint32_t tile) {
-    const uint32_t ty = tile >> 4 & 0xf, bh = 4u << ty;
-    return (uint64_t{y / bh} * (pitch / 64) + xb / 64) * (256u << ty) + (y % bh) / 4 * 256 + (y % 4) * 64 + xb % 64;
-}
-
-// Small writes to a level nothing on the GPU still accesses: CPU stores in GOB order through BAR1 (as pipe_write)
-bool tex_write_bar1(Device& d, const BlSlice& o, uint64_t vram, uint32_t xb, uint32_t y, uint32_t row, uint32_t h,
-                    const uint8_t* src) {
-    volatile uint8_t* base = d.bar1 + vram + o.off;
-    for (uint32_t r = 0; r < h; ++r, src += row)
-        for (uint32_t i = 0; i < row;) {
-            const uint32_t x = xb + i, n = 64 - x % 64 < row - i ? 64 - x % 64 : row - i;
-            volatile uint8_t* p = base + bl_byte(x, y + r, o.pitch, o.tile);
-            uint32_t k = 0;
-            for (; k + 4 <= n && !(x & 3); k += 4) {
-                uint32_t w;
-                __builtin_memcpy(&w, src + i + k, 4);
-                *reinterpret_cast<volatile uint32_t*>(p + k) = w;
-            }
-            for (; k < n; ++k) p[k] = src[i + k];
-            i += n;
-        }
-    ++d.stage.stats.tex_bar1;
-    ctx(d).mem_dirty = true;
-    return true;
-}
-
 // Rows staged in the streaming ring, then copied by the 2D engine into the block-linear slice (as mip_chain).
 bool pipe_tex_write(FbDev* self, const P::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y,
                     uint32_t w, uint32_t h, const void* data) {
@@ -3901,12 +3873,6 @@ bool pipe_tex_write(FbDev* self, const P::Texture& t, uint32_t level, uint32_t l
     const auto* src = static_cast<const uint8_t*>(data);
     // depth goes on M2MF, the 2D engine traps in ZF32_X24S8 pages (zeta_m2mf)
     const bool zeta = zeta_fmt(t.fmt) != kZetaFmtNone;
-    const uint64_t vram = d.scanout_vram + t.mem.vram;
-    if (d.tex_bar1 && !zeta && uint64_t{row} * h < kBar1Max) {
-        busy_prune(d, true);
-        if (d.cpu_visible(vram, t.mem.size) && !busy_hit(d, vram, t.mem.size, false))
-            return tex_write_bar1(d, o, vram, x * bpp, y, row, h, src);
-    }
     auto rows_in = [&](uint64_t from, uint32_t done, uint32_t n) {
         Pb pb(d, zeta ? 4 + m2mf_tiled_words(n) : kCopyWords);
         if (!pb.ok()) return false;
@@ -4162,7 +4128,6 @@ void pipe_hook(Device& d) {
     // "set tiling 0" keeps new textures other than 3D ones pitch, for comparisons
     b.hw_set = [](FbDev* self, const char* key, size_t len, uint32_t value) {
         if (len == 6 && !__builtin_memcmp(key, "tiling", 6)) return dev(self).tiling = value != 0, true;
-        if (len == 8 && !__builtin_memcmp(key, "tex_bar1", 8)) return dev(self).tex_bar1 = value != 0, true;
         return false;
     };
     b.pipe_query_create = query_create;

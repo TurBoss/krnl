@@ -349,10 +349,11 @@ range in word 7 (`last << 4 | first`, G84+); on the G80 class the TIC is rebased
 Render targets in the driver layout give the level's tile mode in RT_ADDRESS word 3. Writes and reads
 (`pipe_tex_write`, `pipe_tex_read`) and copies go through 2D surfaces and M2MF with the tile mode, buffer copies
 (`pipe_tex_copy`, whole texels) through M2MF in order with the queued work;
-`stage_read_tiled` copies into the readback buffer (the 2D engine for rows over 64 KiB). UNVERIFIED, off by default
-(`set tex_bar1 1`): writes under 64 KiB to a texture no queued work accesses are CPU stores in GOB order through
-BAR1, as `pipe_write` does for linear BOs. This needs the plain storage types to keep the GOB layout in memory.
-Targets drawn in place count as busy until their draw passes.
+`stage_read_tiled` copies into the readback buffer (the 2D engine for rows over 64 KiB). MEASURED on the G86 and
+removed: small writes to idle levels as CPU stores in GOB order through BAR1 (`set tex_bar1 1`, as `pipe_write` for
+linear BOs) left 52 and 267 wrong texels in 2000 lightmap-like subrect uploads (bar1-probe) and took 1111 us per
+upload and draw against 1135 us through the staging copies. Targets drawn in place count as busy until their draw
+passes.
 
 Colour BOs (`color_layout`, docs/gpu-3d-interface.md) with the target hint and a BGRA8/RGBA8 format are one such level:
 `ColorSurf::tiling` = 0x100 | tile mode, pitch `align(w * 4, 64)`. Buffers that are also shown get tile mode 0, the
