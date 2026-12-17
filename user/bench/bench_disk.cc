@@ -114,14 +114,15 @@ extern "C" int main(int argc, char** argv) {
     if (argv[2][0] != 'r') {
         if (!disk.open(bytes)) return 2;
         const bool writes = argv[2][0] == 'f';
-        unsigned bad = 0;
+        unsigned failed = 0, wrong = 0;
         for (uint64_t b = 0; b < static_cast<uint64_t>(procs) * blocks; ++b) {
             if (writes) fill(disk.data(), bytes, seed, b * bytes / 512u);
-            if (!disk.transfer(writes, b * bytes, bytes) || (!writes && !same(disk.data(), bytes, seed, b * bytes / 512u))) ++bad;
+            if (!disk.transfer(writes, b * bytes, bytes)) ++failed, printf("failed at sector %llu\n", static_cast<unsigned long long>(b * bytes / 512u));
+            else if (!writes && !same(disk.data(), bytes, seed, b * bytes / 512u)) ++wrong;
         }
-        if (writes && !disk.flush()) ++bad;
-        printf("%s: %u bad blocks\n", argv[2], bad);
-        return bad ? 1 : 0;
+        if (writes && !disk.flush()) ++failed;
+        printf("%s: %u blocks failed, %u with other data\n", argv[2], failed, wrong);
+        return failed || wrong ? 1 : 0;
     }
 
     int gate[2], up[2];

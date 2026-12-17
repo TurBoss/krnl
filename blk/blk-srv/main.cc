@@ -683,7 +683,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                             io_ok = is_w ? dev1->write_sector(dev1, ring, lba_start + off / 512u, ptr + off, ch)
                                          : dev1->read_sector(dev1, ring, lba_start + off / 512u, ptr + off, ch);
                         }
-                        reply_code = io_ok ? static_cast<int32_t>(msg.len) : abi::kErrInval;
+                        reply_code = io_ok ? static_cast<int32_t>(msg.len) : abi::kErrIo;
                     } else {
                         reply_code = abi::kErrInval;
                     }
@@ -746,7 +746,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                                     fast_copy(dst + msg.shm_offset + done, sec_buf + sec_off, take);
                                     done += take;
                                 }
-                                reply_code = io_ok ? static_cast<int32_t>(done) : abi::kErrInval;
+                                reply_code = io_ok ? static_cast<int32_t>(done) : abi::kErrIo;
                             } else {
                                 reply_code = abi::kErrInval;
                             }
@@ -786,7 +786,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                                                      !hw_read_raw(page_idx << 3, blk_cache.slot_data(slot), 4096u))) {
                                                     blk_cache.invalidate(page_idx);
                                                     if (!hw_write_raw(cur_sec, target + done_secs * 512u, take_bytes)) {
-                                                        reply_code = abi::kErrInval;
+                                                        reply_code = abi::kErrIo;
                                                         break;
                                                     }
                                                     done_secs += take_secs;
@@ -803,7 +803,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                                                     !hw_read_raw(page_idx << 3, blk_cache.slot_data(slot), 4096u)) {
                                                     blk_cache.invalidate(page_idx);
                                                     if (!hw_read_raw(cur_sec, target + done_secs * 512u, take_bytes)) {
-                                                        reply_code = abi::kErrInval;
+                                                        reply_code = abi::kErrIo;
                                                         break;
                                                     }
                                                     done_secs += take_secs;
@@ -866,7 +866,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                                             if (io_ok) {
                                                 if (req_len > 512u) ++cache_dma_multi;
                                             } else {
-                                                reply_code = abi::kErrInval;
+                                                reply_code = abi::kErrIo;
                                                 g_shm.entry(msg.shm_id)->owner = msg.client_id; // the disk may still write there
                                             }
                                         }
@@ -879,7 +879,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                                         const bool io_ok = is_write
                                             ? hw_write_raw(phys_sec, target, req_len)
                                             : hw_read_raw(phys_sec, target, req_len);
-                                        if (!io_ok) reply_code = abi::kErrInval;
+                                        if (!io_ok) reply_code = abi::kErrIo;
                                     } else {
                                         reply_code = abi::kErrInval;
                                     }
