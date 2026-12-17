@@ -144,6 +144,13 @@ namespace usr {
 void init_heap(abi::IoRing*) {}
 void* malloc(size_t n) { return std::malloc(n); }
 void free(void* p) { std::free(p); }
+// pages as kMap hands them out; kUnmap frees them
+void* map_pages(abi::IoRing&, size_t bytes) {
+    const size_t n = (bytes + 4095) & ~size_t{4095};
+    void* p = aligned_alloc(4096, n);
+    if (p) memset(p, 0, n);
+    return p;
+}
 } // namespace usr
 namespace i2c {
 void clock_init(abi::IoRing&) {}
