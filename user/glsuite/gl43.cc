@@ -1381,8 +1381,8 @@ void integer_border() {
     GLuint p[2][2];
     for (int sign = 0; sign < 2; ++sign)
         for (int moved = 0; moved < 2; ++moved) {
-            char src[200];
-            snprintf(src, sizeof(src), "uniform %csampler2D t; out vec4 o; void main() { o = vec4(textureOffset(t, gl_FragCoord.xy / 16.0 - 0.5, ivec2(%d, %d))) / 255.0; }",
+            char src[220];
+            snprintf(src, sizeof(src), "uniform %csampler2D t; uniform ivec4 base; out vec4 o; void main() { o = vec4(ivec4(textureOffset(t, gl_FragCoord.xy / 16.0 - 0.5, ivec2(%d, %d))) - base) / 255.0; }",
                      sign ? 'i' : 'u', moved * 2, -moved);
             p[sign][moved] = pipeline(nullptr, src);
         }
@@ -1391,27 +1391,33 @@ void integer_border() {
         bool sign;
     } formats[] = {{GL_R8UI, GL_RED_INTEGER, false}, {GL_RG8I, GL_RG_INTEGER, true}, {GL_RGBA8UI, GL_RGBA_INTEGER, false}, {GL_R16UI, GL_RED_INTEGER, false},
                    {GL_RGBA16I, GL_RGBA_INTEGER, true}, {GL_R32UI, GL_RED_INTEGER, false}, {GL_RG32I, GL_RG_INTEGER, true}, {GL_RGBA32UI, GL_RGBA_INTEGER, false}};
-    static const GLint border[4] = {90, 60, 30, 1};
+    // As floats all but the first set would not be finite
+    static const GLint borders[][4] = {{90, 60, 30, 1}, {-1, -2, -3, -4}, {0x7f800001, 0x7fc00000, -0x7fffff, -0x800000}};
     GLuint t;
     glGenTextures(1, &t), glBindTexture(GL_TEXTURE_2D, t), nearest(GL_TEXTURE_2D);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER), glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER);
-    glTexParameterIiv(GL_TEXTURE_2D, GL_TEXTURE_BORDER_COLOR, border);
-    for (const auto& f : formats) {
+    for (const auto& f : formats) for (int set = 0; set < 3; ++set) {
+        const bool wide = f.ifmt == GL_R32UI || f.ifmt == GL_RG32I || f.ifmt == GL_RGBA32UI;
+        if (!wide && (set == 2 || (set && !f.sign))) continue; // not a value of the format
+        const GLint* const border = borders[set];
+        GLint base[4];
+        for (int c = 0; c < 4; ++c) base[c] = set ? border[c] - 50 : 0;
+        glTexParameterIiv(GL_TEXTURE_2D, GL_TEXTURE_BORDER_COLOR, border);
         const int n = f.fmt == GL_RED_INTEGER ? 1 : f.fmt == GL_RG_INTEGER ? 2 : 4;
         static GLint texel[8 * 8 * 4];
-        for (int i = 0; i < 64 * n; ++i) texel[i] = i % 100 + 10;
-        glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(f.ifmt), 8, 8, 0, f.fmt, GL_INT, texel);
+        for (int i = 0; i < 64 * n; ++i) texel[i] = base[i % n] + i % 100 + 10;
+        glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(f.ifmt), 8, 8, 0, f.fmt, f.sign ? GL_INT : GL_UNSIGNED_INT, texel);
         for (int moved = 0; moved < 2; ++moved) {
-            glUseProgram(p[f.sign][moved]), clear(), draw(), read();
+            glUseProgram(p[f.sign][moved]), glUniform4iv(glGetUniformLocation(p[f.sign][moved], "base"), 1, base), clear(), draw(), read();
             int in = 0, out = 0, x0 = 0, y0 = 0;
             for (int y = 0; y < kN; ++y)
                 for (int x = 0; x < kN; ++x) {
                     const int tx = x / 2 - 4 + moved * 2, ty = y / 2 - 4 - moved;
                     const bool inside = tx >= 0 && tx < 8 && ty >= 0 && ty < 8;
                     for (int c = 0; c < n; ++c)
-                        if (!close(g_px[y][x][c] * 255, static_cast<float>(inside ? texel[(ty * 8 + tx) * n + c] : border[c]), 0.01f)) ++(inside ? in : out), x0 = x, y0 = y;
+                        if (!close(g_px[y][x][c] * 255, static_cast<float>((inside ? texel[(ty * 8 + tx) * n + c] : border[c]) - base[c]), 0.01f)) ++(inside ? in : out), x0 = x, y0 = y;
                 }
-            if (in || out) printf("  format %x, offset %d: %d values inside and %d outside are wrong, %d at %d, %d\n", f.ifmt, moved, in, out, static_cast<int>(g_px[y0][x0][0] * 255), x0, y0), g_ok = false;
+            if (in || out) printf("  format %x, border %d, offset %d: %d values inside and %d outside are wrong, %d at %d, %d\n", f.ifmt, set, moved, in, out, static_cast<int>(g_px[y0][x0][0] * 255), x0, y0), g_ok = false;
         }
     }
     glDeleteTextures(1, &t), glDeleteProgram(p[0][0]), glDeleteProgram(p[0][1]), glDeleteProgram(p[1][0]), glDeleteProgram(p[1][1]);
