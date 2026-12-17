@@ -1363,6 +1363,10 @@ ifneq ($(filter ppc mips64,$(ARCH)),)
 $(FB_DRV_OBJS) $(GPU_CORE_OBJS) $(GPU_SRV_OBJS) $(USER_DIR)/gpu-srv.elf: private USER_CXXFLAGS += -Oz
 $(FB_DRV_OBJS) $(GPU_CORE_OBJS) $(GPU_SRV_OBJS) $(USER_DIR)/gpu-srv.elf: Makefile
 endif
+ifeq ($(ARCH),mips64)
+# clang 23 -Oz leaves a branch of the interpreter out of range
+$(USER_DIR)/gpu_shader_interp.o: private USER_CXXFLAGS += -Os
+endif
 
 ifeq ($(ARCH),ppc)
 # The 7400 lowers the shader square root to a call to sqrtf.
