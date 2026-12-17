@@ -160,6 +160,8 @@ test_arch() {
         '\[sh\] PIPE-TO-FILE' \
         '\[sh\] bg pid=[0-9]+' \
         '\[sh\] wait pid=[0-9]+ exit=0' \
+        '\[sh\] wait pid=[0-9]+ exit=1' \
+        'PATH=/ext2/bin:/fs/bin:/boot:/nfs/[a-z0-9_]+/bin:/nfs/bin' \
         '\[kern\] killed task #5 \(tmpfs-srv\)' \
         '\[sh\] server_restart OK \(killed=#5, dead=ENOENT, respawned=#[0-9]+, read=OK\)' \
         "\[kern\] user fault isolated! killing task #$tmpfs_pid \(tmpfs-srv\)" \
