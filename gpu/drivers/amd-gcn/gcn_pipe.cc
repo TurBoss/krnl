@@ -3070,7 +3070,9 @@ bool hw_read_rect_hook(FbDev* self, uint64_t vram_off, uint32_t level_off, uint3
 }
 
 // Copies a region of a colour chain level and layer from or to rows of whole elements at data; false outside the
-// level or without a CPU view of VRAM. Linear chains are rows of the level pitch, compressed ones 1D tiled.
+// level or without a CPU view of VRAM. Linear chains are rows of the level pitch, compressed ones 1D or 2D tiled.
+// CPU copy and (de)tiling remain while the hooks take a CPU pointer; with a shared staging BO (kPipeCopyTexBuffer)
+// it becomes a GPU copy: CP DMA for linear levels, a blit or image_store through the T# into tiled ones.
 bool col_copy(GcnDev* d, const P::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w,
               uint32_t h, uint8_t* data, bool to_tex) {
     GcnTexLevel l;
