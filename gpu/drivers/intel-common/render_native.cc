@@ -129,15 +129,6 @@ uint32_t copy_bytes(const P::Texture& t, uint32_t aspect) { // of an element
     return aspect && P::fmt_has_stencil(t.fmt) ? 4 : P::fmt_info(t.fmt).bytes;
 }
 
-// Linear memory for reads and moves
-bool staging(Device& d, uint64_t bytes) {
-    Mem& m = d.r3d->staging;
-    if (m && m.size >= bytes) return true;
-    if (m) (void)gpu_idle(d), mem_free(d, m);
-    m = sys_alloc(d, bytes);
-    return m || no(d, "staging memory", static_cast<uint32_t>(bytes));
-}
-
 // Small writes into tiles without a draw: the command streamer stores the 16 byte columns
 bool store_small(Device& d, const P::Texture& t, uint32_t level, uint32_t slice, const P::Rect& r, const uint8_t* data) {
     Plane p[2];
@@ -179,6 +170,15 @@ bool store_small(Device& d, const P::Texture& t, uint32_t level, uint32_t slice,
 }
 
 } // namespace
+
+// Linear memory for reads and moves
+bool staging(Device& d, uint64_t bytes) {
+    Mem& m = d.r3d->staging;
+    if (m && m.size >= bytes) return true;
+    if (m) (void)gpu_idle(d), mem_free(d, m);
+    m = sys_alloc(d, bytes);
+    return m || no(d, "staging memory", static_cast<uint32_t>(bytes));
+}
 
 uint64_t native_size(const Device& d, const P::Texture& t) {
     const HwCaps& hw = hw_caps(d);
@@ -222,6 +222,11 @@ bool native_surface(const Device& d, const P::Surface& s, ShadowKind kind, HwSur
 
 bool native_image(const Device& d, const P::Image& im, HwSurf& out) {
     const P::Texture& t = im.tex;
+    if (t.tiling) {
+        out.addr = pool_gtt(d) + t.mem.vram, out.bytes = t.mem.size, out.width = t.width, out.height = t.height, out.depth = 1;
+        out.pitch = t.pitch, out.integer = true, out.set_tiling(t.tiling);
+        return im.level == 0 && out.tiled_y;
+    }
     Plane p;
     if (!is_color(t) || is_1d(t) || im.level >= t.levels || !plane_of(d, t, ShadowKind::kColor, p)) return false;
     const bool volume = t.target == abi::PipeTexTarget::k3D && !im.slice;

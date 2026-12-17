@@ -23,7 +23,7 @@ constexpr uint32_t kBltMocs = 1u << 1 << 21;
 constexpr uint32_t kBltDepth32 = 3u << 24, kRopColorCopy = 0xf0u << 16;
 constexpr uint32_t kRingBytes = 64 * 1024, kLrcPages = 4; // PPHWSP, 2 state pages (GEN8_LR_CONTEXT_OTHER_SIZE), WA BB
 
-constexpr uint32_t kMaxBlockPitch = 1u << 18; // of XY_BLOCK_COPY_BLT
+constexpr uint32_t kMaxBlockPitch = 1u << 18, kMaxPos = 0x7fff; // of XY_BLOCK_COPY_BLT
 
 void wmb() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 
@@ -68,20 +68,19 @@ void emit_fast_copy(Device& d, uint64_t dst, uint32_t dpitch, uint32_t dx, uint3
 
 uint32_t depth_code(uint32_t cpp) { return (cpp == 16 ? 5u : static_cast<uint32_t>(__builtin_ctz(cpp))) << 19; } // 96 bpp is 4
 
-void emit_fast_color(Device& d, uint32_t cpp, uint64_t base, uint32_t pitch, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
-                     uint32_t c) {
+// Tiling and pitch, in dwords for tiled surfaces (blorp_xy_block_copy_blt)
+uint32_t surf_dword(const BltSurf& s) { return kBltMocs | (s.tiled_y ? 1u << 30 | (s.pitch / 4 - 1) : s.pitch - 1); }
+
+void emit_fast_color(Device& d, uint32_t cpp, const BltSurf& to, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t c) {
     ring_emit(d, kXyFastColorBlt | depth_code(cpp));
-    ring_emit(d, kBltMocs | (pitch - 1));
+    ring_emit(d, surf_dword(to));
     ring_emit(d, y << 16 | x);
     ring_emit(d, (y + h) << 16 | (x + w));
-    ring_emit(d, static_cast<uint32_t>(base));
-    ring_emit(d, static_cast<uint32_t>(base >> 32));
+    ring_emit(d, static_cast<uint32_t>(to.addr));
+    ring_emit(d, static_cast<uint32_t>(to.addr >> 32));
     ring_emit(d, 0);
     for (uint32_t i = 0; i < 4; ++i) ring_emit(d, i ? 0 : c);
 }
-
-// Tiling and pitch, in dwords for tiled surfaces (blorp_xy_block_copy_blt)
-uint32_t surf_dword(const BltSurf& s) { return kBltMocs | (s.tiled_y ? 1u << 30 | (s.pitch / 4 - 1) : s.pitch - 1); }
 
 void emit_block_copy(Device& d, uint32_t cpp, const BltSurf& to, uint32_t dx, uint32_t dy, const BltSurf& from, uint32_t sx,
                      uint32_t sy, uint32_t w, uint32_t h) {
@@ -119,7 +118,7 @@ bool fill(Device& d, uint32_t cpp, uint64_t off, uint32_t pitch, uint32_t x, uin
     if (!ring_begin(d, cpp == 4 ? 7 : 11)) return false;
     emit_invalidate(d);
     if (cpp == 4 && !d.blt_fast32) emit_color_blt(d, d.scanout.gtt + off, pitch, x, y, w, h, c);
-    else emit_fast_color(d, cpp, d.scanout.gtt + off, pitch, x, y, w, h, c);
+    else emit_fast_color(d, cpp, {d.scanout.gtt + off, pitch}, x, y, w, h, c);
     return emit_fini(d);
 }
 
@@ -336,7 +335,7 @@ bool fast_test(Device& d, uint32_t cpp) {
     return true;
 }
 
-// Linear to Y tiles and back at odd positions; the CPU checks the tiles: 128 bytes x 32 rows of 16-byte columns.
+// Linear to Y tiles and back at odd positions, and a fill of tiles; the CPU checks the tiles: 128 bytes x 32 rows of 16-byte columns.
 bool tiled_test(Device& d, uint32_t cpp) {
     constexpr uint32_t kPitch = 256, kH = 64, kBytes = kPitch * kH, kRow = 37, kRows = 45;
     const uint64_t off = (d.scanout.size - 3 * kBytes) & ~uint64_t{kPage - 1}, va = d.scanout.gtt + off;
@@ -359,6 +358,15 @@ bool tiled_test(Device& d, uint32_t cpp) {
                 return false;
             }
         }
+    if (cpp > 4) return true;
+    if (!blt_fill(d, cpp, {va + kBytes, kPitch, true}, ax + 1, 2, n, kRows, 0x1234a5c3) || !wait_idle(d)) return false;
+    for (uint32_t y = 2; y < 2 + kRows; ++y)
+        for (uint32_t x = (ax + 1) * cpp; x < (ax + 1 + n) * cpp; ++x) {
+            const uint32_t tile = y / 32 * kPitch * 32 + x / 128 * 4096;
+            if (p[kBytes + tile + x % 128 / 16 * 512 + y % 32 * 16 + x % 16] == static_cast<uint8_t>(0x1234a5c3 >> 8 * (x % cpp))) continue;
+            d.log("blt: Y tile fill mismatch, bytes per pixel ", cpp);
+            return false;
+        }
     return true;
 }
 
@@ -366,12 +374,32 @@ bool tiled_test(Device& d, uint32_t cpp) {
 
 bool blt_copy(Device& d, uint32_t bytes, const BltSurf& dst, uint32_t dx, uint32_t dy, const BltSurf& src, uint32_t sx,
               uint32_t sy, uint32_t w, uint32_t h) {
-    constexpr uint32_t kMaxPos = 0x7fff;
     if (!w || !h || dst.pitch > kMaxBlockPitch || src.pitch > kMaxBlockPitch || (dst.addr | src.addr) & 63 || dx + w > kMaxPos ||
-        sx + w > kMaxPos || dy + h > kMaxPos || sy + h > kMaxPos || !ring_begin(d, 12))
+        sx + w > kMaxPos || dy + h > kMaxPos || sy + h > kMaxPos)
         return false;
+    uint32_t band = h; // overlapping rows go in bands away from the overlap
+    const bool down = dy > sy;
+    if (dst.addr == src.addr && dx < sx + w && sx < dx + w && dy < sy + h && sy < dy + h && !(band = down ? dy - sy : sy - dy)) return false;
+    constexpr uint32_t kBandsPerRequest = 256;
+    const uint32_t bands = (h + band - 1) / band;
+    for (uint32_t first = 0; first < bands; first += kBandsPerRequest) {
+        const uint32_t n = bands - first < kBandsPerRequest ? bands - first : kBandsPerRequest;
+        if (!ring_begin(d, n * 16)) return false;
+        emit_invalidate(d);
+        for (uint32_t i = first; i < first + n; ++i) {
+            const uint32_t y = (down ? bands - 1 - i : i) * band;
+            emit_block_copy(d, bytes, dst, dx, dy + y, src, sx, sy + y, w, h - y < band ? h - y : band);
+            if (bands > 1) emit_flush(d);
+        }
+        if (!emit_fini(d)) return false;
+    }
+    return true;
+}
+
+bool blt_fill(Device& d, uint32_t bytes, const BltSurf& dst, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t pixel) {
+    if (!w || !h || dst.pitch > kMaxBlockPitch || dst.addr & 63 || x + w > kMaxPos || y + h > kMaxPos || !ring_begin(d, 11)) return false;
     emit_invalidate(d);
-    emit_block_copy(d, bytes, dst, dx, dy, src, sx, sy, w, h);
+    emit_fast_color(d, bytes, dst, x, y, w, h, pixel);
     return emit_fini(d);
 }
 
