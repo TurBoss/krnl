@@ -951,6 +951,7 @@ void glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, G
 // Shaders & Programs (GL 2.0 / 2.1, GLSL 1.10 / 1.20 on the programmable pipeline)
 #ifndef GL_COMPILE_STATUS
 #define GL_SHADING_LANGUAGE_VERSION           0x8B8C
+#define GL_NUM_SHADING_LANGUAGE_VERSIONS      0x82E9
 #define GL_COMPILE_STATUS                     0x8B81
 #define GL_LINK_STATUS                        0x8B82
 #define GL_VALIDATE_STATUS                    0x8B83
@@ -979,6 +980,8 @@ void glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, G
 #define GL_MAX_PROGRAM_TEXEL_OFFSET           0x8905
 #define GL_MIN_PROGRAM_TEXTURE_GATHER_OFFSET_ARB     0x8E5E
 #define GL_MAX_PROGRAM_TEXTURE_GATHER_OFFSET_ARB     0x8E5F
+#define GL_MIN_PROGRAM_TEXTURE_GATHER_OFFSET         0x8E5E
+#define GL_MAX_PROGRAM_TEXTURE_GATHER_OFFSET         0x8E5F
 #define GL_MAX_PROGRAM_TEXTURE_GATHER_COMPONENTS_ARB 0x8F9F
 #define GL_MAX_DRAW_BUFFERS                   0x8824
 #define GL_MAX_TEXTURE_COORDS                 0x8871
@@ -2302,6 +2305,8 @@ void   glStencilMaskSeparate(GLenum face, GLuint mask);
 // GL_ARB_copy_buffer, GL_ARB_depth_clamp, GL_EXT_provoking_vertex
 #define GL_COPY_READ_BUFFER                     0x8F36u
 #define GL_COPY_WRITE_BUFFER                    0x8F37u
+#define GL_COPY_READ_BUFFER_BINDING             0x8F36u
+#define GL_COPY_WRITE_BUFFER_BINDING            0x8F37u
 #define GL_DEPTH_CLAMP                          0x864Fu
 // GL_ARB_framebuffer_sRGB, GL_EXT_framebuffer_sRGB
 #define GL_FRAMEBUFFER_SRGB                     0x8DB9u
@@ -3270,6 +3275,7 @@ void glBufferStorage(GLenum target, GLsizeiptr size, const GLvoid *data, GLbitfi
 #define GL_VERTEX_BINDING_OFFSET               0x82D7
 #define GL_VERTEX_BINDING_STRIDE               0x82D8
 #define GL_MAX_VERTEX_ATTRIB_RELATIVE_OFFSET   0x82D9
+#define GL_MAX_VERTEX_ATTRIB_STRIDE            0x82E5
 #define GL_MAX_VERTEX_ATTRIB_BINDINGS          0x82DA
 #define GL_VERTEX_BINDING_BUFFER               0x8F4F
 void glBindVertexBuffer(GLuint bindingindex, GLuint buffer, GLintptr offset, GLsizei stride);

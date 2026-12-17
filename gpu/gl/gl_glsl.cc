@@ -3675,6 +3675,8 @@ bool glsl_init() {
     grp(kKeyTex, sl::kLinkStages * kMaxUnits, kSgTex), grp(kKeySamp, sl::kLinkStages * kMaxUnits, kSgTex); // not those of compute
     state_changed(kSgAll);
     if (!hw_fixed(g)) arb_init(caps);
+    g.version = device_version();
+    if (g.version >= 40u) o.max_version = g.version * 10u;
     return true;
 }
 
@@ -6523,6 +6525,7 @@ bool glsl_get_integer(GLenum pname, GLint* params) {
     case GL_PROGRAM_PIPELINE_BINDING: *params = static_cast<GLint>(ctx().bound_pipeline); return true;
     case GL_MAX_VERTEX_ATTRIB_BINDINGS: *params = static_cast<GLint>(kMaxAttribs); return true;
     case GL_MAX_VERTEX_ATTRIB_RELATIVE_OFFSET: *params = static_cast<GLint>(kMaxVertexStride - 1u); return true;
+    case GL_MAX_VERTEX_ATTRIB_STRIDE: *params = 0x7fffffff; return true; // elements too far apart for the pipe are copied
     case GL_MAX_VERTEX_ATTRIBS: *params = static_cast<GLint>(o.max_vertex_attribs); return true;
     case GL_MAX_TEXTURE_IMAGE_UNITS: *params = static_cast<GLint>(o.max_texture_image_units); return true;
     case GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS: *params = static_cast<GLint>(o.max_vertex_texture_units); return true;

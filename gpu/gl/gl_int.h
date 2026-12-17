@@ -194,7 +194,7 @@ struct GlXfb : GlXfbObject {
 };
 
 // Uniform buffer binding points (gl_ubo.cc)
-constexpr uint32_t kMaxUboBindings = 60u, kUboAlign = 256u;
+constexpr uint32_t kMaxUboBindings = 84u, kUboAlign = 256u;
 struct GlUboBinding {
     uint32_t buf;
     size_t   off, size; // size 0: up to the end of the buffer
@@ -865,6 +865,8 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     bool      core;          // core profile: fixed function and the other removed features do not exist
     bool      no_error;      // created with GL_CONTEXT_FLAG_NO_ERROR_BIT
     bool      fwd_compat;    // created with the forward-compatible flag
+    uint32_t  device_version, version; // of OpenGL, 33 for 3.3: what the device can do from 3.0 on, and what the context is
+    char      gl_string[16], glsl_string[8];
     bool      debug_ctx, debug_output; // created as debug context, GL_DEBUG_OUTPUT
     struct DebugState* debug; // gl_debug.cc, with the first use
     bool      robust, lose_on_reset, lost; // GL_KHR_robustness, see glContextRobustness
@@ -1816,10 +1818,16 @@ bool fixed_image_ok(uint32_t k, GLenum base, uint32_t w, uint32_t h); // texture
 bool s3tc_ok();                               // S3TC images, decoded where a programmable device does not sample them
 abi::PipeFmt fixed_store_fmt(GLenum ifmt);    // storage of a colour texture: 16-bit formats for few components
 void fixed_pack16(abi::PipeFmt f, const uint32_t* src, uint32_t n, uint8_t* dst); // texels of kColorFmt to them
-bool gl30(); // the device has everything OpenGL 3.0 requires
-bool gl31(); // and OpenGL 3.1
-bool gl32(); // and OpenGL 3.2
-bool gl33(); // and OpenGL 3.3
+// The device has everything the version of OpenGL requires; GlContext::version is that of the context
+inline bool gl30() { return ctx().device_version >= 30u; }
+inline bool gl31() { return ctx().device_version >= 31u; }
+inline bool gl32() { return ctx().device_version >= 32u; }
+inline bool gl33() { return ctx().device_version >= 33u; }
+uint32_t device_version(); // finds GlContext::device_version, with the compiler's options set
+struct VersionRequest { GLint major, minor; bool core, forward; };
+bool choose_version(const VersionRequest& want); // the context's version for a request, false: there is none
+const char* version_string(bool glsl);
+const char* glsl_version_text(uint32_t i); // GL_SHADING_LANGUAGE_VERSION, nullptr past the last one
 uint32_t max_cube_size(); // 0 without cube maps
 uint32_t max_tex_layers(); // 0 without array textures
 bool vao_is_apple();                    // rules of the bound object: APPLE or ARB
