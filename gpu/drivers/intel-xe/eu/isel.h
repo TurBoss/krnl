@@ -248,6 +248,7 @@ private:
     void mem_atomic(const gpu::shader::Inst& in);
     void atomic_result(const gpu::shader::Inst& in, Opnd old);
     ImageAccess image_access(uint32_t unit) const;
+    Opnd y_tiled(const gpu::shader::Inst& in, const ImageAccess& ia, Opnd x, Opnd y, Opnd z, Opnd pitch);
     void image(const gpu::shader::Inst& in);
     void raw_image(const gpu::shader::Inst& in, const ImageAccess& ia, Opnd at, const Opnd val[4], Opnd cmpv,
                    uint32_t back, Opnd raw[4]);

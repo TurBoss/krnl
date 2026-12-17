@@ -177,7 +177,7 @@ bool image_level(const Device& d, const gpu::pipe::Image& im, ImageLevel& l) {
     if (native) {
         const TexLayout y = native_layout(d, t, ShadowKind::kColor, bytes);
         const TexPos p = native_pos(d, t, y, im.level, first);
-        l.offset = uint64_t{p.y} * y.pitch + uint64_t{p.x} * bytes, pitch = y.pitch;
+        l.offset = uint64_t{p.y} * y.pitch + uint64_t{p.x} * bytes, pitch = (native_pos(d, t, y, im.level, first + 1).y - p.y) * y.pitch;
     } else {
         l.offset = gpu::pipe::linear_offset(t, im.level, first);
     }

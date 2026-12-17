@@ -68,7 +68,10 @@ inline constexpr uint32_t kBtEnd = 240;         // binding table indices from he
 inline constexpr uint32_t kImageTexelBits = 27; // log2 of the elements of a typed buffer surface
 inline constexpr uint32_t kMaxCsThreads = 64, kMaxCsThreads6 = 60; // of a workgroup; on Gfx6
 inline constexpr uint32_t kCsScratchSlots = 128;
-inline constexpr uint32_t kBtShared = kBtGather, kCsSizes = 1 + kMaxImageUnits; // CS on Gfx6
+inline constexpr uint32_t kBtShared = kBtGather; // CS on Gfx6
+// Vec4s of kDriverCb after the sizes of images. Raw buffers in Y tiles: column and row of the level, rows from layer to layer,
+// for 3D also columns from slice to slice with the level in bits 16 and up. Then the sizes of storage buffers (Gfx6)
+inline constexpr uint32_t kImagePlace = 1 + kMaxImageUnits, kCsSizes = kImagePlace + kMaxImageUnits;
 // Dwords: written by barriers; group id x, y, z; start of the shared memory in dwords; channels in use; address of the scratch
 // memory, log2 of the bytes of a slot (10 to 21)
 enum CsThread6 : uint32_t { kCsBarrier = 0, kCsGroup = 1, kCsShared = 4, kCsLanes = 5, kCsScratch = 6, kCsScratchLog = 7 };
@@ -103,7 +106,7 @@ struct ImageAccess {
     bool srgb = false, integer = false;
     bool atomic = true;             // a 32-bit integer format
     uint8_t bti = 0, surfaces = 1;  // binding table entries
-    bool tiled = false;             // a 2D surface with layers, addressed by texel
+    bool tiled = false;             // a 2D surface with layers, addressed by texel; raw buffers: Y tiles (kImagePlace)
     uint8_t bytes = 0, skew = 0;    // raw buffers: texel size, 0 for typed ones, and the offset of the first texel
 };
 
