@@ -5680,6 +5680,7 @@ void gcn_pipe_attach(GcnDev* d) {
     b.pipe_query_result   = query_result_hook;
     // LINEAR_ALIGNED targets and LINEAR_GENERAL textures; each draw flushes HDP and syncs the texture cache
     b.pipe_2d_pitch = 256u, b.pipe_tex_linear = true, b.pipe_cpu_upload = true;
+    b.pipe_tex_vram = true; // the GPU reaches VRAM and the GART only: a target or texture without either fails at creation
     b.pipe_tex_views = true; // view targets and layer ranges in the T#, FORCE_UNNORMALIZED samplers
 }
 

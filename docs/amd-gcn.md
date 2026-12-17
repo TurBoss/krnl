@@ -415,6 +415,9 @@ depend on it.
 - **Purpose:** gpu-srv's hw_sys_take/hw_sys_give place pipe BOs in system memory once VRAM is
   full. This matters most on APUs such as Kabini, whose VRAM carve-out is small. The pages come
   from the server (kShmCreate plus a kDmaAlloc pin per page) and are never mapped by clients.
+  pipe_tex_vram is set: textures and targets that get neither VRAM nor GART pages fail at creation
+  (GL_OUT_OF_MEMORY) instead of landing in server memory, which draws cannot use (gpu-srv bo_mem).
+  bigbuf 640 on the Kabini (2026-12-17) showed GL_INVALID_OPERATION for every draw before.
 - **VM context 0:** a flat page table with one 64-bit PTE per 4 KiB page: bus address |
   VALID | SYSTEM | SNOOPED | READABLE | WRITEABLE (0x67). The registers are those of gmc_v6/7/8:
   - MC_VM_MX_L1_TLB_CNTL: SYSTEM_ACCESS_MODE 3, so the system aperture (VRAM) stays physical.
