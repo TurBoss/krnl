@@ -2989,8 +2989,29 @@ struct Enc {
                 ++seen;
             }
         }
+        // exports (and SI buffer stores) read their VGPRs after issue: writes to them wait for expcnt(0) first
+        uint64_t exp_busy[4] = {};
+        auto busy_range = [&](const Opd& o, bool set) {
+            if (o.k != Opd::kReg || g.regs[o.v].rc != Rc::kV) return false;
+            const uint32_t first = static_cast<uint32_t>(a.phys[o.v]), last = first + g.regs[o.v].size;
+            bool hit = false;
+            for (uint32_t r = first; r < last && r < 256u; ++r) {
+                hit |= exp_busy[r >> 6] >> (r & 63u) & 1u;
+                if (set) exp_busy[r >> 6] |= 1ull << (r & 63u);
+            }
+            return hit;
+        };
         for (uint32_t i = 0; i < n; ++i) {
             wfirst[i] = static_cast<uint32_t>(words.size());
+            const MInst& mi = g.code[i];
+            const bool any = exp_busy[0] | exp_busy[1] | exp_busy[2] | exp_busy[3];
+            if (any && (mi.k == Mk::kLabel || mi.k == Mk::kBranch || (mi.k != Mk::kExp && busy_range(mi.d, false)))) {
+                words.push(0xBF8C0000u | 0x0F0Fu); // s_waitcnt expcnt(0)
+                exp_busy[0] = exp_busy[1] = exp_busy[2] = exp_busy[3] = 0;
+            }
+            if (mi.k == Mk::kExp)
+                for (uint8_t k = 0; k < 4; ++k) busy_range(mi.s[k], true);
+            if (mi.k == Mk::kMubuf && (mi.fl & kFStore) && g.gen == GcnGen::kSi) busy_range(mi.s[0], true);
             if (!encode(g.code[i])) return false;
             if (nop_after[i]) words.push(0xBF800000u | 4u); // s_nop 4
             wcount[i] = static_cast<uint32_t>(words.size()) - wfirst[i];
