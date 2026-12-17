@@ -2856,6 +2856,149 @@ void glGetProgramResourceiv(GLuint program, GLenum programInterface, GLuint inde
 GLint glGetProgramResourceLocation(GLuint program, GLenum programInterface, const GLchar *name);
 GLint glGetProgramResourceLocationIndex(GLuint program, GLenum programInterface, const GLchar *name);
 
+// GL_ARB_shader_storage_buffer_object
+#define GL_TOP_LEVEL_ARRAY_SIZE                              0x930C
+#define GL_TOP_LEVEL_ARRAY_STRIDE                            0x930D
+#define GL_SHADER_STORAGE_BUFFER                             0x90D2
+#define GL_SHADER_STORAGE_BUFFER_BINDING                     0x90D3
+#define GL_SHADER_STORAGE_BUFFER_START                       0x90D4
+#define GL_SHADER_STORAGE_BUFFER_SIZE                        0x90D5
+#define GL_MAX_VERTEX_SHADER_STORAGE_BLOCKS                  0x90D6
+#define GL_MAX_GEOMETRY_SHADER_STORAGE_BLOCKS                0x90D7
+#define GL_MAX_TESS_CONTROL_SHADER_STORAGE_BLOCKS            0x90D8
+#define GL_MAX_TESS_EVALUATION_SHADER_STORAGE_BLOCKS         0x90D9
+#define GL_MAX_FRAGMENT_SHADER_STORAGE_BLOCKS                0x90DA
+#define GL_MAX_COMPUTE_SHADER_STORAGE_BLOCKS                 0x90DB
+#define GL_MAX_COMBINED_SHADER_STORAGE_BLOCKS                0x90DC
+#define GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS                0x90DD
+#define GL_MAX_SHADER_STORAGE_BLOCK_SIZE                     0x90DE
+#define GL_SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT            0x90DF
+#define GL_SHADER_STORAGE_BARRIER_BIT                        0x00002000
+#define GL_MAX_COMBINED_SHADER_OUTPUT_RESOURCES              0x8F39
+void glShaderStorageBlockBinding(GLuint program, GLuint storageBlockIndex, GLuint storageBlockBinding);
+
+// GL_ARB_shader_atomic_counters
+#define GL_ATOMIC_COUNTER_BUFFER_BINDING                     0x92C1
+#define GL_ATOMIC_COUNTER_BUFFER_START                       0x92C2
+#define GL_ATOMIC_COUNTER_BUFFER_SIZE                        0x92C3
+#define GL_ATOMIC_COUNTER_BUFFER_DATA_SIZE                   0x92C4
+#define GL_ATOMIC_COUNTER_BUFFER_ACTIVE_ATOMIC_COUNTERS      0x92C5
+#define GL_ATOMIC_COUNTER_BUFFER_ACTIVE_ATOMIC_COUNTER_INDICES 0x92C6
+#define GL_ATOMIC_COUNTER_BUFFER_REFERENCED_BY_VERTEX_SHADER 0x92C7
+#define GL_ATOMIC_COUNTER_BUFFER_REFERENCED_BY_TESS_CONTROL_SHADER 0x92C8
+#define GL_ATOMIC_COUNTER_BUFFER_REFERENCED_BY_TESS_EVALUATION_SHADER 0x92C9
+#define GL_ATOMIC_COUNTER_BUFFER_REFERENCED_BY_GEOMETRY_SHADER 0x92CA
+#define GL_ATOMIC_COUNTER_BUFFER_REFERENCED_BY_FRAGMENT_SHADER 0x92CB
+#define GL_MAX_VERTEX_ATOMIC_COUNTER_BUFFERS                 0x92CC
+#define GL_MAX_TESS_CONTROL_ATOMIC_COUNTER_BUFFERS           0x92CD
+#define GL_MAX_TESS_EVALUATION_ATOMIC_COUNTER_BUFFERS        0x92CE
+#define GL_MAX_GEOMETRY_ATOMIC_COUNTER_BUFFERS               0x92CF
+#define GL_MAX_FRAGMENT_ATOMIC_COUNTER_BUFFERS               0x92D0
+#define GL_MAX_COMBINED_ATOMIC_COUNTER_BUFFERS               0x92D1
+#define GL_MAX_VERTEX_ATOMIC_COUNTERS                        0x92D2
+#define GL_MAX_TESS_CONTROL_ATOMIC_COUNTERS                  0x92D3
+#define GL_MAX_TESS_EVALUATION_ATOMIC_COUNTERS               0x92D4
+#define GL_MAX_GEOMETRY_ATOMIC_COUNTERS                      0x92D5
+#define GL_MAX_FRAGMENT_ATOMIC_COUNTERS                      0x92D6
+#define GL_MAX_COMBINED_ATOMIC_COUNTERS                      0x92D7
+#define GL_MAX_ATOMIC_COUNTER_BUFFER_SIZE                    0x92D8
+#define GL_MAX_ATOMIC_COUNTER_BUFFER_BINDINGS                0x92DC
+#define GL_ACTIVE_ATOMIC_COUNTER_BUFFERS                     0x92D9
+#define GL_UNIFORM_ATOMIC_COUNTER_BUFFER_INDEX               0x92DA
+#define GL_UNSIGNED_INT_ATOMIC_COUNTER                       0x92DB
+#define GL_ATOMIC_COUNTER_BUFFER_INDEX                       0x9301
+void glGetActiveAtomicCounterBufferiv(GLuint program, GLuint bufferIndex, GLenum pname, GLint *params);
+
+// GL_ARB_shader_image_load_store
+#define GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT                   0x00000001
+#define GL_ELEMENT_ARRAY_BARRIER_BIT                         0x00000002
+#define GL_UNIFORM_BARRIER_BIT                               0x00000004
+#define GL_TEXTURE_FETCH_BARRIER_BIT                         0x00000008
+#define GL_SHADER_IMAGE_ACCESS_BARRIER_BIT                   0x00000020
+#define GL_COMMAND_BARRIER_BIT                               0x00000040
+#define GL_PIXEL_BUFFER_BARRIER_BIT                          0x00000080
+#define GL_TEXTURE_UPDATE_BARRIER_BIT                        0x00000100
+#define GL_BUFFER_UPDATE_BARRIER_BIT                         0x00000200
+#define GL_FRAMEBUFFER_BARRIER_BIT                           0x00000400
+#define GL_TRANSFORM_FEEDBACK_BARRIER_BIT                    0x00000800
+#define GL_ATOMIC_COUNTER_BARRIER_BIT                        0x00001000
+#define GL_ALL_BARRIER_BITS                                  0xFFFFFFFF
+#define GL_MAX_IMAGE_UNITS                                   0x8F38
+#define GL_MAX_COMBINED_IMAGE_UNITS_AND_FRAGMENT_OUTPUTS     0x8F39
+#define GL_IMAGE_BINDING_NAME                                0x8F3A
+#define GL_IMAGE_BINDING_LEVEL                               0x8F3B
+#define GL_IMAGE_BINDING_LAYERED                             0x8F3C
+#define GL_IMAGE_BINDING_LAYER                               0x8F3D
+#define GL_IMAGE_BINDING_ACCESS                              0x8F3E
+#define GL_IMAGE_1D                                          0x904C
+#define GL_IMAGE_2D                                          0x904D
+#define GL_IMAGE_3D                                          0x904E
+#define GL_IMAGE_2D_RECT                                     0x904F
+#define GL_IMAGE_CUBE                                        0x9050
+#define GL_IMAGE_BUFFER                                      0x9051
+#define GL_IMAGE_1D_ARRAY                                    0x9052
+#define GL_IMAGE_2D_ARRAY                                    0x9053
+#define GL_IMAGE_CUBE_MAP_ARRAY                              0x9054
+#define GL_IMAGE_2D_MULTISAMPLE                              0x9055
+#define GL_IMAGE_2D_MULTISAMPLE_ARRAY                        0x9056
+#define GL_INT_IMAGE_1D                                      0x9057
+#define GL_INT_IMAGE_2D                                      0x9058
+#define GL_INT_IMAGE_3D                                      0x9059
+#define GL_INT_IMAGE_2D_RECT                                 0x905A
+#define GL_INT_IMAGE_CUBE                                    0x905B
+#define GL_INT_IMAGE_BUFFER                                  0x905C
+#define GL_INT_IMAGE_1D_ARRAY                                0x905D
+#define GL_INT_IMAGE_2D_ARRAY                                0x905E
+#define GL_INT_IMAGE_CUBE_MAP_ARRAY                          0x905F
+#define GL_INT_IMAGE_2D_MULTISAMPLE                          0x9060
+#define GL_INT_IMAGE_2D_MULTISAMPLE_ARRAY                    0x9061
+#define GL_UNSIGNED_INT_IMAGE_1D                             0x9062
+#define GL_UNSIGNED_INT_IMAGE_2D                             0x9063
+#define GL_UNSIGNED_INT_IMAGE_3D                             0x9064
+#define GL_UNSIGNED_INT_IMAGE_2D_RECT                        0x9065
+#define GL_UNSIGNED_INT_IMAGE_CUBE                           0x9066
+#define GL_UNSIGNED_INT_IMAGE_BUFFER                         0x9067
+#define GL_UNSIGNED_INT_IMAGE_1D_ARRAY                       0x9068
+#define GL_UNSIGNED_INT_IMAGE_2D_ARRAY                       0x9069
+#define GL_UNSIGNED_INT_IMAGE_CUBE_MAP_ARRAY                 0x906A
+#define GL_UNSIGNED_INT_IMAGE_2D_MULTISAMPLE                 0x906B
+#define GL_UNSIGNED_INT_IMAGE_2D_MULTISAMPLE_ARRAY           0x906C
+#define GL_MAX_IMAGE_SAMPLES                                 0x906D
+#define GL_IMAGE_BINDING_FORMAT                              0x906E
+#define GL_IMAGE_FORMAT_COMPATIBILITY_BY_SIZE                0x90C8
+#define GL_IMAGE_FORMAT_COMPATIBILITY_BY_CLASS               0x90C9
+#define GL_MAX_VERTEX_IMAGE_UNIFORMS                         0x90CA
+#define GL_MAX_TESS_CONTROL_IMAGE_UNIFORMS                   0x90CB
+#define GL_MAX_TESS_EVALUATION_IMAGE_UNIFORMS                0x90CC
+#define GL_MAX_GEOMETRY_IMAGE_UNIFORMS                       0x90CD
+#define GL_MAX_FRAGMENT_IMAGE_UNIFORMS                       0x90CE
+#define GL_MAX_COMBINED_IMAGE_UNIFORMS                       0x90CF
+void glBindImageTexture(GLuint unit, GLuint texture, GLint level, GLboolean layered, GLint layer, GLenum access, GLenum format);
+void glMemoryBarrier(GLbitfield barriers);
+
+// GL_ARB_compute_shader
+#define GL_COMPUTE_SHADER                                    0x91B9
+#define GL_MAX_COMPUTE_UNIFORM_BLOCKS                        0x91BB
+#define GL_MAX_COMPUTE_TEXTURE_IMAGE_UNITS                   0x91BC
+#define GL_MAX_COMPUTE_IMAGE_UNIFORMS                        0x91BD
+#define GL_MAX_COMPUTE_SHARED_MEMORY_SIZE                    0x8262
+#define GL_MAX_COMPUTE_UNIFORM_COMPONENTS                    0x8263
+#define GL_MAX_COMPUTE_ATOMIC_COUNTER_BUFFERS                0x8264
+#define GL_MAX_COMPUTE_ATOMIC_COUNTERS                       0x8265
+#define GL_MAX_COMBINED_COMPUTE_UNIFORM_COMPONENTS           0x8266
+#define GL_MAX_COMPUTE_WORK_GROUP_INVOCATIONS                0x90EB
+#define GL_MAX_COMPUTE_WORK_GROUP_COUNT                      0x91BE
+#define GL_MAX_COMPUTE_WORK_GROUP_SIZE                       0x91BF
+#define GL_COMPUTE_WORK_GROUP_SIZE                           0x8267
+#define GL_UNIFORM_BLOCK_REFERENCED_BY_COMPUTE_SHADER        0x90EC
+#define GL_ATOMIC_COUNTER_BUFFER_REFERENCED_BY_COMPUTE_SHADER 0x90ED
+#define GL_DISPATCH_INDIRECT_BUFFER                          0x90EE
+#define GL_DISPATCH_INDIRECT_BUFFER_BINDING                  0x90EF
+#define GL_COMPUTE_SHADER_BIT                                0x00000020
+#define GL_REFERENCED_BY_COMPUTE_SHADER                      0x930B
+void glDispatchCompute(GLuint num_groups_x, GLuint num_groups_y, GLuint num_groups_z);
+void glDispatchComputeIndirect(GLintptr indirect);
+
 // GL_ARB_get_program_binary
 #define GL_PROGRAM_BINARY_RETRIEVABLE_HINT     0x8257
 #define GL_PROGRAM_BINARY_LENGTH               0x8741

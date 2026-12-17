@@ -198,7 +198,7 @@ using namespace glint;
 extern "C" {
 
 void glBindBufferBase(GLenum target, GLuint index, GLuint buffer) {
-    if (target == GL_UNIFORM_BUFFER && ubo_ok() && !begin_reject()) return ubo_bind(index, buffer, 0, 0);
+    if (BufSlots s; buf_slots(target, s) && !begin_reject()) return ubo_bind(target, index, buffer, 0, 0);
     GlXfbBinding* b;
     if (bind_point(target, index, buffer, b)) *b = {buffer, 0u, 0u};
 }
@@ -211,9 +211,9 @@ void glBindBufferOffsetEXT(GLenum target, GLuint index, GLuint buffer, GLintptr 
 }
 
 void glBindBufferRange(GLenum target, GLuint index, GLuint buffer, GLintptr offset, GLsizeiptr size) {
-    if (target == GL_UNIFORM_BUFFER && ubo_ok() && !begin_reject()) {
-        if (buffer && (offset < 0 || size <= 0 || offset % static_cast<GLintptr>(kUboAlign))) return set_err(GL_INVALID_VALUE);
-        return ubo_bind(index, buffer, offset, size);
+    if (BufSlots s; buf_slots(target, s) && !begin_reject()) {
+        if (buffer && (offset < 0 || size <= 0 || (offset & static_cast<GLintptr>(s.align - 1u)))) return set_err(GL_INVALID_VALUE);
+        return ubo_bind(target, index, buffer, offset, size);
     }
     if (begin_reject()) return;
     if (target == GL_TRANSFORM_FEEDBACK_BUFFER && buffer && (!words(offset) || !words(size) || !size)) return set_err(GL_INVALID_VALUE);

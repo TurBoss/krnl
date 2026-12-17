@@ -346,7 +346,8 @@ enum class GpuCmdOp : uint16_t {
     kPipeSetStorageBuffer = 0x0230, // [hdr, stage, slot, buf_handle (kPipeNone), offset, size]: read/write range;
                                   //  stages 0, 1 and 3 when PipeCaps::max_gfx_storage_bufs, slot below it
     kPipeSetImage       = 0x0231, // [hdr, stage, slot, tex_handle (kPipeNone), fmt (PipeFmt), level, first_layer,
-                                  //  layers (0 = to the end)]: texel load, store and atomics on one level;
+                                  //  layers (0 = to the end)]: texel load, store and atomics on one level; of a 3D
+                                  //  texture all slices, or the single one first_layer for 2D images;
                                   //  stages 0, 1 and 3 when PipeCaps::max_gfx_images, slot below it
     kPipeDispatch       = 0x0232, // [hdr, groups_x, groups_y, groups_z] runs the bound compute shader
     kPipeDispatchIndirect = 0x0233, // [hdr, buf_handle, offset]: three u32 group counts from the buffer

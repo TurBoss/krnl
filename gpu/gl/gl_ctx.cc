@@ -3518,6 +3518,10 @@ void glGetTexParameterfv(GLenum target, GLenum pname, GLfloat* params) {
         *params = t.immutable ? static_cast<float>(v) : 0.0f;
         break;
     }
+    case GL_IMAGE_FORMAT_COMPATIBILITY_TYPE:
+        if (!images_ok()) return set_err(GL_INVALID_ENUM);
+        *params = GL_IMAGE_FORMAT_COMPATIBILITY_BY_SIZE;
+        break;
     case GL_TEXTURE_PRIORITY:     *params = t.priority; break;
     case GL_TEXTURE_RESIDENT:     *params = 1.0f; break;
     case GL_TEXTURE_BASE_LEVEL:   *params = static_cast<float>(t.base_level); break;
@@ -5285,6 +5289,7 @@ void glDeleteBuffers(GLsizei n, const GLuint* buffers) {
             if (g.bound_copy_write == id) g.bound_copy_write = 0u;
             xfb_buffer_deleted(id);
             ubo_buffer_deleted(id);
+            storage_buffer_deleted(id);
             tex_buffer_deleted(id);
             if (g.va_pos_vbo == id)  { g.va_pos_vbo = 0u;  g.va_pos_ptr = nullptr; }
             if (g.va_col_vbo == id)  { g.va_col_vbo = 0u;  g.va_col_ptr = nullptr; }
@@ -7056,6 +7061,12 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glGetProgramResourceiv),
         GL_PROC(glGetProgramResourceLocation),
         GL_PROC(glGetProgramResourceLocationIndex),
+        GL_PROC(glShaderStorageBlockBinding),
+        GL_PROC(glGetActiveAtomicCounterBufferiv),
+        GL_PROC(glBindImageTexture),
+        GL_PROC(glMemoryBarrier),
+        GL_PROC(glDispatchCompute),
+        GL_PROC(glDispatchComputeIndirect),
         GL_PROC(glProgramUniform1f),
         GL_PROC(glProgramUniform1fv),
         GL_PROC(glProgramUniform2f),

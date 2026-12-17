@@ -193,11 +193,25 @@ struct GlUbo {
     GlUboBinding bind[kMaxUboBindings];
 };
 
+// Binding points of buffers and images shaders write (gl_storage.cc)
+constexpr uint32_t kMaxSsboBindings = 32u, kMaxCounterBindings = 8u, kMaxImageUnits = 32u, kSsboAlign = 256u;
+struct GlImageUnit {
+    GLuint tex;
+    GLint  level, layer;
+    GLenum access, format; // 0: not bound since the context was made
+    bool   layered;
+};
+struct GlStorage {
+    uint32_t     ssbo_bound, counter_bound, dispatch_bound; // GL_SHADER_STORAGE_BUFFER, GL_ATOMIC_COUNTER_BUFFER, GL_DISPATCH_INDIRECT_BUFFER
+    GlUboBinding ssbo[kMaxSsboBindings], counter[kMaxCounterBindings];
+    GlImageUnit  image[kMaxImageUnits];
+};
+
 // Program pipeline object (gl_sso.cc): program names per stage, 0 vertex, 1 fragment, 2 geometry
 struct GlPipeline {
     bool        allocated, created; // named by glGenProgramPipelines, and used since
     bool        validated;
-    GLuint      stage[3];
+    GLuint      stage[3], compute;
     GLuint      active;             // glActiveShaderProgram
     const char* log;                // why glValidateProgramPipeline failed
 };
@@ -315,6 +329,7 @@ struct GlTexture : GlTexParams {
     bool     shared;
     uint32_t view_level, view_layer; // first ones in the storage
     uint32_t imm_levels;             // GL_TEXTURE_IMMUTABLE_LEVELS
+    bool     rgba; // colours are stored in RGBA order, as images of other formats see them
 };
 // Block data of a compressed image (gl_compress.cc)
 struct GlCompImage {
@@ -797,6 +812,7 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     uint32_t  active_query[abi::kPipeQueryTypes]; // per target: GL_SAMPLES_PASSED, GL_TIME_ELAPSED_EXT
     GlXfb     xfb;
     GlUbo             ubo;
+    GlStorage         storage;
     uint32_t  cond_query;   // query of the conditional rendering in progress
     bool      cond_discard; // its result discards rendering commands
     bool      win_rgb; // window colour buffers without alpha bits: alpha reads as 1 and is not written
@@ -1092,6 +1108,7 @@ uint64_t xfb_count(GLenum target); // primitives counted so far for a primitive 
 uint32_t* query_slot(GLenum target); // active query of a target, nullptr for unknown ones
 uint32_t glsl_capture_buffers();
 void glsl_programs_used(GLuint (&prog)[3]); // names in use: the program, or those of the pipeline's stages // bit per buffer the program in use records to, 0 without captured varyings
+bool bind_range(GLuint first, GLsizei count, GLuint limit); // of the bind commands for several objects, gl_bind.cc
 void glsl_buffer_sync(uint32_t id); // makes the CPU copy of a buffer current after the GPU wrote to it
 
 bool ubo_ok();
@@ -1100,12 +1117,43 @@ void ubo_buffer_deleted(uint32_t id);
 bool ubo_is_bound(uint32_t id);
 bool ubo_indexed(GLenum target, GLuint index, GLint64& v); // as xfb_indexed
 bool ubo_get_integer(GLenum pname, const gpu::shader::glsl::Options& o, GLint& v);
-void ubo_bind(GLuint index, GLuint buffer, GLintptr offset, GLsizeiptr size);
+void ubo_bind(GLenum target, GLuint index, GLuint buffer, GLintptr offset, GLsizeiptr size); // of buf_slots()
 bool ubo_program_iv(const gpu::shader::glsl::Program& p, GLenum pname, GLint* v);
+// gl_storage.cc
+bool ssbo_ok();     // GL_ARB_shader_storage_buffer_object
+bool counters_ok(); // GL_ARB_shader_atomic_counters
+bool images_ok();   // GL_ARB_shader_image_load_store
+bool compute_ok();  // GL_ARB_compute_shader
+void storage_limits(gpu::shader::glsl::Options& o); // from the pipe's capabilities
+// Indexed binding points of a buffer target: uniform, shader storage and atomic counter buffers
+struct BufSlots {
+    GlUboBinding* bind;
+    uint32_t      n, align;
+};
+bool buf_slots(GLenum target, BufSlots& s);
+void storage_buffer_deleted(uint32_t id);
+void storage_texture_deleted(uint32_t id);
+bool storage_indexed(GLenum target, GLuint index, GLint64& v); // as xfb_indexed
+bool storage_get_integer(GLenum pname, const gpu::shader::glsl::Options& o, GLint& v);
+bool storage_program_iv(const gpu::shader::glsl::Program& p, GLenum pname, GLint* v);
+uint32_t storage_block_members(const gpu::shader::glsl::Program& p, uint32_t block, GLint* out); // as ubo_block_members
+uint32_t counter_buffer_members(const gpu::shader::glsl::Program& p, uint32_t buffer, GLint* out);
+abi::PipeFmt image_unit_fmt(GLenum format); // texel format of an image unit's accesses
+// Image a unit refers to for a variable of IR target ir; kNone handle when its accesses are undefined
+struct ImageView {
+    GlTexture* tex;
+    uint32_t   handle, level, first, layers, size[4]; // size: as imageSize() returns it
+    abi::PipeFmt fmt;
+};
+bool image_view(const GlImageUnit& u, GLenum type, ImageView& v);
+uint32_t* glsl_storage_bind(GLuint prog, uint32_t block); // binding point of a storage block of program prog
+void glsl_dispatch(const uint32_t* groups, size_t indirect); // indirect: offset in the buffer bound for it, without groups
+bool glsl_tex_to_rgba(GlTexture& t); // converts the stored colours
 // Reflection of a program object's last link and the binding point of each of its blocks; nullptr with an error
 const gpu::shader::glsl::Program* glsl_program(GLuint name, gpu::Vec<uint32_t>** block_bind, bool* linked = nullptr);
 // Indices of the uniforms in a block, returns their number
 uint32_t ubo_block_members(const gpu::shader::glsl::Program& p, uint32_t block, GLint* out);
+const gpu::shader::glsl::Options& glsl_options(); // with a programmable pipe only
 // abi::kFmtCap* the pipe reports for f, or implied (GL's own assumption) when it reports none
 uint32_t glsl_fmt_caps(abi::PipeFmt f, uint32_t implied);
 // Whether f has all of the caps kFmtCapRender, Blend, Filter and Multisample, implied ones if the pipe reports none
@@ -1122,6 +1170,9 @@ inline uint32_t* buf_binding(GlContext& g, GLenum target) {
     case GL_COPY_WRITE_BUFFER:    return &g.bound_copy_write;
     case GL_TRANSFORM_FEEDBACK_BUFFER: return xfb_ok() ? &g.xfb.bound : nullptr;
     case GL_UNIFORM_BUFFER:       return ubo_ok() ? &g.ubo.bound : nullptr;
+    case GL_SHADER_STORAGE_BUFFER: return ssbo_ok() ? &g.storage.ssbo_bound : nullptr;
+    case GL_ATOMIC_COUNTER_BUFFER: return counters_ok() ? &g.storage.counter_bound : nullptr;
+    case GL_DISPATCH_INDIRECT_BUFFER: return compute_ok() ? &g.storage.dispatch_bound : nullptr;
     case GL_DRAW_INDIRECT_BUFFER: return g.glsl ? &g.bound_indirect : nullptr;
     case GL_QUERY_BUFFER:         return g.glsl ? &g.bound_query_buf : nullptr;
     case GL_TEXTURE_BUFFER:       return tex_buffer_ok() ? &g.bound_tex_buf : nullptr;
@@ -1555,6 +1606,7 @@ bool units_invalid(); // the program in use reads one unit through samplers of d
 // Program pipeline objects (gl_sso.cc) and the programs in them
 bool pipeline_stages(GLuint (&stage)[3]); // of the bound pipeline object, false without one
 GLuint pipeline_active();                 // its active program
+GLuint pipeline_compute();                // its compute program
 bool glsl_separable(GLuint prog);         // whether a pipeline can use the program, else sets the error
 bool glsl_linked(GLuint prog);            // the same for an active program
 uint32_t glsl_stages(GLuint prog);        // bit per stage with an executable

@@ -491,7 +491,8 @@ int32_t resolve_images(fb::FbDev* dev, uint32_t pid, const shader::Module& m, co
             !bo_mem(dev, v, 0, v.size, im.tex.mem))
             return abi::kErrInval;
         const bool is3d = v.tex.target == abi::PipeTexTarget::k3D;
-        const uint32_t depth = is3d ? 1 : v.tex.depth, first = b.first_layer;
+        const bool slice = is3d && si.target != shader::TexTarget::k3D;
+        const uint32_t depth = slice ? (v.tex.depth >> b.level ? v.tex.depth >> b.level : 1) : is3d ? 1 : v.tex.depth, first = b.first_layer;
         const uint32_t n = b.layers ? b.layers : (first < depth ? depth - first : 0);
         if (first >= depth || !n || n > depth - first) return abi::kErrInval;
         const PipeFmt f = b.fmt != PipeFmt::kNone ? b.fmt : v.tex.fmt;
@@ -500,7 +501,8 @@ int32_t resolve_images(fb::FbDev* dev, uint32_t pid, const shader::Module& m, co
         const pipe::Mem mem = im.tex.mem;
         im.tex = v.tex;
         im.tex.mem = mem, im.tex.fmt = f, im.level = b.level;
-        if (!is3d) im.tex.first_layer = first, im.tex.layers = n;
+        im.slice = slice;
+        if (!is3d || slice) im.tex.first_layer = first, im.tex.layers = n;
     }
     return 0;
 }

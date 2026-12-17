@@ -59,8 +59,8 @@ void init_image(ImgUnit& u, uint8_t* vram, uint64_t vram_size, const pipe::Image
     const bool is3d = t.target == abi::PipeTexTarget::k3D;
     const uint32_t l = im.level;
     u.w = mip(t.width, l), u.h = mip(t.height, l);
-    u.d = is3d ? mip(t.depth ? t.depth : 1, l) : pipe::view_layers(t);
-    const uint64_t off = pipe::linear_offset(t, l, is3d ? 0 : t.first_layer);
+    u.d = im.slice ? 1 : is3d ? mip(t.depth ? t.depth : 1, l) : pipe::view_layers(t);
+    const uint64_t off = pipe::linear_offset(t, l, is3d && !im.slice ? 0 : t.first_layer);
     u.slice = pipe::level_bytes(t.fmt, t.width, t.height, l);
     u.pitch = u.w * u.ops.bytes;
     if (t.pitch && t.levels <= 1 && t.target == abi::PipeTexTarget::k2D && t.pitch >= u.pitch)
@@ -271,6 +271,8 @@ void stage_mem_access(void* user, const ip::MemReq& q) {
                 d.v[0][l] = old;
             } else if (q.op == Op::kLdImg) {
                 uint32_t v[4] = {0, 0, 0, 0};
+                // A texel outside is zero, components the format lacks keep their value
+                if (!p && u.ok && pipe::fmt_info(u.fmt).comps < 4) v[3] = u.ops.unpack_i ? 1u : fmath::bits(1.0f);
                 if (p && u.ops.unpack_i) {
                     u.ops.unpack_i(p, v);
                 } else if (p) {

@@ -418,7 +418,7 @@ bool fb_place(GlContext& g, const GlAttach& a, const Image& im, uint32_t rows, b
     GlTexture* t = find_tex(g, a.name);
     TexPlace at;
     const bool cube = t && t->target == GL_TEXTURE_CUBE_MAP;
-    if (t && fbo_direct(g) && tex_place(*t, a.level, cube ? a.layer : kCubeFaces, at) && (t->shared || at.fmt == store_fmt(t->base_fmt, im.fmt))) {
+    if (t && fbo_direct(g) && tex_place(*t, a.level, cube ? a.layer : kCubeFaces, at) && (t->shared || at.fmt == store_fmt(t->base_fmt, im.fmt) || (t->rgba && at.fmt == tex_pipe_fmt(*t)))) {
         const uint32_t all = t->shared ? abi::pipe_layers(at.first, at.d > 1u ? at.d : tex_layer_count(*t)) : abi::kPipeAllLayers;
         if (t->pipe_stale) tex_pipe_refresh(*t);
         if (draw) t->gem_stale = true;
@@ -779,6 +779,7 @@ void tex_detach(uint32_t name) {
     for (size_t i = 0; i < g.tex_rts.count; ++i)
         if (g.tex_rts[i].handle && g.tex_rts[i].tex == name) gem_free(g.tex_rts[i].handle), g.tex_rts[i] = {};
     detach_all(g, GL_TEXTURE, name);
+    storage_texture_deleted(name);
 }
 
 void fb_release_all() {

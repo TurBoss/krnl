@@ -183,6 +183,7 @@ inline void lodq_params(const TexBinding& b, float* v, bool emulate_seamless = f
 struct Image {
     Texture tex;
     uint32_t level = 0;
+    bool slice = false; // slice tex.first_layer of a 3D texture as a 2D image
     bool bound() const { return tex.fmt != PipeFmt::kNone; }
 };
 
