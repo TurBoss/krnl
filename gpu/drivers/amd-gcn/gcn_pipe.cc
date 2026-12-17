@@ -590,7 +590,8 @@ void pipe_caps_hook(FbDev* self, abi::PipeCaps& c) {
                  abi::kPipeFeatTexCompressed | abi::kPipeFeatTexRgtc | abi::kPipeFeatSrgb | abi::kPipeFeatFmtWide |
                  abi::kPipeFeatDepthFloat | abi::kPipeFeatDualSrc | abi::kPipeFeatStreamOut |
                  abi::kPipeFeatGeometry;
-    c.features2 = abi::kPipeFeat2TexBptc | abi::kPipeFeat2CullDistance | abi::kPipeFeat2FineDerivatives | abi::kPipeFeat2TargetReads;
+    c.features2 = abi::kPipeFeat2TexBptc | abi::kPipeFeat2CullDistance | abi::kPipeFeat2FineDerivatives | abi::kPipeFeat2TargetReads |
+                  abi::kPipeFeat2GroupVote | abi::kPipeFeat2HelperInput | abi::kPipeFeat2FloatExchange;
     // multisampled targets and textures in 2D macro tiles on CIK / VI, at the standard sample locations; sample
     // shading runs every sample
     c.sample_counts = 1u;
@@ -4814,7 +4815,8 @@ const char* img_entry(const GcnDev* d, const P::Image& im, GcnImgEntry& e, uint3
     uint32_t sh = 0u;
     while ((1u << sh) < bpp) ++sh;
     e.shift = abi::cpu_to_le32(sh);
-    e.atomics = abi::cpu_to_le32(t.fmt == P::PipeFmt::kR32Uint || t.fmt == P::PipeFmt::kR32Sint ? 1u : 0u);
+    const bool i32 = t.fmt == P::PipeFmt::kR32Uint || t.fmt == P::PipeFmt::kR32Sint;
+    e.atomics = abi::cpu_to_le32(i32 ? 1u : t.fmt == P::PipeFmt::kR32Float ? 2u : 0u);
     return nullptr;
 }
 

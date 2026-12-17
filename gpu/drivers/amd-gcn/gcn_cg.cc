@@ -1223,7 +1223,9 @@ bool Cg::emit_img(const S::Inst& ins) {
     }
     if (atom) {
         const Opd ok32 = R(vreg(Rc::kS, 2, 2)), both = R(vreg(Rc::kS, 2, 2));
-        valu(VOp::kCmpNeU, ok32, R(geo.v, 6), vgpr(H(kInl0)));
+        // exchanges also on 32-bit float texels (kPipeFeat2FloatExchange), the bits moved as they are
+        if (ins.atom == S::AtomOp::kXchg) valu(VOp::kCmpNeU, ok32, R(geo.v, 6), vgpr(H(kInl0)));
+        else valu(VOp::kCmpEqU, ok32, R(geo.v, 6), vgpr(H(128u + 1u)));
         sop2(kSAndB64, both, in, ok32);
         in = both;
     }
@@ -1608,6 +1610,17 @@ bool Cg::emit_alu(const S::Inst& ins) {
             case S::Op::kOr:   valu(VOp::kOr, D, a, b); break;
             case S::Op::kXor:  valu(VOp::kXor, D, a, b); break;
             case S::Op::kINeg: valu(VOp::kSubI, D, H(kInl0), vgpr(a)); break;
+            case S::Op::kVoteAny: { // the lanes of exec with a != 0, as a uniform bool from either half of the mask
+                const Opd cnd = R(vreg(Rc::kS, 2, 2)), m = R(vreg(Rc::kS, 2, 2)), lo = R(vreg(Rc::kS, 2, 2)),
+                          hi = R(vreg(Rc::kS, 2, 2)), any = R(vreg(Rc::kS, 2, 2));
+                valu(VOp::kCmpNeU, cnd, a, vgpr(H(kInl0)));
+                sop2(kSAndB64, m, cnd, H(kExec));
+                valu(VOp::kCmpNeU, lo, R(m.v, 0), vgpr(H(kInl0)));
+                valu(VOp::kCmpNeU, hi, R(m.v, 1), vgpr(H(kInl0)));
+                sop2(kSOrB64, any, lo, hi);
+                valu(VOp::kCndmask, D, H(kInl0), H(193u), any);
+                break;
+            }
             case S::Op::kIAbs: {
                 const Opd n = tv();
                 valu(VOp::kSubI, n, H(kInl0), vgpr(a));
@@ -3856,6 +3869,11 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
                 g.copy(R(g.io_reg(g.in_vr, i, 0)), R(g.fixed(Rc::kV, pos)));
                 g.copy(R(g.io_reg(g.in_vr, i, 2)), R(g.fixed(Rc::kV, pos + 2u)));
                 g.valu(VOp::kRcp, R(g.io_reg(g.in_vr, i, 3)), R(g.fixed(Rc::kV, pos + 3u)));
+                continue;
+            }
+            if (in.sem == S::Sem::kHelper) { // the lanes s_wqm added, and those the stipple leaves out
+                g.valu(VOp::kCndmask, R(g.io_reg(g.in_vr, i, 0)), H(193u), H(kInl0), R(g.r_live));
+                zero(1);
                 continue;
             }
             if (in.sem == S::Sem::kFrontFace) {

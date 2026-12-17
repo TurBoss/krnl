@@ -1437,7 +1437,7 @@ struct GcnImgEntry {
     uint32_t w, h, d;     // texels, rows, layers or slices; 0 when unbound
     uint32_t pitch, slice; // V#: bytes between rows and between layers / slices
     uint32_t shift;       // V#: log2 of the texel bytes
-    uint32_t atomics;     // 1: 32-bit integer texels take atomics
+    uint32_t atomics;     // 1: 32-bit integer texels take atomics, 2: 32-bit float ones exchanges only
     uint32_t tsharp;      // 1: desc is a T#
 };
 static_assert(sizeof(GcnImgEntry) == kGcnImgEntryBytes);

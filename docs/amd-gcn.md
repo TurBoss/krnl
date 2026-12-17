@@ -10,6 +10,10 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
 - **Component-wise ALU destinations:** each component is written in place unless a component
   evaluated after it reads the same register. Components are evaluated after the other components
   that read their register. Only cycles (swaps, rotations) go through a temp, one per cycle.
+- **VoteAny** (kPipeFeat2GroupVote): v_cmp of the operand, ANDed with EXEC, then each half of the mask
+  compared against 0 by v_cmp and the two ORed, so every lane gets the same bool without SCC.
+- **Helper input** (kPipeFeat2HelperInput): true in the lanes s_wqm adds to the starting pixels and
+  in those the stipple drops (not in r_live at the start of the fragment shader).
 
 ## Compute
 
@@ -39,7 +43,8 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
     are allowed. buffer_load/store_format_xyzw and buffer_atomic_* use the byte offset
     (x << shift) + y * pitch + z * slice.
   - EXEC is limited to lanes whose coordinates are inside the level; loads of other lanes return 0.
-    Atomics only work on R32 integer texels.
+    Atomics only work on R32 integer texels; R32 float ones take exchanges (kPipeFeat2FloatExchange,
+    image/buffer_atomic_swap moving the bits as radeonsi's float imageAtomicExchange).
   - Linear textures are addressed as gpu::sw does. The driver's colour chains are addressed through
     gcn_tex_level, and buffer images directly.
   - The texture unit's linear modes need a 256-byte base and are not used for single-level tight
