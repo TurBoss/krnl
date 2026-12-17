@@ -61,7 +61,8 @@ inline int32_t cpu_reg_write_op(uint32_t reg, uint64_t value) {
 // Boot self-test: an x2APIC MSR read in xAPIC mode raises #GP, which must come back as an error.
 inline bool rdmsr_fault_selftest() {
     uint64_t apic_base = 0, v = 0;
-    if (!cpu_has_msr() || hal_rdmsr_safe(0x1Bu, &apic_base) != 0) return false;
+    if (!cpu_has_msr()) return false;
+    if (hal_rdmsr_safe(0x1Bu, &apic_base) != 0) return true; // no local APIC: this read faulted and came back
     // x2APIC registers fault in xAPIC mode, and the DFR does not exist in x2APIC mode.
     const bool x2apic = (apic_base & (1u << 10)) != 0;
     return hal_rdmsr_safe(x2apic ? 0x80Eu : 0x802u, &v) != 0;

@@ -828,6 +828,44 @@ extern "C" int main(int argc, char** argv) {
                 glDeleteProgram(p);
                 glDeleteTextures(1, &t);
                 probe_patch("glsl_tex_narrow", 636, 366, 40, 100, 120);
+
+                // Vary both coordinates to exercise row pitch and component order.
+                const uint8_t texels[] = {255, 0, 0, 255, 0, 255, 0, 255,
+                                          0, 0, 255, 255, 255, 255, 255, 255};
+                glGenTextures(1, &t);
+                glBindTexture(GL_TEXTURE_2D, t);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, texels);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+                p = make_prog(vs_s, "uniform sampler2D s; varying vec2 v_uv;\n"
+                                    "void main() { gl_FragColor = texture2D(s, v_uv); }\n");
+                glUseProgram(p);
+                draw_quad(600, 320, 680, 420);
+                probe_patch("glsl_nearest_00", 618, 344, 255, 0, 0, 1);
+                probe_patch("glsl_nearest_10", 658, 344, 0, 255, 0, 1);
+                probe_patch("glsl_nearest_01", 618, 394, 0, 0, 255, 1);
+                probe_patch("glsl_nearest_11", 658, 394, 255, 255, 255, 1);
+                draw_quad(600, 320, 680, 420, 0, 1.25f, -0.25f, 1.25f, -0.25f);
+                probe_patch("glsl_nearest_repeat", 636, 366, 0, 0, 255, 1);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                draw_quad(600, 320, 680, 420, 0, 1.25f, -0.25f, 1.25f, -0.25f);
+                probe_patch("glsl_nearest_clamp", 636, 366, 0, 255, 0, 1);
+                // The right vertex has w=4. At 65% of the projected width
+                // the interpolated u is about 0.32, still in the left texel.
+                glBegin(GL_TRIANGLES);
+                glTexCoord2f(0, 0.25f); glVertex4f(600, 320, 0, 1);
+                glTexCoord2f(1, 0.25f); glVertex4f(2720, 1280, 0, 4);
+                glTexCoord2f(0, 0.25f); glVertex4f(600, 420, 0, 1);
+                glEnd();
+                probe_patch("glsl_perspective_uv", 650, 330, 255, 0, 0, 1);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                draw_quad(600, 320, 680, 420, 0, 0.5f, 0.5f, 0.5f, 0.5f);
+                probe_patch("glsl_bilinear_center", 636, 366, 128, 128, 128, 1);
+                glUseProgram(0);
+                glDeleteProgram(p);
+                glDeleteTextures(1, &t);
             }
 
             // 26d. GLSL discard + varying UV
@@ -1347,6 +1385,45 @@ extern "C" int main(int argc, char** argv) {
             ok ? ++g_pass : ++g_fail;
             printf("[%s] %s\n", ok ? "PASS" : "FAIL", name);
         };
+        // Depth-only clears preserve stencil. A subsequent stencil test
+        // must see the preceding draw's depth, including across a tile edge.
+        GLint sbits = 0;
+        glGetIntegerv(GL_STENCIL_BITS, &sbits);
+        if (sbits >= 8) {
+            set_ortho_2d();
+            reset_state();
+            glPushAttrib(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT | GL_CURRENT_BIT);
+            glStencilMask(0xff);
+            glClearStencil(0x5a);
+            glClear(GL_STENCIL_BUFFER_BIT);
+            glClearDepth(0.75);
+            glClear(GL_DEPTH_BUFFER_BIT);
+            glEnable(GL_DEPTH_TEST);
+            glColor3f(1, 0, 0);
+            draw_quad(124, 124, 132, 132, 0.5f);
+            glEnable(GL_STENCIL_TEST);
+            glStencilFunc(GL_EQUAL, 0x5a, 0xff);
+            glStencilOp(GL_KEEP, GL_INCR, GL_DECR);
+            glColor3f(0, 1, 0);
+            draw_quad(120, 120, 136, 136, 0.f);
+            glDisable(GL_STENCIL_TEST);
+            glColor3f(0, 0, 1);
+            draw_quad(120, 120, 136, 136, -0.25f);
+            bool valid = true;
+            for (int x = 122; x <= 134; x += 4) {
+                const bool inside = x >= 124 && x < 132;
+                GLfloat z = 0.f;
+                uint8_t stencil = 0, rgba[4]{};
+                glReadPixels(x, 128, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+                glReadPixels(x, 128, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &z);
+                glReadPixels(x, 128, 1, 1, GL_STENCIL_INDEX, GL_UNSIGNED_BYTE, &stencil);
+                valid &= near_rgb(rgba, inside ? 255 : 0, inside ? 0 : 255, 0, 1) &&
+                         fabsf(z - (inside ? 0.25f : 0.5f)) < 0.0001f && stencil == (inside ? 0x5b : 0x59);
+            }
+            glPopAttrib();
+            check("depth_stencil_visibility", valid && glGetError() == GL_NO_ERROR);
+        }
+
         GLuint tex = 0;
         GLint v = 0;
         glGenTextures(1, &tex);

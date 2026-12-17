@@ -1,0 +1,78 @@
+// Wave32 vertex compilation for interleaved attributes, uniforms and current values.
+// SPDX-License-Identifier: GPL-2.0-only
+#include "host_alloc.h"
+#include "drivers/amd-rdna/rdna_vertex.h"
+#include <cassert>
+#include <cstdio>
+#include <initializer_list>
+
+using namespace fb::rdna;
+using namespace gpu::shader;
+
+int main() {
+    Module vs, fs;
+    vs.stage = Stage::kVertex;
+    fs.stage = Stage::kFragment;
+    const auto pos = isrc(vs.input(Sem::kGeneric, 0));
+    const auto normal = isrc(vs.input(Sem::kGeneric, 2));
+    const auto color = isrc(vs.input(Sem::kGeneric, 3));
+    const auto col = odst(vs.output(Sem::kColor));
+    const auto clip = odst(vs.output(Sem::kPosition));
+    fs.input(Sem::kColor);
+    fs.input(Sem::kTexCoord); // never written by the VS
+    vs.cbuf(3, 5);
+    const auto r = vs.temp();
+    for (uint8_t i = 0; i < 4; ++i) {
+        const auto c = csrc(3, i);
+        const auto v = swizzled(pos, swz_rep(i));
+        if (i) vs.emit(Op::kMad, rdst(r), c, v, rsrc(r));
+        else vs.emit(Op::kMul, rdst(r), c, v);
+    }
+    vs.emit(Op::kMov, clip, rsrc(r));
+    vs.emit(Op::kDp3, rdst(r, 1), normal, csrc(3, 4));
+    vs.emit(Op::kMov, col, color);
+    vs.emit(Op::kIf, {}, rsrc(r));
+    vs.emit(Op::kRet);
+    vs.emit(Op::kEndIf);
+    vs.emit(Op::kMov, col, msrc(vs.imm_f(0, 0, 0, 1)));
+
+    gpu::pipe::State st;
+    st.vs_ir = &vs;
+    st.fs_ir = &fs;
+    st.nattrib = 2;
+    st.attrib[0] = {0, 0, abi::PipeFmt::kR32G32B32Float, 0};
+    st.attrib[1] = {2, 0, abi::PipeFmt::kR32G32Float, 12};
+    st.vb[0].stride = 20;
+    VertexShader shader;
+    for (Isa target : {Isa::kGfx101, Isa::kGfx103, Isa::kGfx11}) {
+        assert(compile_vertex(target, st, 0, shader));
+        assert(shader.num_vgprs == wave32_vgpr_alloc(target, 40));
+        for (uint32_t w : shader.code)
+            std::printf("0x%02x 0x%02x 0x%02x 0x%02x\n", w & 255, w >> 8 & 255, w >> 16 & 255, w >> 24);
+        std::puts("end");
+        // General linking: the unlinked texture coordinate first, then the colour.
+        const uint8_t linked[] = {1, 0};
+        assert(compile_vertex(target, st, linked, 2, shader));
+        assert(shader.num_vgprs == wave32_vgpr_alloc(target, 40));
+        for (uint32_t w : shader.code)
+            std::printf("0x%02x 0x%02x 0x%02x 0x%02x\n", w & 255, w >> 8 & 255, w >> 16 & 255, w >> 24);
+        std::puts("end");
+        const uint8_t beyond[] = {2};
+        assert(!compile_vertex(target, st, beyond, 1, shader));
+        assert(!compile_vertex(target, st, 1, shader) && shader.code.empty() && !shader.num_vgprs);
+        st.vb[0].divisor = 1;
+        assert(!compile_vertex(target, st, 0, shader) && shader.code.empty());
+        st.vb[0].divisor = 0;
+        st.attrib[1].fmt = abi::PipeFmt::kR16G16Float;
+        assert(!compile_vertex(target, st, 0, shader) && shader.code.empty());
+        st.attrib[1].fmt = abi::PipeFmt::kR32G32Float;
+        fs.inputs[0].index = 1;
+        assert(!compile_vertex(target, st, 0, shader));
+        fs.inputs[0].index = 0;
+        st.rs.clip_mask = 1;
+        assert(!compile_vertex(target, st, 0, shader));
+        st.rs.clip_mask = 0;
+    }
+    vs.temp(64);
+    assert(!compile_vertex(Isa::kGfx103, st, 0, shader));
+}

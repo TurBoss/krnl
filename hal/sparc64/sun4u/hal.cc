@@ -520,6 +520,8 @@ extern "C" void hal_trap_handler(TrapFrame64* frame) {
     halt();
 }
 
+extern "C" char hal_bootargs[]; // filled by start.S
+
 extern "C" [[noreturn]] void hal_main(uint64_t of_entry) {
     set_primary_ctx(0);
 
@@ -610,6 +612,7 @@ extern "C" [[noreturn]] void hal_main(uint64_t of_entry) {
         .pci_io_phys = kSabrePciIo,
         .pci_mem_phys = kSabrePciMem,
         .call_frame = 48, // the six register arguments, above the save area of task_init_context
+        .cmdline = hal_bootargs,
     };
 
     kern_main(ops, boot);

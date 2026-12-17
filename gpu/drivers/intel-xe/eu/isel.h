@@ -64,6 +64,7 @@ private:
     bool returned = false;
     bool halts = false; // KILL ends the pixel with HALT
     bool live = false;  // stores are only for the pixels in live_flag
+    bool ordered = false; // the next read waits for earlier threads with the same pixels
     // structured flow; RET inside it sets ret_v and masks the lane off through BREAK or guard IFs
     struct Flow {
         bool loop, ret;
@@ -345,7 +346,7 @@ private:
     void barrier6();
     Opnd dwords(Opnd bytes);
     Opnd behind(Opnd a, uint32_t add);
-    bool inside6(const gpu::shader::Inst& in, bool buf, Opnd at, bool& pred);
+    bool inside6(const gpu::shader::Inst& in, bool buf, bool writes, Opnd at, bool& pred);
     Opnd surface6(bool buf, Opnd at);
     void mem_access6(const gpu::shader::Inst& in);
     void mem_atomic6(const gpu::shader::Inst& in, Atomic op);

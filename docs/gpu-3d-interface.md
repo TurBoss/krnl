@@ -29,7 +29,7 @@ libGL offers an extension when the caps have what it needs, and nothing has to b
 
 | Extension | Needs from the driver |
 |---|---|
-| ARB_texture_view, ARB_copy_image, ARB_clear_texture | views of textures as other formats of the same size; `kFormatCaps` of these formats |
+| ARB_texture_view, ARB_copy_image, ARB_clear_texture | views of textures as other formats of the same size; `kFormatCaps` of these formats: the unsigned integer format of each size renders, and has samples if any colour format of that size has |
 | ARB_sample_shading | `kPipeFeat2SampleShading`, multisampling |
 | ARB_viewport_array, ARB_fragment_layer_viewport | `kPipeFeat2MultiViewport`, geometry shaders |
 | AMD_vertex_shader_layer | `kPipeFeat2VertexLayer`, geometry shaders; AMD_vertex_shader_viewport_index also `kPipeFeat2MultiViewport` |
@@ -39,6 +39,7 @@ libGL offers an extension when the caps have what it needs, and nothing has to b
 | KHR_robustness, ARB_robustness | `DrmOp::kResetStatus`; robust buffer access is what gpu-srv does for every context |
 | KHR_debug, ARB_debug_output | nothing: libGL reports its errors with the command that raised them, `glContextDebug()` asks for a debug context |
 | ARB_stencil_texturing, ARB_texture_stencil8 (stored with unused depth) | `kFmtCapTexture` of `kS8Uint`, integers in shaders |
+| ARB_framebuffer_object, depth and stencil attachments from two images | `kPipeFeat2StencilTarget`, else `GL_FRAMEBUFFER_UNSUPPORTED`; only level 0, images of the same size and layer, not layered |
 | ARB_framebuffer_no_attachments | `kPipeFeat2EmptySamples` |
 | ARB_texture_compression_bptc | `kPipeFeat2TexBptc`, two- and three-dimensional images |
 | ARB_ES3_compatibility | OpenGL 3.3; without `kPipeFeat2TexEtc2` libGL decodes ETC2 and EAC textures when they are loaded |
@@ -88,6 +89,9 @@ value. The software pipe and the Intel drivers have the bit.
 
 `textureSamples()` and `imageSamples()` read words that libGL writes into the constants before each draw, like the sizes of
 images. Multisampled images cannot be accessed (`GL_MAX_IMAGE_SAMPLES` is 0), but their samples can be asked for.
+
+Colour formats without `kFmtCapMultisample` have multisampled textures and renderbuffers with one sample. Images with one
+sample can be bound as `k2D` or `k2DArray` and as `k2DMS` or `k2DMSArray`; those with more only as the latter.
 
 `kPipeFeat2TargetReads` allows a texture that is also a target of the draw. The draw sees what earlier draws wrote to it,
 without a command in between. `glTextureBarrier` only ends libGL's own batch of immediate geometry.
@@ -470,6 +474,7 @@ instructions). They are not corrected, as step 5 removes them.
 | matrox-mga, ati-radeon, intel-i915 | old hooks become the one draw function |
 | amd-r300, amd-r600, intel-i965 | old hooks are replaced by the pipe |
 | nv-tesla, nv-fermi, amd-gcn, virtio-gpu | old hooks are removed, they have the pipe |
+| [amd-rdna](amd-rdna.md#continuing-the-driver) | Navi 23 uses the host-addressed pipe with native compute and selected graphics draws |
 | intel-xe, intel-gen6 | none |
 
 amd-r300, amd-r600 and intel-i965 have programmable hardware and get the pipe like the other cards with shaders. None of
@@ -511,7 +516,11 @@ starts as `FbDev::tile_scanout` says, off unless the driver sets it for hardware
 driver that only wants shown buffers tiled returns false for the others. The status shows both and the number of `tiled`
 buffers. With `tile_scanout` gpu-srv reports `kDrmCapTileScanout`, and libGL takes two new buffers for a window that
 flips, even if the firmware's framebuffer is free to be one. Linear stay: 2D surfaces, depth, buffers with mipmaps, the buffer that
-aliases the firmware's framebuffer, and a buffer for which video memory has no room in the tiled size.
+aliases the firmware's framebuffer, and a buffer for which video memory has room in linear rows only.
+
+If video memory is full and the driver has `hw_sys_take`, colour buffers get system pages, with the layout for drawing only: no plane
+reads them, so `shows` is false and flips copy. Without `color_layout` they get linear rows there. Depth buffers get system pages, too. Without free system pages both are in memory of
+the server, which the GPU does not reach.
 
 Typed textures and depth buffers have their own hooks (`pipe_tex_size`, `pipe_zs_size`, `pipe_tex_write`, `pipe_tex_read`).
 `pipe_tex_copy` copies between such an image and a buffer on the GPU; without it, or where it returns false, the texels go
@@ -579,6 +588,7 @@ If the destination or the source is tiled, gpu-srv tries in this order:
   `begin` returns the aperture and `end` does nothing; the least recently used fence is taken when none is free.
 - Without one `begin` lets the GPU copy the rectangle to linear staging memory if its pixels are kept, and `end` lets it copy
   the rectangle back if it was written. Detiling by the CPU is the last resort.
+- `color_read` is optional, for large reads: the driver copies pixels to rows of the CPU itself and can work ahead.
 - The driver may widen the rectangle to whole tiles for itself. `at` points at the first pixel of `r` all the same. If `keep`
   is false, the pixels outside `r` still have to survive.
 - `begin` returns false if there is no view, for example outside the aperture. gpu-srv then copies the rectangle to a linear
@@ -625,6 +635,38 @@ the guilty resets stay with the process: the screen and the mappings are given u
 fid the server does not know, from an open of a server before it, is answered with `kErrReset`. Unfinished command
 streams take turns by process first, then by open.
 
+### Unfinished work of a client
+
+`Pace` (`gpu/gpu-srv/pace.h`) limits the GPU work that clients have unfinished to 30 ms together, with an equal share for each
+client that has some. It only uses `hw_fence` and `hw_fence_passed`; drivers without them have no limit.
+
+- The server counts commands by kind (draw, clear, copy, compute, upload, the old ones) and sets a fence when those since the last
+  one are worth a quarter of the share, after 64 commands at the latest. When fences pass, the time between them gives the mean
+  time of each kind. A client may go on while its unfinished commands are expected to take less than its share. Light clients
+  therefore need neither a clock nor a fence of their own in most command streams.
+- A kind that is not known yet starts with one command and doubles with each fence. A command that takes longer than the share
+  runs alone, so the least wait of the others is one command of each busy client.
+- A client that is held back keeps the rest of its stream in the server, like after a slice of vertices (`kPipeMore`). The server
+  looks again each millisecond or with the next request and serves the others. Later requests of the same file wait in
+  `DrmClientCtx::waiting`; closing the file answers them all with an error. A lost ring ends the limit, the stream then gets
+  `kErrReset`.
+- No fence passed for 5 s: the server calls `hw_wait_idle`, where every driver has a limit and gives a GPU up that hangs, so
+  `hw_fence_passed` need not notice that.
+- Known limit: when commands of one kind get costlier by far at once, what was let in with the old estimate has to run once:
+  with draws of 20 us followed by draws of 13 ms, up to 18 s in the simulation of `run_pace.sh`.
+
+Measured on the Surface Pro 3, one program that blits 64 MiB targets without end (13 ms each), a second one that draws a
+triangle and waits for it: the longest wait was 19 s, now 82 ms, 28 ms on average. `/dev/fb0/ctl` answered after up to 548 ms,
+now 0.3 ms. After the first program was killed with the pool full, the next client waited 26 s, now 0.1 s. Alone, the blits take
+as long as before, Quake has the same 730 to 760 fps at 320x240 and 176 at 1920x1080; in `glbench` a quad after a blend state change went
+from 12 to 13 us, the rest is within the noise.
+
+The server still waits for the whole GPU, now for a bounded time, in these cases: the CPU reads or writes a buffer or texture that
+the driver has no copy for (`buf_read`, `bo_write`, `surface_write`, `cpu_sync`, the software paths of copies, blits, clears, draws and
+dispatches, `/dev/fb0/data`), video memory or shader memory is full (`vram_reap`, `pipe_reap`), and for queries, fences and the
+release of objects that a driver has no hook for. A buffer of 64 KiB or more is cleared by the CPU without `hw_vram_clear`: 5 to 20 ms for
+64 MiB on the Surface. A clear queued by intel-gen6 would save that.
+
 ## GPU resets
 
 A reset takes all queued work of an engine, also that of other clients. Each client learns about its own losses:
@@ -654,7 +696,7 @@ A reset takes all queued work of an engine, also that of other clients. Each cli
 - A command that the server only refuses loses nothing: libvk returns `VK_ERROR_UNKNOWN` for that call and the device
   lives on. What a driver cannot do has to show in the limits, features and format properties before.
 
-A driver that gives its ring or channel up (amd-gcn, nv-tesla, nv-fermi when a wait times out) calls `gpu_reset` with
+A driver that gives its ring or channel up (amd-gcn, intel-gen6, nv-tesla, nv-fermi when a wait times out) calls `gpu_reset` with
 `ok` false and sets `FbDev::hw_lost` until it has a new ring. The device is lost, with no new error code:
 
 - The server answers `kErrReset` to pipe objects, shaders, draws, clears, copies, compute and the old 3D commands, also for
@@ -664,6 +706,8 @@ A driver that gives its ring or channel up (amd-gcn, nv-tesla, nv-fermi when a w
 - `kResetStatus` reports `kResetGpuDown` to every client. Freeing shaders, queries and buffers, `kResetStatus` and query
   results go on; queries and fences end with `kPipeQueryLost` at once, also with `kPipeQueryWait`, so no client waits
   forever. What is freed stays taken until there is a new ring, since the GPU may still use it.
+- Reads of buffers in a layout of the driver fail, also when the loss comes during the read: a driver's `color_read` and
+  `color_cpu_begin` with `keep` return false then (`ColorView`, `color_test.cc`).
 - The display is not the 3D engine: modesets, the console, dumb buffers and 2D commands go on with the CPU.
 - When the driver has a new ring it clears `hw_lost`. Opens from before stay refused and down (`DrmClientCtx::epoch`),
   clients make new ones (a new VkDevice, a new GL context); the server releases what it held.
@@ -712,6 +756,8 @@ without them returns `QueryState::kLost` for a query; its clients then see "unkn
   model also reports work that does not wait for what is in a cache: 2D operations, texture reads and CPU reads.
 - `gpu/drivers/intel-i915/test/run_i915.sh`: the same for Intel Gen3. The model runs the pixel shaders and has the texture
   layouts of Mesa.
+- `gpu/drivers/intel-gen6/test/run_sysmem.sh`: GTT entries, flushes and pages of BOs in system memory, with the addresses, the
+  pages or the budget used up.
 
 The tests of the Radeon and Intel drivers share `gpu/drivers/common/test/fixed_driver.h`: random state, textures and
 triangles chosen by the caps of the driver. A driver adds a model of its card.

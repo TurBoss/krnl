@@ -19,7 +19,7 @@
 
 namespace {
 
-constexpr char kFile[] = "/fs/filetest.txt", kText[] = "0123456789abcdef";
+constexpr char kFile[] = "/ext2/tmp/filetest.txt", kText[] = "0123456789abcdef";
 int g_bad = 0;
 
 void check(bool ok, const char* what, int at) {
@@ -125,7 +125,7 @@ void large() {
     close(ro);
 
     check(writefile(AT_FDCWD, kFile, out, 5000, 0) == 5000 && readfile(AT_FDCWD, kFile, in, kLarge, 0) == 5000 && memcmp(in, out, 5000) == 0, "writefile and readfile", 5000);
-    check(fails(readfile(AT_FDCWD, "/fs/none", in, 10, 0), ENOENT), "readfile without the file", errno);
+    check(fails(readfile(AT_FDCWD, "/ext2/tmp/none", in, 10, 0), ENOENT), "readfile without the file", errno);
     FILE* f = fopen(kFile, "w");
     const size_t put = f ? fwrite(out, 1, kLarge, f) : 0;
     if (f) fclose(f);
@@ -175,10 +175,16 @@ void creation(const char* dir) {
     errno = 0;
     check(fails(open(path, O_WRONLY | O_CREAT | O_EXCL | O_TRUNC, 0644), EEXIST), "O_EXCL of an existing file", errno);
     check(fails(open(dir, O_RDONLY | O_CREAT | O_EXCL, 0644), EEXIST), "O_EXCL of a directory", errno);
+    errno = 0;
+    FILE* existing = fopen(path, "wbx");
+    check(!existing && errno == EEXIST, "fopen with x of an existing file", errno);
+    if (existing) fclose(existing);
     struct stat st = {};
     check(stat(path, &st) == 0 && st.st_size == 1, "the file after O_EXCL", static_cast<int>(st.st_size));
     const int again = open(path, O_WRONLY | O_CREAT, 0644);
     check(again >= 0 && close(again) == 0 && unlink(path) == 0, "without O_EXCL", again);
+    FILE* created = fopen(path, "w+x");
+    check(created && fclose(created) == 0 && unlink(path) == 0, "fopen with x of a new file", errno);
 }
 
 // A terminal takes as much as fits: a short count, then EAGAIN.
@@ -265,8 +271,8 @@ void arguments() {
     check(fails(execve(kProgram, huge, nullptr), E2BIG), "too long an argument", errno);
     check(fails(execve(kProgram, huge, envp), E2BIG) && getenv("LAST") == nullptr && getenv("FILETEST") != nullptr, "environment after a failed exec", errno);
     check(fails(execve("/boot/none", argv, envp), ENOENT), "exec of no file", errno);
-    check(mkdir("/fs/filetest.dir", 0755) == 0 && fails(execve("/fs/filetest.dir", argv, envp), EACCES), "exec of a directory", errno);
-    rmdir("/fs/filetest.dir");
+    check(mkdir("/ext2/tmp/filetest.dir", 0755) == 0 && fails(execve("/ext2/tmp/filetest.dir", argv, envp), EACCES), "exec of a directory", errno);
+    rmdir("/ext2/tmp/filetest.dir");
     free(big);
 }
 
@@ -417,8 +423,7 @@ int hold(int argc, char** argv) {
 
 // What the file system says about its free space, empty where it has no such file.
 void space(const char* dir, char (&text)[128]) {
-    const bool ext2 = strncmp(dir, "/ext2", 5) == 0;
-    const int fd = ext2 || strncmp(dir, "/fs", 3) == 0 ? open(ext2 ? "/ext2/.statfs" : "/fs/statfs", O_RDONLY) : -1;
+    const int fd = strncmp(dir, "/ext2", 5) == 0 ? open("/ext2/.statfs", O_RDONLY) : -1;
     const ssize_t n = fd >= 0 ? read(fd, text, sizeof(text) - 1) : 0;
     text[n > 0 ? n : 0] = '\0';
     if (fd >= 0) close(fd);
@@ -730,11 +735,10 @@ extern "C" int main(int argc, char** argv) {
     sockets(4);
     large();
     environment();
-    creation("/fs");
-    positions("/fs");
-    sizes("/fs");
-    deleted("/fs");
-    if (access("/ext2/tmp", F_OK) == 0) creation("/ext2/tmp"), positions("/ext2/tmp"), sizes("/ext2/tmp"), deleted("/ext2/tmp");
+    creation("/ext2/tmp");
+    positions("/ext2/tmp");
+    sizes("/ext2/tmp");
+    deleted("/ext2/tmp");
     short_write();
     close_on_exec();
     arguments();

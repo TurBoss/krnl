@@ -13,6 +13,8 @@ console and remote reset.
   Architectures: `x86_64`, `x86`, `aarch64`, `riscv64`, `mips64`, `ppc64`, `ppc`, `sparc64`.
   All of them build and the self-tests pass in QEMU, except on `mips64`: GXemul lacks the MIPS IV `MOVF`/`MOVT`
   instructions, which ends the `mips64` run at `cxxtest`.
+- **32-bit x86:** built for `i586` (Pentium, K6): no `cmov`, MMX or SSE. QEMU shows uses of newer instructions with
+  `-cpu pentium,vendor=AuthenticAMD,family=5,model=9,stepping=1,+mmx,+pge,+mce,+3dnow`.
 - **Variables:**
   - `INTERACTIVE=1`: boot to the shell instead of running the built-in self-tests and powering off.
     Use it for every hardware build.
@@ -26,6 +28,30 @@ console and remote reset.
   - `build/<arch>/disk.img`: ext2 disk image.
 - **Rebuild check:** after a change, confirm the object was rebuilt (timestamps, or `strings` on
   the ELF for a new message) before trusting a test result.
+
+### BIOS PXE graphics
+
+For a local or KVM keyboard, build with `GUI=1` so init starts the HID
+and GPU services and the graphical terminal. For example, run
+`make ARCH=x86_64 INTERACTIVE=1 GUI=1 build/x86_64-efi/krnl.bzImage`.
+With only `INTERACTIVE=1`, the shell uses the serial console.
+
+For PXELINUX on x86 or x86_64, install the matching `krnl.bzImage` under
+the TFTP root. A host-specific entry in `pxelinux.cfg` can select a resolution.
+
+```
+DEFAULT krnl
+LABEL krnl
+  KERNEL krnl.bzImage
+  APPEND vbe=1920x1080
+```
+
+The real-mode loader looks up a 32-bit linear framebuffer by size in the
+BIOS VBE mode list. If the requested size is unavailable it tries 1024×768,
+which is also the default for `vbe=1`. Omit the option to leave the video
+mode alone. Keep it within the first 127 bytes of the kernel command line.
+On x86_64 check the VBE framebuffer line in `dmesg` and the active mode in
+`cat /dev/fb0/ctl` after starting `gpu-srv`. UEFI uses its own graphics path.
 
 ### Worktrees
 

@@ -115,12 +115,13 @@ void attribution(uint32_t seqno) {
 
 void failures() {
     Gpu g;
-    gpusrv::Losses a, b, idle, late;
-    g.look(idle), g.work(a, 0), g.work(b, 0), g.hang(0, false);
+    gpusrv::Losses a, b, idle, late, done, other;
+    g.look(idle), g.work(done, 0), g.e[0].done = g.e[0].last, g.work(other, 1), g.work(a, 0), g.work(b, 0), g.hang(0, false);
+    check(a.cut && b.cut && other.cut && !idle.cut && !done.cut, "unfinished work on any engine is cut, finished work is not");
     check(is(a, 1, 0, 0) && is(b, 0, 1, 0) && is(idle, 0, 1, 0), "a failed reset reaches every client");
     check(a.since(a.total()) && idle.since(idle.total()), "and everything after it is lost");
     g.look(late);
-    check(late.down && late.total() == 0, "also for a client that comes later");
+    check(late.down && !late.cut && late.total() == 0, "also for a client that comes later");
 
     Gpu h;
     h.dev.hw_work = nullptr;

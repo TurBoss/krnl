@@ -619,7 +619,7 @@ GlImmVert shade_vertex(float x, float y, float z, float r, float g_c, float b, f
         tu1 = tm1.m[0] * u1 + tm1.m[4] * v1 + tm1.m[12];
         tv1 = tm1.m[1] * u1 + tm1.m[5] * v1 + tm1.m[13];
     }
-    return GlImmVert{x, y, z, r, g_c, b, a, tu0, tv0, tu1, tv1, fog_f};
+    return GlImmVert{x, y, z, 1.0f, r, g_c, b, a, tu0, tv0, tu1, tv1, fog_f};
 }
 
 void emit_screen_line(const gpu::core::util::ScreenVertex& a, const gpu::core::util::ScreenVertex& b) {
@@ -661,11 +661,16 @@ inline uint8_t xform_outcode(float x, float y, float z, float w) {
 }
 
 inline XformVert xform_vert(const Mat4& mvp, const GlImmVert& v) {
-    const float cx = mvp.m[0] * v.x + mvp.m[4] * v.y + mvp.m[8]  * v.z + mvp.m[12];
-    const float cy = mvp.m[1] * v.x + mvp.m[5] * v.y + mvp.m[9]  * v.z + mvp.m[13];
-    const float cz = mvp.m[2] * v.x + mvp.m[6] * v.y + mvp.m[10] * v.z + mvp.m[14];
-    const float cw = mvp.m[3] * v.x + mvp.m[7] * v.y + mvp.m[11] * v.z + mvp.m[15];
+    const float cx = mvp.m[0] * v.x + mvp.m[4] * v.y + mvp.m[8]  * v.z + mvp.m[12] * v.w;
+    const float cy = mvp.m[1] * v.x + mvp.m[5] * v.y + mvp.m[9]  * v.z + mvp.m[13] * v.w;
+    const float cz = mvp.m[2] * v.x + mvp.m[6] * v.y + mvp.m[10] * v.z + mvp.m[14] * v.w;
+    const float cw = mvp.m[3] * v.x + mvp.m[7] * v.y + mvp.m[11] * v.z + mvp.m[15] * v.w;
     return XformVert{cx, cy, cz, cw, v.r, v.g, v.b, v.a, v.u, v.v, v.u1, v.v1, xform_outcode(cx, cy, cz, cw), v.fog_f};
+}
+
+inline ClipVertex clip_vert(const Mat4& mvp, const GlImmVert& v) {
+    const auto c = xform_vert(mvp, v);
+    return {c.cx, c.cy, c.cz, c.cw, c.r, c.g, c.b, c.a, c.u0, c.v0};
 }
 
 inline uint32_t pack_rgba_f(float r, float g, float b, float a) {
@@ -859,8 +864,8 @@ void submit_xform_tri(XformVert a, XformVert b, XformVert c) {
 void submit_model_line(const GlImmVert& a, const GlImmVert& b) {
     GlContext& g = ctx();
     const Mat4& mvp = get_mvp();
-    const ClipVertex c0 = gpu::core::util::transform_vertex(mvp, a.x, a.y, a.z, a.r, a.g, a.b, a.u, a.v, a.a);
-    const ClipVertex c1 = gpu::core::util::transform_vertex(mvp, b.x, b.y, b.z, b.r, b.g, b.b, b.u, b.v, b.a);
+    const ClipVertex c0 = clip_vert(mvp, a);
+    const ClipVertex c1 = clip_vert(mvp, b);
     if (c0.w <= 1e-4f || c1.w <= 1e-4f) return;
     ScreenTri tmp[gpu::core::util::kMaxClippedTris]{};
     if (gpu::core::util::clip_and_project_tri(c0, c1, c1, g.vp, CullMode::kNone, tmp) > 0u) {
@@ -871,7 +876,7 @@ void submit_model_line(const GlImmVert& a, const GlImmVert& b) {
 void submit_model_point(const GlImmVert& a) {
     GlContext& g = ctx();
     const Mat4& mvp = get_mvp();
-    const ClipVertex c0 = gpu::core::util::transform_vertex(mvp, a.x, a.y, a.z, a.r, a.g, a.b, a.u, a.v, a.a);
+    const ClipVertex c0 = clip_vert(mvp, a);
     if (c0.w <= 1e-4f || c0.z < 0.0f) return;
     ScreenTri tmp[gpu::core::util::kMaxClippedTris]{};
     if (gpu::core::util::clip_and_project_tri(c0, c0, c0, g.vp, CullMode::kNone, tmp) > 0u) {
@@ -1271,7 +1276,15 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     gc.flags = abi::kGemFlagVram | (framebuffer ? abi::kGemFlagScanout : 0u);
     gc.x = abi::kTexUseTarget | (direct || (g.caps & abi::kDrmCapHwScanout) ? abi::kTexUseScanout : 0u);
     abi::DrmResp r0{};
-    if (drm_call(gc, &r0) && r0.handle != 0u) {
+    bool allocated = drm_call(gc, &r0);
+    // Another client may own the fixed scanout and the device may have no
+    // spare VRAM. Present from a private color buffer in that case.
+    if (!allocated && framebuffer && r0.status == abi::kErrNoMem) {
+        gc.flags &= ~abi::kGemFlagScanout;
+        gc.x = abi::kTexUseTarget;
+        allocated = drm_call(gc, &r0);
+    }
+    if (allocated && r0.handle != 0u) {
         g.bo[0] = g.bo[1] = r0.handle;
         g.front_present = !(r0.caps & abi::kDrmCapBoScanout); // the screen may belong to another program
         gc.flags = abi::kGemFlagVram;
@@ -2964,13 +2977,6 @@ void glGetDoublev(GLenum pname, GLdouble* params) {
 }
 
 void glVertex2fv(const GLfloat* v) { if (v) glVertex2f(v[0], v[1]); }
-void glVertex4f(GLfloat x, GLfloat y, GLfloat z, GLfloat w) {
-    if (core_rejects()) return;
-    // Selection and feedback keep the clip w; compiled lists store the projected vertex
-    if (!ctx().rec_list_id && ctx().in_begin && fb_mode()) return fb_vertex(x, y, z, w);
-    if (w != 0.0f && w != 1.0f) glVertex3f(x / w, y / w, z / w);
-    else glVertex3f(x, y, z);
-}
 void glVertex4fv(const GLfloat* v) { if (v) glVertex4f(v[0], v[1], v[2], v[3]); }
 void glVertex2d(GLdouble x, GLdouble y) { glVertex2f(static_cast<GLfloat>(x), static_cast<GLfloat>(y)); }
 void glVertex3d(GLdouble x, GLdouble y, GLdouble z) { glVertex3f(static_cast<GLfloat>(x), static_cast<GLfloat>(y), static_cast<GLfloat>(z)); }
@@ -4916,11 +4922,12 @@ static void copy_to_pipe(GlTexture& t, uint32_t l, uint32_t layer, GLint xoffset
     const bool depth = depth_base(t.base_fmt);
     if (!depth && !read_class_ok(fmt)) return;
     const bool index = t.base_fmt == GL_STENCIL_INDEX, has = index ? read_has_stencil(g) : read_has_depth(g);
-    const GlImagePlace src = !depth ? fb_color_place(g) : has ? fb_zs_place(g) : GlImagePlace{};
+    const GlImagePlace src = !depth ? fb_color_place(g) : !has ? GlImagePlace{} : index ? fb_stencil_place(g) : fb_zs_place(g);
     if (!src.handle) return set_err(GL_INVALID_OPERATION);
     // Whole texels of one depth format copy fastest; the part that a texture lacks has no meaning
-    const bool same = read_zs_fmt(g) == fmt, stencil = index || (t.base_fmt == GL_DEPTH_STENCIL ? read_has_stencil(g) : same);
-    const uint32_t mask = !depth ? abi::kPipeBlitColor : (!index || same ? abi::kPipeBlitDepth : 0u) | (stencil ? abi::kPipeBlitStencil : 0u);
+    const bool same = (index ? read_stencil_fmt(g) : read_zs_fmt(g)) == fmt, stencil = index || (t.base_fmt == GL_DEPTH_STENCIL ? read_has_stencil(g) : same);
+    const bool two = t.base_fmt == GL_DEPTH_STENCIL && stencil && g.read_fbo && g.rfb.zs_apart;
+    const uint32_t mask = !depth ? abi::kPipeBlitColor : (!index || same ? abi::kPipeBlitDepth : 0u) | (stencil && !two ? abi::kPipeBlitStencil : 0u);
     flush_tris();
     const int32_t fb_h = static_cast<int32_t>(fb_read_height(g));
     const int32_t d[4] = {xoffset, yoffset, xoffset + width, yoffset + height};
@@ -4931,6 +4938,8 @@ static void copy_to_pipe(GlTexture& t, uint32_t l, uint32_t layer, GLint xoffset
     const abi::PipeFmt df = depth ? abi::PipeFmt::kNone : raw_view(at.view, fmt);
     const abi::PipeFmt sf = depth || !g.read_fbo ? abi::PipeFmt::kNone : raw_view(src.view, g.rfb.color_fmt);
     glsl_blit(at.handle, at.level, src.handle, src.level, d, s, clip, mask, false, cube && at.stored ? 0u : at.first + layer, src.layer, df, sf);
+    if (const GlImagePlace sten = fb_stencil_place(g); two)
+        glsl_blit(at.handle, at.level, sten.handle, sten.level, d, s, clip, abi::kPipeBlitStencil, false, cube && at.stored ? 0u : at.first + layer, sten.layer);
     g.state_dirty = true;
     tex_changed(t);
 }
@@ -5064,17 +5073,23 @@ void glRectf(GLfloat x1, GLfloat y1, GLfloat x2, GLfloat y2) {
     g.rec_list_id = rec;
 }
 
-void glVertex3f(GLfloat x, GLfloat y, GLfloat z) {
+void glVertex3f(GLfloat x, GLfloat y, GLfloat z) { glVertex4f(x, y, z, 1.0f); }
+
+void glVertex4f(GLfloat x, GLfloat y, GLfloat z, GLfloat w) {
     if (core_rejects()) return;
-    if (dl_record(DlOp{DlOpKind::kVertex3f, 0u, {x, y, z, 0.0f}})) return;
+    if (dl_record(DlOp{DlOpKind::kVertex4f, 0u, {x, y, z, w}})) return;
     GlContext& g = ctx();
     if (!g.in_begin) return;
-    if (fb_mode()) return fb_vertex(x, y, z, 1.0f);
-    if (glsl_active() || ff_pipe_active()) return glsl_imm_vertex(x, y, z, 1.0f);
-    const GlImmVert v = shade_vertex(x, y, z, g.cur_r, g.cur_g, g.cur_b, g.cur_a,
-                                     g.cur_nx, g.cur_ny, g.cur_nz,
-                                     tc_s(g.tex_units[0]), tc_t(g.tex_units[0]),
-                                     tc_s(g.tex_units[1]), tc_t(g.tex_units[1]));
+    if (fb_mode()) return fb_vertex(x, y, z, w);
+    if (glsl_active() || ff_pipe_active()) return glsl_imm_vertex(x, y, z, w);
+    // Legacy lighting takes Cartesian positions. Keep homogeneous coordinates
+    // for transformation, clipping and perspective-correct interpolation.
+    const float iw = w != 0.0f ? 1.0f / w : 1.0f;
+    GlImmVert v = shade_vertex(x * iw, y * iw, z * iw, g.cur_r, g.cur_g, g.cur_b, g.cur_a,
+                               g.cur_nx, g.cur_ny, g.cur_nz,
+                               tc_s(g.tex_units[0]), tc_t(g.tex_units[0]),
+                               tc_s(g.tex_units[1]), tc_t(g.tex_units[1]));
+    v.x = x, v.y = y, v.z = z, v.w = w;
     switch (g.begin_mode) {
     case GL_POINTS:
         submit_model_point(v);
@@ -5240,7 +5255,7 @@ static void exec_list(const DisplayList& dl) {
             switch (op.kind) {
             case DlOpKind::kBegin:      glBegin(op.e0); break;
             case DlOpKind::kEnd:        glEnd(); break;
-            case DlOpKind::kVertex3f:   glVertex3f(op.f[0], op.f[1], op.f[2]); break;
+            case DlOpKind::kVertex4f:   glVertex4f(op.f[0], op.f[1], op.f[2], op.f[3]); break;
             case DlOpKind::kRasterPos4f: glRasterPos4f(op.f[0], op.f[1], op.f[2], op.f[3]); break;
             case DlOpKind::kWindowPos3f: glWindowPos3f(op.f[0], op.f[1], op.f[2]); break;
             case DlOpKind::kIndexf:     glIndexf(op.f[0]); break;
@@ -6766,6 +6781,8 @@ PxRow glint::px_row_kind(abi::PipeFmt fmt, GLenum base, GLenum format, GLenum ty
     if (raw_fmt(fmt) == kColorFmt && type == GL_UNSIGNED_BYTE && (base == GL_RGBA || base == GL_RGB) &&
         (format == GL_RGBA || format == GL_BGRA || format == GL_RGB || format == GL_BGR))
         return PxRow::kBytes;
+    const bool red = base == GL_RED || base == GL_RG || base == GL_RGB || base == GL_RGBA;
+    if (raw_fmt(fmt) == kColorFmt && type == GL_UNSIGNED_BYTE && red && (format == GL_RED || (format == GL_RG && base != GL_RED))) return PxRow::kRed;
     if (base != GL_RGBA || format != GL_RGBA) return PxRow::kNone;
     if (fmt == abi::PipeFmt::kR32G32B32A32Float) return type == GL_FLOAT ? PxRow::kFloats : PxRow::kNone;
     if (fmt != abi::PipeFmt::kR16G16B16A16Float) return PxRow::kNone;
@@ -6773,6 +6790,13 @@ PxRow glint::px_row_kind(abi::PipeFmt fmt, GLenum base, GLenum format, GLenum ty
 }
 
 void glint::px_row(PxRow kind, uint8_t* d, const uint32_t* s, uint32_t n, GLenum format, bool has_alpha) {
+    if (kind == PxRow::kRed) {
+        if (format == GL_RED)
+            for (uint32_t i = 0; i < n; ++i) d[i] = static_cast<uint8_t>(s[i] >> 16);
+        else
+            for (size_t i = 0; i < n; ++i) d[2 * i] = static_cast<uint8_t>(s[i] >> 16), d[2 * i + 1] = static_cast<uint8_t>(s[i] >> 8);
+        return;
+    }
     if (kind == PxRow::kFloats) return void(__builtin_memcpy(d, s, size_t{n} * 16u));
     if (kind == PxRow::kHalves || kind == PxRow::kHalfFloats) {
         for (size_t i = 0; i < size_t{n} * 4u; ++i) { // client rows may be unaligned
@@ -6819,7 +6843,7 @@ void glint::read_pixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum 
     const uint32_t fb_h = fb_read_height(g);
     const bool has_alpha = fb_read_alpha(g);
     const GLenum base = g.read_fbo ? g.rfb.color_base : window_base(g);
-    const abi::PipeFmt zf = depth || stencil ? read_zs_fmt(g) : g.read_fbo ? g.rfb.color_fmt : kColorFmt;
+    const abi::PipeFmt zf = depth ? read_zs_fmt(g) : stencil ? read_stencil_fmt(g) : g.read_fbo ? g.rfb.color_fmt : kColorFmt;
     // Pixels outside the framebuffer are undefined (section 4.3.2): their client memory stays untouched
     // Clip [x, x+width) x [y, y+height) against the framebuffer: the window of the default one
     const int32_t lim_w = static_cast<int32_t>(g.read_fbo ? fb_w : g.win_w);
@@ -6836,16 +6860,19 @@ void glint::read_pixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum 
     const bool up = read_up(g);
     auto src_x = static_cast<uint32_t>(cx0), src_y = static_cast<uint32_t>(up ? cy0 : static_cast<int32_t>(fb_h) - cy1);
     const uint32_t words = fmt_words(zf);
-    // Reads take plain surfaces: images inside a texture go through a scratch one
-    GlImagePlace at = depth || stencil ? fb_zs_place(g) : fb_color_place(g);
+    // Reads take plain surfaces: images inside a texture go through a scratch one, as do depth and stencil of two images
+    GlImagePlace at = depth ? fb_zs_place(g) : stencil ? fb_stencil_place(g) : fb_color_place(g);
+    const bool two = packed_ds && g.read_fbo && g.rfb.zs_apart;
     uint32_t scratch = 0u;
-    if (at.part) {
+    if (at.part || two) {
         if (!(scratch = gem_new(static_cast<uint32_t>(clip_w), static_cast<uint32_t>(clip_h), zf))) return set_err(GL_OUT_OF_MEMORY);
         const int32_t d[4] = {0, 0, clip_w, clip_h};
         const int32_t s[4] = {cx0, static_cast<int32_t>(src_y), cx1, static_cast<int32_t>(src_y) + clip_h};
         const uint32_t clip[4] = {0u, 0u, static_cast<uint32_t>(clip_w), static_cast<uint32_t>(clip_h)};
-        const uint32_t mask = depth || stencil ? abi::kPipeBlitDepth | abi::kPipeBlitStencil : abi::kPipeBlitColor;
+        const uint32_t mask = two ? abi::kPipeBlitDepth : depth || stencil ? abi::kPipeBlitDepth | abi::kPipeBlitStencil : abi::kPipeBlitColor;
         glsl_blit(scratch, 0u, at.handle, at.level, d, s, clip, mask, false, 0u, at.layer, abi::PipeFmt::kNone, at.view);
+        if (const GlImagePlace sten = fb_stencil_place(g); two)
+            glsl_blit(scratch, 0u, sten.handle, sten.level, d, s, clip, abi::kPipeBlitStencil, false, 0u, sten.layer);
         flush_cs();
         at = {scratch, 0u, 0u}, src_x = src_y = 0u;
     }

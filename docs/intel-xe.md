@@ -515,7 +515,9 @@ The same backend compiles for Haswell; `Gen` holds the differences. Facts follow
   writes copy their data behind the header.
 - **Test:** `cg_test 75` (`tmp/xe-cg-test75`) runs the programs above on the simulator in SIMD4x2 (VS, GS with two or one
   primitives) and at both FS widths, with elk's validator, a decode and encode round trip, and the region rules of compressed
-  instructions. 11288749 checks; `tmp/mut75.sh` seeds faults to show that they are found.
+  instructions. 11288749 checks. `mut75.sh` there seeds faults in copies of the sources to show that they are found. Scratch
+  memory is one area for each stage, with the thread numbers of a GT3 and what earlier threads left in it. Accesses to the part
+  of another thread, outside of the area or before the thread wrote the place are errors.
 - **On hardware:** the results are in [intel-gen6.md](intel-gen6.md).
 
 ### 3D pipe (`render*.cc`, phase 4)
@@ -647,7 +649,7 @@ The same backend compiles for Haswell; `Gen` holds the differences. Facts follow
   stage (thread bytes x hardware thread IDs) before the draw batch is built. Out-of-range reads return 0 and
   writes are dropped; elements never written are undefined.
 - **Raster state:** logic op, line and polygon stipple, flat and two-sided colours (front and back colours
-  take adjacent VUE slots, `INPUTATTR_FACING`) and smooth lines are 3D state, not shader variants.
+  take adjacent VUE slots, `INPUTATTR_FACING`) are 3D state, not shader variants. Smooth lines are quads, see "Smooth lines" in `intel-gen6.md`.
 - **Edge flags** (`kPipeSetEdgeFlags`): vertex buffer 30 and a last vertex element with `EdgeFlagEnable`.
   The vertex fetcher consumes the flag, so shaders do not change.
 - **Occlusion queries** (`render_query.cc`): `PIPE_CONTROL` stores `PS_DEPTH_COUNT`, after a depth stall of its own

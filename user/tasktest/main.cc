@@ -19,7 +19,7 @@
 
 namespace {
 
-constexpr char kFile[] = "/fs/tasktest.txt"; // read through the file server, which needs access to the caller's buffer
+constexpr char kFile[] = "/ext2/tmp/tasktest.txt"; // read through the file server, which needs access to the caller's buffer
 
 unsigned now_us() {
     timespec t{};

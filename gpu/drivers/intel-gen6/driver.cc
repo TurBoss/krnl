@@ -51,7 +51,8 @@ bool start(abi::IoRing& ring, Device& d, const abi::PciDevInfo& p) {
     d.mmio = xe::Mmio(reinterpret_cast<volatile uint8_t*>(abi::pci_bar_va(p, 0)));
     d.pte_base = static_cast<uint32_t>(regs.size / 2);
     const uint32_t bytes = p.fb_boot_pitch * p.fb_boot_height;
-    d.log("probe: device ", p.device, " aperture mapped ", ap.map_size);
+    d.log("probe: device ", p.device, " revision ", cfg_read(ring, d, reg::kCfgRevision) & 0xff);
+    d.log("probe: aperture mapped ", ap.map_size);
     d.log("probe: firmware framebuffer offset ", p.fb_boot_off, " pitch ", p.fb_boot_pitch);
     if (p.fb_boot_off == ~0ull || p.fb_boot_bar != 2 || p.fb_boot_bpp != 32 || !bytes || p.fb_boot_off & (kPage - 1) ||
         p.fb_boot_off + bytes > ap.map_size) return d.fail("probe: no firmware framebuffer in the aperture");
@@ -67,6 +68,7 @@ bool start(abi::IoRing& ring, Device& d, const abi::PciDevInfo& p) {
     tiling_log(d); // before engines and fences are reset
     if (!engines_stop(d)) return d.fail("probe: an engine does not stop");
     if (!gtt_init(d, cfg_read(ring, d, reg::kCfgGmch), cfg_read(ring, d, reg::kCfgBdsm)) || !display_take(d, fb)) return false;
+    if (!tiled_planes(d)) fences_clear(d); // a reset of the engines keeps them, else only the firmware's is left
     // Neither engines nor planes use memory of an earlier driver now. They ignore the bus master bit.
     const int32_t kept = d.sys.dma_keep(d.bdf, true);
     if (kept == abi::kErrPerm) return d.fail("probe: another driver has the device");
@@ -103,6 +105,7 @@ void stop_hook(FbDev* self) {
     Engine* const engines[] = {d.rcs, d.bcs};
     for (Engine* e : engines) if (e) (void)d.wait_for([&] { return engine_poll(*e, request_seqno(*e)); }, 1000000);
     const bool stopped = engines_stop(d);
+    fences_clear(d); // before the memory behind them has another owner
     irq_stop(d);
     gt_stop(d);
     if (stopped && shown) (void)d.sys.dma_keep(d.bdf, false);

@@ -825,6 +825,10 @@ void Isel::inst(const S::Inst& in) {
     case S::Op::kLdImg: case S::Op::kStImg: case S::Op::kAtomImg: image(in); return;
     case S::Op::kBarrier: barrier(); return;
     case S::Op::kMemBar: fence(); return;
+    case S::Op::kOrder:
+        if (g.verx10 >= 70) return fail("ordered access");
+        ordered = true;
+        return;
     case S::Op::kRet:
         if (flow.empty()) {
             returned = true;
@@ -915,8 +919,8 @@ const char* Isel::run() {
     for (uint32_t& v : ov) v = kNoV;
     if (m.stage == S::Stage::kCompute) {
         const uint64_t n = uint64_t{m.local_size[0]} * m.local_size[1] * m.local_size[2];
-        if (n > uint64_t{simd} * max_cs_threads(o)) return "workgroup needs too many threads";
-        p.simd = simd, p.many_threads = n > simd;
+        p.simd = simd, p.sets = cs_sets(m, o, simd), p.many_threads = n > simd * p.sets;
+        if (n > uint64_t{simd} * p.sets * max_cs_threads(o)) return "workgroup needs too many threads";
     }
     for (const S::StorageBuf& b : m.sbufs) p.sbuf_mask |= 1u << b.binding;
     if (const char* e = plan_constants()) return e;

@@ -102,6 +102,12 @@ const char* Isel::plan_constants() {
     for (const S::Inst& i : m.code) units |= buffer_size(i) ? 1u << i.unit / 4 : 0;
     for (uint32_t k = 0; k < kMaxTexUnits / 4; ++k)
         if (units >> k & 1) cand.push({kDriverCb, kTexSizes + k});
+    for (const S::Inst& i : m.code)
+        for (const S::Src& s : i.src) {
+            bool add = s.file == S::File::kConst && s.buf == kDriverCb;
+            for (size_t k = 0; add && k < cand.size(); ++k) add = cand[k].binding != s.buf || cand[k].vec4 != s.index;
+            if (add) cand.push({s.buf, s.index});
+        }
     const size_t fixed = cand.size(); // never pulled
     auto note_pull = [&](uint16_t b) {
         for (uint16_t x : p.pull)
@@ -530,7 +536,7 @@ const char* Isel::prologue() {
     halts = p.kills && loops; // discarded pixels leave loops; elsewhere they go on for the derivatives of the others
     for (const S::StorageBuf& b : m.sbufs) live |= b.writes;
     for (const S::Image& i : m.images) live |= i.writes;
-    if (live && g.verx10 < 70) return "stores of fragment shaders on this hardware generation";
+    if (g.verx10 < 70 && !(m.sbufs.empty() && m.images.empty())) port_header();
     p.stores = live;
     bool late = live || p.kills; // what makes a difference between early tests and others
     for (const S::Io& o : m.outputs) late |= o.sem == S::Sem::kDepth || o.sem == S::Sem::kSampleMask;

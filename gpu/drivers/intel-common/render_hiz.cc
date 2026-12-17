@@ -108,6 +108,18 @@ bool inside(const HizImage& h, const P::Surface& zs) { return zs.level < h.tex.l
 
 void hiz_free(Device& d, const P::Mem& m) { drop(d, m); }
 
+bool hiz_combined(const Device& d, const P::Texture& t) {
+    if (d.r3d && t.mem.size)
+        for (const HizImage* h : d.r3d->hiz)
+            if (h->tex.mem.vram == t.mem.vram) return h->combined;
+    return false;
+}
+
+bool hiz_combine(Device& d, const P::Texture& t) {
+    HizImage* h = take(d, t);
+    return h && (h->combined = true);
+}
+
 bool hiz_access(Device& d, const P::Texture& t, uint32_t level, uint32_t levels, uint32_t layer, uint32_t layers, bool write, bool whole) {
     HizImage* h = d.r3d->hiz.empty() || P::fmt_info(t.fmt).kind != P::kDepth ? nullptr : find(d, t);
     if (!h || level >= h->tex.levels || layer >= h->layers) return true;
@@ -138,6 +150,7 @@ void hiz_wrote(Device& d, const P::Surface& zs) {
 bool hiz_clear(Device& d, const P::Surface& zs, float z, const uint8_t* stencil) {
     const P::Texture t = native_texture(zs);
     HwSurf s;
+    if (HizImage* c = stencil && hiz_combined(d, t) ? find(d, t) : nullptr; c && zs.layers == c->layers) c->combined = false;
     HizImage* h = in_use(d, zs) && native_hiz(d, t, zs.level, s) ? take(d, t) : nullptr;
     if (!h || !inside(*h, zs)) return false;
     z = !(z > 0.0f) ? 0.0f : z > 1.0f ? 1.0f : z; // as the format stores it
@@ -154,8 +167,9 @@ bool hiz_clear(Device& d, const P::Surface& zs, float z, const uint8_t* stencil)
 }
 
 bool render_set(Device& d, const char* key, size_t len, uint32_t value) {
-    if (!d.r3d || len != 3 || __builtin_memcmp(key, "hiz", 3)) return false;
-    d.r3d->use_hiz = value != 0;
+    const bool hiz = len == 3 && !__builtin_memcmp(key, "hiz", 3), lines = len == 10 && !__builtin_memcmp(key, "line_quads", 10);
+    if (!d.r3d || (!hiz && !lines)) return false;
+    (hiz ? d.r3d->use_hiz : d.r3d->line_quads) = value != 0;
     return true;
 }
 

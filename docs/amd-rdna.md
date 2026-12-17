@@ -1,0 +1,338 @@
+# AMD RDNA driver
+
+The first hardware target is Navi 23 (PCI `1002:73ff`, tested on an RX 6600 XT).
+Navi 33 (PCI `1002:7480`, RX 7600, GC 11.0.2) runs wave32 compute; its graphics
+ring and draws are not implemented yet.
+The driver keeps the boot firmware's 32-bit linear scanout. The GPU executes wave32 compute,
+aligned framebuffer fills and copies, and a subset of single-sample graphics
+draws. The shared software renderer handles other draws, composition and text. There is no DCN mode setting, page flipping
+or hardware cursor support in this driver.
+
+## Startup and ownership
+
+The firmware reader is shared with [GCN](amd-gcn.md). Install uncompressed AMD
+firmware in `/nfs/firmware/amdgpu/` or `/lib/firmware/amdgpu/` before starting
+`gpu-srv`. For Navi 23 the required files are
+
+```text
+dimgrey_cavefish_sos.bin    dimgrey_cavefish_smc.bin
+dimgrey_cavefish_sdma.bin   dimgrey_cavefish_rlc.bin
+dimgrey_cavefish_ce.bin     dimgrey_cavefish_pfp.bin
+dimgrey_cavefish_me.bin     dimgrey_cavefish_mec.bin
+```
+
+The probe checks the boot framebuffer bounds, the VMID 0 memory-controller
+aperture and the command processor state. All firmware files are parsed before
+starting the PSP bootloader. The PSP authenticates the images. On this part the
+SMU must start after the table of contents and before trusted memory setup.
+RLC autoload completes before the compute queue is started.
+
+The top 32 MiB of the usable CPU-visible range are reserved for firmware. The
+queue, its writebacks and the dispatch arena live below that reservation and
+above scanout. The server keeps these private regions out of the client buffer
+allocator. On restart the driver checks the resident PSP ring address and last
+successful autoload fence. It can recover a halted, drained queue with matching
+ring and MQD addresses and a disabled doorbell. A busy or unfamiliar device is
+left alone.
+
+Read `/dev/fb0/ctl`. A successful probe reports `drv=amd-navi23` and
+`info=wave32_compute` after both a queue fence and a shader test with two
+partial waves and an out-of-bounds store. Firmware or compute setup failures
+leave the boot framebuffer usable. The `info` field shows the failing stage.
+The presence of a framebuffer alone does not establish GPU execution.
+
+## Shared execution path
+
+* libGL and Vulkan use the existing GLSL and SPIR-V frontends. The RDNA
+  compiler consumes the same validated shader IR as the other backends.
+  No graphics API version or extension is enabled by a PCI ID.
+* `pipe_compute_host` lets a driver use the server's validated CPU
+  buffer ranges independently of graphics memory placement. `pipe_dispatch_supported` checks
+  the resolved bindings before submission. A refused dispatch uses the
+  software interpreter. An error after submission is returned to the caller.
+  Retrying an atomic operation after a fence timeout could apply it twice.
+* One synchronous PM4 queue on MEC1 executes the dispatches. The 16 MiB
+  arena holds raw descriptors, code and staged bindings. Validated, aligned
+  VRAM ranges use direct descriptors. Staged stores are copied back after
+  RELEASE_MEM. Writable overlaps, oversized staging layouts,
+  unsupported instructions, excessive register pressure, sampled textures
+  and double arithmetic use the software path.
+* `pipe::linear_image` computes level and layer bounds for both the interpreter
+  and native lowering. `shader::LinearImages` converts image coordinates to
+  checked byte addresses using free storage-buffer slots. It handles 32-bit
+  float and integer components and RGBA8 UNORM, UINT and SINT. Atomics require
+  R32 integer storage or R32 float exchange. A new layout triggers recompilation.
+  Unsupported formats, unbound views and insufficient free slots fall back.
+* [2D](gpu-2d.md) fills and disjoint copies use small programs built from the
+  same IR. The first pixel, pitch and row length must be dword aligned. Other
+  areas use the CPU. Streaming framebuffer reads require a write-combined PCI
+  mapping and SSE4.1 on x86-64.
+
+## Triangle rasterization and texture sampling
+
+The graphics command processor uses its own ring. Startup checks ring ownership,
+sets up the clear-state buffer and draws a triangle into private memory. The
+driver checks an inside pixel, an outside pixel and the tiled depth result before
+advertising acceleration. Look for `gfx=raster` in `/dev/fb0/ctl`. The `rasters`
+and `sampled` fields are hexadecimal counts of completed user draws and the
+subset using the texture unit. The probe is excluded. Other draw counters
+report direct colour writes (`direct`), compiled vertex programs (`native_vs`),
+indexed hardware draws (`indexed`) and direct vertex and index buffer fetches
+(`direct_vb`, `direct_ib`). Current attribute values can accompany a direct
+vertex stream.
+
+* The server allocates linear buffers and single-sample render, depth and
+  storage targets from the visible VRAM heap when available. Shader code,
+  queues, descriptors, private depth tiles and firmware stay outside it.
+  Host pointers are translated to GPU addresses only for validated ranges.
+* The GFX10.x wave32 vertex compiler shares IR validation, arithmetic,
+  constant buffers, flow control and register allocation with compute.
+  It supports float attributes and current values, exports homogeneous
+  position and one linked varying, and leaves clipping, culling, viewport
+  transformation and interpolation to hardware. Eligible resident 16-bit
+  and 32-bit index buffers feed DRAW_INDEX_2 directly. Each vertex load has
+  a bounded descriptor and a guard against byte-offset multiplication overflow.
+  Staged indices are range checked and rebased.
+* For unsupported vertex programs the shared vertex interpreter can still
+  supply clipped window coordinates, reciprocal W and a varying for GPU
+  rasterization. Nonresident colour targets use a staged bounding rectangle.
+* The depth buffer uses 64 KiB Z-order tiles and Z32 float. Complete depth
+  clears can fill the tiles directly. The driver retains tiles across draws
+  and resolves dirty data before overlapping linear access or reuse. Compute
+  programs convert Z24S8 or Z32F and preserve the linear stencil byte.
+  `z_loads` and `z_stores` count these conversions. Z32F comparisons can
+  differ from fixed-point depth at ties.
+* The shared shader IR matcher accepts a colour varying or a 2D float sample
+  through identity moves. The pixel shader uses IMAGE_SAMPLE_LZ when only
+  level zero can be selected and the minification and magnification filters
+  match. Supported sources are linear RGBA8 and BGRA8 UNORM with normalized
+  coordinates and nearest or bilinear filtering. The descriptor incorporates
+  the view swizzle, wrap modes and physical channel order.
+* A draw uses one unblended RGBA8 or BGRA8 UNORM colour attachment. Other
+  fragment programs, mip selection, multisampling, stencil, queries and
+  unsupported state use the shared fallback. A failed submission is reported
+  to the client. It is never replayed. Software stencil draws can use a bulk
+  transfer of the packed plane to avoid scalar reads over PCIe.
+
+## Generation boundaries
+
+`rdna_isa.h` selects instruction encodings, waits and generation-specific
+hazard handling. `rdna_cg.cc` shares operand selection, control flow, storage,
+atomics, workgroup memory and ALU lowering. The shader ABI is in `rdna_cg.h`.
+`rdna_regs.h` holds the registers whose offsets differ per generation: fixed
+GC 10.1 and 10.3 maps, and a GC 11 map built from the bases in the IP
+discovery table (`rdna_discovery.cc`). The queue code has GFX10.1, GFX10.3
+and GFX11 resource allocation variants. RDNA1 has host compiler coverage
+only. On GFX11 the vertex stage is an NGG passthrough primitive shader
+(`isa::Encoder::ngg_begin`): it exports the primitive and position and
+stores the varying to the attribute ring. Pixel shaders interpolate with
+LDS_PARAM_LOAD and V_INTERP_P10/P2_F32 in whole quads. `emit_draw` programs
+the NGG stage without GS_ALLOC_REQ (PRIMGEN_PASSTHRU_NO_MSG), radeonsi's GE
+ring registers and an attribute ring of 1408 KiB per shader engine, whose
+descriptor follows the four vertex user SGPRs. On Navi 33 the raster path
+only runs the triangle probe (`triangle_ok`); the GFX11 draws come with the
+pipe_draw backend. The GFX11 depth
+equations come from AMD's addrlib (`Gfx11Lib`, SW_64KB_Z_X). Adding a chip requires independent verification of its firmware
+sequence, address layout, doorbells, queue and resource descriptors before
+enabling its PCI ID.
+
+The instruction references are AMD's RDNA, RDNA 2 and RDNA 3 Shader ISA
+manuals. The firmware and queue code uses the wire formats documented by
+AMD's Linux amdgpu headers `amdgpu_ucode.h` and `psp_gfx_if.h`, and the
+sequences in `psp_v11_0.c`, `amdgpu_psp.c`, `gfx_v10_0.c` and
+`amdgpu_amdkfd_gfx_v10.c`.
+
+## Navi 33 startup
+
+The GC is unpowered at boot, so all checks before the firmware load use the
+MP0, NBIO and MMHUB registers:
+
+1. Wait for the IFWI (MP0 C2PMSG_33 bit 31), read the IP discovery table
+   from the last 64 KiB of VRAM through MM_INDEX and require GC 11.0.2. The
+   board reports MP0/MP1 13.0.7, SDMA 6.0.2, MMHUB 3.0.2, HDP 6.0.1,
+   NBIF 4.3.1, DCN 3.2.1 and 2 SE × 2 SA × 4 WGP.
+2. Take the VRAM aperture from the MMHUB. The PSP boots from its bootloader
+   (KDB, SPL, system driver, secure OS; `psp_v13_0.c` hands the KDB to the
+   SPL step). The KM ring loads the TOC, the SMU, the TMR and 26 IP images in
+   `AMDGPU_UCODE_ID` order, then starts the RLC autoload.
+3. The RLC autoload completes only after the SMU powers the GC through its
+   GFX_IMU feature. `rdna_smu.cc` sends GetSmuVersion, EnableAllSmuFeatures
+   (the allowed mask only without SCPM) and DisallowGfxOff. MP1_FIRMWARE_FLAGS
+   reads 0 through RSMU on this board, so the mailbox reply is the liveness check.
+4. `rdna_gfx11.cc` sets the RS64 PFP, ME and MEC start addresses, gives VMID 0
+   the MMHUB system aperture and routes the GC doorbells (S2A entries in NBIO
+   segment 3, written through RSMU_INDEX/DATA). The compute queue is a direct
+   HQD on MEC pipe 0 without MES or KIQ. The MES images are loaded but MES
+   stays halted.
+
+Firmware, from `/nfs/firmware/amdgpu` or `/lib/firmware/amdgpu`:
+`psp_13_0_7_sos.bin`, `smu_13_0_7.bin`, `sdma_6_0_2.bin` and
+`gc_11_0_2_{pfp,me,mec,rlc,imu,mes_2,mes1}.bin` (`mes.bin` if `mes_2` is missing).
+A warm reboot resets the PSP. A server restart in the same boot finds the
+secure OS alive and adopts the firmware if the KM ring is its own.
+
+Results: `info=wave32_compute`, all four MEC pipes active, and the
+compute self-test passes. GL compute needs a raster pipe, so `glsuite --gl43`
+reports 52 failures (error 502) until the GFX11 graphics ring and NGG draws exist.
+
+## Test order
+
+1. Run the host tests below. They check firmware bounds and mailbox order,
+   ownership, timeouts, fence rollover, staging, aliasing, depth tile addresses,
+   PM4 draw packets, shader selection and texture descriptors.
+   LLVM independently disassembles and reassembles the shaders for gfx1010,
+   gfx1032 and gfx1100 for compute, and gfx1010, gfx1032 and gfx1102 for
+   vertex and pixel shaders. A small decoder checks selected wave results.
+2. Build the server, the test clients and the system image. Check the
+   software path without firmware before the first firmware startup.
+3. Check the PCI identity and scanout, then the firmware, queue and shader
+   self-tests. Inspect the status again after a service restart.
+4. Use [glgears](glgears.md) to check three poses with `--verify`. Check for
+   `hw3d=1`, `zbuf=1`, 27 additional `pipe_hw` draws and no additional
+   `pipe_sw` draws. Check that `native_vs`, `direct`, `direct_vb` and `direct_ib`
+   each advance by 27. Also exercise `--info`, `--once`, stress and animation.
+5. Run `glsuite`, `vksuite` and `2dsuite` separately. Record the exit status
+   and deltas in `cs_hw`, `cs_sw`, `pipe_hw`, `pipe_sw`, `draw_hw` and
+   `draw_sw`. Keep other screen writers idle during framebuffer readback.
+   Check the actual HDMI display when validating visible output.
+
+```sh
+LLVM_MC=llvm-mc-19 gpu/drivers/amd-rdna/test/run.sh
+# Optional additional arguments are firmware directories (dimgrey_cavefish or gc_11_0_2 sets).
+make -j8 ARCH=x86_64 INTERACTIVE=1 build/x86_64/user/gpu-srv.elf build/x86_64/user/glgears.elf \
+    build/x86_64/user/glsuite.elf build/x86_64/user/vksuite.elf build/x86_64/user/2dsuite.elf
+```
+
+## RX 6600 XT results
+
+On 2026-12-18, with base `7dc3e21e` and the 1920×1080 boot display,
+`glgears --verify` passed. Its three hashes were `e37022e2`, `149c2faa` and
+`e37022e2`, matching the software run. The pose checks reported 9, 10 and
+9 mismatches against the reference masks (limit 20), with no unreadable
+pixels. All 27 draws used compiled vertex shaders and direct buffers.
+
+With double buffering and vsync off, `glgears 600` rendered 600 frames in
+1,578 ms (380.0 FPS). All 5,400 draws used native vertex shaders, direct
+vertex and index fetches and direct colour writes. The software draw and
+depth conversion counters stayed at zero. The previous staged implementation
+took 236,951 ms (2.5 FPS). These timings measure rendering throughput.
+Presentation still copies the back buffer to the boot scanout.
+
+| Suite | Passed | Hardware draws | Native VS | Sampled on GPU | Software draws | Compute (GPU / CPU) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| OpenGL | 197 | 50 | 44 | 5 | 2,068 | 98 / 14 |
+| Vulkan | 4,543 | 2 | 0 | 2 | 263 | 63 / 10 |
+
+The 2D suite passed 2,203 checks and issued 22 GPU and 2,118 CPU commands.
+The graphics tests ran after restarting the GPU service on resident firmware.
+These are project regression tests. Khronos conformance has not been established.
+
+## Continuing the driver
+
+Start with Vulkan graphics coverage. The two sampled Vulkan draws above
+ran the rasterizer but used CPU vertex processing and staged targets.
+A passing suite alone cannot show which stage moved to the GPU.
+
+1. **Trace one sampled draw.** Start with `test_texture` in
+   [vksuite](../user/vksuite/main.cc). Check the combined and separate
+   sampler cases against the four expected quadrant colours. In
+   [rdna_raster.cc](../gpu/drivers/amd-rdna/rdna_raster.cc), follow
+   `raster`, `direct_draw` and `native_vertices` in that order. Check
+   attachment residency and pitch before diagnosing the vertex compiler.
+   A staged draw bypasses native vertex compilation. Record the first
+   rejected condition and the draw's IR, formats and strides.
+2. **Extend fragment shading through the shared IR.** The current
+   [matcher](../gpu/core/shader/simple_fragment.h) recognizes one varying
+   or one texture lookup. General arithmetic, more varyings and multiple
+   samples need fragment lowering in the RDNA compiler. Reuse the operand
+   and control-flow code in `rdna_cg.cc`. Keep interpolation, image
+   descriptors and exports in the graphics backend. Add paired GLSL and
+   SPIR-V cases and compare readback with the interpreter. Exercise
+   `glsl_perspective_uv` and `glsl_bilinear_center` when changing sampling.
+3. **Expand vertex and render state coverage.** Add normalized attribute
+   conversion, instance divisors and primitive restart independently.
+   Compare indexed and sequential draws, including negative base vertices.
+   Blending, stencil, multisampling and query accounting still need native
+   implementations. Check `depth_stencil_visibility` after changing depth
+   ownership. Test Z24 ties and masked clears across a 128-pixel tile edge.
+4. **Reduce CPU work per submission.** `native_vertices` currently calls
+   `compile_vertex` for each draw. Cache variants by shader lifetime, ISA,
+   linked varying and vertex input layout. Keep addresses, constants and
+   current attribute values in per-draw descriptors. Test shader deletion,
+   rebinding and stride changes before batching submissions. Both rings
+   currently wait for completion before reusing their scratch memory.
+5. **Bring up additional chips separately.** GFX10.1 has host graphics
+   and compute tests. GFX11 has compute compiler tests only. Keep the PCI
+   probe restricted to verified devices until firmware, queue ownership,
+   descriptors and the private triangle test pass on each target. Display
+   mode setting, page flips and cursor support are separate work.
+
+### Checking a change
+
+Read `/dev/fb0/ctl` before and after a workload with the same server PID.
+Driver counters are hexadecimal, while `pipe_hw`, `pipe_sw`, `cs_hw` and
+`cs_sw` are decimal. A rise in `rasters` without `native_vs` indicates
+shared vertex processing. A rise in `rasters` without `direct` indicates
+staged colour. `sampled` counts draws using the texture unit. Run
+`glgears --verify` for correctness and `glgears 600` for throughput, then
+repeat the three suites above and compare counter deltas as well as pixels.
+
+In [pipe_srv.cc](../gpu/gpu-srv/pipe_srv.cc), only `kDeclined` permits
+software fallback. Propagate `kFailed` without replay. Resolve dirty depth
+before any overlapping linear access, including software draws and clears.
+Discard tiles on buffer release. Test those transitions with
+`gpu/drivers/amd-rdna/test/depth_test.sh` and on hardware. The host tests
+cover shader encoding and ownership but cannot establish device coherency.
+
+## 2D status (notes for the generic 2D work)
+
+Baseline on the RX 7600 (Navi 33, 800×600 boot display, no 2D changes):
+2dsuite passed 2,203 checks and reported "composition on the CPU". The
+counters went from `draw_hw=0 draw_sw=0` to `draw_hw=22 draw_sw=2118`.
+`2dsuite --bench` (offscreen, average per operation): fill 127 µs, scroll by
+16 rows 152 µs, over with a scaled 512×512 source 9,228 µs (nearest) and
+19,163 µs (linear), text over all character cells 870 µs.
+
+Why almost everything runs on the CPU:
+
+* The driver has `pipe_raster` but no `pipe_draw`. `bo_home` in gpu-srv
+  therefore places 2D surfaces in system memory, and the 2D hooks only reach
+  the screen and `kGemFlagVram` surfaces.
+* `kComposite`, `kText` and format-converting `kBlit2d` use
+  `composite_pipe`/`text_pipe` in `draw2d.cc`. These require `pipe_draw` and
+  `pipe_2d_pitch`. If `pipe_draw` is set, gpu-srv switches GL and Vulkan to
+  `hw_mode` (VRAM offsets, no `pipe_raster`), so the driver cannot add
+  `pipe_draw` as a 2D-only adapter.
+* The draw2d programs need what the RDNA graphics path does not provide yet:
+  general fragment programs (FragCoord, Floor, F2I/F2U, integer and bit
+  operations, Min/Max/Mad, one constant buffer, up to three float4 varyings
+  plus two RGBA8 colour attributes for text); two sampled textures with
+  `kTxf` and `kTex`, nearest and linear filtering, clamp to edge and view
+  swizzles; the 13 Porter-Duff blend factor sets of `kOps`; R8, B5G6R5,
+  B5G5R5A1, B4G4R4A4, R10G10B10A2 and RGBA/BGRA8 targets and linear sources
+  at the `pipe_2d_pitch` multiple; and R32G32B32A32_FLOAT and R8G8B8A8_UNORM
+  vertex attributes from one non-indexed stream.
+
+SDMA has not been implemented. Findings for a later queue, from AMD's
+`sdma_v6_0.c` and `gc_11_0_0_offset.h`, not yet checked on hardware:
+
+* The kernel SDMA ring on GC 11 is programmed directly, even when MES is
+  enabled (`sdma_v6_0_gfx_resume_instance`). Without a doorbell, the write
+  pointer is written to `QUEUE0_RB_WPTR`/`_HI` in bytes. Lowering it requires
+  `MINOR_PTR_UPDATE=1`.
+* SDMA0 registers are in GC segment 0: CNTL 0x1c, STATUS_REG 0x25,
+  WATCHDOG_CNTL 0x2e, UTCL1_CNTL 0x3c, UTCL1_PAGE 0x3f, QUEUE0_RB_CNTL 0x80
+  (RB_ENABLE bit 0, RB_SIZE log2 dwords from bit 1, F32_WPTR_POLL_ENABLE bit 11,
+  RPTR_WRITEBACK_ENABLE bit 12, RB_PRIV bit 23), RB_BASE/HI 0x81/0x82 (>>8, >>40),
+  RB_RPTR/HI 0x83/0x84, RB_WPTR/HI 0x85/0x86, RPTR_ADDR_HI/LO 0x88/0x89,
+  IB_CNTL 0x8a, DOORBELL 0x92, DOORBELL_OFFSET 0xab, WPTR_POLL_ADDR_HI/LO
+  0xb2/0xb3, MINOR_PTR_UPDATE 0xb5. F32_CNTL (HALT bit 0, TH1_RESET bit 13)
+  is in GC segment 1 at 0x589a. SDMA1 adds 0x600 in segment 0 and 0x20 in
+  segment 1.
+* `sdma_6_0_2.bin` is already loaded by the PSP. SDMA 5.2 (Navi 23) offsets
+  were not extracted.
+* For overlapping copies, an in-queue barrier is a FENCE followed by
+  POLL_REGMEM on the fence address, as in `emit_pipeline_sync`. Copy through
+  a staging range with such a barrier, or copy row bands away from the overlap.
+* Before choosing SDMA or compute for each operation, measure the submission
+  latency of both. The compute queue currently waits for every dispatch.

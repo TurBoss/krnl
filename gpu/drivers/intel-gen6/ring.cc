@@ -66,29 +66,6 @@ bool ring_start(Engine& e) {
     return true;
 }
 
-// The work in the ring is lost; its fences count as reached.
-bool recover(Engine& e) {
-    Device& d = *e.d;
-    if (!e.ok) return false; // again during the restart
-    dump(e);
-    e.ok = false;
-    e.watch.restart();
-    if (e.dirty) ++e.seqno, e.dirty = false; // commands that had no fence yet
-    const uint32_t hung = seqno_done(e) + 1, last = e.seqno, work = e.work;
-    d.wr(reg::kGdrst, e.reset);
-    if (!d.wait(reg::kGdrst, e.reset, 0, 5000)) {
-        (void)d.fail("ring: engine reset timed out");
-    } else {
-        *reinterpret_cast<volatile uint32_t*>(e.hws.cpu + kHwsSeqno) = abi::cpu_to_le32(e.seqno);
-        e.ok = ring_start(e); // the setup needs a running ring
-        e.ok = e.ok && (!e.setup || e.setup(d));
-    }
-    e.work = work, e.reset_log.add(hung);
-    d.log(e.name, ~0ull, e.ok ? ": restarted" : ": disabled");
-    if (d.gpu_reset) d.gpu_reset(&d, {e.ok, true, e.render ? 0u : 1u, hung, last});
-    return false;
-}
-
 // Sandy Bridge: ahead of flushes a stall and then a write (gen6_emit_post_sync_nonzero_flush)
 void emit_before_flush(Engine& e) {
     pipe_control(e, reg::kPcCsStall | reg::kPcScoreboardStall);
@@ -158,6 +135,41 @@ bool close_fence(Engine& e, uint32_t seqno) {
     ring_submit(e);
     e.dirty = false;
     return true;
+}
+
+// Resets the engine. It counts as back when its empty ring answers a fence.
+bool restart(Engine& e) {
+    constexpr uint32_t kAnswerUs = 100000;
+    Device& d = *e.d;
+    const uint32_t work = e.work;
+    d.wr(reg::kGdrst, e.reset);
+    if (!d.wait(reg::kGdrst, e.reset, 0, 5000)) return d.fail("ring: engine reset timed out");
+    *reinterpret_cast<volatile uint32_t*>(e.hws.cpu + kHwsSeqno) = abi::cpu_to_le32(e.seqno);
+    e.ok = ring_start(e); // the setup needs a running ring
+    e.ok = e.ok && (!e.setup || e.setup(d));
+    e.dirty = true;
+    e.ok = e.ok && close_fence(e, request_seqno(e)) && d.wait_for([&] { return seqno_passed(e, e.seqno); }, kAnswerUs);
+    e.dirty = false, e.work = work;
+    return e.ok;
+}
+
+// The work in the ring is lost; its fences count as reached.
+bool recover(Engine& e) {
+    Device& d = *e.d;
+    if (!e.ok) return false; // again during the restart
+    dump(e);
+    e.ok = false;
+    e.watch.restart();
+    if (e.dirty) ++e.seqno, e.dirty = false; // commands that had no fence yet
+    const uint32_t hung = seqno_done(e) + 1, last = e.seqno;
+    const bool back = restart(e);
+    e.reset_log.add(hung);
+    d.log(e.name, ~0ull, back ? ": restarted" : ": disabled");
+    e.lost = !back;
+    if (d.hw_lost) return false; // the server was told
+    d.hw_lost = !back && d.gpu_reset;
+    if (d.gpu_reset) d.gpu_reset(&d, {back, true, e.render ? 0u : 1u, hung, last});
+    return false;
 }
 
 } // namespace
@@ -271,6 +283,17 @@ bool engine_poll(Engine& e, uint32_t seqno) {
 }
 
 bool engine_idle(Engine& e) { return engine_wait(e, request_seqno(e)); }
+
+bool engines_return(Device& d) {
+    Engine* const engines[] = {d.rcs, d.bcs};
+    for (Engine* e : engines) {
+        if (!e || (!e->ok && !e->lost)) continue;
+        if (e->lost ? !restart(*e) : !engine_idle(*e)) return false;
+        e->lost = false;
+    }
+    d.hw_lost = false, d.log("gt: the engines answer again");
+    return true;
+}
 
 bool request_batch(Engine& e, uint64_t gtt) {
     if (const uint64_t first = e.prologue; first && e.ok) { // all work goes on without it, too

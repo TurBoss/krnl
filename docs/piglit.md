@@ -120,6 +120,8 @@ tmp/piglit-rshd <host> <list> <outdir> 30 'svc start gpu-srv' 'svc start nfs-srv
 - `<outdir>/results.tsv` has one line per test: label, result, seconds, GPU draws and software draws (from
   `pipe_hw` / `pipe_sw` in `/dev/fb0/ctl`). Output of tests that did not pass is in `<outdir>/<n>.log`.
 - Results beside piglit's own: `timeout`, `noexec` (the program did not start) and `noresult`.
+- `RESUME=1` goes on with the tests that `<outdir>/results.tsv` lacks. `PAUSE_TEMP=88:72` waits at 88 C in the sensor file
+  `TEMP_FILE` (default `/dev/hwmon/intel-temp`) until it shows 72 C. The run stops with status 3 when an engine is down.
 
 ## 5. Expected Failures
 
@@ -134,3 +136,15 @@ tmp/piglit-rshd <host> <list> <outdir> 30 'svc start gpu-srv' 'svc start nfs-srv
   (40, 215, 0) instead of (0, 255, 0). The tests compare with a plain input and expect that one at the pixel centre.
   The software pipe evaluates it at each sample, which GLSL 4.60 section 4.5 allows: an input with neither `centroid`
   nor `sample` "may be interpolated anywhere within the pixel and a single value may be assigned to each sample".
+
+## 6. Open Work on libGL
+
+Skipped on every driver, the hardware does not matter:
+
+- `GL_EXT_separate_shader_objects`, the version before the one of ARB (12 tests).
+- The options `GL_NV_vertex_program2_option` and `GL_NV_fragment_program_option` of assembly programs, and a second address
+  register (14).
+- `GL_EXT_texture_buffer_object` (2).
+- `GL_3DFX_texture_compression_FXT1` (1), where the sampler knows the format, as on Intel.
+- 4097 components of fragment uniforms (1): we offer 4087. An element of a scalar array takes a vec4 of the constant buffer, whose
+  4096 vec4s of 64 KiB also hold the clip planes and the alpha reference.

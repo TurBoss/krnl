@@ -9,7 +9,7 @@
 namespace fb::gen6::reg {
 
 // PCI configuration space
-inline constexpr uint32_t kCfgGmch = 0x50, kCfgBdsm = 0x5c;
+inline constexpr uint32_t kCfgRevision = 0x08, kCfgGmch = 0x50, kCfgBdsm = 0x5c;
 
 // Forcewake, GT reset, clocks
 inline constexpr uint32_t kEcobus = 0xa180, kForcewakeMt = 0xa188, kForcewake = 0xa18c;

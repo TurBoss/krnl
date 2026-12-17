@@ -1,0 +1,467 @@
+// RDNA graphics PM4: GFX10.3 legacy VS or GFX11 NGG, one varying and a single MRT.
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "drivers/amd-rdna/rdna_draw.h"
+#include "drivers/common/pm4.h"
+
+namespace fb::rdna {
+namespace {
+
+constexpr uint32_t kMaxDimension = 16384;
+constexpr uint32_t kSw64KZX = 24;
+constexpr uint64_t kLimit = 1ull << 48;
+constexpr uint32_t kPcLines = 1024; // Navi 21, 22 and 23 parameter cache
+constexpr uint32_t kGfx11BinAlloc = 16; // AMD's PA_SC_BINNER_CNTL_1 allocation count
+// NGG subgroup of a VS without LDS: 128 vertices and primitives, and a
+// primitive group size of 252 for GFX11 performance (radeonsi).
+constexpr uint32_t kNggVerts = 128, kNggPrims = 128, kNggGroup = 252;
+
+constexpr uint32_t depth_bytes(uint32_t width, uint32_t height) {
+    return ((width + 127) >> 7) * ((height + 127) >> 7) * 65536;
+}
+
+constexpr uint32_t xy(uint32_t x, uint32_t y) { return x | (y << 16); }
+uint32_t bits(float v) { return __builtin_bit_cast(uint32_t, v); }
+
+// DI_PT encodings shared by the legacy GFX10 frontends. Require whole
+// primitives so a malformed count never changes the provoking vertex.
+uint32_t primitive(abi::PipePrim prim, uint32_t n) {
+    if (n < 3) return 0;
+    switch (prim) {
+    case abi::PipePrim::kTriangles:     return n % 3 ? 0 : 4;
+    case abi::PipePrim::kTriangleFan:   return 5;
+    case abi::PipePrim::kTriangleStrip: return 6;
+    case abi::PipePrim::kQuads:         return n % 4 ? 0 : 19;
+    case abi::PipePrim::kQuadStrip:     return n % 2 ? 0 : 20;
+    case abi::PipePrim::kPolygon:       return 21;
+    default:                           return 0;
+    }
+}
+
+bool valid_viewport(const DrawState& d) {
+    // The unclipped rectangle must fit the signed rasterizer coordinate
+    // range. Negative height and reversed depth ranges are both legal.
+    auto fits = [](float v) { return v >= -32768.0f && v < 32768.0f; };
+    return d.vp_w > 0 && d.vp_h != 0 && fits(d.vp_x) && fits(d.vp_y) &&
+           fits(d.vp_x + d.vp_w) && fits(d.vp_y + d.vp_h) &&
+           d.vp_near >= 0 && d.vp_near <= 1 && d.vp_far >= 0 && d.vp_far <= 1;
+}
+
+// Absolute register offsets in bytes, per AMD GC 10.3. The GFX ring
+// supplies CLEAR_STATE, cache maintenance and completion around this stream.
+struct Stream {
+    uint32_t* words;
+    uint32_t capacity;
+    uint32_t used = 0;
+    void operator()(uint32_t v) {
+        if (used < capacity) words[used] = v;
+        ++used;
+    }
+    void ctx(uint32_t reg, uint32_t value) { pm4_set_context_reg(*this, reg, value); }
+    void sh(uint32_t reg, uint32_t value) { pm4_set_sh_reg(*this, reg, value); }
+    void ucfg(uint32_t reg, uint32_t value) { pm4_set_uconfig_reg(*this, reg, value); }
+    void ucfg_seq(uint32_t reg, const uint32_t* values, uint32_t n) {
+        (*this)(pm4_type3(kPm4SetUconfigReg, n + 1));
+        (*this)((reg - kPm4UconfigRegBase) >> 2);
+        for (uint32_t i = 0; i < n; ++i) (*this)(values[i]);
+    }
+    void ucfg_index(uint32_t reg, uint32_t index, uint32_t value) {
+        (*this)(pm4_type3(0x7a, 2)); // SET_UCONFIG_REG_INDEX
+        (*this)(((reg - kPm4UconfigRegBase) >> 2) | (index << 28));
+        (*this)(value);
+    }
+
+    // Wave32 VGPRS is the number of eight-register blocks minus one.
+    // SGPR allocation is fixed on GFX10, USER_SGPR counts live inputs.
+    // Keep denormals, round to nearest, DX10 clamp, MEM_ORDERED and FWD_PROGRESS.
+    static constexpr uint32_t kMode = (0xf0u << 12) | (1u << 21);
+    static constexpr uint32_t kAllCus = 0xffff, kWaveLimit = 63u << 16;
+    static constexpr uint32_t user_sgprs(uint32_t n) { return ((n & 31u) << 1) | ((n >> 5) << 27); }
+
+    void vertex10(const DrawState& d) {
+        sh(0xb104, kAllCus); // SPI_SHADER_PGM_RSRC4_VS
+        sh(0xb118, kAllCus | kWaveLimit); // RSRC3_VS
+        sh(0xb11c, 0); // SPI_SHADER_LATE_ALLOC_VS
+        sh(0xb1c0, 0); // SPI_SHADER_REQ_CTRL_VS
+        const uint32_t vs[] = {static_cast<uint32_t>(d.vs >> 8), static_cast<uint32_t>(d.vs >> 40),
+                               kMode | (3u << 27) | ((d.vs_vgprs - 1) / 8), user_sgprs(d.vs_user_count)};
+        pm4_set_sh_reg_seq(*this, 0xb120, vs, 4);
+        if (d.vs_user_count) pm4_set_sh_reg_seq(*this, 0xb130, d.vs_user, d.vs_user_count);
+        ctx(0x28b54, (1u << 23) | (2u << 15)); // VS_W32_EN, MAX_PRIMGRP_IN_WAVE
+    }
+
+    // NGG passthrough without GS_ALLOC_REQ (PRIMGEN_PASSTHRU_NO_MSG): the
+    // VS exports the packed primitive from v0, VertexID arrives in v5 and
+    // the parameter goes to the attribute ring at user SGPRs 4..7.
+    void vertex11(const DrawState& d) {
+        sh(0xb204, 1); // SPI_SHADER_PGM_RSRC4_GS, CU_EN, no late allocation
+        sh(0xb21c, kAllCus | kWaveLimit); // RSRC3_GS
+        const uint32_t es[] = {static_cast<uint32_t>(d.vs >> 8), static_cast<uint32_t>(d.vs >> 40)};
+        pm4_set_sh_reg_seq(*this, 0xb320, es, 2); // SPI_SHADER_PGM_LO/HI_ES
+        // GS_VGPR_COMP_CNT and ES_VGPR_COMP_CNT 0: packed primitive and VertexID only.
+        const uint32_t gs[] = {kMode | (3u << 25) | ((d.vs_vgprs - 1) / 8), user_sgprs(d.vs_user_count + 4)};
+        pm4_set_sh_reg_seq(*this, 0xb228, gs, 2); // SPI_SHADER_PGM_RSRC1/2_GS
+        // Attribute ring V#: 32_32_32_32_FLOAT, a 16-byte slot for each
+        // parameter of a vertex, 16-byte swizzle, 32-element index stride, unbounded.
+        uint32_t user[8];
+        for (uint32_t i = 0; i < 4; ++i) user[i] = d.vs_user[i];
+        user[4] = static_cast<uint32_t>(d.attr_ring);
+        user[5] = static_cast<uint32_t>(d.attr_ring >> 32) | (16u * (d.vs_params ? d.vs_params : 1) << 16) | (3u << 30);
+        user[6] = ~0u;
+        user[7] = 0xfacu | (63u << 12) | (2u << 21);
+        pm4_set_sh_reg_seq(*this, 0xb230, user, 8); // SPI_SHADER_USER_DATA_GS_0
+        ctx(0x28b54, (1u << 13) | (2u << 15) | (1u << 22) | (1u << 25) | (1u << 26));
+        ctx(0x28708, 1); // SPI_SHADER_IDX_FORMAT, 1COMP primitive export
+        ctx(0x287fc, kNggVerts); // GE_MAX_OUTPUT_PER_SUBGROUP
+        ctx(0x28b4c, 1); // GE_NGG_SUBGRP_CNTL, PRIM_AMP_FACTOR
+        ctx(0x28b38, 1); // VGT_GS_MAX_VERT_OUT
+        ctx(0x28a84, 0); // VGT_PRIMITIVEID_EN
+        ctx(0x28b90, 0); // VGT_GS_INSTANCE_CNT
+        ctx(0x28aac, 1); // VGT_ESGS_RING_ITEMSIZE
+        ctx(0x28838, 30u << 2); // PA_CL_NGG_CNTL, VERTEX_REUSE_DEPTH
+    }
+
+    void shaders(const DrawState& d) {
+        const bool gfx11 = d.isa == Isa::kGfx11;
+        if (gfx11) vertex11(d);
+        else vertex10(d);
+        sh(0xb004, kAllCus); // SPI_SHADER_PGM_RSRC4_PS
+        sh(0xb01c, kAllCus | kWaveLimit | (uint32_t{gfx11} << 22)); // RSRC3_PS, GFX11 LDS_GROUP_SIZE
+        sh(0xb0c0, 1 | (3u << 1)); // soft grouping, four requests per CU
+        const uint32_t ps[] = {static_cast<uint32_t>(d.ps >> 8), static_cast<uint32_t>(d.ps >> 40),
+                               kMode | (3u << 25) | ((d.ps_vgprs - 1) / 8), d.ps_user_count << 1};
+        pm4_set_sh_reg_seq(*this, 0xb020, ps, 4);
+        if (d.ps_user_count) pm4_set_sh_reg_seq(*this, 0xb030, d.ps_user, d.ps_user_count);
+
+        // VS_EXPORT_COUNT is the number of parameters minus one, at least one.
+        ctx(0x286c4, ((d.vs_params ? d.vs_params : 1) - 1) << 1); // SPI_VS_OUT_CONFIG
+        if (d.ps_general) {
+            if (d.ps_params) pm4_set_context_reg_seq(*this, 0x28644, d.ps_input_cntl, d.ps_params);
+        } else ctx(0x28644, d.flat ? 1u << 10 : 0); // PARAM0, optionally FLAT_SHADE
+        ctx(0x286cc, d.ps_input_ena); // SPI_PS_INPUT_ENA
+        ctx(0x286d0, d.ps_input_ena); // SPI_PS_INPUT_ADDR
+        ctx(0x286d4, 1); // SPI_INTERP_CONTROL_0, permit flat shading
+        ctx(0x286d8, (1u << 15) | (d.ps_general ? d.ps_params : 1)); // PS_W32_EN, NUM_INTERP
+        ctx(0x286e0, 0); // SPI_BARYC_CNTL, pixel center
+        ctx(0x2870c, 4); // SPI_SHADER_POS_FORMAT, POS0 = 4COMP
+        ctx(0x28710, d.z_format); // SPI_SHADER_Z_FORMAT
+        ctx(0x28714, d.col_format); // SPI_SHADER_COL_FORMAT
+        ctx(0x2881c, 0); // PA_CL_VS_OUT_CNTL
+    }
+
+    // Single layer, uncompressed linear. On GFX10.3 the MIP0_WIDTH field
+    // supplies the custom pitch in pixels. CB_COLORn registers are 0x3c apart,
+    // the extended base, ATTRIB2 and ATTRIB3 arrays four bytes apart.
+    // GFX11 drops ENDIAN, CMASK and RESOURCE_LEVEL, and CB_COLORn_DCC_CONTROL
+    // becomes FDCC_CONTROL with the same uncompressed block size field.
+    void target(bool gfx11, uint32_t n, uint64_t mc, uint32_t pitch_px, uint32_t height, uint32_t info, uint32_t blend) {
+        ctx(0x28c60 + 0x3c * n, static_cast<uint32_t>(mc >> 8)); // CB_COLORn_BASE
+        ctx(0x28e40 + 4 * n, static_cast<uint32_t>(mc >> 40));
+        ctx(0x28c6c + 0x3c * n, 0); // CB_COLORn_VIEW
+        ctx(0x28c70 + 0x3c * n, info);
+        ctx(0x28c74 + 0x3c * n, 0); // CB_COLORn_ATTRIB, one sample
+        ctx(0x28c78 + 0x3c * n, 2u << 2); // DCC disabled
+        ctx(0x28ec0 + 4 * n, ((pitch_px - 1) << 14) | (height - 1));
+        ctx(0x28ee0 + 4 * n, gfx11 ? 1u << 24 : (1u << 24) | (1u << 26) | (1u << 27)); // 2D, CMASK aligned, level 1
+        ctx(0x28780 + 4 * n, blend); // CB_BLENDn_CONTROL
+    }
+
+    void targets(const DrawState& d) {
+        const bool gfx11 = d.isa == Isa::kGfx11;
+        if (d.ntargets) {
+            uint32_t mask = 0;
+            for (uint32_t n = 0; n < d.ntargets; ++n) {
+                const auto& t = d.targets[n];
+                if (!t.mc) {
+                    ctx(0x28c70 + 0x3c * n, 0); // FORMAT INVALID
+                    continue;
+                }
+                // Clamp normalized blending, bypass it for integers, round others (AMD register spec).
+                const bool norm = t.number <= 1 || t.number == 6, integer = t.number == 4 || t.number == 5;
+                const uint32_t info = (t.format << (gfx11 ? 0 : 2)) | (t.number << 8) | (t.swap << 11) |
+                                      (uint32_t{norm} << 15) | (uint32_t{integer} << 16) | (1u << 17) |
+                                      (uint32_t{!norm} << 18);
+                target(gfx11, n, t.mc, t.pitch / t.bytes, d.height, info, t.blend);
+                mask |= uint32_t{t.mask} << (4 * n);
+            }
+            for (uint32_t n = d.ntargets; n < 8; ++n) ctx(0x28c70 + 0x3c * n, 0);
+            ctx(0x28238, mask); // CB_TARGET_MASK
+            ctx(0x2823c, d.shader_mask); // CB_SHADER_MASK
+            uint32_t rgba[4];
+            for (uint32_t c = 0; c < 4; ++c) rgba[c] = bits(d.blend_color[c]);
+            pm4_set_context_reg_seq(*this, 0x28414, rgba, 4); // CB_BLEND_RED..ALPHA
+        } else {
+            const uint32_t info = (10u << (gfx11 ? 0 : 2)) | (uint32_t{d.bgra} << 11) | (1u << 15) | (1u << 17);
+            target(gfx11, 0, d.color, d.pitch / 4, d.height, info, 0);
+            ctx(0x28238, d.color_mask); // CB_TARGET_MASK
+            ctx(0x2823c, 15); // CB_SHADER_MASK
+        }
+        ctx(0x28808, (d.rop3 << 16) | (1u << 4) | 1); // ROP3, normal, no dual quad
+        ctx(0x28750, 0xff); // SX_PS_DOWNCONVERT_CONTROL
+
+        ctx(0x28000, 0); // DB_RENDER_CONTROL
+        ctx(0x28008, 0); // DB_DEPTH_VIEW
+        ctx(0x28010, 1u << 27); // centroid computation mode
+        if (!gfx11) ctx(0x28038, 2); // DB_DFSM_CONTROL, no punchout
+        ctx(0x2801c, xy(d.width - 1, d.height - 1)); // DB_DEPTH_SIZE_XY
+        if (!gfx11) ctx(0x2803c, 1u << 28); // DB_DEPTH_INFO, resource level 1
+        // Z32_FLOAT, GFX11 sets ITERATE_256 as radeonsi does.
+        ctx(0x28040, d.depth ? (kSw64KZX << 4) | 3u | (uint32_t{gfx11} << 20) : 0);
+        ctx(0x28044, 0); // DB_STENCIL_INFO, disabled
+        ctx(0x28048, static_cast<uint32_t>(d.depth >> 8)); // DB_Z_READ_BASE
+        ctx(0x28050, static_cast<uint32_t>(d.depth >> 8)); // DB_Z_WRITE_BASE
+        ctx(0x28068, static_cast<uint32_t>(d.depth >> 40));
+        ctx(0x28070, static_cast<uint32_t>(d.depth >> 40));
+        ctx(0x28abc, 0); // DB_HTILE_SURFACE
+        const uint32_t zfunc = static_cast<uint32_t>(d.depth_func);
+        ctx(0x28800, d.depth && d.depth_test ? 2u | (uint32_t{d.depth_write} << 2) | (zfunc << 4) : 0);
+        ctx(0x28804, (3u << 16) | (1u << 20)); // DB_EQAA, single sample
+        // Early Z unless the shader exports depth or discards: then late Z.
+        const bool late = d.db_shader & 0x41u;
+        ctx(0x2880c, d.db_shader | (late ? 1u : 0) << 4 | (1u << 11) | (1u << 15)); // no alpha mask or dual quad
+    }
+
+    void raster(const DrawState& d) {
+        const uint32_t br = xy(d.width, d.height);
+        ctx(0x28030, 0); // PA_SC_SCREEN_SCISSOR
+        ctx(0x28034, br);
+        ctx(0x28200, 0); // PA_SC_WINDOW_OFFSET
+        ctx(0x28204, 1u << 31); // PA_SC_WINDOW_SCISSOR
+        ctx(0x28208, br);
+        ctx(0x2820c, 0xffff); // cliprects pass
+        ctx(0x28230, 0xaa99aaaau); // PA_SC_EDGERULE, top left
+        ctx(0x28240, 1u << 31); // PA_SC_GENERIC_SCISSOR
+        ctx(0x28244, br);
+        ctx(0x28250, xy(d.x0, d.y0) | (1u << 31)); // PA_SC_VPORT_SCISSOR_0
+        ctx(0x28254, xy(d.x1, d.y1));
+        ctx(0x282d0, 0); // PA_SC_VPORT_ZMIN_0
+        ctx(0x282d4, bits(1.0f));
+        if (d.native_vs) {
+            const float sx = d.vp_w * 0.5f, sy = d.vp_h * 0.5f;
+            const float sz = (d.vp_far - d.vp_near) * (d.half_z ? 1.0f : 0.5f);
+            const float oz = d.half_z ? d.vp_near : (d.vp_near + d.vp_far) * 0.5f;
+            const uint32_t vp[] = {bits(sx), bits(d.vp_x + sx), bits(sy), bits(d.vp_y + sy), bits(sz), bits(oz)};
+            pm4_set_context_reg_seq(*this, 0x2843c, vp, 6); // PA_CL_VPORT_{X,Y,Z}{SCALE,OFFSET}
+            ctx(0x28810, (uint32_t{d.half_z} << 19) | (1u << 24)); // [0,W] or [-W,W], linear attribute clipping
+            // Front winding is specified after the viewport transform. A
+            // polygon takes its flat attributes from the first vertex in GL.
+            const bool last = !d.flat_first && d.prim != abi::PipePrim::kPolygon;
+            ctx(0x28814, static_cast<uint32_t>(d.cull) | (uint32_t{!d.front_ccw} << 2) | (uint32_t{last} << 19));
+            ctx(0x28818, 0x43f); // VTX_W0_FMT, reciprocal W, viewport scale and offset on all axes
+        } else {
+            // The common frontend already clips and maps vertices to window space.
+            ctx(0x28810, (1u << 19) | (1u << 16)); // DX clip space, disable clipping
+            ctx(0x28814, 0); // PA_SU_SC_MODE_CNTL, fill, no cull
+            ctx(0x28818, 3u << 8); // pre-divided XY and Z, W already reciprocal
+        }
+        ctx(0x28be4, 1u | (2u << 1) | (5u << 3)); // pixel center 0.5, even rounding, 1/256
+        ctx(0x28a48, (1u << 1) | (1u << 5)); // viewport scissor, alternate RBs
+        // Walk fence, tile and supertile order, multi-SE discard and EOV.
+        ctx(0x28a4c, (1u << 2) | (1u << 3) | (3u << 4) | (3u << 7) | (1u << 17) | (3u << 25) | (7u << 28));
+        ctx(0x28be0, 0); // PA_SC_AA_CONFIG
+        ctx(0x28c38, ~0u); // PA_SC_AA_MASK
+        ctx(0x28c3c, ~0u);
+        // Disable binning and bound the parameter-cache reservation.
+        ctx(0x28c44, 2u | (2u << 4) | (2u << 7) | (1u << 18) | (63u << 19) | (3u << 27));
+        if (d.isa == Isa::kGfx11) {
+            ctx(0x28c48, kGfx11BinAlloc | (1023u << 16));
+            ctx(0x28c50, 16); // PA_SC_NGG_MODE_CNTL, MAX_DEALLOCS_IN_WAVE
+            return;
+        }
+        ctx(0x28c48, (kPcLines / 3 - 1) | (1023u << 16)); // three lines per allocation
+        ctx(0x28c50, kPcLines / 2); // PA_SC_NGG_MODE_CNTL
+        ctx(0x28c58, 14); // VGT_VERTEX_REUSE_BLOCK_CNTL, legacy
+    }
+
+    // radeonsi's GE ring setup: SPI_GS_THROTTLE_CNTL1/2 and the attribute
+    // ring base and per-SE size with L1_POLICY 1, the same on every draw.
+    void rings11(const DrawState& d) {
+        const uint32_t ring[] = {0x12355123, 0x1544d, static_cast<uint32_t>(d.attr_ring >> 16),
+                                 ((kAttrRingPerSe >> 16) - 1) | (1u << 17)};
+        ucfg_seq(0x31110, ring, 4);
+        ucfg(0x30998, 2); // VGT_GS_OUT_PRIM_TYPE, triangle strip
+    }
+
+    void draw(uint32_t prim, const DrawState& d) {
+        ucfg(0x30924, 0); // GE_MIN_VTX_INDX
+        ucfg(0x30928, static_cast<uint32_t>(d.base_vertex)); // GE_INDX_OFFSET
+        ucfg(0x3092c, d.restart ? 1 : 0); // GE_MULTI_PRIM_IB_RESET_EN
+        if (d.restart) ctx(0x2840c, d.restart_index); // VGT_MULTI_PRIM_IB_RESET_INDX
+        ucfg(0x30964, ~0u); // GE_MAX_VTX_INDX
+        ucfg(0x30968, 0); // VGT_INSTANCE_BASE_ID
+        if (d.isa == Isa::kGfx11) ucfg(0x3096c, kNggPrims | (kNggVerts << 9) | (kNggGroup << 21));
+        else ucfg(0x3096c, 128 | (256u << 9)); // GE_CNTL, no vertex grouping
+        ucfg(0x30980, 0); // GE_PC_ALLOC, no oversubscription
+        ucfg(0x30988, 0); // GE_USER_VGPR_EN
+        ucfg_index(0x30908, 1, prim); // VGT_PRIMITIVE_TYPE
+        // DRAW_INDEX_AUTO overwrites VGT_INDEX_TYPE. Always set it for a
+        // fresh draw, including the instance packing field on GFX10.3.
+        ucfg_index(0x3090c, 2, d.index_bytes == 4 ? 1 : 0); // VGT_INDEX_32 or VGT_INDEX_16
+        (*this)(pm4_type3(kPm4NumInstances, 1));
+        (*this)(d.instances);
+        if (d.index_bytes) {
+            (*this)(pm4_type3(0x27, 5)); // DRAW_INDEX_2
+            (*this)(d.vertices); // MAX_SIZE counts indices from INDEX_BASE
+            (*this)(static_cast<uint32_t>(d.index_mc));
+            (*this)(static_cast<uint32_t>(d.index_mc >> 32));
+            (*this)(d.vertices);
+            (*this)(0); // DI_SRC_SEL_DMA
+        } else {
+            (*this)(pm4_type3(kPm4DrawIndexAuto, 2));
+            (*this)(d.vertices);
+            (*this)(2); // DI_SRC_SEL_AUTO_INDEX
+        }
+    }
+};
+
+bool target_valid(uint64_t mc, uint32_t pitch, uint32_t bytes, uint32_t width, uint32_t height) {
+    return (bytes == 1 || bytes == 2 || bytes == 4 || bytes == 8 || bytes == 16) && pitch >= width * bytes &&
+           pitch <= kMaxDimension * bytes && !(pitch & 255) && !(mc & 255) && mc < kLimit &&
+           mc <= kLimit - uint64_t{pitch} * height;
+}
+
+bool targets_valid(const DrawState& d) {
+    if (d.ntargets > 8) return false;
+    if (!d.ntargets) return d.color && d.color_mask <= 15 && target_valid(d.color, d.pitch, 4, d.width, d.height);
+    for (uint32_t n = 0; n < d.ntargets; ++n) {
+        const auto& t = d.targets[n];
+        if (t.mc && (t.mask > 15 || !target_valid(t.mc, t.pitch, t.bytes, d.width, d.height))) return false;
+    }
+    return true;
+}
+
+} // namespace
+
+uint32_t emit_draw(uint32_t* words, uint32_t capacity, const DrawState& d) {
+    const uint32_t prim = primitive(d.prim, d.vertices);
+    if (d.index_bytes || d.index_mc) {
+        if ((d.index_bytes != 2 && d.index_bytes != 4) || !d.index_mc || (d.index_mc & (d.index_bytes - 1)) ||
+            d.index_mc > kLimit - uint64_t{d.vertices} * d.index_bytes) return 0;
+    }
+    const bool gfx11 = d.isa == Isa::kGfx11;
+    if (gfx11 && (d.vs_user_count != 4 || d.vs_vgprs < 6 || !d.attr_ring || (d.attr_ring & 65535) ||
+                  d.attr_ring > kLimit - kAttrRingPerSe)) return 0;
+    if (!words || !prim || (d.isa != Isa::kGfx103 && !gfx11) || !d.width || !d.height ||
+        !d.vs_vgprs || d.vs_vgprs > 256 || d.vs_user_count > 32 ||
+        d.cull > abi::PipeCull::kFrontAndBack || (d.native_vs && !valid_viewport(d)) ||
+        d.width > kMaxDimension || d.height > kMaxDimension || !targets_valid(d) ||
+        d.x0 >= d.x1 || d.y0 >= d.y1 || d.x1 > d.width || d.y1 > d.height ||
+        d.depth_func > abi::PipeCompare::kAlways || d.ps_user_count > 12 || !d.instances ||
+        !d.ps_vgprs || d.ps_vgprs > 256 || d.ps_params > 32 || d.vs_params > 32 ||
+        !d.vs || !d.ps || (d.depth & 65535) ||
+        ((d.vs | d.ps) & 255) || (d.vs | d.ps | d.depth) >= kLimit ||
+        d.depth > kLimit - depth_bytes(d.width, d.height)) return 0;
+    Stream stream{words, capacity};
+    stream.shaders(d);
+    stream.targets(d);
+    stream.raster(d);
+    if (gfx11) stream.rings11(d);
+    stream.draw(prim, d);
+    return stream.used <= capacity ? stream.used : 0;
+}
+
+// AMD addrlib Gfx11 SW_64KB_Z_X, 32 bpp, one sample: the contributions of
+// X and Y bits 3..9 to the 64 KiB tile offset, per NUM_PIPES and NUM_PKRS
+// of GB_ADDR_CONFIG. The block number above bit 15 is linear.
+struct Gfx11Z {
+    uint16_t config;
+    uint16_t x[7], y[7];
+};
+constexpr Gfx11Z kGfx11Z[] = {
+    {0x000, {0x0100, 0x0400, 0x1000, 0x6000, 0x0800, 0x0000, 0x0000}, {0x0200, 0x0800, 0x2000, 0x9000, 0x0400, 0x0000, 0x0000}},
+    {0x001, {0x0200, 0x0100, 0x1000, 0x4000, 0x2000, 0x0800, 0x0000}, {0x0400, 0x0900, 0x2000, 0xc000, 0x1000, 0x0000, 0x0000}},
+    {0x101, {0x0200, 0x0100, 0x1000, 0x4000, 0x2000, 0x0800, 0x0000}, {0x0400, 0x0900, 0x2000, 0xc000, 0x1000, 0x0000, 0x0000}},
+    {0x002, {0x0400, 0x0200, 0x1100, 0x4000, 0x8000, 0x2000, 0x0000}, {0x0800, 0x0300, 0x2100, 0x8000, 0x4000, 0x1000, 0x0000}},
+    {0x102, {0x0400, 0x0200, 0x1100, 0x4000, 0x8000, 0x2000, 0x0000}, {0x0800, 0x0300, 0x2100, 0x8000, 0x4000, 0x1000, 0x0000}},
+    {0x202, {0x0400, 0x0200, 0x9000, 0x2100, 0x4000, 0x0000, 0x0000}, {0x0800, 0x0300, 0x8000, 0x4100, 0x2000, 0x1000, 0x0000}},
+    {0x003, {0x0800, 0x0200, 0x0500, 0x4000, 0x8000, 0x2000, 0x0000}, {0x1000, 0x0300, 0x2500, 0x8000, 0x4000, 0x0000, 0x0000}},
+    {0x103, {0x0800, 0x0200, 0x0500, 0x4000, 0x8000, 0x2000, 0x0000}, {0x1000, 0x0300, 0x2500, 0x8000, 0x4000, 0x0000, 0x0000}},
+    {0x203, {0x0800, 0x0200, 0x2400, 0x4100, 0x8000, 0x0000, 0x0000}, {0x1000, 0x0300, 0x0400, 0x8100, 0x4000, 0x2000, 0x0000}},
+    {0x303, {0x0800, 0x0200, 0x8000, 0x2400, 0x4100, 0x0000, 0x0000}, {0x1000, 0x0300, 0x0400, 0xc000, 0x2100, 0x0000, 0x0000}},
+    {0x004, {0x0400, 0x0200, 0x9000, 0x2100, 0x4000, 0x0000, 0x0000}, {0x0800, 0x0300, 0x8000, 0x4100, 0x2000, 0x1000, 0x0000}},
+    {0x104, {0x0400, 0x0200, 0x9000, 0x2100, 0x4000, 0x0000, 0x0000}, {0x0800, 0x0300, 0x8000, 0x4100, 0x2000, 0x1000, 0x0000}},
+    {0x204, {0x1000, 0x0200, 0x0c00, 0x4100, 0x8000, 0x0000, 0x0000}, {0x2000, 0x0300, 0x0400, 0x8900, 0x4000, 0x0000, 0x0000}},
+    {0x304, {0x1000, 0x0200, 0x0800, 0x4400, 0x8100, 0x0000, 0x0000}, {0x2000, 0x0300, 0x0400, 0x8800, 0x4100, 0x0000, 0x0000}},
+    {0x404, {0x1000, 0x0200, 0x0800, 0xc000, 0x0400, 0x0100, 0x0000}, {0x2000, 0x0300, 0x0400, 0x8000, 0x4800, 0x0100, 0x0000}},
+    {0x005, {0x0800, 0x0200, 0x2400, 0x4100, 0x8000, 0x0000, 0x0000}, {0x1000, 0x0300, 0x0400, 0x8100, 0x4000, 0x2000, 0x0000}},
+    {0x105, {0x0800, 0x0200, 0x2400, 0x4100, 0x8000, 0x0000, 0x0000}, {0x1000, 0x0300, 0x0400, 0x8100, 0x4000, 0x2000, 0x0000}},
+    {0x205, {0x0800, 0x0200, 0x8000, 0x2400, 0x4100, 0x0000, 0x0000}, {0x1000, 0x0300, 0x0400, 0xc000, 0x2100, 0x0000, 0x0000}},
+    {0x305, {0x2000, 0x0200, 0x0800, 0x1400, 0x8100, 0x0000, 0x0000}, {0x4000, 0x0300, 0x0400, 0x9800, 0x0100, 0x0000, 0x0000}},
+    {0x405, {0x2000, 0x0200, 0x0800, 0x9000, 0x0400, 0x0100, 0x0000}, {0x4000, 0x0300, 0x0400, 0x1000, 0x8800, 0x0100, 0x0000}},
+    {0x505, {0x2000, 0x0200, 0x0800, 0x8000, 0x1000, 0x0400, 0x0100}, {0x4000, 0x0300, 0x0400, 0x1000, 0x8000, 0x0800, 0x0100}},
+};
+
+bool DepthLayout::init(Isa isa, uint32_t config, uint32_t width, uint32_t height) {
+    *this = {};
+    if (!width || !height || width > kMaxDimension || height > kMaxDimension || (config & 0x38)) return false;
+    tiles = (width + 127) >> 7;
+    bytes = depth_bytes(width, height);
+    if (isa == Isa::kGfx11) {
+        for (const auto& eq : kGfx11Z) {
+            if (eq.config != (config & 0x707)) continue;
+            for (unsigned i = 0; i < 3; ++i) xmask[i] = 4u << (2 * i), ymask[i] = 8u << (2 * i);
+            for (unsigned i = 0; i < 7; ++i) xmask[i + 3] = eq.x[i], ymask[i + 3] = eq.y[i];
+            return true;
+        }
+        *this = {};
+        return false;
+    }
+    if (isa != Isa::kGfx103) {
+        *this = {};
+        return false;
+    }
+
+    // GFX10.3 RB+ 64K_Z_X, four bytes per pixel, sample and array index 0.
+    // The low six pixel bits are Morton ordered. Bits 8..15 select pipes
+    // and banks using XORs of the tile coordinates. Encode them as the
+    // contribution that each X or Y bit makes to the high byte of the offset.
+    const uint32_t p = config & 7, k = (config >> 8) & 7;
+    if (k > p || p - k > 2 || p > 4 || k > 3) {
+        *this = {};
+        return false;
+    }
+    auto bit = [&](unsigned dst, int x, int y, int y2 = -1) {
+        const uint16_t mask = 1u << dst;
+        if (x >= 0) xmask[x] |= mask;
+        if (y >= 0) ymask[y] |= mask;
+        if (y2 >= 0) ymask[y2] |= mask;
+    };
+    bit(2, 0, -1); bit(3, -1, 0);
+    bit(4, 1, -1); bit(5, -1, 1);
+    bit(6, 2, -1); bit(7, -1, 2);
+    bit(8 + p, 3, -1); bit(9 + p, -1, 3);
+    if (k == 3) {
+        bit(8, 7, 7, 4); bit(9, 4, 4); bit(10, 6, 5);
+        bit(p == 3 ? 15 : 11, 5, 6);
+        bit(p == 3 ? 13 : 14, 6, 7);
+        bit(p == 3 ? 14 : 15, 7, 6);
+    } else if (k == 2) {
+        bit(8, 6, 6, 4); bit(9, 4, 4);
+        bit(p == 2 ? 15 : 10, 5, 5);
+        if (p == 4) bit(11, 5, 6);
+        else bit(10 + p, 5, 8);
+        bit(p == 2 ? 13 : 14, 6, 7);
+        bit(p == 2 ? 14 : 15, 7, 6);
+    } else {
+        if (p == 0) bit(10, 4, 9);
+        else bit(p == 1 ? 8 : 9, 4, 4);
+        if (p <= 1) bit(11, 9, 4);
+        else bit(8, 5, 5, 4);
+        if (p == 3) bit(10, 5, 5);
+        else bit(12, 5, 8);
+        bit(13, 8, 5); bit(14, 6, 7); bit(15, 7, 6);
+    }
+    return true;
+}
+
+uint32_t DepthLayout::offset(uint32_t x, uint32_t y) const {
+    uint32_t addr = ((y >> 7) * tiles + (x >> 7)) << 16;
+    for (unsigned i = 0; i < 10; ++i) {
+        if ((x >> i) & 1u) addr ^= xmask[i];
+        if ((y >> i) & 1u) addr ^= ymask[i];
+    }
+    return addr;
+}
+
+} // namespace fb::rdna

@@ -465,4 +465,17 @@ private:
     Header         hdr_{};
 };
 
+// Kernel command line in /chosen, inside the tree at dtb_addr; null without one.
+inline const char* bootargs(uintptr_t dtb_addr) {
+    const char* args = nullptr;
+    FdtView fdt;
+    if (!FdtView::parse(dtb_addr, fdt)) return nullptr;
+    fdt.walk([&](const Node& n) {
+        uint32_t len = 0;
+        const uint8_t* p = n.depth == 1 && detail::str_eq(n.name, "chosen") ? n.prop("bootargs", &len) : nullptr;
+        if (p && len && p[len - 1u] == 0) args = reinterpret_cast<const char*>(p);
+    });
+    return args;
+}
+
 } // namespace hal::fdt

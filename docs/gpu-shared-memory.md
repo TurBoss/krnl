@@ -38,9 +38,9 @@ Memory that the program and the GPU both use, with no copy, or with one copy tha
 
 | Driver | Way to system memory | Today | Usable for |
 |---|---|---|---|
-| intel-gen6 | global GTT, any page below 2^40 (2^39 on Haswell), cached entries see the CPU cache | shared buffers | 1, 2, 3 |
+| intel-gen6 | global GTT, any page below 2^40 (2^39 on Haswell), cached entries see the CPU cache | shared buffers, BOs in system memory (`hw_sys_take`) | 1, 2, 3 |
 | intel-xe | page tables, 4 KiB pages over PCIe, snooped | BOs in system memory (`hw_sys_take`), each below 4 GiB | 1, 2, 3 |
-| amd-gcn | GART, 4 KiB pages below 2^40, snooped; at most 8 times the size of the video memory | BOs in system memory (`hw_sys_take`) | 1, 2, 3 |
+| amd-gcn | GART, 4 KiB pages below 2^40, snooped; at most 8 times the size of the video memory | shared buffers (not yet run on hardware) | 1, 2, 3 |
 | nv-tesla | page tables of the channel, 4 KiB pages, snooped | own staging memory, one page table of 32 MiB | 1, 2, 3 |
 | nv-fermi | page tables of the channel | none: staging memory is in video memory | 1, 2, 3 once system pages are mapped |
 | amd-r600, amd-r300 | PCIe GART (only known from Linux, `r600.c`, `r300.c`) | no code | 1, 2 to check |
@@ -121,8 +121,8 @@ of the client. The order of the first and the last does not matter.
 **Limits.** Both end in `kErrNoMem`, and gpu-srv checks both before it creates the object.
 - All clients: `sys_limit`, half of the RAM, is one budget for shared buffers and `hw_sys_take` together. `sys_used` is the only count
   of it. gpu-srv adds the shared buffers, the driver what `hw_sys_take` holds, its own uses included, and both compare with it.
-- amd-gcn and intel-xe count in a `sys_bytes` of their own today. Each changes to `sys_used` in the commit that adds its
-  `hw_sys_map`; before that the driver has no shared buffers that could be missing in its count.
+- intel-xe counts in a `sys_bytes` of its own today. It changes to `sys_used` in the commit that adds its `hw_sys_map`;
+  before that the driver has no shared buffers that could be missing in its count. amd-gcn has made this change.
 - A driver whose page table reaches less than that sets `sys_reach`, and `sys_limit` is at most this. On intel-gen6 it is three
   quarters of the global GTT behind the aperture; the rest is for the driver.
 - One client: half of `sys_limit` in shared buffers, at most a quarter of the RAM, counted by gpu-srv alone.
@@ -239,7 +239,8 @@ Each step can be merged on its own and is measured against step 0.
    was waiting for the rework of `VkFence` and `vkQueueSubmit`, which is in main now: a fence signals when the GPU is done.
 3. **Buffers of libGL**, with new memory for buffers in use.
 4. **Staging** for textures and reads from a BO, intel-gen6 and the CPU copy for all others.
-5. **Other new cards**, each by the session that owns the driver: intel-xe; amd-gcn, where `sys_take()` already maps single pages;
+5. **Other new cards**, each by the session that owns the driver: intel-xe; amd-gcn (built, with pipe_tex_copy from a buffer;
+   needs a run on the Kabini);
    nv-tesla, which needs more page tables and an allocator for the window; nv-fermi, which needs system pages first.
 6. **Old cards**: i965 and i915 with the GTT, r600 and r300 with the PCIe GART, radeon with the PCI GART, then mga with
    contiguous staging pieces of at most `kDmaAllocMaxPages`. A card of each kind has to be at hand for the test.

@@ -1013,6 +1013,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .dev_vbase = kDevVirtBase,
         .dev_vsize = kDevVirtSize,
         .phys_map_base = g_direct_base,
+        .cmdline = hal::fdt::bootargs(phys_ptr(dtb_addr)),
     };
 
     asm volatile("csrw scounteren, %0" : : "r"(2UL));

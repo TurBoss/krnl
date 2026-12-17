@@ -15,10 +15,10 @@ const StateGen& gen(const Device& d) { return d.snb() ? kState60 : kState75; }
 const HwCaps& hw_caps(const Device& d) {
     static constexpr HwCaps kGen75 = {.samples = 1 | 4 | 8, .system_copies = true, .polygon_ids = false, .storage_range = 1u << 30,
                                       .raw_images = 4, .raw_range = 1u << 30, .gfx_stores = true, .sample_shading = true,
-                                      .multi_viewport = true, .cull_distance = true, .stencil_views = true, .empty_samples = true,
+                                      .multi_viewport = true, .cull_distance = true, .stencil_views = true, .empty_samples = true, .stencil_target = true,
                                       .doubles = true, .double_fma = true, .statistics = true, .ps_count_shift = 2,
                                       .tessellation = true, .tess_domain = true, .vertex_streams = gpu::shader::kMaxVertexStreams,
-                                      .native_layout = true, .max_store = 1024};
+                                      .native_layout = true, .color_shadows = false, .max_store = 1024};
     constexpr uint32_t kGt1Threads = 24, kGt2Threads = 60; // PRM volume 1 part 1, 3.2.1
     // PRM volume 4 part 1, 2.2.1 and 2.11.2.1.1 (surfaces), 2.12 (samplers, gather4), 3.9.2.1.1 (messages), volume 2 part 1,
     // 1.4.7 (a vertex URB entry has at most 5 x 128 bytes), 2.2.1 (restart), 8.1.11 (logic operations); gx60 for field widths
@@ -26,11 +26,11 @@ const HwCaps& hw_caps(const Device& d) {
         .max_dim = 8192, .max_layers = 512, .max_pitch = 1u << 17, .max_vs_rows = 10,
         .max_units = 16, .max_tiled_bytes = 8, .samples = 1 | 4,
         .surface_swizzle = false, .copy_consts = false, .system_copies = true,
-        .any_restart = false, .zs_combined = true, .zs_apart = true, .smooth_hiz = false,
+        .int_borders = false, .edge_quads = false, .any_restart = false, .zs_combined = true, .zs_apart = true, .any_hiz = false,
         .logic_int = false, .gather = false, .ms_blocks = true,
-        .polygon_ids = false, .raw_images = 16, .sample_shading = true, .multi_viewport = true, .cs_threads = kGt2Threads, .cs_indirect = false,
-        .cull_distance = true, .stencil_views = true, .empty_samples = true, .statistics = true, .gs_loops = true, .gs_streams = true,
-        .native_layout = true, .max_store = 2048, .level_targets = false,
+        .polygon_ids = false, .raw_images = 16, .early_rejects = true, .sample_shading = true, .multi_viewport = true,
+        .cs_threads = kGt2Threads, .cs_indirect = false, .cull_distance = true, .stencil_views = true, .empty_samples = true, .statistics = true, .gs_loops = true, .gs_streams = true,
+        .native_layout = true, .color_shadows = false, .max_store = 2048, .level_targets = false,
     };
     static constexpr HwCaps kGen60Gt1 = [] {
         HwCaps c = kGen60;

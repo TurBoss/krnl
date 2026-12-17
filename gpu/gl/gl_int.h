@@ -373,7 +373,7 @@ struct GlMaterial {
 };
 
 struct GlImmVert {
-    float   x, y, z, r, g, b, a, u, v, u1, v1;
+    float   x, y, z, w, r, g, b, a, u, v, u1, v1;
     uint8_t fog_f;
 };
 
@@ -429,7 +429,7 @@ inline void init_tex_unit(GlTexUnit& tu) {
 constexpr uint32_t kMaxListNesting = 64; // GL_MAX_LIST_NESTING
 
 enum class DlOpKind : uint8_t {
-    kBegin = 1, kEnd, kVertex3f, kColor4f, kNormal3f, kTexCoord2f,
+    kBegin = 1, kEnd, kVertex4f, kColor4f, kNormal3f, kTexCoord2f,
     kEnable, kDisable, kTranslate, kRotate, kScale, kPushMat, kPopMat,
     kBindTex, kShadeModel, kRasterPos4f, kWindowPos3f, kIndexf,
     kCallList, kListBase, kClear, kClearColor, kMaterial, kLight, kLightModel, kColorMaterial, kVertexAttrib,
@@ -519,7 +519,8 @@ struct GlFbView {
     uint32_t rows;   // of the framebuffer itself; height covers the highest attachment in top-down ones
     GLenum   color_base;                         // GL_NONE without colour buffer
     bool     depth, stencil, zs_24s8;            // zs_24s8: the depth buffer has stencil bits
-    abi::PipeFmt zs_fmt;
+    abi::PipeFmt zs_fmt, s_fmt;
+    bool     zs_apart;                           // depth in zs_at, stencil in s_at; otherwise both are the same
     abi::PipeFmt color_fmt;                      // of the first colour buffer
     bool     any_srgb;                           // a colour buffer is sRGB encoded
     bool     any_float;                          // a colour buffer has floating-point components
@@ -527,7 +528,7 @@ struct GlFbView {
     bool     any_wide;                           // fmt_wide holds for a colour buffer
     bool     any_int;                            // a colour buffer has integer components
     uint32_t colors[kMaxDrawBuffers];            // draw: colour buffer of each draw buffer, 0 for none
-    GlImagePlace color_at[kMaxDrawBuffers], zs_at;
+    GlImagePlace color_at[kMaxDrawBuffers], zs_at, s_at;
     GLenum   bases[kMaxDrawBuffers];
     abi::PipeFmt fmts[kMaxDrawBuffers];
     uint32_t ncolors;                            // draw buffers up to the last one with a colour buffer
@@ -1641,6 +1642,8 @@ inline abi::PipeFmt window_zs_fmt(const GlContext& g) {
 }
 inline abi::PipeFmt active_zs_fmt(const GlContext& g) { return g.bound_fbo ? g.dfb.zs_fmt : window_zs_fmt(g); }
 inline abi::PipeFmt read_zs_fmt(const GlContext& g) { return g.read_fbo ? g.rfb.zs_fmt : window_zs_fmt(g); }
+inline abi::PipeFmt active_stencil_fmt(const GlContext& g) { return g.bound_fbo ? g.dfb.s_fmt : window_zs_fmt(g); }
+inline abi::PipeFmt read_stencil_fmt(const GlContext& g) { return g.read_fbo ? g.rfb.s_fmt : window_zs_fmt(g); }
 // Colour clamping (GL 3.0 sections 2.14.6, 3.8, 4.3.2): GL_FIXED_ONLY clamps while all colour buffers are fixed point
 inline bool draw_int(const GlContext& g) { return g.bound_fbo && g.dfb.any_int; }
 inline bool draw_float(const GlContext& g) { return g.bound_fbo && g.dfb.any_float; }
@@ -2009,6 +2012,7 @@ uint32_t gem_new(uint32_t w, uint32_t h, abi::PipeFmt fmt, uint32_t samples = 0)
 void gem_free(uint32_t& h);
 GlImagePlace fb_color_place(const GlContext& g); // of the read buffers
 GlImagePlace fb_zs_place(const GlContext& g);
+GlImagePlace fb_stencil_place(const GlContext& g);
 void fb_tex_moved(const GlTexture& t); // its pipe storage was replaced
 bool fb_read_alpha(const GlContext& g);
 void tex_resolve(GlTexture& t);
@@ -2146,7 +2150,7 @@ void glsl_init_image(uint32_t image, bool zs, uint32_t alpha); // initial conten
 // Sets the components in mask of a colour target to those of (0, 0, 0, 1) within the rectangle r
 void glsl_fill_components(const GlImagePlace& at, abi::PipeFmt fmt, const uint32_t r[4], uint32_t mask);
 // Rows of stored texels that reach the client without pixel transfer operations or conversion of each component
-enum class PxRow : uint8_t { kNone, kBytes, kFloats, kHalves, kHalfFloats }; // kHalfFloats: stored halves to GL_FLOAT
+enum class PxRow : uint8_t { kNone, kBytes, kRed, kFloats, kHalves, kHalfFloats }; // kRed: the bytes of red, or red and green; kHalfFloats: stored halves to GL_FLOAT
 PxRow px_row_kind(abi::PipeFmt fmt, GLenum base, GLenum format, GLenum type);
 void px_row(PxRow kind, uint8_t* d, const uint32_t* s, uint32_t n, GLenum format, bool has_alpha);
 void glsl_clear_color(uint32_t i, const uint32_t v[4]); // draw buffer i to values of its type, float unless integer

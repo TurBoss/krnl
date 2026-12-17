@@ -3,7 +3,9 @@
 The `amd-gcn` driver covers Southern Islands, Sea Islands and Volcanic Islands (gfx6-8).
 Mesa (radeonsi, ACO) and the register JSONs serve as the hardware reference. No code is
 copied from them. The compute path is host-tested only, in `tmp/gcn-test`: the PM4 ring is
-emulated and the results are compared with `gpu::sw`. It has not been tested on GCN hardware.
+emulated and the results are compared with `gpu::sw`. The first dispatch on GCN hardware (Kabini,
+2026-12-17, piglit clearbuffer-depth-cs-probe: 160x160 groups, a texelFetch of a depth texture and
+an atomic counter) locked up the whole machine. The cause is not known yet.
 
 ## Shader compiler
 
@@ -24,6 +26,11 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
   - gcn_native_doubles() lists the native set. lower_doubles() replaces the other ops before
     compiling: DDiv, DRcp, DSqrt and DRsq (v_rcp/v_rsq/v_sqrt_f64 are approximations), DFract
     (v_fract_f64 stops below 1.0), DSign, and the rounding ops on GFX6.
+  - The DDiv/DRcp start value is v_rcp_f32 of the divisor's mantissa in [1, 2), rounded to f32: within
+    1 ulp (Sea Islands ISA section 12.8, V_RCP_F32 "Reciprocal, < 1 ulp error") plus the rounding, below
+    1.5 x 2^-23 relative. Denormal and huge divisors never reach it; zero or 0x7ff exponents take the
+    special path, which flushes denormal divisors (GLSL 4.60 section 4.7.1 allows it). So Vulkan must
+    never report shaderDenormPreserveFloat64 on amd-gcn with this lowering.
   - FLOAT_MODE keeps f64 denormals. Sat is the VOP3 clamp alone. Section 6.2.1 of the same manual
     says the clamp range is [-1.0, +1.0], but the Kabini clamps f64 results to [0, 1] and returns +0
     for -0 and NaN (DX10_CLAMP).
@@ -51,6 +58,17 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
     it writes all three as 0.
   - Then PFP_SYNC_ME, SET_BASE and DISPATCH_INDIRECT read the copied counts.
 - **After every dispatch:** CS_PARTIAL_FLUSH, then L2 write-back and invalidate.
+- **COMPUTE_TMPRING_SIZE** is written with every dispatch, as 0 without scratch.
+- **SH_MEM_CONFIG, SH_MEM_BASES, SH_MEM_APE1_BASE/LIMIT** are per VMID, selected by
+  SRBM_GFX_CNTL.VMID (bits 7:4). gcn_sh_mem_init writes all 16 as gfx_v7_0/gfx_v8_0_constants_init:
+  ALIGNMENT_MODE UNALIGNED (bits 3:2 = 3), DEFAULT_MTYPE NC (VMID 0 on VI: UC), APE1_MTYPE UC,
+  APE1_BASE 1 above APE1_LIMIT 0 (no APE1), BASES 0. Offsets and fields are from Linux's
+  gfx_7_2_d.h / gfx_7_2_sh_mask.h; the CIK 3D register reference does not list these registers.
+  Earlier bug: the driver wrote 0x1 (PTR32, not UNALIGNED) for one VMID only, 1 into APE1_LIMIT
+  (0x8C30) instead of APE1_BASE, and 0 into 0x8C38, which is SQC_POLICY.
+- **Debug setting compute 0:** caps drop kPipeFeatCompute and dispatches are refused ("compute
+  switched off"). As with gfx_stores, set it before clients start. The Kabini boot script keeps it
+  at 0 until compute has run there.
 - **Storage images:**
   - Accessed as typed buffers, not through MIMG. s[8:9] points to a table of up to 16 entries, one
     per image the shader declares. Each entry holds a format V# of the bound level and its geometry:
@@ -104,12 +122,21 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
 - **Debug setting msaa 0:** caps offer sample count 1 only, with neither kPipeFeatTexMs nor sample
   shading, and format caps drop kFmtCapMultisample. GL and Vulkan then offer no multisampled
   visuals, renderbuffers or textures. Like gfx_stores, set it before clients start.
+- **OpenGL version by setting:** CIK reaches OpenGL 4.5 with all settings on, and also with only
+  upload_gpu, ring_write, fast_clear, hiz and tex_2d at 0. msaa 0 gives OpenGL 2.1, because GL 3.0
+  needs MAX_SAMPLES of at least 4. msaa 1 with gfx_stores and tess at 0 gives 3.3. 4.5 needs all
+  three. The Kabini-safe runs stay at 2.1 until multisampling is proven on the Kabini.
+  tmp/piglit-host-gcn/glver.sh lists what stops a set of settings below 4.5.
+- **Texture size:** 16384 texels per edge for 1D, 2D, cube and render targets. The T# stores
+  width and height minus one in 14 bits. 3D textures go up to 2048.
 - **Border colours:** S# BORDER_COLOR_TYPE TRANS_BLACK, OPAQUE_BLACK or OPAQUE_WHITE when the
   colour is one of those (or no wrap mode uses it), else REGISTER with BORDER_COLOR_PTR into the
   border table, as radeonsi does. The table has one entry per distinct colour and lives in video
   memory from vram_take. It doubles from 64 entries up to the hardware's 4096; old entries are
   copied and the old table is freed after an idle wait. Draws set TA_BC_BASE_ADDR(_HI) and
-  dispatches TA_CS_BC_BASE_ADDR.
+  dispatches TA_CS_BC_BASE_ADDR. Colours are compared as bits. For integer formats and stencil only
+  all zero takes a preset: the manual gives the presets as floats, so OPAQUE_BLACK's alpha of 1 is not
+  sure to read as integer 1, and 0x3f800000 must not become it either; the table holds the bits.
 - **Rectangles:** 2D T#s sampled with MIMG UNRM. Unnormalized samplers set FORCE_UNNORMALIZED in
   the S#.
 - **Formats:** R, RG and RGBA with 8-, 16- and 32-bit UNORM / SNORM / UINT / SINT / FLOAT
@@ -174,6 +201,10 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
     and stops fast clears.
   - Clears and blits of tiled levels draw. A source level is a 2D view of the chain (BASE_LEVEL,
     BASE_ARRAY). CP DMA and the CPU handle linear rows only.
+  - Copies between a buffer in GPU memory and a level (pipe_tex_copy, kPipeCopyTexBuffer) run on the GPU
+    from the buffer's address, with no staging and no wait: CP DMA for whole rows of linear levels at
+    the level's pitch, else the upload and download shaders with the buffer as a linear T# (256-byte
+    aligned, pitch in linear pitch steps). Other buffers go through gpu-srv's CPU copy.
   - Uploads write tiled levels with image_store (col_upload). Reads of tiled levels detile on the GPU
     (col_download): image loads through the level's T# into linear staging rows in the vertex pool,
     an idle wait, then one copy of the rows to the caller. The CPU detile stays as the fallback, and
@@ -274,6 +305,15 @@ counts as a vec4 of the GSVS stride), 32 inputs and 32 outputs.
   - EMIT stores every output component k at cnt * 4 + k * max_vertices * 4 through a swizzled GSVS V#
     (stride 4 * components * max_vertices, INDEX_STRIDE 16, 64 records) for lanes with cnt below
     max_vertices, then s_sendmsg GS EMIT with M0 = wave id. EndPrim sends CUT, the end GS_DONE.
+    EMIT and CUT are branched around when EXEC is 0 (after a break, an untaken branch or with every
+    lane past max_vertices): an s_sendmsg with EXEC 0 may lock up the SQ (LLVM's
+    hasUnwantedEffectsWhenEXECEmpty). GS_DONE goes with the EXEC the wave started with. Before
+    2026-12-17 82 of the recorded piglit GS pipelines sent EMIT with EXEC 0 (gs-conditional-emit and
+    triangle-strip among them), which hung the Kabini with VGT and SPI busy and the ring idle.
+  - A GS that reads no input still has an ESGS vertex of one vec4 (esgs_slots 1), never
+    VGT_ESGS_RING_ITEMSIZE 0. After the EXEC fix (a02e74bc) the Kabini still hung in exactly such
+    draws (gs-conditional-emit, primitive-id-out, vksuite geometry-rows: points in, nothing read from
+    gl_in); the item size 0 is the suspected cause, not yet confirmed on hardware.
   - The copy shader is a VS reading input i component c at v0 * 4 + (i * 4 + c) * max_vertices * 64
     from the GSVS ring in its own vertex table. It is built from the GS outputs only (GcnGsInfo) and
     carries the stream output: its variants come from that list, not from a serialized module.
@@ -329,8 +369,12 @@ counts as a vec4 of the GSVS stride), 32 inputs and 32 outputs.
 The GFX6-8 tessellation pipeline as radeonsi runs it (si_shader_tess, ac_nir_lower_tess_io_to_mem,
 ac_compute_num_tess_patches), with kPipeFeat2Tessellation: 32 patch vertices, level 64, 32 vec4s per
 vertex, 30 per patch besides the levels, 1024 in all. The `tess` switch (`echo set tess 0 > /dev/fb0/ctl`)
-takes the feature away from contexts created afterwards and refuses the draws. Untested on GCN hardware;
-the Kabini boot script keeps it at 0.
+takes the feature away from contexts created afterwards and refuses the draws. Tessellation has never
+drawn a pixel on CIK hardware: on the Kabini (2026-12-17, tess 1) the draws were accepted but left the
+target untouched (16in-1out, 1in-1out, barrier), and tes-clip-vertex-different-from-position hung the GPU
+(GRBM VGT_BUSY, SPI_BUSY). The host emulator matches all tessellation pipelines, so the cause is in what it
+does not model (rings, VGT and SPI setup). The switch stays 0 on the Kabini, and GL 4.0 and later on amd-gcn
+depend on it.
 - **Stages:** VGT_SHADER_STAGES_EN = LS_EN, HS_EN, DYNAMIC_HS and VS_EN DS, or ES_EN DS in front of a GS.
   - The vertex shader runs as LS: a variant keyed by the control shader's per-vertex inputs
     (GcnSoKey::ls) stores them to LDS at RelAutoIndex (v1) * stride + slot * 16, stride slots * 16 + 4.
@@ -356,7 +400,10 @@ the Kabini boot script keeps it at 0.
   VGT_LS_HS_CONFIG has them with the vertex counts, SET_CONTEXT_REG INDEX 2 from GFX7 on. LDS_SIZE of
   RSRC2_LS (512 byte granules, 256 on GFX6) is written twice on GFX7 but Hawaii. IA_MULTI_VGT_PARAM
   PRIMGROUP_SIZE is patches - 1, with SWITCH_ON_EOI and PARTIAL_ES_WAVE_ON for patch ids and
-  PARTIAL_VS_WAVE_ON where radeonsi has it.
+  PARTIAL_VS_WAVE_ON where radeonsi has it. IA_MULTI_VGT_PARAM is a context register on GFX6-8
+  (amdgpu gfx_7/gfx_8 headers: mmIA_MULTI_VGT_PARAM 0xa2aa), written with SET_CONTEXT_REG INDEX 1 from
+  GFX7 on as radeonsi does; the uconfig copy at 0x30960 exists from GFX9 only. Until 2026-12-17 CIK wrote
+  it there, so the IA never saw a primitive group size, SWITCH_ON_EOP or the tessellation settings.
 - **VGT_TF_PARAM:** the domain type, partitioning, topology (GL's counter-clockwise triangles as
   OUTPUT_TRIANGLE_CW, points in point mode), DISTRIBUTION_MODE on GFX8 parts of two or more SEs
   (DONUTS on Tonga, TRAPEZOIDS later). VGT_HOS_MAX_TESS_LEVEL 64, MIN 0.
@@ -376,6 +423,9 @@ the Kabini boot script keeps it at 0.
 - **Purpose:** gpu-srv's hw_sys_take/hw_sys_give place pipe BOs in system memory once VRAM is
   full. This matters most on APUs such as Kabini, whose VRAM carve-out is small. The pages come
   from the server (kShmCreate plus a kDmaAlloc pin per page) and are never mapped by clients.
+  pipe_tex_vram is set: textures and targets that get neither VRAM nor GART pages fail at creation
+  (GL_OUT_OF_MEMORY) instead of landing in server memory, which draws cannot use (gpu-srv bo_mem).
+  bigbuf 640 on the Kabini (2026-12-17) showed GL_INVALID_OPERATION for every draw before.
 - **VM context 0:** a flat page table with one 64-bit PTE per 4 KiB page: bus address |
   VALID | SYSTEM | SNOOPED | READABLE | WRITEABLE (0x67). The registers are those of gmc_v6/7/8:
   - MC_VM_MX_L1_TLB_CNTL: SYSTEM_ACCESS_MODE 3, so the system aperture (VRAM) stays physical.
@@ -383,8 +433,15 @@ the Kabini boot script keeps it at 0.
   - PAGE_TABLE_START/END/BASE.
   - Range, valid, read and write faults go to a dummy system page.
   - Every PTE change is followed by an HDP flush and VM_INVALIDATE_REQUEST bit 0.
+- **AGP aperture closed:** firmware leaves MC_VM_AGP_TOP = AGP_BOT = 0, which leaves MC addresses
+  [0, 4 MiB) live and mapped to host physical memory 0..4 MiB. A null or small GPU address would
+  then read or write host RAM. gcn_gart_init writes AGP_BASE 0, AGP_TOP 0, AGP_BOT 0x3FFFF (BOT above
+  TOP disables the aperture, as gmc_v7_0_mc_program does without AGP; the fields are 18 bits in
+  4 MiB units, gmc_7_1_sh_mask.h). Such accesses go to MC_VM_SYSTEM_APERTURE_DEFAULT_ADDR. Firmware
+  leaves that at the VRAM base, the scanout. gcn_mc_apertures points it at a 4 KiB page reserved
+  in the VRAM tail (kMcDefaultPageRel), like amdgpu's mem_scratch. Both happen at GART init.
 - **Placement:** the range starts at the first 2 MiB boundary past the FB location and the system
-  aperture, and moves past an enabled AGP window. Offsets are relative to the VRAM base, like
+  aperture. Offsets are relative to the VRAM base, like
   VRAM offsets, so T#, V#, CB, DB and CP DMA addresses need no special case.
 - **Size:** half the system RAM (gpu-srv's sys_limit), but at most 8 times the VRAM, so the PTEs
   take at most 1/64 of it. The table sits at the top of gpu-srv's VRAM and lowers vram_bytes.
@@ -392,6 +449,15 @@ the Kabini boot script keeps it at 0.
   rows, realigned linear textures and depth blit rows. CP DMA copies accept both kinds of memory.
 - **Declined:** without an FB location, when the system aperture does not cover VRAM, or past
   the 40-bit MC address space. The reason is logged and no hooks are set.
+- **Shared buffers (hw_sys_map/hw_sys_unmap):** the pages of a shared buffer of a client
+  (docs/gpu-shared-memory.md) get entries in the same range, two for a CPU page of 8 KiB. gpu-srv
+  owns and counts the pages, and the driver frees none of them. `sys_used` counts both kinds; the
+  driver adds what hw_sys_take holds. `sys_reach` is the size of the GART. With hw_fence and
+  hw_fence_passed (gcn_fence: an EOP fence after a cache flush, L2 written back) gpu-srv sets
+  kDrmCapShmBuffer; ctl fences 0 drops them for shared buffers too. Draws and dispatches invalidate TC L1/L2 and K$ at their start. CP DMA from
+  system pages invalidates L2 first (gcn_sys_read_sync). While a shared buffer is mapped, fence
+  queries write the caches back before their EOP, so the program sees what the GPU wrote.
+  **Not yet run on hardware:** the Kabini has to show it (shmbuf, xferbench vk) before libvk relies on it.
 - **Earlier bug, now fixed:** when firmware left the system aperture at zero, the driver opened it
   in 256 KiB units (`>> 18`, the gfx9 format). It now uses 4 KiB units (`>> 12`).
 
@@ -418,8 +484,19 @@ the Kabini boot script keeps it at 0.
 
 ## Multisampling (CIK / VI)
 
-Untested on GCN hardware. SI stays at 1 sample ("multisampling on SI") until the CIK path is
-verified.
+SI stays at 1 sample ("multisampling on SI") until the CIK path is verified. On the Kabini
+(2026-12-17, msaa 1) full-coverage draws into 4x and 8x targets work: the clears, per-sample shading,
+interpolateAt*, resolves. Draws that cover only some of a pixel's samples at 4x or 8x hang the GPU (GRBM
+SPI_BUSY, SC_BUSY, DB_BUSY). Examples are a partial sample mask (arb_texture_multisample
+sample-mask-execution), the per-sample multisampled blit (arb_sample_shading builtin-gl-sample-id 4) and a
+per-sample stencil test (stencil-clear). A diagnostic boot with PA_SC_AA_MASK forced full did not hang.
+Neither DEPTH_BEFORE_SHADER, the AA mask replication, nor the 2D macro layout (1D thin with twice the
+allocation hung the same way) changed it. The colour targets have no FMASK (COMPRESSION 0, FMASK = base,
+radeonsi's AMD_DEBUG=nofmask), and radeonsi always gives MSAA colour an FMASK on GFX6-8. But a
+diagnostic FMASK and CMASK in the expanded state (identity FMASK, with and without COMPRESSION) hung the
+same way, as did DB_RENDER_OVERRIDE2 DECOMPRESS_Z_ON_FLUSH at 4x and 8x. The MSAA registers match what
+radeonsi writes for the same target and mask. The cause is open and parked (2026-12-17); the msaa switch
+stays 0 on CIK until it is found.
 
 - **Caps:** sample_counts 1, 2, 4, 8 and kPipeFeatTexMs. The sample locations are the standard
   ones of gpu::pipe (sample_pos stays zero), programmed in 1/16 pixel for all four pixels of
@@ -447,9 +524,10 @@ verified.
   and no out-of-order rasterization (radeonsi uses that only on GFX8-9 with two or more shader
   engines; before 2026-12-17 the driver set OUT_OF_ORDER_PRIMITIVE_ENABLE by mistake). These registers are written only when they
   change (GcnDev::msaa; gcn_emit_static_init resets them). DB_COUNT_CONTROL SAMPLE_RATE is set
-  for samples queries.
-- **Refused:** targets with different sample counts, alpha to one, alpha to coverage with a
-  depth or sample mask output.
+  for samples queries. DB_RENDER_OVERRIDE2 DECOMPRESS_Z_ON_FLUSH is 1 with 4 and 8 samples, as the
+  CIK register reference asks ("Should be set to 0 for 1xAA and 2xAA and 1 for 4xAA and 8xAA";
+  radeonsi does the same). Before 2026-12-17 it was always 0.
+- **Refused:** targets with different sample counts, alpha to one.
 - **Textures:** 2D_MSAA / 2D_MSAA_ARRAY T#s with the 2D tile index, LAST_LEVEL log2(samples).
   TXF is IMAGE_LOAD with the sample index last, without FMASK. Internal views of a depth
   texture's stencil slices use kR8Uint with driver_zs.
@@ -487,8 +565,12 @@ verified.
     the variant was compiled for (GcnCgOpts::samples), stored as 4-bit literals. With one sample
     it returns the input itself.
   - **Sample mask output:** written to MRTZ channel B (SPI_SHADER_32_ABGR,
-    DB_SHADER_CONTROL MASK_EXPORT_ENABLE, LATE_Z). Alpha to coverage together with a mask
-    output is refused, as it is with a depth output.
+    DB_SHADER_CONTROL MASK_EXPORT_ENABLE, LATE_Z). Alpha to coverage beside a mask or
+    depth output stays in hardware. The CIK register reference, DB_ALPHA_TO_MASK.ALPHA_TO_MASK_ENABLE:
+    "If enabled, the sample mask is ANDed with a mask produced from the alpha value", from COL0's
+    alpha (non-integer COL0 export format), unless DB_SHADER_CONTROL.ALPHA_TO_MASK_DISABLE is set.
+    radeonsi does the same on GFX6-10 without alpha to one. Not yet checked on hardware: it is on
+    the MSAA list for after the partial-coverage hang is fixed.
 
 ## Queries
 
@@ -523,6 +605,13 @@ verified.
 - **Requests:** wait_idle EOP fences at kWbFenceIdx, numbered by fence_seq. Work emitted after the
   newest fence (fence_wptr) completes with fence_seq + 1. hw_work reports engine 0. Its count
   (ring_work) changes with every dword the ring takes, except the fence itself.
+- **hw_fence:** the same fence without a wait, as amdgpu's gfx fence: SURFACE_SYNC with the TC
+  actions then a CACHE_FLUSH_AND_INV_TS EOP on GFX6; from GFX7 on the EOP's TCL1/TC actions
+  (TC_WB on GFX8), sent twice with seq - 1 first against cache flush problems. With nothing queued
+  since the newest fence its number is returned and nothing is emitted. hw_fence_passed compares
+  kWbFenceIdx, after a miss once more behind an HDP flush. A GPU that hangs is found by gpu-srv:
+  without a passed fence for 5 s Pace::poll calls hw_wait_idle, whose limit gives the ring up (lost=i). gpu-srv uses them for freed memory and shaders and to limit the unfinished work of
+  each client (gpu/gpu-srv/pace.h); a down ring gives no token and gpu-srv waits for idle.
 - **Ring timeout:** the ring stays down, and 2D/3D acceleration is disabled. Queued work is
   lost and its fences count as reached. gpu_reset reports {ok = false, hung = completed + 1,
   last = fence_seq} (fence_seq is bumped for unfenced work). hw_lost is set until a ring init
@@ -580,7 +669,9 @@ verified.
   With ring_write 1 (the default) writes go in ring order as radeonsi's buffer uploads: the shaders of earlier draws drained, then
   WRITE_DATA with the bytes inline up to 1 KiB, else staged in the vertex pool and copied by CP DMA (the pool waits for
   idle only when it wraps). Quake spent ~80% of gpu-srv's time in the idle wait of every buffer write before. novsync 1 makes every flip immediate (Quake timedemo: 45.3 fps, 30.8 with vsync).
-  ctl also shows the settings (upload_gpu= ring_write= tex_2d= fast_clear= hiz= dma_clear= blit_draw= gfx_stores= msaa=), mc= (MC_VM_FB_LOCATION, AGP_TOP/BOT/BASE, system aperture low/high/default) and vga=
+  fences 0 drops hw_fence and hw_fence_passed after an idle wait (gpu-srv then waits for idle and has no limit
+  for the unfinished work of a client), 1 brings them back: the A/B switch for their cost.
+  ctl also shows the settings (upload_gpu= ring_write= tex_2d= fast_clear= hiz= dma_clear= blit_draw= gfx_stores= msaa= tess= compute= fences=), mc= (MC_VM_FB_LOCATION, AGP_TOP/BOT/BASE, system aperture low/high/default) and vga=
   (VGA_RENDER_CONTROL, VGA_HDP_CONTROL, VGA_MEMORY_BASE_ADDRESS and _HIGH, D1..D6VGA_CONTROL). Init turns the legacy
   VGA render engine and its memory access off as amdgpu does; left on, it redraws its text buffer into VRAM on a timer.
 
@@ -606,6 +697,9 @@ verified.
 - **Two-sided colours:** an FS variant (kGcnFsTwoSide) interpolates the back colour as the
   parameter after each colour input and selects it where FRONT_FACE is 0. The VS exports
   kBackColor outputs. Without one, SPI_PS_INPUT_CNTL routes the front colour.
+- **Unwritten inputs:** SPI_PS_INPUT_CNTL OFFSET 0x20 takes DEFAULT_VAL: 1 (0, 0, 0, 1) for
+  varyings, 0 for gl_Layer, gl_ViewportIndex and gl_PrimitiveID, which read 0 when nothing
+  writes them. 3 would be (1, 1, 1, 1), as 1.0f bits a huge layer.
 - **Colour clamp:** an FS variant clamps the outputs of float and normalized targets other than
   UNORM to [0, 1] (v_max / v_min, NaN to 0). The CB clamps UNORM targets itself.
 - **FragCoord:** x and z come from the SPI as given. y = POS_Y * s5 + s4, where the PS user
@@ -640,6 +734,10 @@ verified.
   exports it in w of the misc position vector, read with USE_VTX_VIEWPORT_INDX. Every index in use
   gets its own PA_CL_VPORT transform, PA_SC_VPORT_ZMIN/ZMAX and PA_SC_VPORT_SCISSOR. The screen,
   window and generic scissors then cover the target. Without the output, only viewport 0 is set.
+- **Depth clamp:** PA_SC_VPORT_ZMIN/ZMAX is the viewport's depth range with depth clamping, and
+  [0, 1] without it. Shader depth on float targets is clamped too: GL 4.6 section 15.2.3 clamps it,
+  and Vulkan without VK_EXT_depth_range_unrestricted leaves values outside the range undefined. So
+  DB_RENDER_OVERRIDE DISABLE_VIEWPORT_CLAMP stays off; radv sets it only for that extension.
 - **Refused, named:**
   - "smooth points" (polygons with one face filled and the other drawn as points);
   - "smooth lines" (polygons drawn as lines);
@@ -694,6 +792,23 @@ verified.
 - **Integer clears:** use the colour words as sent.
 - **Caps:** kPipeFeatSrgb and kPipeFeatFmtWide are set, so GL and VK offer sRGB, SNORM, 16-bit,
   packed float and integer formats.
+
+## Open on hardware
+
+The Kabini was switched off on 2026-12-17 with these open:
+
+- The GS fix 66e7fb89 (ESGS item of one vec4) is not confirmed on hardware. Before it, gs-conditional-emit,
+  primitive-id-out and vksuite geometry-rows still hung.
+- MSAA draws with partial coverage hang.
+- A dispatch with a real compute shader locks the Kabini up; the cs_nop dispatch passes. Compute stays
+  switched off (ctl compute).
+- Tessellation draws nothing.
+- After a hang, vksuite fails its submits with -4 and -13 in the same boot.
+- kabini-tex (GPU buffer <-> texture copies, shared buffers in the GART, layout chains of sampled
+  textures) has never run on hardware.
+- glsuite integer_border has not run (GL 3.2 needs msaa 1).
+- The boot of 66e7fb89 did not come back: ping answered, rshd and telnet did not. The cause is unknown;
+  the image changes against a02e74bc touch nothing that runs before rshd.
 
 ## Open items for big-endian hosts
 

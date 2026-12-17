@@ -311,18 +311,18 @@ void push_data(Batch& b, const eu::Program& p, const StageBind& bind, const HwCb
 template <class Copy>
 bool push_constants(Batch& b, const eu::Program& p, const StageBind& bind, const uint32_t drv[4], uint32_t& out, bool& copied, Copy&& copy) {
     if (!p.push_regs) return true;
-    uint32_t all[eu::kCsSizes][4]; // with the sizes of images
-    const bool images = bind.image_end;
+    uint32_t all[sizeof(bind.driver) / 16][4]; // with the sizes of images and storage buffers
+    const bool sizes = bind.image_end || p.sbuf_mask;
     __builtin_memcpy(all[0], drv, 16);
-    if (images) __builtin_memcpy(all[1], bind.driver[1], sizeof(all) - 16);
+    if (sizes) __builtin_memcpy(all[1], bind.driver[1], sizeof(all) - 16);
     uint32_t* q = nullptr;
     out = b.alloc(p.push_regs * 32, 32, &q);
-    if (q) push_data(b, p, bind, {reinterpret_cast<const uint8_t*>(all), 0, images ? uint32_t{sizeof(all)} : 16u}, out, copied, copy);
+    if (q) push_data(b, p, bind, {reinterpret_cast<const uint8_t*>(all), 0, sizes ? uint32_t{sizeof(all)} : 16u}, out, copied, copy);
     return !b.oom;
 }
 
 // Surface states and binding table of one stage with nrt render targets. Hw describes the generation: kSurf and kAddr are the size of
-// RENDER_SURFACE_STATE and the place of the address in it, surf() and raw() fill it, sampler() and border() the others.
+// RENDER_SURFACE_STATE and the place of the address in it, surf(), raw() and storage() fill it, sampler() and border() the others.
 template <class Hw>
 bool stage_surfaces(Batch& b, const HwSurf* rt, uint32_t nrt, const StageBind& bind, const eu::Program& p, uint32_t null_ss,
                     StageState& st) {
@@ -379,14 +379,14 @@ bool stage_surfaces(Batch& b, const HwSurf* rt, uint32_t nrt, const StageBind& b
         uint32_t* q = nullptr;
         const uint32_t off = b.alloc(Hw::kSurf, Hw::kSurf, &q);
         if (!q) return false;
-        Hw::raw(q, bind.buf[k].addr, bind.buf[k].bytes);
+        Hw::storage(q, bind.buf[k].addr, bind.buf[k].bytes);
         b.state[st.bt / 4 + eu::kBtBuf + k] = off;
     }
     for (const ImageSurf& i : bind.images) {
         uint32_t* q = nullptr;
         const uint32_t off = b.alloc(Hw::kSurf, Hw::kSurf, &q);
         if (!q) return false;
-        if (i.surf.pitch == 1 && !i.surf.format) Hw::raw(q, i.surf.addr, i.surf.width);
+        if (i.surf.pitch == 1 && !i.surf.format) Hw::storage(q, i.surf.addr, i.surf.width);
         else Hw::surf(q, i.surf, false); // typed access takes the level from SurfaceMinLOD
         b.state[st.bt / 4 + i.bti] = off;
     }

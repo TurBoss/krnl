@@ -1,0 +1,701 @@
+// AMD RDNA wave32 code generation for the shared shader IR
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "drivers/amd-rdna/rdna_isa.h"
+#include "drivers/amd-rdna/rdna_vertex.h"
+
+namespace fb::rdna {
+namespace {
+
+namespace S = gpu::shader;
+using S::Op;
+using namespace isa;
+
+// v0..2 = local ID (VS: v0 = vertex record), v3..6 = a pending destination, v7..9 = sources, v10..15 =
+// instruction temporaries. Commit the entire write mask after all source reads:
+// r.xy = r.yx and loads indexed by their own destination must work in place.
+constexpr uint32_t D = 3, A = 7, B = 8, C = 9, T = 10, Addr = 11, FirstTemp = 16;
+constexpr uint32_t temp(uint32_t reg, uint32_t lane) { return FirstTemp + reg * 4 + lane; }
+
+// s11 is scratch, s12..15 hold the V#, s16 saves EXEC around single instructions.
+// Each control construct has a reconvergence mask, loops also have an iteration mask.
+// Pixel shaders keep image and sampler descriptors from s88 on.
+constexpr uint32_t Save = 16, StackTop = 88;
+struct Block {
+    bool loop;
+    size_t start;
+    uint32_t saved;
+};
+
+struct Compiler : Encoder {
+    const S::Module& ir;
+    gpu::Vec<Block> stack;
+    uint32_t uniform_binding = S::kNoRel;
+    FragmentIo* io = nullptr;
+    uint32_t live = 0;
+
+    Compiler(Isa isa, const S::Module& m, gpu::Vec<uint32_t>& out) : Encoder{isa, out}, ir(m) {}
+
+    uint32_t vs_input(uint32_t i) const { return temp(ir.temps + i, 0); }
+    uint32_t vs_output(uint32_t i) const { return vs_input(static_cast<uint32_t>(ir.inputs.size()) + i); }
+    uint32_t tex_ops() const { return vs_output(static_cast<uint32_t>(ir.outputs.size())); }
+
+    // One raw attribute descriptor for each declared input. The caller
+    // validates the index and vertex buffer extents. Expand absent
+    // components to (0,0,0,1) as in the shared vertex fetch path.
+    bool fetch_inputs(const gpu::pipe::State& st) {
+        using F = abi::PipeFmt;
+        for (uint32_t i = 0; i < ir.inputs.size(); ++i) {
+            const auto& in = ir.inputs[i];
+            if (in.sem != S::Sem::kGeneric || in.index >= gpu::pipe::kMaxAttribs) return false;
+            uint32_t stride = 0, count = 4; // unbound input is a single current value
+            for (uint32_t a = 0; a < st.nattrib; ++a) {
+                const auto& attr = st.attrib[a];
+                if (attr.location != in.index) continue;
+                if (attr.slot >= gpu::pipe::kMaxVertexBuffers) return false;
+                const auto& vb = st.vb[attr.slot];
+                if (vb.divisor || ((attr.offset | vb.stride) & 3u)) return false;
+                stride = vb.stride;
+                switch (attr.fmt) {
+                case F::kR32Float: count = 1; break;
+                case F::kR32G32Float: count = 2; break;
+                case F::kR32G32B32Float: count = 3; break;
+                case F::kR32G32B32A32Float: count = 4; break;
+                default: return false;
+                }
+            }
+            descriptor(false, i);
+            imm(Addr, stride);
+            if (stride) {
+                // Raw V# bounds check the byte offset. Keep a large vertex
+                // ID from wrapping the multiply back into a valid record.
+                mul_lo(Addr, v(Addr), 0);
+                cmp_imm(UGe, (UINT32_MAX - 15) / stride, 0);
+                v2_imm(Select, Addr, 0xfffffff0u, Addr);
+            }
+            constexpr uint32_t ops[] = {12, 13, 15, 14}; // BUFFER_LOAD_DWORD, X2, X3, X4
+            const uint32_t dst = vs_input(i);
+            if (gfx11()) word(0xe0006000u | (19u + count) << 18); // BUFFER_LOAD_B32..B128 OFFEN, GLC, DLC
+            else word(0xe000d000u | ops[count - 1] << 18);
+            word((gfx11() ? 0x80430000u : 0x80030000u) | dst << 8 | Addr); // s[12:15], SOFFSET = 0
+            wait_vm();
+            for (uint32_t c = count; c < 4; ++c) imm(dst + c, c == 3 ? 0x3f800000 : 0);
+        }
+        return ok;
+    }
+
+    // Exports the outputs listed in params as PARAM0.., kUnlinked as filler.
+    static constexpr uint8_t kUnlinked = 0xff;
+    bool vertex(const gpu::pipe::State& st, uint32_t pos, const uint8_t* params, uint32_t count) {
+        // Unlike a compute return, every VS return must reach the exports
+        // with its accumulated outputs. Preserve the original live lanes.
+        if (gfx11()) ngg_begin();
+        else smov(4, kExec);
+        if (!fetch_inputs(st)) return false;
+        // The supported VS has no storage accesses after vertex fetch.
+        // Keep a single uniform V# live across control flow and loops.
+        if (ir.cbufs.size() == 1) {
+            uniform_binding = ir.cbufs[0].binding;
+            if (uniform_binding >= gpu::pipe::kMaxCbufs) return false;
+            descriptor(true, uniform_binding);
+        }
+        for (uint32_t r = vs_output(0); r < vs_output(ir.outputs.size()); ++r) imm(r, 0);
+        if (!run()) return false;
+        // Unlinked slots repeat the position, the PS reads DEFAULT_VAL there.
+        uint32_t regs[32];
+        const uint32_t filler = vs_output(pos);
+        if (count > 32) return false;
+        for (uint32_t n = 0; n < count; ++n) regs[n] = params[n] == kUnlinked ? filler : vs_output(params[n]);
+        if (gfx11()) {
+            ngg_end(vs_output(pos), regs, count, T);
+            return ok;
+        }
+        smov(kExec, 4);
+        export4(12, vs_output(pos)); // POS0
+        for (uint32_t n = 0; n < count; ++n) export4(32 + n, regs[n]);
+        if (!count) export4(32, filler); // VS_EXPORT_COUNT covers at least one parameter
+        end();
+        return ok;
+    }
+
+    // Helper lanes run in whole quads. Discarded lanes leave the live mask and
+    // every reconvergence mask, returned lanes only the latter.
+    bool fragment(bool wqm) {
+        // GFX11 parameter loads also need whole quads.
+        smov(live, kExec);
+        if (wqm || gfx11()) word(gfx11() ? 0xbefe1c7eu : 0xbefe097eu); // S_WQM_B32 EXEC
+        if (!io->inputs(*this, ir, vs_input(0))) return false;
+        if (ir.cbufs.size() == 1) {
+            uniform_binding = ir.cbufs[0].binding;
+            if (uniform_binding >= gpu::pipe::kMaxCbufs) return false;
+            descriptor(true, uniform_binding);
+        }
+        for (uint32_t r = vs_output(0); r < tex_ops(); ++r) imm(r, 0);
+        if (!run()) return false;
+        smov(kExec, live);
+        if (!io->exports(*this, ir, vs_output(0))) return false;
+        end();
+        return ok;
+    }
+
+    // DPP16 quad permutation of src0, fetching inactive lanes.
+    void dpp(uint32_t op_word, uint32_t src, uint32_t perm) {
+        word(op_word | 0xfau);
+        word(src | perm << 8 | 1u << 18 | 0xffu << 24);
+    }
+    void derivative(bool y, uint32_t dst) {
+        dpp(0x7e000000u | T << 17 | Mov << 9, A, y ? 0x44 : 0xa0); // lanes 0,1,0,1 or 0,0,2,2
+        dpp(Sub << 25 | dst << 17 | T << 9, A, y ? 0xee : 0xf5); // lanes 2,3,2,3 or 1,1,3,3
+    }
+
+    void local_index(uint32_t dst) {
+        imm(dst, ir.local_size[1]);
+        mul_lo(dst, v(dst), 2);
+        v2(IAdd, dst, v(dst), 1);
+        imm(T, ir.local_size[0]);
+        mul_lo(dst, v(T), dst);
+        v2(IAdd, dst, v(dst), 0);
+    }
+
+    void prologue() {
+        if (gfx11() && ir.stage == S::Stage::kCompute) { // 10 bits per dimension, unpack before overwriting X
+            for (uint32_t c = 2; c; --c) {
+                v2(UShr, c, kZero + 10 * c, 0);
+                v2_imm(And, c, 1023, c);
+            }
+            v2_imm(And, 0, 1023, 0);
+        }
+        // Match initially zeroed IR temps and workgroup memory in gpu::sw.
+        for (uint32_t r = FirstTemp; r < temp(ir.temps, 0); ++r) imm(r, 0);
+        if (!ir.shared_bytes) return;
+        local_index(A);
+        v2(Shl, A, kZero + 2, A);
+        imm(B, 0);
+        smov(Save, kExec);
+        const size_t start = code.size();
+        cmp_imm(UGt, ir.shared_bytes, A);
+        narrow();
+        ds(Op::kStS, {}, A, 0, B, 0);
+        v2_imm(IAdd, A, ir.local_size[0] * ir.local_size[1] * ir.local_size[2] * 4, A);
+        repeat(start);
+        smov(kExec, Save);
+        barrier();
+    }
+
+    void input(uint32_t dst, S::Sem sem, uint32_t c) {
+        if (c == 3 || (sem == S::Sem::kLocalIndex && c)) return imm(dst, 0);
+        switch (sem) {
+        case S::Sem::kLocalId: copy(dst, c); break;
+        case S::Sem::kGroupId: v1(Mov, dst, 8 + c); break;
+        case S::Sem::kNumGroups: v1(Mov, dst, 4 + c); break;
+        case S::Sem::kGlobalId:
+            imm(dst, ir.local_size[c]);
+            mul_lo(dst, 8 + c, dst);
+            v2(IAdd, dst, v(dst), c);
+            break;
+        case S::Sem::kLocalIndex: local_index(dst); break;
+        default: ok = false; break;
+        }
+    }
+
+    void constant(uint32_t dst, const S::Src& s, uint32_t c) {
+        if (s.buf >= gpu::pipe::kMaxCbufs) {
+            ok = false;
+            return;
+        }
+        if (s.buf != uniform_binding) descriptor(true, s.buf);
+        if (s.rel == S::kNoRel) {
+            imm(dst, s.index * 16 + 4 * c);
+        } else {
+            // Limit the index before scaling. A negative or oversized index
+            // must never wrap back into the constant buffer.
+            uint32_t count = 0;
+            for (const auto& cb : ir.cbufs)
+                if (cb.binding == s.buf) count = cb.vec4s;
+            imm(dst, s.index);
+            v2(IAdd, dst, v(dst), temp(s.rel, s.rel_comp));
+            cmp_imm(UGt, count, dst);
+            v2(Shl, dst, kZero + 4, dst);
+            v2(IAdd, dst, kZero + 4 * c, dst);
+            v2(Select, dst, 196, dst); // invalid -> -4, outside all pipe constant buffers
+        }
+        buffer(Op::kLdG, {}, dst, dst);
+    }
+
+    // Indexed private arrays fit in the same VGPR file as direct temporaries.
+    // An out-of-array index selects no element, even if another array is adjacent.
+    template <class Body> void indexed(uint32_t base, uint32_t rel, Body body) {
+        for (const auto& a : ir.arrays) {
+            if (base < a.first || base - a.first >= a.len) continue;
+            for (uint32_t r = a.first; r < a.first + a.len; ++r) {
+                cmp_imm(IEq, r - base, rel);
+                body(r);
+            }
+            return;
+        }
+        ok = false;
+    }
+
+    void commit(const S::Dst& d) {
+        if (d.file == S::File::kOutput) {
+            for (uint32_t c = 0; c < 4; ++c)
+                if (d.mask >> c & 1u) copy(vs_output(d.index) + c, D + c);
+            return;
+        }
+        if (d.rel == S::kNoRel) {
+            for (uint32_t c = 0; c < 4; ++c)
+                if (d.mask >> c & 1u) copy(temp(d.index, c), D + c);
+            return;
+        }
+        copy(A, temp(d.rel, d.rel_comp));
+        indexed(d.index, A, [&](uint32_t r) {
+            for (uint32_t c = 0; c < 4; ++c)
+                if (d.mask >> c & 1u) v2(Select, temp(r, c), v(temp(r, c)), D + c);
+        });
+    }
+
+    void src(uint32_t dst, const S::Src& s, uint8_t lane, bool mods = false) {
+        const uint32_t c = S::swz_comp(s.swizzle, lane);
+        switch (s.file) {
+        case S::File::kInput:
+            if (ir.stage == S::Stage::kVertex || ir.stage == S::Stage::kFragment) copy(dst, vs_input(s.index) + c);
+            else input(dst, ir.inputs[s.index].sem, c);
+            break;
+        case S::File::kOutput: copy(dst, vs_output(s.index) + c); break;
+        case S::File::kImm: imm(dst, ir.imm[4 * s.index + c]); break;
+        case S::File::kTemp:
+            if (s.rel == S::kNoRel) copy(dst, temp(s.index, c));
+            else {
+                imm(dst, 0);
+                indexed(s.index, temp(s.rel, s.rel_comp), [&](uint32_t r) { v2(Select, dst, v(dst), temp(r, c)); });
+            }
+            break;
+        case S::File::kConst: constant(dst, s, c); break;
+        default: ok = false; break;
+        }
+        if (mods && s.abs) v2_imm(And, dst, 0x7fffffffu, dst);
+        if (mods && s.neg) v2_imm(Xor, dst, 0x80000000u, dst);
+    }
+
+    void memory(const S::Inst& i) {
+        const bool global = i.op == Op::kLdG || i.op == Op::kStG || i.op == Op::kAtomG;
+        const bool atom = i.op == Op::kAtomG || i.op == Op::kAtomS;
+        const bool store = i.op == Op::kStG || i.op == Op::kStS;
+        if ((global && i.unit >= gpu::pipe::kMaxStorageBufs) ||
+            (!global && !atom && !store && i.op != Op::kLdS) || (atom && i.dst.mask != 1)) {
+            ok = false;
+            return;
+        }
+        src(A, i.src[0], 0);
+        for (uint8_t c = 0; c < 4; ++c) {
+            if (!(i.dst.mask >> c & 1u)) continue;
+            if (store || atom) src(B, i.src[1], c);
+            const bool cas = atom && i.atom == S::AtomOp::kCmpXchg;
+            if (cas) src(C, i.src[2], 0);
+            if (global) descriptor(false, i.unit);
+            // Compute the address as a u32, as gpu::sw does. Restrict EXEC per
+            // dword, including atomics. Invalid lanes retain their zero result.
+            if (!store) imm(D + c, 0);
+            v2(IAdd, Addr, kZero + 4 * c, A);
+            v2(And, T, kZero + 3, Addr);
+            cmp(IEq, kZero, T);
+            mask(Save);
+            if (global) cmp(UGt, 14, Addr); // V#.NUM_RECORDS
+            else cmp_imm(UGt, ir.shared_bytes, Addr);
+            narrow();
+            if (global) {
+                buffer(i.op, i.atom, Addr, store || atom ? B : D + c);
+                if (atom) copy(D, B);
+            } else {
+                ds(i.op, i.atom, Addr, store ? 0 : D + c, store || atom ? B : 0, cas ? C : 0);
+            }
+            smov(kExec, Save);
+        }
+    }
+
+    void control(const S::Inst& i) {
+        const Op op = i.op;
+        if (op == Op::kIf || op == Op::kLoop) {
+            const uint32_t saved = stack.empty() ? Save + 1 : stack.back().saved + (stack.back().loop ? 2 : 1);
+            // The GFX11 VS keeps its attribute ring descriptor above StackTop.
+            if (saved + (op == Op::kLoop ? 1u : 0u) >= StackTop) {
+                ok = false;
+                return;
+            }
+            if (op == Op::kLoop) {
+                smov(saved, kExec);
+                smov(saved + 1, kExec);
+            } else {
+                src(A, i.src[0], 0);
+                cmp(INe, kZero, A);
+                mask(saved);
+            }
+            if (!stack.push({op == Op::kLoop, code.size(), saved})) ok = false;
+        } else if (op == Op::kElse) {
+            and_not(kExec, stack.back().saved, kExec);
+        } else if (op == Op::kEndIf || op == Op::kEndLoop) {
+            const Block& b = stack.back();
+            if (b.loop) {
+                smov(kExec, b.saved + 1);
+                repeat(b.start);
+            }
+            smov(kExec, b.saved);
+            stack.pop();
+        } else if (op == Op::kRet || op == Op::kCont || op == Op::kBreak) {
+            // A return never reconverges. Continue rejoins at the loop back
+            // edge, break at loop exit. Remove lanes from intervening IFs.
+            for (size_t n = stack.size(); n; --n) {
+                const Block& b = stack[n - 1];
+                if (b.loop) {
+                    if (op != Op::kCont) and_not(b.saved + 1, b.saved + 1, kExec);
+                    if (op != Op::kRet) break;
+                }
+                and_not(b.saved, b.saved, kExec);
+            }
+            smov(kExec, kZero);
+        } else if (op == Op::kKill && io) {
+            if (i.src[0].file == S::File::kNone) smov(11, kExec);
+            else {
+                src(A, i.src[0], 0);
+                cmp(INe, kZero, A);
+                word(gfx11() ? 0x8b0b6a7eu : 0x870b6a7eu); // S_AND_B32 s11, exec_lo, vcc_lo
+            }
+            and_not(live, live, 11);
+            for (size_t n = stack.size(); n; --n) {
+                const Block& b = stack[n - 1];
+                if (b.loop) and_not(b.saved + 1, b.saved + 1, 11);
+                and_not(b.saved, b.saved, 11);
+            }
+            and_not(kExec, kExec, 11);
+        } else if (op == Op::kBarrier) {
+            // All loads and stores have already been waited on. Only the
+            // execution barrier still needs a workgroup rendezvous.
+            barrier();
+        } else if (op == Op::kMemBar) {
+            // Satisfied by the per-instruction waits and L0/L1 bypass on
+            // every load (RDNA 2 ISA section 8.1.10).
+            return;
+        } else if (op != Op::kNop) ok = false;
+    }
+
+    void absolute(uint32_t x) {
+        v2(ISub, T, kZero, x);
+        v2(IMax, x, v(T), x);
+    }
+
+    void float_divide(uint32_t dst) {
+        // V_DIV_SCALE avoids underflow during refinement. Preserve the second
+        // scale's VCC through V_DIV_FMAS, then fix up zeros, infinities and NaNs
+        // with the original operands (RDNA 2 ISA, VOP3 division instructions).
+        constexpr uint32_t den = 10, r = 11, num = 12, q = 13, e = 14;
+        scale(den, 11, B, B, A);
+        v1(Rcp, r, v(den));
+        fma(e, den, r, 242, true); // 1 - den * r
+        fma(r, e, r, v(r));
+        scale(num, kVcc, A, B, A);
+        v2(Mul, q, v(num), r);
+        fma(e, den, q, v(num), true);
+        fma(q, e, r, v(q));
+        fma(e, den, q, v(num), true);
+        finish_div(dst, e, r, q, B, A);
+    }
+
+    void divide(Op op, uint32_t dst) {
+        // Integer restoring division, one dividend bit per iteration. Avoid a
+        // float estimate losing low quotient bits for large 32-bit operands.
+        constexpr uint32_t Q = 12, R = 13, Sign = 14;
+        const bool mod = op == Op::kUMod || op == Op::kIMod;
+        const bool sign = op == Op::kIDiv || op == Op::kIMod;
+        if (sign) {
+            if (mod) copy(Sign, A);
+            else v2(Xor, Sign, v(A), B);
+            absolute(A);
+            absolute(B);
+        }
+        copy(Q, A);
+        imm(R, 0);
+        smov(11, kZero + 32);
+        const size_t start = code.size();
+        v2(UShr, T, kZero + 31, Q);
+        v2(Shl, R, kOne, R);
+        v2(Or, R, v(T), R);
+        v2(Shl, Q, kOne, Q);
+        cmp(UGe, v(R), B);
+        v2(ISub, T, v(R), B);
+        v2(Select, R, v(R), T);
+        v2(IAdd, T, kOne, Q);
+        v2(Select, Q, v(Q), T);
+        count_down(start);
+        const uint32_t r = mod ? R : Q;
+        if (sign) {
+            cmp(IGt, kZero, Sign);
+            v2(ISub, T, kZero, r);
+            v2(Select, r, v(r), T);
+        }
+        cmp(INe, kZero, B);
+        v2(Select, dst, kZero, r);
+    }
+
+    void compare(Cmp op, uint32_t dst) {
+        cmp(op, v(A), B);
+        v1(Mov, dst, kMinusOne);
+        v2(Select, dst, kZero, dst);
+    }
+
+    void component(Op op, uint32_t dst) {
+        switch (op) {
+        case Op::kMov: copy(dst, A); break;
+        case Op::kSel:
+            cmp(INe, kZero, A);
+            v2(Select, dst, v(C), B);
+            break;
+        case Op::kAdd: v2(Add, dst, v(A), B); break;
+        case Op::kMul: v2(Mul, dst, v(A), B); break;
+        case Op::kMad:
+            v2(Mul, dst, v(A), B);
+            v2(Add, dst, v(dst), C);
+            break;
+        case Op::kMin:
+        case Op::kMax:
+            // Equal signed zeros pick A. A NaN in A picks B.
+            cmp(op == Op::kMin ? FGt : FLt, v(A), B);
+            v2(Select, dst, v(A), B);
+            cmp(FNe, v(A), A);
+            v2(Select, dst, v(dst), B);
+            break;
+        case Op::kDiv: float_divide(dst); break;
+        case Op::kPow:
+            v1(Log, T, v(A));
+            v2(Mul, T, v(T), B);
+            v1(Exp, dst, v(T));
+            break;
+        case Op::kSin:
+        case Op::kCos:
+            v2(Mul, T, 248, A); // radians to turns
+            v1(op == Op::kSin ? Sin : Cos, dst, v(T));
+            break;
+        case Op::kRcp: v1(Rcp, dst, v(A)); break;
+        case Op::kRsq: v1(Rsq, dst, v(A)); break;
+        case Op::kSqrt: v1(Sqrt, dst, v(A)); break;
+        case Op::kExp2: v1(Exp, dst, v(A)); break;
+        case Op::kLog2: v1(Log, dst, v(A)); break;
+        case Op::kFloor: v1(Floor, dst, v(A)); break;
+        case Op::kCeil: v1(Ceil, dst, v(A)); break;
+        case Op::kTrunc: v1(Trunc, dst, v(A)); break;
+        case Op::kRound: v1(Round, dst, v(A)); break;
+        case Op::kFract:
+            v1(Floor, T, v(A));
+            v2(Sub, dst, v(A), T);
+            break;
+        case Op::kSign:
+            cmp(FLt, kZero, A);
+            v1(Mov, dst, 242); // 1.0
+            v2(Select, dst, kZero, dst);
+            cmp(FGt, kZero, A);
+            v1(Mov, T, 243); // -1.0
+            v2(Select, dst, v(dst), T);
+            break;
+        case Op::kSlt: compare(FLt, dst); break;
+        case Op::kSle: compare(FLe, dst); break;
+        case Op::kSeq: compare(FEq, dst); break;
+        case Op::kSne: compare(FNe, dst); break;
+        case Op::kSge: compare(FGe, dst); break;
+        case Op::kSgt: compare(FGt, dst); break;
+        case Op::kIAdd: v2(IAdd, dst, v(A), B); break;
+        case Op::kISub: v2(ISub, dst, v(A), B); break;
+        case Op::kIMul: mul_lo(dst, v(A), B); break;
+        case Op::kINeg: v2(ISub, dst, kZero, A); break;
+        case Op::kIAbs: absolute(A); copy(dst, A); break;
+        case Op::kIMin: v2(IMin, dst, v(A), B); break;
+        case Op::kIMax: v2(IMax, dst, v(A), B); break;
+        case Op::kUMin: v2(UMin, dst, v(A), B); break;
+        case Op::kUMax: v2(UMax, dst, v(A), B); break;
+        case Op::kIDiv: case Op::kUDiv: case Op::kIMod: case Op::kUMod: divide(op, dst); break;
+        case Op::kShl: v2(Shl, dst, v(B), A); break;
+        case Op::kIShr: v2(IShr, dst, v(B), A); break;
+        case Op::kUShr: v2(UShr, dst, v(B), A); break;
+        case Op::kAnd: v2(And, dst, v(A), B); break;
+        case Op::kOr: v2(Or, dst, v(A), B); break;
+        case Op::kXor: v2(Xor, dst, v(A), B); break;
+        case Op::kNot: v1(Not, dst, v(A)); break;
+        case Op::kILt: compare(ILt, dst); break;
+        case Op::kIGe: compare(IGe, dst); break;
+        case Op::kIEq: compare(IEq, dst); break;
+        case Op::kINe: compare(INe, dst); break;
+        case Op::kULt: compare(ULt, dst); break;
+        case Op::kUGe: compare(UGe, dst); break;
+        case Op::kI2F: v1(I2F, dst, v(A)); break;
+        case Op::kU2F: v1(U2F, dst, v(A)); break;
+        case Op::kF2I: v1(F2I, dst, v(A)); break;
+        case Op::kF2U: v1(F2U, dst, v(A)); break;
+        case Op::kVoteAny:
+            cmp(INe, kZero, A);
+            vote_any(dst);
+            break;
+        case Op::kDdx:
+        case Op::kDdy:
+            if (!io) ok = false;
+            else derivative(op == Op::kDdy, dst);
+            break;
+        // Single-sample shading: centroid and sample positions are the pixel centre.
+        case Op::kInterpC:
+        case Op::kInterpS:
+            if (!io) ok = false;
+            else copy(dst, A);
+            break;
+        default: ok = false; break;
+        }
+    }
+
+    void alu(const S::Inst& i, const S::OpInfo& info) {
+        const bool mods = info.cls == S::OpClass::kF || info.cls == S::OpClass::kAny;
+        const bool dot = i.op >= Op::kDp2 && i.op <= Op::kDp4;
+        if (dot) {
+            const uint8_t n = i.op == Op::kDp2 ? 2 : i.op == Op::kDp3 ? 3 : 4;
+            for (uint8_t c = 0; c < n; ++c) {
+                src(A, i.src[0], c, true);
+                src(B, i.src[1], c, true);
+                v2(Mul, c ? T : D, v(A), B);
+                if (c) v2(Add, D, v(D), T);
+            }
+        }
+        for (uint8_t c = 0; c < 4; ++c) {
+            if (!(i.dst.mask >> c & 1u)) continue;
+            if (dot) copy(D + c, D);
+            else {
+                for (uint8_t s = 0; s < info.srcs; ++s) src(A + s, i.src[s], i.op == Op::kVoteAny ? 0 : c, mods);
+                component(i.op, D + c);
+            }
+            if (mods && i.dst.sat && (i.op < Op::kSlt || i.op > Op::kSgt)) {
+                cmp(FLt, kZero, D + c);
+                v2(Select, D + c, kZero, D + c);
+                v2(Min, D + c, 242, D + c);
+            }
+        }
+    }
+
+    // Gather all four lanes of every operand, then let the backend address the image.
+    void texture(const S::Inst& i, const S::OpInfo& info) {
+        const bool mods = i.op != Op::kTxs;
+        for (uint8_t s = 0; s < info.srcs; ++s)
+            for (uint8_t c = 0; c < 4; ++c) src(tex_ops() + 4 * s + c, i.src[s], c, mods);
+        if (!io->texture(*this, i, tex_ops(), D)) ok = false;
+    }
+
+    bool run() {
+        prologue();
+        for (const S::Inst& i : ir.code) {
+            const auto& info = S::op_info(i.op);
+            if (info.cls == S::OpClass::kCtl) control(i);
+            else if (info.cls == S::OpClass::kMem) {
+                if (ir.stage != S::Stage::kCompute) return false;
+                memory(i);
+            }
+            else if (info.cls == S::OpClass::kTex) {
+                if (!io) return false;
+                texture(i, info);
+            }
+            else if (info.cls == S::OpClass::kD) return false;
+            else alu(i, info);
+            if (!ok) return false;
+            if (i.dst.file == S::File::kTemp || i.dst.file == S::File::kOutput) commit(i.dst);
+        }
+        if (ir.stage == S::Stage::kCompute) end();
+        return ok;
+    }
+};
+
+} // namespace
+
+bool compile_compute(Isa target, const S::Module& ir, ComputeShader& out) {
+    out = {};
+    if (target > Isa::kGfx11 || ir.stage != S::Stage::kCompute || !S::validate(ir)) return false;
+    for (uint32_t size : ir.local_size)
+        if (size > 1024) return false;
+    // In WGP mode the workgroup spans four SIMD32s, 1024 wave32 VGPRs
+    // each on GFX10. All its waves must fit simultaneously for barriers.
+    const uint32_t threads = ir.local_size[0] * ir.local_size[1] * ir.local_size[2];
+    const uint32_t regs = wave32_vgpr_alloc(target, temp(ir.temps, 0));
+    if (regs > 256 || regs * ((threads + 127) / 128) > 1024) return false;
+    Compiler cg(target, ir, out.code);
+    if (!cg.run()) {
+        out = {};
+        return false;
+    }
+    out.num_vgprs = regs;
+    out.lds_bytes = ir.shared_bytes;
+    return true;
+}
+
+bool compile_fragment(Isa target, const S::Module& ir, FragmentIo& io, uint32_t live_sgpr, FragmentShader& out) {
+    out = {};
+    if (target > Isa::kGfx11 || ir.stage != S::Stage::kFragment || live_sgpr >= 11 || !S::validate(ir) ||
+        !ir.sbufs.empty() || !ir.images.empty()) return false;
+    bool tex = false;
+    for (const auto& i : ir.code) {
+        tex |= S::op_info(i.op).cls == S::OpClass::kTex;
+        out.kills |= i.op == Op::kKill;
+        out.derivatives |= i.op == Op::kDdx || i.op == Op::kDdy || i.op == Op::kTex || i.op == Op::kTxb ||
+                           i.op == Op::kTxp || i.op == Op::kLodq;
+    }
+    const uint32_t end = temp(ir.temps + ir.inputs.size() + ir.outputs.size(), 0) + (tex ? FragmentIo::kTexRegs : 0);
+    const uint32_t regs = wave32_vgpr_alloc(target, end);
+    if (regs > 256) return false;
+    Compiler cg(target, ir, out.code);
+    cg.io = &io;
+    cg.live = live_sgpr;
+    if (!cg.fragment(out.derivatives)) {
+        out = {};
+        return false;
+    }
+    out.num_vgprs = regs;
+    return true;
+}
+
+bool compile_vertex(Isa target, const gpu::pipe::State& st, const uint8_t* fs_inputs, uint32_t count,
+                    VertexShader& out) {
+    out = {};
+    if (target > Isa::kGfx11 || !st.vs_ir || !st.fs_ir || count > 32 || st.nattrib > gpu::pipe::kMaxAttribs)
+        return false;
+    const auto& ir = *st.vs_ir;
+    if (ir.stage != S::Stage::kVertex || st.fs_ir->stage != S::Stage::kFragment || !S::validate(ir) || !ir.sbufs.empty() || !ir.images.empty() ||
+        !ir.samplers.empty() || ir.shared_bytes || st.rs.clip_mask)
+        return false;
+    const uint32_t regs = wave32_vgpr_alloc(target, temp(ir.temps + ir.inputs.size() + ir.outputs.size(), 0));
+    if (regs > 256) return false;
+    uint32_t pos = S::kNoRel;
+    uint8_t params[32];
+    for (uint32_t n = 0; n < count; ++n) params[n] = Compiler::kUnlinked;
+    for (uint32_t i = 0; i < ir.outputs.size(); ++i) {
+        const auto& o = ir.outputs[i];
+        if (o.sem == S::Sem::kViewport || o.sem == S::Sem::kLayer || o.sem == S::Sem::kCullDist ||
+            (o.sem == S::Sem::kBackColor && (st.rs.flags & abi::kPipeRsTwoSide))) return false;
+        if (o.sem == S::Sem::kPosition && !o.index) pos = i;
+        for (uint32_t n = 0; n < count; ++n) {
+            if (fs_inputs[n] >= st.fs_ir->inputs.size()) return false;
+            const auto& in = st.fs_ir->inputs[fs_inputs[n]];
+            if (o.sem == in.sem && o.index == in.index && o.sem != S::Sem::kPosition) params[n] = static_cast<uint8_t>(i);
+        }
+    }
+    if (pos == S::kNoRel || ir.outputs.size() >= Compiler::kUnlinked) return false;
+    Compiler cg(target, ir, out.code);
+    if (!cg.vertex(st, pos, params, count)) {
+        out = {};
+        return false;
+    }
+    out.num_vgprs = regs;
+    return true;
+}
+
+bool compile_vertex(Isa target, const gpu::pipe::State& st, uint32_t fs_input, VertexShader& out) {
+    out = {};
+    if (!st.fs_ir || fs_input >= st.fs_ir->inputs.size() || fs_input > 255) return false;
+    const auto& in = st.fs_ir->inputs[fs_input];
+    if (in.interp == S::Interp::kNoPerspective || !st.vs_ir) return false;
+    bool linked = false;
+    for (const auto& o : st.vs_ir->outputs) linked |= o.sem == in.sem && o.index == in.index && o.sem != S::Sem::kPosition;
+    const uint8_t input = static_cast<uint8_t>(fs_input);
+    return linked && compile_vertex(target, st, &input, 1, out);
+}
+
+} // namespace fb::rdna

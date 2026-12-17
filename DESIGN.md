@@ -228,7 +228,7 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
   - Extended PCI storage probing to match any vendor's AHCI controller by PCI class (`cls=01:06`, e.g. Intel ICH9, JMicron JMB363 `197b:2363`) in Pass 1 alongside VirtIO-blk and NVMe (`cls=01:08`), with `/dev/pci` buffer enlarged to 2 KiB for multi-bridge boards.
 - **Native PATA / IDE Driver (`blk/drivers/pata/driver.cc`, PCI `cls=01:01`)**:
   - Supports compatibility (`0x1F0`/`0x170`) and PCI native-mode channels, `IDENTIFY DEVICE` across Primary/Secondary Master/Slave (skipping ATAPI optical drives and preferring non-FAT data disks over a read-only UEFI FAT ESP), LBA28 + LBA48 addressing, **zero-copy Bus Master IDE (BMIDE BAR4) DMA** (`io_direct_batch` + single-sector DMA), and automatic PIO fallback.
-  - Verified on `x86_64` QEMU: both **PATA BMIDE DMA** (`if=ide,index=1`) and **AHCI** (`ich9-ahci`) mounted `/fs`, persisted file writes to raw disk images, and read them back cleanly (**PASS**).
+  - Verified on `x86_64` QEMU: both **PATA BMIDE DMA** (`if=ide,index=1`) and **AHCI** (`ich9-ahci`) mounted `/fs`, persisted file writes to raw disk images, and read them back cleanly (**PASS**). `/fs` (KPFS) has since been removed: `scripts/test.sh` checks persistence on AHCI and NVMe through `/ext2/persist`, followed by a host `e2fsck`.
 
 ---
 
@@ -245,7 +245,7 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
   4. **Adaptec AHA-2940 / AIC-78xx (`blk/scsi/aic7xxx.cc`, PCI vendors `0x9004` / `0x9005`, BAR1 MMIO)**: Sequencer pause/reset (`HCNTRL` / `SEQCTL`), SCSI bus arbitration/selection (`SCSISEQ`), phase-driven PIO state machine (`SSTAT1` / `SCSIDATL` / `SXFRCTL0`) targeting real Adaptec AHA-2940 / AIC-7850/7870/7880/789x hardware.
 - **Verification (`x86_64` QEMU + `ppc` big-endian build)**:
   - Both `x86_64` and `ppc` compile cleanly with `-Wall -Wextra -Werror`.
-  - Live `x86_64` QEMU end-to-end persistence tests (boot `/fs/etc/motd`, mount `ext2`, write marker file, `cat` readback, `sync`, verify bytes persisted in raw host disk image): **3/3 PASS** (`virtio-scsi-pci`, `am53c974`, `lsi53c895a`).
+  - Live `x86_64` QEMU end-to-end persistence tests (boot the former `/fs/etc/motd`, now `/ext2/etc/motd`, mount `ext2`, write marker file, `cat` readback, `sync`, verify bytes persisted in raw host disk image): **3/3 PASS** (`virtio-scsi-pci`, `am53c974`, `lsi53c895a`).
 
 ---
 
@@ -277,9 +277,9 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
   - **Generic Linked IPC Batching (`open -> (read|write)* -> close` in one round-trip)** (`include/abi/ring.h`, `kern/main.cc`, `fs/ext2-srv/main.cc`): No special-case `readfile`/`writefile` opcodes — `try_linked_ipc_batch()` in `handle_ring_enter()` enqueues an entire linked `kOpen -> (kRead|kWrite)* -> kClose` SQE chain (up to 8 ops) as standard `IpcMsg`s tagged with `kIpcFlagLink` / `kIpcFlagLastFid` (`msg.reserved` bits 16–17) into a batch-capable server's queue (`kServe` `op_flags` bit 1, enabled on `ext2-srv`) in one go. The server drains the whole chain in a single wakeup (tracking `chain_fid` / `chain_err`) and the kernel wakes the client once when all replies complete, delivering exact `reply_status` byte counts for every CQE. This accelerates 3-SQE `readfile`/`writefile`, 3-SQE `.ctl` writes (`chmod`/`ln -s`/`sync`), and 4-SQE `krnl_ctl_query` (`stat`/`ln`/`touch`) to 1 client↔server round-trip each.
   - Added portable `std.io::readfile` / `std.io::writefile` in `rivr/lib/std/io.rv` (with native batched `krnl` override in `rivr/lib/krnl/std/io.rv`) and wired fast paths directly into `rivr/tests/tools/{cat,wc,cp,ed,uptime}.rv` (`cat`/`wc` 1-IPC small-file read, `cp` 2-IPC small-file copy via `readfile` + `writefile`, `ed` 1-IPC small-file write, `uptime` `/proc/*` `readfile`).
   - Wired all 6 feature-parity hooks in `rivr/lib/krnl/std/{fs,sys,proc,io}.rv` + per-target `KRNL_ARCH` in `rivr/lib/sys/*-krnl.rv`:
-    1. `ln -s` / `ln` (`symlink` & hard `link` via `/ext2/.ctl` & `/fs/ctl`),
-    2. `chmod` (real ext2/fs permissions via `/ext2/.ctl` & `/fs/ctl`),
-    3. `sync` (batched `krnl_writefile` to `/ext2/.ctl` & `/fs/ctl`),
+    1. `ln -s` / `ln` (`symlink` & hard `link` via `/ext2/.ctl`),
+    2. `chmod` (real ext2 permissions via `/ext2/.ctl`),
+    3. `sync` (batched `krnl_writefile` to `/ext2/.ctl`),
     4. `stat` / `touch` (real `mode`, `nlink`, `size`, `mtime` via batched 4-SQE `krnl_ctl_query` to `/ext2/.ctl`),
     5. `uname -m` (exact per-arch `KRNL_ARCH`: `x86_64`, `riscv64`, `aarch64`, `x86`, `ppc`, `mips64`),
     6. `find -exec` (real `std.proc::spawn()` via `kSpawnElfBuf` + `kWait`).
@@ -289,6 +289,7 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
 
 ## 10. Multi-Filesystem Suite (`ext2`/`ext4`, `FAT32`, `ISO 9660`, `VirtIO-9P`) & Security/Perf Hardening
 
+- **Root file systems and firmware**: `/ext2` (ext2-srv: the volume that `root=` names, or an empty in-memory volume), volumes mounted on request ([docs/mounting.md](docs/mounting.md)), `/nfs` and the boot modules in `/boot` hold all files. init starts ext2-srv at every boot. The former KPFS (`/fs`, fs-srv in raw sectors 64-2000 of `/dev/blk0`) and the USTAR archive at the start of the disk image are gone; `motd`, `rc`, fonts and cursor live in `/ext2/etc`. Drivers load firmware from `/nfs/firmware/<vendor>/` first, then `/lib/firmware/<vendor>/` (amd-gcn, matrox-mga). `syslogd [file]` is started by hand only, writes `/dev/klog` to `/ext2/var/log/syslog` by default and fails if the directory is missing; `/nfs/...` serves machines without a krnl disk.
 - **Full `ext2` + Shared `ext4` Server (`fs/ext2-srv/main.cc`, mounted at `/ext2`)**:
   - **Variable Block Sizes & Multi-Group Support**: Full support for 1 KiB, 2 KiB, and 4 KiB filesystems (`gd_raw[4096]`, dynamic `cache_slot_count = 16384 / block_size`), multiple block groups (per-group bitmap & inode table indexing, dynamic descriptor sizes).
   - **Write-Back Dirty Block Cache & Performance**: Deferred write-back block cache (`cache_dirty[]`, `sb_gd_dirty` flushed on `fsync_all()` / `.ctl sync`), persistent `/dev/rtc` fd (eliminating per-write IPC overhead), and per-`client_id` `ClientChain g_chains[16]` for concurrent linked IPC batching (`op_flags=3`).
@@ -298,10 +299,10 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
     - 1 KiB `ext2` (`cp`, `mv`, `ln`, `chmod 0751`, `sync`, `stat`, `rm`, `cat`) — **PASS**.
     - 4 KiB `ext2` (`mke2fs -t ext2 -b 4096`: `cat`, `cp`, `sync`, `cat`, `stat`) — **PASS**.
     - 4 KiB `ext4` (`mke2fs -t ext4 -b 4096`: `mkdir`, 42 KiB ELF `cp` across 11 × 4K extent blocks, `sync`, `stat`, `exec /ext2/ext4dir/uname_copy uname -m` → `x86_64` `exit=0`, `rm`) — **PASS**.
-- **FAT32 + VFAT LFN Server (`fs/fat-srv/main.cc`, mounted at `/fat`)**:
+- **FAT32 + VFAT LFN Server (`fs/fat-srv/main.cc`, mounted on request)**:
   - Full read/write FAT32 server with VFAT Long File Name (LFN) UCS-2 decode/encode, 8.3 short-name generation + checksum, cluster chain allocation/freeing, 32-slot write-back sector cache, `.ctl sync`, and linked IPC batching (`op_flags=3`).
   - **Verification (`x86_64` QEMU, real FAT32 partition `/dev/blk0p3`)**: `mkdir /fat/LongDirName`, `cp`, `ls`, `cat`, `mv` to `/fat/RenamedLong.txt`, `stat`, `rm`, `rmdir` — **PASS**.
-- **ISO 9660 + Rock Ridge Server (`fs/iso9660-srv/main.cc`, mounted at `/iso`)**:
+- **ISO 9660 + Rock Ridge Server (`fs/iso9660-srv/main.cc`, mounted on request)**:
   - Read-only ISO 9660 server with Primary Volume Descriptor parsing, Rock Ridge SUSP `NM` (long POSIX filenames) and `PX` (mode/nlink/uid/gid) extensions, 8-slot 2 KiB block cache, and linked IPC batching (`op_flags=3`).
   - **Verification (`x86_64` QEMU, real `xorriso -as mkisofs -R` partition `/dev/blk0p4`)**: `ls /iso`, `ls /iso/docs`, `cat /iso/docs/HelloRockRidge.txt`, `stat` — **PASS**.
 - **VirtIO-9P / 9P2000.L Host-Share Server (`fs/p9-srv/main.cc`, mounted at `/host`)**:
@@ -344,8 +345,8 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
 - **ACPI Poweroff/Reboot (`/dev/power`) & PCI MSI/MSI-X (`kern/main.cc`, `include/hal/hal.h`, `hal/x86_64/efi/hal.cc`, `hal/common/ieee1275.h`)**:
   - Added `hal::HalOps::reboot` (x86_64 PCI `0xCF9` + 8042 `0xFE` + triple-fault fallback; PowerMac CUDA `0x11` reset), ACPI PM1a_CNT S5 `shutdown()`, and privileged `/dev/power` (`poweroff`/`halt`/`reboot`/`reset`).
   - Generalized PCI capability walking in `kern/main.cc` to detect MSI (`0x05`) and MSI-X (`0x11`) capabilities across all PCI devices and report them in `/dev/pci`.
-- **HFS+ / HFSX Read-Only Filesystem Server (`fs/hfs-srv/main.cc`, mounted at `/hfs`)**:
-  - Parses big-endian HFS+ Volume Header (`"H+"`/`"HX"` at LBA 2), Catalog B-Tree Header & Leaf node linked lists, UTF-16BE filenames, folder/file records, and 8-extent data forks; supports batched linked IPC (`op_flags=3`) and auto-probes `/dev/blk0p1..p8` + `/dev/blk0`.
+- **HFS+ / HFSX Read-Only Filesystem Server (`fs/hfs-srv/main.cc`, mounted on request)**:
+  - Parses big-endian HFS+ Volume Header (`"H+"`/`"HX"` at LBA 2), Catalog B-Tree Header & Leaf node linked lists, UTF-16BE filenames, folder/file records, and 8-extent data forks; supports batched linked IPC (`op_flags=3`).
   - Bumped `kMaxBootModules` from 32 to 48 in `include/hal/hal.h`.
   - **Verification (`x86_64` QEMU, real Apple Partition Map disk with `Apple_HFS` partition)**: `/dev/blk0.parts` reported `scheme=APM`, `hfs-srv` auto-mounted `/dev/blk0p2`, `cat /hfs/.ctl` → `hfs+ bsz=4096 blocks=256`, `ls /hfs` → `System/`, `cat /hfs/System/HelloMac.txt` → `Hello from HFS+ on Apple Partition Map!` — **PASS**.
 - **Shared IEEE 1275 Open Firmware Glue (`hal/common/ieee1275.h`) & `ppc64` (PowerPC 970 / G5) Port (`hal/ppc64/mac99/`, `rivr` `ppc64-krnl`)**:
@@ -969,7 +970,7 @@ on the session, `Ctrl-C`, and several sessions at once. Setup on real hardware: 
 
 ### 31.6 Tests
 - `rshtest`: `rshd --once --port 2324 --password selftest` over loopback telnet. Checks the banner and
-  login, line editing (`echx<DEL>o pty-rsh-ok`), `/fs/bin/wc` reading `one two` from the PTY until
+  login, line editing (`echx<DEL>o pty-rsh-ok`), `/ext2/tmp/bin/wc` (a copy of `/boot/wc`) reading `one two` from the PTY until
   `Ctrl-D`, and `exit` closing the connection with rshd exiting 0 → `[sh] rshd_pty OK (rx=pty-rsh-ok exit=0)`.
   Port 2324 keeps the test clear of a daemon configured on 2323.
 - `scripts/rshd-e2e.cc` (host C++, `rshd-e2e <port> <password>`) drives a QEMU guest through
@@ -983,7 +984,7 @@ on the session, `Ctrl-C`, and several sessions at once. Setup on real hardware: 
 - rshd uses 4 descriptors plus 3 per session. Descriptors per task and pipe memory follow the RAM (section 37).
 - Background jobs keep running after a hangup. Any task may open a PTY slave or ctl; only the master is
   owner-restricted. No TCP keepalive, so a silently vanished peer is noticed only when output fails.
-- Only x86 and x86_64 pass a kernel command line, so rshd cannot be configured at boot elsewhere.
+- mips64 passes no kernel command line, so rshd cannot be configured at boot there.
 
 ## 32. Serial Console Input & Read Offsets
 
@@ -1026,8 +1027,7 @@ on the session, `Ctrl-C`, and several sessions at once. Setup on real hardware: 
   file (`inject <bytes>`), so keys typed ahead reach the pager.
 - **ext2 safety**: rename refuses to move a directory below itself (ancestor walk via `..`). Truncation
   collects released blocks and frees them only after the inode write succeeds, so a failed write cannot
-  leave a block both referenced and free. `ftruncate` on devices returns `kErrNotImpl`; KPFS requires a
-  writable fid.
+  leave a block both referenced and free. `ftruncate` on devices returns `kErrNotImpl`.
 - **CPU time**: `kWait` with `kWaitCpuTicks` reports the child plus its waited-for descendants, as
   POSIX counts them for the parent.
 - **Block devices**: a virtio-blk timeout resets the device and programs queue 0 again, and the ISR is
@@ -1132,7 +1132,7 @@ Not scaled yet:
 - One kernel lock serializes all system calls.
 - A process has 1 GiB of address space on x86_64, aarch64, riscv64 and ppc64, whatever the RAM, and 4 MiB on ppc, sparc64 and mips64.
 - All interrupt lines go to the boot CPU, which has vectors for 191 of them. MSI needs APIC ids up to 254. On 32-bit x86 only I/O APICs at `0xFEC00000..0xFEFFF000` are used.
-- Number of ISA devices, boot modules, partitions per disk and kpfs inodes.
+- Number of ISA devices, boot modules and partitions per disk.
 - ppc, ppc64 and sparc64 use a fixed RAM size instead of asking the firmware.
 
 ## 38. User Threads

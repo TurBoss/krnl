@@ -1534,7 +1534,7 @@ static FILE* new_stream(int fd) {
 FILE* fopen(const char* path, const char* mode) {
     if (!path || !mode) return nullptr;
     int flags = strchr(mode, '+') ? O_RDWR : mode[0] == 'r' ? O_RDONLY : O_WRONLY;
-    if (mode[0] == 'w') flags |= O_CREAT | O_TRUNC;
+    if (mode[0] == 'w') flags |= O_CREAT | O_TRUNC | (strchr(mode, 'x') ? O_EXCL : 0);
     else if (mode[0] == 'a') flags |= O_CREAT | O_APPEND;
     else if (mode[0] != 'r') { errno = EINVAL; return nullptr; }
     if (strchr(mode, 'e')) flags |= O_CLOEXEC;
@@ -1851,11 +1851,6 @@ int symlink(const char* target, const char* linkpath) {
         snprintf(cmd, sizeof(cmd), "symlink %s %s", linkpath + 6, t);
         return write_ctl_cmd("/ext2/.ctl", cmd);
     }
-    if (strncmp(linkpath, "/fs/", 4) == 0) {
-        char cmd[128]{};
-        snprintf(cmd, sizeof(cmd), "symlink %s %s", linkpath + 4, target);
-        return write_ctl_cmd("/fs/ctl", cmd);
-    }
     return -1;
 }
 
@@ -1872,15 +1867,10 @@ int chmod(const char* path, uint32_t mode) {
         snprintf(cmd, sizeof(cmd), "chmod %s %s", oct, path + 6);
         return write_ctl_cmd("/ext2/.ctl", cmd);
     }
-    if (strncmp(path, "/fs/", 4) == 0) {
-        char cmd[128]{};
-        snprintf(cmd, sizeof(cmd), "chmod %s %s", oct, path + 4);
-        return write_ctl_cmd("/fs/ctl", cmd);
-    }
     return -1;
 }
 
-static constexpr const char* kSyncCtl[] = {"/ext2/.ctl", "/fat/.ctl", "/fs/ctl"}; // those that are there
+static constexpr const char* kSyncCtl[] = {"/ext2/.ctl", "/fat/.ctl"}; // those that are there
 
 int fsync(int /*fd*/) {
     bool ok = true;

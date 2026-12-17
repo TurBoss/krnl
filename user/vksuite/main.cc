@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //
 // Portable standard Vulkan: runs on krnl (libvk) and on a host Vulkan implementation for cross-checking.
+// Each test prints "[vksuite] start <call>" before it runs, so a hang names its test. VKSUITE_ONLY=<a,b,...>
+// runs only the tests whose call text contains one of the comma separated parts (e.g. VKSUITE_ONLY=geometry,gs_quads).
 
 #include <vulkan/vulkan.h>
 
@@ -22,6 +24,29 @@ constexpr VkFormat kColorFmt = VK_FORMAT_R8G8B8A8_UNORM;
 
 int g_checks = 0, g_failures = 0;
 const char* g_test = "";
+
+// The test call text contains a part of VKSUITE_ONLY, or the variable is not set
+bool test_wanted(const char* call) {
+    const char* only = getenv("VKSUITE_ONLY");
+    if (!only || !*only) return true;
+    for (const char* p = only; *p;) {
+        const char* e = strchr(p, ',');
+        const size_t n = e ? static_cast<size_t>(e - p) : strlen(p);
+        for (const char* c = call; n && *c; ++c)
+            if (strncmp(c, p, n) == 0) return true;
+        p += n + (e ? 1 : 0);
+    }
+    return false;
+}
+
+template <typename F>
+void run_test(const char* call, F&& f) {
+    if (!test_wanted(call)) return;
+    printf("[vksuite] start %s\n", call);
+    fflush(stdout);
+    f();
+}
+#define RUN(...) run_test(#__VA_ARGS__, [&] { __VA_ARGS__; })
 
 bool check(bool ok, const char* what) { // also from the threads of test_threads
     __atomic_fetch_add(&g_checks, 1, __ATOMIC_RELAXED);
@@ -997,6 +1022,79 @@ void test_depth_bounds() {
     vkDestroyFramebuffer(C.dev, fb, nullptr);
     vkDestroyRenderPass(C.dev, rp, nullptr);
     free_image(z), free_image(rt);
+}
+
+// The depth in gl_FragCoord is that of the fixed function to the last bit, and how that rounds it to 16 and 24 bits
+void test_depth_coord() {
+    g_test = "depth-coord";
+    const VkFormat fmts[3] = {VK_FORMAT_D16_UNORM, VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D32_SFLOAT};
+    VkShaderModule vs = MODULE(kSpv_depth_vert), rd = MODULE(kSpv_depth_read_frag), wr = MODULE(kSpv_depth_write_frag);
+    for (const VkFormat f : fmts) {
+        VkFormatProperties fp;
+        vkGetPhysicalDeviceFormatProperties(C.phys, f, &fp);
+        if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)) continue;
+        const double steps = f == VK_FORMAT_D16_UNORM ? 65535.0 : f == VK_FORMAT_D24_UNORM_S8_UINT ? 16777215.0 : 0.0;
+        constexpr VkImageUsageFlags kColor = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        Img z = make_image(VK_FORMAT_R32_SFLOAT, W, H, kColor), mark = make_image(VK_FORMAT_R32_SFLOAT, W, H, kColor);
+        Img ds = make_image(f, W, H, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+        VkRenderPass rp = make_pass(2, f, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_FORMAT_R32_SFLOAT);
+        const VkImageView views[3] = {z.view, mark.view, ds.view};
+        VkFramebuffer fb = make_fb(rp, views, 3);
+        PipeDesc pd;
+        pd.vs = vs, pd.fs = rd, pd.layout = G.push_layout, pd.rp = rp, pd.targets = 2;
+        pd.depth = true, pd.depth_op = VK_COMPARE_OP_ALWAYS;
+        VkPipeline pipes[2] = {make_pipeline(pd)};
+        pd.fs = wr, pd.depth_op = VK_COMPARE_OP_EQUAL, pd.depth_write = false;
+        pipes[1] = make_pipeline(pd);
+        Buf out = make_buffer(W * H * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        uint32_t seen = 0, missed = 0, other = 0, far = 0, seed = 1;
+        for (uint32_t round = 0; round < 32; ++round) {
+            Vtx* v = reinterpret_cast<Vtx*>(G.vb.map);
+            for (uint32_t i = 0; i < 3; ++i) { // clipped by the depth range, or all in the middle of two steps
+                seed = seed * 1664525u + 1013904223u;
+                const float at = round ? static_cast<float>(seed >> 8) / 8388608.0f - 0.5f : 0.5f;
+                v[i] = {i == 1 ? 3.0f : -1.0f, i == 2 ? 3.0f : -1.0f, at, 0, 0, 0};
+            }
+            begin();
+            const VkClearValue cc[3] = {clear_color(-1, 0, 0, 0), clear_color(-1, 0, 0, 0), clear_ds(1.0f, 0)};
+            begin_pass(rp, fb, cc, 3);
+            bind_vb();
+            for (VkPipeline p : pipes) vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p), vkCmdDraw(C.cmd, 3, 1, 0, 0);
+            vkCmdEndRenderPass(C.cmd);
+            barrier(ds, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            VkBufferImageCopy c{};
+            c.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1}, c.imageExtent = {W, H, 1};
+            vkCmdCopyImageToBuffer(C.cmd, ds.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, out.buf, 1, &c);
+            submit();
+            Rgba zp[W * H], mp[W * H];
+            readback(z, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, zp), readback(mark, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, mp);
+            for (uint32_t i = 0; i < W * H; ++i) {
+                float at, hit;
+                memcpy(&at, &zp[i], 4), memcpy(&hit, &mp[i], 4);
+                if (at < 0.0f) continue;
+                ++seen, missed += hit != 1.0f;
+                if (steps == 0.0) continue;
+                uint32_t is = 0;
+                if (f == VK_FORMAT_D16_UNORM) is = reinterpret_cast<const uint16_t*>(out.map)[i];
+                else is = reinterpret_cast<const uint32_t*>(out.map)[i] & 0xffffff;
+                const auto near = static_cast<uint32_t>(static_cast<double>(at) * steps + 0.5);
+                const uint32_t d = is > near ? is - near : near - is;
+                other += d != 0, far = d > far ? d : far;
+            }
+        }
+        char msg[96];
+        snprintf(msg, sizeof(msg), "format %u: %u of %u differ", static_cast<uint32_t>(f), missed, seen);
+        check(seen > 10000 && !missed, msg);
+        if (steps != 0.0) {
+            printf("[vksuite] depth-coord: format %u stores %u of %u not as floor(z * n + 0.5)\n", static_cast<uint32_t>(f), other, seen);
+            check(far <= 1, "stored depth within one step");
+        }
+        free_buffer(out);
+        for (VkPipeline p : pipes) vkDestroyPipeline(C.dev, p, nullptr);
+        vkDestroyFramebuffer(C.dev, fb, nullptr), vkDestroyRenderPass(C.dev, rp, nullptr);
+        free_image(ds), free_image(mark), free_image(z);
+    }
+    vkDestroyShaderModule(C.dev, vs, nullptr), vkDestroyShaderModule(C.dev, rd, nullptr), vkDestroyShaderModule(C.dev, wr, nullptr);
 }
 
 void test_depth_stencil() {
@@ -3983,15 +4081,15 @@ void test_viewport_layer() {
 }
 
 void test_geometry() {
-    test_gs_limits();
+    RUN(test_gs_limits());
     if (!C.features.multiViewport) printf("[vksuite] no multiple viewports\n");
-    else if (C.viewport_layer) test_viewport_layer();
+    else if (C.viewport_layer) RUN(test_viewport_layer());
     if (!C.features.geometryShader) return;
-    if (C.features.multiViewport) test_viewports();
-    test_gs_quads();
-    test_gs_prims();
-    test_gs_rows();
-    test_gs_layers();
+    if (C.features.multiViewport) RUN(test_viewports());
+    RUN(test_gs_quads());
+    RUN(test_gs_prims());
+    RUN(test_gs_rows());
+    RUN(test_gs_layers());
 }
 
 // --- Tessellation ---
@@ -4777,8 +4875,29 @@ void exchange_reference(uint32_t* v, const uint32_t* size, uint32_t round) {
     }
 }
 
-void test_compute_exchange() {
-    g_test = "compute-exchange";
+// The same for flow.comp
+void flow_reference(uint32_t* v, const uint32_t* size, uint32_t round) {
+    const uint32_t n = size[0] * size[1] * size[2];
+    uint32_t s[1024], y[1024];
+    for (uint32_t g = 0; g < 12; ++g, v += n)
+        for (uint32_t i = 0; i < 3 + round; ++i) {
+            for (uint32_t l = 0; l < n; ++l) s[l] = v[l] + i;
+            for (uint32_t l = 0; l < n; ++l) y[l] = s[(l + 1 + i) % n];
+            if ((g % 3 + i) & 1) {
+                for (uint32_t l = 0; l < n; ++l) {
+                    v[l] ^= y[l];
+                    for (uint32_t k = 0; k < (l & 7); ++k) v[l] = v[l] * 5 + k;
+                }
+            } else {
+                for (uint32_t l = 0; l < n; ++l) s[l] = (l & 3 ? y[l] : y[l] ^ 85 * i) * 3;
+                for (uint32_t l = 0; l < n; ++l) v[l] += s[(l * 7 + i) % n];
+            }
+            if (i == 2 + g / 3 % 2) break;
+        }
+}
+
+void run_exchange(const char* name, const uint32_t* spv, size_t spv_size, void (*reference)(uint32_t* v, const uint32_t* size, uint32_t round)) {
+    g_test = name;
     if (!g_compute) return;
     const VkPhysicalDeviceLimits& lim = C.props.limits;
     const uint32_t most = lim.maxComputeWorkGroupInvocations < 1024 ? lim.maxComputeWorkGroupInvocations : 1024;
@@ -4791,7 +4910,7 @@ void test_compute_exchange() {
         const VkSpecializationMapEntry map[3] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}};
         const VkSpecializationInfo spec{3, map, 12, size};
         const VkDescriptorType t = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        CsPipe c = make_cs(kSpv_exchange_comp, sizeof(kSpv_exchange_comp), &t, 1, 4, &spec);
+        CsPipe c = make_cs(spv, spv_size, &t, 1, 4, &spec);
         Buf b = make_buffer(n * 12 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         auto* v = reinterpret_cast<uint32_t*>(b.map);
         auto* want = static_cast<uint32_t*>(malloc(n * 12 * 4));
@@ -4803,7 +4922,7 @@ void test_compute_exchange() {
             vkCmdPushConstants(C.cmd, c.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &round);
             vkCmdDispatch(C.cmd, 3, 2, 2);
             cs_memory_barrier();
-            exchange_reference(want, size, round);
+            reference(want, size, round);
         }
         submit();
         uint32_t bad = 0;
@@ -4816,6 +4935,11 @@ void test_compute_exchange() {
         free_buffer(b);
         free_cs(c);
     }
+}
+
+void test_compute_exchange() {
+    run_exchange("compute-exchange", kSpv_exchange_comp, sizeof(kSpv_exchange_comp), exchange_reference);
+    run_exchange("compute-flow", kSpv_flow_comp, sizeof(kSpv_flow_comp), flow_reference);
 }
 
 // unknown: the shader declares no formats, the views decide (shaderStorageImageRead/WriteWithoutFormat)
@@ -6312,85 +6436,86 @@ int main() {
 #else
 extern "C" int main() { // krnl libc entry
 #endif
-    test_instance_queries();
+    RUN(test_instance_queries());
     if (init()) {
-        test_physical_device();
-        test_proc_addr();
-        test_allocator();
-        test_memory();
-        test_buffers();
-        test_clear_copy_image();
-        test_copy_rows(VK_FORMAT_R8_UNORM, 1, "copy-rows-1");
-        test_copy_rows(VK_FORMAT_R16_SFLOAT, 2, "copy-rows-2");
-        test_copy_rows(VK_FORMAT_R8G8B8A8_UNORM, 4, "copy-rows-4");
-        test_copy_rows(VK_FORMAT_R16G16B16A16_SFLOAT, 8, "copy-rows-8");
-        test_copy_rows(VK_FORMAT_R32G32B32A32_SFLOAT, 16, "copy-rows-16");
-        test_draw();
-    test_no_attachments(1);
-    test_no_attachments(4);
-    test_variable_rate();
-    test_cull_distance();
-    test_doubles();
-        test_depth_stencil();
-        test_depth_bounds();
-        test_depth_clear_copy();
-        test_ubo_dynamic();
-        test_texture();
-        test_image_views();
-        test_anisotropy();
-        if (C.mirror_clamp) test_mirror_clamp();
+        RUN(test_physical_device());
+        RUN(test_proc_addr());
+        RUN(test_allocator());
+        RUN(test_memory());
+        RUN(test_buffers());
+        RUN(test_clear_copy_image());
+        RUN(test_copy_rows(VK_FORMAT_R8_UNORM, 1, "copy-rows-1"));
+        RUN(test_copy_rows(VK_FORMAT_R16_SFLOAT, 2, "copy-rows-2"));
+        RUN(test_copy_rows(VK_FORMAT_R8G8B8A8_UNORM, 4, "copy-rows-4"));
+        RUN(test_copy_rows(VK_FORMAT_R16G16B16A16_SFLOAT, 8, "copy-rows-8"));
+        RUN(test_copy_rows(VK_FORMAT_R32G32B32A32_SFLOAT, 16, "copy-rows-16"));
+        RUN(test_draw());
+    RUN(test_no_attachments(1));
+    RUN(test_no_attachments(4));
+    RUN(test_variable_rate());
+    RUN(test_cull_distance());
+    RUN(test_doubles());
+        RUN(test_depth_stencil());
+        RUN(test_depth_bounds());
+        RUN(test_depth_coord());
+        RUN(test_depth_clear_copy());
+        RUN(test_ubo_dynamic());
+        RUN(test_texture());
+        RUN(test_image_views());
+        RUN(test_anisotropy());
+        if (C.mirror_clamp) RUN(test_mirror_clamp());
         else printf("[vksuite] no mirrored clamp to the edge\n");
-        test_formats();
-        test_bc_formats();
-        test_texel_buffer();
-        test_varyings();
-        test_blit();
-        test_clear_attachments();
-        test_indirect_indexed();
-        test_subpasses_mrt();
-        test_secondary();
-        test_blend_constants_spec();
-        test_linear_image();
-        test_instancing();
-        test_vertex_formats();
-        test_depth_bias();
-        test_line_width();
-        test_sync();
-        test_host_events();
-        test_memory_in_flight();
-        test_queries_cache();
-        test_timestamps();
-        test_views_pools();
-        test_dual_source();
-        test_multisample();
-        test_geometry();
-        test_tessellation();
-        test_compute_limits();
-        test_compute_ssbo();
-        test_compute_event();
-        test_compute_shared();
-        test_compute_shared_atomics();
-        test_compute_atomics();
-        test_compute_image();
-        test_compute_indirect();
-        test_compute_groups();
-        test_compute_texel_buffer();
-        test_compute_exchange();
-        test_compute_formats(false);
-        test_compute_formats(true);
-        test_compute_packed_formats();
-        test_compute_gather();
-        test_compute_scratch();
-        test_dynamic_indexing();
-        test_pipeline_statistics();
-        test_compute_graphics();
-        test_storage_graphics(false);
-        test_storage_graphics(true);
-        test_texture_units();
-        test_graphics_stores();
-        test_discard_stores();
-        test_two_devices();
-        test_threads();
+        RUN(test_formats());
+        RUN(test_bc_formats());
+        RUN(test_texel_buffer());
+        RUN(test_varyings());
+        RUN(test_blit());
+        RUN(test_clear_attachments());
+        RUN(test_indirect_indexed());
+        RUN(test_subpasses_mrt());
+        RUN(test_secondary());
+        RUN(test_blend_constants_spec());
+        RUN(test_linear_image());
+        RUN(test_instancing());
+        RUN(test_vertex_formats());
+        RUN(test_depth_bias());
+        RUN(test_line_width());
+        RUN(test_sync());
+        RUN(test_host_events());
+        RUN(test_memory_in_flight());
+        RUN(test_queries_cache());
+        RUN(test_timestamps());
+        RUN(test_views_pools());
+        RUN(test_dual_source());
+        RUN(test_multisample());
+        test_geometry(); // its tests run one by one
+        RUN(test_tessellation());
+        RUN(test_compute_limits());
+        RUN(test_compute_ssbo());
+        RUN(test_compute_event());
+        RUN(test_compute_shared());
+        RUN(test_compute_shared_atomics());
+        RUN(test_compute_atomics());
+        RUN(test_compute_image());
+        RUN(test_compute_indirect());
+        RUN(test_compute_groups());
+        RUN(test_compute_texel_buffer());
+        RUN(test_compute_exchange());
+        RUN(test_compute_formats(false));
+        RUN(test_compute_formats(true));
+        RUN(test_compute_packed_formats());
+        RUN(test_compute_gather());
+        RUN(test_compute_scratch());
+        RUN(test_dynamic_indexing());
+        RUN(test_pipeline_statistics());
+        RUN(test_compute_graphics());
+        RUN(test_storage_graphics(false));
+        RUN(test_storage_graphics(true));
+        RUN(test_texture_units());
+        RUN(test_graphics_stores());
+        RUN(test_discard_stores());
+        RUN(test_two_devices());
+        RUN(test_threads());
         shutdown();
     }
     printf("[vksuite] %d checks, %d failures\n", g_checks, g_failures);

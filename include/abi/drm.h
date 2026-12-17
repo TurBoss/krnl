@@ -279,6 +279,8 @@ enum class GpuCmdOp : uint16_t {
                                   //  within PipeCaps::sample_counts, above 1 needs kPipeFeat2EmptySamples; with a target
                                   //  bound 0 or its count): such draws cover the viewport cut by the scissor up to
                                   //  max_tex_size, all layers;
+                                  //  optional stencil_handle, level, layer at 6 + 4 * ncolor (kPipeFeat2StencilTarget;
+                                  //  kPipeNone = in zs_handle): its size, level and layers are those of zs_handle;
                                   //  layer kPipeAllLayers or pipe_layers(first, n): clears reach every such layer of the
                                   //  level, draws the one the geometry shader selects from the first on (that without)
     kPipeSetViewport    = 0x0204, // [hdr, x, y, w, h (f32, h < 0 flips), znear, zfar (f32)]
@@ -301,7 +303,8 @@ enum class GpuCmdOp : uint16_t {
                                   //  optional first_layer, layers (0 = to the end), view format (kNone: the image's)]:
                                   //  target, range and format form a view
     kPipeSetSampler     = 0x0211, // [hdr, stage, unit, wrap_s, wrap_t, wrap_r, min, mag, mip, lod_bias, min_lod, max_lod (f32),
-                                  //  max_aniso, compare (kPipeNone = off), border r, g, b, a (f32), optional kPipeSampler*]
+                                  //  max_aniso, compare (kPipeNone = off), border r, g, b, a (f32; u32/i32 for integer
+                                  //  formats and stencil), optional kPipeSampler*]
     kPipeDraw           = 0x0212, // [hdr, prim, first, count, instances, base_instance]
     kPipeDrawIndexed    = 0x0213, // [hdr, prim, first_index, count, base_vertex (i32), instances, base_instance,
                                   //  optional min_index, max_index: the index values used, before base_vertex]
@@ -534,6 +537,7 @@ constexpr uint32_t kPipeFeat2HelperInput = 1u << 17;     // Sem::kHelper
 constexpr uint32_t kPipeFeat2FloatExchange = 1u << 18;   // kAtomImg with AtomOp::kXchg on images of kR32Float
 constexpr uint32_t kPipeFeat2Doubles = 1u << 19;         // shader ops of class kD except kDFma
 constexpr uint32_t kPipeFeat2DoubleFma = 1u << 20;       // shader::Op::kDFma, rounded once; only with kPipeFeat2Doubles
+constexpr uint32_t kPipeFeat2StencilTarget = 1u << 21;   // kPipeSetTargets with stencil from an image of its own
 
 // Limits of the executing backend; 0 = no fixed limit. Point size and line width are f32 bits.
 struct PipeCaps {

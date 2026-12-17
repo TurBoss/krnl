@@ -179,7 +179,7 @@ struct FbDev {
     void (*hw_sys_unmap)(FbDev* self, uint64_t off) = nullptr;
     uint64_t sys_max_addr = 0; // set by the driver: highest end address of a page for hw_sys_map, 0 = any
     uint64_t sys_reach = 0;    // set by the driver: most bytes for sys_limit, what the GPU can address of them, 0 = any
-    bool pipe_tex_vram = false; // textures in system memory cannot be drawn with: creating one fails instead
+    bool pipe_tex_vram = false; // textures and targets in memory of the server cannot be drawn with: creating one fails instead
     // Brings rectangle (x, y, w, h) of the surface at vram_off up to date for a CPU read; GPU copies stay valid.
     bool (*hw_sync_read)(FbDev* self, uint64_t vram_off, uint32_t x, uint32_t y, uint32_t w, uint32_t h) = nullptr;
     // Copies rectangle (x, y, w, h) of 32-bit texels to dst, tightly packed and in video memory byte order, after all
@@ -271,7 +271,20 @@ struct FbDev {
     // Queued GPU work no longer uses the shader (hw_fence or hw_wait_idle)
     void (*pipe_shader_destroy)(FbDev* self, gpu::pipe::Shader* sh) = nullptr;
     bool (*pipe_draw)(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Draw& draw) = nullptr;
-    // Compute (abi::kPipeFeatCompute in pipe_caps): st.cs with the stage 2 constants and textures, sbuf and img
+    // Optional hardware rasterization with host buffers and shared vertex
+    // processing. Decline only before submission, with no visible writes.
+    enum class RasterResult { kDeclined, kSubmitted, kFailed };
+    RasterResult (*pipe_raster)(FbDev*, const gpu::pipe::State&, const gpu::pipe::Draw&) = nullptr;
+    // A host raster driver may retain native depth tiles between draws.
+    // Resolve overlaps before any other access to the linear host range.
+    bool (*pipe_resolve_host)(FbDev*, uintptr_t start, uint64_t bytes) = nullptr;
+    RasterResult (*pipe_raster_clear)(FbDev*, const gpu::pipe::State&, const gpu::pipe::Clear&) = nullptr;
+    // Compute (abi::kPipeFeatCompute in pipe_caps): st.cs with the stage 2 constants and textures, sbuf and img.
+    // Compute-only drivers can opt into CPU addresses in Mem (as in the software pipe).
+    // A graphics driver that loses pipe_draw must never receive those addresses as VRAM offsets.
+    bool pipe_compute_host = false;
+    // Reject unsupported bindings before submission. A failed dispatch itself must never be replayed.
+    bool (*pipe_dispatch_supported)(FbDev* self, const gpu::pipe::State& st, const gpu::pipe::Dispatch& d) = nullptr;
     bool (*pipe_dispatch)(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Dispatch& d) = nullptr;
     // Optional: false when the driver cannot execute this resolved draw; gpu-srv then runs it in software
     // (same conditions as the per-shader fallback). A pipe_draw it accepted right before comes with Draw::supported.
@@ -341,6 +354,8 @@ struct FbDev {
     // needed. One view at a time; false: no view now, gpu-srv copies through a linear BO.
     bool (*color_cpu_begin)(FbDev* self, const ColorSurf& s, const gpu::pipe::Rect& r, bool keep, CpuRows& out) = nullptr;
     void (*color_cpu_end)(FbDev* self, const ColorSurf& s, const gpu::pipe::Rect& r, bool written) = nullptr;
+    // Optional: pixels of r to rows of the CPU that are `pitch` apart, for large reads. False: through a view.
+    bool (*color_read)(FbDev* self, const ColorSurf& s, const gpu::pipe::Rect& r, uint8_t* out, uint32_t pitch) = nullptr;
     // Optional: the 2D engine, if dst or src is tiled; queued in order with other work. Copies handle overlap like memmove
     // or refuse it. False leaves dst alone: not this operation on these surfaces, the pipe takes it.
     bool (*color_2d)(FbDev* self, const ColorOp& op) = nullptr;
@@ -382,6 +397,7 @@ FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_ati_radeon_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_amd_r300_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_amd_r600_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_amd_rdna_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_amd_gcn_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_nv_fermi_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_nv_tesla_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);

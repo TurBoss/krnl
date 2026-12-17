@@ -644,7 +644,7 @@ void emit_raster(Batch& b, const DrawSetup& s, const eu::Program& last) {
     c.FrontWinding = front, c.CullMode = cull;
     c.APIMode = s.rs.flags & abi::kPipeRsClipHalfZ ? T3DSTATE_CLIP::APIMODE_D3D : T3DSTATE_CLIP::APIMODE_OGL;
     c.ViewportXYClipTestEnable = !points_or_lines(s), c.ViewportZClipTestEnable = !(s.rs.flags & abi::kPipeRsDepthClamp);
-    c.MinimumPointWidth = 0.125f, c.MaximumPointWidth = kMaxPointSize;
+    c.MinimumPointWidth = kMinPointSize, c.MaximumPointWidth = kMaxPointSize;
     c.UserClipDistanceClipTestEnableBitmask = s.rs.clip_mask & last.clip_mask;
     c.UserClipDistanceCullTestEnableBitmask = last.cull_mask;
     c.NonPerspectiveBarycentricEnable = (fs.bary_mask & kBaryNonPersp) != 0;
@@ -729,7 +729,7 @@ bool emit_pixel(Device& d, Batch& b, const DrawSetup& s, const StageState& st, c
     put_cmd(b, wm);
 
     T3DSTATE_SAMPLE_MASK sm;
-    sm.SampleMask = s.samples > 1 ? s.ms.mask & ((1u << s.samples) - 1) : 1;
+    sm.SampleMask = s.ms.mask & ((1u << s.samples) - 1);
     put_cmd(b, sm);
     T3DSTATE_PS x;
     x.KernelStartPointer0 = s.fs->ksp, x.BindingTableEntryCount = st.nbt, x.SamplerCount = sampler_count(st.nsamp);

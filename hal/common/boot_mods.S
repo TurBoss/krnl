@@ -23,13 +23,6 @@ g_mod_blk_srv_start:
 g_mod_blk_srv_end:
 
 .balign 16
-.global g_mod_fs_srv_start
-.global g_mod_fs_srv_end
-g_mod_fs_srv_start:
-    .incbin "fs-srv.elf"
-g_mod_fs_srv_end:
-
-.balign 16
 .global g_mod_net_srv_start
 .global g_mod_net_srv_end
 g_mod_net_srv_start:

@@ -186,7 +186,10 @@ fb::FbDev* fb::probe_fb(abi::IoRing&) {
     d.hw_wait_idle = [](fb::FbDev*) { g_done = g_token.load(); };
     d.hw_rest = [](fb::FbDev*) { return g_done >= g_token; };
     d.hw_fence = [](fb::FbDev*) -> uint64_t { return ++g_token; };
-    d.hw_fence_passed = [](fb::FbDev*, uint64_t token) { return token <= g_done; };
+    d.hw_fence_passed = [](fb::FbDev*, uint64_t token) { // finishes work when somebody asks
+        if (token > g_done) g_done = token;
+        return true;
+    };
     d.hw_work = [](fb::FbDev*, uint32_t n, fb::GpuWork& w) { return !n && (w = g_engine, true); };
     d.pipe_draw = [](fb::FbDev*, gpu::pipe::State&, const gpu::pipe::Draw&) { return false; };
     d.pipe_copy = [](fb::FbDev*, uint64_t to, uint64_t from, uint64_t n) {

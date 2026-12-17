@@ -19,7 +19,7 @@ using abi::wr_le64;
 
 inline void p9_mb() {
 #if defined(__x86_64__) || defined(__i386__)
-    asm volatile("mfence" ::: "memory");
+    __atomic_thread_fence(__ATOMIC_SEQ_CST); // no mfence before SSE2
 #elif defined(__aarch64__)
     asm volatile("dsb sy" ::: "memory");
 #elif defined(__riscv)

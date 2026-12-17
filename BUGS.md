@@ -28,6 +28,11 @@ Severity: **C** = critical (reachable from an unprivileged task), **H** = high,
 - **Kernel copies and lazy pages**: `copy_to_user` and `copy_from_user` fail on not-yet-faulted
   `kMapLazy` pages, so buffers passed to syscalls must be mapped eagerly (the user heap is).
 - **VMA limit**: `kMaxVmasPerTask` is a fixed 32 entries per task.
+- **Programs that a driver refuses**: libGL links a program before the driver compiles it, and the command that sends it has
+  no answer. A shader beyond a limit of the driver, such as a loop longer than a jump reaches on Intel Gen6 and Gen7.5, links
+  without an error, and its draws or dispatches fail with a line in the driver's log. The link should fail with that text in
+  the info log (GL 4.6 section 7.3). Idea: compile at link time through a request that returns the result and the message.
+  Variants that depend on later state can still fail at the draw.
 
 ---
 
@@ -119,8 +124,8 @@ Severity: **C** = critical (reachable from an unprivileged task), **H** = high,
 - `handle_prefix_meta_op` (unlink/stat/mkdir, `kern/main.cc:1338`) and
   `handle_rename` (`kern/main.cc:1413`) ignore binds, whiteouts and
   `private_ns`; unlink/stat/mkdir also ignore cwd.
-- Absolute paths are not normalized (`kern/main.cc:1126`): `/fs/./x` escapes a
-  whiteout on `/fs/x`; `..` components are passed to servers.
+- Absolute paths are not normalized (`kern/main.cc:1126`): `/ext2/./x` escapes a
+  whiteout on `/ext2/x`; `..` components are passed to servers.
 
 ### H4. Open mode bypass via resubmission
 - Blocked `kOpen` completes on resubmit with the *new* SQE's `op_flags`
@@ -187,6 +192,18 @@ Severity: **C** = critical (reachable from an unprivileged task), **H** = high,
 - `aspace_destroy` scans 48 TLB entries while `tlb_init` uses 64 (R10000)
   (`hal/mips64/sgi-ip32/hal.cc:175`); ASID reused without flush → new process can
   reach the previous owner's freed frames.
+
+### H11. ext2-srv ignores permission bits on open (separate change)
+- `fs/ext2-srv/main.cc` only refuses writes to a regular file without any write bit; owner, group
+  and other bits against `client_uid`/`client_gid` are not checked, so uid 1000 reads a root file
+  with mode 0600. KPFS had this check and the `uid_perm` self-test (uid 1000: 0600 file → EPERM,
+  0644 file read OK and write EPERM); both went with KPFS. Add the check to the open path of
+  ext2-srv and bring the test back on `/ext2/tmp`.
+
+### H12. No file locks
+- KPFS had the only advisory locks (`flock` through `/fs/ctl`); nothing else implements them and no
+  program in the tree uses them now. A future `flock()`/`fcntl(F_SETLK)` has to fail with
+  `ENOLCK` (or `ENOSYS`) on servers without locks, never report a lock it does not hold.
 
 ---
 
@@ -539,6 +556,9 @@ GPU memory corruption equals physical memory access.
   single-level 64-byte-pitch 2D textures; everything else runs in software per draw. Code generator items marked UNVERIFIED in
   `docs/nv-tesla-3d.md` Part S (exit/join flags, quadop operand order, min/max NaN) have only the
   fixed-function programs as hardware coverage.
+- `/dev/fb0/ctl` is written anew for every read. If a number gets a digit longer between two reads of one open file, the
+  second part starts at the wrong byte and a value is wrong (seen: `draw_sw=00`). A copy of the text per open file would
+  fix it. Open.
 
 ## Design
 

@@ -523,7 +523,7 @@ void sample_lane(const TexUnit& u, bool rect, const float c[3], const int8_t off
     }
 }
 
-// Integer formats: nearest texel of the nearest level; the border colour converts to integers.
+// Integer formats: nearest texel of the nearest level; the border colour has their bits.
 void sample_lane_i(const TexUnit& u, bool rect, const float c[3], const int8_t off[3], uint32_t layer, float lam, uint32_t out[4]) {
     const pipe::Sampler& s = u.samp;
     uint32_t l = u.base_level;
@@ -544,8 +544,7 @@ void sample_lane_i(const TexUnit& u, bool rect, const float c[3], const int8_t o
         i[k] = static_cast<int32_t>(fm::floor(x)) + off[k];
         if (!u.cube) i[k] = wrap(i[k], n[k], u.wrap[k]);
         if (i[k] < 0 && !u.cube) {
-            const bool sgn = pipe::fmt_info(u.tex.fmt).kind == pipe::kSint;
-            for (int m = 0; m < 4; ++m) out[m] = sgn ? static_cast<uint32_t>(f2i(s.border[m])) : f2u(s.border[m]);
+            for (uint32_t m = 0, n = pipe::fmt_info(u.tex.fmt).comps; m < n; ++m) __builtin_memcpy(&out[m], &s.border[m], 4);
             return;
         }
     }
@@ -691,7 +690,8 @@ void tex_sample(void* stage, const TexReq& q) {
     const Target ti = target_info(q.target);
     Reg& o = *q.dst;
     if (q.op == Op::kTxs) return tex_size(u, ti, q.target, q);
-    if (!u.ok || shader::is_ms(q.target) != (u.tex.samples > 1)) {
+    const bool ms = u.tex.target == abi::PipeTexTarget::k2DMS || u.tex.target == abi::PipeTexTarget::k2DMSArray;
+    if (!u.ok || shader::is_ms(q.target) != (ms || u.tex.samples > 1)) {
         const float v[4] = {0.0f, 0.0f, 0.0f, 1.0f};
         for (uint32_t l = 0; l < kLanes; ++l) write_lane(o, l, v, nullptr, q.ret);
         return;

@@ -306,7 +306,21 @@ bool Aml::unit(Obj& f, uint64_t byte, uint32_t bytes, bool write, uint64_t* v) {
         addr += fn;
     }
     if (r.args != kSystemMemory && bytes > 4) return fail("access size");
-    return m_.access(m_.ctx, static_cast<Space>(r.args), addr, bytes, write, v) || fail("region access");
+    return m_.access(m_.ctx, static_cast<Space>(r.args), addr, bytes, write, v) || refused(static_cast<Space>(r.args), addr, write);
+}
+
+// Names the access in the error: space, direction and address, "io w 4d0"
+bool Aml::refused(Space space, uint64_t addr, bool write) {
+    if (err_) return false;
+    const char* const s = space == kSystemMemory ? "mem" : space == kSystemIo ? "io" : space == kPciConfig ? "pci" : space == kEmbeddedControl ? "ec" : "space";
+    size_t n = 0;
+    while (s[n]) err_name_[n] = s[n], ++n;
+    err_name_[n++] = ' ', err_name_[n++] = write ? 'w' : 'r', err_name_[n++] = ' ';
+    uint32_t digits = 1;
+    while (digits < 16 && addr >> (4 * digits)) ++digits;
+    while (digits--) err_name_[n++] = "0123456789abcdef"[addr >> (4 * digits) & 15];
+    err_name_[n] = 0;
+    return fail("region access");
 }
 
 // segment << 32 | bus << 24 | device << 19 | function << 16 of the PCI function that scope belongs to.
@@ -333,7 +347,7 @@ bool Aml::pci_address(const Node* scope, uint64_t* addr) {
         (void)number(chain.back(), "_ADR", &adr);
         chain.pop();
         fn = seg << 32 | (bus & 0xFF) << 24 | (adr >> 16 & 31) << 19 | (adr & 7) << 16;
-        if (!chain.empty() && !m_.access(m_.ctx, kPciConfig, fn + 0x19, 1, false, &bus)) return fail("region access"); // secondary bus
+        if (!chain.empty() && !m_.access(m_.ctx, kPciConfig, fn + 0x19, 1, false, &bus)) return refused(kPciConfig, fn + 0x19, false); // secondary bus
     }
     *addr = fn;
     return !err_;

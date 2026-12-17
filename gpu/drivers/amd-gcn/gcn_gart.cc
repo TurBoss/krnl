@@ -1,4 +1,5 @@
-// AMD GCN GART: VM context 0 maps system pages for BOs that video memory has no room for (hw_sys_take/give)
+// AMD GCN GART: VM context 0 maps system pages for BOs that video memory has no room for (hw_sys_take/give) and the
+// pages of shared buffers (hw_sys_map/unmap)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -43,14 +44,26 @@ void gart_flush(const GcnDev* d) {
 void map_drop(GcnDev* d, const GcnSysMap& m) {
     for (uint64_t at = 0u; at < m.size; at += kPage) pte_set(d, m.off + at, 0u);
     gart_flush(d);
-    if (m.cpu) gcn_dma_free(d, m.handle);
+    if (m.cpu && !m.shared) gcn_dma_free(d, m.handle);
     d->gart_heap->release(m.off, m.size);
+}
+
+size_t map_find(const GcnDev* d, uint64_t off) {
+    size_t i = 0u;
+    while (i < d->sys_maps.size() && d->sys_maps[i].off != off) ++i;
+    return i;
+}
+
+void map_erase(GcnDev* d, size_t i) {
+    map_drop(d, d->sys_maps[i]);
+    d->sys_maps[i] = d->sys_maps.back();
+    d->sys_maps.pop();
 }
 
 bool sys_take(FbDev* self, uint64_t bytes, uint64_t& off, uint8_t*& cpu) {
     GcnDev* d = reinterpret_cast<GcnDev*>(self);
     const uint64_t size = (bytes + kPage - 1u) & ~(kPage - 1u);
-    if (!d->gart_heap || !size || size > d->gart_bytes || d->sys_bytes + size > self->sys_limit) return false;
+    if (!d->gart_heap || !size || size > d->gart_bytes || self->sys_used + size > self->sys_limit) return false;
     const uint32_t pages = static_cast<uint32_t>(size / kPage);
     gpu::Vec<uint64_t> bus;
     if (!bus.resize(pages)) return false;
@@ -65,7 +78,7 @@ bool sys_take(FbDev* self, uint64_t bytes, uint64_t& off, uint8_t*& cpu) {
     }
     if (!ok || !d->sys_maps.push(m)) return map_drop(d, m), false;
     gart_flush(d);
-    d->sys_bytes += size;
+    self->sys_used += size;
     off = m.off, cpu = m.cpu;
     return true;
 }
@@ -73,14 +86,37 @@ bool sys_take(FbDev* self, uint64_t bytes, uint64_t& off, uint8_t*& cpu) {
 // gpu-srv gives it back once no GPU work uses it
 void sys_give(FbDev* self, uint64_t off) {
     GcnDev* d = reinterpret_cast<GcnDev*>(self);
-    for (size_t i = 0u; i < d->sys_maps.size(); ++i) {
-        if (d->sys_maps[i].off != off) continue;
-        d->sys_bytes -= d->sys_maps[i].size;
-        map_drop(d, d->sys_maps[i]);
-        d->sys_maps[i] = d->sys_maps.back();
-        d->sys_maps.pop();
-        return;
+    const size_t i = map_find(d, off);
+    if (i == d->sys_maps.size() || d->sys_maps[i].shared) return;
+    self->sys_used -= d->sys_maps[i].size;
+    map_erase(d, i);
+}
+
+// Pages of a shared buffer, `page` bytes each (a CPU page of 8 KiB takes two entries); gpu-srv counts them
+bool sys_map(FbDev* self, const uint64_t* bus, uint32_t count, uint32_t page, uint8_t* cpu, uint64_t& off) {
+    GcnDev* d = reinterpret_cast<GcnDev*>(self);
+    const uint64_t size = uint64_t{count} * page;
+    if (!d->gart_heap || !size || page % kPage || size > d->gart_bytes) return false;
+    GcnSysMap m;
+    m.size = size, m.cpu = cpu, m.shared = true, m.off = d->gart_heap->alloc(size, kPage);
+    if (!m.off) return false;
+    bool ok = true;
+    for (uint64_t at = 0u; ok && at < size; at += kPage) {
+        const uint64_t a = bus[at / page] + at % page;
+        ok = bus[at / page] && !(a & (kPage - 1u)) && a < kMcLimit;
+        if (ok) pte_set(d, m.off + at, a | kGcnPteSys);
     }
+    if (!ok || !d->sys_maps.push(m)) return map_drop(d, m), false;
+    gart_flush(d);
+    off = m.off;
+    return true;
+}
+
+// Called once the fence of the last work that used it passed
+void sys_unmap(FbDev* self, uint64_t off) {
+    GcnDev* d = reinterpret_cast<GcnDev*>(self);
+    const size_t i = map_find(d, off);
+    if (i < d->sys_maps.size() && d->sys_maps[i].shared) map_erase(d, i);
 }
 
 void gart_program(const GcnDev* d, uint64_t start) {
@@ -107,8 +143,29 @@ void gart_program(const GcnDev* d, uint64_t start) {
 
 } // namespace
 
+// SH_MEM_* are per VMID (SRBM_GFX_CNTL.VMID): ALIGNMENT_MODE UNALIGNED, APE1 UC and off; VMID 0 MTYPE NC (CIK), UC (VI)
+void gcn_sh_mem_init(GcnDev* d) {
+    for (uint32_t vmid = 0u; vmid < 16u; ++vmid) {
+        const uint32_t mtype = vmid == 0u && d->gen == GcnGen::kVi ? 3u : 1u;
+        wr(d, kRegSrbmGfxCntl, vmid << 4);
+        wr(d, kRegShMemConfig, 3u << 2 | mtype << 4 | 3u << 7);
+        wr(d, kRegShMemApe1Base, 1u); // above LIMIT: no APE1
+        wr(d, kRegShMemApe1Limit, 0u);
+        wr(d, kRegShMemBases, 0u);
+    }
+    wr(d, kRegSrbmGfxCntl, 0u);
+}
+
+// Firmware leaves AGP 0..0 live: MC [0, 4 MiB) would reach host RAM 0..4 MiB; BOT above TOP closes it.
+// Misses of the system aperture went to VRAM offset 0 (the scanout), now to a reserved page as amdgpu's mem_scratch
+void gcn_mc_apertures(GcnDev* d) {
+    wr(d, kRegMcVmAgpBase, 0u), wr(d, kRegMcVmAgpTop, 0u), wr(d, kRegMcVmAgpBot, 0x3FFFFu);
+    if (d->mc_default_off) wr(d, kRegMcVmSysAperDefault, static_cast<uint32_t>((d->vram_mc_base + d->mc_default_off) >> 12));
+}
+
 const char* gcn_gart_init(GcnDev* d, uint64_t want) {
     if (d->gart_heap) return nullptr;
+    gcn_mc_apertures(d);
     const uint32_t fb_loc = rd(d, kRegMcVmFbLocation);
     if (!d->base.pixels || !fb_loc || fb_loc == ~0u) return "no FB location";
     const uint64_t fb_end = uint64_t{(fb_loc >> 16) + 1u} << 24;
@@ -118,9 +175,6 @@ const char* gcn_gart_init(GcnDev* d, uint64_t want) {
     bytes &= ~(kGartAlign - 1u);
     if (!bytes) return "no system memory for the GART";
     uint64_t start = ((ap_end > fb_end ? ap_end : fb_end) + kGartAlign - 1u) & ~(kGartAlign - 1u);
-    const uint32_t agp_bot = rd(d, kRegMcVmAgpBot), agp_top = rd(d, kRegMcVmAgpTop);
-    const uint64_t agp_lo = uint64_t{agp_bot} << 22, agp_end = (uint64_t{agp_top} + 1u) << 22;
-    if (agp_bot <= agp_top && start < agp_end && start + bytes > agp_lo) start = agp_end;
     if (start + bytes > kMcLimit) return "MC address space";
     uint64_t dummy = 0u;
     uint32_t dh = 0u;
@@ -141,6 +195,8 @@ const char* gcn_gart_init(GcnDev* d, uint64_t want) {
     gcn_hdp_flush(d);
     gart_program(d, start);
     d->base.hw_sys_take = sys_take, d->base.hw_sys_give = sys_give;
+    d->base.hw_sys_map = sys_map, d->base.hw_sys_unmap = sys_unmap;
+    d->base.sys_max_addr = kMcLimit, d->base.sys_reach = bytes;
     return nullptr;
 }
 
@@ -153,11 +209,23 @@ volatile uint8_t* gcn_mem_cpu(const GcnDev* d, uint64_t off, uint64_t bytes) {
     return nullptr;
 }
 
+bool gcn_mem_sys(const GcnDev* d, uint64_t off, uint64_t bytes) {
+    return bytes && !(off <= d->base.vram_bytes && bytes <= d->base.vram_bytes - off) && gcn_mem_gpu(d, off, bytes);
+}
+
 bool gcn_mem_gpu(const GcnDev* d, uint64_t off, uint64_t bytes) {
     if (off <= d->base.vram_bytes && bytes <= d->base.vram_bytes - off) return true;
     for (const GcnSysMap& m : d->sys_maps)
         if (off >= m.off && off - m.off <= m.size && bytes <= m.size - (off - m.off)) return true;
     return false;
+}
+
+// CP DMA reads system pages through L2, which may hold what the CPU has changed since
+bool gcn_sys_read_sync(GcnDev* d, uint64_t off, uint64_t bytes) {
+    if (!gcn_mem_sys(d, off, bytes)) return true;
+    if (!gcn_ring_wait_space(d, 8u)) return false;
+    gcn_emit_cache_sync(d, kCoherTcActionEna | kCoherTcl1ActionEna | (d->gen == GcnGen::kVi ? kCoherTcWbActionEna : 0u));
+    return true;
 }
 
 } // namespace fb::gcn

@@ -19,7 +19,7 @@
 
 namespace {
 
-constexpr char kFile[] = "/fs/threads.txt", kProgram[] = "/fs/bin/hello";
+constexpr char kFile[] = "/ext2/tmp/threads.txt", kProgram[] = "/boot/hello";
 int g_bad = 0;
 
 bool check(bool ok, const char* what, long value = 0) {
@@ -226,7 +226,7 @@ constexpr int kLines = 512;
 
 void* open_file(void*) {
     g_fd = open(kFile, O_RDONLY);
-    return chdir("/fs") == 0 ? nullptr : result(1);
+    return chdir("/ext2/tmp") == 0 ? nullptr : result(1);
 }
 
 void* read_file(void*) {
@@ -251,7 +251,7 @@ void test_files() {
     check(Group(1, open_file).join() == 0 && g_fd >= 0, "file opened by a thread", errno);
     char where[32] = "";
     getcwd(where, sizeof(where));
-    check(strcmp(where, "/fs") == 0, "working directory set by a thread");
+    check(strcmp(where, "/ext2/tmp") == 0, "working directory set by a thread");
     chdir("/");
     const uintptr_t sum = Group(4, read_file).join();
     check(sum == static_cast<uintptr_t>(kLines) * (kLines - 1) / 2, "concurrent reads", static_cast<long>(sum));

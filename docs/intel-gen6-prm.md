@@ -55,6 +55,9 @@ shading pass glsuite and vksuite on the MacBook Air (`8086:0116`).
 | Before the VS takes URB space of the GS: a split without GS entries and a dummy draw | V2P1 1.4.7 | `emit_gs_fence()` |
 | After the graphics voltage was 0 (power up, S3, S4), before all other draws: one point with a null target and a depth test that always passes (BK83, BJ84) | V2P1 chapter 8 | `power_up60()`, sent by `request_batch()` |
 | The size of buffer textures comes from the driver, as `resinfo` returns 1 for them | V4P1 2.12 | `kTexSizes`, `push_data()` |
+| Fence registers keep their values over a reset of the engines, "unless a full chipset reset is performed" | V1P2 | `fences_clear()` when the driver stops, and at the start |
+| Tile formats: blitter "Linear and X-Major only", display no Y, sampler and render engine all, "TileY is the fastest" | V1P2 4.5.5 | `color_layout_hook()`, `tiles_2d()` |
+| Formats of 128 bits "cannot be Tiled Y when used as render targets" | V4P1, formats | `HwCaps::max_tiled_bytes` |
 | One kernel when the program runs for samples; with a mask only 16 lanes; with computed depth of pixels only 8 | V2P1 7.7.1, V4P1 3.9.9.2.1 | `emit_pixel()`, `compile_fragment()` |
 
 **Sample shading.** With MSDISPMODE_PERSAMPLE a thread of 16 lanes has the four samples of one subspan, one of 8 lanes two of them from the
@@ -153,12 +156,12 @@ surface messages, byte scattered, scratch block, memory fence.
 
 | Question | Manual | Driver | Gap |
 |---|---|---|---|
-| Which stages may write | No restriction by stage found [inference from absence]. 3.3: "Prior to End of Thread with a URB_WRITE, the kernel must ensure all writes are complete by sending the final write as a committed write for all non-pixel shaders". V2P1 4.5 lists for the GS "data written to memory buffers via the DataPort" | compute only; stage.cc returns "stores of fragment shaders on this hardware generation" | **missing in VS, GS, PS** |
-| Atomics | 3.9.8: add, sub, inc, dec, min, max, signed min and max, exchange, compare and exchange, and, or, xor; 8 lanes; 32 bit | compute only | no float, no 64 bit in hardware |
+| Which stages may write | No restriction by stage found [inference from absence]. 3.3: "Prior to End of Thread with a URB_WRITE, the kernel must ensure all writes are complete by sending the final write as a committed write for all non-pixel shaders". V2P1 4.5 lists for the GS "data written to memory buffers via the DataPort" | compute and fragment shaders, no capability offers the latter yet | VS and GS: no extension of the HD 3000 needs them, their limits stay 0 |
+| Atomics | 3.9.8: add, sub, inc, dec, min, max, signed min and max, exchange, compare and exchange, and, or, xor; 8 lanes; 32 bit | same stages | no float, no 64 bit in hardware |
 | Ordering | 3.4: in order from the same thread | | no fence message; commit writes do it |
 | Image writes | 3.9.9.2.1: "101: SIMD8_IMAGE_WR: SIMD8 2D/3D Image Write ... [DevSNB Only]"; buffers to 8K elements; one layer per message; pixel shader threads only. From a compute thread it wrote nothing on the HD 3000 | raw writes, packed by the shader | formats converted by hardware possible |
 | Stores below 32 bits | no message | read, modify, write | none |
-| Helper pixels | R1.7 pixel mask, "not a duplicate of the Dispatch Mask"; scattered and atomic messages must use it | g1.7 used on newer generations | same method |
+| Helper pixels | R1.7 pixel mask, "not a duplicate of the Dispatch Mask"; scattered and atomic messages must use it | same | none |
 | Early depth | 7.5.2: on DevSNB+ "always enabled", no bit to turn it off | | see below the table |
 
 **Can the depth test be late?** The early test has no disable bit and is called "only a performance feature". Only a shader with
@@ -176,17 +179,87 @@ Measured on HD 3000 with a probe that offers stores, 1024 pixels with one store 
 | writes its own depth | 1024 | 1024 | 0 |
 | OpenGL asks for | 1024 | 1024 | 1024 |
 
-So the driver has to do this once it offers stores (it does not today, `gfx_stores` is off on Gen6): write the interpolated depth if a
-depth test may fail. If a stencil test may fail, draw twice [inference]: first with the stores alone, without tests and without writes of
-colour, depth and stencil, then with the tests and without the stores. That is no way for shaders whose colour, depth or `discard`
-depends on what a store or an atomic operation returned, or on memory the draw itself writes.
+What the driver does about it. Nothing offers stores in fragment shaders yet:
+
+| Draw | What it takes |
+|---|---|
+| No depth or stencil test that can fail | nothing |
+| `early_fragment_tests` without `discard`, sample mask or alpha to coverage | nothing, as far as measured; the manual does not promise the early test |
+| `early_fragment_tests` with one of these | the tests run in the shader, before the rest of it |
+| Depth test can fail | the shader writes its interpolated depth (`HwCaps::early_rejects`, `write_own_depth()` in gpu/core/shader) |
+| Stencil test can fail | the tests run in the shader, after the rest of it |
+
+- With 4 samples, computed depth has restrictions on the dispatch width per pixel (V2P1 3DSTATE_WM), and the interpolated depth is
+  one value for all samples. Such draws run per sample, which GL 4.6 allows (7.13.1: 1 to N invocations for N covered samples).
+- Computed Depth must be off without a depth buffer (V2P1 3DSTATE_WM).
+- The depth in the payload is the one of the fixed function to the last bit, measured with `dbits` for 24 and 32F bits (see
+  intel-gen6.md). 16 bits are not measured yet.
+
+**Tests in the shader** (`test_fragments()` in gpu/core/shader/fragtest.cc, `shader_tests()` and `bind_tests()` in render_pipe.cc).
+`sendc` is "executed only when all the dependent threads in the TDR register are retired" (V4P2 8.3.45), and the WM "keeps a
+scoreboard of pixels being processed in outstanding PS threads in order to guarantee in-order rasterization results" (V2P1 7.1). So
+overlapping fragments run what follows a data port read sent with `sendc` in the order of their primitives:
+
+- The depth buffer is a raw buffer of the shader and not bound for the fixed function. HiZ is resolved before and invalid afterwards.
+- Stencil in W tiles next to native depth is copied into one buffer with it before the draw, and back after it.
+- With 4 samples the shader runs for each of them. Sample mask and alpha to coverage after the shader are part of the tests.
+- Depth is rounded to floor(z * (2^n - 1) + 0.5). 32 bit floats do not hold that product, so the shader takes z * 2^n, which is
+  exact, in a whole and a fractional part and compares the fraction with z.
+- Without `early_fragment_tests` PS_DEPTH_COUNT should see the fragments that the shader did not discard [inference]. With it the
+  shader counts in memory, as a later `discard` does not change an occlusion query.
+- Such a draw cannot share a batch with others that use the same depth buffer. `shader_tests` in /dev/fb0/ctl counts them.
+
+Measured on HD 3000 with a probe that ran the same tests in hand written shaders. The order was right in all cases, also with 4
+samples per pixel; without `sendc` 27 and 47 texels were wrong. Milliseconds for draws of overlapping triangles:
+
+| Draw | Fixed tests, no store | Store, no test | Store, tests in the shader | The same with `sendc` |
+|---|---|---|---|---|
+| 40 full screen | 6.5 | 70.0 | 94.1 | 93.7 |
+| 20000 of 8 pixels | 4.96 | 6.78 | 12.03 | 11.95 |
+| the same within 128 x 128 | 3.90 | 6.79 | 8.06 | 8.10 |
+| 2000 of 80 pixels | 5.15 | 18.77 | 39.02 | 40.08 |
+
+`test_fragments()` itself has run in the interpreter and in the simulator, but not on hardware yet.
+
+**The stall between draws.** `emit_geometry_stages()` sends a depth stall after 3DSTATE_VS for the constants of the vertex
+shader, with the CS stall and the write that V2P1 1.7.4.1 wants before a depth stall. So no two draws of a batch overlap. The
+manual has no such requirement: neither 3DSTATE_CONSTANT_VS (V2P1 3.2.1.4) nor 3DSTATE_VS mentions a flush or stall. Whether it
+is needed, and for which draws, has to be measured.
+
+**Helper and killed pixels.** The payload has the pixel mask twice. The first one "must not be modified by the Pixel Shader
+kernel"; the copy "can be modified as the pixel shader thread executes in order to turn off pixels based on kill instructions"
+(V2P1, pixel shader payload, R1.7). A flag starts with the copy and loses the killed pixels, writes and atomics run where it is
+set. The shader runs without colour writes too (3DSTATE_WM, Thread Dispatch Enable).
+
+**Barriers.** What the manual says about the caches:
+
+| Passage | Content |
+|---|---|
+| V4P1 3.3 | a write can return a commit; a committed write "cannot be passed by another read or write issued subsequently" |
+| V4P1 3.4 | one thread's reads and writes are in order; software has to order different threads |
+| V2P1 1.7.4.1 bit 12 | Render Target Cache Flush: the render cache is in memory before the synchronization point completes |
+| V2P1 1.7.4.1 bits 10, 4, 3 | texture, address based vertex and constant cache: invalidated "at the top of the pipe i.e. at the parsing time" |
+| V2P1 1.7.4.1 bit 1 | Stall At Pixel Scoreboard: "the render cache is not flushed even if Write Cache Flush Enable bit is set" |
+| V2P1 1.7.4.2.3 bit 20 | the stall waits "until the pipe is completely flushed" and needs another bit, of which bit 12 is one |
+
+What follows from it [inference]:
+
+- `memoryBarrier()` in a shader waits for the commits of the thread's writes. Other threads read them through the same render
+  cache, so `coherent` and `volatile` loads must not go through the sampler or the constant cache.
+- `glMemoryBarrier()` takes two PIPE_CONTROL: one with bits 20 and 12, then one with the read caches that the barrier bits
+  name. In a single one the read caches would be invalid before the writes are in memory. Bit 1 must not be in the first.
+- Between two draws that store to the same buffer without a barrier OpenGL promises no order, so nothing is needed.
+
+What the driver does: a draw that reads or writes a range which an open draw writes starts a batch, whether there was a barrier or
+not. Every batch starts with both PIPE_CONTROL (`emit_base()`), so `glMemoryBarrier()` needs nothing of its own. A pixel shader
+does not wait for its writes at the end, V4P1 3.3 asks for that of "all non-pixel shaders".
 
 ## Compute through the media pipeline (V2P2)
 
 | Feature | Manual | Driver | Gap |
 |---|---|---|---|
 | Threads | V1P1 3.2.1.1: GT2 12 EUs with 5 threads, GT1 6 with 4: 60 and 24 | same | none |
-| Invocations per group | no limit in the manual; the EU has a 32-bit dispatch mask and two 16-bit flag subregisters (V4P2) | threads x 16 = 960 / 384 | **ours** |
+| Invocations per group | no limit in the manual; the EU has a 32-bit dispatch mask and two 16-bit flag subregisters (V4P2) | 1024: several sets of 16 a thread above 960 / 384 | none |
 | Barrier | MEDIA_GATEWAY_STATE 1.7.5: 16 barriers, thread count to 60 | used | none |
 | Shared memory | no field in the interface descriptor (1.7.4) | 64 KB in a buffer | none possible |
 | Dispatch | MEDIA_OBJECT 1.7.7; MEDIA_OBJECT_WALKER 1.7.9 [DevSNB+]: local and global loops, scoreboard | MEDIA_OBJECT for each thread | **walker unused** |
@@ -195,10 +268,9 @@ depends on what a store or an atomic operation returned, or on memory the draw i
 | Indirect dispatch | no command reads the counts | CPU reads them after an idle wait | avoidable, see below the table |
 | Scratch | 1 KB to 12 KB per thread [DevSNB] | own scratch; docs record the field as unusable | manual and measurement differ |
 
-**More than 960 invocations.** Vulkan's minimum of 128 is met on both. GL 4.3 asks for 1024: 18 invocations per thread on GT2, 43 on GT1.
-32 lanes give 1920 and 768, so GT1 would still be short. Running several sets of 16 one after the other in a thread,
-split at the barriers by the compiler, has no such bound and covers GT1 too [inference].
-The docs note "32 lanes are not worth building"; that is a measurement of speed, not of the limit.
+**More than 960 invocations.** GL 4.3 asks for 1024: 18 invocations per thread on GT2, 43 on GT1. 32 lanes give 1920 and 768,
+so GT1 would still be short. The compiler runs several sets of 16 one after the other in a thread, split at the barriers
+(`lower_cs_sets()`).
 
 **Indirect without the CPU** [inference]: a first thread reads the counts and writes a batch with MEDIA_OBJECT, walker or 3DPRIMITIVE commands,
 which the ring starts after a flush. The same serves indirect draws, whose commands libGL reads with the CPU today.
@@ -210,6 +282,7 @@ which the ring starts after a flush. The same serves indirect draws, whose comma
 | Vertex buffers | 33 buffers, 34 elements, pitch to 2048, step rate U32 | offered | none |
 | Instancing, base instance, base vertex | StartInstance and BaseVertex in 3DPRIMITIVE | offered | none |
 | Primitive restart | 2.2.1: only the largest index of the type; "DevSNB: N" for fans, quads, quad strips, polygons, line loops | other cases converted | none |
+| Edge flags | VERTEX_ELEMENT_STATE: "not supported for QUADLIST" | one polygon for each quad, indices by the CPU | none |
 | VUE size | 1.4.7: entry of 1 to 5 rows of 1024 bits | max_vs_rows 10 | none |
 | Constants | 3DSTATE_CONSTANT_*: four buffers, 1 to 3 with "GraphicsAddress[31:5]", buffer 0 by INSTPM; sum at most 32 registers in VS, 64 in GS and PS | copied by the CPU or pulled | **push from GPU memory** |
 | GS limits | 1024 primitives; stream output 3066 vertices per thread (V4P2 2.4.4.1) | 256 vertices | above GL's minimum |
@@ -237,7 +310,7 @@ which the ring starts after a flush. The same serves indirect draws, whose comma
 | Integer division | math INT DIV, quotient and remainder, not in 16 lanes | native |
 | Wide multiply | mach, 32 x 32 to 64 bits through the accumulator | enough for umulExtended |
 | Bit fields | no bfe, bfi, bfrev, fbl, fbh, cbit, addc, subb; lzd exists | all GLSL functions can be emulated |
-| LOG | no precision given. Measured over all mantissas of 15 exponents: 3.02 ulp, and 4.58 for log(); GLSL allows 3 | the exponent and a polynomial: 1.30 and 2.08 ulp. Haswell not measured, try log(2.40562844) |
+| LOG | no precision given. Measured over all mantissas of 15 exponents: 3.02 ulp, and 4.58 for log(); GLSL allows 3 | the exponent and a polynomial: 1.30 and 2.08 ulp. Haswell measured the same way: 0.91 and 1.70 ulp, LOG is used |
 | mad, lrp | float, three sources, align16 | mad native |
 | Denormals | "[DevSNB] Denorms are flushed to sign-preserved zero"; IEEE and ALT mode | flushed |
 | Scratch | 1 KB to 2 MB for each 3D thread | used |

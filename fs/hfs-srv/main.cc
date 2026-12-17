@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "common/mount_args.h"
 #include "abi/endian.h"
 #include "abi/ring.h"
 #include "common/open_files.h"
@@ -109,11 +110,10 @@ bool read_cat_node(abi::IoRing& ring, uint32_t node_idx, uint8_t* out) {
            got == g_hfs.cat_node_size;
 }
 
-bool probe_hfs_dev(abi::IoRing& ring, const char* dev_path) {
+bool probe_hfs_dev(abi::IoRing& ring, int32_t fd) {
     auto close_fd = [&](int32_t f) {
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(f), 0, 0, 0, 121));
     };
-    const int32_t fd = usr::p9_open(ring, dev_path, abi::kOpenRead);
     if (fd < 0) return false;
     g_hfs.blk_fd = fd;
     uint8_t vh[512]{};
@@ -318,25 +318,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         }
     }
 
-    static constexpr const char* kDevs[] = {
-        "/dev/blk0p1", "/dev/blk0p2", "/dev/blk0p3", "/dev/blk0p4",
-        "/dev/blk0p5", "/dev/blk0p6", "/dev/blk0p7", "/dev/blk0p8",
-        "/dev/blk0",
-    };
-    for (const char* dev : kDevs) {
-        if (!probe_hfs_dev(ring, dev)) continue;
-        if (const int32_t ex = usr::claim_device(ring, dev, abi::kOpenRead, g_hfs.blk_fd); ex >= 0) {
-            g_hfs.blk_fd = ex;
-            break;
-        }
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(g_hfs.blk_fd), 0, 0, 0, 121)); // held exclusively (mkfs)
-        g_hfs.blk_fd = -1;
-    }
+    // Serves nothing but the volume that mount names.
+    const usr::MountArgs args(ring);
+    const char* const at = args.at ? args.at : "/hfs";
+    if (!probe_hfs_dev(ring, args.open(ring))) usr::exit(ring, 1);
 
-    static constexpr char kMount[] = "/hfs";
     const int32_t ep = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
-                                                          reinterpret_cast<uintptr_t>(kMount),
-                                                          sizeof(kMount) - 1, abi::kServePrefix | abi::kServeBatch | abi::kServeFiles, 20));
+                                                          reinterpret_cast<uintptr_t>(at),
+                                                          static_cast<uint32_t>(usr::cstr_len(at)), abi::kServePrefix | abi::kServeBatch | abi::kServeFiles, 20));
     (void)ep;
 
     abi::IpcMsg msg{};

@@ -40,8 +40,6 @@ bool select_ops(PipeFmt f, FmtOps& o) {
     }
 }
 
-inline uint32_t mip(uint32_t v, uint32_t l) { return (v >> l) ? v >> l : 1; }
-
 Buf range(uint8_t* vram, uint64_t vram_size, const pipe::Mem& m) {
     Buf b;
     if (!m.size || m.vram >= vram_size) return b;
@@ -53,20 +51,13 @@ Buf range(uint8_t* vram, uint64_t vram_size, const pipe::Mem& m) {
 void init_image(ImgUnit& u, uint8_t* vram, uint64_t vram_size, const pipe::Image& im) {
     u = ImgUnit{};
     const pipe::Texture& t = im.tex;
-    if (!im.bound() || t.driver_layout || t.samples > 1 || !select_ops(t.fmt, u.ops) || im.level >= t.levels) return;
+    pipe::LinearImage view;
+    if (!select_ops(t.fmt, u.ops) || !pipe::linear_image(im, view)) return;
     const Buf all = range(vram, vram_size, t.mem);
-    if (!all.p) return;
-    const bool is3d = t.target == abi::PipeTexTarget::k3D;
-    const uint32_t l = im.level;
-    u.w = mip(t.width, l), u.h = mip(t.height, l);
-    u.d = im.slice ? 1 : is3d ? mip(t.depth ? t.depth : 1, l) : pipe::view_layers(t);
-    const uint64_t off = pipe::linear_offset(t, l, is3d && !im.slice ? 0 : t.first_layer);
-    u.slice = pipe::level_bytes(t.fmt, t.width, t.height, l);
-    u.pitch = u.w * u.ops.bytes;
-    if (t.pitch && t.levels <= 1 && t.target == abi::PipeTexTarget::k2D && t.pitch >= u.pitch)
-        u.slice = uint64_t{t.pitch} * (u.h - 1) + u.pitch, u.pitch = t.pitch;
-    if (!u.d || off > all.size || u.slice * u.d > all.size - off) return;
-    u.base = all.p + off, u.fmt = t.fmt, u.ok = true;
+    if (!all.p || view.offset > all.size || view.slice * view.d > all.size - view.offset) return;
+    u.w = view.w, u.h = view.h, u.d = view.d;
+    u.slice = view.slice, u.pitch = view.pitch;
+    u.base = all.p + view.offset, u.fmt = t.fmt, u.ok = true;
 }
 
 // Texel address of image coordinates (x, y, layer / slice per target), nullptr outside the level
