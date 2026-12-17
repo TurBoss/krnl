@@ -526,7 +526,7 @@ verified.
 - **Ring timeout:** the ring stays down, and 2D/3D acceleration is disabled. Queued work is
   lost and its fences count as reached. gpu_reset reports {ok = false, hung = completed + 1,
   last = fence_seq} (fence_seq is bumped for unfenced work). hw_lost is set until a ring init
-  reaches its fence again; gpu-srv then refuses 3D work (docs/gpu-3d-interface.md, GPU resets).
+  reaches its fence again (gcn_ring.cc: gcn_ring_disable, gcn_ring_up); gpu-srv then refuses 3D work (docs/gpu-3d-interface.md, GPU resets).
 - **Queries:** results that are not collected once the ring is down are kLost, with or without
   waiting.
 - **Open:** no GRBM/SRBM soft reset and CP restart after a timeout (amdgpu gfx_v*_soft_reset).
