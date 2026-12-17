@@ -1532,7 +1532,7 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
             const uint32_t z24_s8 = arg(2);
             const uint32_t cmask  = arg(3);
             if (resolve_surface(dev, arg(1), &zbuf, cctx.file) && zbuf.bpp == 32u) {
-                if (!(g_hw3d_enabled && zbuf.is_vram && dev->hw_clear_z24s8 &&
+                if (!(g_hw3d_enabled && zbuf.is_vram && zbuf.vram_off < dev->vram_bytes && dev->hw_clear_z24s8 &&
                       dev->hw_clear_z24s8(dev, zbuf.vram_off, zbuf.stride, zbuf.width, zbuf.height, z24_s8, cmask))) {
                     const uint32_t wmask = ((cmask & 1u) ? 0x00FFFFFFu : 0u) | ((cmask & 2u) ? 0xFF000000u : 0u);
                     if (wmask != 0u && zbuf.pixels) {
@@ -1806,6 +1806,7 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
     } else if (home != BoHome::kShm) {
         uint64_t off = 0, va = 0;
         bool front_taken = false;
+        const bool depth = hinted && !pipe_bo && (req.flags & (abi::kGemFlagDepth | abi::kGemFlagDepth24S8));
         const bool plain_color = want_vram && hinted && fmt != abi::Fmt2d::kNative && mip_levels == 1;
         const auto warn_full = [&](uint64_t n) {
             static bool warned = false;
@@ -1833,7 +1834,7 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
             gpusrv::vram_zero(dev, off, aligned);
         } else if (plain_color && !(req.flags & abi::kGemFlagScanout) && color_sys_take(dev, fmt, w, h, req.x, color, off)) {
             place_color(), bo.sys = true, warn_full(bo.alloc_sz);
-        } else if (uint8_t* cpu = nullptr; want_vram && pipe_bo && dev->hw_sys_take && dev->hw_sys_take(dev, aligned, off, cpu)) {
+        } else if (uint8_t* cpu = nullptr; want_vram && (pipe_bo || depth) && dev->hw_sys_take && dev->hw_sys_take(dev, aligned, off, cpu)) {
             warn_full(aligned);
             bo.in_vram = bo.sys = true, bo.alloc = bo.vram_off = off, bo.alloc_sz = aligned;
             bo.pixels = reinterpret_cast<volatile uint32_t*>(cpu);

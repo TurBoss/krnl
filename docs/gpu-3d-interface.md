@@ -514,7 +514,8 @@ flips, even if the firmware's framebuffer is free to be one. Linear stay: 2D sur
 aliases the firmware's framebuffer, and a buffer for which video memory has room in linear rows only.
 
 If video memory is full and the driver has `hw_sys_take`, colour buffers get system pages, with the layout for drawing only: no plane
-reads them, so `shows` is false and flips copy. Without free system pages they are in memory of the server, which the GPU does not reach.
+reads them, so `shows` is false and flips copy. Depth buffers get system pages, too. Without free system pages both are in memory of
+the server, which the GPU does not reach.
 
 Typed textures and depth buffers have their own hooks (`pipe_tex_size`, `pipe_zs_size`, `pipe_tex_write`, `pipe_tex_read`).
 `pipe_tex_copy` copies between such an image and a buffer on the GPU; without it, or where it returns false, the texels go

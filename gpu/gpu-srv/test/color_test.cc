@@ -791,6 +791,8 @@ void full_pool() {
             check(a.flip(x) == 0 && !g_display.tiled && !g_display.off && screen_is(2) && data_is(a, 2), "a flip to system pages copies (off %x)", off);
             check(a.flip(y) == 0 && !g_display.tiled && !g_display.off && screen_is(3), "also that of a target only (off %x)", off), g_off = 0;
         }
+        const GemBo& z = bo(a.make(kW, kH, abi::kGemFlagVram | abi::kGemFlagDepth24S8, abi::kTexUseDepth));
+        check(z.sys && z.in_vram && !z.color.tiling && z.vram_off >= kSysAt, "a depth buffer in system pages");
         a.control("set tile_rt 0");
         const uint32_t n = g_sys_takes, r = a.make(kW, kH, abi::kGemFlagVram, kShown);
         check(g_sys_takes == n && !bo(r).color.tiling && bo(r).pixels, "tile_rt off: rows");
