@@ -406,17 +406,25 @@ bool cb_source(Device& d, uint32_t s, uint32_t b, const P::CBuf& cb, uint64_t& v
 
 namespace {
 
-bool emit_cbufs(Device& d, const P::State& st, const Fb& fb, const Program* const* progs) {
+// c[0] of each stage: the driver words, then the storage buffer table and image info of its program
+bool emit_cbufs(Device& d, const P::State& st, const Fb& fb, const Program* const* progs, const ImgSlot (*img)[kSm20MaxImages],
+                const uint32_t* nimg) {
     PipeCtx& c = ctx(d);
     for (uint32_t s = 0; s < P::kGfxStages; ++s) {
         const Program* p = progs[s];
         if (!p) continue;
-        uint32_t aux[8];
+        uint32_t aux[kAuxBytes / 4] = {};
         aux_words(st, fb, aux);
+        uint32_t n = 8;
+        if (p->sbuf_mask || nimg[s]) {
+            if (!storage_aux(d, *p, st.gfx_sbuf[s], P::kMaxGfxStorageBufs, img[s], nimg[s], aux)) return false;
+            n = storage_aux_words(nimg[s]);
+        }
         const uint64_t aux_va = c.aux.va() + s * kAuxBytes;
-        if (!c.valid || __builtin_memcmp(aux, c.aux_shadow[s], sizeof(aux)) != 0) {
-            cb_data(d, k3d, aux_va, kAuxBytes, 0, aux, 8);
-            __builtin_memcpy(c.aux_shadow[s], aux, sizeof(aux));
+        if (!c.valid || n > c.aux_shadow_n[s] || __builtin_memcmp(aux, c.aux_shadow[s], n * 4) != 0) {
+            cb_data(d, k3d, aux_va, kAuxBytes, 0, aux, n);
+            __builtin_memcpy(c.aux_shadow[s], aux, n * 4);
+            c.aux_shadow_n[s] = n;
         }
         {
             Pb pb(d, 8);
@@ -531,6 +539,15 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
     }
     const Program* progs[P::kGfxStages] = {st.vs ? prog(st.vs) : nullptr, st.fs ? prog(st.fs) : c.null_fs};
     if (!progs[0] || !progs[1] || progs[0]->stage != 0 || progs[1]->stage != 1) return no(d, "program pair");
+    // images: the variants for the bound formats with their slots (fragment: the 3D IMAGE slots)
+    const gpu::shader::Module* irs[P::kGfxStages] = {st.vs_ir, st.fs ? st.fs_ir : nullptr};
+    ImgSlot img[P::kGfxStages][kSm20MaxImages];
+    uint32_t nimg[P::kGfxStages]{};
+    for (uint32_t s = 0; s < P::kGfxStages; ++s) {
+        if (!progs[s]->img_shell) continue;
+        if (!irs[s]) return no(d, "shader IR for images");
+        if (!(progs[s] = image_program(d, progs[s], *irs[s], st.gfx_img[s], P::kMaxGfxImages, img[s], nimg[s]))) return false;
+    }
     if (!dr.count) return no(d, "empty draw");
     if (dr.indexed && (!st.ib.index_bytes || st.ib.index_bytes > 4 || st.ib.index_bytes == 3))
         return no(d, "index size", st.ib.index_bytes);
@@ -552,18 +569,28 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
                 if (overlaps(m, tb.tex.mem)) tex_barrier = true;
         }
 
+    // storage buffers and images rendered into earlier are read after the rendering is done
+    for (uint32_t s = 0; s < P::kGfxStages && !tex_barrier; ++s) {
+        for (uint32_t b = 0; b < P::kMaxGfxStorageBufs; ++b)
+            if (progs[s]->sbuf_mask >> b & 1)
+                for (const P::Mem& m : c.rt_written) tex_barrier |= overlaps(m, st.gfx_sbuf[s][b]);
+        for (uint32_t u = 0; u < P::kMaxGfxImages; ++u)
+            if ((progs[s]->img_units >> u & 1) && st.gfx_img[s][u].bound())
+                for (const P::Mem& m : c.rt_written) tex_barrier |= overlaps(m, st.gfx_img[s][u].tex.mem);
+    }
+
     Fb fb;
     {
         Pb pb(d, 160 + kPipeLeaveWords);
         if (!pb.ok()) return no(d, "push buffer");
-        if (a.code_dirty || c.mem_dirty) pb.sq(k3d, 0x021c, 0x1011);
-        a.code_dirty = false;
-        if (tex_barrier) {
+        if (tex_barrier) { // SERIALIZE first: the cache invalidations below then see the finished writes
             pb.imm(k3d, 0x0110, 0);
             pb.imm(k3d, 0x1338, 0);
             c.rt_written.clear();
             c.tex_dirty = false;
         }
+        if (a.code_dirty || c.mem_dirty) pb.sq(k3d, 0x021c, 0x1011);
+        a.code_dirty = false;
         if (!emit_fb(d, pb, st, fb)) return false;
     }
     a.pipe_state = true;
@@ -575,14 +602,14 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
             !same(&l.scissor, &st.scissor, sizeof(st.scissor)) || (l.rs.flags ^ st.rs.flags) & abi::kPipeRsClipHalfZ)
             emit_viewport(pb, st);
         if (!c.valid || !same(&l.rs, &st.rs, sizeof(st.rs))) emit_raster(pb, st.rs);
-        if (!c.valid || l.rs.clip_mask != st.rs.clip_mask || l.vs != st.vs)
+        if (!c.valid || l.rs.clip_mask != st.rs.clip_mask || c.last_prog[0] != progs[0])
             pb.sq(k3d, 0x1510, st.rs.clip_mask & progs[0]->clip_mask);
         if (!c.valid || l.ncolor != st.ncolor || !same(l.blend, st.blend, sizeof(st.blend)) ||
             !same(l.blend_color, st.blend_color, sizeof(st.blend_color)) || (st.blend[0].dual_source() && l.fs != st.fs))
             emit_blend(pb, st);
         if (!c.valid || !same(&l.ds, &st.ds, sizeof(st.ds)) || l.zs.fmt != st.zs.fmt || l.zs.valid() != st.zs.valid())
             emit_ds(pb, st);
-        if (!c.valid || l.vs != st.vs || l.fs != st.fs) {
+        if (!c.valid || c.last_prog[0] != progs[0] || c.last_prog[1] != progs[1]) {
             const Program &vp = *progs[0], &fp = *progs[1];
             pb.sq(k3d, 0x2040, 0x11, static_cast<uint32_t>(vp.off));
             pb.sq(k3d, 0x204c, vp.gprs);
@@ -593,7 +620,19 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
             pb.sq(k3d, 0x0210, fp.early_z ? 1 : 0);
         }
     }
-    if (!emit_cbufs(d, st, fb, progs)) return false;
+    if (!emit_cbufs(d, st, fb, progs, img, nimg)) return false;
+    if (nimg[1]) { // fragment images in the 3D IMAGE slots, the others unbound (Mesa nvc0_validate_suf)
+        uint32_t w[kSm20MaxImages][6];
+        for (uint32_t k = 0; k < kSm20MaxImages; ++k)
+            for (uint32_t i = 0; i < 6; ++i) w[k][i] = k < nimg[1] ? img[1][k].words[i] : i == 4 ? 0x14000u : 0u;
+        if (!c.valid || !c.img3d_set || !same(w, c.img3d, sizeof(w))) {
+            Pb pb(d, 7 * kSm20MaxImages);
+            if (!pb.ok()) return no(d, "push buffer");
+            for (uint32_t k = 0; k < kSm20MaxImages; ++k) pb.sq(k3d, kImageSlots + 0x20 * k, w[k][0], w[k][1], w[k][2], w[k][3], w[k][4], w[k][5]);
+            __builtin_memcpy(c.img3d, w, sizeof(w));
+            c.img3d_set = true;
+        }
+    }
     {
         Pb pb(d, 8 + 2 * (2 + 2 * kHwUnits));
         if (!pb.ok()) return no(d, "push buffer");
@@ -659,7 +698,10 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
     }
     if (!prims_report(d, c, st, pq, 1)) return false;
     note_written(c, st);
+    // shader stores reach later draws, dispatches and copies after a SERIALIZE and the cache barriers
+    if (progs[0]->stores || progs[1]->stores) c.mem_dirty = c.tex_dirty = c.cp_tex_dirty = true;
     __builtin_memcpy(&c.last, &st, sizeof(st));
+    c.last_prog[0] = progs[0], c.last_prog[1] = progs[1];
     c.valid = c.gr_busy = true;
     return true;
 }
@@ -1168,7 +1210,9 @@ void pipe_leave(Device& d, Pb& pb) {
 void pipe_forget(Device& d, const Program* p) {
     PipeCtx& c = ctx(d);
     // A new program may reuse the address, so a pointer match must not skip SP_START_ID.
-    if (c.last.vs == handle(const_cast<Program*>(p)) || c.last.fs == handle(const_cast<Program*>(p))) c.valid = false;
+    if (c.last.vs == handle(const_cast<Program*>(p)) || c.last.fs == handle(const_cast<Program*>(p)) || c.last_prog[0] == p ||
+        c.last_prog[1] == p)
+        c.valid = false;
 }
 
 // GF100 limits as Mesa's nvc0_screen reports them; units are bounded by TEX_LIMITS (16 per stage).
@@ -1194,6 +1238,11 @@ void pipe_caps(FbDev*, abi::PipeCaps& c) {
     c.features |= abi::kPipeFeatCompute;
     c.max_cs_threads = 1024, c.max_cs_size_x = 1024, c.max_cs_size_y = 1024, c.max_cs_size_z = 64;
     c.max_cs_shared = 48 * 1024, c.max_cs_storage_bufs = kSm20MaxBufs, c.max_cs_images = kSm20MaxImages;
+    // Graphics stages: storage buffers and stores in both (Mesa nvc0: all stages); images through the 3D IMAGE
+    // slots in fragment shaders and through global memory in vertex shaders, eight in each
+    c.features2 |= abi::kPipeFeat2FragmentStores | abi::kPipeFeat2VertexStores | abi::kPipeFeat2FloatExchange;
+    c.max_gfx_storage_bufs = kSm20MaxBufs, c.max_gfx_images = kSm20MaxImages;
+    c.max_storage_range = 1u << 31; // 32-bit offsets in the shader
     c.point_size_gran = c.line_width_gran = fu(0.1f);
 }
 

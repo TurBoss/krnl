@@ -20,7 +20,6 @@ enum : uint32_t {
     cTempAddress = 0x0790, cWarpTempAlloc = 0x07a0, cComputeEnd = 0x0a04, cUnk0a08 = 0x0a08, cCallLimitLog = 0x0d64,
     cWaitForIdle = 0x0110, cTscFlush = 0x1330, cTicFlush = 0x1334, cTexCacheCtl = 0x1338, cTscAddress = 0x155c,
     cTicAddress = 0x1574, cCodeAddress = 0x1608, cCbSize = 0x2380, cCbBind = 0x1694, cFlush = 0x1698,
-    cImage = 0x2700, // IMAGE(i) at 0x20 i, also NVC0_3D_IMAGE(i): address high / low, width, height, format, tile mode
 };
 // FLUSH bits as Mesa names them
 constexpr uint32_t kFlushCode = 0x1, kFlushGlobal = 0x10, kFlushUnk8 = 0x100, kFlushCb = 0x1000;
@@ -62,6 +61,55 @@ bool in_fb(const Device& d, const P::Mem& m, uint64_t bytes) {
 // One grid launch per dispatch: c[0] carries the storage buffer table, c[b + 1] IR constant buffer b. The COMPUTE
 // constant buffer and texture bindings alias the 3D ones (Mesa), so the 3D shadows are dropped afterwards; the
 // launch ends with WAIT_FOR_IDLE so later 3D, copies and CPU reads see its writes.
+// c[0] words a program reads: the driver words and the buffer table, then the info of its images
+uint32_t storage_aux_words(uint32_t nimg) { return (nimg ? kSm20ImgInfo + kSm20ImgInfoStride * nimg : kSm20BufInfo + 16 * kSm20MaxBufs) / 4; }
+
+bool storage_aux(Device& d, const Program& p, const P::Mem* sbuf, uint32_t nsbuf, const ImgSlot* img, uint32_t nimg, uint32_t* aux) {
+    static_assert(kSm20AuxBytes <= kCpAuxBytes && kSm20AuxBytes <= kAuxBytes);
+    if (p.sbuf_mask >> (nsbuf < kSm20MaxBufs ? nsbuf : kSm20MaxBufs)) return nv::no(d, "storage buffer binding");
+    for (uint32_t b = 0; b < kSm20MaxBufs; ++b) { // unbound ones have 0 bytes, so every access is dropped
+        uint32_t* w = aux + (kSm20BufInfo + 16 * b) / 4;
+        w[0] = w[1] = w[2] = w[3] = 0;
+        if (!(p.sbuf_mask >> b & 1) || !sbuf[b].size) continue;
+        const P::Mem& m = sbuf[b];
+        if (!in_fb(d, m, m.size)) return nv::no(d, "storage buffer outside VRAM", b);
+        const uint64_t va = gpu_va(d, kVmBase, m);
+        w[0] = lo(va), w[1] = static_cast<uint32_t>(va >> 32);
+        w[2] = static_cast<uint32_t>((m.size > 0xffffffffu ? 0xffffffffu : m.size) & ~3ull);
+    }
+    for (uint32_t k = 0; k < nimg; ++k) __builtin_memcpy(aux + (kSm20ImgInfo + kSm20ImgInfoStride * k) / 4, img[k].info, kSm20ImgInfoStride);
+    return true;
+}
+
+// Slots of the bound levels and the variant for their formats; the surface slot path cannot store formats
+// without an rt format, the global path (vertex shaders) converts every format itself
+const Program* image_program(Device& d, const Program* p, const gpu::shader::Module& ir, const P::Image* bound, uint32_t units,
+                             ImgSlot* img, uint32_t& nimg) {
+    nimg = 0;
+    if (!p->img_shell) return p;
+    Sm20Image key[32];
+    const bool global = p->stage == 0;
+    for (const gpu::shader::Image& im : ir.images) {
+        if (im.unit >= units) return nv::no(d, "image unit", im.unit), nullptr;
+        const P::Image& b = bound[im.unit];
+        if (!b.bound()) continue;
+        ImgSlot s;
+        if (!in_fb(d, b.tex.mem, b.tex.mem.size) || !img_slot(b, gpu_va(d, kVmBlBase, b.tex.mem), s))
+            return nv::no(d, "storage image", im.unit), nullptr;
+        if (im.writes && s.raw && !global) return nv::no(d, "storage image format without stores", nv::ev(b.tex.fmt)), nullptr;
+        key[im.unit] = s.key;
+    }
+    p = program_variant(d, *const_cast<Program*>(p), ir, key);
+    if (!p) return nv::no(d, "shader for the bound images"), nullptr;
+    for (uint32_t u = 0; u < 32; ++u) {
+        if (!(p->img_units >> u & 1)) continue;
+        if (key[u].fmt.bits[0]) img_slot(bound[u], gpu_va(d, kVmBlBase, bound[u].tex.mem), img[nimg]);
+        else img[nimg].words[4] = 0x14000; // unbound, as Mesa nvc0_validate_suf
+        ++nimg;
+    }
+    return p;
+}
+
 bool pipe_dispatch(FbDev* self, P::State& st, const P::Dispatch& dp) {
     Device& d = dev(self);
     Accel& a = *d.accel;
@@ -71,27 +119,8 @@ bool pipe_dispatch(FbDev* self, P::State& st, const P::Dispatch& dp) {
     // images: slots of the bound levels and the program for their formats
     ImgSlot img[kSm20MaxImages];
     uint32_t nimg = 0;
-    if (p->img_shell) {
-        Sm20Image key[32];
-        for (const gpu::shader::Image& im : st.cs_ir->images) {
-            if (im.unit >= P::kMaxImages) return nv::no(d, "image unit", im.unit);
-            const P::Image& b = st.img[im.unit];
-            if (!b.bound()) continue;
-            ImgSlot s;
-            if (!in_fb(d, b.tex.mem, b.tex.mem.size) || !img_slot(b, gpu_va(d, kVmBlBase, b.tex.mem), s))
-                return nv::no(d, "storage image", im.unit);
-            if (im.writes && s.raw) return nv::no(d, "storage image format without stores", nv::ev(b.tex.fmt));
-            key[im.unit] = s.key;
-        }
-        p = program_variant(d, *prog(st.cs), *st.cs_ir, key);
-        if (!p) return nv::no(d, "compute shader for the bound images");
-        for (uint32_t u = 0; u < 32; ++u) {
-            if (!(p->img_units >> u & 1)) continue;
-            if (key[u].fmt.bits[0]) img_slot(st.img[u], gpu_va(d, kVmBlBase, st.img[u].tex.mem), img[nimg]);
-            else img[nimg].words[4] = 0x14000; // unbound, as Mesa nvc0_validate_suf
-            ++nimg;
-        }
-    }
+    p = image_program(d, p, *st.cs_ir, st.img, P::kMaxImages, img, nimg);
+    if (!p) return false;
     uint32_t g[3] = {dp.groups[0], dp.groups[1], dp.groups[2]};
     if (dp.indirect.size >= 12) {
         if (!in_fb(d, dp.indirect, 12)) return nv::no(d, "indirect dispatch buffer");
@@ -104,22 +133,9 @@ bool pipe_dispatch(FbDev* self, P::State& st, const P::Dispatch& dp) {
     const uint32_t threads = bs[0] * bs[1] * bs[2];
     if (!threads || threads > 1024 || bs[2] > 64) return nv::no(d, "workgroup size", threads);
 
-    // c[0]: storage buffer b at kSm20BufInfo + 16 b; unbound ones have 0 bytes, so every access is dropped
+    // c[0]: storage buffer table and image info
     uint32_t aux[kCpAuxBytes / 4] = {};
-    static_assert(kSm20BufInfo + 16 * kSm20MaxBufs <= kCpAuxBytes);
-    for (uint32_t b = 0; b < kSm20MaxBufs; ++b) {
-        if (!(p->sbuf_mask >> b & 1)) continue;
-        const P::Mem& m = st.sbuf[b];
-        if (!m.size) continue;
-        if (!in_fb(d, m, m.size)) return nv::no(d, "storage buffer outside VRAM", b);
-        const uint64_t va = gpu_va(d, kVmBase, m);
-        uint32_t* w = aux + (kSm20BufInfo + 16 * b) / 4;
-        w[0] = lo(va), w[1] = static_cast<uint32_t>(va >> 32);
-        w[2] = static_cast<uint32_t>((m.size > 0xffffffffu ? 0xffffffffu : m.size) & ~3ull);
-    }
-    if (p->sbuf_mask >> kSm20MaxBufs) return nv::no(d, "storage buffer binding");
-    static_assert(kSm20ImgInfo + kSm20ImgInfoStride * kSm20MaxImages <= kCpAuxBytes);
-    for (uint32_t k = 0; k < nimg; ++k) __builtin_memcpy(aux + (kSm20ImgInfo + kSm20ImgInfoStride * k) / 4, img[k].info, kSm20ImgInfoStride);
+    if (!storage_aux(d, *p, st.sbuf, P::kMaxStorageBufs, img, nimg, aux)) return false;
 
     // textures first: entries may wait on fences
     uint32_t tic[kHwUnits]{}, tex_mask = 0;
@@ -134,7 +150,7 @@ bool pipe_dispatch(FbDev* self, P::State& st, const P::Dispatch& dp) {
     }
     serialize_if_busy(d); // 3D results are inputs
     const uint64_t aux_va = c.cp_aux.va();
-    cb_data(d, kCp, aux_va, kCpAuxBytes, 0, aux, (nimg ? kSm20ImgInfo + kSm20ImgInfoStride * nimg : kSm20BufInfo + 16 * kSm20MaxBufs) / 4);
+    cb_data(d, kCp, aux_va, kCpAuxBytes, 0, aux, storage_aux_words(nimg));
     uint64_t cb_va[kCbUser]{};
     uint32_t cb_size[kCbUser]{};
     for (uint32_t b = 0; b < P::kMaxCbufs; ++b) {
@@ -156,10 +172,10 @@ bool pipe_dispatch(FbDev* self, P::State& st, const P::Dispatch& dp) {
             }
         if (nimg) { // the 3D slots alias these: both are cleared first (Mesa nvc0_compute_validate_surfaces)
             for (uint32_t k = 0; k < kSm20MaxImages; ++k) {
-                pb.sq(k3d, cImage + 0x20 * k, 0, 0, 0, 0, 0x14000, 0);
+                pb.sq(k3d, kImageSlots + 0x20 * k, 0, 0, 0, 0, 0x14000, 0);
                 const uint32_t* w = k < nimg ? img[k].words : nullptr;
-                if (w) pb.sq(kCp, cImage + 0x20 * k, w[0], w[1], w[2], w[3], w[4], w[5]);
-                else pb.sq(kCp, cImage + 0x20 * k, 0, 0, 0, 0, 0x14000, 0);
+                if (w) pb.sq(kCp, kImageSlots + 0x20 * k, w[0], w[1], w[2], w[3], w[4], w[5]);
+                else pb.sq(kCp, kImageSlots + 0x20 * k, 0, 0, 0, 0, 0x14000, 0);
             }
         }
         if (tex_written) pb.sq(kCp, cTicFlush, 0), pb.sq(kCp, cTscFlush, 0);

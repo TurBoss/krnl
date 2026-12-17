@@ -95,7 +95,7 @@ inline bool img_slot(const P::Image& im, uint64_t va, ImgSlot& s) {
         return false;
     Level lv;
     const Layout ly = tex_layout(t, im.level, &lv);
-    if (ly.size > t.mem.size) return false;
+    if (ly.size > t.mem.size || (ly.size >> 32)) return false; // shader offsets are 32 bits
     // sRGB is encoded by the shader into the linear format
     const PipeFmt lin = t.fmt == PipeFmt::kR8G8B8A8Srgb ? PipeFmt::kR8G8B8A8Unorm : t.fmt == PipeFmt::kB8G8R8A8Srgb ? PipeFmt::kB8G8R8A8Unorm : t.fmt;
     uint32_t rt = nv::g80::rt_fmt(lin);
@@ -119,6 +119,13 @@ inline bool img_slot(const P::Image& im, uint64_t va, ImgSlot& s) {
         in[2] = P::view_layers(t), in[3] = static_cast<uint32_t>(ly.layer_stride >> 8);
     }
     if (h > 0xffff || (a & 0xff)) return false;
+    // global path: block geometry and strides in bytes (block rows of GOBs, layers or rows of z blocks)
+    const uint32_t ty = (lv.tile >> 4) & 0xf, tz = (lv.tile >> 8) & 0xf;
+    const uint64_t row = uint64_t{lv.pitch} << (3 + ty + tz), brows = align_up(lv.nby, 8u << ty) >> (3 + ty);
+    const uint64_t zs = ly.l3d ? row * brows : ly.layer_stride;
+    if ((row >> 32) || (zs >> 32)) return false;
+    in[7] = ty, in[8] = static_cast<uint32_t>(a), in[9] = static_cast<uint32_t>(a >> 32);
+    in[10] = static_cast<uint32_t>(row), in[11] = static_cast<uint32_t>(zs), in[12] = 9 + ty, in[13] = 9 + ty + tz;
     s.words[0] = static_cast<uint32_t>(a >> 32), s.words[1] = static_cast<uint32_t>(a), s.words[2] = w, s.words[3] = h;
     s.words[4] = rt << 4 | 0x14u << 12, s.words[5] = lv.tile & 0xff; // colour format, zeta 0x14 as Mesa; no Z tiling
     return true;

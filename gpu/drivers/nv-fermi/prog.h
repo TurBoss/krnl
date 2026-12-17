@@ -23,10 +23,11 @@ struct Program {
     bool writes_depth = false, kills = false, early_z = false;
     bool dual_source = false; // FP: delivers the second colour of dual source blending
     uint32_t shared_bytes = 0; // CP: s[] per block
-    uint32_t sbuf_mask = 0;    // CP: storage buffer bindings accessed
+    uint32_t sbuf_mask = 0;    // storage buffer bindings accessed
     bool barriers = false;     // CP: BAR.SYNC
-    uint32_t img_units = 0;    // CP: IR image units accessed (image slot k: the k-th unit)
-    // CP with images: compiled per bound image keys, variants of a shell without code; a failed compile stays
+    bool stores = false;       // storage buffer or image stores and atomics
+    uint32_t img_units = 0;    // IR image units accessed (image k: the k-th unit)
+    // With images: compiled per bound image keys, variants of a shell without code; a failed compile stays
     // as its key's variant without code
     bool img_shell = false, img_failed = false;
     Sm20Image img_key[32]; // per IR image unit

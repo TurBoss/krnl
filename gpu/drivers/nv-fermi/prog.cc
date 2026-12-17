@@ -16,6 +16,7 @@ Program* compile(Device& d, const gpu::shader::Module& ir, const Sm20Image* img)
     using gpu::shader::Stage;
     Sm20Options o;
     o.images = img;
+    o.img_global = ir.stage == Stage::kVertex; // the 3D IMAGE slots belong to the fragment shader (Mesa nvc0)
     o.max_local_bytes = kSm20LocalMax;
     o.color0_broadcast = ir.color0_all;
     uint8_t map[32], src[nv::kHwUnits];
@@ -40,6 +41,7 @@ Program* compile(Device& d, const gpu::shader::Module& ir, const Sm20Image* img)
     p->clip_mask = sp.clip_mask, p->writes_depth = sp.writes_depth, p->kills = sp.kills, p->early_z = sp.early_depth;
     p->dual_source = sp.dual_source;
     p->shared_bytes = sp.shared_bytes, p->sbuf_mask = sp.sbuf_mask, p->barriers = sp.barriers, p->img_units = sp.img_units;
+    p->stores = sp.stores;
     // The range may have held code of a destroyed program that earlier draws still run: drain, then upload
     // in stream order; pipe_draw issues the code MEM_BARRIER.
     {
@@ -58,10 +60,11 @@ Program* program_create(Device& d, const gpu::shader::Module& ir) {
     using gpu::shader::Stage;
     if (ir.stage != Stage::kVertex && ir.stage != Stage::kFragment && ir.stage != Stage::kCompute)
         return nv::no(d, "shader stage", nv::ev(ir.stage)), nullptr;
-    if (ir.stage == Stage::kCompute && !ir.images.empty()) { // formats come with the bindings
+    const uint32_t stage = ir.stage == Stage::kVertex ? 0 : ir.stage == Stage::kFragment ? 1 : 2;
+    if (!ir.images.empty()) { // formats come with the bindings
         Program* p = gpu::make<Program>();
         if (!p) return nv::no(d, "out of memory"), nullptr;
-        p->stage = 2, p->img_shell = true;
+        p->stage = stage, p->img_shell = true;
         return p;
     }
     return compile(d, ir, nullptr);
@@ -77,7 +80,7 @@ Program* program_variant(Device& d, Program& shell, const gpu::shader::Module& i
     if (!v) { // remembered: the next dispatch with these images is refused without compiling again
         v = gpu::make<Program>();
         if (!v) return nullptr;
-        v->stage = 2, v->img_failed = true;
+        v->stage = shell.stage, v->img_failed = true;
     }
     for (uint32_t u = 0; u < 32; ++u) v->img_key[u] = key[u];
     v->img_next = shell.img_variants, shell.img_variants = v;
