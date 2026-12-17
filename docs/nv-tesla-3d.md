@@ -650,6 +650,12 @@ t)` macro (L:220), which packs lane 0 in the top bits. envydis prints qop0..qop3
 meaning was derived from the ddx/ddy constants: 0x99 = (sub, subr, sub, subr) on dx gives `x[1] - x[0]` on both
 lanes of the upper row. **UNVERIFIED** on hardware, but it is consistent with Mesa's TXD lowering tables (L:991-997).
 
+Explicit gradients on cube maps do not take this quad lowering: neighbours at c + d may lie on other faces (piglit
+tex-miplevel-selection textureGrad Cube: level 0 instead of 1 on the G86). lower_tex samples them with TXL at the GL
+lod on c's face, computed as for seamless filtering (ir.cc cube_lod). Shadow cube maps keep the quad lowering, as TXL
+would need 5 arguments; combined with the seamless lowering their programs exceed the registers for texture tuples
+(refused), **OPEN**.
+
 ## S.3 Memory spaces
 
 | Space | Access | Addressing |
