@@ -29,7 +29,7 @@ bool own_surfaces(Batch& b, const ComputeSetup& s, const StageState& st, const M
         uint32_t* q = nullptr;
         const uint32_t off = b.alloc(Hw::kSurf, Hw::kSurf, &q);
         if (!q) return false;
-        Hw::raw(q, addr, bytes);
+        Hw::storage(q, addr, bytes);
         if (local) b.reloc_state(off + Hw::kAddr);
         b.state[st.bt / 4 + bti] = off;
         return true;

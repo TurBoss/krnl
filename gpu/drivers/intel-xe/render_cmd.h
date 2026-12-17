@@ -34,7 +34,7 @@ void depth_buffers(Batch& b, const HwSurf* depth, const HwSurf* stencil, uint32_
 struct Hw {
     static constexpr uint32_t kSurf = 64, kAddr = 32;
     static constexpr auto surf = fill_rss;
-    static constexpr auto raw = fill_raw;
+    static constexpr auto raw = fill_raw, storage = fill_raw;
     static constexpr auto sampler = fill_sampler;
     static constexpr auto border = border_color;
 };
