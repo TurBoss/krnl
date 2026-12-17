@@ -98,6 +98,11 @@ bool tex_buffer_ok() {
     return g.glsl && (g.pipe_caps.features & abi::kPipeFeatInteger) && g.pipe_caps.max_texel_buffer >= 65536u;
 }
 
+abi::PipeFmt tex_buffer_fmt(GLenum ifmt) {
+    const TexelFmt* f = texel_fmt(ifmt);
+    return f && (f->comps == kColor || !ctx().core) ? f->fmt : F::kNone;
+}
+
 bool buffer_in_texture(uint32_t id) {
     GlContext& g = ctx();
     if (g.def_tex[kTgtBuffer].buffer == id) return true;
@@ -125,7 +130,7 @@ uint32_t clear_texel(GLenum ifmt, GLenum format, GLenum type, const void* data, 
     for (const TexelFmt& t : kRgb32)
         if (t.ifmt == ifmt) f = &t;
     if (!f || (f->comps != kColor && ctx().core)) return set_err(GL_INVALID_ENUM), 0u;
-    if (format == GL_STENCIL_INDEX || format == GL_COLOR_INDEX || depth_base(format) || px_error(format, type)) return set_err(GL_INVALID_VALUE), 0u;
+    if (format == GL_COLOR_INDEX || depth_base(format) || px_error(format, type)) return set_err(GL_INVALID_VALUE), 0u;
     const gpu::pipe::FmtInfo& fi = gpu::pipe::fmt_info(f->fmt);
     const bool sint = fi.kind == gpu::pipe::kSint, ints = sint || fi.kind == gpu::pipe::kUint;
     if (ints != int_pixels(format)) return set_err(GL_INVALID_OPERATION), 0u;

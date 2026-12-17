@@ -281,8 +281,8 @@ Opnd Isel::fetch_raw(const S::Src& s, uint32_t comp) {
         if (const ScratchArray* a = scratch_array(s.index)) return scratch_read(*a, s, c);
         if (s.rel != S::kNoRel) return array_read(s, c);
         return vreg(temp_v(s.index, c), Type::kUD);
-    case S::File::kOutput: return vreg(out_v(s.index, c), Type::kUD);
-    case S::File::kInput: return m.stage == S::Stage::kGeometry ? gs_input(s, c) : input(s.index, c);
+    case S::File::kOutput: return m.stage == S::Stage::kTessCtrl ? hs_output(s, c) : vreg(out_v(s.index, c), Type::kUD);
+    case S::File::kInput: return S::vertex_arrays(m.stage) ? gs_input(s, c) : input(s.index, c);
     case S::File::kImm: return imm(m.imm[s.index * 4 + c], Type::kUD);
     case S::File::kConst: {
         const int32_t slot = s.rel == S::kNoRel ? push_slot(s.buf, s.index) : -1;
@@ -737,7 +737,7 @@ void Isel::flow_end(bool loop) {
 
 void Isel::inst(const S::Inst& in) {
     const S::OpInfo& oi = S::op_info(in.op);
-    pulled.clear(), gs.used.clear();
+    pulled.clear(), gs.used.clear(), tess.used.clear();
     switch (in.op) {
     case S::Op::kNop: return;
     case S::Op::kIf: {
@@ -827,7 +827,7 @@ const char* Isel::run() {
     for (uint32_t& v : ov) v = kNoV;
     if (m.stage == S::Stage::kCompute) {
         const uint64_t n = uint64_t{m.local_size[0]} * m.local_size[1] * m.local_size[2];
-        if (n > uint64_t{simd} * max_cs_threads(g)) return "workgroup needs too many threads";
+        if (n > uint64_t{simd} * max_cs_threads(o)) return "workgroup needs too many threads";
         p.simd = simd, p.many_threads = n > simd;
     }
     for (const S::StorageBuf& b : m.sbufs) p.sbuf_mask |= 1u << b.binding;
@@ -836,7 +836,8 @@ const char* Isel::run() {
     plan_scratch();
     if (err) return err;
     // outputs start at 0 like the IR defines
-    for (uint32_t o = 0; o < no; ++o)
+    const bool control = m.stage == S::Stage::kTessCtrl; // whose outputs are in the URB
+    for (uint32_t o = 0; o < no && !control; ++o)
         for (uint32_t c = 0; c < 4; ++c) emit(Op::kMov, vreg(out_v(o, c), Type::kUD), imm(0, Type::kUD));
     {
         uint32_t d = 0;
@@ -852,7 +853,9 @@ const char* Isel::run() {
     for (const S::Inst& in : m.code) {
         if (err) break;
         if (g.verx10 < 70 && in.op == S::Op::kEmit && in.unit == static_cast<uint8_t>(Gs6::kTail)) returned = false;
-        if (!returned) inst(in);
+        if (returned) continue;
+        inst(in);
+        if (control && in.dst.file == S::File::kOutput && !err) hs_store(in.dst);
     }
     if (err) return err;
     if (!flow.empty()) return "unbalanced control flow";

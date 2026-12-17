@@ -25,6 +25,12 @@ constexpr Type ts(Samp s, Base ret = Base::kFloat) {
     t.base = Base::kSampler, t.samp = s, t.ret = ret;
     return t;
 }
+constexpr Type ti(Samp s, Base ret = Base::kFloat) {
+    Type t = ts(s, ret);
+    t.base = Base::kImage;
+    return t;
+}
+constexpr uint8_t kAvImage = kAvDesktop | kAv130, kAvImageR = kAvImage | kAvReserved;
 constexpr uint8_t kAvDesk130 = kAvDesktop | kAv130, kAvDesk140 = kAvDesktop | kAv140;
 
 } // namespace
@@ -68,6 +74,16 @@ const TypeKw kTypeKws[] = {
     {"samplerBuffer", ts(Samp::kBuffer), kAvDesk140}, {"isamplerBuffer", ts(Samp::kBuffer, Base::kInt), kAvDesk140},
     {"usamplerBuffer", ts(Samp::kBuffer, Base::kUint), kAvDesk140},
     {"isampler2DRect", ts(Samp::k2DRect, Base::kInt), kAvDesk140}, {"usampler2DRect", ts(Samp::k2DRect, Base::kUint), kAvDesk140},
+    {"atomic_uint", tk(Base::kAtomic), kAvDesktop},
+#define IMAGES(x, b)                                                                                                   \
+    {x "image1D", ti(Samp::k1D, b), kAvImageR}, {x "image2D", ti(Samp::k2D, b), kAvImageR},                            \
+    {x "image3D", ti(Samp::k3D, b), kAvImageR}, {x "imageCube", ti(Samp::kCube, b), kAvImageR},                        \
+    {x "image1DArray", ti(Samp::k1DArray, b), kAvImageR}, {x "image2DArray", ti(Samp::k2DArray, b), kAvImageR},        \
+    {x "imageBuffer", ti(Samp::kBuffer, b), kAvImageR}, {x "image2DRect", ti(Samp::k2DRect, b), kAvImage},             \
+    {x "imageCubeArray", ti(Samp::kCubeArray, b), kAvImage}, {x "image2DMS", ti(Samp::k2DMS, b), kAvImage},            \
+    {x "image2DMSArray", ti(Samp::k2DMSArray, b), kAvImage},
+    IMAGES("", Base::kFloat) IMAGES("i", Base::kInt) IMAGES("u", Base::kUint)
+#undef IMAGES
 };
 const uint32_t kNumTypeKws = sizeof(kTypeKws) / sizeof(kTypeKws[0]);
 
@@ -185,38 +201,45 @@ bool has_base(const Shader& sh, const Type& t, Base b) {
     return false;
 }
 
-Std140 std140(const Shader& sh, const Type& t, bool rowm) {
+Std140 std140(const Shader& sh, const Type& t, bool rowm, bool tight) {
     Std140 l;
     if (t.base == Base::kStruct) {
         const Struct& s = sh.structs[t.strct];
-        l.align = 16, l.size = std140_offset(sh, s, s.count, rowm);
+        l.align = tight ? 4 : 16, l.size = std140_offset(sh, s, s.count, rowm, tight);
+        for (uint32_t i = 0; i < s.count; ++i) {
+            const Member& m = sh.members[s.first + i];
+            if (const uint32_t a = std140(sh, m.type, rowm || m.row_major, tight).align; a > l.align) l.align = a;
+        }
     } else if (t.cols > 1) {
-        l.align = 16, l.size = 16u * (rowm ? t.rows : t.cols);
+        l.align = std140_matrix(t, rowm, tight), l.size = l.align * (rowm ? t.rows : t.cols);
     } else {
         l.align = t.rows == 1 ? 4 : t.rows == 2 ? 8 : 16, l.size = 4u * t.rows;
     }
     if (t.arr()) {
-        l.align = 16, l.stride = (l.size + 15) & ~15u;
+        if (!tight) l.align = 16;
+        l.stride = (l.size + l.align - 1) & ~(l.align - 1);
         l.size = l.stride * t.count();
     }
     return l;
 }
 
-uint32_t std140_stride(const Shader& sh, const Type& t, bool rowm) {
-    return t.dims() > 1 ? std140(sh, t.elem(), rowm).size : std140(sh, t, rowm).stride;
+uint32_t std140_stride(const Shader& sh, const Type& t, bool rowm, bool tight) {
+    return t.dims() > 1 ? std140(sh, t.elem(), rowm, tight).size : std140(sh, t, rowm, tight).stride;
 }
 
 // Offset of a member; for member == s.count the size of the structure
-uint32_t std140_offset(const Shader& sh, const Struct& s, uint32_t member, bool rowm) {
-    uint32_t off = 0;
+uint32_t std140_offset(const Shader& sh, const Struct& s, uint32_t member, bool rowm, bool tight) {
+    uint32_t off = 0, max = tight ? 4 : 16;
     for (uint32_t i = 0; i < s.count; ++i) {
         const Member& m = sh.members[s.first + i];
-        const Std140 l = std140(sh, m.type, rowm || m.row_major);
+        const Std140 l = std140(sh, m.type, rowm || m.row_major, tight);
+        if (l.align > max) max = l.align;
         off = (off + l.align - 1) & ~(l.align - 1);
+        if (m.offset != kNone) off = m.offset;
         if (i == member) return off;
         off += l.size;
     }
-    return (off + 15) & ~15u;
+    return (off + max - 1) & ~(max - 1);
 }
 
 uint32_t samplers(const Shader& sh, const Type& t) {
@@ -224,7 +247,7 @@ uint32_t samplers(const Shader& sh, const Type& t) {
     if (t.base == Base::kStruct) {
         const Struct& s = sh.structs[t.strct];
         for (uint32_t i = 0; i < s.count; ++i) n += samplers(sh, sh.members[s.first + i].type);
-    } else if (t.base == Base::kSampler) {
+    } else if (t.base == Base::kSampler || t.base == Base::kImage) {
         n = 1;
     }
     return n * t.count();
@@ -241,8 +264,10 @@ uint32_t comps(const Shader& sh, const Type& t) {
     return n * t.count();
 }
 
+const char* opaque_name(const Type& t) { return t.base == Base::kImage ? "image" : t.base == Base::kAtomic ? "atomic counter" : "sampler"; }
+
 bool has_sampler(const Shader& sh, const Type& t) {
-    if (t.base == Base::kSampler) return true;
+    if (t.base == Base::kSampler || t.base == Base::kImage || t.base == Base::kAtomic) return true;
     if (t.base != Base::kStruct) return false;
     const Struct& s = sh.structs[t.strct];
     for (uint32_t i = 0; i < s.count; ++i)
@@ -250,17 +275,17 @@ bool has_sampler(const Shader& sh, const Type& t) {
     return false;
 }
 
-bool same_struct_types(const Shader& a, const Type& ta, const Shader& b, const Type& tb) {
+bool same_struct_types(const Shader& a, const Type& ta, const Shader& b, const Type& tb, bool located) {
     if (ta.base != tb.base || !ta.same_dims(tb)) return false;
     if (ta.base != Base::kStruct) return ta == tb;
     const Struct& sa = a.structs[ta.strct];
     const Struct& sb = b.structs[tb.strct];
-    if (sa.count != sb.count || !str_eq(a.names.str(sa.name), b.names.str(sb.name))) return false;
+    if (sa.count != sb.count || (!located && !str_eq(a.names.str(sa.name), b.names.str(sb.name)))) return false;
     for (uint32_t i = 0; i < sa.count; ++i) {
         const Member& ma = a.members[sa.first + i];
         const Member& mb = b.members[sb.first + i];
-        if (!str_eq(a.names.str(ma.name), b.names.str(mb.name)) || ma.row_major != mb.row_major ||
-            !same_struct_types(a, ma.type, b, mb.type))
+        if (!str_eq(a.names.str(ma.name), b.names.str(mb.name)) || ma.row_major != mb.row_major || ma.offset != mb.offset || ma.align != mb.align ||
+            !same_struct_types(a, ma.type, b, mb.type, located))
             return false;
     }
     return true;
@@ -312,6 +337,23 @@ TexTarget samp_target(Samp s) {
     }
 }
 
+// Faces of cube maps are layers
+TexTarget image_target(Samp s) {
+    switch (s) {
+    case Samp::kCube: case Samp::kCubeArray: case Samp::k2DMSArray: return TexTarget::k2DArray;
+    case Samp::k2DRect: case Samp::k2DMS: return TexTarget::k2D;
+    default: return samp_target(s);
+    }
+}
+
+uint8_t image_coords(Samp s) {
+    switch (s) {
+    case Samp::k1D: case Samp::kBuffer: return 1;
+    case Samp::k2D: case Samp::k2DRect: case Samp::k1DArray: case Samp::k2DMS: return 2;
+    default: return 3;
+    }
+}
+
 TexRet samp_ret(Base b) { return b == Base::kInt ? TexRet::kInt : b == Base::kUint ? TexRet::kUint : TexRet::kFloat; }
 
 SampShape samp_shape(Samp s) {
@@ -332,6 +374,15 @@ SampShape samp_shape(Samp s) {
 }
 
 GlType gl_type(const Type& t) {
+    if (t.base == Base::kAtomic) return GlType::kAtomicCounter;
+    if (t.base == Base::kImage) {
+        // Order of the GL_IMAGE_* enums, which the integer ones repeat
+        constexpr Samp kOrder[] = {Samp::k1D, Samp::k2D, Samp::k3D, Samp::k2DRect, Samp::kCube, Samp::kBuffer,
+                                   Samp::k1DArray, Samp::k2DArray, Samp::kCubeArray, Samp::k2DMS, Samp::k2DMSArray};
+        uint32_t k = 0;
+        while (kOrder[k] != t.samp) ++k;
+        return static_cast<GlType>(static_cast<uint32_t>(GlType::kImage1D) + k + (t.ret == Base::kInt ? 11u : t.ret == Base::kUint ? 22u : 0u));
+    }
     if (t.base == Base::kSampler && t.ret != Base::kFloat) {
         // Shadow samplers have no integer variants
         constexpr GlType i[] = {GlType::kISampler1D, GlType::kISampler2D, GlType::kISampler3D, GlType::kISamplerCube,

@@ -9,7 +9,7 @@
 
 namespace gpusrv {
 
-// A GEM object as the pipeline sees it. cpu is always valid; vram only when in_vram.
+// A GEM object as the pipeline sees it. cpu is null for a tiled one (color_view.h) and else always valid; vram only when in_vram.
 struct BoView {
     uint8_t* cpu = nullptr;
     uint64_t vram = 0;
@@ -19,6 +19,8 @@ struct BoView {
     uint8_t tex_fmt = 0;
     abi::Fmt2d fmt = abi::Fmt2d::kNative; // format as a 2D surface; kNative: not one
     gpu::pipe::Texture tex; // typed textures (fmt != kNone)
+    fb::ColorSurf color;    // plain colour buffers in the driver's layout
+    bool tiled() const { return color.tiling != 0; }
 };
 
 // Implemented by the server core (BO table owner).
@@ -65,13 +67,14 @@ void pipe_caps(fb::FbDev* dev, abi::PipeCaps& caps, const PipeClient* pc = nullp
 bool pipe_fmt_caps(fb::FbDev* dev, gpu::pipe::PipeFmt fmt, uint32_t& caps, const PipeClient* pc = nullptr);
 
 void pipe_client_destroy(fb::FbDev* dev, PipeClient* pc);
+void pipe_reap(fb::FbDev* dev, bool all); // frees shaders the GPU finished with; all: waits for it
 
 constexpr bool is_pipe_op(abi::GpuCmdOp op) {
     return op >= abi::GpuCmdOp::kPipeShaderCreate && op <= abi::GpuCmdOp::kPipeSetStorageTexelBuffer;
 }
 
-// Executes one validated-length command (words includes the header). Returns 0 or a negative kErr*. Vertex work of the
-// server is taken off *slice; when that runs out in a draw it returns kPipeMore and pipe_resume() goes on with it.
+// Executes one validated-length command (words includes the header). Returns 0 or a negative kErr*. Vertex work and
+// texel copies of the server are taken off *slice; when it runs out it returns kPipeMore and pipe_resume() goes on.
 constexpr int32_t kPipeMore = 1;
 int32_t pipe_resume(fb::FbDev* dev, PipeClient& pc, uint32_t pid, uint32_t& slice);
 // payload: the data of an upload_head() command, nullptr when it follows its head in cmd.

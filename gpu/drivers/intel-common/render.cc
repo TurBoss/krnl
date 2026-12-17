@@ -119,7 +119,7 @@ bool draws_submit(Device& d) {
     o.open = false;
     emit_finish(o.draws);
     ok = submit(d, o.draws) && ok;
-    o.draws.reset(), o.reads.clear(), o.streams.clear();
+    o.draws.reset(), o.reads.clear(), o.stores.clear();
     if (!ok) d.r3d->d16 = -1;
     return ok;
 }
@@ -206,14 +206,15 @@ HwShader* shader_create(Device& d, const gpu::shader::Module& ir, const eu::CgOp
     if (!s) return no(d, "out of memory"), nullptr;
     const char* err = nullptr;
     eu::CgOptions o = options;
-    o.gen = eu::gen_for(verx10(d));
+    o.gen = eu::gen_for(verx10(d)), o.cs_threads = hw_caps(d).cs_threads;
     bool lower = false;
     for (const gpu::shader::Inst& i : ir.code) lower |= i.op == gpu::shader::Op::kTg4 && !hw_caps(d).gather;
     gpu::shader::Module low;
     bool ok = (!lower || lower_gather(d, ir, *s, o, low, err)) && eu::compile(lower ? low : ir, o, s->prog, &err);
-    if (ok && s->prog.stage == gpu::shader::Stage::kVertex && s->prog.vue_slots > 4 * hw_caps(d).max_vs_rows)
+    const bool vertices = s->prog.stage == gpu::shader::Stage::kVertex || s->prog.stage == gpu::shader::Stage::kTessEval;
+    if (ok && vertices && s->prog.vue_slots > 4 * hw_caps(d).max_vs_rows)
         ok = false, err = "VUE larger than the URB entry";
-    if (ok && s->prog.gs_entry_rows > (hw_caps(d).gs_streams ? hw_caps(d).max_vs_rows : kMaxGsRows)) ok = false, err = "geometry shader output larger than a URB entry";
+    if (ok && s->prog.gs_entry_rows > (hw_caps(d).gs_streams ? hw_caps(d).max_vs_rows : kMaxGsRows)) ok = false, err = "geometry or control shader output larger than a URB entry";
     if (!ok) {
         d.log("render: shader runs in software:", ~0ull, err ? err : "?");
         (void)no(d, err ? err : "EU compile");
@@ -221,7 +222,7 @@ HwShader* shader_create(Device& d, const gpu::shader::Module& ir, const eu::CgOp
         return nullptr;
     }
     s->size = s->prog.code.size() * 4;
-    if (!kernel_alloc(d, *s)) {
+    if (!kernel_alloc(d, *s) && !(shaders_trim(d, 0) && kernel_alloc(d, *s))) {
         d.log("render: no kernel memory for shader bytes ", s->size);
         (void)no(d, "no kernel memory");
         gpu::destroy(s);
@@ -234,11 +235,25 @@ HwShader* shader_create(Device& d, const gpu::shader::Module& ir, const eu::CgOp
     return s;
 }
 
-void shader_destroy(Device& d, HwShader* s) {
+void shader_destroy(HwShader* s) {
     if (!s) return;
-    (void)render_idle(d); // the kernel may still execute
     s->chunk->heap.release(s->ksp, s->size);
     gpu::destroy(s);
+}
+
+void fence_hook(Device& d) {
+    FbDev& b = fbdev(d);
+    // The last request of either engine; a reset completes what it took
+    b.hw_fence = [](FbDev* self) {
+        Device& dv = dev(self);
+        if (dv.r3d) (void)draws_submit(dv);
+        return uint64_t{dv.bcs ? request_seqno(*dv.bcs) : 0u} << 32 | (dv.rcs ? request_seqno(*dv.rcs) : 0u);
+    };
+    b.hw_fence_passed = [](FbDev* self, uint64_t token) {
+        Device& dv = dev(self);
+        return (!dv.rcs || engine_poll(*dv.rcs, static_cast<uint32_t>(token))) &&
+               (!dv.bcs || engine_poll(*dv.bcs, static_cast<uint32_t>(token >> 32)));
+    };
 }
 
 void work_hook(Device& d) {

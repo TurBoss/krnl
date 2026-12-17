@@ -2377,7 +2377,8 @@ View blit_view(Device& d, const P::Surface& s, const P::Rect& r, uint32_t fmt, S
     if (!in_fb(d, s.mem.vram, s.mem.size) || !bytes || !s.pitch || s.pitch / bytes < s.width || s.width > kMaxDim ||
         s.height > kMaxDim || uint64_t{s.pitch} * s.height > s.mem.size)
         return View::kFail;
-    if (cs) resolve(d, key, uint64_t{s.pitch} * s.height), cs = nullptr;
+    // also a layered copy that holds this layer past its base
+    resolve(d, key, uint64_t{s.pitch} * s.height), cs = nullptr;
     v = {kVmBase + key, s.pitch, s.width, s.height, false, fmt};
     return (s.pitch & 63) || (key & 0xff) ? View::kStaged : View::kDirect;
 }
@@ -2407,6 +2408,70 @@ void m2mf_rect(Pb& pb, uint64_t dst, uint32_t dpitch, uint64_t src, uint32_t spi
         pb.mthd(kM2mf, 0x031c, line_bytes, n, (1 << 8) | 1, 0);   // LINE_LENGTH_IN, LINE_COUNT, FORMAT, BUFFER_NOTIFY
         done += n;
     }
+}
+
+// One side of a raw M2MF copy: a native 3D slice (block-linear, tile mode 0) or a pitch range
+struct RawSide {
+    bool tiled = false;
+    uint64_t va = 0, key = 0, bytes = 0;
+    uint32_t pitch = 0, wb = 0, h = 0;
+};
+constexpr uint32_t kM2mfTiledRow = 65536; // M2MF breaks at the 64 KiB boundary of tiled rows (Mesa nv50_transfer.c)
+
+bool raw_side(Device& d, const P::Surface& s, const P::Rect& r, RawSide& o) {
+    const uint32_t bpp = P::fmt_info(s.fmt).bytes;
+    if (uint64_t{r.x} + r.w > s.width || uint64_t{r.y} + r.h > s.height) return false;
+    o.key = d.scanout_vram + s.mem.vram;
+    if (!s.pitch) {
+        o.tiled = true, o.va = native_slice_va(d, s), o.bytes = s.mem.size;
+        o.wb = (s.width * bpp + 63) & ~63u, o.h = (s.height + 3) & ~3u; // GOB: 64 bytes x 4 rows
+        return o.va && o.wb <= kM2mfTiledRow;
+    }
+    if (!in_fb(d, s.mem.vram, s.mem.size) || s.pitch / bpp < s.width || uint64_t{s.pitch} * s.height > s.mem.size)
+        return false;
+    o.va = kVmBase + o.key + uint64_t{r.y} * s.pitch + uint64_t{r.x} * bpp, o.pitch = s.pitch;
+    o.key += uint64_t{r.y} * s.pitch, o.bytes = uint64_t{r.h} * s.pitch;
+    return true;
+}
+
+// Unscaled copies of 16-byte texels to or from native 3D slices: M2MF moves the bytes (Mesa
+// nv50_resource_copy_region). The 2D engine has no 16-byte integer format, and RGBA32_FLOAT copies are not known
+// to keep NaN payloads. Tiled to tiled goes through the linear staging buffer.
+bool raw_copy_ok(Device& d, const P::Surface& dst, const P::Rect& dr, const P::Surface& src, const P::Rect& sr) {
+    RawSide a, b;
+    return raw_side(d, dst, dr, a) && raw_side(d, src, sr, b);
+}
+
+bool raw_copy(Device& d, const P::Surface& dst, const P::Rect& dr, const P::Surface& src, const P::Rect& sr) {
+    PipeCtx& c = ctx(d);
+    RawSide ds, ss;
+    if (!raw_side(d, dst, dr, ds) || !raw_side(d, src, sr, ss)) return no(d, "raw copy surface");
+    const uint32_t bpp = P::fmt_info(src.fmt).bytes, line = dr.w * bpp, lines = dr.h;
+    const uint32_t spitch = (line + 63) & ~63u;
+    batch_flush(d);
+    // pitch sides: newer pixels in a colour copy come back first, a written range drops its copies
+    if (!ss.tiled) resolve(d, ss.key, ss.bytes);
+    if (!ds.tiled) resolve(d, ds.key, ds.bytes), csurf_dirty(d, ds.key, ds.bytes);
+    const bool staged = ss.tiled && ds.tiled;
+    if (staged && !stage_reserve(d, c, uint64_t{spitch} * lines)) return no(d, "blit staging memory");
+    const uint64_t stage_va = kVmBase + c.stage.vram;
+    Pb pb(d, 4 + 2 * m2mf_tiled_words(lines));
+    if (!pb.ok()) return no(d, "push buffer");
+    pb.mthd(k3d, mSerialize, 0); // draws writing the source or reading the destination finish first
+    if (staged) {
+        m2mf_tiled(pb, ss.va, ss.wb, ss.h, sr.x * bpp, sr.y, stage_va, spitch, line, lines, true);
+        m2mf_tiled(pb, ds.va, ds.wb, ds.h, dr.x * bpp, dr.y, stage_va, spitch, line, lines, false);
+        c.stage_use = next_seq(d);
+    } else if (ss.tiled) {
+        m2mf_tiled(pb, ss.va, ss.wb, ss.h, sr.x * bpp, sr.y, ds.va, ds.pitch, line, lines, true);
+    } else {
+        m2mf_tiled(pb, ds.va, ds.wb, ds.h, dr.x * bpp, dr.y, ss.va, ss.pitch, line, lines, false);
+    }
+    pb.mthd(k3d, mSerialize, 0); // later draws see the result
+    busy_add(d, ss.key, ss.bytes, false);
+    busy_add(d, ds.key, ds.bytes, true);
+    c.mem_dirty = true;
+    return true;
 }
 
 // Conversions the 2D engine performs faithfully: none between differing formats except 8-bit RGBA orderings.
@@ -2822,6 +2887,11 @@ bool pipe_blit(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::S
     if (dst.fmt == src.fmt && P::fmt_info(cf).srgb &&
         (filter == abi::PipeFilter::kNearest || (dr.w == sr.w && dr.h == sr.h)))
         cf = cf == PipeFmt::kB8G8R8A8Srgb ? PipeFmt::kB8G8R8A8Unorm : cf == PipeFmt::kR8G8B8A8Srgb ? PipeFmt::kR8G8B8A8Unorm : cf;
+    if (sb == 16 && plain && dst.fmt == src.fmt && (!src.pitch || !dst.pitch)) {
+        if (raw_copy_ok(d, dst, dr, src, sr)) return raw_copy(d, dst, dr, src, sr);
+        // rows past the M2MF limit: RGBA32_FLOAT on the 2D engine for every 16-byte format, as Mesa nv50_2d_format
+        cf = PipeFmt::kR32G32B32A32Float;
+    }
     if (!blit_formats(cf, cf == dst.fmt ? src.fmt : cf, raw, dfmt, sfmt) ||
         (sb == 16 && (dr.w != sr.w || dr.h != sr.h || mirror_x || mirror_y || dr.w * k > kMaxDim)) ||
         (k == 2 && (!plain || dr.w * k > kMaxDim)))
@@ -2969,10 +3039,10 @@ bool query_get(Device& d, const QSlot& s, uint32_t get) {
 
 // STRMOUT writes the time once the vertices before passed; SERIALIZE first waits for their pixels too
 bool time_get(Device& d, const QSlot& s) {
-    Pb pb(d, 7);
+    Pb pb(d, 9);
     if (!pb.ok()) return false;
     const uint64_t va = kVmBase + s.vram;
-    pb.mthd(k3d, mSerialize, 0);
+    pb.mthd(k2d, mSerialize, 0), pb.mthd(k3d, mSerialize, 0);
     pb.mthd(k3d, mQueryAddress, hi(va), lo(va), s.seq, kQueryGetTime);
     return true;
 }
@@ -3035,7 +3105,8 @@ bool prims_report(Device& d, PipeCtx& c, const P::State& st, QSlot (&pq)[2][2], 
 
 P::Query* query_create(FbDev*, abi::PipeQueryType type) {
     const bool prims = type == abi::PipeQueryType::kPrimsGenerated || type == abi::PipeQueryType::kPrimsWritten;
-    const bool stamp = type == abi::PipeQueryType::kTimestamp;
+    // a fence is a timestamp report after 2D and 3D serialize, its value unused
+    const bool stamp = type == abi::PipeQueryType::kTimestamp || type == abi::PipeQueryType::kFence;
     if (type != abi::PipeQueryType::kSamplesPassed && type != abi::PipeQueryType::kTimeElapsed && !prims && !stamp)
         return nullptr;
     HwQuery* h = gpu::make<HwQuery>();

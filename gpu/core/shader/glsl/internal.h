@@ -10,7 +10,8 @@ namespace gpu::shader::glsl {
 
 constexpr uint32_t kNone = 0xffffffffu;
 
-enum class Base : uint8_t { kError, kVoid, kBool, kInt, kUint, kFloat, kSampler, kStruct };
+// kImage: samp is its dimension, ret the component type; kAtomic: atomic_uint
+enum class Base : uint8_t { kError, kVoid, kBool, kInt, kUint, kFloat, kSampler, kImage, kAtomic, kStruct };
 enum class Samp : uint8_t {
     k1D, k2D, k3D, kCube, k1DShadow, k2DShadow, k2DRect, k2DRectShadow, kCubeShadow,
     k1DArray, k2DArray, k1DArrayShadow, k2DArrayShadow, k2DMS, k2DMSArray, kBuffer, kCubeArray, kCubeArrayShadow,
@@ -133,7 +134,11 @@ inline Type mk_struct(uint32_t s) {
 inline Type err_type() { return mk(Base::kError); }
 
 // kFragOut: user-defined fragment shader output. kGeomIn: geometry shader input, an array of one element per vertex
-enum class Qual : uint8_t { kNone, kConst, kAttribute, kUniform, kVarying, kFragOut, kIn, kOut, kInout, kGeomIn };
+// kBuffer: shader storage block or member of one. kShared: shared variable of a compute shader
+enum class Qual : uint8_t { kNone, kConst, kAttribute, kUniform, kVarying, kFragOut, kIn, kOut, kInout, kGeomIn, kBuffer, kShared };
+
+// Memory qualifiers of storage block members and images
+constexpr uint8_t kMemCoherent = 1, kMemVolatile = 2, kMemRestrict = 4, kMemReadOnly = 8, kMemWriteOnly = 16;
 
 // Built-in variables with special IR semantics
 enum class Bi : uint8_t {
@@ -145,7 +150,11 @@ enum class Bi : uint8_t {
     kAttrib,                 // VS built-in attribute; location in Symbol::loc
     kInstanceId,             // GL_ARB_draw_instanced
     kVertexId, kClipDistance, // GLSL 1.30
+    kCullDistance,           // GL_ARB_cull_distance
     kPrimitiveIdIn, kPrimitiveId, kLayer, // GLSL 1.50
+    kViewport,               // GL_ARB_viewport_array
+    kDrawParam,              // GL_ARB_shader_draw_parameters: uniforms listed as attributes
+    kNumGroups, kGroupSize, kGroupId, kLocalId, kGlobalId, kLocalIndex, // GL_ARB_compute_shader
 };
 
 namespace detail {
@@ -153,7 +162,11 @@ namespace detail {
 struct Member {
     uint32_t name;
     Type type;
-    bool row_major = false; // matrices of a uniform block member
+    bool row_major = false; // matrices of a block member
+    uint32_t offset = kNone, align = 0; // layout(offset, align) of a block member
+    uint8_t mem = 0; // kMem* of a storage block member
+    int32_t max_index = -1;   // unsized members: highest constant index, which sizes all but the last
+    bool dyn_index = false;   // also indexed with other expressions, or asked for its length
 };
 
 struct Struct {
@@ -161,15 +174,18 @@ struct Struct {
     uint32_t first, count; // into Shader::members
 };
 
-// layout(std140 / shared / packed) uniform Name { ... } [instance[array]]; every packing uses the std140 layout
-enum class Packing : uint8_t { kNone, kShared, kPacked, kStd140 };
+// layout(std140 / shared / packed) uniform Name { ... } [instance[array]]; every packing but std430 uses the std140 layout
+enum class Packing : uint8_t { kNone, kShared, kPacked, kStd140, kStd430 };
 struct Block {
     uint32_t name;
     uint32_t strct;         // members
     Type arr = mk(Base::kVoid); // dimensions of the instance array, none without an array
     bool instance = false;  // members are accessed through an instance name
+    bool storage = false;   // buffer instead of uniform
     Packing packing = Packing::kShared;
     uint32_t sym = 0;       // the instance, or the first member's symbol
+    uint32_t binding = kNone; // layout(binding) of the first instance
+    bool tight() const { return packing == Packing::kStd430; }
 };
 
 // in / out Name { ... } [instance[array]]; every member is a symbol of its own called "Name.member"
@@ -180,6 +196,8 @@ struct IoBlock {
     bool instance = false;
     uint32_t first = 0, count = 0; // symbols of the members
 };
+
+constexpr uint8_t kNoComp = 0xff;
 
 // Symbol flags
 constexpr uint16_t kSymInvariant = 1, kSymCentroid = 2, kSymWritten = 4, kSymGlobal = 8, kSymBuiltin = 16,
@@ -199,6 +217,13 @@ struct Symbol {
     bool hidden = false;     // left out of a gl_PerVertex redeclaration
     uint32_t loc = kNone;   // built-in attribute location, or layout(location) of a user input / output
     uint8_t index = 0;      // layout(index) of a fragment output
+    uint8_t comp = kNoComp; // layout(component) of an input or output
+    uint32_t binding = kNone; // layout(binding) of a sampler, image or atomic counter
+    uint32_t offset = 0;      // layout(offset) of an atomic counter
+    uint8_t mem = 0;          // kMem*
+    uint16_t format = 0;      // format layout qualifier of an image, a GL enum
+    uint32_t xfb_offset = kNone; // layout(xfb_offset) of an output
+    uint8_t xfb_buffer = 0;
     uint32_t line = 0;
     uint32_t block = kNone, memb = kNone; // uniform block and the member declared without an instance name
     uint32_t io_block = kNone, io_name = kNone; // interface block and the member's own name
@@ -254,9 +279,11 @@ struct Edge {
 
 using namespace detail;
 
+inline bool is_distance(Bi b) { return b == Bi::kClipDistance || b == Bi::kCullDistance; }
+
 // Members of gl_PerVertex
 inline bool per_vertex_member(Bi b) {
-    return b == Bi::kPosition || b == Bi::kPointSize || b == Bi::kClipDistance || b == Bi::kClipVertex || b == Bi::kFrontColor || b == Bi::kBackColor ||
+    return b == Bi::kPosition || b == Bi::kPointSize || is_distance(b) || b == Bi::kClipVertex || b == Bi::kFrontColor || b == Bi::kBackColor ||
            b == Bi::kFrontSecondaryColor || b == Bi::kBackSecondaryColor || b == Bi::kTexCoord || b == Bi::kFogFragCoord;
 }
 
@@ -290,21 +317,27 @@ void log_str(Vec<char>& log, const char* s);
 
 // Type helpers
 void type_str(const Shader& sh, const Type& t, Str& out);
+constexpr uint8_t mask_n(uint32_t n) { return static_cast<uint8_t>((1u << n) - 1); } // the first n components
 uint32_t slots(const Shader& sh, const Type& t);    // vec4 slots (samplers take none)
-uint32_t samplers(const Shader& sh, const Type& t); // sampler leaves
+uint32_t samplers(const Shader& sh, const Type& t); // sampler and image leaves
 uint32_t comps(const Shader& sh, const Type& t);    // flattened scalar components
-bool has_sampler(const Shader& sh, const Type& t);
-bool same_struct_types(const Shader& a, const Type& ta, const Shader& b, const Type& tb);
+bool has_sampler(const Shader& sh, const Type& t);  // or another opaque type
+const char* opaque_name(const Type& t);             // "sampler", "image" or "atomic counter"
+// located: structures matched by location may have different names
+bool same_struct_types(const Shader& a, const Type& ta, const Shader& b, const Type& tb, bool located = false);
 const Member& member(const Shader& sh, const Type& t, uint32_t i);
 
-// std140 layout in bytes (GL_ARB_uniform_buffer_object); rowm: matrices are stored by rows
+// std140 layout in bytes (GL_ARB_uniform_buffer_object); rowm: matrices are stored by rows; tight: std430, where arrays
+// and structures are not padded to multiples of a vec4
 struct Std140 {
     uint32_t align = 4, size = 0, stride = 0; // stride: distance of array elements
 };
-Std140 std140(const Shader& sh, const Type& t, bool rowm);
+Std140 std140(const Shader& sh, const Type& t, bool rowm, bool tight = false);
 // Distance between the elements of the outermost dimension of array t
-uint32_t std140_stride(const Shader& sh, const Type& t, bool rowm);
-uint32_t std140_offset(const Shader& sh, const Struct& s, uint32_t member, bool rowm);
+uint32_t std140_stride(const Shader& sh, const Type& t, bool rowm, bool tight = false);
+uint32_t std140_offset(const Shader& sh, const Struct& s, uint32_t member, bool rowm, bool tight = false);
+// Distance between the columns (rowm: rows) of matrix t
+inline uint32_t std140_matrix(const Type& t, bool rowm, bool tight) { return tight && (rowm ? t.cols : t.rows) == 2 ? 8 : 16; }
 bool has_base(const Shader& sh, const Type& t, Base b);
 
 // Per-slot description of a type (in slot order)
@@ -354,6 +387,7 @@ enum class T : uint8_t {
     kAttribute, kConst, kUniform, kVarying, kCentroid, kInvariant, kBreak, kContinue, kDo, kFor, kWhile, kIf,
     kElse, kIn, kOut, kInout, kTrue, kFalse, kDiscard, kReturn, kStruct, kVoid, kPrecision, kLowp, kMediump,
     kHighp, kTypeName, kReserved, kFlat, kSmooth, kNoPerspective, kSwitch, kCase, kDefault, kLayout,
+    kBuffer, kShared, kCoherent, kVolatile, kRestrict, kReadOnly, kWriteOnly,
 };
 
 // kTokIo: 'in' / 'out' with GL_ARB_explicit_attrib_location enabled, usable as global storage qualifiers; kTokUint: integer
@@ -376,7 +410,8 @@ struct TypeKw {
     Type type;
     uint8_t avail; // kAv* below
 };
-constexpr uint8_t kAvDesktop = 1, kAvEs = 2, kAv120 = 4, kAv130 = 8, kAv140 = 16;
+constexpr uint8_t kAvDesktop = 1, kAvEs = 2, kAv120 = 4, kAv130 = 8, kAv140 = 16,
+                  kAvReserved = 32; // a reserved word from GLSL 1.30 on without its extension
 extern const TypeKw kTypeKws[];
 extern const uint32_t kNumTypeKws;
 
@@ -388,7 +423,10 @@ uint32_t ext_id(const char* name); // known extension index or kNone
 constexpr uint32_t kExtTexRect = 0, kExtDerivatives = 1, kExtDrawBuffers = 2, kExtInstanced = 3, kExtTexArray = 4, kExtTexLod = 5,
                    kExtExplicitAttribLoc = 6, kExtTexMs = 7, kExtUbo = 8, kExtFragCoord = 9, kExtCompat = 10, kExtBitEnc = 11, kExtTexGather = 12,
                    kExtTexLodq = 13, kExtTexLevels = 14, kExtCubeArray = 15, kExtUniformLoc = 16, kExtPacking = 17, kExtAoA = 18,
-                   kExtSampleShading = 19, kNumExt = 20;
+                   kExtSampleShading = 19, kExt420Pack = 20, kExtConsDepth = 21, kExtAmdConsDepth = 22, kExtSeparate = 23,
+                   kExtEnhanced = 24, kExtDrawParams = 25, kExtViewport = 26, kExtFragLayer = 27, kExtVsLayer = 28,
+                   kExtVsViewport = 29, kExtCullDist = 30, kExtSsbo = 31, kExtCounters = 32, kExtCounterOps = 33, kExtImages = 34,
+                   kExtImageSize = 35, kExtCompute = 36, kNumExt = 37;
 
 // Built-in functions
 enum class In : uint8_t {
@@ -400,12 +438,30 @@ enum class In : uint8_t {
     kAny, kAll, kNot, kDFdx, kDFdy, kFwidth, kNoise1, kNoise2, kNoise3, kNoise4,
     kSinh, kCosh, kTanh, kAsinh, kAcosh, kAtanh, kTrunc, kRound, kIsnan, kIsinf, kModf, kMixSel, kBitcast,
     kEmitVertex, kEndPrimitive,
+    kBufLen,        // length() of a runtime-sized array
+    kMemoryBarrier, // and its variants
+    kBarrier,
+    // On a storage buffer or shared variable, in the order of kMemAtoms (lower.cc)
+    kAtomicAdd, kAtomicMin, kAtomicMax, kAtomicAnd, kAtomicOr, kAtomicXor, kAtomicExchange, kAtomicCompSwap,
+    kCounterRead, kCounterInc, kCounterDec,
+    kCounterAdd, kCounterMin, kCounterMax, kCounterAnd, kCounterOr, kCounterXor, kCounterExchange, kCounterCompSwap, kCounterSub,
+    kImageLoad, kImageStore, kImageSize,
+    kImageAdd, kImageMin, kImageMax, kImageAnd, kImageOr, kImageXor, kImageExchange, kImageCompSwap,
     kTex, // sampling: kTex + TexMode + kTexProj + kTexOffset
     kTexelFetch = kTex + 16, kTexelFetchOffset, kTexSize, kTexLevels, kTexLodq, kTexGather, kTexGatherOffset,
 };
 enum TexMode : uint8_t { kTexImplicit, kTexBias, kTexLod, kTexGrad };
 constexpr uint8_t kTexProj = 4, kTexOffset = 8;
 inline bool is_texture(In in) { return in >= In::kTex; }
+inline bool is_mem_atomic(In in) { return in >= In::kAtomicAdd && in <= In::kAtomicCompSwap; }
+inline bool is_counter(In in) { return in >= In::kCounterRead && in <= In::kCounterSub; }
+inline bool is_image(In in) { return in >= In::kImageLoad && in <= In::kImageCompSwap; }
+inline bool is_image_atomic(In in) { return in >= In::kImageAdd && in <= In::kImageCompSwap; }
+// Reads or writes memory other invocations and the application see
+inline bool has_effects(In in) {
+    return in == In::kMemoryBarrier || in == In::kBarrier || is_mem_atomic(in) || (is_counter(in) && in != In::kCounterRead) || in == In::kImageStore ||
+           is_image_atomic(in);
+}
 // Argument index of the constant texel offset, 0 without one
 inline uint32_t tex_offset_arg(In in) {
     if (in == In::kTexelFetchOffset) return 3;
@@ -461,6 +517,8 @@ struct SymLink {
     uint8_t comp = 0;      // first component of a uniform packed into a shared slot
     uint16_t cbuf = 0;     // IR constant buffer of a uniform block's first element
     uint8_t index = 0;     // fragment output: source colour 0 or 1
+    bool aligned = false;  // packed with layout(component): every element in a slot of its own, from component comp on
+    uint32_t sbuf = kNone; // IR storage buffer of a storage block's first element or of an atomic counter
 };
 
 struct LowerIn {
@@ -472,6 +530,7 @@ struct LowerIn {
     Vec<char>* log;
     uint32_t sampler_lod = kNone; // Program::sampler_lod
     const Vec<Io>* need = nullptr; // outputs the next stage reads, written as zero if the shader leaves them out
+    uint32_t sbuf_size = kNone, image_size = kNone; // Program::sbuf_size and image_size
     uint32_t scalar_shadow = 0; // out: bit per sampler index read by shadow functions returning float
 };
 
@@ -507,6 +566,8 @@ struct SampShape {
     bool array, shadow;
 };
 SampShape samp_shape(Samp s);
+TexTarget image_target(Samp s);
+uint8_t image_coords(Samp s); // components of image coordinates, without the sample of multisampled images
 GlType gl_type(const Type& t);
 
 } // namespace gpu::shader::glsl

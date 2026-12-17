@@ -948,7 +948,7 @@ on the session, `Ctrl-C`, and several sessions at once. Setup on real hardware: 
 - Telnet (RFC 854): offers `WILL ECHO` and `WILL SGA`, refuses other options, skips subnegotiation,
   handles `IAC IAC`, maps `IP`/`EC`/`EL` to `Ctrl-C`/DEL/`Ctrl-U`. Input CR LF, CR NUL and bare LF become CR;
   output LF becomes CR LF and 0xFF is doubled. A raw `nc` client works the same way.
-- Login: banner with `/etc/hostname` (else `/ext2/etc/hostname`) and `/etc/version`; `Password:` without
+- Login: banner with `/etc/hostname` (else `/ext2/etc/hostname`) and `/proc/version`; `Password:` without
   echo; constant-time comparison; 2 s delay after a failure, 3 attempts, 60 s timeout. Successes and
   failures are logged with the peer address.
 - Session: `ptmx` → PTY N, `echoon`, open the master, spawn `sh --pty /dev/pts/N/slave` with rshd's own

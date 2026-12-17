@@ -51,22 +51,27 @@ const char* Isel::gs_prologue() {
     width(emit(Op::kAnd, gs.handle, phys(1, Type::kUD), imm(0xffff, Type::kUD)), 8).i.nomask = true;
 
     Vec<GsVertexIn> need;
-    for (const S::Inst& x : m.code) {
-        const uint32_t ns = S::op_info(x.op).srcs;
-        for (uint32_t k = 0; k < ns; ++k) {
-            const S::Src& s = x.src[k];
-            if (s.file != S::File::kInput || s.rel != S::kNoRel || S::gs_prim_input(m.inputs[s.index].sem)) continue;
-            bool seen = false;
-            for (const GsVertexIn& e : need) seen |= e.input == s.index && e.vertex == s.buf;
-            if (!seen) need.push({s.index, s.buf, S::kNoRel, 0, {}});
-        }
-    }
+    if (!fixed_inputs(need)) return "out of memory";
     if (need.size() <= kPreload)
         for (GsVertexIn& e : need) {
             gs_read(gs_handle(e.vertex), e);
             gs.in.push(e);
         }
-    return need.failed() || gs.in.failed() ? "out of memory" : gs_plan();
+    return gs.in.failed() ? "out of memory" : gs_plan();
+}
+
+bool Isel::fixed_inputs(Vec<GsVertexIn>& need) const {
+    for (const S::Inst& x : m.code) {
+        const uint32_t ns = S::op_info(x.op).srcs;
+        for (uint32_t k = 0; k < ns; ++k) {
+            const S::Src& s = x.src[k];
+            if (s.file != S::File::kInput || s.rel != S::kNoRel || (S::prim_input(m.inputs[s.index].sem) && !S::patch_io(m.inputs[s.index].sem))) continue;
+            bool seen = false;
+            for (const GsVertexIn& e : need) seen |= e.input == s.index && e.vertex == s.buf;
+            if (!seen) need.push({s.index, s.buf, S::kNoRel, 0, {}});
+        }
+    }
+    return !need.failed();
 }
 
 // URB handle of an input vertex. Invocations of one primitive share a dword per vertex instead of a GRF.
@@ -161,7 +166,8 @@ void Isel::gs_read(Opnd handle, GsVertexIn& e) {
 }
 
 Opnd Isel::gs_input(const S::Src& s, uint32_t comp) {
-    if (S::gs_prim_input(m.inputs[s.index].sem)) return input(s.index, comp);
+    const S::Sem sem = m.inputs[s.index].sem;
+    if (S::prim_input(sem) && !S::patch_io(sem)) return input(s.index, comp);
     auto same = [&](const GsVertexIn& e) {
         return e.input == s.index && e.vertex == s.buf && e.rel == s.rel && e.rel_comp == s.rel_comp;
     };
@@ -172,6 +178,11 @@ Opnd Isel::gs_input(const S::Src& s, uint32_t comp) {
     GsVertexIn e{s.index, s.buf, s.rel, s.rel_comp, {}};
     if (g.vec4_dispatch) {
         gs_read_vec4(e);
+        if (!gs.used.push(e)) fail("out of memory");
+        return e.c[comp];
+    }
+    if (m.stage != S::Stage::kGeometry) {
+        tess_read(s, e);
         if (!gs.used.push(e)) fail("out of memory");
         return e.c[comp];
     }

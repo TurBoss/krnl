@@ -119,6 +119,12 @@ struct GlBuffer {
     bool     texels = false;  // was attached to a buffer texture
     GLbitfield map_access = 0; // GL_MAP_*_BIT of the current mapping
     size_t   map_off = 0, map_len = 0;
+    bool     immutable = false; // made by glBufferStorage with the flags of storage
+    GLbitfield storage = 0;
+    uint8_t* seen = nullptr;  // while mapped persistently for writing: the contents commands issued so far were given
+
+    // A mapping that keeps the buffer from being used otherwise
+    bool locked() const { return mapped && !(map_access & GL_MAP_PERSISTENT_BIT); }
 };
 
 // Fence sync object (ARB_sync): server query kSyncQuery + index
@@ -147,14 +153,33 @@ struct GlXfbBinding {
     uint32_t buf;
     size_t   off, size; // size 0: up to the end of the buffer
 };
-struct GlXfb {
-    bool     active;
+// Transform feedback object (GL_ARB_transform_feedback2), the bound one's state lives in GlXfb
+struct GlXfbObject {
+    bool     allocated, created;
+    bool     active, paused, ended; // ended: after a glEndTransformFeedback
+    bool     started; // a draw with a geometry shader recorded since glBeginTransformFeedback
     GLenum   mode;
-    uint32_t bound; // GL_TRANSFORM_FEEDBACK_BUFFER
+    GLuint   prog[3]; // programs it records with, referenced while active
     GlXfbBinding bind[abi::kPipeMaxStreamBuffers];
-    uint64_t verts; // recorded since glBeginTransformFeedback; nonzero after any draw with a geometry shader
-    uint64_t generated, written; // primitives so far
+    uint64_t verts;   // recorded since glBeginTransformFeedback without a geometry shader
+    uint64_t range_at; // vertices ahead of the ranges that draws with one append to
+    bool recording() const { return active && !paused; }
+};
+// Primitives that draws with a geometry shader recorded: counted by server query kCountQuery + index on behalf of a
+// feedback object and the query active meanwhile
+struct GlXfbCount {
+    bool     allocated, ready, used; // used: the server has its query
+    uint32_t object, query;          // object: name + 1; 0 for none or gone
+    uint64_t value;
+};
+constexpr uint32_t kCountQuery = 0x40000000u; // above the query names
+struct GlXfb : GlXfbObject {
+    uint32_t object; // its name
+    uint32_t bound;  // GL_TRANSFORM_FEEDBACK_BUFFER
+    uint64_t generated, written; // primitives so far, without those of GlXfbCount
     uint32_t query[2];           // active queries of these counts
+    uint32_t count;              // index + 1 of the open GlXfbCount
+    uint32_t appends;            // name + 1 of the object the pipe can append to
 };
 
 // Uniform buffer binding points (gl_ubo.cc)
@@ -166,6 +191,29 @@ struct GlUboBinding {
 struct GlUbo {
     uint32_t     bound; // GL_UNIFORM_BUFFER
     GlUboBinding bind[kMaxUboBindings];
+};
+
+// Binding points of buffers and images shaders write (gl_storage.cc)
+constexpr uint32_t kMaxSsboBindings = 32u, kMaxCounterBindings = 8u, kMaxImageUnits = 32u, kSsboAlign = 256u;
+struct GlImageUnit {
+    GLuint tex;
+    GLint  level, layer;
+    GLenum access, format; // 0: not bound since the context was made
+    bool   layered;
+};
+struct GlStorage {
+    uint32_t     ssbo_bound, counter_bound, dispatch_bound; // GL_SHADER_STORAGE_BUFFER, GL_ATOMIC_COUNTER_BUFFER, GL_DISPATCH_INDIRECT_BUFFER
+    GlUboBinding ssbo[kMaxSsboBindings], counter[kMaxCounterBindings];
+    GlImageUnit  image[kMaxImageUnits];
+};
+
+// Program pipeline object (gl_sso.cc): program names per stage, 0 vertex, 1 fragment, 2 geometry
+struct GlPipeline {
+    bool        allocated, created; // named by glGenProgramPipelines, and used since
+    bool        validated;
+    GLuint      stage[3], compute;
+    GLuint      active;             // glActiveShaderProgram
+    const char* log;                // why glValidateProgramPipeline failed
 };
 
 // Texture targets a unit binds separately (GL 2.1 section 3.8.12); kTgtCount for other enums
@@ -216,7 +264,6 @@ inline bool pipe2d_target(GLenum target, uint32_t& k, uint32_t& face) {
     return k != kTgtCount;
 }
 
-
 // Last image specified on a proxy target, all zero when it did not fit (GL 2.1 section 3.8.1)
 struct GlProxy {
     uint32_t level, width, height, depth;
@@ -245,6 +292,7 @@ struct GlSampler : GlSampling {
 // Texture object parameters (GL 2.1 table 6.16), GL_TEXTURE_BIT state of the bound objects
 struct GlTexParams : GlSampling {
     GLenum   depth_mode;
+    GLenum   ds_mode;    // GL_DEPTH_STENCIL_TEXTURE_MODE
     GLenum   swizzle[4]; // GL_RED .. GL_ALPHA, GL_ZERO, GL_ONE
     float    priority;
     int32_t  base_level, max_level;
@@ -266,8 +314,7 @@ struct GlTexture : GlTexParams {
     abi::PipeFmt pipe_fmt;
     uint8_t  pipe_stale; // kPipeStale*: GPU-side changes not yet in the pipe copy
     bool     gem_mips;   // gem_handle holds a mip chain
-    bool     gem_stale;  // GPU-side changes went only into the pipe copy, which pipe drivers sample
-    bool     gem_defer;  // level 0 is defined, the fixed-function BO is created on first use (tex_gem_bo)
+    bool     gem_stale;  // GPU-side changes went only into the pipe copy
     uint32_t gen;        // content generation, render targets reload when it changes
     uint32_t serial;     // unique per texture object, keys its separately stored mip images
     uint32_t samples;    // per texel of multisampled targets, else 0
@@ -276,6 +323,11 @@ struct GlTexture : GlTexParams {
     GLenum   face_ifmt[6];    // cube maps: internal format of each face's level 0
     uint32_t buffer;          // buffer textures: the attached object, its texel format is ifmt
     size_t   buf_off, buf_size; // range of it, size 0 for all
+    // Texture views (GL_ARB_texture_view): textures share pipe_handle, each with its own format pipe_fmt and part of it
+    bool     shared;
+    uint32_t view_level, view_layer; // first ones in the storage
+    uint32_t imm_levels;             // GL_TEXTURE_IMMUTABLE_LEVELS
+    bool     rgba; // colours are stored in RGBA order, as images of other formats see them
 };
 // Block data of a compressed image (gl_compress.cc)
 struct GlCompImage {
@@ -284,6 +336,7 @@ struct GlCompImage {
     abi::PipeFmt fmt;
     uint8_t* blocks; // of the layers in turn
     uint32_t z;      // of a single layer from comp_layer()
+    uint8_t* mem;    // allocation with the blocks, which the images of texture views share
 };
 constexpr uint8_t kPipeStaleBase = 1u << 0;
 constexpr uint8_t kPipeStaleMips = 1u << 1;
@@ -426,6 +479,8 @@ struct GlFbo {
     GlAttach att[kAttCount];
     GLenum   draw_bufs[kMaxDrawBuffers], read_buf;
     uint32_t dummy_color, dummy_w, dummy_h, dummy_samples; // fixed-function colour target without colour attachment
+    GLint    def_w, def_h, def_layers, def_samples;        // without attachments (GL_ARB_framebuffer_no_attachments)
+    bool     def_fixed;
 };
 
 // Render target of an attached texture level: top-down like window surfaces, synced to the texture's
@@ -444,6 +499,7 @@ struct GlTexRt {
 struct GlImagePlace {
     uint32_t handle, level, layer;
     bool part = false; // one image of a mipmapped or layered texture, or stored in fewer components
+    abi::PipeFmt view = abi::PipeFmt::kNone; // format of a texture view, kNone: the storage's own
 };
 
 struct GlFbView {
@@ -494,6 +550,9 @@ struct GlPixelMode {
     float   zoom_x, zoom_y;
 };
 
+constexpr uint32_t kMaxViewports = abi::kPipeMaxViewports;
+struct GlViewRect { float x, y, w, h, n, f; }; // window coordinates of GL and the depth range
+
 struct SavedAttrib {
     GLbitfield mask;
     // GL_ENABLE_BIT
@@ -501,6 +560,7 @@ struct SavedAttrib {
     bool lighting_en, color_mat_en, normalize_en, rescale_norm_en, fog_en, stencil_test;
     bool poly_offset_fill, poly_offset_line, poly_offset_point;
     uint8_t clip_plane_mask;
+    bool clip_upper, clip_zero;
     GlLight lights[kMaxGlLights]; // enables, and GL_LIGHTING_BIT
     bool tex_en[kMaxTexUnits][kTgtCount];
     uint8_t gen_en[kMaxTexUnits];
@@ -510,7 +570,7 @@ struct SavedAttrib {
     GLenum mat_mode, hints[kHints];
     float clip_planes[kMaxClipPlanes][4];
     uint32_t list_base;
-    float sample_cov_val;
+    float sample_cov_val, min_sample_shading;
     uint32_t sample_mask;
     bool sample_cov_inv;
     GlPixelMode pixel; // GL_PIXEL_MODE_BIT; the pixel maps are copies owned by the entry
@@ -531,6 +591,9 @@ struct SavedAttrib {
     uint32_t sc_x, sc_y, sc_w, sc_h;
     float vp_gl_y;
     int32_t sc_gl[4];
+    GlViewRect more_vp[kMaxViewports - 1];
+    int32_t more_sc[kMaxViewports - 1][4];
+    uint32_t more_sc_en; // also GL_ENABLE_BIT
     // GL_COLOR_BUFFER_BIT
     GlBlendState blending; // GL_ENABLE_BIT takes the enables
     GLenum alpha_func, draw_bufs[kMaxDrawBuffers], logic_op;
@@ -601,13 +664,21 @@ struct GlClientArrays {
 };
 
 // Generic vertex attribute array
+// Vertex buffer binding point (GL_ARB_vertex_attrib_binding)
+struct GlVertexBinding {
+    uint32_t  buf;
+    uintptr_t off; // client address without a buffer
+    uint32_t  stride, divisor; // divisor: instances per element, 0 advances per vertex
+};
+
 struct GlVertexAttrib {
     bool        enabled, normalized, integer; // integer: glVertexAttribIPointer, read without conversion
     GLint       size;
     GLenum      type;
-    GLsizei     stride;
+    GLsizei     stride; // as given to gl*Pointer, with ptr
     const void* ptr;
-    uint32_t    vbo, divisor; // divisor: instances per element, 0 advances per vertex
+    uint32_t    rel, binding; // offset in the elements of a binding point
+    GlVertexBinding bind;     // the binding point of the same index
 };
 
 // Contents of a vertex array object (gl_vao.cc)
@@ -649,9 +720,17 @@ constexpr uint32_t kSgCount = 9;
 // Texture objects feed the samplers, the fixed-function program (completeness, base format) and render targets
 constexpr uint32_t kSgTexObj = kSgTex | kSgFf | kSgFrag;
 
+// State the last fixed-function commands were sent for (gl_fixed.cc): per-vertex materials and state_changed sequences
+struct GlFixedSent {
+    bool     valid;
+    uint32_t pvm;
+    uint64_t mv, proj, tex, ff, values;
+};
+
 struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     bool      imm_pending; // Begin/End primitives wait for more to join (glsl_imm_flush)
     bool      ready;
+    uint8_t   image_caps; // of raw_images_ok() and classes_ok(), 0 before the first use
     uint64_t  sg_seq, sg_gen[kSgCount]; // state_changed: sequence of the last change of each group
     abi::IoRing ring;
     int32_t   drm_fd, shm_id;
@@ -666,6 +745,7 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     uint32_t  bo[2];
     uint32_t  z_bo, cur_buf;
     bool      double_buf;
+    bool      covers;               // the window is at least as large as the screen: presents may flip
     bool      front_present;        // the front buffer is a private BO: glFlush presents it
     bool      front_drawn;          // the front buffer may have changed since it was presented
 
@@ -687,6 +767,7 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     bool      multisample_en, sample_cov_en, sample_cov_inv, z_is_24s8;
     uint64_t  misc_caps; // enables without an implementation of their own, bit per kMiscCaps entry
     bool      front_ccw, color_mask_all;
+    bool      clip_upper, clip_zero; // glClipControl
     GLenum    depth_func, alpha_func, provoking, shade_model, poly_mode, poly_mode_front, poly_mode_back;
     GLenum    color_ctrl, color_mat_mode;
     GLenum    draw_bufs[kMaxDrawBuffers], read_buffer; // window draw buffers
@@ -696,7 +777,7 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     uint8_t   stencil_back_ref, stencil_back_mask, stencil_back_writemask;
     uint32_t  clear_z24;
     GLenum    fog_coord_src;
-    float     alpha_ref, line_width, sample_cov_val;
+    float     alpha_ref, line_width, sample_cov_val, min_sample_shading;
     uint32_t  sample_mask; // GL_SAMPLE_MASK_VALUE
     float     poly_offset_factor, poly_offset_units;
     float     blend_color[4];
@@ -733,12 +814,14 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     DynArray<FbVert> fb_verts;
     uint32_t  unpack_align, unpack_row_len, unpack_skip_px, unpack_skip_rows, unpack_img_height, unpack_skip_imgs;
     uint32_t  pack_align, pack_row_len, pack_skip_px, pack_skip_rows, pack_img_height, pack_skip_imgs;
+    uint32_t  unpack_block[4], pack_block[4]; // GL_UNPACK_COMPRESSED_BLOCK_WIDTH, _HEIGHT, _DEPTH, _SIZE
     uint8_t   clip_plane_mask;
     float     clip_planes[kMaxClipPlanes][4]; // eye space
     DynArray<GlQuery>     queries;
     uint32_t  active_query[abi::kPipeQueryTypes]; // per target: GL_SAMPLES_PASSED, GL_TIME_ELAPSED_EXT
     GlXfb     xfb;
     GlUbo             ubo;
+    GlStorage         storage;
     uint32_t  cond_query;   // query of the conditional rendering in progress
     bool      cond_discard; // its result discards rendering commands
     bool      win_rgb; // window colour buffers without alpha bits: alpha reads as 1 and is not written
@@ -748,15 +831,28 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     uint32_t  active_tex_unit, client_tex_unit;
     uint32_t  bound_vbo, bound_ibo, active_prog, bound_fbo, read_fbo, bound_rbo;
     uint32_t  bound_pack_buf, bound_unpack_buf; // GL_PIXEL_PACK_BUFFER, GL_PIXEL_UNPACK_BUFFER
+    size_t    pack_at, pack_bytes;              // what the current pack operation may write of its buffer
     uint32_t  bound_copy_read, bound_copy_write; // ARB_copy_buffer
     uint32_t  bound_tex_buf;
     uint32_t  bound_indirect; // ARB_draw_indirect
+    uint32_t  bound_query_buf; // ARB_query_buffer_object
     uint32_t  restart_index; // GL_PRIMITIVE_RESTART
     GLuint    base_instance; // first element of per-instance arrays in the draw in progress (ARB_base_instance)
     GLint     base_vertex;   // added to the indices of the draw in progress (ARB_draw_elements_base_vertex)
+    uint32_t  draw_param[3]; // DrawParam of it, as vertex shaders read them (ARB_shader_draw_parameters)
+    DynArray<GlPipeline> pipelines;
+    DynArray<GlXfbObject> xfb_objects;
+    GlXfbObject          xfb_default; // object 0 while another one is bound
+    DynArray<GlXfbCount> xfb_counts;
+    uint32_t          bound_pipeline;
     DynArray<GlSync> syncs;  // fences, the GLsync of entry i is i + 1
     bool      core;          // core profile: fixed function and the other removed features do not exist
     bool      fwd_compat;    // created with the forward-compatible flag
+    bool      debug_ctx, debug_output; // created as debug context, GL_DEBUG_OUTPUT
+    struct DebugState* debug; // gl_debug.cc, with the first use
+    bool      robust, lose_on_reset, lost; // GL_KHR_robustness, see glContextRobustness
+    uint32_t  losses[3];     // DrmResetStatus guilty, innocent, unknown that the application knows
+    uint64_t  pack_limit;    // bytes the client memory of a pack operation has plus 1, 0 without a limit
     DynArray<GlFbo>       fbos;
     DynArray<GlRbo>       rbos;
     DynArray<GlTexRt>     tex_rts;
@@ -765,6 +861,9 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     uint32_t  coord_w, coord_h;  // draw framebuffer size the viewport and scissor were derived for
     bool      coord_up;          // draw_up() then
     int32_t   sc_gl[4];
+    GlViewRect more_vp[kMaxViewports - 1]; // viewports from 1 on, for programs with gl_ViewportIndex (gl_viewport.cc)
+    int32_t   more_sc[kMaxViewports - 1][4];
+    uint32_t  more_sc_en; // bit i: scissor test of viewport i
     GlTexUnit tex_units[kMaxTexUnits];
     GlTexture def_tex[kTgtCount]; // texture objects named 0 (GL 2.1 section 3.8.12), bound as kDefTex + target
     GlProxy   proxy[kTgtCount];
@@ -774,6 +873,7 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     DynArray<GlVao*> vaos;        // by name - 1
     GlArrayState*    vao_default; // arrays of object 0 while another one is bound
     uint32_t         bound_vao, deleted_bufs;
+    uint32_t         persistent_maps; // buffers with a persistent mapping
 
     // Lighting, material & fog
     GlLight    lights[kMaxGlLights];
@@ -802,9 +902,10 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     uint32_t  tex_serial;
     NameSet             buf_names;
     NameTable<GlBuffer> buffers; // exist once bound
-    GlslState* glsl;      // GLSL objects and programmable pipeline state, nullptr without kDrmCapPipe
+    GlslState* glsl;      // pipe state and GLSL objects, nullptr without kDrmCapPipe
     ArbState* arb;        // ARB vertex and fragment programs, with glsl
     abi::PipeCaps pipe_caps;
+    GlFixedSent   fixed_sent;
 
     // Generic vertex attributes (GL 2.0)
     using GlAttrib = GlVertexAttrib;
@@ -857,6 +958,14 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
 extern uint8_t g_gl_storage[];
 inline GlContext& ctx() { return *reinterpret_cast<GlContext*>(g_gl_storage); }
 
+// Cards without shaders take the fixed-function state itself (gl_fixed.cc)
+inline bool hw_fixed(const GlContext& g) { return g.glsl && g.pipe_caps.level == static_cast<uint32_t>(abi::PipeLevel::kFixed); }
+inline bool has_glsl(const GlContext& g) { return g.glsl && !hw_fixed(g); }
+// No GPU draws here: the software pipe does
+inline bool sw_display(uint32_t caps) { return (caps & (abi::kDrmCapPipe | abi::kDrmCapPipeHw | abi::kDrmCap3dAccel)) == abi::kDrmCapPipe; }
+// Drivers with the triangle commands (k3d*) only: vertex work on the CPU, 2D textures in plain BOs
+inline bool old_3d(const GlContext& g) { return !g.glsl || !((g.caps & abi::kDrmCapPipeHw) || hw_fixed(g) || sw_display(g.caps)); }
+
 inline void state_changed(uint32_t groups) {
     GlContext& g = ctx();
     const uint64_t v = ++g.sg_seq;
@@ -883,7 +992,7 @@ inline void init_tex(GlTexture& t) {
     t.allocated = true;
     t.serial = ++ctx().tex_serial;
     init_sampling(t);
-    t.depth_mode = ctx().core ? GL_RED : GL_LUMINANCE, t.base_fmt = GL_RGBA;
+    t.depth_mode = ctx().core ? GL_RED : GL_LUMINANCE, t.ds_mode = GL_DEPTH_COMPONENT, t.base_fmt = GL_RGBA;
     for (uint32_t i = 0; i < 4; ++i) t.swizzle[i] = GL_RED + i;
     t.priority = 1.0f;
     t.max_level = 1000;
@@ -964,10 +1073,11 @@ inline bool buf_name_ok(const GlContext& g, uint32_t id) {
     return !g.core || !id || (g.buf_names.has(id) && !(b && b->deleted));
 }
 bool xfb_ok();
+constexpr GLuint kVertexStreams = 1; // of geometry shaders
 // Enum passed as a float parameter; 0 for values that are none
 inline GLenum float_enum(GLfloat v) { return v >= 0.0f && v < 65536.0f ? static_cast<GLenum>(v) : 0u; }
 void array_element(GLint i); // glArrayElement without GL_PRIMITIVE_RESTART
-inline bool restart_ok() { return ctx().glsl != nullptr; } // GL_PRIMITIVE_RESTART
+inline bool restart_ok() { return has_glsl(ctx()); } // GL_PRIMITIVE_RESTART
 // Buffer textures (gl_texbuf.cc)
 constexpr GLintptr kTexBufferAlign = 16;
 struct TexBufferView {
@@ -975,6 +1085,8 @@ struct TexBufferView {
     uint32_t swizzle, offset, elements;
 };
 bool tex_buffer_ok();
+inline bool enhanced_ok() { return xfb_ok() && tex_buffer_ok(); } // GL_ARB_enhanced_layouts: GLSL 1.40
+abi::PipeFmt tex_buffer_fmt(GLenum ifmt); // kNone for formats buffer textures do not have
 bool tex_buffer_view(const GlTexture& t, TexBufferView& v);
 bool tex_buffer_level(const GlTexture& t, GLenum pname, GLint* v); // glGetTexLevelParameter
 void tex_buffer_deleted(uint32_t id);
@@ -982,8 +1094,36 @@ bool buffer_in_texture(uint32_t id);
 // GL_INVALID_OPERATION for primitives that the geometry shader or the active recording does not take
 bool xfb_mode_ok(GLenum mode);
 size_t xfb_room(const GlXfbBinding& b); // bytes of the buffer range
-// Around a draw with a geometry shader: gpu-srv counts its primitives for the active queries
+// Around a draw with a geometry shader: gpu-srv counts its primitives for the active queries and feedback objects
 void prim_queries(bool on);
+bool xfb_query_result(uint32_t id, bool wait, uint64_t& v); // adds the counts of query id, false while one is pending
+void xfb_query_drop(uint32_t id);
+inline void xfb_count_close() { ctx().xfb.count = 0u; } // the next draw with a geometry shader starts another
+GlXfbObject* xfb_object(GLuint name); // object of a name, 0 for the default one; nullptr with an error for others
+uint64_t xfb_verts(const GlXfbObject& o, uint32_t name); // vertices recorded, waits for those of geometry shaders
+bool xfb_uses_buffer(uint32_t id);     // by an object other than the bound one
+bool xfb_uses_program(GLuint prog);    // by an active object
+void xfb_release();
+// gl_viewport.cc
+bool viewports_ok(); // GL_ARB_viewport_array
+bool cull_distance_ok(); // GL_ARB_cull_distance
+bool no_attach_ok();     // GL_ARB_framebuffer_no_attachments
+bool stencil_tex_ok(); // GL_ARB_stencil_texturing, GL_ARB_texture_stencil8
+uint32_t max_viewports();
+float window_y(const GlContext& g, float ndc); // window coordinates of the first viewport
+float window_z(const GlContext& g, float ndc);
+bool vertex_layer_ok(); // gl_Layer and gl_ViewportIndex in vertex shaders
+GlViewRect view_rect(const GlContext& g, uint32_t i);
+const int32_t* view_scissor(const GlContext& g, uint32_t i);
+bool view_scissor_on(const GlContext& g, uint32_t i);
+void views_init(GlContext& g); // like viewport 0
+void viewport_set(uint32_t first, uint32_t end, float x, float y, float w, float h);
+void depth_range_set(uint32_t first, uint32_t end, double n, double f);
+void scissor_set(uint32_t first, uint32_t end, const int32_t box[4]);
+void scissor_enable(uint32_t first, uint32_t end, bool on);
+int view_state(GLenum pname, float v[2]);
+int view_indexed(GLenum target, GLuint index, double v[4]);
+void scissor_storage(const int32_t gl[4], uint32_t out[4]); // in rows of the draw framebuffer, x, y, w, h (gl_fbo.cc)
 bool gs_ok();     // geometry shaders, adjacency primitives and layered framebuffers
 bool gs_active(); // the program in use has a geometry shader
 constexpr GLenum kNoDrawClass = 0xffffffffu;
@@ -992,7 +1132,9 @@ void xfb_buffer_deleted(uint32_t id);
 bool xfb_indexed(GLenum target, GLuint index, GLint64& v);
 uint64_t xfb_count(GLenum target); // primitives counted so far for a primitive query target
 uint32_t* query_slot(GLenum target); // active query of a target, nullptr for unknown ones
-uint32_t glsl_capture_buffers(); // buffers the program in use records to, 0 without captured varyings
+uint32_t glsl_capture_buffers();
+void glsl_programs_used(GLuint (&prog)[3]); // names in use: the program, or those of the pipeline's stages // bit per buffer the program in use records to, 0 without captured varyings
+bool bind_range(GLuint first, GLsizei count, GLuint limit); // of the bind commands for several objects, gl_bind.cc
 void glsl_buffer_sync(uint32_t id); // makes the CPU copy of a buffer current after the GPU wrote to it
 
 bool ubo_ok();
@@ -1001,12 +1143,47 @@ void ubo_buffer_deleted(uint32_t id);
 bool ubo_is_bound(uint32_t id);
 bool ubo_indexed(GLenum target, GLuint index, GLint64& v); // as xfb_indexed
 bool ubo_get_integer(GLenum pname, const gpu::shader::glsl::Options& o, GLint& v);
-void ubo_bind(GLuint index, GLuint buffer, GLintptr offset, GLsizeiptr size);
+void ubo_bind(GLenum target, GLuint index, GLuint buffer, GLintptr offset, GLsizeiptr size); // of buf_slots()
 bool ubo_program_iv(const gpu::shader::glsl::Program& p, GLenum pname, GLint* v);
+// gl_storage.cc
+bool ssbo_ok();     // GL_ARB_shader_storage_buffer_object
+bool counters_ok(); // GL_ARB_shader_atomic_counters
+bool images_ok();   // GL_ARB_shader_image_load_store
+bool compute_ok();  // GL_ARB_compute_shader
+void storage_limits(gpu::shader::glsl::Options& o); // from the pipe's capabilities
+// Indexed binding points of a buffer target: uniform, shader storage and atomic counter buffers
+struct BufSlots {
+    GlUboBinding* bind;
+    uint32_t      n, align;
+};
+bool buf_slots(GLenum target, BufSlots& s);
+void storage_buffer_deleted(uint32_t id);
+void storage_texture_deleted(uint32_t id);
+bool storage_indexed(GLenum target, GLuint index, GLint64& v); // as xfb_indexed
+bool storage_get_integer(GLenum pname, const gpu::shader::glsl::Options& o, GLint& v);
+bool storage_program_iv(const gpu::shader::glsl::Program& p, GLenum pname, GLint* v);
+uint32_t storage_block_members(const gpu::shader::glsl::Program& p, uint32_t block, GLint* out); // as ubo_block_members
+uint32_t counter_buffer_members(const gpu::shader::glsl::Program& p, uint32_t buffer, GLint* out);
+abi::PipeFmt image_unit_fmt(GLenum format); // texel format of an image unit's accesses
+// Image a unit refers to for a variable of IR target ir; kNone handle when its accesses are undefined
+struct ImageView {
+    GlTexture* tex;
+    uint32_t   handle, level, first, layers, size[4]; // size: as imageSize() returns it
+    abi::PipeFmt fmt;
+};
+bool image_view(const GlImageUnit& u, GLenum type, ImageView& v);
+uint32_t* glsl_storage_bind(GLuint prog, uint32_t block); // binding point of a storage block of program prog
+void glsl_dispatch(const uint32_t* groups, size_t indirect); // indirect: offset in the buffer bound for it, without groups
+bool glsl_tex_to_rgba(GlTexture& t); // converts the stored colours
 // Reflection of a program object's last link and the binding point of each of its blocks; nullptr with an error
-const gpu::shader::glsl::Program* glsl_program(GLuint name, gpu::Vec<uint32_t>** block_bind);
+const gpu::shader::glsl::Program* glsl_program(GLuint name, gpu::Vec<uint32_t>** block_bind, bool* linked = nullptr);
+// Indices of the uniforms in a block, returns their number
+uint32_t ubo_block_members(const gpu::shader::glsl::Program& p, uint32_t block, GLint* out);
+const gpu::shader::glsl::Options& glsl_options(); // with a programmable pipe only
 // abi::kFmtCap* the pipe reports for f, or implied (GL's own assumption) when it reports none
 uint32_t glsl_fmt_caps(abi::PipeFmt f, uint32_t implied);
+// Whether f has all of the caps kFmtCapRender, Blend, Filter and Multisample, implied ones if the pipe reports none
+bool fmt_can(abi::PipeFmt f, uint32_t caps);
 
 // Binding point of a buffer target, nullptr for an unknown target
 inline uint32_t* buf_binding(GlContext& g, GLenum target) {
@@ -1019,11 +1196,16 @@ inline uint32_t* buf_binding(GlContext& g, GLenum target) {
     case GL_COPY_WRITE_BUFFER:    return &g.bound_copy_write;
     case GL_TRANSFORM_FEEDBACK_BUFFER: return xfb_ok() ? &g.xfb.bound : nullptr;
     case GL_UNIFORM_BUFFER:       return ubo_ok() ? &g.ubo.bound : nullptr;
-    case GL_DRAW_INDIRECT_BUFFER: return g.glsl ? &g.bound_indirect : nullptr;
+    case GL_SHADER_STORAGE_BUFFER: return ssbo_ok() ? &g.storage.ssbo_bound : nullptr;
+    case GL_ATOMIC_COUNTER_BUFFER: return counters_ok() ? &g.storage.counter_bound : nullptr;
+    case GL_DISPATCH_INDIRECT_BUFFER: return compute_ok() ? &g.storage.dispatch_bound : nullptr;
+    case GL_DRAW_INDIRECT_BUFFER: return has_glsl(g) ? &g.bound_indirect : nullptr;
+    case GL_QUERY_BUFFER:         return has_glsl(g) ? &g.bound_query_buf : nullptr;
     case GL_TEXTURE_BUFFER:       return tex_buffer_ok() ? &g.bound_tex_buf : nullptr;
     default:                      return nullptr;
     }
 }
+inline GlRbo* find_rbo(GlContext& g, uint32_t id) { return id && id <= g.rbos.count ? &g.rbos[id - 1u] : nullptr; }
 inline GlFbo* find_fbo(GlContext& g, uint32_t id) {
     return (id > 0u && id <= g.fbos.count) ? &g.fbos[id - 1u] : nullptr;
 }
@@ -1077,7 +1259,16 @@ bool query_cmd(abi::GpuCmdOp op, uint32_t id, uint32_t type = kQuerySamples, uin
 // Internal passes (stencil image bit planes) are excluded from the active query
 void query_pause(bool pause);
 
-void set_err(GLenum e);
+void set_err(GLenum e, const char* where = __builtin_FUNCTION());
+void debug_error(GLenum e, const char* where);   // message of an error
+bool debug_enable(GLenum cap, bool on);          // GL_DEBUG_OUTPUT, GL_DEBUG_OUTPUT_SYNCHRONOUS
+bool debug_enabled(GLenum cap);
+bool debug_state(GLenum pname, GLint& v);
+bool debug_pointer(GLenum pname, GLvoid** p);
+void debug_release();
+void label_drop(GLenum kind, GLuint name);       // the object of this name ends
+bool robust_init();                              // reset counts of a new context
+inline bool pack_fits(uint64_t bytes) { return !ctx().pack_limit || bytes < ctx().pack_limit; }
 int state_count(GLenum pname); // values of a glGet state, gl_ctx.cc
 // Errors of the calls in this scope only; an earlier error stays the one that glGetError returns
 struct ErrScope {
@@ -1107,11 +1298,10 @@ struct DlCall {
 template <class F> struct DlCallOf : DlCall { F fn; };
 bool dl_record_call(DlCall* call); // takes ownership; true when the command is only compiled
 
-// Commands not allowed between Begin and End (GL 2.1 section 2.6.3); true when the caller returns
 // Functions the core profile removes
-inline bool core_rejects() {
+inline bool core_rejects(const char* where = __builtin_FUNCTION()) {
     if (!ctx().core) return false;
-    set_err(GL_INVALID_OPERATION);
+    set_err(GL_INVALID_OPERATION, where);
     return true;
 }
 bool enum_removed(GLenum e);    // e does not exist in this core context (enums from 0x0b00 on)
@@ -1123,9 +1313,10 @@ inline bool draw_mode_valid(GLenum mode) {
            (mode >= GL_LINES_ADJACENCY && mode <= GL_TRIANGLE_STRIP_ADJACENCY && gs_ok());
 }
 
-inline bool begin_reject() {
-    if (!ctx().in_begin) return false;
-    set_err(GL_INVALID_OPERATION);
+// Commands not allowed between Begin and End (GL 2.1 section 2.6.3) or in a lost context; true when the caller returns
+inline bool begin_reject(const char* where = __builtin_FUNCTION()) {
+    if (!ctx().in_begin && !ctx().lost) return false;
+    set_err(GL_INVALID_OPERATION, where);
     return true;
 }
 
@@ -1149,30 +1340,34 @@ template <class F> bool dl_compile_call(const void* data, size_t data_bytes, con
     ctx().rec_list_id = rec;
     return true;
 }
-template <class F> bool gl_compile_data(const void* data, size_t data_bytes, const F& fn) {
-    return ctx().rec_list_id ? dl_compile_call(data, data_bytes, fn) : begin_reject();
+template <class F> bool gl_compile_data(const void* data, size_t data_bytes, const F& fn, const char* where = __builtin_FUNCTION()) {
+    return ctx().rec_list_id ? dl_compile_call(data, data_bytes, fn) : begin_reject(where);
 }
 // Commands allowed between Begin and End (vertex attributes) only compile
 template <class F> bool dl_compile_attr(const F& fn) {
     return ctx().rec_list_id && dl_compile_call(nullptr, 0u, [fn](const void*) { fn(); });
 }
-template <class F> bool gl_compile(const F& fn) {
-    return gl_compile_data(nullptr, 0u, [fn](const void*) { fn(); });
+template <class F> bool gl_compile(const F& fn, const char* where = __builtin_FUNCTION()) {
+    return gl_compile_data(nullptr, 0u, [fn](const void*) { fn(); }, where);
 }
 
 // Unpack pixel store state; images compile with the state of compile time (GL 2.1 section 5.4)
 struct UnpackState {
     uint32_t align, row_len, skip_px, skip_rows, img_height, skip_imgs;
     bool lsb, swap;
+    uint32_t block[4] = {};
     static UnpackState save() {
         const GlContext& g = ctx();
-        return {g.unpack_align, g.unpack_row_len, g.unpack_skip_px, g.unpack_skip_rows, g.unpack_img_height,
-                g.unpack_skip_imgs, g.unpack_lsb, g.unpack_swap};
+        UnpackState s{g.unpack_align, g.unpack_row_len, g.unpack_skip_px, g.unpack_skip_rows, g.unpack_img_height,
+                      g.unpack_skip_imgs, g.unpack_lsb, g.unpack_swap};
+        __builtin_memcpy(s.block, g.unpack_block, sizeof(s.block));
+        return s;
     }
     void apply() const {
         GlContext& g = ctx();
         g.unpack_align = align, g.unpack_row_len = row_len, g.unpack_skip_px = skip_px, g.unpack_skip_rows = skip_rows;
         g.unpack_img_height = img_height, g.unpack_skip_imgs = skip_imgs, g.unpack_lsb = lsb, g.unpack_swap = swap;
+        __builtin_memcpy(g.unpack_block, block, sizeof(block));
     }
 };
 bool px_buffer_ptr(bool pack, GLenum format, GLenum type, GLsizei w, GLsizei h, GLsizei d, const void*& p);
@@ -1205,7 +1400,7 @@ public:
 struct SavedClientAttrib {
     GLbitfield      mask;
     UnpackState     unpack;
-    uint32_t        pack_align, pack_row_len, pack_skip_px, pack_skip_rows, pack_img_height, pack_skip_imgs;
+    uint32_t        pack_align, pack_row_len, pack_skip_px, pack_skip_rows, pack_img_height, pack_skip_imgs, pack_block[4];
     bool            pack_lsb, pack_swap;
     GlClientArrays  arrays;
     GlTexCoordArray tex[kMaxTexUnits];
@@ -1241,14 +1436,21 @@ template <class F> void index_tex_image(GLsizei w, GLsizei h, GLsizei d, GLenum 
     rgba.release();
 }
 
+// Place of compressed blocks in client memory with the pixel store state (GL_ARB_compressed_texture_pixel_storage)
+struct BlockStore {
+    uint64_t skip, row, image; // bytes to the first block, between rows of blocks and between images
+    uint64_t bytes;            // to the end of the last block
+};
+BlockStore block_store(bool pack, bool sliced, abi::PipeFmt f, uint32_t w, uint32_t h, uint32_t d);
+bool block_store_ok(bool pack, bool sliced); // false after an error
 uint64_t image_bytes(bool pack, GLsizei w, GLsizei h, GLsizei d, GLenum format, GLenum type);
 uint32_t px_elem_bytes(GLenum type);
 // Components of a pixel of a packed integer type in format order; store clamps to their widths. False: not packed
 bool px_packed_load(GLenum type, const uint8_t* p, bool swap, int64_t c[4]);
 bool px_packed_store(GLenum type, uint8_t* p, bool swap, const int64_t c[4]);
 template <class F> bool gl_compile_image(const void* pixels, GLsizei w, GLsizei h, GLsizei d, GLenum format, GLenum type,
-                                         const F& fn) {
-    if (!ctx().rec_list_id) return begin_reject();
+                                         const F& fn, const char* where = __builtin_FUNCTION()) {
+    if (!ctx().rec_list_id) return begin_reject(where);
     const UnpackState st = UnpackState::save();
     const uint64_t bytes = image_bytes(false, w, h, d, format, type);
     if (bytes > static_cast<size_t>(-1)) return set_err(GL_OUT_OF_MEMORY), true; // too large for a list
@@ -1346,6 +1548,8 @@ inline bool multi_target(const GlContext& g) {
     uint32_t b[kMaxDrawBuffers];
     return (g.bound_fbo ? g.dfb.ncolors : window_draw_bos(g, b)) > 1u;
 }
+// Draws reach no image, only the viewport and the scissor limit them in the pipe
+inline bool no_targets(const GlContext& g) { return g.bound_fbo && !g.dfb.ncolors && !g.dfb.zs; }
 inline uint32_t draw_samples(const GlContext& g) { return g.bound_fbo ? g.dfb.samples : 0u; }
 inline uint32_t read_samples(const GlContext& g) { return g.read_fbo ? g.rfb.samples : 0u; }
 // GL_MAX_SAMPLES, 0 without multisampled render targets
@@ -1354,17 +1558,19 @@ inline uint32_t max_samples(const GlContext& g) {
     return c ? 1u << (31 - __builtin_clz(c)) : 0u;
 }
 bool tex_ms_ok();                   // GL_ARB_texture_multisample
+bool sample_shading_ok();           // GL_ARB_sample_shading
 // Pixel as a texel of a buffer texture format, zeros without data; its size or 0 with an error set
 uint32_t clear_texel(GLenum ifmt, GLenum format, GLenum type, const void* data, uint8_t out[16]);
 bool cube_array_ok();               // GL_ARB_texture_cube_map_array
 bool tgt_ok(uint32_t k);            // whether the context has the texture target
 bool gather_ok();                   // GL_ARB_texture_gather, GL_ARB_texture_query_lod
 uint32_t sample_count(uint32_t n);  // smallest supported count of at least n samples, 0 for none
+uint32_t sample_count(uint32_t n, abi::PipeFmt f); // the same for images of format f
 GLenum fb_base_format(GLenum ifmt); // base format of a renderable internal format, GL_NONE for others
 bool glsl_tex_image_ms(GlTexture& t, uint32_t w, uint32_t h, uint32_t d, uint32_t samples);
 // Pipe drivers render into the images of framebuffer objects themselves, with GL row 0 as the first one like textures.
-// Window buffers, and all render targets of fixed-function hardware, are top-down.
-inline bool fbo_direct(const GlContext& g) { return g.glsl && (g.caps & abi::kDrmCapPipeHw) != 0u; }
+// Window buffers, and all render targets of the triangle commands, are top-down.
+inline bool fbo_direct(const GlContext& g) { return !old_3d(g); }
 inline bool draw_up(const GlContext& g) { return g.bound_fbo && fbo_direct(g); }
 inline bool read_up(const GlContext& g) { return g.read_fbo && fbo_direct(g); }
 inline uint32_t active_fb_width(const GlContext& g) { return g.bound_fbo ? g.dfb.width : g.width; }
@@ -1442,13 +1648,24 @@ void glsl_arb_forget(const ArbProg& p); // drops pipeline programs built from p 
 bool glsl_init();
 void glsl_shutdown();
 bool glsl_active();
+bool units_invalid(); // the program in use reads one unit through samplers of different types
+// Program pipeline objects (gl_sso.cc) and the programs in them
+bool pipeline_stages(GLuint (&stage)[3]); // of the bound pipeline object, false without one
+GLuint pipeline_active();                 // its active program
+GLuint pipeline_compute();                // its compute program
+bool glsl_separable(GLuint prog);         // whether a pipeline can use the program, else sets the error
+bool glsl_linked(GLuint prog);            // the same for an active program
+uint32_t glsl_stages(GLuint prog);        // bit per stage with an executable
+void glsl_prog_ref(GLuint prog, bool add); // a pipeline stage takes or drops it
+void glsl_pipeline_changed();             // the bound pipeline object or its stages
+const char* glsl_pipeline_invalid(const GLuint (&stage)[3]); // why the stages cannot draw
 // GL 2.1 enables whose state is only stored and queried (GL 2.1 table 6.x); others are GL_INVALID_ENUM
 constexpr GLenum kMiscCaps[] = {
     GL_DITHER, GL_AUTO_NORMAL, GL_COLOR_LOGIC_OP, GL_INDEX_LOGIC_OP, GL_LINE_SMOOTH, GL_LINE_STIPPLE,
     GL_POINT_SMOOTH, GL_POINT_SPRITE, GL_POLYGON_SMOOTH, GL_POLYGON_STIPPLE, GL_SAMPLE_ALPHA_TO_ONE,
     GL_SAMPLE_COVERAGE, GL_VERTEX_PROGRAM_TWO_SIDE, GL_VERTEX_PROGRAM_ARB, GL_FRAGMENT_PROGRAM_ARB, GL_DEPTH_CLAMP,
     GL_FRAMEBUFFER_SRGB, GL_RASTERIZER_DISCARD, GL_SAMPLE_MASK, GL_TEXTURE_CUBE_MAP_SEAMLESS,
-    GL_PRIMITIVE_RESTART,
+    GL_PRIMITIVE_RESTART, GL_SAMPLE_SHADING,
 };
 constexpr GLenum kUnitCaps[] = {GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T, GL_TEXTURE_GEN_R, GL_TEXTURE_GEN_Q};
 static_assert(sizeof(kMiscCaps) / sizeof(kMiscCaps[0]) + 18 <= 64);
@@ -1494,6 +1711,24 @@ bool ff_pipe_active();
 void glsl_draw_arrays(GLenum mode, GLint first, GLsizei count, uint32_t instances = 1);
 void glsl_draw_elements(GLenum mode, GLsizei count, GLenum type, const void* indices, uint32_t instances = 1);
 // Vertex array objects (gl_vao.cc)
+void attribs_init(GlVertexAttrib* a);
+// State of gl{Vertex,VertexAttrib,VertexAttribI}Pointer for a generic array; the arguments are valid
+void attrib_pointer(GLuint index, GLint size, GLenum type, bool norm, bool integer, GLsizei stride, const void* ptr);
+uint32_t attrib_bytes(GLint size, GLenum type);
+bool vertex_indexed(GLenum target, GLuint index, GLint64& v); // as xfb_indexed
+bool vertex_binding_get(const GlVertexBinding& b, GLenum pname, GLint64& v);
+bool attrib_get(const GlVertexAttrib* a, GLuint index, GLenum pname, GLint& v); // false for other names
+void vao_create(GLsizei n, GLuint* ids); // glCreateVertexArrays
+// Calls on the arrays a of an array object (gl_bind.cc)
+constexpr uint32_t kMaxVertexStride = 2048; // of buffers the pipe reads directly; offsets in an element are below it
+void attrib_format(GlVertexAttrib* a, GLuint index, GLint size, GLenum type, bool norm, bool integer, GLuint rel);
+void attrib_binding(GlVertexAttrib* a, GLuint index, GLuint binding);
+void vertex_divisor(GlVertexAttrib* a, GLuint binding, GLuint divisor);
+void vertex_buffer(GlVertexAttrib* a, GLuint binding, GLuint buffer, GLintptr offset, GLsizei stride);
+void vertex_buffers(GlVertexAttrib* a, GLuint first, GLsizei count, const GLuint* buffers, const GLintptr* offsets, const GLsizei* strides);
+void bind_unit_texture(GLuint unit, GLuint texture);
+// Attributes and element buffer binding of an array object, the bound one's live in the context; nullptr for other names
+GlVertexAttrib* vao_attribs(uint32_t id, uint32_t** ibo = nullptr);
 void arrays_init(GlClientArrays& a, GlTexCoordArray* tex, GlVertexAttrib* attribs); // initial values
 void vao_release();
 // gl_ext.cc
@@ -1501,6 +1736,20 @@ const char* extension_string();
 uint32_t extension_count();
 const char* extension_name(uint32_t i); // null past the last one
 uint32_t max_aniso(); // of GL_EXT_texture_filter_anisotropic, 0 without it
+// Fixed-function hardware (gl_fixed.cc): what its capabilities are enough for. The *_ok functions hold for all values
+// on other devices
+uint32_t fixed_units(const GlContext& g);
+const char* fixed_version();
+const char* fixed_extension(uint32_t i);      // null past the last one
+bool fixed_env_ok(GLenum pname, GLenum e);    // texture environment modes and combiner functions
+bool fixed_factor_ok(GLenum f, bool dst);
+bool fixed_equation_ok(GLenum e);
+bool fixed_wrap_ok(GLenum w);
+bool fixed_target_ok(uint32_t k);             // texture target index
+bool fixed_image_ok(uint32_t k, GLenum base, uint32_t w, uint32_t h); // texture image of a base format
+bool s3tc_ok();                               // S3TC images, decoded where a programmable device does not sample them
+abi::PipeFmt fixed_store_fmt(GLenum ifmt);    // storage of a colour texture: 16-bit formats for few components
+void fixed_pack16(abi::PipeFmt f, const uint32_t* src, uint32_t n, uint8_t* dst); // texels of kColorFmt to them
 bool gl30(); // the device has everything OpenGL 3.0 requires
 bool gl31(); // and OpenGL 3.1
 bool gl32(); // and OpenGL 3.2
@@ -1522,9 +1771,12 @@ inline bool attr_packed(GLenum t) { return t == GL_INT_2_10_10_10_REV || t == GL
 float packed_comp(uint32_t v, GLenum type, uint32_t c, bool norm);
 bool array_args(uint32_t types, GLint min_size, GLint max_size, bool bgra, GLint size, GLenum type, GLsizei stride, const void* ptr);
 void buffer_free(uint32_t id);
+void buffer_unmap(uint32_t id, GlBuffer& b);
 void glsl_imm_begin(GLenum mode);
 void glsl_imm_vertex(float x, float y, float z, float w);
 void glsl_imm_end();
+enum DrawParam : uint32_t { kBaseVertex, kBaseInstance, kDrawId };
+void set_draw_param(DrawParam k, uint32_t v); // display lists keep it, too
 void glsl_imm_flush(); // emits the joined primitives not drawn yet, before any other command
 void glsl_imm_material(); // glMaterial between glBegin and glEnd
 void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t img_w,
@@ -1539,10 +1791,15 @@ struct TexPlace {
     uint32_t handle, level, w, h, d;
     abi::PipeFmt fmt;
     bool     stored; // apart from the chain, where a cube face has no layer
+    uint32_t first;  // storage layer of the first slice
+    abi::PipeFmt view; // format blits and targets name for texture views, else kNone
 };
 bool tex_place(const GlTexture& t, uint32_t level, uint32_t face, TexPlace& o);
 // Compressed textures (gl_compress.cc)
-abi::PipeFmt comp_fmt(GLint internalformat);  // kNone unless an S3TC or RGTC format
+abi::PipeFmt comp_fmt(GLint internalformat);  // kNone unless an S3TC, RGTC or BPTC format
+bool comp_sliced(uint32_t k, GLint internalformat); // whether images of target k with depth take the format
+bool bptc_ok();
+abi::PipeFmt comp_store_fmt(abi::PipeFmt f); // pipe copy of format f: f where sampled, its decoded format, kNone
 bool rgtc_ok();
 uint32_t comp_query_formats(GLint* out);      // GL_COMPRESSED_TEXTURE_FORMATS, returns their count
 const GlCompImage* comp_find(const GlTexture& t, uint32_t level, uint32_t face);
@@ -1553,6 +1810,8 @@ void comp_drop_all(uint32_t serial);
 void comp_release();
 // Texels of a rectangle as tight A8R8G8B8
 bool comp_decode(const GlCompImage& im, uint32_t x, uint32_t y, uint32_t w, uint32_t h, DynArray<uint32_t>& out);
+// BC6H as four half floats R, G, B, A per texel, the others as above
+bool comp_decode_half(const GlCompImage& im, uint32_t x, uint32_t y, uint32_t w, uint32_t h, DynArray<uint32_t>& out);
 inline float comp_snorm(uint32_t biased) { return (static_cast<float>(biased & 0xffu) - 128.0f) / 127.0f; } // signed formats
 void comp_tex_image(GlTexture& t, uint32_t k, uint32_t face, uint32_t level, GLenum ifmt, uint32_t w, uint32_t h,
                     uint32_t d, GLenum format, GLenum type, const void* pixels);
@@ -1564,22 +1823,63 @@ void comp_gen_mips(GlTexture& t);
 // Compressed image into the pipe texture: the whole image if it fits the mip chain, or a rectangle of one loaded layer
 void glsl_comp_load(GlTexture& t, const GlCompImage& im);
 void glsl_comp_upload(const GlTexture& t, const GlCompImage& im, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+// Texels, or compressed blocks of dim x dim texels, of `bytes` each from rows at stride, as they are stored
+void glsl_tex_write(uint32_t dst, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t bytes,
+                    uint32_t dim, const uint8_t* src, size_t stride);
+// A client pixel as a texel of t with the internal format ifmt, stored as fmt
+void glsl_texel(const GlTexture& t, GLenum ifmt, abi::PipeFmt fmt, GLenum format, GLenum type, const void* src, uint32_t out[4]);
+void glsl_clear_rect(uint32_t handle, uint32_t level, uint32_t layer, abi::PipeFmt fmt, const uint32_t r[4], const uint32_t texel[4]);
+// Texture image access by name (gl_image.cc)
+abi::PipeFmt raw_bits_fmt(uint32_t bytes);                               // integer format of that texel size
+void raw_comps(uint32_t bytes, const uint32_t* texel, uint32_t out[4]); // components of its texels
+bool raw_images_ok(); // texels of every format can be written and copied as they are stored
+bool classes_ok();    // and the formats of a view class have one texel size: GL_ARB_copy_image, GL_ARB_texture_view
+bool view_ok();       // GL_ARB_texture_view
+// Makes v, with target and formats set, a view of levels and layers of t
+struct ViewRange {
+    uint32_t level, levels, layer, layers;
+};
+// An image without texels becomes the level, of a cube map face whose defined levels are up to the caller
+void glsl_tex_undefine(GlTexture& t, uint32_t level, uint32_t face = kCubeFaces);
+bool glsl_tex_view(GlTexture& t, GlTexture& v, const ViewRange& r);
+void comp_view(GlTexture& t, GlTexture& v, const ViewRange& r); // its compressed images
+inline uint32_t tex_layer_count(const GlTexture& t) { return t.target == GL_TEXTURE_CUBE_MAP ? kCubeFaces : tex_layered(t) ? t.depth : 1u; }
+GLenum view_class(GLenum ifmt); // GL_NONE for formats without a class
+bool view_class_row(uint32_t i, GLenum& ifmt, GLenum& cls); // row of the table of them, false past the last
+// Extent of a level: cube map faces and the layers of every array are its depth
+struct TexBox {
+    uint32_t w, h, d;
+};
+bool level_box(const GlTexture& t, uint32_t level, TexBox& b); // false without an image
+// Region of a level as given to the API
+struct TexRegion {
+    GLint   x, y, z;
+    GLsizei w, h, d;
+    bool fit(const GlTexture& t, TexBox b); // in pipe slices from now on, false when it reaches out of b
+};
+// Decoded texels of one layer of a compressed image, like read_tex_slice
+void read_comp_slice(const GlCompImage& im, uint32_t x, uint32_t y, uint32_t w, uint32_t h, GLenum format, GLenum type,
+                     uint8_t* dst, size_t stride, size_t bpp);
+GlTexture* user_tex(GLuint name); // existing texture object, not a default one
 // Fixed-function BO of a texture: level 0 storage, and texels of one of its levels
 bool tex_gem_alloc(GlTexture& t, uint32_t w, uint32_t h, uint8_t fmt);
-uint32_t tex_gem_bo(GlTexture& t);
-inline bool tex_gem_defined(const GlTexture& t) { return t.gem_handle || t.gem_defer; }
 void tex_gem_write(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h, GLenum format,
                    GLenum type, const void* pixels);
 void tex_gen_mips(GlTexture& t);
+bool tex_format_param(GLenum base, GLenum ifmt, bool comp_signed, GLenum pname, GLint* params);
 bool tex_image_args(uint32_t k, bool proxy, GLint level, GLint internalformat, GLsizei width, GLsizei height,
                     GLsizei depth, GLint border, GLenum format, GLenum type);
 void tex_image_12(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLint border,
                   GLenum format, GLenum type, const void* pixels);
 void copy_tex_sub_12(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint x, GLint y, GLsizei width,
                      GLsizei height);
-bool tex_pipe_primary(const GlTexture& t);
-void glsl_buffer_changed(uint32_t id);
+void glsl_buffer_changed(uint32_t id, size_t at = 0, size_t n = ~size_t{0}); // bytes [at, at + n) of the CPU copy
+// What the client wrote to bytes [at, at + n) through a persistent mapping since the last command that read them
+void glsl_buffer_refresh(uint32_t id, size_t at = 0, size_t n = ~size_t{0});
+// Persistently mapped buffers the GPU wrote become current for the client
+void glsl_maps_sync();
 void glsl_buffer_deleted(uint32_t id);
+bool fb_state_get(uint32_t framebuffer, GLenum pname, GLint* param); // false: pname is no such parameter
 bool glsl_clear(GLbitfield mask, bool force);
 void glsl_blit(uint32_t dst, uint32_t dst_level, uint32_t src, uint32_t src_level, const int32_t d[4], const int32_t s[4],
                const uint32_t clip[4], uint32_t mask, bool linear, uint32_t dst_layer = 0, uint32_t src_layer = 0,
@@ -1622,7 +1922,7 @@ void fb_tex_moved(const GlTexture& t); // its pipe storage was replaced
 bool fb_read_alpha(const GlContext& g);
 void tex_resolve(GlTexture& t);
 void read_tex_slice(GlContext& g, GlTexture& t, uint32_t level, uint32_t z, uint32_t w, uint32_t h, GLenum format,
-                    GLenum type, uint8_t* dst, size_t stride, size_t bpp, uint32_t stored = 0);
+                    GLenum type, uint8_t* dst, size_t stride, size_t bpp, uint32_t stored = 0, uint32_t x = 0, uint32_t y = 0);
 void tex_discard(GlTexture& t); // before images are specified anew
 void tex_changed(GlTexture& t);
 void tex_detach(uint32_t name);
@@ -1652,21 +1952,34 @@ abi::PipeFmt ds_fmt(GLenum ifmt);
 inline bool fmt_is_ds(abi::PipeFmt f) {
     return f == abi::PipeFmt::kZ24UnormS8Uint || f == abi::PipeFmt::kZ32FloatS8X24Uint;
 }
+// Whether samplers read the stencil of a texture, as unsigned integers
+inline bool tex_stencil_view(const GlTexture& t) {
+    return t.base_fmt == GL_STENCIL_INDEX || (t.base_fmt == GL_DEPTH_STENCIL && t.ds_mode == GL_STENCIL_INDEX);
+}
+inline abi::PipeFmt tex_view_fmt(const GlTexture& t) { return t.shared && !fmt_is_ds(t.pipe_fmt) ? t.pipe_fmt : abi::PipeFmt::kNone; }
 // Storage of colour images: 8 bits per component, sRGB encoded for the GL_EXT_texture_sRGB formats, half / float
 // RGBA for the GL_ARB_texture_float formats, the packed float formats, 16-bit or 10/10/10/2-bit normalized, or signed
 constexpr abi::PipeFmt kColorFmt = abi::PipeFmt::kB8G8R8A8Unorm, kSrgbFmt = abi::PipeFmt::kB8G8R8A8Srgb;
 bool srgb_ok();
 bool packed_float_ok(); // GL_EXT_packed_float and GL_EXT_texture_shared_exponent
-inline bool fmt_renderable(abi::PipeFmt f) { return f != abi::PipeFmt::kR9G9B9E5Float; }
+// What framebuffer completeness and the format queries answer: GL leaves only the signed normalized formats to the pipe
+bool fmt_renderable(abi::PipeFmt f);
+// Storage of an image that is drawn to: a texture's own where the pipe renders into it, else a render target copy
+abi::PipeFmt target_fmt(GLenum base, GLenum ifmt, bool rbo);
+abi::PipeFmt tex_pipe_fmt(const GlTexture& t); // storage of a texture
 // Format that accesses the stored values without sRGB conversion
 inline abi::PipeFmt raw_fmt(abi::PipeFmt f) {
     using F = abi::PipeFmt;
-    return f == kSrgbFmt ? kColorFmt : f == F::kBc1Srgb ? F::kBc1Unorm : f == F::kBc2Srgb ? F::kBc2Unorm : f == F::kBc3Srgb ? F::kBc3Unorm : f;
+    return f == kSrgbFmt ? kColorFmt : f == F::kR8G8B8A8Srgb ? F::kR8G8B8A8Unorm : f == F::kBc1Srgb ? F::kBc1Unorm : f == F::kBc2Srgb ? F::kBc2Unorm : f == F::kBc3Srgb ? F::kBc3Unorm
+         : f == F::kBc7Srgb ? F::kBc7Unorm : f;
 }
 // The same as a view of an image, kNone: the image's own format
 inline abi::PipeFmt raw_view(abi::PipeFmt f) { return raw_fmt(f) == f ? abi::PipeFmt::kNone : raw_fmt(f); }
+// Of an image accessed as the format view, or as its own format f when that is kNone
+inline abi::PipeFmt raw_view(abi::PipeFmt view, abi::PipeFmt f) { return view != abi::PipeFmt::kNone ? raw_fmt(view) : raw_view(f); }
 abi::PipeFmt color_fmt(GLenum ifmt); // of the texels libGL converts from and to
 abi::PipeFmt store_fmt(GLenum base, abi::PipeFmt f); // of textures: f without the components the base format lacks
+abi::PipeFmt tex_store_fmt(const GlTexture& t); // the same of a texture
 uint32_t texel_bytes(abi::PipeFmt f);
 void narrow_texels(abi::PipeFmt from, abi::PipeFmt to, const uint32_t* src, uint32_t n, uint8_t* dst); // to store_fmt()
 void color_fmt_bits(abi::PipeFmt f, GLint bits[4]);
@@ -1696,10 +2009,20 @@ void ds_store(abi::PipeFmt f, uint32_t* p, const DsTexel& t);
 // GL_DEPTH_STENCIL pixels with the depth and index transfer operations
 void px_pack_ds(GLenum type, const DsTexel& t, void* dst);
 DsTexel px_unpack_ds(GLenum type, const void* src);
+uint32_t px_unpack_stencil(GLenum type, const void* src); // GL_STENCIL_INDEX pixel with the index transfer operations
 GLenum base_internal_format(GLint internalformat);
 bool generic_compressed(GLenum ifmt); // glTexImage stores these formats uncompressed
-// Depth textures: GL_DEPTH_COMPONENT and packed GL_DEPTH_STENCIL images
-inline bool depth_base(GLenum base) { return base == GL_DEPTH_COMPONENT || base == GL_DEPTH_STENCIL; }
+// Images in depth/stencil storage: GL_DEPTH_COMPONENT, GL_DEPTH_STENCIL and GL_STENCIL_INDEX, whose depth is unused
+inline bool depth_base(GLenum base) { return base == GL_DEPTH_COMPONENT || base == GL_DEPTH_STENCIL || base == GL_STENCIL_INDEX; }
+// Whether pixels of a format specify images of a base format; depth and depth/stencil data go into either
+// depth base format (like Mesa's texture_formats_agree)
+inline bool format_agrees(GLenum base, GLenum format) {
+    return depth_base(base) == depth_base(format) && (base == GL_STENCIL_INDEX) == (format == GL_STENCIL_INDEX);
+}
+// Whether images of a base format can be read as format: each of the two parts of packed images too
+inline bool read_agrees(GLenum base, GLenum format) {
+    return depth_base(base) == depth_base(format) && (!depth_base(base) || base == GL_DEPTH_STENCIL || base == format);
+}
 inline abi::PipeFmt image_fmt(GLenum base, GLenum ifmt) { return depth_base(base) ? ds_fmt(ifmt) : color_fmt(ifmt); }
 uint32_t px_texel(GLenum format, GLenum type, const void* src, GLenum base, bool ff);
 void px_texels(GLenum format, GLenum type, const uint8_t* src, uint32_t n, GLenum base, bool ff, uint32_t* out);
@@ -1727,7 +2050,7 @@ void copy_transfer(abi::PipeFmt fmt, GLenum& format, GLenum& type);
 bool fmt_class_ok(abi::PipeFmt a, abi::PipeFmt b); // both signed, both unsigned integers or neither
 bool sub_format_ok(const GlTexture& t, GLenum format, GLenum type); // sub-image pixels fit the texture, sets the error
 GlTexture* param_tex(GLenum target); // bound texture of a glTexParameter target
-void glsl_init_samples(uint32_t tex, bool zs); // initial contents of a multisampled renderbuffer
+void glsl_init_image(uint32_t image, bool zs, uint32_t alpha); // initial contents of a renderbuffer
 // Sets the components in mask of a colour target to those of (0, 0, 0, 1) within the rectangle r
 void glsl_fill_components(const GlImagePlace& at, abi::PipeFmt fmt, const uint32_t r[4], uint32_t mask);
 // Rows of stored texels that reach the client without pixel transfer operations or conversion of each component

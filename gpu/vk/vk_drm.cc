@@ -85,6 +85,12 @@ uint8_t* drm_shm(uint32_t& shm_id, size_t& bytes) {
     return g_tp.shm;
 }
 
+uint8_t* buf_map(uint32_t shm_id, size_t bytes) {
+    return reinterpret_cast<uint8_t*>(usr::shm_map(g_tp.ring, shm_id, static_cast<uint32_t>(bytes)));
+}
+
+void buf_unmap(uint32_t shm_id) { usr::shm_unmap(g_tp.ring, shm_id); }
+
 bool drm_open(Conn& c) {
     if (g_tp.refs) {
         ++g_tp.refs;
@@ -116,6 +122,7 @@ bool drm_open(Conn& c) {
     abi::DrmResp r{};
     if (!drm_call(q, &r)) return log_fail("DRM resources query failed, status", r.status), teardown(), false;
     n.width = r.width, n.height = r.height, n.caps = r.caps, n.vram_bytes = r.size;
+    if ((n.caps & abi::kDrmCapShmBuffer) && r.vram_off) n.host_bytes = uint64_t{r.vram_off} << 20;
     for (size_t i = 0; i + 1 < sizeof(n.driver); ++i) n.driver[i] = r.driver[i];
     if (n.caps & abi::kDrmCapPipe) {
         abi::DrmReq pc{};
@@ -152,6 +159,8 @@ bool drm_open(Conn& c) {
 void drm_close() {
     if (g_tp.refs && --g_tp.refs == 0) teardown();
 }
+
+uint64_t host_now_us() { return g_tp.ring_ready ? usr::clock_us(g_tp.ring) : 0; }
 
 void host_sleep_ms(uint32_t ms) {
     if (g_tp.ring_ready) (void)ring_retry(usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, ms, 0));

@@ -180,10 +180,10 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateSwapchainKHR(VkDevice device, const VkSwa
         abi::DrmReq r{};
         r.width = ci->imageExtent.width, r.height = ci->imageExtent.height, r.bpp = 32;
         // video memory images flip to scanout; others are copied by kPresent
-        r.flags = abi::kGemFlagVram;
+        r.flags = abi::kGemFlagVram, r.x = image_use(ci->imageUsage) | abi::kTexUseTarget | abi::kTexUseScanout;
         img->gem = gem_create(r);
         if (!img->gem) {
-            r.flags = abi::kGemFlagShm;
+            r.flags = abi::kGemFlagShm, r.x = 0;
             img->gem = gem_create(r);
         }
         if (!img->gem) {
@@ -232,17 +232,17 @@ namespace vki {
 
 // Presents queued by vkQueuePresentKHR run here in queue order (vk_exec.cc).
 VkResult present_items(VkDevice_T& d, const PresentItem* items, size_t n) {
-    VkResult res = VK_SUCCESS;
+    const uint32_t errors = d.cs.errors;
     for (size_t i = 0; i < n; ++i) {
         Swapchain* sc = items[i].sc;
         const Image* img = sc->images[items[i].index];
         const uint32_t w[7] = {abi::gpu_cmd_hdr(abi::GpuCmdOp::kPresent, 7), img->gem, 0, 0, sc->extent.width, sc->extent.height,
                                sc->mode == VK_PRESENT_MODE_IMMEDIATE_KHR ? 0u : abi::kPageFlipFlagVsync};
         cs_words(d, w, 7);
-        if (!cs_flush(d)) res = VK_ERROR_DEVICE_LOST;
+        (void)cs_flush(d);
         sc->flipped = true;
     }
-    return res;
+    return device_status(d, errors);
 }
 
 } // namespace vki

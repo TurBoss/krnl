@@ -68,13 +68,36 @@ constexpr const char* kReserved130[] = {
     "uimage1DArray", "uimage2DArray", "image1DShadow", "image2DShadow", "image1DArrayShadow", "image2DArrayShadow",
     "imageBuffer", "iimageBuffer", "uimageBuffer",
 };
+// Extensions that make 'layout' a keyword
+constexpr uint32_t kLayoutExts[] = {kExtExplicitAttribLoc, kExtUniformLoc, kExtUbo, kExtFragCoord, kExt420Pack,
+                                    kExtConsDepth, kExtAmdConsDepth, kExtSeparate, kExtEnhanced, kExtSsbo, kExtCounters, kExtImages,
+                                    kExtCompute};
+// Keywords that come with an extension
+struct ExtKw {
+    const char* s;
+    T t;
+    uint32_t ext[2];
+};
+constexpr ExtKw kExtKws[] = {
+    {"buffer", T::kBuffer, {kExtSsbo, kExtSsbo}},       {"shared", T::kShared, {kExtCompute, kExtCompute}},
+    {"coherent", T::kCoherent, {kExtSsbo, kExtImages}}, {"volatile", T::kVolatile, {kExtSsbo, kExtImages}},
+    {"restrict", T::kRestrict, {kExtSsbo, kExtImages}}, {"readonly", T::kReadOnly, {kExtSsbo, kExtImages}},
+    {"writeonly", T::kWriteOnly, {kExtSsbo, kExtImages}},
+};
+constexpr uint32_t kNumExtKws = sizeof(kExtKws) / sizeof(kExtKws[0]);
 constexpr const char* kExtNames[] = {"GL_ARB_texture_rectangle", "GL_OES_standard_derivatives", "GL_ARB_draw_buffers",
                                      "GL_ARB_draw_instanced", "GL_EXT_texture_array", "GL_ARB_shader_texture_lod",
                                      "GL_ARB_explicit_attrib_location", "GL_ARB_texture_multisample",
                                      "GL_ARB_uniform_buffer_object", "GL_ARB_fragment_coord_conventions", "GL_ARB_compatibility",
                                      "GL_ARB_shader_bit_encoding", "GL_ARB_texture_gather", "GL_ARB_texture_query_lod",
                                      "GL_ARB_texture_query_levels", "GL_ARB_texture_cube_map_array", "GL_ARB_explicit_uniform_location",
-                                     "GL_ARB_shading_language_packing", "GL_ARB_arrays_of_arrays", "GL_ARB_sample_shading"};
+                                     "GL_ARB_shading_language_packing", "GL_ARB_arrays_of_arrays", "GL_ARB_sample_shading",
+                                     "GL_ARB_shading_language_420pack", "GL_ARB_conservative_depth", "GL_AMD_conservative_depth",
+                                     "GL_ARB_separate_shader_objects", "GL_ARB_enhanced_layouts", "GL_ARB_shader_draw_parameters",
+                                     "GL_ARB_viewport_array", "GL_ARB_fragment_layer_viewport", "GL_AMD_vertex_shader_layer",
+                                     "GL_AMD_vertex_shader_viewport_index", "GL_ARB_cull_distance",
+                                     "GL_ARB_shader_storage_buffer_object", "GL_ARB_shader_atomic_counters", "GL_ARB_shader_atomic_counter_ops",
+                                     "GL_ARB_shader_image_load_store", "GL_ARB_shader_image_size", "GL_ARB_compute_shader"};
 static_assert(sizeof(kExtNames) / sizeof(kExtNames[0]) == kNumExt);
 
 struct Lexer {
@@ -83,6 +106,8 @@ struct Lexer {
     size_t n, i = 0;
     uint32_t line = 1, col = 1;
     bool ok = true;
+    const uint32_t* join = nullptr; // offsets of removed line continuations
+    size_t njoin = 0;
 
     void error(uint32_t l, uint32_t c, const char* m) {
         diag(sh.log, true, 0, l, c, m);
@@ -193,6 +218,7 @@ bool Lexer::number(Token& t) {
 bool Lexer::run(Vec<Token>& out) {
     uint8_t flags = kTokBol;
     while (i < n) {
+        for (; njoin && *join <= i; ++join, --njoin) ++line, col = static_cast<uint32_t>(i) - *join + 1u;
         const char ch = s[i];
         if (ch == '\n' || ch == '\r') {
             Token t;
@@ -206,15 +232,8 @@ bool Lexer::run(Vec<Token>& out) {
             adv(), flags |= kTokSpace;
             continue;
         }
-        if (ch == '\\' && nl_at(i + 1)) {
-            ++i, newline(), flags |= kTokSpace;
-            continue;
-        }
         if (ch == '/' && i + 1 < n && s[i + 1] == '/') {
-            while (i < n && !nl_at(i)) {
-                if (s[i] == '\\' && nl_at(i + 1)) ++i, newline();
-                else adv();
-            }
+            while (i < n && !nl_at(i)) adv();
             flags |= kTokSpace;
             continue;
         }
@@ -299,6 +318,8 @@ struct Pp {
     const bool ctx_compat;       // the context has the fixed-function built-ins
     bool profile_compat = false; // #version N compatibility
     Vec<Token> raw;
+    Vec<char> spliced;   // the source without line continuations
+    Vec<uint32_t> joins; // where they were
     size_t pos = 0;
     Vec<Macro> macros;
     Vec<uint32_t> macro_of; // per name id
@@ -307,6 +328,7 @@ struct Pp {
     Vec<Cond> conds;
     Vec<uint16_t> kw_of; // per name id: T | type index << 8, 0 = identifier
     uint32_t layout_id = kNoSlot; // name id of 'layout' (desktop)
+    uint32_t ext_kw[kNumExtKws];  // and of kExtKws
     bool ok = true, any_token = false, version_set = false;
     uint32_t expanded = 0;
     int32_t line_off = 0;
@@ -362,6 +384,8 @@ struct Pp {
     void do_version(const Token* t, size_t n);
     void do_extension(const Token* t, size_t n);
     bool in_version(uint32_t id) const;
+    bool unsupported(uint32_t id) const;
+    bool splice();
     void do_line(const Token* t, size_t n);
     bool eval_expr(const Token* t, size_t n, int32_t& v);
     void expand(const Token* t, size_t n, Vec<Token>& out);
@@ -611,6 +635,7 @@ void Pp::init_keywords() {
         set(k.s, static_cast<uint16_t>(k.t));
     }
     layout_id = sh.es ? kNoSlot : name("layout");
+    for (uint32_t k = 0; k < kNumExtKws; ++k) ext_kw[k] = sh.es ? kNoSlot : name(kExtKws[k].s);
     for (uint32_t k = 0; k < kNumTypeKws; ++k) {
         const uint8_t av = kTypeKws[k].avail;
         const bool ok_ = es ? (av & kAvEs) : ((av & kAvDesktop) && (!(av & kAv120) || v120) && (!(av & kAv130) || v13) && (!(av & kAv140) || v14));
@@ -634,10 +659,17 @@ void Pp::emit(const Token& in, Vec<Token>& out) {
             t.kind = kind;
             if (t.kind == T::kTypeName) t.val = k >> 8;
         }
+        if ((ty.base == Base::kImage && !ext[kExtImages]) || (ty.base == Base::kAtomic && !ext[kExtCounters]))
+            t.kind = kTypeKws[k >> 8].avail & kAvReserved ? T::kReserved : T::kIdent, t.val = in.val;
     }
+    if (t.kind == T::kIdent || t.kind == T::kReserved)
+        for (uint32_t k = 0; k < kNumExtKws; ++k)
+            if (t.val == ext_kw[k] && (ext[kExtKws[k].ext[0]] || ext[kExtKws[k].ext[1]])) t.kind = kExtKws[k].t;
     // GL_ARB_explicit_attrib_location: 'layout' and global 'in' / 'out' from the #extension on
-    if ((ext[kExtExplicitAttribLoc] || ext[kExtUniformLoc] || ext[kExtUbo] || ext[kExtFragCoord]) && t.kind == T::kIdent && t.val == layout_id) t.kind = T::kLayout;
-    if (ext[kExtExplicitAttribLoc] || ext[kExtFragCoord]) {
+    if (t.kind == T::kIdent && t.val == layout_id)
+        for (const uint32_t e : kLayoutExts)
+            if (ext[e]) t.kind = T::kLayout;
+    if (ext[kExtExplicitAttribLoc] || ext[kExtFragCoord] || ext[kExtSeparate] || ext[kExtConsDepth] || ext[kExtAmdConsDepth]) {
         if (t.kind == T::kIn || t.kind == T::kOut) t.flags |= kTokIo;
     }
     if (t.flags & kTokUint) {
@@ -950,6 +982,38 @@ bool Pp::in_version(uint32_t id) const {
            (sh.v330() && (id == kExtExplicitAttribLoc || id == kExtBitEnc));
 }
 
+// Extensions the context does not offer to the shader
+bool Pp::unsupported(uint32_t id) const {
+    const Options& o = sh.opt;
+    if (id == kExtDerivatives) return !sh.es;
+    if (sh.es) return true;
+    switch (id) {
+    case kExtInstanced: return !o.instancing;
+    case kExtTexArray: return !o.texture_array;
+    case kExtTexLod: return !o.texture_lod;
+    case kExtTexMs: return !o.texture_ms;
+    case kExtBitEnc: case kExtTexLevels: case kExtPacking: case kExt420Pack: case kExtConsDepth: case kExtAmdConsDepth: return o.max_version < 130;
+    case kExtAoA: return o.max_version < 120;
+    case kExtSampleShading: return !o.sample_shading;
+    case kExtEnhanced: return o.max_version < 140 || !o.separate || !o.max_xfb_buffers;
+    case kExtCubeArray: return !o.cube_array;
+    case kExtTexGather: case kExtTexLodq: return !o.texture_gather;
+    case kExtUbo: return !o.uniform_blocks;
+    case kExtCompat: return !ctx_compat || o.max_version < 140;
+    case kExtSeparate: return !o.separate;
+    case kExtDrawParams: return !o.draw_parameters;
+    case kExtViewport: case kExtFragLayer: return !o.max_viewports;
+    case kExtVsLayer: return !o.vertex_layer;
+    case kExtVsViewport: return !o.vertex_layer || !o.max_viewports;
+    case kExtCullDist: return !o.max_cull_distances;
+    case kExtSsbo: return !o.storage_buffers;
+    case kExtCounters: case kExtCounterOps: return !o.atomic_counters;
+    case kExtImages: case kExtImageSize: return !o.images;
+    case kExtCompute: return !o.compute;
+    default: return false;
+    }
+}
+
 void Pp::do_extension(const Token* t, size_t n) {
     if (n != 3 || t[0].kind != T::kIdent || t[1].kind != T::kColon || t[2].kind != T::kIdent) {
         error(n ? t[0] : raw[pos - 1], "invalid #extension directive");
@@ -969,15 +1033,7 @@ void Pp::do_extension(const Token* t, size_t n) {
         return;
     }
     const uint32_t id = ext_id(nm);
-    if (id == kNone || (id == kExtDerivatives && !sh.es) ||
-        ((id == kExtTexRect || id == kExtDrawBuffers || id == kExtExplicitAttribLoc || id == kExtUniformLoc || id == kExtFragCoord) && sh.es) ||
-        (id == kExtInstanced && (sh.es || !sh.opt.instancing)) || (id == kExtTexArray && (sh.es || !sh.opt.texture_array)) ||
-        (id == kExtTexLod && (sh.es || !sh.opt.texture_lod)) || (id == kExtTexMs && (sh.es || !sh.opt.texture_ms)) ||
-        ((id == kExtBitEnc || id == kExtTexLevels || id == kExtPacking) && (sh.es || sh.opt.max_version < 130)) ||
-        (id == kExtCubeArray && (sh.es || !sh.opt.cube_array)) || (id == kExtAoA && (sh.es || sh.opt.max_version < 120)) ||
-        (id == kExtSampleShading && (sh.es || !sh.opt.sample_shading)) ||
-        ((id == kExtTexGather || id == kExtTexLodq) && (sh.es || !sh.opt.texture_gather)) ||
-        (id == kExtUbo && (sh.es || !sh.opt.uniform_blocks)) || (id == kExtCompat && (sh.es || !ctx_compat || sh.opt.max_version < 140))) {
+    if (id == kNone || unsupported(id)) {
         Str s;
         s << "extension '" << nm << "' is not supported";
         if (req) error(t[0], s.c_str());
@@ -1123,10 +1179,31 @@ void Pp::directive(Vec<Token>& out) {
     }
 }
 
+// Lines ending in a backslash continue in the next one, also within tokens and comments
+bool Pp::splice() {
+    auto joined = [&](size_t k) { return src[k] == '\\' && k + 1 < len && (src[k + 1] == '\n' || src[k + 1] == '\r'); };
+    size_t k = 0;
+    while (k < len && !joined(k)) ++k;
+    if (k == len) return true;
+    for (size_t from = 0;; ++k) {
+        if (k < len && !joined(k)) continue;
+        spliced.append(src + from, k - from);
+        if (k == len) break;
+        joins.push(static_cast<uint32_t>(spliced.size()));
+        ++k;
+        if (src[k] == '\r' && k + 1 < len && src[k + 1] == '\n') ++k;
+        from = k + 1;
+    }
+    src = spliced.data(), len = spliced.size();
+    return !spliced.failed() && !joins.failed();
+}
+
 bool Pp::run(Vec<Token>& out) {
     // ARB_texture_rectangle is enabled by default in desktop GLSL; #extension may disable it
     if (!sh.es && ext.size() > kExtTexRect) ext[kExtTexRect] = 1;
+    if (!splice()) return false;
     Lexer lx{sh, src, len};
+    lx.join = joins.data(), lx.njoin = joins.size();
     if (!lx.run(raw)) return false;
     // #version can only be the first directive; find it before classifying keywords
     for (size_t k = 0; k < raw.size(); ++k) {
@@ -1164,9 +1241,9 @@ bool Pp::run(Vec<Token>& out) {
         predefine("GL_ARB_fragment_coord_conventions", 1);
         if (sh.opt.max_version >= 130) predefine("GL_ARB_shader_bit_encoding", 1), predefine("GL_ARB_texture_query_levels", 1),
                                          predefine("GL_ARB_shading_language_packing", 1);
-        if (sh.opt.sample_shading) predefine("GL_ARB_sample_shading", 1);
+        for (uint32_t i = kExtAoA; i < kNumExt; ++i)
+            if (!unsupported(i)) predefine(kExtNames[i], 1);
         if (sh.opt.cube_array) predefine("GL_ARB_texture_cube_map_array", 1);
-        if (sh.opt.max_version >= 120) predefine("GL_ARB_arrays_of_arrays", 1);
         if (sh.opt.texture_gather) predefine("GL_ARB_texture_gather", 1), predefine("GL_ARB_texture_query_lod", 1);
     }
     while (pos < raw.size()) {

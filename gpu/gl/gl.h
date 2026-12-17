@@ -38,6 +38,7 @@ typedef int16_t   GLshort;
 typedef int32_t   GLint;
 typedef uint8_t   GLubyte;
 typedef uint16_t  GLushort;
+typedef uint16_t  GLhalfNV;
 typedef uint32_t  GLuint;
 typedef int32_t   GLsizei;
 typedef float     GLfloat;
@@ -228,6 +229,7 @@ typedef struct __GLsync* GLsync;
 #define GL_4_BYTES                     0x1409u
 #define GL_DOUBLE                      0x140Au
 #define GL_HALF_FLOAT                  0x140Bu
+#define GL_HALF_FLOAT_NV               0x140Bu
 #define GL_FIXED                       0x140Cu
 #define GL_UNSIGNED_SHORT_4_4_4_4      0x8033u
 #define GL_UNSIGNED_SHORT_5_5_5_1      0x8034u
@@ -433,6 +435,7 @@ typedef struct __GLsync* GLsync;
 #define GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN        0x8C88u
 #define GL_RASTERIZER_DISCARD                           0x8C89u
 #define GL_MAX_TRANSFORM_FEEDBACK_INTERLEAVED_COMPONENTS 0x8C8Au
+#define GL_MAX_TRANSFORM_FEEDBACK_BUFFERS               0x8E70u
 #define GL_MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS      0x8C8Bu
 #define GL_INTERLEAVED_ATTRIBS                          0x8C8Cu
 #define GL_SEPARATE_ATTRIBS                             0x8C8Du
@@ -468,19 +471,24 @@ typedef struct __GLsync* GLsync;
 
 // Context lifecycle (krnl /dev/dri/card0 bridge)
 GLboolean   glCreateContextWithBuffering(GLboolean double_buffer);
-// Window of width x height pixels at the top left of the screen; 0 takes the screen size
+// Window of width x height pixels at the bottom left of the screen; 0 takes the screen size
 GLboolean   glCreateWindowContext(GLboolean double_buffer, GLsizei width, GLsizei height);
 // Before glCreateWindowContext: GL_FALSE asks for window colour buffers without alpha bits (default GL_TRUE)
 void        glWindowAlpha(GLboolean alpha);
 // Version, profile (from 3.2 on) and forward compatibility of the next context; its creation fails when the device
 // has less. Contexts without a request are of the highest compatibility version.
 void        glContextAttribs(GLint major, GLint minor, GLboolean core, GLboolean forward);
+void        glContextDebug(GLboolean on); // the next context is a debug context
+// The next context has robust buffer access, or is lost with a GPU reset (GL_LOSE_CONTEXT_ON_RESET, which makes
+// glGetGraphicsResetStatus report it)
+void        glContextRobustness(GLboolean access, GLboolean lose_on_reset);
 uint32_t    glGetSubmissionCount(void); // Successful DRM command streams since context creation
 #ifdef __cplusplus
 bool        glCreateContext(void);
 void        glDestroyContext(void);
 void        glSwapBuffers(bool vsync = true);
 const char* glGetDriverName(void);
+// Size of the colour buffers, which is that of the screen or larger, not that of the window
 uint32_t    glGetWidth(void);
 uint32_t    glGetHeight(void);
 bool        glHasHw3d(void);
@@ -531,6 +539,7 @@ void           glBlendFunciARB(GLuint buf, GLenum src, GLenum dst);
 void           glBlendFuncSeparateiARB(GLuint buf, GLenum srcRGB, GLenum dstRGB, GLenum srcAlpha, GLenum dstAlpha);
 // GL_EXT_provoking_vertex, GL_ARB_provoking_vertex
 void           glProvokingVertexEXT(GLenum mode);
+void           glClipControl(GLenum origin, GLenum depth); // GL_ARB_clip_control
 void           glClampColor(GLenum target, GLenum clamp);
 void           glDisable(GLenum cap);
 GLboolean      glIsEnabled(GLenum cap);
@@ -752,6 +761,39 @@ void      glTexBufferRange(GLenum target, GLenum internalformat, GLuint buffer, 
 void      glPrimitiveRestartIndex(GLuint index);
 void      glPrimitiveRestartIndexNV(GLuint index);
 void      glPrimitiveRestartNV(void);
+// NV_half_float
+void      glVertex2hNV(GLhalfNV x, GLhalfNV y);
+void      glVertex2hvNV(const GLhalfNV* v);
+void      glVertex3hNV(GLhalfNV x, GLhalfNV y, GLhalfNV z);
+void      glVertex3hvNV(const GLhalfNV* v);
+void      glVertex4hNV(GLhalfNV x, GLhalfNV y, GLhalfNV z, GLhalfNV w);
+void      glVertex4hvNV(const GLhalfNV* v);
+void      glNormal3hNV(GLhalfNV x, GLhalfNV y, GLhalfNV z);
+void      glNormal3hvNV(const GLhalfNV* v);
+void      glColor3hNV(GLhalfNV r, GLhalfNV g, GLhalfNV b);
+void      glColor3hvNV(const GLhalfNV* v);
+void      glColor4hNV(GLhalfNV r, GLhalfNV g, GLhalfNV b, GLhalfNV a);
+void      glColor4hvNV(const GLhalfNV* v);
+void      glTexCoord1hNV(GLhalfNV s);
+void      glTexCoord1hvNV(const GLhalfNV* v);
+void      glTexCoord2hNV(GLhalfNV s, GLhalfNV t);
+void      glTexCoord2hvNV(const GLhalfNV* v);
+void      glTexCoord3hNV(GLhalfNV s, GLhalfNV t, GLhalfNV r);
+void      glTexCoord3hvNV(const GLhalfNV* v);
+void      glTexCoord4hNV(GLhalfNV s, GLhalfNV t, GLhalfNV r, GLhalfNV q);
+void      glTexCoord4hvNV(const GLhalfNV* v);
+void      glMultiTexCoord1hNV(GLenum target, GLhalfNV s);
+void      glMultiTexCoord1hvNV(GLenum target, const GLhalfNV* v);
+void      glMultiTexCoord2hNV(GLenum target, GLhalfNV s, GLhalfNV t);
+void      glMultiTexCoord2hvNV(GLenum target, const GLhalfNV* v);
+void      glMultiTexCoord3hNV(GLenum target, GLhalfNV s, GLhalfNV t, GLhalfNV r);
+void      glMultiTexCoord3hvNV(GLenum target, const GLhalfNV* v);
+void      glMultiTexCoord4hNV(GLenum target, GLhalfNV s, GLhalfNV t, GLhalfNV r, GLhalfNV q);
+void      glMultiTexCoord4hvNV(GLenum target, const GLhalfNV* v);
+void      glFogCoordhNV(GLhalfNV fog);
+void      glFogCoordhvNV(const GLhalfNV* fog);
+void      glSecondaryColor3hNV(GLhalfNV r, GLhalfNV g, GLhalfNV b);
+void      glSecondaryColor3hvNV(const GLhalfNV* v);
 void      glEndTransformFeedback(void);
 void      glTransformFeedbackVaryings(GLuint program, GLsizei count, const GLchar* const* varyings, GLenum mode);
 void      glGetTransformFeedbackVarying(GLuint program, GLuint index, GLsizei bufsize, GLsizei* length, GLsizei* size,
@@ -2148,6 +2190,10 @@ void   glStencilMaskSeparate(GLenum face, GLuint mask);
 #define GL_QUADS_FOLLOW_PROVOKING_VERTEX_CONVENTION 0x8E4Cu
 #define GL_FIRST_VERTEX_CONVENTION              0x8E4Du
 #define GL_LAST_VERTEX_CONVENTION               0x8E4Eu
+#define GL_CLIP_ORIGIN                          0x935Cu
+#define GL_CLIP_DEPTH_MODE                      0x935Du
+#define GL_NEGATIVE_ONE_TO_ONE                  0x935Eu
+#define GL_ZERO_TO_ONE                          0x935Fu
 #define GL_PROVOKING_VERTEX                     0x8E4Fu
 #define GL_BLEND_EQUATION                       0x8009u
 #define GL_QUERY_COUNTER_BITS                   0x8864u
@@ -2228,6 +2274,10 @@ void   glStencilMaskSeparate(GLenum face, GLuint mask);
 // GL_ARB_texture_rg (no float or integer formats)
 #define GL_COMPRESSED_RED                       0x8225u
 #define GL_COMPRESSED_RG                        0x8226u
+#define GL_COMPRESSED_RGBA_BPTC_UNORM           0x8E8Cu // GL_ARB_texture_compression_bptc
+#define GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM     0x8E8Du
+#define GL_COMPRESSED_RGB_BPTC_SIGNED_FLOAT     0x8E8Eu
+#define GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT   0x8E8Fu
 #define GL_COMPRESSED_RED_RGTC1                 0x8DBBu
 #define GL_COMPRESSED_SIGNED_RED_RGTC1          0x8DBCu
 #define GL_COMPRESSED_RG_RGTC2                  0x8DBDu
@@ -2595,6 +2645,149 @@ void glWindowPos3iv(const GLint *v);
 void glWindowPos3s(GLshort x, GLshort y, GLshort z);
 void glWindowPos3sv(const GLshort *v);
 
+// GL_ARB_internalformat_query, GL_ARB_internalformat_query2, GL_ARB_clear_texture, GL_ARB_copy_image,
+// GL_ARB_get_texture_sub_image, GL_ARB_texture_view, GL_ARB_invalidate_subdata
+#define GL_NUM_SAMPLE_COUNTS                        0x9380u
+#define GL_IMAGE_FORMAT_COMPATIBILITY_TYPE          0x90C7u
+#define GL_INTERNALFORMAT_SUPPORTED                 0x826Fu
+#define GL_INTERNALFORMAT_PREFERRED                 0x8270u
+#define GL_INTERNALFORMAT_RED_SIZE                  0x8271u
+#define GL_INTERNALFORMAT_GREEN_SIZE                0x8272u
+#define GL_INTERNALFORMAT_BLUE_SIZE                 0x8273u
+#define GL_INTERNALFORMAT_ALPHA_SIZE                0x8274u
+#define GL_INTERNALFORMAT_DEPTH_SIZE                0x8275u
+#define GL_INTERNALFORMAT_STENCIL_SIZE              0x8276u
+#define GL_INTERNALFORMAT_SHARED_SIZE               0x8277u
+#define GL_INTERNALFORMAT_RED_TYPE                  0x8278u
+#define GL_INTERNALFORMAT_GREEN_TYPE                0x8279u
+#define GL_INTERNALFORMAT_BLUE_TYPE                 0x827Au
+#define GL_INTERNALFORMAT_ALPHA_TYPE                0x827Bu
+#define GL_INTERNALFORMAT_DEPTH_TYPE                0x827Cu
+#define GL_INTERNALFORMAT_STENCIL_TYPE              0x827Du
+#define GL_MAX_WIDTH                                0x827Eu
+#define GL_MAX_HEIGHT                               0x827Fu
+#define GL_MAX_DEPTH                                0x8280u
+#define GL_MAX_LAYERS                               0x8281u
+#define GL_MAX_COMBINED_DIMENSIONS                  0x8282u
+#define GL_COLOR_COMPONENTS                         0x8283u
+#define GL_DEPTH_COMPONENTS                         0x8284u
+#define GL_STENCIL_COMPONENTS                       0x8285u
+#define GL_COLOR_RENDERABLE                         0x8286u
+#define GL_DEPTH_RENDERABLE                         0x8287u
+#define GL_STENCIL_RENDERABLE                       0x8288u
+#define GL_FRAMEBUFFER_RENDERABLE                   0x8289u
+#define GL_FRAMEBUFFER_RENDERABLE_LAYERED           0x828Au
+#define GL_FRAMEBUFFER_BLEND                        0x828Bu
+#define GL_READ_PIXELS                              0x828Cu
+#define GL_READ_PIXELS_FORMAT                       0x828Du
+#define GL_READ_PIXELS_TYPE                         0x828Eu
+#define GL_TEXTURE_IMAGE_FORMAT                     0x828Fu
+#define GL_TEXTURE_IMAGE_TYPE                       0x8290u
+#define GL_GET_TEXTURE_IMAGE_FORMAT                 0x8291u
+#define GL_GET_TEXTURE_IMAGE_TYPE                   0x8292u
+#define GL_MIPMAP                                   0x8293u
+#define GL_MANUAL_GENERATE_MIPMAP                   0x8294u
+#define GL_AUTO_GENERATE_MIPMAP                     0x8295u
+#define GL_COLOR_ENCODING                           0x8296u
+#define GL_SRGB_READ                                0x8297u
+#define GL_SRGB_WRITE                               0x8298u
+#define GL_SRGB_DECODE_ARB                          0x8299u
+#define GL_FILTER                                   0x829Au
+#define GL_VERTEX_TEXTURE                           0x829Bu
+#define GL_TESS_CONTROL_TEXTURE                     0x829Cu
+#define GL_TESS_EVALUATION_TEXTURE                  0x829Du
+#define GL_GEOMETRY_TEXTURE                         0x829Eu
+#define GL_FRAGMENT_TEXTURE                         0x829Fu
+#define GL_COMPUTE_TEXTURE                          0x82A0u
+#define GL_TEXTURE_SHADOW                           0x82A1u
+#define GL_TEXTURE_GATHER                           0x82A2u
+#define GL_TEXTURE_GATHER_SHADOW                    0x82A3u
+#define GL_SHADER_IMAGE_LOAD                        0x82A4u
+#define GL_SHADER_IMAGE_STORE                       0x82A5u
+#define GL_SHADER_IMAGE_ATOMIC                      0x82A6u
+#define GL_IMAGE_TEXEL_SIZE                         0x82A7u
+#define GL_IMAGE_COMPATIBILITY_CLASS                0x82A8u
+#define GL_IMAGE_PIXEL_FORMAT                       0x82A9u
+#define GL_IMAGE_PIXEL_TYPE                         0x82AAu
+#define GL_SIMULTANEOUS_TEXTURE_AND_DEPTH_TEST      0x82ACu
+#define GL_SIMULTANEOUS_TEXTURE_AND_STENCIL_TEST    0x82ADu
+#define GL_SIMULTANEOUS_TEXTURE_AND_DEPTH_WRITE     0x82AEu
+#define GL_SIMULTANEOUS_TEXTURE_AND_STENCIL_WRITE   0x82AFu
+#define GL_TEXTURE_COMPRESSED_BLOCK_WIDTH           0x82B1u
+#define GL_TEXTURE_COMPRESSED_BLOCK_HEIGHT          0x82B2u
+#define GL_TEXTURE_COMPRESSED_BLOCK_SIZE            0x82B3u
+#define GL_CLEAR_BUFFER                             0x82B4u
+#define GL_TEXTURE_VIEW                             0x82B5u
+#define GL_VIEW_COMPATIBILITY_CLASS                 0x82B6u
+#define GL_FULL_SUPPORT                             0x82B7u
+#define GL_CAVEAT_SUPPORT                           0x82B8u
+#define GL_IMAGE_CLASS_4_X_32                       0x82B9u
+#define GL_IMAGE_CLASS_2_X_32                       0x82BAu
+#define GL_IMAGE_CLASS_1_X_32                       0x82BBu
+#define GL_IMAGE_CLASS_4_X_16                       0x82BCu
+#define GL_IMAGE_CLASS_2_X_16                       0x82BDu
+#define GL_IMAGE_CLASS_1_X_16                       0x82BEu
+#define GL_IMAGE_CLASS_4_X_8                        0x82BFu
+#define GL_IMAGE_CLASS_2_X_8                        0x82C0u
+#define GL_IMAGE_CLASS_1_X_8                        0x82C1u
+#define GL_IMAGE_CLASS_11_11_10                     0x82C2u
+#define GL_IMAGE_CLASS_10_10_10_2                   0x82C3u
+#define GL_VIEW_CLASS_128_BITS                      0x82C4u
+#define GL_VIEW_CLASS_96_BITS                       0x82C5u
+#define GL_VIEW_CLASS_64_BITS                       0x82C6u
+#define GL_VIEW_CLASS_48_BITS                       0x82C7u
+#define GL_VIEW_CLASS_32_BITS                       0x82C8u
+#define GL_VIEW_CLASS_24_BITS                       0x82C9u
+#define GL_VIEW_CLASS_16_BITS                       0x82CAu
+#define GL_VIEW_CLASS_8_BITS                        0x82CBu
+#define GL_VIEW_CLASS_S3TC_DXT1_RGB                 0x82CCu
+#define GL_VIEW_CLASS_S3TC_DXT1_RGBA                0x82CDu
+#define GL_VIEW_CLASS_S3TC_DXT3_RGBA                0x82CEu
+#define GL_VIEW_CLASS_S3TC_DXT5_RGBA                0x82CFu
+#define GL_VIEW_CLASS_RGTC1_RED                     0x82D0u
+#define GL_VIEW_CLASS_RGTC2_RG                      0x82D1u
+#define GL_VIEW_CLASS_BPTC_UNORM                    0x82D2u
+#define GL_VIEW_CLASS_BPTC_FLOAT                    0x82D3u
+#define GL_VIEW_CLASS_EAC_R11                       0x9383u
+#define GL_VIEW_CLASS_EAC_RG11                      0x9384u
+#define GL_VIEW_CLASS_ETC2_RGB                      0x9385u
+#define GL_VIEW_CLASS_ETC2_RGBA                     0x9386u
+#define GL_VIEW_CLASS_ETC2_EAC_RGBA                 0x9387u
+#define GL_VIEW_CLASS_ASTC_4x4_RGBA                 0x9388u
+#define GL_VIEW_CLASS_ASTC_5x4_RGBA                 0x9389u
+#define GL_VIEW_CLASS_ASTC_5x5_RGBA                 0x938Au
+#define GL_VIEW_CLASS_ASTC_6x5_RGBA                 0x938Bu
+#define GL_VIEW_CLASS_ASTC_6x6_RGBA                 0x938Cu
+#define GL_VIEW_CLASS_ASTC_8x5_RGBA                 0x938Du
+#define GL_VIEW_CLASS_ASTC_8x6_RGBA                 0x938Eu
+#define GL_VIEW_CLASS_ASTC_8x8_RGBA                 0x938Fu
+#define GL_VIEW_CLASS_ASTC_10x5_RGBA                0x9390u
+#define GL_VIEW_CLASS_ASTC_10x6_RGBA                0x9391u
+#define GL_VIEW_CLASS_ASTC_10x8_RGBA                0x9392u
+#define GL_VIEW_CLASS_ASTC_10x10_RGBA               0x9393u
+#define GL_VIEW_CLASS_ASTC_12x10_RGBA               0x9394u
+#define GL_VIEW_CLASS_ASTC_12x12_RGBA               0x9395u
+#define GL_CLEAR_TEXTURE                            0x9365u
+#define GL_TEXTURE_VIEW_MIN_LEVEL                   0x82DBu
+#define GL_TEXTURE_VIEW_NUM_LEVELS                  0x82DCu
+#define GL_TEXTURE_VIEW_MIN_LAYER                   0x82DDu
+#define GL_TEXTURE_VIEW_NUM_LAYERS                  0x82DEu
+#define GL_TEXTURE_IMMUTABLE_LEVELS                 0x82DFu
+void glGetInternalformativ(GLenum target, GLenum internalformat, GLenum pname, GLsizei count, GLint *params);
+void glGetInternalformati64v(GLenum target, GLenum internalformat, GLenum pname, GLsizei count, GLint64 *params);
+void glClearTexImage(GLuint texture, GLint level, GLenum format, GLenum type, const void *data);
+void glClearTexSubImage(GLuint texture, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLsizei width, GLsizei height, GLsizei depth, GLenum format, GLenum type, const void *data);
+void glCopyImageSubData(GLuint srcName, GLenum srcTarget, GLint srcLevel, GLint srcX, GLint srcY, GLint srcZ, GLuint dstName, GLenum dstTarget, GLint dstLevel, GLint dstX, GLint dstY, GLint dstZ, GLsizei srcWidth, GLsizei srcHeight, GLsizei srcDepth);
+void glGetTextureSubImage(GLuint texture, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLsizei width, GLsizei height, GLsizei depth, GLenum format, GLenum type, GLsizei bufSize, void *pixels);
+void glGetCompressedTextureSubImage(GLuint texture, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLsizei width, GLsizei height, GLsizei depth, GLsizei bufSize, void *pixels);
+void glTextureView(GLuint texture, GLenum target, GLuint origtexture, GLenum internalformat, GLuint minlevel, GLuint numlevels, GLuint minlayer, GLuint numlayers);
+void glInvalidateTexSubImage(GLuint texture, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLsizei width, GLsizei height, GLsizei depth);
+void glInvalidateTexImage(GLuint texture, GLint level);
+void glInvalidateBufferSubData(GLuint buffer, GLintptr offset, GLsizeiptr length);
+void glInvalidateBufferData(GLuint buffer);
+void glInvalidateFramebuffer(GLenum target, GLsizei numAttachments, const GLenum *attachments);
+void glInvalidateSubFramebuffer(GLenum target, GLsizei numAttachments, const GLenum *attachments, GLint x, GLint y, GLsizei width, GLsizei height);
+
 void glGenProgramsARB(GLsizei n, GLuint *programs);
 void glDeleteProgramsARB(GLsizei n, const GLuint *programs);
 GLboolean glIsProgramARB(GLuint program);
@@ -2614,6 +2807,551 @@ void glGetProgramLocalParameterfvARB(GLenum target, GLuint index, GLfloat *param
 void glGetProgramLocalParameterdvARB(GLenum target, GLuint index, GLdouble *params);
 void glGetProgramivARB(GLenum target, GLenum pname, GLint *params);
 void glGetProgramStringARB(GLenum target, GLenum pname, void *string);
+
+// GL_ARB_separate_shader_objects
+#define GL_VERTEX_SHADER_BIT                   0x00000001u
+#define GL_FRAGMENT_SHADER_BIT                 0x00000002u
+#define GL_GEOMETRY_SHADER_BIT                 0x00000004u
+#define GL_ALL_SHADER_BITS                     0xffffffffu
+#define GL_PROGRAM_SEPARABLE                   0x8258
+#define GL_ACTIVE_PROGRAM                      0x8259
+#define GL_PROGRAM_PIPELINE_BINDING            0x825A
+void glProgramParameteri(GLuint program, GLenum pname, GLint value);
+GLuint glCreateShaderProgramv(GLenum type, GLsizei count, const GLchar *const *strings);
+void glGenProgramPipelines(GLsizei n, GLuint *pipelines);
+void glDeleteProgramPipelines(GLsizei n, const GLuint *pipelines);
+GLboolean glIsProgramPipeline(GLuint pipeline);
+void glBindProgramPipeline(GLuint pipeline);
+void glUseProgramStages(GLuint pipeline, GLbitfield stages, GLuint program);
+void glActiveShaderProgram(GLuint pipeline, GLuint program);
+void glGetProgramPipelineiv(GLuint pipeline, GLenum pname, GLint *params);
+void glValidateProgramPipeline(GLuint pipeline);
+void glGetProgramPipelineInfoLog(GLuint pipeline, GLsizei bufSize, GLsizei *length, GLchar *infoLog);
+void glProgramUniform1f(GLuint program, GLint location, GLfloat v0);
+void glProgramUniform1fv(GLuint program, GLint location, GLsizei count, const GLfloat *value);
+void glProgramUniform2f(GLuint program, GLint location, GLfloat v0, GLfloat v1);
+void glProgramUniform2fv(GLuint program, GLint location, GLsizei count, const GLfloat *value);
+void glProgramUniform3f(GLuint program, GLint location, GLfloat v0, GLfloat v1, GLfloat v2);
+void glProgramUniform3fv(GLuint program, GLint location, GLsizei count, const GLfloat *value);
+void glProgramUniform4f(GLuint program, GLint location, GLfloat v0, GLfloat v1, GLfloat v2, GLfloat v3);
+void glProgramUniform4fv(GLuint program, GLint location, GLsizei count, const GLfloat *value);
+void glProgramUniform1i(GLuint program, GLint location, GLint v0);
+void glProgramUniform1iv(GLuint program, GLint location, GLsizei count, const GLint *value);
+void glProgramUniform2i(GLuint program, GLint location, GLint v0, GLint v1);
+void glProgramUniform2iv(GLuint program, GLint location, GLsizei count, const GLint *value);
+void glProgramUniform3i(GLuint program, GLint location, GLint v0, GLint v1, GLint v2);
+void glProgramUniform3iv(GLuint program, GLint location, GLsizei count, const GLint *value);
+void glProgramUniform4i(GLuint program, GLint location, GLint v0, GLint v1, GLint v2, GLint v3);
+void glProgramUniform4iv(GLuint program, GLint location, GLsizei count, const GLint *value);
+void glProgramUniform1ui(GLuint program, GLint location, GLuint v0);
+void glProgramUniform1uiv(GLuint program, GLint location, GLsizei count, const GLuint *value);
+void glProgramUniform2ui(GLuint program, GLint location, GLuint v0, GLuint v1);
+void glProgramUniform2uiv(GLuint program, GLint location, GLsizei count, const GLuint *value);
+void glProgramUniform3ui(GLuint program, GLint location, GLuint v0, GLuint v1, GLuint v2);
+void glProgramUniform3uiv(GLuint program, GLint location, GLsizei count, const GLuint *value);
+void glProgramUniform4ui(GLuint program, GLint location, GLuint v0, GLuint v1, GLuint v2, GLuint v3);
+void glProgramUniform4uiv(GLuint program, GLint location, GLsizei count, const GLuint *value);
+void glProgramUniformMatrix2fv(GLuint program, GLint location, GLsizei count, GLboolean transpose, const GLfloat *value);
+void glProgramUniformMatrix3fv(GLuint program, GLint location, GLsizei count, GLboolean transpose, const GLfloat *value);
+void glProgramUniformMatrix4fv(GLuint program, GLint location, GLsizei count, GLboolean transpose, const GLfloat *value);
+void glProgramUniformMatrix2x3fv(GLuint program, GLint location, GLsizei count, GLboolean transpose, const GLfloat *value);
+void glProgramUniformMatrix3x2fv(GLuint program, GLint location, GLsizei count, GLboolean transpose, const GLfloat *value);
+void glProgramUniformMatrix2x4fv(GLuint program, GLint location, GLsizei count, GLboolean transpose, const GLfloat *value);
+void glProgramUniformMatrix4x2fv(GLuint program, GLint location, GLsizei count, GLboolean transpose, const GLfloat *value);
+void glProgramUniformMatrix3x4fv(GLuint program, GLint location, GLsizei count, GLboolean transpose, const GLfloat *value);
+void glProgramUniformMatrix4x3fv(GLuint program, GLint location, GLsizei count, GLboolean transpose, const GLfloat *value);
+
+// GL_ARB_program_interface_query
+#define GL_UNIFORM                             0x92E1
+#define GL_UNIFORM_BLOCK                       0x92E2
+#define GL_PROGRAM_INPUT                       0x92E3
+#define GL_PROGRAM_OUTPUT                      0x92E4
+#define GL_BUFFER_VARIABLE                     0x92E5
+#define GL_SHADER_STORAGE_BLOCK                0x92E6
+#define GL_ATOMIC_COUNTER_BUFFER               0x92C0
+#define GL_TRANSFORM_FEEDBACK_VARYING          0x92F4
+#define GL_ACTIVE_RESOURCES                    0x92F5
+#define GL_MAX_NAME_LENGTH                     0x92F6
+#define GL_MAX_NUM_ACTIVE_VARIABLES            0x92F7
+#define GL_MAX_NUM_COMPATIBLE_SUBROUTINES      0x92F8
+#define GL_NAME_LENGTH                         0x92F9
+#define GL_TYPE                                0x92FA
+#define GL_ARRAY_SIZE                          0x92FB
+#define GL_OFFSET                              0x92FC
+#define GL_BLOCK_INDEX                         0x92FD
+#define GL_ARRAY_STRIDE                        0x92FE
+#define GL_MATRIX_STRIDE                       0x92FF
+#define GL_IS_ROW_MAJOR                        0x9300
+#define GL_BUFFER_BINDING                      0x9302
+#define GL_BUFFER_DATA_SIZE                    0x9303
+#define GL_NUM_ACTIVE_VARIABLES                0x9304
+#define GL_ACTIVE_VARIABLES                    0x9305
+#define GL_REFERENCED_BY_VERTEX_SHADER         0x9306
+#define GL_REFERENCED_BY_GEOMETRY_SHADER       0x9309
+#define GL_REFERENCED_BY_FRAGMENT_SHADER       0x930A
+#define GL_LOCATION                            0x930E
+#define GL_LOCATION_INDEX                      0x930F
+#define GL_LOCATION_COMPONENT                  0x934A
+#define GL_TRANSFORM_FEEDBACK_BUFFER_INDEX     0x934B
+#define GL_TRANSFORM_FEEDBACK_BUFFER_STRIDE    0x934C
+void glGetProgramInterfaceiv(GLuint program, GLenum programInterface, GLenum pname, GLint *params);
+GLuint glGetProgramResourceIndex(GLuint program, GLenum programInterface, const GLchar *name);
+void glGetProgramResourceName(GLuint program, GLenum programInterface, GLuint index, GLsizei bufSize, GLsizei *length, GLchar *name);
+void glGetProgramResourceiv(GLuint program, GLenum programInterface, GLuint index, GLsizei propCount, const GLenum *props, GLsizei bufSize, GLsizei *length, GLint *params);
+GLint glGetProgramResourceLocation(GLuint program, GLenum programInterface, const GLchar *name);
+GLint glGetProgramResourceLocationIndex(GLuint program, GLenum programInterface, const GLchar *name);
+
+// GL_ARB_shader_storage_buffer_object
+#define GL_TOP_LEVEL_ARRAY_SIZE                              0x930C
+#define GL_TOP_LEVEL_ARRAY_STRIDE                            0x930D
+#define GL_SHADER_STORAGE_BUFFER                             0x90D2
+#define GL_SHADER_STORAGE_BUFFER_BINDING                     0x90D3
+#define GL_SHADER_STORAGE_BUFFER_START                       0x90D4
+#define GL_SHADER_STORAGE_BUFFER_SIZE                        0x90D5
+#define GL_MAX_VERTEX_SHADER_STORAGE_BLOCKS                  0x90D6
+#define GL_MAX_GEOMETRY_SHADER_STORAGE_BLOCKS                0x90D7
+#define GL_MAX_TESS_CONTROL_SHADER_STORAGE_BLOCKS            0x90D8
+#define GL_MAX_TESS_EVALUATION_SHADER_STORAGE_BLOCKS         0x90D9
+#define GL_MAX_FRAGMENT_SHADER_STORAGE_BLOCKS                0x90DA
+#define GL_MAX_COMPUTE_SHADER_STORAGE_BLOCKS                 0x90DB
+#define GL_MAX_COMBINED_SHADER_STORAGE_BLOCKS                0x90DC
+#define GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS                0x90DD
+#define GL_MAX_SHADER_STORAGE_BLOCK_SIZE                     0x90DE
+#define GL_SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT            0x90DF
+#define GL_SHADER_STORAGE_BARRIER_BIT                        0x00002000
+#define GL_MAX_COMBINED_SHADER_OUTPUT_RESOURCES              0x8F39
+void glShaderStorageBlockBinding(GLuint program, GLuint storageBlockIndex, GLuint storageBlockBinding);
+
+// GL_ARB_shader_atomic_counters
+#define GL_ATOMIC_COUNTER_BUFFER_BINDING                     0x92C1
+#define GL_ATOMIC_COUNTER_BUFFER_START                       0x92C2
+#define GL_ATOMIC_COUNTER_BUFFER_SIZE                        0x92C3
+#define GL_ATOMIC_COUNTER_BUFFER_DATA_SIZE                   0x92C4
+#define GL_ATOMIC_COUNTER_BUFFER_ACTIVE_ATOMIC_COUNTERS      0x92C5
+#define GL_ATOMIC_COUNTER_BUFFER_ACTIVE_ATOMIC_COUNTER_INDICES 0x92C6
+#define GL_ATOMIC_COUNTER_BUFFER_REFERENCED_BY_VERTEX_SHADER 0x92C7
+#define GL_ATOMIC_COUNTER_BUFFER_REFERENCED_BY_TESS_CONTROL_SHADER 0x92C8
+#define GL_ATOMIC_COUNTER_BUFFER_REFERENCED_BY_TESS_EVALUATION_SHADER 0x92C9
+#define GL_ATOMIC_COUNTER_BUFFER_REFERENCED_BY_GEOMETRY_SHADER 0x92CA
+#define GL_ATOMIC_COUNTER_BUFFER_REFERENCED_BY_FRAGMENT_SHADER 0x92CB
+#define GL_MAX_VERTEX_ATOMIC_COUNTER_BUFFERS                 0x92CC
+#define GL_MAX_TESS_CONTROL_ATOMIC_COUNTER_BUFFERS           0x92CD
+#define GL_MAX_TESS_EVALUATION_ATOMIC_COUNTER_BUFFERS        0x92CE
+#define GL_MAX_GEOMETRY_ATOMIC_COUNTER_BUFFERS               0x92CF
+#define GL_MAX_FRAGMENT_ATOMIC_COUNTER_BUFFERS               0x92D0
+#define GL_MAX_COMBINED_ATOMIC_COUNTER_BUFFERS               0x92D1
+#define GL_MAX_VERTEX_ATOMIC_COUNTERS                        0x92D2
+#define GL_MAX_TESS_CONTROL_ATOMIC_COUNTERS                  0x92D3
+#define GL_MAX_TESS_EVALUATION_ATOMIC_COUNTERS               0x92D4
+#define GL_MAX_GEOMETRY_ATOMIC_COUNTERS                      0x92D5
+#define GL_MAX_FRAGMENT_ATOMIC_COUNTERS                      0x92D6
+#define GL_MAX_COMBINED_ATOMIC_COUNTERS                      0x92D7
+#define GL_MAX_ATOMIC_COUNTER_BUFFER_SIZE                    0x92D8
+#define GL_MAX_ATOMIC_COUNTER_BUFFER_BINDINGS                0x92DC
+#define GL_ACTIVE_ATOMIC_COUNTER_BUFFERS                     0x92D9
+#define GL_UNIFORM_ATOMIC_COUNTER_BUFFER_INDEX               0x92DA
+#define GL_UNSIGNED_INT_ATOMIC_COUNTER                       0x92DB
+#define GL_ATOMIC_COUNTER_BUFFER_INDEX                       0x9301
+void glGetActiveAtomicCounterBufferiv(GLuint program, GLuint bufferIndex, GLenum pname, GLint *params);
+
+// GL_ARB_shader_image_load_store
+#define GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT                   0x00000001
+#define GL_ELEMENT_ARRAY_BARRIER_BIT                         0x00000002
+#define GL_UNIFORM_BARRIER_BIT                               0x00000004
+#define GL_TEXTURE_FETCH_BARRIER_BIT                         0x00000008
+#define GL_SHADER_IMAGE_ACCESS_BARRIER_BIT                   0x00000020
+#define GL_COMMAND_BARRIER_BIT                               0x00000040
+#define GL_PIXEL_BUFFER_BARRIER_BIT                          0x00000080
+#define GL_TEXTURE_UPDATE_BARRIER_BIT                        0x00000100
+#define GL_BUFFER_UPDATE_BARRIER_BIT                         0x00000200
+#define GL_FRAMEBUFFER_BARRIER_BIT                           0x00000400
+#define GL_TRANSFORM_FEEDBACK_BARRIER_BIT                    0x00000800
+#define GL_ATOMIC_COUNTER_BARRIER_BIT                        0x00001000
+#define GL_ALL_BARRIER_BITS                                  0xFFFFFFFF
+#define GL_MAX_IMAGE_UNITS                                   0x8F38
+#define GL_MAX_COMBINED_IMAGE_UNITS_AND_FRAGMENT_OUTPUTS     0x8F39
+#define GL_IMAGE_BINDING_NAME                                0x8F3A
+#define GL_IMAGE_BINDING_LEVEL                               0x8F3B
+#define GL_IMAGE_BINDING_LAYERED                             0x8F3C
+#define GL_IMAGE_BINDING_LAYER                               0x8F3D
+#define GL_IMAGE_BINDING_ACCESS                              0x8F3E
+#define GL_IMAGE_1D                                          0x904C
+#define GL_IMAGE_2D                                          0x904D
+#define GL_IMAGE_3D                                          0x904E
+#define GL_IMAGE_2D_RECT                                     0x904F
+#define GL_IMAGE_CUBE                                        0x9050
+#define GL_IMAGE_BUFFER                                      0x9051
+#define GL_IMAGE_1D_ARRAY                                    0x9052
+#define GL_IMAGE_2D_ARRAY                                    0x9053
+#define GL_IMAGE_CUBE_MAP_ARRAY                              0x9054
+#define GL_IMAGE_2D_MULTISAMPLE                              0x9055
+#define GL_IMAGE_2D_MULTISAMPLE_ARRAY                        0x9056
+#define GL_INT_IMAGE_1D                                      0x9057
+#define GL_INT_IMAGE_2D                                      0x9058
+#define GL_INT_IMAGE_3D                                      0x9059
+#define GL_INT_IMAGE_2D_RECT                                 0x905A
+#define GL_INT_IMAGE_CUBE                                    0x905B
+#define GL_INT_IMAGE_BUFFER                                  0x905C
+#define GL_INT_IMAGE_1D_ARRAY                                0x905D
+#define GL_INT_IMAGE_2D_ARRAY                                0x905E
+#define GL_INT_IMAGE_CUBE_MAP_ARRAY                          0x905F
+#define GL_INT_IMAGE_2D_MULTISAMPLE                          0x9060
+#define GL_INT_IMAGE_2D_MULTISAMPLE_ARRAY                    0x9061
+#define GL_UNSIGNED_INT_IMAGE_1D                             0x9062
+#define GL_UNSIGNED_INT_IMAGE_2D                             0x9063
+#define GL_UNSIGNED_INT_IMAGE_3D                             0x9064
+#define GL_UNSIGNED_INT_IMAGE_2D_RECT                        0x9065
+#define GL_UNSIGNED_INT_IMAGE_CUBE                           0x9066
+#define GL_UNSIGNED_INT_IMAGE_BUFFER                         0x9067
+#define GL_UNSIGNED_INT_IMAGE_1D_ARRAY                       0x9068
+#define GL_UNSIGNED_INT_IMAGE_2D_ARRAY                       0x9069
+#define GL_UNSIGNED_INT_IMAGE_CUBE_MAP_ARRAY                 0x906A
+#define GL_UNSIGNED_INT_IMAGE_2D_MULTISAMPLE                 0x906B
+#define GL_UNSIGNED_INT_IMAGE_2D_MULTISAMPLE_ARRAY           0x906C
+#define GL_MAX_IMAGE_SAMPLES                                 0x906D
+#define GL_IMAGE_BINDING_FORMAT                              0x906E
+#define GL_IMAGE_FORMAT_COMPATIBILITY_BY_SIZE                0x90C8
+#define GL_IMAGE_FORMAT_COMPATIBILITY_BY_CLASS               0x90C9
+#define GL_MAX_VERTEX_IMAGE_UNIFORMS                         0x90CA
+#define GL_MAX_TESS_CONTROL_IMAGE_UNIFORMS                   0x90CB
+#define GL_MAX_TESS_EVALUATION_IMAGE_UNIFORMS                0x90CC
+#define GL_MAX_GEOMETRY_IMAGE_UNIFORMS                       0x90CD
+#define GL_MAX_FRAGMENT_IMAGE_UNIFORMS                       0x90CE
+#define GL_MAX_COMBINED_IMAGE_UNIFORMS                       0x90CF
+void glBindImageTexture(GLuint unit, GLuint texture, GLint level, GLboolean layered, GLint layer, GLenum access, GLenum format);
+void glMemoryBarrier(GLbitfield barriers);
+
+// GL_ARB_compute_shader
+#define GL_COMPUTE_SHADER                                    0x91B9
+#define GL_MAX_COMPUTE_UNIFORM_BLOCKS                        0x91BB
+#define GL_MAX_COMPUTE_TEXTURE_IMAGE_UNITS                   0x91BC
+#define GL_MAX_COMPUTE_IMAGE_UNIFORMS                        0x91BD
+#define GL_MAX_COMPUTE_SHARED_MEMORY_SIZE                    0x8262
+#define GL_MAX_COMPUTE_UNIFORM_COMPONENTS                    0x8263
+#define GL_MAX_COMPUTE_ATOMIC_COUNTER_BUFFERS                0x8264
+#define GL_MAX_COMPUTE_ATOMIC_COUNTERS                       0x8265
+#define GL_MAX_COMBINED_COMPUTE_UNIFORM_COMPONENTS           0x8266
+#define GL_MAX_COMPUTE_WORK_GROUP_INVOCATIONS                0x90EB
+#define GL_MAX_COMPUTE_WORK_GROUP_COUNT                      0x91BE
+#define GL_MAX_COMPUTE_WORK_GROUP_SIZE                       0x91BF
+#define GL_COMPUTE_WORK_GROUP_SIZE                           0x8267
+#define GL_UNIFORM_BLOCK_REFERENCED_BY_COMPUTE_SHADER        0x90EC
+#define GL_ATOMIC_COUNTER_BUFFER_REFERENCED_BY_COMPUTE_SHADER 0x90ED
+#define GL_DISPATCH_INDIRECT_BUFFER                          0x90EE
+#define GL_DISPATCH_INDIRECT_BUFFER_BINDING                  0x90EF
+#define GL_COMPUTE_SHADER_BIT                                0x00000020
+#define GL_REFERENCED_BY_COMPUTE_SHADER                      0x930B
+void glDispatchCompute(GLuint num_groups_x, GLuint num_groups_y, GLuint num_groups_z);
+void glDispatchComputeIndirect(GLintptr indirect);
+
+// GL_ARB_get_program_binary
+#define GL_PROGRAM_BINARY_RETRIEVABLE_HINT     0x8257
+#define GL_PROGRAM_BINARY_LENGTH               0x8741
+#define GL_NUM_PROGRAM_BINARY_FORMATS          0x87FE
+#define GL_PROGRAM_BINARY_FORMATS              0x87FF
+#define GL_PROGRAM_BINARY_FORMAT_KRNL          0x6B47 // the one format; experimental range, not registered with Khronos
+void glGetProgramBinary(GLuint program, GLsizei bufSize, GLsizei *length, GLenum *binaryFormat, GLvoid *binary);
+void glProgramBinary(GLuint program, GLenum binaryFormat, const GLvoid *binary, GLsizei length);
+
+// GL_ARB_buffer_storage
+#define GL_MAP_PERSISTENT_BIT                  0x0040u
+#define GL_MAP_COHERENT_BIT                    0x0080u
+#define GL_DYNAMIC_STORAGE_BIT                 0x0100u
+#define GL_CLIENT_STORAGE_BIT                  0x0200u
+#define GL_CLIENT_MAPPED_BUFFER_BARRIER_BIT    0x00004000u
+#define GL_BUFFER_IMMUTABLE_STORAGE            0x821F
+#define GL_BUFFER_STORAGE_FLAGS                0x8220
+void glBufferStorage(GLenum target, GLsizeiptr size, const GLvoid *data, GLbitfield flags);
+
+// GL_ARB_vertex_attrib_binding
+#define GL_VERTEX_ATTRIB_BINDING               0x82D4
+#define GL_VERTEX_ATTRIB_RELATIVE_OFFSET       0x82D5
+#define GL_VERTEX_BINDING_DIVISOR              0x82D6
+#define GL_VERTEX_BINDING_OFFSET               0x82D7
+#define GL_VERTEX_BINDING_STRIDE               0x82D8
+#define GL_MAX_VERTEX_ATTRIB_RELATIVE_OFFSET   0x82D9
+#define GL_MAX_VERTEX_ATTRIB_BINDINGS          0x82DA
+#define GL_VERTEX_BINDING_BUFFER               0x8F4F
+void glBindVertexBuffer(GLuint bindingindex, GLuint buffer, GLintptr offset, GLsizei stride);
+void glVertexAttribFormat(GLuint attribindex, GLint size, GLenum type, GLboolean normalized, GLuint relativeoffset);
+void glVertexAttribIFormat(GLuint attribindex, GLint size, GLenum type, GLuint relativeoffset);
+void glVertexAttribLFormat(GLuint attribindex, GLint size, GLenum type, GLuint relativeoffset);
+void glVertexAttribBinding(GLuint attribindex, GLuint bindingindex);
+void glVertexBindingDivisor(GLuint bindingindex, GLuint divisor);
+
+// GL_ARB_multi_bind
+void glBindBuffersBase(GLenum target, GLuint first, GLsizei count, const GLuint *buffers);
+void glBindBuffersRange(GLenum target, GLuint first, GLsizei count, const GLuint *buffers, const GLintptr *offsets, const GLsizeiptr *sizes);
+void glBindTextures(GLuint first, GLsizei count, const GLuint *textures);
+void glBindSamplers(GLuint first, GLsizei count, const GLuint *samplers);
+void glBindImageTextures(GLuint first, GLsizei count, const GLuint *textures);
+void glBindVertexBuffers(GLuint first, GLsizei count, const GLuint *buffers, const GLintptr *offsets, const GLsizei *strides);
+
+// GL_ARB_transform_feedback2, GL_ARB_transform_feedback_instanced
+#define GL_TRANSFORM_FEEDBACK                  0x8E22
+#define GL_TRANSFORM_FEEDBACK_BUFFER_PAUSED    0x8E23
+#define GL_TRANSFORM_FEEDBACK_PAUSED           0x8E23
+#define GL_TRANSFORM_FEEDBACK_BUFFER_ACTIVE    0x8E24
+#define GL_TRANSFORM_FEEDBACK_ACTIVE           0x8E24
+#define GL_TRANSFORM_FEEDBACK_BINDING          0x8E25
+void glGenTransformFeedbacks(GLsizei n, GLuint *ids);
+void glDeleteTransformFeedbacks(GLsizei n, const GLuint *ids);
+GLboolean glIsTransformFeedback(GLuint id);
+void glBindTransformFeedback(GLenum target, GLuint id);
+void glPauseTransformFeedback(void);
+void glResumeTransformFeedback(void);
+void glDrawTransformFeedback(GLenum mode, GLuint id);
+void glDrawTransformFeedbackInstanced(GLenum mode, GLuint id, GLsizei instances);
+
+// GL_ARB_transform_feedback3
+#define GL_MAX_VERTEX_STREAMS                  0x8E71
+void glBeginQueryIndexed(GLenum target, GLuint index, GLuint id);
+void glEndQueryIndexed(GLenum target, GLuint index);
+void glGetQueryIndexediv(GLenum target, GLuint index, GLenum pname, GLint* params);
+void glDrawTransformFeedbackStream(GLenum mode, GLuint id, GLuint stream);
+void glDrawTransformFeedbackStreamInstanced(GLenum mode, GLuint id, GLuint stream, GLsizei instances);
+
+// GL_ARB_query_buffer_object
+#define GL_QUERY_BUFFER                        0x9192
+#define GL_QUERY_BUFFER_BINDING                0x9193
+#define GL_QUERY_RESULT_NO_WAIT                0x9194
+#define GL_QUERY_BUFFER_BARRIER_BIT            0x00008000u
+
+// GL_ARB_direct_state_access
+#define GL_TEXTURE_TARGET                      0x1006
+#define GL_QUERY_TARGET                        0x82EA
+#define GL_VERTEX_ATTRIB_ARRAY_LONG            0x874E
+void glCreateTransformFeedbacks(GLsizei n, GLuint *ids);
+void glTransformFeedbackBufferBase(GLuint xfb, GLuint index, GLuint buffer);
+void glTransformFeedbackBufferRange(GLuint xfb, GLuint index, GLuint buffer, GLintptr offset, GLsizeiptr size);
+void glGetTransformFeedbackiv(GLuint xfb, GLenum pname, GLint *param);
+void glGetTransformFeedbacki_v(GLuint xfb, GLenum pname, GLuint index, GLint *param);
+void glGetTransformFeedbacki64_v(GLuint xfb, GLenum pname, GLuint index, GLint64 *param);
+void glCreateBuffers(GLsizei n, GLuint *buffers);
+void glNamedBufferStorage(GLuint buffer, GLsizeiptr size, const GLvoid *data, GLbitfield flags);
+void glNamedBufferData(GLuint buffer, GLsizeiptr size, const GLvoid *data, GLenum usage);
+void glNamedBufferSubData(GLuint buffer, GLintptr offset, GLsizeiptr size, const GLvoid *data);
+void glCopyNamedBufferSubData(GLuint readBuffer, GLuint writeBuffer, GLintptr readOffset, GLintptr writeOffset, GLsizeiptr size);
+void glClearNamedBufferData(GLuint buffer, GLenum internalformat, GLenum format, GLenum type, const GLvoid *data);
+void glClearNamedBufferSubData(GLuint buffer, GLenum internalformat, GLintptr offset, GLsizeiptr size, GLenum format, GLenum type, const GLvoid *data);
+void *glMapNamedBuffer(GLuint buffer, GLenum access);
+void *glMapNamedBufferRange(GLuint buffer, GLintptr offset, GLsizeiptr length, GLbitfield access);
+GLboolean glUnmapNamedBuffer(GLuint buffer);
+void glFlushMappedNamedBufferRange(GLuint buffer, GLintptr offset, GLsizeiptr length);
+void glGetNamedBufferParameteriv(GLuint buffer, GLenum pname, GLint *params);
+void glGetNamedBufferParameteri64v(GLuint buffer, GLenum pname, GLint64 *params);
+void glGetNamedBufferPointerv(GLuint buffer, GLenum pname, GLvoid **params);
+void glGetNamedBufferSubData(GLuint buffer, GLintptr offset, GLsizeiptr size, GLvoid *data);
+void glCreateFramebuffers(GLsizei n, GLuint *framebuffers);
+void glNamedFramebufferRenderbuffer(GLuint framebuffer, GLenum attachment, GLenum renderbuffertarget, GLuint renderbuffer);
+void glNamedFramebufferParameteri(GLuint framebuffer, GLenum pname, GLint param);
+void glNamedFramebufferTexture(GLuint framebuffer, GLenum attachment, GLuint texture, GLint level);
+void glNamedFramebufferTextureLayer(GLuint framebuffer, GLenum attachment, GLuint texture, GLint level, GLint layer);
+void glNamedFramebufferDrawBuffer(GLuint framebuffer, GLenum buf);
+void glNamedFramebufferDrawBuffers(GLuint framebuffer, GLsizei n, const GLenum *bufs);
+void glNamedFramebufferReadBuffer(GLuint framebuffer, GLenum src);
+void glInvalidateNamedFramebufferData(GLuint framebuffer, GLsizei numAttachments, const GLenum *attachments);
+void glInvalidateNamedFramebufferSubData(GLuint framebuffer, GLsizei numAttachments, const GLenum *attachments, GLint x, GLint y, GLsizei width, GLsizei height);
+void glClearNamedFramebufferiv(GLuint framebuffer, GLenum buffer, GLint drawbuffer, const GLint *value);
+void glClearNamedFramebufferuiv(GLuint framebuffer, GLenum buffer, GLint drawbuffer, const GLuint *value);
+void glClearNamedFramebufferfv(GLuint framebuffer, GLenum buffer, GLint drawbuffer, const GLfloat *value);
+void glClearNamedFramebufferfi(GLuint framebuffer, GLenum buffer, GLint drawbuffer, GLfloat depth, GLint stencil);
+void glBlitNamedFramebuffer(GLuint readFramebuffer, GLuint drawFramebuffer, GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1, GLbitfield mask, GLenum filter);
+GLenum glCheckNamedFramebufferStatus(GLuint framebuffer, GLenum target);
+void glGetNamedFramebufferParameteriv(GLuint framebuffer, GLenum pname, GLint *param);
+void glGetNamedFramebufferAttachmentParameteriv(GLuint framebuffer, GLenum attachment, GLenum pname, GLint *params);
+void glCreateRenderbuffers(GLsizei n, GLuint *renderbuffers);
+void glNamedRenderbufferStorage(GLuint renderbuffer, GLenum internalformat, GLsizei width, GLsizei height);
+void glNamedRenderbufferStorageMultisample(GLuint renderbuffer, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height);
+void glGetNamedRenderbufferParameteriv(GLuint renderbuffer, GLenum pname, GLint *params);
+void glCreateTextures(GLenum target, GLsizei n, GLuint *textures);
+void glTextureBuffer(GLuint texture, GLenum internalformat, GLuint buffer);
+void glTextureBufferRange(GLuint texture, GLenum internalformat, GLuint buffer, GLintptr offset, GLsizeiptr size);
+void glTextureStorage1D(GLuint texture, GLsizei levels, GLenum internalformat, GLsizei width);
+void glTextureStorage2D(GLuint texture, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height);
+void glTextureStorage3D(GLuint texture, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height, GLsizei depth);
+void glTextureStorage2DMultisample(GLuint texture, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height, GLboolean fixedsamplelocations);
+void glTextureStorage3DMultisample(GLuint texture, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height, GLsizei depth, GLboolean fixedsamplelocations);
+void glTextureSubImage1D(GLuint texture, GLint level, GLint xoffset, GLsizei width, GLenum format, GLenum type, const GLvoid *pixels);
+void glTextureSubImage2D(GLuint texture, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLenum type, const GLvoid *pixels);
+void glTextureSubImage3D(GLuint texture, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLsizei width, GLsizei height, GLsizei depth, GLenum format, GLenum type, const GLvoid *pixels);
+void glCompressedTextureSubImage1D(GLuint texture, GLint level, GLint xoffset, GLsizei width, GLenum format, GLsizei imageSize, const GLvoid *data);
+void glCompressedTextureSubImage2D(GLuint texture, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLsizei imageSize, const GLvoid *data);
+void glCompressedTextureSubImage3D(GLuint texture, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLsizei width, GLsizei height, GLsizei depth, GLenum format, GLsizei imageSize, const GLvoid *data);
+void glCopyTextureSubImage1D(GLuint texture, GLint level, GLint xoffset, GLint x, GLint y, GLsizei width);
+void glCopyTextureSubImage2D(GLuint texture, GLint level, GLint xoffset, GLint yoffset, GLint x, GLint y, GLsizei width, GLsizei height);
+void glCopyTextureSubImage3D(GLuint texture, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLint x, GLint y, GLsizei width, GLsizei height);
+void glTextureParameterf(GLuint texture, GLenum pname, GLfloat param);
+void glTextureParameterfv(GLuint texture, GLenum pname, const GLfloat *param);
+void glTextureParameteri(GLuint texture, GLenum pname, GLint param);
+void glTextureParameterIiv(GLuint texture, GLenum pname, const GLint *params);
+void glTextureParameterIuiv(GLuint texture, GLenum pname, const GLuint *params);
+void glTextureParameteriv(GLuint texture, GLenum pname, const GLint *param);
+void glGenerateTextureMipmap(GLuint texture);
+void glBindTextureUnit(GLuint unit, GLuint texture);
+void glGetTextureImage(GLuint texture, GLint level, GLenum format, GLenum type, GLsizei bufSize, GLvoid *pixels);
+void glGetCompressedTextureImage(GLuint texture, GLint level, GLsizei bufSize, GLvoid *pixels);
+void glGetTextureLevelParameterfv(GLuint texture, GLint level, GLenum pname, GLfloat *params);
+void glGetTextureLevelParameteriv(GLuint texture, GLint level, GLenum pname, GLint *params);
+void glGetTextureParameterfv(GLuint texture, GLenum pname, GLfloat *params);
+void glGetTextureParameterIiv(GLuint texture, GLenum pname, GLint *params);
+void glGetTextureParameterIuiv(GLuint texture, GLenum pname, GLuint *params);
+void glGetTextureParameteriv(GLuint texture, GLenum pname, GLint *params);
+void glCreateVertexArrays(GLsizei n, GLuint *arrays);
+void glDisableVertexArrayAttrib(GLuint vaobj, GLuint index);
+void glEnableVertexArrayAttrib(GLuint vaobj, GLuint index);
+void glVertexArrayElementBuffer(GLuint vaobj, GLuint buffer);
+void glVertexArrayVertexBuffer(GLuint vaobj, GLuint bindingindex, GLuint buffer, GLintptr offset, GLsizei stride);
+void glVertexArrayVertexBuffers(GLuint vaobj, GLuint first, GLsizei count, const GLuint *buffers, const GLintptr *offsets, const GLsizei *strides);
+void glVertexArrayAttribBinding(GLuint vaobj, GLuint attribindex, GLuint bindingindex);
+void glVertexArrayAttribFormat(GLuint vaobj, GLuint attribindex, GLint size, GLenum type, GLboolean normalized, GLuint relativeoffset);
+void glVertexArrayAttribIFormat(GLuint vaobj, GLuint attribindex, GLint size, GLenum type, GLuint relativeoffset);
+void glVertexArrayAttribLFormat(GLuint vaobj, GLuint attribindex, GLint size, GLenum type, GLuint relativeoffset);
+void glVertexArrayBindingDivisor(GLuint vaobj, GLuint bindingindex, GLuint divisor);
+void glGetVertexArrayiv(GLuint vaobj, GLenum pname, GLint *param);
+void glGetVertexArrayIndexediv(GLuint vaobj, GLuint index, GLenum pname, GLint *param);
+void glGetVertexArrayIndexed64iv(GLuint vaobj, GLuint index, GLenum pname, GLint64 *param);
+void glCreateSamplers(GLsizei n, GLuint *samplers);
+void glCreateProgramPipelines(GLsizei n, GLuint *pipelines);
+void glCreateQueries(GLenum target, GLsizei n, GLuint *ids);
+// GL_ARB_framebuffer_no_attachments
+#define GL_FRAMEBUFFER_DEFAULT_WIDTH            0x9310u
+#define GL_FRAMEBUFFER_DEFAULT_HEIGHT           0x9311u
+#define GL_FRAMEBUFFER_DEFAULT_LAYERS           0x9312u
+#define GL_FRAMEBUFFER_DEFAULT_SAMPLES          0x9313u
+#define GL_FRAMEBUFFER_DEFAULT_FIXED_SAMPLE_LOCATIONS 0x9314u
+#define GL_MAX_FRAMEBUFFER_WIDTH                0x9315u
+#define GL_MAX_FRAMEBUFFER_HEIGHT               0x9316u
+#define GL_MAX_FRAMEBUFFER_LAYERS               0x9317u
+#define GL_MAX_FRAMEBUFFER_SAMPLES              0x9318u
+void glFramebufferParameteri(GLenum target, GLenum pname, GLint param);
+void glGetFramebufferParameteriv(GLenum target, GLenum pname, GLint *params);
+
+// GL_ARB_stencil_texturing
+#define GL_DEPTH_STENCIL_TEXTURE_MODE           0x90EAu
+
+// GL_ARB_cull_distance
+#define GL_MAX_CULL_DISTANCES                   0x82F9u
+#define GL_MAX_COMBINED_CLIP_AND_CULL_DISTANCES 0x82FAu
+
+// GL_ARB_viewport_array
+#define GL_MAX_VIEWPORTS                  0x825B
+#define GL_VIEWPORT_SUBPIXEL_BITS         0x825C
+#define GL_VIEWPORT_BOUNDS_RANGE          0x825D
+#define GL_LAYER_PROVOKING_VERTEX         0x825E
+#define GL_VIEWPORT_INDEX_PROVOKING_VERTEX 0x825F
+#define GL_UNDEFINED_VERTEX               0x8260
+void glViewportArrayv(GLuint first, GLsizei count, const GLfloat *v);
+void glViewportIndexedf(GLuint index, GLfloat x, GLfloat y, GLfloat w, GLfloat h);
+void glViewportIndexedfv(GLuint index, const GLfloat *v);
+void glScissorArrayv(GLuint first, GLsizei count, const GLint *v);
+void glScissorIndexed(GLuint index, GLint left, GLint bottom, GLsizei width, GLsizei height);
+void glScissorIndexedv(GLuint index, const GLint *v);
+void glDepthRangeArrayv(GLuint first, GLsizei count, const GLclampd *v);
+void glDepthRangeIndexed(GLuint index, GLclampd n, GLclampd f);
+void glGetFloati_v(GLenum target, GLuint index, GLfloat *data);
+void glGetDoublei_v(GLenum target, GLuint index, GLdouble *data);
+void glGetQueryBufferObjecti64v(GLuint id, GLuint buffer, GLenum pname, GLintptr offset);
+void glGetQueryBufferObjectiv(GLuint id, GLuint buffer, GLenum pname, GLintptr offset);
+void glGetQueryBufferObjectui64v(GLuint id, GLuint buffer, GLenum pname, GLintptr offset);
+void glGetQueryBufferObjectuiv(GLuint id, GLuint buffer, GLenum pname, GLintptr offset);
+
+// GL_ARB_sample_shading
+#define GL_SAMPLE_SHADING                      0x8C36
+#define GL_SAMPLE_SHADING_ARB                  0x8C36
+#define GL_MIN_SAMPLE_SHADING_VALUE            0x8C37
+#define GL_MIN_SAMPLE_SHADING_VALUE_ARB        0x8C37
+void glMinSampleShading(GLfloat value);
+
+// GL_KHR_debug, GL_ARB_debug_output
+#define GL_DEBUG_OUTPUT_SYNCHRONOUS            0x8242
+#define GL_DEBUG_NEXT_LOGGED_MESSAGE_LENGTH    0x8243
+#define GL_DEBUG_CALLBACK_FUNCTION             0x8244
+#define GL_DEBUG_CALLBACK_USER_PARAM           0x8245
+#define GL_DEBUG_SOURCE_API                    0x8246
+#define GL_DEBUG_SOURCE_WINDOW_SYSTEM          0x8247
+#define GL_DEBUG_SOURCE_SHADER_COMPILER        0x8248
+#define GL_DEBUG_SOURCE_THIRD_PARTY            0x8249
+#define GL_DEBUG_SOURCE_APPLICATION            0x824A
+#define GL_DEBUG_SOURCE_OTHER                  0x824B
+#define GL_DEBUG_TYPE_ERROR                    0x824C
+#define GL_DEBUG_TYPE_DEPRECATED_BEHAVIOR      0x824D
+#define GL_DEBUG_TYPE_UNDEFINED_BEHAVIOR       0x824E
+#define GL_DEBUG_TYPE_PORTABILITY              0x824F
+#define GL_DEBUG_TYPE_PERFORMANCE              0x8250
+#define GL_DEBUG_TYPE_OTHER                    0x8251
+#define GL_DEBUG_TYPE_MARKER                   0x8268
+#define GL_DEBUG_TYPE_PUSH_GROUP               0x8269
+#define GL_DEBUG_TYPE_POP_GROUP                0x826A
+#define GL_DEBUG_SEVERITY_NOTIFICATION         0x826B
+#define GL_MAX_DEBUG_GROUP_STACK_DEPTH         0x826C
+#define GL_DEBUG_GROUP_STACK_DEPTH             0x826D
+#define GL_BUFFER                              0x82E0
+#define GL_SHADER                              0x82E1
+#define GL_PROGRAM                             0x82E2
+#define GL_QUERY                               0x82E3
+#define GL_PROGRAM_PIPELINE                    0x82E4
+#define GL_SAMPLER                             0x82E6
+#define GL_DISPLAY_LIST                        0x82E7
+#define GL_MAX_LABEL_LENGTH                    0x82E8
+#define GL_MAX_DEBUG_MESSAGE_LENGTH            0x9143
+#define GL_MAX_DEBUG_LOGGED_MESSAGES           0x9144
+#define GL_DEBUG_LOGGED_MESSAGES               0x9145
+#define GL_DEBUG_SEVERITY_HIGH                 0x9146
+#define GL_DEBUG_SEVERITY_MEDIUM               0x9147
+#define GL_DEBUG_SEVERITY_LOW                  0x9148
+#define GL_DEBUG_OUTPUT                        0x92E0
+#define GL_CONTEXT_FLAG_DEBUG_BIT              0x00000002
+typedef void (GLAPIENTRY *GLDEBUGPROC)(GLenum source, GLenum type, GLuint id, GLenum severity, GLsizei length, const GLchar *message, const void *userParam);
+void glDebugMessageControl(GLenum source, GLenum type, GLenum severity, GLsizei count, const GLuint *ids, GLboolean enabled);
+void glDebugMessageInsert(GLenum source, GLenum type, GLuint id, GLenum severity, GLsizei length, const GLchar *buf);
+void glDebugMessageCallback(GLDEBUGPROC callback, const void *userParam);
+GLuint glGetDebugMessageLog(GLuint count, GLsizei bufSize, GLenum *sources, GLenum *types, GLuint *ids, GLenum *severities, GLsizei *lengths, GLchar *messageLog);
+void glPushDebugGroup(GLenum source, GLuint id, GLsizei length, const GLchar *message);
+void glPopDebugGroup(void);
+void glObjectLabel(GLenum identifier, GLuint name, GLsizei length, const GLchar *label);
+void glGetObjectLabel(GLenum identifier, GLuint name, GLsizei bufSize, GLsizei *length, GLchar *label);
+void glObjectPtrLabel(const void *ptr, GLsizei length, const GLchar *label);
+void glGetObjectPtrLabel(const void *ptr, GLsizei bufSize, GLsizei *length, GLchar *label);
+void glDebugMessageControlARB(GLenum source, GLenum type, GLenum severity, GLsizei count, const GLuint *ids, GLboolean enabled);
+void glDebugMessageInsertARB(GLenum source, GLenum type, GLuint id, GLenum severity, GLsizei length, const GLchar *buf);
+void glDebugMessageCallbackARB(GLDEBUGPROC callback, const void *userParam);
+GLuint glGetDebugMessageLogARB(GLuint count, GLsizei bufSize, GLenum *sources, GLenum *types, GLuint *ids, GLenum *severities, GLsizei *lengths, GLchar *messageLog);
+
+// GL_ARB_compressed_texture_pixel_storage
+#define GL_UNPACK_COMPRESSED_BLOCK_WIDTH       0x9127
+#define GL_UNPACK_COMPRESSED_BLOCK_HEIGHT      0x9128
+#define GL_UNPACK_COMPRESSED_BLOCK_DEPTH       0x9129
+#define GL_UNPACK_COMPRESSED_BLOCK_SIZE        0x912A
+#define GL_PACK_COMPRESSED_BLOCK_WIDTH         0x912B
+#define GL_PACK_COMPRESSED_BLOCK_HEIGHT        0x912C
+#define GL_PACK_COMPRESSED_BLOCK_DEPTH         0x912D
+#define GL_PACK_COMPRESSED_BLOCK_SIZE          0x912E
+
+// GL_KHR_robustness, GL_ARB_robustness
+#define GL_CONTEXT_LOST                        0x0507
+#define GL_LOSE_CONTEXT_ON_RESET               0x8252
+#define GL_GUILTY_CONTEXT_RESET                0x8253
+#define GL_INNOCENT_CONTEXT_RESET              0x8254
+#define GL_UNKNOWN_CONTEXT_RESET               0x8255
+#define GL_RESET_NOTIFICATION_STRATEGY         0x8256
+#define GL_NO_RESET_NOTIFICATION               0x8261
+#define GL_CONTEXT_ROBUST_ACCESS               0x90F3
+#define GL_CONTEXT_FLAG_ROBUST_ACCESS_BIT      0x00000004
+GLenum glGetGraphicsResetStatus(void);
+void glReadnPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, GLsizei bufSize, GLvoid *data);
+void glGetnUniformfv(GLuint program, GLint location, GLsizei bufSize, GLfloat *params);
+void glGetnUniformiv(GLuint program, GLint location, GLsizei bufSize, GLint *params);
+void glGetnUniformuiv(GLuint program, GLint location, GLsizei bufSize, GLuint *params);
+void glGetnTexImage(GLenum target, GLint level, GLenum format, GLenum type, GLsizei bufSize, GLvoid *pixels);
+void glGetnCompressedTexImage(GLenum target, GLint level, GLsizei bufSize, GLvoid *pixels);
+void glGetnPolygonStipple(GLsizei bufSize, GLubyte *pattern);
+void glGetnMapfv(GLenum target, GLenum query, GLsizei bufSize, GLfloat *v);
+void glGetnMapdv(GLenum target, GLenum query, GLsizei bufSize, GLdouble *v);
+void glGetnMapiv(GLenum target, GLenum query, GLsizei bufSize, GLint *v);
+void glGetnPixelMapfv(GLenum map, GLsizei bufSize, GLfloat *values);
+void glGetnPixelMapuiv(GLenum map, GLsizei bufSize, GLuint *values);
+void glGetnPixelMapusv(GLenum map, GLsizei bufSize, GLushort *values);
 
 // Extension lookup helper (used by SDL_GL_GetProcAddress / eglGetProcAddress)
 void*  krnl_gl_get_proc_address(const char* name);

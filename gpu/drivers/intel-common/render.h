@@ -6,6 +6,7 @@
 
 #include "device.h"
 #include "core/pipe.h"
+#include "drivers/common/shader_cache.h"
 #include "drivers/intel-xe/eu/cg.h"
 
 namespace fb::INTEL_NS {
@@ -32,11 +33,19 @@ struct HwCaps {
     bool compute = true;
     bool polygon_ids = true;     // primitive ids count quads and polygons, otherwise the triangles of them
     uint32_t storage_range = 0;  // bytes of a storage buffer when graphics stages read them, too
-    bool raw_images = false;     // images of compute shaders are raw buffers (eu::ImageAccess::bytes)
+    uint32_t raw_images = 0;     // images of shaders are raw buffers aligned to this (eu::ImageAccess::bytes), 0: typed
+    bool gfx_stores = false;     // graphics stages write storage buffers, read and write images
     bool sample_shading = false; // eu::CgOptions::per_sample and what else programs take from single samples
     bool bptc = false;           // BC6H and BC7 textures
     bool multi_viewport = false; // several viewports, vertex shaders write the layer and viewport index
+    uint32_t cs_threads = eu::kMaxCsThreads; // most of a workgroup
+    bool cs_indirect = true;     // the GPU reads the counts of indirect dispatches
+    bool cull_distance = false;  // Sem::kCullDist
+    bool stencil_views = false;  // textures read the stencil of packed depth formats (Texture::stencil)
+    bool empty_samples = false;  // multisampled draws without targets (State::empty_samples)
     bool gs_streams = false;     // geometry programs write stream output, vertices are URB entries of their own
+    bool tessellation = false;
+    uint32_t max_store = 16384;  // bytes of an ordered write with store commands, a draw copies more than that faster
 };
 const HwCaps& hw_caps(const Device& d); // of each driver
 
@@ -109,6 +118,7 @@ struct HwSurf {
     uint64_t bytes = 0;                  // extent in memory of multisampled and buffer surfaces
     bool tiled_y = false, integer = false, local = false;
     bool w_tiled = false;                // stencil before Gen12
+    bool tiled_x = false;                // colour buffers of gen6 for the screen
     bool mip_rows = false;               // Gen7: layers are apart as if each had mip levels
     uint8_t swizzle[4] = {4, 5, 6, 7};   // SCS_RED .. SCS_ALPHA
     bool bound() const { return pitch || bytes; } // the pool may start at address 0
@@ -134,12 +144,27 @@ struct HwCbuf {
     uint32_t bytes = 0;
 };
 
+struct ImageSurf {
+    uint32_t bti = 0;
+    HwSurf surf; // format 0 with pitch 1: RAW buffer
+    bool writes = false;
+};
+
 // Resources of one shader stage
 struct StageBind {
     HwSurf tex[eu::kMaxTexUnits];
     gpu::pipe::Sampler samp[eu::kMaxTexUnits];
     HwCbuf cb[gpu::pipe::kMaxCbufs];
     HwCbuf buf[eu::kMaxBufs]; // storage buffers, 0 bytes: unbound
+    uint32_t buf_writes = 0;  // those the program writes, a bit each
+    gpu::Vec<ImageSurf> images;
+    uint32_t image_end = 0;   // binding table entries up to the last image
+    // eu::kDriverCb: workgroup counts (graphics stages get their vec4 with the draw), images, sizes of storage buffers
+    uint32_t driver[eu::kCsSizes + eu::kMaxBufs / 4][4] = {};
+};
+
+struct TessBind {
+    StageBind tcs, tes;
 };
 
 // Draws counting what passes them: samples, primitives after the last vertex stage, primitives streamed out
@@ -151,6 +176,12 @@ struct DrawSetup {
     const struct HwShader* fs = nullptr;
     const struct HwShader* gs = nullptr;  // optional
     gpu::shader::GsPrim gs_in = gpu::shader::GsPrim::kPoints, gs_out = gpu::shader::GsPrim::kPoints;
+    const struct HwShader *tcs = nullptr, *tes = nullptr; // both or none
+    gpu::shader::Domain domain = gpu::shader::Domain::kTriangles; // of tes, with the next two
+    gpu::shader::Spacing spacing = gpu::shader::Spacing::kEqual;
+    bool ccw = false, point_mode = false;
+    uint32_t patch_vertices = 0;          // of input patches
+    const struct HwShader* last() const { return gs ? gs : tes ? tes : vs; } // feeds stream output, the clipper and fs
     HwSurf rt[gpu::pipe::kMaxTargets];
     bool rt_alpha_one[gpu::pipe::kMaxTargets] = {}; // format without alpha: destination alpha reads 1
     uint32_t nrt = 0;
@@ -166,6 +197,7 @@ struct DrawSetup {
     gpu::pipe::Multisample ms;
     StageBind stage[gpu::pipe::kGfxStages];
     const StageBind* gs_stage = nullptr;  // with gs
+    const TessBind* tess_stage = nullptr; // with tcs and tes
     HwVb vb[gpu::pipe::kMaxVertexBuffers];
     HwElem elem[gpu::pipe::kMaxAttribs];  // by VS input location
     bool elem_valid[gpu::pipe::kMaxAttribs] = {};
@@ -195,13 +227,6 @@ struct ComputeSetup {
     uint32_t groups[3] = {};
     uint64_t indirect = 0;         // GPU address of the counts when set
     uint32_t local_size[3] = {1, 1, 1}, shared_bytes = 0;
-    uint32_t driver[1 + eu::kMaxImageUnits][4] = {}; // eu::kDriverCb
-    struct ImageSurf {
-        uint32_t bti = 0;
-        HwSurf surf; // format 0 with pitch 1: RAW buffer
-    };
-    gpu::Vec<ImageSurf> images;
-    uint32_t image_end = 0;        // binding table entries up to the last image
 };
 
 // Counter values at the begin and end of one interval of a query, complete with HwQuery::end_seqno.
@@ -247,11 +272,12 @@ struct Shadow {
 
 // Entry sizes the URB is divided by, in rows of 512 bits or 4 VUE slots, the same for all draws of a batch
 struct UrbRows {
-    uint32_t vs = 8, gs = 0; // gs 0: without a geometry shader
-    bool holds(const UrbRows& r) const { return vs >= r.vs && gs >= r.gs; }
+    uint32_t vs = 8, hs = 0, ds = 0, gs = 0; // 0: without the stage
+    bool holds(const UrbRows& r) const { return vs >= r.vs && hs >= r.hs && ds >= r.ds && gs >= r.gs; }
 };
-inline constexpr uint32_t kMaxGsRows = 512;
-enum ScratchStage : uint32_t { kScratchVs, kScratchFs, kScratchGs, kScratchCs, kScratchStages };
+inline constexpr uint32_t kMaxGsRows = 512; // of geometry and control shaders
+// kScratchShared: Gfx6
+enum ScratchStage : uint32_t { kScratchVs, kScratchFs, kScratchGs, kScratchHs, kScratchDs, kScratchCs, kScratchShared, kScratchStages };
 inline constexpr uint32_t kCsThreads = 112 * 6; // per dual subslice (Mesa intel_device_info.c)
 
 // Consecutive draws into the same targets share a batch that is submitted when anything else needs the engine.
@@ -262,12 +288,12 @@ struct OpenDraws {
     };
     Batch writes, draws;
     bool open = false;
-    uint32_t nrt = 0, samples = 1;
+    uint32_t nrt = 0, samples = 1, fb_width = 0, fb_height = 0;
     UrbRows urb;
     HwSurf rt[gpu::pipe::kMaxTargets], depth, stencil;
     bool has_depth = false, has_stencil = false;
     gpu::Vec<Range> reads;   // textures and buffers
-    gpu::Vec<Range> streams; // stream output buffers
+    gpu::Vec<Range> stores;  // stream output, storage buffers and images written
 };
 
 struct Render {
@@ -281,6 +307,7 @@ struct Render {
     gpu::Vec<Pending> pending; // in submission and arena order, entries before pending_first are done
     size_t pending_first = 0;
     gpu::Vec<KernelChunk*> kernels; // instruction memory, grows by chunks
+    ShaderCache shaders;            // those of the pipe hooks
     gpu::Vec<Shadow*> shadows;
     uint32_t serial = 0;
     HwShader* empty_fs = nullptr; // bound when the pipe state has no fragment shader
@@ -317,7 +344,8 @@ bool gpu_idle(Device& d);                    // both engines idle
 bool engine_order(Device& d, Engine& next);  // waits for the other engine before work on `next`
 
 HwShader* shader_create(Device& d, const gpu::shader::Module& ir, const eu::CgOptions& o);
-void shader_destroy(Device& d, HwShader* s);
+void shader_destroy(HwShader* s); // the GPU must be done with it
+bool shaders_trim(Device& d, size_t bytes); // frees unused shaders of the cache until they hold no more; false: nothing freed
 
 // render_state.cc: full pipeline state and the draw command of one DrawSetup
 // next: follows another draw into the same targets in this batch, the state they share is kept
@@ -380,6 +408,7 @@ inline uint32_t minify(uint32_t v, uint32_t l) { return v >> l ? v >> l : 1; }
 // render_shadow.cc: Y-tiled colour / depth / stencil and Intel mip layout copies of linear gpu::pipe surfaces
 bool depth_supported(Device& d, const gpu::pipe::Surface& zs);
 uint8_t channel_select(uint8_t swizzle); // of a pipe texture, as in HwSurf::swizzle
+uint8_t channel_select(const Device& d, const gpu::pipe::Texture& t, uint32_t c); // also where its stencil is
 bool gather_surface(HwSurf& s); // Gfx7.5: changes the surface of a texture to what gather4 needs; false: nothing to change
 Mem driver_alloc(Device& d, uint64_t bytes, bool cpu_visible = false);
 bool tex_supported(Device& d, const gpu::pipe::Texture& t);
@@ -404,6 +433,9 @@ HwSurf rt_surf(const Device& d, const gpu::pipe::Surface& s); // linear view
 bool color_target(Device& d, const gpu::pipe::Surface& s, bool discard, HwSurf& out);
 // Colour surface for a read: the Y-tiled copy while it is current
 bool color_source(Device& d, const gpu::pipe::Surface& s, HwSurf& out);
+// render_pipe.cc: the same for buffers in the driver's layout as well (Surface::tiling), which are used as they are
+bool draw_target(Device& d, const gpu::pipe::Surface& s, bool discard, HwSurf& out);
+bool read_source(Device& d, const gpu::pipe::Surface& s, HwSurf& out);
 // Y-tiled copy that is newer than the linear surface at vram; null if the linear texels are current
 Shadow* tiled_newer(Device& d, uint64_t vram, uint32_t pitch, uint32_t bytes);
 bool vram_reclaim(Device& d); // gives a surface copy's memory back to gpu-srv
@@ -427,6 +459,7 @@ bool clock_read(Device& d, uint64_t& ticks); // valid bits as in stored timestam
 
 // render_query.cc
 void query_hook(Device& d);
+void fence_hook(Device& d); // gpu-srv releases memory and shaders later instead of waiting
 void work_hook(Device& d); // what gpu-srv needs to tell clients about lost work
 bool slot_alloc(Device& d, QuerySlot& s); // 16 bytes of GPU and CPU visible memory, returned to Render::qfree
 void timestamp(Device& d, Batch& b, uint64_t addr); // render_state.cc: stores the time the commands before it completed

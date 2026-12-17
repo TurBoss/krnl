@@ -46,7 +46,7 @@ pc    0x10000000f0 main+0x0
 stack 0x10000018a4 _ZL5startv+0x3d4
 stack 0x10000000e7
 thread 2573: step at 0x10000000f6 main+0x6
-PATH=/ext2/bin:/fs/bin:/boot
+PATH=/ext2/bin:/fs/bin:/boot:/nfs/x86_64/bin:/nfs/bin
 TMPDIR=/ext2/tmp
 process 2573 ended, code 0
 ```

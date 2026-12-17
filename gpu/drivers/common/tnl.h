@@ -65,4 +65,7 @@ Result draw(FbDev* dev, const gpu::pipe::State& st, const gpu::pipe::Draw& d, Cu
 // Units with a texture to sample, as a mask
 uint32_t tex_units(const gpu::pipe::State& st);
 
+// The filter for minification, which is never used when the level of detail ends at 0
+inline abi::PipeFilter min_filter(const gpu::pipe::Sampler& s) { return s.max_lod > 0.0f || s.min_lod > 0.0f ? s.min : s.mag; }
+
 } // namespace fb::tnl

@@ -974,7 +974,16 @@ bool Front::access_chain(const In& in) {
         if (!cst && !is_value(xi)) return fail("bad access chain index", xi);
         const bool sh = v.backing == kBShared;
         const bool buf = v.backing == kBUbo || v.backing == kBPush || v.backing == kBSsbo || sh;
-        const bool reg = v.backing == kBReg || v.backing == kBOut;
+        const bool reg = v.backing == kBReg || v.backing == kBOut, tio = tess_io(v);
+        auto dyn_slots = [&](uint32_t n, uint32_t step) {
+            if (!dyn_index(p, xi, step, false)) return false;
+            if (!p.dlen) p.dfirst = p.off, p.dlen = n * step, p.dstep = step;
+            for (uint32_t a = step; a;) { // greatest common divisor
+                const uint32_t r = p.dstep % a;
+                p.dstep = a, a = r;
+            }
+            return true;
+        };
         switch (t->kind) {
         case kTStruct: {
             if (!cst || k >= t->count) return fail("bad struct index");
@@ -1030,6 +1039,8 @@ bool Front::access_chain(const In& in) {
                 } else if (cst) {
                     if (k >= len) return fail("constant index out of range");
                     p.off += k * eslots;
+                } else if (tio) {
+                    if (!dyn_slots(len, eslots)) return false;
                 } else {
                     if (v.backing == kBIn && !materialize_input(v)) return false;
                     if (!declare_array(vars_[p.var]) || !dyn_index(p, xi, eslots, false)) return false;
@@ -1054,6 +1065,8 @@ bool Front::access_chain(const In& in) {
             } else if (cst) {
                 if (k >= cols) return fail("column index out of range");
                 p.off += k;
+            } else if (tio) {
+                if (!dyn_slots(cols, 1)) return false;
             } else {
                 if (v.backing == kBIn && !materialize_input(v)) return false;
                 if (!declare_array(vars_[p.var]) || !dyn_index(p, xi, 1, false)) return false;
@@ -1090,7 +1103,7 @@ bool Front::access_chain(const In& in) {
     const Type* rt = ty(in[1]);
     if (!rt || rt->kind != kTPtr || rt->elem != p.type) return fail("access chain result type mismatch");
     const Var& v = vars_[p.var];
-    if (v.backing == kBReg || v.backing == kBOut || v.backing == kBIn) {
+    if (v.backing == kBReg || v.backing == kBOut || v.backing == kBIn || v.backing == kBControl) {
         const Type* vt = ty(v.type);
         const Type* pt = ty(p.type);
         if (!vt || !pt || pt->slots == kNo || uint64_t{p.off} + (p.comp != 0xff || p.dcomp != kNo ? 1 : pt->slots) > vt->slots)
@@ -1177,7 +1190,9 @@ bool Front::load_ptr(const Ptr& p0, uint32_t rid, uint32_t type) {
             set_val(rid, type, base);
         }
         return ok();
+    case kBControl: return tess_load(p, rid, type);
     case kBIn:
+        if (tess_io(v) && (p.vdyn != kNo || p.dyn != kNo)) return tess_load(p, rid, type);
         if (!map_input(v)) return false;
         if (p.vdyn != kNo) {
             const uint32_t n = t->slots, r = val_temps(rid, type, n);
@@ -1242,6 +1257,7 @@ bool Front::store_ptr(const Ptr& p, uint32_t vid, uint32_t slot0) {
     if ((v.backing == kBSsbo || v.backing == kBShared) && p.texel == kNo) return mem_access(p, id(vid).type, slot0, vid, true);
     if (v.backing == kBUbo && storage_var(p.var))
         return fail("storage buffer stores unsupported in vertex and fragment shaders");
+    if (v.backing == kBControl) return control_store(p, id(vid).type, vid, slot0);
     if (v.backing != kBReg && v.backing != kBOut) return fail("store to read-only storage", v.sc);
     const uint32_t type = id(vid).type;
     const Type* t = ty(type);
