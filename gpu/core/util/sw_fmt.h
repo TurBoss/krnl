@@ -429,6 +429,15 @@ template <> struct Px<PipeFmt::kR32G32Uint> : PxInt<2, 4, false> {};
 template <> struct Px<PipeFmt::kR32G32Sint> : PxInt<2, 4, true> {};
 template <> struct Px<PipeFmt::kR32G32B32A32Uint> : PxInt<4, 4, false> {};
 template <> struct Px<PipeFmt::kR32G32B32A32Sint> : PxInt<4, 4, true> {};
+// Three components: texel buffers only
+template <> struct Px<PipeFmt::kR32G32B32Uint> : PxInt<3, 4, false> {};
+template <> struct Px<PipeFmt::kR32G32B32Sint> : PxInt<3, 4, true> {};
+template <> struct Px<PipeFmt::kR32G32B32Float> {
+    static constexpr uint32_t kBytes = 12;
+    static constexpr bool kUnorm = false;
+    static void unpack(const uint8_t* p, float o[4]) { o[0] = ldf(p), o[1] = ldf(p + 4), o[2] = ldf(p + 8), o[3] = 1.0f; }
+    static void pack(const float c[4], uint8_t* p) { stf(p, c[0]), stf(p + 4, c[1]), stf(p + 8, c[2]); }
+};
 template <> struct Px<PipeFmt::kR32G32Float> {
     static constexpr uint32_t kBytes = 8;
     static constexpr bool kUnorm = false;

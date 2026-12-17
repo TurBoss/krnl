@@ -300,6 +300,42 @@ void packed_floats() {
     glDisableVertexAttribArray(at), glBindBuffer(GL_ARRAY_BUFFER, 0), glDeleteBuffers(1, &b), glDeleteProgram(p);
 }
 
+// Texels of three words from a buffer range that starts inside a vec4, in the fragment shader and, for floats, the vertex shader
+void buffer_rgb32() {
+    static const struct { GLenum fmt; const char* type; int bias; } kKinds[] = {{GL_RGB32F, "", 0}, {GL_RGB32UI, "u", 0}, {GL_RGB32I, "i", -200}};
+    GLint align = 0;
+    glGetIntegerv(GL_TEXTURE_BUFFER_OFFSET_ALIGNMENT, &align);
+    const int lead = align / 4 < 1 ? 1 : align / 4;
+    for (const auto& k : kKinds) {
+        GLuint b, t;
+        static GLuint word[3 * 256 + 1024];
+        if (lead + 3 * 64 > static_cast<int>(sizeof(word) / sizeof(word[0]))) return;
+        for (int i = 0; i < 3 * 64; ++i) {
+            const GLfloat f = static_cast<GLfloat>(i);
+            if (k.fmt == GL_RGB32F) __builtin_memcpy(&word[lead + i], &f, 4);
+            else word[lead + i] = static_cast<GLuint>(i + k.bias);
+        }
+        glGenBuffers(1, &b), glBindBuffer(GL_TEXTURE_BUFFER, b), glBufferData(GL_TEXTURE_BUFFER, sizeof(word), word, GL_STATIC_DRAW);
+        glGenTextures(1, &t), glBindTexture(GL_TEXTURE_BUFFER, t), glTexBufferRange(GL_TEXTURE_BUFFER, k.fmt, b, lead * 4, 3 * 64 * 4);
+        char fs[512];
+        snprintf(fs, sizeof(fs), "#version 140\nuniform %ssamplerBuffer t; flat in vec4 c; out vec4 o; void main() { ivec2 p = ivec2(gl_FragCoord.xy) / 4;\n"
+                                 " vec4 v = vec4(texelFetch(t, p.y * 8 + p.x)); bool ok = v.w == 1.0 && textureSize(t) == 64 && c == vec4(189, 190, 191, 1);\n"
+                                 " o = vec4((v.xyz - %d.0) / 256, ok ? 1 : 0); }", k.type, k.bias);
+        char vs[512];
+        snprintf(vs, sizeof(vs), "#version 140\nuniform %ssamplerBuffer t; flat out vec4 c; void main() { c = vec4(texelFetch(t, 63)) - vec4(vec3(%d), 0);\n"
+                                 " gl_Position = vec4(vec2(gl_VertexID & 1, gl_VertexID >> 1) * 4 - 1, 0, 1); }", k.type, k.bias);
+        const GLuint p = program(vs, fs);
+        glUseProgram(p), clear(), glDrawArrays(GL_TRIANGLES, 0, 3), read();
+        for (int y = 1; y < kN; y += 4)
+            for (int x = 1; x < kN; x += 4) {
+                const float first = static_cast<float>(3 * (y / 4 * 8 + x / 4));
+                expect(x, y, first / 256, (first + 1) / 256, (first + 2) / 256);
+                g_ok = g_ok && g_px[y][x][3] == 1;
+            }
+        glDeleteTextures(1, &t), glDeleteBuffers(1, &b), glDeleteProgram(p);
+    }
+}
+
 // A plane with a slope of 1/256 for each pixel, moved by 64 slopes or by the limit if that is less
 void offset_clamp(GLuint fb) {
     GLuint t, df;
@@ -619,6 +655,7 @@ void gl4_tests(void (*check)(const char* name, bool ok), bool (*skip)(const char
     run("GL_ARB_texture_mirror_clamp_to_edge", mirror_clamp);
     run("GL_ARB_polygon_offset_clamp", [&] { offset_clamp(fb); });
     run("GL_ARB_vertex_type_10f_11f_11f_rev", packed_floats);
+    run("GL_ARB_texture_buffer_object_rgb32", buffer_rgb32);
     run("GL_ARB_sample_shading", [&] { sample_shading(fb); });
     run("GL_ARB_viewport_array", [&] { viewports(fb); });
     run("GL_AMD_vertex_shader_viewport_index", [&] { vertex_layers(fb); });

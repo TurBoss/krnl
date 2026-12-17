@@ -59,7 +59,7 @@ constexpr FmtMap kMap[] = {
     {kBc2Unorm, kNoFmt, false, true},                       // kBc2Unorm
     {kBc3Unorm, kNoFmt, false, true},                       // kBc3Unorm
     {kR32G32Float, kR32G32Float, true, true},               // kR32G32Float
-    {kNoFmt, kR32G32B32Float, false, false},                // kR32G32B32Float
+    {kR32G32B32Float, kR32G32B32Float, false, false},       // kR32G32B32Float (sampled from buffers)
     {kR16G16Float, kR16G16Float, true, true},               // kR16G16Float
     {kR8G8B8A8Snorm, kR8G8B8A8Snorm, true, true},           // kR8G8B8A8Snorm
     {kR8G8B8A8Uint, kR8G8B8A8Uint, true, false},            // kR8G8B8A8Uint
@@ -72,11 +72,11 @@ constexpr FmtMap kMap[] = {
     {kR16G16B16A16Sint, kR16G16B16A16Sint, true, false},    // kR16G16B16A16Sint
     {kR32Uint, kR32Uint, true, false},                      // kR32Uint
     {kR32G32Uint, kR32G32Uint, true, false},                // kR32G32Uint
-    {kNoFmt, kR32G32B32Uint, false, false},                 // kR32G32B32Uint
+    {kR32G32B32Uint, kR32G32B32Uint, false, false},         // kR32G32B32Uint
     {kR32G32B32A32Uint, kR32G32B32A32Uint, true, false},    // kR32G32B32A32Uint
     {kR32Sint, kR32Sint, true, false},                      // kR32Sint
     {kR32G32Sint, kR32G32Sint, true, false},                // kR32G32Sint
-    {kNoFmt, kR32G32B32Sint, false, false},                 // kR32G32B32Sint
+    {kR32G32B32Sint, kR32G32B32Sint, false, false},         // kR32G32B32Sint
     {kR32G32B32A32Sint, kR32G32B32A32Sint, true, false},    // kR32G32B32A32Sint
     {kNoFmt, kR8G8B8A8Uscaled, false, false},               // kR8G8B8A8Uscaled
     {kNoFmt, kR16G16Sscaled, false, false},                 // kR16G16Sscaled

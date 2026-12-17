@@ -1095,6 +1095,7 @@ struct TexBufferView {
 };
 bool tex_buffer_ok();
 inline bool enhanced_ok() { return xfb_ok() && tex_buffer_ok(); } // GL_ARB_enhanced_layouts: GLSL 1.40
+bool tex_buffer_rgb_ok(); // GL_ARB_texture_buffer_object_rgb32
 abi::PipeFmt tex_buffer_fmt(GLenum ifmt); // kNone for formats buffer textures do not have
 bool tex_buffer_view(const GlTexture& t, TexBufferView& v);
 bool tex_buffer_level(const GlTexture& t, GLenum pname, GLint* v); // glGetTexLevelParameter
