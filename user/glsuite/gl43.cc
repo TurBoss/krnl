@@ -68,7 +68,7 @@ bool same(const char* what, const GLuint* got, const GLuint* want, size_t n) {
 
 // Compares a buffer, read by a map or by a copy
 bool holds(const char* what, const Buffer& b, const GLuint* want, size_t n, bool map = false) {
-    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+    if (has("GL_ARB_shader_image_load_store") || has("GL_ARB_shader_storage_buffer_object")) glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
     glBindBuffer(GL_COPY_READ_BUFFER, b.id);
     if (map) {
         const void* p = glMapBufferRange(GL_COPY_READ_BUFFER, 0, static_cast<GLsizeiptr>(n * 4), GL_MAP_READ_BIT);
