@@ -35,9 +35,14 @@ bool to_vram(const Device& d, uint32_t off, uint64_t bytes, uint64_t& vram) {
 }
 
 // Rect inside a pitch_px x kMaxDim surface, computed without 32-bit wrap.
+// 2D pitch surfaces need 64-byte pitches (pitch_aligned): others are written at the pitch rounded down
 bool rect_ok(uint32_t pitch_px, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
-    return pitch_px && pitch_px <= kMaxDim && w && h && uint64_t{x} + w <= pitch_px && uint64_t{y} + h <= kMaxDim;
+    return pitch_px && !(pitch_px & 15) && pitch_px <= kMaxDim && w && h && uint64_t{x} + w <= pitch_px &&
+           uint64_t{y} + h <= kMaxDim;
 }
+
+// and 256-byte bases
+bool surf_vram(Device& d, uint32_t off, uint64_t bytes, uint64_t& vram) { return to_vram(d, off, bytes, vram) && !(vram & 0xff); }
 
 // Linear A8R8G8B8 surface (NV50EXAAcquireSurface2D, untiled): FORMAT, LINEAR, PITCH, WIDTH, HEIGHT, ADDRESS.
 void surface(Pb& pb, uint32_t mthd, uint64_t vram, uint32_t pitch_px, uint32_t rows) {
@@ -59,7 +64,7 @@ bool hw_fill_rect(FbDev* self, uint32_t dst, uint32_t pitch_px, uint32_t x, uint
                   uint32_t rgb) {
     Device& d = dev(self);
     uint64_t vram;
-    if (!rect_ok(pitch_px, x, y, w, h) || !to_vram(d, dst, uint64_t{y + h} * pitch_px * 4, vram)) return false;
+    if (!rect_ok(pitch_px, x, y, w, h) || !surf_vram(d, dst, uint64_t{y + h} * pitch_px * 4, vram)) return false;
     return fill(d, vram, pitch_px, x, y, w, h, rgb);
 }
 
@@ -80,7 +85,7 @@ bool hw_blit_2d(FbDev* self, uint32_t dst, uint32_t src, uint32_t pitch_px, uint
     const uint32_t rows = (dy > sy ? dy : sy) + h;
     uint64_t dv, sv;
     const uint64_t bytes = uint64_t{rows} * pitch_px * 4;
-    if (!to_vram(d, dst, bytes, dv) || !to_vram(d, src, bytes, sv)) return false;
+    if (!surf_vram(d, dst, bytes, dv) || !surf_vram(d, src, bytes, sv)) return false;
     const bool overlap = dv == sv && dx < sx + w && sx < dx + w && dy < sy + h && sy < dy + h && (dx != sx || dy != sy);
     constexpr uint32_t kWords = 35; // 2 surfaces (9), serialize, control, BLIT_DST_X..SRC_Y (13)
     if (!overlap) {
@@ -145,7 +150,7 @@ bool hw_blit_mono1bpp(FbDev* self, uint32_t dst, uint32_t pitch_px, uint32_t x, 
     Device& d = dev(self);
     uint64_t vram;
     if (!rect_ok(pitch_px, x, y, w, h) || uint64_t{(w + 7) / 8} * h > bits_len ||
-        !to_vram(d, dst, uint64_t{y + h} * pitch_px * 4, vram))
+        !surf_vram(d, dst, uint64_t{y + h} * pitch_px * 4, vram))
         return false;
     return sifc_mono(d, d.sifc_order, vram, pitch_px, x, y, w, h, fg, bg, bits);
 }
