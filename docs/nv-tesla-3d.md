@@ -372,8 +372,10 @@ exact views (RGBA8 for Z32F, RG32UI for Z32F_S8X24).
 Scaled linear depth blits (glGenerateMipmap) sample the depth with a linear filter and the stencil nearest;
 scaled linear blits that include stencil are refused, stencil has no filter.
 
-MEASURED on the G86: flips to these buffers (`tile_scanout` on by default); Quake in a 640x480 window 220 fps
-against 175 fps with linear buffers, whose presents copy the colour copy back first.
+MEASURED on the G86: flips to these buffers (`tile_scanout` on by default); Quake timedemo demo1 runs at
+270 fps in a 640x480 window and 160 fps fullscreen at 1024x768 (main 20c9d0ce + ccc44ebd, INTERACTIVE=1,
+2026-12-17). An earlier measurement gave 220 fps in the window against 175 fps with linear buffers, whose
+presents copy the colour copy back first.
 
 ### 12.2 Draw tier
 
