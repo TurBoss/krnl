@@ -123,7 +123,8 @@ stencil images, the capture pass of polygons, the vertex of `glRasterPos`) pause
 the triangles they are drawn with, which the extension leaves undefined.
 
 `kPipeFeat2Doubles` gives an application doubles: ARB_gpu_shader_fp64 and ARB_vertex_attrib_64bit in libGL, `shaderFloat64`
-in libvk. The software pipe has it, and `kPipeFeat2DoubleFma` with it; intel-xe has the first one. A driver needs no format and no command for them:
+in libvk. The software pipe and amd-gcn have it, and `kPipeFeat2DoubleFma` with it; intel-xe has the
+first only. A driver needs no format and no command for them:
 
 - Shaders read uniforms, blocks and storage buffers low word first. Uniforms and attributes are set that way on every CPU.
   Doubles that an application on a big-endian CPU writes into a buffer itself have the other order; that is not handled yet.
@@ -215,8 +216,8 @@ specification lists as new, with the conditions of the extension table, and `kLi
 limits, which are read through `glGetIntegerv`. `GL_VERSION`, the numbers, the list of GLSL versions, the `#version` that
 compiles and the choice of a context all follow from it.
 
-The software pipe and intel-xe reach 4.5. The others stay at 3.3 until they report doubles. One limit of 3.2 counts
-from 4.0 on only: the G80 has fewer than 128 components of fragment inputs and everything else of 3.3.
+The software pipe and intel-xe reach 4.5. The others stay at 3.3 until they have all that 4.0 asks for, doubles among
+it. One limit of 3.2 counts from 4.0 on only: the G80 has fewer than 128 components of fragment inputs and everything else of 3.3.
 
 `glContextAttribs()` and GLUT ask for a version by the rules of GLX_ARB_create_context:
 
