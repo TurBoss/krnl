@@ -587,10 +587,16 @@ The same backend compiles for Haswell; `Gen` holds the differences. Facts follow
 - **BC6H and BC7** (`kPipeFeat2TexBptc`; with BC1 to BC5 Vulkan `textureCompressionBC`): surface formats 417 to 420, 16 byte
   blocks laid out like BC3. Haswell has the formats too, its driver does not announce them yet. The software pipe decodes
   them with `gpu/core/util/bptc.h`.
-- **Storage buffers of graphics stages** (`PipeCaps::max_gfx_storage_bufs`, read only): vertex, geometry and fragment programs
-  read them like compute programs, with untyped messages to RAW surfaces at `kBtBuf` + binding. The hardware checks the bounds;
-  unbound ones are null surfaces and read 0. Draws, transfers and dispatches that write what the open draws read start a new
-  batch, every batch ends with a data cache flush and begins with the invalidation.
+- **Storage buffers and images of graphics stages** (`PipeCaps::max_gfx_storage_bufs`, `max_gfx_images`; `HwCaps::gfx_stores`,
+  Gfx12 only so far, for writes and images): vertex, geometry and fragment programs use the messages and surfaces of compute
+  programs (below), with the sizes of images in push constants. Buffers are RAW surfaces at `kBtBuf` + binding. The hardware
+  checks the bounds; unbound ones are null surfaces and read 0. Draws, transfers and dispatches that write what the open draws
+  read or write, or read what they write, start a new batch; every batch begins with a data cache flush and the invalidation.
+- **Stores of fragment shaders:** the programs run with the vector mask, so their messages that write are predicated on the
+  pixels in f1.0. It starts with the dispatch mask in g1.7 and loses discarded pixels. Images combine it with the check of the
+  coordinates in f0.0. 3DSTATE_WM forces the dispatch and puts the tests behind the program (EDSC_PSEXEC), or before it for
+  `Module::early_depth` (EDSC_PREPS); 3DSTATE_PS_EXTRA has the UAV bit (iris_state.c, genX_gfx_state.c). UNVERIFIED on
+  hardware: the order of tests and stores.
 - **Range of a storage buffer** in every stage: `RENDER_SURFACE_STATE` holds 32 bits of bytes for RAW buffers (Width 7, Height
   14, Depth 11 bits), so `max_storage_range` is 4 GiB - 4, the last dword a 32-bit byte address reaches. Haswell announces
   neither of the two.

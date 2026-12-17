@@ -35,7 +35,7 @@ void pipe_control(Batch& b, const PIPE_CONTROL& pc, uint32_t scratch) {
 void end_of_pipe(Batch& b, uint32_t scratch, bool depth) {
     PIPE_CONTROL pc;
     pc.RenderTargetCacheFlushEnable = true, pc.DCFlushEnable = true, pc.CommandStreamerStallEnable = true;
-    pc.TileCacheFlushEnable = true; // batches of one request see each other's results
+    pc.HDCPipelineFlushEnable = pc.TileCacheFlushEnable = true; // batches of one request see each other's results
     pc.DepthCacheFlushEnable = depth, pc.DepthStallEnable = depth; // Wa_1409600907
     pc.PostSyncOperation = PIPE_CONTROL::WriteImmediateData;
     pipe_control(b, pc, scratch);
@@ -445,8 +445,8 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
     StageState st[3]; // VS, PS, GS
 
     // binding tables first: their pointers are 64 KB offsets from the surface state base
-    st[0].nbt = bt_entries(vs, false, 0), st[1].nbt = bt_entries(fs, true, s.nrt);
-    if (gs) st[2].nbt = bt_entries(*gs, false, 0);
+    st[0].nbt = bt_entries(vs, false, 0, s.stage[0].image_end), st[1].nbt = bt_entries(fs, true, s.nrt, s.stage[1].image_end);
+    if (gs) st[2].nbt = bt_entries(*gs, false, 0, s.gs_stage->image_end);
     for (StageState& x : st) {
         uint32_t* q = nullptr;
         x.bt = b.alloc((x.nbt ? x.nbt : 1) * 4, 32, &q);
@@ -581,9 +581,9 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
         const P::CoordRows fc = P::coord_rows(s.rs.flags, s.rs.coord_row, s.fb_height);
         const uint32_t fdrv[4] = {fbits(fc.scale), fbits(fc.offset), 0, 0};
         bool copied = false;
-        if (!push_constants(b, vs, s.stage[0].cb, vdrv, st[0].push, copied, copy_dword) ||
-            !push_constants(b, fs, s.stage[1].cb, fdrv, st[1].push, copied, copy_dword) ||
-            (gs && !push_constants(b, *gs, s.gs_stage->cb, fdrv, st[2].push, copied, copy_dword)))
+        if (!push_constants(b, vs, s.stage[0], vdrv, st[0].push, copied, copy_dword) ||
+            !push_constants(b, fs, s.stage[1], fdrv, st[1].push, copied, copy_dword) ||
+            (gs && !push_constants(b, *gs, *s.gs_stage, fdrv, st[2].push, copied, copy_dword)))
             return false;
         if (copied) {
             // the copies above must land before the constant fetch
@@ -749,7 +749,9 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
         T3DSTATE_WM wm;
         wm.StatisticsEnable = s.statistics;
         wm.BarycentricInterpolationMode = fs.bary_mask;
-        wm.ForceThreadDispatchEnable = fs.kills || fs.sample_mask ? T3DSTATE_WM::ForceON : 0;
+        wm.ForceThreadDispatchEnable = fs.kills || fs.sample_mask || fs.stores ? T3DSTATE_WM::ForceON : 0;
+        // tests and their writes before the program when it asks for it, otherwise a program that stores runs for all pixels
+        wm.EarlyDepthStencilControl = fs.early_tests ? T3DSTATE_WM::EDSC_PREPS : fs.stores ? T3DSTATE_WM::EDSC_PSEXEC : T3DSTATE_WM::EDSC_NORMAL;
         wm.PointRasterizationRule = T3DSTATE_WM::RASTRULE_UPPER_RIGHT;
         wm.LineAntialiasingRegionWidth = T3DSTATE_WM::_10pixels;
         wm.LineStippleEnable = s.rs.flags & abi::kPipeRsLineStipple;
@@ -799,7 +801,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
         T3DSTATE_PS_EXTRA e;
         e.PixelShaderValid = true;
         e.PixelShaderComputedDepthMode = fs.writes_depth ? T3DSTATE_PS_EXTRA::PSCDEPTH_ON : T3DSTATE_PS_EXTRA::PSCDEPTH_OFF;
-        e.PixelShaderKillsPixel = fs.kills;
+        e.PixelShaderKillsPixel = fs.kills, e.PixelShaderHasUAV = fs.stores;
         e.PixelShaderUsesSourceDepth = fs.src_depth, e.PixelShaderUsesSourceW = fs.src_w;
         e.PixelShaderIsPerSample = fs.per_sample, e.PixelShaderPullsBary = fs.pulls_bary;
         e.InputCoverageMaskState = fs.sample_mask_in ? T3DSTATE_PS_EXTRA::ICMS_NORMAL : T3DSTATE_PS_EXTRA::ICMS_NONE;

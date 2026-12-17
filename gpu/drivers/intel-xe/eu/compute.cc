@@ -155,6 +155,11 @@ void Isel::barrier() {
 
 // ------------------------------------------------------------------------------------------- buffers
 
+// Discarded pixels and those that only serve derivatives store nothing
+void Isel::live_only(VInst& send) {
+    if (live) send.i.pred = kPredNormal, send.i.flag = live_flag;
+}
+
 // Limits an access of `bytes` at a to the shared memory of the workgroup, which the hardware does not know exactly; storage
 // buffer surfaces check every dword. False when the access is never inside, pred: f0.0 selects the channels that are.
 bool Isel::slm_range(Opnd a, uint32_t bytes, bool& pred) {
@@ -194,6 +199,7 @@ void Isel::mem_access(const S::Inst& x) {
             r = send(hdc_untyped(st, bti, n, simd, g), msg, wr * (st ? 1 + n : 1), st ? 0 : wr * n);
             code.back().order = st ? kOrderWrite : kOrderRead;
             if (pred) code.back().i.pred = kPredNormal;
+            else if (st) live_only(code.back());
         }
         for (uint32_t k = 0; !st && k < n; ++k)
             if (mask >> (at + k) & 1) val[at + k] = inside ? selected(resp(r, k, Type::kUD), pred) : imm(0, Type::kUD);
@@ -230,6 +236,7 @@ void Isel::mem_atomic(const S::Inst& x) {
                             ret ? wr : 0);
         code.back().order = kOrderWrite;
         if (pred) code.back().i.pred = kPredNormal;
+        else live_only(code.back());
         if (ret) old = selected(resp(r, 0, Type::kUD), pred);
     }
     atomic_result(x, old);
@@ -298,7 +305,8 @@ void Isel::image(const S::Inst& x) {
         if (mask >> k & 1 && stored(k)) n = native ? k + 1 : 1;
     const uint32_t regs_back = atom ? (x.dst.file != S::File::kNone && (mask & 1) ? 1 : 0) : st ? 0 : n;
 
-    bool first = true;
+    bool first = !live || !(st || atom);
+    if (!first) once(emit(Op::kMov, Opnd{flag(0), kNoV}, Opnd{flag(live_flag), kNoV}));
     for (uint32_t k = 0; k < 3; ++k) { // f0.0: inside
         if (!used[k]) continue;
         cmp(kCmL, c[k], size(k));
@@ -306,7 +314,7 @@ void Isel::image(const S::Inst& x) {
         first = false;
     }
     for (uint32_t k = 0; !st && !atom && k < 4; ++k)
-        if (mask >> k & 1 && !stored(k)) res[k] = k < 3 ? imm(0, Type::kUD) : selected(imm(ia.integer ? 1 : fbits(1.0f), Type::kUD), true);
+        if (mask >> k & 1 && !stored(k)) res[k] = imm(k < 3 ? 0 : ia.integer ? 1 : fbits(1.0f), Type::kUD);
     if (ia.bytes) {
         for (uint32_t k = 0; !st && !atom && k < 4; ++k)
             if (mask >> k & 1 && stored(k)) n = ia.off[k] / 32u + 1;

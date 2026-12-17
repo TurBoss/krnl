@@ -21,7 +21,7 @@ struct Gen; // gen.h
 //    driver gathers them from the bound constant buffers into one 3DSTATE_CONSTANT_XS buffer. Entries
 //    with binding kDriverCb hold driver values: VS (vertex id base u32 = indexed ? base_vertex : first,
 //    0, 0, 0); FS (fragcoord y scale, fragcoord y offset, 0, 0) as f32; CS vec4 0 the workgroup counts, vec4 1 + u
-//    (width, height, depth or layers, texels per row) of image unit u, all u32.
+//    (width, height, depth or layers, texels per row) of image unit u, all u32. Images of VS, GS and FS have the same place.
 //  - VS: inputs are vertex elements in Program::vs_attrs order, 4 dwords each, then one element whose
 //    components 2 / 3 receive VertexID / InstanceID (3DSTATE_VF_SGVS) when either is used. Outputs go to
 //    the VUE: slot 0 header (point size in dword 3), slot 1 position, then Program::vue from slot 2.
@@ -30,7 +30,7 @@ struct Gen; // gen.h
 //  - FS: attribute k of 3DSTATE_SBE_SWIZ is Program::fs_inputs[k], matched to a VUE slot by the driver;
 //    from attribute kSwizAttrs on, attribute k is VUE slot fs_first_slot + k. With no attributes and no push constants SBE must still declare one attribute (Mesa
 //    gfx9_ps_header_only_workaround).
-//  - CS: image unit u at ImageAccess::bti (buffer surfaces of kImageTexels texels each from the start of the level). The push
+//  - Image unit u at ImageAccess::bti (buffer surfaces of kImageTexels texels each from the start of the level). CS: the push
 //    constants are cross-thread constants, followed per thread by a GRF of 16-bit local ids for each dimension in local_ids;
 //    invocation n runs on channel n % simd of thread n / simd. Images with ImageAccess::bytes are one RAW buffer surface
 //    instead, what generations before Gfx9 take, whose typed messages read too few formats.
@@ -80,7 +80,7 @@ struct StreamOut {
     uint8_t index = 0, first = 0;
 };
 
-// How a compute shader accesses the texels of an image unit. Formats without typed messages are packed from R16_UINT or R32_UINT
+// How a shader accesses the texels of an image unit. Formats without typed messages are packed from R16_UINT or R32_UINT
 // texels or from the dwords of a raw buffer.
 struct ImageAccess {
     enum class Pack : uint8_t { kNative, kUnorm, kUint, kUfloat, kSnorm, kSint, kFloat }; // the last three: raw buffers only
@@ -122,7 +122,7 @@ struct CgOptions {
     const float (*sample_pos)[2] = nullptr;
     bool per_sample = false;
     uint32_t cs_threads = 0;      // CS: most threads of a workgroup, 0: those of the generation
-    const ImageAccess* images = nullptr; // CS: per unit; native (before Gfx9: R32_UINT) at kBtImage + unit without it
+    const ImageAccess* images = nullptr; // per unit; native (before Gfx9: R32_UINT) at kBtImage + unit without it
 };
 
 struct PushRef {
@@ -180,6 +180,8 @@ struct Program {
     bool prim_id = false;         // FS: reads the primitive id
     bool src_depth = false, src_w = false; // FS: payload pieces requested
     bool kills = false, writes_depth = false;
+    bool stores = false;          // FS: writes storage buffers or images, which every live pixel has to run for
+    bool early_tests = false;     // FS: depth and stencil tests come before the program
     uint8_t color_mask = 0;       // FS: render targets written
     bool per_sample = false;      // FS: one invocation per sample, only one of the programs is dispatched
     bool pos_offset = false, sample_mask_in = false; // FS: payload pieces requested

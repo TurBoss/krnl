@@ -53,6 +53,7 @@ private:
     uint32_t push_base = 0, setup_base = 0;
     bool returned = false;
     bool halts = false; // KILL ends the pixel with HALT
+    bool live = false;  // stores are only for the pixels in live_flag
     // structured flow; RET inside it sets ret_v and masks the lane off through BREAK or guard IFs
     struct Flow {
         bool loop, ret;
@@ -139,6 +140,7 @@ private:
     bool overlaps(const gpu::shader::Inst& in) const;
     Opnd dst_comp(const gpu::shader::Dst& d, uint32_t c);
     void store(const gpu::shader::Dst& d, uint32_t c, Opnd v);
+    void live_only(VInst& send);
 
     static Op math_op(gpu::shader::Op op, uint8_t& fn);
     void math(uint8_t fn, Opnd d, Opnd a, bool sat = false);

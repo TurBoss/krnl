@@ -38,6 +38,25 @@ libGL offers an extension when the caps have what it needs, and nothing has to b
 | ARB_framebuffer_no_attachments | `kPipeFeat2EmptySamples` |
 | ARB_texture_compression_bptc | `kPipeFeat2TexBptc`, two- and three-dimensional images |
 | ARB_shader_draw_parameters | instancing, buffer textures |
+| ARB_shader_storage_buffer_object | `kPipeFeat2FragmentStores`, `max_gfx_storage_bufs` of 16, `max_storage_range` of 16 MiB |
+| ARB_shader_atomic_counters, ARB_shader_atomic_counter_ops | the same: counters are storage buffers 8 to 15 |
+| ARB_shader_image_load_store, ARB_shader_image_size | the same, `max_gfx_images` of 8, buffer textures, texture formats of every image format |
+| ARB_compute_shader | the same, `kPipeFeatCompute`, 1024 invocations, 32 KiB of shared memory, more than 8 storage buffers, 8 images |
+
+Shader writes follow these rules:
+
+- `kPipeFeat2FragmentStores` lets fragment shaders write storage buffers and images, `kPipeFeat2VertexStores` vertex and
+  geometry shaders; without the second bit libGL offers no blocks, counters and images there. A stage without its bit may
+  still read. Discarded pixels, pixels outside the primitive and lanes that only serve derivatives never write.
+- `Module::early_depth` puts the depth and stencil tests before the shader (`early_fragment_tests`), whose depth output then
+  has no effect. Without it a shader that writes runs before the tests, for every pixel that the rasterizer covers, also when
+  the draw has no target or all colour writes are off.
+- Each command sees what the commands before it wrote. There is no barrier command: glMemoryBarrier only checks its
+  arguments, and drivers keep commands apart that use the same memory.
+- `kPipeSetImage` binds a level with a range of layers for stage 0, 1, 2 or 3. Of a 3D texture it binds all slices when the
+  shader declares a 3D image, otherwise the one slice `first_layer`.
+- Images need the linear layout. Loads outside the image and from empty slots give 0, where the alpha of formats without
+  one may be 1; stores and atomics there do nothing.
 
 `glGetInternalformativ` answers from `kFormatCaps` of the format that the texture is stored in, so a missing bit there
 makes framebuffers with the format incomplete. Vulkan's format properties follow the same bits. Without
