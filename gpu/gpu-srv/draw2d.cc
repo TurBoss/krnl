@@ -717,15 +717,16 @@ int32_t run_composite(fb::FbDev* dev, const Surf& d, Paint p, const Surf& src, c
     return ++g_2d_sw, composite_cpu(dev, d, p, src, mask, q, n, dr);
 }
 
-void fill_fmt(fb::FbDev* dev, const Surf& d, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb) {
+// keep_alpha: 32-bit surfaces get the alpha of the colour instead of 0
+void fill_fmt(fb::FbDev* dev, const Surf& d, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb, bool keep_alpha = false) {
     if (x >= d.v.width || y >= d.v.height || !w || !h || d.info().bpp < 8) return;
     w = w > d.v.width - x ? d.v.width - x : w, h = h > d.v.height - y ? d.v.height - y : h;
-    const uint32_t px = fmt2d_pack_rgb(d.fmt, rgb);
+    const uint32_t a = keep_alpha && is_8888(d) ? rgb & 0xff000000u : 0u, px = fmt2d_pack_rgb(d.fmt, rgb) | a;
     if (hw_fill(dev, d, x, y, w, h, px)) return void(++g_2d_hw);
     Quad q;
     q.x = x, q.y = y, q.w = w, q.h = h;
     Paint p;
-    p.color = d.info().r.bits ? rgb & 0xffffffu : rgb << 24; // alpha bits are cleared
+    p.color = d.info().r.bits ? (rgb & 0xffffffu) | a : rgb << 24;
     const Region dr{x, y, x + w, y + h};
     const int32_t r = composite_pipe(dev, d, p, {}, {}, &q, 1, dr);
     if (r != kCpuPath) return void(++g_2d_hw);
@@ -982,8 +983,8 @@ int32_t cmd_text(fb::FbDev* dev, uint32_t pid, const Args& a, uint32_t words) {
 
 } // namespace
 
-void fill_2d(fb::FbDev* dev, const BoView& d, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb) {
-    if (d.fmt != Fmt2d::kNative) fill_fmt(dev, native(d), x, y, w, h, rgb);
+void clear_2d(fb::FbDev* dev, const BoView& d, uint32_t argb) {
+    if (d.fmt != Fmt2d::kNative) fill_fmt(dev, native(d), 0, 0, d.width, d.height, argb, true);
 }
 
 void blit_2d(fb::FbDev* dev, const BoView& d, const BoView& s, uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy,
