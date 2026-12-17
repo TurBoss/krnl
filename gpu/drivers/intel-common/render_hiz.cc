@@ -49,7 +49,7 @@ HizImage* find(Device& d, const P::Texture& t) {
 
 HizImage* take(Device& d, const P::Texture& t) {
     HizImage* h = find(d, t);
-    if (h && h->tex.fmt == t.fmt && h->tex.width == t.width && h->tex.height == t.height && h->tex.levels == t.levels && h->layers == layer_count(t))
+    if (h && h->tex.fmt == t.fmt && h->tex.width == t.width && h->tex.height == t.height && h->tex.levels == t.levels && h->tex.samples == t.samples && h->layers == layer_count(t))
         return h;
     drop(d, t.mem); // of a texture that was here before
     h = gpu::make<HizImage>();
@@ -66,8 +66,8 @@ bool surface(const Device& d, const HizImage& h, uint32_t level, ShadowKind kind
     P::Surface z;
     z.mem = t.mem, z.fmt = t.fmt, z.target = t.target, z.driver_zs = t.driver_zs, z.level = level;
     z.width = minify(t.width, level), z.height = minify(t.height, level), z.depth = t.depth, z.levels = t.levels;
-    z.tex_width = t.width, z.tex_height = t.height;
-    return native_surface(d, z, kind, s);
+    z.tex_width = t.width, z.tex_height = t.height, z.samples = t.samples;
+    return t.samples > 1 ? ms_target(d, z, kind, s) : native_surface(d, z, kind, s);
 }
 
 bool submit_ops(Device& d, Batch& b) {
@@ -118,6 +118,7 @@ bool hiz_access(Device& d, const P::Texture& t, uint32_t level, uint32_t levels,
 
 bool hiz_draw(Device& d, const P::Surface& zs, HwSurf& depth) {
     const P::Texture t = native_texture(zs);
+    if (!(zs.samples > 1 ? ms_target(d, zs, ShadowKind::kDepth, depth) : native_surface(d, zs, ShadowKind::kDepth, depth))) return false;
     HwSurf s = depth;
     HizImage* h = d.r3d->use_hiz && native_hiz(d, t, zs.level, s) ? take(d, t) : nullptr;
     if (!h || !inside(*h, zs)) return hiz_access(d, t, zs.level, 1, zs.layer, zs.layers, true, false);
