@@ -135,7 +135,10 @@ speed was not measured yet.
   cannot be read. Load the present one over rshd: `echo load gpu-srv <file> > /proc/svc`. Tried on the Surface.
 - `color_2d`: the blitter fills, copies (linear to tiles and back, too) and draws text in X tiles, with the pitch in dwords.
   Pixels of 64 and 128 bits are copied as several, fills of them are refused.
-- `color_cpu_begin` waits for the GPU and returns the aperture behind a fence register, 16 on Gen6 and 32 on Gen7.5. The least
+- `color_cpu_begin` copies what the CPU reads to cached memory with the blitter, and `color_cpu_end` copies it back if the CPU wrote.
+  Fewer than 24 texels are read one by one without a fence. An uncached read of 32 bits takes 83 ns on the HD 3000, with a fence or without.
+  Reading the window of 1366x768 took 94 ms that way and takes 3.2 ms now, 3.0 ms from linear rows (`glbench read`).
+- Pixels that the CPU only writes go to the aperture behind a fence register, 16 on Gen6 and 32 on Gen7.5. The least
   recently used one is taken, freeing the buffer gives its register back. All are cleared at the start.
 - The self-test of the blitter runs again in X tiles, with the CPU behind a fence. If both do not see the same tiles, or if
   the GPU swizzles address bits in another way than the display (`tiling:` in the log), all buffers stay linear.
