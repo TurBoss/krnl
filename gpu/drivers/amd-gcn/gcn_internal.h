@@ -745,6 +745,7 @@ struct GcnDev {
     uint32_t     vb_hold = 0;      // draws being built: gcn_wait_idle keeps their pool allocations
     bool         tex_2d = true;    // compressed textures in 2D_TILED_THIN1 where radeonsi picks it, else 1D
     bool         upload_gpu = true; // texture uploads by CP DMA and image_store, else CPU copies after an idle wait
+    bool         ring_write = true; // pipe_write in ring order (WRITE_DATA, staged CP DMA), else CPU copies after an idle wait
     uint32_t     shader_vram_off = 0;
     uintptr_t    shader_va = 0;
     uint32_t     mono_vram_off = 0;
