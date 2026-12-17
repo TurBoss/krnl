@@ -151,15 +151,18 @@ is no second copy. Draws, reads, uploads, 2D commands and blits use these tiles:
 | reads by the CPU | render engine to cached memory, fewer than 24 texels one by one |
 | pixels the CPU only writes | aperture behind a fence with the bit Tile Walk |
 
-MacBook Air, `glbench`, 1024x1024, in us, before (linear rows and a Y-tiled copy from a full clear to the first read) and with Y tiles:
+`glbench` in us, before (linear rows and a Y-tiled copy from a full clear to the first read) and now, both on the same kernel. MacBook Air: one
+run each, GPU at 1200 MHz. Surface Pro 3: means of two alternating runs, each started at 58 °C or less.
 
-| us | before | Y tiles |
-|---|---|---|
-| copy of a texture to a renderbuffer | 560 | 561 |
-| the same after `glReadPixels` read the renderbuffer | 1754 | 562 |
-| `glReadPixels` of the renderbuffer | 3014 | 4098 |
+| us | Air before | Air now | Surface before | Surface now |
+|---|---|---|---|---|
+| copy of a 1024x1024 texture to a renderbuffer | 582 | 588 | 494 | 490 |
+| the same after `glReadPixels` read the renderbuffer | 1769 | 587 | 787 | 492 |
+| `glReadPixels` of the renderbuffer | 3806 | 3242 | 3536 | 2250 |
+| `glReadPixels` of the window (1366x768, 2160x1440) | 4099 | 2639 | 11063 | 6773 |
 
-That read waited for the GPU after each MB. Since then the GPU works ahead, which is not measured yet.
+glgears (529 frames per second at 2160x1440) and Quake did not change (Air, `timedemo demo1`, 1366x768: 312 to 321 before, 313 to 321 now).
+Some runs of `sample magnified` and `sample 1:1` on the Air took up to three times as long as the others; the cause is not known.
 
 Linear are: the firmware's framebuffer, where the kernel writes its log; buffers shared with clients; buffer objects and buffer
 textures; 1D textures, as one row gains nothing; 2D surfaces without a hint; and all of them if the GPU swizzles address bits.
@@ -167,6 +170,10 @@ Draws and the sampler use these rows where they are (`HwCaps::color_shadows` is 
 `/dev/fb0/ctl` count copies of surfaces and what was converted to and from them, and have to stay 0 unless the GPU swizzles
 or `tile_tex` is 0. One copy is left: the sampler reads no W tiles, so a program that samples the stencil
 (`GL_ARB_stencil_texturing`) gets it as R8_UINT, see "Native layouts of Haswell". `stencil_copies` and `stencil_copy_kib` count these.
+To see them: `cat /dev/fb0/ctl` before and after a program; they count from the start of gpu-srv.
+
+Buffers may have pages of their own behind the aperture. Draws, copies, blits and reads of tiles work there. These paths take only buffers in
+the pool and refuse others: the screen (`show()`), `hw_read_rect`, and fences, so the rows that the CPU writes to tiles go through cached memory.
 
 - `color_show` writes pitch, offset and `DSPCNTR` only if they change, then `DSPSURF`, which takes up all of them at the next
   vertical blank. `hw_set_scanout`, a mode change and the stop of gpu-srv go back to linear rows in the same way.
@@ -617,8 +624,8 @@ Surface Pro 3, one build, `set hiz 0` and 1; Quake X-tiled, modes as the game re
 
 ## Native layouts of Sandy Bridge
 
-Like those of Haswell, with what the PRM has in another way (volume 1 part 1, 7.18; volume 4 part 1, 2.11.2). Host tested only,
-not yet run on the Air.
+Like those of Haswell, with what the PRM has in another way (volume 1 part 1, 7.18; volume 4 part 1, 2.11.2). The suites
+pass on the MacBook Air.
 
 | Surface | Layout |
 |---|---|
@@ -660,7 +667,9 @@ The rule is in coding-style.md, "GPU Data Paths". The shared part (`intel-common
 Sources: [P] Sandy Bridge PRM, [M] Mesa 27 (`isl`, `blorp`, `crocus`), [L] Linux i915, [C] our code. Nothing here was tried on
 hardware when it was written. "To check" marks what no source settles.
 
-### Gen6 today [C]
+### Gen6 before this work [C]
+
+What the layouts are now is in "Tiled colour buffers" and "Native layouts of Sandy Bridge".
 
 | Surface | Linear original | Second copy |
 |---|---|---|
@@ -670,7 +679,7 @@ hardware when it was written. "To check" marks what no source settles.
 | depth, stencil | gpu-srv allocates it | Y tiles, W tiles for the stencil of Haswell |
 | multisampled | none | none: in the driver's layout already (`pipe_tex_size`) |
 
-So no texture is tiled today unless it was a target. A window that flips is copied from Y tiles to linear once a frame. A
+So no texture was tiled unless it was a target. A window that flips is copied from Y tiles to linear once a frame. A
 target that is written back stays linear until the next full clear.
 
 What still needs linear rows: buffers and buffer textures, storage images (raw buffers, see below), 1D textures (one row gains

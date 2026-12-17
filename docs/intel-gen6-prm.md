@@ -55,6 +55,9 @@ shading pass glsuite and vksuite on the MacBook Air (`8086:0116`).
 | Before the VS takes URB space of the GS: a split without GS entries and a dummy draw | V2P1 1.4.7 | `emit_gs_fence()` |
 | After the graphics voltage was 0 (power up, S3, S4), before all other draws: one point with a null target and a depth test that always passes (BK83, BJ84) | V2P1 chapter 8 | `power_up60()`, sent by `request_batch()` |
 | The size of buffer textures comes from the driver, as `resinfo` returns 1 for them | V4P1 2.12 | `kTexSizes`, `push_data()` |
+| Fence registers keep their values over a reset of the engines, "unless a full chipset reset is performed" | V1P2 | `fences_clear()` when the driver stops, and at the start |
+| Tile formats: blitter "Linear and X-Major only", display no Y, sampler and render engine all, "TileY is the fastest" | V1P2 4.5.5 | `color_layout_hook()`, `tiles_2d()` |
+| Formats of 128 bits "cannot be Tiled Y when used as render targets" | V4P1, formats | `HwCaps::max_tiled_bytes` |
 | One kernel when the program runs for samples; with a mask only 16 lanes; with computed depth of pixels only 8 | V2P1 7.7.1, V4P1 3.9.9.2.1 | `emit_pixel()`, `compile_fragment()` |
 
 **Sample shading.** With MSDISPMODE_PERSAMPLE a thread of 16 lanes has the four samples of one subspan, one of 8 lanes two of them from the
