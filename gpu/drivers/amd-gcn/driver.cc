@@ -640,6 +640,35 @@ uint32_t gcn_gb_addr_config(const GcnDev* d) {
     return (cfg & ~(3u << 28)) | gcn_row_size_field(d, cfg) << 28;
 }
 
+// Active CUs: shader engines and CUs per array as amdgpu's gfx_v7/v8 early init (one array per engine), Polaris from
+// ATOM GFX_Info there: here at most 4 engines of 16 CUs, as the bitmaps report them
+uint32_t gcn_count_cus(const GcnDev* d) {
+    const uint16_t did = d->device_id;
+    uint32_t se = 4u, cus = 16u; // Polaris 10 / 11 / 12
+    if (d->gen == GcnGen::kCik) {
+        if (did >= 0x67A0u && did <= 0x67BFu) cus = 11u;                    // Hawaii
+        else if (did >= 0x6640u && did <= 0x665Fu) se = 2u, cus = 7u;       // Bonaire
+        else if (did >= 0x1304u && did <= 0x131Du) se = 1u, cus = 8u;       // Kaveri
+        else se = 1u, cus = 2u;                                             // Kabini, Mullins
+    } else if (d->gen == GcnGen::kVi) {
+        if ((did >= 0x9870u && did <= 0x987Fu)) se = 1u, cus = 8u;          // Carrizo
+        else if (did == 0x98E4u) se = 1u, cus = 3u;                         // Stoney
+        else if (did >= 0x6900u && did <= 0x691Fu) se = 1u, cus = 6u;       // Topaz
+        else if (did >= 0x6920u && did <= 0x693Fu) cus = 8u;                // Tonga
+        else if (did == 0x7300u) cus = 16u;                                 // Fiji
+    } else {
+        return 0u;
+    }
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < se; ++i) {
+        w32(d, 0x30800u, 1u << 30 | i << 16); // GRBM_GFX_INDEX: INSTANCE_BROADCAST, SE i, SH 0
+        const uint32_t off = (r32(d, 0x89BCu) | r32(d, 0x89C0u)) >> 16; // CC_ / GC_USER_SHADER_ARRAY_CONFIG INACTIVE_CUS
+        n += __builtin_popcount(~off & ((1u << cus) - 1u));
+    }
+    w32(d, 0x30800u, 0xE0000000u);
+    return n;
+}
+
 void gcn_raster_config(const GcnDev* d, uint32_t* out_rc0, uint32_t* out_rc1) {
     uint32_t rc0 = 0u, rc1 = 0u;
     const uint16_t did = d->device_id;
@@ -674,6 +703,7 @@ void gcn_init_gfx_regs(GcnDev* d) {
     w32(d, 0xC400u, 0x00000003u);  // RLC_CGTT_MGCG_OVERRIDE: override MGCG + CGLS
     w32(d, 0xC404u, 0x00000000u);  // RLC_CGCG_CGLS_CTRL: disable CGCG + CGLS
     w32(d, 0xC420u, 0x00000000u);  // RLC_PG_CNTL: disable GFX power gating
+    d->num_cu = gcn_count_cus(d);
     w32(d, 0x30800u, 0xE0000000u); // GRBM_GFX_INDEX = SE/SH/INSTANCE broadcast
     w32(d, 0x8C00u, 0x00000000u);  // SQ_CONFIG
     w32(d, 0x8C28u, 0x00000000u);  // SH_MEM_BASES
@@ -1335,6 +1365,7 @@ void gcn_hw_status(FbDev* self, gpu::Vec<char>& out) {
     p = usr::append_uint(buf, p, d->gart_bytes >> 10);
     p = usr::append_str(buf, p, " scratch="), p = usr::append_uint(buf, p, d->scratch_waves);
     p = usr::append_str(buf, p, "x"), p = usr::append_uint(buf, p, d->scratch_wave_bytes);
+    p = usr::append_str(buf, p, " cus="), p = usr::append_uint(buf, p, d->num_cu);
     if (d->lost.where) buf[p++] = ' ', p = gcn_lost_str(d, buf, p);
     for (size_t i = 0; i < p; ++i) (void)out.push(buf[i]);
     if (d->lost.where && d->lost.draw[0]) {

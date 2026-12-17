@@ -803,6 +803,7 @@ struct GcnDev {
     // SPI_TMPRING_SIZE scratch ring from vram_take: waves * wave_bytes
     uint64_t     scratch_off = 0u;
     uint32_t     scratch_wave_bytes = 0u, scratch_waves = 0u;
+    uint32_t     num_cu = 0u; // active compute units (gcn_count_cus)
     uint32_t     scratch_cap = 0u; // debug (set scratch_waves N in /dev/fb0/ctl): at most N waves, 0 = computed
     bool         scratch_even = false; // debug (set scratch_even 1): WAVESIZE without the odd extra KiB
     bool         dbg_sync = false; // debug (set sync 1): wait for the GPU after every draw

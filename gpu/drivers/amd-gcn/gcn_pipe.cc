@@ -111,20 +111,33 @@ bool code_resident(GcnDev* d, GcnPipeShader* const* set, uint32_t n) {
 
 // Scratch ring for lane_bytes per invocation: WAVESIZE as Mesa's ac_compute_scratch_wavesize (1 KiB units, odd),
 // WAVES as many as video memory gives up to 32 per CU of the largest GFX6-8 parts, at least Mesa's 32
-constexpr uint32_t kScratchMaxWaves = 32u * 64u, kScratchMinWaves = 32u;
+constexpr uint32_t kScratchMinWaves = 32u;
+
+// Scratch ring records as radeonsi: 32 waves per active CU, at least 32. The Kabini locks up with WAVES 1024 and
+// 2048 (1023 and 1100 run): no multiple of 1024
+uint32_t scratch_waves(const GcnDev* d) {
+    uint32_t w = 32u * d->num_cu;
+    if (w < kScratchMinWaves) w = kScratchMinWaves;
+    if (!(w & 1023u)) w -= 32u;
+    return w;
+}
 // Runs before the draw's shaders are made resident: any shader outside the tail pool may go
+bool scratch_release(GcnDev* d) {
+    if (!d->scratch_waves) return false;
+    if (d->ring_ready) gcn_wait_idle(&d->base);
+    if (d->base.vram_give) d->base.vram_give(&d->base, d->scratch_off, uint64_t{d->scratch_waves} * d->scratch_wave_bytes);
+    d->scratch_waves = d->scratch_wave_bytes = 0u;
+    return true;
+}
+
 bool scratch_ring(GcnDev* d, uint32_t lane_bytes) {
     const uint64_t wave = ((uint64_t{lane_bytes} * 64u + 1023u) & ~uint64_t{1023}) | (d->scratch_even ? 0u : 1024u);
     if (wave > 0x1FFFu * 1024u || !d->base.vram_take) return false;
     if (d->scratch_waves && d->scratch_wave_bytes >= wave && (!d->scratch_cap || d->scratch_waves <= d->scratch_cap)) return true;
-    if (d->scratch_waves) { // WAVESIZE only changes while the ring is idle
-        if (d->ring_ready) gcn_wait_idle(&d->base);
-        if (d->base.vram_give) d->base.vram_give(&d->base, d->scratch_off, uint64_t{d->scratch_waves} * d->scratch_wave_bytes);
-        d->scratch_waves = d->scratch_wave_bytes = 0u;
-    }
-    uint32_t waves = kScratchMaxWaves;
+    scratch_release(d); // WAVESIZE only changes while the ring is idle
+    uint32_t waves = scratch_waves(d);
     while (waves > kScratchMinWaves && waves * wave > d->base.vram_bytes / 4u) waves /= 2u; // a quarter at most
-    if (d->scratch_cap && waves > d->scratch_cap) waves = d->scratch_cap;
+    if (d->scratch_cap) waves = d->scratch_cap;
     for (;;) {
         uint64_t off = 0;
         if (d->base.vram_take(&d->base, waves * wave, 256u, off)) {
@@ -144,12 +157,7 @@ void gs_rings_release(GcnDev* d);
 bool gcn_vram_reclaim(FbDev* self) {
     GcnDev* d = gcn_dev(self);
     if (query_pages_release(d)) return true;
-    if (d->scratch_waves) {
-        if (d->ring_ready) gcn_wait_idle(self);
-        if (d->base.vram_give) d->base.vram_give(self, d->scratch_off, uint64_t{d->scratch_waves} * d->scratch_wave_bytes);
-        d->scratch_waves = d->scratch_wave_bytes = 0u;
-        return true;
-    }
+    if (scratch_release(d)) return true;
     if (d->esgs_bytes || d->gsvs_bytes) {
         gs_rings_release(d);
         return true;
@@ -3874,8 +3882,8 @@ bool hw_set_hook(FbDev* self, const char* key, size_t len, uint32_t v) {
         while (i < len && k[i] && k[i] == key[i]) ++i;
         return i == len && !k[i];
     };
-    if (is("scratch_waves")) return d->scratch_cap = v, true;
-    if (is("scratch_even")) return d->scratch_even = v != 0u, true;
+    if (is("scratch_waves")) return d->scratch_cap = v, scratch_release(d), true;
+    if (is("scratch_even")) return d->scratch_even = v != 0u, scratch_release(d), true;
     if (is("sync")) return d->dbg_sync = v != 0u, true;
     return false;
 }
