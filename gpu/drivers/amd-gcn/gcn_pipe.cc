@@ -1292,7 +1292,10 @@ bool pipe_draw_supported_hook(FbDev* self, const P::State& st, const P::Draw& dr
     bool prim_ok = false;
     (void)map_prim(dr.prim, &prim_ok);
     if (!prim_ok) return no(d, "primitive", pipe_ev(dr.prim));
-    if (dr.indexed && (st.ib.index_bytes != 2u && st.ib.index_bytes != 4u)) return no(d, "index size", st.ib.index_bytes);
+    if (dr.indexed && st.ib.index_bytes != 1u && st.ib.index_bytes != 2u && st.ib.index_bytes != 4u)
+        return no(d, "index size", st.ib.index_bytes);
+    if (dr.indexed && st.ib.index_bytes == 1u && d->gen < GcnGen::kVi && dr.count * 2u > d->vb_pool_bytes / 4u)
+        return no(d, "8-bit indices to widen", dr.count);
     if (st.ncolor > kPipeMaxTargets) return no(d, "colour targets", st.ncolor);
 
     for (uint32_t i = 0u; i < st.ncolor; ++i)
@@ -1833,6 +1836,24 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     if (d->vb_write_off + 65536u > d->vb_pool_bytes) gcn_wait_idle(self);
     const VbHold hold(d);
     if (!d->pipeline_inited) gcn_emit_static_init(d);
+    // Indices: VGT reads 8-bit ones from GFX8 on; before, they are widened to 16 bits in the vertex pool (radeonsi)
+    uint32_t idx_size = st.ib.index_bytes;
+    uint64_t ib_mc = d->vram_mc_base + st.ib.mem.vram, ib_bytes = st.ib.mem.size;
+    if (dr.indexed && idx_size == 1u && d->gen < GcnGen::kVi) {
+        const uint64_t end = uint64_t{dr.first} + dr.count;
+        const volatile uint8_t* src = end <= st.ib.mem.size ? gcn_mem_cpu(d, st.ib.mem.vram + dr.first, dr.count) : nullptr;
+        if (!src) return no(d, "8-bit index range", dr.count);
+        gcn_wait_idle(self); // the indices as earlier GPU work left them
+        gcn_reserve_vb(d, dr.count * 2u + 65536u);
+        volatile uint32_t* cpu = nullptr;
+        ib_mc = gcn_alloc_vb(d, dr.count * 2u, &cpu);
+        auto* dst = reinterpret_cast<volatile uint16_t*>(cpu);
+        for (uint32_t i = 0u; i < dr.count; ++i) {
+            const uint8_t v = src[i];
+            dst[i] = abi::cpu_to_le16(st.ib.restart && v == (st.ib.restart_index & 0xFFu) ? 0xFFFFu : v);
+        }
+        idx_size = 2u, ib_bytes = uint64_t{dr.count} * 2u, ib_mc -= dr.first * 2u; // dr.first indexes the copy at 0
+    }
 
     DrawShaders dsh;
     if (!draw_shaders(d, st, dr.prim, dsh)) return false;
@@ -2361,21 +2382,21 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     emit(dr.instances);
 
     if (dr.indexed) {
-        const uint32_t idx_size = st.ib.index_bytes;
-        const uint32_t idx_shift = (idx_size == 4u) ? 2u : 1u;
-        const uint64_t ib_mc = d->vram_mc_base + st.ib.mem.vram + (static_cast<uint64_t>(dr.first) << idx_shift);
-        const uint32_t max_idx = static_cast<uint32_t>(st.ib.mem.size >> idx_shift);
+        const uint32_t idx_shift = idx_size == 4u ? 2u : idx_size == 2u ? 1u : 0u;
+        const uint64_t first_mc = ib_mc + (static_cast<uint64_t>(dr.first) << idx_shift);
+        const uint32_t max_idx = static_cast<uint32_t>(ib_bytes >> idx_shift);
         pm4_set_context_reg(emit, kCtxVgtIndxOffset, static_cast<uint32_t>(dr.base_vertex));
         pm4_set_context_reg(emit, kCtxVgtMultiPrimIbResetEn, st.ib.restart ? 1u : 0u);
         if (st.ib.restart) {
-            pm4_set_context_reg(emit, kCtxVgtMultiPrimIbResetIndx, st.ib.restart_index);
+            const uint32_t ri = idx_size == st.ib.index_bytes ? st.ib.restart_index : 0xFFFFu; // widened: 0xFFFF
+            pm4_set_context_reg(emit, kCtxVgtMultiPrimIbResetIndx, ri);
         }
         emit(pm4_type3(kPm4IndexType, 1u));
-        emit((idx_size == 4u) ? 1u : 0u); // 0=16-bit, 1=32-bit
+        emit(idx_size == 4u ? 1u : idx_size == 2u ? 0u : 2u); // VGT_INDEX_16, _32, _8 (GFX8)
         emit(pm4_type3(kPm4DrawIndex2, 5u));
         emit(max_idx);
-        emit(static_cast<uint32_t>(ib_mc & 0xFFFFFFFFu));
-        emit(static_cast<uint32_t>(ib_mc >> 32));
+        emit(static_cast<uint32_t>(first_mc & 0xFFFFFFFFu));
+        emit(static_cast<uint32_t>(first_mc >> 32));
         emit(dr.count);
         emit(0x0u); // DI_SRC_SEL_DMA
     } else {
