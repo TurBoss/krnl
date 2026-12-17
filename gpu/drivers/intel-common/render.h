@@ -532,11 +532,11 @@ bool staging(Device& d, uint64_t bytes); // Render::staging has that size
 bool native_move(Device& d, const gpu::pipe::Surface& dst, const gpu::pipe::Rect& dr, const gpu::pipe::Surface& src,
                  const gpu::pipe::Rect& sr, uint32_t aspect); // copy within an image; aspect: 0 or abi::kPipeCopy*
 
-// render_hiz.cc: hierarchical depth of native textures and depth buffers
+// render_hiz.cc: hierarchical depth of textures and depth buffers in the driver's layout, also with samples
 void hiz_free(Device& d, const gpu::pipe::Mem& m);
 // Before anything but a depth test reads or writes these images as they are in memory. whole: all texels are written.
 bool hiz_access(Device& d, const gpu::pipe::Texture& t, uint32_t level, uint32_t levels, uint32_t layer, uint32_t layers, bool write, bool whole);
-bool hiz_draw(Device& d, const gpu::pipe::Surface& zs, HwSurf& depth);  // before depth tests: depth.hiz, if it can be used
+bool hiz_draw(Device& d, const gpu::pipe::Surface& zs, HwSurf& depth);  // before depth tests: zs, with depth.hiz if it can be used
 void hiz_wrote(Device& d, const gpu::pipe::Surface& zs);                // after a draw with depth.hiz that writes depth
 bool hiz_clear(Device& d, const gpu::pipe::Surface& zs, float z, const uint8_t* stencil); // the whole image; false: not this way
 bool render_set(Device& d, const char* key, size_t len, uint32_t value); // FbDev::hw_set
@@ -547,12 +547,14 @@ enum class HizOp : uint8_t {
     kAmbiguate, // the hierarchical buffer gets values that are right for any depth
 };
 uint64_t hiz_size(const Device& d, const gpu::pipe::Texture& t); // 0: the texture has none
+inline uint64_t hiz_start(uint64_t bytes) { return (bytes + 4095) & ~uint64_t{4095}; }
 bool hiz_place(const Device& d, const gpu::pipe::Texture& t, uint32_t level, HizSurf& out); // addr: offset in the buffer
 // On one layer of depth, with everything around it. stencil: cleared to value as well; first: the batch is empty
 bool emit_hiz(Device& d, Batch& b, const HwSurf& depth, HizOp op, const HwSurf* stencil, uint8_t value, bool first);
 
 // render_ms.cc: multisampled surfaces, which only exist in the driver's layout
 uint64_t ms_tex_size(const Device& d, const gpu::pipe::Texture& t); // 0: not multisampled or unsupported
+uint64_t ms_plane_bytes(const Device& d, const gpu::pipe::Texture& t); // without the hierarchical depth
 bool ms_tex_surface(const Device& d, const gpu::pipe::Texture& t, HwSurf& out); // completes tex_surface()
 uint64_t ms_r8_bytes(const Device& d, const gpu::pipe::Texture& t); // as native_r8_bytes() and so on
 bool ms_r8_copy(Device& d, const gpu::pipe::Texture& t, uint64_t gtt);

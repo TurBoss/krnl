@@ -465,6 +465,11 @@ int32_t composite_pipe(fb::FbDev* dev, const Surf& d, const Paint& p, const Surf
     Pass ps(dev, c, d, v, p.has_src || p.has_mask ? Layout::kRect : Layout::kPos, p.op);
     const double a = (p.color >> 24) / 255.0, scale = p.has_src || straight ? a / 255.0 : 1 / 255.0;
     for (uint32_t k = 0; k < 3; ++k) ps.cb[k] = f_le((p.color >> (16 - 8 * k) & 0xff) * scale);
+    // solid colours of channels wider than 8 bits: the code the CPU packs, not the 8-bit value near it
+    if (!p.has_src && !p.has_mask && !straight && d.info().r.bits > 8) {
+        const uint32_t px = fmt2d_pack_rgb(d.fmt, p.color);
+        for (int k = 0; k < 3; ++k) ps.cb[k] = f_le(fmt2d_unorm(d.fmt, px, k));
+    }
     ps.cb[3] = f_le(a);
     if (p.has_src) {
         ps.cb[4] = f_le(1.0 / ss.tex.width), ps.cb[5] = f_le(1.0 / ss.tex.height), ps.cb[6] = f_le(straight ? 1 : 0);
