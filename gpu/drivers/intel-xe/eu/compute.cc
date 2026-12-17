@@ -283,6 +283,7 @@ ImageAccess Isel::image_access(uint32_t unit) const {
 }
 
 // Byte of a texel in Y tiles: 128 bytes x 32 rows, stored by columns of 16 bytes. pitch: bytes of a row of tiles
+// Texels of 16 bytes are in X tiles on Gfx6: 512 bytes x 8 rows, stored by rows.
 Opnd Isel::y_tiled(const S::Inst& in, const ImageAccess& ia, Opnd x, Opnd y, Opnd z, Opnd pitch) {
     const uint32_t slot = static_cast<uint32_t>(push_slot(kDriverCb, kImagePlace + in.unit));
     auto at = [&](uint32_t k) { return push_const(slot, k, Type::kUD); };
@@ -302,6 +303,10 @@ Opnd Isel::y_tiled(const S::Inst& in, const ImageAccess& ia, Opnd x, Opnd y, Opn
     }
     if (!z.r.is_imm() || z.r.imm) row = op(Op::kAdd, row, mul(z, at(2)));
     if (ia.bytes > 1) col = op(Op::kShl, col, num(static_cast<uint32_t>(__builtin_ctz(ia.bytes))));
+    if (g.verx10 < 70 && ia.bytes == 16) {
+        const Opnd tile = op(Op::kAdd, mul(op(Op::kShr, row, num(3)), pitch), op(Op::kShl, op(Op::kShr, col, num(9)), num(12)));
+        return op(Op::kAdd, tile, op(Op::kAdd, op(Op::kShl, op(Op::kAnd, row, num(7)), num(9)), op(Op::kAnd, col, num(511))));
+    }
     const Opnd tiles = op(Op::kAdd, mul(op(Op::kShr, row, num(5)), pitch), op(Op::kShl, op(Op::kShr, col, num(7)), num(12)));
     const Opnd column = op(Op::kShl, op(Op::kAnd, col, num(0x70)), num(5)), line = op(Op::kShl, op(Op::kAnd, row, num(31)), num(4));
     return op(Op::kAdd, op(Op::kAdd, tiles, column), op(Op::kAdd, line, op(Op::kAnd, col, num(15))));
