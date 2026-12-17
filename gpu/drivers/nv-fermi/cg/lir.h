@@ -137,6 +137,8 @@ struct SphDesc {
     bool depth = false, kills = false, broadcast = false;
     bool mem_access = false, stores = false; // global memory loads or stores / stores and atomics
     uint32_t local_bytes = 0;
+    uint8_t gs_prim = 0, gs_invocations = 1; // GP: OUTPUT_PRIM 1 points, 6 line strip, 7 triangle strip
+    uint16_t gs_vertices = 1;
 };
 
 // isel.cc: IR to LIR, fills the program info and header description

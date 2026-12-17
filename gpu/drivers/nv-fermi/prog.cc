@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "prog.h"
+#include "pipe_int.h"
 #include "cg/sm20_cg.h"
 #include "../nv-common/units.h"
 #include "core/mem.h"
@@ -40,6 +41,7 @@ Program* compile(Device& d, const gpu::shader::Module& ir, const Sm20Image* img)
     __builtin_memcpy(p->unit_src, src, sizeof src);
     p->clip_mask = sp.clip_mask, p->writes_depth = sp.writes_depth, p->kills = sp.kills, p->early_z = sp.early_depth;
     p->dual_source = sp.dual_source;
+    __builtin_memcpy(p->out_words, sp.out_words, sizeof p->out_words);
     p->shared_bytes = sp.shared_bytes, p->sbuf_mask = sp.sbuf_mask, p->barriers = sp.barriers, p->img_units = sp.img_units;
     p->stores = sp.stores;
     // The range may have held code of a destroyed program that earlier draws still run: drain, then upload
@@ -87,8 +89,44 @@ Program* program_variant(Device& d, Program& shell, const gpu::shader::Module& i
     return v->img_failed ? nullptr : v;
 }
 
+Program* program_seam(Device& d, Program& p, const gpu::shader::Module& ir) {
+    namespace S = gpu::shader;
+    if (p.seam_variant || p.seam_failed) return p.seam_variant;
+    p.seam_failed = true;
+    uint32_t used = 0, cube = 0, shadow = 0, b = 0;
+    for (const S::Sampler& sp : ir.samplers) used |= sp.unit < 32 ? 1u << sp.unit : 0u;
+    for (const S::Inst& i : ir.code)
+        if ((i.target == S::TexTarget::kCube || i.target == S::TexTarget::kShadowCube) && i.unit < 32)
+            cube |= 1u << i.unit, shadow |= (i.target == S::TexTarget::kShadowCube ? 1u : 0u) << i.unit;
+    uint8_t sunit[32] = {}, from[32] = {};
+    uint32_t seam = 0;
+    for (uint32_t u = 0, f = 0; u < 32; ++u) {
+        if (!(cube >> u & 1)) continue;
+        while (f < 32 && (used >> f & 1)) ++f;
+        if (f == 32) return nv::no(d, "seamless cube map filtering needs a free sampler unit"), nullptr;
+        used |= 1u << f, seam |= 1u << f, sunit[u] = static_cast<uint8_t>(f), from[f] = static_cast<uint8_t>(u);
+    }
+    for (const S::ConstBuf& cb : ir.cbufs)
+        if (cb.binding >= b) b = cb.binding + 1u;
+    if (b >= kCbUser) return nv::no(d, "seamless cube map filtering needs a free constant buffer"), nullptr;
+    S::Module low;
+    if (!S::lower_gather_lodq(ir, nullptr, static_cast<uint16_t>(b), low, sunit)) return nv::no(d, "out of memory"), nullptr;
+    Program* v = compile(d, low, ir.images.empty() ? nullptr : p.img_key);
+    if (!v) return nullptr;
+    for (const S::ConstBuf& cb : low.cbufs)
+        if (cb.binding == b) v->lodq_cb = b + 1, v->lodq_units = cb.vec4s / S::kLodqVec4sPerUnit;
+    for (uint32_t u = 0; u < nv::kHwUnits; ++u)
+        if ((v->tex_mask >> u & 1) && (seam >> v->unit_src[u] & 1)) {
+            v->seam_mask |= 1u << u, v->seam_src[u] = from[v->unit_src[u]];
+            v->seam_shadow |= (shadow >> v->seam_src[u] & 1) << u;
+        }
+    p.seam_failed = false;
+    return p.seam_variant = v;
+}
+
 void program_destroy(Device& d, Program* p) {
     if (!p) return;
+    program_destroy(d, p->seam_variant);
     for (Program* v = p->img_variants; v;) {
         Program* n = v->img_next;
         program_destroy(d, v);

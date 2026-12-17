@@ -99,9 +99,10 @@ extern "C" int main(int argc, char** argv) {
         const int f = open("/fs/lctmp/a", O_WRONLY | O_CREAT);
         if (f >= 0) {
             write(f, "posix-fs", 8);
+            const bool synced = fsync(f) == 0; // of /ext2, too
             close(f);
             struct stat st{};
-            if (stat("/fs/lctmp/a", &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 8 &&
+            if (synced && stat("/fs/lctmp/a", &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 8 &&
                 rename("/fs/lctmp/a", "/fs/lctmp/b") == 0) {
                 DIR* dir = opendir("/fs/lctmp");
                 bool saw_b = false;

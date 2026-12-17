@@ -154,7 +154,11 @@ private:
     Sm20Program& p_;
     SphDesc& sph_;
     const char* err_ = nullptr;
-    bool fp_ = false, cs_ = false;
+    bool fp_ = false, cs_ = false, gs_ = false;
+    // GP: output handle, emitted vertices when max_vertices may be exceeded, addresses of the input vertices
+    bool gs_counted_ = false;
+    uint32_t gs_h_ = kNoV, gs_cnt_ = kNoV, gs_vtx_[6] = {kNoV, kNoV, kNoV, kNoV, kNoV, kNoV};
+    uint8_t gs_vtx_used_ = 0;
     uint8_t hw_unit(uint8_t u) const { return o_.unit_map && u < 32 ? o_.unit_map[u] : u; }
 
     Vec<uint32_t> tv_;       // IR temp component -> vreg
@@ -310,7 +314,8 @@ private:
             }
             break;
         case File::kInput:
-            if (inv_[x.index * 4 + c] != kNoV) v = vr(inv_[x.index * 4 + c]);
+            if (gs_ && !gpu::shader::prim_input(m_.inputs[x.index].sem)) v = gs_input(x, c);
+            else if (inv_[x.index * 4 + c] != kNoV) v = vr(inv_[x.index * 4 + c]);
             break;
         case File::kOutput: v = vr(outv_[x.index * 4 + c]); break;
         case File::kImm: v = imm(m_.imm[x.index * 4 + c]); break;
@@ -502,6 +507,10 @@ private:
                         uint8_t mask, uint32_t* res);
     void entry();
     void cs_entry();
+    void gs_entry();
+    Val gs_input(const gpu::shader::Src& x, uint8_t c);
+    uint8_t out_mask(uint32_t o);
+    void gs_out_op(uint8_t stream, bool emit);
     void mem(const Inst& in);
     Val buf_addr(uint8_t b, const Val& off);
     Pred buf_check(uint8_t b, const Val& off, uint32_t add);
@@ -509,13 +518,14 @@ private:
     void image(const Inst& in);
     Val img_unpack(const nv::ImgFmt& f, uint32_t raw, uint8_t m);
     Val img_pack(const nv::ImgFmt& f, const Val* v);
-    Val img_addr(uint16_t ib, Val x, Val y, Val z, bool has_y, bool has_z, bool l3d, uint32_t lb);
+    Val img_addr(uint16_t ib, Val x, Val y, Val z, bool has_y, bool has_z, bool l3d, uint32_t lb, bool linear = false);
     Val pack_unorm(Val x, uint32_t max);
     Val pack_snorm(Val x, uint32_t max, uint32_t bits);
     Val pack_ufloat(Val x, uint32_t mb);
     Val srgb(Val x, bool encode);
     void exit_seq();
     bool prepass();
+    bool gs_prepass();
     void flow(const Inst& in, size_t idx);
 };
 
@@ -586,6 +596,7 @@ bool Isel::prepass() {
     }
 
     if (__builtin_popcount(p_.img_units) > static_cast<int>(kSm20MaxImages)) return fail("more than kSm20MaxImages images");
+    if (gs_ && !gs_prepass()) return false;
 
     // Control flow: SSY only where both arms reach the merge point (nv50_ir_from_nir visit(nir_if)), depth <= 6
     struct Open {
@@ -652,6 +663,7 @@ bool Isel::prepass() {
 
 void Isel::entry() {
     if (cs_) return cs_entry();
+    if (gs_) return gs_entry();
     for (uint32_t i = 0; i < m_.inputs.size(); ++i) {
         const Io& io = m_.inputs[i];
         const uint32_t base = sm20_attr_addr(m_.stage, false, io.sem, io.index);
@@ -707,7 +719,27 @@ void Isel::entry() {
     if (fp_) sph_.in[0x7c / 4] = 3; // FRAG_COORD_UMASK.w is required (nvc0_fp_gen_header)
 }
 
+// Components of output o the program writes; records point size and clip distances
+uint8_t Isel::out_mask(uint32_t o) {
+    const Io& io = m_.outputs[o];
+    uint8_t wr = out_wr_[o];
+    if (io.sem == Sem::kPointSize || io.sem == Sem::kFog || io.sem == Sem::kPrimitiveId || io.sem == Sem::kLayer ||
+        io.sem == Sem::kViewport)
+        wr &= 1;
+    if (wr && io.sem == Sem::kPointSize) p_.point_size = true;
+    if (wr && io.sem == Sem::kClipDist) p_.clip_mask |= static_cast<uint8_t>((wr & 0xf) << (4 * io.index));
+    return wr;
+}
+
 void Isel::exit_seq() {
+    if (gs_) { // the final output handle in R0 (Mesa nvc0 lowering of geometry programs)
+        const uint32_t off = static_cast<uint32_t>(L_.imp.size()), f = L_.fixed(0);
+        emit(mov(kPh, kPh), vr(f), kZ, vr(gs_h_));
+        L_.imp.push(f);
+        LInst& x = L_.put(exit(), Kind::kExit);
+        x.imp_off = off, x.imp_n = 1;
+        return;
+    }
     if (!fp_) {
         for (uint32_t o = 0; o < m_.outputs.size(); ++o) {
             const Io& io = m_.outputs[o];
@@ -716,11 +748,7 @@ void Isel::exit_seq() {
                 fail("unsupported output semantic or index");
                 return;
             }
-            uint8_t wr = out_wr_[o];
-            if (io.sem == Sem::kPointSize || io.sem == Sem::kFog) wr &= 1;
-            if (wr && io.sem == Sem::kPointSize) p_.point_size = true;
-            if (wr && io.sem == Sem::kClipDist)
-                p_.clip_mask |= static_cast<uint8_t>((wr & 0xf) << (4 * io.index));
+            const uint8_t wr = out_mask(o);
             for (uint8_t c = 0; c < 4; ++c)
                 if (wr & (1u << c)) {
                     const uint16_t a = static_cast<uint16_t>(base + c * 4);
@@ -751,6 +779,121 @@ void Isel::exit_seq() {
     }
     LInst& x = L_.put(exit(), Kind::kExit);
     x.imp_off = off, x.imp_n = static_cast<uint32_t>(L_.imp.size()) - off;
+}
+
+// ---- geometry programs: inputs by vertex address (PFETCH), outputs to the handle OUT returns ----
+
+bool Isel::gs_prepass() {
+    using gpu::shader::GsPrim;
+    const uint32_t nv = gpu::shader::gs_prim_vertices(m_.gs_in);
+    for (const Io& io : m_.inputs)
+        if (io.sem != Sem::kInvocationId && sm20_attr_addr(m_.stage, false, io.sem, io.index) == ~0u)
+            return fail("unsupported input semantic or index");
+    uint32_t words = 0;
+    for (uint32_t o = 0; o < m_.outputs.size(); ++o) {
+        const Io& io = m_.outputs[o];
+        if (sm20_attr_addr(m_.stage, true, io.sem, io.index) == ~0u) return fail("unsupported output semantic or index");
+        words += static_cast<uint32_t>(__builtin_popcount(out_mask(o)));
+    }
+    // GL max_geometry_total_output_components as Mesa nvc0 reports it
+    if (words * (m_.gs_max_vertices ? m_.gs_max_vertices : 1u) > 1024) return fail("geometry output components exceed 1024");
+    uint32_t emits = 0, depth = 0;
+    bool emit_loop = false;
+    for (const Inst& in : m_.code) {
+        depth += in.op == Op::kLoop, depth -= in.op == Op::kEndLoop;
+        if (in.op == Op::kEmit) ++emits, emit_loop |= depth != 0;
+        for (const auto& x : in.src)
+            if (x.file == File::kInput && !gpu::shader::prim_input(m_.inputs[x.index].sem) && x.rel == kNoRel) {
+                if (x.buf >= nv) return fail("geometry input vertex out of range");
+                gs_vtx_used_ |= static_cast<uint8_t>(1u << x.buf);
+            }
+    }
+    // more vertices than max_vertices are dropped; counted where the program may emit them
+    gs_counted_ = emit_loop || emits > m_.gs_max_vertices;
+    sph_.gs_prim = m_.gs_out == GsPrim::kPoints ? 1 : m_.gs_out == GsPrim::kLines ? 6 : 7;
+    sph_.gs_invocations = m_.gs_invocations;
+    sph_.gs_vertices = m_.gs_max_vertices ? m_.gs_max_vertices : 1;
+    return true;
+}
+
+void Isel::gs_entry() {
+    gs_h_ = L_.vreg();
+    emit(mov(kPh, RZ), vr(gs_h_));
+    if (gs_counted_) {
+        gs_cnt_ = L_.vreg();
+        emit(mov(kPh, RZ), vr(gs_cnt_));
+    }
+    for (uint32_t v = 0; v < 6; ++v)
+        if (gs_vtx_used_ >> v & 1) {
+            gs_vtx_[v] = L_.vreg();
+            emit(pfetch(kPh, RZ, static_cast<uint16_t>(v)), vr(gs_vtx_[v]));
+        }
+    for (uint32_t i = 0; i < m_.inputs.size(); ++i) {
+        const Io& io = m_.inputs[i];
+        if (!(in_read_[i] & 1) || !gpu::shader::prim_input(io.sem)) continue;
+        const uint32_t v = inv_[i * 4] = L_.vreg();
+        if (io.sem == Sem::kInvocationId) {
+            emit(s2r(kPh, SReg::kInvocationId), vr(v));
+        } else {
+            const uint32_t a = sm20_attr_addr(m_.stage, false, io.sem, io.index);
+            emit(ald(kPh, static_cast<uint16_t>(a), 1), vr(v));
+            sph_.in[a / 4] = 1;
+        }
+    }
+}
+
+// Component c of an input of vertex x.buf (+ r[x.rel]); 0 for vertices outside the primitive
+Val Isel::gs_input(const gpu::shader::Src& x, uint8_t c) {
+    const Io& io = m_.inputs[x.index];
+    const uint32_t a = sm20_attr_addr(m_.stage, false, io.sem, io.index) + c * 4u;
+    sph_.in[a / 4] = 1;
+    const uint32_t d = L_.vreg();
+    if (x.rel == kNoRel) {
+        emit(ald(kPh, static_cast<uint16_t>(a), 1, kPh), vr(d), kZ, vr(gs_vtx_[x.buf]));
+        return vr(d);
+    }
+    const uint8_t p0 = pnext_;
+    Val idx = read_temp(x.rel, x.rel_comp);
+    if (x.buf) {
+        const Val t = vr(L_.vreg());
+        emit(iadd(kPh, kPh, IImm{x.buf}), t, idx);
+        idx = t;
+    }
+    const Pred p = pnew();
+    emit(isetp(p, Cmp::kLt, kPh, IImm{gpu::shader::gs_prim_vertices(m_.gs_in)}, false), kZ, idx);
+    const Val vt = vr(L_.vreg());
+    emit(mov(kPh, RZ), vr(d));
+    emitp(pfetch(kPh, kPh, 0), p, vt, idx);
+    emitp(ald(kPh, static_cast<uint16_t>(a), 1, kPh), p, vr(d), kZ, vt);
+    pnext_ = p0;
+    return vr(d);
+}
+
+// EmitVertex: the written outputs to the vertex of the handle, then OUT.EMIT; EndPrimitive: OUT.RESTART
+void Isel::gs_out_op(uint8_t stream, bool emit_v) {
+    if (stream > 3) {
+        fail("vertex stream above 3");
+        return;
+    }
+    Pred p = PT;
+    if (emit_v && gs_counted_) {
+        p = pnew();
+        emit(isetp(p, Cmp::kLt, kPh, IImm{m_.gs_max_vertices}, false), kZ, vr(gs_cnt_));
+    }
+    if (emit_v)
+        for (uint32_t o = 0; o < m_.outputs.size(); ++o) {
+            const Io& io = m_.outputs[o];
+            const uint32_t base = sm20_attr_addr(m_.stage, true, io.sem, io.index);
+            const uint8_t wr = out_mask(o);
+            for (uint8_t c = 0; c < 4; ++c)
+                if (wr >> c & 1) {
+                    const uint16_t a = static_cast<uint16_t>(base + c * 4);
+                    emit(with_pred(ast(a, kPh, 1, kPh), p), kZ, kZ, vr(outv_[o * 4 + c]), vr(gs_h_), 0);
+                    sph_.out[a / 4] = 1;
+                }
+        }
+    emitp(gs_out(kPh, kPh, emit_v, !emit_v, stream), p, vr(gs_h_), vr(gs_h_));
+    if (emit_v && gs_counted_) emit(iadd(kPh, kPh, IImm{1}), vr(gs_cnt_), vr(gs_cnt_));
 }
 
 // Unsigned division by reciprocal estimate with two corrections (nir_lower_idiv / AMDGPU expandDivRem32)
@@ -1023,7 +1166,6 @@ void Isel::alu(const Inst& in) {
 // Texture sampling: s0 = [layer] + coordinates, s1 = [lod / bias] + [depth reference] (NVC0LoweringPass::handleTEX)
 void Isel::tex(const Inst& in) {
     pnext_ = 0;
-    if (is_ms(in.target)) return void(fail("multisampled textures are not implemented"));
     const TexInfo t = tex_info(in.target);
     const uint8_t unit = hw_unit(in.unit);
     const bool sat = in.dst.sat && in.op != Op::kTxs; // as the IR interpreter: float_result()
@@ -1063,7 +1205,7 @@ void Isel::tex(const Inst& in) {
     };
 
     if (in.op == Op::kTxs) {
-        const Val lod = reg(src(in, 0, 0), false);
+        const Val lod = is_ms(in.target) ? kZ : reg(src(in, 0, 0), false); // the TIC holds pixel sizes
         const uint32_t r = L_.vreg(popcount4(mask));
         texinst(txq(kPh, R(lod), unit, unit, mask), vr(r), lod, kZ);
         finish(r, mask, false);
@@ -1106,17 +1248,19 @@ void Isel::tex(const Inst& in) {
             c.neg = c.abs = false;
             s0v[n0++] = c;
         }
-        Val lod = src(in, 1, 0);
+        Val lod = src(in, 1, 0); // multisampled: the sample index, as the hardware takes it
         lod.neg = lod.abs = false;
-        const bool lz = lod.k == kZero;
-        Val s1v[2];
+        const bool ms = is_ms(in.target);
+        const bool lz = ms || lod.k == kZero || in.target == TexTarget::kBuffer; // buffers have no levels
+        Val s1v[3];
         unsigned n1 = 0;
         if (!lz) s1v[n1++] = lod;
         if (offs) s1v[n1++] = offw;
+        if (ms) s1v[n1++] = lod;
         const Val a = tuple(s0v, n0), b = tuple(s1v, n1);
         const uint32_t r = L_.vreg(popcount4(mask));
-        texinst(texop(TexOp::kTld, kPh, R(a), R(b), unit, unit, mask, dim, false, lz ? TexLod::kZero : TexLod::kLod),
-                vr(r), a, b);
+        const Insn ti = texop(TexOp::kTld, kPh, R(a), R(b), unit, unit, mask, dim, false, lz ? TexLod::kZero : TexLod::kLod);
+        texinst(ms ? tex_ms(ti) : ti, vr(r), a, b);
         finish(r, mask, false);
         return;
     }
@@ -1431,6 +1575,8 @@ void Isel::flow(const Inst& in, size_t idx) {
         }
         break;
     case Op::kRet: exit_seq(); break;
+    case Op::kEmit:
+    case Op::kEndPrim: gs_out_op(in.unit, in.op == Op::kEmit); break;
     case Op::kBarrier: // shared and global memory written before are visible to the block after it
         L_.put(membar(0));
         L_.put(bar_sync());
@@ -1714,10 +1860,12 @@ Val Isel::img_unpack(const nv::ImgFmt& f, uint32_t raw, uint8_t m) {
 }
 
 // Image k is slot k: SULD.B raw loads converted here, SUST.P stores converted by the slot's rt format, atomics on
-// the SULEA address; the bounds predicate is explicit (the hardware out-of-range mode is not relied on)
+// the SULEA address; the bounds predicate is explicit (the hardware out-of-range mode is not relied on).
+// Buffers and img_global images use LD / ST / ATOM on the computed address instead.
 void Isel::image(const Inst& in) {
     using gpu::shader::AtomOp;
     const Sm20Image& key = o_.images[in.unit];
+    const bool buffer = in.target == TexTarget::kBuffer, global = o_.img_global || buffer;
     const nv::ImgFmt& f = key.fmt;
     const bool st = in.op == Op::kStImg, atom = in.op == Op::kAtomImg, alias = aliases(in);
     const uint32_t bytes = f.bytes(), nc = f.comps();
@@ -1749,7 +1897,7 @@ void Isel::image(const Inst& in) {
         for (uint8_t c = 0; c < 4; ++c) v[c] = operand(1, c);
         if (f.srgb)
             for (uint8_t c = 0; c < 3; ++c) v[c] = srgb(v[c], true);
-        if (o_.img_global) {
+        if (global) {
             val = img_pack(f, v);
         } else {
             val = vr(L_.vreg(4));
@@ -1790,8 +1938,8 @@ void Isel::image(const Inst& in) {
     const MemType mt = bytes == 1 ? MemType::kU8 : bytes == 2 ? MemType::kU16 : bytes == 4 ? MemType::kB32 : bytes == 8 ? MemType::kB64 : MemType::kB128;
     Val ct = kZ, gaddr = kZ;
     SuDim dim = SuDim::k1d;
-    if (o_.img_global) {
-        gaddr = img_addr(ib, x, y, z, has_y, has_z, l3d, lb);
+    if (global) {
+        gaddr = img_addr(ib, x, y, z, has_y, has_z, l3d, lb, buffer);
     } else {
         // slot coordinates: loads and atomics address bytes in x, stores texels
         Val hx = x;
@@ -1838,7 +1986,7 @@ void Isel::image(const Inst& in) {
     const uint8_t slot = static_cast<uint8_t>(k);
 
     if (st) {
-        if (o_.img_global) emit(with_pred(stg(kPh, 0, kPh, true, mt), p), val, gaddr, kZ, kZ, 0);
+        if (global) emit(with_pred(stg(kPh, 0, kPh, true, mt), p), val, gaddr, kZ, kZ, 0);
         else emit(with_pred(sust_p(kPh, 0xf, slot, dim, kPh), p), val, ct, kZ, kZ, 0);
         return finish();
     }
@@ -1860,7 +2008,7 @@ void Isel::image(const Inst& in) {
         }
         const bool cas = op == AtomHw::kCas;
         Val addr = gaddr;
-        if (!o_.img_global) {
+        if (!global) {
             addr = vr(L_.vreg(2));
             for (uint8_t w = 0; w < 2; ++w) mov_to(vr(addr.v, w), kZ);
             emit(with_pred(sulea(kPh, MemType::kB32, slot, dim, kPh), p), addr, ct); // as Mesa, only in bounds
@@ -1880,7 +2028,7 @@ void Isel::image(const Inst& in) {
     const uint32_t words = bytes < 4 ? 1 : bytes / 4;
     const uint32_t raw = L_.vreg(static_cast<uint8_t>(words));
     for (uint8_t w = 0; w < words; ++w) mov_to(vr(raw, w), kZ);
-    LInst& ld = o_.img_global ? emit(with_pred(ldg(kPh, kPh, 0, true, mt), p), vr(raw), gaddr)
+    LInst& ld = global ? emit(with_pred(ldg(kPh, kPh, 0, true, mt), p), vr(raw), gaddr)
                               : emit(with_pred(suld_b(kPh, mt, slot, dim, kPh), p), vr(raw), ct);
     ld.early_clobber = true;
     const bool flt = f.kind == nv::kImgUnorm || f.kind == nv::kImgSnorm || f.kind == nv::kImgFloat;
@@ -1901,11 +2049,17 @@ void Isel::image(const Inst& in) {
 
 // Global image path: u64 address of texel (x, y, z) in the block-linear VM view (GF100 GOB 64 bytes x 8 rows,
 // blocks of 2^ty GOB rows and 2^tz slices); offsets fit 32 bits (img_slot refuses larger layouts)
-Val Isel::img_addr(uint16_t ib, Val x, Val y, Val z, bool has_y, bool has_z, bool l3d, uint32_t lb) {
+Val Isel::img_addr(uint16_t ib, Val x, Val y, Val z, bool has_y, bool has_z, bool l3d, uint32_t lb, bool linear) {
     auto cb = [&](uint32_t w) { return CBuf{0, static_cast<uint16_t>(ib + 4 * w)}; };
     const Val xb = vr(L_.vreg()), off = vr(L_.vreg()), t = vr(L_.vreg());
     if (lb) emit(shl(kPh, R(x), IImm{lb}), xb, x);
     else mov_to(xb, x);
+    if (linear) { // buffers: texel x at x * bytes
+        const uint32_t pr = L_.vreg(2);
+        emit(iadd_cc(kPh, kPh, cb(8)), vr(pr, 0), xb);
+        emit(iadd_x(kPh, RZ, cb(9)), vr(pr, 1));
+        return vr(pr);
+    }
     emit(lop(kPh, LogicOp::kAnd, kPh, IImm{63}), off, xb);
     emit(shr(kPh, kPh, IImm{6}, false), t, xb); // GOB column, blocks of (9 + ty + tz) address bits
     emit(shl(kPh, kPh, cb(13)), t, t);
@@ -2064,6 +2218,8 @@ Val Isel::img_pack(const nv::ImgFmt& f, const Val* v) {
 const char* Isel::run() {
     fp_ = m_.stage == Stage::kFragment;
     cs_ = m_.stage == Stage::kCompute;
+    gs_ = m_.stage == Stage::kGeometry;
+    if (m_.stage == Stage::kTessCtrl || m_.stage == Stage::kTessEval) return "tessellation programs are not implemented";
     sph_.stage = m_.stage;
     if (!prepass()) return err_;
     if (cs_) p_.shared_bytes = m_.shared_bytes;

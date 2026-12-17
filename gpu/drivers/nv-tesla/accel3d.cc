@@ -1766,7 +1766,13 @@ bool report_wait(Device& d, uint32_t seq) {
     if (done()) return true;
     ++d.stage.stats.waits;
     push_kick(d);
-    if (d.mmio.wait(2000 * kMsec, done)) return true;
+    // A lagging GPU that still advances is waited for; only 2 s without any progress count as a stall
+    for (uint64_t mark = chan_progress(d), rep = abi::le32_to_cpu(*stage_report(d));;) {
+        if (wait_working(d.mmio, d.sys, 2000 * kMsec, done)) return true;
+        const uint64_t now = chan_progress(d), now_rep = abi::le32_to_cpu(*stage_report(d));
+        if (now == mark && now_rep == rep) break;
+        mark = now, rep = now_rep;
+    }
     // A fence timeout reports a lost channel; PGRAPH idle without the report is a driver error
     ++d.stage.stats.idle_waits;
     d.log("stage: no report after 2 s, waiting for ", seq, " report holds ", abi::le32_to_cpu(*stage_report(d)));
@@ -2490,11 +2496,10 @@ void stage_stats(Device& d) {
     constexpr uint32_t kStatFlips = 256;
     Staging::Stats& s = d.stage.stats;
     if (++s.flips < kStatFlips) return;
-    if (s.writes || s.tex || s.tex_bar1 || s.waits) {
+    if (s.writes || s.tex || s.waits) {
         d.log("stage: flips ", s.flips, " pipe writes ", s.writes);
         d.log("stage:  bar1 ", s.bar1, " staged ", s.staged);
         d.log("stage:  staged bytes ", s.staged_bytes, " tex ", s.tex);
-        if (s.tex_bar1) d.log("stage:  tex bar1 ", s.tex_bar1);
         d.log("stage:  slot waits ", s.waits, " pgraph idle waits ", s.idle_waits);
         if (s.grown) d.log("stage:  grown by ", s.grown, " allocations, slots ", d.stage.slots.size());
         if (s.shrunk) d.log("stage:  shrunk ", s.shrunk, " times");
@@ -2638,16 +2643,8 @@ void accel3d_lost(Device& d) {
     b.hw_set_stencil = nullptr;
     b.hw_set_z_format = nullptr;
     b.hw_set_tex_meta = nullptr;
-    b.pipe_caps = nullptr;
-    b.pipe_shader_create = nullptr;
-    b.pipe_shader_destroy = nullptr;
-    b.pipe_draw = nullptr;
-    b.pipe_draw_supported = nullptr;
-    b.pipe_clear = nullptr;
-    b.pipe_write = nullptr;
     b.hw_vram_clear = nullptr;
-    b.pipe_copy = nullptr;
-    b.pipe_blit = nullptr;
+    // The pipe hooks stay: the driver has them from its start, gpu-srv calls none of them while hw_lost
     b.pipe_tex_size = nullptr, b.pipe_zs_size = nullptr;
     b.pipe_tex_write = nullptr;
     b.pipe_tex_read = nullptr, b.pipe_tex_copy = nullptr;
