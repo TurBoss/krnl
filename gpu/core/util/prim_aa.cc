@@ -31,6 +31,33 @@ void line_aa_params(float vp_w, float vp_h, float width, bool stipple, uint32_t 
     w[7] = 0;
 }
 
+bool line_aa_draw(const pipe::State& st, const pipe::Draw& dr) {
+    using Prim = abi::PipePrim;
+    const uint32_t f = st.rs.flags;
+    if (!(f & abi::kPipeRsLineSmooth) || (f & abi::kPipeRsDiscard) || !st.vs || !st.fs || st.gs || st.tes || st.so.nbuf || st.views > 1) return false;
+    if (dr.prim != Prim::kLines && (f & abi::kPipeRsLineStipple || (dr.prim != Prim::kLineStrip && dr.prim != Prim::kLineLoop))) return false;
+    for (uint32_t i = 0; i < st.ncolor; ++i)
+        if (st.color[i].valid() && pipe::fmt_is_integer(st.color[i].fmt)) return false;
+    return !(f & abi::kPipeRsMultisample) || pipe::target_samples(st) <= 1; // GL 4.6 section 14.5.4
+}
+
+uint64_t line_aa_flat(const gpu::Vec<S::Io>& vs_out, const gpu::Vec<S::Io>& fs_in, uint32_t raster_flags) {
+    uint64_t flat = 0;
+    for (size_t i = 0; i < vs_out.size() && i < 64; ++i) {
+        const S::Io& o = vs_out[i];
+        bool f = (o.sem == S::Sem::kColor || o.sem == S::Sem::kBackColor) && (raster_flags & abi::kPipeRsFlatShade);
+        for (const S::Io& in : fs_in) f |= in.sem == o.sem && in.index == o.index && in.interp == S::Interp::kFlat;
+        flat |= uint64_t{f} << i;
+    }
+    return flat;
+}
+
+void line_aa_raster(pipe::Raster& rs) {
+    rs.flags &= ~(abi::kPipeRsLineSmooth | abi::kPipeRsLineStipple | abi::kPipeRsTwoSide | abi::kPipeRsFlatShade | abi::kPipeRsPolyStipple |
+                  abi::kPipeRsOffsetFill | abi::kPipeRsOffsetLine | abi::kPipeRsOffsetPoint);
+    rs.cull = abi::PipeCull::kNone, rs.poly_front = rs.poly_back = abi::PipePolyMode::kFill;
+}
+
 bool line_aa_gs(const gpu::Vec<S::Io>& vs_out, uint64_t flat, bool first, S::Module& m) {
     using S::Op;
     m = S::Module{};

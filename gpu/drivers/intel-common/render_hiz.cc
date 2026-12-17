@@ -154,8 +154,9 @@ bool hiz_clear(Device& d, const P::Surface& zs, float z, const uint8_t* stencil)
 }
 
 bool render_set(Device& d, const char* key, size_t len, uint32_t value) {
-    if (!d.r3d || len != 3 || __builtin_memcmp(key, "hiz", 3)) return false;
-    d.r3d->use_hiz = value != 0;
+    const bool hiz = len == 3 && !__builtin_memcmp(key, "hiz", 3), lines = len == 10 && !__builtin_memcmp(key, "line_quads", 10);
+    if (!d.r3d || (!hiz && !lines)) return false;
+    (hiz ? d.r3d->use_hiz : d.r3d->line_quads) = value != 0;
     return true;
 }
 
