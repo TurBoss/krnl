@@ -2129,11 +2129,14 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
     case GpuCmdOp::kPipeSetTexBuffer: {
         const uint32_t stage = arg(1), unit = arg(2), fmt = arg(4);
         if (!need(7) || stage >= pipe::kStages || unit >= pipe::kMaxUnits || fmt >= static_cast<uint32_t>(PipeFmt::kCount) ||
-            !pipe::fmt_is_texture(static_cast<PipeFmt>(fmt)) || pipe::fmt_info(static_cast<PipeFmt>(fmt)).compressed)
+            !pipe::fmt_is_texel(static_cast<PipeFmt>(fmt)) || pipe::fmt_info(static_cast<PipeFmt>(fmt)).compressed)
             return abi::kErrInval;
         abi::PipeCaps caps;
         pipe_caps(dev, caps);
-        if (!caps.max_texel_buffer) return abi::kErrNotImpl;
+        uint32_t can = 0;
+        if (!caps.max_texel_buffer || (!pipe::fmt_is_texture(static_cast<PipeFmt>(fmt)) &&
+                                       (!pipe_fmt_caps(dev, static_cast<PipeFmt>(fmt), can) || !(can & abi::kFmtCapTexBuffer))))
+            return abi::kErrNotImpl;
         if (!arg(6) || arg(6) > caps.max_texel_buffer) return abi::kErrInval;
         TexBind& b = pc.tex[stage][unit];
         b = {};
@@ -2153,6 +2156,12 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
         if (arg(3) > kWrap || arg(4) > kWrap || arg(5) > kWrap || arg(6) > 1 || arg(7) > 1 || arg(8) > 2 ||
             (arg(13) != kPipeNone && arg(13) > 7))
             return abi::kErrInval;
+        constexpr uint32_t kMirrorClamp = static_cast<uint32_t>(abi::PipeWrap::kMirrorClampToEdge);
+        if (arg(3) == kMirrorClamp || arg(4) == kMirrorClamp || arg(5) == kMirrorClamp) {
+            abi::PipeCaps caps;
+            pipe_caps(dev, caps);
+            if (!(caps.features2 & abi::kPipeFeat2MirrorClamp)) return abi::kErrNotImpl;
+        }
         pipe::Sampler& s = st.tex[stage][unit].samp;
         for (uint32_t k = 0; k < 3; ++k) s.wrap[k] = static_cast<abi::PipeWrap>(arg(3 + k));
         s.min = static_cast<abi::PipeFilter>(arg(6)), s.mag = static_cast<abi::PipeFilter>(arg(7));

@@ -2322,7 +2322,11 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     pm4_set_context_reg_seq(emit, kCtxCbBlendRed, bcol, 4u);
     pm4_set_context_reg(emit, kCtxCbTargetMask, target_mask);
     pm4_set_context_reg(emit, kCtxCbShaderMask, shader_mask);
-    pm4_set_context_reg(emit, kCtxSpiShaderColFormat, fs->mrt_mask ? fs->col_fmt : 0u);
+    // GFX6-8 ignore the EXEC mask without export memory, so KILL would not apply: 32_R for MRT0 when nothing else is
+    // exported, not in CB_SHADER_MASK (radeonsi si_shader_variant_info)
+    const uint32_t col_fmt = fs->mrt_mask ? fs->col_fmt : 0u;
+    pm4_set_context_reg(emit, kCtxSpiShaderColFormat,
+                        col_fmt || fs->writes_depth || fs->writes_mask ? col_fmt : kGcnSpi32R);
     // Stoney's RB+ takes dual-source blending without its optimizations (DISABLE_DUAL_QUAD, SX_MRTn_BLEND_OPT 0)
     const bool rbplus = d->device_id == 0x98E4u;
     // MODE: CB_NORMAL, or CB_ELIMINATE_FAST_CLEAR for the eliminate pass
@@ -3373,10 +3377,63 @@ const char* blit_draw_refusal(const P::Surface& ds, const P::Surface& ss, uint32
     return nullptr;
 }
 
+// Staging of internal copies in the vertex pool: rows of 256-byte aligned pitch, bands that leave room for
+// the copy's draws (rect_draw reserves 64 KiB each) so the pool does not wrap under them
+constexpr uint32_t kZsDrawReserve = 11u * (65536u + 256u) + 512u;
+uint32_t zs_band_rows(const GcnDev* d, uint32_t row_bytes, uint32_t h) {
+    const uint32_t room = d->vb_pool_bytes > kZsDrawReserve ? d->vb_pool_bytes - kZsDrawReserve : 0u;
+    const uint32_t rows = row_bytes ? room / row_bytes : 0u;
+    return rows < h ? rows : h;
+}
+uint64_t zs_staging(GcnDev* d, uint32_t bytes, volatile uint32_t** cpu) {
+    gcn_reserve_vb(d, bytes + kZsDrawReserve);
+    d->vb_write_off = (d->vb_write_off + 255u) & ~255u;
+    return gcn_alloc_vb(d, bytes, cpu) - d->vram_mc_base;
+}
+
+// Linear colour targets the CB takes: pitch in pixels a multiple of max(8, 64 / bpe) (AddrLib SiLib's linear
+// pitch alignment); tiled chains and multisampled layouts are pitch 0
+bool cb_linear_pitch_ok(const P::Surface& s) {
+    const uint32_t bpe = P::fmt_info(s.fmt).bytes, a = 64u / bpe > 8u ? 64u / bpe : 8u;
+    return !s.pitch || !bpe || (s.pitch % bpe == 0u && (s.pitch / bpe) % a == 0u);
+}
+bool blit_draw_tc(GcnDev* d, const P::Surface& ds, const P::Rect& dr, const P::Surface& ss, const float tc_px[4],
+                  abi::PipeFilter filter, bool scaled);
+// Blit draws into targets of other pitches: bands drawn into staging rows of the vertex pool, then copied to the
+// destination rows by CP DMA (radeonsi blits to such pitches through a temporary as well)
+bool blit_draw_staged(GcnDev* d, const P::Surface& ds, const P::Rect& dr, const P::Surface& ss, const float tc_px[4],
+                      abi::PipeFilter filter, bool scaled) {
+    const uint32_t bpe = P::fmt_info(ds.fmt).bytes, row = dr.w * bpe, sp = (row + 255u) & ~255u;
+    const uint32_t band = zs_band_rows(d, sp, dr.h);
+    if (!band) return no(d, "blit staging width", dr.w);
+    for (uint32_t r = 0u; r < dr.h; r += band) {
+        const uint32_t n = dr.h - r < band ? dr.h - r : band;
+        volatile uint32_t* stg = nullptr;
+        P::Surface ls = ds;
+        ls.width = dr.w, ls.height = n, ls.pitch = sp, ls.layers = 1u, ls.layer_stride = 0u;
+        ls.mem = {zs_staging(d, sp * n, &stg), uint64_t{sp} * n};
+        const float dy = tc_px[3] - tc_px[1];
+        const float tc[4] = {tc_px[0], tc_px[1] + dy * static_cast<float>(r) / static_cast<float>(dr.h), tc_px[2],
+                             tc_px[1] + dy * static_cast<float>(r + n) / static_cast<float>(dr.h)};
+        if (!blit_draw_tc(d, ls, {0u, 0u, dr.w, n}, ss, tc, filter, scaled)) return false;
+        d->pipe_cb_dirty = true;
+        gcn_pipe_flush_rt(d);
+        for (uint32_t i = 0u; i < n; ++i) {
+            const uint64_t dmc = d->vram_mc_base + ds.mem.vram + uint64_t{dr.y + r + i} * ds.pitch + uint64_t{dr.x} * bpe;
+            if (!gcn_emit_dma_copy(d, dmc, d->vram_mc_base + ls.mem.vram + uint64_t{i} * sp, row)) return false;
+            if ((i & 63u) == 63u) gcn_ring_commit(d);
+        }
+        gcn_emit_cache_sync(d, kCoherTcActionEna | kCoherTcl1ActionEna);
+        d->tc_dirty = true;
+    }
+    return true;
+}
+
 // tc: source pixels at the rectangle's corners (x0, y0, x1, y1)
 bool blit_draw_tc(GcnDev* d, const P::Surface& ds, const P::Rect& dr, const P::Surface& ss, const float tc_px[4],
                   abi::PipeFilter filter, bool scaled) {
     const bool depth = is_draw_depth(ds.fmt);
+    if (!depth && !cb_linear_pitch_ok(ds)) return blit_draw_staged(d, ds, dr, ss, tc_px, filter, scaled);
     if (col_layout(ss) && !ss.level && !fc_eliminate(d, ss.mem.vram)) return false;
     if (!ss.level && !hz_decompress(d, ss.mem.vram)) return false;
     P::State* st = meta_state(d);
@@ -3521,20 +3578,6 @@ bool zs_detile_draw(GcnDev* d, const P::Surface& ss, const GcnZsLayout& l, const
     const float tc[4] = {static_cast<float>(sr.x), static_cast<float>(sr.y), static_cast<float>(sr.x + sr.w),
                          static_cast<float>(sr.y + sr.h)};
     return rect_draw(d, *st, {0u, 0u, sr.w, sr.h}, pitch_px, sr.h, 0.0f, tc);
-}
-
-// Staging of internal depth copies in the vertex pool: rows of 256-byte aligned pitch, bands that leave room for
-// the copy's draws (rect_draw reserves 64 KiB each) so the pool does not wrap under them
-constexpr uint32_t kZsDrawReserve = 11u * (65536u + 256u) + 512u;
-uint32_t zs_band_rows(const GcnDev* d, uint32_t row_bytes, uint32_t h) {
-    const uint32_t room = d->vb_pool_bytes > kZsDrawReserve ? d->vb_pool_bytes - kZsDrawReserve : 0u;
-    const uint32_t rows = row_bytes ? room / row_bytes : 0u;
-    return rows < h ? rows : h;
-}
-uint64_t zs_staging(GcnDev* d, uint32_t bytes, volatile uint32_t** cpu) {
-    gcn_reserve_vb(d, bytes + kZsDrawReserve);
-    d->vb_write_off = (d->vb_write_off + 255u) & ~255u;
-    return gcn_alloc_vb(d, bytes, cpu) - d->vram_mc_base;
 }
 
 // Reads x, y, w, h of a DB layout surface as packed texels (gpu::pipe layout of its format) into dst rows of dpitch
