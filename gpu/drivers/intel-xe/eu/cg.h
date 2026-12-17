@@ -78,7 +78,8 @@ inline constexpr uint32_t kBtShared = kBtGather; // CS on Gfx6
 // Vec4s of kDriverCb after the sizes of images. Raw buffers in Y tiles: column and row of the level, rows from layer to layer,
 // for 3D also columns from slice to slice with the level in bits 16 and up. Then the sizes of storage buffers (Gfx6)
 inline constexpr uint32_t kImagePlace = 1 + kMaxImageUnits, kCsSizes = kImagePlace + kMaxImageUnits;
-inline constexpr uint32_t kTexSizes = kCsSizes + kMaxBufs / 4; // then a dword per texture unit: texels of buffer textures (Gfx6)
+// The vec4s of S::FragmentTests, then a dword per texture unit: texels of buffer textures (Gfx6)
+inline constexpr uint32_t kTestState = kCsSizes + kMaxBufs / 4, kTestVec4s = 10, kTexSizes = kTestState + kTestVec4s;
 // Dwords: written by barriers; group id x, y, z; start of the shared memory in dwords; channels in use; address of the scratch
 // memory, log2 of the bytes of a slot (10 to 21)
 enum CsThread6 : uint32_t { kCsBarrier = 0, kCsGroup = 1, kCsShared = 4, kCsLanes = 5, kCsScratch = 6, kCsScratchLog = 7 };
