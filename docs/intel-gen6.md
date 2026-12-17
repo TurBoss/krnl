@@ -339,8 +339,17 @@ memory does not help, as the first texture grows with it: with BOs in system mem
 of 64 or 128 MiB behind it then reach `sys_limit`, 1344 MiB of the 2 GiB GTT. It passes with sizes that fit, such as `--width 2048
 --height 2048 --samples 8`. The default size needs buffers that are bound on demand.
 
-With BOs in system memory these pass on the Surface, commit 41f27c36 with this change: `texturing-large-tex` (about 105 s),
-`arb_texture_multisample-teximage-3d-multisample`, `arb_texture_buffer_object-max-size` and `-texture-buffer-size-clamp`.
+With BOs in system memory these pass on the Surface, commit 109649f5: `texturing-large-tex` (28 s, 105 s before colour buffers had
+native tiles), `arb_texture_multisample-teximage-3d-multisample`, `arb_texture_buffer_object-max-size` and
+`-texture-buffer-size-clamp`. All 477 multisample and texture buffer tests but `large-float-texture`: 301 pass, 176 skip. glsuite:
+189 passed, vksuite: 3783 checks, 0 failures.
+
+A client with 512 MiB of render targets, killed ten times while it drew, left the same number of free pages each time. The pages of
+a dead client go back with the next allocation after its work, not at once.
+
+Open: that client's blits of 2048×2048 RGBA32F take 13.2 ms each, the ring holds about 2000 of them, and the GPU finishes them
+although the client is dead. The first allocation of the next client, which is cleared, then waited 26 to 28 s in `gpu_idle()`, and
+gpu-srv answered nobody meanwhile. The server has no limit for the time of the work that one client may queue.
 
 ## 3D on Sandy Bridge (`render_state60.cc`)
 
