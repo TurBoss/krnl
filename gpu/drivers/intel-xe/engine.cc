@@ -162,8 +162,8 @@ void csb_process(Engine& e) {
 
 bool engine_reset(Engine& e);
 
-// After a wait of kHangLookUs without result
-bool hung(Engine& e) { return e.watch.look(*e.d, e.base, e.kind == EngineKind::kRender, ld(hws(e) + kHwsSeqno)); }
+// After a wait of kHangLookUs for request s without result
+bool hung(Engine& e, uint32_t s) { return e.watch.look(*e.d, e.base, e.kind == EngineKind::kRender, ld(hws(e) + kHwsSeqno), s); }
 
 // Requests stay below half the ring; entering a half waits for the last request of its previous lap.
 bool ring_enter(Engine& e, uint32_t half) {
@@ -180,7 +180,7 @@ bool submit(Engine& e) {
         csb_process(e);
         return !e.pending || d.sys.stopping();
     }, kHangLookUs)) {
-        if (!hung(e)) continue;
+        if (!hung(e, e.seqno + 1)) continue; // this one, not yet submitted
         d.log(e.name, ~0ull, ": ELSQ load not promoted");
         engine_dump(e);
         return engine_reset(e); // this request is lost with the others
@@ -492,14 +492,14 @@ bool lost(Engine& e, uint32_t s) {
 bool engine_wait(Engine& e, uint32_t s) {
     if (static_cast<int32_t>(s - e.seqno) > 0 && !request_flush(e)) return false;
     while (!e.d->wait_for([&] { return seqno_passed(e, s) || e.d->sys.stopping(); }, kHangLookUs))
-        if (hung(e)) return lost(e, s);
+        if (hung(e, s)) return lost(e, s);
     return seqno_passed(e, s);
 }
 
 bool engine_poll(Engine& e, uint32_t s) {
     if (!e.ok || seqno_passed(e, s)) return true;
     if (static_cast<int32_t>(s - e.seqno) > 0 && !request_flush(e)) return true;
-    if (!e.watch.poll(*e.d, e.base, e.kind == EngineKind::kRender, e.done)) return false;
+    if (!e.watch.poll(*e.d, e.base, e.kind == EngineKind::kRender, e.done, s)) return false;
     (void)lost(e, s);
     return true;
 }
