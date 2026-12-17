@@ -145,7 +145,7 @@ void fill_rss(uint32_t* p, const HwSurf& h, bool rt) {
     r.SurfaceHorizontalAlignment = static_cast<uint32_t>(__builtin_ctz(h.halign)) - 1; // HALIGN_4 is 1, 8 and 16 follow
     r.SurfaceVerticalAlignment = static_cast<uint32_t>(__builtin_ctz(h.valign)) - 1;
     r.Width = h.width - 1, r.Height = h.height - 1;
-    r.SurfacePitch = h.type == kSurftype1D ? 0 : h.pitch - 1; // ignored for 1D
+    r.SurfacePitch = h.type == kSurftype1D && !h.tiled_y ? 0 : h.pitch - 1; // ignored for linear 1D
     r.SurfaceQPitch = h.qpitch >> 2;
     r.NumberofMultisamples = static_cast<uint32_t>(__builtin_ctz(h.samples)); // MSFMT_MSS: a slice per sample
     if (h.interleaved) r.MultisampledSurfaceStorageFormat = RENDER_SURFACE_STATE::MSFMT_DEPTH_STENCIL;
