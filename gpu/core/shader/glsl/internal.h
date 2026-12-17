@@ -452,7 +452,8 @@ constexpr uint32_t kExtTexRect = 0, kExtDerivatives = 1, kExtDrawBuffers = 2, kE
                    kExtEnhanced = 24, kExtDrawParams = 25, kExtViewport = 26, kExtFragLayer = 27, kExtVsLayer = 28,
                    kExtVsViewport = 29, kExtCullDist = 30, kExtSsbo = 31, kExtCounters = 32, kExtCounterOps = 33, kExtImages = 34,
                     kExtImageSize = 35, kExtCompute = 36, kExtTess = 37, kExtGpuShader5 = 38, kExtGpuShader4 = 39,
-                   kExtSubroutine = 40, kExtDerivControl = 41, kExtTexSamples = 42, kExtGroupVote = 43, kExtEs31 = 44, kNumExt = 45;
+                   kExtSubroutine = 40, kExtDerivControl = 41, kExtTexSamples = 42, kExtGroupVote = 43, kExtEs31 = 44,
+                   kExtPrecision = 45, kNumExt = 46;
 
 // Built-in functions
 enum class In : uint8_t {

@@ -108,7 +108,7 @@ constexpr const char* kExtNames[] = {"GL_ARB_texture_rectangle", "GL_OES_standar
                                      "GL_ARB_shader_image_load_store", "GL_ARB_shader_image_size", "GL_ARB_compute_shader",
                                      "GL_ARB_tessellation_shader", "GL_ARB_gpu_shader5", "GL_EXT_gpu_shader4",
                                      "GL_ARB_shader_subroutine", "GL_ARB_derivative_control", "GL_ARB_shader_texture_image_samples",
-                                     "GL_ARB_shader_group_vote", "GL_ARB_ES3_1_compatibility"};
+                                     "GL_ARB_shader_group_vote", "GL_ARB_ES3_1_compatibility", "GL_ARB_shader_precision"};
 static_assert(sizeof(kExtNames) / sizeof(kExtNames[0]) == kNumExt);
 
 struct Lexer {
@@ -1152,6 +1152,7 @@ bool Pp::unsupported(uint32_t id) const {
     case kExtTexSamples: return !o.texture_ms;
     case kExtGroupVote: return o.max_version < 130;
     case kExtEs31: return o.max_es < 310;
+    case kExtPrecision: return !o.shader_precision;
     default: return false;
     }
 }
