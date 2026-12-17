@@ -245,13 +245,13 @@ bool seqno_passed(const Engine& e, uint32_t seqno) { return static_cast<int32_t>
 bool engine_wait(Engine& e, uint32_t seqno) {
     if (!e.ok || !close_fence(e, seqno)) return false;
     while (!e.d->wait_for([&] { return seqno_passed(e, seqno) || e.d->sys.stopping(); }, kHangLookUs))
-        if (e.watch.look(*e.d, e.base, e.render, seqno_done(e))) return recover(e);
+        if (e.watch.look(*e.d, e.base, e.render, seqno_done(e), seqno)) return recover(e);
     return seqno_passed(e, seqno);
 }
 
 bool engine_poll(Engine& e, uint32_t seqno) {
     if (!e.ok || seqno_passed(e, seqno) || !close_fence(e, seqno)) return true;
-    if (!e.watch.poll(*e.d, e.base, e.render, seqno_done(e))) return false;
+    if (!e.watch.poll(*e.d, e.base, e.render, seqno_done(e), seqno)) return false;
     (void)recover(e);
     return true;
 }
