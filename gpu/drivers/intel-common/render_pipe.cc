@@ -96,6 +96,8 @@ void caps_hook(FbDev* self, abi::PipeCaps& c) {
     if (hw.sample_shading) c.features2 |= abi::kPipeFeat2SampleShading;
     if (hw.bptc) c.features2 |= abi::kPipeFeat2TexBptc;
     if (hw.multi_viewport) c.features2 |= abi::kPipeFeat2MultiViewport | abi::kPipeFeat2VertexLayer;
+    if (hw.cull_distance) c.features2 |= abi::kPipeFeat2CullDistance;
+    if (hw.empty_samples) c.features2 |= abi::kPipeFeat2EmptySamples;
     if (hw.geometry) c.features |= abi::kPipeFeatGeometry;
     if (hw.storage_range) c.max_gfx_storage_bufs = P::kMaxGfxStorageBufs, c.max_storage_range = hw.storage_range;
     if (hw.stream_out) c.features |= abi::kPipeFeatStreamOut;
@@ -108,7 +110,7 @@ void caps_hook(FbDev* self, abi::PipeCaps& c) {
     }
     c.max_gs_vertices = 256, c.max_gs_vec4s = 256, c.max_gs_inputs = c.max_gs_outputs = eu::kMaxAttrs;
     c.max_tex_size = c.max_cube_size = hw.max_dim, c.max_tex3d_size = 2048, c.max_layers = hw.max_layers;
-    c.max_fs_units = c.max_vs_units = hw.max_units, c.max_targets = P::kMaxTargets;
+    c.max_fs_units = c.max_vs_units = c.max_tex_bindings = hw.max_units, c.max_targets = P::kMaxTargets;
     c.max_attribs = P::kMaxAttribs, c.max_varyings = eu::kMaxAttrs, c.max_cbuf_vec4s = 4096;
     c.max_texel_buffer = kMaxTexelBuffer;
     c.max_vs_insts = c.max_fs_insts = c.max_temps = 0; // registers spill to scratch memory
@@ -119,6 +121,7 @@ void caps_hook(FbDev* self, abi::PipeCaps& c) {
 }
 
 uint32_t fmt_caps_hook(FbDev* self, abi::PipeFmt f) {
+    if (f == abi::PipeFmt::kS8Uint) return hw_caps(dev(self)).stencil_views ? abi::kFmtCapTexture : 0u;
     uint32_t c = fmt_vtx(f) != kNoSurfaceFormat ? abi::kFmtCapVertex : 0u;
     if (f == abi::PipeFmt::kNone || f >= abi::PipeFmt::kCount) return c;
     const P::FmtInfo& i = P::fmt_info(f);
@@ -372,6 +375,9 @@ bool setup_stage(Device& d, const P::State& st, uint32_t stage, const HwShader& 
         if (!tex_surface(d, tb.tex, out.tex[u])) return no_else(d, "texture shadow");
         out.samp[u] = sh.gather_mask >> u & 1 ? P::gather_sampler(tb.samp) : tb.samp;
         out.samp[u].unnormalized |= prog.rect_mask >> u & 1;
+        // the surface moves the stencil to red, also that of the border
+        if (tb.tex.stencil)
+            for (float& c : out.samp[u].border) c = tb.samp.border[0];
     }
     for (uint32_t b = 0; b < P::kMaxCbufs; ++b) {
         const P::CBuf& c = st.cb[stage][b];
@@ -523,6 +529,8 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageB
         s.fb_width = sized && s.fb_width < st.zs.width ? s.fb_width : st.zs.width;
         s.fb_height = sized && s.fb_height < st.zs.height ? s.fb_height : st.zs.height;
         s.layers = s.layers > st.zs.layers ? s.layers : st.zs.layers;
+    } else if (!sized) { // no target: the viewport and the scissor alone limit the draw
+        s.fb_width = s.fb_height = hw_caps(d).max_dim, s.layers = hw_caps(d).max_layers;
     }
     s.ds = st.ds, s.rs = st.rs, s.views = st.views;
     for (uint32_t i = 0; i < s.views; ++i) s.view[i] = P::view(st, i);
@@ -603,6 +611,7 @@ void keep_zs(const OpenDraws& o, DrawSetup& s, bool combined) {
 }
 
 bool same_targets(const OpenDraws& o, const DrawSetup& s) {
+    if (o.fb_width != s.fb_width || o.fb_height != s.fb_height) return false; // the drawing rectangle of the batch
     if (o.nrt != s.nrt || o.samples != s.samples || o.has_depth != s.has_depth || o.has_stencil != s.has_stencil) return false;
     for (uint32_t i = 0; i < s.nrt; ++i)
         if (!same_surf(o.rt[i], s.rt[i])) return false;
@@ -700,6 +709,7 @@ bool append_draw(Device& d, const DrawSetup& s) {
         return false;
     }
     o.open = true;
+    o.fb_width = s.fb_width, o.fb_height = s.fb_height;
     o.nrt = s.nrt, o.samples = s.samples, o.depth = s.depth, o.stencil = s.stencil, o.has_depth = s.has_depth, o.has_stencil = s.has_stencil;
     for (uint32_t i = 0; i < s.nrt; ++i) o.rt[i] = s.rt[i];
     for (uint32_t i = 0; i < s.so.nbuf; ++i)
