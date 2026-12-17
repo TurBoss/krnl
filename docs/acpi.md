@@ -149,4 +149,5 @@ Events:
 - `scripts/test-battery.cc`: the battery values of a Surface Pro 3 and a MacBook Air, and SMBus transfers through a modelled
   embedded controller. In QEMU, an extra SSDT with a battery and an adapter tested the driver and its events.
 - A Surface Pro 3 (Haswell) and a MacBook Air (Sandy Bridge) run the service, their battery and adapter methods return
-  sensible values. The battery driver and the `acpi-ec` bus have not run on them yet.
+  sensible values. On the MacBook Air, the battery driver reads the adapter and the Smart Battery through `acpi-ec`.
+  Open there: unplugging, discharging and sleep. The Surface Pro 3 has not run the battery driver yet.
