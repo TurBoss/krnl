@@ -93,6 +93,9 @@ enum class QueryState : uint8_t { kPending, kReady, kLost };
 struct FbDev {
     const char* name = nullptr;
     bool hw_present = false;
+    // Set by the driver when it gives its ring or channel up (after gpu_reset with ok false), cleared once it has a new
+    // one. Meanwhile gpu-srv asks it for no GPU work and no wait; the pipe hooks stay, as a driver has them from its start.
+    bool hw_lost = false;
     bool hw_2d_accel = false;
     bool hw_3d_accel = false;
     bool hw_dual_tex = false;
