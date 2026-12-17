@@ -291,6 +291,11 @@ int32_t request(Session* s, abi::UsbRequest* shared) {
     case abi::UsbOp::kRelease:
         release(s, d);
         return abi::kErrOk;
+    case abi::UsbOp::kReset: {
+        if (d->claims.empty()) return abi::kErrPerm;
+        for (const Claim& c : d->claims) if (c.session != s->id) return abi::kErrBusy;
+        return device_reset(d) ? abi::kErrOk : abi::kErrNoEnt;
+    }
     case abi::UsbOp::kControl: {
         SetupPacket q;
         __builtin_memcpy(&q, r.setup, sizeof(q));
@@ -585,7 +590,7 @@ void device_list_changed() {
     }
 }
 
-void device_removed(Device* d) {
+void device_pipes_gone(Device* d) {
     for (Pipe* p = g_pipes; p; p = p->next) {
         if (p->dev != d) continue;
         p->dev = nullptr; // not serviced while the controller lets go of it

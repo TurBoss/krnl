@@ -551,17 +551,9 @@ BlkDev* probe_sbp2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     firewire::FwHost* host = firewire::probe_ohci_pci(ring, pinfo);
     if (!host) return nullptr;
 
-    uint64_t pa = 0u;
-    const uintptr_t va = blk_dma_va_base();
-    abi::Sqe sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, va, sizeof(Sbp2DmaMem), 0, 228);
-    sqe.aux[0] = reinterpret_cast<uintptr_t>(&pa);
-    if (usr::ring_call(ring, sqe) != 0 || pa == 0u || pa + sizeof(Sbp2DmaMem) > 0xFFFFFFFFULL) {
-        return nullptr;
-    }
-
-    __builtin_memset(reinterpret_cast<void*>(va), 0, sizeof(Sbp2DmaMem));
-
-    if (!init_sbp2_hba(&g_sbp2_hba, ring, host, reinterpret_cast<Sbp2DmaMem*>(va), pa)) {
+    DmaMem mem;
+    if (!mem.alloc(ring, sizeof(Sbp2DmaMem), kDma32)) return nullptr;
+    if (!init_sbp2_hba(&g_sbp2_hba, ring, host, reinterpret_cast<Sbp2DmaMem*>(mem.va), mem.pa)) {
         return nullptr;
     }
     return scsi::attach_scsi_disk(&g_sbp2_hba.base, ring);

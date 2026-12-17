@@ -28,7 +28,7 @@ In `krnl`, the kernel + HAL layer only **enumerates buses** and **enforces least
 
 ### Boot devices and isolated driver tests
 
-On PCI systems, `net-srv` binds every NIC and `blk-srv` up to two disk controllers they successfully probe. Each binding names the PCI address, service and owner PID. `detach eth1` in `/net/ctl` and `detach blk1` in `/dev/blk0.ctl` hand a device back; a disk that is open stays.
+On PCI systems, `net-srv` binds every NIC and `blk-srv` up to two disk controllers they successfully probe. Each binding names the PCI address, service and owner PID. `detach eth1` in `/net/ctl` and `detach blk1` in `/dev/blk0.ctl` hand a device back; a disk that is open stays, one that is not is written back first, its drive writes its own cache, and the controller is stopped before its DMA memory is freed. That works for AHCI, NVMe, IDE, VirtIO and SCSI adapters and for USB disks, not for FireWire disks and VirtIO disks that are not on a PCI bus. `scan` in either file looks again for everything that is not in use, also for what was detached; a disk gets the lowest free number.
 
 `devmgr` selects an unbound PCI function for `autospawn`. The isolated driver runs with `kCapServer` and obtains access to that function through its PID binding. When the owner exits, the kernel clears both the PID and the driver name. `pcitest` detaches the second NIC and the second AHCI disk for the isolated drivers. On a machine with only the boot controller, it leaves it running and skips the corresponding standalone probe.
 
@@ -56,7 +56,7 @@ Requests and control transfers are writes that wait for the reply. Bulk, interru
 | Device | Service | Controllers |
 |--------|---------|-------------|
 | HID keyboards, mice, tablets, touch screens, pens | `hid-srv` | UHCI, OHCI, EHCI, xHCI |
-| Mass storage with 512-byte sectors: Bulk-Only (`usb-msc`), USB Attached SCSI (`usb-uas`) | `blk-srv`, at boot only | UHCI, OHCI, EHCI, xHCI |
+| Mass storage with 512-byte sectors: Bulk-Only (`usb-msc`), USB Attached SCSI (`usb-uas`) | `blk-srv` | UHCI, OHCI, EHCI, xHCI |
 | Audio | `snd-srv`, started at boot when there is a PCI sound controller | UHCI, OHCI, xHCI |
 | Ethernet: CDC NCM (`usb-ncm`), CDC ECM (`usb-ecm`), RNDIS (`usb-rndis`) | `net-srv` | UHCI, OHCI, EHCI, xHCI |
 
@@ -64,7 +64,11 @@ A bulk pipe can have streams (`UsbPipe::streams`, xHCI only): every transfer nam
 
 `usb-uas` is preferred where a device offers both storage protocols. It splits a request into commands of up to 16 KiB and runs four of them at once through the SCSI core (`ScsiHba::exec_queue`). At SuperSpeed the tag of a command is its stream ID; UAS requires streams there, so without them the disk runs in Bulk-Only mode if it can. At high speed the device announces each data stage instead. Bridges that Linux reports to fail in UAS mode are listed in the driver and use Bulk-Only.
 
-A command without an answer for 20 s, or a failed transfer, ends all commands: the pipes are stopped and the logical unit is reset. If that fails, the interface setting is selected again and the reset repeated; after that the disk reports errors until the next boot. There is no reset of the USB port yet. Only LUN 0 is used.
+A command without an answer for 20 s, or a failed transfer, ends all commands: the pipes are stopped and the logical unit is reset. If that fails, the interface setting is selected again and the reset repeated, and at last the device is reset through its port. `usb-msc` goes from its Bulk-Only reset to the port directly. A disk that does not come back reports errors until it is plugged in again. Only LUN 0 is used.
+
+`UsbOp::kReset` (`usb::client_reset()`) resets a device through its root or hub port. It needs a claim, and nobody else may have one. Pipes end, interface settings go back to 0; the device keeps its id, address, configuration and claims. If its descriptors have changed it is removed and shows up as a new device.
+
+`blk-srv` takes every USB disk, also those plugged in later, as the lowest free `/dev/blk<n>` with its partitions `/dev/blk<n>p<m>` and their list `/dev/blk<n>.parts`. All disks share one cache; a disk is written back when its last descriptor is closed. When it is unplugged its paths end (`kUnserve`), open descriptors get errors, and the kernel log tells how much was not written. `echo detach blk2 > /dev/blk0.ctl` writes a disk back and gives it up before that; it returns when it is plugged in again or with `echo scan > /dev/blk0.ctl`. Bulk-Only disks are not told to write their own cache, since many sticks do not know that command. File systems are not mounted by themselves. `blk-srv` has one thread: while a new disk spins up, the others wait. A card reader without a card is looked at only once.
 
 `hid-srv` serves every HID interface of every device. `hid/core/hid_report.cc` parses the report descriptor and `hid/core/hid_input.cc` turns reports into events; neither depends on USB. A device without a usable descriptor runs in the boot protocol, described by a built-in descriptor.
 
@@ -128,6 +132,7 @@ To move device register I/O completely out of the HAL into standalone user-space
 - A descriptor without a fid (exact path without `kServeOpenNotify`, such as `/dev/cons`) goes on with the next server of
   the same path. While there are such descriptors, no server of another path takes the endpoint.
 - A descriptor with a fid (`kServePrefix`, `kServeOpenNotify`) ends with its server, as fids mean nothing to the next one.
+- A server can end one of its endpoints itself (`kUnserve`), for example that of an unplugged disk.
   Once there is one, reads and writes fail with `kErrReset`; closing it tells the new server nothing. Open the file again.
 - `kIpcRecvAny` hands out the messages of all endpoints of a server in the order of arrival. A read of one file thus
   sees what the same program wrote to another file of the server before, also when it did not wait for the write.

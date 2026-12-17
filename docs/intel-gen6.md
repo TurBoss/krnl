@@ -114,7 +114,8 @@ Bridge can do after Intel's manual, with the state of the driver, is in [intel-g
 Buffers with the hints target and scanout in a format of the plane (BGRA8, also sRGB) get X tiles from `color_layout`, 512 bytes x
 8 rows each. Other buffers stay linear for now. They are drawn to, sampled and copied as they are, without a copy in Y tiles.
 `tile_scanout` starts on, `set tile_scanout 0` makes new buffers linear. The firmware's framebuffer stays linear. The first buffer
-with `kGemFlagScanout` is placed there; while a program holds it, windows have two tiled buffers. `tiled=` in the status counts the
+with `kGemFlagScanout` is placed there, as `kDrmCapBoScanout` in the answer tells the client. On a machine with a
+console that is the terminal, for as long as it runs. Windows have two tiled buffers. `tiled=` in the status counts the
 buffers in tiles.
 
 Surface Pro 3, glgears at 2160x1440 with both buffers linear and in tiles: 194 and 330 frames per second, 60.0 each with vsync.
@@ -410,8 +411,12 @@ Haswell passes 140 tests that are skipped here. 54 ask for `GL_ARB_texture_cube_
 
 `caps_hook()` reports these for every Intel chip. Checked for Haswell and Sandy Bridge against the PRM, programs of the compiler
 in the EU simulator and the batches of host tests, not yet on hardware. The simulator ran votes in all graphics stages, helper
-invocations, derivatives and conversions for both chips. It ran compute programs of Sandy Bridge only, with votes and the exchange
-of floats; those of Haswell were compiled and validated.
+invocations, derivatives and conversions for both chips, and their compute programs with votes and the exchange of floats.
+
+The simulator runs all threads of a workgroup up to each barrier in a random order (`cs_test 60` and `75` of `tmp/xe-cg-test75`).
+It has shared memory, the fences before a barrier, scratch memory and raw images, also in the tiles of the native layout. On
+Haswell it has doubles and messages for bytes, too. 29 faults seeded in the compiler for Haswell were all found, the last one
+after a change of the test: a missing fence shows only in programs without storage buffers.
 
 - `kPipeFeat2GroupVote`: a thread is the group. That is 8 or 16 pixels or work items, and two vertices, also of
   evaluation shaders. Two control shader invocations. Two primitives in geometry shaders of Haswell, or one where a thread has
