@@ -2611,6 +2611,7 @@ bool blit_2d_do(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, uint3
     if (!d->ring_ready || w == 0u || h == 0u || pitch_px == 0u) return false;
     if (dst_vram_off >= d->base.vram_bytes || src_vram_off >= d->base.vram_bytes) return false;
     gcn_pipe_flush_rt(d);
+    if (d->blit_draw && gcn_blit_2d_draw(d, dst_vram_off, src_vram_off, pitch_px, dx, dy, sx, sy, w, h)) return true;
 
     const bool reverse = (dst_vram_off == src_vram_off && dy > sy);
     // Same-scanline right-shift overlap cannot be done safely with forward CP DMA
