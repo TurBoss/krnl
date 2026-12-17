@@ -442,7 +442,7 @@ bool setup_images(Device& d, const S::Module& ir, const P::Image* img, StageBind
             const uint64_t at = pool_va(d, im.tex.mem) + l.offset;
             a.skew = at & (raw - 1);
             const uint64_t size = (a.skew + texels * bytes + 3) & ~uint64_t{3};
-            if (size > 0x7fffffffu) return no(d, "image too large");
+            if (size > hw_caps(d).raw_range) return no(d, "image too large");
             HwSurf h;
             h.type = kSurftypeBuffer, h.pitch = 1, h.width = static_cast<uint32_t>(size), h.addr = at - a.skew;
             if (!s.images.push({bti, h, i.writes})) return no(d, "out of memory");

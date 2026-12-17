@@ -177,7 +177,8 @@ per command. Larger payloads corrupted terminal text on HD 3000. Wider rows use 
 - Stream output keeps its write offsets in registers, saved to memory after each draw.
 - Compute shaders run through the media pipeline (`render_compute.cc`): `MEDIA_VFE_STATE`, push constants by `MEDIA_CURBE_LOAD`,
   `GPGPU_WALKER`, shared memory in an L3 partition. Images are raw buffers (`HwCaps::raw_images`), as there are no typed
-  reads but of 32 bit formats; the program packs and unpacks the texels.
+  reads but of 32 bit formats; the program packs and unpacks the texels. Such a surface has at most 1 GiB
+  (`HwCaps::raw_range`, Haswell PRM, `RENDER_SURFACE_STATE`, Height). Sandy Bridge counts 16 bytes an entry, up to 2 GiB.
 - The counts of an indirect dispatch must not be 0 (Haswell PRM volume 7, "MMIO Registers for GPGPU Indirect Dispatch"). With
   0 x 5 x 5 groups the render engine of a Surface Pro 3 did not get done within minutes. A predicate skips such a walker.
 - All graphics stages read and write storage buffers and images (`HwCaps::storage_range`, `gfx_stores`), as compute shaders do.
