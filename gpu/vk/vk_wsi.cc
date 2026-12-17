@@ -180,10 +180,10 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateSwapchainKHR(VkDevice device, const VkSwa
         abi::DrmReq r{};
         r.width = ci->imageExtent.width, r.height = ci->imageExtent.height, r.bpp = 32;
         // video memory images flip to scanout; others are copied by kPresent
-        r.flags = abi::kGemFlagVram;
+        r.flags = abi::kGemFlagVram, r.x = image_use(ci->imageUsage) | abi::kTexUseTarget | abi::kTexUseScanout;
         img->gem = gem_create(r);
         if (!img->gem) {
-            r.flags = abi::kGemFlagShm;
+            r.flags = abi::kGemFlagShm, r.x = 0;
             img->gem = gem_create(r);
         }
         if (!img->gem) {

@@ -1262,6 +1262,7 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     const bool accelerated = (g.caps & (abi::kDrmCap3dAccel | abi::kDrmCapPipeHw)) != 0u;
     const bool direct = accelerated && !wide && (!double_buffer || (g.caps & abi::kDrmCapHwScanout));
     gc.flags = abi::kGemFlagVram | (direct ? abi::kGemFlagScanout : 0u);
+    gc.x = abi::kTexUseTarget | (direct || (g.caps & abi::kDrmCapHwScanout) ? abi::kTexUseScanout : 0u);
     abi::DrmResp r0{};
     if (drm_call(gc, &r0) && r0.handle != 0u) {
         g.bo[0] = g.bo[1] = r0.handle;
@@ -1279,7 +1280,7 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     abi::DrmReq zgc{};
     zgc.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
     zgc.flags = abi::kGemFlagVram | (z24 ? abi::kGemFlagDepth24S8 : abi::kGemFlagDepth);
-    zgc.width = g.width; zgc.height = g.height; zgc.bpp = z24 ? 32u : 16u;
+    zgc.width = g.width; zgc.height = g.height; zgc.bpp = z24 ? 32u : 16u; zgc.x = abi::kTexUseDepth;
     abi::DrmResp zr{};
     if (drm_call(zgc, &zr) && zr.handle != 0u) {
         g.z_bo = zr.handle;
@@ -1481,7 +1482,7 @@ static void ensure_z24s8() {
     abi::DrmReq zgc{};
     zgc.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
     zgc.flags = abi::kGemFlagVram | abi::kGemFlagDepth24S8;
-    zgc.width = g.width; zgc.height = g.height; zgc.bpp = 32u;
+    zgc.width = g.width; zgc.height = g.height; zgc.bpp = 32u; zgc.x = abi::kTexUseDepth;
     abi::DrmResp zr{};
     if (drm_call(zgc, &zr) && zr.handle != 0u) {
         if (g.z_bo != 0u) {
@@ -4454,7 +4455,7 @@ bool glint::tex_gem_alloc(GlTexture& tex, uint32_t w, uint32_t h, uint8_t want_f
         }
         abi::DrmReq tgc{};
         tgc.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
-        tgc.flags = abi::kGemFlagVram;
+        tgc.flags = abi::kGemFlagVram, tgc.x = abi::kTexUseSampled;
         if (want_fmt == 1u)      tgc.flags |= abi::kGemFlagFmtRgb565;
         else if (want_fmt == 2u) tgc.flags |= abi::kGemFlagFmtArgb4444;
         else if (want_fmt == 3u) tgc.flags |= abi::kGemFlagFmtArgb1555;

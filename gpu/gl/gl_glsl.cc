@@ -2312,7 +2312,7 @@ uint32_t absent_tex(uint32_t k, bool shadow, gpu::shader::TexRet ret) {
     uint32_t& h = S()->absent[k][kind];
     if (h) return h;
     abi::DrmReq r{};
-    r.flags = abi::kGemFlagTexture;
+    r.flags = abi::kGemFlagTexture, r.x = abi::kTexUseSampled;
     constexpr abi::PipeFmt kFmts[4] = {abi::PipeFmt::kB8G8R8A8Unorm, abi::PipeFmt::kZ24UnormS8Uint, abi::PipeFmt::kR8G8B8A8Sint,
                                        abi::PipeFmt::kR8G8B8A8Uint};
     r.fmt = static_cast<uint32_t>(kFmts[kind]);
@@ -5206,7 +5206,7 @@ uint32_t tex_image_store(const GlTexture& t, uint32_t level, uint32_t w, uint32_
     tex_image_drop(t.serial, level, face);
     const abi::PipeFmt fmt = tex_store_fmt(t);
     abi::DrmReq r{};
-    r.flags = abi::kGemFlagTexture;
+    r.flags = abi::kGemFlagTexture, r.x = abi::kTexUseSampled;
     r.width = w, r.height = h, r.fmt = static_cast<uint32_t>(fmt), r.levels = 1, r.depth = d;
     const abi::PipeTexTarget tgt = pipe_target(t.target);
     r.target = static_cast<uint32_t>(tgt == abi::PipeTexTarget::kCube ? abi::PipeTexTarget::k2D : tgt);
@@ -5269,7 +5269,7 @@ bool tex_pipe_alloc(GlTexture& t, uint32_t w, uint32_t h, uint32_t d) {
     while ((w >> levels) || (h >> levels) || (t.target == GL_TEXTURE_3D && (d >> levels))) ++levels;
     const abi::PipeFmt fmt = tex_pipe_fmt(t);
     abi::DrmReq r{};
-    r.flags = abi::kGemFlagTexture;
+    r.flags = abi::kGemFlagTexture, r.x = abi::kTexUseSampled;
     r.width = w, r.height = h, r.fmt = static_cast<uint32_t>(fmt), r.levels = levels, r.depth = d;
     r.target = static_cast<uint32_t>(pipe_target(t.target));
     t.pipe_handle = gem_create(r);
@@ -5308,7 +5308,7 @@ void tex_pipe_grow(GlTexture& t) {
     state_changed(kSgTexObj);
     flush_tris();
     abi::DrmReq r{};
-    r.flags = abi::kGemFlagTexture;
+    r.flags = abi::kGemFlagTexture, r.x = abi::kTexUseSampled;
     r.width = t.pipe_w, r.height = t.pipe_h, r.depth = t.pipe_d, r.levels = levels;
     r.fmt = static_cast<uint32_t>(t.pipe_fmt), r.target = static_cast<uint32_t>(pipe_target(t.target));
     const uint32_t h = gem_create(r);
@@ -5422,7 +5422,7 @@ void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32
             tex_pipe_free(t);
             const abi::PipeTexTarget tgt = pipe_target(t.target);
             abi::DrmReq r{};
-            r.flags = abi::kGemFlagTexture;
+            r.flags = abi::kGemFlagTexture, r.x = abi::kTexUseSampled;
             r.width = w, r.height = h, r.fmt = static_cast<uint32_t>(fmt);
             r.levels = levels, r.depth = dd, r.target = static_cast<uint32_t>(tgt);
             t.pipe_handle = gem_create(r);
@@ -5474,7 +5474,7 @@ bool glsl_tex_image_ms(GlTexture& t, uint32_t w, uint32_t h, uint32_t d, uint32_
     if (!w || !h || !d) return true;
     t.pipe_fmt = tex_pipe_fmt(t);
     abi::DrmReq r{};
-    r.flags = abi::kGemFlagTexture;
+    r.flags = abi::kGemFlagTexture, r.x = abi::kTexUseSampled | abi::kTexUseTarget;
     r.width = w, r.height = h, r.depth = d, r.levels = 1u, r.pitch = samples;
     r.fmt = static_cast<uint32_t>(t.pipe_fmt), r.target = static_cast<uint32_t>(pipe_target(t.target));
     t.pipe_handle = gem_create(r);
@@ -5575,7 +5575,8 @@ bool glsl_tex_view(GlTexture& t, GlTexture& v, const ViewRange& r) {
     while (t.shared && i < all.size() && all[i].handle != t.pipe_handle) ++i;
     if (!t.shared) {
         SharedImages s{t.pipe_handle, 1u, {}};
-        s.req.flags = abi::kGemFlagTexture, s.req.width = t.pipe_w, s.req.height = t.pipe_h, s.req.depth = t.pipe_d;
+        s.req.flags = abi::kGemFlagTexture, s.req.x = abi::kTexUseSampled | (t.samples > 1u ? abi::kTexUseTarget : 0u);
+        s.req.width = t.pipe_w, s.req.height = t.pipe_h, s.req.depth = t.pipe_d;
         s.req.levels = t.pipe_levels, s.req.pitch = t.samples, s.req.fmt = static_cast<uint32_t>(t.pipe_fmt);
         s.req.target = static_cast<uint32_t>(pipe_target(t.target));
         i = all.size();
@@ -5798,7 +5799,7 @@ void pix_variant_constants(ProgObj& src, ProgObj& p) {
 
 uint32_t image_tex(abi::PipeFmt fmt, uint32_t w, uint32_t h, const uint32_t* texels, uint32_t stride, uint32_t tw, uint32_t th) {
     abi::DrmReq r{};
-    r.flags = abi::kGemFlagTexture;
+    r.flags = abi::kGemFlagTexture, r.x = abi::kTexUseSampled;
     r.width = tw, r.height = th;
     r.fmt = static_cast<uint32_t>(fmt);
     r.levels = 1, r.depth = 1, r.target = static_cast<uint32_t>(abi::PipeTexTarget::k2D);

@@ -322,7 +322,8 @@ nothing), the rows of uploads and reads, and the firmware's framebuffer for text
   only after a switch that makes the engines wait for each other (see Blitter). It copies X tiles without one [L].
 - Storage images of both generations are raw buffers (`HwCaps::raw_images`), the program calculates the address. In tiles it
   has to calculate the tile address, too. Until then a texture that is bound as an image is the one case for a linear layout.
-  The driver does not know this when the texture is created, so it needs the conversion hook below.
+  With the usage hint `kTexUseStorage` it starts linear. As that is only a hint, the conversion hook below
+  stays necessary.
 
 ### Step 2: colour targets
 
@@ -400,8 +401,9 @@ Colour on Gen7.5 only:
   offset of Gen6 moves from `DSPLINOFF` to `DSPTILEOFF`. Flips stay a write of `DSPSURF`. All buffers of a chain have to have
   the same tiling; a change of `DSPCNTR` takes effect with the same `DSPSURF` write (to check on the Air).
 - The CPU sees such a buffer linear through a fence register. There are 16 on Gen6 and 32 on Gen7.5, for X and Y, not W, with
-  a pitch in multiples of 128 bytes, and only in the aperture [L]. So fences are for scanout buffers alone. All other CPU
-  access goes through staging. Memory outside the aperture (`system_copies`) cannot be drawn by the CPU.
+  a pitch in multiples of 128 bytes, and only in the aperture [L]. So fences are for plain colour buffers alone
+  (gpu-3d-interface.md). All other CPU access goes through staging. Memory outside the aperture (`system_copies`) cannot be
+  drawn by the CPU.
 - The framebuffer for text can stay linear at first. Later it gets a fence, as Apple's firmware does it.
 - **Address swizzling**: with two equal memory channels Linux lets GPU and display XOR address bits into bit 6 of tiled
   surfaces, 9 and 10 for X tiles, 9 for Y tiles (`TILECTL` 0x101000, `ARB_MODE` 0x4030, `DISP_ARB_CTL` 0x45000 bit 13). The
