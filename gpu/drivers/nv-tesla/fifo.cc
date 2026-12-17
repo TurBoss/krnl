@@ -203,7 +203,7 @@ bool ib_entry(Device& d, uint64_t va, uint32_t len) {
     Chan& c = d.chan;
     const Mmio& m = d.mmio;
     const uint32_t next = (c.gp_put + 1) & (c.gp_entries - 1);
-    if (!m.wait(2000 * kMsec, [&] { return m.rd(userd(d, kUserdGpGet)) != next; })) {
+    if (!wait_working(m, d.sys, 2000 * kMsec, [&] { return m.rd(userd(d, kUserdGpGet)) != next; })) {
         d.fail("fifo: gpfifo full timeout");
         accel_lost(d);
         return false;
@@ -287,7 +287,7 @@ bool fence_poll(Device& d, uint32_t seq, uint64_t timeout_ns) {
         return ok;
     };
     bool sampled = false;
-    uint64_t mark = chan_progress(d);
+    uint64_t mark = chan_progress(d), told = start;
     for (;;) {
         if (fence_done(d, seq)) return done(true);
         const uint64_t now = d.mmio.ns();
@@ -296,6 +296,7 @@ bool fence_poll(Device& d, uint32_t seq, uint64_t timeout_ns) {
             if (m == mark) return done(fence_done(d, seq));
             mark = m, end = now + timeout_ns;
         }
+        still_working(d.sys, now, told);
         if (!sampled && now - start > 1'000'000) {
             sampled = true;
             const uint32_t gr = d.mmio.rd(0x400700);

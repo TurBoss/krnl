@@ -1768,7 +1768,7 @@ bool report_wait(Device& d, uint32_t seq) {
     push_kick(d);
     // A lagging GPU that still advances is waited for; only 2 s without any progress count as a stall
     for (uint64_t mark = chan_progress(d), rep = abi::le32_to_cpu(*stage_report(d));;) {
-        if (d.mmio.wait(2000 * kMsec, done)) return true;
+        if (wait_working(d.mmio, d.sys, 2000 * kMsec, done)) return true;
         const uint64_t now = chan_progress(d), now_rep = abi::le32_to_cpu(*stage_report(d));
         if (now == mark && now_rep == rep) break;
         mark = now, rep = now_rep;

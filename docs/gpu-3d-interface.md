@@ -641,7 +641,9 @@ A reset takes all queued work of an engine, also that of other clients. Each cli
   resets in this query only.
 - Work that makes progress without end is stopped, too: on Intel one request has 10 s (`intel-common/hang.h`).
   Until then the server may wait and answer nobody. It tells the kernel that it works (`kReplyWorking`), so programs beside it
-  wait for up to 30 s instead of 5 s and lose no frame. A driver does that in its blocking waits, on Intel in `HangWatch::look()`.
+  wait for up to 30 s instead of 5 s and lose no frame. A driver does that in its blocking waits, on Intel in `HangWatch::look()`,
+  on amd-gcn in `gcn_poll()` and on NVIDIA in `wait_working()` (`nv-common/wait.h`), each at least once a second of waiting;
+  every wait keeps its own limit.
 - After three guilty resets (`kMaxGuilty`) of all opens of a process the server refuses all its commands with `kErrReset`
   and reports `kResetGpuDown` to it: a new Vulkan device fails with `VK_ERROR_DEVICE_LOST`, a GL context with reset
   notification is lost. Each open reports only its own guilty resets. Closing the device does not help, the count stays

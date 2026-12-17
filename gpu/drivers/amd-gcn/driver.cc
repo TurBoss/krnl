@@ -1465,17 +1465,13 @@ bool gcn_ring_wait_space(GcnDev* d, uint32_t dwords) {
     if (((rptr0 - d->ring_wptr - 1u) & kRingMaskDw) >= need) return true;
     // Commit any deferred packets so the CP can drain the ring and free space.
     if (d->ring_wptr != d->ring_committed_wptr) gcn_ring_commit(d);
-    for (uint32_t spin = 0; spin < 5000000u; ++spin) {
-        if ((spin & 63u) == 0u) gcn_hdp_flush(d);
-        const uint32_t rptr = abi::le32_to_cpu(wb[kWbRptrIdx]) & kRingMaskDw;
-        const uint32_t free_dw = (rptr - d->ring_wptr - 1u) & kRingMaskDw;
-        if (free_dw >= need) return true;
-        if ((spin & 4095u) == 4095u) {
-            const uint32_t mmio_rptr = r32(d, kRegCpRb0Rptr) & kRingMaskDw;
-            if (((mmio_rptr - d->ring_wptr - 1u) & kRingMaskDw) >= need) return true;
-        }
-        asm volatile("" ::: "memory");
-    }
+    if (gcn_poll(d, 5000000u, 63u, [&](uint32_t spin) {
+            const uint32_t rptr = abi::le32_to_cpu(wb[kWbRptrIdx]) & kRingMaskDw;
+            if (((rptr - d->ring_wptr - 1u) & kRingMaskDw) >= need) return true;
+            const uint32_t mmio_rptr = (spin & 4095u) == 4095u ? r32(d, kRegCpRb0Rptr) & kRingMaskDw : rptr;
+            return ((mmio_rptr - d->ring_wptr - 1u) & kRingMaskDw) >= need;
+        }))
+        return true;
     gcn_ring_disable(d, 's');
     return false;
 }
@@ -1531,6 +1527,11 @@ void gcn_ih_init(GcnDev* d) {
     d->ih_enabled = true;
 }
 
+uint64_t gcn_clock_us(const GcnDev* d) { return d->ring ? usr::clock_us(*d->ring) : 0u; }
+void gcn_still_working(const GcnDev* d) {
+    if (d->ring) usr::still_working(*d->ring);
+}
+
 void gcn_wait_idle(FbDev* self) {
     auto* d = reinterpret_cast<GcnDev*>(self);
     if (!d->ring_ready) {
@@ -1553,18 +1554,14 @@ void gcn_wait_idle(FbDev* self) {
 
     auto* wb = reinterpret_cast<volatile uint32_t*>(d->wb_va);
     // Low-latency poll on VRAM writeback fence (avoids 200ms+ kIrqWait stalls on lines without EOP IRQ)
-    for (uint32_t spin = 0; spin < 5000000u; ++spin) {
-        if ((spin & 31u) == 0u) gcn_hdp_flush(d);
-        if (abi::le32_to_cpu(wb[kWbFenceIdx]) >= seq) {
-            if (d->ih_enabled) gcn_ih_drain(d);
-            if (!d->vb_hold) d->vb_write_off = 0u;
-            d->last_desc_valid = false;
-            d->tc_dirty = true;
-            d->pipe_cb_dirty = false;
-            d->busy.clear(), d->untracked = false, d->tracked_work = d->ring_work, ++d->idles;
-            return;
-        }
-        asm volatile("" ::: "memory");
+    if (gcn_poll(d, 5000000u, 31u, [&](uint32_t) { return abi::le32_to_cpu(wb[kWbFenceIdx]) >= seq; })) {
+        if (d->ih_enabled) gcn_ih_drain(d);
+        if (!d->vb_hold) d->vb_write_off = 0u;
+        d->last_desc_valid = false;
+        d->tc_dirty = true;
+        d->pipe_cb_dirty = false;
+        d->busy.clear(), d->untracked = false, d->tracked_work = d->ring_work, ++d->idles;
+        return;
     }
     gcn_ring_disable(d, 'i');
 }

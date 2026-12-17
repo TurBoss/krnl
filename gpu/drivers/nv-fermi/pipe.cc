@@ -1592,7 +1592,7 @@ QueryState query_result(FbDev* self, P::Query* q, bool wait, uint64_t& value) {
             (void)fence_emit(d); // the reports' fence
         if (!wait) return push_kick(d), QueryState::kPending;
         if (!fence_wait(d, fence_emit(d))) return QueryState::kLost;
-        if (!d.mmio.wait(2000 * kMsec, collect)) return d.fail("pipe: query report timeout"), QueryState::kLost;
+        if (!wait_working(d.mmio, d.sys, 2000 * kMsec, collect)) return d.fail("pipe: query report timeout"), QueryState::kLost;
     }
     value = h->total;
     return QueryState::kReady;
