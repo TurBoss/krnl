@@ -11,23 +11,40 @@ namespace usr {
 namespace {
 
 abi::IoRing* g_heap_ring = nullptr;
+Mutex        g_heap_lock;
 heap::Tlsf   g_heap;
 size_t       g_heap_mapped = 0;
 
+class HeapGuard {
+    abi::IoRing* ring_ = heap_ring();
+
+public:
+    HeapGuard() { if (ring_) g_heap_lock.lock(*ring_); }
+    ~HeapGuard() { if (ring_) g_heap_lock.unlock(*ring_); }
+    HeapGuard(const HeapGuard&) = delete;
+    HeapGuard& operator=(const HeapGuard&) = delete;
+    abi::IoRing* ring() const { return ring_; }
+};
+
 // Each pool costs the task a VMA: grow by half the heap, at least 16 KiB. Heap pages are mapped
 // eagerly because kernel copies into user buffers do not fault in lazy pages.
-bool grow_heap(size_t n) {
-    if (!g_heap_ring) return false;
+bool grow_heap(abi::IoRing* ring, size_t n) {
+    if (!ring) return false;
     const size_t need = heap::Tlsf::pool_bytes_for(n);
     if (!need) return false;
     const size_t step = g_heap_mapped / 2u > 16384u ? g_heap_mapped / 2u : 16384u;
     const size_t exact = (need + 4095u) & ~static_cast<size_t>(4095u);
     size_t map_len = exact > step ? exact : (step + 4095u) & ~static_cast<size_t>(4095u);
-    void* mem = map_pages(*g_heap_ring, map_len);
-    if (!mem && map_len > exact) mem = map_pages(*g_heap_ring, map_len = exact);
+    void* mem = map_pages(*ring, map_len);
+    if (!mem && map_len > exact) mem = map_pages(*ring, map_len = exact);
     if (!mem || !g_heap.add_pool(mem, map_len)) return false;
     g_heap_mapped += map_len;
     return true;
+}
+
+void* allocate(const HeapGuard& g, size_t size) {
+    if (void* p = g_heap.alloc(size)) return p;
+    return grow_heap(g.ring(), size) ? g_heap.alloc(size) : nullptr;
 }
 
 } // namespace
@@ -37,13 +54,25 @@ void init_heap(abi::IoRing* ring) {
     if (!g_heap_ring) g_heap_ring = ring;
 }
 
-void* malloc(size_t size) {
-    if (size == 0) return nullptr;
-    if (void* p = g_heap.alloc(size)) return p;
-    return grow_heap(size) ? g_heap.alloc(size) : nullptr;
+[[gnu::weak]] abi::IoRing* heap_ring() { return g_heap_ring; }
+
+void heap_fork_begin() { if (abi::IoRing* r = heap_ring()) g_heap_lock.lock(*r); }
+void heap_fork_end(bool child) {
+    if (child) g_heap_lock.reset();
+    else if (abi::IoRing* r = heap_ring()) g_heap_lock.unlock(*r);
 }
 
-void free(void* ptr) { g_heap.release(ptr); }
+void* malloc(size_t size) {
+    if (size == 0) return nullptr;
+    const HeapGuard g;
+    return allocate(g, size);
+}
+
+void free(void* ptr) {
+    if (!ptr) return;
+    const HeapGuard g;
+    g_heap.release(ptr);
+}
 
 void* realloc(void* ptr, size_t size) {
     if (!ptr) return malloc(size);
@@ -51,17 +80,21 @@ void* realloc(void* ptr, size_t size) {
         free(ptr);
         return nullptr;
     }
+    const HeapGuard g;
     if (void* p = g_heap.resize(ptr, size)) return p;
     const size_t old = g_heap.usable(ptr);
     if (!old) return nullptr;
-    void* np = malloc(size);
+    void* np = allocate(g, size);
     if (!np) return nullptr;
     __builtin_memcpy(np, ptr, old < size ? old : size);
-    free(ptr);
+    g_heap.release(ptr);
     return np;
 }
 
-size_t usable_size(const void* ptr) { return g_heap.usable(ptr); }
+size_t usable_size(const void* ptr) {
+    const HeapGuard g;
+    return g_heap.usable(ptr);
+}
 
 size_t str_len(const char* s) {
     size_t n = 0;
