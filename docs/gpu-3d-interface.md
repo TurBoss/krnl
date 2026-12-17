@@ -149,7 +149,8 @@ In the IR:
 `lower_doubles()` (`gpu/core/shader/doubles.cc`) is a pass for backends: it leaves the operations that the hardware has and
 replaces the others. With native addition and multiplication, division and roots are Newton steps from a single
 precision start value on the mantissas alone: one and a correction for the quotient, two for the others. Without them
-everything is 32-bit code. That is large. These are the instructions of one operation on a register, thus on two doubles; a scalar backend needs about twice as many:
+everything is 32-bit code. That is large. These are the instructions of one operation on a register, thus on two doubles; a
+scalar backend needs about twice as many:
 
 | Operation | Integers | Add, mul, mad, compare, convert native |
 |---|---|---|
@@ -167,10 +168,11 @@ addition, 165 instead of 266 for a multiplication, 291 instead of 506 for `kDMad
 The multiplications in it have factors of 14 bits.
 
 The Newton steps need start values from `kRcp`, `kRsq` and `kSqrt` with a relative error of at most 2^-14. The results stay
-within 1.7 ulp then. For the quotient: the error e of the start value is at most 2^-14 + 2^-24 with the
-rounding of the divisor to a float. One step leaves e^2 < 2^-27.9 in the reciprocal and as much in the first quotient. The correction
-q + (n - d q) v multiplies both: 2^-55.9, or 0.14 ulp, next to the rounding. With 2^-13 the reciprocal is 3 ulp off and the roots 8, only division stays within its limit. Each
-backend with native addition and multiplication has to check its functions against this.
+within 1.7 ulp then. For the quotient: the error e of the start value is at most 2^-14 + 2^-24 with the rounding of the
+divisor to a float. One step leaves e^2 < 2^-27.9 in the reciprocal and as much in the first quotient. The correction
+q + (n - d q) v multiplies both: 2^-55.9, or 0.14 ulp, next to the rounding. With 2^-13 the reciprocal is 3 ulp off and the
+roots 8, only division stays within its limit. Each backend with native addition and multiplication has to check its functions
+against this.
 
 Denormal 32-bit floats may be kept or flushed to zero, GLSL and SPIR-V allow both and the IR does not choose. Sandy Bridge,
 Haswell and DG1 as we set it up flush them, the software pipe keeps them. No pass may depend on either. piglit's
