@@ -229,7 +229,8 @@ enum class GpuCmdOp : uint16_t {
     kFillRect     = 0x0001, // [hdr, dst_handle, x, y, w, h, rgb] (7 words)
     kBlit2d       = 0x0002, // [hdr, dst_handle, src_handle, dst_x, dst_y, src_x, src_y, w, h] (9 words)
     kBlitMono1bpp = 0x0003, // [hdr, dst_handle, x, y, w, h, fg_rgb, bg_rgb, packed_1bpp_bits...] (8+N words)
-    kPresent      = 0x0004, // [hdr, src_handle, x, y, w, h, (optional flags)] (6 or 7 words)
+    kPresent      = 0x0004, // [hdr, src_handle, x, y, w, h, (optional flags)] (6 or 7 words): shows this part of src at the
+                            //  same place (w, h 0: all); flips if it covers the screen and the display can show src
     kComposite    = 0x0005, // [hdr, dst, src (kPipeNone: solid colour), mask (kPipeNone), op (CompOp), flags (kComp*),
                             //  formats (fmts_2d), colour, clip x, y (i32), w, h, rectangles...], see "2D composition"
     kText         = 0x0006, // [hdr, dst, atlas, flags (kText*), formats (fmts_2d), clip x, y (i32), w, h,

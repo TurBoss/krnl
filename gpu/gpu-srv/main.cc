@@ -880,13 +880,14 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                 if (perm_denied) return abi::kErrPerm;
             } else if (resolve_surface(dev, arg(1), &src, cctx.client_pid, cctx.client_uid, &perm_denied)) {
                 const bool vsync = (words >= 7u) ? ((arg(6) & abi::kPageFlipFlagVsync) != 0u) : true;
-                if (flippable(dev, src) && set_scanout(dev, src.vram_off, vsync)) {
+                const uint32_t w = arg(4) ? arg(4) : src.width, h = arg(5) ? arg(5) : src.height;
+                // around a smaller rectangle the screen stays as it is
+                const bool whole = !arg(2) && !arg(3) && w >= dst.width && h >= dst.height;
+                if (whole && flippable(dev, src) && set_scanout(dev, src.vram_off, vsync)) {
                     ++g_flips;
                     note_shown(cctx, arg(1));
                 } else if (src.pixels != dst.pixels) {
                     ++g_copies;
-                    const uint32_t w = arg(4) ? arg(4) : src.width;
-                    const uint32_t h = arg(5) ? arg(5) : src.height;
                     gpusrv::BoView dv, sv;
                     if (gpusrv::bo_view(dev, abi::kDrmHandleScanout, cctx.client_pid, dv) &&
                         gpusrv::bo_view(dev, arg(1), cctx.client_pid, sv))

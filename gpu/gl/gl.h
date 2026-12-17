@@ -471,7 +471,7 @@ typedef struct __GLsync* GLsync;
 
 // Context lifecycle (krnl /dev/dri/card0 bridge)
 GLboolean   glCreateContextWithBuffering(GLboolean double_buffer);
-// Window of width x height pixels at the top left of the screen; 0 takes the screen size
+// Window of width x height pixels at the bottom left of the screen; 0 takes the screen size
 GLboolean   glCreateWindowContext(GLboolean double_buffer, GLsizei width, GLsizei height);
 // Before glCreateWindowContext: GL_FALSE asks for window colour buffers without alpha bits (default GL_TRUE)
 void        glWindowAlpha(GLboolean alpha);
@@ -484,6 +484,7 @@ bool        glCreateContext(void);
 void        glDestroyContext(void);
 void        glSwapBuffers(bool vsync = true);
 const char* glGetDriverName(void);
+// Size of the colour buffers, which is that of the screen or larger, not that of the window
 uint32_t    glGetWidth(void);
 uint32_t    glGetHeight(void);
 bool        glHasHw3d(void);
