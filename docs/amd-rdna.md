@@ -248,9 +248,15 @@ These are project regression tests. Khronos conformance has not been established
 
 ## pipe_draw backend (GFX11)
 
-[rdna_pipe3d.cc](../gpu/drivers/amd-rdna/rdna_pipe3d.cc) attaches the
-`pipe_draw` hooks on GFX11 once the private triangle probe passes; GFX10.3
-keeps the raster path for now. Memory offsets are then relative to the
+[rdna_pipe3d.cc](../gpu/drivers/amd-rdna/rdna_pipe3d.cc) provides the
+`pipe_draw` hooks on GFX11. GFX10.3 keeps the raster path for now. They are
+off by default: multisampled textures have no native layout yet, and on a
+`pipe_draw` device gpu-srv creates them only in the driver's layout, so GL
+and Vulkan multisample creates would fail. After the triangle probe passes
+(`gfx=triangle_ok`), `echo set pipe3d 1 > /dev/fb0/ctl` attaches the hooks
+and the VRAM window (`gfx=pipe_draw`); gpu-srv grows its VRAM heap to match.
+Switch before clients start: caps and layouts are read per open, and
+`set pipe3d 0` does not detach. Memory offsets are then relative to the
 front buffer (hardware mode, `host_address`). Shader objects carry a
 `ShaderBase` tag: compute programs stay in `rdna_pipe.cc`, graphics stages
 keep a variant cache. Pixel variants are keyed by `PixelKey`, vertex variants

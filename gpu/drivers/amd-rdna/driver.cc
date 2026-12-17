@@ -261,10 +261,7 @@ const char* start(Device& d, const Chip& chip, uint64_t visible, uint64_t front_
     attach_raster(d);
     // Expose only the gap between the front buffer and the lowest private
     // allocation. All BO offsets used by the server are relative to pixels.
-    if (d.base.pipe_raster || d.base.pipe_draw) {
-        d.base.vram_bytes = d.bytes - (reinterpret_cast<uintptr_t>(d.base.pixels) - d.vram);
-        d.base.tex_pitch_align = 256;
-    }
+    if (d.base.pipe_raster || d.base.pipe_draw) expose_vram(d);
     return nullptr;
 }
 
@@ -299,6 +296,11 @@ FbDev* probe(Device& d, abi::IoRing& ring, const abi::PciDevInfo& p, const Chip&
 }
 
 } // namespace
+
+void expose_vram(Device& d) {
+    d.base.vram_bytes = d.bytes - (reinterpret_cast<uintptr_t>(d.base.pixels) - d.vram);
+    d.base.tex_pitch_align = 256;
+}
 } // namespace rdna
 
 FbDev* probe_amd_rdna_pci(abi::IoRing& ring, const abi::PciDevInfo& p) {

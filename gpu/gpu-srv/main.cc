@@ -187,7 +187,7 @@ gpu::Vec<Retiring> g_retiring;
 uint32_t g_epoch = 0u;
 bool g_lost = false;
 constinit gpu::RangeHeap g_slab_heap;
-bool g_vram_heap_ready = false;
+uint64_t g_vram_heap_end = 0; // heap covers [fb_bytes, end); grows when a driver attaches more VRAM
 uint32_t g_tex_serial = 0;
 // An open of /dev/dri/card0 (kServeOpenNotify): its objects, state and losses. Forks of the opener use it too.
 struct DrmClientCtx {
@@ -1614,11 +1614,14 @@ static void lost_watch(fb::FbDev* dev) {
 // Also the driver's own allocations: no reaping here, hw_vram_free must not run inside the driver
 static bool vram_take(fb::FbDev* dev, uint64_t bytes, uint64_t align, uint64_t& off) {
     if (!dev->pixels) return false;
-    if (!g_vram_heap_ready) {
-        const uint64_t base = (dev->fb_bytes + 4095u) & ~uint64_t{4095};
-        const uint64_t total = vram_total(dev);
-        g_vram_heap_ready = true;
+    const uint64_t base = (dev->fb_bytes + 4095u) & ~uint64_t{4095}, total = vram_total(dev);
+    if (!g_vram_heap_end) {
+        g_vram_heap_end = base;
         if (total > base && !g_vram_heap.init(base, total - base)) return false;
+        g_vram_heap_end = total > base ? total : base;
+    } else if (const uint64_t more = total > g_vram_heap_end ? (total - g_vram_heap_end) & ~uint64_t{255} : 0) {
+        g_vram_heap.release(g_vram_heap_end, more);
+        g_vram_heap_end += more;
     }
     off = g_vram_heap.alloc(bytes, align);
     return off != 0;

@@ -109,6 +109,8 @@ const char* attach_compute(Device& d);
 void attach_raster(Device& d);
 // pipe_draw hooks with hardware-mode VRAM offsets; requires the graphics ring.
 void attach_pipe3d(Device& d);
+// Server-visible VRAM: the gap between the front buffer and the lowest private allocation.
+void expose_vram(Device& d);
 gpu::pipe::Shader* graphics_create(Device& d, const gpu::shader::Module& ir);
 void graphics_destroy(gpu::pipe::Shader* sh);
 // Hardware mode passes VRAM offsets relative to pixels; host addresses otherwise.
