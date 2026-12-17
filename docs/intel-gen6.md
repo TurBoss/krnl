@@ -17,6 +17,10 @@ Bridge can do after Intel's manual, with the state of the driver, is in [intel-g
 - BAR0: registers in the lower half, GTT entries (32 bits each) in the upper half. BAR2: CPU aperture, 256 MiB here.
 - `FbDev::pixels` starts at the firmware framebuffer, whose entries stay. Behind it the aperture maps the rest of
   stolen memory and then system memory, at most an eighth of it.
+- A BO the pool has no room for gets system pages of its own behind the aperture (`hw_sys_take`), and the system has them back
+  when it is closed and the GPU is done with it. The limits are free memory, `sys_limit` and the free range of the GTT. The
+  entries are cached, as those of shared buffers. Such a BO is linear; what a plane, the cursor or a fence register reads stays in
+  the pool. Run on Haswell only; host test for both generations: `gpu/drivers/intel-gen6/test/run_sysmem.sh`.
 - Pool entries are uncached: the display does not see the last level cache. The pages are flushed from the CPU caches
   first, as dirty lines would overwrite them later.
 - All entries that nobody has allocated point to one zeroed scratch page, after the start and again when memory is freed,
@@ -330,8 +334,22 @@ The warnings are `gl-2.1-point-smooth` and `ext_transform_feedback/tessellation`
 fans. The latter test warns by design: the order in which decomposed primitives are recorded is not defined.
 
 `arb_texture_multisample-large-float-texture` takes the largest texture that can be created, 128 MB here, and adds a target of
-8 to 64 MB for each of its 4 to 16 samples or layers without freeing any: 256 to 384 MB. The pool is the 256 MB aperture. A larger
-pool does not help, as the first texture grows with it; this needs buffers that are bound on demand.
+8 to 64 MB for each of its 4 to 16 samples or layers without freeing any: 256 to 384 MB. The pool is the 256 MB aperture. More
+memory does not help, as the first texture grows with it: with BOs in system memory the Surface creates 1 GiB, and the targets
+of 64 or 128 MiB behind it then reach `sys_limit`, 1344 MiB of the 2 GiB GTT. It passes with sizes that fit, such as `--width 2048
+--height 2048 --samples 8`. The default size needs buffers that are bound on demand.
+
+With BOs in system memory these pass on the Surface, commit 109649f5: `texturing-large-tex` (28 s, 105 s before colour buffers had
+native tiles), `arb_texture_multisample-teximage-3d-multisample`, `arb_texture_buffer_object-max-size` and
+`-texture-buffer-size-clamp`. All 477 multisample and texture buffer tests but `large-float-texture`: 301 pass, 176 skip. glsuite:
+189 passed, vksuite: 3783 checks, 0 failures.
+
+A client with 512 MiB of render targets, killed ten times while it drew, left the same number of free pages each time. The pages of
+a dead client go back with the next allocation after its work, not at once.
+
+Open: that client's blits of 2048×2048 RGBA32F take 13.2 ms each, the ring holds about 2000 of them, and the GPU finishes them
+although the client is dead. The first allocation of the next client, which is cleared, then waited 26 to 28 s in `gpu_idle()`, and
+gpu-srv answered nobody meanwhile. The server has no limit for the time of the work that one client may queue.
 
 ## 3D on Sandy Bridge (`render_state60.cc`)
 

@@ -43,10 +43,11 @@ struct GttRange {
     uint64_t at, end;
 };
 
-// Pages of a shared buffer: pool offset, behind the pool
+// Pages of a shared buffer, or of a BO the pool had no room for: pool offset, behind the pool
 struct SysMap {
     uint64_t off, size;
     uint8_t* cpu;
+    uint32_t handle; // of the driver's own pages, 0 = shared
 };
 
 struct Device;
