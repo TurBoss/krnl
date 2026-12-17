@@ -1,10 +1,9 @@
-// RISC-V 64-bit QEMU virt HAL (PLIC, 16550 UART, Goldfish RTC, Sv39, PCIe)
+// RISC-V 64-bit HAL for all boards (SBI, PLIC, 16550 UART, Sv39/Sv48, PCIe ECAM); see platform.h for the board
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "hal/hal.h"
-#include "hal/fdt.h"
-#include "abi/endian.h"
+#include "platform.h"
 #include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
 #include "../../common/fdt_cpus.h"
@@ -20,13 +19,6 @@ void hal_secondary_start();
 }
 
 namespace {
-
-constexpr uintptr_t kUartBase = 0x10000000;
-constexpr uintptr_t kUartThr = kUartBase + 0x00;
-constexpr uintptr_t kUartLsr = kUartBase + 0x05;
-constexpr uint8_t kUartLsrThre = 1u << 5;
-
-constexpr uint64_t kQemuVirtTimerHz = 10'000'000ULL;
 
 constexpr uint64_t kPteV = 1ULL << 0;
 constexpr uint64_t kPteR = 1ULL << 1;
@@ -48,9 +40,6 @@ constexpr uint64_t kScauseSTimer = kScauseInterrupt | 5ULL;
 constexpr uint64_t kScauseSExt = kScauseInterrupt | 9ULL;
 constexpr uint64_t kScauseUmodeEcall = 8ULL;
 
-constexpr uintptr_t kPlicBase = 0x0c000000;
-constexpr uint32_t kUartIrq = 10;
-
 constexpr uintptr_t kUserVirtBase = 0x0000001000000000ULL; // L2[64] (64 GiB)
 constexpr size_t    kUserVirtSize = 1024ULL * 1024 * 1024; // 1 GiB per-process VA space (dynamic Sv39 L0 PTs)
 constexpr size_t    kDevL2First   = 65;                    // Device-mapping window (PCI BARs) after the user window
@@ -58,13 +47,7 @@ constexpr size_t    kDevL2Count   = 16;                    // 16 GiB, L1/L0 tabl
 constexpr uintptr_t kDevVirtBase  = kUserVirtBase + kUserVirtSize;
 constexpr size_t    kDevVirtSize  = kDevL2Count * (1ULL << 30);
 
-uintptr_t g_uart_base = kUartBase;
-uint32_t g_uart_irq = kUartIrq;
-uintptr_t g_plic_base = kPlicBase;
-uint32_t g_plic_irqs = 63;
-uint32_t g_ecam_buses = 256;
-uintptr_t g_ecam_base = 0x30000000ULL;
-uintptr_t g_virtio_mmio_base = 0x10001000ULL;
+riscv::Platform g_hw;
 uint64_t g_kernel_satp = 0;
 
 struct TrapFrame;
@@ -107,7 +90,7 @@ inline Cpu& this_cpu() {
 
 hal::CpuId current_cpu_id() { return this_cpu().id; }
 
-// Shared kernel L1 table (covers [0x80000000, 0xc0000000) with 2 MiB supervisor-only pages).
+// Shared kernel L1 table (covers the first GiB of RAM with 2 MiB supervisor-only pages).
 // All RAM is mapped from g_direct_base on; the identity map stays for the kernel image and devices.
 constexpr uint64_t kIdentityMax = 64ULL << 30;
 constexpr uint64_t kSatpModeSv48 = 9ULL << 60;
@@ -134,95 +117,57 @@ uint32_t g_asid_bits = 0; // satp.ASID width; IDs double as ASIDs when non-zero
 hal::MemMap g_mem{64ULL << 30};
 hal::BootModule g_boot_modules[hal::kMaxBootModules];
 
+uintptr_t plic_enable_word(uint32_t irq) { return g_hw.plic_base + 0x2000 + g_hw.plic_context * 0x80 + (irq / 32) * 4; }
+uintptr_t plic_context_regs() { return g_hw.plic_base + 0x200000 + g_hw.plic_context * 0x1000; } // threshold, claim
+
 bool irq_enable(hal::IrqId irq) {
-    if (irq == 0 || irq > g_plic_irqs) return false;
-    const uintptr_t ctx = 2u * g_cpu[0].hw_id + 1u;
-    *reinterpret_cast<volatile uint32_t*>(g_plic_base + irq * 4) = 1;
-    volatile uint32_t* en = reinterpret_cast<volatile uint32_t*>(g_plic_base + 0x2000 + ctx * 0x80 + (irq / 32) * 4);
-    *en |= (1u << (irq % 32));
-    *reinterpret_cast<volatile uint32_t*>(g_plic_base + 0x200000 + ctx * 0x1000) = 0;
+    if (irq == 0 || irq > g_hw.plic_irqs) return false;
+    *reinterpret_cast<volatile uint32_t*>(g_hw.plic_base + irq * 4) = 1;
+    *reinterpret_cast<volatile uint32_t*>(plic_enable_word(irq)) |= (1u << (irq % 32));
+    *reinterpret_cast<volatile uint32_t*>(plic_context_regs()) = 0;
     return true;
 }
 
-hal::PhysAddr probe_virtio_mmio(uint32_t want_dev_id) {
-    for (uint32_t i = 0; i < 8; ++i) {
-        const uintptr_t base = g_virtio_mmio_base + static_cast<uintptr_t>(i) * 0x1000ULL;
-        const uint32_t magic = *reinterpret_cast<volatile uint32_t*>(base + 0x00);
-        const uint32_t dev_id = *reinterpret_cast<volatile uint32_t*>(base + 0x08);
-        if (magic == 0x74726976u && dev_id == want_dev_id) {
-            return static_cast<hal::PhysAddr>(base);
-        }
-    }
-    return 0;
-}
-
-void discover_dtb(uintptr_t dtb_addr) {
+// Finds the devices and the RAM, less what the firmware, the kernel image and the device tree take.
+void discover(uint64_t hart_id, uintptr_t dtb_addr) {
+    g_hw = riscv::kBoard.defaults;
     g_mem.clear();
-    // RAM up to the image end, rounded to the 2 MiB kernel mapping granule, stays reserved.
-    const uintptr_t reserved_end = (reinterpret_cast<uintptr_t>(_kernel_end) + 0x1FFFFFu) & ~uintptr_t{0x1FFFFF};
+    // Up to the image end, rounded to the 2 MiB kernel mapping granule.
+    const uintptr_t image_end = (reinterpret_cast<uintptr_t>(_kernel_end) + 0x1FFFFFu) & ~uintptr_t{0x1FFFFF};
 
     hal::fdt::FdtView fdt;
-    if (hal::fdt::FdtView::parse(dtb_addr, fdt)) {
-        bool found_virtio = false;
-        fdt.walk([&](const hal::fdt::Node& n) {
-            if (!n.is_okay()) return;
-            if ((n.device_type && hal::fdt::detail::str_eq(n.device_type, "memory")) ||
-                (n.depth == 1 && hal::fdt::detail::str_starts_with(n.name, "memory"))) {
-                for (size_t i = 0; i < n.reg_count(); ++i) {
-                    uint64_t base = 0, size = 0;
-                    if (!n.get_reg(i, base, size) || size == 0) continue;
-                    const uint64_t end = base + size;
-                    if (end > reserved_end) {
-                        const uint64_t usable_base = base < reserved_end ? reserved_end : base;
-                        g_mem.add(usable_base, end - usable_base);
-                    }
-                }
-            } else if (n.has_compatible("ns16550a") || n.has_compatible("ns16550")) {
-                uint64_t addr = 0, sz = 0;
-                if (n.get_reg(0, addr, sz) && addr != 0) g_uart_base = static_cast<uintptr_t>(addr);
-                uint32_t irq = 0;
-                if (n.first_irq(irq) && irq != 0) g_uart_irq = irq;
-            } else if (n.has_compatible("riscv,plic0") || n.has_compatible("sifive,plic-1.0.0")) {
-                uint64_t addr = 0, sz = 0;
-                if (n.get_reg(0, addr, sz) && addr != 0) g_plic_base = static_cast<uintptr_t>(addr);
-                if (n.irq_count != 0) g_plic_irqs = n.irq_count < 1023u ? n.irq_count : 1023u;
-            } else if (n.has_compatible("pci-host-ecam-generic")) {
-                uint64_t addr = 0, sz = 0;
-                if (n.get_reg(0, addr, sz) && addr != 0) {
-                    g_ecam_base = static_cast<uintptr_t>(addr);
-                    if ((sz >> 20) != 0 && (sz >> 20) < 256) g_ecam_buses = static_cast<uint32_t>(sz >> 20);
-                }
-            } else if (n.has_compatible("virtio,mmio")) {
-                uint64_t addr = 0, sz = 0;
-                if (n.get_reg(0, addr, sz) && addr != 0) {
-                    if (!found_virtio || static_cast<uintptr_t>(addr) < g_virtio_mmio_base) {
-                        g_virtio_mmio_base = static_cast<uintptr_t>(addr);
-                        found_virtio = true;
-                    }
-                }
-            }
-        });
-        // The kernel keeps reading the tree, which firmware places in RAM.
-        g_mem.reserve(dtb_addr, fdt.header().totalsize);
+    const bool described = hal::fdt::FdtView::parse(dtb_addr, fdt);
+    if (described) {
+        riscv::read_platform(fdt, hart_id, g_hw, riscv::kBoard.node,
+                             [](uint64_t base, uint64_t size) { g_mem.add(base, size); });
     }
-
     if (g_mem.count() == 0) {
-        g_mem.add(reserved_end, 64 * 1024 * 1024);
+        g_hw.ram_end = image_end + 64 * 1024 * 1024;
+        g_mem.add(image_end, 64 * 1024 * 1024);
     }
+    g_mem.reserve(g_hw.ram_base, image_end - g_hw.ram_base);
+    if (!described) return;
+    g_mem.reserve(dtb_addr, fdt.header().totalsize); // the kernel keeps reading it
+    fdt.for_each_reserved([](uint64_t base, uint64_t size) { g_mem.reserve(base, size); });
 }
 
-inline uint8_t mmio_read8(uintptr_t addr) {
-    return *reinterpret_cast<volatile uint8_t*>(addr);
+uint32_t uart_read(uint32_t reg) {
+    const uintptr_t at = g_hw.uart.base + (static_cast<uintptr_t>(reg) << g_hw.uart.shift);
+    return g_hw.uart.width == 4 ? *reinterpret_cast<volatile uint32_t*>(at) : *reinterpret_cast<volatile uint8_t*>(at);
 }
 
-inline void mmio_write8(uintptr_t addr, uint8_t val) {
-    *reinterpret_cast<volatile uint8_t*>(addr) = val;
+void uart_write(uint32_t reg, uint8_t val) {
+    const uintptr_t at = g_hw.uart.base + (static_cast<uintptr_t>(reg) << g_hw.uart.shift);
+    if (g_hw.uart.width == 4) *reinterpret_cast<volatile uint32_t*>(at) = val;
+    else *reinterpret_cast<volatile uint8_t*>(at) = val;
 }
 
 void uart_putc_raw(char c) {
-    while ((mmio_read8(kUartLsr) & kUartLsrThre) == 0) {
+    constexpr uint32_t kThr = 0, kLsr = 5, kLsrThre = 1u << 5;
+    // Bounded, so that a UART that does not answer cannot stop the boot.
+    for (uint32_t i = 0; i < 1000000u && (uart_read(kLsr) & kLsrThre) == 0; ++i) {
     }
-    mmio_write8(kUartThr, static_cast<uint8_t>(c));
+    uart_write(kThr, static_cast<uint8_t>(c));
 }
 
 void console_putc(char c) {
@@ -252,22 +197,20 @@ uint64_t make_pte(uintptr_t phys, uint64_t flags) {
 }
 
 constexpr uint64_t kPteG = 1ULL << 5; // Global mapping (preserved across ASID switches)
-constexpr uint64_t kRamBase = 0x80000000ULL, kMega = 0x200000ULL, kGiga = 1ULL << 30;
+constexpr uint64_t kMega = 0x200000ULL, kGiga = 1ULL << 30;
 constexpr uint64_t kRamPte = kPteV | kPteR | kPteW | kPteX | kPteG | kPteA | kPteD; // supervisor only
-uint64_t g_ram_end = kRamBase; // end of the identity-mapped RAM
+uint64_t g_ram_end = 0; // end of the identity-mapped RAM
 
 // Identity-maps the RAM the device tree describes, up to the user window at 64 GiB.
 void map_ram() {
-    uint64_t end = kRamBase;
-    for (const hal::MemRegion& r : g_mem)
-        if (r.size != 0 && r.base + r.size > end) end = r.base + r.size;
-    if (end > kIdentityMax) end = kIdentityMax;
+    const uint64_t end = g_hw.ram_end < kIdentityMax ? g_hw.ram_end : kIdentityMax;
+    const uint64_t first = g_hw.ram_base & ~(kGiga - 1u), usable = g_hw.ram_base + riscv::kBoard.firmware_size;
     g_ram_end = end;
-    g_kern_l2[2] = make_pte(reinterpret_cast<uintptr_t>(g_kern_l1), kPteV);
-    for (size_t i = 2; i < 512 && kRamBase + i * kMega < end; ++i) { // OpenSBI is below the kernel
-        g_kern_l1[i] = make_pte(kRamBase + i * kMega, kRamPte);
+    g_kern_l2[first >> 30] = make_pte(reinterpret_cast<uintptr_t>(g_kern_l1), kPteV);
+    for (size_t i = 0; i < 512 && first + i * kMega < end; ++i) {
+        if (first + i * kMega >= usable) g_kern_l1[i] = make_pte(first + i * kMega, kRamPte);
     }
-    for (uint64_t pa = kRamBase + kGiga; pa < end; pa += kGiga) {
+    for (uint64_t pa = first + kGiga; pa < end; pa += kGiga) {
         if (end - pa >= kGiga) {
             g_kern_l2[pa >> 30] = make_pte(pa, kRamPte);
             continue;
@@ -644,15 +587,6 @@ void fpu_restore(const uint8_t* p) {
         : "memory");
 }
 
-uint64_t rtc_read_epoch() {
-    // QEMU virt Goldfish RTC at 0x101000: TIME_LOW (+0x00) latches TIME_HIGH (+0x04), in nanoseconds.
-    constexpr uintptr_t kGoldfishRtc = 0x101000UL;
-    const uint32_t lo = *reinterpret_cast<const volatile uint32_t*>(kGoldfishRtc + 0x00);
-    const uint32_t hi = *reinterpret_cast<const volatile uint32_t*>(kGoldfishRtc + 0x04);
-    const uint64_t ns = (static_cast<uint64_t>(hi) << 32) | lo, sec = ns / 1000000000ULL;
-    return (sec >= 1577836800ULL) ? sec : 1767225600ULL;
-}
-
 void register_callbacks(const hal::KernelCallbacks* callbacks) {
     g_callbacks = callbacks;
     // ASID 0 belongs to the kernel; without ASIDs every switch flushes.
@@ -768,8 +702,8 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
 }
 
 uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset) {
-    if (bus >= g_ecam_buses || slot >= 32 || func >= 8 || offset >= 0x1000u) return 0xFFFFFFFFu;
-    const uintptr_t addr = g_ecam_base | (static_cast<uintptr_t>(bus) << 20) |
+    if (bus >= g_hw.ecam_buses || slot >= 32 || func >= 8 || offset >= 0x1000u) return 0xFFFFFFFFu;
+    const uintptr_t addr = g_hw.ecam_base | (static_cast<uintptr_t>(bus) << 20) |
                            (static_cast<uintptr_t>(slot) << 15) |
                            (static_cast<uintptr_t>(func) << 12) |
                            (static_cast<uintptr_t>(offset) & 0xFFCu);
@@ -777,8 +711,8 @@ uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset) {
 }
 
 void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset, uint32_t val) {
-    if (bus >= g_ecam_buses || slot >= 32 || func >= 8 || offset >= 0x1000u) return;
-    const uintptr_t addr = g_ecam_base | (static_cast<uintptr_t>(bus) << 20) |
+    if (bus >= g_hw.ecam_buses || slot >= 32 || func >= 8 || offset >= 0x1000u) return;
+    const uintptr_t addr = g_hw.ecam_base | (static_cast<uintptr_t>(bus) << 20) |
                            (static_cast<uintptr_t>(slot) << 15) |
                            (static_cast<uintptr_t>(func) << 12) |
                            (static_cast<uintptr_t>(offset) & 0xFFCu);
@@ -851,13 +785,11 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
     }
 
     if (frame->scause == kScauseSExt) {
-        const uintptr_t ctx = 2u * g_cpu[0].hw_id + 1u;
-        volatile uint32_t* claim = reinterpret_cast<volatile uint32_t*>(g_plic_base + 0x200000 + ctx * 0x1000 + 4);
+        auto* claim = reinterpret_cast<volatile uint32_t*>(plic_context_regs() + 4);
         const uint32_t irq = *claim;
         if (irq != 0) {
             // Mask level-triggered IRQ until user driver clears device & calls kIrqWait.
-            volatile uint32_t* en = reinterpret_cast<volatile uint32_t*>(g_plic_base + 0x2000 + ctx * 0x80 + (irq / 32) * 4);
-            *en &= ~(1u << (irq % 32));
+            *reinterpret_cast<volatile uint32_t*>(plic_enable_word(irq)) &= ~(1u << (irq % 32));
         }
         *claim = irq; // before the callback, which may switch to another task
         if (irq != 0 && g_callbacks && g_callbacks->on_irq) g_callbacks->on_irq(irq);
@@ -921,7 +853,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
     init_cpu_record(g_cpu[0], 0, hart_id);
     asm volatile("mv tp, %0" : : "r"(&g_cpu[0]));
 
-    discover_dtb(dtb_addr);
+    discover(hart_id, dtb_addr);
     init_mmu();
     init_cpu_records(phys_ptr(dtb_addr)); // may be beyond the identity map
 
@@ -936,7 +868,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .console_write_screen = nullptr,
         .timer_now = timer_now,
         .timer_set_next = timer_set_next,
-        .rtc_read_epoch = rtc_read_epoch,
+        .rtc_read_epoch = riscv::kBoard.rtc_secs,
         .register_callbacks = register_callbacks,
         .irq_enable = irq_enable,
         .aspace_create = aspace_create,
@@ -969,27 +901,18 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .halt = halt,
         .shutdown = shutdown,
         .aspace_query_page = aspace_query_page,
-        .rtc_unix_secs = []() -> uint64_t {
-            // Goldfish RTC at 0x00101000 on QEMU riscv64 virt (TIME_LOW + TIME_HIGH ns)
-            const uint32_t lo = *reinterpret_cast<volatile uint32_t*>(0x00101000ULL);
-            const uint32_t hi = *reinterpret_cast<volatile uint32_t*>(0x00101004ULL);
-            return ((static_cast<uint64_t>(hi) << 32) | lo) / 1000000000ULL;
-        },
+        .rtc_unix_secs = riscv::kBoard.rtc_secs,
         .wait_for_interrupt = wait_for_interrupt,
         .cpu_topology = cpu_topology,
     };
 
-    const hal::PhysAddr blk_phys = probe_virtio_mmio(2), net_phys = probe_virtio_mmio(1);
-    const uint32_t blk_irq = blk_phys ? static_cast<uint32_t>(1 + ((blk_phys - 0x10001000ULL) / 0x1000ULL)) : 0;
-    const uint32_t net_irq = net_phys ? static_cast<uint32_t>(1 + ((net_phys - 0x10001000ULL) / 0x1000ULL)) : 0;
-
-    const hal::BootInfo boot{
+    hal::BootInfo boot{
         .abi_version = hal::kAbiVersion,
         .word_bits = static_cast<uint32_t>(sizeof(hal::Word) * 8),
         .boot_cpu_id = 0,
         .page_size = 4096,
         .platform_blob = static_cast<hal::PhysAddr>(dtb_addr),
-        .timer_freq_hz = kQemuVirtTimerHz,
+        .timer_freq_hz = g_hw.timer_hz,
         .user_vbase = kUserVirtBase,
         .user_vsize = kUserVirtSize,
         .mem_regions = g_mem.begin(),
@@ -997,25 +920,27 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .modules = g_boot_modules,
         .module_count = mod_count,
         .cpu_count = g_cpu.count(),
-        .console_kind = 1, // kConsole16550Mmio
+        .console_kind = g_hw.uart.console_kind(),
         .console_io_port = 0,
-        .console_irq = g_uart_irq,
+        .console_irq = g_hw.uart.irq,
         .reserved_pad = 0,
-        .console_phys = g_uart_base,
-        .blk_mmio_phys = blk_phys,
-        .net_mmio_phys = net_phys,
+        .console_phys = g_hw.uart.base,
+        .blk_mmio_phys = 0,
+        .net_mmio_phys = 0,
         .blk_io_port = 0,
         .net_io_port = 0,
-        .blk_irq = blk_irq,
-        .net_irq = net_irq,
+        .blk_irq = 0,
+        .net_irq = 0,
         .arch_name = "riscv64",
-        .platform_name = "qemu-virt",
+        .platform_name = riscv::kBoard.name,
         .dev_vbase = kDevVirtBase,
         .dev_vsize = kDevVirtSize,
         .phys_map_base = g_direct_base,
         .cmdline = hal::fdt::bootargs(phys_ptr(dtb_addr)),
     };
 
-    asm volatile("csrw scounteren, %0" : : "r"(2UL));
+    if (riscv::kBoard.devices) riscv::kBoard.devices(boot);
+
+    asm volatile("csrw scounteren, %0" : : "r"(2UL)); // programs may read the timer
     kern_main(ops, boot);
 }

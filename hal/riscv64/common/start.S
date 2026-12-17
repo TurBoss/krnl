@@ -1,4 +1,4 @@
-/* RISC-V 64-bit QEMU virt S-mode boot entry and Sv39 setup */
+/* RISC-V 64-bit S-mode boot entry */
 /* Copyright (C) 2026 René Rebe <rene@exactco.de> */
 /* SPDX-License-Identifier: GPL-2.0-only */
 

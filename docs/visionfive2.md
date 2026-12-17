@@ -3,8 +3,19 @@
 Copyright (C) 2026 René Rebe <rene@exactco.de>
 SPDX-License-Identifier: GPL-2.0-only
 
-`hal/riscv64/visionfive2/` is the first board port beyond QEMU `virt`. It brings up the
-microkernel, user space, SMP and the real-time scheduler on the 4× SiFive U74 cores.
+The first board port beyond QEMU `virt`. It brings up the microkernel, user space, SMP and
+the real-time scheduler on the 4× SiFive U74 cores.
+
+## Shared HAL
+
+All RISC-V boards use `hal/riscv64/common/`: boot entry, traps, linker script, page tables,
+SBI, PLIC, UART and PCIe ECAM. `platform.h` reads the board from the device tree: RAM, timer
+frequency, the 16550 compatible UART with `reg-shift` and `reg-io-width`, and the PLIC with
+the supervisor context of the boot hart from `interrupts-extended`. A board adds
+
+- `hal/riscv64/<board>/board.cc`: name, values for a missing device tree, and devices only it
+  has, such as the VirtIO slots and the Goldfish RTC of QEMU,
+- its link address `KRNL_BASE` in the `Makefile`.
 
 ## Hardware
 
@@ -28,8 +39,9 @@ Outputs:
 - `build/riscv64-visionfive2/krnl.elf` — linked at `0x48000000`
 - `build/riscv64-visionfive2/krnl.bin` — flat kernel image
 - `build/riscv64-visionfive2/visionfive2.dtb` — board device tree, built with `dtc` from the
-  vendored mainline JH7110 sources in `hal/riscv64/visionfive2/dts/` (the wrapper sets the
-  memory node to the 8 GiB VisionFive 2; adjust it for 2/4 GiB boards)
+  vendored mainline JH7110 sources in `hal/riscv64/visionfive2/dts/`, so the build needs no
+  Linux tree. The memory node says 8 GiB; U-Boot is expected to enter the real size. Compare
+  `usable_kib` in the boot log on 2 and 4 GiB boards, and adjust `visionfive2.dts` if it is wrong
 - `build/riscv64-visionfive2/vf2.itb` — U-Boot FIT image with kernel (`load`/`entry`
   `0x48000000`) and FDT (`load` `0x46000000`), built by `scripts/mkfit.py` from
   `scripts/vf2.its.in` with `dtc`
@@ -61,8 +73,10 @@ everything from `0x40000000` through the aligned kernel end plus the DTB and any
 
 ## What the HAL does
 
-- Parses the device tree with `include/hal/fdt.h`: memory ranges, `timebase-frequency`,
-  DW-APB UART and PLIC base/IRQ, and disabled CPUs (via `hal/common/fdt_cpus.h`).
+- Reads the platform and the CPUs from the device tree, and the kernel command line from
+  `/chosen/bootargs`, which U-Boot sets from its `bootargs` variable.
+- Reserves the RAM up to the end of the kernel image, the device tree, its memory reservation
+  block and all ranges of `/reserved-memory`.
 - Maps `[0, 0x40000000)` as supervisor MMIO in the identity map, DRAM from `0x40000000`
   with 2 MiB pages, and all RAM into the kernel direct map (Sv48 if supported, Sv39
   otherwise; the U74 uses Sv39).
@@ -71,17 +85,14 @@ everything from `0x40000000` through the aligned kernel end plus the DTB and any
 - Routes PLIC IRQs with the JH7110 S-mode context (`2 * hw_hart` of the boot hart); all
   external IRQs stay on logical CPU 0 for now.
 - Enables `scounteren.TM` on all harts so user mode can read `rdtime`.
-- Disables PCIe and VirtIO; there is no Goldfish RTC, so `/dev/rtc` and the real-time clock
-  stay at the epoch until an RTC driver exists.
+- Has no PCIe yet, and no clock: `/dev/rtc` stays at 2026-01-01 until an RTC driver exists.
 
 ## Testing without hardware
 
-- Host device-tree check: compile `include/hal/fdt.h` with a host compiler and parse a
-  mainline VisionFive 2 DTB (from Linux `arch/riscv/boot/dts/starfive` via `dtc`). Expected:
-  memory `0x40000000`/size, `/cpus` timebase 4000000, UART `0x10000000` IRQ 32, PLIC
-  `0x0c000000` ndev 136, 4 CPUs (hw ids 1..4).
-- `scripts/test.sh riscv64` runs the full QEMU `virt` check (the QEMU HAL shares the
-  kernel and user space).
+- `hal/riscv64/test/run.sh` checks on the host what `platform.h` reads from the device trees of
+  this board and of QEMU.
+- `scripts/test.sh riscv64` runs the full QEMU `virt` check (only
+  `board.cc`, the link address and the 32-bit UART accesses differ).
 - `bench_rt` is embedded in `/boot` (and `/ext2/bin`) to measure the RT loop as soon as the
   board boots.
 
@@ -89,5 +100,5 @@ everything from `0x40000000` through the aligned kernel end plus the DTB and any
 
 See `docs/scheduling.md`. In short: `kSetSched` (opcode 62) sets FIFO real-time priority
 1..8 on a task (uid 0 or `kCapSuper`), `kSetAffinity` pins it to a CPU, and `kSleepAbs`
-(opcode 62) blocks to an absolute deadline in raw timer ticks (read with `rdtime`, which
+(opcode 63) blocks to an absolute deadline in raw timer ticks (read with `rdtime`, which
 is 4 MHz = 250 ns on this board). `/dev/time` reports `freq_hz` and `now` for conversion.

@@ -1,4 +1,4 @@
-/* RISC-V 64-bit QEMU virt kernel linker script */
+/* RISC-V 64-bit kernel linker script; the Makefile sets KRNL_BASE for the board */
 /* Copyright (C) 2026 René Rebe <rene@exactco.de> */
 /* SPDX-License-Identifier: GPL-2.0-only */
 
@@ -7,9 +7,8 @@ ENTRY(_start)
 
 SECTIONS
 {
-    /* Supervisor kernel + HAL + embedded boot modules from 0x80400000; RAM above _kernel_end is usable. OpenSBI
-       sits at 0x80000000 and grows with the hart count: 2480 KiB for 128 harts */
-    . = 0x80400000;
+    /* Supervisor kernel + HAL + embedded boot modules; the firmware is below, RAM above _kernel_end is usable */
+    . = KRNL_BASE;
     _kernel_start = .;
 
     .text : ALIGN(4096) {
@@ -39,7 +38,7 @@ SECTIONS
 
     . = ALIGN(4096);
     _kernel_end = .;
-    ASSERT(_kernel_end <= 0xC0000000, "Kernel image exceeds the 1 GiB boot mapping")
+    ASSERT(_kernel_end <= ALIGN(KRNL_BASE, 0x40000000), "Kernel image exceeds the 1 GiB boot mapping")
 
     /DISCARD/ : {
         *(.eh_frame)
