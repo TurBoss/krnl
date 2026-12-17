@@ -299,7 +299,8 @@ Used by gpu-srv as soon as a driver sets the hooks. The driver chooses how a pla
 The switches are settings in `/dev/fb0/ctl` for new buffers of drivers with the four hooks and `pipe_draw`. `tile_scanout`
 starts as `FbDev::tile_scanout` says, off unless the driver sets it for hardware where it was tried. `tile_rt` starts on; a
 driver that only wants shown buffers tiled returns false for the others. The status shows both and the number of `tiled`
-buffers. Linear stay: 2D surfaces, depth, buffers with mipmaps, the buffer that
+buffers. With `tile_scanout` gpu-srv reports `kDrmCapTileScanout`, and libGL takes two new buffers for a window that
+flips, even if the firmware's framebuffer is free to be one. Linear stay: 2D surfaces, depth, buffers with mipmaps, the buffer that
 aliases the firmware's framebuffer, and a buffer for which video memory has no room in the tiled size.
 
 Typed textures and depth buffers have their own hooks (`pipe_tex_size`, `pipe_zs_size`, `pipe_tex_write`, `pipe_tex_read`).
@@ -415,6 +416,13 @@ A reset takes all queued work of an engine, also that of other clients. Each cli
 - GL_KHR_robustness: after `glContextRobustness(access, GL_TRUE)` a new context reports its losses with
   `glGetGraphicsResetStatus()`. From a reported reset on it is lost: commands raise GL_CONTEXT_LOST. libGL looks for
   resets in this query only.
+- Work that makes progress without end is stopped, too: on Intel one request has 10 s (`intel-common/hang.h`).
+- After three guilty resets (`kMaxGuilty`) the server refuses all commands of that process with `kErrReset` and reports
+  `kResetGpuDown` to it: a new Vulkan device fails with `VK_ERROR_DEVICE_LOST`, a GL context with reset notification is lost.
+  Closing the device does not help, the count stays until the process ends. Requests shared by several clients count for none.
+- Known limit: a child process starts at 0, and work of a process that has ended or closed the device before the reset is not
+  counted. A program that wants to do harm can still take the GPU for 10 s at a time. GPU time would have to be shared out
+  fairly between processes; more counting does not solve it.
 - A command that the server only refuses loses nothing: libvk returns `VK_ERROR_UNKNOWN` for that call and the device
   lives on. What a driver cannot do has to show in the limits, features and format properties before.
 
@@ -431,7 +439,9 @@ without them returns `QueryState::kLost` for a query; its clients then see "unkn
   shaders, images, atomic counters, stores of fragment and vertex shaders, clip control and texture reads. Tests that need
   something the context lacks are reported as skipped; `gl43_refusal` checks that it is refused.
 - `gpu/core/util/test/run_tess.sh`: points and triangles of the software tessellator against Mesa's.
-- `gpu/gpu-srv/test/run_work_log.sh`: who is told what after a reset.
+- `gpu/gpu-srv/test/run_work_log.sh`: who is told what after a reset, when there is one, and who is refused.
+- `vklost` (`user/vklost/main.cc`): an endless draw on real hardware with two other processes (`vklost busy` while
+  other programs draw); `vklost long`: a draw that makes progress for hours; `vklost refused`: three resets, then the refusal.
 - `gpu/gpu-srv/test/run_fixed.sh`: server and T&L layer. Vertices against the GL 2.1 formulas in double precision,
   pictures against GLSL that does the same on the software pipe, split draws, two clients, random commands.
 - `gpu/drivers/matrox-mga/test/run_mga.sh`: registers and vertices of the Matrox driver on a model of the card, pictures

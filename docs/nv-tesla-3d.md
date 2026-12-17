@@ -334,8 +334,24 @@ colour copies when VRAM runs short.
 
 ## 12. Programmable tier (`pipe.cc`)
 
-`gpu::pipe` draws use the gpu-srv linear layouts (no `pipe_tex_size`), so any draw `pipe_draw_supported`
-refuses runs in software on the same BOs. Hardware tier, checked per draw:
+### 12.1 Texture layout
+
+Uncompressed colour textures get the driver layout (`pipe_tex_size`, gpu-srv `driver_layout`): Mesa
+nv50_miptree_init_layout_tiled with GOB depth 1. Per level l: pitch `align(w_l * bpp, 64)`, tile mode
+`nv50_tex_choose_tile_dims` of h_l (block height 1-32 GOBs, bits 7:4), size `pitch * align(h_l, 4 << ty) * d_l`
+(d_l > 1 only for 3D); layers are `align(chain, 64 << (ty_0 + 2))` apart. Exceptions, which keep the gpu-srv pitch
+layout: storage images (`kTexUseStorage`, compute addresses images as pitch), depth, multisample and compressed
+formats, layered targets on the G80 class (0x5097 TICs have no first level) and, with `set tiling 0`, every
+target but 3D. TICs carry the tile bits in word 2 (`tile << 18` for 7:4, `<< 17` for 11:8) and the view's level
+range in word 7 (`last << 4 | first`, G84+); on the G80 class the TIC is rebased to the base level.
+Render targets in the driver layout give the level's tile mode in RT_ADDRESS word 3. Writes and reads
+(`pipe_tex_write`, `pipe_tex_read`) and copies go through 2D surfaces and M2MF with the tile mode;
+`stage_read_tiled` copies into the readback buffer (the 2D engine for rows over 64 KiB).
+
+### 12.2 Draw tier
+
+`gpu::pipe` draws that `pipe_draw_supported` refuses run in software on the same BOs. Hardware tier, checked
+per draw:
 - One B8G8R8A8/R8G8B8A8 pitch colour target and/or a Z24S8 depth BO; depth draws go through the colour and
   zeta copies of §11 (`csurf_acquire`/`zeta_acquire`), colour-only draws onto a current copy or the pitch BO.
 - 2D/RECT textures, uncompressed, no depth compare. A level with a pitch that is a multiple of 64 bytes and a

@@ -140,6 +140,7 @@ FbDev* probe_intel_xe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
             if (render_init(d) && rect_init(d)) {
                 render_hook(d);
                 sysmem_hook(d);
+                color_hooks(d);
                 set_info(d, " 3d");
             } else {
                 set_info(d, " 3d failed: ");

@@ -184,8 +184,6 @@ void fill_sampler(uint32_t* p, const P::Sampler& s, const HwSurf& t, uint32_t bo
     x.pack(p);
 }
 
-namespace {
-
 // Sample locations (intel_sample_positions.h has the same ones)
 T3DSTATE_SAMPLE_PATTERN sample_pattern() {
     T3DSTATE_SAMPLE_PATTERN p;
@@ -202,8 +200,6 @@ T3DSTATE_SAMPLE_PATTERN sample_pattern() {
 #undef XE_SAMPLE
     return p;
 }
-
-} // namespace
 
 uint32_t scratch_code(uint32_t bytes) { return static_cast<uint32_t>(__builtin_ctz(bytes)) - 10; } // 1 KiB << code
 
@@ -917,50 +913,9 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
         put_cmd(b, scp);
     }
 
-    // depth buffer; D16 needs the HiZ plane optimisation off (Wa_14010455700, Wa_1806527549)
     if (!next) {
-        const bool d16 = s.has_depth && s.depth.format == T3DSTATE_DEPTH_BUFFER::D16_UNORM;
-        if (r.d16 != static_cast<int8_t>(d16)) {
-            end_of_pipe(b, scratch, true);
-            COMMON_SLICE_CHICKEN1 c1;
-            c1.HIZPlaneOptimizationdisablebit = d16, c1.HIZPlaneOptimizationdisablebitMask = true;
-            uint32_t w = 0;
-            c1.pack(&w);
-            lri(b, COMMON_SLICE_CHICKEN1::kNum, w);
-            HIZ_CHICKEN hc;
-            hc.HZDepthTestLEGEOptimizationDisable = d16, hc.HZDepthTestLEGEOptimizationDisableMask = true;
-            hc.pack(&w);
-            lri(b, HIZ_CHICKEN::kNum, w);
-            r.d16 = static_cast<int8_t>(d16);
-        }
-        T3DSTATE_DEPTH_BUFFER db;
-        if (s.has_depth) {
-            db.SurfaceType = T3DSTATE_DEPTH_BUFFER::SURFTYPE_2D, db.SurfaceFormat = s.depth.format;
-            db.Width = s.depth.width - 1, db.Height = s.depth.height - 1, db.SurfacePitch = s.depth.pitch - 1;
-            db.SurfaceBaseAddress = s.depth.addr, db.DepthWriteEnable = true;
-            db.Depth = db.RenderTargetViewExtent = s.depth.depth - 1, db.SurfaceQPitch = s.depth.qpitch >> 2;
-            db.LOD = s.depth.lod, db.MinimumArrayElement = s.depth.layer;
-        } else {
-            db.SurfaceType = T3DSTATE_DEPTH_BUFFER::SURFTYPE_NULL, db.SurfaceFormat = T3DSTATE_DEPTH_BUFFER::D32_FLOAT;
-        }
-        db.MOCS = kMocs;
-        put_cmd(b, db);
-        T3DSTATE_STENCIL_BUFFER sb;
-        if (s.has_stencil) {
-            sb.SurfaceType = T3DSTATE_STENCIL_BUFFER::SURFTYPE_2D, sb.StencilWriteEnable = true;
-            sb.Width = s.stencil.width - 1, sb.Height = s.stencil.height - 1, sb.SurfacePitch = s.stencil.pitch - 1;
-            sb.SurfaceBaseAddress = s.stencil.addr, sb.MOCS = kMocs;
-            sb.Depth = sb.RenderTargetViewExtent = s.stencil.depth - 1, sb.SurfaceQPitch = s.stencil.qpitch >> 2;
-            sb.SurfLOD = s.stencil.lod, sb.MinimumArrayElement = s.stencil.layer;
-        } else {
-            sb.SurfaceType = T3DSTATE_STENCIL_BUFFER::SURFTYPE_NULL;
-        }
-        put_cmd(b, sb);
-        put_cmd(b, T3DSTATE_HIER_DEPTH_BUFFER{});
-        put_cmd(b, T3DSTATE_CLEAR_PARAMS{});
-        PIPE_CONTROL w; // Wa_1408224581 (applied unconditionally like iris)
-        w.PostSyncOperation = PIPE_CONTROL::WriteImmediateData;
-        pipe_control(b, w, scratch);
+        depth_workarounds(d, b, s.has_depth && s.depth.format == T3DSTATE_DEPTH_BUFFER::D16_UNORM, scratch);
+        depth_buffers(b, s.has_depth ? &s.depth : nullptr, s.has_stencil ? &s.stencil : nullptr, scratch);
     }
 
     // vertex fetch and the draw

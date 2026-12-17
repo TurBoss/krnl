@@ -515,49 +515,115 @@ PipeFmt zs_view(PipeFmt f) {
 PipeFmt rt_view(PipeFmt f) { return P::fmt_info(f).kind == P::kDepth ? zs_view(f) : f; }
 
 // Pitch targets may draw through the colour copies, which hold raw bytes in 4-byte texels (unaligned pitches, depth),
-// 16-byte texels in BLOCKLINEAR_128 storage. Native 3D slices are drawn in place, 16-byte ones through the
+// 16-byte texels in BLOCKLINEAR_128 storage. Driver-layout slices are drawn in place, 16-byte ones through the
 // BLOCKLINEAR_128 window (native_base).
 bool colour_ok(const Device& d, const P::Surface& s) {
     const uint32_t bytes = P::fmt_info(s.fmt).bytes;
     if (!nv::g80::rt_fmt(rt_view(s.fmt)) || (rt_view(s.fmt) != s.fmt && s.samples < 2))
         return no(d, "colour target format", ev(s.fmt));
     if (s.samples > 1) return ms_vram(d, s) != ~0ull || no(d, "multisampled colour target");
-    if (!s.pitch) return native_slice_va(d, s) || no(d, "colour target in a driver layout"); // native 3D slice
+    if (!s.pitch) return native_slice_va(d, s) || no(d, "colour target in a driver layout");
     if (bytes == 4) return pitch_surf_ok(d, s) || no(d, "colour target pitch");
     return (in_fb(d, s.mem.vram, s.mem.size) && s.width && s.height && s.width <= 8192 && s.height <= 8192 &&
             !(s.pitch % bytes) && s.pitch / bytes >= s.width && uint64_t{s.pitch} * s.height <= s.mem.size) ||
            no(d, "colour target pitch");
 }
 
-// ---- native 3D layout (pipe_tex_size): the levels of a TexMip copy (mip_chain) in the texture's own storage, so
-// 3D textures need no block-linear copy beside their linear image. Slice z of level l lies z level sizes after it.
+// ---- driver layout (pipe_tex_size): block-linear levels in the texture's own storage, laid out as Mesa
+// nv50_miptree_init_layout_tiled with GOB depth 1: 3D slices lie one slice size apart within their level.
 
-bool native_3d(const P::Texture& t) {
+struct BlDims {
+    uint32_t w = 0, h = 0, depth = 1, levels = 1, bpp = 0;
+    bool d3 = false; // depth counts the slices of a 3D texture, else layers each holding a chain
+};
+
+struct BlLevel {
+    uint64_t off = 0, slice = 0; // from the start of a layer; bytes of one 2D slice
+    uint32_t pitch = 0, rows = 0, tile = 0;
+};
+
+BlDims bl_dims(const P::Texture& t) {
+    return {t.width, t.height, t.depth, t.levels, P::fmt_info(t.fmt).bytes, t.target == abi::PipeTexTarget::k3D};
+}
+BlDims bl_dims(const P::Surface& s) {
+    return {s.tex_width, s.tex_height, s.depth, s.levels, P::fmt_info(s.fmt).bytes, s.target == abi::PipeTexTarget::k3D};
+}
+
+// GOB height of a level of ny rows (nv50_tex_choose_tile_dims): the hardware halves it while half covers the level
+uint32_t bl_tile(uint32_t ny) {
+    ny *= 2;
+    return ny > 64 ? 0x40u : ny > 32 ? 0x30u : ny > 16 ? 0x20u : ny > 8 ? 0x10u : 0u;
+}
+inline uint32_t bl_tile_rows(uint32_t tile) { return 4u << (tile >> 4 & 0xf); }
+inline uint32_t bl_align(uint32_t v, uint32_t a) { return (v + a - 1) & ~(a - 1); }
+
+BlLevel bl_level(const BlDims& b, uint32_t level) {
+    BlLevel o;
+    for (uint32_t l = 0;; ++l) {
+        o.tile = bl_tile(mip(b.h, l)), o.pitch = bl_align(mip(b.w, l) * b.bpp, 64);
+        o.rows = bl_align(mip(b.h, l), bl_tile_rows(o.tile)), o.slice = uint64_t{o.pitch} * o.rows;
+        if (l == level) return o;
+        o.off += o.slice * (b.d3 ? mip(b.depth, l) : 1);
+    }
+}
+
+// Layers hold whole chains, aligned to the block size of level 0
+uint64_t bl_layer_stride(const BlDims& b) {
+    const uint64_t chain = bl_level(b, b.levels).off, a = 64u * bl_tile_rows(bl_tile(b.h));
+    return b.d3 || b.depth <= 1 ? chain : (chain + a - 1) / a * a;
+}
+uint64_t bl_size(const BlDims& b) { return bl_layer_stride(b) * (b.d3 ? 1 : b.depth); }
+
+// Start of slice or layer z of a level
+uint64_t bl_offset(const BlDims& b, uint32_t level, uint32_t z, BlLevel& lv) {
+    lv = bl_level(b, level);
+    return b.d3 ? lv.off + z * lv.slice : z * bl_layer_stride(b) + lv.off;
+}
+
+bool layered_target(abi::PipeTexTarget t) {
+    using T = abi::PipeTexTarget;
+    return t == T::k1DArray || t == T::k2DArray || t == T::kCube || t == T::kCubeArray;
+}
+
+// Uncompressed colour textures of a raw 2D copy format
+bool native_fmt(const P::Texture& t) {
     const P::FmtInfo& fi = P::fmt_info(t.fmt);
-    return t.target == abi::PipeTexTarget::k3D && !fi.compressed && fi.kind != P::kDepth && tex_fmt(t.fmt).size &&
-           tex_fmt(t.fmt).rt && raw_2d_fmt(fi.bytes) && t.width <= 8192 && t.height <= 8192 && t.depth <= 2048;
+    return t.samples == 1 && !fi.compressed && fi.kind != P::kDepth && tex_fmt(t.fmt).size && raw_2d_fmt(fi.bytes) &&
+           t.width && t.width <= 8192 && t.height <= 8192 && t.depth && t.depth <= 2048 && t.levels <= abi::kMaxTexLevels;
 }
 
-uint64_t native_offset(uint32_t w, uint32_t h, uint32_t depth, uint32_t bpp, uint32_t level, uint32_t slice) {
-    uint64_t off = 0;
-    for (uint32_t l = 0; l < level; ++l) off += mip_level_bytes(w, h, bpp, l) * mip(depth, l);
-    return off + uint64_t{slice} * mip_level_bytes(w, h, bpp, level);
+// New textures in the driver layout: 3D ones always, the others with tiling on. Storage images stay pitch, the compute
+// programs address them so. TICs of the G80 class cannot start at a level of a layered chain.
+bool native_ok(const Device& d, const P::Texture& t) {
+    using T = abi::PipeTexTarget;
+    if (!native_fmt(t) || (t.use & abi::kTexUseStorage)) return false;
+    return t.target == T::k3D || (d.tiling && (t.target == T::k1D || t.target == T::k2D || t.target == T::kRect ||
+                                               (layered_target(t.target) && d.chip->cls_3d > 0x5097)));
 }
 
-uint64_t native_size(const P::Texture& t) {
-    return native_offset(t.width, t.height, t.depth, P::fmt_info(t.fmt).bytes, t.levels, 0);
-}
+// Block-linear 2D view of a level and slice of a driver-layout surface (pitch 0)
+struct BlSlice {
+    uint64_t va = 0;     // 0: does not fit its storage
+    uint64_t off = 0;    // from the start of the storage
+    uint64_t stride = 0; // to the next slice or layer
+    uint32_t pitch = 0, rows = 0, tile = 0;
+};
 
-// Block-linear 2D view of slice layer of a driver-layout surface (pitch 0); va 0 if it does not fit its texture.
-uint64_t native_slice_va(const Device& d, const P::Surface& s) {
-    const uint32_t bpp = P::fmt_info(s.fmt).bytes;
-    if (s.pitch || s.target != abi::PipeTexTarget::k3D || !in_fb(d, s.mem.vram, s.mem.size) ||
-        ((d.scanout_vram + s.mem.vram) & 0xff) || !s.width || !s.height || s.width > 8192 || s.height > 8192)
-        return 0;
-    const uint64_t off = native_offset(s.tex_width, s.tex_height, s.depth, bpp, s.level, s.layer);
-    if (off + mip_level_bytes(s.tex_width, s.tex_height, bpp, s.level) > s.mem.size) return 0;
-    return native_base(bpp) + d.scanout_vram + s.mem.vram + off;
+BlSlice native_slice(const Device& d, const P::Surface& s) {
+    BlSlice o;
+    const BlDims b = bl_dims(s);
+    const uint32_t slices = b.d3 ? mip(b.depth, s.level) : b.depth;
+    if (s.pitch || !in_fb(d, s.mem.vram, s.mem.size) || ((d.scanout_vram + s.mem.vram) & 0xff) || !s.width || !s.height ||
+        s.width > 8192 || s.height > 8192 || !b.w || b.w > 8192 || b.h > 8192 || s.level >= b.levels ||
+        b.levels > abi::kMaxTexLevels || s.layer >= slices || bl_size(b) > s.mem.size)
+        return o;
+    BlLevel lv;
+    o.off = bl_offset(b, s.level, s.layer, lv);
+    o.stride = b.d3 ? lv.slice : bl_layer_stride(b), o.pitch = lv.pitch, o.rows = lv.rows, o.tile = lv.tile;
+    o.va = native_base(b.bpp) + d.scanout_vram + s.mem.vram + o.off;
+    return o;
 }
+uint64_t native_slice_va(const Device& d, const P::Surface& s) { return native_slice(d, s).va; }
 
 // ---- multisampled surfaces (pipe_tex_size): a block-linear image of (w << sx) x (h << sy) samples per layer;
 // sample i of pixel (x, y) is ((x << sx) + i % (1 << sx), (y << sy) + i >> sx) (envytools g80-surface MS2/4/8)
@@ -611,24 +677,25 @@ uint64_t ms_vram(const Device& d, const P::Surface& s) {
     return d.scanout_vram + s.mem.vram + lb * s.layer;
 }
 
-// Bytes between the layers of a layered target drawn in place (multisampled or native 3D slices), 0 if they do
+// Bytes between the layers of a layered target drawn in place (multisampled or in the driver layout), 0 if they do
 // not all fit its storage
-uint64_t inplace_stride(const P::Surface& s) {
+uint64_t inplace_stride(const Device& d, const P::Surface& s) {
     MsShape m;
     if (s.layers <= 1) return 0;
-    const uint32_t bpp = P::fmt_info(s.fmt).bytes;
-    const bool ms = ms_shape(s.samples, m);
-    const uint64_t lb = ms ? ms_layer_bytes(s.fmt, s.width, s.height, m) : mip_level_bytes(s.tex_width, s.tex_height, bpp, s.level);
-    const uint32_t slices = ms ? s.depth : mip(s.depth, s.level);
-    if (uint64_t{s.layer} + s.layers > slices) return 0;
-    const uint64_t first = ms ? lb * s.layer : native_offset(s.tex_width, s.tex_height, s.depth, bpp, s.level, s.layer);
-    return first + lb * s.layers <= s.mem.size ? lb : 0;
+    if (ms_shape(s.samples, m)) {
+        const uint64_t lb = ms_layer_bytes(s.fmt, s.width, s.height, m);
+        return uint64_t{s.layer} + s.layers <= s.depth && lb * (s.layer + s.layers) <= s.mem.size ? lb : 0;
+    }
+    const BlSlice o = native_slice(d, s);
+    const BlDims b = bl_dims(s);
+    const uint32_t slices = b.d3 ? mip(b.depth, s.level) : b.depth;
+    return o.va && uint64_t{s.layer} + s.layers <= slices ? o.stride : 0;
 }
 
 // Layers of a target fit its memory: pitch targets layer_stride apart (one block-linear copy of them all)
 bool layers_ok(const Device& d, const P::Surface& s) {
     if (s.layers <= 1) return true;
-    if (!s.pitch) return inplace_stride(s) != 0;
+    if (!s.pitch) return inplace_stride(d, s) != 0;
     return s.layer_stride >= uint64_t{s.pitch} * s.height && !(s.layer_stride & 3) &&
            s.layer_stride * (s.layers - 1) + uint64_t{s.pitch} * s.height <= s.mem.size && in_fb(d, s.mem.vram, s.mem.size);
 }
@@ -796,9 +863,9 @@ bool tex_ok(const Device& d, const P::TexBinding& tb, uint32_t& level, uint32_t&
     const uint32_t last = t.levels - 1 < t.max_level ? t.levels - 1 : t.max_level;
     if (level >= t.levels || !in_fb(d, t.mem.vram, t.mem.size)) return no(d, "texture base level or memory");
     if ((all_levels || tb.samp.mip != abi::PipeMipFilter::kNone) && last > level) levels = last - level + 1;
-    if (t.driver_layout) { // native 3D layout: sampled in place like a block-linear copy
+    if (t.driver_layout) { // sampled in place
         copy = true;
-        return (native_3d(t) && native_size(t) <= t.mem.size && !((d.scanout_vram + t.mem.vram) & 0xff)) ||
+        return (native_fmt(t) && bl_size(bl_dims(t)) <= t.mem.size && !((d.scanout_vram + t.mem.vram) & 0xff)) ||
                no(d, "texture in a driver layout");
     }
     const uint64_t off = tex_off(t, level);
@@ -966,7 +1033,8 @@ struct Rt {
     CSurf* cs = nullptr;
     uint64_t col = 0;   // pitch colour target (VRAM), valid with has_col: VRAM 0 is the boot scanout
     bool has_col = false;
-    uint64_t blk = 0;   // block-linear colour target VA of a native 3D slice (pitch holds its width)
+    uint64_t blk = 0;   // block-linear colour target VA drawn in place (pitch holds its width)
+    uint32_t tile = 0;  // its tile mode
     uint32_t pitch = 0; // bytes
     uint32_t rt_fmt = 0, h = 0;
     uint32_t bytes = 4; // per texel; copies count 4-byte units
@@ -1018,7 +1086,7 @@ bool acquire(Device& d, const P::State& st, Targets& t, uint32_t fill, bool fill
         z.width_al = (((zs.width << ms.sx) * zeta_bpp(z) + 63) & ~63u) / zeta_bpp(z); // GOB: 64 bytes x 4 rows
         z.height_al = ((zs.height << ms.sy) + 3) & ~3u;
         z.pitch_px = zs.width << ms.sx, z.height = zs.height << ms.sy;
-        z.layers = zs.layers, z.layer_bytes = inplace_stride(zs);
+        z.layers = zs.layers, z.layer_bytes = inplace_stride(d, zs);
         t.z = &z, t.w = zs.width, t.h = zs.height;
     } else if (st.zs.valid()) {
         const P::Surface& zs = st.zs;
@@ -1044,13 +1112,14 @@ bool acquire(Device& d, const P::State& st, Targets& t, uint32_t fill, bool fill
         r.rt_fmt = nv::g80::rt_fmt(rt_view(s.fmt)), r.h = s.height, r.layers = s.layers > 1 ? s.layers : 1;
         if (ms.mode) { // multisampled, drawn in place: RT_HORIZ counts samples
             r.blk = ms_va(d, s), r.pitch = s.width << ms.sx, r.h = s.height << ms.sy, t.block = true;
-            r.layer_stride = inplace_stride(s);
+            r.layer_stride = inplace_stride(d, s);
             if (!r.blk) return no(d, "multisampled colour view");
             continue;
         }
-        if (!s.pitch) { // native 3D slice, drawn in place: block-linear like the copies
-            r.blk = native_slice_va(d, s), r.pitch = s.width, t.block = true;
-            r.layer_stride = inplace_stride(s);
+        if (!s.pitch) { // driver layout, drawn in place
+            const BlSlice o = native_slice(d, s);
+            r.blk = o.va, r.tile = o.tile, r.pitch = s.width, t.block = true;
+            r.layer_stride = inplace_stride(d, s);
             if (!r.blk) return false;
             continue;
         }
@@ -1120,7 +1189,7 @@ template <class W> void emit_targets(W& pb, const Targets& t) {
             const Rt& r = t.rt[i];
             const uint32_t m = mRtAddress + 0x20 * i, mh = mRtHoriz + 8 * i;
             if (r.blk) {
-                pb.mthd(k3d, m, hi(r.blk), lo(r.blk), r.rt_fmt, 0, static_cast<uint32_t>(r.layer_stride >> 2));
+                pb.mthd(k3d, m, hi(r.blk), lo(r.blk), r.rt_fmt, r.tile, static_cast<uint32_t>(r.layer_stride >> 2));
                 pb.mthd(k3d, mh, r.pitch, r.h);
             } else if (!r.has_col) {
                 pb.mthd(k3d, m, 0, 0, 0, 0, 0);
@@ -1532,12 +1601,12 @@ void make_tic(const Device& d, const P::Texture& t, uint32_t level, uint32_t* w)
     w[6] = w[7] = 0;
 }
 
-// TIC of a block-linear mip chain copy: ONE_D, TWO_D, THREE_D, CUBEMAP, ONE_D_ARRAY or TWO_D_ARRAY, GOB height and
-// depth 1, header v2 with the level range (Mesa nv50_tex.c). RECT is TWO_D_NO_MIPMAP sampled with unnormalized
-// coordinates; the depth field counts cubes (array size / 6) or array layers, which are the copy's layers.
+// TIC of a block-linear mip chain: ONE_D, TWO_D, THREE_D, CUBEMAP, ONE_D_ARRAY or TWO_D_ARRAY, the tile mode of
+// level 0, header v2 with the sampled level range (Mesa nv50_tex.c). RECT is TWO_D_NO_MIPMAP sampled with
+// unnormalized coordinates; the depth field counts cubes (array size / 6) or array layers, which are the copy's layers.
 void make_tic_chain(const Device& d, const P::Texture& t, const TexMip& m, uint32_t* w) {
     const uint64_t va = tex_mip_va(m);
-    const uint32_t last = m.levels - 1;
+    const uint32_t last = m.levels - 1, view_last = m.count ? m.first + m.count - 1 : last;
     // G80_TIC_2_TEXTURE_TYPE_ONE_D 0, TWO_D 0x4000, THREE_D 0x8000, CUBEMAP 0xc000, ONE_D_ARRAY 0x10000,
     // TWO_D_ARRAY 0x14000, TWO_D_NO_MIPMAP 0x1c000 (g80_texture.xml.h)
     using T = abi::PipeTexTarget;
@@ -1549,12 +1618,13 @@ void make_tic_chain(const Device& d, const P::Texture& t, const TexMip& m, uint3
     const uint32_t depth = t.target == T::kCube ? m.layers / 6 : tex_array(t) || t.target == T::k2DMSArray ? m.layers : m.d;
     w[0] = nv::g80::tic_format(t);
     w[1] = lo(va);
-    w[2] = 0x40001000u | type | (t.target == abi::PipeTexTarget::kRect ? 0u : 0x80000000u) | hi(va) | nv::g80::tic2_srgb(t.fmt);
+    w[2] = 0x40001000u | type | (t.target == abi::PipeTexTarget::kRect ? 0u : 0x80000000u) | hi(va) | nv::g80::tic2_srgb(t.fmt) |
+           (m.tile & 0x0f0u) << 18 | (m.tile & 0xf00u) << 17;
     w[3] = 0x00300000u;
     w[4] = 0x80000000u | m.w;
     w[5] = last << 28 | depth << 16 | m.h;
     w[6] = msv && t.samples == 8 ? 0x88000000u : 0x03000000u; // sampling points (ms_x > 1)
-    w[7] = d.chip->cls_3d > 0x5097 ? last << 4 : 0u;
+    w[7] = d.chip->cls_3d > 0x5097 ? view_last << 4 | m.first : 0u;
 }
 
 // Pipe-owned TIC/TSC pair for (stage, unit); rewritten only when its contents change. May wait.
@@ -1577,12 +1647,17 @@ bool tex_entry(Device& d, uint32_t s, uint32_t u, const P::TexBinding& tb, uint3
         m.layers = t.target == abi::PipeTexTarget::k2DMSArray ? P::view_layers(t) : 1;
         make_tic_chain(d, t, m, w);
     } else if (levels && tb.tex.driver_layout) {
+        // the whole chain from the view's first layer; the G80 class starts at the level instead (no layered chains)
         const P::Texture& t = tb.tex;
+        const BlDims b = bl_dims(t);
+        const bool rebase = d.chip->cls_3d <= 0x5097 && level;
+        BlLevel lv;
         TexMip m;
-        m.mem.vram = d.scanout_vram + t.mem.vram +
-                     native_offset(t.width, t.height, t.depth, P::fmt_info(t.fmt).bytes, level, 0);
-        m.w = mip(t.width, level), m.h = mip(t.height, level), m.d = tex_slices(t, level), m.levels = levels;
-        m.b128 = P::fmt_info(t.fmt).bytes == 16;
+        m.mem.vram = d.scanout_vram + t.mem.vram + (rebase ? bl_offset(b, level, 0, lv) : bl_offset(b, 0, b.d3 ? 0 : t.first_layer, lv));
+        m.tile = lv.tile, m.b128 = b.bpp == 16;
+        m.w = mip(t.width, rebase ? level : 0), m.h = mip(t.height, rebase ? level : 0);
+        m.d = b.d3 ? mip(t.depth, rebase ? level : 0) : 1, m.layers = tex_layers(t);
+        m.levels = rebase ? levels : t.levels, m.first = rebase ? 0 : level, m.count = levels;
         make_tic_chain(d, t, m, w);
     } else if (levels) {
         const P::Texture& t = tb.tex;
@@ -2515,11 +2590,11 @@ enum class View { kFail, kDirect, kStaged };
 // otherwise it is resolved first. Pitch views need 64-byte pitches and 256-byte aligned bases; a valid surface
 // that misses only those is staged.
 View blit_view(Device& d, const P::Surface& s, const P::Rect& r, uint32_t fmt, Surf2d& v, CSurf*& cs) {
-    if (!s.pitch) { // slice of a native 3D texture
+    if (!s.pitch) { // driver layout
         cs = nullptr;
-        const uint64_t va = native_slice_va(d, s);
-        v = {va, 0, s.width, s.height, true, fmt};
-        return va && s.width <= kMaxDim && s.height <= kMaxDim ? View::kDirect : View::kFail;
+        const BlSlice o = native_slice(d, s);
+        v = {o.va, 0, s.width, s.height, true, fmt, o.tile};
+        return o.va ? View::kDirect : View::kFail;
     }
     const uint64_t key = d.scanout_vram + s.mem.vram;
     cs = csurf_find(*d.accel, key, s.pitch);
@@ -2568,11 +2643,11 @@ void m2mf_rect(Pb& pb, uint64_t dst, uint32_t dpitch, uint64_t src, uint32_t spi
     }
 }
 
-// One side of a raw M2MF copy: a native 3D slice (block-linear, tile mode 0) or a pitch range
+// One side of a raw M2MF copy: a driver-layout slice (block-linear) or a pitch range
 struct RawSide {
     bool tiled = false;
     uint64_t va = 0, key = 0, bytes = 0;
-    uint32_t pitch = 0, wb = 0, h = 0;
+    uint32_t pitch = 0, wb = 0, h = 0, tile = 0;
 };
 constexpr uint32_t kM2mfTiledRow = 65536; // M2MF breaks at the 64 KiB boundary of tiled rows (Mesa nv50_transfer.c)
 
@@ -2581,8 +2656,8 @@ bool raw_side(Device& d, const P::Surface& s, const P::Rect& r, RawSide& o) {
     if (uint64_t{r.x} + r.w > s.width || uint64_t{r.y} + r.h > s.height) return false;
     o.key = d.scanout_vram + s.mem.vram;
     if (!s.pitch) {
-        o.tiled = true, o.va = native_slice_va(d, s), o.bytes = s.mem.size;
-        o.wb = (s.width * bpp + 63) & ~63u, o.h = (s.height + 3) & ~3u; // GOB: 64 bytes x 4 rows
+        const BlSlice b = native_slice(d, s);
+        o.tiled = true, o.va = b.va, o.bytes = s.mem.size, o.wb = b.pitch, o.h = b.rows, o.tile = b.tile;
         return o.va && o.wb <= kM2mfTiledRow;
     }
     if (!in_fb(d, s.mem.vram, s.mem.size) || s.pitch / bpp < s.width || uint64_t{s.pitch} * s.height > s.mem.size)
@@ -2617,13 +2692,13 @@ bool raw_copy(Device& d, const P::Surface& dst, const P::Rect& dr, const P::Surf
     if (!pb.ok()) return no(d, "push buffer");
     pb.mthd(k3d, mSerialize, 0); // draws writing the source or reading the destination finish first
     if (staged) {
-        m2mf_tiled(pb, ss.va, ss.wb, ss.h, sr.x * bpp, sr.y, stage_va, spitch, line, lines, true);
-        m2mf_tiled(pb, ds.va, ds.wb, ds.h, dr.x * bpp, dr.y, stage_va, spitch, line, lines, false);
+        m2mf_tiled(pb, ss.va, ss.wb, ss.h, sr.x * bpp, sr.y, stage_va, spitch, line, lines, true, ss.tile);
+        m2mf_tiled(pb, ds.va, ds.wb, ds.h, dr.x * bpp, dr.y, stage_va, spitch, line, lines, false, ds.tile);
         c.stage_use = next_seq(d);
     } else if (ss.tiled) {
-        m2mf_tiled(pb, ss.va, ss.wb, ss.h, sr.x * bpp, sr.y, ds.va, ds.pitch, line, lines, true);
+        m2mf_tiled(pb, ss.va, ss.wb, ss.h, sr.x * bpp, sr.y, ds.va, ds.pitch, line, lines, true, ss.tile);
     } else {
-        m2mf_tiled(pb, ds.va, ds.wb, ds.h, dr.x * bpp, dr.y, ss.va, ss.pitch, line, lines, false);
+        m2mf_tiled(pb, ds.va, ds.wb, ds.h, dr.x * bpp, dr.y, ss.va, ss.pitch, line, lines, false, ds.tile);
     }
     pb.mthd(k3d, mSerialize, 0); // later draws see the result
     busy_add(d, ss.key, ss.bytes, false);
@@ -2682,7 +2757,9 @@ bool blit_draw(FbDev* self, const P::Surface& dst, const P::Rect& area, const P:
     }
     const P::FmtInfo &df = P::fmt_info(rt_view(dv.fmt)), &sf = P::fmt_info(sv.fmt);
     // sRGB sources decode in the TIC and sRGB targets encode, so filtering is linear (sw_pipe_blit_region)
-    if (!src.pitch) return no(d, "blit source without pitch");
+    // a driver-layout slice is laid out as a single-level texture of its size
+    const BlSlice so = src.pitch ? BlSlice{} : native_slice(d, src);
+    if (!src.pitch && (!so.va || src.samples > 1)) return no(d, "blit source in a driver layout");
     if (df.kind == P::kDepth || sf.kind == P::kDepth || P::fmt_is_integer(dv.fmt) != P::fmt_is_integer(sv.fmt))
         return no(d, "blit formats dst<<8|src", ev(dst.fmt) << 8 | ev(src.fmt));
     Prog *vp = blit_vp(d), *fp = blit_fp(d);
@@ -2695,6 +2772,8 @@ bool blit_draw(FbDev* self, const P::Surface& dst, const P::Rect& area, const P:
     st.vs = reinterpret_cast<P::Shader*>(vp), st.fs = reinterpret_cast<P::Shader*>(fp);
     P::TexBinding& tb = st.tex[1][0];
     tb.tex.mem = sv.mem, tb.tex.fmt = sv.fmt, tb.tex.width = sv.width, tb.tex.height = sv.height, tb.tex.pitch = sv.pitch;
+    if (!src.pitch)
+        tb.tex.mem = {sv.mem.vram + so.off, sv.mem.size - so.off}, tb.tex.target = abi::PipeTexTarget::kRect, tb.tex.driver_layout = true;
     tb.samp.wrap[0] = tb.samp.wrap[1] = tb.samp.wrap[2] = abi::PipeWrap::kClampToEdge;
     tb.samp.min = tb.samp.mag = filter, tb.samp.mip = abi::PipeMipFilter::kNone, tb.samp.unnormalized = true;
     st.cb[1][0].cpu = reinterpret_cast<const uint8_t*>(c0), st.cb[1][0].bytes = 16;
@@ -2784,7 +2863,7 @@ bool zs_convert(FbDev* self, const P::Surface& dst, const P::Rect& area, const P
 bool pipe_blit_region(FbDev* self, const P::Surface& dst, const P::Surface& src, const P::Blit& b) {
     const bool zs = b.mask & (abi::kPipeBlitDepth | abi::kPipeBlitStencil);
     if (dst.samples > 1 || src.samples > 1) return ms_blit_region(self, dst, src, b);
-    if (!src.pitch || !dst.pitch) return false;
+    if (zs && (!src.pitch || !dst.pitch)) return false;
     uint8_t cmask = 0xf;
     if (zs) {
         // scaled linear depth blits filter depth values (sw_pipe_blit_region)
@@ -3514,13 +3593,27 @@ bool pipe_init(Device& d) {
     return true;
 }
 
-uint64_t pipe_tex_size(FbDev*, const P::Texture& t) {
+uint64_t pipe_tex_size(FbDev* self, const P::Texture& t) {
     if (t.samples > 1)
         return ms_tex_ok(t.width, t.height, t.fmt, t.samples) && t.levels == 1 &&
                        (t.target == abi::PipeTexTarget::k2D || t.target == abi::PipeTexTarget::k2DArray)
                    ? ms_size_of(t)
                    : 0;
-    return native_3d(t) ? native_size(t) : 0;
+    return native_ok(dev(self), t) ? bl_size(bl_dims(t)) : 0;
+}
+
+// Block-linear slice of a driver-layout texture holding the region, false if it is outside
+bool tex_slice(const Device& d, const P::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w,
+               uint32_t h, BlSlice& o) {
+    const BlDims b = bl_dims(t);
+    if (!native_fmt(t) || level >= t.levels || layer >= (b.d3 ? mip(t.depth, level) : t.depth) || !w || !h ||
+        uint64_t{x} + w > mip(t.width, level) || uint64_t{y} + h > mip(t.height, level) || bl_size(b) > t.mem.size ||
+        !in_fb(d, t.mem.vram, t.mem.size) || ((d.scanout_vram + t.mem.vram) & 0xff))
+        return false;
+    BlLevel lv;
+    o.off = bl_offset(b, level, layer, lv), o.pitch = lv.pitch, o.rows = lv.rows, o.tile = lv.tile;
+    o.va = native_base(b.bpp) + d.scanout_vram + t.mem.vram + o.off;
+    return true;
 }
 
 // Rows staged in the streaming ring, then copied by the 2D engine into the block-linear slice (as mip_chain).
@@ -3531,13 +3624,9 @@ bool pipe_tex_write(FbDev* self, const P::Texture& t, uint32_t level, uint32_t l
     // 8-byte texels as 4-byte texels of their bytes (mip_chain); 16-byte ones as RGBA32_FLOAT into the
     // BLOCKLINEAR_128 window, which takes only 16-byte formats (envytools g80-surface)
     const uint32_t bpp = P::fmt_info(t.fmt).bytes, cb = bpp > 4 && bpp < 16 ? 4u : bpp, k = bpp / cb, fmt = raw_2d_fmt(cb);
-    if (!native_3d(t) || level >= t.levels || layer >= mip(t.depth, level) || !w || !h ||
-        native_size(t) > t.mem.size || !in_fb(d, t.mem.vram, t.mem.size) || ((d.scanout_vram + t.mem.vram) & 0xff))
-        return false;
-    const uint32_t lw = mip(t.width, level), lh = mip(t.height, level);
-    if (uint64_t{x} + w > lw || uint64_t{y} + h > lh) return false;
-    const Surf2d dst{native_base(bpp) + d.scanout_vram + t.mem.vram + native_offset(t.width, t.height, t.depth, bpp, level, layer),
-                     0, lw * k, lh, true, fmt};
+    BlSlice o;
+    if (!tex_slice(d, t, level, layer, x, y, w, h, o)) return false;
+    const Surf2d dst{o.va, 0, mip(t.width, level) * k, mip(t.height, level), true, fmt, o.tile};
     const uint32_t row = w * bpp, pitch = (row + 63) & ~63u;
     const auto* src = static_cast<const uint8_t*>(data);
     // Rows fill staging slots with wide stores; the 2D engine copies each slot into the block-linear level
@@ -3588,6 +3677,17 @@ bool pipe_tex_write(FbDev* self, const P::Texture& t, uint32_t level, uint32_t l
         done += n;
     }
     return true;
+}
+
+// Ordered after submitted work: the rows come back through the readback buffer as exact bytes
+bool pipe_tex_read(FbDev* self, const P::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w,
+                   uint32_t h, void* data) {
+    Device& d = dev(self);
+    const uint32_t bpp = P::fmt_info(t.fmt).bytes, cb = bpp > 4 && bpp < 16 ? 4u : bpp;
+    BlSlice o;
+    if (!tex_slice(d, t, level, layer, x, y, w, h, o)) return false;
+    return stage_read_tiled(d, o.va, o.pitch, o.rows, o.tile, x * bpp, y, w * bpp, h, raw_2d_fmt(cb), cb,
+                            static_cast<uint8_t*>(data));
 }
 
 // ---- compute.cc ----
@@ -3721,6 +3821,13 @@ void pipe_hook(Device& d) {
     b.pipe_2d_pitch = 64, b.pipe_tex_linear = true;
     b.pipe_tex_size = pipe_tex_size;
     b.pipe_tex_write = pipe_tex_write;
+    b.pipe_tex_read = pipe_tex_read;
+    // "set tiling 0" keeps new textures other than 3D ones pitch, for comparisons
+    b.hw_set = [](FbDev* self, const char* key, size_t len, uint32_t value) {
+        if (len != 6 || __builtin_memcmp(key, "tiling", 6)) return false;
+        dev(self).tiling = value != 0;
+        return true;
+    };
     b.pipe_query_create = query_create;
     b.pipe_query_destroy = query_destroy;
     b.pipe_query_begin = query_begin;

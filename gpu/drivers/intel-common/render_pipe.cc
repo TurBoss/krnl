@@ -414,11 +414,11 @@ bool setup_images(Device& d, const S::Module& ir, const P::Image* img, StageBind
         uint64_t texels = 0;
         ImageLevel l;
         if (im.bound()) {
-            if (im.tex.tiling) return no(d, "image of a tiled colour buffer");
             if (!fmt_image(im.tex.fmt, raw, a, surface)) return no(d, "image format", pipe_ev(im.tex.fmt));
-            if (is_native(im.tex) && !is_1d(im.tex)) { // the hardware finds the texels
+            if ((is_native(im.tex) && !is_1d(im.tex)) || im.tex.tiling) { // the hardware finds the texels
                 HwSurf h;
                 if (bti >= eu::kBtEnd || raw || !native_image(d, im, h)) return no(d, "image level or layers");
+                if (im.tex.tiling && !before_gpu_write(d, im.tex.mem)) return no(d, "image sync");
                 const uint32_t dims[4] = {minify(im.tex.width, im.level), minify(im.tex.height, im.level), h.depth, 0};
                 __builtin_memcpy(s.driver[1 + i.unit], dims, sizeof(dims));
                 h.format = surface, a.tiled = true, a.bti = static_cast<uint8_t>(bti);
@@ -442,7 +442,7 @@ bool setup_images(Device& d, const S::Module& ir, const P::Image* img, StageBind
             const uint64_t at = pool_va(d, im.tex.mem) + l.offset;
             a.skew = at & (raw - 1);
             const uint64_t size = (a.skew + texels * bytes + 3) & ~uint64_t{3};
-            if (size > 0x7fffffffu) return no(d, "image too large");
+            if (size > hw_caps(d).raw_range) return no(d, "image too large");
             HwSurf h;
             h.type = kSurftypeBuffer, h.pitch = 1, h.width = static_cast<uint32_t>(size), h.addr = at - a.skew;
             if (!s.images.push({bti, h, i.writes})) return no(d, "out of memory");
@@ -486,7 +486,7 @@ bool setup_stage(Device& d, const P::State& st, uint32_t stage, const HwShader& 
         }
         if (!tex_surface(d, tb.tex, out.tex[u])) return no_else(d, "texture shadow");
         if (tb.tex.tiling && out.tex[u].addr != pool_va(d, tb.tex.mem)) return no(d, "view of a tiled colour buffer");
-        out.tex[u].tiled_x = tb.tex.tiling;
+        if (tb.tex.tiling) out.tex[u].set_tiling(tb.tex.tiling);
         out.samp[u] = sh.gather_mask >> u & 1 ? P::gather_sampler(tb.samp) : tb.samp;
         out.samp[u].unnormalized |= prog.rect_mask >> u & 1;
         // the surface moves the stencil to red, also that of the border
@@ -665,7 +665,8 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageB
         s.has_stencil = ds.stencil && has_stencil(st.zs);
         const bool writes = ds.front.writemask || ds.back.writemask, one = hw_caps(d).zs_combined && s.has_stencil;
         if (one) s.has_depth = true, s.has_stencil = false; // in the same buffer
-        if (s.has_depth && !zs_target(d, st.zs, ShadowKind::kDepth, ds.depth_write || (one && writes), false, s.depth))
+        if (s.has_depth && is_native(st.zs) ? !native_surface(d, st.zs, ShadowKind::kDepth, s.depth) || !hiz_draw(d, st.zs, s.depth)
+                                            : s.has_depth && !zs_target(d, st.zs, ShadowKind::kDepth, ds.depth_write || (one && writes), false, s.depth))
             return no(d, "depth target shadow");
         if (s.has_stencil && !zs_target(d, st.zs, ShadowKind::kStencil, writes, false, s.stencil))
             return no(d, "stencil target shadow");
@@ -732,7 +733,8 @@ Range range_of(const HwSurf& s) {
 bool meet(const Range& a, const Range& b) { return a.start < b.end && b.start < a.end; }
 bool same_surf(const HwSurf& a, const HwSurf& b) {
     return a.addr == b.addr && a.format == b.format && a.pitch == b.pitch && a.width == b.width && a.height == b.height &&
-           a.tiled_y == b.tiled_y && a.tiled_x == b.tiled_x && a.depth == b.depth && a.lod == b.lod && a.layer == b.layer;
+           a.tiled_y == b.tiled_y && a.tiled_x == b.tiled_x && a.depth == b.depth && a.lod == b.lod && a.layer == b.layer &&
+           a.hiz.addr == b.hiz.addr && a.hiz.clear == b.hiz.clear;
 }
 
 // Undoes a partly written addition to a batch
@@ -914,6 +916,7 @@ bool draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     ok = ok && (append_draw(d, *s) || no(d, "draw batch")) && (!counts || draws_submit(d) || no(d, "query submission"));
     for (HwQuery* x : q)
         if (ok && x) x->counted = true;
+    if (ok && s->has_depth && s->depth.hiz.bound() && s->ds.depth_test && s->ds.depth_write) hiz_wrote(d, st.zs);
     for (size_t k = d.r3d->stream_pos.size(); !ok && s->so_count && k-- > 0;) // nothing to append to
         if (d.r3d->stream_pos[k].pos.gtt == s->so_count) stream_forget(*d.r3d, k);
     if (ok)
@@ -1082,7 +1085,7 @@ bool blit_rect(Device& d, const P::Surface& dst, const P::Rect& dr, const P::Sur
             return (copy && is_native(ds) && is_native(ss) && native_move(d, ds, dr, ss, sr, 0)) || no(d, "blit within a texture");
         if (!before_gpu_write(d, ds.mem) || !before_gpu_read(d, ss.mem)) return no(d, "blit surface sync");
         to = rt_surf(d, ds), from = rt_surf(d, ss);
-        to.tiled_x = ds.tiling, from.tiled_x = ss.tiling;
+        to.set_tiling(ds.tiling), from.set_tiling(ss.tiling);
     } else if (!draw_target(d, ds, false, to) || !read_source(d, ss, from)) {
         return no(d, "blit surface shadow");
     }
@@ -1091,6 +1094,15 @@ bool blit_rect(Device& d, const P::Surface& dst, const P::Rect& dr, const P::Sur
                           ? d.blt_tiled && blt_copy(d, di.bytes, {to.addr, to.pitch, to.tiled_y}, dr.x, dr.y,
                                                     {from.addr, from.pitch, from.tiled_y}, sr.x, sr.y, dr.w, dr.h)
                           : blt_blit(d, ds, dr, ss, sr);
+    if (!done && copy && d.blt_tiled && rects_overlap(ds, dr, ss, sr)) { // within the same rows
+        const uint32_t row = (dr.w * di.bytes + 63) & ~63u;
+        if (!staging(d, uint64_t{row} * dr.h)) return false;
+        const BltSurf mid{d.r3d->staging.gtt, row};
+        if (!blt_copy(d, di.bytes, mid, 0, 0, {from.addr, from.pitch, from.tiled_y}, sr.x, sr.y, dr.w, dr.h) ||
+            !blt_copy(d, di.bytes, {to.addr, to.pitch, to.tiled_y}, dr.x, dr.y, mid, 0, 0, dr.w, dr.h))
+            return no(d, "blit within rows");
+        return shadows_gpu_wrote(d, ds.mem), true;
+    }
     if (sint) f = abi::PipeFilter::kNearest;
     if (!done && !(part ? rect_blit(d, to, dr, from, *part, f, sint) : rect_blit(d, to, dr, from, sr, f, sint, mirror_x, mirror_y)))
         return no(d, "blit draw");
@@ -1289,13 +1301,13 @@ bool open_store(Device& d, uint64_t va, uint64_t pitch, const void* data, uint32
 
 bool draw_target(Device& d, const P::Surface& s, bool discard, HwSurf& out) {
     if (!s.tiling) return color_target(d, s, discard, out);
-    out = rt_surf(d, s), out.tiled_x = true;
+    out = rt_surf(d, s), out.set_tiling(s.tiling);
     return before_gpu_write(d, s.mem);
 }
 
 bool read_source(Device& d, const P::Surface& s, HwSurf& out) {
     if (!s.tiling) return color_source(d, s, out);
-    out = rt_surf(d, s), out.tiled_x = true;
+    out = rt_surf(d, s), out.set_tiling(s.tiling);
     return before_gpu_read(d, s.mem);
 }
 
@@ -1328,6 +1340,7 @@ void render_hook(Device& d) {
     b.pipe_2d_pitch = 1, b.pipe_tex_linear = true, b.pipe_cpu_upload = true, b.pipe_tex_views = true;
     b.hw_blit_mono1bpp = mono_hook;
     query_hook(d);
+    if (!b.hw_set) b.hw_set = [](FbDev* self, const char* key, size_t len, uint32_t value) { return render_set(dev(self), key, len, value); };
     b.hw_flush = flush_hook;
     b.hw_wait_idle = wait_idle_hook;
     b.hw_sync_read = sync_read_hook;

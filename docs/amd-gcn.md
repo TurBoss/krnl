@@ -324,7 +324,12 @@ verified.
   (MSAA_NUM_SAMPLES, MAX_SAMPLE_DIST 4/6/7, MSAA_EXPOSED_SAMPLES), PA_SC_LINE_CNTL
   EXPAND_LINE_WIDTH, PA_SC_AA_MASK from the sample mask, and DB_ALPHA_TO_MASK with radeonsi's
   dithered offsets. Without the flag, every sample takes the pixel centre's coverage. DB_EQAA
-  carries the targets' sample count either way. These registers are written only when they
+  carries the targets' sample count either way, with radeonsi's HIGH_QUALITY_INTERSECTIONS,
+  INCOHERENT_EQAA_READS and STATIC_ANCHOR_ASSOCIATIONS also at 1 sample. PA_SC_MODE_CNTL_1 is
+  radeonsi's GFX6-8 value (gcn_sc_mode_cntl1): walk and supertile order, WALK_SIZE for linear
+  targets or WALK_FENCE with the GB_ADDR_CONFIG pipes for tiled ones, FORCE_EOV_CNTDWN / _REZ,
+  and no out-of-order rasterization (radeonsi uses that only on GFX8-9 with two or more shader
+  engines; before 2026-12-17 the driver set OUT_OF_ORDER_PRIMITIVE_ENABLE by mistake). These registers are written only when they
   change (GcnDev::msaa; gcn_emit_static_init resets them). DB_COUNT_CONTROL SAMPLE_RATE is set
   for samples queries.
 - **Refused:** targets with different sample counts, alpha to one, alpha to coverage with a
@@ -348,6 +353,8 @@ verified.
   - **Inputs:** SPI_PS_INPUT_ENA and _ADDR enable just the barycentrics in use: perspective or
     linear (noperspective), each at the center, the centroid or the sample. Then come
     POS_*_FLOAT, FRONT_FACE, ANCILLARY and SAMPLE_COVERAGE, and the VGPRs follow in bit order.
+    At least one barycentric pair is enabled, and POS_W_FLOAT always has a perspective one
+    (radeonsi: the GPU hangs otherwise).
     BC_OPTIMIZE_DISABLE (SPI_PS_IN_CONTROL) keeps the centroid barycentrics valid in fully
     covered quads, so the shader never has to select the center (Mesa does that with
     PRIM_MASK bit 31).
@@ -469,6 +476,9 @@ verified.
   The rows are stored bit-reversed and in target row order; with kPipeRsFragCoordLowerLeft
   they count from the bottom of the target. Stippled pixels leave only the live mask, so
   they stay helper lanes for derivatives until export.
+- **Exec mask:** the fragment shader saves the starting pixels as the live mask before
+  s_wqm adds the helper lanes, and restores it before the exports, as LLVM and ACO do: helper
+  lanes never export with VM set.
 - **Refused, named:**
   - "smooth points";
   - "smooth lines".

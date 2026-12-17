@@ -333,6 +333,7 @@ size_t vram_total(const fb::FbDev* dev) {
 
 fb::FbDev* g_dev = nullptr;
 gpusrv::WorkLog g_work;
+gpusrv::Offenders g_offenders;
 
 // Work that the device gets meanwhile belongs to this client.
 struct WorkScope {
@@ -357,6 +358,7 @@ DrmClientCtx* claim_drm_client(size_t i, uint32_t pid, uint16_t uid) {
     g_drm_clients[i].slot_idx = static_cast<uint32_t>(i);
     g_drm_clients[i].client_pid = pid;
     g_drm_clients[i].client_uid = uid;
+    g_drm_clients[i].losses.guilty = g_offenders.guilty(pid);
     if (g_drm_master_pid == 0u && pid != 0u) g_drm_master_pid = pid;
     return &g_drm_clients[i];
 }
@@ -393,12 +395,14 @@ uint32_t g_scanout_pitch;   // of a surface in the driver's layout, 0: the scree
 bool g_tile_scanout = false, g_tile_rt = true; // new colour buffers of clients that flip, or only draw, get the driver's layout
 bool g_tile_tex = true;                        // new typed textures get it, where FbDev::linear_tex leaves the choice
 
+bool has_color_layout(const fb::FbDev* dev) {
+    return dev->pipe_draw && dev->color_layout && dev->color_show && dev->color_cpu_begin && dev->color_cpu_end;
+}
+
 // The driver's layout of a colour buffer for its uses; false: linear rows
 bool color_layout(fb::FbDev* dev, abi::Fmt2d fmt, uint32_t w, uint32_t h, uint32_t use, fb::ColorSurf& s) {
     s = {};
-    if (!(use & abi::kTexUseTarget) || !(use & abi::kTexUseScanout ? g_tile_scanout : g_tile_rt) || !dev->pipe_draw ||
-        !dev->color_layout || !dev->color_show || !dev->color_cpu_begin || !dev->color_cpu_end)
-        return false;
+    if (!(use & abi::kTexUseTarget) || !(use & abi::kTexUseScanout ? g_tile_scanout : g_tile_rt) || !has_color_layout(dev)) return false;
     s.fmt = gpu::fmt2d(fmt).pipe, s.width = w, s.height = h, s.use = use;
     const bool ok = dev->color_layout(dev, s) && s.tiling && s.pitch && s.bytes && s.bytes <= kMaxBoBytes && !(s.align & (s.align - 1));
     if (!ok) s = {};
@@ -893,6 +897,7 @@ gpu::Vec<uint8_t> g_cmd; // the command that runs, out of reach of the client
 // shared: the client can write to cs meanwhile, so each command is copied before it is checked, upload data excepted.
 int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_t cs_bytes, size_t& off, bool resume, bool shared) {
     if (!dev || (!resume && (!cs || cs_bytes < 4u))) return abi::kErrInval;
+    if (cctx.losses.refused()) return abi::kErrReset;
     uint32_t slice = kCsVerts;
     struct HwFlushGuard {
         fb::FbDev* d;
@@ -1825,6 +1830,15 @@ void show_previous(fb::FbDev* dev) {
     if (s.color.tiling ? show(dev, s, false) : s.is_vram && set_scanout(dev, s.vram_off, false)) g_active_crtc_handle = last->shown;
 }
 
+bool process_lives(abi::IoRing& ring, uint32_t pid) {
+    char path[32] = "/proc/";
+    size_t n = usr::append_uint(path, 6, pid);
+    for (const char* c = "/status"; *c; ++c) path[n++] = *c;
+    const int32_t fd = usr::p9_open(ring, path, 0);
+    if (fd >= 0) usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 109));
+    return fd >= 0;
+}
+
 void cleanup_drm_client(abi::IoRing& ring, fb::FbDev* dev, uint32_t pid) {
     if (pid == 0u) return;
     bool shows = false;
@@ -1841,6 +1855,7 @@ void cleanup_drm_client(abi::IoRing& ring, fb::FbDev* dev, uint32_t pid) {
         }
         shows = c->shown_turn != 0u && c->shown_turn == g_shown_turn;
         g_work.forget(c->losses);
+        if (c->losses.guilty) g_offenders.keep(pid, c->losses.guilty, [&](uint32_t p) { return process_lives(ring, p); });
         *c = DrmClientCtx{};
     }
     if (shows) show_previous(dev);
@@ -1877,7 +1892,8 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
                 ((dev->pipe_draw || gpusrv::g_sw_backend.draw) ? abi::kDrmCapPipe : 0u) |
                 (dev->pipe_draw   ? abi::kDrmCapPipeHw  : 0u) | abi::kDrmCapComposite |
                 (dev->pipe_draw && dev->pipe_2d_pitch ? abi::kDrmCapCompositeHw : 0u) |
-                (gpusrv::SharedBufs::offered(dev) ? abi::kDrmCapShmBuffer : 0u);
+                (gpusrv::SharedBufs::offered(dev) ? abi::kDrmCapShmBuffer : 0u) |
+                (has_color_layout(dev) && g_tile_scanout ? abi::kDrmCapTileScanout : 0u);
     const char* dname = dev->name ? dev->name : "none";
     for (size_t i = 0; i < sizeof(resp.driver) - 1 && dname[i] != '\0'; ++i) resp.driver[i] = dname[i];
 
@@ -2006,7 +2022,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
     } else if (op == abi::DrmOp::kResetStatus) {
         if (uint8_t* out = client_data(ring, cctx, req, sizeof(abi::DrmResetStatus), resp.status)) {
             const gpusrv::Losses& l = cctx.losses;
-            const uint32_t w[] = {sizeof(abi::DrmResetStatus), l.guilty, l.innocent, l.unknown, l.down ? abi::kResetGpuDown : 0u, 0u};
+            const uint32_t w[] = {sizeof(abi::DrmResetStatus), l.guilty, l.innocent, l.unknown, l.down || l.refused() ? abi::kResetGpuDown : 0u, 0u};
             static_assert(sizeof(w) == sizeof(abi::DrmResetStatus));
             for (size_t i = 0; i < sizeof(w) / 4; ++i) abi::wr_le32(out + i * 4, w[i]);
             resp.size = sizeof(w);
