@@ -174,8 +174,10 @@ per command. Larger payloads corrupted terminal text on HD 3000. Wider rows use 
   (`HwCaps::system_copies`).
 - Stream output keeps its write offsets in registers, saved to memory after each draw.
 - Compute shaders run through the media pipeline (`render_compute.cc`): `MEDIA_VFE_STATE`, push constants by `MEDIA_CURBE_LOAD`,
-  `GPGPU_WALKER`, shared memory in an L3 partition. Images are raw buffers (`HwCaps::raw_images`), as there are no typed
-  reads but of 32 bit formats; the program packs and unpacks the texels.
+  `GPGPU_WALKER`, shared memory in an L3 partition. Images are raw buffers (`HwCaps::raw_images`), the program packs and unpacks
+  the texels: typed reads do not have all formats. The PRM (3D-Media-GPGPU Engine, p. 213) has two lists with the same title and an
+  empty project column. The first ends at 64 bits (`R16G16B16A16_UINT`) and fits what Mesa does on Haswell, the second has 128 bit
+  formats, too. Which one is for Haswell is open.
 - Without a geometry shader the hardware counts the triangles of quads and polygons in `gl_PrimitiveID`
   (`HwCaps::polygon_ids`); a fragment program variant shifts the id.
 - `gather4` cannot select green of R32G32 surfaces. Programs gather from surfaces of their own (`kBtGather`) with the format
@@ -530,6 +532,51 @@ Some tests of plain `glbench`, 1024x768: clear colour 207, clear depth 287, 16 l
 170 for each, `update 16x16 + draw` 27, `update 256x256 + draw` 164.
 
 The Air has no numbers yet.
+
+### Quake on the Surface
+
+TyrQuake (NQ, GL) without changes to its renderer, linked to the libGL of the same commit. `demo1` of the registered game, 969
+frames, three runs each, started at 60 °C or less. Main of 17 December 2026 before the native layouts: gpu-srv 308dec3f, libGL
+d8a200af; i7-4650U, HD 5000.
+
+```
+echo set tile_scanout 1 > /dev/fb0/ctl      # or 0, for new windows
+tyr-glquake -basedir /nfs -nosound -mem 64 -window -width 2160 -height 1440 +vid_vsync 0 \
+    +vid_width 2160 +vid_height 1440 +vid_restart +vid_describecurrentmode +timedemo demo1
+```
+
+`vid_restart` is needed for `vid_vsync` and takes the size from `vid_width` and `vid_height`, not from the command line: without them
+the game draws 800x600. `vid_describecurrentmode` prints the mode, and `flips` and `copies` in `/dev/fb0/ctl` count the frames.
+
+| Mode the game reports | Linear window | X-tiled window |
+|---|---|---|
+| 2160 x 1440 windowed, flipped | 103.8, 104.3, 105.3 fps | 140.9, 141.3, 141.2 fps |
+| 640 x 480 windowed, copied | 413.0, 414.7, 409.9 fps | 498.7, 497.7, 500.3 fps |
+
+The package takes 16.9 W, 1.9 W over its TDP, of which the GPU has 10.6 to 10.8 W. It runs at 550 to 800 MHz with 1100 MHz
+requested, most likely held down by the power limit. That is not proven: `GT0_PERF_LIMIT_REASONS` exists from Gen11 on (Linux,
+`intel_gt.c`) and reads 0 here, the MSR for it (0x6b0) is not read yet. Of the CPUs one is asked for 1700 MHz, the others for 759
+to 1200 MHz; their real clock was not measured.
+
+Time on the GPU for a frame at 2160x1440, tiled, from timestamps around each batch. This and the rest of this section come from
+servers built for the measurement, so compare their rates only with each other:
+
+| Part | ms |
+|---|---|
+| drawing, 27 draws in 5.5 batches | 4.75 |
+| clear of colour and of depth | 1.76 |
+| uploads and small writes | 0.17 |
+| idle | 0.53 |
+| frame | 7.21 |
+
+With one thing taken away, drawing takes: one pixel as scissor 0.06 ms, no depth test and no depth writes 3.12 ms, no colour writes
+2.45 ms. So vertices, state and flushes do not matter, pixels and their memory do. Each draw in its own batch: world 3.74 ms, draws
+without depth test 1.16 ms, blended ones 0.08 ms, models 0.04 ms.
+
+- A flip waits for the GPU. Without that the GPU is idle for 0.7 instead of 6.8 % of the time, but the rate only goes from 138.4 to
+  139.4 fps, most likely as the power limit then lowers its clock. At 640x480 it goes from 526 to 557 fps.
+- gpu-srv polls the fence for 90 % of a CPU. Sleeping until the interrupt of the fence saves 1.6 W and is slower: 114.9 instead of
+  139.4 fps, 132.5 with `clock_floor`. A CPU that sleeps slows the ring between the GPU and the memory.
 
 ## Testing without a reboot
 
