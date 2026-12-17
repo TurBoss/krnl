@@ -551,6 +551,9 @@ GPU memory corruption equals physical memory access.
   single-level 64-byte-pitch 2D textures; everything else runs in software per draw. Code generator items marked UNVERIFIED in
   `docs/nv-tesla-3d.md` Part S (exit/join flags, quadop operand order, min/max NaN) have only the
   fixed-function programs as hardware coverage.
+- `/dev/fb0/ctl` is written anew for every read. If a number gets a digit longer between two reads of one open file, the
+  second part starts at the wrong byte and a value is wrong (seen: `draw_sw=00`). A copy of the text per open file would
+  fix it. Open.
 
 ## Design
 

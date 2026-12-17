@@ -691,7 +691,8 @@ void tex_sample(void* stage, const TexReq& q) {
     const Target ti = target_info(q.target);
     Reg& o = *q.dst;
     if (q.op == Op::kTxs) return tex_size(u, ti, q.target, q);
-    if (!u.ok || shader::is_ms(q.target) != (u.tex.samples > 1)) {
+    const bool ms = u.tex.target == abi::PipeTexTarget::k2DMS || u.tex.target == abi::PipeTexTarget::k2DMSArray;
+    if (!u.ok || shader::is_ms(q.target) != (ms || u.tex.samples > 1)) {
         const float v[4] = {0.0f, 0.0f, 0.0f, 1.0f};
         for (uint32_t l = 0; l < kLanes; ++l) write_lane(o, l, v, nullptr, q.ret);
         return;

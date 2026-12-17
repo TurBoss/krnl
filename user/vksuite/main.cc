@@ -4777,8 +4777,29 @@ void exchange_reference(uint32_t* v, const uint32_t* size, uint32_t round) {
     }
 }
 
-void test_compute_exchange() {
-    g_test = "compute-exchange";
+// The same for flow.comp
+void flow_reference(uint32_t* v, const uint32_t* size, uint32_t round) {
+    const uint32_t n = size[0] * size[1] * size[2];
+    uint32_t s[1024], y[1024];
+    for (uint32_t g = 0; g < 12; ++g, v += n)
+        for (uint32_t i = 0; i < 3 + round; ++i) {
+            for (uint32_t l = 0; l < n; ++l) s[l] = v[l] + i;
+            for (uint32_t l = 0; l < n; ++l) y[l] = s[(l + 1 + i) % n];
+            if ((g % 3 + i) & 1) {
+                for (uint32_t l = 0; l < n; ++l) {
+                    v[l] ^= y[l];
+                    for (uint32_t k = 0; k < (l & 7); ++k) v[l] = v[l] * 5 + k;
+                }
+            } else {
+                for (uint32_t l = 0; l < n; ++l) s[l] = (l & 3 ? y[l] : y[l] ^ 85 * i) * 3;
+                for (uint32_t l = 0; l < n; ++l) v[l] += s[(l * 7 + i) % n];
+            }
+            if (i == 2 + g / 3 % 2) break;
+        }
+}
+
+void run_exchange(const char* name, const uint32_t* spv, size_t spv_size, void (*reference)(uint32_t* v, const uint32_t* size, uint32_t round)) {
+    g_test = name;
     if (!g_compute) return;
     const VkPhysicalDeviceLimits& lim = C.props.limits;
     const uint32_t most = lim.maxComputeWorkGroupInvocations < 1024 ? lim.maxComputeWorkGroupInvocations : 1024;
@@ -4791,7 +4812,7 @@ void test_compute_exchange() {
         const VkSpecializationMapEntry map[3] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}};
         const VkSpecializationInfo spec{3, map, 12, size};
         const VkDescriptorType t = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        CsPipe c = make_cs(kSpv_exchange_comp, sizeof(kSpv_exchange_comp), &t, 1, 4, &spec);
+        CsPipe c = make_cs(spv, spv_size, &t, 1, 4, &spec);
         Buf b = make_buffer(n * 12 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         auto* v = reinterpret_cast<uint32_t*>(b.map);
         auto* want = static_cast<uint32_t*>(malloc(n * 12 * 4));
@@ -4803,7 +4824,7 @@ void test_compute_exchange() {
             vkCmdPushConstants(C.cmd, c.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &round);
             vkCmdDispatch(C.cmd, 3, 2, 2);
             cs_memory_barrier();
-            exchange_reference(want, size, round);
+            reference(want, size, round);
         }
         submit();
         uint32_t bad = 0;
@@ -4816,6 +4837,11 @@ void test_compute_exchange() {
         free_buffer(b);
         free_cs(c);
     }
+}
+
+void test_compute_exchange() {
+    run_exchange("compute-exchange", kSpv_exchange_comp, sizeof(kSpv_exchange_comp), exchange_reference);
+    run_exchange("compute-flow", kSpv_flow_comp, sizeof(kSpv_flow_comp), flow_reference);
 }
 
 // unknown: the shader declares no formats, the views decide (shaderStorageImageRead/WriteWithoutFormat)
