@@ -3153,8 +3153,8 @@ static bool copy_image_format(GLenum internalformat, GLenum& format, GLenum& typ
     const GLenum b = base_internal_format(static_cast<GLint>(internalformat));
     copy_transfer(color_fmt(internalformat), format, type);
     if (!depth_base(b)) return read_class_ok(color_fmt(internalformat));
-    format = b, type = b == GL_DEPTH_STENCIL ? GL_UNSIGNED_INT_24_8 : GL_FLOAT;
-    if (!read_has_depth(ctx())) return set_err(GL_INVALID_OPERATION), false;
+    format = b, type = b == GL_DEPTH_STENCIL ? GL_UNSIGNED_INT_24_8 : b == GL_STENCIL_INDEX ? GL_UNSIGNED_BYTE : GL_FLOAT;
+    if (!(b == GL_STENCIL_INDEX ? read_has_stencil(ctx()) : read_has_depth(ctx()))) return set_err(GL_INVALID_OPERATION), false;
     return true;
 }
 
@@ -3205,7 +3205,7 @@ void glCopyTexSubImage1D(GLenum target, GLint level, GLint xoffset, GLint x, GLi
 
 // Component sizes and types of a texture image (GL 2.1 table 6.17); false for other parameters
 bool glint::tex_format_param(GLenum base, GLenum ifmt, bool comp_signed, GLenum pname, GLint* params) {
-    const bool rgb = base == GL_RGB || base == GL_RGBA;
+    const bool rgb = base == GL_RGB || base == GL_RGBA, depth = depth_base(base) && base != GL_STENCIL_INDEX;
     const abi::PipeFmt fmt = color_fmt(ifmt);
     GLint bits[4];
     color_fmt_bits(fmt, bits);
@@ -3232,10 +3232,10 @@ bool glint::tex_format_param(GLenum base, GLenum ifmt, bool comp_signed, GLenum 
         break;
     case GL_TEXTURE_SHARED_SIZE: *params = fmt == abi::PipeFmt::kR9G9B9E5Float ? 5 : 0; break;
     case GL_TEXTURE_DEPTH_TYPE:
-        *params = !depth_base(base) ? 0 : static_cast<GLint>(ds_depth_bits(ds_fmt(ifmt)) == 32 ? GL_FLOAT : GL_UNSIGNED_NORMALIZED);
+        *params = !depth ? 0 : static_cast<GLint>(ds_depth_bits(ds_fmt(ifmt)) == 32 ? GL_FLOAT : GL_UNSIGNED_NORMALIZED);
         break;
-    case GL_TEXTURE_DEPTH_SIZE: *params = depth_base(base) ? ds_depth_bits(ds_fmt(ifmt)) : 0; break;
-    case GL_TEXTURE_STENCIL_SIZE: *params = base == GL_DEPTH_STENCIL ? 8 : 0; break;
+    case GL_TEXTURE_DEPTH_SIZE: *params = depth ? ds_depth_bits(ds_fmt(ifmt)) : 0; break;
+    case GL_TEXTURE_STENCIL_SIZE: *params = base == GL_DEPTH_STENCIL || base == GL_STENCIL_INDEX ? 8 : 0; break;
     default: return false;
     }
     return true;
@@ -4373,7 +4373,6 @@ void glTexEnvfv(GLenum target, GLenum pname, const GLfloat* params) {
 bool glint::tex_image_args(uint32_t k, bool proxy, GLint level, GLint internalformat, GLsizei width, GLsizei height,
                            GLsizei depth, GLint border, GLenum format, GLenum type) {
     if (const GLenum e = px_error(format, type)) return set_err(e), false;
-    if (format == GL_STENCIL_INDEX) return set_err(GL_INVALID_OPERATION), false; // no stencil textures
     if (const GlTexture* t = proxy ? nullptr : find_tex(ctx(), ctx().tex_units[ctx().active_tex_unit].bound[k]); t && t->immutable)
         return set_err(GL_INVALID_OPERATION), false;
     const GLenum base = ifmt_removed(static_cast<GLenum>(internalformat)) ? GL_NONE : base_internal_format(internalformat);
@@ -4394,8 +4393,7 @@ bool glint::tex_image_args(uint32_t k, bool proxy, GLint level, GLint internalfo
         (border != 0 && border != 1) ||
         (border && (width < 2 || k == kTgtCubeArray || (k != kTgt1D && k != kTgt1DArray && height < 2) || (k == kTgt3D && depth < 2))))
         return set_err(GL_INVALID_VALUE), false;
-    // Depth and depth/stencil data go into either depth base format (like Mesa's texture_formats_agree)
-    if (depth_base(base) != depth_base(format) || (k == kTgt3D && depth_base(base)) ||
+    if (!format_agrees(base, format) || (k == kTgt3D && depth_base(base)) ||
         int_pixels(format) != fmt_is_int(color_fmt(static_cast<GLenum>(internalformat))))
         return set_err(GL_INVALID_OPERATION), false;
     const int64_t lim = max ? int64_t{max >> level} + 2 * border : 0;
@@ -4573,7 +4571,6 @@ static void tex_sub_image_12(GLenum target, GLint level, GLint xoffset, GLint yo
                       GLenum format, GLenum type, const void* pixels) {
     // Argument errors of GL 2.1 section 3.8.2: the level must be defined and hold the rectangle
     if (const GLenum e = px_error(format, type)) return set_err(e);
-    if (format == GL_STENCIL_INDEX) return set_err(GL_INVALID_OPERATION);
     GlContext& g = ctx();
     GlTexture* texp = sub_rect_tex(target, level, xoffset, yoffset, width, height);
     if (!texp || !sub_format_ok(*texp, format, type)) return;
@@ -4675,7 +4672,6 @@ static GlTexture* pipe2d_sub_args(uint32_t k, uint32_t face, GLint level, GLint 
 static void tex_sub_image_pipe2d(uint32_t k, uint32_t face, GLint level, GLint xoffset, GLint yoffset, GLsizei width,
                                  GLsizei height, GLenum format, GLenum type, const void* pixels) {
     if (const GLenum e = px_error(format, type)) return set_err(e);
-    if (format == GL_STENCIL_INDEX) return set_err(GL_INVALID_OPERATION);
     GlTexture* tp = pipe2d_sub_args(k, face, level, xoffset, yoffset, width, height);
     if (!tp || !sub_format_ok(*tp, format, type) || !pixels || !width || !height) return;
     if (comp_find(*tp, static_cast<uint32_t>(level), face))
@@ -4807,7 +4803,6 @@ static GlTexture* slice_sub_args(uint32_t k, GLint level, GLint x, GLint y, GLin
 static void tex_sub_image_slices(uint32_t k, GLint level, GLint x, GLint y, GLint z, GLsizei w, GLsizei h, GLsizei d,
                                  GLenum format, GLenum type, const void* pixels) {
     if (const GLenum e = px_error(format, type)) return set_err(e);
-    if (format == GL_STENCIL_INDEX) return set_err(GL_INVALID_OPERATION);
     GlTexture* t = slice_sub_args(k, level, x, y, z, w, h, d);
     if (!t || !sub_format_ok(*t, format, type) || !pixels || !w || !h || !d) return;
     if (comp_find(*t, static_cast<uint32_t>(level), kCubeFaces))
@@ -4889,11 +4884,12 @@ static void copy_to_pipe(GlTexture& t, uint32_t l, uint32_t layer, GLint xoffset
     // Depth images copy the depth buffer, packed depth/stencil images the stencil too
     const bool depth = depth_base(t.base_fmt);
     if (!depth && !read_class_ok(fmt)) return;
-    const GlImagePlace src = !depth ? fb_color_place(g) : read_has_depth(g) ? fb_zs_place(g) : GlImagePlace{};
+    const bool index = t.base_fmt == GL_STENCIL_INDEX, has = index ? read_has_stencil(g) : read_has_depth(g);
+    const GlImagePlace src = !depth ? fb_color_place(g) : has ? fb_zs_place(g) : GlImagePlace{};
     if (!src.handle) return set_err(GL_INVALID_OPERATION);
-    // Whole texels of one depth format copy fastest; the stencil of depth textures has no meaning
-    const bool stencil = t.base_fmt == GL_DEPTH_STENCIL ? read_has_stencil(g) : read_zs_fmt(g) == fmt;
-    const uint32_t mask = !depth ? abi::kPipeBlitColor : abi::kPipeBlitDepth | (stencil ? abi::kPipeBlitStencil : 0u);
+    // Whole texels of one depth format copy fastest; the part that a texture lacks has no meaning
+    const bool same = read_zs_fmt(g) == fmt, stencil = index || (t.base_fmt == GL_DEPTH_STENCIL ? read_has_stencil(g) : same);
+    const uint32_t mask = !depth ? abi::kPipeBlitColor : (!index || same ? abi::kPipeBlitDepth : 0u) | (stencil ? abi::kPipeBlitStencil : 0u);
     flush_tris();
     const int32_t fb_h = static_cast<int32_t>(fb_read_height(g));
     const int32_t d[4] = {xoffset, yoffset, xoffset + width, yoffset + height};
@@ -4914,7 +4910,8 @@ static void copy_depth_12(GlTexture& t, uint32_t l, GLint xoffset, GLint yoffset
     state_changed(kSgTexObj);
     GlContext& g = ctx();
     if (!g.glsl) return;
-    if (!read_has_depth(g)) return set_err(GL_INVALID_OPERATION);
+    const bool index = t.base_fmt == GL_STENCIL_INDEX;
+    if (!(index ? read_has_stencil(g) : read_has_depth(g))) return set_err(GL_INVALID_OPERATION);
     const int64_t lw = t.width >> l ? t.width >> l : 1u, lh = t.height >> l ? t.height >> l : 1u;
     if (int64_t{xoffset} + width > lw || int64_t{yoffset} + height > lh) return set_err(GL_INVALID_VALUE);
     if (t.pipe_handle && l < t.pipe_levels && (t.pipe_defined >> l & 1u)) {
@@ -4923,9 +4920,9 @@ static void copy_depth_12(GlTexture& t, uint32_t l, GLint xoffset, GLint yoffset
         return;
     }
     const bool ds = t.base_fmt == GL_DEPTH_STENCIL && read_has_stencil(g);
-    const GLenum format = ds ? GL_DEPTH_STENCIL : GL_DEPTH_COMPONENT;
+    const GLenum format = ds ? GL_DEPTH_STENCIL : index ? GL_STENCIL_INDEX : GL_DEPTH_COMPONENT;
     const bool f32 = read_zs_fmt(g) == abi::PipeFmt::kZ32FloatS8X24Uint;
-    const GLenum type = !ds ? GL_FLOAT : f32 ? GL_FLOAT_32_UNSIGNED_INT_24_8_REV : GL_UNSIGNED_INT_24_8;
+    const GLenum type = index ? GL_UNSIGNED_BYTE : !ds ? GL_FLOAT : f32 ? GL_FLOAT_32_UNSIGNED_INT_24_8_REV : GL_UNSIGNED_INT_24_8;
     gpu::Vec<uint8_t> buf;
     if (!buf.resize(size_t(width) * size_t(height) * px_bytes(format, type))) return set_err(GL_OUT_OF_MEMORY);
     const uint32_t pa = g.pack_align, pr = g.pack_row_len, px = g.pack_skip_px, py = g.pack_skip_rows;
@@ -6416,7 +6413,7 @@ void glGenerateMipmap(GLenum target) {
     GlContext& g = ctx();
     if (!g.ready) return;
     GlTexture* tp = find_tex(g, g.tex_units[g.active_tex_unit].bound[tex_tgt(target)]);
-    if (tp && (fmt_is_int(color_fmt(tp->ifmt)) || tp->base_fmt == GL_DEPTH_STENCIL)) // do not filter, as in Mesa
+    if (tp && (fmt_is_int(color_fmt(tp->ifmt)) || tp->base_fmt == GL_DEPTH_STENCIL || tp->base_fmt == GL_STENCIL_INDEX)) // do not filter, as in Mesa
         return set_err(GL_INVALID_OPERATION);
     // Cube maps: per face, from a cube complete base level (ARB_framebuffer_object)
     if (target == GL_TEXTURE_CUBE_MAP) {

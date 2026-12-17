@@ -5497,6 +5497,8 @@ void store_texels(const GlTexture& t, abi::PipeFmt zf, abi::PipeFmt sf, GLenum f
         if (format == GL_DEPTH_STENCIL) {
             px = px_unpack_ds(type, src + c * bpp);
             if (t.base_fmt != GL_DEPTH_STENCIL) px.s = 0u;
+        } else if (format == GL_STENCIL_INDEX) {
+            px.s = px_unpack_stencil(type, src + c * bpp);
         } else {
             float v[4];
             px_unpack(format, type, src + c * bpp, v);
@@ -6032,8 +6034,8 @@ void glsl_tex_gen_mips(GlTexture& t) {
     if (t.max_level != 0) tex_pipe_grow(t);
     // The colour blit reduces 1D and 2D colour images, each cube map face and array layer
     const bool cube = t.target == GL_TEXTURE_CUBE_MAP;
-    // Depth images reduce depth alone with the linear filter, like Mesa's util_gen_mipmap
-    const bool zs = fmt_is_ds(t.pipe_fmt);
+    // Depth images reduce depth alone with the linear filter, like Mesa's util_gen_mipmap; stencil does not filter
+    const bool zs = fmt_is_ds(t.pipe_fmt), index = t.base_fmt == GL_STENCIL_INDEX;
     // 3D textures and other storage reduce on the CPU through float images
     if (t.target == GL_TEXTURE_3D || (!zs && !fmt_can(t.pipe_fmt, abi::kFmtCapRender | abi::kFmtCapFilter))) return tex_gen_mips_cpu(t);
     flush_tris();
@@ -6052,7 +6054,7 @@ void glsl_tex_gen_mips(GlTexture& t) {
                 const int32_t d[4] = {0, 0, static_cast<int32_t>(dw), static_cast<int32_t>(dh)};
                 const int32_t s[4] = {0, 0, static_cast<int32_t>(sw), static_cast<int32_t>(sh)};
                 const uint32_t clip[4] = {0u, 0u, dw, dh};
-                glsl_blit(t.pipe_handle, vl + l, t.pipe_handle, vl + l - 1, d, s, clip, abi::kPipeBlitDepth, dw != sw || dh != sh,
+                glsl_blit(t.pipe_handle, vl + l, t.pipe_handle, vl + l - 1, d, s, clip, index ? abi::kPipeBlitStencil : abi::kPipeBlitDepth, !index && (dw != sw || dh != sh),
                           vf + f, vf + f);
                 tex_mark_defined(t, f, l);
                 continue;

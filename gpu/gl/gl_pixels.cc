@@ -326,6 +326,8 @@ DsTexel px_unpack_ds(GLenum type, const void* src) {
     return {depth_transfer(t.z), stencil_transfer(t.s) & 0xffu};
 }
 
+uint32_t px_unpack_stencil(GLenum type, const void* src) { return stencil_transfer(static_cast<int32_t>(px_index(type, src))) & 0xffu; }
+
 // Packs one framebuffer pixel (section 4.3.2): RGBA colour, depth in v[0], or the stencil index in v[0].
 // Texture images (glGetTexImage) take luminance from R alone (table 6.1).
 void px_pack(GLenum format, GLenum type, const float v[4], void* dst, bool tex_image, bool clamp) {
@@ -440,6 +442,7 @@ GLenum base_internal_format(GLint f) {
     // Packed depth/stencil textures are pipe textures (EXT_packed_depth_stencil comes with the pipeline)
     case GL_DEPTH_STENCIL: case GL_DEPTH24_STENCIL8:
         return ctx().glsl ? GL_DEPTH_STENCIL : GL_NONE;
+    case GL_STENCIL_INDEX: case GL_STENCIL_INDEX8: return stencil_tex_ok() ? GL_STENCIL_INDEX : GL_NONE;
     case GL_RGBA16F: case GL_RGBA32F: return color_float() ? GL_RGBA : GL_NONE;
     case GL_RGB16F: case GL_RGB32F: return color_float() ? GL_RGB : GL_NONE;
     case GL_ALPHA16F_ARB: case GL_ALPHA32F_ARB: return color_float() ? GL_ALPHA : GL_NONE;

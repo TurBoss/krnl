@@ -138,6 +138,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_texture_float", kColorFloat},
     {"GL_ARB_texture_non_power_of_two", kNpot},
     {"GL_ARB_texture_rectangle", kGlsl},
+    {"GL_ARB_texture_stencil8", kStencilTex},
     {"GL_ARB_texture_storage", kGlsl},
     {"GL_ARB_texture_swizzle", kGlsl},
     {"GL_ARB_texture_view", kTexView},

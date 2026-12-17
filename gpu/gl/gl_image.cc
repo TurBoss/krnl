@@ -151,7 +151,7 @@ void clear_image(GLuint texture, GLint level, const TexRegion* sub, GLenum forma
         if (Slice s; compressed(*t, l, static_cast<uint32_t>(z)) || !slice_at(*t, l, static_cast<uint32_t>(z), s)) return set_err(GL_INVALID_OPERATION);
     if (const GLenum e = px_error(format, type)) return set_err(e);
     const bool depth = depth_base(t->base_fmt), ints = int_fmt(t->ifmt) != PipeFmt::kNone;
-    if (depth ? format != t->base_fmt : depth_base(format) || format == GL_STENCIL_INDEX || format == GL_COLOR_INDEX || int_pixels(format) != ints)
+    if (depth ? format != t->base_fmt : depth_base(format) || format == GL_COLOR_INDEX || int_pixels(format) != ints)
         return set_err(GL_INVALID_OPERATION);
     if (!r.w || !r.h || !r.d) return;
     constexpr uint32_t kZeros[4] = {};
@@ -193,10 +193,9 @@ void get_sub_image(GLuint texture, GLint level, TexRegion r, GLenum format, GLen
     const TexRegion api = r;
     GlTexture* t = query_tex(texture, level, r, size);
     if (!t) return;
-    if (const GLenum e = format == GL_STENCIL_INDEX ? GL_INVALID_ENUM : px_error(format, type)) return set_err(e);
+    if (const GLenum e = format == GL_STENCIL_INDEX && !stencil_tex_ok() ? GL_INVALID_ENUM : px_error(format, type)) return set_err(e);
     if (!r.w || !r.h || !r.d) return;
-    if (depth_base(format) != depth_base(t->base_fmt) || (format == GL_DEPTH_STENCIL && t->base_fmt != format) ||
-        int_pixels(format) != (int_fmt(t->ifmt) != PipeFmt::kNone))
+    if (!read_agrees(t->base_fmt, format) || int_pixels(format) != (int_fmt(t->ifmt) != PipeFmt::kNone))
         return set_err(GL_INVALID_OPERATION);
     const bool stacked = tex_stacked(*t) || t->target == GL_TEXTURE_CUBE_MAP;
     const GLsizei images = stacked ? api.d : 0;

@@ -38,7 +38,7 @@ libGL offers an extension when the caps have what it needs, and nothing has to b
 | ARB_clip_control | nothing: every backend has `kPipeRsClipHalfZ`, the origin turns the viewport and the front face in libGL |
 | KHR_robustness, ARB_robustness | `DrmOp::kResetStatus`; robust buffer access is what gpu-srv does for every context |
 | KHR_debug, ARB_debug_output | nothing: libGL reports its errors with the command that raised them, `glContextDebug()` asks for a debug context |
-| ARB_stencil_texturing | `kFmtCapTexture` of `kS8Uint`, integers in shaders |
+| ARB_stencil_texturing, ARB_texture_stencil8 (stored with unused depth) | `kFmtCapTexture` of `kS8Uint`, integers in shaders |
 | ARB_framebuffer_no_attachments | `kPipeFeat2EmptySamples` |
 | ARB_texture_compression_bptc | `kPipeFeat2TexBptc`, two- and three-dimensional images |
 | ARB_shader_draw_parameters | instancing, buffer textures |

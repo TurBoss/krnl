@@ -106,8 +106,8 @@ Res resource(GLenum target, uint32_t k, GLenum ifmt) {
     t.ifmt = ifmt, t.base_fmt = r.base;
     r.store = r.rbo() ? r.fmt : tex_pipe_fmt(t);
     r.ok = true;
-    if (tgt_ms(k)) r.ok = tex_ms_ok() && r.base != GL_STENCIL_INDEX && r.renderable();
-    else if (k == kTgt3D) r.ok = !r.depth();
+    if (tgt_ms(k)) r.ok = tex_ms_ok() && (r.base != GL_STENCIL_INDEX || base_internal_format(static_cast<GLint>(ifmt)) != GL_NONE) && r.renderable();
+    else if (k == kTgt3D) r.ok = !r.depth() && !r.stencil();
     if (r.comp != abi::PipeFmt::kNone && k != kTgt2D && k != kTgtCube && !comp_sliced(k, static_cast<GLint>(ifmt))) r.ok = false;
     return r;
 }
@@ -284,7 +284,7 @@ bool query(const Res& r, GLenum pname, int64_t& v) {
     case GL_SRGB_READ: return full(r.srgb() && !r.rbo());
     case GL_SRGB_WRITE: return full(r.srgb() && r.renderable());
     case GL_SRGB_DECODE_ARB: return full(r.srgb() && !r.rbo() && !tgt_ms(r.k));
-    case GL_FILTER: return full(r.image() && fmt_can(r.store, abi::kFmtCapFilter));
+    case GL_FILTER: return full(r.image() && r.base != GL_STENCIL_INDEX && fmt_can(r.store, abi::kFmtCapFilter));
     case GL_VERTEX_TEXTURE: return full(!r.rbo() && (g.pipe_caps.features & abi::kPipeFeatVsTexture) && g.pipe_caps.max_vs_units);
     case GL_GEOMETRY_TEXTURE: return full(!r.rbo() && gs_ok());
     case GL_FRAGMENT_TEXTURE: return full(!r.rbo());

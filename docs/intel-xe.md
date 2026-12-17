@@ -576,7 +576,7 @@ The same backend compiles for Haswell; `Gen` holds the differences. Facts follow
   fragment shaders, stream output) need `Sem::kCullDist` vec4s in one piece: a vec4 that has a slot of its own is read from
   there, one that shares a slot is written a second time behind the distances. `UserClipDistanceCullTestEnableBitmask` is
   set in 3DSTATE_VS or 3DSTATE_GS, whichever is last, and forced to the same value in 3DSTATE_CLIP.
-- **Stencil views** (`kFmtCapTexture` of `kS8Uint`, GL_ARB_stencil_texturing; Gfx12 only so far): the stencil byte is read
+- **Stencil views** (`kFmtCapTexture` of `kS8Uint`, GL_ARB_stencil_texturing, GL_ARB_texture_stencil8; Gfx12 only so far): the stencil byte is read
   as a channel of the packed linear texels, alpha of `R8G8B8A8_UINT` for Z24S8 and green of `R32G32_UINT` for Z32F S8X24
   (whose X24 bits are 0). The channel select moves it to red, and the border colour is the same in all channels.
   Multisampled textures have the stencil as an interleaved `R8_UINT` surface of its own, the one that draws use.

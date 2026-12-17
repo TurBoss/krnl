@@ -1092,7 +1092,7 @@ void xfb_release();
 bool viewports_ok(); // GL_ARB_viewport_array
 bool cull_distance_ok(); // GL_ARB_cull_distance
 bool no_attach_ok();     // GL_ARB_framebuffer_no_attachments
-bool stencil_tex_ok(); // GL_ARB_stencil_texturing
+bool stencil_tex_ok(); // GL_ARB_stencil_texturing, GL_ARB_texture_stencil8
 uint32_t max_viewports();
 float window_y(const GlContext& g, float ndc); // window coordinates of the first viewport
 float window_z(const GlContext& g, float ndc);
@@ -1923,7 +1923,9 @@ inline bool fmt_is_ds(abi::PipeFmt f) {
     return f == abi::PipeFmt::kZ24UnormS8Uint || f == abi::PipeFmt::kZ32FloatS8X24Uint;
 }
 // Whether samplers read the stencil of a texture, as unsigned integers
-inline bool tex_stencil_view(const GlTexture& t) { return t.base_fmt == GL_DEPTH_STENCIL && t.ds_mode == GL_STENCIL_INDEX; }
+inline bool tex_stencil_view(const GlTexture& t) {
+    return t.base_fmt == GL_STENCIL_INDEX || (t.base_fmt == GL_DEPTH_STENCIL && t.ds_mode == GL_STENCIL_INDEX);
+}
 inline abi::PipeFmt tex_view_fmt(const GlTexture& t) { return t.shared && !fmt_is_ds(t.pipe_fmt) ? t.pipe_fmt : abi::PipeFmt::kNone; }
 // Storage of colour images: 8 bits per component, sRGB encoded for the GL_EXT_texture_sRGB formats, half / float
 // RGBA for the GL_ARB_texture_float formats, the packed float formats, 16-bit or 10/10/10/2-bit normalized, or signed
@@ -1976,10 +1978,20 @@ void ds_store(abi::PipeFmt f, uint32_t* p, const DsTexel& t);
 // GL_DEPTH_STENCIL pixels with the depth and index transfer operations
 void px_pack_ds(GLenum type, const DsTexel& t, void* dst);
 DsTexel px_unpack_ds(GLenum type, const void* src);
+uint32_t px_unpack_stencil(GLenum type, const void* src); // GL_STENCIL_INDEX pixel with the index transfer operations
 GLenum base_internal_format(GLint internalformat);
 bool generic_compressed(GLenum ifmt); // glTexImage stores these formats uncompressed
-// Depth textures: GL_DEPTH_COMPONENT and packed GL_DEPTH_STENCIL images
-inline bool depth_base(GLenum base) { return base == GL_DEPTH_COMPONENT || base == GL_DEPTH_STENCIL; }
+// Images in depth/stencil storage: GL_DEPTH_COMPONENT, GL_DEPTH_STENCIL and GL_STENCIL_INDEX, whose depth is unused
+inline bool depth_base(GLenum base) { return base == GL_DEPTH_COMPONENT || base == GL_DEPTH_STENCIL || base == GL_STENCIL_INDEX; }
+// Whether pixels of a format specify images of a base format; depth and depth/stencil data go into either
+// depth base format (like Mesa's texture_formats_agree)
+inline bool format_agrees(GLenum base, GLenum format) {
+    return depth_base(base) == depth_base(format) && (base == GL_STENCIL_INDEX) == (format == GL_STENCIL_INDEX);
+}
+// Whether images of a base format can be read as format: each of the two parts of packed images too
+inline bool read_agrees(GLenum base, GLenum format) {
+    return depth_base(base) == depth_base(format) && (!depth_base(base) || base == GL_DEPTH_STENCIL || base == format);
+}
 inline abi::PipeFmt image_fmt(GLenum base, GLenum ifmt) { return depth_base(base) ? ds_fmt(ifmt) : color_fmt(ifmt); }
 uint32_t px_texel(GLenum format, GLenum type, const void* src, GLenum base, bool ff);
 void px_texels(GLenum format, GLenum type, const uint8_t* src, uint32_t n, GLenum base, bool ff, uint32_t* out);

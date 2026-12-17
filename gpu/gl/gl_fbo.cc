@@ -1267,7 +1267,7 @@ static void pack_tex_texel(GLenum base, abi::PipeFmt fmt, const uint32_t* p, GLe
 
 static void pack_ds_texel(const DsTexel& t, GLenum format, GLenum type, uint8_t* o) {
     if (format == GL_DEPTH_STENCIL) return px_pack_ds(type, t, o);
-    const float v[4] = {static_cast<float>(t.z), 0.0f, 0.0f, 1.0f};
+    const float v[4] = {format == GL_STENCIL_INDEX ? static_cast<float>(t.s) : static_cast<float>(t.z), 0.0f, 0.0f, 1.0f};
     px_pack(format, type, v, o, true);
 }
 
@@ -1317,8 +1317,7 @@ void glGetTexImage(GLenum target, GLint level, GLenum format, GLenum type, GLvoi
     const uint32_t face = cube_face(target), k = face < kCubeFaces ? kTgtCube : tex_img_tgt(target);
     if (k == kTgtCount || target == GL_TEXTURE_CUBE_MAP) return set_err(GL_INVALID_ENUM);
     if (level < 0 || level >= static_cast<GLint>(abi::kMaxTexLevels)) return set_err(GL_INVALID_VALUE);
-    if (format == GL_STENCIL_INDEX) return set_err(GL_INVALID_ENUM);
-    if (const GLenum e = px_error(format, type)) return set_err(e);
+    if (const GLenum e = format == GL_STENCIL_INDEX && !stencil_tex_ok() ? GL_INVALID_ENUM : px_error(format, type)) return set_err(e);
     GlTexture* tp = find_tex(g, g.tex_units[g.active_tex_unit].bound[k]);
     uint32_t w, h, d = 1u, stored = 0u;
     if (!tp || !g.shm_buf) return;
@@ -1331,9 +1330,7 @@ void glGetTexImage(GLenum target, GLint level, GLenum format, GLenum type, GLvoi
         !(g.glsl && (stored = glsl_tex_stored(*tp, static_cast<uint32_t>(level), face, w, h, d))))
         return;
     GlTexture& t = *tp;
-    // GL_DEPTH_STENCIL reads need stencil in the image (EXT_packed_depth_stencil)
-    if (depth_base(format) != depth_base(t.base_fmt) || (format == GL_DEPTH_STENCIL && t.base_fmt != format) ||
-        int_pixels(format) != fmt_is_int(image_fmt(t.base_fmt, t.ifmt)))
+    if (!read_agrees(t.base_fmt, format) || int_pixels(format) != fmt_is_int(image_fmt(t.base_fmt, t.ifmt)))
         return set_err(GL_INVALID_OPERATION);
     const uint32_t slices = stored ? d : tex_slices(t, t.depth, static_cast<uint32_t>(level));
     const void* p = pixels;
