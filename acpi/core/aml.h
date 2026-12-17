@@ -109,7 +109,8 @@ public:
     Ptr make_buf(const void* data, size_t n);
 
     const char* error() const { return err_; }
-    const char* error_name() const { return err_name_; } // of the object that was looked for, or ""
+    const char* error_name() const { return err_name_; } // the object that was looked for, the refused access, or ""
+    void clear_error() { err_ = nullptr, err_name_[0] = 0; }
 
 private:
     struct Cur {
@@ -205,6 +206,7 @@ private:
     Ptr read_field(Obj& f);
     void write_field(Obj& f, const Ptr& v);
     bool load_from(Obj& src);
+    bool refused(Space space, uint64_t addr, bool write);
 
     uint64_t mask(uint64_t v) const { return wide_ ? v : v & 0xFFFFFFFFu; }
     uint32_t int_bytes() const { return wide_ ? 8 : 4; }
@@ -212,7 +214,7 @@ private:
     const Machine& m_;
     Node* root_ = nullptr;
     const char* err_ = nullptr;
-    char err_name_[5]{};
+    char err_name_[28]{};
     uint32_t depth_ = 0;
     uint32_t gl_depth_ = 0; // the global lock is recursive
     uint64_t steps_ = 0; // bounds loops that wait for an answer that never comes

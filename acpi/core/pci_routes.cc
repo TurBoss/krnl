@@ -100,6 +100,7 @@ struct Router {
         const Ptr t = a.eval(prt);
         if (!t || t->type != Type::kPkg) return problem(prt, "no routing table");
         for (size_t i = 0; i < t->items.size() && !full; ++i) {
+            a.clear_error(); // a link that cannot be set takes only its own entries with it
             const Ptr e = item(t, i), adr = item(e, 0), pin = item(e, 1), source = item(e, 2), index = item(e, 3);
             if (!adr || !pin || !source || !index || adr->type != Type::kInt || pin->type != Type::kInt || pin->num > 3 || index->type != Type::kInt) {
                 problem(prt, "wrong entry");

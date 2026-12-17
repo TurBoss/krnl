@@ -73,6 +73,14 @@ DefinitionBlock ("", "DSDT", 2, "KRNL", "ECTEST", 1)
     }
     Method (_SRS, 1) { CreateDWordField (Arg0, 5, IRQ0) PRTC = IRQ0 }
   }
+  Device (\_SB.LNKD) { // writes to a port that is refused
+    Name (_HID, EisaId ("PNP0C0F"))
+    OperationRegion (PICR, SystemIO, 0xA1, 1)
+    Field (PICR, ByteAcc, NoLock, Preserve) { PMSK, 8 }
+    Method (_STA) { Return (9) }
+    Name (_PRS, ResourceTemplate () { IRQ (Level, ActiveLow, Shared) { 12 } })
+    Method (_SRS, 1) { PMSK = 0 }
+  }
   Device (\_SB.PCI0) {
     Name (_HID, EisaId ("PNP0A08"))
     Name (_CID, EisaId ("PNP0A03"))
@@ -80,6 +88,7 @@ DefinitionBlock ("", "DSDT", 2, "KRNL", "ECTEST", 1)
     Method (_PRT) {
       If (PICM) { Return (Package () { Package () { 0x1DFFFF, 0, Zero, 23 }, Package () { 0x1AFFFF, 1, Zero, 0x15 } }) }
       Return (Package () {
+        Package () { 0x1BFFFF, 0, \_SB.LNKD, 0 },
         Package () { 0x1DFFFF, 0, \_SB.LNKA, 0 }, Package () { 0x1AFFFF, 1, \_SB.LNKB, 0 }, Package () { 0x1AFFFF, 2, \_SB.LNKC, 0 },
         Package () { 0x1AFFFF, 3, \_SB.LNKA, 0 }, Package () { 0x1AFFFF, 4, \_SB.LNKA, 0 } })
     }

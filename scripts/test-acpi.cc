@@ -92,6 +92,7 @@ static bool access(void*, Space s, uint64_t a, uint32_t n, bool w, uint64_t* v) 
         if (w) return ec_data(static_cast<uint8_t>(*v)), true;
         CHECK(h.obf);
         return *v = h.out, h.obf = false, true;
+    case 0xA1: return false; // belongs to the kernel
     case 0xB2: return h.smi = static_cast<int>(*v), h.pm1c |= 1, w;
     case 0x404: return *v = h.pm1c, !w;
     case 0x400: return w ? h.pm1s &= static_cast<uint16_t>(~*v) : *v = h.pm1s, true;
@@ -188,7 +189,7 @@ static void test_pci_routes(Aml& a) {
     // A is off and gets the line nobody uses, B keeps its own, C has one it does not offer. Pin 4 does not exist.
     const std::string links = routes(a, &problems);
     CHECK(links == "00:1dA 10L-;00:1aB 11L+;00:1aC 17E-;00:1aD 10L-;02:00A 16L-;");
-    CHECK(problems == "\\_SB.PCI0._PRT: wrong entry\n");
+    CHECK(problems == "\\_SB.LNKD: cannot be set, region access io w a1\n\\_SB.PCI0._PRT: wrong entry\n");
     uint64_t v = 0;
     CHECK(a.eval_int(a.find("\\PRTA"), &v) && v == 10 && a.eval_int(a.find("\\PRTB"), &v) && v == 11 && a.eval_int(a.find("\\PRTC"), &v) && v == 17);
     const Ptr apic = a.make_int(1);

@@ -34,9 +34,10 @@ uint32_t port_in(uint16_t, uint32_t) { return 0; }
 void port_out(uint16_t, uint32_t, uint32_t) {}
 #endif
 
-// Interrupt controllers and PCI configuration ports belong to the kernel.
+// Interrupt controllers and PCI configuration ports belong to the kernel, but not the trigger modes of the 8259A
+// (0x4D0, 0x4D1), which the firmware sets with the interrupt links.
 bool kernel_port(uint64_t p) {
-    return (p & ~1ull) == 0x20 || (p & ~1ull) == 0xA0 || (p & ~1ull) == 0x4D0 || (p & ~7ull) == 0xCF8;
+    return (p & ~1ull) == 0x20 || (p & ~1ull) == 0xA0 || (p & ~7ull) == 0xCF8;
 }
 
 template <class T> void touch(uint8_t* p, bool write, uint64_t* v) {
@@ -141,7 +142,8 @@ bool Hardware::pci(uint64_t addr, uint32_t bytes, bool write, uint64_t* v) {
         w.mask = mask, w.value = static_cast<uint32_t>(*v) << shift;
         abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&w), sizeof(w), abi::kDevMapPciCfgWrite, 12);
         q.aux[0] = bdf, q.aux[1] = reg;
-        return usr::ring_call(ring_, q) == 0;
+        const int32_t rc = usr::ring_call(ring_, q);
+        return rc == 0 || rc == abi::kErrNoEnt; // to an absent function
     }
     uint32_t r = ~0u; // an absent function
     abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&r), sizeof(r), 4, 12);

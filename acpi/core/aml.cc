@@ -307,7 +307,7 @@ Node* Aml::named(Cur& c, Frame& f) {
     if (!name(c, n)) return nullptr;
     Node* const node = lookup(n, f.scope);
     if (!node) {
-        if (n.count && !err_) for (uint32_t i = 0; i < 4; ++i) err_name_[i] = static_cast<char>(n.segs[4 * (n.count - 1) + i]);
+        if (n.count && !err_) for (uint32_t i = 0; i < 4; ++i) err_name_[i] = static_cast<char>(n.segs[4 * (n.count - 1) + i]), err_name_[4] = 0;
         fail("no such object");
     }
     return node;
