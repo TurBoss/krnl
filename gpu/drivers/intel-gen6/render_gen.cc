@@ -15,7 +15,7 @@ const StateGen& gen(const Device& d) { return d.snb() ? kState60 : kState75; }
 const HwCaps& hw_caps(const Device& d) {
     static constexpr HwCaps kGen75 = {.samples = 1 | 4 | 8, .system_copies = true, .polygon_ids = false, .storage_range = 1u << 30,
                                       .raw_images = 4, .raw_range = 1u << 30, .gfx_stores = true, .stencil_views = true,
-                                      .empty_samples = true, .native_layout = true, .max_store = 1024};
+                                      .empty_samples = true, .statistics = true, .ps_count_shift = 2, .native_layout = true, .max_store = 1024};
     constexpr uint32_t kGt1Threads = 24, kGt2Threads = 60; // PRM volume 1 part 1, 3.2.1
     // crocus_screen.c, genxml field widths; a vertex URB entry has at most 5 x 128 bytes
     static constexpr HwCaps kGen60 = {
@@ -24,7 +24,7 @@ const HwCaps& hw_caps(const Device& d) {
         .cube_arrays = false, .surface_swizzle = false, .copy_consts = false, .system_copies = true,
         .any_restart = false, .zs_combined = true, .logic_int = false, .gather = false, .ms_blocks = true,
         .polygon_ids = false, .raw_images = 16, .cs_threads = kGt2Threads, .cs_indirect = false, .stencil_views = true,
-        .empty_samples = true, .gs_streams = true, .max_store = 2048,
+        .empty_samples = true, .statistics = true, .gs_loops = true, .gs_streams = true, .max_store = 2048,
     };
     static constexpr HwCaps kGen60Gt1 = [] {
         HwCaps c = kGen60;

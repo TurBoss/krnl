@@ -246,7 +246,7 @@ struct PipeDesc {
     VkPipelineCache cache = VK_NULL_HANDLE;
     uint32_t samples = 1, sample_mask = ~0u;
     bool alpha_to_coverage = false, alpha_to_one = false;
-    bool sample_shading = false;
+    bool sample_shading = false, discard = false;
     const VkViewport* viewports = nullptr; // with a scissor for each, else one over the target
     const VkRect2D* scissors = nullptr;
     uint32_t nviewports = 1;
@@ -284,6 +284,7 @@ VkPipeline make_pipeline(const PipeDesc& d) {
     vps.viewportCount = vps.scissorCount = d.nviewports;
     vps.pViewports = d.viewports ? d.viewports : &vp, vps.pScissors = d.scissors ? d.scissors : &sc;
     VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    rs.rasterizerDiscardEnable = d.discard;
     rs.polygonMode = VK_POLYGON_MODE_FILL, rs.cullMode = d.cull, rs.frontFace = d.front;
     rs.lineWidth = 1.0f;
     rs.depthBiasEnable = d.depth_bias, rs.depthBiasConstantFactor = d.bias_constant;
@@ -5142,6 +5143,36 @@ void test_pipeline_statistics() {
         stats_check("compute shader invocations", v[10], 0, 0);
     }
 
+    // a clear, which the driver may draw as a rectangle, and a draw that discards are between two counted draws
+    pd.discard = true;
+    VkPipeline none = make_pipeline(pd);
+    begin();
+    vkCmdResetQueryPool(C.cmd, all, 0, 1);
+    begin_pass(rp, fb, &cc, 1);
+    vkCmdBeginQuery(C.cmd, all, 0, 0);
+    vkCmdBindVertexBuffers(C.cmd, 0, 1, &G.vb.buf, &off);
+    vkCmdPushConstants(C.cmd, G.push_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pb), &pb);
+    const VkPipeline pipes[3] = {p, none, p};
+    for (const VkPipeline pipe : pipes) {
+        vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        vkCmdDraw(C.cmd, 6, 1, 0, 0);
+        VkClearAttachment ca{VK_IMAGE_ASPECT_COLOR_BIT, 0, clear_color(1, 1, 0, 1)};
+        const VkClearRect cr{{{1, 1}, {W - 2, H - 2}}, 0, 1};
+        vkCmdClearAttachments(C.cmd, 1, &ca, 1, &cr);
+    }
+    vkCmdEndQuery(C.cmd, all, 0);
+    vkCmdEndRenderPass(C.cmd);
+    submit();
+    if (stats_results(all, v, 11)) {
+        stats_check("clears: input assembly vertices", v[0], 12, 18); // libvk leaves draws out that discard
+        stats_check("clears: input assembly primitives", v[1], 4, 6);
+        stats_check("clears: vertex shader invocations", v[2], 12, 18);
+        stats_check("clears: clipping invocations", v[5], 4, 4);
+        stats_check("clears: clipping primitives", v[6], 4, 4);
+        stats_check("clears: fragment shader invocations", v[7], 2 * px, 2 * px + px / 2); // helper invocations may count
+    }
+    vkDestroyPipeline(C.dev, none, nullptr);
+
     // inherited by a secondary: the draw there counts, the results are copied in bit order with availability
     VkQueryPool some = stats_pool(VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT |
                                   VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT |
@@ -5237,6 +5268,22 @@ void test_pipeline_statistics() {
             stats_check("dispatch: vertex shader invocations", v[0], 0, 0);
             stats_check("dispatch: compute shader invocations", v[2], 24, 24);
         }
+        // direct and indirect ones, one of them empty
+        static const uint32_t kCounts[2][3] = {{2, 2, 1}, {3, 0, 1}};
+        Buf n = make_buffer(sizeof(kCounts), VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
+        memcpy(n.map, kCounts, sizeof(kCounts)), memset(b.map, 0, b.size);
+        begin();
+        vkCmdResetQueryPool(C.cmd, some, 0, 1);
+        vkCmdBeginQuery(C.cmd, some, 0, 0);
+        bind_cs(c);
+        for (uint32_t i = 0; i < 2; ++i) {
+            vkCmdDispatch(C.cmd, 1 + i, 1, 1);
+            vkCmdDispatchIndirect(C.cmd, n.buf, i * sizeof(kCounts[0]));
+        }
+        vkCmdEndQuery(C.cmd, some, 0);
+        submit();
+        if (stats_results(some, v, 3)) stats_check("indirect: compute shader invocations", v[2], 28, 28);
+        free_buffer(n);
         free_buffer(b);
         free_cs(c);
     }

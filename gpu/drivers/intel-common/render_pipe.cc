@@ -103,6 +103,7 @@ void caps_hook(FbDev* self, abi::PipeCaps& c) {
     if (hw.bptc) c.features2 |= abi::kPipeFeat2TexBptc;
     if (hw.multi_viewport) c.features2 |= abi::kPipeFeat2MultiViewport | abi::kPipeFeat2VertexLayer;
     if (hw.cull_distance) c.features2 |= abi::kPipeFeat2CullDistance;
+    if (hw.statistics) c.features2 |= abi::kPipeFeat2PipelineStats;
     if (hw.empty_samples) c.features2 |= abi::kPipeFeat2EmptySamples;
     if (hw.geometry) c.features |= abi::kPipeFeatGeometry, c.max_vertex_streams = hw.vertex_streams;
     if (hw.tessellation) {
@@ -910,6 +911,16 @@ bool append_draw(Device& d, const DrawSetup& s) {
     return true;
 }
 
+// Whether the draw counts in queries of a kind: a geometry program of the driver does not, nor what is discarded before the clipper
+bool counts_in(const P::State& st, uint32_t kind) {
+    using T = abi::PipeQueryType;
+    if (kind == kCountSamples) return st.count_samples;
+    if (kind < kCountStats) return st.count_prims;
+    if (kind == stat_kind(T::kGsInvocations) || kind == stat_kind(T::kGsPrims)) return st.count_stats && st.gs;
+    const bool raster = kind >= stat_kind(T::kClipInvocations) && kind <= stat_kind(T::kFsInvocations);
+    return st.count_stats && !(raster && (st.rs.flags & abi::kPipeRsDiscard));
+}
+
 bool draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     Device& d = dev(self);
     if (!d.r3d || !d.r3d->ok) return no(d, "no render engine");
@@ -924,12 +935,19 @@ bool draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     ++d.r3d->serial;
     bool ok = setup_draw(d, st, dr, *s, gs_stage, tess), counts = false;
     HwQuery* q[kCountKinds];
+    bool open = false;
     for (uint32_t k = 0; k < kCountKinds; ++k) {
-        q[k] = (k == kCountSamples ? st.count_samples : st.count_prims) ? d.r3d->query[k] : nullptr;
+        HwQuery* h = d.r3d->query[k];
+        q[k] = h && counts_in(st, k) ? h : nullptr;
+        if (!h) continue;
+        open = true;
+        const uint32_t weight = q[k] && hw_caps(d).gs_loops && k == stat_kind(abi::PipeQueryType::kGsInvocations) ? st.gs_ir->gs_invocations : 1;
+        if ((!q[k] || h->open.weight != weight) && !query_cut(d, *h)) ok = ok && no(d, "query memory");
         if (!q[k]) continue;
-        s->count[k] = {q[k]->counted ? 0 : q[k]->open.gtt, q[k]->open.gtt + 8}, counts = true;
+        if (!h->counted) h->open.weight = weight;
+        s->count[k] = {h->counted ? 0 : h->open.gtt, h->open.gtt + 8}, counts = true;
     }
-    s->statistics = s->count[kCountSamples].end || !d.r3d->query[kCountSamples]; // no draw counts in somebody else's query
+    s->statistics = !open || st.count_samples || st.count_prims || st.count_stats; // no draw counts in somebody else's query
     if (ok) keep_zs(d.r3d->od, *s, hw_caps(d).zs_combined);
     if (ok && !scratch_ready(d, *s)) ok = no(d, "scratch space");
     ok = ok && (append_draw(d, *s) || no(d, "draw batch")) && (!counts || draws_submit(d) || no(d, "query submission"));
@@ -993,14 +1011,20 @@ bool read_counts(Device& d, P::Dispatch& x) {
     if (x.indirect.size && !hw_caps(d).cs_indirect && !read_counts(d, x)) return no_else(d, "indirect buffer sync");
     for (uint32_t k = 0; k < 3 && !x.indirect.size; ++k)
         if (!x.groups[k] || x.groups[k] > P::kMaxGroups) return true;
+    HwQuery* h = d.r3d->query[kCountDispatched];
+    if (h && !query_cut(d, *h)) return no(d, "query memory");
     auto* s = gpu::make<ComputeSetup>();
     if (!s) return no(d, "out of memory");
     ++d.r3d->serial;
     Batch b;
     bool ok = setup_dispatch(d, st, x, *s);
+    if (h && x.indirect.size) s->count = h->open.gtt; // counts known here need no counter
     ok = ok && ((emit_compute(d, b, *s) && render_submit(d, b)) || no_else(d, "dispatch batch"));
     gpu::destroy(s);
     if (!ok) return false;
+    const uint32_t* size = st.cs_ir->local_size;
+    if (h && x.indirect.size) h->counted = true;
+    else if (h) h->total += uint64_t{size[0]} * size[1] * size[2] * x.groups[0] * x.groups[1] * x.groups[2];
     shader_wrote(d, st.cs_ir, st.sbuf, st.img);
     return true;
 }
