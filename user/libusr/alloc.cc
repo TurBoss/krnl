@@ -45,8 +45,15 @@ bool grow_heap(abi::IoRing* ring, size_t n) {
 }
 
 void* allocate(const HeapGuard& g, size_t size, heap::Tlsf::List* list) {
-    if (void* p = g_heap.alloc(size, list)) return p;
-    return grow_heap(g.ring(), size) ? g_heap.alloc(size, list) : nullptr;
+    void* p = g_heap.alloc(size, list);
+    if (!p && grow_heap(g.ring(), size)) p = g_heap.alloc(size, list);
+    void* idle;
+    size_t bytes;
+    if (g.ring() && g_heap.take_idle(idle, bytes)) {
+        g_heap_mapped -= bytes;
+        ring_call(*g.ring(), make_sqe(abi::OpCode::kUnmap, 0, reinterpret_cast<uintptr_t>(idle), static_cast<uint32_t>(bytes), 0, 907));
+    }
+    return p;
 }
 
 } // namespace
