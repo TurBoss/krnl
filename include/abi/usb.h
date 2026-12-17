@@ -21,6 +21,8 @@ enum class UsbOp : uint32_t {
     kPipeOpen  = 6, // `pipe` -> pipe.id, pipe.shm_id, pipe.data
     kPipeReset = 7, // pipe `arg`: drops all transfers and restarts the data toggle
     kPipeClose = 8, // pipe `arg`
+    kReset     = 9, // resets the device through its port. The interfaces stay claimed, with setting 0; all pipes end (`gone`).
+                    // -> kErrBusy if others have claimed some, kErrNoEnt if the device did not come back as it was
 };
 
 constexpr uint32_t kUsbReqData  = 256;

@@ -16,7 +16,7 @@ namespace S = gpu::shader;
 struct VarKey {
     uint64_t clamp = 0;             // coordinates of GL_CLAMP samplers, 3 bits per unit
     uint32_t targets = 1;           // a broadcast colour goes to
-    bool flat = false, a0 = false;  // shade model, source 0 alpha
+    bool flat = false, a0 = false;  // shade model, CgOptions::alpha_to_coverage
     uint32_t pull = 0;              // constant buffers in GPU memory the hardware cannot copy
     uint16_t swizzle[eu::kMaxTexUnits] = {}; // channel selects the surfaces do not have (CgOptions::tex_swizzle)
     // Geometry programs with HwCaps::gs_streams
@@ -187,7 +187,7 @@ HwShader* variant(Device& d, PipeShader* p, const S::Module& ir, const VarKey& k
     }
     if (ok && key.pass) ok = eu::stream_pass(ir, static_cast<S::GsPrim>(key.pass - 1), key.pass_id, m);
     eu::CgOptions o;
-    o.rt_count = static_cast<uint8_t>(key.targets), o.flatshade = key.flat, o.src0_alpha = key.a0;
+    o.rt_count = static_cast<uint8_t>(key.targets), o.flatshade = key.flat, o.alpha_to_coverage = key.a0;
     o.pull_bufs = key.pull, o.prim_id_shift = key.id_shift;
     if (key.samples) o.samples = key.samples, o.sample_pos = P::sample_positions(key.samples), o.per_sample = key.per_sample;
     for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u) o.tex_swizzle[u] = key.swizzle[u];
@@ -336,7 +336,7 @@ const HwShader* fs_variant(Device& d, P::Shader* s, const S::Module* ir, VarKey 
                            const gpu::Vec<eu::VueSlot>& prev, const Images* images) {
     PipeShader* p = ps(s);
     const uint32_t n = p->color0_all && ncolor > 1 ? ncolor : 1;
-    key.targets = n, key.flat = flat && p->color_in, key.a0 = a0 && !p->color0_all && ncolor > 1;
+    key.targets = n, key.flat = flat && p->color_in, key.a0 = a0 && ((!p->color0_all && ncolor > 1) || any_program(p).sample_mask);
     if (!key.plain() || p->linked || images) return ir ? variant(d, p, *ir, key, prev, images) : nullptr;
     HwShader*& v = p->var[flat && p->color_in][n - 1];
     if (!v && ir) {

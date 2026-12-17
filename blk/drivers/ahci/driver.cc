@@ -38,6 +38,7 @@ struct AhciDev {
     BlkDev base;
     uintptr_t abar = 0;
     uintptr_t port = 0;
+    DmaMem    mem;
     uintptr_t dma_va = 0;
     uint64_t  dma_pa = 0;
 };
@@ -121,17 +122,9 @@ bool ahci_recover(AhciDev* d, abi::IoRing& ring) {
     return ahci_start_port(d->port, ring);
 }
 
-bool ahci_exec_sg(AhciDev* d, abi::IoRing& ring, bool is_write, uint64_t sector, const SgSeg* segs, size_t seg_count) {
-    if (!d || d->port == 0 || !segs || seg_count == 0 || seg_count > kAhciMaxPrdt) return false;
-    uint32_t total_bytes = 0;
-    for (size_t i = 0; i < seg_count; ++i) {
-        if (segs[i].phys_addr == 0 || segs[i].byte_len == 0 || segs[i].byte_len > 4194304u) return false;
-        if (total_bytes > 131072u - segs[i].byte_len) return false;
-        total_bytes += segs[i].byte_len;
-    }
-    if (total_bytes == 0 || (total_bytes & 511u) != 0) return false;
-    const uint32_t nsecs = total_bytes / 512u;
-    if (nsecs == 0 || nsecs > 256u) return false;
+// Runs one command in slot 0, without data if there are no segments.
+bool ahci_command(AhciDev* d, abi::IoRing& ring, uint8_t command, bool is_write, uint64_t sector, uint32_t nsecs, const SgSeg* segs,
+                  size_t seg_count) {
     if (!ahci_port_link_active(d->port)) return false;
 
     // A port that did not come back after an error gets another chance.
@@ -153,7 +146,7 @@ bool ahci_exec_sg(AhciDev* d, abi::IoRing& ring, bool is_write, uint64_t sector,
     for (size_t i = 0; i < 5; ++i) cfis32[i] = 0;
     tbl->cfis[0]  = 0x27u; // FIS_TYPE_REG_H2D
     tbl->cfis[1]  = 0x80u; // Command bit = 1
-    tbl->cfis[2]  = is_write ? 0x35u : 0x25u; // WRITE_DMA_EXT / READ_DMA_EXT
+    tbl->cfis[2]  = command;
     tbl->cfis[4]  = static_cast<uint8_t>(sector & 0xFFu);
     tbl->cfis[5]  = static_cast<uint8_t>((sector >> 8) & 0xFFu);
     tbl->cfis[6]  = static_cast<uint8_t>((sector >> 16) & 0xFFu);
@@ -189,10 +182,26 @@ bool ahci_exec_sg(AhciDev* d, abi::IoRing& ring, bool is_write, uint64_t sector,
     const uint32_t tfd = a_r32(d->port + 0x20);
     if (ended && (seen & kPxIsErrMask) == 0 && (tfd & 0x89u) == 0) return true;
     if (!ended) usr::KlogLine(ring).s("ahci: no answer from the disk, resetting the port");
-    else usr::KlogLine(ring).s("ahci: ").s(is_write ? "write" : "read").s(" error at sector ").u(sector).s(" +").u(nsecs).s(": status ").x(tfd)
+    else usr::KlogLine(ring).s("ahci: ").s(!nsecs ? "flush" : is_write ? "write" : "read").s(" error at sector ").u(sector).s(" +").u(nsecs).s(": status ").x(tfd)
         .s(", interrupt ").x(seen).s(", link ").x(a_r32(d->port + 0x30)).s(", moved ").u(abi::le32_to_cpu(hdr[0].prdbc));
     if (!ahci_recover(d, ring)) usr::KlogLine(ring).s("ahci: the port does not come back");
     return false;
+}
+
+bool ahci_exec_sg(AhciDev* d, abi::IoRing& ring, bool is_write, uint64_t sector, const SgSeg* segs, size_t seg_count) {
+    if (!d || d->port == 0 || !segs || seg_count == 0 || seg_count > kAhciMaxPrdt) return false;
+    uint32_t total_bytes = 0;
+    for (size_t i = 0; i < seg_count; ++i) {
+        if (segs[i].phys_addr == 0 || segs[i].byte_len == 0 || segs[i].byte_len > 4194304u) return false;
+        if (total_bytes > 131072u - segs[i].byte_len) return false;
+        total_bytes += segs[i].byte_len;
+    }
+    if (total_bytes == 0 || (total_bytes & 511u) != 0) return false;
+    return ahci_command(d, ring, is_write ? 0x35u : 0x25u, is_write, sector, total_bytes / 512u, segs, seg_count); // READ/WRITE DMA EXT
+}
+
+bool ahci_sync(BlkDev* self, abi::IoRing& ring) {
+    return ahci_command(reinterpret_cast<AhciDev*>(self), ring, 0xEAu, false, 0, 0, nullptr, 0); // FLUSH CACHE EXT
 }
 
 bool ahci_exec_dma(AhciDev* d, abi::IoRing& ring, bool is_write, uint64_t sector, uint64_t phys_buf, uint32_t byte_len) {
@@ -236,12 +245,14 @@ bool ahci_write_sector(BlkDev* self, abi::IoRing& ring, uint64_t sector, const c
 
 void ahci_release(BlkDev* self, abi::IoRing& ring) {
     auto* d = reinterpret_cast<AhciDev*>(self);
+    bool stopped = true;
     if (d->port) {
         a_w32(d->port + 0x14, 0u); // PxIE
-        (void)ahci_stop_port(d->port, ring);
+        stopped = ahci_stop_port(d->port, ring);
         a_w32(d->port + 0x10, 0xFFFFFFFFu);
     }
-    usr::free(d);
+    if (stopped) d->mem.free(ring);
+    usr::destroy(d);
 }
 
 // Each controller gets its own instance; a failed probe stops the engine before returning.
@@ -280,15 +291,10 @@ AhciDev* ahci_attach(abi::IoRing& ring, const abi::PciDevInfo& pinfo, AhciDev& d
     }
     usr::pci_dma_on(ring, pinfo);
 
-    d.dma_va = blk_dma_va_base();
-    uint64_t pa = 0;
-    abi::Sqe dma_sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, d.dma_va, 8192, 0, 101);
-    dma_sqe.aux[0] = reinterpret_cast<uintptr_t>(&pa);
-    if (usr::ring_call(ring, dma_sqe) != 0 || pa == 0) return nullptr;
-    d.dma_pa = pa;
-
-    auto* z = reinterpret_cast<volatile uint8_t*>(d.dma_va);
-    for (size_t i = 0; i < 8192; ++i) z[i] = 0;
+    d.base.dma32 = (a_r32(d.abar) & (1u << 31)) == 0; // CAP.S64A
+    if (!d.mem.alloc(ring, 8192, d.base.dma32 ? kDma32 : 0u)) return nullptr;
+    d.dma_va = d.mem.va;
+    d.dma_pa = d.mem.pa;
 
     a_w32(d.port + 0x00, static_cast<uint32_t>((d.dma_pa + kClbOff) & 0xFFFFFFFFu));
     a_w32(d.port + 0x04, static_cast<uint32_t>((d.dma_pa + kClbOff) >> 32));
@@ -311,6 +317,7 @@ AhciDev* ahci_attach(abi::IoRing& ring, const abi::PciDevInfo& pinfo, AhciDev& d
     d.base.write_sector = ahci_write_sector;
     d.base.io_direct_batch = ahci_io_direct_batch;
     d.base.io_direct_sg = ahci_io_direct_sg;
+    d.base.sync = ahci_sync;
     d.base.release = ahci_release;
     return &d;
 }
@@ -320,9 +327,8 @@ AhciDev* ahci_attach(abi::IoRing& ring, const abi::PciDevInfo& pinfo, AhciDev& d
 BlkDev* probe_ahci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if (abi::pci_bar_va(pinfo, 5) == 0) return nullptr; // BAR5 = ABAR
     usr::init_heap(&ring);
-    auto* d = static_cast<AhciDev*>(usr::malloc(sizeof(AhciDev)));
+    auto* d = usr::make<AhciDev>();
     if (!d) return nullptr;
-    *d = AhciDev{};
     if (!ahci_attach(ring, pinfo, *d)) {
         ahci_release(&d->base, ring);
         return nullptr;

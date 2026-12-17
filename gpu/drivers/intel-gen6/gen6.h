@@ -132,7 +132,8 @@ struct Device : FbDev, intel::Io {
     Display disp;
     mutable Power power;
     uint64_t shown = 0;                   // pool offset of the surface on the screen
-    Mem readback;
+    Mem readback;                         // cached rows for the CPU, one user at a time
+    bool copied_rows = false;             // the open view of a tiled surface is in there
     bool overlap = false;                 // the blitter orders overlapping copies itself
     bool overlap_x = false;               // also within X tiles
     bool swizzled = false;                // the GPU exchanges address bits of tiles, no native layouts
@@ -265,6 +266,8 @@ bool rcs_park(Device& d); // before the GT may sleep; false: it must not
 // blt.cc
 bool blt_init(Device& d);
 bool color_2d_hook(FbDev* self, const ColorOp& op);
+bool tiles_read(Device& d, const ColorSurf& s, const gpu::pipe::Rect& r, CpuRows& out); // into d.readback
+bool tiles_write(Device& d, const ColorSurf& s, const gpu::pipe::Rect& r);              // back from there
 
 // tiles.cc
 inline constexpr uint32_t kTileX = 512, kTileXRows = 8; // bytes wide

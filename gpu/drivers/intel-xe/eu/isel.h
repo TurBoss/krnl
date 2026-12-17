@@ -256,6 +256,7 @@ private:
     void vue_write_vec4(uint32_t at, const Opnd* off, bool eot);
     Opnd urb_header_vec4(uint32_t rows, const Opnd* off, const Opnd* channels, bool last);
     void urb_row_vec4(Opnd msg, uint32_t row, Opnd v[4]);
+    Opnd alpha_mask(Opnd alpha, Opnd mask);
     void rt_writes();
 
     // geom.cc

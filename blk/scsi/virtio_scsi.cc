@@ -87,6 +87,7 @@ struct VirtioScsiHba {
     uintptr_t      notify = 0, notify_base = 0;
     uint32_t       notify_mult = 0;
     uintptr_t      isr = 0;
+    DmaMem         mem;
     VirtioScsiDma* dma = nullptr;
     uint64_t       dma_pa = 0;
     uint16_t       qsz = kVscsiQsz;
@@ -95,19 +96,28 @@ struct VirtioScsiHba {
     IrqLine        irq;
 };
 
-VirtioScsiHba g_vscsi{};
-
 inline uint8_t  r8(uintptr_t a)  { return *reinterpret_cast<volatile uint8_t*>(a); }
 inline uint16_t r16(uintptr_t a) { return abi::le16_to_cpu(*reinterpret_cast<volatile uint16_t*>(a)); }
 inline void w8(uintptr_t a, uint8_t v)   { *reinterpret_cast<volatile uint8_t*>(a) = v; blk_mb(); }
 inline void w16(uintptr_t a, uint16_t v) { *reinterpret_cast<volatile uint16_t*>(a) = abi::cpu_to_le16(v); blk_mb(); }
 inline void w32(uintptr_t a, uint32_t v) { *reinterpret_cast<volatile uint32_t*>(a) = abi::cpu_to_le32(v); blk_mb(); }
 
-// Resets the device, which ends all requests and their DMA, and sets up the request queue (2) from scratch.
-bool vscsi_start(VirtioScsiHba* d, abi::IoRing& ring) {
+// Resets the device, which ends all requests and their DMA.
+bool vscsi_stop(VirtioScsiHba* d, abi::IoRing& ring) {
     d->running = false;
     w8(d->cfg + 0x14, 0u);
-    if (!wait_done(ring, nullptr, 1000u, [&] { return r8(d->cfg + 0x14) == 0; })) return false;
+    return wait_done(ring, nullptr, 1000u, [&] { return r8(d->cfg + 0x14) == 0; });
+}
+
+void vscsi_release(ScsiHba* hba, abi::IoRing& ring) {
+    auto* d = reinterpret_cast<VirtioScsiHba*>(hba);
+    if (vscsi_stop(d, ring)) d->mem.free(ring);
+    usr::destroy(d);
+}
+
+// Sets up the request queue (2) from scratch.
+bool vscsi_start(VirtioScsiHba* d, abi::IoRing& ring) {
+    if (!vscsi_stop(d, ring)) return false;
     usr::pci_dma_on(ring, d->bdf);
     auto* raw = reinterpret_cast<volatile uint8_t*>(d->dma);
     for (size_t i = 0; i < offsetof(VirtioScsiDma, req); ++i) raw[i] = 0u;
@@ -261,26 +271,24 @@ BlkDev* probe_virtio_scsi_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         return nullptr;
     }
 
-    VirtioScsiHba& d = g_vscsi;
-    d = VirtioScsiHba{};
+    usr::init_heap(&ring);
+    auto* hba = usr::make<VirtioScsiHba>();
+    if (!hba) return nullptr;
+    VirtioScsiHba& d = *hba;
     const uintptr_t bar_va = abi::pci_bar_va(pinfo, pinfo.virtio.bar_idx);
     d.cfg = bar_va + pinfo.virtio.common_off;
     d.isr = bar_va + pinfo.virtio.isr_off;
     d.notify_base = bar_va + pinfo.virtio.notify_off;
     d.notify_mult = pinfo.virtio.notify_mult;
-    usr::init_heap(&ring); // for the log
 
-    // Allocate 16 KiB contiguous DMA for requestq + req/resp + 4 KiB data buffer
-    uint64_t pa = 0;
-    const uintptr_t va = blk_dma_va_base();
-    abi::Sqe sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, va, sizeof(VirtioScsiDma), 0, 126);
-    sqe.aux[0] = reinterpret_cast<uintptr_t>(&pa);
-    if (usr::ring_call(ring, sqe) != 0 || pa == 0) return nullptr;
-
-    d.dma    = reinterpret_cast<VirtioScsiDma*>(va);
-    d.dma_pa = pa;
+    const bool mem = d.mem.alloc(ring, sizeof(VirtioScsiDma));
+    d.dma    = reinterpret_cast<VirtioScsiDma*>(d.mem.va);
+    d.dma_pa = d.mem.pa;
     d.bdf = abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func);
-    if (!vscsi_start(&d, ring)) return nullptr;
+    if (!mem || !vscsi_start(&d, ring)) {
+        vscsi_release(&d.base, ring);
+        return nullptr;
+    }
     d.irq.claim(ring, pinfo.irq);
 
     d.base.name          = "virtio-scsi";
@@ -290,7 +298,8 @@ BlkDev* probe_virtio_scsi_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
                                           : ((d.qsz > 2u) ? static_cast<uint32_t>(d.qsz - 2u) * 4096u : 4096u);
     d.base.exec_cdb      = vscsi_exec_cdb;
     d.base.exec_cdb_sg   = vscsi_exec_cdb_sg;
-    return attach_scsi_disk(&d.base, ring);
+    d.base.release       = vscsi_release;
+    return attach_scsi_adapter(&d.base, ring);
 }
 
 } // namespace blk::scsi

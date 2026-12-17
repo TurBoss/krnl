@@ -46,8 +46,6 @@ struct AicHba {
     uintptr_t mmio = 0;
 };
 
-AicHba g_aic{};
-
 inline uint8_t r8(uintptr_t b, uintptr_t o) { return *reinterpret_cast<volatile uint8_t*>(b + o); }
 inline void w8(uintptr_t b, uintptr_t o, uint8_t v) { *reinterpret_cast<volatile uint8_t*>(b + o) = v; blk_mb(); }
 
@@ -168,6 +166,12 @@ bool aic_exec_cdb(ScsiHba* hba, abi::IoRing& ring, uint8_t target, uint8_t lun,
     return got_status && (scsi_status == kScsiStatusGood);
 }
 
+void aic_release(ScsiHba* hba, abi::IoRing& /*ring*/) {
+    auto* d = reinterpret_cast<AicHba*>(hba);
+    w8(d->mmio, kAicHcntrl, 0x05u); // PAUSE | CHIPRST
+    usr::destroy(d);
+}
+
 } // namespace
 
 BlkDev* probe_aic7xxx_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
@@ -176,8 +180,10 @@ BlkDev* probe_aic7xxx_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if ((pinfo.vendor != 0x9004u && pinfo.vendor != 0x9005u) || mmio == 0) return nullptr;
     if (pinfo.cls != abi::kPciClassStorage || pinfo.sub != 0x00u) return nullptr;
 
-    AicHba& d = g_aic;
-    d = AicHba{};
+    usr::init_heap(&ring);
+    auto* hba = usr::make<AicHba>();
+    if (!hba) return nullptr;
+    AicHba& d = *hba;
     d.mmio = mmio;
 
     // Chip reset & pause internal RISC sequencer
@@ -190,14 +196,14 @@ BlkDev* probe_aic7xxx_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     w8(d.mmio, kAicSimode0, 0x00u);
     w8(d.mmio, kAicSimode1, 0x00u);
 
-    usr::init_heap(&ring); // for the log
     aic_reset_bus(ring, d.mmio);
 
     d.base.name        = "aic7xxx";
     d.base.max_targets = 8u;
     d.base.host_id     = 7u;
     d.base.exec_cdb    = aic_exec_cdb;
-    return attach_scsi_disk(&d.base, ring);
+    d.base.release     = aic_release;
+    return attach_scsi_adapter(&d.base, ring);
 }
 
 } // namespace blk::scsi
