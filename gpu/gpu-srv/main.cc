@@ -1806,6 +1806,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
         resp.status = 0;
         resp.handle = g_active_crtc_handle;
         resp.size = static_cast<uint32_t>(vram_total(dev));
+        resp.vram_off = static_cast<uint32_t>(gpusrv::SharedBufs::client_limit(dev) >> 20);
         resp.fence_seq = g_drm_fence_seq;
     } else if (op == abi::DrmOp::kGemCreate) {
         gem_create(ring, dev, cctx, req, resp);

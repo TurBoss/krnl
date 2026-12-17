@@ -194,6 +194,7 @@ struct alignas(8) DrmResp {
     uint32_t shm_id;     // Kernel SHM id for kGemFlagShm BO (map via kShmMap), 0: the BO is not shared
     uint32_t caps;       // kDrmCap* bitmask
     uint32_t vram_off;   // Offset in hardware VRAM for kGemFlagVram BO
+                         // kGetResources with kDrmCapShmBuffer: MiB of shared buffers that one client may have
     uint32_t fence_seq;  // Monotonic completion fence sequence number
     char     driver[16]; // Null-terminated driver name (e.g. "boot-fb", "bochs-vbe")
 };

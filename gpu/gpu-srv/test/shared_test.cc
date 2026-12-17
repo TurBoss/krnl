@@ -54,11 +54,12 @@ struct Client {
         r.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate), r.flags = flags, r.width = bytes;
         return ask(r);
     }
-    uint32_t caps() {
+    abi::DrmResp resources() {
         abi::DrmReq r{};
         r.op = static_cast<uint32_t>(abi::DrmOp::kGetResources);
-        return ask(r).caps;
+        return ask(r);
     }
+    uint32_t caps() { return resources().caps; }
     void close(uint32_t h) {
         abi::DrmReq r{};
         r.op = static_cast<uint32_t>(abi::DrmOp::kGemClose), r.handle = h;
@@ -141,6 +142,7 @@ void limits() {
     Client a(12), b(13), d(14);
     (void)a.caps();
     g_card.sys_limit = 8 * kMiB;
+    check(a.resources().vram_off == 4, "the client can ask for its limit");
     const abi::DrmResp x = a.make(3 * kMiB), y = a.make(kMiB);
     check(!x.status && !y.status && a.make(1).status == abi::kErrNoMem, "half of the limit for one client");
     check(!b.make(3 * kMiB).status && !d.make(kMiB).status, "other clients have their own");

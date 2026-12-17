@@ -4,7 +4,6 @@
 
 #include "vk/vk_int.h"
 #include "abi/endian.h"
-#include "common/lru_cache.h"
 #include "common/ring_client.h"
 #include "usr/usr.h"
 
@@ -123,7 +122,7 @@ bool drm_open(Conn& c) {
     abi::DrmResp r{};
     if (!drm_call(q, &r)) return log_fail("DRM resources query failed, status", r.status), teardown(), false;
     n.width = r.width, n.height = r.height, n.caps = r.caps, n.vram_bytes = r.size;
-    if (n.caps & abi::kDrmCapShmBuffer) n.host_bytes = usr::query_system_ram_bytes(g_tp.ring) / 4; // the limit of one client
+    if ((n.caps & abi::kDrmCapShmBuffer) && r.vram_off) n.host_bytes = uint64_t{r.vram_off} << 20;
     for (size_t i = 0; i + 1 < sizeof(n.driver); ++i) n.driver[i] = r.driver[i];
     if (n.caps & abi::kDrmCapPipe) {
         abi::DrmReq pc{};
