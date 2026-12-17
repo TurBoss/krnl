@@ -401,7 +401,6 @@ uint32_t vm_stress_round(abi::IoRing& ring, size_t chunk, uint64_t churn_total, 
     return rc;
 }
 
-// VM scalability stress: VA reuse far beyond the address space, many mappings, SHM, task cycles, no leaks.
 // Memory that the kernel or a server keeps after the reader of a file is done with it, or was killed: a bit for each kind.
 uint32_t lost_memory(abi::IoRing& ring) {
     static constexpr const char* kFiles[] = {"/proc/svc", "/dev/blk0"}; // of servers that keep clients' memory mapped
@@ -449,6 +448,7 @@ uint32_t lost_memory(abi::IoRing& ring) {
     return bad;
 }
 
+// VM scalability stress: VA reuse far beyond the address space, many mappings, SHM, task cycles, no leaks.
 uint32_t vm_stress(abi::IoRing& ring, char* out, size_t cap) {
     size_t chunk = 256u * 1024u * 1024u;
     uintptr_t va = 0;
