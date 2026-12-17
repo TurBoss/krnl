@@ -86,6 +86,9 @@ Bridge can do after Intel's manual, with the state of the driver, is in [intel-g
   and 3.7 ms at most, before 121 and 985 ms. Writes to buffers and textures still wait for the GPU.
 - GTT entries, display registers, fences in memory and the residency counter (`0x138108`) do not wake the GT. The
   timestamp runs on in RC6 on Sandy Bridge.
+- The driver asks for RP0 itself and does not use the thresholds of the hardware (`RP_CONTROL`). HD 3000, sampled every 10 ms: 1200 MHz
+  while awake, in glgears as in single clears and reads. Twelve runs of `glbench raster` in a row once brought it down to 500 to 1100 MHz
+  with 1200 requested, the same runs later only to 1100. What held it down is not known, the power limit is likely.
 - `/dev/fb0/ctl` shows `gt_mhz` (only while awake), `gt_request_mhz` and `rc6_ms`. Written there, `set clock_saving 0`
   and `set rc6 0` turn both off.
 - On Haswell the render engine locks up after every sleep when it goes to sleep with the state that draws leave: the restore
@@ -124,8 +127,20 @@ Surface Pro 3, `glbench raster` with `tile_scanout` 0 and 1, in us: clear colour
 along columns 5290 and 3649, magnified 2065 and 828, trilinear 3317 and 2712, 16 layers back to front 2562 and 2455, frame with swap
 46394 and 41878. One run each, the clock of the CPU was not noted. Depth, stencil and 4 samples did not change.
 
-MacBook Air at 1366x768: `tiletest 300` has 62 checks and none failed, glgears shows 59.8 frames per second with vsync. The gain in
-speed was not measured yet.
+MacBook Air at 1366x768: `tiletest 300` has 62 checks and none failed, glgears shows 59.8 frames per second with vsync. Without vsync it
+shows 320 to 378 linear and 772 to 971 in tiles. `glbench raster`, medians of six runs each with the GPU at 1200 MHz (1100 at least):
+
+| us | linear | X tiles |
+|---|---|---|
+| clear colour | 296 | 291 |
+| large texture along rows, along columns | 1719, 1720 | 621, 631 |
+| magnified, trilinear | 1719, 1726 | 401, 1018 |
+| 16 layers back to front, front to back | 1721, 155 | 399, 75 |
+| frame with swap | 8455 | 6876 |
+
+A colour buffer that is not for the screen has linear rows and a Y-tiled shadow from a full clear until the CPU reads it
+(`render_shadow.cc`), and then draws like the linear window: a copy of 1024x1024 into a renderbuffer takes 565 us, and 1760 us once
+`glReadPixels` has read that renderbuffer.
 
 - `color_show` writes pitch, offset and `DSPCNTR` only if they change, then `DSPSURF`, which takes up all of them at the next
   vertical blank. `hw_set_scanout`, a mode change and the stop of gpu-srv go back to linear rows in the same way.
