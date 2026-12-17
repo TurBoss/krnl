@@ -759,7 +759,7 @@ P::Mem written(const P::Image& im, const ImageLevel& l) {
 // Images as buffers of texels, split where they exceed the size of such a surface
 bool setup_images(Device& d, const P::State& st, ComputeSetup& s, Images& out) {
     uint32_t bti = eu::kBtImage;
-    const bool raw = hw_caps(d).raw_images;
+    const uint32_t raw = hw_caps(d).raw_images;
     for (const S::Image& i : st.cs_ir->images) {
         const P::Image& im = st.img[i.unit];
         eu::ImageAccess& a = out.access[i.unit];
@@ -781,7 +781,7 @@ bool setup_images(Device& d, const P::State& st, ComputeSetup& s, Images& out) {
         const uint32_t bytes = P::fmt_info(im.tex.fmt).bytes;
         if (raw && texels) { // a surface of whole dwords
             const uint64_t at = pool_va(d, im.tex.mem) + l.offset;
-            a.skew = at & 3;
+            a.skew = at & (raw - 1);
             const uint64_t size = (a.skew + texels * bytes + 3) & ~uint64_t{3};
             if (size > 0x7fffffffu) return no(d, "image too large");
             HwSurf h;
@@ -824,18 +824,24 @@ bool setup_dispatch(Device& d, P::State& st, const P::Dispatch& x, ComputeSetup&
     return setup_stage(d, st, P::kStageCs, *s.cs, s.stage) && (scratch_grow(d, kScratchCs, s.cs->prog.scratch) || no(d, "scratch space"));
 }
 
-[[maybe_unused]] bool dispatch_supported_hook(FbDev* self, const P::State&, const P::Dispatch& x) {
-    Device& d = dev(self);
-    return !x.indirect.size || hw_caps(d).cs_indirect || no(d, "indirect dispatch");
+// Counts for hardware that cannot read them itself: waits for the work that may write them
+bool read_counts(Device& d, P::Dispatch& x) {
+    if (!before_cpu_access(d, x.indirect, false) || !gpu_idle(d)) return false;
+    const auto* p = reinterpret_cast<const volatile uint32_t*>(pool_cpu(d, x.indirect.vram));
+    for (uint32_t k = 0; k < 3; ++k) x.groups[k] = abi::le32_to_cpu(p[k]);
+    x.indirect = {};
+    return true;
 }
 
-[[maybe_unused]] bool dispatch_hook(FbDev* self, P::State& st, const P::Dispatch& x) {
+[[maybe_unused]] bool dispatch_hook(FbDev* self, P::State& st, const P::Dispatch& call) {
     Device& d = dev(self);
     if (!d.r3d || !d.r3d->ok) return no(d, "no render engine");
     if (!st.cs || !st.cs_ir) return no(d, "no compute shader");
+    P::Dispatch x = call;
+    if (x.indirect.size && x.indirect.size < 12) return no(d, "indirect buffer");
+    if (x.indirect.size && !hw_caps(d).cs_indirect && !read_counts(d, x)) return no_else(d, "indirect buffer sync");
     for (uint32_t k = 0; k < 3 && !x.indirect.size; ++k)
         if (!x.groups[k] || x.groups[k] > P::kMaxGroups) return true;
-    if (x.indirect.size && x.indirect.size < 12) return no(d, "indirect buffer");
     auto* s = gpu::make<ComputeSetup>();
     if (!s) return no(d, "out of memory");
     ++d.r3d->serial;
@@ -1084,7 +1090,7 @@ void render_hook(Device& d) {
     b.pipe_shader_destroy = shader_destroy_hook;
     b.pipe_draw = draw_hook;
     if constexpr (kCompute)
-        if (hw_caps(d).compute) b.pipe_dispatch = dispatch_hook, b.pipe_dispatch_supported = dispatch_supported_hook;
+        if (hw_caps(d).compute) b.pipe_dispatch = dispatch_hook;
     b.pipe_draw_supported = supported_hook;
     b.pipe_clear = clear_hook;
     b.pipe_blit = blit_hook, b.pipe_blit_region = blit_region_hook, b.pipe_tex_size = tex_size_hook;
