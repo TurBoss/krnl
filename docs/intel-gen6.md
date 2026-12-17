@@ -631,7 +631,12 @@ channels have the same size. Our driver writes none of these registers on Haswel
 the reset of the engines by the first gpu-srv changed them is not ruled out. On the Air: not read yet.
 
 Store commands and shaders with raw buffers write tiles at plain addresses. `swizzle_off()` in `tiles.cc` therefore clears the
-three switches at start, after the fences and before any tiled use. Where the firmware left them clear it writes nothing.
+three switches at start, after the fences and before any tiled use. Where the firmware left them clear it writes nothing. The log
+has the values before and after; if those of the GPU do not change, textures stay linear (`Device::swizzled`).
+
+Planes of the firmware with X tiles: the one of the driver is made linear first, with its picture copied (`display_make_linear()`),
+on Haswell the driver does not start. The Air boots with a linear one as far as known. Others, of a second pipe or a sprite, are
+left alone, then the display keeps its swizzling and windows have no X tiles (`swizzle_agrees()`).
 
 ### Before the layout work
 

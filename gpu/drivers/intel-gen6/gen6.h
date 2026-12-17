@@ -135,6 +135,7 @@ struct Device : FbDev, intel::Io {
     Mem readback;
     bool overlap = false;                 // the blitter orders overlapping copies itself
     bool overlap_x = false;               // also within X tiles
+    bool swizzled = false;                // the GPU exchanges address bits of tiles, no native layouts
     bool tiles_x = false;                 // blitter and fences agree about X tiles
     gpu::Vec<Fence> fences;
     uint64_t fence_use = 0;
@@ -269,7 +270,7 @@ bool color_2d_hook(FbDev* self, const ColorOp& op);
 inline constexpr uint32_t kTileX = 512, kTileXRows = 8; // bytes wide
 uint32_t fence_count(const Device& d);
 void fences_clear(Device& d);
-void swizzle_off(const Device& d);
+void swizzle_off(Device& d);
 void fences_drop(Device& d, uint64_t off, uint64_t bytes);
 bool fence_take(Device& d, uint64_t off, uint64_t bytes, uint32_t pitch); // until others need its register
 void color_hooks(Device& d);
@@ -277,6 +278,7 @@ void color_hooks(Device& d);
 // display.cc
 bool snb_display_init(Device& d, uint32_t fb);
 void tiling_log(const Device& d);
+uint32_t tiled_planes(const Device& d);
 bool display_take(Device& d, uint32_t fb);
 bool display_used(const Device& d, gpu::Vec<GttRange>& used);
 bool display_make_linear(Device& d, uint32_t fb);

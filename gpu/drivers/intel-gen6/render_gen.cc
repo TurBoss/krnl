@@ -33,7 +33,12 @@ const HwCaps& hw_caps(const Device& d) {
         c.cs_threads = kGt1Threads;
         return c;
     }();
-    return !d.snb() ? kGen75 : d.chip->gt == 1 ? kGen60Gt1 : kGen60;
+    constexpr auto linear = [](HwCaps c) {
+        c.native_layout = false;
+        return c;
+    };
+    static constexpr HwCaps kCaps[3][2] = {{kGen75, linear(kGen75)}, {kGen60Gt1, linear(kGen60Gt1)}, {kGen60, linear(kGen60)}};
+    return kCaps[!d.snb() ? 0 : d.chip->gt == 1 ? 1 : 2][d.swizzled];
 }
 
 bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows& rows) { return gen(d).draw(d, b, s, next, rows); }
