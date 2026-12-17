@@ -162,8 +162,8 @@ void csb_process(Engine& e) {
 
 bool engine_reset(Engine& e);
 
-// After a wait of kHangLookUs without result
-bool hung(Engine& e) { return e.watch.look(*e.d, e.base, e.kind == EngineKind::kRender, ld(hws(e) + kHwsSeqno)); }
+// After a wait of kHangLookUs for request s without result
+bool hung(Engine& e, uint32_t s) { return e.watch.look(*e.d, e.base, e.kind == EngineKind::kRender, ld(hws(e) + kHwsSeqno), s); }
 
 // Requests stay below half the ring; entering a half waits for the last request of its previous lap.
 bool ring_enter(Engine& e, uint32_t half) {
@@ -180,7 +180,7 @@ bool submit(Engine& e) {
         csb_process(e);
         return !e.pending || d.sys.stopping();
     }, kHangLookUs)) {
-        if (!hung(e)) continue;
+        if (!hung(e, e.seqno)) continue; // this request, not yet submitted
         d.log(e.name, ~0ull, ": ELSQ load not promoted");
         engine_dump(e);
         return engine_reset(e); // this request is lost with the others
@@ -349,6 +349,16 @@ bool engine_reset(Engine& e) {
     return ok;
 }
 
+// Submits open requests, and finds those that hang or take too long while no client waits
+bool rest_hook(FbDev* self) {
+    Device& d = dev(self);
+    bool rest = true;
+    Engine* const engines[] = {d.rcs, d.bcs};
+    for (Engine* e : engines)
+        if (e && !engine_poll(*e, request_seqno(*e))) rest = false;
+    return rest;
+}
+
 void stop_hook(FbDev* self) {
     Device& d = dev(self);
     if (self->hw_cursor_move) (void)self->hw_cursor_move(self, 0, 0, false);
@@ -473,7 +483,7 @@ void engine_dump(Engine& e) {
 
 namespace {
 bool lost(Engine& e, uint32_t s) {
-    e.d->log(e.name, ~0ull, ": timeout waiting for seqno ", s);
+    e.d->log(e.name, ~0ull, e.watch.overtime() ? ": request takes too long, seqno " : ": timeout waiting for seqno ", s);
     engine_dump(e);
     return engine_reset(e);
 }
@@ -482,14 +492,14 @@ bool lost(Engine& e, uint32_t s) {
 bool engine_wait(Engine& e, uint32_t s) {
     if (static_cast<int32_t>(s - e.seqno) > 0 && !request_flush(e)) return false;
     while (!e.d->wait_for([&] { return seqno_passed(e, s) || e.d->sys.stopping(); }, kHangLookUs))
-        if (hung(e)) return lost(e, s);
+        if (hung(e, s)) return lost(e, s);
     return seqno_passed(e, s);
 }
 
 bool engine_poll(Engine& e, uint32_t s) {
     if (!e.ok || seqno_passed(e, s)) return true;
     if (static_cast<int32_t>(s - e.seqno) > 0 && !request_flush(e)) return true;
-    if (!e.watch.poll(*e.d, e.base, e.kind == EngineKind::kRender, e.done)) return false;
+    if (!e.watch.poll(*e.d, e.base, e.kind == EngineKind::kRender, e.done, s)) return false;
     (void)lost(e, s);
     return true;
 }
@@ -646,7 +656,7 @@ bool gt_init(Device& d) {
     for (const Mem& m : d.maps)
         if (!ppgtt_map(d, m)) return d.fail("gt: PPGTT mapping failed");
     gt_set_max_clock(d);
-    d.base.hw_status = gt_status, d.base.hw_stop = stop_hook;
+    d.base.hw_status = gt_status, d.base.hw_stop = stop_hook, d.base.hw_rest = rest_hook;
     d.on_map = on_map;
     d.on_unmap = on_unmap;
     return true;

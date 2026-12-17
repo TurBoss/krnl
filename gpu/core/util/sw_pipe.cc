@@ -7,7 +7,9 @@
 #include "core/shader/fmath.h"
 #include "core/shader/interp.h"
 #include "core/util/sw_fmt.h"
+#include "core/util/sw_mem.h"
 #include "core/util/sw_tex.h"
+#include "core/util/sw_tess.h"
 
 namespace gpu::sw {
 
@@ -34,8 +36,10 @@ constexpr int32_t kSubBits = 8, kSub = 1 << kSubBits, kHalf = kSub / 2;
 constexpr float kGuard = 65536.0f, kCoordClamp = 131072.0f, kMaxWide = 4096.0f;
 constexpr float kWMin = 1e-30f;
 constexpr int32_t kMaxDim = 16384;
-constexpr uint32_t kBatch = 1024, kHistory = 10, kCarry = 3 + kHistory, kHashBits = 11;
+constexpr uint32_t kBatch = 1024, kHistory = 10, kHashBits = 11;
+constexpr uint32_t kCarry = 3 + kHistory + shader::kMaxPatchVertices;
 constexpr uint32_t kGsRing = 4, kGsBase = 2 * kCarry + kBatch; // slots of the last vertices a geometry shader emitted
+constexpr uint32_t kTessBase = kGsBase + kGsRing; // then the vertices of the domain points of a patch
 constexpr uint32_t kNone = 0xffffffffu;
 constexpr uint64_t kCodeKilled = 1ull << 63;
 constexpr uint32_t kPlaneW = 6, kPlaneUser = 8;
@@ -78,7 +82,7 @@ struct VsOut {
     uint32_t dst[4]; // attribute offsets per component (kNone = unused)
 };
 
-enum : uint8_t { kFsVary, kFsFlat, kFsFragCoord, kFsFrontFace, kFsPointCoord, kFsPrimId, kFsLayer, kFsView, kFsSamplePos, kFsConst };
+enum : uint8_t { kFsVary, kFsFlat, kFsFragCoord, kFsFrontFace, kFsPointCoord, kFsPrimId, kFsLayer, kFsView, kFsSamplePos, kFsHelper, kFsConst };
 struct FsIn {
     uint32_t reg;
     uint8_t kind;
@@ -127,8 +131,9 @@ struct Ds {
     uint64_t layer_stride;
     uint32_t pitch, bpp;
     PipeFmt fmt;
-    bool test, write, stencil;
+    bool test, write, stencil, bounds;
     PipeCompare zfunc;
+    float zmin, zmax;
     pipe::Stencil face[2]; // front, back
     DsFn quad;
     uint8_t* at(int32_t x, int32_t y) const { return base + uint64_t(y) * pitch + uint64_t(x) * bpp; }
@@ -182,6 +187,13 @@ template <PipeFmt Z> uint32_t ds_quad(const Ds& ds, uint8_t* px, uint32_t pitch,
         } else {
             zf = z[l], zsf = ldf(p);
             if constexpr (kFloatS8) sv = p[4];
+        }
+        if (ds.bounds) { // the stored depth, before the stencil test and without its updates
+            float zb;
+            if constexpr (Z == PipeFmt::kZ16Unorm) zb = static_cast<float>(zs) / 65535.0f;
+            else if constexpr (Z == PipeFmt::kZ24UnormS8Uint) zb = static_cast<float>(zs) / 16777215.0f;
+            else zb = zsf;
+            if (!(zb >= ds.zmin && zb <= ds.zmax)) continue;
         }
         bool ok = true;
         uint32_t nsv = sv;
@@ -307,6 +319,11 @@ inline VF blend_eq(PipeBlendEq e, VF s, VF sf, VF d, VF df) {
     }
 }
 
+template <PipeFmt F> constexpr bool is_snorm() {
+    if constexpr (requires { Px<F>::kSnorm; }) return Px<F>::kSnorm;
+    return false;
+}
+
 template <PipeFmt F, bool Blend> void rt_quad(const Rt& rt, uint8_t* px, uint32_t pitch, const ip::Reg& col, const ip::Reg& src1, uint32_t mask) {
     using P = Px<F>;
     for (uint32_t l = 0; l < 4; ++l) {
@@ -340,6 +357,8 @@ template <PipeFmt F, bool Blend> void rt_quad(const Rt& rt, uint8_t* px, uint32_
             __builtin_memcpy(v, r.v, 64);
             if constexpr (P::kUnorm)
                 for (int c = 0; c < 4; ++c) v[c] = vsat(v[c]);
+            if constexpr (Blend && is_snorm<F>())
+                for (int c = 0; c < 4; ++c) v[c] = vclamp(vsel(v[c] == v[c], v[c], VF{}), splat(-1.0f), splat(1.0f));
         };
         load(col, o);
         VU w{};
@@ -482,58 +501,6 @@ struct Setup {
     float b1x, b1y, b2x, b2y; // barycentric steps of a pixel
 };
 
-// Storage buffers of one graphics stage (State::gfx_sbuf), clipped to VRAM
-struct GfxSbufs {
-    uint8_t* p[pipe::kMaxGfxStorageBufs] = {};
-    uint64_t n[pipe::kMaxGfxStorageBufs] = {};
-};
-
-uint32_t gfx_atom(shader::AtomOp op, uint32_t old, uint32_t v, uint32_t cmp) {
-    using A = shader::AtomOp;
-    switch (op) {
-    case A::kAdd: return old + v;
-    case A::kIMin: return static_cast<int32_t>(v) < static_cast<int32_t>(old) ? v : old;
-    case A::kIMax: return static_cast<int32_t>(v) > static_cast<int32_t>(old) ? v : old;
-    case A::kUMin: return v < old ? v : old;
-    case A::kUMax: return v > old ? v : old;
-    case A::kAnd: return old & v;
-    case A::kOr: return old | v;
-    case A::kXor: return old ^ v;
-    case A::kXchg: return v;
-    case A::kCmpXchg: return old == cmp ? v : old;
-    }
-    return old;
-}
-
-// Storage buffer accesses of graphics stages: whole dwords inside the range, reads outside return 0
-void gfx_mem(void* user, const ip::MemReq& q) {
-    const GfxSbufs& b = *static_cast<const GfxSbufs*>(user);
-    if (q.op != shader::Op::kLdG && q.op != shader::Op::kStG && q.op != shader::Op::kAtomG) return;
-    uint8_t* base = q.unit < pipe::kMaxGfxStorageBufs ? b.p[q.unit] : nullptr;
-    const uint64_t n = base ? b.n[q.unit] : 0;
-    auto dw = [&](uint32_t a) -> uint8_t* { return (a & 3) || uint64_t{a} + 4 > n ? nullptr : base + a; };
-    for (uint32_t l = 0; l < ip::kLanes; ++l) {
-        if (!(q.lanes >> l & 1)) continue;
-        const uint32_t a = q.src[0]->v[0][l];
-        if (q.op == shader::Op::kAtomG) {
-            uint8_t* p = dw(a);
-            const uint32_t old = p ? ld32(p) : 0;
-            if (p) st32(p, gfx_atom(q.atom, old, q.src[1]->v[0][l], q.src[2]->v[0][l]));
-            q.dst->v[0][l] = old;
-            continue;
-        }
-        for (uint32_t c = 0; c < 4; ++c) {
-            if (!(q.mask >> c & 1)) continue;
-            uint8_t* p = dw(a + 4 * c);
-            if (q.op == shader::Op::kStG) {
-                if (p) st32(p, q.src[1]->v[c][l]);
-            } else {
-                q.dst->v[c][l] = p ? ld32(p) : 0;
-            }
-        }
-    }
-}
-
 // Viewport transform, guard band planes in NDC and render areas of one viewport index
 struct View {
     bool on = false;
@@ -548,10 +515,21 @@ struct Ctx {
     pipe::Draw draw;
 
     ip::Program *vsp = nullptr, *fsp = nullptr, *gsp = nullptr, *own_vs = nullptr, *own_fs = nullptr, *own_gs = nullptr;
+    ip::Program *tcp = nullptr, *tep = nullptr, *own_tc = nullptr, *own_te = nullptr;
     ip::Program* lastp = nullptr; // the stage before the rasterizer
-    ip::Machine vm, fsm, gm;
+    ip::Machine vm, fsm, gm, tcm, tem;
 
-    // Geometry shader: the VS output of every input (vertices hold the inputs), the open output primitive
+    // Tessellation: the VS output of every control shader input (vertices hold them), then per patch
+    struct Link {
+        uint32_t in, out; // evaluation shader input, control shader output (kNone: not written)
+        bool patch;
+    };
+    Vec<uint32_t> tins, pmem;
+    Vec<Link> tlink;
+    Vec<ip::Machine::Context*> tctx; // invocation groups waiting at a barrier
+    tess::Patch tess;
+    int32_t patch[shader::kMaxPatchVertices]; // vertices of the open patch
+    // Geometry shader: the output of the stage before for every input (vertices hold the inputs), the open output primitive
     Vec<uint32_t> gins;
     uint32_t gprim_in = kNone, ginv_in = kNone, gcount = 0, gn = 0, gnext = 0;
     int32_t ga = -1, gb = -1;
@@ -559,8 +537,13 @@ struct Ctx {
     uint32_t prim_id = 0, layers = 1, cur_layer = 0;
     int32_t hist[kHistory]; // last vertices of primitives with adjacency, the latest at an - 1
     pipe::PrimCount* prims = nullptr;
+    uint64_t* fs_count = nullptr; // fragment shader invocations, of every sample pass
+    void stat(abi::PipeQueryType t, uint64_t n = 1) {
+        if (prims) prims->stat(t) += n;
+    }
+    void prim_done(uint32_t n = 1) { prim_id += n, stat(abi::PipeQueryType::kIaPrims, n); }
     TexStage* tex[pipe::kStages] = {};
-    GfxSbufs gsb[pipe::kStages];
+    StageMem mem[pipe::kStages];
 
     Vec<VsIn> vins;
     Vec<VsOut> vouts;
@@ -580,8 +563,8 @@ struct Ctx {
         pipe::StreamDecl d;
     };
     Vec<Capture> caps;
-    uint32_t cap_off = 0, so_verts = 0; // vertices written so far
-    bool so_full = false, raster_on = false;
+    uint32_t cap_off = 0, so_verts[shader::kMaxVertexStreams] = {}; // vertices written so far
+    bool so_full[shader::kMaxVertexStreams] = {}, raster_on = false;
 
     Vec<float> vbuf, scratch, planes;
     uint32_t scratch_used = 0, scratch_cap = 0;
@@ -626,7 +609,10 @@ struct Ctx {
         ip::destroy(own_vs);
         ip::destroy(own_fs);
         ip::destroy(own_gs);
+        ip::destroy(own_tc);
+        ip::destroy(own_te);
         for (TexStage* t : tex) usr::free(t);
+        for (ip::Machine::Context* c : tctx) gpu::destroy(c);
     }
 
     Vtx* vtx(int32_t slot) { return reinterpret_cast<Vtx*>(vbuf.data() + size_t(slot) * vstride); }
@@ -645,8 +631,11 @@ struct Ctx {
     void to_window(Vtx* v) const;
     void shade(const int32_t* slots, const uint32_t* vids, uint32_t n);
     void store_vertex(ip::Machine& m, uint32_t l, Vtx* v, bool alive);
+    void hand_over(ip::Machine& m, const Vec<uint32_t>& regs, uint32_t l, Vtx* v, bool alive);
+    void patch_prims();
+    bool control();
     void geometry(const int32_t* slots, uint32_t n);
-    void emit(bool end);
+    void emit(bool end, uint32_t stream);
     void put_adj(int32_t s);
     void strip_adj(uint32_t i, bool last);
     bool to_layer(uint32_t l);
@@ -660,7 +649,7 @@ struct Ctx {
     void restart();
     void carry();
 
-    bool capture(const int32_t* slots, uint32_t n);
+    bool capture(const int32_t* slots, uint32_t n, uint32_t stream = 0);
     void tri(int32_t i0, int32_t i1, int32_t i2, uint8_t edges = 7, const Vtx* prov = nullptr);
     void line_prim(int32_t i0, int32_t i1);
     void point_prim(int32_t i0);
@@ -675,6 +664,7 @@ struct Ctx {
     void prim_setup(const Tri& t);
     void interp(shader::Op op, uint32_t input, const ip::Reg* at, ip::Reg* dst) const;
     void quad(const Tri& t, const Setup& s, int32_t qx, int32_t qy, uint32_t cov, VF b1, VF b2);
+    uint32_t depth_stencil(const float* z, int32_t qx, int32_t qy, uint32_t mask, bool front) const;
     void flush(const Tri& t, const Setup& s);
     void output(const Tri& t, uint32_t g, uint32_t mask);
 };
@@ -705,14 +695,7 @@ bool Ctx::setup_stage(ip::Machine& m, const ip::Program* p, uint32_t stage) {
     if (!tex[stage]) return false;
     tex_stage_init(*tex[stage], vram, vram_size, st->tex[stage]);
     m.set_tex(tex_sample, tex[stage]);
-    GfxSbufs& g = gsb[stage];
-    for (uint32_t b = 0; b < pipe::kMaxGfxStorageBufs; ++b) {
-        const pipe::Mem& mm = st->gfx_sbuf[stage][b];
-        g.p[b] = nullptr, g.n[b] = 0;
-        if (!mm.size || mm.vram >= vram_size) continue;
-        g.p[b] = mem_at(vram, mm.vram), g.n[b] = mm.size < vram_size - mm.vram ? mm.size : vram_size - mm.vram;
-    }
-    m.set_mem(gfx_mem, &g);
+    stage_mem_init(mem[stage], m, vram, vram_size, st->gfx_sbuf[stage], pipe::kMaxGfxStorageBufs, st->gfx_img[stage], pipe::kMaxGfxImages);
     return true;
 }
 
@@ -756,7 +739,8 @@ bool Ctx::setup_targets() {
         r.base = r.base0 = mem_at(vram, sf.mem.vram), r.layer_stride = sf.layer_stride;
         limit_layers(sf);
         r.pitch = sf.pitch, r.bpp = bpp, r.out = out, r.blend = b, r.full = full;
-        for (int k = 0; k < 4; ++k) r.bc[k] = unorm ? fm::clamp(s.blend_color[k], 0.0f, 1.0f) : s.blend_color[k];
+        const bool snorm = pipe::fmt_info(sf.fmt).kind == pipe::kSnorm;
+        for (int k = 0; k < 4; ++k) r.bc[k] = unorm || snorm ? fm::clamp(s.blend_color[k], snorm ? -1.0f : 0.0f, 1.0f) : s.blend_color[k];
         ++nrt;
     }
     ds_on = false;
@@ -772,8 +756,9 @@ bool Ctx::setup_targets() {
             ds.test = s.ds.depth_test, ds.write = s.ds.depth_write, ds.zfunc = s.ds.depth_func;
             ds.stencil = s.ds.stencil && pipe::fmt_has_stencil(s.zs.fmt);
             ds.face[0] = s.ds.front, ds.face[1] = s.ds.back;
-            ds.quad = select_ds(s.zs.fmt, ds.stencil);
-            ds_on = ds.test || ds.stencil;
+            ds.bounds = s.ds.bounds, ds.zmin = s.ds.zmin, ds.zmax = s.ds.zmax;
+            ds.quad = select_ds(s.zs.fmt, ds.stencil || ds.bounds); // z_quad has no bounds test
+            ds_on = ds.test || ds.stencil || ds.bounds;
             // Two unorm steps: one step at z >= 0.5 can round to the same stored value (rounded conversion)
             zres = s.zs.fmt == PipeFmt::kZ16Unorm ? 2.0f / 65536.0f : s.zs.fmt == PipeFmt::kZ24UnormS8Uint ? 2.0f / 16777216.0f : 0.0f;
         }
@@ -806,6 +791,7 @@ bool Ctx::setup_link() {
             else if (io.sem == Sem::kLayer) in.kind = kFsLayer;
             else if (io.sem == Sem::kViewport) in.kind = kFsView;
             else if (io.sem == Sem::kSamplePos) in.kind = kFsSamplePos;
+            else if (io.sem == Sem::kHelper) in.kind = kFsHelper;
             else if (vs_find(io.sem, io.index) != kNone) {
                 const bool flat = io.interp == Interp::kFlat || io.sem == Sem::kPrimitiveId || (io.sem == Sem::kColor && (s.rs.flags & abi::kPipeRsFlatShade));
                 const uint32_t g = flat ? 2 : io.interp == Interp::kNoPerspective ? 1 : 0;
@@ -836,12 +822,26 @@ bool Ctx::setup_link() {
         words += d.count;
     }
     words += nattr;
+    if (tep) {
+        const ip::Info &ci = ip::info(tcp), &ei = ip::info(tep);
+        if (!tins.resize(ci.inputs) || !pmem.resize(ip::patch_words(ci))) return false;
+        for (uint32_t i = 0; i < ci.inputs; ++i) {
+            const shader::Io& io = ip::input(tcp, i);
+            tins[i] = shader::prim_input(io.sem) ? kNone : ip::find_output(vsp, io.sem, io.index);
+        }
+        for (uint32_t i = 0; i < ei.inputs; ++i) {
+            const shader::Io& io = ip::input(tep, i);
+            const bool own = shader::prim_input(io.sem) && !shader::patch_io(io.sem); // set with the patch or the point
+            if (!own && !tlink.push({i, ip::find_output(tcp, io.sem, io.index), shader::patch_io(io.sem)})) return false;
+        }
+        if (4 * ci.inputs > words) words = 4 * ci.inputs;
+    }
     if (gsp) {
         const uint32_t n = ip::info(gsp).inputs;
         if (!gins.resize(n)) return false;
         for (uint32_t i = 0; i < n; ++i) {
             const shader::Io& io = ip::input(gsp, i);
-            gins[i] = shader::gs_prim_input(io.sem) ? kNone : ip::find_output(vsp, io.sem, io.index);
+            gins[i] = shader::prim_input(io.sem) ? kNone : ip::find_output(tep ? tep : vsp, io.sem, io.index);
             if (io.sem == Sem::kPrimitiveId) gprim_in = i;
             if (io.sem == Sem::kInvocationId) ginv_in = i;
         }
@@ -989,10 +989,20 @@ bool Ctx::setup(uint8_t* vr, uint64_t vsize, const pipe::State& s, const pipe::D
     else if (s.gs_ir) gsp = own_gs = ip::create(*s.gs_ir);
     if (!vsp || ip::info(vsp).stage != shader::Stage::kVertex) return false;
     if (gsp ? ip::info(gsp).stage != shader::Stage::kGeometry : s.gs || s.gs_ir) return false;
-    lastp = gsp ? gsp : vsp;
+    if (s.tes) tep = reinterpret_cast<const Shader*>(s.tes)->prog;
+    else if (s.tes_ir) tep = own_te = ip::create(*s.tes_ir);
+    if (s.tcs) tcp = reinterpret_cast<const Shader*>(s.tcs)->prog;
+    else if (s.tcs_ir) tcp = own_tc = ip::create(*s.tcs_ir);
+    if (tep ? ip::info(tep).stage != shader::Stage::kTessEval || !tcp || ip::info(tcp).stage != shader::Stage::kTessCtrl
+            : tcp || s.tes || s.tes_ir || s.tcs || s.tcs_ir)
+        return false;
+    if ((draw.prim == PipePrim::kPatches) != (tep != nullptr) || !s.patch_vertices || s.patch_vertices > shader::kMaxPatchVertices) return false;
+    lastp = gsp ? gsp : tep ? tep : vsp;
     if (fsp && ip::info(fsp).stage != shader::Stage::kFragment) return false;
     raster_on = setup_targets() && !(s.rs.flags & abi::kPipeRsDiscard);
-    if (!raster_on && !s.so.nbuf && !prims) return true; // nothing observable to draw
+    const bool stores = !sample && (ip::info(vsp).stores || (gsp && ip::info(gsp).stores) || (tep && (ip::info(tcp).stores || ip::info(tep).stores)));
+    const bool visible = s.so.nbuf || prims || stores; // without rasterization
+    if (!raster_on && !visible) return true;
 
     const pipe::Raster& rs = s.rs;
     ncd = static_cast<uint32_t>(__builtin_popcount(rs.clip_mask));
@@ -1010,12 +1020,13 @@ bool Ctx::setup(uint8_t* vr, uint64_t vsize, const pipe::State& s, const pipe::D
     bool any = false;
     for (uint32_t i = 0; i < s.views; ++i) setup_view(pipe::view(s, i), views[i]), any |= views[i].on;
     raster_on = raster_on && any;
-    if (!raster_on && !s.so.nbuf && !prims) return true;
+    if (!raster_on && !visible) return true;
 
-    so_verts = s.so.vertices;
+    for (uint32_t i = 0; i < shader::kMaxVertexStreams; ++i) so_verts[i] = s.so.vertices[i];
     if (!setup_link() || !setup_vertex() || !setup_stage(vm, vsp, 0)) return false;
     if (gsp && !setup_stage(gm, gsp, pipe::kStageGs)) return false;
-    gm.set_emit([](void* c, uint32_t, bool end) { static_cast<Ctx*>(c)->emit(end); }, this);
+    if (tep && (!setup_stage(tcm, tcp, pipe::kStageTcs) || !setup_stage(tem, tep, pipe::kStageTes))) return false;
+    gm.set_emit([](void* c, uint32_t, bool end, uint32_t stream) { static_cast<Ctx*>(c)->emit(end, stream); }, this);
     if (fsp) {
         const ip::Info& fi = ip::info(fsp);
         if (!setup_stage(fsm, fsp, 1)) return false;
@@ -1028,7 +1039,9 @@ bool Ctx::setup(uint8_t* vr, uint64_t vsize, const pipe::State& s, const pipe::D
             else if (ip::output(fsp, o).sem == Sem::kColor1) src1 = o;
             else if (ip::output(fsp, o).sem == Sem::kSampleMask) smask = o;
         fsm.set_interp([](void* c, shader::Op op, uint32_t i, const ip::Reg* at, ip::Reg* d) { static_cast<Ctx*>(c)->interp(op, i, at, d); }, this);
-        early = ds_on && depth_out == kNone && ((!fi.kills && ms_alpha < 0.0f && smask == kNone) || fi.early_depth);
+        // Tests before the shader: asked for, or without a difference to tests after it
+        early = ds_on && (fi.early_depth || (depth_out == kNone && !fi.stores && !fi.kills && ms_alpha < 0.0f && smask == kNone));
+        if (fi.early_depth) depth_out = kNone; // the shader's depth has no effect then
         count_early = early && fi.early_depth;
         for (const FsIn& in : fins) {
             const Sem sem = ip::input(fsp, in.reg).sem;
@@ -1052,7 +1065,7 @@ bool Ctx::setup(uint8_t* vr, uint64_t vsize, const pipe::State& s, const pipe::D
 
     const uint32_t nplanes = kPlaneUser + ncd, maxpoly = 3 + nplanes;
     scratch_cap = 2 * nplanes + 7;
-    if (!vbuf.resize(size_t(kGsBase + kGsRing) * vstride) || !scratch.resize(size_t(scratch_cap) * vstride) ||
+    if (!vbuf.resize(size_t(kTessBase) * vstride) || !scratch.resize(size_t(scratch_cap) * vstride) ||
         !planes.resize(nplanes_fs + 4) || !eslot.resize(kBatch) || !hash.resize(1u << kHashBits) ||
         !poly[0].resize(maxpoly) || !poly[1].resize(maxpoly) || !pflag[0].resize(maxpoly) || !pflag[1].resize(maxpoly) ||
         !snap.resize(2 * maxpoly))
@@ -1129,15 +1142,17 @@ void Ctx::shade(const int32_t* slots, const uint32_t* vids, uint32_t n) {
     const uint32_t alive = vm.run((1u << n) - 1, false);
     for (uint32_t l = 0; l < n; ++l) {
         Vtx* v = vtx(slots[l]);
-        if (!gsp) {
-            store_vertex(vm, l, v, alive >> l & 1);
-            continue;
-        }
-        v->code = (alive >> l & 1) ? 0 : kCodeKilled;
-        uint32_t* at = reinterpret_cast<uint32_t*>(attr(v));
-        for (uint32_t r : gins)
-            for (uint32_t c = 0; c < 4; ++c) *at++ = r == kNone ? 0u : vm.out(r, l / ip::kLanes)->v[c][l % ip::kLanes];
+        if (tep || gsp) hand_over(vm, tep ? tins : gins, l, v, alive >> l & 1);
+        else store_vertex(vm, l, v, alive >> l & 1);
     }
+}
+
+// The outputs of lane l that the next shader takes, in the order of its inputs
+void Ctx::hand_over(ip::Machine& m, const Vec<uint32_t>& regs, uint32_t l, Vtx* v, bool alive) {
+    v->code = alive ? 0 : kCodeKilled;
+    uint32_t* at = reinterpret_cast<uint32_t*>(attr(v));
+    for (uint32_t r : regs)
+        for (uint32_t c = 0; c < 4; ++c) *at++ = r == kNone ? 0u : m.out(r, l / ip::kLanes)->v[c][l % ip::kLanes];
 }
 
 // The outputs of a lane as a vertex for clipping, rasterization and capture
@@ -1173,6 +1188,110 @@ void Ctx::store_vertex(ip::Machine& m, uint32_t lane, Vtx* v, bool alive) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Tessellation, one patch at a time
+
+// Runs the control shader on the open patch, four invocations together, those of a patch up to each barrier in turn
+bool Ctx::control() {
+    const ip::Info& ci = ip::info(tcp);
+    const uint32_t nv = st->patch_vertices;
+    for (uint32_t& w : pmem) w = 0;
+    for (uint32_t i = 0; i < ci.inputs; ++i) {
+        const Sem sem = ip::input(tcp, i).sem;
+        for (uint32_t k = 0; k < (shader::prim_input(sem) ? 1 : nv); ++k) {
+            const uint32_t* at = reinterpret_cast<const uint32_t*>(attr(vtx(patch[k]))) + 4 * i;
+            for (uint32_t c = 0; c < 4; ++c)
+                for (uint32_t l = 0; l < ip::kLanes; ++l)
+                    tcm.in(i, k)->v[c][l] = sem == Sem::kPrimitiveId ? prim_id : sem == Sem::kPatchVertices ? nv : at[c];
+        }
+    }
+    const uint32_t groups = (ci.patch_vertices + ip::kLanes - 1) / ip::kLanes;
+    auto enter = [&](uint32_t g) {
+        uint32_t id[ip::kLanes], lanes = 0;
+        for (uint32_t l = 0; l < ip::kLanes; ++l) id[l] = g * ip::kLanes + l, lanes |= uint32_t{id[l] < ci.patch_vertices} << l;
+        tcm.set_patch(pmem.data(), id, ip::kLanes);
+        for (uint32_t i = 0; i < ci.inputs; ++i)
+            if (ip::input(tcp, i).sem == Sem::kInvocationId)
+                for (uint32_t l = 0; l < ip::kLanes; ++l) tcm.in(i)->v[0][l] = id[l];
+        return lanes;
+    };
+    if (!ci.barrier || groups == 1) {
+        for (uint32_t g = 0; g < groups; ++g) tcm.run(enter(g), false);
+        return true;
+    }
+    while (tctx.size() < groups) {
+        ip::Machine::Context* c = gpu::make<ip::Machine::Context>();
+        if (!c || !tctx.push(c)) return gpu::destroy(c), false;
+    }
+    for (uint32_t g = 0; g < groups; ++g) {
+        tcm.start(enter(g), false, true);
+        if (!tcm.fork(*tctx[g])) return false;
+    }
+    for (bool more = true; more;) {
+        more = false;
+        for (uint32_t g = 0; g < groups; ++g) {
+            tcm.swap(*tctx[g]);
+            (void)enter(g);
+            more |= !tcm.resume();
+            tcm.swap(*tctx[g]);
+        }
+    }
+    return true;
+}
+
+void Ctx::patch_prims() {
+    for (uint32_t k = 0; k < st->patch_vertices; ++k)
+        if (vtx(patch[k])->code & kCodeKilled) return;
+    stat(abi::PipeQueryType::kTcsPatches);
+    if (!control()) return;
+    const ip::Info &ci = ip::info(tcp), &ei = ip::info(tep);
+    float outer[4] = {}, inner[2] = {};
+    const uint32_t oo = ip::find_output(tcp, Sem::kTessOuter, 0), oi = ip::find_output(tcp, Sem::kTessInner, 0);
+    for (uint32_t c = 0; c < 4 && oo != kNone; ++c) outer[c] = f(pmem[ip::patch_word(ci, 0, oo, c)]);
+    for (uint32_t c = 0; c < 2 && oi != kNone; ++c) inner[c] = f(pmem[ip::patch_word(ci, 0, oi, c)]);
+    if (!tess::tessellate(ei.domain, ei.spacing, ei.ccw, ei.point_mode, outer, inner, tess) || tess.points.empty()) return;
+    const uint32_t n = static_cast<uint32_t>(tess.points.size()), ni = static_cast<uint32_t>(tess.index.size());
+    stat(abi::PipeQueryType::kTesInvocations, n);
+    if (const size_t words = (size_t{kTessBase} + n) * vstride; words > vbuf.size() && !vbuf.resize(words)) return;
+
+    for (const Link& k : tlink)
+        for (uint32_t v = 0; v < (k.patch ? 1 : ei.vertices); ++v)
+            for (uint32_t c = 0; c < 4; ++c) {
+                const uint32_t w = k.out == kNone || v >= ci.patch_vertices ? 0 : pmem[ip::patch_word(ci, v, k.out, c)];
+                for (uint32_t l = 0; l < ip::kLanes; ++l) tem.in(k.in, v)->v[c][l] = w;
+            }
+    uint32_t coord = kNone;
+    for (uint32_t i = 0; i < ei.inputs; ++i) {
+        const Sem sem = ip::input(tep, i).sem;
+        if (sem == Sem::kTessCoord) coord = i;
+        if (sem == Sem::kPrimitiveId || sem == Sem::kPatchVertices)
+            for (uint32_t& w : tem.in(i)->v[0]) w = sem == Sem::kPrimitiveId ? prim_id : ci.patch_vertices;
+    }
+    for (uint32_t i = 0; i < n; i += ip::kLanes) {
+        const uint32_t m = n - i < ip::kLanes ? n - i : ip::kLanes;
+        for (uint32_t l = 0; l < m && coord != kNone; ++l) {
+            const tess::Point& p = tess.points[i + l];
+            ip::Reg& r = *tem.in(coord);
+            r.v[0][l] = u(p.u), r.v[1][l] = u(p.v);
+            r.v[2][l] = u(ei.domain == shader::Domain::kTriangles ? 1.0f - p.u - p.v : 0.0f);
+        }
+        const uint32_t alive = tem.run((1u << m) - 1, false);
+        for (uint32_t l = 0; l < m; ++l) {
+            Vtx* v = vtx(static_cast<int32_t>(kTessBase + i + l));
+            v->edge = 1;
+            if (gsp) hand_over(tem, gins, l, v, alive >> l & 1);
+            else store_vertex(tem, l, v, alive >> l & 1);
+        }
+    }
+    auto slot = [&](uint32_t i) { return static_cast<int32_t>(kTessBase + tess.index[i]); };
+    for (uint32_t i = 0; i < ni;) {
+        stip = 0;
+        if (ei.point_mode) point_prim(slot(i)), ++i;
+        else if (ei.domain == shader::Domain::kIsolines) line_prim(slot(i), slot(i + 1)), i += 2;
+        else tri(slot(i), slot(i + 1), slot(i + 2)), i += 3;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Geometry shader, one input primitive at a time
 
 void Ctx::geometry(const int32_t* slots, uint32_t n) {
@@ -1186,6 +1305,7 @@ void Ctx::geometry(const int32_t* slots, uint32_t n) {
             for (uint32_t c = 0; c < 4; ++c) gm.in(i, k)->v[c][0] = i == gprim_in ? prim_id : at[4 * i + c];
     }
     in_gs = true;
+    stat(abi::PipeQueryType::kGsInvocations, ip::info(gsp).gs_invocations);
     for (uint32_t i = 0; i < ip::info(gsp).gs_invocations; ++i) {
         if (ginv_in != kNone) gm.in(ginv_in, 0)->v[0][0] = i;
         gcount = gn = 0;
@@ -1194,7 +1314,7 @@ void Ctx::geometry(const int32_t* slots, uint32_t n) {
     in_gs = false;
 }
 
-void Ctx::emit(bool end) {
+void Ctx::emit(bool end, uint32_t stream) {
     if (end) {
         gn = 0;
         return;
@@ -1206,7 +1326,9 @@ void Ctx::emit(bool end) {
     gnext = (gnext + 1) % kGsRing;
     store_vertex(gm, 0, vtx(s), true);
     vtx(s)->edge = 1;
+    if (stream) return void(capture(&s, 1, stream)); // points that are not rasterized
     if (!gn) stip = 0;
+    if (gi.gs_out == shader::GsPrim::kPoints || gn >= (gi.gs_out == shader::GsPrim::kLines ? 1u : 2u)) stat(abi::PipeQueryType::kGsPrims);
     if (gi.gs_out == shader::GsPrim::kPoints) point_prim(s);
     else if (gi.gs_out == shader::GsPrim::kLines) gn ? line_prim(gb, s) : void();
     else if (gn >= 2) !(gn & 1) ? tri(ga, gb, s) : flat_first ? tri(ga, s, gb) : tri(gb, ga, s);
@@ -1243,8 +1365,8 @@ bool Ctx::select(const Vtx* prov, Vtx** v, uint32_t n) {
 // Primitive assembly across vertex batches
 
 void Ctx::restart() {
-    if (draw.prim == PipePrim::kLineLoop && an >= 2) line_prim(ab, af), ++prim_id;
-    if (draw.prim == PipePrim::kPolygon && an >= 3) ++prim_id;
+    if (draw.prim == PipePrim::kLineLoop && an >= 2) line_prim(ab, af), prim_done();
+    if (draw.prim == PipePrim::kPolygon && an >= 3) prim_done();
     if (draw.prim == PipePrim::kTriangleStripAdj && an >= 6) strip_adj(an / 2 - 3, true);
     an = 0, aa = ab = af = -1, stip = 0;
 }
@@ -1259,7 +1381,7 @@ void Ctx::strip_adj(uint32_t i, bool last) {
     else s[0] = v(b + 3), s[2] = v(b + 1), s[1] = before, s[3] = side, s[5] = after;
     if (gsp) geometry(s, 6);
     else (i & 1) && flat_first ? tri(s[2], s[4], s[0]) : tri(s[0], s[2], s[4]);
-    ++prim_id;
+    prim_done();
 }
 
 void Ctx::put_adj(int32_t s) {
@@ -1284,7 +1406,7 @@ void Ctx::put_adj(int32_t s) {
         if (an >= 8 && !(an & 1)) strip_adj((an - 8) / 2, false);
         return;
     }
-    ++prim_id;
+    prim_done();
 }
 
 // last: s ends the primitive (draw end or restart next), closing a polygon
@@ -1332,9 +1454,13 @@ void Ctx::put(int32_t s, bool last) {
         if (!an) af = s;
         else if (an >= 2) tri(af, ab, s, edge_bits(af, ab, s, (an == 2 ? 1 : 0) | 2 | (last ? 4 : 0)), vtx(af));
         break;
+    case PipePrim::kPatches:
+        patch[an % st->patch_vertices] = s;
+        if ((done = (an + 1) % st->patch_vertices == 0)) patch_prims();
+        break;
     default: return put_adj(s);
     }
-    prim_id += done;
+    if (done) prim_done();
     ab = s;
     ++an;
 }
@@ -1343,6 +1469,7 @@ void Ctx::put(int32_t s, bool last) {
 void Ctx::carry() {
     int32_t* refs[kCarry] = {&af, &aa, &ab};
     for (uint32_t k = 0; k < kHistory; ++k) refs[3 + k] = &hist[k];
+    for (uint32_t k = 0; k < shader::kMaxPatchVertices; ++k) refs[3 + kHistory + k] = &patch[k];
     const int32_t stage = kCarry + kBatch;
     for (int32_t i = 0; i < int32_t{kCarry}; ++i)
         if (*refs[i] >= 0) __builtin_memcpy(vtx(stage + i), vtx(*refs[i]), size_t(vstride) * 4);
@@ -1369,6 +1496,7 @@ void Ctx::run() {
     for (instance = 0; instance < draw.instances; ++instance) {
         an = 0, aa = ab = af = -1, prim_id = 0;
         for (int32_t& h : hist) h = -1;
+        for (int32_t& h : patch) h = -1;
         for (uint32_t pos = 0; pos < draw.count;) {
             carry();
             const uint32_t nb = draw.count - pos < kBatch ? draw.count - pos : kBatch;
@@ -1397,6 +1525,7 @@ void Ctx::run() {
                 } else {
                     vid = draw.first + pos + e;
                 }
+                stat(abi::PipeQueryType::kVsInvocations);
                 eslot[e] = next;
                 pslot[np] = next++, pvid[np] = vid;
                 if (++np == ip::kRunLanes) shade(pslot, pvid, np), np = 0;
@@ -1407,6 +1536,7 @@ void Ctx::run() {
                     restart();
                     continue;
                 }
+                stat(abi::PipeQueryType::kIaVertices);
                 bool last = pos + e + 1 == draw.count;
                 if (!last && e + 1 < nb) {
                     last = eslot[e + 1] < 0;
@@ -1454,19 +1584,25 @@ Vtx* Ctx::lerp_vtx(const Vtx* a, const Vtx* b, float t) {
 
 // edges: bit k set if the edge from vertex k to the next is a polygon boundary edge
 // Writes the vertices of a primitive to the stream buffers if it fits in all of them; false without rasterization
-bool Ctx::capture(const int32_t* slots, uint32_t n) {
+bool Ctx::capture(const int32_t* slots, uint32_t n, uint32_t stream) {
     const pipe::StreamOut& so = st->so;
-    if (prims) ++prims->generated;
-    for (uint32_t b = 0; b < so.nbuf; ++b)
-        so_full |= so.buf[b].mem.vram >= vram_size || so.buf[b].mem.size > vram_size - so.buf[b].mem.vram ||
-                   (uint64_t{so_verts} + n) * so.buf[b].stride > so.buf[b].mem.size;
-    if (!so.nbuf || so_full) return raster_on;
-    if (prims) ++prims->written, prims->vertices += n;
-    for (uint32_t i = 0; i < n; ++i, ++so_verts) {
+    auto* count = prims ? &prims->stream[stream] : nullptr;
+    uint32_t& at = so_verts[stream];
+    bool &full = so_full[stream], any = false;
+    if (count) ++count->generated;
+    for (uint32_t b = 0; b < so.nbuf; ++b) {
+        if (so.buf[b].stream != stream) continue;
+        any = true;
+        full |= so.buf[b].mem.vram >= vram_size || so.buf[b].mem.size > vram_size - so.buf[b].mem.vram ||
+                (uint64_t{at} + n) * so.buf[b].stride > so.buf[b].mem.size;
+    }
+    if (!any || full) return raster_on;
+    if (count) ++count->written, count->vertices += n;
+    for (uint32_t i = 0; i < n; ++i, ++at) {
         const float* src = attr(vtx(slots[i])) + cap_off;
         for (const Capture& c : caps) {
             const pipe::StreamBuffer& b = so.buf[c.d.buffer];
-            __builtin_memcpy(mem_at(vram, b.mem.vram) + uint64_t{so_verts} * b.stride + c.d.offset, src, c.d.count * 4u);
+            if (b.stream == stream) __builtin_memcpy(mem_at(vram, b.mem.vram) + uint64_t{at} * b.stride + c.d.offset, src, c.d.count * 4u);
             src += c.d.count;
         }
     }
@@ -1487,6 +1623,7 @@ void Ctx::tri(int32_t i0, int32_t i1, int32_t i2, uint8_t edges, const Vtx* prov
     const int32_t so_slots[3] = {i0, i1, i2};
     if (gsp && !in_gs) return geometry(so_slots, 3);
     if (!capture(so_slots, 3)) return;
+    stat(abi::PipeQueryType::kClipInvocations);
     Vtx* v[3] = {vtx(i0), vtx(i1), vtx(i2)};
     if (!prov) prov = flat_first ? v[0] : v[2];
     if (!select(prov, v, 3) || culled(v, 3)) return;
@@ -1494,7 +1631,7 @@ void Ctx::tri(int32_t i0, int32_t i1, int32_t i2, uint8_t edges, const Vtx* prov
     if ((co & kCodeKilled) || ca) return;
     // bit 0: edge to the next vertex is a boundary edge, bit 1: original vertex
     uint8_t fl[3] = {uint8_t(2 | (edges & 1)), uint8_t(2 | (edges >> 1 & 1)), uint8_t(2 | (edges >> 2 & 1))};
-    if (!co) return polygon(v, fl, 3, prov);
+    if (!co) return stat(abi::PipeQueryType::kClipPrims), polygon(v, fl, 3, prov);
 
     // Sutherland-Hodgman; w-related planes first, each edge interpolated from its inside end.
     Vtx** in = poly[0].data();
@@ -1525,6 +1662,7 @@ void Ctx::tri(int32_t i0, int32_t i1, int32_t i2, uint8_t edges, const Vtx* prov
     if (n < 3) return;
     for (uint32_t i = 0; i < n; ++i)
         if (!(fin[i] & 2)) to_window(in[i]);
+    stat(abi::PipeQueryType::kClipPrims);
     polygon(in, fin, n, prov);
 }
 
@@ -1532,6 +1670,7 @@ void Ctx::line_prim(int32_t i0, int32_t i1) {
     const int32_t so_slots[2] = {i0, i1};
     if (gsp && !in_gs) return geometry(so_slots, 2);
     if (!capture(so_slots, 2)) return;
+    stat(abi::PipeQueryType::kClipInvocations);
     Vtx* v[2] = {vtx(i0), vtx(i1)};
     const bool drawn = select(v[flat_first ? 0 : 1], v, 2) && !culled(v, 2);
     Vtx *a = v[0], *b = v[1];
@@ -1539,7 +1678,7 @@ void Ctx::line_prim(int32_t i0, int32_t i1) {
     if ((co & kCodeKilled) || (a->code & b->code)) return;
     const float* flat = attr(flat_first ? a : b);
     if (!drawn) return;
-    if (!co) return line(a, b, true, 0.0f, flat);
+    if (!co) return stat(abi::PipeQueryType::kClipPrims), line(a, b, true, 0.0f, flat);
     float t0 = 0.0f, t1 = 1.0f;
     for (uint32_t p = 0; p < kPlaneUser + ncd; ++p) {
         if (!(co >> p & 1)) continue;
@@ -1554,17 +1693,20 @@ void Ctx::line_prim(int32_t i0, int32_t i1) {
     if (!na || !nb) return;
     if (na != a) to_window(na);
     if (nb != b) to_window(nb);
+    stat(abi::PipeQueryType::kClipPrims);
     line(na, nb, true, 0.0f, flat);
 }
 
 void Ctx::point_prim(int32_t i0) {
     if (gsp && !in_gs) return geometry(&i0, 1);
     if (!capture(&i0, 1)) return;
+    stat(abi::PipeQueryType::kClipInvocations);
     Vtx* v = vtx(i0);
     if (!select(v, &v, 1) || culled(&v, 1)) return;
     const float x = v->clip[0], y = v->clip[1], w = v->clip[3];
     if (v->code & (kCodeKilled | 0x70 | ~0xffull)) return; // near, far, w and user planes
     if (!(x >= -w && x <= w && y >= -w && y <= w)) return;  // points are clipped by their center
+    stat(abi::PipeQueryType::kClipPrims);
     point(v, true, 0.0f, attr(v));
 }
 
@@ -1887,6 +2029,16 @@ float point_coverage(const Tri& t, int32_t x, int32_t y) {
     return fm::clamp(t.psize * 0.5f - fm::sqrt(dx * dx + dy * dy), 0.0f, 1.0f);
 }
 
+// Depth is clamped for the test and the buffer only, gl_FragCoord.z is not (GL 4.6 section 17.3.6)
+uint32_t Ctx::depth_stencil(const float* z, int32_t qx, int32_t qy, uint32_t mask, bool front) const {
+    alignas(16) float in[4];
+    VF v;
+    __builtin_memcpy(&v, z, 16);
+    v = vclamp(v, splat(views[cur_view].zlo), splat(views[cur_view].zhi));
+    __builtin_memcpy(in, &v, 16);
+    return ds.quad(ds, ds.at(qx, qy), ds.pitch, in, mask, front);
+}
+
 // Coverage and the early tests of a quad
 void Ctx::quad(const Tri& t, const Setup& s, int32_t qx, int32_t qy, uint32_t cov, VF b1, VF b2) {
     // Stipples (GL 2.1 sections 3.4.2, 3.5.6): the line counter counts fragments along the major axis
@@ -1913,10 +2065,10 @@ void Ctx::quad(const Tri& t, const Setup& s, int32_t qx, int32_t qy, uint32_t co
     if (!cov) return;
     const uint32_t g = frags.n;
     float* const z = frags.z[g];
-    const VF zv = vclamp(s.z0 + b1 * s.dz1 + b2 * s.dz2, splat(views[cur_view].zlo), splat(views[cur_view].zhi));
+    const VF zv = s.z0 + b1 * s.dz1 + b2 * s.dz2;
     __builtin_memcpy(z, &zv, 16);
     uint32_t mask = cov;
-    if (early && !(mask = ds.quad(ds, ds.at(qx, qy), ds.pitch, z, mask, t.front))) return;
+    if (early && !(mask = depth_stencil(z, qx, qy, mask, t.front))) return;
     if (samples && (count_early || !fsp)) *samples += static_cast<uint32_t>(__builtin_popcount(mask));
     if (!fsp) return;
     __builtin_memcpy(frags.b1[g], &b1, 16), __builtin_memcpy(frags.b2[g], &b2, 16);
@@ -1960,6 +2112,10 @@ void Ctx::flush(const Tri& t, const Setup& s) {
                 r[g].v[2][l] = u(frags.z[g][l]), r[g].v[3][l] = u(wi[g][l]);
             }
             break;
+        case kFsHelper:
+            for (uint32_t k = 0; k < n * ip::kLanes; ++k)
+                for (auto& c : r[k / ip::kLanes].v) c[k % ip::kLanes] = live >> k & 1 ? 0u : ~0u;
+            break;
         case kFsPointCoord:
             for (uint32_t k = 0; k < n * ip::kLanes; ++k) {
                 const uint32_t g = k / ip::kLanes, l = k % ip::kLanes;
@@ -1976,6 +2132,8 @@ void Ctx::flush(const Tri& t, const Setup& s) {
         }
     }
     qs = &s;
+    mem[1].writers = live;
+    if (fs_count) *fs_count += static_cast<uint32_t>(__builtin_popcount(live));
     if (!fs_pass) live &= fsm.run(fs_all ? (1u << n * ip::kLanes) - 1 : live, true);
     for (uint32_t g = 0; g < n; ++g)
         if (const uint32_t mask = live >> (ip::kLanes * g) & ip::kAllLanes) output(t, g, mask);
@@ -1994,9 +2152,9 @@ void Ctx::output(const Tri& t, uint32_t g, uint32_t mask) {
     if (!mask) return;
     if (depth_out != kNone) {
         const ip::Reg& d = fs_out(depth_out, g);
-        for (uint32_t l = 0; l < 4; ++l) z[l] = fm::clamp(f(d.v[0][l]), 0.0f, 1.0f);
+        for (uint32_t l = 0; l < 4; ++l) z[l] = f(d.v[0][l]);
     }
-    if (ds_on && !early && !(mask = ds.quad(ds, ds.at(qx, qy), ds.pitch, z, mask, t.front))) return;
+    if (ds_on && !early && !(mask = depth_stencil(z, qx, qy, mask, t.front))) return;
     if (samples && !count_early) *samples += static_cast<uint32_t>(__builtin_popcount(mask));
     // Antialiased lines and points multiply the fragment alpha by the coverage, once per colour output
     if (t.aa)
@@ -2127,9 +2285,14 @@ void sw_pipe_caps(abi::PipeCaps& c) {
                  abi::kPipeFeatCubeFaces | abi::kPipeFeatCompute | abi::kPipeFeatGeometry | abi::kPipeFeatTexOffset |
                  abi::kPipeFeatDualSrc;
     c.features2 = abi::kPipeFeat2SampleShading | abi::kPipeFeat2MultiViewport | abi::kPipeFeat2VertexLayer |
-                  abi::kPipeFeat2TexBptc | abi::kPipeFeat2EmptySamples |
-                  abi::kPipeFeat2CullDistance;
-    c.max_gather_comps = 4;
+                  abi::kPipeFeat2TexBptc | abi::kPipeFeat2TexEtc2 | abi::kPipeFeat2EmptySamples | abi::kPipeFeat2MirrorClamp |
+                  abi::kPipeFeat2CullDistance | abi::kPipeFeat2Tessellation | abi::kPipeFeat2FragmentStores | abi::kPipeFeat2VertexStores |
+                  abi::kPipeFeat2ShaderPrecision | abi::kPipeFeat2GroupVote | abi::kPipeFeat2FineDerivatives |
+                  abi::kPipeFeat2TargetReads | abi::kPipeFeat2HelperInput | abi::kPipeFeat2FloatExchange |
+                  abi::kPipeFeat2PipelineStats | abi::kPipeFeat2DepthBounds;
+    c.max_patch_vertices = shader::kMaxPatchVertices, c.max_tess_level = shader::kMaxTessLevel;
+    c.max_tess_vec4s = 32, c.max_patch_vec4s = 32, c.max_tess_total_vec4s = 1024;
+    c.max_gather_comps = 4, c.max_vertex_streams = shader::kMaxVertexStreams;
     c.max_gs_vertices = shader::kMaxGsVertices, c.max_gs_vec4s = 4096, c.max_gs_inputs = c.max_gs_outputs = 32;
     c.max_tex_size = c.max_cube_size = kMaxDim, c.max_tex3d_size = 2048, c.max_layers = 2048;
     c.max_fs_units = c.max_vs_units = pipe::kMaxUnits, c.max_targets = pipe::kMaxTargets;
@@ -2141,7 +2304,7 @@ void sw_pipe_caps(abi::PipeCaps& c) {
     c.max_texel_buffer = 1u << 27; // byte offsets of 16-byte texels stay below 2^31
     c.max_cs_threads = 1024, c.max_cs_size_x = c.max_cs_size_y = 1024, c.max_cs_size_z = 64;
     c.max_cs_shared = 32768, c.max_cs_storage_bufs = pipe::kMaxStorageBufs, c.max_cs_images = pipe::kMaxImages;
-    c.max_gfx_storage_bufs = pipe::kMaxGfxStorageBufs;
+    c.max_gfx_storage_bufs = pipe::kMaxGfxStorageBufs, c.max_gfx_images = pipe::kMaxGfxImages;
     c.max_storage_range = 1u << 31; // 32-bit byte addresses of the interpreter
 }
 
@@ -2150,7 +2313,7 @@ void sw_pipe_caps(abi::PipeCaps& c) {
 uint32_t sw_pipe_fmt_caps(abi::PipeFmt f) {
     if (f == abi::PipeFmt::kS8Uint) return abi::kFmtCapTexture; // sw_tex fetch_stencil
     uint32_t c = pipe::fmt_is_vertex(f) ? abi::kFmtCapVertex : 0u;
-    if (!pipe::fmt_is_texture(f)) return c;
+    if (!pipe::fmt_is_texture(f)) return pipe::fmt_is_texel(f) ? c | abi::kFmtCapTexBuffer : c;
     const pipe::FmtInfo& i = pipe::fmt_info(f);
     c |= abi::kFmtCapFilter;
     if (i.compressed || f == abi::PipeFmt::kR9G9B9E5Float) return c;
@@ -2183,10 +2346,10 @@ void sw_shader_destroy(pipe::Shader* sh) {
 
 namespace {
 bool draw_pass(uint8_t* vram, uint64_t vram_size, const pipe::State& st, const pipe::Draw& draw, uint64_t* samples,
-               pipe::PrimCount* prims, uint32_t sample, uint32_t n) {
+               pipe::PrimCount* prims, uint64_t* fs_count, uint32_t sample, uint32_t n) {
     Ctx* c = gpu::make<Ctx>();
     if (!c) return false;
-    c->samples = samples, c->prims = prims, c->sample = sample, c->nsamples = n;
+    c->samples = samples, c->prims = prims, c->fs_count = fs_count, c->sample = sample, c->nsamples = n;
     c->ms = n > 1 && (st.rs.flags & abi::kPipeRsMultisample);
     if (c->ms) c->msx = pipe::sample_positions(n)[sample][0] - 0.5f, c->msy = pipe::sample_positions(n)[sample][1] - 0.5f;
     if (st.ms.alpha_to_coverage) c->ms_alpha = (static_cast<float>(sample) + 0.5f) / static_cast<float>(n);
@@ -2201,7 +2364,8 @@ bool sw_pipe_draw(uint8_t* vram, uint64_t vram_size, const pipe::State& st, cons
     if (!draw.count || !draw.instances) return true;
     const uint32_t n = pipe::target_samples(st);
     const uint32_t all = n < 32 ? (1u << n) - 1 : ~0u, mask = st.ms.mask & all;
-    if (n == 1 && mask && !st.ms.alpha_to_coverage) return draw_pass(vram, vram_size, st, draw, samples, prims, 0, 1);
+    uint64_t* fs_count = prims ? &prims->stat(abi::PipeQueryType::kFsInvocations) : nullptr;
+    if (n == 1 && mask && !st.ms.alpha_to_coverage) return draw_pass(vram, vram_size, st, draw, samples, prims, fs_count, 0, 1);
     // One pass per sample: fragments are shaded at its position
     pipe::State* s = gpu::make<pipe::State>();
     if (!s) return false;
@@ -2212,7 +2376,7 @@ bool sw_pipe_draw(uint8_t* vram, uint64_t vram_size, const pipe::State& st, cons
         s->zs = pipe::sample_plane(st.zs, i);
         if (!(mask >> i & 1)) s->rs.flags |= abi::kPipeRsDiscard;
         else s->rs.flags = st.rs.flags;
-        ok = draw_pass(vram, vram_size, *s, draw, samples, i ? nullptr : prims, i, n);
+        ok = draw_pass(vram, vram_size, *s, draw, samples, i ? nullptr : prims, fs_count, i, n);
         s->so.nbuf = 0; // vertices are captured once
     }
     gpu::destroy(s);
@@ -2468,6 +2632,15 @@ static void clamp_int(PipeFmt fmt, const uint32_t c[4], uint32_t out[4]) {
             out[i] = static_cast<uint32_t>(v > max ? max : v < -max - 1 ? -max - 1 : v);
         }
     }
+}
+
+bool sw_pack_clear(abi::PipeFmt fmt, const pipe::Clear& clear, uint8_t out[16]) {
+    ChanLayout cl;
+    if (!chan_layout(fmt, cl)) return false;
+    if (!pipe::fmt_is_integer(fmt)) return pack_any(fmt, clear.color, out);
+    uint32_t c[4];
+    clamp_int(fmt, clear.color_bits, c);
+    return pack_int(fmt, c, out);
 }
 
 bool sw_pipe_clear(uint8_t* vram, uint64_t vram_size, const pipe::State& st, const pipe::Clear& clear) {

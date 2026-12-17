@@ -224,13 +224,13 @@ GLboolean glIsEnabledIndexedEXT(GLenum target, GLuint index) {
 namespace {
 // Values of an indexed state, 0 after an error
 int indexed_values(GLenum target, GLuint index, GLint64 out[4]) {
-    if (begin_reject()) return 0;
+    if (query_reject()) return 0;
     const ErrScope err;
     if (double d[4]; const int n = view_indexed(target, index, d) + 1) { // rounded to the nearest
         for (int i = 0; i < n - 1; ++i) out[i] = static_cast<GLint64>(d[i] + (d[i] < 0.0 ? -0.5 : 0.5));
         return n - 1;
     }
-    if (xfb_indexed(target, index, out[0]) || ubo_indexed(target, index, out[0]) || vertex_indexed(target, index, out[0])) return err.ok();
+    if (xfb_indexed(target, index, out[0]) || ubo_indexed(target, index, out[0]) || storage_indexed(target, index, out[0]) || vertex_indexed(target, index, out[0])) return err.ok();
     if (target == GL_SAMPLE_MASK_VALUE && tex_ms_ok()) {
         if (index) return set_err(GL_INVALID_VALUE), 0;
         return out[0] = static_cast<GLint>(ctx().sample_mask), 1;
@@ -242,7 +242,7 @@ int indexed_values(GLenum target, GLuint index, GLint64 out[4]) {
 }
 
 int indexed_reals(GLenum target, GLuint index, double out[4]) {
-    if (begin_reject()) return 0;
+    if (query_reject()) return 0;
     if (const int n = view_indexed(target, index, out); n >= 0) return n;
     GLint64 v[4];
     const int n = indexed_values(target, index, v);

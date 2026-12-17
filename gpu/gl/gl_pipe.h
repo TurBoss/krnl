@@ -25,12 +25,16 @@ enum : uint32_t {
     kFxCount
 };
 
+// Stages of the pipe with bindings of their own: the link stages and compute
+constexpr uint32_t kBindStages = kGlStages + 1u;
+
 // Command cache keys: global commands by opcode, per-slot ones in their own ranges
 constexpr uint32_t kKeyVb = 0x20, kKeyAttr = kKeyVb + 16, kKeyTex = kKeyAttr + gpu::pipe::kMaxAttribs,
-                   kKeySamp = kKeyTex + gpu::shader::glsl::kLinkStages * gpu::pipe::kMaxUnits,
-                   kKeyBlend1 = kKeySamp + gpu::shader::glsl::kLinkStages * gpu::pipe::kMaxUnits,
-                   kKeyUbo = kKeyBlend1 + kMaxDrawBuffers - 1,
-                   kKeyViews = kKeyUbo + gpu::shader::glsl::kLinkStages * gpu::pipe::kMaxCbufs, kKeyFixed = kKeyViews + 1, kKeyCount = kKeyFixed + kFxCount;
+                   kKeySamp = kKeyTex + kBindStages * gpu::pipe::kMaxUnits, kKeyBlend1 = kKeySamp + kBindStages * gpu::pipe::kMaxUnits,
+                   kKeyUbo = kKeyBlend1 + kMaxDrawBuffers - 1, kKeyViews = kKeyUbo + kBindStages * gpu::pipe::kMaxCbufs,
+                   kKeyFixed = kKeyViews + 1, kKeySbuf = kKeyFixed + kFxCount,
+                   kKeyImage = kKeySbuf + kBindStages * gpu::pipe::kMaxStorageBufs, kKeyTess = kKeyImage + kBindStages * gpu::pipe::kMaxImages,
+                   kKeyCount = kKeyTess + 1;
 
 inline uint32_t key_of(abi::GpuCmdOp op) { return static_cast<uint32_t>(op) - 0x0200u; }
 inline void hdr(uint32_t* w, abi::GpuCmdOp op, uint32_t n) { w[0] = abi::gpu_cmd_hdr(op, static_cast<uint16_t>(n)); }
