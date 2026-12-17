@@ -151,6 +151,7 @@ struct Fat32Fs {
     bool     cache_valid[kCacheSlots];
     bool     cache_dirty[kCacheSlots];
     uint32_t cache_clock;
+    bool write_lost; // a sector could not be written when its slot was needed; the next fsync says so
 
     bool sec_io_slot(bool is_write, uint32_t sec, size_t slot) {
         abi::Sqe sq = usr::make_sqe(is_write ? abi::OpCode::kWrite : abi::OpCode::kRead,
@@ -187,9 +188,10 @@ struct Fat32Fs {
             if (cache_age[i] < oldest) { oldest = cache_age[i]; victim = i; }
         }
         if (cache_valid[victim] && cache_dirty[victim]) {
-            sec_io_slot(true, cache_sec[victim], victim);
+            if (!sec_io_slot(true, cache_sec[victim], victim)) write_lost = true;
             cache_dirty[victim] = false;
         }
+        cache_valid[victim] = false; // until the caller has filled it
         *hit = false;
         return victim;
     }
@@ -230,7 +232,8 @@ struct Fat32Fs {
     }
 
     bool fsync_all() {
-        bool ok = true;
+        bool ok = !write_lost;
+        write_lost = false;
         for (size_t i = 0; i < kCacheSlots; ++i) {
             if (!cache_valid[i] || !cache_dirty[i]) continue;
             if (sec_io_slot(true, cache_sec[i], i)) cache_dirty[i] = false;
