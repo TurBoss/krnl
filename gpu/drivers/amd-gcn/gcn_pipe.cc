@@ -10,15 +10,24 @@ namespace fb::gcn {
 
 constexpr size_t kTraceOpsBytes = 6144u;
 
+// Keeps the newest entries: the oldest whole ones make room
 void gcn_trace_op(GcnDev* d, const char* name, const uint32_t* v, uint32_t n, bool ok) {
-    if (!d->dbg_trace || d->trace_ops.size() > kTraceOpsBytes) return;
-    char b[160];
+    if (!d->dbg_trace) return;
+    char b[256];
     size_t p = usr::append_str(b, 0, " op=");
     p = usr::append_str(b, p, name);
     for (uint32_t i = 0u; i < n && p < sizeof(b) - 16u; ++i) b[p++] = i ? ',' : ':', p = usr::append_uint(b, p, v[i]);
     p = usr::append_str(b, p, ok ? "/ok" : "/no");
-    if (!ok && d->base.pipe_reason) b[p++] = '(', p = usr::append_str(b, p, d->base.pipe_reason), b[p++] = ')';
-    for (size_t i = 0; i < p; ++i) (void)d->trace_ops.push(b[i] == ' ' && i ? '_' : b[i]);
+    if (!ok && d->base.pipe_reason && p < sizeof(b) - 80u)
+        b[p++] = '(', p = usr::append_str(b, p, d->base.pipe_reason), b[p++] = ')';
+    gpu::Vec<char>& t = d->trace_ops;
+    if (t.size() + p > kTraceOpsBytes) {
+        size_t cut = t.size() + p - kTraceOpsBytes;
+        while (cut < t.size() && t[cut] != ' ') ++cut;
+        for (size_t i = cut; i < t.size(); ++i) t[i - cut] = t[i];
+        (void)t.resize(t.size() - cut);
+    }
+    for (size_t i = 0; i < p; ++i) (void)t.push(b[i] == ' ' && i ? '_' : b[i]);
 }
 
 namespace {
@@ -3433,6 +3442,7 @@ bool zs_convert_blit(GcnDev* d, const P::Surface& ds, const P::Surface& ss, cons
     const P::Rect dr{x.p0, y.p0, x.p1 - x.p0, y.p1 - y.p0};
     const float tc[4] = {x.s0, y.s0, x.s1, y.s1};
     gcn_pipe_flush_rt(d);
+    d->trace_path = 'Z';
     return ms_zs_copy(d, ds, dr, ss, tc, aspects, 0u, 0u, b.filter == abi::PipeFilter::kLinear && !P::unscaled(b));
 }
 
@@ -3459,6 +3469,7 @@ bool col_span_blit(GcnDev* d, const P::Surface& dsurf, const P::Surface& ssurf, 
     const P::Rect dr{x.p0, y.p0, x.p1 - x.p0, y.p1 - y.p0};
     const float tc[4] = {x.s0, y.s0, x.s1, y.s1};
     gcn_pipe_flush_rt(d);
+    d->trace_path = 'S';
     return blit_draw_tc(d, ds, dr, ss, tc, b.filter, true);
 }
 
@@ -3467,6 +3478,7 @@ bool pipe_blit_region_hook_do(FbDev* self, const P::Surface& ds, const P::Surfac
     GcnDev* d = gcn_dev(self);
     if (ds.samples <= 1u && ss.samples <= 1u) return zs_convert_blit(d, ds, ss, b) || col_span_blit(d, ds, ss, b);
     if (!d->ring_ready) return no(d, "no command ring");
+    d->trace_path = 'M';
     if (!P::unscaled(b)) return no(d, "scaled multisampled blit");
     if (ds.samples > 1u && ss.samples > 1u && ds.samples != ss.samples) return no(d, "multisampled blit between sample counts");
     const bool depth = P::fmt_info(ds.fmt).kind == P::kDepth;
@@ -3523,6 +3535,7 @@ bool pipe_blit_hook_do(FbDev* self, const P::Surface& dsurf, const P::Rect& dr,
         sr.w == dr.w && sr.h == dr.h && gcn_zs_layout(ds.fmt, ds.width, ds.height, ds.pitch, dl) &&
         dl.total <= ds.mem.size && dl.total <= ss.mem.size && dl.total <= 0xFFFFFFFFu) {
         gcn_pipe_flush_rt(d);
+        d->trace_path = 'W';
         if (gcn_emit_dma_copy(d, d->vram_mc_base + ds.mem.vram, d->vram_mc_base + ss.mem.vram,
                               static_cast<uint32_t>(dl.total))) {
             gcn_emit_cache_sync(d, kCoherDbActionEna | kCoherDbDestBaseEna | kCoherTcActionEna | kCoherTcl1ActionEna);
@@ -3541,6 +3554,7 @@ bool pipe_blit_hook_do(FbDev* self, const P::Surface& dsurf, const P::Rect& dr,
             const uint32_t spitch = (ss.pitch >= ss.width * fi.bytes) ? ss.pitch : (ss.width * fi.bytes);
             if ((row_bytes & 3u) == 0u && ((dr.x * fi.bytes) & 3u) == 0u && ((sr.x * fi.bytes) & 3u) == 0u &&
                 (ds.mem.vram & 3u) == 0u && (ss.mem.vram & 3u) == 0u) {
+                d->trace_path = 'D';
                 if (dr.x == 0u && sr.x == 0u && row_bytes == dpitch && dpitch == spitch) {
                     const uint64_t dmc = d->vram_mc_base + ds.mem.vram + static_cast<uint64_t>(dr.y) * dpitch;
                     const uint64_t smc = d->vram_mc_base + ss.mem.vram + static_cast<uint64_t>(sr.y) * spitch;
@@ -3575,6 +3589,7 @@ bool pipe_blit_hook_do(FbDev* self, const P::Surface& dsurf, const P::Rect& dr,
         bool handled = false;
         const bool ok = zs_blit(d, ds, dr, ss, sr, mirror_x, mirror_y, handled);
         if (handled) {
+            d->trace_path = 'z';
             if (ok && ds.driver_zs) gcn_zs_seen(d, ds.mem.vram, ds.fmt, ds.width, ds.height, ds.pitch);
             return ok;
         }
@@ -3584,6 +3599,7 @@ bool pipe_blit_hook_do(FbDev* self, const P::Surface& dsurf, const P::Rect& dr,
     const char* why = d->ring_ready ? blit_draw_refusal(ds, ss, val) : "no command ring";
     if (!why) {
         gcn_pipe_flush_rt(d);
+        d->trace_path = 'R';
         const bool ok = blit_draw(d, ds, dr, ss, sr, filter, mirror_x, mirror_y);
         if (ok && ds.driver_zs) gcn_zs_seen(d, ds.mem.vram, ds.fmt, ds.width, ds.height, ds.pitch);
         return ok;
@@ -3592,6 +3608,7 @@ bool pipe_blit_hook_do(FbDev* self, const P::Surface& dsurf, const P::Rect& dr,
     if (db_zs) return no(d, why, val);
     if (mirror_x || mirror_y) return no(d, "mirrored blit");
     pipe_cpu_done(d->base, why, val);
+    d->trace_path = 'C';
     if (d->ring_ready) gcn_wait_idle(self);
     auto* base = reinterpret_cast<uint8_t*>(const_cast<uint32_t*>(d->base.pixels));
     const bool ok = gpu::sw::sw_pipe_blit(base, d->base.vram_bytes, ds, dr, ss, sr, filter);
@@ -3610,24 +3627,30 @@ bool pipe_tex_write_hook(FbDev* self, const P::Texture& tex, uint32_t level, uin
 }
 
 bool pipe_blit_region_hook(FbDev* self, const P::Surface& ds, const P::Surface& ss, const P::Blit& b) {
+    gcn_dev(self)->trace_path = '-';
     const bool ok = pipe_blit_region_hook_do(self, ds, ss, b);
-    const uint32_t v[22] = {static_cast<uint32_t>(ds.mem.vram >> 10), static_cast<uint32_t>(ds.fmt), ds.width, ds.height,
+    const uint32_t v[27] = {static_cast<uint32_t>(ds.mem.vram >> 10), static_cast<uint32_t>(ds.fmt), ds.width, ds.height,
                             ds.samples, static_cast<uint32_t>(ss.mem.vram >> 10), static_cast<uint32_t>(ss.fmt), ss.width,
                             ss.height, ss.samples, static_cast<uint32_t>(b.dst[0]), static_cast<uint32_t>(b.dst[1]),
                             static_cast<uint32_t>(b.dst[2]), static_cast<uint32_t>(b.dst[3]), static_cast<uint32_t>(b.src[0]),
                             static_cast<uint32_t>(b.src[1]), static_cast<uint32_t>(b.src[2]), static_cast<uint32_t>(b.src[3]),
-                            b.clip.x, b.clip.y, b.clip.w << 16 | b.clip.h, b.mask << 4 | static_cast<uint32_t>(b.filter)};
-    gcn_trace_op(gcn_dev(self), "blitr", v, 22u, ok);
+                            b.clip.x, b.clip.y, b.clip.w << 16 | b.clip.h, b.mask << 4 | static_cast<uint32_t>(b.filter),
+                            ds.pitch, ss.pitch, ds.level << 16 | ds.layer, ss.level << 16 | ss.layer,
+                            static_cast<uint32_t>(gcn_dev(self)->trace_path)};
+    gcn_trace_op(gcn_dev(self), "blitr", v, 27u, ok);
     return ok;
 }
 
 bool pipe_blit_hook(FbDev* self, const P::Surface& dsurf, const P::Rect& dr, const P::Surface& ssurf, const P::Rect& sr,
                     abi::PipeFilter filter, bool mirror_x, bool mirror_y) {
+    gcn_dev(self)->trace_path = '-';
     const bool ok = pipe_blit_hook_do(self, dsurf, dr, ssurf, sr, filter, mirror_x, mirror_y);
-    const uint32_t v[14] = {static_cast<uint32_t>(dsurf.mem.vram >> 10), static_cast<uint32_t>(dsurf.fmt), dr.x, dr.y, dr.w, dr.h,
+    const uint32_t v[19] = {static_cast<uint32_t>(dsurf.mem.vram >> 10), static_cast<uint32_t>(dsurf.fmt), dr.x, dr.y, dr.w, dr.h,
                             static_cast<uint32_t>(ssurf.mem.vram >> 10), static_cast<uint32_t>(ssurf.fmt), sr.x, sr.y, sr.w, sr.h,
-                            static_cast<uint32_t>(filter), (mirror_x ? 1u : 0u) | (mirror_y ? 2u : 0u)};
-    gcn_trace_op(gcn_dev(self), "blit", v, 14u, ok);
+                            static_cast<uint32_t>(filter), (mirror_x ? 1u : 0u) | (mirror_y ? 2u : 0u), dsurf.pitch, ssurf.pitch,
+                            dsurf.level << 16 | dsurf.layer, ssurf.level << 16 | ssurf.layer,
+                            static_cast<uint32_t>(gcn_dev(self)->trace_path)};
+    gcn_trace_op(gcn_dev(self), "blit", v, 19u, ok);
     return ok;
 }
 
