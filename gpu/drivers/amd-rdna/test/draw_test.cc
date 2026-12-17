@@ -180,6 +180,11 @@ void packets() {
     assert(fp(0x2844c) == -0.50f && fp(0x28450) == 0.75f);
     assert((reg[0xb128 / 4] & 63) == 31);
     assert(reg[0xb12c / 4] == 16 && reg[0xb14c / 4] == 0xdeadbeef);
+    // InstanceID in v3: VGPR_COMP_CNT 3.
+    s.instance_id = true;
+    decode(s, reg);
+    assert((reg[0xb128 / 4] & (3u << 24)) == 3u << 24 && (reg[0xb128 / 4] & 63) == 31);
+    s.instance_id = false;
 
     s.vertices = 5;
     assert(!emit_draw(words, kDrawMaxDw, s));
@@ -267,6 +272,12 @@ void packets11() {
     assert(r(0xb320) == 0x12340000 && r(0xb324) == 0x11);
     assert((r(0xb228) & 63) == 1 && !(r(0xb228) >> 29) && (r(0xb228) & (3u << 25)) == 3u << 25);
     assert(r(0xb22c) == 16 && r(0xb204) == 1 && r(0xb21c) == 0x3fffff);
+    // InstanceID in v8: ES_VGPR_COMP_CNT 3, GS_VGPR_COMP_CNT stays 0.
+    s.instance_id = true;
+    decode(s, reg);
+    assert(r(0xb22c) == (16u | 3u << 16) && !(r(0xb228) >> 29));
+    s.instance_id = false;
+    decode(s, reg);
     for (uint32_t i = 0; i < 4; ++i) assert(r(0xb230 + 4 * i) == 0x100 + i);
     assert(r(0xb240) == 0x40000000 && r(0xb244) == 0xc0101112 && r(0xb248) == ~0u && r(0xb24c) == 0x43ffac);
     assert(r(0x31110) == 0x12355123 && r(0x31114) == 0x1544d);
@@ -284,6 +295,11 @@ void packets11() {
 
     uint32_t words[kDrawMaxDw]{};
     auto bad = s;
+    bad.instance_id = true, bad.vs_vgprs = 8;
+    assert(!emit_draw(words, kDrawMaxDw, bad));
+    bad.vs_vgprs = 9;
+    assert(emit_draw(words, kDrawMaxDw, bad));
+    bad = s;
     bad.attr_ring = 0;
     assert(!emit_draw(words, kDrawMaxDw, bad));
     bad.attr_ring = s.attr_ring + 0x8000;

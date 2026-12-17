@@ -239,6 +239,9 @@ by the linked FS inputs, fetch formats, strides and raster flags. Code goes
 to a VRAM heap that is reset as a whole (`code_gen`). Each draw builds its
 input, constant buffer and image tables after the resident depth tiles in
 the render arena: the input table ends with the dword gl_VertexID adds.
+InstanceID counts from zero in VGPR3 of the GFX10.x VS (VGPR_COMP_CNT 3) and
+VGPR8 of the GFX11 NGG stage (ES_VGPR_COMP_CNT 3), as radv lays them out;
+`DrawState::instance_id` selects it and `isa::instance_vgpr` names it.
 Descriptors start at the draw's first record. Indices with a negative base
 vertex or 8 bits are rewritten in the driver. Formats, T#, S#, blend and
 ROP3 encodings are in [rdna_format.cc](../gpu/drivers/amd-rdna/rdna_format.cc),

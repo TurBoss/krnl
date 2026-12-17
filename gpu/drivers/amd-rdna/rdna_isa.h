@@ -10,6 +10,9 @@ namespace fb::rdna::isa {
 // AMD RDNA 1/2/3 Shader ISA, instruction formats and opcode tables. ALU operands
 // in SRC0 use the hardware selector space, VGPR-only fields take register numbers.
 constexpr uint32_t v(uint32_t reg) { return 256u + reg; }
+// VS InstanceID with DrawState::instance_id: VGPR3 of the legacy VS
+// (VGPR_COMP_CNT 3), VGPR8 of the GFX11 NGG stage (ES_VGPR_COMP_CNT 3).
+constexpr uint32_t instance_vgpr(bool gfx11) { return gfx11 ? 8 : 3; }
 constexpr uint32_t kVcc = 106, kExec = 126, kZero = 128, kOne = 129, kMinusOne = 193, kLit = 255;
 
 enum Vop1 : uint32_t {

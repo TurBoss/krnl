@@ -69,6 +69,7 @@ struct DrawState {
     bool depth_test = true; // with a depth buffer
     int32_t base_vertex = 0; // added to every index
     uint32_t instances = 1;
+    bool instance_id = false; // the VS reads InstanceID (isa::instance_vgpr)
     bool restart = false;
     uint32_t restart_index = ~0u;
 };

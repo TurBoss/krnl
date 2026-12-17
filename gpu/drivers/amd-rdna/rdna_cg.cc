@@ -34,6 +34,7 @@ struct Compiler : Encoder {
     FragmentIo* io = nullptr;
     uint32_t live = 0;
     const char* why = nullptr;
+    bool instance_id = false;
 
     Compiler(Isa isa, const S::Module& m, gpu::Vec<uint32_t>& out) : Encoder{isa, out}, ir(m) {}
 
@@ -55,7 +56,13 @@ struct Compiler : Encoder {
                 word((gfx11() ? 0xf8000000u : 0xfa000000u) | static_cast<uint32_t>(ir.inputs.size()) * 16u);
                 wait_lgkm();
                 v2(IAdd, dst, 12, 0);
-                for (uint32_t c = 1; c < 4; ++c) imm(dst + c, 0);
+                for (uint32_t c = 1; c < 4; ++c) copy(dst + c, dst);
+                continue;
+            }
+            if (in.sem == S::Sem::kInstanceId) {
+                // Zero-based; the draw programs the VGPR count (DrawState::instance_id).
+                instance_id = true;
+                for (uint32_t c = 0; c < 4; ++c) copy(dst + c, instance_vgpr(gfx11()));
                 continue;
             }
             if (in.sem != S::Sem::kGeneric || in.index >= gpu::pipe::kMaxAttribs) return fail("vertex input semantic");
@@ -705,6 +712,7 @@ bool compile_vertex(Isa target, const gpu::pipe::State& st, const uint8_t* fs_in
         return false;
     }
     out.num_vgprs = regs;
+    out.instance_id = cg.instance_id;
     return true;
 }
 

@@ -206,10 +206,6 @@ const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& 
     if (st.ds.bounds) return "depth bounds";
     if (st.stencil.valid()) return "separate stencil";
     if (st.ib.restart && draw.indexed && st.ib.index_bytes == 1) return "8-bit restart";
-    if (draw.instances > 1 || draw.base_instance) {
-        for (const auto& in : st.vs_ir->inputs)
-            if (in.sem == S::Sem::kInstanceId) return "instance id";
-    }
     // Targets: linear, 256-byte aligned rows in VRAM.
     pl.width = pl.height = UINT32_MAX;
     for (uint32_t i = 0; i < st.ncolor && i < P::kMaxTargets; ++i) {
@@ -524,6 +520,7 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
     s.prim = draw.prim;
     s.vertices = draw.count;
     s.instances = draw.instances;
+    s.instance_id = vs->vs.instance_id;
     s.cull = st.rs.cull;
     s.front_ccw = st.rs.flags & abi::kPipeRsFrontCcw;
     s.half_z = st.rs.flags & abi::kPipeRsClipHalfZ;

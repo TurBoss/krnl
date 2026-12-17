@@ -45,7 +45,7 @@ int main() {
     st.vb[0].stride = 20;
     VertexShader shader;
     for (Isa target : {Isa::kGfx101, Isa::kGfx103, Isa::kGfx11}) {
-        assert(compile_vertex(target, st, 0, shader));
+        assert(compile_vertex(target, st, 0, shader) && !shader.instance_id);
         assert(shader.num_vgprs == wave32_vgpr_alloc(target, 40));
         for (uint32_t w : shader.code)
             std::printf("0x%02x 0x%02x 0x%02x 0x%02x\n", w & 255, w >> 8 & 255, w >> 16 & 255, w >> 24);
@@ -61,10 +61,13 @@ int main() {
         Module vid;
         vid.stage = Stage::kVertex;
         const auto id = isrc(vid.input(Sem::kVertexId));
-        vid.emit(Op::kI2F, odst(vid.output(Sem::kPosition)), id);
+        const auto inst = isrc(vid.input(Sem::kInstanceId));
+        const auto sum = vid.temp();
+        vid.emit(Op::kIAdd, rdst(sum), id, inst);
+        vid.emit(Op::kI2F, odst(vid.output(Sem::kPosition)), rsrc(sum));
         gpu::pipe::State ids = st;
         ids.vs_ir = &vid;
-        assert(compile_vertex(target, ids, nullptr, 0, shader));
+        assert(compile_vertex(target, ids, nullptr, 0, shader) && shader.instance_id);
         for (uint32_t w : shader.code)
             std::printf("0x%02x 0x%02x 0x%02x 0x%02x\n", w & 255, w >> 8 & 255, w >> 16 & 255, w >> 24);
         std::puts("end");

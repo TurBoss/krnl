@@ -62,7 +62,9 @@ for i, cpu in enumerate(("gfx1010", "gfx1032", "gfx1102")):
                             "exp param0 v36, v37, v38, v39", "exp param1 v32, v33, v34, v35", "s_endpgm"], ops[-5:]
     ops = [" ".join(line.split(";")[0].split())
            for line in disassemble(mc, cpu, vertex_id).splitlines() if "encoding:" in line]
-    load = ("s_load_b32" if gfx11 else "s_load_dword") + " s12, s[0:1], 0x10"
-    assert ops[ops.index(load) + 2] == "v_add_nc_u32_e32 v16, s12, v0", ops
+    load = ("s_load_b32" if gfx11 else "s_load_dword") + " s12, s[0:1], 0x20"  # after two V#s
+    assert ops[ops.index(load) + 2] == "v_add_nc_u32_e32 v20, s12, v0", ops
+    for c in range(4):
+        assert "v_mov_b32_e32 v%d, v%d" % (24 + c, 8 if gfx11 else 3) in ops, ops
     print(cpu + ": vertex shader ABI and LLVM round-trip passed")
 PY
