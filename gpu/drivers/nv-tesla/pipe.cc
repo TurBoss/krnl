@@ -44,6 +44,13 @@ constexpr uint32_t target_words(uint32_t n) { return 2 + 9 * (n ? n : 1) + 2 + k
 
 constexpr uint32_t kMsWords = 2 + 5 + 2;
 
+// Short word arrays compare inline: memcmp calls cost more than these compares
+inline bool same_words(const uint32_t* a, const uint32_t* b, uint32_t n) {
+    uint32_t diff = 0;
+    for (uint32_t i = 0; i < n; ++i) diff |= a[i] ^ b[i];
+    return !diff;
+}
+
 // Method words collected before they go to a Pb (Pb::mthd layout): state the draws compare with what they emitted
 template <uint32_t N> struct Words {
     uint32_t w[N];
@@ -53,7 +60,7 @@ template <uint32_t N> struct Words {
         word(sizeof...(v) << 18 | subc << 13 | (m & 0x1ffc));
         (word(static_cast<uint32_t>(v)), ...);
     }
-    bool operator==(const Words& o) const { return n == o.n && !__builtin_memcmp(w, o.w, n * sizeof(w[0])); }
+    bool operator==(const Words& o) const { return n == o.n && same_words(w, o.w, n); }
 };
 
 struct PipeCtx {
@@ -1613,7 +1620,7 @@ bool emit_vertex(Device& d, Pb& pb, const P::State& st, const Prog& vp) {
         if (!at || !st.vb[at->slot].mem.size || none) {
             const uint32_t w[7] = {kAttrConst, st.attrib_value[loc][0], st.attrib_value[loc][1], st.attrib_value[loc][2],
                                    st.attrib_value[loc][3], 0, 0};
-            if (same && !__builtin_memcmp(known, w, sizeof(w))) continue;
+            if (same && same_words(known, w, 7)) continue;
             pb.mthd(k3d, mVtxAttrib + loc * 4, w[0]);
             pb.mthd(k3d, mVtxAttr4f + loc * 16, w[1], w[2], w[3], w[4]);
             __builtin_memcpy(known, w, sizeof(w)), c.vtx_known |= 1u << loc;
@@ -1628,7 +1635,7 @@ bool emit_vertex(Device& d, Pb& pb, const P::State& st, const Prog& vp) {
                                0x20000000u | vb.stride, hi(va), lo(va), vb.divisor, hi(end), lo(end)};
         fetch |= 1u << loc;
         if (vb.divisor) inst |= 1u << loc;
-        if (same && !__builtin_memcmp(known, w, sizeof(w))) continue;
+        if (same && same_words(known, w, 7)) continue;
         pb.mthd(k3d, mVtxAttrib + loc * 4, w[0]);
         pb.mthd(k3d, mVtxFetch + loc * 16, w[1], w[2], w[3], w[4]);
         pb.mthd(k3d, mVtxLimit + loc * 8, w[5], w[6]);
