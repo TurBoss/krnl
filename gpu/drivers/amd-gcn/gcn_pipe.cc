@@ -4115,6 +4115,10 @@ bool hw_set_hook(FbDev* self, const char* key, size_t len, uint32_t v) {
     if (is("tex_nobc")) return d->dbg_nobc = v != 0u, true;
     if (is("cpu_flip")) return d->dbg_cpu_flip = v != 0u, true;
     if (is("novsync")) return d->dbg_novsync = v != 0u, true;
+    if (is("trace")) {
+        d->dbg_trace = v != 0u, d->trace_next = 0u, d->trace_parsed = d->ring_wptr;
+        return true;
+    }
     return false;
 }
 

@@ -851,6 +851,10 @@ struct GcnDev {
     bool         dbg_cpu_flip = false; // debug (set cpu_flip 1): vsync flips wait on the CPU, not in the ring
     uint32_t     flip_seq = 0u, cp_flips = 0u;
     bool         dbg_novsync = false; // debug (set novsync 1): every flip immediate
+    // debug (set trace 1): the context registers of the ring, and per draw those of DB, CB0 and MSAA (trace= in ctl)
+    bool         dbg_trace = false;
+    uint32_t     trace_parsed = 0u, trace_next = 0u;
+    gpu::Vec<uint32_t> trace_ctx, trace_log;
     bool         dbg_nobc = false; // debug (set tex_nobc 1): compressed textures sample as 32-bit block channels
     char         dbg_last[256] = {}; // the last draw's state, shown with lost=
     uint32_t     dbg_tex[24] = {};   // the FS T# and S# of units 0 and 1 then

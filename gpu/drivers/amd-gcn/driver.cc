@@ -316,11 +316,68 @@ void gcn_ring_emit(GcnDev* d, uint32_t dw) {
     ++d->ring_work;
 }
 
+// The traced registers: DB_RENDER_CONTROL..DB_DEPTH_SLICE, DB_DEPTH_CONTROL..DB_SHADER_CONTROL, PA_SC_AA_CONFIG,
+// CB_COLOR0_BASE..CB_COLOR0_FMASK_SLICE
+constexpr uint32_t kTraceRanges[4][2] = {{0x28000u, 0x2805Cu}, {0x28800u, 0x2880Cu}, {0x28BE0u, 0x28BE0u}, {0x28C60u, 0x28C8Cu}};
+constexpr uint32_t kTraceDraws = 12u;
+uint32_t trace_count() {
+    uint32_t cnt = 0u;
+    for (const auto& rg : kTraceRanges) cnt += (rg[1] - rg[0]) / 4u + 1u;
+    return cnt;
+}
+
+// Follows the packets of the ring into a copy of the context registers; a draw logs the traced ones
+void gcn_trace_ring(GcnDev* d) {
+    auto* ring = reinterpret_cast<volatile uint32_t*>(d->ring_va);
+    auto at = [&](uint32_t i) { return abi::le32_to_cpu(ring[i & kRingMaskDw]); };
+    if (d->trace_ctx.size() != 1024u && !d->trace_ctx.resize(1024u)) return;
+    uint32_t i = d->trace_parsed;
+    while (((d->ring_wptr - i) & kRingMaskDw) != 0u) {
+        const uint32_t h = at(i);
+        if (h >> 30 != 3u) { ++i; continue; }
+        const uint32_t op = (h >> 8) & 0xFFu, n = ((h >> 16) & 0x3FFFu) + 1u;
+        if (op == kPm4SetContextReg)
+            for (uint32_t k = 1u, r = at(i + 1u) & 0x3FFu; k < n; ++k, ++r) d->trace_ctx[r & 0x3FFu] = at(i + 1u + k);
+        if (op == kPm4DrawIndexAuto || op == kPm4DrawIndex2 || op == 0x35u) {
+            const uint32_t cnt = trace_count();
+            if (d->trace_log.size() != kTraceDraws * (cnt + 1u) && !d->trace_log.resize(kTraceDraws * (cnt + 1u))) return;
+            uint32_t k = d->trace_next++ % kTraceDraws * (cnt + 1u);
+            d->trace_log[k++] = d->draw_serial;
+            for (const auto& rg : kTraceRanges)
+                for (uint32_t r = rg[0]; r <= rg[1]; r += 4u) d->trace_log[k++] = d->trace_ctx[(r - 0x28000u) / 4u];
+        }
+        i += n + 1u;
+    }
+    d->trace_parsed = i & kRingMaskDw;
+}
+
+// trace= in ctl: per draw serial:REG=value of the traced registers that are not 0
+size_t gcn_trace_str(const GcnDev* d, gpu::Vec<char>& out) {
+    const uint32_t cnt = trace_count();
+    auto hex = [&](uint32_t v) {
+        for (int sh = 28; sh >= 0; sh -= 4) (void)out.push("0123456789abcdef"[(v >> sh) & 0xFu]);
+    };
+    const uint32_t n = d->trace_next < kTraceDraws ? d->trace_next : kTraceDraws;
+    for (uint32_t j = 0u; j < n && d->trace_log.size(); ++j) { // oldest first
+        const size_t e = (d->trace_next - n + j) % kTraceDraws * (cnt + 1u);
+        for (const char* c = " trace="; *c; ++c) (void)out.push(*c);
+        hex(d->trace_log[e]);
+        size_t k = e + 1u;
+        for (const auto& rg : kTraceRanges)
+            for (uint32_t r = rg[0]; r <= rg[1]; r += 4u, ++k) {
+                if (!d->trace_log[k]) continue;
+                (void)out.push(','), hex(r), (void)out.push('='), hex(d->trace_log[k]);
+            }
+    }
+    return out.size();
+}
+
 void gcn_ring_commit(GcnDev* d) {
     if (d->ring_wptr == d->ring_committed_wptr) return;
     // CP_RB0_CNTL.RB_BLKSZ = 8 dwords: pad WPTR to an 8-dword boundary so CP always fetches
     // the trailing packets (including EVENT_WRITE_EOP fences) immediately.
     while ((d->ring_wptr & 7u) != 0u) gcn_ring_emit(d, pm4_type2());
+    if (d->dbg_trace) gcn_trace_ring(d);
     gcn_hdp_flush(d);
     w32(d, kRegCpRb0Wptr, d->ring_wptr);
     d->ring_committed_wptr = d->ring_wptr;
@@ -1391,6 +1448,7 @@ void gcn_hw_status(FbDev* self, gpu::Vec<char>& out) {
     }
     if (d->lost.where) buf[p++] = ' ', p = gcn_lost_str(d, buf, p);
     for (size_t i = 0; i < p; ++i) (void)out.push(buf[i]);
+    if (d->dbg_trace) (void)gcn_trace_str(d, out);
     if (d->lost.where && d->lost.draw[0]) {
         for (const char* c = " draw="; *c; ++c) (void)out.push(*c);
         for (const char* c = d->lost.draw; *c; ++c) (void)out.push(*c);

@@ -371,7 +371,8 @@ verified.
   tex_2d 0 keeps compressed textures created afterwards in 1D tiling (default 1: 2D where radeonsi
   picks it).
   tex_nobc 1 samples compressed textures as 32-bit block channels. cpu_flip 1 waits for vsync flips
-  on the CPU. novsync 1 makes every flip immediate (Quake timedemo: 45.3 fps, 30.8 with vsync).
+  on the CPU. trace 1 follows the ring's context registers and shows, for the last 12 draws, trace=<draw
+  serial>,<register>=<value> of the DB, CB_COLOR0 and MSAA registers that are not 0. novsync 1 makes every flip immediate (Quake timedemo: 45.3 fps, 30.8 with vsync).
 
 ## Rasterization
 
