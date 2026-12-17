@@ -892,12 +892,15 @@ bool rects_overlap(const P::Surface& a, const P::Rect& ar, const P::Surface& b, 
     return ar.x < br.x + br.w && br.x < ar.x + ar.w && ar.y < br.y + br.h && br.y < ar.y + ar.h;
 }
 
-// Format whose blits copy the texels of a depth format unchanged, other formats as they are
-abi::PipeFmt blit_fmt(abi::PipeFmt f) {
-    if (P::fmt_info(f).kind != P::kDepth) return f;
-    const uint32_t n = P::fmt_info(f).bytes;
-    return n == 2 ? abi::PipeFmt::kR16Uint : n == 4 ? abi::PipeFmt::kR32Uint : abi::PipeFmt::kR32G32Uint;
+// Integer format with texels of that size, kNone without one
+abi::PipeFmt uint_fmt(uint32_t bytes) {
+    using F = abi::PipeFmt;
+    return bytes == 1 ? F::kR8Uint : bytes == 2 ? F::kR16Uint : bytes == 4 ? F::kR32Uint : bytes == 8 ? F::kR32G32Uint
+         : bytes == 16 ? F::kR32G32B32A32Uint : F::kNone;
 }
+
+// Format whose blits copy the texels of a depth format unchanged, other formats as they are
+abi::PipeFmt blit_fmt(abi::PipeFmt f) { return P::fmt_info(f).kind == P::kDepth ? uint_fmt(P::fmt_info(f).bytes) : f; }
 
 // Blit of sr, or of the pixels dr of the blit part, which read texels of sr
 bool blit_rect(Device& d, const P::Surface& dst, const P::Rect& dr, const P::Surface& src, const P::Rect& sr,
@@ -906,10 +909,11 @@ bool blit_rect(Device& d, const P::Surface& dst, const P::Rect& dr, const P::Sur
     if (ds.fmt != ss.fmt && (blit_fmt(ds.fmt) != ds.fmt || blit_fmt(ss.fmt) != ss.fmt))
         return no(d, "depth blit between formats dst<<8|src", pipe_ev(ds.fmt) << 8 | pipe_ev(ss.fmt));
     ds.fmt = blit_fmt(ds.fmt), ss.fmt = blit_fmt(ss.fmt);
-    // Unfiltered blits copy texels of a colour format without render support as integers
-    if (ds.fmt == ss.fmt && !fmt_render(ds.fmt) && !P::fmt_info(ds.fmt).compressed && P::fmt_info(ds.fmt).bytes == 4 &&
+    // Unfiltered blits within a format copy its texels as integers: float formats would change the bits of NaN
+    if (ds.fmt == ss.fmt && !P::fmt_info(ds.fmt).compressed && ds.samples <= 1 && ss.samples <= 1 &&
         (f == abi::PipeFilter::kNearest || (!part && dr.w == sr.w && dr.h == sr.h)))
-        ds.fmt = ss.fmt = abi::PipeFmt::kR32Uint;
+        if (const abi::PipeFmt bits = uint_fmt(P::fmt_info(ds.fmt).bytes); bits != abi::PipeFmt::kNone && fmt_render(bits))
+            ds.fmt = ss.fmt = bits;
     if (!d.r3d || !d.r3d->ok) return no(d, "no render engine");
     if (!fmt_render(ds.fmt) || fmt_tex(ss.fmt) == kNoSurfaceFormat)
         return no(d, "blit formats dst<<8|src", pipe_ev(ds.fmt) << 8 | pipe_ev(ss.fmt));
