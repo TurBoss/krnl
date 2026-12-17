@@ -1260,7 +1260,9 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     // Both BOs take turns as the back buffer. On a fixed scanout, drawing
     // into either one must leave the displayed frame intact until kPresent.
     const bool accelerated = (g.caps & (abi::kDrmCap3dAccel | abi::kDrmCapPipeHw)) != 0u;
-    const bool direct = accelerated && !wide && (!double_buffer || (g.caps & abi::kDrmCapHwScanout));
+    // A window smaller than the screen is copied, as a flip would replace what is around it
+    g.covers = g.win_w >= res.width && g.win_h >= res.height;
+    const bool direct = accelerated && !wide && (!double_buffer || (g.covers && (g.caps & abi::kDrmCapHwScanout)));
     gc.flags = abi::kGemFlagVram | (direct ? abi::kGemFlagScanout : 0u);
     gc.x = abi::kTexUseTarget | (direct || (g.caps & abi::kDrmCapHwScanout) ? abi::kTexUseScanout : 0u);
     abi::DrmResp r0{};
@@ -1311,16 +1313,6 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     // The pipe keeps alpha out of draws and blending; the fixed-function paths always have it
     g.win_rgb = !g_win_alpha && g.glsl;
     g.point_size_max = max_point_size();
-    if (g.glsl && window_in_part(g)) { // nothing draws beside the window later on
-        const uint32_t w = g.win_w, h = g.win_h;
-        const GLenum buf = g.draw_bufs[0];
-        g.win_w = g.width, g.win_h = g.height;
-        if (g.double_buf) g.draw_bufs[0] = GL_FRONT_AND_BACK;
-        glClear(GL_COLOR_BUFFER_BIT);
-        g.win_w = w, g.win_h = h, g.draw_bufs[0] = buf;
-        state_changed(kSgAll);
-        g.state_dirty = true;
-    }
     return true;
 }
 
@@ -1375,6 +1367,12 @@ void glDestroyContext() {
     g.ready = false;
 }
 
+// The rectangle of kPresent
+static void push_window(const GlContext& g) {
+    cs_push(0u), cs_push(g.covers ? 0u : g.height - g.win_h);
+    cs_push(g.covers ? 0u : g.win_w), cs_push(g.covers ? 0u : g.win_h);
+}
+
 void glSwapBuffers(bool vsync) {
     state_changed(kSgFrag);
     GlContext& g = ctx();
@@ -1383,7 +1381,7 @@ void glSwapBuffers(bool vsync) {
     cs_reserve(28u);
     cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::kPresent, 7u));
     cs_push(g.bo[g.cur_buf]);
-    cs_push(0u); cs_push(0u); cs_push(0u); cs_push(0u);
+    push_window(g);
     cs_push(vsync ? abi::kPageFlipFlagVsync : 0u);
     flush_cs();
     if (g.double_buf) g.cur_buf ^= 1u;
@@ -2283,7 +2281,7 @@ void present_front() {
     cs_reserve(28u);
     cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::kPresent, 7u));
     cs_push(window_bo(g, GL_FRONT));
-    cs_push(0u); cs_push(0u); cs_push(0u); cs_push(0u);
+    push_window(g);
     cs_push(0u);
 }
 } // namespace
