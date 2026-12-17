@@ -63,6 +63,7 @@ struct PipeCtx {
     gpu::Vec<Access> busy; // buffer ranges pipe draws read and SIFC writes, until their fence passes
     Mem stage;              // 2D-aligned staging for blit surfaces outside the 2D pitch rules
     uint32_t stage_use = 0;
+    uint32_t busy_read = 0; // chan.seq when busy_prune last read the fence counter
     // State of the last draw that the next one compares with: a copy of all of P::State costs more than the draw
     struct Last {
         P::Viewport vp;
@@ -1608,9 +1609,12 @@ constexpr uint32_t kVertexWords = P::kMaxAttribs * (2 + 5 + 3) + P::kMaxAttribs 
 
 // ---- buffer ranges the GPU may still access ----
 
-void busy_prune(Device& d) {
-    gpu::Vec<PipeCtx::Access>& b = ctx(d).busy;
-    if (b.size()) (void)fence_done(d, d.chan.seq); // one counter read refreshes the completion for every entry
+// Entries done by the cached fence go; the counter is read once per fence written, or now when `fresh`
+void busy_prune(Device& d, bool fresh = false) {
+    PipeCtx& c = ctx(d);
+    gpu::Vec<PipeCtx::Access>& b = c.busy;
+    if (b.size() && (fresh || c.busy_read != d.chan.seq) && static_cast<int32_t>(d.chan.seq_done - d.chan.seq) < 0)
+        (void)fence_done(d, d.chan.seq), c.busy_read = d.chan.seq;
     for (size_t i = 0; i < b.size();) {
         if (static_cast<int32_t>(d.chan.seq_done - b[i].seq) >= 0) {
             b[i] = b[b.size() - 1];
@@ -1621,9 +1625,17 @@ void busy_prune(Device& d) {
     }
 }
 
+// Ranges that overlap or touch one of the same kind join it, so repeated and streaming draws keep the list short.
 // A full list waits for the GPU instead of tracking more ranges.
 void busy_add(Device& d, uint64_t vram, uint64_t bytes, bool write) {
-    if (!ctx(d).busy.push({vram, bytes, next_seq(d), write})) wait_seq(d, next_seq(d));
+    const uint32_t seq = next_seq(d);
+    for (PipeCtx::Access& a : ctx(d).busy)
+        if (a.write == write && vram <= a.vram + a.bytes && a.vram <= vram + bytes) {
+            const uint64_t end = vram + bytes > a.vram + a.bytes ? vram + bytes : a.vram + a.bytes;
+            a.vram = vram < a.vram ? vram : a.vram, a.bytes = end - a.vram, a.seq = seq;
+            return;
+        }
+    if (!ctx(d).busy.push({vram, bytes, seq, write})) wait_seq(d, seq);
 }
 
 bool busy_hit(Device& d, uint64_t vram, uint64_t bytes, bool writes_only) {
@@ -2275,7 +2287,7 @@ bool pipe_write(FbDev* self, uint64_t dst, const void* data, uint32_t bytes) {
     if (!in_fb(d, dst, bytes)) return false;
     const uint64_t vram = d.scanout_vram + dst;
     const auto* src = static_cast<const uint8_t*>(data);
-    busy_prune(d);
+    busy_prune(d, true);
     Staging::Stats& stats = d.stage.stats;
     ++stats.writes;
     const bool idle = d.cpu_visible(vram, bytes) && !copy_active(d, vram, bytes) && !busy_hit(d, vram, bytes, false);
