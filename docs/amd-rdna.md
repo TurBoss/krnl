@@ -126,7 +126,12 @@ and GFX11 resource allocation variants. RDNA1 has host compiler coverage
 only. On GFX11 the vertex stage is an NGG passthrough primitive shader
 (`isa::Encoder::ngg_begin`): it exports the primitive and position and
 stores the varying to the attribute ring. Pixel shaders interpolate with
-LDS_PARAM_LOAD and V_INTERP_P10/P2_F32 in whole quads. The GFX11 depth
+LDS_PARAM_LOAD and V_INTERP_P10/P2_F32 in whole quads. `emit_draw` programs
+the NGG stage without GS_ALLOC_REQ (PRIMGEN_PASSTHRU_NO_MSG), radeonsi's GE
+ring registers and an attribute ring of 1408 KiB per shader engine, whose
+descriptor follows the four vertex user SGPRs. On Navi 33 the raster path
+only runs the triangle probe (`triangle_ok`); the GFX11 draws come with the
+pipe_draw backend. The GFX11 depth
 equations come from AMD's addrlib (`Gfx11Lib`, SW_64KB_Z_X). Adding a chip requires independent verification of its firmware
 sequence, address layout, doorbells, queue and resource descriptors before
 enabling its PCI ID.

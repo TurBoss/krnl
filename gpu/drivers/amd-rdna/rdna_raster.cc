@@ -24,7 +24,7 @@ static_assert(sizeof(Vertex) == 32);
 // at 256-byte boundaries, depth tiles at 64 KiB boundaries.
 struct Frame {
     Device& d;
-    DrawState state{.isa = d.isa};
+    DrawState state{.isa = d.isa, .attr_ring = d.attr_ring ? d.mc + d.attr_ring : 0};
     uint32_t used = 0;
     bool direct_vb = false, direct_ib = false;
     uint8_t* alloc(uint64_t size, uint64_t& address, uint32_t alignment = 256) {
@@ -521,11 +521,20 @@ void attach_raster(Device& d) {
         if (d.render) { d.render_bytes = size; break; }
     }
     if (!d.render) return;
+    if (d.isa == Isa::kGfx11) {
+        const uint32_t se = d.ip.gc.se;
+        if (!se || se > 8 || !(d.attr_ring = d.alloc(kAttrRingPerSe * se, 65536))) return;
+    }
     d.graphics_info = "shaders";
     if (!compile_graphics(d.isa, false, d.solid) || !compile_graphics(d.isa, true, d.flat) ||
         !compile_sample_graphics(d.isa, d.texture)) return;
     d.graphics_info = "triangle";
     if (!triangle_test(d)) return;
+    // The GFX11 pipe_draw backend replaces this GFX10.3 raster path.
+    if (d.isa == Isa::kGfx11) {
+        d.graphics_info = "triangle_ok";
+        return;
+    }
     d.graphics_info = "raster";
     d.base.pipe_resolve_host = [](FbDev* self, uintptr_t ptr, uint64_t size) {
         return depth_resolve_host(*reinterpret_cast<Device*>(self), ptr, size);

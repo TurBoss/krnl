@@ -48,6 +48,8 @@ void tiling() {
     }
 }
 
+constexpr uint32_t kRegEnd = 0x31200;
+
 void decode(const DrawState& s, uint32_t* reg) {
     uint32_t words[kDrawMaxDw]{};
     const uint32_t n = emit_draw(words, kDrawMaxDw, s);
@@ -82,7 +84,7 @@ void decode(const DrawState& s, uint32_t* reg) {
             } else {
                 assert(!(words[i] >> 28));
             }
-            assert(first + size - 1 <= 1024);
+            assert(base + (first + size - 1) * 4 < kRegEnd);
             for (unsigned j = 1; j < size; ++j) reg[base / 4 + first + j - 1] = words[i + j];
         }
         i += size;
@@ -106,7 +108,7 @@ void packets() {
     s.depth_func = abi::PipeCompare::kGreaterEqual;
     s.ps_user_count = 12;
     s.ps_user[11] = 0x12345678;
-    uint32_t reg[0x31000 / 4]{};
+    uint32_t reg[kRegEnd / 4]{};
     decode(s, reg);
     assert(reg[0x30908 / 4] == 4);
     assert(reg[0x28818 / 4] == 0x300); // XY and Z in window space, W supplied as 1/w
@@ -244,10 +246,65 @@ void packets() {
     bad.vp_near = __builtin_nanf("");
     assert(!emit_draw(words, kDrawMaxDw, bad));
 }
+// GFX11 NGG passthrough with the attribute ring and the changed CB/DB fields.
+void packets11() {
+    DrawState s{.isa = Isa::kGfx11};
+    s.width = s.x1 = 64;
+    s.height = s.y1 = 64;
+    s.pitch = 256;
+    s.vs = 0x111234000000;
+    s.ps = 0x111234000200;
+    s.color = 0x111234001000;
+    s.depth = 0x111235000000;
+    s.attr_ring = 0x111240000000;
+    s.vertices = 3;
+    s.depth_write = true;
+    for (uint32_t i = 0; i < 4; ++i) s.vs_user[i] = 0x100 + i;
+    uint32_t reg[kRegEnd / 4]{};
+    decode(s, reg);
+    auto r = [&](uint32_t a) { return reg[a / 4]; };
+    assert(r(0x28b54) == ((1u << 13) | (2u << 15) | (1u << 22) | (1u << 25) | (1u << 26)));
+    assert(r(0xb320) == 0x12340000 && r(0xb324) == 0x11);
+    assert((r(0xb228) & 63) == 1 && !(r(0xb228) >> 29) && (r(0xb228) & (3u << 25)) == 3u << 25);
+    assert(r(0xb22c) == 16 && r(0xb204) == 1 && r(0xb21c) == 0x3fffff);
+    for (uint32_t i = 0; i < 4; ++i) assert(r(0xb230 + 4 * i) == 0x100 + i);
+    assert(r(0xb240) == 0x40000000 && r(0xb244) == 0xc0101112 && r(0xb248) == ~0u && r(0xb24c) == 0x43ffac);
+    assert(r(0x31110) == 0x12355123 && r(0x31114) == 0x1544d);
+    assert(r(0x31118) == 0x11124000 && r(0x3111c) == 0x20015);
+    assert(r(0x3096c) == (128u | (128u << 9) | (252u << 21)) && r(0x30998) == 2);
+    assert(r(0x28708) == 1 && r(0x287fc) == 128 && r(0x28b4c) == 1 && r(0x28838) == 30u << 2);
+    assert(r(0x286c4) == 0 && r(0x286d8) == 0x8001 && r(0xb01c) == 0x7fffff);
+    assert(r(0x28c70) == (10u | (1u << 11) | (1u << 15) | (1u << 17)) && r(0x28ee0) == 1u << 24);
+    assert(r(0x28040) == ((24u << 4) | 3u | (1u << 20)));
+    assert(r(0x28c48) == (16u | (1023u << 16)) && r(0x28c50) == 16);
+    // Registers without a GFX11 counterpart, and the legacy VS.
+    static constexpr uint32_t kGone[] = {0x28038u, 0x2803cu, 0x28c58u, 0xb104u, 0xb118u, 0xb11cu, 0xb120u, 0xb124u, 0xb128u, 0xb12cu, 0xb130u, 0xb1c0u};
+    for (uint32_t a : kGone)
+        assert(!r(a));
+
+    uint32_t words[kDrawMaxDw]{};
+    auto bad = s;
+    bad.attr_ring = 0;
+    assert(!emit_draw(words, kDrawMaxDw, bad));
+    bad.attr_ring = s.attr_ring + 0x8000;
+    assert(!emit_draw(words, kDrawMaxDw, bad));
+    bad.attr_ring = (1ull << 48) - 0x10000;
+    assert(!emit_draw(words, kDrawMaxDw, bad));
+    bad = s;
+    bad.vs_user_count = 5;
+    assert(!emit_draw(words, kDrawMaxDw, bad));
+    bad = s;
+    bad.vs_vgprs = 5;
+    assert(!emit_draw(words, kDrawMaxDw, bad));
+    bad = s;
+    bad.isa = Isa::kGfx101;
+    assert(!emit_draw(words, kDrawMaxDw, bad));
+}
 } // namespace
 
 int main() {
     tiling();
     packets();
+    packets11();
     std::puts("RDNA draw tests passed");
 }

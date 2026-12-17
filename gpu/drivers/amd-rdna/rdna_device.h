@@ -28,6 +28,7 @@ struct Device {
     GraphicsShaders solid, flat, texture;
     uint32_t probe_pixel = 0, probe_z = 0;
     uint32_t render = 0, render_bytes = 0;
+    uint32_t attr_ring = 0; // GFX11 attribute ring offset, kAttrRingPerSe per SE
     uint32_t draws = 0, sampled = 0, direct = 0, native_vs = 0, indexed = 0, clears = 0;
     uint32_t direct_vb = 0, direct_ib = 0;
     const char* graphics_info = "offline";

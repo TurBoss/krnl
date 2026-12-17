@@ -19,15 +19,22 @@ struct DepthLayout {
     uint32_t offset(uint32_t x, uint32_t y) const; // byte offset, checked coordinates
 };
 
+// GFX11 attribute ring bytes per shader engine, AMD's size for parts with
+// MALL. The ring holds one such part for each SE and starts on 64 KiB.
+constexpr uint32_t kAttrRingPerSe = 1408u << 10;
+
 struct DrawState {
     Isa isa = Isa::kGfx103;
     uint64_t color = 0, depth = 0, vs = 0, ps = 0; // MC byte addresses, zero depth is unbound
+    uint64_t attr_ring = 0; // GFX11 only
     uint32_t width = 0, height = 0, pitch = 0; // linear color pitch in bytes, multiple of 256
     uint32_t x0 = 0, y0 = 0, x1 = 0, y1 = 0; // exclusive scissor
     abi::PipePrim prim = abi::PipePrim::kTriangles;
     uint32_t vertices = 0;
-    uint32_t vs_user[32]{}, vs_user_count = 4; // user SGPRs, default raw vertex descriptor
-    uint32_t vs_vgprs = 16; // register count, including the vertex ID
+    // User SGPRs, default raw vertex descriptor. GFX11 takes exactly four
+    // and appends the attribute ring descriptor (isa::Encoder::ngg_begin).
+    uint32_t vs_user[32]{}, vs_user_count = 4;
+    uint32_t vs_vgprs = 16; // register count, including the vertex ID (v5 on GFX11)
     uint32_t ps_user[12]{}, ps_user_count = 0; // optional image and sampler
     // A native VS exports clip coordinates. The shared frontend instead
     // supplies pre-clipped window coordinates and reciprocal W.
@@ -44,6 +51,7 @@ struct DrawState {
 };
 
 // Emit native-endian PM4 after CLEAR_STATE, returning dword count or 0 on error.
+// GFX10.3 uses the legacy VS, GFX11 an NGG passthrough primitive shader.
 constexpr uint32_t kDrawMaxDw = 512;
 uint32_t emit_draw(uint32_t* words, uint32_t capacity, const DrawState& d);
 
