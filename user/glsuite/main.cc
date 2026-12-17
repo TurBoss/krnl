@@ -23,6 +23,7 @@ bool skipped(const char* name) {
         if (!strcmp(g_argv[i], "--skip") && !strcmp(g_argv[i + 1], name)) return true;
     return false;
 }
+int g_skip = 0;
 int g_W = 1024;
 int g_H = 768;
 
@@ -302,15 +303,31 @@ bool check_scanout(int frames) {
     return ok;
 }
 
+void run_gl43(const char* only) {
+    gl43_tests([](const char* name, bool ok) { ok ? ++g_pass : ++g_fail, printf("[%s] %s\n", ok ? "PASS" : "FAIL", name); },
+               [](const char* name, const char* why) { ++g_skip, printf("[SKIP] %s: no %s\n", name, why); }, only);
+}
+
+int summary() {
+    printf("[glsuite] SUMMARY: %d passed, %d failed, %d skipped\n", g_pass, g_fail, g_skip);
+    return g_fail == 0 ? 0 : 1;
+}
+
 } // namespace
 
+// --gl43 [part of a name]: only the OpenGL 4.3 tests
 extern "C" int main(int argc, char** argv) {
-    bool present = false;
+    bool present = false, gl43 = false;
+    const char* only = nullptr;
     const char* ppm_path = nullptr;
     g_argc = argc, g_argv = argv;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--present") == 0) present = true;
         else if (strcmp(argv[i], "--skip") == 0 && i + 1 < argc) ++i;
+        else if (strcmp(argv[i], "--gl43") == 0) {
+            gl43 = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') only = argv[++i];
+        }
         else if (strcmp(argv[i], "--ppm") == 0 && i + 1 < argc) {
             ppm_path = argv[++i];
         }
@@ -333,6 +350,10 @@ extern "C" int main(int argc, char** argv) {
     g_H = static_cast<int>(glGetHeight());
     const char* renderer = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
     printf("[glsuite] renderer=%s %dx%d\n", renderer ? renderer : "unknown", g_W, g_H);
+    if (gl43) {
+        run_gl43(only);
+        return summary();
+    }
 
     // =========================================================================
     // PASS 1: 2D / Core / Texture / Multitexture / Blend / Alpha / Fog / GLSL
@@ -2324,8 +2345,8 @@ extern "C" int main(int argc, char** argv) {
         }
         gl4_tests(check, skipped);
     }
+    run_gl43(nullptr);
 
     glSwapBuffers(false);
-    printf("[glsuite] SUMMARY: %d passed, %d failed\n", g_pass, g_fail);
-    return g_fail == 0 ? 0 : 1;
+    return summary();
 }
