@@ -8,16 +8,20 @@
 // textures are single-level pitch TICs. Other state runs in software per draw (pipe_draw_supported).
 
 #include "accel.h"
-#include "cg/line_aa.h"
 #include "../nv-common/g80_state.h"
 #include "../nv-common/units.h"
 #include "core/mem.h"
+#include "core/util/prim_aa.h"
 
 namespace fb::nvt {
 
 namespace P = gpu::pipe;
 namespace S = gpu::shader;
 using abi::PipeFmt;
+using gpu::core::util::kLineAaVec4s;
+using gpu::core::util::line_aa_fs;
+using gpu::core::util::line_aa_gs;
+using gpu::core::util::line_aa_params;
 
 namespace {
 using nv::kHwUnits;

@@ -2,9 +2,9 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "drivers/nv-tesla/cg/line_aa.h"
+#include "core/util/prim_aa.h"
 
-namespace fb::nvt {
+namespace gpu::core::util {
 
 namespace S = gpu::shader;
 
@@ -228,4 +228,4 @@ bool line_aa_fs(const S::Module& in, S::Module& out, uint16_t* b) {
     return !out.failed();
 }
 
-} // namespace fb::nvt
+} // namespace gpu::core::util
