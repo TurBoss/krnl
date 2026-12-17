@@ -451,6 +451,21 @@ The same backend compiles for Haswell; `Gen` holds the differences. Facts follow
   primitives need too many registers. Output vertex size is `(vue_slots + 1) / 2 * 2 - 1`, control data header size
   `gs_ctl_hwords`, control data format CUT, URB entry size `gs_entry_rows`. The entry holds the strip ends, then the
   vertices; the vertex counts travel in the header of the last message. Reorder mode is TRAILING in crocus.
+- **HS threads** (`tess75.cc`) are SIMD4x2 in SINGLE_PATCH dispatch: each instance runs two invocations of one patch, the last one a
+  single invocation when their number is odd, behind a test of the program. From the Haswell PRM (volume 7, hull shader stage):
+  - The instances end in any order, and the last one has to release the input vertices. They count on a semaphore in the URB
+    (`URB_ATOMIC_INC`, index from g0.2 in the message descriptor), and the last one sets it back to 0.
+  - The patch header has places for the levels of the domain only, in an order of the domain, and the program writes zero to the
+    rest. The program is therefore compiled for the domain (`CgOptions::domain`). Levels without a place that the shader
+    writes have a slot of their own among the values of the patch, where the evaluation shader reads them.
+  - Quads with equal spacing need inner levels of 2 where they are 1 and another level is above 1. The last instance corrects the
+    header (`CgOptions::spacing`), and the levels as written stay in a slot of their own.
+  - A barrier counts instances. The PRM states no order between URB writes and a gateway message. The program reads the URB back
+    before the barrier, which is an inference from the order of messages to one shared function.
+- **HS state:** GRF start `grf_start`, always 5: the PRM has the second register of vertex handles "when ICP Count > 7", so the
+  program leaves the room for all 32. Vertex handles on, read length 0, `gs_invocations` instances, entry size `gs_entry_rows`.
+- **DS threads** are SIMD4x2 with a vertex in each half. State: GRF start 2 and then push constants, read length `urb_read_regs`
+  from the start of the patch, W coordinate for triangles. Up to 24 registers of the patch are pushed, the rest is read by messages.
 - **FS state:** payload order as on Gfx12 (barycentrics, depth, W, push constants, setup data). Facing and layer come from
   g0. Interpolation is `PLN`. With more than one target or source 0 alpha the write carries g0 and g1 with target index,
   pixel mask and alpha flag. There is no null target bit: a program with `color_mask` 0 writes to binding table entry 0,
@@ -610,7 +625,7 @@ The same backend compiles for Haswell; `Gen` holds the differences. Facts follow
 - **Timestamps** (`PipeQueryType::kTimestamp`): `PIPE_CONTROL` stores the time stamp counter after all commands before it,
   scaled to nanoseconds. libvk uses the query for `vkCmdWriteTimestamp` and reports `timestampValidBits` from
   `PipeCaps::timer_bits`, with 0 and no time where a pipe has no timer.
-- **Sample shading** (`kPipeFeat2SampleShading`, Vulkan `sampleRateShading`; Gfx12 only so far): a program runs once per
+- **Sample shading** (`kPipeFeat2SampleShading`, Vulkan `sampleRateShading`; here Gfx12): a program runs once per
   sample when the shader reads `Sem::kSampleId` or `kSamplePos` or has `Io::sample` inputs (`shader::per_sample`), or when
   `min_shading` of `kPipeSetSamples` asks for more than one invocation per pixel, which then is one per sample. Programs that
   depend on the sample count are variants (`VarKey::samples`).
