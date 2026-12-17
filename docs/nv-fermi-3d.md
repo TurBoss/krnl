@@ -499,6 +499,7 @@ ZETA_FORMAT values (FMT:135-140 via ZX/ZS/SZ, DEF:159-163, C:995-1005):
 | S8_UINT_Z24_UNORM / X8Z24_UNORM (S/X low byte) | S8_Z24_UNORM | **0x14** | Z24S8 |
 | Z24X8_UNORM | Z24_X8_UNORM | 0x15 | X8Z24 |
 | Z32_FLOAT | Z32_FLOAT | 0x0a | ZF32 |
+| Z32_FLOAT_S8X24_UINT | Z32_S8_X24_FLOAT (envytools g80_defs.xml G80_ZETA_FORMAT) | 0x19 | |
 
 **Zeta must be block-linear:**
 - The official SET_ZT_BLOCK_SIZE has only WIDTH/HEIGHT/DEPTH fields and no LAYOUT/PITCH bit, unlike SET_COLOR_TARGET_MEMORY bit12 (C:1007-1019 vs C:631-633).
@@ -531,10 +532,11 @@ The ordering of blocks within the surface (row-major blocks of pitch/64 GOBs?) a
 | X8Z24 / S8X24 / S8_UINT_Z24_UNORM (ZETA 0x14) | **0x46** | 0x51 + ms | MT:105-112 |
 | X24S8 / Z24X8 / Z24_UNORM_S8_UINT (ZETA 0x16 / 0x15) | **0x11** | 0x17 + ms | MT:113-120 |
 | Z32_FLOAT | 0x7b | 0x86 + ms | MT:121-126 |
+| Z32_FLOAT_S8X24_UINT | **0xc3** Z32_S8 (envytools gf100_vm.xml) | 0xce + ms Z32_S8_COMP_MS* | |
 | other color formats, no MSAA | **0xfe** (8/16/32 bpp always; 64/128 bpp when uncompressed) | 64 bpp: 0xe6, 128 bpp: 0xf4 (compressed); 32 bpp compressed only with MSAA | MT:133-178 |
 | linear / cursor | 0x00 | | MT:192-195 |
 
-Mesa passes `compressed = drm->version >= 0x01000101` (MT:451, MT:501), so on a current kernel it allocates the **compressed** kinds. The kernel falls back to the uncompressed kind if no comptags are available (`kind = kindm[kind]`, LNX: nvkm/subdev/mmu/vmmgf100.c:282-311). Our driver has no comptag allocator, so use the uncompressed kinds 0x01/0x11/0x46 and preferably ZETA_COMP_ENABLE=0 / RT_COMP_ENABLE=0. That compression-enable is harmless with uncompressed kinds is **UNVERIFIED**.
+Mesa passes `compressed = drm->version >= 0x01000101` (MT:451, MT:501), so on a current kernel it allocates the **compressed** kinds. The kernel falls back to the uncompressed kind if no comptags are available (`kind = kindm[kind]`, LNX: nvkm/subdev/mmu/vmmgf100.c:282-311). Our driver has no comptag allocator, so use the uncompressed kinds 0x01/0x11/0x46/0x7b/0xc3 and preferably ZETA_COMP_ENABLE=0 / RT_COMP_ENABLE=0. That compression-enable is harmless with uncompressed kinds is **UNVERIFIED**.
 
 **Where the kind lives:** on Fermi it is a GPU page-table entry field, `PTE |= kind << 36` (LNX: vmmgf100.c:314-319: bit0 valid, bit1 priv, bit2 ro, bit32 vol, bits 33+ aperture, bits 36+ kind, comptag at 44). All 3D surface addresses are GPU virtual addresses, so a page table is used in every case. No 3D method carries the kind; Mesa only ties "tiled layout" to "memtype != 0" (V:180, SU:325). Whether block-linear ZT/CT render correctly through a PTE with kind 0x00 (pitch) or 0xfe is **UNVERIFIED**. Follow Mesa: map Z24S8 with 0x11 (or 0x46 to match ZETA 0x14), Z16 with 0x01, and block-linear color with 0xfe.
 
@@ -880,6 +882,21 @@ targets blend), nvc0_blend_state_create, nvc0_clear; envytools gf100_3d.xml (FRA
 - Logic op on float targets bound together with normalized ones (the APIs leave float targets unchanged by the
   logic op; nothing here keeps the hardware from applying it).
 - CLEAR_COLOR words taken as raw integers by integer targets (Mesa nvc0_clear relies on it).
+
+### 4.6 The OpenGL 3.0 features (programmable pipe)
+
+`gl_glsl_test caps` on the caps that `nvf_pipe_test` dumps shows the GL version these caps give and what is still
+missing. Each step below has to keep its extensions in that list (tmp/run_tests.sh).
+
+- **RGTC** (kPipeFeatTexRgtc): TIC formats DXN1 0x27 (BC4) and DXN2 0x28 (BC5) of envytools g80_texture.xml, SNORM or
+  UNORM components, swizzles (r, 0, 0, 1) and (r, g, 0, 1); the block-linear layout of the other 4x4 block formats.
+- **Depth float** (kPipeFeatDepthFloat): Z32_FLOAT_S8X24_UINT renders through ZETA_FORMAT 0x19 Z32_S8_X24_FLOAT
+  (g80_defs.xml) and the VM alias kVmZ32S8Base, whose PTEs carry the uncompressed storage kind 0xc3 Z32_S8
+  (gf100_vm.xml); textures read it as ZF32_X24S8 0x30, its stencil as format 0x05 like the G80. Stencil tests and
+  clears apply to it as to Z24_S8.
+
+UNVERIFIED on hardware:
+- Kind 0xc3 together with ZETA_FORMAT 0x19, and the texture unit reading that kind as ZF32_X24S8 and as 0x05.
 
 # Part B: push buffer, 2D class 0x902D, M2MF 0x9039, TIC/TSC
 

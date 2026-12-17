@@ -45,6 +45,7 @@ uint64_t bl_base(PipeFmt f) {
     case PipeFmt::kZ16Unorm: return kVmZ16Base;
     case PipeFmt::kZ24UnormS8Uint: return kVmZ24Base;
     case PipeFmt::kZ32Float: return kVmZ32FBase;
+    case PipeFmt::kZ32FloatS8X24Uint: return kVmZ32S8Base;
     default: return kVmBlBase;
     }
 }
@@ -210,7 +211,7 @@ bool emit_fb(Device& d, Pb& pb, const P::State& st, Fb& fb) {
         Level lv;
         Layout ly;
         if (fb.any_linear || z.pitch) return no(d, "linear colour or depth target with a depth target");
-        if (!tex_fmt(z.fmt).zeta || z.fmt == PipeFmt::kZ32FloatS8X24Uint) return no(d, "depth target format", ev(z.fmt));
+        if (!tex_fmt(z.fmt).zeta) return no(d, "depth target format", ev(z.fmt));
         if (!surf_level(z, lv, ly)) return no(d, "depth target level or size");
         const uint64_t va = gpu_va(d, bl_base(z.fmt), z.mem) + lv.off;
         const bool two_d = z.target == abi::PipeTexTarget::k2D || z.target == abi::PipeTexTarget::kRect;
@@ -358,7 +359,7 @@ void emit_blend(Pb& pb, const P::State& st) {
 // GL and Vulkan: without a depth (stencil) buffer the test passes and nothing is written.
 void emit_ds(Pb& pb, const P::State& st) {
     const P::DepthStencil& ds = st.ds;
-    const bool has_z = st.zs.valid(), has_s = has_z && st.zs.fmt == PipeFmt::kZ24UnormS8Uint;
+    const bool has_z = st.zs.valid(), has_s = has_z && P::fmt_has_stencil(st.zs.fmt);
     const bool zt = has_z && ds.depth_test;
     pb.imm(k3d, 0x12cc, zt ? 1 : 0);
     pb.imm(k3d, 0x12e8, zt && ds.depth_write ? 1 : 0);
@@ -797,7 +798,7 @@ bool pipe_clear(FbDev* self, P::State& st, const P::Clear& cl) {
             zs_mode |= 1;
         }
         const uint8_t wm = masks ? st.ds.front.writemask : 0xff;
-        if ((cl.mask & abi::kPipeClearStencil) && st.zs.fmt == PipeFmt::kZ24UnormS8Uint && wm) {
+        if ((cl.mask & abi::kPipeClearStencil) && P::fmt_has_stencil(st.zs.fmt) && wm) {
             pb.sq(k3d, 0x0da0, cl.stencil);
             if (wm != 0xff) { // CLEAR_FLAGS.STENCIL_MASK applies the front write mask (UNVERIFIED on hardware)
                 pb.sq(k3d, 0x139c, wm);
@@ -863,8 +864,7 @@ bool pipe_copy(FbDev* self, uint64_t dst, uint64_t src, uint64_t bytes) {
 }
 
 uint64_t pipe_tex_size(FbDev*, const P::Texture& t) {
-    // Z32_S8_X24 has no VM view of its storage kind here
-    if (!P::fmt_is_texture(t.fmt) || !tex_fmt(t.fmt).size || t.fmt == PipeFmt::kZ32FloatS8X24Uint || !t.levels || t.levels > 15) return 0;
+    if (!P::fmt_is_texture(t.fmt) || !tex_fmt(t.fmt).size || !t.levels || t.levels > 15) return 0;
     return align_up(tex_layout(t).size, 4096);
 }
 
@@ -1295,6 +1295,9 @@ void pipe_caps(FbDev*, abi::PipeCaps& c) {
                  abi::kPipeFeatTexFloat | abi::kPipeFeatRtFloat | abi::kPipeFeatTexCompressed |
                  abi::kPipeFeatInstancing | abi::kPipeFeatIndepBlend | abi::kPipeFeatDepthClamp | abi::kPipeFeatShadow |
                  abi::kPipeFeatTexCubeArray | abi::kPipeFeatTexOffset | abi::kPipeFeatDualSrc;
+    c.features |= abi::kPipeFeatTexRgtc; // TIC formats DXN1 0x27 and DXN2 0x28 (envytools g80_texture.xml)
+    // zeta Z32_S8_X24_FLOAT 0x19 (g80_defs.xml) through the Z32_S8 storage kind alias, TIC ZF32_X24S8
+    c.features |= abi::kPipeFeatDepthFloat;
     // snorm, 16-bit normalized, packed float and integer formats sample (the TIC table) and render (rt_fmt); sRGB
     // targets encode with FRAMEBUFFER_SRGB, sRGB textures decode
     c.features |= abi::kPipeFeatFmtWide | abi::kPipeFeatSrgb;
@@ -1332,7 +1335,7 @@ uint32_t pipe_fmt_caps(FbDev*, PipeFmt f) {
     const TexFmt& t = tex_fmt(f);
     const bool integer = P::fmt_is_integer(f);
     if (t.size && !integer) c |= abi::kFmtCapFilter;
-    const bool zs = t.zeta && f != PipeFmt::kZ32FloatS8X24Uint;
+    const bool zs = t.zeta != 0;
     const bool colour = rt_code(f) != 0;
     if (zs || colour) c |= abi::kFmtCapRender;
     if (colour && !integer) c |= abi::kFmtCapBlend;
