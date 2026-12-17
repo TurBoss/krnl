@@ -635,6 +635,17 @@ The same backend compiles for Haswell; `Gen` holds the differences. Facts follow
   - Workarounds: 3DSTATE_HS precedes every `3DPRIMITIVE` (Wa_16011107343) because each draw has its full state; twice the
     number of instances stays below the threads (Wa_1604578095).
   - Limits: 32 vertices a patch, 32 vec4s per vertex and per patch, 1024 vec4s for a patch with all its vertices.
+- **Vertex streams** (`PipeCaps::max_vertex_streams` of 4, GL_ARB_gpu_shader5):
+  - The control data header of a GS with points and more than one stream has the format SID: two bits per vertex, up to 8 units of
+    32 bytes. `Program::gs_streams` is the number of streams.
+  - `3DSTATE_SO_DECL_LIST` has declarations and buffer selects per stream. Its length is that of the longest one.
+  - Streams without declarations get a hole in a disabled buffer. Without entries the hardware does no overflow
+    detection for them (Haswell PRM), with one it counts in `SO_PRIM_STORAGE_NEEDED` and writes nothing. When all four buffers
+    are in use they have no entries, and their count of generated primitives is not certain.
+  - The stream output stage stays on for these programs, also without buffers: off, it ignores `RenderStreamSelect` and
+    would rasterize all streams.
+  - Queries: `CL_INVOCATION_COUNT` and `SO_PRIM_STORAGE_NEEDED1..3` for generated primitives, `SO_NUM_PRIMS_WRITTEN0..3`.
+  - Not yet run on hardware.
 - **Stencil views** (`kFmtCapTexture` of `kS8Uint`, GL_ARB_stencil_texturing, GL_ARB_texture_stencil8; Gfx12 and Gfx6): the stencil byte is read
   as a channel of the packed linear texels, alpha of `R8G8B8A8_UINT` for Z24S8 and green of `R32G32_UINT` for Z32F S8X24
   (whose X24 bits are 0). The channel select moves it to red, and the border colour is the same in all channels.

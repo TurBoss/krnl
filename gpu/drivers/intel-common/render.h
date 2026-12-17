@@ -45,6 +45,7 @@ struct HwCaps {
     bool empty_samples = false;  // multisampled draws without targets (State::empty_samples)
     bool gs_streams = false;     // geometry programs write stream output, vertices are URB entries of their own
     bool tessellation = false;
+    uint32_t vertex_streams = 0; // of geometry shaders, 0: stream 0 only
     bool native_layout = false;  // textures and depth live in the hardware's layout only (render_native.cc)
     uint32_t max_store = 16384;  // bytes of an ordered write with store commands, a draw copies more than that faster
 };
@@ -174,8 +175,13 @@ struct TessBind {
     StageBind tcs, tes;
 };
 
-// Draws counting what passes them: samples, primitives after the last vertex stage, primitives streamed out
-enum CountKind : uint32_t { kCountSamples, kCountGenerated, kCountWritten, kCountKinds };
+// Draws counting what passes them: samples, primitives after the last vertex stage and those streamed out, by vertex stream
+enum CountKind : uint32_t {
+    kCountSamples,
+    kCountGenerated,
+    kCountWritten = kCountGenerated + gpu::shader::kMaxVertexStreams,
+    kCountKinds = kCountWritten + gpu::shader::kMaxVertexStreams
+};
 
 // Complete hardware state of one draw; pipe draws and internal rect draws both build one.
 struct DrawSetup {

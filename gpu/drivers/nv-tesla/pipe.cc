@@ -3346,7 +3346,8 @@ bool prims_report(Device& d, PipeCtx& c, const P::State& st, QSlot (&pq)[2][2], 
     return true;
 }
 
-P::Query* query_create(FbDev*, abi::PipeQueryType type) {
+P::Query* query_create(FbDev*, abi::PipeQueryType type, uint32_t stream) {
+    if (stream) return nullptr;
     const bool prims = type == abi::PipeQueryType::kPrimsGenerated || type == abi::PipeQueryType::kPrimsWritten;
     // a fence is a timestamp report after 2D and 3D serialize, its value unused
     const bool stamp = type == abi::PipeQueryType::kTimestamp || type == abi::PipeQueryType::kFence;

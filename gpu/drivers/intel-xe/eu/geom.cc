@@ -6,7 +6,8 @@
 // (emit_gs_vertex, emit_gs_control_data_bits) and brw_lower_logical_sends.cpp.
 //
 // One URB entry holds the output of a primitive: the vertex count in 32 bytes of its own unless it is known at compile
-// time, then a bit per vertex that ends the strip after it, then the vertices, each a VUE of an even number of slots.
+// time, then a bit per vertex that ends the strip after it, or two with the stream of a point, then the vertices, each a
+// VUE of an even number of slots.
 // Gfx7.5 (elk_vec4_gs_visitor.cpp) has the vertex count in the header of the last message instead.
 //
 // With more than one invocation the channels are invocations of the same primitive, each with an URB entry of its own.
@@ -30,6 +31,7 @@ uint32_t align(uint32_t v, uint32_t a) { return (v + a - 1) / a * a; }
 // g0 header, g1 URB handles and invocation ids, the primitive id, a GRF of URB handles per input vertex, push constants
 const char* Isel::gs_prologue() {
     if (!o.prev_vue) return "geometry shader without a vertex layout";
+    if (g.verx10 < 80 && S::vertex_streams(m) > 1) return "geometry shader with vertex streams";
     if (g.verx10 < 70) return gs6_prologue();
     if (g.vec4_dispatch) return gs_vec4_prologue();
     const uint32_t nv = S::gs_prim_vertices(m.gs_in);
@@ -229,10 +231,13 @@ const char* Isel::gs_plan() {
     if (kind.failed()) return "out of memory";
     const uint32_t max = gs.max = m.gs_max_vertices;
     gs.cuts &= m.gs_out != S::GsPrim::kPoints && emits;
+    p.gs_streams = S::vertex_streams(m);
+    gs.sid = p.gs_streams > 1 && emits && max;
+    gs.ctl_bits = gs.sid ? 2 * max : gs.cuts ? max : 0;
     gs.total = emits < max ? emits : max;
     gs.guard = in_loop || emits > max;
     gs.stride = align(p.vue_slots, 2);
-    const uint32_t ctl = gs.cuts ? align(max, 256) / 128 : 0;
+    const uint32_t ctl = align(gs.ctl_bits, 256) / 128;
     gs.base = (gs.fixed || g.vec4_dispatch ? 0 : 2) + ctl;
     const uint32_t owords = gs.base + max * gs.stride;
     if (owords > kEntryOwords) return "geometry shader output exceeds a URB entry";
@@ -240,7 +245,7 @@ const char* Isel::gs_plan() {
     p.gs_entry_rows = owords ? align(owords, 4) / 4 : 1;
     p.gs_invocations = m.gs_invocations, p.gs_ctl_hwords = ctl / 2, p.gs_fixed = gs.fixed, p.gs_vertices = gs.guard && !gs.fixed ? max : gs.total;
     if (gs.fixed) {
-        if (gs.cuts && !gs.words.resize(ctl * 4)) return "out of memory";
+        if (ctl && !gs.words.resize(ctl * 4)) return "out of memory";
         for (uint32_t& w : gs.words) w = 0;
         return nullptr;
     }
@@ -249,7 +254,7 @@ const char* Isel::gs_plan() {
         emit(Op::kMov, r, imm(0, Type::kUD));
     };
     zero(gs.count), zero(gs.off);
-    if (gs.cuts) zero(gs.bits);
+    if (ctl) zero(gs.bits);
     return nullptr;
 }
 
@@ -261,13 +266,13 @@ Opnd Isel::live_or_zero(Opnd v) {
     return r;
 }
 
-// Stores the strip ends of the up to 32 vertices before the current one.
-void Isel::gs_write_cuts() {
+// Stores the dword of control data of the vertices before the current one.
+void Isel::gs_write_ctl() {
     if (g.vec4_dispatch) {
         UrbVec4Msg u;
-        u.oword = true, u.per_slot = gs.max > 128;
+        u.oword = true, u.per_slot = gs.ctl_bits > 128;
         Opnd ow, ch;
-        if (gs.max > 32) {
+        if (gs.ctl_bits > 32) {
             const Opnd last = vtmp(Type::kUD), dw = vtmp(Type::kUD), c = vtmp(Type::kUD), bit = vtmp(Type::kUD);
             emit(Op::kAdd, typed(last, Type::kD), typed(gs.count, Type::kD), imm(~0u, Type::kD));
             emit(Op::kShr, dw, last, imm(5, Type::kUD));
@@ -276,15 +281,15 @@ void Isel::gs_write_cuts() {
             ch = live_or_zero(bit);
             if (u.per_slot) emit(Op::kShr, ow = vtmp(Type::kUD), dw, imm(2, Type::kUD));
         }
-        const Opnd msg = urb_header_vec4(1, u.per_slot ? &ow : nullptr, gs.max > 32 ? &ch : nullptr, false);
+        const Opnd msg = urb_header_vec4(1, u.per_slot ? &ow : nullptr, gs.ctl_bits > 32 ? &ch : nullptr, false);
         msg_mov(msg, 1, gs.bits);
-        if (gs.max > 32) cmp(kCmNz, gs.count, imm(0, Type::kUD));
+        if (gs.ctl_bits > 32) cmp(kCmNz, gs.count, imm(0, Type::kUD));
         send(urb_vec4(u, g), msg, 2, 0, true);
-        if (gs.max > 32) code.back().i.pred = kPredNormal;
+        if (gs.ctl_bits > 32) code.back().i.pred = kPredNormal;
         return;
     }
     const uint32_t at = 2; // after the vertex count
-    if (gs.max <= 32) {
+    if (gs.ctl_bits <= 32) {
         const Opnd msg = payload(2);
         msg_header(msg, gs.handle), msg_mov(msg, 1, gs.bits);
         send(urb(Urb::kWrite, at, false, false, g), msg, 2, 0, true);
@@ -292,10 +297,10 @@ void Isel::gs_write_cuts() {
     }
     const Opnd last = vtmp(Type::kUD), dw = vtmp(Type::kUD), c = vtmp(Type::kUD), mask = vtmp(Type::kUD);
     emit(Op::kAdd, typed(last, Type::kD), typed(gs.count, Type::kD), imm(~0u, Type::kD));
-    emit(Op::kShr, dw, last, imm(5, Type::kUD));
+    emit(Op::kShr, dw, last, imm(gs.sid ? 4 : 5, Type::kUD));
     emit(Op::kAnd, c, dw, imm(3, Type::kUD));
     emit(Op::kShl, mask, imm(0x10000, Type::kUD), c); // the dword of the OWORD, in bits 19:16
-    const bool slot = gs.max > 128;
+    const bool slot = gs.ctl_bits > 128;
     const uint32_t hdr = slot ? 3 : 2;
     const Opnd msg = payload(hdr + 4);
     msg_header(msg, gs.handle);
@@ -316,13 +321,14 @@ void Isel::gs_vertex(uint32_t at, const Opnd* off, bool eot) {
     else vue_write(gs.handle, at, off, eot);
 }
 
-void Isel::gs_emit() {
+void Isel::gs_emit(uint32_t stream) {
     if (gs.fixed) {
         if (gs.n >= gs.total) return;
-        const bool last = ++gs.n == gs.total;
-        gs_vertex(gs.base + (gs.n - 1) * gs.stride, nullptr, last && !gs.cuts);
+        if (gs.sid) gs.words[gs.n / 16] |= stream << gs.n % 16 * 2;
+        const bool last = ++gs.n == gs.total, ctl = gs.ctl_bits != 0;
+        gs_vertex(gs.base + (gs.n - 1) * gs.stride, nullptr, last && !ctl);
         if (!last) return;
-        if (gs.cuts || g.vec4_dispatch) gs_end();
+        if (ctl || g.vec4_dispatch) gs_end();
         gs.ended = returned = true; // nothing after the last vertex has an effect
         return;
     }
@@ -332,14 +338,20 @@ void Isel::gs_emit() {
         cmp(kCmL, gs.count, imm(gs.max, Type::kUD));
         emit(Op::kIf, none).i.pred = kPredNormal;
     }
-    if (gs.cuts && gs.max > 32) {
+    if (gs.ctl_bits > 32) {
         const Opnd low = vtmp(Type::kUD);
-        emit(Op::kAnd, low, gs.count, imm(31, Type::kUD));
+        emit(Op::kAnd, low, gs.count, imm(gs.sid ? 15 : 31, Type::kUD));
         cmp(kCmZ, low, imm(0, Type::kUD));
         emit(Op::kIf, none).i.pred = kPredNormal;
-        gs_write_cuts();
+        gs_write_ctl();
         emit(Op::kMov, gs.bits, imm(0, Type::kUD));
         emit(Op::kEndif, none);
+    }
+    if (gs.sid && stream) { // shifts take the low five bits of the count
+        const Opnd at = vtmp(Type::kUD), bit = vtmp(Type::kUD);
+        emit(Op::kShl, at, gs.count, imm(1, Type::kUD));
+        emit(Op::kShl, bit, imm(stream, Type::kUD), at);
+        emit(Op::kOr, gs.bits, gs.bits, bit);
     }
     gs_vertex(gs.base, &gs.off, false);
     emit(Op::kAdd, gs.off, gs.off, imm(g.vec4_dispatch ? gs.stride / 2 : gs.stride, Type::kUD));
@@ -364,7 +376,7 @@ void Isel::gs_end_prim() {
 void Isel::gs_end() {
     if (gs.ended) return;
     if (g.vec4_dispatch) {
-        const uint32_t rows = gs.fixed && gs.cuts ? static_cast<uint32_t>(gs.words.size()) / 4 : 0;
+        const uint32_t rows = static_cast<uint32_t>(gs.words.size()) / 4;
         if (rows) {
             const Opnd msg = urb_header_vec4(rows, nullptr, nullptr, false);
             for (uint32_t k = 0; k < rows; ++k) {
@@ -374,7 +386,7 @@ void Isel::gs_end() {
             }
             send(urb_vec4({}, g), msg, 1 + rows, 0, true);
         }
-        if (!gs.fixed && gs.cuts) gs_write_cuts();
+        if (!gs.fixed && gs.ctl_bits) gs_write_ctl();
         const Opnd n = live_or_zero(gs.fixed ? imm(gs.total, Type::kUD) : gs.count);
         const Opnd msg = urb_header_vec4(0, nullptr, nullptr, true); // the vertex counts are words 4 and 5
         VInst& v = width(emit(Op::kMov, Opnd{grf(0, Type::kUW, 8), msg.v}, Opnd{region(retype(n.r, Type::kUW), 8, 1, 0), n.v}), 2);
@@ -383,7 +395,7 @@ void Isel::gs_end() {
         code.back().i.eot = true;
         return;
     }
-    if (gs.fixed && gs.cuts) {
+    if (gs.words.size()) {
         for (uint32_t k = 0; k < gs.words.size(); k += 8) {
             const bool last = k + 8 >= gs.words.size();
             const Opnd msg = payload(9, last);
@@ -399,7 +411,7 @@ void Isel::gs_end() {
         msg_header(msg, gs.handle), msg_mov(msg, 1, imm(0, Type::kUD)), msg_mov(msg, 2, imm(0, Type::kUD));
         send(urb(Urb::kWrite, 0, false, true, g), msg, 3, 0, true);
     } else {
-        if (gs.cuts) gs_write_cuts();
+        if (gs.ctl_bits) gs_write_ctl();
         const Opnd msg = payload(2, true);
         msg_header(msg, gs.handle), msg_mov(msg, 1, gs.count);
         send(urb(Urb::kWrite, 0, false, false, g), msg, 2, 0, true);

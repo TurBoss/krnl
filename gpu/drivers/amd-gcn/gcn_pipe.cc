@@ -4637,8 +4637,9 @@ bool emit_fence(GcnDev* d, const GcnQSlot& s) {
     return true;
 }
 
-P::Query* query_create_hook(FbDev* self, abi::PipeQueryType type) {
+P::Query* query_create_hook(FbDev* self, abi::PipeQueryType type, uint32_t stream) {
     using T = abi::PipeQueryType;
+    if (stream) return no(gcn_dev(self), "query of a vertex stream"), nullptr;
     if (type != T::kSamplesPassed && type != T::kFence && type != T::kPrimsGenerated && type != T::kPrimsWritten)
         return no(gcn_dev(self), "query type", pipe_ev(type)), nullptr;
     GcnQuery* q = gpu::make<GcnQuery>();

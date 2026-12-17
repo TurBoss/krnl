@@ -112,9 +112,9 @@ Geometry shaders may emit points to the streams 0 to `PipeCaps::max_vertex_strea
 - `kPrimsGenerated` and `kPrimsWritten` count the stream named by `kPipeQueryBegin`; one query per type and stream is active.
 - gpu-srv refuses shaders, declarations and queries with streams that the driver does not report.
 
-Of the backends only the software pipe has streams. A driver needs `StreamBuffer::stream` and `StreamDecl::stream` in its stream
-output setup, the stream of each vertex in the control data of the geometry shader, and queries per stream:
-`FbDev::pipe_query_create` has no argument for it yet.
+The software pipe and intel-xe have streams. A driver needs `StreamBuffer::stream` and `StreamDecl::stream` in its stream
+output setup, the stream of each vertex in its geometry programs, and primitive queries of the stream that
+`FbDev::pipe_query_create` names. Intervals of all streams may be open at once.
 
 ### Vulkan submissions
 
