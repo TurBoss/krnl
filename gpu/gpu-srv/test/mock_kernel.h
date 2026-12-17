@@ -107,13 +107,13 @@ struct Kernel {
         }
     }
 
-    // A client's blocking request on /dev/dri/card0 with the payload at the start of its object
-    void post(Request& r, uint32_t pid, abi::OpCode op, uint32_t shm_id, uint32_t len) {
+    // A client's blocking request with the payload at the start of its object
+    void post(Request& r, uint32_t pid, abi::OpCode op, uint32_t shm_id, uint32_t len, const char* file = "/dev/dri/card0", uint64_t offset = 0) {
         std::unique_lock<std::mutex> lock(m);
-        wake.wait(lock, [&] { return endpoints.count("/dev/dri/card0"); });
+        wake.wait(lock, [&] { return endpoints.count(file); });
         r = {};
         r.msg.client_id = pid, r.msg.op = static_cast<uint32_t>(op), r.msg.len = len, r.msg.shm_id = shm_id;
-        r.msg.reserved = endpoints["/dev/dri/card0"];
+        r.msg.reserved = endpoints[file], r.msg.file_offset = offset;
         queue.push_back(&r);
         wake.notify_all();
     }

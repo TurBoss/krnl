@@ -62,6 +62,7 @@ struct Surface {
     Mem mem;
     uint32_t width = 0, height = 0, pitch = 0;
     PipeFmt fmt = PipeFmt::kNone;
+    uint32_t tiling = 0; // a colour BO in the driver's layout (fb::ColorSurf): mem is the whole BO, pitch over all tiles
     uint32_t level = 0, layer = 0;
     abi::PipeTexTarget target = abi::PipeTexTarget::k2D;
     uint32_t tex_width = 0, tex_height = 0, depth = 1, levels = 1; // driver layout only
@@ -91,6 +92,7 @@ struct Texture {
     bool driver_zs = false;     // single-level depth in the driver's depth/stencil layout (FbDev::pipe_zs_size)
     bool stencil = false;       // kS8Uint view: the stencil of fmt (a packed depth/stencil format) as uint in R
     uint32_t pitch = 0;  // row pitch of a single-level linear k2D texture, 0 = tight (FbDev::pipe_tex_linear)
+    uint32_t tiling = 0; // as Surface::tiling
     // View: target above is the sampled one; layers [first_layer, first_layer + layers) of the depth stored ones
     // (0 = all), never for 3D.
     uint32_t first_layer = 0, layers = 0;

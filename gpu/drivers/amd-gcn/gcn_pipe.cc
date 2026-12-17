@@ -2966,7 +2966,7 @@ P::Surface zs_tex_surface(const P::Texture& t, uint32_t level, uint32_t layer = 
     if (t.driver_layout) {
         s.tex_width = t.width, s.tex_height = t.height, s.depth = t.depth, s.levels = t.levels;
     } else {
-        s.pitch = s.width * P::fmt_info(t.fmt).bytes, s.driver_zs = t.driver_zs;
+        s.pitch = t.pitch && !level ? t.pitch : s.width * P::fmt_info(t.fmt).bytes, s.driver_zs = t.driver_zs;
     }
     return s;
 }
