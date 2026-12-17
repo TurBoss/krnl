@@ -285,7 +285,11 @@ counts as a vec4 of the GSVS stride), 32 inputs and 32 outputs.
   256 per SE, at most 64 MiB per SE. Growing waits for the GPU; the next GS draw sends
   VS_PARTIAL_FLUSH, VGT_FLUSH and VGT_ESGS/GSVS_RING_SIZE (config on SI, uconfig later). Video memory
   pressure gives them back after the scratch ring.
-- **Position exports** come packed: POS0, the misc vector (point size x, layer z) with
+- **Edge flags:** polygons drawn as lines or points, without a GS or tessellation, take a VS variant.
+  It reads the vertex's byte through an R8 UINT V# at kGcnVtxEdgeOff (stride from the state), so
+  vertices past the buffer read 0. It exports min(byte, 1) in the misc vector's y and sets
+  USE_VTX_EDGE_FLAG (radeonsi).
+- **Position exports** come packed: POS0, the misc vector (point size x, edge flag y, layer z) with
   VS_OUT_MISC_VEC_ENA and _SIDE_BUS_ENA, then the 8 distances with VS_OUT_CCDIST0/1_VEC_ENA.
   USE_VTX_RENDER_TARGET_INDX is set for layered targets only.
 - **Clip and cull distances** (kPipeFeat2CullDistance): clip distance k sits in distance slot k,
