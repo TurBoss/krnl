@@ -4,9 +4,11 @@
 
 #include "libc/limits.h"
 #include "libc/math.h"
+#include "libc/setjmp.h"
 #include "libc/stdio.h"
 #include "libc/stdlib.h"
 #include "libc/string.h"
+#include "libc/time.h"
 #include "libc/unistd.h"
 #include "libc/fcntl.h"
 #include "libc/dirent.h"
@@ -30,9 +32,20 @@ static bool copy_program(const char* from, const char* to) {
     return ok && chmod(to, 0755) == 0;
 }
 
+static bool calendar_test() {
+    const time_t leap_day = 1709164800;
+    struct tm date{};
+    char buf[15];
+    return gmtime_r(&leap_day, &date) == &date && date.tm_yday == 59 &&
+           strftime(buf, sizeof(buf), "%F %j", &date) == 14 &&
+           strcmp(buf, "2024-02-29 060") == 0 &&
+           strftime(buf, sizeof(buf) - 1, "%F %j", &date) == 0;
+}
+
 extern "C" int main(int argc, char** argv) {
     if (argc > 1 && strcmp(argv[1], "serve") == 0) return serve_ok() ? 0 : 1; // needs kCapServer
     if (!jump_ok()) return 6;
+    if (!calendar_test()) return 5;
     // 1. Standard POSIX pipe + fork + write + read + waitpid.
     int p[2] = {-1, -1};
     bool fp_ok = false;

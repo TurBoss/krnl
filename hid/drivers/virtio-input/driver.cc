@@ -69,7 +69,7 @@ struct VirtioInputDev {
     uint32_t  ev_off = 0x400;
     uint16_t  avail_idx = 0;
     uint16_t  last_used_idx = 0;
-    uint8_t   mods = 0;
+    KeyboardState keyboard;
     uint8_t   mouse_pkt[3]{};
     uint8_t   mouse_idx = 0;
     uint8_t   mouse_btns = 0;
@@ -79,16 +79,6 @@ VirtioInputDev g_vinp{};
 
 void translate_evdev(VirtioInputDev* d, uint16_t type, uint16_t code, int32_t val, const EventSink& sink) {
     if (type == 1u) { // EV_KEY
-        if (code == 0x2Au || code == 0x36u) {
-            if (val == 0) d->mods &= static_cast<uint8_t>(~abi::kModShift);
-            else d->mods |= abi::kModShift;
-        } else if (code == 0x1Du) {
-            if (val == 0) d->mods &= static_cast<uint8_t>(~abi::kModCtrl);
-            else d->mods |= abi::kModCtrl;
-        } else if (code == 0x38u) {
-            if (val == 0) d->mods &= static_cast<uint8_t>(~abi::kModAlt);
-            else d->mods |= abi::kModAlt;
-        }
         if (code >= 0x110u && code <= 0x112u) { // BTN_LEFT/RIGHT/MIDDLE
             if (sink.push_mouse) {
                 sink.push_mouse(sink.ctx, abi::InputEvent{
@@ -98,19 +88,25 @@ void translate_evdev(VirtioInputDev* d, uint16_t type, uint16_t code, int32_t va
             }
             return;
         }
-        const char ch = (code < 64u) ? ((d->mods & abi::kModShift) ? kEvdevShift[code] : kEvdevNormal[code]) : 0;
+        // evdev distinguishes left and right Ctrl (29/97) and Alt (56/100).
+        if (code == 42u || code == 54u) d->keyboard.set_modifier(abi::kModShift, code == 54u, val != 0);
+        else if (code == 29u || code == 97u) d->keyboard.set_modifier(abi::kModCtrl, code == 97u, val != 0);
+        else if (code == 56u || code == 100u) d->keyboard.set_modifier(abi::kModAlt, code == 100u, val != 0);
+        const uint8_t mods = d->keyboard.modifiers();
+        const char ch = (code < 64u) ? ((mods & abi::kModShift) ? kEvdevShift[code] : kEvdevNormal[code]) : 0;
         if (sink.push_kbd) {
             sink.push_kbd(sink.ctx, abi::InputEvent{
                 static_cast<uint16_t>(abi::InputEvType::kKey),
-                code, val ? 1 : 0, static_cast<uint8_t>(ch), d->mods, 0
+                code, val ? 1 : 0, static_cast<uint8_t>(ch), mods, 0
             });
         }
-    } else if (type == 2u && code <= 2u && val != 0) { // EV_REL (X=0, Y=1, Wheel=2)
-        if (sink.push_mouse) {
-            sink.push_mouse(sink.ctx, abi::InputEvent{
-                static_cast<uint16_t>(abi::InputEvType::kRel), code, val, 0, 0, 0
-            });
-        }
+    } else if (type == 2u && val != 0 && sink.push_mouse) { // EV_REL
+        // Translate REL_WHEEL to the ABI's wheel axis. Ignore REL_Z and other axes.
+        if (code == 8u) code = 2u;
+        else if (code > 1u) return;
+        sink.push_mouse(sink.ctx, abi::InputEvent{
+            static_cast<uint16_t>(abi::InputEvType::kRel), code, val, 0, 0, 0
+        });
     }
 }
 
@@ -152,9 +148,7 @@ void vinp_poll_hw(HidDev* self, abi::IoRing& ring, const EventSink& sink) {
 }
 
 void vinp_feed_scancode(HidDev* self, uint8_t sc, const EventSink& sink) {
-    auto* d = reinterpret_cast<VirtioInputDev*>(self);
-    if (sc == 0xE0u || sc == 0xE1u) return;
-    translate_evdev(d, 1u, static_cast<uint16_t>(sc & 0x7Fu), (sc & 0x80u) ? 0 : 1, sink);
+    reinterpret_cast<VirtioInputDev*>(self)->keyboard.feed_set1(sc, sink);
 }
 
 void vinp_feed_mouse_byte(HidDev* self, uint8_t b, const EventSink& sink) {
