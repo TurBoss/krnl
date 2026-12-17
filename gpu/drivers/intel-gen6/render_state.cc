@@ -89,7 +89,7 @@ void fill_surface(uint32_t* p, const HwSurf& h, bool rt) {
     if (h.interleaved) r.MultisampledSurfaceStorageFormat = RENDER_SURFACE_STATE::MSFMT_DEPTH_STENCIL;
     r.CubeFaceEnablePositiveX = r.CubeFaceEnableNegativeX = r.CubeFaceEnablePositiveY = true;
     r.CubeFaceEnableNegativeY = r.CubeFaceEnablePositiveZ = r.CubeFaceEnableNegativeZ = true;
-    r.MinimumArrayElement = h.layer;
+    r.MinimumArrayElement = h.layer, r.XOffset = h.x_off / 4, r.YOffset = h.y_off / 2;
     r.Depth = h.type == kSurftypeCube ? h.depth / 6 - 1 : h.depth - 1;
     if (rt && h.volume) r.Depth = h.volume - 1;
     if (rt) r.MIPCountLOD = h.lod, r.RenderTargetViewExtent = h.depth - 1;

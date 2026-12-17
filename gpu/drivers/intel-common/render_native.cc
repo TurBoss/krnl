@@ -222,6 +222,20 @@ bool native_surface(const Device& d, const P::Surface& s, ShadowKind kind, HwSur
     return true;
 }
 
+bool native_source(const Device& d, const P::Surface& s, HwSurf& out) {
+    if (!native_surface(d, s, ShadowKind::kColor, out)) return false;
+    if (!out.volume) return true;
+    const P::Texture t = texture_of(s);
+    Plane p;
+    uint32_t x, y;
+    if (block(t) != 1 || !plane_of(d, t, ShadowKind::kColor, p)) return false;
+    HwSurf e = elements(d, t, p, s.level, s.layer, x, y);
+    e.format = out.format, e.integer = out.integer, e.width -= x, e.height -= y;
+    e.x_off = static_cast<uint16_t>(x), e.y_off = static_cast<uint16_t>(y);
+    out = e;
+    return true;
+}
+
 bool native_image(const Device& d, const P::Image& im, HwSurf& out) {
     const P::Texture& t = im.tex;
     if (t.tiling) {
