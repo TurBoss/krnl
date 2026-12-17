@@ -238,7 +238,10 @@ What differs from Gen7.5:
   - Surfaces check sizes in units of 16 bytes. The program compares every access with the size in dwords from the driver.
   - Shared memory is a part of a buffer, its start comes with the thread. It is not cleared.
 
-  In software so far: indirect dispatches, each by itself (`pipe_dispatch_supported`), and shaders with images.
+  Counts of indirect dispatches are read by the CPU (`HwCaps::cs_indirect`), as each thread needs a command of its own. The
+  server waits for the GPU before that. Without the wait a dispatch saw the counts from before the one that wrote them.
+
+  In software so far: shaders with images.
 - `:uv` immediates do not work, although Mesa lists them for Gfx6: lanes 4 to 7 numbered with one shared the scratch memory
   of lanes 0 to 3. `:v` does, and the encoder refuses `:uv`. Scattered dword messages work for scratch memory, where Mesa
   uses them from Gfx7 on only.
