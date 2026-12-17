@@ -68,7 +68,7 @@ inline constexpr uint32_t kCcid = 0x2180; // logical context of the render engin
 inline constexpr uint32_t kPsmiCtl = 0x50, kPsmiNoSleepMsg = 1u << 0; // of each engine
 inline constexpr uint32_t kPipeControl4 = 3u << 29 | 3u << 27 | 2u << 24 | 2;
 inline constexpr uint32_t kPcGtt = 1u << 24, kPcCsStall = 1u << 20, kPcTlbInvalidate = 1u << 18, kPcMediaClear = 1u << 16;
-inline constexpr uint32_t kPcWriteTimestamp = 3u << 14, kPcWrite = 1u << 14, kPcScoreboardStall = 1u << 1;
+inline constexpr uint32_t kPcWrite = 1u << 14, kPcScoreboardStall = 1u << 1;
 inline constexpr uint32_t kPcFlush = 1u << 12 | 1u << 0 | 1u << 5 | 1u << 7; // render target, depth and data caches
 inline constexpr uint32_t kPcInvalidate = 1u << 11 | 1u << 10 | 1u << 4 | 1u << 3 | 1u << 2; // instructions to state
 

@@ -102,9 +102,6 @@ struct Irq {
     uint32_t near = 1;                    // requests whose end a wait polls for; it sleeps during the ones before
     uint32_t missed = 0;                  // sleeps in a row that no interrupt ended
     uint32_t sleeps = 0;
-    bool     trace = false;               // measures how late the CPU sees a fence, in ticks of the GPU timestamp
-    uint32_t waits = 0, latest = 0;
-    uint64_t late = 0;
 };
 
 struct Display {
@@ -252,7 +249,6 @@ inline bool no_else(const Device& d, const char* why) { return d.pipe_reason ? f
 // ring.cc
 inline constexpr uint32_t kHwsSeqno = 0x40 * 4;  // offset in the status page (I915_GEM_HWS_SEQNO)
 inline constexpr uint32_t kHwsScratch = kHwsSeqno + 0x40; // written, never read
-inline constexpr uint32_t kHwsStamp = kHwsSeqno + 0x80;   // GPU timestamp of the last fence
 bool engines_stop(Device& d); // false: one still runs
 bool engine_start(Device& d, Engine& e);
 bool ring_begin(Engine& e, uint32_t dwords); // contiguous space, false when the engine is lost
