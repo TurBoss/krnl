@@ -194,6 +194,9 @@ struct PipeClient {
     bool sw_draw = false; // resolved draw runs in software on mapped VRAM (shader beyond the hardware)
     const char* sw_why = nullptr; // why, for a hardware driver
     bool tex_views = false; // resolved textures use views or unnormalized samplers
+    uint32_t cb_set[pipe::kStages] = {};  // st.cb entries resolve_stage may have filled
+    uint64_t tex_set[pipe::kStages] = {}; // st.tex entries it may have filled
+    static_assert(pipe::kMaxUnits < 64 && pipe::kMaxCbufs <= 32, "the masks of cb_set, tex_set and resolve_stage");
     Vec<ShaderObj> shaders;
     uint32_t vs_id = 0, fs_id = 0, gs_id = 0;
     uint32_t color_h[pipe::kMaxTargets] = {}, color_level[pipe::kMaxTargets] = {}, color_layer[pipe::kMaxTargets] = {};
@@ -456,7 +459,11 @@ int32_t resolve_stage(fb::FbDev* dev, PipeClient& pc, uint32_t pid, uint32_t s, 
         for (const shader::Sampler& sm : mod->samplers)
             if (sm.unit < pipe::kMaxUnits) tex_used |= uint64_t{1} << sm.unit;
     }
-    for (uint32_t b = 0; b < pipe::kMaxCbufs; ++b) {
+    // Entries resolved before are cleared, the used ones filled: the others are still empty
+    const uint32_t cb_visit = pc.cb_set[s] | cb_used;
+    pc.cb_set[s] = cb_visit;
+    for (uint32_t left = cb_visit; left; left &= left - 1) {
+        const auto b = static_cast<uint32_t>(__builtin_ctz(left));
         pipe::CBuf& c = st.cb[s][b];
         c = {};
         const CbBind& cb = pc.cb[s][b];
@@ -470,7 +477,12 @@ int32_t resolve_stage(fb::FbDev* dev, PipeClient& pc, uint32_t pid, uint32_t s, 
             c.cpu = pc.cb_data[s][b].data(), c.bytes = static_cast<uint32_t>(pc.cb_data[s][b].size());
         }
     }
-    for (uint32_t u = 0; u < pipe::kMaxUnits; ++u) {
+    pc.cb_set[s] = cb_used;
+    tex_used &= (uint64_t{1} << pipe::kMaxUnits) - 1;
+    const uint64_t tex_visit = pc.tex_set[s] | tex_used;
+    pc.tex_set[s] = tex_visit;
+    for (uint64_t left = tex_visit; left; left &= left - 1) {
+        const auto u = static_cast<uint32_t>(__builtin_ctzll(left));
         pipe::TexBinding& tb = st.tex[s][u];
         const TexBind& b = pc.tex[s][u];
         tb.tex = {};
@@ -515,6 +527,7 @@ int32_t resolve_stage(fb::FbDev* dev, PipeClient& pc, uint32_t pid, uint32_t s, 
         tb.tex.base_level = b.base < v.tex.levels ? b.base : v.tex.levels - 1;
         tb.tex.max_level = b.max < v.tex.levels - 1 ? b.max : v.tex.levels - 1;
     }
+    pc.tex_set[s] = tex_used;
     if (s == pipe::kStageCs) return 0;
     for (pipe::Mem& m : st.gfx_sbuf[s]) m = {};
     if (mod)
