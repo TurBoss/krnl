@@ -13,10 +13,12 @@ build_test() {
         -Iinclude -Iuser -Igpu "$drv/test/${name}_test.cc" "$@" -o "$tmp/$name"
     "$tmp/$name"
 }
-build_test fw
+build_test fw "$drv"/rdna_discovery.cc
 build_test discovery "$drv"/rdna_discovery.cc
 for dir in "$@"; do "$tmp/fw" "$dir"; done
 build_test queue "$drv"/rdna_queue.cc
+build_test gfx11 "$drv"/rdna_gfx11.cc
+build_test smu "$drv"/rdna_smu.cc "$drv"/rdna_gfx11.cc "$drv"/rdna_discovery.cc
 build_test gfx_ring "$drv"/rdna_gfx_ring.cc
 build_test draw "$drv"/rdna_draw.cc
 build_test pipe "$drv"/rdna_cg.cc gpu/core/shader/ir.cc gpu/core/pipe.cc

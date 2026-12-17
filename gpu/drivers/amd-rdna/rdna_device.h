@@ -8,6 +8,8 @@
 #include "drivers/amd-rdna/rdna_graphics_cg.h"
 #include "drivers/amd-rdna/rdna_regs.h"
 #include "drivers/amd-rdna/rdna_discovery.h"
+#include "drivers/amd-rdna/rdna_fw.h"
+#include "drivers/amd-rdna/rdna_smu.h"
 #include "drivers/common/gpu_util.h"
 #include "drivers/fb_drv.h"
 
@@ -39,6 +41,8 @@ struct Device {
     Isa isa = Isa::kGfx103;
     Regs regs = gc103_regs();
     Discovery ip;
+    CpStarts cp_starts;
+    SmuState smu;
     bool gc_on = true; // GC 11 registers are readable once the RLC autoload completed
     uintptr_t mmio = 0, vram = 0, doorbell = 0;
     uint64_t mc = 0, physical = 0;

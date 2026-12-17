@@ -109,7 +109,7 @@ void exercise(Isa isa) {
     Device d{};
     d.isa = isa;
     d.regs = isa == Isa::kGfx101 ? gc101_regs() : isa == Isa::kGfx103 ? gc103_regs()
-                                  : gc11_regs(0x1260, 0xa000, 0xd00, 0xd20, 0x16000);
+                                  : gc11_regs(0x1260, 0xa000, 0x14, 0xd20, 0x10400, 0x16000);
     const uint32_t grbm = d.regs.grbm_gfx_cntl;
     d.mmio = reinterpret_cast<uintptr_t>(mmio);
     d.vram = reinterpret_cast<uintptr_t>(vram);

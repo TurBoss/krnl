@@ -11,7 +11,7 @@ namespace fb::rdna {
 // (gc_10_3_0_offset.h, gc_11_0_0_offset.h). Queue and ring registers keep
 // their segment 0 offsets and are addressed relative to Regs::gc.
 struct Regs {
-    uint32_t gc = 0;                  // GC segment 0
+    uint32_t gc = 0, gc1 = 0;         // GC segments 0 and 1
     uint32_t grbm_gfx_cntl = 0, sh_mem_config = 0;
     uint32_t mec_cntl = 0, mec_halt = 0, mec_halted = 0, mec_run = 0; // GC 11: CP_MEC_RS64_CNTL
     uint32_t me_cntl = 0, me_halt = 0;
@@ -22,6 +22,7 @@ struct Regs {
     uint32_t memsize = 0, doorbell_aper = 0, hdp_flush = 0, hdp_invalidate = 0; // 0: none
     uint32_t psp = 0;                 // MP0 C2PMSG_0
     uint32_t pcie_index = 0, pcie_data = 0; // NBIO RSMU_INDEX/DATA, GC 11 only
+    uint32_t s2a_doorbell = 0;        // S2A_DOORBELL_ENTRY_0_CTRL, beyond the MMIO BAR
 
     uint32_t cp(uint32_t seg0_offset) const { return gc + seg0_offset; }
 };
@@ -58,9 +59,9 @@ constexpr Regs gc101_regs() {
 
 // GC 11.0, NBIO 4.3 and MP0 13.0 from discovered segment bases. HDP 6.0
 // has no read cache invalidate register.
-constexpr Regs gc11_regs(uint32_t gc0, uint32_t gc1, uint32_t nbio1, uint32_t nbio2, uint32_t mp0) {
+constexpr Regs gc11_regs(uint32_t gc0, uint32_t gc1, uint32_t nbio1, uint32_t nbio2, uint32_t nbio3, uint32_t mp0) {
     Regs r;
-    r.gc = gc0;
+    r.gc = gc0, r.gc1 = gc1;
     r.grbm_gfx_cntl = gc1 + 0x900;
     r.sh_mem_config = gc1 + 0x9e4;
     r.mec_cntl = gc1 + 0x2904;
@@ -80,6 +81,7 @@ constexpr Regs gc11_regs(uint32_t gc0, uint32_t gc1, uint32_t nbio1, uint32_t nb
     r.memsize = nbio2 + 0xc3, r.doorbell_aper = nbio2 + 0xc0, r.hdp_flush = nbio2 + 0xf7;
     r.psp = mp0 + 0x40;
     r.pcie_index = nbio1, r.pcie_data = nbio1 + 1;
+    r.s2a_doorbell = nbio3 + 0x4f7640;
     return r;
 }
 

@@ -1,6 +1,8 @@
 // AMD RDNA. Adopt the firmware's linear scanout without touching DCN.
 // SPDX-License-Identifier: GPL-2.0-only
 #include "drivers/amd-rdna/rdna_device.h"
+#include "drivers/amd-rdna/rdna_gfx11.h"
+#include "drivers/amd-rdna/rdna_smu.h"
 #include "drivers/amd-rdna/rdna_fw.h"
 #include "drivers/common/wc_read.h"
 
@@ -64,6 +66,18 @@ void status(FbDev* self, gpu::Vec<char>& out) {
         hex(" gc_rb=", d.ip.gc.rb_per_se);
         hex(" psp_ifwi=", psp(33));
         hex(" psp_sos_ver=", psp(58));
+        hex(" smu_flags=", d.smu.flags);
+        const uint32_t mp1 = d.ip.base(kHwMp1, 0);
+        hex(" mp1_msg=", d.read(mp1 + 0x282));
+        hex(" mp1_param=", d.read(mp1 + 0x292));
+        hex(" mp1_resp=", d.read(mp1 + 0x29a));
+        hex(" smn_memsize=", pcie_read(d, d.regs.memsize));
+        hex(" smn_mp1_flags=", pcie_read(d, (0x03b00000u | 0x3010024u) / 4u));
+        hex(" smu_ver=", d.smu.version);
+        hex(" smu_scpm=", d.smu.scpm);
+        hex(" smu_resp=", d.smu.response);
+        hex(" smu_feat_hi=", static_cast<uint32_t>(d.smu.features >> 32));
+        hex(" smu_feat_lo=", static_cast<uint32_t>(d.smu.features));
         const uint32_t mm = mmhub_mc(d);
         hex(" mm_fb_base=", d.read(mm));
         hex(" mm_fb_top=", d.read(mm + 1));
@@ -147,25 +161,28 @@ const char* discover(Device& d) {
     d.vram_read((uint64_t{mb} << 20) - kDiscoveryOffset, bin.data(), kDiscoveryBytes);
     if (!d.ip.parse(bin.data(), kDiscoveryBytes)) return "invalid IP discovery table";
     const uint32_t gc0 = d.ip.base(kHwGc, 0), gc1 = d.ip.base(kHwGc, 1), mp0 = d.ip.base(kHwMp0, 0);
-    const uint32_t nbio1 = d.ip.base(kHwNbif, 1), nbio2 = d.ip.base(kHwNbif, 2);
+    const uint32_t nbio1 = d.ip.base(kHwNbif, 1), nbio2 = d.ip.base(kHwNbif, 2), nbio3 = d.ip.base(kHwNbif, 3);
     if (d.ip.version(kHwGc) != ip_version(11, 0, 2)) return "unsupported GC version";
-    if (!gc0 || !gc1 || !mp0 || !nbio1 || !nbio2) return "missing register bases";
-    d.regs = gc11_regs(gc0, gc1, nbio1, nbio2, mp0);
+    if (!gc0 || !gc1 || !mp0 || !nbio1 || !nbio2 || !nbio3) return "missing register bases";
+    d.regs = gc11_regs(gc0, gc1, nbio1, nbio2, nbio3, mp0);
     if (d.regs.memsize != kMemSize) return "unexpected NBIO base";
     return nullptr;
 }
 
 const char* start(Device& d, const Chip& chip, uint64_t visible, uint64_t front_end) {
     if (sizeof(uintptr_t) < 8 || !d.doorbell || d.doorbell_bytes < 4096) return "no compute doorbell";
-    if (d.isa == Isa::kGfx11) {
+    const bool gfx11 = d.isa == Isa::kGfx11;
+    if (gfx11) {
         if (const char* why = discover(d)) return why;
-        return "gfx11 bring-up pending";
     }
 
     // VMID 0 uses the firmware's existing MC aperture, not the PCI address.
     // Respect both the physical memory limit (excludes firmware reservations)
     // and the CPU-visible part of BAR0, including with resizable BAR enabled.
-    const uint32_t base = d.read(d.regs.fb_base), top = d.read(d.regs.fb_top), mb = d.read(kMemSize);
+    // GC 11 is unpowered until the RLC autoload, the MMHUB has the same map.
+    const uint32_t mm = gfx11 ? mmhub_mc(d) : 0;
+    const uint32_t base = d.read(gfx11 ? mm : d.regs.fb_base), top = d.read(gfx11 ? mm + 1 : d.regs.fb_top);
+    const uint32_t mb = d.read(kMemSize);
     if (top < base || top > 0xffffff || !mb || mb > (top - base + 1u) * 16u) return "invalid VRAM range";
     const uint64_t usable = uint64_t{mb} << 20;
     if (visible > usable) visible = usable;
@@ -174,27 +191,55 @@ const char* start(Device& d, const Chip& chip, uint64_t visible, uint64_t front_
     d.floor = static_cast<uint32_t>(front_end);
     d.bytes = static_cast<uint32_t>(visible);
     d.mc = uint64_t{base} << 24;
-    d.physical = uint64_t{d.read(d.regs.fb_offset)} << 24;
-    if (d.read(d.regs.sys_low) > d.mc >> 18 || d.read(d.regs.sys_high) < (d.mc + visible - 1) >> 18 || (d.read(d.regs.context0) & 1u))
+    d.physical = uint64_t{d.read(gfx11 ? mm - 0x15 : d.regs.fb_offset)} << 24;
+    const uint32_t low = d.read(gfx11 ? mm + 5 : d.regs.sys_low), high = d.read(gfx11 ? mm + 6 : d.regs.sys_high);
+    if (low > d.mc >> 18 || high < (d.mc + visible - 1) >> 18 || (!gfx11 && (d.read(d.regs.context0) & 1u)))
         return "no VMID0 aperture";
 
     // Keep the PSP, its command pages and trusted memory separate from
     // the queue across gpu-srv restarts, regardless of the TOC's size.
     const uint32_t firmware_floor = d.bytes - (32u << 20);
-    // Never take over another driver's firmware or live command queues.
-    if ((d.read(d.regs.mec_cntl) & 0x50000000) != 0x50000000 || (d.read(d.regs.me_cntl) & 0x15000000) != 0x15000000 ||
-        d.read(d.regs.cp_stat)) return "command processor busy";
-    if (d.read(d.regs.rlc_boot) & 0x80000000) {
-        if (!firmware_resident(d)) return "unknown resident firmware";
-    } else {
+    bool fresh = false;
+    if (gfx11) {
+        // The GC is powered by the SMU GFX IMU feature and accessible after
+        // the RLC autoload. A live sOS means an earlier server instance
+        // loaded the firmware, possibly without completing the bring-up.
         const char* why = nullptr;
+        const uint32_t alive = d.read(d.regs.psp + 81);
+        const bool resident = alive && alive != UINT32_MAX;
         d.floor = firmware_floor;
-        if (!load_firmware(d, chip.firmware, why)) return why;
+        if (resident && !firmware_resident(d)) return "unknown resident firmware";
+        if (!resident && !load_firmware(d, chip.firmware, d.cp_starts, why)) return why;
+        if ((why = smu_start(d, usable, d.smu))) return why;
+        d.gc_on = true;
+        // The autoload may complete during the SMU start. RS64 start addresses
+        // are configured once per firmware load, by the instance completing it.
+        fresh = !resident || !(d.read(d.regs.rlc_boot) & 0x80000000);
+        if (fresh && resident && !read_firmware(d, chip.firmware, d.cp_starts, why)) return why;
         if (!d.wait(d.regs.rlc_boot, 0x80000000, 0x80000000, 2000000) || !d.wait(d.regs.cp_stat, ~0u, 0, 2000000))
             return "RLC autoload timeout";
+        if ((d.read(d.regs.mec_cntl) & d.regs.mec_halted) != d.regs.mec_halted || d.read(d.regs.cp_stat))
+            return "command processor busy";
+    } else {
+        // Never take over another driver's firmware or live command queues.
+        if ((d.read(d.regs.mec_cntl) & d.regs.mec_halted) != d.regs.mec_halted ||
+            (d.read(d.regs.me_cntl) & d.regs.me_halt) != d.regs.me_halt || d.read(d.regs.cp_stat))
+            return "command processor busy";
+        if (d.read(d.regs.rlc_boot) & 0x80000000) {
+            if (!firmware_resident(d)) return "unknown resident firmware";
+        } else {
+            const char* why = nullptr;
+            d.floor = firmware_floor;
+            if (!load_firmware(d, chip.firmware, d.cp_starts, why)) return why;
+            if (!d.wait(d.regs.rlc_boot, 0x80000000, 0x80000000, 2000000) || !d.wait(d.regs.cp_stat, ~0u, 0, 2000000))
+                return "RLC autoload timeout";
+        }
     }
     d.floor = static_cast<uint32_t>(front_end);
     d.bytes = firmware_floor;
+    if (gfx11) {
+        if (const char* why = gfx11_init(d, fresh)) return why;
+    }
     if (const char* why = attach_compute(d)) return why;
     attach_raster(d);
     // Expose only the gap between the front buffer and the lowest private

@@ -1359,7 +1359,7 @@ XE_HDRS := gpu/drivers/intel-xe/xe.h gpu/drivers/intel-xe/render_cmd.h gpu/drive
 	gpu/core/util/range_heap.h gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h gpu/core/pipe.h $(FB_DRV_H) \
 	$(ABI_HDRS) user/common/ring_client.h user/common/stop.h user/common/shm_map.h
 
-RDNA_SRCS := driver rdna_device rdna_cg rdna_queue rdna_fw rdna_pipe rdna_gfx_ring rdna_graphics_cg rdna_draw rdna_raster rdna_discovery
+RDNA_SRCS := driver rdna_device rdna_cg rdna_queue rdna_fw rdna_pipe rdna_gfx_ring rdna_graphics_cg rdna_draw rdna_raster rdna_discovery rdna_gfx11 rdna_smu
 RDNA_OBJS := $(patsubst %,$(USER_DIR)/fb_rdna_%.o,$(RDNA_SRCS))
 
 FB_DRV_OBJS := \
