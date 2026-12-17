@@ -85,6 +85,17 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
     the packed 8-byte texel.
 - **Block-compressed layout:** elements are 4x4 blocks. Linear rows and chains count blocks, and the
   T# PITCH is in texels. Chains pow2-pad level sizes in texels first, as addrlib does.
+- **Colour chain tiling (col_tiled):** as radeonsi's si_choose_tiling. Chains are 2D_TILED_THIN1
+  (tile index 14) over 16 texels each way and ARRAY_1D_TILED_THIN1 (13) below, a 2D chain starting
+  at its base alignment in the BO. 3D, 1D and chains of at most 2 rows stay linear (LINEAR_ALIGNED).
+  - The debug setting tex_2d 0 keeps new uncompressed chains linear and compressed ones 1D.
+  - Levels are render targets: CB_COLOR_BASE at the level start, PITCH and SLICE in 8x8 tiles of
+    the level, layers as SLICE_START..SLICE_MAX, the tile index in ATTRIB; no CMASK or FMASK yet.
+  - Clears and blits of tiled levels draw. A source level is a 2D view of the chain (BASE_LEVEL,
+    BASE_ARRAY). CP DMA and the CPU handle linear rows only.
+  - Uploads write tiled levels with image_store (col_upload). Reads detile with the CPU.
+  - Window colour buffers that are shown need the DISPLAY micro tile mode, not 13 or 14; they are
+    not driver layouts yet.
 - **Texel buffers (kBuffer):** the unit's T# slot holds a V#: stride = element bytes, NUM_RECORDS =
   elements, BUF formats, view swizzle. TXF is BUFFER_LOAD_FORMAT_XYZW with IDXEN, so indices past
   NUM_RECORDS read 0. TXS returns NUM_RECORDS. max_texel_buffer is 2^27.
