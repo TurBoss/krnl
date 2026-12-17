@@ -5589,23 +5589,7 @@ void print_job_end(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* sh
         line[pos] = '\0';
         sh_print(ring, cons_fd, shm_id, shm_buf, line);
     } else if (cmd_eq(cmd, "ps")) {
-        const int32_t pfd = usr::p9_open(ring, "/proc/ps", abi::kOpenRead);
-        if (pfd >= 0) {
-            char pbuf[256];
-            const int32_t n = usr::p9_read(ring, pfd, pbuf, sizeof(pbuf) - 1);
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(pfd), 0, 0, 0, 70));
-            if (n > 0) {
-                pbuf[n] = '\0';
-                pos = 0;
-                pos = usr::append_str(line, pos, "[sh] ");
-                for (int32_t i = 0; i < n && pos + 2 < sizeof(line); ++i) {
-                    if (pbuf[i] != '\0') line[pos++] = pbuf[i];
-                }
-                line[pos++] = '\n';
-                line[pos] = '\0';
-                sh_print(ring, cons_fd, shm_id, shm_buf, line);
-            }
-        }
+        cat_path(ring, cons_fd, shm_id, shm_buf, "/proc/ps");
     } else if (cmd_eq(cmd, "bind /my/note /tmp/note")) {
         usr::bind(ring, "/my/note", "/tmp/note");
         cat_path(ring, cons_fd, shm_id, shm_buf, "/my/note");

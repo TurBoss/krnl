@@ -48,7 +48,7 @@ void test_sig_handler(uintptr_t sig) {
 uint32_t parse_proc_field(abi::IoRing& ring, const char* path, const char* key) {
     const int32_t fd = usr::p9_open(ring, path, abi::kOpenRead);
     if (fd < 0) return 0;
-    char buf[160]{};
+    char buf[512]{};
     const int32_t n = usr::p9_read(ring, fd, buf, sizeof(buf) - 1);
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 90));
     if (n <= 0) return 0;
