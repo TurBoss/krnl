@@ -154,6 +154,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_vertex_attrib_binding", kGlsl},
     {"GL_ARB_vertex_program", kGlsl, true},
     {"GL_ARB_vertex_shader", kGlsl},
+    {"GL_ARB_vertex_type_10f_11f_11f_rev", kGlsl},
     {"GL_ARB_vertex_type_2_10_10_10_rev", kGlsl},
     {"GL_EXT_abgr", kNone},
     {"GL_EXT_blend_color", kGlsl, true},

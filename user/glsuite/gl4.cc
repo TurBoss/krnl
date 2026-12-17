@@ -277,6 +277,29 @@ void mirror_clamp() {
     glBindSampler(0, 0), glDeleteSamplers(1, &s), glDeleteTextures(1, &t), glDeleteProgram(p);
 }
 
+// Colours of vertices and of the current value in one word
+void packed_floats() {
+    const auto f11 = [](float v) { int e = 15; for (; v >= 2; v /= 2) ++e; for (; v < 1; v *= 2) --e; return static_cast<GLuint>(e << 6 | static_cast<int>((v - 1) * 64)); };
+    const auto word = [&](float r, float g, float b) { return f11(r) | f11(g) << 11 | f11(b) >> 1 << 22; };
+    struct Vertex { GLfloat at[2]; GLuint tint; } v[6];
+    for (int i = 0; i < 6; ++i) v[i] = {{static_cast<GLfloat>((i % 3 & 1) * 4 - 1), static_cast<GLfloat>((i % 3 >> 1) * 4 - 1)}, i < 3 ? word(0.375f, 6.5f, 0.0625f) : word(0.25f, 1.5f, 40)};
+    const GLuint p = program("#version 130\nin vec2 at; in vec4 tint; out vec4 c; void main() { gl_Position = vec4(at, 0, 1); c = tint; }",
+                             "#version 130\nin vec4 c; out vec4 o; void main() { o = c * vec4(1, 0.125, c.w / 64, 1); }");
+    GLuint b;
+    glGenBuffers(1, &b), glBindBuffer(GL_ARRAY_BUFFER, b), glBufferData(GL_ARRAY_BUFFER, sizeof(v), v, GL_STATIC_DRAW);
+    const GLuint at = static_cast<GLuint>(glGetAttribLocation(p, "at")), tint = static_cast<GLuint>(glGetAttribLocation(p, "tint"));
+    glVertexAttribPointer(at, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), nullptr), glEnableVertexAttribArray(at), glUseProgram(p);
+    for (int k = 0; k < 4; ++k) {
+        if (k < 2) glVertexAttribPointer(tint, 3, GL_UNSIGNED_INT_10F_11F_11F_REV, GL_FALSE, sizeof(Vertex), reinterpret_cast<const void*>(sizeof(v[0].at))), glEnableVertexAttribArray(tint);
+        else glDisableVertexAttribArray(tint), glVertexAttribP3ui(tint, GL_UNSIGNED_INT_10F_11F_11F_REV, GL_FALSE, v[k & 1 ? 3 : 0].tint);
+        clear(), glDrawArrays(GL_TRIANGLES, k & 1 ? 3 : 0, 3), read();
+        if (k & 1) expect(9, 21, 0.25f, 1.5f / 8, 40.0f / 64);
+        else expect(9, 21, 0.375f, 6.5f / 8, 0.0625f / 64);
+    }
+    glVertexAttribPointer(tint, 4, GL_UNSIGNED_INT_10F_11F_11F_REV, GL_FALSE, 0, nullptr), g_ok = g_ok && glGetError() == GL_INVALID_OPERATION;
+    glDisableVertexAttribArray(at), glBindBuffer(GL_ARRAY_BUFFER, 0), glDeleteBuffers(1, &b), glDeleteProgram(p);
+}
+
 // A plane with a slope of 1/256 for each pixel, moved by 64 slopes or by the limit if that is less
 void offset_clamp(GLuint fb) {
     GLuint t, df;
@@ -595,6 +618,7 @@ void gl4_tests(void (*check)(const char* name, bool ok), bool (*skip)(const char
     run("GL_ARB_cull_distance", cull_distances);
     run("GL_ARB_texture_mirror_clamp_to_edge", mirror_clamp);
     run("GL_ARB_polygon_offset_clamp", [&] { offset_clamp(fb); });
+    run("GL_ARB_vertex_type_10f_11f_11f_rev", packed_floats);
     run("GL_ARB_sample_shading", [&] { sample_shading(fb); });
     run("GL_ARB_viewport_array", [&] { viewports(fb); });
     run("GL_AMD_vertex_shader_viewport_index", [&] { vertex_layers(fb); });
