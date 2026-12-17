@@ -284,7 +284,7 @@ int takes_long() {
     if (!begin() || !a.open()) return 1;
     a.right("before");
     const uint64_t t = ms();
-    VkResult r = a.draw(0, 1000, false, 3000000000u);
+    VkResult r = a.draw(0, 1000, false, 1u << 24); // the most instances the server takes
     if (r == VK_SUCCESS) r = a.wait();
     const uint64_t took = ms() - t;
     printf("%s: result %d after %lu ms\n", who, r, static_cast<unsigned long>(took));

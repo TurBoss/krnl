@@ -393,8 +393,10 @@ A reset takes all queued work of an engine, also that of other clients. Each cli
 - Work that makes progress without end is stopped, too: on Intel one request has 10 s (`intel-common/hang.h`).
 - After three guilty resets (`kMaxGuilty`) the server refuses all commands of that process with `kErrReset` and reports
   `kResetGpuDown` to it: a new Vulkan device fails with `VK_ERROR_DEVICE_LOST`, a GL context with reset notification is lost.
-  Closing the device does not help, the count stays until the process ends. A child process starts at 0, and work of a
-  process that has closed the device before the reset is not counted. Requests shared by several clients count for none.
+  Closing the device does not help, the count stays until the process ends. Requests shared by several clients count for none.
+- Known limit: a child process starts at 0, and work of a process that has ended or closed the device before the reset is not
+  counted. A program that wants to do harm can still take the GPU for 10 s at a time. GPU time would have to be shared out
+  fairly between processes; more counting does not solve it.
 - A command that the server only refuses loses nothing: libvk returns `VK_ERROR_UNKNOWN` for that call and the device
   lives on. What a driver cannot do has to show in the limits, features and format properties before.
 
