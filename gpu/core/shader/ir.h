@@ -154,6 +154,7 @@ struct Inst {
     int8_t offset[3] = {};                 // constant texel offsets of Tex/Txb/Txl/Txd/Txf, kMinTexelOffset..kMaxTexelOffset
     Dst dst;                               // stores: kNone with the components to store in mask
     Src src[3];
+    bool exact = false; // float result neither contracted nor reassociated (GLSL precise / invariant)
 };
 bool has_tex_offset(const Inst& i);
 
@@ -383,7 +384,7 @@ bool deserialize(const uint8_t* p, size_t n, Module& m, const char** err = nullp
 // Wire format version: derived from the text of every serialized enum (names, order, op sources and classes),
 // so inserting, reordering or renaming any of them changes it without a manual bump. kWireLayout is the
 // record layout of serialize() and must change with it. Clients and gpu-srv built apart refuse each other.
-constexpr uint32_t kWireLayout = 7;
+constexpr uint32_t kWireLayout = 8; // 8: Inst::exact in bit 1 of the dst.sat byte
 constexpr uint32_t wire_hash(const char* s, uint32_t h) {
     for (; *s; ++s) h = (h ^ static_cast<uint8_t>(*s)) * 16777619u; // FNV-1a
     return (h ^ 0x2cu) * 16777619u;
@@ -391,8 +392,8 @@ constexpr uint32_t wire_hash(const char* s, uint32_t h) {
 #define GPU_SHADER_STR(...) #__VA_ARGS__
 #define GPU_SHADER_XSTR(...) GPU_SHADER_STR(__VA_ARGS__)
 #define GPU_SHADER_OP_TEXT(n, s, c) n s c;
-constexpr uint32_t kWireVersion =
-    wire_hash(GPU_SHADER_XSTR(GPU_SHADER_OPS(GPU_SHADER_OP_TEXT)),
+constexpr uint32_t wire_version(uint32_t layout) {
+    return wire_hash(GPU_SHADER_XSTR(GPU_SHADER_OPS(GPU_SHADER_OP_TEXT)),
               wire_hash(GPU_SHADER_XSTR(GPU_SHADER_TEX_TARGETS),
                         wire_hash(GPU_SHADER_XSTR(GPU_SHADER_SEMS),
                                   wire_hash(GPU_SHADER_XSTR(GPU_SHADER_FILES),
@@ -403,7 +404,10 @@ constexpr uint32_t kWireVersion =
                                                                           wire_hash(GPU_SHADER_XSTR(GPU_SHADER_ATOMS),
                                                                           wire_hash(GPU_SHADER_XSTR(GPU_SHADER_DOMAINS),
                                                                           wire_hash(GPU_SHADER_XSTR(GPU_SHADER_SPACINGS),
-                                                                                    2166136261u ^ kWireLayout)))))))))));
+                                                                                    2166136261u ^ layout)))))))))));
+}
+constexpr uint32_t kWireVersion = wire_version(kWireLayout);
+constexpr uint32_t kWireVersionPrev = wire_version(7); // records of layout 7 (exact false) still deserialize
 #undef GPU_SHADER_OP_TEXT
 
 // Human-readable listing for debugging; returns bytes written excluding NUL (truncates).
