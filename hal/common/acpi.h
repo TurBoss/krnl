@@ -509,6 +509,33 @@ inline uint64_t acpi_find_rsdp_bios() {
     return 0;
 }
 
+// Calls f(address, length) for the RSDP and every table it leads to.
+template <typename F>
+void acpi_each_table(uint64_t rsdp_pa, uint64_t max_phys, F&& f) {
+    const auto at = [](uint64_t pa) { return reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(pa)); };
+    const auto table = [&](uint64_t pa) -> uint32_t {
+        if (pa == 0 || pa >= max_phys || max_phys - pa < 36u) return 0;
+        const uint32_t len = acpi_detail::rd32(at(pa) + 4u);
+        if (len > max_phys - pa) return 0;
+        f(pa, len);
+        return len;
+    };
+    if (rsdp_pa == 0 || rsdp_pa >= max_phys || max_phys - rsdp_pa < 36u) return;
+    const uint8_t* rsdp = at(rsdp_pa);
+    f(rsdp_pa, 36u);
+    for (uint32_t wide = 0; wide < (rsdp[15u] >= 2u ? 2u : 1u); ++wide) { // RSDT, XSDT
+        const uint64_t root = wide ? acpi_detail::rd64(rsdp + 24u) : acpi_detail::rd32(rsdp + 16u);
+        const uint32_t len = table(root), step = wide ? 8u : 4u;
+        for (uint32_t off = 36u; off + step <= len && len <= 65536u; off += step) {
+            const uint64_t pa = wide ? acpi_detail::rd64(at(root) + off) : acpi_detail::rd32(at(root) + off);
+            const uint32_t size = table(pa);
+            if (size < 44u || !acpi_detail::sig_eq(at(pa), "FACP")) continue;
+            (void)table(acpi_detail::rd32(at(pa) + 36u)), (void)table(acpi_detail::rd32(at(pa) + 40u)); // FACS, DSDT
+            if (size >= 148u) (void)table(acpi_detail::rd64(at(pa) + 132u)), (void)table(acpi_detail::rd64(at(pa) + 140u));
+        }
+    }
+}
+
 // Parses ACPI RSDP -> XSDT/RSDT -> MADT/FADT/MCFG/HPET + DSDT AML into `out`.
 inline bool acpi_parse_tables(uint64_t rsdp_pa, uint64_t max_phys, AcpiInfo& out) {
     out = AcpiInfo{};

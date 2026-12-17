@@ -122,6 +122,15 @@ struct EfiMemoryDescriptor {
     uint64_t physical_start, virtual_start, number_of_pages, attribute;
 };
 
+alignas(16) uint8_t g_efi_mmap_buf[131072];
+uint64_t g_efi_mmap_size = 0, g_efi_mmap_desc = 0;
+
+template <typename F>
+void each_efi_range(F&& f) {
+    for (uint64_t off = 0; g_efi_mmap_desc != 0 && off + g_efi_mmap_desc <= g_efi_mmap_size; off += g_efi_mmap_desc)
+        f(*reinterpret_cast<EfiMemoryDescriptor*>(g_efi_mmap_buf + off));
+}
+
 constexpr uint16_t kCom1 = 0x3F8;
 constexpr uint16_t kPic1Cmd = 0x20, kPic1Data = 0x21;
 constexpr uint16_t kPic2Cmd = 0xA0, kPic2Data = 0xA1;
@@ -438,8 +447,11 @@ struct PageFmt {
     }
 };
 
+bool g_giant_pages = false;
+
 // The first 64 GiB above kDirectBase share the identity map's entries.
 void map_all_ram(bool has_1g) {
+    g_giant_pages = has_1g;
     g_mem.clip(kDirectMax);
     for (uint64_t g = 0; g < (kIdentityMax >> 30); ++g) g_direct_pdpt[g] = g_kern_pdpt[g];
     g_kern_pml4[256] = PageFmt{has_1g}.table(reinterpret_cast<uint64_t>(&g_direct_pdpt[0]));
@@ -1352,10 +1364,30 @@ void ipi_send(hal::CpuId target_cpu) {
 }
 
 bool g_rdmsr_fixup_ok = false;
-uint32_t g_vtd_units = 0, g_vtd_stopped = 0;
+uint32_t g_vtd_units = 0, g_vtd_stopped = 0, g_vtd_unreachable = 0;
+bool g_boot_services_taken = false;
+
+// Where the memory went that the kernel does not get.
+void report_efi_memory(hal::Report& r) {
+    static constexpr const char* kNames[] = {"reserved", "loader code", "loader data", "boot services code", "boot services data",
+                                             "runtime services code", "runtime services data", "free", "unusable", "acpi tables",
+                                             "acpi nvs", "mmio", "mmio ports", "pal code", "persistent", "unaccepted"};
+    constexpr uint32_t kTypes = sizeof(kNames) / sizeof(kNames[0]);
+    for (uint32_t t = 0; t <= kTypes; ++t) { // the last: types of the vendor
+        uint64_t pages = 0;
+        uint32_t ranges = 0;
+        each_efi_range([&](const EfiMemoryDescriptor& d) {
+            if ((d.type < kTypes ? d.type : kTypes) == t) pages += d.number_of_pages, ++ranges;
+        });
+        const bool large = pages >= (1ULL << 18); // 1 GiB
+        if (ranges) r.s("[efi] memory ").s(t < kTypes ? kNames[t] : "others").s(": ").u(static_cast<uint32_t>(large ? pages >> 8 : pages * 4u)).s(large ? " MiB" : " KiB").s(" in ").u(ranges).s(ranges == 1u ? " range\n" : " ranges\n");
+    }
+}
 
 void boot_report(void (*put)(const char* s, size_t len)) {
     hal::Report r{put};
+    report_efi_memory(r);
+    if (g_boot_efi) r.s("[efi] boot services memory ").s(g_boot_services_taken ? "taken\n" : "left alone\n");
     if (g_acpi_lapic_addr != 0) {
         r.s("[acpi] madt cpus=").u(g_cpu.count()).s(" lapic=").x(g_acpi_lapic_addr).s(" ioapic=").x(g_ioapic_base).s(" ioapics=").u(g_ioapic.count()).s(" lines=").u(g_ioapic.lines());
         r.s(" iso0=").u(g_acpi.iso_gsi[0]);
@@ -1435,8 +1467,6 @@ bool idle_state_add(const hal::IdleStateSpec& spec) { return g_idle.add_firmware
     halt();
 }
 
-alignas(16) uint8_t g_efi_mmap_buf[131072];
-uint64_t g_efi_mmap_size = 0, g_efi_mmap_desc = 0;
 // Kernel command line, bounded like the Linux boot protocol cmdline_size of the bzImage header.
 char g_cmdline[256]{};
 
@@ -1599,6 +1629,41 @@ void probe_efi_uga(EfiSystemTable* st) {
     g_fb_source = "uga";
 }
 
+enum EfiMemoryType : uint32_t { kEfiReserved = 0, kEfiBootCode = 3, kEfiBootData = 4, kEfiFree = 7 };
+
+// Calls f(base, end) for the free memory, or that of the boot services, between 1 MiB and the end of the direct map.
+template <typename F>
+void each_efi_ram(bool boot_services, F&& f) {
+    each_efi_range([&](const EfiMemoryDescriptor& d) {
+        if (boot_services ? d.type != kEfiBootCode && d.type != kEfiBootData : d.type != kEfiFree) return;
+        const uint64_t base = d.physical_start > 0x100000u ? d.physical_start : 0x100000u;
+        const uint64_t last = d.physical_start + d.number_of_pages * 4096u, end = last < kDirectMax ? last : kDirectMax;
+        if (base < end) f(base, end);
+    });
+}
+
+// Ranges of the boot services that hold something still in use stay as they are.
+void keep_boot_services_range(uint64_t pa, uint64_t len) {
+    each_efi_range([&](EfiMemoryDescriptor& d) {
+        if ((d.type == kEfiBootCode || d.type == kEfiBootData) && pa < d.physical_start + d.number_of_pages * 4096u && d.physical_start < pa + len)
+            d.type = kEfiReserved;
+    });
+}
+
+// The firmware's page tables, stack, GDT and IDT are in this memory, and the loop in which the other CPUs wait.
+void take_boot_services_memory() {
+    if (!g_boot_efi || hal::cmdline_has(g_cmdline, "efi=keep")) return;
+    if (!g_lapic.active() || g_unreachable_cpus != 0 || g_vtd_unreachable != 0) return;
+    init_secondary_cpus();
+    g_boot_services_taken = true;
+    const PageFmt fmt{g_giant_pages};
+    const uint64_t mapped = (g_giant_pages ? kIdentityMax : g_kernel_identity_limit) >> 30;
+    each_efi_ram(true, [&](uint64_t base, uint64_t end) {
+        const uint64_t to = hal::map_direct_range(g_mem, &g_kern_pml4[256], base, end, mapped, 1ULL << 32, fmt);
+        if (to > base) g_mem.add(base, to - base);
+    });
+}
+
 void exit_uefi_boot_services(EfiHandle image_handle, EfiSystemTable* st) {
     EfiBootServices* bs = st->boot_services;
     EfiStatus last_mm_rc = 0, last_ebs_rc = 0;
@@ -1614,29 +1679,9 @@ void exit_uefi_boot_services(EfiHandle image_handle, EfiSystemTable* st) {
                 g_efi_mmap_size = map_size;
                 g_efi_mmap_desc = desc_size;
                 g_mem.clear();
-                // Pass 1: collect < 4 GiB conventional RAM first so DMA & AP trampoline stay < 4 GiB.
-                for (uint64_t off = 0;
-                     desc_size > 0 && off + desc_size <= map_size;
-                     off += desc_size) {
-                    const auto* d = reinterpret_cast<const EfiMemoryDescriptor*>(g_efi_mmap_buf + off);
-                    if (d->type == 7 && d->number_of_pages > 0 &&
-                        d->physical_start >= 0x100000ULL && d->physical_start < 0x100000000ULL) {
-                        uint64_t sz = d->number_of_pages * 4096ULL;
-                        if (d->physical_start + sz > 0x100000000ULL) sz = 0x100000000ULL - d->physical_start;
-                        g_mem.add(d->physical_start, sz);
-                    }
-                }
-                // Pass 2: record > 4 GiB conventional RAM (clipped to the direct map later).
-                for (uint64_t off = 0;
-                     desc_size > 0 && off + desc_size <= map_size;
-                     off += desc_size) {
-                    const auto* d = reinterpret_cast<const EfiMemoryDescriptor*>(g_efi_mmap_buf + off);
-                    if (d->type == 7 && d->number_of_pages > 0 &&
-                        d->physical_start >= 0x100000000ULL && d->physical_start < kDirectMax) {
-                        uint64_t sz = d->number_of_pages * 4096ULL;
-                        g_mem.add(d->physical_start, sz);
-                    }
-                }
+                each_efi_ram(false, [](uint64_t base, uint64_t end) { g_mem.add(base, end - base); });
+                hal::acpi_each_table(g_acpi.rsdp, kIdentityMax, keep_boot_services_range);
+                if (g_gop_fb_phys != 0) keep_boot_services_range(g_gop_fb_phys, uint64_t{g_gop_fb_pitch} * g_gop_fb_h);
                 return;
             }
         }
@@ -2056,7 +2101,8 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
     }
     hal::x86::vtd_units(g_acpi.dmar, g_acpi.dmar_len, [](uint64_t base) {
         ++g_vtd_units;
-        if (base < 0x100000000ULL && hal::x86::vtd_disable(base)) ++g_vtd_stopped;
+        if (base >= 0x100000000ULL) ++g_vtd_unreachable;
+        else if (hal::x86::vtd_disable(base)) ++g_vtd_stopped;
     });
     init_hpet();
     if (!g_hpet.active) calibrate_tsc();
@@ -2076,6 +2122,7 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
     g_gs_base_ready = true;
     init_cpu_records();
     init_ioapic();
+    take_boot_services_memory();
 
     const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);
 

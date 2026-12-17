@@ -179,6 +179,19 @@ the margin for the first time can still be killed.
   once its working layout is established, and they are bounded by its window
   (x86: 2.75 GiB window -> at most 704 PT pages).
 
+### Memory of the UEFI firmware (x86_64)
+
+The boot log has a line for each type of the UEFI memory map (`[efi] memory ...`). The kernel gets the free ranges
+at once and those of the boot services (43 MiB with OVMF, at every RAM size) later, in `take_boot_services_memory()`:
+the firmware's page tables, stack, GDT, IDT and the wait loop of the other CPUs are in there. By then the kernel runs
+on its own ones, and an INIT has taken the other CPUs out of that loop. Before that, page tables come from free ranges
+only. Never taken are the first MiB, ranges that hold an ACPI table or the framebuffer, and the memory of the loader
+and the runtime services.
+
+All of it is left alone when a CPU or a VT-d unit cannot be reached, without a local APIC, or with the boot option
+`efi=keep`. The option is for firmware whose drivers go on with DMA after `ExitBootServices()`, against the UEFI
+specification: their buffers are in this memory, and nothing here stops such a device.
+
 ## Remaining limits
 
 | Limit | Where | Effect |
