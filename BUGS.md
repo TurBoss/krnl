@@ -33,10 +33,6 @@ Severity: **C** = critical (reachable from an unprivileged task), **H** = high,
   without an error, and its draws or dispatches fail with a line in the driver's log. The link should fail with that text in
   the info log (GL 4.6 section 7.3). Idea: compile at link time through a request that returns the result and the message.
   Variants that depend on later state can still fail at the draw.
-- **Linear buffers while the GPU is lost**: `DrmOp::kReadPixels` of a buffer in rows reads its memory with the CPU and reports
-  success while `FbDev::hw_lost` is set, although draws to it may be lost. Buffers in a layout of the driver are refused. The
-  client learns of the loss only from `kResetStatus` and its next GPU command. gpu-srv should refuse the read with
-  `kErrReset` when the buffer had unfinished work at the loss.
 
 ---
 
