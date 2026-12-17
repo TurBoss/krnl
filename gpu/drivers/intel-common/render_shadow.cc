@@ -574,6 +574,11 @@ void shadows_gpu_wrote(Device& d, const P::Mem& m) {
         if (s->src_valid && overlaps(s->src, m)) s->shadow_valid = false;
 }
 
+void shadow_drawn(Device& d, const HwSurf& target) {
+    for (Shadow* s : d.r3d->shadows)
+        if (s->mem.gtt == target.addr) s->shadow_valid = true, s->src_valid = false;
+}
+
 void stencil_wrote(Device& d, const P::Mem& m) {
     if (const HwCaps& hw = hw_caps(d); kStencilW && (!hw.zs_combined || hw.zs_apart)) shadows_gpu_wrote(d, m);
 }

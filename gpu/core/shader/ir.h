@@ -90,7 +90,9 @@ struct Dst {
     X(Emit, 0, kCtl) X(EndPrim, 0, kCtl)                                                                               \
     /* fragment shaders, s0 = an input: its value at the centroid, at sample s1.x (i32), or at the offset s1.xy (f32) */  \
     /* from the pixel centre along the axes of kFragCoord; flat inputs keep their value */                             \
-    X(InterpC, 1, kF) X(InterpS, 2, kF) X(InterpO, 2, kF)
+    X(InterpC, 1, kF) X(InterpS, 2, kF) X(InterpO, 2, kF)                                                              \
+    /* bool: s0.x is not 0 in this or another invocation that runs together with it and executes the instruction */    \
+    X(VoteAny, 1, kI)
 
 enum class Op : uint8_t {
 #define GPU_SHADER_OP_ENUM(n, s, c) k##n,
@@ -154,6 +156,7 @@ struct Inst {
     int8_t offset[3] = {};                 // constant texel offsets of Tex/Txb/Txl/Txd/Txf, kMinTexelOffset..kMaxTexelOffset
     Dst dst;                               // stores: kNone with the components to store in mask
     Src src[3];
+    bool exact = false; // float result neither contracted nor reassociated (GLSL precise / invariant)
 };
 bool has_tex_offset(const Inst& i);
 
@@ -191,7 +194,8 @@ bool has_tex_offset(const Inst& i);
     kTessOuter,  /* TCS output / TES input: outer levels; a patch with one <= 0 or NaN that its domain uses is dropped */ \
     kTessInner,  /* TCS output / TES input: inner levels in .xy */                                                     \
     kTessCoord,  /* TES input: position in the domain in .xyz (u, v, and w = 1 - u - v for triangles, else 0) */       \
-    kPatchVertices /* TCS / TES input: i32 in .x, vertices of the input patch */
+    kPatchVertices, /* TCS / TES input: i32 in .x, vertices of the input patch */                                      \
+    kHelper      /* FS input: bool in .x, an invocation only for derivatives of its neighbours */
 enum class Sem : uint8_t { GPU_SHADER_SEMS };
 
 #define GPU_SHADER_INTERPS kSmooth, kFlat, kNoPerspective
@@ -383,7 +387,7 @@ bool deserialize(const uint8_t* p, size_t n, Module& m, const char** err = nullp
 // Wire format version: derived from the text of every serialized enum (names, order, op sources and classes),
 // so inserting, reordering or renaming any of them changes it without a manual bump. kWireLayout is the
 // record layout of serialize() and must change with it. Clients and gpu-srv built apart refuse each other.
-constexpr uint32_t kWireLayout = 7;
+constexpr uint32_t kWireLayout = 8; // 8: Inst::exact in bit 1 of the dst.sat byte
 constexpr uint32_t wire_hash(const char* s, uint32_t h) {
     for (; *s; ++s) h = (h ^ static_cast<uint8_t>(*s)) * 16777619u; // FNV-1a
     return (h ^ 0x2cu) * 16777619u;
@@ -391,8 +395,8 @@ constexpr uint32_t wire_hash(const char* s, uint32_t h) {
 #define GPU_SHADER_STR(...) #__VA_ARGS__
 #define GPU_SHADER_XSTR(...) GPU_SHADER_STR(__VA_ARGS__)
 #define GPU_SHADER_OP_TEXT(n, s, c) n s c;
-constexpr uint32_t kWireVersion =
-    wire_hash(GPU_SHADER_XSTR(GPU_SHADER_OPS(GPU_SHADER_OP_TEXT)),
+constexpr uint32_t wire_version(uint32_t layout) {
+    return wire_hash(GPU_SHADER_XSTR(GPU_SHADER_OPS(GPU_SHADER_OP_TEXT)),
               wire_hash(GPU_SHADER_XSTR(GPU_SHADER_TEX_TARGETS),
                         wire_hash(GPU_SHADER_XSTR(GPU_SHADER_SEMS),
                                   wire_hash(GPU_SHADER_XSTR(GPU_SHADER_FILES),
@@ -403,7 +407,10 @@ constexpr uint32_t kWireVersion =
                                                                           wire_hash(GPU_SHADER_XSTR(GPU_SHADER_ATOMS),
                                                                           wire_hash(GPU_SHADER_XSTR(GPU_SHADER_DOMAINS),
                                                                           wire_hash(GPU_SHADER_XSTR(GPU_SHADER_SPACINGS),
-                                                                                    2166136261u ^ kWireLayout)))))))))));
+                                                                                    2166136261u ^ layout)))))))))));
+}
+constexpr uint32_t kWireVersion = wire_version(kWireLayout);
+constexpr uint32_t kWireVersionPrev = wire_version(7); // records of layout 7 (exact false) still deserialize
 #undef GPU_SHADER_OP_TEXT
 
 // Human-readable listing for debugging; returns bytes written excluding NUL (truncates).

@@ -350,6 +350,7 @@ void emit_raster(Pb& pb, const P::Raster& rs) {
     pb.imm(k3d, 0x2600, 0);
     pb.sq(k3d, 0x13a8, (f & abi::kPipeRsClampFragColor) ? 0x11111111u : 0u); // FRAG_COLOR_CLAMP_EN (nvc0_state.c)
     pb.imm(k3d, 0x1534, 0);
+    pb.imm(k3d, 0x037c, (f & abi::kPipeRsDiscard) ? 0 : 1); // RASTERIZE_ENABLE
     const bool smooth = f & abi::kPipeRsLineSmooth;
     pb.imm(k3d, 0x1570, smooth ? 1 : 0);
     pb.sq(k3d, smooth ? 0x13b0 : 0x13b4, fu(rs.line_width));
@@ -1236,6 +1237,7 @@ void pipe_leave(Device& d, Pb& pb) {
     pb.sq(k3d, 0x1510, 0);
     pb.sq(k3d, 0x1604, 0);
     pb.sq(k3d, 0x0210, 0);
+    pb.sq(k3d, 0x037c, 1);
     for (uint32_t i = 1; i < 32; ++i) pb.sq(k3d, 0x1c00 + i * 0x10, 0);
     const uint64_t cbva = a.cb.va();
     pb.sq(k3d, 0x2380, cb::kSize, hi(cbva), lo(cbva));
@@ -1268,6 +1270,7 @@ void pipe_caps(FbDev*, abi::PipeCaps& c) {
     c.max_aniso = 16; // TSC MAX_ANISOTROPY up to 16 (make_tsc)
     c.features2 = abi::kPipeFeat2MirrorClamp; // TSC MIRROR_ONCE_CLAMP_TO_EDGE (make_tsc, Mesa nvc0)
     c.features2 |= abi::kPipeFeat2DepthBounds | abi::kPipeFeat2PipelineStats; // Mesa nvc0: depth_bounds_test, PIPELINE_STATISTICS
+    c.features2 |= abi::kPipeFeat2FineDerivatives | abi::kPipeFeat2TargetReads;
     c.samples_bits = 32; // per report; intervals sum in 64 bits
     c.point_size_gran = c.line_width_gran = fu(0.1f);
 }

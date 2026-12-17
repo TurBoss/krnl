@@ -159,7 +159,6 @@ private:
     void mul_word(Opnd d, Opnd a, Opnd w);
     void imul(Opnd d, Opnd a, Opnd b);
     void idiv(Opnd d, Opnd a, Opnd b, bool sign, bool rem);
-    void f2int(Opnd d, Opnd x, bool sign);
     void quad_diff(Opnd d, Opnd s, uint32_t from, uint32_t to, bool sat);
     void alu(const gpu::shader::Inst& in, uint32_t c, Opnd d);
     void inst(const gpu::shader::Inst& in);
@@ -179,6 +178,7 @@ private:
     bool int_texture(uint32_t unit) const;
     void cube_coord(Opnd c[3]);
     void kill(const gpu::shader::Inst& in);
+    Opnd vote(const gpu::shader::Inst& in); // the same in all channels
     Opnd payload(uint32_t grfs, bool last = false);
     void msg_mov(Opnd msg, uint32_t k, Opnd v); // value at GRF k of a payload
     void msg_header(Opnd msg, Opnd v);

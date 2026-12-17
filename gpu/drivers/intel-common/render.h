@@ -40,6 +40,7 @@ struct HwCaps {
     bool gfx_stores = false;     // graphics stages write storage buffers, read and write images
     bool sample_shading = false; // eu::CgOptions::per_sample and what else programs take from single samples
     bool bptc = false;           // BC6H and BC7 textures
+    bool etc2 = false;           // ETC2 and EAC textures
     bool multi_viewport = false; // several viewports, vertex shaders write the layer and viewport index
     uint32_t cs_threads = eu::kMaxCsThreads; // most of a workgroup
     bool cs_indirect = true;     // the GPU reads the counts of indirect dispatches
@@ -510,6 +511,8 @@ Shadow* tiled_newer(Device& d, uint64_t vram, uint32_t pitch, uint32_t bytes);
 bool vram_reclaim(Device& d); // gives a surface copy's memory back to gpu-srv
 void shadows_free(Device& d, const gpu::pipe::Mem& m);                // the linear range no longer exists
 void shadows_gpu_wrote(Device& d, const gpu::pipe::Mem& m);           // linear range written by the GPU
+// A target that is a shadow has the newest texels, also after the draw sampled them from the linear range
+void shadow_drawn(Device& d, const HwSurf& target);
 void stencil_wrote(Device& d, const gpu::pipe::Mem& m);               // in the driver's layout, also by draws
 bool before_gpu_read(Device& d, const gpu::pipe::Mem& m);             // linear range read by the GPU next
 bool before_gpu_write(Device& d, const gpu::pipe::Mem& m);            // ... written next (partially)

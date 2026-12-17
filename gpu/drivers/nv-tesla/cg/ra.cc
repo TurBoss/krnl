@@ -217,8 +217,14 @@ const char* Ra::scan(Vec<uint32_t>& spill, uint32_t& top) {
             const uint32_t pr = L_.vregs[pv].fixed >= 0 ? uint32_t(L_.vregs[pv].fixed) : phys_[pv];
             if (pr < max_ && fits(pr)) found = pr;
         }
-        for (uint32_t b = 0; b + sz <= max_ && found == kNone; b += al)
-            if (fits(b)) found = b;
+        // scalars and pairs fill partly used aligned quads below the top first: whole quads stay free for tuples
+        const bool by_partner = found != kNone;
+        for (uint32_t b = 0, best = 0; !by_partner && b + sz <= max_ && (found == kNone || sz < 3); b += al) {
+            if (!fits(b)) continue;
+            uint32_t score = 1 + (b + sz <= top ? 8 : 0);
+            for (uint32_t r = b & ~3u; r < (b & ~3u) + 4 && r < max_ && sz < 3; ++r) score += (r < b || r >= b + sz) && busy(r, x.start);
+            if (found == kNone || score > best) best = score, found = b;
+        }
         if (found == kNone) {
             // Window whose spillable scalar occupants end last (spill everywhere frees them for good)
             uint32_t best_end = 0;

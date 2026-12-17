@@ -361,6 +361,29 @@ The failures, from the logs of that run unless stated:
 Haswell passes 140 tests that are skipped here. 54 ask for `GL_ARB_texture_cube_map_array`, 80 for 6 or 8 samples, and
 `blit-mismatched-samples` for more than one sample count. 5 print no reason, by name they want 8 samples.
 
+## Votes, helper invocations, derivatives, own targets and exchanges
+
+`caps_hook()` reports these for every Intel chip. Checked for Haswell and Sandy Bridge against the PRM, the compiler in the EU
+simulator and the batches of host tests, not yet on hardware.
+
+- `kPipeFeat2GroupVote`: a thread is the group. That is 8 or 16 pixels or work items, 8 vertices on Sandy Bridge, and the two
+  vertices or primitives of a SIMD4x2 thread on Haswell.
+- `kPipeFeat2HelperInput`: R1.7 of the pixel payload has the mask of the lit pixels, with a copy in bits 15:0 that kills may
+  change (Haswell PRM, 3D-Media-GPGPU Engine, page 622; Sandy Bridge PRM, volume 2 part 1, page 342).
+- `kPipeFeat2FineDerivatives`: one `Align16` add whose swizzles take both operands from the pixel's own row or column. Sandy
+  Bridge does it for 8 pixels at a time.
+- `kPipeFeat2FloatExchange`: images are raw buffers here, so there is no surface format that limits atomics, and the surface that
+  samples the same texture keeps its own.
+- `kPipeFeat2TargetReads`: a draw that reads a range which open draws write starts a batch. The fence behind a batch flushes
+  colour and depth, and the next one starts by invalidating the texture cache (`emit_fence()`, `emit_invalidate()`). Depth with a
+  hierarchical buffer is resolved before it is sampled.
+  - With a shadow in between (all of Sandy Bridge, linear textures on Haswell) the texture makes the shadow of its own target
+    write back its texels. The draw then goes into the shadow again, which `shadow_drawn()` notes. Without that the linear
+    texels counted as current, and what depth, layered and mipmapped targets had got from the draw was lost.
+  - Stencil in one buffer with depth counts as a write to the depth buffer.
+- Conversions to integers round toward zero, saturate and make 0 of NaN in one move (Sandy Bridge PRM, volume 4 part 2, 4.4.1;
+  the same table in the Haswell PRM, Type Conversion).
+
 ## Native layouts of Haswell
 
 Textures and depth buffers exist once, in the layout of the hardware (`HwCaps::native_layout`, `render_native.cc`). There is no

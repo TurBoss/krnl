@@ -498,10 +498,13 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice physicalDevice, c
 
 VKAPI_ATTR void VKAPI_CALL vkDestroyDevice(VkDevice device, const VkAllocationCallbacks* pAllocator) {
     if (!device) return;
-    queue_drop(device->queue);
-    batches_release(*device);
-    cs_flush(*device);
-    gem_close(*device, device->scratch);
+    {
+        Guard g(device->lock); // every other use of the device has returned, as Vulkan requires
+        queue_drop(device->queue);
+        batches_release(*device);
+        cs_flush(*device);
+        gem_close(*device, device->scratch);
+    }
     destroy(pick(device, pAllocator), device);
 }
 
@@ -510,17 +513,24 @@ VKAPI_ATTR void VKAPI_CALL vkGetDeviceQueue(VkDevice device, uint32_t, uint32_t,
 namespace vki {
 
 // Host tests link no transport: a pause loop stands in for the sleep.
+__attribute__((weak)) void lock_wait(volatile uint32_t* w, uint32_t v) {
+    for (uint32_t i = 0; i < 1000u && __atomic_load_n(w, __ATOMIC_RELAXED) == v; ++i) {
+    }
+}
+__attribute__((weak)) void lock_wake(volatile uint32_t*) {}
+
 __attribute__((weak)) void host_sleep_ms(uint32_t ms) {
     for (uint32_t i = 0; i < ms * 1000u; ++i) __asm__ volatile("" ::: "memory");
 }
 
 __attribute__((weak)) uint64_t host_now_us() {
     static uint64_t t;
-    return t += 10;
+    return __atomic_add_fetch(&t, 10u, __ATOMIC_RELAXED);
 }
 
+// The caller holds the device lock; other threads get it between polls
 VkResult queue_wait(VkDevice_T& d, bool (*done)(VkDevice_T&, const void*), const void* ctx, uint64_t timeout_ns) {
-    for (PollWait w;; w.pause()) {
+    for (PollWait w;; d.lock.unlock(), w.pause(), d.lock.lock()) {
         queue_pump(d.queue);
         batches_poll(d, timeout_ns == ~uint64_t{0});
         if (d.cs.lost) return VK_ERROR_DEVICE_LOST;
@@ -541,6 +551,7 @@ bool queue_idle(VkDevice_T& d, const void*) {
 
 // Waits for queued work; a queue stopped at an unset event resumes once another thread sets it.
 VKAPI_ATTR VkResult VKAPI_CALL vkQueueWaitIdle(VkQueue queue) {
+    Guard g(queue->dev->lock);
     VkDevice_T& d = *queue->dev;
     const uint32_t errors = d.cs.errors;
     queue_wait(d, queue_idle, nullptr, ~uint64_t{0});
@@ -554,6 +565,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkDeviceWaitIdle(VkDevice device) { return vkQueu
 
 VKAPI_ATTR VkResult VKAPI_CALL vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo* ai,
                                                 const VkAllocationCallbacks* pAllocator, VkDeviceMemory* pMemory) {
+    Guard g(device->lock);
     if (ai->memoryTypeIndex >= kMemTypes) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     const uint64_t host_max = device->phys->inst->conn.host_bytes;
     const uint64_t most = ai->memoryTypeIndex == 1 ? (host_max < ~uint32_t{0} ? host_max : ~uint32_t{0}) : 256u << 20;
@@ -572,14 +584,16 @@ VKAPI_ATTR VkResult VKAPI_CALL vkAllocateMemory(VkDevice device, const VkMemoryA
 }
 
 VKAPI_ATTR void VKAPI_CALL vkFreeMemory(VkDevice device, VkDeviceMemory memory, const VkAllocationCallbacks* pAllocator) {
+    Guard g(device->lock);
     Memory* m = VKO(Memory, memory);
     if (!m) return;
     mem_release(*device, *m);
     destroy(pick(device, pAllocator), m);
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL vkMapMemory(VkDevice, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize,
+VKAPI_ATTR VkResult VKAPI_CALL vkMapMemory(VkDevice device, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize,
                                            VkMemoryMapFlags, void** ppData) {
+    Guard g(device->lock);
     Memory* m = VKO(Memory, memory);
     if (!m->host) return VK_ERROR_MEMORY_MAP_FAILED;
     m->mapped = m->host_dirty = true;
@@ -587,13 +601,15 @@ VKAPI_ATTR VkResult VKAPI_CALL vkMapMemory(VkDevice, VkDeviceMemory memory, VkDe
     return VK_SUCCESS;
 }
 
-VKAPI_ATTR void VKAPI_CALL vkUnmapMemory(VkDevice, VkDeviceMemory memory) {
+VKAPI_ATTR void VKAPI_CALL vkUnmapMemory(VkDevice device, VkDeviceMemory memory) {
+    Guard g(device->lock);
     Memory* m = VKO(Memory, memory);
     m->mapped = false;
     m->host_dirty = true;
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL vkFlushMappedMemoryRanges(VkDevice, uint32_t n, const VkMappedMemoryRange* r) {
+VKAPI_ATTR VkResult VKAPI_CALL vkFlushMappedMemoryRanges(VkDevice device, uint32_t n, const VkMappedMemoryRange* r) {
+    Guard g(device->lock);
     for (uint32_t i = 0; i < n; ++i) VKO(Memory, r[i].memory)->host_dirty = true;
     return VK_SUCCESS;
 }
@@ -621,12 +637,14 @@ VKAPI_ATTR void VKAPI_CALL vkDestroyFence(VkDevice device, VkFence fence, const 
     destroy(pick(device, pAllocator), VKO(Fence, fence));
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL vkResetFences(VkDevice, uint32_t n, const VkFence* f) {
+VKAPI_ATTR VkResult VKAPI_CALL vkResetFences(VkDevice device, uint32_t n, const VkFence* f) {
+    Guard g(device->lock);
     for (uint32_t i = 0; i < n; ++i) VKO(Fence, f[i])->signaled = false;
     return VK_SUCCESS;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkGetFenceStatus(VkDevice device, VkFence fence) {
+    Guard g(device->lock);
     queue_pump(device->queue);
     if (!VKO(Fence, fence)->signaled) batches_poll(*device, false);
     if (device->cs.lost) return VK_ERROR_DEVICE_LOST;
@@ -653,6 +671,7 @@ bool fences_or_idle(VkDevice_T& d, const void* ctx) { return fences_done(*static
 } // namespace
 
 VKAPI_ATTR VkResult VKAPI_CALL vkWaitForFences(VkDevice device, uint32_t n, const VkFence* f, VkBool32 waitAll, uint64_t timeout) {
+    Guard g(device->lock);
     const FenceWait w{n, f, waitAll != VK_FALSE};
     const VkResult r = queue_wait(*device, fences_or_idle, &w, timeout);
     return r != VK_SUCCESS || fences_done(w) ? r : VK_TIMEOUT;
@@ -683,6 +702,7 @@ VKAPI_ATTR void VKAPI_CALL vkDestroyEvent(VkDevice device, VkEvent e, const VkAl
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkGetEventStatus(VkDevice device, VkEvent e) {
+    Guard g(device->lock);
     queue_pump(device->queue);
     const Event& ev = *VKO(Event, e);
     if (ev.batch > device->completed) batches_poll(*device, false);
@@ -692,13 +712,15 @@ VKAPI_ATTR VkResult VKAPI_CALL vkGetEventStatus(VkDevice device, VkEvent e) {
 
 // A queue waiting for the event continues here.
 VKAPI_ATTR VkResult VKAPI_CALL vkSetEvent(VkDevice device, VkEvent e) {
+    Guard g(device->lock);
     *VKO(Event, e) = {true, true, 0};
     const uint32_t errors = device->cs.errors;
     queue_pump(device->queue);
     return device_status(*device, errors);
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL vkResetEvent(VkDevice, VkEvent e) {
+VKAPI_ATTR VkResult VKAPI_CALL vkResetEvent(VkDevice device, VkEvent e) {
+    Guard g(device->lock);
     *VKO(Event, e) = {};
     return VK_SUCCESS;
 }
@@ -707,6 +729,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkResetEvent(VkDevice, VkEvent e) {
 
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo* ci,
                                                  const VkAllocationCallbacks* pAllocator, VkQueryPool* pPool) {
+    Guard g(device->lock);
     auto* q = make<QueryPool>(pick(device, pAllocator));
     if (!q) return VK_ERROR_OUT_OF_HOST_MEMORY;
     q->type = ci->queryType, q->count = ci->queryCount;
@@ -725,6 +748,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateQueryPool(VkDevice device, const VkQueryP
 }
 
 VKAPI_ATTR void VKAPI_CALL vkDestroyQueryPool(VkDevice device, VkQueryPool pool, const VkAllocationCallbacks* pAllocator) {
+    Guard g(device->lock);
     QueryPool* q = VKO(QueryPool, pool);
     if (!q) return;
     query_pool_release(*device, *q);
@@ -734,6 +758,7 @@ VKAPI_ATTR void VKAPI_CALL vkDestroyQueryPool(VkDevice device, VkQueryPool pool,
 VKAPI_ATTR VkResult VKAPI_CALL vkGetQueryPoolResults(VkDevice device, VkQueryPool pool, uint32_t first, uint32_t count,
                                                      size_t dataSize, void* pData, VkDeviceSize stride,
                                                      VkQueryResultFlags flags) {
+    Guard g(device->lock);
     queue_pump(device->queue);
     if (device->cs.lost) return VK_ERROR_DEVICE_LOST;
     QueryPool* q = VKO(QueryPool, pool);
@@ -839,6 +864,7 @@ bool cache_merge(PipelineCache& dst, const uint8_t* p, size_t n) {
 
 VKAPI_ATTR VkResult VKAPI_CALL vkCreatePipelineCache(VkDevice device, const VkPipelineCacheCreateInfo* ci,
                                                      const VkAllocationCallbacks* pAllocator, VkPipelineCache* pCache) {
+    Guard g(device->lock);
     auto* c = make<PipelineCache>(pick(device, pAllocator));
     if (!c) return VK_ERROR_OUT_OF_HOST_MEMORY;
     uint8_t h[kCacheHdr];
@@ -859,11 +885,13 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreatePipelineCache(VkDevice device, const VkPi
 }
 
 VKAPI_ATTR void VKAPI_CALL vkDestroyPipelineCache(VkDevice device, VkPipelineCache cache, const VkAllocationCallbacks* pAllocator) {
+    Guard g(device->lock);
     destroy(pick(device, pAllocator), VKO(PipelineCache, cache));
 }
 
 // Whole records only: a short buffer gets the header and the records that fit.
 VKAPI_ATTR VkResult VKAPI_CALL vkGetPipelineCacheData(VkDevice device, VkPipelineCache cache, size_t* pSize, void* pData) {
+    Guard g(device->lock);
     const PipelineCache& c = *VKO(PipelineCache, cache);
     if (!pData) {
         *pSize = kCacheHdr + c.data.size();
@@ -888,7 +916,8 @@ VKAPI_ATTR VkResult VKAPI_CALL vkGetPipelineCacheData(VkDevice device, VkPipelin
     return all ? VK_SUCCESS : VK_INCOMPLETE;
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL vkMergePipelineCaches(VkDevice, VkPipelineCache dst, uint32_t n, const VkPipelineCache* src) {
+VKAPI_ATTR VkResult VKAPI_CALL vkMergePipelineCaches(VkDevice device, VkPipelineCache dst, uint32_t n, const VkPipelineCache* src) {
+    Guard g(device->lock);
     for (uint32_t i = 0; i < n; ++i) {
         const PipelineCache& s = *VKO(PipelineCache, src[i]);
         if (!cache_merge(*VKO(PipelineCache, dst), s.data.data(), s.data.size())) return VK_ERROR_OUT_OF_HOST_MEMORY;

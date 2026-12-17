@@ -13,15 +13,20 @@ uint32_t* query_slot(GLenum target, uint32_t stream) {
     const uint32_t t = query_target(target);
     if (t != kNoQueryTarget) return &g.active_query[t];
     if (!xfb_ok()) return nullptr;
-    return target == GL_PRIMITIVES_GENERATED ? &g.xfb.query[0][stream]
-         : target == GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN ? &g.xfb.query[1][stream] : nullptr;
+    switch (target) {
+    case GL_PRIMITIVES_GENERATED:                  return &g.xfb.query[kPrimsGenerated][stream];
+    case GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN: return &g.xfb.query[kPrimsWritten][stream];
+    case GL_TRANSFORM_FEEDBACK_STREAM_OVERFLOW:    return &g.xfb.query[kStreamOverflow][stream];
+    case GL_TRANSFORM_FEEDBACK_OVERFLOW:           return &g.xfb.query[kAnyOverflow][0];
+    default:                                       return nullptr;
+    }
 }
 
 uint64_t xfb_count(GLenum target, uint32_t stream) {
     glsl_imm_flush(); // counted when drawn
     if (stream) return 0u; // only of geometry shaders
     const GlXfb& x = ctx().xfb;
-    return target == GL_PRIMITIVES_GENERATED ? x.generated : x.written;
+    return target == GL_PRIMITIVES_GENERATED ? x.generated : overflow_target(target) ? x.lost : x.written;
 }
 
 namespace {
@@ -32,7 +37,7 @@ template <class F> void each_count(F&& f) {
 }
 
 void count_drop(GlXfbCount& c) {
-    if (!c.object && !c.query) c.allocated = false;
+    if (!c.object && !c.query && !c.over[0] && !c.over[1]) c.allocated = false;
 }
 
 
@@ -46,14 +51,19 @@ bool count_result(GlXfbCount& c, bool wait) {
     return c.ready = p != QueryPoll::kPending;
 }
 
-// Index of the open count of a vertex stream, opened when there is none
-bool count_open(uint32_t stream, uint32_t& i) {
+// Index of the open count of a vertex stream, opened when there is none; captured: its primitives go to buffers
+bool count_open(bool generated, uint32_t stream, bool captured, uint32_t& i) {
     GlContext& g = ctx();
-    if (g.xfb.count[stream]) return i = g.xfb.count[stream] - 1u, true;
+    uint32_t& open = g.xfb.count[generated ? kPrimsGenerated : kPrimsWritten][stream];
+    if (open) return i = open - 1u, true;
     for (i = 0; i < g.xfb_counts.count && g.xfb_counts[i].allocated;) ++i;
     if (i == g.xfb_counts.count && !g.xfb_counts.resize(i + 1u)) return set_err(GL_OUT_OF_MEMORY), false;
-    g.xfb_counts[i] = GlXfbCount{true, false, false, g.xfb.object + 1u, g.xfb.query[1][stream], 0u, stream};
-    g.xfb.count[stream] = i + 1u;
+    GlXfbCount& c = g.xfb_counts[i];
+    c = GlXfbCount{};
+    c.allocated = true, c.generated = generated, c.stream = stream, c.object = generated ? 0u : g.xfb.object + 1u;
+    c.query = g.xfb.query[generated ? kPrimsGenerated : kPrimsWritten][stream];
+    if (captured) c.over[0] = g.xfb.query[kStreamOverflow][stream], c.over[1] = g.xfb.query[kAnyOverflow][0];
+    open = i + 1u;
     return true;
 }
 } // namespace
@@ -61,13 +71,23 @@ bool count_open(uint32_t stream, uint32_t& i) {
 bool xfb_query_result(uint32_t id, bool wait, uint64_t& v) {
     bool all = true;
     uint64_t n = 0;
-    each_count([&](GlXfbCount& c) { if (c.query == id) all = count_result(c, wait) && all, n += c.value; });
+    each_count([&](GlXfbCount& c) {
+        const bool over = c.over[0] == id || c.over[1] == id;
+        if (c.query != id && !over) return;
+        all = count_result(c, wait) && all;
+        n += over && !c.generated ? ~c.value + 1u : c.value;
+    });
     if (all) v += n;
     return all;
 }
 
 void xfb_query_drop(uint32_t id) {
-    each_count([=](GlXfbCount& c) { if (c.query == id) c.query = 0u, count_drop(c); });
+    each_count([=](GlXfbCount& c) {
+        if (c.query == id) c.query = 0u;
+        for (uint32_t& q : c.over)
+            if (q == id) q = 0u;
+        count_drop(c);
+    });
 }
 
 uint64_t xfb_verts(const GlXfbObject& o, uint32_t name, uint32_t stream) {
@@ -140,24 +160,25 @@ size_t xfb_room(const GlXfbBinding& b) {
 
 void prim_queries(bool on) {
     GlContext& g = ctx();
-    auto cmd = [&](uint32_t id, abi::PipeQueryType t, uint32_t stream, bool resume) {
-        if (on) query_cmd(abi::GpuCmdOp::kPipeQueryBegin, id, static_cast<uint32_t>(t) | stream << 8, resume ? abi::kPipeQueryResume : 0u);
-        else query_cmd(abi::GpuCmdOp::kPipeQueryEnd, id);
-    };
-    uint32_t written = g.xfb.recording() ? 1u : 0u; // streams with buffers, and the first
-    for (uint32_t b = 0, used = written ? glsl_capture_buffers() : 0u; used >> b; ++b)
-        if (used >> b & 1u) written |= 1u << glsl_capture_stream(b);
-    for (uint32_t s = 0; s < kMaxStreams; ++s) {
-        if (GlQuery* q = find_query(g, g.xfb.query[0][s])) {
-            cmd(g.xfb.query[0][s], abi::PipeQueryType::kPrimsGenerated, s, q->gpu_part);
-            q->on_server = q->gpu_part = true;
-        }
+    auto count = [&](bool generated, uint32_t stream, bool captured) {
         uint32_t i;
-        if (!(written >> s & 1u) || !count_open(s, i)) continue;
+        if (!count_open(generated, stream, captured, i)) return;
         GlXfbCount& c = g.xfb_counts[i];
-        cmd(kCountQuery + i, abi::PipeQueryType::kPrimsWritten, s, c.used);
+        const uint32_t t = static_cast<uint32_t>(generated ? abi::PipeQueryType::kPrimsGenerated : abi::PipeQueryType::kPrimsWritten);
+        if (on) query_cmd(abi::GpuCmdOp::kPipeQueryBegin, kCountQuery + i, t | stream << 8, c.used ? abi::kPipeQueryResume : 0u);
+        else query_cmd(abi::GpuCmdOp::kPipeQueryEnd, kCountQuery + i);
         c.used = true, c.ready = false;
-        if (GlQuery* q = find_query(g, c.query)) q->gpu_part = true;
+        const uint32_t ids[3] = {c.query, c.over[0], c.over[1]};
+        for (const uint32_t id : ids)
+            if (GlQuery* q = find_query(g, id)) q->gpu_part = true;
+    };
+    uint32_t captured = 0; // streams with buffers
+    for (uint32_t b = 0, used = g.xfb.recording() ? glsl_capture_buffers() : 0u; used >> b; ++b)
+        if (used >> b & 1u) captured |= 1u << glsl_capture_stream(b);
+    for (uint32_t s = 0; s < kMaxStreams; ++s) {
+        const bool cap = captured >> s & 1u, over = cap && (g.xfb.query[kStreamOverflow][s] || g.xfb.query[kAnyOverflow][0]);
+        if (g.xfb.query[kPrimsGenerated][s] || over) count(true, s, cap);
+        if (cap || (!s && g.xfb.recording())) count(false, s, cap);
     }
 }
 
@@ -310,7 +331,7 @@ void glPauseTransformFeedback() {
     if (gl_compile([] { glPauseTransformFeedback(); })) return;
     GlContext& g = ctx();
     if (!g.xfb.recording()) return set_err(GL_INVALID_OPERATION);
-    glsl_imm_flush(), flush_tris();
+    glsl_imm_flush(), flush_tris(), xfb_count_close();
     g.xfb.paused = true;
 }
 
@@ -322,7 +343,7 @@ void glResumeTransformFeedback() {
     bool same = g.xfb.active && g.xfb.paused;
     for (uint32_t s = 0; s < kGlStages; ++s) same &= prog[s] == g.xfb.prog[s];
     if (!same) return set_err(GL_INVALID_OPERATION);
-    glsl_imm_flush(), flush_tris(); // not recorded
+    glsl_imm_flush(), flush_tris(), xfb_count_close(); // not recorded
     g.xfb.paused = false;
 }
 
@@ -331,7 +352,8 @@ void glDrawTransformFeedback(GLenum mode, GLuint id) { glDrawTransformFeedbackSt
 // GL_ARB_transform_feedback3
 namespace {
 bool stream_ok(GLenum target, GLuint index) {
-    const bool per_stream = xfb_ok() && (target == GL_PRIMITIVES_GENERATED || target == GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN);
+    const bool per_stream = xfb_ok() && (target == GL_PRIMITIVES_GENERATED || target == GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN ||
+                                         target == GL_TRANSFORM_FEEDBACK_STREAM_OVERFLOW);
     return index < (per_stream ? vertex_streams() : 1u) || !query_slot(target) || (set_err(GL_INVALID_VALUE), false);
 }
 } // namespace
