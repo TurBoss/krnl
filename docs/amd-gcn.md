@@ -142,13 +142,16 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
 - **Blits:** all sampled formats draw.
   - pipe_blit_region takes the single-sampled blits that pipe_blit's rectangles cannot express:
     - Scaled colour blits cut by the clip or the surface edges draw once over the clipped pixels,
-      with the source coordinates of blit_span at their ends.
+      with the source coordinates of blit_span at their ends. So do unscaled ones whose source
+      rectangle leaves the source (gpu-srv's exact rectangles need every source texel).
     - Depth/stencil between depth formats, or of one aspect, into the DB layout (GL's copies into
       depth textures) take the depth pass and the stencil bit passes of the multisampled copies.
   - Integer words pass through raw into integer targets. Integer and non-integer formats do not mix
     ("blit between integer and other formats").
   - sRGB decodes in the T# and encodes in the CB. Unscaled copies within one sRGB format use UNORM
     views on both sides, so the words are kept.
+  - Unscaled copies of a format the CB does not write (RGB9E5) draw its bits as the uint format of
+    its element size, like radeonsi's resource copies.
   - Linear targets need a pitch of a multiple of max(8, 64 / bpe) pixels for the CB (AddrLib's
     linear alignment). Other pitches, such as GL's readback rows 3 texels wide, draw into staging
     rows in the vertex pool, and CP DMA then copies those rows to the destination.
