@@ -56,14 +56,15 @@ Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt
   a pipeline counter that moves, so a long batch or draw goes on. The windower counts started pixel threads for this in
   all draws except the rectangles of the driver.
 - Pipeline statistics (`kPipeFeat2PipelineStats`, registers 0x2290 and 0x2300 to 0x2348, the same on both chips) are read before
-  and after the draws of a query. Not measured on hardware yet; a host test runs the batches on a model of the counters.
+  and after the draws of a query. Measured on Haswell with vksuite, not yet on Sandy Bridge; a host test runs the batches on a
+  model of the counters.
   - The rectangles, clears, blits and HiZ operations of the driver have the statistics off in all stages. Before, they
     counted in `kPrimsGenerated` when they came between two draws of the query.
   - An interval ends where a draw of the program must not count: without a geometry shader (the driver's own program for stream
     output runs in that stage on Sandy Bridge), and for the clipper and fragments when the draw discards.
   - Sandy Bridge runs all invocations of a geometry shader in one thread and counts threads: the driver multiplies.
   - Haswell's `PS_INVOCATION_COUNT` is divided by 4. The PRM does not say so, only that helper pixels count; the factor is
-    `WaDividePSInvocationCountBy4` in Mesa.
+    `WaDividePSInvocationCountBy4` in Mesa. Measured: 1024 for a triangle over 1024 pixels, 3840 for 960 triangles of one pixel.
   - Compute invocations: dispatches with counts known to the CPU are added up there, as all of Sandy Bridge, which has no
     such counter. `TS_GPGPU_THREADS_DISPATCHED` counts the active channels of indirect ones on Haswell.
   - The VS counter depends on the vertex cache. The last line of a line loop is not in `IA_PRIMITIVES_COUNT` (PRM, "Objects Generated").
@@ -190,8 +191,9 @@ per command. Larger payloads corrupted terminal text on HD 3000. Wider rows use 
 - Sample shading (PRM, `MSDISPMODE_PERSAMPLE`): subspans of a thread hold consecutive samples, from the pair in bits 7:6
   of g0.0 on, so the number of a sample follows from its slot. Only one of the SIMD8 and SIMD16 programs may run. The
   coverage of the pixel is in the payload, a sample mask goes with the colours in either width, and the pixel interpolator
-  gives the barycentrics for `interpolateAtSample()` and `interpolateAtOffset()`, as on Gfx12. Those of the centroid are
-  not valid for unlit pixels, which take the pixel centre.
+  gives the barycentrics for `interpolateAtSample()` and `interpolateAtOffset()`, as on Gfx12. Those of the centroid
+  may be wrong for unlit pixels (PRM, `3DSTATE_WM`, Barycentric Interpolation Mode), which take the pixel centre. This follows
+  the PRM only: on a Surface Pro 3 `centroid_inputs()` of glsuite gives the same largest error with and without it.
 - There is no viewport extents test before Gen8. The scissor rectangle is always on and cut at the viewport, as drawing
   inside the guardband would reach the pixels around it.
 - Tiled copies of textures and targets come from the pool. When it is full and no copy can go, they use system memory
