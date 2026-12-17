@@ -394,6 +394,38 @@ void Isel::math(uint8_t fn, Opnd d, Opnd a, bool sat) {
     }
 }
 
+// The LOG of Gfx6 is up to 2.9 ulp off, which log() doubles below a power of two: exponent + log2 of a mantissa in [sqrt(0.5), sqrt(2)),
+// with s = (m - 1) / (m + 1) and a least squares fit of atanh(s) / s. Zero, denormals, negative values, infinity and NaN keep LOG.
+void Isel::log2_60(Opnd d, Opnd x, bool sat) {
+    constexpr uint32_t kOne = 0x3f800000, kRoot = 0x3f3504f3, kMinNormal = 0x00800000, kNormals = 0x7f000000;
+    constexpr float kFit[] = {2.88539004f, 0.961798847f, 0.576714516f, 0.431733012f};
+    const auto f = [&](Op op, Opnd a, Opnd b) {
+        const Opnd r = vtmp(Type::kF);
+        emit(op, r, a, b);
+        return r;
+    };
+    const auto u = [&](Op op, Opnd a, uint32_t b) {
+        const Opnd r = vtmp(Type::kUD);
+        emit(op, r, a, imm(b, Type::kUD));
+        return r;
+    };
+    const auto k = [&](float v) { return imm(__builtin_bit_cast(uint32_t, v), Type::kF); };
+    x = whole(x);
+    const Opnd bits = typed(x, Type::kUD), moved = u(Op::kAdd, bits, kOne - kRoot), log = vtmp(Type::kF), inv = vtmp(Type::kF), e = vtmp(Type::kF);
+    emit(Op::kMov, e, u(Op::kShr, moved, 23));
+    const Opnd m = typed(u(Op::kAdd, u(Op::kAnd, moved, 0x7fffff), kRoot), Type::kF);
+    math(kMathInv, inv, f(Op::kAdd, m, k(1)));
+    const Opnd s = f(Op::kMul, f(Op::kAdd, m, k(-1)), inv), z = f(Op::kMul, s, s);
+    Opnd sum = k(kFit[3]);
+    for (int i = 2; i >= 0; --i) sum = f(Op::kAdd, f(Op::kMul, z, sum), k(kFit[i]));
+    const Opnd r = vtmp(Type::kF);
+    emit(Op::kMad, r, f(Op::kAdd, e, k(-127)), s, sum);
+    math(kMathLog, log, x);
+    cmp(kCmL, u(Op::kAdd, bits, 0u - kMinNormal), imm(kNormals, Type::kUD));
+    VInst& v = emit(Op::kSel, d, r, log);
+    v.i.pred = kPredNormal, v.i.sat = sat;
+}
+
 void Isel::pmov(Opnd d, Opnd s) {
     VInst& v = emit(Op::kMov, d, s);
     v.i.pred = kPredNormal, v.partial = true;
@@ -576,6 +608,10 @@ void Isel::alu(const S::Inst& in, uint32_t c, Opnd d) {
     case S::Op::kSin: case S::Op::kCos: {
         uint8_t fn = 0;
         math_op(in.op, fn);
+        if (fn == kMathLog && g.verx10 < 70) {
+            log2_60(df, F(0), sat);
+            break;
+        }
         math(fn, df, F(0), sat);
         break;
     }

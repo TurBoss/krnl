@@ -186,6 +186,7 @@ private:
 
     static Op math_op(gpu::shader::Op op, uint8_t& fn);
     void math(uint8_t fn, Opnd d, Opnd a, bool sat = false);
+    void log2_60(Opnd d, Opnd x, bool sat);
     void mul_word(Opnd d, Opnd a, Opnd w);
     void imul(Opnd d, Opnd a, Opnd b, bool word_a = false, bool word_b = false); // word: below 2^16
     bool is_word(const gpu::shader::Src& s, uint32_t comp) const;
