@@ -114,9 +114,9 @@ bool code_resident(GcnDev* d, GcnPipeShader* const* set, uint32_t n) {
 constexpr uint32_t kScratchMaxWaves = 32u * 64u, kScratchMinWaves = 32u;
 // Runs before the draw's shaders are made resident: any shader outside the tail pool may go
 bool scratch_ring(GcnDev* d, uint32_t lane_bytes) {
-    const uint64_t wave = ((uint64_t{lane_bytes} * 64u + 1023u) & ~uint64_t{1023}) | 1024u;
+    const uint64_t wave = ((uint64_t{lane_bytes} * 64u + 1023u) & ~uint64_t{1023}) | (d->scratch_even ? 0u : 1024u);
     if (wave > 0x1FFFu * 1024u || !d->base.vram_take) return false;
-    if (d->scratch_waves && d->scratch_wave_bytes >= wave) return true;
+    if (d->scratch_waves && d->scratch_wave_bytes >= wave && (!d->scratch_cap || d->scratch_waves <= d->scratch_cap)) return true;
     if (d->scratch_waves) { // WAVESIZE only changes while the ring is idle
         if (d->ring_ready) gcn_wait_idle(&d->base);
         if (d->base.vram_give) d->base.vram_give(&d->base, d->scratch_off, uint64_t{d->scratch_waves} * d->scratch_wave_bytes);
@@ -124,13 +124,14 @@ bool scratch_ring(GcnDev* d, uint32_t lane_bytes) {
     }
     uint32_t waves = kScratchMaxWaves;
     while (waves > kScratchMinWaves && waves * wave > d->base.vram_bytes / 4u) waves /= 2u; // a quarter at most
+    if (d->scratch_cap && waves > d->scratch_cap) waves = d->scratch_cap;
     for (;;) {
         uint64_t off = 0;
         if (d->base.vram_take(&d->base, waves * wave, 256u, off)) {
             d->scratch_off = off, d->scratch_waves = waves, d->scratch_wave_bytes = static_cast<uint32_t>(wave);
             return true;
         }
-        if (waves > kScratchMinWaves) waves /= 2u;
+        if (waves > kScratchMinWaves && !d->scratch_cap) waves /= 2u;
         else if (!code_evict(d, nullptr, 0u, false)) return false;
     }
 }
@@ -3826,9 +3827,23 @@ QueryState query_result_hook(FbDev* self, P::Query* hq, bool wait, uint64_t& val
 
 } // namespace
 
+// Debug settings of /dev/fb0/ctl "set <key> <value>": scratch_waves (cap, 0 = computed), scratch_even
+bool hw_set_hook(FbDev* self, const char* key, size_t len, uint32_t v) {
+    GcnDev* d = gcn_dev(self);
+    auto is = [&](const char* k) {
+        size_t i = 0;
+        while (i < len && k[i] && k[i] == key[i]) ++i;
+        return i == len && !k[i];
+    };
+    if (is("scratch_waves")) return d->scratch_cap = v, true;
+    if (is("scratch_even")) return d->scratch_even = v != 0u, true;
+    return false;
+}
+
 void gcn_pipe_attach(GcnDev* d) {
     if (!d || !d->ring_ready) return;
     FbDev& b = d->base;
+    b.hw_set              = hw_set_hook;
     b.pipe_caps           = pipe_caps_hook;
     b.pipe_fmt_caps       = pipe_fmt_caps_hook;
     b.pipe_shader_create  = pipe_shader_create_hook;

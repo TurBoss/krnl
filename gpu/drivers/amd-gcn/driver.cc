@@ -1327,6 +1327,8 @@ void gcn_hw_status(FbDev* self, gpu::Vec<char>& out) {
     p = usr::append_uint(buf, p, d->reset_count);
     p = usr::append_str(buf, p, " gart_kib=");
     p = usr::append_uint(buf, p, d->gart_bytes >> 10);
+    p = usr::append_str(buf, p, " scratch="), p = usr::append_uint(buf, p, d->scratch_waves);
+    p = usr::append_str(buf, p, "x"), p = usr::append_uint(buf, p, d->scratch_wave_bytes);
     if (d->lost.where) buf[p++] = ' ', p = gcn_lost_str(d, buf, p);
     for (size_t i = 0; i < p; ++i) (void)out.push(buf[i]);
 }
