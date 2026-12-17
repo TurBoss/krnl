@@ -589,7 +589,7 @@ struct ReflScalars {
 bool stage_blob(const gpu::shader::SpirvReflection& r, const Vec<uint8_t>& wire, Vec<uint8_t>& o) {
     const ReflScalars s{static_cast<uint32_t>(r.stage), r.push_constant_size, r.sizes_cbuf, r.clip_distances, r.cull_distances,
                         (r.origin_upper_left ? 1u : 0u) | (r.pixel_center_integer ? 2u : 0u) | (r.early_fragment_tests ? 4u : 0u) |
-                            (r.depth_replacing ? 8u : 0u) | (r.uses_discard ? 16u : 0u),
+                            (r.depth_replacing ? 8u : 0u) | (r.uses_discard ? 16u : 0u) | uint32_t{r.draw_consts} << 8,
                         {r.local_size[0], r.local_size[1], r.local_size[2]}, r.shared_bytes};
     return o.append(reinterpret_cast<const uint8_t*>(&s), sizeof(s)) && put_vec(o, r.inputs) && put_vec(o, r.outputs) &&
            put_vec(o, r.ubos) && put_vec(o, r.textures) && put_vec(o, r.sbufs) && put_vec(o, r.images) && put_vec(o, wire);
@@ -606,7 +606,7 @@ bool stage_unblob(const uint8_t* p, uint32_t n, gpu::shader::Stage stage, gpu::s
     if (s.clip_distances + uint64_t{s.cull_distances} > 8) return false;
     r.clip_distances = s.clip_distances, r.cull_distances = s.cull_distances;
     r.origin_upper_left = s.flags & 1, r.pixel_center_integer = s.flags & 2, r.early_fragment_tests = s.flags & 4;
-    r.depth_replacing = s.flags & 8, r.uses_discard = s.flags & 16;
+    r.depth_replacing = s.flags & 8, r.uses_discard = s.flags & 16, r.draw_consts = static_cast<uint8_t>(s.flags >> 8);
     for (uint32_t k = 0; k < 3; ++k) r.local_size[k] = s.local_size[k];
     r.shared_bytes = s.shared_bytes;
     if (!get_vec(p, end, r.inputs) || !get_vec(p, end, r.outputs) || !get_vec(p, end, r.ubos) || !get_vec(p, end, r.textures) ||
