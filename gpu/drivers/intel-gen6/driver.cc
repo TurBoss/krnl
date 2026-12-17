@@ -65,7 +65,7 @@ bool start(abi::IoRing& ring, Device& d, const abi::PciDevInfo& p) {
     }
     if (!forcewake_init(d)) return false;
     if (!engines_stop(d)) return d.fail("probe: an engine does not stop");
-    if (!gtt_init(d, cfg_read(ring, d, reg::kCfgGmch), cfg_read(ring, d, reg::kCfgBdsm)) || (!d.snb() && !display_take(d, fb))) return false;
+    if (!gtt_init(d, cfg_read(ring, d, reg::kCfgGmch), cfg_read(ring, d, reg::kCfgBdsm)) || !display_take(d, fb)) return false;
     // Neither engines nor planes use memory of an earlier driver now. They ignore the bus master bit.
     const int32_t kept = d.sys.dma_keep(d.bdf, true);
     if (kept == abi::kErrPerm) return d.fail("probe: another driver has the device");
