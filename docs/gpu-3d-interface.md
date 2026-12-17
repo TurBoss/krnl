@@ -267,8 +267,8 @@ Before and after: Quake timedemo on every card at hand, gltest, glsuite.
 
 ## Colour buffers in the driver's layout
 
-Declared in `FbDev`, not used yet. The driver chooses how a plain colour buffer lies in memory, as `pipe_zs_size` does for
-depth. The client's usage hints (`kTexUse*` in `DrmReq::x`) tell it what for:
+Used by gpu-srv as soon as a driver sets the hooks. The driver chooses how a plain colour buffer lies in memory, as
+`pipe_zs_size` does for depth. The client's usage hints (`kTexUse*` in `DrmReq::x`) tell it what for:
 
 | Hint | Layout | Examples | Switch |
 |---|---|---|---|
@@ -276,7 +276,11 @@ depth. The client's usage hints (`kTexUse*` in `DrmReq::x`) tell it what for:
 | `kTexUseTarget` and `kTexUseScanout` | the best one the display can show | Gen6, Gen7.5: X; Gfx12: Y; GCN: DISPLAY micro tiles | `tile_scanout` |
 | 0, unknown | linear, as today | | |
 
-The switches are settings in `/dev/fb0/ctl` for new buffers. Shown buffers come first, the others follow.
+The switches are settings in `/dev/fb0/ctl` for new buffers of drivers with the four hooks and `pipe_draw`. `tile_scanout`
+starts as `FbDev::tile_scanout` says, off unless the driver sets it for hardware where it was tried. `tile_rt` starts on; a
+driver that only wants shown buffers tiled returns false for the others. The status shows both and the number of `tiled`
+buffers. Linear stay: 2D surfaces, depth, buffers with mipmaps, the buffer that
+aliases the firmware's framebuffer, and a buffer for which video memory has no room in the tiled size.
 
 | Hook | Purpose |
 |---|---|
@@ -287,8 +291,7 @@ The switches are settings in `/dev/fb0/ctl` for new buffers. Shown buffers come 
 
 - The layout never changes while the buffer lives, as queued work and views refer to it. `pipe::Surface` and `pipe::Texture`
   get the `tiling`, so that the driver can draw to the buffer, sample and copy it.
-- `align` is any power of two, of the offset in video memory. The heap of gpu-srv can do that; `gem_create()` asks it for
-  `scanout_align` or 4 KiB today and has to pass on the larger value.
+- `align` is any power of two, of the offset in video memory. The buffer gets at least 4 KiB, a shown one `scanout_align`.
 - `bytes` can hold private data of the driver behind the pixels, for compression or fast clears. gpu-srv never calculates it
   from pitch and height, and it clears, copies or maps no tiled buffer by that product. A new buffer is zero in all of
   `bytes`; if the private data has to start in another way, the driver sets it before the first use.
@@ -312,6 +315,10 @@ A hint is never a promise. Every use has to give the correct picture, only the s
 | any tiled one | sampled, drawn to, copied by the pipe | by its `tiling`, without a copy |
 | any tiled one | `kFillRect`, `kBlit2d`, `kComposite`, text | see "2D operations" |
 | any tiled one | `kReadPixels`, reads of `/dev/fb0/data` | `color_cpu_begin` |
+
+`kPresent` of a part of the screen is a copy to the firmware's framebuffer. If the display shows a buffer that the same client
+flipped, its image is copied there first and the display goes back to the framebuffer; later parts cost only their own copy.
+A buffer that another client flipped stays on the screen.
 
 There is no conversion for the flip of a target: one copy per frame is what it costs, and a client that flips sets the hint.
 
@@ -341,6 +348,19 @@ If the destination or the source is tiled, gpu-srv tries in this order:
 - `begin` returns false if there is no view, for example outside the aperture. gpu-srv then copies the rectangle to a linear
   buffer with the blit of the pipe and back. If that fails, too, the command returns an error. It never writes linear rows
   into tiles.
+- `kBufWrite`, `kBufRead` and `kPipeCopyBuffer` take an offset, so they refuse a tiled buffer. Copies between a buffer and a
+  region (`kPipeCopyTexBuffer`) and `kTexWrite` work.
+- A draw that the driver declines and that the software pipe would do on linear rows returns an error on a tiled target, as
+  for textures in the driver's layout.
+
+### Test
+
+`sh gpu/gpu-srv/test/run_color.sh [rounds [seed]]` runs the whole server with a mock driver that really tiles buffers in
+memory (X and Y, bit 6 swizzled, private data behind the pixels). Random 2D commands, uploads, copies, clears and blits run on
+a tiled buffer and on a linear one with the same pixels, and the memory of both is compared, while the 2D engine, the pipe,
+the blit and the CPU view decline always, sometimes or never. Bytes outside of the image have to stay zero, which finds linear
+rows in a tiled buffer. Hooks that take an offset report a tiled one. The second part flips, presents, closes and reads the
+screen. Draws with programs of a client, sampling by them, queued work and real hardware are not covered.
 - `BoView::cpu` is null for a tiled buffer: each path asks for a view or returns an error.
 - `hw_vram_free` and `hw_vram_retire` drop the fence or staging memory of the range.
 

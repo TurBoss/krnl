@@ -130,7 +130,7 @@ FbDev* probe_intel_gen6_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     add(d, blt_init(d) ? " MiB blt ok" : " MiB blt failed: ");
     if (!d.bcs || !d.bcs->ok) add(d, d.status);
     render_start(d);
-    work_hook(d), fence_hook(d), sys_hooks(d);
+    work_hook(d), fence_hook(d), sys_hooks(d), color_hooks(d);
     d.hw_info = d.info;
     power_hook(d);
     d.hw_stop = stop_hook;
