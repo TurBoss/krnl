@@ -257,15 +257,32 @@ P::Texture native_texture(const P::Surface& s) {
 
 // Sandy Bridge takes stencil apart only together with hierarchical depth, which has no levels and whole blocks of 8 x 4 pixels.
 // Those and the 8 x 8 of W tiles must not reach into another layer, and copies see W tiles as a surface of twice the width.
+// Formats whose depth has another size in a buffer with both cannot change between the two.
 bool zs_combined(const Device& d, const P::Texture& t) {
     const HwCaps& hw = hw_caps(d);
     if (!hw.zs_combined || !P::fmt_has_stencil(t.fmt)) return false;
-    return !hw.zs_apart || !is_native(t) || t.target == abi::PipeTexTarget::k3D || t.levels > 1 ||
-           align(t.width, kTileW) * 2 > hw.max_dim || (layer_count(t) > 1 && t.height % 8);
+    return !hw.zs_apart || !is_native(t) || t.fmt != P::PipeFmt::kZ24UnormS8Uint || t.target == abi::PipeTexTarget::k3D ||
+           t.levels > 1 || align(t.width, kTileW) * 2 > hw.max_dim || (layer_count(t) > 1 && t.height % 8) || hiz_combined(d, t);
 }
 
 bool zs_combined(const Device& d, const P::Surface& s) {
     return is_native(s) ? zs_combined(d, native_texture(s)) : hw_caps(d).zs_combined && has_stencil(s);
+}
+
+bool zs_combine(Device& d, const P::Surface& s) {
+    const P::Texture t = native_texture(s);
+    Plane p[2];
+    if (planes(d, t, p) != 2) return false;
+    gpu::Vec<CopyRect> list;
+    for (uint32_t k = 0; k < layer_count(t); ++k) {
+        CopyRect c;
+        c.dst = elements(d, t, p[0], 0, k, c.dx, c.dy), c.src = elements(d, t, p[1], 0, k, c.sx, c.sy);
+        c.dst.format = p[1].a.linear, c.src.swizzle[p[1].a.channel] = 4, c.mask = p[1].a.mask; // red
+        c.w = t.width, c.h = t.height;
+        if (!list.push(c)) return false;
+    }
+    return hiz_access(d, t, 0, 1, 0, layer_count(t), true, false) &&
+           rect_copies(d, list.data(), static_cast<uint32_t>(list.size())) && hiz_combine(d, t);
 }
 
 static bool grow(Device& d, Mem& m, uint64_t bytes, bool sys) {
@@ -324,7 +341,7 @@ bool give_back(Device& d, const P::Surface& to, const HwSurf& loan) {
 uint64_t native_size(const Device& d, const P::Texture& of) {
     const HwCaps& hw = hw_caps(d);
     P::Texture t = of;
-    t.driver_layout = true;
+    t.driver_layout = true, t.mem = {}; // whatever zs_combine() did to it
     const P::FmtInfo& fi = P::fmt_info(t.fmt);
     const uint32_t layers = t.depth ? t.depth : 1;
     if (!hw.native_layout || !d.r3d || t.samples > 1 || fmt_tex(t.fmt) == kNoSurfaceFormat || !fi.bytes || (fi.bytes & (fi.bytes - 1)) ||
