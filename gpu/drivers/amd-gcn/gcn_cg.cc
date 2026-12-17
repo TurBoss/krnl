@@ -103,6 +103,9 @@ enum class VOp : uint8_t {
     kCmpLtU, kCmpEqU, kCmpLeU, kCmpGtU, kCmpNeU, kCmpGeU,
     kMadF, kMulLoU, kMulHiU, kBfeU, kCubeid, kCubesc, kCubetc, kCubema,
     kMbcntLo, kMbcntHi,
+    // doubles: operands and results are VGPR pairs
+    kCvtI32F64, kCvtF64I32, kCvtF32F64, kCvtF64F32, kCvtU32F64, kCvtF64U32, kTruncF64, kCeilF64, kRndneF64, kFloorF64,
+    kCmpLtF64, kCmpEqF64, kCmpGeF64, kCmpNeqF64, kFmaF64, kAddF64, kMulF64, kMinF64, kMaxF64,
 };
 constexpr VDesc kVOps[] = {
     {0x01, 0x01, kV1, 0}, {0x05, 0x05, kV1, 0}, {0x06, 0x06, kV1, 0}, {0x07, 0x07, kV1, 0}, {0x08, 0x08, kV1, 0},
@@ -125,6 +128,10 @@ constexpr VDesc kVOps[] = {
     {0x141, 0x1C1, kV3, 0}, {0x169, 0x285, kV3, 0}, {0x16A, 0x286, kV3, 0}, {0x148, 0x1C8, kV3, 0},
     {0x144, 0x1C4, kV3, 0}, {0x145, 0x1C5, kV3, 0}, {0x146, 0x1C6, kV3, 0}, {0x147, 0x1C7, kV3, 0},
     {0x23, 0x28C, kV2, kViV3}, {0x24, 0x28D, kV2, kViV3},
+    {0x03, 0x03, kV1, 0}, {0x04, 0x04, kV1, 0}, {0x0F, 0x0F, kV1, 0}, {0x10, 0x10, kV1, 0}, {0x15, 0x15, kV1, 0},
+    {0x16, 0x16, kV1, 0}, {0x17, 0x17, kV1, 0}, {0x18, 0x18, kV1, 0}, {0x19, 0x19, kV1, 0}, {0x1A, 0x1A, kV1, 0},
+    {0x21, 0x61, kVC, 0}, {0x22, 0x62, kVC, kComm}, {0x26, 0x66, kVC, 0}, {0x2D, 0x6D, kVC, kComm},
+    {0x14C, 0x1CC, kV3, 0}, {0x164, 0x280, kV3, 0}, {0x165, 0x281, kV3, 0}, {0x166, 0x282, kV3, 0}, {0x167, 0x283, kV3, 0},
 };
 const VDesc& vdesc(VOp op) { return kVOps[static_cast<uint8_t>(op)]; }
 
@@ -977,6 +984,7 @@ struct Cg {
     bool emit_inst(const S::Inst& ins);
     bool emit_inst1(const S::Inst& ins);
     bool emit_alu(const S::Inst& ins);
+    bool emit_double(const S::Inst& ins);
     void tex_coords(const TexGeom& g, Opd* c, bool round, Opd* d = nullptr);
     void cube_derivs(Opd sc, Opd tc, Opd ma, Opd id, Opd rma, Opd* d);
     uint8_t tex_addr(const TexGeom& g, const Opd* c, Opd* slot, uint8_t n);
@@ -2134,12 +2142,90 @@ bool Cg::emit_interp(const S::Inst& ins) {
 
 bool Cg::emit_inst(const S::Inst& ins) {
     if (!emit_inst1(ins)) return false;
-    if (tcs) tcs_mirror(ins.dst);
+    if (tcs) {
+        S::Dst d = ins.dst;
+        if (S::double_result(ins.op)) d.mask = S::double_words(d.mask);
+        tcs_mirror(d);
+    }
+    return ok;
+}
+
+// Doubles (class kD): the words of each double of a source copied into a VGPR pair, neg and abs as VOP3 modifiers;
+// double results written back word by word, 32-bit ones as component k for double k
+bool Cg::emit_double(const S::Inst& ins) {
+    const S::Op op = ins.op;
+    const uint8_t ns = S::op_info(op).srcs;
+    const bool dsrc = S::double_sources(op), dres = S::double_result(op);
+    const S::Dst& d = ins.dst;
+    if ((d.mask & ~3u) || d.rel != S::kNoRel) return false;
+    Opd src[2][3];
+    for (uint8_t k = 0; k < 2; ++k) {
+        if (!(d.mask >> k & 1u)) continue;
+        for (uint8_t i = 0; i < ns; ++i) {
+            const S::Src& s = ins.src[i];
+            if (!dsrc) { // 32-bit operand: component k
+                src[k][i] = vgpr(fetch(s, S::swz_comp(s.swizzle, k), false));
+                continue;
+            }
+            const uint8_t sw = S::double_swizzle(s.swizzle);
+            const Opd p = R(vreg(Rc::kV, 2, 1));
+            copy(R(p.v, 0), fetch(s, S::swz_comp(sw, 2 * k), false));
+            copy(R(p.v, 1), fetch(s, S::swz_comp(sw, 2 * k + 1), false));
+            src[k][i] = p;
+            src[k][i].mods = static_cast<uint8_t>((s.abs ? kAbs : 0) | (s.neg ? kNeg : 0));
+        }
+    }
+    S::Dst wd = d;
+    if (dres) wd.mask = S::double_words(d.mask);
+    for (uint8_t c = 0; c < 5; ++c) comp_first[c] = static_cast<uint32_t>(src_regs.size());
+    if (!ok || !plan_dst(wd, Haz::kNone)) return false;
+    const bool sat = d.sat && dres;
+    Opd res[2];
+    for (uint8_t k = 0; k < 2; ++k) {
+        if (!(d.mask >> k & 1u)) continue;
+        const Opd a = src[k][0], b = src[k][1], e = src[k][2];
+        const Opd r = res[k] = dres ? R(vreg(Rc::kV, 2, 1)) : tv();
+        auto cmp = [&](VOp v) {
+            const Opd cnd = R(vreg(Rc::kS, 2, 2));
+            valu(v, cnd, a, b);
+            valu(VOp::kCndmask, r, H(kInl0), H(193u), cnd); // -1 = true
+        };
+        switch (op) {
+            case S::Op::kDAdd: valu(VOp::kAddF64, r, a, b, {}, sat); break;
+            case S::Op::kDMul: valu(VOp::kMulF64, r, a, b, {}, sat); break;
+            case S::Op::kDMad:
+            case S::Op::kDFma: valu(VOp::kFmaF64, r, a, b, e, sat); break;
+            case S::Op::kDMin: valu(VOp::kMinF64, r, a, b, {}, sat); break;
+            case S::Op::kDMax: valu(VOp::kMaxF64, r, a, b, {}, sat); break;
+            case S::Op::kDFloor: valu(VOp::kFloorF64, r, a, {}, {}, sat); break;
+            case S::Op::kDCeil: valu(VOp::kCeilF64, r, a, {}, {}, sat); break;
+            case S::Op::kDTrunc: valu(VOp::kTruncF64, r, a, {}, {}, sat); break;
+            case S::Op::kDRound: valu(VOp::kRndneF64, r, a, {}, {}, sat); break;
+            case S::Op::kF2D: valu(VOp::kCvtF64F32, r, a, {}, {}, sat); break;
+            case S::Op::kI2D: valu(VOp::kCvtF64I32, r, a, {}, {}, sat); break;
+            case S::Op::kU2D: valu(VOp::kCvtF64U32, r, a, {}, {}, sat); break;
+            case S::Op::kD2F: valu(VOp::kCvtF32F64, r, a); break;
+            case S::Op::kD2I: valu(VOp::kCvtI32F64, r, a); break;
+            case S::Op::kD2U: valu(VOp::kCvtU32F64, r, a); break;
+            case S::Op::kDLt: cmp(VOp::kCmpLtF64); break;
+            case S::Op::kDGe: cmp(VOp::kCmpGeF64); break;
+            case S::Op::kDEq: cmp(VOp::kCmpEqF64); break;
+            case S::Op::kDNe: cmp(VOp::kCmpNeqF64); break;
+            default: return false; // lowered before (lower_doubles)
+        }
+    }
+    for (uint8_t k = 0; k < 2; ++k) { // after all sources were read
+        if (!(d.mask >> k & 1u)) continue;
+        if (dres) write(static_cast<uint8_t>(2 * k), R(res[k].v, 0), false), write(static_cast<uint8_t>(2 * k + 1), R(res[k].v, 1), false);
+        else write(k, res[k], false);
+    }
+    commit_dst(wd);
     return ok;
 }
 bool Cg::emit_inst1(const S::Inst& ins) {
     begin_inst();
     if (S::is_interp(ins.op)) return emit_interp(ins);
+    if (S::is_double(ins.op)) return emit_double(ins);
     // texel offsets only on the ops and axes taking them: none for cubes, TXP and LOD queries
     if (S::has_tex_offset(ins)) {
         const S::Op o = ins.op;
@@ -2196,8 +2282,9 @@ void find_uniform(Cg& g) {
             if (ins.op == S::Op::kEndIf || ins.op == S::Op::kEndLoop) --depth;
             const S::Dst& d = ins.dst;
             if (d.file != S::File::kTemp || d.index >= g.ir.temps) continue;
+            const uint8_t dm = S::double_result(ins.op) ? S::double_words(d.mask) : d.mask;
             for (uint8_t c = 0; c < 4; ++c) {
-                if (!((d.mask >> c) & 1u) || !g.uniform[d.index * 4u + c]) continue;
+                if (!((dm >> c) & 1u) || !g.uniform[d.index * 4u + c]) continue;
                 bool u = ins.op == S::Op::kMov && depth == 0 && !d.sat && d.rel == S::kNoRel;
                 const S::Src& s = ins.src[0];
                 if (u) {
@@ -2272,9 +2359,11 @@ struct Alloc {
         const VReg& r = g.regs[v];
         return r.rc == Rc::kV && r.size > 1 && r.size <= 32 && r.fixed < 0 && !(r.flags & kRegWhole);
     }
-    // memory instructions read and write groups whole from their first register, the others one register
+    // memory instructions read and write groups whole from their first register, as do VALU ops on doubles (pairs);
+    // the others one register
     static bool whole_op(const MInst& m, const Opd& o) {
-        return !o.off && (m.k == Mk::kMimg || m.k == Mk::kMubuf || m.k == Mk::kSmrd);
+        return !o.off && (m.k == Mk::kMimg || m.k == Mk::kMubuf || m.k == Mk::kSmrd ||
+                          (m.k == Mk::kValu && m.op >= static_cast<uint16_t>(VOp::kCvtI32F64)));
     }
     Vec<int32_t> phys;
     Vec<uint8_t> spilled;
@@ -3537,6 +3626,15 @@ bool cs_prologue(Cg& g, GcnPipeShader& meta, uint32_t& hw_vgprs) {
 bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
                              GcnShaderProg& out_prog, GcnPipeShader& out_meta,
                              GcnCgOpts opts) {
+    // doubles the hardware lacks (division and roots: v_rcp/v_sqrt_f64 are approximations, fract and sign; the
+    // rounding ops before GFX7) become native ones first
+    if (const uint32_t used = S::double_ops(ir); used & ~gcn_native_doubles(gen)) {
+        S::Module low;
+        if (!S::lower_doubles(ir, gcn_native_doubles(gen), low) || !S::compact_temps(low) ||
+            (S::double_ops(low) & ~gcn_native_doubles(gen)))
+            return false;
+        return gcn_compile_pipe_shader(gen, low, out_prog, out_meta, opts);
+    }
     out_prog = GcnShaderProg{};
     out_prog.gen = gen;
     out_meta = GcnPipeShader{};
