@@ -160,7 +160,7 @@ constexpr uint16_t kPNop = 0, kPSendmsg = 16;
 // s_sendmsg GS (2) with EMIT (2 << 4) / CUT (1 << 4) of stream 0, GS_DONE (3); M0 holds the GS wave id
 constexpr uint16_t kMsgGsEmit = 0x22u, kMsgGsCut = 0x12u, kMsgGsDone = 0x03u;
 // SMRD: s_load_dword{,x2,x4,x8}, s_buffer_load_dword{,x2,x4}
-constexpr uint16_t kSmLoad4 = 2, kSmLoad8 = 3, kSmBuf4 = 10;
+constexpr uint16_t kSmLoad2 = 1, kSmLoad4 = 2, kSmLoad8 = 3, kSmBuf4 = 10;
 // MUBUF: buffer_load_format_xyzw, buffer_load_dword(x4), buffer_store_dword
 constexpr SOp kBufLoadFmt4{3, 3}, kBufStoreFmt4{7, 7}, kBufLoad1{0x0C, 0x14}, kBufLoad4{0x0E, 0x17}, kBufStore1{0x1C, 0x1C};
 // buffer_atomic_* in AtomOp order (add, smin, smax, umin, umax, and, or, xor, swap, cmpswap)
@@ -657,10 +657,10 @@ struct Cg {
         meta.cbuf_mask |= 1u << buf;
         return table_desc(cb_desc[buf], r_cb, buf);
     }
-    // CS: the storage buffer table; graphics stages: their V#s in the texture table
+    // CS: the storage buffer table; graphics stages: the table at the address in the texture table
     Opd sbuf_desc(uint32_t unit) {
         meta.sbuf_mask |= 1u << unit;
-        return table_desc(sb_desc[unit], r_sbuf, unit, cs ? 0u : kGcnGfxSbufDescDw * 4u);
+        return table_desc(sb_desc[unit], r_sbuf, unit);
     }
     // Storage image table entry e (GcnImgEntry): the T# or V#, then w, h, d, pitch, slice, shift, atomics, tsharp
     Opd img_desc(uint32_t e) { return table_desc(im_desc[e], r_img, 0, e * kGcnImgEntryBytes, 8); }
@@ -937,10 +937,11 @@ struct Cg {
 // Dword c at s0.x + 4c of storage buffer `unit` or shared memory; unaligned or out-of-range dwords read 0 and are not
 // written (gpu::sw compute). Buffers: unaligned lanes move past the V# range (num_records = size & ~3), which drops
 // the access; atomics also mask their result. Shared memory: EXEC holds the lanes inside for each dword.
-// Graphics stages: loads from their kGcnGfxSbufs V#s in the texture table
+// Graphics stages: kGcnGfxSbufs V#s in the table at the address in the texture table; fragment shaders store and add
+// only for the live pixels, not the helper lanes (r_live, as ACO's exact mode)
 bool Cg::emit_mem(const S::Inst& ins) {
     const S::Op op = ins.op;
-    if (!cs && op != S::Op::kLdG) return false; // graphics stages load from read-only storage buffers
+    if (!cs && (op == S::Op::kLdS || op == S::Op::kStS || op == S::Op::kAtomS || op == S::Op::kBarrier)) return false;
     if (op == S::Op::kLdImg || op == S::Op::kStImg || op == S::Op::kAtomImg) return emit_img(ins);
     if (op == S::Op::kBarrier || op == S::Op::kMemBar) {
         sopp(kPWait, 0x0070u); // vmcnt(0) lgkmcnt(0)
@@ -968,6 +969,13 @@ bool Cg::emit_mem(const S::Inst& ins) {
         if ((store || atom) && (mask >> c & 1u)) val[c] = src(1, c);
     if (cx) cmp = src(2, 0);
     if (result && !plan_dst(ins.dst, Haz::kNone)) return false;
+    Opd helpers; // the wave's EXEC while a fragment shader's memory write runs without its helper lanes
+    meta.writes_mem |= store || atom;
+    if (fs && (store || atom)) {
+        helpers = R(vreg(Rc::kS, 2, 2));
+        sop1(kSMovB64, helpers, H(kExec));
+        sop2(kSAndB64, H(kExec), H(kExec), R(r_live));
+    }
     const Opd lo = tv(), al = R(vreg(Rc::kS, 2, 2));
     valu(VOp::kAnd, lo, L(3u), a);
     valu(VOp::kCmpEqU, al, H(kInl0), lo);
@@ -1039,6 +1047,7 @@ bool Cg::emit_mem(const S::Inst& ins) {
                 if (mask >> c & 1u) res[c] = tv(), valu(VOp::kCndmask, res[c], H(kInl0), raw[c], in[c]);
         }
     }
+    if (helpers.k != Opd::kNo) sop1(kSMovB64, H(kExec), helpers);
     if (result) {
         for (uint8_t c = 0; c < 4; ++c)
             if ((ins.dst.mask >> c & 1u) && res[c].k != Opd::kNo) write(c, res[c], false);
@@ -1057,6 +1066,7 @@ bool Cg::emit_img(const S::Inst& ins) {
     if (e >= ir.images.size() || e >= kGcnMaxImages || static_cast<uint8_t>(ins.atom) > 9u) return false;
     const bool atom = op == S::Op::kAtomImg, store = op == S::Op::kStImg;
     const bool cx = atom && ins.atom == S::AtomOp::kCmpXchg;
+    meta.writes_mem |= store || atom;
     const bool result = !store && ins.dst.file != S::File::kNone;
     if (atom && result && (ins.dst.mask & ~1u)) return false;
     uint8_t yc = 0xFF, zc = 0xFF; // coordinate components of y and of the layer / slice
@@ -1089,6 +1099,11 @@ bool Cg::emit_img(const S::Inst& ins) {
         const Opd ok32 = R(vreg(Rc::kS, 2, 2)), both = R(vreg(Rc::kS, 2, 2));
         valu(VOp::kCmpNeU, ok32, R(geo.v, 6), vgpr(H(kInl0)));
         sop2(kSAndB64, both, in, ok32);
+        in = both;
+    }
+    if (fs && (store || atom)) { // the live pixels only, not the helper lanes
+        const Opd both = R(vreg(Rc::kS, 2, 2));
+        sop2(kSAndB64, both, in, R(r_live));
         in = both;
     }
     // the T# lanes and the V# lanes
@@ -3176,6 +3191,7 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
     out_meta = GcnPipeShader{};
     out_meta.stage = ir.stage;
     out_meta.color0_all = (ir.stage == S::Stage::kFragment && ir.color0_all);
+    out_meta.early_depth = ir.stage == S::Stage::kFragment && ir.early_depth;
     out_meta.exp_f32 = opts.exp_f32;
     out_meta.rt_count = opts.rt_count;
     out_meta.col_fmt = opts.col_fmt;
@@ -3215,7 +3231,6 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
     g.regs[g.r_wave_off].flags = kRegWhole;
     g.regs[g.r_cb].flags = kRegWhole; // descriptor reloads may come after the last use seen now
     g.regs[g.r_tab].flags = kRegWhole;
-    g.r_sbuf = g.r_tab;
     g.r_live = g.vreg(Rc::kS, 2, 2, kRegSpill);
     g.r_run = g.vreg(Rc::kS, 2, 2, kRegSpill);
     if (!g.arrays.empty()) {
@@ -3225,6 +3240,23 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
         g.put(m);
         g.wait_lgkm();
         out_meta.uses_scratch = true;
+    }
+    bool sbufs = false;
+    for (const S::Inst& in : ir.code) sbufs |= in.op == S::Op::kLdG || in.op == S::Op::kStG || in.op == S::Op::kAtomG;
+    if (!g.cs && sbufs) { // graphics stages: the storage buffer table at the address in the texture table
+        const Opd t = g.smrd(kSmLoad2, R(g.r_tab), kGcnGfxSbufPtrDw * 4u, 2);
+        g.r_sbuf = t.v;
+        g.regs[g.r_sbuf].flags |= kRegWhole;
+        g.wait_lgkm();
+    }
+    if (!g.cs && !ir.images.empty()) { // graphics stages: the image table at the address in the texture table
+        if (ir.images.size() > kGcnMaxImages) return false;
+        out_meta.img_count = static_cast<uint32_t>(ir.images.size());
+        for (uint32_t i = 0; i < out_meta.img_count; ++i) out_meta.img_units[i] = ir.images[i].unit;
+        const Opd t = g.smrd(kSmLoad2, R(g.r_tab), kGcnGfxImgPtrDw * 4u, 2);
+        g.r_img = t.v;
+        g.regs[g.r_img].flags |= kRegWhole;
+        g.wait_lgkm();
     }
 
     if (g.vs) {
