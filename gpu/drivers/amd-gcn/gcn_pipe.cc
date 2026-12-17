@@ -3180,7 +3180,8 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
                                                            (per_line ? 1u : 2u) << 29); // AUTO_RESET_CNTL
     }
     const bool msaa = P::target_samples(st) > 1u && (st.rs.flags & abi::kPipeRsMultisample);
-    pm4_set_context_reg(emit, kCtxPaScModeCntl0, (stipple ? 1u << 2 : 0u) | (msaa ? 1u : 0u)); // LINE_STIPPLE, MSAA_ENABLE
+    // LINE_STIPPLE, VPORT_SCISSOR_ENABLE (the per-viewport scissors above), MSAA_ENABLE
+    pm4_set_context_reg(emit, kCtxPaScModeCntl0, (stipple ? 1u << 2 : 0u) | 1u << 1 | (msaa ? 1u : 0u));
     emit_msaa(d, st, st.blend[0], st.ncolor && st.color[0].valid() && P::fmt_is_integer(st.color[0].fmt),
               fs->raster & kGcnFsPerSample, dst_linear);
     // the stipple needs SWITCH_ON_EOP (and WD_SWITCH_ON_EOP from CIK)
