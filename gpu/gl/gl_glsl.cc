@@ -1515,16 +1515,16 @@ void install_program(ProgObj& p, sl::Program& np, bool keep, bool own_vs, bool o
     p.exec = false;
     p.prg = static_cast<sl::Program&&>(np);
     log_copy(p.log, p.prg.log);
-    bool cb_ok = true;
+    bool cb_ok = true; // reset() also forgets a failure of the link before
     for (uint32_t s = 0; s < sl::kLinkStages; ++s) {
-        p.cb[s].clear();
+        p.cb[s].reset();
         p.cb[s].append(p.prg.defaults[s].data(), p.prg.defaults[s].size());
         cb_ok &= !p.cb[s].failed();
     }
     p.sg_stale = kSgAll;
-    p.units.clear();
+    p.units.reset();
     p.units.resize(p.prg.samplers.size());
-    p.block_bind.clear();
+    p.block_bind.reset();
     p.block_bind.resize(p.prg.blocks.size());
     p.storage_bind.clear(), p.image_unit.clear();
     cb_ok &= p.storage_bind.resize(p.prg.storage.size()) && p.image_unit.resize(p.prg.images.size());
