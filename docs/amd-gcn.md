@@ -493,6 +493,10 @@ verified.
   with the shader, and the variants are cached with it (radeonsi's spi_shader_col_format key).
   Written MRTs with no bound target get no export. The internal clear and blit shaders use the same
   variants.
+  A shader that exports neither colour nor MRTZ still gets SPI_SHADER_COL_FORMAT 32_R for MRT0,
+  not in CB_SHADER_MASK. Without export memory GFX6-8 ignore the EXEC mask, so KILL would not
+  apply (radeonsi). Examples are depth-only draws with discard and the stencil bit passes of blits
+  and uploads.
 - **Dual-source blending (kPipeFeatDualSrc):** as radeonsi does it.
   - An FS variant exports the second colour (Sem::kColor1) to MRT1 in target 0's export format and
     drops any further colours.

@@ -2320,7 +2320,11 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     pm4_set_context_reg_seq(emit, kCtxCbBlendRed, bcol, 4u);
     pm4_set_context_reg(emit, kCtxCbTargetMask, target_mask);
     pm4_set_context_reg(emit, kCtxCbShaderMask, shader_mask);
-    pm4_set_context_reg(emit, kCtxSpiShaderColFormat, fs->mrt_mask ? fs->col_fmt : 0u);
+    // GFX6-8 ignore the EXEC mask without export memory, so KILL would not apply: 32_R for MRT0 when nothing else is
+    // exported, not in CB_SHADER_MASK (radeonsi si_shader_variant_info)
+    const uint32_t col_fmt = fs->mrt_mask ? fs->col_fmt : 0u;
+    pm4_set_context_reg(emit, kCtxSpiShaderColFormat,
+                        col_fmt || fs->writes_depth || fs->writes_mask ? col_fmt : kGcnSpi32R);
     // Stoney's RB+ takes dual-source blending without its optimizations (DISABLE_DUAL_QUAD, SX_MRTn_BLEND_OPT 0)
     const bool rbplus = d->device_id == 0x98E4u;
     // MODE: CB_NORMAL, or CB_ELIMINATE_FAST_CLEAR for the eliminate pass
