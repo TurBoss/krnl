@@ -392,11 +392,14 @@ Haswell passes 140 tests that are skipped here. 54 ask for `GL_ARB_texture_cube_
 
 ## Votes, helper invocations, derivatives, own targets and exchanges
 
-`caps_hook()` reports these for every Intel chip. Checked for Haswell and Sandy Bridge against the PRM, the compiler in the EU
-simulator and the batches of host tests, not yet on hardware.
+`caps_hook()` reports these for every Intel chip. Checked for Haswell and Sandy Bridge against the PRM, programs of the compiler
+in the EU simulator and the batches of host tests, not yet on hardware. The simulator ran votes in all graphics stages, helper
+invocations, derivatives and conversions for both chips. It ran the exchange of floats in compute programs of Sandy Bridge only;
+for Haswell they were compiled and validated. Votes of compute programs use the same code and have no test.
 
-- `kPipeFeat2GroupVote`: a thread is the group. That is 8 or 16 pixels or work items, 8 vertices on Sandy Bridge, and the two
-  vertices, patches, primitives or invocations of a SIMD4x2 thread on Haswell.
+- `kPipeFeat2GroupVote`: a thread is the group. That is 8 or 16 pixels or work items, and two vertices, also of
+  evaluation shaders. Two control shader invocations. Two primitives in geometry shaders of Haswell, or one where a thread has
+  one: with instances, with many registers, and always on Sandy Bridge.
 - `kPipeFeat2HelperInput`: R1.7 of the pixel payload has the mask of the lit pixels, with a copy in bits 15:0 that kills may
   change (Haswell PRM, 3D-Media-GPGPU Engine, page 622; Sandy Bridge PRM, volume 2 part 1, page 342).
 - `kPipeFeat2FineDerivatives`: one `Align16` add whose swizzles take both operands from the pixel's own row or column. Sandy
