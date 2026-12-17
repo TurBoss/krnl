@@ -190,6 +190,14 @@ per command. Larger payloads corrupted terminal text on HD 3000. Wider rows use 
   a buffer that is off. With all four buffers in use there is none, and the primitives of such a stream are not counted:
   a declaration for a buffer in use would move its offset by the pitch for each vertex, also without data (PRM,
   `SO_WRITE_OFFSET`). The PRM does not say what an empty one without any buffer does.
+- Tessellation uses the hull shader, tessellator and domain shader (`emit_tessellation()`). Not run on hardware yet. From the PRM:
+  - The semaphores of the hull shader are a region of the URB of 16 rows of 64 bytes (2b, `3DSTATE_HS`, Semaphore Handle: "64 DWs
+    (16 - 512b URB entries)"; `3DSTATE_GS` says 256 dwords for the same 16 rows, so the larger size is reserved). `urb_split()` puts it
+    behind the entries of the hull shader. A batch that draws patches clears it with `MI_URB_CLEAR` behind a pipeline flush, each
+    patch leaves its semaphore at 0.
+  - Hull shader entries are limited to 128 (GT1: 64), those of the domain shader to 10 up to 960 (GT1: 384), in multiples of 8 below
+    9 rows. Where the stages want more than there is, each gets its minimum and a share of the rest. The largest patch and
+    the largest output of a geometry shader that the limits allow fit together on every GT.
 - Compute shaders run through the media pipeline (`render_compute.cc`): `MEDIA_VFE_STATE`, push constants by `MEDIA_CURBE_LOAD`,
   `GPGPU_WALKER`, shared memory in an L3 partition. Images are raw buffers (`HwCaps::raw_images`), the program packs and unpacks
   the texels: typed reads do not have all formats. The PRM (3D-Media-GPGPU Engine, p. 213) has two lists with the same title and an

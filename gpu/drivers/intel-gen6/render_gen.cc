@@ -16,7 +16,8 @@ const HwCaps& hw_caps(const Device& d) {
     static constexpr HwCaps kGen75 = {.samples = 1 | 4 | 8, .system_copies = true, .polygon_ids = false, .storage_range = 1u << 30,
                                       .raw_images = 4, .raw_range = 1u << 30, .gfx_stores = true, .sample_shading = true,
                                       .multi_viewport = true, .cull_distance = true, .stencil_views = true, .empty_samples = true,
-                                      .vertex_streams = gpu::shader::kMaxVertexStreams, .native_layout = true, .max_store = 1024};
+                                      .tessellation = true, .tess_domain = true, .vertex_streams = gpu::shader::kMaxVertexStreams,
+                                      .native_layout = true, .max_store = 1024};
     constexpr uint32_t kGt1Threads = 24, kGt2Threads = 60; // PRM volume 1 part 1, 3.2.1
     // crocus_screen.c, genxml field widths; a vertex URB entry has at most 5 x 128 bytes
     static constexpr HwCaps kGen60 = {
@@ -87,7 +88,9 @@ bool scratch_grow(Device& d, ScratchStage k, uint32_t need) {
 
 bool scratch_ready(Device& d, const DrawSetup& s) {
     return scratch_grow(d, kScratchVs, s.vs->prog.scratch) && scratch_grow(d, kScratchFs, s.fs->prog.scratch) &&
-           scratch_grow(d, kScratchGs, s.gs ? s.gs->prog.scratch : 0);
+           scratch_grow(d, kScratchGs, s.gs ? s.gs->prog.scratch : 0) &&
+           scratch_grow(d, kScratchHs, s.tcs ? s.tcs->prog.scratch : 0) &&
+           scratch_grow(d, kScratchDs, s.tes ? s.tes->prog.scratch : 0);
 }
 
 } // namespace fb::gen6
