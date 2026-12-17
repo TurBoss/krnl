@@ -161,33 +161,45 @@ void ownership() {
     d.z_dirty = true;
     assert(depth_acquire(d, a, layout) && d.z_dirty && dispatches == 1);
     fail = true;
-    assert(!depth_acquire(d, b, layout) && d.z_dirty && d.cached_z.mem.vram == a.mem.vram);
+    assert(!depth_acquire(d, b, layout) && !d.z_dirty && !d.cached_z.valid());
     assert(dispatches == 2 && d.z_stores == 0);
     fail = false;
-    assert(depth_acquire(d, b, layout) && !d.z_dirty && dispatches == 4);
-    assert(d.z_loads == 2 && d.z_stores == 1);
-    assert(depth_resolve(d) && !d.cached_z.valid() && dispatches == 4);
+    assert(depth_acquire(d, b, layout) && !d.z_dirty && dispatches == 3);
+    assert(d.z_loads == 2 && d.z_stores == 0);
+    assert(depth_resolve(d) && !d.cached_z.valid() && dispatches == 3);
     assert(depth_acquire(d, a, layout));
     d.z_dirty = true;
     depth_discard(d);
-    assert(!d.z_dirty && !d.cached_z.valid() && dispatches == 5);
-    assert(depth_fill(d, a, 0xff000000, 0xff000000) && dispatches == 6);
+    assert(!d.z_dirty && !d.cached_z.valid() && dispatches == 4);
+    assert(depth_fill(d, a, 0xff000000, 0xff000000) && dispatches == 5);
     assert(!depth_convert(d, b, d.render + 65536, layout, false));
     Module fill;
     assert(fb::linear_blit::build(fill, false) && compile_compute(d.isa, fill, d.fill));
-    assert(depth_clear_tiles(d, a, 0x3f800000) && d.z_dirty && dispatches == 7);
-    assert(depth_acquire(d, a, layout) && dispatches == 7);
-    assert(depth_clear_tiles(d, a, 0) && dispatches == 8 && d.z_stores == 1);
+    assert(depth_clear_tiles(d, a, 0x3f800000) && d.z_dirty && dispatches == 6);
+    assert(depth_acquire(d, a, layout) && dispatches == 6);
+    assert(depth_clear_tiles(d, a, 0) && dispatches == 7 && d.z_stores == 0);
     fail = true;
-    assert(!depth_clear_tiles(d, b, 0) && d.z_dirty && d.cached_z.mem.vram == a.mem.vram);
+    assert(!depth_clear_tiles(d, b, 0) && !d.z_dirty && !d.cached_z.valid() && dispatches == 8);
     fail = false;
-    assert(depth_clear_tiles(d, b, 0) && d.z_stores == 2 && dispatches == 11);
-    depth_discard(d);
+    assert(depth_clear_tiles(d, b, 0) && d.z_stores == 0 && dispatches == 9);
+    assert(depth_clear_tiles(d, a, 0) && d.z_stores == 1 && dispatches == 11);
+
+    // A stopped queue or a failed writeback must not lock the buffer out.
+    d.queue.ready = false;
+    assert(depth_resolve_host(d, a.mem.vram + 8, 4) && !d.z_dirty && !d.cached_z.valid());
+    assert(dispatches == 11);
+    d.queue.ready = true;
+    assert(depth_clear_tiles(d, a, 0) && d.z_dirty && dispatches == 12);
+    assert(depth_resolve_host(d, b.mem.vram + b.mem.size, 4) && d.z_dirty);
+    fail = true;
+    assert(depth_resolve_host(d, a.mem.vram, a.mem.size) && !d.z_dirty && !d.cached_z.valid());
+    fail = false;
+    assert(dispatches == 13 && d.z_stores == 1);
     b.mem.vram = d.vram + d.bytes;
     assert(!depth_acquire(d, b, layout) && !depth_fill(d, b, 0, 0xffffff));
     --a.mem.size;
     a.mem.size -= (stride - w) * 4;
-    assert(!depth_acquire(d, a, layout) && dispatches == 11);
+    assert(!depth_acquire(d, a, layout) && dispatches == 13);
 }
 } // namespace
 

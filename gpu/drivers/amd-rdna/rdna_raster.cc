@@ -510,12 +510,6 @@ bool triangle_test(Device& d) {
 }
 } // namespace
 
-static bool overlaps_depth(const Device& d, uintptr_t start, uint64_t size) {
-    const auto& z = d.cached_z.mem;
-    if (!size || !d.cached_z.valid()) return false;
-    return start <= z.vram ? z.vram - start < size : start - z.vram < z.size;
-}
-
 void attach_raster(Device& d) {
     if (!gfx_ring_init(d, d.gfx)) {
         d.graphics_info = "ring_failed";
@@ -534,12 +528,11 @@ void attach_raster(Device& d) {
     if (!triangle_test(d)) return;
     d.graphics_info = "raster";
     d.base.pipe_resolve_host = [](FbDev* self, uintptr_t ptr, uint64_t size) {
-        auto& dev = *reinterpret_cast<Device*>(self);
-        return !overlaps_depth(dev, ptr, size) || depth_resolve(dev);
+        return depth_resolve_host(*reinterpret_cast<Device*>(self), ptr, size);
     };
     d.base.hw_vram_free = [](FbDev* self, uint64_t offset, uint64_t size) {
         auto& dev = *reinterpret_cast<Device*>(self);
-        if (overlaps_depth(dev, reinterpret_cast<uintptr_t>(self->pixels) + offset, size)) depth_discard(dev);
+        if (depth_overlaps(dev, reinterpret_cast<uintptr_t>(self->pixels) + offset, size)) depth_discard(dev);
     };
     d.base.pipe_raster = raster;
     d.base.pipe_raster_clear = clear;

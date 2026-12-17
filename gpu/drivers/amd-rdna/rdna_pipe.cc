@@ -318,14 +318,28 @@ void depth_discard(Device& d) {
     d.z_dirty = false;
 }
 
+// A failed writeback loses the tiles' contents rather than keeping the
+// buffer locked out until it is freed.
 bool depth_resolve(Device& d) {
+    bool ok = true;
     if (d.z_dirty) {
         DepthLayout layout;
-        if (!layout.init(d.read(0x263e), d.cached_z.width, d.cached_z.height) ||
-            !depth_convert(d, d.cached_z, d.render, layout, true)) return false;
-        ++d.z_stores;
+        ok = d.queue.ready && layout.init(d.read(0x263e), d.cached_z.width, d.cached_z.height) &&
+             depth_convert(d, d.cached_z, d.render, layout, true);
+        if (ok) ++d.z_stores;
     }
     depth_discard(d);
+    return ok;
+}
+
+bool depth_overlaps(const Device& d, uintptr_t start, uint64_t size) {
+    const auto& z = d.cached_z.mem;
+    if (!size || !d.cached_z.valid()) return false;
+    return start <= z.vram ? z.vram - start < size : start - z.vram < z.size;
+}
+
+bool depth_resolve_host(Device& d, uintptr_t start, uint64_t size) {
+    if (depth_overlaps(d, start, size)) (void)depth_resolve(d);
     return true;
 }
 
