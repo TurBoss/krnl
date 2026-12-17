@@ -885,13 +885,38 @@ bool intrin_const_foldable(In in) {
     }
 }
 
+constexpr uint32_t kNumBiVars = sizeof(kBiVars) / sizeof(kBiVars[0]);
+constexpr int str_cmp(const char* a, const char* b) {
+    while (*a && *a == *b) ++a, ++b;
+    return static_cast<uint8_t>(*a) - static_cast<uint8_t>(*b);
+}
+// kBiVars by name, entries of one name in table order: lookups search it instead of the whole table
+struct BiVarIndex {
+    uint16_t at[kNumBiVars];
+    constexpr BiVarIndex() : at() {
+        for (uint32_t i = 0; i < kNumBiVars; ++i) {
+            uint32_t k = i;
+            for (; k > 0 && str_cmp(kBiVars[at[k - 1]].name, kBiVars[i].name) > 0; --k) at[k] = at[k - 1];
+            at[k] = static_cast<uint16_t>(i);
+        }
+    }
+};
+constexpr BiVarIndex kBiVarIndex;
+
 Bi builtin_var(const Shader& sh, const char* name, uint32_t& loc, bool& readonly) {
     const uint8_t st = static_cast<uint8_t>(1u << static_cast<uint32_t>(sh.stage));
-    for (const BiVar& v : kBiVars)
-        if ((v.stage & st) && str_eq(v.name, name)) {
-            loc = v.bi == Bi::kDrawParam ? kNone : v.loc, readonly = v.ro;
-            return v.bi;
-        }
+    uint32_t lo = 0, hi = kNumBiVars;
+    while (lo < hi) {
+        const uint32_t mid = (lo + hi) / 2;
+        if (str_cmp(kBiVars[kBiVarIndex.at[mid]].name, name) < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    for (; lo < kNumBiVars && str_eq(kBiVars[kBiVarIndex.at[lo]].name, name); ++lo) {
+        const BiVar& v = kBiVars[kBiVarIndex.at[lo]];
+        if (!(v.stage & st)) continue;
+        loc = v.bi == Bi::kDrawParam ? kNone : v.loc, readonly = v.ro;
+        return v.bi;
+    }
     loc = kNone, readonly = false;
     return Bi::kState;
 }

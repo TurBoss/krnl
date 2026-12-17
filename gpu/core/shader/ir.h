@@ -118,7 +118,13 @@ struct OpInfo {
     uint8_t srcs;
     OpClass cls;
 };
-const OpInfo& op_info(Op op);
+inline constexpr OpInfo kOpInfo[] = {
+#define GPU_SHADER_OP_INFO(n, s, c) {#n, s, OpClass::c},
+    GPU_SHADER_OPS(GPU_SHADER_OP_INFO)
+#undef GPU_SHADER_OP_INFO
+};
+// Inline: the passes ask for every instruction
+inline const OpInfo& op_info(Op op) { return kOpInfo[static_cast<uint8_t>(op) < static_cast<uint8_t>(Op::kCount) ? static_cast<uint8_t>(op) : 0]; }
 
 // Class kD: bits 0 and 1 of the write mask stand for doubles 0 and 1, the others are 0. The x and y entries of a swizzle
 // pick the double (0 or 1) that double 0 and 1 of the result take, z and w are ignored. 32-bit operands of the
