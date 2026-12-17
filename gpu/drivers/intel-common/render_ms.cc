@@ -117,12 +117,12 @@ template <class Copy> bool zs_texels(Device& d, const P::Surface& dst, const P::
     if (!target_aspect(dst.fmt, kind, both, da) || !target_aspect(src.fmt, kind, from || lend_src, sa)) return false;
     if (stencil) stencil_wrote(d, dst.mem);
     const bool full = !both && c.r.w == dst.width && c.r.h == dst.height;
-    if (!(lend_src ? zs_borrow(d, src, c.src) : zs_target(d, src, kind, false, false, c.src)) ||
-        !(lend_dst ? zs_borrow(d, dst, c.dst) : zs_target(d, dst, kind, true, full, c.dst)))
+    if (!(lend_src ? borrow(d, src, {src.width, src.height, src.layers}, gpu::pipe::kMaxTargets, c.src) : zs_target(d, src, kind, false, false, c.src)) ||
+        !(lend_dst ? borrow(d, dst, {dst.width, dst.height, dst.layers}, gpu::pipe::kMaxTargets, c.dst) : zs_target(d, dst, kind, true, full, c.dst)))
         return false;
     copy();
     c.dst.format = da.view, c.src.format = sa.view, c.dst.integer = c.src.integer = true;
-    return rect_copy_zs(d, c) && (!lend_dst || zs_return(d, dst));
+    return rect_copy_zs(d, c) && (!lend_dst || give_back(d, dst, c.dst));
 }
 
 bool zs_aspect_blit(Device& d, const P::Surface& dst, const P::Surface& src, ShadowKind kind, const Axis& x, const Axis& y) {

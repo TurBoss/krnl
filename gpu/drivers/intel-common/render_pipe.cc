@@ -629,22 +629,65 @@ bool draws_lines(const P::State& st, const P::Draw& dr, const DrawSetup& s) {
                                dr.prim == Prim::kLinesAdj || dr.prim == Prim::kLineStripAdj);
 }
 
-// The colour targets are the same level as depth, in textures of the same size
-bool same_level(const P::State& st) {
-    const P::Surface& z = st.zs;
-    for (uint32_t i = 0; i < st.ncolor; ++i)
-        if (const P::Surface& c = st.color[i]; c.valid() && (!is_native(c) || c.level != z.level || c.tex_width != z.tex_width ||
-            c.tex_height != z.tex_height || c.layers != z.layers || c.target == abi::PipeTexTarget::k3D || is_1d(native_texture(c))))
-            return false;
+TargetSize tex_size(const P::Surface& s) {
+    return is_native(s) ? TargetSize{s.tex_width, s.tex_height, s.layers} : TargetSize{s.width, s.height, s.layers};
+}
+bool is_2d(const P::Surface& s) { // depth of 1D textures is, their colour is not
+    return is_native(s) && s.target != abi::PipeTexTarget::k3D && (P::fmt_info(s.fmt).kind == P::kDepth || !is_1d(native_texture(s)));
+}
+bool same_size(const TargetSize& a, const TargetSize& b) { return a.w == b.w && a.h == b.h && a.layers == b.layers; }
+
+// Are both the same level of textures of the same kind and size?
+bool alike(const P::Surface& a, const P::Surface& b) {
+    const bool volume = a.target == abi::PipeTexTarget::k3D;
+    return is_native(a) == is_native(b) && a.samples == b.samples && a.level == b.level && same_size(tex_size(a), tex_size(b)) &&
+           is_2d(a) == is_2d(b) && volume == (b.target == abi::PipeTexTarget::k3D) && (!volume || a.depth == b.depth);
+}
+
+// Without HwCaps::level_targets the size, level and layers of all targets have to agree, unless they are single surfaces.
+// Colour of such draws is bound as it is or as a copy in s.loan, for depth size says what the copy has to be like.
+bool fit_targets(Device& d, const P::State& st, DrawSetup& s, TargetSize& size) {
+    const auto target = [&](uint32_t i) { return i < st.ncolor ? &st.color[i] : &st.zs; };
+    const uint32_t n = st.ncolor + s.has_depth;
+    const P::Surface *first = nullptr, *plain = nullptr; // the first one, and the first that others can be copied for
+    bool same = true, flat = true, layered = false, copies = true;
+    for (uint32_t i = 0; i < n; ++i) {
+        const P::Surface& t = *target(i);
+        if (!t.valid()) continue;
+        if (!first) first = &t, size = {t.width, t.height, t.layers};
+        if (!plain && is_2d(t) && !t.level) plain = &t;
+        same = same && alike(*first, t), flat = flat && is_2d(t), layered = layered || t.layers > 1, copies = copies && is_native(t);
+        size.w = t.width < size.w ? t.width : size.w, size.h = t.height < size.h ? t.height : size.h;
+    }
+    if (!layered) {
+        if (!s.has_depth || !st.zs.level) return true;
+        if (!same || !flat) return size = {st.zs.width, st.zs.height, 1}, s.loan = kLoanZs, true;
+        for (uint32_t i = 0; i < st.ncolor; ++i)
+            if (st.color[i].valid() && !native_surface(d, st.color[i], ShadowKind::kColor, s.rt[i], false)) return false;
+        return true;
+    }
+    if (same) return true;
+    if (!copies) return no(d, "sizes of layered targets");
+    if (plain) size = tex_size(*plain);
+    for (uint32_t i = 0; i < n; ++i) {
+        const P::Surface& t = *target(i);
+        if (!t.valid() || (is_2d(t) && !t.level && same_size(tex_size(t), size))) continue;
+        s.loan |= i < st.ncolor ? 1u << i : kLoanZs;
+        if (i < st.ncolor && !borrow(d, t, size, i, s.rt[i])) return no(d, "copy of a layered target");
+    }
     return true;
 }
 
-// Depth of a lower level where the hardware wants all targets to be the same one: colour is bound that way, or depth is a copy
-bool lower_depth(Device& d, const P::State& st, DrawSetup& s) {
-    if (!same_level(st)) return s.loan = true, zs_borrow(d, st.zs, s.depth);
+// Copies of targets that the draw wrote
+bool return_loans(Device& d, const P::State& st, const DrawSetup& s) {
+    uint32_t written = s.ds.depth_write || s.ds.stencil ? s.loan & kLoanZs : 0;
     for (uint32_t i = 0; i < st.ncolor; ++i)
-        if (st.color[i].valid() && !native_surface(d, st.color[i], ShadowKind::kColor, s.rt[i], false)) return false;
-    return true;
+        if (s.blend[i].color_mask) written |= s.loan & 1u << i;
+    if (!written) return true;
+    bool ok = draws_submit(d);
+    for (uint32_t i = 0; i < st.ncolor; ++i)
+        if (written >> i & 1) ok = ok && give_back(d, st.color[i], s.rt[i]);
+    return ok && (!(written & kLoanZs) || give_back(d, st.zs, s.depth));
 }
 
 bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageBind* gs_stage, TessBind* tess) {
@@ -706,29 +749,32 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageB
     s.rs = st.rs;
     if (has_int || (!hw_caps(d).smooth_hiz && !draws_lines(st, dr, s))) // not allowed by the hardware, costs hierarchical depth
         s.rs.flags &= ~abi::kPipeRsLineSmooth;
+    const P::DepthStencil& ds = st.ds;
+    s.has_stencil = st.zs.valid() && ds.stencil && has_stencil(st.zs);
+    const bool one = s.has_stencil && zs_combined(d, st.zs), tied = s.has_stencil && zs_tied(d, st.zs);
+    s.has_depth = st.zs.valid() && (ds.depth_test || ds.depth_write || one || tied);
+    TargetSize size;
+    if (!hw_caps(d).level_targets && !fit_targets(d, st, s, size)) return false;
     if (st.zs.valid()) {
-        const P::DepthStencil& ds = st.ds;
-        s.has_depth = ds.depth_test || ds.depth_write;
-        s.has_stencil = ds.stencil && has_stencil(st.zs);
-        const bool writes = ds.front.writemask || ds.back.writemask, one = s.has_stencil && zs_combined(d, st.zs);
-        const bool tied = s.has_stencil && zs_tied(d, st.zs), smooth = !hw_caps(d).smooth_hiz && s.rs.flags & abi::kPipeRsLineSmooth;
-        if (one || tied) s.has_depth = true;
-        if (tied && smooth && !(s.loan = zs_borrow(d, st.zs, s.depth))) return no(d, "stencil of antialiased lines");
-        if (one || s.loan) s.has_stencil = false; // in the same buffer
+        const bool writes = ds.front.writemask || ds.back.writemask, smooth = !hw_caps(d).smooth_hiz && s.rs.flags & abi::kPipeRsLineSmooth;
+        if (tied && smooth && !(s.loan & kLoanZs)) s.loan |= kLoanZs, size = {st.zs.width, st.zs.height, st.zs.layers};
+        const bool lent = s.loan & kLoanZs;
+        if (lent && !borrow(d, st.zs, size, P::kMaxTargets, s.depth)) return no(d, "copy of depth");
+        if (one || lent) s.has_stencil = false; // in the same buffer
         const bool own = is_native(st.zs) || st.zs.samples > 1;
-        if (s.has_depth && !s.loan && !(own ? hiz_draw(d, st.zs, s.depth, !smooth)
+        if (s.has_depth && !lent && !(own ? hiz_draw(d, st.zs, s.depth, !smooth)
                                             : zs_target(d, st.zs, ShadowKind::kDepth, ds.depth_write || (one && writes), false, s.depth)))
             return no(d, "depth target shadow");
-        if (tied && !s.loan && !s.depth.hiz.bound()) return no(d, "stencil without hierarchical depth");
+        if (tied && !lent && !s.depth.hiz.bound()) return no(d, "stencil without hierarchical depth");
         if (s.has_stencil && !zs_target(d, st.zs, ShadowKind::kStencil, writes, false, s.stencil))
             return no(d, "stencil target shadow");
-        if (s.has_depth && s.depth.lod && !hw_caps(d).level_targets && !lower_depth(d, st, s)) return no(d, "depth of a lower level");
         s.fb_width = sized && s.fb_width < st.zs.width ? s.fb_width : st.zs.width;
         s.fb_height = sized && s.fb_height < st.zs.height ? s.fb_height : st.zs.height;
         s.layers = s.layers > st.zs.layers ? s.layers : st.zs.layers;
     } else if (!sized) { // no target: the viewport and the scissor alone limit the draw
         s.fb_width = s.fb_height = hw_caps(d).max_dim, s.layers = hw_caps(d).max_layers;
     }
+    if (s.loan) s.layers = size.layers;
     s.ds = st.ds, s.views = st.views;
     for (uint32_t i = 0; i < s.views; ++i) s.view[i] = P::view(st, i);
     if (!setup_stage(d, st, 0, *s.vs, st.vs_ir, s.stage[0]) || !setup_stage(d, st, 1, *s.fs, st.fs_ir, s.stage[1])) return false;
@@ -970,7 +1016,7 @@ bool draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     if (ok) keep_zs(d.r3d->od, *s, hw_caps(d));
     if (ok && !scratch_ready(d, *s)) ok = no(d, "scratch space");
     ok = ok && (append_draw(d, *s) || no(d, "draw batch")) && (!counts || draws_submit(d) || no(d, "query submission"));
-    if (ok && s->loan && (s->ds.depth_write || s->ds.stencil)) ok = draws_submit(d) && (zs_return(d, st.zs) || no(d, "depth of a lower level"));
+    if (ok && s->loan) ok = return_loans(d, st, *s) || no(d, "copies of targets");
     for (HwQuery* x : q)
         if (ok && x) x->counted = true;
     if (ok && s->has_depth && s->depth.hiz.bound() && s->ds.depth_test && s->ds.depth_write) hiz_wrote(d, st.zs);

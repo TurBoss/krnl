@@ -217,7 +217,7 @@ struct DrawSetup {
     gpu::pipe::Blend blend[gpu::pipe::kMaxTargets];
     float blend_color[4] = {};
     bool has_depth = false, has_stencil = false;
-    bool loan = false; // depth is that of zs_borrow()
+    uint32_t loan = 0; // targets that are copies (borrow()): a bit for each colour and kLoanZs
     HwSurf depth, stencil;
     gpu::pipe::DepthStencil ds;
     gpu::pipe::Raster rs;
@@ -363,7 +363,7 @@ struct Render {
     HwShader *rect_vs = nullptr, *rect_sample = nullptr, *rect_fetch = nullptr, *rect_const = nullptr,
              *rect_mono = nullptr, *rect_nearest = nullptr;
     Mem staging;                  // linear memory of reads and moves of native surfaces, grown on demand
-    Mem loan;                     // depth buffer of zs_borrow(), grown on demand
+    Mem loan[gpu::pipe::kMaxTargets + 1]; // targets of borrow(), grown on demand
     HwShader* rect_zs[4] = {};       // + 1: between W tiles, + 2: scaled; all but the first created on first use
     HwShader* rect_depth[2] = {};    // depth from a fetched or filtered texel, created on first use
     HwShader* rect_w[2] = {};        // texel copies from and to W tiles, created on first use
@@ -547,10 +547,14 @@ bool native_copy(Device& d, const gpu::pipe::Texture& t, uint32_t level, uint32_
                  uint64_t vram, uint32_t pitch, bool to_mem);
 bool native_hiz(const Device& d, const gpu::pipe::Texture& t, uint32_t level, HwSurf& s); // s.hiz of that level; false: it has none
 bool staging(Device& d, uint64_t bytes); // Render::staging has that size
-// A copy of depth and stencil in one buffer without other levels, for draws that cannot have them where they are. The second
-// one writes it back after the draw.
-bool zs_borrow(Device& d, const gpu::pipe::Surface& zs, HwSurf& out);
-bool zs_return(Device& d, const gpu::pipe::Surface& zs);
+// A copy of a target as a surface of that size without other levels, for draws that cannot have it where it is; stencil is with
+// depth. Render::loan[slot] has it. The second one writes it back after the draw.
+struct TargetSize {
+    uint32_t w = 0, h = 0, layers = 1;
+};
+inline constexpr uint32_t kLoanZs = 1u << gpu::pipe::kMaxTargets;
+bool borrow(Device& d, const gpu::pipe::Surface& of, const TargetSize& size, uint32_t slot, HwSurf& out);
+bool give_back(Device& d, const gpu::pipe::Surface& to, const HwSurf& loan);
 bool native_move(Device& d, const gpu::pipe::Surface& dst, const gpu::pipe::Rect& dr, const gpu::pipe::Surface& src,
                  const gpu::pipe::Rect& sr, uint32_t aspect); // copy within an image; aspect: 0 or abi::kPipeCopy*
 

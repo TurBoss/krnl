@@ -453,7 +453,10 @@ not yet run on the Air.
 - All targets of a draw have to have the same size unless they have one level and one layer. So a level or a slice of a volume
   is bound as a surface of its own with `X Offset` and `Y Offset` (`HwCaps::level_targets`, `slice_surface()`).
 - A lower level of depth needs the same level of colour textures of the same size, then both are bound with their level. Else the
-  draw gets a copy of the level in a buffer of its own, which is written back behind it (`zs_borrow()`).
+  draw gets a copy of the level in a buffer of its own, which is written back behind it (`borrow()`).
+- Layered draws have all targets as they are when level, texture size, number of layers and type agree. Else those that differ
+  from the first level 0 of a 2D array are copies of its size for the draw, colour as well (`fit_targets()`). Targets with
+  several samples cannot be copied that way, such draws are refused.
 - The PRM allows separate stencil only together with hierarchical depth, and that only with separate stencil (volume 2 part 1,
   3DSTATE_DEPTH_BUFFER). Neither has levels. So `zs_combined()` chooses once for each texture, from its format and size only, and
   `set hiz 0` turns hierarchical depth off just where no stencil depends on it.

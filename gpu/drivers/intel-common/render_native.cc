@@ -105,7 +105,7 @@ P::Rect in_elements(const P::Texture& t, const P::Rect& r) {
     return {r.x / bw, r.y / bw, (r.w + bw - 1) / bw, (r.h + bw - 1) / bw};
 }
 
-// Draws between elements r of an image and rows of packed texels from `linear` on. aspect: 0 or abi::kPipeCopy*, whose
+// Draws between elements r of an image and rows of packed texels from `linear` on, or an image of such texels in tiles. aspect: 0 or abi::kPipeCopy*, whose
 // texels have 4 bytes (2 for Z16) or 1.
 bool region_draws(const Device& d, const P::Texture& t, uint32_t level, uint32_t slice, const P::Rect& r, uint32_t aspect,
                   const HwSurf& linear, bool to_linear, gpu::Vec<CopyRect>& out) {
@@ -136,7 +136,8 @@ bool region_draws(const Device& d, const P::Texture& t, uint32_t level, uint32_t
         uint32_t x, y;
         HwSurf tex = elements(d, t, p[i], level, slice, x, y), lin = linear;
         const uint32_t parts = p[i].parts;
-        lin.integer = true, lin.width = r.w * parts, lin.height = r.h;
+        lin.integer = true;
+        if (!lin.tiled_x && !lin.tiled_y) lin.width = r.w * parts, lin.height = r.h;
         x += r.x * parts, y += r.y;
         lin.format = aspect ? p[i].a.view : p[i].a.linear;
         if (to_linear) {
@@ -271,47 +272,51 @@ static bool grow(Device& d, Mem& m, uint64_t bytes, bool sys) {
     if (m && m.size >= bytes) return true;
     if (m) (void)gpu_idle(d), mem_free(d, m);
     m = sys ? sys_alloc(d, bytes) : driver_alloc(d, bytes);
-    return m || no(d, sys ? "staging memory" : "depth buffer copy", static_cast<uint32_t>(bytes));
+    return m || no(d, sys ? "staging memory" : "copy of a target", static_cast<uint32_t>(bytes));
 }
 
 // Linear memory for reads and moves
 bool staging(Device& d, uint64_t bytes) { return grow(d, d.r3d->staging, bytes, true); }
 
-static bool loan_surface(const Device& d, const P::Surface& zs, HwSurf& s, uint64_t& bytes) {
+static bool loan_surface(const Device& d, P::PipeFmt f, const TargetSize& size, HwSurf& s, uint64_t& bytes) {
+    const bool color = P::fmt_info(f).kind != P::kDepth;
+    const ShadowKind kind = color ? ShadowKind::kColor : ShadowKind::kDepth;
     Aspect a;
-    if (!target_aspect(zs.fmt, ShadowKind::kDepth, true, a)) return false;
+    if (!target_aspect(f, kind, true, a)) return false;
     s = HwSurf{};
-    s.format = a.hw, s.width = zs.width, s.height = zs.height, s.pitch = align(zs.width * a.bytes, 128);
-    s.tiled_y = true, s.depth = zs.layers;
-    const uint32_t rows = target_rows(d, ShadowKind::kDepth, zs.height);
-    if (zs.layers > 1) s.qpitch = rows, s.mip_rows = true;
-    bytes = uint64_t{align(rows * zs.layers, kTileRows)} * s.pitch;
-    return true;
+    s.format = color ? fmt_tex(f) : a.hw, s.integer = color && P::fmt_is_integer(f);
+    s.tiled_x = color && a.bytes > hw_caps(d).max_tiled_bytes, s.tiled_y = !s.tiled_x;
+    s.width = size.w, s.height = size.h, s.depth = size.layers;
+    const uint32_t rows = target_rows(d, kind, size.h), tile = s.tiled_x ? 512 : kTileBytes;
+    s.pitch = align(size.w * a.bytes, tile);
+    if (size.layers > 1) s.qpitch = rows, s.mip_rows = true;
+    bytes = uint64_t{align(rows * size.layers, kTileRows)} * s.pitch;
+    return s.format != kNoSurfaceFormat;
 }
 
-static bool loan_copy(Device& d, const P::Surface& zs, const HwSurf& s, bool back) {
-    const P::Texture t = native_texture(zs);
-    if (!hiz_access(d, t, zs.level, 1, zs.layer, zs.layers, back, back)) return false;
+// What both have of the texels
+static bool loan_copy(Device& d, const P::Surface& of, const HwSurf& s, bool back) {
+    const P::Texture t = native_texture(of);
+    const auto least = [](uint32_t a, uint32_t b) { return a < b ? a : b; };
+    const P::Rect r{0, 0, least(of.width, s.width), least(of.height, s.height)};
+    const uint32_t layers = least(of.layers, s.depth);
+    if (!hiz_access(d, t, of.level, 1, of.layer, layers, back, back && whole(t, of.level, r))) return false;
     gpu::Vec<CopyRect> list;
-    for (uint32_t l = 0; l < zs.layers; ++l)
-        if (!region_draws(d, t, zs.level, zs.layer + l, {0, 0, zs.width, zs.height}, 0, layer_of(s, l), !back, list)) return false;
+    for (uint32_t l = 0; l < layers; ++l)
+        if (!region_draws(d, t, of.level, of.layer + l, r, 0, layer_of(s, l), !back, list)) return false;
     return rect_copies(d, list.data(), static_cast<uint32_t>(list.size()));
 }
 
-bool zs_borrow(Device& d, const P::Surface& zs, HwSurf& out) {
+bool borrow(Device& d, const P::Surface& of, const TargetSize& size, uint32_t slot, HwSurf& out) {
     uint64_t bytes;
-    if (!loan_surface(d, zs, out, bytes) || !grow(d, d.r3d->loan, bytes, false)) return false;
-    out.addr = d.r3d->loan.gtt;
-    return loan_copy(d, zs, out, false);
+    if (!loan_surface(d, of.fmt, size, out, bytes) || !grow(d, d.r3d->loan[slot], bytes, false)) return false;
+    out.addr = d.r3d->loan[slot].gtt;
+    return loan_copy(d, of, out, false);
 }
 
-bool zs_return(Device& d, const P::Surface& zs) {
-    HwSurf s;
-    uint64_t bytes;
-    if (!loan_surface(d, zs, s, bytes)) return false;
-    s.addr = d.r3d->loan.gtt;
-    stencil_wrote(d, zs.mem);
-    return loan_copy(d, zs, s, true);
+bool give_back(Device& d, const P::Surface& to, const HwSurf& loan) {
+    if (P::fmt_info(to.fmt).kind == P::kDepth) stencil_wrote(d, to.mem);
+    return loan_copy(d, to, loan, true);
 }
 
 uint64_t native_size(const Device& d, const P::Texture& of) {
