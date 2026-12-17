@@ -78,6 +78,7 @@ struct Engine {
     intel::HangWatch watch;
     intel::ResetLog reset_log;
     uint32_t work = 0;            // GpuWork::count
+    uint64_t prologue = 0;        // batch that goes ahead of the next one, 0: none or done
 };
 
 // A register that shows X tiles at a pool offset as linear rows in the aperture
@@ -127,12 +128,14 @@ struct Device : FbDev, intel::Io {
     Engine* bcs = nullptr;
     Engine* rcs = nullptr;
     Render* r3d = nullptr;                // 3D pipeline state (pipe hooks)
+    uint32_t gs_urb = 0;                  // Sandy Bridge: URB units from which on geometry shaders had entries, 0: none
     Display disp;
     mutable Power power;
     uint64_t shown = 0;                   // pool offset of the surface on the screen
     Mem readback;
     bool overlap = false;                 // the blitter orders overlapping copies itself
     bool overlap_x = false;               // also within X tiles
+    bool swizzled = false;                // the GPU exchanges address bits of tiles, no native layouts
     bool tiles_x = false;                 // blitter and fences agree about X tiles
     gpu::Vec<Fence> fences;
     uint64_t fence_use = 0;
@@ -241,6 +244,7 @@ void ring_emit(Engine& e, uint32_t v);
 void ring_submit(Engine& e);
 bool engine_idle(Engine& e);
 bool engine_wait(Engine& e, uint32_t seqno);
+bool engine_finish(Engine& e, uint32_t limit_us); // all work within the time, otherwise the engine is reset: false
 uint32_t seqno_done(const Engine& e); // newest fence reached
 bool seqno_passed(const Engine& e, uint32_t seqno);
 bool engine_poll(Engine& e, uint32_t seqno); // engine_wait() without waiting: whether the fence is reached or lost
@@ -266,6 +270,7 @@ bool color_2d_hook(FbDev* self, const ColorOp& op);
 inline constexpr uint32_t kTileX = 512, kTileXRows = 8; // bytes wide
 uint32_t fence_count(const Device& d);
 void fences_clear(Device& d);
+void swizzle_off(Device& d);
 void fences_drop(Device& d, uint64_t off, uint64_t bytes);
 bool fence_take(Device& d, uint64_t off, uint64_t bytes, uint32_t pitch); // until others need its register
 void color_hooks(Device& d);
@@ -273,6 +278,7 @@ void color_hooks(Device& d);
 // display.cc
 bool snb_display_init(Device& d, uint32_t fb);
 void tiling_log(const Device& d);
+uint32_t tiled_planes(const Device& d);
 bool display_take(Device& d, uint32_t fb);
 bool display_used(const Device& d, gpu::Vec<GttRange>& used);
 bool display_make_linear(Device& d, uint32_t fb);

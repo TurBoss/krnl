@@ -179,8 +179,11 @@ bool ahci_command(AhciDev* d, abi::IoRing& ring, uint8_t command, bool is_write,
     const bool ended = wait_done(ring, &d->base.irq, kIoTimeoutMs,
                                  [&] { return (seen & kPxIsErrMask) != 0 || (a_r32(d->port + 0x38) & 1u) == 0; }, ack);
     blk_mb();
-    if (ended && (seen & kPxIsErrMask) == 0 && (a_r32(d->port + 0x20) & 0x89u) == 0) return true;
+    const uint32_t tfd = a_r32(d->port + 0x20);
+    if (ended && (seen & kPxIsErrMask) == 0 && (tfd & 0x89u) == 0) return true;
     if (!ended) usr::KlogLine(ring).s("ahci: no answer from the disk, resetting the port");
+    else usr::KlogLine(ring).s("ahci: ").s(!nsecs ? "flush" : is_write ? "write" : "read").s(" error at sector ").u(sector).s(" +").u(nsecs).s(": status ").x(tfd)
+        .s(", interrupt ").x(seen).s(", link ").x(a_r32(d->port + 0x30)).s(", moved ").u(abi::le32_to_cpu(hdr[0].prdbc));
     if (!ahci_recover(d, ring)) usr::KlogLine(ring).s("ahci: the port does not come back");
     return false;
 }

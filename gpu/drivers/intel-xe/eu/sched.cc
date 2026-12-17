@@ -15,7 +15,7 @@ uint32_t latency(const Inst& i) {
     if (i.op == Op::kMath) return i.cmod == kMathIdivQ || i.cmod == kMathIdivR ? 40 : 22;
     return is_3src(i.op) ? 12 : 10;
 }
-uint32_t issue(const Inst& i) { return i.exec > 8 ? 2 : 1; }
+uint32_t issue(const Inst& i) { return i.exec > 8 || (i.exec == 8 && type_size(i.dst.type) == 8) ? 2 : 1; }
 
 constexpr uint32_t kMrfRoom = 15; // for payloads at a time, which leaves some for gaps
 

@@ -499,7 +499,7 @@ int32_t read_write(const Disk& d, uint64_t first, uint64_t count, const abi::Ipc
     auto* data = reinterpret_cast<uint8_t*>(mem);
 
     if (!skip && (len & 511u) == 0 && len <= kPageBytes && g_cache.ready())
-        return cached_io(d, write, sec, data, sectors) ? static_cast<int32_t>(len) : static_cast<int32_t>(abi::kErrInval);
+        return cached_io(d, write, sec, data, sectors) ? static_cast<int32_t>(len) : static_cast<int32_t>(abi::kErrIo);
     if (skip && write) return abi::kErrInval;
     if (!flush_range(d, sec, sectors, write)) return abi::kErrIo;
     bool ok = true;
@@ -514,7 +514,7 @@ int32_t read_write(const Disk& d, uint64_t first, uint64_t count, const abi::Ipc
     } else if (!direct_io(d, write, sec, msg, len, &ok)) {
         ok = disk_io(d, write, sec, data, len);
     }
-    return ok ? static_cast<int32_t>(len) : static_cast<int32_t>(abi::kErrInval);
+    return ok ? static_cast<int32_t>(len) : static_cast<int32_t>(abi::kErrIo);
 }
 
 int32_t handle(const abi::IpcMsg& msg, int32_t ep_ctl) {
