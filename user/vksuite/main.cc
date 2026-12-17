@@ -4109,14 +4109,15 @@ struct CsPipe {
 };
 
 CsPipe make_cs(const uint32_t* code, size_t bytes, const VkDescriptorType* types, uint32_t n, uint32_t push,
-               const VkSpecializationInfo* spec = nullptr) {
+               const VkSpecializationInfo* spec = nullptr, const uint32_t* counts = nullptr) {
     CsPipe c;
     c.mod = module(code, bytes);
     auto* lb = static_cast<VkDescriptorSetLayoutBinding*>(calloc(n, sizeof(VkDescriptorSetLayoutBinding)));
     auto* ps = static_cast<VkDescriptorPoolSize*>(calloc(n, sizeof(VkDescriptorPoolSize)));
     for (uint32_t i = 0; i < n; ++i) {
-        lb[i] = {i, types[i], 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        ps[i] = {types[i], 1};
+        const uint32_t cnt = counts ? counts[i] : 1;
+        lb[i] = {i, types[i], cnt, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        ps[i] = {types[i], cnt};
     }
     VkDescriptorSetLayoutCreateInfo lci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     lci.bindingCount = n, lci.pBindings = lb;
@@ -4835,6 +4836,96 @@ void test_compute_scratch() {
     free_cs(c);
 }
 
+// Arrays of uniform blocks, storage blocks and storage images indexed by a push constant: loads, lengths, stores,
+// atomics, image loads, stores, atomics and sizes reach the selected element only
+void test_dynamic_indexing() {
+    g_test = "dynamic-indexing";
+    if (!g_compute) return;
+    if (!C.features.shaderUniformBufferArrayDynamicIndexing || !C.features.shaderStorageBufferArrayDynamicIndexing ||
+        !C.features.shaderStorageImageArrayDynamicIndexing) {
+        printf("[vksuite] skip %s: features off\n", g_test);
+        return;
+    }
+    const VkDescriptorType t[4] = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                                   VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
+    const uint32_t counts[4] = {3, 2, 2, 1};
+    CsPipe c = make_cs(kSpv_dynidx_comp, sizeof(kSpv_dynidx_comp), t, 4, 4, nullptr, counts);
+    Buf ub = make_buffer(3 * 256, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT), sb[2], ob = make_buffer(64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    Img img[2];
+    VkDescriptorBufferInfo ubi[3], sbi[2];
+    VkDescriptorImageInfo ii[2];
+    for (uint32_t n = 0; n < 3; ++n) {
+        for (uint32_t k = 0; k < 4; ++k) reinterpret_cast<uint32_t*>(ub.map + n * 256)[k] = n * 10 + k;
+        ubi[n] = {ub.buf, n * 256u, 16};
+    }
+    for (uint32_t b = 0; b < 2; ++b) {
+        sb[b] = make_buffer(16 * (b + 1), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        sbi[b] = {sb[b].buf, 0, VK_WHOLE_SIZE};
+        img[b] = make_image(VK_FORMAT_R32_UINT, 4, b + 1, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        ii[b] = {VK_NULL_HANDLE, img[b].view, VK_IMAGE_LAYOUT_GENERAL};
+    }
+    const VkDescriptorBufferInfo obi{ob.buf, 0, VK_WHOLE_SIZE};
+    VkWriteDescriptorSet w[4] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET},
+                                 {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
+    for (uint32_t i = 0; i < 4; ++i) w[i].dstSet = c.set, w[i].dstBinding = i, w[i].descriptorCount = counts[i], w[i].descriptorType = t[i];
+    w[0].pBufferInfo = ubi, w[1].pBufferInfo = sbi, w[2].pImageInfo = ii, w[3].pBufferInfo = &obi;
+    vkUpdateDescriptorSets(C.dev, 4, w, 0, nullptr);
+    for (uint32_t i = 0; i < 2; ++i) {
+        const uint32_t j = i ^ 1;
+        for (uint32_t b = 0; b < 2; ++b)
+            for (uint32_t k = 0; k < 4 * (b + 1); ++k) reinterpret_cast<uint32_t*>(sb[b].map)[k] = b * 100 + k + 1;
+        memset(ob.map, 0, ob.size);
+        begin();
+        for (uint32_t b = 0; b < 2; ++b) {
+            barrier(img[b], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+            VkClearColorValue cv{};
+            cv.uint32[0] = b * 50 + 7;
+            const VkImageSubresourceRange all{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vkCmdClearColorImage(C.cmd, img[b].img, VK_IMAGE_LAYOUT_GENERAL, &cv, 1, &all);
+            barrier(img[b], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+        }
+        bind_cs(c);
+        vkCmdPushConstants(C.cmd, c.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &i);
+        vkCmdDispatch(C.cmd, 1, 1, 1);
+        cs_memory_barrier();
+        submit();
+        const auto* o = reinterpret_cast<const uint32_t*>(ob.map);
+        const auto* si = reinterpret_cast<const uint32_t*>(sb[i].map);
+        const auto* sj = reinterpret_cast<const uint32_t*>(sb[j].map);
+        uint32_t ubad = 0, lbad = 0, abad = 0, mbad = 0;
+        for (uint32_t k = 0; k < 4; ++k) {
+            ubad += o[k] != (i + 1) * 10 + k;
+            lbad += o[4 + k] != 4 * (j + 1);
+            abad += si[k] != i * 100 + k + 1 + k + 1;
+            mbad += sj[k] != (j * 100 + k + 1) * 2;
+        }
+        for (uint32_t k = 4; k < 4 * (j + 1); ++k) mbad += sj[k] != j * 100 + k + 1;
+        for (uint32_t k = 4; k < 4 * (i + 1); ++k) abad += si[k] != i * 100 + k + 1;
+        char msg[128];
+        snprintf(msg, sizeof(msg), "index %u: uniform block loads %u wrong", i, ubad);
+        check(!ubad, msg);
+        snprintf(msg, sizeof(msg), "index %u: storage block lengths %u wrong (first %u)", i, lbad, o[4]);
+        check(!lbad, msg);
+        snprintf(msg, sizeof(msg), "index %u: storage block atomics %u wrong, stores %u wrong", i, abad, mbad);
+        check(!abad && !mbad, msg);
+        snprintf(msg, sizeof(msg), "index %u: image size %ux%u expected 4x%u", i, o[8], o[9], j + 1);
+        check(o[8] == 4 && o[9] == j + 1, msg);
+        Rgba px[8];
+        uint32_t ibad = 0;
+        for (uint32_t b = 0; b < 2; ++b) {
+            readback(img[b], VK_IMAGE_LAYOUT_GENERAL, px);
+            const auto* v = reinterpret_cast<const uint32_t*>(px);
+            for (uint32_t k = 0; k < 4 * (b + 1); ++k)
+                ibad += v[k] != b * 50 + 7 + (k >= 4 ? 0 : b == i ? 5 : 100);
+        }
+        snprintf(msg, sizeof(msg), "index %u: image atomics and stores %u wrong", i, ibad);
+        check(!ibad, msg);
+    }
+    for (uint32_t b = 0; b < 2; ++b) free_image(img[b]), free_buffer(sb[b]);
+    free_buffer(ub), free_buffer(ob);
+    free_cs(c);
+}
+
 // Draw, dispatches that read its target, a draw of the vertices they wrote, all in one command buffer
 void test_compute_graphics() {
     g_test = "compute-graphics";
@@ -5447,6 +5538,7 @@ extern "C" int main() { // krnl libc entry
         test_compute_packed_formats();
         test_compute_gather();
         test_compute_scratch();
+        test_dynamic_indexing();
         test_compute_graphics();
         test_storage_graphics(false);
         test_storage_graphics(true);
