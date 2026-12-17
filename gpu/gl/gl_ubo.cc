@@ -176,7 +176,7 @@ void glGetActiveUniformsiv(GLuint program, GLsizei count, const GLuint* indices,
         switch (pname) {
         case GL_UNIFORM_TYPE: v = static_cast<GLint>(u.type); break;
         case GL_UNIFORM_SIZE: v = static_cast<GLint>(u.array); break;
-        case GL_UNIFORM_NAME_LENGTH: v = static_cast<GLint>(uniform_name(*p, u, nm) + (u.is_array ? 4u : 1u)); break;
+        case GL_UNIFORM_NAME_LENGTH: v = static_cast<GLint>(uniform_name(*p, u, nm) + (p->suffixed(u.name, u.is_array) ? 4u : 1u)); break;
         case GL_UNIFORM_BLOCK_INDEX: v = blk ? static_cast<GLint>(u.block) : -1; break;
         case GL_UNIFORM_OFFSET: v = mem ? static_cast<GLint>(u.block_offset) : -1; break;
         case GL_UNIFORM_ARRAY_STRIDE: v = mem ? static_cast<GLint>(u.array_stride) : -1; break;
@@ -200,13 +200,13 @@ void glGetActiveUniformName(GLuint program, GLuint index, GLsizei bufsize, GLsiz
     const sl::Uniform& u = p->uniforms[index];
     const char* nm;
     const uint32_t n = uniform_name(*p, u, nm);
-    put_name(nm, n, u.is_array ? "[0]" : "", bufsize, length, name);
+    put_name(nm, n, p->suffixed(u.name, u.is_array) ? "[0]" : "", bufsize, length, name);
 }
 
 GLuint glGetUniformBlockIndex(GLuint program, const GLchar* name) {
     if (begin_reject()) return GL_INVALID_INDEX;
     const sl::Program* p = linked(program);
-    for (uint32_t i = 0; p && name && i < p->blocks.size(); ++i) {
+    for (uint32_t i = 0; p && name && *name && i < p->blocks.size(); ++i) {
         const char* s = p->str(p->blocks[i].name);
         size_t k = 0;
         while (s[k] && s[k] == name[k]) ++k;

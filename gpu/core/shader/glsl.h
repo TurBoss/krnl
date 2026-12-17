@@ -507,6 +507,7 @@ struct Program {
     Vec<uint32_t> sub_compat;
     Vec<char> log;               // NUL-terminated link log
     const char* str(uint32_t off) const { return strings.data() + off; }
+    bool suffixed(uint32_t name, bool array) const { return array && *str(name); } // shown with "[0]"
 };
 
 // Links one vertex and one fragment shader with optional tessellation and geometry shaders between them; returns out.ok. binds are glBindAttribLocation pairs,

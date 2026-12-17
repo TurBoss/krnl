@@ -2367,8 +2367,9 @@ const GLubyte* glGetString(GLenum name) {
 const GLubyte* glGetStringi(GLenum name, GLuint index) {
     if (query_reject()) return nullptr;
     const bool glsl = name == GL_SHADING_LANGUAGE_VERSION && has_glsl(ctx());
-    if (!glsl && name != GL_EXTENSIONS) return set_err(GL_INVALID_ENUM), nullptr;
-    const char* s = glsl ? glsl_version_text(index) : extension_name(index);
+    const bool spirv = name == GL_SPIR_V_EXTENSIONS && spirv_ok();
+    if (!glsl && !spirv && name != GL_EXTENSIONS) return set_err(GL_INVALID_ENUM), nullptr;
+    const char* s = glsl ? glsl_version_text(index) : spirv ? spirv_extension_name(index) : extension_name(index);
     if (!s) set_err(GL_INVALID_VALUE);
     return reinterpret_cast<const GLubyte*>(s);
 }
@@ -2918,7 +2919,7 @@ int glint::state_count(GLenum pname) {
     case GL_VIEWPORT: case GL_SCISSOR_BOX: case GL_COLOR_WRITEMASK: return 4;
     case GL_MAX_VIEWPORT_DIMS: return 2;
     case GL_COMPRESSED_TEXTURE_FORMATS: return static_cast<int>(comp_query_formats(nullptr));
-    case GL_SHADER_BINARY_FORMATS: return 0;
+    case GL_SHADER_BINARY_FORMATS: return spirv_ok();
     default: return 1;
     }
 }
@@ -7918,6 +7919,8 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glGetShaderPrecisionFormat),
         GL_PROC(glReleaseShaderCompiler),
         GL_PROC(glShaderBinary),
+        GL_PROC(glSpecializeShader),
+        GL_PROC_ALIAS(glSpecializeShaderARB, glSpecializeShader),
         GL_PROC(glCreateProgram),
         GL_PROC(glAttachShader),
         GL_PROC(glDetachShader),

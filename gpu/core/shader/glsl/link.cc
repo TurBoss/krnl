@@ -1043,6 +1043,8 @@ void Linker::aliasing(uint32_t s, Qual q) {
         for (uint32_t k = 0; k < n; ++k) {
             const uint8_t mask = static_cast<uint8_t>(e.base == Base::kStruct ? 15u : mask_n(e.lanes(k % e.regs())) << first_comp(y));
             LocUse& l = locs[y.loc + k];
+            // No rule of the OpenGL environment forbids it for outputs of modules, which capture those without a location of their own
+            if (l.mask & mask && spirv(s) && sh.stage != Stage::kFragment && q == out_qual(sh.stage)) continue;
             if (l.mask & mask) return error("the location of '", sh.names.str(y.name), "' is used by another variable");
             if (l.mask && (l.base != base || l.interp != (y.flags & (kSymInterp | kSymAux))))
                 return error("variables sharing the location of '", sh.names.str(y.name), "' differ in type or interpolation");

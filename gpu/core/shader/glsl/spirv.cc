@@ -220,7 +220,8 @@ struct Import {
             b.name = name("binding", d.binding), b.strct = t.strct, b.arr = mk(Base::kVoid).wrap(t), b.instance = true;
             b.storage = buf, b.packing = Packing::kExplicit, b.binding = d.binding;
             if (!ok) return;
-            const uint64_t size = block_size(t.base_elem(), Member{}, 0);
+            uint64_t size = block_size(t.base_elem(), Member{}, 0);
+            size = (size + 15) & ~uint64_t{15}; // up to a vec4 as in std140; the layout rule of a storage block is unknown
             b.size = static_cast<uint32_t>(size), b.oversize = size > kMaxBlockBytes;
             if (uint64_t{d.binding} + t.count() > (buf ? sh.opt.max_storage_bindings : sh.opt.max_uniform_bindings))
                 fail(buf ? "Binding exceeds GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS:" : "Binding exceeds GL_MAX_UNIFORM_BUFFER_BINDINGS:", d.binding);

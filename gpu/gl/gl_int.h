@@ -1101,6 +1101,8 @@ void array_element(GLint i); // glArrayElement without GL_PRIMITIVE_RESTART
 inline bool restart_ok() { return has_glsl(ctx()); } // GL_PRIMITIVE_RESTART
 bool es3_ok();   // GL_ARB_ES3_compatibility
 bool es31_ok();  // GL_ARB_ES3_1_compatibility
+bool spirv_ok(); // GL_ARB_gl_spirv
+const char* spirv_extension_name(uint32_t i); // nullptr after the last
 bool stats_ok(); // GL_ARB_pipeline_statistics_query
 // Buffer textures (gl_texbuf.cc)
 constexpr GLintptr kTexBufferAlign = 16;
