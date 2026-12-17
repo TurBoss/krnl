@@ -985,6 +985,36 @@ void vs_counters() {
     glDeleteProgram(p);
 }
 
+// Every primitive and invocation counts itself once and gets a number of its own. Points pair up in threads of some GPUs, primitives
+// with many inputs do not.
+void gs_storage() {
+    static const struct { const char *in, *block; int verts, runs; } kKind[3] = {{"points", "vec4 v[1];", 1, 1}, {"points", "vec4 v[1];", 1, 3}, {"triangles_adjacency", "vec4 v[15];", 6, 1}};
+    constexpr int kPrims = 31;
+    for (const auto& k : kKind) {
+        if (k.runs > 1 && !has("GL_ARB_gpu_shader5")) continue;
+        char vs[512], gs[1024];
+        const int last = k.verts == 1 ? 0 : 14;
+        snprintf(vs, sizeof vs, "out V { %s } o;\nvoid main() { for (int i = 0; i <= %d; ++i) o.v[i] = vec4(gl_VertexID / %d); gl_Position = vec4(2, 2, 2, 1); }", k.block, last, k.verts);
+        snprintf(gs, sizeof gs, "%slayout(%s) in;\n%slayout(points, max_vertices = 1) out;\nin V { %s } g[];\n"
+                                "layout(std430, binding = 0) coherent buffer B { uint total; uint seen[127]; uint hit[128]; };\nvoid main() {\n"
+                                "  uint n = atomicAdd(total, 1u); atomicAdd(seen[n], 1u);\n"
+                                "  atomicAdd(hit[int(g[%d].v[%d].x) * %d + %s], 1u); gl_Position = gl_in[0].gl_Position; EmitVertex();\n}",
+                 k.runs > 1 ? "#extension GL_ARB_gpu_shader5 : enable\n" : "", k.in, k.runs > 1 ? "layout(invocations = 3) in;\n" : "", k.block, k.verts - 1, last, k.runs,
+                 k.runs > 1 ? "gl_InvocationID" : "0");
+        const GLuint p = glCreateProgram();
+        attach(p, GL_VERTEX_SHADER, vs, kHead), attach(p, GL_GEOMETRY_SHADER, gs, kHead), attach(p, GL_FRAGMENT_SHADER, "out vec4 o; void main() { o = vec4(1); }", kHead);
+        glUseProgram(link(p));
+        Buffer b(256);
+        b.bind(0), glDrawArrays(k.verts == 1 ? GL_POINTS : GL_TRIANGLES_ADJACENCY, 0, kPrims * k.verts), glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+        Words want(256);
+        const int n = kPrims * k.runs;
+        want[0] = static_cast<GLuint>(n);
+        for (int i = 0; i < n; ++i) want[1 + i] = want[128 + i] = 1;
+        if (!holds("word", b, want)) printf("  with %s, %d invocations\n", k.in, k.runs);
+        glDeleteProgram(p);
+    }
+}
+
 // ---- Clip control and texture reads ----
 
 void clip_control() {
@@ -1281,6 +1311,7 @@ constexpr Test kTests[] = {
     {"vs_storage", vs_storage, {SSBO}, GL_MAX_VERTEX_SHADER_STORAGE_BLOCKS},
     {"vs_images", vs_images, {IMAGE}, GL_MAX_VERTEX_IMAGE_UNIFORMS},
     {"vs_atomic_counters", vs_counters, {COUNTER}, GL_MAX_VERTEX_ATOMIC_COUNTERS},
+    {"gs_storage", gs_storage, {SSBO}, GL_MAX_GEOMETRY_SHADER_STORAGE_BLOCKS},
     {"clip_control", clip_control, {"GL_ARB_clip_control", "GL_ARB_depth_buffer_float"}},
     {"texture_sub_image", texture_sub_image, {"GL_ARB_get_texture_sub_image", "GL_ARB_texture_storage"}},
     {"compressed_levels", compressed_levels, {"GL_EXT_texture_compression_s3tc"}},
