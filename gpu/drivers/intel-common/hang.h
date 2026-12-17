@@ -24,7 +24,7 @@ public:
     // While the caller blocks, every kHangLookUs; true when nothing moved for the limit, or the request behind fence takes too long.
     // Sleeps end early, so the clock counts.
     template <class Device> bool look(const Device& d, uint32_t base, bool render, uint32_t fence, uint32_t want) {
-        const uint64_t now = d.sys.now_us(), gone = now ? now - last_ : kHangLookUs;
+        const uint64_t now = d.sys.now_us(), gone = now && last_ ? now - last_ : kHangLookUs; // 0: no clock
         last_ = now;
         d.sys.still_working();
         return step(d, base, render, fence, want, gone);
@@ -33,8 +33,8 @@ public:
     // The same for a client that polls at its own pace; reading the clock takes longer than a poll
     template <class Device> bool poll(const Device& d, uint32_t base, bool render, uint32_t fence, uint32_t want) {
         if (skip_) return --skip_, false;
-        const uint64_t now = d.sys.now_us(), gone = now - last_;
-        if (armed_ && gone < kHangUs / 64) return skip_ = fast_ = fast_ < 15 ? fast_ * 2 + 1 : 15, false;
+        const uint64_t now = d.sys.now_us(), gone = now && last_ ? now - last_ : 0;
+        if (armed_ && (last_ || !now) && gone < kHangUs / 64) return skip_ = fast_ = fast_ < 15 ? fast_ * 2 + 1 : 15, false;
         last_ = now, fast_ = 0;
         return step(d, base, render, fence, want, gone);
     }
