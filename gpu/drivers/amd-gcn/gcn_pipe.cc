@@ -594,7 +594,7 @@ void pipe_caps_hook(FbDev* self, abi::PipeCaps& c) {
                  abi::kPipeFeatDepthFloat | abi::kPipeFeatDualSrc | abi::kPipeFeatStreamOut |
                  abi::kPipeFeatGeometry;
     c.features2 = abi::kPipeFeat2TexBptc | abi::kPipeFeat2CullDistance | abi::kPipeFeat2FineDerivatives | abi::kPipeFeat2TargetReads |
-                  abi::kPipeFeat2MultiViewport;
+                  abi::kPipeFeat2MultiViewport | abi::kPipeFeat2DepthBounds;
     // multisampled targets and textures in 2D macro tiles on CIK / VI, at the standard sample locations; sample
     // shading runs every sample
     c.sample_counts = 1u;
@@ -1516,6 +1516,11 @@ bool tex_stage_ok(GcnDev* d, const P::State& st, uint32_t stg, const GcnPipeShad
     return true;
 }
 
+// The depth bounds test applies to targets with depth; without, samples pass (kPipeDsDepthBounds)
+bool zs_bounds(const P::State& st) {
+    return st.ds.bounds && st.zs.valid() && st.zs.fmt != P::PipeFmt::kS8Uint;
+}
+
 // Multisampled targets: CIK / VI with one sample count for all targets; alpha to one is not done, alpha to coverage
 // takes the colour export (the DB would read a depth export's alpha instead)
 const char* samples_refusal(const GcnDev* d, const P::State& st) {
@@ -1731,7 +1736,7 @@ bool pipe_draw_supported_hook(FbDev* self, const P::State& st, const P::Draw& dr
         if ((cs.mem.vram & 255u) != 0u) return no(d, "colour target alignment");
     }
 
-    if (st.zs.valid() && (st.ds.depth_test || st.ds.depth_write || st.ds.stencil)) {
+    if (st.zs.valid() && (st.ds.depth_test || st.ds.depth_write || st.ds.stencil || zs_bounds(st))) {
         GcnZsLayout l;
         uint32_t val = FbDev::kPipeNoReasonVal;
         if (const char* why = zs_refusal(d, st.zs, l, val)) return no(d, why, val);
@@ -2390,7 +2395,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     if (!fc_resolve_state(d, st) || !hz_resolve_state(d, st)) return false;
     const bool clean = gcn_track_clean(d); // resolves are untracked work
     const uint32_t idles = d->idles;
-    const bool has_zs = st.zs.valid() && (st.ds.depth_test || st.ds.depth_write || st.ds.stencil || d->db_decompress);
+    const bool has_zs = st.zs.valid() && (st.ds.depth_test || st.ds.depth_write || st.ds.stencil || zs_bounds(st) || d->db_decompress);
     if (has_zs) hz_of(d, st.zs, true);
     if (d->vb_write_off + 65536u > d->vb_pool_bytes) gcn_wait_idle(self);
     const VbHold hold(d);
@@ -2784,6 +2789,11 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         }
         if (st.ds.depth_test)  db_ctl |= (1u << 1) | ((map_cmp(st.ds.depth_func) & 7u) << 4);
         if (st.ds.depth_write) db_ctl |= (1u << 2);
+        if (zs_bounds(st)) { // DEPTH_BOUNDS_ENABLE: the stored depth within DB_DEPTH_BOUNDS_MIN / MAX
+            db_ctl |= 1u << 3;
+            const uint32_t zb[2] = {f32_bits(st.ds.zmin), f32_bits(st.ds.zmax)};
+            pm4_set_context_reg_seq(emit, 0x28020u, zb, 2u);
+        }
         pm4_set_context_reg(emit, kCtxDbDepthControl, db_ctl);
 
         const uint32_t st_ops = (map_stencil_op(st.ds.front.fail) << 0) |
