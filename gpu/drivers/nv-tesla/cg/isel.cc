@@ -585,7 +585,7 @@ private:
             }
             break;
         case File::kInput:
-            if (gp_ && m_.inputs[x.index].sem != Sem::kPrimitiveId) v = gp_input(x, c);
+            if (gp_ && m_.inputs[x.index].sem != Sem::kPrimitiveId && m_.inputs[x.index].sem != Sem::kInvocationId) v = gp_input(x, c);
             else if (inld_[x.index * 4 + c].bits) v = vr(input_vreg(x.index * 4 + c));
             else if (inv_[x.index * 4 + c] != kNoV) v = vr(inv_[x.index * 4 + c]);
             break;
@@ -1261,6 +1261,11 @@ void Isel::entry() {
         for (uint32_t i = 0; i < m_.inputs.size(); ++i) {
             if (m_.inputs[i].sem == Sem::kPrimitiveId) {
                 if (in_read_[i] & 1) emit(ld_a(0, kGpPrimIdWord), vr(inv_[i * 4] = vnew())), p_.builtin_en |= 0x100;
+                continue;
+            }
+            // a single invocation; several run in a loop that reads a temp instead (lower_gs_invocations)
+            if (m_.inputs[i].sem == Sem::kInvocationId) {
+                if (in_read_[i] & 1) emit(mov(0, kRZ), vr(inv_[i * 4] = vnew()));
                 continue;
             }
             if (!in_read_[i]) continue;
