@@ -1173,21 +1173,31 @@ struct Exec {
         return true;
     }
 
-    // Host-visible memory of the storage buffers the shader writes is read back after the submission
-    void dispatch_written() {
-        bind_sets = &csets;
-        for (const gpu::shader::SbufBinding& u : cpipe->cs.refl.sbufs) {
+    // Host-visible memory of the storage buffers a stage writes is read back after the submission
+    void stage_written(const StageProgram& prog) {
+        for (const gpu::shader::SbufBinding& u : prog.refl.sbufs) {
             uint32_t h, off, size;
             Memory* mem = nullptr;
             if (u.writes && sbuf_range(u, h, off, size, mem)) mem_written(d, *mem, off, size);
         }
-        for (const gpu::shader::ImageBinding& im : cpipe->cs.refl.images) {
+        for (const gpu::shader::ImageBinding& im : prog.refl.images) {
             uint32_t h, fmt, off, n;
             Memory* mem = nullptr;
             const Descriptor* ds = im.buffer && im.writes ? find_desc(im.set, im.binding, im.index, nullptr, nullptr) : nullptr;
             if (ds && texel_range(ds, h, fmt, off, n, mem)) mem_written(d, *mem, off, n * format_info(ds->texel->format).bytes);
         }
+    }
+
+    void dispatch_written() {
+        bind_sets = &csets;
+        stage_written(cpipe->cs);
         bind_sets = nullptr;
+    }
+
+    void draw_written() {
+        const StageProgram* stages[5] = {&pipe->vs, &pipe->fs, &pipe->gs, &pipe->tcs, &pipe->tes};
+        for (const StageProgram* sp : stages)
+            if (sp->id) stage_written(*sp);
     }
 
     void dispatch(uint32_t x, uint32_t y, uint32_t z) {
@@ -1210,6 +1220,7 @@ struct Exec {
         if (!count || !inst || !prepare_draw(false)) return;
         const uint32_t w[6] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeDraw, 6), static_cast<uint32_t>(pipe->prim), first, count, inst, first_inst};
         emit(w);
+        draw_written();
     }
 
     void draw_indexed(uint32_t count, uint32_t inst, uint32_t first, int32_t vo, uint32_t first_inst) {
@@ -1217,6 +1228,7 @@ struct Exec {
         const uint32_t w[7] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeDrawIndexed, 7), static_cast<uint32_t>(pipe->prim), first, count,
                                static_cast<uint32_t>(vo), inst, first_inst};
         emit(w);
+        draw_written();
     }
 
     void draw_indirect(const CDrawIndirect& c) {

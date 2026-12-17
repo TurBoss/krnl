@@ -105,6 +105,10 @@ VkPhysicalDeviceFeatures supported_features(VkPhysicalDevice p) {
     s.shaderCullDistance = (p->inst->conn.pipe.features2 & abi::kPipeFeat2CullDistance) ? VK_TRUE : VK_FALSE;
     s.shaderStorageImageExtendedFormats = extended_storage_formats(p->inst->conn) ? VK_TRUE : VK_FALSE;
     s.occlusionQueryPrecise = caps(p).samples_bits ? VK_TRUE : VK_FALSE; // the pipe counts samples exactly
+    // stores need storage buffer bindings in the stages
+    const bool gsb = caps(p).max_gfx_storage_bufs != 0;
+    s.vertexPipelineStoresAndAtomics = gsb && (caps(p).features2 & abi::kPipeFeat2VertexStores) ? VK_TRUE : VK_FALSE;
+    s.fragmentStoresAndAtomics = gsb && (caps(p).features2 & abi::kPipeFeat2FragmentStores) ? VK_TRUE : VK_FALSE;
     return s;
 }
 
@@ -311,6 +315,7 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
     const uint32_t tex_units = c.max_tex_bindings > units ? (c.max_tex_bindings < 32 ? c.max_tex_bindings : 32u) : units;
     const uint32_t fetch = tex_units - units;
     uint32_t simg = fetch ? fetch - fetch / 2 : units;
+    if (c.max_gfx_images) simg = c.max_gfx_images < 32 ? c.max_gfx_images : 32u; // image slots instead of texture units
     if (c.max_cs_threads && c.max_cs_images < simg) simg = c.max_cs_images;
     l.maxPerStageDescriptorSampledImages = units;
     l.maxPerStageDescriptorStorageImages = simg;
