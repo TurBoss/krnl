@@ -240,34 +240,7 @@ bool lower_tex(const S::Module& m, Prog& pr, S::Module& out, const char*& err) {
     return true;
 }
 
-// Storage image texel layout of a format, bits[0] 0 when the shader cannot convert it
-G80ImgFmt img_fmt(PipeFmt f) {
-    G80ImgFmt r;
-    switch (f) {
-    case PipeFmt::kR11G11B10Float: r.bits[0] = r.bits[1] = 11, r.bits[2] = 10, r.kind = kImgFloat; return r;
-    case PipeFmt::kR10G10B10A2Unorm: r.bits[0] = r.bits[1] = r.bits[2] = 10, r.bits[3] = 2; return r;
-    case PipeFmt::kR10G10B10A2Uint: r.bits[0] = r.bits[1] = r.bits[2] = 10, r.bits[3] = 2, r.kind = kImgUint; return r;
-    case PipeFmt::kB5G6R5Unorm: r.bits[0] = r.bits[2] = 5, r.bits[1] = 6, r.bgra = true; return r;
-    case PipeFmt::kB5G5R5A1Unorm: r.bits[0] = r.bits[1] = r.bits[2] = 5, r.bits[3] = 1, r.bgra = true; return r;
-    case PipeFmt::kB4G4R4A4Unorm: r.bits[0] = r.bits[1] = r.bits[2] = r.bits[3] = 4, r.bgra = true; return r;
-    case PipeFmt::kB8G8R8A8Unorm: r.bits[0] = r.bits[1] = r.bits[2] = r.bits[3] = 8, r.bgra = true; return r;
-    case PipeFmt::kB8G8R8A8Srgb: r.bits[0] = r.bits[1] = r.bits[2] = r.bits[3] = 8, r.bgra = r.srgb = true; return r;
-    case PipeFmt::kR8G8B8A8Srgb: r.bits[0] = r.bits[1] = r.bits[2] = r.bits[3] = 8, r.srgb = true; return r;
-    case PipeFmt::kNone: case PipeFmt::kCount: case PipeFmt::kR9G9B9E5Float: return r;
-    default: break;
-    }
-    const P::FmtInfo& fi = P::fmt_info(f);
-    const uint32_t b = fi.comps ? fi.bytes * 8u / fi.comps : 0;
-    if (fi.compressed || fi.srgb || fi.bgra || fi.bytes % fi.comps || (b != 8 && b != 16 && b != 32)) return r;
-    static constexpr uint8_t kKind[] = {kImgUnorm, kImgSnorm, kImgUint, kImgSint, kImgFloat};
-    if (fi.kind > P::kFloat || (fi.kind == P::kFloat && b == 8) || ((fi.kind == P::kUnorm || fi.kind == P::kSnorm) && b == 32))
-        return r;
-    r.kind = kKind[fi.kind];
-    for (uint32_t i = 0; i < fi.comps; ++i) r.bits[i] = static_cast<uint8_t>(b);
-    return r;
-}
-
-Prog* prog_create(Device& d, const S::Module& in, uint32_t targets = 1, const G80ImgFmt* img = nullptr, uint32_t clamp = 0) {
+Prog* prog_create(Device& d, const S::Module& in, uint32_t targets = 1, const nv::ImgFmt* img = nullptr, uint32_t clamp = 0) {
     const bool cs = in.stage == S::Stage::kCompute;
     if (cs && !d.accel->cp_ok) return no(d, "compute init"), nullptr;
     Prog* pr = gpu::make<Prog>();
@@ -3992,9 +3965,9 @@ bool pipe_tex_copy(FbDev* self, const P::Texture& t, uint32_t level, uint32_t la
 // The compute program for the bound image formats, compiled on first use; nullptr: software dispatch
 const Prog* pipe_cp_variant(Device& d, Prog& base, const P::State& st) {
     if (!base.img_shell) return &base;
-    G80ImgFmt key[32] = {};
+    nv::ImgFmt key[32] = {};
     for (const S::Image& im : st.cs_ir->images)
-        if (im.unit < 32 && im.unit < P::kMaxImages && st.img[im.unit].bound()) key[im.unit] = img_fmt(st.img[im.unit].tex.fmt);
+        if (im.unit < 32 && im.unit < P::kMaxImages && st.img[im.unit].bound()) key[im.unit] = nv::img_fmt(st.img[im.unit].tex.fmt);
     for (Prog* v : base.img_variants) {
         bool same = true;
         for (uint32_t u = 0; u < 32 && same; ++u) same = v->img_key[u] == key[u];

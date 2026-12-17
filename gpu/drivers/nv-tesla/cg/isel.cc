@@ -23,6 +23,11 @@ using gpu::shader::swz_comp;
 using gpu::shader::TempArray;
 using gpu::shader::TexTarget;
 using namespace g80;
+using nv::kImgFloat;
+using nv::kImgSint;
+using nv::kImgSnorm;
+using nv::kImgUint;
+using nv::kImgUnorm;
 
 enum VKind : uint8_t { kVReg, kZero, kImm, kCb };
 
@@ -864,8 +869,8 @@ private:
     void mem(const Inst& in);
     void ldg_tic(const Inst& in);
     void image(const Inst& in);
-    Val img_unpack(const G80ImgFmt& f, const Val* raw, uint8_t m);
-    Val img_pack(const G80ImgFmt& f, Val v, uint8_t m);
+    Val img_unpack(const nv::ImgFmt& f, const Val* raw, uint8_t m);
+    Val img_pack(const nv::ImgFmt& f, Val v, uint8_t m);
     Val srgb_conv(Val v, bool encode);
     void gflush();
     void entry();
@@ -949,7 +954,7 @@ bool Isel::prepass() {
             if (!cs_) return fail("images outside compute shaders are not implemented");
             if (in.unit >= 32 || !o_.image_fmt || !o_.image_fmt[in.unit].bits[0]) return fail("image format not supported");
             if (is_ms(in.target)) return fail("multisampled images are not implemented");
-            const G80ImgFmt& f = o_.image_fmt[in.unit];
+            const nv::ImgFmt& f = o_.image_fmt[in.unit];
             if (in.op == Op::kAtomImg && (f.bits[0] != 32 || f.bits[1] || (f.kind != kImgUint && f.kind != kImgSint)))
                 return fail("image atomics need an r32ui / r32i format");
             p_.img_units |= 1u << in.unit;
@@ -2413,7 +2418,7 @@ void Isel::mem(const Inst& in) {
 }
 
 // Memory component m of a texel in raw words as a float / integer result (Mesa NV50LoweringPreSSA::handleSULDP)
-Val Isel::img_unpack(const G80ImgFmt& f, const Val* raw, uint8_t m) {
+Val Isel::img_unpack(const nv::ImgFmt& f, const Val* raw, uint8_t m) {
     uint32_t o = 0;
     for (uint8_t i = 0; i < m; ++i) o += f.bits[i];
     const uint32_t b = f.bits[m], sh = o % 32;
@@ -2488,7 +2493,7 @@ Val Isel::srgb_conv(Val v, bool encode) {
 }
 
 // Value v converted to memory component m of a texel, in the low bits of a register
-Val Isel::img_pack(const G80ImgFmt& f, Val v, uint8_t m) {
+Val Isel::img_pack(const nv::ImgFmt& f, Val v, uint8_t m) {
     const uint32_t b = f.bits[m], mask = b < 32 ? (1u << b) - 1 : ~0u;
     v = reg(v, false);
     if (b == 32) return v;
@@ -2536,7 +2541,7 @@ Val Isel::img_pack(const G80ImgFmt& f, Val v, uint8_t m) {
 
 // Image k is g[img_slot[k]], pitch-linear with its layout in c[0] (g80_cg.h); conversions per the bound format
 void Isel::image(const Inst& in) {
-    const G80ImgFmt& f = o_.image_fmt[in.unit];
+    const nv::ImgFmt& f = o_.image_fmt[in.unit];
     const uint8_t k = static_cast<uint8_t>(__builtin_popcount(p_.img_units & ((1u << in.unit) - 1)));
     const uint8_t slot = p_.img_slot[k];
     const uint32_t ib = kG80ImgInfo + kG80ImgInfoStride * k;
