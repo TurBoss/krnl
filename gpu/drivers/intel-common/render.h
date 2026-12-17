@@ -57,6 +57,7 @@ struct HwCaps {
     bool tess_domain = false;    // control programs depend on the domain and the spacing of the evaluation shader
     uint32_t vertex_streams = 0; // of geometry shaders, 0: stream 0 only
     bool native_layout = false;  // textures and depth live in the hardware's layout only (render_native.cc)
+    bool color_shadows = true;   // linear colour targets are drawn in tiled copies from a full clear on, otherwise where they are
     uint32_t max_store = 16384;  // bytes of an ordered write with store commands, a draw copies more than that faster
     bool level_targets = true;   // targets of different sizes may be levels and slices, otherwise single surfaces in them; a
                                  // depth buffer of a lower level needs colour of the same level and size
@@ -369,6 +370,8 @@ struct Render {
     gpu::Vec<KernelChunk*> kernels; // instruction memory, grows by chunks
     ShaderCache shaders;            // those of the pipe hooks
     gpu::Vec<Shadow*> shadows;
+    uint64_t shadows_made = 0, shadow_bytes = 0; // since the start: copies of surfaces, bytes converted to and from them
+    uint64_t stencil_copies = 0, stencil_bytes = 0; // and those of W tiles for the sampler
     gpu::Vec<HizImage*> hiz;
     uint32_t hiz_resets = 0;        // of the engine when their states were right
     bool use_hiz = true;            // `set hiz 0`
