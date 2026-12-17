@@ -128,6 +128,7 @@ struct Options {
     bool compute = false;
     uint32_t max_group_count[3] = {}, max_group_size[3] = {}, max_group_invocations = 0, max_shared_bytes = 0;
     uint32_t max_compute_texture_units = 0;
+    bool operator==(const Options&) const = default; // every field, the cached built-in declarations depend on them
 };
 
 // Per-stage uniform components (gl_MaxVertexUniformComponents). An element of an array takes a vec4 of the buffer, but
@@ -286,6 +287,13 @@ struct SpirvSpec {
 // each other, without names: uniforms and varyings match by location, blocks, samplers and images by binding.
 bool compile_spirv(Stage stage, const uint32_t* words, size_t count, const SpirvSpec& spec, const Options& opt, Shader& out);
 void spirv_options(Stage stage, const Options& opt, SpirvOptions& out);
+// The cached built-in declarations of the process: keys held, copies made from them, keys parsed anew, bytes of the state held;
+// pp_*: the same for the preprocessor's keyword and macro tables
+struct PreludeStats {
+    uint32_t count = 0, hits = 0, misses = 0, pp_count = 0;
+    size_t bytes = 0, pp_bytes = 0;
+};
+PreludeStats prelude_stats();
 
 // glBindAttribLocation / glBindFragDataLocation pair
 struct AttribBinding {
