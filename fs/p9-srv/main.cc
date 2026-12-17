@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "common/open_files.h"
+#include "common/pci_client.h"
 #include "common/ring_client.h"
 #include "abi/endian.h"
 #include "abi/pci.h"
@@ -418,6 +419,7 @@ struct VirtioP9Dev {
         cfg = bar_va + pinfo.virtio.common_off;
 
         w8(cfg + 0x14, 0u);
+        usr::pci_dma_on(r, pinfo);
         w8(cfg + 0x14, 1u | 2u);
         w32(cfg + 0x08, 0u); w32(cfg + 0x0C, 0u);
         w32(cfg + 0x08, 1u); w32(cfg + 0x0C, 1u); // VIRTIO_F_VERSION_1

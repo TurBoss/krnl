@@ -358,6 +358,7 @@ NicDev* probe_e100_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.w32(kRegPort, kPortSwReset);
     (void)d.r16(kRegScbStatus);
     for (uint32_t i = 0; i < 5000u; ++i) nic_mb();
+    usr::pci_dma_on(ring, pinfo);
 
     d.irq_masked = true;
     d.w16(kRegScbCmd, kScbCmdMask);

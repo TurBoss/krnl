@@ -11,7 +11,9 @@ In `krnl`, the kernel + HAL layer only **enumerates buses** and **enforces least
   - grows Resizable BARs inside their upstream bridge window.
   The device table is dynamic (`kern::Vec`). The kernel exposes a parseable text table at `/dev/pci`. A function that no longer responds, switched off by the firmware or unplugged, stays in it with `enabled=0` in place of its resources and driver; all others have `enabled=1`.
 - `kDevMap` op 3 returns `abi::PciDevInfo` and maps every memory BAR into the caller's device VA window. Register BARs are uncached; prefetchable BARs can be write-combining on request. Each mapping is reported in `bar[n].{va,map_size,flags}`, so drivers pick their own BARs.
-- Writing `bind <bus>:<slot>.<func> <driver>` to `/dev/pci` (requiring `kCapSuper` or `kCapServer`) enables PCI Bus Master + I/O/MEM decode in the device's Command register and records the bound driver name.
+- Writing `bind <bus>:<slot>.<func> <driver>` to `/dev/pci` (requiring `kCapSuper` or `kCapServer`) enables I/O and memory decode in the device's Command register and records the bound driver name. Displays also get the Bus Master bit, all other devices wait for their driver to ask for it.
+- The driver turns Bus Master on with `kDevMap` op `kDevMapPciDmaOn` (`usr::pci_dma_on()` in `user/common/pci_client.h`), after the last reset of the device in its start and before it starts a ring. An earlier driver that crashed, the firmware or a boot loader may have left the device running, with rings in memory that has a new owner by now. `bind` and mapping therefore turn the bit off until the driver has asked for it. USB controllers keep it, since the firmware may serve its keyboard until the driver takes over. If a reset clears the Command register (tg3), the driver asks again once its rings are set up. For devices that are not on a PCI bus the helper does nothing.
+- A driver that claims the interrupt of its storage, network, sound, USB, FireWire or VirtIO device without having asked is reported in the kernel log ("has not asked for DMA"). `/dev/pci` shows the bit as `bm=`, also for drivers that poll (`pata`, `hda`).
 - When the driver process of a function ends, the kernel clears the Bus Master bit. For devices that ignore it, the driver calls `kDevMap` op `kDevMapPciDmaKeep` with 1 once it has stopped what an earlier driver left running, and with 0 once it has stopped the device itself. If it ends in between, its DMA memory (`kDmaAlloc` buffers, pinned and contiguous SHM) stays allocated until the next driver of the function calls the op, so a series of crashes keeps the memory of one driver only. `/dev/pci` shows the amount as `kept_kib=`.
 - **Platform / Non-PCI Buses (`/dev/bus`):** Exports non-PCI hardware (e.g., VirtIO-MMIO on `riscv64`/`aarch64`, console UARTs, SGI MACE/IOC3) using the same uniform discovery model.
 
@@ -22,7 +24,7 @@ In `krnl`, the kernel + HAL layer only **enumerates buses** and **enforces least
   - `1af4:1000` / `1af4:1041` (`virtio-net`), `8086:100e` (`intel-e1000`), `10ec:8139` (`rtl8139`), `106b:0021` (`apple-sungem`), `14e4:1682` (`tg3`) → `net-srv`
   - `1234:1111` (`qemu-vga`), `1af4:1050` (`virtio-gpu`) → `gpu-srv`
   - `106b:0022` (`keylargo-macio`) → `macio`
-- Binds active drivers via `/dev/pci` (enabling Bus Master + BAR decode) and serves `/dev/drivers` for live inspection of every discovered device, its matched driver, and binding status (`bound`, `available`, `unmatched`).
+- Binds active drivers via `/dev/pci` (enabling BAR decode) and serves `/dev/drivers` for live inspection of every discovered device, its matched driver, and binding status (`bound`, `available`, `unmatched`).
 
 ### Boot devices and isolated driver tests
 

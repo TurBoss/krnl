@@ -441,6 +441,8 @@ BlkDev* probe_pata_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
 
     // Allocate 4 KiB contiguous <4 GiB DMA page for BMIDE PRDT + sector bounce buffer if BAR4 BMIDE is present.
     if (d.bm_base != 0u) {
+        for (uint32_t ch = 0; ch < 2u; ++ch) outb(static_cast<uint16_t>(bm_root + ch * 8u + kBmCmd), 0u); // no transfer goes on
+        usr::pci_dma_on(ring, pinfo);
         uint64_t pa = 0;
         const uintptr_t va = blk_dma_va_base();
         abi::Sqe sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, va, 4096u, 0, 115);

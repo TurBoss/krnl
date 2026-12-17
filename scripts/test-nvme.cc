@@ -72,6 +72,7 @@ struct Controller {
             enabled = en;
             ready_at = dead ? ~0ull : fake::now_us + ready_takes;
             if (en) {
+                CHECK(fake::dma_on);
                 queues[0] = Queue{reg(0x28) | uint64_t{reg(0x2C)} << 32, reg(0x30) | uint64_t{reg(0x34)} << 32};
                 queues[1] = Queue{};
                 for (unsigned i = 0; i < 4; ++i) reg(0x1000u + 4u * i) = 0;
@@ -127,10 +128,14 @@ int main() {
     pci.bar[0].va = reinterpret_cast<uintptr_t>(regs);
     pci.bar[0].flags = abi::kPciBarMapped;
 
+    regs[0x14 / 4] = regs[0x1C / 4] = 1; // left running by the firmware: no DMA until it has stopped
+    nvme.enabled = true;
     nvme.ready_takes = 6000000; // longer than a fixed count of reads, within the limit of the controller
     blk::BlkDev* d = blk::probe_nvme_pci(ring, pci);
     CHECK(d != nullptr);
     if (!d) return fake::result("nvme");
+    CHECK(nvme.resets == 1);
+    nvme.resets = 0;
     nvme.ready_takes = 1000;
     auto& dev = blk::g_nvme;
 
