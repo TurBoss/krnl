@@ -146,6 +146,10 @@ private:
     Opnd fetch_raw(const gpu::shader::Src& s, uint32_t comp);
     Opnd fetch(const gpu::shader::Src& s, uint32_t comp, Type t, bool mods);
     int32_t push_slot(uint16_t buf, uint32_t vec4) const;
+    // Size of a buffer texture that is not the sampler's (PRM volume 4 part 1, resinfo)
+    bool buffer_size(const gpu::shader::Inst& i) const {
+        return g.verx10 < 70 && i.op == gpu::shader::Op::kTxs && i.target == gpu::shader::TexTarget::kBuffer && i.unit < kMaxTexUnits;
+    }
     Opnd push_const(uint32_t slot, uint32_t comp, Type t);
     bool overlaps(const gpu::shader::Inst& in) const;
     Opnd dst_comp(const gpu::shader::Dst& d, uint32_t c);

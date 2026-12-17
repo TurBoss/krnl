@@ -98,6 +98,10 @@ const char* Isel::plan_constants() {
     for (const S::StorageBuf& b : m.sbufs) sizes |= g.verx10 < 70 ? 1u << b.binding / 4 : 0;
     for (uint32_t k = 0; k < kMaxBufs / 4; ++k)
         if (sizes >> k & 1) cand.push({kDriverCb, kCsSizes + k});
+    uint32_t units = 0;
+    for (const S::Inst& i : m.code) units |= buffer_size(i) ? 1u << i.unit / 4 : 0;
+    for (uint32_t k = 0; k < kMaxTexUnits / 4; ++k)
+        if (units >> k & 1) cand.push({kDriverCb, kTexSizes + k});
     const size_t fixed = cand.size(); // never pulled
     auto note_pull = [&](uint16_t b) {
         for (uint16_t x : p.pull)
@@ -890,6 +894,12 @@ void Isel::tex(const S::Inst& x) {
     const TexShape sh = shape(x.target);
     const S::Op op = x.op;
     p.tex_mask |= 1u << x.unit;
+    if (buffer_size(x)) {
+        const uint32_t slot = static_cast<uint32_t>(push_slot(kDriverCb, kTexSizes + x.unit / 4u));
+        for (uint32_t c = 0; c < 4; ++c)
+            if (x.dst.mask >> c & 1) store(x.dst, c, c ? imm(0, Type::kUD) : push_const(slot, x.unit % 4u, Type::kUD));
+        return;
+    }
     const bool txf = op == S::Op::kTxf, txs = op == S::Op::kTxs, tg4 = op == S::Op::kTg4;
     constexpr uint32_t kIdentity = 4 | 5 << 3 | 6 << 6 | 7 << 9, kOnes = 1 | 1 << 3 | 1 << 6 | 1 << 9;
     uint32_t swz = g.verx10 < 75 && !txs && op != S::Op::kLodq ? o.tex_swizzle[x.unit] : 0, gather = 0;
