@@ -1458,7 +1458,9 @@ int32_t run_draw(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Draw& 
     // state the driver cannot execute runs in software for this draw only
     reason_clear(dev);
     const bool views = pc.tex_views && !dev->pipe_tex_views;
-    if (!pc.sw_draw && (views || (dev->pipe_draw_supported && !dev->pipe_draw_supported(dev, pc.st, d)))) {
+    pipe::Draw dd = d;
+    if (!pc.sw_draw && !views && dev->pipe_draw_supported) dd.supported = dev->pipe_draw_supported(dev, pc.st, d);
+    if (!pc.sw_draw && (views || (dev->pipe_draw_supported && !dd.supported))) {
         // refused with no software stand-in: the driver's reason as a failure, never silently
         if (!sw_fallback(dev) || !sw_linear(pc.st)) {
             if (views) note(dev, true, kOpDraw, "texture views without driver support", fb::FbDev::kPipeNoReasonVal);
@@ -1473,10 +1475,13 @@ int32_t run_draw(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Draw& 
                    abi::kErrNotImpl;
         sw_used(dev, kOpDraw, pc.sw_why ? pc.sw_why : "shader in software");
     }
+    const bool counts[] = {pc.st.count_samples, pc.st.count_prims, pc.st.count_stats};
     query_for_draw(dev, pc);
+    // the mark holds for the state pipe_draw_supported saw
+    dd.supported &= counts[0] == pc.st.count_samples && counts[1] == pc.st.count_prims && counts[2] == pc.st.count_stats;
     if (!pc.sw_draw) {
         reason_clear(dev);
-        if (dev->pipe_draw && dev->pipe_draw(dev, pc.st, d))
+        if (dev->pipe_draw && dev->pipe_draw(dev, pc.st, dd))
             return driver_ok(dev, kOpDraw), ++g_pipe_hw_draws, pc.st.dirty = 0, 0;
         return hw_failed(dev, kOpDraw), abi::kErrInval;
     }
