@@ -40,6 +40,7 @@ struct Quals {
     uint8_t mem = 0;                     // kMem*
     uint8_t format = 0;                  // image format: index into kImageFormats + 1
     bool early = false;                  // layout(early_fragment_tests)
+    uint16_t blend = 0;                  // layout(blend_support_*): bit per kBlendSupport entry
     bool sub = false;                    // 'subroutine', for a function with nsub types at sub_types in Shader::lists
     uint32_t sub_types = 0, nsub = 0;
     uint32_t sub_type = kNone;           // type of a subroutine uniform, a Function
@@ -329,7 +330,7 @@ struct Parser {
     void need_ext(const Token& at, const Symbol& s, const char* ext_name);
     void per_vertex(const Quals& q, const Vec<Symbol>& mem, const Token& nm);
     bool io_base_ok(const Type& t) const;
-    bool block_members(const Quals& q, Vec<Member>& mem);
+    bool block_members(const Quals& q, Vec<Member>& mem, bool& oversize);
     Type parse_type(uint8_t& prec, bool allow_array = true);
     Type struct_spec();
     Type array_suffix(Type t);
@@ -393,7 +394,7 @@ uint32_t Parser::sym_ref(uint32_t sid, const Token& at) {
 const char* Parser::view_ext(const Symbol& s) const {
     if (s.bi == Bi::kCullDistance) return ext[kExtCullDist] ? nullptr : "GL_ARB_cull_distance";
     if (s.bi != Bi::kLayer && s.bi != Bi::kViewport) return nullptr;
-    if (sh.stage == Stage::kFragment) return ext[kExtFragLayer] ? nullptr : "GL_ARB_fragment_layer_viewport";
+    if (sh.stage == Stage::kFragment) return ext[kExtFragLayer] || (sh.es3 >= 320 && s.bi == Bi::kLayer) ? nullptr : "GL_ARB_fragment_layer_viewport";
     if (sh.stage == Stage::kGeometry) return s.bi == Bi::kLayer || ext[kExtViewport] ? nullptr : "GL_ARB_viewport_array";
     if (s.bi == Bi::kLayer) return ext[kExtVsLayer] ? nullptr : "GL_AMD_vertex_shader_layer";
     return ext[kExtVsViewport] ? nullptr : "GL_AMD_vertex_shader_viewport_index";
@@ -537,9 +538,9 @@ uint32_t Parser::unary(Uop op, uint32_t a, const Token& at) {
     return node(NK::kUnary, t, at, a, kNone, kNone, kNone, op);
 }
 
-// Operands of different signedness become unsigned (GL_ARB_gpu_shader5)
+// Operands of different signedness become unsigned (GL_ARB_gpu_shader5, not GLSL ES 3.20)
 bool Parser::to_uint(uint32_t& l, uint32_t& r, Type& a, Type& b) {
-    if (!ext[kExtGpuShader5] || !a.integer() || !b.integer() || a.base == b.base) return false;
+    if (!ext[kExtGpuShader5] || sh.es3 || !a.integer() || !b.integer() || a.base == b.base) return false;
     if (a.base == Base::kInt) l = conv(l, a = a.with(Base::kUint));
     else r = conv(r, b = b.with(Base::kUint));
     return true;
@@ -1558,6 +1559,11 @@ struct GsLayout {
     GsPrim prim;
     uint8_t use;
 };
+// GLSL ES 3.20 section 4.4.2.3, in the order of the KHR_blend_equation_advanced equations
+static constexpr const char* kBlendSupport[] = {"blend_support_multiply", "blend_support_screen", "blend_support_overlay", "blend_support_darken",
+                                                "blend_support_lighten", "blend_support_colordodge", "blend_support_colorburn", "blend_support_hardlight",
+                                                "blend_support_softlight", "blend_support_difference", "blend_support_exclusion", "blend_support_hsl_hue",
+                                                "blend_support_hsl_saturation", "blend_support_hsl_color", "blend_support_hsl_luminosity"};
 static constexpr GsLayout kGsLayouts[] = {
     {"points", GsPrim::kPoints, 3}, {"lines", GsPrim::kLines, 1}, {"lines_adjacency", GsPrim::kLinesAdj, 1},
     {"triangles", GsPrim::kTriangles, 1}, {"triangles_adjacency", GsPrim::kTrianglesAdj, 1},
@@ -1649,6 +1655,14 @@ bool Parser::parse_layout(Quals& q, uint8_t member) {
             if (f) q.format = f;
             if (f || early) continue;
         }
+        if (sh.es3 >= 320 && sh.stage == Stage::kFragment && !member) {
+            uint16_t bit = 0;
+            for (uint32_t k = 0; k < sizeof(kBlendSupport) / sizeof(kBlendSupport[0]); ++k)
+                if (named(kBlendSupport[k])) bit = static_cast<uint16_t>(1u << k);
+            if (named("blend_support_all_equations")) bit = (1u << sizeof(kBlendSupport) / sizeof(kBlendSupport[0])) - 1;
+            q.blend |= bit;
+            if (bit) continue;
+        }
         const bool gs = sh.stage == Stage::kGeometry && sh.v150() && !member;
         if (gs) {
             uint8_t bit = 0;
@@ -1672,7 +1686,7 @@ bool Parser::parse_layout(Quals& q, uint8_t member) {
         if (sh.stage == Stage::kTessCtrl && !member && named("vertices")) at = &Quals::vertices;
         uint32_t bit = at ? 1u << 31 : 0;
         if (sh.stage == Stage::kGeometry && ext[kExtGpuShader5] && member != kInUniform) {
-            if (named("stream")) at = &Quals::stream, bit = 1u << 30;
+            if (named("stream") && !sh.es3) at = &Quals::stream, bit = 1u << 30; // GLSL ES 3.20 has one vertex stream
             if (!member && named("invocations")) at = &Quals::invocations, bit = 1u << 29;
         }
         for (uint32_t k = 0; k < sizeof(kLayoutValues) / sizeof(kLayoutValues[0]); ++k) {
@@ -1725,6 +1739,7 @@ bool Parser::check_layout(const Quals& q) {
     const bool uni = q.q == Qual::kUniform || buf, size = q.size_x != kNone || q.size_y != kNone || q.size_z != kNone;
     if (size && (q.q != Qual::kIn || sh.stage != Stage::kCompute || !is(T::kSemi))) return bad("the local size only applies to 'in' alone in compute shaders");
     if (q.early && (q.q != Qual::kVarying || !q.io || !is(T::kSemi))) return bad("layout(early_fragment_tests) only applies to 'in' alone");
+    if (q.blend && (q.q != Qual::kFragOut || !is(T::kSemi))) return bad("layout(blend_support_*) only applies to 'out' alone");
     if (q.format && (!uni || buf)) return bad("format layout qualifiers only apply to image uniforms");
     if (q.packing == Packing::kStd430 && !buf) return bad("layout(std430) only applies to shader storage blocks");
     if (buf && q.loc != kNone) return bad("layout(location) does not apply to shader storage blocks");
@@ -1943,7 +1958,7 @@ Type Parser::array_suffix(Type t) {
 }
 
 // Members between the braces of a uniform or storage block
-bool Parser::block_members(const Quals& q, Vec<Member>& mem) {
+bool Parser::block_members(const Quals& q, Vec<Member>& mem, bool& oversize) {
     const bool buf = q.q == Qual::kBuffer;
     const uint8_t major = q.major ? q.major : def_major[buf];
     const Packing pack = q.packing != Packing::kNone ? q.packing : def_packing[buf];
@@ -2002,8 +2017,10 @@ bool Parser::block_members(const Quals& q, Vec<Member>& mem) {
             if (mq.offset != kNone && mq.offset < end) error(nm, "layout(offset) lies before the end of the previous member");
             if (mq.offset != kNone) end = mq.offset;
             const uint32_t to = m.align > l.align ? m.align : l.align;
-            m.offset = (end + to - 1) & ~(to - 1), end = m.offset + l.size;
-            if (end > 0x7fffffffu) return error(nm, "the block is too large"), false;
+            m.offset = (end + to - 1) & ~(to - 1);
+            const uint64_t e = uint64_t{m.offset} + l.size;
+            oversize |= e > kMaxBlockBytes;
+            end = oversize ? kMaxBlockBytes : static_cast<uint32_t>(e);
             mem.push(m);
         } while (accept(T::kComma));
         expect(T::kSemi, "expected ';' after block member");
@@ -2021,7 +2038,8 @@ void Parser::uniform_block(const Quals& q) {
     const Token nm = cur();
     advance(), advance();
     Vec<Member> mem;
-    if (!block_members(q, mem)) {
+    bool oversize = false;
+    if (!block_members(q, mem, oversize)) {
         while (!is(T::kSemi) && !is(T::kEof)) advance();
         advance();
         return;
@@ -2029,7 +2047,7 @@ void Parser::uniform_block(const Quals& q) {
     if (mem.empty()) error(nm, "block must have at least one member");
     if (q.mem && !buf) error(nm, "memory qualifiers do not apply to uniform blocks");
     Block b;
-    b.name = nm.val, b.packing = q.packing != Packing::kNone ? q.packing : def_packing[buf], b.binding = q.binding, b.storage = buf;
+    b.name = nm.val, b.packing = q.packing != Packing::kNone ? q.packing : def_packing[buf], b.binding = q.binding, b.storage = buf, b.oversize = oversize;
     Token inst = nm;
     if (is(T::kIdent)) {
         inst = cur(), b.instance = true;
@@ -2218,6 +2236,10 @@ void Parser::stage_layout(const Quals& q) {
     if (q.size_x != kNone || q.size_y != kNone || q.size_z != kNone) return local_size(q);
     if (q.early) {
         sh.flags |= kShEarlyTests;
+        return;
+    }
+    if (q.blend) {
+        sh.blend_support |= q.blend;
         return;
     }
     if (q.tess || q.vertices != kNone) return tess_layout(q);
@@ -2845,8 +2867,8 @@ uint32_t Parser::declarator(const Quals& q, Type t, const Token& nm, bool local)
     }
     if (init != kNone && erroneous(init)) init = kNone;
     if (init != kNone && t.unsized() && ty(init).arr() && ty(init).length() > 0 && ty(init).elem() == t.elem()) t = ty(init);
-    // Desktop GLSL sizes local arrays implicitly from their constant indices; GLSL ES requires a size
-    if (t.unsized() && ((local && sh.es) || (sh.es3 && !builtin) || q.q == Qual::kConst || init != kNone)) {
+    // Desktop GLSL sizes local arrays implicitly from their constant indices; GLSL ES requires a size but for per-vertex I/O (3.20 section 4.3.4)
+    if (t.unsized() && ((local && sh.es) || (sh.es3 && !builtin && !vertex_qual(q.q)) || q.q == Qual::kConst || init != kNone)) {
         error(nm, "array must be sized");
         t = t.with_length(1); // keep declaring to avoid follow-on errors
     }
@@ -3357,7 +3379,7 @@ void Parser::external() {
         return;
     }
     if (q.sub) return subroutine(q, at);
-    if (q.io && (sh.v150() || builtin) && !sh.es3 && is(T::kIdent) && la(1).kind == T::kLBrace) {
+    if (q.io && (sh.v150() || builtin) && (!sh.es3 || sh.es3 >= 320) && is(T::kIdent) && la(1).kind == T::kLBrace) {
         if (q.q == Qual::kVarying || vertex_qual(q.q) || patch_qual(q.q)) return io_block(q);
         error(at, q.q == Qual::kAttribute ? "vertex shader inputs cannot be interface blocks" : "fragment shader outputs cannot be interface blocks");
     }
@@ -3820,6 +3842,11 @@ static bool compile_all(Stage stage, const char* const* src, const size_t* len, 
         return false;
     }
     out.version = version;
+    // GLSL ES has geometry and tessellation shaders from 3.20 on
+    if ((stage == Stage::kGeometry || stage == Stage::kTessCtrl || stage == Stage::kTessEval) && (out.es || (out.es3 && out.es3 < 320))) {
+        log_str(out.log, "error: geometry and tessellation shaders require GLSL ES 3.20\n");
+        return false;
+    }
     // GL_ARB_tessellation_shader enables the stages in any version (its GLSL 1.50 requirement is on implementations)
     if ((stage == Stage::kTessCtrl || stage == Stage::kTessEval) && !ext[kExtTess]) {
         log_str(out.log, "error: tessellation shaders require GLSL 4.00 or '#extension GL_ARB_tessellation_shader'\n");
