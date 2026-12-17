@@ -276,6 +276,8 @@ bool native_vertices(Frame& f, const P::State& st, const P::Draw& draw, uint32_t
         st.rs.flags & (abi::kPipeRsDiscard | abi::kPipeRsPolyStipple | abi::kPipeRsDepthClamp | abi::kPipeRsOffsetFill) ||
         P::target_samples(st) != 1 || !(st.ms.mask & 1) || st.ms.alpha_to_coverage || st.ms.alpha_to_one ||
         draw.prim < abi::PipePrim::kTriangles || draw.prim > abi::PipePrim::kPolygon) return false;
+    for (const auto& io : st.vs_ir->inputs)
+        if (io.sem != S::Sem::kGeneric) return false;
     auto& s = f.state;
     const auto& in = st.fs_ir->inputs[input];
     s.flat = in.interp == S::Interp::kFlat || (in.sem == S::Sem::kColor && (st.rs.flags & abi::kPipeRsFlatShade));
@@ -533,6 +535,7 @@ void attach_raster(Device& d) {
     // The GFX11 pipe_draw backend replaces this GFX10.3 raster path.
     if (d.isa == Isa::kGfx11) {
         d.graphics_info = "triangle_ok";
+        attach_pipe3d(d);
         return;
     }
     d.graphics_info = "raster";

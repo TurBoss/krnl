@@ -10,6 +10,7 @@ namespace fb::rdna {
 struct VertexShader {
     gpu::Vec<uint32_t> code;
     uint32_t num_vgprs = 0;
+    const char* why = nullptr; // the refused construct after a failure
 };
 
 // v0 is the zero-based vertex record number. s[0:1] points to one raw V#
@@ -17,6 +18,7 @@ struct VertexShader {
 // compute. Resident streams use hardware byte bounds. Staged streams use
 // checked, rebased indices. Descriptors start at the attribute's offset
 // within record zero. Unbound locations use one vec4 from attrib_value.
+// The dword after the V# table is the base gl_VertexID adds to the record number.
 // The code depends on the IR, linked varying, input formats and strides,
 // never on the addresses, uniform values or instance of the draw.
 // Exports homogeneous position in POS0 and the linked varying in PARAM0. On GFX11

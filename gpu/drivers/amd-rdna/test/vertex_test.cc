@@ -57,14 +57,25 @@ int main() {
         for (uint32_t w : shader.code)
             std::printf("0x%02x 0x%02x 0x%02x 0x%02x\n", w & 255, w >> 8 & 255, w >> 16 & 255, w >> 24);
         std::puts("end");
+        // gl_VertexID: the record number plus the base after the V# table.
+        Module vid;
+        vid.stage = Stage::kVertex;
+        const auto id = isrc(vid.input(Sem::kVertexId));
+        vid.emit(Op::kI2F, odst(vid.output(Sem::kPosition)), id);
+        gpu::pipe::State ids = st;
+        ids.vs_ir = &vid;
+        assert(compile_vertex(target, ids, nullptr, 0, shader));
+        for (uint32_t w : shader.code)
+            std::printf("0x%02x 0x%02x 0x%02x 0x%02x\n", w & 255, w >> 8 & 255, w >> 16 & 255, w >> 24);
+        std::puts("end");
         const uint8_t beyond[] = {2};
         assert(!compile_vertex(target, st, beyond, 1, shader));
         assert(!compile_vertex(target, st, 1, shader) && shader.code.empty() && !shader.num_vgprs);
         st.vb[0].divisor = 1;
-        assert(!compile_vertex(target, st, 0, shader) && shader.code.empty());
+        assert(!compile_vertex(target, st, 0, shader) && shader.code.empty() && !__builtin_strcmp(shader.why, "instance divisor"));
         st.vb[0].divisor = 0;
         st.attrib[1].fmt = abi::PipeFmt::kR16G16Float;
-        assert(!compile_vertex(target, st, 0, shader) && shader.code.empty());
+        assert(!compile_vertex(target, st, 0, shader) && shader.code.empty() && !__builtin_strcmp(shader.why, "vertex format"));
         st.attrib[1].fmt = abi::PipeFmt::kR32G32Float;
         fs.inputs[0].index = 1;
         assert(!compile_vertex(target, st, 0, shader));

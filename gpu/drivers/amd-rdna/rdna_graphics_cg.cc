@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "drivers/amd-rdna/rdna_graphics_cg.h"
+#include "drivers/amd-rdna/rdna_format.h"
 #include "drivers/amd-rdna/rdna_isa.h"
 
 namespace fb::rdna {
@@ -81,6 +82,7 @@ bool image_dims(S::TexTarget t, ImageDims& out) {
 struct PixelIo final : FragmentIo {
     const PixelKey& key;
     PixelShader& out;
+    const char* why = nullptr;
     PixelIo(const PixelKey& k, PixelShader& o) : key(k), out(o) {}
 
     bool inputs(isa::Encoder& enc, const S::Module& ir, uint32_t first) override {
@@ -112,11 +114,12 @@ struct PixelIo final : FragmentIo {
                 for (uint32_t c = 1; c < 4; ++c) enc.imm(dst + c, 0);
                 continue;
             case S::Sem::kGeneric: case S::Sem::kColor: case S::Sem::kTexCoord: case S::Sem::kFog: break;
-            default: return false;
+            default: return (why = "pixel input semantic"), false;
             }
             const uint32_t attr = static_cast<uint32_t>(out.params.size());
             const bool flat = in.interp == S::Interp::kFlat || (key.flat_colors && in.sem == S::Sem::kColor);
-            if (attr >= kMaxParams || !out.params.push(static_cast<uint8_t>(n)) || !out.flat.push(flat)) return false;
+            if (attr >= kMaxParams || !out.params.push(static_cast<uint8_t>(n)) || !out.flat.push(flat))
+                return (why = "pixel inputs"), false;
             const bool noperspective = in.interp == S::Interp::kNoPerspective;
             for (uint32_t c = 0; c < 4; ++c) {
                 if (in.mask >> c & 1u) enc.interpolate(dst + c, attr, c, flat, noperspective ? lin : 0, kScratch);
@@ -130,7 +133,7 @@ struct PixelIo final : FragmentIo {
         using S::Op;
         ImageDims d;
         const bool offset = S::has_tex_offset(i);
-        if (!image_dims(i.target, d) || (offset && (i.op == Op::kTxs || i.op == Op::kTxp))) return false;
+        if (!image_dims(i.target, d) || (offset && (i.op == Op::kTxs || i.op == Op::kTxp))) return (why = "texture target"), false;
         uint32_t op10, op11;
         bool sampled = true;
         switch (i.op) {
@@ -206,7 +209,7 @@ struct PixelIo final : FragmentIo {
             const auto& io = ir.outputs[o];
             if (io.sem == S::Sem::kDepth) depth = first + 4 * o;
             else if (io.sem == S::Sem::kColor && io.index < 8) color[io.index] = first + 4 * o;
-            else return false;
+            else return (why = "pixel output semantic"), false;
         }
         if (ir.color0_all && color[0] != S::kNoRel)
             for (uint32_t t = 1; t < key.targets && t < 8; ++t) color[t] = color[0];
@@ -235,7 +238,9 @@ bool compile_pixel(Isa target, const S::Module& ir, const PixelKey& key, PixelSh
     out = {};
     PixelIo io{key, out};
     if (!compile_fragment(target, ir, io, kLive, out.fs)) {
+        const char* why = io.why ? io.why : out.fs.why;
         out = {};
+        out.fs.why = why ? why : "pixel shader";
         return false;
     }
     if (out.fs.kills) out.db_control |= 1u << 6; // KILL_ENABLE
@@ -268,7 +273,7 @@ uint32_t sample_pitch(uint32_t width) {
 bool sample_supported(Isa target, const gpu::pipe::TexBinding& binding) {
     const auto& t = binding.tex;
     const auto& s = binding.samp;
-    if ((target != Isa::kGfx101 && target != Isa::kGfx103) || t.target != abi::PipeTexTarget::k2D ||
+    if (target > Isa::kGfx11 || t.target != abi::PipeTexTarget::k2D ||
         (t.fmt != abi::PipeFmt::kR8G8B8A8Unorm && t.fmt != abi::PipeFmt::kB8G8R8A8Unorm) ||
         t.samples != 1 || t.depth != 1 || t.layers > 1 || t.first_layer || t.base_level || !t.levels ||
         (t.levels > 1 && t.max_level && s.mip != abi::PipeMipFilter::kNone) ||
@@ -301,8 +306,8 @@ bool sample_descriptor(Isa target, uint64_t mc, const gpu::pipe::TexBinding& bin
     }
     const uint32_t w = t.width - 1, h = t.height - 1;
     out[0] = static_cast<uint32_t>(mc >> 8);
-    out[1] = static_cast<uint32_t>(mc >> 40) | (56u << 20) | (w << 30); // IMG_FMT_8_8_8_8_UNORM
-    out[2] = (w >> 2) | (h << 14) | (1u << 31); // RESOURCE_LEVEL
+    out[1] = static_cast<uint32_t>(mc >> 40) | (img_format(target, *format_info(t.fmt)) << 20) | (w << 30);
+    out[2] = (w >> 2) | (h << 14) | (target == Isa::kGfx11 ? 0 : 1u << 31); // RESOURCE_LEVEL until GFX11
     out[3] = select | (9u << 28); // SW_LINEAR, SQ_RSRC_IMG_2D
     out[4] = 0; // use the natural aligned pitch on both GFX10.1 and GFX10.3
     out[5] = 4u << 20; // PERF_MOD

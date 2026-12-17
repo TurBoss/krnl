@@ -55,6 +55,7 @@ struct FragmentShader {
     gpu::Vec<uint32_t> code;
     uint32_t num_vgprs = 0;
     bool kills = false, derivatives = false;
+    const char* why = nullptr; // the refused construct after a failure
 };
 bool compile_fragment(Isa isa, const gpu::shader::Module& ir, FragmentIo& io, uint32_t live_sgpr, FragmentShader& out);
 

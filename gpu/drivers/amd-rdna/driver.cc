@@ -122,6 +122,10 @@ void status(FbDev* self, gpu::Vec<char>& out) {
     hex(" clears=", d.clears);
     hex(" z_loads=", d.z_loads);
     hex(" z_stores=", d.z_stores);
+    hex(" draws=", d.hw_draws);
+    hex(" draw_clears=", d.hw_clears);
+    hex(" draw_noop=", d.hw_noop);
+    hex(" code_gen=", d.code_gen);
     if (!d.gfx.ready) {
         hex(" active0=", d.read(d.regs.cp(0x1f40)));
         hex(" active1=", d.read(d.regs.cp(0x1f41)));
@@ -257,7 +261,7 @@ const char* start(Device& d, const Chip& chip, uint64_t visible, uint64_t front_
     attach_raster(d);
     // Expose only the gap between the front buffer and the lowest private
     // allocation. All BO offsets used by the server are relative to pixels.
-    if (d.base.pipe_raster) {
+    if (d.base.pipe_raster || d.base.pipe_draw) {
         d.base.vram_bytes = d.bytes - (reinterpret_cast<uintptr_t>(d.base.pixels) - d.vram);
         d.base.tex_pitch_align = 256;
     }

@@ -23,13 +23,6 @@ void descriptors(Isa target) {
 
     gpu::pipe::TexBinding binding;
     auto& t = binding.tex;
-    if (target == Isa::kGfx11) {
-        t.fmt = abi::PipeFmt::kR8G8B8A8Unorm;
-        t.width = t.height = 4;
-        t.mem.size = 64;
-        assert(!sample_supported(target, binding)); // no GFX11 T# yet
-        return;
-    }
     auto& s = binding.samp;
     t.fmt = abi::PipeFmt::kR8G8B8A8Unorm;
     t.width = 70;
@@ -42,7 +35,10 @@ void descriptors(Isa target) {
     constexpr uint64_t image = 0x17a5'12345600ull;
     assert(sample_pitch(64) == 256 && sample_pitch(70) == 512 && sample_pitch(16385) == 0);
     assert(sample_descriptor(target, image, binding, desc));
-    assert(desc[0] == 0xa5123456 && desc[1] == 0x43800017 && desc[2] == 0x80010011);
+    // IMG_FORMAT_8_8_8_8_UNORM is 56 on GFX10.x and 42 on GFX11, which has no RESOURCE_LEVEL.
+    const bool gfx11 = target == Isa::kGfx11;
+    assert(desc[0] == 0xa5123456 && desc[1] == (gfx11 ? 0x42a00017u : 0x43800017u));
+    assert(desc[2] == (gfx11 ? 0x00010011u : 0x80010011u));
     assert(desc[3] == 0x90000fac && desc[4] == 0 && desc[5] == 0x400000);
     assert(desc[8] == 0x08000010 && desc[10] == 0);
     assert(!sample_descriptor(target, image + 128, binding, desc));
@@ -71,7 +67,6 @@ void descriptors(Isa target) {
     t.max_level = 0;
     assert(sample_supported(target, binding));
     t.levels = 1;
-    assert(!sample_supported(Isa::kGfx11, binding));
 }
 
 void output(const gpu::Vec<uint32_t>& code) {

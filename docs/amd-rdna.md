@@ -227,6 +227,35 @@ The 2D suite passed 2,203 checks and issued 22 GPU and 2,118 CPU commands.
 The graphics tests ran after restarting the GPU service on resident firmware.
 These are project regression tests. Khronos conformance has not been established.
 
+## pipe_draw backend (GFX11)
+
+[rdna_pipe3d.cc](../gpu/drivers/amd-rdna/rdna_pipe3d.cc) attaches the
+`pipe_draw` hooks on GFX11 once the private triangle probe passes; GFX10.3
+keeps the raster path for now. Memory offsets are then relative to the
+front buffer (hardware mode, `host_address`). Shader objects carry a
+`ShaderBase` tag: compute programs stay in `rdna_pipe.cc`, graphics stages
+keep a variant cache. Pixel variants are keyed by `PixelKey`, vertex variants
+by the linked FS inputs, fetch formats, strides and raster flags. Code goes
+to a VRAM heap that is reset as a whole (`code_gen`). Each draw builds its
+input, constant buffer and image tables after the resident depth tiles in
+the render arena: the input table ends with the dword gl_VertexID adds.
+Descriptors start at the draw's first record. Indices with a negative base
+vertex or 8 bits are rewritten in the driver. Formats, T#, S#, blend and
+ROP3 encodings are in [rdna_format.cc](../gpu/drivers/amd-rdna/rdna_format.cc),
+from AMD's register database for both generations.
+
+Targets and textures stay in the gpu::pipe linear layout, so gpu-srv can
+still render what the backend declines in software. The colour block takes
+linear rows only at the hardware pitch (multiples of 256 bytes), which
+tight rows of narrow targets miss (`target pitch`). The compilers report
+the refused construct (`FragmentShader::why`, `VertexShader::why`) as
+`pipe_reason`. `draws`, `draw_clears` and `draw_noop` in `/dev/fb0/ctl`
+count submitted, cleared and skipped operations.
+
+The host probe in the workspace (`tmp/piglit-host/rdna_probe.cc`,
+`RDNA_PROBE=1`) plans every draw of the host glsuite and vksuite against a
+fake GFX11 device and lists the decline reasons.
+
 ## Continuing the driver
 
 Start with Vulkan graphics coverage. The two sampled Vulkan draws above

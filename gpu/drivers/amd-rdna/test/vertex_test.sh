@@ -21,9 +21,9 @@ from llvm_roundtrip import disassemble
 mc = os.getenv("LLVM_MC") or shutil.which("llvm-mc") or "llvm-mc-19"
 code = subprocess.check_output([sys.argv[1]], text=True)
 shaders = code.split("end\n")
-assert len(shaders) == 7 and not shaders[-1]
+assert len(shaders) == 10 and not shaders[-1]
 for i, cpu in enumerate(("gfx1010", "gfx1032", "gfx1102")):
-    program, general = shaders[2 * i], shaders[2 * i + 1]
+    program, general, vertex_id = shaders[3 * i], shaders[3 * i + 1], shaders[3 * i + 2]
     dis = disassemble(mc, cpu, program)
     # LLVM releases differ in the comma after an export target.
     ops = [re.sub(r"^(exp \w+),", r"\1", " ".join(line.split(";")[0].split()))
@@ -60,5 +60,9 @@ for i, cpu in enumerate(("gfx1010", "gfx1032", "gfx1102")):
     else:
         assert ops[-5:] == ["s_mov_b32 exec_lo, s4", "exp pos0 v36, v37, v38, v39 done",
                             "exp param0 v36, v37, v38, v39", "exp param1 v32, v33, v34, v35", "s_endpgm"], ops[-5:]
+    ops = [" ".join(line.split(";")[0].split())
+           for line in disassemble(mc, cpu, vertex_id).splitlines() if "encoding:" in line]
+    load = ("s_load_b32" if gfx11 else "s_load_dword") + " s12, s[0:1], 0x10"
+    assert ops[ops.index(load) + 2] == "v_add_nc_u32_e32 v16, s12, v0", ops
     print(cpu + ": vertex shader ABI and LLVM round-trip passed")
 PY
