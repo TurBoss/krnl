@@ -207,6 +207,7 @@ struct Opt {
             const uint32_t d = def_at[t];
             Inst& df = m.code[d];
             if (is_ctl(df.op) || df.dst.rel != kNoRel || df.dst.mask != mv.dst.mask) continue;
+            if (op_info(df.op).cls == OpClass::kMem && mv.dst.file != File::kTemp) continue;
             bool ident = true;
             for (uint8_t c = 0; c < 4; ++c)
                 if ((mv.dst.mask & (1u << c)) && swz_comp(s.swizzle, c) != c) ident = false;
@@ -231,6 +232,9 @@ struct Opt {
         for (Inst& in : m.code) {
             if (is_ctl(in.op) || in.dst.file != File::kTemp) continue;
             const uint32_t t = in.dst.index;
+            if (in.op == Op::kAtomG || in.op == Op::kAtomS || in.op == Op::kAtomImg) { // has to run anyway
+                continue;
+            }
             if (in.dst.rel != kNoRel) {
                 if (arr_of[t] != kNone && !arr_read[arr_of[t]]) in = Inst{}, changed = true;
                 continue;

@@ -91,7 +91,8 @@ VkPhysicalDeviceFeatures supported_features(VkPhysicalDevice p) {
     s.drawIndirectFirstInstance = VK_TRUE;
     s.depthClamp = (f & abi::kPipeFeatDepthClamp) ? VK_TRUE : VK_FALSE;
     s.geometryShader = (f & abi::kPipeFeatGeometry) ? VK_TRUE : VK_FALSE;
-    s.shaderTessellationAndGeometryPointSize = s.geometryShader;
+    s.tessellationShader = (p->inst->conn.pipe.features2 & abi::kPipeFeat2Tessellation) ? VK_TRUE : VK_FALSE;
+    s.shaderTessellationAndGeometryPointSize = s.geometryShader || s.tessellationShader ? VK_TRUE : VK_FALSE;
     s.alphaToOne = sample_counts(p->inst->conn, false) > VK_SAMPLE_COUNT_1_BIT ? VK_TRUE : VK_FALSE;
     s.depthBiasClamp = VK_TRUE;
     s.fillModeNonSolid = VK_TRUE;
@@ -333,6 +334,13 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
         l.maxGeometryInputComponents = c.max_gs_inputs * 4, l.maxGeometryOutputComponents = c.max_gs_outputs * 4;
         l.maxGeometryOutputVertices = c.max_gs_vertices, l.maxGeometryTotalOutputComponents = c.max_gs_vec4s * 4;
     }
+    if (c.features2 & abi::kPipeFeat2Tessellation) {
+        l.maxTessellationGenerationLevel = c.max_tess_level, l.maxTessellationPatchSize = c.max_patch_vertices;
+        l.maxTessellationControlPerVertexInputComponents = l.maxTessellationControlPerVertexOutputComponents = c.max_tess_vec4s * 4;
+        l.maxTessellationControlPerPatchOutputComponents = c.max_patch_vec4s * 4;
+        l.maxTessellationControlTotalOutputComponents = c.max_tess_total_vec4s * 4;
+        l.maxTessellationEvaluationInputComponents = l.maxTessellationEvaluationOutputComponents = c.max_tess_vec4s * 4;
+    }
     l.maxFragmentOutputAttachments = c.max_targets ? c.max_targets : 1u;
     l.maxFragmentDualSrcAttachments = (c.features & abi::kPipeFeatDualSrc) ? 1 : 0;
     l.maxFragmentCombinedOutputResources = l.maxFragmentOutputAttachments;
@@ -410,7 +418,7 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice 
     const uint32_t vram = physicalDevice->inst->conn.vram_bytes;
     p->memoryHeapCount = 2;
     p->memoryHeaps[0] = {vram ? vram : 256ull * 1024u * 1024u, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT};
-    p->memoryHeaps[1] = {256ull * 1024u * 1024u, 0};
+    p->memoryHeaps[1] = {physicalDevice->inst->conn.host_bytes, 0};
 }
 
 VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceSparseImageFormatProperties(VkPhysicalDevice, VkFormat, VkImageType,
@@ -523,19 +531,17 @@ VKAPI_ATTR VkResult VKAPI_CALL vkDeviceWaitIdle(VkDevice device) { return vkQueu
 VKAPI_ATTR VkResult VKAPI_CALL vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo* ai,
                                                 const VkAllocationCallbacks* pAllocator, VkDeviceMemory* pMemory) {
     if (ai->memoryTypeIndex >= kMemTypes) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-    if (ai->allocationSize > 256ull * 1024u * 1024u) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    const uint64_t host_max = device->phys->inst->conn.host_bytes;
+    const uint64_t most = ai->memoryTypeIndex == 1 ? (host_max < ~uint32_t{0} ? host_max : ~uint32_t{0}) : 256u << 20;
+    if (ai->allocationSize > most) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     auto* m = make<Memory>(pick(device, pAllocator));
     if (!m) return VK_ERROR_OUT_OF_HOST_MEMORY;
     m->size = ai->allocationSize, m->type = ai->memoryTypeIndex;
     if (m->type == 1) {
-        m->shadow = static_cast<uint8_t*>(usr::malloc(static_cast<size_t>(m->size)));
-        m->known = static_cast<uint8_t*>(usr::malloc(static_cast<size_t>(m->size)));
-        if (!m->shadow || !m->known) {
-            usr::free(m->shadow), usr::free(m->known);
+        if (!mem_host(*device, *m)) {
+            mem_release(*device, *m);
             return destroy(pick(device, pAllocator), m), VK_ERROR_OUT_OF_HOST_MEMORY;
         }
-        __builtin_memset(m->shadow, 0, static_cast<size_t>(m->size));
-        __builtin_memset(m->known, 0, static_cast<size_t>(m->size));
     }
     *pMemory = handle<VkDeviceMemory>(m);
     return VK_SUCCESS;
@@ -551,9 +557,9 @@ VKAPI_ATTR void VKAPI_CALL vkFreeMemory(VkDevice device, VkDeviceMemory memory, 
 VKAPI_ATTR VkResult VKAPI_CALL vkMapMemory(VkDevice, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize,
                                            VkMemoryMapFlags, void** ppData) {
     Memory* m = VKO(Memory, memory);
-    if (!m->shadow) return VK_ERROR_MEMORY_MAP_FAILED;
+    if (!m->host) return VK_ERROR_MEMORY_MAP_FAILED;
     m->mapped = m->host_dirty = true;
-    *ppData = m->shadow + offset;
+    *ppData = m->host + offset;
     return VK_SUCCESS;
 }
 

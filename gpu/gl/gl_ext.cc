@@ -10,7 +10,7 @@ namespace {
 
 // Requirements besides the programmable pipeline (kGlsl)
 enum Need : uint8_t { kNone, kGlsl, kCube, kQuery, kNpot, kShadow, kTex3d, kInstancing, kIndepBlend, kIndepEnable, kDualSrc, kDepthClamp, kDepthFloat, kColorFloat, kSrgb, kPackedFloat, kTexArray,
-                      kInteger, kXfb, kTexLod, kRgtc, kSamples, kNormWide, kTexMs, kCubeFaces, kTexBuffer, kTimer, kCompat, kGather, kCubeArray, kRgb10Ui, kAniso, kImgRaw, kImgCopy, kTexView, kEnhanced, kDrawParams, kSampleShading, kViewports, kVertexLayer, kVertexView, kBptc, kCull, kStencilTex, kNoAttach };
+                      kInteger, kXfb, kTexLod, kRgtc, kSamples, kNormWide, kTexMs, kCubeFaces, kTexBuffer, kTimer, kCompat, kGather, kCubeArray, kRgb10Ui, kAniso, kImgRaw, kImgCopy, kTexView, kEnhanced, kDrawParams, kSampleShading, kViewports, kVertexLayer, kVertexView, kBptc, kCull, kStencilTex, kNoAttach, kSsbo, kCounters, kImages, kCompute };
 
 struct Ext {
     const char* name;
@@ -58,12 +58,18 @@ constexpr Ext kExts[] = {
     {"GL_ARB_buffer_storage", kGlsl},
     {"GL_ARB_clear_buffer_object", kGlsl},
     {"GL_ARB_clear_texture", kImgRaw},
+    {"GL_ARB_clip_control", kGlsl},
     {"GL_ARB_color_buffer_float", kColorFloat},
     {"GL_ARB_compatibility", kCompat},
+    {"GL_ARB_compressed_texture_pixel_storage", kGlsl},
     {"GL_ARB_conservative_depth", kInteger},
     {"GL_AMD_conservative_depth", kInteger},
     {"GL_ARB_copy_image", kImgCopy},
     {"GL_ARB_cull_distance", kCull},
+    {"GL_KHR_robustness", kGlsl},
+    {"GL_ARB_robustness", kGlsl},
+    {"GL_KHR_debug", kNone},
+    {"GL_ARB_debug_output", kNone},
     {"GL_ARB_depth_buffer_float", kDepthFloat},
     {"GL_ARB_depth_clamp", kDepthClamp},
     {"GL_ARB_depth_texture", kShadow, true},
@@ -109,6 +115,12 @@ constexpr Ext kExts[] = {
     {"GL_ARB_shader_objects", kGlsl},
     {"GL_ARB_shading_language_100", kGlsl, true},
     {"GL_ARB_separate_shader_objects", kGlsl},
+    {"GL_ARB_compute_shader", kCompute},
+    {"GL_ARB_shader_atomic_counter_ops", kCounters},
+    {"GL_ARB_shader_atomic_counters", kCounters},
+    {"GL_ARB_shader_image_load_store", kImages},
+    {"GL_ARB_shader_image_size", kImages},
+    {"GL_ARB_shader_storage_buffer_object", kSsbo},
     {"GL_ARB_shader_bit_encoding", kInteger},
     {"GL_ARB_shading_language_420pack", kInteger},
     {"GL_ARB_shading_language_packing", kInteger},
@@ -126,6 +138,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_texture_float", kColorFloat},
     {"GL_ARB_texture_non_power_of_two", kNpot},
     {"GL_ARB_texture_rectangle", kGlsl},
+    {"GL_ARB_texture_stencil8", kStencilTex},
     {"GL_ARB_texture_storage", kGlsl},
     {"GL_ARB_texture_swizzle", kGlsl},
     {"GL_ARB_texture_view", kTexView},
@@ -171,6 +184,7 @@ constexpr Ext kExts[] = {
     {"GL_EXT_transform_feedback", kXfb},
     {"GL_EXT_vertex_array_bgra", kGlsl},
     {"GL_NV_primitive_restart", kGlsl, true},
+    {"GL_NV_half_float", kNone, true},
     {"GL_NV_texture_rectangle", kGlsl, true},
     {"GL_OES_read_format", kGlsl, true},
 };
@@ -214,6 +228,10 @@ bool has(Need n) {
     case kCull: return cull_distance_ok();
     case kStencilTex: return stencil_tex_ok();
     case kNoAttach: return no_attach_ok();
+    case kSsbo: return ssbo_ok();
+    case kCounters: return counters_ok();
+    case kImages: return images_ok();
+    case kCompute: return compute_ok();
     case kVertexLayer: return vertex_layer_ok();
     case kVertexView: return vertex_layer_ok() && viewports_ok();
     case kEnhanced: return enhanced_ok();

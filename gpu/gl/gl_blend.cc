@@ -230,7 +230,7 @@ int indexed_values(GLenum target, GLuint index, GLint64 out[4]) {
         for (int i = 0; i < n - 1; ++i) out[i] = static_cast<GLint64>(d[i] + (d[i] < 0.0 ? -0.5 : 0.5));
         return n - 1;
     }
-    if (xfb_indexed(target, index, out[0]) || ubo_indexed(target, index, out[0]) || vertex_indexed(target, index, out[0])) return err.ok();
+    if (xfb_indexed(target, index, out[0]) || ubo_indexed(target, index, out[0]) || storage_indexed(target, index, out[0]) || vertex_indexed(target, index, out[0])) return err.ok();
     if (target == GL_SAMPLE_MASK_VALUE && tex_ms_ok()) {
         if (index) return set_err(GL_INVALID_VALUE), 0;
         return out[0] = static_cast<GLint>(ctx().sample_mask), 1;

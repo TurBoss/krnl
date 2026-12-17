@@ -194,7 +194,15 @@ bool block_rect(const GlCompImage& im, GLint x, GLint y, GLsizei w, GLsizei h) {
 } // namespace
 
 bool s3tc_ok() { return has_glsl(ctx()) || (hw_fixed(ctx()) && (ctx().pipe_caps.features & abi::kPipeFeatTexCompressed)); }
-bool bptc_ok() { return ctx().glsl && integer_ok() && (ctx().pipe_caps.features2 & abi::kPipeFeat2TexBptc); }
+// Pipes without BPTC get it decoded at upload, as Mesa's state tracker does, here into RGBA8 and RGBA16F
+static bool bptc_native() { return ctx().pipe_caps.features2 & abi::kPipeFeat2TexBptc; }
+bool bptc_ok() { return ctx().glsl && integer_ok() && (bptc_native() || (ctx().pipe_caps.features & abi::kPipeFeatTexFloat)); }
+
+PipeFmt comp_store_fmt(PipeFmt f) {
+    if (f < PipeFmt::kBc4Unorm) return f != PipeFmt::kNone && (ctx().pipe_caps.features & abi::kPipeFeatTexCompressed) ? f : PipeFmt::kNone;
+    if (f < PipeFmt::kBc6hUfloat || bptc_native()) return f;
+    return gpu::bc::is_float(f) ? PipeFmt::kR16G16B16A16Float : f == PipeFmt::kBc7Srgb ? kSrgbFmt : kColorFmt;
+}
 bool comp_sliced(uint32_t k, GLint ifmt) { return tgt_depth_layers(k) || (k == kTgt3D && comp_fmt(ifmt) >= PipeFmt::kBc6hUfloat); }
 
 bool rgtc_ok() { return ctx().glsl && (ctx().pipe_caps.features & abi::kPipeFeatTexRgtc); }
@@ -228,6 +236,40 @@ uint32_t comp_query_formats(GLint* out) {
         ++n;
     }
     return n;
+}
+
+bool block_store_ok(bool pack, bool sliced) {
+    const GlContext& g = ctx();
+    const uint32_t* n = pack ? g.pack_block : g.unpack_block;
+    const uint32_t skip[3] = {pack ? g.pack_skip_px : g.unpack_skip_px, pack ? g.pack_skip_rows : g.unpack_skip_rows, pack ? g.pack_skip_imgs : g.unpack_skip_imgs};
+    for (uint32_t i = 0; n[3] && i < (sliced ? 3u : 2u); ++i)
+        if (n[i] && skip[i] % n[i]) return set_err(GL_INVALID_OPERATION), false;
+    return true;
+}
+
+BlockStore block_store(bool pack, bool sliced, PipeFmt f, uint32_t w, uint32_t h, uint32_t d) {
+    const GlContext& g = ctx();
+    const uint32_t* n = pack ? g.pack_block : g.unpack_block;
+    const uint32_t row_len = pack ? g.pack_row_len : g.unpack_row_len, img_h = pack ? g.pack_img_height : g.unpack_img_height;
+    auto units = [](uint32_t v, uint32_t unit) { return (v + unit - 1u) / unit; };
+    bool large = false; // past any memory
+    auto keep = [&](uint64_t v) { return v >> 32 ? large = true, uint64_t{0} : v; };
+    const uint64_t line = uint64_t{blocks(w)} * gpu::bc::block_bytes(f);
+    BlockStore s{0u, line, 0u, 0u};
+    if (n[3] && n[0]) {
+        if (row_len) s.row = keep(uint64_t{units(row_len, n[0])} * n[3]);
+        s.skip += keep(uint64_t{(pack ? g.pack_skip_px : g.unpack_skip_px) / n[0]} * n[3]);
+    }
+    uint32_t rows = blocks(h);
+    if (n[3] && n[1]) {
+        s.skip += keep((pack ? g.pack_skip_rows : g.unpack_skip_rows) / n[1] * s.row);
+        if (sliced && img_h) rows = units(img_h, n[1]);
+    }
+    s.image = keep(rows * s.row);
+    if (sliced && n[3] && n[2]) s.skip += keep((pack ? g.pack_skip_imgs : g.unpack_skip_imgs) / n[2] * s.image);
+    if (w && h && d) s.bytes = s.skip + keep((d - 1u) * s.image) + keep((blocks(h) - 1u) * s.row) + line;
+    if (large) s.bytes = ~uint64_t{0};
+    return s;
 }
 
 const GlCompImage* comp_find(const GlTexture& t, uint32_t level, uint32_t face) { return find(t.serial, level, face); }
@@ -452,6 +494,13 @@ using namespace glint;
 
 namespace {
 
+// Bytes a command reads that passes size bytes of blocks: more where the pixel store state spreads them
+uint64_t source_bytes(bool sliced, GLenum ifmt, GLsizei w, GLsizei h, GLsizei d, GLsizei size) {
+    const PipeFmt f = comp_fmt(static_cast<GLint>(ifmt));
+    if (!ctx().unpack_block[3] || f == PipeFmt::kNone || w <= 0 || h <= 0 || d <= 0) return static_cast<uint64_t>(size);
+    return block_store(false, sliced, f, static_cast<uint32_t>(w), static_cast<uint32_t>(h), static_cast<uint32_t>(d)).bytes;
+}
+
 void comp_image(bool sliced, GLenum target, GLint level, GLenum ifmt, GLsizei width, GLsizei height, GLsizei depth,
                 GLint border, GLsizei size, const void* data) {
     const bool proxy = sliced ? comp_sliced(proxy_tgt(target), static_cast<GLint>(ifmt)) && tgt_ok(proxy_tgt(target))
@@ -463,10 +512,14 @@ void comp_image(bool sliced, GLenum target, GLint level, GLenum ifmt, GLsizei wi
         return (void)tex_image_args(proxy_tgt(target), true, level, static_cast<GLint>(ifmt), width, height, depth,
                                     border, GL_RGBA, GL_UNSIGNED_BYTE);
     }
-    UnpackSource us(static_cast<uint64_t>(size), 1u, data);
+    const uint64_t bytes = source_bytes(sliced, ifmt, width, height, depth, size);
+    UnpackSource us(bytes, 1u, data);
     if (!us.ok) return;
-    if (gl_compile_data(data, static_cast<size_t>(size), [=](const void* d_) {
-            comp_image(sliced, target, level, ifmt, width, height, depth, border, size, d_); }))
+    if (gl_compile_data(data, static_cast<size_t>(bytes), [=, st = UnpackState::save()](const void* d_) {
+            const UnpackState prev = UnpackState::save();
+            st.apply();
+            comp_image(sliced, target, level, ifmt, width, height, depth, border, size, d_);
+            prev.apply(); }))
         return;
     if (begin_reject()) return;
     uint32_t face;
@@ -477,12 +530,18 @@ void comp_image(bool sliced, GLenum target, GLint level, GLenum ifmt, GLsizei wi
     if (!tex_image_args(k, false, level, static_cast<GLint>(ifmt), width, height, depth, 0, GL_RGBA, GL_UNSIGNED_BYTE)) return;
     const uint32_t w = static_cast<uint32_t>(width), h = static_cast<uint32_t>(height), d = static_cast<uint32_t>(depth);
     if (static_cast<uint64_t>(size) != comp_bytes(f, w, h, d)) return set_err(GL_INVALID_VALUE);
+    if (!block_store_ok(false, sliced)) return;
     GlTexture* t = bound(k);
     if (!t || !ctx().ready || !w || !h || !d) return;
     auto* blk = mem_new(static_cast<size_t>(size));
     if (!blk) return set_err(GL_OUT_OF_MEMORY);
-    if (data) __builtin_memcpy(blk, data, static_cast<size_t>(size));
-    else __builtin_memset(blk, 0, static_cast<size_t>(size));
+    const BlockStore st = block_store(false, sliced, f, w, h, d);
+    const size_t row = blocks(w) * gpu::bc::block_bytes(f);
+    const auto* src = data ? static_cast<const uint8_t*>(data) + st.skip : nullptr;
+    for (uint32_t z = 0; data && z < d; ++z)
+        for (uint32_t r = 0; r < blocks(h); ++r)
+            __builtin_memcpy(blk + (size_t{z} * blocks(h) + r) * row, src + z * st.image + r * st.row, row);
+    if (!data) __builtin_memset(blk, 0, static_cast<size_t>(size));
     const uint32_t l = static_cast<uint32_t>(level);
     define(*t, k, l, face, ifmt, w, h, d, blk);
     changed(*t, k, l, face);
@@ -491,10 +550,14 @@ void comp_image(bool sliced, GLenum target, GLint level, GLenum ifmt, GLsizei wi
 void comp_sub_image(bool sliced, GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLsizei width,
                     GLsizei height, GLsizei depth, GLenum format, GLsizei size, const void* data) {
     if (size < 0) return set_err(GL_INVALID_VALUE);
-    UnpackSource us(static_cast<uint64_t>(size), 1u, data);
+    const uint64_t bytes = source_bytes(sliced, format, width, height, depth, size);
+    UnpackSource us(bytes, 1u, data);
     if (!us.ok) return;
-    if (gl_compile_data(data, static_cast<size_t>(size), [=](const void* d_) {
-            comp_sub_image(sliced, target, level, xoffset, yoffset, zoffset, width, height, depth, format, size, d_); }))
+    if (gl_compile_data(data, static_cast<size_t>(bytes), [=, st = UnpackState::save()](const void* d_) {
+            const UnpackState prev = UnpackState::save();
+            st.apply();
+            comp_sub_image(sliced, target, level, xoffset, yoffset, zoffset, width, height, depth, format, size, d_);
+            prev.apply(); }))
         return;
     if (begin_reject()) return;
     uint32_t face;
@@ -512,14 +575,16 @@ void comp_sub_image(bool sliced, GLenum target, GLint level, GLint xoffset, GLin
     const uint32_t x = static_cast<uint32_t>(xoffset), y = static_cast<uint32_t>(yoffset);
     const uint32_t w = static_cast<uint32_t>(width), h = static_cast<uint32_t>(height), d = static_cast<uint32_t>(depth);
     if (static_cast<uint64_t>(size) != comp_bytes(f, w, h, d)) return set_err(GL_INVALID_VALUE);
+    if (!block_store_ok(false, sliced)) return;
     if (!data || !w || !h || !d) return;
     flush_tris();
     const uint32_t bb = gpu::bc::block_bytes(f), stride = blocks(im->w) * bb, row = blocks(w) * bb;
-    const auto* src = static_cast<const uint8_t*>(data);
+    const BlockStore st = block_store(false, sliced, f, w, h, d);
+    const auto* src = static_cast<const uint8_t*>(data) + st.skip;
     for (uint32_t z = 0; z < d; ++z) {
         const GlCompImage one = comp_layer(*im, static_cast<uint32_t>(zoffset) + z);
-        for (uint32_t r = 0; r < blocks(h); ++r, src += row)
-            __builtin_memcpy(one.blocks + size_t{y / 4u + r} * stride + size_t{x / 4u} * bb, src, row);
+        for (uint32_t r = 0; r < blocks(h); ++r)
+            __builtin_memcpy(one.blocks + size_t{y / 4u + r} * stride + size_t{x / 4u} * bb, src + z * st.image + r * st.row, row);
         glsl_comp_upload(*t, one, x, y, w, h);
     }
     changed(*t, k, l, face);
@@ -562,9 +627,16 @@ void glGetCompressedTexImage(GLenum target, GLint level, void* img) {
     const GlTexture* t = find_tex(g, g.tex_units[g.active_tex_unit].bound[k]);
     const GlCompImage* im = t ? comp_find(*t, static_cast<uint32_t>(level), face) : nullptr;
     if (!im) return set_err(GL_INVALID_OPERATION);
+    const bool sliced = tgt_depth_layers(k) || k == kTgt3D;
+    if (!block_store_ok(true, sliced)) return;
+    const BlockStore st = block_store(true, sliced, im->fmt, im->w, im->h, im->d);
     const void* p = img;
-    if (!px_buffer_range(true, comp_size(*im), 1u, p) || !p) return;
-    __builtin_memcpy(const_cast<void*>(p), im->blocks, comp_size(*im));
+    if (!px_buffer_range(true, st.bytes, 1u, p) || !p) return;
+    auto* dst = static_cast<uint8_t*>(const_cast<void*>(p)) + st.skip;
+    const size_t row = blocks(im->w) * gpu::bc::block_bytes(im->fmt);
+    for (uint32_t z = 0; z < im->d; ++z)
+        for (uint32_t r = 0; r < blocks(im->h); ++r)
+            __builtin_memcpy(dst + z * st.image + r * st.row, im->blocks + (size_t{z} * blocks(im->h) + r) * row, row);
     px_buffer_written();
 }
 
