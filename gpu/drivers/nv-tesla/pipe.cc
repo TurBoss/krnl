@@ -2325,14 +2325,18 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
     a.pipe_state = true;
     if (!emit_cbufs(d, st, t, progs)) return false;
     {
-        Pb pb(d, 6 + kDrvStages * (4 * kHwUnits + 2 * kG80FetchUnits + 2 * kG80GfxSbufs + 2) + kVertexWords + 12);
+        Pb pb(d, 8 + kDrvStages * (4 * kHwUnits + 2 * kG80FetchUnits + 2 * kG80GfxSbufs + 2) + kVertexWords + 12);
         if (!pb.ok()) return false;
         if (tex_mask[0] | tex_mask[1] | tex_mask[2] | sb_mask[0] | sb_mask[1] | sb_mask[2]) {
             if (tex_written) {
                 pb.mthd(k3d, mTicFlush, 0);
                 pb.mthd(k3d, mTscFlush, 0);
             }
-            if (tex_stale) pb.mthd(k3d, mTexCacheCtl, 0x20), texels_fresh(d);
+            if (tex_stale) {
+                // texels of earlier draws: their ROP writes land before the invalidate (Mesa nv50_texture_barrier)
+                if (c.busy3d) pb.mthd(k3d, mSerialize, 0), c.busy3d = false;
+                pb.mthd(k3d, mTexCacheCtl, 0x20), texels_fresh(d);
+            }
         }
         for (uint32_t s = 0; s < kDrvStages; ++s)
             for (uint32_t m = tex_mask[s]; m; m &= m - 1) {
