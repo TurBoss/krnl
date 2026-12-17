@@ -446,6 +446,46 @@ void sample_shading(GLuint fb) {
     glDeleteFramebuffers(1, &ms), glDeleteRenderbuffers(1, &rb), glDeleteProgram(p);
 }
 
+// Derivatives of a centroid input at the edges of slanted triangles, beside the same input without centroid. The input is the
+// position in the window, so the latter is 1, and the former is off by the distance of two centroids, less than a pixel.
+void centroid_inputs(GLuint fb) {
+    GLint max = 0, n = 0;
+    glGetIntegerv(GL_MAX_SAMPLES, &max);
+    if (max < 4) return;
+    GLuint ms, rb;
+    glGenFramebuffers(1, &ms), glBindFramebuffer(GL_FRAMEBUFFER, ms);
+    glGenRenderbuffers(1, &rb), glBindRenderbuffer(GL_RENDERBUFFER, rb), glRenderbufferStorageMultisample(GL_RENDERBUFFER, 4, GL_RGBA32F, kN, kN);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb);
+    glGetIntegerv(GL_SAMPLES, &n);
+    const GLuint p = program("#version 130\nuniform float turn; centroid out vec2 c; out vec2 v;\n"
+                             "void main() { float a = turn + 2.0 * float(gl_VertexID); vec2 at = 0.9 * vec2(cos(a), sin(a)); c = v = (at + 1.0) * 16.0; gl_Position = vec4(at, 0, 1); }",
+                             "#version 130\ncentroid in vec2 c; in vec2 v; out vec4 o;\n"
+                             "void main() { o = vec4(dFdx(c.x), dFdy(c.y), dFdx(v.x) * dFdy(v.y), 1); }");
+    glUseProgram(p);
+    float worst = 0, plain = 0;
+    int edges = 0;
+    for (int k = 0; k < 16; ++k) {
+        glBindFramebuffer(GL_FRAMEBUFFER, ms), glUniform1f(glGetUniformLocation(p, "turn"), 0.13f * static_cast<float>(k));
+        clear(), glDrawArrays(GL_TRIANGLES, 0, 3);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, ms), glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fb);
+        glBlitFramebuffer(0, 0, kN, kN, 0, 0, kN, kN, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        glBindFramebuffer(GL_FRAMEBUFFER, fb), read();
+        for (const auto& row : g_px)
+            for (const auto& px : row) {
+                if (px[3] < 0.2f) continue; // no sample covered
+                edges += px[3] < 0.9f;
+                for (int c = 0; c < 3; ++c) {
+                    const float off = px[c] / px[3] - 1, d = off < 0 ? -off : off;
+                    float& w = c < 2 ? worst : plain;
+                    if (!(d <= w)) w = d < 1000 ? d : 1000; // also for NaN
+                }
+            }
+    }
+    g_ok = g_ok && n == 4 && edges > 500 && worst < 1 && plain < 0.01f;
+    if (!g_ok) printf("  %d samples, %d edge pixels, centroid off by %d/1000, without by %d/1000\n", n, edges, static_cast<int>(worst * 1000), static_cast<int>(plain * 1000));
+    glDeleteFramebuffers(1, &ms), glDeleteRenderbuffers(1, &rb), glDeleteProgram(p);
+}
+
 void viewports(GLuint fb) {
     // One triangle of the geometry shader per viewport, the last one cut by its own scissor
     const GLuint p = program(kVs, "#version 150\nflat in vec3 c; out vec4 o; void main() { o = vec4(c, 1); }",
@@ -654,8 +694,8 @@ void gl4_tests(void (*check)(const char* name, bool ok), bool (*skip)(const char
     GLint vp[4];
     glGetIntegerv(GL_VIEWPORT, vp);
     GLuint vao, fb, tex;
-    auto run = [&](const char* name, auto&& test) {
-        if (skip(name, !gl32 ? "no OpenGL 3.2" : !has(name) ? "no such extension" : nullptr)) return;
+    auto run = [&](const char* name, auto&& test, const char* ext = nullptr) {
+        if (skip(name, !gl32 ? "no OpenGL 3.2" : !has(ext ? ext : name) ? "no such extension" : nullptr)) return;
         g_ok = true;
         glGenVertexArrays(1, &vao), glBindVertexArray(vao);
         glGenTextures(1, &tex), glBindTexture(GL_TEXTURE_2D, tex), glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, kN, kN, 0, GL_RGBA, GL_FLOAT, nullptr);
@@ -683,6 +723,7 @@ void gl4_tests(void (*check)(const char* name, bool ok), bool (*skip)(const char
     run("GL_ARB_polygon_offset_clamp", [&] { offset_clamp(fb); });
     run("GL_ARB_vertex_type_10f_11f_11f_rev", packed_floats);
     run("GL_ARB_texture_buffer_object_rgb32", buffer_rgb32);
+    run("centroid inputs", [&] { centroid_inputs(fb); }, "GL_ARB_framebuffer_object");
     run("GL_ARB_sample_shading", [&] { sample_shading(fb); });
     run("GL_ARB_viewport_array", [&] { viewports(fb); });
     run("GL_AMD_vertex_shader_viewport_index", [&] { vertex_layers(fb); });
