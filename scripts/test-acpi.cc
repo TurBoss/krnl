@@ -157,6 +157,17 @@ static void test_devices(Aml& a) {
     CHECK(a.eval(a.child(d, "FIB"), &n, 1) && !a.error()); // and works again after the error
 }
 
+static void test_references(Aml& a) {
+    const Ptr r = a.eval(a.find("\\REFS"));
+    CHECK(r && r->type == Type::kPkg && r->items.size() == 3);
+    if (!r || r->items.size() != 3) return;
+    const auto is = [&](size_t i, std::vector<uint8_t> want) {
+        const Obj& o = *r->items[i];
+        return o.type == Type::kBuf && std::vector<uint8_t>(o.bytes.begin(), o.bytes.end()) == want;
+    };
+    CHECK(is(0, {'L', 'I', 'O', 'N', 5}) && is(1, {'L', 'I', 'O', 'N', 5}) && is(2, {0, 0x34, 0x12, 0}));
+}
+
 static std::string routes(Aml& a, std::string* problems) {
     usr::Vec<abi::PciIrqRoute> r;
     Text log;
@@ -260,6 +271,7 @@ int main(int argc, char** argv) {
         CHECK(a.init() && a.load(reinterpret_cast<const uint8_t*>(t.data()), t.size()));
         test_events(a);
         test_devices(a);
+        test_references(a);
         test_pci_routes(a);
     }
     test_osi();
