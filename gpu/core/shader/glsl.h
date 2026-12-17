@@ -106,6 +106,7 @@ struct Options {
     bool gpu_shader5 = false; // GL_ARB_gpu_shader5
     bool derivative_control = false; // GL_ARB_derivative_control
     bool shader_precision = false; // GL_ARB_shader_precision (no language changes)
+    bool es_derivatives = true; // GL_OES_standard_derivatives in GLSL ES 1.00 (the context advertises it)
     bool group_vote = false;  // the driver has Op::kVoteAny, else the groups of GL_ARB_shader_group_vote have one invocation
     uint32_t max_geometry_invocations = 32, max_vertex_streams = 4;
     uint32_t max_subroutines = 256, max_subroutine_locations = 1024; // GL_ARB_shader_subroutine, per stage

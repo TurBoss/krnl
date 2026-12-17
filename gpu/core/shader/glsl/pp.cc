@@ -1119,7 +1119,7 @@ bool Pp::in_version(uint32_t id) const {
 // Extensions the context does not offer to the shader
 bool Pp::unsupported(uint32_t id) const {
     const Options& o = sh.opt;
-    if (id == kExtDerivatives) return !sh.es;
+    if (id == kExtDerivatives) return !sh.es || !o.es_derivatives;
     if (sh.es || sh.es3) return true;
     switch (id) {
     case kExtInstanced: return !o.instancing;
@@ -1380,7 +1380,7 @@ bool Pp::run(Vec<Token>& out) {
     } else if (sh.es) {
         predefine("GL_ES", 1);
         if (sh.stage == Stage::kFragment) predefine("GL_FRAGMENT_PRECISION_HIGH", 1);
-        predefine("GL_OES_standard_derivatives", 1);
+        if (sh.opt.es_derivatives) predefine("GL_OES_standard_derivatives", 1);
         if (sh.opt.instancing) predefine("GL_EXT_draw_instanced", 1);
     } else {
         predefine("GL_ARB_texture_rectangle", 1);
