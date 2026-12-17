@@ -1,6 +1,6 @@
-// Antialiased lines as quads for drivers whose rasterizer does not cover them as GL does: a geometry program expands
-// each segment, a fragment program variant computes the coverage of its pixel square (GL 4.6 compatibility section
-// 14.5.2.2) and the line stipple
+// Antialiased lines and points for drivers whose rasterizer does not cover them as GL does: a geometry program
+// expands each line segment into a quad, a fragment program variant computes the coverage of its pixel square (GL 4.6
+// compatibility section 14.5.2.2) and the line stipple; another variant weights points by their circle
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -30,5 +30,11 @@ bool line_aa_gs(const gpu::Vec<gpu::shader::Io>& vs_out, uint64_t flat, bool fir
 // constants at binding *b (the first free one). Front facing reads true. False when it addresses colour outputs
 // relatively or already reads kLineVarying.
 bool line_aa_fs(const gpu::shader::Module& in, gpu::shader::Module& out, uint16_t* b);
+
+// Smooth points the rasterizer draws as squares of their size with PointCoord across them: the copy of fragment
+// module in that multiplies the alpha of its colour outputs by clamp(size / 2 - distance from the centre, 0, 1),
+// Mesa's approximation of the covered area; the size comes from the PointCoord derivative. False when it
+// addresses colour outputs relatively.
+bool point_aa_fs(const gpu::shader::Module& in, gpu::shader::Module& out);
 
 } // namespace gpu::core::util

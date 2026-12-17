@@ -1,4 +1,4 @@
-// Antialiased lines as quads with a coverage fragment program variant
+// Antialiased lines as quads, coverage fragment program variants of lines and points
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -147,55 +147,20 @@ bool line_aa_gs(const gpu::Vec<S::Io>& vs_out, uint64_t flat, bool first, S::Mod
     return !m.failed();
 }
 
-bool line_aa_fs(const S::Module& in, S::Module& out, uint16_t* b) {
+namespace {
+
+// The coverage variant of fragment module in: cov(out) emits the coverage into the .x of a temp it returns, the
+// colour outputs then go to temps and are written with their alpha times it before each return. Front facing
+// reads true for front_true.
+template <class Cov> bool cov_variant(const S::Module& in, S::Module& out, bool front_true, Cov cov_code) {
     using S::Op;
-    out = S::Module{};
-    if (in.stage != S::Stage::kFragment || !out.copy_header(in)) return false;
-    for (const S::Io& io : in.inputs)
-        if (io.sem == S::Sem::kGeneric && io.index == kLineVarying) return false;
-    uint16_t bind = 0;
-    for (const S::ConstBuf& cb : in.cbufs)
-        if (cb.binding >= bind) bind = static_cast<uint16_t>(cb.binding + 1);
-    *b = bind;
-    out.cbuf(bind, kLineAaVec4s);
-    const uint32_t lv = out.input(S::Sem::kGeneric, kLineVarying, S::Interp::kNoPerspective, 0xf);
+    const uint32_t cov = cov_code(out);
+    if (cov == S::kNoRel) return false;
     const uint32_t yes = out.imm_u(~0u, ~0u, ~0u, ~0u);
-    // colour outputs go to temps, written out with the coverage applied before each return
     gpu::Vec<uint32_t> shadow;
     gpu::Vec<uint8_t> wmask;
     for (const S::Io& io : in.outputs)
         if (!shadow.push(io.sem == S::Sem::kColor ? out.temp() : S::kNoRel) || !wmask.push(0)) return false;
-    const S::Src lvs = S::isrc(lv), c1 = S::csrc(bind, 1);
-    const uint32_t cov = out.temp(), a = out.temp(), s = out.temp(), k = out.temp();
-    const uint32_t kh = out.imm_f(0.5f, -0.5f, 0.0f, 1.0f), k15 = out.imm_u(15, 1, 0, 0);
-    // across: [a - 0.5, a + 0.5] within [-hw, hw]
-    out.emit(Op::kAdd, S::rdst(a, 0x3), rep(lvs, 0), S::msrc(kh));
-    out.emit(Op::kMin, S::rdst(a, 0x1), S::rsrc(a, S::swz_rep(0)), rep(lvs, 3));
-    out.emit(Op::kMax, S::rdst(a, 0x2), S::rsrc(a, S::swz_rep(1)), S::neg(rep(lvs, 3)));
-    S::Inst& ca = out.emit(Op::kAdd, S::rdst(a, 0x4), S::rsrc(a, S::swz_rep(0)), S::neg(S::rsrc(a, S::swz_rep(1))));
-    ca.dst.sat = true;
-    // along: [lo, hi] = [s - 0.5, s + 0.5] within [0, length], the stipple bits of the at most two pattern
-    // units it spans weighted by their share
-    out.emit(Op::kAdd, S::rdst(s, 0x3), rep(lvs, 1), S::msrc(kh, S::swz(1, 0, 1, 0)));
-    out.emit(Op::kMax, S::rdst(s, 0x1), S::rsrc(s, S::swz_rep(0)), S::msrc(kh, S::swz_rep(2)));
-    out.emit(Op::kMin, S::rdst(s, 0x2), S::rsrc(s, S::swz_rep(1)), rep(lvs, 2));
-    out.emit(Op::kMul, S::rdst(s, 0x4), S::rsrc(s, S::swz_rep(0)), S::swizzled(c1, S::swz_rep(2)));
-    out.emit(Op::kFloor, S::rdst(s, 0x4), S::rsrc(s, S::swz_rep(2)));
-    out.emit(Op::kF2I, S::rdst(k, 0x1), S::rsrc(s, S::swz_rep(2)));
-    out.emit(Op::kMad, S::rdst(s, 0x8), S::rsrc(s, S::swz_rep(2)), S::swizzled(c1, S::swz_rep(0)), S::swizzled(c1, S::swz_rep(0)));
-    out.emit(Op::kIAdd, S::rdst(k, 0x2), S::rsrc(k, S::swz_rep(0)), S::msrc(k15, S::swz_rep(1)));
-    out.emit(Op::kAnd, S::rdst(k, 0x3), S::rsrc(k), S::msrc(k15, S::swz_rep(0)));
-    out.emit(Op::kUShr, S::rdst(k, 0x3), S::swizzled(c1, S::swz_rep(1)), S::rsrc(k));
-    out.emit(Op::kAnd, S::rdst(k, 0x3), S::rsrc(k), S::msrc(k15, S::swz_rep(1)));
-    out.emit(Op::kU2F, S::rdst(k, 0x3), S::rsrc(k));
-    out.emit(Op::kMin, S::rdst(s, 0x4), S::rsrc(s, S::swz_rep(1)), S::rsrc(s, S::swz_rep(3)));
-    out.emit(Op::kAdd, S::rdst(s, 0x4), S::rsrc(s, S::swz_rep(2)), S::neg(S::rsrc(s, S::swz_rep(0))));
-    out.emit(Op::kAdd, S::rdst(s, 0x8), S::rsrc(s, S::swz_rep(1)), S::neg(S::rsrc(s, S::swz_rep(3))));
-    out.emit(Op::kMax, S::rdst(s, 0x8), S::rsrc(s, S::swz_rep(3)), S::msrc(kh, S::swz_rep(2)));
-    out.emit(Op::kMul, S::rdst(s, 0x4), S::rsrc(k, S::swz_rep(0)), S::rsrc(s, S::swz_rep(2)));
-    S::Inst& cs = out.emit(Op::kMad, S::rdst(s, 0x4), S::rsrc(k, S::swz_rep(1)), S::rsrc(s, S::swz_rep(3)), S::rsrc(s, S::swz_rep(2)));
-    cs.dst.sat = true;
-    out.emit(Op::kMul, S::rdst(cov, 0x1), S::rsrc(a, S::swz_rep(2)), S::rsrc(s, S::swz_rep(2)));
     for (const S::Inst& i : in.code) {
         if (i.dst.file == S::File::kOutput && i.dst.index < shadow.size() && shadow[i.dst.index] != S::kNoRel) {
             if (i.dst.rel != S::kNoRel) return false;
@@ -220,12 +185,83 @@ bool line_aa_fs(const S::Module& in, S::Module& out, uint16_t* b) {
         if (i.dst.file == S::File::kOutput && i.dst.index < shadow.size() && shadow[i.dst.index] != S::kNoRel)
             i.dst.file = S::File::kTemp, i.dst.index = shadow[i.dst.index];
         for (S::Src& x : i.src)
-            if (x.file == S::File::kInput && x.index < in.inputs.size() && in.inputs[x.index].sem == S::Sem::kFrontFace)
+            if (front_true && x.file == S::File::kInput && x.index < in.inputs.size() && in.inputs[x.index].sem == S::Sem::kFrontFace)
                 x.file = S::File::kImm, x.index = yes, x.rel = S::kNoRel;
         out.code.push(i);
     }
     if (!last_ret) epilogue();
     return !out.failed();
+}
+
+} // namespace
+
+bool line_aa_fs(const S::Module& in, S::Module& out, uint16_t* b) {
+    using S::Op;
+    out = S::Module{};
+    if (in.stage != S::Stage::kFragment || !out.copy_header(in)) return false;
+    for (const S::Io& io : in.inputs)
+        if (io.sem == S::Sem::kGeneric && io.index == kLineVarying) return false;
+    uint16_t bind = 0;
+    for (const S::ConstBuf& cb : in.cbufs)
+        if (cb.binding >= bind) bind = static_cast<uint16_t>(cb.binding + 1);
+    *b = bind;
+    return cov_variant(in, out, true, [bind](S::Module& o) {
+        o.cbuf(bind, kLineAaVec4s);
+        const uint32_t lv = o.input(S::Sem::kGeneric, kLineVarying, S::Interp::kNoPerspective, 0xf);
+        const S::Src lvs = S::isrc(lv), c1 = S::csrc(bind, 1);
+        const uint32_t cov = o.temp(), a = o.temp(), s = o.temp(), k = o.temp();
+        const uint32_t kh = o.imm_f(0.5f, -0.5f, 0.0f, 1.0f), k15 = o.imm_u(15, 1, 0, 0);
+        // across: [a - 0.5, a + 0.5] within [-hw, hw]
+        o.emit(Op::kAdd, S::rdst(a, 0x3), rep(lvs, 0), S::msrc(kh));
+        o.emit(Op::kMin, S::rdst(a, 0x1), S::rsrc(a, S::swz_rep(0)), rep(lvs, 3));
+        o.emit(Op::kMax, S::rdst(a, 0x2), S::rsrc(a, S::swz_rep(1)), S::neg(rep(lvs, 3)));
+        S::Inst& ca = o.emit(Op::kAdd, S::rdst(a, 0x4), S::rsrc(a, S::swz_rep(0)), S::neg(S::rsrc(a, S::swz_rep(1))));
+        ca.dst.sat = true;
+        // along: [lo, hi] = [s - 0.5, s + 0.5] within [0, length], the stipple bits of the at most two pattern
+        // units it spans weighted by their share
+        o.emit(Op::kAdd, S::rdst(s, 0x3), rep(lvs, 1), S::msrc(kh, S::swz(1, 0, 1, 0)));
+        o.emit(Op::kMax, S::rdst(s, 0x1), S::rsrc(s, S::swz_rep(0)), S::msrc(kh, S::swz_rep(2)));
+        o.emit(Op::kMin, S::rdst(s, 0x2), S::rsrc(s, S::swz_rep(1)), rep(lvs, 2));
+        o.emit(Op::kMul, S::rdst(s, 0x4), S::rsrc(s, S::swz_rep(0)), S::swizzled(c1, S::swz_rep(2)));
+        o.emit(Op::kFloor, S::rdst(s, 0x4), S::rsrc(s, S::swz_rep(2)));
+        o.emit(Op::kF2I, S::rdst(k, 0x1), S::rsrc(s, S::swz_rep(2)));
+        o.emit(Op::kMad, S::rdst(s, 0x8), S::rsrc(s, S::swz_rep(2)), S::swizzled(c1, S::swz_rep(0)), S::swizzled(c1, S::swz_rep(0)));
+        o.emit(Op::kIAdd, S::rdst(k, 0x2), S::rsrc(k, S::swz_rep(0)), S::msrc(k15, S::swz_rep(1)));
+        o.emit(Op::kAnd, S::rdst(k, 0x3), S::rsrc(k), S::msrc(k15, S::swz_rep(0)));
+        o.emit(Op::kUShr, S::rdst(k, 0x3), S::swizzled(c1, S::swz_rep(1)), S::rsrc(k));
+        o.emit(Op::kAnd, S::rdst(k, 0x3), S::rsrc(k), S::msrc(k15, S::swz_rep(1)));
+        o.emit(Op::kU2F, S::rdst(k, 0x3), S::rsrc(k));
+        o.emit(Op::kMin, S::rdst(s, 0x4), S::rsrc(s, S::swz_rep(1)), S::rsrc(s, S::swz_rep(3)));
+        o.emit(Op::kAdd, S::rdst(s, 0x4), S::rsrc(s, S::swz_rep(2)), S::neg(S::rsrc(s, S::swz_rep(0))));
+        o.emit(Op::kAdd, S::rdst(s, 0x8), S::rsrc(s, S::swz_rep(1)), S::neg(S::rsrc(s, S::swz_rep(3))));
+        o.emit(Op::kMax, S::rdst(s, 0x8), S::rsrc(s, S::swz_rep(3)), S::msrc(kh, S::swz_rep(2)));
+        o.emit(Op::kMul, S::rdst(s, 0x4), S::rsrc(k, S::swz_rep(0)), S::rsrc(s, S::swz_rep(2)));
+        S::Inst& cs = o.emit(Op::kMad, S::rdst(s, 0x4), S::rsrc(k, S::swz_rep(1)), S::rsrc(s, S::swz_rep(3)), S::rsrc(s, S::swz_rep(2)));
+        cs.dst.sat = true;
+        o.emit(Op::kMul, S::rdst(cov, 0x1), S::rsrc(a, S::swz_rep(2)), S::rsrc(s, S::swz_rep(2)));
+        return cov;
+    });
+}
+
+bool point_aa_fs(const S::Module& in, S::Module& out) {
+    using S::Op;
+    out = S::Module{};
+    if (in.stage != S::Stage::kFragment || !out.copy_header(in)) return false;
+    return cov_variant(in, out, false, [](S::Module& o) {
+        const uint32_t pc = o.input(S::Sem::kPointCoord, 0, S::Interp::kSmooth, 0x3);
+        const uint32_t cov = o.temp(), t = o.temp();
+        // size = 1 / |d PointCoord.x / dx|; coverage = clamp(size / 2 - |PointCoord - 0.5| size, 0, 1)
+        o.emit(Op::kDdx, S::rdst(t, 0x1), S::isrc(pc, S::swz_rep(0)));
+        o.emit(Op::kRcp, S::rdst(t, 0x1), S::abs(S::rsrc(t, S::swz_rep(0))));
+        o.emit(Op::kAdd, S::rdst(t, 0x6), S::isrc(pc, S::swz(0, 0, 1, 0)), S::msrc(o.imm_f(-0.5f, -0.5f, -0.5f, -0.5f)));
+        o.emit(Op::kMul, S::rdst(t, 0x6), S::rsrc(t, S::swz(0, 1, 2, 0)), S::rsrc(t, S::swz_rep(0)));
+        o.emit(Op::kDp2, S::rdst(t, 0x8), S::rsrc(t, S::swz(1, 2, 1, 2)), S::rsrc(t, S::swz(1, 2, 1, 2)));
+        o.emit(Op::kSqrt, S::rdst(t, 0x8), S::rsrc(t, S::swz_rep(3)));
+        S::Inst& c = o.emit(Op::kMad, S::rdst(cov, 0x1), S::rsrc(t, S::swz_rep(0)), S::msrc(o.imm_f(0.5f, 0.5f, 0.5f, 0.5f)),
+                            S::neg(S::rsrc(t, S::swz_rep(3))));
+        c.dst.sat = true;
+        return cov;
+    });
 }
 
 } // namespace gpu::core::util
