@@ -4,6 +4,7 @@
 
 #include "SDL/SDL.h"
 #include "common/drm2d.h"
+#include "common/fbshown.h"
 #include "libc/fcntl.h"
 #include "libc/stdio.h"
 #include "libc/stdlib.h"
@@ -21,6 +22,7 @@ alignas(4096) abi::IoRing g_ring;
 int g_pass = 0, g_fail = 0, g_group_fail = 0;
 unsigned g_wide = 0; // pixels more than one step from the exact result
 bool g_verbose = false;
+fbshown::Fault g_fault = fbshown::Fault::kNone;
 
 constexpr Fmt2d kFormats[] = {
     Fmt2d::kRgb565, Fmt2d::kBgr565, Fmt2d::kXrgb1555, Fmt2d::kArgb1555, Fmt2d::kArgb4444, Fmt2d::kRgb888, Fmt2d::kBgr888,
@@ -675,6 +677,97 @@ void scanout(usr::Drm2d& d) {
     free(save), free(got);
 }
 
+// Drawing on the screen as the display shows it: every step presented, the whole shown buffer read back through
+// /dev/fb0/data and compared with a CPU model, so pixels outside the drawn rectangles must stay as they were
+void shown(usr::Drm2d& d) {
+    group("shown buffer after present");
+    fbshown::Shown sh;
+    fbshown::Frame want, got;
+    const Fmt2d f = Fmt2d::kXrgb8888;
+    if (!sh.open_fb(g_fault) || sh.w != d.width || sh.h != d.height || !want.alloc(sh.w, sh.h) || !got.alloc(sh.w, sh.h)) {
+        printf("  SKIP no 32-bit /dev/fb0/data matching the screen\n");
+        return;
+    }
+    // odd region inside the screen, at the 48,48 origin of the other screen tests
+    const uint32_t rx = 48, ry = 48, rw = (sh.w - 96 < 501 ? sh.w - 96 : 501) | 1, rh = (sh.h - 96 < 299 ? sh.h - 96 : 299) | 1;
+    auto* save = static_cast<uint8_t*>(malloc(size_t{rw} * rh * 4));
+    Surf src(d, Fmt2d::kArgb8888, 37, 23), small(d, Fmt2d::kXrgb8888, 20, 16), atlas(d, Fmt2d::kA1, 32, 32);
+    if (sh.w < 160 || sh.h < 160 || !save || !src.ok() || !small.ok() || !atlas.ok() || !d.read(0, f, rx, ry, rw, rh, save, rw * 4) ||
+        !sh.capture(want)) {
+        printf("  FAIL shown setup\n"), free(save);
+        return void(result(false));
+    }
+    auto fill = [&](uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t c) {
+        d.begin(GpuCmdOp::kFillRect), d.put(0u, rx + x, ry + y, w, h, c), d.end();
+        for (uint32_t j = 0; j < h; ++j)
+            for (uint32_t i = 0; i < w; ++i) want.at(rx + x + i, ry + y + j) = c & 0xffffffu;
+    };
+    auto copy = [&](uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h) {
+        d.begin(GpuCmdOp::kBlit2d), d.put(0u, 0u, rx + dx, ry + dy, rx + sx, ry + sy, w, h), d.end();
+        fbshown::Frame tmp;
+        if (!tmp.alloc(w, h)) return;
+        for (uint32_t j = 0; j < h; ++j)
+            for (uint32_t i = 0; i < w; ++i) tmp.at(i, j) = want.at(rx + sx + i, ry + sy + j);
+        for (uint32_t j = 0; j < h; ++j)
+            for (uint32_t i = 0; i < w; ++i) want.at(rx + dx + i, ry + dy + j) = tmp.at(i, j);
+    };
+    // nearest composite with an integer scale: destination pixel x shows source pixel x / scale
+    auto comp = [&](Surf& s, uint32_t dx, uint32_t dy, uint32_t scale) {
+        d.begin(GpuCmdOp::kComposite);
+        d.put(0u, s.h, abi::kPipeNone, static_cast<uint32_t>(CompOp::kSrc), 0u, 0u, 0xffffffffu, 0u, 0u, d.width, d.height);
+        d.put(rx + dx, ry + dy, s.w * static_cast<int>(scale), s.ht * static_cast<int>(scale), 0, 0, s.w, s.ht), d.end();
+        for (uint32_t j = 0; j < uint32_t(s.ht) * scale; ++j)
+            for (uint32_t i = 0; i < uint32_t(s.w) * scale; ++i)
+                want.at(rx + dx + i, ry + dy + j) = s.raw(s.px, static_cast<int>(i / scale), static_cast<int>(j / scale)) & 0xffffffu;
+    };
+    auto check = [&](const char* what) {
+        d.begin(GpuCmdOp::kPresent), d.put(0u, rx, ry, rw, rh), d.end();
+        const int32_t rc = d.submit();
+        const char* why = nullptr;
+        bool ok = rc == 0 && sh.capture(got) && sh.same_scanout(&why);
+        if (!ok) printf("  FAIL shown %s: status %d%s%s\n", what, rc, why ? ", " : "", why ? why : "");
+        const fbshown::Diff df = ok ? fbshown::compare(got, want, 0) : fbshown::Diff{};
+        if (df.count) {
+            ok = false;
+            printf("  FAIL shown %s: %u pixels differ, first at %u,%u is %06x, expected %06x\n", what, df.count, df.x, df.y, df.got, df.want);
+        } else if (ok && g_verbose) {
+            printf("  ok shown %s\n", what);
+        }
+        result(ok);
+    };
+    fill(0, 0, rw, rh, 0x203040u);
+    fill(1, 1, 1, 1, 0xff0000u), fill(rw - 2, 0, 2, 1, 0x00ff00u), fill(0, rh - 1, 3, 1, 0x0000ffu), fill(rw - 1, rh - 1, 1, 1, 0xffff00u);
+    fill(13, 7, 101, 53, 0xc08040u), fill(127, 3, 1, 97, 0x40c080u), fill(5, 77, 211, 1, 0x8040c0u);
+    check("fills");
+    // copies overlapping downwards and to the right, then upwards and to the left
+    copy(20, 15, 13, 7, 101, 53);
+    copy(3, 1, 20, 15, 90, 40);
+    copy(130, 3, 127, 3, 1, 97);
+    check("overlapping copies");
+    comp(src, 241, 9, 1);
+    comp(small, 160, 110, 3);
+    check("composite and scaled composite");
+    d.begin(GpuCmdOp::kText);
+    d.put(0u, atlas.h, abi::kTextBackground | abi::kTextCells, 0u, 0u, 0u, d.width, d.height, 8u | 16u << 16);
+    d.put((rx + 300) | (ry + 120) << 16, 4u, 0xffffff00u, 0xff0000ffu, 0u | 1u << 16, 2u | 3u << 16), d.end();
+    for (uint32_t j = 0; j < 16; ++j)
+        for (uint32_t i = 0; i < 32; ++i)
+            want.at(rx + 300 + i, ry + 120 + j) = atlas.raw(atlas.px, static_cast<int>(i), static_cast<int>(j)) ? 0xffff00u : 0x0000ffu;
+    check("text");
+    // frames that move: a stale or half presented frame differs
+    for (uint32_t k = 0; k < 4; ++k) {
+        fill(0, 0, rw, rh, 0x101010u * (k + 1));
+        fill(10 + k * 37, 20 + k * 11, 60, 30, 0xffffffu), fill(rw - 80 - k * 23, rh - 40 - k * 13, 50, 25, 0x000000u);
+        char what[32];
+        snprintf(what, sizeof(what), "moving frame %u", k);
+        check(what);
+    }
+    (void)d.write(0, f, rx, ry, rw, rh, save, rw * 4);
+    d.begin(GpuCmdOp::kPresent), d.put(0u, rx, ry, rw, rh), d.end();
+    (void)d.submit();
+    free(save);
+}
+
 // The SDL renderer of libSDL on the same commands; the screen is kept in a surface and restored.
 void sdl(usr::Drm2d& d) {
     group("SDL renderer");
@@ -847,10 +940,12 @@ void counters(const char* when) {
 } // namespace
 
 extern "C" int main(int argc, char** argv) {
-    bool timing = false;
+    bool timing = false, shown_only = false;
     for (int i = 1; i < argc; ++i) {
         timing |= !strcmp(argv[i], "--bench");
         g_verbose |= !strcmp(argv[i], "-v");
+        shown_only |= !strcmp(argv[i], "--shown");
+        if (!strncmp(argv[i], "--inject=", 9)) g_fault = fbshown::parse_fault(argv[i] + 9), shown_only = true;
     }
     usr::ring_init(g_ring);
     usr::Drm2d d(g_ring);
@@ -868,12 +963,19 @@ extern "C" int main(int argc, char** argv) {
     // Tests draw into the screen at handle 0, which another program may have replaced by its own surface.
     d.begin(GpuCmdOp::kPresent), d.put(0u, 0, 0, d.width, d.height), d.end();
     if (d.submit() != 0) return printf("[2dsuite] cannot show the screen\n"), 1;
+    if (shown_only) {
+        shown(d);
+        group(nullptr);
+        printf("[2dsuite] SUMMARY: %d passed, %d failed\n", g_pass, g_fail);
+        return g_fail == 0 ? 0 : 1;
+    }
     counters("before");
     fills_and_copies(d);
     operators(d);
     scaling(d);
     text(d);
     scanout(d);
+    shown(d);
     sdl(d);
     invalid(d);
     group(nullptr);
