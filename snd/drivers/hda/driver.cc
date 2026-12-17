@@ -8,7 +8,7 @@
 #include "common/pci_client.h"
 #include "common/vec.h"
 
-// CORB/RIRB command rings, widget graph discovery and 48 kHz 16-bit stereo playback on the first output stream.
+// CORB/RIRB command rings, widget graph discovery and 16-bit stereo playback on the first output stream.
 
 namespace snd {
 namespace {
@@ -52,10 +52,33 @@ struct HdaConfig {
 constexpr HdaConfig kHdaConfig[] = {
     {0x1022, 0x780d, 0x40, 0x07u << 16, 0x02u << 16}, // AMD Hudson: snoop in byte 0x42, DMA sees cached memory
     {0x8086, 0, 0x44, 0x07u, 0},                      // Intel: traffic class 0 in TCSEL
+    {0x8086, 0, 0x78, 1u << 11, 0},                   // and no reads past the CPU caches
 };
 
-// 48 kHz, 16-bit, 2 channels: BASE=0(48k), MULT=0, DIV=0, BITS=1(16-bit), CHAN=1(2ch)
-constexpr uint16_t kHdaFmt48k16St = 0x0011u;
+// Codecs whose GPIO pins switch the amplifiers behind them on, by the vendor of the board
+struct HdaAmpPins {
+    uint32_t codec;
+    uint16_t board;
+    uint8_t  pins;
+};
+
+constexpr HdaAmpPins kHdaAmpPins[] = {
+    {0x10134206, 0x106b, 1u << 1 | 1u << 3}, // CS4206 in Macs: headphones and speakers
+    {0x10134208, 0x106b, 1u << 0},
+};
+
+// Bit of the rate in the capabilities of a converter and its code in the stream format
+struct HdaRate {
+    uint32_t rate, cap;
+    uint16_t code;
+};
+
+constexpr HdaRate kHdaRates[] = {
+    {8000, 1u << 0, 0x0500},  {11025, 1u << 1, 0x4300}, {16000, 1u << 2, 0x0200}, {22050, 1u << 3, 0x4100}, {32000, 1u << 4, 0x0a00},
+    {44100, 1u << 5, 0x4000}, {48000, 1u << 6, 0x0000}, {88200, 1u << 7, 0x4800}, {96000, 1u << 8, 0x0800},
+};
+constexpr uint32_t kRate48 = 1u << 6;
+constexpr uint16_t kHdaFmt16Stereo = 0x0011u;
 
 struct [[gnu::packed]] HdaBdlEntry {
     uint64_t addr;
@@ -64,10 +87,11 @@ struct [[gnu::packed]] HdaBdlEntry {
 };
 static_assert(sizeof(HdaBdlEntry) == 16);
 
-constexpr uint32_t kRingBytes = 64u * 1024u, kBytesPerMs = 192u;
-constexpr uint32_t kMaxQueued = 16u * 1024u; // 85 ms: what a program has written ahead of what is heard
+constexpr uint32_t kRingBytes = 64u * 1024u;
+constexpr uint32_t kMaxQueued = 40u * 1024u; // 213 ms at 48 kHz: what a program has written ahead of what is heard
 constexpr uint32_t kLead = 1024u;            // the controller may have fetched this much behind its position
-constexpr uint32_t kTail = 20u * kBytesPerMs; // silence played before the stream stops
+constexpr uint32_t kFillMs = 60u;            // a stream starts with this much, or this long after its first data
+constexpr uint32_t kTailMs = 20u;            // silence played before it stops
 
 struct HdaDmaMem {
     uint32_t    corb[256]; // each 128-byte aligned
@@ -95,10 +119,18 @@ struct HdaDev : SndDev {
     uint8_t    cad = 0;
     uint8_t    outputs = 0;
     usr::Vec<HdaAmpNode> amps{}; // of the volume
+    usr::Vec<uint8_t> dacs{};
+    uint32_t   rates = ~0u; // that all of them have
+    uint16_t   rate_code = 0;
     uint32_t   write_pos = 0;
     uint32_t   played = 0; // position at the last look
     int32_t    queued = 0; // bytes written and not played, negative: silence played since
-    bool       running = false;
+    uint32_t   silent = 0; // bytes of silence behind write_pos
+    uint64_t   looked_us = 0, filled_us = 0;
+    enum : uint8_t { kIdle, kFilling, kRunning } state = kIdle;
+
+    uint32_t per_ms(uint32_t ms) const { return static_cast<uint32_t>(uint64_t{sample_rate} * 4u * ms / 1000u); }
+    uint32_t ms(uint32_t bytes) const { return static_cast<uint32_t>(uint64_t{bytes} * 1000u / (sample_rate * 4u)) + 1u; }
 };
 
 inline void hda_mb() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
@@ -184,6 +216,8 @@ bool hda_setup_codec(HdaDev* d, uint8_t cad) {
     uint32_t afg_out_amp = 0, afg_in_amp = 0, wsub = 0;
     (void)param(afg, 0x12u, afg_out_amp);
     (void)param(afg, 0x0Du, afg_in_amp);
+    uint32_t afg_pcm = 0;
+    (void)param(afg, 0x0Au, afg_pcm);
     if (!param(afg, 0x04u, wsub)) return false;
 
     usr::Vec<HdaWidget> widgets;
@@ -229,7 +263,11 @@ bool hda_setup_codec(HdaDev* d, uint8_t cad) {
     const auto start_dac = [&](const HdaWidget& w) {
         hda_unmute_node(d, w, 0);
         (void)hda_verb(d, cad, w.nid, 0x706u, 0x10u, nullptr); // stream 1, channel 0
-        (void)hda_verb(d, cad, w.nid, 0x02u, kHdaFmt48k16St, nullptr);
+        (void)hda_verb(d, cad, w.nid, 0x02u, kHdaFmt16Stereo, nullptr);
+        uint32_t pcm = 0;
+        if (!(w.wcaps & 1u << 4) || !param(w.nid, 0x0Au, pcm) || !pcm) pcm = afg_pcm; // format override
+        d->rates &= pcm | kRate48;
+        (void)d->dacs.push(w.nid);
     };
     // The volume is set at one place of a path only, the first behind the converter that has steps.
     const auto volume_at = [&](const HdaWidget& w) {
@@ -288,7 +326,16 @@ bool hda_setup_codec(HdaDev* d, uint8_t cad) {
     for (size_t i = 0; i < widgets.size() && !d->outputs; ++i) {
         if (is_dac(widgets[i])) start_dac(widgets[i]), (void)volume_at(widgets[i]), ++d->outputs;
     }
-    return d->outputs != 0;
+    uint32_t codec = 0, board = 0;
+    if (param(0u, 0x00u, codec) && hda_verb(d, cad, afg, 0xF20u, 0u, &board)) {
+        for (const HdaAmpPins& a : kHdaAmpPins) {
+            if (a.codec != codec || a.board != board >> 16) continue;
+            (void)hda_verb(d, cad, afg, 0x716u, a.pins, nullptr); // used
+            (void)hda_verb(d, cad, afg, 0x717u, a.pins, nullptr); // as outputs
+            (void)hda_verb(d, cad, afg, 0x715u, a.pins, nullptr); // that are high
+        }
+    }
+    return d->outputs != 0 && !d->dacs.failed();
 }
 
 bool hda_set_volume(SndDev* self, uint8_t vol) {
@@ -309,7 +356,7 @@ bool wait_bits(abi::IoRing& ring, uintptr_t base, uintptr_t reg, uint32_t mask, 
 }
 
 bool stream_stop(HdaDev* d, abi::IoRing& ring) {
-    d->running = false;
+    d->state = HdaDev::kIdle;
     w32(d->osd, kSdCtl, kSdTag);
     return wait_bits(ring, d->osd, kSdCtl, kSdRun, 0);
 }
@@ -329,49 +376,74 @@ bool stream_prepare(HdaDev* d, abi::IoRing& ring) {
     w32(d->osd, kSdCtl, kSdTag);
     w32(d->osd, kSdCbl, kRingBytes);
     w16(d->osd, kSdLvi, 1u);
-    w16(d->osd, kSdFmt, kHdaFmt48k16St);
+    w16(d->osd, kSdFmt, static_cast<uint16_t>(kHdaFmt16Stereo | d->rate_code));
     w32(d->osd, kSdBdpl, static_cast<uint32_t>(bdl));
     w32(d->osd, kSdBdpu, static_cast<uint32_t>(bdl >> 32));
-    d->write_pos = d->played = 0, d->queued = 0;
+    d->write_pos = d->played = 0, d->queued = 0, d->silent = kRingBytes - kLead;
     return true;
 }
 
-// Takes what was played since the last look off the queue
-void stream_follow(HdaDev* d) {
+// Takes what was played since the last look off the queue and puts silence in its place, as the controller goes round the ring
+void stream_follow(HdaDev* d, abi::IoRing& ring) {
     const uint32_t at = r32(d->osd, kSdLpib) % kRingBytes;
-    d->queued -= static_cast<int32_t>((at + kRingBytes - d->played) % kRingBytes);
-    if (d->queued < -static_cast<int32_t>(kRingBytes)) d->queued = -static_cast<int32_t>(kRingBytes);
-    d->played = at;
+    const uint64_t now = usr::clock_us(ring), due = (now - d->looked_us) * d->sample_rate / 250000u;
+    uint64_t moved = (at + kRingBytes - d->played) % kRingBytes;
+    if (due > moved + kRingBytes / 2u) moved += (due - moved + kRingBytes / 2u) / kRingBytes * kRingBytes; // whole rounds
+    d->played = at, d->looked_us = now;
+    const int64_t queued = static_cast<int64_t>(d->queued) - static_cast<int64_t>(moved);
+    d->queued = queued < -static_cast<int64_t>(kRingBytes) ? -static_cast<int32_t>(kRingBytes) : static_cast<int32_t>(queued);
+
+    const uint32_t want = kRingBytes - kLead - static_cast<uint32_t>(d->queued > 0 ? d->queued : 0);
+    while (d->silent < want) {
+        const uint32_t from = (d->write_pos + d->silent) % kRingBytes, left = want - d->silent;
+        const uint32_t n = left < kRingBytes - from ? left : kRingBytes - from;
+        __builtin_memset(d->dma->pcm + from, 0, n);
+        d->silent += n;
+    }
 }
 
-void stream_run(HdaDev* d) {
+void stream_run(HdaDev* d, abi::IoRing& ring) {
     hda_mb();
+    d->looked_us = usr::clock_us(ring);
     w32(d->osd, kSdCtl, kSdTag | kSdRun);
-    d->running = true;
+    d->state = HdaDev::kRunning;
+}
+
+// Sleeps while bytes are played; false when the position no longer moves
+bool stream_wait(HdaDev* d, abi::IoRing& ring, uint32_t bytes) {
+    const uint32_t before = d->played;
+    for (uint32_t i = 0; i < 20u; ++i) {
+        usr::sleep_ms(ring, d->ms(bytes));
+        stream_follow(d, ring);
+        if (d->played != before) return true;
+    }
+    (void)stream_stop(d, ring);
+    return false;
 }
 
 int32_t hda_write_pcm(SndDev* self, abi::IoRing& ring, const void* pcm, size_t bytes) {
     auto* d = static_cast<HdaDev*>(self);
     const uint32_t size = static_cast<uint32_t>(bytes & ~size_t{3});
     if (!pcm || !size) return 0;
-    if (!d->running && !stream_prepare(d, ring)) return abi::kErrIo;
+    if (d->state == HdaDev::kIdle) {
+        if (!stream_prepare(d, ring)) return abi::kErrIo;
+        d->state = HdaDev::kFilling, d->filled_us = usr::clock_us(ring);
+    }
     const auto* src = static_cast<const uint8_t*>(pcm);
     const int32_t scale = d->amps.size() ? 100 : d->volume;
-    uint32_t done = 0, stuck = 0;
-    while (done < size) {
-        if (d->running) {
-            stream_follow(d);
-            if (d->queued <= 0) d->write_pos = (d->played + kLead) % kRingBytes, d->queued = kLead;
+    for (uint32_t done = 0; done < size;) {
+        if (d->state == HdaDev::kRunning) {
+            stream_follow(d, ring);
+            if (d->queued <= 0) {
+                ++d->underruns;
+                d->write_pos = (d->played + kLead) % kRingBytes, d->queued = kLead, d->silent = kRingBytes - 2u * kLead;
+            }
         }
         const uint32_t room = d->queued < static_cast<int32_t>(kMaxQueued) ? kMaxQueued - static_cast<uint32_t>(d->queued) : 0u;
         const uint32_t want = size - done < kMaxQueued / 4u ? size - done : kMaxQueued / 4u;
         if (room < want) {
-            if (!d->running) stream_run(d);
-            const uint32_t before = d->played;
-            usr::sleep_ms(ring, (want - room) / kBytesPerMs + 1u);
-            stream_follow(d);
-            stuck = d->played == before ? stuck + 1u : 0u;
-            if (stuck == 20u) return (void)stream_stop(d, ring), abi::kErrIo;
+            if (d->state == HdaDev::kFilling) stream_run(d, ring);
+            if (!stream_wait(d, ring, want - room)) return abi::kErrIo;
             continue;
         }
         uint32_t n = size - done < room ? size - done : room;
@@ -386,22 +458,46 @@ int32_t hda_write_pcm(SndDev* self, abi::IoRing& ring, const void* pcm, size_t b
             }
         }
         d->write_pos = (d->write_pos + n) % kRingBytes, d->queued += static_cast<int32_t>(n), done += n;
+        d->silent = d->silent > n ? d->silent - n : 0u;
     }
-    // Silence behind the last sample, as the controller goes round the ring until it is stopped
-    const uint32_t clear = kRingBytes - kMaxQueued - kLead, end = kRingBytes - d->write_pos;
-    __builtin_memset(d->dma->pcm + d->write_pos, 0, clear < end ? clear : end);
-    if (clear > end) __builtin_memset(d->dma->pcm, 0, clear - end);
-    if (!d->running) stream_run(d);
+    if (d->state == HdaDev::kFilling && d->queued >= static_cast<int32_t>(d->per_ms(kFillMs))) stream_run(d, ring);
     d->frames_played += size / 4u;
     return static_cast<int32_t>(size);
 }
 
 uint32_t hda_poll(SndDev* self, abi::IoRing& ring) {
     auto* d = static_cast<HdaDev*>(self);
-    if (!d->running) return 0;
-    stream_follow(d);
-    if (d->queued < -static_cast<int32_t>(kTail)) return (void)stream_stop(d, ring), 0u;
-    return (static_cast<uint32_t>(d->queued > 0 ? d->queued : 0) + kTail) / kBytesPerMs + 1u;
+    if (d->state == HdaDev::kIdle) return 0;
+    if (d->state == HdaDev::kFilling) {
+        const uint64_t us = usr::clock_us(ring) - d->filled_us;
+        if (us < kFillMs * 1000u) return kFillMs - static_cast<uint32_t>(us / 1000u);
+        stream_run(d, ring);
+    }
+    stream_follow(d, ring);
+    const int32_t left = d->queued + static_cast<int32_t>(d->per_ms(kTailMs));
+    if (left <= 0) return (void)stream_stop(d, ring), 0u;
+    return d->ms(static_cast<uint32_t>(left));
+}
+
+uint32_t hda_set_rate(SndDev* self, abi::IoRing& ring, uint32_t rate) {
+    auto* d = static_cast<HdaDev*>(self);
+    const HdaRate* to = nullptr;
+    for (const HdaRate& r : kHdaRates) {
+        if ((d->rates & r.cap) && (r.rate == rate || (!to && r.cap == kRate48))) to = &r;
+        if (to && to->rate == rate) break;
+    }
+    if (to->rate == d->sample_rate) return d->sample_rate;
+    // What is queued plays at the old rate
+    if (d->state == HdaDev::kFilling) stream_run(d, ring);
+    while (d->state == HdaDev::kRunning) {
+        stream_follow(d, ring);
+        if (d->queued <= 0) (void)stream_stop(d, ring);
+        else (void)stream_wait(d, ring, static_cast<uint32_t>(d->queued));
+    }
+    d->sample_rate = to->rate, d->rate_code = to->code;
+    for (size_t i = 0; i < d->dacs.size(); ++i)
+        (void)hda_verb(d, d->cad, d->dacs[i], 0x02u, kHdaFmt16Stereo | d->rate_code, nullptr);
+    return d->sample_rate;
 }
 
 // Sizes and starts the command rings
@@ -501,6 +597,7 @@ SndDev* probe_hda_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d->write_pcm  = hda_write_pcm;
     d->set_volume = hda_set_volume;
     d->poll       = hda_poll;
+    d->set_rate   = hda_set_rate;
     return d;
 }
 

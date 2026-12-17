@@ -576,13 +576,13 @@ The same backend compiles for Haswell; `Gen` holds the differences. Facts follow
   fragment shaders, stream output) need `Sem::kCullDist` vec4s in one piece: a vec4 that has a slot of its own is read from
   there, one that shares a slot is written a second time behind the distances. `UserClipDistanceCullTestEnableBitmask` is
   set in 3DSTATE_VS or 3DSTATE_GS, whichever is last, and forced to the same value in 3DSTATE_CLIP.
-- **Stencil views** (`kFmtCapTexture` of `kS8Uint`, GL_ARB_stencil_texturing; Gfx12 only so far): the stencil byte is read
+- **Stencil views** (`kFmtCapTexture` of `kS8Uint`, GL_ARB_stencil_texturing; Gfx12 and Gfx6): the stencil byte is read
   as a channel of the packed linear texels, alpha of `R8G8B8A8_UINT` for Z24S8 and green of `R32G32_UINT` for Z32F S8X24
   (whose X24 bits are 0). The channel select moves it to red, and the border colour is the same in all channels.
   Multisampled textures have the stencil as an interleaved `R8_UINT` surface of its own, the one that draws use.
 - **Draws without a target:** drawing rectangle, guardband and null surface have the maximum size and all layers, so that
   only the viewport and the scissor limit the draw. The samples of `kPipeSetTargets` (`kPipeFeat2EmptySamples`,
-  GL_ARB_framebuffer_no_attachments; Gfx12 only so far) go to 3DSTATE_MULTISAMPLE, the sample mask and the program variant
+  GL_ARB_framebuffer_no_attachments) go to 3DSTATE_MULTISAMPLE, the sample mask and the program variant
   as those of a target do; the null surface has no sample count.
 - **BC6H and BC7** (`kPipeFeat2TexBptc`; with BC1 to BC5 Vulkan `textureCompressionBC`): surface formats 417 to 420, 16 byte
   blocks laid out like BC3. Haswell has the formats too, its driver does not announce them yet. The software pipe decodes
