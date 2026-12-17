@@ -34,7 +34,7 @@ Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt
   The render engine also finished two requests in that time and started the next ones, so it goes on fetching commands.
   Memory of a driver that was killed is therefore safe only after the next one has reset the engines.
 - What planes, sprites and cursors read comes from their registers (`display_used()`) and keeps its entries: the pool ends
-  before such a surface and does not use its stolen pages, allocations go around it. On Haswell the plane first moves back
+  before such a surface and does not use its stolen pages, allocations go around it. The plane first moves back
   to the firmware framebuffer, as it may show a surface of an earlier instance.
 - Rings, status pages and the readback buffer live behind the aperture. Sandy Bridge uses uncached GTT entries
   for the blitter ring and its empty batch. The CPU flushes new commands before each tail update. The status
@@ -79,7 +79,8 @@ Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt
   went from 1.40 to 1.29 ms on the GPU. `set clock_floor 0` turns it off; it starts off on Haswell, too.
 - `set watermarks 1` lets the memory refresh itself while the display reads from its FIFO (`watermark.cc`, with
   one pipe and no scaling). It is off by default. `underrun=1` in the status line: the FIFO ran empty since then. The firmware
-  of the Surface Pro 3 leaves these levels off; on Haswell the code has run only against registers in memory so far.
+  of the Surface Pro 3 leaves these levels off. The levels have room for a cursor. So far they were only written to registers
+  in memory, never to hardware: until the driver read the timing of Sandy Bridge, it refused the command there.
 - Writes to GT registers (below `0x40000`) pass a queue that drops them when it is full. `Device::wr` waits for room.
 
 ## Blitter (`blt.cc`)
@@ -100,6 +101,12 @@ the fences, and switches the plane to linear. Check `pipe`, `scanline`, `bcs` an
 `bcs_seqno` in `/dev/fb0/ctl`. The blitter handles overlapping copies with a 64-byte aligned pitch.
 On Sandy Bridge, immediate monochrome blits split glyphs into groups of whole rows up to 64 bytes
 per command. Larger payloads corrupted terminal text on HD 3000. Wider rows use the CPU.
+
+- Page flips write `DSPSURF`, with the linear offset at 0 and no fence left; with vsync they wait for `DSPSURFLIVE`.
+- The cursor of pipe B has its registers at `0x700c0`, not a pipe further. There is no `CUR_FBC_CTL`, and i915 switches
+  trickle feed off for it. The watermark field has 5 bits (i915 sets 6 for 64 pixels, the driver 16).
+- A start finds the cursor and the surface of an instance that was killed, and puts the firmware's framebuffer back.
+- Flips and cursor have run only against simulated registers so far, not on the MacBook Air.
 
 ### Haswell
 

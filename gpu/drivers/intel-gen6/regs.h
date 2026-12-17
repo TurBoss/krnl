@@ -81,7 +81,7 @@ inline constexpr uint32_t kHtotal = 0x60000, kVtotal = 0x6000c, kTransEdp = 0xf0
 inline constexpr uint32_t kLinkM1 = 0x60040, kLinkN1 = 0x60044, kPortClkSelA = 0x46100;
 inline constexpr uint32_t kDspCntr = 0x70180, kDspStride = 0x70188, kDspSurf = 0x7019c, kDspOffset = 0x701a4, kDspSurfLive = 0x701ac;
 inline constexpr uint32_t kPipeConf = 0x70008, kScanline = 0x70000, kDspLinOff = 0x70184, kDvsCntr = 0x72180;
-inline constexpr uint32_t kSnbCurBCntr = 0x700c0;
+inline constexpr uint32_t kSnbCurStride = 0x40; // between the cursors of its pipes
 inline constexpr uint32_t kSprCntr = 0x70280; // sprites from Gen7 on
 // Planes and sprites, relative to their control register
 inline constexpr uint32_t kPlaneLinOff = 0x4, kPlaneStride = 0x8, kSpriteSize = 0x10, kPlaneSurf = 0x1c, kPlaneOffset = 0x24, kPlaneLive = 0x2c;
@@ -90,6 +90,8 @@ inline constexpr uint32_t kFrameCount = 0x70040;
 inline constexpr uint32_t kDspEnable = 1u << 31, kDspGamma = 1u << 30, kDspCsc = 1u << 24, kDspTiled = 1u << 10;
 inline constexpr uint32_t kCurCntr = 0x70080, kCurBase = 0x70084, kCurPos = 0x70088, kCurFbc = 0x700a0;
 inline constexpr uint32_t kCurMode64Argb = 0x27, kCurGamma = 1u << 26, kCurCsc = 1u << 24;
+inline constexpr uint32_t kCurNoTrickle = 1u << 14; // Sandy Bridge: fetch in bursts only
+inline constexpr uint32_t kDpA = 0x64000;            // the panel port of Sandy Bridge
 inline constexpr uint32_t kWm0A = 0x45100, kWm0B = 0x45104, kWm0C = 0x45200, kWmLp1 = 0x45108, kWmLpEnable = 1u << 31;
 inline constexpr uint32_t kDispChicken1 = 0x42000, kDispChicken2 = 0x42004, kDispClockGate = 0x42020;
 inline constexpr uint32_t kDeImr = 0x44004, kDeIir = 0x44008, kDeIer = 0x4400c;
