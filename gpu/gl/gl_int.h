@@ -1794,6 +1794,7 @@ void glsl_buffer_refresh(uint32_t id, size_t at = 0, size_t n = ~size_t{0});
 // Persistently mapped buffers the GPU wrote become current for the client
 void glsl_maps_sync();
 void glsl_buffer_deleted(uint32_t id);
+bool fb_state_get(uint32_t framebuffer, GLenum pname, GLint* param); // false: pname is no such parameter
 bool glsl_clear(GLbitfield mask, bool force);
 void glsl_blit(uint32_t dst, uint32_t dst_level, uint32_t src, uint32_t src_level, const int32_t d[4], const int32_t s[4],
                const uint32_t clip[4], uint32_t mask, bool linear, uint32_t dst_layer = 0, uint32_t src_layer = 0,

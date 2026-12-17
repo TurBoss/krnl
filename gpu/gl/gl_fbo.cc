@@ -936,6 +936,7 @@ void glGetFramebufferParameteriv(GLenum target, GLenum pname, GLint* params) {
     GlContext& g = ctx();
     if (!no_attach_ok()) return set_err(GL_INVALID_OPERATION);
     if (!fb_target_ok(target)) return set_err(GL_INVALID_ENUM);
+    if (fb_state_get(target == GL_READ_FRAMEBUFFER ? g.read_fbo : g.bound_fbo, pname, params)) return;
     GlFbo none{};
     GlFbo* f = bound_fbo(g, target);
     GLint* v = default_param(f ? *f : none, pname);
