@@ -393,7 +393,7 @@ uint32_t Parser::sym_ref(uint32_t sid, const Token& at) {
 const char* Parser::view_ext(const Symbol& s) const {
     if (s.bi == Bi::kCullDistance) return ext[kExtCullDist] ? nullptr : "GL_ARB_cull_distance";
     if (s.bi != Bi::kLayer && s.bi != Bi::kViewport) return nullptr;
-    if (sh.stage == Stage::kFragment) return ext[kExtFragLayer] ? nullptr : "GL_ARB_fragment_layer_viewport";
+    if (sh.stage == Stage::kFragment) return ext[kExtFragLayer] || (sh.es3 >= 320 && s.bi == Bi::kLayer) ? nullptr : "GL_ARB_fragment_layer_viewport";
     if (sh.stage == Stage::kGeometry) return s.bi == Bi::kLayer || ext[kExtViewport] ? nullptr : "GL_ARB_viewport_array";
     if (s.bi == Bi::kLayer) return ext[kExtVsLayer] ? nullptr : "GL_AMD_vertex_shader_layer";
     return ext[kExtVsViewport] ? nullptr : "GL_AMD_vertex_shader_viewport_index";
@@ -537,9 +537,9 @@ uint32_t Parser::unary(Uop op, uint32_t a, const Token& at) {
     return node(NK::kUnary, t, at, a, kNone, kNone, kNone, op);
 }
 
-// Operands of different signedness become unsigned (GL_ARB_gpu_shader5)
+// Operands of different signedness become unsigned (GL_ARB_gpu_shader5, not GLSL ES 3.20)
 bool Parser::to_uint(uint32_t& l, uint32_t& r, Type& a, Type& b) {
-    if (!ext[kExtGpuShader5] || !a.integer() || !b.integer() || a.base == b.base) return false;
+    if (!ext[kExtGpuShader5] || sh.es3 || !a.integer() || !b.integer() || a.base == b.base) return false;
     if (a.base == Base::kInt) l = conv(l, a = a.with(Base::kUint));
     else r = conv(r, b = b.with(Base::kUint));
     return true;
@@ -1672,7 +1672,7 @@ bool Parser::parse_layout(Quals& q, uint8_t member) {
         if (sh.stage == Stage::kTessCtrl && !member && named("vertices")) at = &Quals::vertices;
         uint32_t bit = at ? 1u << 31 : 0;
         if (sh.stage == Stage::kGeometry && ext[kExtGpuShader5] && member != kInUniform) {
-            if (named("stream")) at = &Quals::stream, bit = 1u << 30;
+            if (named("stream") && !sh.es3) at = &Quals::stream, bit = 1u << 30; // GLSL ES 3.20 has one vertex stream
             if (!member && named("invocations")) at = &Quals::invocations, bit = 1u << 29;
         }
         for (uint32_t k = 0; k < sizeof(kLayoutValues) / sizeof(kLayoutValues[0]); ++k) {
@@ -2845,8 +2845,8 @@ uint32_t Parser::declarator(const Quals& q, Type t, const Token& nm, bool local)
     }
     if (init != kNone && erroneous(init)) init = kNone;
     if (init != kNone && t.unsized() && ty(init).arr() && ty(init).length() > 0 && ty(init).elem() == t.elem()) t = ty(init);
-    // Desktop GLSL sizes local arrays implicitly from their constant indices; GLSL ES requires a size
-    if (t.unsized() && ((local && sh.es) || (sh.es3 && !builtin) || q.q == Qual::kConst || init != kNone)) {
+    // Desktop GLSL sizes local arrays implicitly from their constant indices; GLSL ES requires a size but for per-vertex I/O (3.20 section 4.3.4)
+    if (t.unsized() && ((local && sh.es) || (sh.es3 && !builtin && !vertex_qual(q.q)) || q.q == Qual::kConst || init != kNone)) {
         error(nm, "array must be sized");
         t = t.with_length(1); // keep declaring to avoid follow-on errors
     }
@@ -3357,7 +3357,7 @@ void Parser::external() {
         return;
     }
     if (q.sub) return subroutine(q, at);
-    if (q.io && (sh.v150() || builtin) && !sh.es3 && is(T::kIdent) && la(1).kind == T::kLBrace) {
+    if (q.io && (sh.v150() || builtin) && (!sh.es3 || sh.es3 >= 320) && is(T::kIdent) && la(1).kind == T::kLBrace) {
         if (q.q == Qual::kVarying || vertex_qual(q.q) || patch_qual(q.q)) return io_block(q);
         error(at, q.q == Qual::kAttribute ? "vertex shader inputs cannot be interface blocks" : "fragment shader outputs cannot be interface blocks");
     }
@@ -3820,6 +3820,11 @@ static bool compile_all(Stage stage, const char* const* src, const size_t* len, 
         return false;
     }
     out.version = version;
+    // GLSL ES has geometry and tessellation shaders from 3.20 on
+    if ((stage == Stage::kGeometry || stage == Stage::kTessCtrl || stage == Stage::kTessEval) && (out.es || (out.es3 && out.es3 < 320))) {
+        log_str(out.log, "error: geometry and tessellation shaders require GLSL ES 3.20\n");
+        return false;
+    }
     // GL_ARB_tessellation_shader enables the stages in any version (its GLSL 1.50 requirement is on implementations)
     if ((stage == Stage::kTessCtrl || stage == Stage::kTessEval) && !ext[kExtTess]) {
         log_str(out.log, "error: tessellation shaders require GLSL 4.00 or '#extension GL_ARB_tessellation_shader'\n");
