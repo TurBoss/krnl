@@ -56,14 +56,15 @@ Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt
   a pipeline counter that moves, so a long batch or draw goes on. The windower counts started pixel threads for this in
   all draws except the rectangles of the driver.
 - Pipeline statistics (`kPipeFeat2PipelineStats`, registers 0x2290 and 0x2300 to 0x2348, the same on both chips) are read before
-  and after the draws of a query. Not measured on hardware yet; a host test runs the batches on a model of the counters.
+  and after the draws of a query. Measured on Haswell with vksuite, not yet on Sandy Bridge; a host test runs the batches on a
+  model of the counters.
   - The rectangles, clears, blits and HiZ operations of the driver have the statistics off in all stages. Before, they
     counted in `kPrimsGenerated` when they came between two draws of the query.
   - An interval ends where a draw of the program must not count: without a geometry shader (the driver's own program for stream
     output runs in that stage on Sandy Bridge), and for the clipper and fragments when the draw discards.
   - Sandy Bridge runs all invocations of a geometry shader in one thread and counts threads: the driver multiplies.
   - Haswell's `PS_INVOCATION_COUNT` is divided by 4. The PRM does not say so, only that helper pixels count; the factor is
-    `WaDividePSInvocationCountBy4` in Mesa.
+    `WaDividePSInvocationCountBy4` in Mesa. Measured: 1024 for a triangle over 1024 pixels, 3840 for 960 triangles of one pixel.
   - Compute invocations: dispatches with counts known to the CPU are added up there, as all of Sandy Bridge, which has no
     such counter. `TS_GPGPU_THREADS_DISPATCHED` counts the active channels of indirect ones on Haswell.
   - The VS counter depends on the vertex cache. The last line of a line loop is not in `IA_PRIMITIVES_COUNT` (PRM, "Objects Generated").

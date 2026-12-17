@@ -5331,7 +5331,7 @@ void test_pipeline_statistics() {
             stats_check("geometry: geometry shader invocations", v[3], 32, 32);
             stats_check("geometry: geometry shader primitives", v[4], 32 * 30, 32 * 30);
             stats_check("geometry: clipping invocations", v[5], 32 * 30, UINT64_MAX);
-            stats_check("geometry: fragment shader invocations", v[7], 30 * 32, 2 * 30 * 32);
+            stats_check("geometry: fragment shader invocations", v[7], 30 * 32, 4 * 30 * 32); // with helper pixels
         }
         vkDestroyPipeline(C.dev, gp, nullptr);
         vkDestroyPipelineLayout(C.dev, layout, nullptr);
