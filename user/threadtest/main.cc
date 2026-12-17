@@ -13,6 +13,8 @@
 #include "libc/sys/stat.h"
 #include "libc/sys/wait.h"
 #include "libc/unistd.h"
+#include "usr/usr.h"
+#include "../common/ring_client.h"
 
 namespace {
 
@@ -272,31 +274,76 @@ void test_files() {
     unlink(kFile);
 }
 
-// The heap, with blocks passed between threads
+// The heaps of libc and libusr, with blocks passed between threads
 void* volatile g_slots[32];
 
-void* heap_worker(void* arg) {
+template <void* (*get)(size_t), void (*put)(void*)> void* heap_worker(void* arg) {
     uint32_t seed = static_cast<uint32_t>(number(arg)) + 1;
-    for (int i = 0; i < 4000; ++i) {
+    for (int i = 0; i < 100000; ++i) {
         seed = seed * 1103515245u + 12345u;
         const size_t size = 16 + (seed >> 8) % 750 * 4;
-        auto* p = static_cast<uint32_t*>(malloc(size));
+        auto* p = static_cast<uint32_t*>(get(size));
         if (!check(p != nullptr, "malloc", i)) break;
         p[0] = static_cast<uint32_t>(size);
         p[size / 4 - 1] = ~static_cast<uint32_t>(size);
         p = static_cast<uint32_t*>(__atomic_exchange_n(&g_slots[(seed >> 20) % 32], p, __ATOMIC_ACQ_REL));
         if (p) check(p[p[0] / 4 - 1] == ~p[0], "heap block", static_cast<long>(p[0]));
-        free(p);
+        put(p);
     }
     return nullptr;
 }
 
-void test_heap() {
-    Group(8, heap_worker).join();
+template <void* (*get)(size_t), void (*put)(void*)> void run_heap() {
+    Group(8, heap_worker<get, put>).join();
     for (void* volatile& p : g_slots) {
-        free(p);
+        put(p);
         p = nullptr;
     }
+}
+
+void test_heap() { run_heap<malloc, free>(); }
+
+// The heap of libusr: every thread grows it with its own ring, and a fork child finds it unlocked.
+volatile bool g_heap_stop = false;
+
+void test_usr_heap() {
+    constexpr int kPairs = 200000;
+    const uint64_t t0 = usr::clock_us(*usr::heap_ring());
+    for (int i = 0; i < kPairs; ++i) {
+        void* volatile p = usr::malloc(100);
+        usr::free(p);
+    }
+    const uint64_t us = usr::clock_us(*usr::heap_ring()) - t0;
+    printf("[threadtest] usr::malloc and free: %lu ns\n", static_cast<unsigned long>(us * 1000u / kPairs));
+
+    pthread_t t;
+    void* other = nullptr;
+    pthread_create(&t, nullptr, [](void*) { return static_cast<void*>(usr::heap_ring()); }, nullptr);
+    pthread_join(t, &other);
+    check(other && other != usr::heap_ring(), "ring of the thread");
+    run_heap<usr::malloc, usr::free>();
+
+    Group busy(4, [](void*) -> void* {
+        while (!g_heap_stop) usr::free(usr::malloc(64));
+        return nullptr;
+    });
+    for (int i = 0; i < 20; ++i) {
+        const pid_t pid = fork();
+        if (pid == 0) {
+            void* const p = usr::malloc(64);
+            usr::free(p);
+            _exit(p ? 0 : 1);
+        }
+        int status = -1;
+        const long start = ms_now();
+        while (waitpid(pid, &status, WNOHANG) == 0) {
+            if (ms_now() - start > 3000) kill(pid, SIGKILL);
+            usleep(1000);
+        }
+        if (!check(status == 0, "heap in a fork child", status)) break;
+    }
+    g_heap_stop = true;
+    busy.join();
 }
 
 // Detached threads come and go without using up the address space.
@@ -478,6 +525,7 @@ extern "C" int main() {
         const char* name;
         void (*run)();
     } const tests[] = {{"local", test_local_data}, {"locks", test_locks}, {"waits", test_waits}, {"files", test_files}, {"heap", test_heap},
+                       {"usr heap", test_usr_heap},
                        {"detached", test_detached}, {"exit", test_exit}, {"processes", test_processes}};
     for (const auto& t : tests) {
         const long t0 = ms_now();

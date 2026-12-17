@@ -226,3 +226,12 @@ of memory surfaces at the first touch (the task is killed), not as
 - Host: `tmp/vmmap_test.cc` (randomized `VmMap` insert, first fit and
   split/unmap against a page bitmap) and `tmp/pmm_test.cc` (randomized
   single and contiguous PMM allocations).
+
+## Heaps of a program
+
+- libc has its heap (`malloc`), libusr has another one (`usr::malloc`): that of programs without libc, and of libGL, libvk and the
+  shader compilers in all programs. Both are TLSF (`user/common/tlsf.h`) with a lock that takes no system call when it is free.
+- The heap of libusr grows and waits with `usr::heap_ring()`, the ring of the calling thread. libusr has a weak function for
+  programs with one thread, libc replaces it. The build checks that in all programs with both libraries (`heap-ring.ok`).
+- A fork child finds both heaps unlocked, also when another thread of the parent was in one.
+- `threadtest` covers it. A `usr::malloc` with its `usr::free` took 21 ns, 11 ns without the lock (x86_64, QEMU with KVM).

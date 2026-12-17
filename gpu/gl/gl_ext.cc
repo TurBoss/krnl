@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "gl/gl_int.h"
+#include "core/shader/glsl.h"
 
 namespace glint {
 
@@ -10,7 +11,7 @@ namespace {
 
 // Requirements besides the programmable pipeline (kGlsl)
 enum Need : uint8_t { kNone, kGlsl, kCube, kQuery, kNpot, kShadow, kTex3d, kInstancing, kIndepBlend, kIndepEnable, kDualSrc, kDepthClamp, kDepthFloat, kColorFloat, kSrgb, kPackedFloat, kTexArray,
-                      kInteger, kXfb, kTexLod, kRgtc, kSamples, kNormWide, kTexMs, kCubeFaces, kTexBuffer, kTimer, kCompat, kGather, kCubeArray, kRgb10Ui, kAniso, kImgRaw, kImgCopy, kTexView, kEnhanced, kDrawParams, kSampleShading, kViewports, kVertexLayer, kVertexView, kBptc, kCull, kStencilTex, kNoAttach, kSsbo, kCounters, kImages, kCompute, kTess, kGpuShader5, kSubroutine, kMirrorClamp, kTexBufferRgb };
+                      kInteger, kXfb, kTexLod, kRgtc, kSamples, kNormWide, kTexMs, kCubeFaces, kTexBuffer, kTimer, kCompat, kGather, kCubeArray, kRgb10Ui, kAniso, kImgRaw, kImgCopy, kTexView, kEnhanced, kDrawParams, kSampleShading, kViewports, kVertexLayer, kVertexView, kBptc, kCull, kStencilTex, kNoAttach, kSsbo, kCounters, kImages, kCompute, kTess, kGpuShader5, kSubroutine, kMirrorClamp, kTexBufferRgb, kPrecision, kEs3, kEs31, kFineDeriv, kTargetReads, kStats };
 
 struct Ext {
     const char* name;
@@ -27,6 +28,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_texture_env_add", kNone, true},
     {"GL_EXT_texture_env_add", kNone, true},
     {"GL_ARB_copy_buffer", kNone},
+    {"GL_ARB_map_buffer_alignment", kNone},
     {"GL_ARB_map_buffer_range", kNone},
     {"GL_ARB_pixel_buffer_object", kNone},
     {"GL_ARB_texture_env_combine", kNone, true},
@@ -34,6 +36,8 @@ constexpr Ext kExts[] = {
     {"GL_ARB_texture_mirrored_repeat", kNone, true},
     {"GL_ARB_texture_compression_rgtc", kRgtc},
     {"GL_ARB_texture_rg", kNone},
+    {"GL_ARB_texture_barrier", kTargetReads},
+    {"GL_NV_texture_barrier", kTargetReads},
     {"GL_ARB_texture_rgb10_a2ui", kRgb10Ui},
     {"GL_ARB_texture_multisample", kTexMs},
     {"GL_ARB_texture_cube_map_array", kCubeArray},
@@ -52,6 +56,9 @@ constexpr Ext kExts[] = {
     {"GL_EXT_vertex_array", kNone, true},
     {"GL_SGIS_generate_mipmap", kNone, true},
     {"GL_ARB_ES2_compatibility", kGlsl},
+    {"GL_ARB_ES3_compatibility", kEs3},
+    {"GL_ARB_ES3_1_compatibility", kEs31},
+    {"GL_ARB_pipeline_statistics_query", kStats},
     {"GL_ARB_arrays_of_arrays", kGlsl},
     {"GL_ARB_base_instance", kInstancing},
     {"GL_ARB_blend_func_extended", kDualSrc},
@@ -62,6 +69,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_color_buffer_float", kColorFloat},
     {"GL_ARB_compatibility", kCompat},
     {"GL_ARB_compressed_texture_pixel_storage", kGlsl},
+    {"GL_ARB_conditional_render_inverted", kQuery},
     {"GL_ARB_conservative_depth", kInteger},
     {"GL_AMD_conservative_depth", kInteger},
     {"GL_ARB_copy_image", kImgCopy},
@@ -69,6 +77,8 @@ constexpr Ext kExts[] = {
     {"GL_KHR_robustness", kGlsl},
     {"GL_ARB_robustness", kGlsl},
     {"GL_KHR_debug", kNone},
+    {"GL_KHR_context_flush_control", kNone},
+    {"GL_KHR_no_error", kNone},
     {"GL_ARB_debug_output", kNone},
     {"GL_ARB_depth_buffer_float", kDepthFloat},
     {"GL_ARB_depth_clamp", kDepthClamp},
@@ -78,6 +88,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_draw_elements_base_vertex", kNone},
     {"GL_ARB_draw_indirect", kInstancing},
     {"GL_ARB_draw_instanced", kInstancing},
+    {"GL_ARB_derivative_control", kFineDeriv},
     {"GL_ARB_direct_state_access", kXfb},
     {"GL_ARB_enhanced_layouts", kEnhanced},
     {"GL_ARB_explicit_attrib_location", kGlsl},
@@ -92,6 +103,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_half_float_pixel", kColorFloat},
     {"GL_ARB_half_float_vertex", kGlsl},
     {"GL_ARB_instanced_arrays", kInstancing},
+    {"GL_ARB_indirect_parameters", kInstancing},
     {"GL_ARB_internalformat_query", kGlsl},
     {"GL_ARB_internalformat_query2", kGlsl},
     {"GL_ARB_invalidate_subdata", kGlsl},
@@ -125,6 +137,9 @@ constexpr Ext kExts[] = {
     {"GL_ARB_shader_atomic_counters", kCounters},
     {"GL_ARB_shader_image_load_store", kImages},
     {"GL_ARB_shader_image_size", kImages},
+    {"GL_ARB_shader_precision", kPrecision},
+    {"GL_ARB_shader_group_vote", kInteger},
+    {"GL_ARB_shader_texture_image_samples", kTexMs},
     {"GL_ARB_shader_storage_buffer_object", kSsbo},
     {"GL_ARB_shader_bit_encoding", kInteger},
     {"GL_ARB_shading_language_420pack", kInteger},
@@ -152,6 +167,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_transform_feedback2", kXfb},
     {"GL_ARB_transform_feedback3", kXfb},
     {"GL_ARB_transform_feedback_instanced", kXfb},
+    {"GL_ARB_transform_feedback_overflow_query", kXfb},
     {"GL_ARB_uniform_buffer_object", kGlsl},
     {"GL_ARB_vertex_attrib_binding", kGlsl},
     {"GL_ARB_vertex_program", kGlsl, true},
@@ -244,6 +260,12 @@ bool has(Need n) {
     case kTess: return tess_ok();
     case kGpuShader5: return gs5_ok();
     case kSubroutine: return subroutine_ok();
+    case kFineDeriv: return glsl_options().derivative_control;
+    case kTargetReads: return g.pipe_caps.features2 & abi::kPipeFeat2TargetReads;
+    case kEs3: return es3_ok();
+    case kEs31: return es31_ok();
+    case kStats: return stats_ok();
+    case kPrecision: return g.pipe_caps.features2 & abi::kPipeFeat2ShaderPrecision;
     case kMirrorClamp: return mirror_clamp_ok();
     case kTexBufferRgb: return tex_buffer_rgb_ok();
     case kVertexLayer: return vertex_layer_ok();
@@ -303,6 +325,11 @@ bool gl32() {
 
 // Sampler objects, texture swizzles and the packed vertex formats come with every pipe
 bool gl33() { return gl32() && has(kDualSrc) && has(kRgb10Ui) && has(kTimer) && has(kQuery) && glsl_max_version() >= 330u; }
+
+// GLSL ES 3.00 and the ETC2 formats on top of OpenGL 3.3
+bool es3_ok() { return gl33() && etc2_ok() && glsl_options().max_es >= 300; }
+bool stats_ok() { return (ctx().pipe_caps.features2 & abi::kPipeFeat2PipelineStats) && gl30(); }
+bool es31_ok() { return es3_ok() && glsl_options().max_es >= 310; }
 
 const char* extension_string() {
     DynArray<char>& s = ctx().extensions;
