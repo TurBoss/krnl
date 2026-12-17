@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "common/klog.h"
 #include "common/lru_cache.h"
 #include "common/open_files.h"
 #include "common/ring_client.h"
@@ -120,6 +121,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     char* shm_buf = reinterpret_cast<char*>(usr::shm_map(ring, static_cast<uint32_t>(shm_id), 4096));
     if (!shm_buf) {
         usr::queue_exit(ring, 1);
+        abi::sys_ring_enter(&ring, 0);
+        return;
+    }
+
+    // /fs lies in fixed sectors, so only on a disk of ours: those start with an archive. Others may hold another system there.
+    if (!read_blk_sector(ring, blk_fd, static_cast<uint32_t>(shm_id), 0) ||
+        __builtin_memcmp(reinterpret_cast<const UstarHeader*>(shm_buf)->magic, "ustar", 5) != 0) {
+        usr::KlogLine(ring).s("[fs] /dev/blk0 is not a krnl disk, no /fs");
+        usr::queue_exit(ring, 0);
         abi::sys_ring_enter(&ring, 0);
         return;
     }
