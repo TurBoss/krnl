@@ -426,14 +426,30 @@ What differs from Gen7.5:
   - An engine reset ends a thread that never ends, and the test suites pass after it.
 
   The shader compiler builds such threads (`eu/compute60.cc`, payload in `eu/cg.h`), the driver starts one `MEDIA_OBJECT` for
-  each. Workgroups have at most 60 threads on a GT2 and 24 on a GT1, so 960 and 384 invocations with 16 lanes; larger ones are
-  refused when the pipeline is made. OpenGL asks for 1024, so `GL_ARB_compute_shader` must not be announced. GT1 ran in the
-  host test only. What the programs rely on beyond the probe:
+  each. Workgroups have at most 60 threads on a GT2 and 24 on a GT1, so 960 and 384 invocations with 16 lanes. In larger ones
+  a thread runs several sets of 16 one after the other, see below. GT1 ran in the host test only. OpenGL still has no compute
+  shaders here: libGL offers them together with the stores of fragment shaders, which are missing. What the programs rely on
+  beyond the probe:
   - Accesses of a thread are processed in order (PRM volume 4 part 1, 3.4), also on different surfaces. A fence is therefore one
     read whose answer is waited for, before each barrier and at the end of the thread.
   - Storage buffers that are not bound need a surface of 16 bytes for the fence, and the program knows that they are empty.
   - Surfaces check sizes in units of 16 bytes. The program compares every access with the size in dwords from the driver.
   - Shared memory is a part of a buffer, its start comes with the thread. It is not cleared.
+
+  **Several sets a thread** (`lower_cs_sets()` in `shader/ir.cc`, for any hardware with too few threads; not yet run on the
+  hardware). 1024 invocations are 32 threads with 2 sets on GT2 and 22 with 3 on GT1. Set k of thread n is k * threads + n.
+  - The module is split at its barriers. Each part comes once per set with temps and arrays of its own, the barrier once behind
+    them. A value that lives over a barrier takes 2 or 3 times the registers; the code grows as much.
+  - Barriers may be in branches and loops, as GLSL 4.60 (8.16) allows for compute shaders. The thread enters these once for all
+    sets, as long as any channel of any set does, and flags keep which channels run. `break`, `continue` and `return` clear
+    them, so channels of their own may go on with a loop or leave it. A part they leave early is a loop that runs once.
+  - The group of `anyInvocation()` is a set. The specification leaves the grouping to the implementation (GLSL 4.60, 8.19).
+  - Channels without an invocation have the local id 0xffff, and only the last set of a thread can have them.
+  - A loop with a barrier whose body is longer than 16384 instructions with all its sets cannot be compiled, as a loop of that
+    length without sets. The compiler returns "branch or loop longer than a jump reaches", which the driver logs. IF, ELSE, WHILE,
+    BREAK and CONT have 16 bits in units of 64 bits (PRM volume 4 part 2, 8.3.5, 8.3.15, 8.3.20, 8.3.49). Only JMPI has 32 bits, as
+    an immediate or from a register (8.3.21). It moves the whole thread on the flag of one channel and does not touch the
+    instruction pointers of the channels, so it could replace these jumps where all channels agree, as around barriers. Not built.
 
   Counts of indirect dispatches are read by the CPU (`HwCaps::cs_indirect`), as each thread needs a command of its own. The
   server waits for the GPU before that. Without the wait a dispatch saw the counts from before the one that wrote them.

@@ -36,6 +36,16 @@ namespace {
 
 enum : uint8_t { kImgKnown = 1u << 0, kImgRaw = 1u << 1, kImgClasses = 1u << 2 };
 
+// Whether images with texels of this size can have samples; copies and clears then do so with the raw format
+bool size_has_samples(uint32_t bytes) {
+    for (uint32_t i = 1; i < static_cast<uint32_t>(PipeFmt::kCount); ++i) {
+        const PipeFmt f = static_cast<PipeFmt>(i);
+        const bool texels = !fmt_is_ds(f) && !gpu::pipe::fmt_info(f).compressed && texel_bytes(f) == bytes;
+        if (texels && (glsl_fmt_caps(f, 0u) & abi::kFmtCapMultisample)) return true;
+    }
+    return false;
+}
+
 uint8_t image_caps() {
     GlContext& g = ctx();
     if (!fbo_direct(g) || !g.ready) return 0u;
@@ -46,7 +56,7 @@ uint8_t image_caps() {
     for (uint32_t i = 0; raw && view_class_row(i, ifmt, cls); ++i) {
         if (cls < GL_VIEW_CLASS_128_BITS || cls > GL_VIEW_CLASS_8_BITS) continue;
         const uint32_t n = texel_bytes(store_fmt(base_internal_format(static_cast<GLint>(ifmt)), color_fmt(ifmt)));
-        const uint32_t need = abi::kFmtCapRender | (tex_ms_ok() ? uint32_t{abi::kFmtCapMultisample} : 0u);
+        const uint32_t need = abi::kFmtCapRender | (tex_ms_ok() && size_has_samples(n) ? uint32_t{abi::kFmtCapMultisample} : 0u);
         raw = (glsl_fmt_caps(raw_bits_fmt(n), 0u) & need) == need;
         uint32_t& c = bytes[cls - GL_VIEW_CLASS_128_BITS];
         same &= !c || c == n;

@@ -29,7 +29,7 @@ libGL offers an extension when the caps have what it needs, and nothing has to b
 
 | Extension | Needs from the driver |
 |---|---|
-| ARB_texture_view, ARB_copy_image, ARB_clear_texture | views of textures as other formats of the same size; `kFormatCaps` of these formats |
+| ARB_texture_view, ARB_copy_image, ARB_clear_texture | views of textures as other formats of the same size; `kFormatCaps` of these formats: the unsigned integer format of each size renders, and has samples if any colour format of that size has |
 | ARB_sample_shading | `kPipeFeat2SampleShading`, multisampling |
 | ARB_viewport_array, ARB_fragment_layer_viewport | `kPipeFeat2MultiViewport`, geometry shaders |
 | AMD_vertex_shader_layer | `kPipeFeat2VertexLayer`, geometry shaders; AMD_vertex_shader_viewport_index also `kPipeFeat2MultiViewport` |

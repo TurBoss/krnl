@@ -49,7 +49,9 @@ const char* compile_width(const gpu::shader::Module& m, const CgOptions& o, uint
     gpu::Vec<Inst> prog;
     CgOptions opt = o;
     const bool gs6 = g.verx10 < 70 && m.stage == gpu::shader::Stage::kGeometry;
-    gpu::shader::Module looped, steps, dbl;
+    const bool compute = m.stage == gpu::shader::Stage::kCompute;
+    const uint32_t sets = compute ? cs_sets(m, o, simd) : 1;
+    gpu::shader::Module looped, steps, dbl, split;
     const bool doubles = g.has(Type::kDF) && gpu::shader::double_ops(m);
     if (doubles && !gpu::shader::lower_doubles(m, native_doubles(g), dbl, false, start_error(g))) return "out of memory";
     if (gs6) {
@@ -57,12 +59,16 @@ const char* compile_width(const gpu::shader::Module& m, const CgOptions& o, uint
         if (const char* bad = loop ? gpu::shader::lower_gs_invocations(m, looped) : nullptr) return bad;
         if (const char* bad = lower_gs6(loop ? looped : m, o, steps)) return bad;
     }
+    if (sets > 1) {
+        const bool partial = m.local_size[0] * m.local_size[1] * m.local_size[2] % (simd * sets);
+        if (const char* bad = gpu::shader::lower_cs_sets(m, sets, partial, split)) return bad;
+    }
     uint32_t effort = o.optimize ? 2 : 0; // 2: scheduled, 1: message results used in place, 0: spilling
     uint32_t pushed = ~0u;
     for (;;) {
         p = Program{};
         p.stage = m.stage;
-        Isel is(gs6 ? steps : doubles ? dbl : m, opt, g, simd, p);
+        Isel is(gs6 ? steps : doubles ? dbl : sets > 1 ? split : m, opt, g, simd, p);
         e = is.run();
         uint32_t hi = kGrfs;
         if (o.max_grfs && is.payload_end + o.max_grfs < hi) hi = is.payload_end + o.max_grfs;
@@ -89,7 +95,7 @@ const char* compile_width(const gpu::shader::Module& m, const CgOptions& o, uint
             for (const VInst& v : is.code) prog.push(v.i);
         break;
     }
-    if (!e && g.verx10 < 70 && p.scratch && m.stage == gpu::shader::Stage::kCompute) e = cs6_scratch(prog, 1 + p.push_regs);
+    if (!e && g.verx10 < 70 && p.scratch && compute) e = cs6_scratch(prog, 1 + p.push_regs);
     if (!e) e = legalize(prog, g);
     if (!e) e = lower_scoreboard(prog, g);
     if (!e && g.swsb != SwsbModel::kNone) e = eot_swsb(prog);
@@ -119,7 +125,7 @@ static const char* add_simd16(const gpu::shader::Module& m, const CgOptions& o, 
 static const char* compile_compute(const gpu::shader::Module& m, const CgOptions& o, Program& p) {
     const uint64_t n = uint64_t{m.local_size[0]} * m.local_size[1] * m.local_size[2];
     const bool fits8 = n <= 8 * max_cs_threads(o);
-    if (n > 8 && o.simd16 && !compile_width(m, o, 16, p, nullptr, false)) return nullptr;
+    if (n > 8 && fits8 && o.simd16 && !compile_width(m, o, 16, p, nullptr, false)) return nullptr;
     return compile_width(m, o, fits8 ? 8 : 16, p, nullptr);
 }
 

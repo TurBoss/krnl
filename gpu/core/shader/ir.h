@@ -210,11 +210,11 @@ bool has_tex_offset(const Inst& i);
     kDepth,      /* FS output: depth in .x */                                                                          \
     kVertexId,   /* VS input: i32 in .x */                                                                             \
     kInstanceId, /* VS input: i32 in .x, from 0 whatever the first instance of the draw */                             \
-    kLocalId,    /* CS input: u32 invocation in the workgroup in .xyz */                                               \
+    kLocalId,    /* CS input: u32 invocation in the workgroup in .xyz, index: set of lower_cs_sets() */                \
     kGroupId,    /* CS input: u32 workgroup in .xyz */                                                                 \
     kNumGroups,  /* CS input: u32 workgroup counts in .xyz */                                                          \
-    kGlobalId,   /* CS input: u32 group * size + local in .xyz */                                                      \
-    kLocalIndex, /* CS input: u32 flattened local invocation in .x */                                                 \
+    kGlobalId,   /* CS input: u32 group * size + local in .xyz, index as with kLocalId */                              \
+    kLocalIndex, /* CS input: u32 flattened local invocation in .x, index as with kLocalId */                         \
     kPrimitiveId, /* GS / TCS / TES / FS input, GS output: i32 in .x; of the primitive or patch, not per vertex */     \
     kLayer,      /* GS, VS output / FS input: i32 in .x, layer of the render targets */                                  \
     kColor1,     /* FS output: second source colour blended into render target 0 */                                    \
@@ -390,6 +390,10 @@ bool clamp_tex_coords(const Module& in, const uint8_t* clamp, uint32_t units, Mo
 // Geometry shader with gs_invocations > 1 for backends without GS instancing: the body runs once per invocation
 // in one thread, kInvocationId reads the loop counter, EndPrim separates the runs. Error text, or nullptr.
 const char* lower_gs_invocations(const Module& in, Module& out);
+// Compute shader whose threads run several sets of channels one after the other, for hardware with fewer threads than a workgroup
+// needs. Each part between barriers comes once per set, with temps of its own; a set is the group of VoteAny. With `partial`
+// threads may have invocations in some channels of the last set only, the local ids of the others are 0xffff.
+const char* lower_cs_sets(const Module& in, uint32_t sets, bool partial, Module& out);
 // Control shader for draws without one: passes the vertices of the patch on to evaluation shader tes, with the
 // levels of constant buffer 0: outer in vec4 0, inner in vec4 1. Error text, or nullptr.
 const char* passthrough_control(const Module& tes, uint32_t patch_vertices, Module& out);
