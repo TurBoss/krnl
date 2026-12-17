@@ -1512,8 +1512,8 @@ uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t m
         t[1] = abi::cpu_to_le32(static_cast<uint32_t>((base256 >> 32) & 0xFFu) |
                                 ((tf.data_fmt & 0x3Fu) << 20) |
                                 ((tf.num_fmt & 0xFu) << 26));
-        t[2] = abi::cpu_to_le32(((tb.tex.width - 1u) & 0x3FFFu) |
-                                (((tb.tex.height - 1u) & 0x3FFFu) << 14));
+        t[2] = abi::cpu_to_le32(((tb.tex.width - 1u) & 0x3FFFu) | (((tb.tex.height - 1u) & 0x3FFFu) << 14) |
+                                4u << 28); // PERF_MOD 4, radeonsi's value
         t[3] = abi::cpu_to_le32(static_cast<uint32_t>(s0) |
                                 (static_cast<uint32_t>(s1) << 3) |
                                 (static_cast<uint32_t>(s2) << 6) |
@@ -2823,8 +2823,8 @@ bool blit_draw_tc(GcnDev* d, const P::Surface& ds, const P::Rect& dr, const P::S
         tb.tex.driver_zs = true, tb.tex.pitch = sl.pitch_px * sl.z_bpp;
     }
     tb.samp.wrap[0] = tb.samp.wrap[1] = tb.samp.wrap[2] = abi::PipeWrap::kClampToEdge;
-    // Depth and unscaled blits sample the nearest texel; linear filtering only for scaled colour
-    tb.samp.min = tb.samp.mag = depth || !scaled ? abi::PipeFilter::kNearest : filter;
+    // Unscaled blits sample the nearest texel; scaled ones filter as asked (depth: linear mip reductions)
+    tb.samp.min = tb.samp.mag = !scaled ? abi::PipeFilter::kNearest : filter;
     tb.samp.mip = abi::PipeMipFilter::kNone, tb.samp.min_lod = tb.samp.max_lod = 0.0f;
     float tc[4] = {tc_px[0], tc_px[1], tc_px[2], tc_px[3]};
     if (scaled) {
@@ -3200,14 +3200,19 @@ P::TexBinding ms_binding(const P::Surface& s, P::PipeFmt f, bool stencil) {
 }
 P::PipeFmt depth_plane_fmt(P::PipeFmt f) { return f == P::PipeFmt::kZ32FloatS8X24Uint ? P::PipeFmt::kZ32Float : f; }
 
-// Depth and stencil of sample `sample` of ss (single-sampled: its texel) into the samples smask (0: all) of ds
+// Depth and stencil of sample `sample` of ss (single-sampled: its texel) into the samples smask (0: all) of ds;
+// linear: single-sampled depth filtered at tc (mip reductions as util_gen_mipmap), stencil stays the nearest texel
 bool ms_zs_copy(GcnDev* d, const P::Surface& ds, const P::Rect& dr, const P::Surface& ss, const float tc[4],
-                uint32_t aspects, uint32_t sample, uint32_t smask) {
+                uint32_t aspects, uint32_t sample, uint32_t smask, bool linear = false) {
     const bool ms = ss.samples > 1u;
     P::TexBinding zv, sv;
     uint32_t shift = 0u;
     if (ms) zv = ms_binding(ss, depth_plane_fmt(ss.fmt), false), sv = ms_binding(ss, P::PipeFmt::kR8Uint, true);
     else shift = zs_views(ss, zv, sv);
+    const bool filt = linear && !ms;
+    if (filt) zv.samp.min = zv.samp.mag = abi::PipeFilter::kLinear;
+    const float tcn[4] = {tc[0] / static_cast<float>(ss.width), tc[1] / static_cast<float>(ss.height),
+                          tc[2] / static_cast<float>(ss.width), tc[3] / static_cast<float>(ss.height)};
     auto pass = [&](MetaSh fs, const P::TexBinding* tex, uint32_t kind, uint32_t bit) {
         P::State* st = meta_state(d);
         if (!st) return no(d, "out of memory");
@@ -3229,9 +3234,11 @@ bool ms_zs_copy(GcnDev* d, const P::Surface& ds, const P::Rect& dr, const P::Sur
         }
         if (tex) st->tex[1][0] = *tex;
         st->cb[1][0].cpu = reinterpret_cast<const uint8_t*>(cb), st->cb[1][0].bytes = 16u;
-        return rect_draw(d, *st, dr, ds.width, ds.height, 0.0f, tc);
+        return rect_draw(d, *st, dr, ds.width, ds.height, 0.0f, fs == kMetaSampleZ ? tcn : tc);
     };
-    if ((aspects & abi::kPipeBlitDepth) && !pass(ms ? kMetaFetchMsZ : kMetaFetchZ, &zv, 0u, 0u)) return false;
+    if ((aspects & abi::kPipeBlitDepth) &&
+        !pass(ms ? kMetaFetchMsZ : filt ? kMetaSampleZ : kMetaFetchZ, &zv, 0u, 0u))
+        return false;
     if (!(aspects & abi::kPipeBlitStencil) || !P::fmt_has_stencil(ds.fmt)) return true;
     if (!pass(kMetaEmpty, nullptr, 1u, 0u)) return false;
     for (uint32_t bit = 0u; bit < 8u; ++bit)
@@ -3259,14 +3266,15 @@ bool ms_color_copy(GcnDev* d, const P::Surface& ds, const P::Rect& dr, const P::
     return rect_draw(d, *st, dr, ds.width, ds.height, 0.0f, tc);
 }
 
-// Single-sampled depth/stencil into the DB layout between depth formats or of one aspect (nearest texels, scaled or
-// mirrored): the depth pass and the stencil bit passes; whole copies of one format go to pipe_blit
+// Single-sampled depth/stencil into the DB layout between depth formats, of one aspect, or scaled (nearest texels,
+// depth filtered for linear mip reductions; mirrored): the depth pass and the stencil bit passes; unscaled whole
+// copies of one format go to pipe_blit
 bool zs_convert_blit(GcnDev* d, const P::Surface& ds, const P::Surface& ss, const P::Blit& b) {
     uint32_t aspects = b.mask & (abi::kPipeBlitDepth | abi::kPipeBlitStencil);
     if (!P::fmt_has_stencil(ds.fmt) || !P::fmt_has_stencil(ss.fmt)) aspects &= ~abi::kPipeBlitStencil;
     const uint32_t all = abi::kPipeBlitDepth | (P::fmt_has_stencil(ds.fmt) ? abi::kPipeBlitStencil : 0u);
     if (!aspects || P::fmt_info(ds.fmt).kind != P::kDepth || P::fmt_info(ss.fmt).kind != P::kDepth ||
-        (ds.fmt == ss.fmt && aspects == all) || !db_layout(ds))
+        (ds.fmt == ss.fmt && aspects == all && P::unscaled(b)) || !db_layout(ds))
         return false;
     if (!d->ring_ready) return no(d, "no command ring");
     GcnZsLayout l;
@@ -3279,7 +3287,7 @@ bool zs_convert_blit(GcnDev* d, const P::Surface& ds, const P::Surface& ss, cons
     const P::Rect dr{x.p0, y.p0, x.p1 - x.p0, y.p1 - y.p0};
     const float tc[4] = {x.s0, y.s0, x.s1, y.s1};
     gcn_pipe_flush_rt(d);
-    return ms_zs_copy(d, ds, dr, ss, tc, aspects, 0u, 0u);
+    return ms_zs_copy(d, ds, dr, ss, tc, aspects, 0u, 0u, b.filter == abi::PipeFilter::kLinear && !P::unscaled(b));
 }
 
 // Scaled single-sampled colour blits that the clip or the surface edges cut (no rectangles for pipe_blit): one draw
