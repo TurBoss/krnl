@@ -1881,8 +1881,11 @@ int chmod(const char* path, uint32_t mode) {
 }
 
 int fsync(int /*fd*/) {
-    sync();
-    return 0;
+    const bool ext2 = write_ctl_cmd("/ext2/.ctl", "sync") == 0 || errno != EIO;
+    const bool fs = write_ctl_cmd("/fs/ctl", "sync") == 0 || errno != EIO;
+    if (ext2 && fs) return 0;
+    errno = EIO;
+    return -1;
 }
 
 void sync(void) {

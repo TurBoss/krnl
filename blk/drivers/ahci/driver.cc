@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "common/klog.h"
 #include "drivers/blk_drv.h"
 #include "usr/usr.h"
 
@@ -39,9 +40,7 @@ struct AhciDev {
     uintptr_t port = 0;
     uintptr_t dma_va = 0;
     uint64_t  dma_pa = 0;
-    bool      irq_wait_broken = false;
 };
-
 
 inline uint32_t a_r32(uintptr_t addr) {
     return abi::le32_to_cpu(*reinterpret_cast<const volatile uint32_t*>(addr));
@@ -78,53 +77,48 @@ bool ahci_port_link_active(uintptr_t port) {
     return (det == 3u && ipm == 1u);
 }
 
+constexpr uint32_t kPortRunning = 1u << 0 | 1u << 4 | 1u << 14 | 1u << 15; // ST, FRE, FR, CR
+
 bool ahci_stop_port(uintptr_t port, abi::IoRing& ring) {
-    // AHCI 1.3.1 §10.1.2: clear ST first and wait for CR==0, then clear FRE and wait for FR==0.
-    a_w32(port + 0x18, a_r32(port + 0x18) & ~(1u << 0));
-    bool cr_cleared = false;
-    for (int t = 0; t < 20000; ++t) {
-        if ((a_r32(port + 0x18) & (1u << 15)) == 0) { cr_cleared = true; break; }
-        if ((t & 0xFF) == 0xFF) {
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 120));
-        }
-    }
-    a_w32(port + 0x18, a_r32(port + 0x18) & ~(1u << 4));
-    bool fr_cleared = false;
-    for (int t = 0; t < 20000; ++t) {
-        if ((a_r32(port + 0x18) & (1u << 14)) == 0) { fr_cleared = true; break; }
-        if ((t & 0xFF) == 0xFF) {
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 121));
-        }
-    }
-    return cr_cleared && fr_cleared;
+    // AHCI 1.3.1 10.1.2: clear ST and wait for CR, then clear FRE and wait for FR; each may take 500 ms.
+    auto clears = [&](uint32_t run, uint32_t busy) {
+        a_w32(port + 0x18, a_r32(port + 0x18) & ~run);
+        return wait_done(ring, nullptr, 500u, [&] { return (a_r32(port + 0x18) & busy) == 0; });
+    };
+    const bool list = clears(1u << 0, 1u << 15);
+    return clears(1u << 4, 1u << 14) && list;
 }
 
 bool ahci_start_port(uintptr_t port, abi::IoRing& ring) {
-    // Wait for CR==0 and TFD BSY|DRQ==0 before starting command processing.
-    bool ready = false;
-    for (int t = 0; t < 20000; ++t) {
-        if ((a_r32(port + 0x18) & (1u << 15)) == 0 &&
-            (a_r32(port + 0x20) & 0x88u) == 0) {
-            ready = true;
-            break;
-        }
-        if ((t & 0xFF) == 0xFF) {
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 122));
-        }
-    }
-    if (!ready) return false;
+    // BSY and DRQ must be clear before ST; after a reset the drive may still spin up.
+    if (!wait_done(ring, nullptr, 10000u, [&] {
+            return (a_r32(port + 0x18) & (1u << 15)) == 0 && (a_r32(port + 0x20) & 0x88u) == 0;
+        })) return false;
     a_w32(port + 0x18, a_r32(port + 0x18) | (1u << 4)); // FRE
-    for (int t = 0; t < 5000; ++t) {
-        if ((a_r32(port + 0x18) & (1u << 14)) != 0) break;
-    }
+    (void)wait_done(ring, nullptr, 500u, [&] { return (a_r32(port + 0x18) & (1u << 14)) != 0; });
     a_w32(port + 0x18, a_r32(port + 0x18) | (1u << 0)); // ST
-    for (int t = 0; t < 20000; ++t) {
-        if ((a_r32(port + 0x18) & (1u << 15)) != 0) return true;
-        if ((t & 0xFF) == 0xFF) {
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 122));
-        }
+    return wait_done(ring, nullptr, 500u, [&] { return (a_r32(port + 0x18) & (1u << 15)) != 0; });
+}
+
+// Ends the command in slot 0, so that the port does not touch its buffers any more, and starts the port again.
+bool ahci_recover(AhciDev* d, abi::IoRing& ring) {
+    const bool stopped = ahci_stop_port(d->port, ring);
+    if (!stopped || (a_r32(d->port + 0x20) & 0x88u) != 0) {
+        // 10.4.2 port reset: COMRESET for at least 1 ms, then FIS receive on to see the drive's answer
+        const uint32_t sctl = a_r32(d->port + 0x2C) & ~0xFu;
+        a_w32(d->port + 0x2C, sctl | 1u);
+        usr::sleep_ms(ring, 2u);
+        a_w32(d->port + 0x2C, sctl);
+        (void)wait_done(ring, nullptr, 1000u, [&] { return ahci_port_link_active(d->port); });
+        a_w32(d->port + 0x30, 0xFFFFFFFFu);
+        if (!stopped && !ahci_stop_port(d->port, ring)) return false;
+        a_w32(d->port + 0x18, a_r32(d->port + 0x18) | (1u << 4));
     }
-    return false;
+    a_w32(d->port + 0x10, 0xFFFFFFFFu);
+    a_w32(d->port + 0x30, 0xFFFFFFFFu);
+    const uint32_t gis = a_r32(d->abar + 0x08);
+    if (gis != 0) a_w32(d->abar + 0x08, gis);
+    return ahci_start_port(d->port, ring);
 }
 
 bool ahci_exec_sg(AhciDev* d, abi::IoRing& ring, bool is_write, uint64_t sector, const SgSeg* segs, size_t seg_count) {
@@ -140,18 +134,9 @@ bool ahci_exec_sg(AhciDev* d, abi::IoRing& ring, bool is_write, uint64_t sector,
     if (nsecs == 0 || nsecs > 256u) return false;
     if (!ahci_port_link_active(d->port)) return false;
 
-    // Wait for BSY (bit 7) and DRQ (bit 3) to clear (strictly bounded).
-    bool tfd_ready = false;
-    for (int t = 0; t < 50000; ++t) {
-        const uint32_t tfd = a_r32(d->port + 0x20);
-        if (tfd == 0xFFFFFFFFu) return false;
-        if ((tfd & 0x88u) == 0) { tfd_ready = true; break; }
-        if ((t & 0xFF) == 0xFF) {
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 123));
-        }
-    }
-    if (!tfd_ready) return false;
-    if ((a_r32(d->port + 0x38) & 1u) != 0) return false; // Slot 0 still active
+    // A port that did not come back after an error gets another chance.
+    if (((a_r32(d->port + 0x20) & 0x88u) != 0 || (a_r32(d->port + 0x38) & 1u) != 0 || (a_r32(d->port + 0x18) & 1u) == 0) &&
+        !ahci_recover(d, ring)) return false;
 
     a_w32(d->port + 0x10, 0xFFFFFFFFu); // Clear PxIS
     a_w32(d->port + 0x30, 0xFFFFFFFFu); // Clear PxSERR
@@ -190,90 +175,20 @@ bool ahci_exec_sg(AhciDev* d, abi::IoRing& ring, bool is_write, uint64_t sector,
     blk_mb();
     a_w32(d->port + 0x38, 1u); // PxCI = slot 0
 
-    auto finish_check = [&]() -> bool {
+    uint32_t seen = 0;
+    auto ack = [&] {
         const uint32_t is = a_r32(d->port + 0x10);
-        if (is != 0) a_w32(d->port + 0x10, is); // Clear PxIS status bits
-        const uint32_t gis = a_r32(d->abar + 0x08);
-        if (gis != 0) a_w32(d->abar + 0x08, gis); // Clear global IS
-        const uint32_t tfd = a_r32(d->port + 0x20);
-        if ((is & kPxIsErrMask) != 0 || (tfd & 0x89u) != 0) {
-            a_w32(d->port + 0x30, 0xFFFFFFFFu);
-            return false;
-        }
-        blk_mb();
-        return true;
+        if (is == 0) return;
+        a_w32(d->port + 0x10, is);
+        a_w32(d->abar + 0x08, a_r32(d->abar + 0x08));
+        seen |= is;
     };
-
-    // Fast path: brief poll for immediate completion before blocking on IRQ.
-    for (int fast = 0; fast < 64; ++fast) {
-        if ((a_r32(d->port + 0x38) & 1u) == 0) {
-            return finish_check();
-        }
-    }
-
-    // IRQ-driven wait when IRQ is claimed and delivering wakeups.
-    if (d->base.irq_id != 0 && !d->irq_wait_broken) {
-        bool fallback = false;
-        for (uint32_t tries = 0; tries < 200u; ++tries) {
-            const int32_t r = usr::ring_call(
-                ring, usr::make_sqe(abi::OpCode::kIrqWait, d->base.irq_id, 0, 0, 10u, 124));
-            if (r > 0) {
-                ++d->base.irq_wakeups;
-            }
-            if ((a_r32(d->port + 0x38) & 1u) == 0) {
-                if (r == 0) {
-                    // Command finished during timeout with no IRQ delivered; disable kIrqWait.
-                    d->irq_wait_broken = true;
-                }
-                return finish_check();
-            }
-            if ((a_r32(d->port + 0x10) & kPxIsErrMask) != 0) {
-                break;
-            }
-            if (r < 0) {
-                d->irq_wait_broken = true;
-                fallback = true;
-                break;
-            }
-        }
-        if (!fallback) {
-            // Timeout or fatal error.
-            a_w32(d->port + 0x10, 0xFFFFFFFFu);
-            a_w32(d->port + 0x30, 0xFFFFFFFFu);
-            const uint32_t gis = a_r32(d->abar + 0x08);
-            if (gis != 0) a_w32(d->abar + 0x08, gis);
-            if (ahci_stop_port(d->port, ring)) {
-                (void)ahci_start_port(d->port, ring);
-            }
-            return false;
-        }
-    }
-
-    // Bounded polling fallback when no IRQ is claimed or IRQ delivery is unavailable.
-    for (int t = 0; t < 200000; ++t) {
-        if ((a_r32(d->port + 0x38) & 1u) == 0) {
-            return finish_check();
-        }
-        if ((t & 0x0F) == 0x0F && (a_r32(d->port + 0x10) & kPxIsErrMask) != 0) {
-            break; // Fatal task-file / host-bus / interface error
-        }
-        if ((t & 0xFF) == 0xFF) {
-            if (t >= 4096 && (t & 0x3FF) == 0x3FF) {
-                usr::sleep_ms(ring, 1u);
-            } else {
-                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 123));
-            }
-        }
-    }
-
-    // Timeout or fatal error: clear interrupt/error state and restart port engine so slot 0 doesn't wedge.
-    a_w32(d->port + 0x10, 0xFFFFFFFFu);
-    a_w32(d->port + 0x30, 0xFFFFFFFFu);
-    const uint32_t gis = a_r32(d->abar + 0x08);
-    if (gis != 0) a_w32(d->abar + 0x08, gis);
-    if (ahci_stop_port(d->port, ring)) {
-        (void)ahci_start_port(d->port, ring);
-    }
+    const bool ended = wait_done(ring, &d->base.irq, kIoTimeoutMs,
+                                 [&] { return (seen & kPxIsErrMask) != 0 || (a_r32(d->port + 0x38) & 1u) == 0; }, ack);
+    blk_mb();
+    if (ended && (seen & kPxIsErrMask) == 0 && (a_r32(d->port + 0x20) & 0x89u) == 0) return true;
+    if (!ended) usr::KlogLine(ring).s("ahci: no answer from the disk, resetting the port");
+    if (!ahci_recover(d, ring)) usr::KlogLine(ring).s("ahci: the port does not come back");
     return false;
 }
 
@@ -355,8 +270,12 @@ AhciDev* ahci_attach(abi::IoRing& ring, const abi::PciDevInfo& pinfo, AhciDev& d
     if (found_port == 0) return nullptr;
     d.port = found_port;
 
-    // Stop command engine before reprogramming CLB/FB.
-    if (!ahci_stop_port(d.port, ring)) return nullptr;
+    // Every port stops before DMA is on: the firmware may have left others running.
+    for (uint32_t i = 0; i < 32; ++i) {
+        const uintptr_t p = d.abar + 0x100u + static_cast<uintptr_t>(i) * 0x80u;
+        if ((pi >> i & 1u) && (a_r32(p + 0x18) & kPortRunning) && !ahci_stop_port(p, ring)) return nullptr;
+    }
+    usr::pci_dma_on(ring, pinfo);
 
     d.dma_va = blk_dma_va_base();
     uint64_t pa = 0;
@@ -383,11 +302,7 @@ AhciDev* ahci_attach(abi::IoRing& ring, const abi::PciDevInfo& pinfo, AhciDev& d
     if (!ahci_start_port(d.port, ring)) return nullptr;
 
     d.base.name = "ahci-sata";
-    if (pinfo.irq > 0) {
-        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, pinfo.irq, 0, 0, 0, 126)) == 0) {
-            d.base.irq_id = pinfo.irq;
-        }
-    }
+    d.base.irq.claim(ring, pinfo.irq);
     d.base.max_dma_bytes = 65536u;
     d.base.read_sector = ahci_read_sector;
     d.base.write_sector = ahci_write_sector;

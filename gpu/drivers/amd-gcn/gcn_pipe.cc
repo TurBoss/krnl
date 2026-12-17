@@ -1361,12 +1361,10 @@ bool col_tiled(const GcnDev* d, const P::Texture& t) {
 // otherwise; ml: the macro tile layout of 2D levels. A level 0 that degrades to 1D leaves the whole chain 1D,
 // without the 2D base alignment.
 bool col_tiling(const GcnDev* d, const P::Texture& t, GcnMacroLayout& ml, GcnTex2d& t2) {
-    GcnTexLevel l0;
     return col_tiled(d, t) && d->tex_2d && t.target != abi::PipeTexTarget::k3D && t.width > 16u &&
            t.height > 16u && gcn_tex_2d(d, P::fmt_info(t.fmt).bytes, ml, t2) &&
-           gcn_tex_level(P::fmt_info(t.fmt).bytes, t.width, t.height, t.depth, false, t.levels, 0u, 0u, l0, tex_blk(t.fmt),
-                         gcn_interleave(d), &t2) &&
-           l0.macro;
+           gcn_tex_level0_macro(P::fmt_info(t.fmt).bytes, t.width, t.height, t.depth, false, t.levels, tex_blk(t.fmt),
+                                gcn_interleave(d), &t2);
 }
 // The level and layer of a chain from the texture start (total included); 2D chains start at the first boundary
 // of their base alignment in the BO, which pipe_tex_size_hook leaves room for
@@ -1390,6 +1388,64 @@ bool col_level(const GcnDev* d, const P::Texture& t, uint32_t level, uint32_t la
 bool col_chain_level(const GcnDev* d, const P::Texture& t, uint32_t level, uint32_t layer, GcnTexLevel& l,
                      GcnMacroLayout* ml = nullptr) {
     return col_level(d, t, level, layer, l, ml) && l.total <= t.mem.size;
+}
+// col_chain_level at level 0, layer 0, as draws and dispatches sample chains: looked up by BO offset, laid out on
+// a miss. A change of the settings or chip state that the layout depends on drops every entry.
+size_t chain_slot(const GcnChainCache& c, uint64_t vram) {
+    return static_cast<size_t>(((vram >> 8) * 0x9E3779B97F4A7C15ull) >> 32) & (c.slots.size() - 1u);
+}
+bool chain_same(const GcnChainEntry& e, const P::Texture& t) {
+    return e.size == t.mem.size && e.width == t.width && e.height == t.height && e.depth == t.depth && e.levels == t.levels &&
+           e.fmt == static_cast<uint32_t>(t.fmt) && e.target == static_cast<uint32_t>(t.target);
+}
+bool chain_grow(GcnChainCache& c) {
+    gpu::Vec<GcnChainEntry> grown;
+    if (!grown.resize(c.slots.size() ? c.slots.size() * 2u : 64u)) return false;
+    gpu::Vec<GcnChainEntry> old = static_cast<gpu::Vec<GcnChainEntry>&&>(c.slots);
+    c.slots = static_cast<gpu::Vec<GcnChainEntry>&&>(grown);
+    for (const GcnChainEntry& e : old) {
+        if (e.vram == ~0ull) continue;
+        size_t i = chain_slot(c, e.vram);
+        while (c.slots[i].vram != ~0ull) i = (i + 1u) & (c.slots.size() - 1u);
+        c.slots[i] = e;
+    }
+    return true;
+}
+bool col_chain_level0(GcnDev* d, const P::Texture& t, GcnTexLevel& l) {
+    GcnChainCache& c = d->chains;
+    if (c.mc != d->vram_mc_base || c.addr_config != d->gb_addr_config || c.gen != static_cast<uint32_t>(d->gen) ||
+        c.device_id != d->device_id || c.tex_2d != d->tex_2d) {
+        for (GcnChainEntry& e : c.slots) e = GcnChainEntry{};
+        c.used = 0u, c.mc = d->vram_mc_base, c.addr_config = d->gb_addr_config, c.gen = static_cast<uint32_t>(d->gen);
+        c.device_id = d->device_id, c.tex_2d = d->tex_2d;
+    }
+    if (t.mem.vram == ~0ull || ((c.used + 1u) * 2u > c.slots.size() && !chain_grow(c))) return col_chain_level(d, t, 0u, 0u, l);
+    size_t i = chain_slot(c, t.mem.vram);
+    while (c.slots[i].vram != ~0ull && c.slots[i].vram != t.mem.vram) i = (i + 1u) & (c.slots.size() - 1u);
+    GcnChainEntry& e = c.slots[i];
+    if (e.vram == t.mem.vram && chain_same(e, t)) return l = e.l, e.ok;
+    if (e.vram == ~0ull) ++c.used;
+    e.vram = t.mem.vram, e.size = t.mem.size, e.width = t.width, e.height = t.height, e.depth = t.depth, e.levels = t.levels;
+    e.fmt = static_cast<uint32_t>(t.fmt), e.target = static_cast<uint32_t>(t.target);
+    e.ok = col_chain_level(d, t, 0u, 0u, e.l);
+    return l = e.l, e.ok;
+}
+// Entries of BOs in [lo, hi) go: backward-shift deletion keeps the probe chains whole
+void chain_forget(GcnChainCache& c, uint64_t lo, uint64_t hi) {
+    const size_t mask = c.slots.size() - 1u;
+    for (size_t i = 0u; i < c.slots.size(); ++i) {
+        while (c.slots[i].vram >= lo && c.slots[i].vram < hi && c.slots[i].vram != ~0ull) {
+            size_t hole = i, j = i;
+            for (;;) {
+                j = (j + 1u) & mask;
+                if (c.slots[j].vram == ~0ull) break;
+                const size_t home = chain_slot(c, c.slots[j].vram);
+                if (((j - home) & mask) >= ((j - hole) & mask)) c.slots[hole] = c.slots[j], hole = j;
+            }
+            c.slots[hole] = GcnChainEntry{};
+            --c.used;
+        }
+    }
 }
 // Colour surface of a level and layer of such a chain (pitch 0)
 bool col_layout(const P::Surface& s) {
@@ -1668,7 +1724,7 @@ bool tex_stage_ok(GcnDev* d, const P::State& st, uint32_t stg, const GcnPipeShad
         }
         GcnTexLevel cl;
         if (tb.tex.driver_layout && P::fmt_info(tb.tex.fmt).kind != P::kDepth &&
-            (!col_chain(tb.tex) || !col_chain_level(d, tb.tex, 0u, 0u, cl)))
+            (!col_chain(tb.tex) || !col_chain_level0(d, tb.tex, cl)))
             return no(d, "texture layout", u);
         if (!tb.tex.driver_layout && P::fmt_info(tb.tex.fmt).compressed) return no(d, "linear compressed texture", u);
         // The linear layout gives the T# level 0 only: other base levels and mip filtering stay unsampled
@@ -2089,7 +2145,7 @@ uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t m
         const bool db_tiled = tb.tex.driver_zs || zs_chain;
         // Colour chains: level 0 and its pitch, the texture unit finds the other levels (POW2_PAD)
         GcnTexLevel cl;
-        const bool col_drv = !ms && tb.tex.driver_layout && !zs_chain && col_chain_level(d, tb.tex, 0u, 0u, cl);
+        const bool col_drv = !ms && tb.tex.driver_layout && !zs_chain && col_chain_level0(d, tb.tex, cl);
         const bool chain = zs_chain || col_drv;
         uint32_t base_lvl = 0u, last_lvl = 0u;
         if (col_drv) pitch_px = cl.base_pitch_px, tex_mc += cl.off;
@@ -2573,33 +2629,58 @@ void emit_msaa(GcnDev* d, const P::State& st, const P::Blend& b0, bool int0, boo
     c = r;
 }
 
-// The draw for /dev/fb0/ctl (last=): primitive, count, indexed; colour 0 and depth format:size; VS and FS VGPRs,
+// The draw for /dev/fb0/ctl (lost=): primitive, count, indexed; colour 0 and depth format:size; VS and FS VGPRs,
 // SGPRs, scratch; fragment textures unit:format:size:target:levels:layout
 void describe_draw(GcnDev* d, const P::State& st, const P::Draw& dr, const GcnPipeShader* vs, const GcnPipeShader* fs) {
-    char* b = d->dbg_last;
-    const size_t cap = sizeof(d->dbg_last) - 24u;
-    size_t p = 0;
-    auto num = [&](const char* k, uint32_t v) {
-        if (p < cap) p = usr::append_str(b, p, k), p = usr::append_uint(b, p, v);
-    };
-    num("p", static_cast<uint32_t>(dr.prim)), num(",n", dr.count), num(",x", dr.indexed), num(",i", dr.instances);
-    if (st.ncolor && st.color[0].valid())
-        num(",c", static_cast<uint32_t>(st.color[0].fmt)), num(":", st.color[0].width), num("x", st.color[0].height);
-    if (st.zs.valid()) num(",z", static_cast<uint32_t>(st.zs.fmt)), num(":", st.zs.width), num("x", st.zs.height), num(":", st.zs.driver_zs);
-    num(",v", vs->num_vgprs), num("/", vs->num_sgprs), num("/", vs->uses_scratch), num("/", vs->num_params);
-    num(",f", fs->num_vgprs), num("/", fs->num_sgprs), num("/", fs->uses_scratch), num("/", fs->num_params);
-    for (uint32_t u = 0u; u < kPipeMaxUnits; ++u) {
+    GcnDrawNote& n = d->dbg_last;
+    n.set = true;
+    n.prim = static_cast<uint32_t>(dr.prim), n.count = dr.count, n.indexed = dr.indexed, n.instances = dr.instances;
+    n.color = st.ncolor && st.color[0].valid();
+    if (n.color) n.cfmt = static_cast<uint32_t>(st.color[0].fmt), n.cw = st.color[0].width, n.ch = st.color[0].height;
+    n.zs = st.zs.valid();
+    if (n.zs) n.zfmt = static_cast<uint32_t>(st.zs.fmt), n.zw = st.zs.width, n.zh = st.zs.height, n.zdrv = st.zs.driver_zs;
+    n.vs[0] = vs->num_vgprs, n.vs[1] = vs->num_sgprs, n.vs[2] = vs->uses_scratch, n.vs[3] = vs->num_params;
+    n.fs[0] = fs->num_vgprs, n.fs[1] = fs->num_sgprs, n.fs[2] = fs->uses_scratch, n.fs[3] = fs->num_params;
+    n.ntex = 0;
+    for (uint32_t m = fs->tex_mask; m; m &= m - 1u) {
+        const uint32_t u = static_cast<uint32_t>(__builtin_ctz(m));
         const P::TexBinding& tb = st.tex[1][u];
-        if (!(fs->tex_mask >> u & 1u) || !tb.bound()) continue;
-        num(",t", u), num(":", static_cast<uint32_t>(tb.tex.fmt)), num(":", tb.tex.width), num("x", tb.tex.height);
-        num(":", static_cast<uint32_t>(tb.tex.target)), num(":", tb.tex.levels), num(":", tb.tex.driver_layout), num(":", tb.tex.pitch);
-        num("@", static_cast<uint32_t>(tb.tex.mem.vram >> 10)), num("k+", static_cast<uint32_t>(tb.tex.mem.size));
+        if (!tb.bound()) continue;
+        n.tex[n.ntex++] = {u, static_cast<uint32_t>(tb.tex.fmt), tb.tex.width, tb.tex.height, static_cast<uint32_t>(tb.tex.target),
+                           tb.tex.levels, tb.tex.driver_layout, tb.tex.pitch, static_cast<uint32_t>(tb.tex.mem.vram >> 10),
+                           static_cast<uint32_t>(tb.tex.mem.size)};
     }
-    b[p] = 0;
     d->dbg_fs.clear();
     if (d->dbg_sync && fs->code)
         for (uint32_t i = 0u; i < fs->code_bytes / 4u; ++i) (void)d->dbg_fs.push(fs->code[i]);
 }
+
+} // namespace
+
+size_t gcn_draw_note_text(const GcnDrawNote& n, char* b, size_t size) {
+    if (!size) return 0;
+    const size_t cap = size > 24u ? size - 24u : 0u;
+    size_t p = 0;
+    auto num = [&](const char* k, uint32_t v) {
+        if (p < cap) p = usr::append_str(b, p, k), p = usr::append_uint(b, p, v);
+    };
+    if (n.set) {
+        num("p", n.prim), num(",n", n.count), num(",x", n.indexed), num(",i", n.instances);
+        if (n.color) num(",c", n.cfmt), num(":", n.cw), num("x", n.ch);
+        if (n.zs) num(",z", n.zfmt), num(":", n.zw), num("x", n.zh), num(":", n.zdrv);
+        num(",v", n.vs[0]), num("/", n.vs[1]), num("/", n.vs[2]), num("/", n.vs[3]);
+        num(",f", n.fs[0]), num("/", n.fs[1]), num("/", n.fs[2]), num("/", n.fs[3]);
+        for (uint32_t i = 0; i < n.ntex; ++i) {
+            const GcnDrawNote::Tex& t = n.tex[i];
+            num(",t", t.unit), num(":", t.fmt), num(":", t.width), num("x", t.height), num(":", t.target), num(":", t.levels);
+            num(":", t.layout), num(":", t.pitch), num("@", t.kib), num("k+", t.size);
+        }
+    }
+    b[p] = 0;
+    return p;
+}
+
+namespace {
 
 // Cache sync after shader stores: L1 and L2 write back and invalidate (TC_ACTION_ENA alone invalidates on VI)
 uint32_t coher_l2(const GcnDev* d) {
@@ -4428,6 +4509,7 @@ namespace {
 
 void hw_vram_free_hook(FbDev* self, uint64_t vram_off, uint64_t bytes) {
     GcnDev* d = gcn_dev(self);
+    chain_forget(d->chains, vram_off, uint64_t{vram_off} + bytes);
     so_forget(d, vram_off, uint64_t{vram_off} + bytes);
     fc_drop(d, vram_off, uint64_t{vram_off} + bytes);
     hz_drop(d, vram_off, uint64_t{vram_off} + bytes);

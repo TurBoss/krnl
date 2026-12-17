@@ -483,6 +483,7 @@ struct PciDevice {
     uint32_t owner_pid;
     uint32_t dma_pid; // process that mapped the function first and may have given it memory, bound or not
     uint32_t dma_keep; // entry of g_dma_keeps + 1, 0 = none
+    bool     dma_on;   // its driver asked for DMA
     abi::VirtioPciCaps virtio;
     char     driver[24];
 };
@@ -593,7 +594,7 @@ void pci_assign_unset_bar0(PciDevice& d) {
     const uint32_t lo = g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegBar0);
     g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegBar0, static_cast<uint32_t>(assigned) | (lo & 0xFu));
     if (b.flags & abi::kPciBarMem64) g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegBar1, static_cast<uint32_t>(assigned >> 32));
-    d.cmd = static_cast<uint16_t>(d.cmd | abi::kPciCmdMemSpace | abi::kPciCmdBusMaster);
+    d.cmd = static_cast<uint16_t>(d.cmd | abi::kPciCmdMemSpace);
     g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegCommand, d.cmd);
     b.addr = assigned;
 }
@@ -815,11 +816,31 @@ uint32_t pci_decode_bits(const PciDevice& d) {
 
 // The memory of a released device goes back to the system, so it must not master the bus any more.
 void pci_stop_dma(PciDevice& d) {
+    d.dma_on = false;
     if (!g_hal || !g_hal->pci_read32 || !g_hal->pci_write32) return;
     const uint32_t cmd = g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand) & 0xFFFFu;
     if (!(cmd & abi::kPciCmdBusMaster)) return;
     d.cmd = static_cast<uint16_t>(cmd & ~abi::kPciCmdBusMaster);
     g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegCommand, d.cmd);
+}
+
+// A device may still run as its last driver or the firmware left it: DMA waits until the new driver has reset it and asks.
+// Displays keep showing a picture from memory.
+// USB controllers keep what they have: the firmware may serve its keyboard until the driver takes over.
+uint32_t pci_command_for_driver(const PciDevice& d, uint32_t cmd) {
+    const bool usb = d.cls == abi::kPciClassSerial && d.sub == 0x03u;
+    if (d.cls == abi::kPciClassDisplay) cmd |= abi::kPciCmdBusMaster;
+    else if (!d.dma_on && !usb) cmd &= ~uint32_t{abi::kPciCmdBusMaster};
+    return cmd | pci_decode_bits(d);
+}
+
+int32_t pci_start_dma(PciDevice& d) {
+    d.dma_on = true;
+    if (!g_hal->pci_read32 || !g_hal->pci_write32) return abi::kErrOk;
+    const uint32_t cmd = (g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand) & 0xFFFFu) | abi::kPciCmdBusMaster;
+    g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegCommand, cmd);
+    d.cmd = static_cast<uint16_t>(cmd);
+    return abi::kErrOk;
 }
 
 // DMA and register accesses pass every bridge above the device; firmware may leave some of them disabled.
@@ -4513,7 +4534,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 if (g_hal && g_hal->pci_read32 && g_hal->pci_write32) {
                     pci_enable_bridges(d);
                     const uint32_t cur = g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand) & 0xFFFFu;
-                    const uint32_t en = cur | abi::kPciCmdBusMaster | pci_decode_bits(d);
+                    const uint32_t en = pci_command_for_driver(d, cur);
                     g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegCommand, en);
                     d.cmd = static_cast<uint16_t>(
                         g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand) & 0xFFFFu);
@@ -6715,10 +6736,11 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
         }
         return rc;
     }
-    if (sqe.op_flags == 3 || sqe.op_flags == 4 || sqe.op_flags == abi::kDevMapEhciHandoff) {
+    if (sqe.op_flags == 3 || sqe.op_flags == 4 || sqe.op_flags == abi::kDevMapEhciHandoff || sqe.op_flags == abi::kDevMapPciDmaOn) {
         // op_flags == 3: scoped per-device PCI handle (BAR mapping + metadata).
         // op_flags == 4: scoped PCI config space read32 (aux[0]=bdf, aux[1]=offset).
         // kDevMapEhciHandoff: scoped EHCI USBLEGSUP BIOS-to-OS handoff (aux[0]=bdf, aux[1]=eecp).
+        // kDevMapPciDmaOn: bus mastering on, the driver has reset the device (aux[0]=bdf).
         const uint32_t bdf = static_cast<uint32_t>(sqe.aux[0]);
         const uint8_t bus  = static_cast<uint8_t>((bdf >> 8) & 0xFFu);
         const uint8_t slot = static_cast<uint8_t>((bdf >> 3) & 0x1Fu);
@@ -6743,6 +6765,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                 if (!allowed) {
                     return abi::kErrPerm;
                 }
+                if (sqe.op_flags == abi::kDevMapPciDmaOn) return pci_start_dma(g_pci_devs[i]);
                 if (sqe.op_flags == 4) {
                     if (sqe.len < sizeof(uint32_t) || !g_hal->pci_read32) return abi::kErrInval;
                     const uint16_t reg = static_cast<uint16_t>(sqe.aux[1] & 0xFFCu);
@@ -6814,12 +6837,10 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                 info.virtio     = d.virtio;
                 const bool is_pata = (d.cls == abi::kPciClassStorage && d.sub == 0x01u);
                 const bool is_uhci = (d.cls == abi::kPciClassSerial && d.sub == 0x03u && d.prog_if == 0x00u);
-                const uint32_t decode = pci_decode_bits(d);
                 if (g_hal->pci_read32 && g_hal->pci_write32) {
                     const uint32_t cs = g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand);
-                    const uint32_t need = abi::kPciCmdBusMaster | decode | (is_pata ? abi::kPciCmdIoSpace : 0u);
-                    const uint32_t next_cs = d.msi_enabled ? (((cs & 0xFFFFu) | need) | (1u << 10))
-                                                           : (((cs & 0xFFFFu) | need) & ~(1u << 10));
+                    const uint32_t next = pci_command_for_driver(d, cs & 0xFFFFu) | (is_pata ? abi::kPciCmdIoSpace : 0u);
+                    const uint32_t next_cs = d.msi_enabled ? next | (1u << 10) : next & ~(1u << 10);
                     if (next_cs != (cs & 0xFFFFu)) {
                         g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegCommand, next_cs);
                     }
@@ -6833,7 +6854,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                 // SMBus hosts (PIIX4 PM function, AMD FCH) decode their ports from config space, not a BAR.
                 const bool owned_smbus = d.owner_pid != 0 && d.owner_pid == t->pid &&
                     ((d.cls == abi::kPciClassSerial && d.sub == 0x05u) || (d.cls == abi::kPciClassBridge && d.sub == 0x80u));
-                if ((decode & abi::kPciCmdIoSpace) != 0u || is_pata || d.cls == abi::kPciClassDisplay || owned_smbus) {
+                if ((pci_decode_bits(d) & abi::kPciCmdIoSpace) != 0u || is_pata || d.cls == abi::kPciClassDisplay || owned_smbus) {
                     g_hal->task_grant_io(&t->ctx);
                 }
                 // Register BARs first so large prefetchable apertures cannot starve them of device VA.
@@ -6895,8 +6916,10 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
         }
         const uint64_t io_bar = dev_io ? dev_io : (g_boot->pci_io_phys && dev_phys > g_boot->pci_io_phys) ? dev_phys - g_boot->pci_io_phys : 0;
         for (size_t i = 0; io_bar && i < g_pci_devs.size(); ++i) {
-            const PciDevice& d = g_pci_devs[i];
-            if ((d.bars[0].flags & abi::kPciBarIo) && d.bars[0].addr == io_bar) info.pci_bdf = abi::pci_encode_bdf(d.bus, d.slot, d.func) + 1u;
+            PciDevice& d = g_pci_devs[i];
+            if (!(d.bars[0].flags & abi::kPciBarIo) || d.bars[0].addr != io_bar) continue;
+            info.pci_bdf = abi::pci_encode_bdf(d.bus, d.slot, d.func) + 1u;
+            if (d.dma_pid == 0) d.dma_pid = t->pid;
         }
         if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &info, sizeof(info))) {
             return abi::kErrPerm;
@@ -9988,6 +10011,18 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
     return abi::kErrOk;
 }
 
+// Drivers claim the interrupt when their device is set up: one without DMA by then is a mistake of the driver.
+void log_driver_without_dma(uint32_t pid, hal::IrqId irq) {
+    for (const PciDevice& d : g_pci_devs) {
+        const bool usual = d.cls == abi::kPciClassStorage || d.cls == abi::kPciClassNetwork || d.cls == abi::kPciClassMultimedia ||
+                           d.vendor == abi::kPciVendVirtio || (d.cls == abi::kPciClassSerial && (d.sub == 0x00u || d.sub == 0x03u)); // FireWire, USB
+        if (d.irq != irq || d.dma_on || !usual || d.cls == abi::kPciClassDisplay || (d.owner_pid != pid && d.dma_pid != pid)) continue;
+        kern::String out;
+        out.fmt("[kern] pci %02x:%02x.%u: driver #%u waits for interrupts but has not asked for DMA\n", d.bus, d.slot, d.func, pid);
+        kwrite(out.c_str());
+    }
+}
+
 int32_t handle_irq_claim(Task* t, const abi::Sqe& sqe) {
     const hal::IrqId irq = sqe.handle;
     if (irq == 0) return abi::kErrInval;
@@ -10028,6 +10063,7 @@ int32_t handle_irq_claim(Task* t, const abi::Sqe& sqe) {
             !g_irq_lines[irq].claims.push_back(IrqClaim{t->slot, false, false})) return abi::kErrNoMem;
         t->irqs.push_back(irq);
         g_irq_lines[irq].limited = false;
+        log_driver_without_dma(t->pid, irq);
     }
     return g_hal->irq_enable(irq) ? abi::kErrOk : abi::kErrInval;
 }

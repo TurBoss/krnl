@@ -105,6 +105,8 @@ struct PipeCtx {
     bool fp_aa = false;    // and line coverage (draw_aa_lines)
     uint32_t stage_use = 0;
     uint32_t busy_read = 0; // chan.seq when busy_prune last read the fence counter
+    uint32_t busy_done = 0; // chan.seq_done of the last pruning pass: entries since carry later sequences
+    bool busy_pruned = false;
     // State of the last draw that the next one compares with: a copy of all of P::State costs more than the draw
     struct Last {
         P::Viewport vp;
@@ -1342,9 +1344,10 @@ P::Rect view_window(const P::View& w, uint32_t fb_w, uint32_t fb_h) {
     return {static_cast<uint32_t>(x0), static_cast<uint32_t>(y0), static_cast<uint32_t>(x1 - x0), static_cast<uint32_t>(y1 - y0)};
 }
 
-// Per viewport index (arrays of 16): VIEWPORT_HORIZ is the target size, SCISSOR the window
+// Per viewport index (arrays of 16): VIEWPORT_HORIZ is the target size, SCISSOR the window.
+// DEPTH_RANGE clamps fragment depth when clamping and discards fragments beyond it otherwise: [0, 1] then.
 void emit_viewport(Pb& pb, const P::State& st, uint32_t fb_w, uint32_t fb_h) {
-    const bool halfz = st.rs.flags & abi::kPipeRsClipHalfZ;
+    const bool halfz = st.rs.flags & abi::kPipeRsClipHalfZ, clamp = st.rs.flags & abi::kPipeRsDepthClamp;
     for (uint32_t i = 0; i < st.views; ++i) {
         const P::View w = P::view(st, i);
         const P::Viewport& v = w.vp;
@@ -1352,7 +1355,8 @@ void emit_viewport(Pb& pb, const P::State& st, uint32_t fb_w, uint32_t fb_h) {
         const float sz = halfz ? v.zfar - v.znear : (v.zfar - v.znear) * 0.5f;
         const float tz = halfz ? v.znear : (v.zfar + v.znear) * 0.5f;
         pb.mthd(k3d, mVpScale + 32 * i, fu(sx), fu(sy), fu(sz), fu(tx), fu(ty), fu(tz));
-        const float zmin = v.znear < v.zfar ? v.znear : v.zfar, zmax = v.znear < v.zfar ? v.zfar : v.znear;
+        const float zmin = !clamp ? 0.0f : v.znear < v.zfar ? v.znear : v.zfar;
+        const float zmax = !clamp ? 1.0f : v.znear < v.zfar ? v.zfar : v.znear;
         if (i) pb.mthd(k3d, mVpHoriz + 16 * i, fb_w << 16, fb_h << 16);
         pb.mthd(k3d, mDepthRange + 16 * i, fu(zmin), fu(zmax));
         const P::Rect r = view_window(w, fb_w, fb_h);
@@ -1851,6 +1855,8 @@ void busy_prune(Device& d, bool fresh = false) {
     gpu::Vec<PipeCtx::Access>& b = c.busy;
     if (b.size() && (fresh || c.busy_read != d.chan.seq) && static_cast<int32_t>(d.chan.seq_done - d.chan.seq) < 0)
         (void)fence_done(d, d.chan.seq), c.busy_read = d.chan.seq;
+    if (c.busy_pruned && c.busy_done == d.chan.seq_done) return;
+    c.busy_pruned = true, c.busy_done = d.chan.seq_done;
     for (size_t i = 0; i < b.size();) {
         if (static_cast<int32_t>(d.chan.seq_done - b[i].seq) >= 0) {
             b[i] = b[b.size() - 1];
@@ -2277,7 +2283,7 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
         if (!c.valid || t.w != c.fb_w || t.h != c.fb_h || __builtin_memcmp(&l.vp, &st.vp, sizeof(st.vp)) ||
             l.scissor_en != st.scissor_en || !views_same ||
             __builtin_memcmp(&l.scissor, &st.scissor, sizeof(st.scissor)) ||
-            ((l.rs.flags ^ st.rs.flags) & abi::kPipeRsClipHalfZ))
+            ((l.rs.flags ^ st.rs.flags) & (abi::kPipeRsClipHalfZ | abi::kPipeRsDepthClamp)))
             emit_viewport(pb, st, t.w, t.h);
         bool ms_valid = c.valid;
         if (!c.valid || __builtin_memcmp(&l.rs, &st.rs, sizeof(st.rs)) || c.last_vp != progs[0] || c.last_gp != progs[2] ||
@@ -2872,7 +2878,7 @@ bool zs_serialize(Device& d) {
 }
 
 bool zs_convert(FbDev* self, const P::Surface& dst, const P::Rect& area, const P::Surface& src, const float c0[4],
-                uint8_t cmask);
+                uint8_t cmask, abi::PipeFilter filter);
 
 // Draws the source as a texture into area of the destination (Mesa nv50_blit_3d): unnormalized coordinates
 // c0.xy * pixel centre + c0.zw, mirrored by negative scales; depth texels as their colour view, cmask per channel.
@@ -2884,11 +2890,11 @@ bool blit_draw(FbDev* self, const P::Surface& dst, const P::Rect& area, const P:
     const bool zs = P::fmt_info(dst.fmt).kind == P::kDepth || P::fmt_info(src.fmt).kind == P::kDepth;
     const bool zms = zs && dst.samples > 1;
     if (zs) {
-        if (dst.fmt != src.fmt || src.samples > 1 || (sv.fmt = zs_view(dst.fmt)) == PipeFmt::kNone ||
-            filter != abi::PipeFilter::kNearest)
+        if (dst.fmt != src.fmt || src.samples > 1 || (sv.fmt = zs_view(dst.fmt)) == PipeFmt::kNone)
             return no(d, "blit formats dst<<8|src", ev(dst.fmt) << 8 | ev(src.fmt));
-        // zeta storage is sampled in its depth format
-        if (placed(src) || placed(dst)) return zs_convert(self, dst, area, src, c0, cmask);
+        // zeta storage and filtered depth are sampled in the depth format
+        if (placed(src) || placed(dst) || filter != abi::PipeFilter::kNearest)
+            return zs_convert(self, dst, area, src, c0, cmask, filter);
         if (!zms) dv.fmt = sv.fmt;
         // the newest texels may be in zeta or colour copies; the result lands in the pitch surfaces
         resolve(d, d.scanout_vram + src.mem.vram, src.mem.size);
@@ -2967,7 +2973,7 @@ bool ms_blit_region(FbDev* self, const P::Surface& dst, const P::Surface& src, c
 // kSwzStencil view), packed by zs_fp into the colour view of the destination; nearest c0 mapping as blit_draw.
 // Destinations in a driver layout or multisampled are drawn in place in their zeta storage type (rt_view).
 bool zs_convert(FbDev* self, const P::Surface& dst, const P::Rect& area, const P::Surface& src, const float c0[4],
-                uint8_t cmask) {
+                uint8_t cmask, abi::PipeFilter filter) {
     Device& d = dev(self);
     P::Surface dv = dst;
     const bool stencil = P::fmt_has_stencil(dst.fmt) && P::fmt_has_stencil(src.fmt);
@@ -2995,7 +3001,7 @@ bool zs_convert(FbDev* self, const P::Surface& dst, const P::Rect& area, const P
             tb.tex.driver_layout = true, tb.tex.pitch = 0;
         if (u) tb.tex.swizzle[0] = nv::g80::kSwzStencil;
         tb.samp.wrap[0] = tb.samp.wrap[1] = tb.samp.wrap[2] = abi::PipeWrap::kClampToEdge;
-        tb.samp.min = tb.samp.mag = abi::PipeFilter::kNearest;
+        tb.samp.min = tb.samp.mag = u ? abi::PipeFilter::kNearest : filter; // depth filters, stencil does not
         tb.samp.mip = abi::PipeMipFilter::kNone, tb.samp.unnormalized = true;
     }
     st.cb[1][0].cpu = reinterpret_cast<const uint8_t*>(c0), st.cb[1][0].bytes = 16;
@@ -3014,13 +3020,13 @@ bool pipe_blit_region(FbDev* self, const P::Surface& dst, const P::Surface& src,
     if (dst.samples > 1 || src.samples > 1) return ms_blit_region(self, dst, src, b);
     uint8_t cmask = 0xf;
     if (zs) {
-        // scaled linear depth blits filter depth values (sw_pipe_blit_region)
+        // scaled linear blits filter the depth values (mipmaps), stencil has no filter;
         // between depth formats the depth converts and the stencil copies (both formats need stencil for it)
         if (zs_view(dst.fmt) == PipeFmt::kNone || zs_view(src.fmt) == PipeFmt::kNone ||
             (dst.fmt != src.fmt && (b.mask & abi::kPipeBlitStencil) &&
              (!P::fmt_has_stencil(dst.fmt) || !P::fmt_has_stencil(src.fmt))) ||
-            (b.filter == abi::PipeFilter::kLinear && !P::unscaled(b)))
-            return false;
+            (b.filter == abi::PipeFilter::kLinear && !P::unscaled(b) && (b.mask & abi::kPipeBlitStencil)))
+            return no(dev(self), "depth region blit formats dst<<8|src", ev(dst.fmt) << 8 | ev(src.fmt));
         if (dst.fmt == PipeFmt::kZ24UnormS8Uint) // depth in bytes 0-2, stencil in byte 3
             cmask = (b.mask & abi::kPipeBlitDepth ? 7 : 0) | (b.mask & abi::kPipeBlitStencil ? 8 : 0);
         else if (dst.fmt == PipeFmt::kZ32FloatS8X24Uint) // depth in word 0, stencil in word 1
@@ -3047,14 +3053,14 @@ bool pipe_blit_region(FbDev* self, const P::Surface& dst, const P::Surface& src,
         return true;
     if (x1 - x0 > kMaxDim || y1 - y0 > kMaxDim) return false;
     const bool scaled = !P::unscaled(b);
-    const abi::PipeFilter filter = zs || !scaled ? abi::PipeFilter::kNearest : b.filter;
+    const abi::PipeFilter filter = !scaled ? abi::PipeFilter::kNearest : b.filter;
     // GL source positions are multiples of 1 / (2 * extent): a quarter of that keeps edge ties on the upper texel
     // (floor) against float rounding, and moves no other sample across an edge
     if (filter == abi::PipeFilter::kNearest) {
         c0[2] += 0.25f / static_cast<float>(b.dst[2] > b.dst[0] ? b.dst[2] - b.dst[0] : b.dst[0] - b.dst[2]);
         c0[3] += 0.25f / static_cast<float>(b.dst[3] > b.dst[1] ? b.dst[3] - b.dst[1] : b.dst[1] - b.dst[3]);
     }
-    if (zs && dst.fmt != src.fmt) return zs_convert(self, dst, {x0, y0, x1 - x0, y1 - y0}, src, c0, cmask);
+    if (zs && dst.fmt != src.fmt) return zs_convert(self, dst, {x0, y0, x1 - x0, y1 - y0}, src, c0, cmask, filter);
     return blit_draw(self, dst, {x0, y0, x1 - x0, y1 - y0}, src, c0, filter, cmask);
 }
 
@@ -3839,34 +3845,6 @@ bool tex_slice(const Device& d, const P::Texture& t, uint32_t level, uint32_t la
     return true;
 }
 
-// Byte offset of (xb bytes, y) in a block-linear slice: GOBs of 64 bytes x 4 rows, stacked 1 << ty high per block
-inline uint64_t bl_byte(uint32_t xb, uint32_t y, uint32_t pitch, uint32_t tile) {
-    const uint32_t ty = tile >> 4 & 0xf, bh = 4u << ty;
-    return (uint64_t{y / bh} * (pitch / 64) + xb / 64) * (256u << ty) + (y % bh) / 4 * 256 + (y % 4) * 64 + xb % 64;
-}
-
-// Small writes to a level nothing on the GPU still accesses: CPU stores in GOB order through BAR1 (as pipe_write)
-bool tex_write_bar1(Device& d, const BlSlice& o, uint64_t vram, uint32_t xb, uint32_t y, uint32_t row, uint32_t h,
-                    const uint8_t* src) {
-    volatile uint8_t* base = d.bar1 + vram + o.off;
-    for (uint32_t r = 0; r < h; ++r, src += row)
-        for (uint32_t i = 0; i < row;) {
-            const uint32_t x = xb + i, n = 64 - x % 64 < row - i ? 64 - x % 64 : row - i;
-            volatile uint8_t* p = base + bl_byte(x, y + r, o.pitch, o.tile);
-            uint32_t k = 0;
-            for (; k + 4 <= n && !(x & 3); k += 4) {
-                uint32_t w;
-                __builtin_memcpy(&w, src + i + k, 4);
-                *reinterpret_cast<volatile uint32_t*>(p + k) = w;
-            }
-            for (; k < n; ++k) p[k] = src[i + k];
-            i += n;
-        }
-    ++d.stage.stats.tex_bar1;
-    ctx(d).mem_dirty = true;
-    return true;
-}
-
 // Rows staged in the streaming ring, then copied by the 2D engine into the block-linear slice (as mip_chain).
 bool pipe_tex_write(FbDev* self, const P::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y,
                     uint32_t w, uint32_t h, const void* data) {
@@ -3882,12 +3860,6 @@ bool pipe_tex_write(FbDev* self, const P::Texture& t, uint32_t level, uint32_t l
     const auto* src = static_cast<const uint8_t*>(data);
     // depth goes on M2MF, the 2D engine traps in ZF32_X24S8 pages (zeta_m2mf)
     const bool zeta = zeta_fmt(t.fmt) != kZetaFmtNone;
-    const uint64_t vram = d.scanout_vram + t.mem.vram;
-    if (d.tex_bar1 && !zeta && uint64_t{row} * h < kBar1Max) {
-        busy_prune(d, true);
-        if (d.cpu_visible(vram, t.mem.size) && !busy_hit(d, vram, t.mem.size, false))
-            return tex_write_bar1(d, o, vram, x * bpp, y, row, h, src);
-    }
     auto rows_in = [&](uint64_t from, uint32_t done, uint32_t n) {
         Pb pb(d, zeta ? 4 + m2mf_tiled_words(n) : kCopyWords);
         if (!pb.ok()) return false;
@@ -4143,7 +4115,6 @@ void pipe_hook(Device& d) {
     // "set tiling 0" keeps new textures other than 3D ones pitch, for comparisons
     b.hw_set = [](FbDev* self, const char* key, size_t len, uint32_t value) {
         if (len == 6 && !__builtin_memcmp(key, "tiling", 6)) return dev(self).tiling = value != 0, true;
-        if (len == 8 && !__builtin_memcmp(key, "tex_bar1", 8)) return dev(self).tex_bar1 = value != 0, true;
         return false;
     };
     b.pipe_query_create = query_create;

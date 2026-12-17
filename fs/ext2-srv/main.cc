@@ -97,7 +97,7 @@ bool blk_write_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, char* 
     constexpr uint32_t kWriteOff = kSectorBounceOff + 512u;
     for (size_t i = 0; i < 512; ++i) shm_buf[kWriteOff + i] = static_cast<char>(in[i]);
     abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(blk_fd), 0, 512, 0, 301);
-    wr.flags = abi::kSqeFlagShm;
+    wr.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply; // the answer tells of errors, and that the buffer is free
     wr.aux[0] = shm_id;
     wr.offset = kWriteOff;
     wr.aux[1] = static_cast<uint64_t>(g_ext2_base_sector + part_sector) << 9;
@@ -109,8 +109,7 @@ bool blk_write_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, char* 
     sync.flags = abi::kSqeFlagShm;
     sync.aux[0] = shm_id;
     sync.offset = 0;
-    while (usr::ring_call(ring, sync) == abi::kErrAgain) {}
-    return true;
+    return usr::call_service(ring, sync) >= 0;
 }
 
 struct Ext2Fs {
@@ -189,7 +188,7 @@ struct Ext2Fs {
         }
         abi::Sqe sq = usr::make_sqe(is_write ? abi::OpCode::kWrite : abi::OpCode::kRead,
                                     static_cast<uint32_t>(blk_fd), 0, block_size, 0, is_write ? 301 : 300);
-        sq.flags = abi::kSqeFlagShm;
+        sq.flags = abi::kSqeFlagShm | (is_write ? abi::kSqeFlagWaitReply : 0u);
         sq.aux[0] = shm_id;
         sq.offset = kBlockBounceOff;
         sq.aux[1] = static_cast<uint64_t>(g_ext2_base_sector + start_sec) << 9;
@@ -201,7 +200,7 @@ struct Ext2Fs {
             sync.flags = abi::kSqeFlagShm;
             sync.aux[0] = shm_id;
             sync.offset = 0;
-            while (usr::ring_call(*ring, sync) == abi::kErrAgain) {}
+            if (usr::call_service(*ring, sync) < 0) return false;
         } else {
             for (size_t i = 0; i < block_size; ++i) buf[i] = bounce[i];
         }
@@ -216,7 +215,7 @@ struct Ext2Fs {
             return blk_cache.slot_data(s);
         }
         s = blk_cache.insert_or_acquire(blk, [&](uint64_t old_blk, uint8_t* old_data) {
-            blk_io_direct(true, static_cast<uint32_t>(old_blk), old_data);
+            return blk_io_direct(true, static_cast<uint32_t>(old_blk), old_data);
         });
         if (s == usr::kCacheNil) return nullptr;
         uint8_t* data = blk_cache.slot_data(s);
@@ -262,7 +261,7 @@ struct Ext2Fs {
         if (n > 1 && blk_read_run(phys, n)) {
             for (uint32_t i = 0; i < n; ++i) {
                 const uint32_t s = blk_cache.insert_or_acquire(phys + i, [&](uint64_t old_blk, uint8_t* old_data) {
-                    blk_io_direct(true, static_cast<uint32_t>(old_blk), old_data);
+                    return blk_io_direct(true, static_cast<uint32_t>(old_blk), old_data);
                 });
                 if (s == usr::kCacheNil) break;
                 __builtin_memcpy(blk_cache.slot_data(s), run_buf + static_cast<size_t>(i) * block_size, block_size);
@@ -275,7 +274,7 @@ struct Ext2Fs {
         if (!blk_cache.ready()) return nullptr;
         bool existed = false;
         const uint32_t s = blk_cache.insert_or_acquire(blk, [&](uint64_t old_blk, uint8_t* old_data) {
-            blk_io_direct(true, static_cast<uint32_t>(old_blk), old_data);
+            return blk_io_direct(true, static_cast<uint32_t>(old_blk), old_data);
         }, &existed);
         if (s == usr::kCacheNil) return nullptr;
         uint8_t* data = blk_cache.slot_data(s);
@@ -1165,18 +1164,16 @@ struct Ext2Fs {
     }
 
     bool fsync_all() {
-        if (sb_gd_dirty) {
-            flush_super_and_gd();
-        }
-        blk_cache.flush_all([&](uint64_t blk, uint8_t* data) {
-            blk_io_direct(true, static_cast<uint32_t>(blk), data);
-        });
+        bool ok = !sb_gd_dirty || flush_super_and_gd();
+        if (!blk_cache.flush_all([&](uint64_t blk, uint8_t* data) {
+                return blk_io_direct(true, static_cast<uint32_t>(blk), data);
+            })) ok = false;
         if (!g_use_mem_disk) {
             abi::Sqe sync = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(blk_fd), 0, 0, 0, 302);
             sync.aux[1] = 0;
-            while (usr::ring_call(*ring, sync) == abi::kErrAgain) {}
+            if (usr::call_service(*ring, sync) < 0) ok = false;
         }
-        return true;
+        return ok;
     }
 
     bool resolve_parent(const char* rel, size_t rlen, uint32_t* parent_ino,
@@ -1467,6 +1464,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     // Prefer MBR-discovered partition /dev/blk0p2 (zero hardcoded LBA!); fall back to /dev/blk0.
     // Exclusive: the mounted partition is refused to mkfs; whole disk only when no partition table exists
     constexpr uint32_t kDevFlags = abi::kOpenRead | abi::kOpenWrite | abi::kOpenExclusive;
+    // blk-srv serves the partition list last: before that a missing partition may just not be there yet (USB disks).
+    int32_t list = -1;
+    while ((list = usr::p9_open(ring, "/dev/blk0.parts", abi::kOpenRead)) < 0) usr::sleep_ms(ring, 10u);
+    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(list), 0, 0, 0, 0));
     int32_t blk_fd = usr::p9_open(ring, "/dev/blk0p2", kDevFlags);
     if (blk_fd >= 0) {
         g_ext2_base_sector = 0u;
@@ -1747,8 +1748,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 bool ok_ctl = false;
                 bool custom_resp = false;
                 bool perm_denied = false;
+                bool io_error = false;
                 if (clen >= 4 && cmd[0] == 's' && cmd[1] == 'y' && cmd[2] == 'n' && cmd[3] == 'c') {
                     ok_ctl = fs.fsync_all();
+                    io_error = !ok_ctl;
                 } else if (clen > 9 && __builtin_memcmp(cmd, "readlink ", 9) == 0) {
                     const uint32_t ino = fs.resolve_path(cmd + 9, clen - 9, false);
                     uint8_t raw[128];
@@ -1946,6 +1949,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     g_ctl_resp[4] = '\0';
                 }
                 reply_status = perm_denied ? abi::kErrPerm
+                             : io_error    ? abi::kErrIo
                              : ok_ctl      ? static_cast<int32_t>(msg.len)
                                            : abi::kErrInval;
             } else if (!g_fids.open(fid)) {

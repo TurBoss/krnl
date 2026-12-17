@@ -3,6 +3,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "scsi/scsi.h"
+#include "common/klog.h"
+#include "common/mem.h"
+#include "common/vec.h"
 
 namespace blk::scsi {
 namespace {
@@ -12,79 +15,112 @@ struct ScsiDiskDev {
     ScsiHba* hba = nullptr;
     uint8_t  target = 0;
     uint8_t  lun = 0;
-    uint32_t block_size = 512u;
     uint64_t sectors = 0;
+    usr::Vec<ScsiCmd> cmds{}; // one per command of the queue
 };
 
-ScsiDiskDev g_scsi_disk{};
+constexpr uint8_t kSenseNotReady = 0x02u;
+constexpr uint8_t kAscNotReady   = 0x04u;
+constexpr uint8_t kAscNoMedium   = 0x3Au;
 
-bool scsi_exec_retry(ScsiHba* hba, abi::IoRing& ring, uint8_t target, uint8_t lun,
-                     const uint8_t* cdb, uint8_t cdb_len, ScsiDir dir, void* buf, uint32_t len) {
+struct Sense {
+    uint8_t key, asc, ascq;
+};
+
+Sense parse_sense(const uint8_t* s) {
+    const uint8_t code = s[0] & 0x7Fu;
+    if (code == 0x70u || code == 0x71u) return Sense{static_cast<uint8_t>(s[2] & 0xFu), s[12], s[13]};
+    if (code == 0x72u || code == 0x73u) return Sense{static_cast<uint8_t>(s[1] & 0xFu), s[2], s[3]};
+    return Sense{0u, 0u, 0u};
+}
+
+ScsiCmd make_cmd(const uint8_t* cdb, uint8_t cdb_len, ScsiDir dir, void* buf, uint32_t len) {
+    ScsiCmd c{};
+    __builtin_memcpy(c.cdb, cdb, cdb_len);
+    c.cdb_len = cdb_len;
+    c.dir = dir;
+    c.buf = buf;
+    c.len = len;
+    c.status = 0xFFu;
+    return c;
+}
+
+ScsiCmd make_rw(bool is_write, uint64_t lba, uint32_t count, void* buf) {
+    uint8_t cdb[16]{};
+    const bool large = lba + count > 0x100000000ull;
+    cdb[0] = large ? (is_write ? kScsiOpWrite16 : kScsiOpRead16) : (is_write ? kScsiOpWrite10 : kScsiOpRead10);
+    if (large) {
+        abi::wr_be64(cdb + 2, lba);
+        abi::wr_be32(cdb + 10, count);
+    } else {
+        abi::wr_be32(cdb + 2, static_cast<uint32_t>(lba));
+        abi::wr_be16(cdb + 7, static_cast<uint16_t>(count));
+    }
+    return make_cmd(cdb, large ? 16u : 10u, is_write ? ScsiDir::kOut : ScsiDir::kIn, buf, count * 512u);
+}
+
+// Runs a command, again after a check condition (a reset or a new medium) or when a reset has aborted it.
+bool scsi_exec(ScsiHba* hba, abi::IoRing& ring, uint8_t target, uint8_t lun, ScsiCmd& c) {
     for (int tries = 0; tries < 3; ++tries) {
-        uint8_t status = 0xFFu;
-        if (hba->exec_cdb(hba, ring, target, lun, cdb, cdb_len, dir, buf, len, &status) &&
-            status == kScsiStatusGood) {
+        c.status = 0xFFu;
+        c.moved = 0u;
+        __builtin_memset(c.sense, 0, sizeof(c.sense));
+        if (hba->exec_queue) {
+            hba->exec_queue(hba, ring, target, lun, &c, 1u);
+            if (c.status == kScsiStatusGood) return true;
+            if (c.status != kScsiStatusCheckCondition && c.status != kScsiStatusTaskAborted) return false;
+            continue;
+        }
+        if (hba->exec_cdb(hba, ring, target, lun, c.cdb, c.cdb_len, c.dir, c.buf, c.len, &c.status) &&
+            c.status == kScsiStatusGood) {
+            c.moved = c.len;
             return true;
         }
-        if (status == kScsiStatusCheckCondition) {
-            // Clear Unit Attention via REQUEST SENSE (18 bytes) and retry
-            uint8_t sense_cdb[6] = {kScsiOpRequestSense, 0u, 0u, 0u, 18u, 0u};
-            uint8_t sense_buf[18]{};
-            uint8_t st2 = 0xFFu;
-            (void)hba->exec_cdb(hba, ring, target, lun, sense_cdb, 6u, ScsiDir::kIn, sense_buf, 18u, &st2);
-        } else {
-            return false;
-        }
+        if (c.status != kScsiStatusCheckCondition) return false;
+        uint8_t sense_cdb[6] = {kScsiOpRequestSense, 0u, 0u, 0u, 18u, 0u};
+        uint8_t st2 = 0xFFu;
+        (void)hba->exec_cdb(hba, ring, target, lun, sense_cdb, 6u, ScsiDir::kIn, c.sense, 18u, &st2);
     }
     return false;
 }
 
-bool scsi_read_sector(BlkDev* self, abi::IoRing& ring, uint64_t sector, char* out_buf, size_t len) {
-    auto* d = reinterpret_cast<ScsiDiskDev*>(self);
-    if (!d->hba || !out_buf || len < 512u || (len & 511u) != 0 || (len / 512u) > 0xFFFFu || sector > 0xFFFFFFFFULL) {
+bool in_range(const ScsiDiskDev* d, uint64_t sector, uint32_t count) {
+    if (sector + count > 0x100000000ull && !d->hba->cdb16) return false;
+    return !d->sectors || (sector < d->sectors && count <= d->sectors - sector);
+}
+
+bool scsi_rw(ScsiDiskDev* d, abi::IoRing& ring, bool is_write, uint64_t sector, char* buf, size_t len) {
+    if (!d->hba || !buf || len < 512u || (len & 511u) != 0 || (len / 512u) > 0xFFFFu || !in_range(d, sector, static_cast<uint32_t>(len / 512u))) {
         return false;
     }
-    const uint16_t cnt = static_cast<uint16_t>(len / 512u);
-    if (d->sectors > 0 && (sector >= d->sectors || cnt > d->sectors - sector)) return false;
+    const uint32_t total = static_cast<uint32_t>(len);
+    if (!d->hba->exec_queue) {
+        ScsiCmd c = make_rw(is_write, sector, total / 512u, buf);
+        return scsi_exec(d->hba, ring, d->target, d->lun, c);
+    }
+    for (uint32_t off = 0; off < total;) {
+        size_t n = 0;
+        for (; n < d->cmds.size() && off < total; ++n) {
+            const uint32_t chunk = total - off < d->hba->max_cmd_bytes ? total - off : d->hba->max_cmd_bytes;
+            d->cmds[n] = make_rw(is_write, sector + off / 512u, chunk / 512u, buf + off);
+            off += chunk;
+        }
+        d->hba->exec_queue(d->hba, ring, d->target, d->lun, d->cmds.data(), n);
+        for (size_t i = 0; i < n; ++i) {
+            ScsiCmd& c = d->cmds[i];
+            if (c.status == kScsiStatusGood && c.moved == c.len) continue;
+            if (!scsi_exec(d->hba, ring, d->target, d->lun, c) || c.moved != c.len) return false;
+        }
+    }
+    return true;
+}
 
-    const uint32_t lba = static_cast<uint32_t>(sector);
-    uint8_t cdb[10] = {
-        kScsiOpRead10, 0u,
-        static_cast<uint8_t>((lba >> 24) & 0xFFu),
-        static_cast<uint8_t>((lba >> 16) & 0xFFu),
-        static_cast<uint8_t>((lba >> 8) & 0xFFu),
-        static_cast<uint8_t>(lba & 0xFFu),
-        0u,
-        static_cast<uint8_t>((cnt >> 8) & 0xFFu),
-        static_cast<uint8_t>(cnt & 0xFFu),
-        0u,
-    };
-    return scsi_exec_retry(d->hba, ring, d->target, d->lun, cdb, 10u, ScsiDir::kIn, out_buf,
-                           static_cast<uint32_t>(cnt) * 512u);
+bool scsi_read_sector(BlkDev* self, abi::IoRing& ring, uint64_t sector, char* out_buf, size_t len) {
+    return scsi_rw(reinterpret_cast<ScsiDiskDev*>(self), ring, false, sector, out_buf, len);
 }
 
 bool scsi_write_sector(BlkDev* self, abi::IoRing& ring, uint64_t sector, const char* in_buf, size_t len) {
-    auto* d = reinterpret_cast<ScsiDiskDev*>(self);
-    if (!d->hba || !in_buf || len < 512u || (len & 511u) != 0 || (len / 512u) > 0xFFFFu || sector > 0xFFFFFFFFULL) {
-        return false;
-    }
-    const uint16_t cnt = static_cast<uint16_t>(len / 512u);
-    if (d->sectors > 0 && (sector >= d->sectors || cnt > d->sectors - sector)) return false;
-
-    const uint32_t lba = static_cast<uint32_t>(sector);
-    uint8_t cdb[10] = {
-        kScsiOpWrite10, 0u,
-        static_cast<uint8_t>((lba >> 24) & 0xFFu),
-        static_cast<uint8_t>((lba >> 16) & 0xFFu),
-        static_cast<uint8_t>((lba >> 8) & 0xFFu),
-        static_cast<uint8_t>(lba & 0xFFu),
-        0u,
-        static_cast<uint8_t>((cnt >> 8) & 0xFFu),
-        static_cast<uint8_t>(cnt & 0xFFu),
-        0u,
-    };
-    return scsi_exec_retry(d->hba, ring, d->target, d->lun, cdb, 10u, ScsiDir::kOut,
-                           const_cast<char*>(in_buf), static_cast<uint32_t>(cnt) * 512u);
+    return scsi_rw(reinterpret_cast<ScsiDiskDev*>(self), ring, true, sector, const_cast<char*>(in_buf), len);
 }
 
 bool scsi_exec_sg_retry(ScsiHba* hba, abi::IoRing& ring, uint8_t target, uint8_t lun,
@@ -131,22 +167,10 @@ bool scsi_io_direct_sg(BlkDev* self, abi::IoRing& ring, bool is_write, uint64_t 
     const uint32_t cnt32 = total_bytes >> 9;
     if (cnt32 == 0u || cnt32 > 0xFFFFu) return false;
     const uint16_t cnt = static_cast<uint16_t>(cnt32);
-    if (d->sectors > 0 && (sector >= d->sectors || cnt > d->sectors - sector)) return false;
+    if (!in_range(d, sector, cnt)) return false;
 
-    const uint32_t lba = static_cast<uint32_t>(sector);
-    uint8_t cdb[10] = {
-        is_write ? kScsiOpWrite10 : kScsiOpRead10, 0u,
-        static_cast<uint8_t>((lba >> 24) & 0xFFu),
-        static_cast<uint8_t>((lba >> 16) & 0xFFu),
-        static_cast<uint8_t>((lba >> 8) & 0xFFu),
-        static_cast<uint8_t>(lba & 0xFFu),
-        0u,
-        static_cast<uint8_t>((cnt >> 8) & 0xFFu),
-        static_cast<uint8_t>(cnt & 0xFFu),
-        0u,
-    };
-    return scsi_exec_sg_retry(d->hba, ring, d->target, d->lun, cdb, 10u,
-                              is_write ? ScsiDir::kOut : ScsiDir::kIn, segs, seg_count);
+    const ScsiCmd c = make_rw(is_write, sector, cnt, nullptr);
+    return scsi_exec_sg_retry(d->hba, ring, d->target, d->lun, c.cdb, c.cdb_len, c.dir, segs, seg_count);
 }
 
 bool scsi_io_direct_batch(BlkDev* self, abi::IoRing& ring, const DirectReq* reqs, size_t count) {
@@ -161,63 +185,91 @@ bool scsi_io_direct_batch(BlkDev* self, abi::IoRing& ring, const DirectReq* reqs
     return all_ok;
 }
 
+// Waits for a unit that is getting ready, for a drive until its disks turn. False if it has no medium.
+bool wait_ready(ScsiHba* hba, abi::IoRing& ring, uint8_t target) {
+    constexpr uint32_t kReadyMs = 30000u, kStepMs = 100u;
+    bool started = false;
+    for (uint32_t ms = 0;; ms += kStepMs) {
+        const uint8_t ready[6] = {kScsiOpTestUnitReady, 0u, 0u, 0u, 0u, 0u};
+        ScsiCmd c = make_cmd(ready, 6u, ScsiDir::kNone, nullptr, 0u);
+        if (scsi_exec(hba, ring, target, 0u, c)) return true;
+        const Sense s = parse_sense(c.sense);
+        if (s.asc == kAscNoMedium) return false;
+        if (s.key != kSenseNotReady || s.asc != kAscNotReady || ms >= kReadyMs) return true; // READ CAPACITY decides
+        if (s.ascq == 0x02u && !started) { // initializing command required
+            const uint8_t start[6] = {kScsiOpStartStopUnit, 1u, 0u, 0u, 1u, 0u};
+            c = make_cmd(start, 6u, ScsiDir::kNone, nullptr, 0u);
+            (void)scsi_exec(hba, ring, target, 0u, c);
+            started = true;
+        } else if (s.ascq != 0x01u && !started) {
+            return true;
+        }
+        usr::sleep_ms(ring, kStepMs);
+        if (ms % 1000u == 0u) usr::still_working(ring);
+    }
+}
+
+bool read_capacity(ScsiHba* hba, abi::IoRing& ring, uint8_t target, uint64_t* sectors, uint32_t* block) {
+    uint8_t cap[32]{};
+    const uint8_t cdb10[10] = {kScsiOpReadCapacity10};
+    ScsiCmd c = make_cmd(cdb10, 10u, ScsiDir::kIn, cap, 8u);
+    if (!scsi_exec(hba, ring, target, 0u, c) || c.moved < 8u) return false;
+    const uint32_t last = abi::rd_be32(cap);
+    *block = abi::rd_be32(cap + 4);
+    *sectors = static_cast<uint64_t>(last) + 1u;
+    if (last != 0xFFFFFFFFu || !hba->cdb16) return true;
+    uint8_t cdb16[16] = {kScsiOpServiceIn16, kScsiSaReadCapacity16};
+    cdb16[13] = sizeof(cap);
+    c = make_cmd(cdb16, 16u, ScsiDir::kIn, cap, sizeof(cap));
+    if (!scsi_exec(hba, ring, target, 0u, c) || c.moved < 12u) return false;
+    *sectors = abi::rd_be64(cap) + 1u;
+    *block = abi::rd_be32(cap + 8);
+    return true;
+}
+
 } // namespace
 
 BlkDev* attach_scsi_disk(ScsiHba* hba, abi::IoRing& ring) {
-    if (!hba || !hba->exec_cdb) return nullptr;
+    if (!hba || (!hba->exec_cdb && !hba->exec_queue)) return nullptr;
 
     for (uint8_t t = 0; t < hba->max_targets; ++t) {
         if (t == hba->host_id) continue;
 
-        // 1. INQUIRY (36 bytes)
-        uint8_t inq_cdb[6] = {kScsiOpInquiry, 0u, 0u, 0u, 36u, 0u};
+        const uint8_t inq_cdb[6] = {kScsiOpInquiry, 0u, 0u, 0u, 36u, 0u};
         uint8_t inq[36]{};
-        if (!scsi_exec_retry(hba, ring, t, 0u, inq_cdb, 6u, ScsiDir::kIn, inq, sizeof(inq))) {
-            continue;
-        }
+        ScsiCmd c = make_cmd(inq_cdb, 6u, ScsiDir::kIn, inq, sizeof(inq));
+        if (!scsi_exec(hba, ring, t, 0u, c) || !c.moved) continue;
         // Peripheral Device Type 0x00 = Direct-Access Block Device (disk)
         const uint8_t pdt = inq[0] & 0x1Fu;
         const uint8_t qual = (inq[0] >> 5) & 0x07u;
         if (qual != 0u || pdt != 0x00u) continue;
 
-        // 2. TEST UNIT READY (clears initial Unit Attention)
-        uint8_t tur_cdb[6] = {kScsiOpTestUnitReady, 0u, 0u, 0u, 0u, 0u};
-        (void)scsi_exec_retry(hba, ring, t, 0u, tur_cdb, 6u, ScsiDir::kNone, nullptr, 0u);
-
-        // 3. READ CAPACITY(10) (8 bytes: big-endian last_lba, block_len)
-        uint8_t cap_cdb[10] = {kScsiOpReadCapacity10, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
-        uint8_t cap[8]{};
         uint64_t sectors = 0;
-        uint32_t bsz = 512u;
-        if (scsi_exec_retry(hba, ring, t, 0u, cap_cdb, 10u, ScsiDir::kIn, cap, sizeof(cap))) {
-            const uint32_t last_lba = (static_cast<uint32_t>(cap[0]) << 24) |
-                                      (static_cast<uint32_t>(cap[1]) << 16) |
-                                      (static_cast<uint32_t>(cap[2]) << 8) |
-                                      static_cast<uint32_t>(cap[3]);
-            bsz = (static_cast<uint32_t>(cap[4]) << 24) |
-                  (static_cast<uint32_t>(cap[5]) << 16) |
-                  (static_cast<uint32_t>(cap[6]) << 8) |
-                  static_cast<uint32_t>(cap[7]);
-            if (bsz == 0u) bsz = 512u;
-            sectors = static_cast<uint64_t>(last_lba) + 1ULL;
+        uint32_t block = 0;
+        if (!wait_ready(hba, ring, t) || !read_capacity(hba, ring, t, &sectors, &block)) continue;
+        if (block && block != 512u) { // the block layer addresses 512-byte sectors
+            usr::KlogLine(ring).s(hba->name).s(": disk with sectors of ").u(block).s(" bytes is not supported");
+            continue;
         }
 
-        ScsiDiskDev& d = g_scsi_disk;
-        d = ScsiDiskDev{};
-        d.hba               = hba;
-        d.target            = t;
-        d.lun               = 0u;
-        d.block_size        = bsz;
-        d.sectors           = sectors;
-        d.base.name          = hba->name;
-        d.base.max_dma_bytes = hba->max_dma_bytes;
-        d.base.read_sector   = scsi_read_sector;
-        d.base.write_sector  = scsi_write_sector;
-        if (hba->exec_cdb_sg != nullptr) {
-            d.base.io_direct_sg    = scsi_io_direct_sg;
-            d.base.io_direct_batch = scsi_io_direct_batch;
+        auto* d = usr::make<ScsiDiskDev>();
+        if (!d || (hba->exec_queue && !d->cmds.resize(hba->queue_depth))) {
+            usr::destroy(d);
+            return nullptr;
         }
-        return &d.base;
+        d->hba                 = hba;
+        d->target              = t;
+        d->sectors             = sectors;
+        d->base.name           = hba->name;
+        d->base.max_dma_bytes  = hba->max_dma_bytes;
+        d->base.max_copy_bytes = hba->max_cmd_bytes * (hba->exec_queue ? hba->queue_depth : 1u);
+        d->base.read_sector    = scsi_read_sector;
+        d->base.write_sector   = scsi_write_sector;
+        if (hba->exec_cdb_sg != nullptr) {
+            d->base.io_direct_sg    = scsi_io_direct_sg;
+            d->base.io_direct_batch = scsi_io_direct_batch;
+        }
+        return &d->base;
     }
     return nullptr;
 }
