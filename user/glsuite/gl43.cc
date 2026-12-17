@@ -21,7 +21,7 @@ constexpr GLuint kAny = 0x5a5a5a5au; // an expected word that is not compared
 
 struct Words {
     explicit Words(size_t count) : n(count), w(static_cast<GLuint*>(calloc(count ? count : 1, 4))) {
-        if (!w) printf("  no memory for %u words\n", static_cast<unsigned>(count)), n = 0, g_ok = false;
+        if (!w) printf("  no memory for %u words\n", static_cast<unsigned>(count)), n = 0, g_ok = false, g_no_memory = true;
     }
     ~Words() { free(w); }
     Words(const Words&) = delete;
@@ -1556,17 +1556,17 @@ void gl43_tests(void (*check)(const char* name, bool ok), void (*skip)(const cha
             skip(t.name, missing);
             continue;
         }
-        g_ok = true;
+        g_ok = true, g_no_memory = false;
         GLuint vao, fb, tex;
         glGenVertexArrays(1, &vao), glBindVertexArray(vao);
         glGenTextures(1, &tex), glBindTexture(GL_TEXTURE_2D, tex), glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, kN, kN, 0, GL_RGBA, GL_FLOAT, nullptr), glBindTexture(GL_TEXTURE_2D, 0);
         glGenFramebuffers(1, &fb), glBindFramebuffer(GL_FRAMEBUFFER, fb), glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
         glViewport(0, 0, kN, kN);
         t.run();
-        if (const GLenum e = glGetError()) printf("  error %x\n", e), g_ok = false;
-        while (glGetError()) {}
+        while (const GLenum e = glGetError()) printf("  error %x\n", e), g_ok = false, g_no_memory |= e == GL_OUT_OF_MEMORY;
         glUseProgram(0), glBindFramebuffer(GL_FRAMEBUFFER, 0), glBindVertexArray(0);
         glDeleteFramebuffers(1, &fb), glDeleteTextures(1, &tex), glDeleteVertexArrays(1, &vao);
+        if (g_no_memory) printf("  no memory\n");
         check(t.name, g_ok);
     }
     if (gl32) glPopAttrib(), glViewport(vp[0], vp[1], vp[2], vp[3]);
