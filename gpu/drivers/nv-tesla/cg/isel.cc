@@ -665,8 +665,17 @@ private:
         }
         if (sat) sat_to(d, vr(t));
     }
+    // Commutative multiply operands: registers and zero ($r63) take the A slot, c[] the B slot, immediates go to a
+    // register in A (Mesa nv50 lowering puts c[] in src1 the same way)
+    static void mul_order(Val& a, Val& b) {
+        auto rank = [](const Val& v) { return v.k == kVReg || v.k == kZero ? 0 : v.k == kImm ? 1 : 2; };
+        if (rank(b) < rank(a)) {
+            const Val t = a;
+            a = b, b = t;
+        }
+    }
     void op_fmul(uint32_t d, Val a, Val b, bool sat) {
-        if (a.k != kVReg && b.k == kVReg) {
+        if ((a.k != kVReg && b.k == kVReg) || (a.k == kCb && b.k == kZero)) {
             const Val t = a;
             a = b, b = t;
         }
@@ -688,10 +697,7 @@ private:
         if (sat) sat_to(d, vr(t));
     }
     void op_fmad(uint32_t d, Val a, Val b, Val c, bool sat) {
-        if (a.k != kVReg && b.k == kVReg) {
-            const Val t = a;
-            a = b, b = t;
-        }
+        mul_order(a, b);
         if (a.abs) a = fmods(a);
         if (a.k != kVReg && a.k != kZero) a = reg(a, true);
         if (b.abs) b = fmods(b);
