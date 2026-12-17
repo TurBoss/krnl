@@ -7,6 +7,7 @@
 #include "abi/endian.h"
 #include "core/pipe.h"
 #include "core/shader/fmath.h"
+#include "core/shader/vec.h"
 
 namespace gpu::sw {
 
@@ -24,6 +25,10 @@ inline uint32_t ld32(const uint8_t* p) {
     uint32_t v;
     __builtin_memcpy(&v, p, 4);
     return abi::le32_to_cpu(v);
+}
+inline VU le32(VU v) {
+    if constexpr (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__) v = v >> 24 | (v >> 8 & 0xff00u) | (v << 8 & 0xff0000u) | v << 24;
+    return v;
 }
 inline float ldf(const uint8_t* p) { return fmath::from_bits(ld32(p)); }
 inline void st16(uint8_t* p, uint16_t v) {
@@ -133,7 +138,23 @@ inline uint32_t unorm(float f, uint32_t max) {
     return static_cast<uint32_t>((static_cast<uint64_t>((u & 0x7fffffu) | 0x800000u) * max + (1ull << (sh - 1))) >> sh);
 #endif
 }
+inline VU unorm(VF f, uint32_t max) {
+#ifdef __SSE2__
+    typedef double VD __attribute__((vector_size(32)));
+    const VD d = __builtin_convertvector(vsat(f), VD) * static_cast<double>(max) + 0.5;
+    return reinterpret_cast<VU>(__builtin_convertvector(d, VI));
+#else
+    return {unorm(f[0], max), unorm(f[1], max), unorm(f[2], max), unorm(f[3], max)};
+#endif
+}
 inline uint32_t unorm24(float f) { return unorm(f, 16777215u); }
+
+// Channels of four 8-bit unorm components at bit `shift` of words, as un8
+inline VF un8(VU w, uint32_t shift) { return __builtin_convertvector(reinterpret_cast<VI>((w >> shift) & 255u), VF) / splat(255.0f); }
+
+// Formats of four 8-bit unorm channels, moved as 32-bit words; red at bit kWordRed, blue at 16 - kWordRed
+template <PipeFmt F> constexpr bool kWord8 = F == PipeFmt::kB8G8R8A8Unorm || F == PipeFmt::kR8G8B8A8Unorm;
+template <PipeFmt F> constexpr uint32_t kWordRed = F == PipeFmt::kB8G8R8A8Unorm ? 16 : 0;
 
 // Color render target formats (also sampled); missing components read as 0, alpha as 1.
 template <PipeFmt F> struct Px;
