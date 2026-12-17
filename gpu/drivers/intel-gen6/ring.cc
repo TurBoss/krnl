@@ -14,7 +14,7 @@ constexpr uint32_t kGap = 128;            // between tail and head
 constexpr uint32_t kMaxCommand = kRingBytes / 8, kMaxUnfenced = kRingBytes / 4;
 using intel::kHangLookUs;
 constexpr uint32_t kFenceRepeats = 32;    // Gen7 may announce a flush before its write landed (GEN7_XCS_WA)
-constexpr uint32_t kFenceDwords = 3 + kFenceRepeats * 3 + 4 + 2;
+constexpr uint32_t kFenceDwords = 3 + kFenceRepeats * 3 + 4 + 2 + kPipeControlDwords;
 constexpr uint32_t kInvalidateDwords = 3 * kPipeControlDwords;
 
 uint32_t rd(const Engine& e, uint32_t r) { return e.d->rd(e.base + r); }
@@ -106,6 +106,7 @@ void emit_fence(Engine& e) {
     (void)e.marks.push({e.seqno, e.tail}); // without memory for it a later one counts
     if (e.render) {
         if (e.d->snb()) emit_before_flush(e);
+        if (e.d->irq.trace) pipe_control(e, reg::kPcCsStall | reg::kPcFlush | reg::kPcWriteTimestamp | reg::kPcGtt, static_cast<uint32_t>(e.hws.gtt) + kHwsStamp);
         pipe_control(e, reg::kPcCsStall | reg::kPcFlush | reg::kPcWrite | reg::kPcGtt, static_cast<uint32_t>(e.hws.gtt) + kHwsSeqno, e.seqno);
         ring_emit(e, reg::kMiUserInterrupt);
         return;
@@ -250,8 +251,14 @@ bool engine_wait(Engine& e, uint32_t seqno) {
         if (e.d->irq.on) return irq_sleep(e, seqno, kHangLookUs);
         return e.d->wait_for([&] { return seqno_passed(e, seqno) || e.d->sys.stopping(); }, kHangLookUs);
     };
+    const bool timed = e.d->irq.trace && e.render && !seqno_passed(e, seqno);
     while (!wait())
         if (e.watch.look(*e.d, e.base, e.render, seqno_done(e))) return recover(e);
+    if (timed && seqno_done(e) == seqno) {
+        Irq& irq = e.d->irq;
+        const uint32_t late = e.d->rd(reg::kRcsTimestamp) - abi::le32_to_cpu(*reinterpret_cast<volatile uint32_t*>(e.hws.cpu + kHwsStamp));
+        ++irq.waits, irq.late += late, irq.latest = late > irq.latest ? late : irq.latest;
+    }
     return seqno_passed(e, seqno);
 }
 
