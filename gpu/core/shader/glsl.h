@@ -103,6 +103,7 @@ struct Options {
     uint32_t max_control_texture_units = 16, max_eval_texture_units = 16;
     bool gpu_shader5 = false; // GL_ARB_gpu_shader5
     uint32_t max_geometry_invocations = 32, max_vertex_streams = 4;
+    uint32_t max_subroutines = 256, max_subroutine_locations = 1024; // GL_ARB_shader_subroutine, per stage
     bool tex_offsets = false; // the driver takes constant texel offsets in ir::Inst::offset (else coordinate shifts)
     // Writable memory. Per-stage limits are indexed by Stage.
     // GL_ARB_shader_storage_buffer_object, GL_ARB_shader_atomic_counters and _ops, GL_ARB_shader_image_load_store and _size
@@ -271,6 +272,23 @@ struct Uniform {
     bool unsized = false; // runtime-sized array of a storage block, counted as one element
     uint32_t top_size = 1, top_stride = 0; // storage blocks: the top-level array this member of its elements is in
     uint32_t image = kNoSlot; // first image index (element k uses image + k)
+    bool subroutine = false;  // holds subroutine indices, listed in Program::sub_uniforms
+};
+
+// GL_ARB_shader_subroutine: a function that subroutine uniforms of its stage may select
+struct Subroutine {
+    uint32_t name = 0, index = 0; // index: what the uniforms hold
+    uint8_t stage = 0;            // LinkStage
+};
+
+struct SubUniform {
+    uint32_t name = 0;
+    uint32_t uniform = 0;  // index into Program::uniforms
+    uint32_t location = 0; // of the first element, in a space of its own per stage
+    uint32_t array = 1;
+    uint32_t compat = 0, ncompat = 0; // indices of the subroutines that fit, in Program::sub_compat
+    uint8_t stage = 0;
+    bool is_array = false;
 };
 
 // What a uniform location refers to
@@ -428,6 +446,9 @@ struct Program {
     bool separable = false;
     Vec<IoVar> io_in, io_out;    // of a separable program: inputs of its first and outputs of its last stage
     Vec<Resource> inputs, outputs;
+    Vec<Subroutine> subroutines; // by stage and index
+    Vec<SubUniform> sub_uniforms; // by stage
+    Vec<uint32_t> sub_compat;
     Vec<char> log;               // NUL-terminated link log
     const char* str(uint32_t off) const { return strings.data() + off; }
 };
@@ -457,6 +478,12 @@ bool find_uniform(const Program& p, const char* name, size_t len, uint32_t& unif
 
 // The same for an input or output in Program::inputs or Program::outputs
 bool find_resource(const Program& p, const Vec<Resource>& list, const char* name, size_t len, uint32_t& resource, uint32_t& element);
+
+// The same for a subroutine uniform of a stage in Program::sub_uniforms
+bool find_sub_uniform(const Program& p, uint32_t stage, const char* name, size_t len, uint32_t& uniform, uint32_t& element);
+// Locations of subroutine uniforms and indices of subroutines in a stage, with unused ones below the highest
+uint32_t sub_locations(const Program& p, uint32_t stage);
+uint32_t sub_indices(const Program& p, uint32_t stage);
 
 // Resolves a glGetAttribLocation name; returns -1 if not active.
 int32_t find_attrib(const Program& p, const char* name, size_t len);

@@ -36,7 +36,7 @@ void attrib_pointer(GLuint index, GLint size, GLenum type, bool norm, bool integ
 
 void attrib_format(GlVertexAttrib* a, GLuint index, GLint size, GLenum type, bool norm, bool integer, GLuint rel) {
     if (index >= kMaxAttribs || rel >= kMaxVertexStride) return set_err(GL_INVALID_VALUE);
-    const uint32_t types = integer ? kArrAll & ~kArrFloats : kArrAll | kArrPacked | arr_type(GL_FIXED);
+    const uint32_t types = integer ? kArrAll & ~kArrFloats : kArrAll | kArrPacked | kArrPackedFloat | arr_type(GL_FIXED);
     if (!array_args(types, 1, 4, !integer, size, type, 0, nullptr)) return;
     if (size == GL_BGRA && !norm) return set_err(GL_INVALID_OPERATION);
     a[index].size = size, a[index].type = type, a[index].normalized = norm, a[index].integer = integer, a[index].rel = rel;

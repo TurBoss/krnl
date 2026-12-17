@@ -522,6 +522,7 @@ constexpr uint32_t kPipeFeat2FragmentStores = 1u << 7; // fragment shaders, with
 constexpr uint32_t kPipeFeat2VertexStores = 1u << 8;   // vertex, control, evaluation and geometry shaders
 constexpr uint32_t kPipeFeat2PipelineStats = 1u << 9;  // the statistics queries, PipeQueryType::kIaVertices to kCsInvocations
 constexpr uint32_t kPipeFeat2DepthBounds = 1u << 10;   // kPipeDsDepthBounds
+constexpr uint32_t kPipeFeat2MirrorClamp = 1u << 11;   // PipeWrap::kMirrorClampToEdge
 
 // Limits of the executing backend; 0 = no fixed limit. Point size and line width are f32 bits.
 struct PipeCaps {
@@ -736,7 +737,7 @@ struct DrmResetStatus {
     uint32_t reserved;
 };
 static_assert(sizeof(DrmResetStatus) == 24);
-constexpr uint32_t kResetGpuDown = 1u << 0; // a reset failed: the GPU executes nothing any more
+constexpr uint32_t kResetGpuDown = 1u << 0; // a reset failed, or this process caused too many: nothing of it runs any more
 // kPipeCopyTexBuffer flags: direction and the aspect of a packed depth/stencil texel (Z24S8: depth as 4 bytes with
 // the 24-bit value in the low bits, upper byte 0 when read and kept when written; stencil as 1 byte)
 constexpr uint32_t kPipeCopyToBuffer = 1u << 0;

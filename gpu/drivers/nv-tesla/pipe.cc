@@ -3453,7 +3453,8 @@ bool prims_report(Device& d, PipeCtx& c, const P::State& st, QSlot (&pq)[kCounte
     return true;
 }
 
-P::Query* query_create(FbDev*, abi::PipeQueryType type) {
+P::Query* query_create(FbDev*, abi::PipeQueryType type, uint32_t stream) {
+    if (stream) return nullptr;
     const int counter = counter_index(type);
     // a fence is a timestamp report after 2D and 3D serialize, its value unused
     const bool stamp = type == abi::PipeQueryType::kTimestamp || type == abi::PipeQueryType::kFence;

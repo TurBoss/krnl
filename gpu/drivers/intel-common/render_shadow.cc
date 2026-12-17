@@ -300,9 +300,12 @@ bool depth_supported(Device& d, const P::Surface& zs) {
 bool tex_supported(Device& d, const P::Texture& t) {
     if (fmt_tex(t.fmt) == kNoSurfaceFormat) return no(d, "texture format", pipe_ev(t.fmt));
     if (t.stencil && (!hw_caps(d).stencil_views || !P::fmt_has_stencil(t.fmt))) return no(d, "stencil view", pipe_ev(t.fmt));
-    if (t.target == abi::PipeTexTarget::kBuffer)
-        return (t.width && t.width <= kMaxTexelBuffer && !P::fmt_info(t.fmt).compressed && !(t.mem.vram % P::fmt_info(t.fmt).bytes)) ||
+    if (t.target == abi::PipeTexTarget::kBuffer) { // RGB32 starts at any component: sampler reads need no aligned base
+        const P::FmtInfo& i = P::fmt_info(t.fmt);
+        return (t.width && t.width <= kMaxTexelBuffer && !i.compressed && !(t.mem.vram % (P::fmt_is_texture(t.fmt) ? i.bytes : i.bytes / i.comps))) ||
                no(d, "buffer texture range", t.width);
+    }
+    if (!P::fmt_is_texture(t.fmt)) return no(d, "format of buffers only", pipe_ev(t.fmt));
     if (!t.width || !t.height || t.width > hw_caps(d).max_dim || t.height > hw_caps(d).max_dim) return no(d, "texture size");
     if (is_1d(t) && (P::fmt_info(t.fmt).compressed || t.height != 1)) return no(d, "compressed or tall 1D texture", pipe_ev(t.fmt));
     if ((t.target == abi::PipeTexTarget::kCube || t.target == abi::PipeTexTarget::kCubeArray) && P::view_layers(t) % 6)
@@ -357,7 +360,7 @@ Shadow* tiled_newer(Device& d, uint64_t vram, uint32_t pitch, uint32_t bytes) {
 }
 
 bool color_source(Device& d, const P::Surface& s, HwSurf& out) {
-    if (is_native(s)) return native_surface(d, s, ShadowKind::kColor, out);
+    if (is_native(s)) return native_source(d, s, out);
     out = rt_surf(d, s);
     Shadow* t = current_color(d, s.mem.vram, s.pitch, P::fmt_info(s.fmt).bytes);
     if (!t || s.width > t->width || s.height > t->height) return before_gpu_read(d, s.mem);

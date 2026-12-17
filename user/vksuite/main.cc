@@ -59,6 +59,7 @@ struct Ctx {
     VkPhysicalDeviceFeatures features{};
     VkFormat depth_fmt = VK_FORMAT_UNDEFINED, ds_fmt = VK_FORMAT_UNDEFINED;
     bool viewport_layer = false; // VK_EXT_shader_viewport_index_layer
+    bool mirror_clamp = false;   // VK_KHR_sampler_mirror_clamp_to_edge
 };
 Ctx C;
 
@@ -1182,6 +1183,74 @@ void test_texture() {
         vkDestroyPipelineLayout(C.dev, layout[i], nullptr);
         vkDestroyDescriptorSetLayout(C.dev, dsl[i], nullptr);
     }
+    vkDestroySampler(C.dev, smp, nullptr);
+    vkDestroyFramebuffer(C.dev, fb, nullptr);
+    vkDestroyRenderPass(C.dev, rp, nullptr);
+    free_image(rt);
+    free_image(tex);
+}
+
+// One mirrored copy of the texture at each side and its edge beyond (VK_KHR_sampler_mirror_clamp_to_edge)
+void test_mirror_clamp() {
+    g_test = "mirror-clamp-to-edge";
+    Img tex = make_checker();
+    Img rt = make_image(kColorFmt, W, H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    VkRenderPass rp = make_pass(1, VK_FORMAT_UNDEFINED);
+    VkFramebuffer fb = make_fb(rp, &rt.view, 1);
+    VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    sci.magFilter = sci.minFilter = VK_FILTER_NEAREST, sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE;
+    VkSampler smp = VK_NULL_HANDLE;
+    check_vk(vkCreateSampler(C.dev, &sci, nullptr, &smp), "vkCreateSampler");
+    const VkDescriptorSetLayoutBinding lb{1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, &smp};
+    VkDescriptorSetLayoutCreateInfo lci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    lci.bindingCount = 1, lci.pBindings = &lb;
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    vkCreateDescriptorSetLayout(C.dev, &lci, nullptr, &dsl);
+    VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    plci.setLayoutCount = 1, plci.pSetLayouts = &dsl;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    vkCreatePipelineLayout(C.dev, &plci, nullptr, &layout);
+    const VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1};
+    VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    pci.maxSets = 1, pci.poolSizeCount = 1, pci.pPoolSizes = &ps;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    vkCreateDescriptorPool(C.dev, &pci, nullptr, &pool);
+    VkDescriptorSetAllocateInfo sai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    sai.descriptorPool = pool, sai.descriptorSetCount = 1, sai.pSetLayouts = &dsl;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    check_vk(vkAllocateDescriptorSets(C.dev, &sai, &set), "vkAllocateDescriptorSets");
+    const VkDescriptorImageInfo ii{VK_NULL_HANDLE, tex.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    w.dstSet = set, w.dstBinding = 1, w.descriptorCount = 1;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, w.pImageInfo = &ii;
+    vkUpdateDescriptorSets(C.dev, 1, &w, 0, nullptr);
+    VkShaderModule fs = MODULE(kSpv_wrap_frag);
+    PipeDesc pd;
+    pd.vs = G.tex_vs, pd.fs = fs, pd.layout = layout, pd.rp = rp, pd.color_input = false;
+    VkPipeline p = make_pipeline(pd);
+    const float pos[6] = {-1, -1, 3, -1, -1, 3};
+    memcpy(G.vb.map, pos, sizeof(pos));
+    begin();
+    const VkClearValue cc = clear_color(0, 0, 0, 0);
+    begin_pass(rp, fb, &cc, 1);
+    vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+    vkCmdBindDescriptorSets(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
+    bind_vb();
+    vkCmdDraw(C.cmd, 3, 1, 0, 0);
+    vkCmdEndRenderPass(C.cmd);
+    submit();
+    Rgba px[W * H];
+    readback(rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, px);
+    const Rgba texels[4] = {{255, 0, 0, 255}, {0, 255, 0, 255}, {0, 0, 255, 255}, {255, 255, 255, 255}};
+    const auto first = [](uint32_t i) { return i / 2 == 7 || i / 2 == 8; }; // texels -1 and 0
+    for (uint32_t y = 0; y < H; ++y)
+        for (uint32_t x = 0; x < W; ++x) expect_px(px, W, x, y, texels[(first(y) ? 0 : 2) + (first(x) ? 0 : 1)]);
+    vkDestroyPipeline(C.dev, p, nullptr);
+    vkDestroyShaderModule(C.dev, fs, nullptr);
+    vkDestroyDescriptorPool(C.dev, pool, nullptr);
+    vkDestroyPipelineLayout(C.dev, layout, nullptr);
+    vkDestroyDescriptorSetLayout(C.dev, dsl, nullptr);
     vkDestroySampler(C.dev, smp, nullptr);
     vkDestroyFramebuffer(C.dev, fb, nullptr);
     vkDestroyRenderPass(C.dev, rp, nullptr);
@@ -5677,11 +5746,15 @@ bool init() {
     vkEnumerateDeviceExtensionProperties(C.phys, nullptr, &next, nullptr);
     auto* exts = static_cast<VkExtensionProperties*>(calloc(next, sizeof(VkExtensionProperties)));
     vkEnumerateDeviceExtensionProperties(C.phys, nullptr, &next, exts);
-    for (uint32_t i = 0; i < next; ++i)
+    for (uint32_t i = 0; i < next; ++i) {
         C.viewport_layer |= !strcmp(exts[i].extensionName, VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME);
+        C.mirror_clamp |= !strcmp(exts[i].extensionName, VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME);
+    }
     free(exts);
-    const char* const ext_names[] = {VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME};
-    dci.enabledExtensionCount = C.viewport_layer ? 1 : 0, dci.ppEnabledExtensionNames = ext_names;
+    const char* ext_names[2];
+    if (C.viewport_layer) ext_names[dci.enabledExtensionCount++] = VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME;
+    if (C.mirror_clamp) ext_names[dci.enabledExtensionCount++] = VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME;
+    dci.ppEnabledExtensionNames = ext_names;
     if (!check_vk(vkCreateDevice(C.phys, &dci, nullptr, &C.dev), "vkCreateDevice")) return false;
     vkGetDeviceQueue(C.dev, 0, 0, &C.queue);
     VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -5752,6 +5825,8 @@ extern "C" int main() { // krnl libc entry
         test_texture();
         test_image_views();
         test_anisotropy();
+        if (C.mirror_clamp) test_mirror_clamp();
+        else printf("[vksuite] no mirrored clamp to the edge\n");
         test_formats();
         test_bc_formats();
         test_texel_buffer();

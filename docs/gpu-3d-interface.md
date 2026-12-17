@@ -47,7 +47,32 @@ libGL offers an extension when the caps have what it needs, and nothing has to b
 | ARB_shader_image_load_store, ARB_shader_image_size | the same, `max_gfx_images` of 8, buffer textures, texture formats of every image format |
 | ARB_tessellation_shader | `kPipeFeat2Tessellation`, geometry shaders; blocks, counters and images in both stages with `kPipeFeat2VertexStores` |
 | ARB_gpu_shader5 | `max_vertex_streams` of 4, stream output, `kPipeFeat2SampleShading`, `max_gather_comps` of 4; the IR's `kInterp*` operations |
+| ARB_shader_subroutine | geometry shaders (GLSL 1.50), nothing else |
 | ARB_compute_shader | the same as for images, `kPipeFeatCompute`, 1024 invocations, 32 KiB of shared memory, more than 8 storage buffers, 8 images |
+
+Subroutines never reach a driver. The GLSL compiler makes a function of each subroutine type that compares the index in
+the uniform with those of the functions of the type and calls the one selected. A type with one function has no comparison.
+The indices are words of the stage's constant buffer, outside the application's uniforms (`Program::sub_uniforms`). The
+selection belongs to the program in use and goes back to the first function that fits when the program of the stage
+changes. With `layout(index)` some indices may stay unused; `GL_ACTIVE_SUBROUTINES` is then the highest index plus one, so
+that every valid index is below it.
+
+libGL reports OpenGL 3.3 at most. These features of later versions are missing for every driver. The rest
+of each version is there as extensions, where the caps have what they need:
+
+| Version | Missing |
+|---|---|
+| 4.0 | ARB_gpu_shader_fp64 |
+| 4.1 | ARB_vertex_attrib_64bit, a check of the precision that ARB_shader_precision asks for |
+| 4.2 | ARB_map_buffer_alignment |
+| 4.3 | ARB_ES3_compatibility (ETC2 and EAC formats, conservative occlusion queries, fixed restart index), 96 combined texture units (80 now) |
+| 4.4 | `#version 440` and later |
+| 4.5 | ARB_ES3_1_compatibility, ARB_conditional_render_inverted, KHR_context_flush_control, ARB_derivative_control, ARB_shader_texture_image_samples, ARB_texture_barrier |
+| 4.6 | ARB_indirect_parameters, ARB_pipeline_statistics_query, ARB_shader_group_vote, ARB_gl_spirv, ARB_spirv_extensions, ARB_transform_feedback_overflow_query, KHR_no_error |
+
+Doubles are the one large part of OpenGL 4.0: types, uniforms, varyings and built-in functions in the compiler, 64-bit
+operations in the IR and in every backend. Mesa lists DG1 without 64-bit floats and integers and builds doubles from 32-bit
+integer operations there; intel-xe would need the same.
 
 Shader writes follow these rules:
 
@@ -112,9 +137,9 @@ Geometry shaders may emit points to the streams 0 to `PipeCaps::max_vertex_strea
 - `kPrimsGenerated` and `kPrimsWritten` count the stream named by `kPipeQueryBegin`; one query per type and stream is active.
 - gpu-srv refuses shaders, declarations and queries with streams that the driver does not report.
 
-Of the backends only the software pipe has streams. A driver needs `StreamBuffer::stream` and `StreamDecl::stream` in its stream
-output setup, the stream of each vertex in the control data of the geometry shader, and queries per stream:
-`FbDev::pipe_query_create` has no argument for it yet.
+The software pipe and intel-xe have streams. A driver needs `StreamBuffer::stream` and `StreamDecl::stream` in its stream
+output setup, the stream of each vertex in its geometry programs, and primitive queries of the stream that
+`FbDev::pipe_query_create` names. Intervals of all streams may be open at once.
 
 ### Vulkan submissions
 
@@ -416,6 +441,15 @@ A reset takes all queued work of an engine, also that of other clients. Each cli
 - GL_KHR_robustness: after `glContextRobustness(access, GL_TRUE)` a new context reports its losses with
   `glGetGraphicsResetStatus()`. From a reported reset on it is lost: commands raise GL_CONTEXT_LOST. libGL looks for
   resets in this query only.
+- Work that makes progress without end is stopped, too: on Intel one request has 10 s (`intel-common/hang.h`).
+  Until then the server may wait and answer nobody. The kernel ends a request after 5 s (`kErrTimedOut`), so a program beside it
+  can lose a frame with an error before the reset comes: in GL `GL_INVALID_OPERATION`, and glgears ends.
+- After three guilty resets (`kMaxGuilty`) the server refuses all commands of that process with `kErrReset` and reports
+  `kResetGpuDown` to it: a new Vulkan device fails with `VK_ERROR_DEVICE_LOST`, a GL context with reset notification is lost.
+  Closing the device does not help, the count stays until the process ends. Requests shared by several clients count for none.
+- Known limit: a child process starts at 0, and work of a process that has ended or closed the device before the reset is not
+  counted. A program that wants to do harm can still take the GPU for 10 s at a time. GPU time would have to be shared out
+  fairly between processes; more counting does not solve it.
 - A command that the server only refuses loses nothing: libvk returns `VK_ERROR_UNKNOWN` for that call and the device
   lives on. What a driver cannot do has to show in the limits, features and format properties before.
 
@@ -432,7 +466,9 @@ without them returns `QueryState::kLost` for a query; its clients then see "unkn
   shaders, images, atomic counters, stores of fragment and vertex shaders, clip control and texture reads. Tests that need
   something the context lacks are reported as skipped; `gl43_refusal` checks that it is refused.
 - `gpu/core/util/test/run_tess.sh`: points and triangles of the software tessellator against Mesa's.
-- `gpu/gpu-srv/test/run_work_log.sh`: who is told what after a reset.
+- `gpu/gpu-srv/test/run_work_log.sh`: who is told what after a reset, when there is one, and who is refused.
+- `vklost` (`user/vklost/main.cc`): an endless draw on real hardware with two other processes (`vklost busy` while
+  other programs draw); `vklost long`: a draw that makes progress for hours; `vklost refused`: three resets, then the refusal.
 - `gpu/gpu-srv/test/run_fixed.sh`: server and T&L layer. Vertices against the GL 2.1 formulas in double precision,
   pictures against GLSL that does the same on the software pipe, split draws, two clients, random commands.
 - `gpu/drivers/matrox-mga/test/run_mga.sh`: registers and vertices of the Matrox driver on a model of the card, pictures

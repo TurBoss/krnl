@@ -121,6 +121,8 @@ VkPhysicalDeviceFeatures supported_features(VkPhysicalDevice p) {
 
 // VK_EXT_shader_viewport_index_layer
 bool vertex_layer(VkPhysicalDevice p) { return caps(p).features2 & abi::kPipeFeat2VertexLayer; }
+// VK_KHR_sampler_mirror_clamp_to_edge, in Vulkan 1.2 the feature samplerMirrorClampToEdge
+bool mirror_clamp(VkPhysicalDevice p) { return caps(p).features2 & abi::kPipeFeat2MirrorClamp; }
 
 bool features_ok(const VkPhysicalDeviceFeatures& have, const VkPhysicalDeviceFeatures& want) {
     const auto* h = reinterpret_cast<const VkBool32*>(&have);
@@ -443,10 +445,14 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceSparseImageFormatProperties(VkPhys
 VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateDeviceExtensionProperties(VkPhysicalDevice physicalDevice, const char* pLayerName,
                                                                     uint32_t* pCount, VkExtensionProperties* pProps) {
     if (pLayerName) return VK_ERROR_LAYER_NOT_PRESENT;
-    const VkExtensionProperties e[2] = {
-        ext(VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_SWAPCHAIN_SPEC_VERSION),
-        ext(VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME, VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_SPEC_VERSION)};
-    return fill_array(e, vertex_layer(physicalDevice) ? 2 : 1, pCount, pProps);
+    VkExtensionProperties e[3];
+    uint32_t n = 0;
+    e[n++] = ext(VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_SWAPCHAIN_SPEC_VERSION);
+    if (vertex_layer(physicalDevice))
+        e[n++] = ext(VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME, VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_SPEC_VERSION);
+    if (mirror_clamp(physicalDevice))
+        e[n++] = ext(VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME, VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_SPEC_VERSION);
+    return fill_array(e, n, pCount, pProps);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateDeviceLayerProperties(VkPhysicalDevice, uint32_t* pCount, VkLayerProperties*) {
@@ -463,7 +469,8 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice physicalDevice, c
     for (uint32_t i = 0; i < ci->enabledExtensionCount; ++i) {
         const char* n = ci->ppEnabledExtensionNames[i];
         if (str_eq(n, VK_KHR_SWAPCHAIN_EXTENSION_NAME)) sc = true;
-        else if (!str_eq(n, VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME) || !vertex_layer(physicalDevice))
+        else if (!(str_eq(n, VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME) && vertex_layer(physicalDevice)) &&
+                 !(str_eq(n, VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME) && mirror_clamp(physicalDevice)))
             return VK_ERROR_EXTENSION_NOT_PRESENT;
     }
     const VkPhysicalDeviceFeatures have = supported_features(physicalDevice);
