@@ -3218,14 +3218,14 @@ bool ms_color_copy(GcnDev* d, const P::Surface& ds, const P::Rect& dr, const P::
     return rect_draw(d, *st, dr, ds.width, ds.height, 0.0f, tc);
 }
 
-// Single-sampled depth/stencil into the DB layout between depth formats or of one aspect (nearest texels, scaled or
-// mirrored): the depth pass and the stencil bit passes; whole copies of one format go to pipe_blit
+// Single-sampled depth/stencil into the DB layout between depth formats, of one aspect, or scaled (nearest texels,
+// mirrored): the depth pass and the stencil bit passes; unscaled whole copies of one format go to pipe_blit
 bool zs_convert_blit(GcnDev* d, const P::Surface& ds, const P::Surface& ss, const P::Blit& b) {
     uint32_t aspects = b.mask & (abi::kPipeBlitDepth | abi::kPipeBlitStencil);
     if (!P::fmt_has_stencil(ds.fmt) || !P::fmt_has_stencil(ss.fmt)) aspects &= ~abi::kPipeBlitStencil;
     const uint32_t all = abi::kPipeBlitDepth | (P::fmt_has_stencil(ds.fmt) ? abi::kPipeBlitStencil : 0u);
     if (!aspects || P::fmt_info(ds.fmt).kind != P::kDepth || P::fmt_info(ss.fmt).kind != P::kDepth ||
-        (ds.fmt == ss.fmt && aspects == all) || !db_layout(ds))
+        (ds.fmt == ss.fmt && aspects == all && P::unscaled(b)) || !db_layout(ds))
         return false;
     if (!d->ring_ready) return no(d, "no command ring");
     GcnZsLayout l;
