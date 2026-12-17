@@ -120,6 +120,7 @@ void caps_hook(FbDev* self, abi::PipeCaps& c) {
 }
 
 uint32_t fmt_caps_hook(FbDev* self, abi::PipeFmt f) {
+    if (f == abi::PipeFmt::kS8Uint) return hw_caps(dev(self)).stencil_views ? abi::kFmtCapTexture : 0u;
     uint32_t c = fmt_vtx(f) != kNoSurfaceFormat ? abi::kFmtCapVertex : 0u;
     if (f == abi::PipeFmt::kNone || f >= abi::PipeFmt::kCount) return c;
     const P::FmtInfo& i = P::fmt_info(f);
@@ -373,6 +374,9 @@ bool setup_stage(Device& d, const P::State& st, uint32_t stage, const HwShader& 
         if (!tex_surface(d, tb.tex, out.tex[u])) return no_else(d, "texture shadow");
         out.samp[u] = sh.gather_mask >> u & 1 ? P::gather_sampler(tb.samp) : tb.samp;
         out.samp[u].unnormalized |= prog.rect_mask >> u & 1;
+        // the surface moves the stencil to red, also that of the border
+        if (tb.tex.stencil)
+            for (float& c : out.samp[u].border) c = tb.samp.border[0];
     }
     for (uint32_t b = 0; b < P::kMaxCbufs; ++b) {
         const P::CBuf& c = st.cb[stage][b];
