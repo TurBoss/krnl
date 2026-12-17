@@ -1711,6 +1711,30 @@ void votes() {
     glDeleteProgram(p);
 }
 
+// The same for work items: work group 0 sets no condition, 1 sets all, the others some; also after a barrier and a return
+void compute_votes() {
+    const GLuint p = compute(
+        "#extension GL_ARB_shader_group_vote : enable\nlayout(local_size_x = 13, local_size_y = 5) in;\n"
+        "layout(std430, binding = 0) writeonly buffer B { uint o[]; };\n"
+        "bool vote(bool b) { bool any = anyInvocationARB(b), all = allInvocationsARB(b);\n"
+        "  return (any || !b) && (b || !all) && (any || !all) && allInvocationsEqualARB(b) == (any == all); }\n"
+        "void main() { uint i = gl_LocalInvocationIndex, g = gl_WorkGroupID.x, r = 0u, n = 0u;\n"
+        "  bool b = g > 0u && i % max(g, 1u) == 0u;\n"
+        "  if (vote(b) && (g > 0u || !anyInvocationARB(b)) && (g != 1u || allInvocationsARB(b))) r |= 1u;\n"
+        "  if ((i & 1u) == 0u) { if (vote(i % 4u == 0u) && allInvocationsARB((i & 1u) == 0u)) r |= 2u; }\n"
+        "  else if (vote(i % 5u < 2u) && !anyInvocationARB((i & 1u) == 0u)) r |= 2u;\n"
+        "  do ++n; while (!anyInvocationARB(n > i % 7u));\n  if (n <= i % 7u + 1u) r |= 4u;\n"
+        "  barrier();\n  if (vote(i < g * 4u)) r |= 8u;\n  o[g * 65u + i] = r;\n"
+        "  if (b) return;\n  if (!anyInvocationARB(b) && vote(i % 3u == 0u)) o[g * 65u + i] = r | 16u;\n}");
+    constexpr GLuint kGroups = 20;
+    Words want(kGroups * 65);
+    for (GLuint g = 0; g < kGroups; ++g)
+        for (GLuint i = 0; i < 65; ++i) want[g * 65 + i] = g && i % g == 0 ? 15 : 31;
+    Buffer b(want.n);
+    b.bind(0), dispatch(p, kGroups), holds("word", b, want);
+    glDeleteProgram(p);
+}
+
 // Texels of floats change places with values of two draws, then the same texture is sampled
 void float_exchange() {
     GLuint t;
@@ -1875,6 +1899,7 @@ constexpr Test kTests[] = {
     {"derivative_control", fine_derivatives, {"GL_ARB_derivative_control"}},
     {"helper_invocation", helper_invocations, {"GL_ARB_ES3_1_compatibility"}},
     {"group_vote", votes, {"GL_ARB_shader_group_vote"}},
+    {"compute_group_vote", compute_votes, {COMPUTE, SSBO, "GL_ARB_shader_group_vote"}},
     {"float_exchange", float_exchange, {IMAGE, "GL_ARB_ES3_1_compatibility"}, GL_MAX_FRAGMENT_IMAGE_UNIFORMS},
     {"gl43_refusal", refusal, {}},
 };

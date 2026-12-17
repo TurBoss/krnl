@@ -394,8 +394,8 @@ Haswell passes 140 tests that are skipped here. 54 ask for `GL_ARB_texture_cube_
 
 `caps_hook()` reports these for every Intel chip. Checked for Haswell and Sandy Bridge against the PRM, programs of the compiler
 in the EU simulator and the batches of host tests, not yet on hardware. The simulator ran votes in all graphics stages, helper
-invocations, derivatives and conversions for both chips. It ran the exchange of floats in compute programs of Sandy Bridge only;
-for Haswell they were compiled and validated. Votes of compute programs use the same code and have no test.
+invocations, derivatives and conversions for both chips. It ran compute programs of Sandy Bridge only, with votes and the exchange
+of floats; those of Haswell were compiled and validated.
 
 - `kPipeFeat2GroupVote`: a thread is the group. That is 8 or 16 pixels or work items, and two vertices, also of
   evaluation shaders. Two control shader invocations. Two primitives in geometry shaders of Haswell, or one where a thread has
