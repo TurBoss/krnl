@@ -155,13 +155,22 @@ extern "C" int main(int argc, char** argv) {
     glDisableClientState(GL_VERTEX_ARRAY), glBindBuffer(GL_ARRAY_BUFFER, 0), glDeleteBuffers(1, &vbo);
     // Float images: definition without data, and reads of the whole image
     if (auto* f = static_cast<GLfloat*>(malloc(1024u * 1024u * 16u))) {
-        const auto define = [&](GLenum fmt, int n) { glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(fmt), n, n, 0, GL_RGBA, GL_FLOAT, nullptr); };
-        bench("define RGBA32F 1024x1024", 1, [&] { define(GL_RGBA32F, 1024), glFinish(); });
-        bench("get RGBA32F 1024x1024", 1, [&] { glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_FLOAT, f); });
-        define(GL_RGBA16F, 1024);
-        bench("get RGBA16F 1024x1024", 1, [&] { glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_FLOAT, f); });
-        define(GL_RGBA8, 1024);
-        bench("get RGBA8 1024x1024", 1, [&] { glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, f); });
+        const struct { const char* name; GLint fmt; GLenum type; } images[] = {
+            {"RGBA32F", GL_RGBA32F, GL_FLOAT}, {"RGBA16F", GL_RGBA16F, GL_FLOAT}, {"RGBA8", GL_RGBA8, GL_UNSIGNED_BYTE}};
+        for (const auto& im : images) {
+            const auto define = [&] { glTexImage2D(GL_TEXTURE_2D, 0, im.fmt, 1024, 1024, 0, GL_RGBA, im.type, nullptr); };
+            char name[40];
+            if (const GLenum e = glGetError()) printf("[glbench] GL error %x\n", e);
+            if (define(), glGetError()) {
+                snprintf(name, sizeof(name), "%s 1024x1024", im.name);
+                printf("%-34s not supported: texture refused\n", name);
+                continue;
+            }
+            snprintf(name, sizeof(name), "define %s 1024x1024", im.name);
+            bench(name, 1, [&] { define(), glFinish(); });
+            snprintf(name, sizeof(name), "get %s 1024x1024", im.name);
+            bench(name, 1, [&] { glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, im.type, f); });
+        }
         free(f);
     }
     if (const GLenum e = glGetError()) printf("[glbench] GL error %x\n", e);
