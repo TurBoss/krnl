@@ -436,7 +436,7 @@ constexpr uint32_t kExtTexRect = 0, kExtDerivatives = 1, kExtDrawBuffers = 2, kE
                    kExtSampleShading = 19, kExt420Pack = 20, kExtConsDepth = 21, kExtAmdConsDepth = 22, kExtSeparate = 23,
                    kExtEnhanced = 24, kExtDrawParams = 25, kExtViewport = 26, kExtFragLayer = 27, kExtVsLayer = 28,
                    kExtVsViewport = 29, kExtCullDist = 30, kExtSsbo = 31, kExtCounters = 32, kExtCounterOps = 33, kExtImages = 34,
-                   kExtImageSize = 35, kExtCompute = 36, kExtTess = 37, kExtGpuShader5 = 38, kNumExt = 39;
+                    kExtImageSize = 35, kExtCompute = 36, kExtTess = 37, kExtGpuShader5 = 38, kExtGpuShader4 = 39, kNumExt = 40;
 
 // Built-in functions
 enum class In : uint8_t {
@@ -513,7 +513,7 @@ int resolve_builtin(const Shader& sh, const char* name, const Type* args, uint32
 bool is_builtin_fn(const char* name);
 bool intrin_const_foldable(In in);
 // Builtin declarations parsed before the user source
-void prelude_text(const Shader& sh, Str& out);
+void prelude_text(const Shader& sh, bool gpu_shader4, Str& out); // gpu_shader4: GL_EXT_gpu_shader4 enabled
 Bi builtin_var(const Shader& sh, const char* name, uint32_t& loc, bool& readonly);
 
 // Constant folding through lowering into a scratch module and evaluation; replaces node id with kConst.
@@ -559,6 +559,7 @@ struct LowerIn {
     const Vec<Io>* need = nullptr; // outputs the next stage reads, written as zero if the shader leaves them out
     uint32_t sbuf_size = kNone, image_size = kNone; // Program::sbuf_size and image_size
     uint32_t scalar_shadow = 0; // out: bit per sampler index read by shadow functions returning float
+    Vec<uint32_t> const_data;   // out: read-only constant arrays placed after cbuf_vec4s, 4 lanes per vec4 slot
 };
 
 // Lowers main of a linked shader into m (unoptimized); false with log message on failure.

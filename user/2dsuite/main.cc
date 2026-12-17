@@ -222,8 +222,10 @@ bool compare(Surf& s, Expect& e, int32_t rc, const char* what) {
         ok = false;
     }
     const Layout l = layout(s.f);
+    int bad = 0, x0 = s.w, y0 = s.ht, x1 = -1, y1 = -1;
     for (int y = 0; ok && y < s.ht; ++y)
-        for (int x = 0; ok && x < s.w; ++x) {
+        for (int x = 0; x < s.w; ++x) {
+            bool px_ok = true;
             const uint32_t g = s.raw(got, x, y), w = s.pack(e.at(x, y));
             const Color c = s.unpack(g);
             const int tol = e.steps[y * s.w + x];
@@ -234,11 +236,15 @@ bool compare(Surf& s, Expect& e, int32_t rc, const char* what) {
                 if (diff < 0) diff = -diff;
                 const float step = 1.0f / static_cast<float>((1u << l.bits[k]) - 1u);
                 wide |= tol && diff > step + 0.0005f;
-                ok &= tol ? diff <= step * static_cast<float>(tol) + 0.0005f : (g >> l.shift[k] ^ w >> l.shift[k]) << (32 - l.bits[k]) == 0;
+                px_ok &= tol ? diff <= step * static_cast<float>(tol) + 0.0005f : (g >> l.shift[k] ^ w >> l.shift[k]) << (32 - l.bits[k]) == 0;
             }
             g_wide += wide;
-            if (!ok) printf("  FAIL %s: pixel %d,%d is %08x, expected %08x within %d\n", what, x, y, g, w, tol);
+            if (px_ok) continue;
+            if (!bad++) printf("  FAIL %s: pixel %d,%d is %08x, expected %08x within %d\n", what, x, y, g, w, tol);
+            x0 = x < x0 ? x : x0, y0 = y < y0 ? y : y0, x1 = x > x1 ? x : x1, y1 = y > y1 ? y : y1;
         }
+    // all differing pixels: their count and bounds tell an edge or pitch error from a colour error
+    if (bad) printf("  %d pixels differ in %d,%d..%d,%d of %dx%d\n", bad, x0, y0, x1, y1, s.w, s.ht), ok = false;
     if (got) memcpy(s.px, got, s.pitch * static_cast<size_t>(s.ht));
     if (ok && g_verbose) printf("  ok %s\n", what);
     free(got);
@@ -385,7 +391,9 @@ void fills_and_copies(usr::Drm2d& d) {
             for (int y = 2; y < 11; ++y)
                 for (int x = 5; x < 34; ++x) e.draw(x, y, c, 0);
             d.begin(GpuCmdOp::kFillRect), d.put(s.h, 5u, 2u, 29u, 9u, rgb), d.end();
-            compare(s, e, d.submit(), label("fill", name(f)));
+            char pitch[24];
+            snprintf(pitch, sizeof(pitch), "pitch %u", pitch_px);
+            compare(s, e, d.submit(), label("fill", name(f), pitch));
         }
 
     group("copy between different pitches and scrolling");

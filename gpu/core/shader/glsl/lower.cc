@@ -96,6 +96,13 @@ struct Lower {
     Vec<Use> uses;
     int loop_depth = 0;
     uint32_t cbuf_vec4s = 0;
+    // Constant arrays indexed dynamically: read-only data in constant buffer 0 after the uniforms
+    struct ConstArr {
+        uint32_t cv, slots, slot;
+    };
+    Vec<ConstArr> const_arrs;
+    Vec<uint32_t>* const_data = nullptr;
+    uint32_t max_vec4s = 0;
 
     Lower(const Shader& s, Module& mod) : sh(s), m(mod) {}
 
@@ -718,6 +725,26 @@ struct Lower {
         return norm(v);
     }
 
+    // A constant array as constant buffer data, laid out like a uniform with that initializer; unchanged when the
+    // buffer is full
+    Val const_array(const Val& v) {
+        const uint32_t n = slots(sh, v.t);
+        for (const ConstArr& c : const_arrs)
+            if (c.cv == v.cv && c.slots == n) return Val{.t = v.t, .file = File::kConst, .index = c.slot};
+        if (!const_data) return v;
+        const uint32_t at = cbuf_vec4s + static_cast<uint32_t>(const_data->size() / 4);
+        if (at + n > max_vec4s) return v;
+        Vec<SlotDesc> sl;
+        slot_list(sh, v.t, sl);
+        const size_t base = const_data->size();
+        if (!const_data->resize(base + size_t{n} * 4) || !const_arrs.push(ConstArr{v.cv, n, at})) {
+            fail("out of memory");
+            return v;
+        }
+        for (uint32_t k = 0; k < n; ++k)
+            for (uint8_t c = 0; c < 4; ++c) (*const_data)[base + k * 4 + c] = k < sl.size() && c < sl[k].n ? sh.consts[v.cv + sl[k].comp + c] : 0;
+        return Val{.t = v.t, .file = File::kConst, .index = at};
+    }
     Val materialize(const Val& v) {
         Val r = tmp(v.t);
         copy(r, v);
@@ -992,6 +1019,7 @@ struct Lower {
             v.samp_step = divisor(v.samp_step, step);
             if (t.base != Base::kStruct || !slots(sh, e)) return void(v.t = e);
         }
+        if (v.file == File::kImm && v.cv != kNone && t.arr() && !v.neg && !v.abs) v = const_array(v);
         if (v.file == File::kImm || v.file == File::kInput || v.file == File::kOutput || v.neg || v.abs)
             v = materialize(v);
         if (v.file == File::kTemp) declare_array(v.index);
@@ -1139,7 +1167,7 @@ struct Lower {
     void ret(const Node& n, bool tail);
     void inline_body(uint32_t body, const Val* retv);
 
-    bool run(const LowerIn& in);
+    bool run(LowerIn& in);
     void prologue();
     void epilogue();
     void dist_in(uint32_t sym, const Type& t);
@@ -2508,6 +2536,11 @@ void Lower::stmt(uint32_t id, bool tail) {
             break;
         }
         Val v = load(expr(n.b));
+        // An array only its constant initializer writes is that constant (GLSL: a read-only value)
+        if (v.file == File::kImm && v.cv != kNone && t.arr() && v.t == t && !v.neg && !v.abs && !(uses[n.a].flags & kSymWritten)) {
+            bind(n.a, v);
+            break;
+        }
         bool ident = true;
         if (basic(t))
             for (uint8_t c = 0; c < t.rows; ++c) ident = ident && swz_comp(v.swz, c) == c;
@@ -2831,10 +2864,11 @@ void Lower::epilogue() {
     }
 }
 
-bool Lower::run(const LowerIn& in) {
+bool Lower::run(LowerIn& in) {
     links = in.links;
     log = in.log;
     cbuf_vec4s = in.cbuf_vec4s;
+    const_data = &in.const_data, max_vec4s = sh.opt.max_uniform_vec4s;
     sampler_lod = in.sampler_lod, sbuf_size = in.sbuf_size, image_size = in.image_size;
     for (uint32_t k = 0; k < 3 && sh.stage == Stage::kCompute; ++k) m.local_size[k] = sh.local_size[k];
     need = in.need, clip_out = !in.need;
@@ -2856,6 +2890,13 @@ bool Lower::run(const LowerIn& in) {
     }
     inline_body(sh.fns[sh.main].body, nullptr);
     if (m.stage != Stage::kGeometry) epilogue(); // EmitVertex() did
+    if (!const_data->empty()) {
+        const uint32_t n = cbuf_vec4s + static_cast<uint32_t>(const_data->size() / 4);
+        bool had = false;
+        for (ConstBuf& c : m.cbufs)
+            if (c.binding == 0) c.vec4s = n, had = true;
+        if (!had) m.cbuf(0, n);
+    }
     for (size_t k = 0; need && k < need->size(); ++k) {
         const Io& io = (*need)[k];
         const uint32_t had = static_cast<uint32_t>(m.outputs.size());

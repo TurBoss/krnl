@@ -1573,9 +1573,15 @@ bool Linker::lower(uint32_t s, Module& m) {
     Vec<uint8_t> targets;
     for (const SamplerUnit& u : p.samplers) targets.push(static_cast<uint8_t>(u.target));
     LowerIn in{&st(s), links[s].data(), p.uniform_vec4s[s], targets.data(), static_cast<uint32_t>(targets.size()), &p.log, p.sampler_lod[s],
-               next(s) != kNone && next(s) != kLinkFragment ? &p.stage(next(s)).inputs : nullptr};
-    in.sbuf_size = p.sbuf_size[s], in.image_size = p.image_size[s];
+               next(s) != kNone && next(s) != kLinkFragment ? &p.stage(next(s)).inputs : nullptr, p.sbuf_size[s], p.image_size[s], 0, {}};
     if (!lower_shader(in, m)) return false;
+    // Constant array data follows the stage's uniforms and size slots in its constant buffer
+    if (!in.const_data.empty()) {
+        const size_t at = p.defaults[s].size();
+        if (!p.defaults[s].resize(at + in.const_data.size())) return false;
+        for (size_t k = 0; k < in.const_data.size(); ++k) p.defaults[s][at + k] = in.const_data[k];
+        p.uniform_vec4s[s] += static_cast<uint32_t>(in.const_data.size() / 4);
+    }
     const uint8_t bit = static_cast<uint8_t>(1u << s);
     for (const StorageBuf& b : m.sbufs) {
         if (!b.writes) continue;
