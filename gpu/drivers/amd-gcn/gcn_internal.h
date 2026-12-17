@@ -343,6 +343,10 @@ constexpr uint32_t  kPm4DrawIndex2              = 0x27u;
 constexpr uint32_t  kEventSoVgtStreamoutFlush   = 31u;
 constexpr uint32_t  kEventSampleStreamoutStats  = 32u; // EVENT_INDEX 3: stream 0 {storage needed, written}
 constexpr uint32_t  kPm4StrmoutBufferUpdate     = 0x34u;
+constexpr uint32_t  kCtxTaBcBaseAddr            = 0x28080u; // _HI at 0x28084 from CIK
+constexpr uint32_t  kUcTaCsBcBaseAddr           = 0x30E00u; // CIK / VI, _HI at 0x30E04; SI config 0x0950C
+constexpr uint32_t  kCfgTaCsBcBaseAddrSi        = 0x0950Cu;
+constexpr uint32_t  kGcnMaxBorders              = 4096u;    // BORDER_COLOR_PTR, 12 bits
 constexpr uint32_t  kCfgCpStrmoutCntlSi         = 0x084FCu; // SI config register, CIK / VI 0x300FC uconfig
 constexpr uint32_t  kUcCpStrmoutCntl            = 0x300FCu;
 constexpr uint32_t  kCtxVgtStrmoutBufferSize0   = 0x28AD0u; // then VTX_STRIDE_0, 16 bytes per buffer
@@ -713,6 +717,11 @@ struct GcnZsSeen {
     uint32_t width = 0, height = 0, pitch = 0;
 };
 
+// Border colour of samplers (BORDER_COLOR_PTR): r, g, b, a as the sampler gives them
+struct GcnBorder {
+    uint32_t c[4] = {};
+};
+
 // A fast-cleared level 0 of a colour chain (level 0 of surf, all layers): CMASK says cleared to the words
 struct GcnFastClear {
     gpu::pipe::Surface surf;
@@ -847,6 +856,9 @@ struct GcnDev {
     gpu::pipe::State*   up_st = nullptr;                // state of texture upload dispatches, apart from meta_st
     gpu::Vec<GcnZsSeen> zs_seen;                        // DB layout depth surfaces by vram offset
     gpu::Vec<GcnFastClear> fc;                          // fast-cleared level 0s awaiting elimination
+    gpu::Vec<GcnBorder> bc;                             // border colour table entries (TA_BC_BASE_ADDR)
+    uint64_t            bc_off = 0;                     // table in video memory, room for bc_cap entries
+    uint32_t            bc_cap = 0;
     gpu::pipe::State*   fce_st = nullptr;               // state of fast clear eliminate draws, apart from meta_st
     gpu::Vec<GcnHiz>    hz;                             // depth level 0s with HTILE
     gpu::pipe::State*   hz_st = nullptr;                // state of depth decompress draws, apart from meta_st

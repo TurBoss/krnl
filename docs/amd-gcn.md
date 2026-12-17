@@ -66,6 +66,12 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
 - **Graphics storage buffers:** VS, GS and FS load from up to 8 read-only storage buffers
   (max_gfx_storage_bufs). Their V#s are in the stage's texture table. Loads work as in compute;
   stores and atomics are not compiled. max_storage_range is 2 GiB (32-bit offsets).
+- **Border colours:** S# BORDER_COLOR_TYPE TRANS_BLACK, OPAQUE_BLACK or OPAQUE_WHITE when the
+  colour is one of those (or no wrap mode uses it), else REGISTER with BORDER_COLOR_PTR into the
+  border table, as radeonsi does. The table has one entry per distinct colour and lives in video
+  memory from vram_take. It doubles from 64 entries up to the hardware's 4096; old entries are
+  copied and the old table is freed after an idle wait. Draws set TA_BC_BASE_ADDR(_HI) and
+  dispatches TA_CS_BC_BASE_ADDR.
 - **Rectangles:** 2D T#s sampled with MIMG UNRM. Unnormalized samplers set FORCE_UNNORMALIZED in
   the S#.
 - **Formats:** R, RG and RGBA with 8-, 16- and 32-bit UNORM / SNORM / UINT / SINT / FLOAT

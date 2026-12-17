@@ -1603,6 +1603,53 @@ uint32_t target_rows(const P::State& st) {
 // The scratch V# follows the units (swizzled, 4-byte elements, INDEX_STRIDE 64, ADD_TID as radeonsi/ACO;
 // DATA_FORMAT is part of the stride with ADD_TID on GFX8 and stays 0)
 // The FS stipple V# and rows follow: row r for target rows y % 32 == r, bit i for x % 32 == i
+// Border colours (radeonsi si_translate_border_color): S# word 3 with TRANS_BLACK, OPAQUE_BLACK or OPAQUE_WHITE,
+// else REGISTER with the colour's entry in the table, which grows by doubling up to the hardware's 4096 entries
+bool wrap_border(abi::PipeWrap w, bool linear) {
+    return w == abi::PipeWrap::kClampToBorder || (linear && w == abi::PipeWrap::kClamp);
+}
+uint32_t border_word(GcnDev* d, const P::Sampler& s) {
+    const bool lin = s.min == abi::PipeFilter::kLinear || s.mag == abi::PipeFilter::kLinear;
+    if (!wrap_border(s.wrap[0], lin) && !wrap_border(s.wrap[1], lin) && !wrap_border(s.wrap[2], lin)) return 0u;
+    const float* c = s.border;
+    if (c[0] == 0.0f && c[1] == 0.0f && c[2] == 0.0f && (c[3] == 0.0f || c[3] == 1.0f)) return c[3] == 0.0f ? 0u : 1u << 30;
+    if (c[0] == 1.0f && c[1] == 1.0f && c[2] == 1.0f && c[3] == 1.0f) return 2u << 30;
+    GcnBorder b;
+    for (uint32_t k = 0u; k < 4u; ++k) b.c[k] = f32_bits(c[k]);
+    uint32_t i = 0u;
+    while (i < d->bc.size() && __builtin_memcmp(d->bc[i].c, b.c, sizeof b.c)) ++i;
+    if (i == d->bc.size()) {
+        if (i >= kGcnMaxBorders || !d->base.vram_take) return 0u;
+        if (i >= d->bc_cap) {
+            const uint32_t cap = d->bc_cap ? d->bc_cap * 2u : 64u;
+            uint64_t off = 0;
+            if (!d->base.vram_take(&d->base, uint64_t{cap} * sizeof(GcnBorder), 256u, off)) return 0u;
+            volatile uint32_t* t = reinterpret_cast<volatile uint32_t*>(d->base.pixels) + off / 4u;
+            for (uint32_t e = 0u; e < i; ++e)
+                for (uint32_t k = 0u; k < 4u; ++k) t[e * 4u + k] = abi::cpu_to_le32(d->bc[e].c[k]);
+            if (d->bc_cap) { // draws in flight read the old table
+                if (d->ring_ready) gcn_wait_idle(&d->base);
+                if (d->base.vram_give) d->base.vram_give(&d->base, d->bc_off, uint64_t{d->bc_cap} * sizeof(GcnBorder));
+            }
+            d->bc_off = off, d->bc_cap = cap;
+        }
+        if (!d->bc.push(b)) return 0u;
+        volatile uint32_t* t = reinterpret_cast<volatile uint32_t*>(d->base.pixels) + d->bc_off / 4u + i * 4u;
+        for (uint32_t k = 0u; k < 4u; ++k) t[k] = abi::cpu_to_le32(b.c[k]);
+    }
+    return 3u << 30 | i;
+}
+// TA_BC_BASE_ADDR of draws, TA_CS_BC_BASE_ADDR of dispatches once a table exists
+template <typename Emit>
+void emit_border_base(const GcnDev* d, bool compute, Emit&& emit) {
+    if (!d->bc_cap) return;
+    const uint64_t mc = d->vram_mc_base + d->bc_off;
+    const uint32_t v[2] = {static_cast<uint32_t>(mc >> 8), static_cast<uint32_t>(mc >> 40)};
+    if (!compute) pm4_set_context_reg_seq(emit, kCtxTaBcBaseAddr, v, d->gen == GcnGen::kSi ? 1u : 2u);
+    else if (d->gen == GcnGen::kSi) pm4_set_config_reg(emit, kCfgTaCsBcBaseAddrSi, v[0]);
+    else pm4_set_uconfig_reg(emit, kUcTaCsBcBaseAddr, v[0]), pm4_set_uconfig_reg(emit, kUcTaCsBcBaseAddr + 4u, v[1]);
+}
+
 uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t mask, bool scratch, bool stipple = false,
                          uint32_t sbuf_mask = 0u) {
     if (mask == 0u && !scratch && !stipple && sbuf_mask == 0u) return 0u;
@@ -1794,7 +1841,7 @@ uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t m
         // GFX8 ANISO_OVERRIDE: single-level textures filter without anisotropy (radeonsi's default)
         sm[2] = abi::cpu_to_le32(bias8 | (mag_f << 20) | (min_f << 22) | (mip_f << 26) |
                                  (d->gen == GcnGen::kVi ? 1u << 31 : 0u));
-        sm[3] = 0u;
+        sm[3] = abi::cpu_to_le32(border_word(d, tb.samp));
     }
     if (stg == 1u) for (uint32_t i = 0u; i < 24u; ++i) d->dbg_tex[i] = ttab[i]; // T# and S# of units 0, 1 for ctl
     return ttab_mc;
@@ -2301,7 +2348,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     for (uint32_t b = 0u; b < st.so.nbuf; ++b)
         if (!so_position(d, st.so.buf[b].mem.vram, st.so.buf[b].mem.vram + st.so.buf[b].mem.size, st.so.append, so_pos[b]))
             return false;
-    if (!gcn_ring_wait_space(d, 456u + (st.so.nbuf || st.count_prims ? kSoDwords : 0u) + (gs ? kGsDwords : 0u)))
+    if (!gcn_ring_wait_space(d, 461u + (st.so.nbuf || st.count_prims ? kSoDwords : 0u) + (gs ? kGsDwords : 0u)))
         return false;
     auto emit = [d](uint32_t dw) { gcn_ring_emit(d, dw); };
 
@@ -2313,6 +2360,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     }
     d->tc_dirty = false;
     gcn_emit_cache_sync(d, coher);
+    emit_border_base(d, false, emit);
 
     // 4. Color Targets (CB_COLOR0..n) + Blend State
     uint32_t fb_w = 0u, fb_h = 0u;
@@ -4428,8 +4476,9 @@ bool cs_launch(GcnDev* d, const P::State& st, const GcnPipeShader* cs, const uin
     const uint64_t tex_mc = build_tex_table(d, st, 2u, cs->tex_mask, cs->uses_scratch);
     const uint64_t cb_mc = build_cbuf_table(d, st, 2u, cs->cbuf_mask);
     const uint64_t sb_mc = build_sbuf_table(d, st, cs->sbuf_mask);
-    if (!gcn_ring_wait_space(d, 160u)) return false;
+    if (!gcn_ring_wait_space(d, 168u)) return false;
     auto emit = [d](uint32_t dw) { gcn_ring_emit(d, dw); };
+    emit_border_base(d, true, emit);
 
     gcn_hdp_flush(d);
     uint32_t coher = coher_l2(d) | kCoherShKcActionEna;
