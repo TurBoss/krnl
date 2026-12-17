@@ -1,0 +1,14 @@
+#version 450
+layout(local_size_x_id = 1, local_size_y = 2) in;
+layout(constant_id = 2) const uint kAdd = 1u;
+layout(std430, binding = 4) writeonly buffer B { uvec2 o[]; };
+layout(binding = 0, offset = 8) uniform atomic_uint n;
+layout(location = 7) uniform uint scale;
+shared uint a[16];
+void main() {
+    uint k = gl_LocalInvocationIndex;
+    a[k] = k * scale + gl_WorkGroupID.x;
+    memoryBarrierShared(); barrier();
+    o[gl_WorkGroupID.x * 16u + k] = uvec2(a[15u - k] + kAdd, gl_GlobalInvocationID.x);
+    atomicCounterIncrement(n);
+}

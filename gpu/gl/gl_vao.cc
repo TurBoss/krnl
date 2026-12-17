@@ -350,7 +350,7 @@ void glDrawElementsInstanced(GLenum mode, GLsizei count, GLenum type, const GLvo
     GlContext& g = ctx();
     if (!pipe_draws(g)) return per_instance(instances, [=] { glDrawElements(mode, count, type, indices); });
     if (!draw_mode_valid(mode)) return set_err(GL_INVALID_ENUM);
-    if (g.in_begin || draw_invalid() || (g.core && !g.bound_ibo)) return set_err(GL_INVALID_OPERATION);
+    if (g.in_begin || draw_invalid() || (g.core && !g.bound_ibo && !indices)) return set_err(GL_INVALID_OPERATION); // client memory: undefined
     if (xfb_mode_ok(mode) && fb_draw_ok()) glsl_draw_elements(mode, count, type, indices, static_cast<uint32_t>(instances));
 }
 

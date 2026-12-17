@@ -1826,7 +1826,7 @@ bool Parser::parse_quals(Quals& q) {
         }
         const uint16_t interp = is(T::kFlat) ? kSymFlat : is(T::kSmooth) ? kSymSmooth : is(T::kNoPerspective) ? kSymNoPersp : 0;
         // GL_EXT_gpu_shader4 also takes a global 'out' for fragment shader outputs (Mesa ast_to_hir.cpp)
-        const bool io = (v130() && (is(T::kIn) || is(T::kOut) || is(T::kInout))) || ((is(T::kIn) || is(T::kOut)) && (t.flags & kTokIo) && global()) ||
+        const bool io = (v130() && (is(T::kIn) || is(T::kOut) || is(T::kInout))) || ((is(T::kIn) || is(T::kOut)) && ((t.flags & kTokIo) || sh.stage == Stage::kTessCtrl || sh.stage == Stage::kTessEval) && global()) ||
                         (fs && ext[kExtGpuShader4] && is(T::kOut) && global());
         const bool storage = io || is(T::kConst) || is(T::kAttribute) || is(T::kUniform) || is(T::kVarying) || is(T::kBuffer) || is(T::kShared);
         const uint8_t prec = any_order() ? prec_qual(t.kind) : 0;

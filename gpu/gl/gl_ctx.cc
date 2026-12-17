@@ -2367,8 +2367,9 @@ const GLubyte* glGetString(GLenum name) {
 const GLubyte* glGetStringi(GLenum name, GLuint index) {
     if (query_reject()) return nullptr;
     const bool glsl = name == GL_SHADING_LANGUAGE_VERSION && has_glsl(ctx());
-    if (!glsl && name != GL_EXTENSIONS) return set_err(GL_INVALID_ENUM), nullptr;
-    const char* s = glsl ? glsl_version_text(index) : extension_name(index);
+    const bool spirv = name == GL_SPIR_V_EXTENSIONS && spirv_ok();
+    if (!glsl && !spirv && name != GL_EXTENSIONS) return set_err(GL_INVALID_ENUM), nullptr;
+    const char* s = glsl ? glsl_version_text(index) : spirv ? spirv_extension_name(index) : extension_name(index);
     if (!s) set_err(GL_INVALID_VALUE);
     return reinterpret_cast<const GLubyte*>(s);
 }
@@ -2921,7 +2922,7 @@ int glint::state_count(GLenum pname) {
     case GL_VIEWPORT: case GL_SCISSOR_BOX: case GL_COLOR_WRITEMASK: return 4;
     case GL_MAX_VIEWPORT_DIMS: return 2;
     case GL_COMPRESSED_TEXTURE_FORMATS: return static_cast<int>(comp_query_formats(nullptr));
-    case GL_SHADER_BINARY_FORMATS: return 0;
+    case GL_SHADER_BINARY_FORMATS: return spirv_ok();
     default: return 1;
     }
 }
@@ -5858,7 +5859,7 @@ void glDrawElements(GLenum mode, GLsizei count, GLenum type, const void* indices
     if (!draw_mode_valid(mode) || (type != GL_UNSIGNED_BYTE && type != GL_UNSIGNED_SHORT && type != GL_UNSIGNED_INT))
         return set_err(GL_INVALID_ENUM);
     if (count < 0) return set_err(GL_INVALID_VALUE);
-    if (g.in_begin || draw_invalid() || (g.core && !g.bound_ibo)) return set_err(GL_INVALID_OPERATION);
+    if (g.in_begin || draw_invalid() || (g.core && !g.bound_ibo && !indices)) return set_err(GL_INVALID_OPERATION); // client memory: undefined
     if (!xfb_mode_ok(mode) || !fb_draw_ok()) return;
     if (fb_mode()) {
         const size_t sz = type == GL_UNSIGNED_BYTE ? 1u : type == GL_UNSIGNED_SHORT ? 2u : 4u;
@@ -7921,6 +7922,8 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glGetShaderPrecisionFormat),
         GL_PROC(glReleaseShaderCompiler),
         GL_PROC(glShaderBinary),
+        GL_PROC(glSpecializeShader),
+        GL_PROC_ALIAS(glSpecializeShaderARB, glSpecializeShader),
         GL_PROC(glCreateProgram),
         GL_PROC(glAttachShader),
         GL_PROC(glDetachShader),

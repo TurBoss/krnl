@@ -48,7 +48,8 @@ enum SpvOp : uint16_t {
     OpBitwiseAnd = 199, OpNot = 200, OpBitFieldInsert = 201, OpBitFieldSExtract = 202, OpBitFieldUExtract = 203,
     OpBitReverse = 204, OpBitCount = 205, OpDPdx = 207, OpDPdy = 208, OpFwidth = 209, OpDPdxFine = 210,
     OpDPdyFine = 211, OpFwidthFine = 212, OpDPdxCoarse = 213, OpDPdyCoarse = 214, OpFwidthCoarse = 215,
-    OpEmitVertex = 218, OpEndPrimitive = 219, OpControlBarrier = 224, OpMemoryBarrier = 225, OpAtomicLoad = 227, OpAtomicStore = 228, OpAtomicExchange = 229,
+    OpEmitVertex = 218, OpEndPrimitive = 219, OpEmitStreamVertex = 220, OpEndStreamPrimitive = 221,
+    OpControlBarrier = 224, OpMemoryBarrier = 225, OpAtomicLoad = 227, OpAtomicStore = 228, OpAtomicExchange = 229,
     OpAtomicCompareExchange = 230, OpAtomicCompareExchangeWeak = 231, OpAtomicIIncrement = 232,
     OpAtomicIDecrement = 233, OpAtomicIAdd = 234, OpAtomicISub = 235, OpAtomicSMin = 236, OpAtomicUMin = 237,
     OpAtomicSMax = 238, OpAtomicUMax = 239, OpAtomicAnd = 240, OpAtomicOr = 241, OpAtomicXor = 242,
@@ -56,7 +57,7 @@ enum SpvOp : uint16_t {
     OpBranchConditional = 250, OpSwitch = 251, OpKill = 252, OpReturn = 253, OpReturnValue = 254,
     OpUnreachable = 255, OpNoLine = 317, OpAtomicFlagTestAndSet = 318, OpAtomicFlagClear = 319,
     OpModuleProcessed = 330, OpExecutionModeId = 331, OpDecorateId = 332,
-    OpCopyLogical = 400, OpTerminateInvocation = 4416, OpDecorateString = 5632, OpMemberDecorateString = 5633,
+    OpCopyLogical = 400, OpSubgroupAllKHR = 4428, OpSubgroupAnyKHR = 4429, OpSubgroupAllEqualKHR = 4430, OpTerminateInvocation = 4416, OpDecorateString = 5632, OpMemberDecorateString = 5633,
 };
 
 enum Capability : uint32_t {
@@ -65,15 +66,19 @@ enum Capability : uint32_t {
     CapInputAttachment = 40, CapImage1D = 44, CapSampledCubeArray = 45, CapSampledBuffer = 46, CapImageBuffer = 47,
     CapStorageImageExtendedFormats = 49, CapImageQuery = 50,
     CapDerivativeControl = 51, CapStorageImageReadWithoutFormat = 55, CapStorageImageWriteWithoutFormat = 56,
+    // OpenGL only
+    CapAtomicStorage = 21, CapImageGatherExtended = 25, CapStorageImageMultisample = 27, CapStorageBufferArrayDynamicIndexing = 30,
+    CapStorageImageArrayDynamicIndexing = 31, CapImageRect = 36, CapSampledRect = 37, CapImageMSArray = 48, CapTransformFeedback = 53,
+    CapGeometryStreams = 54, CapDrawParameters = 4427, CapSubgroupVoteKHR = 4431, CapAtomicStorageOps = 4445,
     CapSampleRateShading = 35, CapInterpolationFunction = 52, CapMultiViewport = 57, CapShaderViewportIndexLayerEXT = 5254,
 };
 
 enum Decoration : uint32_t {
     DecSpecId = 1, DecBlock = 2, DecBufferBlock = 3, DecRowMajor = 4, DecColMajor = 5, DecArrayStride = 6,
     DecMatrixStride = 7, DecBuiltIn = 11, DecNoPerspective = 13, DecFlat = 14, DecPatch = 15, DecCentroid = 16,
-    DecSample = 17, DecInvariant = 18, DecStream = 29, DecLocation = 30, DecComponent = 31, DecIndex = 32,
+    DecSample = 17, DecInvariant = 18, DecGLSLShared = 8, DecGLSLPacked = 9, DecStream = 29, DecLocation = 30, DecComponent = 31, DecIndex = 32,
     DecBinding = 33, DecDescriptorSet = 34, DecOffset = 35, DecXfbBuffer = 36, DecXfbStride = 37,
-    DecLinkageAttributes = 41, DecInputAttachmentIndex = 43,
+    DecLinkageAttributes = 41, DecNoContraction = 42, DecInputAttachmentIndex = 43,
 };
 
 enum BuiltIn : uint32_t {
@@ -83,7 +88,7 @@ enum BuiltIn : uint32_t {
     BiFragCoord = 15, BiPointCoord = 16, BiFrontFacing = 17, BiSampleId = 18, BiSamplePosition = 19, BiSampleMask = 20,
     BiFragDepth = 22, BiHelperInvocation = 23, BiVertexIndex = 42,
     BiInstanceIndex = 43, BiNumWorkgroups = 24, BiWorkgroupSize = 25, BiWorkgroupId = 26, BiLocalInvocationId = 27,
-    BiGlobalInvocationId = 28, BiLocalInvocationIndex = 29,
+    BiGlobalInvocationId = 28, BiLocalInvocationIndex = 29, BiBaseVertex = 4424, BiBaseInstance = 4425, BiDrawIndex = 4426,
 };
 
 enum ExecMode : uint32_t {
@@ -92,7 +97,7 @@ enum ExecMode : uint32_t {
     ModeInvocations = 0, ModeInputPoints = 19, ModeInputLines = 20, ModeInputLinesAdjacency = 21, ModeTriangles = 22,
     ModeInputTrianglesAdjacency = 23, ModeOutputVertices = 26, ModeOutputPoints = 27, ModeOutputLineStrip = 28,
     ModeOutputTriangleStrip = 29, ModePixelCenterInteger = 6, ModeOriginUpperLeft = 7, ModeOriginLowerLeft = 8, ModeEarlyFragmentTests = 9,
-    ModeDepthReplacing = 12, ModeDepthGreater = 14, ModeDepthLess = 15, ModeDepthUnchanged = 16,
+    ModeXfb = 11, ModeDepthReplacing = 12, ModeDepthGreater = 14, ModeDepthLess = 15, ModeDepthUnchanged = 16,
     ModeLocalSize = 17, ModeLocalSizeId = 38,
 };
 
@@ -102,7 +107,7 @@ enum Dim : uint8_t { Dim1D = 0, Dim2D = 1, Dim3D = 2, DimCube = 3, DimRect = 4, 
 
 enum StorageClass : uint32_t {
     ScUniformConstant = 0, ScInput = 1, ScUniform = 2, ScOutput = 3, ScWorkgroup = 4, ScPrivate = 6,
-    ScFunction = 7, ScPushConstant = 9, ScStorageBuffer = 12,
+    ScFunction = 7, ScPushConstant = 9, ScAtomicCounter = 10, ScImage = 11, ScStorageBuffer = 12,
 };
 
 enum ImageOperand : uint32_t {

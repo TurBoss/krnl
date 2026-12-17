@@ -845,7 +845,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
         T3DSTATE_WM wm;
         wm.StatisticsEnable = s.statistics;
         wm.BarycentricInterpolationMode = fs.bary_mask;
-        wm.ForceThreadDispatchEnable = fs.kills || fs.sample_mask || fs.stores ? T3DSTATE_WM::ForceON : 0;
+        wm.ForceThreadDispatchEnable = !fs.early_tests && (fs.kills || fs.sample_mask || fs.stores) ? T3DSTATE_WM::ForceON : 0; // not with PREPS
         // tests and their writes before the program when it asks for it, otherwise a program that stores runs for all pixels
         wm.EarlyDepthStencilControl = fs.early_tests ? T3DSTATE_WM::EDSC_PREPS : fs.stores ? T3DSTATE_WM::EDSC_PSEXEC : T3DSTATE_WM::EDSC_NORMAL;
         wm.PointRasterizationRule = T3DSTATE_WM::RASTRULE_UPPER_RIGHT;

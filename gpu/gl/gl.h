@@ -1194,6 +1194,11 @@ GLuint glCreateShader(GLenum type);
 #define GL_MAX_VARYING_VECTORS              0x8DFCu
 #define GL_MAX_FRAGMENT_UNIFORM_VECTORS     0x8DFDu
 void   glReleaseShaderCompiler(void);
+#define GL_SHADER_BINARY_FORMAT_SPIR_V      0x9551u
+#define GL_SPIR_V_BINARY                    0x9552u
+#define GL_SPIR_V_EXTENSIONS                0x9553u
+#define GL_NUM_SPIR_V_EXTENSIONS            0x9554u
+void   glSpecializeShader(GLuint shader, const GLchar* entry, GLuint count, const GLuint* index, const GLuint* value);
 void   glShaderBinary(GLsizei count, const GLuint* shaders, GLenum binaryformat, const void* binary, GLsizei length);
 void   glGetShaderPrecisionFormat(GLenum shadertype, GLenum precisiontype, GLint* range, GLint* precision);
 void   glDepthRangef(GLfloat n, GLfloat f);

@@ -752,19 +752,19 @@ void tex_sample(void* stage, const TexReq& q) {
             }
             lam[l] = lod_from(dx, dy, nd);
         }
+    } else if (q.quad && ti.cube) {
+        // Direction differences of the quad on the face each lane selected (quotient rule of the GL 4.6 section 8.13)
+        float ddx[3], ddy[3];
+        for (uint32_t k = 0; k < 3; ++k) ddx[k] = dir[1][k] - dir[0][k], ddy[k] = dir[2][k] - dir[0][k];
+        for (uint32_t l = 0; l < kLanes; ++l) {
+            float dx[3], dy[3];
+            cube_dst(dir[l], ddx, face[l], dx[0], dx[1]), cube_dst(dir[l], ddy, face[l], dy[0], dy[1]);
+            for (uint32_t k = 0; k < 2; ++k) dx[k] *= scale[k], dy[k] *= scale[k];
+            lam[l] = lod_from(dx, dy, 2);
+        }
     } else if (q.quad) {
         float dx[3], dy[3];
-        if (ti.cube) {
-            // Direction differences on the face of a covered lane: helper lanes past a face edge pick another face
-            uint32_t r = 0;
-            while (r + 1 < kLanes && !(q.lanes >> r & 1)) ++r;
-            float ddx[3], ddy[3];
-            for (uint32_t k = 0; k < 3; ++k) ddx[k] = dir[1][k] - dir[0][k], ddy[k] = dir[2][k] - dir[0][k];
-            cube_dst(dir[r], ddx, face[r], dx[0], dx[1]), cube_dst(dir[r], ddy, face[r], dy[0], dy[1]);
-            for (uint32_t k = 0; k < 2; ++k) dx[k] *= scale[k], dy[k] *= scale[k];
-        } else {
-            for (uint32_t k = 0; k < nd; ++k) dx[k] = (c[1][k] - c[0][k]) * scale[k], dy[k] = (c[2][k] - c[0][k]) * scale[k];
-        }
+        for (uint32_t k = 0; k < nd; ++k) dx[k] = (c[1][k] - c[0][k]) * scale[k], dy[k] = (c[2][k] - c[0][k]) * scale[k];
         const float lq = lod_from(dx, dy, nd);
         for (uint32_t l = 0; l < kLanes; ++l) lam[l] = lq;
     }
