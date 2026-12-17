@@ -1283,6 +1283,15 @@ void glGetTexImage(GLenum target, GLint level, GLenum format, GLenum type, GLvoi
 
 namespace glint {
 
+// Integer format with the texel layout of a float format, kNone for others
+static abi::PipeFmt float_bits(abi::PipeFmt f) {
+    using F = abi::PipeFmt;
+    const F b = f == F::kR16Float ? F::kR16Uint : f == F::kR16G16Float ? F::kR16G16Uint : f == F::kR16G16B16A16Float ? F::kR16G16B16A16Uint
+              : f == F::kR32Float ? F::kR32Uint : f == F::kR32G32Float ? F::kR32G32Uint : f == F::kR32G32B32A32Float ? F::kR32G32B32A32Uint : F::kNone;
+    constexpr uint32_t need = abi::kFmtCapTexture | abi::kFmtCapRender;
+    return b != F::kNone && (glsl_fmt_caps(b, 0u) & need) == need ? b : F::kNone;
+}
+
 // Rectangle of one image of a texture level into client memory with the pack pixel store state (GL 2.1 section 6.1.4).
 void read_tex_slice(GlContext& g, GlTexture& t, uint32_t level, uint32_t z, uint32_t w, uint32_t h, GLenum format,
                     GLenum type, uint8_t* dst, size_t stride, size_t bpp, uint32_t stored, uint32_t x, uint32_t y) {
@@ -1294,11 +1303,16 @@ void read_tex_slice(GlContext& g, GlTexture& t, uint32_t level, uint32_t z, uint
     const uint32_t words = fmt_words(fmt);
     // Level source bottom-up: scratch copies of bands of the pipe level in its storage format, else the fixed-function BO
     uint32_t src = t.gem_handle, src_level = level, tmp = 0u, rows = h;
+    abi::PipeFmt view = stored ? abi::PipeFmt::kNone : tex_view_fmt(t);
     if (g.glsl && t.pipe_handle) {
         if (t.pipe_stale) tex_pipe_refresh(t);
         const size_t fit = kMaxReadBytes / (size_t{w} * words * 4u);
         if (fit < rows) rows = fit ? static_cast<uint32_t>(fit) : 1u;
-        if (!(tmp = gem_new(w, rows, fmt))) return set_err(GL_OUT_OF_MEMORY);
+        // Floats stored with fewer components copy as integers: a conversion would change the bits of NaN
+        const abi::PipeFmt bits = !stored && t.pipe_fmt != fmt ? float_bits(t.pipe_fmt) : abi::PipeFmt::kNone;
+        const bool raw = bits != abi::PipeFmt::kNone && float_bits(fmt) != abi::PipeFmt::kNone;
+        if (raw) view = bits;
+        if (!(tmp = gem_new(w, rows, raw ? float_bits(fmt) : fmt))) return set_err(GL_OUT_OF_MEMORY);
         src = tmp, src_level = 0u;
     } else if (depth || z || !(src = tex_gem_bo(t))) {
         return;
@@ -1327,7 +1341,7 @@ void read_tex_slice(GlContext& g, GlTexture& t, uint32_t level, uint32_t z, uint
             const int32_t s[4] = {static_cast<int32_t>(x), static_cast<int32_t>(y + y0), static_cast<int32_t>(x + w), static_cast<int32_t>(y + y0 + n)};
             const uint32_t clip[4] = {0, 0, w, n};
             glsl_blit(tmp, 0, stored ? stored : t.pipe_handle, stored ? 0u : t.view_level + level, d, s, clip, rt_mask(fmt), false, 0,
-                      stored ? z : t.view_layer + z, abi::PipeFmt::kNone, stored ? abi::PipeFmt::kNone : tex_view_fmt(t));
+                      stored ? z : t.view_layer + z, abi::PipeFmt::kNone, view);
         }
         read(y0, n);
     }
