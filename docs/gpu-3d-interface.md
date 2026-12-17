@@ -511,7 +511,10 @@ starts as `FbDev::tile_scanout` says, off unless the driver sets it for hardware
 driver that only wants shown buffers tiled returns false for the others. The status shows both and the number of `tiled`
 buffers. With `tile_scanout` gpu-srv reports `kDrmCapTileScanout`, and libGL takes two new buffers for a window that
 flips, even if the firmware's framebuffer is free to be one. Linear stay: 2D surfaces, depth, buffers with mipmaps, the buffer that
-aliases the firmware's framebuffer, and a buffer for which video memory has no room in the tiled size.
+aliases the firmware's framebuffer, and a buffer for which video memory has room in linear rows only.
+
+If video memory is full and the driver has `hw_sys_take`, colour buffers get system pages, with the layout for drawing only: no plane
+reads them, so `shows` is false and flips copy. Without free system pages they are in memory of the server, which the GPU does not reach.
 
 Typed textures and depth buffers have their own hooks (`pipe_tex_size`, `pipe_zs_size`, `pipe_tex_write`, `pipe_tex_read`).
 `pipe_tex_copy` copies between such an image and a buffer on the GPU; without it, or where it returns false, the texels go
