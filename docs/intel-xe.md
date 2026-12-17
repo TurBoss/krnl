@@ -403,6 +403,7 @@ Tested on the DG1: several replacements in a row, and a kill followed by a new g
   Cube directions are scaled so that their largest component is 1 (`cube_coord`, `nir_normalize_cubemap_coords` in
   Mesa on every generation); without it the DG1 picks a level of detail one too low where a quad reaches beyond the
   edge of its face. Explicit gradients belong to the unscaled direction, so `cube_lod` comes first.
+- **Doubles:** see below.
 - **Constants:** push constants, with an untyped-read pull path for overflow and relative addressing.
 - **RET** inside flow control masks lanes off through BREAK and guard IFs.
 - **Optimizer** (`opt.cc`): works on virtual registers between selection and allocation. Values that stay in one block
@@ -436,6 +437,41 @@ Tested on the DG1: several replacements in a row, and a kill followed by a new g
   sampler and scratch messages) as they are and optimized, scheduled or spilled (29333 checks).
 - **Not verified on hardware:** the OWORD block spill messages and SIMD16 dispatch,
   the optimizer and the scheduler, all of tessellation.
+
+### Doubles
+
+The EUs of the DG1 have no 64-bit float type. `eu::compile()` runs `lower_doubles()` with no native operation
+(`integer_doubles()` in `eu/cg.cc`), once and ahead of the programs of both widths. All stages of OpenGL and Vulkan come
+through there. The results are correctly rounded; denormals become 0.
+
+Instructions of the SIMD8 program and the time to compile it on a Zen 5 host, for both doubles of a register side by side and
+for one after the other in a loop (`in_turn`):
+
+| Program | Side by side | In turn |
+|---|---|---|
+| `a + b` of dvec2 | 278, 0.5 ms | 193, 0.3 ms |
+| `a * b` | 314, 0.5 ms | 210, 0.3 ms |
+| `a / b` | 334, 0.6 ms | 224, 0.3 ms |
+| `sqrt(a)`; `inversesqrt(a)` | 295, 0.5 ms; 540, 0.9 ms | 199, 0.3 ms; 328, 0.5 ms |
+| `sqrt()`, `*` and `+` in a loop | 804, 1.4 ms | 527, 0.9 ms |
+| dmat4 * dvec4 | 3516, 12 ms | 2090, 3.4 ms |
+| dmat4 * dmat4 * dvec4 | 17196, 107 ms, no SIMD16 | 10088, 22 ms |
+| `inverse(dmat4)` * dvec4 | 41583, 561 ms, no SIMD16 | 40160, 442 ms |
+
+No SIMD8 program of these spills. The SIMD16 programs are as large, and those marked do not find registers. In turn, 13 percent
+more instructions are executed for matrix products and 35 percent for random programs on the simulator. So programs take
+the first form up to 4096 IR instructions, which are about two products of a dmat4 and a dvec4, and the second beyond.
+`compact_temps()` is left out after the lowering: with it dmat4 * dmat4 finds no registers in SIMD16 and nothing gets smaller.
+Most of the time goes to the scheduler and to the dependencies it collects, which grow faster than the program.
+
+- **Products of 16 bits:** the hardware multiplies 32 by 16 bits, so `kIMul` takes three instructions. `Isel::note_words()`
+  notes the components that a mask or a shift bounds to 16 bits within a basic block, and their products take one. This makes
+  a multiplication of doubles 16 percent smaller, and dmat4 * dvec4 12 percent.
+- **Start values:** by the PRM (volume 9, "math") INV and SQRT are within 1 ulp and RSQ within 3, far better than the 2^-14
+  that `lower_doubles()` asks for. The integer code uses INV and SQRT only, to estimate the digits of a result.
+- **`kPipeFeat2DoubleFma` is not reported:** `fma()` of GLSL is `kDMad` then, which may round twice and takes 252
+  instead of 297 IR instructions.
+- **OpenGL:** libGL reports 4.5 with the caps and formats of the driver, and 3.3 when only the doubles are taken away.
 
 ### Gfx7.5 programs (`CgOptions::gen = gen_for(75)`)
 
@@ -920,6 +956,26 @@ tmp/xegen /home/ai/src/linux gpu/drivers/intel-xe/xe_tables.h
      +0.5 offset, SEL with NaN).
 8. **Engine workarounds:** whether the gen12 indirect-context timestamp WA and the AUX-table invalidation
    (`FLUSH_DW_CCS`, `GEN12_BCS0_AUX_INV`) are needed when CCS is never used.
+
+9. **Precision of `inversesqrt()` and `log2()`**, on which the version of OpenGL depends as well. The PRM promises less than section
+   4.7.1 of GLSL 4.60 asks:
+
+   | Function | GLSL | PRM (volume 9, "math") |
+   |---|---|---|
+   | `inversesqrt()` | 2 ulp | 3 ulp |
+   | `log2()` outside of [0.5, 2] | 3 ulp | relative 2^-21, 4 to 8 ulp |
+   | `log2()` in [0.5, 2] | absolute 2^-21 | the same |
+   | `1.0 / x`; `exp2()` | 2.5 ulp; 3 + 2 * abs(x) | 1 ulp; 3 ulp |
+
+   `glsuite --precision` measures them and the functions built on them. If the card exceeds a limit, these are the corrections
+   (instructions of the compiler, accuracy computed on the host with fused `mad`):
+   - one Newton step for `inversesqrt()`: 5 more instructions and at most 1.0 ulp from a start value 3 ulp off; 10 more with a
+     test that keeps the results for 0 and infinity;
+   - `log2()` from the exponent and a polynomial of the mantissa: 32 more instructions, at most 0.88 ulp outside of [0.5, 2] and
+     0.16 * 2^-21 inside.
+   - The exponent plus LOG of the mantissa does not suffice: its absolute error of 2^-21 is 4 ulp for results between 1 and 2.
+   - RSQRTM returns the same as RSQ with more bits by the PRM; whether it helps here has not been examined.
+10. **Doubles:** nothing of them has run on the card; `GL_ARB_gpu_shader_fp64` of `glsuite` compares them with those of the CPU.
 
 ## Hardware status
 
