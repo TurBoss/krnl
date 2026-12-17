@@ -1620,14 +1620,11 @@ bool Isel::op_idiv_const(uint32_t d, Val a, uint32_t dbits, bool sgn, bool mod) 
     return true;
 }
 
-// Truncating saturating conversion; NaN -> 0 by masking with (x == x)
+// Truncating saturating conversion; NaN gives the hardware's one value (the IR leaves it unspecified)
 void Isel::op_f2i(uint32_t d, Val a, bool sgn) {
     a.neg = a.abs = false;
     a = reg(a, false);
-    const Val t = vr(vnew()), ok = vr(vnew());
-    emit(cvt(0, rf(a), sgn ? kS32F32 : kU32F32, kRz), t, a);
-    emit(fset(0, kEq, rf(a), R(rf(a)), FMods{}), ok, a, a);
-    emit(logic(0, kAnd, 0, R(0)), vr(d), t, ok);
+    emit(cvt(0, rf(a), sgn ? kS32F32 : kU32F32, kRz), vr(d), a);
 }
 
 void Isel::alu(const Inst& in) {
@@ -1743,20 +1740,11 @@ void Isel::alu(const Inst& in) {
         }
         case Op::kExp2: op_pre_sfu(d, kEx2, s0, sat); break;
         case Op::kLog2: op_sfu(d, kLg2, s0, sat); break;
-        case Op::kPow: { // ex2(lg2(x) * y), pow(x, 0) = 1
-            const uint32_t l = vnew(), mm = vnew(), t = vnew();
-            const Val y = reg(fmods(s1), false);
+        case Op::kPow: { // ex2(lg2(x) * y): pow(x > 0, 0) = 1 and pow(0, y > 0) = 0 follow (IR: undefined otherwise)
+            const uint32_t l = vnew(), mm = vnew();
             op_sfu(l, kLg2, s0, false);
-            op_fmul(mm, vr(l), y, false);
-            op_pre_sfu(t, kEx2, vr(mm), false);
-            const uint32_t isz = vnew();
-            emit(fset(0, kEq, rf(y), R(kRZ), FMods{}), vr(isz), y);
-            const Val one = vr(vnew());
-            emit(mov_imm(0, f2u(1.0f)), one);
-            const uint8_t cc = cond_ne0(vr(isz));
-            emitp(mov(0, 0), kSetTrue(cc), vr(t), one);
-            if (sat) sat_to(d, vr(t));
-            else mov_to(vr(d), vr(t));
+            op_fmul(mm, vr(l), s1, false);
+            op_pre_sfu(d, kEx2, vr(mm), sat);
             break;
         }
         case Op::kSin: op_pre_sfu(d, kSin, s0, sat); break;
@@ -1774,14 +1762,11 @@ void Isel::alu(const Inst& in) {
             if (sat) sat_to(d, vr(t));
             break;
         }
-        case Op::kFract: { // x - floor(x), at most the largest float below 1 (as the IR)
+        case Op::kFract: { // x - floor(x) (the IR does not clamp below 1)
             const Val x = reg(fmods(s0), false);
-            const uint32_t fl = vnew(), df = vnew(), one = vnew();
+            const uint32_t fl = vnew(), t = sat ? vnew() : d;
             emit(cvt(0, rf(x), kF32F32, kRmi), vr(fl), x);
-            emit(fadd(0, rf(x), R(0), false, true), vr(df), x, kZ, vr(fl));
-            emit(mov_imm(0, 0x3f7fffffu), vr(one));
-            const uint32_t t = sat ? vnew() : d;
-            emit(fminmax(0, 0, R(0), false, FMods{}), vr(t), vr(df), vr(one));
+            emit(fadd(0, rf(x), R(0), false, true), vr(t), x, kZ, vr(fl));
             if (sat) sat_to(d, vr(t));
             break;
         }
