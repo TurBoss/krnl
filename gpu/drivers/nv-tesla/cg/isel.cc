@@ -184,9 +184,27 @@ private:
         Val rv;
         uint32_t delta = 0, len = 0;
         uint8_t shift = 0, c = 0;
+        bool inb = false;       // known in bounds: no check
         size_t at = ~size_t{0}; // LIR size right after the setup
     };
     RelIdx rel_last_;
+    // Signed value range of ALU results, for bounds checks known to pass: valid in the block of the definition
+    // until the vreg is written again
+    struct Range {
+        int64_t lo = INT32_MIN, hi = INT32_MAX;
+        size_t at = ~size_t{0}; // LIR size right after the definition
+    };
+    Vec<Range> range_;
+    Range range_of(const Val& v) const {
+        if (v.k == kImm || v.k == kZero) return {static_cast<int32_t>(v.v), static_cast<int32_t>(v.v)};
+        if (v.k != kVReg || v.neg || v.abs || v.v >= range_.size() || range_[v.v].at > L_.code.size()) return {};
+        for (size_t i = range_[v.v].at; i < L_.code.size(); ++i) {
+            bool def = false;
+            for_defs(L_.code[i], [&](uint32_t d) { def |= d == v.v; });
+            if (def || ends_block(L_.code[i])) return {};
+        }
+        return range_[v.v];
+    }
     struct ImmReg {
         uint32_t bits, v;
         uint8_t k, bank; // kImm or kCb (c[bank][bits])
@@ -400,8 +418,9 @@ private:
 
     bool in_local(uint32_t t) const { return tarr_[t] >= 0; }
     // Loads $a1 with (rel + index - first) << shift and sets $c to the bounds check against len; the components of
-    // an access reuse both while nothing in between writes them or the index
-    void rel_index(const Val& rv, uint32_t delta, uint32_t len, uint8_t shift, uint8_t& c) {
+    // an access reuse both while nothing in between writes them or the index. True: the index is known in bounds,
+    // no check (c unset)
+    bool rel_index(const Val& rv, uint32_t delta, uint32_t len, uint8_t shift, uint8_t& c) {
         RelIdx& k = rel_last_;
         if (k.at <= L_.code.size() && k.rv.k == rv.k && k.rv.v == rv.v && k.rv.sub == rv.sub && k.delta == delta &&
             k.len == len && k.shift == shift && rv.k == kVReg) {
@@ -416,7 +435,7 @@ private:
             }
             if (ok) {
                 c = k.c;
-                return;
+                return k.inb;
             }
         }
         Val idx = rv;
@@ -425,12 +444,15 @@ private:
             emit(iadd_imm(0, 0, delta), idx, reg(rv, false));
         }
         idx = reg(idx, false);
-        const Val lim = vr(vnew());
-        emit(mov_imm(0, len), lim);
-        c = cnew();
-        emit(discard_dst(cwrite(iset(0, kLt, rf(idx), R(0), false), c)), kZ, idx, lim, kZ, 0);
+        const Range r = range_of(rv);
+        const bool inb = r.lo + delta >= 0 && r.hi + delta < static_cast<int64_t>(len);
+        if (!inb) {
+            c = cnew();
+            emit(discard_dst(cwrite(iset(0, kLt, rf(idx), R(0), false), c)), kZ, idx, imm_reg(len), kZ, 0);
+        }
         emit(shl_a(kA1, 0, shift), kZ, idx, kZ, kZ, 0);
-        k = RelIdx{rv, delta, len, shift, c, L_.code.size()};
+        k = RelIdx{rv, delta, len, shift, c, inb, L_.code.size()};
+        return inb;
     }
     Val read_temp(uint32_t t, uint8_t c) {
         if (in_local(t)) {
@@ -451,9 +473,15 @@ private:
             a1_vtx_ = x.buf, a1_at_ = L_.code.size();
             return vr(d);
         }
-        uint8_t cc;
-        rel_index(read_temp(x.rel, x.rel_comp), x.buf, gpu::shader::gs_prim_vertices(m_.gs_in), 2, cc);
+        uint8_t cc = 0;
+        const bool inb = rel_index(read_temp(x.rel, x.rel_comp), x.buf, gpu::shader::gs_prim_vertices(m_.gs_in), 2, cc);
         const uint32_t t = vnew();
+        if (inb) {
+            emit(ld_a_rel(0, 0, kA1), vr(t));
+            emit(shl_a(kA1, 0, 0), kZ, vr(t), kZ, kZ, 0);
+            emit(ld_a_vtx(0, slot, kA1), vr(d));
+            return vr(d);
+        }
         emit(mov(0, kRZ), vr(t));
         emitp(ld_a_rel(0, 0, kA1), kSetTrue(cc), vr(t));
         emit(shl_a(kA1, 0, 0), kZ, vr(t), kZ, kZ, 0);
@@ -476,9 +504,9 @@ private:
         const TempArray& a = m_.arrays[static_cast<uint32_t>(ai)];
         return abase_[static_cast<uint32_t>(ai)] + (rel ? 0 : (index - a.first) << ashift_[static_cast<uint32_t>(ai)]) + c * 4u;
     }
-    void rel_local(uint32_t index, uint32_t rel, uint8_t rel_comp, uint8_t& c) {
+    bool rel_local(uint32_t index, uint32_t rel, uint8_t rel_comp, uint8_t& c) {
         const TempArray& a = m_.arrays[static_cast<uint32_t>(tarr_[index])];
-        rel_index(read_temp(rel, rel_comp), index - a.first, a.len, ashift_[static_cast<uint32_t>(tarr_[index])], c);
+        return rel_index(read_temp(rel, rel_comp), index - a.first, a.len, ashift_[static_cast<uint32_t>(tarr_[index])], c);
     }
     uint32_t cbuf_vec4s(uint16_t binding) const {
         for (const auto& cb : m_.cbufs)
@@ -495,10 +523,13 @@ private:
             if (in_local(x.index)) {
                 const uint32_t d = vnew();
                 if (x.rel != kNoRel) {
-                    uint8_t cc;
-                    rel_local(x.index, x.rel, x.rel_comp, cc);
-                    emit(mov(0, kRZ), vr(d));
-                    emitp(ld_l(0, local_off(x.index, c, true), kA1), kSetTrue(cc), vr(d));
+                    uint8_t cc = 0;
+                    if (rel_local(x.index, x.rel, x.rel_comp, cc)) {
+                        emit(ld_l(0, local_off(x.index, c, true), kA1), vr(d));
+                    } else {
+                        emit(mov(0, kRZ), vr(d));
+                        emitp(ld_l(0, local_off(x.index, c, true), kA1), kSetTrue(cc), vr(d));
+                    }
                 } else {
                     emit(ld_l(0, local_off(x.index, c, false)), vr(d));
                 }
@@ -520,11 +551,14 @@ private:
             if (x.rel == kNoRel) {
                 v = cbv(bank, x.index * 16 + c * 4u);
             } else {
-                uint8_t cc;
+                uint8_t cc = 0;
                 const uint32_t d = vnew();
-                rel_index(read_temp(x.rel, x.rel_comp), x.index, cbuf_vec4s(x.buf), 4, cc);
-                emit(mov(0, kRZ), vr(d));
-                emitp(ld_c(0, bank, c, kA1), kSetTrue(cc), vr(d));
+                if (rel_index(read_temp(x.rel, x.rel_comp), x.index, cbuf_vec4s(x.buf), 4, cc)) {
+                    emit(ld_c(0, bank, c, kA1), vr(d));
+                } else {
+                    emit(mov(0, kRZ), vr(d));
+                    emitp(ld_c(0, bank, c, kA1), kSetTrue(cc), vr(d));
+                }
                 v = vr(d);
             }
             break;
@@ -590,9 +624,9 @@ private:
             return;
         }
         if (d.rel != kNoRel) {
-            uint8_t cc;
-            rel_local(d.index, d.rel, d.rel_comp, cc);
-            emit(with_pred(st_l(local_off(d.index, c, true), 0, kA1), kSetTrue(cc)), vr(r), kZ, kZ, kZ, 0);
+            uint8_t cc = 0;
+            const Insn st = st_l(local_off(d.index, c, true), 0, kA1);
+            emit(rel_local(d.index, d.rel, d.rel_comp, cc) ? st : with_pred(st, kSetTrue(cc)), vr(r), kZ, kZ, kZ, 0);
         } else {
             emit(st_l(local_off(d.index, c, false), 0), vr(r), kZ, kZ, kZ, 0);
         }
@@ -781,6 +815,7 @@ private:
     void op_f2i(uint32_t d, Val a, bool sgn);
 
     void alu(const Inst& in);
+    void note_range(Op op, uint32_t d, const Val& s0, const Val& s1);
     void tex(const Inst& in);
     void mem(const Inst& in);
     void ldg_tic(const Inst& in);
@@ -1556,9 +1591,34 @@ void Isel::alu(const Inst& in) {
         case Op::kF2U: op_f2i(d, s0, false); break;
         default: fail("internal: unhandled ALU op"); break;
         }
+        if (res[c] == d) note_range(in.op, d, s0, s1);
     }
     for (uint8_t c = 0; c < 4; ++c)
         if (res[c] != kNoV) commit(in, c, res[c]);
+}
+
+// Range of an integer result from those of its operands (int64 bounds: no overflow in between)
+void Isel::note_range(Op op, uint32_t d, const Val& s0, const Val& s1) {
+    const Range a = range_of(s0), b = range_of(s1);
+    Range r;
+    switch (op) {
+    case Op::kIMax: r = {a.lo > b.lo ? a.lo : b.lo, a.hi > b.hi ? a.hi : b.hi}; break;
+    case Op::kIMin: r = {a.lo < b.lo ? a.lo : b.lo, a.hi < b.hi ? a.hi : b.hi}; break;
+    case Op::kUMin: // unsigned: at most a non-negative bound
+        if (b.lo == b.hi && b.lo >= 0) r = {0, b.hi};
+        else if (a.lo == a.hi && a.lo >= 0) r = {0, a.hi};
+        break;
+    case Op::kAnd:
+        if (b.lo == b.hi && b.lo >= 0) r = {0, b.hi};
+        else if (a.lo == a.hi && a.lo >= 0) r = {0, a.hi};
+        break;
+    case Op::kIAdd: r = {a.lo + b.lo, a.hi + b.hi}; break;
+    default: return;
+    }
+    if (r.lo < INT32_MIN || r.hi > INT32_MAX) return;
+    if (d >= range_.size() && !range_.resize(d + 1)) return;
+    r.at = L_.code.size();
+    range_[d] = r;
 }
 
 // Texture lookups: arguments x, y, z, layer, reference, bias / lod (texture.rst) in one register tuple that

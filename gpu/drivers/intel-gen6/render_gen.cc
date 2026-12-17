@@ -39,6 +39,10 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
 
 bool emit_compute(Device& d, Batch& b, const ComputeSetup& s) { return d.snb() ? compute60(d, b, s) : compute75(d, b, s); }
 
+bool emit_hiz(Device& d, Batch& b, const HwSurf& depth, HizOp op, const HwSurf* stencil, uint8_t value, bool) {
+    return !d.snb() && emit_hiz75(d, b, depth, op, stencil, value);
+}
+
 void emit_finish(Batch&) {} // the fence behind every batch flushes
 
 void timestamp(Device& d, Batch& b, uint64_t addr) { gen(d).timestamp(b, addr); }

@@ -403,9 +403,37 @@ So sampling gets faster where the texels are far apart in rows. Quake gains 3 % 
 where depth and colour take the time; its textures are small. `glsuite` 142 pass, 1 skipped; `vksuite` 1677 checks, `2dsuite` 2203
 pass, all without failures.
 
+### Hierarchical depth
+
+Depth buffers of one sample have a hierarchical buffer behind depth and stencil (`hiz_size()`, `hiz_place()`, `emit_hiz75()`).
+`render_hiz.cc` in intel-common knows which levels and layers are current; `set hiz 0` in `/dev/fb0/ctl` turns it off.
+
+- It has 16 bytes for 8x4 pixels in Y tiles. The hardware derives the place of layers from the depth buffer, with an alignment
+  of 8 (Haswell PRM, "Hierarchical Depth Buffer"); the host test compares pitch, size and distance with `isl`.
+- Clear, depth resolve and ambiguate are `RECTLIST` draws of whole 8x4 blocks. Level 0 is enlarged to them if that moves no
+  layer; a smaller level whose size is no multiple of 8x4 has no hierarchical depth.
+- Depth flush and depth stall are `PIPE_CONTROL`s of their own.
+- A clear of a part of the buffer is a draw. Written as colour it needed a resolve and an ambiguate of the whole buffer, and
+  Quake, which clears 640x480 of 2160x1440, went from 577 to 513 fps.
+- Not yet: multisampled depth, and the fast clear of aligned parts.
+
+Surface Pro 3, one build, `set hiz 0` and 1; Quake X-tiled, modes as the game reports them, `glbench raster` at 2160x1440:
+
+| Test | hiz 0 | hiz 1 |
+|---|---|---|
+| Quake 2160 x 1440 windowed | 140.9, 140.9, 140.9 fps | 213.8, 215.1, 214.4 fps |
+| Quake 640 x 480 windowed | 577.3, 573.5, 578.3 fps | 608.3, 610.5, 608.2, 594.3, 603.1 fps |
+| clear depth | 1079 us | 111 us |
+| clear depth and stencil | 1332 us | 274 us |
+| 16 layers, front to back | 837 us | 152 us |
+| 16 layers, back to front | 2418 us | 1038 us |
+| frame: clear, 16 layers, swap | 43.6 ms | 15.0 ms |
+
+`glsuite` (with `depth_clears`) 149 pass, `vksuite` 2715 checks, `2dsuite` 2203 pass, all without failures.
+
 ## Native layouts (design)
 
-Textures and depth are built for Haswell, see above. This section stays as the plan for Gen6 and for HiZ and fast clears on both.
+Textures and depth are built for Haswell, see above. This section stays as the plan for Gen6 and for fast colour clears on both.
 
 The rule is in coding-style.md, "GPU Data Paths". The shared part (`intel-common`: surfaces only in the native layout, no
 `render_shadow.cc`) belongs to the intel-xe work. This section says what Gen6 and Gen7.5 need from it, in its four steps.
