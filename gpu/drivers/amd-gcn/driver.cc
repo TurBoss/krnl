@@ -1345,79 +1345,13 @@ bool gcn_ring_probe_init(abi::IoRing& ring, GcnDev* d, uint16_t dev_id, uint8_t 
         gcn_log_cons(ring, msg, p);
     }
 
-    if (fence_ok) {
-        d->fence_wptr = d->ring_wptr;
-        d->ring_ready = true;
-        d->pipeline_inited = false;
-        d->gs_rings_dirty = d->tess_rings_dirty = true; // a reset loses the ring registers
-        gcn_invalidate_cache(d);
-        return true;
-    }
+    if (fence_ok) return gcn_ring_up(d), true;
 
     // CP did not respond — re-halt if we unhalted it and fall back cleanly.
     if (loaded_ucode) w32(d, me_cntl_reg, kCpHaltMask);
     d->ring_ready = false;
     d->base.hw_warp_info = adopt_live_ring ? 4u : 5u;
     return false;
-}
-
-// "lost=<where>,grbm:..,g2:..,cp:..,sh:..,rptr:..,wptr:..,pkt:..,done:..,wait:.." of the last ring timeout
-size_t gcn_lost_str(const GcnDev* d, char* buf, size_t p) {
-    auto hex = [&](const char* k, uint32_t v) {
-        p = usr::append_str(buf, p, k);
-        for (int sh = 28; sh >= 0; sh -= 4) {
-            const uint32_t nib = (v >> sh) & 0xFu;
-            buf[p++] = static_cast<char>(nib < 10u ? ('0' + nib) : ('a' + nib - 10u));
-        }
-    };
-    const auto& l = d->lost;
-    p = usr::append_str(buf, p, "lost=");
-    buf[p++] = l.where;
-    hex(",grbm:", l.grbm), hex(",g2:", l.grbm2), hex(",cp:", l.cp_stat), hex(",sh:", l.sh);
-    p = usr::append_str(buf, p, ",rptr:"), p = usr::append_uint(buf, p, l.rptr);
-    p = usr::append_str(buf, p, ",wptr:"), p = usr::append_uint(buf, p, l.wptr);
-    hex(",pkt:", l.pkt);
-    p = usr::append_str(buf, p, ",done:"), p = usr::append_uint(buf, p, l.done);
-    p = usr::append_str(buf, p, ",wait:"), p = usr::append_uint(buf, p, l.wait);
-    p = usr::append_str(buf, p, ",ops:");
-    for (uint32_t i = 0; i < sizeof(l.ops); ++i)
-        if (const char c = l.ops[(l.nops + i) % sizeof(l.ops)]) buf[p++] = c;
-    return p;
-}
-
-void gcn_ring_disable(GcnDev* d, char where) {
-    auto& l = d->lost;
-    l.grbm = r32(d, kRegGrbmStatus), l.grbm2 = r32(d, 0x8014u), l.cp_stat = r32(d, kRegCpStat), l.sh = r32(d, 0x9B7Cu);
-    l.rptr = r32(d, kRegCpRb0Rptr) & kRingMaskDw, l.wptr = d->ring_wptr, l.where = where, l.wait = d->fence_seq;
-    for (uint32_t i = 0; i < sizeof(l.ops); ++i) l.ops[i] = d->ops[i];
-    for (uint32_t i = 0; i < sizeof(l.draw); ++i) l.draw[i] = d->dbg_last[i];
-    for (uint32_t i = 0; i < 24u; ++i) l.tex[i] = d->dbg_tex[i];
-    d->lost_fs.clear();
-    for (size_t i = 0; i < d->dbg_fs.size(); ++i) (void)d->lost_fs.push(d->dbg_fs[i]);
-    l.nops = d->nops;
-    l.pkt = abi::le32_to_cpu(reinterpret_cast<volatile uint32_t*>(d->ring_va)[l.rptr]);
-    l.done = d->wb_va ? abi::le32_to_cpu(reinterpret_cast<volatile uint32_t*>(d->wb_va)[kWbFenceIdx]) : 0u;
-    if (d->ring) {
-        char msg[192]{};
-        const size_t p = gcn_lost_str(d, msg, 0);
-        msg[p] = '\n';
-        gcn_log_cons(*d->ring, msg, p + 1u);
-    }
-    ++d->reset_count;
-    d->ring_ready = false;
-    d->base.hw_2d_accel = false;
-    d->base.hw_3d_accel = false;
-    d->base.hw_warp1    = false;
-    // The ring stays down: everything queued is lost and its fences count as reached
-    auto* wb = reinterpret_cast<volatile uint32_t*>(d->wb_va);
-    if (!wb) return;
-    gcn_hdp_flush(d);
-    const uint32_t hung = abi::le32_to_cpu(wb[kWbFenceIdx]) + 1u;
-    if (d->ring_wptr != d->fence_wptr) ++d->fence_seq, d->fence_wptr = d->ring_wptr;
-    wb[kWbFenceIdx] = abi::cpu_to_le32(d->fence_seq);
-    wb[kWbDrawIdx] = abi::cpu_to_le32(d->draw_fence);
-    d->busy.clear(), d->untracked = true;
-    if (d->base.gpu_reset) d->base.gpu_reset(&d->base, {false, true, 0u, hung, d->fence_seq});
 }
 
 // /dev/fb0/ctl: ring timeouts, the registers of the last one, the GART size
@@ -1493,9 +1427,11 @@ void gcn_hw_status(FbDev* self, gpu::Vec<char>& out) {
             for (size_t k = 0; k < p2; ++k) (void)out.push(b[k]);
         }
     }
-    if (d->lost.where && d->lost.draw[0]) {
+    if (d->lost.where && d->lost.draw.set) {
+        char note[256];
+        gcn_draw_note_text(d->lost.draw, note, sizeof note);
         for (const char* c = " draw="; *c; ++c) (void)out.push(*c);
-        for (const char* c = d->lost.draw; *c; ++c) (void)out.push(*c);
+        for (const char* c = note; *c; ++c) (void)out.push(*c);
         for (const char* c = " tex="; *c; ++c) (void)out.push(*c);
         for (uint32_t i = 0; i < 24u; ++i)
             for (int sh = 28; sh >= -4; sh -= 4) {
@@ -1529,17 +1465,13 @@ bool gcn_ring_wait_space(GcnDev* d, uint32_t dwords) {
     if (((rptr0 - d->ring_wptr - 1u) & kRingMaskDw) >= need) return true;
     // Commit any deferred packets so the CP can drain the ring and free space.
     if (d->ring_wptr != d->ring_committed_wptr) gcn_ring_commit(d);
-    for (uint32_t spin = 0; spin < 5000000u; ++spin) {
-        if ((spin & 63u) == 0u) gcn_hdp_flush(d);
-        const uint32_t rptr = abi::le32_to_cpu(wb[kWbRptrIdx]) & kRingMaskDw;
-        const uint32_t free_dw = (rptr - d->ring_wptr - 1u) & kRingMaskDw;
-        if (free_dw >= need) return true;
-        if ((spin & 4095u) == 4095u) {
-            const uint32_t mmio_rptr = r32(d, kRegCpRb0Rptr) & kRingMaskDw;
-            if (((mmio_rptr - d->ring_wptr - 1u) & kRingMaskDw) >= need) return true;
-        }
-        asm volatile("" ::: "memory");
-    }
+    if (gcn_poll(d, 5000000u, 63u, [&](uint32_t spin) {
+            const uint32_t rptr = abi::le32_to_cpu(wb[kWbRptrIdx]) & kRingMaskDw;
+            if (((rptr - d->ring_wptr - 1u) & kRingMaskDw) >= need) return true;
+            const uint32_t mmio_rptr = (spin & 4095u) == 4095u ? r32(d, kRegCpRb0Rptr) & kRingMaskDw : rptr;
+            return ((mmio_rptr - d->ring_wptr - 1u) & kRingMaskDw) >= need;
+        }))
+        return true;
     gcn_ring_disable(d, 's');
     return false;
 }
@@ -1595,6 +1527,11 @@ void gcn_ih_init(GcnDev* d) {
     d->ih_enabled = true;
 }
 
+uint64_t gcn_clock_us(const GcnDev* d) { return d->ring ? usr::clock_us(*d->ring) : 0u; }
+void gcn_still_working(const GcnDev* d) {
+    if (d->ring) usr::still_working(*d->ring);
+}
+
 void gcn_wait_idle(FbDev* self) {
     auto* d = reinterpret_cast<GcnDev*>(self);
     if (!d->ring_ready) {
@@ -1617,18 +1554,14 @@ void gcn_wait_idle(FbDev* self) {
 
     auto* wb = reinterpret_cast<volatile uint32_t*>(d->wb_va);
     // Low-latency poll on VRAM writeback fence (avoids 200ms+ kIrqWait stalls on lines without EOP IRQ)
-    for (uint32_t spin = 0; spin < 5000000u; ++spin) {
-        if ((spin & 31u) == 0u) gcn_hdp_flush(d);
-        if (abi::le32_to_cpu(wb[kWbFenceIdx]) >= seq) {
-            if (d->ih_enabled) gcn_ih_drain(d);
-            if (!d->vb_hold) d->vb_write_off = 0u;
-            d->last_desc_valid = false;
-            d->tc_dirty = true;
-            d->pipe_cb_dirty = false;
-            d->busy.clear(), d->untracked = false, d->tracked_work = d->ring_work, ++d->idles;
-            return;
-        }
-        asm volatile("" ::: "memory");
+    if (gcn_poll(d, 5000000u, 31u, [&](uint32_t) { return abi::le32_to_cpu(wb[kWbFenceIdx]) >= seq; })) {
+        if (d->ih_enabled) gcn_ih_drain(d);
+        if (!d->vb_hold) d->vb_write_off = 0u;
+        d->last_desc_valid = false;
+        d->tc_dirty = true;
+        d->pipe_cb_dirty = false;
+        d->busy.clear(), d->untracked = false, d->tracked_work = d->ring_work, ++d->idles;
+        return;
     }
     gcn_ring_disable(d, 'i');
 }

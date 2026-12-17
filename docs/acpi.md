@@ -148,5 +148,6 @@ Events:
   hotplug on the `pc` machine, which arrives as `\_SB.PCI0.SE0 0x1` in `/acpi/event`.
 - `scripts/test-battery.cc`: the battery values of a Surface Pro 3 and a MacBook Air, and SMBus transfers through a modelled
   embedded controller. In QEMU, an extra SSDT with a battery and an adapter tested the driver and its events.
-- A Surface Pro 3 (Haswell) and a MacBook Air (Sandy Bridge) run the service, their battery and adapter methods return
-  sensible values. The battery driver and the `acpi-ec` bus have not run on them yet.
+- On a Surface Pro 3 (Haswell, control method battery) and a MacBook Air (Sandy Bridge, Smart Battery through `acpi-ec`)
+  the battery driver reports what the firmware and the battery return. The MacBook Air also noticed the unplugged adapter
+  and the discharge. Open: charging, unplugging the Surface, sleep.

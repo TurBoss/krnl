@@ -25,11 +25,16 @@ public:
 
     void add(uint64_t base, uint64_t size) {
         if (size == 0) return;
-        for (MemRegion& r : *this) {
-            if (base + size == r.base) r.base = base;
-            else if (base != r.base + r.size) continue;
-            r.size += size;
-            return;
+        for (uint32_t i = 0; i < count_;) { // a range can join two others
+            const MemRegion r = regions_[i];
+            if (base + size != r.base && base != r.base + r.size) {
+                ++i;
+                continue;
+            }
+            base = base < r.base ? base : r.base;
+            size += r.size;
+            regions_[i] = regions_[--count_];
+            i = 0;
         }
         if (count_ == cap_ && !grow()) {
             lost_ += size;
@@ -66,13 +71,15 @@ public:
     void reserve(uint64_t base, uint64_t size, size_t page = 4096) {
         const uint64_t lo = base & ~static_cast<uint64_t>(page - 1u);
         const uint64_t hi = (base + size + page - 1u) & ~static_cast<uint64_t>(page - 1u);
-        for (uint32_t i = 0, n = count_; i < n; ++i) {
+        for (uint32_t i = 0; i < count_;) {
             const uint64_t start = regions_[i].base, end = start + regions_[i].size;
-            if (lo >= end || hi <= start) continue;
+            if (lo >= end || hi <= start) {
+                ++i;
+                continue;
+            }
             regions_[i].size = lo > start ? lo - start : 0;
-            if (hi >= end) continue;
-            if (lo <= start) regions_[i] = MemRegion{.base = hi, .size = end - hi, .kind = kMemUsable, .reserved = 0};
-            else add(hi, end - hi);
+            if (hi < end) add(hi, end - hi), i = 0; // moves entries
+            else ++i;
         }
     }
 

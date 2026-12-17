@@ -101,6 +101,10 @@ public:
     void yield() const {
         if (ring_) (void)usr::ring_call(*ring_, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 0));
     }
+    // Clients of a server that answers nobody for seconds go on waiting (abi::kReplyWorking)
+    void still_working() const {
+        if (ring_) usr::still_working(*ring_);
+    }
     // Physically contiguous DMA memory mapped at the free user address va; false without it
     bool dma_alloc(uintptr_t va, uint32_t bytes, uint64_t& phys) const {
         if (!ring_) return false;

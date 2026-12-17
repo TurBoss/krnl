@@ -88,6 +88,7 @@ struct PipeCtx {
     };
     gpu::Vec<uint32_t> cb_shadow[kDrvStages][kCbSlots]; // words last uploaded to c[slot] of the stage
     gpu::Vec<uint32_t> scratch;
+    gpu::Vec<uint8_t> cpu_rows; // the rectangle of a colour BO open for the CPU (color_cpu_begin)
     bool cb_bound[kDrvStages][kCbSlots]{};
     uint64_t cb_obj[kDrvStages][kCbSlots]{};   // buffer object VA bound in place of the driver buffer, 0: none
     uint32_t cb_obj_bytes[kDrvStages][kCbSlots]{};
@@ -105,6 +106,8 @@ struct PipeCtx {
     bool fp_aa = false;    // and line coverage (draw_aa_lines)
     uint32_t stage_use = 0;
     uint32_t busy_read = 0; // chan.seq when busy_prune last read the fence counter
+    uint32_t busy_done = 0; // chan.seq_done of the last pruning pass: entries since carry later sequences
+    bool busy_pruned = false;
     // State of the last draw that the next one compares with: a copy of all of P::State costs more than the draw
     struct Last {
         P::Viewport vp;
@@ -1004,6 +1007,7 @@ bool sbuf_tex(const P::State& st, uint32_t s, uint32_t b, P::TexBinding& tb) {
 }
 
 bool draw_ok(Device& d, const P::State& st, const P::Draw& dr) {
+    ++d.accel->draw_checks;
     const Prog* vp = st.vs ? prog(st.vs) : nullptr;
     const Prog* fp = fp_for(d, st);
     if (!vp || !fp || vp->stage != S::Stage::kVertex || fp->stage != S::Stage::kFragment) return no(d, "program pair");
@@ -1342,9 +1346,10 @@ P::Rect view_window(const P::View& w, uint32_t fb_w, uint32_t fb_h) {
     return {static_cast<uint32_t>(x0), static_cast<uint32_t>(y0), static_cast<uint32_t>(x1 - x0), static_cast<uint32_t>(y1 - y0)};
 }
 
-// Per viewport index (arrays of 16): VIEWPORT_HORIZ is the target size, SCISSOR the window
+// Per viewport index (arrays of 16): VIEWPORT_HORIZ is the target size, SCISSOR the window.
+// DEPTH_RANGE clamps fragment depth when clamping and discards fragments beyond it otherwise: [0, 1] then.
 void emit_viewport(Pb& pb, const P::State& st, uint32_t fb_w, uint32_t fb_h) {
-    const bool halfz = st.rs.flags & abi::kPipeRsClipHalfZ;
+    const bool halfz = st.rs.flags & abi::kPipeRsClipHalfZ, clamp = st.rs.flags & abi::kPipeRsDepthClamp;
     for (uint32_t i = 0; i < st.views; ++i) {
         const P::View w = P::view(st, i);
         const P::Viewport& v = w.vp;
@@ -1352,7 +1357,8 @@ void emit_viewport(Pb& pb, const P::State& st, uint32_t fb_w, uint32_t fb_h) {
         const float sz = halfz ? v.zfar - v.znear : (v.zfar - v.znear) * 0.5f;
         const float tz = halfz ? v.znear : (v.zfar + v.znear) * 0.5f;
         pb.mthd(k3d, mVpScale + 32 * i, fu(sx), fu(sy), fu(sz), fu(tx), fu(ty), fu(tz));
-        const float zmin = v.znear < v.zfar ? v.znear : v.zfar, zmax = v.znear < v.zfar ? v.zfar : v.znear;
+        const float zmin = !clamp ? 0.0f : v.znear < v.zfar ? v.znear : v.zfar;
+        const float zmax = !clamp ? 1.0f : v.znear < v.zfar ? v.zfar : v.znear;
         if (i) pb.mthd(k3d, mVpHoriz + 16 * i, fb_w << 16, fb_h << 16);
         pb.mthd(k3d, mDepthRange + 16 * i, fu(zmin), fu(zmax));
         const P::Rect r = view_window(w, fb_w, fb_h);
@@ -1851,6 +1857,8 @@ void busy_prune(Device& d, bool fresh = false) {
     gpu::Vec<PipeCtx::Access>& b = c.busy;
     if (b.size() && (fresh || c.busy_read != d.chan.seq) && static_cast<int32_t>(d.chan.seq_done - d.chan.seq) < 0)
         (void)fence_done(d, d.chan.seq), c.busy_read = d.chan.seq;
+    if (c.busy_pruned && c.busy_done == d.chan.seq_done) return;
+    c.busy_pruned = true, c.busy_done = d.chan.seq_done;
     for (size_t i = 0; i < b.size();) {
         if (static_cast<int32_t>(d.chan.seq_done - b[i].seq) >= 0) {
             b[i] = b[b.size() - 1];
@@ -2116,7 +2124,7 @@ bool draw_strip_adj(FbDev* self, const P::State& st, const P::Draw& dr, uint32_t
 
 bool prims_report(Device& d, PipeCtx& c, const P::State& st, QSlot (&pq)[kCounters][2], uint32_t e);
 
-bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr);
+bool draw_checked(FbDev* self, P::State& st, const P::Draw& dr);
 
 // Antialiased lines the GPU draws as quads (line_aa.h): independent segments, strips and loops without a geometry
 // shader; stippled strips and loops carry the stipple counter across their segments, so the hardware draws those
@@ -2176,20 +2184,24 @@ int draw_aa_lines(FbDev* self, const P::State& st, const P::Draw& dr) {
                      abi::kPipeRsOffsetFill | abi::kPipeRsOffsetLine | abi::kPipeRsOffsetPoint);
     as.rs.cull = abi::PipeCull::kNone, as.rs.poly_front = as.rs.poly_back = abi::PipePolyMode::kFill;
     c.fp_aa = true;
-    const int r = !draw_ok(d, as, dr) ? -1 : pipe_draw(self, as, dr) ? 1 : 0;
+    const int r = !draw_ok(d, as, dr) ? -1 : draw_checked(self, as, dr) ? 1 : 0;
     c.fp_aa = false;
     return r;
 }
 
 bool pipe_draw_supported(FbDev* self, const P::State& st, const P::Draw& dr) { return draw_ok(dev(self), st, dr); }
+// gpu-srv marks what pipe_draw_supported accepted just before; the driver's own draws are checked here
+bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
+    return (dr.supported || draw_ok(dev(self), st, dr)) && draw_checked(self, st, dr);
+}
 uint32_t shadow_mask(const P::State& st);
 bool draw_shadowed(FbDev* self, const P::State& st, const P::Draw& dr, uint32_t mask);
 
-bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
+// A draw draw_ok accepted
+bool draw_checked(FbDev* self, P::State& st, const P::Draw& dr) {
     Device& d = dev(self);
     Accel& a = *d.accel;
     PipeCtx& c = ctx(d);
-    if (!draw_ok(d, st, dr)) return false;
     if (const uint32_t m = shadow_mask(st)) return draw_shadowed(self, st, dr, m);
     if (aa_lines(d, st, dr))
         if (const int r = draw_aa_lines(self, st, dr); r >= 0) return r;
@@ -2277,7 +2289,7 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
         if (!c.valid || t.w != c.fb_w || t.h != c.fb_h || __builtin_memcmp(&l.vp, &st.vp, sizeof(st.vp)) ||
             l.scissor_en != st.scissor_en || !views_same ||
             __builtin_memcmp(&l.scissor, &st.scissor, sizeof(st.scissor)) ||
-            ((l.rs.flags ^ st.rs.flags) & abi::kPipeRsClipHalfZ))
+            ((l.rs.flags ^ st.rs.flags) & (abi::kPipeRsClipHalfZ | abi::kPipeRsDepthClamp)))
             emit_viewport(pb, st, t.w, t.h);
         bool ms_valid = c.valid;
         if (!c.valid || __builtin_memcmp(&l.rs, &st.rs, sizeof(st.rs)) || c.last_vp != progs[0] || c.last_gp != progs[2] ||
@@ -2872,7 +2884,7 @@ bool zs_serialize(Device& d) {
 }
 
 bool zs_convert(FbDev* self, const P::Surface& dst, const P::Rect& area, const P::Surface& src, const float c0[4],
-                uint8_t cmask);
+                uint8_t cmask, abi::PipeFilter filter);
 
 // Draws the source as a texture into area of the destination (Mesa nv50_blit_3d): unnormalized coordinates
 // c0.xy * pixel centre + c0.zw, mirrored by negative scales; depth texels as their colour view, cmask per channel.
@@ -2884,11 +2896,11 @@ bool blit_draw(FbDev* self, const P::Surface& dst, const P::Rect& area, const P:
     const bool zs = P::fmt_info(dst.fmt).kind == P::kDepth || P::fmt_info(src.fmt).kind == P::kDepth;
     const bool zms = zs && dst.samples > 1;
     if (zs) {
-        if (dst.fmt != src.fmt || src.samples > 1 || (sv.fmt = zs_view(dst.fmt)) == PipeFmt::kNone ||
-            filter != abi::PipeFilter::kNearest)
+        if (dst.fmt != src.fmt || src.samples > 1 || (sv.fmt = zs_view(dst.fmt)) == PipeFmt::kNone)
             return no(d, "blit formats dst<<8|src", ev(dst.fmt) << 8 | ev(src.fmt));
-        // zeta storage is sampled in its depth format
-        if (placed(src) || placed(dst)) return zs_convert(self, dst, area, src, c0, cmask);
+        // zeta storage and filtered depth are sampled in the depth format
+        if (placed(src) || placed(dst) || filter != abi::PipeFilter::kNearest)
+            return zs_convert(self, dst, area, src, c0, cmask, filter);
         if (!zms) dv.fmt = sv.fmt;
         // the newest texels may be in zeta or colour copies; the result lands in the pitch surfaces
         resolve(d, d.scanout_vram + src.mem.vram, src.mem.size);
@@ -2967,7 +2979,7 @@ bool ms_blit_region(FbDev* self, const P::Surface& dst, const P::Surface& src, c
 // kSwzStencil view), packed by zs_fp into the colour view of the destination; nearest c0 mapping as blit_draw.
 // Destinations in a driver layout or multisampled are drawn in place in their zeta storage type (rt_view).
 bool zs_convert(FbDev* self, const P::Surface& dst, const P::Rect& area, const P::Surface& src, const float c0[4],
-                uint8_t cmask) {
+                uint8_t cmask, abi::PipeFilter filter) {
     Device& d = dev(self);
     P::Surface dv = dst;
     const bool stencil = P::fmt_has_stencil(dst.fmt) && P::fmt_has_stencil(src.fmt);
@@ -2995,7 +3007,7 @@ bool zs_convert(FbDev* self, const P::Surface& dst, const P::Rect& area, const P
             tb.tex.driver_layout = true, tb.tex.pitch = 0;
         if (u) tb.tex.swizzle[0] = nv::g80::kSwzStencil;
         tb.samp.wrap[0] = tb.samp.wrap[1] = tb.samp.wrap[2] = abi::PipeWrap::kClampToEdge;
-        tb.samp.min = tb.samp.mag = abi::PipeFilter::kNearest;
+        tb.samp.min = tb.samp.mag = u ? abi::PipeFilter::kNearest : filter; // depth filters, stencil does not
         tb.samp.mip = abi::PipeMipFilter::kNone, tb.samp.unnormalized = true;
     }
     st.cb[1][0].cpu = reinterpret_cast<const uint8_t*>(c0), st.cb[1][0].bytes = 16;
@@ -3014,13 +3026,13 @@ bool pipe_blit_region(FbDev* self, const P::Surface& dst, const P::Surface& src,
     if (dst.samples > 1 || src.samples > 1) return ms_blit_region(self, dst, src, b);
     uint8_t cmask = 0xf;
     if (zs) {
-        // scaled linear depth blits filter depth values (sw_pipe_blit_region)
+        // scaled linear blits filter the depth values (mipmaps), stencil has no filter;
         // between depth formats the depth converts and the stencil copies (both formats need stencil for it)
         if (zs_view(dst.fmt) == PipeFmt::kNone || zs_view(src.fmt) == PipeFmt::kNone ||
             (dst.fmt != src.fmt && (b.mask & abi::kPipeBlitStencil) &&
              (!P::fmt_has_stencil(dst.fmt) || !P::fmt_has_stencil(src.fmt))) ||
-            (b.filter == abi::PipeFilter::kLinear && !P::unscaled(b)))
-            return false;
+            (b.filter == abi::PipeFilter::kLinear && !P::unscaled(b) && (b.mask & abi::kPipeBlitStencil)))
+            return no(dev(self), "depth region blit formats dst<<8|src", ev(dst.fmt) << 8 | ev(src.fmt));
         if (dst.fmt == PipeFmt::kZ24UnormS8Uint) // depth in bytes 0-2, stencil in byte 3
             cmask = (b.mask & abi::kPipeBlitDepth ? 7 : 0) | (b.mask & abi::kPipeBlitStencil ? 8 : 0);
         else if (dst.fmt == PipeFmt::kZ32FloatS8X24Uint) // depth in word 0, stencil in word 1
@@ -3047,14 +3059,14 @@ bool pipe_blit_region(FbDev* self, const P::Surface& dst, const P::Surface& src,
         return true;
     if (x1 - x0 > kMaxDim || y1 - y0 > kMaxDim) return false;
     const bool scaled = !P::unscaled(b);
-    const abi::PipeFilter filter = zs || !scaled ? abi::PipeFilter::kNearest : b.filter;
+    const abi::PipeFilter filter = !scaled ? abi::PipeFilter::kNearest : b.filter;
     // GL source positions are multiples of 1 / (2 * extent): a quarter of that keeps edge ties on the upper texel
     // (floor) against float rounding, and moves no other sample across an edge
     if (filter == abi::PipeFilter::kNearest) {
         c0[2] += 0.25f / static_cast<float>(b.dst[2] > b.dst[0] ? b.dst[2] - b.dst[0] : b.dst[0] - b.dst[2]);
         c0[3] += 0.25f / static_cast<float>(b.dst[3] > b.dst[1] ? b.dst[3] - b.dst[1] : b.dst[1] - b.dst[3]);
     }
-    if (zs && dst.fmt != src.fmt) return zs_convert(self, dst, {x0, y0, x1 - x0, y1 - y0}, src, c0, cmask);
+    if (zs && dst.fmt != src.fmt) return zs_convert(self, dst, {x0, y0, x1 - x0, y1 - y0}, src, c0, cmask, filter);
     return blit_draw(self, dst, {x0, y0, x1 - x0, y1 - y0}, src, c0, filter, cmask);
 }
 
@@ -3143,7 +3155,7 @@ bool draw_shadowed(FbDev* self, const P::State& st, const P::Draw& dr, uint32_t 
             c.fp_clamp |= (P::fmt_info(st.color[i].fmt).kind == P::kSnorm ? 0x100u : 1u) << i;
         }
     }
-    const bool drawn = pipe_draw(self, ss, dr);
+    const bool drawn = draw_ok(dev(self), ss, dr) && draw_checked(self, ss, dr);
     c.fp_clamp = 0;
     if (!drawn) return false;
     for (uint32_t m = mask; m; m &= m - 1) {
@@ -3760,7 +3772,7 @@ QueryState query_result(FbDev* self, P::Query* q, bool wait, uint64_t& value) {
             (void)fence_emit(d); // the reports' fence
         if (!wait) return push_kick(d), QueryState::kPending;
         if (!fence_wait(d, fence_emit(d))) return QueryState::kLost;
-        if (!d.mmio.wait(2000 * kMsec, collect)) return d.fail("pipe: query report timeout"), QueryState::kLost;
+        if (!wait_working(d.mmio, d.sys, 2000 * kMsec, collect)) return d.fail("pipe: query report timeout"), QueryState::kLost;
     }
     value = h->total;
     return QueryState::kReady;
@@ -3839,34 +3851,6 @@ bool tex_slice(const Device& d, const P::Texture& t, uint32_t level, uint32_t la
     return true;
 }
 
-// Byte offset of (xb bytes, y) in a block-linear slice: GOBs of 64 bytes x 4 rows, stacked 1 << ty high per block
-inline uint64_t bl_byte(uint32_t xb, uint32_t y, uint32_t pitch, uint32_t tile) {
-    const uint32_t ty = tile >> 4 & 0xf, bh = 4u << ty;
-    return (uint64_t{y / bh} * (pitch / 64) + xb / 64) * (256u << ty) + (y % bh) / 4 * 256 + (y % 4) * 64 + xb % 64;
-}
-
-// Small writes to a level nothing on the GPU still accesses: CPU stores in GOB order through BAR1 (as pipe_write)
-bool tex_write_bar1(Device& d, const BlSlice& o, uint64_t vram, uint32_t xb, uint32_t y, uint32_t row, uint32_t h,
-                    const uint8_t* src) {
-    volatile uint8_t* base = d.bar1 + vram + o.off;
-    for (uint32_t r = 0; r < h; ++r, src += row)
-        for (uint32_t i = 0; i < row;) {
-            const uint32_t x = xb + i, n = 64 - x % 64 < row - i ? 64 - x % 64 : row - i;
-            volatile uint8_t* p = base + bl_byte(x, y + r, o.pitch, o.tile);
-            uint32_t k = 0;
-            for (; k + 4 <= n && !(x & 3); k += 4) {
-                uint32_t w;
-                __builtin_memcpy(&w, src + i + k, 4);
-                *reinterpret_cast<volatile uint32_t*>(p + k) = w;
-            }
-            for (; k < n; ++k) p[k] = src[i + k];
-            i += n;
-        }
-    ++d.stage.stats.tex_bar1;
-    ctx(d).mem_dirty = true;
-    return true;
-}
-
 // Rows staged in the streaming ring, then copied by the 2D engine into the block-linear slice (as mip_chain).
 bool pipe_tex_write(FbDev* self, const P::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y,
                     uint32_t w, uint32_t h, const void* data) {
@@ -3882,12 +3866,6 @@ bool pipe_tex_write(FbDev* self, const P::Texture& t, uint32_t level, uint32_t l
     const auto* src = static_cast<const uint8_t*>(data);
     // depth goes on M2MF, the 2D engine traps in ZF32_X24S8 pages (zeta_m2mf)
     const bool zeta = zeta_fmt(t.fmt) != kZetaFmtNone;
-    const uint64_t vram = d.scanout_vram + t.mem.vram;
-    if (d.tex_bar1 && !zeta && uint64_t{row} * h < kBar1Max) {
-        busy_prune(d, true);
-        if (d.cpu_visible(vram, t.mem.size) && !busy_hit(d, vram, t.mem.size, false))
-            return tex_write_bar1(d, o, vram, x * bpp, y, row, h, src);
-    }
     auto rows_in = [&](uint64_t from, uint32_t done, uint32_t n) {
         Pb pb(d, zeta ? 4 + m2mf_tiled_words(n) : kCopyWords);
         if (!pb.ok()) return false;
@@ -4117,9 +4095,60 @@ bool color_show(FbDev* self, const fb::ColorSurf& s, bool vsync) {
     return nv::disp_flip(d, d.scanout_vram + s.vram_off, s.pitch / 64, vsync);
 }
 
-// No CPU view: gpu-srv copies through a linear BO with the pipe's blit.
-bool color_cpu_begin(FbDev*, const fb::ColorSurf&, const P::Rect&, bool, fb::CpuRows&) { return false; }
-void color_cpu_end(FbDev*, const fb::ColorSurf&, const P::Rect&, bool) {}
+// The CPU works on a copy of the rectangle in cached memory: read through the staging buffer, written back through
+// staging slots by the 2D engine. Uncached BAR1 reads of a linear copy cost milliseconds per small glReadPixels.
+bool color_slice(const Device& d, const fb::ColorSurf& s, const P::Rect& r, BlSlice& o) {
+    const uint32_t tile = s.tiling & 0xff;
+    if ((s.tiling & ~0xffu) != kTiled || !r.w || !r.h || uint64_t{r.x} + r.w > s.width || uint64_t{r.y} + r.h > s.height ||
+        !in_fb(d, s.vram_off, s.bytes) || P::fmt_info(s.fmt).bytes != 4)
+        return false;
+    o.pitch = s.pitch, o.rows = bl_align(s.height, bl_tile_rows(tile)), o.tile = tile;
+    o.va = bl_base(s.fmt) + d.scanout_vram + s.vram_off;
+    return uint64_t{o.pitch} * o.rows <= s.bytes;
+}
+
+bool color_cpu_begin(FbDev* self, const fb::ColorSurf& s, const P::Rect& r, bool keep, fb::CpuRows& out) {
+    Device& d = dev(self);
+    if (!d.accel || !d.accel->pipe) return false;
+    PipeCtx& c = ctx(d);
+    BlSlice o;
+    const uint32_t row = r.w * 4;
+    if (!color_slice(d, s, r, o) || !c.cpu_rows.resize(size_t{row} * r.h)) return false;
+    if (keep && !stage_read_tiled(d, o.va, o.pitch, o.rows, o.tile, r.x * 4, r.y, row, r.h, raw_2d_fmt(4), 4,
+                                  c.cpu_rows.data()))
+        return false;
+    out = {c.cpu_rows.data(), row};
+    return true;
+}
+
+void color_cpu_end(FbDev* self, const fb::ColorSurf& s, const P::Rect& r, bool written) {
+    Device& d = dev(self);
+    PipeCtx& c = ctx(d);
+    BlSlice o;
+    const uint32_t row = r.w * 4, pitch = (row + 63) & ~63u;
+    if (!written) return;
+    if (!color_slice(d, s, r, o) || c.cpu_rows.size() < size_t{row} * r.h || pitch > Staging::kSlotBytes || !stage_map(d))
+        return d.log("color_cpu_end: CPU rows not written back, rows", r.h);
+    const Surf2d dst{o.va, 0, s.width, o.rows, true, raw_2d_fmt(4), o.tile};
+    batch_flush(d);
+    const uint32_t per = Staging::kSlotBytes / pitch;
+    for (uint32_t done = 0; done < r.h;) {
+        const uint32_t n = r.h - done < per ? r.h - done : per;
+        uint32_t off;
+        uint8_t* cpu;
+        if (!stage_slot(d, off, cpu)) return d.log("color_cpu_end: no staging, rows lost", r.h - done);
+        for (uint32_t i = 0; i < n; ++i) __builtin_memcpy(cpu + i * pitch, c.cpu_rows.data() + size_t{done + i} * row, row);
+        {
+            Pb pb(d, 2 + kCopyWords);
+            if (!pb.ok()) return d.log("color_cpu_end: no push buffer, rows lost", r.h - done);
+            pb.mthd(k3d, mSerialize, 0); // draws on the target finish first
+            copy_rect(pb, dst, {kVmSysBase + off, pitch, r.w, n, false, raw_2d_fmt(4)}, r.x, r.y + done, 0, 0, r.w, n);
+        }
+        if (!stage_used(d, n * pitch)) return d.log("color_cpu_end: staging failed, rows lost", r.h - done);
+        done += n;
+    }
+    c.mem_dirty = c.busy2d = true; // later draws order after the copies
+}
 
 void pipe_hook(Device& d) {
     if (!d.accel || !d.accel->pipe) return;
@@ -4143,7 +4172,6 @@ void pipe_hook(Device& d) {
     // "set tiling 0" keeps new textures other than 3D ones pitch, for comparisons
     b.hw_set = [](FbDev* self, const char* key, size_t len, uint32_t value) {
         if (len == 6 && !__builtin_memcmp(key, "tiling", 6)) return dev(self).tiling = value != 0, true;
-        if (len == 8 && !__builtin_memcmp(key, "tex_bar1", 8)) return dev(self).tex_bar1 = value != 0, true;
         return false;
     };
     b.pipe_query_create = query_create;

@@ -8,32 +8,39 @@
 
 namespace hal {
 
-// Maps the RAM from first_gib on; top has one entry per 512 GiB. Gigabytes only partly RAM get 2 MiB entries,
-// so nothing else is mapped. New tables come from below table_limit; RAM is dropped where they run out.
+// Maps [base, end) from first_gib on; top has one entry per 512 GiB. Gigabytes only partly RAM get 2 MiB entries,
+// so nothing else is mapped. New tables come from below table_limit; returns where they ran out, or end.
 // Fmt: table(pa), block(pa) make entries, next(entry) is the table behind one or nullptr, kGiant allows 1 GiB blocks.
 template <typename Fmt>
-void map_direct(MemMap& mem, uint64_t* top, uint64_t first_gib, uint64_t table_limit, const Fmt& fmt) {
+uint64_t map_direct_range(MemMap& mem, uint64_t* top, uint64_t base, uint64_t end, uint64_t first_gib, uint64_t table_limit, const Fmt& fmt) {
     constexpr uint64_t kGiB = 1ULL << 30, kBlock = 2ULL << 20;
     auto below = [&](uint64_t& entry) {
         uint64_t* t = fmt.next(entry);
         if (!t && (t = static_cast<uint64_t*>(mem.alloc(4096, table_limit)))) entry = fmt.table(reinterpret_cast<uintptr_t>(t));
         return t;
     };
-    for (uint32_t i = 0; i < mem.count(); ++i) {
-        const uint64_t start = mem.begin()[i].base & ~(kBlock - 1u), end = mem.begin()[i].base + mem.begin()[i].size;
-        for (uint64_t pa = start; pa < end; pa = (pa & ~(kGiB - 1u)) + kGiB) {
-            if ((pa >> 30) < first_gib) continue;
-            uint64_t* gibs = below(top[pa >> 39]);
-            if (!gibs) return mem.clip(pa);
-            uint64_t& gib = gibs[(pa >> 30) & 511u];
-            if (fmt.kGiant && (pa & (kGiB - 1u)) == 0 && end - pa >= kGiB) {
-                gib = fmt.block(pa);
-                continue;
-            }
-            uint64_t* blocks = below(gib);
-            if (!blocks) return mem.clip(pa);
-            for (uint64_t b = pa; b < end && (b >> 30) == (pa >> 30); b += kBlock) blocks[(b >> 21) & 511u] = fmt.block(b);
+    for (uint64_t pa = base & ~(kBlock - 1u); pa < end; pa = (pa & ~(kGiB - 1u)) + kGiB) {
+        if ((pa >> 30) < first_gib) continue;
+        uint64_t* gibs = below(top[pa >> 39]);
+        if (!gibs) return pa;
+        uint64_t& gib = gibs[(pa >> 30) & 511u];
+        if (fmt.kGiant && (pa & (kGiB - 1u)) == 0 && end - pa >= kGiB) {
+            gib = fmt.block(pa);
+            continue;
         }
+        uint64_t* blocks = below(gib);
+        if (!blocks) return pa;
+        for (uint64_t b = pa; b < end && (b >> 30) == (pa >> 30); b += kBlock) blocks[(b >> 21) & 511u] = fmt.block(b);
+    }
+    return end;
+}
+
+// Maps all RAM of mem. What stays without a table is dropped from it.
+template <typename Fmt>
+void map_direct(MemMap& mem, uint64_t* top, uint64_t first_gib, uint64_t table_limit, const Fmt& fmt) {
+    for (uint32_t i = 0; i < mem.count(); ++i) {
+        const uint64_t base = mem.begin()[i].base, end = base + mem.begin()[i].size;
+        if (const uint64_t to = map_direct_range(mem, top, base, end, first_gib, table_limit, fmt); to < end) return mem.clip(to);
     }
 }
 

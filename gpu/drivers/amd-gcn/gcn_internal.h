@@ -570,14 +570,29 @@ struct GcnTexLevel {
     uint64_t off = 0, slice_bytes = 0, total = 0;
     bool macro = false; // 2D_TILED_THIN1
 };
+inline bool gcn_tex_level_args(uint32_t bpe, uint32_t width, uint32_t height, uint32_t slices, uint32_t levels,
+                               uint32_t level, uint32_t blk, uint32_t interleave, const GcnTex2d* m2) {
+    return bpe && bpe <= 16u && !(bpe & (bpe - 1u)) && width && height && slices && levels && levels <= 16u &&
+           level < levels && width <= 16384u && height <= 16384u && slices <= 16384u && (blk == 1u || blk == 4u) &&
+           (!m2 || (interleave && m2->pitch_align && m2->height_align && m2->base_align));
+}
+// Whether level 0 is 2D_TILED_THIN1 (DegradeTo1D), as gcn_tex_level reports it in macro
+inline bool gcn_tex_level0_macro(uint32_t bpe, uint32_t width, uint32_t height, uint32_t slices, bool is3d, uint32_t levels,
+                                 uint32_t blk, uint32_t interleave, const GcnTex2d* m2) {
+    if (!m2 || !gcn_tex_level_args(bpe, width, height, slices, levels, 0u, blk, interleave, m2)) return false;
+    if (is3d) return true;
+    uint32_t w = width, h = height;
+    if (levels > 1u) w = gcn_next_pow2(w), h = gcn_next_pow2(h);
+    w = (w + blk - 1u) / blk, h = (h + blk - 1u) / blk;
+    auto up = [](uint32_t v, uint32_t a) { return (v + a - 1u) / a * a; };
+    const uint64_t pad = uint64_t{up(w, m2->pitch_align)} * up(h, m2->height_align);
+    return w >= m2->pitch_align && h >= m2->height_align && 2u * pad <= 3u * uint64_t{w} * h;
+}
 inline bool gcn_tex_level(uint32_t bpe, uint32_t width, uint32_t height, uint32_t slices, bool is3d, uint32_t levels,
                           uint32_t level, uint32_t layer, GcnTexLevel& o, uint32_t blk = 1u, uint32_t interleave = 0u,
                           const GcnTex2d* m2 = nullptr) {
     o = {};
-    if (!bpe || bpe > 16u || (bpe & (bpe - 1u)) || !width || !height || !slices || !levels || levels > 16u ||
-        level >= levels || width > 16384u || height > 16384u || slices > 16384u || (blk != 1u && blk != 4u) ||
-        (m2 && (!interleave || !m2->pitch_align || !m2->height_align || !m2->base_align)))
-        return false;
+    if (!gcn_tex_level_args(bpe, width, height, slices, levels, level, blk, interleave, m2)) return false;
     const bool tiled = interleave != 0u;
     const uint32_t pitch_align = tiled || 64u / bpe <= 8u ? 8u : 64u / bpe;
     const uint32_t slice_align = tiled ? (interleave / bpe > 64u ? interleave / bpe : 64u) : 256u / bpe > 64u ? 256u / bpe : 64u;
@@ -790,6 +805,23 @@ struct GcnMsaaRegs {
     bool iter = false; // SPI_BARYC_CNTL POS_FLOAT_LOCATION at the sample
 };
 
+constexpr uint32_t kGcnTexUnits = 32u, kGcnTexUnitsLow = 16u; // texture units per stage
+
+// A draw's state for /dev/fb0/ctl (lost=), kept as numbers each draw and written out only when read
+struct GcnDrawNote {
+    struct Tex {
+        uint32_t unit, fmt, width, height, target, levels, layout, pitch, kib, size;
+    };
+    bool set = false, color = false, zs = false;
+    uint32_t prim = 0, count = 0, indexed = 0, instances = 0;
+    uint32_t cfmt = 0, cw = 0, ch = 0, zfmt = 0, zw = 0, zh = 0, zdrv = 0;
+    uint32_t vs[4] = {}, fs[4] = {}; // VGPRs, SGPRs, scratch, parameters
+    uint32_t ntex = 0;
+    Tex tex[kGcnTexUnits] = {};
+};
+// The note as text: p<prim>,n<count>,x<indexed>,i<instances>[,c<fmt>:<w>x<h>][,z<fmt>:<w>x<h>:<driver_zs>],v..,f..,t..
+size_t gcn_draw_note_text(const GcnDrawNote& n, char* buf, size_t size);
+
 // A VRAM range a draw reads or writes (its render targets), passed once kWbDrawIdx reaches seq
 struct GcnBusy {
     uint64_t lo = 0, hi = 0;
@@ -869,7 +901,7 @@ struct GcnDev {
         uint32_t grbm = 0, grbm2 = 0, cp_stat = 0, sh = 0, rptr = 0, wptr = 0, pkt = 0, done = 0, wait = 0;
         char where = 0; // s: ring space, i: idle fence
         char ops[32] = {};  // GcnDev::ops then, oldest first from nops
-        char draw[256] = {}; // GcnDev::dbg_last then
+        GcnDrawNote draw; // GcnDev::dbg_last then
         uint32_t tex[24] = {}; // GcnDev::dbg_tex then
         uint32_t nops = 0;
     } lost;
@@ -972,7 +1004,7 @@ struct GcnDev {
     bool         trace_copies = false; // trace 2: only blits and texture writes in the op log
     char         trace_path = '-'; // with trace: how the blit being traced ran (span, zs convert, DMA, draw, CPU)
     bool         dbg_nobc = false; // debug (set tex_nobc 1): compressed textures sample as 32-bit block channels
-    char         dbg_last[256] = {}; // the last draw's state, shown with lost=
+    GcnDrawNote  dbg_last; // the last draw's state, shown with lost=
     uint32_t     dbg_tex[24] = {};   // the FS T# and S# of units 0 and 1 then
     gpu::Vec<uint32_t> dbg_fs, lost_fs; // with sync: the last draw's FS code, and that at the timeout (fscode=)
     // Query slots (gcn_pipe.cc): pages, free slots, those of destroyed queries the GPU may still write, the next fence
@@ -1013,12 +1045,37 @@ void     gcn_ring_commit(GcnDev* d);
 bool     gcn_ring_wait_space(GcnDev* d, uint32_t dwords);
 void     gcn_wait_idle(FbDev* self);
 bool     gcn_track_clean(const GcnDev* d);
+uint64_t gcn_clock_us(const GcnDev* d); // 0 without a clock
+void     gcn_still_working(const GcnDev* d); // clients of a server that answers nobody for seconds go on waiting
+
+// Blocking waits tell the kernel the server still works at least this often; each keeps its own limit
+inline constexpr uint64_t kGcnStillWorkingUs = 1000000u;
+// Polls cond(spin) up to spins times, flushing the HDP every flush_mask + 1 polls; false when the limit ran out
+template <class Cond> bool gcn_poll(const GcnDev* d, uint32_t spins, uint32_t flush_mask, Cond&& cond) {
+    uint64_t told = 0u;
+    for (uint32_t spin = 0u; spin < spins; ++spin) {
+        if ((spin & flush_mask) == 0u) gcn_hdp_flush(d);
+        if (cond(spin)) return true;
+        if ((spin & 4095u) == 4095u) { // reading the clock costs more than a poll
+            const uint64_t now = gcn_clock_us(d);
+            if (!told) told = now;
+            else if (now - told >= kGcnStillWorkingUs) gcn_still_working(d), told = now;
+        }
+        asm volatile("" ::: "memory");
+    }
+    return false;
+}
 bool     gcn_track_fence(GcnDev* d);
 bool     gcn_track_add(GcnDev* d, uint64_t lo, uint64_t hi, bool write);
 void     gcn_track_done(GcnDev* d, bool ok);
 bool     gcn_blit_2d_draw(GcnDev* d, uint32_t dst_off, uint32_t src_off, uint32_t pitch_px, uint32_t dx, uint32_t dy,
                           uint32_t sx, uint32_t sy, uint32_t w, uint32_t h);
 void     gcn_invalidate_cache(GcnDev* d);
+void     gcn_log_cons(abi::IoRing& ring, const char* msg, size_t len);
+// gcn_ring.cc: a ring that answers its fence again (hw_lost cleared), and one given up after a timeout at where
+void     gcn_ring_up(GcnDev* d);
+void     gcn_ring_disable(GcnDev* d, char where);
+size_t   gcn_lost_str(const GcnDev* d, char* buf, size_t p);
 void     gcn_emit_cache_sync(GcnDev* d, uint32_t coher_cntl,
                              uint32_t size_256b = 0xFFFFFFFFu, uint64_t base_mc = 0u);
 void     gcn_emit_prim_type(GcnDev* d, uint32_t prim);
@@ -1414,8 +1471,7 @@ constexpr uint8_t kGcnFsPerSample = 1u << 3; // invocations per sample: inputs a
 // Stage texture table: T# (8 dwords) and S# (4 dwords) per unit, then the scratch V# (SPI_TMPRING_SIZE ring).
 // Units 0..15 and the fixed descriptors stay below the SI / CIK SMRD immediate limit of 256 dwords; units 16..31
 // (storage image reads, texel buffers, input attachments beyond 16 samplers) follow the stipple rows and load
-// through an SGPR offset.
-constexpr uint32_t kGcnTexUnits = 32u, kGcnTexUnitsLow = 16u;
+// through an SGPR offset (kGcnTexUnits, kGcnTexUnitsLow above GcnDev).
 constexpr uint32_t kGcnTexDwords = 12u;
 constexpr uint32_t kGcnScratchDescDw = kGcnTexUnitsLow * kGcnTexDwords;
 // Stage texture table after the scratch V#: the stipple V#, the addresses of the graphics stage's storage buffer table

@@ -9,7 +9,7 @@ using namespace vki;
 namespace {
 
 enum Level : uint8_t { kGlobal, kInstance, kDevice };
-enum Ext : uint8_t { kCore, kSurface, kDisplay, kSwapchain };
+enum Ext : uint8_t { kCore, kSurface, kDisplay, kProps2, kGroups, kSwapchain };
 
 struct Entry {
     const char* name;
@@ -159,6 +159,14 @@ const Entry kEntries[] = {
     E(vkCmdBeginRenderPass, kDevice, kCore),
     E(vkCmdNextSubpass, kDevice, kCore),
     E(vkCmdEndRenderPass, kDevice, kCore),
+    E(vkGetPhysicalDeviceFeatures2KHR, kInstance, kProps2),
+    E(vkGetPhysicalDeviceProperties2KHR, kInstance, kProps2),
+    E(vkGetPhysicalDeviceFormatProperties2KHR, kInstance, kProps2),
+    E(vkGetPhysicalDeviceImageFormatProperties2KHR, kInstance, kProps2),
+    E(vkGetPhysicalDeviceQueueFamilyProperties2KHR, kInstance, kProps2),
+    E(vkGetPhysicalDeviceMemoryProperties2KHR, kInstance, kProps2),
+    E(vkGetPhysicalDeviceSparseImageFormatProperties2KHR, kInstance, kProps2),
+    E(vkEnumeratePhysicalDeviceGroupsKHR, kInstance, kGroups),
     E(vkDestroySurfaceKHR, kInstance, kSurface),
     E(vkGetPhysicalDeviceSurfaceSupportKHR, kInstance, kSurface),
     E(vkGetPhysicalDeviceSurfaceCapabilitiesKHR, kInstance, kSurface),
@@ -198,6 +206,8 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance instan
     if (!instance) return e->level == kGlobal || e->fn == reinterpret_cast<PFN_vkVoidFunction>(&vkGetInstanceProcAddr) ? e->fn : nullptr;
     if (e->ext == kSurface && !instance->ext_surface) return nullptr;
     if (e->ext == kDisplay && !instance->ext_display) return nullptr;
+    if (e->ext == kProps2 && !instance->ext_props2) return nullptr;
+    if (e->ext == kGroups && !instance->ext_groups) return nullptr;
     return e->fn; // device extension commands are resolvable once a device may enable them
 }
 

@@ -6,6 +6,7 @@
 
 #include "drivers/fb_drv.h"
 #include "drivers/nv-common/nv_mmio.h"
+#include "drivers/nv-common/wait.h"
 #include "core/util/range_heap.h"
 
 namespace fb::nv {
