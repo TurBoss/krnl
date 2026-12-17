@@ -423,8 +423,9 @@ void Isel::note_words(const S::Inst& in) {
                                                   : in.op == S::Op::kMov && is_word(in.src[0], c);
         found |= uint32_t{word} << c;
     }
+    const uint8_t mask = S::double_result(in.op) ? S::double_words(in.dst.mask) : in.dst.mask;
     for (uint32_t c = 0; c < 4; ++c)
-        if (in.dst.mask >> c & 1) words[in.dst.index * 4 + c] = found >> c & 1 ? block : 0;
+        if (mask >> c & 1) words[in.dst.index * 4 + c] = found >> c & 1 ? block : 0;
 }
 
 bool Isel::is_word(const S::Src& s, uint32_t comp) const {
