@@ -255,6 +255,7 @@ struct PipeDesc {
     bool depth_bounds = false, dynamic_depth_bounds = false;
     float zmin = 0.0f, zmax = 1.0f;
     VkFormat color_fmt = VK_FORMAT_R32G32B32A32_SFLOAT; // vertex format of the colour attribute (location 1)
+    uint32_t stride = sizeof(Vtx); // of vertices with a colour attribute
     bool discard = false; // rasterizerDiscardEnable
 };
 
@@ -269,7 +270,7 @@ VkPipeline make_pipeline(const PipeDesc& d) {
     if (d.tes) st[nst].stage = VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, st[nst++].module = d.tes;
     VkPipelineTessellationStateCreateInfo ts{VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO};
     ts.patchControlPoints = d.patch;
-    const VkVertexInputBindingDescription bind[2] = {{0, d.color_input ? uint32_t{sizeof(Vtx)} : 8u, VK_VERTEX_INPUT_RATE_VERTEX},
+    const VkVertexInputBindingDescription bind[2] = {{0, d.color_input ? d.stride : 8u, VK_VERTEX_INPUT_RATE_VERTEX},
                                                      {1, 24, VK_VERTEX_INPUT_RATE_INSTANCE}};
     const VkVertexInputAttributeDescription attr[2] = {{0, 0, VK_FORMAT_R32G32_SFLOAT, 0}, {1, 0, d.color_fmt, 8}};
     const VkVertexInputAttributeDescription iattr[3] = {
@@ -877,6 +878,59 @@ void test_cull_distance() {
     expect_px(px, W, 24, 24, {0, 0, 255, 255}); // culled: the clear colour
     expect_px(px, W, 4, 4, {255, 0, 255, 255}); // crossing zero, also where x < 0: not clipped (distance 0 is 2)
     expect_px(px, W, 28, 4, {255, 0, 255, 255});
+    vkDestroyPipeline(C.dev, p, nullptr);
+    vkDestroyShaderModule(C.dev, vs, nullptr);
+    vkDestroyShaderModule(C.dev, fs, nullptr);
+    vkDestroyFramebuffer(C.dev, fb, nullptr);
+    vkDestroyRenderPass(C.dev, rp, nullptr);
+    free_image(rt);
+}
+
+// Doubles as vertex attributes, varyings and push constants
+void test_doubles() {
+    g_test = "doubles";
+    VkFormatProperties fp{};
+    vkGetPhysicalDeviceFormatProperties(C.phys, VK_FORMAT_R64G64B64A64_SFLOAT, &fp);
+    const bool vtx = fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT;
+    if (!C.features.shaderFloat64) {
+        check(!vtx, "no vertex formats of doubles without shaderFloat64");
+        return;
+    }
+    if (!vtx) {
+        printf("[vksuite] skip %s: no vertex formats of doubles\n", g_test);
+        return;
+    }
+    Img rt = make_image(kColorFmt, W, H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    VkRenderPass rp = make_pass(1, VK_FORMAT_UNDEFINED);
+    VkFramebuffer fb = make_fb(rp, &rt.view, 1);
+    VkShaderModule vs = MODULE(kSpv_f64_vert), fs = MODULE(kSpv_f64_frag);
+    PipeDesc pd;
+    pd.vs = vs, pd.fs = fs, pd.layout = G.push_layout, pd.rp = rp, pd.color_fmt = VK_FORMAT_R64G64B64A64_SFLOAT, pd.stride = 40;
+    VkPipeline p = make_pipeline(pd);
+    if (!check(p != VK_NULL_HANDLE, "pipeline with doubles")) return;
+    struct V {
+        float pos[2];
+        double v[4];
+    };
+    const float xy[3][2] = {{-1, -1}, {3, -1}, {-1, 3}};
+    for (uint32_t i = 0; i < 3; ++i) {
+        const V v{{xy[i][0], xy[i][1]}, {1.0 + 0x1p-40, 1.0 / 3.0, -2.0, 1e300}};
+        memcpy(static_cast<uint8_t*>(G.vb.map) + i * 40, &v, 40);
+    }
+    begin();
+    const VkClearValue cc = clear_color(0, 0, 0, 0);
+    begin_pass(rp, fb, &cc, 1);
+    vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+    bind_vb();
+    const double scale[2] = {3.0, 1e-300};
+    vkCmdPushConstants(C.cmd, G.push_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(scale), scale);
+    vkCmdDraw(C.cmd, 3, 1, 0, 0);
+    vkCmdEndRenderPass(C.cmd);
+    submit();
+    Rgba px[W * H];
+    readback(rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, px);
+    expect_px(px, W, 4, 4, {255, 255, 255, 255});
+    expect_px(px, W, 28, 28, {255, 255, 255, 255});
     vkDestroyPipeline(C.dev, p, nullptr);
     vkDestroyShaderModule(C.dev, vs, nullptr);
     vkDestroyShaderModule(C.dev, fs, nullptr);
@@ -6190,6 +6244,7 @@ bool init() {
     want.dualSrcBlend = C.features.dualSrcBlend;
     want.multiViewport = C.features.multiViewport;
     want.shaderCullDistance = C.features.shaderCullDistance;
+    want.shaderFloat64 = C.features.shaderFloat64;
     want.geometryShader = C.features.geometryShader;
     want.tessellationShader = C.features.tessellationShader;
     want.shaderTessellationAndGeometryPointSize = C.features.shaderTessellationAndGeometryPointSize;
@@ -6275,6 +6330,7 @@ extern "C" int main() { // krnl libc entry
     test_no_attachments(4);
     test_variable_rate();
     test_cull_distance();
+    test_doubles();
         test_depth_stencil();
         test_depth_bounds();
         test_depth_clear_copy();

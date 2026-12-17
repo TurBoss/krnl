@@ -66,7 +66,7 @@ uint32_t attach_slots(GLenum a) {
     if (a == GL_DEPTH_ATTACHMENT) return 1u << kAttDepth;
     if (a == GL_STENCIL_ATTACHMENT) return 1u << kAttStencil;
     if (a == GL_DEPTH_STENCIL_ATTACHMENT) return 1u << kAttDepth | 1u << kAttStencil;
-    set_err(a > GL_COLOR_ATTACHMENT0 && a <= GL_COLOR_ATTACHMENT15 ? GL_INVALID_OPERATION : GL_INVALID_ENUM);
+    set_err(a > GL_COLOR_ATTACHMENT0 && a < GL_COLOR_ATTACHMENT0 + 32 ? GL_INVALID_OPERATION : GL_INVALID_ENUM);
     return 0u;
 }
 

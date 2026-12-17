@@ -686,6 +686,12 @@ The same backend compiles for Haswell; `Gen` holds the differences. Facts follow
     would rasterize all streams.
   - Queries: `CL_INVOCATION_COUNT` and `SO_PRIM_STORAGE_NEEDED1..3` for generated primitives, `SO_NUM_PRIMS_WRITTEN0..3`.
   - Not yet run on hardware.
+- **Pipeline statistics** (`kPipeFeat2PipelineStats`): the counters and their use are those of Haswell (docs/intel-gen6.md), read after
+  one stall for all open queries. `PS_INVOCATION_COUNT` counts pixels with helper pixels and needs no factor (DG1 PRM Vol 2c; Mesa divides
+  by 4 on Haswell and Gen8 only). Direct dispatches are added up by the CPU, indirect ones read `TS_GPGPU_THREADS_DISPATCHED`.
+  - `StatisticsEnable` of all stages follows `DrawSetup::statistics`. Before, rectangles of the driver between two draws of a query
+    (clears, blits) counted in `GL_PRIMITIVES_GENERATED`.
+  - Not yet run on hardware.
 - **Votes** (`kPipeFeat2GroupVote`, GL_ARB_shader_group_vote): a group is a thread. f0.0 is cleared, a compare writes the bits
   of its running channels, and the flag register moves to a register that all channels read. Discarded pixels are masked out.
   Not yet run on hardware.

@@ -61,6 +61,9 @@ void glReadnPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum forma
 void glGetnUniformfv(GLuint program, GLint location, GLsizei size, GLfloat* params) {
     if (const Limit l(size); l.ok) glGetUniformfv(program, location, params);
 }
+void glGetnUniformdv(GLuint program, GLint location, GLsizei size, GLdouble* params) {
+    if (const Limit l(size); l.ok) glGetUniformdv(program, location, params);
+}
 void glGetnUniformiv(GLuint program, GLint location, GLsizei size, GLint* params) {
     if (const Limit l(size); l.ok) glGetUniformiv(program, location, params);
 }
