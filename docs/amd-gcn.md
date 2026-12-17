@@ -439,8 +439,13 @@ verified.
   logs only blits and texture writes in it. blitr and blit entries end with both pitches, level << 16 | layer of both
   surfaces and the path as a character code: S clipped scaled span draw, Z depth conversion draws, M multisampled, W
   whole DB-layout DMA, D linear DMA, z DB layout blit, R blit draw, C CPU, - none (declined early).
-  upload_gpu 0 makes texture uploads CPU copies after an idle wait. ring_write 0 makes pipe_write CPU copies after an idle wait;
-  by default writes go in ring order as radeonsi's buffer uploads: the shaders of earlier draws drained, then
+  upload_gpu 0 makes texture uploads CPU copies after an idle wait. ring_write 0 makes pipe_write CPU copies: each draw ends with a bottom-of-pipe fence
+  (EOP into write-back slot 56) and records the ranges it reads (vertex and index buffers, constant buffers, textures)
+  and its targets; a CPU write waits for the fence of the last draw that reads its range and not at all outside them.
+  It waits for idle for a target range (CB and DB caches), after draws that store, stream out or count, and after any
+  other ring work since the last idle. dma_clear 1 clears whole RGBA8 targets and depth planes by CP DMA; by default
+  clears draw rectangles as radeonsi's (CP DMA fills stalled the CP and the 32 KiB ring in the Quake profile).
+  With ring_write 1 (the default) writes go in ring order as radeonsi's buffer uploads: the shaders of earlier draws drained, then
   WRITE_DATA with the bytes inline up to 1 KiB, else staged in the vertex pool and copied by CP DMA (the pool waits for
   idle only when it wraps). Quake spent ~80% of gpu-srv's time in the idle wait of every buffer write before. novsync 1 makes every flip immediate (Quake timedemo: 45.3 fps, 30.8 with vsync).
   ctl also shows the settings (upload_gpu= ring_write= tex_2d= fast_clear= hiz=), mc= (MC_VM_FB_LOCATION, AGP_TOP/BOT/BASE, system aperture low/high/default) and vga=

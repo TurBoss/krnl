@@ -677,6 +677,7 @@ constexpr uint32_t  kWbRptrIdx                  = 0u;
 constexpr uint32_t  kWbFenceIdx                 = 16u;
 constexpr uint32_t  kWbIhWptrIdx                = 32u;
 constexpr uint32_t  kWbFlipIdx                  = 48u; // EOP fence of the frame a ring flip shows
+constexpr uint32_t  kWbDrawIdx                  = 56u; // bottom-of-pipe fence of the last passed draw
 
 struct GcnPipeShader;
 // VS vertex table: 16 V#s, then per location the instance divisor {enabled, m, s1, s2} (gcn_vtx_divisor)
@@ -750,6 +751,13 @@ struct GcnMsaaRegs {
     bool iter = false; // SPI_BARYC_CNTL POS_FLOAT_LOCATION at the sample
 };
 
+// A VRAM range a draw reads or writes (its render targets), passed once kWbDrawIdx reaches seq
+struct GcnBusy {
+    uint64_t lo = 0, hi = 0;
+    uint32_t seq = 0;
+    bool write = false;
+};
+
 struct GcnDev {
     FbDev        base{};
     uintptr_t    mmio = 0;
@@ -783,6 +791,7 @@ struct GcnDev {
     bool         ring_write = true; // pipe_write in ring order (WRITE_DATA, staged CP DMA), else CPU copies after an idle wait
     bool         fast_clear = true; // CMASK fast clears of tiled level 0 (new textures), else clear draws
     bool         cb_eliminate = false; // the next draws run CB_ELIMINATE_FAST_CLEAR
+    bool         dma_clear = false; // whole RGBA8 targets and depth planes clear by CP DMA, else by draws
     bool         hiz = true;        // HTILE (HiZ, fast depth clears) on single-sampled depth level 0 (new binds)
     bool         db_decompress = false; // the next draws decompress the bound depth in place
     uint32_t     shader_vram_off = 0;
@@ -801,6 +810,11 @@ struct GcnDev {
     uint32_t     ring_committed_wptr = 0;
     uint32_t     fence_seq = 0;
     uint32_t     fence_wptr = 0; // ring_wptr after the newest fence: work past it completes with fence_seq + 1
+    // CPU writes without ring_write wait for the draws that use their range (gcn_cpu_write_wait); untracked work
+    // since the last idle (anything but draws) waits for idle
+    gpu::Vec<GcnBusy> busy;
+    uint32_t     draw_fence = 0, tracked_work = 0, idles = 0;
+    bool         untracked = true;
     uint32_t     ring_work = 0;  // changes with every dword of work, see FbDev::hw_work
     uint32_t     reset_count = 0;
     char         ops[32] = {}; // the last pipe operations (gcn_op), shown with lost=
