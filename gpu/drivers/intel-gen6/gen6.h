@@ -97,6 +97,14 @@ struct Power {
     uint32_t wake_reg = 0, ack_reg = 0;   // of forcewake
 };
 
+struct Irq {
+    uint32_t line = 0;                    // 0: none
+    bool     on = false;                  // otherwise waits poll
+    uint32_t near = 1;                    // requests whose end a wait polls for; it sleeps during the ones before
+    uint32_t missed = 0;                  // sleeps in a row that no interrupt ended
+    uint32_t sleeps = 0;
+};
+
 struct Display {
     uint32_t pipe = 0, trans = 0;         // offsets of its register blocks
     uint32_t width = 0, height = 0;       // panel size
@@ -131,6 +139,7 @@ struct Device : FbDev, intel::Io {
     uint32_t gs_urb = 0;                  // Sandy Bridge: URB units from which on geometry shaders had entries, 0: none
     Display disp;
     mutable Power power;
+    Irq irq;
     uint64_t shown = 0;                   // pool offset of the surface on the screen
     Mem readback;                         // cached rows for the CPU, one user at a time
     bool copied_rows = false;             // the open view of a tiled surface is in there
@@ -187,6 +196,12 @@ bool crc_set(Device& d, uint32_t source);
 bool crc_read(const Device& d, Crc& c);
 void clock_request(Device& d, uint32_t steps);
 void power_hook(Device& d);
+
+// irq.cc
+void irq_start(Device& d, uint32_t line);
+void irq_stop(Device& d);
+bool irq_sleep(Engine& e, uint32_t seqno, uint32_t timeout_us); // until the fence; false: not reached yet
+bool irq_flip(Device& d, uint32_t at, uint32_t timeout_us);     // shows the surface and sleeps until it is on the screen
 
 // gtt.cc
 bool gtt_init(Device& d, uint32_t gmch, uint32_t bdsm);

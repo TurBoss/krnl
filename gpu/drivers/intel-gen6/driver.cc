@@ -105,6 +105,7 @@ void stop_hook(FbDev* self) {
     for (Engine* e : engines) if (e) (void)d.wait_for([&] { return engine_poll(*e, request_seqno(*e)); }, 1000000);
     const bool stopped = engines_stop(d);
     fences_clear(d); // before the memory behind them has another owner
+    irq_stop(d);
     gt_stop(d);
     if (stopped && shown) (void)d.sys.dma_keep(d.bdf, false);
 }
@@ -125,6 +126,7 @@ FbDev* probe_intel_gen6_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if (!start(ring, d, pinfo)) return nullptr; // its memory may be in the GTT already
     d.name = "intel-gen6";
     d.hw_present = true;
+    d.irq.line = pinfo.irq; // waits poll, which is faster without vsync: `set fence_irq 1`
     clocks_init(d);
     d.power.clock_saving = true;
     rc6_enable(d, true);

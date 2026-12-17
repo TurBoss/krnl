@@ -54,6 +54,7 @@ When an interrupt comes back all the time, the kernel reads the interrupt status
 | `/acpi/tables/` | The raw tables |
 | `/acpi/event` | Reads wait for the next `path value` of a `Notify`, or `button/power 0x80` |
 | `/acpi/eval` | Superuser only: runs a method or reads an object |
+| `/acpi/ec` | Superuser only: registers of the embedded controller at their offset. A write holds pairs of register and value, which no other access interrupts. Absent without a controller |
 
 `include/abi/acpi.h` describes the encoding of requests and values, `acpi/client/value.h` writes and reads it.
 
@@ -64,6 +65,35 @@ acpi eval '\_SB.PCI0._STA'
 acpi eval '\_SB.PCI0.ABCD' 3 text @00ff   # integer, string and buffer arguments
 acpi event
 ```
+
+## Batteries and AC adapters
+
+`acpi-battery-drv` (`acpi/drivers/battery`) serves `/dev/battery`, one line for each adapter and battery:
+
+```
+ac0 online=1 path=\_SB.PCI0.AC0
+battery0 state=discharging percent=75 minutes=100 rate=1500mA remain=4100mAh full=5468mAh design=5547mAh volt=7900mV ..
+battery1 state=absent path=\_SB.PCI0.BAT1
+```
+
+`state` is `charging`, `discharging`, `full`, `idle`, `absent` or `unknown` (it did not answer). Values that the battery
+does not know are left out. Rates and capacities are in mA and mAh or in mW and mWh, as the battery counts them;
+`minutes` is the time until it is empty or full. A read that finds values older than a second asks the hardware, so
+there is no polling, and changes of the adapter, removed and nearly empty batteries are logged when the firmware
+announces them.
+
+- AC adapters (`ACPI0003`): `_PSR`.
+- Control method batteries (`PNP0C0A`): `_STA`, `_BIX` or the older `_BIF`, `_BST`.
+- Smart Batteries (`ACPI0002`): registers of the battery at SMBus address 0x0B, through `/dev/i2c/<n>`. With a manager
+  (0x0A), it tells which of up to four batteries are present and selects one.
+
+The SMBus of a Smart Battery is a set of registers in the embedded controller (`ACPI0001`, `ACPI0005`). `i2c-srv`
+drives it as the bus `acpi-ec` (`i2c/busses/ec_smbus.cc`) through `/acpi/ec`. It does not look for sensors there, and only
+the superuser with force may write to the charger, manager or battery (0x09 to 0x0B). Firmware that uses the same
+SMBus from its methods is not locked out: both sides wait until no transfer runs, but a method could start one
+before the result of the other is read.
+
+A MacBook Air of 2011 has both kinds, and hides the control method battery from Darwin. Its methods report ten times the mAh as mWh.
 
 ## Writing a driver
 
@@ -102,7 +132,8 @@ Events:
 - PCI segments other than 0 are not supported.
 - Of the platform communication channels (PCCT), types 0 to 2 are supported, for `_CPC` only. AML cannot access them.
 - Speed control of the CPUs: see [power-management.md](power-management.md) for what `_CPC` and `_PSS` support.
-- `_PTS` is not called before power-off. There are no drivers for batteries, AC adapters and thermal zones yet.
+- `_PTS` is not called before power-off. There is no driver for thermal zones yet.
+- The battery driver sets no trip point (`_BTP`) and does not turn the machine off when a battery is nearly empty.
 
 ## Tests
 
@@ -115,4 +146,8 @@ Events:
   that the chipset sends to a wrong line tested the two cases of endless interrupts.
 - QEMU: an extra SSDT (`-acpitable file=`) with `_PDC` and `_CST`, the power button (`system_powerdown`), and PCI
   hotplug on the `pc` machine, which arrives as `\_SB.PCI0.SE0 0x1` in `/acpi/event`.
-- Not tested on real machines yet.
+- `scripts/test-battery.cc`: the battery values of a Surface Pro 3 and a MacBook Air, and SMBus transfers through a modelled
+  embedded controller. In QEMU, an extra SSDT with a battery and an adapter tested the driver and its events.
+- A Surface Pro 3 (Haswell) and a MacBook Air (Sandy Bridge) run the service, their battery and adapter methods return
+  sensible values. On the MacBook Air, the battery driver reads the adapter and the Smart Battery through `acpi-ec`.
+  Open there: unplugging, discharging and sleep. The Surface Pro 3 has not run the battery driver yet.

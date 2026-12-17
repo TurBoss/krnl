@@ -235,6 +235,14 @@ int32_t resume_driver(abi::IoRing& ring, int32_t pid) {
     return usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSignal, static_cast<uint32_t>(pid), 0, 0, abi::kSigCont, 114));
 }
 
+// For a controller that came after i2c-srv started. Before it serves the file it has not looked for them yet.
+void scan_smbus(abi::IoRing& ring) {
+    const int32_t fd = usr::p9_open(ring, "/dev/i2c/ctl", abi::kOpenWrite);
+    if (fd < 0) return;
+    (void)usr::write(ring, fd, "scan", 4);
+    usr::close(ring, fd);
+}
+
 // A driver that lost the bind must not run against the device.
 int32_t bind_or_reap(abi::IoRing& ring, const char* bdf, const char* drv, int32_t pid) {
     const int32_t rc = usr::pci_bind(ring, bdf, drv, static_cast<uint32_t>(pid));
@@ -292,6 +300,7 @@ void scan_and_bind(abi::IoRing& ring, Report& report, const Report& acpi) {
                 }
                 if (!bound && usr::pci_driver_is(line, llen, "none")) {
                     bound = usr::pci_bind(ring, line, rule->driver, drv_pid > 0 ? drv_pid : 0) > 0;
+                    if (bound && !spawned && rule == &kSmbusRule) scan_smbus(ring);
                     if (!bound && spawned) {
                         kill_and_reap(ring, drv_pid);
                         drv_pid = -1;
@@ -492,10 +501,15 @@ constexpr uint32_t kAcpiCaps = abi::kCapServer | abi::kCapSuper;
 constexpr AcpiRule kAcpiTable[] = {
     {"", "cpu-power-drv", "cpu-power", kAcpiCaps},
     {"", "acpi-button-drv", "button", kAcpiCaps}, // the fixed power button has no device
+    {"ACPI0001", "i2c-srv", "smbus", abi::kCapServer}, // SMBus of the embedded controller
+    {"ACPI0005", "i2c-srv", "smbus", abi::kCapServer},
+    {"ACPI0003", "acpi-battery-drv", "battery", abi::kCapServer}, // AC adapter
+    {"PNP0C0A", "acpi-battery-drv", "battery", abi::kCapServer},
+    {"ACPI0002", "acpi-battery-drv", "battery", abi::kCapServer}, // Smart Battery
 };
 
-int32_t spawn_acpi(abi::IoRing& ring, const char* drv) {
-    const int32_t pid = spawn_driver_proc(ring, nullptr, drv, true, 0, kAcpiCaps);
+int32_t spawn_acpi(abi::IoRing& ring, const char* drv, uint32_t caps) {
+    const int32_t pid = spawn_driver_proc(ring, nullptr, drv, true, 0, caps);
     if (pid > 0) (void)resume_driver(ring, pid);
     return pid;
 }
@@ -505,8 +519,10 @@ void spawn_acpi_drivers(abi::IoRing& ring, Report& acpi) {
     usr::Vec<char> devices;
     if (!acpi.empty() || !usr::read_all(ring, "/acpi/devices", devices)) return;
     for (const AcpiRule& r : kAcpiTable) {
-        if (r.id[0] && !contains(devices, r.id)) continue;
-        const int32_t pid = spawn_acpi(ring, r.drv);
+        if ((r.id[0] && !contains(devices, r.id)) || contains(acpi, r.drv)) continue;
+        int32_t pid = find_driver_pid(ring, r.drv);
+        if (pid > 0) scan_smbus(ring); // only i2c-srv also has PCI devices
+        else pid = spawn_acpi(ring, r.drv, r.caps);
         acpi << "acpi " << (r.id[0] ? r.id : "platform") << " drv=" << r.drv;
         if (pid > 0) acpi << " pid=" << static_cast<uint32_t>(pid);
         acpi << " role=" << r.role << (pid > 0 ? " state=bound\n" : " state=avail\n");
