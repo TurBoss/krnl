@@ -250,8 +250,8 @@ bool blit_region(Device& d, const P::Surface& dst, const P::Surface& src, const 
     const bool mx = x.scale < 0, my = y.scale < 0, integer = P::fmt_is_integer(src.fmt);
     if (integer != P::fmt_is_integer(dst.fmt)) return false;
     HwSurf to, from;
-    if (!color_target(d, dst, false, to)) return false;
-    if (src.samples > 1 ? !ms_target(d, src, ShadowKind::kColor, from) : !color_source(d, src, from)) return false;
+    if (!draw_target(d, dst, false, to)) return false;
+    if (src.samples > 1 ? !ms_target(d, src, ShadowKind::kColor, from) : !read_source(d, src, from)) return false;
     if (dst.samples == 1 && !integer) {
         if (!rect_resolve(d, to, dr, from, src.samples, sr, mx, my)) return false;
         shadows_gpu_wrote(d, dst.mem);
