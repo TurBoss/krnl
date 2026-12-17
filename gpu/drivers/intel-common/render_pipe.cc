@@ -98,6 +98,7 @@ void caps_hook(FbDev* self, abi::PipeCaps& c) {
                  abi::kPipeFeatDepthFloat | abi::kPipeFeatSrgb | abi::kPipeFeatFmtWide |
                  abi::kPipeFeatTexRgtc | abi::kPipeFeatCubeFaces | abi::kPipeFeatTexOffset | abi::kPipeFeatDualSrc;
     if (hw.samples > 1) c.features |= abi::kPipeFeatTexMs;
+    c.features2 |= abi::kPipeFeat2MirrorClamp;
     if (hw.sample_shading) c.features2 |= abi::kPipeFeat2SampleShading;
     if (hw.bptc) c.features2 |= abi::kPipeFeat2TexBptc;
     if (hw.multi_viewport) c.features2 |= abi::kPipeFeat2MultiViewport | abi::kPipeFeat2VertexLayer;
@@ -1072,7 +1073,7 @@ bool blit_rect(Device& d, const P::Surface& dst, const P::Rect& dr, const P::Sur
         if (const abi::PipeFmt bits = uint_fmt(P::fmt_info(ds.fmt).bytes); bits != abi::PipeFmt::kNone && fmt_render(bits))
             ds.fmt = ss.fmt = bits;
     if (!d.r3d || !d.r3d->ok) return no(d, "no render engine");
-    if (!fmt_render(ds.fmt) || fmt_tex(ss.fmt) == kNoSurfaceFormat)
+    if (!fmt_render(ds.fmt) || fmt_tex(ss.fmt) == kNoSurfaceFormat || !P::fmt_is_texture(ss.fmt))
         return no(d, "blit formats dst<<8|src", pipe_ev(ds.fmt) << 8 | pipe_ev(ss.fmt));
     const P::FmtInfo &di = P::fmt_info(ds.fmt), &si = P::fmt_info(ss.fmt);
     const bool dint = di.kind == P::kUint || di.kind == P::kSint, sint = si.kind == P::kUint || si.kind == P::kSint;

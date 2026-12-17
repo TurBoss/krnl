@@ -32,6 +32,7 @@ bool fmt_view_ok(PipeFmt image, PipeFmt view); // texels of image can be accesse
 bool fmt_has_stencil(abi::PipeFmt f);
 bool fmt_is_integer(PipeFmt f); // unnormalized integer components
 bool fmt_is_vertex(PipeFmt f);  // usable as vertex attribute
+bool fmt_is_texel(PipeFmt f);   // texel buffers: textures and three whole 32-bit components, those by kFmtCapTexBuffer
 
 constexpr uint32_t kMaxTargets = 8, kMaxVertexBuffers = 16, kMaxAttribs = 16, kMaxCbufs = 16, kMaxUnits = 32;
 constexpr uint32_t kStages = 6, kGfxStages = 2; // vertex, fragment, compute, geometry, control, evaluation

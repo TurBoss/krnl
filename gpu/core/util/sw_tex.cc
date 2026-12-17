@@ -354,6 +354,7 @@ bool select_fns(PipeFmt f, FmtFns& o) {
 #define SW_TEX_FMT(x)                                                                                                  \
     case PipeFmt::x: o = fns<PipeFmt::x>(); return true;
         SW_COLOR_FORMATS(SW_TEX_FMT)
+        SW_TEX_FMT(kR32G32B32Float) SW_TEX_FMT(kR32G32B32Uint) SW_TEX_FMT(kR32G32B32Sint)
         SW_TEX_FMT(kZ16Unorm) SW_TEX_FMT(kZ24UnormS8Uint) SW_TEX_FMT(kZ32Float) SW_TEX_FMT(kZ32FloatS8X24Uint) SW_TEX_FMT(kBc1Unorm)
         SW_TEX_FMT(kBc2Unorm) SW_TEX_FMT(kBc3Unorm) SW_TEX_FMT(kBc1Srgb) SW_TEX_FMT(kBc2Srgb) SW_TEX_FMT(kBc3Srgb) SW_TEX_FMT(kBc4Unorm)
         SW_TEX_FMT(kBc4Snorm) SW_TEX_FMT(kBc5Unorm) SW_TEX_FMT(kBc5Snorm) SW_TEX_FMT(kBc6hUfloat) SW_TEX_FMT(kBc6hSfloat)
@@ -369,7 +370,7 @@ void init_unit(TexStage& ts, uint32_t un) {
     const pipe::TexBinding& b = ts.binds[un];
     const pipe::Texture& t = b.tex;
     FmtFns fn;
-    if (!b.bound() || !pipe::fmt_is_texture(t.fmt) || !select_fns(t.fmt, fn) || !t.width || !t.height ||
+    if (!b.bound() || !(t.target == abi::PipeTexTarget::kBuffer ? pipe::fmt_is_texel(t.fmt) : pipe::fmt_is_texture(t.fmt)) || !select_fns(t.fmt, fn) || !t.width || !t.height ||
         (t.width > kMaxExtent && t.target != abi::PipeTexTarget::kBuffer) || t.height > kMaxExtent || t.depth > kMaxExtent || t.mem.vram > ts.vram_size)
         return;
     const uint64_t size = t.mem.size < ts.vram_size - t.mem.vram ? t.mem.size : ts.vram_size - t.mem.vram;
@@ -701,16 +702,16 @@ void tex_sample(void* stage, const TexReq& q) {
         float lf = ti.layer != kNo ? f(s0.v[ti.layer][l]) : 0.0f;
         lf = fm::floor(fm::clamp(lf, 0.0f, 16777216.0f) + 0.5f);
         layer[l] = static_cast<uint32_t>(lf);
+        if (u.dims < 3 && ti.layer != kNo) {
+            const uint32_t n = u.lv[u.base_level].d / (ti.cube ? 6 : 1);
+            layer[l] = layer[l] < n ? layer[l] : n - 1;
+        }
         if (ti.cube) {
             for (uint32_t k = 0; k < 3; ++k) dir[l][k] = c[l][k];
             face[l] = cube_face(dir[l]);
             cube_st(dir[l], face[l], c[l][0], c[l][1]);
             c[l][2] = 0.0f;
             layer[l] = layer[l] * 6 + face[l];
-        }
-        if (u.dims < 3 && ti.layer != kNo && !ti.cube) {
-            const uint32_t n = u.lv[u.base_level].d;
-            layer[l] = layer[l] < n ? layer[l] : n - 1;
         }
     }
 
