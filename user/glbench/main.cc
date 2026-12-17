@@ -178,6 +178,26 @@ extern "C" int main(int argc, char** argv) {
             snprintf(name, sizeof(name), "get %s 1024x1024", im.name);
             bench(name, 1, [&] { glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, im.type, f); });
         }
+        // Copies of a texture to a renderbuffer, before and after the CPU read it
+        const char* ext = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
+        if (ext && strstr(ext, "GL_ARB_framebuffer_object")) {
+            GLint old = 0;
+            GLuint fb[2], rb, tex;
+            glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &old);
+            glGenFramebuffers(2, fb), glGenRenderbuffers(1, &rb), glGenTextures(1, &tex), glBindTexture(GL_TEXTURE_2D, tex);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1024, 1024, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            glBindFramebuffer(GL_FRAMEBUFFER, fb[0]), glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0), glClear(GL_COLOR_BUFFER_BIT);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fb[1]), glBindRenderbuffer(GL_RENDERBUFFER, rb);
+            glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, 1024, 1024), glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb);
+            const auto copy = [] { glBlitFramebuffer(0, 0, 1024, 1024, 0, 0, 1024, 1024, GL_COLOR_BUFFER_BIT, GL_NEAREST), glFinish(); };
+            glClear(GL_COLOR_BUFFER_BIT);
+            bench("copy to renderbuffer 1024x1024", 1, copy);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, fb[1]);
+            bench("read renderbuffer 1024x1024", 1, [&] { glReadPixels(0, 0, 1024, 1024, GL_RGBA, GL_UNSIGNED_BYTE, f); });
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, fb[0]);
+            bench("copy to it after the read", 1, copy);
+            glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(old)), glDeleteFramebuffers(2, fb), glDeleteRenderbuffers(1, &rb), glDeleteTextures(1, &tex);
+        }
         free(f);
     }
     if (const GLenum e = glGetError()) printf("[glbench] GL error %x\n", e);

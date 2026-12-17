@@ -55,12 +55,12 @@ struct Test {
     usr::Drm2d d{ring};
     uint32_t *want = nullptr, *got = nullptr;
 
-    uint32_t buffer(uint32_t w, uint32_t h, bool tiled) {
+    uint32_t buffer(uint32_t w, uint32_t h, bool tiled, bool shown = true) {
         if (!tiled) return d.create(abi::Fmt2d::kArgb8888, w, h, w * 4, abi::kGemFlagVram);
         abi::DrmReq q{};
         abi::DrmResp r{};
         q.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate), q.flags = abi::kGemFlagVram, q.width = w, q.height = h;
-        q.x = abi::kTexUseTarget | abi::kTexUseScanout;
+        q.x = abi::kTexUseTarget | (shown ? abi::kTexUseScanout : 0u);
         const unsigned long before = Status().num("tiled");
         const int32_t s = d.call(q, r);
         const unsigned long after = Status().num("tiled");
@@ -79,14 +79,15 @@ struct Test {
         return n;
     }
 
-    void pixels(uint32_t w, uint32_t h) {
-        const uint32_t tiled = buffer(w, h, true), other = buffer(w, h, true), twin = buffer(w, h, false), back = buffer(w, h, false);
+    // Copies between two tiled buffers, for the screen or not, and from and to rows
+    void pixels(uint32_t w, uint32_t h, bool shown, bool other_shown) {
+        const uint32_t tiled = buffer(w, h, true, shown), other = buffer(w, h, true, other_shown), twin = buffer(w, h, false), back = buffer(w, h, false);
         const auto same = [&](uint32_t t, const char* what) {
             const unsigned cpu = wrong(t, w, h, want);
             copy(back, t, 0, 0, 0, 0, w, h);
             const int32_t s = d.submit();
             const unsigned gpu = wrong(back, w, h, want);
-            CHECK(!cpu && !s && !gpu, "%ux%u %s: wrong pixels %u through the CPU view, %u through the GPU, status %d", w, h, what, cpu, gpu, s);
+            CHECK(!cpu && !s && !gpu, "%ux%u %s, %s: wrong pixels %u through the CPU view, %u through the GPU, status %d", w, h, shown ? "shown" : "off screen", what, cpu, gpu, s);
         };
         CHECK(tiled && other && twin && back, "%ux%u: buffers", w, h);
         paint(want, w, h, 1);
@@ -123,6 +124,18 @@ struct Test {
         abi::DrmResp r{};
         q.op = static_cast<uint32_t>(abi::DrmOp::kPageFlip), q.handle = h, q.flags = abi::kPageFlipFlagVsync;
         return d.call(q, r);
+    }
+
+    // A buffer that the display cannot show: the server copies it to the screen
+    void presented() {
+        const uint32_t h = buffer(d.width, d.height, true, false);
+        paint(want, d.width, d.height, 40);
+        CHECK(h && write(h, d.width, d.height, want), "off-screen picture");
+        const int32_t s = flip(h);
+        const unsigned n = wrong(0, d.width, d.height, want);
+        printf("off-screen buffer presented: status %d, %u wrong pixels on the screen\n", s, n);
+        CHECK(s || !n, "off-screen picture on the screen: %u wrong pixels", n);
+        d.destroy(h);
     }
 
     // The registers of the plane against the buffer of each flip
@@ -219,11 +232,13 @@ struct Test {
         const size_t bytes = size_t{d.width} * d.height * 4;
         want = static_cast<uint32_t*>(malloc(bytes)), got = static_cast<uint32_t*>(malloc(bytes));
         if (!want || !got || !set("set tile_scanout 1")) return printf("tiletest: no memory or no right to the settings\n"), false;
-        pixels(d.width, d.height);
-        pixels(333, 77);
-        pixels(129, 9);
+        const unsigned long targets = s.num("tile_rt");
+        CHECK(set("set tile_rt 1"), "setting");
+        for (uint32_t i = 0; i < 4; ++i) pixels(d.width, d.height, i & 1, i & 2), pixels(333, 77, i & 1, i & 2), pixels(129, 9, i & 1, i & 2);
+        presented();
         flips(frames);
         if (!was) CHECK(set("set tile_scanout 0"), "setting");
+        if (!targets) CHECK(set("set tile_rt 0"), "setting");
         return true;
     }
 };
