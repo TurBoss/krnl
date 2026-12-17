@@ -301,7 +301,7 @@ bool sw_fallback(const fb::FbDev* dev) {
     return dev->pipe_draw && dev->pixels && g_sw_backend.shader_create && g_sw_backend.draw;
 }
 
-// Surfaces of textures in a driver layout (pitch 0) or depth in its depth/stencil layout are only for the driver.
+// Surfaces of textures in a driver layout (pitch 0), depth in its depth/stencil layout and tiled colour are only for the driver.
 bool sw_linear(const pipe::Surface& s) { return !s.valid() || (s.pitch && !s.driver_zs && !s.tiling); }
 bool sw_linear(const pipe::State& st) {
     for (uint32_t i = 0; i < st.ncolor; ++i)
@@ -309,7 +309,7 @@ bool sw_linear(const pipe::State& st) {
     if (!sw_linear(st.zs)) return false;
     for (uint32_t s = 0; s < pipe::kGfxStages; ++s)
         for (uint32_t u = 0; u < pipe::kMaxUnits; ++u)
-            if (st.tex[s][u].tex.driver_layout || st.tex[s][u].tex.driver_zs) return false;
+            if (const pipe::Texture& t = st.tex[s][u].tex; t.driver_layout || t.driver_zs || t.tiling) return false;
     return true;
 }
 

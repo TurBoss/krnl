@@ -53,6 +53,7 @@ enum : uint32_t { kEngine = 1, kPipe = 2, kBlit = 4, kView = 8 };
 uint32_t g_off, g_flaky, g_declined; // hooks that always and sometimes decline; those that did
 uint32_t g_fills, g_copies2d, g_monos, g_tiled_draws, g_tiled_blits, g_views;
 uint64_t g_fence;
+bool g_no_clear;
 bool declines(uint32_t what) {
     const bool no = (g_off & what) || ((g_flaky & what) && one_in(2));
     if (no) g_declined |= what;
@@ -130,6 +131,7 @@ bool card_draw(fb::FbDev*, P::State& st, const P::Draw& d) {
     return gpu::sw::sw_pipe_draw(at(0), kVram + kScratch, *s, d, nullptr, nullptr);
 }
 bool card_clear(fb::FbDev*, P::State& st, const P::Clear& c) {
+    if (g_no_clear) return false;
     auto s = std::make_unique<P::State>(st);
     Linear l;
     for (uint32_t i = 0; i < s->ncolor; ++i) l.take(s->color[i], true, "a clear");
@@ -557,6 +559,43 @@ void commands(uint32_t rounds) {
     c.leave();
 }
 
+// --- who does it, and what is left ---
+
+void paths() {
+    Client c(30);
+    const uint32_t t = c.make(kW, kH, abi::kGemFlagVram, abi::kTexUseTarget | abi::kTexUseScanout), l = c.make(kW, kH, abi::kGemFlagVram);
+    const uint32_t font = c.make(64, 32, abi::kGemFlag2d | abi::kGemFlagVram, 0, Fmt2d::kA1);
+    check(bo(t).color.tiling == kX, "tiled");
+    const std::vector<uint32_t> fill{t, 3, 5, 70, 60, 0x123456}, copy{t, l, 8, 9, 10, 11, 100, 50};
+    const std::vector<uint32_t> line{t, font, abi::kTextBackground | abi::kTextCells, 0, 0, 0, kW, kH, 8 | 8 << 16, 16 | 16 << 16, 4, 0xff00ff00, 0xff000080, 1 | 2 << 16, 3 | 4 << 16};
+    const uint32_t f = g_fills, p = g_copies2d, m = g_monos, d = g_tiled_draws, b = g_tiled_blits, v = g_views;
+    check(c.submit(GpuCmdOp::kFillRect, fill) >= 0 && c.submit(GpuCmdOp::kBlit2d, copy) >= 0 && c.submit(GpuCmdOp::kText, line) >= 0, "2D commands");
+    check(g_fills == f + 1 && g_copies2d == p + 1 && g_monos == m + 1 && g_tiled_draws == d && g_tiled_blits == b && g_views == v,
+          "the 2D engine comes first, a line of text is one operation");
+    g_off = kEngine;
+    check(c.submit(GpuCmdOp::kFillRect, fill) >= 0 && c.submit(GpuCmdOp::kBlit2d, copy) >= 0 && c.submit(GpuCmdOp::kText, line) >= 0, "2D commands without it");
+    check(g_tiled_draws + g_tiled_blits >= d + b + 3 && g_views == v, "then the pipe, not the CPU");
+
+    // Software does not stand in for the pipe on tiles
+    const GemBo& x = bo(t);
+    std::vector<uint8_t> was(at(x.vram_off), at(x.vram_off) + x.alloc_sz);
+    g_off = 0, g_no_clear = true;
+    check(c.submit(GpuCmdOp::kPipeSetTargets, {1, kPipeNone, 0, 0, t, 0, 0}) >= 0 && c.submit(GpuCmdOp::kPipeClear, {1, 0x3f800000, 0, 0, 0, 0, 0}) < 0, "a clear that the driver declines");
+    g_no_clear = false, g_off = kBlit;
+    check(c.submit(GpuCmdOp::kPipeBlit, {t, 0, 0, 0, 0, 100, 100, l, 0, 0, 0, 0, 100, 100, 0}) < 0, "a blit that it declines");
+    check(!memcmp(was.data(), at(x.vram_off), was.size()), "both leave the buffer alone");
+
+    // The copies for views return to the heap
+    g_off = kEngine | kPipe | kView;
+    bool ok = true;
+    for (int i = 0; i < 300; ++i) ok &= c.submit(GpuCmdOp::kFillRect, {t, 0, 0, kW, kH, 0x010203}) >= 0;
+    g_off |= kBlit;
+    for (int i = 0; i < 300; ++i) ok &= c.submit(GpuCmdOp::kFillRect, {t, 0, 0, kW, kH, 0x010203}) < 0;
+    g_off = 0;
+    check(ok && c.submit(GpuCmdOp::kFillRect, fill) >= 0 && bo(c.make(2000, 2000, abi::kGemFlagVram)).in_vram, "video memory after many copies for views");
+    c.leave();
+}
+
 // --- the display ---
 
 uint32_t on_screen(uint32_t x, uint32_t y) {
@@ -702,6 +741,7 @@ int main(int argc, char** argv) {
     if (argc > 2) g_seed = strtoull(argv[2], nullptr, 0);
     std::thread(server_main, 0).detach();
     display();
+    paths();
     g_card.pipe_tex_linear = true, commands(argc > 1 ? static_cast<uint32_t>(atoi(argv[1])) : 39);
     g_card.pipe_tex_linear = false, commands(13); // sources are copied before they are sampled
     check(g_fills && g_copies2d && g_monos && g_tiled_draws && g_tiled_blits && g_views, "each path ran: %u %u %u %u %u %u", g_fills, g_copies2d, g_monos, g_tiled_draws, g_tiled_blits, g_views);
