@@ -144,6 +144,7 @@ void glDeleteSync(GLsync sync) {
     GlSync* o = find_sync(sync);
     if (!o) return set_err(GL_INVALID_VALUE);
     if (has_glsl(ctx())) query_cmd(abi::GpuCmdOp::kPipeQueryDestroy, sync_query(sync));
+    label_drop(GL_SYNC_FENCE, static_cast<GLuint>(reinterpret_cast<uintptr_t>(sync)));
     *o = GlSync{};
 }
 
@@ -169,6 +170,7 @@ void glWaitSync(GLsync sync, GLbitfield flags, GLuint64 timeout) {
 }
 
 void glGetSynciv(GLsync sync, GLenum pname, GLsizei size, GLsizei* length, GLint* values) {
+    if (ctx().lost && pname == GL_SYNC_STATUS && size > 0 && values) *values = GL_SIGNALED; // ends polling
     if (begin_reject()) return;
     GlSync* o = find_sync(sync);
     if (!o || size < 0) return set_err(GL_INVALID_VALUE);

@@ -54,7 +54,7 @@ struct Variant {
     HwShader* sh = nullptr;
 };
 
-// Image units of a compute shader as bound: how its program accesses them
+// Image units of a shader as bound: how its program accesses them
 struct Images {
     eu::ImageAccess access[eu::kMaxImageUnits];
     gpu::Vec<uint32_t> key; // per declared image: format and surface count
@@ -111,6 +111,7 @@ void caps_hook(FbDev* self, abi::PipeCaps& c) {
         c.max_tess_vec4s = eu::kMaxAttrs, c.max_patch_vec4s = 32, c.max_tess_total_vec4s = 1024;
     }
     if (hw.storage_range) c.max_gfx_storage_bufs = P::kMaxGfxStorageBufs, c.max_storage_range = hw.storage_range;
+    if (hw.gfx_stores) c.features2 |= abi::kPipeFeat2FragmentStores | abi::kPipeFeat2VertexStores, c.max_gfx_images = P::kMaxGfxImages;
     if (hw.stream_out) c.features |= abi::kPipeFeatStreamOut;
     if (hw.cube_arrays) c.features |= abi::kPipeFeatTexCubeArray;
     if (kCompute && hw.compute) {
@@ -324,11 +325,11 @@ VarKey stage_key(const Device& d, const P::State& st, uint32_t stage, P::Shader*
 
 // Program for the key, the bound render target count and the shade model, compiled on first use.
 const HwShader* fs_variant(Device& d, P::Shader* s, const S::Module* ir, VarKey key, uint32_t ncolor, bool flat, bool a0,
-                           const gpu::Vec<eu::VueSlot>& prev) {
+                           const gpu::Vec<eu::VueSlot>& prev, const Images* images) {
     PipeShader* p = ps(s);
     const uint32_t n = p->color0_all && ncolor > 1 ? ncolor : 1;
     key.targets = n, key.flat = flat && p->color_in, key.a0 = a0 && !p->color0_all && ncolor > 1;
-    if (!key.plain() || p->linked) return ir ? variant(d, p, *ir, key, prev) : nullptr;
+    if (!key.plain() || p->linked || images) return ir ? variant(d, p, *ir, key, prev, images) : nullptr;
     HwShader*& v = p->var[flat && p->color_in][n - 1];
     if (!v && ir) {
         eu::CgOptions o;
@@ -396,8 +397,72 @@ bool storage_buffer(Device& d, const P::Mem& m, bool writes, HwCbuf& out) {
     return true;
 }
 
-// Textures, constants and, for graphics stages, the storage buffers of a pipe stage that its program reads
-bool setup_stage(Device& d, const P::State& st, uint32_t stage, const HwShader& sh, StageBind& out) {
+P::Mem written(const P::Image& im, const ImageLevel& l) {
+    return {im.tex.mem.vram + l.offset, l.texels * P::fmt_info(im.tex.fmt).bytes};
+}
+
+// Images as buffers of texels, split where they exceed the size of such a surface
+bool setup_images(Device& d, const S::Module& ir, const P::Image* img, StageBind& s, Images& out) {
+    uint32_t bti = eu::kBtImage;
+    const uint32_t raw = hw_caps(d).raw_images;
+    for (const S::Image& i : ir.images) {
+        const P::Image& im = img[i.unit];
+        eu::ImageAccess& a = out.access[i.unit];
+        uint32_t surface = 0;
+        uint64_t texels = 0;
+        ImageLevel l;
+        if (im.bound()) {
+            if (im.tex.tiling) return no(d, "image of a tiled colour buffer");
+            if (!fmt_image(im.tex.fmt, raw, a, surface) || !image_level(im, l)) return no(d, "image format or layout", pipe_ev(im.tex.fmt));
+            texels = l.texels;
+            if (!before_gpu_write(d, written(im, l))) return no(d, "image sync");
+            const uint32_t dims[4] = {l.width, l.height, l.depth, l.row};
+            __builtin_memcpy(s.driver[1 + i.unit], dims, sizeof(dims));
+        } else if (raw) {
+            a.pack = eu::ImageAccess::Pack::kUint, a.bytes = 4, a.atomic = false;
+            for (uint8_t& n : a.bits) n = 32; // all of them 0
+        }
+        const uint32_t n = texels && !raw ? static_cast<uint32_t>((texels - 1) >> eu::kImageTexelBits) + 1 : 1; // unbound: a null surface
+        if (n > eu::kBtEnd - bti) return no(d, "images too large");
+        a.bti = static_cast<uint8_t>(bti), a.surfaces = static_cast<uint8_t>(n);
+        const uint32_t bytes = P::fmt_info(im.tex.fmt).bytes;
+        if (raw && texels) { // a surface of whole dwords
+            const uint64_t at = pool_va(d, im.tex.mem) + l.offset;
+            a.skew = at & (raw - 1);
+            const uint64_t size = (a.skew + texels * bytes + 3) & ~uint64_t{3};
+            if (size > 0x7fffffffu) return no(d, "image too large");
+            HwSurf h;
+            h.type = kSurftypeBuffer, h.pitch = 1, h.width = static_cast<uint32_t>(size), h.addr = at - a.skew;
+            if (!s.images.push({bti, h, i.writes})) return no(d, "out of memory");
+            texels = 0;
+        }
+        if (!out.key.push(static_cast<uint32_t>(im.bound() ? im.tex.fmt : P::PipeFmt::kNone) | n << 16 | uint32_t{a.skew} << 24))
+            return no(d, "out of memory");
+        for (uint32_t k = 0; texels; ++k) {
+            const uint64_t part = texels < kMaxTexelBuffer ? texels : kMaxTexelBuffer;
+            HwSurf h;
+            h.type = kSurftypeBuffer, h.format = surface, h.width = static_cast<uint32_t>(part), h.pitch = bytes;
+            h.addr = pool_va(d, im.tex.mem) + l.offset + (uint64_t{k} << eu::kImageTexelBits) * bytes;
+            if (!s.images.push({bti + k, h, i.writes})) return no(d, "out of memory");
+            texels -= part;
+        }
+        bti += n;
+    }
+    s.image_end = ir.images.empty() ? 0 : bti;
+    return true;
+}
+
+// Textures have to be copied again after the shader wrote their memory
+void shader_wrote(Device& d, const S::Module* ir, const P::Mem* sbuf, const P::Image* img) {
+    if (!ir) return;
+    for (const S::StorageBuf& sb : ir->sbufs)
+        if (sb.writes && sbuf[sb.binding].size) shadows_gpu_wrote(d, sbuf[sb.binding]);
+    for (const S::Image& i : ir->images)
+        if (ImageLevel l; i.writes && image_level(img[i.unit], l)) shadows_gpu_wrote(d, written(img[i.unit], l));
+}
+
+// Textures, constants and, for graphics stages with their module, the storage buffers of a pipe stage
+bool setup_stage(Device& d, const P::State& st, uint32_t stage, const HwShader& sh, const S::Module* ir, StageBind& out) {
     const eu::Program& prog = sh.prog;
     for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u) {
         if (!(prog.tex_mask >> u & 1)) continue;
@@ -408,6 +473,8 @@ bool setup_stage(Device& d, const P::State& st, uint32_t stage, const HwShader& 
             continue;
         }
         if (!tex_surface(d, tb.tex, out.tex[u])) return no_else(d, "texture shadow");
+        if (tb.tex.tiling && out.tex[u].addr != pool_va(d, tb.tex.mem)) return no(d, "view of a tiled colour buffer");
+        out.tex[u].tiled_x = tb.tex.tiling;
         out.samp[u] = sh.gather_mask >> u & 1 ? P::gather_sampler(tb.samp) : tb.samp;
         out.samp[u].unnormalized |= prog.rect_mask >> u & 1;
         // the surface moves the stencil to red, also that of the border
@@ -419,8 +486,11 @@ bool setup_stage(Device& d, const P::State& st, uint32_t stage, const HwShader& 
         out.cb[b].cpu = c.cpu, out.cb[b].bytes = c.cpu || c.mem.size ? c.bytes : 0;
         out.cb[b].addr = c.cpu || !c.mem.size ? 0 : pool_va(d, c.mem);
     }
-    for (uint32_t b = 0; stage != P::kStageCs && b < P::kMaxGfxStorageBufs; ++b)
-        if (prog.sbuf_mask >> b & 1 && !storage_buffer(d, st.gfx_sbuf[stage][b], false, out.buf[b])) return false;
+    for (size_t i = 0; ir && i < ir->sbufs.size(); ++i) {
+        const S::StorageBuf& b = ir->sbufs[i];
+        if (!storage_buffer(d, st.gfx_sbuf[stage][b.binding], b.writes, out.buf[b.binding])) return false;
+        out.buf_writes |= uint32_t{b.writes} << b.binding;
+    }
     return true;
 }
 
@@ -506,34 +576,43 @@ HwShader* stream_program(Device& d, const P::State& st, const P::Draw& dr, DrawS
     return st.vs_ir ? variant(d, ps(st.vs), *st.vs_ir, key, s.vs->prog.vue, nullptr, &out) : nullptr;
 }
 
-// Programs and state of both tessellation stages
-bool setup_tess(Device& d, const P::State& st, DrawSetup& s, TessBind& bind) {
+// Programs and state of both tessellation stages with their images
+bool setup_tess(Device& d, const P::State& st, DrawSetup& s, TessBind& bind, const Images* tcs_img, const Images* tes_img) {
     if (!st.tcs || !st.tcs_ir || !st.tes_ir) return no(d, "no control shader");
     const S::Module& ir = *st.tes_ir;
     VarKey hkey = stage_key(d, st, P::kStageTcs, st.tcs), dkey = stage_key(d, st, P::kStageTes, st.tes);
     hkey.patch_vertices = static_cast<uint8_t>(st.patch_vertices), hkey.isolines = ir.domain == S::Domain::kIsolines;
-    s.tcs = variant(d, ps(st.tcs), *st.tcs_ir, hkey, s.vs->prog.vue);
+    s.tcs = variant(d, ps(st.tcs), *st.tcs_ir, hkey, s.vs->prog.vue, tcs_img);
     if (!s.tcs) return no(d, "control program variant");
     gpu::Vec<eu::VueSlot> out;
-    s.tes = patch_outputs(s.tcs->prog.patch, dkey, out) ? variant(d, ps(st.tes), ir, dkey, out) : nullptr;
+    s.tes = patch_outputs(s.tcs->prog.patch, dkey, out) ? variant(d, ps(st.tes), ir, dkey, out, tes_img) : nullptr;
     if (!s.tes) return no(d, "evaluation program variant");
     s.domain = ir.domain, s.spacing = ir.spacing, s.ccw = ir.ccw, s.point_mode = ir.point_mode;
     s.patch_vertices = st.patch_vertices, s.tess_stage = &bind;
-    return setup_stage(d, st, P::kStageTcs, *s.tcs, bind.tcs) && setup_stage(d, st, P::kStageTes, *s.tes, bind.tes);
+    return setup_stage(d, st, P::kStageTcs, *s.tcs, st.tcs_ir, bind.tcs) && setup_stage(d, st, P::kStageTes, *s.tes, &ir, bind.tes);
 }
 
 bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageBind* gs_stage, TessBind* tess) {
+    Images images[P::kStages];
+    const Images* bound[P::kStages] = {};
+    const S::Module* const ir[P::kStages] = {st.vs_ir, st.fs_ir, nullptr, st.gs_ir, tess ? st.tcs_ir : nullptr, tess ? st.tes_ir : nullptr};
+    for (uint32_t k = 0; k < P::kStages; ++k) {
+        if (!ir[k] || ir[k]->images.empty()) continue;
+        StageBind& bind = k == P::kStageGs ? *gs_stage : k == P::kStageTcs ? tess->tcs : k == P::kStageTes ? tess->tes : s.stage[k];
+        if (!setup_images(d, *ir[k], st.gfx_img[k], bind, images[k])) return false;
+        bound[k] = &images[k];
+    }
     const VarKey vkey = stage_key(d, st, 0, st.vs);
-    s.vs = vkey.plain() ? ps(st.vs)->var[0][0] : st.vs_ir ? variant(d, ps(st.vs), *st.vs_ir, vkey, {}) : nullptr;
+    s.vs = vkey.plain() && !bound[0] ? ps(st.vs)->var[0][0] : st.vs_ir ? variant(d, ps(st.vs), *st.vs_ir, vkey, {}, bound[0]) : nullptr;
     if (!s.vs) return no(d, "vertex program variant");
-    if (tess && !setup_tess(d, st, s, *tess)) return false;
+    if (tess && !setup_tess(d, st, s, *tess, bound[P::kStageTcs], bound[P::kStageTes])) return false;
     const bool streams = st.so.nbuf && hw_caps(d).gs_streams;
     if (st.gs && st.gs_ir) s.gs_in = st.gs_ir->gs_in, s.gs_out = st.gs_ir->gs_out;
     if (streams) s.gs = stream_program(d, st, dr, s);
-    else if (st.gs && st.gs_ir) s.gs = variant(d, ps(st.gs), *st.gs_ir, gs_key(d, st, dr), s.last()->prog.vue);
+    else if (st.gs && st.gs_ir) s.gs = variant(d, ps(st.gs), *st.gs_ir, gs_key(d, st, dr), s.last()->prog.vue, bound[P::kStageGs]);
     if ((st.gs || streams) && !s.gs) return no(d, "geometry program variant");
     if (s.gs) s.gs_stage = gs_stage;
-    if (st.gs && !setup_stage(d, st, P::kStageGs, *s.gs, *gs_stage)) return false;
+    if (st.gs && !setup_stage(d, st, P::kStageGs, *s.gs, st.gs_ir, *gs_stage)) return false;
     VarKey fkey = st.fs ? stage_key(d, st, 1, st.fs) : VarKey{};
     if (st.fs && !hw_caps(d).polygon_ids && any_program(ps(st.fs)).prim_id) { // two triangles per quad, one polygon per draw
         const bool quads = dr.prim == abi::PipePrim::kQuads || dr.prim == abi::PipePrim::kQuadStrip;
@@ -545,7 +624,7 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageB
         if (fkey.per_sample || any_program(ps(st.fs)).sample_table) fkey.samples = static_cast<uint8_t>(s.samples);
     }
     s.fs = st.fs ? fs_variant(d, st.fs, st.fs_ir, fkey, st.ncolor, st.rs.flags & abi::kPipeRsFlatShade,
-                              st.ms.alpha_to_coverage, s.last()->prog.vue)
+                              st.ms.alpha_to_coverage, s.last()->prog.vue, bound[1])
                  : d.r3d->empty_fs;
     if (!s.fs) return no(d, "fragment program variant");
     s.nrt = st.ncolor;
@@ -559,7 +638,7 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageB
             s.rt[i] = HwSurf{}, s.blend[i].color_mask = 0, s.blend[i].enable = s.blend[i].logic = false;
             continue;
         }
-        if (!color_target(d, st.color[i], false, s.rt[i])) return no(d, "colour target shadow");
+        if (!draw_target(d, st.color[i], false, s.rt[i])) return no(d, "colour target shadow");
         s.rt_alpha_one[i] = P::fmt_info(st.color[i].fmt).comps < 4;
         s.blend[i].logic &= P::fmt_info(st.color[i].fmt).kind != P::kFloat;
         s.fb_width = sized && s.fb_width < st.color[i].width ? s.fb_width : st.color[i].width;
@@ -586,7 +665,7 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageB
     }
     s.ds = st.ds, s.rs = st.rs, s.views = st.views;
     for (uint32_t i = 0; i < s.views; ++i) s.view[i] = P::view(st, i);
-    if (!setup_stage(d, st, 0, *s.vs, s.stage[0]) || !setup_stage(d, st, 1, *s.fs, s.stage[1])) return false;
+    if (!setup_stage(d, st, 0, *s.vs, st.vs_ir, s.stage[0]) || !setup_stage(d, st, 1, *s.fs, st.fs_ir, s.stage[1])) return false;
     for (uint32_t i = 0; i < P::kMaxVertexBuffers; ++i) {
         const P::VertexBuffer& v = st.vb[i];
         if (!v.mem.size) continue;
@@ -636,12 +715,12 @@ Range range_of(const HwSurf& s) {
     if (s.bytes) return {s.addr, s.addr + s.bytes};
     const uint32_t rows = s.qpitch > s.height ? s.qpitch : s.height;
     const uint64_t all = uint64_t{rows} * (s.depth ? s.depth : 1) + uint64_t{s.layer} * s.qpitch;
-    return {s.addr, s.addr + s.pitch * (s.tiled_y ? (all + 31) & ~uint64_t{31} : all)};
+    return {s.addr, s.addr + s.pitch * (s.tiled_y ? (all + 31) & ~uint64_t{31} : s.tiled_x ? (all + 7) & ~uint64_t{7} : all)};
 }
 bool meet(const Range& a, const Range& b) { return a.start < b.end && b.start < a.end; }
 bool same_surf(const HwSurf& a, const HwSurf& b) {
     return a.addr == b.addr && a.format == b.format && a.pitch == b.pitch && a.width == b.width && a.height == b.height &&
-           a.tiled_y == b.tiled_y && a.depth == b.depth;
+           a.tiled_y == b.tiled_y && a.tiled_x == b.tiled_x && a.depth == b.depth;
 }
 
 // Undoes a partly written addition to a batch
@@ -674,7 +753,7 @@ bool same_targets(const OpenDraws& o, const DrawSetup& s) {
 bool draws_write(const OpenDraws& o, const Range& r) {
     for (uint32_t i = 0; i < o.nrt; ++i)
         if (o.rt[i].bound() && meet(range_of(o.rt[i]), r)) return true;
-    for (const Range& x : o.streams)
+    for (const Range& x : o.stores)
         if (meet(x, r)) return true;
     return (o.has_depth && meet(range_of(o.depth), r)) || (o.has_stencil && meet(range_of(o.stencil), r));
 }
@@ -705,6 +784,8 @@ Range vertex_range(const DrawSetup& s, uint32_t vb) {
     return {a < all.end ? a : all.end, b < all.end ? b : all.end};
 }
 
+Range texels_of(const HwSurf& s) { return {s.addr, s.addr + uint64_t{s.width} * s.pitch}; }
+
 // Memory the draw reads, appended to out
 bool read_ranges(const DrawSetup& s, gpu::Vec<Range>& out) {
     bool ok = true;
@@ -731,6 +812,23 @@ bool read_ranges(const DrawSetup& s, gpu::Vec<Range>& out) {
             if (c.bytes) add({c.addr, c.addr + c.bytes});
         for (const HwSurf& t : x.tex)
             if (t.bound() && !t.local) add(range_of(t));
+        for (const ImageSurf& i : x.images) add(texels_of(i.surf));
+    };
+    stage(s.stage[0]), stage(s.stage[1]);
+    if (s.gs) stage(*s.gs_stage);
+    if (s.tes) stage(s.tess_stage->tcs), stage(s.tess_stage->tes);
+    return ok;
+}
+
+// And the memory it writes other than its targets
+bool store_ranges(const DrawSetup& s, gpu::Vec<Range>& out) {
+    bool ok = true;
+    for (uint32_t i = 0; i < s.so.nbuf; ++i) ok = out.push({s.so_addr[i], s.so_addr[i] + s.so.buf[i].mem.size}) && ok;
+    auto stage = [&](const StageBind& x) {
+        for (uint32_t m = x.buf_writes; m; m &= m - 1)
+            if (const HwCbuf& c = x.buf[__builtin_ctz(m)]; c.bytes) ok = out.push({c.addr, c.addr + c.bytes}) && ok;
+        for (const ImageSurf& i : x.images)
+            if (i.writes) ok = out.push(texels_of(i.surf)) && ok;
     };
     stage(s.stage[0]), stage(s.stage[1]);
     if (s.gs) stage(*s.gs_stage);
@@ -741,14 +839,11 @@ bool read_ranges(const DrawSetup& s, gpu::Vec<Range>& out) {
 // Adds the draw to the open batch, or to a new one where it cannot follow the draws in there.
 bool append_draw(Device& d, const DrawSetup& s) {
     OpenDraws& o = d.r3d->od;
-    gpu::Vec<Range> reads;
-    if (!read_ranges(s, reads)) return false;
+    gpu::Vec<Range> reads, stores;
+    if (!read_ranges(s, reads) || !store_ranges(s, stores)) return false;
     bool next = o.open && same_targets(o, s) && o.draws.state.size() * 4 < kOpenBatchState;
     for (const Range& r : reads) next = next && !draws_write(o, r);
-    for (uint32_t i = 0; i < s.so.nbuf; ++i) {
-        const Range r{s.so_addr[i], s.so_addr[i] + s.so.buf[i].mem.size};
-        next = next && !draws_write(o, r) && !draws_read(o, r);
-    }
+    for (const Range& r : stores) next = next && !draws_write(o, r) && !draws_read(o, r);
     UrbRows rows;
     if (const uint32_t n = (s.vs->prog.vue_slots + 3) / 4; n > rows.vs) rows.vs = n;
     if (s.tes) {
@@ -769,8 +864,8 @@ bool append_draw(Device& d, const DrawSetup& s) {
     o.fb_width = s.fb_width, o.fb_height = s.fb_height;
     o.nrt = s.nrt, o.samples = s.samples, o.depth = s.depth, o.stencil = s.stencil, o.has_depth = s.has_depth, o.has_stencil = s.has_stencil;
     for (uint32_t i = 0; i < s.nrt; ++i) o.rt[i] = s.rt[i];
-    for (uint32_t i = 0; i < s.so.nbuf; ++i)
-        if (!o.streams.push({s.so_addr[i], s.so_addr[i] + s.so.buf[i].mem.size})) return draws_submit(d);
+    for (const Range& r : stores)
+        if (!o.stores.push(r)) return draws_submit(d);
     for (const Range& r : reads)
         if (o.reads.empty() || r.start < o.reads.back().start || r.end > o.reads.back().end)
             if (!o.reads.push(r)) return draws_submit(d);
@@ -807,80 +902,36 @@ bool draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     if (ok)
         for (uint32_t i = 0; i < st.ncolor; ++i)
             if (st.color[i].valid()) shadows_gpu_wrote(d, st.color[i].mem);
+    if (ok) {
+        shader_wrote(d, st.vs_ir, st.gfx_sbuf[0], st.gfx_img[0]);
+        shader_wrote(d, st.fs_ir, st.gfx_sbuf[1], st.gfx_img[1]);
+        if (st.gs) shader_wrote(d, st.gs_ir, st.gfx_sbuf[P::kStageGs], st.gfx_img[P::kStageGs]);
+        if (st.tes) {
+            shader_wrote(d, st.tcs_ir, st.gfx_sbuf[P::kStageTcs], st.gfx_img[P::kStageTcs]);
+            shader_wrote(d, st.tes_ir, st.gfx_sbuf[P::kStageTes], st.gfx_img[P::kStageTes]);
+        }
+    }
     gpu::destroy(s), gpu::destroy(gs_stage), gpu::destroy(tess);
     return ok;
-}
-
-P::Mem written(const P::Image& im, const ImageLevel& l) {
-    return {im.tex.mem.vram + l.offset, l.texels * P::fmt_info(im.tex.fmt).bytes};
-}
-
-// Images as buffers of texels, split where they exceed the size of such a surface
-bool setup_images(Device& d, const P::State& st, ComputeSetup& s, Images& out) {
-    uint32_t bti = eu::kBtImage;
-    const uint32_t raw = hw_caps(d).raw_images;
-    for (const S::Image& i : st.cs_ir->images) {
-        const P::Image& im = st.img[i.unit];
-        eu::ImageAccess& a = out.access[i.unit];
-        uint32_t surface = 0;
-        uint64_t texels = 0;
-        ImageLevel l;
-        if (im.bound()) {
-            if (!fmt_image(im.tex.fmt, raw, a, surface) || !image_level(im, l)) return no(d, "image format or layout", pipe_ev(im.tex.fmt));
-            texels = l.texels;
-            if (!before_gpu_write(d, written(im, l))) return no(d, "image sync");
-            const uint32_t dims[4] = {l.width, l.height, l.depth, l.row};
-            __builtin_memcpy(s.driver[1 + i.unit], dims, sizeof(dims));
-        } else if (raw) {
-            a.pack = eu::ImageAccess::Pack::kUint, a.bytes = 4, a.atomic = false;
-        }
-        const uint32_t n = texels && !raw ? static_cast<uint32_t>((texels - 1) >> eu::kImageTexelBits) + 1 : 1; // unbound: a null surface
-        if (n > eu::kBtEnd - bti) return no(d, "images too large");
-        a.bti = static_cast<uint8_t>(bti), a.surfaces = static_cast<uint8_t>(n);
-        const uint32_t bytes = P::fmt_info(im.tex.fmt).bytes;
-        if (raw && texels) { // a surface of whole dwords
-            const uint64_t at = pool_va(d, im.tex.mem) + l.offset;
-            a.skew = at & (raw - 1);
-            const uint64_t size = (a.skew + texels * bytes + 3) & ~uint64_t{3};
-            if (size > 0x7fffffffu) return no(d, "image too large");
-            HwSurf h;
-            h.type = kSurftypeBuffer, h.pitch = 1, h.width = static_cast<uint32_t>(size), h.addr = at - a.skew;
-            if (!s.images.push({bti, h})) return no(d, "out of memory");
-            texels = 0;
-        }
-        if (!out.key.push(static_cast<uint32_t>(im.bound() ? im.tex.fmt : P::PipeFmt::kNone) | n << 16 | uint32_t{a.skew} << 24))
-            return no(d, "out of memory");
-        for (uint32_t k = 0; texels; ++k) {
-            const uint64_t part = texels < kMaxTexelBuffer ? texels : kMaxTexelBuffer;
-            HwSurf h;
-            h.type = kSurftypeBuffer, h.format = surface, h.width = static_cast<uint32_t>(part), h.pitch = bytes;
-            h.addr = pool_va(d, im.tex.mem) + l.offset + (uint64_t{k} << eu::kImageTexelBits) * bytes;
-            if (!s.images.push({bti + k, h})) return no(d, "out of memory");
-            texels -= part;
-        }
-        bti += n;
-    }
-    s.image_end = st.cs_ir->images.empty() ? 0 : bti;
-    return true;
 }
 
 bool setup_dispatch(Device& d, P::State& st, const P::Dispatch& x, ComputeSetup& s) {
     const S::Module& ir = *st.cs_ir;
     Images images;
-    if (!setup_images(d, st, s, images)) return false;
+    if (!setup_images(d, ir, st.img, s.stage, images)) return false;
     for (const S::StorageBuf& sb : ir.sbufs)
         if (!storage_buffer(d, st.sbuf[sb.binding], sb.writes, s.stage.buf[sb.binding])) return false;
-        else s.driver[eu::kCsSizes + sb.binding / 4][sb.binding % 4] = s.stage.buf[sb.binding].bytes / 4;
+        else s.stage.driver[eu::kCsSizes + sb.binding / 4][sb.binding % 4] = s.stage.buf[sb.binding].bytes / 4;
     if (x.indirect.size) {
         if (!before_gpu_read(d, x.indirect)) return no(d, "indirect buffer sync");
         s.indirect = pool_va(d, x.indirect);
     }
-    for (uint32_t k = 0; k < 3; ++k) s.groups[k] = s.driver[0][k] = x.groups[k], s.local_size[k] = ir.local_size[k];
+    for (uint32_t k = 0; k < 3; ++k) s.groups[k] = s.stage.driver[0][k] = x.groups[k], s.local_size[k] = ir.local_size[k];
     s.shared_bytes = ir.shared_bytes;
     const VarKey key = stage_key(d, st, P::kStageCs, st.cs);
     s.cs = !key.plain() || !ir.images.empty() ? variant(d, ps(st.cs), ir, key, {}, &images) : ps(st.cs)->var[0][0];
     if (!s.cs) return no_else(d, "compute program variant");
-    return setup_stage(d, st, P::kStageCs, *s.cs, s.stage) && (scratch_grow(d, kScratchCs, s.cs->prog.scratch) || no(d, "scratch space"));
+    return setup_stage(d, st, P::kStageCs, *s.cs, nullptr, s.stage) && (scratch_grow(d, kScratchCs, s.cs->prog.scratch) || no(d, "scratch space"));
 }
 
 // Counts for hardware that cannot read them itself: waits for the work that may write them
@@ -909,10 +960,7 @@ bool read_counts(Device& d, P::Dispatch& x) {
     ok = ok && ((emit_compute(d, b, *s) && render_submit(d, b)) || no_else(d, "dispatch batch"));
     gpu::destroy(s);
     if (!ok) return false;
-    for (const S::StorageBuf& sb : st.cs_ir->sbufs)
-        if (sb.writes && st.sbuf[sb.binding].size) shadows_gpu_wrote(d, st.sbuf[sb.binding]);
-    for (const S::Image& i : st.cs_ir->images)
-        if (ImageLevel l; i.writes && image_level(st.img[i.unit], l)) shadows_gpu_wrote(d, written(st.img[i.unit], l));
+    shader_wrote(d, st.cs_ir, st.sbuf, st.img);
     return true;
 }
 
@@ -948,7 +996,7 @@ bool clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
                 if (!ms_clear_color(d, s, r, bits, m)) return no(d, "multisampled colour clear", pipe_ev(s.fmt));
                 continue;
             }
-            if (!color_target(d, s, full, t)) return no(d, "colour target shadow");
+            if (!draw_target(d, s, full, t)) return no(d, "colour target shadow");
             for (uint32_t l = 0; l < s.layers; ++l)
                 if (!rect_clear_color(d, layer_of(t, l), r, bits, m)) return no(d, "colour clear", pipe_ev(s.fmt));
             shadows_gpu_wrote(d, s.mem);
@@ -1004,7 +1052,8 @@ bool blit_rect(Device& d, const P::Surface& dst, const P::Rect& dr, const P::Sur
     if (rects_overlap(ds, dr, ss, sr)) { // the linear paths copy in bands
         if (!before_gpu_write(d, ds.mem) || !before_gpu_read(d, ss.mem)) return no(d, "blit surface sync");
         to = rt_surf(d, ds), from = rt_surf(d, ss);
-    } else if (!color_target(d, ds, false, to) || !color_source(d, ss, from)) {
+        to.tiled_x = ds.tiling, from.tiled_x = ss.tiling;
+    } else if (!draw_target(d, ds, false, to) || !read_source(d, ss, from)) {
         return no(d, "blit surface shadow");
     }
     const bool copy = !part && !mirror_x && !mirror_y && ds.fmt == ss.fmt && dr.w == sr.w && dr.h == sr.h;
@@ -1173,6 +1222,18 @@ bool vram_reclaim_hook(FbDev* self) { return vram_reclaim(dev(self)); }
 void vram_free_hook(FbDev* self, uint64_t vram_off, uint64_t bytes) { shadows_free(dev(self), {vram_off, bytes}); }
 
 } // namespace
+
+bool draw_target(Device& d, const P::Surface& s, bool discard, HwSurf& out) {
+    if (!s.tiling) return color_target(d, s, discard, out);
+    out = rt_surf(d, s), out.tiled_x = true;
+    return before_gpu_write(d, s.mem);
+}
+
+bool read_source(Device& d, const P::Surface& s, HwSurf& out) {
+    if (!s.tiling) return color_source(d, s, out);
+    out = rt_surf(d, s), out.tiled_x = true;
+    return before_gpu_read(d, s.mem);
+}
 
 bool shaders_trim(Device& d, size_t bytes) {
     ShaderCache& c = d.r3d->shaders;

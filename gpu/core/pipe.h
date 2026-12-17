@@ -37,7 +37,7 @@ constexpr uint32_t kMaxTargets = 8, kMaxVertexBuffers = 16, kMaxAttribs = 16, kM
 constexpr uint32_t kStages = 6, kGfxStages = 2; // vertex, fragment, compute, geometry, control, evaluation
 constexpr uint32_t kStageCs = 2, kStageGs = 3, kStageTcs = 4, kStageTes = 5;
 constexpr uint32_t kMaxStorageBufs = 32, kMaxImages = 32;
-constexpr uint32_t kMaxGfxStorageBufs = 16; // read-only storage buffers per graphics stage (PipeCaps::max_gfx_storage_bufs)
+constexpr uint32_t kMaxGfxStorageBufs = 16, kMaxGfxImages = 16; // per graphics stage (PipeCaps::max_gfx_storage_bufs, max_gfx_images)
 constexpr uint32_t kMaxSamples = 16;
 // x, y of each sample in the pixel for 1, 2, 4, 8 or 16 samples: the standard locations of Vulkan and Direct3D
 const float (*sample_positions(uint32_t samples))[2];
@@ -62,6 +62,7 @@ struct Surface {
     Mem mem;
     uint32_t width = 0, height = 0, pitch = 0;
     PipeFmt fmt = PipeFmt::kNone;
+    uint32_t tiling = 0; // a colour BO in the driver's layout (fb::ColorSurf): mem is the whole BO, pitch over all tiles
     uint32_t level = 0, layer = 0;
     abi::PipeTexTarget target = abi::PipeTexTarget::k2D;
     uint32_t tex_width = 0, tex_height = 0, depth = 1, levels = 1; // driver layout only
@@ -91,6 +92,7 @@ struct Texture {
     bool driver_zs = false;     // single-level depth in the driver's depth/stencil layout (FbDev::pipe_zs_size)
     bool stencil = false;       // kS8Uint view: the stencil of fmt (a packed depth/stencil format) as uint in R
     uint32_t pitch = 0;  // row pitch of a single-level linear k2D texture, 0 = tight (FbDev::pipe_tex_linear)
+    uint32_t tiling = 0; // as Surface::tiling
     // View: target above is the sampled one; layers [first_layer, first_layer + layers) of the depth stored ones
     // (0 = all), never for 3D.
     uint32_t first_layer = 0, layers = 0;
@@ -184,6 +186,7 @@ inline void lodq_params(const TexBinding& b, float* v, bool emulate_seamless = f
 struct Image {
     Texture tex;
     uint32_t level = 0;
+    bool slice = false; // slice tex.first_layer of a 3D texture as a 2D image
     bool bound() const { return tex.fmt != PipeFmt::kNone; }
 };
 
@@ -396,9 +399,11 @@ struct State {
     const shader::Module* cs_ir = nullptr;
     Mem sbuf[kMaxStorageBufs]; // size 0 = unbound
     Image img[kMaxImages];
-    // Graphics stages (the compute row is unused): read-only storage buffers by IR
-    // binding, the blocks the bound shaders declare; size 0 = unbound
+    // Graphics stages (the compute row is unused): storage buffers by IR binding and images by unit, those the
+    // bound shaders declare; size 0 = unbound
     Mem gfx_sbuf[kStages][kMaxGfxStorageBufs];
+    Image gfx_img[kStages][kMaxGfxImages];
+    bool gfx_stores = false; // a bound shader declares one of them for writing
 };
 
 // Workgroup counts, or (indirect.size >= 12) three u32 counts in memory written by earlier commands; counts above

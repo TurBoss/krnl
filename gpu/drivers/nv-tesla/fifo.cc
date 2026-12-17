@@ -274,12 +274,27 @@ uint32_t fence_emit(Device& d) { return d.chan.work ? fence_write(d) : d.chan.se
 // Spins briefly for short GPU work, then gives the CPU to other threads between polls
 bool fence_poll(Device& d, uint32_t seq, uint64_t timeout_ns) {
     constexpr uint64_t kSpinNs = 20'000;
+    if (fence_done(d, seq)) return true;
+    Chan& c = d.chan;
     const uint64_t start = d.mmio.ns(), end = start + timeout_ns;
+    auto done = [&](bool ok) {
+        const uint64_t t = d.mmio.ns() - start;
+        ++c.waits, c.wait_ns += t, c.slow += t > 1'000'000;
+        return ok;
+    };
+    bool sampled = false;
     for (;;) {
-        if (fence_done(d, seq)) return true;
+        if (fence_done(d, seq)) return done(true);
         const uint64_t now = d.mmio.ns();
-        if (now > end) return fence_done(d, seq);
-        if (now - start > kSpinNs) d.sys.yield();
+        if (now > end) return done(fence_done(d, seq));
+        if (!sampled && now - start > 1'000'000) {
+            sampled = true;
+            const uint32_t gr = d.mmio.rd(0x400700);
+            if (d.mmio.rd(userd(d, kUserdGpGet)) != c.gp_put) ++c.slow_fetch;
+            else if (gr) ++c.slow_gr, c.slow_gr_status = gr, c.slow_gr_mthd = d.mmio.rd(0x400704);
+            else ++c.slow_idle;
+        }
+        if (now - start > kSpinNs) d.sys.yield(), ++c.yields;
     }
 }
 

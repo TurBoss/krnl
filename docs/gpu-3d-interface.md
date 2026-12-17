@@ -34,10 +34,33 @@ libGL offers an extension when the caps have what it needs, and nothing has to b
 | ARB_viewport_array, ARB_fragment_layer_viewport | `kPipeFeat2MultiViewport`, geometry shaders |
 | AMD_vertex_shader_layer | `kPipeFeat2VertexLayer`, geometry shaders; AMD_vertex_shader_viewport_index also `kPipeFeat2MultiViewport` |
 | ARB_cull_distance | `kPipeFeat2CullDistance`, integers in shaders |
-| ARB_stencil_texturing | `kFmtCapTexture` of `kS8Uint`, integers in shaders |
+| ARB_compressed_texture_pixel_storage | nothing |
+| ARB_clip_control | nothing: every backend has `kPipeRsClipHalfZ`, the origin turns the viewport and the front face in libGL |
+| KHR_robustness, ARB_robustness | `DrmOp::kResetStatus`; robust buffer access is what gpu-srv does for every context |
+| KHR_debug, ARB_debug_output | nothing: libGL reports its errors with the command that raised them, `glContextDebug()` asks for a debug context |
+| ARB_stencil_texturing, ARB_texture_stencil8 (stored with unused depth) | `kFmtCapTexture` of `kS8Uint`, integers in shaders |
 | ARB_framebuffer_no_attachments | `kPipeFeat2EmptySamples` |
 | ARB_texture_compression_bptc | `kPipeFeat2TexBptc`, two- and three-dimensional images |
 | ARB_shader_draw_parameters | instancing, buffer textures |
+| ARB_shader_storage_buffer_object | `kPipeFeat2FragmentStores`, `max_gfx_storage_bufs` of 16, `max_storage_range` of 16 MiB |
+| ARB_shader_atomic_counters, ARB_shader_atomic_counter_ops | the same: counters are storage buffers 8 to 15 |
+| ARB_shader_image_load_store, ARB_shader_image_size | the same, `max_gfx_images` of 8, buffer textures, texture formats of every image format |
+| ARB_compute_shader | the same, `kPipeFeatCompute`, 1024 invocations, 32 KiB of shared memory, more than 8 storage buffers, 8 images |
+
+Shader writes follow these rules:
+
+- `kPipeFeat2FragmentStores` lets fragment shaders write storage buffers and images, `kPipeFeat2VertexStores` vertex,
+  control, evaluation and geometry shaders; without the second bit libGL offers no blocks, counters and images there. A stage
+  without its bit may still read. Discarded pixels, pixels outside the primitive and lanes that only serve derivatives never write.
+- `Module::early_depth` puts the depth and stencil tests before the shader (`early_fragment_tests`), whose depth output then
+  has no effect. Without it a shader that writes runs before the tests, for every pixel that the rasterizer covers, also when
+  the draw has no target or all colour writes are off.
+- Each command sees what the commands before it wrote. There is no barrier command: glMemoryBarrier only checks its
+  arguments, and drivers keep commands apart that use the same memory.
+- `kPipeSetImage` binds a level with a range of layers for a stage, 0 to 5. Of a 3D texture it binds all slices when the
+  shader declares a 3D image, otherwise the one slice `first_layer`.
+- Images need the linear layout. Loads outside the image and from empty slots give 0, where the alpha of formats without
+  one may be 1; stores and atomics there do nothing.
 
 `glGetInternalformativ` answers from `kFormatCaps` of the format that the texture is stored in, so a missing bit there
 makes framebuffers with the format incomplete. Vulkan's format properties follow the same bits. Without
@@ -242,6 +265,117 @@ The sizes are estimates from nv-tesla and amd-gcn (compilers of 2700 and 3300 li
 
 Before and after: Quake timedemo on every card at hand, gltest, glsuite.
 
+## Colour buffers in the driver's layout
+
+Used by gpu-srv as soon as a driver sets the hooks. The driver chooses how a plain colour buffer lies in memory, as
+`pipe_zs_size` does for depth. The client's usage hints (`kTexUse*` in `DrmReq::x`) tell it what for:
+
+| Hint | Layout | Examples | Switch |
+|---|---|---|---|
+| `kTexUseTarget` | the best one for drawing | Intel: Y tiles; GCN: THIN micro tiles | `tile_rt` |
+| `kTexUseTarget` and `kTexUseScanout` | the best one the display can show | Gen6, Gen7.5: X; Gfx12: Y; GCN: DISPLAY micro tiles | `tile_scanout` |
+| 0, unknown | linear, as today | | |
+
+The switches are settings in `/dev/fb0/ctl` for new buffers of drivers with the four hooks and `pipe_draw`. `tile_scanout`
+starts as `FbDev::tile_scanout` says, off unless the driver sets it for hardware where it was tried. `tile_rt` starts on; a
+driver that only wants shown buffers tiled returns false for the others. The status shows both and the number of `tiled`
+buffers. Linear stay: 2D surfaces, depth, buffers with mipmaps, the buffer that
+aliases the firmware's framebuffer, and a buffer for which video memory has no room in the tiled size.
+
+| Hook | Purpose |
+|---|---|
+| `color_layout` | tiling, pitch, alignment, size, and if the display can show it (`shows`); false: linear |
+| `color_show` | shows such a buffer, with its own tiling and pitch; `hw_set_scanout` stays for linear rows |
+| `color_2d` | fills, copies and 1 bpp text with the 2D engine |
+| `color_cpu_begin`, `color_cpu_end` | linear rows of a rectangle for the CPU |
+
+- The layout never changes while the buffer lives, as queued work and views refer to it. `pipe::Surface` and `pipe::Texture`
+  get the `tiling`, so that the driver can draw to the buffer, sample and copy it.
+- `align` is any power of two, of the offset in video memory. The buffer gets at least 4 KiB, a shown one `scanout_align`.
+- `bytes` can hold private data of the driver behind the pixels, for compression or fast clears. gpu-srv never calculates it
+  from pitch and height, and it clears, copies or maps no tiled buffer by that product. A new buffer is zero in all of
+  `bytes`; if the private data has to start in another way, the driver sets it before the first use.
+- `color_show` and `color_cpu_begin` may queue GPU work first, such as the resolve of a fast clear.
+- The size of a pixel is fixed. A view or copy in another format of the same size is allowed (R32 of RGBA8), another size is
+  refused or goes through a linear copy.
+- Multisampled window buffers are out of scope for now: `ColorSurf` has no sample count. Such targets are textures.
+- A later extension, if a driver needs it: a call after the allocation, when `vram_off` is known, for compression that needs
+  tags or page table entries for each buffer. `hw_vram_free` and `hw_vram_retire` release them.
+
+### Used in another way than hinted
+
+A hint is never a promise. Every use has to give the correct picture, only the speed differs:
+
+| Buffer | Use | What happens |
+|---|---|---|
+| target only | flip | `shows` is false: copied to the screen as under "2D operations", counted in `copies` |
+| target and scanout | never flipped | nothing, drawing may be slower than in the best layout |
+| target and scanout | flip with another size than the screen | copied to the screen in the same way |
+| no hint | drawn to, flipped | linear, as today |
+| any tiled one | sampled, drawn to, copied by the pipe | by its `tiling`, without a copy |
+| any tiled one | `kFillRect`, `kBlit2d`, `kComposite`, text | see "2D operations" |
+| any tiled one | `kReadPixels`, reads of `/dev/fb0/data` | `color_cpu_begin` |
+
+`kPresent` of a part of the screen is a copy to the firmware's framebuffer. If the display shows a buffer that the same client
+flipped, its image is copied there first and the display goes back to the framebuffer; later parts cost only their own copy.
+A buffer that another client flipped stays on the screen.
+
+There is no conversion for the flip of a target: one copy per frame is what it costs, and a client that flips sets the hint.
+
+### 2D operations
+
+If the destination or the source is tiled, gpu-srv tries in this order:
+
+1. `color_2d`, the driver's 2D engine. It gets both surfaces with their tiling and declines what the engine cannot do, for
+   each operation and each pair of surfaces. One of the two may be linear, also the firmware's framebuffer.
+2. The pipe: a clear or draw with a rectangle, a blit, glyphs as textured rectangles.
+3. The CPU view.
+
+- `ColorOp` carries raw pixels, already packed in the format of the destination. Blending, scaling and conversions begin at 2.
+- **Text:** opaque glyphs of a 1 bpp atlas, and `kBlitMono1bpp`, are `kMono` operations. Adjacent glyphs of a line with the
+  same colours become one. This is what a terminal draws. Other text begins at 2.
+- Between linear buffers nothing changes: `hw_fill_rect`, `hw_blit_2d`, `hw_fill_area`, `hw_copy_area` and
+  `hw_blit_mono1bpp` are called as today. They take an offset and a pitch, so they never see a tiled buffer.
+
+### CPU access
+
+- The driver makes the view, gpu-srv never calculates a tile address. With a fence register (Gen6, Gen7.5: X and Y tiles)
+  `begin` returns the aperture and `end` does nothing; the least recently used fence is taken when none is free.
+- Without one `begin` lets the GPU copy the rectangle to linear staging memory if its pixels are kept, and `end` lets it copy
+  the rectangle back if it was written. Detiling by the CPU is the last resort.
+- The driver may widen the rectangle to whole tiles for itself. `at` points at the first pixel of `r` all the same. If `keep`
+  is false, the pixels outside `r` still have to survive.
+- `begin` returns false if there is no view, for example outside the aperture. gpu-srv then copies the rectangle to a linear
+  buffer with the blit of the pipe and back. If that fails, too, the command returns an error. It never writes linear rows
+  into tiles.
+- `kBufWrite`, `kBufRead` and `kPipeCopyBuffer` take an offset, so they refuse a tiled buffer. Copies between a buffer and a
+  region (`kPipeCopyTexBuffer`) and `kTexWrite` work.
+- A draw that the driver declines and that the software pipe would do on linear rows returns an error on a tiled target, as
+  for textures in the driver's layout.
+
+### Test
+
+`sh gpu/gpu-srv/test/run_color.sh [rounds [seed]]` runs the whole server with a mock driver that really tiles buffers in
+memory (X and Y, bit 6 swizzled, private data behind the pixels). Random 2D commands, uploads, copies, clears and blits run on
+a tiled buffer and on a linear one with the same pixels, and the memory of both is compared, while the 2D engine, the pipe,
+the blit and the CPU view decline always, sometimes or never. Bytes outside of the image have to stay zero, which finds linear
+rows in a tiled buffer. Hooks that take an offset report a tiled one. The second part flips, presents, closes and reads the
+screen. Draws with programs of a client, sampling by them, queued work and real hardware are not covered.
+- `BoView::cpu` is null for a tiled buffer: each path asks for a view or returns an error.
+- `hw_vram_free` and `hw_vram_retire` drop the fence or staging memory of the range.
+
+### The firmware's framebuffer
+
+- Handle 0 stays linear and gets no fence, and so does a buffer that gpu-srv places there (`kGemFlagScanout`), also with
+  hints. The kernel writes its log and a panic there, with the firmware's address and pitch, at any time and without asking
+  gpu-srv. While another buffer is shown, a panic is not visible. That is so today, with linear buffers, too.
+- `hw_set_scanout(0)` sets tiling and pitch of the display back, as well. It runs when a client goes, when gpu-srv stops, and
+  before a new one takes over, which must not trust the tiling that it finds.
+
+Open: libGL creates the first of its two buffers with `kGemFlagScanout`. One of two frames would stay linear, and the
+display would change its tiling with every flip. Proposal: libGL sets the flag only for windows with a single buffer. Then
+both are tiled, for one screen more of video memory (4 MB at 1366x768, 12 MB at 2160x1440).
+
 ## GPU resets
 
 A reset takes all queued work of an engine, also that of other clients. Each client learns about its own losses:
@@ -252,7 +386,10 @@ A reset takes all queued work of an engine, also that of other clients. Each cli
   clients shared the request, or the driver cannot tell. `kResetGpuDown`: the reset failed, nothing runs any more.
 - A query or fence whose work was lost has `available` = `kPipeQueryLost`, and no value.
 - libvk returns `VK_ERROR_DEVICE_LOST` from then on, until the application makes a new device. libGL goes on drawing;
-  a sync object counts as signaled, a query result is 0. There is no GL_KHR_robustness yet.
+  a sync object counts as signaled, a query result is 0.
+- GL_KHR_robustness: after `glContextRobustness(access, GL_TRUE)` a new context reports its losses with
+  `glGetGraphicsResetStatus()`. From a reported reset on it is lost: commands raise GL_CONTEXT_LOST. libGL looks for
+  resets in this query only.
 - A command that the server only refuses loses nothing: libvk returns `VK_ERROR_UNKNOWN` for that call and the device
   lives on. What a driver cannot do has to show in the limits, features and format properties before.
 

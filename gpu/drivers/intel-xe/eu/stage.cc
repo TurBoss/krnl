@@ -412,7 +412,14 @@ const char* Isel::prologue() {
     bool loops = false;
     for (const S::Inst& x : m.code) p.kills |= x.op == S::Op::kKill, loops |= x.op == S::Op::kLoop;
     halts = p.kills && loops; // discarded pixels leave loops; elsewhere they go on for the derivatives of the others
-    if (p.kills || unlit) {
+    for (const S::StorageBuf& b : m.sbufs) live |= b.writes;
+    for (const S::Image& i : m.images) live |= i.writes;
+    if (live && g.verx10 < 70) return "stores of fragment shaders on this hardware generation";
+    p.stores = live;
+    bool late = live || p.kills; // what makes a difference between early tests and others
+    for (const S::Io& o : m.outputs) late |= o.sem == S::Sem::kDepth || o.sem == S::Sem::kSampleMask;
+    p.early_tests = late && m.early_depth;
+    if (p.kills || unlit || live) {
         // a flag tracks the live pixels, starting from the dispatch mask in g1.7 (low word)
         Opnd f;
         f.r = flag(live_flag);
@@ -1142,7 +1149,7 @@ void Isel::rt_writes() {
     for (uint32_t i = 0; i < no; ++i) {
         const S::Io& io = m.outputs[i];
         if (io.sem == S::Sem::kColor && io.index < 8) color[io.index] = i;
-        else if (io.sem == S::Sem::kDepth) depth_out = i;
+        else if (io.sem == S::Sem::kDepth) depth_out = m.early_depth ? kNone : i; // without effect after the test
         else if (io.sem == S::Sem::kColor1) src1 = i;
         else if (io.sem == S::Sem::kSampleMask && g.verx10 == 120) omask = i;
         else return fail("unsupported fragment output");

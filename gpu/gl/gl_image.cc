@@ -149,7 +149,7 @@ void clear_image(GLuint texture, GLint level, const TexRegion* sub, GLenum forma
         if (Slice s; compressed(*t, l, static_cast<uint32_t>(z)) || !slice_at(*t, l, static_cast<uint32_t>(z), s)) return set_err(GL_INVALID_OPERATION);
     if (const GLenum e = px_error(format, type)) return set_err(e);
     const bool depth = depth_base(t->base_fmt), ints = int_fmt(t->ifmt) != PipeFmt::kNone;
-    if (depth ? format != t->base_fmt : depth_base(format) || format == GL_STENCIL_INDEX || format == GL_COLOR_INDEX || int_pixels(format) != ints)
+    if (depth ? format != t->base_fmt : depth_base(format) || format == GL_COLOR_INDEX || int_pixels(format) != ints)
         return set_err(GL_INVALID_OPERATION);
     if (!r.w || !r.h || !r.d) return;
     constexpr uint32_t kZeros[4] = {};
@@ -191,10 +191,9 @@ void get_sub_image(GLuint texture, GLint level, TexRegion r, GLenum format, GLen
     const TexRegion api = r;
     GlTexture* t = query_tex(texture, level, r, size);
     if (!t) return;
-    if (const GLenum e = format == GL_STENCIL_INDEX ? GL_INVALID_ENUM : px_error(format, type)) return set_err(e);
+    if (const GLenum e = format == GL_STENCIL_INDEX && !stencil_tex_ok() ? GL_INVALID_ENUM : px_error(format, type)) return set_err(e);
     if (!r.w || !r.h || !r.d) return;
-    if (depth_base(format) != depth_base(t->base_fmt) || (format == GL_DEPTH_STENCIL && t->base_fmt != format) ||
-        int_pixels(format) != (int_fmt(t->ifmt) != PipeFmt::kNone))
+    if (!read_agrees(t->base_fmt, format) || int_pixels(format) != (int_fmt(t->ifmt) != PipeFmt::kNone))
         return set_err(GL_INVALID_OPERATION);
     const bool stacked = tex_stacked(*t) || t->target == GL_TEXTURE_CUBE_MAP;
     const GLsizei images = stacked ? api.d : 0;
@@ -529,16 +528,19 @@ void glGetCompressedTextureSubImage(GLuint texture, GLint level, GLint xoffset, 
     if (!blocks_aligned(r, {im->w, im->h, 1u})) return set_err(GL_INVALID_VALUE);
     if (!r.w || !r.h || !r.d) return;
     const uint32_t bw = blocks(static_cast<uint32_t>(r.w)), bh = blocks(static_cast<uint32_t>(r.h)), bb = gpu::bc::block_bytes(im->fmt);
-    const uint64_t bytes = uint64_t{bw} * bh * bb * static_cast<uint32_t>(r.d);
+    const bool sliced = cube || tex_layered(*t) || t->target == GL_TEXTURE_3D;
+    if (!block_store_ok(true, sliced)) return;
+    const BlockStore st = block_store(true, sliced, im->fmt, static_cast<uint32_t>(r.w), static_cast<uint32_t>(r.h), static_cast<uint32_t>(r.d));
     const void* p = pixels;
-    if (bytes > static_cast<uint64_t>(bufSize)) return set_err(GL_INVALID_OPERATION);
-    if (!px_buffer_range(true, bytes, 1u, p) || !p) return;
-    auto* dst = static_cast<uint8_t*>(const_cast<void*>(p));
-    for (uint32_t z = static_cast<uint32_t>(r.z), end = z + static_cast<uint32_t>(r.d); z < end; ++z) {
+    if (st.bytes > static_cast<uint64_t>(bufSize)) return set_err(GL_INVALID_OPERATION);
+    if (!px_buffer_range(true, st.bytes, 1u, p) || !p) return;
+    auto* image = static_cast<uint8_t*>(const_cast<void*>(p)) + st.skip;
+    for (uint32_t z = static_cast<uint32_t>(r.z), end = z + static_cast<uint32_t>(r.d); z < end; ++z, image += st.image) {
         if (cube && !(im = comp_find(*t, l, z))) break;
+        uint8_t* dst = image;
         const GlCompImage one = comp_layer(*im, cube ? 0u : z);
         const uint8_t* src = block_at(one, static_cast<uint32_t>(r.x), static_cast<uint32_t>(r.y));
-        for (uint32_t y = 0; y < bh; ++y, dst += size_t{bw} * bb, src += size_t{blocks(one.w)} * bb) __builtin_memcpy(dst, src, size_t{bw} * bb);
+        for (uint32_t y = 0; y < bh; ++y, dst += st.row, src += size_t{blocks(one.w)} * bb) __builtin_memcpy(dst, src, size_t{bw} * bb);
     }
     px_buffer_written();
 }
