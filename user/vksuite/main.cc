@@ -5173,6 +5173,38 @@ void test_pipeline_statistics() {
     }
     vkDestroyPipeline(C.dev, none, nullptr);
 
+    // one triangle without an edge in the target, every pixel exactly once; thin ones, where helper invocations show
+    constexpr uint32_t kThin = 8;
+    for (uint32_t k = 0; k < 2; ++k) {
+        const bool thin = k != 0;
+        auto* t = reinterpret_cast<Vtx*>(G.vb.map);
+        const uint32_t tris = thin ? kThin : 1;
+        for (uint32_t i = 0; i < tris; ++i) {
+            const float x = thin ? -1 + 2.0f * static_cast<float>(i * W / kThin) / W : -1, w = thin ? 2.0f / W : 6, h = thin ? 2 : 6;
+            t[i * 3] = {x, -1, 1, 1, 1, 1}, t[i * 3 + 1] = {x + w, -1, 1, 1, 1, 1}, t[i * 3 + 2] = {x, -1 + h, 1, 1, 1, 1};
+        }
+        begin();
+        vkCmdResetQueryPool(C.cmd, all, 0, 1);
+        begin_pass(rp, fb, &cc, 1);
+        vkCmdBeginQuery(C.cmd, all, 0, 0);
+        vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+        vkCmdBindVertexBuffers(C.cmd, 0, 1, &G.vb.buf, &off);
+        vkCmdPushConstants(C.cmd, G.push_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pb), &pb);
+        vkCmdDraw(C.cmd, 3 * tris, 1, 0, 0);
+        vkCmdEndQuery(C.cmd, all, 0);
+        vkCmdEndRenderPass(C.cmd);
+        submit();
+        Rgba img[W * H];
+        readback(rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, img);
+        uint32_t lit = 0;
+        for (const Rgba& c : img) lit += c.r != 0;
+        check(thin ? lit > 0 && lit < W * H / 4 : lit == W * H, "pixels of the triangles");
+        if (!stats_results(all, v, 11)) continue;
+        printf("[vksuite] %s: %u pixels, %llu fragment shader invocations\n", thin ? "thin triangles" : "full triangle", lit, static_cast<unsigned long long>(v[7]));
+        stats_check(thin ? "thin: fragment shader invocations" : "full: fragment shader invocations", v[7], lit, thin ? 4 * lit : lit);
+    }
+    quad(reinterpret_cast<Vtx*>(G.vb.map), -1, -1, 0, 1, 1, 0.5f, 0);
+
     // inherited by a secondary: the draw there counts, the results are copied in bit order with availability
     VkQueryPool some = stats_pool(VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT |
                                   VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT |
