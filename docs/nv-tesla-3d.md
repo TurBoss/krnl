@@ -265,6 +265,10 @@ Sequence numbers for ring segments and TIC slots are taken after the draw's meth
 so a fence emitted by a push buffer wrap while they are written does not release them early. Code, constant and vertex ring space are reused after the
 per-allocation sequence numbers pass (`wait_seq`). On a channel error `accel_lost` disables the 2D hooks and
 `accel3d_lost` drops all 3D and pipe hooks; colour copies not yet resolved are lost with the channel.
+The first PGRAPH error is kept for /dev/fb0/ctl as `gr_error=` status:subchannel/method:data:class:trapped
+units:unit status:e10:e14:e18 (decimal; the unit status is the data error code, the M2MF status or the first TP's
+PROP TRAP, the last three PROP words only for PROP traps), as the console lines of `gr_take_error` are not seen
+over rshd.
 
 GPU reset status (`FbDev::hw_work`, `gpu_reset`):
 - **Requests:** the channel fences (`chan.seq`), engine 0. Work pushed after the newest fence completes with
@@ -360,7 +364,10 @@ Depth textures (Z24S8, Z32F, Z32F_S8X24) take the same layout in the window of t
 `driver_zs`) are one such level. Both are bound in place as ZETA with the level's tile mode in ZETA_ADDRESS word 3,
 sampled in place, written by M2MF (the 2D engine traps in ZF32_X24S8 pages) and copied unscaled by M2MF. Other
 depth blits draw (Mesa nv50_blit_3d): the source sampled in its depth format, the destination bound in place as
-the colour view of its format (RGBA8 for Z24S8 and Z32F, RG32UI for Z32F_S8X24), as for multisampled depth.
+the colour view of its format (Mesa nv50_blit_zeta_to_colour_format: RGBA8 for Z24S8, R32_FLOAT for Z32F,
+R32G32_FLOAT for Z32F_S8X24), as for multisampled depth. MEASURED on the G86: RG32UI in Z32_S8_X24 pages traps
+PROP RT_STORAGE_TYPE_MISMATCH (piglit getteximage-depth). Copies through colour copies and pitch surfaces keep the
+exact views (RGBA8 for Z32F, RG32UI for Z32F_S8X24).
 
 MEASURED on the G86: flips to these buffers (`tile_scanout` on by default); Quake in a 640x480 window 220 fps
 against 175 fps with linear buffers, whose presents copy the colour copy back first.
@@ -469,7 +476,7 @@ Rasterization the hardware does its own way (Mesa nv50 programs the same state; 
 - Smooth points (POINT_SMOOTH_ENABLE): edge coverage 0.322 where piglit's analytic disc gives 0.341, so
   gl-2.1-point-smooth warns.
 - Smooth lines are drawn as quads instead (Mesa nv50 uses LINE_SMOOTH_ENABLE): the line geometry program
-  (`cg/line_aa.cc` line_aa_gs, one per vertex program, flat output mask and provoking vertex) clips each segment
+  (`gpu/core/util/prim_aa.cc` line_aa_gs, one per vertex program, flat output mask and provoking vertex) clips each segment
   to w > 0 and emits a strip one pixel beyond its ends and half the width plus one pixel to its sides, with the
   varyings at their perspective-correct values there and the flat ones from the provoking vertex. It adds the
   varying (across, along, length, half width) in pixels. The fragment variant (line_aa_fs, Prog::variants with

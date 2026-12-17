@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "core/mem.h"
+#include "core/util/prim_aa.h"
 #include "core/util/sw_pipe.h"
 #include "drivers/amd-gcn/gcn_internal.h"
 
@@ -599,7 +600,9 @@ void pipe_caps_hook(FbDev* self, abi::PipeCaps& c) {
                  abi::kPipeFeatDepthFloat | abi::kPipeFeatDualSrc | abi::kPipeFeatStreamOut |
                  abi::kPipeFeatGeometry;
     c.features2 = abi::kPipeFeat2TexBptc | abi::kPipeFeat2CullDistance | abi::kPipeFeat2FineDerivatives | abi::kPipeFeat2TargetReads |
-                  abi::kPipeFeat2GroupVote | abi::kPipeFeat2HelperInput | abi::kPipeFeat2FloatExchange;
+                  abi::kPipeFeat2MultiViewport | abi::kPipeFeat2DepthBounds | abi::kPipeFeat2PipelineStats |
+                  abi::kPipeFeat2GroupVote | abi::kPipeFeat2HelperInput | abi::kPipeFeat2FloatExchange |
+                  abi::kPipeFeat2Doubles | abi::kPipeFeat2DoubleFma; // native v_*_f64, the rest by lower_doubles()
     // multisampled targets and textures in 2D macro tiles on CIK / VI, at the standard sample locations; sample
     // shading runs every sample
     c.sample_counts = 1u;
@@ -1193,6 +1196,9 @@ void pipe_shader_destroy_hook(FbDev* self, P::Shader* s) {
         }
     if (sh->variants) {
         for (GcnPipeShader* v : sh->variants->list) pipe_shader_destroy_hook(self, reinterpret_cast<P::Shader*>(v));
+        for (const GcnLineGs& g : sh->variants->line_gs) pipe_shader_destroy_hook(self, reinterpret_cast<P::Shader*>(g.gs));
+        pipe_shader_destroy_hook(self, reinterpret_cast<P::Shader*>(sh->variants->line_fs));
+        pipe_shader_destroy_hook(self, reinterpret_cast<P::Shader*>(sh->variants->point_fs));
         gpu::destroy(sh->variants);
     }
     if (sh->so) gpu::destroy(sh->so);
@@ -1675,6 +1681,11 @@ bool tex_stage_ok(GcnDev* d, const P::State& st, uint32_t stg, const GcnPipeShad
     return true;
 }
 
+// The depth bounds test applies to targets with depth; without, samples pass (kPipeDsDepthBounds)
+bool zs_bounds(const P::State& st) {
+    return st.ds.bounds && st.zs.valid() && st.zs.fmt != P::PipeFmt::kS8Uint;
+}
+
 // Multisampled targets: CIK / VI with one sample count for all targets; alpha to one is not done, alpha to coverage
 // takes the colour export (the DB would read a depth export's alpha instead)
 const char* samples_refusal(const GcnDev* d, const P::State& st) {
@@ -1691,19 +1702,138 @@ const char* samples_refusal(const GcnDev* d, const P::State& st) {
     return nullptr;
 }
 
-// Raster state the draw would not follow
+// Raster state the draw would not follow; multisampling replaces smoothing (GL 4.6 section 14.4.3, 14.5.4)
+bool ms_raster(const P::State& st) { return (st.rs.flags & abi::kPipeRsMultisample) && P::target_samples(st) > 1u; }
 const char* raster_refusal(const P::State& st, abi::PipePrim p, const GcnPipeShader* fs) {
     const uint32_t f = st.rs.flags;
     (void)fs;
-    if ((f & abi::kPipeRsPointSmooth) && point_raster(st, p)) return "smooth points";
-    if ((f & abi::kPipeRsLineSmooth) && line_raster(st, p)) return "smooth lines";
+    if ((f & abi::kPipeRsPointSmooth) && point_raster(st, p) && !ms_raster(st)) return "smooth points";
+    if ((f & abi::kPipeRsLineSmooth) && line_raster(st, p) && !ms_raster(st)) return "smooth lines";
     return nullptr;
+}
+
+// Antialiased lines as quads (core/util/prim_aa.h): the rasterizer's smooth lines do not cover pixels as GL
+// 4.6 compatibility section 14.5.2.2 says. Line lists, strips and loops go through a geometry shader that makes
+// the quads and a fragment shader variant that weights alpha by coverage and stipple.
+bool aa_lines(const P::State& st, const P::Draw& dr) {
+    using PP = abi::PipePrim;
+    return (st.rs.flags & abi::kPipeRsLineSmooth) && !ms_raster(st) &&
+           (dr.prim == PP::kLines || dr.prim == PP::kLineStrip || dr.prim == PP::kLineLoop);
+}
+
+// The line geometry shader of the vertex shader for the flat inputs of the fragment shader and the provoking vertex
+GcnPipeShader* line_gs(GcnDev* d, const P::State& st) {
+    GcnPsVariants& vv = *gcn_sh(st.vs)->variants;
+    const GcnPipeShader* fs = gcn_sh(st.fs);
+    if (!vv.outs_read) {
+        S::Module m;
+        if (!S::deserialize(vv.wire.data(), vv.wire.size(), m)) return no(d, "line geometry shader"), nullptr;
+        for (const S::Io& o : m.outputs)
+            if (!vv.outs.push(o)) return no(d, "out of memory"), nullptr;
+        vv.outs_read = true;
+    }
+    if (vv.outs.size() > 63u) return no(d, "line geometry shader outputs", vv.outs.size()), nullptr;
+    uint64_t flat = 0u;
+    for (uint32_t i = 0u; i < vv.outs.size(); ++i) {
+        const S::Io& o = vv.outs[i];
+        bool f = (o.sem == S::Sem::kColor || o.sem == S::Sem::kBackColor) && (st.rs.flags & abi::kPipeRsFlatShade);
+        for (uint32_t k = 0u; k < fs->num_params; ++k)
+            f = f || (fs->varyings[k].sem == o.sem && fs->varyings[k].index == o.index && fs->varyings[k].interp == S::Interp::kFlat);
+        flat |= uint64_t{f} << i;
+    }
+    const bool first = st.rs.flags & abi::kPipeRsFlatFirst;
+    const uint64_t key = flat | uint64_t{first} << 63;
+    for (const GcnLineGs& g : vv.line_gs)
+        if (g.key == key) return g.gs;
+    S::Module m;
+    if (!gpu::core::util::line_aa_gs(vv.outs, flat, first, m)) return no(d, "line geometry shader"), nullptr;
+    GcnPipeShader* g = gs_create(d, m);
+    if (!g) return nullptr;
+    if (!vv.line_gs.push({key, g})) {
+        pipe_shader_destroy_hook(&d->base, reinterpret_cast<P::Shader*>(g));
+        return no(d, "out of memory"), nullptr;
+    }
+    return g;
+}
+
+// The fragment shader's coverage variant, a shader of its own with variants for the targets
+GcnPipeShader* line_fs(GcnDev* d, const P::State& st) {
+    GcnPsVariants& fv = *gcn_sh(st.fs)->variants;
+    if (fv.line_fs) return fv.line_fs;
+    S::Module m, lm;
+    uint16_t b = 0u;
+    if (!S::deserialize(fv.wire.data(), fv.wire.size(), m) || !gpu::core::util::line_aa_fs(m, lm, &b))
+        return no(d, "line coverage fragment shader"), nullptr;
+    if (b >= kPipeMaxCbufs) return no(d, "line coverage constant buffer", b), nullptr;
+    fv.line_fs = shader_upload(d, lm, GcnCgOpts{});
+    fv.line_cb = b;
+    return fv.line_fs;
+}
+
+// The state of a draw of antialiased line quads; nullptr with the reason noted. Stippled strips and loops carry
+// the stipple across their segments, which the quads do not. The quads are neither culled, offset nor two-sided.
+P::State* aa_line_state(GcnDev* d, const P::State& st, const P::Draw& dr) {
+    using PP = abi::PipePrim;
+    const uint32_t f = st.rs.flags;
+    if (st.gs || st.tes) return no(d, "smooth lines after a geometry or tessellation shader"), nullptr;
+    if (st.so.nbuf) return no(d, "smooth lines with stream output"), nullptr;
+    if ((f & abi::kPipeRsLineStipple) && dr.prim != PP::kLines) return no(d, "stippled smooth line strips"), nullptr;
+    if (st.views > 1u) return no(d, "smooth lines in several viewports", st.views), nullptr;
+    if (!gcn_sh(st.vs)->variants || !gcn_sh(st.fs)->variants) return no(d, "smooth line shaders"), nullptr;
+    GcnPipeShader* gs = line_gs(d, st);
+    GcnPipeShader* fs = gs ? line_fs(d, st) : nullptr;
+    if (!fs) return nullptr;
+    if (!d->aa_st && !(d->aa_st = gpu::make<P::State>())) return no(d, "out of memory"), nullptr;
+    static_assert(sizeof(d->aa_cb) == 16u * gpu::core::util::kLineAaVec4s);
+    gpu::core::util::line_aa_params(st.vp.w, st.vp.h, st.rs.line_width, f & abi::kPipeRsLineStipple, st.rs.line_factor,
+                                    st.rs.line_pattern, d->aa_cb);
+    P::State& as = *d->aa_st;
+    as = st;
+    as.gs = reinterpret_cast<P::Shader*>(gs), as.gs_ir = nullptr, as.fs = reinterpret_cast<P::Shader*>(fs);
+    as.rs.flags &= ~(abi::kPipeRsLineSmooth | abi::kPipeRsLineStipple | abi::kPipeRsTwoSide | abi::kPipeRsFlatShade |
+                     abi::kPipeRsPolyStipple | abi::kPipeRsOffsetFill | abi::kPipeRsOffsetLine | abi::kPipeRsOffsetPoint);
+    as.rs.cull = abi::PipeCull::kNone, as.rs.poly_front = as.rs.poly_back = abi::PipePolyMode::kFill;
+    P::CBuf cb;
+    cb.cpu = reinterpret_cast<const uint8_t*>(d->aa_cb), cb.bytes = sizeof(d->aa_cb);
+    as.cb[P::kStageGs][0] = cb, as.cb[1][gcn_sh(st.fs)->variants->line_cb] = cb;
+    return &as;
+}
+
+// Smooth points: the rasterizer's squares with a fragment shader variant weighting alpha by the circle
+// (point_aa_fs), for points and polygons drawn as points on both sides
+bool aa_points(const P::State& st, const P::Draw& dr) {
+    const bool poly = tri_prim(dr.prim) && st.rs.poly_front == abi::PipePolyMode::kPoint && st.rs.poly_back == abi::PipePolyMode::kPoint;
+    return (st.rs.flags & abi::kPipeRsPointSmooth) && !ms_raster(st) && (dr.prim == abi::PipePrim::kPoints || poly);
+}
+P::State* aa_point_state(GcnDev* d, const P::State& st) {
+    if (st.gs || st.tes) return no(d, "smooth points after a geometry or tessellation shader"), nullptr;
+    GcnPsVariants* fv = gcn_sh(st.fs)->variants;
+    if (!fv) return no(d, "smooth point fragment shader"), nullptr;
+    if (!fv->point_fs) {
+        S::Module m, pm;
+        if (!S::deserialize(fv->wire.data(), fv->wire.size(), m) || !gpu::core::util::point_aa_fs(m, pm))
+            return no(d, "smooth point fragment shader"), nullptr;
+        if (!(fv->point_fs = shader_upload(d, pm, GcnCgOpts{}))) return nullptr;
+    }
+    if (!d->aa_st && !(d->aa_st = gpu::make<P::State>())) return no(d, "out of memory"), nullptr;
+    P::State& as = *d->aa_st;
+    as = st;
+    as.fs = reinterpret_cast<P::Shader*>(fv->point_fs), as.rs.flags &= ~abi::kPipeRsPointSmooth;
+    return &as;
 }
 
 bool pipe_draw_supported_hook(FbDev* self, const P::State& st, const P::Draw& dr) {
     GcnDev* d = gcn_dev(self);
     if (!d->ring_ready) return no(d, "no command ring");
     if (!st.vs || !st.fs) return no(d, "program pair");
+    if (aa_lines(st, dr)) {
+        const P::State* as = aa_line_state(d, st, dr);
+        return as && pipe_draw_supported_hook(self, *as, dr);
+    }
+    if (aa_points(st, dr)) {
+        const P::State* as = aa_point_state(d, st);
+        return as && pipe_draw_supported_hook(self, *as, dr);
+    }
     if (dr.instances == 0u) return no(d, "no instances");
     bool prim_ok = false;
     (void)map_prim(dr.prim, &prim_ok);
@@ -1775,7 +1905,7 @@ bool pipe_draw_supported_hook(FbDev* self, const P::State& st, const P::Draw& dr
         if ((cs.mem.vram & 255u) != 0u) return no(d, "colour target alignment");
     }
 
-    if (st.zs.valid() && (st.ds.depth_test || st.ds.depth_write || st.ds.stencil)) {
+    if (st.zs.valid() && (st.ds.depth_test || st.ds.depth_write || st.ds.stencil || zs_bounds(st))) {
         GcnZsLayout l;
         uint32_t val = FbDev::kPipeNoReasonVal;
         if (const char* why = zs_refusal(d, st.zs, l, val)) return no(d, why, val);
@@ -2482,10 +2612,18 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     if (!d->ring_ready) return no(d, "no command ring");
     if (!st.vs || !st.fs) return no(d, "program pair");
     if (dr.count == 0u) return true;
+    if (aa_lines(st, dr)) {
+        P::State* as = aa_line_state(d, st, dr);
+        return as && pipe_draw_hook(self, *as, dr);
+    }
+    if (aa_points(st, dr)) {
+        P::State* as = aa_point_state(d, st);
+        return as && pipe_draw_hook(self, *as, dr);
+    }
     if (!fc_resolve_state(d, st) || !hz_resolve_state(d, st)) return false;
     const bool clean = gcn_track_clean(d); // resolves are untracked work
     const uint32_t idles = d->idles;
-    const bool has_zs = st.zs.valid() && (st.ds.depth_test || st.ds.depth_write || st.ds.stencil || d->db_decompress);
+    const bool has_zs = st.zs.valid() && (st.ds.depth_test || st.ds.depth_write || st.ds.stencil || zs_bounds(st) || d->db_decompress);
     if (has_zs) hz_of(d, st.zs, true);
     if (d->vb_write_off + 65536u > d->vb_pool_bytes) gcn_wait_idle(self);
     const VbHold hold(d);
@@ -2566,9 +2704,12 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     if (!code_resident(d, set, 6u)) return no(d, "shader pool full");
 
     // Flush CB+DB only when switching render targets or sampling a previously rendered target (RTT)
-    uint64_t cur_cb[kPipeMaxTargets];
-    for (uint32_t i = 0u; i < kPipeMaxTargets; ++i) cur_cb[i] = i < st.ncolor && st.color[i].valid() ? st.color[i].mem.vram : ~0ULL;
-    const uint64_t cur_zs = st.zs.valid() ? st.zs.mem.vram : ~0ULL;
+    uint64_t cur_cb[kPipeMaxTargets], cur_cb_bytes[kPipeMaxTargets];
+    for (uint32_t i = 0u; i < kPipeMaxTargets; ++i) {
+        const bool on = i < st.ncolor && st.color[i].valid();
+        cur_cb[i] = on ? st.color[i].mem.vram : ~0ULL, cur_cb_bytes[i] = on ? st.color[i].mem.size : 0u;
+    }
+    const uint64_t cur_zs = st.zs.valid() ? st.zs.mem.vram : ~0ULL, cur_zs_bytes = st.zs.valid() ? st.zs.mem.size : 0u;
     bool need_rt_flush = false;
     if (d->pipe_cb_dirty) {
         if (__builtin_memcmp(cur_cb, d->last_pipe_cb_vram, sizeof(cur_cb)) || cur_zs != d->last_pipe_zs_vram) {
@@ -2578,11 +2719,11 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
                 for (uint32_t u = 0u; u < kPipeMaxUnits; ++u) {
                     if (!((mask >> u) & 1u)) continue;
                     const P::TexBinding& tb = st.tex[stg][u];
-                    // the target may be a level or layer inside the texture
-                    const uint64_t b = tb.tex.mem.vram;
-                    auto in = [&](uint64_t v) { return v == b || (v > b && v - b < tb.tex.mem.size); };
-                    bool own = in(d->last_pipe_zs_vram);
-                    for (const uint64_t cb : d->last_pipe_cb_vram) own = own || in(cb);
+                    // the target may be a level or layer inside the texture, the texture a view inside the target
+                    const uint64_t b = tb.tex.mem.vram, e = b + (tb.tex.mem.size ? tb.tex.mem.size : 1u);
+                    auto in = [&](uint64_t v, uint64_t n) { return v != ~0ULL && v < e && b < v + (n ? n : 1u); };
+                    bool own = in(d->last_pipe_zs_vram, d->last_pipe_zs_bytes);
+                    for (uint32_t i = 0u; i < kPipeMaxTargets; ++i) own = own || in(d->last_pipe_cb_vram[i], d->last_pipe_cb_bytes[i]);
                     if (tb.bound() && own) {
                         need_rt_flush = true;
                         return;
@@ -2916,6 +3057,11 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         }
         if (st.ds.depth_test)  db_ctl |= (1u << 1) | ((map_cmp(st.ds.depth_func) & 7u) << 4);
         if (st.ds.depth_write) db_ctl |= (1u << 2);
+        if (zs_bounds(st)) { // DEPTH_BOUNDS_ENABLE: the stored depth within DB_DEPTH_BOUNDS_MIN / MAX
+            db_ctl |= 1u << 3;
+            const uint32_t zb[2] = {f32_bits(st.ds.zmin), f32_bits(st.ds.zmax)};
+            pm4_set_context_reg_seq(emit, 0x28020u, zb, 2u);
+        }
         pm4_set_context_reg(emit, kCtxDbDepthControl, db_ctl);
 
         const uint32_t st_ops = (map_stencil_op(st.ds.front.fail) << 0) |
@@ -2960,21 +3106,22 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     // 6. Viewport, Clip Space, Scissor, Rasterizer/Culling
     const bool half_z = (st.rs.flags & abi::kPipeRsClipHalfZ) != 0u;
     const bool depth_clamp = (st.rs.flags & abi::kPipeRsDepthClamp) != 0u;
-    const float xs = st.vp.w * 0.5f;
-    const float xo = st.vp.x + st.vp.w * 0.5f;
-    const float ys = st.vp.h * 0.5f;
-    const float yo = st.vp.y + st.vp.h * 0.5f;
-    const float zs = half_z ? (st.vp.zfar - st.vp.znear) : ((st.vp.zfar - st.vp.znear) * 0.5f);
-    const float zo = half_z ? st.vp.znear : ((st.vp.zfar + st.vp.znear) * 0.5f);
-    const uint32_t vport[6] = {
-        f32_bits(xs), f32_bits(xo), f32_bits(ys), f32_bits(yo), f32_bits(zs), f32_bits(zo),
-    };
-    pm4_set_context_reg_seq(emit, kCtxPaClVportXscale0, vport, 6u);
+    // the viewport indices the shader selects from (USE_VTX_VIEWPORT_INDX), each with its transform and depth range;
     // the DB clamps depth to the depth range only when clamping, otherwise to [0, 1] (radv RADV_DEPTH_CLAMP_MODE_ZERO_TO_ONE)
-    const float zmin = !depth_clamp ? 0.0f : (st.vp.znear < st.vp.zfar) ? st.vp.znear : st.vp.zfar;
-    const float zmax = !depth_clamp ? 1.0f : (st.vp.znear > st.vp.zfar) ? st.vp.znear : st.vp.zfar;
-    pm4_set_context_reg(emit, kCtxPaScVportZmin0, f32_bits(zmin));
-    pm4_set_context_reg(emit, kCtxPaScVportZmax0, f32_bits(zmax));
+    const uint32_t vp_n = vs->writes_viewport ? (st.views ? (st.views < abi::kPipeMaxViewports ? st.views : abi::kPipeMaxViewports) : 1u) : 1u;
+    for (uint32_t v = 0u; v < vp_n; ++v) {
+        const P::Viewport& vp = P::view(st, v).vp;
+        const float zs = half_z ? (vp.zfar - vp.znear) : ((vp.zfar - vp.znear) * 0.5f);
+        const float zo = half_z ? vp.znear : ((vp.zfar + vp.znear) * 0.5f);
+        const uint32_t vport[6] = {
+            f32_bits(vp.w * 0.5f), f32_bits(vp.x + vp.w * 0.5f), f32_bits(vp.h * 0.5f), f32_bits(vp.y + vp.h * 0.5f),
+            f32_bits(zs), f32_bits(zo),
+        };
+        pm4_set_context_reg_seq(emit, kCtxPaClVportXscale0 + v * 0x18u, vport, 6u);
+        const uint32_t zr[2] = {f32_bits(!depth_clamp ? 0.0f : vp.znear < vp.zfar ? vp.znear : vp.zfar),
+                                f32_bits(!depth_clamp ? 1.0f : vp.znear > vp.zfar ? vp.znear : vp.zfar)};
+        pm4_set_context_reg_seq(emit, kCtxPaScVportZmin0 + v * 8u, zr, 2u);
+    }
     pm4_set_context_reg(emit, kCtxPaClVteCntl, 0x0000043Fu); // enable X/Y/Z viewport scale+offset, divide by W, VTX_W0_FMT=1 (1/W)
     uint32_t clip_cntl = (half_z ? (1u << 19) : 0u) |
                          (depth_clamp ? ((1u << 26) | (1u << 27)) : 0u) |
@@ -2990,9 +3137,16 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
                  (map_poly_mode(st.rs.poly_front) << 5) |
                  (map_poly_mode(st.rs.poly_back) << 8);
     }
-    const bool poly_off = (st.rs.flags & (abi::kPipeRsOffsetFill | abi::kPipeRsOffsetLine | abi::kPipeRsOffsetPoint)) != 0u;
-    if (poly_off) {
-        su_sc |= (1u << 11) | (1u << 12); // POLY_OFFSET_FRONT_ENABLE | POLY_OFFSET_BACK_ENABLE
+    // offset per face by the mode it is drawn in, never for lines and points themselves (POLY_OFFSET_PARA_ENABLE off)
+    auto face_off = [&](abi::PipePolyMode m) {
+        const uint32_t f = m == abi::PipePolyMode::kFill   ? abi::kPipeRsOffsetFill
+                           : m == abi::PipePolyMode::kLine ? abi::kPipeRsOffsetLine
+                                                           : abi::kPipeRsOffsetPoint;
+        return (st.rs.flags & f) != 0u;
+    };
+    const bool off_front = face_off(st.rs.poly_front), off_back = face_off(st.rs.poly_back);
+    if (off_front || off_back) {
+        su_sc |= (off_front ? 1u << 11 : 0u) | (off_back ? 1u << 12 : 0u); // POLY_OFFSET_FRONT_ENABLE, BACK_ENABLE
         // POLY_OFFSET_NEG_NUM_DB_BITS -16 / -24 / -23 (float) with units x4 / x2 / x1 (Mesa si_create_rs_state)
         const P::PipeFmt zf = st.zs.valid() ? st.zs.fmt : P::PipeFmt::kZ24UnormS8Uint;
         const bool z16 = zf == P::PipeFmt::kZ16Unorm;
@@ -3053,27 +3207,32 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
                             1u << 11 | ((st.rs.flags & abi::kPipeRsPointSpriteLowerLeft) ? 1u << 14 : 0u));
 
     if (fb_w == 0u) fb_w = fb_h = kGcnMaxRtDim; // no target: the viewport and the scissor alone limit the draw
-    uint32_t sc_x0 = 0u, sc_y0 = 0u, sc_x1 = fb_w, sc_y1 = fb_h;
-    if (st.scissor_en) {
-        sc_x0 = st.scissor.x;
-        sc_y0 = st.scissor.y;
-        sc_x1 = st.scissor.x + st.scissor.w;
-        sc_y1 = st.scissor.y + st.scissor.h;
-        if (sc_x0 > fb_w) sc_x0 = fb_w;
-        if (sc_y0 > fb_h) sc_y0 = fb_h;
-        if (sc_x1 > fb_w) sc_x1 = fb_w;
-        if (sc_y1 > fb_h) sc_y1 = fb_h;
-    }
-    const uint32_t sc_tl = (sc_x0 & 0x7FFFu) | ((sc_y0 & 0x7FFFu) << 16);
-    const uint32_t sc_br = (sc_x1 & 0x7FFFu) | ((sc_y1 & 0x7FFFu) << 16);
+    // the scissor of viewport index v within the targets; with several indices only the viewport scissors cut
+    auto scissor = [&](uint32_t v, uint32_t& tl, uint32_t& br) {
+        const P::View vw = P::view(st, v);
+        uint32_t x0 = 0u, y0 = 0u, x1 = fb_w, y1 = fb_h;
+        if (vw.scissor_en) {
+            x0 = vw.scissor.x < fb_w ? vw.scissor.x : fb_w, y0 = vw.scissor.y < fb_h ? vw.scissor.y : fb_h;
+            const uint64_t ex = uint64_t{vw.scissor.x} + vw.scissor.w, ey = uint64_t{vw.scissor.y} + vw.scissor.h;
+            x1 = ex < fb_w ? static_cast<uint32_t>(ex) : fb_w, y1 = ey < fb_h ? static_cast<uint32_t>(ey) : fb_h;
+        }
+        tl = (x0 & 0x7FFFu) | ((y0 & 0x7FFFu) << 16), br = (x1 & 0x7FFFu) | ((y1 & 0x7FFFu) << 16);
+    };
+    uint32_t sc_tl = 0u, sc_br = 0u;
+    if (vp_n > 1u) sc_br = (fb_w & 0x7FFFu) | ((fb_h & 0x7FFFu) << 16);
+    else scissor(0u, sc_tl, sc_br);
     pm4_set_context_reg(emit, kCtxPaScScreenScissorTl, sc_tl);
     pm4_set_context_reg(emit, kCtxPaScScreenScissorBr, sc_br);
     pm4_set_context_reg(emit, kCtxPaScWindowScissorTl, sc_tl | (1u << 31));
     pm4_set_context_reg(emit, kCtxPaScWindowScissorBr, sc_br);
     pm4_set_context_reg(emit, kCtxPaScGenericScissorTl, sc_tl | (1u << 31));
     pm4_set_context_reg(emit, kCtxPaScGenericScissorBr, sc_br);
-    pm4_set_context_reg(emit, kCtxPaScVportScissor0Tl, sc_tl | (1u << 31));
-    pm4_set_context_reg(emit, kCtxPaScVportScissor0Br, sc_br);
+    for (uint32_t v = 0u; v < vp_n; ++v) {
+        uint32_t tl = 0u, br = 0u;
+        scissor(v, tl, br);
+        pm4_set_context_reg(emit, kCtxPaScVportScissor0Tl + v * 8u, tl | (1u << 31));
+        pm4_set_context_reg(emit, kCtxPaScVportScissor0Br + v * 8u, br);
+    }
 
     // 7. SPI Varying Routing (VS exports -> FS inputs)
     const uint32_t vs_ec = (vs->num_params > 0u) ? (vs->num_params - 1u) : 0u;
@@ -3085,11 +3244,12 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     // USE_VTX_POINT_SIZE, USE_VTX_RENDER_TARGET_INDX on layered targets, VS_OUT_MISC_VEC_ENA and _SIDE_BUS_ENA,
     // VS_OUT_CCDIST0/1_VEC_ENA, CLIP_DIST_ENA of the enabled clip distances and CULL_DIST_ENA of the written cull
     // distances (radeonsi si_get_vs_out_cntl)
-    const bool misc = vs->writes_point_size || vs->writes_layer || vs->edge_flag;
+    const bool misc = vs->writes_point_size || vs->writes_layer || vs->writes_viewport || vs->edge_flag;
     const uint32_t dists = vs->clip_dist_mask | vs->cull_dist_mask;
     const uint32_t vs_out_cntl = (st.rs.clip_mask & 0xFFu) | uint32_t{vs->cull_dist_mask} << 8 | (vtx_psize ? 1u << 16 : 0u) |
                                  (vs->edge_flag ? 1u << 17 : 0u) | // USE_VTX_EDGE_FLAG
                                  (vs->writes_layer && layered_targets(st) ? 1u << 18 : 0u) |
+                                 (vs->writes_viewport ? 1u << 19 : 0u) | // USE_VTX_VIEWPORT_INDX
                                  (misc ? 1u << 21 | 1u << 24 : 0u) | ((dists & 0x0Fu) ? 1u << 22 : 0u) |
                                  ((dists & 0xF0u) ? 1u << 23 : 0u);
     pm4_set_context_reg(emit, kCtxPaClVsOutCntl, vs_out_cntl);
@@ -3244,7 +3404,8 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     d->pipe_active = true;
     d->pipe_cb_dirty = true;
     __builtin_memcpy(d->last_pipe_cb_vram, cur_cb, sizeof(cur_cb));
-    d->last_pipe_zs_vram = cur_zs;
+    __builtin_memcpy(d->last_pipe_cb_bytes, cur_cb_bytes, sizeof(cur_cb_bytes));
+    d->last_pipe_zs_vram = cur_zs, d->last_pipe_zs_bytes = cur_zs_bytes;
     gcn_invalidate_cache(d);
     if (d->dbg_sync) gcn_wait_idle(self);
     return true;
@@ -5164,12 +5325,17 @@ constexpr uint32_t kQueryPage = 4096u;
 
 // Primitive queries (radeonsi): SAMPLE_STREAMOUTSTATS writes {storage needed, written} of stream 0, 64 bits
 // each with bit 63 set, at the start of the slot and 16 bytes further; generated needs STREAMOUT_0_EN in draws
+// Statistics (radeonsi si_query_pipestat_dw_offset): SAMPLE_PIPELINESTAT writes 11 64-bit counters at the start
+// of the slot and kQueryStatEnd further, in the order PS invocations, clipper primitives out and in, VS, GS
+// invocations, GS primitives, IA primitives and vertices, HS, DS and CS invocations
+constexpr uint32_t kQueryStatEnd = 11u * 8u;
 struct GcnQuery {
     gpu::Vec<GcnQSlot> pend; // ended intervals whose writes are outstanding
     GcnQSlot open{};
     bool active = false;
     bool fence = false;
     int8_t prims = -1; // dword of the count in a SAMPLE_STREAMOUTSTATS record: 0 generated, 2 written
+    int8_t stat = -1;  // dword of the counter in a SAMPLE_PIPELINESTAT record
     uint8_t stream = 0;
     uint64_t total = 0;
 };
@@ -5297,6 +5463,18 @@ bool emit_streamstats(GcnDev* d, uint64_t off, uint8_t stream) {
     gcn_ring_emit(d, static_cast<uint32_t>(mc >> 32) & 0xFFFFu);
     return true;
 }
+// PIPELINESTAT_START before the sample, as radeonsi keeps the counters running while statistics queries are open
+bool emit_pipestat(GcnDev* d, uint64_t off) {
+    if (!gcn_ring_wait_space(d, 6u)) return false;
+    const uint64_t mc = d->vram_mc_base + off;
+    gcn_ring_emit(d, pm4_type3(kPm4EventWrite, 1u));
+    gcn_ring_emit(d, kEventPipelineStatStart);
+    gcn_ring_emit(d, pm4_type3(kPm4EventWrite, 3u));
+    gcn_ring_emit(d, kEventSamplePipelineStat | 2u << 8);
+    gcn_ring_emit(d, static_cast<uint32_t>(mc));
+    gcn_ring_emit(d, static_cast<uint32_t>(mc >> 32) & 0xFFFFu);
+    return true;
+}
 bool emit_fence(GcnDev* d, const GcnQSlot& s) {
     if (!gcn_ring_wait_space(d, 6u)) return false;
     auto emit = [d](uint32_t dw) { gcn_ring_emit(d, dw); };
@@ -5306,13 +5484,16 @@ bool emit_fence(GcnDev* d, const GcnQSlot& s) {
 
 P::Query* query_create_hook(FbDev* self, abi::PipeQueryType type, uint32_t stream) {
     using T = abi::PipeQueryType;
-    if (type != T::kSamplesPassed && type != T::kFence && type != T::kPrimsGenerated && type != T::kPrimsWritten)
+    static constexpr int8_t kStatDw[abi::kPipeQueryStats] = {14, 12, 6, 8, 10, 4, 2, 0, 16, 18, 20};
+    const uint32_t si = static_cast<uint32_t>(type) - abi::kPipeQueryStatFirst;
+    const bool stat = si < abi::kPipeQueryStats;
+    if (type != T::kSamplesPassed && type != T::kFence && type != T::kPrimsGenerated && type != T::kPrimsWritten && !stat)
         return no(gcn_dev(self), "query type", pipe_ev(type)), nullptr;
     if (stream >= S::kMaxVertexStreams || (stream && type != T::kPrimsGenerated && type != T::kPrimsWritten))
         return no(gcn_dev(self), "query of a vertex stream", stream), nullptr;
     GcnQuery* q = gpu::make<GcnQuery>();
     if (q) q->fence = type == T::kFence, q->prims = type == T::kPrimsGenerated ? 0 : type == T::kPrimsWritten ? 2 : -1;
-    if (q) q->stream = static_cast<uint8_t>(stream);
+    if (q) q->stream = static_cast<uint8_t>(stream), q->stat = stat ? kStatDw[si] : int8_t{-1};
     return reinterpret_cast<P::Query*>(q);
 }
 
@@ -5333,7 +5514,7 @@ bool query_begin_hook(FbDev* self, P::Query* hq) {
     if (q->active || !q->pend.reserve(q->pend.size() + 1u)) return no(d, "query open");
     if (q->fence) return q->active = true;
     if (!slot_alloc(d, q->open)) return no(d, "query memory");
-    if (!(q->prims < 0 ? emit_zpass(d, q->open.off) : emit_streamstats(d, q->open.off, q->stream)))
+    if (!(q->stat >= 0 ? emit_pipestat(d, q->open.off) : q->prims < 0 ? emit_zpass(d, q->open.off) : emit_streamstats(d, q->open.off, q->stream)))
         return (void)d->qfree.push(q->open.off), no(d, "no command ring");
     gcn_ring_commit(d);
     return q->active = true;
@@ -5344,7 +5525,9 @@ bool query_end_hook(FbDev* self, P::Query* hq) {
     GcnQuery* q = gq(hq);
     if (!q->active || !d->ring_ready) return false;
     if (q->fence && !slot_alloc(d, q->open)) return no(d, "query memory");
-    const bool sample = q->fence || (q->prims < 0 ? emit_zpass(d, q->open.off + 8u) : emit_streamstats(d, q->open.off + 16u, q->stream));
+    const bool sample = q->fence || (q->stat >= 0      ? emit_pipestat(d, q->open.off + kQueryStatEnd)
+                                     : q->prims < 0 ? emit_zpass(d, q->open.off + 8u)
+                                                    : emit_streamstats(d, q->open.off + 16u, q->stream));
     if (!sample || !emit_fence(d, q->open)) return no(d, "no command ring");
     gcn_ring_commit(d);
     q->active = false;
@@ -5365,7 +5548,8 @@ QueryState query_result_hook(FbDev* self, P::Query* hq, bool wait, uint64_t& val
             }
             volatile uint32_t* p = qmem(d, s.off);
             auto u64 = [&](uint32_t w) { return abi::le32_to_cpu(p[w]) | uint64_t{abi::le32_to_cpu(p[w + 1u])} << 32; };
-            for (uint32_t rb = 0; !q->fence && q->prims < 0 && rb < kQueryRbs; ++rb) {
+            if (q->stat >= 0) q->total += u64(kQueryStatEnd / 4u + static_cast<uint32_t>(q->stat)) - u64(static_cast<uint32_t>(q->stat));
+            for (uint32_t rb = 0; !q->fence && q->prims < 0 && q->stat < 0 && rb < kQueryRbs; ++rb) {
                 const uint64_t b = u64(rb * 4u), e = u64(rb * 4u + 2u);
                 if ((b >> 63) && (e >> 63)) q->total += e - b;
             }

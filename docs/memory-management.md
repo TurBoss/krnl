@@ -143,6 +143,16 @@ mapping is not charged against free memory when it is created. Running out
 of memory surfaces at the first touch (the task is killed), not as
 `MAP_FAILED`.
 
+Requests that can return an error (eager `kMap`, SHM, DMA) therefore leave the
+last pages alone: `Pmm::can_spare()` keeps 1/16 of the memory, 16 MiB at most,
+for first touches of memory a program already has. Without it the heaps took
+the last free page and the program was killed at its next stack or BSS page.
+Processes below 1 MiB (own pages and SHM) and the path buffers of the kernel
+may use the margin (`may_take()`), so that a shell still opens files, starts
+programs and ends the one that took the memory.
+This is a margin, not accounting: a program that touches more lazy memory than
+the margin for the first time can still be killed.
+
 ## Physical memory (`kern::Pmm`)
 
 - Order-0: one magazine (32 pages) per CPU in front of a bitmap. The magazines
@@ -238,6 +248,9 @@ of memory surfaces at the first touch (the task is killed), not as
   shader compilers in all programs. Both are TLSF (`user/common/tlsf.h`) with a lock that takes no system call when it is free.
 - The heap of libusr grows and waits with `usr::heap_ring()`, the ring of the calling thread. libusr has a weak function for
   programs with one thread, libc replaces it. The build checks that in all programs with both libraries (`heap-ring.ok`).
+- Each growth maps a pool. One that has been without a block for 4096 allocations is unmapped (`Tlsf::take_idle()`), so a server does
+  not keep the memory of its largest request. Pools in regular use stay, such as the one of a buffer for each frame. A program that
+  allocates nothing any more keeps what it has. Host test: `tmp/tlsf-test/tlsf_test.cc`.
 - A fork child finds both heaps unlocked, also when another thread of the parent was in one.
 - A session (`usr::Session::run()`, `user/common/session.h`) is work that gives up as a whole when an allocation fails: all blocks that
   the thread allocated in it are freed, and `run()` returns false. The code in it needs no checks. No destructor runs, so it may own

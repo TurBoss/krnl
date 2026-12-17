@@ -8,16 +8,20 @@
 // textures are single-level pitch TICs. Other state runs in software per draw (pipe_draw_supported).
 
 #include "accel.h"
-#include "cg/line_aa.h"
 #include "../nv-common/g80_state.h"
 #include "../nv-common/units.h"
 #include "core/mem.h"
+#include "core/util/prim_aa.h"
 
 namespace fb::nvt {
 
 namespace P = gpu::pipe;
 namespace S = gpu::shader;
 using abi::PipeFmt;
+using gpu::core::util::kLineAaVec4s;
+using gpu::core::util::line_aa_fs;
+using gpu::core::util::line_aa_gs;
+using gpu::core::util::line_aa_params;
 
 namespace {
 using nv::kHwUnits;
@@ -143,7 +147,7 @@ struct PipeCtx {
     Prog* clear_vp = nullptr; // position from attribute 0 (stencil clears with a partial write mask)
     Prog* blit_vp = nullptr;  // conversion blits (blit_3d)
     Prog* blit_fp = nullptr;
-    Prog* zs_fp[8] = {};   // depth blits per destination (zs_fp) without and with stencil
+    Prog* zs_fp[10] = {};  // depth blits per destination (zs_fp) without and with stencil
     // Occlusion reports: 16-byte slots {sequence, count, timestamp} in CPU-visible VRAM pages
     gpu::Vec<Mem> qpages;
     gpu::Vec<uint64_t> qfree;
@@ -379,9 +383,11 @@ Prog* blit_fp(Device& d) {
 }
 
 // Depth blits (Mesa nv50_blitter_make_fp Z24S8 / ZS modes): depth from unit 0 in the source's zeta format, stencil
-// from unit 1 through a kSwzStencil view, packed into the colour view of the destination format f (zs_view)
-Prog* zs_fp(Device& d, PipeFmt f, bool stencil) {
-    const uint32_t k = f == PipeFmt::kZ24UnormS8Uint ? 0u : f == PipeFmt::kZ32Float ? 1u : f == PipeFmt::kZ16Unorm ? 3u : 2u;
+// from unit 1 through a kSwzStencil view, packed into the colour view of the destination format f (zs_view, or
+// zs_rt_view in place: Z32_FLOAT as its float)
+Prog* zs_fp(Device& d, PipeFmt f, bool stencil, bool inplace) {
+    const uint32_t k = f == PipeFmt::kZ24UnormS8Uint ? 0u : f == PipeFmt::kZ32Float ? (inplace ? 4u : 1u) :
+                       f == PipeFmt::kZ16Unorm ? 3u : 2u;
     const bool st = stencil && (k == 0 || k == 2);
     PipeCtx& c = ctx(d);
     Prog*& p = c.zs_fp[k * 2 + st];
@@ -403,8 +409,8 @@ Prog* zs_fp(Device& d, PipeFmt f, bool stencil) {
         } else {
             m.emit(S::Op::kMov, S::rdst(t, 0x2), S::msrc(m.imm_u(0, 0, 0, 0)));
         }
-        if (k == 2) {
-            m.emit(S::Op::kMov, S::odst(out, 0x3), S::rsrc(t));
+        if (k == 2 || k == 4) { // the words of Z32F_S8X24, the Z32F float
+            m.emit(S::Op::kMov, S::odst(out, k == 2 ? 0x3 : 0x1), S::rsrc(t));
         } else {
             const uint32_t sh = m.imm_u(0, 8, 16, 24), ff = m.imm_u(0xff, 0, 0, 0);
             const uint32_t kf = m.imm_f(16777215.0f, 65535.0f, 1.0f / 255.0f, 0.0f);
@@ -513,13 +519,19 @@ uint8_t zeta_fmt(PipeFmt f) {
            f == PipeFmt::kZ32FloatS8X24Uint ? kZetaFmtZ32S8 : kZetaFmtNone;
 }
 
-// Colour view of the texels of a depth format, for copies within that format (as Mesa
-// nv50_blit_zeta_to_colour_format); bytes copy exactly through UNORM8 channels, the depth and stencil words of
-// Z32_FLOAT_S8X24 as integers. kNone without one.
+// Colour view of the texels of a depth format, for copies within that format through colour copies and pitch
+// surfaces; bytes copy exactly through UNORM8 channels, the depth and stencil words of Z32_FLOAT_S8X24 as integers.
+// kNone without one.
 PipeFmt zs_view(PipeFmt f) {
     if (f == PipeFmt::kZ24UnormS8Uint || f == PipeFmt::kZ32Float) return PipeFmt::kR8G8B8A8Unorm;
     if (f == PipeFmt::kZ32FloatS8X24Uint) return PipeFmt::kR32G32Uint;
     return f == PipeFmt::kZ16Unorm ? PipeFmt::kR8G8Unorm : PipeFmt::kNone;
+}
+// Colour view of a depth format drawn in place in its zeta storage type (Mesa nv50_blit_zeta_to_colour_format): PROP
+// traps RT_STORAGE_TYPE_MISMATCH for RG32UI in Z32_S8_X24 pages (G86), Z32 and Z32_S8_X24 take float formats
+PipeFmt zs_rt_view(PipeFmt f) {
+    if (f == PipeFmt::kZ32Float) return PipeFmt::kR32Float;
+    return f == PipeFmt::kZ32FloatS8X24Uint ? PipeFmt::kR32G32Float : zs_view(f);
 }
 // Format a colour target draws in: depth formats bound as colour targets by the depth blits (in place in their zeta
 // storage type, as Mesa nv50_blit_set_dst) take their colour view
@@ -533,7 +545,7 @@ inline uint64_t bl_base(PipeFmt f) {
     return z != kZetaFmtNone ? zeta_view(z) : native_base(P::fmt_info(f).bytes);
 }
 
-PipeFmt rt_view(PipeFmt f) { return P::fmt_info(f).kind == P::kDepth ? zs_view(f) : f; }
+PipeFmt rt_view(PipeFmt f) { return P::fmt_info(f).kind == P::kDepth ? zs_rt_view(f) : f; }
 
 // Pitch targets may draw through the colour copies, which hold raw bytes in 4-byte texels (unaligned pitches, depth),
 // 16-byte texels in BLOCKLINEAR_128 storage. Driver-layout slices are drawn in place, 16-byte ones through the
@@ -2294,14 +2306,18 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
     a.pipe_state = true;
     if (!emit_cbufs(d, st, t, progs)) return false;
     {
-        Pb pb(d, 6 + kDrvStages * (4 * kHwUnits + 2 * kG80FetchUnits + 2 * kG80GfxSbufs + 2) + kVertexWords + 12);
+        Pb pb(d, 8 + kDrvStages * (4 * kHwUnits + 2 * kG80FetchUnits + 2 * kG80GfxSbufs + 2) + kVertexWords + 12);
         if (!pb.ok()) return false;
         if (tex_mask[0] | tex_mask[1] | tex_mask[2] | sb_mask[0] | sb_mask[1] | sb_mask[2]) {
             if (tex_written) {
                 pb.mthd(k3d, mTicFlush, 0);
                 pb.mthd(k3d, mTscFlush, 0);
             }
-            if (tex_stale) pb.mthd(k3d, mTexCacheCtl, 0x20), texels_fresh(d);
+            if (tex_stale) {
+                // texels of earlier draws: their ROP writes land before the invalidate (Mesa nv50_texture_barrier)
+                if (c.busy3d) pb.mthd(k3d, mSerialize, 0), c.busy3d = false;
+                pb.mthd(k3d, mTexCacheCtl, 0x20), texels_fresh(d);
+            }
         }
         for (uint32_t s = 0; s < kDrvStages; ++s)
             for (uint32_t m = tex_mask[s]; m; m &= m - 1) {
@@ -2959,7 +2975,7 @@ bool zs_convert(FbDev* self, const P::Surface& dst, const P::Rect& area, const P
     const BlSlice so = placed(src) ? native_slice(d, src) : BlSlice{};
     if (zs_view(dst.fmt) == PipeFmt::kNone || (placed(src) && !so.va) || src.samples > 1)
         return no(d, "depth conversion formats dst<<8|src", ev(dst.fmt) << 8 | ev(src.fmt));
-    Prog *vp = blit_vp(d), *fp = zs_fp(d, dst.fmt, stencil);
+    Prog *vp = blit_vp(d), *fp = zs_fp(d, dst.fmt, stencil, inplace);
     if (!vp || !fp) return no(d, "blit programs");
     resolve(d, d.scanout_vram + src.mem.vram, src.mem.size);
     if (!inplace) dv.fmt = zs_view(dst.fmt), resolve(d, d.scanout_vram + dst.mem.vram, dst.mem.size);
@@ -3191,7 +3207,7 @@ bool zs_resolve(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::
         zs_view(dst.fmt) == PipeFmt::kNone || !ms_shape(src.samples, ms) || ms.sx > 1 || ms.sy > 1 ||
         ms_vram(d, src) == ~0ull)
         return no(d, "depth resolve formats dst<<8|src", ev(dst.fmt) << 8 | ev(src.fmt));
-    Prog *vp = blit_vp(d), *fp = zs_fp(d, src.fmt, P::fmt_has_stencil(src.fmt));
+    Prog *vp = blit_vp(d), *fp = zs_fp(d, src.fmt, P::fmt_has_stencil(src.fmt), inplace);
     if (!vp || !fp) return no(d, "blit programs");
     if (!inplace) dv.fmt = zs_view(dst.fmt), resolve(d, d.scanout_vram + dst.mem.vram, dst.mem.size);
     else if (!zs_serialize(d)) return false;

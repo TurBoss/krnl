@@ -174,6 +174,7 @@ bool Front::ext_inst(const In& in) {
     const uint32_t rtype = in[1], rid = in[2], g = in[4];
     const Type* t = ty(rtype);
     if (!t) return false;
+    if (const Type* at = in.wc > 5 && is_value(in[5]) ? val_type(in[5]) : nullptr; t->wide || (at && at->wide)) return double_ext(in);
     const uint8_t n = t->kind == kTVec ? t->comps : 1;
     const uint32_t nargs = in.wc - 5u;
     auto arg = [&](uint32_t i) -> Src {

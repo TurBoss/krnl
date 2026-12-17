@@ -573,13 +573,14 @@ void glVertexArrayAttribBinding(GLuint vaobj, GLuint attribindex, GLuint binding
     if (GlVertexAttrib* a = vao(vaobj)) attrib_binding(a, attribindex, bindingindex);
 }
 void glVertexArrayAttribFormat(GLuint vaobj, GLuint attribindex, GLint size, GLenum type, GLboolean normalized, GLuint relativeoffset) {
-    if (GlVertexAttrib* a = vao(vaobj)) attrib_format(a, attribindex, size, type, normalized != GL_FALSE, false, relativeoffset);
+    if (GlVertexAttrib* a = vao(vaobj)) attrib_format(a, attribindex, size, type, normalized ? AttribKind::kNorm : AttribKind::kFloat, relativeoffset);
 }
 void glVertexArrayAttribIFormat(GLuint vaobj, GLuint attribindex, GLint size, GLenum type, GLuint relativeoffset) {
-    if (GlVertexAttrib* a = vao(vaobj)) attrib_format(a, attribindex, size, type, false, true, relativeoffset);
+    if (GlVertexAttrib* a = vao(vaobj)) attrib_format(a, attribindex, size, type, AttribKind::kInt, relativeoffset);
 }
-void glVertexArrayAttribLFormat(GLuint, GLuint attribindex, GLint size, GLenum type, GLuint relativeoffset) {
-    glVertexAttribLFormat(attribindex, size, type, relativeoffset);
+void glVertexArrayAttribLFormat(GLuint vaobj, GLuint attribindex, GLint size, GLenum type, GLuint relativeoffset) {
+    if (!attrib64_ok()) return set_err(GL_INVALID_OPERATION);
+    if (GlVertexAttrib* a = vao(vaobj)) attrib_format(a, attribindex, size, type, AttribKind::kDouble, relativeoffset);
 }
 void glVertexArrayBindingDivisor(GLuint vaobj, GLuint bindingindex, GLuint divisor) {
     if (GlVertexAttrib* a = vao(vaobj)) vertex_divisor(a, bindingindex, divisor);

@@ -128,6 +128,12 @@ void status_hook(FbDev* self, gpu::Vec<char>& out) {
         (void)out.append(buf, n);
     }
     thermal_status(d, out);
+    if (d.gr.err[0]) {
+        char buf[128];
+        size_t n = usr::append_str(buf, 0, " gr_error=");
+        for (uint32_t i = 0; i < 9; ++i) n = usr::append_uint(buf, i ? usr::append_str(buf, n, ":") : n, d.gr.err[i]);
+        (void)out.append(buf, n);
+    }
     nv::disp_scanout_status(d, out, [](nv::Gpu& g, uint64_t surf, uint64_t& key, uint32_t& pitch) {
         return accel3d_scanout_copy(static_cast<Device&>(g), surf, key, pitch);
     });

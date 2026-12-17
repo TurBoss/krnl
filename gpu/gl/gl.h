@@ -951,6 +951,7 @@ void glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, G
 // Shaders & Programs (GL 2.0 / 2.1, GLSL 1.10 / 1.20 on the programmable pipeline)
 #ifndef GL_COMPILE_STATUS
 #define GL_SHADING_LANGUAGE_VERSION           0x8B8C
+#define GL_NUM_SHADING_LANGUAGE_VERSIONS      0x82E9
 #define GL_COMPILE_STATUS                     0x8B81
 #define GL_LINK_STATUS                        0x8B82
 #define GL_VALIDATE_STATUS                    0x8B83
@@ -979,6 +980,8 @@ void glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, G
 #define GL_MAX_PROGRAM_TEXEL_OFFSET           0x8905
 #define GL_MIN_PROGRAM_TEXTURE_GATHER_OFFSET_ARB     0x8E5E
 #define GL_MAX_PROGRAM_TEXTURE_GATHER_OFFSET_ARB     0x8E5F
+#define GL_MIN_PROGRAM_TEXTURE_GATHER_OFFSET         0x8E5E
+#define GL_MAX_PROGRAM_TEXTURE_GATHER_OFFSET         0x8E5F
 #define GL_MAX_PROGRAM_TEXTURE_GATHER_COMPONENTS_ARB 0x8F9F
 #define GL_MAX_DRAW_BUFFERS                   0x8824
 #define GL_MAX_TEXTURE_COORDS                 0x8871
@@ -2302,6 +2305,8 @@ void   glStencilMaskSeparate(GLenum face, GLuint mask);
 // GL_ARB_copy_buffer, GL_ARB_depth_clamp, GL_EXT_provoking_vertex
 #define GL_COPY_READ_BUFFER                     0x8F36u
 #define GL_COPY_WRITE_BUFFER                    0x8F37u
+#define GL_COPY_READ_BUFFER_BINDING             0x8F36u
+#define GL_COPY_WRITE_BUFFER_BINDING            0x8F37u
 #define GL_DEPTH_CLAMP                          0x864Fu
 // GL_ARB_framebuffer_sRGB, GL_EXT_framebuffer_sRGB
 #define GL_FRAMEBUFFER_SRGB                     0x8DB9u
@@ -2992,6 +2997,68 @@ void glProgramUniformMatrix4x2fv(GLuint program, GLint location, GLsizei count, 
 void glProgramUniformMatrix3x4fv(GLuint program, GLint location, GLsizei count, GLboolean transpose, const GLfloat *value);
 void glProgramUniformMatrix4x3fv(GLuint program, GLint location, GLsizei count, GLboolean transpose, const GLfloat *value);
 
+// GL_ARB_gpu_shader_fp64
+#define GL_DOUBLE_VEC2                         0x8FFC
+#define GL_DOUBLE_VEC3                         0x8FFD
+#define GL_DOUBLE_VEC4                         0x8FFE
+#define GL_DOUBLE_MAT2                         0x8F46
+#define GL_DOUBLE_MAT3                         0x8F47
+#define GL_DOUBLE_MAT4                         0x8F48
+#define GL_DOUBLE_MAT2x3                       0x8F49
+#define GL_DOUBLE_MAT2x4                       0x8F4A
+#define GL_DOUBLE_MAT3x2                       0x8F4B
+#define GL_DOUBLE_MAT3x4                       0x8F4C
+#define GL_DOUBLE_MAT4x2                       0x8F4D
+#define GL_DOUBLE_MAT4x3                       0x8F4E
+void glUniform1d(GLint location, GLdouble x);
+void glUniform1dv(GLint location, GLsizei count, const GLdouble *value);
+void glUniform2d(GLint location, GLdouble x, GLdouble y);
+void glUniform2dv(GLint location, GLsizei count, const GLdouble *value);
+void glUniform3d(GLint location, GLdouble x, GLdouble y, GLdouble z);
+void glUniform3dv(GLint location, GLsizei count, const GLdouble *value);
+void glUniform4d(GLint location, GLdouble x, GLdouble y, GLdouble z, GLdouble w);
+void glUniform4dv(GLint location, GLsizei count, const GLdouble *value);
+void glUniformMatrix2dv(GLint location, GLsizei count, GLboolean transpose, const GLdouble *value);
+void glUniformMatrix3dv(GLint location, GLsizei count, GLboolean transpose, const GLdouble *value);
+void glUniformMatrix4dv(GLint location, GLsizei count, GLboolean transpose, const GLdouble *value);
+void glUniformMatrix2x3dv(GLint location, GLsizei count, GLboolean transpose, const GLdouble *value);
+void glUniformMatrix3x2dv(GLint location, GLsizei count, GLboolean transpose, const GLdouble *value);
+void glUniformMatrix2x4dv(GLint location, GLsizei count, GLboolean transpose, const GLdouble *value);
+void glUniformMatrix4x2dv(GLint location, GLsizei count, GLboolean transpose, const GLdouble *value);
+void glUniformMatrix3x4dv(GLint location, GLsizei count, GLboolean transpose, const GLdouble *value);
+void glUniformMatrix4x3dv(GLint location, GLsizei count, GLboolean transpose, const GLdouble *value);
+void glProgramUniform1d(GLuint program, GLint location, GLdouble x);
+void glProgramUniform1dv(GLuint program, GLint location, GLsizei count, const GLdouble *value);
+void glProgramUniform2d(GLuint program, GLint location, GLdouble x, GLdouble y);
+void glProgramUniform2dv(GLuint program, GLint location, GLsizei count, const GLdouble *value);
+void glProgramUniform3d(GLuint program, GLint location, GLdouble x, GLdouble y, GLdouble z);
+void glProgramUniform3dv(GLuint program, GLint location, GLsizei count, const GLdouble *value);
+void glProgramUniform4d(GLuint program, GLint location, GLdouble x, GLdouble y, GLdouble z, GLdouble w);
+void glProgramUniform4dv(GLuint program, GLint location, GLsizei count, const GLdouble *value);
+void glProgramUniformMatrix2dv(GLuint program, GLint location, GLsizei count, GLboolean transpose, const GLdouble *value);
+void glProgramUniformMatrix3dv(GLuint program, GLint location, GLsizei count, GLboolean transpose, const GLdouble *value);
+void glProgramUniformMatrix4dv(GLuint program, GLint location, GLsizei count, GLboolean transpose, const GLdouble *value);
+void glProgramUniformMatrix2x3dv(GLuint program, GLint location, GLsizei count, GLboolean transpose, const GLdouble *value);
+void glProgramUniformMatrix3x2dv(GLuint program, GLint location, GLsizei count, GLboolean transpose, const GLdouble *value);
+void glProgramUniformMatrix2x4dv(GLuint program, GLint location, GLsizei count, GLboolean transpose, const GLdouble *value);
+void glProgramUniformMatrix4x2dv(GLuint program, GLint location, GLsizei count, GLboolean transpose, const GLdouble *value);
+void glProgramUniformMatrix3x4dv(GLuint program, GLint location, GLsizei count, GLboolean transpose, const GLdouble *value);
+void glProgramUniformMatrix4x3dv(GLuint program, GLint location, GLsizei count, GLboolean transpose, const GLdouble *value);
+void glGetUniformdv(GLuint program, GLint location, GLdouble *params);
+void glGetnUniformdv(GLuint program, GLint location, GLsizei bufSize, GLdouble *params);
+
+// GL_ARB_vertex_attrib_64bit
+void glVertexAttribL1d(GLuint index, GLdouble x);
+void glVertexAttribL1dv(GLuint index, const GLdouble *v);
+void glVertexAttribL2d(GLuint index, GLdouble x, GLdouble y);
+void glVertexAttribL2dv(GLuint index, const GLdouble *v);
+void glVertexAttribL3d(GLuint index, GLdouble x, GLdouble y, GLdouble z);
+void glVertexAttribL3dv(GLuint index, const GLdouble *v);
+void glVertexAttribL4d(GLuint index, GLdouble x, GLdouble y, GLdouble z, GLdouble w);
+void glVertexAttribL4dv(GLuint index, const GLdouble *v);
+void glVertexAttribLPointer(GLuint index, GLint size, GLenum type, GLsizei stride, const GLvoid *pointer);
+void glGetVertexAttribLdv(GLuint index, GLenum pname, GLdouble *params);
+
 // GL_ARB_program_interface_query
 #define GL_UNIFORM                             0x92E1
 #define GL_UNIFORM_BLOCK                       0x92E2
@@ -3208,6 +3275,7 @@ void glBufferStorage(GLenum target, GLsizeiptr size, const GLvoid *data, GLbitfi
 #define GL_VERTEX_BINDING_OFFSET               0x82D7
 #define GL_VERTEX_BINDING_STRIDE               0x82D8
 #define GL_MAX_VERTEX_ATTRIB_RELATIVE_OFFSET   0x82D9
+#define GL_MAX_VERTEX_ATTRIB_STRIDE            0x82E5
 #define GL_MAX_VERTEX_ATTRIB_BINDINGS          0x82DA
 #define GL_VERTEX_BINDING_BUFFER               0x8F4F
 void glBindVertexBuffer(GLuint bindingindex, GLuint buffer, GLintptr offset, GLsizei stride);

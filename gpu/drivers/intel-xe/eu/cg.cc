@@ -119,11 +119,23 @@ static const char* compile_compute(const gpu::shader::Module& m, const CgOptions
     return compile_width(m, o, fits8 ? 8 : 16, p, nullptr);
 }
 
+static const char* compile_fragment(const gpu::shader::Module& m, const CgOptions& o, Program& p) {
+    if (o.gen && o.gen->verx10 < 70) // where sample masks need 16 channels
+        for (const gpu::shader::Io& x : m.outputs)
+            if (x.sem == gpu::shader::Sem::kSampleMask) {
+                const char* e = compile_width(m, o, 16, p, nullptr);
+                return p.simd = 16, e;
+            }
+    const char* e = compile_width(m, o, 8, p, nullptr);
+    return e || !o.simd16 ? e : add_simd16(m, o, p);
+}
+
 } // namespace cg
 
 bool compile(const gpu::shader::Module& m, const CgOptions& o, Program& p, const char** err) {
-    const char* e = m.stage == gpu::shader::Stage::kCompute ? cg::compile_compute(m, o, p) : cg::compile_width(m, o, 8, p, nullptr);
-    if (!e && o.simd16 && m.stage == gpu::shader::Stage::kFragment) e = cg::add_simd16(m, o, p);
+    const char* e = m.stage == gpu::shader::Stage::kCompute    ? cg::compile_compute(m, o, p)
+                    : m.stage == gpu::shader::Stage::kFragment ? cg::compile_fragment(m, o, p)
+                                                               : cg::compile_width(m, o, 8, p, nullptr);
     if (e && err) *err = e;
     return !e;
 }

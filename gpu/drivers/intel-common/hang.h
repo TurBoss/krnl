@@ -26,6 +26,7 @@ public:
     template <class Device> bool look(const Device& d, uint32_t base, bool render, uint32_t fence, uint32_t want) {
         const uint64_t now = d.sys.now_us(), gone = now ? now - last_ : kHangLookUs;
         last_ = now;
+        d.sys.still_working();
         return step(d, base, render, fence, want, gone);
     }
 

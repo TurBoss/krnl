@@ -31,7 +31,7 @@ constexpr Type ti(Samp s, Base ret = Base::kFloat) {
     t.base = Base::kImage;
     return t;
 }
-constexpr uint8_t kAvImage = kAvDesktop | kAv130, kAvImageR = kAvImage | kAvReserved;
+constexpr uint8_t kAvImage = kAvDesktop | kAv130, kAvImageR = kAvImage | kAvReserved, kAvDouble = kAvDesktop | kAv130;
 constexpr uint8_t kAvDesk130 = kAvDesktop | kAv130, kAvDesk140 = kAvDesktop | kAv140;
 
 } // namespace
@@ -75,6 +75,14 @@ const TypeKw kTypeKws[] = {
     {"samplerBuffer", ts(Samp::kBuffer), kAvDesk140}, {"isamplerBuffer", ts(Samp::kBuffer, Base::kInt), kAvDesk140},
     {"usamplerBuffer", ts(Samp::kBuffer, Base::kUint), kAvDesk140},
     {"isampler2DRect", ts(Samp::k2DRect, Base::kInt), kAvDesk140}, {"usampler2DRect", ts(Samp::k2DRect, Base::kUint), kAvDesk140},
+    {"double", tk(Base::kDouble), kAvDouble | kAvReserved},   {"dvec2", tk(Base::kDouble, 2), kAvDouble | kAvReserved},
+    {"dvec3", tk(Base::kDouble, 3), kAvDouble | kAvReserved}, {"dvec4", tk(Base::kDouble, 4), kAvDouble | kAvReserved},
+    {"dmat2", tk(Base::kDouble, 2, 2), kAvDouble},   {"dmat3", tk(Base::kDouble, 3, 3), kAvDouble},
+    {"dmat4", tk(Base::kDouble, 4, 4), kAvDouble},   {"dmat2x2", tk(Base::kDouble, 2, 2), kAvDouble},
+    {"dmat2x3", tk(Base::kDouble, 3, 2), kAvDouble}, {"dmat2x4", tk(Base::kDouble, 4, 2), kAvDouble},
+    {"dmat3x2", tk(Base::kDouble, 2, 3), kAvDouble}, {"dmat3x3", tk(Base::kDouble, 3, 3), kAvDouble},
+    {"dmat3x4", tk(Base::kDouble, 4, 3), kAvDouble}, {"dmat4x2", tk(Base::kDouble, 2, 4), kAvDouble},
+    {"dmat4x3", tk(Base::kDouble, 3, 4), kAvDouble}, {"dmat4x4", tk(Base::kDouble, 4, 4), kAvDouble},
     {"atomic_uint", tk(Base::kAtomic), kAvDesktop},
 #define IMAGES(x, b)                                                                                                   \
     {x "image1D", ti(Samp::k1D, b), kAvImageR}, {x "image2D", ti(Samp::k2D, b), kAvImageR},                            \
@@ -195,7 +203,7 @@ uint32_t slots(const Shader& sh, const Type& t) {
         const Struct& s = sh.structs[t.strct];
         for (uint32_t i = 0; i < s.count; ++i) n += slots(sh, sh.members[s.first + i].type);
     } else if (t.basic()) {
-        n = t.cols;
+        n = t.cols * t.regs();
     }
     return n * t.count();
 }
@@ -220,12 +228,13 @@ Std140 std140(const Shader& sh, const Type& t, bool rowm, bool tight) {
     } else if (t.cols > 1) {
         l.align = std140_matrix(t, rowm, tight), l.size = l.align * (rowm ? t.rows : t.cols);
     } else {
-        l.align = t.rows == 1 ? 4 : t.rows == 2 ? 8 : 16, l.size = 4u * t.rows;
+        l.align = (t.rows == 1 ? 4u : t.rows == 2 ? 8u : 16u) << t.dbl(), l.size = 4u * t.words();
     }
     if (t.arr()) {
-        if (!tight) l.align = 16;
+        if (!tight && l.align < 16) l.align = 16;
         l.stride = (l.size + l.align - 1) & ~(l.align - 1);
-        l.size = l.stride * t.count();
+        const uint64_t n = uint64_t{l.stride} * t.count();
+        l.size = n > kMaxBlockBytes ? kMaxBlockBytes : static_cast<uint32_t>(n); // saturates: such a block never links
     }
     return l;
 }
@@ -236,17 +245,19 @@ uint32_t std140_stride(const Shader& sh, const Type& t, bool rowm, bool tight) {
 
 // Offset of a member; for member == s.count the size of the structure
 uint32_t std140_offset(const Shader& sh, const Struct& s, uint32_t member, bool rowm, bool tight) {
-    uint32_t off = 0, max = tight ? 4 : 16;
+    uint64_t off = 0, max = tight ? 4 : 16;
     for (uint32_t i = 0; i < s.count; ++i) {
         const Member& m = sh.members[s.first + i];
         const Std140 l = std140(sh, m.type, rowm || m.row_major, tight);
         if (l.align > max) max = l.align;
-        off = (off + l.align - 1) & ~(l.align - 1);
+        off = (off + l.align - 1) & ~uint64_t{l.align - 1};
         if (m.offset != kNone) off = m.offset;
-        if (i == member) return off;
+        if (off > kMaxBlockBytes) off = kMaxBlockBytes;
+        if (i == member) return static_cast<uint32_t>(off);
         off += l.size;
     }
-    return (off + max - 1) & ~(max - 1);
+    off = (off + max - 1) & ~(max - 1);
+    return off > kMaxBlockBytes ? kMaxBlockBytes : static_cast<uint32_t>(off);
 }
 
 uint32_t samplers(const Shader& sh, const Type& t) {
@@ -266,9 +277,22 @@ uint32_t comps(const Shader& sh, const Type& t) {
         const Struct& s = sh.structs[t.strct];
         for (uint32_t i = 0; i < s.count; ++i) n += comps(sh, sh.members[s.first + i].type);
     } else if (t.basic()) {
-        n = t.rows * t.cols;
+        n = t.words() * t.cols;
     }
     return n * t.count();
+}
+
+bool needs_flat(const Shader& sh, const Type& t) { return has_base(sh, t, Base::kInt) || has_base(sh, t, Base::kUint) || has_base(sh, t, Base::kDouble); }
+
+uint32_t capture_end(const Shader& sh, const Type& t, uint32_t offset) {
+    const bool wide = has_base(sh, t, Base::kDouble);
+    if (wide) offset = (offset + 7) & ~7u;
+    if (t.base != Base::kStruct) return offset + comps(sh, t) * 4;
+    for (uint32_t e = 0; e < t.count(); ++e) {
+        for (uint32_t i = 0; i < sh.structs[t.strct].count; ++i) offset = capture_end(sh, member(sh, t, i).type, offset);
+        if (wide) offset = (offset + 7) & ~7u;
+    }
+    return offset;
 }
 
 const char* opaque_name(const Type& t) { return t.base == Base::kImage ? "image" : t.base == Base::kAtomic ? "atomic counter" : "sampler"; }
@@ -307,8 +331,8 @@ void slot_walk(const Shader& sh, const Type& t, uint32_t& comp, Vec<SlotDesc>& o
             for (uint32_t i = 0; i < s.count; ++i) slot_walk(sh, sh.members[s.first + i].type, comp, out);
         } else if (t.basic()) {
             for (uint32_t c = 0; c < t.cols; ++c) {
-                out.push({comp, t.rows, t.base});
-                comp += t.rows;
+                for (uint32_t r = 0; r < t.regs(); ++r) out.push({comp + 4 * r, t.lanes(r), t.base});
+                comp += t.words();
             }
         }
     }
@@ -419,13 +443,18 @@ GlType gl_type(const Type& t) {
         constexpr GlType k[3][3] = {{GlType::kMat2, GlType::kMat2x3, GlType::kMat2x4},
                                     {GlType::kMat3x2, GlType::kMat3, GlType::kMat3x4},
                                     {GlType::kMat4x2, GlType::kMat4x3, GlType::kMat4}};
-        return k[t.cols - 2][t.rows - 2];
+        constexpr GlType d[3][3] = {{GlType::kDMat2, GlType::kDMat2x3, GlType::kDMat2x4},
+                                    {GlType::kDMat3x2, GlType::kDMat3, GlType::kDMat3x4},
+                                    {GlType::kDMat4x2, GlType::kDMat4x3, GlType::kDMat4}};
+        return (t.dbl() ? d : k)[t.cols - 2][t.rows - 2];
     }
+    constexpr GlType d[] = {GlType::kDouble, GlType::kDVec2, GlType::kDVec3, GlType::kDVec4};
     constexpr GlType f[] = {GlType::kFloat, GlType::kVec2, GlType::kVec3, GlType::kVec4};
     constexpr GlType i[] = {GlType::kInt, GlType::kIVec2, GlType::kIVec3, GlType::kIVec4};
     constexpr GlType u[] = {GlType::kUint, GlType::kUVec2, GlType::kUVec3, GlType::kUVec4};
     constexpr GlType b[] = {GlType::kBool, GlType::kBVec2, GlType::kBVec3, GlType::kBVec4};
     if (t.base == Base::kFloat) return f[t.rows - 1];
+    if (t.dbl()) return d[t.rows - 1];
     if (t.base == Base::kInt) return i[t.rows - 1];
     if (t.base == Base::kUint) return u[t.rows - 1];
     if (t.base == Base::kBool) return b[t.rows - 1];

@@ -17,6 +17,7 @@ void pipe_control(Batch& b, const gx::PIPE_CONTROL& pc, uint32_t scratch); // sc
 void end_of_pipe(Batch& b, uint32_t scratch, bool depth);
 void base_addresses(Batch& b, uint32_t scratch); // flushes, points the state bases at the batch and invalidates the read caches
 void lri(Batch& b, uint32_t reg, uint32_t v);
+void store_counter(Batch& b, uint32_t kind, uint64_t addr); // without a stall, kind: CountKind but not kCountSamples
 void copy_dword(Batch& b, uint32_t to, uint64_t from); // by the command streamer, to the state at offset to
 void fill_rss(uint32_t* p, const HwSurf& h, bool rt);
 void fill_raw(uint32_t* p, uint64_t addr, uint32_t bytes);

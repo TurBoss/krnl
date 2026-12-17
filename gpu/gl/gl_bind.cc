@@ -26,20 +26,27 @@ void attribs_init(GlVertexAttrib* a) {
     }
 }
 
-void attrib_pointer(GLuint index, GLint size, GLenum type, bool norm, bool integer, GLsizei stride, const void* ptr) {
+static void set_format(GlVertexAttrib& a, GLint size, GLenum type, AttribKind kind, GLuint rel) {
+    a.size = size, a.type = type, a.rel = rel;
+    a.normalized = kind == AttribKind::kNorm, a.integer = kind == AttribKind::kInt, a.dbl = kind == AttribKind::kDouble;
+}
+
+void attrib_pointer(GLuint index, GLint size, GLenum type, AttribKind kind, GLsizei stride, const void* ptr) {
     GlVertexAttrib& a = ctx().attribs[index];
-    a.size = size, a.type = type, a.normalized = norm, a.integer = integer;
-    a.stride = stride, a.ptr = ptr, a.rel = 0u, a.binding = index;
+    set_format(a, size, type, kind, 0u);
+    a.stride = stride, a.ptr = ptr, a.binding = index;
     a.bind.buf = ctx().bound_vbo, a.bind.off = reinterpret_cast<uintptr_t>(ptr);
     a.bind.stride = stride ? static_cast<uint32_t>(stride) : attrib_bytes(size, type);
 }
 
-void attrib_format(GlVertexAttrib* a, GLuint index, GLint size, GLenum type, bool norm, bool integer, GLuint rel) {
+void attrib_format(GlVertexAttrib* a, GLuint index, GLint size, GLenum type, AttribKind kind, GLuint rel) {
     if (index >= kMaxAttribs || rel >= kMaxVertexStride) return set_err(GL_INVALID_VALUE);
-    const uint32_t types = integer ? kArrAll & ~kArrFloats : kArrAll | kArrPacked | kArrPackedFloat | arr_type(GL_FIXED);
-    if (!array_args(types, 1, 4, !integer, size, type, 0, nullptr)) return;
-    if (size == GL_BGRA && !norm) return set_err(GL_INVALID_OPERATION);
-    a[index].size = size, a[index].type = type, a[index].normalized = norm, a[index].integer = integer, a[index].rel = rel;
+    const bool floats = kind == AttribKind::kFloat || kind == AttribKind::kNorm;
+    const uint32_t types = kind == AttribKind::kDouble ? arr_type(GL_DOUBLE) : !floats ? kArrAll & ~kArrFloats
+                                                       : kArrAll | kArrPacked | kArrPackedFloat | arr_type(GL_FIXED);
+    if (!array_args(types, 1, 4, floats, size, type, 0, nullptr)) return;
+    if (size == GL_BGRA && kind != AttribKind::kNorm) return set_err(GL_INVALID_OPERATION);
+    set_format(a[index], size, type, kind, rel);
 }
 
 void attrib_binding(GlVertexAttrib* a, GLuint index, GLuint binding) {
@@ -110,7 +117,7 @@ bool attrib_get(const GlVertexAttrib* arr, GLuint index, GLenum pname, GLint& v)
     case GL_VERTEX_ATTRIB_ARRAY_TYPE: v = static_cast<GLint>(a.type); return true;
     case GL_VERTEX_ATTRIB_ARRAY_NORMALIZED: v = a.normalized; return true;
     case GL_VERTEX_ATTRIB_ARRAY_INTEGER: v = a.integer; return true;
-    case GL_VERTEX_ATTRIB_ARRAY_LONG: v = GL_FALSE; return true;
+    case GL_VERTEX_ATTRIB_ARRAY_LONG: v = a.dbl; return true;
     case GL_VERTEX_ATTRIB_ARRAY_DIVISOR: v = static_cast<GLint>(b.divisor); return true;
     case GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING: v = static_cast<GLint>(b.buf); return true;
     default: return false;
@@ -171,14 +178,10 @@ void glBindVertexBuffer(GLuint bindingindex, GLuint buffer, GLintptr offset, GLs
     if (!begin_reject() && !vao_missing()) vertex_buffer(ctx().attribs, bindingindex, buffer, offset, stride);
 }
 void glVertexAttribFormat(GLuint attribindex, GLint size, GLenum type, GLboolean normalized, GLuint relativeoffset) {
-    if (!begin_reject() && !vao_missing()) attrib_format(ctx().attribs, attribindex, size, type, normalized != GL_FALSE, false, relativeoffset);
+    if (!begin_reject() && !vao_missing()) attrib_format(ctx().attribs, attribindex, size, type, normalized ? AttribKind::kNorm : AttribKind::kFloat, relativeoffset);
 }
 void glVertexAttribIFormat(GLuint attribindex, GLint size, GLenum type, GLuint relativeoffset) {
-    if (!begin_reject() && !vao_missing()) attrib_format(ctx().attribs, attribindex, size, type, false, true, relativeoffset);
-}
-// 64-bit attributes take GL_ARB_vertex_attrib_64bit
-void glVertexAttribLFormat(GLuint, GLint, GLenum, GLuint) {
-    if (!begin_reject()) set_err(GL_INVALID_OPERATION);
+    if (!begin_reject() && !vao_missing()) attrib_format(ctx().attribs, attribindex, size, type, AttribKind::kInt, relativeoffset);
 }
 void glVertexAttribBinding(GLuint attribindex, GLuint bindingindex) {
     if (!begin_reject() && !vao_missing()) attrib_binding(ctx().attribs, attribindex, bindingindex);

@@ -617,9 +617,9 @@ bool stage_unblob(const uint8_t* p, uint32_t n, gpu::shader::Stage stage, gpu::s
             static_cast<uint32_t>(im.ret) > static_cast<uint32_t>(gpu::shader::TexRet::kUint))
             return false;
     for (const gpu::shader::IoBinding& b : r.inputs)
-        if (static_cast<uint32_t>(b.type) > static_cast<uint32_t>(gpu::shader::BaseType::kBool)) return false;
+        if (static_cast<uint32_t>(b.type) > static_cast<uint32_t>(gpu::shader::BaseType::kDouble)) return false;
     for (const gpu::shader::IoBinding& b : r.outputs)
-        if (static_cast<uint32_t>(b.type) > static_cast<uint32_t>(gpu::shader::BaseType::kBool)) return false;
+        if (static_cast<uint32_t>(b.type) > static_cast<uint32_t>(gpu::shader::BaseType::kDouble)) return false;
     for (const gpu::shader::TexBinding& t : r.textures)
         if (static_cast<uint32_t>(t.kind) > static_cast<uint32_t>(gpu::shader::TexKind::kTexelBuffer)) return false;
     return !wire.empty();
@@ -650,6 +650,8 @@ VkResult compile_stage(VkDevice device, PipelineCache* cache, const VkPipelineSh
     opt.multi_viewport = device->phys->inst->conn.pipe.features2 & abi::kPipeFeat2MultiViewport;
     opt.cull_distance = device->phys->inst->conn.pipe.features2 & abi::kPipeFeat2CullDistance;
     opt.vertex_layer = device->phys->inst->conn.pipe.features2 & abi::kPipeFeat2VertexLayer;
+    opt.float64 = device->phys->inst->conn.pipe.features2 & abi::kPipeFeat2Doubles;
+    opt.double_fma = device->phys->inst->conn.pipe.features2 & abi::kPipeFeat2DoubleFma;
     opt.layered_inputs = device->phys->inst->conn.pipe.features & abi::kPipeFeatGeometry;
     const uint32_t gsb = device->phys->inst->conn.pipe.max_gfx_storage_bufs;
     opt.gfx_storage_buffers = static_cast<uint8_t>(gsb < 32 ? gsb : 32);

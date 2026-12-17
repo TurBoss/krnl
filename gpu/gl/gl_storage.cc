@@ -68,7 +68,7 @@ void storage_limits(sl::Options& o) {
         for (uint32_t& n : o.max_group_count) n = 65535u;
         o.max_group_size[0] = c.max_cs_size_x, o.max_group_size[1] = c.max_cs_size_y, o.max_group_size[2] = c.max_cs_size_z;
         o.max_group_invocations = c.max_cs_threads, o.max_shared_bytes = c.max_cs_shared;
-        o.max_compute_texture_units = o.max_texture_image_units;
+        o.max_compute_texture_units = o.max_texture_image_units, o.max_stage_blocks = 14;
         const uint32_t units = o.max_combined_texture_units + o.max_compute_texture_units;
         o.max_combined_texture_units = units < kMaxTexUnits ? units : kMaxTexUnits;
     }

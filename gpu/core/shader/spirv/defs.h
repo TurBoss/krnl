@@ -60,7 +60,7 @@ enum SpvOp : uint16_t {
 };
 
 enum Capability : uint32_t {
-    CapMatrix = 0, CapShader = 1, CapGeometry = 2, CapTessellation = 3, CapTessellationPointSize = 23, CapGeometryPointSize = 24, CapClipDistance = 32, CapCullDistance = 33, CapImageCubeArray = 34,
+    CapMatrix = 0, CapShader = 1, CapGeometry = 2, CapTessellation = 3, CapFloat64 = 10, CapTessellationPointSize = 23, CapGeometryPointSize = 24, CapClipDistance = 32, CapCullDistance = 33, CapImageCubeArray = 34,
     CapUniformBufferArrayDynamicIndexing = 28, CapSampledImageArrayDynamicIndexing = 29, CapSampled1D = 43,
     CapInputAttachment = 40, CapImage1D = 44, CapSampledCubeArray = 45, CapSampledBuffer = 46, CapImageBuffer = 47,
     CapStorageImageExtendedFormats = 49, CapImageQuery = 50,

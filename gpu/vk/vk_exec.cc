@@ -770,11 +770,17 @@ struct Exec {
             emit(tw);
         }
         Vec<uint32_t> a;
-        a.push(abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetVertexAttribs, static_cast<uint16_t>(2 + 4 * p.attribs.size())));
-        a.push(static_cast<uint32_t>(p.attribs.size()));
+        a.push(0u), a.push(0u);
         for (const VkVertexInputAttributeDescription& at : p.attribs) {
-            a.push(at.location), a.push(at.binding), a.push(static_cast<uint32_t>(format_info(at.format).pipe)), a.push(at.offset);
+            const FormatInfo& fi = format_info(at.format);
+            a.push(at.location), a.push(at.binding), a.push(static_cast<uint32_t>(fi.pipe)), a.push(at.offset);
+            if (fi.bytes <= 16) continue; // three or four doubles: the others at the next location
+            const abi::PipeFmt rest = fi.bytes == 24 ? abi::PipeFmt::kR32G32Uint : fi.pipe;
+            a.push(at.location + 1), a.push(at.binding), a.push(static_cast<uint32_t>(rest)), a.push(at.offset + 16);
         }
+        if (a.failed()) return;
+        a[0] = abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetVertexAttribs, static_cast<uint16_t>(a.size()));
+        a[1] = static_cast<uint32_t>(a.size() / 4);
         cs_words(d, a.data(), a.size());
         for (size_t i = 0; i < p.blend.size(); ++i) {
             const VkPipelineColorBlendAttachmentState& b = p.blend[i];

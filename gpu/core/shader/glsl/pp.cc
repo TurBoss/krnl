@@ -108,7 +108,8 @@ constexpr const char* kExtNames[] = {"GL_ARB_texture_rectangle", "GL_OES_standar
                                      "GL_ARB_shader_image_load_store", "GL_ARB_shader_image_size", "GL_ARB_compute_shader",
                                      "GL_ARB_tessellation_shader", "GL_ARB_gpu_shader5", "GL_EXT_gpu_shader4",
                                      "GL_ARB_shader_subroutine", "GL_ARB_derivative_control", "GL_ARB_shader_texture_image_samples",
-                                     "GL_ARB_shader_group_vote", "GL_ARB_ES3_1_compatibility", "GL_ARB_shader_precision"};
+                                     "GL_ARB_shader_group_vote", "GL_ARB_ES3_1_compatibility", "GL_ARB_gpu_shader_fp64",
+                                     "GL_ARB_vertex_attrib_64bit", "GL_ARB_shader_precision"};
 static_assert(sizeof(kExtNames) / sizeof(kExtNames[0]) == kNumExt);
 
 struct Lexer {
@@ -204,8 +205,13 @@ bool Lexer::number(Token& t) {
                 }
                 exp += neg ? -e : e;
             }
-            if (i < n && (s[i] == 'f' || s[i] == 'F')) adv();
-            t.kind = T::kFloatLit, t.val = f2u(make_float(mant, exp));
+            if (i + 1 < n && ((s[i] == 'l' && s[i + 1] == 'f') || (s[i] == 'L' && s[i + 1] == 'F'))) {
+                t.kind = T::kDoubleLit, t.val = sh.names.intern(s + start, i - start);
+                adv(2);
+            } else {
+                if (i < n && (s[i] == 'f' || s[i] == 'F')) adv();
+                t.kind = T::kFloatLit, t.val = f2u(make_float(mant, exp));
+            }
         } else {
             uint64_t v = 0;
             const bool octal = s[start] == '0' && i - start > 1;
@@ -641,27 +647,30 @@ void Pp::set_keyword(const char* s, uint16_t v) {
     if (id < kw_of.size()) kw_of[id] = v;
 }
 
-// GLSL ES 3.00 section 3.8, GLSL ES 3.10 section 3.7
+// GLSL ES 3.00 section 3.8, GLSL ES 3.10 and 3.20 section 3.7
 void Pp::init_es3_keywords() {
     constexpr uint16_t kRes = static_cast<uint16_t>(T::kReserved);
-    const bool v310 = sh.es3 >= 310;
+    const bool v310 = sh.es3 >= 310, v320 = sh.es3 >= 320;
     for (const char* r : kReservedWords) set_keyword(r, str_eq(r, "packed") ? 0 : kRes);
     for (const char* r : kReservedEs3) set_keyword(r, kRes);
     for (const char* r : kReservedEs300) set_keyword(r, v310 ? 0 : kRes);
-    if (v310) set_keyword("precise", kRes), set_keyword("volatile", 0);
+    if (v310) set_keyword("precise", v320 ? 0 : kRes), set_keyword("volatile", 0);
     for (const Kw& k : kKws)
         if (k.t != T::kAttribute && k.t != T::kVarying && k.t != T::kNoPerspective) set_keyword(k.s, static_cast<uint16_t>(k.t));
     layout_id = name("layout");
     for (uint32_t k = 0; k < kNumExtKws; ++k) ext_kw[k] = v310 ? name(kExtKws[k].s) : kNoSlot;
     constexpr uint32_t kSamps = 1u << uint32_t(Samp::k2D) | 1u << uint32_t(Samp::k3D) | 1u << uint32_t(Samp::kCube) | 1u << uint32_t(Samp::k2DArray);
     constexpr uint32_t kShadows = 1u << uint32_t(Samp::k2DShadow) | 1u << uint32_t(Samp::kCubeShadow) | 1u << uint32_t(Samp::k2DArrayShadow);
+    constexpr uint32_t k320Images = 1u << uint32_t(Samp::kBuffer) | 1u << uint32_t(Samp::kCubeArray);
+    constexpr uint32_t k320 = k320Images | 1u << uint32_t(Samp::kCubeArrayShadow) | 1u << uint32_t(Samp::k2DMSArray);
     for (uint32_t k = 0; k < kNumTypeKws; ++k) {
         const Type& t = kTypeKws[k].type;
         const uint32_t s = 1u << static_cast<uint32_t>(t.samp);
         bool known = true, reserved = true;
-        if (t.base == Base::kSampler) known = s & (kSamps | kShadows) || (v310 && t.samp == Samp::k2DMS), reserved = t.samp != Samp::kCubeArray && t.samp != Samp::kCubeArrayShadow;
-        if (t.base == Base::kImage) known = v310 && s & kSamps, reserved = kTypeKws[k].avail & kAvReserved;
+        if (t.base == Base::kSampler) known = s & (kSamps | kShadows) || (v310 && t.samp == Samp::k2DMS) || (v320 && s & k320), reserved = t.samp != Samp::kCubeArray && t.samp != Samp::kCubeArrayShadow;
+        if (t.base == Base::kImage) known = (v310 && s & kSamps) || (v320 && s & k320Images), reserved = kTypeKws[k].avail & kAvReserved;
         if (t.base == Base::kAtomic) known = v310;
+        if (t.dbl()) known = false, reserved = kTypeKws[k].avail & kAvReserved;
         set_keyword(kTypeKws[k].name, known ? static_cast<uint16_t>(static_cast<uint16_t>(T::kTypeName) | k << 8) : reserved ? kRes : 0);
     }
 }
@@ -729,7 +738,7 @@ uint32_t Pp::uint_kw() const {
 
 bool Pp::gs4_type(const Type& t, uint8_t av) const {
     if (!(av & (kAv130 | kAv140))) return false;
-    if (t.base != Base::kSampler) return true;
+    if (t.base != Base::kSampler) return !t.dbl();
     if (t.samp == Samp::k2DMS || t.samp == Samp::k2DMSArray || t.samp == Samp::kCubeArray) return false;
     if (t.samp == Samp::kBuffer) return sh.opt.max_version >= 140;
     return true;
@@ -765,7 +774,7 @@ void Pp::emit(const Token& in, Vec<Token>& out) {
             t.kind = kind;
             if (t.kind == T::kTypeName) t.val = k >> 8;
         }
-        if ((ty.base == Base::kImage && !ext[kExtImages]) || (ty.base == Base::kAtomic && !ext[kExtCounters]))
+        if ((ty.base == Base::kImage && !ext[kExtImages]) || (ty.base == Base::kAtomic && !ext[kExtCounters]) || (ty.dbl() && !ext[kExtFp64]))
             t.kind = kTypeKws[k >> 8].avail & kAvReserved ? T::kReserved : T::kIdent, t.val = in.val;
     }
     if (t.kind == T::kIdent || t.kind == T::kReserved)
@@ -784,6 +793,10 @@ void Pp::emit(const Token& in, Vec<Token>& out) {
             return;
         }
         t.kind = T::kUintLit;
+    }
+    if (t.kind == T::kDoubleLit && !ext[kExtFp64]) {
+        error(t, "double constants require GLSL 4.00 or '#extension GL_ARB_gpu_shader_fp64'");
+        return;
     }
     if (long_name(t)) return;
     if (t.kind == T::kHash || t.kind == T::kPaste) {
@@ -1059,7 +1072,7 @@ void Pp::do_version(const Token* t, size_t n) {
         return;
     }
     const uint32_t v = t[0].val;
-    if (n == 2 && (v == 300 || v == 310) && v <= sh.opt.max_es && t[1].kind == T::kIdent && str_eq(sh.names.str(t[1].val), "es")) {
+    if (n == 2 && (v == 300 || v == 310 || v == 320) && v <= sh.opt.max_es && t[1].kind == T::kIdent && str_eq(sh.names.str(t[1].val), "es")) {
         sh.es3 = static_cast<uint16_t>(v), sh.es = false, sh.version = v == 300 ? 330 : 430; // the desktop version with its features
         sh.opt.compat = false, version_set = true;
         return;
@@ -1099,7 +1112,7 @@ bool Pp::in_version(uint32_t id) const {
     constexpr Part kPart[] = {
         {140, kExtUbo}, {140, kExtTexRect}, {140, kExtInstanced}, {150, kExtFragCoord}, {150, kExtTexMs}, {330, kExtExplicitAttribLoc},
         {330, kExtBitEnc}, {400, kExtGpuShader5}, {400, kExtTess}, {400, kExtTexGather}, {400, kExtTexLodq}, {400, kExtCubeArray}, {400, kExtSampleShading},
-        {400, kExtSubroutine},
+        {400, kExtSubroutine}, {400, kExtFp64}, {410, kExtVertex64},
         {410, kExtSeparate}, {410, kExtViewport}, {420, kExt420Pack}, {420, kExtConsDepth}, {420, kExtPacking}, {420, kExtCounters},
         {420, kExtImages}, {430, kExtAoA}, {430, kExtUniformLoc}, {430, kExtTexLevels}, {430, kExtSsbo}, {430, kExtImageSize},
         {430, kExtCompute}, {430, kExtFragLayer}, {440, kExtEnhanced}, {450, kExtCullDist}, {450, kExtDerivControl}, {450, kExtTexSamples}, {450, kExtEs31},
@@ -1107,7 +1120,7 @@ bool Pp::in_version(uint32_t id) const {
     constexpr Part kEs3[] = {
         {300, kExtExplicitAttribLoc}, {300, kExtUbo}, {300, kExtInstanced}, {310, kExtAoA}, {310, kExtUniformLoc}, {310, kExtSsbo}, {310, kExtCounters},
         {310, kExtImages}, {310, kExtImageSize}, {310, kExtCompute}, {310, kExtSeparate}, {310, kExtTexMs},
-        {310, kExtEs31},
+        {310, kExtEs31}, {320, kExtGpuShader5}, {320, kExtTess}, {320, kExtCubeArray}, {320, kExtSampleShading},
     };
     for (const auto& p : kEs3)
         if (p.ext == id && sh.es3 >= p.version) return true;
@@ -1152,6 +1165,8 @@ bool Pp::unsupported(uint32_t id) const {
     case kExtTexSamples: return !o.texture_ms;
     case kExtGroupVote: return o.max_version < 130;
     case kExtEs31: return o.max_es < 310;
+    case kExtFp64: return !o.fp64;
+    case kExtVertex64: return !o.fp64 || !o.vertex_attrib_64bit;
     case kExtPrecision: return !o.shader_precision;
     default: return false;
     }
