@@ -301,19 +301,20 @@ void emit_depth(Batch& b, const HwSurf* zs) {
 void emit_viewports(Batch& b, const DrawSetup& s) {
     constexpr float kGuardband = 8192.0f;
     struct SfClip : SF_VIEWPORT, CLIP_VIEWPORT {};
-    const P::Viewport& v = s.view[0].vp;
     const bool clamp = s.rs.flags & abi::kPipeRsDepthClamp;
-    CC_VIEWPORT cc;
-    cc.MinimumDepth = clamp ? minf(v.znear, v.zfar) : 0.0f, cc.MaximumDepth = clamp ? maxf(v.znear, v.zfar) : 1.0f;
-    const auto sf = sf_viewport<SfClip>(s, v, kGuardband);
     T3DSTATE_VIEWPORT_STATE_POINTERS p;
     p.CLIPViewportStateChange = p.SFViewportStateChange = p.CCViewportStateChange = 1;
-    p.PointertoCLIP_VIEWPORT = b.state_of(static_cast<const CLIP_VIEWPORT&>(sf), 32);
-    p.PointertoSF_VIEWPORT = b.state_of(static_cast<const SF_VIEWPORT&>(sf), 32);
-    p.PointertoCC_VIEWPORT = b.state_of(cc, 32);
+    p.PointertoCLIP_VIEWPORT = b.states_of(s.views, 32, [&](uint32_t i) -> CLIP_VIEWPORT { return sf_viewport<SfClip>(s, s.view[i].vp, kGuardband); });
+    p.PointertoSF_VIEWPORT = b.states_of(s.views, 32, [&](uint32_t i) -> SF_VIEWPORT { return sf_viewport<SfClip>(s, s.view[i].vp, kGuardband); });
+    p.PointertoCC_VIEWPORT = b.states_of(s.views, 32, [&](uint32_t i) {
+        const P::Viewport& v = s.view[i].vp;
+        CC_VIEWPORT cc;
+        cc.MinimumDepth = clamp ? minf(v.znear, v.zfar) : 0.0f, cc.MaximumDepth = clamp ? maxf(v.znear, v.zfar) : 1.0f;
+        return cc;
+    });
     put_cmd(b, p);
     T3DSTATE_SCISSOR_STATE_POINTERS scp;
-    scp.ScissorRectPointer = b.state_of(scissor_rect<SCISSOR_RECT>(s.view[0], true), 64);
+    scp.ScissorRectPointer = b.states_of(s.views, 64, [&](uint32_t i) { return scissor_rect<SCISSOR_RECT>(s.view[i], true); });
     put_cmd(b, scp);
 }
 
@@ -476,6 +477,7 @@ bool emit_raster(Batch& b, const DrawSetup& s, const eu::Program& last) {
     c.UserClipDistanceCullTestEnableBitmask = last.cull_mask;
     c.NonPerspectiveBarycentricEnable = (fs.bary_mask & kBaryNonPersp) != 0;
     c.ForceZeroRTAIndexEnable = s.layers == 1 || !last.layer;
+    c.MaximumVPIndex = last.viewport ? s.views - 1 : 0; // indices above it read as 0
     if (s.rs.flags & abi::kPipeRsDiscard) c.ClipMode = T3DSTATE_CLIP::CLIPMODE_REJECT_ALL;
     c.TriangleStripListProvokingVertexSelect = last_pv ? 2 : 0, c.TriangleFanProvokingVertexSelect = last_pv ? 2 : 1;
     c.LineStripListProvokingVertexSelect = last_pv ? 1 : 0;
