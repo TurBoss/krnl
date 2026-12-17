@@ -60,6 +60,9 @@ private:
         uint32_t guards;
     };
     Vec<Flow> flow;
+    // temp components below 2^16 in all channels that run, noted in this block; words: the number of the block
+    Vec<uint32_t> words;
+    uint32_t block = 1;
     uint32_t top_guards = 0, ret_v = kNoV;
     // FS payload
     uint32_t bary_reg[6] = {}, src_depth_reg = 0, src_w_reg = 0, pos_reg = 0, mask_reg = 0;
@@ -159,7 +162,9 @@ private:
     static Op math_op(gpu::shader::Op op, uint8_t& fn);
     void math(uint8_t fn, Opnd d, Opnd a, bool sat = false);
     void mul_word(Opnd d, Opnd a, Opnd w);
-    void imul(Opnd d, Opnd a, Opnd b);
+    void imul(Opnd d, Opnd a, Opnd b, bool word_a = false, bool word_b = false); // word: below 2^16
+    bool is_word(const gpu::shader::Src& s, uint32_t comp) const;
+    void note_words(const gpu::shader::Inst& in);
     void idiv(Opnd d, Opnd a, Opnd b, bool sign, bool rem);
     void quad_diff(Opnd d, Opnd s, uint32_t from, uint32_t to, bool sat);
     void alu(const gpu::shader::Inst& in, uint32_t c, Opnd d);

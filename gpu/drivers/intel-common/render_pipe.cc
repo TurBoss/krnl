@@ -107,6 +107,7 @@ void caps_hook(FbDev* self, abi::PipeCaps& c) {
     if (hw.multi_viewport) c.features2 |= abi::kPipeFeat2MultiViewport | abi::kPipeFeat2VertexLayer;
     if (hw.cull_distance) c.features2 |= abi::kPipeFeat2CullDistance;
     if (hw.statistics) c.features2 |= abi::kPipeFeat2PipelineStats;
+    if (hw.doubles) c.features2 |= abi::kPipeFeat2Doubles;
     if (hw.empty_samples) c.features2 |= abi::kPipeFeat2EmptySamples;
     if (hw.geometry) c.features |= abi::kPipeFeatGeometry, c.max_vertex_streams = hw.vertex_streams;
     if (hw.tessellation) {

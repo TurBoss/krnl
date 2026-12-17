@@ -289,6 +289,8 @@ bool usb_pipe_next(UsbHcd* hcd, UsbPipe* p, UsbXfer* out);
 bool usb_pipe_wait(UsbHcd* hcd, UsbPipe* p, uint32_t ms);
 // Clears an endpoint halt on both sides; all queued transfers are dropped.
 bool usb_pipe_recover(UsbHcd* hcd, UsbPipe* p);
+// Same for the endpoint that usb_bulk_xfer() uses
+bool usb_clear_halt(UsbHcd* hcd, const UsbDevice& dev, uint8_t ep, bool is_in, uint16_t max_pkt);
 // Synchronous bulk transfer over a pipe that is opened on first use.
 int32_t usb_bulk_xfer(UsbHcd* hcd, const UsbDevice& dev, uint8_t ep, bool is_in, uint16_t max_pkt, void* buf, uint32_t len);
 
