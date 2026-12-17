@@ -2982,7 +2982,8 @@ bool draw_shadowed(FbDev* self, const P::State& st, const P::Draw& dr, uint32_t 
         const auto i = static_cast<uint32_t>(__builtin_ctz(m));
         const P::Surface& t = st.color[i];
         P::Surface sh;
-        if (t.samples > 1 || t.layers > 1 || placed(t)) return no(d, "blend shadow of a multisampled, layered or 3D target", i);
+        if (t.samples > 1 || t.layers > 1 || (placed(t) && !native_slice_va(d, t)))
+            return no(d, "blend shadow of a multisampled or layered target", i);
         if (!shadow_surface(d, i, t, sh)) return no(d, "blend shadow memory", i);
         const uint32_t w1 = x1 < t.width ? x1 : t.width, h1 = y1 < t.height ? y1 : t.height;
         win[i] = {x0, y0, w1 > x0 ? w1 - x0 : 0, h1 > y0 ? h1 - y0 : 0};
