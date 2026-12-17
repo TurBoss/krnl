@@ -17,6 +17,7 @@
 #include "drivers/fb_drv.h"
 #include "gpu-srv/bo_index.h"
 #include "gpu-srv/color_view.h"
+#include "gpu-srv/pace.h"
 #include "gpu-srv/shared_buf.h"
 #include "gpu-srv/vram_zero.h"
 
@@ -216,6 +217,9 @@ struct DrmClientCtx {
     gpu::Vec<uint8_t> cs_rest;
     size_t       cs_off = 0; // into cs_rest
     uint32_t     cs_req = 0u, cs_len = 0u;
+    bool         cs_held = false; // before a command, for its unfinished GPU work
+    gpu::Vec<abi::IpcMsg> waiting; // requests that came meanwhile
+    gpusrv::Pace::Client pace;
     uint32_t     shown = 0u;      // surface it showed last
     uint64_t     shown_turn = 0u; // g_shown_turn then, 0: never
 };
@@ -348,6 +352,7 @@ size_t vram_total(const fb::FbDev* dev) {
 
 gpusrv::WorkLog g_work;
 gpusrv::Offenders g_offenders;
+gpusrv::Pace g_pace;
 
 // Work that the device gets meanwhile belongs to this client.
 struct WorkScope {
@@ -975,7 +980,9 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
         g_last_3d_file = cctx.file;
     }
     if (resume && lost) return abi::kErrReset;
-    if (resume)
+    const bool held = cctx.cs_held;
+    cctx.cs_held = false;
+    if (resume && !held)
         if (const int32_t r = gpusrv::pipe_resume(dev, *cctx.pipe, cctx.file, slice)) return r;
     while (off + 4u <= cs_bytes) {
         const uint32_t hdr = abi::rd_le32(cs + off);
@@ -984,6 +991,8 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
         if (words == 0 || off + static_cast<size_t>(words) * 4u > cs_bytes) {
             return abi::kErrInval;
         }
+        if (const gpusrv::WorkKind kind = gpusrv::work_kind(op); !lost && kind != gpusrv::WorkKind::kNone && gpusrv::Pace::works(dev))
+            if ((cctx.cs_held = !g_pace.next(dev, cctx.pace, kind, gpusrv::host_now_ns))) return gpusrv::kPipeMore;
         const uint8_t* cmd = cs + off;
         const uint8_t* payload = nullptr;
         if (shared) {
@@ -1573,7 +1582,8 @@ static void lost_watch(fb::FbDev* dev) {
     if (!dev || dev->hw_lost == g_lost) return;
     g_lost = dev->hw_lost;
     if (g_lost) return void(++g_epoch);
-    g_work.revive(), g_shared.revive();
+    g_work.revive(), g_shared.revive(), g_pace.reset();
+    for (DrmClientCtx* c : g_drm_clients) c->pace = {};
     vram_reap(dev, true), gpusrv::pipe_reap(dev, true);
 }
 
@@ -1915,6 +1925,10 @@ bool process_lives(abi::IoRing& ring, uint32_t pid) {
 }
 
 // The last descriptor of a file went, maybe in another process than the opener
+void reply(abi::IoRing& ring, uint32_t req_id, int32_t code) {
+    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, req_id, 0, 0, static_cast<uint32_t>(code), 105));
+}
+
 void close_drm_file(abi::IoRing& ring, fb::FbDev* dev, gpusrv::FileId file) {
     size_t at = 0;
     while (at < g_drm_clients.size() && !(g_drm_clients[at]->file == file)) ++at;
@@ -1928,7 +1942,9 @@ void close_drm_file(abi::IoRing& ring, fb::FbDev* dev, gpusrv::FileId file) {
         g_last_3d_file = {};
     }
     const bool shows = c->shown_turn != 0u && c->shown_turn == g_shown_turn;
-    g_work.forget(c->losses);
+    g_work.forget(c->losses), g_pace.forget(c->pace);
+    if (c->cs_busy) reply(ring, c->cs_req, abi::kErrInval); // its process may live on
+    for (const abi::IpcMsg& m : c->waiting) reply(ring, m.req_id, abi::kErrInval);
     const uint32_t pid = c->client_pid;
     if (c->losses.guilty) // the process keeps them for its other and later files
         g_offenders.keep(pid, g_offenders.guilty(pid) + c->losses.guilty, [&](uint32_t p) { return process_lives(ring, p); });
@@ -2321,10 +2337,6 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
     cctx.last_resp = resp;
 }
 
-void reply(abi::IoRing& ring, uint32_t req_id, int32_t code) {
-    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, req_id, 0, 0, static_cast<uint32_t>(code), 105));
-}
-
 // One more turn of a command stream that did not finish; its request is answered after the last one
 void continue_drm_cs(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx) {
     const WorkScope scope(dev, cctx.losses);
@@ -2338,8 +2350,8 @@ void continue_drm_cs(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx) {
 }
 
 // Gives the next file with an unfinished command stream its turn, round-robin over processes, then over
-// their files; false: there is none
-bool continue_any_cs(abi::IoRing& ring, fb::FbDev* dev) {
+// their files; false: there is none. held: one waits for the GPU to finish work of its client.
+bool continue_any_cs(abi::IoRing& ring, fb::FbDev* dev, bool& held) {
     static uint64_t turns = 0;
     auto process_turn = [](uint32_t pid) {
         uint64_t t = 0;
@@ -2349,8 +2361,15 @@ bool continue_any_cs(abi::IoRing& ring, fb::FbDev* dev) {
     };
     DrmClientCtx* next = nullptr;
     uint64_t next_pt = 0;
+    for (const DrmClientCtx* c : g_drm_clients) held |= c->cs_held;
+    if (held && gpusrv::Pace::works(dev)) g_pace.poll(dev, gpusrv::host_now_ns());
+    held = false;
     for (DrmClientCtx* c : g_drm_clients) {
         if (!c->cs_busy) continue;
+        if (c->cs_held && gpusrv::Pace::works(dev) && !g_pace.ready(c->pace)) {
+            held = true;
+            continue;
+        }
         const uint64_t pt = process_turn(c->client_pid);
         if (!next || pt < next_pt || (pt == next_pt && c->cs_turn < next->cs_turn)) next = c, next_pt = pt;
     }
@@ -2362,7 +2381,22 @@ bool continue_any_cs(abi::IoRing& ring, fb::FbDev* dev) {
 
 } // namespace
 
-uint64_t gpusrv::host_now_ns() { return g_ring ? usr::clock_us(*g_ring) * 1000u : 0u; }
+// The oldest request of a file that waited for its command stream and no longer has to
+static bool take_waiting(abi::IpcMsg& msg) {
+    for (DrmClientCtx* c : g_drm_clients) {
+        if (c->cs_busy || c->waiting.empty()) continue;
+        msg = c->waiting[0];
+        for (size_t i = 1; i < c->waiting.size(); ++i) c->waiting[i - 1] = c->waiting[i];
+        return c->waiting.pop(), true;
+    }
+    return false;
+}
+
+uint64_t gpusrv::host_now_ns() {
+    static int32_t fd = -1; // stays open: read for each command stream
+    if (g_ring && fd < 0) fd = usr::p9_open(*g_ring, "/dev/time", abi::kOpenRead);
+    return fd < 0 ? 0u : usr::clock_us_of(*g_ring, fd) * 1000u;
+}
 
 extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
     abi::IoRing ring;
@@ -2403,23 +2437,25 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     cons_log(ring, "serving /dev/fb0 /dev/dri/card0 drv=", nullptr, nullptr, 0, dev && dev->name ? dev->name : "none");
 
     constexpr uint32_t kRestMs = 50; // longer than a frame
+    constexpr uint32_t kHeldMs = 1;  // until it looks again whether the GPU finished work of a held client
     if (dev && dev->hw_stop && !usr::take_stop_requests(ring)) cons_log(ring, "no orderly stop", nullptr, nullptr, 0, "");
     abi::IpcMsg msg{};
     for (bool awake = true;;) {
         // unfinished command streams and new requests take turns
-        const bool busy = continue_any_cs(ring, dev);
+        bool held = false;
+        const bool busy = continue_any_cs(ring, dev, held);
         awake = (awake || busy) && dev && dev->hw_rest;
         abi::Sqe recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 104);
         if (busy) recv.op_flags = abi::kIpcRecvNoWait;
-        else if (awake) recv.op_flags = abi::kIpcRecvTimeout, recv.aux[1] = kRestMs;
+        else if (held || awake) recv.op_flags = abi::kIpcRecvTimeout, recv.aux[1] = held ? kHeldMs : kRestMs;
         usr::stop_ends_wait(recv);
-        const int32_t r = usr::ipc_recv(ring, recv);
+        const int32_t r = take_waiting(msg) ? 1 : usr::ipc_recv(ring, recv);
         if (usr::stop_requested()) {
             dev->hw_stop(dev);
             cons_log(ring, "stopped", nullptr, nullptr, 0, "");
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kExit, 0, 0, 0, 0, 0));
         }
-        if (!busy && awake && r == abi::kErrAgain) { // wakes an idle CPU once after the last request
+        if (!busy && !held && awake && r == abi::kErrAgain) { // wakes an idle CPU once after the last request
             awake = !dev->hw_rest(dev);
             vram_reap(dev, false), gpusrv::pipe_reap(dev, false);
         }
@@ -2429,8 +2465,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
         const int32_t ep = static_cast<int32_t>(msg.reserved);
         int32_t reply_code = 0;
-        if (DrmClientCtx* c = ep == ep_drm && msg.op != static_cast<uint32_t>(abi::OpCode::kClose) ? find_drm_file({msg.fid}) : nullptr)
-            while (c->cs_busy) continue_drm_cs(ring, dev, *c); // requests of one file keep their order
+        if (DrmClientCtx* c = ep == ep_drm && msg.op != static_cast<uint32_t>(abi::OpCode::kClose) ? find_drm_file({msg.fid}) : nullptr; c && c->cs_busy) {
+            if (!c->waiting.push(msg)) reply(ring, msg.req_id, abi::kErrNoMem); // requests of one file keep their order
+            continue;
+        }
         char* shm = nullptr;
         if (msg.shm_id != 0) {
             shm = map_client_shm(ring, msg.shm_id, msg.client_id);
