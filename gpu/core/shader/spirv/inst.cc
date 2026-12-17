@@ -281,8 +281,17 @@ bool Front::emit_inst(const In& in) {
         if (!ok() || !x.local || x.kind != kIdNone) return fail("bad result id", in[2]);
         if (op != OpVariable && op != OpUndef && !ty(in[1])) return false;
     }
-    if (m_.stage == Stage::kCompute && (op == OpImageRead || op == OpImageWrite)) return image_cs(in);
-    if (m_.stage == Stage::kCompute && op == OpImageQuerySize && in.wc >= 4) {
+    // graphics stages with image slots address storage images as compute does
+    const bool img_path = m_.stage == Stage::kCompute || opt_.gfx_images;
+    auto storage = [&](uint32_t x) { // input attachments stay on the texture path
+        if (m_.stage == Stage::kCompute) return true;
+        const Id& ii = id(x);
+        const Type* it = ok() && ii.kind == kIdRes ? ty(res_[ii.a].itype) : nullptr;
+        return it && it->kind == kTImage && it->sampled == 2 && it->dim != DimSubpassData;
+    };
+    if (img_path && (op == OpImageRead || op == OpImageWrite) && in.wc >= 4 && storage(op == OpImageWrite ? in[1] : in[3]))
+        return image_cs(in);
+    if (img_path && op == OpImageQuerySize && in.wc >= 4) {
         const Id& ii = id(in[3]);
         const Type* it = ok() && ii.kind == kIdRes ? ty(res_[ii.a].itype) : nullptr;
         if (it && it->kind == kTImage && it->sampled == 2) return image_size_cs(in);
@@ -1252,7 +1261,7 @@ void Front::mark_written(const Ptr& p, uint32_t type) {
 
 bool Front::store_ptr(const Ptr& p, uint32_t vid, uint32_t slot0) {
     Var& v = vars_[p.var];
-    if (v.backing == kBSsbo && m_.stage != Stage::kCompute)
+    if (v.backing == kBSsbo && m_.stage != Stage::kCompute && !opt_.gfx_stores)
         return fail("storage buffer stores unsupported in graphics shaders");
     if ((v.backing == kBSsbo || v.backing == kBShared) && p.texel == kNo) return mem_access(p, id(vid).type, slot0, vid, true);
     if (v.backing == kBUbo && storage_var(p.var))

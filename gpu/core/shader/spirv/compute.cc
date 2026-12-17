@@ -196,7 +196,7 @@ bool Front::mem_access(const Ptr& p0, uint32_t type, uint32_t base, uint32_t vid
 
 bool Front::atomic(const In& in) {
     const uint16_t op = in.op;
-    if (m_.stage != Stage::kCompute) return fail("atomics unsupported in vertex and fragment shaders", op);
+    if (m_.stage != Stage::kCompute && !opt_.gfx_stores) return fail("atomics unsupported in vertex and fragment shaders", op);
     const bool stor = op == OpAtomicStore;
     if (in.wc < (stor ? 5u : 6u)) return fail("short instruction", op);
     const Id& pi = id(stor ? in[1] : in[3]);
@@ -274,8 +274,8 @@ bool Front::atomic(const In& in) {
 bool Front::barrier(const In& in) {
     const bool cs = m_.stage == Stage::kCompute, tc = m_.stage == Stage::kTessCtrl;
     if (in.op == OpMemoryBarrier) {
-        // Graphics stages reject storage writes, so their memory barriers have nothing to order
-        if (cs) emit(Op::kMemBar);
+        // Graphics stages without stores have nothing to order
+        if (cs || opt_.gfx_stores) emit(Op::kMemBar);
         return ok();
     }
     if (!cs && !tc) return fail("control barriers need compute or tessellation shaders", in.op);
@@ -287,7 +287,8 @@ bool Front::barrier(const In& in) {
 }
 
 bool Front::texel_ptr(const In& in) {
-    if (m_.stage != Stage::kCompute) return fail("image atomics unsupported in vertex and fragment shaders", in.op);
+    if (m_.stage != Stage::kCompute && !(opt_.gfx_stores && opt_.gfx_images))
+        return fail("image atomics unsupported in vertex and fragment shaders", in.op);
     if (in.wc < 6) return fail("short instruction", in.op);
     const Id& ii = id(in[3]);
     const Type* rt = ty(in[1]);
@@ -430,6 +431,7 @@ bool Front::assign_compute() {
         if (u < 0 || u > 31) return fail("storage buffer binding out of range", static_cast<uint32_t>(u));
         if (m_.stage != Stage::kCompute && u >= opt_.gfx_storage_buffers)
             return fail("too many storage buffers in a graphics stage", static_cast<uint32_t>(u));
+        if (m_.stage != Stage::kCompute && s.writes && !opt_.gfx_stores) return fail("storage buffer stores in a graphics stage");
         sunit[idx[i]] = static_cast<uint8_t>(u);
         m_.sbuf(static_cast<uint8_t>(u), s.writes);
         if (refl_) {
@@ -454,6 +456,9 @@ bool Front::assign_compute() {
         int u = static_cast<int>(i);
         if (opt_.resolver && opt_.resolver->image) u = opt_.resolver->image(opt_.resolver->ctx, k.info);
         if (u < 0 || u > 31) return fail("image unit out of range", static_cast<uint32_t>(u));
+        if (m_.stage != Stage::kCompute && u >= opt_.gfx_images)
+            return fail("too many storage images in a graphics stage", static_cast<uint32_t>(u));
+        if (m_.stage != Stage::kCompute && k.info.writes && !opt_.gfx_stores) return fail("image stores in a graphics stage");
         for (uint32_t j = 0; j < i; ++j)
             if (iunit[idx[j]] == u) return fail("duplicate image unit", static_cast<uint32_t>(u));
         iunit[idx[i]] = static_cast<uint8_t>(u);
