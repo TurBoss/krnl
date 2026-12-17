@@ -54,6 +54,40 @@ struct GpuReset {
     uint32_t engine = 0, hung = 0, last = 0;
 };
 
+// A plain colour BO, single-sampled. gpu-srv sets the first part, FbDev::color_layout the second.
+struct ColorSurf {
+    uint64_t vram_off = 0; // once allocated
+    gpu::pipe::PipeFmt fmt = gpu::pipe::PipeFmt::kNone;
+    uint32_t width = 0, height = 0;
+    uint32_t use = 0; // usage hints of the client, 0: unknown
+
+    uint32_t tiling = 0;   // 0: linear rows, else a number that only the driver understands
+    uint32_t pitch = 0;    // bytes of a row of pixels, over all tiles
+    uint32_t align = 4096; // of vram_off, any power of two
+    uint64_t bytes = 0;    // with private data of the driver behind the pixels: never pitch * height
+    bool shows = false;    // the display can show it: color_show
+};
+
+enum class ColorOpKind : uint8_t { kFill, kCopy, kMono };
+
+// A 2D operation on raw pixels inside dst and src, of which one may be linear
+struct ColorOp {
+    ColorOpKind kind = ColorOpKind::kFill;
+    uint32_t bytes = 4; // of a pixel, the same in dst and src
+    const ColorSurf* dst = nullptr;
+    const ColorSurf* src = nullptr; // kCopy
+    uint32_t x = 0, y = 0, w = 0, h = 0, sx = 0, sy = 0;
+    uint32_t pixel = 0, back = 0; // kFill, kMono: the pixel; kMono: that of clear bits
+    const uint8_t* bits = nullptr; // kMono: rows of w / 8 bytes (w is a multiple of 8), leftmost pixel in bit 7
+    size_t bits_len = 0;
+};
+
+// Linear rows of a rectangle for the CPU, at its first pixel
+struct CpuRows {
+    uint8_t* at = nullptr;
+    uint32_t pitch = 0;
+};
+
 enum class QueryState : uint8_t { kPending, kReady, kLost };
 
 struct FbDev {
@@ -288,6 +322,17 @@ struct FbDev {
     // Driver depth/stencil layout of single-level 2D depth BOs (pitch: their linear row bytes): bytes, 0 (or nullptr)
     // keeps linear rows. Such surfaces and textures carry driver_zs; only the driver (pipe_tex_write/read) touches them.
     uint64_t (*pipe_zs_size)(FbDev* self, abi::PipeFmt fmt, uint32_t width, uint32_t height, uint32_t pitch) = nullptr;
+    // Optional, all four or none: driver layout of plain colour BOs, see docs/gpu-3d-interface.md. Chosen once from the usage
+    // hints, when the BO is made; false keeps linear rows. hw_set_scanout always shows linear rows of the screen's pitch.
+    bool (*color_layout)(FbDev* self, ColorSurf& s) = nullptr;
+    bool (*color_show)(FbDev* self, const ColorSurf& s, bool vsync) = nullptr;
+    // The CPU's view of r, once queued work on s is done. Without keep the CPU writes all of r, its old pixels are not
+    // needed. One view at a time; false: no view now, gpu-srv copies through a linear BO.
+    bool (*color_cpu_begin)(FbDev* self, const ColorSurf& s, const gpu::pipe::Rect& r, bool keep, CpuRows& out) = nullptr;
+    void (*color_cpu_end)(FbDev* self, const ColorSurf& s, const gpu::pipe::Rect& r, bool written) = nullptr;
+    // Optional: the 2D engine, if dst or src is tiled; queued in order with other work. Copies handle overlap like memmove
+    // or refuse it. False leaves dst alone: not this operation on these surfaces, the pipe takes it.
+    bool (*color_2d)(FbDev* self, const ColorOp& op) = nullptr;
     // Draws honour Texture::first_layer/layers, view targets and Sampler::unnormalized; otherwise gpu-srv treats
     // textures using them as unsupported by the driver.
     bool pipe_tex_views = false;

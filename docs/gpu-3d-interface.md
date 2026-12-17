@@ -242,6 +242,97 @@ The sizes are estimates from nv-tesla and amd-gcn (compilers of 2700 and 3300 li
 
 Before and after: Quake timedemo on every card at hand, gltest, glsuite.
 
+## Colour buffers in the driver's layout
+
+Declared in `FbDev`, not used yet. The driver chooses how a plain colour buffer lies in memory, as `pipe_zs_size` does for
+depth. The client's usage hints (`kTexUse*` in `DrmReq::x`) tell it what for:
+
+| Hint | Layout | Examples | Switch |
+|---|---|---|---|
+| `kTexUseTarget` | the best one for drawing | Intel: Y tiles; GCN: THIN micro tiles | `tile_rt` |
+| `kTexUseTarget` and `kTexUseScanout` | the best one the display can show | Gen6, Gen7.5: X; Gfx12: Y; GCN: DISPLAY micro tiles | `tile_scanout` |
+| 0, unknown | linear, as today | | |
+
+The switches are settings in `/dev/fb0/ctl` for new buffers. Shown buffers come first, the others follow.
+
+| Hook | Purpose |
+|---|---|
+| `color_layout` | tiling, pitch, alignment, size, and if the display can show it (`shows`); false: linear |
+| `color_show` | shows such a buffer, with its own tiling and pitch; `hw_set_scanout` stays for linear rows |
+| `color_2d` | fills, copies and 1 bpp text with the 2D engine |
+| `color_cpu_begin`, `color_cpu_end` | linear rows of a rectangle for the CPU |
+
+- The layout never changes while the buffer lives, as queued work and views refer to it. `pipe::Surface` and `pipe::Texture`
+  get the `tiling`, so that the driver can draw to the buffer, sample and copy it.
+- `align` is any power of two, of the offset in video memory. The heap of gpu-srv can do that; `gem_create()` asks it for
+  `scanout_align` or 4 KiB today and has to pass on the larger value.
+- `bytes` can hold private data of the driver behind the pixels, for compression or fast clears. gpu-srv never calculates it
+  from pitch and height, and it clears, copies or maps no tiled buffer by that product. A new buffer is zero in all of
+  `bytes`; if the private data has to start in another way, the driver sets it before the first use.
+- `color_show` and `color_cpu_begin` may queue GPU work first, such as the resolve of a fast clear.
+- The size of a pixel is fixed. A view or copy in another format of the same size is allowed (R32 of RGBA8), another size is
+  refused or goes through a linear copy.
+- Multisampled window buffers are out of scope for now: `ColorSurf` has no sample count. Such targets are textures.
+- A later extension, if a driver needs it: a call after the allocation, when `vram_off` is known, for compression that needs
+  tags or page table entries for each buffer. `hw_vram_free` and `hw_vram_retire` release them.
+
+### Used in another way than hinted
+
+A hint is never a promise. Every use has to give the correct picture, only the speed differs:
+
+| Buffer | Use | What happens |
+|---|---|---|
+| target only | flip | `shows` is false: copied to the screen as under "2D operations", counted in `copies` |
+| target and scanout | never flipped | nothing, drawing may be slower than in the best layout |
+| target and scanout | flip with another size than the screen | copied to the screen in the same way |
+| no hint | drawn to, flipped | linear, as today |
+| any tiled one | sampled, drawn to, copied by the pipe | by its `tiling`, without a copy |
+| any tiled one | `kFillRect`, `kBlit2d`, `kComposite`, text | see "2D operations" |
+| any tiled one | `kReadPixels`, reads of `/dev/fb0/data` | `color_cpu_begin` |
+
+There is no conversion for the flip of a target: one copy per frame is what it costs, and a client that flips sets the hint.
+
+### 2D operations
+
+If the destination or the source is tiled, gpu-srv tries in this order:
+
+1. `color_2d`, the driver's 2D engine. It gets both surfaces with their tiling and declines what the engine cannot do, for
+   each operation and each pair of surfaces. One of the two may be linear, also the firmware's framebuffer.
+2. The pipe: a clear or draw with a rectangle, a blit, glyphs as textured rectangles.
+3. The CPU view.
+
+- `ColorOp` carries raw pixels, already packed in the format of the destination. Blending, scaling and conversions begin at 2.
+- **Text:** opaque glyphs of a 1 bpp atlas, and `kBlitMono1bpp`, are `kMono` operations. Adjacent glyphs of a line with the
+  same colours become one. This is what a terminal draws. Other text begins at 2.
+- Between linear buffers nothing changes: `hw_fill_rect`, `hw_blit_2d`, `hw_fill_area`, `hw_copy_area` and
+  `hw_blit_mono1bpp` are called as today. They take an offset and a pitch, so they never see a tiled buffer.
+
+### CPU access
+
+- The driver makes the view, gpu-srv never calculates a tile address. With a fence register (Gen6, Gen7.5: X and Y tiles)
+  `begin` returns the aperture and `end` does nothing; the least recently used fence is taken when none is free.
+- Without one `begin` lets the GPU copy the rectangle to linear staging memory if its pixels are kept, and `end` lets it copy
+  the rectangle back if it was written. Detiling by the CPU is the last resort.
+- The driver may widen the rectangle to whole tiles for itself. `at` points at the first pixel of `r` all the same. If `keep`
+  is false, the pixels outside `r` still have to survive.
+- `begin` returns false if there is no view, for example outside the aperture. gpu-srv then copies the rectangle to a linear
+  buffer with the blit of the pipe and back. If that fails, too, the command returns an error. It never writes linear rows
+  into tiles.
+- `BoView::cpu` is null for a tiled buffer: each path asks for a view or returns an error.
+- `hw_vram_free` and `hw_vram_retire` drop the fence or staging memory of the range.
+
+### The firmware's framebuffer
+
+- Handle 0 stays linear and gets no fence, and so does a buffer that gpu-srv places there (`kGemFlagScanout`), also with
+  hints. The kernel writes its log and a panic there, with the firmware's address and pitch, at any time and without asking
+  gpu-srv. While another buffer is shown, a panic is not visible. That is so today, with linear buffers, too.
+- `hw_set_scanout(0)` sets tiling and pitch of the display back, as well. It runs when a client goes, when gpu-srv stops, and
+  before a new one takes over, which must not trust the tiling that it finds.
+
+Open: libGL creates the first of its two buffers with `kGemFlagScanout`. One of two frames would stay linear, and the
+display would change its tiling with every flip. Proposal: libGL sets the flag only for windows with a single buffer. Then
+both are tiled, for one screen more of video memory (4 MB at 1366x768, 12 MB at 2160x1440).
+
 ## GPU resets
 
 A reset takes all queued work of an engine, also that of other clients. Each client learns about its own losses:
