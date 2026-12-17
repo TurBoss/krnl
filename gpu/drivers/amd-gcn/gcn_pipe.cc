@@ -1459,12 +1459,21 @@ uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t m
                 d->vb_write_off = (d->vb_write_off + 255u) & ~255u;
                 volatile uint32_t* scratch = nullptr;
                 tex_mc = gcn_alloc_vb(d, need, &scratch);
-                auto* dst8 = reinterpret_cast<volatile uint8_t*>(scratch);
                 const uint32_t dst_stride = apitch * tf.bpp;
-                for (uint32_t y = 0u; y < total_rows; ++y) {
-                    for (uint32_t x = 0u; x < row_bytes; ++x) {
-                        dst8[y * dst_stride + x] = src8[size_t{y} * src_stride + x];
-                    }
+                // Copied in ring order after the draws and blits that may still write the texels: CP DMA rows, or
+                // the CPU once the GPU is idle (the pool keeps the draw's allocations)
+                gcn_pipe_flush_rt(d);
+                const uint64_t src_mc = d->vram_mc_base + tb.tex.mem.vram;
+                bool dma = !((row_bytes | src_stride | src_mc) & 3u);
+                for (uint32_t y = 0u; dma && y < total_rows; ++y)
+                    dma = gcn_emit_dma_copy(d, tex_mc + uint64_t{y} * dst_stride, src_mc + uint64_t{y} * src_stride, row_bytes);
+                if (!dma) {
+                    const uint32_t keep = d->vb_write_off;
+                    gcn_wait_idle(&d->base);
+                    d->vb_write_off = keep;
+                    auto* dst8 = reinterpret_cast<volatile uint8_t*>(scratch);
+                    for (uint32_t y = 0u; y < total_rows; ++y)
+                        for (uint32_t x = 0u; x < row_bytes; ++x) dst8[size_t{y} * dst_stride + x] = src8[size_t{y} * src_stride + x];
                 }
                 pitch_px = apitch;
             }
