@@ -5,6 +5,7 @@
 #include "GL/gl.h"
 #include "gl4.h"
 #include "gltest.h"
+#include "shaders.h"
 #include "libc/stdlib.h"
 
 using namespace gltest;
@@ -1907,6 +1908,78 @@ void refusal() {
     glDeleteProgram(p);
 }
 
+// ---- SPIR-V ----
+
+template <size_t N, size_t M = 1> void attach_module(GLuint p, GLenum stage, const uint32_t (&words)[N], const GLuint (&id)[M], const GLuint (&value)[M]) {
+    const GLuint s = glCreateShader(stage);
+    GLint ok = 0;
+    char log[512] = "";
+    glShaderBinary(1, &s, GL_SHADER_BINARY_FORMAT_SPIR_V, words, sizeof words);
+    glSpecializeShader(s, "main", id[0] == kAny ? 0 : M, id, value), glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+    if (!ok) glGetShaderInfoLog(s, sizeof log, nullptr, log), printf("  module: %s\n", log), g_ok = false;
+    glAttachShader(p, s), glDeleteShader(s);
+}
+
+// Uniforms by location, blocks and samplers by binding, captures by offset; then the same program from its binary
+void spirv_draw() {
+    GLuint p = glCreateProgram(), t[2], q;
+    attach_module(p, GL_VERTEX_SHADER, kSpv_plain_vert, {kAny}, {0}), attach_module(p, GL_FRAGMENT_SHADER, kSpv_bands_frag, {5}, {1});
+    link(p);
+    static const GLfloat kPos[] = {-1, -1, 3, -1, -1, 3}, kTexel[2][4] = {{9, 9, 9, 9}, {0.5f, 1, 0.25f, 1}}, kF[] = {9, 0.75f};
+    Words u(36), want(15);
+    for (int i = 0; i < 2; ++i) u[5 * i] = u[3 + 4 * i] = bits(0.5f);
+    u[11] = bits(0.25f), u[32] = bits(0.5f);
+    for (int i = 0; i < 3; ++i) {
+        GLuint* w = want.w + 5 * i;
+        w[0] = bits(i == 1 ? 2 : 0), w[1] = bits(i == 2 ? 2 : 0), w[2] = bits(0.25f), w[3] = bits(0.5f), w[4] = static_cast<GLuint>(i);
+    }
+    Buffer ub(u), vb(6, kPos);
+    ub.bind(3, GL_UNIFORM_BUFFER);
+    glBindBuffer(GL_ARRAY_BUFFER, vb.id), glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr), glEnableVertexAttribArray(0);
+    glGenTextures(2, t);
+    for (GLuint i = 0; i < 2; ++i)
+        glActiveTexture(GL_TEXTURE5 + i), glBindTexture(GL_TEXTURE_2D, t[i]), glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, 1, 1, 0, GL_RGBA, GL_FLOAT, kTexel[i]), nearest(GL_TEXTURE_2D);
+    for (int pass = 0; pass < 2; ++pass) {
+        Buffer cap(15);
+        cap.bind(0, GL_TRANSFORM_FEEDBACK_BUFFER);
+        glUseProgram(p), glUniform4f(2, 9, 0.5f, 9, 9), glUniform1fv(3, 2, kF), clear();
+        glBeginTransformFeedback(GL_TRIANGLES), draw(), glEndTransformFeedback(), read();
+        holds("captured word", cap, want);
+        for (int x = 1; x < kN; x += 5) {
+            const float f = (static_cast<float>(x) + 0.5f) / kN;
+            expect(x, 1, f, 1.5f / kN, 0.25f), expect(x, 6, f, 6.5f / kN, 0.25f);
+            expect(x, 12, 0.25f, 0.5f, 0.125f), expect(x, 20, 0.75f, 0.5f, 0.25f), expect(x, 28, 0, 0.5f, 0.25f);
+        }
+        if (pass || !has("GL_ARB_get_program_binary")) break;
+        GLint n = 0;
+        GLenum format = 0;
+        glGetProgramiv(p, GL_PROGRAM_BINARY_LENGTH, &n);
+        Words bin((static_cast<size_t>(n) + 3) / 4);
+        glGetProgramBinary(p, n, nullptr, &format, bin.w), glDeleteProgram(p);
+        q = glCreateProgram(), glProgramBinary(q, format, bin.w, n), glGetProgramiv(q, GL_LINK_STATUS, &n), p = q;
+        that(n, "program binary of modules not taken");
+    }
+    glBindBufferBase(GL_UNIFORM_BUFFER, 3, 0), glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, 0), glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glDisableVertexAttribArray(0), glActiveTexture(GL_TEXTURE0), glDeleteTextures(2, t), glDeleteProgram(p);
+}
+
+void spirv_compute() {
+    const GLuint p = glCreateProgram();
+    attach_module(p, GL_COMPUTE_SHADER, kSpv_group_comp, {1, 2}, {8, 100});
+    link(p);
+    GLint size[3] = {};
+    glGetProgramiv(p, GL_COMPUTE_WORK_GROUP_SIZE, size);
+    that(size[0] == 8 && size[1] == 2 && size[2] == 1, "specialized work group size");
+    Words want(3 * 32), sum(3);
+    for (GLuint i = 0; i < 48; ++i) want[2 * i] = (15 - i % 16) * 3 + i / 16 + 100, want[2 * i + 1] = i / 16 * 8 + i % 8;
+    sum[2] = 48;
+    Buffer b(want.n), n(3);
+    b.bind(4), n.bind(0, GL_ATOMIC_COUNTER_BUFFER);
+    glUseProgram(p), glUniform1ui(7, 3), dispatch(p, 3);
+    holds("word", b, want), holds("counter", n, sum);
+    glDeleteProgram(p);
+}
+
 struct Test {
     const char* name;
     void (*run)();
@@ -1968,6 +2041,8 @@ constexpr Test kTests[] = {
     {"float_exchange", float_exchange, {IMAGE, "GL_ARB_ES3_1_compatibility"}, GL_MAX_FRAGMENT_IMAGE_UNIFORMS},
     {"compute_doubles", compute_doubles, {COMPUTE, SSBO, "GL_ARB_gpu_shader_fp64"}},
     {"attrib_doubles", attrib_doubles, {"GL_ARB_gpu_shader_fp64", "GL_ARB_vertex_attrib_64bit"}},
+    {"spirv_draw", spirv_draw, {"GL_ARB_gl_spirv"}},
+    {"spirv_compute", spirv_compute, {"GL_ARB_gl_spirv", COMPUTE, SSBO}},
     {"gl43_refusal", refusal, {}},
 };
 
