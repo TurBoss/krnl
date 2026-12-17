@@ -86,6 +86,9 @@ Bridge can do after Intel's manual, with the state of the driver, is in [intel-g
   and 3.7 ms at most, before 121 and 985 ms. Writes to buffers and textures still wait for the GPU.
 - GTT entries, display registers, fences in memory and the residency counter (`0x138108`) do not wake the GT. The
   timestamp runs on in RC6 on Sandy Bridge.
+- The driver asks for RP0 itself and does not use the thresholds of the hardware (`RP_CONTROL`). HD 3000, sampled every 10 ms: 1200 MHz
+  while awake, in glgears as in single clears and reads. Twelve runs of `glbench raster` in a row once brought it down to 500 to 1100 MHz
+  with 1200 requested, the same runs later only to 1100. What held it down is not known, the power limit is likely.
 - `/dev/fb0/ctl` shows `gt_mhz` (only while awake), `gt_request_mhz` and `rc6_ms`. Written there, `set clock_saving 0`
   and `set rc6 0` turn both off.
 - On Haswell the render engine locks up after every sleep when it goes to sleep with the state that draws leave: the restore
@@ -124,8 +127,20 @@ Surface Pro 3, `glbench raster` with `tile_scanout` 0 and 1, in us: clear colour
 along columns 5290 and 3649, magnified 2065 and 828, trilinear 3317 and 2712, 16 layers back to front 2562 and 2455, frame with swap
 46394 and 41878. One run each, the clock of the CPU was not noted. Depth, stencil and 4 samples did not change.
 
-MacBook Air at 1366x768: `tiletest 300` has 62 checks and none failed, glgears shows 59.8 frames per second with vsync. The gain in
-speed was not measured yet.
+MacBook Air at 1366x768: `tiletest 300` has 62 checks and none failed, glgears shows 59.8 frames per second with vsync. Without vsync it
+shows 320 to 378 linear and 772 to 971 in tiles. `glbench raster`, medians of six runs each with the GPU at 1200 MHz (1100 at least):
+
+| us | linear | X tiles |
+|---|---|---|
+| clear colour | 296 | 291 |
+| large texture along rows, along columns | 1719, 1720 | 621, 631 |
+| magnified, trilinear | 1719, 1726 | 401, 1018 |
+| 16 layers back to front, front to back | 1721, 155 | 399, 75 |
+| frame with swap | 8455 | 6876 |
+
+A colour buffer that is not for the screen has linear rows and a Y-tiled shadow from a full clear until the CPU reads it
+(`render_shadow.cc`), and then draws like the linear window: a copy of 1024x1024 into a renderbuffer takes 565 us, and 1760 us once
+`glReadPixels` has read that renderbuffer.
 
 - `color_show` writes pitch, offset and `DSPCNTR` only if they change, then `DSPSURF`, which takes up all of them at the next
   vertical blank. `hw_set_scanout`, a mode change and the stop of gpu-srv go back to linear rows in the same way.
@@ -214,7 +229,7 @@ per command. Larger payloads corrupted terminal text on HD 3000. Wider rows use 
   a buffer that is off. With all four buffers in use there is none, and the primitives of such a stream are not counted:
   a declaration for a buffer in use would move its offset by the pitch for each vertex, also without data (PRM,
   `SO_WRITE_OFFSET`). The PRM does not say what an empty one without any buffer does.
-- Tessellation uses the hull shader, tessellator and domain shader (`emit_tessellation()`). Not run on hardware yet. From the PRM:
+- Tessellation uses the hull shader, tessellator and domain shader (`emit_tessellation()`). It runs on a Surface Pro 3 (GT3). From the PRM:
   - The semaphores of the hull shader are a region of the URB of 16 rows of 64 bytes (2b, `3DSTATE_HS`, Semaphore Handle: "64 DWs
     (16 - 512b URB entries)"; `3DSTATE_GS` says 256 dwords for the same 16 rows, so the larger size is reserved). `urb_split()` puts it
     behind the entries of the hull shader. A batch that draws patches clears it with `MI_URB_CLEAR` behind a pipeline flush, each
@@ -223,6 +238,20 @@ per command. Larger payloads corrupted terminal text on HD 3000. Wider rows use 
     9 rows. Where the stages want more than there is, each gets its minimum and a share of the rest. Programs at all announced
     limits at once need entries of 10, 305, 10 and 409 rows (VS, HS, DS, GS), which just fit on GT1. Larger ones together would
     be refused (`UrbSplit::fits`).
+- Scratch memory on Haswell is a raw buffer in the binding table of the stage, entry 240 (`eu::kBtScratch`), not the stateless
+  surface of index 255. The PRM allows that one (volume 7, Stateless Model), but byte scattered reads on it now and then used the
+  surface state behind entry 255 of the table instead of the base in their header:
+  - Proof: with an entry 255 that pointed to a page with a known pattern, the failing reads returned that page, and followed when
+    it was moved. Without one they used old state memory behind the table. The header was right before and after the message.
+  - On a Surface Pro 3, 31 to 78 of 900 draws with 1920 bytes of scratch memory in the hull shader were wrong. The render engine
+    also stopped in 4 of 19,871 draws and in none of 21,600 with null surfaces in the whole table, so wrong surface states were most
+    likely the cause of that, too. With the surface: none wrong and no stop in 130,000 draws.
+  - What makes a message go wrong is open. Dword scattered messages showed no error in 1800 draws, a compute shader with byte
+    scattered ones none in 6500 dispatches. OWord blocks (spills) were not tested on the stateless surface.
+  - The scratch pointer in the commands is 0, so that g0.5 is the offset of the thread in the buffer (`scratch_surface()`). Accesses
+    outside of it read 0 and write nothing. Scattered messages need no header then.
+  - The table of a stage with scratch memory has all 256 entries, with null surfaces where nothing is used. The entry count in the
+    commands is only for prefetching (PRM volume 2b) and stays at the used ones.
 - Compute shaders run through the media pipeline (`render_compute.cc`): `MEDIA_VFE_STATE`, push constants by `MEDIA_CURBE_LOAD`,
   `GPGPU_WALKER`, shared memory in an L3 partition. Images are raw buffers (`HwCaps::raw_images`), the program packs and unpacks
   the texels: typed reads do not have all formats. The PRM (3D-Media-GPGPU Engine, p. 213) has two lists with the same title and an

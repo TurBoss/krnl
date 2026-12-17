@@ -24,7 +24,8 @@
 The boot option `acpi=tables` leaves out the steps 3 and 4. The tables and `/acpi/eval` work then, which helps to find a
 method that does harm.
 
-The PCI scan of devmgr happens when `/dev/drivers` is first read, as before.
+The PCI scan of devmgr happens when `/dev/drivers` is first read. Interactive and GUI images do that at the end of init's
+start, so SMBus, CPU temperature and power counters have their drivers without a program that asks.
 
 ## Interrupt routes
 
