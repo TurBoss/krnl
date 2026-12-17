@@ -210,11 +210,15 @@ const uint32_t* usb_disks_event() { return usb::client_event(); }
 uint32_t usb_disks_arm() { return usb::client_arm(); }
 bool usb_disk_present(const BlkDev* dev) { return usb::client_present(dev->usb_id); }
 
-void usb_disks_find(usr::Vec<BlkDev*>* out) {
+void usb_disks_find(usr::Vec<BlkDev*>* out, bool all) {
     g_generation = usb::client_generation();
+    if (all) g_last_id = 0;
+    const size_t known = all ? out->size() : 0u;
     for (abi::UsbDevInfo info{}; usb::client_next(g_last_id, &info);) {
         g_last_id = info.id;
-        open_device(info, out);
+        size_t i = 0;
+        while (i < known && (*out)[i]->usb_id != info.id) ++i;
+        if (i == known) open_device(info, out);
     }
 }
 

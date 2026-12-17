@@ -145,6 +145,7 @@ struct Disk {
     uint8_t*     ram = nullptr;
     int32_t      ep = -1, ep_parts = -1;
     const char*  scheme = "none";
+    mutable bool written = false; // since the drive has last written its cache
     usr::Vec<blk::Partition> parts{};
     const char* name() const { return dev ? dev->name : "ramdisk"; }
 };
@@ -155,15 +156,9 @@ OpenTable g_opens;
 usr::BlockLruCache g_cache; // of all disks
 uint32_t g_dma_multi = 0;
 
-// Buffer for drivers that only do DMA
-uintptr_t g_dma_va =
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    0x0000001000180000ULL;
-#else
-    0x10180000U;
-#endif
-uint64_t g_dma_pa = 0;
-uint32_t g_dma_bytes = 0;
+blk::DmaMem g_dma; // buffer for drivers that only do DMA
+uint32_t g_pid = 0;
+constexpr size_t kMaxControllers = 2; // others stay free for isolated drivers
 
 constexpr uint32_t kRamdiskFirst = 64, kRamdiskSectors = 448; // 224 KiB, the rest reads as zeros
 
@@ -191,11 +186,16 @@ struct Path {
     }
 };
 
-bool setup_dma(uint32_t bytes) {
-    abi::Sqe q = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, g_dma_va, bytes, 0, 108);
-    q.aux[0] = reinterpret_cast<uintptr_t>(&g_dma_pa);
-    g_dma_bytes = usr::ring_call(g_ring, q) == 0 && g_dma_pa ? bytes : 0u;
-    return g_dma_bytes != 0u;
+// The buffer grows with the disks; no transfer is going on.
+void setup_dma(const blk::BlkDev* dev) {
+    if (!dev || !dev->io_direct_batch) return;
+    const uint32_t want = dev->max_dma_bytes >= kRequestBytes ? kRequestBytes : kPageBytes;
+    for (uint32_t bytes = want; bytes > g_dma.bytes; bytes = bytes > kPageBytes ? kPageBytes : 0u) {
+        blk::DmaMem mem;
+        if (!mem.alloc(g_ring, bytes, blk::kDma32)) continue;
+        g_dma.free(g_ring);
+        g_dma = mem;
+    }
 }
 
 // --- Transfers with a disk ---
@@ -212,13 +212,13 @@ bool ram_io(const Disk& d, bool write, uint64_t sec, uint8_t* buf, uint32_t byte
 }
 
 bool dma_io(blk::BlkDev* dev, bool write, uint64_t sec, uint8_t* buf, uint32_t bytes) {
-    auto* dma = reinterpret_cast<uint8_t*>(g_dma_va);
-    uint32_t most = g_dma_bytes;
+    auto* dma = reinterpret_cast<uint8_t*>(g_dma.va);
+    uint32_t most = g_dma.bytes;
     if (dev->max_dma_bytes >= 512u && dev->max_dma_bytes < most) most = dev->max_dma_bytes & ~511u;
     for (uint32_t off = 0, chunk; off < bytes; off += chunk) {
         chunk = bytes - off < most ? bytes - off : most;
         if (write) fast_copy(dma, buf + off, chunk);
-        const blk::DirectReq req{write, sec + off / 512u, g_dma_pa, chunk, 0};
+        const blk::DirectReq req{write, sec + off / 512u, g_dma.pa, chunk, 0};
         mb();
         const bool ok = dev->io_direct_batch(dev, g_ring, &req, 1);
         mb();
@@ -233,7 +233,8 @@ bool disk_io(const Disk& d, bool write, uint64_t sec, void* data, uint32_t bytes
     auto* buf = static_cast<uint8_t*>(data);
     blk::BlkDev* dev = d.dev;
     if (!dev) return ram_io(d, write, sec, buf, bytes);
-    if (dev->io_direct_batch && g_dma_bytes && (bytes & 511u) == 0) return dma_io(dev, write, sec, buf, bytes);
+    d.written |= write;
+    if (dev->io_direct_batch && g_dma.bytes && (bytes & 511u) == 0) return dma_io(dev, write, sec, buf, bytes);
     mb();
     for (uint32_t off = 0, chunk; off < bytes; off += chunk) {
         chunk = copy_chunk(dev, bytes - off);
@@ -256,9 +257,11 @@ bool direct_io(const Disk& d, bool write, uint64_t sec, const abi::IpcMsg& msg, 
         const uint32_t in_page = off % kPageBytes;
         take = kPageBytes - in_page < left ? kPageBytes - in_page : left;
         const uint64_t pa = pins->pa[off / kPageBytes] + in_page;
+        if (dev->dma32 && pa + take > blk::kDma32) return false;
         if (n && segs[n - 1u].phys_addr + segs[n - 1u].byte_len == pa) segs[n - 1u].byte_len += take;
         else segs[n++] = blk::SgSeg{pa, take};
     }
+    d.written |= write;
     mb();
     *ok = dev->io_direct_sg(dev, g_ring, write, sec, segs, n);
     mb();
@@ -279,6 +282,14 @@ bool write_page(uint64_t key, uint8_t* data) {
 // False when the disk refuses a page, which then stays in the cache.
 bool flush_disk(const Disk& d) {
     return g_cache.flush_if([&](uint64_t key) { return key >> kKeyShift == d.number; }, write_page);
+}
+
+// The same, and the drive writes its own cache: the disk may lose its power then.
+bool sync_disk(const Disk& d) {
+    if (!flush_disk(d)) return false;
+    if (d.written && d.dev && d.dev->sync && !d.dev->sync(d.dev, g_ring)) return false;
+    d.written = false;
+    return true;
 }
 
 bool flush_disks() {
@@ -337,6 +348,7 @@ void add_disk(blk::BlkDev* dev, uint8_t* ram, uint32_t number) {
     }
     for (size_t i = g_disks.size() - 1u; i > at; --i) g_disks[i] = g_disks[i - 1u];
     g_disks[at] = d;
+    setup_dma(dev);
     d->number = number;
     d->dev = dev;
     d->ram = ram;
@@ -368,31 +380,36 @@ void remove_disk(Disk* d) {
     usr::destroy(d);
 }
 
-// Takes up what was plugged in or out since the last look.
-void update_usb_disks() {
+// Takes up the USB disks that were plugged in or out since the last look; a scan finds every disk that is not in use.
+bool update_disks(bool scan) {
+    usr::Vec<blk::BlkDev*> devs;
+    for (const Disk* d : g_disks) if (scan && d->dev && !devs.push(d->dev)) return false;
+    const size_t known = devs.size();
+    if (scan) blk::probe_blk_all(g_ring, &devs, kMaxControllers, g_pid, true);
+    else blk::usb_disks_find(&devs);
     for (size_t i = 0; i < g_disks.size();) {
         Disk* d = g_disks[i];
         if (d->dev && d->dev->usb_id && !blk::usb_disk_present(d->dev)) remove_disk(d);
         else ++i;
     }
-    usr::Vec<blk::BlkDev*> found;
-    blk::usb_disks_find(&found);
-    for (blk::BlkDev* dev : found) {
+    for (size_t i = known; i < devs.size(); ++i) {
         uint32_t number = 0;
         while (find_disk(number)) ++number;
-        add_disk(dev, nullptr, number);
+        add_disk(devs[i], nullptr, number);
     }
+    return true;
 }
 
 // Hands back a disk that nobody uses: its controller, for example to an isolated driver, or before it is unplugged.
 int32_t detach_disk(uint32_t number) {
     Disk* d = find_disk(number);
     if (!d || !d->dev) return abi::kErrNoEnt;
-    if (!d->dev->release || (!d->dev->pci_bdf && !d->dev->usb_id) || g_opens.in_use(number)) return abi::kErrBusy;
-    if (!flush_disk(*d)) return abi::kErrIo;
+    if (!d->dev->release || (d->dev->pci_bdf == blk::kNoPci && !d->dev->usb_id)) return abi::kErrNotImpl;
+    if (g_opens.in_use(number)) return abi::kErrBusy;
+    if (!sync_disk(*d)) return abi::kErrIo;
     const uint32_t bdf = d->dev->pci_bdf;
     remove_disk(d);
-    if (!bdf) return abi::kErrOk;
+    if (bdf == blk::kNoPci) return abi::kErrOk;
     char row[8];
     usr::pci_format_bdf(row, bdf);
     return usr::pci_unbind(g_ring, row) >= 0 ? abi::kErrOk : abi::kErrBusy;
@@ -438,9 +455,9 @@ int32_t read_ctl(const abi::IpcMsg& msg) {
     return t.s("\n").read(msg);
 }
 
-// "detach blk<n>"; anything else writes all disks back.
+// "detach blk<n>" or "scan"; anything else writes all disks back.
 int32_t write_ctl(const abi::IpcMsg& msg) {
-    static constexpr char kDetach[] = "detach blk";
+    static constexpr char kDetach[] = "detach blk", kScan[] = "scan";
     constexpr size_t kPrefix = sizeof(kDetach) - 1u;
     const auto len = static_cast<int32_t>(msg.len);
     const char* text = msg.shm_id ? client_data(msg) : msg.len <= sizeof(msg.data) ? msg.data : nullptr;
@@ -452,6 +469,8 @@ int32_t write_ctl(const abi::IpcMsg& msg) {
         const int32_t r = detach_disk(number);
         return r == abi::kErrOk ? len : r;
     }
+    if (text && msg.len >= sizeof(kScan) - 1u && __builtin_memcmp(text, kScan, sizeof(kScan) - 1u) == 0)
+        return update_disks(true) ? len : static_cast<int32_t>(abi::kErrNoMem);
     return flush_disks() ? len : static_cast<int32_t>(abi::kErrIo);
 }
 
@@ -517,7 +536,7 @@ int32_t handle(const abi::IpcMsg& msg, int32_t ep_ctl) {
         if (op == abi::OpCode::kOpen) return g_opens.claim(d->number, first, first + count, (msg.file_offset & abi::kOpenExclusive) != 0);
         if (close) {
             g_opens.release(msg.fid);
-            if (!g_opens.in_use(d->number)) (void)flush_disk(*d); // it may be unplugged now
+            if (!g_opens.in_use(d->number)) (void)sync_disk(*d); // it may be unplugged now
             return abi::kErrOk;
         }
         return read || write ? read_write(*d, first, count, msg) : static_cast<int32_t>(abi::kErrInval);
@@ -542,7 +561,7 @@ int32_t handle(const abi::IpcMsg& msg, int32_t ep_ctl) {
             if (blk::usb_disks_changed()) {
                 if (has_reply) usr::ring_call(g_ring, usr::make_sqe(abi::OpCode::kIpcReply, reply_id, 0, 0, status, 240));
                 has_reply = false;
-                update_usb_disks();
+                (void)update_disks(false);
                 continue;
             }
         } else if (tries) {
@@ -567,7 +586,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     usr::init_heap(&g_ring);
 
     usr::Vec<blk::BlkDev*> devs;
-    blk::probe_blk_all(g_ring, &devs, 2, static_cast<uint32_t>(task_id));
+    g_pid = static_cast<uint32_t>(task_id);
+    blk::probe_blk_all(g_ring, &devs, kMaxControllers, g_pid);
     uint8_t* ram = nullptr;
     if (devs.empty()) {
         uint64_t va = 0;
@@ -576,13 +596,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         if (usr::ring_call(g_ring, map) == 0) ram = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(va));
     }
 
-    // Memory at a fixed address comes first, so that the kernel places the cache around it.
-    uint32_t dma = 0;
-    for (const blk::BlkDev* dev : devs) {
-        const uint32_t want = !dev->io_direct_batch ? 0u : dev->max_dma_bytes >= kRequestBytes ? kRequestBytes : kPageBytes;
-        if (want > dma) dma = want;
-    }
-    if (dma && !setup_dma(dma) && dma > kPageBytes) (void)setup_dma(kPageBytes);
+    for (const blk::BlkDev* dev : devs) setup_dma(dev); // contiguous memory before the cache takes its share
 
     // About 2 % of the memory
 #if __SIZEOF_POINTER__ == 8 && !defined(__sparc__) && !defined(__mips__)

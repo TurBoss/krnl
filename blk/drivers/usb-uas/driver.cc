@@ -237,7 +237,7 @@ bool recover(UasDev* d) {
     return false;
 }
 
-void uas_release(scsi::ScsiHba* hba) {
+void uas_release(scsi::ScsiHba* hba, abi::IoRing& /*ring*/) {
     auto* d = reinterpret_cast<UasDev*>(hba);
     close_pipes(d);
     usb::client_close(d->hcd);

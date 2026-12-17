@@ -6,6 +6,7 @@
 
 #include "abi/endian.h"
 #include "abi/pci.h"
+#include "common/mem.h"
 #include "common/pci_client.h"
 #include "common/ring_client.h"
 #include "common/vec.h"
@@ -37,35 +38,52 @@ struct IrqLine {
     bool usable() const { return id != 0 && missed < 4u; }
 };
 
+constexpr uint32_t kNoPci = ~0u;
+
 struct BlkDev {
     const char* name = nullptr;
     IrqLine irq;
-    uint32_t pci_bdf = 0; // set when bound in /dev/pci
+    uint32_t pci_bdf = kNoPci; // pci_encode_bdf() of the controller
     uint32_t usb_id = 0;  // device of the USB service, which can be unplugged
     uint32_t max_dma_bytes = 4096u;
     uint32_t max_copy_bytes = 512u; // largest read_sector/write_sector, a multiple of 512
+    bool     dma32 = false;         // io_direct_* takes addresses below 4 GiB only
 
     bool (*read_sector)(BlkDev* self, abi::IoRing& ring, uint64_t sector, char* out_buf, size_t len) = nullptr;
     bool (*write_sector)(BlkDev* self, abi::IoRing& ring, uint64_t sector, const char* in_buf, size_t len) = nullptr;
     bool (*io_direct_batch)(BlkDev* self, abi::IoRing& ring, const DirectReq* reqs, size_t count) = nullptr;
     bool (*io_direct_sg)(BlkDev* self, abi::IoRing& ring, bool is_write, uint64_t sector, const SgSeg* segs, size_t seg_count) = nullptr;
-    // Quiesces the controller and frees the instance when the device is handed back unused.
+    // Optional: the drive writes its own cache to the medium.
+    bool (*sync)(BlkDev* self, abi::IoRing& ring) = nullptr;
+    // Stops the controller and frees the instance with its memory. Without it the disk stays attached.
     void (*release)(BlkDev* self, abi::IoRing& ring) = nullptr;
 };
 
-inline uint32_t g_blk_dma_slot = 0;
+constexpr uint64_t kDma32 = uint64_t{1} << 32; // limit for devices with 32-bit addresses
 
-inline uintptr_t blk_dma_va_base(uint32_t slot) {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return 0x0000001000110000ULL + static_cast<uintptr_t>(slot) * 0x20000ULL;
-#else
-    return 0x10110000U + static_cast<uintptr_t>(slot) * 0x20000U;
-#endif
-}
+// Contiguous and cleared memory for a device, at an address that the kernel chooses.
+struct DmaMem {
+    uintptr_t va = 0;
+    uint64_t  pa = 0;
+    uint32_t  bytes = 0;
 
-inline uintptr_t blk_dma_va_base() {
-    return blk_dma_va_base(g_blk_dma_slot++);
-}
+    bool alloc(abi::IoRing& ring, uint32_t n, uint64_t limit = 0) {
+        uint64_t at = 0;
+        abi::Sqe q = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, n, 0, 101);
+        q.aux[0] = reinterpret_cast<uintptr_t>(&pa);
+        q.aux[1] = reinterpret_cast<uintptr_t>(&at);
+        q.aux[2] = limit;
+        if (usr::ring_call(ring, q) != 0 || !pa) return false;
+        va = static_cast<uintptr_t>(at);
+        bytes = n;
+        return true;
+    }
+    // Only once the device has stopped
+    void free(abi::IoRing& ring) {
+        if (bytes) usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, va, bytes, 0, 101));
+        *this = DmaMem{};
+    }
+};
 
 inline void blk_mb() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 
@@ -137,7 +155,8 @@ BlkDev* probe_pata_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 // Disks of the USB service (USB Attached SCSI or Bulk-Only). Waits up to `wait_ms` for the service, false without it.
 bool usb_disks_attach(abi::IoRing& ring, uint32_t wait_ms);
 bool usb_disks_changed(); // devices came or went since the last usb_disks_find()
-void usb_disks_find(usr::Vec<BlkDev*>* out); // appends the disks that are new since the last call
+// Appends the disks that are new since the last call; with `all` every one that is not in `out` yet.
+void usb_disks_find(usr::Vec<BlkDev*>* out, bool all = false);
 bool usb_disk_present(const BlkDev* dev);
 // Sleeping until then: the word differs from the value of usb_disks_arm() after a change; null without the service.
 const uint32_t* usb_disks_event();
@@ -147,7 +166,8 @@ namespace sbp2 {
 BlkDev* probe_sbp2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 } // namespace sbp2
 
-// Bus-agnostic block device discovery (BootInfo MMIO + /dev/pci driver table): USB disks, and others until there are `max`
-void probe_blk_all(abi::IoRing& ring, usr::Vec<BlkDev*>* out, size_t max, uint32_t pid = 0);
+// Appends the disks found on all buses, USB disks and others until there are `max`. Controllers are bound to `pid` in
+// /dev/pci. A scan is done later: `out` holds the disks in use, which are skipped.
+void probe_blk_all(abi::IoRing& ring, usr::Vec<BlkDev*>* out, size_t max, uint32_t pid, bool scan = false);
 
 } // namespace blk
