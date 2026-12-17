@@ -265,6 +265,10 @@ Sequence numbers for ring segments and TIC slots are taken after the draw's meth
 so a fence emitted by a push buffer wrap while they are written does not release them early. Code, constant and vertex ring space are reused after the
 per-allocation sequence numbers pass (`wait_seq`). On a channel error `accel_lost` disables the 2D hooks and
 `accel3d_lost` drops all 3D and pipe hooks; colour copies not yet resolved are lost with the channel.
+The first PGRAPH error is kept for /dev/fb0/ctl as `gr_error=` status:subchannel/method:data:class:trapped
+units:unit status:e10:e14:e18 (decimal; the unit status is the data error code, the M2MF status or the first TP's
+PROP TRAP, the last three PROP words only for PROP traps), as the console lines of `gr_take_error` are not seen
+over rshd.
 
 GPU reset status (`FbDev::hw_work`, `gpu_reset`):
 - **Requests:** the channel fences (`chan.seq`), engine 0. Work pushed after the newest fence completes with
