@@ -287,8 +287,7 @@ USER_ELFS := \
 	$(USER_DIR)/tri3d.elf \
 	$(USER_DIR)/gldemo.elf \
 	$(USER_DIR)/glgears.elf \
-	$(USER_DIR)/vkdemo.elf \
-	$(USER_DIR)/bench_rt.elf
+	$(USER_DIR)/vkdemo.elf
 
 # USB network functions: one shared engine (net/drivers/usb-net.cc), one framing each
 USB_NET_DRVS := usb-ncm usb-ecm usb-rndis
@@ -342,7 +341,11 @@ endif
 EXT2_TOOLS := $(RIVR_TOOLS) $(KRNL_RIVR_TOOLS) $(EXT2_CXX_TOOLS)
 EXT2_BIN_ELFS := $(EXT2_TOOLS:%=$(USER_DIR)/ext2_%.elf) $(USER_DIR)/hello_rivr.elf
 
-BENCH_NAMES := bench_ipc bench_timer bench_vm bench_smp bench_stress bench_fs bench_disk bench_rt
+BENCH_NAMES := bench_ipc bench_timer bench_vm bench_smp bench_stress bench_fs bench_disk
+ifeq ($(ARCH),riscv64)
+BENCH_NAMES += bench_rt
+USER_ELFS += $(USER_DIR)/bench_rt.elf # in the boot image too, for boards without a disk driver
+endif
 BENCH_ELFS := $(BENCH_NAMES:%=$(USER_DIR)/%.elf)
 
 .PHONY: all run test test-gl-lists test-glgears clean bench
