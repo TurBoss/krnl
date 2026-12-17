@@ -464,6 +464,10 @@ Hardware limits below the GL 3.3 minimums (Mesa nv50 has the same ones):
   MAX_FRAGMENT_INPUT_COMPONENTS 60 (minimum 128). Mesa nv50 reports 64 for vertex and geometry outputs
   (16 outputs including the position) and 60 for geometry and fragment inputs.
 
+The G86 limit was MEASURED (commit 965b1c75): with 64 components (VP_REG_ALLOC_RESULT 68) glsl-max-varyings
+lost the GPU (gr status 0x100000, data 0x44 at method 0x16b8), so gl-3.0-minmax and gl-3.1-minmax are expected
+failures on the G86.
+
 Rasterization the hardware does its own way (Mesa nv50 programs the same state; not emulated):
 - Smooth points (POINT_SMOOTH_ENABLE): edge coverage 0.322 where piglit's analytic disc gives 0.341, so
   gl-2.1-point-smooth warns.
