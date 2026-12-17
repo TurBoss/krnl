@@ -72,7 +72,7 @@ template <class A, class P> void fields(A& a, P& p) {
     if (a.ok && p.has_te) a.module(p.te);
     a.vec(p.strings), a.vec(p.uniforms), a.pod(p.active_uniforms), a.vec(p.locations), a.vec(p.blocks), a.vec(p.samplers);
     a.vec(p.storage), a.vec(p.counters), a.vec(p.buffer_vars), a.vec(p.images);
-    a.vec(p.attribs), a.vec(p.frag_outputs), a.vec(p.captured), a.vec(p.capture_decls), a.pod(p.capture_stride);
+    a.vec(p.attribs), a.vec(p.attrib_halves), a.vec(p.frag_outputs), a.vec(p.captured), a.vec(p.capture_decls), a.pod(p.capture_stride);
     for (auto& d : p.defaults) a.vec(d);
     a.pod(p.uniform_vec4s), a.pod(p.spare), a.pod(p.sampler_lod), a.pod(p.sbuf_size), a.pod(p.image_size), a.pod(p.tex_samples);
     a.pod(p.varying_vec4s), a.pod(p.color_outputs), a.pod(p.int_outputs), a.pod(p.clip_distances), a.pod(p.cull_distances), a.pod(p.flags);

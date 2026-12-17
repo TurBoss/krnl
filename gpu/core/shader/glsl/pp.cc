@@ -108,7 +108,8 @@ constexpr const char* kExtNames[] = {"GL_ARB_texture_rectangle", "GL_OES_standar
                                      "GL_ARB_shader_image_load_store", "GL_ARB_shader_image_size", "GL_ARB_compute_shader",
                                      "GL_ARB_tessellation_shader", "GL_ARB_gpu_shader5", "GL_EXT_gpu_shader4",
                                      "GL_ARB_shader_subroutine", "GL_ARB_derivative_control", "GL_ARB_shader_texture_image_samples",
-                                     "GL_ARB_shader_group_vote", "GL_ARB_ES3_1_compatibility"};
+                                     "GL_ARB_shader_group_vote", "GL_ARB_ES3_1_compatibility", "GL_ARB_gpu_shader_fp64",
+                                     "GL_ARB_vertex_attrib_64bit"};
 static_assert(sizeof(kExtNames) / sizeof(kExtNames[0]) == kNumExt);
 
 struct Lexer {
@@ -204,8 +205,13 @@ bool Lexer::number(Token& t) {
                 }
                 exp += neg ? -e : e;
             }
-            if (i < n && (s[i] == 'f' || s[i] == 'F')) adv();
-            t.kind = T::kFloatLit, t.val = f2u(make_float(mant, exp));
+            if (i + 1 < n && ((s[i] == 'l' && s[i + 1] == 'f') || (s[i] == 'L' && s[i + 1] == 'F'))) {
+                t.kind = T::kDoubleLit, t.val = sh.names.intern(s + start, i - start);
+                adv(2);
+            } else {
+                if (i < n && (s[i] == 'f' || s[i] == 'F')) adv();
+                t.kind = T::kFloatLit, t.val = f2u(make_float(mant, exp));
+            }
         } else {
             uint64_t v = 0;
             const bool octal = s[start] == '0' && i - start > 1;
@@ -662,6 +668,7 @@ void Pp::init_es3_keywords() {
         if (t.base == Base::kSampler) known = s & (kSamps | kShadows) || (v310 && t.samp == Samp::k2DMS), reserved = t.samp != Samp::kCubeArray && t.samp != Samp::kCubeArrayShadow;
         if (t.base == Base::kImage) known = v310 && s & kSamps, reserved = kTypeKws[k].avail & kAvReserved;
         if (t.base == Base::kAtomic) known = v310;
+        if (t.dbl()) known = false, reserved = kTypeKws[k].avail & kAvReserved;
         set_keyword(kTypeKws[k].name, known ? static_cast<uint16_t>(static_cast<uint16_t>(T::kTypeName) | k << 8) : reserved ? kRes : 0);
     }
 }
@@ -729,7 +736,7 @@ uint32_t Pp::uint_kw() const {
 
 bool Pp::gs4_type(const Type& t, uint8_t av) const {
     if (!(av & (kAv130 | kAv140))) return false;
-    if (t.base != Base::kSampler) return true;
+    if (t.base != Base::kSampler) return !t.dbl();
     if (t.samp == Samp::k2DMS || t.samp == Samp::k2DMSArray || t.samp == Samp::kCubeArray) return false;
     if (t.samp == Samp::kBuffer) return sh.opt.max_version >= 140;
     return true;
@@ -765,7 +772,7 @@ void Pp::emit(const Token& in, Vec<Token>& out) {
             t.kind = kind;
             if (t.kind == T::kTypeName) t.val = k >> 8;
         }
-        if ((ty.base == Base::kImage && !ext[kExtImages]) || (ty.base == Base::kAtomic && !ext[kExtCounters]))
+        if ((ty.base == Base::kImage && !ext[kExtImages]) || (ty.base == Base::kAtomic && !ext[kExtCounters]) || (ty.dbl() && !ext[kExtFp64]))
             t.kind = kTypeKws[k >> 8].avail & kAvReserved ? T::kReserved : T::kIdent, t.val = in.val;
     }
     if (t.kind == T::kIdent || t.kind == T::kReserved)
@@ -784,6 +791,10 @@ void Pp::emit(const Token& in, Vec<Token>& out) {
             return;
         }
         t.kind = T::kUintLit;
+    }
+    if (t.kind == T::kDoubleLit && !ext[kExtFp64]) {
+        error(t, "double constants require GLSL 4.00 or '#extension GL_ARB_gpu_shader_fp64'");
+        return;
     }
     if (long_name(t)) return;
     if (t.kind == T::kHash || t.kind == T::kPaste) {
@@ -1099,7 +1110,7 @@ bool Pp::in_version(uint32_t id) const {
     constexpr Part kPart[] = {
         {140, kExtUbo}, {140, kExtTexRect}, {140, kExtInstanced}, {150, kExtFragCoord}, {150, kExtTexMs}, {330, kExtExplicitAttribLoc},
         {330, kExtBitEnc}, {400, kExtGpuShader5}, {400, kExtTess}, {400, kExtTexGather}, {400, kExtTexLodq}, {400, kExtCubeArray}, {400, kExtSampleShading},
-        {400, kExtSubroutine},
+        {400, kExtSubroutine}, {400, kExtFp64}, {410, kExtVertex64},
         {410, kExtSeparate}, {410, kExtViewport}, {420, kExt420Pack}, {420, kExtConsDepth}, {420, kExtPacking}, {420, kExtCounters},
         {420, kExtImages}, {430, kExtAoA}, {430, kExtUniformLoc}, {430, kExtTexLevels}, {430, kExtSsbo}, {430, kExtImageSize},
         {430, kExtCompute}, {430, kExtFragLayer}, {440, kExtEnhanced}, {450, kExtCullDist}, {450, kExtDerivControl}, {450, kExtTexSamples}, {450, kExtEs31},
@@ -1152,6 +1163,8 @@ bool Pp::unsupported(uint32_t id) const {
     case kExtTexSamples: return !o.texture_ms;
     case kExtGroupVote: return o.max_version < 130;
     case kExtEs31: return o.max_es < 310;
+    case kExtFp64: return !o.fp64;
+    case kExtVertex64: return !o.fp64 || !o.vertex_attrib_64bit;
     default: return false;
     }
 }
