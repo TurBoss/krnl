@@ -54,9 +54,15 @@ Requests and control transfers are writes that wait for the reply. Bulk, interru
 | Device | Service | Controllers |
 |--------|---------|-------------|
 | HID keyboards, mice, tablets, touch screens, pens | `hid-srv` | UHCI, OHCI, EHCI, xHCI |
-| Mass storage with 512-byte sectors | `blk-srv`, at boot only | UHCI, OHCI, EHCI, xHCI |
+| Mass storage with 512-byte sectors: Bulk-Only (`usb-msc`), USB Attached SCSI (`usb-uas`) | `blk-srv`, at boot only | UHCI, OHCI, EHCI, xHCI |
 | Audio | `snd-srv`, started at boot when there is a PCI sound controller | UHCI, OHCI, xHCI |
 | Ethernet: CDC NCM (`usb-ncm`), CDC ECM (`usb-ecm`), RNDIS (`usb-rndis`) | `net-srv` | UHCI, OHCI, EHCI, xHCI |
+
+A bulk pipe can have streams (`UsbPipe::streams`, xHCI only): every transfer names its stream, the device picks the stream it works on, and each has a transfer ring of its own. Transfers of different streams finish in any order and are reported in the order queued.
+
+`usb-uas` is preferred where a device offers both storage protocols. It splits a request into commands of up to 16 KiB and runs four of them at once through the SCSI core (`ScsiHba::exec_queue`). At SuperSpeed the tag of a command is its stream ID; UAS requires streams there, so without them the disk runs in Bulk-Only mode if it can. At high speed the device announces each data stage instead. Bridges that Linux reports to fail in UAS mode are listed in the driver and use Bulk-Only.
+
+A command without an answer for 20 s, or a failed transfer, ends all commands: the pipes are stopped and the logical unit is reset. If that fails, the interface setting is selected again and the reset repeated; after that the disk reports errors until the next boot. There is no reset of the USB port yet. Only LUN 0 is used.
 
 `hid-srv` serves every HID interface of every device. `hid/core/hid_report.cc` parses the report descriptor and `hid/core/hid_input.cc` turns reports into events; neither depends on USB. A device without a usable descriptor runs in the boot protocol, described by a built-in descriptor.
 

@@ -60,6 +60,7 @@ constexpr uint8_t kDescCsInterface    = 0x24u;
 constexpr uint8_t kDescHub            = 0x29u;
 constexpr uint8_t kDescHubSuper       = 0x2Au;
 constexpr uint8_t kDescSsCompanion    = 0x30u;
+constexpr uint8_t kDescPipeUsage      = 0x24u; // in a USB Attached SCSI interface
 
 constexpr uint8_t kClassAudio         = 0x01u;
 constexpr uint8_t kSubClassAudioStream = 0x02u;
@@ -115,10 +116,22 @@ struct UsbHidEndpoint {
 };
 
 struct UsbMscEndpoint {
-    uint8_t  iface_num = 0;
+    uint8_t  iface_num = 0, alt = 0;
     uint8_t  ep_in = 0, ep_out = 0;
     uint16_t max_pkt_in = 512, max_pkt_out = 512;
     bool present() const { return ep_in && ep_out; }
+};
+
+struct UsbBulkEndpoint {
+    uint8_t  ep = 0, burst = 0;
+    uint16_t max_pkt = 0;
+    uint32_t streams = 0; // stream IDs the device supports, 0 = none
+};
+
+// Interface setting of a USB Attached SCSI device
+struct UsbUasFunction {
+    uint8_t iface_num = 0, alt = 0;
+    UsbBulkEndpoint cmd{}, status{}, in{}, out{};
 };
 
 // What the class drivers look for in a configuration
@@ -155,10 +168,16 @@ struct UsbXfer {
     uint32_t  len;  // requested bytes, then the bytes transferred
     uint32_t  hw;   // controller bookkeeping
     XferState state;
+    uint16_t  stream; // 1 to UsbPipe::streams, 0 on a pipe without streams
+};
+
+struct UsbRingPos {
+    uint32_t enq, cycle;
 };
 
 // Open endpoint: up to `slots` queued transfers that complete in order, each using one of `bufs`
-// DMA buffers of `buf_size` bytes.
+// DMA buffers of `buf_size` bytes. With streams, transfers of different streams may finish in any order and are still
+// returned in the order queued.
 struct UsbPipe {
     uint8_t    dev_addr = 0, ep_num = 0;
     UsbSpeed   speed = UsbSpeed::kHigh;
@@ -168,6 +187,7 @@ struct UsbPipe {
     uint16_t   ep0_max_pkt = 64, max_pkt = 512;
     uint8_t    max_burst = 0, interval = 0;
     uint32_t   slots = 0, bufs = 0, buf_size = 0;
+    uint32_t   streams = 0;                  // bulk streams 1 to `streams`, 0 = an ordinary pipe
     uintptr_t  buf_va = 0;
     uint64_t   buf_pa = 0;
     UsbXfer*   xfer = nullptr;
@@ -175,6 +195,7 @@ struct UsbPipe {
     uintptr_t  hc_va = 0;                    // controller ring memory
     uint64_t   hc_pa = 0;
     uint32_t   hc_enq = 0, hc_cycle = 1, hc_id = 0;
+    UsbRingPos* hc_streams = nullptr;        // per stream, freed with the pipe
     UsbPipe*   next = nullptr;
 
     uint8_t* data(uint32_t buf) const { return reinterpret_cast<uint8_t*>(buf_va + static_cast<uintptr_t>(buf) * buf_size); }
@@ -188,6 +209,7 @@ struct UsbHcd {
     bool        remote = false; // a device of the USB service, which provides the transfer buffers
     uint16_t    max_ctrl = 4096;  // largest control data stage
     uint32_t    max_buf = 16384;  // largest pipe buffer
+    uint32_t    max_streams = 0;  // streams of a bulk pipe, 0 = not supported
     uint32_t    irq_id = 0;     // claimed interrupt line, 0 = polled
     bool        announces = false; // no port change goes without an interrupt
     abi::IoRing* ring = nullptr;
@@ -260,7 +282,7 @@ void usb_pipe_endpoint(UsbPipe* p, const UsbDevice& dev, uint8_t ep, bool is_in,
 // of two up to UsbHcd::max_buf; above 4 KiB they lie at a multiple of their size.
 bool usb_pipe_open(UsbHcd* hcd, UsbPipe* p);
 void usb_pipe_close(UsbHcd* hcd, UsbPipe* p);
-bool usb_pipe_submit(UsbHcd* hcd, UsbPipe* p, uint32_t buf, uint32_t len);
+bool usb_pipe_submit(UsbHcd* hcd, UsbPipe* p, uint32_t buf, uint32_t len, uint32_t stream = 0);
 // Oldest completed transfer, or false if it is still running.
 bool usb_pipe_next(UsbHcd* hcd, UsbPipe* p, UsbXfer* out);
 // Sleeps until a transfer completes; true if about `ms` have passed without any event.
@@ -273,6 +295,7 @@ int32_t usb_bulk_xfer(UsbHcd* hcd, const UsbDevice& dev, uint8_t ep, bool is_in,
 // Functions in a configuration descriptor (usb_desc.cc). `kinds`: net_kind_bit() of the wanted network functions.
 void parse_functions(const uint8_t* cfg, uint16_t len, UsbFunctions* out);
 bool parse_net(uint8_t kinds, const uint8_t* cfg, uint16_t len, UsbNetFunction* out);
+bool parse_uas(const uint8_t* cfg, uint16_t len, usr::Vec<UsbUasFunction>* out);
 
 // Host Controller Drivers (usb/hcd/)
 UsbHcd* probe_ohci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
