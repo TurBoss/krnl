@@ -1638,8 +1638,8 @@ struct GcnPsVariants {
     GcnPipeShader* line_fs = nullptr;
     uint16_t line_cb = 0u;
     GcnPipeShader* point_fs = nullptr; // FS: the smooth point coverage variant (point_aa_fs)
-    bool outs_read = false;
-    gpu::Vec<gpu::shader::Io> outs;
+    bool io_read = false;
+    gpu::Vec<gpu::shader::Io> io; // VS: its outputs, FS: its inputs (shader_io)
     gpu::Vec<GcnLineGs> line_gs;
 };
 

@@ -1706,6 +1706,7 @@ bool ms_raster(const P::State& st) { return (st.rs.flags & abi::kPipeRsMultisamp
 const char* raster_refusal(const P::State& st, abi::PipePrim p, const GcnPipeShader* fs) {
     const uint32_t f = st.rs.flags;
     (void)fs;
+    if (f & abi::kPipeRsDiscard) return nullptr;
     if ((f & abi::kPipeRsPointSmooth) && point_raster(st, p) && !ms_raster(st)) return "smooth points";
     if ((f & abi::kPipeRsLineSmooth) && line_raster(st, p) && !ms_raster(st)) return "smooth lines";
     return nullptr;
@@ -1716,36 +1717,36 @@ const char* raster_refusal(const P::State& st, abi::PipePrim p, const GcnPipeSha
 // the quads and a fragment shader variant that weights alpha by coverage and stipple.
 bool aa_lines(const P::State& st, const P::Draw& dr) {
     using PP = abi::PipePrim;
-    return (st.rs.flags & abi::kPipeRsLineSmooth) && !ms_raster(st) &&
+    return (st.rs.flags & abi::kPipeRsLineSmooth) && !(st.rs.flags & abi::kPipeRsDiscard) && !ms_raster(st) &&
            (dr.prim == PP::kLines || dr.prim == PP::kLineStrip || dr.prim == PP::kLineLoop);
+}
+
+// The outputs of a vertex shader or the inputs of a fragment shader, read once from its module
+const gpu::Vec<S::Io>* shader_io(GcnPsVariants& v, bool inputs) {
+    if (!v.io_read) {
+        S::Module m;
+        if (!S::deserialize(v.wire.data(), v.wire.size(), m)) return nullptr;
+        for (const S::Io& o : inputs ? m.inputs : m.outputs)
+            if (!v.io.push(o)) return nullptr;
+        v.io_read = true;
+    }
+    return &v.io;
 }
 
 // The line geometry shader of the vertex shader for the flat inputs of the fragment shader and the provoking vertex
 GcnPipeShader* line_gs(GcnDev* d, const P::State& st) {
     GcnPsVariants& vv = *gcn_sh(st.vs)->variants;
-    const GcnPipeShader* fs = gcn_sh(st.fs);
-    if (!vv.outs_read) {
-        S::Module m;
-        if (!S::deserialize(vv.wire.data(), vv.wire.size(), m)) return no(d, "line geometry shader"), nullptr;
-        for (const S::Io& o : m.outputs)
-            if (!vv.outs.push(o)) return no(d, "out of memory"), nullptr;
-        vv.outs_read = true;
-    }
-    if (vv.outs.size() > 63u) return no(d, "line geometry shader outputs", vv.outs.size()), nullptr;
-    uint64_t flat = 0u;
-    for (uint32_t i = 0u; i < vv.outs.size(); ++i) {
-        const S::Io& o = vv.outs[i];
-        bool f = (o.sem == S::Sem::kColor || o.sem == S::Sem::kBackColor) && (st.rs.flags & abi::kPipeRsFlatShade);
-        for (uint32_t k = 0u; k < fs->num_params; ++k)
-            f = f || (fs->varyings[k].sem == o.sem && fs->varyings[k].index == o.index && fs->varyings[k].interp == S::Interp::kFlat);
-        flat |= uint64_t{f} << i;
-    }
+    const gpu::Vec<S::Io>* outs = shader_io(vv, false);
+    const gpu::Vec<S::Io>* ins = shader_io(*gcn_sh(st.fs)->variants, true);
+    if (!outs || !ins) return no(d, "line geometry shader"), nullptr;
+    if (outs->size() > 63u) return no(d, "line geometry shader outputs", outs->size()), nullptr;
+    const uint64_t flat = gpu::core::util::line_aa_flat(*outs, *ins, st.rs.flags);
     const bool first = st.rs.flags & abi::kPipeRsFlatFirst;
     const uint64_t key = flat | uint64_t{first} << 63;
     for (const GcnLineGs& g : vv.line_gs)
         if (g.key == key) return g.gs;
     S::Module m;
-    if (!gpu::core::util::line_aa_gs(vv.outs, flat, first, m)) return no(d, "line geometry shader"), nullptr;
+    if (!gpu::core::util::line_aa_gs(*outs, flat, first, m)) return no(d, "line geometry shader"), nullptr;
     GcnPipeShader* g = gs_create(d, m);
     if (!g) return nullptr;
     if (!vv.line_gs.push({key, g})) {
@@ -1779,6 +1780,7 @@ P::State* aa_line_state(GcnDev* d, const P::State& st, const P::Draw& dr) {
     if ((f & abi::kPipeRsLineStipple) && dr.prim != PP::kLines) return no(d, "stippled smooth line strips"), nullptr;
     if (st.views > 1u) return no(d, "smooth lines in several viewports", st.views), nullptr;
     if (!gcn_sh(st.vs)->variants || !gcn_sh(st.fs)->variants) return no(d, "smooth line shaders"), nullptr;
+    if (!gpu::core::util::line_aa_draw(st, dr)) return no(d, "smooth lines on integer targets"), nullptr; // the rest above
     GcnPipeShader* gs = line_gs(d, st);
     GcnPipeShader* fs = gs ? line_fs(d, st) : nullptr;
     if (!fs) return nullptr;
@@ -1789,9 +1791,7 @@ P::State* aa_line_state(GcnDev* d, const P::State& st, const P::Draw& dr) {
     P::State& as = *d->aa_st;
     as = st;
     as.gs = reinterpret_cast<P::Shader*>(gs), as.gs_ir = nullptr, as.fs = reinterpret_cast<P::Shader*>(fs);
-    as.rs.flags &= ~(abi::kPipeRsLineSmooth | abi::kPipeRsLineStipple | abi::kPipeRsTwoSide | abi::kPipeRsFlatShade |
-                     abi::kPipeRsPolyStipple | abi::kPipeRsOffsetFill | abi::kPipeRsOffsetLine | abi::kPipeRsOffsetPoint);
-    as.rs.cull = abi::PipeCull::kNone, as.rs.poly_front = as.rs.poly_back = abi::PipePolyMode::kFill;
+    gpu::core::util::line_aa_raster(as.rs);
     P::CBuf cb;
     cb.cpu = reinterpret_cast<const uint8_t*>(d->aa_cb), cb.bytes = sizeof(d->aa_cb);
     as.cb[P::kStageGs][0] = cb, as.cb[1][gcn_sh(st.fs)->variants->line_cb] = cb;
