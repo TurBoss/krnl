@@ -433,7 +433,7 @@ verified.
   by default writes go in ring order as radeonsi's buffer uploads: the shaders of earlier draws drained, then
   WRITE_DATA with the bytes inline up to 1 KiB, else staged in the vertex pool and copied by CP DMA (the pool waits for
   idle only when it wraps). Quake spent ~80% of gpu-srv's time in the idle wait of every buffer write before. novsync 1 makes every flip immediate (Quake timedemo: 45.3 fps, 30.8 with vsync).
-  ctl also shows mc= (MC_VM_FB_LOCATION, AGP_TOP/BOT/BASE, system aperture low/high/default) and vga=
+  ctl also shows the settings (upload_gpu= ring_write= tex_2d= fast_clear= hiz=), mc= (MC_VM_FB_LOCATION, AGP_TOP/BOT/BASE, system aperture low/high/default) and vga=
   (VGA_RENDER_CONTROL, VGA_HDP_CONTROL, VGA_MEMORY_BASE_ADDRESS and _HIGH, D1..D6VGA_CONTROL). Init turns the legacy
   VGA render engine and its memory access off as amdgpu does; left on, it redraws its text buffer into VRAM on a timer.
 

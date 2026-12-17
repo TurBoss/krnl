@@ -978,6 +978,8 @@ uint32_t gcn_interleave(const GcnDev* d);
 // 2D_TILED_THIN1 colour textures of bpe bytes per element (CIK / VI): the macro tile layout and the chain
 // alignments for gcn_tex_level
 bool     gcn_tex_2d(const GcnDev* d, uint32_t bpe, GcnMacroLayout& m, GcnTex2d& o);
+// " upload_gpu=1 ring_write=1 tex_2d=1 fast_clear=1 hiz=1" at buf + p (ctl); returns the end
+size_t   gcn_settings_str(const GcnDev* d, char* buf, size_t p);
 // Byte offset of element (x, y) of slice `slice` in a single-sample 2D_TILED_THIN1 level of pitch and height
 // elements (addrlib ComputeSurfaceAddrFromCoordMacroTiled, non-displayable micro tiles, no bank or pipe swizzle)
 uint64_t gcn_tile2d_off(const GcnMacroLayout& m, uint32_t x, uint32_t y, uint32_t slice, uint32_t pitch,

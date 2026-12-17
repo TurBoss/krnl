@@ -10,6 +10,16 @@ namespace fb::gcn {
 
 constexpr size_t kTraceOpsBytes = 65536u;
 
+size_t gcn_settings_str(const GcnDev* d, char* buf, size_t p) {
+    const struct {
+        const char* key;
+        bool on;
+    } set[] = {{" upload_gpu=", d->upload_gpu}, {" ring_write=", d->ring_write}, {" tex_2d=", d->tex_2d},
+               {" fast_clear=", d->fast_clear}, {" hiz=", d->hiz}};
+    for (const auto& s : set) p = usr::append_str(buf, p, s.key), buf[p++] = s.on ? '1' : '0';
+    return p;
+}
+
 // Keeps the newest entries: the oldest whole ones make room
 void gcn_trace_op(GcnDev* d, const char* name, const uint32_t* v, uint32_t n, bool ok) {
     if (!d->dbg_trace || (d->trace_copies && name[0] != 'b' && name[0] != 't')) return;
