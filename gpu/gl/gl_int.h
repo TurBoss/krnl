@@ -745,6 +745,7 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     uint32_t  bo[2];
     uint32_t  z_bo, cur_buf;
     bool      double_buf;
+    bool      covers;               // the window is at least as large as the screen: presents may flip
     bool      front_present;        // the front buffer is a private BO: glFlush presents it
     bool      front_drawn;          // the front buffer may have changed since it was presented
 
