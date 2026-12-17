@@ -13,6 +13,8 @@
 #include "libc/sys/mman.h"
 #include "libc/sys/resource.h"
 #include "libc/sys/socket.h"
+#include "libc/sys/select.h"
+#include "libc/sys/uio.h"
 #include "libc/sys/stat.h"
 #include "libc/sys/wait.h"
 #include "libc/unistd.h"
@@ -161,6 +163,74 @@ void environment() {
     check(unsetenv("SPACES") == 0 && is("SPACES", nullptr) && is("SPACE", "") && unsetenv("SPACES") == 0, "unsetenv", errno);
     check(fails(setenv("", "x", 1), EINVAL) && fails(setenv("A=B", "x", 1), EINVAL) && fails(unsetenv("A=B"), EINVAL), "name of no variable", errno);
     unsetenv("SPACE");
+}
+
+void vector_io() {
+    int p[2];
+    if (pipe(p) < 0) { check(false, "pipe for readv", errno); return; }
+    char a[] = "abc", b[] = "def";
+    const iovec out[] = {{a, 3}, {nullptr, 0}, {b, 3}};
+    char buf[8] = {};
+    const iovec in[] = {{buf, 2}, {buf + 3, 5}};
+    const iovec overflow[] = {{buf, SSIZE_MAX}, {buf, 1}};
+    check(writev(p[1], overflow, 2) == -1 && errno == EINVAL, "writev overflow", errno);
+    check(readv(p[0], in, IOV_MAX + 1) == -1 && errno == EINVAL, "readv count", errno);
+    check(writev(p[1], nullptr, 0) == 0 && readv(p[0], out + 1, 1) == 0, "empty vectors", errno);
+
+    fd_set r, w, e;
+    FD_ZERO(&r);
+    FD_ZERO(&w);
+    FD_SET(p[0], &r);
+    FD_SET(p[1], &w);
+    const int nfds = (p[0] > p[1] ? p[0] : p[1]) + 1;
+    timeval now = {};
+    check(select(nfds, &r, &w, nullptr, &now) == 1 && !FD_ISSET(p[0], &r) && FD_ISSET(p[1], &w),
+          "select empty pipe", errno);
+    FD_SET(p[0], &r);
+    timeval wait = {0, 1000};
+    check(select(nfds, &r, nullptr, nullptr, &wait) == 0 && !FD_ISSET(p[0], &r), "select timeout", errno);
+    timeval bad = {0, 1000000};
+    check(select(0, nullptr, nullptr, nullptr, &bad) == -1 && errno == EINVAL, "select invalid usec", errno);
+    check(writev(p[1], out, 3) == 6, "writev pipe", errno);
+    FD_SET(p[0], &r);
+    timeval long_wait = {INT64_MAX, 0};
+    check(select(nfds, &r, &w, nullptr, &long_wait) == 2 && FD_ISSET(p[0], &r) && FD_ISSET(p[1], &w),
+          "select both pipe ends", errno);
+    check(readv(p[0], in, 2) == 6 && !memcmp(buf, "ab\0cdef", 8), "short readv across vectors", errno);
+    close(p[1]);
+    check(select(nfds, &r, nullptr, nullptr, &now) == 1 && FD_ISSET(p[0], &r) && readv(p[0], in, 2) == 0,
+          "select and readv at EOF", errno);
+    FD_ZERO(&e);
+    FD_SET(p[1], &e);
+    check(select(nfds, nullptr, nullptr, &e, &now) == -1 && errno == EBADF, "select invalid exception fd", errno);
+    close(p[0]);
+}
+
+void stream_offsets(const char* dir) {
+    char path[128];
+    snprintf(path, sizeof(path), "%s/filetest.off", dir);
+    FILE* f = fopen64(path, "w+");
+    if (!f) { check(false, "fopen64", errno); return; }
+    const int fd = fileno(f);
+    char data[600], copy[600];
+    for (size_t i = 0; i < sizeof(data); ++i) data[i] = static_cast<char>(i);
+    iovec out[] = {{data, 100}, {data + 100, 500}};
+    iovec in[] = {{copy, 500}, {copy + 500, 100}};
+    check(writev(fd, out, 2) == 600 && ftello(f) == 600 && fseeko(f, 0, SEEK_SET) == 0 &&
+          readv(fd, in, 2) == 600 && !memcmp(copy, data, 600), "vector file transfer", errno);
+    rewind(f);
+    check(fgetc(f) == 0 && fgetc(f) == 1 && ungetc(1, f) == 1 && ftello64(f) == 1 &&
+          fseeko64(f, 2, SEEK_CUR) == 0 && fgetc(f) == 3, "relative buffered seek", errno);
+    check(fseeko(f, 0, SEEK_END) == 0 && fgetc(f) == EOF && feof(f), "stream end", errno);
+    constexpr off_t large = (static_cast<off_t>(1) << 32) + 37;
+    check(fseeko64(f, large, SEEK_SET) == 0 && !feof(f) && ftello(f) == large &&
+          fseeko(f, -1, SEEK_CUR) == 0 && ftello64(f) == large - 1, "64-bit position", errno);
+    if (sizeof(long) < sizeof(off_t))
+        check(ftell(f) == -1 && errno == EOVERFLOW, "ftell on a large file position", errno);
+    check(fseeko(f, INT64_MAX, SEEK_CUR) == -1 && errno == EOVERFLOW && ftello(f) == large - 1,
+          "seek overflow preserves position", errno);
+    fclose(f);
+    unlink(path);
 }
 
 void creation(const char* dir) {
@@ -718,6 +788,7 @@ extern "C" int main(int argc, char** argv) {
     if (argc > 1 && strcmp(argv[1], "--line") == 0) return one_line();
     if (argc > 2 && strcmp(argv[1], "--hold") == 0) return hold(argc, argv);
     if (argc > 2 && strcmp(argv[1], "--directory") == 0) {
+        stream_offsets(argv[2]);
         creation(argv[2]);
         positions(argv[2]);
         sizes(argv[2]);
@@ -735,6 +806,8 @@ extern "C" int main(int argc, char** argv) {
     sockets(4);
     large();
     environment();
+    vector_io();
+    stream_offsets("/ext2/tmp");
     creation("/ext2/tmp");
     positions("/ext2/tmp");
     sizes("/ext2/tmp");

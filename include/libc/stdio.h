@@ -6,6 +6,7 @@
 
 #include <stdarg.h>
 #include <stddef.h>
+#include "sys/types.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -36,6 +37,7 @@ extern FILE* stdout;
 extern FILE* stderr;
 
 FILE*  fopen(const char* path, const char* mode);
+FILE*  fopen64(const char* path, const char* mode);
 FILE*  fdopen(int fd, const char* mode);
 int    fclose(FILE* stream);
 int    fflush(FILE* stream);
@@ -45,6 +47,10 @@ size_t fread(void* ptr, size_t size, size_t nmemb, FILE* stream);
 size_t fwrite(const void* ptr, size_t size, size_t nmemb, FILE* stream);
 int    fseek(FILE* stream, long offset, int whence);
 long   ftell(FILE* stream);
+int     fseeko(FILE* stream, off_t offset, int whence);
+off_t   ftello(FILE* stream);
+int     fseeko64(FILE* stream, off64_t offset, int whence);
+off64_t ftello64(FILE* stream);
 void   rewind(FILE* stream);
 int    feof(FILE* stream);
 int    ferror(FILE* stream);

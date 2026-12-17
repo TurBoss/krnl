@@ -362,7 +362,7 @@ size_t strftime(char* s, size_t max, const char* format, const struct tm* tm) {
 // POSIX misc
 int select(int nfds, fd_set* readfds, fd_set* writefds, fd_set* exceptfds, struct timeval* timeout) {
     int count = 0;
-    if (nfds < 0 || nfds > FD_SETSIZE || (timeout && (timeout->tv_sec < 0 || timeout->tv_usec < 0))) {
+    if (nfds < 0 || nfds > FD_SETSIZE || (timeout && (timeout->tv_sec < 0 || timeout->tv_usec < 0 || timeout->tv_usec >= 1000000))) {
         errno = EINVAL;
         return -1;
     }
@@ -375,10 +375,24 @@ int select(int nfds, fd_set* readfds, fd_set* writefds, fd_set* exceptfds, struc
         int16_t ev = 0;
         if (readfds && FD_ISSET(fd, readfds))   ev |= POLLIN;
         if (writefds && FD_ISSET(fd, writefds)) ev |= POLLOUT;
+        // There is no urgent-data event yet. Still reject invalid exception-only descriptors.
+        if (!ev && exceptfds && FD_ISSET(fd, exceptfds) && fcntl(fd, F_GETFD) < 0) {
+            free(pfds);
+            errno = EBADF;
+            return -1;
+        }
         if (ev) { pfds[count].fd = fd; pfds[count].events = ev; pfds[count].revents = 0; ++count; }
     }
-    const int64_t wait = timeout ? static_cast<int64_t>(timeout->tv_sec) * 1000 + (timeout->tv_usec + 999) / 1000 : -1;
-    const int rc = poll(pfds, static_cast<nfds_t>(count), wait > INT32_MAX ? INT32_MAX : static_cast<int>(wait));
+    // Split long waits into whole-second chunks before converting to milliseconds.
+    time_t seconds = timeout ? timeout->tv_sec : 0;
+    constexpr int chunk = INT32_MAX / 1000 - 1;
+    int rc;
+    do {
+        const int part = seconds > chunk ? chunk : static_cast<int>(seconds);
+        seconds -= part;
+        const int ms = timeout ? part * 1000 + (seconds ? 0 : (timeout->tv_usec + 999) / 1000) : -1;
+        rc = poll(pfds, static_cast<nfds_t>(count), ms);
+    } while (!rc && seconds);
     int ready = rc < 0 ? -1 : 0;
     for (int i = 0; i < count && rc > 0; ++i) if (pfds[i].revents & POLLNVAL) ready = -1, errno = EBADF;
     if (ready == 0) {
