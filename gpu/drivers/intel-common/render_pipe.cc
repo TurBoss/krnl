@@ -957,9 +957,9 @@ bool store_ranges(const DrawSetup& s, gpu::Vec<Range>& out) {
 
 bool draws_stencil(const DrawSetup& s) { return s.ds.stencil && (s.ds.front.writemask || s.ds.back.writemask); }
 bool writes_stencil(const DrawSetup& s) { return s.has_stencil && draws_stencil(s); }
-// One buffer for both is the depth buffer
+// One buffer for both is the depth buffer, a draw with stencil apart has both
 bool writes_depth(const Device& d, const DrawSetup& s) {
-    return s.has_depth && ((s.ds.depth_test && s.ds.depth_write) || (hw_caps(d).zs_combined && draws_stencil(s)));
+    return s.has_depth && ((s.ds.depth_test && s.ds.depth_write) || (hw_caps(d).zs_combined && !s.has_stencil && draws_stencil(s)));
 }
 
 // Adds the draw to the open batch, or to a new one where it cannot follow the draws in there.

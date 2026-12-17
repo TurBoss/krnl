@@ -377,10 +377,10 @@ simulator and the batches of host tests, not yet on hardware.
 - `kPipeFeat2TargetReads`: a draw that reads a range which open draws write starts a batch. The fence behind a batch flushes
   colour and depth, and the next one starts by invalidating the texture cache (`emit_fence()`, `emit_invalidate()`). Depth with a
   hierarchical buffer is resolved before it is sampled.
-  - With a shadow in between (all of Sandy Bridge, linear textures on Haswell) the texture makes the shadow of its own target
+  - With a shadow in between (linear textures) the texture makes the shadow of its own target
     write back its texels. The draw then goes into the shadow again, which `shadow_drawn()` notes. Without that the linear
     texels counted as current, and what depth, layered and mipmapped targets had got from the draw was lost.
-  - Stencil in one buffer with depth counts as a write to the depth buffer.
+  - Stencil in one buffer with depth counts as a write to the depth buffer. One of its own does not.
 - Conversions to integers round toward zero, saturate and make 0 of NaN in one move (Sandy Bridge PRM, volume 4 part 2, 4.4.1;
   the same table in the Haswell PRM, Type Conversion).
 
