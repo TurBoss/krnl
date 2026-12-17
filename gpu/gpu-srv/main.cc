@@ -1747,7 +1747,7 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
     if (slot == g_gem_bos.size() && !g_gem_bos.push(GemBo{})) return;
 
     GemBo bo{};
-    bo.used = true, bo.owner = cctx.file, bo.flags = req.flags;
+    bo.used = true, bo.owner = cctx.file, bo.flags = req.flags & ~abi::kGemFlagScanout;
     bo.width = w, bo.height = h, bo.pitch = pitch, bo.bpp = bpp, bo.size = static_cast<uint32_t>(bytes);
     bo.tex_fmt = tex_fmt, bo.fmt = fmt, bo.mip_levels = mip_levels, bo.tex = tex, bo.use = hinted ? req.x : 0u;
     for (uint32_t k = 0; k + 1u < mip_levels; ++k) bo.mip_rel[k] = mip_rel[k];
@@ -1773,6 +1773,7 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
         if ((req.flags & abi::kGemFlagScanout) && !front_taken && bytes <= dev->fb_bytes && dev->pixels &&
             can_access_scanout(cctx.client_pid, cctx.client_uid)) {
             bo.in_vram = true, bo.vram_off = 0; // aliases the boot scanout, not heap-owned
+            bo.flags |= abi::kGemFlagScanout, resp.caps |= abi::kDrmCapBoScanout;
         } else if (want_vram && hinted && fmt != abi::Fmt2d::kNative && mip_levels == 1 && color_layout(dev, fmt, w, h, req.x, color) &&
                    gpusrv::vram_alloc(dev, (color.bytes + 4095u) & ~uint64_t{4095}, off,
                                       color.shows && dev->scanout_align > color.align ? dev->scanout_align : color.align > 4096u ? color.align : 4096u)) {
