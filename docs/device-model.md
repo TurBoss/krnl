@@ -91,6 +91,27 @@ Frames leave at once while fewer than two transfers are under way. Behind those 
 
 `scripts/usb-net-device.cc` emulates such adapters for QEMU's `usb-redir` and reports every message of the host that breaks the protocol. `scripts/test.sh` uses it if `QEMU_REDIR` names a QEMU (i386 or x86_64) built with `--enable-usb-redir`, and otherwise reports these tests as skipped.
 
+## Waits of the disk drivers
+
+`wait_done()` in `blk/drivers/blk_drv.h` is the only wait for a disk. A driver passes what "done" and "acknowledge the interrupt" mean for its device.
+
+- The limit is 20 s by the clock (`kIoTimeoutMs`), as a drive may take 10 to 15 s to spin up. Counts of looks or of interrupts say nothing
+  about time: other devices on the line use them up. Resets have the limits of their specification, such as `CAP.TO` of NVMe.
+- `kIrqWait` that blocks returns `kErrAgain`; only the repeated call tells whether the interrupt or the time ended it. After four requests in
+  a row without their interrupt the driver polls every millisecond.
+- While it waits, the driver says that it works (`usr::still_working()`), so clients go on waiting, for 30 s in all.
+- A request ends only with its own completion: the command identifier of NVMe, the used index that reaches the available one of VirtIO, the tag of
+  USB mass storage, the ORB address of SBP-2.
+- After the limit the driver resets the device before it returns, since only that ends the DMA into the buffers. The request fails. A device
+  that does not come back is off: its requests fail at once.
+
+`blk-srv` keeps a page that the disk refuses in its cache and answers a sync (a read of length 0, or a write to `/dev/blk0.ctl`) with
+`kErrIo`. `ext2-srv` does the same with its blocks, and `fsync()` returns `EIO`. `fs-srv` still hands out zeros for a sector that it cannot read.
+
+`scripts/test-nvme.cc` and `scripts/test-virtio-blk.cc` run the drivers on the host against a device that answers late, out of order or never, with a
+clock of their own (`scripts/fake-kernel.h`). `/ext2/bin/bench_disk` reads and writes a known pattern from several processes; to see late
+answers, slow the disk of QEMU down once it is loaded (`block_set_io_throttle`).
+
 ## 3. Planned Next Step: Scoped Per-Device Hardware Capabilities
 To move device register I/O completely out of the HAL into standalone user-space PCI drivers (`virtio-blk-drv`, `virtio-net-drv`, `e1000-drv`, `fb-drv`):
 1. `kMapMmio` — map only a bound device's BAR physical range (uncached/device memory) into the driver's address space.
