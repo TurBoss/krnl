@@ -137,7 +137,7 @@ struct CgOptions {
     bool gs_strip = false;        // a triangle strip, with or without adjacency, is drawn with this GS
     bool gs_polygon = false;      // and is a triangle of a quad or polygon
     uint32_t max_grfs = 0;        // when set, values use only this many GRFs after the payload (tests spilling)
-    // FS on Gfx6 and Gfx12: samples per pixel and their positions in it; per_sample: shaded one by one even if the shader does not ask
+    // FS: samples per pixel and their positions in it; per_sample: shaded one by one even if the shader does not ask
     uint32_t samples = 1;
     const float (*sample_pos)[2] = nullptr;
     bool per_sample = false;

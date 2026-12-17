@@ -599,7 +599,7 @@ The same backend compiles for Haswell; `Gen` holds the differences. Facts follow
 - **Timestamps** (`PipeQueryType::kTimestamp`): `PIPE_CONTROL` stores the time stamp counter after all commands before it,
   scaled to nanoseconds. libvk uses the query for `vkCmdWriteTimestamp` and reports `timestampValidBits` from
   `PipeCaps::timer_bits`, with 0 and no time where a pipe has no timer.
-- **Sample shading** (`kPipeFeat2SampleShading`, Vulkan `sampleRateShading`; Gfx12 only so far): a program runs once per
+- **Sample shading** (`kPipeFeat2SampleShading`, Vulkan `sampleRateShading`; here Gfx12): a program runs once per
   sample when the shader reads `Sem::kSampleId` or `kSamplePos` or has `Io::sample` inputs (`shader::per_sample`), or when
   `min_shading` of `kPipeSetSamples` asks for more than one invocation per pixel, which then is one per sample. Programs that
   depend on the sample count are variants (`VarKey::samples`).

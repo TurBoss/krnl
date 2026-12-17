@@ -596,13 +596,15 @@ bool emit_pixel(Device& d, Batch& b, const DrawSetup& s, const StageState& st, c
     wm.LineStippleEnable = s.rs.flags & abi::kPipeRsLineStipple, wm.PolygonStippleEnable = s.rs.flags & abi::kPipeRsPolyStipple;
     wm.PixelShaderUsesSourceDepth = fs.src_depth, wm.PixelShaderUsesSourceW = fs.src_w;
     wm.PixelShaderComputedDepthMode = fs.writes_depth ? T3DSTATE_WM::PSCDEPTH_ON : T3DSTATE_WM::PSCDEPTH_OFF;
-    wm.PixelShaderKillsPixel = fs.kills || a2c;
+    wm.PixelShaderKillsPixel = fs.kills || a2c || fs.sample_mask;
+    wm.PixelShaderUsesInputCoverageMask = fs.sample_mask_in;
+    if (fs.per_sample) wm.PositionZWInterpolationMode = T3DSTATE_WM::INTERP_SAMPLE;
     wm.ThreadDispatchEnable = writable || fs.writes_depth || wm.PixelShaderKillsPixel || fs.stores;
     wm.PSUAVonly = fs.stores && !writable && !fs.writes_depth;
     wm.EarlyDepthStencilControl = fs.early_tests ? T3DSTATE_WM::EDSC_PREPS : fs.stores ? T3DSTATE_WM::EDSC_PSEXEC : T3DSTATE_WM::EDSC_NORMAL;
     if (s.samples > 1) {
         if (s.rs.flags & abi::kPipeRsMultisample) wm.MultisampleRasterizationMode = T3DSTATE_WM::MSRASTMODE_ON_PATTERN;
-        wm.MultisampleDispatchMode = T3DSTATE_WM::MSDISPMODE_PERPIXEL;
+        wm.MultisampleDispatchMode = fs.per_sample ? T3DSTATE_WM::MSDISPMODE_PERSAMPLE : T3DSTATE_WM::MSDISPMODE_PERPIXEL;
     }
     put_cmd(b, wm);
 
@@ -615,7 +617,12 @@ bool emit_pixel(Device& d, Batch& b, const DrawSetup& s, const StageState& st, c
     x.PushConstantEnable = fs.push_regs > 0, x.AttributeEnable = fs.fs_inputs.size() > 0, x.PSAccessesUAV = fs.stores;
     x.DualSourceBlendEnable = fs.dual_source && s.nrt && s.blend[0].enable && s.blend[0].dual_source();
     x._8PixelDispatchEnable = true, x.DispatchGRFStartRegisterForConstantSetupData0 = fs.grf_start;
-    if (fs.simd16) { // beside SIMD8 the 16 pixel kernel is number 2
+    x.oMaskPresenttoRenderTarget = fs.sample_mask;
+    if (fs.pos_offset) x.PositionXYOffsetSelect = T3DSTATE_PS::POSOFFSET_SAMPLE;
+    if (fs.per_sample && fs.simd16) { // only one width can be dispatched per sample
+        x._8PixelDispatchEnable = false, x._16PixelDispatchEnable = true;
+        x.KernelStartPointer0 = s.fs->ksp + fs.simd16, x.DispatchGRFStartRegisterForConstantSetupData0 = fs.grf_start16;
+    } else if (fs.simd16) { // beside SIMD8 the 16 pixel kernel is number 2
         x._16PixelDispatchEnable = true, x.KernelStartPointer2 = s.fs->ksp + fs.simd16;
         x.DispatchGRFStartRegisterForConstantSetupData2 = fs.grf_start16;
     }

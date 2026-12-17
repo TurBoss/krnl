@@ -219,13 +219,13 @@ Opnd Isel::slot_numbers() {
     return t;
 }
 
-// Four bits for each subspan from g1.0 on. Gfx6: subspans hold consecutive samples, from the pair in bits 8:6 of g0.0 on
+// Four bits for each subspan from g1.0 on. Before Gfx8 subspans hold consecutive samples, from the pair in g0.0 on
 Opnd Isel::sample_id() {
-    if (g.verx10 < 70) {
+    if (g.verx10 < 80) {
         const Opnd id = vtmp(Type::kUD), first = vtmp(Type::kUD);
         emit(Op::kShr, id, slot_numbers(), imm(2, Type::kUW));
-        if (wr > 1) return id; // a thread has all four
-        emit(Op::kAnd, first, Opnd{scalar(grf(0, Type::kUD)), kNoV}, imm(7u << 6, Type::kUD));
+        if (wr > 1 && o.samples <= 4) return id; // a thread has them all
+        emit(Op::kAnd, first, Opnd{scalar(grf(0, Type::kUD)), kNoV}, imm((g.verx10 < 70 ? 7u : 3u) << 6, Type::kUD));
         emit(Op::kShr, first, first, imm(5, Type::kUD));
         emit(Op::kOr, id, id, first);
         return id;
@@ -241,7 +241,7 @@ void Isel::sample_offsets(Opnd xy[2]) {
     for (uint32_t k = 0; k < 2; ++k) {
         const Opnd i = vtmp(Type::kUD);
         xy[k] = vtmp(Type::kF);
-        if (g.verx10 < 70) // a source of two register results spans two registers
+        if (g.verx10 < 80) // a source of two register results spans two registers
             for (uint32_t h = 0; h < wr; ++h) width(emit(Op::kMov, part(i, h), Opnd{region(grf(pos_reg, Type::kUB, 16 * h + k), 16, 8, 2), kNoV}), 8, 8 * h);
         else emit(Op::kMov, i, Opnd{region(grf(pos_reg, Type::kUB, k), 16, 8, 2), kNoV});
         emit(Op::kMov, xy[k], i);
@@ -249,7 +249,8 @@ void Isel::sample_offsets(Opnd xy[2]) {
     }
 }
 
-// Barycentrics for interpolate() without a pixel interpolator: i/w, j/w and 1/w are linear in the window
+// Barycentrics for interpolate() without a pixel interpolator, and of the centroid before Gfx8. i/w, j/w and 1/w are linear
+// in the window.
 void Isel::bary_at(const S::Inst& x, bool np, Opnd xy[2]) {
     const uint32_t mode = (np ? kNonPerspPixel : kPerspPixel) + (p.per_sample ? 2 : 0);
     const auto load = [&](uint32_t k, uint32_t from, Opnd to) {
@@ -336,7 +337,7 @@ void Isel::interpolate(const S::Inst& x) {
     Opnd bx[2], by[2];
     if (own) {
         // nothing to ask for
-    } else if (g.verx10 < 70) {
+    } else if (g.verx10 < 70 || (g.verx10 < 80 && x.op == S::Op::kInterpC)) {
         Opnd xy[2];
         bary_at(x, np, xy);
         for (uint32_t h = 0; h < wr; ++h) bx[h] = part(xy[0], h), by[h] = part(xy[1], h);
@@ -464,7 +465,7 @@ const char* Isel::prologue() {
 
     // FS: g0, g1, barycentrics (x, y GRFs per 8 pixels, in mode order), source depth / W, sample positions, coverage masks,
     // push constants, setup data
-    bool fragcoord = false, sample_input = false, unlit = false;
+    bool fragcoord = false, unlit = false;
     p.per_sample = o.samples > 1 && (o.per_sample || S::per_sample(m));
     if (g.verx10 < 70) // the payload has the coverage of a pixel only as its samples, one by one
         for (const S::Io& io : m.inputs)
@@ -481,7 +482,6 @@ const char* Isel::prologue() {
         }
         if (io.sem == S::Sem::kFrontFace || io.sem == S::Sem::kLayer || io.sem == S::Sem::kViewport) continue;
         if (io.sem == S::Sem::kSampleId || io.sem == S::Sem::kSamplePos || io.sem == S::Sem::kSampleMask) {
-            sample_input = true;
             p.pos_offset |= io.sem == S::Sem::kSamplePos, p.sample_mask_in |= io.sem == S::Sem::kSampleMask;
             continue;
         }
@@ -495,9 +495,8 @@ const char* Isel::prologue() {
     }
     for (const S::Inst& x : m.code) {
         if (!S::is_interp(x.op) || mode[x.src[0].index] == ~0u) continue;
-        sample_input = true;
         const bool np = m.inputs[x.src[0].index].interp == S::Interp::kNoPerspective;
-        if (g.verx10 < 70) {
+        if (g.verx10 < 70 || (g.verx10 < 80 && x.op == S::Op::kInterpC)) {
             const uint32_t base = np ? kNonPerspPixel : kPerspPixel;
             p.bary_mask |= 1u << (base + (p.per_sample ? 2 : 0));
             if (x.op != S::Op::kInterpC) p.src_w |= !np, p.pos_offset = true;
@@ -506,7 +505,6 @@ const char* Isel::prologue() {
             p.bary_mask |= 1u << (np ? kNonPerspCentroid : kPerspCentroid);
         }
     }
-    if ((sample_input || p.per_sample) && g.verx10 != 120 && g.verx10 != 60) return "sample shading on this hardware generation";
     p.pos_offset = p.per_sample && (p.pos_offset || fragcoord);
     if (p.fs_inputs.failed()) return "out of memory";
     if (p.fs_inputs.size() > kSwizAttrs)
@@ -1275,7 +1273,7 @@ void Isel::rt_writes() {
         if (io.sem == S::Sem::kColor && io.index < 8) color[io.index] = i;
         else if (io.sem == S::Sem::kDepth) depth_out = m.early_depth ? kNone : i; // without effect after the test
         else if (io.sem == S::Sem::kColor1) src1 = i;
-        else if (io.sem == S::Sem::kSampleMask && (g.verx10 == 120 || g.verx10 == 60)) omask = i;
+        else if (io.sem == S::Sem::kSampleMask) omask = i;
         else return fail("unsupported fragment output");
     }
     if (m.color0_all && color[0] != kNone)

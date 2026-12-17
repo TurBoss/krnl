@@ -170,6 +170,14 @@ per command. Larger payloads corrupted terminal text on HD 3000. Wider rows use 
 - Multisampling has 4 and 8 samples. Colour samples are array slices, depth and stencil samples are interleaved. There is
   no compression (MCS, HiZ). The PRM forbids signed integer targets with several samples when a channel is masked. The
   driver does not handle that case, and it was not tested.
+- 16 viewports with scissors, chosen by the last stage before the rasterizer. The index and the layer are in the vertex
+  header whatever stage wrote it (PRM: the GS unit reads them "even if disabled"), so vertex shaders choose them, too.
+- Cull distances have a mask of their own in `3DSTATE_CLIP`, with the clip distances eight in all.
+- Sample shading (PRM, `MSDISPMODE_PERSAMPLE`): subspans of a thread hold consecutive samples, from the pair in bits 7:6
+  of g0.0 on, so the number of a sample follows from its slot. Only one of the SIMD8 and SIMD16 programs may run. The
+  coverage of the pixel is in the payload, a sample mask goes with the colours in either width, and the pixel interpolator
+  gives the barycentrics for `interpolateAtSample()` and `interpolateAtOffset()`, as on Gfx12. Those of the centroid are
+  not valid for unlit pixels, which take the pixel centre.
 - There is no viewport extents test before Gen8. The scissor rectangle is always on and cut at the viewport, as drawing
   inside the guardband would reach the pixels around it.
 - Tiled copies of textures and targets come from the pool. When it is full and no copy can go, they use system memory
