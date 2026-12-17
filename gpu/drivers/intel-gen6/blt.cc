@@ -29,7 +29,7 @@ uint64_t end_byte(const Surf& s, uint32_t w, uint32_t h, uint32_t bytes) {
 bool rect_ok(const Device& d, const Surf& s, uint32_t w, uint32_t h, uint32_t bytes) {
     return w && h && (bytes == 1 || bytes == 2 || bytes == 4) && !(s.off % bytes) && !(s.pitch & 3) && s.pitch <= kMaxPitch &&
            uint64_t{s.x} + w <= kMaxPos && uint64_t{s.y} + h <= kMaxPos && (uint64_t{s.x} + w) * bytes <= s.pitch &&
-           end_byte(s, w, h, bytes) <= d.vram_bytes;
+           pool_has(d, first_byte(s, bytes), end_byte(s, w, h, bytes) - first_byte(s, bytes));
 }
 
 void emit_rect(Engine& e, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
@@ -157,7 +157,7 @@ bool read_rect_hook(FbDev* self, uint64_t vram_off, uint32_t level_off, uint32_t
     Device& d = dev(self);
     const Surf s{uint64_t{vram_off} + level_off, pitch, x, y};
     const uint32_t row = (w * 4 + 63) & ~63u;
-    if (!rect_ok(d, s, w, h, 4) || row > kMaxPitch || uint64_t{w} * h < kMinTexels ||
+    if (s.off >= d.vram_bytes || !rect_ok(d, s, w, h, 4) || row > kMaxPitch || uint64_t{w} * h < kMinTexels ||
         (d.r3d && !before_cpu_access(d, rows(s, h), false))) return false;
     if (!d.readback && !sysmem_alloc(d, d.readback, kReadbackBytes)) return false;
     const auto most = static_cast<uint32_t>(d.readback.size) / row;
@@ -281,7 +281,7 @@ bool blt_init(Device& d) {
 }
 
 bool blt_copy_linear(Device& d, uint64_t dst, uint64_t src, uint64_t bytes) {
-    if (dst > d.vram_bytes || bytes > d.vram_bytes - dst || src > d.vram_bytes || bytes > d.vram_bytes - src) return false;
+    if (!pool_has(d, dst, bytes) || !pool_has(d, src, bytes)) return false;
     constexpr uint32_t kRow = 16384, kRowsPerCopy = 16384;
     if (d.bcs && d.bcs->ok && (dst >= src + bytes || src >= dst + bytes) && !((dst | src | bytes) & 3)) {
         uint64_t at = 0;
@@ -294,11 +294,12 @@ bool blt_copy_linear(Device& d, uint64_t dst, uint64_t src, uint64_t bytes) {
         if (at == bytes) return true;
     }
     if (!gpu_idle(d)) return false;
-    volatile uint8_t* p = d.aperture;
+    volatile uint8_t* to = pool_cpu(d, dst);
+    const volatile uint8_t* from = pool_cpu(d, src);
     if (dst < src)
-        for (uint64_t i = 0; i < bytes; ++i) p[dst + i] = p[src + i];
+        for (uint64_t i = 0; i < bytes; ++i) to[i] = from[i];
     else
-        for (uint64_t i = bytes; i--;) p[dst + i] = p[src + i];
+        for (uint64_t i = bytes; i--;) to[i] = from[i];
     return true;
 }
 

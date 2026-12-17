@@ -2,7 +2,8 @@
 
 Status: decided as the direction of the project (2026-12-17): avoid expensive copies and double shadow copies wherever possible,
 in the long run zero copy, with DMA straight from and to the pages of programs, which the GPU reaches through its page tables. It
-applies to all GPU drivers, old and new. The kernel part of step 1 is in main, the rest is not built yet.
+applies to all GPU drivers, old and new. Steps 0 and 1 are done. Step 2 is built in gpu-srv, for intel-gen6 and the software pipe;
+libvk does not use it yet.
 "To check" marks what has not been verified in our code, in Linux or on hardware.
 
 ## Today
@@ -37,7 +38,7 @@ Memory that the program and the GPU both use, with no copy, or with one copy tha
 
 | Driver | Way to system memory | Today | Usable for |
 |---|---|---|---|
-| intel-gen6 | global GTT, any page below 2^40 (2^39 on Haswell), cached entries see the CPU cache | own pages only | 1, 2, 3 |
+| intel-gen6 | global GTT, any page below 2^40 (2^39 on Haswell), cached entries see the CPU cache | shared buffers | 1, 2, 3 |
 | intel-xe | page tables, 4 KiB pages over PCIe, snooped | BOs in system memory (`hw_sys_take`), each below 4 GiB | 1, 2, 3 |
 | amd-gcn | GART, 4 KiB pages below 2^40, snooped; at most 8 times the size of the video memory | BOs in system memory (`hw_sys_take`) | 1, 2, 3 |
 | nv-tesla | page tables of the channel, 4 KiB pages, snooped | own staging memory, one page table of 32 MiB | 1, 2, 3 |
@@ -84,7 +85,7 @@ table of the CPU cannot be shared. Memory has to be present while the GPU uses i
 
 ## Shared buffers
 
-The interface of step 2 (`include/abi/drm.h`, `gpu/drivers/fb_drv.h`). Declared, not implemented yet.
+The interface of step 2 (`include/abi/drm.h`, `gpu/drivers/fb_drv.h`), built in `gpu/gpu-srv/shared_buf.h`.
 
 **Create.** `kGemCreate` with `kGemFlagBuffer | kGemFlagShm` and `width` bytes. The client may ask for it when `DrmResp::caps` of
 `kGetResources` has `kDrmCapShmBuffer`.
@@ -115,14 +116,16 @@ of the client. The order of the first and the last does not matter.
 - When gpu-srv ends, the kernel holds the pages until the next driver has stopped the GPU, if the driver has asked for that with
   `kDevMapPciDmaKeep` (see Rules). This covers every object whose bus addresses gpu-srv has asked for, also while a client has it
   mapped: `release_task_shm()` moves the reference of gpu-srv, and the client only has one of its own. An object without that
-  request is freed, and the GPU cannot know it. Read in the code; tasktest has no case with a client yet.
+  request is freed, and the GPU cannot know it. tasktest has a client with such a mapping when the driver ends or is killed.
 
 **Limits.** Both end in `kErrNoMem`, and gpu-srv checks both before it creates the object.
 - All clients: `sys_limit`, half of the RAM, is one budget for shared buffers and `hw_sys_take` together. `sys_used` is the only count
   of it. gpu-srv adds the shared buffers, the driver what `hw_sys_take` holds, its own uses included, and both compare with it.
 - amd-gcn and intel-xe count in a `sys_bytes` of their own today. Each changes to `sys_used` in the commit that adds its
   `hw_sys_map`; before that the driver has no shared buffers that could be missing in its count.
-- One client: a quarter of the RAM in shared buffers, counted by gpu-srv alone.
+- A driver whose page table reaches less than that sets `sys_reach`, and `sys_limit` is at most this. On intel-gen6 it is three
+  quarters of the global GTT behind the aperture; the rest is for the driver.
+- One client: half of `sys_limit` in shared buffers, at most a quarter of the RAM, counted by gpu-srv alone.
 - Bytes count until gpu-srv has let go of the pages, not only until `kGemClose`. Whole pages count.
 
 **Who may map it.** gpu-srv creates the object (`kShmCreate` with `kShmDmaPages`) and grants it to one client, the one that sent
@@ -167,6 +170,52 @@ of the client. The order of the first and the last does not matter.
 - **Caches.** Where the GPU does not see the CPU cache, the driver has no `hw_sys_map`, and nothing is shared.
   The caches of the GPU itself are flushed between batches: it may miss what the CPU writes during one, which GL and Vulkan allow.
 
+## Measured
+
+Microseconds for one transfer, until the GPU is done. The program checks the data of every transfer. Median over at least 500 ms per line,
+from `xferbench -t 500`.
+
+**Without shared buffers.** Surface Pro 3 (Haswell GT3, 8 GiB), kernel ada2b6fe, gpu-srv, libGL and libvk of 7b491ed7.
+The CPU ran at 759 MHz before and at 759 to 1700 MHz after the series. 64 copies of 4 KiB, a line for the speed of the CPU alone, took
+6 us at the start, 8 us before the Vulkan half and 9 us at the end: the later lines are slower for this reason, too.
+
+| Path | 4 KiB | 64 KiB | 1 MiB | 16 MiB | 64 MiB | CPU time at 16 MiB: program, gpu-srv |
+|---|---|---|---|---|---|---|
+| `glBufferData` | 62 | 98 | 810 | 13704 | 53286 | 7297, 6757 |
+| `glBufferSubData`, buffer in use | 88 | 124 | 854 | 14027 | 53856 | 7222, 6667 |
+| 16 writes of 4 KiB into a buffer of this size, a draw after each | 528 | 539 | 539 | 550 | 551 | 341, 441 |
+| `glTexImage2D` RGBA | 62 | 84 | 582 | 9641 | 37699 | 4038, 5577 |
+| `glTexImage2D` RGB | 66 | 144 | 1175 | 18322 | 71568 | 10370, 9630 |
+| `glReadPixels` RGBA | 17 | 67 | 851 | 15376 | 58578 | 2941, 14118 |
+| `glGetBufferSubData` | 13 | 47 | 670 | 12178 | 47641 | 6341, 5854 |
+| Vulkan, mapped memory, 4 KiB changed | 53 | 68 | 280 | 4079 | 13535 | 4062, 39 |
+| Vulkan, mapped memory, all written | 53 | 139 | 1689 | 31830 | 132072 | 15625, 15625 |
+| Vulkan, staging buffer to image | 46 | 128 | 1823 | 32032 | 132342 | 18125, 14375 |
+| Vulkan, read back | 40 | 97 | 1379 | 24159 | 95631 | 15714, 9048 |
+
+- A draw that the program waits for takes 31 us without any data. This is the floor of each line for small sizes.
+- From 1 MiB on it is the CPU that copies, at 1.2 to 1.8 GB/s in libGL and 0.5 GB/s in libvk, which also compares and copies its shadow.
+
+**With a shared buffer**, same machine, kernel and gpu-srv. `shmbuf speed` writes every texel with the CPU and has the GPU copy them into an
+image, then has the GPU copy them back and reads every texel. The staging lines of `xferbench` ran directly after it. Both programs do not
+fill and check the data in the same way, so this shows the order of magnitude, not an exact factor.
+
+| Size | Staging buffer of libvk to image | Shared buffer to image | Image to shared buffer, read |
+|---|---|---|---|
+| 4 KiB | 53 | 33 | 33 |
+| 64 KiB | 127 | 37 | 41 |
+| 256 KiB | 439 | 81 | 97 |
+| 1 MiB | 1929 | 273 | 362 |
+| 4 MiB | 7846 | 1155 | 1423 |
+| 16 MiB | 28478 | 5201 | 5508 |
+
+- The CPU and the GPU share a limit for heat. Under load for minutes the clock drops, so a series needs pauses, and the speed of the CPU
+  with it. `/dev/cpupower` shows the clock.
+- Stores by a compute shader against draws, for small writes into buffers in use: draws are faster above 1 KiB on Gen7.5 and above 2 KiB
+  on Gen6 (`HwCaps::max_store`).
+- One small part that the driver refused used to send a whole read through the uncached window: Vulkan needed 8070 us to read back
+  256 KiB. Since fec643a8 only that part goes there, and it takes 378 us.
+
 ## Steps
 
 Each step can be merged on its own and is measured against step 0.
@@ -189,6 +238,10 @@ Each step can be merged on its own and is measured against step 0.
 
 ## Open
 
+- **The kernel ends a request after 5 s** (`kIpcReplyTimeoutTicks`). gpu-srv serves other clients between the pieces of a long copy, but
+  the client that copies still waits in one request. A copy that takes longer is reported as failed although it goes on.
+- **A client cannot ask how much it may share.** It only finds out by `kErrNoMem`. libvk is to report a quarter of the RAM as the
+  size of its heap, which is too much where `sys_reach` is the limit: 640 MiB on a Haswell with 8 GiB.
 - Vertex data in system memory over PCIe is slower for the GPU than video memory. Cards with their own memory should keep
   static buffers there and use shared memory for data that changes. Step 0 has to show where the limit is.
 - Whether the driver of a card may read pages that the program is writing at the same time without harm: the result may be
