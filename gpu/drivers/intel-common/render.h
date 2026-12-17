@@ -118,6 +118,7 @@ struct HwSurf {
     uint64_t bytes = 0;                  // extent in memory of multisampled and buffer surfaces
     bool tiled_y = false, integer = false, local = false;
     bool w_tiled = false;                // stencil before Gen12
+    bool tiled_x = false;                // colour buffers of gen6 for the screen
     bool mip_rows = false;               // Gen7: layers are apart as if each had mip levels
     uint8_t swizzle[4] = {4, 5, 6, 7};   // SCS_RED .. SCS_ALPHA
     bool bound() const { return pitch || bytes; } // the pool may start at address 0
@@ -432,6 +433,9 @@ HwSurf rt_surf(const Device& d, const gpu::pipe::Surface& s); // linear view
 bool color_target(Device& d, const gpu::pipe::Surface& s, bool discard, HwSurf& out);
 // Colour surface for a read: the Y-tiled copy while it is current
 bool color_source(Device& d, const gpu::pipe::Surface& s, HwSurf& out);
+// render_pipe.cc: the same for buffers in the driver's layout as well (Surface::tiling), which are used as they are
+bool draw_target(Device& d, const gpu::pipe::Surface& s, bool discard, HwSurf& out);
+bool read_source(Device& d, const gpu::pipe::Surface& s, HwSurf& out);
 // Y-tiled copy that is newer than the linear surface at vram; null if the linear texels are current
 Shadow* tiled_newer(Device& d, uint64_t vram, uint32_t pitch, uint32_t bytes);
 bool vram_reclaim(Device& d); // gives a surface copy's memory back to gpu-srv

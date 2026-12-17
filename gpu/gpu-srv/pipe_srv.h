@@ -9,7 +9,7 @@
 
 namespace gpusrv {
 
-// A GEM object as the pipeline sees it. cpu is always valid; vram only when in_vram.
+// A GEM object as the pipeline sees it. cpu is null for a tiled one (color_view.h) and else always valid; vram only when in_vram.
 struct BoView {
     uint8_t* cpu = nullptr;
     uint64_t vram = 0;
@@ -19,6 +19,8 @@ struct BoView {
     uint8_t tex_fmt = 0;
     abi::Fmt2d fmt = abi::Fmt2d::kNative; // format as a 2D surface; kNative: not one
     gpu::pipe::Texture tex; // typed textures (fmt != kNone)
+    fb::ColorSurf color;    // plain colour buffers in the driver's layout
+    bool tiled() const { return color.tiling != 0; }
 };
 
 // Implemented by the server core (BO table owner).
