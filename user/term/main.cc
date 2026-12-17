@@ -53,7 +53,6 @@ constexpr uint32_t kBlankCell = 0xffffu; // past the atlas: background only
 bool load_psf1_font(abi::IoRing& ring) {
     static constexpr const char* kPaths[] = {
         "/ext2/etc/font8x16.psf",
-        "/fs/etc/font8x16.psf",
         "/boot/font8x16.psf",
     };
     static uint8_t fbuf[4100];

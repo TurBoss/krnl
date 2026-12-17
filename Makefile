@@ -244,7 +244,6 @@ USER_ELFS := \
 	$(USER_DIR)/init.elf \
 	$(USER_DIR)/cons-srv.elf \
 	$(USER_DIR)/blk-srv.elf \
-	$(USER_DIR)/fs-srv.elf \
 	$(USER_DIR)/net-srv.elf \
 	$(USER_DIR)/tmpfs-srv.elf \
 	$(USER_DIR)/usb-srv.elf \
@@ -435,11 +434,10 @@ endif
 IMAGE_DIR := build/$(ARCH)/image
 EXT2_SIZE_MIB := 12
 $(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS) $(BENCH_ELFS)
-	@rm -rf $(IMAGE_DIR)/rootfs $(IMAGE_DIR)/ext2root $(IMAGE_DIR)/ext2.img
-	@mkdir -p $(dir $@) $(IMAGE_DIR)/rootfs/etc $(IMAGE_DIR)/ext2root/etc $(IMAGE_DIR)/ext2root/tmp $(IMAGE_DIR)/ext2root/bin $(IMAGE_DIR)/ext2root/drv
-	@printf 'Welcome to krnl planB USTAR FS!\n' > $(IMAGE_DIR)/rootfs/etc/motd
-	@tar --format=ustar -C $(IMAGE_DIR)/rootfs -cf $@ etc/motd
+	@rm -rf $@ $(IMAGE_DIR)/ext2root $(IMAGE_DIR)/ext2.img
+	@mkdir -p $(dir $@) $(IMAGE_DIR)/ext2root/etc $(IMAGE_DIR)/ext2root/tmp $(IMAGE_DIR)/ext2root/bin $(IMAGE_DIR)/ext2root/drv $(IMAGE_DIR)/ext2root/var/log
 	@truncate -s $$((1 + $(EXT2_SIZE_MIB)))M $@
+	@printf 'Welcome to krnl planB ext2!\n' > $(IMAGE_DIR)/ext2root/etc/motd
 	@printf 'hello from real Linux ext2!' > $(IMAGE_DIR)/ext2root/etc/hello.txt
 	@printf 'krnl\n' > $(IMAGE_DIR)/ext2root/etc/hostname
 	@seq 1 100000 > $(IMAGE_DIR)/ext2root/etc/seq.txt
@@ -467,7 +465,7 @@ $(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS) $(BENCH_ELFS)
 	@cp assets/font8x8.psf $(IMAGE_DIR)/ext2root/etc/font8x8.psf
 	@/sbin/mke2fs -q -t ext2 -b 1024 -O none,filetype -F -d $(IMAGE_DIR)/ext2root $(IMAGE_DIR)/ext2.img $(EXT2_SIZE_MIB)M
 	@dd if=$(IMAGE_DIR)/ext2.img of=$@ bs=512 seek=2048 conv=notrunc status=none
-	@python3 -c 'import struct; f=open("$@","r+b"); f.seek(446); p1=struct.pack("<BBBBBBBBII",0,0,0,0,0x7f,0,0,0,64,1984); p2=struct.pack("<BBBBBBBBII",0,0,0,0,0x83,0,0,0,2048,2048 * $(EXT2_SIZE_MIB)); f.write(p1+p2+bytes(32)+b"\x55\xaa"); f.close()'
+	@python3 -c 'import struct; f=open("$@","r+b"); f.seek(446); p2=struct.pack("<BBBBBBBBII",0,0,0,0,0x83,0,0,0,2048,2048 * $(EXT2_SIZE_MIB)); f.write(bytes(16)+p2+bytes(32)+b"\x55\xaa"); f.close()'
 
 LIBUSR_OBJS := \
 	$(USER_DIR)/libusr_mem.o \
@@ -732,11 +730,6 @@ $(USER_DIR)/blk-srv.elf: blk/blk-srv/main.cc blk/blk-srv/partitions.h $(USER_DIR
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c blk/blk-srv/main.cc -o $(USER_DIR)/blk-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/blk-srv.o $(USER_DIR)/blk_partitions.o $(BLK_DRV_OBJS) $(USER_LIB)
 
-$(USER_DIR)/fs-srv.elf: fs/fs-srv/main.cc user/common/open_files.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h $(USER_LIB) $(USER_LD)
-	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -c fs/fs-srv/main.cc -o $(USER_DIR)/fs-srv.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/fs-srv.o $(USER_LIB)
-
 # Network drivers: net/drivers/<name>/driver.cc
 NET_DRVS := ether-ipc virtio-net e1000 e100 pcnet32 rtl8111 rtl8139 3c90x via-rhine sungem tg3 $(USB_NET_DRVS)
 NET_DRV_OBJS := $(USER_DIR)/net_nic.o $(USER_DIR)/net_probe.o $(USER_DIR)/net_usb-net.o $(NET_DRVS:%=$(USER_DIR)/net_%.o) $(USB_CLIENT_OBJS)
@@ -787,9 +780,10 @@ pxe-stage: all $(EXT2_BIN_ELFS)
 	@mkdir -p build/pxe
 	@cp -f build/x86_64-efi/esp/EFI/BOOT/BOOTX64.EFI build/pxe/BOOTX64.EFI 2>/dev/null || true
 	@printf 'pxe-tftp-ok\n' > build/pxe/pxe.txt
-	@rm -rf build/pxe-ext2 && mkdir -p build/pxe-ext2/etc build/pxe-ext2/bin build/pxe-ext2/drv
+	@rm -rf build/pxe-ext2 && mkdir -p build/pxe-ext2/etc build/pxe-ext2/bin build/pxe-ext2/drv build/pxe-ext2/tmp build/pxe-ext2/var/log
 	@printf 'hello from real Linux ext2!' > build/pxe-ext2/etc/hello.txt
 	@printf 'tftp-diskless-ok\n' > build/pxe-ext2/etc/pxe.txt
+	@printf 'Welcome to krnl planB ext2!\n' > build/pxe-ext2/etc/motd
 	@cp $(USER_DIR)/ext2_cat.elf build/pxe-ext2/bin/cat
 	@cp $(USER_DIR)/ext2_ls.elf build/pxe-ext2/bin/ls
 	@cp $(USER_DIR)/ext2_ps.elf build/pxe-ext2/bin/ps

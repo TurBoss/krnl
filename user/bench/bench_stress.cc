@@ -149,9 +149,9 @@ int worker_vfs_churn(uint32_t round) {
         if (readfile(AT_FDCWD, "/tmp/note", buf, sizeof(buf) - 1, 0) <= 0) return 53;
     }
 
-    // Also churn an ext2 temp file under /fs/tmp if mounted and writable.
+    // Also churn an ext2 temp file under /ext2/tmp if mounted and writable.
     char path[48]{};
-    snprintf(path, sizeof(path), "/fs/tmp/s_%u_%d", round, static_cast<int>(getpid()));
+    snprintf(path, sizeof(path), "/ext2/tmp/s_%u_%d", round, static_cast<int>(getpid()));
     if (writefile(AT_FDCWD, path, note, strlen(note), 0) >= 0) {
         memset(buf, 0, sizeof(buf));
         const ssize_t rn = readfile(AT_FDCWD, path, buf, sizeof(buf) - 1, 0);

@@ -119,8 +119,8 @@ Severity: **C** = critical (reachable from an unprivileged task), **H** = high,
 - `handle_prefix_meta_op` (unlink/stat/mkdir, `kern/main.cc:1338`) and
   `handle_rename` (`kern/main.cc:1413`) ignore binds, whiteouts and
   `private_ns`; unlink/stat/mkdir also ignore cwd.
-- Absolute paths are not normalized (`kern/main.cc:1126`): `/fs/./x` escapes a
-  whiteout on `/fs/x`; `..` components are passed to servers.
+- Absolute paths are not normalized (`kern/main.cc:1126`): `/ext2/./x` escapes a
+  whiteout on `/ext2/x`; `..` components are passed to servers.
 
 ### H4. Open mode bypass via resubmission
 - Blocked `kOpen` completes on resubmit with the *new* SQE's `op_flags`

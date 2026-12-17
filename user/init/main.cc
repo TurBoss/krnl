@@ -9,6 +9,7 @@ namespace {
 
 constexpr int kMaxRingRetries = 2000;
 constexpr uint32_t kMaxCrashRestarts = 5;
+constexpr size_t kCoreSvcs = 4;
 
 int32_t ring_call_retry(abi::IoRing& ring, const abi::Sqe& sq, int max_tries = kMaxRingRetries) {
     int32_t r = abi::kErrAgain;
@@ -123,8 +124,8 @@ bool stop_service(abi::IoRing& ring, const char* name, int32_t pid) {
     return ended();
 }
 
-void supervise_core_svcs(abi::IoRing& ring, ManagedSvc svcs[5], uint32_t& restarts) {
-    for (size_t i = 0; i < 5; ++i) {
+void supervise_core_svcs(abi::IoRing& ring, ManagedSvc svcs[kCoreSvcs], uint32_t& restarts) {
+    for (size_t i = 0; i < kCoreSvcs; ++i) {
         if (svcs[i].pid <= 0 || svcs[i].exited_clean || svcs[i].gave_up) continue;
         // Non-blocking WNOHANG poll (op_flags = 1) to check if the server has exited.
         const int32_t w = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait,
@@ -132,7 +133,7 @@ void supervise_core_svcs(abi::IoRing& ring, ManagedSvc svcs[5], uint32_t& restar
                                                              0, 0, 1u, 33));
         if (w == abi::kErrAgain || w < 0) continue;
         if (w == 0) {
-            // Clean exit (e.g. fs-srv on a diskless system without /dev/blk0): do not respawn.
+            // Clean exit: do not respawn.
             svcs[i].pid = -1;
             svcs[i].exited_clean = true;
             continue;
@@ -194,10 +195,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     abi::IoRing ring;
     usr::ring_init(ring);
 
-    ManagedSvc svcs[5] = {
+    ManagedSvc svcs[kCoreSvcs] = {
         {"cons-srv",  abi::kCapConsole | abi::kCapServer, -1},
         {"blk-srv",   abi::kCapBlk | abi::kCapServer,     -1},
-        {"fs-srv",    abi::kCapServer,                    -1},
         {"net-srv",   abi::kCapNet | abi::kCapServer,     -1},
         {"tmpfs-srv", abi::kCapServer,                    -1},
     };
@@ -226,17 +226,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     svcs[0].pid = spawn_with_caps(ring, svcs[0].name, svcs[0].caps, abi::kSpawnServer);
     // Further spawn messages share the UART with the console startup banner.
     if (svcs[0].pid >= 0) wait_for_service(ring, "/dev/cons");
-    for (size_t i = 1; i < 4; ++i) {
+    for (size_t i = 1; i < kCoreSvcs; ++i) {
         svcs[i].pid = spawn_with_caps(ring, svcs[i].name, svcs[i].caps, abi::kSpawnServer);
-    }
-
-    // 2. On SMP, Core 1 already runs tmpfs-srv (#5); on UP, spawn tmpfs-srv (#5) here.
-    const int32_t probe = usr::p9_open(ring, "/tmp/note", abi::kOpenRead);
-    if (probe >= 0) {
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(probe), 0, 0, 0, 11));
-        svcs[4].pid = 5;
-    } else {
-        svcs[4].pid = spawn_with_caps(ring, svcs[4].name, svcs[4].caps, abi::kSpawnServer);
     }
 
 #if defined(KRNL_GUI) || defined(KRNL_INTERACTIVE)
@@ -253,14 +244,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     ManagedSvc& usb = daemons[14];
     if (file_contains(ring, "/dev/pci", "cls=0c:03")) usb.pid = spawn_with_caps(ring, usb.name, usb.caps, abi::kSpawnServer);
 
-#if defined(KRNL_GUI) || defined(KRNL_INTERACTIVE)
     daemons[3].pid = spawn_with_caps(ring, daemons[3].name, daemons[3].caps, abi::kSpawnServer);
     // ext2-srv serves /ext2 once mounted; a diskless boot gets an empty in-memory volume.
     if (daemons[3].pid >= 0) wait_for_service(ring, "/ext2", daemons[3].pid);
-#else
-    // The headless shell reads /fs/ls immediately.
-    if (svcs[2].pid >= 0) wait_for_service(ring, "/fs/ls", svcs[2].pid);
-#endif
 
     // 3. Serve /proc/svc for live service inspection and supervised restarts. Early requests wait for the loop below.
     static constexpr char kSvcPath[] = "/proc/svc";
@@ -338,7 +324,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
             supervise_daemon(ring, daemons[2], restarts);
             size_t pos = 0;
-            for (size_t i = 0; i < 5; ++i) {
+            for (size_t i = 0; i < kCoreSvcs; ++i) {
                 if (i > 0 && pos + 1 < sizeof(reply_buf)) reply_buf[pos++] = ' ';
                 pos = usr::append_str(reply_buf, pos, svcs[i].name);
                 pos = usr::append_str(reply_buf, pos, ":#");
@@ -424,7 +410,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             bool failed = false;
             if (starts_with(cmd, "restart ")) {
                 const char* target = cmd + 8;
-                for (size_t i = 0; i < 5; ++i) {
+                for (size_t i = 0; i < kCoreSvcs; ++i) {
                     if (str_eq(svcs[i].name, target)) {
                         if (svcs[i].crash_count >= kMaxCrashRestarts) {
                             sleep_ms(ring, 500u);

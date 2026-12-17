@@ -78,18 +78,18 @@ test_arch() {
         "\[kern\] krnl booting on" \
         "\[kern\] spawned task #0 \(init\)" \
         "\[kern\] spawned task #1 \(cons-srv\)" \
-        "\[kern\] spawned task #4 \(net-srv\)" \
-        "\[kern\] spawned task #5 \(tmpfs-srv\)" \
+        "\[kern\] spawned task #3 \(net-srv\)" \
+        "\[kern\] spawned task #4 \(tmpfs-srv\)" \
         "\[kern\] spawned task #[78] \(sh\)" \
         "\[cons-srv\] driving UART directly from U-mode \(zero-copy SHM \+ IRQ delegated, /dev/ttyS0\.\.\)" \
         '\[sh\] \$ ls' \
-        '\[sh\] boot/ dev/ etc/ fs/ net/ proc/ srv/ tmp/' \
+        '\[sh\] boot/ dev/ etc/ ext2/ net/ proc/ srv/ tmp/' \
         '\[sh\] \$ mounts' \
         'cons-srv /dev/cons devfs rw 0 0' \
         'proc /proc procfs ro 0 0' \
         '\[sh\] \$ cat /dev/bus' \
         '\[sh\] cons\(kind=' \
-        '\[sh\] \$ cat /etc/motd' \
+        '\[sh\] \$ cat /ext2/etc/motd' \
         '\[sh\] \$ cat /proc/version' \
         '\[sh\] \$ cat /tmp/note' \
         '\[sh\] hello from planB tmpfs!' \
@@ -115,19 +115,12 @@ test_arch() {
         '\[sh\] persistent-disk-ok' \
         '\[sh\] mv OK' \
         '\[sh\] line1\+line2' \
-        '\[sh\] sectors=[0-9]+/1920 inodes=[0-9]+/128' \
         '\[sh\] beta-block-data' \
         '\[sh\] vfs_unlink OK \(alpha=ENOENT\)' \
-        '\[sh\] \$ fstest' \
-        '\[sh\] kpfs_v3 OK \(dir=2 big=1200B/3blk hits=[1-9]' \
-        '\[sh\] \$ ls /fs' \
-        'sub/' \
-        '\[sh\] \$ ls /fs/sub' \
-        '\[sh\] big' \
         '\[sh\] \$ exectest' \
         '\[sh\] elf_exec OK \(bytes=[0-9]+, exit=0\)' \
         '\[sh\] cp OK \(bytes=[0-9]+\)' \
-        '\[sh\] disk_exec OK \(/fs/bin/hello, bytes=[0-9]+, exit=0' \
+        '\[sh\] disk_exec OK \(/ext2/tmp/bin/hello, bytes=[0-9]+, exit=0' \
         '\[sh\] pipeline_out=lines=1 words=[0-9]+ bytes=[0-9]+' \
         '\[sh\] \$ smptest' \
         '\[sh\] smp_spawn OK \(tid=[0-9]+, exit=0\)' \
@@ -142,17 +135,13 @@ test_arch() {
         'thread [0-9]+: breakpoint at 0x[0-9a-f]+ main\+0x[08]' \
         'process [0-9]+ ended, code 0' \
         '\[sh\] thread_futex OK \(threads=2 counter=40 wake=2\)' \
-        '\[sh\] srv_mount OK \(srv=fs,tmpfs mount_read=OK umount=ENOENT\)' \
-        '\[sh\] fs_stat OK \(mode=0755 size=18 lsl=-rwxr-xr-x\)' \
-        '\[sh\] kpfs_v5 OK \(inodes=15/64\)' \
-        '\[sh\] uid_perm OK \(uid=1000 secret=EPERM persist_ro=OK persist_wr=EPERM\)' \
-        '\[sh\] klog_syslog OK \(klog=OK syslog=/fs/var/syslog exit=0\)' \
+        '\[sh\] srv_mount OK \(srv=ext2,tmpfs mount_read=OK umount=ENOENT\)' \
+        '\[sh\] klog_syslog OK \(klog=OK syslog=/ext2/var/log/syslog exit=0\)' \
         '\[sh\] rtc_alarm OK \(date=20[0-9]{2}-[0-9]{2}-[0-9]{2} alarm_exit=142\)' \
         '\[sh\] fork_exec OK \(fork_pipe=OK exec_exit=0\)' \
         '\[sh\] cow_fork OK \(faults=[2-9][0-9]* exit=0\)' \
         '\[sh\] sig_handler OK \(usr1=OK alrm=OK ign=OK exit=0\)' \
-        '\[sh\] sh_script OK \(var=hello-rc-ok chain=OK if=OK for=abc rc=/fs/etc/rc\)' \
-        '\[sh\] fs_sym_lock OK \(symlink=OK rmdir=ENOTEMPTY/ok flock=EAGAIN/sh2\)' \
+        '\[sh\] sh_script OK \(var=hello-rc-ok chain=OK if=OK for=abc rc=/ext2/tmp/rc\)' \
         '\[sh\] multiuser_svc OK \(login=guest/root svc_start=OK svc_stop=OK\)' \
         '\[sh\] nc_stream OK \(rx=NC-OK:part1-part2-END exit=0\)' \
         '\[sh\] mmap_shared OK \(shared_fork=OK boot_elf=OK fs_mmap=OK\)' \
@@ -163,7 +152,6 @@ test_arch() {
         '\[sh\] dyn_args OK \(argc=24 exit=0\)' \
         '\[sh\] sched_prio OK \(prio=OK aff=OK exit=0\)' \
         '\[sh\] ns_scale OK \(unshare=OK whiteout=OK shm16k=OK exit=0\)' \
-        '\[sh\] rootfs_kpfs6 OK \(sectors=1920 inodes=128 sync=OK pie_disk_exec=0\)' \
         '\[sh\] net2_rng OK \(backlog=2 dhcp=OK urandom=OK\)' \
         '\[sh\] posix_libc OK \(fork_pipe=OK malloc=OK snprintf=OK urandom=OK exit=0\)' \
         '\[sh\] ext2_rw OK \(host_read=OK mkdir=OK write_read=OK unlink=OK rename=OK indirect_exec=0 mbr=OK bin_exec=OK\)' \
@@ -174,17 +162,17 @@ test_arch() {
         '\[sh\] pipeline_out=last-line-ok' \
         '\[sh\] \$ captest' \
         '\[sh\] cap_attenuate OK \(sandbox child: dev=EPERM spawn=EPERM bind=EPERM\)' \
-        '\[sh\] stat /fs/sub kind=2 size=0' \
+        '\[sh\] stat /ext2/etc kind=2' \
         '\[sh\] reap_stress OK \(reaped=12, unmap=OK\)' \
         '\[sh\] pipeline_out=MULTI-PROC-PIPE!' \
         '\[sh\] PIPE-TO-FILE' \
         '\[sh\] bg pid=[0-9]+' \
         '\[sh\] wait pid=[0-9]+ exit=0' \
         '\[sh\] wait pid=[0-9]+ exit=1' \
-        'PATH=/ext2/bin:/fs/bin:/boot:/nfs/[a-z0-9_]+/bin:/nfs/bin' \
-        '\[kern\] killed task #5 \(tmpfs-srv\)' \
+        'PATH=/ext2/bin:/boot:/nfs/[a-z0-9_]+/bin:/nfs/bin' \
+        '\[kern\] killed task #4 \(tmpfs-srv\)' \
         '\[sh\] server_descriptors OK' \
-        '\[sh\] server_restart OK \(killed=#5, dead=ENOENT, respawned=#[0-9]+, read=OK\)' \
+        '\[sh\] server_restart OK \(killed=#4, dead=ENOENT, respawned=#[0-9]+, read=OK\)' \
         "\[kern\] user fault isolated! killing task #$tmpfs_pid \(tmpfs-srv\)" \
         "\[sh\] watchdog OK \(crashed=#$tmpfs_pid exit=[12][0-9][0-9] respawned=#[0-9]+ io=OK\)" \
         '\[sh\] uptime_ms=[0-9]+ ticks=[0-9]+' \
@@ -192,11 +180,11 @@ test_arch() {
         '\[sh\] pid=[78] name=sh state=R core=[0-9]+ pages=[0-9]+ caps=0x[0-9a-f]+' \
         '\[sh\] 0:svc\(/dev/cons\) 1:ticks' \
         '#[78]:sh\(R,c=[0-9]+,t=[0-9]+,sw=[0-9]+,pg=[0-9]+,fds=[0-9]+\)' \
-        '\[sh\] cap_audit OK \(init=0xff cons=0x3 blk=0x6 fs=0x2 net=0xa sh=0x70\)' \
-        '\[sh\] cons-srv:#1 blk-srv:#2 fs-srv:#3 net-srv:#4 tmpfs-srv:#5 restarts=0' \
+        '\[sh\] cap_audit OK \(init=0xff cons=0x3 blk=0x6 net=0xa sh=0x70\)' \
+        '\[sh\] cons-srv:#1 blk-srv:#2 net-srv:#3 tmpfs-srv:#4 restarts=0' \
         '\[sh\] svc_mgr OK \(/proc/svc restarts=1\)' \
         '\[sh\] tty_sigint OK \(edit=ac raw=OK sigint_exit=130\)' \
-        '^\[sh\] \$ env' '^PATH=/ext2/bin:/fs/bin:/boot' '^TMPDIR=/ext2/tmp' '^USER=krnl' \
+        '^\[sh\] \$ env' '^PATH=/ext2/bin:/boot' '^TMPDIR=/ext2/tmp' '^USER=krnl' \
         '\[sh\] pipeline_out=hello-grep-ok' \
         '\[sh\] pipeline_out=first-line' \
         '\[sh\] pipeline_out=(00000000  )?6b 72 6e 6c' \
@@ -205,9 +193,9 @@ test_arch() {
         '\[sh\] ps mounts args argv env cwd meminfo shm top uptime cpuinfo cputopo cmdline version rtc perf loadavg limits svc 0/ ' \
         '\[sh\] .*ticks time bus klog rtc pci acpi dt isa null zero urandom power' \
         '\[sh\] cd: /nonexistent: no such directory' \
-        '\[sh\] cd: /fs/persist: not a directory' \
-        '\[sh\] \$ cd /fs' \
-        '\[sh\] /fs$' \
+        '\[sh\] cd: /ext2/persist: not a directory' \
+        '\[sh\] \$ cd /ext2' \
+        '\[sh\] /ext2$' \
         '\[sh\] \$ cat persist' \
         '\[sh\] free_pages=[0-9]+ total_pages=[0-9]+ shm_active=[0-9]+ c1_cache=[0-9]+ tasks=[0-9]+' \
         '\[sh\] shm_refcount OK \(id=[0-9]+ unmap=OK\)' \
@@ -240,14 +228,8 @@ test_arch() {
     fi
 
     if [[ "${arch}" == "riscv64" || "${arch}" == "aarch64" || "${arch}" == "x86" || "${arch}" == "x86_64" ]]; then
-        if ! grep -Eq "\[sh\] Welcome to krnl planB USTAR FS!" <<<"${out}"; then
-            echo "FAIL (${arch}): missing sh cat /etc/motd output"
-            echo "--- Full output ---"
-            echo "${out}"
-            exit 1
-        fi
-        if ! grep -Eq "\[sh\] etc/motd" <<<"${out}"; then
-            echo "FAIL (${arch}): missing sh ls multi-file output"
+        if ! grep -Eq "\[sh\] Welcome to krnl planB ext2!" <<<"${out}"; then
+            echo "FAIL (${arch}): missing sh cat /ext2/etc/motd output"
             echo "--- Full output ---"
             echo "${out}"
             exit 1
@@ -581,7 +563,7 @@ usb_out="$(timeout 60 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M
     -device "$hc",id=usb $opts \
     -kernel build/x86-pc-bios/krnl.elf < /dev/null 2>&1 || true)"
 for pat in \
-    '\[kern\] spawned task #6 \(usb-srv\)' \
+    '\[kern\] spawned task #5 \(usb-srv\)' \
     'blk-srv /dev/blk1 devfs' \
     'eth0 wired mac 52:54:00:12:34:56 driver usb-ecm usb [0-9]+ .*up link' \
     '\[sh\] 10\.0\.2\.2 icmp_echo_reply seq=1 ok' \

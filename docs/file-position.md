@@ -35,13 +35,13 @@ A file system registers with `kServeFiles`. It then gets
   whatever `file_offset` is. Appends of several open files do not overwrite each other. A `write()` of more than
   2 KiB is several requests, between which others can append.
 
-- `kFtruncate` for files opened for writing (`/fs`, `/ext2`, `/fat`, `/host`, `/nfs`).
+- `kFtruncate` for files opened for writing (`/ext2`, `/fat`, `/host`, `/nfs`).
 
-`filetest` checks all this on `/fs` and `/ext2/tmp`, `filetest --directory DIR` on any other file system. `/fat` and
+`filetest` checks all this on `/ext2/tmp`, `filetest --directory DIR` on any other file system. `/fat` and
 `/host` need `echo start fat-srv > /proc/svc` or `p9-srv` before.
 
 A file that is deleted or replaced stays for those who have it open and is free after the last close. `/ext2` puts it
-into the orphan list of the super block, `/fs` marks its inode, so that the next mount releases it if the machine
+into the orphan list of the super block, so that the next mount releases it if the machine
 stopped before. On `/fat` its clusters stay allocated in that case. If a process ends while a server still opens a file
 for it, the kernel closes that file when the answer comes. `filetest --hold FILE...` deletes files it has open and
 waits, to test this.

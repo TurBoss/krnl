@@ -2711,10 +2711,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     auto ensure_cursor_asset = [&]() -> bool {
                         if (cur_asset_tried) return cur_asset_len > 0;
                         cur_asset_tried = true;
-                        static constexpr const char* kPaths[3] = {
-                            "/ext2/etc/cursor.cur", "/fs/etc/cursor.cur", "/boot/cursor.cur",
+                        static constexpr const char* kPaths[2] = {
+                            "/ext2/etc/cursor.cur", "/boot/cursor.cur",
                         };
-                        for (size_t i = 0; i < 3; ++i) {
+                        for (size_t i = 0; i < 2; ++i) {
                             const int32_t cfd = usr::p9_open(ring, kPaths[i], abi::kOpenRead);
                             if (cfd >= 0) {
                                 const int32_t cn = usr::p9_read(ring, cfd, reinterpret_cast<char*>(cur_asset), sizeof(cur_asset));

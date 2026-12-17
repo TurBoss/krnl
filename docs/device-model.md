@@ -112,8 +112,8 @@ Frames leave at once while fewer than two transfers are under way. Behind those 
   that does not come back is off: its requests fail at once.
 
 `blk-srv` keeps a page that the disk refuses in its cache and answers a sync (a read of length 0, or a write to `/dev/blk0.ctl`) with
-`kErrIo`. `ext2-srv` does the same with its blocks, and `fsync()` returns `EIO`. `fs-srv` still hands out zeros for a sector that it cannot read. It keeps `/fs` in fixed sectors of `/dev/blk0` and only
-serves it when the disk starts with the USTAR archive of a krnl image; on any other disk it ends without writing.
+`kErrIo`. `ext2-srv` does the same with its blocks, and `fsync()` returns `EIO`. No server writes to fixed raw sectors of a disk: file systems are found
+through the partition table (ext2 on `/dev/blk0p2`), so disks of other systems keep their data.
 
 `ext2-srv` mounts an ext2, ext3 or ext4 volume without writing to it. It stays read only, with the reason in the kernel log ("[ext2]
 mounted read only: ..."), if its journal has to be replayed, if it was not unmounted cleanly, or if it has features that writes would

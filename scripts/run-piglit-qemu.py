@@ -95,9 +95,8 @@ def build_piglit_disk(krnl_root, piglit_src, piglit_bin_dir, shader_tests, disk_
                 f.seek(2048 * 512)
                 shutil.copyfileobj(ef, f)
             f.seek(446)
-            p1 = struct.pack("<BBBBBBBBII", 0, 0, 0, 0, 0x7F, 0, 0, 0, 64, 1984)
             p2 = struct.pack("<BBBBBBBBII", 0, 0, 0, 0, 0x83, 0, 0, 0, 2048, 2048 * size_mib)
-            f.write(p1 + p2 + bytes(32) + b"\x55\xaa")
+            f.write(bytes(16) + p2 + bytes(32) + b"\x55\xaa")
 
     return bins, copied_shaders
 
