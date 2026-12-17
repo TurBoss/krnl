@@ -72,8 +72,16 @@ coordinates from 8 on. Cards with shaders never see this state, libGL generates 
 | cards with the triangle commands only, software displays | vertex work in libGL, triangle commands | plain buffers, and a copy for the pipe |
 
 `old_3d()` tells the last row, `hw_fixed()` the one before, `has_glsl()` whether there are shaders. Software displays stay
-there for speed: in QEMU with KVM glgears runs at 667 frames per second with the triangle commands and at 159 through the
-software pipe. Step 5 needs an answer to that.
+there for speed until step 5 is decided:
+
+| QEMU with KVM, 1280x800, three runs each | triangle commands | software pipe |
+|---|---|---|
+| glgears | 612 to 630 fps | 376 to 393 fps (159 before spans and vectors) |
+| glgears --stress 4 | 297 to 305 fps | 201 to 207 fps (112 before) |
+| gldemo 200, GLSL in both cases | | 0.8 s (1.5 s before) |
+
+The two do not draw the same: the triangle commands have 16 bits of depth, no stencil, colours without perspective and
+texture coordinates that are exact every 16 pixels only.
 
 On fixed-function cards:
 
@@ -85,6 +93,14 @@ On fixed-function cards:
 - A window draw to the front and back buffer runs twice, as the cards have one colour target.
 - `PipeCaps::target_align` is the granularity of the width of render targets. Renderbuffers get columns beside the image, a
   texture of another width is rendered through a copy.
+
+## Software pipe
+
+`raster()` walks rows of 2x2 quads between the edges of a triangle. `quad()` does the early tests and collects quads of the
+same triangle, `flush()` interpolates and shades up to `kGroups` of them in one run of the interpreter, `output()` does
+the late tests and writes. A fragment program that only copies inputs is not interpreted. Constant inputs are set once
+per triangle. Vectors are those of the compiler (`core/shader/vec.h`), so 32-bit and big-endian targets build the same
+code, and the result does not depend on how many quads run together.
 
 ## Shared T&L layer (`gpu/drivers/common/`)
 
