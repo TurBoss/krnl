@@ -1503,8 +1503,8 @@ uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t m
         t[1] = abi::cpu_to_le32(static_cast<uint32_t>((base256 >> 32) & 0xFFu) |
                                 ((tf.data_fmt & 0x3Fu) << 20) |
                                 ((tf.num_fmt & 0xFu) << 26));
-        t[2] = abi::cpu_to_le32(((tb.tex.width - 1u) & 0x3FFFu) |
-                                (((tb.tex.height - 1u) & 0x3FFFu) << 14));
+        t[2] = abi::cpu_to_le32(((tb.tex.width - 1u) & 0x3FFFu) | (((tb.tex.height - 1u) & 0x3FFFu) << 14) |
+                                4u << 28); // PERF_MOD 4, radeonsi's value
         t[3] = abi::cpu_to_le32(static_cast<uint32_t>(s0) |
                                 (static_cast<uint32_t>(s1) << 3) |
                                 (static_cast<uint32_t>(s2) << 6) |
