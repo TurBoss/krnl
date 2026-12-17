@@ -543,9 +543,28 @@ verified.
 - **Exec mask:** the fragment shader saves the starting pixels as the live mask before
   s_wqm adds the helper lanes, and restores it before the exports, as LLVM and ACO do: helper
   lanes never export with VM set.
+- **Smooth lines** (core/util/prim_aa.h, shared with nv-tesla): the rasterizer's smooth lines do not
+  cover pixels as GL says. Line lists, strips and loops get a line geometry shader per VS (keyed by
+  flat outputs and provoking vertex) that makes a quad per segment, and the FS coverage variant
+  (line_aa_fs). line_aa_params() goes into GS buffer 0 and the variant's buffer. For the quads,
+  hardware stipple, culling, offset and two-sided colour are off. A GS was chosen over a VS-only
+  expansion (stream output, then 4 or 6 vertices per segment read back from the buffer). Emulator
+  wave steps per 64 segments with 3 VS outputs, measured for the GS path: about 760 (ES 2 x 36,
+  GS 570, copy 4 x 30). For the VS-only path, estimated from the measured parts (segment setup
+  about 160 steps, one corner about 100): about 1080 with quads and 1590 with triangles, because
+  every vertex repeats the setup. The VS-only path also needs a second pass, a buffer sized by
+  the draw, and a vertex count the CPU knows.
+- **Smooth points:** point sprites with the FS variant point_aa_fs. It weights alpha by
+  clamp(size / 2 - distance, 0, 1), with the size taken from the PointCoord derivative. This covers
+  point lists, and polygons drawn as points on both sides.
+- With multisampling, smoothing is ignored (GL 4.6 sections 14.4.3, 14.5.4).
 - **Refused, named:**
-  - "smooth points";
-  - "smooth lines".
+  - "smooth points" (polygons with one face filled and the other drawn as points);
+  - "smooth lines" (polygons drawn as lines);
+  - "stippled smooth line strips" (the stipple runs on across segments);
+  - "smooth lines after a geometry or tessellation shader", "smooth points after a geometry or
+    tessellation shader";
+  - "smooth lines with stream output", "smooth lines in several viewports".
 
 ## Render targets and colour exports
 
