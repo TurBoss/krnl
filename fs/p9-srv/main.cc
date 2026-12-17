@@ -83,6 +83,7 @@ static_assert(sizeof(VirtioP9Dma) == 16384);
 constexpr uint8_t kP9Tlopen   = 12;
 constexpr uint8_t kP9Tlcreate = 14;
 constexpr uint8_t kP9Tgetattr = 24;
+constexpr uint8_t kP9Tsetattr = 26;
 constexpr uint8_t kP9Treaddir = 40;
 constexpr uint8_t kP9Tmkdir   = 72;
 constexpr uint8_t kP9Trenameat= 74;
@@ -161,23 +162,20 @@ struct VirtioP9Dev {
         p9_mb();
         w16(notify, 0u);
 
-        bool done = false;
-        for (uint32_t spins = 0; spins < 500000u; ++spins) {
+        // The host may take any time, and its late answer would be taken for that of the next request.
+        for (uint32_t spins = 1; abi::le16_to_cpu(*reinterpret_cast<volatile uint16_t*>(&dma->used.idx)) == last_used; ++spins) {
+            if ((spins & 0x3FFu) == 0u) {
+                const bool yield = spins < 500000u;
+                usr::ring_call(*ring, usr::make_sqe(yield ? abi::OpCode::kYield : abi::OpCode::kSleep, 0, 0, 0, yield ? 0u : 1u, 290));
+                if (!yield) spins = 500000u | 0x3FFu;
+            }
             p9_mb();
-            if (abi::le16_to_cpu(*reinterpret_cast<volatile uint16_t*>(&dma->used.idx)) != last_used) {
-                last_used = static_cast<uint16_t>(last_used + 1u);
-                done = true;
-                break;
-            }
-            if ((spins & 0x3FFu) == 0x3FFu) {
-                usr::ring_call(*ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 290));
-            }
         }
-        if (!done) return false;
+        ++last_used;
         p9_mb();
         const uint32_t rlen = rd_le32(dma->resp + 0);
         const uint8_t  rty  = dma->resp[4];
-        if (rlen < 7u || rlen > sizeof(dma->resp)) return false;
+        if (rlen < 7u || rlen > sizeof(dma->resp) || rd_le16(dma->resp + 5) != tag) return false;
         *out_type = rty;
         *out_len  = rlen;
         return (rty == static_cast<uint8_t>(type + 1u));
@@ -224,6 +222,16 @@ struct VirtioP9Dev {
             return false;
         }
         return true;
+    }
+
+    bool p9_set_size(uint32_t fid, uint32_t size) {
+        constexpr uint32_t kLen = 67u; // fid[4] valid[4] mode[4] uid[4] gid[4] size[8] and four times
+        for (uint32_t i = 7; i < kLen; ++i) dma->req[i] = 0;
+        wr_le32(dma->req + 7, fid);
+        wr_le32(dma->req + 11, 1u << 3); // the size only
+        wr_le64(dma->req + 27, size);
+        uint8_t rt = 0; uint32_t rl = 0;
+        return rpc(kP9Tsetattr, kLen, &rt, &rl);
     }
 
     bool p9_getattr(uint32_t fid, uint32_t* mode_out, uint64_t* size_out, uint64_t* blocks_out) {
@@ -637,6 +645,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 if ((msg.reserved & abi::kIpcFlagAppend) && !dev.p9_getattr(p9_fid, nullptr, &at, nullptr)) reply_status = abi::kErrIo;
                 else reply_status = dev.p9_write(p9_fid, at, static_cast<uint32_t>(wlen), src);
             }
+        } else if (op == static_cast<uint32_t>(abi::OpCode::kFtruncate)) {
+            if (!g_fids.open(msg.fid)) reply_status = abi::kErrBadFd;
+            else if (const OpenFid& f = g_fids[msg.fid - 1u]; f.is_dir || !dev.p9_set_size(f.p9_fid, msg.file_offset)) reply_status = abi::kErrInval;
         } else if (op == static_cast<uint32_t>(abi::OpCode::kClose)) {
             const uint32_t fid = msg.fid;
             if (g_fids.open(fid)) {

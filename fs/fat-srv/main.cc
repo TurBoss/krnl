@@ -116,7 +116,7 @@ bool make_short_name(const char* name, size_t len, uint32_t uniq_num, uint8_t ou
 
 struct DirEntryLoc {
     uint32_t dir_clus;
-    uint32_t entry_sec;
+    uint32_t entry_sec; // 0 once deleted, entry_off then is a number of its own
     uint32_t entry_off;
     uint32_t first_clus;
     uint32_t size;
@@ -335,7 +335,7 @@ struct Fat32Fs {
     void free_chain(uint32_t start_clus) {
         uint32_t c = start_clus;
         uint32_t guard = 0;
-        while (c >= 2u && c < max_clus && guard++ < 65536u) {
+        while (c >= 2u && c < max_clus && guard++ < max_clus) {
             const uint32_t next = fat_get(c);
             fat_set(c, 0u);
             if (next >= kFatEoc || next < 2u) break;
@@ -680,19 +680,49 @@ struct Fat32Fs {
         return pos;
     }
 
-    // Another open file may have changed the size or begun the chain.
-    void refresh_entry(DirEntryLoc& loc) {
-        size_t slot = 0;
-        const uint8_t* p = sec_get(loc.entry_sec, &slot);
-        if (!p || p[loc.entry_off] == 0xE5u) return;
-        const uint8_t* e = p + loc.entry_off;
-        const uint32_t first = static_cast<uint32_t>(rd_le16(e + 20)) << 16 | rd_le16(e + 26);
-        if (loc.first_clus >= 2u && first != loc.first_clus) return;
-        loc.first_clus = first;
-        loc.size = rd_le32(e + 28);
+    // The cluster of byte `at`, 0 without one. `grow` makes the chain long enough.
+    uint32_t cluster_at(DirEntryLoc& loc, uint32_t at, bool grow) {
+        if (loc.first_clus < 2u && (!grow || (loc.first_clus = alloc_cluster()) == 0u)) return 0;
+        uint32_t c = loc.first_clus;
+        for (uint32_t left = at / clus_size; left > 0; --left) {
+            uint32_t next = fat_get(c);
+            if (next < 2u || next >= max_clus) {
+                if (!grow || (next = alloc_cluster()) == 0u || !fat_set(c, next)) return 0;
+            }
+            c = next;
+        }
+        return c;
+    }
+
+    // What lies behind the old end reads as zeros, what lies behind the new one is free again.
+    bool resize(DirEntryLoc& loc, uint32_t size) {
+        while (loc.size < size) {
+            const uint32_t c = cluster_at(loc, loc.size, true), in = loc.size % clus_size;
+            size_t slot = 0;
+            uint8_t* p = c != 0u ? sec_get(clus_to_sec(c) + in / 512u, &slot) : nullptr;
+            if (!p) return false;
+            uint32_t n = 512u - in % 512u;
+            if (n > size - loc.size) n = size - loc.size;
+            for (uint32_t i = 0; i < n; ++i) p[in % 512u + i] = 0;
+            cache_dirty[slot] = true;
+            loc.size += n;
+        }
+        if (size == 0u) {
+            if (loc.first_clus >= 2u) free_chain(loc.first_clus);
+            loc.first_clus = 0;
+        } else if (const uint32_t last = cluster_at(loc, size - 1u, false); last != 0u) {
+            const uint32_t next = fat_get(last);
+            if (next >= 2u && next < max_clus) {
+                fat_set(last, 0x0FFFFFFFu);
+                free_chain(next);
+            }
+        }
+        loc.size = size;
+        return true;
     }
 
     bool update_entry(const DirEntryLoc& loc, uint16_t fat_date = 0, uint16_t fat_time = 0) {
+        if (loc.entry_sec == 0u) return true;
         size_t slot = 0;
         uint8_t* p = sec_get(loc.entry_sec, &slot);
         if (!p) return false;
@@ -761,6 +791,45 @@ constexpr uint32_t kCtlFid = 0x7FFFFFFFu; // above all open files
 usr::OpenFiles<OpenFid> g_fids;
 usr::ClientChains g_chains;
 
+// Whether `file` is open. With `now`, all its open files get that location, size and chain.
+bool find_open(const DirEntryLoc& file, const DirEntryLoc* now = nullptr) {
+    const uint32_t sec = file.entry_sec, off = file.entry_off; // file may be one of them
+    const DirEntryLoc to = now ? *now : DirEntryLoc{};
+    bool found = false;
+    for (size_t i = 0; i < g_fids.size(); ++i) {
+        OpenFid& f = g_fids[i];
+        if (!f.used || f.is_root || f.loc.entry_sec != sec || f.loc.entry_off != off) continue;
+        if (now) f.loc = to;
+        found = true;
+    }
+    return found;
+}
+
+// The clusters of a file that is still open are free after its last close.
+void remove_file(Fat32Fs& fs, const DirEntryLoc& file) {
+    static uint32_t deleted = 0;
+    DirEntryLoc gone = file;
+    gone.entry_sec = 0;
+    gone.entry_off = ++deleted;
+    fs.dir_mark_deleted(file);
+    if (!find_open(file, &gone) && file.first_clus >= 2u) fs.free_chain(file.first_clus);
+}
+
+void close_file(Fat32Fs& fs, uint32_t fid) {
+    if (!g_fids.open(fid)) return;
+    const OpenFid f = g_fids[fid - 1u];
+    g_fids.close(fid);
+    if (!f.is_root && f.loc.entry_sec == 0u && f.loc.first_clus >= 2u && !find_open(f.loc)) fs.free_chain(f.loc.first_clus);
+}
+
+// Stores a changed size or chain, with the time of the change.
+void store_entry(Fat32Fs& fs, abi::IoRing& ring, const DirEntryLoc& loc) {
+    uint16_t fdate = 0, ftime = 0;
+    read_rtc_fat_datetime(ring, &fdate, &ftime);
+    fs.update_entry(loc, fdate, ftime);
+    find_open(loc, &loc);
+}
+
 } // namespace
 
 extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
@@ -820,7 +889,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         } else if (ch && ch->err < 0) {
             if (op == static_cast<uint32_t>(abi::OpCode::kClose) && use_last_fid &&
                 g_fids.open(ch->fid)) {
-                g_fids.close(ch->fid);
+                close_file(fs, ch->fid);
                 ch->fid = 0;
             }
             reply_status = ch->err;
@@ -858,12 +927,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     if (!is_root && (loc.attr & kAttrDir) == 0 &&
                         (msg.file_offset & abi::kOpenWrite) != 0 &&
                         (msg.file_offset & abi::kOpenTrunc) != 0) {
-                        if (loc.first_clus >= 2u) fs.free_chain(loc.first_clus);
-                        loc.first_clus = 0;
-                        loc.size = 0;
-                        uint16_t fdate = 0, ftime = 0;
-                        read_rtc_fat_datetime(ring, &fdate, &ftime);
-                        fs.update_entry(loc, fdate, ftime);
+                        fs.resize(loc, 0);
+                        store_entry(fs, ring, loc);
                     }
                     const int32_t slot = g_fids.free_slot();
                     if (slot < 0) {
@@ -911,7 +976,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         }
                         reply_status = static_cast<int32_t>(n);
                     } else {
-                        fs.refresh_entry(f.loc);
                         const uint32_t foff = msg.file_offset;
                         size_t to_read = (foff < f.loc.size) ? (f.loc.size - foff) : 0u;
                         if (to_read > msg.len) to_read = msg.len;
@@ -980,25 +1044,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     wlen = sizeof(msg.data);
                 }
                 OpenFid& f = g_fids[fid - 1];
-                fs.refresh_entry(f.loc);
                 const uint32_t foff = (msg.reserved & abi::kIpcFlagAppend) ? f.loc.size : msg.file_offset;
-                if (wlen > 0 && f.loc.first_clus < 2u) {
-                    f.loc.first_clus = fs.alloc_cluster();
-                    if (f.loc.first_clus < 2u) { reply_status = abi::kErrNoMem; goto send_reply; }
+                if (wlen > UINT32_MAX - foff) wlen = UINT32_MAX - foff; // the largest file
+                uint32_t cur_clus = 0;
+                if (wlen > 0 && ((foff > f.loc.size && !fs.resize(f.loc, foff)) || (cur_clus = fs.cluster_at(f.loc, foff, true)) == 0u)) {
+                    store_entry(fs, ring, f.loc);
+                    reply_status = abi::kErrNoMem;
+                    goto send_reply;
                 }
-                uint32_t cur_clus = f.loc.first_clus;
-                uint32_t need_clus = foff / fs.clus_size;
                 uint32_t in_clus = foff % fs.clus_size;
-                while (need_clus > 0 && cur_clus >= 2u && cur_clus < fs.max_clus) {
-                    uint32_t next = fs.fat_get(cur_clus);
-                    if (next >= kFatEoc || next < 2u) {
-                        next = fs.alloc_cluster();
-                        if (next == 0) { reply_status = abi::kErrNoMem; goto send_reply; }
-                        fs.fat_set(cur_clus, next);
-                    }
-                    cur_clus = next;
-                    --need_clus;
-                }
                 size_t written = 0;
                 while (written < wlen && cur_clus >= 2u && cur_clus < fs.max_clus) {
                     const uint32_t sec_idx = in_clus / 512u;
@@ -1026,14 +1080,26 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 if (foff + static_cast<uint32_t>(written) > f.loc.size) {
                     f.loc.size = foff + static_cast<uint32_t>(written);
                 }
-                uint16_t fdate = 0, ftime = 0;
-                read_rtc_fat_datetime(ring, &fdate, &ftime);
-                fs.update_entry(f.loc, fdate, ftime);
+                store_entry(fs, ring, f.loc);
+                if (written > 0) reply_status = abi::kErrOk;
                 if (reply_status == abi::kErrOk) reply_status = static_cast<int32_t>(written);
+            }
+        } else if (op == static_cast<uint32_t>(abi::OpCode::kFtruncate)) {
+            if (!g_fids.open(msg.fid) || !g_fids[msg.fid - 1u].writable) {
+                reply_status = abi::kErrBadFd;
+            } else if (OpenFid& f = g_fids[msg.fid - 1u]; f.is_root || (f.loc.attr & kAttrDir) != 0) {
+                reply_status = abi::kErrInval;
+            } else {
+                const uint32_t before = f.loc.size;
+                if (!fs.resize(f.loc, msg.file_offset)) {
+                    fs.resize(f.loc, before);
+                    reply_status = abi::kErrNoMem;
+                }
+                store_entry(fs, ring, f.loc);
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kClose)) {
             const uint32_t fid = msg.fid;
-            g_fids.close(fid);
+            close_file(fs, fid);
             if (use_last_fid && ch) ch->fid = 0;
         } else if (op == static_cast<uint32_t>(abi::OpCode::kMkdir)) {
             usr::IpcPathView pv(ring, msg);
@@ -1077,8 +1143,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             } else if ((loc.attr & kAttrDir) != 0 && loc.first_clus >= 2u && !fs.dir_is_empty(loc.first_clus)) {
                 reply_status = abi::kErrInval;
             } else {
-                fs.dir_mark_deleted(loc);
-                if (loc.first_clus >= 2u) fs.free_chain(loc.first_clus);
+                remove_file(fs, loc);
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kRename)) {
             usr::IpcRenamePaths rp(ring, msg);
@@ -1099,15 +1164,19 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     reply_status = abi::kErrNoEnt;
                 } else {
                     DirEntryLoc old{};
-                    if (fs.dir_lookup(dp, dleaf, dleaf_len, &old)) {
-                        fs.dir_mark_deleted(old);
-                        if (old.first_clus >= 2u) fs.free_chain(old.first_clus);
+                    if (fs.dir_lookup(dp, dleaf, dleaf_len, &old) && (old.entry_sec != sloc.entry_sec || old.entry_off != sloc.entry_off)) {
+                        if ((old.attr & kAttrDir) != 0 && old.first_clus >= 2u && !fs.dir_is_empty(old.first_clus)) {
+                            reply_status = abi::kErrInval;
+                            goto send_reply;
+                        }
+                        remove_file(fs, old);
                     }
                     DirEntryLoc nloc{};
                     if (!fs.dir_add_entry(dp, dleaf, dleaf_len, sloc.attr, sloc.first_clus, sloc.size, &nloc)) {
                         reply_status = abi::kErrNoMem;
                     } else {
                         fs.dir_mark_deleted(sloc);
+                        find_open(sloc, &nloc);
                     }
                 }
             }
@@ -1120,7 +1189,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (g_fids.open(msg.fid)) {
                 OpenFid& f = g_fids[msg.fid - 1];
                 is_root = f.is_root;
-                if (!is_root) fs.refresh_entry(f.loc);
                 loc = f.loc;
                 found = true;
             } else if (msg.fid == 0) {

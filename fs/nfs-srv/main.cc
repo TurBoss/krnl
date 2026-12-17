@@ -1621,6 +1621,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 g_nfs.wr_last = reply_status;
                 if (reply_status > 0) g_fids[fid - 1].dirty = true;
             }
+        } else if (op == static_cast<uint32_t>(abi::OpCode::kFtruncate)) {
+            if (!g_fids.open(msg.fid)) reply_status = abi::kErrBadFd;
+            else if (const OpenFid& f = g_fids[msg.fid - 1u]; f.is_dir || !g_nfs.setattr_size(ring, f.fh, f.sid, msg.file_offset)) reply_status = abi::kErrInval;
         } else if (op == static_cast<uint32_t>(abi::OpCode::kClose)) {
             const uint32_t fid = msg.fid;
             if (g_fids.open(fid)) {
