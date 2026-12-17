@@ -237,7 +237,7 @@ which the ring starts after a flush. The same serves indirect draws, whose comma
 | Integer division | math INT DIV, quotient and remainder, not in 16 lanes | native |
 | Wide multiply | mach, 32 x 32 to 64 bits through the accumulator | enough for umulExtended |
 | Bit fields | no bfe, bfi, bfrev, fbl, fbh, cbit, addc, subb; lzd exists | all GLSL functions can be emulated |
-| LOG | no precision given. Measured over all mantissas of 15 exponents: 3.02 ulp, and 4.58 for log(); GLSL allows 3 | the exponent and a polynomial: 1.30 and 2.08 ulp. Haswell not measured, try log(2.40562844) |
+| LOG | no precision given. Measured over all mantissas of 15 exponents: 3.02 ulp, and 4.58 for log(); GLSL allows 3 | the exponent and a polynomial: 1.30 and 2.08 ulp. Haswell measured the same way: 0.91 and 1.70 ulp, LOG is used |
 | mad, lrp | float, three sources, align16 | mad native |
 | Denormals | "[DevSNB] Denorms are flushed to sign-preserved zero"; IEEE and ALT mode | flushed |
 | Scratch | 1 KB to 2 MB for each 3D thread | used |
