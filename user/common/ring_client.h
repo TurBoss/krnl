@@ -96,6 +96,13 @@ inline int32_t ipc_recv(abi::IoRing& ring, const abi::Sqe& recv) {
     return r == abi::kErrAgain && (recv.op_flags & abi::kIpcRecvNoWait) == 0 ? ring_call(ring, recv) : r;
 }
 
+// For a server that answers nobody for seconds: its clients go on waiting (abi::kReplyWorking)
+inline void still_working(abi::IoRing& ring) {
+    abi::Sqe s = make_sqe(abi::OpCode::kIpcReply, 0, 0, 0, 0, 0);
+    s.aux[0] = abi::kReplyWorking;
+    ring_call(ring, s);
+}
+
 // Maps SHM object id at a kernel-chosen VA (len 0 = whole object); returns the VA or 0.
 // bytes_out receives the mapped length: len capped to the object size.
 inline uintptr_t shm_map(abi::IoRing& ring, uint32_t id, uint32_t len = 0, uint32_t flags = 0,

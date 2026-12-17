@@ -157,8 +157,10 @@ static bool join_all(const Program* const (&src)[kLinkStages], Program& out) {
             if (stages >> x.stage & 1u) x.name += str, out.subroutines.push(x);
         for (SubUniform x : p->sub_uniforms)
             if (stages >> x.stage & 1u) x.name += str, x.uniform += uni, x.compat += fit, out.sub_uniforms.push(x);
-        if (p == v)
+        if (p == v) {
             for (Attribute a : p->attribs) a.name += str, out.attribs.push(a);
+            out.attrib_halves.append(p->attrib_halves.data(), p->attrib_halves.size());
+        }
         if (p == f)
             for (FragOutput o : p->frag_outputs) o.name += str, out.frag_outputs.push(o);
         if (p == last)
@@ -174,7 +176,7 @@ static bool join_all(const Program* const (&src)[kLinkStages], Program& out) {
     for (uint32_t k = 0; k < kMaxCaptureBuffers; ++k) out.capture_stride[k] = last->capture_stride[k];
     out.capture_separate = last->capture_separate;
     ok = copy(out.capture_decls, last->capture_decls) && !out.strings.failed() && !out.uniforms.failed() && !out.blocks.failed() &&
-         !out.samplers.failed() && !out.storage.failed() && !out.counters.failed() && !out.buffer_vars.failed() && !out.images.failed() && !out.subroutines.failed() && !out.sub_uniforms.failed() && !out.sub_compat.failed() && !out.attribs.failed() && !out.frag_outputs.failed() && !out.captured.failed();
+         !out.samplers.failed() && !out.storage.failed() && !out.counters.failed() && !out.buffer_vars.failed() && !out.images.failed() && !out.subroutines.failed() && !out.sub_uniforms.failed() && !out.sub_compat.failed() && !out.attribs.failed() && !out.attrib_halves.failed() && !out.frag_outputs.failed() && !out.captured.failed();
     for (uint32_t s = 0; s < kLinkStages; ++s) ok = ok && !out.stage(s).failed();
     return ok;
 }

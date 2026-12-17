@@ -107,6 +107,7 @@ VkPhysicalDeviceFeatures supported_features(VkPhysicalDevice p) {
     s.shaderStorageImageArrayDynamicIndexing = VK_TRUE;
     s.shaderClipDistance = VK_TRUE;
     s.shaderCullDistance = (p->inst->conn.pipe.features2 & abi::kPipeFeat2CullDistance) ? VK_TRUE : VK_FALSE;
+    s.shaderFloat64 = (p->inst->conn.pipe.features2 & abi::kPipeFeat2Doubles) ? VK_TRUE : VK_FALSE;
     s.shaderStorageImageExtendedFormats = extended_storage_formats(p->inst->conn) ? VK_TRUE : VK_FALSE;
     // IR image units convert texels per the bound view's format, whatever the shader declares
     s.shaderStorageImageReadWithoutFormat = s.shaderStorageImageWriteWithoutFormat = VK_TRUE;
