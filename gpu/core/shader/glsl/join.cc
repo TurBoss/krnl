@@ -157,9 +157,10 @@ static bool join_all(const Program* const (&src)[kLinkStages], Program& out) {
             if (stages >> x.stage & 1u) x.name += str, out.subroutines.push(x);
         for (SubUniform x : p->sub_uniforms)
             if (stages >> x.stage & 1u) x.name += str, x.uniform += uni, x.compat += fit, out.sub_uniforms.push(x);
-        if (p == v)
+        if (p == v) {
             for (Attribute a : p->attribs) a.name += str, out.attribs.push(a);
-            for (const AttribHalf& h : p->attrib_halves) out.attrib_halves.push(h);
+            out.attrib_halves.append(p->attrib_halves.data(), p->attrib_halves.size());
+        }
         if (p == f)
             for (FragOutput o : p->frag_outputs) o.name += str, out.frag_outputs.push(o);
         if (p == last)

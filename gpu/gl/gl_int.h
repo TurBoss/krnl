@@ -593,7 +593,8 @@ struct SavedAttrib {
     float grid1_u[2], grid2_u[2], grid2_v[2];
     // GL_CURRENT_BIT
     float cur_r, cur_g, cur_b, cur_a, cur_nx, cur_ny, cur_nz, cur_sec_r, cur_sec_g, cur_sec_b, cur_fog_coord;
-    float cur_index, cur_tex[kMaxTexCoords][4], attr_cur[gpu::pipe::kMaxAttribs][4];
+    float cur_index, cur_tex[kMaxTexCoords][4];
+    uint32_t attr_cur[gpu::pipe::kMaxAttribs][8];
     float raster_pos[4], raster_color[4], raster_color2[4], raster_tex[kMaxTexCoords][4], raster_dist, raster_index;
     bool raster_valid, edge_flag;
     // GL_VIEWPORT_BIT
@@ -684,6 +685,7 @@ struct GlVertexBinding {
 
 struct GlVertexAttrib {
     bool        enabled, normalized, integer; // integer: glVertexAttribIPointer, read without conversion
+    bool        dbl; // glVertexAttribLPointer, for inputs of doubles
     GLint       size;
     GLenum      type;
     GLsizei     stride; // as given to gl*Pointer, with ptr
@@ -925,7 +927,7 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     // Generic vertex attributes (GL 2.0)
     using GlAttrib = GlVertexAttrib;
     GlAttrib  attribs[gpu::pipe::kMaxAttribs];
-    uint32_t  attr_cur[gpu::pipe::kMaxAttribs][4]; // bits of the float or integer values
+    uint32_t  attr_cur[gpu::pipe::kMaxAttribs][8]; // bits of the float, integer or double values
     GLenum    cull_face;      // GL_FRONT, GL_BACK, GL_FRONT_AND_BACK
     bool      prog_point_size; // GL_VERTEX_PROGRAM_POINT_SIZE
 
@@ -1089,6 +1091,7 @@ inline bool buf_name_ok(const GlContext& g, uint32_t id) {
 }
 bool xfb_ok();
 bool gs5_ok(); // GL_ARB_gpu_shader5
+bool fp64_ok(), attrib64_ok(); // GL_ARB_gpu_shader_fp64, GL_ARB_vertex_attrib_64bit
 inline GLuint vertex_streams() { return gs5_ok() ? kMaxStreams : 1u; }
 // Enum passed as a float parameter; 0 for values that are none
 inline GLenum float_enum(GLfloat v) { return v >= 0.0f && v < 65536.0f ? static_cast<GLenum>(v) : 0u; }
@@ -1774,7 +1777,8 @@ void glsl_draw_elements(GLenum mode, GLsizei count, GLenum type, const void* ind
 // Vertex array objects (gl_vao.cc)
 void attribs_init(GlVertexAttrib* a);
 // State of gl{Vertex,VertexAttrib,VertexAttribI}Pointer for a generic array; the arguments are valid
-void attrib_pointer(GLuint index, GLint size, GLenum type, bool norm, bool integer, GLsizei stride, const void* ptr);
+enum class AttribKind : uint8_t { kFloat, kNorm, kInt, kDouble }; // of what the shader reads
+void attrib_pointer(GLuint index, GLint size, GLenum type, AttribKind kind, GLsizei stride, const void* ptr);
 uint32_t attrib_bytes(GLint size, GLenum type);
 bool vertex_indexed(GLenum target, GLuint index, GLint64& v); // as xfb_indexed
 bool vertex_binding_get(const GlVertexBinding& b, GLenum pname, GLint64& v);
@@ -1782,7 +1786,7 @@ bool attrib_get(const GlVertexAttrib* a, GLuint index, GLenum pname, GLint& v); 
 void vao_create(GLsizei n, GLuint* ids); // glCreateVertexArrays
 // Calls on the arrays a of an array object (gl_bind.cc)
 constexpr uint32_t kMaxVertexStride = 2048; // of buffers the pipe reads directly; offsets in an element are below it
-void attrib_format(GlVertexAttrib* a, GLuint index, GLint size, GLenum type, bool norm, bool integer, GLuint rel);
+void attrib_format(GlVertexAttrib* a, GLuint index, GLint size, GLenum type, AttribKind kind, GLuint rel);
 void attrib_binding(GlVertexAttrib* a, GLuint index, GLuint binding);
 void vertex_divisor(GlVertexAttrib* a, GLuint binding, GLuint divisor);
 void vertex_buffer(GlVertexAttrib* a, GLuint binding, GLuint buffer, GLintptr offset, GLsizei stride);

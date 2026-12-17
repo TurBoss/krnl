@@ -11,7 +11,7 @@ namespace {
 
 // Requirements besides the programmable pipeline (kGlsl)
 enum Need : uint8_t { kNone, kGlsl, kCube, kQuery, kNpot, kShadow, kTex3d, kInstancing, kIndepBlend, kIndepEnable, kDualSrc, kDepthClamp, kDepthFloat, kColorFloat, kSrgb, kPackedFloat, kTexArray,
-                      kInteger, kXfb, kTexLod, kRgtc, kSamples, kNormWide, kTexMs, kCubeFaces, kTexBuffer, kTimer, kCompat, kGather, kCubeArray, kRgb10Ui, kAniso, kImgRaw, kImgCopy, kTexView, kEnhanced, kDrawParams, kSampleShading, kViewports, kVertexLayer, kVertexView, kBptc, kCull, kStencilTex, kNoAttach, kSsbo, kCounters, kImages, kCompute, kTess, kGpuShader5, kSubroutine, kMirrorClamp, kTexBufferRgb, kPrecision, kEs3, kEs31, kFineDeriv, kTargetReads, kStats };
+                      kInteger, kXfb, kTexLod, kRgtc, kSamples, kNormWide, kTexMs, kCubeFaces, kTexBuffer, kTimer, kCompat, kGather, kCubeArray, kRgb10Ui, kAniso, kImgRaw, kImgCopy, kTexView, kEnhanced, kDrawParams, kSampleShading, kViewports, kVertexLayer, kVertexView, kBptc, kCull, kStencilTex, kNoAttach, kSsbo, kCounters, kImages, kCompute, kTess, kGpuShader5, kSubroutine, kMirrorClamp, kTexBufferRgb, kPrecision, kEs3, kEs31, kFineDeriv, kTargetReads, kStats, kFp64, kAttrib64 };
 
 struct Ext {
     const char* name;
@@ -132,6 +132,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_compute_shader", kCompute},
     {"GL_ARB_tessellation_shader", kTess},
     {"GL_ARB_gpu_shader5", kGpuShader5},
+    {"GL_ARB_gpu_shader_fp64", kFp64},
     {"GL_ARB_shader_subroutine", kSubroutine},
     {"GL_ARB_shader_atomic_counter_ops", kCounters},
     {"GL_ARB_shader_atomic_counters", kCounters},
@@ -170,6 +171,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_transform_feedback_overflow_query", kXfb},
     {"GL_ARB_uniform_buffer_object", kGlsl},
     {"GL_ARB_vertex_attrib_binding", kGlsl},
+    {"GL_ARB_vertex_attrib_64bit", kAttrib64},
     {"GL_ARB_vertex_program", kGlsl, true},
     {"GL_ARB_vertex_shader", kGlsl},
     {"GL_ARB_vertex_type_10f_11f_11f_rev", kGlsl},
@@ -259,6 +261,8 @@ bool has(Need n) {
     case kCompute: return compute_ok();
     case kTess: return tess_ok();
     case kGpuShader5: return gs5_ok();
+    case kFp64: return fp64_ok();
+    case kAttrib64: return attrib64_ok();
     case kSubroutine: return subroutine_ok();
     case kFineDeriv: return glsl_options().derivative_control;
     case kTargetReads: return g.pipe_caps.features2 & abi::kPipeFeat2TargetReads;
@@ -286,6 +290,8 @@ bool listed(const Ext& e) { return has(e.need) && !(e.compat && ctx().core); }
 
 } // namespace
 
+bool fp64_ok() { return has_glsl(ctx()) && glsl_options().fp64; }
+bool attrib64_ok() { return has_glsl(ctx()) && glsl_options().vertex_attrib_64bit; }
 bool mirror_clamp_ok() { return ctx().glsl && (ctx().pipe_caps.features2 & abi::kPipeFeat2MirrorClamp); }
 uint32_t max_aniso() { return ctx().glsl && ctx().pipe_caps.max_aniso >= 2u ? ctx().pipe_caps.max_aniso : 0u; }
 
