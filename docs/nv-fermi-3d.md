@@ -950,6 +950,38 @@ UNVERIFIED on hardware:
 - Location 0xff skips a component, the QUERY_GET encoding 0x0d005002 with the buffer in bits 5-7, and its result in
   the second word of the report.
 
+### 4.7 Geometry programs (SM20 compiler done, driver open)
+
+The SM20 compiler builds geometry programs (gpu/drivers/nv-fermi/cg, checked in sm20_test against the IR
+interpreter):
+- SPH (envytools gf100_shaders.xml): KIND 4, word 0 bits 28-31 0xf for points and 0x1 for strips (as Mesa
+  nvc0_gp_gen_header), THREADS_PER_PRIM = gs_invocations in word 2, OUTPUT_PRIM 1/6/7 in word 3,
+  MAX_OUTPUT_VERTS in word 4 (at least 1); the input and output enables as for vertex programs.
+- Inputs: `ld p[$r + v]` (PFETCH, envydis VBASRC) gives a vertex address once per constant vertex number; per
+  component `ld a[addr] $vtx`. A relative vertex number is checked against the primitive's vertex count and
+  reads 0 outside it. gl_PrimitiveIDIn is a[0x060] without a vertex, gl_InvocationID is S2R SR 0x11.
+- Outputs: on EmitVertex every written output goes out with `st a[addr] $v $handle`, then `out emit` returns the
+  next handle; EndPrimitive is `out restart`; the stream is the immediate of OUT. The handle starts at 0 and the
+  last one is in R0 at EXIT (Mesa nvc0 lowering). Vertices past max_vertices are dropped by a counter, only
+  where the program can emit more (an emit in a loop, or more emits than max_vertices).
+- gs_invocations run natively (THREADS_PER_PRIM), not through shader::lower_gs_invocations.
+- Output addresses: primitive id 0x040, layer 0x064, viewport 0x068; the fragment program reads primitive id,
+  layer and viewport at 0x060/0x064/0x068 (flat). Output components are limited to 1024 over max_vertices.
+
+Open (parked on branch fermi-gs-wip, not building, not landing): the driver side. That is the GP slot (SP 4:
+SELECT 0x41/0x40 at 0x2100, START_ID, GPR_ALLOC; UNK02EC 0 with a GP, as Mesa's GP_SELECT macro writes),
+pipe-stage indexed state with the GP bind group 3, the primitive check against the program's input type,
+LAYER.USE_GP (0x15cc bit 16) when the last stage writes the layer, layered targets (ARRAY_MODE = first layer +
+layers), stream output and clip distances from the last stage, kPrimsWritten (QUERY_GET 0x05805002), and the
+caps (kPipeFeatGeometry, max_gs_*). After that come the GL 3.3 items (rgb10_a2ui, timer queries).
+
+UNVERIFIED on hardware (no Fermi card here):
+- The GP SPH words above; THREADS_PER_PRIM as the invocation count; R0 holding the final output handle at EXIT;
+  OUT's stream immediate encoding (bits 46-47 = 3, stream at bit 26, as Mesa emitOUT).
+- PFETCH's vertex number in bits 26-41 and a register added from bits 20-25; the order of the invocations' output.
+- Hardware never needing the guard: whether emits past MAX_OUTPUT_VERTS would be dropped by the GPU itself.
+- gl_PrimitiveID in fragment programs without a geometry program.
+
 # Part B: push buffer, 2D class 0x902D, M2MF 0x9039, TIC/TSC
 
 Copyright (c) 2026 René Rebe <rene@exactco.de>

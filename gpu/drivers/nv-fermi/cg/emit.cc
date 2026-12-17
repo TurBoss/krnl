@@ -32,6 +32,9 @@ uint32_t sm20_attr_addr(Stage stage, bool output, Sem sem, uint8_t index) {
     case Sem::kFragCoord: return fp_in && !index ? 0x070 : ~0u;
     case Sem::kFrontFace: return fp_in && !index ? 0x3fc : ~0u;
     case Sem::kPointCoord: return fp_in && !index ? 0x2e0 : ~0u;
+    case Sem::kPrimitiveId: return index ? ~0u : fp_in || (stage == Stage::kGeometry && !output) ? 0x060 : stage == Stage::kGeometry ? 0x040 : ~0u;
+    case Sem::kLayer: return !index && (fp_in || output) ? 0x064 : ~0u;
+    case Sem::kViewport: return !index && (fp_in || output) ? 0x068 : ~0u;
     default: return ~0u;
     }
 }
@@ -41,9 +44,16 @@ namespace cg {
 // nvc0_vtgp_gen_header / nvc0_fp_gen_header (nvc0_program.c)
 void build_sph(const SphDesc& d, uint32_t (&h)[kSphWords]) {
     for (uint32_t& w : h) w = 0;
-    if (d.stage == Stage::kVertex) {
-        h[0] = 0x20061 | (1 << 10);
-        h[4] = 0xff000;
+    if (d.stage != Stage::kFragment) {
+        if (d.stage == Stage::kGeometry) { // OUTPUT_PRIM, MAX_OUTPUT_VERTS, THREADS_PER_PRIM (envytools gf100_shaders.xml)
+            h[0] = 0x20061 | (4 << 10) | (d.gs_prim == 1 ? 0xf0000000u : 0x10000000u);
+            h[2] = uint32_t{d.gs_invocations} << 24;
+            h[3] = uint32_t{d.gs_prim} << 24;
+            h[4] = d.gs_vertices;
+        } else {
+            h[0] = 0x20061 | (1 << 10);
+            h[4] = 0xff000;
+        }
         for (unsigned a = 0; a < kAttrWords; ++a) {
             if (d.in[a]) h[5 + a / 32] |= 1u << (a % 32);
             if (d.out[a] && a >= 0x10) h[13 + (a - 0x10) / 32] |= 1u << ((a - 0x10) % 32);
