@@ -41,7 +41,11 @@ struct LInst {
     bool partial = false;    // writes only some lanes or components: the def also reads the old value
     uint32_t target = 0;     // label id
     uint32_t imp_off = 0, imp_n = 0; // implicit uses in Lir::imp (exit keeps FP outputs alive)
-    [[nodiscard]] bool predicated() const { return kind != Kind::kLabel && g80::predicated(bits) && ((bits >> 39) & 0x1f) != 0; }
+    // in the long immediate form (word 0 & 3 == 1, word 1 & 3 == 3) these bits belong to the immediate
+    [[nodiscard]] bool predicated() const {
+        return kind != Kind::kLabel && !((bits & 3) == 1 && ((bits >> 32) & 3) == 3) && g80::predicated(bits) &&
+               ((bits >> 39) & 0x1f) != 0;
+    }
 };
 
 struct VReg {
@@ -135,12 +139,16 @@ const char* drop_dead(Lir& L);
 // peep.cc: word stores to l[] in one block merge into b64 / b128 stores of register tuples
 const char* vector_stores(Lir& L);
 const char* vector_loads(Lir& L);
+// peep.cc: copies into and out of texture tuples fold into the defs and uses of their values
+const char* tuple_moves(Lir& L, bool results);
+// peep.cc: small IF / ELSE arms become predicated instructions
+const char* if_convert(Lir& L);
 // peep.cc: compares feeding only a $c test write the $c register themselves
 const char* fuse_conditions(Lir& L);
 // peep.cc: VP results computed right before their o[] store are written to o[] by the computing instruction
 const char* fuse_outputs(Lir& L);
 // ra.cc: scalar moves between vregs with disjoint live ranges vanish (one vreg for both)
-const char* coalesce(Lir& L);
+const char* coalesce(Lir& L, bool into_fixed);
 // ra.cc: liveness based linear scan allocation with spilling; returns per vreg registers in phys
 const char* allocate(Lir& L, uint32_t max_gprs, Vec<uint8_t>& phys, uint32_t& gprs, uint32_t& spills);
 // emit.cc: final instruction words and the relocation list

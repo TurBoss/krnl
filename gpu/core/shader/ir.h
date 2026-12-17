@@ -148,7 +148,7 @@ constexpr int8_t kMinTexelOffset = -8, kMaxTexelOffset = 7;
 
 struct Inst {
     Op op = Op::kNop;
-    uint8_t unit = 0;                      // sampler unit for texture ops
+    uint8_t unit = 0;                      // sampler unit for texture ops, vertex stream of Emit and EndPrim
     TexTarget target = TexTarget::k2D;     // texture and image ops
     AtomOp atom = AtomOp::kAdd;            // atomic ops
     int8_t offset[3] = {};                 // constant texel offsets of Tex/Txb/Txl/Txd/Txf, kMinTexelOffset..kMaxTexelOffset
@@ -252,6 +252,7 @@ constexpr bool is_interp(Op op) { return op >= Op::kInterpC && op <= Op::kInterp
 enum class GsPrim : uint8_t { GPU_SHADER_GS_PRIMS };
 constexpr uint32_t kMaxGsVertices = 1024;
 constexpr uint32_t kMaxGsInvocations = 32;
+constexpr uint32_t kMaxVertexStreams = 4; // others than 0 are for stream output only and consist of points
 constexpr uint32_t gs_prim_vertices(GsPrim p) {
     constexpr uint8_t kN[] = {1, 2, 4, 3, 6};
     return kN[static_cast<uint8_t>(p)];
@@ -311,6 +312,9 @@ struct Module {
     bool failed() const;
     bool copy_header(const Module& m); // everything but the code
 };
+
+// Vertex streams a geometry shader emits to: the highest one + 1
+uint32_t vertex_streams(const Module& m);
 
 // Fragment shaders that have to run once per sample whatever the state: gl_SampleID, gl_SamplePosition, sample inputs
 bool per_sample(const Module& m);

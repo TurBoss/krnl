@@ -84,7 +84,7 @@ using gpu::core::util::ScreenTri;
 constexpr size_t kMatrixStackDepth = 32;
 // ARB_vertex_program matrices GL_MATRIXi_ARB and their stack depth
 constexpr uint32_t kMaxProgramMatrices = 8, kProgMatrixStackDepth = 8;
-constexpr size_t kMaxTexUnits      = 48; // storage, image_units() is the limit; fixed function uses the first kMaxFfUnits
+constexpr size_t kMaxTexUnits      = 80; // storage, image_units() is the limit; fixed function uses the first kMaxFfUnits
 constexpr size_t kMaxStageTexUnits = 32; // limit of the pipe applies, GL_MAX_(VERTEX_)TEXTURE_IMAGE_UNITS
 constexpr size_t kMaxFfUnits       = 4;
 constexpr size_t kMaxTexCoords     = 8; // GL_MAX_TEXTURE_COORDS: units with coordinates and texture matrices
@@ -137,6 +137,9 @@ bool gl_timestamp(GLint64& ns); // GL_TIMESTAMP, false without GL_ARB_timer_quer
 bool glsl_buffer_reserve(uint32_t id); // GPU memory for the buffer's current size, gl_glsl.cc
 void sync_finish(); // waits until the GPU completed every command, gl_sync.cc
 
+// Shader stages of a program apart from compute, in the order of gpu::shader::glsl::LinkStage
+constexpr uint32_t kGlStages = 5;
+
 struct GlQuery {
     bool     allocated; // name in use (GenQueries or BeginQuery)
     bool     created;   // object exists: BeginQuery was called (IsQuery)
@@ -145,10 +148,12 @@ struct GlQuery {
     bool     pending;   // ended, result not yet received
     bool     gpu_part;  // primitive query: gpu-srv counted draws with a geometry shader, added to result
     GLenum   target;    // of the first glBeginQuery
+    uint32_t stream;    // primitive query: vertex stream of the last glBeginQueryIndexed
     uint64_t result;
 };
 
 // Transform feedback (gl_xfb.cc)
+constexpr uint32_t kMaxStreams = gpu::shader::kMaxVertexStreams;
 struct GlXfbBinding {
     uint32_t buf;
     size_t   off, size; // size 0: up to the end of the buffer
@@ -157,12 +162,12 @@ struct GlXfbBinding {
 struct GlXfbObject {
     bool     allocated, created;
     bool     active, paused, ended; // ended: after a glEndTransformFeedback
-    bool     started; // a draw with a geometry shader recorded since glBeginTransformFeedback
+    bool     started; // a draw of prims_unknown() recorded since glBeginTransformFeedback
     GLenum   mode;
-    GLuint   prog[3]; // programs it records with, referenced while active
+    GLuint   prog[kGlStages]; // programs it records with, referenced while active
     GlXfbBinding bind[abi::kPipeMaxStreamBuffers];
-    uint64_t verts;   // recorded since glBeginTransformFeedback without a geometry shader
-    uint64_t range_at; // vertices ahead of the ranges that draws with one append to
+    uint64_t verts;   // recorded since glBeginTransformFeedback by other draws
+    uint64_t range_at[kMaxStreams]; // vertices ahead of the ranges that draws with one append to
     bool recording() const { return active && !paused; }
 };
 // Primitives that draws with a geometry shader recorded: counted by server query kCountQuery + index on behalf of a
@@ -171,19 +176,20 @@ struct GlXfbCount {
     bool     allocated, ready, used; // used: the server has its query
     uint32_t object, query;          // object: name + 1; 0 for none or gone
     uint64_t value;
+    uint32_t stream;
 };
 constexpr uint32_t kCountQuery = 0x40000000u; // above the query names
 struct GlXfb : GlXfbObject {
     uint32_t object; // its name
     uint32_t bound;  // GL_TRANSFORM_FEEDBACK_BUFFER
     uint64_t generated, written; // primitives so far, without those of GlXfbCount
-    uint32_t query[2];           // active queries of these counts
-    uint32_t count;              // index + 1 of the open GlXfbCount
+    uint32_t query[2][kMaxStreams]; // active queries of these counts by vertex stream
+    uint32_t count[kMaxStreams];    // index + 1 of the open GlXfbCount
     uint32_t appends;            // name + 1 of the object the pipe can append to
 };
 
 // Uniform buffer binding points (gl_ubo.cc)
-constexpr uint32_t kMaxUboBindings = 36u, kUboAlign = 256u;
+constexpr uint32_t kMaxUboBindings = 60u, kUboAlign = 256u;
 struct GlUboBinding {
     uint32_t buf;
     size_t   off, size; // size 0: up to the end of the buffer
@@ -207,11 +213,11 @@ struct GlStorage {
     GlImageUnit  image[kMaxImageUnits];
 };
 
-// Program pipeline object (gl_sso.cc): program names per stage, 0 vertex, 1 fragment, 2 geometry
+// Program pipeline object (gl_sso.cc): program names per stage, in the order of glsl::LinkStage
 struct GlPipeline {
     bool        allocated, created; // named by glGenProgramPipelines, and used since
     bool        validated;
-    GLuint      stage[3], compute;
+    GLuint      stage[kGlStages], compute;
     GLuint      active;             // glActiveShaderProgram
     const char* log;                // why glValidateProgramPipeline failed
 };
@@ -839,6 +845,8 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     uint32_t  restart_index; // GL_PRIMITIVE_RESTART
     GLuint    base_instance; // first element of per-instance arrays in the draw in progress (ARB_base_instance)
     GLint     base_vertex;   // added to the indices of the draw in progress (ARB_draw_elements_base_vertex)
+    uint32_t  patch_vertices;  // GL_PATCH_VERTICES
+    float     patch_levels[6]; // GL_PATCH_DEFAULT_OUTER_LEVEL, _INNER_LEVEL
     uint32_t  draw_param[3]; // DrawParam of it, as vertex shaders read them (ARB_shader_draw_parameters)
     DynArray<GlPipeline> pipelines;
     DynArray<GlXfbObject> xfb_objects;
@@ -1073,7 +1081,8 @@ inline bool buf_name_ok(const GlContext& g, uint32_t id) {
     return !g.core || !id || (g.buf_names.has(id) && !(b && b->deleted));
 }
 bool xfb_ok();
-constexpr GLuint kVertexStreams = 1; // of geometry shaders
+bool gs5_ok(); // GL_ARB_gpu_shader5
+inline GLuint vertex_streams() { return gs5_ok() ? kMaxStreams : 1u; }
 // Enum passed as a float parameter; 0 for values that are none
 inline GLenum float_enum(GLfloat v) { return v >= 0.0f && v < 65536.0f ? static_cast<GLenum>(v) : 0u; }
 void array_element(GLint i); // glArrayElement without GL_PRIMITIVE_RESTART
@@ -1098,9 +1107,9 @@ size_t xfb_room(const GlXfbBinding& b); // bytes of the buffer range
 void prim_queries(bool on);
 bool xfb_query_result(uint32_t id, bool wait, uint64_t& v); // adds the counts of query id, false while one is pending
 void xfb_query_drop(uint32_t id);
-inline void xfb_count_close() { ctx().xfb.count = 0u; } // the next draw with a geometry shader starts another
+inline void xfb_count_close() { for (uint32_t& c : ctx().xfb.count) c = 0u; } // the next draw with a geometry shader starts another
 GlXfbObject* xfb_object(GLuint name); // object of a name, 0 for the default one; nullptr with an error for others
-uint64_t xfb_verts(const GlXfbObject& o, uint32_t name); // vertices recorded, waits for those of geometry shaders
+uint64_t xfb_verts(const GlXfbObject& o, uint32_t name, uint32_t stream); // vertices recorded, waits for those of geometry shaders
 bool xfb_uses_buffer(uint32_t id);     // by an object other than the bound one
 bool xfb_uses_program(GLuint prog);    // by an active object
 void xfb_release();
@@ -1126,14 +1135,22 @@ int view_indexed(GLenum target, GLuint index, double v[4]);
 void scissor_storage(const int32_t gl[4], uint32_t out[4]); // in rows of the draw framebuffer, x, y, w, h (gl_fbo.cc)
 bool gs_ok();     // geometry shaders, adjacency primitives and layered framebuffers
 bool gs_active(); // the program in use has a geometry shader
+bool tess_active(); // it has tessellation shaders
+inline bool prims_unknown() { return gs_active() || tess_active(); } // only the device knows how many primitives a draw makes
+// gl_tess.cc
+bool tess_ok(); // GL_ARB_tessellation_shader
+void tess_limits(gpu::shader::glsl::Options& o);
+bool tess_get_integer(GLenum pname, const gpu::shader::glsl::Options& o, GLint& v);
+bool tess_program_iv(const gpu::shader::glsl::Program& p, bool linked, GLenum pname, GLint* params);
 constexpr GLenum kNoDrawClass = 0xffffffffu;
 GLenum glsl_draw_class(GLenum mode);
 void xfb_buffer_deleted(uint32_t id);
 bool xfb_indexed(GLenum target, GLuint index, GLint64& v);
-uint64_t xfb_count(GLenum target); // primitives counted so far for a primitive query target
-uint32_t* query_slot(GLenum target); // active query of a target, nullptr for unknown ones
+uint64_t xfb_count(GLenum target, uint32_t stream); // primitives counted so far for a primitive query target
+uint32_t* query_slot(GLenum target, uint32_t stream = 0); // active query of a target, nullptr for unknown ones
 uint32_t glsl_capture_buffers();
-void glsl_programs_used(GLuint (&prog)[3]); // names in use: the program, or those of the pipeline's stages // bit per buffer the program in use records to, 0 without captured varyings
+uint32_t glsl_capture_stream(uint32_t buffer); // vertex stream of a buffer
+void glsl_programs_used(GLuint (&prog)[kGlStages]); // names in use: the program, or those of the pipeline's stages // bit per buffer the program in use records to, 0 without captured varyings
 bool bind_range(GLuint first, GLsizei count, GLuint limit); // of the bind commands for several objects, gl_bind.cc
 void glsl_buffer_sync(uint32_t id); // makes the CPU copy of a buffer current after the GPU wrote to it
 
@@ -1254,6 +1271,10 @@ struct PollWait {
     void pause();
     uint64_t elapsed_us() const { return now - start; }
 };
+// Query calls with the vertex stream of a primitive query
+void query_start(GLenum target, uint32_t stream, GLuint id);
+void query_stop(GLenum target, uint32_t stream);
+void query_info(GLenum target, uint32_t stream, GLenum pname, GLint* params);
 // Queues a pipe query command for query name id (kPipeQueryBegin: the abi::PipeQueryType, flags)
 bool query_cmd(abi::GpuCmdOp op, uint32_t id, uint32_t type = kQuerySamples, uint32_t flags = 0u);
 // Internal passes (stencil image bit planes) are excluded from the active query
@@ -1310,7 +1331,7 @@ bool ifmt_removed(GLenum ifmt); // the same of texture and renderbuffer formats
 bool vao_missing();             // INVALID_OPERATION in core contexts without a vertex array object
 inline bool draw_mode_valid(GLenum mode) {
     return mode <= (ctx().core ? GL_TRIANGLE_FAN : GL_POLYGON) ||
-           (mode >= GL_LINES_ADJACENCY && mode <= GL_TRIANGLE_STRIP_ADJACENCY && gs_ok());
+           (mode >= GL_LINES_ADJACENCY && mode <= GL_TRIANGLE_STRIP_ADJACENCY && gs_ok()) || (mode == GL_PATCHES && tess_ok());
 }
 
 // Commands not allowed between Begin and End (GL 2.1 section 2.6.3) or in a lost context; true when the caller returns
@@ -1319,6 +1340,8 @@ inline bool begin_reject(const char* where = __builtin_FUNCTION()) {
     set_err(GL_INVALID_OPERATION, where);
     return true;
 }
+// Queries without a current context return nothing, as in Mesa (the spec leaves them undefined)
+inline bool query_reject() { return !ctx().ready || begin_reject(); }
 
 // Shared prologue of display-list commands (GL 2.1 section 5.4): records fn while a list is compiled,
 // runs it once unrecorded in GL_COMPILE_AND_EXECUTE, else rejects it between Begin and End.
@@ -1650,7 +1673,7 @@ void glsl_shutdown();
 bool glsl_active();
 bool units_invalid(); // the program in use reads one unit through samplers of different types
 // Program pipeline objects (gl_sso.cc) and the programs in them
-bool pipeline_stages(GLuint (&stage)[3]); // of the bound pipeline object, false without one
+bool pipeline_stages(GLuint (&stage)[kGlStages]); // of the bound pipeline object, false without one
 GLuint pipeline_active();                 // its active program
 GLuint pipeline_compute();                // its compute program
 bool glsl_separable(GLuint prog);         // whether a pipeline can use the program, else sets the error
@@ -1658,7 +1681,7 @@ bool glsl_linked(GLuint prog);            // the same for an active program
 uint32_t glsl_stages(GLuint prog);        // bit per stage with an executable
 void glsl_prog_ref(GLuint prog, bool add); // a pipeline stage takes or drops it
 void glsl_pipeline_changed();             // the bound pipeline object or its stages
-const char* glsl_pipeline_invalid(const GLuint (&stage)[3]); // why the stages cannot draw
+const char* glsl_pipeline_invalid(const GLuint (&stage)[kGlStages]); // why the stages cannot draw
 // GL 2.1 enables whose state is only stored and queried (GL 2.1 table 6.x); others are GL_INVALID_ENUM
 constexpr GLenum kMiscCaps[] = {
     GL_DITHER, GL_AUTO_NORMAL, GL_COLOR_LOGIC_OP, GL_INDEX_LOGIC_OP, GL_LINE_SMOOTH, GL_LINE_STIPPLE,

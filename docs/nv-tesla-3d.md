@@ -268,6 +268,18 @@ so a fence emitted by a push buffer wrap while they are written does not release
 per-allocation sequence numbers pass (`wait_seq`). On a channel error `accel_lost` disables the 2D hooks and
 `accel3d_lost` drops all 3D and pipe hooks; colour copies not yet resolved are lost with the channel.
 
+GPU reset status (`FbDev::hw_work`, `gpu_reset`):
+- **Requests:** the channel fences (`chan.seq`), engine 0. Work pushed after the newest fence completes with
+  seq + 1. The count (`chan.work_count`) changes with every push and `push_data`, not with fences. `done` is the
+  cached USERD reference (`seq_done`).
+- **Channel given up:** a fence timeout (also at a ring wrap) or a full GPFIFO. There is no channel recovery, so
+  gpu_reset gets {ok = false, hung = USERD reference + 1, last = seq}; unfenced work takes seq + 1 first, and
+  every fence counts as reached afterwards. This is reported once.
+- **PGRAPH busy 2 s after its fence passed** (`gr_drain`): the channel is given up too, unnamed. The fence only
+  means that PFIFO handed the work on, so it is not known which request PGRAPH is stuck in.
+- **Queries:** `pipe_query_result` stays hooked after the loss. Results collected before stay kReady; the
+  others are kLost at once, with or without waiting.
+
 ## 10. Shader code generator
 
 The generator (`cg/`) lowers the vendor-neutral IR (`gpu/core/shader/ir.h`) to G80 ISA; it is specified in
@@ -322,8 +334,24 @@ colour copies when VRAM runs short.
 
 ## 12. Programmable tier (`pipe.cc`)
 
-`gpu::pipe` draws use the gpu-srv linear layouts (no `pipe_tex_size`), so any draw `pipe_draw_supported`
-refuses runs in software on the same BOs. Hardware tier, checked per draw:
+### 12.1 Texture layout
+
+Uncompressed colour textures get the driver layout (`pipe_tex_size`, gpu-srv `driver_layout`): Mesa
+nv50_miptree_init_layout_tiled with GOB depth 1. Per level l: pitch `align(w_l * bpp, 64)`, tile mode
+`nv50_tex_choose_tile_dims` of h_l (block height 1-32 GOBs, bits 7:4), size `pitch * align(h_l, 4 << ty) * d_l`
+(d_l > 1 only for 3D); layers are `align(chain, 64 << (ty_0 + 2))` apart. Exceptions, which keep the gpu-srv pitch
+layout: storage images (`kTexUseStorage`, compute addresses images as pitch), depth, multisample and compressed
+formats, layered targets on the G80 class (0x5097 TICs have no first level) and, with `set tiling 0`, every
+target but 3D. TICs carry the tile bits in word 2 (`tile << 18` for 7:4, `<< 17` for 11:8) and the view's level
+range in word 7 (`last << 4 | first`, G84+); on the G80 class the TIC is rebased to the base level.
+Render targets in the driver layout give the level's tile mode in RT_ADDRESS word 3. Writes and reads
+(`pipe_tex_write`, `pipe_tex_read`) and copies go through 2D surfaces and M2MF with the tile mode;
+`stage_read_tiled` copies into the readback buffer (the 2D engine for rows over 64 KiB).
+
+### 12.2 Draw tier
+
+`gpu::pipe` draws that `pipe_draw_supported` refuses run in software on the same BOs. Hardware tier, checked
+per draw:
 - One B8G8R8A8/R8G8B8A8 pitch colour target and/or a Z24S8 depth BO; depth draws go through the colour and
   zeta copies of §11 (`csurf_acquire`/`zeta_acquire`), colour-only draws onto a current copy or the pitch BO.
 - 2D/RECT textures, uncompressed, no depth compare. A level with a pitch that is a multiple of 64 bytes and a
@@ -423,8 +451,19 @@ Rasterization the hardware does its own way (Mesa nv50 programs the same state; 
   abutting segments overlaps (general-line-smooth-coverage: 255 where 127 adds up to one), and stippled smooth
   lines switch per pixel instead of with piglit's one-pixel analytic ramp (general-line-smooth-stipple: 24 94 24
   where 0 127 0 is expected).
-- Blending of norm16 and snorm8 formats is not supported (fbo-blending-formats, fbo-blending-snorm); Mesa skips
-  these subtests through ARB_internalformat_query2 FRAMEBUFFER_BLEND.
+
+Blending of norm16 and snorm8 targets (beyond Mesa nv50, which marks them non-blendable and lets piglit skip the
+fbo-blending-formats / fbo-blending-snorm subtests through ARB_internalformat_query2 FRAMEBUFFER_BLEND):
+- The G86 renders these "C" formats but does not blend them. `pipe_fmt_caps` reports kFmtCapBlend anyway, and a
+  blended draw goes through `draw_shadowed`: each such target is copied into an RGBA32F pitch shadow in driver VRAM
+  (blit_draw), the draw blends there and the shadow is converted back by a second blit_draw. The write-back after
+  every draw keeps the clamping between draws exact; the cost is two full-target copies per blended draw.
+- Components the format lacks are masked in the shadow draw, so they read as 0, 0, 1 as on the target. The blend
+  constant is clamped to [0, 1] ([-1, 1] when all shadowed targets are snorm), and FRAG_COLOR_CLAMP clamps the
+  source colour when every target is unorm. Snorm source colours outside [-1, 1] blend unclamped (the hardware
+  clamp is [0, 1] only); destination and result clamp exactly.
+- Logic ops keep the target. Multisampled, layered and native 3D targets are declined (`no()`).
+- The host test is nvt_test `test_blend_shadow` (draw order, formats, clamps). UNVERIFIED on hardware.
 
 # Part S: shaders (G80 / Tesla sm_1x code generator)
 
