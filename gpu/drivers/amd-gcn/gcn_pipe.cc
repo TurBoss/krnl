@@ -2991,9 +2991,16 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
                  (map_poly_mode(st.rs.poly_front) << 5) |
                  (map_poly_mode(st.rs.poly_back) << 8);
     }
-    const bool poly_off = (st.rs.flags & (abi::kPipeRsOffsetFill | abi::kPipeRsOffsetLine | abi::kPipeRsOffsetPoint)) != 0u;
-    if (poly_off) {
-        su_sc |= (1u << 11) | (1u << 12); // POLY_OFFSET_FRONT_ENABLE | POLY_OFFSET_BACK_ENABLE
+    // offset per face by the mode it is drawn in, never for lines and points themselves (POLY_OFFSET_PARA_ENABLE off)
+    auto face_off = [&](abi::PipePolyMode m) {
+        const uint32_t f = m == abi::PipePolyMode::kFill   ? abi::kPipeRsOffsetFill
+                           : m == abi::PipePolyMode::kLine ? abi::kPipeRsOffsetLine
+                                                           : abi::kPipeRsOffsetPoint;
+        return (st.rs.flags & f) != 0u;
+    };
+    const bool off_front = face_off(st.rs.poly_front), off_back = face_off(st.rs.poly_back);
+    if (off_front || off_back) {
+        su_sc |= (off_front ? 1u << 11 : 0u) | (off_back ? 1u << 12 : 0u); // POLY_OFFSET_FRONT_ENABLE, BACK_ENABLE
         // POLY_OFFSET_NEG_NUM_DB_BITS -16 / -24 / -23 (float) with units x4 / x2 / x1 (Mesa si_create_rs_state)
         const P::PipeFmt zf = st.zs.valid() ? st.zs.fmt : P::PipeFmt::kZ24UnormS8Uint;
         const bool z16 = zf == P::PipeFmt::kZ16Unorm;

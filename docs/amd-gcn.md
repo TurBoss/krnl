@@ -588,6 +588,9 @@ verified.
   - Per-vertex sizes are used only with kPipeRsProgPointSize (USE_VTX_POINT_SIZE), clamped to
     [1, 2048] by PA_SU_POINT_MINMAX.
   - Without per-vertex sizes, MINMAX forces the state's size.
+- **Polygon offset:** POLY_OFFSET_FRONT_ENABLE and BACK_ENABLE are set per face. A face is offset
+  when the offset of the mode it is drawn in (fill, line or point) is enabled. PARA_ENABLE stays
+  off, so line and point primitives are not offset, as GL requires.
 - **Line stipple:** PA_SC_LINE_STIPPLE, reset per line of a list and per packet of strips and
   loops. It needs SWITCH_ON_EOP (and WD_SWITCH_ON_EOP from CIK) in IA_MULTI_VGT_PARAM.
 - **Point sprites:** kPointCoord inputs are PT_SPRITE_TEX parameters. SPI_INTERP_CONTROL_0
