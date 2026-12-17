@@ -189,6 +189,7 @@ BlkDev* probe_esp_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     // Reset ESP chip & SCSI bus
     outl(static_cast<uint16_t>(d.io + kDmaCmd), 0x00u);
     outb(static_cast<uint16_t>(d.io + kEspCmd), kCmdResetChip);
+    usr::pci_dma_on(ring, pinfo);
     outb(static_cast<uint16_t>(d.io + kEspCmd), kCmdNop);
     outb(static_cast<uint16_t>(d.io + kEspCfg1), 0x47u);    // Disable SCSI reset intr + host ID 7
     outb(static_cast<uint16_t>(d.io + kEspClkConv), 0x02u); // 40 MHz clock factor

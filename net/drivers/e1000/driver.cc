@@ -326,9 +326,11 @@ NicDev* probe_e1000_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         e_w32(d.mmio, kTxCtrl, 0);
         e_w32(d.mmio, kCtrl, e_r32(d.mmio, kCtrl) | kMacReset);
         for (int i = 0; i < 200; ++i) nic_mb();
+        for (int i = 0; i < 100 && (e_r32(d.mmio, kCtrl) & kMacReset); ++i) e1000_sleep(ring, 1);
         e_w32(d.mmio, kIntrClear, 0xFFFFFFFFu);
         e_w32(d.mmio, kCtrl, kSetLinkUp | (1u << 5)); // Auto-speed detection on discrete MACs.
     }
+    usr::pci_dma_on(ring, pinfo);
 
     // Read MAC from RAL0/RAH0 (with EEPROM fallback).
     const uint32_t ral = e_r32(d.mmio, kRal);

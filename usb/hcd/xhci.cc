@@ -630,6 +630,7 @@ UsbHcd* probe_xhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         return nullptr;
     }
 
+    usr::pci_dma_on(ring, pinfo);
     w32(x->op + 0x38u, max_slots);
     w64(x->op + 0x30u, x->pa + XhciHcd::kDcbaa);
     w64(x->op + 0x18u, (x->pa + XhciHcd::kCmd) | 1u);

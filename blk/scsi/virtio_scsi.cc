@@ -286,6 +286,7 @@ BlkDev* probe_virtio_scsi_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
 
     // VirtIO 1.0 Modern handshake
     w8(d.cfg + 0x14, 0u); // Reset
+    usr::pci_dma_on(ring, pinfo);
     w8(d.cfg + 0x14, 1u | 2u); // ACK | DRIVER
     w32(d.cfg + 0x08, 0u); w32(d.cfg + 0x0C, 0u);
     w32(d.cfg + 0x08, 1u); w32(d.cfg + 0x0C, 1u); // VIRTIO_F_VERSION_1

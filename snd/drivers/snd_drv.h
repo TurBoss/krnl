@@ -11,6 +11,7 @@
 #include "abi/endian.h"
 #include "abi/pci.h"
 #include "abi/ring.h"
+#include "common/pci_client.h"
 #include "common/ring_client.h"
 
 namespace snd {

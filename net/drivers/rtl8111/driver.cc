@@ -619,6 +619,7 @@ NicDev* probe_rtl8111_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         if ((r8(d.mmio, kRegCmd) & kCmdRst) == 0u) break;
         nic_mb();
     }
+    usr::pci_dma_on(ring, pinfo);
 
     // 2. Read the factory MAC address.
     if (!rtl_read_mac(d.mmio, is_8168g_up, d.base.mac)) usr::KlogLine(ring).s("rtl8111: no valid MAC address");

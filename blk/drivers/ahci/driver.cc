@@ -78,6 +78,8 @@ bool ahci_port_link_active(uintptr_t port) {
     return (det == 3u && ipm == 1u);
 }
 
+constexpr uint32_t kPortRunning = 1u << 0 | 1u << 4 | 1u << 14 | 1u << 15; // ST, FRE, FR, CR
+
 bool ahci_stop_port(uintptr_t port, abi::IoRing& ring) {
     // AHCI 1.3.1 §10.1.2: clear ST first and wait for CR==0, then clear FRE and wait for FR==0.
     a_w32(port + 0x18, a_r32(port + 0x18) & ~(1u << 0));
@@ -355,8 +357,12 @@ AhciDev* ahci_attach(abi::IoRing& ring, const abi::PciDevInfo& pinfo, AhciDev& d
     if (found_port == 0) return nullptr;
     d.port = found_port;
 
-    // Stop command engine before reprogramming CLB/FB.
-    if (!ahci_stop_port(d.port, ring)) return nullptr;
+    // Every port stops before DMA is on: the firmware may have left others running.
+    for (uint32_t i = 0; i < 32; ++i) {
+        const uintptr_t p = d.abar + 0x100u + static_cast<uintptr_t>(i) * 0x80u;
+        if ((pi >> i & 1u) && (a_r32(p + 0x18) & kPortRunning) && !ahci_stop_port(p, ring)) return nullptr;
+    }
+    usr::pci_dma_on(ring, pinfo);
 
     d.dma_va = blk_dma_va_base();
     uint64_t pa = 0;

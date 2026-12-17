@@ -168,6 +168,7 @@ NicDev* probe_sungem_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     for (uint32_t i = 0; i < 100000u; ++i) {
         if ((r32(mmio, kGregSwRst) & 0x03u) == 0u) break;
     }
+    usr::pci_dma_on(ring, pinfo);
 
     // 3. Allocate contiguous DMA buffers: 4 KiB descriptor rings + 16 KiB RX pool + 16 KiB TX pool.
     NicProbe<SungemNic> probe(ring);

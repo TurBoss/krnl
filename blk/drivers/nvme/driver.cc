@@ -413,6 +413,7 @@ BlkDev* probe_nvme_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     nv_w32(d.mmio, 0x14, nv_r32(d.mmio, 0x14) & ~1u);
     for (uint32_t i = 0; i < 500000u && (nv_r32(d.mmio, 0x1C) & 1u) != 0; ++i) {}
     if ((nv_r32(d.mmio, 0x1C) & 1u) != 0) return nullptr;
+    usr::pci_dma_on(ring, pinfo);
 
     // 2. Allocate Admin SQ/CQ, I/O SQ/CQ, bounce page, and per-slot PRP list page.
     const uintptr_t base = blk_dma_va_base();
