@@ -3877,6 +3877,7 @@ void pipe_hook(Device& d) {
     b.pipe_tex_views = true;
     b.color_layout = color_layout, b.color_show = color_show;
     b.color_cpu_begin = color_cpu_begin, b.color_cpu_end = color_cpu_end;
+    b.tile_scanout = true; // flips to block-linear buffers, verified on the G86
 }
 
 // Restores what the fixed-function draws expect after the pipe path programmed the 3D object.
