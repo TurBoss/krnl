@@ -179,14 +179,15 @@ Measured on HD 3000 with a probe that offers stores, 1024 pixels with one store 
 | writes its own depth | 1024 | 1024 | 0 |
 | OpenGL asks for | 1024 | 1024 | 1024 |
 
-Plan, not built yet (`gfx_stores` is off on Gen6). Everything here is an [inference] from the table above:
+What follows from it [inference]. Built are the first two rows and the depth test, the others are a plan. Nothing offers stores in
+fragment shaders before all of it works:
 
 | Draw | What it takes |
 |---|---|
 | No depth or stencil test that can fail | nothing |
 | `early_fragment_tests` without `discard`, sample mask or alpha test | nothing, as far as measured; the manual does not promise the early test |
 | `early_fragment_tests` with one of these | two passes: first the shader, testing but not writing depth and stencil; then depth and stencil alone |
-| Depth test can fail | the shader writes its interpolated depth |
+| Depth test can fail | the shader writes its interpolated depth (`HwCaps::early_rejects`, `write_own_depth()` in gpu/core/shader) |
 | Stencil test can fail | first a pass over the pixels that fail: functions inverted, stencil kept, no depth test, no colour; then the normal draw |
 
 - The two passes of a stencil test run each fragment once, so what stores and atomics return may go into colour, depth or `discard`.
