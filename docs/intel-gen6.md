@@ -153,6 +153,7 @@ A colour buffer that is not for the screen has linear rows and a Y-tiled shadow 
   Pixels of 64 and 128 bits are copied as several, fills of them are refused.
 - `color_cpu_begin` copies what the CPU reads to cached memory with the blitter, and `color_cpu_end` copies it back if the CPU wrote.
   Fewer than 24 texels are read one by one without a fence. An uncached read of 32 bits takes 83 ns on the HD 3000, with a fence or without.
+  On a Surface Pro 3 both ways take the same time at 16 texels, about 9 us for a request (8 texels: 7.5 to 8.2 us one by one, 32: 11).
   Reading the window of 1366x768 took 94 ms that way and takes 3.2 ms now, 3.0 ms from linear rows (`glbench read`).
 - Pixels that the CPU only writes go to the aperture behind a fence register, 16 on Gen6 and 32 on Gen7.5. The least
   recently used one is taken, freeing the buffer gives its register back. All are cleared at the start.
