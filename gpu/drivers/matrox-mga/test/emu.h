@@ -73,7 +73,7 @@ inline Color combine(uint32_t td, const Color& tex, const Color& diffuse, const 
 struct Card {
     enum Chip { kStorm, kG200, kG400 } chip = kG400;
     std::vector<uint8_t> vram;
-    const uint8_t* dma = nullptr; // system memory at bus address dma_pa
+    uint8_t* dma = nullptr; // system memory at bus address dma_pa
     uint32_t dma_pa = 0, dma_bytes = 0;
     std::function<void(const std::string&)> error;
 
@@ -99,6 +99,7 @@ struct Card {
         case 0x1e10: return 0x200 | 64;
         case 0x1e14: run(); return 1u << 17; // idle, primary DMA ended
         case 0x1e58: run(); return prim_end;
+        case 0x2c4c: run(); return chip == kG400 ? R(off) : 0;
         case 0x1e70: return 3;
         default: return R(off & 0x3ffc);
         }
@@ -129,6 +130,7 @@ struct Card {
                 poke(r & 0x80 ? 0x2c00 + (r & 0x7f) * 4 : 0x1c00 + r * 4, w[1 + i]);
             }
         }
+        prim = end;
     }
     void poke(uint32_t off, uint32_t v) {
         const bool exec = off >= 0x1d00 && off < 0x1dc0;
@@ -158,18 +160,31 @@ struct Card {
 
     // --- destinations ---
     uint32_t cpp() const { return (R(0x1c04) & 3) == 1 ? 2 : 4; }
-    int64_t origin() const { return chip == kStorm ? int64_t{R(0x1c94)} * cpp() : R(0x2cb8); }
+    int64_t origin() const { return chip == kStorm ? int64_t{R(0x1c94)} * cpp() : R(0x2cb8) & ~3u; }
     bool clipped(int x, int y) const {
         const int64_t row = int64_t{y} * R(0x1c8c) + (chip == kStorm ? R(0x1c94) : 0);
         return x < static_cast<int>(R(0x1c80) & 0xfff) || x > static_cast<int>(R(0x1c80) >> 16 & 0xfff) || row < R(0x1c98) || row > R(0x1c9c);
     }
-    uint32_t load(int64_t at, uint32_t n) {
+    // system: at is a bus address
+    uint8_t* system(int64_t at, uint32_t n) {
+        if (at < dma_pa || at + n > int64_t{dma_pa} + dma_bytes) return fail("copy outside of the system memory"), nullptr;
+        return dma + (at - dma_pa);
+    }
+    uint32_t load(int64_t at, uint32_t n, bool sys = false) {
         uint32_t v = 0;
+        if (sys) {
+            if (const uint8_t* p = system(at, n)) memcpy(&v, p, n);
+            return v;
+        }
         if (at < 0 || at + n > static_cast<int64_t>(vram.size())) return fail("access outside of the memory"), 0;
         memcpy(&v, &vram[static_cast<size_t>(at)], n);
         return v;
     }
-    void store(int64_t at, uint32_t v, uint32_t n) {
+    void store(int64_t at, uint32_t v, uint32_t n, bool sys = false) {
+        if (sys) {
+            if (uint8_t* p = system(at, n)) memcpy(p, &v, n);
+            return;
+        }
         if (at < 0 || at + n > static_cast<int64_t>(vram.size())) return fail("access outside of the memory");
         memcpy(&vram[static_cast<size_t>(at)], &v, n);
     }
@@ -177,13 +192,14 @@ struct Card {
         if (clipped(x, y)) return;
         const uint32_t n = cpp();
         const int64_t at = origin() + (int64_t{y} * R(0x1c8c) + x) * n;
-        const uint32_t d = load(at, n), bop = R(0x1c00) >> 16 & 15, m = R(0x1c1c);
+        const bool sys = chip != kStorm && (R(0x2cb8) & 1);
+        const uint32_t d = load(at, n, sys), bop = R(0x1c00) >> 16 & 15, m = R(0x1c1c);
         uint32_t r = 0;
         if (bop & 1) r |= ~v & ~d;
         if (bop & 2) r |= ~v & d;
         if (bop & 4) r |= v & ~d;
         if (bop & 8) r |= v & d;
-        store(at, (r & m) | (d & ~m), n);
+        store(at, (r & m) | (d & ~m), n, sys);
         ++pixels;
     }
 
@@ -203,10 +219,14 @@ struct Card {
         ++blits;
         const uint32_t sgn = dwg & 0x2000 ? 0 : R(0x1c58);
         const bool left = sgn & 1, up = sgn & 4;
-        const int64_t src = chip == kStorm ? 0 : R(0x2cb4);
+        const bool sys = chip != kStorm && (R(0x2cb4) & 1);
+        const int64_t src = chip == kStorm ? 0 : R(0x2cb4) & ~3u;
+        if (chip != kStorm && ((R(0x2cb4) | R(0x2cb8)) & 30)) fail("blit origin off by %u", (R(0x2cb4) | R(0x2cb8)) & 30);
+        if (sys && (R(0x2cb4) & 63) != 1) fail("system memory source at %x, the G450 ignores bit 5", R(0x2cb4));
+        if (chip != kStorm && (R(0x2cb8) & 1) && (R(0x2cb8) & 63) != 1) fail("system memory destination at %x", R(0x2cb8));
         int64_t at = static_cast<int32_t>(R(0x1c6c));
         for (int l = 0; l < lines; ++l, at += static_cast<int32_t>(R(0x1c74)))
-            for (int i = 0; i < w; ++i) put(left ? x1 - i : x0 + i, up ? y - l : y + l, load(src + (left ? at - i : at + i) * cpp(), cpp()));
+            for (int i = 0; i < w; ++i) put(left ? x1 - i : x0 + i, up ? y - l : y + l, load(src + (left ? at - i : at + i) * cpp(), cpp(), sys));
     }
     void iload(uint32_t v) {
         if (!il_left) return fail("ILOAD data without a blit");
@@ -345,7 +365,7 @@ struct Card {
         if (zmode || atype_z || stencil) {
             const uint32_t zn = z24 ? 4 : 2, max = z24 ? 0xffffff : 0xffff;
             const int64_t at = R(0x1c0c) + (int64_t{y} * R(0x1c8c) + x) * zn;
-            const uint32_t old = load(at, zn), old_z = old & max, old_s = z24 ? old >> 24 : 0;
+            const uint32_t old = load(at, zn), old_z = z24 ? old >> 8 : old, old_s = z24 ? old & 255 : 0; // stencil in the low byte
             const uint32_t nz = static_cast<uint32_t>(std::min(std::floor(f.z * (max + 1.0) + 0.5), double(max)));
             if (stencil && !z24) fail("stencil without a stencil buffer");
             const uint32_t mask = st >> 8 & 255, wm = st >> 16 & 255, ref = st & 255;
@@ -364,7 +384,7 @@ struct Card {
             }
             s = (s & wm) | (old_s & ~wm);
             const uint32_t z = sp && zp && atype_z ? nz : old_z;
-            store(at, z24 ? z | s << 24 : z, zn);
+            store(at, z24 ? z << 8 | s : z, zn);
             if (!sp || !zp) return;
         }
 
