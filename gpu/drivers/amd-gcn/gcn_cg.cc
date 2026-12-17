@@ -266,7 +266,8 @@ struct Cg {
     uint32_t r_sbuf = kNone, r_ngrp = kNone, r_img = kNone; // CS storage buffer table, workgroup counts, images
     uint32_t r_live = kNone, r_run = kNone;
     // GS: gs2vs offset, wave id, ESGS and GSVS V#s, emitted vertex count, ESGS slot of each input (-1: primitive)
-    uint32_t r_gs2vs = kNone, r_wave = kNone, r_esgs = kNone, r_gsvs = kNone, r_cnt = kNone;
+    uint32_t r_gs2vs = kNone, r_wave = kNone, r_esgs = kNone, r_sid = kNone; // r_sid: copy shader's stream
+    uint32_t r_gsvs[S::kMaxVertexStreams] = {kNone, kNone, kNone, kNone}, r_cnt[S::kMaxVertexStreams] = {kNone, kNone, kNone, kNone};
     Vec<int32_t> gs_slot;
     // FS: parameter of each input (-1: none), copies of the barycentrics (i, j) of each kind (perspective, linear)
     // and location (sample, center, centroid), the FragCoord.y scale, FRONT_FACE (two-sided colours)
@@ -818,14 +819,16 @@ struct Cg {
         sopp(kPNop); // VI: SALU M0 write before s_sendmsg
         sopp(kPSendmsg, msg);
     }
-    // Emit: the outputs of lanes below gs_max_vertices go to the GSVS ring at dword (k * max + count) of each output
-    // component k, in a V# swizzled across the lanes (radeonsi), then GS EMIT; EndPrim: GS CUT
-    bool gs_emit(bool emit) {
-        if (!emit) return gs_msg(kMsgGsCut), true;
-        const uint32_t n_out = static_cast<uint32_t>(ir.outputs.size()), mx = ir.gs_max_vertices;
+    // Emit: the outputs of lanes below gs_max_vertices go to the stream's GSVS ring at dword (k * max + count) of
+    // each output component k, in a V# swizzled across the lanes (radeonsi), then GS EMIT; EndPrim: GS CUT; the
+    // stream in bits 8-9 of the message
+    bool gs_emit(bool emit, uint8_t stream) {
+        if (stream >= S::kMaxVertexStreams || r_cnt[stream] == kNone) return false;
+        if (!emit) return gs_msg(static_cast<uint16_t>(kMsgGsCut | stream << 8)), true;
+        const uint32_t n_out = static_cast<uint32_t>(ir.outputs.size()), mx = ir.gs_max_vertices, cnt = r_cnt[stream];
         const Opd in = R(vreg(Rc::kS, 2, 2)), save = R(vreg(Rc::kS, 2, 2)), off = tv();
-        valu(VOp::kCmpGtU, in, L(mx), R(r_cnt));
-        valu(VOp::kLshlrev, off, H(128u + 2u), R(r_cnt));
+        valu(VOp::kCmpGtU, in, L(mx), R(cnt));
+        valu(VOp::kLshlrev, off, H(128u + 2u), R(cnt));
         Vec<Opd> addr;
         for (uint32_t k = 0; k < n_out * 4u; ++k) {
             const uint32_t base = k * mx * 4u;
@@ -839,13 +842,13 @@ struct Cg {
         for (uint32_t k = 0, big = 0; k < n_out * 4u; ++k) {
             const uint32_t base = k * mx * 4u;
             const Opd a = base < 4096u ? off : addr[big++];
-            mubuf(kBufStore1, R(io_reg(out_vr, k / 4u, static_cast<uint8_t>(k % 4u))), a, R(r_gsvs), R(r_gs2vs),
+            mubuf(kBufStore1, R(io_reg(out_vr, k / 4u, static_cast<uint8_t>(k % 4u))), a, R(r_gsvs[stream]), R(r_gs2vs),
                   base < 4096u ? base : 0u, static_cast<uint16_t>(kFStore | kFOffen | kFGlc | kFSlc));
         }
         sopp(kPWait, 0x0F70u); // vmcnt(0): the vertex is in the ring when the VGT counts it
-        gs_msg(kMsgGsEmit);
+        gs_msg(static_cast<uint16_t>(kMsgGsEmit | stream << 8));
         sop1(kSMovB64, H(kExec), save);
-        valu(VOp::kAddI, R(r_cnt), H(128u + 1u), R(r_cnt));
+        valu(VOp::kAddI, R(cnt), H(128u + 1u), R(cnt));
         return true;
     }
 
@@ -2030,7 +2033,7 @@ bool Cg::emit_inst(const S::Inst& ins) {
         case S::Op::kAtomImg:
             return emit_mem(ins);
         case S::Op::kEmit: case S::Op::kEndPrim:
-            return gs && gs_emit(ins.op == S::Op::kEmit);
+            return gs && gs_emit(ins.op == S::Op::kEmit, ins.unit);
         default:
             return emit_alu(ins);
     }
@@ -3248,13 +3251,19 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
             g.r_vsprim = g.vreg(Rc::kV);
             g.copy(R(g.r_vsprim), R(g.fixed(Rc::kV, 2)));
         }
-        // copy shader: input i (GS output i) component c at GSVS dword (i * 4 + c) * max * 16 + VGPR0 (radeonsi)
+        // copy shader: input i (GS output i) component c at GSVS dword (i * 4 + c) * max * 16 + VGPR0 (radeonsi);
+        // VGPR0 includes the region of the wave's vertex stream (streamout config bits 24-25 with stream output)
         Opd ring, vo;
         if (copy) {
             out_meta.gs_max_vert = opts.gs_copy_max, out_meta.gsvs_comps = static_cast<uint16_t>(n_in * 4u);
+            out_meta.gs_streams = opts.gs_copy_streams;
             ring = g.smrd(kSmLoad4, R(g.r_vtab), kGcnVtxRingOff, 4);
             vo = g.tv();
             g.valu(VOp::kLshlrev, vo, H(128u + 2u), R(vid));
+            if (so && opts.gs_copy_streams > 1u) {
+                g.r_sid = g.vreg(Rc::kV);
+                g.valu(VOp::kBfeU, R(g.r_sid), R(g.fixed(Rc::kS, kGcnVsUserSgprs)), H(128u + 24u), H(128u + 2u));
+            }
             g.wait_lgkm();
         }
         for (uint32_t i = 0; i < n_in; ++i) {
@@ -3314,17 +3323,24 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
         g.r_vtab = g.fixed(Rc::kS, 0, 2);
         g.r_gs2vs = g.fixed(Rc::kS, kGcnGsUserSgprs), g.r_wave = g.fixed(Rc::kS, kGcnGsUserSgprs + 1u);
         g.regs[g.r_gs2vs].flags = kRegWhole, g.regs[g.r_wave].flags = kRegWhole;
-        g.r_esgs = g.vreg(Rc::kS, 4, 4, kRegWhole), g.r_gsvs = g.vreg(Rc::kS, 4, 4, kRegWhole);
-        for (uint32_t k = 0; k < 2u; ++k) {
+        // the GS table: the ESGS V#, then the GSVS V# of each vertex stream
+        const uint32_t streams = S::vertex_streams(ir);
+        if (streams > S::kMaxVertexStreams) return false;
+        g.r_esgs = g.vreg(Rc::kS, 4, 4, kRegWhole);
+        for (uint32_t k = 0; k <= streams; ++k) {
+            const uint32_t r = k ? (g.r_gsvs[k - 1u] = g.vreg(Rc::kS, 4, 4, kRegWhole)) : g.r_esgs;
             MInst m;
-            m.k = Mk::kSmrd, m.op = kSmLoad4, m.d = R(k ? g.r_gsvs : g.r_esgs), m.s[0] = R(g.r_vtab), m.a = k * 16u;
+            m.k = Mk::kSmrd, m.op = kSmLoad4, m.d = R(r), m.s[0] = R(g.r_vtab), m.a = k * 16u;
             g.put(m);
         }
         g.wait_lgkm();
         g.sop1(kSMovB64, R(g.r_live), H(kExec));
         g.sop1(kSMovB64, R(g.r_run), H(kExec));
-        g.r_cnt = g.vreg(Rc::kV);
-        g.copy(R(g.r_cnt), H(kInl0));
+        for (uint32_t k = 0; k < streams; ++k) {
+            g.r_cnt[k] = g.vreg(Rc::kV);
+            g.copy(R(g.r_cnt[k]), H(kInl0));
+        }
+        out_meta.gs_streams = static_cast<uint8_t>(streams);
         if (!g.gs_slot.resize(n_in)) return false;
         uint32_t slots = 0;
         for (uint32_t i = 0; i < n_in; ++i) {
@@ -3579,7 +3595,14 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
                 g.valu(VOp::kMulLoU, t, L(so->buf[b].stride), idx);
                 g.sop2(kSLshlB32, sb, R(g.fixed(Rc::kS, kGcnVsUserSgprs + 2u + b)), H(128u + 2u));
                 g.valu(VOp::kAddI, u, sb, t);
-                g.valu(VOp::kCndmask, off[b], L(0x80000000u), u, in);
+                Opd inb = in;
+                if (g.r_sid != kNone) { // buffers of other streams than the wave's store nothing
+                    const Opd m = R(g.vreg(Rc::kS, 2, 2));
+                    inb = R(g.vreg(Rc::kS, 2, 2));
+                    g.valu(VOp::kCmpEqU, m, L(so->buf[b].stream), R(g.r_sid));
+                    g.sop2(kSAndB64, inb, in, m);
+                }
+                g.valu(VOp::kCndmask, off[b], L(0x80000000u), u, inb);
                 vb[b] = g.smrd(kSmLoad4, R(g.r_vtab), kGcnVtxSoOff + b * 16u, 4);
             }
             g.wait_lgkm();
@@ -3593,6 +3616,18 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
                 for (uint8_t c = 0; c < sd.count; ++c)
                     g.mubuf(kBufStore1, outv(o, static_cast<uint8_t>(sd.first + c)), off[sd.buffer], vb[sd.buffer], H(kInl0),
                             sd.offset + c * 4u, static_cast<uint16_t>(kFStore | kFOffen | kFGlc));
+            }
+            if (g.r_sid != kNone) { // vertices of streams above 0 are not rasterized: their waves end without exports
+                const Opd save = R(g.vreg(Rc::kS, 2, 2)), m = R(g.vreg(Rc::kS, 2, 2));
+                const uint32_t rast = g.new_label();
+                g.valu(VOp::kCmpEqU, m, H(kInl0), R(g.r_sid));
+                g.sop1(kSMovB64, save, H(kExec));
+                g.sop2(kSAndB64, H(kExec), H(kExec), m);
+                g.branch(kPExecnz, rast);
+                g.sopp(kPWait, 0x0F70u);
+                g.sopp(kPEnd);
+                g.place_label(rast);
+                g.sop1(kSMovB64, H(kExec), save);
             }
         }
         for (uint32_t i = 0; i < n_out; ++i) {
@@ -3616,7 +3651,6 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
                 ++params;
             }
         }
-        if (pos_idx < 0) return false;
         if (vs_primid) {
             if (params >= GcnPipeShader::kMaxParams) return false;
             out_meta.varyings[params] = {S::Sem::kPrimitiveId, 0, S::Interp::kFlat};
@@ -3639,9 +3673,15 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
                 g.exp(static_cast<uint8_t>(12u + pos_n++), v, 0xF, 0);
             }
         out_meta.pos_exports = pos_n;
-        const uint32_t o = static_cast<uint32_t>(pos_idx);
-        const Opd v[4] = {outv(o, 0), outv(o, 1), outv(o, 2), outv(o, 3)};
-        g.exp(12u, v, 0xF, kFDone); // POS0
+        if (pos_idx >= 0) {
+            const uint32_t o = static_cast<uint32_t>(pos_idx);
+            const Opd v[4] = {outv(o, 0), outv(o, 1), outv(o, 2), outv(o, 3)};
+            g.exp(12u, v, 0xF, kFDone); // POS0
+        } else { // no position written (vertex shaders before a geometry shader that makes its own): (0, 0, 0, 1)
+            const Opd z = g.vgpr(H(kInl0)), one = g.vgpr(L(0x3F800000u));
+            const Opd v[4] = {z, z, z, one};
+            g.exp(12u, v, 0xF, kFDone);
+        }
     } else if (!g.cs) {
         Vec<uint32_t> mrt;
         int32_t depth_idx = -1, color1 = -1, mask_idx = -1;
