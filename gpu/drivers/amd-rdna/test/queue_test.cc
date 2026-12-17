@@ -101,6 +101,18 @@ void consume(const Device& d, uint64_t wptr) {
     consumed = wptr;
 }
 
+// The register map keeps the Navi 1x/2x absolute offsets of the former constants.
+constexpr Regs kNavi2x = gc103_regs();
+static_assert(kNavi2x.grbm_gfx_cntl == 0x2022 && kNavi2x.sh_mem_config == 0x230d && kNavi2x.doorbell_aper == 0xde0);
+static_assert(kNavi2x.mec_cntl == 0x21b5 && kNavi2x.me_cntl == 0x21b6 && gc101_regs().mec_cntl == 0x208d);
+static_assert(kNavi2x.mec_halt == 0x50000000 && kNavi2x.mec_halted == 0x50000000 && kNavi2x.me_halt == 0x15000000);
+static_assert(kNavi2x.fb_base == 0x295c && kNavi2x.fb_top == 0x295d && kNavi2x.fb_offset == 0x2947);
+static_assert(kNavi2x.sys_low == 0x2961 && kNavi2x.sys_high == 0x2962 && kNavi2x.context0 == 0x285c);
+static_assert(kNavi2x.cp_stat == 0x21a0 && kNavi2x.rlc_boot == 0xee8d && kNavi2x.memsize == 0xde3);
+static_assert(kNavi2x.hdp_invalidate == 0xff1 && kNavi2x.hdp_flush == 0xe17 && kNavi2x.psp == 0x16040);
+static_assert(kNavi2x.gb_addr_config == 0x263e && kNavi2x.cp(0x1dfc) == 0x305c && kNavi2x.cp(0x1fdf) == 0x323f);
+static_assert(kNavi2x.csib == 0xeca2 && !kNavi2x.s2a_doorbell && !kNavi2x.gc1);
+
 void exercise(Isa isa) {
     for (auto& v : mmio) v = 0;
     consumed = bells[3] = 0;

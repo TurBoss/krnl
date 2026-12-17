@@ -13,10 +13,10 @@ namespace {
 // smu_v13_0_7_ppsmc.h, mp_13_0_0_offset.h (MP1 segment 0)
 constexpr uint32_t kMsgReg = 0x282, kParamReg = 0x292, kRespReg = 0x29a;
 constexpr uint32_t kGetSmuVersion = 0x2, kAllowedLow = 0x4, kAllowedHigh = 0x5, kEnableAll = 0x6;
-constexpr uint32_t kRunningLow = 0xc, kRunningHigh = 0xd;
+constexpr uint32_t kRunningLow = 0xc, kRunningHigh = 0xd, kDisallowGfxOff = 0x29;
 constexpr uint32_t kFirmwareFlags = 0x03b00000u | 0x3010024u; // SMN byte address
 constexpr uint32_t kRespOk = 1;
-constexpr unsigned kGfxImu = 37;
+constexpr unsigned kGfxImu = 37, kGfxOff = 19;
 
 // FW_DATA_READ, DPM_GFXCLK, DPM_SOCCLK, DPM_MP0CLK, THROTTLERS, VR0HOT,
 // FW_CTF, FAN_CONTROL, GFX_IMU and MEM_TEMP_READ. No GFXOFF, BACO or deep sleep.
@@ -79,15 +79,18 @@ const char* smu_start(Device& d, uint64_t vram_size, SmuState& s) {
     s.scpm = scpm_status(d, vram_size);
     if ((s.response = smu_message(d, kGetSmuVersion, 0, &s.version)) != kRespOk) return "SMU firmware not running";
     if (!running_features(d, s)) return "SMU feature status";
-    if (s.features >> kGfxImu & 1u) return nullptr; // enabled by an earlier server instance
-    if (!s.scpm) {
-        if ((s.response = smu_message(d, kAllowedHigh, static_cast<uint32_t>(kAllowed >> 32))) != kRespOk ||
-            (s.response = smu_message(d, kAllowedLow, static_cast<uint32_t>(kAllowed))) != kRespOk)
+    if (!(s.features >> kGfxImu & 1u)) {
+        if (!s.scpm && ((s.response = smu_message(d, kAllowedHigh, static_cast<uint32_t>(kAllowed >> 32))) != kRespOk ||
+                        (s.response = smu_message(d, kAllowedLow, static_cast<uint32_t>(kAllowed))) != kRespOk))
             return "SMU allowed features";
+        if ((s.response = smu_message(d, kEnableAll, 0)) != kRespOk) return "SMU feature enable";
+        if (!running_features(d, s)) return "SMU feature status";
+        if (!(s.features >> kGfxImu & 1u)) return "SMU GFX IMU feature off";
     }
-    if ((s.response = smu_message(d, kEnableAll, 0)) != kRespOk) return "SMU feature enable";
-    if (!running_features(d, s)) return "SMU feature status";
-    return s.features >> kGfxImu & 1u ? nullptr : "SMU GFX IMU feature off";
+    // The driver accesses GC registers at any time: keep the GC powered.
+    if (s.features >> kGfxOff & 1u && (s.response = smu_message(d, kDisallowGfxOff, 0)) != kRespOk)
+        return "SMU GFXOFF";
+    return nullptr;
 }
 
 } // namespace fb::rdna

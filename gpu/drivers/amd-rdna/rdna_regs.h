@@ -24,7 +24,7 @@ struct Regs {
     uint32_t pcie_index = 0, pcie_data = 0; // NBIO RSMU_INDEX/DATA, GC 11 only
     uint32_t s2a_doorbell = 0;        // S2A_DOORBELL_ENTRY_0_CTRL, beyond the MMIO BAR
 
-    uint32_t cp(uint32_t seg0_offset) const { return gc + seg0_offset; }
+    constexpr uint32_t cp(uint32_t seg0_offset) const { return gc + seg0_offset; }
 };
 
 constexpr uint32_t kGc103Seg0 = 0x1260, kGc103Seg1 = 0xa000, kNbioSeg2 = 0xd20, kHdpSeg0 = 0xf20, kMp0Seg0 = 0x16000;

@@ -52,9 +52,9 @@ int main() {
     assert(sent == 8);
     for (unsigned i = 0; i < 8; ++i) assert(log[i][0] == order[i][0] && log[i][1] == order[i][1]);
     assert(s.version == 0x00524a00 && s.features == enable_to && s.response == 1);
-    // A restarted server finds the features enabled.
-    sent = 0;
-    assert(!smu_start(d, 8ull << 30, s) && sent == 3);
+    // A restarted server finds the features enabled and keeps GFXOFF disallowed.
+    sent = 0, running |= 1ull << 19;
+    assert(!smu_start(d, 8ull << 30, s) && sent == 4 && log[3][0] == 0x29);
 
     sent = 0, running = 0x63, enable_to = 0x63;
     assert(smu_start(d, 8ull << 30, s) && sent == 8); // GFX IMU did not come up
