@@ -230,16 +230,16 @@ struct Fat32Fs {
     }
 
     bool fsync_all() {
+        bool ok = true;
         for (size_t i = 0; i < kCacheSlots; ++i) {
-            if (cache_valid[i] && cache_dirty[i]) {
-                sec_io_slot(true, cache_sec[i], i);
-                cache_dirty[i] = false;
-            }
+            if (!cache_valid[i] || !cache_dirty[i]) continue;
+            if (sec_io_slot(true, cache_sec[i], i)) cache_dirty[i] = false;
+            else ok = false;
         }
         abi::Sqe sync = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(blk_fd), 0, 0, 0, 302);
-        sync.aux[1] = 0;
-        while (usr::ring_call(*ring, sync) == abi::kErrAgain) {}
-        return true;
+        sync.flags = abi::kSqeFlagShm;
+        sync.aux[0] = shm_id;
+        return usr::call_service(*ring, sync) >= 0 && ok;
     }
 
     bool probe_and_mount(int32_t fd) {
@@ -1019,8 +1019,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     clen = sizeof(msg.data);
                 }
                 if (clen >= 4 && src[0] == 's' && src[1] == 'y' && src[2] == 'n' && src[3] == 'c') {
-                    fs.fsync_all();
-                    reply_status = static_cast<int32_t>(clen);
+                    reply_status = fs.fsync_all() ? static_cast<int32_t>(clen) : abi::kErrIo;
                 } else {
                     reply_status = abi::kErrInval;
                 }
