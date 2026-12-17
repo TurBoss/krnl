@@ -17,13 +17,16 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
 - **Doubles** (kPipeFeat2Doubles, kPipeFeat2DoubleFma): each double of a source is copied into a VGPR
   pair. Neg and abs become VOP3 modifiers, and results are written back word by word.
   - Native: v_add/mul/fma/min/max_f64, the f64 compares, and the conversions to and from f32, i32
-    and u32. On GFX7+ also v_floor/ceil/trunc/rndne_f64. DMad and DFma both use v_fma_f64, which
-    rounds once.
+    and u32. On GFX7+ also v_floor/ceil/trunc/rndne_f64.
+  - DMad and DFma both use v_fma_f64. It rounds once: Sea Islands ISA (Feb 2013) section 12.10 says "A
+    single round is performed on the sum - the product of src0 and src1 is not truncated or rounded".
+    The Kabini confirmed it bit for bit (tmp/hw-am/f64p, 2026-12-17).
   - gcn_native_doubles() lists the native set. lower_doubles() replaces the other ops before
     compiling: DDiv, DRcp, DSqrt and DRsq (v_rcp/v_rsq/v_sqrt_f64 are approximations), DFract
     (v_fract_f64 stops below 1.0), DSign, and the rounding ops on GFX6.
-  - FLOAT_MODE keeps f64 denormals. Sat is the VOP3 clamp plus an add of +0, so a clamped -0
-    becomes +0.
+  - FLOAT_MODE keeps f64 denormals. Sat is the VOP3 clamp alone. Section 6.2.1 of the same manual
+    says the clamp range is [-1.0, +1.0], but the Kabini clamps f64 results to [0, 1] and returns +0
+    for -0 and NaN (DX10_CLAMP).
   - VALU ops on doubles read and write their pairs whole for liveness. Pairs never spill; the
     single registers around them do.
 

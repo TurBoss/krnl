@@ -2213,11 +2213,6 @@ bool Cg::emit_double(const S::Inst& ins) {
             case S::Op::kDNe: cmp(VOp::kCmpNeqF64); break;
             default: return false; // lowered before (lower_doubles)
         }
-        if (sat) { // a zero of either sign from the clamp becomes +0
-            const Opd z = R(vreg(Rc::kV, 2, 1));
-            valu(VOp::kAddF64, z, r, H(kInl0));
-            res[k] = z;
-        }
     }
     for (uint8_t k = 0; k < 2; ++k) { // after all sources were read
         if (!(d.mask >> k & 1u)) continue;
