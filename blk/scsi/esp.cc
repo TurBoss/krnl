@@ -202,6 +202,7 @@ BlkDev* probe_esp_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
 
     usr::init_heap(&ring); // for the log
     esp_reset(d.io);
+    usr::pci_dma_on(ring, pinfo);
 
     d.base.name        = "esp-scsi";
     d.base.max_targets = 8u;

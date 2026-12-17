@@ -387,6 +387,7 @@ UsbHcd* probe_ehci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         (void)usr::ring_call(ring, hsq);
     }
     halt(d);
+    usr::pci_dma_on(ring, pinfo);
 
     for (uint32_t i = 0; i < 1024u; ++i) d->frames()[i] = abi::cpu_to_le32(kTerminate);
     EhciQh& head = d->sh->head;

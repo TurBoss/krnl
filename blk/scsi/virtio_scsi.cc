@@ -83,6 +83,7 @@ static_assert(offsetof(VirtioScsiDma, data) == 0x3000u);
 struct VirtioScsiHba {
     ScsiHba        base;
     uintptr_t      cfg = 0;
+    uint32_t       bdf = 0;
     uintptr_t      notify = 0, notify_base = 0;
     uint32_t       notify_mult = 0;
     uintptr_t      isr = 0;
@@ -107,6 +108,7 @@ bool vscsi_start(VirtioScsiHba* d, abi::IoRing& ring) {
     d->running = false;
     w8(d->cfg + 0x14, 0u);
     if (!wait_done(ring, nullptr, 1000u, [&] { return r8(d->cfg + 0x14) == 0; })) return false;
+    usr::pci_dma_on(ring, d->bdf);
     auto* raw = reinterpret_cast<volatile uint8_t*>(d->dma);
     for (size_t i = 0; i < offsetof(VirtioScsiDma, req); ++i) raw[i] = 0u;
 
@@ -277,6 +279,7 @@ BlkDev* probe_virtio_scsi_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
 
     d.dma    = reinterpret_cast<VirtioScsiDma*>(va);
     d.dma_pa = pa;
+    d.bdf = abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func);
     if (!vscsi_start(&d, ring)) return nullptr;
     d.irq.claim(ring, pinfo.irq);
 

@@ -561,6 +561,7 @@ const char* hda_start(HdaDev* d, abi::IoRing& ring, const abi::PciDevInfo& pinfo
     usr::sleep_ms(ring, 1);
     w32(d->mmio, kHdaGctl, 1u);
     if (!wait_bits(ring, d->mmio, kHdaGctl, 1u, 1u)) return "reset does not end";
+    usr::pci_dma_on(ring, pinfo);
     usr::sleep_ms(ring, 2);
     const uint16_t codecs = r16(d->mmio, kHdaStatests) & 0x7FFFu;
     if (!codecs) return "no codec";

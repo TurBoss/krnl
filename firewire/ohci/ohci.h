@@ -5,6 +5,7 @@
 #pragma once
 
 #include "abi/pci.h"
+#include "common/pci_client.h"
 #include "common/ring_client.h"
 #include "core/firewire.h"
 
