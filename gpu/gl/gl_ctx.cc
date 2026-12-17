@@ -1273,7 +1273,7 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     abi::DrmResp r0{};
     if (drm_call(gc, &r0) && r0.handle != 0u) {
         g.bo[0] = g.bo[1] = r0.handle;
-        g.front_present = !framebuffer;
+        g.front_present = !(r0.caps & abi::kDrmCapBoScanout); // the screen may belong to another program
         gc.flags = abi::kGemFlagVram;
         abi::DrmResp r1{};
         if (double_buffer && drm_call(gc, &r1) && r1.handle != 0u) {
