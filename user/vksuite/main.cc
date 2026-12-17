@@ -4926,6 +4926,180 @@ void test_dynamic_indexing() {
     free_cs(c);
 }
 
+// Pipeline statistics: every counter of a quad, a primary's queries counting the draw of a secondary, the counters
+// of geometry shader instances and of a dispatch; results read on the host and copied by the device
+VkQueryPool stats_pool(VkQueryPipelineStatisticFlags bits) {
+    VkQueryPoolCreateInfo qci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+    qci.queryType = VK_QUERY_TYPE_PIPELINE_STATISTICS, qci.queryCount = 1, qci.pipelineStatistics = bits;
+    VkQueryPool qp = VK_NULL_HANDLE;
+    check_vk(vkCreateQueryPool(C.dev, &qci, nullptr, &qp), "vkCreateQueryPool");
+    return qp;
+}
+
+bool stats_results(VkQueryPool qp, uint64_t* v, uint32_t n) {
+    return check_vk(vkGetQueryPoolResults(C.dev, qp, 0, 1, n * 8, v, n * 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT),
+                    "vkGetQueryPoolResults");
+}
+
+void stats_check(const char* what, uint64_t v, uint64_t lo, uint64_t hi) {
+    char msg[128];
+    snprintf(msg, sizeof(msg), "%s: %llu, expected %llu..%llu", what, static_cast<unsigned long long>(v),
+             static_cast<unsigned long long>(lo), static_cast<unsigned long long>(hi));
+    check(v >= lo && v <= hi, msg);
+}
+
+void test_pipeline_statistics() {
+    g_test = "pipeline-statistics";
+    if (!C.features.pipelineStatisticsQuery) {
+        printf("[vksuite] skip %s: no pipelineStatisticsQuery\n", g_test);
+        return;
+    }
+    const uint32_t kAll = 0x7ff, px = W / 2 * H;
+    Img rt = make_image(kColorFmt, W, H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    VkRenderPass rp = make_pass(1, VK_FORMAT_UNDEFINED);
+    VkFramebuffer fb = make_fb(rp, &rt.view, 1);
+    PipeDesc pd;
+    pd.vs = G.color_vs, pd.fs = G.color_fs, pd.layout = G.push_layout, pd.rp = rp;
+    VkPipeline p = make_pipeline(pd);
+    const PushBlock pb{0, 0, 0, 0, {1, 1, 1, 1}};
+    const VkClearValue cc = clear_color(0, 0, 0, 1);
+    const VkDeviceSize off = 0;
+    quad(reinterpret_cast<Vtx*>(G.vb.map), -1, -1, 0, 1, 1, 0.5f, 0); // left half
+
+    // every counter around one draw
+    VkQueryPool all = stats_pool(kAll);
+    begin();
+    vkCmdResetQueryPool(C.cmd, all, 0, 1);
+    begin_pass(rp, fb, &cc, 1);
+    vkCmdBeginQuery(C.cmd, all, 0, 0);
+    vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+    vkCmdBindVertexBuffers(C.cmd, 0, 1, &G.vb.buf, &off);
+    vkCmdPushConstants(C.cmd, G.push_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pb), &pb);
+    vkCmdDraw(C.cmd, 6, 1, 0, 0);
+    vkCmdEndQuery(C.cmd, all, 0);
+    vkCmdEndRenderPass(C.cmd);
+    submit();
+    uint64_t v[11] = {};
+    if (stats_results(all, v, 11)) {
+        stats_check("input assembly vertices", v[0], 6, 6);
+        stats_check("input assembly primitives", v[1], 2, 2);
+        stats_check("vertex shader invocations", v[2], 4, 6);
+        stats_check("geometry shader invocations", v[3], 0, 0);
+        stats_check("geometry shader primitives", v[4], 0, 0);
+        stats_check("clipping invocations", v[5], 2, 2);
+        stats_check("clipping primitives", v[6], 2, 2);
+        stats_check("fragment shader invocations", v[7], px, 2 * px);
+        stats_check("control shader patches", v[8], 0, 0);
+        stats_check("evaluation shader invocations", v[9], 0, 0);
+        stats_check("compute shader invocations", v[10], 0, 0);
+    }
+
+    // inherited by a secondary: the draw there counts, the results are copied in bit order with availability
+    VkQueryPool some = stats_pool(VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT |
+                                  VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT |
+                                  VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT);
+    VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    ai.commandPool = C.pool, ai.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY, ai.commandBufferCount = 1;
+    VkCommandBuffer sec = VK_NULL_HANDLE;
+    check_vk(vkAllocateCommandBuffers(C.dev, &ai, &sec), "allocate secondary");
+    VkCommandBufferInheritanceInfo inh{VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO};
+    inh.renderPass = rp, inh.framebuffer = fb;
+    inh.pipelineStatistics = VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT |
+                             VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT |
+                             VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT;
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi.flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT, bi.pInheritanceInfo = &inh;
+    vkBeginCommandBuffer(sec, &bi);
+    const VkRect2D sc{{0, 0}, {W, H}};
+    vkCmdSetScissor(sec, 0, 1, &sc);
+    vkCmdBindPipeline(sec, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+    vkCmdBindVertexBuffers(sec, 0, 1, &G.vb.buf, &off);
+    vkCmdPushConstants(sec, G.push_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pb), &pb);
+    vkCmdDraw(sec, 6, 1, 0, 0);
+    check_vk(vkEndCommandBuffer(sec), "end secondary");
+    Buf res = make_buffer(4 * 8, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    memset(res.map, 0xff, res.size);
+    begin();
+    vkCmdResetQueryPool(C.cmd, some, 0, 1);
+    vkCmdBeginQuery(C.cmd, some, 0, 0);
+    begin_pass(rp, fb, &cc, 1, VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
+    vkCmdExecuteCommands(C.cmd, 1, &sec);
+    vkCmdEndRenderPass(C.cmd);
+    vkCmdEndQuery(C.cmd, some, 0);
+    vkCmdCopyQueryPoolResults(C.cmd, some, 0, 1, res.buf, 0, 32,
+                              VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(C.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    submit();
+    const auto* r = reinterpret_cast<const uint64_t*>(res.map);
+    stats_check("secondary: vertex shader invocations", r[0], 4, 6);
+    stats_check("secondary: fragment shader invocations", r[1], px, 2 * px);
+    stats_check("secondary: compute shader invocations", r[2], 0, 0);
+    stats_check("secondary: availability", r[3], 1, 1);
+    vkFreeCommandBuffers(C.dev, C.pool, 1, &sec);
+    free_buffer(res);
+
+    // 32 geometry shader instances of one point, a strip of 30 triangles each
+    if (C.features.geometryShader) {
+        VkShaderModule m[3] = {MODULE(kSpv_gs_adj_vert), MODULE(kSpv_gs_rows_geom), MODULE(kSpv_gs_color_frag)};
+        VkPipelineLayout layout = empty_layout();
+        PipeDesc gd;
+        gd.vs = m[0], gd.gs = m[1], gd.fs = m[2], gd.layout = layout, gd.rp = rp, gd.topo = VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+        VkPipeline gp = make_pipeline(gd);
+        const Vtx pt{0, 0, 1, 1, 1, 1};
+        memcpy(G.vb.map, &pt, sizeof(pt));
+        begin();
+        vkCmdResetQueryPool(C.cmd, all, 0, 1);
+        begin_pass(rp, fb, &cc, 1);
+        vkCmdBeginQuery(C.cmd, all, 0, 0);
+        vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gp);
+        vkCmdBindVertexBuffers(C.cmd, 0, 1, &G.vb.buf, &off);
+        vkCmdDraw(C.cmd, 1, 1, 0, 0);
+        vkCmdEndQuery(C.cmd, all, 0);
+        vkCmdEndRenderPass(C.cmd);
+        submit();
+        if (stats_results(all, v, 11)) {
+            stats_check("geometry: input assembly primitives", v[1], 1, 1);
+            stats_check("geometry: geometry shader invocations", v[3], 32, 32);
+            stats_check("geometry: geometry shader primitives", v[4], 32 * 30, 32 * 30);
+            stats_check("geometry: clipping invocations", v[5], 32 * 30, 32 * 30);
+            stats_check("geometry: fragment shader invocations", v[7], 30 * 32, 2 * 30 * 32);
+        }
+        vkDestroyPipeline(C.dev, gp, nullptr);
+        vkDestroyPipelineLayout(C.dev, layout, nullptr);
+        for (VkShaderModule s : m) vkDestroyShaderModule(C.dev, s, nullptr);
+    }
+
+    // a dispatch of 3x2 groups of 4 invocations
+    if (g_compute) {
+        const VkDescriptorType t = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        CsPipe c = make_cs(kSpv_groups_comp, sizeof(kSpv_groups_comp), &t, 1, 0);
+        Buf b = make_buffer(4 * 8, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        memset(b.map, 0, b.size);
+        cs_buffer(c, 0, t, b, 0, VK_WHOLE_SIZE);
+        begin();
+        vkCmdResetQueryPool(C.cmd, some, 0, 1);
+        vkCmdBeginQuery(C.cmd, some, 0, 0);
+        bind_cs(c);
+        vkCmdDispatch(C.cmd, 3, 2, 1);
+        vkCmdEndQuery(C.cmd, some, 0);
+        submit();
+        if (stats_results(some, v, 3)) {
+            stats_check("dispatch: vertex shader invocations", v[0], 0, 0);
+            stats_check("dispatch: compute shader invocations", v[2], 24, 24);
+        }
+        free_buffer(b);
+        free_cs(c);
+    }
+    vkDestroyQueryPool(C.dev, all, nullptr);
+    vkDestroyQueryPool(C.dev, some, nullptr);
+    vkDestroyPipeline(C.dev, p, nullptr);
+    vkDestroyFramebuffer(C.dev, fb, nullptr);
+    vkDestroyRenderPass(C.dev, rp, nullptr);
+    free_image(rt);
+}
+
 // Draw, dispatches that read its target, a draw of the vertices they wrote, all in one command buffer
 void test_compute_graphics() {
     g_test = "compute-graphics";
@@ -5539,6 +5713,7 @@ extern "C" int main() { // krnl libc entry
         test_compute_gather();
         test_compute_scratch();
         test_dynamic_indexing();
+        test_pipeline_statistics();
         test_compute_graphics();
         test_storage_graphics(false);
         test_storage_graphics(true);
