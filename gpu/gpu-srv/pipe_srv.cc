@@ -1817,15 +1817,22 @@ void pipe_client_destroy(fb::FbDev* dev, PipeClient* pc) {
     destroy(pc);
 }
 
+static bool fixed_card(const fb::FbDev* dev) { return !dev->pipe_draw && dev->draw_tris && dev->pipe_caps; }
 bool pipe_set_fixed(const fb::FbDev* dev, PipeClient& pc) {
-    if (!dev->pipe_draw && dev->draw_tris && dev->pipe_caps) pc.fixed = true;
+    if (fixed_card(dev)) pc.fixed = true;
     return pc.fixed;
 }
 bool pipe_is_fixed(const PipeClient* pc) { return pc && pc->fixed; }
+// Shaders are not run in software for a card without them
+static bool no_shaders(const fb::FbDev* dev, const PipeClient* pc) { return fixed_card(dev) && !g_fixed && !pipe_is_fixed(pc); }
 
 void pipe_caps(fb::FbDev* dev, abi::PipeCaps& c, const PipeClient* pc) {
-    const FixedScope scope(g_fixed || pipe_is_fixed(pc));
     c = {};
+    if (no_shaders(dev, pc)) {
+        c.hw_level = static_cast<uint32_t>(abi::PipeLevel::kFixed), c.size = sizeof(c);
+        return;
+    }
+    const FixedScope scope(g_fixed || pipe_is_fixed(pc));
     if (hw_mode(dev) && dev->pipe_caps) {
         dev->pipe_caps(dev, c);
         c.features |= abi::kPipeFeatHw | (sw_fallback(dev) ? abi::kPipeFeatFallback : 0u);
@@ -1854,8 +1861,9 @@ void pipe_caps(fb::FbDev* dev, abi::PipeCaps& c, const PipeClient* pc) {
 }
 
 bool pipe_fmt_caps(fb::FbDev* dev, PipeFmt fmt, uint32_t& caps, const PipeClient* pc) {
-    const FixedScope scope(pipe_is_fixed(pc));
     caps = 0;
+    if (no_shaders(dev, pc)) return false;
+    const FixedScope scope(pipe_is_fixed(pc));
     if (hw_mode(dev)) return dev->pipe_fmt_caps && (caps = dev->pipe_fmt_caps(dev, fmt), true);
     if (g_sw_backend.fmt_caps) caps = g_sw_backend.fmt_caps(fmt);
     return g_sw_backend.fmt_caps != nullptr;
@@ -2022,6 +2030,7 @@ int32_t pipe_exec_lost(fb::FbDev* dev, PipeClient& pc, const uint8_t* cmd, uint3
 
 int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, FileId file, const uint8_t* cmd, uint32_t words, uint32_t* slice,
                   const uint8_t* payload) {
+    if (no_shaders(dev, &pc)) return abi::kErrNotImpl;
     const FixedScope scope(pc.fixed);
     uint32_t whole = ~0u;
     uint32_t& budget = slice ? *slice : whole;
