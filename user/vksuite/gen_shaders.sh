@@ -1,5 +1,5 @@
 #!/bin/bash
-# Regenerates shaders.h from shaders/*.{vert,geom,frag,comp} (glslangValidator, spirv-val)
+# Regenerates shaders.h from shaders/*.{vert,tesc,tese,geom,frag,comp} (glslangValidator, spirv-val)
 # Copyright (C) 2026 René Rebe <rene@exactco.de>
 # SPDX-License-Identifier: GPL-2.0-only
 set -e
@@ -16,7 +16,7 @@ compile() {
 	echo "#pragma once"
 	echo
 	echo "#include <stdint.h>"
-	for f in shaders/*.vert shaders/*.geom shaders/*.frag shaders/*.comp; do
+	for f in shaders/*.vert shaders/*.tesc shaders/*.tese shaders/*.geom shaders/*.frag shaders/*.comp; do
 		b=$(basename "$f"); n=kSpv_${b%.*}_${b##*.}
 		compile --vn "$n" -o "$tmp/$b.h" "$f"
 		compile -o "$tmp/$b.spv" "$f"
