@@ -5739,10 +5739,14 @@ uint64_t gcn_fence(FbDev* self) {
     return seq;
 }
 
+// A miss flushes the HDP and reads again; a hung GPU is gpu-srv's to find (Pace::poll calls hw_wait_idle)
 bool gcn_fence_passed(FbDev* self, uint64_t token) {
     const GcnDev* d = gcn_dev(self);
-    const uint32_t done = abi::le32_to_cpu(reinterpret_cast<const volatile uint32_t*>(d->wb_va)[kWbFenceIdx]);
-    return static_cast<int32_t>(done - static_cast<uint32_t>(token)) >= 0;
+    const auto* wb = reinterpret_cast<const volatile uint32_t*>(d->wb_va);
+    auto passed = [wb, token] { return static_cast<int32_t>(abi::le32_to_cpu(wb[kWbFenceIdx]) - static_cast<uint32_t>(token)) >= 0; };
+    if (passed()) return true;
+    gcn_hdp_flush(d);
+    return passed();
 }
 } // namespace fb::gcn
 

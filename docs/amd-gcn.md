@@ -592,7 +592,8 @@ stays 0 on CIK until it is found.
   actions then a CACHE_FLUSH_AND_INV_TS EOP on GFX6; from GFX7 on the EOP's TCL1/TC actions
   (TC_WB on GFX8), sent twice with seq - 1 first against cache flush problems. With nothing queued
   since the newest fence its number is returned and nothing is emitted. hw_fence_passed compares
-  kWbFenceIdx. gpu-srv uses them for freed memory and shaders and to limit the unfinished work of
+  kWbFenceIdx, after a miss once more behind an HDP flush. A GPU that hangs is found by gpu-srv:
+  without a passed fence for 5 s Pace::poll calls hw_wait_idle, whose limit gives the ring up (lost=i). gpu-srv uses them for freed memory and shaders and to limit the unfinished work of
   each client (gpu/gpu-srv/pace.h); a down ring gives no token and gpu-srv waits for idle.
 - **Ring timeout:** the ring stays down, and 2D/3D acceleration is disabled. Queued work is
   lost and its fences count as reached. gpu_reset reports {ok = false, hung = completed + 1,
