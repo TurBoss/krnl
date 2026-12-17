@@ -320,8 +320,9 @@ void glVertexAttribL2dv(GLuint i, const GLdouble* v) { if (v) attrib_doubles(i, 
 void glVertexAttribL3dv(GLuint i, const GLdouble* v) { if (v) attrib_doubles(i, v[0], v[1], v[2], 1.0); }
 void glVertexAttribL4dv(GLuint i, const GLdouble* v) { if (v) attrib_doubles(i, v[0], v[1], v[2], v[3]); }
 void glVertexAttribLPointer(GLuint index, GLint size, GLenum type, GLsizei stride, const GLvoid* pointer) {
-    if (begin_reject() || vao_missing()) return;
+    if (begin_reject()) return;
     if (index >= gpu::pipe::kMaxAttribs) return set_err(GL_INVALID_VALUE);
+    if (vao_missing()) return;
     if (!attrib64_ok() || (ctx().core && pointer && !ctx().bound_vbo)) return set_err(GL_INVALID_OPERATION);
     if (!array_args(arr_type(GL_DOUBLE), 1, 4, false, size, type, stride, pointer)) return;
     attrib_pointer(index, size, type, AttribKind::kDouble, stride, pointer);
