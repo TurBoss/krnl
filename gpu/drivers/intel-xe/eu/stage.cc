@@ -90,7 +90,10 @@ const char* Isel::plan_constants() {
     for (const S::Inst& in : m.code) driver |= in.op == S::Op::kInterpO;
     Vec<PushRef> cand;
     if (driver) cand.push({kDriverCb, 0});
-    for (const S::Image& i : m.images) cand.push({kDriverCb, 1u + i.unit});
+    for (const S::Image& i : m.images) {
+        cand.push({kDriverCb, 1u + i.unit});
+        if (const ImageAccess a = image_access(i.unit); a.tiled && a.bytes) cand.push({kDriverCb, kImagePlace + i.unit});
+    }
     uint32_t sizes = 0;
     for (const S::StorageBuf& b : m.sbufs) sizes |= g.verx10 < 70 ? 1u << b.binding / 4 : 0;
     for (uint32_t k = 0; k < kMaxBufs / 4; ++k)

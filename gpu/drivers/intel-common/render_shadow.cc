@@ -360,7 +360,7 @@ Shadow* tiled_newer(Device& d, uint64_t vram, uint32_t pitch, uint32_t bytes) {
 }
 
 bool color_source(Device& d, const P::Surface& s, HwSurf& out) {
-    if (is_native(s)) return native_surface(d, s, ShadowKind::kColor, out);
+    if (is_native(s)) return native_source(d, s, out);
     out = rt_surf(d, s);
     Shadow* t = current_color(d, s.mem.vram, s.pitch, P::fmt_info(s.fmt).bytes);
     if (!t || s.width > t->width || s.height > t->height) return before_gpu_read(d, s.mem);
