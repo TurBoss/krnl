@@ -62,6 +62,7 @@ constexpr uint32_t kDrmCapComposite  = 1u << 13; // 2D surfaces (kGemFlag2d), kC
 constexpr uint32_t kDrmCapCompositeHw= 1u << 14; // kComposite and kText execute on the GPU
 constexpr uint32_t kDrmCapHwScanout  = 1u << 15; // Can switch the displayed BO instead of copying to a fixed framebuffer
 constexpr uint32_t kDrmCapShmBuffer  = 1u << 16; // kGemFlagShm with kGemFlagBuffer: buffers shared with the GPU, for all uses of one
+constexpr uint32_t kDrmCapTileScanout= 1u << 17; // Flips between buffers in the GPU's layout, which kGemFlagScanout ones do not have
 
 // Most the server maps of one client SHM object; offsets and sizes are checked against the object's own size.
 constexpr uint32_t kDrmShmWindowMax = 64u << 20;
@@ -324,8 +325,8 @@ enum class GpuCmdOp : uint16_t {
     kPipeSetEdgeFlags   = 0x021D, // [hdr, handle (kPipeNone: all edges are boundary edges), offset, stride]: byte
                                   //  per vertex id, nonzero if the edge from the vertex is a boundary edge; applies
                                   //  to triangle lists, quads and polygons; stride 0 is one flag for all vertices
-    kPipeQueryBegin     = 0x021E, // [hdr, id (nonzero, per client), type (PipeQueryType), flags (kPipeQueryResume)]
-                                  //  one active query per type; the query object is created on first use
+    kPipeQueryBegin     = 0x021E, // [hdr, id (nonzero, per client), type (PipeQueryType) | vertex stream << 8,
+                                  //  flags (kPipeQueryResume)] one active query per type and stream; the query object is created on first use
     kPipeQueryEnd       = 0x021F, // [hdr, id]; the result follows with DrmOp::kPipeQuery
     kPipeQueryDestroy   = 0x0220, // [hdr, id] ends the query if active and releases it
     kPipeCopyTexBuffer  = 0x0221, // [hdr, flags (kPipeCopy*), tex_handle, level, layer, x, y, w, h, layers, buf_handle,
@@ -338,7 +339,8 @@ enum class GpuCmdOp : uint16_t {
                                   //  PipeStreamDecl * ndecls (ascending offsets per buffer)]: draws write the vertices
                                   //  of their points, lines and triangles from the start of every buffer range, as
                                   //  long as whole primitives fit in all of them. With kPipeStreamAppend they continue
-                                  //  after the last vertex written, also across switching recording off in between
+                                  //  after the last vertex written, also across switching recording off in between.
+                                  //  Buffers belong to the vertex stream of their declarations, which is written apart
     kPipeSetSamples     = 0x0224, // [hdr, mask (bit s enables sample s), flags (kPipeMs*), min_shading (f32, optional)]
                                   //  min_shading (kPipeFeat2SampleShading): fraction of the samples of a pixel shaded apart
     kPipeSetMatrix      = 0x0225, // [hdr, which (PipeMatrix), 16 elements in column order]; normals go through the inverse
@@ -567,8 +569,9 @@ struct PipeCaps {
     uint32_t max_patch_vec4s;      // per patch, the levels not counted
     uint32_t max_tess_total_vec4s; // control shader outputs of all vertices and of the patch
     uint32_t max_gfx_images;       // kPipeSetImage slots of each graphics stage
+    uint32_t max_vertex_streams;   // of geometry shaders, stream output and primitive queries; 0 = only stream 0
 };
-static_assert(sizeof(PipeCaps) == 292);
+static_assert(sizeof(PipeCaps) == 296);
 
 constexpr uint32_t kPipeCapsFixed = 1u << 0; // DrmOp::kPipeCaps: the client can drive PipeLevel::kFixed
 
@@ -690,9 +693,8 @@ constexpr uint32_t kPipeClearNoMasks = 1u << 8; // ignore write masks (Vulkan); 
 // (EXT_timer_query). kFence: no value, the result is available once the commands before kPipeQueryEnd completed.
 // kTimestamp: time of one clock of the device, in nanoseconds, at the completion of the commands before
 // kPipeQueryEnd, or when kPipeQueryEnd executes with kPipeQueryNow (ARB_timer_query).
-// One query per type is active at a time.
 // kPrimsGenerated and kPrimsWritten (kPipeFeatGeometry) count the primitives after the last vertex stage and those
-// that fitted into the stream buffers.
+// that fitted into the stream buffers, of one vertex stream (PipeCaps::max_vertex_streams).
 enum class PipeQueryType : uint32_t { kSamplesPassed, kTimeElapsed, kFence, kTimestamp, kPrimsGenerated, kPrimsWritten };
 constexpr uint32_t kPipeQueryTypes = 6;
 constexpr uint32_t kPipeQueryNow    = 1u << 1; // kPipeQueryBegin of a kTimestamp
@@ -813,7 +815,7 @@ struct PipeStreamBuffer {
 // Components [first, first + count) of vertex output (sem, index) go to offset in the buffer's vertex
 struct PipeStreamDecl {
     uint32_t output; // gpu::shader::Sem | index << 8
-    uint32_t comps;  // first | count << 8 | buffer << 16
+    uint32_t comps;  // first | count << 8 | buffer << 16 | vertex stream << 24, one stream per buffer
     uint32_t offset;
 };
 static_assert(sizeof(PipeStreamBuffer) == 16 && sizeof(PipeStreamDecl) == 12);

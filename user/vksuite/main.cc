@@ -4497,6 +4497,21 @@ void test_compute_indirect() {
     check(v[0] == 3 && v[1] == 2 && v[2] == 2, "arguments written by the first dispatch");
     check(v[4] == 12 && v[5] == 48, "indirect workgroups and invocations");
     check(v[8] == 3 && v[9] == 2 && v[10] == 2, "gl_NumWorkGroups of the indirect dispatch");
+    // Counts of 0 in each dimension run nothing, what follows runs
+    static const uint32_t kCounts[4][3] = {{0, 5, 5}, {5, 0, 5}, {5, 5, 0}, {2, 1, 3}};
+    Buf n = make_buffer(sizeof(kCounts), VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
+    memcpy(n.map, kCounts, sizeof(kCounts)), memset(b.map, 0, b.size);
+    begin();
+    bind_cs(c);
+    vkCmdPushConstants(C.cmd, c.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &pass);
+    for (uint32_t i = 0; i < 4; ++i) {
+        if (i < 3) vkCmdDispatch(C.cmd, kCounts[i][0], kCounts[i][1], kCounts[i][2]);
+        vkCmdDispatchIndirect(C.cmd, n.buf, i * sizeof(kCounts[0]));
+    }
+    cs_memory_barrier();
+    submit();
+    check(v[4] == 6 && v[5] == 24 && v[8] == 2 && v[9] == 1 && v[10] == 3, "dispatches with a count of 0");
+    free_buffer(n);
     free_buffer(b);
     free_cs(c);
 }

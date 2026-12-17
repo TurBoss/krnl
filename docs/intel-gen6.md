@@ -178,6 +178,8 @@ per command. Larger payloads corrupted terminal text on HD 3000. Wider rows use 
   the texels: typed reads do not have all formats. The PRM (3D-Media-GPGPU Engine, p. 213) has two lists with the same title and an
   empty project column. The first ends at 64 bits (`R16G16B16A16_UINT`) and fits what Mesa does on Haswell, the second has 128 bit
   formats, too. Which one is for Haswell is open.
+- The counts of an indirect dispatch must not be 0 (Haswell PRM volume 7, "MMIO Registers for GPGPU Indirect Dispatch"). With
+  0 x 5 x 5 groups the render engine of a Surface Pro 3 did not get done within minutes. A predicate skips such a walker.
 - Without a geometry shader the hardware counts the triangles of quads and polygons in `gl_PrimitiveID`
   (`HwCaps::polygon_ids`); a fragment program variant shifts the id.
 - `gather4` cannot select green of R32G32 surfaces. Programs gather from surfaces of their own (`kBtGather`) with the format

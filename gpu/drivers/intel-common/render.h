@@ -104,6 +104,8 @@ struct HwShader {
     uint32_t source(uint32_t u) const { return gather_mask >> u & 1 ? gather_src[u] : u; }
 };
 
+inline constexpr uint32_t kTilesX = 1, kTilesY = 2; // ColorSurf::tiling
+
 // Surface as the 3D pipeline addresses it: render target, texture, RAW buffer or depth buffer.
 struct HwSurf {
     uint64_t addr = 0;                   // GPU address, or offset in the batch's bulk data when local
@@ -121,6 +123,7 @@ struct HwSurf {
     bool tiled_y = false, integer = false, local = false;
     bool w_tiled = false;                // stencil before Gen12
     bool tiled_x = false;                // colour buffers of gen6 for the screen
+    void set_tiling(uint32_t tiling) { tiled_x = tiling == kTilesX, tiled_y = tiling == kTilesY; }
     bool mip_rows = false;               // Gen7: layers are apart as if each had mip levels
     bool native = false;                 // in the layout of a texture: width and height are those of level 0, layers count
     uint8_t swizzle[4] = {4, 5, 6, 7};   // SCS_RED .. SCS_ALPHA
@@ -482,6 +485,7 @@ bool native_read(Device& d, const gpu::pipe::Texture& t, uint32_t level, uint32_
 // FbDev::pipe_tex_copy
 bool native_copy(Device& d, const gpu::pipe::Texture& t, uint32_t level, uint32_t slice, const gpu::pipe::Rect& r, uint32_t aspect,
                  uint64_t vram, uint32_t pitch, bool to_mem);
+bool staging(Device& d, uint64_t bytes); // Render::staging has that size
 bool native_move(Device& d, const gpu::pipe::Surface& dst, const gpu::pipe::Rect& dr, const gpu::pipe::Surface& src,
                  const gpu::pipe::Rect& sr, uint32_t aspect); // copy within an image; aspect: 0 or abi::kPipeCopy*
 
@@ -548,9 +552,10 @@ struct BltSurf {
     uint32_t pitch = 0;
     bool tiled_y = false;
 };
-// Unscaled copy of w x h elements of 1 to 16 bytes between surfaces that do not overlap
+// Unscaled copy of w x h elements of 1 to 16 bytes; false also for overlapping parts of the same rows
 bool blt_copy(Device& d, uint32_t bytes, const BltSurf& dst, uint32_t dx, uint32_t dy, const BltSurf& src, uint32_t sx,
               uint32_t sy, uint32_t w, uint32_t h);
+bool blt_fill(Device& d, uint32_t bytes, const BltSurf& dst, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t pixel);
 bool blt_blit(Device& d, const gpu::pipe::Surface& ds, const gpu::pipe::Rect& dr, const gpu::pipe::Surface& ss,
               const gpu::pipe::Rect& sr);
 
