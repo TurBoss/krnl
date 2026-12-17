@@ -58,6 +58,7 @@ Project goal, decided by the maintainer on 2026-12-17. The plan and its steps ar
 - **Long-term target is zero copy**: the GPU reads and writes the pages of the program through its own page tables (GTT, GART, PPGTT, channel VM), or DMAs straight from and to them. New interfaces should not stand in the way of that: pass handles, offsets and fences, not data.
 - **Safety comes first**: pages stay held until the fence of their last use has passed, also when the program ends or the GPU is reset. What gpu-srv checks, it copies before checking; commands, descriptors and shaders never come from memory that the program can still write.
 - **Measure**: changes of upload, streaming and read paths are checked with `glbench`.
+- **Fastest native layout and features by default** (maintainer, 2026-12-17): drivers use the hardware's native tiling (macro/2D tiling, block-linear, X/Y/Tile4) for textures, render targets and depth buffers, and the fastest formats and features the hardware has (compression such as CMASK/HiZ, native formats over converted ones) throughout the stack. Linear layouts and simpler paths stay as fallbacks for cases the hardware cannot do, or as a debug switch to compare, never as the default.
 
 ## Git Workflow
 - **Always develop in an isolated `git worktree`**: Create a dedicated worktree and branch (`git worktree add -b <topic> ../krnl-<topic> main`) for every task so the primary checkout (`main`) stays clean and concurrent peer agents never collide.

@@ -1,4 +1,4 @@
-// Intel shader compiler: instruction selection state shared by isel.cc, stage.cc, geom.cc and compute.cc
+// Intel shader compiler: instruction selection state shared by isel.cc, stage.cc, geom.cc, tess.cc and compute.cc
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -97,6 +97,15 @@ private:
         Vec<uint32_t> words;                              // fixed: strip ends
         Vec<GsVertexIn> in, used;                         // read at the start / by the current IR instruction
     } gs;
+    // control and evaluation shaders, with the vertex handles and inputs of gs
+    struct {
+        const PatchLayout* layout = nullptr;
+        bool flip = false;      // isolines: the first two outer levels change places
+        Opnd patch, own;        // URB handle of the patch; OWORDs to the vertex of this invocation, unless there is only one
+        Opnd own_in;            // handle of the input vertex with the number of the invocation
+        Vec<uint8_t> is_id;     // temp components that hold that number
+        Vec<GsVertexIn> used;   // outputs read by the current IR instruction
+    } tess;
 
     uint32_t new_v(uint32_t grfs, RegKind kind = RegKind::kValue);
     Opnd vtmp(Type t);
@@ -206,6 +215,21 @@ private:
     void gs_write_cuts();
     void gs_end();
 
+    bool fixed_inputs(Vec<GsVertexIn>& need) const; // read from a vertex known at compile time, or from the patch
+
+    // tess.cc
+    const char* hs_prologue();
+    const char* ds_prologue();
+    uint32_t patch_slot(const gpu::shader::Io& io) const;
+    bool by_id(const gpu::shader::Src& s) const; // the index is the invocation id
+    Opnd hs_handle(Opnd idx, uint32_t first);
+    Opnd vertex_offset(const gpu::shader::Src& s);
+    void patch_read(const gpu::shader::Io& io, const gpu::shader::Src& s, Opnd c[4]);
+    void tess_read(const gpu::shader::Src& s, GsVertexIn& e);
+    Opnd hs_output(const gpu::shader::Src& s, uint32_t comp);
+    void hs_store(const gpu::shader::Dst& d);
+    void hs_end();
+
     // geom60.cc
     const char* gs6_prologue();
     void gs6(const gpu::shader::Inst& in);
@@ -221,6 +245,7 @@ private:
     void mem_access(const gpu::shader::Inst& in);
     void mem_atomic(const gpu::shader::Inst& in);
     void atomic_result(const gpu::shader::Inst& in, Opnd old);
+    ImageAccess image_access(uint32_t unit) const;
     void image(const gpu::shader::Inst& in);
     void raw_image(const gpu::shader::Inst& in, const ImageAccess& ia, Opnd at, const Opnd val[4], Opnd cmpv,
                    uint32_t back, Opnd raw[4]);
@@ -229,6 +254,8 @@ private:
     Opnd unpack_channel(const ImageAccess& ia, const Opnd raw[4], uint32_t k);
     Opnd pack_texel(const ImageAccess& ia, const Opnd v[4], uint32_t dword = 0);
     Opnd pack_ufloat(Opnd x, uint32_t man);
+    Opnd unpack_ufloat(Opnd v, uint32_t man);
+    Opnd choose(Opnd a, Opnd b);
 
     // compute60.cc
     uint32_t thread6 = 0; // register of CsThread6
@@ -243,6 +270,10 @@ private:
     Opnd surface6(bool buf, Opnd at);
     void mem_access6(const gpu::shader::Inst& in);
     void mem_atomic6(const gpu::shader::Inst& in, Atomic op);
+    Opnd dword6(uint8_t bti, Opnd at, const Opnd* v, bool pred);
+    Opnd atomic6(Atomic op, uint8_t bti, Opnd at, Opnd v, Opnd c, bool pred);
+    void raw_image6(const gpu::shader::Inst& in, Atomic op, const ImageAccess& ia, Opnd at, const Opnd val[4], Opnd cmpv,
+                    Opnd raw[4]);
 };
 
 } // namespace fb::xe::eu::cg

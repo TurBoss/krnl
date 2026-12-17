@@ -61,6 +61,7 @@ constexpr uint32_t kDrmCapTexAny     = 1u << 12; // Textured draws take any size
 constexpr uint32_t kDrmCapComposite  = 1u << 13; // 2D surfaces (kGemFlag2d), kComposite, kText and converting kBlit2d
 constexpr uint32_t kDrmCapCompositeHw= 1u << 14; // kComposite and kText execute on the GPU
 constexpr uint32_t kDrmCapHwScanout  = 1u << 15; // Can switch the displayed BO instead of copying to a fixed framebuffer
+constexpr uint32_t kDrmCapShmBuffer  = 1u << 16; // kGemFlagShm with kGemFlagBuffer: buffers shared with the GPU, for all uses of one
 
 // Most the server maps of one client SHM object; offsets and sizes are checked against the object's own size.
 constexpr uint32_t kDrmShmWindowMax = 64u << 20;
@@ -74,7 +75,8 @@ constexpr uint32_t kDrmShmMaxBytes = 4096u;
 #endif
 
 // GEM allocation flags (DrmReq::flags for kGemCreate)
-constexpr uint32_t kGemFlagShm         = 1u << 0; // Kernel SHM-backed (zero-copy CPU mmap)
+constexpr uint32_t kGemFlagShm         = 1u << 0; // Kernel SHM-backed (zero-copy CPU mmap): surfaces of one page, with
+                                                  // kDrmCapShmBuffer buffers of any size (docs/gpu-shared-memory.md)
 constexpr uint32_t kGemFlagVram        = 1u << 1; // Hardware VRAM-backed (scanout/offscreen)
 constexpr uint32_t kGemFlagScanout     = 1u << 2; // Primary scanout framebuffer BO
 constexpr uint32_t kGemFlagDepth       = 1u << 3; // 16-bit depth (Z) buffer BO
@@ -89,6 +91,15 @@ constexpr uint32_t kGemFlagTexture     = 1u << 10; // Typed texture/render targe
 constexpr uint32_t kGemFlagDepth24S8   = 1u << 8; // 32-bit packed 24-bit Z + 8-bit stencil BO
 constexpr uint32_t kGemFlag2d          = 1u << 11; // 2D surface: width, height, fmt (Fmt2d) and pitch in DrmReq; placed in VRAM
                                                    // when the GPU composites (or with kGemFlagVram), else in system memory
+
+// Uses of a kGemFlagTexture, kGemFlagVram colour or depth BO (DrmReq::x), a hint for its layout: every other use still
+// works. 0: not known.
+constexpr uint32_t kTexUseSampled = 1u << 0; // read by shaders through samplers or texel fetches
+constexpr uint32_t kTexUseTarget  = 1u << 1; // colour render target
+constexpr uint32_t kTexUseDepth   = 1u << 2; // depth/stencil target
+constexpr uint32_t kTexUseStorage = 1u << 3; // storage image (shader loads and stores)
+constexpr uint32_t kTexUseScanout = 1u << 4; // displayed
+constexpr uint32_t kTexUseAll     = (1u << 5) - 1;
 
 // kTexCopy flags
 constexpr uint32_t kTexCopyFlipY = 1u << 0; // destination row i takes source row sy + h - 1 - i (GL bottom-up reads)
@@ -156,7 +167,7 @@ struct alignas(8) DrmReq {
     uint32_t width;      // Width in pixels (or damage rect w)
     uint32_t height;     // Height in pixels (or damage rect h)
     uint32_t bpp;        // Bits per pixel (32)
-    uint32_t x;          // X offset (CRTC / damage rect)
+    uint32_t x;          // X offset (CRTC / damage rect); kGemCreate of textures, colour and depth BOs: kTexUse*
     uint32_t y;          // Y offset (CRTC / damage rect)
     uint32_t cs_bytes;   // Byte length of command stream payload following DrmReq
     uint32_t cs_shm_id;  // Optional SHM id for large command stream (0 = inline after DrmReq)
@@ -180,9 +191,10 @@ struct alignas(8) DrmResp {
     uint32_t pitch;      // Bytes per scanline
     uint32_t bpp;        // Bits per pixel
     uint32_t size;       // BO size in bytes or total VRAM bytes; kCsSubmit: how often the client lost work (DrmResetStatus)
-    uint32_t shm_id;     // Kernel SHM id for kGemFlagShm BO (map via kShmMap)
+    uint32_t shm_id;     // Kernel SHM id for kGemFlagShm BO (map via kShmMap), 0: the BO is not shared
     uint32_t caps;       // kDrmCap* bitmask
     uint32_t vram_off;   // Offset in hardware VRAM for kGemFlagVram BO
+                         // kGetResources with kDrmCapShmBuffer: MiB of shared buffers that one client may have
     uint32_t fence_seq;  // Monotonic completion fence sequence number
     char     driver[16]; // Null-terminated driver name (e.g. "boot-fb", "bochs-vbe")
 };
@@ -251,8 +263,11 @@ enum class GpuCmdOp : uint16_t {
     // Floats are IEEE-754 single precision; state persists per client until changed.
     kPipeShaderCreate   = 0x0200, // [hdr, id, nbytes, gpu::shader wire module...]
     kPipeShaderDestroy  = 0x0201, // [hdr, id]
-    kPipeBindShaders    = 0x0202, // [hdr, vs_id, fs_id, optional gs_id (0 = none)]; a geometry shader takes draws of its
-                                  //  input primitive type; its stage number in other commands is 3
+    kPipeBindShaders    = 0x0202, // [hdr, vs_id, fs_id, optional gs_id (0 = none), optional control id, evaluation id];
+                                  //  a geometry shader takes draws of its input primitive type; its stage number in
+                                  //  other commands is 3. An evaluation shader (kPipeFeat2Tessellation) takes draws of
+                                  //  kPatches, the only ones it takes; with control id 0 the patch passes unchanged and
+                                  //  has the default levels. Stage numbers: 4 control, 5 evaluation
     kPipeSetTargets     = 0x0203, // [hdr, ncolor (0..8), zs_handle (kPipeNone), zs_level, zs_layer,
                                   //  (color_handle, level, layer) * ncolor]; layer = array layer, cube face or 3D slice;
                                   //  a kPipeNone colour handle leaves target i unbound; FS colour i goes to target i;
@@ -340,11 +355,13 @@ enum class GpuCmdOp : uint16_t {
     kPipeSetViewports   = 0x022D, // [hdr, n (1..kPipeMaxViewports), (words of kPipeSetViewport and kPipeSetScissor) * n]:
                                   //  kPipeFeat2MultiViewport; shaders select one per primitive with Sem::kViewport,
                                   //  without it or beyond n they get number 0
+    kPipeSetTessellation = 0x022E, // [hdr, patch vertices (1..max_patch_vertices), default outer levels (4), inner (2)
+                                  //  (f32)]: kPipeFeat2Tessellation
     // Compute (kPipeFeatCompute): stage 2 of kPipeSetConstBuffer, kPipeBindConstBuffer, kPipeSetTexture and
     // kPipeSetSampler addresses the compute shader. Commands run in order: a dispatch's writes are visible to
     // every later command.
     kPipeSetStorageBuffer = 0x0230, // [hdr, stage, slot, buf_handle (kPipeNone), offset, size]: read/write range;
-                                  //  stages 0, 1 and 3 (read only) when PipeCaps::max_gfx_storage_bufs, slot below it
+                                  //  stages other than 2 (read only) when PipeCaps::max_gfx_storage_bufs, slot below it
     kPipeSetImage       = 0x0231, // [hdr, stage, slot, tex_handle (kPipeNone), fmt (PipeFmt), level, first_layer,
                                   //  layers (0 = to the end)]: texel load, store and atomics on one level
     kPipeDispatch       = 0x0232, // [hdr, groups_x, groups_y, groups_z] runs the bound compute shader
@@ -488,10 +505,12 @@ constexpr uint32_t kPipeFeatFmtWide      = 1u << 26; // snorm, 16-bit normalized
 constexpr uint32_t kPipeFeat2SampleShading = 1u << 0; // min_shading of kPipeSetSamples, sample inputs, kSampleId, kSamplePos,
                                                       // kSampleMask and the Interp ops of shaders
 constexpr uint32_t kPipeFeat2MultiViewport = 1u << 1; // kPipeSetViewports, Sem::kViewport in geometry and fragment shaders
-constexpr uint32_t kPipeFeat2VertexLayer   = 1u << 2; // vertex shaders write Sem::kLayer, and kViewport with the bit above
+constexpr uint32_t kPipeFeat2VertexLayer   = 1u << 2; // vertex and evaluation shaders write Sem::kLayer, and kViewport with
+                                                      // the bit above
 constexpr uint32_t kPipeFeat2TexBptc       = 1u << 3; // BC6H and BC7 textures
 constexpr uint32_t kPipeFeat2EmptySamples = 1u << 4; // kPipeSetTargets samples of draws without targets
 constexpr uint32_t kPipeFeat2CullDistance = 1u << 5; // Sem::kCullDist, at most 8 clip and cull distances together
+constexpr uint32_t kPipeFeat2Tessellation = 1u << 6; // control and evaluation shaders, PipePrim::kPatches; max_tess_*
 
 // Limits of the executing backend; 0 = no fixed limit. Point size and line width are f32 bits.
 struct PipeCaps {
@@ -536,8 +555,13 @@ struct PipeCaps {
     uint32_t tex_wraps;            // PipeWrap
     uint32_t fixed_flags;          // kPipeFixed*
     uint32_t target_align;         // rendered images are a multiple of this many pixels wide and of one size; 0 = any
+    // kPipeFeat2Tessellation
+    uint32_t max_patch_vertices, max_tess_level;
+    uint32_t max_tess_vec4s;       // per vertex: control shader inputs and outputs, evaluation shader inputs and outputs
+    uint32_t max_patch_vec4s;      // per patch, the levels not counted
+    uint32_t max_tess_total_vec4s; // control shader outputs of all vertices and of the patch
 };
-static_assert(sizeof(PipeCaps) == 268);
+static_assert(sizeof(PipeCaps) == 288);
 
 constexpr uint32_t kPipeCapsFixed = 1u << 0; // DrmOp::kPipeCaps: the client can drive PipeLevel::kFixed
 
@@ -582,6 +606,7 @@ enum class PipeFmt : uint32_t {
 enum class PipePrim : uint32_t {
     kPoints, kLines, kLineLoop, kLineStrip, kTriangles, kTriangleStrip, kTriangleFan, kQuads, kQuadStrip, kPolygon,
     kLinesAdj, kLineStripAdj, kTrianglesAdj, kTriangleStripAdj, // kPipeFeatGeometry; adjacent vertices reach only the GS
+    kPatches, // kPipeFeat2Tessellation; vertices of an incomplete last patch are ignored
 };
 enum class PipeCompare : uint32_t { kNever, kLess, kEqual, kLessEqual, kGreater, kNotEqual, kGreaterEqual, kAlways };
 enum class PipeStencilOp : uint32_t { kKeep, kZero, kReplace, kIncrSat, kDecrSat, kInvert, kIncrWrap, kDecrWrap };

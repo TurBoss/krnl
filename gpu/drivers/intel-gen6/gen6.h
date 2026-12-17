@@ -43,8 +43,17 @@ struct GttRange {
     uint64_t at, end;
 };
 
+// Pages of a shared buffer: pool offset, behind the pool
+struct SysMap {
+    uint64_t off, size;
+    uint8_t* cpu;
+};
+
 struct Device;
 struct Render;
+
+// The GPU has read the ring up to at when the fence is reached.
+struct RingMark { uint32_t seqno, at; };
 
 // Ring buffer engine. Commands take effect at the next ring_submit(). The blitter writes a fence when somebody waits,
 // the render engine behind every batch.
@@ -58,6 +67,9 @@ struct Engine {
     bool     rest_saved = false;  // the latter holds its state
     uint32_t tail = 0, submitted = 0, space = 0; // bytes
     uint32_t seqno = 0;           // last fence
+    uint32_t fenced = 0;          // where it starts in the ring
+    gpu::Vec<RingMark> marks;     // of the fences since the space was counted, from first_mark on
+    size_t   first_mark = 0;
     bool     dirty = false;       // commands behind the last fence
     bool     stale_tlb = false;
     bool     ok = false;
@@ -99,6 +111,7 @@ struct Device : FbDev, intel::Io {
     volatile uint8_t* aperture = nullptr; // CPU view of `pool`
     uint64_t stolen = 0, stolen_size = 0; // memory the firmware set aside
     gpu::RangeHeap gtt_heap;              // addresses behind the aperture
+    gpu::Vec<SysMap> sys_maps;            // ascending offsets
     Engine* bcs = nullptr;
     Engine* rcs = nullptr;
     Render* r3d = nullptr;                // 3D pipeline state (pipe hooks)
@@ -158,6 +171,8 @@ bool pool_init(Device& d, uint32_t fb_off, uint32_t fb_bytes, uint64_t aperture,
 void cache_flush(const uint8_t* p, size_t n);
 bool sysmem_alloc(Device& d, Mem& m, uint64_t bytes, Cache cache = Cache::kLlc);
 void sysmem_free(Device& d, Mem& m);
+void sys_hooks(Device& d);
+const SysMap* sys_map_at(const Device& d, uint64_t off);
 
 // What drivers/intel-common asks for, see its device.h
 inline constexpr bool kWideAddr = false;
@@ -169,8 +184,15 @@ inline uint32_t verx10(const Device& d) { return d.chip->verx10; }
 inline FbDev& fbdev(Device& d) { return d; }
 inline const FbDev& fbdev(const Device& d) { return d; }
 inline uint64_t pool_gtt(const Device& d) { return d.pool; }
-inline bool pool_has(const Device& d, uint64_t off, uint64_t bytes) { return off <= d.vram_bytes && bytes <= d.vram_bytes - off; }
-inline volatile uint8_t* pool_cpu(const Device& d, uint64_t off) { return d.aperture + off; }
+inline bool pool_has(const Device& d, uint64_t off, uint64_t bytes) {
+    if (off <= d.vram_bytes) return bytes <= d.vram_bytes - off;
+    const SysMap* m = sys_map_at(d, off);
+    return m && bytes <= m->size - (off - m->off);
+}
+inline volatile uint8_t* pool_cpu(const Device& d, uint64_t off) {
+    const SysMap* m = off < d.vram_bytes ? nullptr : sys_map_at(d, off);
+    return m ? m->cpu + (off - m->off) : d.aperture + off;
+}
 inline Mem pool_mem(const Device& d, uint64_t off, uint64_t bytes) { return {nullptr, d.pool + off, bytes, 0, true}; }
 inline volatile uint8_t* mem_cpu(const Device& d, const Mem& m) { return m.pooled ? d.aperture + (m.gtt - d.pool) : m.cpu; }
 // The driver's own memory is for data the CPU writes; what only the engines use comes from the pool.
@@ -222,6 +244,7 @@ bool blt_init(Device& d);
 
 // display.cc
 bool snb_display_init(Device& d, uint32_t fb);
+void tiling_log(const Device& d);
 bool display_take(Device& d, uint32_t fb);
 bool display_used(const Device& d, gpu::Vec<GttRange>& used);
 bool display_make_linear(Device& d, uint32_t fb);

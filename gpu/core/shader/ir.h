@@ -15,14 +15,14 @@
 namespace gpu::shader {
 
 // Enums carried by serialize() are defined through macros whose text feeds kWireVersion (see below).
-#define GPU_SHADER_STAGES kVertex, kFragment, kCompute, kGeometry
+#define GPU_SHADER_STAGES kVertex, kFragment, kCompute, kGeometry, kTessCtrl, kTessEval
 enum class Stage : uint8_t { GPU_SHADER_STAGES };
 
 #define GPU_SHADER_FILES                                                                                               \
     kNone,   /* unused operand */                                                                                      \
     kTemp,   /* r[index] */                                                                                            \
-    kInput,  /* in[index] = Module::inputs[index]; geometry shaders: of vertex Src::buf of the primitive */            \
-    kOutput, /* out[index] = Module::outputs[index] */                                                                 \
+    kInput,  /* in[index] = Module::inputs[index]; geometry and tessellation shaders: of vertex Src::buf */            \
+    kOutput, /* out[index] = Module::outputs[index]; control shaders read it of vertex Src::buf */                     \
     kConst,  /* c[buf][index]: vec4 slot of a bound constant buffer */                                                 \
     kImm     /* immediate vec4 Module::imm[index] */
 enum class File : uint8_t { GPU_SHADER_FILES };
@@ -37,10 +37,12 @@ constexpr uint8_t kMaskAll = 0xf;
 constexpr uint32_t kNoRel = 0xffffffffu;
 constexpr uint32_t kMaxCode = 1u << 20; // instructions per module
 constexpr uint32_t kMaxIo = 48;         // inputs, and outputs, of a module
+constexpr uint32_t kMaxPatchIo = 80;    // per vertex and per patch: control shader outputs, evaluation shader inputs
 
 // Source operand. neg/abs apply to float ops only (abs first). rel adds the i32 in
-// r[rel].rel_comp to index (kTemp inside a declared array, or kConst), or to the vertex number of a geometry
-// shader input.
+// r[rel].rel_comp to index (kTemp inside a declared array, or kConst), or to the vertex number of a geometry or
+// tessellation shader input or of a control shader output. A control shader writes the outputs of its own vertex
+// (kInvocationId) and those of the patch; others see them after a Barrier.
 struct Src {
     File file = File::kNone;
     uint8_t swizzle = kSwzId;
@@ -83,7 +85,7 @@ struct Dst {
     X(LdG, 1, kMem) X(StG, 2, kMem) X(LdS, 1, kMem) X(StS, 2, kMem) X(AtomG, 3, kMem) X(AtomS, 3, kMem)               \
     /* images: s0 = i32 coordinates and layer, s1 = texel / atomic operand, s2.x = comparand */                      \
     X(LdImg, 1, kMem) X(StImg, 2, kMem) X(AtomImg, 3, kMem)                                                            \
-    X(Barrier, 0, kCtl) /* workgroup execution and memory barrier */ X(MemBar, 0, kCtl) /* memory ordering */                                                                              \
+    X(Barrier, 0, kCtl) /* execution and memory barrier of a workgroup or of the control shader's patch */ X(MemBar, 0, kCtl) /* memory ordering */                                                                              \
     /* geometry shaders: output a vertex of all outputs, which are undefined afterwards; end the strip */              \
     X(Emit, 0, kCtl) X(EndPrim, 0, kCtl)                                                                               \
     /* fragment shaders, s0 = an input: its value at the centroid, at sample s1.x (i32), or at the offset s1.xy (f32) */  \
@@ -175,16 +177,21 @@ bool has_tex_offset(const Inst& i);
     kNumGroups,  /* CS input: u32 workgroup counts in .xyz */                                                          \
     kGlobalId,   /* CS input: u32 group * size + local in .xyz */                                                      \
     kLocalIndex, /* CS input: u32 flattened local invocation in .x */                                                 \
-    kPrimitiveId, /* GS / FS input, GS output: i32 in .x; a GS input of the primitive, not per vertex */               \
+    kPrimitiveId, /* GS / TCS / TES / FS input, GS output: i32 in .x; of the primitive or patch, not per vertex */     \
     kLayer,      /* GS, VS output / FS input: i32 in .x, layer of the render targets */                                  \
     kColor1,     /* FS output: second source colour blended into render target 0 */                                    \
-    kInvocationId, /* GS input: i32 in .x, 0 to gs_invocations - 1 */                                                  \
+    kInvocationId, /* GS, TCS input: i32 in .x, 0 to gs_invocations - 1 or to patch_vertices - 1 */                    \
     kSampleId,   /* FS input: i32 in .x, sample this invocation shades */                                              \
     kSamplePos,  /* FS input: its position in the pixel in .xy, 0 to 1 along the axes of kFragCoord */                 \
     kSampleMask, /* FS input: u32 in .x, covered samples this invocation shades; FS output: samples to keep */ \
     kViewport,   /* GS, VS output / FS input: i32 in .x, viewport index of the primitive */                         \
-    kCullDist    /* VS, GS output / FS input (linear): cull distances 4n..4n+3, numbered apart from kClipDist; always \
-                    active when written: a primitive with one negative or NaN distance at all its vertices is dropped */
+    kCullDist,   /* VS, GS output / FS input (linear): cull distances 4n..4n+3, numbered apart from kClipDist; always \
+                    active when written: a primitive with one negative or NaN distance at all its vertices is dropped */ \
+    kPatch,      /* TCS output / TES input: user varying n of the patch */                                             \
+    kTessOuter,  /* TCS output / TES input: outer levels; a patch with one <= 0 or NaN that its domain uses is dropped */ \
+    kTessInner,  /* TCS output / TES input: inner levels in .xy */                                                     \
+    kTessCoord,  /* TES input: position in the domain in .xyz (u, v, and w = 1 - u - v for triangles, else 0) */       \
+    kPatchVertices /* TCS / TES input: i32 in .x, vertices of the input patch */
 enum class Sem : uint8_t { GPU_SHADER_SEMS };
 
 #define GPU_SHADER_INTERPS kSmooth, kFlat, kNoPerspective
@@ -229,8 +236,14 @@ struct TempArray {
     uint32_t first = 0, len = 0;
 };
 
-// Geometry shader inputs of the primitive, all others are per vertex
-constexpr bool gs_prim_input(Sem s) { return s == Sem::kPrimitiveId || s == Sem::kInvocationId; }
+// Stages whose inputs are those of the vertices of a primitive or patch
+constexpr bool vertex_arrays(Stage s) { return s == Stage::kGeometry || s == Stage::kTessCtrl || s == Stage::kTessEval; }
+// Values of the patch in control shader outputs and evaluation shader inputs, all others are per vertex
+constexpr bool patch_io(Sem s) { return s == Sem::kPatch || s == Sem::kTessOuter || s == Sem::kTessInner; }
+// Inputs of the primitive or patch in those stages
+constexpr bool prim_input(Sem s) {
+    return s == Sem::kPrimitiveId || s == Sem::kInvocationId || s == Sem::kTessCoord || s == Sem::kPatchVertices || patch_io(s);
+}
 
 constexpr bool is_interp(Op op) { return op >= Op::kInterpC && op <= Op::kInterpO; }
 
@@ -244,11 +257,25 @@ constexpr uint32_t gs_prim_vertices(GsPrim p) {
     return kN[static_cast<uint8_t>(p)];
 }
 
+// Domain an evaluation shader runs on. The fixed-function tessellator follows the Vulkan 1.0 chapter 21 rules.
+#define GPU_SHADER_DOMAINS kTriangles, kQuads, kIsolines
+enum class Domain : uint8_t { GPU_SHADER_DOMAINS };
+#define GPU_SHADER_SPACINGS kEqual, kFractionalOdd, kFractionalEven
+enum class Spacing : uint8_t { GPU_SHADER_SPACINGS };
+constexpr uint32_t kMaxPatchVertices = 32;
+constexpr uint32_t kMaxTessLevel = 64;
+constexpr uint32_t outer_levels(Domain d) { return d == Domain::kTriangles ? 3 : d == Domain::kQuads ? 4 : 2; }
+
 struct Module {
     Stage stage = Stage::kVertex;
     GsPrim gs_in = GsPrim::kPoints, gs_out = GsPrim::kPoints;
     uint16_t gs_max_vertices = 0; // per invocation, later ones are dropped
     uint8_t gs_invocations = 1;   // runs per input primitive, their output is in the order of kInvocationId
+    uint8_t patch_vertices = 0;   // TCS: vertices of the output patch, one invocation each
+    Domain domain = Domain::kTriangles;  // TES, with the next three
+    Spacing spacing = Spacing::kEqual;
+    bool ccw = true;         // triangles are counter-clockwise with u to the right and v up
+    bool point_mode = false; // points at the vertices instead of triangles or lines
     bool early_depth = false; // FS without discard / depth write may run depth test first
     bool color0_all = false;  // FS kColor 0 is written to every bound render target (gl_FragColor)
     uint32_t temps = 0;
@@ -290,6 +317,7 @@ bool per_sample(const Module& m);
 inline Src rsrc(uint32_t r, uint8_t s = kSwzId) { return {File::kTemp, s, false, false, 0, 0, r, kNoRel}; }
 inline Src isrc(uint32_t i, uint8_t s = kSwzId) { return {File::kInput, s, false, false, 0, 0, i, kNoRel}; }
 inline Src gsrc(uint32_t vertex, uint32_t i, uint8_t s = kSwzId) { return {File::kInput, s, false, false, static_cast<uint16_t>(vertex), 0, i, kNoRel}; }
+inline Src vosrc(uint32_t vertex, uint32_t o, uint8_t s = kSwzId) { return {File::kOutput, s, false, false, static_cast<uint16_t>(vertex), 0, o, kNoRel}; }
 inline Src csrc(uint16_t buf, uint32_t i, uint8_t s = kSwzId) { return {File::kConst, s, false, false, buf, 0, i, kNoRel}; }
 inline Src msrc(uint32_t i, uint8_t s = kSwzId) { return {File::kImm, s, false, false, 0, 0, i, kNoRel}; }
 inline Src neg(Src s) { s.neg = !s.neg; return s; }
@@ -312,6 +340,9 @@ bool clamp_tex_coords(const Module& in, const uint8_t* clamp, uint32_t units, Mo
 // Geometry shader with gs_invocations > 1 for backends without GS instancing: the body runs once per invocation
 // in one thread, kInvocationId reads the loop counter, EndPrim separates the runs. Error text, or nullptr.
 const char* lower_gs_invocations(const Module& in, Module& out);
+// Control shader for draws without one: passes the vertices of the patch on to evaluation shader tes, with the
+// levels of constant buffer 0: outer in vec4 0, inner in vec4 1. Error text, or nullptr.
+const char* passthrough_control(const Module& tes, uint32_t patch_vertices, Module& out);
 
 // Whether the module uses TG4 or LODQ, which lower_gather_lodq() replaces for backends without them
 bool has_gather_lodq(const Module& m);
@@ -346,7 +377,7 @@ bool deserialize(const uint8_t* p, size_t n, Module& m, const char** err = nullp
 // Wire format version: derived from the text of every serialized enum (names, order, op sources and classes),
 // so inserting, reordering or renaming any of them changes it without a manual bump. kWireLayout is the
 // record layout of serialize() and must change with it. Clients and gpu-srv built apart refuse each other.
-constexpr uint32_t kWireLayout = 6;
+constexpr uint32_t kWireLayout = 7;
 constexpr uint32_t wire_hash(const char* s, uint32_t h) {
     for (; *s; ++s) h = (h ^ static_cast<uint8_t>(*s)) * 16777619u; // FNV-1a
     return (h ^ 0x2cu) * 16777619u;
@@ -364,7 +395,9 @@ constexpr uint32_t kWireVersion =
                                                                 wire_hash(GPU_SHADER_XSTR(GPU_SHADER_STAGES),
                                                                           wire_hash(GPU_SHADER_XSTR(GPU_SHADER_GS_PRIMS),
                                                                           wire_hash(GPU_SHADER_XSTR(GPU_SHADER_ATOMS),
-                                                                                    2166136261u ^ kWireLayout)))))))));
+                                                                          wire_hash(GPU_SHADER_XSTR(GPU_SHADER_DOMAINS),
+                                                                          wire_hash(GPU_SHADER_XSTR(GPU_SHADER_SPACINGS),
+                                                                                    2166136261u ^ kWireLayout)))))))))));
 #undef GPU_SHADER_OP_TEXT
 
 // Human-readable listing for debugging; returns bytes written excluding NUL (truncates).

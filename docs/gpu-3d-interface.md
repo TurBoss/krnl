@@ -44,8 +44,45 @@ makes framebuffers with the format incomplete. Vulkan's format properties follow
 `kFmtCapTexture` for `kS8Uint`, formats with depth and stencil have no `VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT`, because
 views may select either aspect; D16, X8_D24 and D32 stay sampled.
 
-Persistent maps (ARB_buffer_storage) are memory of the program. libGL compares it with the last state before each draw
-and sends what changed. Writes of the GPU are visible after a fence or glFinish.
+Buffer objects exist twice, in the program and on the GPU. libGL keeps the ranges that changed (`gpu/gl/gl_spans.h`) and
+sends them with the next command that reads the buffer. Persistent maps (ARB_buffer_storage) are memory of the program.
+libGL compares it with the last state before each draw and sends what changed. Writes of the GPU are visible after a
+fence or glFinish.
+
+### Tessellation
+
+`kPipeFeat2Tessellation` adds control and evaluation shaders, stages 4 and 5 in commands that name a stage.
+
+- `kPipeBindShaders` has optional ids for both. With an evaluation shader all draws are `PipePrim::kPatches`, and no others
+  take it. `kPipeSetTessellation` sets the vertices of an input patch and the default levels.
+- The control shader is optional for clients, not for drivers: gpu-srv makes one that passes the vertices and has the default
+  levels as its constants (`shader::passthrough_control`). `State::tcs` and `State::tes` are both set or both null.
+- **Control shader:** one invocation per output vertex, `Module::patch_vertices` of them. It writes the outputs of its own vertex
+  and those of the patch: `Sem::kPatch` n, `kTessOuter`, `kTessInner`. `Op::kBarrier` waits for the other invocations of the
+  patch, after it their outputs can be read.
+- **Evaluation shader:** `Module::domain`, `spacing`, `ccw` (with v up, as OpenGL has it) and `point_mode`. `kTessCoord` is the
+  place in the domain. Vertices of the patch are read like those of a geometry shader's primitive. Outputs are those
+  of a vertex shader.
+- `kPrimitiveId` counts patches, in later stages too.
+- Caps: `max_patch_vertices`, `max_tess_level`, `max_tess_vec4s`, `max_patch_vec4s`, `max_tess_total_vec4s`.
+
+The software pipe has all of it. Its tessellator (`gpu/core/util/sw_tess.h`) follows the rules of Vulkan; where these leave the
+choice, it makes the triangles of D3D11 hardware, as Mesa's software tessellator does. Of the drivers only intel-xe has it.
+
+libvk reports `tessellationShader` and `tessellationShader` together with `geometryShader`; point size in both stages is
+`shaderTessellationAndGeometryPointSize`. The origin of the domain is the upper left corner: libvk is Vulkan 1.0 without
+VK_KHR_maintenance2, which has the choice. libGL does not offer ARB_tessellation_shader yet.
+
+### Vulkan submissions
+
+libvk records commands and sends them with vkQueueSubmit, which does not wait for the GPU:
+
+- Each submission ends with a fence query of the server. A submission with vkCmdWaitEvents is cut there; what follows is
+  sent when the host sets the event.
+- When the fence passes, libvk reads results back and then signals the VkFence, in the order of the submissions.
+- Mapped memory is memory of the program. `Memory::known` is what the GPU buffer holds. A submission sends the bytes that
+  the host changed, reading back takes only the bytes that the GPU changed, so both may write into the same memory object.
+- A command the server refuses makes the call return `VK_ERROR_UNKNOWN`, the device stays usable.
 
 ## Commands
 
@@ -67,6 +104,46 @@ and the polygon and line stipple are in the raster state and `kPipeSetStipple`.
 
 Vertex attributes have fixed locations (`kFixed*`): position, normal, colour, secondary colour, fog coordinate, texture
 coordinates from 8 on. Cards with shaders never see this state, libGL generates their shaders from it as before.
+
+## libGL
+
+| Device | State and vertices | Textures |
+|---|---|---|
+| cards with shaders, displays without a GPU | generated shaders, or the program of the client | pipe |
+| fixed-function cards with the pipe | fixed-function state (`gl/gl_fixed.cc`) and the buffers | pipe |
+| cards with the triangle commands only | vertex work in libGL, triangle commands | plain buffers, and a copy for the pipe |
+
+`old_3d()` tells the last row, `hw_fixed()` the one before, `has_glsl()` whether there are shaders. Displays without
+a GPU (`sw_display()`) use the software pipe with Z24S8 because it is correct: `glsuite` passes 110 of 110 tests there, with the triangle commands
+it failed 13, and `gltest` 29 of 29, where 4 failed. It is slower for simple scenes:
+
+| QEMU with KVM, 1280x800, three runs each | triangle commands | software pipe |
+|---|---|---|
+| glgears | 612 to 630 fps | 376 to 393 fps (159 before spans and vectors) |
+| glgears --stress 4 | 297 to 305 fps | 201 to 207 fps (112 before) |
+| gldemo 200, GLSL in both cases | | 0.8 s (1.5 s before) |
+
+The two do not draw the same: the triangle commands have 16 bits of depth, no stencil, colours without perspective and
+texture coordinates that are exact every 16 pixels only.
+
+On fixed-function cards:
+
+- Textures are stored as the RGBA of their base format, in 16 bits where the internal format allows it. Sizes other than
+  powers of two are an error where the card cannot sample them.
+- Materials that change between glBegin and glEnd are vertex attributes (`kPipeMatVertex`).
+- Colour images of glDrawPixels are a texture while texturing is off. Other images and bitmaps are rectangles of equal
+  neighbours in a row.
+- A window draw to the front and back buffer runs twice, as the cards have one colour target.
+- `PipeCaps::target_align` is the granularity of the width of render targets. Renderbuffers get columns beside the image, a
+  texture of another width is rendered through a copy.
+
+## Software pipe
+
+`raster()` walks rows of 2x2 quads between the edges of a triangle. `quad()` does the early tests and collects quads of the
+same triangle, `flush()` interpolates and shades up to `kGroups` of them in one run of the interpreter, `output()` does
+the late tests and writes. A fragment program that only copies inputs is not interpreted. Constant inputs are set once
+per triangle. Vectors are those of the compiler (`core/shader/vec.h`), so 32-bit and big-endian targets build the same
+code, and the result does not depend on how many quads run together.
 
 ## Shared T&L layer (`gpu/drivers/common/`)
 
@@ -137,21 +214,124 @@ instructions). They are not corrected, as step 5 removes them.
 
 | Drivers | Change |
 |---|---|
-| matrox-mga, ati-radeon, intel-i915, amd-r300, amd-r600, intel-i965 | old hooks become the one draw function |
+| matrox-mga, ati-radeon, intel-i915 | old hooks become the one draw function |
+| amd-r300, amd-r600, intel-i965 | old hooks are replaced by the pipe |
 | nv-tesla, nv-fermi, amd-gcn, virtio-gpu | old hooks are removed, they have the pipe |
 | intel-xe, intel-gen6 | none |
 
-amd-r300, amd-r600 and intel-i965 have programmable hardware and can get shaders later.
+amd-r300, amd-r600 and intel-i965 have programmable hardware and get the pipe like the other cards with shaders. None of
+them compiles the shader IR today. Their drivers translate fragment programs line by line from TGSI text, without flow
+control, and have no vertex shaders. What is missing, with rough sizes in lines of code:
+
+| Driver | Shader compiler | Pipe hooks and state | Note |
+|---|---|---|---|
+| amd-r300 | vertex and fragment programs, two fragment instruction sets (R300, R500): 3000 | 2500 | no integers, flow control on R500 only |
+| amd-r600 | VLIW5 instruction groups, clauses, control flow stack, register allocation: 3500 | 3000 | no code generator of another driver fits; instruction encoding is there |
+| intel-i965 | `intel-xe/eu` encodes Gfx4 and Gfx4.5, but selects no code for them: 1000 for messages, payloads and flow control, and 1000 for the programs that set up, clip and split primitives | 2000 with ring and memory | `intel-common` starts at Gen6; the simulator of the shader tests can be extended |
+
+The sizes are estimates from nv-tesla and amd-gcn (compilers of 2700 and 3300 lines, 3300 and 2800 for the hooks).
 
 ## Steps
 
 1. [x] State commands, caps, T&L layer with host tests against the software pipe
-2. [x] matrox-mga, host-tested only; the old hooks stay until step 5
-3. [ ] libGL sends the fixed-function state, its CPU vertex path and the second copy of textures are removed
-4. [ ] The other fixed-function drivers: ati-radeon and intel-i915 done, host-tested only
+2. [x] matrox-mga, host-tested only, without the old hooks
+3. [x] libGL sends the fixed-function state. Its CPU vertex path and the second copy of textures are left for the devices
+   of steps 4 and 5, see the table in libGL above
+4. [ ] The other drivers: ati-radeon and intel-i915 done, host-tested only; amd-r300, amd-r600 and intel-i965 need a compiler
 5. [ ] tri3d uses OpenGL; old commands, hooks and their handling in gpu-srv and the pipe drivers are removed
 
 Before and after: Quake timedemo on every card at hand, gltest, glsuite.
+
+## Colour buffers in the driver's layout
+
+Declared in `FbDev`, not used yet. The driver chooses how a plain colour buffer lies in memory, as `pipe_zs_size` does for
+depth. The client's usage hints (`kTexUse*` in `DrmReq::x`) tell it what for:
+
+| Hint | Layout | Examples | Switch |
+|---|---|---|---|
+| `kTexUseTarget` | the best one for drawing | Intel: Y tiles; GCN: THIN micro tiles | `tile_rt` |
+| `kTexUseTarget` and `kTexUseScanout` | the best one the display can show | Gen6, Gen7.5: X; Gfx12: Y; GCN: DISPLAY micro tiles | `tile_scanout` |
+| 0, unknown | linear, as today | | |
+
+The switches are settings in `/dev/fb0/ctl` for new buffers. Shown buffers come first, the others follow.
+
+| Hook | Purpose |
+|---|---|
+| `color_layout` | tiling, pitch, alignment, size, and if the display can show it (`shows`); false: linear |
+| `color_show` | shows such a buffer, with its own tiling and pitch; `hw_set_scanout` stays for linear rows |
+| `color_2d` | fills, copies and 1 bpp text with the 2D engine |
+| `color_cpu_begin`, `color_cpu_end` | linear rows of a rectangle for the CPU |
+
+- The layout never changes while the buffer lives, as queued work and views refer to it. `pipe::Surface` and `pipe::Texture`
+  get the `tiling`, so that the driver can draw to the buffer, sample and copy it.
+- `align` is any power of two, of the offset in video memory. The heap of gpu-srv can do that; `gem_create()` asks it for
+  `scanout_align` or 4 KiB today and has to pass on the larger value.
+- `bytes` can hold private data of the driver behind the pixels, for compression or fast clears. gpu-srv never calculates it
+  from pitch and height, and it clears, copies or maps no tiled buffer by that product. A new buffer is zero in all of
+  `bytes`; if the private data has to start in another way, the driver sets it before the first use.
+- `color_show` and `color_cpu_begin` may queue GPU work first, such as the resolve of a fast clear.
+- The size of a pixel is fixed. A view or copy in another format of the same size is allowed (R32 of RGBA8), another size is
+  refused or goes through a linear copy.
+- Multisampled window buffers are out of scope for now: `ColorSurf` has no sample count. Such targets are textures.
+- A later extension, if a driver needs it: a call after the allocation, when `vram_off` is known, for compression that needs
+  tags or page table entries for each buffer. `hw_vram_free` and `hw_vram_retire` release them.
+
+### Used in another way than hinted
+
+A hint is never a promise. Every use has to give the correct picture, only the speed differs:
+
+| Buffer | Use | What happens |
+|---|---|---|
+| target only | flip | `shows` is false: copied to the screen as under "2D operations", counted in `copies` |
+| target and scanout | never flipped | nothing, drawing may be slower than in the best layout |
+| target and scanout | flip with another size than the screen | copied to the screen in the same way |
+| no hint | drawn to, flipped | linear, as today |
+| any tiled one | sampled, drawn to, copied by the pipe | by its `tiling`, without a copy |
+| any tiled one | `kFillRect`, `kBlit2d`, `kComposite`, text | see "2D operations" |
+| any tiled one | `kReadPixels`, reads of `/dev/fb0/data` | `color_cpu_begin` |
+
+There is no conversion for the flip of a target: one copy per frame is what it costs, and a client that flips sets the hint.
+
+### 2D operations
+
+If the destination or the source is tiled, gpu-srv tries in this order:
+
+1. `color_2d`, the driver's 2D engine. It gets both surfaces with their tiling and declines what the engine cannot do, for
+   each operation and each pair of surfaces. One of the two may be linear, also the firmware's framebuffer.
+2. The pipe: a clear or draw with a rectangle, a blit, glyphs as textured rectangles.
+3. The CPU view.
+
+- `ColorOp` carries raw pixels, already packed in the format of the destination. Blending, scaling and conversions begin at 2.
+- **Text:** opaque glyphs of a 1 bpp atlas, and `kBlitMono1bpp`, are `kMono` operations. Adjacent glyphs of a line with the
+  same colours become one. This is what a terminal draws. Other text begins at 2.
+- Between linear buffers nothing changes: `hw_fill_rect`, `hw_blit_2d`, `hw_fill_area`, `hw_copy_area` and
+  `hw_blit_mono1bpp` are called as today. They take an offset and a pitch, so they never see a tiled buffer.
+
+### CPU access
+
+- The driver makes the view, gpu-srv never calculates a tile address. With a fence register (Gen6, Gen7.5: X and Y tiles)
+  `begin` returns the aperture and `end` does nothing; the least recently used fence is taken when none is free.
+- Without one `begin` lets the GPU copy the rectangle to linear staging memory if its pixels are kept, and `end` lets it copy
+  the rectangle back if it was written. Detiling by the CPU is the last resort.
+- The driver may widen the rectangle to whole tiles for itself. `at` points at the first pixel of `r` all the same. If `keep`
+  is false, the pixels outside `r` still have to survive.
+- `begin` returns false if there is no view, for example outside the aperture. gpu-srv then copies the rectangle to a linear
+  buffer with the blit of the pipe and back. If that fails, too, the command returns an error. It never writes linear rows
+  into tiles.
+- `BoView::cpu` is null for a tiled buffer: each path asks for a view or returns an error.
+- `hw_vram_free` and `hw_vram_retire` drop the fence or staging memory of the range.
+
+### The firmware's framebuffer
+
+- Handle 0 stays linear and gets no fence, and so does a buffer that gpu-srv places there (`kGemFlagScanout`), also with
+  hints. The kernel writes its log and a panic there, with the firmware's address and pitch, at any time and without asking
+  gpu-srv. While another buffer is shown, a panic is not visible. That is so today, with linear buffers, too.
+- `hw_set_scanout(0)` sets tiling and pitch of the display back, as well. It runs when a client goes, when gpu-srv stops, and
+  before a new one takes over, which must not trust the tiling that it finds.
+
+Open: libGL creates the first of its two buffers with `kGemFlagScanout`. One of two frames would stay linear, and the
+display would change its tiling with every flip. Proposal: libGL sets the flag only for windows with a single buffer. Then
+both are tiled, for one screen more of video memory (4 MB at 1366x768, 12 MB at 2160x1440).
 
 ## GPU resets
 
@@ -173,7 +353,10 @@ without them returns `QueryState::kLost` for a query; its clients then see "unkn
 
 ## Tests
 
+- `gl_glsl_test` (not in the repository) draws the GL tests on the software pipe, on the fixed-function level with the T&L
+  layer, and random GL 1.x scenes on both.
 - `glsuite` (`user/glsuite/gl4.cc`): pixels of the OpenGL 4 extensions that the driver has.
+- `gpu/core/util/test/run_tess.sh`: points and triangles of the software tessellator against Mesa's.
 - `gpu/gpu-srv/test/run_work_log.sh`: who is told what after a reset.
 - `gpu/gpu-srv/test/run_fixed.sh`: server and T&L layer. Vertices against the GL 2.1 formulas in double precision,
   pictures against GLSL that does the same on the software pipe, split draws, two clients, random commands.

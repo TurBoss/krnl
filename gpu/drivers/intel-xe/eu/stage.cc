@@ -353,6 +353,8 @@ const char* Isel::prologue() {
     }
 
     if (m.stage == S::Stage::kGeometry) return gs_prologue();
+    if (m.stage == S::Stage::kTessCtrl) return hs_prologue();
+    if (m.stage == S::Stage::kTessEval) return ds_prologue();
     if (m.stage == S::Stage::kCompute) return cs_prologue();
 
     // FS: g0, g1, barycentrics (x, y GRFs per 8 pixels, in mode order), source depth / W, sample positions, coverage masks,
@@ -1195,11 +1197,13 @@ void Isel::rt_writes() {
 }
 
 const char* Isel::epilogue() {
-    if (m.stage == S::Stage::kVertex) {
+    if (m.stage == S::Stage::kVertex || m.stage == S::Stage::kTessEval) {
         plan_vue();
         if (err) return err;
         if (g.vec4_dispatch) vue_write_vec4(0, nullptr, true);
-        else vue_write(phys(1, Type::kUD), 0, nullptr, true);
+        else vue_write(phys(m.stage == S::Stage::kVertex ? 1 : 4, Type::kUD), 0, nullptr, true);
+    } else if (m.stage == S::Stage::kTessCtrl) {
+        hs_end();
     } else if (m.stage == S::Stage::kGeometry) {
         gs_end();
     } else if (m.stage == S::Stage::kCompute) {
