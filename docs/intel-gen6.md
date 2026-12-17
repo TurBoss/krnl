@@ -20,7 +20,7 @@ Bridge can do after Intel's manual, with the state of the driver, is in [intel-g
 - A BO the pool has no room for gets system pages of its own behind the aperture (`hw_sys_take`), and the system has them back
   when it is closed and the GPU is done with it. The limits are free memory, `sys_limit` and the free range of the GTT. The
   entries are cached, as those of shared buffers. Such a BO is linear; what a plane, the cursor or a fence register reads stays in
-  the pool. Run on Haswell only; host test for both generations: `gpu/drivers/intel-gen6/test/run_sysmem.sh`.
+  the pool. Run on both generations, on Sandy Bridge with pages above 4 GiB, too; host test: `gpu/drivers/intel-gen6/test/run_sysmem.sh`.
 - Pool entries are uncached: the display does not see the last level cache. The pages are flushed from the CPU caches
   first, as dirty lines would overwrite them later.
 - All entries that nobody has allocated point to one zeroed scratch page, after the start and again when memory is freed,
@@ -166,7 +166,9 @@ run each, GPU at 1200 MHz. Surface Pro 3: means of two alternating runs, each st
 | `glReadPixels` of the window (1366x768, 2160x1440) | 4099 | 2639 | 11063 | 6773 |
 
 glgears (529 frames per second at 2160x1440) and Quake did not change (Air, `timedemo demo1`, 1366x768: 312 to 321 before, 313 to 321 now).
-Some runs of `sample magnified` and `sample 1:1` on the Air took up to three times as long as the others; the cause is not known.
+4 of 12 runs of `sample magnified` and `sample 1:1` on the Air took up to three times as long as the others. 40 later runs, from RC6
+and from a raised clock, had no such case (spread up to 6 %), so the cause is not known. Above 90 °C the GT clock fell to 1100 MHz
+although 1200 MHz were requested.
 
 Linear are: the firmware's framebuffer, where the kernel writes its log; buffers shared with clients; buffer objects and buffer
 textures; 1D textures, as one row gains nothing; 2D surfaces without a hint; and all of them if the GPU swizzles address bits.
@@ -346,6 +348,9 @@ native tiles), `arb_texture_multisample-teximage-3d-multisample`, `arb_texture_b
 
 A client with 512 MiB of render targets, killed ten times while it drew, left the same number of free pages each time. The pages of
 a dead client go back with the next allocation after its work, not at once.
+
+On the Air (9eda5633) 1 GiB of render targets that were drawn to, sampled, copied, uploaded to and read back had no wrong texel. After
+five such kills the next client waited 10 s each time; free pages: 938599 before, then 938314, 938313, 938241, 938240, 938240.
 
 Open: that client's blits of 2048×2048 RGBA32F take 13.2 ms each, the ring holds about 2000 of them, and the GPU finishes them
 although the client is dead. The first allocation of the next client, which is cleared, then waited 26 to 28 s in `gpu_idle()`, and
