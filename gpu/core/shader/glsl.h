@@ -496,9 +496,10 @@ bool link_compute(const Shader& cs, Program& out, bool separable = false);
 // program follow each other in stage order and keep their places in the stages' constant buffers.
 bool join(const Program* const (&src)[kLinkStages], Program& out);
 
-// Writes a linked program for load(), which refuses it under another key or from another build
+// Writes a linked program for load(), which refuses it under another key or from another build. Equal programs give equal
+// binaries. The bytes may come from anywhere: load() refuses values outside of the limits in opt and of the program itself.
 bool save(const Program& p, uint32_t key, Vec<uint8_t>& out);
-bool load(const uint8_t* data, size_t n, uint32_t key, Program& p);
+bool load(const uint8_t* data, size_t n, uint32_t key, const Options& opt, Program& p);
 
 // Resolves a glGetUniformLocation name ("a", "a[3]", "s[1].m", "arr[0]") to a uniform entry and
 // array element; returns false if not active.
