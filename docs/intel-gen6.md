@@ -241,7 +241,10 @@ What differs from Gen7.5:
   Counts of indirect dispatches are read by the CPU (`HwCaps::cs_indirect`), as each thread needs a command of its own. The
   server waits for the GPU before that. Without the wait a dispatch saw the counts from before the one that wrote them.
 
-  In software so far: shaders with images.
+  Images are raw buffers as on Haswell (`HwCaps::raw_images`), read and written dword by dword. A texel of 8 or 16 bits is written
+  by two atomics, which clear its bits and then set them, so texels beside it are not touched. A read of the same texel at the
+  same time may see 0 and two different writes may mix; both need synchronisation in the API anyway. The base of a surface is
+  aligned to 16 bytes, the program adds the rest. Gfx6 has no `f16to32` and `f32to16`, integer instructions convert half floats.
 - `:uv` immediates do not work, although Mesa lists them for Gfx6: lanes 4 to 7 numbered with one shared the scratch memory
   of lanes 0 to 3. `:v` does, and the encoder refuses `:uv`. Scattered dword messages work for scratch memory, where Mesa
   uses them from Gfx7 on only.
@@ -256,7 +259,7 @@ Results on the MacBook Air (`8086:0116`), 1366×768, piglit with commit dd801b8b
 | `2dsuite` | 2195 pass |
 | `gltest` | 30 pass |
 | `glsuite` | 96 pass |
-| `vksuite` | 1166 checks, 0 failures, no draw in software, 59 dispatches in software |
+| `vksuite` (2026-12-17) | 1301 checks, 5 failures (draws without attachments, stencil sampling), 55 dispatches on the GPU (`cs_sw=0`) |
 | piglit, every fourth test, multisampling, geometry shaders and OpenGL 3.3 (2102) | 1745 pass, 347 skip, 4 warn, 6 fail |
 
 The failures, from the logs of that run unless stated:

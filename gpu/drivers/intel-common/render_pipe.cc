@@ -749,7 +749,7 @@ P::Mem written(const P::Image& im, const ImageLevel& l) {
 // Images as buffers of texels, split where they exceed the size of such a surface
 bool setup_images(Device& d, const P::State& st, ComputeSetup& s, Images& out) {
     uint32_t bti = eu::kBtImage;
-    const bool raw = hw_caps(d).raw_images;
+    const uint32_t raw = hw_caps(d).raw_images;
     for (const S::Image& i : st.cs_ir->images) {
         const P::Image& im = st.img[i.unit];
         eu::ImageAccess& a = out.access[i.unit];
@@ -771,7 +771,7 @@ bool setup_images(Device& d, const P::State& st, ComputeSetup& s, Images& out) {
         const uint32_t bytes = P::fmt_info(im.tex.fmt).bytes;
         if (raw && texels) { // a surface of whole dwords
             const uint64_t at = pool_va(d, im.tex.mem) + l.offset;
-            a.skew = at & 3;
+            a.skew = at & (raw - 1);
             const uint64_t size = (a.skew + texels * bytes + 3) & ~uint64_t{3};
             if (size > 0x7fffffffu) return no(d, "image too large");
             HwSurf h;
