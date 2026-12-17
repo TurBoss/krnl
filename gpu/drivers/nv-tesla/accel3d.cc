@@ -2648,9 +2648,9 @@ void accel3d_lost(Device& d) {
     b.hw_vram_clear = nullptr;
     b.pipe_copy = nullptr;
     b.pipe_blit = nullptr;
-    b.pipe_tex_size = nullptr;
+    b.pipe_tex_size = nullptr, b.pipe_zs_size = nullptr;
     b.pipe_tex_write = nullptr;
-    b.pipe_tex_read = nullptr;
+    b.pipe_tex_read = nullptr, b.pipe_tex_copy = nullptr;
     b.pipe_tex_views = false;
     b.pipe_query_create = nullptr; // pipe_query_destroy stays: gpu-srv still frees its objects
     b.pipe_query_begin = nullptr;

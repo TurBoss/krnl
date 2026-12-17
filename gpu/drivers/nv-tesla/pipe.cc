@@ -3786,6 +3786,32 @@ bool pipe_tex_read(FbDev* self, const P::Texture& t, uint32_t level, uint32_t la
                             static_cast<uint8_t*>(data));
 }
 
+// Region of a driver-layout level to or from rows in VRAM on M2MF, in order with the queued work. Single aspects of
+// packed depth/stencil stay with gpu-srv (pipe_tex_read / pipe_tex_write).
+bool pipe_tex_copy(FbDev* self, const P::Texture& t, uint32_t level, uint32_t layer, const P::Rect& r, uint32_t aspect,
+                   uint64_t vram_off, uint32_t pitch, bool to_mem) {
+    Device& d = dev(self);
+    PipeCtx& c = ctx(d);
+    const uint32_t bpp = P::fmt_info(t.fmt).bytes, row = r.w * bpp;
+    BlSlice o;
+    if (aspect || !tex_slice(d, t, level, layer, r.x, r.y, r.w, r.h, o) || o.pitch > kM2mfTiledRow || pitch < row ||
+        !in_fb(d, vram_off, uint64_t{pitch} * (r.h - 1) + row))
+        return false;
+    const uint64_t mem = d.scanout_vram + vram_off, bytes = uint64_t{pitch} * (r.h - 1) + row;
+    batch_flush(d);
+    resolve(d, mem, bytes);
+    if (to_mem) csurf_dirty(d, mem, bytes);
+    Pb pb(d, 4 + m2mf_tiled_words(r.h));
+    if (!pb.ok()) return false;
+    pb.mthd(k3d, mSerialize, 0); // draws writing the level or reading the rows finish first
+    m2mf_tiled(pb, o.va, o.pitch, o.rows, r.x * bpp, r.y, kVmBase + mem, pitch, row, r.h, to_mem, o.tile);
+    pb.mthd(k3d, mSerialize, 0); // later draws see the result
+    busy_add(d, d.scanout_vram + t.mem.vram, t.mem.size, !to_mem);
+    busy_add(d, mem, bytes, to_mem);
+    c.mem_dirty = true;
+    return true;
+}
+
 // ---- compute.cc ----
 
 // The compute program for the bound image formats, compiled on first use; nullptr: software dispatch
@@ -3946,7 +3972,7 @@ void pipe_hook(Device& d) {
     b.pipe_2d_pitch = 64, b.pipe_tex_linear = true;
     b.pipe_tex_size = pipe_tex_size, b.pipe_zs_size = pipe_zs_size;
     b.pipe_tex_write = pipe_tex_write;
-    b.pipe_tex_read = pipe_tex_read;
+    b.pipe_tex_read = pipe_tex_read, b.pipe_tex_copy = pipe_tex_copy;
     // "set tiling 0" keeps new textures other than 3D ones pitch, for comparisons
     b.hw_set = [](FbDev* self, const char* key, size_t len, uint32_t value) {
         if (len == 6 && !__builtin_memcmp(key, "tiling", 6)) return dev(self).tiling = value != 0, true;

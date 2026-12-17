@@ -346,7 +346,8 @@ multisample and compressed formats, layered targets on the G80 class (0x5097 TIC
 target but 3D. TICs carry the tile bits in word 2 (`tile << 18` for 7:4, `<< 17` for 11:8) and the view's level
 range in word 7 (`last << 4 | first`, G84+); on the G80 class the TIC is rebased to the base level.
 Render targets in the driver layout give the level's tile mode in RT_ADDRESS word 3. Writes and reads
-(`pipe_tex_write`, `pipe_tex_read`) and copies go through 2D surfaces and M2MF with the tile mode;
+(`pipe_tex_write`, `pipe_tex_read`) and copies go through 2D surfaces and M2MF with the tile mode, buffer copies
+(`pipe_tex_copy`, whole texels) through M2MF in order with the queued work;
 `stage_read_tiled` copies into the readback buffer (the 2D engine for rows over 64 KiB). UNVERIFIED, off by default
 (`set tex_bar1 1`): writes under 64 KiB to a texture no queued work accesses are CPU stores in GOB order through
 BAR1, as `pipe_write` does for linear BOs. This needs the plain storage types to keep the GOB layout in memory.
