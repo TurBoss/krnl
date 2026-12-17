@@ -258,8 +258,8 @@ libvk records commands and sends them with vkQueueSubmit, which does not wait fo
 - Draws of pipelines with rasterizer discard run their vertex stages (stores, statistics) with `kPipeRsDiscard`.
 
 Threads: every thread sends its requests through a ring and a shared memory window of its own, taken from a pool that
-grows with the number of threads at once. Requests and answers share the one `/dev/dri/card0` descriptor, so a lock
-keeps each request together with its answer. Entry points that change device state (memory, objects that upload, the
+grows with the number of threads at once. A lock per open of `/dev/dri/card0` keeps each request together with its
+answer, as gpu-srv answers the descriptor. Entry points that change device state (memory, objects that upload, the
 queue, fences, events, queries, pipeline caches) take the device lock; `vkWaitForFences` and `vkQueueWaitIdle` drop it
 between polls, so another thread can set an event the queue waits for. Recording into command buffers takes no lock,
 as Vulkan has the application keep a pool to one thread. Locks wait on `usr::heap_ring()`, the calling thread's ring.
@@ -546,7 +546,8 @@ answers each `kOpen` with a new fid and gets one `kClose` when the last descript
 fork inherited it and closes last. Buffers, pipe state, shaders, queries and losses belong to the open
 (`gpusrv::FileId`); handles are numbered for all clients but only the open that made one can use it. Two opens of one
 process share nothing, except through shared buffers (`docs/gpu-shared-memory.md`). libGL keeps one open for all its
-contexts. The screen (`can_access_scanout`), the memory objects that the server maps and
+contexts; libvk opens one per VkDevice (`vki::DrmFile`) beside the instance's, which only asks what the device offers.
+The screen (`can_access_scanout`), the memory objects that the server maps and
 the guilty resets stay with the process: the screen and the mappings are given up with its last open. A request with a
 fid the server does not know, from an open of a server before it, is answered with `kErrReset`. Unfinished command
 streams take turns by process first, then by open.
