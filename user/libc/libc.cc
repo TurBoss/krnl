@@ -1237,8 +1237,15 @@ void _exit(int status) {
 }
 
 static void* heap_alloc(size_t size) {
-    if (void* p = g_heap.alloc(size)) return p;
-    return grow_heap(size) ? g_heap.alloc(size) : nullptr;
+    void* p = g_heap.alloc(size);
+    if (!p && grow_heap(size)) p = g_heap.alloc(size);
+    void* idle;
+    size_t bytes;
+    if (g_heap.take_idle(idle, bytes)) {
+        g_heap_mapped -= bytes;
+        usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kUnmap, 0, reinterpret_cast<uintptr_t>(idle), static_cast<uint32_t>(bytes), 0, 1));
+    }
+    return p;
 }
 
 void* malloc(size_t size) {
@@ -1874,8 +1881,11 @@ int chmod(const char* path, uint32_t mode) {
 }
 
 int fsync(int /*fd*/) {
-    sync();
-    return 0;
+    const bool ext2 = write_ctl_cmd("/ext2/.ctl", "sync") == 0 || errno != EIO;
+    const bool fs = write_ctl_cmd("/fs/ctl", "sync") == 0 || errno != EIO;
+    if (ext2 && fs) return 0;
+    errno = EIO;
+    return -1;
 }
 
 void sync(void) {

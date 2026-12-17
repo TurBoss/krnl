@@ -14,7 +14,7 @@ struct StateGen {
     bool (*draw)(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows& rows);
     void (*end_of_pipe)(Batch& b); // the command streamer waits until everything before is in memory
     void (*timestamp)(Batch& b, uint64_t addr);
-    void (*threads)(const Device& d, uint32_t n[3]); // of the stages in the order of Render::scratch
+    void (*threads)(const Device& d, uint32_t* n); // of the stages in the order of Render::scratch
 };
 extern const StateGen kState60, kState75;
 

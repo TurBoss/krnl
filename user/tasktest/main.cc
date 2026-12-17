@@ -4,6 +4,7 @@
 
 #include "libc/errno.h"
 #include "libc/fcntl.h"
+#include "libc/poll.h"
 #include "libc/signal.h"
 #include "libc/stdio.h"
 #include "libc/stdlib.h"
@@ -633,11 +634,130 @@ bool in_time(const char* name, bool (*test)()) {
     return ended && limit > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0;
 }
 
+// Answers the first write to path after hold_ms, or all with the answer of the service next. It says that it works for say_ms.
+// Ends when the other end of the pipe run is closed.
+pid_t slow_server(const int (&run)[2], const char* path, const char* next, unsigned hold_ms, unsigned say_ms) {
+    int ready[2];
+    if (pipe(ready) != 0) return -1;
+    const pid_t pid = fork();
+    if (pid == 0) {
+        static abi::IoRing ring;
+        static abi::IpcMsg msg;
+        usr::ring_init(ring);
+        const char up = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(path),
+                                                           static_cast<uint32_t>(strlen(path)), 0, 1)) >= 0;
+        if (write(ready[1], &up, 1) != 1 || !up) _exit(1);
+        close(run[1]);
+        const auto pause = [&](int ms) {
+            pollfd p{run[0], POLLIN, 0};
+            if (poll(&p, 1, ms) > 0) _exit(0);
+        };
+        const int out = next ? open(next, O_WRONLY) : -1;
+        bool first = true;
+        for (;;) {
+            abi::Sqe recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg), abi::kIpcRecvTimeout, 1);
+            recv.aux[1] = 100;
+            if (usr::ipc_recv(ring, recv) <= 0) {
+                pause(0);
+                continue;
+            }
+            int32_t result = 0;
+            if (msg.op == static_cast<uint8_t>(abi::OpCode::kWrite)) {
+                for (unsigned ms = 0; ms < (first ? hold_ms : 0); ms += 500) {
+                    if (ms < say_ms) usr::still_working(ring);
+                    pause(500);
+                }
+                first = false, result = 4;
+                abi::Sqe ask = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(out), reinterpret_cast<uintptr_t>("ask"), 4, 0, 1);
+                ask.flags = abi::kSqeFlagWaitReply;
+                if (next) result = usr::ring_call(ring, ask);
+            }
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0, static_cast<uint32_t>(result), 1));
+        }
+    }
+    char up = 0;
+    const bool ok = pid > 0 && read(ready[0], &up, 1) == 1 && up;
+    close(ready[0]), close(ready[1]);
+    return ok ? pid : -1;
+}
+
+#ifndef TASKTEST_ENDLESS
+#define TASKTEST_ENDLESS 0 // 1: also waits 30 s for the end of all patience
+#endif
+
+// Clients of slow servers give up after 5 s, or go on waiting while the server says that it works.
+bool slow_replies() {
+    struct Server {
+        const char *path, *next;
+        unsigned hold_ms, say_ms;
+    };
+    static constexpr Server kServers[] = {{"/dev/slow-silent", nullptr, 8000, 0}, {"/dev/slow-works", nullptr, 7000, 7000},
+        {"/dev/slow-last", nullptr, 7000, 7000}, {"/dev/slow-middle", "/dev/slow-last", 0, 0}, {"/dev/slow-first", "/dev/slow-middle", 0, 0},
+        {"/dev/slow-stops", nullptr, 20000, 3000}, {"/dev/slow-endless", nullptr, 60000, 60000}};
+    struct Client {
+        const char *name, *path;
+        unsigned start_ms, from_ms, to_ms;
+        int32_t result;
+    };
+    static constexpr Client kClients[] = {{"silent server", "/dev/slow-silent", 0, 4900, 5500, abi::kErrTimedOut},
+        {"server that works", "/dev/slow-works", 0, 6900, 8000, 4}, {"request not taken yet", "/dev/slow-works", 500, 6400, 7500, 4},
+        {"chain of servers", "/dev/slow-first", 0, 6900, 8000, 4}, {"server that stops saying so", "/dev/slow-stops", 0, 7000, 8500, abi::kErrTimedOut},
+        {"server that never ends", "/dev/slow-endless", 0, 29500, 31000, abi::kErrTimedOut}};
+    constexpr size_t kS = sizeof(kServers) / sizeof(*kServers), kC = sizeof(kClients) / sizeof(*kClients) - !TASKTEST_ENDLESS;
+    pid_t server[kS], client[kC];
+    int run[2];
+    bool ok = pipe(run) == 0;
+    for (size_t i = 0; i < kS; ++i) ok &= (server[i] = slow_server(run, kServers[i].path, kServers[i].next, kServers[i].hold_ms, kServers[i].say_ms)) > 0;
+    if (!ok) printf("[tasktest] slow replies: no servers, the test needs their rights\n");
+    for (size_t i = 0; i < kC; ++i) {
+        if ((client[i] = ok ? fork() : -1) != 0) continue;
+        static abi::IoRing ring;
+        usr::ring_init(ring);
+        const Client& c = kClients[i];
+        usr::sleep_ms(ring, c.start_ms);
+        const int fd = open(c.path, O_WRONLY);
+        abi::Sqe ask = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd), reinterpret_cast<uintptr_t>("ask"), 4, 0, 1);
+        ask.flags = abi::kSqeFlagWaitReply;
+        const unsigned t0 = now_us();
+        const int32_t r = usr::ring_call(ring, ask);
+        const unsigned ms = (now_us() - t0) / 1000u;
+        const bool good = fd >= 0 && r == c.result && ms >= c.from_ms && ms <= c.to_ms;
+        printf("[tasktest] %s: %d after %u ms %s\n", c.name, static_cast<int>(r), ms, good ? "ok" : "FAILED");
+        _exit(good ? 0 : 1);
+    }
+    for (size_t i = 0; i < kC; ++i) {
+        int st = -1;
+        ok &= client[i] > 0 && waitpid(client[i], &st, 0) == client[i] && st == 0;
+    }
+    close(run[1]); // as kill() needs more than the rights of a server
+    for (pid_t p : server)
+        if (p > 0) waitpid(p, nullptr, 0);
+    close(run[0]);
+    printf("[tasktest] slow replies %s\n", ok ? "ok" : "FAILED");
+    return ok;
+}
+
+// The test needs the rights of a server
+bool replies_in_time() {
+    static constexpr char kMod[] = "tasktest", kArgs[] = "tasktest\0replies";
+    static abi::IoRing ring;
+    usr::ring_init(ring);
+    abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, 0, reinterpret_cast<uintptr_t>(kMod), sizeof(kMod) - 1, abi::kSpawnServer | abi::kSpawnArgv, 1);
+    sp.aux[0] = reinterpret_cast<uintptr_t>(kArgs), sp.aux[1] = sizeof(kArgs);
+    const int32_t pid = usr::ring_call(ring, sp);
+    int st = -1;
+    return pid > 0 && waitpid(pid, &st, 0) == pid && st == 0;
+}
+
 } // namespace
 
 // tasktest [tasks]
 extern "C" int main(int argc, char** argv) {
-    if (argc > 1 && !strcmp(argv[1], "super")) return dma_memory_stays() ? 0 : 1;
+    if (argc > 1 && !strcmp(argv[1], "super")) {
+        const bool dma = dma_memory_stays();
+        return replies_in_time() && dma ? 0 : 1;
+    }
+    if (argc > 1 && !strcmp(argv[1], "replies")) return slow_replies() ? 0 : 1;
     const unsigned n = argc > 1 ? static_cast<unsigned>(strtoul(argv[1], nullptr, 0)) : 150u;
     pid_t* pid = static_cast<pid_t*>(calloc(n ? n : 1u, sizeof(pid_t)));
     char want[256];

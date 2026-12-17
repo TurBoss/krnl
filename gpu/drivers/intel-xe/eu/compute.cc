@@ -125,7 +125,13 @@ void Isel::fence() {
     bool shared = false;
     for (const S::Inst& x : m.code) shared |= x.op == S::Op::kLdS || x.op == S::Op::kStS || x.op == S::Op::kAtomS;
     const bool one = g.verx10 < 110; // covers the shared memory, too
-    const bool outputs = m.stage == S::Stage::kTessCtrl && m.patch_vertices > 1; // Mesa orders these with the same fence
+    const bool control = m.stage == S::Stage::kTessCtrl && p.gs_invocations > 1;
+    const bool outputs = control && !g.vec4_dispatch; // Mesa orders these with the same fence
+    if (control && !outputs) { // writes to the URB are done before a read behind them returns
+        const Opnd r = read_vec4(tess.patch, 0, nullptr);
+        code.back().order = kOrderWrite;
+        once(emit(Op::kMov, Opnd{null_reg(), kNoV}, Opnd{scalar(r.r), r.v})).order = kOrderWrite;
+    }
     bool need[2] = {!m.sbufs.empty() || !m.images.empty() || outputs, shared && p.many_threads};
     if (one) need[0] |= need[1], need[1] = false;
     else sync(kSyncAllWr);
@@ -139,20 +145,22 @@ void Isel::fence() {
 
 void Isel::barrier() {
     fence();
-    const bool control = m.stage == S::Stage::kTessCtrl; // one thread per invocation
-    if (control ? m.patch_vertices == 1 : !p.many_threads) return;
+    const bool control = m.stage == S::Stage::kTessCtrl; // gs_invocations threads
+    if (control ? p.gs_invocations == 1 : !p.many_threads) return;
     p.barrier = true;
     if (g.verx10 < 70) return barrier6();
     const Opnd msg = payload(1);
     msg_header(msg, imm(0, Type::kUD));
     Opnd id = msg;
     id.r = grf(0, Type::kUD, 8);
-    once(emit(Op::kAnd, id, Opnd{scalar(grf(0, Type::kUD, 8)), kNoV}, imm(barrier_id_mask(g), Type::kUD))).partial = true;
-    if (control) { // the gateway counts the threads itself
-        Opnd from = id;
-        from.r = scalar(id.r);
-        once(emit(Op::kOr, id, from, imm(uint32_t{m.patch_vertices} << 8 | 1u << 15, Type::kUD))).partial = true;
-    }
+    const bool hull = control && g.vec4_dispatch; // the id is in bits 16:13 instead of 27:24
+    const Opnd mask = imm(hull ? 0x1e000 : barrier_id_mask(g), Type::kUD);
+    once(emit(Op::kAnd, id, Opnd{scalar(grf(0, Type::kUD, 8)), kNoV}, mask)).partial = true;
+    Opnd from = id;
+    from.r = scalar(id.r);
+    if (hull) once(emit(Op::kShl, id, from, imm(11, Type::kUD))).partial = true;
+    const Opnd count = imm(p.gs_invocations << (hull ? 9 : 8) | 1u << 15, Type::kUD); // by the gateway itself
+    if (control) once(emit(Op::kOr, id, from, count)).partial = true;
     send(gateway(Gateway::kBarrier, g), msg, 1, 0);
     width(code.back(), 8).i.nomask = true, code.back().order = kOrderWrite;
     if (g.verx10 >= 120) return sync(kSyncBar);
@@ -177,7 +185,7 @@ void Isel::live_vec4(bool one) {
 // Answer to the first channel of a vertex for all four: atomics have only this one, loads may differ while others write, and
 // the channels have to leave loops together
 Opnd Isel::of_vertex(Opnd v) {
-    if (!g.vec4_dispatch || (m.stage != S::Stage::kVertex && m.stage != S::Stage::kGeometry) || v.r.is_imm()) return v;
+    if (!g.vec4_dispatch || m.stage == S::Stage::kFragment || m.stage == S::Stage::kCompute || v.r.is_imm()) return v;
     const Opnd r = vtmp(Type::kUD);
     v.r = region(v.r, 4, 4, 0);
     emit(Op::kMov, r, v);

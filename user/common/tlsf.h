@@ -21,6 +21,24 @@ class Tlsf {
 public:
     static constexpr size_t kAlign = 16;
 
+    // A pool that has been without a block for kIdle calls is no longer part of the heap: [mem, mem + bytes) goes back to
+    // the system. Pools that are used again and again stay. Called after each allocation; false: none.
+    bool take_idle(void*& mem, size_t& bytes) {
+        if (++calls_ % (kIdle / 4)) return false;
+        for (Pool** at = &pools_; *at; at = &(*at)->next) {
+            Pool* const pool = *at;
+            Hdr* const blk = first_block(pool);
+            if (!whole(pool, blk)) pool->idle_at = 0;
+            else if (!pool->idle_at) pool->idle_at = calls_;
+            else if (calls_ - pool->idle_at >= kIdle) {
+                remove(blk);
+                *at = pool->next, mem = pool, bytes = pool->end - reinterpret_cast<uintptr_t>(pool);
+                return true;
+            }
+        }
+        return false;
+    }
+
     // Blocks that are freed together, or kept. The ring starts and ends at a header without a block.
     class List {
         friend class Tlsf;
@@ -42,6 +60,7 @@ public:
         auto* pool = reinterpret_cast<Pool*>(start);
         pool->next = pools_;
         pool->end = end;
+        pool->idle_at = 0;
         pools_ = pool;
         Hdr* blk = first_block(pool);
         const size_t size = end - reinterpret_cast<uintptr_t>(blk) - 2 * sizeof(Hdr);
@@ -82,7 +101,8 @@ public:
     }
 
     void release(void* p) {
-        if (!p || !owns(p)) return;
+        Pool* const pool = p ? pool_of(p) : nullptr;
+        if (!pool) return;
         Hdr* blk = hdr(p);
         if (blk->size & kFree) return;
         if (blk->size & kListed) delist(blk);
@@ -102,6 +122,7 @@ public:
         next->size |= kPrevFree;
         next->prev_size = size_of(blk);
         insert(blk);
+        if (whole(pool, blk)) pool->idle_at = calls_ ? calls_ : 1;
     }
 
     // Grows in place into a free neighbour when possible; returns nullptr when a move is needed. The block stays in its list.
@@ -127,12 +148,7 @@ public:
         return owns(p) ? size_of(hdr(p)) - (hdr(p)->size & kListed ? sizeof(Link) : 0) : 0;
     }
 
-    bool owns(const void* p) const {
-        const auto a = reinterpret_cast<uintptr_t>(p);
-        for (const Pool* pool = pools_; pool; pool = pool->next)
-            if (a > reinterpret_cast<uintptr_t>(pool) && a < pool->end) return true;
-        return false;
-    }
+    bool owns(const void* p) const { return pool_of(p) != nullptr; }
 
     // Pool bytes needed so that one block of n bytes fits.
     static size_t pool_bytes_for(size_t n) {
@@ -148,7 +164,9 @@ private:
     struct alignas(16) Pool {
         Pool* next;
         uintptr_t end;
+        size_t idle_at; // calls_ when its last block went, or 0
     };
+    static constexpr size_t kIdle = 4096;
 
     static constexpr size_t kFree = 1, kPrevFree = 2, kListed = 4, kFlags = kFree | kPrevFree | kListed;
     static constexpr size_t kMinBlock = kAlign;
@@ -161,6 +179,7 @@ private:
     static_assert(kFlCount <= 64, "first-level bitmap width");
 
     Pool* pools_ = nullptr;
+    size_t calls_ = 0;
     uint64_t fl_map_ = 0;
     uint32_t sl_map_[kFlCount] = {};
     Hdr* heads_[kFlCount][kSlCount] = {};
@@ -173,6 +192,15 @@ private:
     static Hdr* next_phys(Hdr* h) { return reinterpret_cast<Hdr*>(reinterpret_cast<uint8_t*>(h + 1) + size_of(h)); }
     static Hdr* prev_phys(Hdr* h) { return reinterpret_cast<Hdr*>(reinterpret_cast<uint8_t*>(h) - h->prev_size) - 1; }
     static Hdr* first_block(Pool* p) { return reinterpret_cast<Hdr*>(p + 1); }
+    static bool whole(Pool* p, Hdr* h) {
+        return h == first_block(p) && (h->size & kFree) && reinterpret_cast<uintptr_t>(next_phys(h) + 1) == p->end;
+    }
+    Pool* pool_of(const void* p) const {
+        const auto a = reinterpret_cast<uintptr_t>(p);
+        for (Pool* pool = pools_; pool; pool = pool->next)
+            if (a > reinterpret_cast<uintptr_t>(pool) && a < pool->end) return pool;
+        return nullptr;
+    }
 
     static size_t request(size_t n, size_t extra) {
         if (n > (size_t{1} << kMaxLog2) - (size_t{1} << (kMaxLog2 - kSlLog2)) - extra) return 0;

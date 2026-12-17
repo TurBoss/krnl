@@ -1,4 +1,4 @@
-// Intel shader compiler: instruction selection state shared by isel.cc, stage.cc, geom.cc, tess.cc and compute.cc
+// Intel shader compiler: instruction selection state shared by isel.cc, stage.cc, geom.cc, tess.cc, tess75.cc and compute.cc
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -107,6 +107,8 @@ private:
         Opnd own_in;            // handle of the input vertex with the number of the invocation
         Vec<uint8_t> is_id;     // temp components that hold that number
         Vec<GsVertexIn> used;   // outputs read by the current IR instruction
+        gpu::shader::Domain domain = gpu::shader::Domain::kTriangles; // Gfx7.5
+        bool fix = false;       // the last thread corrects the inner levels
     } tess;
 
     uint32_t new_v(uint32_t grfs, RegKind kind = RegKind::kValue);
@@ -146,6 +148,10 @@ private:
     Opnd fetch_raw(const gpu::shader::Src& s, uint32_t comp);
     Opnd fetch(const gpu::shader::Src& s, uint32_t comp, Type t, bool mods);
     int32_t push_slot(uint16_t buf, uint32_t vec4) const;
+    // Size of a buffer texture that is not the sampler's (PRM volume 4 part 1, resinfo)
+    bool buffer_size(const gpu::shader::Inst& i) const {
+        return g.verx10 < 70 && i.op == gpu::shader::Op::kTxs && i.target == gpu::shader::TexTarget::kBuffer && i.unit < kMaxTexUnits;
+    }
     Opnd push_const(uint32_t slot, uint32_t comp, Type t);
     bool overlaps(const gpu::shader::Inst& in) const;
     Opnd dst_comp(const gpu::shader::Dst& d, uint32_t c);
@@ -189,6 +195,7 @@ private:
     void plan_distances();
     void plan_vue();
     uint32_t bary_mode(const gpu::shader::Io& io) const;
+    bool at_sample(bool centroid) const { return p.at_sample || (p.per_sample && centroid); } // barycentrics to take
     Opnd interpolated(uint32_t input, uint32_t comp, const Opnd* x, const Opnd* y); // x and y per 8 channels
     void interpolate(const gpu::shader::Inst& in);
     void bary_at(const gpu::shader::Inst& in, bool np, Opnd xy[2]);
@@ -226,6 +233,7 @@ private:
 
     // tess.cc
     const char* hs_prologue();
+    const char* hs_ids(Opnd id);
     const char* ds_prologue();
     uint32_t patch_slot(const gpu::shader::Io& io) const;
     bool by_id(const gpu::shader::Src& s) const; // the index is the invocation id
@@ -236,6 +244,21 @@ private:
     Opnd hs_output(const gpu::shader::Src& s, uint32_t comp);
     void hs_store(const gpu::shader::Dst& d);
     void hs_end();
+
+    // tess75.cc
+    static Opnd quads(Opnd r, uint32_t comp);
+    uint32_t level_place(gpu::shader::Sem sem, uint8_t at[4]) const;
+    Opnd patch_msg(uint32_t rows, Opnd handle, const Opnd* off, uint32_t mask, bool last);
+    Opnd read_vec4(Opnd handle, uint32_t at, const Opnd* off);
+    Opnd vertex_handle(uint32_t k) const; // of an input vertex, on Gfx12 a register with one per patch
+    const char* hs_vec4_prologue();
+    const char* ds_vec4_prologue();
+    void patch_read_vec4(const gpu::shader::Io& io, const gpu::shader::Src& s, Opnd c[4]);
+    void vertex_read_vec4(Opnd handle, GsVertexIn& e);
+    void hs_store_vec4(const gpu::shader::Dst& d);
+    Opnd semaphore(Urb op);
+    void hs_fix_levels();
+    void hs_end_vec4();
 
     // geom60.cc
     const char* gs6_prologue();

@@ -42,10 +42,14 @@ struct Gen; // gen.h
 // Gfx7.5 differs in (docs/intel-xe.md, Gfx7.5 programs):
 //  - VS: SIMD4x2 dispatch, grf_start 1; two vertex elements per 32 bytes of URB read length.
 //  - GS: SIMD4x2 dispatch of two primitives, or one; reads the pushed vertex entries from their start, no vertex handles.
+//  - HS: also compiled for the domain and the spacing of the evaluation shader; SINGLE_PATCH dispatch, Program::gs_invocations
+//    instances of two invocations, vertex handles, a semaphore with more than one instance. The primitive id is always there.
+//  - DS: SIMD4x2 dispatch, reads the entry of the patch from its start.
 //  - FS: color_mask 0 still writes to binding table entry 0, which then has to be a null surface.
 // Gfx6 is like Gfx7.5 and differs further in:
 //  - Pulled constant buffers are typed buffers of R32G32B32A32_FLOAT with a pitch of 16 bytes.
 //  - Texture channel selects of the surface come as CgOptions::tex_swizzle; 16 samplers per stage.
+//  - resinfo does not know buffers: vec4s from kTexSizes on of kDriverCb hold the texels of buffer textures.
 //  - FS: programs writing depth or two colours are SIMD8 only.
 //  - GS: one primitive per thread, grf_start 2, SVBI payload always. gs_entry_rows is the size of one vertex, an entry each.
 //    Stream output is part of the program, also without a geometry shader: the driver builds one with stream_pass() from the
@@ -72,6 +76,7 @@ inline constexpr uint32_t kBtShared = kBtGather; // CS on Gfx6
 // Vec4s of kDriverCb after the sizes of images. Raw buffers in Y tiles: column and row of the level, rows from layer to layer,
 // for 3D also columns from slice to slice with the level in bits 16 and up. Then the sizes of storage buffers (Gfx6)
 inline constexpr uint32_t kImagePlace = 1 + kMaxImageUnits, kCsSizes = kImagePlace + kMaxImageUnits;
+inline constexpr uint32_t kTexSizes = kCsSizes + kMaxBufs / 4; // then a dword per texture unit: texels of buffer textures (Gfx6)
 // Dwords: written by barriers; group id x, y, z; start of the shared memory in dwords; channels in use; address of the scratch
 // memory, log2 of the bytes of a slot (10 to 21)
 enum CsThread6 : uint32_t { kCsBarrier = 0, kCsGroup = 1, kCsShared = 4, kCsLanes = 5, kCsScratch = 6, kCsScratchLog = 7 };
@@ -123,7 +128,9 @@ struct CgOptions {
     bool simd16 = true;           // FS: also build a 16 pixel program when it needs no spilling
     const gpu::Vec<VueSlot>* prev_vue = nullptr; // HS, GS, FS with more than kSwizAttrs inputs: Program::vue of the stage before
     uint32_t patch_vertices = 0;  // HS: vertices of an input patch
-    bool isolines = false;        // HS: domain of the evaluation shader, whose outer levels are in reverse order
+    // HS: of the evaluation shader. Gfx12 only has to know isolines, whose outer levels are in reverse order
+    gpu::shader::Domain domain = gpu::shader::Domain::kTriangles;
+    gpu::shader::Spacing spacing = gpu::shader::Spacing::kEqual;
     const PatchLayout* prev_patch = nullptr; // DS: Program::patch of the control shader
     bool gs_single = false;       // GS on Gfx7.5: one primitive per thread, also chosen when two need too many registers
     // Texture channel selects per unit, 3 bits each for r g b a from bit 0: 0 zero, 1 one, 4..7 r g b a of the texel, with
@@ -137,7 +144,7 @@ struct CgOptions {
     bool gs_strip = false;        // a triangle strip, with or without adjacency, is drawn with this GS
     bool gs_polygon = false;      // and is a triangle of a quad or polygon
     uint32_t max_grfs = 0;        // when set, values use only this many GRFs after the payload (tests spilling)
-    // FS on Gfx6 and Gfx12: samples per pixel and their positions in it; per_sample: shaded one by one even if the shader does not ask
+    // FS: samples per pixel and their positions in it; per_sample: shaded one by one even if the shader does not ask
     uint32_t samples = 1;
     const float (*sample_pos)[2] = nullptr;
     bool per_sample = false;
@@ -180,7 +187,7 @@ struct Program {
     // VS, DS and GS
     gpu::Vec<VsAttr> vs_attrs;    // vertex elements read, in payload order
     gpu::Vec<VueSlot> vue;        // VUE slots from 2 on
-    uint32_t urb_read_regs = 0;   // VS, and GS on Gfx7.5: vertex URB entry read length in 256-bit units
+    uint32_t urb_read_regs = 0;   // VS, GS and DS on Gfx7.5: URB entry read length in 256-bit units
     uint32_t vue_slots = 0;       // total VUE slots including the header and position
     bool point_size = false, vertex_id = false, instance_id = false;
     uint8_t clip_mask = 0, cull_mask = 0; // the 8 distances in VUE slots 2 and 3: clip distance n at n, cull distances in free ones
@@ -207,6 +214,7 @@ struct Program {
     bool early_tests = false;     // FS: depth and stencil tests come before the program
     uint8_t color_mask = 0;       // FS: render targets written
     bool per_sample = false;      // FS: one invocation per sample, only one of the programs is dispatched
+    bool at_sample = false;       // FS: positions and inputs are those of the sample; not where only the hardware asks for per_sample
     bool pos_offset = false, sample_mask_in = false; // FS: payload pieces requested
     bool sample_mask = false;     // FS: writes the sample mask
     bool pulls_bary = false;      // FS: sends messages to the pixel interpolator

@@ -39,36 +39,35 @@ the table of names in V1P1. The text covers several generations: marks like [Dev
 | Colour fast clear and compression | V2P1, V4P1: only replicated data writes |
 | Shared local memory | V2P2 1.7.4: no field |
 | Conservative rasterization | not in the manual |
+| Size of a buffer texture from the sampler | V4P1 2.12: the table of `resinfo` has 1D, 2D, 3D and cube only |
+| SIMD8_IMAGE_WR from compute threads | V4P1 3.9.9: "can only be issued from a kernel specified in WM_STATE or 3DSTATE_WM (pixel shader kernel)" |
 | 3D and media work at the same time | V2P2 1.1 |
 
 Cube map arrays, cull distances, 16 viewports, mirrored clamp, RGB32 texel buffers, R11G11B10F vertices, the offset clamp and sample
-shading were tested on the host only so far, not on a GPU of this generation.
+shading pass glsuite and vksuite on the MacBook Air (`8086:0116`).
 
 ## Rules and errata the driver follows
 
 | Rule | Reference | Where |
 |---|---|---|
-| At most 28 GS threads while Rendering Enabled is set, which is always | V2P1 4.2.1, "valid range is [0,27]" | `kLimits` |
+| At most 28 GS threads while Rendering Enabled is set, which is always | V2P1 4.2.1, "valid range is [0,27]" | `kLimits`. Measured against 60: 6 % slower with 4 vertices a thread, the same with 64 |
 | VS entries: 24 to 256, GT1 to 128. GS: up to 256, GT1 254, in multiples of 4 | V2P1 1.4.7 | `kLimits`, `emit_urb()` |
 | Before the VS takes URB space of the GS: a split without GS entries and a dummy draw | V2P1 1.4.7 | `emit_gs_fence()` |
 | After the graphics voltage was 0 (power up, S3, S4), before all other draws: one point with a null target and a depth test that always passes (BK83, BJ84) | V2P1 chapter 8 | `power_up60()`, sent by `request_batch()` |
-| No 3D texture border in R, see below | V4P1 2.11.3.1.1 | not handled |
+| The size of buffer textures comes from the driver, as `resinfo` returns 1 for them | V4P1 2.12 | `kTexSizes`, `push_data()` |
 | One kernel when the program runs for samples; with a mask only 16 lanes; with computed depth of pixels only 8 | V2P1 7.7.1, V4P1 3.9.9.2.1 | `emit_pixel()`, `compile_fragment()` |
 
 **Sample shading.** With MSDISPMODE_PERSAMPLE a thread of 16 lanes has the four samples of one subspan, one of 8 lanes two of them from the
 Starting Sample Pair Index in R0.0 on (V2P1 7.7.2.2, 7.7.3.1). Where depth and a mask are both written, the two rules for the message
 exclude each other for pixels, so the program runs for samples, also when nobody asked for that. The payload has the coverage of a
-pixel only as the lit slots of its samples (R1.7), so reading the mask asks for runs for samples, too. A second colour for
+pixel only as the lit slots of its samples (R1.7), so reading the mask asks for runs for samples, too.
+That alone moves no position: `gl_FragCoord` and inputs without a qualifier stay at the pixel centre (`Program::at_sample`). A second colour for
 blending needs messages of 8 lanes: programs that write it together with a mask are refused. Without a pixel interpolator, values at other places
 of a pixel come from the barycentrics: divided by W they are linear in the window, so the differences within the subspan give them at any offset.
 
-**Border colour of 3D textures.** With `TEXCOORDMODE_CLAMP_BORDER` for the third coordinate, samples outside the map "will clamp to 0
-instead of boarder color". No other address mode has a border, so the sampler state has no way around it, and the manual names none.
-The program would have to add the border colour, weighted with the part of the filter outside the map. That part is easy to tell for
-nearest filtering, but depends on the level for linear filtering. If texels of formats without alpha read alpha 0 out there and 1
-inside, a second sample through such a format gives the weight for all filters; the manual does not say so. A wrong
-guess would add the colour twice, so the driver does nothing until a test on the GPU has shown what it returns.
-Black borders with alpha 0 are right in any case.
+**Border colour of 3D textures.** The manual says that with `TEXCOORDMODE_CLAMP_BORDER` for the third coordinate samples outside the
+map "will clamp to 0 instead of boarder color" (V4P1 2.11.3.1.1). The HD 3000 of the MacBook Air returns the border colour there,
+nearest and linear, also half of it at the edge, for RGBA8, RGB8 (alpha 1) and RGBA32F. So the driver does nothing about it.
 
 ## Sampler and surfaces (V4P1 chapter 2)
 
@@ -157,7 +156,7 @@ surface messages, byte scattered, scratch block, memory fence.
 | Which stages may write | No restriction by stage found [inference from absence]. 3.3: "Prior to End of Thread with a URB_WRITE, the kernel must ensure all writes are complete by sending the final write as a committed write for all non-pixel shaders". V2P1 4.5 lists for the GS "data written to memory buffers via the DataPort" | compute only; stage.cc returns "stores of fragment shaders on this hardware generation" | **missing in VS, GS, PS** |
 | Atomics | 3.9.8: add, sub, inc, dec, min, max, signed min and max, exchange, compare and exchange, and, or, xor; 8 lanes; 32 bit | compute only | no float, no 64 bit in hardware |
 | Ordering | 3.4: in order from the same thread | | no fence message; commit writes do it |
-| Image writes | 3.9.9.2.1: "101: SIMD8_IMAGE_WR: SIMD8 2D/3D Image Write ... [DevSNB Only]"; buffers to 8K elements; one layer per message | raw writes, packed by the shader | formats converted by hardware possible |
+| Image writes | 3.9.9.2.1: "101: SIMD8_IMAGE_WR: SIMD8 2D/3D Image Write ... [DevSNB Only]"; buffers to 8K elements; one layer per message; pixel shader threads only. From a compute thread it wrote nothing on the HD 3000 | raw writes, packed by the shader | formats converted by hardware possible |
 | Stores below 32 bits | no message | read, modify, write | none |
 | Helper pixels | R1.7 pixel mask, "not a duplicate of the Dispatch Mask"; scattered and atomic messages must use it | g1.7 used on newer generations | same method |
 | Early depth | 7.5.2: on DevSNB+ "always enabled", no bit to turn it off | | see below the table |
@@ -252,10 +251,11 @@ which the ring starts after a flush. The same serves indirect draws, whose comma
 
 1. Surface pitch: field U17 in bytes minus one (128 KB), text "[0, 524287] -> 512KB" (V4P1 2.11.2.1.1).
 2. sample_d with comparison is described but has no opcode (V4P1 2.12).
-3. Separate stencil is Tile Y in V2P1 7.5.4.1 and W-major in V1P2 4.5.2.1.
+3. Separate stencil is Tile Y in V2P1 7.5.4.1 and W-major in V1P2 4.5.2.1. Measured: W-major.
 4. Pixel shaders with oDepth must use SIMD8 messages, with oMask must not (V4P1 3.9.9.2.1). Only the first rule is limited to
    runs for pixels, so both together are possible in runs for samples [inference].
-5. Render target writes from threads not started by the 3D pipeline: allowed in one place, excluded in another (V4P1 3.9.9).
+5. Render target writes from threads not started by the 3D pipeline: the descriptor has a rule for them (V4P1 3.9.9.2.1), 3.9.9 calls
+   them undefined. Measured: an image write of a compute thread does nothing.
 6. PrimitiveID of quads: table 2.5.13 gives one for each quad, our measurement counts triangles.
 7. The opcode table of V4P2 lists `dim` with a double immediate, but no such type exists.
 8. The media scratch field and reads from a null surface did not work as described (docs/intel-gen6.md).

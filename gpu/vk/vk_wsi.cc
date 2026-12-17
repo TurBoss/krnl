@@ -50,7 +50,7 @@ void release_images(VkDevice device, Swapchain* sc) {
         abi::DrmReq pf{};
         pf.op = static_cast<uint32_t>(abi::DrmOp::kPageFlip);
         pf.handle = abi::kDrmHandleScanout;
-        drm_call(pf, nullptr);
+        drm_call(pf, nullptr, device->file);
     }
     for (Image* img : sc->images) {
         gem_close(*device, img->gem);
@@ -182,10 +182,10 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateSwapchainKHR(VkDevice device, const VkSwa
         r.width = ci->imageExtent.width, r.height = ci->imageExtent.height, r.bpp = 32;
         // video memory images flip to scanout; others are copied by kPresent
         r.flags = abi::kGemFlagVram, r.x = image_use(ci->imageUsage) | abi::kTexUseTarget | abi::kTexUseScanout;
-        img->gem = gem_create(r);
+        img->gem = gem_create(*device, r);
         if (!img->gem) {
             r.flags = abi::kGemFlagShm, r.x = 0;
-            img->gem = gem_create(r);
+            img->gem = gem_create(*device, r);
         }
         if (!img->gem) {
             release_images(device, sc);

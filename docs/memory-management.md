@@ -74,6 +74,10 @@ otherwise. `kProtect` splits VMAs at the range boundaries, so a partial
 protection change also changes how later demand faults map pages. Before, VMA
 flags were only updated when the whole VMA was covered.
 
+A first access that finds no free page ends the program. The kernel log then says
+`no free page: killing task #N`, and `user fault isolated!` for an access that is
+not allowed.
+
 ## SHM objects
 
 `g_shm` is a `kern::Vec<ShmObject>`. The index is `shm_id - 1`. A slot is
@@ -110,8 +114,9 @@ User space (`user/common/shm_map.h`, included by `ring_client.h`):
   those whose creator has ended or dropped them (`kShmUnmap` with
   `kShmGivenUp`). What a driver pins for DMA has to be mapped here too, so that
   the pin ends with it. Entries with an `owner` tag stay until the server
-  unmaps them: `gpu-srv` tags with the client pid and drops them on client exit;
-  per-client allowed SHM ids are a sorted `gpu::Vec` instead of a 64-bit mask.
+  unmaps them: `gpu-srv` tags with the client pid and drops them with the last
+  open of `/dev/dri/card0` of that process; per-open allowed SHM ids are a sorted
+  `gpu::Vec` instead of a 64-bit mask.
 - `usr::ClientShmWindow` / `usr::map_client_shm<Bytes>()`: one live client
   mapping, swapped when another id arrives (fat, hfs, iso9660, p9, nfs,
   ext2, fs, tmpfs, cons, wm). `net-srv` keeps eight such windows, one on 32-bit
@@ -137,6 +142,16 @@ without CoW). Like BSS, the stack and every other `kMapLazy` user, a lazy
 mapping is not charged against free memory when it is created. Running out
 of memory surfaces at the first touch (the task is killed), not as
 `MAP_FAILED`.
+
+Requests that can return an error (eager `kMap`, SHM, DMA) therefore leave the
+last pages alone: `Pmm::can_spare()` keeps 1/16 of the memory, 16 MiB at most,
+for first touches of memory a program already has. Without it the heaps took
+the last free page and the program was killed at its next stack or BSS page.
+Processes below 1 MiB (own pages and SHM) and the path buffers of the kernel
+may use the margin (`may_take()`), so that a shell still opens files, starts
+programs and ends the one that took the memory.
+This is a margin, not accounting: a program that touches more lazy memory than
+the margin for the first time can still be killed.
 
 ## Physical memory (`kern::Pmm`)
 
@@ -233,6 +248,9 @@ of memory surfaces at the first touch (the task is killed), not as
   shader compilers in all programs. Both are TLSF (`user/common/tlsf.h`) with a lock that takes no system call when it is free.
 - The heap of libusr grows and waits with `usr::heap_ring()`, the ring of the calling thread. libusr has a weak function for
   programs with one thread, libc replaces it. The build checks that in all programs with both libraries (`heap-ring.ok`).
+- Each growth maps a pool. One that has been without a block for 4096 allocations is unmapped (`Tlsf::take_idle()`), so a server does
+  not keep the memory of its largest request. Pools in regular use stay, such as the one of a buffer for each frame. A program that
+  allocates nothing any more keeps what it has. Host test: `tmp/tlsf-test/tlsf_test.cc`.
 - A fork child finds both heaps unlocked, also when another thread of the parent was in one.
 - A session (`usr::Session::run()`, `user/common/session.h`) is work that gives up as a whole when an allocation fails: all blocks that
   the thread allocated in it are freed, and `run()` returns false. The code in it needs no checks. No destructor runs, so it may own

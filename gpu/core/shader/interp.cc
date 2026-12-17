@@ -13,7 +13,7 @@ namespace {
 // kSPatch, kDPatch: outputs of a control shader, idx = output; hi = vertices, 1 for outputs of the patch
 enum : uint8_t { kSNone, kSReg, kSUni, kSRegRel, kSUniRel, kSPatch };
 enum : uint8_t { kDNone, kDReg, kDRegRel, kDPatch };
-constexpr uint8_t kModAbs = 1, kModNeg = 2;
+constexpr uint8_t kModAbs = 1, kModNeg = 2, kDSat = 4;
 constexpr uint32_t kNone = 0xffffffffu;
 
 struct DSrc {
@@ -35,6 +35,8 @@ struct DInst {
     AtomOp atom = AtomOp::kAdd;
     int8_t offset[3] = {};
     uint8_t fm[3] = {};   // components fetched per source (destination slots)
+    uint8_t dbl = 0;      // ops on doubles: the doubles written, and kDSat
+    uint8_t dmod[3] = {}; // modifiers of their sources, DSrc::mod is 0
     bool direct = false;  // results may go to the destination without a copy
     uint32_t jump = 0;    // If: Else or EndIf; Else: EndIf; EndLoop: Loop
     uint32_t close = 0;   // terminator of the innermost enclosing construct, or code size
@@ -329,6 +331,80 @@ int32_t f2i(float f) {
     return static_cast<int32_t>(f);
 }
 
+// Ops on doubles, whose sources and results are fetched and stored as words; r has the groups of the result
+__attribute__((noinline)) void doubles(const DInst& in, const Opd& a, const Opd& b, const Opd& c, uint32_t ng, V* r) {
+    auto load = [&](const Opd& o, uint32_t s, uint32_t k, uint32_t g, VD4& d) {
+        const VU am = splat(in.dmod[s] & kModAbs ? 0x7fffffffu : ~0u), xm = splat(in.dmod[s] & kModNeg ? 0x80000000u : 0u);
+        vjoin(o.p[2 * k][g * o.step], (o.p[2 * k + 1][g * o.step] & am) ^ xm, d);
+    };
+#define EACH(...)                                                                                                      \
+    for (uint32_t k = 0; k < 2; ++k)                                                                                   \
+        if (in.dbl >> k & 1)                                                                                           \
+            for (uint32_t g = 0; g < ng; ++g) { __VA_ARGS__; }
+#define RESULT(expr)                                                                                                   \
+    VD4 z;                                                                                                             \
+    for (uint32_t h = 0; h < 2; ++h) z.v[h] = expr;                                                                    \
+    if (in.dbl & kDSat)                                                                                                \
+        for (VD& v : z.v) v = vsel(v > splat(0.0), vsel(v < splat(1.0), v, splat(1.0)), VD{});                         \
+    vsplit(z, r[g].vu[2 * k], r[g].vu[2 * k + 1])
+#define X x.v[h]
+#define Y y.v[h]
+#define Z w.v[h]
+#define D1(name, expr) case Op::k##name: EACH(VD4 x; load(a, 0, k, g, x); RESULT(expr)) break;
+#define D2(name, expr) case Op::k##name: EACH(VD4 x; VD4 y; load(a, 0, k, g, x), load(b, 1, k, g, y); RESULT(expr)) break;
+#define D3(name, expr) case Op::k##name: EACH(VD4 x; VD4 y; VD4 w; load(a, 0, k, g, x), load(b, 1, k, g, y), load(c, 2, k, g, w); RESULT(expr)) break;
+#define S1(name, f) D1(name, (VD{f(X[0]), f(X[1])}))
+#define CMP(name, op)                                                                                                  \
+    case Op::k##name:                                                                                                  \
+        EACH(VD4 x; VD4 y; load(a, 0, k, g, x), load(b, 1, k, g, y);                                                   \
+             r[g].vu[k] = __builtin_shufflevector(reinterpret_cast<VU>(x.v[0] op y.v[0]), reinterpret_cast<VU>(x.v[1] op y.v[1]), 0, 2, 4, 6))   \
+        break;
+// 32-bit sources and results, per lane
+#define FROM(name, T) case Op::k##name: EACH(V v; v.vu[0] = a.p[k][g * a.step]; RESULT((VD{static_cast<double>(v.T[0][2 * h]), static_cast<double>(v.T[0][2 * h + 1])}))) break;
+#define TO(name, T, f) case Op::k##name: EACH(VD4 x; load(a, 0, k, g, x); for (uint32_t l = 0; l < kLanes; ++l) r[g].T[k][l] = f(x.v[l / 2][l % 2])) break;
+    switch (in.op) {
+    D2(DAdd, X + Y)
+    D2(DMul, X * Y)
+    D3(DMad, X * Y + Z)
+    D3(DFma, (VD{fmath::fma(X[0], Y[0], Z[0]), fmath::fma(X[1], Y[1], Z[1])}))
+    D2(DDiv, X / Y)
+    D1(DRcp, splat(1.0) / X)
+    S1(DSqrt, fmath::sqrt)
+    D1(DRsq, splat(1.0) / (VD{fmath::sqrt(X[0]), fmath::sqrt(X[1])}))
+    D2(DMin, vsel((Y < X) | (X != X), Y, X))
+    D2(DMax, vsel((Y > X) | (X != X), Y, X))
+    S1(DFloor, fmath::floor_d)
+    S1(DCeil, fmath::ceil_d)
+    S1(DTrunc, fmath::trunc_d)
+    S1(DRound, fmath::round_even_d)
+    S1(DFract, fmath::fract_d)
+    D1(DSign, vsel(X > VD{}, splat(1.0), vsel(X < VD{}, splat(-1.0), VD{})))
+    FROM(F2D, f)
+    FROM(I2D, i)
+    FROM(U2D, u)
+    CMP(DLt, <)
+    CMP(DGe, >=)
+    CMP(DEq, ==)
+    CMP(DNe, !=)
+    TO(D2F, f, static_cast<float>)
+    TO(D2I, i, fmath::d2i)
+    TO(D2U, u, fmath::d2u)
+    default: break;
+    }
+#undef EACH
+#undef RESULT
+#undef X
+#undef Y
+#undef Z
+#undef D1
+#undef D2
+#undef D3
+#undef S1
+#undef CMP
+#undef FROM
+#undef TO
+}
+
 // A component of the result can be written before the later ones are computed: no later one reads it
 bool can_direct(const DInst& d) {
     const OpClass c = op_info(d.op).cls;
@@ -406,9 +482,18 @@ Program* create(const Module& m) {
             if (oi.cls == OpClass::kMem && d.s[i].kind != kSNone)
                 d.fm[i] = i == 0 ? (img ? 0xf : 0x1) : (in.op == Op::kStG || in.op == Op::kStS) ? fm : img && in.op == Op::kStImg ? 0xf : 0x1;
         }
+        if (oi.cls == OpClass::kD) {
+            d.dbl = static_cast<uint8_t>((fm & 3) | (in.dst.sat ? kDSat : 0));
+            for (uint8_t i = 0; i < oi.srcs && double_sources(in.op); ++i) {
+                const uint8_t sw = double_swizzle(in.src[i].swizzle);
+                for (uint8_t c = 0; c < 4; ++c) d.s[i].swz[c] = swz_comp(sw, c);
+                d.fm[i] = double_words(fm), d.dmod[i] = static_cast<uint8_t>((in.src[i].abs ? kModAbs : 0) | (in.src[i].neg ? kModNeg : 0));
+            }
+        }
         if (is_interp(in.op)) d.fm[1] = in.op == Op::kInterpC ? 0 : in.op == Op::kInterpS ? 0x1 : 0x3;
         const bool st_op = in.op == Op::kStG || in.op == Op::kStS || in.op == Op::kStImg;
         if (oi.cls != OpClass::kCtl) ok = ok && decode_dst(m, *p, in.dst, float_result(in.op), d.d) && (st_op || d.d.kind != kDNone);
+        if (double_result(in.op)) d.d.mask = double_words(fm);
         d.direct = can_direct(d);
         inf.straight &= oi.cls != OpClass::kCtl && !st_op && in.op != Op::kAtomG && in.op != Op::kAtomS && in.op != Op::kAtomImg;
         inf.barrier |= in.op == Op::kBarrier;
@@ -804,7 +889,13 @@ bool Machine::resume() {
             }
             break;
         }
-        default: ++pc; continue;
+        default:
+            if (!in.dbl) {
+                ++pc;
+                continue;
+            }
+            F3;
+            doubles(in, a, b, c, ng, r);
         }
         if (!direct) store(in.d, r, exec, ng, R, pm);
         ++pc;

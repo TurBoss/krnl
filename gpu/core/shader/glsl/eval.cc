@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "core/shader/glsl/internal.h"
+#include "core/shader/fmath.h"
 
 namespace gpu::shader::glsl {
 namespace {
@@ -112,6 +113,52 @@ float f_trunc(float x) {
     return t == 0.0f && x < 0 ? -0.0f : t;
 }
 
+// Operations on doubles: their sources and results are pairs of words, with swizzles and modifiers applied
+bool eval_double(const Inst& in, const uint32_t s[3][4], uint32_t out[4]) {
+    for (uint32_t k = 0; k < 2; ++k) {
+        auto D = [&](uint32_t i) { return get_double(s[i] + 2 * k); };
+        const double x = D(0), y = D(1), z = D(2);
+        double r = 0.0;
+        uint32_t w = 0;
+        switch (in.op) {
+        case Op::kDAdd: r = x + y; break;
+        case Op::kDMul: r = x * y; break;
+        case Op::kDMad: r = x * y + z; break;
+        case Op::kDFma: r = fmath::fma(x, y, z); break;
+        case Op::kDDiv: r = x / y; break;
+        case Op::kDRcp: r = 1.0 / x; break;
+        case Op::kDSqrt: r = fmath::sqrt(x); break;
+        case Op::kDRsq: r = 1.0 / fmath::sqrt(x); break;
+        case Op::kDMin: r = y < x || x != x ? y : x; break;
+        case Op::kDMax: r = y > x || x != x ? y : x; break;
+        case Op::kDFloor: r = fmath::floor_d(x); break;
+        case Op::kDCeil: r = fmath::ceil_d(x); break;
+        case Op::kDTrunc: r = fmath::trunc_d(x); break;
+        case Op::kDRound: r = fmath::round_even_d(x); break;
+        case Op::kDFract: r = fmath::fract_d(x); break;
+        case Op::kDSign: r = x > 0.0 ? 1.0 : x < 0.0 ? -1.0 : 0.0; break;
+        case Op::kF2D: r = u2f(s[0][k]); break;
+        case Op::kI2D: r = static_cast<int32_t>(s[0][k]); break;
+        case Op::kU2D: r = s[0][k]; break;
+        case Op::kDLt: w = x < y ? ~0u : 0u; break;
+        case Op::kDGe: w = x >= y ? ~0u : 0u; break;
+        case Op::kDEq: w = x == y ? ~0u : 0u; break;
+        case Op::kDNe: w = x != y ? ~0u : 0u; break;
+        case Op::kD2F: w = f2u(static_cast<float>(x)); break;
+        case Op::kD2I: w = static_cast<uint32_t>(fmath::d2i(x)); break;
+        case Op::kD2U: w = fmath::d2u(x); break;
+        default: return false;
+        }
+        if (!double_result(in.op)) {
+            out[k] = w, out[2 + k] = 0;
+            continue;
+        }
+        if (in.dst.sat) r = r > 0.0 ? r < 1.0 ? r : 1.0 : 0.0;
+        put_double(out + 2 * k, r);
+    }
+    return true;
+}
+
 } // namespace
 
 float fm_floor(float x) {
@@ -159,6 +206,7 @@ bool eval_alu(const Inst& in, const uint32_t s[3][4], uint32_t out[4]) {
     auto U = [&](int i, int c) { return s[i][c]; };
     auto B = [](bool b) { return b ? 0xffffffffu : 0u; };
     const Op op = in.op;
+    if (is_double(op)) return eval_double(in, s, out);
     if (op == Op::kDp2 || op == Op::kDp3 || op == Op::kDp4) {
         const int n = op == Op::kDp2 ? 2 : op == Op::kDp3 ? 3 : 4;
         float acc = F(0, 0) * F(1, 0);

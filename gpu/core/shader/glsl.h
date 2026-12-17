@@ -105,6 +105,10 @@ struct Options {
     uint32_t max_control_texture_units = 16, max_eval_texture_units = 16;
     bool gpu_shader5 = false; // GL_ARB_gpu_shader5
     bool derivative_control = false; // GL_ARB_derivative_control
+    bool fp64 = false, vertex_attrib_64bit = false; // GL_ARB_gpu_shader_fp64, GL_ARB_vertex_attrib_64bit
+    bool double_fma = false; // the driver has Op::kDFma
+    bool shader_precision = false; // GL_ARB_shader_precision (no language changes)
+    bool es_derivatives = true; // GL_OES_standard_derivatives in GLSL ES 1.00 (the context advertises it)
     bool group_vote = false;  // the driver has Op::kVoteAny, else the groups of GL_ARB_shader_group_vote have one invocation
     uint32_t max_geometry_invocations = 32, max_vertex_streams = 4;
     uint32_t max_subroutines = 256, max_subroutine_locations = 1024; // GL_ARB_shader_subroutine, per stage
@@ -122,8 +126,13 @@ struct Options {
     uint32_t max_compute_texture_units = 0;
 };
 
-// Per-stage uniform components (gl_MaxVertexUniformComponents): the stage's whole buffer
-inline uint32_t stage_uniform_components(const Options& o) { return o.max_uniform_vec4s * 4; }
+// Per-stage uniform components (gl_MaxVertexUniformComponents). An element of an array takes a vec4 of the buffer, but
+// counts with its own components, one for a scalar (GL 4.6 section 7.6).
+inline uint32_t stage_uniform_components(const Options& o) {
+    constexpr uint32_t kRequired = 1024; // by OpenGL, also where scalar arrays of that size do not fit
+    const uint32_t n = o.max_uniform_vec4s;
+    return n >= kRequired ? n : n * 4 < kRequired ? n * 4 : kRequired;
+}
 
 // Uniform blocks of a program (GL_MAX_COMBINED_UNIFORM_BLOCKS): those of every stage
 inline uint32_t combined_blocks(const Options& o) { return o.max_stage_blocks * ((o.max_version >= 150 ? 3u : 2u) + (o.tessellation ? 2u : 0u)); }
@@ -151,7 +160,13 @@ enum class GlType : uint32_t {
     kSampler2DMSArray = 0x910B, kISampler2DMSArray = 0x910C, kUSampler2DMSArray = 0x910D,
     kImage1D = 0x904C, kUImage2DMSArray = 0x906C, // first and last of the 33 image types
     kAtomicCounter = 0x92DB,
+    kDouble = 0x140A, kDVec2 = 0x8FFC, kDVec3 = 0x8FFD, kDVec4 = 0x8FFE,
+    kDMat2 = 0x8F46, kDMat3 = 0x8F47, kDMat4 = 0x8F48, kDMat2x3 = 0x8F49, kDMat2x4 = 0x8F4A,
+    kDMat3x2 = 0x8F4B, kDMat3x4 = 0x8F4C, kDMat4x2 = 0x8F4D, kDMat4x3 = 0x8F4E,
 };
+constexpr bool is_double(GlType t) {
+    return t == GlType::kDouble || (t >= GlType::kDVec2 && t <= GlType::kDVec4) || (t >= GlType::kDMat2 && t <= GlType::kDMat4x3);
+}
 bool image_format(uint32_t gl_enum); // format layout qualifiers exist for (GL 4.2 table 8.26)
 constexpr bool is_image(GlType t) { return t >= GlType::kImage1D && t <= GlType::kUImage2DMSArray; }
 
@@ -224,6 +239,7 @@ struct Shader {
     bool gs_has_in = false, gs_has_out = false;
     GsPrim gs_in = GsPrim::kPoints, gs_out = GsPrim::kPoints;
     uint32_t gs_max_vertices = kNoSlot, gs_invocations = kNoSlot;
+    uint16_t blend_support = 0; // GLSL ES 3.20 layout(blend_support_*) out: bit per equation, MULTIPLY to HSL_LUMINOSITY
     // Layout qualifiers of the tessellation stages; tess_set: kTess* declared by an evaluation shader
     uint32_t patch_vertices = kNoSlot;
     uint8_t tess_set = 0;
@@ -262,9 +278,11 @@ struct Uniform {
     uint32_t array = 1;        // active element count (1 for non-arrays)
     bool is_array = false;
     // First word in each stage's constant buffer, kNoSlot if the stage does not use it and for samplers;
-    // element k, column c, row r at offset[stage] + (k * cols + c) * 4 + r
+    // element k, column c, word r at offset[stage] + (k * cols + c) * col_slots() * 4 + r
     StageWords offset;
-    uint8_t cols = 1, rows = 1; // matrix columns (slots per element) and components per slot
+    uint8_t cols = 1, rows = 1; // matrix columns and components of one
+    uint32_t words() const { return is_double(type) ? 2u * rows : rows; } // of a column
+    uint32_t col_slots() const { return (words() + 3) / 4; }
     uint32_t sampler = kNoSlot; // first sampler index (element k uses sampler + k)
     uint32_t location = kNoSlot; // first index into Program::locations, none for built-ins and block members
     bool builtin = false;       // gl_* state, filled by libGL from fixed-function state
@@ -339,6 +357,11 @@ struct Attribute {
     uint8_t array = 1;              // elements of an array (GLSL 1.50)
     bool builtin = false;           // locs 0: gl_VertexID, gl_InstanceID or a draw parameter, without a location
     bool is_array = false;
+};
+
+// A dvec3 or dvec4 attribute has one location and two inputs: the third and fourth double come in input instead
+struct AttribHalf {
+    uint8_t location = 0, input = 0; // Sem::kGeneric indices
 };
 
 // User-defined fragment output; element k of an array is draw buffer location + k
@@ -433,6 +456,7 @@ struct Program {
     Vec<SamplerUnit> samplers;   // indexed by sampler index
     Vec<ImageUnit> images;       // indexed by image index
     Vec<Attribute> attribs;
+    Vec<AttribHalf> attrib_halves;
     Vec<FragOutput> frag_outputs;
     Vec<Captured> captured;
     Vec<CaptureDecl> capture_decls; // ascending offsets per buffer
@@ -478,9 +502,10 @@ bool link_compute(const Shader& cs, Program& out, bool separable = false);
 // program follow each other in stage order and keep their places in the stages' constant buffers.
 bool join(const Program* const (&src)[kLinkStages], Program& out);
 
-// Writes a linked program for load(), which refuses it under another key or from another build
+// Writes a linked program for load(), which refuses it under another key or from another build. Equal programs give equal
+// binaries. The bytes may come from anywhere: load() refuses values outside of the limits in opt and of the program itself.
 bool save(const Program& p, uint32_t key, Vec<uint8_t>& out);
-bool load(const uint8_t* data, size_t n, uint32_t key, Program& p);
+bool load(const uint8_t* data, size_t n, uint32_t key, const Options& opt, Program& p);
 
 // Resolves a glGetUniformLocation name ("a", "a[3]", "s[1].m", "arr[0]") to a uniform entry and
 // array element; returns false if not active.

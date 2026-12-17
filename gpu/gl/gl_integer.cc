@@ -293,16 +293,59 @@ void get_attrib_int(GLuint index, GLenum pname, GLint* v) {
     __builtin_memcpy(v, ctx().attr_cur[index], 16);
 }
 
+// Current value of a generic attribute as doubles
+void attrib_doubles(GLuint index, GLdouble x, GLdouble y, GLdouble z, GLdouble w) {
+    if (index >= gpu::pipe::kMaxAttribs) return set_err(GL_INVALID_VALUE);
+    if (!attrib64_ok()) return set_err(GL_INVALID_OPERATION);
+    if (dl_compile_attr([=] { attrib_doubles(index, x, y, z, w); })) return;
+    const GLdouble v[4] = {x, y, z, w};
+    for (uint32_t c = 0; c < 4; ++c) {
+        const uint64_t b = __builtin_bit_cast(uint64_t, v[c]);
+        ctx().attr_cur[index][c * 2u] = static_cast<uint32_t>(b), ctx().attr_cur[index][c * 2u + 1u] = static_cast<uint32_t>(b >> 32);
+    }
+    glsl_vertex_attrib(index);
+}
+
 } // namespace
 
 extern "C" {
+
+// GL_ARB_vertex_attrib_64bit
+void glVertexAttribL1d(GLuint i, GLdouble x) { attrib_doubles(i, x, 0.0, 0.0, 1.0); }
+void glVertexAttribL2d(GLuint i, GLdouble x, GLdouble y) { attrib_doubles(i, x, y, 0.0, 1.0); }
+void glVertexAttribL3d(GLuint i, GLdouble x, GLdouble y, GLdouble z) { attrib_doubles(i, x, y, z, 1.0); }
+void glVertexAttribL4d(GLuint i, GLdouble x, GLdouble y, GLdouble z, GLdouble w) { attrib_doubles(i, x, y, z, w); }
+void glVertexAttribL1dv(GLuint i, const GLdouble* v) { if (v) attrib_doubles(i, v[0], 0.0, 0.0, 1.0); }
+void glVertexAttribL2dv(GLuint i, const GLdouble* v) { if (v) attrib_doubles(i, v[0], v[1], 0.0, 1.0); }
+void glVertexAttribL3dv(GLuint i, const GLdouble* v) { if (v) attrib_doubles(i, v[0], v[1], v[2], 1.0); }
+void glVertexAttribL4dv(GLuint i, const GLdouble* v) { if (v) attrib_doubles(i, v[0], v[1], v[2], v[3]); }
+void glVertexAttribLPointer(GLuint index, GLint size, GLenum type, GLsizei stride, const GLvoid* pointer) {
+    if (begin_reject()) return;
+    if (index >= gpu::pipe::kMaxAttribs) return set_err(GL_INVALID_VALUE);
+    if (vao_missing()) return;
+    if (!attrib64_ok() || (ctx().core && pointer && !ctx().bound_vbo)) return set_err(GL_INVALID_OPERATION);
+    if (!array_args(arr_type(GL_DOUBLE), 1, 4, false, size, type, stride, pointer)) return;
+    attrib_pointer(index, size, type, AttribKind::kDouble, stride, pointer);
+}
+void glVertexAttribLFormat(GLuint attribindex, GLint size, GLenum type, GLuint relativeoffset) {
+    if (begin_reject() || vao_missing()) return;
+    if (!attrib64_ok()) return set_err(GL_INVALID_OPERATION);
+    attrib_format(ctx().attribs, attribindex, size, type, AttribKind::kDouble, relativeoffset);
+}
+void glGetVertexAttribLdv(GLuint index, GLenum pname, GLdouble* params) {
+    if (pname != GL_CURRENT_VERTEX_ATTRIB) return glGetVertexAttribdv(index, pname, params);
+    if (begin_reject()) return;
+    if (index >= gpu::pipe::kMaxAttribs || !params) return set_err(GL_INVALID_VALUE);
+    const uint32_t* w = ctx().attr_cur[index];
+    for (uint32_t c = 0; c < 4; ++c) params[c] = __builtin_bit_cast(GLdouble, uint64_t{w[c * 2u + 1u]} << 32 | w[c * 2u]);
+}
 
 void glVertexAttribIPointer(GLuint index, GLint size, GLenum type, GLsizei stride, const GLvoid* pointer) {
     if (begin_reject() || vao_missing()) return;
     if (index >= gpu::pipe::kMaxAttribs) return set_err(GL_INVALID_VALUE);
     if (ctx().core && pointer && !ctx().bound_vbo) return set_err(GL_INVALID_OPERATION);
     if (!array_args(kArrAll & ~kArrFloats, 1, 4, false, size, type, stride, pointer)) return;
-    attrib_pointer(index, size, type, false, true, stride, pointer);
+    attrib_pointer(index, size, type, AttribKind::kInt, stride, pointer);
 }
 void glGetVertexAttribIiv(GLuint index, GLenum pname, GLint* params) { get_attrib_int(index, pname, params); }
 void glGetVertexAttribIuiv(GLuint index, GLenum pname, GLuint* params) { get_attrib_int(index, pname, reinterpret_cast<GLint*>(params)); }

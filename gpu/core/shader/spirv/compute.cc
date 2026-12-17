@@ -15,15 +15,14 @@ uint8_t image_coords(TexTarget t) {
 
 } // namespace
 
-// Workgroup variables: packed, every scalar takes one dword.
+// Workgroup variables: packed, every scalar takes one dword, a double two.
 uint32_t Front::mem_size(uint32_t tid, uint32_t depth) {
     const Type* t = ty(tid);
     if (!t || depth > kMaxTypeDepth) return kNo;
     uint64_t n = 0;
     switch (t->kind) {
-    case kTBool: case kTInt: case kTFloat: return 4;
-    case kTVec: return t->comps * 4u;
-    case kTMat: return t->count * t->comps * 4u;
+    case kTBool: case kTInt: case kTFloat: case kTVec: return t->comps * comp_bytes(t);
+    case kTMat: return t->count * t->comps * comp_bytes(t);
     case kTArr: {
         const uint32_t cnt = t->count, e = mem_size(t->elem, depth + 1);
         if (e == kNo) return kNo;
@@ -140,8 +139,8 @@ bool Front::mem_access(const Ptr& p0, uint32_t type, uint32_t base, uint32_t vid
                 }
                 if (uint64_t{it.off} + moff > kMaxMemBytes) return fail("offset too large");
                 const Type* mt = ty(mb.type);
-                const uint32_t ms = sh ? (mt && mt->kind == kTMat ? mt->comps * 4u : 0) : mb.d.matrix_stride;
-                stk.push({mb.type, it.off + moff, 4, ms, it.slot + mb.slot, static_cast<uint8_t>(!sh && (mb.d.flags & kDRowMajor))});
+                const uint32_t ms = sh ? (mt && mt->kind == kTMat ? mt->comps * comp_bytes(mt) : 0) : mb.d.matrix_stride;
+                stk.push({mb.type, it.off + moff, 0, ms, it.slot + mb.slot, static_cast<uint8_t>(!sh && (mb.d.flags & kDRowMajor))});
             }
             continue;
         }
@@ -151,43 +150,39 @@ bool Front::mem_access(const Ptr& p0, uint32_t type, uint32_t base, uint32_t vid
             if (!e || !stride || stride == kNo) return fail("array without ArrayStride");
             const uint32_t es = e->slots, cnt = t->count, et = t->elem;
             if (es == kNo || uint64_t{it.off} + uint64_t{stride} * cnt > kMaxMemBytes) return fail("array too large");
-            for (uint32_t i = 0; i < cnt; ++i) stk.push({et, it.off + i * stride, 4, it.mstride, it.slot + i * es, it.row_major});
+            for (uint32_t i = 0; i < cnt; ++i) stk.push({et, it.off + i * stride, 0, it.mstride, it.slot + i * es, it.row_major});
             continue;
         }
         case kTMat: {
-            const uint32_t ms = sh ? t->comps * 4u : it.mstride;
+            const uint32_t ms = sh ? t->comps * comp_bytes(t) : it.mstride, regs = t->slots / t->count;
             if (!ms) return fail("matrix without MatrixStride");
             const uint32_t cols = t->count, et = t->elem;
             for (uint32_t c = 0; c < cols; ++c)
-                stk.push({et, it.off + (it.row_major ? c * 4 : c * ms), it.row_major ? ms : 4, ms, it.slot + c, 0});
+                stk.push({et, it.off + c * (it.row_major ? comp_bytes(t) : ms), it.row_major ? ms : 0, ms, it.slot + c * regs, 0});
             continue;
         }
         case kTBool: case kTInt: case kTFloat: case kTVec: break;
         default: return fail("bad storage member type");
         }
-        const uint8_t n = t->comps;
-        const bool bl = t->scalar == kTBool;
+        const bool bl = t->scalar == kTBool, wide = t->wide, tight = !it.cstride || it.cstride == comp_bytes(t);
+        const uint32_t regs = t->slots;
         if (it.off & 3) return fail("misaligned storage member");
-        if (st) {
-            Src v = vsrc(vid, base + it.slot);
-            if (bl) v = op2(Op::kAnd, n, v, imm_s(1));
-            if (it.cstride == 4) {
-                emit(sto, Dst{File::kNone, mask_n(n), false, 0, 0, kNoRel}, mem_addr(p0, it.off), v).unit = unit;
+        for (uint32_t r = 0; r < regs && ok(); ++r) {
+            const uint8_t n = slot_comps(it.tid, r);
+            const uint8_t step = tight ? n : wide ? 2 : 1;
+            // dword k of an access sits at s0.x + 4k: offset the address of components apart back by 4k
+            auto at = [&](uint32_t k) { return tight ? it.off + 16 * r : it.off + (2 * r + k / step) * it.cstride - k * 4u; };
+            if (st) {
+                Src v = vsrc(vid, base + it.slot + r);
+                if (bl) v = op2(Op::kAnd, n, v, imm_s(1));
+                for (uint8_t k = 0; k < n && ok(); k = static_cast<uint8_t>(k + step))
+                    emit(sto, Dst{File::kNone, static_cast<uint8_t>(mask_n(step) << k), false, 0, 0, kNoRel}, mem_addr(p0, at(k)), v).unit = unit;
             } else {
-                // dword k of a store sits at s0.x + 4k: offset the address back by 4k
-                for (uint8_t k = 0; k < n && ok(); ++k)
-                    emit(sto, Dst{File::kNone, static_cast<uint8_t>(1u << k), false, 0, 0, kNoRel},
-                         mem_addr(p0, it.off + k * it.cstride - k * 4u), v).unit = unit;
+                const uint32_t tt = temp();
+                for (uint8_t k = 0; k < n && ok(); k = static_cast<uint8_t>(k + step))
+                    emit(ld, rdst(tt, static_cast<uint8_t>(mask_n(step) << k)), mem_addr(p0, at(k))).unit = unit;
+                srcs_[base + it.slot + r] = bl ? op2(Op::kINe, n, rsrc(tt), imm_s(0)) : rsrc(tt);
             }
-        } else {
-            const uint32_t tt = temp();
-            if (it.cstride == 4) {
-                emit(ld, rdst(tt, mask_n(n)), mem_addr(p0, it.off)).unit = unit;
-            } else {
-                for (uint8_t k = 0; k < n && ok(); ++k)
-                    emit(ld, rdst(tt, static_cast<uint8_t>(1u << k)), mem_addr(p0, it.off + k * it.cstride - k * 4u)).unit = unit;
-            }
-            srcs_[base + it.slot] = bl ? op2(Op::kINe, n, rsrc(tt), imm_s(0)) : rsrc(tt);
         }
     }
     stk.resize(st_base);

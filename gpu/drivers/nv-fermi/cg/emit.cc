@@ -71,6 +71,9 @@ void build_sph(const SphDesc& d, uint32_t (&h)[kSphWords]) {
         h[0] |= 1u << 26;
         h[1] |= (d.local_bytes + 15) & ~15u;
     }
+    // DoesLoadOrStore / DoesGlobalStore (nvc0_program_translate globalAccess, NAK encode_header)
+    if (d.mem_access) h[0] |= 1u << 26;
+    if (d.stores) h[0] |= 1u << 16;
 }
 
 const char* encode(const Lir& L, const Vec<uint8_t>& phys, Vec<uint32_t>& out, uint32_t& insns) {
@@ -123,7 +126,7 @@ bool sm20_compile(const gpu::shader::Module& m, const Sm20Options& o, Sm20Progra
         if (p.local_bytes > o.max_local_bytes) e = "local memory (temp arrays and spills) exceeds max_local_bytes";
     }
     if (!e && m.stage != Stage::kCompute) { // compute programs start at their first instruction
-        sph.local_bytes = p.local_bytes;
+        sph.local_bytes = p.local_bytes, sph.mem_access = p.mem_access, sph.stores = p.stores;
         uint32_t h[kSphWords];
         cg::build_sph(sph, h);
         if (!p.code.append(h, kSphWords)) e = "out of memory";

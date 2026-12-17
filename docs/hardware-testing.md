@@ -51,6 +51,7 @@ build, not the whole suite again.
 | `make ARCH=<a> gdb` | Paused QEMU with a GDB stub on tcp::1234 |
 | `make test` | All architectures and emulated devices through `scripts/test.sh` |
 | `scripts/test.sh <arch>...` | Only these architectures; `--smp` adds the runs with 4 to 128 CPUs, for scheduler and boot changes |
+| `scripts/test.sh --limits` | What QEMU cannot test and why; also shown after a failure. Add a limit there once its cause is known |
 | `make ARCH=<a> test-rivr` | rivr tool tests on a snapshot disk |
 | `make ARCH=x86_64 run-pxe` | UEFI PXE boot from `build/pxe` |
 

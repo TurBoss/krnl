@@ -390,6 +390,7 @@ bool str_starts_with(const char* s, size_t s_len, const char* prefix) {
 }
 
 constexpr uint64_t kIpcReplyTimeoutTicks = 500u; // 5 seconds at 100 Hz
+constexpr uint64_t kIpcWorkTimeoutTicks = 3000u; // in all, while the server says that it works
 
 // Capability bits enforced by the microkernel (exported in abi::CapBits).
 constexpr uint32_t kCapConsole = abi::kCapConsole;
@@ -1347,6 +1348,8 @@ struct Task {
     uint32_t blocked_space_svc1; // service + 1 whose full queue holds a request back, 0 = none
     bool blocked_needs_reply;
     uint64_t blocked_deadline;
+    uint64_t give_up_at; // end of the wait for a reply, also when the server still works
+    uint64_t working_at; // when this server last said so (kReplyWorking), 0 = never
     bool blocked_xcore;
     bool pending_ipc_done;
     int32_t pending_ipc_status;
@@ -2095,7 +2098,8 @@ inline Task* current_task() {
     return (idx < g_task_count) ? &g_tasks[idx] : nullptr;
 }
 
-bool fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write);
+enum class PageFault : uint8_t { kResolved, kRefused, kNoPage };
+PageFault fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write);
 bool fault_user_range(Task* t, hal::VirtAddr va, size_t len, bool for_write);
 
 bool copy_from_user(void* dst, hal::VirtAddr src, size_t len) {
@@ -2236,6 +2240,12 @@ void store_deadline(uint64_t& to, uint64_t at) {
 bool has_passed(uint64_t at) { return at != 0 && g_hal->timer_now() >= at; }
 bool deadline_due(const uint64_t& next = g_next_deadline) { return has_passed(load_deadline(next)); }
 uint64_t reply_deadline() { return g_hal->timer_now() + static_cast<uint64_t>(kIpcReplyTimeoutTicks) * g_tick_interval; }
+
+void await_reply(Task& t, bool limited = true) {
+    t.blocked_deadline = limited ? reply_deadline() : 0;
+    t.give_up_at = g_hal->timer_now() + kIpcWorkTimeoutTicks * g_tick_interval;
+    note_task_deadline(t, t.blocked_deadline);
+}
 
 // A ready task that no CPU runs or keeps for itself.
 bool waits_for_cpu(const Task& t) {
@@ -2428,8 +2438,7 @@ int32_t wait_service_space(Task* t, uint32_t svc_idx, abi::OpCode op, bool* shou
         t->blocked_needs_reply = true;
         t->pending_ipc_done = false;
         t->pending_ipc_op = static_cast<uint8_t>(op);
-        t->blocked_deadline = reply_deadline();
-        note_task_deadline(*t, t->blocked_deadline);
+        await_reply(*t);
     }
     t->wait_on(WaitOn::kSpace, svc_idx);
     return abi::kErrAgain;
@@ -3024,8 +3033,8 @@ void debug_exited(Task& p) {
     wake_debugger(d.debugger);
 }
 
-// The service that t waits for is stopped by a debugger, or waits for one that is.
-bool waits_for_debugged(const Task& t) {
+// Whether is(server) holds for the service that t waits for, or for one that this one waits for, and so on
+template <class Is> bool any_awaited(const Task& t, Is&& is) {
     const Task* at = &t;
     for (size_t hops = 0; hops < g_task_count && at->state == TaskState::kBlocked; ++hops) {
         uint32_t owner = kNoTask;
@@ -3033,9 +3042,25 @@ bool waits_for_debugged(const Task& t) {
         else if (at->blocked_req_id != 0 || at->batch_count != 0) owner = at->blocked_req_owner;
         if (owner >= g_task_count) return false;
         at = &g_tasks[owner];
-        if ((at->stopped & kStopDebug) != 0) return true;
+        if (is(*at)) return true;
     }
     return false;
+}
+
+bool waits_for_debugged(const Task& t) {
+    return any_awaited(t, [](const Task& server) { return (server.stopped & kStopDebug) != 0; });
+}
+
+// The new end of the wait when a service behind it has said lately that it works, 0 if none has or it took too long
+uint64_t working_deadline(const Task& t, uint64_t now) {
+    uint64_t at = 0;
+    (void)any_awaited(t, [&](const Task& server) {
+        if (server.working_at > at) at = server.working_at;
+        return false;
+    });
+    if (at) at += kIpcReplyTimeoutTicks * g_tick_interval;
+    if (at > t.give_up_at) at = t.give_up_at;
+    return at > now ? at : 0;
 }
 
 // Last step of an exit: frees the names and descriptors of the process and tells its parent.
@@ -3362,6 +3387,17 @@ int32_t copy_path_arg(kern::ByteBuf& out, uint64_t addr, uint64_t len) {
 
 uint32_t g_service_epoch = 0;
 
+// Whether descriptors wait for the next server of the path: those without a fid do, see handle_serve()
+bool awaits_server(const ServiceEndpoint& s, size_t idx) {
+    if (s.is_prefix || s.open_notify) return false;
+    for (size_t i = 0; i < g_task_count; ++i)
+        for (size_t k = 0; k < g_tasks[i].fds.size(); ++k) {
+            const FdEntry& fd = g_tasks[i].fds[k];
+            if (fd.kind == FdKind::kService && fd.service_idx == idx && fd.epoch == s.epoch) return true;
+        }
+    return false;
+}
+
 int32_t handle_serve(Task* t, const abi::Sqe& sqe) {
     if ((t->caps & kCapServer) == 0) {
         return abi::kErrPerm;
@@ -3377,7 +3413,7 @@ int32_t handle_serve(Task* t, const abi::Sqe& sqe) {
             return abi::kErrPerm;
         }
     }
-    // The endpoint that had the path, else a new one, else that of another path whose server ended
+    // The endpoint that had the path, else an unused one, else that of another path whose server ended for good
     const bool prefix = (sqe.op_flags & abi::kServePrefix) != 0;
     size_t i = g_services.size(), ended = i;
     bool same = false;
@@ -3386,7 +3422,7 @@ int32_t handle_serve(Task* t, const abi::Sqe& sqe) {
         if (s.active) continue;
         same = s.path.size() != 0 && s.is_prefix == prefix && str_eq(path.data(), path.size(), s.path.data());
         if (same || (i == g_services.size() && s.path.size() == 0)) i = k;
-        else if (ended == g_services.size()) ended = k;
+        else if (i == g_services.size() && ended == i && !awaits_server(s, k)) ended = k;
     }
     if (i == g_services.size()) i = ended;
     if (i == g_services.size() && !g_services.grow()) return abi::kErrNoMem;
@@ -3683,8 +3719,7 @@ int32_t forward_open(Task* t, uint32_t svc_idx, const char* sub, size_t sub_len,
     t->blocked_req_id = msg.req_id;
     t->blocked_req_owner = (svc.remote_cpu != 0) ? kReqOwnerCore1 : svc.owner_task_idx;
     t->blocked_needs_reply = true;
-    t->blocked_deadline = reply_deadline();
-    note_task_deadline(*t, t->blocked_deadline);
+    await_reply(*t);
     t->pending_ipc_done = false;
     t->pending_ipc_svc = static_cast<uint16_t>(svc_idx);
     t->pending_ipc_op = static_cast<uint8_t>(abi::OpCode::kOpen);
@@ -3950,8 +3985,7 @@ int32_t send_meta_op(Task* t, uint32_t svc_idx, abi::OpCode op, uint32_t op_flag
     t->blocked_req_id = msg.req_id;
     t->blocked_req_owner = (svc.remote_cpu != 0) ? kReqOwnerCore1 : svc.owner_task_idx;
     t->blocked_needs_reply = true;
-    t->blocked_deadline = reply_deadline();
-    note_task_deadline(*t, t->blocked_deadline);
+    await_reply(*t);
     t->pending_ipc_done = false;
     t->pending_ipc_op = static_cast<uint8_t>(op);
     *should_resched = true;
@@ -4083,8 +4117,7 @@ int32_t handle_rename(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     t->blocked_req_id = msg.req_id;
     t->blocked_req_owner = (svc.remote_cpu != 0) ? kReqOwnerCore1 : svc.owner_task_idx;
     t->blocked_needs_reply = true;
-    t->blocked_deadline = reply_deadline();
-    note_task_deadline(*t, t->blocked_deadline);
+    await_reply(*t);
     t->pending_ipc_done = false;
     t->pending_ipc_op = static_cast<uint8_t>(abi::OpCode::kRename);
     *should_resched = true;
@@ -4604,8 +4637,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             t->blocked_req_id = msg.req_id;
             t->blocked_req_owner = (svc.remote_cpu != 0) ? kReqOwnerCore1 : svc.owner_task_idx;
             t->blocked_needs_reply = true;
-            t->blocked_deadline = service_is_streaming(svc) ? 0 : reply_deadline();
-            note_task_deadline(*t, t->blocked_deadline);
+            await_reply(*t, !service_is_streaming(svc));
             t->blocked_xcore = (svc.remote_cpu != 0);
             t->pending_ipc_done = false;
             t->pending_ipc_op = static_cast<uint8_t>(abi::OpCode::kWrite);
@@ -4648,8 +4680,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         t->blocked_req_id = msg.req_id;
         t->blocked_req_owner = (svc.remote_cpu != 0) ? kReqOwnerCore1 : svc.owner_task_idx;
         t->blocked_needs_reply = wait_reply;
-        t->blocked_deadline = service_is_streaming(svc) ? 0 : reply_deadline();
-        note_task_deadline(*t, t->blocked_deadline);
+        await_reply(*t, !service_is_streaming(svc));
         t->blocked_xcore = (svc.remote_cpu != 0);
         t->pending_ipc_done = false;
         t->pending_ipc_op = sqe.opcode;
@@ -5682,8 +5713,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         t->blocked_req_id = msg.req_id;
         t->blocked_req_owner = (svc.remote_cpu != 0) ? kReqOwnerCore1 : svc.owner_task_idx;
         t->blocked_needs_reply = true;
-        t->blocked_deadline = service_is_streaming(svc) ? 0 : reply_deadline();
-        note_task_deadline(*t, t->blocked_deadline);
+        await_reply(*t, !service_is_streaming(svc));
         t->blocked_xcore = (svc.remote_cpu != 0);
         t->pending_ipc_done = false;
         t->pending_ipc_op = static_cast<uint8_t>(abi::OpCode::kRead);
@@ -5724,8 +5754,7 @@ int32_t handle_isatty(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     t->blocked_req_id = msg.req_id;
     t->blocked_req_owner = svc.owner_task_idx;
     t->blocked_needs_reply = true;
-    t->blocked_deadline = reply_deadline();
-    note_task_deadline(*t, t->blocked_deadline);
+    await_reply(*t);
     t->blocked_xcore = false;
     t->pending_ipc_done = false;
     t->pending_ipc_op = static_cast<uint8_t>(abi::OpCode::kIsatty);
@@ -6198,13 +6227,19 @@ int32_t handle_ipc_recv(Task* t, const abi::Sqe& sqe) {
             t->sleep_until = 0;
             return status;
         };
+        // The oldest message of all endpoints: a read of one file must not overtake the write to another before it.
+        size_t oldest = g_services.size();
+        uint32_t oldest_id = 0;
         for (uint64_t mask = g_ready_services; mask; mask &= mask - 1) {
             for (size_t i = static_cast<size_t>(__builtin_ctzll(mask)); i < g_services.size(); i += 64) {
                 ServiceEndpoint& svc = g_services[i];
-                if (svc.active && svc.owner_task_idx == process_idx() && svc.head != svc.tail) {
-                    return ended(dequeue_ipc_msg(static_cast<uint32_t>(i), static_cast<hal::VirtAddr>(sqe.addr)));
-                }
+                if (!svc.active || svc.owner_task_idx != process_idx() || svc.head == svc.tail) continue;
+                const uint32_t id = svc.at(svc.head).req_id;
+                if (oldest == g_services.size() || static_cast<int32_t>(id - oldest_id) < 0) oldest = i, oldest_id = id;
             }
+        }
+        if (oldest != g_services.size()) {
+            return ended(dequeue_ipc_msg(static_cast<uint32_t>(oldest), static_cast<hal::VirtAddr>(sqe.addr)));
         }
         const bool kcons_owner = __atomic_load_n(&g_kcons_owner_id, __ATOMIC_ACQUIRE) == static_cast<int32_t>(t->pid);
         if (kcons_owner) g_kcons_waiting = false;
@@ -6288,6 +6323,10 @@ int32_t handle_ipc_recv(Task* t, const abi::Sqe& sqe) {
 int32_t handle_ipc_reply(Task* t, const abi::Sqe& sqe) {
     if ((t->caps & kCapServer) == 0) {
         return abi::kErrPerm;
+    }
+    if (sqe.aux[0] == abi::kReplyWorking) {
+        g_tasks[process_idx()].working_at = g_hal->timer_now();
+        return abi::kErrOk;
     }
     if (sqe.handle == 0) {
         return abi::kErrInval;
@@ -7132,6 +7171,22 @@ int32_t dma_pin_shm(Task* t, const abi::Sqe& sqe) {
     return abi::kErrOk;
 }
 
+// Whether a request of t may have this many pages. Pmm's margin is for first touches, and for processes below 1 MiB:
+// with little memory a shell still has to start the program that ends the one using it.
+bool may_take(const Task* t, size_t pages) {
+    if (g_pmm.can_spare(pages)) return true;
+    constexpr size_t kSmall = (1u << 20) / kern::Pmm::kPageSize;
+    const Task& p = process_of(t);
+    size_t n = p.owned.size();
+    if (pages > kSmall || n > kSmall - pages) return false;
+    for (const Vma& v : p.vm.vmas)
+        if ((v.flags & kPageFlagLazy) == 0) n += static_cast<size_t>(v.end - v.start) / kern::Pmm::kPageSize;
+    kern::SpinLockGuard sg(g_shm_lock);
+    for (size_t i = 0; i < g_shm.size(); ++i)
+        if (g_shm[i].pa0 != 0 && g_shm[i].owner == t->pid) n += g_shm[i].npages;
+    return n <= kSmall - pages;
+}
+
 int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
     if ((t->caps & (kCapConsole | kCapBlk | kCapNet)) == 0 && !task_owns_pci_dev(t->pid)) {
         return abi::kErrPerm;
@@ -7142,6 +7197,7 @@ int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
     if (num_pages > abi::kDmaAllocMaxPages || (sqe.addr & (page_sz - 1u)) != 0) {
         return abi::kErrInval;
     }
+    if (!may_take(t, num_pages)) return abi::kErrNoMem;
     hal::VirtAddr base_va = static_cast<hal::VirtAddr>(sqe.addr);
     if (base_va == 0) {
         const hal::VirtAddr lo = process_of(t).vm.mmap_base ? process_of(t).vm.mmap_base : default_mmap_base();
@@ -7315,6 +7371,7 @@ int32_t handle_shm_create(Task* t, const abi::Sqe& sqe) {
     const bool dma = (sqe.op_flags & abi::kShmDma) != 0, pages = (sqe.op_flags & abi::kShmDmaPages) != 0;
     if (dma && (pages || npages64 > abi::kDmaAllocMaxPages || sqe.aux[0] == 0)) return abi::kErrInval;
     if ((dma || pages) && (t->caps & (kCapConsole | kCapBlk | kCapNet)) == 0 && !task_owns_pci_dev(t->pid)) return abi::kErrPerm;
+    if (npages64 > ~size_t{0} || !may_take(t, static_cast<size_t>(npages64))) return abi::kErrNoMem;
     SlotList allow;
     (void)allow.add(static_cast<uint32_t>(process_idx()));
     if (dma || pages) {
@@ -8038,6 +8095,7 @@ struct DynamicElfStage {
     t.blocked_pipe_dir = 0;
     t.pending_path_shm = 0;
     t.is_server = is_server;
+    t.working_at = 0;
     if (!init_task_vm(t, elf.bss_start, elf.bss_end, elf.max_vaddr, stack_lazy_end)) {
         release_task_strings(t);
         t.vm.release();
@@ -8422,7 +8480,7 @@ bool debug_page(Task& p, hal::VirtAddr va, bool write, hal::PhysAddr* pa) {
     }
     if (write && (flags & kPageFlagShared) != 0) return false;
     if (!g_hal->aspace_query_page(p.aspace, va, pa, nullptr) || *pa == 0) {
-        if (!fault_user_page(&p, va, false) || !g_hal->aspace_query_page(p.aspace, va, pa, nullptr)) return false;
+        if (fault_user_page(&p, va, false) != PageFault::kResolved || !g_hal->aspace_query_page(p.aspace, va, pa, nullptr)) return false;
         ++p.page_changes;
     }
     if (!write || g_pmm.ref_count(*pa) <= 1) return true;
@@ -8721,8 +8779,7 @@ int32_t handle_chdir(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         t->blocked_req_id = msg.req_id;
         t->blocked_req_owner = (svc.remote_cpu != 0) ? kReqOwnerCore1 : svc.owner_task_idx;
         t->blocked_needs_reply = true;
-        t->blocked_deadline = reply_deadline();
-        note_task_deadline(*t, t->blocked_deadline);
+        await_reply(*t);
         t->pending_ipc_done = false;
         t->pending_ipc_op = static_cast<uint8_t>(abi::OpCode::kChdir);
         *should_resched = true;
@@ -8887,6 +8944,7 @@ int32_t handle_map(Task* t, const abi::Sqe& sqe) {
         return abi::kErrInval;
     }
     const size_t num_pages = static_cast<size_t>(num_pages64);
+    if (!is_lazy && !may_take(t, num_pages)) return abi::kErrNoMem;
     const size_t reserve_pages = num_pages + (is_guard ? 1u : 0u);
     const size_t map_bytes = static_cast<size_t>(map_bytes64);
     const size_t reserve_bytes = static_cast<size_t>(reserve_bytes64);
@@ -9627,6 +9685,7 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
     child.blocked_futex_va = 0;
     child.vm.mmap_base = parent->vm.mmap_base;
     child.is_server = false;
+    child.working_at = 0;
     child.is_thread = false;
     child.set_state(TaskState::kUnused);
 
@@ -9765,7 +9824,7 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
         hal::PhysAddr pa = 0;
         uint32_t hw = 0;
         if (v && (v->flags & kPageFlagCow) != 0 && g_hal->aspace_query_page(aspace, va, &pa, &hw) &&
-            (hw & hal::kMapWrite) == 0 && !fault_user_page(&child, va, true)) {
+            (hw & hal::kMapWrite) == 0 && fault_user_page(&child, va, true) != PageFault::kResolved) {
             reap_task(child);
             return fork_failed("page of child ring", *parent);
         }
@@ -10503,8 +10562,7 @@ bool try_linked_ipc_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
     t->blocked_req_id = 0;
     t->blocked_req_owner = svc.owner_task_idx;
     t->blocked_needs_reply = false;
-    t->blocked_deadline = service_is_streaming(svc) ? 0 : reply_deadline();
-    note_task_deadline(*t, t->blocked_deadline);
+    await_reply(*t, !service_is_streaming(svc));
     t->blocked_xcore = false;
     t->batch_count = static_cast<uint8_t>(n);
     t->batch_done = 0;
@@ -10823,7 +10881,9 @@ void expire_deadlines(bool busy) {
         if (g_tasks[i].state == TaskState::kBlocked &&
             over(g_tasks[i].blocked_deadline)) {
             if (waits_for_debugged(g_tasks[i])) {
-                g_tasks[i].blocked_deadline = reply_deadline();
+                await_reply(g_tasks[i]);
+            } else if (const uint64_t at = working_deadline(g_tasks[i], now)) {
+                g_tasks[i].blocked_deadline = at;
             } else if (g_tasks[i].blocked_needs_reply) {
                 give_up_open(g_tasks[i]);
                 g_tasks[i].blocked_needs_reply = false;
@@ -11097,16 +11157,16 @@ intptr_t on_syscall(hal::Word num, hal::Word arg0, hal::Word /*arg1*/, hal::Word
     return abi::kErrNotImpl;
 }
 
-bool fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write) {
+PageFault fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write) {
     const uint32_t page_sz = g_boot->page_size;
     Task& vt = process_of(t);
     // 1. VMA-backed demand paging (lazy anon, lazy stack, demand-paged file) & VMA CoW write faults.
     const size_t vi = vt.vm.first_extent_above(page_va, page_sz);
     if (g_hal->aspace_query_page != nullptr && vi < vt.vm.vmas.size() && vt.vm.vmas[vi].start <= page_va) {
         Vma& v = vt.vm.vmas[vi];
-        if (v.has_guard && page_va == v.end) return false; // Guard page: always trap!
+        if (v.has_guard && page_va == v.end) return PageFault::kRefused; // Guard page: always trap!
         const uint32_t orig_flags = static_cast<uint32_t>(v.flags & (hal::kMapRead | hal::kMapWrite | hal::kMapExec));
-        if (orig_flags == 0 || (for_write && (orig_flags & hal::kMapWrite) == 0)) return false;
+        if (orig_flags == 0 || (for_write && (orig_flags & hal::kMapWrite) == 0)) return PageFault::kRefused;
         hal::PhysAddr old_pa = 0;
         uint32_t hw_flags = 0;
         if (g_hal->aspace_query_page(t->aspace, page_va, &old_pa, &hw_flags) && old_pa != 0) {
@@ -11116,58 +11176,59 @@ bool fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write) {
                 if (g_pmm.ref_count(old_pa) <= 1) {
                     g_hal->aspace_map_page(t->aspace, page_va, old_pa, orig_flags);
                     ++g_cow_faults;
-                    return true;
+                    return PageFault::kResolved;
                 }
                 const hal::PhysAddr new_pa = g_pmm.alloc_page(kern::PageUse::kUser);
-                if (new_pa != 0 && g_hal->copy_from_user(g_fork_page_buf, page_va, page_sz)) {
+                if (new_pa == 0) return PageFault::kNoPage;
+                if (g_hal->copy_from_user(g_fork_page_buf, page_va, page_sz)) {
                     g_hal->phys_write(new_pa, g_fork_page_buf, page_sz);
                     if (g_hal->aspace_map_page(t->aspace, page_va, new_pa, orig_flags)) {
                         tlb_shootdown_broadcast(t->aspace);
                         g_pmm.free_page(old_pa);
                         ++g_cow_faults;
-                        return true;
+                        return PageFault::kResolved;
                     }
                 }
-                if (new_pa != 0) g_pmm.free_page(new_pa);
+                g_pmm.free_page(new_pa);
             }
-            return false;
+            return PageFault::kRefused;
         }
         // Non-resident page inside VMA: demand-zero or demand-paged file fill
         const hal::PhysAddr new_pa = g_pmm.alloc_page(kern::PageUse::kUser);
-        if (new_pa != 0) {
-            g_hal->phys_zero(new_pa, page_sz);
-            if (v.kind == VmaKind::kFile && v.mod_idx < g_boot->module_count) {
-                const hal::BootModule& m = g_boot->modules[v.mod_idx];
-                const size_t off = v.file_off + static_cast<size_t>(page_va - v.start);
-                if (off < m.size) {
-                    size_t cn = m.size - off;
-                    if (cn > page_sz) cn = page_sz;
-                    g_hal->phys_write(new_pa, m.data + off, cn);
-                }
+        if (new_pa == 0) return PageFault::kNoPage;
+        g_hal->phys_zero(new_pa, page_sz);
+        if (v.kind == VmaKind::kFile && v.mod_idx < g_boot->module_count) {
+            const hal::BootModule& m = g_boot->modules[v.mod_idx];
+            const size_t off = v.file_off + static_cast<size_t>(page_va - v.start);
+            if (off < m.size) {
+                size_t cn = m.size - off;
+                if (cn > page_sz) cn = page_sz;
+                g_hal->phys_write(new_pa, m.data + off, cn);
             }
-            if (map_filled_page(t->aspace, page_va, new_pa, orig_flags)) {
-                ++g_demand_faults;
-                if (page_va >= user_stack_low()) ++g_stack_grows;
-                return true;
-            }
-            g_pmm.free_page(new_pa);
         }
-        return false;
+        if (map_filled_page(t->aspace, page_va, new_pa, orig_flags)) {
+            ++g_demand_faults;
+            if (page_va >= user_stack_low()) ++g_stack_grows;
+            return PageFault::kResolved;
+        }
+        g_pmm.free_page(new_pa);
+        return PageFault::kNoPage; // for the page table
     }
     for (size_t i = 0; i < vt.owned.size(); ++i) {
         if (vt.owned[i].pa != 0 && vt.owned[i].va == page_va &&
             (vt.owned[i].flags & kPageFlagCow) != 0) {
             const hal::PhysAddr old_pa = vt.owned[i].pa;
             const uint32_t orig_flags = static_cast<uint32_t>(vt.owned[i].flags & ~kPageFlagCow);
-            if (for_write && (orig_flags & hal::kMapWrite) == 0) return false;
+            if (for_write && (orig_flags & hal::kMapWrite) == 0) return PageFault::kRefused;
             if (g_pmm.ref_count(old_pa) <= 1) {
                 g_hal->aspace_map_page(t->aspace, page_va, old_pa, orig_flags);
                 vt.owned[i].flags = static_cast<uint8_t>(orig_flags);
                 ++g_cow_faults;
-                return true;
+                return PageFault::kResolved;
             }
             const hal::PhysAddr new_pa = g_pmm.alloc_page(kern::PageUse::kUser);
-            if (new_pa != 0 && g_hal->copy_from_user(g_fork_page_buf, page_va, page_sz)) {
+            if (new_pa == 0) return PageFault::kNoPage;
+            if (g_hal->copy_from_user(g_fork_page_buf, page_va, page_sz)) {
                 g_hal->phys_write(new_pa, g_fork_page_buf, page_sz);
                 if (g_hal->aspace_map_page(t->aspace, page_va, new_pa, orig_flags)) {
                     tlb_shootdown_broadcast(t->aspace);
@@ -11175,32 +11236,31 @@ bool fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write) {
                     vt.owned[i].pa = new_pa;
                     vt.owned[i].flags = static_cast<uint8_t>(orig_flags);
                     ++g_cow_faults;
-                    return true;
+                    return PageFault::kResolved;
                 }
             }
-            if (new_pa != 0) g_pmm.free_page(new_pa);
-            return false;
+            g_pmm.free_page(new_pa);
+            return PageFault::kRefused;
         }
         // Demand-zero lazy kMap reservation: allocate and zero physical page on first touch.
         if (vt.owned[i].pa == 0 && vt.owned[i].va == page_va &&
             (vt.owned[i].flags & kPageFlagLazy) != 0) {
             const uint32_t orig_flags = static_cast<uint32_t>(vt.owned[i].flags & ~kPageFlagLazy);
-            if (for_write && (orig_flags & hal::kMapWrite) == 0) return false;
+            if (for_write && (orig_flags & hal::kMapWrite) == 0) return PageFault::kRefused;
             const hal::PhysAddr new_pa = g_pmm.alloc_page(kern::PageUse::kUser);
-            if (new_pa != 0) {
-                g_hal->phys_zero(new_pa, page_sz);
-                if (map_filled_page(t->aspace, page_va, new_pa, orig_flags)) {
-                    vt.owned[i].pa = new_pa;
-                    vt.owned[i].flags = static_cast<uint8_t>(orig_flags);
-                    ++g_demand_faults;
-                    return true;
-                }
-                g_pmm.free_page(new_pa);
+            if (new_pa == 0) return PageFault::kNoPage;
+            g_hal->phys_zero(new_pa, page_sz);
+            if (map_filled_page(t->aspace, page_va, new_pa, orig_flags)) {
+                vt.owned[i].pa = new_pa;
+                vt.owned[i].flags = static_cast<uint8_t>(orig_flags);
+                ++g_demand_faults;
+                return PageFault::kResolved;
             }
-            return false;
+            g_pmm.free_page(new_pa);
+            return PageFault::kNoPage; // for the page table
         }
     }
-    return false;
+    return PageFault::kRefused;
 }
 
 // Another thread resolved the same fault first, or this CPU had an old translation: try the access again. The page
@@ -11236,7 +11296,7 @@ bool fault_user_range(Task* t, hal::VirtAddr va, size_t len, bool for_write) {
             }
         }
         if (!resident) {
-            if (!fault_user_page(t, page_va, for_write)) return false;
+            if (fault_user_page(t, page_va, for_write) != PageFault::kResolved) return false;
             ++process_of(t).page_changes;
         }
         const hal::VirtAddr next = page_va + page_sz;
@@ -11338,7 +11398,8 @@ void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) 
     }
     const uint32_t page_sz = g_boot->page_size;
     const hal::VirtAddr page_va = fault_addr & ~static_cast<hal::VirtAddr>(page_sz - 1);
-    if (fault_user_page(t, page_va, false)) {
+    const PageFault res = fault_user_page(t, page_va, false);
+    if (res == PageFault::kResolved) {
         ++process_of(t).page_changes;
         return;
     }
@@ -11349,7 +11410,7 @@ void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) 
     }
     {
         KlogBuf log;
-        log.puts("[kern] user fault isolated! killing task #");
+        log.puts(res == PageFault::kNoPage ? "[kern] no free page: killing task #" : "[kern] user fault isolated! killing task #");
         log.put_uint(t->id);
         log.puts(" (");
         log.puts(t->name);
@@ -11807,6 +11868,7 @@ const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name) 
         return false;
     }
     t.is_server = is_server;
+    t.working_at = 0;
     if (!is_server) g_seen_client_task = true;
     t.owned.transfer_from(g_pmm, loaded.pages);
     t.code_lo = loaded.code_lo, t.code_hi = loaded.code_hi;

@@ -4,6 +4,7 @@
 
 #include "vk/vk_int.h"
 #include "abi/endian.h"
+#include "common/mem.h"
 #include "common/ring_client.h"
 #include "usr/usr.h"
 
@@ -23,16 +24,25 @@ struct alignas(2048) Slot {
     void* mem = nullptr; // what usr::malloc returned
 };
 
+} // namespace
+
+// An open of /dev/dri/card0: a client of gpu-srv with its own objects
+struct DrmFile {
+    int32_t fd = -1;
+    Lock lock; // a request and its answer: gpu-srv answers the descriptor, not the window
+};
+
+namespace {
+
 struct Transport {
     uint32_t refs = 0;
     abi::IoRing ring{}; // the heap's
     bool ring_ready = false;
-    int32_t fd = -1;
+    DrmFile file;       // the instance's
     Conn conn;
     Slot* free = nullptr;  // idle slots
     Slot* all = nullptr;   // every slot, for teardown
     volatile uint32_t pool = 0; // spin lock of the two lists: held without system calls
-    Lock fd_lock;          // a request and its answer on the shared descriptor
     Lock open_lock;        // drm_open / drm_close
 };
 Transport g_tp;
@@ -100,19 +110,18 @@ void slots_release() {
     }
 }
 
-bool slot_call(Slot& s, const abi::DrmReq& req, abi::DrmResp* out) {
-    if (g_tp.fd < 0) return false;
+bool slot_call(Slot& s, DrmFile& f, const abi::DrmReq& req, abi::DrmResp* out) {
+    if (f.fd < 0) return false;
     __builtin_memcpy(s.shm, &req, sizeof(req));
-    abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(g_tp.fd), 0, sizeof(req), 0, 201);
+    abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(f.fd), 0, sizeof(req), 0, 201);
     wr.flags = abi::kSqeFlagShm;
     wr.aux[0] = static_cast<uint32_t>(s.shm_id);
-    abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(g_tp.fd), 0, sizeof(abi::DrmResp), 0, 202);
+    abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(f.fd), 0, sizeof(abi::DrmResp), 0, 202);
     rd.flags = abi::kSqeFlagShm;
     rd.aux[0] = static_cast<uint32_t>(s.shm_id);
-    // gpu-srv answers the descriptor, not the window: the pair must not interleave with another thread's
-    g_tp.fd_lock.lock();
+    f.lock.lock();
     const bool ok = ring_retry(s.ring, wr) >= 0 && ring_retry(s.ring, rd) >= static_cast<int32_t>(sizeof(abi::DrmResp));
-    g_tp.fd_lock.unlock();
+    f.lock.unlock();
     if (!ok) return false;
     abi::DrmResp r;
     __builtin_memcpy(&r, s.shm, sizeof(r));
@@ -144,9 +153,15 @@ void log_fail(abi::IoRing& ring, const char* what, int32_t code) {
     ring_retry(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 207));
 }
 
+int32_t open_card(abi::IoRing& ring) {
+    int32_t fd = usr::p9_open(ring, "/dev/dri/card0", abi::kOpenRead | abi::kOpenWrite);
+    while (fd == abi::kErrAgain) fd = usr::p9_open(ring, "/dev/dri/card0", abi::kOpenRead | abi::kOpenWrite);
+    return fd;
+}
+
 void teardown(Slot* s) {
-    if (g_tp.fd >= 0) ring_retry(s->ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(g_tp.fd), 0, 0, 0, 205));
-    g_tp.fd = -1;
+    if (g_tp.file.fd >= 0) ring_retry(s->ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(g_tp.file.fd), 0, 0, 0, 205));
+    g_tp.file.fd = -1;
     slots_release(); // s too
 }
 
@@ -160,13 +175,30 @@ void* window_get(uint8_t*& data, uint32_t& id, size_t& bytes) {
 
 void window_put(void* slot) { slot_put(static_cast<Slot*>(slot)); }
 
-bool window_call(void* slot, const abi::DrmReq& req, abi::DrmResp* resp) {
-    return slot && slot_call(*static_cast<Slot*>(slot), req, resp);
+bool window_call(void* slot, DrmFile* f, const abi::DrmReq& req, abi::DrmResp* resp) {
+    return slot && slot_call(*static_cast<Slot*>(slot), f ? *f : g_tp.file, req, resp);
 }
 
-bool drm_call(const abi::DrmReq& req, abi::DrmResp* out) {
-    Window w;
+bool drm_call(const abi::DrmReq& req, abi::DrmResp* out, DrmFile* f) {
+    Window w(f);
     return w.call(req, out);
+}
+
+DrmFile* drm_file_open() {
+    DrmFile* f = usr::make<DrmFile>();
+    Slot* s = f ? slot_get() : nullptr;
+    if (s) f->fd = open_card(s->ring);
+    slot_put(s);
+    if (f && f->fd < 0) usr::destroy(f), f = nullptr;
+    return f;
+}
+
+void drm_file_close(DrmFile* f) {
+    if (!f) return;
+    Slot* s = slot_get();
+    if (s) ring_retry(s->ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(f->fd), 0, 0, 0, 208));
+    slot_put(s);
+    usr::destroy(f);
 }
 
 // The calling thread's ring, as the heap lock uses it (libc's per thread ring, else the heap's)
@@ -206,16 +238,15 @@ bool drm_open(Conn& c) {
     }
     Slot* s = slot_get();
     if (!s) return log_fail(g_tp.ring, "shared memory window failed:", 0), false;
-    int32_t fd = usr::p9_open(s->ring, "/dev/dri/card0", abi::kOpenRead | abi::kOpenWrite);
-    while (fd == abi::kErrAgain) fd = usr::p9_open(s->ring, "/dev/dri/card0", abi::kOpenRead | abi::kOpenWrite);
+    const int32_t fd = open_card(s->ring);
     if (fd < 0) return log_fail(s->ring, "open /dev/dri/card0 failed:", fd), teardown(s), false;
-    g_tp.fd = fd;
+    g_tp.file.fd = fd;
 
     Conn n;
     abi::DrmReq q{};
     q.op = static_cast<uint32_t>(abi::DrmOp::kGetResources);
     abi::DrmResp r{};
-    if (!slot_call(*s, q, &r)) return log_fail(s->ring, "DRM resources query failed, status", r.status), teardown(s), false;
+    if (!slot_call(*s, g_tp.file, q, &r)) return log_fail(s->ring, "DRM resources query failed, status", r.status), teardown(s), false;
     n.width = r.width, n.height = r.height, n.caps = r.caps, n.vram_bytes = r.size;
     if ((n.caps & abi::kDrmCapShmBuffer) && r.vram_off) n.host_bytes = uint64_t{r.vram_off} << 20;
     for (size_t i = 0; i + 1 < sizeof(n.driver); ++i) n.driver[i] = r.driver[i];
@@ -226,7 +257,7 @@ bool drm_open(Conn& c) {
         pc.cs_shm_off = sizeof(abi::DrmReq);
         pc.cs_bytes = sizeof(abi::PipeCaps);
         abi::DrmResp pr{};
-        if (slot_call(*s, pc, &pr)) __builtin_memcpy(&n.pipe, s->shm + sizeof(abi::DrmReq), sizeof(n.pipe));
+        if (slot_call(*s, g_tp.file, pc, &pr)) __builtin_memcpy(&n.pipe, s->shm + sizeof(abi::DrmReq), sizeof(n.pipe));
         else log_fail(s->ring, "pipe caps query failed, status", pr.status);
         // per format capabilities: the entry count, then one word per PipeFmt
         abi::DrmReq fq{};
@@ -235,7 +266,7 @@ bool drm_open(Conn& c) {
         fq.cs_shm_off = sizeof(abi::DrmReq);
         fq.cs_bytes = static_cast<uint32_t>(kShmBytes - sizeof(abi::DrmReq));
         abi::DrmResp fr{};
-        if (slot_call(*s, fq, &fr) && fr.size >= 4) {
+        if (slot_call(*s, g_tp.file, fq, &fr) && fr.size >= 4) {
             const uint8_t* fc = s->shm + sizeof(abi::DrmReq);
             const uint32_t cnt = abi::rd_le32(fc), got = (fr.size - 4) / 4, have = got < cnt ? got : cnt;
             constexpr uint32_t kN = static_cast<uint32_t>(abi::PipeFmt::kCount);
