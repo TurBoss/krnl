@@ -2151,13 +2151,13 @@ bool Cg::emit_inst(const S::Inst& ins) {
 }
 
 // Doubles (class kD): the words of each double of a source copied into a VGPR pair, neg and abs as VOP3 modifiers;
-// double results written back word by word, 32-bit ones as component k for double k
+// double results written back word by word, 32-bit ones as component k for double k (to scratch for relative ones)
 bool Cg::emit_double(const S::Inst& ins) {
     const S::Op op = ins.op;
     const uint8_t ns = S::op_info(op).srcs;
     const bool dsrc = S::double_sources(op), dres = S::double_result(op);
     const S::Dst& d = ins.dst;
-    if ((d.mask & ~3u) || d.rel != S::kNoRel) return false;
+    if (d.mask & ~3u) return false;
     Opd src[2][3];
     for (uint8_t k = 0; k < 2; ++k) {
         if (!(d.mask >> k & 1u)) continue;
