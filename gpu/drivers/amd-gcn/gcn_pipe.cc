@@ -16,7 +16,7 @@ size_t gcn_settings_str(const GcnDev* d, char* buf, size_t p) {
         bool on;
     } set[] = {{" upload_gpu=", d->upload_gpu}, {" ring_write=", d->ring_write}, {" tex_2d=", d->tex_2d},
                {" fast_clear=", d->fast_clear}, {" hiz=", d->hiz}, {" dma_clear=", d->dma_clear}, {" blit_draw=", d->blit_draw},
-               {" gfx_stores=", d->gfx_stores}};
+               {" gfx_stores=", d->gfx_stores}, {" msaa=", d->msaa_caps}};
     for (const auto& s : set) p = usr::append_str(buf, p, s.key), buf[p++] = s.on ? '1' : '0';
     return p;
 }
@@ -588,7 +588,7 @@ void pipe_caps_hook(FbDev* self, abi::PipeCaps& c) {
     // multisampled targets and textures in 2D macro tiles on CIK / VI, at the standard sample locations; sample
     // shading runs every sample
     c.sample_counts = 1u;
-    if (gcn_dev(self)->gen != GcnGen::kSi) {
+    if (gcn_dev(self)->gen != GcnGen::kSi && gcn_dev(self)->msaa_caps) {
         c.sample_counts |= 2u | 4u | 8u, c.features |= abi::kPipeFeatTexMs;
         c.features2 |= abi::kPipeFeat2SampleShading | abi::kPipeFeat2EmptySamples;
     }
@@ -1410,7 +1410,8 @@ uint32_t pipe_fmt_caps_hook(FbDev* self, abi::PipeFmt f) {
         c |= abi::kFmtCapRender;
     if (fi.kind != P::kDepth && cf.valid && !cf.internal && !P::fmt_is_integer(f)) c |= abi::kFmtCapBlend;
     GcnMsLayout ml;
-    if ((c & abi::kFmtCapRender) && tf.valid && !tf.internal && gcn_ms_layout(gcn_dev(self), f, 2u, 8u, 8u, 1u, ml))
+    if ((c & abi::kFmtCapRender) && tf.valid && !tf.internal && gcn_dev(self)->msaa_caps &&
+        gcn_ms_layout(gcn_dev(self), f, 2u, 8u, 8u, 1u, ml))
         c |= abi::kFmtCapMultisample;
     if (f == P::PipeFmt::kS8Uint) c |= abi::kFmtCapTexture; // stencil views: the STENCIL_8 plane as R8_UINT
     return c;
@@ -4945,8 +4946,8 @@ QueryState query_result_hook(FbDev* self, P::Query* hq, bool wait, uint64_t& val
 } // namespace
 
 // Debug settings of /dev/fb0/ctl "set <key> <value>": scratch_waves (cap, 0 = computed), scratch_even, sync, tex_2d,
-// tex_nobc, cpu_flip, novsync, upload_gpu, ring_write, fast_clear, hiz, dma_clear, blit_draw, gfx_stores (caps of
-// contexts created afterwards), trace
+// tex_nobc, cpu_flip, novsync, upload_gpu, ring_write, fast_clear, hiz, dma_clear, blit_draw, gfx_stores and msaa
+// (caps of contexts created afterwards), trace
 bool hw_set_hook(FbDev* self, const char* key, size_t len, uint32_t v) {
     GcnDev* d = gcn_dev(self);
     auto is = [&](const char* k) {
@@ -4972,6 +4973,7 @@ bool hw_set_hook(FbDev* self, const char* key, size_t len, uint32_t v) {
     if (is("dma_clear")) return d->dma_clear = v != 0u, true;
     if (is("blit_draw")) return d->blit_draw = v != 0u, true;
     if (is("gfx_stores")) return d->gfx_stores = v != 0u, true;
+    if (is("msaa")) return d->msaa_caps = v != 0u, true;
     if (is("trace")) {
         d->dbg_trace = v != 0u, d->trace_copies = v == 2u, d->trace_next = 0u, d->trace_parsed = d->ring_wptr, d->trace_ops.clear(), d->trace_vb.clear();
         return true;

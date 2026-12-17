@@ -795,6 +795,7 @@ struct GcnDev {
     bool         cb_eliminate = false; // the next draws run CB_ELIMINATE_FAST_CLEAR
     bool         blit_draw = true;  // large 2D copies draw, else CP DMA
     bool         gfx_stores = true; // caps offer stores and images in graphics stages (read at context creation)
+    bool         msaa_caps = true;  // caps and format caps offer sample counts above 1 (read at context creation)
     bool         dma_clear = false; // whole RGBA8 targets and depth planes clear by CP DMA, else by draws
     bool         hiz = true;        // HTILE (HiZ, fast depth clears) on single-sampled depth level 0 (new binds)
     bool         db_decompress = false; // the next draws decompress the bound depth in place
