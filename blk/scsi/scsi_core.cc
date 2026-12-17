@@ -19,7 +19,7 @@ struct ScsiDiskDev {
     usr::Vec<ScsiCmd> cmds{}; // one per command of the queue
 };
 
-constexpr uint8_t kSenseNotReady = 0x02u;
+constexpr uint8_t kSenseNotReady = 0x02u, kSenseIllegalRequest = 0x05u;
 constexpr uint8_t kAscNotReady   = 0x04u;
 constexpr uint8_t kAscNoMedium   = 0x3Au;
 
@@ -227,6 +227,19 @@ bool read_capacity(ScsiHba* hba, abi::IoRing& ring, uint8_t target, uint64_t* se
     return true;
 }
 
+bool scsi_sync(BlkDev* self, abi::IoRing& ring) {
+    auto* d = reinterpret_cast<ScsiDiskDev*>(self);
+    const uint8_t cdb[10] = {kScsiOpSyncCache10};
+    ScsiCmd c = make_cmd(cdb, 10u, ScsiDir::kNone, nullptr, 0u);
+    return scsi_exec(d->hba, ring, d->target, d->lun, c) || parse_sense(c.sense).key == kSenseIllegalRequest; // has no cache
+}
+
+void scsi_release(BlkDev* self, abi::IoRing& ring) {
+    auto* d = reinterpret_cast<ScsiDiskDev*>(self);
+    d->hba->release(d->hba, ring);
+    usr::destroy(d);
+}
+
 } // namespace
 
 BlkDev* attach_scsi_disk(ScsiHba* hba, abi::IoRing& ring) {
@@ -265,6 +278,9 @@ BlkDev* attach_scsi_disk(ScsiHba* hba, abi::IoRing& ring) {
         d->base.max_copy_bytes = hba->max_cmd_bytes * (hba->exec_queue ? hba->queue_depth : 1u);
         d->base.read_sector    = scsi_read_sector;
         d->base.write_sector   = scsi_write_sector;
+        d->base.dma32          = hba->dma32;
+        d->base.sync           = scsi_sync;
+        if (hba->release) d->base.release = scsi_release;
         if (hba->exec_cdb_sg != nullptr) {
             d->base.io_direct_sg    = scsi_io_direct_sg;
             d->base.io_direct_batch = scsi_io_direct_batch;
@@ -272,6 +288,12 @@ BlkDev* attach_scsi_disk(ScsiHba* hba, abi::IoRing& ring) {
         return &d->base;
     }
     return nullptr;
+}
+
+BlkDev* attach_scsi_adapter(ScsiHba* hba, abi::IoRing& ring) {
+    BlkDev* dev = attach_scsi_disk(hba, ring);
+    if (!dev) hba->release(hba, ring);
+    return dev;
 }
 
 } // namespace blk::scsi

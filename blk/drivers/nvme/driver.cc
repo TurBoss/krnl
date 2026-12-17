@@ -45,6 +45,7 @@ static_assert(kQDepth * kPrpSlotStride <= 4096u, "Per-slot PRP lists must fit in
 
 constexpr uintptr_t kRegCap = 0x00, kRegIntmc = 0x10, kRegCc = 0x14, kRegCsts = 0x1C, kRegAqa = 0x24, kRegAsq = 0x28, kRegAcq = 0x30;
 constexpr uint32_t kCcEnable = 1u, kCstsReady = 1u, kCstsFatal = 2u;
+constexpr uint32_t kCcShutdown = 1u << 14, kCstsShutdown = 3u << 2, kCstsShutdownDone = 2u << 2;
 
 // Submission and completion queue of the same number; every command in flight is known by its identifier.
 struct NvmeQueue {
@@ -61,15 +62,15 @@ constexpr uint32_t kCidUsed = 0x10000u;
 struct NvmeDev {
     BlkDev base;
     uintptr_t mmio = 0;
+    uint32_t  bdf = 0;
     uint32_t  dstrd_bytes = 4;
     uint32_t  ready_ms = 500; // the controller's own limit for becoming ready or stopping
     bool      running = false;
     NvmeQueue admin, io;
+    DmaMem    mem;
     uintptr_t data_va = 0, prp_va = 0;
     uint64_t  data_pa = 0, prp_pa = 0;
 };
-
-NvmeDev g_nvme{};
 
 inline uint32_t nv_r32(uintptr_t mmio, uintptr_t off) {
     return abi::le32_to_cpu(*reinterpret_cast<const volatile uint32_t*>(mmio + off));
@@ -88,17 +89,6 @@ inline uint64_t nv_r64(uintptr_t mmio, uintptr_t off) {
 inline void nv_w64(uintptr_t mmio, uintptr_t off, uint64_t v) {
     nv_w32(mmio, off, static_cast<uint32_t>(v & 0xFFFFFFFFu));
     nv_w32(mmio, off + 4, static_cast<uint32_t>(v >> 32));
-}
-
-bool nvme_alloc_dma(abi::IoRing& ring, uintptr_t va, uint64_t* pa_out) {
-    uint64_t pa = 0;
-    abi::Sqe sq = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, va, 4096, 0, 120);
-    sq.aux[0] = reinterpret_cast<uintptr_t>(&pa);
-    if (usr::ring_call(ring, sq) != 0 || pa == 0) return false;
-    auto* p = reinterpret_cast<volatile uint8_t*>(va);
-    for (size_t i = 0; i < 4096; ++i) p[i] = 0;
-    *pa_out = pa;
-    return true;
 }
 
 // Writes a command into the next slot and returns the slot; the caller keeps at most kMaxBatch in flight.
@@ -184,15 +174,31 @@ void nvme_clear_queue(NvmeQueue& q) {
     for (uint32_t& c : q.cids) c = 0;
 }
 
-// Resets the controller, which ends all commands and their DMA, and sets it up with empty queues.
-bool nvme_start(NvmeDev* d, abi::IoRing& ring) {
+// Resets the controller, which ends all commands and their DMA.
+bool nvme_stop(NvmeDev* d, abi::IoRing& ring) {
     d->running = false;
     const uint32_t cc = nv_r32(d->mmio, kRegCc);
     if ((cc & kCcEnable) != 0) {
         (void)nvme_wait_ready(d, ring, true); // it must not be disabled while it starts
-        nv_w32(d->mmio, kRegCc, cc & ~kCcEnable);
+        nv_w32(d->mmio, kRegCc, cc & ~(kCcEnable | kCcShutdown));
     }
-    if (!nvme_wait_ready(d, ring, false)) return false;
+    return nvme_wait_ready(d, ring, false);
+}
+
+void nvme_release(BlkDev* self, abi::IoRing& ring) {
+    auto* d = reinterpret_cast<NvmeDev*>(self);
+    if (d->running) { // normal shutdown, before the power may go
+        nv_w32(d->mmio, kRegCc, nv_r32(d->mmio, kRegCc) | kCcShutdown);
+        (void)wait_done(ring, nullptr, 5000u, [&] { return (nv_r32(d->mmio, kRegCsts) & kCstsShutdown) == kCstsShutdownDone; });
+    }
+    if (nvme_stop(d, ring)) d->mem.free(ring);
+    usr::destroy(d);
+}
+
+// Sets the controller up with empty queues.
+bool nvme_start(NvmeDev* d, abi::IoRing& ring) {
+    if (!nvme_stop(d, ring)) return false;
+    usr::pci_dma_on(ring, d->bdf);
 
     nvme_clear_queue(d->admin);
     nvme_clear_queue(d->io);
@@ -250,6 +256,15 @@ void nvme_post_io(NvmeDev* d, bool is_write, uint64_t sector, const uint64_t* pa
     sqe.cdw11 = static_cast<uint32_t>(sector >> 32);
     sqe.cdw12 = (bytes >> 9) - 1u;
     (void)nvme_post(d->io, sqe);
+}
+
+bool nvme_sync(BlkDev* self, abi::IoRing& ring) {
+    auto* d = reinterpret_cast<NvmeDev*>(self);
+    if (!d->running) return false;
+    NvmeSqe flush{};
+    flush.nsid = 1u;
+    (void)nvme_post(d->io, flush);
+    return nvme_execute_io(d, ring);
 }
 
 constexpr size_t kMaxPages = kPrpEntriesPerSlot + 1u;
@@ -347,34 +362,27 @@ bool nvme_write_sector(BlkDev* self, abi::IoRing& ring, uint64_t sector, const c
 
 BlkDev* probe_nvme_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if (!pinfo.present || abi::pci_bar_va(pinfo, 0) == 0) return nullptr; // BAR0 = controller registers
-    auto& d = g_nvme;
-    d = NvmeDev{};
-    d.mmio = abi::pci_bar_va(pinfo, 0);
-
-    usr::init_heap(&ring); // for the log
-
-    const uint64_t cap = nv_r64(d.mmio, kRegCap);
+    const uint64_t cap = nv_r64(abi::pci_bar_va(pinfo, 0), kRegCap);
     if (cap == ~0ULL) return nullptr;
+    usr::init_heap(&ring);
+    auto* dev = usr::make<NvmeDev>();
+    if (!dev) return nullptr;
+    NvmeDev& d = *dev;
+    d.mmio = abi::pci_bar_va(pinfo, 0);
+    d.bdf = abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func);
     d.dstrd_bytes = 4u << (static_cast<uint32_t>(cap >> 32) & 0xFu);
     const uint32_t to = static_cast<uint32_t>(cap >> 24) & 0xFFu; // CAP.TO, in units of 500 ms
     d.ready_ms = (to ? to : 1u) * 500u;
 
-    const uintptr_t base = blk_dma_va_base();
-    d.admin.sq_va = base + 0x0000;
-    d.admin.cq_va = base + 0x1000;
-    d.io.sq_va    = base + 0x2000;
-    d.io.cq_va    = base + 0x3000;
-    d.data_va     = base + 0x4000;
-    d.prp_va      = base + 0x5000;
-    if (!nvme_alloc_dma(ring, d.admin.sq_va, &d.admin.sq_pa) ||
-        !nvme_alloc_dma(ring, d.admin.cq_va, &d.admin.cq_pa) ||
-        !nvme_alloc_dma(ring, d.io.sq_va, &d.io.sq_pa) ||
-        !nvme_alloc_dma(ring, d.io.cq_va, &d.io.cq_pa) ||
-        !nvme_alloc_dma(ring, d.data_va, &d.data_pa) ||
-        !nvme_alloc_dma(ring, d.prp_va, &d.prp_pa)) {
+    uintptr_t* const vas[] = {&d.admin.sq_va, &d.admin.cq_va, &d.io.sq_va, &d.io.cq_va, &d.data_va, &d.prp_va};
+    uint64_t* const pas[] = {&d.admin.sq_pa, &d.admin.cq_pa, &d.io.sq_pa, &d.io.cq_pa, &d.data_pa, &d.prp_pa};
+    constexpr uint32_t kPages = sizeof(vas) / sizeof(vas[0]);
+    const bool mem = d.mem.alloc(ring, kPages * 4096u);
+    for (uint32_t i = 0; i < kPages; ++i) *vas[i] = d.mem.va + i * 4096u, *pas[i] = d.mem.pa + i * 4096u;
+    if (!mem || !nvme_start(&d, ring)) {
+        nvme_release(&d.base, ring);
         return nullptr;
     }
-    if (!nvme_start(&d, ring)) return nullptr;
 
     d.base.name = "nvme-pci";
     d.base.max_dma_bytes = kMaxDmaBytes;
@@ -383,6 +391,8 @@ BlkDev* probe_nvme_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.write_sector = nvme_write_sector;
     d.base.io_direct_batch = nvme_io_direct_batch;
     d.base.io_direct_sg = nvme_io_direct_sg;
+    d.base.sync = nvme_sync;
+    d.base.release = nvme_release;
     return &d.base;
 }
 

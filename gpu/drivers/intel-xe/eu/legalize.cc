@@ -6,15 +6,16 @@
 
 namespace fb::xe::eu::cg {
 
-// The halves run in the order the halves of a compressed instruction do
-static const char* split_3src(Vec<Inst>& prog) {
+// Align16 access mode has no SIMD16 before Gfx7.5 and takes four doubles at most. The halves run in the order the halves of
+// a compressed instruction do.
+static const char* split_3src(Vec<Inst>& prog, const Gen& g) {
     Vec<Inst> out;
     for (Inst i : prog) {
-        const bool wide = is_3src(i.op) && i.exec == 16;
-        if (wide) i.exec = 8;
+        const bool wide = is_3src(i.op) && (type_size(i.dst.type) == 8 ? i.exec == 8 : i.exec == 16 && g.verx10 < 75);
+        if (wide) i.exec /= 2;
         out.push(i);
         if (!wide) continue;
-        i.group = static_cast<uint8_t>(i.group + 8), ++i.dst.nr;
+        i.group = static_cast<uint8_t>(i.group + i.exec), ++i.dst.nr;
         for (Reg& r : i.src)
             if (r.hstride || r.vstride) ++r.nr;
         out.push(i);
@@ -25,16 +26,21 @@ static const char* split_3src(Vec<Inst>& prog) {
 }
 
 const char* legalize(Vec<Inst>& prog, const Gen& g) {
-    if (g.align16 && g.verx10 < 75) // no SIMD16 in align16 access mode
-        if (const char* e = split_3src(prog)) return e;
+    if (!g.align1_3src)
+        if (const char* e = split_3src(prog, g)) return e;
     for (Inst& i : prog) {
         if (g.verx10 >= 70 && g.verx10 < 80 && i.op == Op::kCmp && i.dst.is_null()) i.thread_ctrl = kThreadSwitch;
         if (g.align1_3src || !is_3src(i.op)) continue;
-        // align16 sources: rows of four dwords with a swizzle, or one dword for all channels
+        // align16 sources: rows of four dwords with a swizzle, or one dword for all channels; registers of doubles
         i.align16 = true;
-        if (i.dst.subnr % 16 || i.dst.hstride != 1 || type_size(i.dst.type) != 4) return "3-source destination is not a row of dwords";
+        const uint32_t size = type_size(i.dst.type);
+        if (i.dst.subnr % 16 || i.dst.hstride != 1 || size < 4) return "3-source destination is not a row of dwords";
         for (Reg& r : i.src) {
-            if (!r.is_grf() || type_size(r.type) != 4) return "3-source operand is not a register of dwords";
+            if (!r.is_grf() || type_size(r.type) != size) return "3-source operand is not a register of dwords";
+            if (size == 8) {
+                if (r.hstride != 1 || r.vstride != r.width || r.subnr) return "3-source region has no align16 form";
+                continue;
+            }
             if (!r.hstride && !r.vstride) {
                 r.rep = true;
             } else if (!r.hstride && r.vstride == 4 && r.width == 4) { // component of each vec4

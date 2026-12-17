@@ -306,6 +306,7 @@ NicDev* probe_pcnet32_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     for (int t = 0; t < 10000; ++t) nic_mb();
     d.w32(kRegDwioRdp, 0u);
     d.write_csr(kCsr0, kCsr0Stop);
+    usr::pci_dma_on(ring, pinfo);
 
     // 2. Read MAC address from APROM bytes 0..5 (LE dwords at 0x00 and 0x04).
     const uint32_t aprom0 = d.r32(kRegAprom0);

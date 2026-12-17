@@ -816,6 +816,7 @@ FwHost* probe_ohci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         }
     }
     if (!reset_ok) return nullptr;
+    usr::pci_dma_on(ring, pinfo);
 
     // 2. Enable Link Power Status (LPS) and wait for PHY/link interface ready
     w32(c.mmio, kRegHcControlSet, kHcLps);

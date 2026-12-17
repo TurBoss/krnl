@@ -1792,13 +1792,13 @@ bool attr_source(const AttrIn& in, Src& s, float* cur, bool arrays = true) {
 
 float read_comp(const uint8_t* p, GLenum type, bool norm) {
     switch (type) {
-    case GL_BYTE: { int8_t v; __builtin_memcpy(&v, p, 1); return norm ? (2.0f * v + 1.0f) / 255.0f : v; }
+    case GL_BYTE: { int8_t v; __builtin_memcpy(&v, p, 1); return norm ? static_cast<float>(from_snorm(v, 8)) : v; }
     case GL_UNSIGNED_BYTE: return norm ? *p / 255.0f : *p;
-    case GL_SHORT: { int16_t v; __builtin_memcpy(&v, p, 2); return norm ? (2.0f * v + 1.0f) / 65535.0f : v; }
+    case GL_SHORT: { int16_t v; __builtin_memcpy(&v, p, 2); return norm ? static_cast<float>(from_snorm(v, 16)) : v; }
     case GL_UNSIGNED_SHORT: { uint16_t v; __builtin_memcpy(&v, p, 2); return norm ? v / 65535.0f : v; }
     case GL_INT: {
         int32_t v; __builtin_memcpy(&v, p, 4);
-        return norm ? static_cast<float>((2.0 * v + 1.0) / 4294967295.0) : static_cast<float>(v);
+        return norm ? static_cast<float>(from_snorm(v, 32)) : static_cast<float>(v);
     }
     case GL_UNSIGNED_INT: {
         uint32_t v; __builtin_memcpy(&v, p, 4);

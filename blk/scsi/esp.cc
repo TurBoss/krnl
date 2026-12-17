@@ -48,11 +48,10 @@ constexpr uint8_t kCmdDmaBit       = 0x80u;
 struct EspHba {
     ScsiHba  base;
     uint16_t io = 0;
+    DmaMem   mem;
     uint8_t* dma = nullptr;
     uint32_t dma_pa = 0;
 };
-
-EspHba g_esp{};
 
 inline uint8_t inb(uint16_t port) {
     uint8_t v = 0;
@@ -181,33 +180,41 @@ bool esp_exec_cdb(ScsiHba* hba, abi::IoRing& ring, uint8_t target, uint8_t lun,
     return got_status && (scsi_status == kScsiStatusGood);
 }
 
+void esp_release(ScsiHba* hba, abi::IoRing& ring) {
+    auto* d = reinterpret_cast<EspHba*>(hba);
+    esp_reset(d->io);
+    d->mem.free(ring);
+    usr::destroy(d);
+}
+
 } // namespace
 
 BlkDev* probe_esp_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if (pinfo.vendor != 0x1022u || pinfo.device != 0x2020u) return nullptr;
     if (abi::pci_bar_port(pinfo, 0) == 0u) return nullptr;
 
-    EspHba& d = g_esp;
-    d = EspHba{};
+    usr::init_heap(&ring);
+    auto* hba = usr::make<EspHba>();
+    if (!hba) return nullptr;
+    EspHba& d = *hba;
     d.io = static_cast<uint16_t>(abi::pci_bar_port(pinfo, 0) & 0xFFFCu);
 
-    // Allocate 4 KiB contiguous <4 GiB DMA bounce buffer
-    uint64_t pa = 0;
-    const uintptr_t va = blk_dma_va_base();
-    abi::Sqe sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, va, 4096u, 0, 127);
-    sqe.aux[0] = reinterpret_cast<uintptr_t>(&pa);
-    if (usr::ring_call(ring, sqe) != 0 || pa == 0 || pa + 4096u > 0xFFFFFFFFULL) return nullptr;
-    d.dma    = reinterpret_cast<uint8_t*>(va);
-    d.dma_pa = static_cast<uint32_t>(pa);
+    if (!d.mem.alloc(ring, 4096u, kDma32)) { // bounce buffer
+        usr::destroy(hba);
+        return nullptr;
+    }
+    d.dma    = reinterpret_cast<uint8_t*>(d.mem.va);
+    d.dma_pa = static_cast<uint32_t>(d.mem.pa);
 
-    usr::init_heap(&ring); // for the log
     esp_reset(d.io);
+    usr::pci_dma_on(ring, pinfo);
 
     d.base.name        = "esp-scsi";
     d.base.max_targets = 8u;
     d.base.host_id     = 7u;
     d.base.exec_cdb    = esp_exec_cdb;
-    return attach_scsi_disk(&d.base, ring);
+    d.base.release     = esp_release;
+    return attach_scsi_adapter(&d.base, ring);
 }
 #else
 BlkDev* probe_esp_pci(abi::IoRing& /*ring*/, const abi::PciDevInfo& /*pinfo*/) {

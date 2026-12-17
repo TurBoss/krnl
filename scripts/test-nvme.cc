@@ -33,7 +33,7 @@ struct Controller {
     uint64_t ready_at = 0, ready_takes = 1000;
     std::function<uint64_t()> latency = [] { return uint64_t{20}; }; // ~0 = never
     bool enabled = false, dead = false;
-    unsigned resets = 0, stale = 0;
+    unsigned resets = 0, stale = 0, flushes = 0, shutdowns = 0;
 
     static uint32_t& reg(uintptr_t at) { return regs[at / 4u]; }
 
@@ -68,10 +68,12 @@ struct Controller {
 
     void step() {
         const bool en = (reg(0x14) & 1u) != 0;
+        if ((reg(0x14) >> 14 & 3u) == 1u && !(reg(0x1C) & 0xCu)) reg(0x1C) |= 2u << 2, ++shutdowns;
         if (en != enabled) {
             enabled = en;
             ready_at = dead ? ~0ull : fake::now_us + ready_takes;
             if (en) {
+                CHECK(fake::dma_on);
                 queues[0] = Queue{reg(0x28) | uint64_t{reg(0x2C)} << 32, reg(0x30) | uint64_t{reg(0x34)} << 32};
                 queues[1] = Queue{};
                 for (unsigned i = 0; i < 4; ++i) reg(0x1000u + 4u * i) = 0;
@@ -102,7 +104,8 @@ struct Controller {
                 continue;
             }
             if (stale) --stale, complete(1, static_cast<uint16_t>(cid - 100u), 0);
-            complete(1, cid, transfer(c.q));
+            if ((c.q.cdw0 & 0xFFu) == 0) ++flushes, complete(1, cid, 0);
+            else complete(1, cid, transfer(c.q));
         }
     }
 } nvme;
@@ -127,12 +130,16 @@ int main() {
     pci.bar[0].va = reinterpret_cast<uintptr_t>(regs);
     pci.bar[0].flags = abi::kPciBarMapped;
 
+    regs[0x14 / 4] = regs[0x1C / 4] = 1; // left running by the firmware: no DMA until it has stopped
+    nvme.enabled = true;
     nvme.ready_takes = 6000000; // longer than a fixed count of reads, within the limit of the controller
     blk::BlkDev* d = blk::probe_nvme_pci(ring, pci);
     CHECK(d != nullptr);
     if (!d) return fake::result("nvme");
+    CHECK(nvme.resets == 1);
+    nvme.resets = 0;
     nvme.ready_takes = 1000;
-    auto& dev = blk::g_nvme;
+    auto& dev = *reinterpret_cast<blk::NvmeDev*>(d);
 
     // Batches of every size, data compared with what was written; the completions come out of order.
     constexpr size_t kReqs = 40, kBytes = 65536;
@@ -209,5 +216,17 @@ int main() {
     CHECK(!batch(1, false) && !dev.running);
     const uint64_t t = fake::now_us;
     CHECK(!batch(1, false) && fake::now_us - t < 1000);
+
+    // A second controller of its own; handed back it has written its cache, is stopped, and its memory is free.
+    nvme = Controller{};
+    for (uint32_t& r : regs) r = 0;
+    regs[0] = static_cast<uint32_t>(cap);
+    const uint64_t before = fake::dma_bytes;
+    blk::BlkDev* second = blk::probe_nvme_pci(ring, pci);
+    CHECK(second && second != d && fake::dma_bytes > before);
+    if (!second) return fake::result("nvme");
+    CHECK(second->sync(second, ring) && nvme.flushes == 1);
+    second->release(second, ring);
+    CHECK(nvme.shutdowns == 1 && !nvme.enabled && fake::dma_bytes == before);
     return fake::result("nvme");
 }

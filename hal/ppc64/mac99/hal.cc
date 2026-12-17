@@ -125,7 +125,8 @@ void register_callbacks(const hal::KernelCallbacks* cb) {
     g_callbacks = cb;
     g_aspaces.init(cb, phys_ptr, kMaxAspaces);
 }
-bool irq_enable(hal::IrqId) { return true; }
+// No driver for the interrupt controller yet: drivers of PCI devices poll.
+bool irq_enable(hal::IrqId irq) { return irq == kConsoleIrq; }
 hal::BootClock g_clock;
 uint64_t rtc_read_epoch() {
     return g_clock.now(hal::ieee1275::cuda_get_time, timer_now(), static_cast<uint32_t>(kPpc64TimebaseHz));

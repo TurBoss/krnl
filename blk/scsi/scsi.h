@@ -30,6 +30,7 @@ constexpr uint8_t kScsiOpStartStopUnit  = 0x1Bu;
 constexpr uint8_t kScsiOpReadCapacity10 = 0x25u;
 constexpr uint8_t kScsiOpRead10         = 0x28u;
 constexpr uint8_t kScsiOpWrite10        = 0x2Au;
+constexpr uint8_t kScsiOpSyncCache10    = 0x35u;
 constexpr uint8_t kScsiOpRead16         = 0x88u;
 constexpr uint8_t kScsiOpWrite16        = 0x8Au;
 constexpr uint8_t kScsiOpServiceIn16    = 0x9Eu;
@@ -55,9 +56,13 @@ struct ScsiHba {
     uint32_t    max_cmd_bytes = 512u; // largest data stage of exec_cdb and exec_queue
     uint32_t    queue_depth = 1u;     // commands exec_queue runs at the same time
     bool        cdb16 = false;        // takes 16-byte CDBs
+    bool        dma32 = false;        // exec_cdb_sg takes addresses below 4 GiB only
 
     // Optional: runs up to queue_depth commands of a unit at the same time and stores their results with the sense data.
     void (*exec_queue)(ScsiHba* hba, abi::IoRing& ring, uint8_t target, uint8_t lun, ScsiCmd* cmds, size_t count) = nullptr;
+
+    // Optional: stops and frees the adapter with its only disk.
+    void (*release)(ScsiHba* hba, abi::IoRing& ring) = nullptr;
 
     // Execute a single SCSI CDB on (target, lun).
     // Returns true if command completed with SCSI status GOOD (0x00).
@@ -76,6 +81,8 @@ struct ScsiHba {
 // Shared SCSI disk attachment: scans targets 0..max_targets-1 (skipping host_id)
 // for a Direct-Access Block Device (type 0x00) and wraps it as a blk::BlkDev*.
 BlkDev* attach_scsi_disk(ScsiHba* hba, abi::IoRing& ring);
+// The same for an adapter of its own, which is released if it has no disk.
+BlkDev* attach_scsi_adapter(ScsiHba* hba, abi::IoRing& ring);
 
 // SCSI HBA PCI probe entry points (blk/scsi/)
 BlkDev* probe_virtio_scsi_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);

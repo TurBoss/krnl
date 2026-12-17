@@ -115,6 +115,7 @@ struct XhciHcd {
     uint32_t cmd_enq = 0, cmd_cycle = 1, evt_deq = 0, evt_cycle = 1;
     XhciSlot* slots = nullptr;
     XhciSlot* fresh = nullptr; // answers at address 0
+    uint32_t  retry_port = 0;  // number of a root port whose device was not addressed, 0 = none
 
     bool      cmd_done = false;
     bool      port_event = false; // a root port has changed
@@ -265,7 +266,10 @@ struct XhciHcd {
         XhciSlot** link = &slots;
         while (*link && *link != s) link = &(*link)->next;
         if (*link) *link = s->next;
-        if (fresh == s) fresh = nullptr;
+        if (fresh == s) {
+            fresh = nullptr;
+            if (!s->depth) retry_port = s->port;
+        }
         usb_dma_free(s->va);
         usr::free(s);
     }
@@ -370,7 +374,7 @@ bool xhci_port_reset(UsbHcd* hcd, uint8_t port, UsbSpeed* out_speed) {
     const uintptr_t reg = port_reg(x, port);
 
     // A retry starts over with the devices found behind this port.
-    bool again = false;
+    bool again = x->retry_port == port + 1u;
     for (XhciSlot* s = x->slots; s;) {
         XhciSlot* next = s->next;
         if (s->port == port + 1u) {
@@ -379,6 +383,8 @@ bool xhci_port_reset(UsbHcd* hcd, uint8_t port, UsbSpeed* out_speed) {
         }
         s = next;
     }
+
+    x->retry_port = 0u;
 
     // USB 3.x links train to the enabled state by themselves; a link that failed to needs a warm reset.
     uint32_t st = mm32(reg);
@@ -405,7 +411,9 @@ bool xhci_port_reset(UsbHcd* hcd, uint8_t port, UsbSpeed* out_speed) {
         *out_speed = s.speed_id >= 4u ? UsbSpeed::kSuper : s.speed_id == 3u ? UsbSpeed::kHigh
                    : s.speed_id == 2u ? UsbSpeed::kLow : UsbSpeed::kFull;
     }
-    return x->attach(s);
+    if (x->attach(s)) return true;
+    x->retry_port = port + 1u;
+    return false;
 }
 
 bool xhci_hub_child_attach(UsbHcd* hcd, uint8_t hub_addr, uint8_t hub_port, uint8_t hub_nports, UsbSpeed speed) {
@@ -534,7 +542,8 @@ void xhci_pipe_close(UsbHcd* hcd, UsbPipe* p) {
 }
 
 void xhci_detach(UsbHcd* hcd, uint8_t addr) {
-    if (XhciSlot* s = addr ? self(hcd)->find(addr) : nullptr) self(hcd)->drop_slot(s);
+    auto* x = self(hcd);
+    if (XhciSlot* s = addr ? x->find(addr) : x->fresh) x->drop_slot(s);
 }
 
 bool xhci_irq_ack(UsbHcd* hcd) {
@@ -679,6 +688,7 @@ UsbHcd* probe_xhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         return nullptr;
     }
 
+    usr::pci_dma_on(ring, pinfo);
     w32(x->op + 0x38u, max_slots);
     w64(x->op + 0x30u, x->pa + XhciHcd::kDcbaa);
     w64(x->op + 0x18u, (x->pa + XhciHcd::kCmd) | 1u);

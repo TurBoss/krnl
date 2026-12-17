@@ -70,6 +70,7 @@ struct VirtioBlkDev {
     uintptr_t modern_notify_base = 0;
     uint32_t modern_notify_mult = 0;
     uint16_t io_port = 0;
+    DmaMem mem;
     uintptr_t dma_va = 0;
     uint64_t dma_pa = 0;
     uint16_t qsz = 8;
@@ -115,20 +116,25 @@ struct VirtioBlkDev {
         // A late completion must never be mistaken for the next request: reset the
         // device, which drops the request, and set the queue up again from scratch.
         ready = false;
-        stop(ring);
+        (void)stop(ring);
         for (uint32_t i = avail_off; i < buf_off; ++i) reinterpret_cast<volatile uint8_t*>(dma_va)[i] = 0;
         avail_idx = 0;
         ready = program();
         return false;
     }
 
+    bool alloc(abi::IoRing& ring, uint32_t bytes) {
+        if (!mem.alloc(ring, bytes)) return false;
+        dma_va = mem.va;
+        dma_pa = mem.pa;
+        return true;
+    }
+
     // Resets the device and waits until it has let go of the queue.
-    void stop(abi::IoRing& ring);
+    bool stop(abi::IoRing& ring);
     // Resets the device and programs queue 0 over the already allocated DMA area.
     bool program();
 };
-
-VirtioBlkDev g_vblk{};
 
 bool program_mmio(VirtioBlkDev& d);
 bool program_pci_io(VirtioBlkDev& d);
@@ -341,6 +347,12 @@ bool vblk_write_sector(BlkDev* self, abi::IoRing& ring, uint64_t sector, const c
     return *stat == 0;
 }
 
+void vblk_release(BlkDev* self, abi::IoRing& ring) {
+    auto* d = reinterpret_cast<VirtioBlkDev*>(self);
+    if (d->mem.bytes && d->stop(ring)) d->mem.free(ring);
+    usr::destroy(d);
+}
+
 void bind_ops(VirtioBlkDev& d, abi::IoRing& ring, uint32_t irq) {
     d.base.name = "virtio-blk";
     d.base.max_dma_bytes = 65536u;
@@ -348,19 +360,15 @@ void bind_ops(VirtioBlkDev& d, abi::IoRing& ring, uint32_t irq) {
     d.base.write_sector = vblk_write_sector;
     d.base.io_direct_batch = vblk_io_direct_batch;
     d.base.io_direct_sg = vblk_io_direct_sg;
+    d.base.release = vblk_release;
     d.base.irq.claim(ring, irq);
 }
 
-bool init_mmio(VirtioBlkDev& d, abi::IoRing& ring, uintptr_t mmio_va, uintptr_t va) {
-    uint64_t pa = 0;
-    abi::Sqe dma_sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, va, 4096, 0, 101);
-    dma_sqe.aux[0] = reinterpret_cast<uintptr_t>(&pa);
-    if (usr::ring_call(ring, dma_sqe) != 0 || pa == 0) return false;
+bool init_mmio(VirtioBlkDev& d, abi::IoRing& ring, uintptr_t mmio_va) {
+    if (!d.alloc(ring, 4096)) return false;
 
     d.is_pci = false;
     d.mmio = mmio_va;
-    d.dma_va = va;
-    d.dma_pa = pa;
     d.avail_off = 0x200;
     d.used_off = 0x400;
     d.buf_off = 0x800;
@@ -374,7 +382,7 @@ bool init_mmio(VirtioBlkDev& d, abi::IoRing& ring, uintptr_t mmio_va, uintptr_t 
     return d.ready;
 }
 
-void VirtioBlkDev::stop(abi::IoRing& ring) {
+bool VirtioBlkDev::stop(abi::IoRing& ring) {
     auto status = [&](bool write) -> uint32_t {
         if (is_pci_modern || is_pci_mmio) {
             const uintptr_t at = mmio + (is_pci_modern ? 0x14u : 0x12u);
@@ -391,7 +399,7 @@ void VirtioBlkDev::stop(abi::IoRing& ring) {
         return mmio_r32(mmio + kVirtioStatus);
     };
     (void)status(true);
-    (void)wait_done(ring, nullptr, 1000u, [&] { return status(false) == 0; });
+    return wait_done(ring, nullptr, 1000u, [&] { return status(false) == 0; });
 }
 
 bool VirtioBlkDev::program() {
@@ -434,14 +442,14 @@ bool program_mmio(VirtioBlkDev& d) {
     return true;
 }
 
-bool init_pci_io(VirtioBlkDev& d, abi::IoRing& ring, uint16_t port, uintptr_t va) {
+bool init_pci_io(VirtioBlkDev& d, abi::IoRing& ring, const abi::PciDevInfo& pinfo, uint16_t port) {
 #if defined(__i386__) || defined(__x86_64__)
     d.is_pci = true;
     d.io_port = port;
-    d.dma_va = va;
 
     io_w8(static_cast<uint16_t>(d.io_port + 0x12), 0);
     blk_mb();
+    usr::pci_dma_on(ring, pinfo);
     io_w8(static_cast<uint16_t>(d.io_port + 0x12), 1u | 2u);
     io_w32(static_cast<uint16_t>(d.io_port + 0x04), 0);
     io_w16(static_cast<uint16_t>(d.io_port + 0x0E), 0);
@@ -453,16 +461,12 @@ bool init_pci_io(VirtioBlkDev& d, abi::IoRing& ring, uint16_t port, uintptr_t va
     d.buf_off = (d.used_off + 6u + 8u * d.qsz + 4095u) & ~4095u;
     const uint32_t total_dma = d.buf_off + 4096u;
 
-    uint64_t pa = 0;
-    abi::Sqe dma_sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, va, total_dma, 0, 101);
-    dma_sqe.aux[0] = reinterpret_cast<uintptr_t>(&pa);
-    if (usr::ring_call(ring, dma_sqe) != 0 || pa == 0) return false;
-    d.dma_pa = pa;
+    if (!d.alloc(ring, total_dma)) return false;
 
     d.ready = d.program();
     return d.ready;
 #else
-    (void)d; (void)ring; (void)port; (void)va;
+    (void)d; (void)ring; (void)pinfo; (void)port;
     return false;
 #endif
 }
@@ -483,14 +487,14 @@ bool program_pci_io(VirtioBlkDev& d) {
 #endif
 }
 
-bool init_pci_mmio(VirtioBlkDev& d, abi::IoRing& ring, uintptr_t mmio_va, uintptr_t va) {
+bool init_pci_mmio(VirtioBlkDev& d, abi::IoRing& ring, const abi::PciDevInfo& pinfo, uintptr_t mmio_va) {
     d.is_pci = false;
     d.is_pci_mmio = true;
     d.mmio = mmio_va;
-    d.dma_va = va;
 
     pci_mmio_w8(d.mmio + 0x12, 0);
     blk_mb();
+    usr::pci_dma_on(ring, pinfo);
     pci_mmio_w8(d.mmio + 0x12, 1u | 2u);
     pci_mmio_w32(d.mmio + 0x04, 0);
     pci_mmio_w16(d.mmio + 0x0E, 0);
@@ -502,11 +506,7 @@ bool init_pci_mmio(VirtioBlkDev& d, abi::IoRing& ring, uintptr_t mmio_va, uintpt
     d.buf_off = (d.used_off + 6u + 8u * d.qsz + 4095u) & ~4095u;
     const uint32_t total_dma = d.buf_off + 4096u;
 
-    uint64_t pa = 0;
-    abi::Sqe dma_sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, va, total_dma, 0, 101);
-    dma_sqe.aux[0] = reinterpret_cast<uintptr_t>(&pa);
-    if (usr::ring_call(ring, dma_sqe) != 0 || pa == 0) return false;
-    d.dma_pa = pa;
+    if (!d.alloc(ring, total_dma)) return false;
 
     d.ready = d.program();
     return d.ready;
@@ -523,8 +523,8 @@ bool program_pci_mmio(VirtioBlkDev& d) {
     return true;
 }
 
-bool init_pci_modern(VirtioBlkDev& d, abi::IoRing& ring, uintptr_t bar_va,
-                     const abi::VirtioPciCaps& caps, uintptr_t va) {
+bool init_pci_modern(VirtioBlkDev& d, abi::IoRing& ring, const abi::PciDevInfo& pinfo, uintptr_t bar_va) {
+    const abi::VirtioPciCaps& caps = pinfo.virtio;
     if (!caps.valid || bar_va == 0) return false;
     d.is_pci = false;
     d.is_pci_mmio = false;
@@ -532,16 +532,15 @@ bool init_pci_modern(VirtioBlkDev& d, abi::IoRing& ring, uintptr_t bar_va,
     const uintptr_t cfg = bar_va + caps.common_off;
     d.mmio = cfg;
     d.modern_isr = bar_va + caps.isr_off;
-    d.dma_va = va;
     d.avail_off = 0x200;
     d.used_off = 0x400;
     d.buf_off = 0x800;
 
-    uint64_t pa = 0;
-    abi::Sqe dma_sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, va, 4096, 0, 101);
-    dma_sqe.aux[0] = reinterpret_cast<uintptr_t>(&pa);
-    if (usr::ring_call(ring, dma_sqe) != 0 || pa == 0) return false;
-    d.dma_pa = pa;
+    pci_mmio_w8(cfg + 0x14, 0);
+    blk_mb();
+    usr::pci_dma_on(ring, pinfo);
+
+    if (!d.alloc(ring, 4096)) return false;
     d.modern_notify_base = bar_va + caps.notify_off;
     d.modern_notify_mult = caps.notify_mult;
     d.ready = d.program();
@@ -584,36 +583,38 @@ bool program_modern(VirtioBlkDev& d) {
     return true;
 }
 
+BlkDev* finish(VirtioBlkDev* d, abi::IoRing& ring, uint32_t irq, bool ok) {
+    if (ok) {
+        bind_ops(*d, ring, irq);
+        return &d->base;
+    }
+    vblk_release(&d->base, ring);
+    return nullptr;
+}
+
 } // namespace
 
-BlkDev* probe_virtio_blk_mmio(abi::IoRing& ring, uintptr_t mmio_va, uint32_t irq) {
-    if (mmio_va == 0 || g_vblk.ready) return nullptr;
-    g_vblk = VirtioBlkDev{};
-    const bool ok = (mmio_r32(mmio_va + kVirtioMagic) == 0x74726976u)
-                        ? init_mmio(g_vblk, ring, mmio_va, blk_dma_va_base())
-                        : init_pci_mmio(g_vblk, ring, mmio_va, blk_dma_va_base());
-    if (!ok) return nullptr;
-    bind_ops(g_vblk, ring, irq);
-    return &g_vblk.base;
+BlkDev* probe_virtio_blk_mmio(abi::IoRing& ring, uintptr_t mmio_va, const abi::PciDevInfo& pinfo) {
+    if (mmio_va == 0) return nullptr;
+    usr::init_heap(&ring);
+    auto* d = usr::make<VirtioBlkDev>();
+    if (!d) return nullptr;
+    d->mmio = mmio_va;
+    const bool ok = mmio_r32(mmio_va + kVirtioMagic) == 0x74726976u ? init_mmio(*d, ring, mmio_va) : init_pci_mmio(*d, ring, pinfo, mmio_va);
+    return finish(d, ring, pinfo.irq, ok);
 }
 
 BlkDev* probe_virtio_blk_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
-    // BootInfo and PCI enumeration can describe the same device.
-    // Preserve the queue and operations of the already published instance.
-    if (g_vblk.ready) return nullptr;
-    g_vblk = VirtioBlkDev{};
-    bool ok = false;
     const uintptr_t cap_va = pinfo.virtio.valid ? abi::pci_bar_va(pinfo, pinfo.virtio.bar_idx) : 0u;
-    if (cap_va != 0) {
-        ok = init_pci_modern(g_vblk, ring, cap_va, pinfo.virtio, blk_dma_va_base());
-    } else if (abi::pci_bar_va(pinfo, 0) != 0) {
-        ok = init_pci_mmio(g_vblk, ring, abi::pci_bar_va(pinfo, 0), blk_dma_va_base());
-    } else if (abi::pci_bar_port(pinfo, 0) != 0) {
-        ok = init_pci_io(g_vblk, ring, abi::pci_bar_port(pinfo, 0), blk_dma_va_base());
-    }
-    if (!ok) return nullptr;
-    bind_ops(g_vblk, ring, pinfo.irq);
-    return &g_vblk.base;
+    const uintptr_t mmio_va = abi::pci_bar_va(pinfo, 0);
+    const uint16_t port = abi::pci_bar_port(pinfo, 0);
+    if (!cap_va && !mmio_va && !port) return nullptr;
+    usr::init_heap(&ring);
+    auto* d = usr::make<VirtioBlkDev>();
+    if (!d) return nullptr;
+    const bool ok = cap_va ? init_pci_modern(*d, ring, pinfo, cap_va)
+                  : mmio_va ? init_pci_mmio(*d, ring, pinfo, mmio_va) : init_pci_io(*d, ring, pinfo, port);
+    return finish(d, ring, pinfo.irq, ok);
 }
 
 } // namespace blk

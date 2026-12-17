@@ -16,6 +16,7 @@
 #define sys_ring_enter host_sys_ring_enter // the system call of the host is not ours
 #include "abi/syscall.h"
 #undef sys_ring_enter
+#include "abi/pci.h"
 #include "abi/ring.h"
 
 namespace fake {
@@ -25,6 +26,8 @@ inline std::function<void()> device;       // looks at its registers and memory,
 inline bool irq_pending = false;           // set by the device
 inline bool irq_works = true;
 inline uint64_t sleep_until = 0;
+inline bool dma_on = false;                // the driver has asked for DMA
+inline uint64_t dma_bytes = 0; // allocated and not freed
 inline uint32_t working = 0;               // calls of usr::still_working()
 inline std::string log;
 
@@ -55,6 +58,7 @@ inline int32_t call(const abi::Sqe& q) {
     switch (static_cast<abi::OpCode>(q.opcode)) {
     case abi::OpCode::kYield: pass(5); return 0;
     case abi::OpCode::kIrqClaim: return 0;
+    case abi::OpCode::kDevMap: return q.op_flags == abi::kDevMapPciDmaOn ? (dma_on = true, 0) : abi::kErrInval;
     case abi::OpCode::kSleep: return timed(q.op_flags, false);
     case abi::OpCode::kIrqWait: return timed(q.op_flags, true);
     case abi::OpCode::kIpcReply: ++working; return 0;
@@ -63,11 +67,14 @@ inline int32_t call(const abi::Sqe& q) {
     case abi::OpCode::kRead: return snprintf(at, q.len, "uptime_ms=0 ticks=0 us=%llu", static_cast<unsigned long long>(now_us));
     case abi::OpCode::kWrite: log.append(at, q.len); return static_cast<int32_t>(q.len);
     case abi::OpCode::kDmaAlloc: {
-        void* p = mmap(at, (q.len + 4095u) & ~4095u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        void* p = mmap(at, (q.len + 4095u) & ~4095u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | (at ? MAP_FIXED : 0), -1, 0);
         if (p == MAP_FAILED) return abi::kErrNoMem;
+        if (!at) *reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(q.aux[1])) = reinterpret_cast<uintptr_t>(p);
+        dma_bytes += q.len;
         *reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(q.aux[0])) = reinterpret_cast<uintptr_t>(p);
         return 0;
     }
+    case abi::OpCode::kUnmap: dma_bytes -= q.len; return munmap(at, q.len) ? abi::kErrInval : 0;
     default: fprintf(stderr, "unexpected call %u\n", static_cast<unsigned>(q.opcode)); abort();
     }
 }

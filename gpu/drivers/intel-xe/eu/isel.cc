@@ -92,7 +92,7 @@ VInst& Isel::push(VInst v) {
         return o;
     };
     auto put = [&](uint32_t k, Opnd o) { i.src[k] = o.r, v.vs[k] = o.v; };
-    if (two && i.src[0].is_imm()) {
+    if (two && i.src[0].is_imm() && i.src[0].type != Type::kDF) { // lower_constants() takes those, too
         if (!i.src[1].is_imm() && commutative(i)) {
             const Opnd x = take(0), y = take(1);
             put(0, y), put(1, x);
@@ -157,7 +157,7 @@ void Isel::plan_scratch() {
     for (const S::TempArray& a : m.arrays) {
         ScratchArray x{a.first, a.len, 0, 0, 0};
         for (const S::Inst& in : m.code)
-            if (in.dst.file == S::File::kTemp && array_of(in.dst.index) == &a) x.mask |= in.dst.mask & S::kMaskAll;
+            if (in.dst.file == S::File::kTemp && array_of(in.dst.index) == &a) x.mask |= written(in);
         const uint32_t n = static_cast<uint32_t>(__builtin_popcount(x.mask));
         x.comps = static_cast<uint8_t>(n == 3 ? 4 : n); // power of two strides
         used += x.len * x.comps;
@@ -280,6 +280,7 @@ Opnd Isel::fetch_raw(const S::Src& s, uint32_t comp) {
     case S::File::kTemp:
         if (const ScratchArray* a = scratch_array(s.index)) return scratch_read(*a, s, c);
         if (s.rel != S::kNoRel) return array_read(s, c);
+        if (dbl_lives(s.index, c / 2)) return dbl_dword(dbl_home(s.index * 2 + c / 2), c % 2, vtmp(Type::kUD));
         return vreg(temp_v(s.index, c), Type::kUD);
     case S::File::kOutput: return m.stage == S::Stage::kTessCtrl ? hs_output(s, c) : vreg(out_v(s.index, c), Type::kUD);
     case S::File::kInput: return S::vertex_arrays(m.stage) ? gs_input(s, c) : input(s.index, c);
@@ -350,6 +351,7 @@ Opnd Isel::dst_comp(const S::Dst& d, uint32_t c) {
 
 void Isel::store(const S::Dst& d, uint32_t c, Opnd v) {
     if (in_memory(d)) array_write(d, c, v);
+    else if (d.file == S::File::kTemp && dbl_lives(d.index, c / 2)) dbl_put(dbl_home(d.index * 2 + c / 2), c % 2, v, false);
     else emit(Op::kMov, dst_comp(d, c), typed(v, Type::kUD));
 }
 
@@ -793,6 +795,7 @@ void Isel::inst(const S::Inst& in) {
     }
     if (oi.cls == S::OpClass::kTex) return tex(in);
     if (S::is_interp(in.op)) return interpolate(in);
+    if (fp.on && S::is_double(in.op)) return dbl_op(in);
 
     if (in.op == S::Op::kVoteAny) {
         const Opnd r = vote(in);
@@ -803,7 +806,8 @@ void Isel::inst(const S::Inst& in) {
 
     uint8_t mask = in.dst.mask & S::kMaskAll;
     const bool dp = in.op == S::Op::kDp2 || in.op == S::Op::kDp3 || in.op == S::Op::kDp4;
-    const bool via_tmp = in_memory(in.dst) || overlaps(in);
+    const bool packed = in.dst.file == S::File::kTemp && (dbl_lives(in.dst.index, 0) || dbl_lives(in.dst.index, 1));
+    const bool via_tmp = in_memory(in.dst) || packed || overlaps(in);
     Opnd res[4];
     if (dp) {
         const uint32_t nc = in.op == S::Op::kDp2 ? 2 : in.op == S::Op::kDp3 ? 3 : 4;
@@ -874,6 +878,8 @@ const char* Isel::run() {
     if (const char* e = plan_constants()) return e;
     if (const char* e = prologue()) return e;
     plan_scratch();
+    fp.on = S::double_ops(m) && g.has(Type::kDF);
+    if (fp.on && (!fp.held.resize((size_t{nt} + m.inputs.size()) * 2) || !dbl_plan())) return "out of memory";
     if (err) return err;
     // outputs start at 0 like the IR defines
     const bool control = m.stage == S::Stage::kTessCtrl; // whose outputs are in the URB
@@ -894,9 +900,12 @@ const char* Isel::run() {
         if (err) break;
         if (g.verx10 < 70 && in.op == S::Op::kEmit && in.unit == static_cast<uint8_t>(Gs6::kTail)) returned = false;
         if (returned) continue;
-        inst(in);
+        if (fp.on) dbl_flow(in);
+        fp.on && !S::is_double(in.op) ? dbl_other(in) : inst(in);
         note_words(in);
-        if (control && in.dst.file == S::File::kOutput && !err) hs_store(in.dst);
+        S::Dst d = in.dst;
+        d.mask = written(in);
+        if (control && d.file == S::File::kOutput && !err) hs_store(d);
     }
     if (err) return err;
     if (!flow.empty()) return "unbalanced control flow";
