@@ -541,7 +541,12 @@ void emit_pixel(Device& d, Batch& b, const DrawSetup& s, const StageState& st) {
     T3DSTATE_WM x;
     x.StatisticsEnable = s.statistics;
     x.KernelStartPointer0 = s.fs->ksp, x.BindingTableEntryCount = st.nbt, x.SamplerCount = sampler_count(st.nsamp);
-    x._8PixelDispatchEnable = true, x.DispatchGRFStartRegisterForConstantSetupData0 = fs.grf_start;
+    // Sample masks need SIMD16 and depth that for pixels, so a program with both runs for samples
+    const bool by_sample = s.samples > 1 && (fs.per_sample || (fs.sample_mask && fs.writes_depth));
+    const bool wide = fs.simd == 16 || (by_sample && fs.simd16); // samples have one kernel, as has SIMD16 alone
+    x._8PixelDispatchEnable = !wide, x._16PixelDispatchEnable = wide;
+    x.DispatchGRFStartRegisterForConstantSetupData0 = wide && fs.simd16 ? fs.grf_start16 : fs.grf_start;
+    if (wide) x.KernelStartPointer0 = s.fs->ksp + fs.simd16;
     if (fs.simd16) { // beside SIMD8 the 16 pixel kernel is number 2
         x._16PixelDispatchEnable = true, x.KernelStartPointer2 = s.fs->ksp + fs.simd16;
         x.DispatchGRFStartRegisterForConstantSetupData2 = fs.grf_start16;
@@ -554,12 +559,15 @@ void emit_pixel(Device& d, Batch& b, const DrawSetup& s, const StageState& st) {
     x.LineAntialiasingRegionWidth = T3DSTATE_WM::_10pixels, x.LineEndCapAntialiasingRegionWidth = T3DSTATE_WM::_05pixels;
     x.LineStippleEnable = s.rs.flags & abi::kPipeRsLineStipple, x.PolygonStippleEnable = s.rs.flags & abi::kPipeRsPolyStipple;
     x.PixelShaderUsesSourceDepth = fs.src_depth, x.PixelShaderUsesSourceW = fs.src_w, x.PixelShaderComputedDepth = fs.writes_depth;
-    x.PixelShaderKillsPixel = fs.kills || a2c;
+    if (fs.pos_offset) x.PositionXYOffsetSelect = T3DSTATE_WM::POSOFFSET_SAMPLE;
+    if (fs.per_sample) x.PositionZWInterpolationMode = T3DSTATE_WM::INTERP_SAMPLE;
+    x.oMaskPresenttoRenderTarget = fs.sample_mask;
+    x.PixelShaderKillsPixel = fs.kills || a2c || fs.sample_mask;
     x.ThreadDispatchEnable = writable || fs.writes_depth || x.PixelShaderKillsPixel;
     x.DualSourceBlendEnable = fs.dual_source && s.nrt && s.blend[0].enable && s.blend[0].dual_source();
     if (s.samples > 1) {
         if (s.rs.flags & abi::kPipeRsMultisample) x.MultisampleRasterizationMode = T3DSTATE_WM::MSRASTMODE_ON_PATTERN;
-        x.MultisampleDispatchMode = T3DSTATE_WM::MSDISPMODE_PERPIXEL;
+        x.MultisampleDispatchMode = by_sample ? T3DSTATE_WM::MSDISPMODE_PERSAMPLE : T3DSTATE_WM::MSDISPMODE_PERPIXEL;
     }
     put_cmd(b, x);
 }

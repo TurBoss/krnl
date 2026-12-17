@@ -12,11 +12,6 @@ the table of names in V1P1. The text covers several generations: marks like [Dev
 
 | Feature | What for | Reference |
 |---|---|---|
-4.3 |
-| Cull distances | GL 4.5, Vulkan `shaderCullDistance` | V2P1 5.3.1.1 |
-| 16 viewports and scissors, layer and viewport index of every vertex stage | GL 4.1, 4.3, Vulkan `multiViewport` | V2P1 1.5, 5.3.1.2, 6.4.2, 6.4.3 |
-| RGB32 texels, R11G11B10F vertices, mirror once | GL 4.0, 4.4 | V4P1 2.11.2.1.3, 2.11.3.1.1 |
-| A run of the pixel shader for each sample, sample masks | GL 4.0, Vulkan `sampleRateShading` | V2P1 7.4.1, 7.2.1.1 |
 | Pipeline statistics | GL 4.6, Vulkan `pipelineStatisticsQuery` | V2P1 1.6.7 |
 | Constants pushed straight from GPU memory | no pull messages | V2P1, `3DSTATE_CONSTANT_*` |
 | Hierarchical depth, separate stencil, fast depth clear | speed | V2P1 7.5.3 to 7.5.5 |
@@ -47,6 +42,9 @@ the table of names in V1P1. The text covers several generations: marks like [Dev
 | Conservative rasterization | not in the manual |
 | 3D and media work at the same time | V2P2 1.1 |
 
+Cube map arrays, cull distances, 16 viewports, mirrored clamp, RGB32 texel buffers, R11G11B10F vertices, the offset clamp and sample
+shading were tested on the host only so far, not on a GPU of this generation.
+
 ## Rules and errata the driver follows
 
 | Rule | Reference | Where |
@@ -56,6 +54,14 @@ the table of names in V1P1. The text covers several generations: marks like [Dev
 | Before the VS takes URB space of the GS: a split without GS entries and a dummy draw | V2P1 1.4.7 | `emit_gs_fence()` |
 | After the graphics voltage was 0 (power up, S3, S4), before all other draws: one point with a null target and a depth test that always passes (BK83, BJ84) | V2P1 chapter 8 | `power_up60()`, sent by `request_batch()` |
 | No 3D texture border in R, see below | V4P1 2.11.3.1.1 | not handled |
+| One kernel when the program runs for samples; with a mask only 16 lanes; with computed depth of pixels only 8 | V2P1 7.7.1, V4P1 3.9.9.2.1 | `emit_pixel()`, `compile_fragment()` |
+
+**Sample shading.** With MSDISPMODE_PERSAMPLE a thread of 16 lanes has the four samples of one subspan, one of 8 lanes two of them from the
+Starting Sample Pair Index in R0.0 on (V2P1 7.7.2.2, 7.7.3.1). Where depth and a mask are both written, the two rules for the message
+exclude each other for pixels, so the program runs for samples, also when nobody asked for that. The payload has the coverage of a
+pixel only as the lit slots of its samples (R1.7), so reading the mask asks for runs for samples, too. A second colour for
+blending needs messages of 8 lanes: programs that write it together with a mask are refused. Without a pixel interpolator, values at other places
+of a pixel come from the barycentrics: divided by W they are linear in the window, so the differences within the subspan give them at any offset.
 
 **Border colour of 3D textures.** With `TEXCOORDMODE_CLAMP_BORDER` for the third coordinate, samples outside the map "will clamp to 0
 instead of boarder color". No other address mode has a border, so the sampler state has no way around it, and the manual names none.
@@ -75,7 +81,7 @@ Black borders with alpha 0 are right in any case.
 | Buffer textures | pitch up to 2048 bytes, 1 to 2^27 entries | offered | none |
 | Multisampling | 1 or 4; not above 64 bpp, not BC or YCRCB; tiled only | same | none |
 | Filters | nearest, linear, anisotropic 2 to 16 (not 3D), mono; LOD bias S4.6, LOD [0,13] | 16x | none |
-| Wrap modes | wrap, mirror, clamp, cube, border, mirror once | mirror once is in the ABI and driver, not in GL or VK | **missing in the API** |
+| Wrap modes | wrap, mirror, clamp, cube, border, mirror once | offered | none |
 | Shadow comparison | 8 functions | offered | none |
 | Samplers per stage | index U4, so 16; header pointer "Ignored" on DevSNB | 16 units | none |
 | Textures per stage | binding table index 0 to 255 | 16, coupled to samplers | more textures than samplers possible |
@@ -98,13 +104,13 @@ Black borders with alpha 0 are right in any case.
 | Format | Manual | Driver |
 |---|---|---|
 | RGBA32F; RGBA32I/UI | S F RT B VB SO; S RT VB SO | same |
-| RGB32F; RGB32I/UI | S F VB SO; S VB SO | vertex only: **sampling missing** |
+| RGB32F; RGB32I/UI | S F VB SO; S VB SO | vertices and texel buffers |
 | RGBA16 UNORM/SNORM/F; I/UI | S F RT B VB; S RT VB | same |
 | RG32F, R32F; their integers | all; S RT VB SO | same |
 | RGBA8, BGRA8, sRGB | S F RT B | same |
 | RGB10A2; RGB10A2UI | S F RT B VB; S RT VB | same |
 | RGB10 SNORM A2 | S F VB | not offered |
-| R11G11B10F | S F RT B VB | texture and target: **vertex missing** |
+| R11G11B10F | S F RT B VB | same |
 | BGR10A2 | S F RT B | not offered |
 | RGB9E5 | S F | same |
 | L, I, A, LA 8/16/32 | S F, partly shadow | not used, swizzled in the shader |
@@ -118,16 +124,16 @@ Black borders with alpha 0 are right in any case.
 
 | Feature | Manual | Driver | Gap |
 |---|---|---|---|
-| Viewports | CLIP, SF, CC viewports and scissors are arrays of up to 16 (5.3.1.2, 6.4.2, 6.4.3, ch. 8); index in the VUE header, "one of a possible 16 sets" | one | **missing** |
-| Layer and viewport without GS | header DW1 and DW2; "The GS unit (even if disabled) will read back this value for all vertices exiting the GS stage" | gated by multi_viewport | **missing** |
-| Cull distance | 5.3.1.1: "User Clip Distance Cull Test Enable Bitmask ... DX10 allows simultaneous use of ClipDistance and Cull Distance test of up to 8 distances" | clip only | **missing** |
+| Viewports | CLIP, SF, CC viewports and scissors are arrays of up to 16 (5.3.1.2, 6.4.2, 6.4.3, ch. 8); index in the VUE header, "one of a possible 16 sets" | same | none |
+| Layer and viewport without GS | header DW1 and DW2; "The GS unit (even if disabled) will read back this value for all vertices exiting the GS stage" | offered | none |
+| Cull distance | 5.3.1.1: "User Clip Distance Cull Test Enable Bitmask ... DX10 allows simultaneous use of ClipDistance and Cull Distance test of up to 8 distances" | offered | none |
 | Provoking vertex | selectable in CLIP and SF | offered | none |
 | Lines, points | line width U3.7, to 7.99; points 0.125 to 255.875; stipple, last pixel | offered | none |
 | Fill modes | solid, wireframe, point for each face | offered | none |
-| Depth offset clamp | Global Depth Offset Clamp in 3DSTATE_SF | VK yes, GL no | **GL extension missing** |
+| Depth offset clamp | Global Depth Offset Clamp in 3DSTATE_SF | offered | none |
 | Conservative rasterization | no hit in the whole volume | no | none |
-| Sample shading | MSDISPMODE_PERSAMPLE; table in 7.4.1 lists one run per sample; Starting Sample Pair Index, sample barycentrics, position offset | compiler returns "sample shading on this hardware generation" | **missing** |
-| Sample mask in and out | 3DSTATE_SAMPLE_MASK (4 bits); oMask, "Errata [DevSNB+]: When Pixel Shader outputs oMask, this message type is not supported: SIMD8" | fixed mask yes, gl_SampleMask no | **missing**, 16 lanes only |
+| Sample shading | MSDISPMODE_PERSAMPLE; table in 7.4.1 lists one run per sample; Starting Sample Pair Index, sample barycentrics, position offset | offered, see above | none |
+| Sample mask in and out | 3DSTATE_SAMPLE_MASK (4 bits); oMask, "Errata [DevSNB+]: When Pixel Shader outputs oMask, this message type is not supported: SIMD8" | offered, 16 lanes only | none |
 | Sample positions | programmable in U0.4 for each sample, 3DSTATE_MULTISAMPLE | fixed table | GL_ARB_sample_locations possible in part [inference] |
 | Alpha to coverage and to one, dithering | 8.1.1 | offered | none |
 | Alpha test | in the colour calculator | done in the shader | works; native possible |
@@ -248,7 +254,8 @@ which the ring starts after a flush. The same serves indirect draws, whose comma
 1. Surface pitch: field U17 in bytes minus one (128 KB), text "[0, 524287] -> 512KB" (V4P1 2.11.2.1.1).
 2. sample_d with comparison is described but has no opcode (V4P1 2.12).
 3. Separate stencil is Tile Y in V2P1 7.5.4.1 and W-major in V1P2 4.5.2.1.
-4. Pixel shaders with oDepth must use SIMD8 messages, with oMask must not: both together are not covered (V4P1 3.9.9.2.1).
+4. Pixel shaders with oDepth must use SIMD8 messages, with oMask must not (V4P1 3.9.9.2.1). Only the first rule is limited to
+   runs for pixels, so both together are possible in runs for samples [inference].
 5. Render target writes from threads not started by the 3D pipeline: allowed in one place, excluded in another (V4P1 3.9.9).
 6. PrimitiveID of quads: table 2.5.13 gives one for each quad, our measurement counts triangles.
 7. The opcode table of V4P2 lists `dim` with a double immediate, but no such type exists.
