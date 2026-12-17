@@ -520,6 +520,8 @@ constexpr uint32_t kPipeFeat2Tessellation = 1u << 6; // control and evaluation s
 constexpr uint32_t kPipeFeat2FragmentStores = 1u << 7; // fragment shaders, with Module::early_depth deciding their tests
 constexpr uint32_t kPipeFeat2VertexStores = 1u << 8;   // vertex, control, evaluation and geometry shaders
 constexpr uint32_t kPipeFeat2MirrorClamp = 1u << 11; // PipeWrap::kMirrorClampToEdge; 9 and 10 are taken
+// Math operations keep the error limits of GL_ARB_shader_precision: kDiv 2.5 ulp, kRsq 2, kSqrt, kExp2 and kLog2 3, kPow 16
+constexpr uint32_t kPipeFeat2ShaderPrecision = 1u << 12;
 
 // Limits of the executing backend; 0 = no fixed limit. Point size and line width are f32 bits.
 struct PipeCaps {

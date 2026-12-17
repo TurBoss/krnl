@@ -84,7 +84,8 @@ using gpu::core::util::ScreenTri;
 constexpr size_t kMatrixStackDepth = 32;
 // ARB_vertex_program matrices GL_MATRIXi_ARB and their stack depth
 constexpr uint32_t kMaxProgramMatrices = 8, kProgMatrixStackDepth = 8;
-constexpr size_t kMaxTexUnits      = 80; // storage, image_units() is the limit; fixed function uses the first kMaxFfUnits
+constexpr size_t kMaxTexUnits      = 96; // storage, image_units() is the limit; fixed function uses the first kMaxFfUnits
+constexpr size_t kMapAlign         = 64; // GL_MIN_MAP_BUFFER_ALIGNMENT
 constexpr size_t kMaxStageTexUnits = 32; // limit of the pipe applies, GL_MAX_(VERTEX_)TEXTURE_IMAGE_UNITS
 constexpr size_t kMaxFfUnits       = 4;
 constexpr size_t kMaxTexCoords     = 8; // GL_MAX_TEXTURE_COORDS: units with coordinates and texture matrices
@@ -109,7 +110,7 @@ constexpr size_t kDlBlockOps       = 128;
 
 struct GlBuffer {
     bool     allocated;
-    uint8_t* ptr;
+    uint8_t* ptr; // from buffer_alloc
     size_t   size;
     size_t   cap;
     GLenum   usage;
@@ -126,6 +127,8 @@ struct GlBuffer {
     // A mapping that keeps the buffer from being used otherwise
     bool locked() const { return mapped && !(map_access & GL_MAP_PERSISTENT_BIT); }
 };
+uint8_t* buffer_alloc(size_t bytes); // at a multiple of kMapAlign
+void buffer_release(uint8_t* p);
 
 // Fence sync object (ARB_sync): server query kSyncQuery + index
 struct GlSync {
@@ -855,6 +858,7 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     uint32_t          bound_pipeline;
     DynArray<GlSync> syncs;  // fences, the GLsync of entry i is i + 1
     bool      core;          // core profile: fixed function and the other removed features do not exist
+    bool      no_error;      // created with GL_CONTEXT_FLAG_NO_ERROR_BIT
     bool      fwd_compat;    // created with the forward-compatible flag
     bool      debug_ctx, debug_output; // created as debug context, GL_DEBUG_OUTPUT
     struct DebugState* debug; // gl_debug.cc, with the first use

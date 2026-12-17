@@ -48,6 +48,11 @@ libGL offers an extension when the caps have what it needs, and nothing has to b
 | ARB_tessellation_shader | `kPipeFeat2Tessellation`, geometry shaders; blocks, counters and images in both stages with `kPipeFeat2VertexStores` |
 | ARB_gpu_shader5 | `max_vertex_streams` of 4, stream output, `kPipeFeat2SampleShading`, `max_gather_comps` of 4; the IR's `kInterp*` operations |
 | ARB_shader_subroutine | geometry shaders (GLSL 1.50), nothing else |
+| ARB_conditional_render_inverted | occlusion queries: libGL decides from the result |
+| ARB_map_buffer_alignment | nothing: buffer contents start at a multiple of 64 bytes |
+| KHR_context_flush_control | nothing: there is one context, whose end submits its commands |
+| KHR_no_error | nothing: `glContextNoError()` asks for such a context, whose `glGetError` reports only a lack of memory |
+| ARB_shader_precision | `kPipeFeat2ShaderPrecision` |
 | ARB_compute_shader | the same as for images, `kPipeFeatCompute`, 1024 invocations, 32 KiB of shared memory, more than 8 storage buffers, 8 images |
 
 Subroutines never reach a driver. The GLSL compiler makes a function of each subroutine type that compares the index in
@@ -63,12 +68,17 @@ of each version is there as extensions, where the caps have what they need:
 | Version | Missing |
 |---|---|
 | 4.0 | ARB_gpu_shader_fp64 |
-| 4.1 | ARB_vertex_attrib_64bit, a check of the precision that ARB_shader_precision asks for |
-| 4.2 | ARB_map_buffer_alignment |
-| 4.3 | ARB_ES3_compatibility (ETC2 and EAC formats, conservative occlusion queries, fixed restart index), 96 combined texture units (80 now) |
+| 4.1 | ARB_vertex_attrib_64bit, ARB_shader_precision on hardware |
+| 4.3 | ARB_ES3_compatibility (ETC2 and EAC formats, conservative occlusion queries, fixed restart index) |
 | 4.4 | `#version 440` and later |
-| 4.5 | ARB_ES3_1_compatibility, ARB_conditional_render_inverted, KHR_context_flush_control, ARB_derivative_control, ARB_shader_texture_image_samples, ARB_texture_barrier |
-| 4.6 | ARB_indirect_parameters, ARB_pipeline_statistics_query, ARB_shader_group_vote, ARB_gl_spirv, ARB_spirv_extensions, ARB_transform_feedback_overflow_query, KHR_no_error |
+| 4.5 | ARB_ES3_1_compatibility, ARB_derivative_control, ARB_shader_texture_image_samples, ARB_texture_barrier |
+| 4.6 | ARB_indirect_parameters, ARB_pipeline_statistics_query, ARB_shader_group_vote, ARB_gl_spirv, ARB_spirv_extensions, ARB_transform_feedback_overflow_query |
+
+`kPipeFeat2ShaderPrecision` promises the error limits of ARB_shader_precision: 2.5 ulp for a division, 2 for an inverse
+square root, 3 for a square root, exponent and logarithm, 16 for a power. The software pipe has it: at most 1.5 ulp for
+the inverse square root and half an ulp for the others, measured against extended precision. No hardware driver has the
+bit. They build a power as `exp2(y * log2(x))` from single precision steps, where half an ulp of a product near 100 is
+already an error of 22 to 44 ulp in the result, and the manuals at hand give no limits for the functions of Intel and NVIDIA.
 
 Doubles are the one large part of OpenGL 4.0: types, uniforms, varyings and built-in functions in the compiler, 64-bit
 operations in the IR and in every backend. Mesa lists DG1 without 64-bit floats and integers and builds doubles from 32-bit

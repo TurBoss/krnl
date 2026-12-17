@@ -523,6 +523,11 @@ void glPatchParameterfv(GLenum pname, const GLfloat *values);
 #define GL_QUERY_NO_WAIT              0x8E14u
 #define GL_QUERY_BY_REGION_WAIT       0x8E15u
 #define GL_QUERY_BY_REGION_NO_WAIT    0x8E16u
+// GL_ARB_conditional_render_inverted
+#define GL_QUERY_WAIT_INVERTED              0x8E17u
+#define GL_QUERY_NO_WAIT_INVERTED           0x8E18u
+#define GL_QUERY_BY_REGION_WAIT_INVERTED    0x8E19u
+#define GL_QUERY_BY_REGION_NO_WAIT_INVERTED 0x8E1Au
 #define GL_SAMPLE_BUFFERS             0x80A8u
 #define GL_SAMPLES                    0x80A9u
 #define GL_TEXTURE_1D                 0x0DE0u
@@ -558,6 +563,7 @@ void        glWindowAlpha(GLboolean alpha);
 // has less. Contexts without a request are of the highest compatibility version.
 void        glContextAttribs(GLint major, GLint minor, GLboolean core, GLboolean forward);
 void        glContextDebug(GLboolean on); // the next context is a debug context
+void        glContextNoError(GLboolean on); // its errors are undefined behaviour; not together with debug or robustness
 // The next context has robust buffer access, or is lost with a GPU reset (GL_LOSE_CONTEXT_ON_RESET, which makes
 // glGetGraphicsResetStatus report it)
 void        glContextRobustness(GLboolean access, GLboolean lose_on_reset);
@@ -3421,6 +3427,14 @@ GLuint glGetDebugMessageLogARB(GLuint count, GLsizei bufSize, GLenum *sources, G
 #define GL_NO_RESET_NOTIFICATION               0x8261
 #define GL_CONTEXT_ROBUST_ACCESS               0x90F3
 #define GL_CONTEXT_FLAG_ROBUST_ACCESS_BIT      0x00000004
+// GL_KHR_no_error
+#define GL_CONTEXT_FLAG_NO_ERROR_BIT           0x00000008
+#define GL_CONTEXT_FLAG_NO_ERROR_BIT_KHR       0x00000008
+// GL_KHR_context_flush_control
+#define GL_CONTEXT_RELEASE_BEHAVIOR            0x82FB
+#define GL_CONTEXT_RELEASE_BEHAVIOR_FLUSH      0x82FC
+// GL_ARB_map_buffer_alignment
+#define GL_MIN_MAP_BUFFER_ALIGNMENT            0x90BC
 GLenum glGetGraphicsResetStatus(void);
 void glReadnPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, GLsizei bufSize, GLvoid *data);
 void glGetnUniformfv(GLuint program, GLint location, GLsizei bufSize, GLfloat *params);

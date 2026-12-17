@@ -10,7 +10,7 @@ namespace {
 
 // Requirements besides the programmable pipeline (kGlsl)
 enum Need : uint8_t { kNone, kGlsl, kCube, kQuery, kNpot, kShadow, kTex3d, kInstancing, kIndepBlend, kIndepEnable, kDualSrc, kDepthClamp, kDepthFloat, kColorFloat, kSrgb, kPackedFloat, kTexArray,
-                      kInteger, kXfb, kTexLod, kRgtc, kSamples, kNormWide, kTexMs, kCubeFaces, kTexBuffer, kTimer, kCompat, kGather, kCubeArray, kRgb10Ui, kAniso, kImgRaw, kImgCopy, kTexView, kEnhanced, kDrawParams, kSampleShading, kViewports, kVertexLayer, kVertexView, kBptc, kCull, kStencilTex, kNoAttach, kSsbo, kCounters, kImages, kCompute, kTess, kGpuShader5, kSubroutine, kMirrorClamp, kTexBufferRgb };
+                      kInteger, kXfb, kTexLod, kRgtc, kSamples, kNormWide, kTexMs, kCubeFaces, kTexBuffer, kTimer, kCompat, kGather, kCubeArray, kRgb10Ui, kAniso, kImgRaw, kImgCopy, kTexView, kEnhanced, kDrawParams, kSampleShading, kViewports, kVertexLayer, kVertexView, kBptc, kCull, kStencilTex, kNoAttach, kSsbo, kCounters, kImages, kCompute, kTess, kGpuShader5, kSubroutine, kMirrorClamp, kTexBufferRgb, kPrecision };
 
 struct Ext {
     const char* name;
@@ -27,6 +27,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_texture_env_add", kNone, true},
     {"GL_EXT_texture_env_add", kNone, true},
     {"GL_ARB_copy_buffer", kNone},
+    {"GL_ARB_map_buffer_alignment", kNone},
     {"GL_ARB_map_buffer_range", kNone},
     {"GL_ARB_pixel_buffer_object", kNone},
     {"GL_ARB_texture_env_combine", kNone, true},
@@ -62,6 +63,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_color_buffer_float", kColorFloat},
     {"GL_ARB_compatibility", kCompat},
     {"GL_ARB_compressed_texture_pixel_storage", kGlsl},
+    {"GL_ARB_conditional_render_inverted", kQuery},
     {"GL_ARB_conservative_depth", kInteger},
     {"GL_AMD_conservative_depth", kInteger},
     {"GL_ARB_copy_image", kImgCopy},
@@ -69,6 +71,8 @@ constexpr Ext kExts[] = {
     {"GL_KHR_robustness", kGlsl},
     {"GL_ARB_robustness", kGlsl},
     {"GL_KHR_debug", kNone},
+    {"GL_KHR_context_flush_control", kNone},
+    {"GL_KHR_no_error", kNone},
     {"GL_ARB_debug_output", kNone},
     {"GL_ARB_depth_buffer_float", kDepthFloat},
     {"GL_ARB_depth_clamp", kDepthClamp},
@@ -125,6 +129,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_shader_atomic_counters", kCounters},
     {"GL_ARB_shader_image_load_store", kImages},
     {"GL_ARB_shader_image_size", kImages},
+    {"GL_ARB_shader_precision", kPrecision},
     {"GL_ARB_shader_storage_buffer_object", kSsbo},
     {"GL_ARB_shader_bit_encoding", kInteger},
     {"GL_ARB_shading_language_420pack", kInteger},
@@ -244,6 +249,7 @@ bool has(Need n) {
     case kTess: return tess_ok();
     case kGpuShader5: return gs5_ok();
     case kSubroutine: return subroutine_ok();
+    case kPrecision: return g.pipe_caps.features2 & abi::kPipeFeat2ShaderPrecision;
     case kMirrorClamp: return mirror_clamp_ok();
     case kTexBufferRgb: return tex_buffer_rgb_ok();
     case kVertexLayer: return vertex_layer_ok();

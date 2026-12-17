@@ -19,7 +19,7 @@ DlBlock* g_dl_free = nullptr;
 void set_err(GLenum e, const char* where) {
     GlContext& g = ctx();
     if (g.lost) e = GL_CONTEXT_LOST;
-    if (g.last_error == GL_NO_ERROR) g.last_error = e;
+    if (g.last_error == GL_NO_ERROR || (g.no_error && e == GL_OUT_OF_MEMORY)) g.last_error = e;
     if (g.debug_output) debug_error(e, where);
 }
 
@@ -1109,10 +1109,11 @@ GLboolean glCreateContextWithBuffering(GLboolean double_buffer) { return glCreat
 namespace {
 bool g_win_alpha = true;
 struct { GLint version; bool core, forward; } g_attribs{}; // of the next context
-bool g_debug = false, g_robust = false, g_lose = false;
+bool g_debug = false, g_robust = false, g_lose = false, g_no_error = false;
 } // namespace
 
 void glContextDebug(GLboolean on) { g_debug = on != GL_FALSE; }
+void glContextNoError(GLboolean on) { g_no_error = on != GL_FALSE; }
 void glContextRobustness(GLboolean access, GLboolean lose_on_reset) { g_robust = access != GL_FALSE, g_lose = lose_on_reset != GL_FALSE; }
 
 static void set_gl_cap(GLenum cap, bool en, const char* where = __builtin_FUNCTION());
@@ -1304,7 +1305,8 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     if (g.debug_ctx) debug_enable(GL_DEBUG_OUTPUT, true);
     if ((g.caps & abi::kDrmCapPipe) != 0u) glsl_init();
     g.robust = g_robust, g.lose_on_reset = g_lose, g_robust = g_lose = false;
-    if ((g.robust && !has_glsl(g)) || (g.lose_on_reset && !robust_init())) {
+    g.no_error = g_no_error, g_no_error = false;
+    if ((g.no_error && (g.robust || g.debug_ctx)) || (g.robust && !has_glsl(g)) || (g.lose_on_reset && !robust_init())) {
         glDestroyContext();
         return false;
     }
@@ -1345,7 +1347,7 @@ void glDestroyContext() {
     fb_release_all();
     for (size_t i = 0; i < g.textures.count; ++i) close_bo(g.textures[i].gem_handle);
     for (GlTexture& t : g.def_tex) close_bo(t.gem_handle), t = {};
-    g.buffers.each([](uint32_t, GlBuffer& b) { usr::free(b.ptr), usr::free(b.seen); });
+    g.buffers.each([](uint32_t, GlBuffer& b) { buffer_release(b.ptr), usr::free(b.seen); });
     g.textures.release();
     g.buffers.release();
     g.buf_names.release();
@@ -2306,7 +2308,7 @@ GLenum glGetError() {
     if (ctx().in_begin) return set_err(GL_INVALID_OPERATION), GL_NO_ERROR;
     const GLenum e = ctx().last_error;
     ctx().last_error = GL_NO_ERROR;
-    return e;
+    return ctx().no_error && e != GL_OUT_OF_MEMORY ? GL_NO_ERROR : e;
 }
 
 // Largest texture and viewport edge: the programmable pipeline's limit, else the fixed-function BO limit.
@@ -2894,7 +2896,12 @@ void glGetIntegerv(GLenum pname, GLint* params) {
     } else if (pname == GL_CONTEXT_PROFILE_MASK && gl32()) {
         params[0] = static_cast<GLint>(g.core ? GL_CONTEXT_CORE_PROFILE_BIT : GL_CONTEXT_COMPATIBILITY_PROFILE_BIT);
     } else if (pname == GL_CONTEXT_FLAGS) {
-        params[0] = (g.fwd_compat ? GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT : 0) | (g.debug_ctx ? GL_CONTEXT_FLAG_DEBUG_BIT : 0) | (g.robust ? GL_CONTEXT_FLAG_ROBUST_ACCESS_BIT : 0);
+        params[0] = (g.fwd_compat ? GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT : 0) | (g.debug_ctx ? GL_CONTEXT_FLAG_DEBUG_BIT : 0) | (g.robust ? GL_CONTEXT_FLAG_ROBUST_ACCESS_BIT : 0) |
+                    (g.no_error ? GL_CONTEXT_FLAG_NO_ERROR_BIT : 0);
+    } else if (pname == GL_CONTEXT_RELEASE_BEHAVIOR) {
+        params[0] = GL_CONTEXT_RELEASE_BEHAVIOR_FLUSH;
+    } else if (pname == GL_MIN_MAP_BUFFER_ALIGNMENT) {
+        params[0] = static_cast<GLint>(kMapAlign);
     } else {
         set_err(GL_INVALID_ENUM);
     }
@@ -5392,15 +5399,15 @@ void buffer_data(uint32_t bid, GlBuffer& bo, ptrdiff_t size, const void* data, G
     bo.mapped = false, bo.map_access = 0, bo.map_off = bo.map_len = 0;
     const size_t sz = (static_cast<size_t>(size) + 15u) & ~size_t{15u};
     if (sz == 0u) {
-        if (bo.ptr) usr::free(bo.ptr);
+        buffer_release(bo.ptr);
         bo.ptr = nullptr; bo.size = 0u; bo.cap = 0u;
         glsl_buffer_changed(bid);
         return;
     }
     if (!bo.ptr || bo.cap < sz) {
-        uint8_t* np = static_cast<uint8_t*>(usr::malloc(sz));
+        uint8_t* np = buffer_alloc(sz);
         if (!np) { set_err(GL_OUT_OF_MEMORY); return; }
-        if (bo.ptr) usr::free(bo.ptr);
+        buffer_release(bo.ptr);
         bo.ptr = np;
         bo.cap = sz;
     }
@@ -5412,7 +5419,7 @@ void buffer_data(uint32_t bid, GlBuffer& bo, ptrdiff_t size, const void* data, G
     // Small buffers get their GPU memory with the first draw; large ones may not fit and report that here
     constexpr size_t kReserve = size_t{16} << 20;
     if (bo.size >= kReserve && !glsl_buffer_reserve(bid)) {
-        usr::free(bo.ptr);
+        buffer_release(bo.ptr);
         bo.ptr = nullptr, bo.size = bo.cap = 0u;
         glsl_buffer_changed(bid);
         set_err(GL_OUT_OF_MEMORY);
@@ -6246,7 +6253,9 @@ template <typename T> void query_get(GLuint id, GLenum pname, T* params, uint64_
 void glBeginConditionalRender(GLuint id, GLenum mode) {
     if (gl_compile([=] { glBeginConditionalRender(id, mode); })) return;
     GlContext& g = ctx();
-    if (mode < GL_QUERY_WAIT || mode > GL_QUERY_BY_REGION_NO_WAIT) return set_err(GL_INVALID_ENUM);
+    if (mode < GL_QUERY_WAIT || mode > GL_QUERY_BY_REGION_NO_WAIT_INVERTED) return set_err(GL_INVALID_ENUM);
+    const bool inverted = mode >= GL_QUERY_WAIT_INVERTED;
+    if (inverted) mode -= GL_QUERY_WAIT_INVERTED - GL_QUERY_WAIT;
     const GlQuery* q = find_query(g, id);
     if (g.cond_query) return set_err(GL_INVALID_OPERATION);
     if (!q || !q->created) return set_err(GL_INVALID_VALUE);
@@ -6256,7 +6265,7 @@ void glBeginConditionalRender(GLuint id, GLenum mode) {
     flush_tris();
     if (!wait && !query_value(id, GL_QUERY_RESULT_AVAILABLE, known)) return;
     if (known && !query_value(id, GL_QUERY_RESULT, samples)) return;
-    g.cond_query = id, g.cond_discard = known && !samples;
+    g.cond_query = id, g.cond_discard = known && (samples != 0u) == inverted;
 }
 
 void glEndConditionalRender() {
@@ -6365,11 +6374,28 @@ void glReadBuffer(GLenum mode) {
     }
 }
 
+// The word before the data is the address of the allocation
+uint8_t* glint::buffer_alloc(size_t bytes) {
+    constexpr size_t kHead = sizeof(void*) + kMapAlign - 1u;
+    if (bytes > ~size_t{0} - kHead) return nullptr;
+    auto* raw = static_cast<uint8_t*>(usr::malloc(bytes + kHead));
+    if (!raw) return nullptr;
+    auto* p = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(raw) + kHead) & ~uintptr_t{kMapAlign - 1u});
+    __builtin_memcpy(p - sizeof(void*), &raw, sizeof(void*));
+    return p;
+}
+
+void glint::buffer_release(uint8_t* p) {
+    void* raw = nullptr;
+    if (p) __builtin_memcpy(&raw, p - sizeof(void*), sizeof(void*));
+    usr::free(raw);
+}
+
 void glint::buffer_free(uint32_t id) {
     GlBuffer* b = find_buf(ctx(), id);
     if (!b) return;
     glsl_buffer_deleted(id);
-    usr::free(b->ptr), usr::free(b->seen);
+    buffer_release(b->ptr), usr::free(b->seen);
     *b = GlBuffer{};
     ctx().buf_names.remove(id);
 }
