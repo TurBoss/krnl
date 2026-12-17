@@ -9,6 +9,9 @@ import shutil
 import subprocess
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from llvm_roundtrip import disassemble  # noqa: E402
+
 MASK = 0xffffffff
 ALU = {
     "v_mov_b32": lambda x: x,
@@ -122,14 +125,8 @@ def main():
     mc = os.getenv("LLVM_MC") or shutil.which("llvm-mc") or "llvm-mc-19"
     for isa, cpu in enumerate(("gfx1010", "gfx1032", "gfx1100")):
         code = subprocess.check_output([sys.argv[1], str(isa)], text=True)
-        args = [mc, "-triple=amdgcn", "-mcpu=" + cpu, "-show-encoding"]
-        dis = subprocess.run(args + ["-disassemble"], input=code, text=True, capture_output=True, check=True)
-        assert not dis.stderr, dis.stderr
-        asm = subprocess.check_output(args, input=dis.stdout, text=True)
-        data = re.findall(r"encoding: \[(.*?)\]", asm)
-        assert [b for inst in data for b in inst.split(",")] == code.split()
         programs, prog, pc = [], {}, 0
-        for line in dis.stdout.splitlines():
+        for line in disassemble(mc, cpu, code).splitlines():
             if "encoding:" not in line:
                 continue
             text, encoding = line.split(";")

@@ -8,12 +8,15 @@ trap 'rm -rf "$tmp"' EXIT
 drv=gpu/drivers/amd-rdna
 "${CXX:-g++}" -std=c++20 -O2 -Wall -Wextra -Werror -Iinclude -Iuser -Igpu \
     "$drv"/rdna_cg.cc gpu/core/shader/ir.cc "$drv"/test/vertex_test.cc -o "$tmp/test"
-python3 - "$tmp/test" <<'PY'
+python3 - "$tmp/test" "$drv/test" <<'PY'
 import os
 import re
 import shutil
 import subprocess
 import sys
+
+sys.path.insert(0, sys.argv[2])
+from llvm_roundtrip import disassemble
 
 mc = os.getenv("LLVM_MC") or shutil.which("llvm-mc") or "llvm-mc-19"
 code = subprocess.check_output([sys.argv[1]], text=True)
@@ -21,12 +24,10 @@ shaders = code.split("0x00 0x00 0x81 0xbf\n")
 assert len(shaders) == 3 and not shaders[-1]
 for cpu, program in zip(("gfx1010", "gfx1032"), shaders):
     program += "0x00 0x00 0x81 0xbf\n"
-    args = [mc, "-triple=amdgcn", "-mcpu=" + cpu, "-show-encoding"]
-    dis = subprocess.run(args + ["-disassemble"], input=program, text=True, capture_output=True, check=True)
-    assert not dis.stderr, dis.stderr
-    asm = subprocess.check_output(args, input=dis.stdout, text=True)
-    assert [b for inst in re.findall(r"encoding: \[(.*?)\]", asm) for b in inst.split(",")] == program.split()
-    ops = [" ".join(line.split(";")[0].split()) for line in dis.stdout.splitlines() if "encoding:" in line]
+    dis = disassemble(mc, cpu, program)
+    # LLVM releases differ in the comma after an export target.
+    ops = [re.sub(r"^(exp \w+),", r"\1", " ".join(line.split(";")[0].split()))
+           for line in dis.splitlines() if "encoding:" in line]
     assert ops[0] == "s_mov_b32 s4, exec_lo"
     assert ops.count("v_mul_lo_u32 v11, v11, v0") == 2
     assert sum(op.startswith("v_cmp_ge_u32") and op.endswith(", v0") for op in ops) == 2
