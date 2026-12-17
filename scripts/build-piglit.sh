@@ -164,7 +164,7 @@ patch -s -p1 -o - "$PIGLIT_SRC/tests/util/piglit-framework-gl/piglit_glut_framew
 UTIL_C_SRCS=(
     "$PIGLIT_SRC/tests/util/piglit-log.c"
     "$PIGLIT_SRC/tests/util/piglit-util.c"
-    "$PIGLIT_SRC/tests/util/piglit-subprocess.c"
+    "$SCRIPT_DIR/piglit-spirv.c"
     "$PIGLIT_SRC/tests/util/fdo-bitmap.c"
     "$PIGLIT_SRC/tests/util/minmax-test.c"
     "$PIGLIT_SRC/tests/util/piglit-dispatch.c"
