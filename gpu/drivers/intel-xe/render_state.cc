@@ -76,29 +76,40 @@ void depth_count(Batch& b, uint64_t addr) {
     put_cmd(b, pc);
 }
 
-// Stores a 64-bit counter of the command streamer once the work before it is done (iris_query.c write_value)
-void store_counter(Batch& b, uint32_t reg, uint64_t addr) {
-    PIPE_CONTROL pc;
-    pc.CommandStreamerStallEnable = pc.StallAtPixelScoreboard = true;
-    put_cmd(b, pc);
+// Values before or after the draw. The registers are read once the draws before are done (iris_query.c write_value).
+void store_counts(Batch& b, const DrawSetup& s, bool end) {
+    bool done = false;
+    for (uint32_t k = 0; k < kCountKinds; ++k) {
+        const uint64_t addr = end ? s.count[k].end : s.count[k].begin;
+        if (!addr) continue;
+        if (k == kCountSamples) {
+            depth_count(b, addr);
+            continue;
+        }
+        if (!done) {
+            PIPE_CONTROL pc;
+            pc.CommandStreamerStallEnable = pc.StallAtPixelScoreboard = done = true;
+            put_cmd(b, pc);
+        }
+        store_counter(b, k, addr);
+    }
+}
+
+} // namespace
+
+// A 64-bit counter of the command streamer, by CountKind
+void store_counter(Batch& b, uint32_t kind, uint64_t addr) {
+    // only stream 0 reaches the clipper
+    const uint32_t reg = kind >= kCountStats       ? stat_register(kind)
+                         : kind == kCountGenerated ? reg::kClInvocationCount
+                         : kind < kCountWritten    ? reg::kSoPrimStorageNeeded0 + 8 * (kind - kCountGenerated)
+                                                   : reg::kSoNumPrimsWritten0 + 8 * (kind - kCountWritten);
     for (uint32_t k = 0; k < 8; k += 4) {
         MI_STORE_REGISTER_MEM m;
         m.RegisterAddress = reg + k, m.MemoryAddress = addr + k;
         put_cmd(b, m);
     }
 }
-
-void store_count(Batch& b, uint32_t kind, uint64_t addr) {
-    if (!addr) return;
-    if (kind == kCountSamples) return depth_count(b, addr);
-    // only stream 0 reaches the clipper
-    const uint32_t reg = kind == kCountGenerated  ? reg::kClInvocationCount
-                         : kind < kCountWritten ? reg::kSoPrimStorageNeeded0 + 8 * (kind - kCountGenerated)
-                                                : reg::kSoNumPrimsWritten0 + 8 * (kind - kCountWritten);
-    store_counter(b, reg, addr);
-}
-
-} // namespace
 
 void lri(Batch& b, uint32_t reg, uint32_t v) {
     MI_LOAD_REGISTER_IMM l;
@@ -429,7 +440,7 @@ void emit_tessellation(Batch& b, const Render& r, const DrawSetup& s, const Stag
         const eu::Program &hs = s.tcs->prog, &ds = s.tes->prog;
         const uint32_t n = s.patch_vertices;
         static_assert(kHsThreads / 2 > S::kMaxPatchVertices); // Wa_1604578095
-        h.Enable = h.StatisticsEnable = h.IncludeVertexHandles = true, h.IncludePrimitiveID = hs.gs_prim_id;
+        h.Enable = h.IncludeVertexHandles = true, h.StatisticsEnable = s.statistics, h.IncludePrimitiveID = hs.gs_prim_id;
         h.KernelStartPointer = s.tcs->ksp, h.BindingTableEntryCount = hst.nbt, h.SamplerCount = sampler_count(hst.nsamp);
         h.DispatchMode = T3DSTATE_HS::DISPATCH_MODE_8_PATCH, h.MaximumNumberofThreads = kHsThreads - 1;
         h.InstanceCount = hs.gs_invocations - 1;
@@ -448,7 +459,7 @@ void emit_tessellation(Batch& b, const Render& r, const DrawSetup& s, const Stag
         t.OutputTopology = s.point_mode ? T3DSTATE_TE::OUTPUT_POINT : lines ? T3DSTATE_TE::OUTPUT_LINE
                            : s.ccw ? T3DSTATE_TE::OUTPUT_TRI_CW : T3DSTATE_TE::OUTPUT_TRI_CCW;
 
-        d.Enable = d.StatisticsEnable = true, d.ComputeWCoordinateEnable = tri, d.PrimitiveIDNotRequired = !ds.gs_prim_id;
+        d.Enable = true, d.StatisticsEnable = s.statistics, d.ComputeWCoordinateEnable = tri, d.PrimitiveIDNotRequired = !ds.gs_prim_id;
         d.KernelStartPointer = s.tes->ksp, d.BindingTableEntryCount = dst.nbt, d.SamplerCount = sampler_count(dst.nsamp);
         d.DispatchMode = T3DSTATE_DS::DISPATCH_MODE_SIMD8_SINGLE_PATCH, d.MaximumNumberofThreads = kDsThreads - 1;
         d.DispatchGRFStartRegisterForURBData = ds.grf_start;
@@ -748,7 +759,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
         x.BindingTableEntryCount = st[0].nbt, x.SamplerCount = sampler_count(st[0].nsamp);
         x.DispatchGRFStartRegisterForURBData = vs.grf_start;
         x.VertexURBEntryReadLength = vs.urb_read_regs, x.VertexURBEntryReadOffset = 0;
-        x.Enable = x.SIMD8DispatchEnable = x.StatisticsEnable = true;
+        x.Enable = x.SIMD8DispatchEnable = true, x.StatisticsEnable = s.statistics;
         x.MaximumNumberofThreads = kVsThreads - 1;
         if (vs.scratch) {
             x.PerThreadScratchSpace = scratch_code(r.scratch_thread[kScratchVs]);
@@ -761,7 +772,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
         if (gs) {
             g.KernelStartPointer = s.gs->ksp;
             g.BindingTableEntryCount = st[2].nbt, g.SamplerCount = sampler_count(st[2].nsamp);
-            g.Enable = g.StatisticsEnable = g.IncludeVertexHandles = true, g.IncludePrimitiveID = gs->gs_prim_id;
+            g.Enable = g.IncludeVertexHandles = true, g.StatisticsEnable = s.statistics, g.IncludePrimitiveID = gs->gs_prim_id;
             g.DispatchMode = T3DSTATE_GS::DISPATCH_MODE_SIMD8, g.MaximumNumberofThreads = kGsThreads - 1;
             g.DispatchGRFStartRegisterForURBData = gs->grf_start & 15, g.DispatchGRFStartRegisterForURBData54 = gs->grf_start >> 4;
             g.ExpectedVertexCount = S::gs_prim_vertices(s.gs_in), g.InstanceControl = gs->gs_invocations - 1;
@@ -784,7 +795,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
     }
     {
         T3DSTATE_CLIP c;
-        c.ClipEnable = c.EarlyCullEnable = c.GuardbandClipTestEnable = c.StatisticsEnable = true;
+        c.ClipEnable = c.EarlyCullEnable = c.GuardbandClipTestEnable = true, c.StatisticsEnable = s.statistics;
         c.APIMode = halfz ? T3DSTATE_CLIP::APIMODE_D3D : T3DSTATE_CLIP::APIMODE_OGL;
         c.ViewportXYClipTestEnable = !points_or_lines(s);
         c.MinimumPointWidth = kMinPointSize, c.MaximumPointWidth = 255.875f;
@@ -815,7 +826,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
         rr.AntialiasingEnable = smooth, rr.DXMultisampleRasterizationEnable = multisample;
         put_cmd(b, rr);
         T3DSTATE_SF sf;
-        sf.ViewportTransformEnable = sf.StatisticsEnable = true;
+        sf.ViewportTransformEnable = true, sf.StatisticsEnable = s.statistics;
         sf.AALineDistanceMode = T3DSTATE_SF::AALINEDISTANCE_TRUE;
         sf.LineEndCapAntialiasingRegionWidth = smooth ? T3DSTATE_SF::_10pixels : T3DSTATE_SF::_05pixels;
         const float width = smooth || multisample ? s.rs.line_width : roundf_(s.rs.line_width);
@@ -953,7 +964,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
         vf.CutIndex = s.restart_index;
         put_cmd(b, vf);
         T3DSTATE_VF_STATISTICS vst;
-        vst.StatisticsEnable = true;
+        vst.StatisticsEnable = s.statistics;
         put_cmd(b, vst);
     }
     if (s.draw.indexed) {
@@ -963,7 +974,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
         ib.BufferStartingAddress = s.ib_addr, ib.BufferSize = s.ib_size;
         put_cmd(b, ib);
     }
-    for (uint32_t k = 0; k < kCountKinds; ++k) store_count(b, k, s.count[k].begin);
+    store_counts(b, s, false);
     {
         T3DPRIMITIVE p;
         p.PrimitiveTopologyType = topology(s);
@@ -979,7 +990,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
         pc.PostSyncOperation = PIPE_CONTROL::WriteImmediateData;
         pipe_control(b, pc, scratch);
     }
-    for (uint32_t k = 0; k < kCountKinds; ++k) store_count(b, k, s.count[k].end);
+    store_counts(b, s, true);
     for (const StageState& x : st)
         if (x.bt >= 0x10000) return false;
     return !b.oom;
