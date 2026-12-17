@@ -105,6 +105,7 @@ static_assert(sizeof(HdaDmaMem) == 4096u + kRingBytes && sizeof(HdaDmaMem) <= ab
 struct HdaAmpNode {
     uint8_t nid;
     uint8_t steps; // of 100 %
+    uint8_t size;  // of a step in 0.25 dB
 };
 
 struct HdaDev : SndDev {
@@ -187,13 +188,23 @@ uint8_t amp_steps(uint32_t caps) {
     return zero_db && zero_db < steps ? zero_db : steps;
 }
 
-void set_out_amp(HdaDev* d, uint8_t nid, uint32_t steps, uint32_t percent) {
-    (void)hda_verb(d, d->cad, nid, 0x03u, 0xB000u | (percent ? percent * steps / 100u : 0x80u), nullptr); // left and right
+uint8_t amp_step_size(uint32_t caps) { return static_cast<uint8_t>((caps >> 16 & 0x7Fu) + 1u); }
+
+void set_out_amp(HdaDev* d, uint8_t nid, uint32_t step) {
+    (void)hda_verb(d, d->cad, nid, 0x03u, 0xB000u | step, nullptr); // left and right
+}
+
+// The volume is the square root of the amplitude, as it is heard: half of it is 12 dB less.
+void set_volume_amp(HdaDev* d, const HdaAmpNode& a, uint32_t percent) {
+    uint32_t down = 0; // in 0.25 dB
+    for (uint32_t gain = 1u << 16, want = percent * percent * 65536u / 10000u; gain > want && down < 512u; ++down) gain = gain * 63676u >> 16;
+    const uint32_t steps = (down + a.size / 2u) / a.size;
+    set_out_amp(d, a.nid, !percent ? 0x80u : steps < a.steps ? a.steps - steps : 0u);
 }
 
 void hda_unmute_node(HdaDev* d, const HdaWidget& w, uint32_t conn_idx) {
     if (w.wcaps & kWcapPower) (void)hda_verb(d, d->cad, w.nid, 0x705u, 0u, nullptr);
-    if (w.wcaps & kWcapOutAmp) set_out_amp(d, w.nid, amp_steps(w.out_amp_caps), 100u);
+    if (w.wcaps & kWcapOutAmp) set_out_amp(d, w.nid, amp_steps(w.out_amp_caps));
     if ((w.wcaps & kWcapInAmp) && conn_idx < 16u)
         (void)hda_verb(d, d->cad, w.nid, 0x03u, 0x7000u | conn_idx << 8 | amp_steps(w.in_amp_caps), nullptr);
 }
@@ -276,7 +287,7 @@ bool hda_setup_codec(HdaDev* d, uint8_t cad) {
         for (size_t i = 0; i < d->amps.size(); ++i) {
             if (d->amps[i].nid == w.nid) return true;
         }
-        return d->amps.push(HdaAmpNode{w.nid, steps});
+        return d->amps.push(HdaAmpNode{w.nid, steps, amp_step_size(w.out_amp_caps)});
     };
 
     // Walks backwards from an output pin to the nearest analog converter.
@@ -341,7 +352,7 @@ bool hda_setup_codec(HdaDev* d, uint8_t cad) {
 bool hda_set_volume(SndDev* self, uint8_t vol) {
     auto* d = static_cast<HdaDev*>(self);
     d->volume = vol > 100u ? 100u : vol;
-    for (size_t i = 0; i < d->amps.size(); ++i) set_out_amp(d, d->amps[i].nid, d->amps[i].steps, d->volume);
+    for (size_t i = 0; i < d->amps.size(); ++i) set_volume_amp(d, d->amps[i], d->volume);
     return true;
 }
 
@@ -430,7 +441,7 @@ int32_t hda_write_pcm(SndDev* self, abi::IoRing& ring, const void* pcm, size_t b
         d->state = HdaDev::kFilling, d->filled_us = usr::clock_us(ring);
     }
     const auto* src = static_cast<const uint8_t*>(pcm);
-    const int32_t scale = d->amps.size() ? 100 : d->volume;
+    const int32_t scale = d->amps.size() ? 100 : d->volume * d->volume / 100;
     for (uint32_t done = 0; done < size;) {
         if (d->state == HdaDev::kRunning) {
             stream_follow(d, ring);
