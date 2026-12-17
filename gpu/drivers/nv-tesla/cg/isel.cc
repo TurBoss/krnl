@@ -132,7 +132,7 @@ Cc swap_cc(Cc c) {
     }
 }
 
-constexpr uint8_t kA1 = 1;   // $a1, loaded right before each indexed access
+constexpr uint8_t kA1 = 1;   // $a1: GP vertex addresses and s[] accesses (rel_index() picks among $a1..$a4)
 constexpr Pred kSetTrue(uint8_t c) { return Pred{kNe, c}; }  // set result != 0
 constexpr Pred kSetFalse(uint8_t c) { return Pred{kEq, c}; } // set result == 0
 
@@ -193,8 +193,12 @@ private:
         uint8_t shift = 0, c = 0;
         bool inb = false;       // known in bounds: no check
         size_t at = ~size_t{0}; // LIR size right after the setup
+        Val idx;                // index register the check compares
+        size_t used = 0;        // LIR size at the last access through it
     };
-    RelIdx rel_last_;
+    static constexpr uint8_t kAregs = 4; // $a1..$a4 (Mesa nv50 TargetNV50 FILE_ADDRESS)
+    RelIdx rel_[kAregs];      // per address register: the index it holds
+    uint8_t rel_a_ = kA1;     // address register of the last rel_index()
     // Signed value range of ALU results, for bounds checks known to pass: valid in the block of the definition
     // until the vreg is written again
     struct Range {
@@ -424,27 +428,43 @@ private:
     }
 
     bool in_local(uint32_t t) const { return tarr_[t] >= 0; }
-    // Loads $a1 with (rel + index - first) << shift and sets $c to the bounds check against len; the components of
-    // an access reuse both while nothing in between writes them or the index. True: the index is known in bounds,
-    // no check (c unset)
+    // Loads an address register (rel_a_) with (rel + index - first) << shift and sets $c to the bounds check against
+    // len. Accesses reuse a register holding the same index while nothing in between writes it, the index or a
+    // label or branch; the check is repeated when its $c changed. True: the index is known in bounds, no check
     bool rel_index(const Val& rv, uint32_t delta, uint32_t len, uint8_t shift, uint8_t& c) {
-        RelIdx& k = rel_last_;
-        if (k.at <= L_.code.size() && k.rv.k == rv.k && k.rv.v == rv.v && k.rv.sub == rv.sub && k.delta == delta &&
-            k.len == len && k.shift == shift && rv.k == kVReg) {
-            bool ok = true;
-            for (size_t i = k.at; i < L_.code.size() && ok; ++i) {
+        // address registers written since `at`, and whether $c `cc` or the index vreg were
+        auto scan = [&](size_t at, uint8_t cc, uint32_t v, bool& c_ok, bool& v_ok) {
+            uint8_t aw = 0;
+            c_ok = v_ok = true;
+            for (size_t i = at; i < L_.code.size(); ++i) {
                 const LInst& in = L_.code[i];
                 const uint32_t l = lo(in.bits), h = hi(in.bits);
-                ok = in.kind == Kind::kNormal && !((l & 3) == 1 && (h & 3) == 2) && !((l & 0xf0000003u) == 1 && (h >> 29) == 6) &&
-                     !((l & 3) == 1 && (h & 3) != 3 && (h & 0x40) && ((h >> 4) & 3) == k.c);
-                for (unsigned sl = 0; sl < kSlots && ok; ++sl)
-                    if (((in.defs >> sl) & 1) && in.slot[sl].v == rv.v) ok = false;
+                if (in.kind != Kind::kNormal || ((l & 3) == 1 && (h & 3) == 2)) return uint8_t{0xff};
+                if ((l & 0xf0000003u) == 1 && (h >> 29) == 6) aw |= static_cast<uint8_t>(1u << ((l >> 2) & 7));
+                if ((l & 3) == 1 && (h & 3) != 3 && (h & 0x40) && ((h >> 4) & 3) == cc) c_ok = false;
+                for (unsigned sl = 0; sl < kSlots; ++sl)
+                    if (((in.defs >> sl) & 1) && in.slot[sl].v == v) v_ok = false;
             }
-            if (ok) {
+            return aw;
+        };
+        if (rv.k == kVReg)
+            for (uint8_t a = 1; a <= kAregs; ++a) {
+                RelIdx& k = rel_[a - 1];
+                if (k.at > L_.code.size() || k.rv.k != rv.k || k.rv.v != rv.v || k.rv.sub != rv.sub || k.delta != delta ||
+                    k.len != len || k.shift != shift)
+                    continue;
+                bool c_ok, v_ok;
+                const uint8_t aw = scan(k.at, k.c, rv.v, c_ok, v_ok);
+                if ((aw >> a) & 1 || !v_ok) continue;
+                rel_a_ = a, k.used = L_.code.size();
+                if (!k.inb && !c_ok) { // the index is unchanged, only its check went
+                    k.c = cnew();
+                    emit(discard_dst(cwrite(iset(0, kLt, rf(k.idx), R(0), false), k.c)), kZ, k.idx, imm_reg(len), kZ, 0);
+                    k.at = L_.code.size();
+                }
                 c = k.c;
                 return k.inb;
             }
-        }
         Val idx = rv;
         if (delta) {
             idx = vr(vnew());
@@ -457,8 +477,14 @@ private:
             c = cnew();
             emit(discard_dst(cwrite(iset(0, kLt, rf(idx), R(0), false), c)), kZ, idx, imm_reg(len), kZ, 0);
         }
-        emit(shl_a(kA1, 0, shift), kZ, idx, kZ, kZ, 0);
-        k = RelIdx{rv, delta, len, shift, c, inb, L_.code.size()};
+        // a free or the longest unused address register
+        uint8_t a = 1;
+        auto age = [&](uint8_t k) { return rel_[k - 1].at > L_.code.size() ? size_t{0} : rel_[k - 1].used + 1; };
+        for (uint8_t k = 2; k <= kAregs; ++k)
+            if (age(k) < age(a)) a = k;
+        emit(shl_a(a, 0, shift), kZ, idx, kZ, kZ, 0);
+        rel_[a - 1] = RelIdx{rv, delta, len, shift, c, inb, L_.code.size(), idx, L_.code.size()};
+        rel_a_ = a;
         return inb;
     }
     Val read_temp(uint32_t t, uint8_t c) {
@@ -484,13 +510,13 @@ private:
         const bool inb = rel_index(read_temp(x.rel, x.rel_comp), x.buf, gpu::shader::gs_prim_vertices(m_.gs_in), 2, cc);
         const uint32_t t = vnew();
         if (inb) {
-            emit(ld_a_rel(0, 0, kA1), vr(t));
+            emit(ld_a_rel(0, 0, rel_a_), vr(t));
             emit(shl_a(kA1, 0, 0), kZ, vr(t), kZ, kZ, 0);
             emit(ld_a_vtx(0, slot, kA1), vr(d));
             return vr(d);
         }
         emit(mov(0, kRZ), vr(t));
-        emitp(ld_a_rel(0, 0, kA1), kSetTrue(cc), vr(t));
+        emitp(ld_a_rel(0, 0, rel_a_), kSetTrue(cc), vr(t));
         emit(shl_a(kA1, 0, 0), kZ, vr(t), kZ, kZ, 0);
         emit(mov(0, kRZ), vr(d));
         emitp(ld_a_vtx(0, slot, kA1), kSetTrue(cc), vr(d));
@@ -532,10 +558,10 @@ private:
                 if (x.rel != kNoRel) {
                     uint8_t cc = 0;
                     if (rel_local(x.index, x.rel, x.rel_comp, cc)) {
-                        emit(ld_l(0, local_off(x.index, c, true), kA1), vr(d));
+                        emit(ld_l(0, local_off(x.index, c, true), rel_a_), vr(d));
                     } else {
                         emit(mov(0, kRZ), vr(d));
-                        emitp(ld_l(0, local_off(x.index, c, true), kA1), kSetTrue(cc), vr(d));
+                        emitp(ld_l(0, local_off(x.index, c, true), rel_a_), kSetTrue(cc), vr(d));
                     }
                 } else {
                     emit(ld_l(0, local_off(x.index, c, false)), vr(d));
@@ -561,10 +587,10 @@ private:
                 uint8_t cc = 0;
                 const uint32_t d = vnew();
                 if (rel_index(read_temp(x.rel, x.rel_comp), x.index, cbuf_vec4s(x.buf), 4, cc)) {
-                    emit(ld_c(0, bank, c, kA1), vr(d));
+                    emit(ld_c(0, bank, c, rel_a_), vr(d));
                 } else {
                     emit(mov(0, kRZ), vr(d));
-                    emitp(ld_c(0, bank, c, kA1), kSetTrue(cc), vr(d));
+                    emitp(ld_c(0, bank, c, rel_a_), kSetTrue(cc), vr(d));
                 }
                 v = vr(d);
             }
@@ -632,8 +658,9 @@ private:
         }
         if (d.rel != kNoRel) {
             uint8_t cc = 0;
-            const Insn st = st_l(local_off(d.index, c, true), 0, kA1);
-            emit(rel_local(d.index, d.rel, d.rel_comp, cc) ? st : with_pred(st, kSetTrue(cc)), vr(r), kZ, kZ, kZ, 0);
+            const bool inb = rel_local(d.index, d.rel, d.rel_comp, cc);
+            const Insn st = st_l(local_off(d.index, c, true), 0, rel_a_);
+            emit(inb ? st : with_pred(st, kSetTrue(cc)), vr(r), kZ, kZ, kZ, 0);
         } else {
             emit(st_l(local_off(d.index, c, false), 0), vr(r), kZ, kZ, kZ, 0);
         }
