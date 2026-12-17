@@ -1365,9 +1365,10 @@ P::Rect view_window(const P::View& w, uint32_t fb_w, uint32_t fb_h) {
     return {static_cast<uint32_t>(x0), static_cast<uint32_t>(y0), static_cast<uint32_t>(x1 - x0), static_cast<uint32_t>(y1 - y0)};
 }
 
-// Per viewport index (arrays of 16): VIEWPORT_HORIZ is the target size, SCISSOR the window
+// Per viewport index (arrays of 16): VIEWPORT_HORIZ is the target size, SCISSOR the window.
+// DEPTH_RANGE clamps fragment depth when clamping and discards fragments beyond it otherwise: [0, 1] then.
 void emit_viewport(Pb& pb, const P::State& st, uint32_t fb_w, uint32_t fb_h) {
-    const bool halfz = st.rs.flags & abi::kPipeRsClipHalfZ;
+    const bool halfz = st.rs.flags & abi::kPipeRsClipHalfZ, clamp = st.rs.flags & abi::kPipeRsDepthClamp;
     for (uint32_t i = 0; i < st.views; ++i) {
         const P::View w = P::view(st, i);
         const P::Viewport& v = w.vp;
@@ -1375,7 +1376,8 @@ void emit_viewport(Pb& pb, const P::State& st, uint32_t fb_w, uint32_t fb_h) {
         const float sz = halfz ? v.zfar - v.znear : (v.zfar - v.znear) * 0.5f;
         const float tz = halfz ? v.znear : (v.zfar + v.znear) * 0.5f;
         pb.mthd(k3d, mVpScale + 32 * i, fu(sx), fu(sy), fu(sz), fu(tx), fu(ty), fu(tz));
-        const float zmin = v.znear < v.zfar ? v.znear : v.zfar, zmax = v.znear < v.zfar ? v.zfar : v.znear;
+        const float zmin = !clamp ? 0.0f : v.znear < v.zfar ? v.znear : v.zfar;
+        const float zmax = !clamp ? 1.0f : v.znear < v.zfar ? v.zfar : v.znear;
         if (i) pb.mthd(k3d, mVpHoriz + 16 * i, fb_w << 16, fb_h << 16);
         pb.mthd(k3d, mDepthRange + 16 * i, fu(zmin), fu(zmax));
         const P::Rect r = view_window(w, fb_w, fb_h);
@@ -2300,7 +2302,7 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
         if (!c.valid || t.w != c.fb_w || t.h != c.fb_h || __builtin_memcmp(&l.vp, &st.vp, sizeof(st.vp)) ||
             l.scissor_en != st.scissor_en || !views_same ||
             __builtin_memcmp(&l.scissor, &st.scissor, sizeof(st.scissor)) ||
-            ((l.rs.flags ^ st.rs.flags) & abi::kPipeRsClipHalfZ))
+            ((l.rs.flags ^ st.rs.flags) & (abi::kPipeRsClipHalfZ | abi::kPipeRsDepthClamp)))
             emit_viewport(pb, st, t.w, t.h);
         bool ms_valid = c.valid;
         if (!c.valid || __builtin_memcmp(&l.rs, &st.rs, sizeof(st.rs)) || c.last_vp != progs[0] || c.last_gp != progs[2] ||

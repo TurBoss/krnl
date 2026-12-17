@@ -443,6 +443,9 @@ Vulkan 1.0 limits (`pipe_caps`, libvk `vk_device.cc`):
 - Viewport arrays (multiViewport): 16 VIEWPORT_SCALE / TRANSLATE, DEPTH_RANGE, VIEWPORT_HORIZ and SCISSOR entries;
   the GP's viewport index through GP_VIEWPORT_ID_ENABLE and SEMANTIC_VIEWPORT, also for the FP (Mesa
   nv50_fp_linkage_validate). The VP cannot write it (no kPipeFeat2VertexLayer, as Mesa nv50).
+- Depth clamp: DEPTH_RANGE holds the depth range only with clamping (VIEW_VOLUME_CLIP_CTRL 0x1098), [0, 1]
+  otherwise. MEASURED on the G86: without clamping, fragments whose shader depth lies beyond DEPTH_RANGE are
+  discarded (glsuite clamped_depth, written 0.875 in range 0.25..0.75); the GL leaves them unclipped.
 - Cull distances: after the enabled clip distances in the 8 hardware distances, CULL in CLIP_DISTANCE_MODE 0x1940
   and enabled in CLIP_DISTANCE_ENABLE (Mesa nv50_program.c); more than 8 together are declined.
 
