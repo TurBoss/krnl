@@ -442,7 +442,15 @@ enum class FdKind : uint8_t {
     kDevKcons    = 38,// Virtual /dev/kcons (console server's feed of unprinted kernel log text)
     kProcLimits  = 39,// Virtual /proc/limits (sizes derived from the memory: descriptors per task, tasks, pipe memory)
     kProcCpuidle = 40,// Virtual /proc/cpuidle (idle states of the CPUs and their use; a state can be added by writing an IdleStateSpec)
+    kProcVersion = 41,// Virtual /proc/version (kernel version, source revision, build time, architecture)
 };
+
+#ifndef KRNL_VERSION
+#define KRNL_VERSION "0.16"
+#endif
+#ifndef KRNL_GIT_REV
+#define KRNL_GIT_REV "unknown"
+#endif
 
 struct PciDevice {
     uint8_t  bus;
@@ -1388,6 +1396,7 @@ struct Task {
     bool woke;     // it has made another task ready since it last waited
     int8_t hands_over; // how often it waited soon after that, below 0 after it went on running instead
     uint8_t ran_on;    // how often it did, up to kMaxRanOn
+    uint32_t held_by;  // CPU + 1 that keeps it for itself (PerCpu::held), 0 without one
     int32_t running_on_cpu;
     uint32_t last_cpu;
     hal::VirtAddr blocked_futex_va; // in shared memory offset | 1, 0 = none
@@ -2190,6 +2199,7 @@ inline bool task_eligible_for_cpu(size_t idx, hal::CpuId cpu) {
     const Task& t = g_tasks[idx];
     if (!t.runnable()) return false;
     if (t.running_on_cpu != -1 && t.running_on_cpu != static_cast<int32_t>(cpu)) return false;
+    if (t.held_by != 0 && t.held_by != cpu + 1u) return false;
     return affinity(t).test(cpu);
 }
 
@@ -2209,9 +2219,9 @@ bool has_passed(uint64_t at) { return at != 0 && g_hal->timer_now() >= at; }
 bool deadline_due(const uint64_t& next = g_next_deadline) { return has_passed(load_deadline(next)); }
 uint64_t reply_deadline() { return g_hal->timer_now() + static_cast<uint64_t>(kIpcReplyTimeoutTicks) * g_tick_interval; }
 
-// A ready task that no CPU runs.
+// A ready task that no CPU runs or keeps for itself.
 bool waits_for_cpu(const Task& t) {
-    return !__atomic_load_n(&t.stopped, __ATOMIC_RELAXED) && __atomic_load_n(&t.running_on_cpu, __ATOMIC_ACQUIRE) == -1;
+    return !__atomic_load_n(&t.stopped, __ATOMIC_RELAXED) && __atomic_load_n(&t.held_by, __ATOMIC_RELAXED) == 0 && __atomic_load_n(&t.running_on_cpu, __ATOMIC_ACQUIRE) == -1;
 }
 
 // Lock-free hint for an idle CPU: something to run here, a deadline, or another CPU asked for a look. May be
@@ -3101,6 +3111,7 @@ void hold_ready_task(Task& waker, PerCpu& pc, hal::CpuId cpu) {
     g_to_place.clear(i);
     g_place_due = false;
     pc.held = i;
+    g_tasks[i].held_by = cpu + 1u;
     pc.held_seen = false;
     if (pc.hold_at != 0) return;
     pc.hold_at = g_hal->timer_now() + g_hold_time;
@@ -3112,6 +3123,7 @@ void release_held(PerCpu& pc) {
     if (pc.held == kNoTask) return;
     g_to_place.set(static_cast<uint32_t>(pc.held));
     g_place_due = true;
+    __atomic_store_n(&g_tasks[pc.held].held_by, 0u, __ATOMIC_RELAXED);
     pc.held = kNoTask;
 }
 
@@ -3127,6 +3139,7 @@ bool held_too_long(PerCpu& pc) {
         pc.hold_at = now + g_hold_time;
         return false;
     }
+    __atomic_store_n(&g_tasks[pc.held].held_by, 0u, __ATOMIC_RELAXED);
     pc.held = kNoTask;
     if (pc.current_idx < g_task_count) { // each wrong guess doubles the waits until the next one
         Task& t = g_tasks[pc.current_idx];
@@ -3772,6 +3785,9 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     }
     if (str_eq(resolved, resolved_len, "/proc/cmdline")) {
         return alloc_fd(t, FdKind::kProcCmdline, 0, sqe.op_flags);
+    }
+    if (str_eq(resolved, resolved_len, "/proc/version")) {
+        return alloc_fd(t, FdKind::kProcVersion, 0, sqe.op_flags);
     }
     if (str_eq(resolved, resolved_len, "/proc/perf")) {
         return alloc_fd(t, FdKind::kProcPerf, 0, sqe.op_flags);
@@ -5153,6 +5169,15 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         return emit_read_result(sqe, out.c_str(), out.size());
     }
+    if (fd.kind == FdKind::kProcVersion) {
+        kern::String out;
+        out += "krnl " KRNL_VERSION " (" KRNL_GIT_REV ", " __DATE__ " " __TIME__ ") ";
+        out += g_boot->arch_name;
+        out += ' ';
+        out += g_boot->platform_name;
+        out += '\n';
+        return emit_read_result(sqe, out.c_str(), out.size());
+    }
     if (fd.kind == FdKind::kProcCmdline) {
         kern::String out;
         if (g_boot && g_boot->cmdline && g_boot->cmdline[0]) out += g_boot->cmdline;
@@ -5384,7 +5409,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             }
         };
         if (fd.server_fid == 0) { // /proc
-            out += "ps mounts args argv env cwd meminfo top uptime cpuinfo cputopo cmdline rtc perf loadavg limits";
+            out += "ps mounts args argv env cwd meminfo top uptime cpuinfo cputopo cmdline version rtc perf loadavg limits";
             list_svc_prefix("/proc", 5);
             for (size_t i = 0; i < g_task_count; ++i) {
                 if (g_tasks[i].state != TaskState::kUnused) {
@@ -11725,12 +11750,6 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
     g_clock_due = g_clock_start + g_tick_interval;
     if (g_hal->rtc_unix_secs) g_rtc_base_secs = g_hal->rtc_unix_secs();
 
-#ifndef KRNL_VERSION
-#define KRNL_VERSION "0.16"
-#endif
-#ifndef KRNL_GIT_REV
-#define KRNL_GIT_REV "unknown"
-#endif
     kwrite("[kern] krnl booting on ");
     kwrite(boot.arch_name);
     kwrite(" (");

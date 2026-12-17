@@ -3600,10 +3600,10 @@ uint32_t sh_program_caps(const char* path) { return cmd_eq(path, "/boot/dbg") ? 
     constexpr uint32_t kSvcIters = 250;
     constexpr uint32_t kScratchOff = 2560;
 
-    // 1. Measure synchronous zero-copy SHM IPC round-trips to fs-srv (/etc/version).
+    // 1. Measure synchronous zero-copy SHM IPC round-trips to fs-srv (/etc/motd).
     uint64_t fs_us = 0;
     bool fs_ok = false;
-    const int32_t vfd = usr::p9_open(ring, "/etc/version", abi::kOpenRead);
+    const int32_t vfd = usr::p9_open(ring, "/etc/motd", abi::kOpenRead);
     if (vfd >= 0) {
         abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(vfd), 0, 64, 0, 120);
         rd.flags = abi::kSqeFlagShm;
@@ -7046,7 +7046,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /dev/isa");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /dev/dt");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /etc/motd");
-    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /etc/version");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /proc/version");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo hello from planB tmpfs! > /tmp/note");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /tmp/note");
     for (int tries = 0; tries < 600; ++tries) {
