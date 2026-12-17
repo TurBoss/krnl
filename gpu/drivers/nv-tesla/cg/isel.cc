@@ -439,6 +439,8 @@ private:
             for (size_t i = at; i < L_.code.size(); ++i) {
                 const LInst& in = L_.code[i];
                 const uint32_t l = lo(in.bits), h = hi(in.bits);
+                // a conditional branch's fall through and joinat keep the registers; labels and joins do not
+                if (in.kind == Kind::kJoinAt || (in.kind == Kind::kBra && in.predicated())) continue;
                 if (in.kind != Kind::kNormal || ((l & 3) == 1 && (h & 3) == 2)) return uint8_t{0xff};
                 if ((l & 0xf0000003u) == 1 && (h >> 29) == 6) aw |= static_cast<uint8_t>(1u << ((l >> 2) & 7));
                 if ((l & 3) == 1 && (h & 3) != 3 && (h & 0x40) && ((h >> 4) & 3) == cc) c_ok = false;
