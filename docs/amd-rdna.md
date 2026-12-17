@@ -249,8 +249,15 @@ from AMD's register database for both generations.
 
 Targets and textures stay in the gpu::pipe linear layout, so gpu-srv can
 still render what the backend declines in software. The colour block takes
-linear rows only at the hardware pitch (multiples of 256 bytes), which
-tight rows of narrow targets miss (`target pitch`). The compilers report
+linear rows only at the hardware pitch (multiples of 256 bytes), so the
+driver sets `pipe_tex_row_align` to 256: gpu-srv pads texture rows of every
+level to it. Linear surfaces with other pitches are still declined
+(`target pitch`). The native layouts (tiling, DCC, HTILE through
+`pipe_tex_size`, `pipe_zs_size` and `color_layout`) replace this once the
+draw coverage is high. Until then narrow levels cost memory: an R8 texture
+of width 1 takes 256 times its size, and narrow tall images can exceed
+gpu-srv's BO size limit. Copies between buffers and such textures leave the
+GPU, as amd-rdna has no `pipe_copy_rows` yet. The compilers report
 the refused construct (`FragmentShader::why`, `VertexShader::why`) as
 `pipe_reason`. `draws`, `draw_clears` and `draw_noop` in `/dev/fb0/ctl`
 count submitted, cleared and skipped operations.

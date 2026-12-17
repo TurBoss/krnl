@@ -314,6 +314,11 @@ struct FbDev {
     // 2D commands of gpu-srv on the pipe hooks. Row pitch multiple for linear colour targets, 0 = 2D runs without the pipe.
     uint32_t pipe_2d_pitch = 0;
     bool pipe_tex_linear = false; // samples textures with Texture::pitch at that multiple (else gpu-srv copies sources)
+    // Linear pipe textures gpu-srv allocates (not Vulkan linear images): rows of every level padded to a multiple of
+    // this, as Texture::row_align; 0 = tight. A multiple of every texel size (16). The driver then takes its layout
+    // from linear_pitch/linear_level_bytes; amd-gcn (gcn_pipe.cc) and nv-tesla (compute.cc, pipe.cc) still use the
+    // tight level_bytes, right only at 0.
+    uint32_t pipe_tex_row_align = 0;
     bool pipe_cpu_upload = false; // CPU writes to VRAM without queued users reach the next draw, no pipe_write needed
     bool pipe_2d_host = false;    // the GPU renders only front and back buffer, other surfaces are current for the CPU only
     // Optional: the CPU changed this range of an offscreen surface the driver may hold a copy of.

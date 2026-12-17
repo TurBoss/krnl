@@ -544,6 +544,12 @@ Typed textures and depth buffers have their own hooks (`pipe_tex_size`, `pipe_zs
 through the CPU. A driver that also takes linear textures sets `FbDev::linear_tex` and gets the setting `tile_tex`, which
 starts on. Like the others it decides about new textures only.
 
+Textures the driver does not lay out itself are in the gpu::pipe linear layout (`linear_offset`, `linear_pitch`,
+`linear_level_bytes` in core/pipe.cc, the one place that decides it). `FbDev::pipe_tex_row_align` pads the rows of every
+level of the textures gpu-srv allocates to that multiple (`Texture::row_align`), for hardware that reads linear rows only at
+its own pitch; uploads, copies, reads and software rendering follow it. Clients never see it: buffer copies keep the
+client's row length, and Vulkan's linear images live in client memory, tight, as `vkGetImageSubresourceLayout` reports.
+
 | Hook | Purpose |
 |---|---|
 | `color_layout` | tiling, pitch, alignment, size, and if the display can show it (`shows`); false: linear |

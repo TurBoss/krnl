@@ -79,6 +79,14 @@ void images() {
     assert(image_view(t, v.offset, v.bytes, why) && v.offset == 1024 && v.bytes == 256);
     t.target = abi::PipeTexTarget::kCube;
     assert(!image_view(t, v.offset, v.bytes, why) && why);
+    // gpu-srv's padded linear rows (Texture::row_align): every level at 256 bytes, also in arrays.
+    t = {};
+    t.fmt = F::kR8G8B8A8Unorm;
+    t.width = 40, t.height = 6, t.depth = 3, t.levels = 3, t.base_level = 1, t.row_align = 256;
+    t.target = abi::PipeTexTarget::k2DArray;
+    t.mem = {0, (256 * 6 + 256 * 3 + 256) * 3};
+    assert(image_descriptor(Isa::kGfx11, t, kMc, v, why));
+    assert(v.offset == 256 * 6 * 3 && v.bytes == 256 * 3 * 2 + 256 * 2 + 80 && (v.words[4] & 0x1fff) == 2);
 }
 
 void samplers() {

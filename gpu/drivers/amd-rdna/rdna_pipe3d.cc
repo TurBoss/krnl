@@ -214,7 +214,9 @@ const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& 
         const FormatInfo* f;
         if (!target_format(c.fmt, f)) return "target format";
         if (c.tiling || c.driver_zs || !c.pitch || c.layers != 1) return "target layout";
-        if ((c.pitch & 255) || (vram_mc(d, c.mem.vram) & 255) || !in_vram(d, c.mem)) return "target pitch";
+        if (c.pitch & 255) return "target pitch";
+        if (!in_vram(d, c.mem)) return "target memory";
+        if (vram_mc(d, c.mem.vram) & 255) return "target alignment";
         if (c.width > 16384 || c.height > 16384 || uint64_t{c.pitch} * (c.height - 1) + uint64_t{c.width} * P::fmt_info(c.fmt).bytes > c.mem.size)
             return "target extent";
         const auto& b = st.blend[i];
@@ -671,6 +673,7 @@ void attach_pipe3d(Device& d) {
     b.pipe_tex_linear = true;
     b.pipe_cpu_upload = true;
     b.tex_pitch_align = 256;
+    b.pipe_tex_row_align = 256; // the CB and texture unit take linear rows at 256 bytes
     // Every CPU or software access waits for the GPU first: write back the tiles.
     b.hw_wait_idle = [](FbDev* self) { (void)depth_resolve(*reinterpret_cast<Device*>(self)); };
     b.pipe_resolve_host = [](FbDev* self, uintptr_t ptr, uint64_t size) {

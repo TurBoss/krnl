@@ -93,6 +93,7 @@ struct Texture {
     bool driver_zs = false;     // single-level depth in the driver's depth/stencil layout (FbDev::pipe_zs_size)
     bool stencil = false;       // kS8Uint view: the stencil of fmt (a packed depth/stencil format) as uint in R
     uint32_t pitch = 0;  // row pitch of a single-level linear k2D texture, 0 = tight (FbDev::pipe_tex_linear)
+    uint32_t row_align = 0; // linear layout: rows of every level padded to a multiple of this (FbDev::pipe_tex_row_align)
     uint32_t tiling = 0; // as Surface::tiling
     // View: target above is the sampled one; layers [first_layer, first_layer + layers) of the depth stored ones
     // (0 = all), never for 3D.
@@ -468,8 +469,14 @@ bool linear_image(const Image& im, LinearImage& view);
 
 // Byte size of mip level `l` for a width x height texture of format f (one layer).
 uint64_t level_bytes(PipeFmt f, uint32_t width, uint32_t height, uint32_t l);
-// Tightly packed linear layout: offset of (level, layer) and total size; depth = layers or 3D depth. Every sample of a
-// layer has a plane of its own.
+// Linear layout of t with Texture::row_align: one layer of level l, and the bytes from a row (of blocks) to the next,
+// Texture::pitch included
+uint64_t linear_level_bytes(const Texture& t, uint32_t l);
+uint32_t linear_pitch(const Texture& t, uint32_t l);
+// Texture::pitch applies: a single-level k2D texture, whose level then spans pitch * (rows - 1) + row bytes
+inline bool custom_pitch(const Texture& t) { return t.pitch && t.levels <= 1 && t.target == abi::PipeTexTarget::k2D; }
+// Linear layout, rows padded to Texture::row_align (linear_size: tight): offset of (level, layer) and total size;
+// depth = layers or 3D depth. Every sample of a layer has a plane of its own.
 uint64_t linear_offset(const Texture& t, uint32_t level, uint32_t layer);
 uint64_t linear_size(PipeFmt f, abi::PipeTexTarget target, uint32_t w, uint32_t h, uint32_t depth, uint32_t levels,
                      uint32_t samples = 1);

@@ -137,7 +137,7 @@ bool image_view(const P::Texture& t, uint64_t& offset, uint64_t& bytes, const ch
     const uint32_t w = mip(t.width, level), h = mip(t.height, level);
     const uint32_t bw = fi.compressed ? (w + 3) / 4 : w, bh = fi.compressed ? (h + 3) / 4 : h;
     const uint64_t row = uint64_t{bw} * fi.bytes;
-    const uint64_t pitch = t.pitch ? t.pitch : row;
+    const uint64_t pitch = P::linear_pitch(t, level);
     // The hardware's linear pitch is 256-byte aligned; a 2D level may use a custom one of the same alignment.
     if ((pitch & 255) || pitch < row || (t.pitch && (t.levels != 1 || t.target != abi::PipeTexTarget::k2D))) {
         why = "texture pitch";
@@ -169,7 +169,7 @@ bool image_descriptor(Isa isa, const P::Texture& t, uint64_t mc, ImageView& out,
     const bool is3d = t.target == abi::PipeTexTarget::k3D;
     const uint32_t layers = is3d ? mip(t.depth, level) : P::view_layers(t);
     const uint32_t bw = fi.compressed ? (w + 3) / 4 : w;
-    const uint32_t pitch = (t.pitch ? t.pitch : bw * fi.bytes) / fi.bytes; // elements
+    const uint32_t pitch = P::linear_pitch(t, level) / fi.bytes; // elements
     if (w > 16384 || h > 16384 || layers > 8192 || pitch > 16384) {
         why = "texture size";
         return false;

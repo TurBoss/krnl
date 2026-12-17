@@ -92,11 +92,31 @@ uint64_t level_bytes(PipeFmt f, uint32_t width, uint32_t height, uint32_t l) {
     return w * h * i.bytes;
 }
 
+namespace {
+uint64_t aligned_row(const Texture& t, uint32_t l) {
+    const FmtInfo& i = fmt_info(t.fmt);
+    const uint64_t w = mip(t.width, l), row = (i.compressed ? (w + 3) / 4 : w) * i.bytes;
+    return t.row_align > 1 ? (row + t.row_align - 1) / t.row_align * t.row_align : row;
+}
+} // namespace
+
+uint64_t linear_level_bytes(const Texture& t, uint32_t l) {
+    if (t.row_align <= 1) return level_bytes(t.fmt, t.width, t.height, l);
+    const uint64_t h = mip(t.height, l);
+    return aligned_row(t, l) * (fmt_info(t.fmt).compressed ? (h + 3) / 4 : h);
+}
+
+uint32_t linear_pitch(const Texture& t, uint32_t l) {
+    const uint64_t row = aligned_row(t, l);
+    if (custom_pitch(t) && t.pitch >= row) return t.pitch;
+    return row > UINT32_MAX ? 0 : static_cast<uint32_t>(row);
+}
+
 uint64_t linear_offset(const Texture& t, uint32_t level, uint32_t layer) {
     const bool is3d = t.target == abi::PipeTexTarget::k3D;
     uint64_t off = 0;
-    for (uint32_t l = 0; l < level; ++l) off += level_bytes(t.fmt, t.width, t.height, l) * (is3d ? mip(t.depth, l) : t.depth);
-    return (off + level_bytes(t.fmt, t.width, t.height, level) * layer) * t.samples;
+    for (uint32_t l = 0; l < level; ++l) off += linear_level_bytes(t, l) * (is3d ? mip(t.depth, l) : t.depth);
+    return (off + linear_level_bytes(t, level) * layer) * t.samples;
 }
 
 bool linear_image(const Image& im, LinearImage& v) {
@@ -111,9 +131,9 @@ bool linear_image(const Image& im, LinearImage& v) {
     v.d = im.slice ? 1 : is3d ? mip(t.depth, l) : view_layers(t);
     if (!v.d || v.w > UINT32_MAX / info.bytes) return false;
     v.offset = linear_offset(t, l, is3d && !im.slice ? 0 : t.first_layer);
-    v.pitch = v.w * info.bytes;
-    v.slice = uint64_t{v.pitch} * v.h;
-    if (t.pitch && t.levels == 1 && t.target == abi::PipeTexTarget::k2D) {
+    v.pitch = static_cast<uint32_t>(aligned_row(t, l));
+    v.slice = linear_level_bytes(t, l);
+    if (custom_pitch(t)) {
         if (t.pitch < v.pitch) return false;
         v.slice = uint64_t{t.pitch} * (v.h - 1) + v.pitch;
         v.pitch = t.pitch;

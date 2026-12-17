@@ -456,7 +456,7 @@ bool surface(const fb::FbDev* dev, FileId file, uint32_t handle, bool depth, uin
             s.pitch = w * fi.bytes, s.driver_zs = true;
             if (!bo_mem(dev, v, 0, v.size, s.mem)) return false;
         } else {
-            s.pitch = w * fi.bytes;
+            s.pitch = pipe::linear_pitch(t, level);
             s.sample_stride = uint64_t{s.pitch} * h;
             const uint64_t at = pipe::linear_offset(t, level, layer);
             if (slices > 1) s.layer_stride = pipe::linear_offset(t, level, 1) - pipe::linear_offset(t, level, 0);
@@ -1055,7 +1055,7 @@ int32_t tex_write(fb::FbDev* dev, FileId file, const uint8_t* cmd, uint32_t word
         return dev->pipe_tex_write(dev, tt, level, layer, x, y, w, h, src) ? 0 : refused(dev, kOpCopy, true);
     }
     const uint64_t base = pipe::linear_offset(t, level, layer);
-    const uint64_t pitch = uint64_t{(lw + bw - 1) / bw} * fi.bytes;
+    const uint64_t pitch = pipe::linear_pitch(t, level);
     const uint64_t off = base + uint64_t{y / bw} * pitch + uint64_t{x / bw} * fi.bytes;
     return off + (rows - 1) * pitch + row <= v.size && bo_write_rows(dev, v, off, pitch, src, static_cast<uint32_t>(row),
                                                                    static_cast<uint32_t>(rows))
@@ -1194,7 +1194,7 @@ int32_t tex_copy_buffer(fb::FbDev* dev, FileId file, TexCopy& c, uint32_t& budge
     const uint64_t span = uint64_t{layers - 1} * layer_bytes + uint64_t{rows - 1} * row_bytes + row;
     if (boff > bv.size || span > bv.size - boff || bv.tiled()) return abi::kErrInval;
     if (tv.tiled()) return color_copy_buffer(dev, tv, bv, c, budget, {x, y, w, h}, boff, row_bytes, to_buf);
-    const uint64_t pitch = typed ? uint64_t{(lw + bw - 1) / bw} * fi.bytes : tv.pitch;
+    const uint64_t pitch = typed ? pipe::linear_pitch(tv.tex, level) : tv.pitch;
     const bool own = hw_mode(dev) && bo_driver_layout(dev, tv);
     const bool read = to_buf || aspect; // aspect writes keep the other bits
     const pipe::Texture tt = own ? driver_texture(tv) : pipe::Texture{};
