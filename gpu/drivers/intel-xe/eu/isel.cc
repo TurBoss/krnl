@@ -407,8 +407,32 @@ void Isel::mul_word(Opnd d, Opnd a, Opnd w) {
     emit(Op::kMul, d, w, a);
 }
 
+// Results of a mask or a shift show it, which is enough for the digits of lower_doubles()
+void Isel::note_words(const S::Inst& in) {
+    const S::OpClass cls = S::op_info(in.op).cls;
+    if (cls == S::OpClass::kCtl) ++block;
+    if (in.dst.file != S::File::kTemp || in.dst.rel != S::kNoRel || array_of(in.dst.index)) return;
+    const auto bounded = [&](const S::Src& s, uint32_t c, uint32_t least, uint32_t most) {
+        const uint32_t v = s.file == S::File::kImm ? m.imm[s.index * 4 + S::swz_comp(s.swizzle, c)] : 0u;
+        return s.file == S::File::kImm && v >= least && v <= most;
+    };
+    uint32_t found = 0; // before the write: sources may be the old value
+    for (uint32_t c = 0; c < 4; ++c) {
+        const bool word = in.op == S::Op::kAnd    ? bounded(in.src[0], c, 0, 0xffff) || bounded(in.src[1], c, 0, 0xffff) || is_word(in.src[0], c) || is_word(in.src[1], c)
+                          : in.op == S::Op::kUShr ? bounded(in.src[1], c, 16, 31) || is_word(in.src[0], c)
+                                                  : in.op == S::Op::kMov && is_word(in.src[0], c);
+        found |= uint32_t{word} << c;
+    }
+    for (uint32_t c = 0; c < 4; ++c)
+        if (in.dst.mask >> c & 1) words[in.dst.index * 4 + c] = found >> c & 1 ? block : 0;
+}
+
+bool Isel::is_word(const S::Src& s, uint32_t comp) const {
+    return s.file == S::File::kTemp && s.rel == S::kNoRel && !s.neg && !s.abs && words[s.index * 4 + S::swz_comp(s.swizzle, comp)] == block;
+}
+
 // D x D -> low 32 bits on Gen12 without a dword multiplier (fs_visitor::lower_mul_dword_inst).
-void Isel::imul(Opnd d, Opnd a, Opnd b) {
+void Isel::imul(Opnd d, Opnd a, Opnd b, bool word_a, bool word_b) {
     const Opnd lo = vtmp(Type::kUD), hi = vtmp(Type::kUD);
     a = typed(a, Type::kUD);
     if (a.r.is_imm() && b.r.is_imm()) {
@@ -418,6 +442,9 @@ void Isel::imul(Opnd d, Opnd a, Opnd b) {
     if (a.r.is_imm() && !b.r.is_imm()) { // the halves are taken from b, which alone may be immediate
         const Opnd t = a;
         a = typed(b, Type::kUD), b = t;
+    } else if (word_a && !word_b && !b.r.is_imm()) {
+        const Opnd t = a;
+        a = typed(b, Type::kUD), b = t, word_b = true;
     }
     if (a.r.is_imm() || a.r.neg || a.r.abs) a = materialize(a); // Wa_1604601757: no modifiers with a word source
     if (b.r.is_imm()) {
@@ -439,6 +466,7 @@ void Isel::imul(Opnd d, Opnd a, Opnd b) {
         const bool one = b.r.width == 1 && !b.r.vstride && !b.r.hstride; // uniform: one value for all channels
         auto words = [&](Reg r) { return one ? scalar(r) : region(r, 16, 8, 2); };
         b0.r = words(retype(b.r, Type::kUW));
+        if (word_b) return mul_word(typed(d, Type::kUD), a, b0);
         b1.r = words(offset(retype(b.r, Type::kUW), 2));
         mul_word(lo, a, b0);
         mul_word(hi, a, b1);
@@ -632,7 +660,7 @@ void Isel::alu(const S::Inst& in, uint32_t c, Opnd d) {
         emit(Op::kAdd, dd, D(0), b);
         break;
     }
-    case S::Op::kIMul: imul(dd, D(0), D(1)); break;
+    case S::Op::kIMul: imul(dd, D(0), D(1), is_word(in.src[0], c), is_word(in.src[1], c)); break;
     case S::Op::kINeg: {
         Opnd a = D(0);
         if (a.r.is_imm()) a = materialize(a);
@@ -833,7 +861,7 @@ Opnd Isel::vote(const S::Inst& x) {
 
 const char* Isel::run() {
     const uint32_t nt = m.temps, no = static_cast<uint32_t>(m.outputs.size());
-    if (!tv.resize(size_t{nt} * 4) || !ov.resize(size_t{no} * 4)) return "out of memory";
+    if (!tv.resize(size_t{nt} * 4) || !words.resize(size_t{nt} * 4) || !ov.resize(size_t{no} * 4)) return "out of memory";
     for (uint32_t& v : tv) v = kNoV;
     for (uint32_t& v : ov) v = kNoV;
     if (m.stage == S::Stage::kCompute) {
@@ -866,6 +894,7 @@ const char* Isel::run() {
         if (g.verx10 < 70 && in.op == S::Op::kEmit && in.unit == static_cast<uint8_t>(Gs6::kTail)) returned = false;
         if (returned) continue;
         inst(in);
+        note_words(in);
         if (control && in.dst.file == S::File::kOutput && !err) hs_store(in.dst);
     }
     if (err) return err;
