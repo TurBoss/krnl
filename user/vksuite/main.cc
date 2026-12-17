@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //
 // Portable standard Vulkan: runs on krnl (libvk) and on a host Vulkan implementation for cross-checking.
+// Each test prints "[vksuite] start <call>" before it runs, so a hang names its test. VKSUITE_ONLY=<a,b,...>
+// runs only the tests whose call text contains one of the comma separated parts (e.g. VKSUITE_ONLY=geometry,gs_quads).
 
 #include <vulkan/vulkan.h>
 
@@ -22,6 +24,29 @@ constexpr VkFormat kColorFmt = VK_FORMAT_R8G8B8A8_UNORM;
 
 int g_checks = 0, g_failures = 0;
 const char* g_test = "";
+
+// The test call text contains a part of VKSUITE_ONLY, or the variable is not set
+bool test_wanted(const char* call) {
+    const char* only = getenv("VKSUITE_ONLY");
+    if (!only || !*only) return true;
+    for (const char* p = only; *p;) {
+        const char* e = strchr(p, ',');
+        const size_t n = e ? static_cast<size_t>(e - p) : strlen(p);
+        for (const char* c = call; n && *c; ++c)
+            if (strncmp(c, p, n) == 0) return true;
+        p += n + (e ? 1 : 0);
+    }
+    return false;
+}
+
+template <typename F>
+void run_test(const char* call, F&& f) {
+    if (!test_wanted(call)) return;
+    printf("[vksuite] start %s\n", call);
+    fflush(stdout);
+    f();
+}
+#define RUN(...) run_test(#__VA_ARGS__, [&] { __VA_ARGS__; })
 
 bool check(bool ok, const char* what) { // also from the threads of test_threads
     __atomic_fetch_add(&g_checks, 1, __ATOMIC_RELAXED);
@@ -3983,15 +4008,15 @@ void test_viewport_layer() {
 }
 
 void test_geometry() {
-    test_gs_limits();
+    RUN(test_gs_limits());
     if (!C.features.multiViewport) printf("[vksuite] no multiple viewports\n");
-    else if (C.viewport_layer) test_viewport_layer();
+    else if (C.viewport_layer) RUN(test_viewport_layer());
     if (!C.features.geometryShader) return;
-    if (C.features.multiViewport) test_viewports();
-    test_gs_quads();
-    test_gs_prims();
-    test_gs_rows();
-    test_gs_layers();
+    if (C.features.multiViewport) RUN(test_viewports());
+    RUN(test_gs_quads());
+    RUN(test_gs_prims());
+    RUN(test_gs_rows());
+    RUN(test_gs_layers());
 }
 
 // --- Tessellation ---
@@ -6312,85 +6337,85 @@ int main() {
 #else
 extern "C" int main() { // krnl libc entry
 #endif
-    test_instance_queries();
+    RUN(test_instance_queries());
     if (init()) {
-        test_physical_device();
-        test_proc_addr();
-        test_allocator();
-        test_memory();
-        test_buffers();
-        test_clear_copy_image();
-        test_copy_rows(VK_FORMAT_R8_UNORM, 1, "copy-rows-1");
-        test_copy_rows(VK_FORMAT_R16_SFLOAT, 2, "copy-rows-2");
-        test_copy_rows(VK_FORMAT_R8G8B8A8_UNORM, 4, "copy-rows-4");
-        test_copy_rows(VK_FORMAT_R16G16B16A16_SFLOAT, 8, "copy-rows-8");
-        test_copy_rows(VK_FORMAT_R32G32B32A32_SFLOAT, 16, "copy-rows-16");
-        test_draw();
-    test_no_attachments(1);
-    test_no_attachments(4);
-    test_variable_rate();
-    test_cull_distance();
-    test_doubles();
-        test_depth_stencil();
-        test_depth_bounds();
-        test_depth_clear_copy();
-        test_ubo_dynamic();
-        test_texture();
-        test_image_views();
-        test_anisotropy();
-        if (C.mirror_clamp) test_mirror_clamp();
+        RUN(test_physical_device());
+        RUN(test_proc_addr());
+        RUN(test_allocator());
+        RUN(test_memory());
+        RUN(test_buffers());
+        RUN(test_clear_copy_image());
+        RUN(test_copy_rows(VK_FORMAT_R8_UNORM, 1, "copy-rows-1"));
+        RUN(test_copy_rows(VK_FORMAT_R16_SFLOAT, 2, "copy-rows-2"));
+        RUN(test_copy_rows(VK_FORMAT_R8G8B8A8_UNORM, 4, "copy-rows-4"));
+        RUN(test_copy_rows(VK_FORMAT_R16G16B16A16_SFLOAT, 8, "copy-rows-8"));
+        RUN(test_copy_rows(VK_FORMAT_R32G32B32A32_SFLOAT, 16, "copy-rows-16"));
+        RUN(test_draw());
+    RUN(test_no_attachments(1));
+    RUN(test_no_attachments(4));
+    RUN(test_variable_rate());
+    RUN(test_cull_distance());
+    RUN(test_doubles());
+        RUN(test_depth_stencil());
+        RUN(test_depth_bounds());
+        RUN(test_depth_clear_copy());
+        RUN(test_ubo_dynamic());
+        RUN(test_texture());
+        RUN(test_image_views());
+        RUN(test_anisotropy());
+        if (C.mirror_clamp) RUN(test_mirror_clamp());
         else printf("[vksuite] no mirrored clamp to the edge\n");
-        test_formats();
-        test_bc_formats();
-        test_texel_buffer();
-        test_varyings();
-        test_blit();
-        test_clear_attachments();
-        test_indirect_indexed();
-        test_subpasses_mrt();
-        test_secondary();
-        test_blend_constants_spec();
-        test_linear_image();
-        test_instancing();
-        test_vertex_formats();
-        test_depth_bias();
-        test_line_width();
-        test_sync();
-        test_host_events();
-        test_memory_in_flight();
-        test_queries_cache();
-        test_timestamps();
-        test_views_pools();
-        test_dual_source();
-        test_multisample();
-        test_geometry();
-        test_tessellation();
-        test_compute_limits();
-        test_compute_ssbo();
-        test_compute_event();
-        test_compute_shared();
-        test_compute_shared_atomics();
-        test_compute_atomics();
-        test_compute_image();
-        test_compute_indirect();
-        test_compute_groups();
-        test_compute_texel_buffer();
-        test_compute_exchange();
-        test_compute_formats(false);
-        test_compute_formats(true);
-        test_compute_packed_formats();
-        test_compute_gather();
-        test_compute_scratch();
-        test_dynamic_indexing();
-        test_pipeline_statistics();
-        test_compute_graphics();
-        test_storage_graphics(false);
-        test_storage_graphics(true);
-        test_texture_units();
-        test_graphics_stores();
-        test_discard_stores();
-        test_two_devices();
-        test_threads();
+        RUN(test_formats());
+        RUN(test_bc_formats());
+        RUN(test_texel_buffer());
+        RUN(test_varyings());
+        RUN(test_blit());
+        RUN(test_clear_attachments());
+        RUN(test_indirect_indexed());
+        RUN(test_subpasses_mrt());
+        RUN(test_secondary());
+        RUN(test_blend_constants_spec());
+        RUN(test_linear_image());
+        RUN(test_instancing());
+        RUN(test_vertex_formats());
+        RUN(test_depth_bias());
+        RUN(test_line_width());
+        RUN(test_sync());
+        RUN(test_host_events());
+        RUN(test_memory_in_flight());
+        RUN(test_queries_cache());
+        RUN(test_timestamps());
+        RUN(test_views_pools());
+        RUN(test_dual_source());
+        RUN(test_multisample());
+        test_geometry(); // its tests run one by one
+        RUN(test_tessellation());
+        RUN(test_compute_limits());
+        RUN(test_compute_ssbo());
+        RUN(test_compute_event());
+        RUN(test_compute_shared());
+        RUN(test_compute_shared_atomics());
+        RUN(test_compute_atomics());
+        RUN(test_compute_image());
+        RUN(test_compute_indirect());
+        RUN(test_compute_groups());
+        RUN(test_compute_texel_buffer());
+        RUN(test_compute_exchange());
+        RUN(test_compute_formats(false));
+        RUN(test_compute_formats(true));
+        RUN(test_compute_packed_formats());
+        RUN(test_compute_gather());
+        RUN(test_compute_scratch());
+        RUN(test_dynamic_indexing());
+        RUN(test_pipeline_statistics());
+        RUN(test_compute_graphics());
+        RUN(test_storage_graphics(false));
+        RUN(test_storage_graphics(true));
+        RUN(test_texture_units());
+        RUN(test_graphics_stores());
+        RUN(test_discard_stores());
+        RUN(test_two_devices());
+        RUN(test_threads());
         shutdown();
     }
     printf("[vksuite] %d checks, %d failures\n", g_checks, g_failures);
