@@ -816,6 +816,8 @@ struct GcnDev {
     // since the last idle (anything but draws) waits for idle
     gpu::Vec<GcnBusy> busy;
     uint32_t     draw_fence = 0, tracked_work = 0, idles = 0;
+    // ctl cpu_waits=: untracked draw, target, fence, none, then idles by the first operation after the last draw
+    uint32_t     cpu_waits[4] = {}, cpu_wait_op[64] = {};
     bool         untracked = true;
     uint32_t     ring_work = 0;  // changes with every dword of work, see FbDev::hw_work
     uint32_t     reset_count = 0;
@@ -958,6 +960,10 @@ void     gcn_ring_emit(GcnDev* d, uint32_t dw);
 void     gcn_ring_commit(GcnDev* d);
 bool     gcn_ring_wait_space(GcnDev* d, uint32_t dwords);
 void     gcn_wait_idle(FbDev* self);
+bool     gcn_track_clean(const GcnDev* d);
+bool     gcn_track_fence(GcnDev* d);
+bool     gcn_track_add(GcnDev* d, uint64_t lo, uint64_t hi, bool write);
+void     gcn_track_done(GcnDev* d, bool ok);
 void     gcn_invalidate_cache(GcnDev* d);
 void     gcn_emit_cache_sync(GcnDev* d, uint32_t coher_cntl,
                              uint32_t size_256b = 0xFFFFFFFFu, uint64_t base_mc = 0u);

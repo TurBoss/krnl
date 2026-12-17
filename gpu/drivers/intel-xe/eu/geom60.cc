@@ -284,7 +284,9 @@ struct Lower {
 
 } // namespace
 
-const char* lower_gs6(const S::Module& in, const CgOptions& o, S::Module& out) { return Lower{in, o, out}.run(); }
+const char* lower_gs6(const S::Module& in, const CgOptions& o, S::Module& out) {
+    return S::vertex_streams(in) > 1 ? "geometry shader with vertex streams" : Lower{in, o, out}.run();
+}
 
 // g0 header with the primitive id and topology, g1 stream output indices and their maxima, push constants, then the slots of
 // every input vertex, two to a register
