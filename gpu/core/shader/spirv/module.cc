@@ -1353,7 +1353,7 @@ bool Front::assign_bindings() {
         m_.cbuf(0, push_vec4s_);
         if (refl_) refl_->push_constant_size = push_size_;
     }
-    if ((m_.stage == Stage::kCompute || !sbufs_.empty()) && !assign_compute()) return false;
+    if ((m_.stage == Stage::kCompute || !sbufs_.empty() || !imgs_.empty()) && !assign_compute()) return false;
     return ok() && !m_.failed();
 }
 

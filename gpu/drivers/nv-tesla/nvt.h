@@ -127,7 +127,7 @@ struct Staging {
     uint32_t report_seq = 0; // last report sequence emitted
     // Per interval of scanout flips: pipe writes, BAR1 stores, staged writes and bytes, slot waits, PGRAPH idle waits
     struct Stats {
-        uint32_t flips, writes, bar1, staged, tex, waits, idle_waits, grown, shrunk;
+        uint32_t flips, writes, bar1, staged, tex, tex_bar1, waits, idle_waits, grown, shrunk;
         uint64_t staged_bytes;
     } stats{};
 };
@@ -167,6 +167,8 @@ struct Device : nv::Gpu {
     Staging stage;
     EngTrace trace;
     bool tiling = true; // new textures block-linear in their own storage ("set tiling", pipe_tex_size)
+    // small writes to idle block-linear levels as CPU stores in GOB order through BAR1 ("set tex_bar1"), UNVERIFIED
+    bool tex_bar1 = false;
 };
 
 inline Device& dev(FbDev* self) { return static_cast<Device&>(*reinterpret_cast<nv::Gpu*>(self)); }
