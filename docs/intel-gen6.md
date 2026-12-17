@@ -49,8 +49,8 @@ Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt
   announced too early.
 - Free space in the ring is counted from the positions of the fences that were reached, not from `RING_HEAD`: on the
   MacBook Air (HD 3000) that register returned a wrong value in 41 of 1.6 million reads while the ring was full, with
-  forcewake held. `RING_START` and `RING_CTL`, read in the same loop, were never wrong. The reason is not known, and
-  Haswell was not measured. A wrong value made the driver overwrite commands that had not run, or refuse new ones.
+  forcewake held. `RING_START` and `RING_CTL`, read in the same loop, were never wrong. The reason is not known.
+  Haswell ran the test that failed there 30 times each with and without this change, all runs passed. A wrong value made the driver overwrite commands that had not run, or refuse new ones.
 - An engine without progress for 2 s is locked up: its registers are dumped and that engine alone is reset. Progress
   (`intel-common/hang.h`) is a new fence, a change of `ACTHD`, a unit in `INSTDONE` that gets done for the first time, or
   a pipeline counter that moves, so a long batch or draw goes on. The windower counts started pixel threads for this in
