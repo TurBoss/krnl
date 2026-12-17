@@ -50,6 +50,7 @@ struct Lower {
     uint32_t native;
     uint32_t imm0;    // first immediate of this pass
     bool in_turn;     // large integer code once, in a loop over both doubles
+    bool fine;        // start values within 2^-22
     uint8_t mask = 3; // doubles of the operation at hand
 
     struct Pair {
@@ -558,8 +559,8 @@ struct Lower {
         return s;
     }
 
-    // a / b, or 1 / b, on the mantissas. A start value with the error e, rounding to single precision included, has e^2 after a
-    // Newton step. The correction of a quotient squares it once more, so one step is enough there.
+    // a / b, or 1 / b, on the mantissas. A start value with the error e, rounding to a float included, has e^2 after a
+    // step v + v r with r = 1 - b v, and e^3 after v + v (r + r^2). The correction of a quotient squares the error once more.
     Src newton_div(const Src* a, const Src& b) {
         const Pair y = load(b), x = a ? load(*a) : Pair{k(kOneHi), k(0)};
         auto special = [&](const Src& e) { return op(Op::kUGe, add(e, -1), k(0x7fe)); };
@@ -567,7 +568,12 @@ struct Lower {
         const Src ey = band(shr(y.h, 20), 0x7ff), sy = special(ey), d = mantissa(y, sy);
         const Src start = f(Op::kRcp, D(Op::kD2F, d)), one = kd(kOneHi);
         Src v = D(Op::kF2D, start), sp = sy, other = v;
-        for (uint32_t i = a ? 1 : 0; i < 2; ++i) v = mad(v, mad(neg(d), v, one), v);
+        if (!a && fine) {
+            const Src r = mad(neg(d), v, one);
+            v = mad(v, mad(r, r, r), v);
+        } else {
+            for (uint32_t i = a ? 1 : 0; i < 2; ++i) v = mad(v, mad(neg(d), v, one), v);
+        }
         Src ex = k(1023);
         if (a) {
             ex = band(shr(x.h, 20), 0x7ff);
@@ -581,6 +587,8 @@ struct Lower {
         v = D(Op::kDMul, v, join({shl(add(sub(p, p1), 1023), 20), k(0)}));
         return dsel(sp, other, v);
     }
+    // The root: g near sqrt(n), h near 1 / (2 sqrt(n)) with the error e, 1.5 e^2 after a step. g + (n - g^2) h leaves the product
+    // of both. The inverse root: r = 1 - n v^2, v + v r / 2 twice, or v + v r (1/2 + 3/8 r) once for an error of e^3.
     Src newton_root(Op o, const Src& a) {
         const Pair x = load(a);
         const Src t = add(x.h, -static_cast<int32_t>(kImplicit)), positive = ult(t, k(kInfHi - kImplicit));
@@ -592,9 +600,13 @@ struct Lower {
         if (o == Op::kDSqrt) {
             v = D(Op::kDMul, n, y), y = D(Op::kDMul, y, half);
             const Src r = mad(neg(v), y, half);
-            v = mad(v, r, v), y = mad(y, r, y);
+            v = mad(v, r, v);
+            if (!fine) y = mad(y, r, y);
             v = mad(mad(neg(v), v, n), y, v);
             other = D(Op::kF2D, f(Op::kSqrt, single));
+        } else if (fine) {
+            const Src r = mad(neg(D(Op::kDMul, n, v)), v, kd(kOneHi));
+            v = mad(D(Op::kDMul, v, r), mad(r, kd(0x3fd80000), half), v);
         } else {
             for (uint32_t i = 0; i < 2; ++i) {
                 const Src r = mad(neg(D(Op::kDMul, n, v)), v, kd(kOneHi));
@@ -751,10 +763,10 @@ void Lower::lower(const Inst& in) {
 
 } // namespace
 
-bool lower_doubles(const Module& in, uint32_t native, Module& out, bool in_turn) {
+bool lower_doubles(const Module& in, uint32_t native, Module& out, bool in_turn, float start_error) {
     if (!out.copy_header(in)) return false;
     out.code.clear();
-    Lower l{out, native, static_cast<uint32_t>(in.imm.size()), in_turn};
+    Lower l{out, native, static_cast<uint32_t>(in.imm.size()), in_turn, start_error <= 0x1p-22f};
     for (const Inst& i : in.code) l.lower(i);
     return !out.failed();
 }

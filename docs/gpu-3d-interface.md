@@ -174,6 +174,14 @@ q + (n - d q) v multiplies both: 2^-55.9, or 0.14 ulp, next to the rounding. Wit
 roots 8, only division stays within its limit. Each backend with native addition and multiplication has to check its functions
 against this.
 
+A backend states a smaller error as `start_error`. From 2^-22 on one step is enough for the others, too, and the results stay
+within 1.5 ulp. The start value has an error e below 2^-21.6 with the rounding of the operand:
+
+- Reciprocal, 30 instead of 31 instructions: v + v (r + r^2) with r = 1 - d v leaves e^3 < 2^-64.
+- Square root, 27 instead of 28: h, half the inverse root, keeps the error e. After a step the root has 1.5 e^2, and the
+  correction g + (n - g^2) h leaves the product of both, below 2^-64.
+- Inverse square root, 24 instead of 27: v + v r (1/2 + 3/8 r) with r = 1 - n v^2 leaves 5/16 r^3, 2.5 e^3 < 2^-63.
+
 Denormal 32-bit floats may be kept or flushed to zero, GLSL and SPIR-V allow both and the IR does not choose. Sandy Bridge,
 Haswell and DG1 as we set it up flush them, the software pipe keeps them. No pass may depend on either. piglit's
 `fs-underflow-fma-compare-zero` expects the flush and fails on the software pipe; that is no fault of it. So
