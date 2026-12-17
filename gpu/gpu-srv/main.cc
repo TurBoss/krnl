@@ -853,6 +853,10 @@ uint32_t tex_read(const SurfaceView& t, uint32_t off, uint32_t idx) {
 bool color_read(fb::FbDev* dev, const gpusrv::BoView& v, const gpu::pipe::Rect& r, bool raw, uint32_t* out) {
     constexpr uint32_t kBandBytes = 1u << 20; // stays in the cache of the CPU between the two copies
     const uint32_t row = r.w * (v.bpp / 8u), pitch = (row + 3u) & ~3u, most = row < kBandBytes ? kBandBytes / row : 1u;
+    if ((raw || v.bpp == 32u) && dev->color_read && dev->color_read(dev, v.color, r, reinterpret_cast<uint8_t*>(out), pitch)) {
+        for (size_t i = 0; !raw && i < size_t{r.w} * r.h; ++i) out[i] = abi::le32_to_cpu(out[i]);
+        return true;
+    }
     for (uint32_t at = 0, n; at < r.h; at += n) {
         n = r.h - at < most ? r.h - at : most;
         gpusrv::ColorView from;

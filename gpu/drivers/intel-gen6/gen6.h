@@ -84,7 +84,7 @@ struct Engine {
 // A register that shows X tiles at a pool offset as linear rows in the aperture
 struct Fence {
     uint64_t off = 0, bytes = 0; // no bytes: free
-    uint32_t pitch = 0;
+    uint32_t pitch = 0, tiling = 0;
     uint64_t last_use = 0;
 };
 
@@ -282,15 +282,20 @@ bool rcs_park(Device& d); // before the GT may sleep; false: it must not
 bool blt_init(Device& d);
 bool color_2d_hook(FbDev* self, const ColorOp& op);
 bool tiles_read(Device& d, const ColorSurf& s, const gpu::pipe::Rect& r, CpuRows& out); // into d.readback
-bool tiles_write(Device& d, const ColorSurf& s, const gpu::pipe::Rect& r);              // back from there
+bool tiles_rows(Device& d, const ColorSurf& s, const gpu::pipe::Rect& r, CpuRows& out);
+bool tiles_write(Device& d, const ColorSurf& s, const gpu::pipe::Rect& r);
+bool color_read_hook(FbDev* self, const ColorSurf& s, const gpu::pipe::Rect& r, uint8_t* out, uint32_t pitch);              // back from there
 
 // tiles.cc
 inline constexpr uint32_t kTileX = 512, kTileXRows = 8; // bytes wide
+inline constexpr uint32_t kTileY = 128, kTileYRows = 32;
 uint32_t fence_count(const Device& d);
 void fences_clear(Device& d);
 void swizzle_off(Device& d);
 void fences_drop(Device& d, uint64_t off, uint64_t bytes);
-bool fence_take(Device& d, uint64_t off, uint64_t bytes, uint32_t pitch); // until others need its register
+bool fence_take(Device& d, uint64_t off, uint64_t bytes, uint32_t pitch, uint32_t tiling); // until others need its register
+bool tiles_draw(Device& d, const ColorSurf& s, const gpu::pipe::Rect& r, uint64_t gtt, uint32_t row, bool write); // Y tiles to rows or back
+bool tiles_2d(Device& d, const ColorOp& op); // with Y tiles
 void color_hooks(Device& d);
 
 // display.cc

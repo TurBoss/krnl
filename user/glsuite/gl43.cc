@@ -1146,6 +1146,65 @@ void depth_levels() {
     glDeleteFramebuffers(1, &f), glDeleteTextures(1, &t), glDeleteProgram(p), glDeleteProgram(s);
 }
 
+// Draws, clears, copies and reads of parts in any order, without a clear of a whole image after the first, against a model
+void color_turns() {
+    static const struct { GLenum fmt; GLuint keeps, sets; } kFormat[] = { // channels stored, and what reads find in the others
+        {GL_R8, 0xff, 0xff000000}, {GL_RG8, 0xffff, 0xff000000}, {GL_RGBA8, ~0u, 0}, {GL_SRGB8_ALPHA8, ~0u, 0}, {GL_RGB10_A2, ~0u, 0}, {GL_RGBA16F, ~0u, 0}, {GL_RGBA32F, ~0u, 0}};
+    static const GLint kSize[][2] = {{301, 203}, {128, 33}, {17, 5}};
+    constexpr GLint kMax = 301 * 203, kOps = 160;
+    static GLuint model[3][kMax], got[kMax];
+    GLuint f[3], rb[2], tex, seed = 1;
+    const auto rnd = [&](GLint n) { return static_cast<GLint>((seed = seed * 1664525u + 1013904223u) >> 16) % n; };
+    const GLuint p = pipeline(nullptr, "uniform vec4 c; out vec4 o; void main() { o = c; }");
+    const GLint at = glGetUniformLocation(p, "c");
+    GLint old = 0;
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &old), glUseProgram(p), glEnable(GL_SCISSOR_TEST);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1), glPixelStorei(GL_UNPACK_ALIGNMENT, 1), glGenFramebuffers(3, f);
+    for (const auto& c : kFormat)
+        for (const auto& size : kSize) {
+            const GLint w = size[0], h = size[1];
+            glGenRenderbuffers(2, rb), glGenTextures(1, &tex), glBindTexture(GL_TEXTURE_2D, tex), nearest(GL_TEXTURE_2D);
+            glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(c.fmt), w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            for (GLint i = 0; i < 3; ++i) { // two renderbuffers and a texture
+                glBindFramebuffer(GL_FRAMEBUFFER, f[i]);
+                if (i < 2) glBindRenderbuffer(GL_RENDERBUFFER, rb[i]), glRenderbufferStorage(GL_RENDERBUFFER, c.fmt, w, h), glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb[i]);
+                else glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+            }
+            glViewport(0, 0, w, h);
+            for (GLint op = 0; op < kOps && g_ok; ++op) {
+                const bool first = op < 3;
+                const GLint to = first ? op : rnd(3), from = (to + 1 + rnd(2)) % 3, kind = first ? 0 : rnd(5), rw = first ? w : 1 + rnd(w), rh = first ? h : 1 + rnd(h);
+                const GLint x = rnd(w - rw + 1), y = rnd(h - rh + 1), sx = rnd(w - rw + 1), sy = rnd(h - rh + 1);
+                const GLuint v = (static_cast<GLuint>(rnd(65536)) << 8 | static_cast<GLuint>(rnd(256)) | static_cast<GLuint>(rnd(2)) * 0xff000000u);
+                const GLfloat b[4] = {static_cast<GLfloat>(v & 255) / 255, static_cast<GLfloat>(v >> 8 & 255) / 255, static_cast<GLfloat>(v >> 16 & 255) / 255, static_cast<GLfloat>(v >> 24) / 255};
+                glBindFramebuffer(GL_FRAMEBUFFER, f[to]), glScissor(x, y, rw, rh);
+                if (kind == 0) glClearColor(b[0], b[1], b[2], b[3]), glClear(GL_COLOR_BUFFER_BIT);
+                else if (kind == 1) glUniform4fv(at, 1, b), draw();
+                else if (kind == 2) glBindFramebuffer(GL_READ_FRAMEBUFFER, f[from]), glBlitFramebuffer(sx, sy, sx + rw, sy + rh, x, y, x + rw, y + rh, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+                else if (kind == 3 && to == 2) glBindFramebuffer(GL_READ_FRAMEBUFFER, f[from]), glCopyTexSubImage2D(GL_TEXTURE_2D, 0, x, y, sx, sy, rw, rh);
+                for (GLint j = 0; j < rh && kind < 4; ++j)
+                    for (GLint i = 0; i < rw; ++i) {
+                        GLuint& m = model[to][(y + j) * w + x + i];
+                        if (kind < 2) m = (v & c.keeps) | c.sets;
+                        else if (kind == 2 || to == 2) m = model[from][(sy + j) * w + sx + i];
+                    }
+                const bool get = kind == 4 && to == 2 && rnd(2);
+                const GLint gx = get ? 0 : x, gy = get ? 0 : y, gw = get ? w : rw, gh = get ? h : rh;
+                if (get) glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, got);
+                else if (rnd(2)) glBindFramebuffer(GL_READ_FRAMEBUFFER, f[to]), glReadPixels(x, y, rw, rh, GL_RGBA, GL_UNSIGNED_BYTE, got);
+                else continue;
+                GLint bad = 0;
+                for (GLint j = 0; j < gh; ++j)
+                    for (GLint i = 0; i < gw; ++i)
+                        if (const GLuint g = got[j * gw + i], m = model[to][(gy + j) * w + gx + i]; g != m && !bad++)
+                            printf("  format %x, %dx%d, step %d of kind %d, image %d: pixel %d, %d is %08x, not %08x\n", c.fmt, w, h, op, kind, to, gx + i, gy + j, g, m);
+                if (bad) printf("  %d pixels differ\n", bad), g_ok = false;
+            }
+            glDeleteRenderbuffers(2, rb), glDeleteTextures(1, &tex);
+        }
+    glDisable(GL_SCISSOR_TEST), glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(old)), glDeleteFramebuffers(3, f), glDeleteProgram(p);
+}
+
 // Clears of the whole image and of parts, depth tested draws, blits and reads in any order, on levels and layers, against a model
 void depth_clears() {
     struct Pix { GLfloat z; GLuint s; };
@@ -2024,6 +2083,7 @@ constexpr Test kTests[] = {
     {"texture_sub_image", texture_sub_image, {"GL_ARB_get_texture_sub_image", "GL_ARB_texture_storage"}},
     {"compressed_levels", compressed_levels, {"GL_EXT_texture_compression_s3tc"}},
     {"depth_levels", depth_levels, {"GL_ARB_texture_storage"}},
+    {"color_turns", color_turns, {}},
     {"depth_clears", depth_clears, {"GL_ARB_texture_storage"}},
     {"depth_samples", depth_samples, {"GL_ARB_texture_multisample"}},
     {"stencil_texturing", stencil_texturing, {"GL_ARB_stencil_texturing", "GL_ARB_texture_storage"}},
