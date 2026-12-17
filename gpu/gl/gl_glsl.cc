@@ -2225,7 +2225,7 @@ void emit_raster() {
     w[2] = static_cast<uint32_t>(cull);
     w[3] = poly_mode(g.poly_mode_front);
     w[4] = poly_mode(g.poly_mode_back);
-    w[5] = fbits(g.poly_offset_factor), w[6] = fbits(g.poly_offset_units), w[7] = fbits(0.0f);
+    w[5] = fbits(g.poly_offset_factor), w[6] = fbits(g.poly_offset_units), w[7] = fbits(g.poly_offset_clamp);
     // Widths clamp to the implementation range (GL 2.1 section 3.4); aliased widths round in the backend
     const float lw_max = g.pipe_caps.max_line_width ? __builtin_bit_cast(float, g.pipe_caps.max_line_width) : g.line_width;
     const float lw = g.line_width < 1.0f ? 1.0f : g.line_width > lw_max ? lw_max : g.line_width;

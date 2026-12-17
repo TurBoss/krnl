@@ -623,7 +623,7 @@ struct SavedAttrib {
     bool front_ccw;
     CullMode cull_mode;
     GLenum cull_face, poly_mode, poly_mode_front, poly_mode_back;
-    float poly_offset_factor, poly_offset_units;
+    float poly_offset_factor, poly_offset_units, poly_offset_clamp;
     // GL_LINE_BIT, GL_POLYGON_STIPPLE_BIT
     float line_width;
     uint16_t line_stipple_pattern, line_stipple_factor;
@@ -785,7 +785,7 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     GLenum    fog_coord_src;
     float     alpha_ref, line_width, sample_cov_val, min_sample_shading;
     uint32_t  sample_mask; // GL_SAMPLE_MASK_VALUE
-    float     poly_offset_factor, poly_offset_units;
+    float     poly_offset_factor, poly_offset_units, poly_offset_clamp;
     float     blend_color[4];
     GLenum    logic_op; // glLogicOp
     uint16_t  line_stipple_pattern, line_stipple_factor;

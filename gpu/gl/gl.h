@@ -183,6 +183,7 @@ void glPatchParameterfv(GLenum pname, const GLfloat *values);
 #define GL_POLYGON_OFFSET_FILL      0x8037u
 #define GL_POLYGON_OFFSET_FACTOR    0x8038u
 #define GL_POLYGON_OFFSET_UNITS     0x2A00u
+#define GL_POLYGON_OFFSET_CLAMP     0x8E1Bu
 #define GL_RESCALE_NORMAL           0x803Au
 #define GL_MULTISAMPLE              0x809Du
 #define GL_SAMPLE_ALPHA_TO_COVERAGE 0x809Eu
@@ -597,6 +598,8 @@ void           glColorMask(GLboolean r, GLboolean g, GLboolean b, GLboolean a);
 void           glShadeModel(GLenum mode);
 void           glPolygonMode(GLenum face, GLenum mode);
 void           glPolygonOffset(GLfloat factor, GLfloat units);
+void           glPolygonOffsetClamp(GLfloat factor, GLfloat units, GLfloat clamp);
+void           glPolygonOffsetClampEXT(GLfloat factor, GLfloat units, GLfloat clamp);
 void           glPointSize(GLfloat size);
 void           glLineWidth(GLfloat width);
 void           glHint(GLenum target, GLenum mode);

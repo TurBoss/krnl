@@ -277,6 +277,32 @@ void mirror_clamp() {
     glBindSampler(0, 0), glDeleteSamplers(1, &s), glDeleteTextures(1, &t), glDeleteProgram(p);
 }
 
+// A plane with a slope of 1/256 for each pixel, moved by 64 slopes or by the limit if that is less
+void offset_clamp(GLuint fb) {
+    GLuint t, df;
+    glGenTextures(1, &t), glBindTexture(GL_TEXTURE_2D, t), glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, kN, kN, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr), nearest(GL_TEXTURE_2D);
+    glGenFramebuffers(1, &df), glBindFramebuffer(GL_FRAMEBUFFER, df), glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, t, 0);
+    glDrawBuffer(GL_NONE), glReadBuffer(GL_NONE);
+    const GLuint p = program("#version 130\nvoid main() { vec2 c = vec2(gl_VertexID & 1, gl_VertexID >> 1) * 4 - 1; gl_Position = vec4(c, c.x * 0.125 - 0.125, 1); }",
+                             "#version 130\nvoid main() {}");
+    static constexpr struct { GLfloat factor, clamp, moved; } kCases[] = {{0, 0, 0}, {64, 0, 0.25f}, {64, 0.125f, 0.125f}, {64, 0.5f, 0.25f}, {-64, -0.0625f, -0.0625f}, {-64, 0.125f, -0.25f}};
+    glEnable(GL_DEPTH_TEST), glDepthFunc(GL_ALWAYS), glEnable(GL_POLYGON_OFFSET_FILL), glUseProgram(p);
+    for (const auto& c : kCases) {
+        GLfloat v = 1, z[kN][kN];
+        glPolygonOffsetClamp(c.factor, 0, c.clamp), glGetFloatv(GL_POLYGON_OFFSET_CLAMP, &v), g_ok = g_ok && v == c.clamp;
+        glClear(GL_DEPTH_BUFFER_BIT), glDrawArrays(GL_TRIANGLES, 0, 3);
+        glReadPixels(0, 0, kN, kN, GL_DEPTH_COMPONENT, GL_FLOAT, z);
+        for (int x = 1; x < kN; x += 5) {
+            const float flat = 0.375f + (static_cast<float>(x) + 0.5f) / 256, want = flat + c.moved;
+            if (close(z[9][x], want, 0.001f)) continue;
+            printf("  factor %d, limit %d/1000, pixel %d: %d, not %d (1/1000)\n", static_cast<int>(c.factor), static_cast<int>(c.clamp * 1000), x, static_cast<int>(z[9][x] * 1000), static_cast<int>(want * 1000));
+            g_ok = false;
+        }
+    }
+    glPolygonOffset(0, 0), glDisable(GL_POLYGON_OFFSET_FILL), glDisable(GL_DEPTH_TEST), glDepthFunc(GL_LESS);
+    glBindFramebuffer(GL_FRAMEBUFFER, fb), glDeleteFramebuffers(1, &df), glDeleteTextures(1, &t), glDeleteProgram(p);
+}
+
 // A quarter for each instance: in front of all planes, behind one, behind two in part only, and clipped in the middle
 void cull_distances() {
     const char* vs = "#version 150\n#extension GL_ARB_cull_distance : require\nout gl_PerVertex { vec4 gl_Position; float gl_ClipDistance[1]; float gl_CullDistance[3]; }; out vec3 vc;\n"
@@ -568,6 +594,7 @@ void gl4_tests(void (*check)(const char* name, bool ok), bool (*skip)(const char
     run("GL_ARB_texture_cube_map_array", cube_arrays);
     run("GL_ARB_cull_distance", cull_distances);
     run("GL_ARB_texture_mirror_clamp_to_edge", mirror_clamp);
+    run("GL_ARB_polygon_offset_clamp", [&] { offset_clamp(fb); });
     run("GL_ARB_sample_shading", [&] { sample_shading(fb); });
     run("GL_ARB_viewport_array", [&] { viewports(fb); });
     run("GL_AMD_vertex_shader_viewport_index", [&] { vertex_layers(fb); });
