@@ -1336,7 +1336,7 @@ NVC_HDRS := gpu/drivers/nv-common/nv_mmio.h gpu/drivers/nv-common/gpu.h gpu/driv
 	gpu/drivers/nv-common/disp.h gpu/drivers/common/mode.h gpu/drivers/common/edid.h $(I2C_CORE_HDRS) \
 	gpu/core/util/range_heap.h gpu/core/vec.h user/common/vec.h $(FB_DRV_H) $(ABI_HDRS)
 
-NVF_SRCS := driver vm fifo gr accel pipe compute prog sm20
+NVF_SRCS := driver vm fifo gr accel lost pipe compute prog sm20
 NVF_CG_SRCS := isel ra emit
 NVF_OBJS := $(patsubst %,$(USER_DIR)/fb_nvf_%.o,$(NVF_SRCS)) $(patsubst %,$(USER_DIR)/fb_nvf_cg_%.o,$(NVF_CG_SRCS))
 NVF_HDRS := gpu/drivers/nv-fermi/cg/sm20_cg.h gpu/drivers/nv-fermi/cg/lir.h gpu/drivers/nv-fermi/nvf.h gpu/drivers/nv-fermi/accel.h gpu/drivers/nv-fermi/prog.h gpu/drivers/nv-fermi/pipe_int.h gpu/drivers/nv-fermi/sm20.h gpu/drivers/nv-fermi/gr_gf100_data.h gpu/drivers/nv-fermi/layout.h \
@@ -1378,6 +1378,7 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_gcn_pipe.o \
 	$(USER_DIR)/fb_gcn_gart.o \
 	$(USER_DIR)/fb_gcn_tiling.o \
+	$(USER_DIR)/fb_gcn_ring.o \
 	$(USER_DIR)/fb_common_mode.o \
 	$(USER_DIR)/fb_common_tnl.o \
 	$(NVC_OBJS) \
@@ -1483,6 +1484,10 @@ $(USER_DIR)/fb_gcn_gart.o: gpu/drivers/amd-gcn/gcn_gart.cc $(GCN_HDRS)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
 $(USER_DIR)/fb_gcn_tiling.o: gpu/drivers/amd-gcn/gcn_tiling.cc $(GCN_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+$(USER_DIR)/fb_gcn_ring.o: gpu/drivers/amd-gcn/gcn_ring.cc $(GCN_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
@@ -1669,7 +1674,7 @@ $(USER_DIR)/2dsuite.elf: user/2dsuite/main.cc user/common/fbshown.h user/common/
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/2dsuite.o $(USER_SDL_LIB) $(LIBC_LIB) $(USER_LIB)
 
 USER_VK_LIB  := build/$(ARCH)/libvk.a
-VK_OBJS      := $(patsubst %,$(USER_DIR)/vk_%.o,cmd device drm exec format object proc wsi)
+VK_OBJS      := $(patsubst %,$(USER_DIR)/vk_%.o,cmd device drm exec format object phys2 proc wsi)
 VK_HDRS      := include/vulkan/vulkan.h include/vulkan/vulkan_core.h include/vulkan/vk_platform.h
 
 $(VK_OBJS): $(USER_DIR)/vk_%.o: gpu/vk/vk_%.cc gpu/vk/vk_int.h gpu/vk/vk_cmd.h $(VK_HDRS) $(GPU_CORE_HDRS) $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h

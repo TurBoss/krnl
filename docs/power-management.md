@@ -164,6 +164,17 @@ counters and which codes of the limit they have follows Linux's `turbostat` and 
 energy counters have 32 bits: at 15 W they start over after about 70 minutes, and a longer measurement would be wrong. Only the superuser
 may read them, because precise energy values tell what other programs compute.
 
+`power limits` are those of the package (register 0x610): limit 1 for the average over seconds, limit 2 for a short time. They are what the
+firmware set and can be above the TDP. `held back by` is read at the end of the interval and tells why a clock is below the one
+asked for: `package` from 0x1B1 (thermal, prochot, critical, power), and on Haswell `cores`, `graphics` and `ring` from 0x690, 0x6B0 and 0x6B1
+(`pl1`, `pl2`: the limits of the package; `power`: that of the cores or graphics; `current`: of the supply). `powerstat -u` also has the
+`log_` fields, with every reason since the bits were last cleared. krnl writes none of these registers.
+
+Surface Pro 3 (i7-4650U, TDP 15 W), `glgears --stress 4` from a cold start, a reading each second for 110 s: the package goes to 16.9 W in the
+first two seconds and stays there, graphics at 650 to 850 MHz with 1100 requested. The CPU names `pl2` in 106 of 111 readings, the first at
+57 °C, and `thermal` for graphics in the other 5, at almost 90 °C. Both limits in 0x610 are 25 W, also under load, and the copy of
+that register in the memory controller (0x59A0) is switched off. Where the 17 W come from is not known.
+
 `scripts/test-cpu-power.cc` checks the registers of each CPU against the filter of the kernel. QEMU has none of the counters.
 
 ## Measurements

@@ -105,6 +105,7 @@ constexpr uint32_t kIncompatMetaBg      = 0x0010u;
 constexpr uint32_t kIncompatExtents     = 0x0040u;
 constexpr uint32_t kIncompat64Bit       = 0x0080u;
 constexpr uint32_t kIncompatFlexBg      = 0x0200u;
+constexpr uint32_t kIncompatCsumSeed    = 0x2000u;
 
 constexpr uint32_t kRoCompatSparseSuper = 0x0001u;
 constexpr uint32_t kRoCompatLargeFile   = 0x0002u;

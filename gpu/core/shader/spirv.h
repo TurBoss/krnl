@@ -114,6 +114,10 @@ struct IoBinding {
     uint32_t reg = 0; // index into Module::inputs / Module::outputs
 };
 
+// Vulkan: values of the draw in cbuf 0, behind the largest block of push constants
+constexpr uint32_t kDrawConstVec4 = 8;
+enum DrawConst : uint8_t { kDrawFirstInstance };
+
 struct SpirvReflection {
     Stage stage = Stage::kVertex;
     Vec<IoBinding> inputs, outputs;
@@ -124,6 +128,7 @@ struct SpirvReflection {
     uint32_t local_size[3] = {1, 1, 1}; // compute workgroup size
     uint32_t shared_bytes = 0;
     uint32_t push_constant_size = 0; // bytes used in cbuf 0
+    uint8_t draw_consts = 0;         // DrawConst bits the shader reads
     uint16_t sizes_cbuf = 0;         // hidden cbuf of storage buffer range sizes, 0 when unused
     uint32_t clip_distances = 0;     // clip distance components written
     uint32_t cull_distances = 0;     // cull distance components written

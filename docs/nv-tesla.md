@@ -128,7 +128,8 @@ handle, SRCCOPY, no clip, no colour key, safe overlap, COND ALWAYS. Surfaces are
   for both orders and keeps the one that matches the CPU expansion
   (`Device::sifc_order`). If neither matches, the hook stays unset and gpu-srv expands glyphs in software.
 - `hw_wait_idle`: fence round trip, then `0x400700 == 0`.
-- Lost channel: a fence that does not signal within 2 s (also at a ring wrap) marks the channel lost,
+- Lost channel: a fence that does not signal within 2 s of the channel's last progress (GP_GET or the reference
+  word, `chan_progress`; also at a ring wrap) marks the channel lost,
   reports the PFIFO/PGRAPH error, and withdraws all 2D hooks, so gpu-srv continues in software instead of
   waiting 2 s per request. Nothing is submitted afterwards.
 
@@ -174,7 +175,8 @@ abandoned).
   no depth with a linear target), M2MF copies, pixel SIFC and 2D blits between pitch and block-linear views.
   Checked: the boot self-test, a depth draw through colour and zeta copies with the write-back at flush, a
   colour-only draw into the pitch target, a 2D fill after a depth draw, a refused Z16 draw writing the copies
-  back, and the lost channel dropping the 3D hooks.
+  back, and the lost channel dropping the fixed-function hooks; hw_lost is set and the pipe hooks stay,
+  gpu-srv refuses their work (docs/gpu-3d-interface.md, GPU resets).
 - `tmp/g80-test` (`run_tests.sh g80_test`) covers the code generator: golden encodings, the driver contract
   and differential execution against the IR interpreter on a quad simulator.
 - `tmp/nvdisp-test` covers the Tesla display path (G80 EVO, cold G94 start with EDID, nv50/gt215 PLLs,

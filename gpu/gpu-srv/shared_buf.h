@@ -71,6 +71,7 @@ public:
         const uint32_t bit = 1u << (r.engine & 31u);
         down_ = r.ok ? down_ & ~bit : down_ | bit;
     }
+    void revive() { down_ = 0; } // the driver has a new ring: nothing from before runs
     void reap(abi::IoRing& ring, fb::FbDev* d) {
         for (size_t i = down_ ? 0 : all_.size(); i-- > 0;)
             if (all_[i].val.closed) release(ring, d, all_[i].id);

@@ -242,6 +242,7 @@ struct Fat32Fs {
         abi::Sqe sync = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(blk_fd), 0, 0, 0, 302);
         sync.flags = abi::kSqeFlagShm;
         sync.aux[0] = shm_id;
+        sync.aux[1] = abi::kBlkSyncDrive;
         return usr::call_service(*ring, sync) >= 0 && ok;
     }
 

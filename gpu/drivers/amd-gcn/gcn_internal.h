@@ -1055,12 +1055,37 @@ void     gcn_ring_commit(GcnDev* d);
 bool     gcn_ring_wait_space(GcnDev* d, uint32_t dwords);
 void     gcn_wait_idle(FbDev* self);
 bool     gcn_track_clean(const GcnDev* d);
+uint64_t gcn_clock_us(const GcnDev* d); // 0 without a clock
+void     gcn_still_working(const GcnDev* d); // clients of a server that answers nobody for seconds go on waiting
+
+// Blocking waits tell the kernel the server still works at least this often; each keeps its own limit
+inline constexpr uint64_t kGcnStillWorkingUs = 1000000u;
+// Polls cond(spin) up to spins times, flushing the HDP every flush_mask + 1 polls; false when the limit ran out
+template <class Cond> bool gcn_poll(const GcnDev* d, uint32_t spins, uint32_t flush_mask, Cond&& cond) {
+    uint64_t told = 0u;
+    for (uint32_t spin = 0u; spin < spins; ++spin) {
+        if ((spin & flush_mask) == 0u) gcn_hdp_flush(d);
+        if (cond(spin)) return true;
+        if ((spin & 4095u) == 4095u) { // reading the clock costs more than a poll
+            const uint64_t now = gcn_clock_us(d);
+            if (!told) told = now;
+            else if (now - told >= kGcnStillWorkingUs) gcn_still_working(d), told = now;
+        }
+        asm volatile("" ::: "memory");
+    }
+    return false;
+}
 bool     gcn_track_fence(GcnDev* d);
 bool     gcn_track_add(GcnDev* d, uint64_t lo, uint64_t hi, bool write);
 void     gcn_track_done(GcnDev* d, bool ok);
 bool     gcn_blit_2d_draw(GcnDev* d, uint32_t dst_off, uint32_t src_off, uint32_t pitch_px, uint32_t dx, uint32_t dy,
                           uint32_t sx, uint32_t sy, uint32_t w, uint32_t h);
 void     gcn_invalidate_cache(GcnDev* d);
+void     gcn_log_cons(abi::IoRing& ring, const char* msg, size_t len);
+// gcn_ring.cc: a ring that answers its fence again (hw_lost cleared), and one given up after a timeout at where
+void     gcn_ring_up(GcnDev* d);
+void     gcn_ring_disable(GcnDev* d, char where);
+size_t   gcn_lost_str(const GcnDev* d, char* buf, size_t p);
 void     gcn_emit_cache_sync(GcnDev* d, uint32_t coher_cntl,
                              uint32_t size_256b = 0xFFFFFFFFu, uint64_t base_mc = 0u);
 void     gcn_emit_prim_type(GcnDev* d, uint32_t prim);

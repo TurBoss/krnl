@@ -88,6 +88,7 @@ namespace {
 
 constexpr uint32_t kNone = 0xffffffffu;
 constexpr uint8_t kNoReg = 0xff;
+const char* const kTupleFail = "register allocation failed: too many unspillable values (texture tuples) live at once for max_gprs";
 
 struct Interval {
     uint32_t start = kNone, end = 0;
@@ -105,10 +106,12 @@ private:
     Vec<Interval> iv_;
     Vec<uint8_t> quad_;     // defined between quadon and quadpop
     Vec<uint32_t> partner_; // scalar move partner: its register is preferred
+    uint32_t reserved_ = 0; // top registers kept for quadon region values once other values took all the rest
 
     const char* intervals();
     const char* scan(Vec<uint32_t>& spill, uint32_t& top);
     const char* rewrite(const Vec<uint32_t>& spill);
+    uint32_t quad_demand() const;
 };
 
 const char* Ra::intervals() {
@@ -198,6 +201,8 @@ const char* Ra::scan(Vec<uint32_t>& spill, uint32_t& top) {
     for (uint8_t& c : cls) c = 0;
     for (const Fixed& f : fixed)
         if (f.reg < max_) cls[f.reg] = 1;
+    for (uint32_t r = max_ - reserved_; r < max_; ++r)
+        if (!cls[r]) cls[r] = 2;
     auto busy = [&](uint32_t r, uint32_t at) { return owner[r] != kNone && iv_[owner[r]].end >= at; };
 
     for (uint32_t v : order) {
@@ -245,7 +250,7 @@ const char* Ra::scan(Vec<uint32_t>& spill, uint32_t& top) {
                 if (!spill.push(v)) return "out of memory";
                 continue;
             }
-            if (found == kNone) return "register allocation failed: too many unspillable values (texture tuples) live at once for max_gprs";
+            if (found == kNone) return kTupleFail;
             for (uint32_t k = 0; k < sz; ++k)
                 if (busy(found + k, x.start) && !spill.push(owner[found + k])) return "out of memory";
         }
@@ -447,6 +452,20 @@ const char* Coalescer::run() {
     return L_.code.resize(w) ? nullptr : "out of memory";
 }
 
+// Registers that quadon region values need at once, tuples aligned to 4
+uint32_t Ra::quad_demand() const {
+    uint32_t most = 0;
+    for (uint32_t v = 0; v < quad_.size(); ++v) {
+        if (!quad_[v] || iv_[v].start == kNone) continue;
+        uint32_t n = 0;
+        for (uint32_t w = 0; w < quad_.size(); ++w)
+            if (quad_[w] && iv_[w].start <= iv_[v].start && iv_[v].start <= iv_[w].end)
+                n += L_.vregs[w].size > 2 ? 4 : L_.vregs[w].size;
+        most = n > most ? n : most;
+    }
+    return most;
+}
+
 const char* Ra::run(uint32_t& gprs, uint32_t& spills) {
     if (max_ > g80::kMaxGpr) max_ = g80::kMaxGpr;
     for (const VReg& r : L_.vregs) // the FP output registers are needed whatever the limit
@@ -463,7 +482,14 @@ const char* Ra::run(uint32_t& gprs, uint32_t& spills) {
         for (uint8_t& p : phys_) p = kNoReg;
         Vec<uint32_t> spill;
         uint32_t top = 0;
-        if (const char* e = scan(spill, top)) return e;
+        if (const char* e = scan(spill, top)) {
+            // other values took the registers the region tuples need (the class stays with a register for the
+            // whole program): keep the top ones for the region values, the others spill instead
+            const uint32_t want = (quad_demand() + max_ % 4 + 3) & ~3u;
+            if (e != kTupleFail || reserved_ >= want || want + 8 > max_) return e;
+            reserved_ = want;
+            continue;
+        }
         if (spill.empty()) {
             gprs = top < 4 ? 4 : top;
             return nullptr;

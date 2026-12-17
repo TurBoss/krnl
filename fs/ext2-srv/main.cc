@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "common/klog.h"
 #include "common/lru_cache.h"
 #include "common/open_files.h"
 #include "common/ring_client.h"
@@ -137,6 +138,8 @@ struct Ext2Fs {
     uint32_t num_groups;
     uint32_t feature_incompat;
     bool     is_ext4;
+    const char* read_only; // why nothing may be written, or nullptr
+    bool     orphans_released;
 
     // Group 0 cached counters (kept in sync with gd_raw for statfs/compat).
     uint32_t bg_block_bitmap;
@@ -184,6 +187,7 @@ struct Ext2Fs {
         }
         uint8_t* bounce = reinterpret_cast<uint8_t*>(shm_buf) + kBlockBounceOff;
         if (is_write) {
+            if (read_only) return false;
             for (size_t i = 0; i < block_size; ++i) bounce[i] = buf[i];
         }
         abi::Sqe sq = usr::make_sqe(is_write ? abi::OpCode::kWrite : abi::OpCode::kRead,
@@ -306,6 +310,7 @@ struct Ext2Fs {
     }
 
     bool flush_super_and_gd() {
+        if (read_only) return false;
         wr_le32(sb_raw + ext2::kSbFreeBlocksCount, free_blocks_count);
         wr_le32(sb_raw + ext2::kSbFreeInodesCount, free_inodes_count);
         if (block_size == 1024u) {
@@ -911,6 +916,32 @@ struct Ext2Fs {
         }
     }
 
+    // Whether a request may change the volume. The first one clears the orphans, as a mount alone writes nothing.
+    bool begin_write() {
+        if (read_only) return false;
+        if (!orphans_released) orphans_released = true, release_orphans();
+        return true;
+    }
+
+    // Why a volume may only be read, by the rules for feature flags and the state; nullptr: it may be written.
+    static const char* why_read_only(const uint8_t* sb) {
+        const bool rev1 = rd_le32(sb + ext2::kSbRevLevel) >= ext2::kDynamicRev;
+        const uint32_t ro = rev1 ? rd_le32(sb + ext2::kSbFeatureRoCompat) : 0u, state = rd_le16(sb + ext2::kSbState);
+        constexpr uint32_t kKept = ext2::kRoCompatSparseSuper | ext2::kRoCompatLargeFile | ext2::kRoCompatHugeFile | ext2::kRoCompatDirNlink |
+                                   ext2::kRoCompatExtraIsize;
+        if (rev1 && (rd_le32(sb + ext2::kSbFeatureIncompat) & ext2::kIncompatRecover)) return "its journal has to be replayed";
+        if (ro & ~kKept) return "it has features that writes would break, such as checksums";
+        if (!(state & ext2::kStateValid) || (state & ext2::kStateError)) return "it was not unmounted cleanly";
+        return nullptr;
+    }
+
+    static bool readable(const uint8_t* sb) {
+        constexpr uint32_t kKnown = ext2::kIncompatFiletype | ext2::kIncompatRecover | ext2::kIncompatExtents | ext2::kIncompat64Bit |
+                                    ext2::kIncompatFlexBg | ext2::kIncompatCsumSeed;
+        return rd_le16(sb + ext2::kSbMagic) == ext2::kMagic &&
+               (rd_le32(sb + ext2::kSbRevLevel) < ext2::kDynamicRev || !(rd_le32(sb + ext2::kSbFeatureIncompat) & ~kKnown));
+    }
+
     // A symlink target may live in a recursive lookup's temporary buffer.
     struct MissingLeaf {
         uint32_t parent = 0;
@@ -1172,6 +1203,7 @@ struct Ext2Fs {
             abi::Sqe sync = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(blk_fd), 0, 0, 0, 302);
             sync.flags = abi::kSqeFlagShm;
             sync.aux[0] = shm_id;
+            sync.aux[1] = abi::kBlkSyncDrive;
             if (usr::call_service(*ring, sync) < 0) ok = false;
         }
         return ok;
@@ -1340,7 +1372,11 @@ struct Ext2Fs {
     bool mount() {
         bool ok = blk_read_sector(*ring, blk_fd, shm_id, shm_buf, ext2::kSuperOffset / 512u, sb_raw) &&
                   blk_read_sector(*ring, blk_fd, shm_id, shm_buf, ext2::kSuperOffset / 512u + 1u, sb_raw + 512) &&
-                  rd_le16(sb_raw + ext2::kSbMagic) == ext2::kMagic;
+                  readable(sb_raw);
+        read_only = ok ? why_read_only(sb_raw) : nullptr;
+        orphans_released = false;
+        if (read_only) usr::KlogLine(*ring).s("[ext2] mounted read only: ").s(read_only);
+        if (!ok && rd_le16(sb_raw + ext2::kSbMagic) == ext2::kMagic) usr::KlogLine(*ring).s("[ext2] not mounted: unknown features");
         if (!ok) {
             if (!try_tftp_ramdisk()) {
                 format_mem_fallback();
@@ -1403,7 +1439,6 @@ struct Ext2Fs {
         bg_inode_table  = gd_inode_table(0);
         bg_free_blocks  = gd_free_blocks(0);
         bg_free_inodes  = gd_free_inodes(0);
-        release_orphans();
         return true;
     }
 };
@@ -1527,6 +1562,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             reply_status = ch->err;
         } else if (!is_path_shm && msg.shm_id && !client_page) {
             reply_status = abi::kErrInval;
+        } else if ((op == static_cast<uint32_t>(abi::OpCode::kMkdir) || op == static_cast<uint32_t>(abi::OpCode::kUnlink) ||
+                    op == static_cast<uint32_t>(abi::OpCode::kRename)) && !fs.begin_write()) {
+            reply_status = abi::kErrPerm;
         } else if (op == static_cast<uint32_t>(abi::OpCode::kOpen)) {
             usr::IpcPathView pv(ring, msg);
             if (!pv.ok()) {
@@ -1547,6 +1585,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 Ext2Fs::MissingLeaf missing;
                 const bool create = (msg.file_offset & abi::kOpenCreate) != 0;
                 uint32_t ino = fs.resolve_path(rel, rlen, true, create ? &missing : nullptr);
+                if (((msg.file_offset & abi::kOpenWrite) != 0 ? ino != 0 || create : ino == 0 && create) && !fs.begin_write()) {
+                    reply_status = abi::kErrPerm;
+                    goto send_reply;
+                }
                 const bool existed = (ino != 0);
                 if (ino == 0 && missing.parent != 0) {
                     const uint32_t nino = fs.alloc_inode();
@@ -1763,6 +1805,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             ok_ctl = custom_resp = true;
                         }
                     }
+                } else if (__builtin_memcmp(cmd, "stat ", 5) != 0 && !fs.begin_write()) { // the others below change something
+                    perm_denied = true;
                 } else if (clen > 8 && cmd[0] == 's' && cmd[1] == 'y' && cmd[2] == 'm' &&
                            cmd[3] == 'l' && cmd[4] == 'i' && cmd[5] == 'n' && cmd[6] == 'k' && cmd[7] == ' ') {
                     if (msg.client_uid != 0) {
