@@ -1349,6 +1349,7 @@ bool gcn_ring_probe_init(abi::IoRing& ring, GcnDev* d, uint16_t dev_id, uint8_t 
         d->fence_wptr = d->ring_wptr;
         d->ring_ready = true;
         d->pipeline_inited = false;
+        d->gs_rings_dirty = d->tess_rings_dirty = true; // a reset loses the ring registers
         gcn_invalidate_cache(d);
         return true;
     }
@@ -1458,7 +1459,7 @@ void gcn_hw_status(FbDev* self, gpu::Vec<char>& out) {
         if (d->cpu_wait_op[i]) buf[p++] = static_cast<char>(i | 64u), p = usr::append_uint(buf, p, d->cpu_wait_op[i]), buf[p++] = ',';
     for (size_t i = 0; i < p; ++i) (void)out.push(buf[i]);
     if (d->mmio) { // MC_VM_FB_LOCATION, AGP_TOP, AGP_BOT, AGP_BASE, SYSTEM_APERTURE_LOW, _HIGH, _DEFAULT
-        char sw[128];
+        char sw[192];
         const size_t n = gcn_settings_str(d, sw, 0u);
         for (size_t i = 0; i < n; ++i) (void)out.push(sw[i]);
         for (const char* c = " mc="; *c; ++c) (void)out.push(*c);

@@ -527,8 +527,8 @@ __attribute__((weak)) void host_sleep_ms(uint32_t ms) {
 }
 
 __attribute__((weak)) uint64_t host_now_us() {
-    static uint64_t t;
-    return __atomic_add_fetch(&t, 10u, __ATOMIC_RELAXED);
+    static uint32_t calls;
+    return uint64_t{__atomic_add_fetch(&calls, 1u, __ATOMIC_RELAXED)} * 10u;
 }
 
 // The caller holds the device lock; other threads get it between polls

@@ -1455,10 +1455,18 @@ int32_t run_draw(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Draw& 
     reason_clear(dev);
     const bool views = pc.tex_views && !dev->pipe_tex_views;
     if (!pc.sw_draw && (views || (dev->pipe_draw_supported && !dev->pipe_draw_supported(dev, pc.st, d)))) {
-        if (!sw_fallback(dev) || !sw_linear(pc.st)) return abi::kErrNotImpl;
+        // refused with no software stand-in: the driver's reason as a failure, never silently
+        if (!sw_fallback(dev) || !sw_linear(pc.st)) {
+            if (views) note(dev, true, kOpDraw, "texture views without driver support", fb::FbDev::kPipeNoReasonVal);
+            else hw_failed(dev, kOpDraw);
+            return abi::kErrNotImpl;
+        }
         if (const int32_t r = resolve(dev, pc, file, true, d.indexed, true)) return r;
         views ? sw_used(dev, kOpDraw, "texture views without driver support") : sw_used_driver(dev, kOpDraw);
     } else if (pc.sw_draw && hw_mode(dev)) {
+        if (!g_sw_backend.draw || !sw_linear(pc.st))
+            return note(dev, true, kOpDraw, pc.sw_why ? pc.sw_why : "shader in software", fb::FbDev::kPipeNoReasonVal),
+                   abi::kErrNotImpl;
         sw_used(dev, kOpDraw, pc.sw_why ? pc.sw_why : "shader in software");
     }
     query_for_draw(dev, pc);
@@ -1468,7 +1476,10 @@ int32_t run_draw(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Draw& 
             return driver_ok(dev, kOpDraw), ++g_pipe_hw_draws, pc.st.dirty = 0, 0;
         return hw_failed(dev, kOpDraw), abi::kErrInval;
     }
-    if (!g_sw_backend.draw || (hw_mode(dev) && !sw_linear(pc.st))) return abi::kErrNotImpl;
+    if (!g_sw_backend.draw || (hw_mode(dev) && !sw_linear(pc.st))) {
+        if (hw_mode(dev)) note(dev, true, kOpDraw, "software draw into driver layouts", fb::FbDev::kPipeNoReasonVal);
+        return abi::kErrNotImpl;
+    }
     ++g_pipe_sw_draws;
     if (dev->hw_wait_idle) dev->hw_wait_idle(dev); // surfaces may be written by the GPU
     if (dev->hw_sync_front && pc.st.ncolor > 0) {
@@ -1563,7 +1574,10 @@ int32_t run_dispatch(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Di
         if (dev->pipe_dispatch(dev, pc.st, d)) return driver_ok(dev, kOpDispatch), ++g_pipe_hw_dispatches, 0;
         return hw_failed(dev, kOpDispatch), abi::kErrInval;
     }
-    if (!g_sw_backend.dispatch || (hw_mode(dev) && (!sw_fallback(dev) || !sw_linear_compute(pc.st)))) return abi::kErrNotImpl;
+    if (!g_sw_backend.dispatch || (hw_mode(dev) && (!sw_fallback(dev) || !sw_linear_compute(pc.st)))) {
+        if (hw_mode(dev)) note(dev, true, kOpDispatch, "compute shader in software", fb::FbDev::kPipeNoReasonVal);
+        return abi::kErrNotImpl;
+    }
     if (hw_mode(dev)) sw_used(dev, kOpDispatch, dev->pipe_dispatch ? "compute shader in software" : "no driver compute");
     ++g_pipe_sw_dispatches;
     if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
