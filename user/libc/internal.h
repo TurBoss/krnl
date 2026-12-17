@@ -5,6 +5,7 @@
 #pragma once
 
 #include "abi/ring.h"
+#include "abi/tty.h"
 #include "lock.h"
 
 #include <stddef.h>
@@ -30,6 +31,8 @@ struct alignas(2048) __krnl_thread {
 };
 
 namespace krnl_libc {
+
+int32_t tty_control(int fd, abi::TtyControl cmd, void* data, uint32_t len, bool write = false);
 
 using Thread = __krnl_thread;
 extern __thread Thread* t_self;

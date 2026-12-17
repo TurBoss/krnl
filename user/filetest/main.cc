@@ -7,9 +7,11 @@
 #include "libc/errno.h"
 #include "libc/fcntl.h"
 #include "libc/poll.h"
+#include "libc/signal.h"
 #include "libc/stdio.h"
 #include "libc/stdlib.h"
 #include "libc/string.h"
+#include "libc/sys/ioctl.h"
 #include "libc/sys/mman.h"
 #include "libc/sys/resource.h"
 #include "libc/sys/socket.h"
@@ -17,6 +19,7 @@
 #include "libc/sys/uio.h"
 #include "libc/sys/stat.h"
 #include "libc/sys/wait.h"
+#include "libc/termios.h"
 #include "libc/unistd.h"
 
 namespace {
@@ -777,10 +780,183 @@ void close_on_exec() {
     for (const int one : fd) close(one);
 }
 
+volatile sig_atomic_t g_winches = 0;
+void window_changed(int signum) {
+    if (signum == SIGWINCH) g_winches = g_winches + 1;
+}
+
+bool wait_window_change() {
+    if (g_winches == 0) (void)poll(nullptr, 0, 1000);
+    return g_winches == 1;
+}
+
+void terminals() {
+    char buf[80]{};
+    const int ctl = open("/dev/pts/ptmx", O_RDWR);
+    if (ctl < 0) return check(false, "allocate PTY", 0);
+    const ssize_t n = read(ctl, buf, sizeof(buf) - 1);
+    if (n < 5 || strncmp(buf, "pty=", 4) != 0) {
+        close(ctl);
+        return check(false, "read PTY index", ctl);
+    }
+    const int index = atoi(buf + 4);
+    snprintf(buf, sizeof(buf), "/dev/pts/%d/master", index);
+    const int master = open(buf, O_RDWR | O_NONBLOCK);
+    snprintf(buf, sizeof(buf), "/dev/pts/%d/slave", index);
+    const int slave = open(buf, O_RDWR | O_NONBLOCK);
+    check(master >= 0 && slave >= 0, "open PTY", index);
+    if (slave < 0 || master < 0) {
+        if (slave >= 0) close(slave);
+        if (master >= 0) close(master);
+        close(ctl);
+        return;
+    }
+
+    int pipes[2]{};
+    if (pipe(pipes) == 0) {
+        check(isatty(pipes[0]) == 0 && errno == ENOTTY, "pipe is not a terminal", pipes[0]);
+        struct winsize notty{};
+        check(ioctl(pipes[0], TIOCGWINSZ, &notty) == -1 && errno == ENOTTY, "pipe window error", pipes[0]);
+        const int input = dup(0);
+        check(input >= 0, "save stdin", input);
+        if (input >= 0) {
+            check(dup2(pipes[0], 0) == 0 && isatty(0) == 0 && errno == ENOTTY, "redirected stdin", 0);
+            check(close(0) == 0 && isatty(0) == 0 && errno == EBADF, "closed stdin", 0);
+            check(dup2(input, 0) == 0 && isatty(0) == 1, "restore stdin", 0);
+            close(input);
+        }
+        close(pipes[0]);
+        close(pipes[1]);
+    } else {
+        check(false, "create pipe", 0);
+    }
+    check(isatty(-1) == 0 && errno == EBADF, "invalid tty descriptor", -1);
+    check(isatty(slave) == 1 && isatty(master) == 1, "PTY data descriptors are terminals", slave);
+    check(isatty(ctl) == 0 && errno == ENOTTY, "PTY control is not a terminal", ctl);
+    check(ioctl(slave, 0x1234u) == -1 && errno == ENOTTY, "unsupported tty ioctl", slave);
+
+    struct winsize desired{35, 120, 960, 560}, observed{};
+    check(ioctl(master, TIOCSWINSZ, &desired) == 0 && ioctl(slave, TIOCGWINSZ, &observed) == 0 &&
+          observed.ws_row == 35 && observed.ws_col == 120 &&
+          observed.ws_xpixel == 960 && observed.ws_ypixel == 560, "shared PTY window", slave);
+
+    const int fg_len = snprintf(buf, sizeof(buf), "fg %d", getpid());
+    check(write(ctl, buf, static_cast<size_t>(fg_len)) == fg_len, "assign PTY foreground", ctl);
+    ++desired.ws_col;
+    check(ioctl(master, TIOCSWINSZ, &desired) == 0 &&
+          ioctl(slave, TIOCGWINSZ, &observed) == 0 && observed.ws_col == desired.ws_col,
+          "default SIGWINCH is ignored", master);
+    check(signal(SIGWINCH, window_changed) == SIG_DFL, "install resize handler", slave);
+    check(ioctl(master, TIOCSWINSZ, &desired) == 0, "repeat same window size", master);
+    usleep(25000);
+    check(g_winches == 0, "unchanged size sends no signal", slave);
+    ++desired.ws_col;
+    check(ioctl(master, TIOCSWINSZ, &desired) == 0, "change window size", master);
+    check(wait_window_change(), "changed size sends SIGWINCH", slave);
+    check(ioctl(slave, TIOCGWINSZ, &observed) == 0 && observed.ws_col == desired.ws_col,
+          "new dimensions visible after notification", slave);
+    check(signal(SIGWINCH, SIG_DFL) == window_changed, "restore resize disposition", slave);
+    check(write(ctl, "fg 0", 4) == 4, "clear PTY foreground before hangup", ctl);
+
+    struct termios saved{}, mode{};
+    check(tcgetattr(slave, &saved) == 0 && (saved.c_lflag & ICANON), "initial canonical mode", slave);
+    mode = saved;
+    mode.c_lflag |= ECHO;
+    check(tcsetattr(slave, TCSANOW, &mode) == 0, "enable echo", slave);
+
+    struct pollfd p{slave, POLLIN, 0}, m{master, POLLIN, 0};
+    check(poll(&p, 1, 0) == 0 && read(slave, buf, sizeof(buf)) == -1 && errno == EAGAIN,
+          "empty nonblocking PTY", slave);
+    check(write(master, "a", 1) == 1 && poll(&p, 1, 0) == 0, "canonical input waits for newline", slave);
+    check(poll(&m, 1, 0) == 1 && read(master, buf, sizeof(buf)) == 1 && buf[0] == 'a', "canonical echo", master);
+    check(write(master, "\n", 1) == 1 && poll(&p, 1, 100) == 1 &&
+          read(slave, buf, sizeof(buf)) == 2 && buf[0] == 'a' && buf[1] == '\n', "canonical line", slave);
+    check(read(master, buf, sizeof(buf)) == 2 && buf[0] == '\r' && buf[1] == '\n', "canonical newline echo", master);
+
+    cfmakeraw(&mode);
+    check(tcsetattr(slave, TCSANOW, &mode) == 0, "set raw attributes", slave);
+    check(tcgetattr(slave, &mode) == 0 && (mode.c_lflag & (ICANON | ECHO | ISIG)) == 0, "read back raw attributes", slave);
+    check(write(master, "\x03", 1) == 1 && poll(&p, 1, 0) == 1 && read(slave, buf, sizeof(buf)) == 1 &&
+          buf[0] == 0x03 && poll(&m, 1, 0) == 0, "raw character without Enter or echo", slave);
+
+    const int copy = dup(slave);
+    int nonblock = 0;
+    check(copy >= 0 && (fcntl(copy, F_GETFL) & O_NONBLOCK) && ioctl(copy, FIONBIO, &nonblock) == 0 &&
+          fcntl(slave, F_GETFL) == O_RDWR, "duplicated descriptor shares status flags", copy);
+    mode.c_cc[VMIN] = 0;
+    check(tcsetattr(slave, TCSANOW, &mode) == 0 && read(slave, buf, sizeof(buf)) == 0, "VMIN=0 returns immediately", slave);
+    check(fcntl(slave, F_SETFL, O_NONBLOCK) == 0, "reenable nonblocking", slave);
+    if (copy >= 0) close(copy);
+    check(poll(&p, 1, 25) == 0, "idle terminal poll times out", slave);
+
+    check(write(master, "discard", 7) == 7 && tcsetattr(slave, TCSAFLUSH, &saved) == 0 &&
+          tcgetattr(slave, &mode) == 0 && mode.c_lflag == saved.c_lflag &&
+          poll(&p, 1, 0) == 0 && write(master, "z\n", 2) == 2 &&
+          read(slave, buf, sizeof(buf)) == 2 && buf[0] == 'z', "restore mode and flush pending input", slave);
+    snprintf(buf, sizeof(buf), "/dev/pts/%d/master", index);
+    const int other_master = open(buf, O_RDWR);
+    check(other_master >= 0 && fcntl(other_master, F_GETFL) == O_RDWR, "independent PTY open", other_master);
+    if (other_master >= 0) {
+        close(other_master);
+        check(poll(&p, 1, 0) == 0, "other master close leaves the PTY open", slave);
+    }
+    close(master);
+    check(poll(&p, 1, 100) == 1 && (p.revents & POLLHUP) && read(slave, buf, sizeof(buf)) == 0, "PTY hangup", slave);
+    close(slave);
+    close(ctl);
+}
+
+int serial_terminal() {
+    struct termios saved{}, raw{};
+    struct winsize size{};
+    if (!isatty(0) || !isatty(1) || tcgetattr(0, &saved) != 0 ||
+        ioctl(1, TIOCGWINSZ, &size) != 0 || size.ws_col == 0 || size.ws_row == 0) return 1;
+    raw = saved;
+    cfmakeraw(&raw);
+    if (tcsetattr(0, TCSAFLUSH, &raw) != 0) return 1;
+    printf("[filetest] serial raw ready\n");
+    fflush(stdout);
+    struct pollfd p{0, POLLIN, 0};
+    char byte = 0;
+    const bool received = poll(&p, 1, 5000) == 1 && read(0, &byte, 1) == 1 && byte == 'x';
+    struct termios restored{};
+    if (tcsetattr(0, TCSANOW, &saved) != 0 || tcgetattr(0, &restored) != 0 ||
+        restored.c_lflag != saved.c_lflag || !received) return 1;
+    printf("[filetest] serial raw OK\n");
+    return 0;
+}
+
+int serial_resize() {
+    struct winsize size{};
+    if (ioctl(1, TIOCGWINSZ, &size) != 0 || size.ws_col == 0 || size.ws_row == 0 ||
+        signal(SIGWINCH, window_changed) == SIG_ERR) return 1;
+    const int ctl = open("/dev/consctl", O_WRONLY);
+    char fg[24];
+    const int len = snprintf(fg, sizeof(fg), "fg %d", getpid());
+    if (ctl < 0 || write(ctl, fg, static_cast<size_t>(len)) != len) return 1;
+    struct winsize resized = size;
+    ++resized.ws_col;
+    const bool notified = ioctl(1, TIOCSWINSZ, &resized) == 0 && wait_window_change();
+    signal(SIGWINCH, SIG_DFL);
+    const bool restored = ioctl(1, TIOCSWINSZ, &size) == 0;
+    (void)write(ctl, "fg 0", 4);
+    close(ctl);
+    if (!restored || !notified) return 1;
+    printf("[filetest] serial resize OK\n");
+    return 0;
+}
+
 } // namespace
 
 // filetest [files] [pipes], --directory for the checks of one file system, or --hold; with --after-exec, --arguments, --copy, --wait and --line it is the program that the test executes
 extern "C" int main(int argc, char** argv) {
+    if (argc > 1 && strcmp(argv[1], "--serial") == 0) return serial_terminal();
+    if (argc > 1 && strcmp(argv[1], "--serial-resize") == 0) return serial_resize();
+    if (argc > 1 && strcmp(argv[1], "--tty") == 0) {
+        terminals();
+        printf(g_bad ? "[filetest] POSIX tty FAIL\n" : "[filetest] POSIX tty OK\n");
+        return g_bad ? 1 : 0;
+    }
     if (argc > 1 && strcmp(argv[1], "--after-exec") == 0) return after_exec(argc, argv);
     if (argc > 1 && strcmp(argv[1], "--arguments") == 0) return long_arguments(argc, argv);
     if (argc > 1 && strcmp(argv[1], "--copy") == 0) return argc > 2 ? copy(argc, argv) : 7;
@@ -817,6 +993,9 @@ extern "C" int main(int argc, char** argv) {
     arguments();
     shell_command();
     unlink(kFile);
+    const int before = g_bad;
+    terminals();
+    printf(g_bad == before ? "[filetest] POSIX tty OK\n" : "[filetest] POSIX tty FAIL\n");
     printf("[filetest] files=%d pipes=%d limit=%lu failed=%d\n", nf, np, static_cast<unsigned long>(rl.rlim_cur), g_bad);
     return g_bad ? 1 : 0;
 }

@@ -29,6 +29,7 @@ typedef int sig_atomic_t;
 #define SIGALRM  14
 #define SIGTERM  15
 #define SIGCHLD  17
+#define SIGWINCH 28
 
 sighandler_t signal(int signum, sighandler_t handler);
 int          raise(int sig);

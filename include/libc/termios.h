@@ -14,9 +14,14 @@ typedef uint32_t tcflag_t;
 typedef uint8_t  cc_t;
 
 #define NCCS 32
-#define TCSANOW 0
+#define TCSANOW   0
+#define TCSADRAIN 1
+#define TCSAFLUSH 2
+#define ISIG    0000001
 #define ECHO    0000010
 #define ICANON  0000002
+#define VTIME   5
+#define VMIN    6
 
 struct termios {
     tcflag_t c_iflag;
@@ -26,6 +31,7 @@ struct termios {
     cc_t     c_cc[NCCS];
 };
 
+void cfmakeraw(struct termios* termios_p);
 int tcgetattr(int fd, struct termios* termios_p);
 int tcsetattr(int fd, int optional_actions, const struct termios* termios_p);
 
