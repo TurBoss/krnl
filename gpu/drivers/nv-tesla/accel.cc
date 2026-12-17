@@ -224,12 +224,14 @@ bool accel_init(Device& d) {
     return d.status == before;
 }
 
-// Without channel recovery, gpu-srv draws in software instead of waiting on the channel for every request.
+// Without channel recovery the device stays lost (FbDev::hw_lost): gpu-srv refuses 3D work, the display goes on with
+// the CPU.
 void accel_lost(Device& d, bool named) {
     Chan& c = d.chan;
     if (!c.lost) {
         // Queued work is lost: work without a fence takes the next sequence, all fences count as reached
         c.lost = true;
+        d.base.hw_lost = true;
         const uint32_t hung = fence_reached(d) + 1;
         if (c.work) ++c.seq, c.work = false;
         c.seq_done = c.seq;

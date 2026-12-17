@@ -30,7 +30,7 @@ class ColorView {
                                         : dev_->pipe_blit(dev_, c, all, s, r_, abi::PipeFilter::kNearest, false, false));
     }
     void drop() {
-        if (dev_->hw_wait_idle) dev_->hw_wait_idle(dev_);
+        if (dev_->hw_wait_idle && !dev_->hw_lost) dev_->hw_wait_idle(dev_);
         if (dev_->hw_vram_free) dev_->hw_vram_free(dev_, copy_.vram_off, copy_.bytes);
         vram_free(copy_.vram_off, copy_.bytes);
         copy_.bytes = 0;
@@ -54,7 +54,7 @@ public:
         if (!vram_alloc(dev, bytes, copy_.vram_off)) return dev_ = nullptr, false;
         copy_.bytes = bytes;
         if (keep && !blit(false)) return drop(), dev_ = nullptr, false;
-        if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
+        if (dev->hw_wait_idle && !dev->hw_lost) dev->hw_wait_idle(dev);
         rows_ = {reinterpret_cast<uint8_t*>(const_cast<uint32_t*>(dev->pixels)) + copy_.vram_off, copy_.pitch};
         return true;
     }

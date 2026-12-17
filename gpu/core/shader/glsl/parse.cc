@@ -3928,7 +3928,8 @@ template <class T, class... A> consteval uint32_t field_count(A... a) {
     if constexpr (requires { T{a..., AnyField{}}; }) return field_count<T>(a..., AnyField{});
     else return sizeof...(A);
 }
-static_assert(field_count<Shader>() == 48, "Shader changed: copy the new field in state_vecs() or state_fields(), or key on it");
+// ir, uni_vec4s, sbuf_size, image_size, tex_samples and xfb are set only by compile_spirv(), so the copy keeps their defaults
+static_assert(field_count<Shader>() == 54, "Shader changed: copy the new field in state_vecs() or state_fields(), or key on it");
 
 struct Prelude {
     Stage stage = Stage::kVertex;

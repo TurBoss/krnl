@@ -2643,16 +2643,8 @@ void accel3d_lost(Device& d) {
     b.hw_set_stencil = nullptr;
     b.hw_set_z_format = nullptr;
     b.hw_set_tex_meta = nullptr;
-    b.pipe_caps = nullptr;
-    b.pipe_shader_create = nullptr;
-    b.pipe_shader_destroy = nullptr;
-    b.pipe_draw = nullptr;
-    b.pipe_draw_supported = nullptr;
-    b.pipe_clear = nullptr;
-    b.pipe_write = nullptr;
     b.hw_vram_clear = nullptr;
-    b.pipe_copy = nullptr;
-    b.pipe_blit = nullptr;
+    // The pipe hooks stay: the driver has them from its start, gpu-srv calls none of them while hw_lost
     b.pipe_tex_size = nullptr, b.pipe_zs_size = nullptr;
     b.pipe_tex_write = nullptr;
     b.pipe_tex_read = nullptr, b.pipe_tex_copy = nullptr;
