@@ -345,7 +345,7 @@ private:
     void barrier6();
     Opnd dwords(Opnd bytes);
     Opnd behind(Opnd a, uint32_t add);
-    bool inside6(const gpu::shader::Inst& in, bool buf, Opnd at, bool& pred);
+    bool inside6(const gpu::shader::Inst& in, bool buf, bool writes, Opnd at, bool& pred);
     Opnd surface6(bool buf, Opnd at);
     void mem_access6(const gpu::shader::Inst& in);
     void mem_atomic6(const gpu::shader::Inst& in, Atomic op);

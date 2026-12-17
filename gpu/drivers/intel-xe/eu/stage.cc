@@ -530,7 +530,8 @@ const char* Isel::prologue() {
     halts = p.kills && loops; // discarded pixels leave loops; elsewhere they go on for the derivatives of the others
     for (const S::StorageBuf& b : m.sbufs) live |= b.writes;
     for (const S::Image& i : m.images) live |= i.writes;
-    if (live && g.verx10 < 70) return "stores of fragment shaders on this hardware generation";
+    if (g.verx10 < 70 && !m.images.empty()) return "images of fragment shaders on this hardware generation";
+    if (g.verx10 < 70 && !m.sbufs.empty()) port_header();
     p.stores = live;
     bool late = live || p.kills; // what makes a difference between early tests and others
     for (const S::Io& o : m.outputs) late |= o.sem == S::Sem::kDepth || o.sem == S::Sem::kSampleMask;
