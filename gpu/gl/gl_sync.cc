@@ -186,7 +186,7 @@ void glGetSynciv(GLsync sync, GLenum pname, GLsizei size, GLsizei* length, GLint
 }
 
 void glGetInteger64v(GLenum pname, GLint64* params) {
-    if (begin_reject() || !params) return;
+    if (query_reject() || !params) return;
     if (pname == GL_TIMESTAMP && gl_timestamp(*params)) return;
     if (pname == GL_MAX_SERVER_WAIT_TIMEOUT) return (void)(*params = 0x7fffffffffffffffll);
     GLint v[16] = {};
