@@ -1224,6 +1224,7 @@ bool gcn_ring_probe_init(abi::IoRing& ring, GcnDev* d, uint16_t dev_id, uint8_t 
         d->ring_wptr = cur_rptr;
         d->ring_committed_wptr = cur_rptr;
         d->fence_seq = 1u;
+        d->draw_fence = 0u;
     } else {
         for (uint32_t i = 0; i < kRingDwords; ++i) ring_mem[i] = abi::cpu_to_le32(pm4_type2());
         for (uint32_t i = 0; i < 64u; ++i) wb[i] = 0u;
@@ -1272,6 +1273,7 @@ bool gcn_ring_probe_init(abi::IoRing& ring, GcnDev* d, uint16_t dev_id, uint8_t 
         d->ring_wptr = 0u;
         d->ring_committed_wptr = 0u;
         d->fence_seq = 1u;
+        d->draw_fence = 0u;
     }
 
     // Submit CLEAR_STATE (resets internal CP/SPI/VGT/PA/SC/DB/CB state machines on cold boot)
@@ -1410,6 +1412,8 @@ void gcn_ring_disable(GcnDev* d, char where) {
     const uint32_t hung = abi::le32_to_cpu(wb[kWbFenceIdx]) + 1u;
     if (d->ring_wptr != d->fence_wptr) ++d->fence_seq, d->fence_wptr = d->ring_wptr;
     wb[kWbFenceIdx] = abi::cpu_to_le32(d->fence_seq);
+    wb[kWbDrawIdx] = abi::cpu_to_le32(d->draw_fence);
+    d->busy.clear(), d->untracked = true;
     if (d->base.gpu_reset) d->base.gpu_reset(&d->base, {false, true, 0u, hung, d->fence_seq});
 }
 
@@ -1613,6 +1617,7 @@ void gcn_wait_idle(FbDev* self) {
             d->last_desc_valid = false;
             d->tc_dirty = true;
             d->pipe_cb_dirty = false;
+            d->busy.clear(), d->untracked = false, d->tracked_work = d->ring_work, ++d->idles;
             return;
         }
         asm volatile("" ::: "memory");

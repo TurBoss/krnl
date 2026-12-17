@@ -180,7 +180,7 @@ void tile_swizzle(S::Module& m, uint32_t p, uint32_t t, uint32_t q, bool to_w) {
 }
 
 // Depth and stencil texel copy (ZsCopy): c0 = dl, sl, c1 = scale, offset, c2 = destination pixel bounds.
-// w: both are images in W tiles seen as Y tiles, c3 = first row of the destination and the source.
+// w: both are images in W tiles seen as Y tiles, c3 = first texel of the destination and the source.
 // scaled: c4 to c6 (step_texel) give the source pixel instead of c1.
 S::Module zs_fs(bool w, bool scaled) {
     S::Module m;
@@ -197,7 +197,7 @@ S::Module zs_fs(bool w, bool scaled) {
     if (w) {
         tile_swizzle(m, p, t, q, true);
         m.emit(S::Op::kMov, S::rdst(t, 3), S::rsrc(p));
-        m.emit(S::Op::kISub, S::rdst(t, 2), S::rsrc(t), S::csrc(0, 3, S::swz_rep(0)));
+        m.emit(S::Op::kISub, S::rdst(t, 3), S::rsrc(t), S::csrc(0, 3, XY));
     }
     // pixel p and sample bits s of the destination texel t
     m.emit(S::Op::kIAdd, S::rdst(n, 3), S::csrc(0, 0, XY), S::msrc(one));
@@ -233,8 +233,7 @@ S::Module zs_fs(bool w, bool scaled) {
     m.emit(S::Op::kShl, S::rdst(p, 3), S::rsrc(p), S::rsrc(n));
     m.emit(S::Op::kOr, S::rdst(p, 3), S::rsrc(p), S::rsrc(s));
     if (w) {
-        m.emit(S::Op::kMov, S::rdst(t, 3), S::rsrc(p));
-        m.emit(S::Op::kIAdd, S::rdst(t, 2), S::rsrc(t), S::csrc(0, 3, S::swz_rep(1)));
+        m.emit(S::Op::kIAdd, S::rdst(t, 3), S::rsrc(p), S::csrc(0, 3, ZW));
         tile_swizzle(m, p, t, q, false);
     }
     m.emit(S::Op::kMov, S::rdst(p, 4), S::msrc(m.imm_u(0, 0, 0, 0)));
@@ -244,7 +243,7 @@ S::Module zs_fs(bool w, bool scaled) {
 }
 
 // Texel copy between a linear surface and an image in W tiles, which is bound as a surface of Y tiles. to: the W tiles are
-// the target. c0 = width, height, first texel of the rectangle in W tiles (else only the image's row), c1 = first texel read
+// the target. c0 = width, height, first texel of the rectangle in W tiles (else of the image), c1 = first texel read
 S::Module w_fs(bool to) {
     S::Module m;
     m.stage = S::Stage::kFragment;
@@ -346,17 +345,27 @@ struct RectBatch {
     }
 };
 
-// The surface of Y tiles over the W tiles s up to the end of its layer
+uint32_t align8(uint32_t v) { return (v + 7) & ~7u; }
+
+// First texel of the level and layer of s in its W tiles: level 1 is below level 0, the others are to the right of it
+TexPos w_pos(const HwSurf& s) {
+    TexPos p;
+    p.x = s.lod > 1 ? align8(minify(s.width, 1)) : 0, p.y = s.layer * s.qpitch + (s.lod ? align8(s.height) : 0);
+    for (uint32_t l = 2; l < s.lod; ++l) p.y += align8(minify(s.height, l));
+    return p;
+}
+
+// The surface of Y tiles over the W tiles s up to the end of its level and layer
 HwSurf w_view(HwSurf s) {
-    s.width = s.pitch, s.height = (s.layer * s.qpitch + ((s.height + 7) & ~7u)) / 2;
-    s.layer = 0, s.depth = 1, s.qpitch = 0, s.w_tiled = s.mip_rows = false;
+    s.height = (w_pos(s).y + align8(s.level_h())) / 2, s.width = s.pitch;
+    s.lod = s.min_lod = s.layer = 0, s.depth = 1, s.qpitch = 0, s.w_tiled = s.mip_rows = false;
     return s;
 }
 
-// The rectangle of w_view() with the 8 x 8 blocks of r; row: first row of the image, a multiple of 8
-P::Rect w_rect(const P::Rect& r, uint32_t row) {
+// The rectangle of w_view() with the 8 x 8 blocks of r
+P::Rect w_rect(const P::Rect& r, const TexPos& at) {
     const uint32_t x = r.x & ~7u, y = r.y & ~7u;
-    return {x * 2, (y + row) / 2, (((r.x + r.w + 7) & ~7u) - x) * 2, (((r.y + r.h + 7) & ~7u) - y) / 2};
+    return {(x + at.x) * 2, (y + at.y) / 2, (align8(r.x + r.w) - x) * 2, (align8(r.y + r.h) - y) / 2};
 }
 
 } // namespace
@@ -439,16 +448,17 @@ bool rect_copy_zs(Device& d, const ZsCopy& c) {
     span(r.x, r.w, c.dl[0]), span(r.y, r.h, c.dl[1]);
     const bool w = c.dst.w_tiled;
     if (w != c.src.w_tiled) return false;
-    const uint32_t dst_row = w ? c.dst.layer * c.dst.qpitch : 0, src_row = w ? c.src.layer * c.src.qpitch : 0;
+    const TexPos to = w ? w_pos(c.dst) : TexPos{}, from = w ? w_pos(c.src) : TexPos{};
     HwShader*& fs = d.r3d->rect_zs[(w ? 1 : 0) + (c.scaled ? 2 : 0)];
     if (!fs && !(fs = build(d, zs_fs(w, c.scaled), "zs_fs"))) return false;
-    if (w) r = w_rect(r, dst_row);
+    if (w) r = w_rect(r, to);
     const float tc[4] = {static_cast<float>(r.x), static_cast<float>(r.y), static_cast<float>(r.x + r.w),
                          static_cast<float>(r.y + r.h)};
     int32_t k[28] = {static_cast<int32_t>(c.dl[0]), static_cast<int32_t>(c.dl[1]), static_cast<int32_t>(c.sl[0]),
                      static_cast<int32_t>(c.sl[1]), c.scale[0], c.scale[1], c.offset[0], c.offset[1],
                      static_cast<int32_t>(c.r.x), static_cast<int32_t>(c.r.y), static_cast<int32_t>(c.r.x + c.r.w),
-                     static_cast<int32_t>(c.r.y + c.r.h), static_cast<int32_t>(dst_row), static_cast<int32_t>(src_row)};
+                     static_cast<int32_t>(c.r.y + c.r.h), static_cast<int32_t>(to.x), static_cast<int32_t>(to.y),
+                     static_cast<int32_t>(from.x), static_cast<int32_t>(from.y)};
     if (c.scaled) step_consts(reinterpret_cast<uint32_t*>(k + 16), c.steps[0], c.steps[1]);
     DrawSetup& s = rb.begin(w ? w_view(c.dst) : c.dst, r, tc, fs);
     s.blend[0].color_mask = c.mask;
@@ -557,12 +567,12 @@ bool rect_copies(Device& d, const CopyRect* c, uint32_t n, const void* bulk, uin
         const bool to = dst.w_tiled;
         if (to || src.w_tiled) {
             HwSurf& w = to ? dst : src;
-            const uint32_t row = w.layer * w.qpitch; // a multiple of 8
-            k[3] = row;
+            const TexPos at = w_pos(w);
+            k[2] = at.x, k[3] = at.y;
             HwShader*& x = d.r3d->rect_w[to];
             if (!x && !(x = build(d, w_fs(to), "w_fs"))) return false;
             fs = x, w = w_view(w);
-            if (to) k[2] = r.x, k[3] += r.y, k[4] = c[i].sx, k[5] = c[i].sy, from = r = w_rect(r, row);
+            if (to) k[2] += r.x, k[3] += r.y, k[4] = c[i].sx, k[5] = c[i].sy, from = r = w_rect(r, at);
         }
         const float tc[4] = {static_cast<float>(from.x), static_cast<float>(from.y), static_cast<float>(from.x + from.w),
                              static_cast<float>(from.y + from.h)};

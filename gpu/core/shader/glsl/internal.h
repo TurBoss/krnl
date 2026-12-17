@@ -230,6 +230,7 @@ struct Symbol {
     uint32_t xfb_offset = kNone; // layout(xfb_offset) of an output
     uint8_t xfb_buffer = 0;
     uint8_t stream = 0; // vertex stream of a geometry shader output
+    uint32_t sub = kNone; // subroutine uniform: the Function of its type
     uint32_t line = 0;
     uint32_t block = kNone, memb = kNone; // uniform block and the member declared without an instance name
     uint32_t io_block = kNone, io_name = kNone; // interface block and the member's own name
@@ -267,6 +268,7 @@ struct Node {
 
 constexpr uint8_t kFnDefined = 1, kFnWritesGlobals = 2, kFnUsed = 4;
 constexpr uint8_t kFnVisible = 8; // declared in the compilation unit being parsed
+constexpr uint8_t kFnSubType = 16; // a subroutine type: calls the function of it that its first parameter selects
 
 struct Function {
     uint32_t name;
@@ -275,6 +277,8 @@ struct Function {
     uint32_t body = kNone;
     uint32_t line = 0;
     uint8_t flags = 0;
+    uint32_t sub = 0, nsub = 0; // subroutine types in Shader::lists
+    uint32_t index = kNone;     // subroutine index
 };
 
 struct Edge {
@@ -397,7 +401,7 @@ enum class T : uint8_t {
     kAttribute, kConst, kUniform, kVarying, kCentroid, kInvariant, kBreak, kContinue, kDo, kFor, kWhile, kIf,
     kElse, kIn, kOut, kInout, kTrue, kFalse, kDiscard, kReturn, kStruct, kVoid, kPrecision, kLowp, kMediump,
     kHighp, kTypeName, kReserved, kFlat, kSmooth, kNoPerspective, kSwitch, kCase, kDefault, kLayout,
-    kBuffer, kShared, kCoherent, kVolatile, kRestrict, kReadOnly, kWriteOnly, kPatch, kSample, kPrecise,
+    kBuffer, kShared, kCoherent, kVolatile, kRestrict, kReadOnly, kWriteOnly, kPatch, kSample, kPrecise, kSubroutine,
 };
 
 // kTokIo: 'in' / 'out' with GL_ARB_explicit_attrib_location enabled, usable as global storage qualifiers; kTokUint: integer
@@ -436,7 +440,8 @@ constexpr uint32_t kExtTexRect = 0, kExtDerivatives = 1, kExtDrawBuffers = 2, kE
                    kExtSampleShading = 19, kExt420Pack = 20, kExtConsDepth = 21, kExtAmdConsDepth = 22, kExtSeparate = 23,
                    kExtEnhanced = 24, kExtDrawParams = 25, kExtViewport = 26, kExtFragLayer = 27, kExtVsLayer = 28,
                    kExtVsViewport = 29, kExtCullDist = 30, kExtSsbo = 31, kExtCounters = 32, kExtCounterOps = 33, kExtImages = 34,
-                    kExtImageSize = 35, kExtCompute = 36, kExtTess = 37, kExtGpuShader5 = 38, kExtGpuShader4 = 39, kNumExt = 40;
+                    kExtImageSize = 35, kExtCompute = 36, kExtTess = 37, kExtGpuShader5 = 38, kExtGpuShader4 = 39,
+                   kExtSubroutine = 40, kNumExt = 41;
 
 // Built-in functions
 enum class In : uint8_t {

@@ -2549,6 +2549,9 @@ void hw_vram_free(FbDev* self, uint64_t vram_off, uint64_t bytes) {
     for (CSurf& c : a.cs)
         if (c.key < vram + bytes && vram < c.key + csurf_span(c) && scanned(d, c))
             (void)nv::disp_flip(d, d.scanout_vram, 0, false);
+    // a shown colour BO in the driver layout (color_show)
+    if (d.disp && d.disp->blocks && d.disp->surf >= vram && d.disp->surf < vram + bytes)
+        (void)nv::disp_flip(d, d.scanout_vram, 0, false);
     drop_range(d, a.cs, &CSurf::mem, vram, bytes, [](const CSurf& c) { return csurf_span(c); });
     drop_range(d, a.zs, &ZSurf::shadow, vram, bytes, [](const ZSurf& z) { return zeta_span(z); });
     drop_range(d, a.pads, &TexPad::mem, vram, bytes, [](const TexPad& p) { return uint64_t{p.w} * p.bpp * p.h; });

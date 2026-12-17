@@ -106,7 +106,11 @@ User space (`user/common/shm_map.h`, included by `ring_client.h`):
 - `usr::ShmVaMap`: persistent id -> VA cache on top of `IdMap` (servers and
   drivers that keep client objects mapped: `blk-srv`, `gpu-srv`, `hid-srv`,
   `snd-srv`, `init`, `devmgr`, NIC/HID/GPU/I2C/hwmon drivers).
-  `gpu-srv` tags entries with the client pid and drops them on client exit;
+  When a new object comes, it looks at up to eight others in turn and unmaps
+  those whose creator has ended or dropped them (`kShmUnmap` with
+  `kShmGivenUp`). What a driver pins for DMA has to be mapped here too, so that
+  the pin ends with it. Entries with an `owner` tag stay until the server
+  unmaps them: `gpu-srv` tags with the client pid and drops them on client exit;
   per-client allowed SHM ids are a sorted `gpu::Vec` instead of a 64-bit mask.
 - `usr::ClientShmWindow` / `usr::map_client_shm<Bytes>()`: one live client
   mapping, swapped when another id arrives (fat, hfs, iso9660, p9, nfs,
@@ -171,7 +175,7 @@ of memory surfaces at the first touch (the task is killed), not as
 | `kRemap` new size capped at 64 MiB | `handle_remap()` | |
 | contiguous metadata arrays | `Vec`, `PageArray` | large VMA lists or owned lists need physically contiguous pages |
 | SHM mapping lookups during the free-range search | `VmMap::shm_overlap()` | linear in mapped SHM objects per step |
-| persistent server SHM caches | `usr::ShmVaMap` users | a cached client object stays pinned until the server exits (gpu-srv: until the client exits) |
+| persistent server SHM caches | `usr::ShmVaMap` users | objects of ended clients stay pinned until other clients come (gpu-srv: until the client exits) |
 | `mprotect()` in libc is a no-op | `user/libc/libc.cc` | |
 | libc heap (`grow_heap`) maps eagerly and never unmaps | `user/libc/libc.cc` | |
 

@@ -104,7 +104,7 @@ void caps_hook(FbDev* self, abi::PipeCaps& c) {
     if (hw.multi_viewport) c.features2 |= abi::kPipeFeat2MultiViewport | abi::kPipeFeat2VertexLayer;
     if (hw.cull_distance) c.features2 |= abi::kPipeFeat2CullDistance;
     if (hw.empty_samples) c.features2 |= abi::kPipeFeat2EmptySamples;
-    if (hw.geometry) c.features |= abi::kPipeFeatGeometry;
+    if (hw.geometry) c.features |= abi::kPipeFeatGeometry, c.max_vertex_streams = hw.vertex_streams;
     if (hw.tessellation) {
         c.features2 |= abi::kPipeFeat2Tessellation;
         // one URB entry of 32 KB holds the outputs of a patch and the levels
@@ -934,6 +934,8 @@ bool draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     for (HwQuery* x : q)
         if (ok && x) x->counted = true;
     if (ok && s->has_depth && s->depth.hiz.bound() && s->ds.depth_test && s->ds.depth_write) hiz_wrote(d, st.zs);
+    if (ok && s->has_stencil && s->ds.stencil && (s->ds.front.writemask || s->ds.back.writemask) && (is_native(st.zs) || st.zs.samples > 1))
+        stencil_wrote(d, st.zs.mem);
     for (size_t k = d.r3d->stream_pos.size(); !ok && s->so_count && k-- > 0;) // nothing to append to
         if (d.r3d->stream_pos[k].pos.gtt == s->so_count) stream_forget(*d.r3d, k);
     if (ok)
