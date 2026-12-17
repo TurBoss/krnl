@@ -164,6 +164,7 @@ test_arch() {
         '\[sh\] wait pid=[0-9]+ exit=1' \
         'PATH=/ext2/bin:/fs/bin:/boot:/nfs/[a-z0-9_]+/bin:/nfs/bin' \
         '\[kern\] killed task #5 \(tmpfs-srv\)' \
+        '\[sh\] server_descriptors OK' \
         '\[sh\] server_restart OK \(killed=#5, dead=ENOENT, respawned=#[0-9]+, read=OK\)' \
         "\[kern\] user fault isolated! killing task #$tmpfs_pid \(tmpfs-srv\)" \
         "\[sh\] watchdog OK \(crashed=#$tmpfs_pid exit=[12][0-9][0-9] respawned=#[0-9]+ io=OK\)" \

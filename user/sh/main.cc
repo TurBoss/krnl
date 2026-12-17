@@ -2603,6 +2603,15 @@ void env_default(abi::IoRing& ring, const char* name, const char* value) {
     sh_print(ring, cons_fd, shm_id, shm_buf,
              (rc == 0) ? "[sh] posix_libc OK (fork_pipe=OK malloc=OK snprintf=OK urandom=OK exit=0)\n"
                        : "[sh] posix_libc FAIL\n");
+
+    static constexpr char kArgs[] = "libctest\0serve";
+    abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, 0, reinterpret_cast<uintptr_t>(kMod), sizeof(kMod) - 1,
+                                static_cast<uint32_t>(abi::kSpawnArgv) | abi::kSpawnServer, 234);
+    sp.aux[0] = reinterpret_cast<uintptr_t>(kArgs), sp.aux[1] = sizeof(kArgs);
+    const int32_t srv = usr::ring_call(ring, sp);
+    sh_print(ring, cons_fd, shm_id, shm_buf,
+             srv == abi::kErrPerm ? "[sh] server_descriptors n/a\n"
+             : srv >= 0 && wait_retry(ring, srv) == 0 ? "[sh] server_descriptors OK\n" : "[sh] server_descriptors FAIL\n");
 }
 
 [[gnu::noinline]] void run_smttest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {

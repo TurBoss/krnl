@@ -558,6 +558,7 @@ without them returns `QueryState::kLost` for a query; its clients then see "unkn
 - `glsuite --gl43 [part of a name]` (`user/glsuite/gl43.cc`, also part of the whole `glsuite`): storage buffers, compute
   shaders, images, atomic counters, stores of fragment and vertex shaders, clip control and texture reads. Tests that need
   something the context lacks are reported as skipped; `gl43_refusal` checks that it is refused.
+  `wide_*` and `tall_stencil` copy depth and stencil that take more than one surface of 16384 texels on Intel GPUs.
 - `gpu/core/util/test/run_tess.sh`: points and triangles of the software tessellator against Mesa's.
 - `gpu/gpu-srv/test/run_work_log.sh`: who is told what after a reset, when there is one, and who is refused.
 - `gpu/gpu-srv/test/run_file.sh`: two opens of one process, forks that close first or last, handles of another open,

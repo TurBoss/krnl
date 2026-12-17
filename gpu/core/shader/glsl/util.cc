@@ -155,11 +155,14 @@ const int32_t* intern_dims(const int32_t* d, uint32_t n) {
         for (uint32_t i = 0; i < n && same; ++i) same = e[1 + i] == d[i];
         if (same) return e + 1;
     }
-    auto* e = static_cast<int32_t*>(usr::malloc((n + 1) * sizeof(int32_t)));
-    if (!e) return nullptr;
+    int32_t* e = nullptr;
+    usr::Session::outside([&] {
+        if (pool.reserve(pool.size() + 1)) e = static_cast<int32_t*>(usr::malloc((n + 1) * sizeof(int32_t)));
+    });
+    if (!e) return usr::Session::give_up(), nullptr;
     e[0] = static_cast<int32_t>(n);
     for (uint32_t i = 0; i < n; ++i) e[1 + i] = d[i];
-    if (!pool.push(e)) return usr::free(e), nullptr;
+    pool.push(e);
     return e + 1;
 }
 
