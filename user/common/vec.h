@@ -33,7 +33,8 @@ public:
         while (c < n) c *= 2;
         auto* q = static_cast<T*>(malloc(c * sizeof(T)));
         if (!q) return !(err_ = true);
-        for (size_t i = 0; i < n_; ++i) q[i] = p_[i];
+        const T* const s = p_;
+        for (size_t i = 0, e = n_; i < e; ++i) q[i] = s[i];
         free(p_);
         p_ = q, cap_ = c;
         return true;
@@ -52,7 +53,8 @@ public:
     }
     bool append(const T* v, size_t n) {
         if (!reserve(n_ + n)) return false;
-        for (size_t i = 0; i < n; ++i) p_[n_ + i] = v[i];
+        T* const d = p_ + n_; // a char store may alias p_: a local lets the copy become memcpy
+        for (size_t i = 0; i < n; ++i) d[i] = v[i];
         n_ += n;
         return true;
     }
