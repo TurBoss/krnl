@@ -558,6 +558,10 @@ verified.
   clamp(size / 2 - distance, 0, 1), with the size taken from the PointCoord derivative. This covers
   point lists, and polygons drawn as points on both sides.
 - With multisampling, smoothing is ignored (GL 4.6 sections 14.4.3, 14.5.4).
+- **Viewport arrays** (kPipeFeat2MultiViewport): a VS or GS copy shader that writes the viewport index
+  exports it in w of the misc position vector, read with USE_VTX_VIEWPORT_INDX. Every index in use
+  gets its own PA_CL_VPORT transform, PA_SC_VPORT_ZMIN/ZMAX and PA_SC_VPORT_SCISSOR. The screen,
+  window and generic scissors then cover the target. Without the output, only viewport 0 is set.
 - **Refused, named:**
   - "smooth points" (polygons with one face filled and the other drawn as points);
   - "smooth lines" (polygons drawn as lines);
