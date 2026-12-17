@@ -772,6 +772,7 @@ struct GcnSysMap {
     uint64_t off = 0u, size = 0u;
     uint8_t* cpu = nullptr;
     uint32_t handle = 0u;
+    bool shared = false; // pages of a shared buffer (hw_sys_map), not the driver's to free
 };
 
 // PA_SC_AA_CONFIG, PA_SC_LINE_CNTL, DB_EQAA, PA_SC_AA_MASK, DB_ALPHA_TO_MASK and the sample locations of locs_n
@@ -1002,7 +1003,6 @@ struct GcnDev {
     uint32_t     gart_dummy_handle = 0u;
     gpu::RangeHeap*     gart_heap = nullptr;
     gpu::Vec<GcnSysMap> sys_maps;
-    uint64_t     sys_bytes = 0u;
 };
 
 // --- Shared Driver Helpers (implemented in driver.cc) ---
@@ -1012,6 +1012,12 @@ void     gcn_ring_emit(GcnDev* d, uint32_t dw);
 void     gcn_ring_commit(GcnDev* d);
 bool     gcn_ring_wait_space(GcnDev* d, uint32_t dwords);
 void     gcn_wait_idle(FbDev* self);
+uint64_t gcn_hw_fence(FbDev* self);
+// EVENT_WRITE_EOP: L2 written back (and invalidated) once the work before it ended, CIK+ (amdgpu's gfx7/8 fences)
+inline uint32_t gcn_eop_tc_cntl(const GcnDev* d) {
+    return d->gen == GcnGen::kSi ? 0u : 1u << 17 | (d->gen == GcnGen::kVi ? 1u << 15 : 0u);
+}
+bool     gcn_hw_fence_passed(FbDev* self, uint64_t token);
 bool     gcn_track_clean(const GcnDev* d);
 bool     gcn_track_fence(GcnDev* d);
 bool     gcn_track_add(GcnDev* d, uint64_t lo, uint64_t hi, bool write);
@@ -1095,6 +1101,10 @@ volatile uint8_t* gcn_mem_cpu(const GcnDev* d, uint64_t off, uint64_t bytes);
 void gcn_trace_op(GcnDev* d, const char* name, const uint32_t* v, uint32_t n, bool ok);
 // [off, off + bytes) lies in VRAM or one system map
 bool     gcn_mem_gpu(const GcnDev* d, uint64_t off, uint64_t bytes);
+// [off, off + bytes) lies in one system map: GPU reads go through L2, which keeps no copy across operations
+bool     gcn_mem_sys(const GcnDev* d, uint64_t off, uint64_t bytes);
+// Before CP DMA reads [off, off + bytes): L2 invalidated when the range is in system pages
+bool     gcn_sys_read_sync(GcnDev* d, uint64_t off, uint64_t bytes);
 
 // --- GCN ISA Shader Encoder (GFX6 SI / GFX7 CIK / GFX8 VI) ---
 struct GcnShaderProg {

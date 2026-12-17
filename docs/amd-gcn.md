@@ -174,6 +174,10 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
     and stops fast clears.
   - Clears and blits of tiled levels draw. A source level is a 2D view of the chain (BASE_LEVEL,
     BASE_ARRAY). CP DMA and the CPU handle linear rows only.
+  - Copies between a buffer in GPU memory and a level (pipe_tex_copy, kPipeCopyTexBuffer) run on the GPU
+    from the buffer's address, with no staging and no wait: CP DMA for whole rows of linear levels at
+    the level's pitch, else the upload and download shaders with the buffer as a linear T# (256-byte
+    aligned, pitch in linear pitch steps). Other buffers go through gpu-srv's CPU copy.
   - Uploads write tiled levels with image_store (col_upload). Reads of tiled levels detile on the GPU
     (col_download): image loads through the level's T# into linear staging rows in the vertex pool,
     an idle wait, then one copy of the rows to the caller. The CPU detile stays as the fallback, and
@@ -392,6 +396,15 @@ the Kabini boot script keeps it at 0.
   rows, realigned linear textures and depth blit rows. CP DMA copies accept both kinds of memory.
 - **Declined:** without an FB location, when the system aperture does not cover VRAM, or past
   the 40-bit MC address space. The reason is logged and no hooks are set.
+- **Shared buffers (hw_sys_map/hw_sys_unmap):** the pages of a shared buffer of a client
+  (docs/gpu-shared-memory.md) get entries in the same range, two for a CPU page of 8 KiB. gpu-srv
+  owns and counts the pages, and the driver frees none of them. `sys_used` counts both kinds; the
+  driver adds what hw_sys_take holds. `sys_reach` is the size of the GART. With hw_fence and
+  hw_fence_passed (an EOP fence after a cache flush, L2 written back) gpu-srv sets
+  kDrmCapShmBuffer. Draws and dispatches invalidate TC L1/L2 and K$ at their start. CP DMA from
+  system pages invalidates L2 first (gcn_sys_read_sync). While a shared buffer is mapped, fence
+  queries write the caches back before their EOP, so the program sees what the GPU wrote.
+  **Not yet run on hardware:** the Kabini has to show it (shmbuf, xferbench vk) before libvk relies on it.
 - **Earlier bug, now fixed:** when firmware left the system aperture at zero, the driver opened it
   in 256 KiB units (`>> 18`, the gfx9 format). It now uses 4 KiB units (`>> 12`).
 

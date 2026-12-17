@@ -5536,10 +5536,15 @@ bool emit_pipestat(GcnDev* d, uint64_t off) {
     gcn_ring_emit(d, static_cast<uint32_t>(mc >> 32) & 0xFFFFu);
     return true;
 }
+// With shared buffers the program may read what the GPU wrote once the fence passed: caches written back first
 bool emit_fence(GcnDev* d, const GcnQSlot& s) {
-    if (!gcn_ring_wait_space(d, 6u)) return false;
+    bool shared = false;
+    for (const GcnSysMap& m : d->sys_maps) shared |= m.shared;
+    if (!gcn_ring_wait_space(d, shared ? 16u : 6u)) return false;
     auto emit = [d](uint32_t dw) { gcn_ring_emit(d, dw); };
-    pm4_event_write_eop(emit, kEventBottomOfPipeTs, kEventIdxEop, d->vram_mc_base + s.off + kQueryFence, 1u, 0u, s.seq);
+    if (shared) gcn_emit_cache_sync(d, kCoherAll);
+    pm4_event_write_eop(emit, shared ? kEventCacheFlushAndInvTs : kEventBottomOfPipeTs, kEventIdxEop,
+                        d->vram_mc_base + s.off + kQueryFence, 1u, 0u, s.seq, 0u, shared ? gcn_eop_tc_cntl(d) : 0u);
     return true;
 }
 

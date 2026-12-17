@@ -2515,6 +2515,7 @@ void gcn_emit_3d_state(GcnDev* d, uint32_t dst_vram_off, uint32_t pitch_px,
 // --- Hardware 2D Acceleration (CP_DMA / DMA_DATA when CP is live) ---
 bool gcn_emit_dma_copy(GcnDev* d, uint64_t dst_mc, uint64_t src_mc, uint32_t bytes) {
     if (!d->ring_ready || bytes == 0u) return false;
+    if (!gcn_sys_read_sync(d, src_mc - d->vram_mc_base, bytes)) return false;
     constexpr uint32_t kMaxDmaChunk = 0x1FFFFCu; // 4-byte aligned max <= 21-bit byte count (0x1FFFFF)
     auto emit = [d](uint32_t dw) { gcn_ring_emit(d, dw); };
     uint32_t off = 0u;
@@ -3382,6 +3383,8 @@ FbDev* probe_amd_gcn_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.hw_set_scanout          = gcn_hw_set_scanout;
     d.base.hw_flush                = gcn_hw_flush;
     d.base.hw_wait_idle            = gcn_wait_idle;
+    d.base.hw_fence                = gcn_hw_fence;
+    d.base.hw_fence_passed         = gcn_hw_fence_passed;
     d.base.hw_work                 = gcn_hw_work;
     d.base.hw_status               = gcn_hw_status;
     d.base.hw_clear_z16            = gcn_hw_clear_z16;
