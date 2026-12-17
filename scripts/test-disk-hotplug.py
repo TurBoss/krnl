@@ -29,6 +29,9 @@ PROMPT = b'krnl$ '
 class Guest:
     def __init__(self, devices, kind, image, directory):
         monitor = f'{directory}/monitor'
+        nvvars = f'{ROOT}/build/x86_64-efi/esp/NvVars'  # the firmware's boot list of another machine
+        if os.path.exists(nvvars):
+            os.remove(nvvars)
         self.kind = kind
         self.qemu = subprocess.Popen([
             'qemu-system-x86_64', '-machine', 'pc', '-smp', '2', '-no-reboot', '-m', '256M', '-display', 'none', '-serial', 'stdio',
