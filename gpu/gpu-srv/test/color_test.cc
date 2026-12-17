@@ -187,13 +187,13 @@ struct Display {
 std::vector<uint8_t> g_stage;
 uint32_t g_stage_pitch;
 P::Rect g_stage_r;
-bool g_open;
+bool g_open, g_lose_in_read;
 constexpr size_t kMargin = 64;
 
 bool card_begin(fb::FbDev*, const fb::ColorSurf& s, const P::Rect& r, bool keep, fb::CpuRows& out) {
     known(s, "color_cpu_begin"), check(!g_open, "a second view");
     check(r.w && r.h && r.x + r.w <= s.width && r.y + r.h <= s.height, "the rectangle of a view: %u %u %u %u", r.x, r.y, r.w, r.h);
-    if (declines(kView)) return false;
+    if (declines(kView) || (keep && g_card.hw_lost)) return false;
     const uint32_t b = pixel_bytes(s.fmt), row = r.w * b;
     g_open = true, g_stage_r = r, g_stage_pitch = (row + 4 * kMargin) & ~63u, ++g_views;
     g_stage.assign(size_t{g_stage_pitch} * r.h + 2 * kMargin, 0xa5);
@@ -219,7 +219,8 @@ bool card_read(fb::FbDev*, const fb::ColorSurf& s, const P::Rect& r, uint8_t* ou
     known(s, "color_read"), check(!g_open, "a read within a view");
     const uint32_t b = pixel_bytes(s.fmt), row = r.w * b;
     check(r.w && r.h && r.x + r.w <= s.width && r.y + r.h <= s.height && pitch >= row && pitch < row + 4, "the rectangle of color_read");
-    const bool fails = declines(kView); // in the middle
+    if (g_lose_in_read) g_card.hw_lost = true;
+    const bool fails = declines(kView) || g_card.hw_lost; // in the middle
     for (uint32_t y = 0; y < (fails ? r.h / 2 : r.h); ++y)
         for (uint32_t x = 0; x < row; ++x) out[size_t{y} * pitch + x] = fails ? 0x5a : *byte_of(s, r.x * b + x, r.y + y);
     return g_reads += !fails, !fails;
@@ -645,6 +646,30 @@ void paths() {
     c.leave();
 }
 
+// Old pixels are no success: the GPU is lost before a read, in the driver's read, and in the wait for a copy of the pipe
+void lost() {
+    for (uint32_t when = 0; when < 3; ++when)
+        for (uint32_t flags : {0u, uint32_t{abi::kReadPixelsRaw}}) {
+            Client c(40);
+            const uint32_t t = c.make(kW, kH, abi::kGemFlagVram, abi::kTexUseTarget | abi::kTexUseScanout);
+            std::vector<uint32_t> out;
+            check(bo(t).color.tiling && !c.read(t, {0, 0, kW, kH}, flags, out).status, "a read before the loss");
+            const auto wait = g_card.hw_wait_idle;
+            g_card.hw_lost = when == 0, g_lose_in_read = when == 1;
+            if (when == 2) g_off = kView, g_card.hw_wait_idle = [](fb::FbDev* d) { d->hw_lost = true; };
+            const uint32_t reads = g_reads, views = g_views;
+            const int32_t status = c.read(t, {0, 0, kW, kH}, flags, out).status;
+            check(status < 0 && g_card.hw_lost && g_reads == reads && g_views == views, "a read with the loss at %u, flags %x: %d", when, flags, status);
+            g_off = 0, g_lose_in_read = false, g_card.hw_wait_idle = wait;
+            c.leave();
+            g_card.hw_lost = false;
+            Client n(41);
+            const uint32_t u = n.make(kW, kH, abi::kGemFlagVram, abi::kTexUseTarget | abi::kTexUseScanout);
+            check(u && !n.read(u, {0, 0, kW, kH}, flags, out).status, "a read once it is back");
+            n.leave();
+        }
+}
+
 // --- the display ---
 
 uint32_t on_screen(uint32_t x, uint32_t y) {
@@ -889,7 +914,7 @@ int main(int argc, char** argv) {
     std::thread(server_main, 0).detach();
     display();
     g_tile_scanout = true, parts();
-    paths();
+    paths(), lost();
     g_card.pipe_tex_linear = true, commands(argc > 1 ? static_cast<uint32_t>(atoi(argv[1])) : 39);
     g_card.pipe_tex_linear = false, commands(13); // sources are copied before they are sampled
     g_card.pipe_tex_linear = true, full_pool();

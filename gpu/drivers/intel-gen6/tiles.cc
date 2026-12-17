@@ -61,7 +61,7 @@ bool color_cpu_begin_hook(FbDev* self, const ColorSurf& s, const P::Rect& r, boo
     if (r.x > s.width || r.w > s.width - r.x || r.y > s.height || r.h > s.height - r.y) return false;
     d.copied_rows = keep || s.vram_off >= d.vram_bytes;
     if (d.copied_rows) return keep ? tiles_read(d, s, r, out) : tiles_rows(d, s, r, out);
-    if (!gpu_idle(d) || !fence_take(d, s.vram_off, s.bytes, s.pitch, s.tiling)) return false;
+    if ((!gpu_idle(d) && !d.hw_lost) || !fence_take(d, s.vram_off, s.bytes, s.pitch, s.tiling)) return false;
     const uint64_t at = s.vram_off + uint64_t{r.y} * s.pitch + uint64_t{r.x} * P::fmt_info(s.fmt).bytes;
     out = {const_cast<uint8_t*>(d.aperture) + at, s.pitch};
     return true;

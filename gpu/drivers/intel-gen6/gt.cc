@@ -85,8 +85,21 @@ void sleep(Device& d) {
     d.power.awake = false;
 }
 
+// Lost engines get another reset at growing intervals; false when there is nothing left to try or to do
+bool try_return(Device& d) {
+    constexpr uint32_t kTries = 8, kFirstUs = 1000000;
+    if (d.tries == kTries) return false;
+    const uint64_t now = d.sys.now_us();
+    if (now < d.next_try) return true;
+    d.next_try = now + (uint64_t{kFirstUs} << d.tries++);
+    if (d.r3d) (void)draws_submit(d); // open draws use memory that goes back; without their engine they are dropped
+    if (engines_return(d)) d.tries = 0;
+    return true;
+}
+
 bool rest_hook(FbDev* self) {
     Device& d = dev(self);
+    if (d.hw_lost) return !try_return(d);
     Engine* const engines[] = {d.rcs, d.bcs};
     for (Engine* e : engines)
         if (e && !engine_poll(*e, request_seqno(*e))) return false;
