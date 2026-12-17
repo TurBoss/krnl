@@ -388,14 +388,18 @@ bool blt_blit(Device& d, const gpu::pipe::Surface& ds, const gpu::pipe::Rect& dr
 static void read_tiles(const Device& d, const ColorSurf& s, const gpu::pipe::Rect& r, uint32_t row) {
     constexpr uint32_t kColumn = 16;
     const uint32_t bytes = gpu::pipe::fmt_info(s.fmt).bytes;
+    const uint32_t unit = bytes < 4 ? bytes : 4; // each read takes as long, whatever its size
     const bool y_tiles = s.tiling == kTilesY;
     const uint32_t wide = y_tiles ? kTileY : kTileX, tall = kPage / wide;
+    const volatile uint8_t* px = pool_cpu(d, s.vram_off);
     for (uint32_t y = 0; y < r.h; ++y)
-        for (uint32_t i = 0; i < r.w * bytes; ++i) {
+        for (uint32_t i = 0; i < r.w * bytes; i += unit) {
             const uint32_t sy = r.y + y, at = r.x * bytes + i, in = at % wide;
-            const uint64_t off = s.vram_off + uint64_t{sy / tall * (s.pitch / wide) + at / wide} * kPage;
-            d.readback.cpu[size_t{y} * row + i] =
-                d.aperture[off + (y_tiles ? in / kColumn * kColumn * tall + sy % tall * kColumn + in % kColumn : sy % tall * wide + in)];
+            const uint64_t off = uint64_t{sy / tall * (s.pitch / wide) + at / wide} * kPage +
+                                 (y_tiles ? in / kColumn * kColumn * tall + sy % tall * kColumn + in % kColumn : sy % tall * wide + in);
+            uint8_t* to = d.readback.cpu + size_t{y} * row + i;
+            if (unit == 4) *reinterpret_cast<uint32_t*>(to) = *reinterpret_cast<const volatile uint32_t*>(px + off);
+            else for (uint32_t k = 0; k < unit; ++k) to[k] = px[off + k];
         }
 }
 
@@ -418,6 +422,14 @@ bool tiles_read(Device& d, const ColorSurf& s, const gpu::pipe::Rect& r, CpuRows
     } else if (Engine* e = copy_out(d, s, r, d.readback.gtt, row); !e || !engine_idle(*e)) {
         return false;
     }
+    out = {d.readback.cpu, row};
+    return true;
+}
+
+// Rows for what the CPU writes to a buffer behind the aperture, where no fence reaches
+bool tiles_rows(Device& d, const ColorSurf& s, const gpu::pipe::Rect& r, CpuRows& out) {
+    const uint32_t row = row_bytes(s, r);
+    if (!gpu_idle(d) || !readback_reserve(d, uint64_t{row} * r.h)) return false;
     out = {d.readback.cpu, row};
     return true;
 }
