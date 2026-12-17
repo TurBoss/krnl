@@ -646,6 +646,10 @@ verified.
   exports it in w of the misc position vector, read with USE_VTX_VIEWPORT_INDX. Every index in use
   gets its own PA_CL_VPORT transform, PA_SC_VPORT_ZMIN/ZMAX and PA_SC_VPORT_SCISSOR. The screen,
   window and generic scissors then cover the target. Without the output, only viewport 0 is set.
+- **Depth clamp:** PA_SC_VPORT_ZMIN/ZMAX is the viewport's depth range with depth clamping, and
+  [0, 1] without it. Shader depth on float targets is clamped too: GL 4.6 section 15.2.3 clamps it,
+  and Vulkan without VK_EXT_depth_range_unrestricted leaves values outside the range undefined. So
+  DB_RENDER_OVERRIDE DISABLE_VIEWPORT_CLAMP stays off; radv sets it only for that extension.
 - **Refused, named:**
   - "smooth points" (polygons with one face filled and the other drawn as points);
   - "smooth lines" (polygons drawn as lines);

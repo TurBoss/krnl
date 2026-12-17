@@ -3037,11 +3037,9 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
             if (!d->db_decompress) hz->dirty = true;
         }
         pm4_set_context_reg(emit, 0x28ABCu, hz ? 2u : 0u); // DB_HTILE_SURFACE FULL_CACHE
-        // float depth without depth clamping keeps shader depth outside [0, 1]: DISABLE_VIEWPORT_CLAMP (radv)
-        const bool zf32 = st.zs.fmt == P::PipeFmt::kZ32Float || st.zs.fmt == P::PipeFmt::kZ32FloatS8X24Uint;
-        const bool no_vp_clamp = zf32 && fs->writes_depth && !(st.rs.flags & abi::kPipeRsDepthClamp);
-        pm4_set_context_reg(emit, kCtxDbRenderOverride, (hz ? 0u : (2u << 0) | (2u << 2) | (2u << 4)) | // FORCE_HIZ/HIS_DISABLE
-                                                             (no_vp_clamp ? 1u << 16 : 0u));
+        // shader depth on float targets is clamped as well (GL 4.6 section 15.2.3; Vulkan leaves values outside the
+        // range undefined): no DISABLE_VIEWPORT_CLAMP
+        pm4_set_context_reg(emit, kCtxDbRenderOverride, hz ? 0u : (2u << 0) | (2u << 2) | (2u << 4)); // FORCE_HIZ/HIS_DISABLE
         pm4_set_context_reg(emit, kCtxDbZReadBase, zbase);
         pm4_set_context_reg(emit, kCtxDbZWriteBase, zbase);
         pm4_set_context_reg(emit, kCtxDbDepthSize, (zp8 & 0x7FFu) | ((zh8 & 0x7FFu) << 11));
