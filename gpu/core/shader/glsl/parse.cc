@@ -1094,8 +1094,16 @@ bool Parser::check_stage_fn(In in, const Vec<uint32_t>& args) {
 uint32_t Parser::call(uint32_t name, Vec<uint32_t>& args, const Token& at) {
     for (uint32_t a : args)
         if (erroneous(a)) return err_node(at);
-    for (const Function& f : sh.fns)
-        if (f.name == name && (f.flags & kFnVisible)) return user_call(name, args, at);
+    // GLSL ES 1.00 overloads of a built-in name leave its built-in signatures callable (section 8)
+    bool user = false, exact = false;
+    for (const Function& f : sh.fns) {
+        if (f.name != name || !(f.flags & kFnVisible)) continue;
+        user = true;
+        bool same = f.nparams == args.size();
+        for (uint32_t i = 0; i < f.nparams && same; ++i) same = sh.syms[sh.lists[f.params + i]].type == ty(args[i]);
+        exact |= same;
+    }
+    if (user && (!sh.es || exact)) return user_call(name, args, at);
     const char* nm = sh.names.str(name);
     constexpr size_t kMaxArgs = sizeof(BuiltinMatch::params) / sizeof(Type);
     Type at_[kMaxArgs];
@@ -1106,6 +1114,7 @@ uint32_t Parser::call(uint32_t name, Vec<uint32_t>& args, const Token& at) {
     const int r = args.size() <= kMaxArgs ? resolve_builtin(sh, nm, at_, static_cast<uint32_t>(args.size()), allow_conv(),
                                                      ext.data(), bm, &msg)
                                    : (is_builtin_fn(sh, nm) ? -1 : 0);
+    if (user && r != 1) return user_call(name, args, at);
     if (r == 1) {
         for (uint32_t i = 0; i < bm.n; ++i)
             if (bm.conv_mask & (1u << i)) args[i] = conv(args[i], bm.params[i]);
