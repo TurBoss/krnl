@@ -214,7 +214,7 @@ bool accel_init(Device& d) {
         pb.mthd(k2d, kCondMode, kCondAlways);
     }
     if (!fence_wait(d, fence_emit(d))) return false;
-    if (!d.mmio.wait(2000 * kMsec, [&] { return gr_idle(d); })) return d.fail("accel: pgraph stays busy");
+    if (!wait_working(d.mmio, d.sys, 2000 * kMsec, [&] { return gr_idle(d); })) return d.fail("accel: pgraph stays busy");
     const char* before = d.status;
     gr_poll_errors(d);
     fifo_poll_errors(d);
@@ -249,7 +249,7 @@ void accel_lost(Device& d, bool named) {
 
 bool gr_drain(Device& d) {
     if (!fence_wait(d, fence_emit(d))) return false;
-    if (d.mmio.wait(2000 * kMsec, [&] { return gr_idle(d); })) return true;
+    if (wait_working(d.mmio, d.sys, 2000 * kMsec, [&] { return gr_idle(d); })) return true;
     // The fence passed, so the request PGRAPH still works on is not known
     d.fail("accel: pgraph stays busy");
     d.log("accel: pgraph status ", d.mmio.rd(0x400700), " after seq ", d.chan.seq);

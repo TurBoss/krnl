@@ -124,7 +124,8 @@ bool chan_start(Device& d) {
     vm_flush(d);
     m.wr(0x002270, static_cast<uint32_t>(c.runlist.vram >> 12));
     m.wr(0x002274, 0x01f00000 | 1);
-    if (!m.wait_eq(0x00227c, 0x00100000, 0, 10000 * kMsec)) return d.fail("fifo: runlist update timeout");
+    if (!wait_working(m, d.sys, 10000 * kMsec, [&] { return !(m.rd(0x00227c) & 0x00100000); }))
+        return d.fail("fifo: runlist update timeout");
     return true;
 }
 
@@ -150,7 +151,7 @@ void push_kick(Device& d) {
     Chan& c = d.chan;
     if (c.push_put == c.push_start) return;
     const uint32_t next = (c.gp_put + 1) & (c.gp_entries - 1);
-    if (!d.mmio.wait(2000 * kMsec, [&] { return userd_rd(d, kUserdGpGet) != next; })) {
+    if (!wait_working(d.mmio, d.sys, 2000 * kMsec, [&] { return userd_rd(d, kUserdGpGet) != next; })) {
         d.fail("fifo: gpfifo full timeout");
         accel_lost(d);
         return;
@@ -186,7 +187,7 @@ uint32_t fence_emit(Device& d) {
     if (c.lost) return c.seq;
     if (c.push_put + 2 * kFenceWords > c.push_words) {
         if (c.push_put + kFenceWords <= c.push_words) write_fence(d);
-        if (!d.mmio.wait(2000 * kMsec, [&] { return fence_done(d, c.seq); })) {
+        if (!wait_working(d.mmio, d.sys, 2000 * kMsec, [&] { return fence_done(d, c.seq); })) {
             d.fail("fifo: fence timeout at ring wrap");
             accel_lost(d);
             return c.seq;
@@ -229,7 +230,7 @@ bool fence_wait(Device& d, uint32_t seq, uint64_t timeout_ns) {
     if (d.chan.lost) return false;
     if (static_cast<int32_t>(seq - d.chan.seq) > 0) (void)fence_emit(d);
     if (static_cast<int32_t>(seq - d.chan.seq_kicked) > 0) push_kick(d);
-    if (d.mmio.wait(timeout_ns, [&] { return fence_done(d, seq); })) return true;
+    if (wait_working(d.mmio, d.sys, timeout_ns, [&] { return fence_done(d, seq); })) return true;
     const char* before = d.status;
     fifo_poll_errors(d);
     gr_poll_errors(d);

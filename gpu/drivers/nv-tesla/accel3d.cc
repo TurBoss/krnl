@@ -1766,7 +1766,7 @@ bool report_wait(Device& d, uint32_t seq) {
     if (done()) return true;
     ++d.stage.stats.waits;
     push_kick(d);
-    if (d.mmio.wait(2000 * kMsec, done)) return true;
+    if (wait_working(d.mmio, d.sys, 2000 * kMsec, done)) return true;
     // A fence timeout reports a lost channel; PGRAPH idle without the report is a driver error
     ++d.stage.stats.idle_waits;
     d.log("stage: no report after 2 s, waiting for ", seq, " report holds ", abi::le32_to_cpu(*stage_report(d)));
