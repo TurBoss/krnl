@@ -920,6 +920,8 @@ struct GcnDev {
 
     // gpu::pipe shader code: the 64 KiB tail pool at kShPipeBase first, then video memory from gpu-srv (vram_take)
     gpu::RangeHeap* pipe_heap = nullptr;
+    gpu::pipe::State* aa_st = nullptr; // the draw of antialiased line quads, and its constants (line_aa_params)
+    uint32_t     aa_cb[8] = {};
     gpu::Vec<GcnPipeShader*> pipe_shaders; // live pipe shaders, least recently drawn evicted first
     uint32_t     draw_serial = 0u;
     // SPI_TMPRING_SIZE scratch ring from vram_take: waves * wave_bytes
@@ -1488,9 +1490,20 @@ struct GcnGsInfo {
     uint8_t invocations = 1u;
     uint8_t streams = 1u;
 };
+struct GcnLineGs {
+    uint64_t key; // flat output mask, provoking vertex first in bit 63
+    GcnPipeShader* gs;
+};
 struct GcnPsVariants {
     gpu::Vec<uint8_t> wire;           // gpu::shader::serialize() of the module
     gpu::Vec<GcnPipeShader*> list;
+    // Antialiased line quads (core/util/prim_aa.h): the FS coverage variant, a base shader, and its constant
+    // buffer; the VS outputs and the line geometry shaders made for them
+    GcnPipeShader* line_fs = nullptr;
+    uint16_t line_cb = 0u;
+    bool outs_read = false;
+    gpu::Vec<gpu::shader::Io> outs;
+    gpu::Vec<GcnLineGs> line_gs;
 };
 
 // Implemented in gcn_cg.cc
