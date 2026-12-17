@@ -383,6 +383,11 @@ SndDev* probe_ac97_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     for (uint32_t spin = 0; spin < 100000u; ++spin) {
         if ((inb(static_cast<uint16_t>(po_base + kPoCr)) & kPoCrReset) == 0u) break;
     }
+    if (!is_ali) { // the capture channels, which are not used
+        outb(static_cast<uint16_t>(nabm + kPoCr), kPoCrReset);
+        outb(static_cast<uint16_t>(nabm + 2u * kNabmPoOffset + kPoCr), kPoCrReset);
+    }
+    usr::pci_dma_on(ring, pinfo);
     outw(static_cast<uint16_t>(po_base + po_sr_off), kPoSrClearMask);
     outl(static_cast<uint16_t>(po_base + kPoBdbar), g_ac97.bdl_pa);
 

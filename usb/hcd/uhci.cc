@@ -517,6 +517,7 @@ UsbHcd* probe_uhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     for (uint32_t spin = 0; spin < 200000u; ++spin) {
         if ((inw(static_cast<uint16_t>(d.io_base + kUhciCmd)) & 0x0002u) == 0u) break;
     }
+    usr::pci_dma_on(ring, pinfo);
 
     // Initialize QH and point all 1024 Frame List entries to it
     d.dma->qh.head = 1u; // Terminate

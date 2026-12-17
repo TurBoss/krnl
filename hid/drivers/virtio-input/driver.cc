@@ -201,6 +201,7 @@ HidDev* probe_virtio_input_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) 
 
     w8(d.cfg + 0x14, 0); // Reset
     mb();
+    usr::pci_dma_on(ring, pinfo);
     w8(d.cfg + 0x14, 1u | 2u); // ACK | DRIVER
     w32(d.cfg + 0x08, 0); w32(d.cfg + 0x0C, 0);
     w32(d.cfg + 0x08, 1); w32(d.cfg + 0x0C, 1u); // VIRTIO_F_VERSION_1

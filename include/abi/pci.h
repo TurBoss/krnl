@@ -58,6 +58,9 @@ inline constexpr uint32_t kDevMapPciRoutes   = 15; // addr/len=PciIrqRoute[]: al
 // aux[0]=bdf, from its driver: the device does no DMA now, which frees the memory kept from an earlier driver. For devices that
 // ignore the bus master bit, aux[1]=1: if the caller ends before it calls again with 0, its DMA memory is kept until the next call.
 inline constexpr uint32_t kDevMapPciDmaKeep  = 16;
+// aux[0]=bdf, from its driver: lets the device do DMA. Only after a reset of the device, which an earlier driver or the firmware
+// may have left running with memory that is in use for something else now. Displays may do DMA from the start.
+inline constexpr uint32_t kDevMapPciDmaOn    = 17;
 
 // Where the INTx pin of a device ends. Bridges without routes for their bus pass the pins of their devices on.
 struct PciIrqRoute {

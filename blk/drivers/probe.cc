@@ -61,14 +61,9 @@ size_t probe_blk_all(abi::IoRing& ring, BlkDev** out_devs, size_t max_devs, uint
                                            sizeof(info), 1, 100)) == 0 &&
         info.present != 0) {
         if (info.io_port != 0) {
-            abi::PciDevInfo pinfo{};
-            pinfo.present = 1;
-            pinfo.bar[0].addr = info.io_port;
-            pinfo.bar[0].flags = abi::kPciBarIo;
-            pinfo.irq = info.irq;
-            if (push(probe_virtio_blk_pci(ring, pinfo))) return count;
+            if (push(probe_virtio_blk_pci(ring, usr::pci_info_of(info)))) return count;
         } else if (info.mmio_va != 0) {
-            if (push(probe_virtio_blk_mmio(ring, static_cast<uintptr_t>(info.mmio_va), info.irq))) return count;
+            if (push(probe_virtio_blk_mmio(ring, static_cast<uintptr_t>(info.mmio_va), usr::pci_info_of(info)))) return count;
         }
     }
 
