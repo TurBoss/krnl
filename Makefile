@@ -1318,7 +1318,7 @@ NVT_HDRS := gpu/drivers/nv-tesla/nvt.h gpu/drivers/nv-tesla/accel.h $(wildcard g
 INTEL_RENDER := render render_rect render_shadow render_ms render_pipe render_query render_fmt
 INTEL_RENDER_HDRS := gpu/drivers/intel-common/render.h gpu/drivers/intel-common/render_state.h gpu/drivers/intel-common/render_compute.h gpu/drivers/intel-common/device.h gpu/drivers/intel-common/hang.h gpu/core/util/sw_fmt.h gpu/core/pipe.h gpu/drivers/intel-xe/eu/cg.h
 
-GEN6_OBJS := $(patsubst %,$(USER_DIR)/fb_gen6_%.o,driver gt gtt ring blt rcs display render_gen render_state render_state60 render_compute layout watermark $(INTEL_RENDER)) $(USER_DIR)/fb_intel_io.o
+GEN6_OBJS := $(patsubst %,$(USER_DIR)/fb_gen6_%.o,driver gt gtt ring blt rcs display render_gen render_state render_state60 render_compute render_compute60 layout watermark $(INTEL_RENDER)) $(USER_DIR)/fb_intel_io.o
 GEN6_HDRS := $(wildcard gpu/drivers/intel-gen6/*.h) $(INTEL_RENDER_HDRS) gpu/drivers/intel-xe/eu/gen.h gpu/drivers/intel-common/io.h gpu/drivers/intel-xe/mmio.h gpu/core/util/range_heap.h \
 	gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h user/common/lru_cache.h $(FB_DRV_H) $(ABI_HDRS) \
 	include/abi/pci.h user/common/ring_client.h user/common/stop.h user/common/shm_map.h
