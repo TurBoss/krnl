@@ -31,7 +31,7 @@ bool uses(const GlArrayState& s, uint32_t buf) {
     bool used = s.ibo == buf || a.va_pos_vbo == buf || a.va_col_vbo == buf || a.va_norm_vbo == buf || a.va_sec_vbo == buf ||
                 a.va_fog_vbo == buf || a.va_edge_vbo == buf || a.va_idx_vbo == buf;
     for (size_t i = 0; i < kMaxTexUnits; ++i) used |= s.tex[i].va_uv_vbo == buf;
-    for (size_t i = 0; i < gpu::pipe::kMaxAttribs; ++i) used |= s.attribs[i].vbo == buf;
+    for (size_t i = 0; i < gpu::pipe::kMaxAttribs; ++i) used |= s.attribs[i].bind.buf == buf;
     return used;
 }
 
@@ -84,7 +84,23 @@ void arrays_init(GlClientArrays& a, GlTexCoordArray* tex, GlVertexAttrib* attrib
     a.va_pos_sz = a.va_col_sz = 4, a.va_sec_sz = 3;
     a.va_pos_type = a.va_col_type = a.va_norm_type = a.va_sec_type = a.va_fog_type = a.va_idx_type = GL_FLOAT;
     for (size_t i = 0; tex && i < kMaxTexUnits; ++i) tex[i] = GlTexCoordArray{}, tex[i].va_uv_sz = 4, tex[i].va_uv_type = GL_FLOAT;
-    for (size_t i = 0; i < gpu::pipe::kMaxAttribs; ++i) attribs[i] = GlVertexAttrib{}, attribs[i].size = 4, attribs[i].type = GL_FLOAT;
+    attribs_init(attribs);
+}
+
+GlVertexAttrib* vao_attribs(uint32_t id, uint32_t** ibo) {
+    GlContext& g = ctx();
+    GlVao* v = find_vao(g, id);
+    if (id == g.bound_vao) return ibo ? void(*ibo = &g.bound_ibo) : void(), g.attribs;
+    GlArrayState* s = !id ? g.vao_default : v && v->created ? &v->state : nullptr;
+    if (s && ibo) *ibo = &s->ibo;
+    return s ? s->attribs : nullptr;
+}
+
+void vao_create(GLsizei n, GLuint* ids) {
+    if (begin_reject()) return;
+    const ErrScope err;
+    gen_vaos(n, ids);
+    for (GLsizei i = 0; err.ok() && ids && i < n; ++i) ctx().vaos[ids[i] - 1u]->created = ctx().vaos[ids[i] - 1u]->arb = true;
 }
 
 void vao_release() {
@@ -95,12 +111,12 @@ void vao_release() {
     g.vao_default = nullptr, g.bound_vao = 0u;
 }
 
-// Frees deleted buffers that no array state and no texture uses any more
+// Frees deleted buffers that no array state, texture or feedback object uses any more
 void sweep_buffers() {
     GlContext& g = ctx();
     if (!g.deleted_bufs) return;
     g.buffers.each([&](uint32_t id, const GlBuffer& b) {
-        if (b.deleted && !buffer_in_vao(id) && !buffer_in_texture(id)) buffer_free(id), --g.deleted_bufs;
+        if (b.deleted && !buffer_in_vao(id) && !buffer_in_texture(id) && !xfb_uses_buffer(id)) buffer_free(id), --g.deleted_bufs;
     });
 }
 
@@ -307,7 +323,8 @@ GLboolean glIsVertexArray(GLuint array) {
 void glVertexAttribDivisor(GLuint index, GLuint divisor) {
     if (begin_reject()) return;
     if (index >= gpu::pipe::kMaxAttribs) return set_err(GL_INVALID_VALUE);
-    ctx().attribs[index].divisor = divisor;
+    GlVertexAttrib& a = ctx().attribs[index];
+    a.binding = index, a.bind.divisor = divisor;
 }
 
 void glDrawArraysInstanced(GLenum mode, GLint first, GLsizei count, GLsizei instances) {
@@ -316,7 +333,7 @@ void glDrawArraysInstanced(GLenum mode, GLint first, GLsizei count, GLsizei inst
     GlContext& g = ctx();
     if (!pipe_draws(g)) return per_instance(instances, [=] { glDrawArrays(mode, first, count); });
     if (!draw_mode_valid(mode)) return set_err(GL_INVALID_ENUM);
-    if (g.in_begin || (g.core && draw_invalid())) return set_err(GL_INVALID_OPERATION);
+    if (g.in_begin || draw_invalid()) return set_err(GL_INVALID_OPERATION);
     if (xfb_mode_ok(mode) && fb_draw_ok()) glsl_draw_arrays(mode, first, count, static_cast<uint32_t>(instances));
 }
 
@@ -326,7 +343,7 @@ void glDrawElementsInstanced(GLenum mode, GLsizei count, GLenum type, const GLvo
     GlContext& g = ctx();
     if (!pipe_draws(g)) return per_instance(instances, [=] { glDrawElements(mode, count, type, indices); });
     if (!draw_mode_valid(mode)) return set_err(GL_INVALID_ENUM);
-    if (g.in_begin || (g.core && (draw_invalid() || !g.bound_ibo))) return set_err(GL_INVALID_OPERATION);
+    if (g.in_begin || draw_invalid() || (g.core && !g.bound_ibo)) return set_err(GL_INVALID_OPERATION);
     if (xfb_mode_ok(mode) && fb_draw_ok()) glsl_draw_elements(mode, count, type, indices, static_cast<uint32_t>(instances));
 }
 

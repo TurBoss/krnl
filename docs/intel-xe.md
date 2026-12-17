@@ -525,6 +525,8 @@ The same backend compiles for Haswell; `Gen` holds the differences. Facts follow
   - texture units 32 and above.
 
   Shaders the backend rejects (more than 32 VUE slots) fall back per shader.
+- Shaders with equal IR share one object and its variants, across clients (`common/shader_cache.h`). Unused ones stay for
+  the next program until they hold more than 8 MiB or the instruction memory is full.
 - **Temp arrays:** up to 48 GRFs in total stay in registers, larger arrays live in scratch memory
   (`plan_scratch` in `eu/isel.cc`). Elements are dwords per lane, accessed with byte scattered messages on
   the stateless surface; g0.5 and g0.3 give the thread's base and size. `scratch_ready` grows one buffer per

@@ -379,6 +379,11 @@ struct SurfaceView {
     bool     is_vram  = false;
 };
 
+// The display reads rows of the screen's pitch
+bool flippable(const fb::FbDev* dev, const SurfaceView& s) {
+    return s.is_vram && dev->hw_set_scanout && s.stride * (s.bpp / 8u) == dev->pitch && s.height >= dev->height;
+}
+
 bool valid_surface_bounds(const fb::FbDev* dev, const SurfaceView& s) {
     if (!dev || !s.pixels || s.width == 0u || s.height == 0u || s.stride < s.width) return false;
     const uint32_t bps = (s.bpp >= 8u) ? (s.bpp / 8u) : 4u;
@@ -855,7 +860,7 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                 if (perm_denied) return abi::kErrPerm;
             } else if (resolve_surface(dev, arg(1), &src, cctx.client_pid, cctx.client_uid, &perm_denied)) {
                 const bool vsync = (words >= 7u) ? ((arg(6) & abi::kPageFlipFlagVsync) != 0u) : true;
-                if (src.is_vram && dev->hw_set_scanout && dev->hw_set_scanout(dev, src.vram_off, vsync)) {
+                if (flippable(dev, src) && dev->hw_set_scanout(dev, src.vram_off, vsync)) {
                     note_shown(cctx, arg(1));
                 } else if (src.pixels != dst.pixels) {
                     const uint32_t w = arg(4) ? arg(4) : src.width;
@@ -1391,21 +1396,21 @@ static void gpu_release(fb::FbDev* dev, uint64_t off, uint64_t bytes, bool sys) 
     if (dev->hw_sys_give) dev->hw_sys_give(dev, off);
 }
 
-// Returns retired ranges to the heap: those whose token passed, all of them when `all` (waiting for the GPU).
+// Returns retired ranges, in the order of their tokens, to the heap: those whose token passed, all of them when `all`
+// (waiting for the GPU).
 // Without the fence hooks (a lost channel withdraws them) the GPU no longer runs.
 static void vram_reap(fb::FbDev* dev, bool all) {
     if (all && g_retiring.size() && dev->hw_wait_idle) dev->hw_wait_idle(dev);
-    for (size_t i = 0; i < g_retiring.size();) {
-        const Retiring r = g_retiring[i];
-        if (!all && dev->hw_fence_passed && !dev->hw_fence_passed(dev, r.token)) {
-            ++i;
-            continue;
-        }
+    size_t n = 0;
+    for (; n < g_retiring.size(); ++n) {
+        const Retiring r = g_retiring[n];
+        if (!all && dev->hw_fence_passed && !dev->hw_fence_passed(dev, r.token)) break;
         if (dev->hw_vram_free) dev->hw_vram_free(dev, r.vram_off, r.alloc_sz);
         gpu_release(dev, r.alloc, r.alloc_sz, r.sys);
-        g_retiring[i] = g_retiring.back();
-        g_retiring.pop();
     }
+    if (!n) return;
+    for (size_t i = n; i < g_retiring.size(); ++i) g_retiring[i - n] = g_retiring[i];
+    while (n--) g_retiring.pop();
 }
 
 // Also the driver's own allocations: no reaping here, hw_vram_free must not run inside the driver
@@ -1802,7 +1807,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
         if (resolve_surface(dev, abi::kDrmHandleScanout, &dst, cctx.client_pid, cctx.client_uid, &perm_denied) &&
             resolve_surface(dev, req.handle, &src, cctx.client_pid, cctx.client_uid, &perm_denied)) {
             const bool vsync = (req.flags & abi::kPageFlipFlagVsync) != 0u;
-            if (src.is_vram && dev->hw_set_scanout && dev->hw_set_scanout(dev, src.vram_off, vsync)) {
+            if (flippable(dev, src) && dev->hw_set_scanout(dev, src.vram_off, vsync)) {
                 note_shown(cctx, req.handle);
             } else if (src.pixels != dst.pixels) {
                 const uint32_t w = req.width ? req.width : src.width;
@@ -2179,7 +2184,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             cons_log(ring, "stopped", nullptr, nullptr, 0, "");
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kExit, 0, 0, 0, 0, 0));
         }
-        if (!busy && awake && r == abi::kErrAgain) awake = !dev->hw_rest(dev); // wakes an idle CPU once after the last request
+        if (!busy && awake && r == abi::kErrAgain) { // wakes an idle CPU once after the last request
+            awake = !dev->hw_rest(dev);
+            vram_reap(dev, false), gpusrv::pipe_reap(dev, false);
+        }
         if (r <= 0) continue;
         awake = true;
 

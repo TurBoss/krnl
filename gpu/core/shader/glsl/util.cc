@@ -213,6 +213,7 @@ uint32_t std140_offset(const Shader& sh, const Struct& s, uint32_t member, bool 
         const Member& m = sh.members[s.first + i];
         const Std140 l = std140(sh, m.type, rowm || m.row_major);
         off = (off + l.align - 1) & ~(l.align - 1);
+        if (m.offset != kNone) off = m.offset;
         if (i == member) return off;
         off += l.size;
     }
@@ -250,17 +251,17 @@ bool has_sampler(const Shader& sh, const Type& t) {
     return false;
 }
 
-bool same_struct_types(const Shader& a, const Type& ta, const Shader& b, const Type& tb) {
+bool same_struct_types(const Shader& a, const Type& ta, const Shader& b, const Type& tb, bool located) {
     if (ta.base != tb.base || !ta.same_dims(tb)) return false;
     if (ta.base != Base::kStruct) return ta == tb;
     const Struct& sa = a.structs[ta.strct];
     const Struct& sb = b.structs[tb.strct];
-    if (sa.count != sb.count || !str_eq(a.names.str(sa.name), b.names.str(sb.name))) return false;
+    if (sa.count != sb.count || (!located && !str_eq(a.names.str(sa.name), b.names.str(sb.name)))) return false;
     for (uint32_t i = 0; i < sa.count; ++i) {
         const Member& ma = a.members[sa.first + i];
         const Member& mb = b.members[sb.first + i];
-        if (!str_eq(a.names.str(ma.name), b.names.str(mb.name)) || ma.row_major != mb.row_major ||
-            !same_struct_types(a, ma.type, b, mb.type))
+        if (!str_eq(a.names.str(ma.name), b.names.str(mb.name)) || ma.row_major != mb.row_major || ma.offset != mb.offset || ma.align != mb.align ||
+            !same_struct_types(a, ma.type, b, mb.type, located))
             return false;
     }
     return true;

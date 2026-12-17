@@ -118,6 +118,8 @@ const sl::Program* linked(GLuint prog, Vec<uint32_t>** bind = nullptr) {
 
 } // namespace
 
+uint32_t ubo_block_members(const sl::Program& p, uint32_t block, GLint* out) { return block_uniforms(p, block_head(p, block), out); }
+
 // GL_ACTIVE_UNIFORM_BLOCKS and the longest block name of glGetProgramiv
 bool ubo_program_iv(const sl::Program& p, GLenum pname, GLint* v) {
     if (pname == GL_ACTIVE_UNIFORM_BLOCKS) return *v = static_cast<GLint>(p.blocks.size()), true;
@@ -143,6 +145,8 @@ void glGetUniformIndices(GLuint program, GLsizei count, const GLchar* const* nam
     if (!p) return;
     if (count < 0) return set_err(GL_INVALID_VALUE);
     for (GLsizei i = 0; names && indices && i < count; ++i) {
+        indices[i] = GL_INVALID_INDEX;
+        if (!names[i]) continue;
         size_t n = 0;
         while (names[i][n]) ++n;
         uint32_t u, e;

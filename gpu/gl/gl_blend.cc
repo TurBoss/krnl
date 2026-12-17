@@ -75,6 +75,8 @@ void write_mask(Bufs b, GLboolean r, GLboolean gr, GLboolean bl, GLboolean a) {
 }
 
 void enable_indexed(GLenum cap, GLuint index, bool on) {
+    if (cap == GL_SCISSOR_TEST && viewports_ok())
+        return index < max_viewports() ? scissor_enable(index, index + 1u, on) : set_err(GL_INVALID_VALUE);
     if (cap != GL_BLEND) return set_err(GL_INVALID_ENUM);
     Bufs b;
     if (one_buf(index, b)) blend_enable(b.first, b.end, on);
@@ -211,6 +213,7 @@ void glDisableIndexedEXT(GLenum target, GLuint index) {
 
 GLboolean glIsEnabledIndexedEXT(GLenum target, GLuint index) {
     if (begin_reject()) return GL_FALSE;
+    if (double v[4]; target == GL_SCISSOR_TEST && viewports_ok()) return view_indexed(target, index, v) && v[0] != 0.0 ? GL_TRUE : GL_FALSE;
     if (target != GL_BLEND) return set_err(GL_INVALID_ENUM), GL_FALSE;
     Bufs b;
     return one_buf(index, b) && ctx().blend[index].en ? GL_TRUE : GL_FALSE;
@@ -221,7 +224,11 @@ namespace {
 int indexed_values(GLenum target, GLuint index, GLint64 out[4]) {
     if (begin_reject()) return 0;
     const ErrScope err;
-    if (xfb_indexed(target, index, out[0]) || ubo_indexed(target, index, out[0])) return err.ok();
+    if (double d[4]; const int n = view_indexed(target, index, d) + 1) { // rounded to the nearest
+        for (int i = 0; i < n - 1; ++i) out[i] = static_cast<GLint64>(d[i] + (d[i] < 0.0 ? -0.5 : 0.5));
+        return n - 1;
+    }
+    if (xfb_indexed(target, index, out[0]) || ubo_indexed(target, index, out[0]) || vertex_indexed(target, index, out[0])) return err.ok();
     if (target == GL_SAMPLE_MASK_VALUE && tex_ms_ok()) {
         if (index) return set_err(GL_INVALID_VALUE), 0;
         return out[0] = static_cast<GLint>(ctx().sample_mask), 1;
@@ -231,12 +238,34 @@ int indexed_values(GLenum target, GLuint index, GLint64 out[4]) {
     for (int i = 0; i < n; ++i) out[i] = v[i];
     return n;
 }
+
+int indexed_reals(GLenum target, GLuint index, double out[4]) {
+    if (begin_reject()) return 0;
+    if (const int n = view_indexed(target, index, out); n >= 0) return n;
+    GLint64 v[4];
+    const int n = indexed_values(target, index, v);
+    for (int i = 0; i < n; ++i) out[i] = static_cast<double>(v[i]);
+    return n;
+}
 } // namespace
 
 void glGetBooleanIndexedvEXT(GLenum target, GLuint index, GLboolean* data) {
-    GLint64 v[4];
-    const int n = indexed_values(target, index, v);
-    for (int i = 0; data && i < n; ++i) data[i] = v[i] ? GL_TRUE : GL_FALSE;
+    GLdouble v[4];
+    const int n = indexed_reals(target, index, v);
+    for (int i = 0; data && i < n; ++i) data[i] = v[i] != 0.0 ? GL_TRUE : GL_FALSE;
+}
+
+// GL_ARB_viewport_array
+void glGetFloati_v(GLenum target, GLuint index, GLfloat* data) {
+    GLdouble v[4];
+    const int n = indexed_reals(target, index, v);
+    for (int i = 0; data && i < n; ++i) data[i] = static_cast<GLfloat>(v[i]);
+}
+
+void glGetDoublei_v(GLenum target, GLuint index, GLdouble* data) {
+    GLdouble v[4];
+    const int n = indexed_reals(target, index, v);
+    for (int i = 0; data && i < n; ++i) data[i] = v[i];
 }
 
 void glGetIntegerIndexedvEXT(GLenum target, GLuint index, GLint* data) {

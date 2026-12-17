@@ -38,6 +38,12 @@ fault on one page, the second finds it in order and repeats its access
   `shm_owned_mask` bitmasks.
 - `mmap_base`: lowest VA for automatic placement (above the ELF image).
 
+Drivers give shared memory to devices by bus address. `kShmCreate` with
+`kShmDmaPages` makes an object of single pages that end at or below an address
+the device can reach, of any size; `kShmDma` makes a contiguous one of at most
+`kDmaAllocMaxPages`. `kDmaAlloc` with `kDmaShmPages` pins an object and returns
+the addresses of a range in one call. Both need the rights of a driver.
+
 Storage grows on demand from the PMM and is returned by `VmMap::release()`
 when the process exits or is killed: the scheduler releases the address space,
 pages, SHM references, PCI bindings and IRQs of an exited process that no CPU

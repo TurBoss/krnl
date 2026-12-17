@@ -6,6 +6,7 @@
 
 #include "abi/ring.h"
 #include "abi/syscall.h"
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -52,6 +53,9 @@ struct Kernel {
             if (s.op_flags & abi::kIpcRecvNoWait) {
                 ++polls;
                 if (queue.empty()) return abi::kErrAgain;
+            }
+            if (s.op_flags & abi::kIpcRecvTimeout) {
+                if (!wake.wait_for(lock, std::chrono::milliseconds(s.aux[1]), [&] { return !queue.empty(); })) return abi::kErrAgain;
             }
             wake.wait(lock, [&] { return !queue.empty(); });
             Request* r = queue.front();

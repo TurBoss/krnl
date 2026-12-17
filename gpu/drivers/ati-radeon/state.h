@@ -187,7 +187,7 @@ inline void texture_regs(const FbDev* dev, const pipe::TexBinding& b, uint32_t u
         last = last < end ? last : end, last = last > first ? last : first;
     }
     const uint32_t w = Layout::dim(t.width, first), h = Layout::dim(t.height, first);
-    const uint32_t lin = s.min == abi::PipeFilter::kLinear, aniso = cube || s.max_aniso < 2u ? 0u : log2_floor(s.max_aniso * 2u - 1u);
+    const uint32_t lin = tnl::min_filter(s) == abi::PipeFilter::kLinear, aniso = cube || s.max_aniso < 2u ? 0u : log2_floor(s.max_aniso * 2u - 1u);
     const uint32_t mip_lin = s.mip == abi::PipeMipFilter::kLinear;
     const uint32_t min = aniso ? 8u | (mip ? 2u | mip_lin : lin) : mip ? 2u | lin | mip_lin << 2 : lin;
     r.unit(unit, kTxFilter) = static_cast<uint32_t>(s.mag == abi::PipeFilter::kLinear) | min << 1 | (aniso < 4u ? aniso : 4u) << 5 |

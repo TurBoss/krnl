@@ -72,11 +72,11 @@ namespace {
 
 void shadow_free(Device& d, Shadow* s) {
     if (!s) return;
-    (void)render_idle(d);
     if (s->mem) mem_free(d, s->mem);
     gpu::destroy(s);
 }
 
+// The GPU must be done with it.
 void forget(Device& d, size_t k) {
     Render& r = *d.r3d;
     shadow_free(d, r.shadows[k]);
@@ -171,6 +171,7 @@ bool evict(Device& d, bool pooled = false) {
             (victim == r.shadows.size() || r.shadows[k]->last_use < r.shadows[victim]->last_use))
             victim = k;
     if (victim == r.shadows.size() || !resolve(d, *r.shadows[victim])) return false;
+    (void)gpu_idle(d);
     forget(d, victim);
     return true;
 }
@@ -206,7 +207,7 @@ Shadow* find(Device& d, uint64_t vram, ShadowKind kind) {
 void drop(Device& d, Shadow* s) {
     Render& r = *d.r3d;
     for (size_t k = 0; k < r.shadows.size(); ++k)
-        if (r.shadows[k] == s) return forget(d, k);
+        if (r.shadows[k] == s) return (void)gpu_idle(d), forget(d, k);
 }
 
 // Writes the shadows overlapping m back into linear memory.
