@@ -2196,7 +2196,14 @@ extern "C" int main(int argc, char** argv) {
             if (ok) {
                 glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, w, h, 0, GL_RGBA, GL_FLOAT, in);
                 glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_FLOAT, out);
-                ok = !memcmp(in, out, w * h * 16) && glGetError() == GL_NO_ERROR;
+                const GLenum err = glGetError();
+                int first = -1, n = 0;
+                for (int i = 0; i < w * h * 4; ++i)
+                    if (memcmp(&in[i], &out[i], 4)) n++, first = first < 0 ? i : first;
+                ok = !n && err == GL_NO_ERROR;
+                if (!ok) printf("  error %x, %d floats differ, first at texel (%d, %d) channel %d: %g, read %g\n", err, n,
+                                first < 0 ? 0 : first / 4 % w, first < 0 ? 0 : first / 4 / w, first < 0 ? 0 : first % 4,
+                                first < 0 ? 0.0 : in[first], first < 0 ? 0.0 : out[first]);
             }
             check("tex_image_bands", ok);
             glDeleteTextures(1, &tex), free(in), free(out);
@@ -2225,25 +2232,44 @@ extern "C" int main(int argc, char** argv) {
                 glDisable(GL_SCISSOR_TEST);
                 glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
                 glReadPixels(40, 40, 90, 90, GL_RGBA, GL_UNSIGNED_BYTE, part);
-                int bad = 0;
+                int bad = 0, at = -1;
                 for (int y = 0; y < 90; ++y)
                     for (int x = 0; x < 90; ++x)
                         for (int c = 0; c < 3; ++c) {
                             const bool in = x >= 13 && x < 60 && y >= 21 && y < 59;
                             const int i = (y * 90 + x) * 4 + c;
-                            bad += iabs_val(part[i] - (in ? whole[i] : 0)) > (filter == GL_LINEAR ? 4 : 0);
+                            const bool b = iabs_val(part[i] - (in ? whole[i] : 0)) > (filter == GL_LINEAR ? 4 : 0);
+                            bad += b, at = b && at < 0 ? i : at;
                         }
+                if (at >= 0) // the first differing pixel of the scissored blit, window (40, 40) at 0, 0
+                    printf("  scissored: first at (%d, %d): part %02x%02x%02x, whole %02x%02x%02x\n", at / 4 % 90, at / 4 / 90,
+                           part[at & ~3], part[(at & ~3) + 1], part[(at & ~3) + 2], whole[at & ~3], whole[(at & ~3) + 1], whole[(at & ~3) + 2]);
+                const int bad_scissor = bad;
                 // off the window to the left and below: pixel (0, 0) is pixel (40, 40) of the whole
                 glClear(GL_COLOR_BUFFER_BIT);
                 glBindFramebuffer(GL_READ_FRAMEBUFFER, fb);
                 glBlitFramebuffer(sx0, 0, sx1, 16, -40, -40, 50, 50, GL_COLOR_BUFFER_BIT, filter);
                 glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
                 glReadPixels(0, 0, 50, 50, GL_RGBA, GL_UNSIGNED_BYTE, part);
+                at = -1;
                 for (int y = 0; y < 50; ++y)
                     for (int x = 0; x < 50; ++x)
-                        for (int c = 0; c < 3; ++c)
-                            bad += iabs_val(part[(y * 50 + x) * 4 + c] - whole[((y + 40) * 90 + x + 40) * 4 + c]) > (filter == GL_LINEAR ? 4 : 0);
-                if (bad) printf("  clipped blit %s%s: %d channels differ\n", k & 1 ? "linear" : "nearest", k & 2 ? " mirrored" : "", bad);
+                        for (int c = 0; c < 3; ++c) {
+                            const int i = (y * 50 + x) * 4 + c, j = ((y + 40) * 90 + x + 40) * 4 + c;
+                            const bool b = iabs_val(part[i] - whole[j]) > (filter == GL_LINEAR ? 4 : 0);
+                            bad += b, at = b && at < 0 ? i : at;
+                        }
+                if (at >= 0) {
+                    const int x = at / 4 % 50, y = at / 4 / 50, j = ((y + 40) * 90 + x + 40) * 4;
+                    printf("  off the window: first at (%d, %d): part %02x%02x%02x, whole %02x%02x%02x\n", x, y, part[at & ~3],
+                           part[(at & ~3) + 1], part[(at & ~3) + 2], whole[j], whole[j + 1], whole[j + 2]);
+                }
+                if (bad) { // and the whole blit's pixel (45, 45) against its texel (8, 8), mirrored (7, 8)
+                    const uint32_t t = px[8 * 16 + (k & 2 ? 7 : 8)];
+                    printf("  clipped blit %s%s: %d channels differ (%d scissored), whole (45, 45) %02x%02x%02x, texel %02x%02x%02x\n",
+                           k & 1 ? "linear" : "nearest", k & 2 ? " mirrored" : "", bad, bad_scissor, whole[(45 * 90 + 45) * 4],
+                           whole[(45 * 90 + 45) * 4 + 1], whole[(45 * 90 + 45) * 4 + 2], t & 0xffu, t >> 8 & 0xffu, t >> 16 & 0xffu);
+                }
                 ok = ok && !bad;
                 glBindFramebuffer(GL_READ_FRAMEBUFFER, fb);
             }
