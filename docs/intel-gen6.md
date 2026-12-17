@@ -167,6 +167,10 @@ What differs from Gen7.5:
 - Depth and stencil share one Y-tiled buffer, `D24_UNORM_S8_UINT` or `D32_FLOAT_S8X24_UINT`, with the same texels as the
   linear surface. A separate stencil buffer forces the hierarchical depth buffer on, which would need its own memory
   and resolves, and neither has a layout for array layers. The price is no hierarchical depth test.
+- Stencil views read the byte out of these texels, also with 4 samples, and the shader moves it to red. Haswell has no
+  stencil views: its multisampled stencil is a W-tiled surface of its own, which the sampler cannot read.
+- Multisampled draws without targets (`HwCaps::empty_samples`) use the null surface in `R32_UINT`. An old Mesa commit
+  (bac43b8bb7a) saw lock-ups with such surfaces on Gen6; the tests here, with 4 samples, ran without one.
 - Surfaces have no channel selects and the command streamer cannot copy constants from memory. Both go into the
   shader variant: `CgOptions::tex_swizzle` and `pull_bufs`.
 - Primitive restart works with an index of all ones and with points, lines, triangles and strips. Logic operations
@@ -210,6 +214,8 @@ What differs from Gen7.5:
   - Threads start with 16 lanes on, dispatch mask `0xffff`. Instructions for lanes 16 to 31 were executed, too, although
     the mask has no bits for them. Programs of 32 lanes were not tried. Programs of 8 lanes have to switch lanes 8 to 15 off:
     a loop that only the lower 8 had left never ended.
+  - 32 lanes are not worth building: 16 lanes instead of 8 saved 0 to 2 % with real work and 7 to 14 % with short programs.
+    They would halve the registers per lane on top, which is an estimate, not a measurement.
   - Constants of `MEDIA_CURBE_LOAD` come behind `g0`, the inline data behind them.
   - A read of one OWORD block from a null surface never returns, the engine locks up, with the formats `R8G8B8A8_UNORM` and
     `R32_UINT`. The PRM says that it returns zeros.
@@ -238,7 +244,13 @@ What differs from Gen7.5:
   - Surfaces check sizes in units of 16 bytes. The program compares every access with the size in dwords from the driver.
   - Shared memory is a part of a buffer, its start comes with the thread. It is not cleared.
 
-  In software so far: indirect dispatches, each by itself (`pipe_dispatch_supported`), and shaders with images.
+  Counts of indirect dispatches are read by the CPU (`HwCaps::cs_indirect`), as each thread needs a command of its own. The
+  server waits for the GPU before that. Without the wait a dispatch saw the counts from before the one that wrote them.
+
+  Images are raw buffers as on Haswell (`HwCaps::raw_images`), read and written dword by dword. A texel of 8 or 16 bits is written
+  by two atomics, which clear its bits and then set them, so texels beside it are not touched. A read of the same texel at the
+  same time may see 0 and two different writes may mix; both need synchronisation in the API anyway. The base of a surface is
+  aligned to 16 bytes, the program adds the rest. Gfx6 has no `f16to32` and `f32to16`, integer instructions convert half floats.
 - `:uv` immediates do not work, although Mesa lists them for Gfx6: lanes 4 to 7 numbered with one shared the scratch memory
   of lanes 0 to 3. `:v` does, and the encoder refuses `:uv`. Scattered dword messages work for scratch memory, where Mesa
   uses them from Gfx7 on only.
@@ -253,7 +265,7 @@ Results on the MacBook Air (`8086:0116`), 1366×768, piglit with commit dd801b8b
 | `2dsuite` | 2195 pass |
 | `gltest` | 30 pass |
 | `glsuite` | 96 pass |
-| `vksuite` | 1166 checks, 0 failures, no draw in software, 59 dispatches in software |
+| `vksuite` (2026-12-17) | 1405 checks, 0 failures, 57 dispatches on the GPU (`cs_sw=0`) |
 | piglit, every fourth test, multisampling, geometry shaders and OpenGL 3.3 (2102) | 1745 pass, 347 skip, 4 warn, 6 fail |
 
 The failures, from the logs of that run unless stated:
