@@ -74,6 +74,10 @@ Doubles are the one large part of OpenGL 4.0: types, uniforms, varyings and buil
 operations in the IR and in every backend. Mesa lists DG1 without 64-bit floats and integers and builds doubles from 32-bit
 integer operations there; intel-xe would need the same.
 
+Denormal 32-bit floats may be kept or flushed to zero, GLSL and SPIR-V allow both and the IR does not choose. Sandy Bridge,
+Haswell and DG1 as we set it up flush them, the software pipe keeps them. No pass may depend on either. piglit's
+`fs-underflow-fma-compare-zero` expects the flush and fails on the software pipe; that is no fault of it.
+
 Shader writes follow these rules:
 
 - `kPipeFeat2FragmentStores` lets fragment shaders write storage buffers and images, `kPipeFeat2VertexStores` vertex,
