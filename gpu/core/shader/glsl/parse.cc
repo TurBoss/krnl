@@ -795,8 +795,8 @@ uint32_t Parser::index(uint32_t base, uint32_t idx, const Token& at) {
             error_n(idx, "implicitly sized array indexed with a non-constant expression");
             return err_node(at);
         }
-        // Desktop GLSL before 1.30 allows non-constant indices into plain sampler arrays (as Mesa)
-        const bool samp_dyn = (rt.base == Base::kImage && !sh.es3) || rt.base == Base::kAtomic || (ext[kExtGpuShader5] && bt.arr() && has_sampler(sh, rt)) || (!sh.es && sh.version < 130 && bt.arr() && rt.base == Base::kSampler);
+        // Desktop GLSL before 1.30 and GLSL ES 1.00 (Appendix A mandates only loop indices) allow any index into sampler arrays
+        const bool samp_dyn = (rt.base == Base::kImage && !sh.es3) || rt.base == Base::kAtomic || (ext[kExtGpuShader5] && bt.arr() && has_sampler(sh, rt)) || ((sh.es || sh.version < 130) && bt.arr() && rt.base == Base::kSampler);
         if (const Node& b = sh.nodes[base]; b.kind == NK::kVar && sh.syms[b.a].block != kNone && sh.syms[b.a].memb == kNone && !ext[kExtGpuShader5]) {
             error_n(idx, "block arrays must be indexed with constant expressions");
             return err_node(at);
