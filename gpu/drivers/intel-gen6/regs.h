@@ -93,6 +93,8 @@ inline constexpr uint32_t kCurMode64Argb = 0x27, kCurGamma = 1u << 26, kCurCsc =
 inline constexpr uint32_t kCurNoTrickle = 1u << 14; // Sandy Bridge: fetch in bursts only
 inline constexpr uint32_t kDpA = 0x64000;            // the panel port of Sandy Bridge
 inline constexpr uint32_t kWm0A = 0x45100, kWm0B = 0x45104, kWm0C = 0x45200, kWmLp1 = 0x45108, kWmLpEnable = 1u << 31;
+inline constexpr uint32_t kWmLpSprite = 0x45120, kArbCtl = 0x45000;
+inline constexpr uint32_t kMemSelfRefresh = 0x145060; // of the memory controller: bit 16 on, 15:0 idle cycles before it
 inline constexpr uint32_t kDispChicken1 = 0x42000, kDispChicken2 = 0x42004, kDispClockGate = 0x42020;
 inline constexpr uint32_t kDeImr = 0x44004, kDeIir = 0x44008, kDeIer = 0x4400c;
 inline constexpr uint32_t kErrInt = 0x44040; // Gen7: bit 3n = the FIFO of pipe n ran empty

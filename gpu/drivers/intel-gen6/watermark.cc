@@ -56,6 +56,16 @@ void underruns_watch(Device& d) {
     d.disp.underrun = false;
 }
 
+// What decides about self refresh, as the registers have it
+void log_state(const Device& d) {
+    const uint32_t n = d.disp.pipe / reg::kPipeStride;
+    d.log("display: LP1 ", d.rd(reg::kWmLp1), " LP2 ", d.rd(reg::kWmLp1 + 4));
+    d.log("display: LP3 ", d.rd(reg::kWmLp1 + 8), " LP1 sprite ", d.rd(reg::kWmLpSprite));
+    d.log("display: WM0 ", d.rd(n == 0 ? reg::kWm0A : n == 1 ? reg::kWm0B : reg::kWm0C), " plane ", d.rd(d.disp.pipe + reg::kDspCntr));
+    d.log("display: FBC ", d.rd(reg::kDpfcCtl), " arbiter ", d.rd(reg::kArbCtl));
+    if (d.snb()) d.log("display: memory self refresh ", d.rd(reg::kMemSelfRefresh), " latencies ", d.rd(reg::kMemLatency));
+}
+
 bool one_plain_pipe(const Device& d) {
     uint32_t pipes = 0;
     // On Haswell the transcoders have the enable bit, and only pipe A works without the power well.
@@ -102,7 +112,7 @@ void watermarks(Device& d, bool on) {
     }
     for (uint32_t i = 0; i < kRegs; ++i) if (level[i]) d.wr(reg::kWmLp1 + 4 * i, level[i]);
     d.disp.self_refresh = true;
-    for (uint32_t i = 0; i < kRegs; ++i) if (level[i]) d.log("display: self refresh level ", level[i]);
+    log_state(d);
 }
 
 } // namespace fb::gen6
