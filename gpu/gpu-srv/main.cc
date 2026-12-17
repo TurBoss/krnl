@@ -393,12 +393,14 @@ uint32_t g_scanout_pitch;   // of a surface in the driver's layout, 0: the scree
 bool g_tile_scanout = false, g_tile_rt = true; // new colour buffers of clients that flip, or only draw, get the driver's layout
 bool g_tile_tex = true;                        // new typed textures get it, where FbDev::linear_tex leaves the choice
 
+bool has_color_layout(const fb::FbDev* dev) {
+    return dev->pipe_draw && dev->color_layout && dev->color_show && dev->color_cpu_begin && dev->color_cpu_end;
+}
+
 // The driver's layout of a colour buffer for its uses; false: linear rows
 bool color_layout(fb::FbDev* dev, abi::Fmt2d fmt, uint32_t w, uint32_t h, uint32_t use, fb::ColorSurf& s) {
     s = {};
-    if (!(use & abi::kTexUseTarget) || !(use & abi::kTexUseScanout ? g_tile_scanout : g_tile_rt) || !dev->pipe_draw ||
-        !dev->color_layout || !dev->color_show || !dev->color_cpu_begin || !dev->color_cpu_end)
-        return false;
+    if (!(use & abi::kTexUseTarget) || !(use & abi::kTexUseScanout ? g_tile_scanout : g_tile_rt) || !has_color_layout(dev)) return false;
     s.fmt = gpu::fmt2d(fmt).pipe, s.width = w, s.height = h, s.use = use;
     const bool ok = dev->color_layout(dev, s) && s.tiling && s.pitch && s.bytes && s.bytes <= kMaxBoBytes && !(s.align & (s.align - 1));
     if (!ok) s = {};
@@ -1877,7 +1879,8 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
                 ((dev->pipe_draw || gpusrv::g_sw_backend.draw) ? abi::kDrmCapPipe : 0u) |
                 (dev->pipe_draw   ? abi::kDrmCapPipeHw  : 0u) | abi::kDrmCapComposite |
                 (dev->pipe_draw && dev->pipe_2d_pitch ? abi::kDrmCapCompositeHw : 0u) |
-                (gpusrv::SharedBufs::offered(dev) ? abi::kDrmCapShmBuffer : 0u);
+                (gpusrv::SharedBufs::offered(dev) ? abi::kDrmCapShmBuffer : 0u) |
+                (has_color_layout(dev) && g_tile_scanout ? abi::kDrmCapTileScanout : 0u);
     const char* dname = dev->name ? dev->name : "none";
     for (size_t i = 0; i < sizeof(resp.driver) - 1 && dname[i] != '\0'; ++i) resp.driver[i] = dname[i];
 

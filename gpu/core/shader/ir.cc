@@ -1069,6 +1069,13 @@ bool compact_temps(Module& m, const Vec<uint8_t>* var_class, const char** err) {
     return true;
 }
 
+uint32_t vertex_streams(const Module& m) {
+    uint32_t n = 1;
+    for (const Inst& i : m.code)
+        if (i.op == Op::kEmit && i.unit >= n) n = i.unit + 1u;
+    return n;
+}
+
 bool validate(const Module& m, const char** err) {
     auto fail = [&](const char* e) {
         if (err) *err = e;
@@ -1163,7 +1170,10 @@ bool validate(const Module& m, const char** err) {
             const Sem v = m.inputs[s.index].sem;
             if (v != Sem::kGeneric && v != Sem::kColor && v != Sem::kTexCoord && v != Sem::kFog) return fail("interpolation of a built-in input");
         }
-        if ((in.op == Op::kEmit || in.op == Op::kEndPrim) && m.stage != Stage::kGeometry) return fail("geometry-only op");
+        if (in.op == Op::kEmit || in.op == Op::kEndPrim) {
+            if (m.stage != Stage::kGeometry) return fail("geometry-only op");
+            if (in.unit >= kMaxVertexStreams || (in.unit && m.gs_out != GsPrim::kPoints)) return fail("bad vertex stream");
+        }
         const bool scube_arr = oi.cls == OpClass::kTex && in.target == TexTarget::kShadowCubeArray;
         if (in.op == Op::kTg4 && !scube_arr && (in.src[1].file != File::kImm || in.src[1].rel != kNoRel))
             return fail("gather component is not an immediate");
@@ -1346,7 +1356,7 @@ size_t dump(const Module& m, char* out, size_t cap) {
         for (int k = 0; k < depth; ++k) o.s("  ");
         o.s(op_info(in.op).name);
         if (in.dst.sat) o.s("_SAT");
-        if (op_info(in.op).cls == OpClass::kTex || op_info(in.op).cls == OpClass::kMem) o.s(" u"), o.u(in.unit);
+        if (op_info(in.op).cls == OpClass::kTex || op_info(in.op).cls == OpClass::kMem || (in.op == Op::kEmit && in.unit)) o.s(" u"), o.u(in.unit);
         if (has_tex_offset(in)) {
             o.s(" off(");
             for (uint8_t k = 0; k < 3; ++k) o.i(in.offset[k]), o.c(k < 2 ? ',' : ')');
