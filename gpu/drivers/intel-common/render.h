@@ -581,7 +581,7 @@ bool clock_read(Device& d, uint64_t& ticks); // valid bits as in stored timestam
 void query_hook(Device& d);
 void fence_hook(Device& d); // gpu-srv releases memory and shaders later instead of waiting
 void work_hook(Device& d); // what gpu-srv needs to tell clients about lost work
-uint32_t stat_register(uint32_t kind); // of Gen6 to Gen7.5, for kCountStats to kCountDispatched
+uint32_t stat_register(uint32_t kind); // the same from Gen6 to Gen12, for kCountStats to kCountDispatched
 bool query_cut(Device& d, HwQuery& h);   // ends the interval of a counting query at its last draw, the next one begins another
 bool slot_alloc(Device& d, QuerySlot& s); // 16 bytes of GPU and CPU visible memory, returned to Render::qfree
 void timestamp(Device& d, Batch& b, uint64_t addr); // render_state.cc: stores the time the commands before it completed

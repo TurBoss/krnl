@@ -671,6 +671,12 @@ The same backend compiles for Haswell; `Gen` holds the differences. Facts follow
     would rasterize all streams.
   - Queries: `CL_INVOCATION_COUNT` and `SO_PRIM_STORAGE_NEEDED1..3` for generated primitives, `SO_NUM_PRIMS_WRITTEN0..3`.
   - Not yet run on hardware.
+- **Pipeline statistics** (`kPipeFeat2PipelineStats`): the counters and their use are those of Haswell (docs/intel-gen6.md), read after
+  one stall for all open queries. `PS_INVOCATION_COUNT` counts pixels with helper pixels and needs no factor (DG1 PRM Vol 2c; Mesa divides
+  by 4 on Haswell and Gen8 only). Direct dispatches are added up by the CPU, indirect ones read `TS_GPGPU_THREADS_DISPATCHED`.
+  - `StatisticsEnable` of all stages follows `DrawSetup::statistics`. Before, rectangles of the driver between two draws of a query
+    (clears, blits) counted in `GL_PRIMITIVES_GENERATED`.
+  - Not yet run on hardware.
 - **Stencil views** (`kFmtCapTexture` of `kS8Uint`, GL_ARB_stencil_texturing, GL_ARB_texture_stencil8; Gfx12 and Gfx6): the stencil byte is read
   as a channel of the packed linear texels, alpha of `R8G8B8A8_UINT` for Z24S8 and green of `R32G32_UINT` for Z32F S8X24
   (whose X24 bits are 0). The channel select moves it to red, and the border colour is the same in all channels.
