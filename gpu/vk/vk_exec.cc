@@ -1129,10 +1129,10 @@ struct Exec {
             VkSamplerCreateInfo sc{};
             if (s) sc = s->ci;
             else sc.maxLod = 1000.0f;
-            float border[4] = {0, 0, 0, 0};
-            if (sc.borderColor == VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK || sc.borderColor == VK_BORDER_COLOR_INT_OPAQUE_BLACK) border[3] = 1;
-            if (sc.borderColor == VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE || sc.borderColor == VK_BORDER_COLOR_INT_OPAQUE_WHITE)
-                border[0] = border[1] = border[2] = border[3] = 1;
+            const bool ints = sc.borderColor == VK_BORDER_COLOR_INT_OPAQUE_BLACK || sc.borderColor == VK_BORDER_COLOR_INT_OPAQUE_WHITE;
+            const bool white = sc.borderColor == VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE || sc.borderColor == VK_BORDER_COLOR_INT_OPAQUE_WHITE;
+            const uint32_t one = ints ? 1u : f32_bits(1.0f), rgb = white ? one : 0u;
+            const uint32_t alpha = white || sc.borderColor == VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK || sc.borderColor == VK_BORDER_COLOR_INT_OPAQUE_BLACK ? one : 0u;
             const uint32_t sw[19] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetSampler, 19), stage, t.unit,
                                      static_cast<uint32_t>(sc.addressModeU), static_cast<uint32_t>(sc.addressModeV),
                                      static_cast<uint32_t>(sc.addressModeW), sc.minFilter == VK_FILTER_LINEAR ? 1u : 0u,
@@ -1141,7 +1141,7 @@ struct Exec {
                                      f32_bits(sc.minLod), f32_bits(sc.maxLod),
                                      sc.anisotropyEnable ? static_cast<uint32_t>(sc.maxAnisotropy) : 1u,
                                      sc.compareEnable ? static_cast<uint32_t>(sc.compareOp) & 7u : abi::kPipeNone,
-                                     f32_bits(border[0]), f32_bits(border[1]), f32_bits(border[2]), f32_bits(border[3]),
+                                     rgb, rgb, rgb, alpha,
                                      sc.unnormalizedCoordinates ? abi::kPipeSamplerUnnormalized : 0u};
             emit(sw);
         }

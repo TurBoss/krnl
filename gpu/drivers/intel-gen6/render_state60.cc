@@ -189,7 +189,7 @@ uint32_t snb::border_color(Batch& b, const P::Sampler& s, const HwSurf&) {
 #define CHANNEL(c, v)                                                                                 \
     bc.BorderColorFloat##c = v, bc.BorderColorFloat16##c = gpu::sw::f2h(v);                           \
     bc.BorderColorUnorm##c = gpu::sw::unorm(v, 0xff), bc.BorderColorUnorm16##c = gpu::sw::unorm(v, 0xffff); \
-    bc.BorderColorSnorm16##c = static_cast<int32_t>(roundf_(clampf(v, -1.0f, 1.0f) * 32767.0f));      \
+    bc.BorderColorSnorm16##c = static_cast<int32_t>(roundf_(gpu::fmath::clamp(v, -1.0f, 1.0f) * 32767.0f));      \
     bc.BorderColorSnorm8##c = bc.BorderColorSnorm16##c >> 8
     CHANNEL(Red, s.border[0]);
     CHANNEL(Green, s.border[1]);
