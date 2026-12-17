@@ -63,6 +63,7 @@ private:
     uint32_t push_base = 0, setup_base = 0;
     bool returned = false;
     bool halts = false; // KILL ends the pixel with HALT
+    bool demotes = false; // pixels that are not live may go on
     bool live = false;  // stores are only for the pixels in live_flag
     bool ordered = false; // the next read waits for earlier threads with the same pixels
     // structured flow; RET inside it sets ret_v and masks the lane off through BREAK or guard IFs

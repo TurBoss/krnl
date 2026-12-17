@@ -74,11 +74,11 @@ struct Writer {
         const Src one = t.samples > 1 ? isrc(sample, kX) : num(0);
         if (mask || t.samples > 1) {
             const Src all = mask ? op(Op::kAnd, state(0, kZ), *mask) : state(0, kZ);
-            m.emit(Op::kKill, {}, op(Op::kIEq, op(Op::kAnd, op(Op::kUShr, all, one), num(1)), num(0)));
+            m.emit(Op::kDemote, {}, op(Op::kIEq, op(Op::kAnd, op(Op::kUShr, all, one), num(1)), num(0)));
         }
         if (!alpha) return;
         const Src n = op(Op::kF2U, op(Op::kMad, *alpha, real(t.samples), real(0.5f)));
-        m.emit(Op::kKill, {}, op(Op::kUGe, one, n));
+        m.emit(Op::kDemote, {}, op(Op::kUGe, one, n));
     }
 
     Src clamped(Src z) {
@@ -145,7 +145,7 @@ struct Writer {
         Inst& put = m.emit(Op::kStImg, {File::kNone, kMaskAll}, rsrc(at), rsrc(now));
         put.unit = t.unit, put.target = target();
         m.emit(Op::kEndIf);
-        m.emit(Op::kKill, {}, op(Op::kNot, pass));
+        m.emit(Op::kDemote, {}, op(Op::kNot, pass));
     }
 };
 

@@ -98,6 +98,37 @@ static Module kill_loop(bool nested) {
     return m;
 }
 
+// Pixels in odd columns are demoted, then a loop with a per row count and a discard: derivatives over helpers
+static Module demote_loop(bool kill) {
+    Module m;
+    m.stage = Stage::kFragment;
+    const uint32_t fc = m.input(Sem::kFragCoord), o = m.output(Sem::kColor), t = m.temp(3);
+    m.emit(Op::kF2I, ir::rdst(t), ir::isrc(fc));
+    m.emit(Op::kAnd, ir::rdst(t), ir::rsrc(t), immu(m, 7, 7, 0, 0));
+    m.emit(Op::kAnd, ir::rdst(t + 1, 1), rep(ir::rsrc(t), 0), immu(m, 1, 1, 1, 1));
+    m.emit(Op::kDemote, {}, rep(ir::rsrc(t + 1), 0));
+    m.emit(Op::kMov, ir::rdst(t + 1, 2), immu(m, 0, 0, 0, 0));
+    m.emit(Op::kMov, ir::rdst(t + 2, 1), imm4(m, 0, 0, 0, 0));
+    m.emit(Op::kLoop);
+    m.emit(Op::kUGe, ir::rdst(t + 1, 4), rep(ir::rsrc(t + 1), 1), rep(ir::rsrc(t), 1));
+    m.emit(Op::kIf, {}, rep(ir::rsrc(t + 1), 2));
+    m.emit(Op::kBreak);
+    m.emit(Op::kEndIf);
+    m.emit(Op::kMad, ir::rdst(t + 2, 1), rep(ir::isrc(fc), 0), imm4(m, 2, 2, 2, 2), rep(ir::rsrc(t + 2), 0));
+    m.emit(Op::kMad, ir::rdst(t + 2, 1), rep(ir::isrc(fc), 1), imm4(m, 5, 5, 5, 5), rep(ir::rsrc(t + 2), 0));
+    if (kill) {
+        m.emit(Op::kAnd, ir::rdst(t + 1, 8), rep(ir::rsrc(t), 0), immu(m, 6, 6, 6, 6));
+        m.emit(Op::kIEq, ir::rdst(t + 1, 8), rep(ir::rsrc(t + 1), 3), immu(m, 2, 2, 2, 2));
+        m.emit(Op::kKill, {}, rep(ir::rsrc(t + 1), 3));
+    }
+    m.emit(Op::kIAdd, ir::rdst(t + 1, 2), rep(ir::rsrc(t + 1), 1), immu(m, 1, 1, 1, 1));
+    m.emit(Op::kEndLoop);
+    m.emit(Op::kDdx, ir::odst(o, 1), rep(ir::rsrc(t + 2), 0));
+    m.emit(Op::kDdy, ir::odst(o, 2), rep(ir::rsrc(t + 2), 0));
+    m.emit(Op::kMov, ir::odst(o, 12), imm4(m, 1, 1, 1, 1));
+    return m;
+}
+
 // 700 element scalar array filled in a loop, then read and updated under lane-varying control flow
 static Module big_array() {
     Module m;
@@ -408,6 +439,8 @@ static void programs(const RunOpts& o, const std::vector<uint8_t>* cb, const std
     }
     diff_run("fp_kill_loop", kill_loop(false), gen_default, 64, o);
     diff_run("fp_kill_nested_loop", kill_loop(true), gen_default, 64, o);
+    diff_run("fp_demote", demote_loop(false), gen_default, 64, o);
+    diff_run("fp_demote_kill", demote_loop(true), gen_default, 64, o);
     diff_run("vp_ret_flow", ret_flow(true), gen_default, 32, o);
     diff_run("fp_ret_flow", ret_flow(false), gen_default, 32, o);
     {

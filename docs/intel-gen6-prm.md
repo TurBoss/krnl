@@ -208,6 +208,8 @@ overlapping fragments run what follows a data port read sent with `sendc` in the
 - Without `early_fragment_tests` PS_DEPTH_COUNT should see the fragments that the shader did not discard [inference]. With it the
   shader counts in memory, as a later `discard` does not change an occlusion query.
 - Such a draw cannot share a batch with others that use the same depth buffer. `shader_tests` in /dev/fb0/ctl counts them.
+- Fragments that fail the tests end in `Op::kDemote`: they leave the flag of live pixels and go on as helpers, so their neighbours
+  keep derivatives and texture LOD. A `discard` in a program with loops halts only the pixels it hits.
 
 Measured on HD 3000 with a probe that ran the same tests in hand written shaders. The order was right in all cases, also with 4
 samples per pixel; without `sendc` 27 and 47 texels were wrong. Milliseconds for draws of overlapping triangles:

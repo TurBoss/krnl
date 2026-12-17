@@ -616,7 +616,7 @@ struct Builder {
 // Control flow shape; with barriers or votes the per-group masks live in 16-byte slots of state_regs() registers after the outputs
 struct CfShape {
     uint32_t barriers = 0, votes = 0, loop_depth = 0, if_depth = 0;
-    bool cf = false;
+    bool cf = false, demotes = false;
     uint32_t syncs() const { return barriers + votes; }
     uint32_t slots() const { return 4 + 3 * loop_depth + 2 * if_depth; } // exec, done, kill, iteration and resume words
 };
@@ -640,6 +640,7 @@ static CfShape cf_shape(const Module& m) {
         case gpu::shader::Op::kEndLoop:
             if (loops) --loops;
             break;
+        case gpu::shader::Op::kDemote: s.demotes = true; [[fallthrough]];
         case gpu::shader::Op::kKill:
         case gpu::shader::Op::kRet: s.cf = true; break;
         case gpu::shader::Op::kBarrier: ++s.barriers; break;
@@ -897,6 +898,16 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
         }
         ::Inst* shift = B.op2(::Op::Shl, IT_W, gVal, B.c64(2));
         return B.op2(::Op::And, IT_W, B.op2(::Op::ShrL, IT_W, lanesWord, shift), B.c64(0xf));
+    };
+    // Lanes whose stores and atomics count: demoted helpers only read
+    auto storeExec4 = [&]() -> ::Inst* {
+        ::Inst* e4 = computeExec4();
+        if (!shape.demotes) return e4;
+        for (int l = 0; l < 4; ++l) {
+            ::Inst* w = B.load(IT_W, 4, false, B.ptrAdd(at(killSlot), l * 4));
+            e4 = B.op2(::Op::And, IT_W, e4, B.op1(::Op::Not, IT_W, B.op2(::Op::Shl, IT_W, B.op2(::Op::And, IT_W, w, B.c64(1)), B.c64(l))));
+        }
+        return e4;
     };
 
     auto fetchRawI = [&](const Src& s, uint32_t sw) -> Lane4 {
@@ -1728,7 +1739,9 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
                 const uint64_t packed = static_cast<uint64_t>(in.op) | (static_cast<uint64_t>(in.unit) << 8) |
                                         (static_cast<uint64_t>(in.target) << 16) | (static_cast<uint64_t>(ret) << 24) |
                                         (static_cast<uint64_t>(in.atom) << 32) | (static_cast<uint64_t>(dm) << 40);
-                B.callN(H.mem, {ctxPtr, B.c64(static_cast<i64>(packed)), gVal, computeExec4(), scratchA, scratchB, scratchC, scratchR});
+                const bool reads = in.op == gpu::shader::Op::kLdG || in.op == gpu::shader::Op::kLdS || in.op == gpu::shader::Op::kLdImg;
+                B.callN(H.mem, {ctxPtr, B.c64(static_cast<i64>(packed)), gVal, reads ? computeExec4() : storeExec4(), scratchA, scratchB,
+                                scratchC, scratchR});
                 if (in.dst.file != File::kNone) {
                     writeI = true;
                     for (uint32_t c = 0; c < 4; ++c)
@@ -1879,6 +1892,11 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
                 storeKill(B.iOp2(::Op::Or, loadKill(), t));
                 storeDone(B.iOp2(::Op::Or, loadDone(), t));
                 storeExec(B.iOp2(::Op::And, loadExec(), B.iOp1(::Op::Not, t)));
+                break;
+            }
+            case gpu::shader::Op::kDemote: {
+                const Lane4 cond = B.iCmp(::Op::Ne, false, fetchI(in.src[0], 0, false), getViZero());
+                storeKill(B.iOp2(::Op::Or, loadKill(), B.iOp2(::Op::And, loadExec(), cond)));
                 break;
             }
             case gpu::shader::Op::kRet:

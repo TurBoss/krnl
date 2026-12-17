@@ -314,6 +314,29 @@ static void test_cf() {
     CHECK(bf(mc.out(0)->v[3][0]) == 1 && bf(mc.out(0)->v[3][1]) == 0);
     ip::destroy(p);
 
+    // Demote: the lane goes on for the derivatives of the others, does not store and does not complete
+    Module h;
+    h.stage = Stage::kFragment;
+    h.sbuf(0, true);
+    const uint32_t hi = h.input(Sem::kGeneric, 0), ho = h.output(Sem::kColor, 0), ht = h.temp();
+    h.emit(Op::kSlt, rdst(ht), isrc(hi, swz_rep(2)), msrc(h.imm_f(0, 0, 0, 0)));
+    h.emit(Op::kDemote, {}, rsrc(ht));
+    h.emit(Op::kMul, rdst(ht), isrc(hi), isrc(hi));
+    h.emit(Op::kDdx, odst(ho, 0x1), rsrc(ht, swz_rep(0)));
+    h.emit(Op::kDdy, odst(ho, 0x2), rsrc(ht, swz_rep(1)));
+    h.emit(Op::kStG, {File::kNone, 0x1}, msrc(h.imm_u(0, 0, 0, 0)), rsrc(ht)).unit = 0;
+    CHECK(validate(h, &err));
+    p = ip::create(h);
+    CHECK(p && mc.bind(p) && ip::info(p).kills && ip::info(p).stores);
+    static uint32_t stored;
+    stored = 0;
+    mc.set_mem([](void*, const ip::MemReq& r) { if (r.op == Op::kStG) stored |= r.lanes; }, nullptr);
+    for (int l = 0; l < 4; ++l) mc.in(0)->v[0][l] = fb(qx[l]), mc.in(0)->v[1][l] = fb(qy[l]), mc.in(0)->v[2][l] = fb(qz[l]);
+    CHECK(mc.run(0xf, true) == 0xd && stored == 0xd);
+    CHECK(bf(mc.out(0)->v[0][0]) == 3 && bf(mc.out(0)->v[0][2]) == 3 && bf(mc.out(0)->v[1][0]) == 16 && bf(mc.out(0)->v[1][3]) == 16);
+    mc.set_mem(nullptr, nullptr);
+    ip::destroy(p);
+
     // Budget: lanes 0/1 loop forever, lanes 2/3 finish immediately
     Module b;
     b.stage = Stage::kFragment;

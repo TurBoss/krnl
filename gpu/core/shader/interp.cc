@@ -74,7 +74,7 @@ Program* create(const Module& m) {
         inf.straight &= oi.cls != OpClass::kCtl && !st_op && in.op != Op::kAtomG && in.op != Op::kAtomS && in.op != Op::kAtomImg;
         inf.barrier |= in.op == Op::kBarrier;
         inf.stores |= in.op == Op::kStG || in.op == Op::kStImg || in.op == Op::kAtomG || in.op == Op::kAtomImg;
-        inf.kills |= in.op == Op::kKill;
+        inf.kills |= in.op == Op::kKill || in.op == Op::kDemote;
         inf.derivs |= in.op == Op::kDdx || in.op == Op::kDdy || in.op == Op::kTex || in.op == Op::kTxb || in.op == Op::kTxp ||
                      in.op == Op::kLodq;
     }

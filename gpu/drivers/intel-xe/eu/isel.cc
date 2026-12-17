@@ -835,7 +835,7 @@ void Isel::inst(const S::Inst& in) {
     case S::Op::kEndLoop: return flow_end(true);
     case S::Op::kBreak: emit(Op::kBreak, Opnd{null_reg(Type::kD), kNoV}); return;
     case S::Op::kCont: emit(Op::kCont, Opnd{null_reg(Type::kD), kNoV}); return;
-    case S::Op::kKill: kill(in); return;
+    case S::Op::kKill: case S::Op::kDemote: kill(in); return;
     case S::Op::kEmit: g.verx10 < 70 ? gs6(in) : gs_emit(in.unit); return;
     case S::Op::kEndPrim: gs_end_prim(); return;
     case S::Op::kLdG: case S::Op::kStG: case S::Op::kLdS: case S::Op::kStS: mem_access(in); return;

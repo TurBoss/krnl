@@ -540,9 +540,10 @@ const char* Isel::prologue() {
     setup_base = push_base + p.push_regs;
     payload_end = setup_base + 2 * static_cast<uint32_t>(p.fs_inputs.size());
 
-    bool loops = false;
-    for (const S::Inst& x : m.code) p.kills |= x.op == S::Op::kKill, loops |= x.op == S::Op::kLoop;
-    halts = p.kills && loops; // discarded pixels leave loops; elsewhere they go on for the derivatives of the others
+    bool loops = false, leaves = false;
+    for (const S::Inst& x : m.code) leaves |= x.op == S::Op::kKill, demotes |= x.op == S::Op::kDemote, loops |= x.op == S::Op::kLoop;
+    p.kills = leaves || demotes;
+    halts = leaves && loops; // discarded pixels leave loops; elsewhere they go on for the derivatives of the others
     for (const S::StorageBuf& b : m.sbufs) live |= b.writes;
     for (const S::Image& i : m.images) live |= i.writes;
     if (g.verx10 < 70 && !(m.sbufs.empty() && m.images.empty())) port_header();
@@ -733,19 +734,19 @@ void Isel::kill(const S::Inst& x) {
     if (m.stage != S::Stage::kFragment) return fail("KILL outside a fragment shader");
     Opnd n;
     n.r = null_reg(Type::kUD);
-    VInst* c;
-    if (x.src[0].file == S::File::kNone) {
-        c = &emit(Op::kCmp, n, phys(0, Type::kUD), phys(0, Type::kUD));
-        c->i.cmod = kCmNz;
-    } else {
-        Opnd v = fetch(x.src[0], 0, Type::kUD, false);
-        if (v.r.is_imm()) v = materialize(v);
-        c = &emit(Op::kCmp, n, v, imm(0, Type::kUD));
-        c->i.cmod = kCmZ;
-    }
+    const bool all = x.src[0].file == S::File::kNone;
+    Opnd v = all ? phys(0, Type::kUD) : fetch(x.src[0], 0, Type::kUD, false);
+    if (v.r.is_imm()) v = materialize(v);
+    const Opnd zero = all ? v : imm(0, Type::kUD);
     // predicated on and updating the flag: discarded pixels stay off
-    c->i.pred = kPredNormal, c->i.flag = live_flag;
-    if (!halts) return;
+    VInst& c = emit(Op::kCmp, n, v, zero);
+    c.i.cmod = all ? kCmNz : kCmZ, c.i.pred = kPredNormal, c.i.flag = live_flag;
+    if (!halts || x.op == S::Op::kDemote) return;
+    if (demotes) { // these have to go on
+        cmp(all ? kCmZ : kCmNz, v, zero);
+        emit(Op::kHalt, Opnd{null_reg(Type::kD), kNoV}).i.pred = kPredNormal;
+        return;
+    }
     VInst& h = emit(Op::kHalt, Opnd{null_reg(Type::kD), kNoV});
     h.i.pred = kPredNormal, h.i.pred_inv = true, h.i.flag = live_flag;
 }
