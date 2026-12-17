@@ -24,9 +24,9 @@ constexpr uint32_t kClInvocations = 0x2338, kSoPrimsWritten = 0x2288;
 // Threads and URB of a GT (PRM volume 1 part 1, 3.2.1.1; volume 2 part 1, 1.4.7, 3DSTATE_VS, GS and WM; volume 4 part 2, 2.1).
 // With RenderingEnabled the GS has at most 28 threads.
 struct Limits {
-    uint32_t vs_threads, gs_threads, wm_threads, urb_kb, entries;
+    uint32_t vs_threads, gs_threads, wm_threads, urb_kb, vs_entries, gs_entries;
 };
-constexpr Limits kLimits[2] = {{24, 21, 40, 32, 256}, {60, 28, 80, 64, 256}};
+constexpr Limits kLimits[2] = {{24, 21, 40, 32, 128, 252}, {60, 28, 80, 64, 256, 256}};
 const Limits& limits(const Device& d) { return kLimits[d.chip->gt - 1]; }
 
 // Writes after the pipeline go to addr, relative to the batch when local.
@@ -215,11 +215,11 @@ void emit_shared(Batch& b, const Limits& l, const DrawSetup& s, const UrbRows& r
     // Halves with a geometry program. The flush before every batch covers the URB changing hands.
     const uint32_t space = l.urb_kb * 1024 / (rows.gs ? 2 : 1);
     const auto units = [](uint32_t r) { return (r + kRowsPerUnit - 1) / kRowsPerUnit; };
-    const auto entries = [&](uint32_t size) { return (space / (size * 128) < l.entries ? space / (size * 128) : l.entries) & ~3u; };
+    const auto entries = [&](uint32_t size, uint32_t most) { return (space / (size * 128) < most ? space / (size * 128) : most) & ~3u; };
     const uint32_t vs = units(rows.vs), gs = rows.gs ? units(rows.gs) : vs; // the size counts without entries too
     T3DSTATE_URB u;
     u.VSURBEntryAllocationSize = vs - 1, u.GSURBEntryAllocationSize = gs - 1;
-    u.VSNumberofURBEntries = entries(vs), u.GSNumberofURBEntries = rows.gs ? entries(gs) : 0;
+    u.VSNumberofURBEntries = entries(vs, l.vs_entries), u.GSNumberofURBEntries = rows.gs ? entries(gs, l.gs_entries) : 0;
     put_cmd(b, u);
 }
 
