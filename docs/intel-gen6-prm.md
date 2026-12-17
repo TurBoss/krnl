@@ -12,7 +12,7 @@ the table of names in V1P1. The text covers several generations: marks like [Dev
 
 | Feature | What for | Reference |
 |---|---|---|
-| Cube map arrays, up to 85 cubes | GL 4.0, `GL_ARB_texture_cube_map_array`, Vulkan `imageCubeArray` | V4P1 2.11.2.1.1, V1P1 7.18.4.3 |
+4.3 |
 | Cull distances | GL 4.5, Vulkan `shaderCullDistance` | V2P1 5.3.1.1 |
 | 16 viewports and scissors, layer and viewport index of every vertex stage | GL 4.1, 4.3, Vulkan `multiViewport` | V2P1 1.5, 5.3.1.2, 6.4.2, 6.4.3 |
 | RGB32 texels, R11G11B10F vertices, mirror once | GL 4.0, 4.4 | V4P1 2.11.2.1.3, 2.11.3.1.1 |
@@ -69,8 +69,8 @@ Black borders with alpha 0 are right in any case.
 
 | Feature | Manual | Driver | Gap |
 |---|---|---|---|
-| Cube arrays | 2.11.2.1.1: SURFTYPE_CUBE "Defines a cube map or array of cube maps"; Depth "[DevSNB+]: ... [0,84], indicating the number of cube array elements"; V1P1 7.18.4.3: stored as a 2D array of 6N; array index `ai` in 2.12.1.3.1 | cube_arrays false | **missing** |
-| Shadow on cubes and cube arrays | sample_c supported, not with I24X8, L24X8, A24X8, I32, L32, A32. Messages above 11 registers need SIMD8 | cubes yes | arrays with the row above |
+| Cube arrays | 2.11.2.1.1: SURFTYPE_CUBE "Defines a cube map or array of cube maps"; Depth "[DevSNB+]: ... [0,84], indicating the number of cube array elements"; V1P1 7.18.4.3: stored as a 2D array of 6N; array index `ai` in 2.12.1.3.1 | same, host tests only | none |
+| Shadow on cubes and cube arrays | sample_c supported, not with I24X8, L24X8, A24X8, I32, L32, A32. Messages above 11 registers need SIMD8 | same | none |
 | Sizes | 2.2.1: 8192 for 1D, 2D, cube; 2048 for 3D; 512 layers; 14 levels | same | none |
 | Buffer textures | pitch up to 2048 bytes, 1 to 2^27 entries | offered | none |
 | Multisampling | 1 or 4; not above 64 bpp, not BC or YCRCB; tiled only | same | none |
