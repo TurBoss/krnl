@@ -132,6 +132,13 @@ struct Linker {
         return static_cast<uint32_t>(u.max_index + 1);
     }
 
+    // Uniforms with an initializer stay active unread (as Mesa: the application may set and query them)
+    void keep_initialized(uint32_t s) {
+        const Shader& sh = st(s);
+        for (uint32_t i = 0; i < sh.syms.size(); ++i)
+            if (sh.syms[i].qual == Qual::kUniform && sh.syms[i].block == kNone && sh.syms[i].value != kNone)
+                use[s][i].flags |= kSymUsed;
+    }
     void check_globals();
     void gather_uniforms();
     void layout_uniforms();
@@ -1725,6 +1732,7 @@ bool Linker::run_compute() {
     if (vs.main == kNone || vs.fns[vs.main].body == kNone) return error("compute shader has no main() function"), false;
     if (!vs.local_size[0]) return error("compute shader declares no local size"), false;
     collect_uses(vs, use[0], fused[0]);
+    keep_initialized(0);
     links[0].resize(vs.syms.size());
     if (!shared_resources()) return false;
     io_sizes(0);
@@ -1756,6 +1764,7 @@ bool Linker::run(const AttribBinding* binds, size_t nb, const AttribBinding* fra
             return false;
         }
         collect_uses(st(s), use[s], fused[s]);
+        keep_initialized(s);
         links[s].resize(st(s).syms.size());
     }
     if (last() != kLinkVertex && (vs.flags & kShFixedFunction) && !separable) error("a geometry or tessellation shader needs a vertex shader");

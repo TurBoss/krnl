@@ -3554,6 +3554,8 @@ bool glsl_init() {
     o.max_samples = max_samples(g);
     tess_limits(o), storage_limits(o);
     o.group_vote = caps.features2 & abi::kPipeFeat2GroupVote;
+    o.shader_precision = caps.features2 & abi::kPipeFeat2ShaderPrecision; // as has(kPrecision) advertises it in gl_ext.cc
+    o.es_derivatives = false; // GL_OES_standard_derivatives is no extension of the desktop context
     o.derivative_control = o.max_version >= 130 && (caps.features2 & abi::kPipeFeat2FineDerivatives);
     o.uniform_blocks = true, o.max_block_size = lim(caps.max_cbuf_vec4s, 4096) * 16u;
     auto grp = [st](uint32_t key, uint32_t n, uint32_t bit) {
