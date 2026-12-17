@@ -160,6 +160,7 @@ struct Device : nv::Gpu {
     Accel* accel = nullptr; // 3D context (accel3d.cc), nullptr without 3D
     Staging stage;
     EngTrace trace;
+    bool tiling = true; // new textures block-linear in their own storage ("set tiling", pipe_tex_size)
 };
 
 inline Device& dev(FbDev* self) { return static_cast<Device&>(*reinterpret_cast<nv::Gpu*>(self)); }
