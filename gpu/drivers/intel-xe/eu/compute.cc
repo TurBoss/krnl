@@ -138,7 +138,8 @@ void Isel::fence() {
 
 void Isel::barrier() {
     fence();
-    if (!p.many_threads) return;
+    const bool control = m.stage == S::Stage::kTessCtrl; // one thread per invocation
+    if (control ? m.patch_vertices == 1 : !p.many_threads) return;
     p.barrier = true;
     if (g.verx10 < 70) return barrier6();
     const Opnd msg = payload(1);
@@ -146,6 +147,11 @@ void Isel::barrier() {
     Opnd id = msg;
     id.r = grf(0, Type::kUD, 8);
     once(emit(Op::kAnd, id, Opnd{scalar(grf(0, Type::kUD, 8)), kNoV}, imm(barrier_id_mask(g), Type::kUD))).partial = true;
+    if (control) { // the gateway counts the threads itself
+        Opnd from = id;
+        from.r = scalar(id.r);
+        once(emit(Op::kOr, id, from, imm(uint32_t{m.patch_vertices} << 8 | 1u << 15, Type::kUD))).partial = true;
+    }
     send(gateway(Gateway::kBarrier, g), msg, 1, 0);
     width(code.back(), 8).i.nomask = true, code.back().order = kOrderWrite;
     if (g.verx10 >= 120) return sync(kSyncBar);
