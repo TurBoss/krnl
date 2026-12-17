@@ -1347,10 +1347,12 @@ void Isel::alu(const Inst& in) {
         // constants only stored (l[] arrays, direct o[] results) come from the block's immediate registers
         const bool stored = (in.dst.file == File::kTemp && in_local(in.dst.index)) ||
                             (in.dst.file == File::kOutput && out_direct_[in.dst.index]);
-        if (in.op == Op::kMov && !sat && stored) {
+        // and moves of constants into register temps name the block's register of that constant
+        const bool reg_temp = in.dst.file == File::kTemp && !in_local(in.dst.index) && in.dst.rel == kNoRel;
+        if (in.op == Op::kMov && !sat && (stored || reg_temp)) {
             const Val k = fmods(s0);
-            if (k.k == kImm || k.k == kZero) {
-                res[c] = imm_reg(k.v).v;
+            if (k.k == kImm || k.k == kZero || (k.k == kCb && reg_temp)) {
+                res[c] = (k.k == kCb ? const_reg(k) : imm_reg(k.v)).v;
                 continue;
             }
         }

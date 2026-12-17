@@ -45,6 +45,7 @@ struct HwCaps {
     bool empty_samples = false;  // multisampled draws without targets (State::empty_samples)
     bool gs_streams = false;     // geometry programs write stream output, vertices are URB entries of their own
     bool tessellation = false;
+    bool native_layout = false;  // textures and depth live in the hardware's layout only (render_native.cc)
     uint32_t max_store = 16384;  // bytes of an ordered write with store commands, a draw copies more than that faster
 };
 const HwCaps& hw_caps(const Device& d); // of each driver
@@ -113,15 +114,18 @@ struct HwSurf {
     uint32_t levels = 1, min_lod = 0;    // sampled: MIP count and base level
     uint32_t lod = 0, layer = 0;         // render target level, first array layer
     uint32_t samples = 1;
-    uint8_t valign = 4;                  // rows the levels are aligned to, before Gfx9
+    uint8_t halign = 4, valign = 4;      // elements the levels are aligned to
     bool interleaved = false; // MSFMT_DEPTH_STENCIL
     uint64_t bytes = 0;                  // extent in memory of multisampled and buffer surfaces
     bool tiled_y = false, integer = false, local = false;
     bool w_tiled = false;                // stencil before Gen12
     bool tiled_x = false;                // colour buffers of gen6 for the screen
     bool mip_rows = false;               // Gen7: layers are apart as if each had mip levels
+    bool native = false;                 // in the layout of a texture: width and height are those of level 0, layers count
     uint8_t swizzle[4] = {4, 5, 6, 7};   // SCS_RED .. SCS_ALPHA
     bool bound() const { return pitch || bytes; } // the pool may start at address 0
+    uint32_t level_w() const { return width >> lod ? width >> lod : 1; }
+    uint32_t level_h() const { return height >> lod ? height >> lod : 1; }
 };
 
 struct HwVb {
@@ -292,6 +296,7 @@ struct OpenDraws {
     UrbRows urb;
     HwSurf rt[gpu::pipe::kMaxTargets], depth, stencil;
     bool has_depth = false, has_stencil = false;
+    bool depth_written = false, stencil_written = false; // else the draws only test them
     gpu::Vec<Range> reads;   // textures and buffers
     gpu::Vec<Range> stores;  // stream output, storage buffers and images written
 };
@@ -313,6 +318,7 @@ struct Render {
     HwShader* empty_fs = nullptr; // bound when the pipe state has no fragment shader
     HwShader *rect_vs = nullptr, *rect_sample = nullptr, *rect_fetch = nullptr, *rect_const = nullptr,
              *rect_mono = nullptr, *rect_nearest = nullptr;
+    Mem staging;                  // linear memory of reads and moves of native surfaces, grown on demand
     HwShader* rect_zs[4] = {};       // + 1: between W tiles, + 2: scaled; all but the first created on first use
     HwShader* rect_depth[2] = {};    // depth from a fetched or filtered texel, created on first use
     HwShader* rect_w[2] = {};        // texel copies from and to W tiles, created on first use
@@ -378,7 +384,7 @@ struct ImageLevel {
     uint64_t offset = 0, texels = 0; // bytes from the start of the texture; up to the end of the last row
     uint32_t width = 0, height = 0, depth = 0, row = 0;
 };
-bool image_level(const gpu::pipe::Image& im, ImageLevel& l);
+bool image_level(const Device& d, const gpu::pipe::Image& im, ImageLevel& l);
 
 // layout.cc of each driver: where the hardware expects the levels and layers of linear textures and tiled targets
 struct TexLayout {
@@ -386,7 +392,8 @@ struct TexLayout {
     uint32_t qpitch = 0;   // element rows between array slices (1D on Gen9 and later: elements)
     uint64_t bytes = 0;
     bool mip_rows = false; // HwSurf::mip_rows
-    uint8_t valign = 4;
+    uint8_t halign = 4, valign = 4;
+    bool tiled = false;
 };
 struct TexImage {
     uint64_t offset = 0;
@@ -394,6 +401,12 @@ struct TexImage {
 };
 TexLayout tex_layout(const Device& d, const gpu::pipe::Texture& t);
 TexImage tex_image(const Device& d, const gpu::pipe::Texture& t, const TexLayout& y, uint32_t level, uint32_t slice);
+// HwCaps::native_layout: colour, depth or stencil of a texture with elements of that size. bytes 0: not possible
+TexLayout native_layout(const Device& d, const gpu::pipe::Texture& t, ShadowKind kind, uint32_t bytes);
+struct TexPos {
+    uint32_t x = 0, y = 0; // elements, element rows of the whole layout
+};
+TexPos native_pos(const Device& d, const gpu::pipe::Texture& t, const TexLayout& y, uint32_t level, uint32_t slice);
 uint32_t target_rows(const Device& d, ShadowKind kind, uint32_t height); // between the layers of a tiled target
 HwSurf layer_of(HwSurf s, uint32_t layer);              // one layer of a render target with several
 
@@ -404,6 +417,9 @@ inline uint32_t layer_count(const gpu::pipe::Texture& t) {
     return t.target == abi::PipeTexTarget::k3D || !t.depth ? 1 : t.depth;
 }
 inline uint32_t minify(uint32_t v, uint32_t l) { return v >> l ? v >> l : 1; }
+
+// Ordered store of a few dword rows at a GPU address with the writes ahead of the open draws; false: too much or unaligned
+bool open_store(Device& d, uint64_t va, uint64_t pitch, const void* data, uint32_t row, uint32_t rows);
 
 // render_shadow.cc: Y-tiled colour / depth / stencil and Intel mip layout copies of linear gpu::pipe surfaces
 bool depth_supported(Device& d, const gpu::pipe::Surface& zs);
@@ -446,6 +462,26 @@ bool before_gpu_write(Device& d, const gpu::pipe::Mem& m);            // ... wri
 bool before_cpu_access(Device& d, const gpu::pipe::Mem& m, bool write);
 bool shadows_to_linear(Device& d);                                    // every linear copy current
 
+// render_native.cc: single-sampled textures and depth buffers in the driver's layout (FbDev::pipe_tex_size, pipe_zs_size)
+inline bool is_native(const gpu::pipe::Texture& t) { return (t.driver_layout || t.driver_zs) && t.samples <= 1; }
+inline bool is_native(const gpu::pipe::Surface& s) { return (s.driver_zs || (!s.pitch && s.tex_width)) && s.samples <= 1; }
+// May texels of one be those of the other? Levels and layers of a native texture are apart.
+inline bool same_image(const gpu::pipe::Surface& a, const gpu::pipe::Surface& b) {
+    return a.mem.vram == b.mem.vram && (!is_native(a) || (a.level == b.level && a.layer < b.layer + b.layers && b.layer < a.layer + a.layers));
+}
+uint64_t native_size(const Device& d, const gpu::pipe::Texture& t); // 0: linear
+bool native_tex_surface(const Device& d, const gpu::pipe::Texture& t, HwSurf& out); // completes tex_surface()
+// Level and layers of s as render target, depth or stencil buffer, or for reads of that level
+bool native_surface(const Device& d, const gpu::pipe::Surface& s, ShadowKind kind, HwSurf& out);
+bool native_image(const Device& d, const gpu::pipe::Image& im, HwSurf& out); // for typed messages, without a format
+bool native_write(Device& d, const gpu::pipe::Texture& t, uint32_t level, uint32_t slice, const gpu::pipe::Rect& r, const void* data);
+bool native_read(Device& d, const gpu::pipe::Texture& t, uint32_t level, uint32_t slice, const gpu::pipe::Rect& r, void* data);
+// FbDev::pipe_tex_copy
+bool native_copy(Device& d, const gpu::pipe::Texture& t, uint32_t level, uint32_t slice, const gpu::pipe::Rect& r, uint32_t aspect,
+                 uint64_t vram, uint32_t pitch, bool to_mem);
+bool native_move(Device& d, const gpu::pipe::Surface& dst, const gpu::pipe::Rect& dr, const gpu::pipe::Surface& src,
+                 const gpu::pipe::Rect& sr, uint32_t aspect); // copy within an image; aspect: 0 or abi::kPipeCopy*
+
 // render_ms.cc: multisampled surfaces, which only exist in the driver's layout
 uint64_t ms_tex_size(const Device& d, const gpu::pipe::Texture& t); // 0: not multisampled or unsupported
 bool ms_tex_surface(const Device& d, const gpu::pipe::Texture& t, HwSurf& out); // completes tex_surface()
@@ -466,8 +502,8 @@ void timestamp(Device& d, Batch& b, uint64_t addr); // render_state.cc: stores t
 
 // render_rect.cc: internal rectangle draws
 struct CopyRect {
-    HwSurf dst, src;     // single-level 2D views, copied from (0, 0) to (0, 0)
-    uint32_t w = 0, h = 0;
+    HwSurf dst, src;     // single-level 2D views
+    uint32_t w = 0, h = 0, dx = 0, dy = 0, sx = 0, sy = 0; // W tiles: whole images from (0, 0)
     uint8_t mask = 0xf;  // destination channels written
 };
 bool rect_init(Device& d);
@@ -477,7 +513,8 @@ bool rect_clear_zs(Device& d, const HwSurf* depth, float z, const HwSurf* stenci
                    const gpu::pipe::Rect& r);
 // Rows of packed bytes into linear memory at a GPU address; data stays valid until the call returns
 bool rect_upload(Device& d, uint64_t va, uint64_t pitch, const uint8_t* data, uint32_t row, uint32_t rows);
-bool rect_copies(Device& d, const CopyRect* c, uint32_t n);
+// bulk: what local sources hold
+bool rect_copies(Device& d, const CopyRect* c, uint32_t n, const void* bulk = nullptr, uint32_t bulk_bytes = 0);
 bool rect_blit(Device& d, const HwSurf& dst, const gpu::pipe::Rect& dr, const HwSurf& src, const gpu::pipe::Rect& sr,
                abi::PipeFilter f, bool integer, bool mirror_x, bool mirror_y);
 // The pixels dr of the blit b, which read inside the source. depth: into a depth buffer, from a float or UNORM view

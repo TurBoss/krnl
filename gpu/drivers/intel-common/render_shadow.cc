@@ -2,7 +2,8 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
-// gpu-srv keeps every surface in its tightly packed linear layout (the software pipe reads and writes it).
+// For surfaces gpu-srv keeps in its tightly packed linear layout: everything where HwCaps::native_layout is not set, else
+// colour buffers and textures without a native layout.
 // The 3D pipeline needs Y-tiled depth and separate stencil buffers, and mipmapped, arrayed, cube and 3D textures in the Intel 2D
 // layout, so the driver keeps shadow copies, converted by RCS texel copy draws (rect_copies):
 //  - texture shadows are only read by the GPU: a write to the source marks them stale, and they are
@@ -292,7 +293,7 @@ bool depth_supported(Device& d, const P::Surface& zs) {
     Aspect a;
     if (!d.r3d) return no(d, "no render engine");
     if (!aspect(zs.fmt, ShadowKind::kDepth, a)) return no(d, "depth target format", pipe_ev(zs.fmt));
-    return ((zs.pitch || zs.samples > 1) && zs.width && zs.height && zs.width <= hw_caps(d).max_dim && zs.height <= hw_caps(d).max_dim) ||
+    return ((zs.pitch || zs.samples > 1 || is_native(zs)) && zs.width && zs.height && zs.width <= hw_caps(d).max_dim && zs.height <= hw_caps(d).max_dim) ||
            no(d, "depth target pitch or size");
 }
 
@@ -313,6 +314,7 @@ bool zs_target(Device& d, const P::Surface& zs, ShadowKind kind, bool write, boo
     Render& r = *d.r3d;
     Aspect a;
     if (zs.samples > 1) return ms_target(d, zs, kind, out);
+    if (is_native(zs)) return native_surface(d, zs, kind, out);
     if (!target_aspect(d, zs.fmt, kind, a)) return false;
     if (hw_caps(d).zs_combined) kind = ShadowKind::kDepth;
     Shadow* s = find(d, zs.mem.vram, kind);
@@ -353,6 +355,7 @@ Shadow* tiled_newer(Device& d, uint64_t vram, uint32_t pitch, uint32_t bytes) {
 }
 
 bool color_source(Device& d, const P::Surface& s, HwSurf& out) {
+    if (is_native(s)) return native_surface(d, s, ShadowKind::kColor, out);
     out = rt_surf(d, s);
     Shadow* t = current_color(d, s.mem.vram, s.pitch, P::fmt_info(s.fmt).bytes);
     if (!t || s.width > t->width || s.height > t->height) return before_gpu_read(d, s.mem);
@@ -363,6 +366,7 @@ bool color_source(Device& d, const P::Surface& s, HwSurf& out) {
 
 bool color_target(Device& d, const P::Surface& s, bool discard, HwSurf& out) {
     if (s.samples > 1) return ms_target(d, s, ShadowKind::kColor, out);
+    if (is_native(s)) return native_surface(d, s, ShadowKind::kColor, out);
     const uint32_t bytes = P::fmt_info(s.fmt).bytes;
     Shadow* t = find(d, s.mem.vram, ShadowKind::kColor);
     const bool fits = t && same_target(*t, s) && P::fmt_info(t->fmt).bytes == bytes;
@@ -439,8 +443,8 @@ bool depth_clear(Device& d, const P::Surface& zs, const P::Rect& r, bool depth, 
     return true;
 }
 
-// Multisampled stencil is a surface of its own unless it is in the depth buffer.
-static bool stencil_apart(const Device& d, const P::Texture& t) { return t.samples > 1 && !hw_caps(d).zs_combined; }
+// Stencil in the driver's layout is a surface of its own unless it is in the depth buffer.
+static bool stencil_apart(const Device& d, const P::Texture& t) { return (t.samples > 1 || is_native(t)) && !hw_caps(d).zs_combined; }
 
 // The stencil as unsigned integer in red, G and B 0, A 1
 uint8_t channel_select(const Device& d, const P::Texture& t, uint32_t c) {
@@ -485,6 +489,7 @@ bool tex_surface(Device& d, const P::Texture& t, HwSurf& out) {
     const bool is3d = t.target == abi::PipeTexTarget::k3D;
     out.depth = P::view_layers(t) ? P::view_layers(t) : 1;
     out.layer = is3d ? 0 : t.first_layer;
+    if (is_native(t)) return native_tex_surface(d, t, out);
     const uint32_t dim = is3d ? 3 : is_1d(t) ? 1 : 2; // views of one texture share its shadow
     if (!needs_shadow(t)) {
         out.addr = pool_va(d, t.mem.vram);

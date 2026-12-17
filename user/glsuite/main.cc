@@ -15,6 +15,15 @@ namespace {
 
 int g_pass = 0;
 int g_fail = 0;
+char** g_argv = nullptr; // --skip <test name>: the OpenGL 4 tests not to run
+int g_argc = 0;
+
+bool skipped(const char* name) {
+    for (int i = 1; i + 1 < g_argc; ++i)
+        if (!strcmp(g_argv[i], "--skip") && !strcmp(g_argv[i + 1], name)) return true;
+    return false;
+}
+int g_skip = 0;
 int g_W = 1024;
 int g_H = 768;
 
@@ -294,13 +303,31 @@ bool check_scanout(int frames) {
     return ok;
 }
 
+void run_gl43(const char* only) {
+    gl43_tests([](const char* name, bool ok) { ok ? ++g_pass : ++g_fail, printf("[%s] %s\n", ok ? "PASS" : "FAIL", name); },
+               [](const char* name, const char* why) { ++g_skip, printf("[SKIP] %s: no %s\n", name, why); }, only);
+}
+
+int summary() {
+    printf("[glsuite] SUMMARY: %d passed, %d failed, %d skipped\n", g_pass, g_fail, g_skip);
+    return g_fail == 0 ? 0 : 1;
+}
+
 } // namespace
 
+// --gl43 [part of a name]: only the OpenGL 4.3 tests
 extern "C" int main(int argc, char** argv) {
-    bool present = false;
+    bool present = false, gl43 = false;
+    const char* only = nullptr;
     const char* ppm_path = nullptr;
+    g_argc = argc, g_argv = argv;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--present") == 0) present = true;
+        else if (strcmp(argv[i], "--skip") == 0 && i + 1 < argc) ++i;
+        else if (strcmp(argv[i], "--gl43") == 0) {
+            gl43 = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') only = argv[++i];
+        }
         else if (strcmp(argv[i], "--ppm") == 0 && i + 1 < argc) {
             ppm_path = argv[++i];
         }
@@ -323,6 +350,10 @@ extern "C" int main(int argc, char** argv) {
     g_H = static_cast<int>(glGetHeight());
     const char* renderer = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
     printf("[glsuite] renderer=%s %dx%d\n", renderer ? renderer : "unknown", g_W, g_H);
+    if (gl43) {
+        run_gl43(only);
+        return summary();
+    }
 
     // =========================================================================
     // PASS 1: 2D / Core / Texture / Multitexture / Blend / Alpha / Fog / GLSL
@@ -2191,6 +2222,55 @@ extern "C" int main(int argc, char** argv) {
             check("tex_image_bands", ok);
             glDeleteTextures(1, &tex), free(in), free(out);
         }
+        if (ext && strstr(ext, "GL_ARB_color_buffer_float")) { // clamped colours of a float target: NaN becomes 0
+            GLuint tex = 0, fb = 0;
+            glGenTextures(1, &tex), glBindTexture(GL_TEXTURE_2D, tex);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, 8, 8, 0, GL_RGBA, GL_FLOAT, nullptr);
+            glGenFramebuffers(1, &fb), glBindFramebuffer(GL_FRAMEBUFFER, fb);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+            glViewport(0, 0, 8, 8);
+            auto shader = [](GLenum type, const char* src) {
+                const GLuint sh = glCreateShader(type);
+                glShaderSource(sh, 1, &src, nullptr), glCompileShader(sh);
+                return sh;
+            };
+            // the vertex colour (pass 0) or the fragment colour (pass 1) is (NaN, 2, -1, 0.5) made at run time
+            const char* vs[2] = {"uniform float u_zero; void main() { gl_Position = gl_Vertex;\n"
+                                 "  gl_FrontColor = vec4(u_zero / u_zero, 2.0, -1.0, 0.5); }\n",
+                                 "void main() { gl_Position = gl_Vertex; }\n"};
+            const char* fs[2] = {"void main() { gl_FragColor = gl_Color; }\n",
+                                 "uniform float u_zero; void main() { gl_FragColor = vec4(u_zero / u_zero, 2.0, -1.0, 0.5); }\n"};
+            bool ok = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+            float clear[4];
+            glGetFloatv(GL_COLOR_CLEAR_VALUE, clear);
+            for (int pass = 0; pass < 2 && ok; ++pass) {
+                const GLuint v = shader(GL_VERTEX_SHADER, vs[pass]), f = shader(GL_FRAGMENT_SHADER, fs[pass]), p = glCreateProgram();
+                glAttachShader(p, v), glAttachShader(p, f), glLinkProgram(p), glUseProgram(p);
+                glUniform1f(glGetUniformLocation(p, "u_zero"), 0.0f);
+                glClampColor(GL_CLAMP_FRAGMENT_COLOR, pass ? GL_TRUE : GL_FIXED_ONLY);
+                glClearColor(0.25f, 0.25f, 0.25f, 0.25f), glClear(GL_COLOR_BUFFER_BIT);
+                glBegin(GL_QUADS);
+                glVertex2f(-1, -1), glVertex2f(1, -1), glVertex2f(1, 1), glVertex2f(-1, 1);
+                glEnd();
+                float px[8 * 8 * 4];
+                glReadPixels(0, 0, 8, 8, GL_RGBA, GL_FLOAT, px);
+                const float want[4] = {0.0f, 1.0f, 0.0f, 0.5f};
+                int bad = -1;
+                for (int i = 0; i < 8 * 8 * 4 && bad < 0; ++i)
+                    if (!(px[i] == want[i % 4])) bad = i;
+                if (bad >= 0) {
+                    uint32_t b;
+                    memcpy(&b, &px[bad], 4);
+                    printf("  %s clamp: component %d of pixel %d is 0x%08x\n", pass ? "fragment" : "vertex", bad % 4, bad / 4, b);
+                    ok = false;
+                }
+                glUseProgram(0), glDeleteProgram(p), glDeleteShader(v), glDeleteShader(f);
+            }
+            glClampColor(GL_CLAMP_FRAGMENT_COLOR, GL_FIXED_ONLY), glClearColor(clear[0], clear[1], clear[2], clear[3]);
+            glBindFramebuffer(GL_FRAMEBUFFER, 0), glViewport(0, 0, g_W, g_H);
+            check("clamp_color_nan", ok && glGetError() == GL_NO_ERROR);
+            glDeleteFramebuffers(1, &fb), glDeleteTextures(1, &tex);
+        }
         if (ext && strstr(ext, "GL_ARB_framebuffer_object")) { // scaled blits: the part inside the scissor and the window is that of the whole blit
             uint32_t px[16 * 16];
             for (int i = 0; i < 256; ++i) px[i] = 0xff000000u | (i * 0x35a7c1u & 0xffffffu);
@@ -2312,10 +2392,10 @@ extern "C" int main(int argc, char** argv) {
             check("blit_scaled_depth_stencil", ok && glGetError() == GL_NO_ERROR);
             check("depth_mipmap_average", mips);
         }
-        gl4_tests(check);
+        gl4_tests(check, skipped);
     }
+    run_gl43(nullptr);
 
     glSwapBuffers(false);
-    printf("[glsuite] SUMMARY: %d passed, %d failed\n", g_pass, g_fail);
-    return g_fail == 0 ? 0 : 1;
+    return summary();
 }
