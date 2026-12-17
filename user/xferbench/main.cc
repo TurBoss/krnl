@@ -192,6 +192,31 @@ void measure(const char* path, uint64_t size, uint64_t bytes, Transfer& t) {
 
 using namespace xfer;
 
+namespace {
+
+// Memory to memory, without the GPU: its time changes with the speed of the CPU, which can drop during a run
+struct Copy final : Transfer {
+    uint8_t* to = static_cast<uint8_t*>(malloc(kMinSize));
+    Copy() { batch = 256; }
+    ~Copy() { free(to); }
+    bool prepare(uint32_t) override { return to || why("out of memory"); }
+    bool run(uint32_t k) override {
+        for (uint32_t i = 0; i < 64; ++i) {
+            memcpy(to, source(k + i), kMinSize);
+            __asm__ volatile("" ::: "memory");
+        }
+        return true;
+    }
+    bool check(uint32_t k) override { return !memcmp(to, source(k + batch - 1 + 63), kMinSize) || why("copy differs"); }
+};
+
+void cpu_speed() {
+    Copy c;
+    if (!g_opt.only) measure("cpu 64 copies, no GPU", kMinSize, 64 * kMinSize, c);
+}
+
+} // namespace
+
 extern "C" int main(int argc, char** argv) {
     bool gl = true, vk = true;
     for (int i = 1; i < argc; ++i) {
@@ -213,8 +238,9 @@ extern "C" int main(int argc, char** argv) {
     printf("[xferbench] times in us for one transfer; CPU time: of all CPUs, then of this program and of gpu-srv from samples every %u us\n"
            "%-30s %8s %8s %9s %9s %9s %9s %9s %9s %6s\n", static_cast<uint32_t>(g_tick_us), "path", "size", "MB/s", "median", "10 %", "90 %",
            "CPU all", "program", "gpu-srv", "count");
-    if (gl) run_gl();
-    if (vk) run_vk();
+    cpu_speed();
+    if (gl) run_gl(), cpu_speed();
+    if (vk) run_vk(), cpu_speed();
     free(g_pattern);
     printf("[xferbench] %u lines, %u refused, %u with wrong data\n", g_lines, g_refused, g_wrong);
     return g_wrong || !g_lines;
