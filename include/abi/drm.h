@@ -92,6 +92,15 @@ constexpr uint32_t kGemFlagDepth24S8   = 1u << 8; // 32-bit packed 24-bit Z + 8-
 constexpr uint32_t kGemFlag2d          = 1u << 11; // 2D surface: width, height, fmt (Fmt2d) and pitch in DrmReq; placed in VRAM
                                                    // when the GPU composites (or with kGemFlagVram), else in system memory
 
+// Uses of a kGemFlagTexture, kGemFlagVram colour or depth BO (DrmReq::x), a hint for its layout: every other use still
+// works. 0: not known.
+constexpr uint32_t kTexUseSampled = 1u << 0; // read by shaders through samplers or texel fetches
+constexpr uint32_t kTexUseTarget  = 1u << 1; // colour render target
+constexpr uint32_t kTexUseDepth   = 1u << 2; // depth/stencil target
+constexpr uint32_t kTexUseStorage = 1u << 3; // storage image (shader loads and stores)
+constexpr uint32_t kTexUseScanout = 1u << 4; // displayed
+constexpr uint32_t kTexUseAll     = (1u << 5) - 1;
+
 // kTexCopy flags
 constexpr uint32_t kTexCopyFlipY = 1u << 0; // destination row i takes source row sy + h - 1 - i (GL bottom-up reads)
 // Texel conversion to a GL texture base format (bits 8..10): RGB forces alpha 1, luminance and intensity replicate red
@@ -158,7 +167,7 @@ struct alignas(8) DrmReq {
     uint32_t width;      // Width in pixels (or damage rect w)
     uint32_t height;     // Height in pixels (or damage rect h)
     uint32_t bpp;        // Bits per pixel (32)
-    uint32_t x;          // X offset (CRTC / damage rect)
+    uint32_t x;          // X offset (CRTC / damage rect); kGemCreate of textures, colour and depth BOs: kTexUse*
     uint32_t y;          // Y offset (CRTC / damage rect)
     uint32_t cs_bytes;   // Byte length of command stream payload following DrmReq
     uint32_t cs_shm_id;  // Optional SHM id for large command stream (0 = inline after DrmReq)

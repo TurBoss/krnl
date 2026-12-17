@@ -94,6 +94,7 @@ struct Texture {
     // View: target above is the sampled one; layers [first_layer, first_layer + layers) of the depth stored ones
     // (0 = all), never for 3D.
     uint32_t first_layer = 0, layers = 0;
+    uint32_t use = 0; // abi::kTexUse* of the storage as the client foresaw it: a layout hint (0: not known)
 };
 
 inline uint32_t view_layers(const Texture& t) {
