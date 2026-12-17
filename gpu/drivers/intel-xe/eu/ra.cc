@@ -320,12 +320,18 @@ const char* allocate(Vec<VInst>& code, const Vec<VReg>& regs, uint32_t payload, 
     Spans span;
     if (!span.init(code, N, L)) return kNoMem;
     bool wide = false, packed = false;
-    Vec<uint8_t> place; // lanes() of each register
-    if (!place.resize(N.base.size())) return kNoMem;
-    for (const VInst& v : code)
-        if (v.vd != kNoV && lanes(v.i)) place[v.vd] = lanes(v.i), packed = true;
+    constexpr uint8_t kMixed = 0xff; // written with different lanes()
+    Vec<uint8_t> place, written;     // lanes() of each register, which have one
+    if (!place.resize(N.base.size()) || !written.resize(N.base.size())) return kNoMem;
+    for (const VInst& v : code) {
+        if (v.vd == kNoV || v.i.nomask) continue;
+        const uint8_t at = lanes(v.i);
+        place[v.vd] = written[v.vd] && place[v.vd] != at ? kMixed : at;
+        written[v.vd] = 1, packed |= at != 0;
+    }
     for (const VReg& r : regs) wide |= r.kind == RegKind::kValue && r.size > 1;
     auto message = [&](uint32_t x) { return x < N.nv && regs[x].kind != RegKind::kValue; };
+    auto apart = [&](uint32_t x, uint32_t y) { return place[x] != place[y] || place[x] == kMixed; };
     uint32_t weight = 1;
     for (const VInst& v : code) {
         if (v.i.op == Op::kDo && weight < 1u << 15) weight <<= 3;
@@ -353,7 +359,7 @@ const char* allocate(Vec<VInst>& code, const Vec<VReg>& regs, uint32_t payload, 
                 if (v.i.nomask || wide || packed)
                     for (const uint32_t x : span.over)
                         if (x != v.vd && N.in_mrf(x) == N.in_mrf(v.vd) &&
-                            (v.i.nomask || (wide && (message(v.vd) || message(x))) || place[v.vd] != place[x])) E.add(v.vd, x);
+                            (v.i.nomask || (wide && (message(v.vd) || message(x))) || apart(v.vd, x))) E.add(v.vd, x);
                 if (v.i.exec > 8 || is_send(v.i.op) || pitch(v.i.dst) * v.i.exec > 32)
                     for (uint32_t s = 0; s < 3; ++s)
                         if (halves_overlap(v, s, N)) N.src(v, s, conflict);
