@@ -1389,6 +1389,64 @@ bool col_chain_level(const GcnDev* d, const P::Texture& t, uint32_t level, uint3
                      GcnMacroLayout* ml = nullptr) {
     return col_level(d, t, level, layer, l, ml) && l.total <= t.mem.size;
 }
+// col_chain_level at level 0, layer 0, as draws and dispatches sample chains: looked up by BO offset, laid out on
+// a miss. A change of the settings or chip state that the layout depends on drops every entry.
+size_t chain_slot(const GcnChainCache& c, uint64_t vram) {
+    return static_cast<size_t>(((vram >> 8) * 0x9E3779B97F4A7C15ull) >> 32) & (c.slots.size() - 1u);
+}
+bool chain_same(const GcnChainEntry& e, const P::Texture& t) {
+    return e.size == t.mem.size && e.width == t.width && e.height == t.height && e.depth == t.depth && e.levels == t.levels &&
+           e.fmt == static_cast<uint32_t>(t.fmt) && e.target == static_cast<uint32_t>(t.target);
+}
+bool chain_grow(GcnChainCache& c) {
+    gpu::Vec<GcnChainEntry> grown;
+    if (!grown.resize(c.slots.size() ? c.slots.size() * 2u : 64u)) return false;
+    gpu::Vec<GcnChainEntry> old = static_cast<gpu::Vec<GcnChainEntry>&&>(c.slots);
+    c.slots = static_cast<gpu::Vec<GcnChainEntry>&&>(grown);
+    for (const GcnChainEntry& e : old) {
+        if (e.vram == ~0ull) continue;
+        size_t i = chain_slot(c, e.vram);
+        while (c.slots[i].vram != ~0ull) i = (i + 1u) & (c.slots.size() - 1u);
+        c.slots[i] = e;
+    }
+    return true;
+}
+bool col_chain_level0(GcnDev* d, const P::Texture& t, GcnTexLevel& l) {
+    GcnChainCache& c = d->chains;
+    if (c.mc != d->vram_mc_base || c.addr_config != d->gb_addr_config || c.gen != static_cast<uint32_t>(d->gen) ||
+        c.device_id != d->device_id || c.tex_2d != d->tex_2d) {
+        for (GcnChainEntry& e : c.slots) e = GcnChainEntry{};
+        c.used = 0u, c.mc = d->vram_mc_base, c.addr_config = d->gb_addr_config, c.gen = static_cast<uint32_t>(d->gen);
+        c.device_id = d->device_id, c.tex_2d = d->tex_2d;
+    }
+    if (t.mem.vram == ~0ull || ((c.used + 1u) * 2u > c.slots.size() && !chain_grow(c))) return col_chain_level(d, t, 0u, 0u, l);
+    size_t i = chain_slot(c, t.mem.vram);
+    while (c.slots[i].vram != ~0ull && c.slots[i].vram != t.mem.vram) i = (i + 1u) & (c.slots.size() - 1u);
+    GcnChainEntry& e = c.slots[i];
+    if (e.vram == t.mem.vram && chain_same(e, t)) return l = e.l, e.ok;
+    if (e.vram == ~0ull) ++c.used;
+    e.vram = t.mem.vram, e.size = t.mem.size, e.width = t.width, e.height = t.height, e.depth = t.depth, e.levels = t.levels;
+    e.fmt = static_cast<uint32_t>(t.fmt), e.target = static_cast<uint32_t>(t.target);
+    e.ok = col_chain_level(d, t, 0u, 0u, e.l);
+    return l = e.l, e.ok;
+}
+// Entries of BOs in [lo, hi) go: backward-shift deletion keeps the probe chains whole
+void chain_forget(GcnChainCache& c, uint64_t lo, uint64_t hi) {
+    const size_t mask = c.slots.size() - 1u;
+    for (size_t i = 0u; i < c.slots.size(); ++i) {
+        while (c.slots[i].vram >= lo && c.slots[i].vram < hi && c.slots[i].vram != ~0ull) {
+            size_t hole = i, j = i;
+            for (;;) {
+                j = (j + 1u) & mask;
+                if (c.slots[j].vram == ~0ull) break;
+                const size_t home = chain_slot(c, c.slots[j].vram);
+                if (((j - home) & mask) >= ((j - hole) & mask)) c.slots[hole] = c.slots[j], hole = j;
+            }
+            c.slots[hole] = GcnChainEntry{};
+            --c.used;
+        }
+    }
+}
 // Colour surface of a level and layer of such a chain (pitch 0)
 bool col_layout(const P::Surface& s) {
     return s.valid() && !s.pitch && s.tex_width && !s.driver_zs && s.samples <= 1u && P::fmt_info(s.fmt).kind != P::kDepth;
@@ -1666,7 +1724,7 @@ bool tex_stage_ok(GcnDev* d, const P::State& st, uint32_t stg, const GcnPipeShad
         }
         GcnTexLevel cl;
         if (tb.tex.driver_layout && P::fmt_info(tb.tex.fmt).kind != P::kDepth &&
-            (!col_chain(tb.tex) || !col_chain_level(d, tb.tex, 0u, 0u, cl)))
+            (!col_chain(tb.tex) || !col_chain_level0(d, tb.tex, cl)))
             return no(d, "texture layout", u);
         if (!tb.tex.driver_layout && P::fmt_info(tb.tex.fmt).compressed) return no(d, "linear compressed texture", u);
         // The linear layout gives the T# level 0 only: other base levels and mip filtering stay unsampled
@@ -2087,7 +2145,7 @@ uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t m
         const bool db_tiled = tb.tex.driver_zs || zs_chain;
         // Colour chains: level 0 and its pitch, the texture unit finds the other levels (POW2_PAD)
         GcnTexLevel cl;
-        const bool col_drv = !ms && tb.tex.driver_layout && !zs_chain && col_chain_level(d, tb.tex, 0u, 0u, cl);
+        const bool col_drv = !ms && tb.tex.driver_layout && !zs_chain && col_chain_level0(d, tb.tex, cl);
         const bool chain = zs_chain || col_drv;
         uint32_t base_lvl = 0u, last_lvl = 0u;
         if (col_drv) pitch_px = cl.base_pitch_px, tex_mc += cl.off;
@@ -4451,6 +4509,7 @@ namespace {
 
 void hw_vram_free_hook(FbDev* self, uint64_t vram_off, uint64_t bytes) {
     GcnDev* d = gcn_dev(self);
+    chain_forget(d->chains, vram_off, uint64_t{vram_off} + bytes);
     so_forget(d, vram_off, uint64_t{vram_off} + bytes);
     fc_drop(d, vram_off, uint64_t{vram_off} + bytes);
     hz_drop(d, vram_off, uint64_t{vram_off} + bytes);

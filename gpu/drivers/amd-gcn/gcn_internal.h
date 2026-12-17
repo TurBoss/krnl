@@ -570,6 +570,20 @@ struct GcnTexLevel {
     uint64_t off = 0, slice_bytes = 0, total = 0;
     bool macro = false; // 2D_TILED_THIN1
 };
+// Level 0, layer 0 of a colour chain at a BO offset, with every input of its layout (col_chain_level0)
+struct GcnChainEntry {
+    uint64_t vram = ~0ull, size = 0u; // ~0: empty slot
+    uint32_t width = 0u, height = 0u, depth = 0u, levels = 0u, fmt = 0u, target = 0u;
+    bool ok = false;
+    GcnTexLevel l;
+};
+struct GcnChainCache {
+    gpu::Vec<GcnChainEntry> slots; // open addressing by offset, a power of two
+    uint32_t used = 0u;
+    uint64_t mc = 0u;              // the device state the entries were laid out for
+    uint32_t addr_config = 0u, gen = 0u, device_id = 0u;
+    bool tex_2d = false;
+};
 inline bool gcn_tex_level_args(uint32_t bpe, uint32_t width, uint32_t height, uint32_t slices, uint32_t levels,
                                uint32_t level, uint32_t blk, uint32_t interleave, const GcnTex2d* m2) {
     return bpe && bpe <= 16u && !(bpe & (bpe - 1u)) && width && height && slices && levels && levels <= 16u &&
@@ -1035,6 +1049,7 @@ struct GcnDev {
     gpu::RangeHeap*     gart_heap = nullptr;
     gpu::Vec<GcnSysMap> sys_maps;
     uint64_t     sys_bytes = 0u;
+    GcnChainCache chains;
 };
 
 // --- Shared Driver Helpers (implemented in driver.cc) ---
