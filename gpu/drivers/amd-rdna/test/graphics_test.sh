@@ -7,7 +7,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 drv=gpu/drivers/amd-rdna
 "${CXX:-g++}" -std=c++20 -O2 -Wall -Wextra -Werror -Iinclude -Iuser -Igpu \
-    "$drv"/rdna_graphics_cg.cc "$drv"/test/graphics_test.cc -o "$tmp/test"
+    "$drv"/rdna_graphics_cg.cc "$drv"/rdna_cg.cc gpu/core/shader/ir.cc "$drv"/test/graphics_test.cc -o "$tmp/test"
 python3 - "$tmp/test" <<'PY'
 import os
 import re
