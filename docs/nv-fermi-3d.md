@@ -899,10 +899,26 @@ missing. Each step below has to keep its extensions in that list (tmp/run_tests.
   from its cube and cube array samplings with linear filtering of a non-integer format (nearest filtering never reads
   across an edge); kPipeSamplerCubeFaces asks for faces apart. Samplings that disagree in one draw are refused: no
   API that nv-fermi serves mixes them (GL's switch is global, Vulkan's cube maps are seamless).
+- **Transform feedback** (kPipeFeatStreamOut, gf100_3d.xml): per buffer b TFB_STREAM 0x0700+0x10b (0),
+  TFB_VARYING_COUNT 0x0704+0x10b (components), TFB_BUFFER_STRIDE 0x0708+0x10b (bytes), TFB_VARYING_LOCS
+  0x2800+0x80b (one byte per component: the output word, attribute address / 4 of sm20_attr_addr; 32 words, so
+  `max_xfb_components` 128), and TFB(b) 0x0380+0x20b {BUFFER_ENABLE, ADDRESS_HIGH, ADDRESS_LOW, BUFFER_SIZE,
+  BUFFER_OFFSET}; TFB_ENABLE 0x0744 around the draw. A component whose output the program does not write gets
+  location 0xff, which Mesa nvc0 uses to skip one (the memory keeps its value; GL leaves such values undefined).
+  The compiler reports the written output words (Sm20Program::out_words). Every draw records from the start of
+  its ranges (BUFFER_OFFSET 0); after it a QUERY_GET 0x0d005002 | b << 5 (envytools: "TFB query 0xd", the report's
+  second word the position in bytes) keeps the write position per range, which a draw with kPipeStreamAppend
+  reads back (waiting for it) as its BUFFER_OFFSET. Recording a range drops the positions of ranges it overlaps.
+  Quads and polygons are refused, as on nv-tesla; RASTERIZE_ENABLE 0x037c follows kPipeRsDiscard. Later reads of
+  the buffers go through the SERIALIZE and cache invalidations that stores take.
 
 UNVERIFIED on hardware:
 - Kind 0xc3 together with ZETA_FORMAT 0x19, and the texture unit reading that kind as ZF32_X24S8 and as 0x05.
 - SEAMLESS_CUBE_MAP in bit 1 of the compute class's TEX_MISC (envytools names it there, Mesa never writes it).
+- TFB stops at the first primitive that does not fit into every buffer (D3D10 semantics; BUFFER_SIZE is all the
+  hardware gets) and records line loops with their closing segment.
+- Location 0xff skips a component, the QUERY_GET encoding 0x0d005002 with the buffer in bits 5-7, and its result in
+  the second word of the report.
 
 # Part B: push buffer, 2D class 0x902D, M2MF 0x9039, TIC/TSC
 

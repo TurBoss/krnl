@@ -75,6 +75,7 @@ struct Sm20Program {
     bool writes_depth = false; // FP: depth output (SPH flag set; deactivate ZCULL as Mesa does)
     bool early_depth = false;  // FP: tests before the shader (API_MANDATED_EARLY_Z), its depth output dropped
     bool point_size = false;   // VP: writes point size
+    uint32_t out_words[8] = {}; // VP: output words written, bit a / 4 of the attribute address a (sm20_attr_addr)
     bool vertex_id = false, instance_id = false; // VP: system value inputs
     uint32_t shared_bytes = 0; // CP: s[] per block
     uint32_t sbuf_mask = 0;    // storage buffer bindings accessed (buffer info in c[0])

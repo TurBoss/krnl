@@ -20,6 +20,7 @@ struct Program {
     uint8_t unit_src[16] = {}; // pipe sampler unit bound to hardware unit u (units from 16 up take free ones)
     uint32_t input_mask = 0;  // VS: generic attribute locations read
     uint8_t clip_mask = 0;    // VS: clip distances written
+    uint32_t out_words[8] = {}; // VS: output words written (Sm20Program::out_words)
     bool writes_depth = false, kills = false, early_z = false;
     bool dual_source = false; // FP: delivers the second colour of dual source blending
     uint32_t shared_bytes = 0; // CP: s[] per block

@@ -119,6 +119,7 @@ bool sm20_compile(const gpu::shader::Module& m, const Sm20Options& o, Sm20Progra
     if (!sph.in.resize(cg::kAttrWords) || !sph.out.resize(cg::kAttrWords)) return fail("out of memory");
     for (size_t i = 0; i < cg::kAttrWords; ++i) sph.in[i] = sph.out[i] = 0;
     const char* e = cg::select(m, o, L, p, sph);
+    for (uint32_t i = 0; i < cg::kAttrWords; ++i) p.out_words[i / 32] |= uint32_t{sph.out[i] != 0} << (i % 32);
     cg::Vec<uint8_t> phys;
     if (!e) e = cg::allocate(L, o.max_gprs, phys, p.gprs, p.spills);
     if (!e) {

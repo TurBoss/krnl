@@ -76,6 +76,12 @@ struct PipeCtx {
     HwQuery* cs_inv = nullptr;   // open compute invocation interval, counted by the CPU (as Mesa nvc0)
     bool samplecnt = false;      // SAMPLECNT_ENABLE as last emitted
     int8_t tex_misc = -1, cp_tex_misc = -1; // seamless cube filtering as last emitted on 3D (with `valid`) and compute
+    // Stream output: the report of the write position after the last draw into each buffer range, for draws that append
+    struct SoPos {
+        uint64_t va = 0, size = 0;
+        QSlot q{};
+    };
+    gpu::Vec<SoPos> so_pos;
 };
 
 inline PipeCtx& ctx(Device& d) { return *d.accel->pipe; }

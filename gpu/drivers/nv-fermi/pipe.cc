@@ -31,6 +31,8 @@ void samplecnt(Pb& pb, PipeCtx& c, bool on) {
     c.samplecnt = on;
 }
 bool prims_report(Device& d, PipeCtx& c, const P::State& st, QSlot (&pq)[kCounters][2], uint32_t e);
+bool slot_alloc(Device& d, PipeCtx& c, QSlot& s);
+bool report_done(Device& d, const QSlot& s, uint32_t& count);
 
 // ---- formats ----
 
@@ -575,6 +577,113 @@ namespace {
 
 bool same(const void* a, const void* b, size_t n) { return __builtin_memcmp(a, b, n) == 0; }
 
+// ---- stream output (transform feedback, envytools gf100_3d.xml TFB) ----
+
+constexpr uint32_t kSoComps = 128; // TFB_VARYING_LOCS: 32 words of one byte per component
+constexpr uint32_t kQueryGetSoOffset = 0x0d005002u; // write position of TFB buffer << 5 (the "TFB query 0xd" of envytools)
+
+struct SoSetup {
+    uint32_t n = 0;
+    struct Buf {
+        uint64_t va = 0;
+        uint32_t size = 0, offset = 0, stride = 0, count = 0;
+        uint8_t loc[kSoComps];
+    } buf[abi::kPipeMaxStreamBuffers];
+};
+
+// Output word (sm20_attr_addr / 4) per captured component of buffer b; 0xff skips one (memory stays), also for
+// outputs the program does not write
+bool so_locs(const P::StreamOut& so, const Program& vs, uint32_t b, SoSetup::Buf& sb) {
+    __builtin_memset(sb.loc, 0xff, sizeof(sb.loc));
+    sb.count = 0;
+    for (uint32_t i = 0; i < so.ndecl; ++i) {
+        const P::StreamDecl& sd = so.decl[i];
+        if (sd.buffer != b) continue;
+        const uint32_t a = sm20_attr_addr(gpu::shader::Stage::kVertex, true, sd.sem, sd.index);
+        if (a == ~0u || sd.offset % 4 || sd.first + sd.count > 4 || sd.stream) return false;
+        for (uint32_t k = 0; k < sd.count; ++k) {
+            const uint32_t at = sd.offset / 4 + k, w = a / 4 + sd.first + k;
+            if (at >= kSoComps) return false;
+            if (vs.out_words[w / 32] >> (w % 32) & 1) sb.loc[at] = static_cast<uint8_t>(w);
+            sb.count = at + 1 > sb.count ? at + 1 : sb.count;
+        }
+    }
+    return true;
+}
+
+// Buffers of a draw that records: every draw starts at its ranges, one that appends where the last draw into the
+// range ended (its position report, read back once it landed)
+bool so_prepare(Device& d, PipeCtx& c, const P::State& st, const Program& vs, const P::Draw& dr, SoSetup& s) {
+    const P::StreamOut& so = st.so;
+    s.n = so.nbuf;
+    if (!s.n) return true;
+    if (dr.prim >= abi::PipePrim::kQuads) return no(d, "stream output primitive", ev(dr.prim));
+    for (uint32_t b = 0; b < s.n; ++b) {
+        SoSetup::Buf& sb = s.buf[b];
+        const P::StreamBuffer& pb = so.buf[b];
+        if (!pb.mem.size || !in_fb(d, pb.mem, pb.mem.size) || (gpu_va(d, kVmBase, pb.mem) & 3) || pb.stride % 4 ||
+            pb.stride > 2048 || pb.stream || !so_locs(so, vs, b, sb))
+            return no(d, "stream output buffer or declarations", b);
+        sb.va = gpu_va(d, kVmBase, pb.mem), sb.stride = pb.stride;
+        sb.size = pb.mem.size < 0x7ffffffcu ? static_cast<uint32_t>(pb.mem.size) & ~3u : 0x7ffffffcu;
+        sb.offset = 0;
+        if (!so.append) continue;
+        PipeCtx::SoPos* at = nullptr;
+        for (PipeCtx::SoPos& p : c.so_pos)
+            if (p.va == sb.va) at = &p;
+        if (!at) return no(d, "stream output appended to nothing");
+        uint32_t off = 0;
+        if (!report_done(d, at->q, off) && (!fence_wait(d, fence_emit(d)) || !report_done(d, at->q, off)))
+            return no(d, "stream output position");
+        sb.offset = off < sb.size ? off : sb.size;
+    }
+    return true;
+}
+
+void emit_so(Pb& pb, const SoSetup& s) {
+    for (uint32_t b = 0; b < abi::kPipeMaxStreamBuffers; ++b) {
+        if (b >= s.n) {
+            pb.sq(k3d, 0x0380 + b * 0x20, 0);
+            pb.sq(k3d, 0x0704 + b * 0x10, 0);
+            continue;
+        }
+        const SoSetup::Buf& sb = s.buf[b];
+        pb.sq(k3d, 0x0700 + b * 0x10, 0, sb.count, sb.stride); // TFB_STREAM, TFB_VARYING_COUNT, TFB_BUFFER_STRIDE
+        const uint32_t words = (sb.count + 3) / 4;
+        if (words) {
+            pb.hdr(0x20000000, k3d, 0x2800 + b * 0x80, words);
+            for (uint32_t i = 0; i < words; ++i)
+                pb.word(uint32_t{sb.loc[4 * i]} | uint32_t{sb.loc[4 * i + 1]} << 8 | uint32_t{sb.loc[4 * i + 2]} << 16 |
+                        uint32_t{sb.loc[4 * i + 3]} << 24);
+        }
+        pb.sq(k3d, 0x0380 + b * 0x20, 1, hi(sb.va), lo(sb.va), sb.size, sb.offset);
+    }
+    pb.imm(k3d, 0x0744, 1); // TFB_ENABLE
+}
+constexpr uint32_t kSoWords = abi::kPipeMaxStreamBuffers * (4 + 1 + kSoComps / 4 + 6) + 1;
+
+// After the draw: recording off and the write positions reported for draws that append
+bool so_finish(Device& d, PipeCtx& c, const SoSetup& s) {
+    for (uint32_t b = 0; b < s.n; ++b) {
+        const SoSetup::Buf& sb = s.buf[b];
+        for (size_t k = c.so_pos.size(); k-- > 0;) // ranges recorded over lose their positions
+            if (c.so_pos[k].va < sb.va + sb.size && sb.va < c.so_pos[k].va + c.so_pos[k].size) {
+                if (!c.qorphans.push(c.so_pos[k].q)) return no(d, "out of memory");
+                c.so_pos[k] = c.so_pos.back(), c.so_pos.pop();
+            }
+        PipeCtx::SoPos p{sb.va, sb.size, {}};
+        if (!c.so_pos.reserve(c.so_pos.size() + 1) || !slot_alloc(d, c, p.q)) return no(d, "stream output position");
+        (void)c.so_pos.push(p);
+    }
+    Pb pb(d, 2 + 5 * abi::kPipeMaxStreamBuffers);
+    if (!pb.ok()) return no(d, "push buffer");
+    pb.imm(k3d, 0x0744, 0);
+    for (uint32_t b = 0; b < s.n; ++b)
+        for (const PipeCtx::SoPos& p : c.so_pos)
+            if (p.va == s.buf[b].va) pb.sq(k3d, 0x1b00, hi(kVmBase + p.q.vram), lo(kVmBase + p.q.vram), p.q.seq, kQueryGetSoOffset | b << 5);
+    return true;
+}
+
 // ---- hooks ----
 
 bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
@@ -630,6 +739,9 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
             if ((progs[s]->img_units >> u & 1) && st.gfx_img[s][u].bound())
                 for (const P::Mem& m : c.rt_written) tex_barrier |= overlaps(m, st.gfx_img[s][u].tex.mem);
     }
+
+    SoSetup so; // may wait for the position of a draw it appends to
+    if (!so_prepare(d, c, st, *progs[0], dr, so)) return false;
 
     Fb fb;
     {
@@ -736,9 +848,10 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
     c.mem_dirty = false;
 
     {
-        Pb pb(d, 2);
+        Pb pb(d, 2 + (so.n ? kSoWords : 0));
         if (!pb.ok()) return no(d, "push buffer");
         samplecnt(pb, c, st.count_samples);
+        if (so.n) emit_so(pb, so);
     }
     QSlot pq[kCounters][2]{};
     if (!prims_report(d, c, st, pq, 0)) return false;
@@ -755,9 +868,10 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
         }
     }
     if (!prims_report(d, c, st, pq, 1)) return false;
+    if (so.n && !so_finish(d, c, so)) return false;
     note_written(c, st);
-    // shader stores reach later draws, dispatches and copies after a SERIALIZE and the cache barriers
-    if (progs[0]->stores || progs[1]->stores) c.mem_dirty = c.tex_dirty = c.cp_tex_dirty = true;
+    // shader stores and stream output reach later draws, dispatches and copies after a SERIALIZE and the cache barriers
+    if (progs[0]->stores || progs[1]->stores || so.n) c.mem_dirty = c.tex_dirty = c.cp_tex_dirty = true;
     __builtin_memcpy(&c.last, &st, sizeof(st));
     c.last_prog[0] = progs[0], c.last_prog[1] = progs[1];
     c.valid = c.gr_busy = true;
@@ -1314,6 +1428,9 @@ void pipe_caps(FbDev*, abi::PipeCaps& c) {
     c.features |= abi::kPipeFeatTexRgtc; // TIC formats DXN1 0x27 and DXN2 0x28 (envytools g80_texture.xml)
     // zeta Z32_S8_X24_FLOAT 0x19 (g80_defs.xml) through the Z32_S8 storage kind alias, TIC ZF32_X24S8
     c.features |= abi::kPipeFeatDepthFloat;
+    // TFB buffers and varying locations (gf100_3d.xml), RASTERIZE_ENABLE for kPipeRsDiscard; stream 0 only
+    c.features |= abi::kPipeFeatStreamOut;
+    c.max_xfb_components = kSoComps;
     // snorm, 16-bit normalized, packed float and integer formats sample (the TIC table) and render (rt_fmt); sRGB
     // targets encode with FRAMEBUFFER_SRGB, sRGB textures decode
     c.features |= abi::kPipeFeatFmtWide | abi::kPipeFeatSrgb;

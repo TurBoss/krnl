@@ -40,6 +40,7 @@ Program* compile(Device& d, const gpu::shader::Module& ir, const Sm20Image* img)
     __builtin_memcpy(p->unit_src, src, sizeof src);
     p->clip_mask = sp.clip_mask, p->writes_depth = sp.writes_depth, p->kills = sp.kills, p->early_z = sp.early_depth;
     p->dual_source = sp.dual_source;
+    __builtin_memcpy(p->out_words, sp.out_words, sizeof p->out_words);
     p->shared_bytes = sp.shared_bytes, p->sbuf_mask = sp.sbuf_mask, p->barriers = sp.barriers, p->img_units = sp.img_units;
     p->stores = sp.stores;
     // The range may have held code of a destroyed program that earlier draws still run: drain, then upload
