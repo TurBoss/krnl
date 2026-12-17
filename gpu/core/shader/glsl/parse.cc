@@ -1675,7 +1675,7 @@ bool Parser::parse_layout(Quals& q, uint8_t member) {
             error(id, m.c_str());
             return false;
         }
-        if ((seen & bit) && !ext[kExtEnhanced] && at != &Quals::binding && at != &Quals::offset && at != &Quals::stream) { // the last of these counts
+        if ((seen & bit) && !ext[kExtEnhanced] && at != &Quals::binding && at != &Quals::offset) { // the last of these counts
             error(id, "layout qualifier given twice");
             return false;
         }
