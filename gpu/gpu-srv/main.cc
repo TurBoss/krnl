@@ -15,6 +15,7 @@
 #include "core/vec.h"
 #include "drivers/common/mode.h"
 #include "drivers/fb_drv.h"
+#include "gpu-srv/bo_index.h"
 #include "gpu-srv/color_view.h"
 #include "gpu-srv/shared_buf.h"
 #include "gpu-srv/vram_zero.h"
@@ -216,6 +217,12 @@ struct DrmClientCtx {
 };
 
 constinit gpu::Vec<GemBo> g_gem_bos; // grows with the live BO count; freed slots are reused
+constinit gpusrv::BoIndex g_gem_index; // handle to g_gem_bos slot of the live BOs
+
+GemBo* gem_find(uint32_t handle) {
+    const size_t i = g_gem_index.find(handle);
+    return i < g_gem_bos.size() && g_gem_bos[i].used && g_gem_bos[i].handle == handle ? &g_gem_bos[i] : nullptr;
+}
 
 // Console messages; values are appended as decimals after each label.
 void cons_log(abi::IoRing& ring, const char* msg, const char* const* labels = nullptr,
@@ -531,30 +538,26 @@ bool resolve_surface(fb::FbDev* dev, uint32_t handle, SurfaceView* out, gpusrv::
         out->is_vram  = dev->hw_present;
         return true;
     }
-    for (size_t i = 0; i < g_gem_bos.size(); ++i) {
-        if (g_gem_bos[i].used && g_gem_bos[i].handle == handle && (g_gem_bos[i].pixels || (any_layout && g_gem_bos[i].color.tiling))) {
-            if (!bo_accessible(g_gem_bos[i], file)) {
-                if (out_perm_denied) *out_perm_denied = true;
-                return false;
-            }
-            const uint32_t bps = (g_gem_bos[i].bpp >= 8u) ? (g_gem_bos[i].bpp / 8u) : 4u;
-            out->pixels   = g_gem_bos[i].pixels;
-            out->width    = g_gem_bos[i].width;
-            out->height   = g_gem_bos[i].height;
-            out->stride   = (g_gem_bos[i].pitch >= g_gem_bos[i].width * bps)
-                                ? (g_gem_bos[i].pitch / bps) : g_gem_bos[i].width;
-            out->bpp      = g_gem_bos[i].bpp;
-            out->size     = g_gem_bos[i].size;
-            out->vram_off = g_gem_bos[i].vram_off;
-            out->tex_fmt  = g_gem_bos[i].tex_fmt;
-            out->mip_levels = g_gem_bos[i].mip_levels;
-            for (uint32_t k = 0; k + 1u < out->mip_levels; ++k) out->mip_rel[k] = g_gem_bos[i].mip_rel[k];
-            out->is_vram  = g_gem_bos[i].in_vram && dev->hw_present;
-            out->color    = g_gem_bos[i].color;
-            return true;
-        }
+    const GemBo* bo = gem_find(handle);
+    if (!bo || (!bo->pixels && !(any_layout && bo->color.tiling))) return false;
+    if (!bo_accessible(*bo, file)) {
+        if (out_perm_denied) *out_perm_denied = true;
+        return false;
     }
-    return false;
+    const uint32_t bps = (bo->bpp >= 8u) ? (bo->bpp / 8u) : 4u;
+    out->pixels   = bo->pixels;
+    out->width    = bo->width;
+    out->height   = bo->height;
+    out->stride   = (bo->pitch >= bo->width * bps) ? (bo->pitch / bps) : bo->width;
+    out->bpp      = bo->bpp;
+    out->size     = bo->size;
+    out->vram_off = bo->vram_off;
+    out->tex_fmt  = bo->tex_fmt;
+    out->mip_levels = bo->mip_levels;
+    for (uint32_t k = 0; k + 1u < out->mip_levels; ++k) out->mip_rel[k] = bo->mip_rel[k];
+    out->is_vram  = bo->in_vram && dev->hw_present;
+    out->color    = bo->color;
+    return true;
 }
 
 } // namespace
@@ -571,16 +574,14 @@ bool gpusrv::bo_view(fb::FbDev* dev, uint32_t handle, FileId file, BoView& out) 
         out.flags = abi::kGemFlagScanout, out.fmt = abi::Fmt2d::kXrgb8888;
         return true;
     }
-    for (const GemBo& bo : g_gem_bos) {
-        if (!bo.used || bo.handle != handle || (!bo.pixels && !bo.color.tiling)) continue;
-        if (!bo_accessible(bo, file)) return false;
-        out.cpu = reinterpret_cast<uint8_t*>(const_cast<uint32_t*>(bo.pixels));
-        out.in_vram = bo.in_vram && dev->hw_present, out.vram = bo.vram_off, out.size = bo.size;
-        out.width = bo.width, out.height = bo.height, out.pitch = bo.pitch, out.bpp = bo.bpp, out.flags = bo.flags;
-        out.tex_fmt = bo.tex_fmt, out.fmt = bo.fmt, out.tex = bo.tex, out.color = bo.color;
-        return true;
-    }
-    return false;
+    const GemBo* b = gem_find(handle);
+    if (!b || (!b->pixels && !b->color.tiling) || !bo_accessible(*b, file)) return false;
+    const GemBo& bo = *b;
+    out.cpu = reinterpret_cast<uint8_t*>(const_cast<uint32_t*>(bo.pixels));
+    out.in_vram = bo.in_vram && dev->hw_present, out.vram = bo.vram_off, out.size = bo.size;
+    out.width = bo.width, out.height = bo.height, out.pitch = bo.pitch, out.bpp = bo.bpp, out.flags = bo.flags;
+    out.tex_fmt = bo.tex_fmt, out.fmt = bo.fmt, out.tex = bo.tex, out.color = bo.color;
+    return true;
 }
 
 namespace {
@@ -1744,7 +1745,7 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
     for (size_t i = 0; i < g_gem_bos.size(); ++i)
         if (!g_gem_bos[i].used) { slot = i; break; }
     resp.status = abi::kErrNoMem;
-    if (slot == g_gem_bos.size() && !g_gem_bos.push(GemBo{})) return;
+    if ((slot == g_gem_bos.size() && !g_gem_bos.push(GemBo{})) || !g_gem_index.reserve_one()) return;
 
     GemBo bo{};
     bo.used = true, bo.owner = cctx.file, bo.flags = req.flags & ~abi::kGemFlagScanout;
@@ -1820,6 +1821,7 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
         bo.pixels = reinterpret_cast<volatile uint32_t*>(va);
     }
     bo.handle = g_next_gem_handle++;
+    (void)g_gem_index.put(bo.handle, slot); // room reserved above
     g_gem_bos[slot] = bo;
     bo_account(bo, true);
     resp.status = 0;
@@ -1828,9 +1830,8 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
 }
 
 int32_t gem_close(abi::IoRing& ring, fb::FbDev* dev, gpusrv::FileId file, uint32_t handle) {
-    for (size_t i = 0; i < g_gem_bos.size(); ++i) {
-        GemBo& bo = g_gem_bos[i];
-        if (!bo.used || bo.handle != handle) continue;
+    if (GemBo* b = gem_find(handle)) {
+        GemBo& bo = *b;
         if (!bo_accessible(bo, file)) return abi::kErrPerm;
         if (g_active_crtc_handle == handle) {
             g_active_crtc_handle = abi::kDrmHandleScanout;
@@ -1856,6 +1857,7 @@ int32_t gem_close(abi::IoRing& ring, fb::FbDev* dev, gpusrv::FileId file, uint32
             else slab_free(ring, bo.alloc, bo.alloc_sz);
         }
         bo_account(bo, false);
+        g_gem_index.erase(handle);
         bo = GemBo{};
         return 0;
     }
@@ -2101,7 +2103,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
         // Who may use the screen reads what it shows, also the surface of another client.
         gpusrv::FileId reader = cctx.file;
         if (req.handle == 0u && can_access_scanout(cctx.client_pid, cctx.client_uid))
-            for (const GemBo& bo : g_gem_bos) if (bo.used && bo.handle == target_h) reader = bo.owner;
+            if (const GemBo* bo = gem_find(target_h)) reader = bo->owner;
         SurfaceView s{};
         bool perm_denied = false;
         uint64_t avail = 0;

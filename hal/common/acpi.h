@@ -28,6 +28,7 @@ struct AcpiInfo {
     uint32_t ioapic_gsi_base = 0;
     uint64_t ecam_base = 0;
     uint32_t ecam_end_bus = 0;
+    bool     pci_segments = false; // MCFG lists others than segment 0
     uint32_t ecam_start_bus = 0;
     uint64_t hpet_base = 0;
     uint16_t hpet_min_tick = 0;
@@ -431,6 +432,7 @@ inline void parse_mcfg(const uint8_t* tbl, uint32_t len, AcpiInfo& out) {
         out.ecam_base = rd64(tbl + 44u); // Base of bus 0, regardless of the start bus
         out.ecam_start_bus = tbl[54u];
         out.ecam_end_bus = tbl[55u];
+        for (uint32_t off = 44u; off + 16u <= len; off += 16u) out.pci_segments |= rd16(tbl + off + 8u) != 0;
     }
 }
 
@@ -507,6 +509,57 @@ inline uint64_t acpi_find_rsdp_bios() {
     }
     if (acpi_detail::scan_rsdp_range(0xE0000u, 0x100000u, rsdp)) return rsdp;
     return 0;
+}
+
+// Calls f(address, length) for the RSDP and every table it leads to. Those beyond max_phys are not read.
+template <typename F>
+void acpi_each_table(uint64_t rsdp_pa, uint64_t max_phys, F&& f) {
+    const auto at = [](uint64_t pa) { return reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(pa)); };
+    const auto table = [&](uint64_t pa) -> uint32_t {
+        if (pa == 0) return 0;
+        const bool near = pa < max_phys && max_phys - pa >= 36u;
+        const uint32_t len = near ? acpi_detail::rd32(at(pa) + 4u) : 36u;
+        f(pa, len > 36u ? len : 36u);
+        return near && len <= max_phys - pa ? len : 0;
+    };
+    if (rsdp_pa == 0 || rsdp_pa >= max_phys || max_phys - rsdp_pa < 36u) return;
+    const uint8_t* rsdp = at(rsdp_pa);
+    f(rsdp_pa, 36u);
+    for (uint32_t wide = 0; wide < (rsdp[15u] >= 2u ? 2u : 1u); ++wide) { // RSDT, XSDT
+        const uint64_t root = wide ? acpi_detail::rd64(rsdp + 24u) : acpi_detail::rd32(rsdp + 16u);
+        const uint32_t len = table(root), step = wide ? 8u : 4u;
+        for (uint32_t off = 36u; off + step <= len && len <= 65536u; off += step) {
+            const uint64_t pa = wide ? acpi_detail::rd64(at(root) + off) : acpi_detail::rd32(at(root) + off);
+            const uint32_t size = table(pa);
+            if (size < 44u || !acpi_detail::sig_eq(at(pa), "FACP")) continue;
+            (void)table(acpi_detail::rd32(at(pa) + 36u)), (void)table(acpi_detail::rd32(at(pa) + 40u)); // FACS, DSDT
+            if (size >= 148u) (void)table(acpi_detail::rd64(at(pa) + 132u)), (void)table(acpi_detail::rd64(at(pa) + 140u));
+        }
+    }
+}
+
+// Controllers that write memory on their own and that firmware may hide from PCI (ACPI mode): DMA engines of serial buses, SD hosts.
+inline constexpr char kAcpiDmaIds[][9] = {"INTL9C60", "80862286", "808622C0", "80864BB4", "80864BB5", "80864BB6",
+    "80860F14", "80860F16", "80865ACA", "80865ACC", "80865AD0", "INT33BB", "INT33C6", "INT3436", "INT344D", "PNP0D40", "AMDI0040", "AMDI0041"};
+
+// The first of these ids in a DSDT or SSDT, as a string or an EISA number, or nullptr. Whether the device is on takes AML to tell.
+inline const char* acpi_dma_id(const uint8_t* aml, uint32_t len) {
+    const auto digit = [](char c) { return static_cast<uint32_t>(c <= '9' ? c - '0' : c - 'A' + 10); };
+    const auto same = [](const uint8_t* p, const auto* want, uint32_t n) {
+        for (uint32_t i = 0; i < n; ++i) if (p[i] != static_cast<uint8_t>(want[i])) return false;
+        return true;
+    };
+    for (const char (&id)[9] : kAcpiDmaIds) {
+        const uint32_t n = id[7] ? 8u : 7u;
+        const uint32_t vendor = (id[0] & 31u) << 10 | (id[1] & 31u) << 5 | (id[2] & 31u);
+        const uint8_t eisa[4] = {static_cast<uint8_t>(vendor >> 8), static_cast<uint8_t>(vendor),
+                                 static_cast<uint8_t>(digit(id[3]) << 4 | digit(id[4])), static_cast<uint8_t>(digit(id[5]) << 4 | digit(id[6]))};
+        for (uint32_t at = 36; at + 5u <= len; ++at) {
+            if (aml[at] == 0x0Du && at + n + 2u <= len && same(aml + at + 1, id, n + 1u)) return id;
+            if (aml[at] == 0x0Cu && n == 7u && same(aml + at + 1, eisa, 4)) return id;
+        }
+    }
+    return nullptr;
 }
 
 // Parses ACPI RSDP -> XSDT/RSDT -> MADT/FADT/MCFG/HPET + DSDT AML into `out`.

@@ -1390,7 +1390,7 @@ void gcn_ring_disable(GcnDev* d, char where) {
     l.grbm = r32(d, kRegGrbmStatus), l.grbm2 = r32(d, 0x8014u), l.cp_stat = r32(d, kRegCpStat), l.sh = r32(d, 0x9B7Cu);
     l.rptr = r32(d, kRegCpRb0Rptr) & kRingMaskDw, l.wptr = d->ring_wptr, l.where = where, l.wait = d->fence_seq;
     for (uint32_t i = 0; i < sizeof(l.ops); ++i) l.ops[i] = d->ops[i];
-    for (uint32_t i = 0; i < sizeof(l.draw); ++i) l.draw[i] = d->dbg_last[i];
+    l.draw = d->dbg_last;
     for (uint32_t i = 0; i < 24u; ++i) l.tex[i] = d->dbg_tex[i];
     d->lost_fs.clear();
     for (size_t i = 0; i < d->dbg_fs.size(); ++i) (void)d->lost_fs.push(d->dbg_fs[i]);
@@ -1493,9 +1493,11 @@ void gcn_hw_status(FbDev* self, gpu::Vec<char>& out) {
             for (size_t k = 0; k < p2; ++k) (void)out.push(b[k]);
         }
     }
-    if (d->lost.where && d->lost.draw[0]) {
+    if (d->lost.where && d->lost.draw.set) {
+        char note[256];
+        gcn_draw_note_text(d->lost.draw, note, sizeof note);
         for (const char* c = " draw="; *c; ++c) (void)out.push(*c);
-        for (const char* c = d->lost.draw; *c; ++c) (void)out.push(*c);
+        for (const char* c = note; *c; ++c) (void)out.push(*c);
         for (const char* c = " tex="; *c; ++c) (void)out.push(*c);
         for (uint32_t i = 0; i < 24u; ++i)
             for (int sh = 28; sh >= -4; sh -= 4) {

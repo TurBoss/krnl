@@ -1880,17 +1880,19 @@ int chmod(const char* path, uint32_t mode) {
     return -1;
 }
 
+static constexpr const char* kSyncCtl[] = {"/ext2/.ctl", "/fat/.ctl", "/fs/ctl"}; // those that are there
+
 int fsync(int /*fd*/) {
-    const bool ext2 = write_ctl_cmd("/ext2/.ctl", "sync") == 0 || errno != EIO;
-    const bool fs = write_ctl_cmd("/fs/ctl", "sync") == 0 || errno != EIO;
-    if (ext2 && fs) return 0;
+    bool ok = true;
+    for (const char* ctl : kSyncCtl)
+        if (write_ctl_cmd(ctl, "sync") != 0 && errno == EIO) ok = false;
+    if (ok) return 0;
     errno = EIO;
     return -1;
 }
 
 void sync(void) {
-    (void)write_ctl_cmd("/ext2/.ctl", "sync");
-    (void)write_ctl_cmd("/fs/ctl", "sync");
+    for (const char* ctl : kSyncCtl) (void)write_ctl_cmd(ctl, "sync");
 }
 
 char* strchr(const char* s, int c) {

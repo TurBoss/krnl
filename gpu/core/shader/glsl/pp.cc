@@ -32,6 +32,16 @@ constexpr Punct kPuncts[] = {
     {"~", T::kTilde},       {"&", T::kAmp},         {"|", T::kPipe},       {"^", T::kCaret},
     {"=", T::kAssign},      {"##", T::kPaste},      {"#", T::kHash},
 };
+constexpr uint32_t kNumPuncts = sizeof(kPuncts) / sizeof(kPuncts[0]);
+// First entry of kPuncts per leading character (kNumPuncts: none); later ones with that character follow in table order
+struct PunctStart {
+    uint8_t at[256];
+    constexpr PunctStart() : at() {
+        for (uint32_t c = 0; c < 256; ++c) at[c] = kNumPuncts;
+        for (uint32_t i = kNumPuncts; i-- > 0;) at[static_cast<uint8_t>(kPuncts[i].s[0])] = static_cast<uint8_t>(i);
+    }
+};
+constexpr PunctStart kPunctStart;
 
 struct Kw {
     const char* s;
@@ -279,7 +289,9 @@ bool Lexer::run(Vec<Token>& out) {
             number(t);
         } else {
             t.kind = T::kOther;
-            for (const Punct& p : kPuncts) {
+            for (uint32_t pi = kPunctStart.at[static_cast<uint8_t>(ch)]; pi < kNumPuncts; ++pi) {
+                const Punct& p = kPuncts[pi];
+                if (p.s[0] != ch) continue;
                 size_t k = 0;
                 while (p.s[k] && i + k < n && s[i + k] == p.s[k]) ++k;
                 if (!p.s[k]) {
@@ -1477,6 +1489,7 @@ bool tokenize_plain(Shader& sh, const char* src, size_t len, Vec<Token>& out) {
     ext[kExtTess] = sh.stage == Stage::kTessCtrl || sh.stage == Stage::kTessEval; // 'patch'
     Pp pp(sh, src, len, ext);
     Lexer lx{sh, src, len};
+    pp.raw.reserve(len / 4), out.reserve(len / 4); // the built-in declarations: a token every 4 to 5 bytes
     if (!lx.run(pp.raw)) return false;
     pp.init_keywords();
     for (const Token& t : pp.raw)
