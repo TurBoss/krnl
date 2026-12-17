@@ -345,6 +345,7 @@ void gpu_wait_idle(Device& d); // accel3d.cc
 // pipe.cc helpers for compute
 bool pipe_resident(Device& d, const Prog* p);
 void pipe_busy(Device& d, uint64_t vram, uint64_t bytes, bool write = false);
+void pipe_texels(Device& d, uint64_t vram, uint64_t bytes); // texels written there; bytes 0: anywhere
 void pipe_writes_wait(Device& d, uint64_t vram, uint64_t bytes);
 void pipe_order(Device& d, Pb& pb);
 void pipe_after_cp(Device& d, Pb& pb);

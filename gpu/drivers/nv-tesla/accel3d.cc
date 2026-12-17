@@ -872,6 +872,7 @@ void csurf_dirty(Device& d, uint64_t vram, uint64_t bytes) {
     Accel* a = d.accel;
     if (!a) return;
     pad_dirty(d, vram, bytes);
+    pipe_texels(d, vram, bytes);
     for (size_t i = 0; i < a->cs.size(); ++i) {
         CSurf& c = a->cs[i];
         if (bytes && (c.key >= vram + bytes || vram >= c.key + csurf_span(c))) continue;

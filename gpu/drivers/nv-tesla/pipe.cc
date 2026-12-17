@@ -118,6 +118,13 @@ struct PipeCtx {
     uint32_t tsc_bound[kDrvStages][kHwUnits]{}, tic_bound[kDrvStages][kTicUnits]{};
     uint32_t vtx[P::kMaxAttribs][7]{}; // VERTEX_ATTRIB_FORMAT, then VERTEX_ARRAY_FETCH and LIMIT or the constant
     uint32_t vtx_known = 0;            // locations whose vtx words are in the hardware
+    // Texels written since the last texture cache invalidate (Mesa nv50: GPU_WRITING resources, barriers)
+    struct Range {
+        uint64_t vram, bytes;
+    };
+    gpu::Vec<Range> texel_writes; // ranges draws, clears, uploads and copies wrote
+    uint32_t texel_eng = 0;       // EngTrace::count then: 2D and M2MF operations since write texels too
+    bool texel_any = true;        // writes anywhere (compute, fixed-function draws, the CPU)
     Prog* null_fs = nullptr; // bound when the state has no fragment shader (depth-only passes)
     Prog* clear_vp = nullptr; // position from attribute 0 (stencil clears with a partial write mask)
     Prog* blit_vp = nullptr;  // conversion blits (blit_3d)
@@ -1653,6 +1660,31 @@ constexpr uint32_t kVertexWords = P::kMaxAttribs * (2 + 5 + 3) + P::kMaxAttribs 
 
 // ---- buffer ranges the GPU may still access ----
 
+void texel_write(Device& d, uint64_t vram, uint64_t bytes) {
+    PipeCtx& c = ctx(d);
+    if (c.texel_any || !bytes) return;
+    for (PipeCtx::Range& r : c.texel_writes)
+        if (vram <= r.vram + r.bytes && r.vram <= vram + bytes) {
+            const uint64_t end = vram + bytes > r.vram + r.bytes ? vram + bytes : r.vram + r.bytes;
+            r.vram = vram < r.vram ? vram : r.vram, r.bytes = end - r.vram;
+            return;
+        }
+    if (!c.texel_writes.push({vram, bytes})) c.texel_any = true;
+}
+
+// Ranges a draw samples: the texture cache is invalidated when one may hold texels written since the last time
+bool texels_stale(Device& d, uint64_t vram, uint64_t bytes) {
+    const PipeCtx& c = ctx(d);
+    if (c.texel_any || c.texel_eng != d.trace.count) return true;
+    for (const PipeCtx::Range& r : c.texel_writes)
+        if (overlaps(r.vram, r.bytes, vram, bytes)) return true;
+    return false;
+}
+void texels_fresh(Device& d) {
+    PipeCtx& c = ctx(d);
+    c.texel_writes.clear(), c.texel_eng = d.trace.count, c.texel_any = false;
+}
+
 // Entries done by the cached fence go; the counter is read once per fence written, or now when `fresh`
 void busy_prune(Device& d, bool fresh = false) {
     PipeCtx& c = ctx(d);
@@ -1677,9 +1709,17 @@ void busy_add(Device& d, uint64_t vram, uint64_t bytes, bool write) {
         if (a.write == write && vram <= a.vram + a.bytes && a.vram <= vram + bytes) {
             const uint64_t end = vram + bytes > a.vram + a.bytes ? vram + bytes : a.vram + a.bytes;
             a.vram = vram < a.vram ? vram : a.vram, a.bytes = end - a.vram, a.seq = seq;
+            if (write) texel_write(d, vram, bytes);
             return;
         }
+    if (write) texel_write(d, vram, bytes);
     if (!ctx(d).busy.push({vram, bytes, seq, write})) wait_seq(d, seq);
+}
+
+void texel_targets(Device& d, const P::State& st) {
+    for (uint32_t i = 0; i < st.ncolor; ++i)
+        if (st.color[i].valid()) texel_write(d, d.scanout_vram + st.color[i].mem.vram, st.color[i].mem.size);
+    if (st.zs.valid()) texel_write(d, d.scanout_vram + st.zs.mem.vram, st.zs.mem.size);
 }
 
 bool busy_hit(Device& d, uint64_t vram, uint64_t bytes, bool writes_only) {
@@ -1942,7 +1982,7 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
             resolve(d, d.scanout_vram + t.mem.vram, t.mem.size);
         }
     uint32_t tic[kDrvStages][kG80UnitBinds], tex_mask[kDrvStages]{};
-    bool tex_written = false;
+    bool tex_written = false, tex_stale = false;
     for (uint32_t s = 0; s < kDrvStages; ++s)
         for (uint32_t m = progs[s] ? progs[s]->p.tex_mask : 0u; m; m &= m - 1) {
             const auto u = static_cast<uint32_t>(__builtin_ctz(m));
@@ -1953,6 +1993,7 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
             if (!tex_ok(d, tb, level, levels, copy, progs[s]->p.level_mask >> u & 1)) continue;
             if (!tex_entry(d, s, g80_unit_tic(u), tb, level, copy ? levels : 0, tex_written, tic[s][u])) return false;
             tex_mask[s] |= 1u << u;
+            tex_stale = tex_stale || texels_stale(d, d.scanout_vram + tb.tex.mem.vram, tb.tex.mem.size);
         }
     uint32_t sbtic[kDrvStages][kG80GfxSbufs], sb_mask[kDrvStages]{};
     for (uint32_t s = 0; s < kDrvStages; ++s)
@@ -1962,6 +2003,7 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
             if (!sbuf_tex(st, s, b, tb)) continue;
             if (!tex_entry(d, s, kG80SbufTic + b, tb, 0, 0, tex_written, sbtic[s][b])) return false;
             sb_mask[s] |= 1u << b;
+            tex_stale = tex_stale || texels_stale(d, d.scanout_vram + tb.tex.mem.vram, tb.tex.mem.size);
         }
     if (dr.indexed) writes_wait(d, d.scanout_vram + st.ib.mem.vram, st.ib.mem.size);
     Targets t;
@@ -2041,7 +2083,7 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
                 pb.mthd(k3d, mTicFlush, 0);
                 pb.mthd(k3d, mTscFlush, 0);
             }
-            pb.mthd(k3d, mTexCacheCtl, 0x20); // texels may have been rendered or uploaded since the last draw
+            if (tex_stale) pb.mthd(k3d, mTexCacheCtl, 0x20), texels_fresh(d);
         }
         for (uint32_t s = 0; s < kDrvStages; ++s)
             for (uint32_t m = tex_mask[s]; m; m &= m - 1) {
@@ -2159,6 +2201,7 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
     l.zs_valid = st.zs.valid();
     c.last_vp = progs[0], c.last_fp = progs[1], c.last_gp = progs[2];
     c.fb_w = t.w, c.fb_h = t.h;
+    texel_targets(d, st);
     c.valid = c.busy3d = true;
     return true;
 }
@@ -2291,6 +2334,7 @@ bool pipe_clear(FbDev* self, P::State& st, const P::Clear& cl) {
         a.vtx.used(d, vb, 6 * 4);
     }
     mark_used(d, t);
+    texel_targets(d, st);
     c.busy3d = true;
     return true;
 }
@@ -3396,6 +3440,11 @@ const Prog* pipe_cp_variant(Device& d, Prog& base, const P::State& st) {
 
 bool pipe_resident(Device& d, const Prog* p) { return resident(d, p); }
 void pipe_busy(Device& d, uint64_t vram, uint64_t bytes, bool write) { busy_add(d, vram, bytes, write); }
+void pipe_texels(Device& d, uint64_t vram, uint64_t bytes) {
+    if (!d.accel->pipe) return;
+    if (bytes) texel_write(d, vram, bytes);
+    else ctx(d).texel_any = true;
+}
 void pipe_writes_wait(Device& d, uint64_t vram, uint64_t bytes) { writes_wait(d, vram, bytes); }
 
 // The compute engine runs after earlier 2D and 3D work
@@ -3436,7 +3485,7 @@ bool pipe_cp_textures(Device& d, const P::State& st, const Prog& pr, uint32_t* t
 // nv50_compute_invalidate_constbufs, NV50_NEW_3D_FRAGPROG): bind and emit them again.
 void pipe_after_cp(Device& d, Pb& pb) {
     PipeCtx& c = ctx(d);
-    c.cp_written = true;
+    c.cp_written = true, c.texel_any = true; // dispatches may write any texels
     c.valid = false, c.last_vp = c.last_fp = c.last_gp = nullptr;
     for (auto& s : c.cb_bound)
         for (bool& b : s) b = false;
@@ -3506,6 +3555,7 @@ void pipe_leave(Device& d, Pb& pb) {
     pb.mthd(k3d, mVbInstanceBase, 0);
     a.fetch_mask = 0;
     a.pipe_state = false;
+    if (a.pipe) a.pipe->texel_any = true; // fixed-function draws render to targets the pipe does not see
     pb.mthd(k3d, mRasterizeEnable, 1);
     pb.mthd(k3d, mFragColorClamp, 0x11111111);
     pb.mthd(k3d, mMsMode, 0);
