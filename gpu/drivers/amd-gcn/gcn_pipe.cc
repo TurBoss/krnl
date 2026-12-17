@@ -2229,9 +2229,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
                 8u, // TILE_MODE_INDEX = 8 (ARRAY_LINEAR_ALIGNED)
             };
             GcnMsLayout ml;
-            const bool ms_cb = ms_surf_layout(d, s, ml);
-            dst_linear |= !ms_cb;
-            if (ms_cb) {
+            if (ms_surf_layout(d, s, ml)) {
                 // 2D macro tiles without FMASK and compression: FMASK and CMASK registers as radeonsi without FMASK
                 const uint32_t ns = static_cast<uint32_t>(__builtin_ctz(s.samples));
                 const uint32_t pt = ml.c.pitch / 8u - 1u, sl = ml.c.pitch / 8u * (ml.c.height / 8u) - 1u;
@@ -2247,7 +2245,9 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
                 pm4_set_context_reg_seq(emit, cb_reg + 0x1Cu, cm, 4u);
             }
             GcnTexLevel tl;
-            if (col_tiled_level(d, s, tl)) { // a level of a tiled chain: its start, the layers as slices from SLICE_START
+            const bool tiled_lvl = col_tiled_level(d, s, tl);
+            dst_linear |= cb_vals[5] == 8u && !tiled_lvl; // ARRAY_LINEAR_ALIGNED
+            if (tiled_lvl) { // a level of a tiled chain: its start, the layers as slices from SLICE_START
                 const uint32_t pt = tl.pitch_px / 8u - 1u, sl = tl.pitch_px / 8u * (tl.height / 8u) - 1u;
                 const uint32_t n = s.layers > 1u ? s.layers : 1u;
                 cb_vals[0] = static_cast<uint32_t>((dst_mc + tl.off) >> 8);
