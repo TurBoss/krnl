@@ -140,11 +140,11 @@ Haswell and DG1 as we set it up flush them, the software pipe keeps them. No pas
 `fs-underflow-fma-compare-zero` expects the flush and fails on the software pipe; that is no fault of it.
 
 Three IR operations are defined loosely, as GLSL and SPIR-V allow, so that backends need no extra instructions. `Fract`
-is x - floor(x) as computed and may give 1.0 for tiny negative x; ARB `FRC` is [0, 1) and arb.cc clamps it itself.
-`F2I` and `F2U` saturate; NaN gives one unspecified value for each execution, so that all uses of the result see the
-same one (a bounds check and the access it guards agree). `Pow` is undefined for x < 0 and for x = 0 with y <= 0; for finite x > 0, pow(x, 0) = 1 comes
-from exp2(y * log2 x). Constant folding and the interpreter keep their exact results; tests that compare a backend with
-the interpreter leave these inputs out.
+is x - floor(x) as computed and may give 1.0 for tiny negative x; ARB `FRC` is [0, 1) and arb.cc clamps it itself. `F2I`
+and `F2U` saturate; NaN gives one unspecified value for each execution, so that all uses of the result see the same one
+(a bounds check and the access it guards agree). `Pow` is undefined for x < 0 and for x = 0 with y <= 0; for finite
+x > 0, pow(x, 0) = 1 comes from exp2(y * log2 x). Constant folding and the interpreter keep their exact results; tests
+that compare a backend with the interpreter leave these inputs out.
 
 Shader writes follow these rules:
 
