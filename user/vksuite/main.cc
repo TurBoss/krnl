@@ -255,6 +255,7 @@ struct PipeDesc {
     bool depth_bounds = false, dynamic_depth_bounds = false;
     float zmin = 0.0f, zmax = 1.0f;
     VkFormat color_fmt = VK_FORMAT_R32G32B32A32_SFLOAT; // vertex format of the colour attribute (location 1)
+    uint32_t stride = sizeof(Vtx); // of vertices with a colour attribute
     bool discard = false; // rasterizerDiscardEnable
 };
 
@@ -269,7 +270,7 @@ VkPipeline make_pipeline(const PipeDesc& d) {
     if (d.tes) st[nst].stage = VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, st[nst++].module = d.tes;
     VkPipelineTessellationStateCreateInfo ts{VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO};
     ts.patchControlPoints = d.patch;
-    const VkVertexInputBindingDescription bind[2] = {{0, d.color_input ? uint32_t{sizeof(Vtx)} : 8u, VK_VERTEX_INPUT_RATE_VERTEX},
+    const VkVertexInputBindingDescription bind[2] = {{0, d.color_input ? d.stride : 8u, VK_VERTEX_INPUT_RATE_VERTEX},
                                                      {1, 24, VK_VERTEX_INPUT_RATE_INSTANCE}};
     const VkVertexInputAttributeDescription attr[2] = {{0, 0, VK_FORMAT_R32G32_SFLOAT, 0}, {1, 0, d.color_fmt, 8}};
     const VkVertexInputAttributeDescription iattr[3] = {
@@ -877,6 +878,59 @@ void test_cull_distance() {
     expect_px(px, W, 24, 24, {0, 0, 255, 255}); // culled: the clear colour
     expect_px(px, W, 4, 4, {255, 0, 255, 255}); // crossing zero, also where x < 0: not clipped (distance 0 is 2)
     expect_px(px, W, 28, 4, {255, 0, 255, 255});
+    vkDestroyPipeline(C.dev, p, nullptr);
+    vkDestroyShaderModule(C.dev, vs, nullptr);
+    vkDestroyShaderModule(C.dev, fs, nullptr);
+    vkDestroyFramebuffer(C.dev, fb, nullptr);
+    vkDestroyRenderPass(C.dev, rp, nullptr);
+    free_image(rt);
+}
+
+// Doubles as vertex attributes, varyings and push constants
+void test_doubles() {
+    g_test = "doubles";
+    VkFormatProperties fp{};
+    vkGetPhysicalDeviceFormatProperties(C.phys, VK_FORMAT_R64G64B64A64_SFLOAT, &fp);
+    const bool vtx = fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT;
+    if (!C.features.shaderFloat64) {
+        check(!vtx, "no vertex formats of doubles without shaderFloat64");
+        return;
+    }
+    if (!vtx) {
+        printf("[vksuite] skip %s: no vertex formats of doubles\n", g_test);
+        return;
+    }
+    Img rt = make_image(kColorFmt, W, H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    VkRenderPass rp = make_pass(1, VK_FORMAT_UNDEFINED);
+    VkFramebuffer fb = make_fb(rp, &rt.view, 1);
+    VkShaderModule vs = MODULE(kSpv_f64_vert), fs = MODULE(kSpv_f64_frag);
+    PipeDesc pd;
+    pd.vs = vs, pd.fs = fs, pd.layout = G.push_layout, pd.rp = rp, pd.color_fmt = VK_FORMAT_R64G64B64A64_SFLOAT, pd.stride = 40;
+    VkPipeline p = make_pipeline(pd);
+    if (!check(p != VK_NULL_HANDLE, "pipeline with doubles")) return;
+    struct V {
+        float pos[2];
+        double v[4];
+    };
+    const float xy[3][2] = {{-1, -1}, {3, -1}, {-1, 3}};
+    for (uint32_t i = 0; i < 3; ++i) {
+        const V v{{xy[i][0], xy[i][1]}, {1.0 + 0x1p-40, 1.0 / 3.0, -2.0, 1e300}};
+        memcpy(static_cast<uint8_t*>(G.vb.map) + i * 40, &v, 40);
+    }
+    begin();
+    const VkClearValue cc = clear_color(0, 0, 0, 0);
+    begin_pass(rp, fb, &cc, 1);
+    vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+    bind_vb();
+    const double scale[2] = {3.0, 1e-300};
+    vkCmdPushConstants(C.cmd, G.push_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(scale), scale);
+    vkCmdDraw(C.cmd, 3, 1, 0, 0);
+    vkCmdEndRenderPass(C.cmd);
+    submit();
+    Rgba px[W * H];
+    readback(rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, px);
+    expect_px(px, W, 4, 4, {255, 255, 255, 255});
+    expect_px(px, W, 28, 28, {255, 255, 255, 255});
     vkDestroyPipeline(C.dev, p, nullptr);
     vkDestroyShaderModule(C.dev, vs, nullptr);
     vkDestroyShaderModule(C.dev, fs, nullptr);
@@ -5174,7 +5228,7 @@ void test_pipeline_statistics() {
     const VkDeviceSize off = 0;
     quad(reinterpret_cast<Vtx*>(G.vb.map), -1, -1, 0, 1, 1, 0.5f, 0); // left half
 
-    // every counter around one draw
+    // every counter around one draw; those of stages that the pipeline does not have are undefined
     VkQueryPool all = stats_pool(kAll);
     begin();
     vkCmdResetQueryPool(C.cmd, all, 0, 1);
@@ -5192,15 +5246,75 @@ void test_pipeline_statistics() {
         stats_check("input assembly vertices", v[0], 6, 6);
         stats_check("input assembly primitives", v[1], 2, 2);
         stats_check("vertex shader invocations", v[2], 4, 6);
-        stats_check("geometry shader invocations", v[3], 0, 0);
-        stats_check("geometry shader primitives", v[4], 0, 0);
-        stats_check("clipping invocations", v[5], 2, 2);
-        stats_check("clipping primitives", v[6], 2, 2);
+        stats_check("clipping invocations", v[5], 2, UINT64_MAX); // may process or output a primitive more than once
+        stats_check("clipping primitives", v[6], 2, UINT64_MAX);
         stats_check("fragment shader invocations", v[7], px, 2 * px);
-        stats_check("control shader patches", v[8], 0, 0);
-        stats_check("evaluation shader invocations", v[9], 0, 0);
-        stats_check("compute shader invocations", v[10], 0, 0);
     }
+
+    // a clear, which the driver may draw as a rectangle, and a draw that discards are between two counted draws
+    pd.discard = true;
+    VkPipeline none = make_pipeline(pd);
+    begin();
+    vkCmdResetQueryPool(C.cmd, all, 0, 1);
+    begin_pass(rp, fb, &cc, 1);
+    vkCmdBeginQuery(C.cmd, all, 0, 0);
+    vkCmdBindVertexBuffers(C.cmd, 0, 1, &G.vb.buf, &off);
+    vkCmdPushConstants(C.cmd, G.push_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pb), &pb);
+    const VkPipeline pipes[3] = {p, none, p};
+    for (const VkPipeline pipe : pipes) {
+        vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        vkCmdDraw(C.cmd, 6, 1, 0, 0);
+        VkClearAttachment ca{VK_IMAGE_ASPECT_COLOR_BIT, 0, clear_color(1, 1, 0, 1)};
+        const VkClearRect cr{{{1, 1}, {W - 2, H - 2}}, 0, 1};
+        vkCmdClearAttachments(C.cmd, 1, &ca, 1, &cr);
+    }
+    vkCmdEndQuery(C.cmd, all, 0);
+    vkCmdEndRenderPass(C.cmd);
+    submit();
+    if (stats_results(all, v, 11)) {
+        // clears may count, and the clipper may leave out draws that discard (Vulkan, Query Operation and Pipeline Statistics)
+        const uint64_t least[8] = {18, 6, 12, 0, 0, 4, 4, 2 * px};
+        const char* const names[8] = {"input assembly vertices", "input assembly primitives", "vertex shader invocations", nullptr, nullptr,
+                                      "clipping invocations", "clipping primitives", "fragment shader invocations"};
+        for (uint32_t i = 0; i < 8; ++i) {
+            if (!names[i]) continue;
+            printf("[vksuite] clears: %s: %llu\n", names[i], static_cast<unsigned long long>(v[i]));
+            stats_check(names[i], v[i], least[i], UINT64_MAX);
+        }
+    }
+    vkDestroyPipeline(C.dev, none, nullptr);
+
+    // one triangle without an edge in the target, every pixel exactly once; thin ones, where helper invocations show
+    constexpr uint32_t kThin = 8;
+    for (uint32_t k = 0; k < 2; ++k) {
+        const bool thin = k != 0;
+        auto* t = reinterpret_cast<Vtx*>(G.vb.map);
+        const uint32_t tris = thin ? kThin : 1;
+        for (uint32_t i = 0; i < tris; ++i) {
+            const float x = thin ? -1 + 2.0f * static_cast<float>(i * W / kThin) / W : -1, w = thin ? 2.0f / W : 6, h = thin ? 2 : 6;
+            t[i * 3] = {x, -1, 1, 1, 1, 1}, t[i * 3 + 1] = {x + w, -1, 1, 1, 1, 1}, t[i * 3 + 2] = {x, -1 + h, 1, 1, 1, 1};
+        }
+        begin();
+        vkCmdResetQueryPool(C.cmd, all, 0, 1);
+        begin_pass(rp, fb, &cc, 1);
+        vkCmdBeginQuery(C.cmd, all, 0, 0);
+        vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+        vkCmdBindVertexBuffers(C.cmd, 0, 1, &G.vb.buf, &off);
+        vkCmdPushConstants(C.cmd, G.push_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pb), &pb);
+        vkCmdDraw(C.cmd, 3 * tris, 1, 0, 0);
+        vkCmdEndQuery(C.cmd, all, 0);
+        vkCmdEndRenderPass(C.cmd);
+        submit();
+        Rgba img[W * H];
+        readback(rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, img);
+        uint32_t lit = 0;
+        for (const Rgba& c : img) lit += c.r != 0;
+        check(thin ? lit > 0 && lit < W * H / 4 : lit == W * H, "pixels of the triangles");
+        if (!stats_results(all, v, 11)) continue;
+        printf("[vksuite] %s: %u pixels, %llu fragment shader invocations\n", thin ? "thin triangles" : "full triangle", lit, static_cast<unsigned long long>(v[7]));
+        stats_check(thin ? "thin: fragment shader invocations" : "full: fragment shader invocations", v[7], lit, thin ? 4 * lit : lit);
+    }
+    quad(reinterpret_cast<Vtx*>(G.vb.map), -1, -1, 0, 1, 1, 0.5f, 0);
 
     // inherited by a secondary: the draw there counts, the results are copied in bit order with availability
     VkQueryPool some = stats_pool(VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT |
@@ -5243,7 +5357,6 @@ void test_pipeline_statistics() {
     const auto* r = reinterpret_cast<const uint64_t*>(res.map);
     stats_check("secondary: vertex shader invocations", r[0], 4, 6);
     stats_check("secondary: fragment shader invocations", r[1], px, 2 * px);
-    stats_check("secondary: compute shader invocations", r[2], 0, 0);
     stats_check("secondary: availability", r[3], 1, 1);
     vkFreeCommandBuffers(C.dev, C.pool, 1, &sec);
     free_buffer(res);
@@ -5271,10 +5384,50 @@ void test_pipeline_statistics() {
             stats_check("geometry: input assembly primitives", v[1], 1, 1);
             stats_check("geometry: geometry shader invocations", v[3], 32, 32);
             stats_check("geometry: geometry shader primitives", v[4], 32 * 30, 32 * 30);
-            stats_check("geometry: clipping invocations", v[5], 32 * 30, 32 * 30);
-            stats_check("geometry: fragment shader invocations", v[7], 30 * 32, 2 * 30 * 32);
+            stats_check("geometry: clipping invocations", v[5], 32 * 30, UINT64_MAX);
+            stats_check("geometry: fragment shader invocations", v[7], 30 * 32, 4 * 30 * 32); // with helper pixels
         }
         vkDestroyPipeline(C.dev, gp, nullptr);
+        vkDestroyPipelineLayout(C.dev, layout, nullptr);
+        for (VkShaderModule s : m) vkDestroyShaderModule(C.dev, s, nullptr);
+    }
+
+    // two patches of quads in point mode with 21 points each, control shaders with four invocations
+    if (C.features.tessellationShader) {
+        VkShaderModule m[4] = {MODULE(kSpv_gs_adj_vert), MODULE(kSpv_tess_levels_tesc), MODULE(kSpv_tess_pt_quad_tese),
+                               MODULE(kSpv_gs_color_frag)};
+        const VkPushConstantRange pcr{VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, 0, 24};
+        VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        plci.pushConstantRangeCount = 1, plci.pPushConstantRanges = &pcr;
+        VkPipelineLayout layout = VK_NULL_HANDLE;
+        vkCreatePipelineLayout(C.dev, &plci, nullptr, &layout);
+        PipeDesc td;
+        td.vs = m[0], td.tcs = m[1], td.tes = m[2], td.fs = m[3], td.layout = layout, td.rp = rp;
+        td.topo = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST, td.patch = 4;
+        VkPipeline tp = make_pipeline(td);
+        static constexpr float kLevels[6] = {6, 3, 2, 4, 4, 3};
+        constexpr uint32_t kPoints = 6 + 3 + 2 + 4 + 3 * 2;
+        begin();
+        vkCmdResetQueryPool(C.cmd, all, 0, 1);
+        begin_pass(rp, fb, &cc, 1);
+        vkCmdBeginQuery(C.cmd, all, 0, 0);
+        vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, tp);
+        vkCmdBindVertexBuffers(C.cmd, 0, 1, &G.vb.buf, &off);
+        vkCmdPushConstants(C.cmd, layout, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, 0, sizeof(kLevels), kLevels);
+        vkCmdDraw(C.cmd, 8, 1, 0, 0);
+        vkCmdEndQuery(C.cmd, all, 0);
+        vkCmdEndRenderPass(C.cmd);
+        submit();
+        if (stats_results(all, v, 11)) {
+            stats_check("tessellation: input assembly vertices", v[0], 8, 8);
+            stats_check("tessellation: control shader patches", v[8], 2, 2);
+            stats_check("tessellation: evaluation shader invocations", v[9], 2 * kPoints, 4 * 2 * kPoints);
+            stats_check("tessellation: geometry shader invocations", v[3], 0, 0);
+            stats_check("tessellation: clipping invocations", v[5], 2 * kPoints, 2 * kPoints);
+            printf("[vksuite] two patches: %llu evaluation shader invocations for %u points\n",
+                   static_cast<unsigned long long>(v[9]), 2 * kPoints);
+        }
+        vkDestroyPipeline(C.dev, tp, nullptr);
         vkDestroyPipelineLayout(C.dev, layout, nullptr);
         for (VkShaderModule s : m) vkDestroyShaderModule(C.dev, s, nullptr);
     }
@@ -5293,10 +5446,23 @@ void test_pipeline_statistics() {
         vkCmdDispatch(C.cmd, 3, 2, 1);
         vkCmdEndQuery(C.cmd, some, 0);
         submit();
-        if (stats_results(some, v, 3)) {
-            stats_check("dispatch: vertex shader invocations", v[0], 0, 0);
-            stats_check("dispatch: compute shader invocations", v[2], 24, 24);
+        if (stats_results(some, v, 3)) stats_check("dispatch: compute shader invocations", v[2], 24, 24);
+        // direct and indirect ones, one of them empty
+        static const uint32_t kCounts[2][3] = {{2, 2, 1}, {3, 0, 1}};
+        Buf n = make_buffer(sizeof(kCounts), VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
+        memcpy(n.map, kCounts, sizeof(kCounts)), memset(b.map, 0, b.size);
+        begin();
+        vkCmdResetQueryPool(C.cmd, some, 0, 1);
+        vkCmdBeginQuery(C.cmd, some, 0, 0);
+        bind_cs(c);
+        for (uint32_t i = 0; i < 2; ++i) {
+            vkCmdDispatch(C.cmd, 1 + i, 1, 1);
+            vkCmdDispatchIndirect(C.cmd, n.buf, i * sizeof(kCounts[0]));
         }
+        vkCmdEndQuery(C.cmd, some, 0);
+        submit();
+        if (stats_results(some, v, 3)) stats_check("indirect: compute shader invocations", v[2], 28, 28);
+        free_buffer(n);
         free_buffer(b);
         free_cs(c);
     }
@@ -6078,6 +6244,7 @@ bool init() {
     want.dualSrcBlend = C.features.dualSrcBlend;
     want.multiViewport = C.features.multiViewport;
     want.shaderCullDistance = C.features.shaderCullDistance;
+    want.shaderFloat64 = C.features.shaderFloat64;
     want.geometryShader = C.features.geometryShader;
     want.tessellationShader = C.features.tessellationShader;
     want.shaderTessellationAndGeometryPointSize = C.features.shaderTessellationAndGeometryPointSize;
@@ -6163,6 +6330,7 @@ extern "C" int main() { // krnl libc entry
     test_no_attachments(4);
     test_variable_rate();
     test_cull_distance();
+    test_doubles();
         test_depth_stencil();
         test_depth_bounds();
         test_depth_clear_copy();

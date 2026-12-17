@@ -3865,12 +3865,12 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
         const uint8_t stip = opts.raster & kGcnFsStipple;
         auto varying = [](S::Sem v) {
             return v == S::Sem::kGeneric || v == S::Sem::kColor || v == S::Sem::kTexCoord || v == S::Sem::kFog ||
-                   v == S::Sem::kPointCoord || v == S::Sem::kPrimitiveId || v == S::Sem::kLayer ||
+                   v == S::Sem::kPointCoord || v == S::Sem::kPrimitiveId || v == S::Sem::kLayer || v == S::Sem::kViewport ||
                    v == S::Sem::kClipDist || v == S::Sem::kCullDist;
         };
         // primitive id and layer: integer parameters of the GS copy shader, flat; point coordinates interpolate
         auto flat_in = [](const S::Io& in) {
-            return in.sem == S::Sem::kPrimitiveId || in.sem == S::Sem::kLayer ||
+            return in.sem == S::Sem::kPrimitiveId || in.sem == S::Sem::kLayer || in.sem == S::Sem::kViewport ||
                    (in.interp == S::Interp::kFlat && in.sem != S::Sem::kPointCoord);
         };
         // SPI_PS_INPUT_ENA (= ADDR): barycentrics at bit linear * 4 + location (sample 0, center 1, centroid 2),
@@ -4011,7 +4011,7 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
             // point coordinates: a parameter the SPI fills with the sprite's (s, t, 0, 1) (PT_SPRITE_TEX)
             if (varying(in.sem)) {
                 if (param >= GcnPipeShader::kMaxParams) return false;
-                const bool ints = in.sem == S::Sem::kPrimitiveId || in.sem == S::Sem::kLayer;
+                const bool ints = in.sem == S::Sem::kPrimitiveId || in.sem == S::Sem::kLayer || in.sem == S::Sem::kViewport;
                 const S::Interp interp = ints ? S::Interp::kFlat : in.interp;
                 const bool flat = flat_in(in);
                 out_meta.varyings[param] = {in.sem, in.index, interp};
@@ -4094,7 +4094,7 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
     } else if (g.tcs) {
         if (!tcs_epilogue(g, opts)) return false;
     } else if (vtx) {
-        int32_t pos_idx = -1, psize_idx = -1, layer_idx = -1, clip_idx[2] = {-1, -1}, cull_idx[2] = {-1, -1};
+        int32_t pos_idx = -1, psize_idx = -1, layer_idx = -1, vp_idx = -1, clip_idx[2] = {-1, -1}, cull_idx[2] = {-1, -1};
         uint32_t params = 0;
         auto outv = [&](uint32_t o, uint8_t c) { return R(g.io_reg(g.out_vr, o, c)); };
         // Stream output (radeonsi's legacy streamout): lanes below the VGT's vertex count store their captured
@@ -4166,8 +4166,9 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
             }
             if (o.sem == S::Sem::kGeneric || o.sem == S::Sem::kColor || o.sem == S::Sem::kTexCoord ||
                 o.sem == S::Sem::kFog || o.sem == S::Sem::kBackColor || o.sem == S::Sem::kPrimitiveId ||
-                o.sem == S::Sem::kLayer) {
+                o.sem == S::Sem::kLayer || o.sem == S::Sem::kViewport) {
                 if (o.sem == S::Sem::kLayer) layer_idx = static_cast<int32_t>(i), out_meta.writes_layer = true;
+                if (o.sem == S::Sem::kViewport) vp_idx = static_cast<int32_t>(i), out_meta.writes_viewport = true;
                 if (params >= GcnPipeShader::kMaxParams) return false;
                 out_meta.varyings[params] = {o.sem, o.index, o.interp};
                 const Opd v[4] = {outv(i, 0), outv(i, 1), outv(i, 2), outv(i, 3)};
@@ -4190,15 +4191,18 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
             g.exp(static_cast<uint8_t>(32u + params++), v, 0xF, 0);
         }
         out_meta.num_params = params;
-        // position vectors after POS0 come packed in the order the PA takes them: misc (point size x, layer z),
-        // then clip distances 0..3 and 4..7 (radeonsi's VS_OUT_MISC_VEC_ENA, VS_OUT_CCDIST0/1_VEC_ENA)
+        // position vectors after POS0 come packed in the order the PA takes them: misc (point size x, edge flag y,
+        // layer z, viewport index w on GFX6-8), then clip distances 0..3 and 4..7 (radeonsi's VS_OUT_MISC_VEC_ENA,
+        // VS_OUT_CCDIST0/1_VEC_ENA)
         uint8_t pos_n = 1;
-        if (psize_idx >= 0 || layer_idx >= 0 || r_edge != kNone) { // edge flag y, an integer
+        if (psize_idx >= 0 || layer_idx >= 0 || vp_idx >= 0 || r_edge != kNone) { // edge flag y, an integer
             const Opd v[4] = {psize_idx >= 0 ? outv(static_cast<uint32_t>(psize_idx), 0) : Opd{},
                               r_edge != kNone ? R(r_edge) : Opd{},
-                              layer_idx >= 0 ? outv(static_cast<uint32_t>(layer_idx), 0) : Opd{}, {}};
+                              layer_idx >= 0 ? outv(static_cast<uint32_t>(layer_idx), 0) : Opd{},
+                              vp_idx >= 0 ? outv(static_cast<uint32_t>(vp_idx), 0) : Opd{}};
             g.exp(static_cast<uint8_t>(12u + pos_n++), v,
-                  (psize_idx >= 0 ? 0x1u : 0u) | (r_edge != kNone ? 0x2u : 0u) | (layer_idx >= 0 ? 0x4u : 0u), 0);
+                  (psize_idx >= 0 ? 0x1u : 0u) | (r_edge != kNone ? 0x2u : 0u) | (layer_idx >= 0 ? 0x4u : 0u) |
+                      (vp_idx >= 0 ? 0x8u : 0u), 0);
         }
         // the 8 distances of the PA: clip distance k in slot k, cull distances packed behind the written clip
         // components (radeonsi's culldist_mask << num_clipdist)

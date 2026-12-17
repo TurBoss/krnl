@@ -71,6 +71,22 @@ namespace {
     }
 }
 
+// A server of more paths than the kernel has room for without growing, which ends at once
+bool serve_many() {
+    const pid_t pid = fork();
+    if (pid == 0) {
+        for (int i = 0; i < 40; ++i) {
+            char path[16];
+            const int n = snprintf(path, sizeof(path), "/serve-m%d", i);
+            if (usr::ring_call(*usr::heap_ring(), usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(path),
+                                                                static_cast<uint32_t>(n), 0, 1)) < 0) _exit(1);
+        }
+        _exit(0);
+    }
+    int st = -1;
+    return pid > 0 && waitpid(pid, &st, 0) == pid && st == 0;
+}
+
 int32_t open_file(const char* path, uint32_t flags = abi::kOpenRead) {
     abi::IoRing& ring = *usr::heap_ring();
     int32_t fd = -1;
@@ -126,6 +142,7 @@ bool serve_ok() {
         const Server b("/serve-b", 0, 'B');
         const int32_t fb = open_file("/serve-b");
         check(r.says(fb, "B0") && r.read(fa) < 0, "a descriptor reached the server of another path");
+        check(serve_many(), "a server of many paths");
         const Server c("/serve-a", 0, 'C');
         const int32_t fc = open_file("/serve-a");
         check(r.says(fc, "C0") && r.says(fa, "C0") && r.says(fb, "B0"), "the next server of the path");
