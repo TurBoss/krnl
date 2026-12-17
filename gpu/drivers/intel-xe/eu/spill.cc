@@ -2,7 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
-// Spilled registers move with OWORD block messages on the stateless surface (Mesa brw_fs_reg_allocate.cpp emit_spill).
+// Spilled registers move with OWORD block messages (Mesa brw_fs_reg_allocate.cpp emit_spill).
 // Block writes store the dwords of enabled channels only, reads fill the whole register. The messages are built in the last
 // message registers where the generation has them.
 
@@ -50,6 +50,14 @@ struct Spiller {
         Inst z;
         z.op = Op::kMov, z.nomask = true, z.dst = msg(0), z.src[0] = g.mrfs ? grf(0, Type::kUD) : imm_ud(0);
         push(z);
+        if (g.scratch_surface) { // OWORDs to the part of the thread, in bits without a meaning here
+            Inst i;
+            i.op = Op::kAnd, i.exec = 1, i.nomask = true, i.dst = msg(0, 12);
+            i.src[0] = scalar(grf(0, Type::kUD, 20)), i.src[1] = imm_ud(0xfffffc00u);
+            push(i);
+            i.op = Op::kShr, i.src[0] = scalar(msg(0, 12)), i.src[1] = imm_ud(4);
+            return push(i);
+        }
         for (uint32_t dw = 3; dw <= 5 && !g.mrfs; dw += 2) {
             Inst i;
             i.op = Op::kAnd, i.exec = 1, i.nomask = true;
@@ -64,6 +72,7 @@ struct Spiller {
             Inst a;
             a.op = Op::kMov, a.exec = 1, a.nomask = true;
             a.dst = msg(0, 8), a.src[0] = imm_ud(at / 16);
+            if (g.scratch_surface) a.op = Op::kAdd, a.src[1] = a.src[0], a.src[0] = scalar(msg(0, 12));
             push(a);
             header_at = at;
         }
@@ -78,7 +87,7 @@ struct Spiller {
         s.op = Op::kSend, s.exec = static_cast<uint8_t>(8 * n), s.nomask = nomask;
         s.src[0] = msg(0), s.src[1] = split ? grf(reg(k), Type::kUD) : null_reg();
         s.dst = write ? null_reg() : grf(reg(k), Type::kUD);
-        const Msg d = hdc_oword_block(write, g.stateless_bti, 2 * n, true, g);
+        const Msg d = hdc_oword_block(write, g.scratch_bti, 2 * n, true, g);
         if (!set_msg(s, d, write && !split ? 1 + n : 1, split ? n : 0, write ? 0 : n, true, g)) err = "spill message";
         push(s);
     }

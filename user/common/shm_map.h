@@ -188,16 +188,16 @@ public:
 
     static constexpr uint32_t kBytes = 4096;
 
-    // Up to kBytes of fd from offset at; they stay in data() until the next read. 0 at the end.
+    // Up to len bytes of fd from offset at; they stay in data() until the next read. 0 at the end.
     // Without wait it may also be kErrAgain.
-    int32_t read(int32_t fd, uint64_t at, bool wait = true) {
+    int32_t read(int32_t fd, uint64_t at, bool wait = true, uint32_t len = kBytes) {
         if (!va_) {
             if (id_ <= 0) id_ = ring_call(ring_, make_sqe(abi::OpCode::kShmCreate, 0, 0, kBytes, 0, 206));
             if (id_ <= 0) return id_ < 0 ? id_ : static_cast<int32_t>(abi::kErrNoMem);
             va_ = shm_map(ring_, static_cast<uint32_t>(id_), kBytes);
             if (!va_) return abi::kErrNoMem;
         }
-        abi::Sqe q = make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, kBytes, 0, 207);
+        abi::Sqe q = make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, len < kBytes ? len : kBytes, 0, 207);
         q.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply; // an empty reply is the end
         q.aux[0] = static_cast<uint32_t>(id_);
         q.aux[1] = at;

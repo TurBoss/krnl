@@ -69,6 +69,7 @@ inline constexpr uint32_t kBtTex = 8, kMaxTexUnits = 32, kBtCbuf = kBtTex + kMax
 inline constexpr uint32_t kBtBuf = kBtCbuf + kMaxPullBufs, kMaxBufs = 32, kBtImage = kBtBuf + kMaxBufs, kMaxImageUnits = 32;
 inline constexpr uint32_t kBtGather = kBtImage + kMaxImageUnits; // surfaces for gather4 of Program::gather_mask units
 inline constexpr uint32_t kBtEnd = 240;         // binding table indices from here on are reserved
+inline constexpr uint32_t kBtScratch = kBtEnd;  // Gfx7.5: raw buffer with the scratch memory of all threads of the stage
 inline constexpr uint32_t kImageTexelBits = 27; // log2 of the elements of a typed buffer surface
 inline constexpr uint32_t kMaxCsThreads = 64, kMaxCsThreads6 = 60; // of a workgroup; on Gfx6
 inline constexpr uint32_t kCsScratchSlots = 128;

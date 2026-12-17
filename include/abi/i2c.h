@@ -9,7 +9,7 @@
 
 namespace abi {
 
-// /dev/i2c/ctl lists adapters, /dev/i2c/spd decoded memory modules (text); /dev/i2c/<n> carries
+// /dev/i2c/ctl lists adapters and takes "scan" for new ones, /dev/i2c/spd decoded memory modules (text); /dev/i2c/<n> carries
 // binary pairs: write() I2cReq + payload (may span writes), then read() I2cResp + data.
 // Temperature chips are published through the bus-neutral hwmon node /dev/hwmon/i2c.
 
@@ -18,6 +18,7 @@ inline constexpr uint32_t kI2cSmbusBlockMax = 32;   // SMBus 2.0 block length li
 inline constexpr uint32_t kI2cXferMaxMsgs  = 42;    // combined messages per kXfer (Linux I2C_RDWR limit)
 inline constexpr uint32_t kI2cIoMax        = 2048;  // request or reply bytes (one libc read)
 inline constexpr uint32_t kI2cLeaseMaxMs   = 1000;  // longest exclusive adapter lease
+inline constexpr char kI2cDriverAcpiEc[]   = "acpi-ec"; // I2cAdapterInfo::driver; base is the first register then
 
 // Adapter functionality (semantics of Linux I2C_FUNC_*).
 enum I2cFunc : uint32_t {

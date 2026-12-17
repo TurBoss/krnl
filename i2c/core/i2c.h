@@ -53,6 +53,7 @@ struct Adapter {
     uint32_t timeout_us = 100000;
     uint8_t  retries = 2;        // repeats after lost arbitration
     uint8_t  port = 0;           // multiplexed controller port
+    bool     detect = true;      // look for sensors and memory modules; not on buses of other devices
     uint16_t io_base = 0;
     uint32_t pci_bdf = ~0u;
     const char* driver = "";
