@@ -322,6 +322,7 @@ struct FbDev {
     // Driver depth/stencil layout of single-level 2D depth BOs (pitch: their linear row bytes): bytes, 0 (or nullptr)
     // keeps linear rows. Such surfaces and textures carry driver_zs; only the driver (pipe_tex_write/read) touches them.
     uint64_t (*pipe_zs_size)(FbDev* self, abi::PipeFmt fmt, uint32_t width, uint32_t height, uint32_t pitch) = nullptr;
+    bool tile_scanout = false; // whether BOs for the display get the layout of color_layout() before `set tile_scanout`
     // Optional, all four or none: driver layout of plain colour BOs, see docs/gpu-3d-interface.md. Chosen once from the usage
     // hints, when the BO is made; false keeps linear rows. hw_set_scanout always shows linear rows of the screen's pitch.
     bool (*color_layout)(FbDev* self, ColorSurf& s) = nullptr;

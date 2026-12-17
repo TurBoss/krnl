@@ -92,6 +92,40 @@ Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt
 - Y tiles are copied by the render engine. The blitter can do it after a switch (`BCS_SWCTRL`, 1 to 16 bytes per texel
   were correct), but the two engines wait for each other: glgears at 2160x1440 fell from 126 to 55 frames per second.
 
+## X-tiled windows (`tiles.cc`)
+
+Buffers with the hints target and scanout in a format of the plane (BGRA8, also sRGB) get X tiles from `color_layout`, 512 bytes x
+8 rows each. Other buffers stay linear for now. They are drawn to, sampled and copied as they are, without a copy in Y tiles.
+`tile_scanout` starts on for Haswell and off for Sandy Bridge, where `tiletest` did not run yet. The firmware's framebuffer
+stays linear. The first buffer with `kGemFlagScanout` is placed there; while a program holds it, windows have two tiled buffers.
+`tiled=` in the status counts the buffers in tiles.
+
+Surface Pro 3, glgears at 2160x1440 with both buffers linear and in tiles: 194 and 330 frames per second, 60.0 each with vsync.
+
+Surface Pro 3, `glbench raster` with `tile_scanout` 0 and 1, in us: clear colour 968 and 716, large texture along rows 2161 and 1711,
+along columns 5290 and 3649, magnified 2065 and 828, trilinear 3317 and 2712, 16 layers back to front 2562 and 2455, frame with swap
+46394 and 41878. One run each, the clock of the CPU was not noted. Depth, stencil and 4 samples did not change.
+
+- `color_show` writes pitch, offset and `DSPCNTR` only if they change, then `DSPSURF`, which takes up all of them at the next
+  vertical blank. `hw_set_scanout`, a mode change and the stop of gpu-srv go back to linear rows in the same way.
+- An instance that was killed may leave tiles on the screen. `display_take` finds them by their address, which is not that of the
+  firmware's framebuffer, and makes the plane linear before any memory is given back. Tiles at that
+  address are the firmware's if a fence shows them as rows (Apple), else they are left from half a flip.
+- A gpu-srv from before X tiles stops on such a plane (`the plane shows a tiled surface`) and goes on with `boot-fb`, so the screen
+  cannot be read. Load the present one over rshd: `echo load gpu-srv <file> > /proc/svc`. Tried on the Surface.
+- `color_2d`: the blitter fills, copies (linear to tiles and back, too) and draws text in X tiles, with the pitch in dwords.
+  Pixels of 64 and 128 bits are copied as several, fills of them are refused.
+- `color_cpu_begin` waits for the GPU and returns the aperture behind a fence register, 16 on Gen6 and 32 on Gen7.5. The least
+  recently used one is taken, freeing the buffer gives its register back. All are cleared at the start.
+- The self-test of the blitter runs again in X tiles, with the CPU behind a fence. If both do not see the same tiles, or if
+  the GPU swizzles address bits in another way than the display (`tiling:` in the log), all buffers stay linear.
+- `plane_tiled`, `plane_stride` and `plane_offset` (in the pool) in `/dev/fb0/ctl` are read from the registers of the plane.
+- `set crc 1` has the pipe calculate a checksum of each frame of the plane (`set crc 2`: behind cursor and colour conversion), until
+  `set crc 0`. Each read of the status then waits for the end of a frame and shows `crc_frame` and `crc`. Haswell has one sum,
+  Sandy Bridge three, which were not tried yet. `set plane_tiled 0` shows tiles as rows, to prove that the sum sees it.
+- `tiletest [flips]` compares a tiled buffer with a linear one after the same commands, read through a fence and through a copy by the
+  GPU, then the registers of the plane and the checksums after each flip. `tiletest hold` shows tiles for a minute.
+
 ## Display (`display.cc`)
 
 Sandy Bridge validates a single active XRGB8888 primary plane on pipe A or B against the firmware
