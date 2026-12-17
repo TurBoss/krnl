@@ -5660,14 +5660,14 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kDevTime) {
-        const uint64_t ticks = g_timer_ticks, us = timer_to_us(g_hal->timer_now());
+        const uint64_t ticks = g_timer_ticks, now = g_hal->timer_now(), us = timer_to_us(now);
         kern::String out;
         out.fmt("uptime_ms=%llu ticks=%llu us=%llu freq_hz=%llu now=%llu",
                 static_cast<unsigned long long>(ticks * 10ULL),
                 static_cast<unsigned long long>(ticks),
                 static_cast<unsigned long long>(us),
                 static_cast<unsigned long long>(g_boot->timer_freq_hz),
-                static_cast<unsigned long long>(g_hal->timer_now()));
+                static_cast<unsigned long long>(now));
         return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kProcStatus) {
