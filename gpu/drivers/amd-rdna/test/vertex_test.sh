@@ -21,8 +21,9 @@ from llvm_roundtrip import disassemble
 mc = os.getenv("LLVM_MC") or shutil.which("llvm-mc") or "llvm-mc-19"
 code = subprocess.check_output([sys.argv[1]], text=True)
 shaders = code.split("end\n")
-assert len(shaders) == 4 and not shaders[-1]
-for cpu, program in zip(("gfx1010", "gfx1032", "gfx1102"), shaders):
+assert len(shaders) == 7 and not shaders[-1]
+for i, cpu in enumerate(("gfx1010", "gfx1032", "gfx1102")):
+    program, general = shaders[2 * i], shaders[2 * i + 1]
     dis = disassemble(mc, cpu, program)
     # LLVM releases differ in the comma after an export target.
     ops = [re.sub(r"^(exp \w+),", r"\1", " ".join(line.split(";")[0].split()))
@@ -49,5 +50,15 @@ for cpu, program in zip(("gfx1010", "gfx1032", "gfx1102"), shaders):
         assert ops[0] == "s_mov_b32 s4, exec_lo"
         assert ops[-4:] == ["s_mov_b32 exec_lo, s4", "exp pos0 v36, v37, v38, v39 done",
                             "exp param0 v32, v33, v34, v35", "s_endpgm"]
+    ops = [re.sub(r"^(exp \w+),", r"\1", " ".join(line.split(";")[0].split()))
+           for line in disassemble(mc, cpu, general).splitlines() if "encoding:" in line]
+    if gfx11:
+        assert ops[-8:] == ["s_mov_b32 exec_lo, s4", "s_cbranch_execz 9", "v_mbcnt_lo_u32_b32 v10, -1, s6",
+                            "buffer_store_b128 v[36:39], v10, s[100:103], s5 idxen",
+                            "buffer_store_b128 v[32:35], v10, s[100:103], s5 idxen offset:16",
+                            "s_waitcnt_vscnt null, 0x0", "exp pos0 v36, v37, v38, v39 done", "s_endpgm"], ops[-8:]
+    else:
+        assert ops[-5:] == ["s_mov_b32 exec_lo, s4", "exp pos0 v36, v37, v38, v39 done",
+                            "exp param0 v36, v37, v38, v39", "exp param1 v32, v33, v34, v35", "s_endpgm"], ops[-5:]
     print(cpu + ": vertex shader ABI and LLVM round-trip passed")
 PY

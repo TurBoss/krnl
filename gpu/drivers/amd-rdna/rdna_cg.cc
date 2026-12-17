@@ -84,7 +84,9 @@ struct Compiler : Encoder {
         return ok;
     }
 
-    bool vertex(const gpu::pipe::State& st, uint32_t pos, uint32_t param) {
+    // Exports the outputs listed in params as PARAM0.., kUnlinked as filler.
+    static constexpr uint8_t kUnlinked = 0xff;
+    bool vertex(const gpu::pipe::State& st, uint32_t pos, const uint8_t* params, uint32_t count) {
         // Unlike a compute return, every VS return must reach the exports
         // with its accumulated outputs. Preserve the original live lanes.
         if (gfx11()) ngg_begin();
@@ -99,13 +101,19 @@ struct Compiler : Encoder {
         }
         for (uint32_t r = vs_output(0); r < vs_output(ir.outputs.size()); ++r) imm(r, 0);
         if (!run()) return false;
+        // Unlinked slots repeat the position, the PS reads DEFAULT_VAL there.
+        uint32_t regs[32];
+        const uint32_t filler = vs_output(pos);
+        if (count > 32) return false;
+        for (uint32_t n = 0; n < count; ++n) regs[n] = params[n] == kUnlinked ? filler : vs_output(params[n]);
         if (gfx11()) {
-            ngg_end(vs_output(pos), vs_output(param), T);
+            ngg_end(vs_output(pos), regs, count, T);
             return ok;
         }
         smov(kExec, 4);
         export4(12, vs_output(pos)); // POS0
-        export4(32, vs_output(param)); // PARAM0
+        for (uint32_t n = 0; n < count; ++n) export4(32 + n, regs[n]);
+        if (!count) export4(32, filler); // VS_EXPORT_COUNT covers at least one parameter
         end();
         return ok;
     }
@@ -644,33 +652,50 @@ bool compile_fragment(Isa target, const S::Module& ir, FragmentIo& io, uint32_t 
     return true;
 }
 
-bool compile_vertex(Isa target, const gpu::pipe::State& st, uint32_t fs_input, VertexShader& out) {
+bool compile_vertex(Isa target, const gpu::pipe::State& st, const uint8_t* fs_inputs, uint32_t count,
+                    VertexShader& out) {
     out = {};
-    if (target > Isa::kGfx11 || !st.vs_ir || !st.fs_ir ||
-        st.nattrib > gpu::pipe::kMaxAttribs || fs_input >= st.fs_ir->inputs.size()) return false;
+    if (target > Isa::kGfx11 || !st.vs_ir || !st.fs_ir || count > 32 || st.nattrib > gpu::pipe::kMaxAttribs)
+        return false;
     const auto& ir = *st.vs_ir;
-    const auto& in = st.fs_ir->inputs[fs_input];
     if (ir.stage != S::Stage::kVertex || st.fs_ir->stage != S::Stage::kFragment || !S::validate(ir) || !ir.sbufs.empty() || !ir.images.empty() ||
-        !ir.samplers.empty() || ir.shared_bytes || st.rs.clip_mask || in.interp == S::Interp::kNoPerspective)
+        !ir.samplers.empty() || ir.shared_bytes || st.rs.clip_mask)
         return false;
     const uint32_t regs = wave32_vgpr_alloc(target, temp(ir.temps + ir.inputs.size() + ir.outputs.size(), 0));
     if (regs > 256) return false;
-    uint32_t pos = S::kNoRel, param = S::kNoRel;
+    uint32_t pos = S::kNoRel;
+    uint8_t params[32];
+    for (uint32_t n = 0; n < count; ++n) params[n] = Compiler::kUnlinked;
     for (uint32_t i = 0; i < ir.outputs.size(); ++i) {
         const auto& o = ir.outputs[i];
         if (o.sem == S::Sem::kViewport || o.sem == S::Sem::kLayer || o.sem == S::Sem::kCullDist ||
             (o.sem == S::Sem::kBackColor && (st.rs.flags & abi::kPipeRsTwoSide))) return false;
         if (o.sem == S::Sem::kPosition && !o.index) pos = i;
-        if (o.sem == in.sem && o.index == in.index) param = i;
+        for (uint32_t n = 0; n < count; ++n) {
+            if (fs_inputs[n] >= st.fs_ir->inputs.size()) return false;
+            const auto& in = st.fs_ir->inputs[fs_inputs[n]];
+            if (o.sem == in.sem && o.index == in.index && o.sem != S::Sem::kPosition) params[n] = static_cast<uint8_t>(i);
+        }
     }
-    if (pos == S::kNoRel || param == S::kNoRel || pos == param) return false;
+    if (pos == S::kNoRel || ir.outputs.size() >= Compiler::kUnlinked) return false;
     Compiler cg(target, ir, out.code);
-    if (!cg.vertex(st, pos, param)) {
+    if (!cg.vertex(st, pos, params, count)) {
         out = {};
         return false;
     }
     out.num_vgprs = regs;
     return true;
+}
+
+bool compile_vertex(Isa target, const gpu::pipe::State& st, uint32_t fs_input, VertexShader& out) {
+    out = {};
+    if (!st.fs_ir || fs_input >= st.fs_ir->inputs.size() || fs_input > 255) return false;
+    const auto& in = st.fs_ir->inputs[fs_input];
+    if (in.interp == S::Interp::kNoPerspective || !st.vs_ir) return false;
+    bool linked = false;
+    for (const auto& o : st.vs_ir->outputs) linked |= o.sem == in.sem && o.index == in.index && o.sem != S::Sem::kPosition;
+    const uint8_t input = static_cast<uint8_t>(fs_input);
+    return linked && compile_vertex(target, st, &input, 1, out);
 }
 
 } // namespace fb::rdna

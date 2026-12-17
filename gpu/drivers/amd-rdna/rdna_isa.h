@@ -184,16 +184,21 @@ struct Encoder {
     }
     // The attribute ring stores complete before the position export, as
     // radeonsi does for the GFX11 attribute ring ordering erratum.
-    void ngg_end(uint32_t pos, uint32_t param, uint32_t tmp) {
+    // Parameter n goes to the n-th 16-byte slot of the vertex's ring record.
+    void ngg_end(uint32_t pos, const uint32_t* params, uint32_t count, uint32_t tmp) {
+        if (count > 32) ok = false;
         smov(kExec, 4);
-        word(0xbfa50007u); // S_CBRANCH_EXECZ to S_ENDPGM
+        word(0xbfa50000u | (5 + 2 * count)); // S_CBRANCH_EXECZ to S_ENDPGM
         word(0xd71f0000u | tmp); word(0x02000cc1u); // V_MBCNT_LO_U32_B32 tmp, -1, s6
-        word(0xe0740000u); // BUFFER_STORE_B128 IDXEN, swizzled by the V#
-        word(0x05800000u | (kRingDesc / 4) << 16 | param << 8 | tmp); // SOFFSET = s5
+        for (uint32_t n = 0; n < count; ++n) {
+            word(0xe0740000u | 16 * n); // BUFFER_STORE_B128 IDXEN, swizzled by the V#
+            word(0x05800000u | (kRingDesc / 4) << 16 | params[n] << 8 | tmp); // SOFFSET = s5
+        }
         word(0xbc7c0000u); // S_WAITCNT_VSCNT null, 0
         export4(12, pos);
         end();
     }
+    void ngg_end(uint32_t pos, uint32_t param, uint32_t tmp) { ngg_end(pos, &param, 1, tmp); }
 
     // Parameter interpolation for one channel with perspective I,J in
     // v[ij:ij+1] and M0 holding the primitive mask. GFX10 reads the plane

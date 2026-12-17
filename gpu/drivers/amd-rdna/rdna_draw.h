@@ -48,6 +48,29 @@ struct DrawState {
     // vertex or primitive restart. Leave both fields zero for sequential IDs.
     uint64_t index_mc = 0;
     uint32_t index_bytes = 0; // 2 or 4 bytes per little-endian index
+
+    // General pipe state. With ntargets > 0 the targets replace color,
+    // pitch, bgra and color_mask. Each linear target has its own format.
+    struct Target {
+        uint64_t mc = 0; // 256-byte aligned
+        uint32_t pitch = 0; // bytes, multiple of 256
+        uint32_t blend = 0; // CB_BLEND_CONTROL
+        uint8_t format = 10, number = 0, swap = 0; // CB_COLOR_INFO FORMAT, NUMBER_TYPE, COMP_SWAP
+        uint8_t bytes = 4, mask = 15;
+    };
+    Target targets[8]{};
+    uint32_t ntargets = 0, rop3 = 0xcc;
+    float blend_color[4]{};
+    // With ps_general the compiled pixel shader supplies its interface
+    // (PixelShader) and the VS exports vs_params parameters.
+    bool ps_general = false;
+    uint32_t ps_vgprs = 16, ps_input_ena = 2, col_format = 9, z_format = 0, db_shader = 0, shader_mask = 15;
+    uint32_t vs_params = 1, ps_params = 1, ps_input_cntl[32]{};
+    bool depth_test = true; // with a depth buffer
+    int32_t base_vertex = 0; // added to every index
+    uint32_t instances = 1;
+    bool restart = false;
+    uint32_t restart_index = ~0u;
 };
 
 // Emit native-endian PM4 after CLEAR_STATE, returning dword count or 0 on error.

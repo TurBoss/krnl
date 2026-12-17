@@ -102,12 +102,12 @@ struct Stream {
         // GS_VGPR_COMP_CNT and ES_VGPR_COMP_CNT 0: packed primitive and VertexID only.
         const uint32_t gs[] = {kMode | (3u << 25) | ((d.vs_vgprs - 1) / 8), user_sgprs(d.vs_user_count + 4)};
         pm4_set_sh_reg_seq(*this, 0xb228, gs, 2); // SPI_SHADER_PGM_RSRC1/2_GS
-        // Attribute ring V#: 32_32_32_32_FLOAT, one 16-byte parameter per
-        // vertex, 16-byte swizzle, 32-element index stride, unbounded.
+        // Attribute ring V#: 32_32_32_32_FLOAT, a 16-byte slot for each
+        // parameter of a vertex, 16-byte swizzle, 32-element index stride, unbounded.
         uint32_t user[8];
         for (uint32_t i = 0; i < 4; ++i) user[i] = d.vs_user[i];
         user[4] = static_cast<uint32_t>(d.attr_ring);
-        user[5] = static_cast<uint32_t>(d.attr_ring >> 32) | (16u << 16) | (3u << 30);
+        user[5] = static_cast<uint32_t>(d.attr_ring >> 32) | (16u * (d.vs_params ? d.vs_params : 1) << 16) | (3u << 30);
         user[6] = ~0u;
         user[7] = 0xfacu | (63u << 12) | (2u << 21);
         pm4_set_sh_reg_seq(*this, 0xb230, user, 8); // SPI_SHADER_USER_DATA_GS_0
@@ -130,40 +130,74 @@ struct Stream {
         sh(0xb01c, kAllCus | kWaveLimit | (uint32_t{gfx11} << 22)); // RSRC3_PS, GFX11 LDS_GROUP_SIZE
         sh(0xb0c0, 1 | (3u << 1)); // soft grouping, four requests per CU
         const uint32_t ps[] = {static_cast<uint32_t>(d.ps >> 8), static_cast<uint32_t>(d.ps >> 40),
-                               kMode | (3u << 25) | 1u, d.ps_user_count << 1};
+                               kMode | (3u << 25) | ((d.ps_vgprs - 1) / 8), d.ps_user_count << 1};
         pm4_set_sh_reg_seq(*this, 0xb020, ps, 4);
         if (d.ps_user_count) pm4_set_sh_reg_seq(*this, 0xb030, d.ps_user, d.ps_user_count);
 
-        ctx(0x286c4, 0); // SPI_VS_OUT_CONFIG, one parameter
-        ctx(0x28644, d.flat ? 1u << 10 : 0); // PARAM0, optionally FLAT_SHADE
-        ctx(0x286cc, 2); // SPI_PS_INPUT_ENA, PERSP_CENTER
-        ctx(0x286d0, 2); // SPI_PS_INPUT_ADDR
+        // VS_EXPORT_COUNT is the number of parameters minus one, at least one.
+        ctx(0x286c4, ((d.vs_params ? d.vs_params : 1) - 1) << 1); // SPI_VS_OUT_CONFIG
+        if (d.ps_general) {
+            if (d.ps_params) pm4_set_context_reg_seq(*this, 0x28644, d.ps_input_cntl, d.ps_params);
+        } else ctx(0x28644, d.flat ? 1u << 10 : 0); // PARAM0, optionally FLAT_SHADE
+        ctx(0x286cc, d.ps_input_ena); // SPI_PS_INPUT_ENA
+        ctx(0x286d0, d.ps_input_ena); // SPI_PS_INPUT_ADDR
         ctx(0x286d4, 1); // SPI_INTERP_CONTROL_0, permit flat shading
-        ctx(0x286d8, (1u << 15) | 1); // PS_W32_EN, NUM_INTERP
+        ctx(0x286d8, (1u << 15) | (d.ps_general ? d.ps_params : 1)); // PS_W32_EN, NUM_INTERP
         ctx(0x286e0, 0); // SPI_BARYC_CNTL, pixel center
         ctx(0x2870c, 4); // SPI_SHADER_POS_FORMAT, POS0 = 4COMP
-        ctx(0x28710, 0); // SPI_SHADER_Z_FORMAT
-        ctx(0x28714, 9); // SPI_SHADER_COL_FORMAT, MRT0 = 32_ABGR
+        ctx(0x28710, d.z_format); // SPI_SHADER_Z_FORMAT
+        ctx(0x28714, d.col_format); // SPI_SHADER_COL_FORMAT
         ctx(0x2881c, 0); // PA_CL_VS_OUT_CNTL
     }
 
+    // Single layer, uncompressed linear. On GFX10.3 the MIP0_WIDTH field
+    // supplies the custom pitch in pixels. CB_COLORn registers are 0x3c apart,
+    // the extended base, ATTRIB2 and ATTRIB3 arrays four bytes apart.
+    // GFX11 drops ENDIAN, CMASK and RESOURCE_LEVEL, and CB_COLORn_DCC_CONTROL
+    // becomes FDCC_CONTROL with the same uncompressed block size field.
+    void target(bool gfx11, uint32_t n, uint64_t mc, uint32_t pitch_px, uint32_t height, uint32_t info, uint32_t blend) {
+        ctx(0x28c60 + 0x3c * n, static_cast<uint32_t>(mc >> 8)); // CB_COLORn_BASE
+        ctx(0x28e40 + 4 * n, static_cast<uint32_t>(mc >> 40));
+        ctx(0x28c6c + 0x3c * n, 0); // CB_COLORn_VIEW
+        ctx(0x28c70 + 0x3c * n, info);
+        ctx(0x28c74 + 0x3c * n, 0); // CB_COLORn_ATTRIB, one sample
+        ctx(0x28c78 + 0x3c * n, 2u << 2); // DCC disabled
+        ctx(0x28ec0 + 4 * n, ((pitch_px - 1) << 14) | (height - 1));
+        ctx(0x28ee0 + 4 * n, gfx11 ? 1u << 24 : (1u << 24) | (1u << 26) | (1u << 27)); // 2D, CMASK aligned, level 1
+        ctx(0x28780 + 4 * n, blend); // CB_BLENDn_CONTROL
+    }
+
     void targets(const DrawState& d) {
-        // Single layer, uncompressed linear RGBA/BGRA. The MIP0_WIDTH field
-        // supplies the custom pitch in pixels. GFX11 drops ENDIAN, CMASK and
-        // RESOURCE_LEVEL, and 0x28c78 becomes CB_COLOR0_FDCC_CONTROL.
         const bool gfx11 = d.isa == Isa::kGfx11;
-        ctx(0x28c60, static_cast<uint32_t>(d.color >> 8)); // CB_COLOR0_BASE
-        ctx(0x28e40, static_cast<uint32_t>(d.color >> 40));
-        ctx(0x28c6c, 0); // CB_COLOR0_VIEW
-        ctx(0x28c70, (10u << (gfx11 ? 0 : 2)) | (uint32_t{d.bgra} << 11) | (1u << 15) | (1u << 17));
-        ctx(0x28c74, 0); // CB_COLOR0_ATTRIB, one sample
-        ctx(0x28c78, 2u << 2); // DCC disabled, 256 B uncompressed blocks
-        ctx(0x28ec0, ((d.pitch / 4 - 1) << 14) | (d.height - 1));
-        ctx(0x28ee0, gfx11 ? 1u << 24 : (1u << 24) | (1u << 26) | (1u << 27)); // 2D, CMASK aligned, resource level 1
-        ctx(0x28238, d.color_mask); // CB_TARGET_MASK
-        ctx(0x2823c, 15); // CB_SHADER_MASK
-        ctx(0x28780, 0); // CB_BLEND0_CONTROL
-        ctx(0x28808, (0xccu << 16) | (1u << 4) | 1); // copy, normal, no dual quad
+        if (d.ntargets) {
+            uint32_t mask = 0;
+            for (uint32_t n = 0; n < d.ntargets; ++n) {
+                const auto& t = d.targets[n];
+                if (!t.mc) {
+                    ctx(0x28c70 + 0x3c * n, 0); // FORMAT INVALID
+                    continue;
+                }
+                // Clamp normalized blending, bypass it for integers, round others (AMD register spec).
+                const bool norm = t.number <= 1 || t.number == 6, integer = t.number == 4 || t.number == 5;
+                const uint32_t info = (t.format << (gfx11 ? 0 : 2)) | (t.number << 8) | (t.swap << 11) |
+                                      (uint32_t{norm} << 15) | (uint32_t{integer} << 16) | (1u << 17) |
+                                      (uint32_t{!norm} << 18);
+                target(gfx11, n, t.mc, t.pitch / t.bytes, d.height, info, t.blend);
+                mask |= uint32_t{t.mask} << (4 * n);
+            }
+            for (uint32_t n = d.ntargets; n < 8; ++n) ctx(0x28c70 + 0x3c * n, 0);
+            ctx(0x28238, mask); // CB_TARGET_MASK
+            ctx(0x2823c, d.shader_mask); // CB_SHADER_MASK
+            uint32_t rgba[4];
+            for (uint32_t c = 0; c < 4; ++c) rgba[c] = bits(d.blend_color[c]);
+            pm4_set_context_reg_seq(*this, 0x28414, rgba, 4); // CB_BLEND_RED..ALPHA
+        } else {
+            const uint32_t info = (10u << (gfx11 ? 0 : 2)) | (uint32_t{d.bgra} << 11) | (1u << 15) | (1u << 17);
+            target(gfx11, 0, d.color, d.pitch / 4, d.height, info, 0);
+            ctx(0x28238, d.color_mask); // CB_TARGET_MASK
+            ctx(0x2823c, 15); // CB_SHADER_MASK
+        }
+        ctx(0x28808, (d.rop3 << 16) | (1u << 4) | 1); // ROP3, normal, no dual quad
         ctx(0x28750, 0xff); // SX_PS_DOWNCONVERT_CONTROL
 
         ctx(0x28000, 0); // DB_RENDER_CONTROL
@@ -181,9 +215,11 @@ struct Stream {
         ctx(0x28070, static_cast<uint32_t>(d.depth >> 40));
         ctx(0x28abc, 0); // DB_HTILE_SURFACE
         const uint32_t zfunc = static_cast<uint32_t>(d.depth_func);
-        ctx(0x28800, d.depth ? 2u | (uint32_t{d.depth_write} << 2) | (zfunc << 4) : 0);
+        ctx(0x28800, d.depth && d.depth_test ? 2u | (uint32_t{d.depth_write} << 2) | (zfunc << 4) : 0);
         ctx(0x28804, (3u << 16) | (1u << 20)); // DB_EQAA, single sample
-        ctx(0x2880c, (1u << 4) | (1u << 11) | (1u << 15)); // early Z, no alpha mask or dual quad
+        // Early Z unless the shader exports depth or discards: then late Z.
+        const bool late = d.db_shader & 0x41u;
+        ctx(0x2880c, d.db_shader | (late ? 1u : 0) << 4 | (1u << 11) | (1u << 15)); // no alpha mask or dual quad
     }
 
     void raster(const DrawState& d) {
@@ -249,8 +285,9 @@ struct Stream {
 
     void draw(uint32_t prim, const DrawState& d) {
         ucfg(0x30924, 0); // GE_MIN_VTX_INDX
-        ucfg(0x30928, 0); // GE_INDX_OFFSET
-        ucfg(0x3092c, 0); // GE_MULTI_PRIM_IB_RESET_EN
+        ucfg(0x30928, static_cast<uint32_t>(d.base_vertex)); // GE_INDX_OFFSET
+        ucfg(0x3092c, d.restart ? 1 : 0); // GE_MULTI_PRIM_IB_RESET_EN
+        if (d.restart) ctx(0x2840c, d.restart_index); // VGT_MULTI_PRIM_IB_RESET_INDX
         ucfg(0x30964, ~0u); // GE_MAX_VTX_INDX
         ucfg(0x30968, 0); // VGT_INSTANCE_BASE_ID
         if (d.isa == Isa::kGfx11) ucfg(0x3096c, kNggPrims | (kNggVerts << 9) | (kNggGroup << 21));
@@ -262,7 +299,7 @@ struct Stream {
         // fresh draw, including the instance packing field on GFX10.3.
         ucfg_index(0x3090c, 2, d.index_bytes == 4 ? 1 : 0); // VGT_INDEX_32 or VGT_INDEX_16
         (*this)(pm4_type3(kPm4NumInstances, 1));
-        (*this)(1);
+        (*this)(d.instances);
         if (d.index_bytes) {
             (*this)(pm4_type3(0x27, 5)); // DRAW_INDEX_2
             (*this)(d.vertices); // MAX_SIZE counts indices from INDEX_BASE
@@ -278,6 +315,22 @@ struct Stream {
     }
 };
 
+bool target_valid(uint64_t mc, uint32_t pitch, uint32_t bytes, uint32_t width, uint32_t height) {
+    return (bytes == 1 || bytes == 2 || bytes == 4 || bytes == 8 || bytes == 16) && pitch >= width * bytes &&
+           pitch <= kMaxDimension * bytes && !(pitch & 255) && !(mc & 255) && mc < kLimit &&
+           mc <= kLimit - uint64_t{pitch} * height;
+}
+
+bool targets_valid(const DrawState& d) {
+    if (d.ntargets > 8) return false;
+    if (!d.ntargets) return d.color && d.color_mask <= 15 && target_valid(d.color, d.pitch, 4, d.width, d.height);
+    for (uint32_t n = 0; n < d.ntargets; ++n) {
+        const auto& t = d.targets[n];
+        if (t.mc && (t.mask > 15 || !target_valid(t.mc, t.pitch, t.bytes, d.width, d.height))) return false;
+    }
+    return true;
+}
+
 } // namespace
 
 uint32_t emit_draw(uint32_t* words, uint32_t capacity, const DrawState& d) {
@@ -292,13 +345,13 @@ uint32_t emit_draw(uint32_t* words, uint32_t capacity, const DrawState& d) {
     if (!words || !prim || (d.isa != Isa::kGfx103 && !gfx11) || !d.width || !d.height ||
         !d.vs_vgprs || d.vs_vgprs > 256 || d.vs_user_count > 32 ||
         d.cull > abi::PipeCull::kFrontAndBack || (d.native_vs && !valid_viewport(d)) ||
-        d.width > kMaxDimension || d.height > kMaxDimension || d.pitch < d.width * 4 ||
-        d.pitch > kMaxDimension * 4 || (d.pitch & 255) || d.color_mask > 15 ||
+        d.width > kMaxDimension || d.height > kMaxDimension || !targets_valid(d) ||
         d.x0 >= d.x1 || d.y0 >= d.y1 || d.x1 > d.width || d.y1 > d.height ||
-        d.depth_func > abi::PipeCompare::kAlways || (d.ps_user_count && d.ps_user_count != 12) ||
-        !d.vs || !d.ps || !d.color || (d.depth & 65535) ||
-        ((d.vs | d.ps | d.color) & 255) || (d.vs | d.ps | d.depth) >= kLimit ||
-        d.color > kLimit - uint64_t{d.pitch} * d.height || d.depth > kLimit - depth_bytes(d.width, d.height)) return 0;
+        d.depth_func > abi::PipeCompare::kAlways || d.ps_user_count > 12 || !d.instances ||
+        !d.ps_vgprs || d.ps_vgprs > 256 || d.ps_params > 32 || d.vs_params > 32 ||
+        !d.vs || !d.ps || (d.depth & 65535) ||
+        ((d.vs | d.ps) & 255) || (d.vs | d.ps | d.depth) >= kLimit ||
+        d.depth > kLimit - depth_bytes(d.width, d.height)) return 0;
     Stream stream{words, capacity};
     stream.shaders(d);
     stream.targets(d);

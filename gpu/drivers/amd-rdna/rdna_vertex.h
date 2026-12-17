@@ -23,5 +23,10 @@ struct VertexShader {
 // the tables arrive in user SGPRs s[8:11] with the attribute ring V# in s[12:15],
 // and the varying goes to attribute ring slot 0 (isa::Encoder::ngg_begin).
 bool compile_vertex(Isa target, const gpu::pipe::State& st, uint32_t fs_input, VertexShader& out);
+// General form: PARAMn (attribute ring slot n) carries the VS output linked to
+// FS input fs_inputs[n]. Slots the VS does not write hold undefined values;
+// program SPI_PS_INPUT_CNTL DEFAULT_VAL for them.
+bool compile_vertex(Isa target, const gpu::pipe::State& st, const uint8_t* fs_inputs, uint32_t count,
+                    VertexShader& out);
 
 } // namespace fb::rdna
