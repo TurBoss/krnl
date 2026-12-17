@@ -498,6 +498,7 @@ Shadow* tiled_newer(Device& d, uint64_t vram, uint32_t pitch, uint32_t bytes);
 bool vram_reclaim(Device& d); // gives a surface copy's memory back to gpu-srv
 void shadows_free(Device& d, const gpu::pipe::Mem& m);                // the linear range no longer exists
 void shadows_gpu_wrote(Device& d, const gpu::pipe::Mem& m);           // linear range written by the GPU
+void stencil_wrote(Device& d, const gpu::pipe::Mem& m);               // in the driver's layout, also by draws
 bool before_gpu_read(Device& d, const gpu::pipe::Mem& m);             // linear range read by the GPU next
 bool before_gpu_write(Device& d, const gpu::pipe::Mem& m);            // ... written next (partially)
 bool before_cpu_access(Device& d, const gpu::pipe::Mem& m, bool write);
@@ -513,6 +514,10 @@ inline bool same_image(const gpu::pipe::Surface& a, const gpu::pipe::Surface& b)
 uint64_t native_size(const Device& d, const gpu::pipe::Texture& t); // 0: linear
 gpu::pipe::Texture native_texture(const gpu::pipe::Surface& s); // all of the texture that s is an image of
 bool native_tex_surface(const Device& d, const gpu::pipe::Texture& t, HwSurf& out); // completes tex_surface()
+// The sampler reads no W tiles: a copy of the stencil in Y tiles at gtt, which takes r8_bytes(), and its surface for tex_surface()
+uint64_t native_r8_bytes(const Device& d, const gpu::pipe::Texture& t);
+bool native_r8_copy(Device& d, const gpu::pipe::Texture& t, uint64_t gtt);
+bool native_r8_surface(const Device& d, const gpu::pipe::Texture& t, uint64_t gtt, HwSurf& out);
 // Level and layers of s as render target, depth or stencil buffer, or for reads of that level
 bool native_surface(const Device& d, const gpu::pipe::Surface& s, ShadowKind kind, HwSurf& out);
 bool native_source(const Device& d, const gpu::pipe::Surface& s, HwSurf& out); // colour to sample: a slice of a 3D texture is 2D
@@ -549,6 +554,9 @@ bool emit_hiz(Device& d, Batch& b, const HwSurf& depth, HizOp op, const HwSurf* 
 // render_ms.cc: multisampled surfaces, which only exist in the driver's layout
 uint64_t ms_tex_size(const Device& d, const gpu::pipe::Texture& t); // 0: not multisampled or unsupported
 bool ms_tex_surface(const Device& d, const gpu::pipe::Texture& t, HwSurf& out); // completes tex_surface()
+uint64_t ms_r8_bytes(const Device& d, const gpu::pipe::Texture& t); // as native_r8_bytes() and so on
+bool ms_r8_copy(Device& d, const gpu::pipe::Texture& t, uint64_t gtt);
+bool ms_r8_surface(const Device& d, const gpu::pipe::Texture& t, uint64_t gtt, HwSurf& out);
 bool ms_target(const Device& d, const gpu::pipe::Surface& s, ShadowKind kind, HwSurf& out);
 bool ms_clear_color(Device& d, const gpu::pipe::Surface& s, const gpu::pipe::Rect& r, const uint32_t c[4], uint8_t mask);
 bool blit_region(Device& d, const gpu::pipe::Surface& dst, const gpu::pipe::Surface& src, const gpu::pipe::Blit& b);

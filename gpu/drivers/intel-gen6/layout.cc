@@ -14,7 +14,7 @@ namespace {
 
 namespace P = gpu::pipe;
 
-constexpr uint32_t kAlign = 4, kStencilAlign = 8;
+constexpr uint32_t kAlign = 4, kStencilAlign = 8, kHizAlign = 8;
 
 uint32_t align(uint32_t v, uint32_t a) { return (v + a - 1) / a * a; }
 uint32_t block(const P::Texture& t) { return P::fmt_info(t.fmt).compressed ? 4 : 1; }
@@ -27,6 +27,8 @@ bool is_3d(const P::Texture& t) { return t.target == abi::PipeTexTarget::k3D; }
 uint32_t full_rows(const Device& d, uint32_t height, uint32_t a) {
     return align(height, a) + align(minify(height, 1), a) + (d.snb() ? 11 : 12) * a;
 }
+
+uint32_t hiz_pitch(const P::Texture& t) { return align(align(t.width, 16), 128); }
 
 // Level l of a 3D texture has 2^l slices beside each other
 uint32_t slice_rows(const P::Texture& t, uint32_t l) { return (minify(t.depth, l) + (1u << l) - 1) >> l; }
@@ -119,9 +121,24 @@ TexPos native_pos(const Device&, const P::Texture& t, const TexLayout& y, uint32
     return p;
 }
 
-uint64_t hiz_size(const Device&, const P::Texture&) { return 0; }
-bool hiz_place(const Device&, const P::Texture&, uint32_t, HizSurf&) { return false; }
-bool emit_hiz(Device&, Batch&, const HwSurf&, HizOp, const HwSurf*, uint8_t, bool) { return false; }
+// Hierarchical depth of Haswell: 16 bytes for 8 x 4 pixels in Y tiles. The hardware derives everything from the depth buffer.
+// Haswell PRM, "Hierarchical Depth Buffer": the distance of layers is that of depth with an alignment of 8, halved.
+uint64_t hiz_size(const Device& d, const P::Texture& t) {
+    if (d.snb() || is_3d(t)) return 0;
+    const uint64_t rows = align(full_rows(d, t.height, kHizAlign) * layer_count(t) / 2, kHizAlign);
+    return (rows + 31) / 32 * 32 * hiz_pitch(t);
+}
+
+// Operations cover whole blocks of 8 x 4 pixels. For level 0 the depth buffer is enlarged to them, which must not move its
+// layers; smaller levels have to consist of such blocks (crocus has the same rule).
+bool hiz_place(const Device& d, const P::Texture& t, uint32_t level, HizSurf& out) {
+    const uint32_t w = minify(t.width, level), h = minify(t.height, level), tall = align(h, 4);
+    if (level ? w % 8 || h % 4 : layer_count(t) > 1 && (full_rows(d, tall, kAlign) != full_rows(d, h, kAlign) ||
+                                                       full_rows(d, tall, kHizAlign) != full_rows(d, h, kHizAlign)))
+        return false;
+    out.pitch = hiz_pitch(t), out.qpitch = full_rows(d, t.height, kHizAlign);
+    return true;
+}
 
 // Depth and stencil buffers with several layers always have room for a second level.
 uint32_t target_rows(const Device& d, ShadowKind kind, uint32_t height) {

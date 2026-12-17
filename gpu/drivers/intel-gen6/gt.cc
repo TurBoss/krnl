@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "gen6.h"
+#include "drivers/intel-common/render.h"
 #include "regs.h"
 
 #include "core/i2c.h"
@@ -63,7 +64,7 @@ bool set_hook(FbDev* self, const char* key, size_t len, uint32_t value) {
     if (is("plane_tiled")) return !value && d.disp.crc && show_untiled(d);
     if (is("watermarks")) return watermarks(d, value != 0), true;
     if (is("clock_floor")) return clock_floor(d, value != 0), true;
-    return false;
+    return render_set(d, key, len, value);
 }
 
 void sleep(Device& d) {
