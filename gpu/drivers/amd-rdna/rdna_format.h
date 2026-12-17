@@ -28,6 +28,9 @@ bool image_descriptor(Isa isa, const gpu::pipe::Texture& t, uint64_t mc, ImageVi
 // Byte offset of t's base level and whether a single-level linear view can represent it.
 bool image_view(const gpu::pipe::Texture& t, uint64_t& offset, uint64_t& bytes, const char*& why);
 bool sampler_descriptor(Isa isa, const gpu::pipe::TexBinding& b, uint32_t out[4], const char*& why);
+// Typed V# of a vertex buffer: elements of fmt stride bytes apart from mc, bytes in total. The hardware converts
+// the format, bounds the record index and supplies (0, 0, 0, 1) for absent components.
+bool vertex_descriptor(Isa isa, abi::PipeFmt fmt, uint32_t stride, uint64_t mc, uint64_t bytes, uint32_t out[4], const char*& why);
 
 // CB_BLENDn_CONTROL, or why the state is not representable
 bool blend_control(const gpu::pipe::Blend& b, uint32_t& out, const char*& why);

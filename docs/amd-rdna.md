@@ -242,7 +242,16 @@ the render arena: the input table ends with the dword gl_VertexID adds.
 InstanceID counts from zero in VGPR3 of the GFX10.x VS (VGPR_COMP_CNT 3) and
 VGPR8 of the GFX11 NGG stage (ES_VGPR_COMP_CNT 3), as radv lays them out;
 `DrawState::instance_id` selects it and `isa::instance_vgpr` names it.
-Descriptors start at the draw's first record. Indices with a negative base
+Bound attributes are fetched with BUFFER_LOAD_FORMAT_XYZW by record index
+(IDXEN) from a typed V# (`vertex_descriptor`): STRIDE, the buffer FORMAT
+and DST_SEL convert normalized, scaled, integer, half and packed formats and
+supply (0, 0, 0, 1), and OOB_SELECT_STRUCTURED bounds the index by whole
+elements. Per-vertex descriptors start at the draw's first record,
+instance rate ones at the base instance; the VS divides the instance index
+by the divisor (shift, or a round-up multiply). Components must be aligned
+to their size, packed formats to 4 bytes, strides below 16384. Unbound
+inputs read their current value raw. The VS variant key holds only which
+inputs are bound and their divisors. Indices with a negative base
 vertex or 8 bits are rewritten in the driver. Formats, T#, S#, blend and
 ROP3 encodings are in [rdna_format.cc](../gpu/drivers/amd-rdna/rdna_format.cc),
 from AMD's register database for both generations.
@@ -288,9 +297,7 @@ A passing suite alone cannot show which stage moved to the GPU.
    descriptors and exports in the graphics backend. Add paired GLSL and
    SPIR-V cases and compare readback with the interpreter. Exercise
    `glsl_perspective_uv` and `glsl_bilinear_center` when changing sampling.
-3. **Expand vertex and render state coverage.** Add normalized attribute
-   conversion, instance divisors and primitive restart independently.
-   Compare indexed and sequential draws, including negative base vertices.
+3. **Expand vertex and render state coverage.** Compare indexed and sequential draws, including negative base vertices.
    Blending, stencil, multisampling and query accounting still need native
    implementations. Check `depth_stencil_visibility` after changing depth
    ownership. Test Z24 ties and masked clears across a 128-pixel tile edge.

@@ -59,6 +59,12 @@ struct Encoder {
         word((gfx11() ? 0xd72c0000u : 0xd5690000u) | dst);
         word(v(b) << 9 | a);
     }
+    void mul_hi_imm(uint32_t dst, uint32_t bits, uint32_t b) { // V_MUL_HI_U32 dst, bits, vb
+        const uint32_t a = selector(bits);
+        word((gfx11() ? 0xd72d0000u : 0xd56a0000u) | dst);
+        word(v(b) << 9 | a);
+        if (a == kLit) word(bits);
+    }
     void scale(uint32_t dst, uint32_t mask_dst, uint32_t value, uint32_t den, uint32_t num) {
         word((gfx11() ? 0xd6fc0000u : 0xd56d0000u) | mask_dst << 8 | dst); // V_DIV_SCALE_F32
         word(v(value) | v(den) << 9 | v(num) << 18);

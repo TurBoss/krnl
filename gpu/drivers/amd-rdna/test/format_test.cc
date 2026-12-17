@@ -89,6 +89,30 @@ void images() {
     assert(v.offset == 256 * 6 * 3 && v.bytes == 256 * 3 * 2 + 256 * 2 + 80 && (v.words[4] & 0x1fff) == 2);
 }
 
+void vertices() {
+    uint32_t w[4];
+    const char* why = nullptr;
+    // Typed V#: STRIDE, NUM_RECORDS in records, the buffer FORMAT and DST_SEL, OOB_SELECT_STRUCTURED.
+    assert(vertex_descriptor(Isa::kGfx11, F::kR8G8B8A8Unorm, 20, kMc, 100, w, why));
+    assert(w[0] == 0x12345600 && w[1] == (0x17a5u | 20u << 16) && w[2] == 5 && w[3] == (0xfacu | 42u << 12 | 1u << 28));
+    assert(vertex_descriptor(Isa::kGfx103, F::kR32G32B32Float, 12, kMc, 36, w, why));
+    assert(w[2] == 3 && w[3] == (0x3acu | 74u << 12 | 1u << 24 | 1u << 28));
+    assert(vertex_descriptor(Isa::kGfx11, F::kR32G32B32Uint, 12, kMc, 35, w, why) && w[2] == 2 && (w[3] >> 12 & 63) == 58);
+    assert(vertex_descriptor(Isa::kGfx11, F::kR16G16Sscaled, 4, kMc, 4, w, why) && w[2] == 1 && (w[3] & 0x3f000) == 26u << 12);
+    assert(vertex_descriptor(Isa::kGfx101, F::kR8G8B8A8Uscaled, 4, kMc, 3, w, why) && !w[2] && (w[3] >> 12 & 127) == 58);
+    assert(vertex_descriptor(Isa::kGfx11, F::kR16G16B16A16Sscaled, 8, kMc, 8, w, why) && (w[3] >> 12 & 63) == 54);
+    // One element for every vertex
+    assert(vertex_descriptor(Isa::kGfx11, F::kR32G32B32A32Float, 0, kMc, 16, w, why) && w[2] == ~0u);
+    assert(vertex_descriptor(Isa::kGfx11, F::kR32G32B32A32Float, 0, kMc, 8, w, why) && !w[2]);
+    // Components at their size, packed formats at 4 bytes
+    assert(!vertex_descriptor(Isa::kGfx11, F::kR32Float, 4, kMc + 2, 64, w, why) && !__builtin_strcmp(why, "vertex alignment"));
+    assert(!vertex_descriptor(Isa::kGfx11, F::kR32Float, 6, kMc, 64, w, why));
+    assert(vertex_descriptor(Isa::kGfx11, F::kR16G16Float, 6, kMc + 2, 64, w, why));
+    assert(!vertex_descriptor(Isa::kGfx11, F::kR11G11B10Float, 6, kMc, 64, w, why));
+    assert(!vertex_descriptor(Isa::kGfx11, F::kR8G8B8A8Unorm, 16384, kMc, 1 << 20, w, why) && !__builtin_strcmp(why, "vertex stride"));
+    assert(!vertex_descriptor(Isa::kGfx11, F::kR8G8B8A8Srgb, 4, kMc, 64, w, why) && !__builtin_strcmp(why, "vertex format"));
+}
+
 void samplers() {
     P::TexBinding b;
     b.tex.fmt = F::kR8G8B8A8Unorm;
@@ -151,6 +175,7 @@ void blending() {
 int main() {
     formats();
     images();
+    vertices();
     samplers();
     blending();
     std::puts("format tests passed");

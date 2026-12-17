@@ -74,22 +74,22 @@ const PsVariant* pixel_variant(Device& d, Program& p, const PixelKey& key, const
     return v;
 }
 
-// The VS depends on the linked FS inputs, the fetch formats and strides and
-// the raster flags compile_vertex reads, never on addresses or values.
+// The VS depends on the linked FS inputs, which inputs are bound and their
+// instance divisors, and the raster flags compile_vertex reads; formats and
+// strides are in the descriptors.
 bool vertex_key(const P::State& st, const PixelShader& ps, gpu::Vec<uint32_t>& key) {
     const auto& fs = *st.fs_ir;
     bool ok = key.push(static_cast<uint32_t>(ps.params.size())) && key.push(st.rs.flags & abi::kPipeRsTwoSide) &&
               key.push(st.rs.clip_mask);
     for (uint8_t p : ps.params) ok &= key.push(uint32_t{static_cast<uint8_t>(fs.inputs[p].sem)} << 8 | fs.inputs[p].index);
     for (const auto& in : st.vs_ir->inputs) {
-        uint32_t w = static_cast<uint32_t>(in.sem) << 28, stride = 0, div = 0;
+        uint32_t w = static_cast<uint32_t>(in.sem) << 28, div = 0;
         for (uint32_t a = 0; a < st.nattrib && in.sem == S::Sem::kGeneric; ++a) {
             const auto& at = st.attrib[a];
             if (at.location != in.index || at.slot >= P::kMaxVertexBuffers) continue;
-            w = 1u | static_cast<uint32_t>(at.fmt) << 8 | (at.offset & 3u) << 24 | (w & 0xf0000000u);
-            stride = st.vb[at.slot].stride, div = st.vb[at.slot].divisor;
+            w |= 1u, div = st.vb[at.slot].divisor;
         }
-        ok &= key.push(w) && key.push(stride) && key.push(div);
+        ok &= key.push(w) && key.push(div);
     }
     return ok;
 }
@@ -256,13 +256,15 @@ const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& 
         const uint32_t last = b.tex.max_level < b.tex.levels - 1 ? b.tex.max_level : b.tex.levels - 1;
         if (last > b.tex.base_level && b.samp.mip != abi::PipeMipFilter::kNone) return "mipmapped texture";
     }
-    // Vertex buffers in VRAM, offsets the descriptors can rebase.
+    // Vertex buffers in VRAM, formats, strides and alignment the typed V# takes.
     for (uint32_t a = 0; a < st.nattrib; ++a) {
         const auto& at = st.attrib[a];
         if (at.slot >= P::kMaxVertexBuffers) return "vertex buffer";
         const auto& vb = st.vb[at.slot];
-        if (vb.divisor) return "instance divisor";
         if (!in_vram(d, vb.mem)) return "vertex buffer memory";
+        uint32_t w[4];
+        const char* why = nullptr;
+        if (!vertex_descriptor(d.isa, at.fmt, vb.stride, vram_mc(d, vb.mem.vram) + at.offset, vb.mem.size, w, why)) return why;
     }
     if (draw.indexed && (!in_vram(d, st.ib.mem) || !st.ib.index_bytes)) return "index buffer memory";
     for (uint32_t s = 0; s < 2; ++s) {
@@ -317,8 +319,9 @@ bool constants(Frame& f, const P::State& st, uint32_t stage, const S::Module& ir
 }
 
 // Vertex input table. Descriptors start at the draw's first record, so the
-// hardware vertex index counts from it (sequential first or base vertex).
-bool inputs(Frame& f, const P::State& st, int64_t base, uint64_t& table) {
+// hardware vertex index counts from it (sequential first or base vertex), and
+// instance rate ones at the base instance.
+bool inputs(Frame& f, const P::State& st, const P::Draw& draw, int64_t base, uint64_t& table) {
     const auto& ir = *st.vs_ir;
     const uint32_t n = static_cast<uint32_t>(ir.inputs.size());
     auto* t = f.alloc(16 * n + 16, table);
@@ -334,11 +337,14 @@ bool inputs(Frame& f, const P::State& st, int64_t base, uint64_t& table) {
         uint64_t mc;
         if (attr) {
             const auto& vb = st.vb[attr->slot];
-            const int64_t start = base * vb.stride + attr->offset;
+            const int64_t start = (vb.divisor ? int64_t{draw.base_instance} : base) * vb.stride + attr->offset;
             if (start < 0) return false;
             const uint64_t at = static_cast<uint64_t>(start);
             const uint64_t span = at < vb.mem.size ? vb.mem.size - at : 0;
-            raw_descriptor(f.d.isa, t + 16 * i, vram_mc(f.d, vb.mem.vram) + at, span);
+            uint32_t w[4];
+            const char* why;
+            if (!vertex_descriptor(f.d.isa, attr->fmt, vb.stride, vram_mc(f.d, vb.mem.vram) + at, span, w, why)) return false;
+            for (uint32_t j = 0; j < 4; ++j) abi::wr_le32(t + 16 * i + 4 * j, w[j]);
         } else {
             auto* dst = f.alloc(16, mc, 16);
             if (!dst || io.index >= P::kMaxAttribs) return false;
@@ -467,7 +473,7 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
     s.vs = vs->mc, s.ps = ps->mc;
     int64_t base;
     uint64_t in_table, vs_cb, ps_cb, img;
-    if (!indices(f, st, draw, s, base) || !inputs(f, st, base, in_table) ||
+    if (!indices(f, st, draw, s, base) || !inputs(f, st, draw, base, in_table) ||
         !constants(f, st, 0, *st.vs_ir, vs_cb) || !constants(f, st, 1, *st.fs_ir, ps_cb) || !images(f, st, img)) {
         self->pipe_reason = "draw memory";
         return false;

@@ -42,11 +42,31 @@ struct Compiler : Encoder {
     uint32_t vs_output(uint32_t i) const { return vs_input(static_cast<uint32_t>(ir.inputs.size()) + i); }
     uint32_t tex_ops() const { return vs_output(static_cast<uint32_t>(ir.outputs.size())); }
 
-    // One raw attribute descriptor for each declared input. The caller
-    // validates the index and vertex buffer extents. Expand absent
-    // components to (0,0,0,1) as in the shared vertex fetch path.
+    // Record of an instance rate attribute: the instance index / divisor in Addr.
+    uint32_t instance_record(uint32_t divisor) {
+        instance_id = true;
+        const uint32_t x = instance_vgpr(gfx11());
+        if (divisor == 1) return x;
+        uint32_t l = 0;
+        while ((1ull << l) < divisor) ++l;
+        if (!(divisor & (divisor - 1))) {
+            v2_imm(UShr, Addr, l, x);
+            return Addr;
+        }
+        // Round-up multiply: q = (t + ((x - t) >> 1)) >> (l - 1), t = mulhi(x, m)
+        const auto m = static_cast<uint32_t>(((1ull << 32) * ((1ull << l) - divisor)) / divisor + 1);
+        mul_hi_imm(T, m, x);
+        v2(ISub, Addr, v(x), T);
+        v2_imm(UShr, Addr, 1, Addr);
+        v2(IAdd, Addr, v(T), Addr);
+        if (l > 1) v2_imm(UShr, Addr, l - 1, Addr);
+        return Addr;
+    }
+
+    // One typed V# per bound input (vertex_descriptor): the hardware converts the
+    // format and supplies (0,0,0,1) for absent components. An unbound input is a
+    // raw current value.
     bool fetch_inputs(const gpu::pipe::State& st) {
-        using F = abi::PipeFmt;
         for (uint32_t i = 0; i < ir.inputs.size(); ++i) {
             const auto& in = ir.inputs[i];
             const uint32_t dst = vs_input(i);
@@ -66,38 +86,24 @@ struct Compiler : Encoder {
                 continue;
             }
             if (in.sem != S::Sem::kGeneric || in.index >= gpu::pipe::kMaxAttribs) return fail("vertex input semantic");
-            uint32_t stride = 0, count = 4; // unbound input is a single current value
-            for (uint32_t a = 0; a < st.nattrib; ++a) {
-                const auto& attr = st.attrib[a];
-                if (attr.location != in.index) continue;
-                if (attr.slot >= gpu::pipe::kMaxVertexBuffers) return fail("vertex buffer");
-                const auto& vb = st.vb[attr.slot];
-                if (vb.divisor) return fail("instance divisor");
-                if ((attr.offset | vb.stride) & 3u) return fail("vertex alignment");
-                stride = vb.stride;
-                switch (attr.fmt) {
-                case F::kR32Float: count = 1; break;
-                case F::kR32G32Float: count = 2; break;
-                case F::kR32G32B32Float: count = 3; break;
-                case F::kR32G32B32A32Float: count = 4; break;
-                default: return fail("vertex format");
-                }
-            }
+            const gpu::pipe::Attrib* attr = nullptr;
+            for (uint32_t a = 0; a < st.nattrib; ++a)
+                if (st.attrib[a].location == in.index) attr = &st.attrib[a];
+            if (attr && attr->slot >= gpu::pipe::kMaxVertexBuffers) return fail("vertex buffer");
+            const uint32_t divisor = attr ? st.vb[attr->slot].divisor : 0;
+            const uint32_t record = divisor ? instance_record(divisor) : 0;
             descriptor(false, i);
-            imm(Addr, stride);
-            if (stride) {
-                // Raw V# bounds check the byte offset. Keep a large vertex
-                // ID from wrapping the multiply back into a valid record.
-                mul_lo(Addr, v(Addr), 0);
-                cmp_imm(UGe, (UINT32_MAX - 15) / stride, 0);
-                v2_imm(Select, Addr, 0xfffffff0u, Addr);
+            if (attr) {
+                // BUFFER_LOAD_FORMAT_XYZW IDXEN, GLC, DLC
+                word(gfx11() ? 0xe00c6000u : 0xe00ce000u);
+                word((gfx11() ? 0x80830000u : 0x80030000u) | dst << 8 | record); // s[12:15], SOFFSET = 0
+            } else {
+                imm(Addr, 0);
+                // BUFFER_LOAD_DWORDX4 / B128 OFFEN, GLC, DLC
+                word(gfx11() ? 0xe05c6000u : 0xe038d000u);
+                word((gfx11() ? 0x80430000u : 0x80030000u) | dst << 8 | Addr);
             }
-            constexpr uint32_t ops[] = {12, 13, 15, 14}; // BUFFER_LOAD_DWORD, X2, X3, X4
-            if (gfx11()) word(0xe0006000u | (19u + count) << 18); // BUFFER_LOAD_B32..B128 OFFEN, GLC, DLC
-            else word(0xe000d000u | ops[count - 1] << 18);
-            word((gfx11() ? 0x80430000u : 0x80030000u) | dst << 8 | Addr); // s[12:15], SOFFSET = 0
             wait_vm();
-            for (uint32_t c = count; c < 4; ++c) imm(dst + c, c == 3 ? 0x3f800000 : 0);
         }
         return ok;
     }

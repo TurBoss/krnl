@@ -77,6 +77,13 @@ constexpr FormatInfo kFormats[] = {
     {F::kBc6hSfloat, 180, 120, 0, 0, 0, 0x3ac}, // BC6_SFLOAT
     {F::kBc7Unorm, 181, 121, 0, 0, 0, 0xfac}, // BC7_UNORM
     {F::kBc7Srgb, 182, 122, 0, 0, 0, 0xfac}, // BC7_SRGB
+    // Vertex buffer only
+    {F::kR32G32B32Float, 74, 60, 0, 7, 0, 0x3ac}, // 32_32_32_FLOAT
+    {F::kR32G32B32Uint, 72, 58, 0, 4, 0, 0x3ac}, // 32_32_32_UINT
+    {F::kR32G32B32Sint, 73, 59, 0, 5, 0, 0x3ac}, // 32_32_32_SINT
+    {F::kR8G8B8A8Uscaled, 58, 44, 0, 2, 0, 0xfac}, // 8_8_8_8_USCALED
+    {F::kR16G16Sscaled, 26, 26, 0, 3, 0, 0x22c}, // 16_16_SSCALED
+    {F::kR16G16B16A16Sscaled, 68, 54, 0, 3, 0, 0xfac}, // 16_16_16_16_SSCALED
 };
 
 uint32_t mip(uint32_t v, uint32_t l) { return l < 32 && (v >> l) ? v >> l : 1; }
@@ -120,6 +127,30 @@ const FormatInfo* format_info(abi::PipeFmt fmt) {
     for (const auto& f : kFormats)
         if (f.fmt == fmt) return &f;
     return nullptr;
+}
+
+bool vertex_descriptor(Isa isa, abi::PipeFmt fmt, uint32_t stride, uint64_t mc, uint64_t bytes, uint32_t out[4], const char*& why) {
+    const FormatInfo* f = format_info(fmt);
+    const P::FmtInfo& fi = P::fmt_info(fmt);
+    why = nullptr;
+    if (!f || !P::fmt_is_vertex(fmt) || f->number == 6) why = "vertex format";
+    else if (stride > 16383) why = "vertex stride";
+    if (why) return false;
+    // Components at their own size; packed formats as a whole dword.
+    const bool packed = fmt == F::kR10G10B10A2Unorm || fmt == F::kR10G10B10A2Uint || fmt == F::kR11G11B10Float;
+    const uint32_t chan = packed ? 4 : fi.bytes / fi.comps;
+    if ((mc | stride) % chan) {
+        why = "vertex alignment";
+        return false;
+    }
+    // NUM_RECORDS counts whole elements; with STRIDE 0 every index reads the first one.
+    uint64_t records = bytes < fi.bytes ? 0 : stride ? (bytes - fi.bytes) / stride + 1 : UINT32_MAX;
+    if (records > UINT32_MAX) records = UINT32_MAX;
+    out[0] = static_cast<uint32_t>(mc);
+    out[1] = static_cast<uint32_t>(mc >> 32 & 0xffff) | stride << 16;
+    out[2] = static_cast<uint32_t>(records);
+    out[3] = f->sel | img_format(isa, *f) << 12 | (isa == Isa::kGfx11 ? 0 : 1u << 24) | 1u << 28; // OOB_SELECT_STRUCTURED
+    return true;
 }
 
 bool image_view(const P::Texture& t, uint64_t& offset, uint64_t& bytes, const char*& why) {

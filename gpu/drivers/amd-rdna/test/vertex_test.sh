@@ -21,22 +21,19 @@ from llvm_roundtrip import disassemble
 mc = os.getenv("LLVM_MC") or shutil.which("llvm-mc") or "llvm-mc-19"
 code = subprocess.check_output([sys.argv[1]], text=True)
 shaders = code.split("end\n")
-assert len(shaders) == 10 and not shaders[-1]
+assert len(shaders) == 13 and not shaders[-1]
 for i, cpu in enumerate(("gfx1010", "gfx1032", "gfx1102")):
-    program, general, vertex_id = shaders[3 * i], shaders[3 * i + 1], shaders[3 * i + 2]
+    program, general, vertex_id, instanced = shaders[4 * i:4 * i + 4]
     dis = disassemble(mc, cpu, program)
     # LLVM releases differ in the comma after an export target.
     ops = [re.sub(r"^(exp \w+),", r"\1", " ".join(line.split(";")[0].split()))
            for line in dis.splitlines() if "encoding:" in line]
     gfx11 = cpu == "gfx1102"
-    assert ops.count("v_mul_lo_u32 v11, v11, v0") == 2
-    assert sum(op.startswith("v_cmp_ge_u32") and op.endswith(", v0") for op in ops) == 2
-    assert ops.count("v_cndmask_b32_e32 v11, -16, v11, vcc_lo") == 2
-    load = "buffer_load_b{} v[{}], v11, s[12:15], 0 offen glc dlc" if gfx11 else \
-           "buffer_load_dwordx{} v[{}], v11, s[12:15], 0 offen glc dlc"
-    for width, regs in (("96" if gfx11 else "3", "20:22"), ("64" if gfx11 else "2", "24:25"),
-                        ("128" if gfx11 else "4", "28:31")):
-        assert load.format(width, regs) in ops, (width, regs)
+    # Bound attributes: typed loads by record, the format converts; the current value is raw.
+    assert not any(op.startswith(("v_mul_lo_u32", "v_cmp_ge_u32")) for op in ops)
+    for regs in ("20:23", "24:27"):
+        assert "buffer_load_format_xyzw v[%s], v0, s[12:15], 0 idxen glc dlc" % regs in ops, (regs, ops)
+    assert ("buffer_load_b128" if gfx11 else "buffer_load_dwordx4") + " v[28:31], v11, s[12:15], 0 offen glc dlc" in ops
     smem = "s_load_b128" if gfx11 else "s_load_dwordx4"
     assert ops.count(smem + " s[12:15], s[2:3], 0x30") == 1
     if gfx11:
@@ -66,5 +63,16 @@ for i, cpu in enumerate(("gfx1010", "gfx1032", "gfx1102")):
     assert ops[ops.index(load) + 2] == "v_add_nc_u32_e32 v20, s12, v0", ops
     for c in range(4):
         assert "v_mov_b32_e32 v%d, v%d" % (24 + c, 8 if gfx11 else 3) in ops, ops
+    ops = [" ".join(line.split(";")[0].split())
+           for line in disassemble(mc, cpu, instanced).splitlines() if "encoding:" in line]
+    iv = "v8" if gfx11 else "v3"
+    load = "buffer_load_format_xyzw v[{}], {}, s[12:15], 0 idxen glc dlc"
+    assert load.format("20:23", iv) in ops, ops
+    assert "v_lshrrev_b32_e32 v11, 2, " + iv in ops and load.format("24:27", "v11") in ops, ops
+    # by 3: q = (t + ((x - t) >> 1)) >> 1 with t = mulhi(x, 0x55555556)
+    at = ops.index("v_mul_hi_u32 v10, 0x55555556, " + iv)
+    assert ops[at + 1:at + 5] == ["v_sub_nc_u32_e32 v11, %s, v10" % iv, "v_lshrrev_b32_e32 v11, 1, v11",
+                                  "v_add_nc_u32_e32 v11, v10, v11", "v_lshrrev_b32_e32 v11, 1, v11"], ops[at:at + 6]
+    assert load.format("28:31", "v11") in ops[at + 5:], ops[at:]
     print(cpu + ": vertex shader ABI and LLVM round-trip passed")
 PY
