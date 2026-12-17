@@ -123,7 +123,11 @@ atomics, workgroup memory and ALU lowering. The shader ABI is in `rdna_cg.h`.
 GC 10.1 and 10.3 maps, and a GC 11 map built from the bases in the IP
 discovery table (`rdna_discovery.cc`). The queue code has GFX10.1, GFX10.3
 and GFX11 resource allocation variants. RDNA1 has host compiler coverage
-only. Adding a chip requires independent verification of its firmware
+only. On GFX11 the vertex stage is an NGG passthrough primitive shader
+(`isa::Encoder::ngg_begin`): it exports the primitive and position and
+stores the varying to the attribute ring. Pixel shaders interpolate with
+LDS_PARAM_LOAD and V_INTERP_P10/P2_F32 in whole quads. The GFX11 depth
+equations come from AMD's addrlib (`Gfx11Lib`, SW_64KB_Z_X). Adding a chip requires independent verification of its firmware
 sequence, address layout, doorbells, queue and resource descriptors before
 enabling its PCI ID.
 
@@ -172,8 +176,8 @@ reports 52 failures (error 502) until the GFX11 graphics ring and NGG draws exis
    ownership, timeouts, fence rollover, staging, aliasing, depth tile addresses,
    PM4 draw packets, shader selection and texture descriptors.
    LLVM independently disassembles and reassembles the shaders for gfx1010,
-   gfx1032 and gfx1100 for compute, and gfx1010 and gfx1032 for vertex
-   shaders. A small decoder checks selected wave results.
+   gfx1032 and gfx1100 for compute, and gfx1010, gfx1032 and gfx1102 for
+   vertex and pixel shaders. A small decoder checks selected wave results.
 2. Build the server, the test clients and the system image. Check the
    software path without firmware before the first firmware startup.
 3. Check the PCI identity and scanout, then the firmware, queue and shader

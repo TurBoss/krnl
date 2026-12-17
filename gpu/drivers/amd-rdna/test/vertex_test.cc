@@ -43,11 +43,12 @@ int main() {
     st.attrib[1] = {2, 0, abi::PipeFmt::kR32G32Float, 12};
     st.vb[0].stride = 20;
     VertexShader shader;
-    for (Isa target : {Isa::kGfx101, Isa::kGfx103}) {
+    for (Isa target : {Isa::kGfx101, Isa::kGfx103, Isa::kGfx11}) {
         assert(compile_vertex(target, st, 0, shader));
         assert(shader.num_vgprs == wave32_vgpr_alloc(target, 40));
         for (uint32_t w : shader.code)
             std::printf("0x%02x 0x%02x 0x%02x 0x%02x\n", w & 255, w >> 8 & 255, w >> 16 & 255, w >> 24);
+        std::puts("end");
         assert(!compile_vertex(target, st, 1, shader) && shader.code.empty() && !shader.num_vgprs);
         st.vb[0].divisor = 1;
         assert(!compile_vertex(target, st, 0, shader) && shader.code.empty());
@@ -62,7 +63,6 @@ int main() {
         assert(!compile_vertex(target, st, 0, shader));
         st.rs.clip_mask = 0;
     }
-    assert(!compile_vertex(Isa::kGfx11, st, 0, shader));
     vs.temp(64);
     assert(!compile_vertex(Isa::kGfx103, st, 0, shader));
 }

@@ -87,7 +87,7 @@ struct Buffers {
 
 void transfers(bool packed) {
     DepthLayout layout;
-    assert(layout.init(0x343, w, h));
+    assert(layout.init(Isa::kGfx103, 0x343, w, h));
     Buffers b;
     b.linear.resize(stride * h, sentinel);
     b.tiled.resize(layout.bytes / 4, sentinel);
@@ -155,7 +155,7 @@ void ownership() {
     auto b = a;
     b.mem.vram += 2 * 65536;
     DepthLayout layout;
-    assert(layout.init(0x343, w, h));
+    assert(layout.init(Isa::kGfx103, 0x343, w, h));
     assert(depth_resolve(d) && !dispatches);
     assert(depth_acquire(d, a, layout));
     d.z_dirty = true;

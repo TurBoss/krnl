@@ -8,7 +8,6 @@ namespace fb::rdna {
 namespace {
 using namespace isa;
 
-constexpr uint32_t kM0 = 124;
 constexpr uint32_t kMrt0 = 0, kPos0 = 12, kParam0 = 32;
 constexpr uint32_t kVertexBytes = 32;
 
@@ -16,44 +15,33 @@ struct GraphicsEncoder : Encoder {
     // Raw MUBUF loads with byte offsets. Bypass the per-CU and per-array
     // caches since the CPU can have uploaded new data since the previous draw.
     void fetch4(uint32_t dst, uint32_t byte_offset) {
-        word(0xe038d000u | byte_offset); // BUFFER_LOAD_DWORDX4 OFFEN GLC DLC
-        word(0x80000000u | dst << 8); // v0, s[0:3], SOFFSET = 0
-    }
-
-    // RDNA 2 ISA sections 10.4 and 13.9. Interpolation reads three plane
-    // coefficients from the hardware parameter cache. P0 alone is the
-    // provoking vertex's value when FLAT_SHADE is set for this attribute.
-    void interpolate(uint32_t dst, uint32_t attr, uint32_t chan, bool flat) {
-        const uint32_t ins = 0xc8000000u | dst << 18 | attr << 10 | chan << 8;
-        if (flat) word(ins | 2u << 16 | 2u); // V_INTERP_MOV_F32 P0
-        else {
-            word(ins); // V_INTERP_P1_F32 v0
-            word(ins | 1u << 16 | 1u); // V_INTERP_P2_F32 v1
-        }
+        word((gfx11() ? 0xe05c6000u : 0xe038d000u) | byte_offset); // BUFFER_LOAD_DWORDX4 OFFEN GLC DLC
+        word((gfx11() ? 0x80400000u : 0x80000000u) | dst << 8); // v0, s[0:3], SOFFSET = 0
     }
 
     void vertex() {
+        if (gfx11()) ngg_begin();
         v2_imm(Shl, 0, 5, 0);
         fetch4(1, 0);
         fetch4(5, 16);
-        word(0xbf8c3f70u); // S_WAITCNT VM_CNT(0)
+        wait_vm();
+        if (gfx11()) return ngg_end(1, 5, 9);
         export4(kPos0, 1);
         export4(kParam0, 5);
         end();
     }
 
     void pixel(bool flat, bool sample) {
-        smov(kM0, sample ? 12 : 0);
-        for (uint32_t c = 0; c < (sample ? 2u : 4u); ++c) interpolate(2 + c, 0, c, flat);
+        interp_begin(sample ? 12 : 0);
+        for (uint32_t c = 0; c < (sample ? 2u : 4u); ++c) interpolate(2 + c, 0, c, flat, 0, 6 + c);
         if (sample) emit_sample_2d_lz(*this, 2, 2, 0, 8);
+        interp_end();
         export4(kMrt0, 2);
         end();
     }
 };
 bool compile(Isa target, bool flat, bool sample, GraphicsShaders& out) {
     out = {};
-    // GFX11 needs a primitive shader and a different parameter transport.
-    if (target != Isa::kGfx101 && target != Isa::kGfx103) return false;
     GraphicsEncoder vs{{target, out.vs}}, ps{{target, out.ps}};
     vs.vertex();
     ps.pixel(flat, sample);
@@ -81,13 +69,13 @@ bool compile_sample_graphics(Isa target, GraphicsShaders& out) {
     return compile(target, false, true, out);
 }
 
-bool vertex_descriptor(uint64_t mc, uint32_t vertex_count, uint32_t out[4]) {
+bool vertex_descriptor(Isa target, uint64_t mc, uint32_t vertex_count, uint32_t out[4]) {
     if (!vertex_count || vertex_count > UINT32_MAX / kVertexBytes || (mc & 3u) ||
         mc > (1ull << 48) - vertex_count * kVertexBytes) return false;
     out[0] = static_cast<uint32_t>(mc);
     out[1] = static_cast<uint32_t>(mc >> 32);
     out[2] = vertex_count * kVertexBytes;
-    out[3] = raw_buffer_control(Isa::kGfx103); // graphics is GFX10.x only
+    out[3] = raw_buffer_control(target);
     return true;
 }
 
@@ -147,16 +135,21 @@ bool sample_descriptor(Isa target, uint64_t mc, const gpu::pipe::TexBinding& bin
 }
 
 void emit_sample_2d_lz(isa::Encoder& enc, uint32_t dst, uint32_t coords, uint32_t image, uint32_t sampler) {
-    if ((enc.target != Isa::kGfx101 && enc.target != Isa::kGfx103) || dst > 252 || coords > 254 ||
-        image > 96 || sampler > 100 || ((image | sampler) & 3u)) {
+    if (dst > 252 || coords > 254 || image > 96 || sampler > 100 || ((image | sampler) & 3u)) {
         enc.ok = false;
         return;
     }
-    // IMAGE_SAMPLE_LZ, DMASK=RGBA, DIM=2D, GLC+DLC. The lookup uses
-    // explicit LOD zero, so a PS needs no helper lanes for derivatives.
-    enc.word(0xf09c2f88u);
-    enc.word(coords | dst << 8 | (image >> 2) << 16 | (sampler >> 2) << 21);
-    enc.word(0xbf8c3f70u); // S_WAITCNT VM_CNT(0)
+    // IMAGE_SAMPLE_LZ, DMASK=RGBA, DIM=2D, device scope (GLC, plus DLC on
+    // GFX10). The lookup uses explicit LOD zero, so a PS needs no helper
+    // lanes for derivatives.
+    if (enc.gfx11()) {
+        enc.word(0xf07c4f04u);
+        enc.word(coords | dst << 8 | (image >> 2) << 16 | (sampler >> 2) << 26);
+    } else {
+        enc.word(0xf09c2f88u);
+        enc.word(coords | dst << 8 | (image >> 2) << 16 | (sampler >> 2) << 21);
+    }
+    enc.wait_vm();
 }
 
 } // namespace fb::rdna

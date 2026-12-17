@@ -3,21 +3,24 @@
 #pragma once
 
 #include "abi/drm.h"
+#include "drivers/amd-rdna/rdna_cg.h"
 #include <stdint.h>
 
 namespace fb::rdna {
 
-// GFX10.3 uses 64 KiB Z-order depth tiles. The surface and each row of
-// tiles start on a 64 KiB boundary. No mip chain, HTILE or base XOR.
+// SW_64KB_Z_X Z32 depth tiles. The surface and each row of tiles start on
+// a 64 KiB boundary. No mip chain, HTILE or base XOR. The pipe and packer
+// equations differ between GFX10.3 and GFX11.
 struct DepthLayout {
     uint32_t tiles = 0; // 128x128 tiles per row
     uint32_t bytes = 0;
     uint16_t xmask[10]{}, ymask[10]{};
-    bool init(uint32_t gb_addr_config, uint32_t width, uint32_t height);
+    bool init(Isa isa, uint32_t gb_addr_config, uint32_t width, uint32_t height);
     uint32_t offset(uint32_t x, uint32_t y) const; // byte offset, checked coordinates
 };
 
 struct DrawState {
+    Isa isa = Isa::kGfx103;
     uint64_t color = 0, depth = 0, vs = 0, ps = 0; // MC byte addresses, zero depth is unbound
     uint32_t width = 0, height = 0, pitch = 0; // linear color pitch in bytes, multiple of 256
     uint32_t x0 = 0, y0 = 0, x1 = 0, y1 = 0; // exclusive scissor
