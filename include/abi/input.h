@@ -1,4 +1,7 @@
 // HID keyboard and mouse input event ABI structures
+// On /dev/kbd and /dev/mouse, kOpenExclusive (O_EXCL) reserves events for
+// that open file until its last close. Other readers see an empty queue
+// and a competing exclusive open returns kErrBusy. Each device is independent.
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 

@@ -766,7 +766,8 @@ int open(const char* path, int flags, ...) {
         if (flags & O_NONBLOCK) (void)krnl_libc::file_status(r, abi::kStatusSet | abi::kStatusNonBlock);
         return static_cast<int>(r);
     }
-    errno = r == abi::kErrAgain ? ETIMEDOUT : r == abi::kErrNoMem ? EMFILE : r == abi::kErrExists ? EEXIST : ENOENT;
+    errno = r == abi::kErrAgain ? ETIMEDOUT : r == abi::kErrNoMem ? EMFILE :
+            r == abi::kErrBusy ? EBUSY : r == abi::kErrExists ? EEXIST : ENOENT;
     return -1;
 }
 
