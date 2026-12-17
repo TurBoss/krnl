@@ -1082,10 +1082,15 @@ bool col_chain(const P::Texture& t) {
 // Texels per element side: 4x4 blocks of compressed formats
 uint32_t tex_blk(P::PipeFmt f) { return P::fmt_info(f).compressed ? 4u : 1u; }
 // Compressed chains in 2D_TILED_THIN1 on CIK / VI for 2D textures and arrays over 16 texels each way (radeonsi's
-// si_choose_tiling), ARRAY_1D_TILED_THIN1 otherwise; ml: the macro tile layout of 2D levels
+// si_choose_tiling), ARRAY_1D_TILED_THIN1 otherwise; ml: the macro tile layout of 2D levels. A level 0 that
+// degrades to 1D leaves the whole chain 1D, without the 2D base alignment.
 bool col_tiling(const GcnDev* d, const P::Texture& t, GcnMacroLayout& ml, GcnTex2d& t2) {
+    GcnTexLevel l0;
     return P::fmt_info(t.fmt).compressed && d->tex_2d && t.target != abi::PipeTexTarget::k3D && t.width > 16u &&
-           t.height > 16u && gcn_tex_2d(d, P::fmt_info(t.fmt).bytes, ml, t2);
+           t.height > 16u && gcn_tex_2d(d, P::fmt_info(t.fmt).bytes, ml, t2) &&
+           gcn_tex_level(P::fmt_info(t.fmt).bytes, t.width, t.height, t.depth, false, t.levels, 0u, 0u, l0, tex_blk(t.fmt),
+                         gcn_interleave(d), &t2) &&
+           l0.macro;
 }
 // The level and layer of a chain from the texture start (total included); 2D chains start at the first boundary
 // of their base alignment in the BO, which pipe_tex_size_hook leaves room for
