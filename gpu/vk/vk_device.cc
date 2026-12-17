@@ -111,6 +111,7 @@ VkPhysicalDeviceFeatures supported_features(VkPhysicalDevice p) {
     s.occlusionQueryPrecise = caps(p).samples_bits ? VK_TRUE : VK_FALSE; // the pipe counts samples exactly
     s.pipelineStatisticsQuery = (caps(p).features2 & abi::kPipeFeat2PipelineStats) ? VK_TRUE : VK_FALSE;
     s.inheritedQueries = VK_TRUE; // secondaries run inline, within the queries of the primary
+    s.depthBounds = (caps(p).features2 & abi::kPipeFeat2DepthBounds) ? VK_TRUE : VK_FALSE;
     // stores need storage buffer bindings in the stages
     const bool gsb = caps(p).max_gfx_storage_bufs != 0;
     s.vertexPipelineStoresAndAtomics = gsb && (caps(p).features2 & abi::kPipeFeat2VertexStores) ? VK_TRUE : VK_FALSE;

@@ -512,7 +512,7 @@ struct Exec {
     bool vb_dirty = true, ib_dirty = true, push_dirty = true, desc_dirty = true;
     VkViewport vp[abi::kPipeMaxViewports]{};
     VkRect2D sc[abi::kPipeMaxViewports]{};
-    float line_width = 1.0f, bias[3] = {}, blend_const[4] = {};
+    float line_width = 1.0f, bias[3] = {}, blend_const[4] = {}, zbounds[2] = {0.0f, 1.0f};
     uint32_t stencil[3][2] = {{0xff, 0xff}, {0xff, 0xff}, {0, 0}};
     CVb vb[16]{};
     CBindIndex ib{};
@@ -811,6 +811,7 @@ struct Exec {
         if (!is_dyn(VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK)) stencil[0][0] = p.ds.front.compareMask, stencil[0][1] = p.ds.back.compareMask;
         if (!is_dyn(VK_DYNAMIC_STATE_STENCIL_WRITE_MASK)) stencil[1][0] = p.ds.front.writeMask, stencil[1][1] = p.ds.back.writeMask;
         if (!is_dyn(VK_DYNAMIC_STATE_STENCIL_REFERENCE)) stencil[2][0] = p.ds.front.reference, stencil[2][1] = p.ds.back.reference;
+        if (!is_dyn(VK_DYNAMIC_STATE_DEPTH_BOUNDS)) zbounds[0] = p.ds.minDepthBounds, zbounds[1] = p.ds.maxDepthBounds;
         vp_dirty = sc_dirty = rs_dirty = ds_dirty = bc_dirty = vb_dirty = ib_dirty = push_dirty = desc_dirty = true;
         pipe_dirty = false;
     }
@@ -840,14 +841,16 @@ struct Exec {
 
     void emit_ds() {
         const VkPipelineDepthStencilStateCreateInfo& s = pipe->ds;
-        uint32_t w[17]{};
-        w[0] = abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetDepthStencil, 17);
+        uint32_t w[19]{};
+        const uint16_t n = s.depthBoundsTestEnable ? 19 : 17;
+        w[0] = abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetDepthStencil, n);
         w[1] = (s.depthTestEnable ? abi::kPipeDsDepthTest : 0u) | (s.depthTestEnable && s.depthWriteEnable ? abi::kPipeDsDepthWrite : 0u) |
-               (s.stencilTestEnable ? abi::kPipeDsStencil : 0u);
+               (s.stencilTestEnable ? abi::kPipeDsStencil : 0u) | (s.depthBoundsTestEnable ? abi::kPipeDsDepthBounds : 0u);
         w[2] = static_cast<uint32_t>(s.depthCompareOp) & 7u;
         stencil_words(w + 3, s.front, 0);
         stencil_words(w + 10, s.back, 1);
-        emit(w);
+        w[17] = f32_bits(zbounds[0]), w[18] = f32_bits(zbounds[1]);
+        cs_words(d, w, n);
         ds_dirty = false;
     }
 
@@ -1549,7 +1552,10 @@ void Exec::op(const Hdr& h, const void* a) {
             for (int i = 0; i < 4; ++i) blend_const[i] = static_cast<const CFloat*>(a)->v[i];
             bc_dirty = true;
             break;
-        case Op::kDepthBounds: break; // depthBounds feature not supported
+        case Op::kDepthBounds:
+            zbounds[0] = static_cast<const CFloat*>(a)->v[0], zbounds[1] = static_cast<const CFloat*>(a)->v[1];
+            ds_dirty = true;
+            break;
         case Op::kStencil: {
             const CStencil& s = *static_cast<const CStencil*>(a);
             if (s.faces & VK_STENCIL_FACE_FRONT_BIT) stencil[s.which][0] = s.value;
