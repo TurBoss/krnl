@@ -108,6 +108,8 @@ VkPhysicalDeviceFeatures supported_features(VkPhysicalDevice p) {
     s.shaderClipDistance = VK_TRUE;
     s.shaderCullDistance = (p->inst->conn.pipe.features2 & abi::kPipeFeat2CullDistance) ? VK_TRUE : VK_FALSE;
     s.shaderStorageImageExtendedFormats = extended_storage_formats(p->inst->conn) ? VK_TRUE : VK_FALSE;
+    // IR image units convert texels per the bound view's format, whatever the shader declares
+    s.shaderStorageImageReadWithoutFormat = s.shaderStorageImageWriteWithoutFormat = VK_TRUE;
     s.occlusionQueryPrecise = caps(p).samples_bits ? VK_TRUE : VK_FALSE; // the pipe counts samples exactly
     s.pipelineStatisticsQuery = (caps(p).features2 & abi::kPipeFeat2PipelineStats) ? VK_TRUE : VK_FALSE;
     s.inheritedQueries = VK_TRUE; // secondaries run inline, within the queries of the primary
