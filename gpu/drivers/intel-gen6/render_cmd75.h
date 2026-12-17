@@ -33,7 +33,7 @@ bool scratch_surface(const Render& r, Batch& b, const eu::Program& p, ScratchSta
 struct Hw {
     static constexpr uint32_t kSurf = 32, kAddr = 4;
     static constexpr auto surf = fill_surface;
-    static constexpr auto raw = fill_raw;
+    static constexpr auto raw = fill_raw, storage = fill_raw;
     static constexpr auto sampler = fill_sampler;
     static constexpr auto border = border_color;
 };

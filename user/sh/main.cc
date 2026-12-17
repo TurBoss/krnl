@@ -5060,9 +5060,22 @@ void print_job_end(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* sh
         sh_print(ring, cons_fd, shm_id, shm_buf, line);
     } else if (starts_with(cmd, "mount ")) {
         const char* p = cmd + 6;
-        char srv[32]{};
+        char srv[64]{};
         char mnt[32]{};
         size_t sl = 0, ml = 0;
+        bool volume = starts_with(p, "/dev/");
+        for (const char* q = p; *q && *q != ' '; ++q) volume |= *q == '=';
+        if (volume) { // a file system on a disk: init starts its service
+            const int32_t fd = usr::p9_open(ring, "/proc/svc", abi::kOpenWrite);
+            abi::Sqe q = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd), reinterpret_cast<uintptr_t>(cmd), static_cast<uint32_t>(usr::cstr_len(cmd)), 0, 162);
+            q.flags = abi::kSqeFlagWaitReply;
+            const int32_t r = fd < 0 ? fd : usr::call_service(ring, q);
+            if (fd >= 0) usr::close(ring, fd);
+            g_last_status = r < 0;
+            sh_print(ring, cons_fd, shm_id, shm_buf, r >= 0 ? "[sh] mount OK\n" : r == abi::kErrNoEnt ? "[sh] mount: no such volume, or not unique\n" :
+                     r == abi::kErrPerm ? "[sh] mount: permission denied\n" : "[sh] mount: no known file system, or in use\n");
+            return;
+        }
         while (*p && *p != ' ' && sl + 1 < sizeof(srv)) srv[sl++] = *p++;
         while (*p == ' ') ++p;
         while (*p && *p != ' ' && ml + 1 < sizeof(mnt)) mnt[ml++] = *p++;
@@ -5076,10 +5089,17 @@ void print_job_end(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* sh
         const char* mnt = cmd + 7;
         size_t ml = 0;
         while (mnt[ml] != '\0') ++ml;
-        const int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmount, 0,
-                                                             reinterpret_cast<uintptr_t>(mnt),
-                                                             static_cast<uint32_t>(ml), 0, 163));
-        sh_print(ring, cons_fd, shm_id, shm_buf, (r == abi::kErrOk) ? "[sh] umount OK\n" : "[sh] umount FAIL\n");
+        int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmount, 0,
+                                                       reinterpret_cast<uintptr_t>(mnt),
+                                                       static_cast<uint32_t>(ml), 0, 163));
+        if (r == abi::kErrNoEnt) { // the service of a disk ends
+            const int32_t fd = usr::p9_open(ring, "/proc/svc", abi::kOpenWrite);
+            abi::Sqe q = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd), reinterpret_cast<uintptr_t>(cmd), static_cast<uint32_t>(usr::cstr_len(cmd)), 0, 163);
+            q.flags = abi::kSqeFlagWaitReply;
+            if (fd >= 0) r = usr::call_service(ring, q);
+            if (fd >= 0) usr::close(ring, fd);
+        }
+        sh_print(ring, cons_fd, shm_id, shm_buf, r >= 0 ? "[sh] umount OK\n" : r == abi::kErrBusy ? "[sh] umount: in use\n" : "[sh] umount FAIL\n");
     } else if (starts_with(cmd, "touch ") && cmd[6] != '\0') {
         const int32_t fd = open_retry(ring, cmd + 6, abi::kOpenWrite | abi::kOpenCreate);
         if (fd >= 0) usr::close(ring, fd);

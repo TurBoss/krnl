@@ -478,8 +478,11 @@ int32_t write_ctl(const abi::IpcMsg& msg) {
 int32_t read_parts(const Disk& d, const abi::IpcMsg& msg) {
     Text t;
     t.s("scheme=").s(d.scheme).s("\n");
-    for (const blk::Partition& p : d.parts)
-        t.s(Path(d.number, "p", p.number).text).s(" lba=").u(p.start).s(" sectors=").u(p.count).s(" type=").s(p.label[0] ? p.label : "part").s("\n");
+    for (const blk::Partition& p : d.parts) {
+        t.s(Path(d.number, "p", p.number).text).s(" lba=").u(p.start).s(" sectors=").u(p.count).s(" type=").s(p.label[0] ? p.label : "part");
+        if (p.uuid[0]) t.s(" partuuid=").s(p.uuid);
+        t.s("\n");
+    }
     return t.read(msg);
 }
 

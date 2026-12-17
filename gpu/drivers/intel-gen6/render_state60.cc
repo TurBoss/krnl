@@ -108,6 +108,15 @@ void buffer_size(RENDER_SURFACE_STATE& r, uint32_t elements) {
     r.Width = n & 0x7f, r.Height = n >> 7 & 0x1fff, r.Depth = n >> 20 & 0x7f;
 }
 
+void raw_surface(uint32_t* p, uint64_t addr, uint32_t bytes, bool read_write) {
+    constexpr uint32_t kRgba32Float = 0, kVec4 = 16;
+    RENDER_SURFACE_STATE r;
+    r.SurfaceType = kSurftypeBuffer, r.SurfaceFormat = kRgba32Float, r.SurfaceBaseAddress = addr, r.SurfacePitch = kVec4 - 1;
+    r.RenderCacheReadWriteMode = read_write;
+    buffer_size(r, (bytes + kVec4 - 1) / kVec4);
+    r.pack(p);
+}
+
 } // namespace
 
 // V4P1 2.11.2.1.1. The shaders select the channels.
@@ -145,13 +154,10 @@ void snb::fill_surface(uint32_t* p, const HwSurf& h, bool rt) {
 }
 
 // Pulled constants are fetched as vec4 elements (cg.h).
-void snb::fill_raw(uint32_t* p, uint64_t addr, uint32_t bytes) {
-    constexpr uint32_t kRgba32Float = 0, kVec4 = 16;
-    RENDER_SURFACE_STATE r;
-    r.SurfaceType = kSurftypeBuffer, r.SurfaceFormat = kRgba32Float, r.SurfaceBaseAddress = addr, r.SurfacePitch = kVec4 - 1;
-    buffer_size(r, (bytes + kVec4 - 1) / kVec4);
-    r.pack(p);
-}
+void snb::fill_raw(uint32_t* p, uint64_t addr, uint32_t bytes) { raw_surface(p, addr, bytes, false); }
+
+// V4P1 3.9.3, 3.9.7: reads through the render cache need its read/write mode, which is reserved for the sampler (2.11.2.1.1)
+void snb::fill_storage(uint32_t* p, uint64_t addr, uint32_t bytes) { raw_surface(p, addr, bytes, true); }
 
 // The colour in every encoding a texel may have
 uint32_t snb::border_color(Batch& b, const P::Sampler& s, const HwSurf&) {

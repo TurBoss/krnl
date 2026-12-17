@@ -15,7 +15,7 @@ rshd.password=<secret> [rshd.port=<port>]
 - init starts rshd only when `rshd.password=` is present. Without it, a manual start
   (`echo start rshd > /proc/svc`) logs
   `rshd: remote login disabled (no rshd.password= on kernel command line)` and exits.
-- Only x86 and x86_64 pass a command line to `/proc/cmdline`:
+- All architectures but mips64 pass a command line to `/proc/cmdline`. Outside x86 it is `bootargs` in `/chosen`; on x86:
 
 | Boot path | How to pass it |
 |-----------|----------------|

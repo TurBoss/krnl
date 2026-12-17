@@ -28,6 +28,11 @@ Severity: **C** = critical (reachable from an unprivileged task), **H** = high,
 - **Kernel copies and lazy pages**: `copy_to_user` and `copy_from_user` fail on not-yet-faulted
   `kMapLazy` pages, so buffers passed to syscalls must be mapped eagerly (the user heap is).
 - **VMA limit**: `kMaxVmasPerTask` is a fixed 32 entries per task.
+- **Programs that a driver refuses**: libGL links a program before the driver compiles it, and the command that sends it has
+  no answer. A shader beyond a limit of the driver, such as a loop longer than a jump reaches on Intel Gen6 and Gen7.5, links
+  without an error, and its draws or dispatches fail with a line in the driver's log. The link should fail with that text in
+  the info log (GL 4.6 section 7.3). Idea: compile at link time through a request that returns the result and the message.
+  Variants that depend on later state can still fail at the draw.
 
 ---
 

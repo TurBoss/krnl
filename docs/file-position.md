@@ -37,8 +37,8 @@ A file system registers with `kServeFiles`. It then gets
 
 - `kFtruncate` for files opened for writing (`/ext2`, `/fat`, `/host`, `/nfs`).
 
-`filetest` checks all this on `/ext2/tmp`, `filetest --directory DIR` on any other file system. `/fat` and
-`/host` need `echo start fat-srv > /proc/svc` or `p9-srv` before.
+`filetest` checks all this on `/ext2/tmp`, `filetest --directory DIR` on any other file system. A FAT volume
+has to be mounted first ([mounting.md](mounting.md)), `/host` needs `echo start p9-srv > /proc/svc`.
 
 A file that is deleted or replaced stays for those who have it open and is free after the last close. `/ext2` puts it
 into the orphan list of the super block, so that the next mount releases it if the machine

@@ -15,9 +15,33 @@ struct Reader {
     bool read(uint64_t sector, uint8_t (&buf)[512]) const { return dev->read_sector(dev, ring, sector, reinterpret_cast<char*>(buf), sizeof(buf)); }
 };
 
-void add(usr::Vec<Partition>* out, uint32_t number, uint64_t start, uint64_t count, const char* label) {
+size_t put_hex(char* out, size_t at, uint32_t v, uint32_t digits) {
+    while (digits-- > 0) out[at++] = "0123456789abcdef"[v >> (digits * 4u) & 15u];
+    return at;
+}
+
+// The first three fields of a GUID are little endian.
+void format_guid(const uint8_t* g, char (&out)[37]) {
+    size_t at = put_hex(out, 0, abi::rd_le32(g), 8);
+    out[at++] = '-', at = put_hex(out, at, abi::rd_le16(g + 4), 4);
+    out[at++] = '-', at = put_hex(out, at, abi::rd_le16(g + 6), 4);
+    for (uint32_t i = 8; i < 16u; ++i) {
+        if (i == 8u || i == 10u) out[at++] = '-';
+        at = put_hex(out, at, g[i], 2);
+    }
+    out[at] = 0;
+}
+
+void add(usr::Vec<Partition>* out, uint32_t number, uint64_t start, uint64_t count, const char* label, const uint8_t* guid = nullptr, uint32_t disk = 0) {
     if (!count) return;
-    Partition p{number, start, count, {}, -1};
+    Partition p{number, start, count, {}, {}, -1};
+    if (guid) {
+        format_guid(guid, p.uuid);
+    } else if (disk) {
+        const size_t at = put_hex(p.uuid, 0, disk, 8);
+        p.uuid[at] = '-';
+        (void)put_hex(p.uuid, at + 1u, number, 2);
+    }
     for (size_t i = 0; i + 1u < sizeof(p.label) && label[i]; ++i) p.label[i] = label[i];
     (void)out->push(p);
 }
@@ -69,7 +93,7 @@ bool read_gpt(const Reader& r, const uint8_t* sec0, usr::Vec<Partition>* out) {
         const uint8_t* e = s + (i % per_sector) * size;
         const uint64_t first = abi::rd_le64(e + 32), last = abi::rd_le64(e + 40);
         if (!(abi::rd_le64(e) | abi::rd_le64(e + 8)) || !first || last < first) continue;
-        add(out, ++number, first, last - first + 1u, gpt_label(abi::rd_le32(e)));
+        add(out, ++number, first, last - first + 1u, gpt_label(abi::rd_le32(e)), e + 16);
     }
     return true;
 }
@@ -85,20 +109,21 @@ const char* mbr_label(uint8_t type) {
 }
 
 void read_mbr(const Reader& r, const uint8_t* sec0, usr::Vec<Partition>* out) {
+    const uint32_t disk = abi::rd_le32(sec0 + 440);
     uint32_t extended = 0;
     for (uint32_t i = 0; i < 4u; ++i) {
         const uint8_t* e = sec0 + 446u + i * 16u;
         const uint8_t type = e[4];
         if (!type || !abi::rd_le32(e + 12)) continue;
         if (type == 0x05u || type == 0x0Fu) extended = abi::rd_le32(e + 8);
-        else add(out, i + 1u, abi::rd_le32(e + 8), abi::rd_le32(e + 12), mbr_label(type));
+        else add(out, i + 1u, abi::rd_le32(e + 8), abi::rd_le32(e + 12), mbr_label(type), nullptr, disk);
     }
     // Logical partitions form a chain, numbered from 5.
     uint64_t at = extended;
     uint8_t s[512]{};
     for (uint32_t number = 5, i = 0; extended && i < kMaxEntries && r.read(at, s) && has_signature(s); ++i) {
         const uint8_t* e = s + 446, *next = e + 16;
-        if (e[4] && abi::rd_le32(e + 12)) add(out, number++, at + abi::rd_le32(e + 8), abi::rd_le32(e + 12), "Logical");
+        if (e[4] && abi::rd_le32(e + 12)) add(out, number++, at + abi::rd_le32(e + 8), abi::rd_le32(e + 12), "Logical", nullptr, disk);
         if (!next[4] || !abi::rd_le32(next + 8)) break;
         at = static_cast<uint64_t>(extended) + abi::rd_le32(next + 8);
     }
