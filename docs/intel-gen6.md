@@ -113,15 +113,18 @@ Bridge can do after Intel's manual, with the state of the driver, is in [intel-g
 
 Buffers with the hints target and scanout in a format of the plane (BGRA8, also sRGB) get X tiles from `color_layout`, 512 bytes x
 8 rows each. Other buffers stay linear for now. They are drawn to, sampled and copied as they are, without a copy in Y tiles.
-`tile_scanout` starts on for Haswell and off for Sandy Bridge, where `tiletest` did not run yet. The firmware's framebuffer
-stays linear. The first buffer with `kGemFlagScanout` is placed there; while a program holds it, windows have two tiled buffers.
-`tiled=` in the status counts the buffers in tiles.
+`tile_scanout` starts on, `set tile_scanout 0` makes new buffers linear. The firmware's framebuffer stays linear. The first buffer
+with `kGemFlagScanout` is placed there; while a program holds it, windows have two tiled buffers. `tiled=` in the status counts the
+buffers in tiles.
 
 Surface Pro 3, glgears at 2160x1440 with both buffers linear and in tiles: 194 and 330 frames per second, 60.0 each with vsync.
 
 Surface Pro 3, `glbench raster` with `tile_scanout` 0 and 1, in us: clear colour 968 and 716, large texture along rows 2161 and 1711,
 along columns 5290 and 3649, magnified 2065 and 828, trilinear 3317 and 2712, 16 layers back to front 2562 and 2455, frame with swap
 46394 and 41878. One run each, the clock of the CPU was not noted. Depth, stencil and 4 samples did not change.
+
+MacBook Air at 1366x768: `tiletest 300` has 62 checks and none failed, glgears shows 59.8 frames per second with vsync. The gain in
+speed was not measured yet.
 
 - `color_show` writes pitch, offset and `DSPCNTR` only if they change, then `DSPSURF`, which takes up all of them at the next
   vertical blank. `hw_set_scanout`, a mode change and the stop of gpu-srv go back to linear rows in the same way.
@@ -139,7 +142,7 @@ along columns 5290 and 3649, magnified 2065 and 828, trilinear 3317 and 2712, 16
 - `plane_tiled`, `plane_stride` and `plane_offset` (in the pool) in `/dev/fb0/ctl` are read from the registers of the plane.
 - `set crc 1` has the pipe calculate a checksum of each frame of the plane (`set crc 2`: behind cursor and colour conversion), until
   `set crc 0`. Each read of the status then waits for the end of a frame and shows `crc_frame` and `crc`. Haswell has one sum,
-  Sandy Bridge three, which were not tried yet. `set plane_tiled 0` shows tiles as rows, to prove that the sum sees it.
+  Sandy Bridge three. `set plane_tiled 0` shows tiles as rows, to prove that the sum sees it.
 - `tiletest [flips]` compares a tiled buffer with a linear one after the same commands, read through a fence and through a copy by the
   GPU, then the registers of the plane and the checksums after each flip. `tiletest hold` shows tiles for a minute.
 
@@ -648,7 +651,8 @@ Colour on Gen7.5 only:
 
 - Both planes show X tiles (`DSPCNTR` bit 10), 4 KiB aligned, 512 byte pitch, at most 32 KiB and on Gen6 4096 pixels [L]. The
   offset of Gen6 moves from `DSPLINOFF` to `DSPTILEOFF`. Flips stay a write of `DSPSURF`. All buffers of a chain have to have
-  the same tiling; a change of `DSPCNTR` takes effect with the same `DSPSURF` write (to check on the Air).
+  the same tiling; a change of `DSPCNTR` takes effect with the same `DSPSURF` write (Air: 300
+  flips among tiled and linear buffers, no checksum of a wrong frame).
 - The CPU sees such a buffer linear through a fence register. There are 16 on Gen6 and 32 on Gen7.5, for X and Y, not W, with
   a pitch in multiples of 128 bytes, and only in the aperture [L]. So fences are for plain colour buffers alone
   (gpu-3d-interface.md). All other CPU access goes through staging. Memory outside the aperture (`system_copies`) cannot be
