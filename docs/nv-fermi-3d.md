@@ -211,7 +211,7 @@ Fermi compute repeats the same TLS on the compute object (`NVC0_CP(TEMP_ADDRESS_
 
 **What nv-fermi does** (`compute.cc`): `cp_setup` creates the COMPUTE object at init with that list; `tls_reserve` and
 `code_grow` move TEMP and CODE_ADDRESS on both objects. Every dispatch:
-- binds c[0] (the storage buffer table of the SM20 contract, `kCpAuxBytes`) and c[b + 1] for IR constant buffer b through
+- binds c[0] (the storage buffer table and image info of the SM20 contract, `kCpAuxBytes`) and c[b + 1] for IR constant buffer b through
   CB_SIZE/CB_BIND, and its TIC/TSC through BIND_TIC/BIND_TSC with TIC/TSC_FLUSH after new entries;
 - launches as `nvc0_launch_grid`; indirect counts are read by the CPU after a fence, as Mesa's macro is not used;
 - ends with WAIT_FOR_IDLE (0x0110 on subc 1, cl90c0.h);
@@ -252,8 +252,9 @@ nv::ImgFmt of every unit plus the 3D flag; failed compiles are cached too). nv::
 Atomics (R32UI/R32I, and exchange on R32F): SULEA gives the 64-bit address, then a global ATOM/CAS. The out-of-range mode field
 (bits 47..48) stays 0 ("zero").
 
-**Bounds.** The info block in c[0] at `kSm20ImgInfo` (0x120, 0x20 per slot, after the storage buffer table) holds width,
-height, layers or depth, `layer_stride >> 8`, first slice, tz, Z block rows and a pad word. Every image access is
+**Bounds.** The info block in c[0] at `kSm20ImgInfo` (0x120, 0x40 per image, after the storage buffer table) holds
+width, height, layers or depth, `layer_stride >> 8`, first slice, tz, Z block rows and ty (words 0-7); words 8-13 hold
+the block-linear address terms of the global path (1.4.2), the same for both paths. Every image access is
 predicated on `x < width && y < height && z < layers` (unsigned) with the format of the unit bound. Out-of-range or
 unbound loads return 0 (alpha 1 for formats with fewer than four components, as gpu::sw), and stores and atomics are
 skipped (atomics return 0). Nothing relies on the hardware's own out-of-range handling. imageSize comes from uniforms.
@@ -271,6 +272,52 @@ on formats without a render target format (B4G4R4A4: loads use a raw UINT slot f
 - Whether the 3D IMAGE slots must be cleared before compute (Mesa does it, so we do).
 - SULEA results for out-of-range coordinates (the driver predicates it, so the result is never used).
 - The SULD.B cache mode "ca" and the out-of-range mode "zero" (both 0) as the defaults.
+
+### 1.4.2 Storage buffers and images in the graphics stages
+
+Sources: Mesa `nvc0_validate_buffers` / `nvc0_validate_suf` (nvc0_tex.c), `nvc0_screen.c` (shader images per stage),
+`nvc0_program.c` and NAK `sph.rs` for the SPH bits, NVK for SET_API_MANDATED_EARLY_Z; no Mesa code is copied.
+
+**Storage buffers** work in the vertex and fragment shader as in compute: every stage has its own c[0] (`kAuxBytes`
+1024 per stage) with the driver words, the buffer table at `kSm20BufInfo` and the image info, uploaded per draw when it
+changed. `max_gfx_storage_bufs` is 16, `max_storage_range` 2^31 (32-bit offsets).
+
+**Images.** Fermi has one set of 8 IMAGE slots, shared by 3D and COMPUTE without a stage index, which is why Mesa
+exposes images only in fragment and compute shaders. The fragment shader uses them as compute does (1.4.1): a draw with
+fragment images writes all 8 3D slots (unbound ones `0, 0, 0, 0, 0x14000, 0`) when they differ from the last draw's or
+after a dispatch. The vertex shader converts in the driver instead: its variants are compiled with `img_global`, which
+computes the texel address in the `kVmBlBase` view and uses LD.E / ST.E of the texel size and global ATOM/CAS. With
+GOBs of 64 bytes x 8 rows, `xb = x * cpp`, `g = y >> 3`, `yb = g >> ty`:
+`off = (xb & 63) + ((xb >> 6) << (9 + ty + tz)) + ((y & 7) << 6) + ((g - (yb << ty)) << 9) + yb * row_bytes`
+plus `(zi << (9 + ty)) + zb * layer_bytes` for 3D (zz = z + first z, zb = zz >> tz, zi = zz - (zb << tz)) or
+`z * layer_stride` for layers (info words 8-13: level address, row bytes = pitch << (3 + ty + tz), layer bytes, 9 + ty,
+9 + ty + tz). Stores pack in the shader like gpu::sw (unorm with an exact round-to-nearest correction, snorm, half via
+F2F.F16, R11G11B10F, the packed 16-bit formats, sRGB encode), so the global path also stores B4G4R4A4, which the slot
+path refuses. Both shader stages therefore get 8 images (`max_gfx_images` 8); the generic ABI is unchanged.
+
+**SPH.** Word 0 bit 26 (DoesLoadOrStore) is set for any storage buffer or image access, bit 16 (DoesGlobalStore) for
+stores and atomics.
+
+**Early tests.** `Module::early_depth` (early_fragment_tests, or a fragment shader without kill, depth output, sample
+mask or stores) sets SET_API_MANDATED_EARLY_Z (0x0210); the depth output of such a shader is not written (SPH output
+mask and ZCULL_TEST_MASK as without depth), as the spec requires.
+
+**Ordering.** After a draw whose programs store, the next draw, dispatch or copy waits: SERIALIZE (0x0110), then
+TEX_CACHE_CTL (0x1338) and the MEM_BARRIER 0x021c = 0x1011 (in that order), and the c[] caches are flushed as after
+code uploads. Storage buffers or images that overlap render targets written earlier get the same barrier.
+
+**GL.** gl_storage turns on GL storage buffers with 8 graphics storage buffers and `max_storage_range` >= 2^24, both
+of which nv-fermi now reports. GL images additionally need texel buffers (`max_texel_buffer` >= 65536), which nv-fermi
+lacks, and GL compute needs both. GL compute on nv-fermi therefore turns on once fragment images and storage buffers
+reach 8 (done here) and texel buffers are implemented.
+
+**UNVERIFIED on hardware:**
+- Stores of helper invocations dropped by the hardware (neither Mesa nvc0 nor NAK masks them).
+- DoesGlobalStore keeping the hardware from moving depth tests before a storing shader without API_MANDATED_EARLY_Z.
+- F2F.F16.F32 rounding and denormal handling against gpu::sw f2h.
+- L1 coherence of LD.E after SERIALIZE for data written by an earlier draw (default cache mode "ca").
+- SNORM stores of NaN (the shader gives 0, as gpu::sw).
+- API_MANDATED_EARLY_Z with a shader that has a depth output in its SPH (avoided: the output is dropped).
 
 ### 1.5 Constant buffers
 
