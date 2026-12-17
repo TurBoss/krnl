@@ -124,6 +124,7 @@ struct Options {
     bool compute = false;
     uint32_t max_group_count[3] = {}, max_group_size[3] = {}, max_group_invocations = 0, max_shared_bytes = 0;
     uint32_t max_compute_texture_units = 0;
+    bool operator==(const Options&) const = default; // every field, the cached built-in declarations depend on them
 };
 
 // Per-stage uniform components (gl_MaxVertexUniformComponents). An element of an array takes a vec4 of the buffer, but
@@ -264,6 +265,13 @@ bool compile(Stage stage, const char* src, size_t len, const Options& opt, Shade
 // Compiles the n shaders attached to one stage of a program as separate compilation units: each is
 // preprocessed on its own and globals declared in several units are one variable.
 bool compile_units(Stage stage, const char* const* src, const size_t* len, uint32_t n, const Options& opt, Shader& out);
+
+// The cached built-in declarations of the process: keys held, copies made from them, keys parsed anew, bytes of the state held
+struct PreludeStats {
+    uint32_t count = 0, hits = 0, misses = 0;
+    size_t bytes = 0;
+};
+PreludeStats prelude_stats();
 
 // glBindAttribLocation / glBindFragDataLocation pair
 struct AttribBinding {
