@@ -2207,6 +2207,7 @@ extern "C" int main(int argc, char** argv) {
             glDeleteFramebuffers(1, &fb), glDeleteTextures(2, tex), glDeleteShader(fs), glDeleteProgram(p);
         }
         if (ext && strstr(ext, "GL_ARB_texture_float")) { // more texels than the GL reads at once
+            if (const GLenum e = glGetError(); e != GL_NO_ERROR) printf("  error %x pending before tex_image_bands\n", e);
             constexpr int w = 1500, h = 800;
             auto* in = static_cast<float*>(malloc(w * h * 16));
             auto* out = static_cast<float*>(calloc(w * h, 16));
@@ -2287,15 +2288,27 @@ extern "C" int main(int argc, char** argv) {
             GLuint tex = 0, fb = 0;
             glGenTextures(1, &tex), glBindTexture(GL_TEXTURE_2D, tex);
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 16, 16, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+            {
+                GLint dfb = -1, rfb = -1, db = -1;
+                const GLenum e = glGetError();
+                glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &dfb), glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &rfb);
+                glGetIntegerv(GL_DRAW_BUFFER, &db);
+                if (e != GL_NO_ERROR || dfb || rfb || db != GL_BACK || glIsEnabled(GL_SCISSOR_TEST))
+                    printf("  before blit_scaled_clipped: error %x, draw fb %d, read fb %d, draw buffer %x, scissor %d\n", e, dfb, rfb, db,
+                           glIsEnabled(GL_SCISSOR_TEST));
+            }
             glGenFramebuffers(1, &fb), glBindFramebuffer(GL_READ_FRAMEBUFFER, fb);
             glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
             bool ok = glGetError() == GL_NO_ERROR;
+            if (!ok || glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+                printf("  read framebuffer %x, error %d\n", glCheckFramebufferStatus(GL_READ_FRAMEBUFFER), !ok);
             for (int k = 0; k < 4; ++k) {
                 const GLenum filter = k & 1 ? GL_LINEAR : GL_NEAREST;
                 const int sx0 = k & 2 ? 16 : 0, sx1 = 16 - sx0; // mirrored
                 static uint8_t whole[90 * 90 * 4], part[90 * 90 * 4];
                 glClearColor(0, 0, 0, 1), glClear(GL_COLOR_BUFFER_BIT);
                 glBlitFramebuffer(sx0, 0, sx1, 16, 40, 40, 130, 130, GL_COLOR_BUFFER_BIT, filter);
+                if (const GLenum e = glGetError(); e != GL_NO_ERROR && !k) printf("  error %x after the clear and the whole blit\n", e);
                 glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
                 glReadPixels(40, 40, 90, 90, GL_RGBA, GL_UNSIGNED_BYTE, whole);
                 glClear(GL_COLOR_BUFFER_BIT);
