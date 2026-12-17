@@ -61,7 +61,7 @@ const char* insert_spills(Vec<VInst>& code, const Vec<VReg>& regs, const Spill& 
 // Copy and immediate propagation, redundant compares, bit field combining and dead code (opt.cc). With in_place, values
 // returned by messages are used and values sent are computed in place, which fixed message registers do not allow.
 const char* optimize(Vec<VInst>& code, Vec<VReg>& regs, uint32_t payload, uint32_t simd, bool in_place, const Gen& g);
-// Immediates of instructions that take none become scalars of registers written at the start of the program.
+// Immediates of instructions that take none, and all doubles become scalars of registers written at the start of the program.
 const char* lower_constants(Vec<VInst>& code, Vec<VReg>& regs);
 // Reorders each basic block for latency while the registers in use stay below limit (sched.cc).
 const char* schedule(Vec<VInst>& code, const Vec<VReg>& regs, uint32_t payload, uint32_t limit, const Gen& g);

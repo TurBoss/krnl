@@ -63,12 +63,21 @@ struct LiveSet {
     }
 };
 
+// Bytes from one channel to the next
+uint32_t pitch(const Reg& r) { return type_size(r.type) * r.hstride; }
+
 // A wide instruction runs as two halves: the first half's result must not land on operands of the second.
 bool halves_overlap(const VInst& v, uint32_t s, const Nodes& N) {
     if (is_send(v.i.op)) return true;
     const Reg& r = v.i.src[s];
-    return v.vs[s] == kNoV || N.size_of(v.vs[s]) != 2 || N.size_of(v.vd) != 2 || r.vstride != 8 || r.width != 8 ||
-           r.hstride != 1 || type_size(r.type) != 4 || type_size(v.i.dst.type) != 4 || v.i.dst.hstride != 1;
+    return v.vs[s] == kNoV || N.size_of(v.vs[s]) != 2 || N.size_of(v.vd) != 2 || r.vstride != r.width * r.hstride ||
+           type_size(r.type) < 4 || pitch(r) * v.i.exec != 64 || pitch(v.i.dst) != pitch(r);
+}
+
+// Where the channels of a value are: 0 for a dword each, h + 1 for 8 bytes each from channel 8 * h on
+uint8_t lanes(const Inst& i) {
+    const bool wide = !i.nomask && !is_send(i.op) && i.exec >= 4 && type_size(i.dst.type) >= 4 && pitch(i.dst) == 8;
+    return wide ? static_cast<uint8_t>(i.group / 8 + 1) : 0;
 }
 
 // Blocks between the first and last one touching a node, whole loops included where it crosses their bounds. Channels
@@ -310,7 +319,11 @@ const char* allocate(Vec<VInst>& code, const Vec<VReg>& regs, uint32_t payload, 
     if (!live.init(N.units) || !G.cost.resize(N.nv)) return "out of memory";
     Spans span;
     if (!span.init(code, N, L)) return kNoMem;
-    bool wide = false;
+    bool wide = false, packed = false;
+    Vec<uint8_t> place; // lanes() of each register
+    if (!place.resize(N.base.size())) return kNoMem;
+    for (const VInst& v : code)
+        if (v.vd != kNoV && lanes(v.i)) place[v.vd] = lanes(v.i), packed = true;
     for (const VReg& r : regs) wide |= r.kind == RegKind::kValue && r.size > 1;
     auto message = [&](uint32_t x) { return x < N.nv && regs[x].kind != RegKind::kValue; };
     uint32_t weight = 1;
@@ -336,11 +349,12 @@ const char* allocate(Vec<VInst>& code, const Vec<VReg>& regs, uint32_t payload, 
                 };
                 for (const uint32_t u : live.list) conflict(u);
                 // NoMask writes reach the disabled channels of values that span this block, and so do 16 channel messages:
-                // their channels are not where a value in the same registers has them.
-                if (v.i.nomask || wide)
+                // their channels are not where a value in the same registers has them. The same holds for doubles and dwords.
+                if (v.i.nomask || wide || packed)
                     for (const uint32_t x : span.over)
-                        if (x != v.vd && N.in_mrf(x) == N.in_mrf(v.vd) && (v.i.nomask || message(v.vd) || message(x))) E.add(v.vd, x);
-                if (v.i.exec > 8 || is_send(v.i.op))
+                        if (x != v.vd && N.in_mrf(x) == N.in_mrf(v.vd) &&
+                            (v.i.nomask || (wide && (message(v.vd) || message(x))) || place[v.vd] != place[x])) E.add(v.vd, x);
+                if (v.i.exec > 8 || is_send(v.i.op) || pitch(v.i.dst) * v.i.exec > 32)
                     for (uint32_t s = 0; s < 3; ++s)
                         if (halves_overlap(v, s, N)) N.src(v, s, conflict);
                 if (!def_reads(v)) N.defs(v, [&](uint32_t u) { live.remove(u); });
