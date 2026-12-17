@@ -107,7 +107,7 @@ struct Prog {
     // Compute shaders with images: compiled per bound image formats (variants of a shell without code); a
     // variant whose compile failed stays as the key's software path
     bool img_shell = false, img_failed = false;
-    G80ImgFmt img_key[32] = {}; // per IR image unit
+    nv::ImgFmt img_key[32] = {}; // per IR image unit
     gpu::Vec<Prog*> img_variants;
     // Fragment program variants: colour results clamped per render target (blend shadows), antialiased line
     // coverage (line_aa_fs); key clamp_unorm | clamp_snorm << 8 | broadcast targets << 16 | kVariantLineAa

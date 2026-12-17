@@ -94,6 +94,13 @@ uint8_t logical_read(const Inst& in, int s) {
     case Op::kDp4: return 0xf;
     case Op::kLdG: case Op::kLdS: case Op::kAtomG: case Op::kAtomS: return 1;
     case Op::kStG: case Op::kStS: return s == 0 ? 1 : in.dst.mask;
+    case Op::kLdImg: case Op::kStImg: case Op::kAtomImg: {
+        if (s == 0) {
+            const TexInfo t = tex_info(in.target);
+            return static_cast<uint8_t>((1u << (t.nc + t.array)) - 1);
+        }
+        return in.op == Op::kStImg ? 0xf : 1;
+    }
     default: break;
     }
     if (op_info(in.op).cls != OpClass::kTex) return in.dst.mask;
@@ -499,6 +506,14 @@ private:
     Val buf_addr(uint8_t b, const Val& off);
     Pred buf_check(uint8_t b, const Val& off, uint32_t add);
     void atom_shared(const Inst& in);
+    void image(const Inst& in);
+    Val img_unpack(const nv::ImgFmt& f, uint32_t raw, uint8_t m);
+    Val img_pack(const nv::ImgFmt& f, const Val* v);
+    Val img_addr(uint16_t ib, Val x, Val y, Val z, bool has_y, bool has_z, bool l3d, uint32_t lb);
+    Val pack_unorm(Val x, uint32_t max);
+    Val pack_snorm(Val x, uint32_t max, uint32_t bits);
+    Val pack_ufloat(Val x, uint32_t mb);
+    Val srgb(Val x, bool encode);
     void exit_seq();
     bool prepass();
     void flow(const Inst& in, size_t idx);
@@ -558,10 +573,19 @@ bool Isel::prepass() {
         if (in.op == Op::kLdG || in.op == Op::kStG || in.op == Op::kAtomG) {
             if (in.unit >= kSm20MaxBufs) return fail("storage buffer binding >= kSm20MaxBufs");
             p_.sbuf_mask |= 1u << in.unit;
+            p_.mem_access = true, p_.stores |= in.op != Op::kLdG;
+        }
+        if (in.op == Op::kLdImg || in.op == Op::kStImg || in.op == Op::kAtomImg) {
+            if (in.unit >= 32 || !o_.images) return fail("image unit without a bound format");
+            if (gpu::shader::is_ms(in.target)) return fail("multisampled images are not implemented");
+            p_.img_units |= 1u << in.unit;
+            p_.mem_access = true, p_.stores |= in.op != Op::kLdImg;
         }
         if (in.op == Op::kBarrier) p_.barriers = true;
         if (op_info(in.op).cls == OpClass::kTex) p_.tex_mask |= 1u << hw_unit(in.unit);
     }
+
+    if (__builtin_popcount(p_.img_units) > static_cast<int>(kSm20MaxImages)) return fail("more than kSm20MaxImages images");
 
     // Control flow: SSY only where both arms reach the merge point (nv50_ir_from_nir visit(nir_if)), depth <= 6
     struct Open {
@@ -619,7 +643,7 @@ bool Isel::prepass() {
         for (uint32_t o = 0; o < m_.outputs.size(); ++o) {
             const Io& io = m_.outputs[o];
             if (io.sem == Sem::kColor && io.index >= 8) return fail("colour output index >= 8");
-            if (io.sem == Sem::kDepth) fp_rank_[o] = 4 * ncol, sph_.depth = p_.writes_depth = true;
+            if (io.sem == Sem::kDepth && !m_.early_depth) fp_rank_[o] = 4 * ncol, sph_.depth = p_.writes_depth = true;
         }
         p_.color_mask = sph_.color_rts;
     }
@@ -711,6 +735,7 @@ void Isel::exit_seq() {
     const uint32_t off = static_cast<uint32_t>(L_.imp.size());
     for (uint32_t o = 0; o < m_.outputs.size(); ++o) {
         const Io& io = m_.outputs[o];
+        if (io.sem == Sem::kDepth && m_.early_depth) continue; // tested before the shader: no effect
         const uint8_t wr = io.sem == Sem::kDepth ? static_cast<uint8_t>(out_wr_[o] & 1) : out_wr_[o];
         for (uint8_t c = 0; c < 4; ++c) {
             if (!(wr & (1u << c))) continue;
@@ -1487,8 +1512,8 @@ Pred Isel::buf_check(uint8_t b, const Val& off, uint32_t add) {
 
 void Isel::mem(const Inst& in) {
     const bool g = in.op == Op::kLdG || in.op == Op::kStG || in.op == Op::kAtomG;
-    if (in.op == Op::kLdImg || in.op == Op::kStImg || in.op == Op::kAtomImg) return void(fail("storage images are not implemented"));
-    if (!cs_) return void(fail("storage buffers and shared memory outside compute are not implemented"));
+    if (in.op == Op::kLdImg || in.op == Op::kStImg || in.op == Op::kAtomImg) return image(in);
+    if (!g && !cs_) return void(fail("internal: shared memory outside compute"));
     if (in.op == Op::kAtomS) return atom_shared(in);
     Val off = src(in, 0, 0);
     off.neg = off.abs = false;
@@ -1610,6 +1635,432 @@ void Isel::atom_shared(const Inst& in) {
     pnext_ = 0;
 }
 
+// ---- storage images (NVC0LoweringPass::handleSurfaceOpNVC0 / processSurfaceCoordsNVC0, own address math) ----
+
+// sRGB transfer function on a register: decode (encoded unorm to linear) or encode (linear clamped to [0, 1])
+Val Isel::srgb(Val x, bool encode) {
+    if (encode) {
+        const uint32_t t = L_.vreg();
+        sat_to(t, x);
+        x = vr(t);
+    }
+    const uint32_t lo = L_.vreg(), l = L_.vreg(), mm = L_.vreg(), e = L_.vreg(), r = L_.vreg();
+    op_fmul(lo, x, imm(f2u(encode ? 12.92f : 1.0f / 12.92f)), false);
+    if (encode) {
+        op_mufu(l, Mufu::kLg2, x, false);
+        op_fmul(mm, vr(l), imm(f2u(1.0f / 2.4f)), false);
+    } else {
+        const uint32_t t = L_.vreg();
+        op_ffma(t, x, imm(f2u(1.0f / 1.055f)), imm(f2u(0.055f / 1.055f)), false);
+        op_mufu(l, Mufu::kLg2, vr(t), false);
+        op_fmul(mm, vr(l), imm(f2u(2.4f)), false);
+    }
+    op_rro_mufu(e, Mufu::kEx2, vr(mm), false);
+    Val hi = vr(e);
+    if (encode) {
+        const uint32_t t = L_.vreg();
+        op_ffma(t, vr(e), imm(f2u(1.055f)), imm(f2u(-0.055f)), false);
+        hi = vr(t);
+    }
+    const uint8_t p0 = pnext_; // the predicate dies here
+    const Pred p = pnew();
+    op_fsetp(p, Cmp::kGt, x, imm(f2u(encode ? 0.0031308f : 0.04045f)));
+    emit(selp(kPh, kPh, kPh, p), vr(r), hi, vr(lo));
+    pnext_ = p0;
+    return vr(r);
+}
+
+// Memory component m of a texel in the raw words as a float / integer result (Mesa convertSurfaceFormat)
+Val Isel::img_unpack(const nv::ImgFmt& f, uint32_t raw, uint8_t m) {
+    uint32_t o = 0;
+    for (uint8_t i = 0; i < m; ++i) o += f.bits[i];
+    const uint32_t b = f.bits[m], sh = o % 32;
+    const Val w = vr(raw, static_cast<uint8_t>(o / 32));
+    if (b == 32) return w;
+    const Val e = vr(L_.vreg());
+    if (f.kind == nv::kImgSint || f.kind == nv::kImgSnorm) { // sign extended field
+        const Val t = vr(L_.vreg());
+        emit(shl(kPh, kPh, IImm{32 - sh - b}), t, w);
+        emit(shr(kPh, kPh, IImm{32 - b}, true), e, t);
+    } else {
+        Val t = w;
+        if (sh) emit(shr(kPh, kPh, IImm{sh}, false), t = vr(L_.vreg()), w);
+        if (sh + b < 32) emit(lop(kPh, LogicOp::kAnd, kPh, IImm{(1u << b) - 1}), e, t);
+        else mov_to(e, t);
+    }
+    const uint32_t r = L_.vreg();
+    switch (f.kind) {
+    case nv::kImgUnorm: {
+        const uint32_t t = L_.vreg();
+        emit(i2f(kPh, kPh, false), vr(t), kZ, e);
+        op_fmul(r, vr(t), imm(f2u(1.0f / static_cast<float>((1u << b) - 1))), false);
+        return vr(r);
+    }
+    case nv::kImgSnorm: {
+        const uint32_t t = L_.vreg(), s = L_.vreg();
+        emit(i2f(kPh, kPh, true), vr(t), kZ, e);
+        op_fmul(s, vr(t), imm(f2u(1.0f / static_cast<float>((1u << (b - 1)) - 1))), false);
+        op_fmnmx(r, vr(s), imm(f2u(-1.0f)), true, false);
+        return vr(r);
+    }
+    case nv::kImgFloat: { // halves; unsigned 11 / 10-bit floats with exponent and mantissa moved to the half position
+        Val h = e;
+        if (b != 16) emit(shl(kPh, kPh, IImm{15 - b}), h = vr(L_.vreg()), e);
+        emit(f2f_from_half(kPh, kPh), vr(r), kZ, h);
+        return vr(r);
+    }
+    default: return e;
+    }
+}
+
+// Image k is slot k: SULD.B raw loads converted here, SUST.P stores converted by the slot's rt format, atomics on
+// the SULEA address; the bounds predicate is explicit (the hardware out-of-range mode is not relied on)
+void Isel::image(const Inst& in) {
+    using gpu::shader::AtomOp;
+    const Sm20Image& key = o_.images[in.unit];
+    const nv::ImgFmt& f = key.fmt;
+    const bool st = in.op == Op::kStImg, atom = in.op == Op::kAtomImg, alias = aliases(in);
+    const uint32_t bytes = f.bytes(), nc = f.comps();
+    const bool atom_ok = bytes == 4 && nc == 1 &&
+                         (f.kind == nv::kImgUint || f.kind == nv::kImgSint || (f.kind == nv::kImgFloat && in.atom == AtomOp::kXchg));
+    uint32_t res[4] = {kNoV, kNoV, kNoV, kNoV};
+    auto finish = [&]() {
+        for (uint8_t c = 0; c < 4; ++c)
+            if (res[c] != kNoV) commit(in, c, res[c]);
+        pnext_ = 0;
+    };
+    if (!f.bits[0] || (atom && !atom_ok)) { // unbound: loads 0, nothing stored; atomics of other formats as gpu::sw
+        if (!st)
+            for (uint8_t c = 0; c < 4; ++c)
+                if (in.dst.mask & (1u << c)) mov_to(vr(res[c] = res_vreg(in, c, alias)), kZ);
+        return finish();
+    }
+    if (bytes > 16 || (bytes & (bytes - 1))) return void(fail("internal: image texel size"));
+    auto operand = [&](int s, uint8_t c) {
+        Val v = src(in, s, c);
+        v.neg = v.abs = false;
+        return reg(v, false);
+    };
+    // sources first: relative temp reads emit code
+    Val val = kZ, data = kZ;
+    if (st) { // slots: the four components in a tuple with sRGB encoded here, the slot has the linear format;
+              // global: the packed texel words
+        Val v[4];
+        for (uint8_t c = 0; c < 4; ++c) v[c] = operand(1, c);
+        if (f.srgb)
+            for (uint8_t c = 0; c < 3; ++c) v[c] = srgb(v[c], true);
+        if (o_.img_global) {
+            val = img_pack(f, v);
+        } else {
+            val = vr(L_.vreg(4));
+            for (uint8_t c = 0; c < 4; ++c) mov_to(vr(val.v, c), v[c]);
+        }
+    }
+    if (atom) {
+        if (in.atom == AtomOp::kCmpXchg) { // the comparand, then the new value in the next register
+            data = vr(L_.vreg(2));
+            mov_to(vr(data.v, 0), operand(2, 0));
+            mov_to(vr(data.v, 1), operand(1, 0));
+        } else {
+            data = operand(1, 0);
+        }
+    }
+    const TexTarget tt = in.target;
+    const Val x = operand(0, 0);
+    Val y = kZ, z = kZ;
+    bool has_y = false, has_z = false;
+    switch (tt) { // as gpu::sw texel()
+    case TexTarget::k1D: case TexTarget::kBuffer: break;
+    case TexTarget::k1DArray: z = operand(0, 1), has_z = true; break;
+    case TexTarget::k2D: case TexTarget::kRect: y = operand(0, 1), has_y = true; break;
+    default: y = operand(0, 1), z = operand(0, 2), has_y = has_z = true; break;
+    }
+    const uint32_t k = static_cast<uint32_t>(__builtin_popcount(p_.img_units & ((1u << in.unit) - 1)));
+    const uint16_t ib = static_cast<uint16_t>(kSm20ImgInfo + kSm20ImgInfoStride * k);
+    const bool l3d = key.l3d || tt == TexTarget::k3D;
+    p_.cbuf_mask |= 1;
+
+    // in bounds: x < width, y < height, layer / slice < layers (unsigned)
+    const Pred p = pnew();
+    emit(isetp(p, Cmp::kLt, R(x), CBuf{0, ib}, false), kZ, x, kZ, kZ, 0);
+    if (has_y) emit(isetp(p, Cmp::kLt, R(y), CBuf{0, static_cast<uint16_t>(ib + 4)}, false, p), kZ, y, kZ, kZ, 0);
+    if (has_z) emit(isetp(p, Cmp::kLt, R(z), CBuf{0, static_cast<uint16_t>(ib + 8)}, false, p), kZ, z, kZ, kZ, 0);
+
+    const uint32_t lb = static_cast<uint32_t>(__builtin_ctz(bytes));
+    const MemType mt = bytes == 1 ? MemType::kU8 : bytes == 2 ? MemType::kU16 : bytes == 4 ? MemType::kB32 : bytes == 8 ? MemType::kB64 : MemType::kB128;
+    Val ct = kZ, gaddr = kZ;
+    SuDim dim = SuDim::k1d;
+    if (o_.img_global) {
+        gaddr = img_addr(ib, x, y, z, has_y, has_z, l3d, lb);
+    } else {
+        // slot coordinates: loads and atomics address bytes in x, stores texels
+        Val hx = x;
+        if (!st && lb) emit(shl(kPh, kPh, IImm{lb}), hx = vr(L_.vreg()), x);
+        Val c[3] = {hx, kZ, kZ};
+        uint8_t n = 1;
+        if (l3d) {
+            // z blocks side by side: x' = x within the GOB row + ((x GOB << tz) + z within the block) GOBs,
+            // y' = y + (z block) * (rows of the level); tz from c[0], the GOB width in x units from the format
+            const uint32_t tx = st ? 6 - lb : 6;
+            const CBuf tz{0, static_cast<uint16_t>(ib + 20)};
+            Val zz = vr(L_.vreg());
+            if (has_z) emit(iadd(kPh, R(z), CBuf{0, static_cast<uint16_t>(ib + 16)}), zz, z);
+            else mov_to(zz, cbv(0, ib + 16));
+            const Val zt = vr(L_.vreg()), zb = vr(L_.vreg()), zi = vr(L_.vreg()), q = vr(L_.vreg()), xm = vr(L_.vreg());
+            emit(shr(kPh, kPh, tz, false), zt, zz);
+            emit(shl(kPh, kPh, tz), zb, zt);
+            emit(iadd(kPh, kPh, kPh, false, true), zi, zz, zb);
+            emit(shr(kPh, R(hx), IImm{tx}, false), q, hx);
+            emit(shl(kPh, kPh, tz), q, q);
+            emit(iadd(kPh, kPh, kPh), q, q, zi);
+            emit(shl(kPh, kPh, IImm{tx}), q, q);
+            emit(lop(kPh, LogicOp::kAnd, R(hx), IImm{(1u << tx) - 1}), xm, hx);
+            c[0] = vr(L_.vreg());
+            emit(lop(kPh, LogicOp::kOr, kPh, kPh), c[0], q, xm);
+            c[1] = vr(L_.vreg());
+            emit(imul(kPh, kPh, CBuf{0, static_cast<uint16_t>(ib + 24)}), c[1], zt);
+            if (has_y) emit(iadd(kPh, kPh, R(y)), c[1], c[1], y);
+            n = 2, dim = SuDim::k2d;
+        } else if (has_z) { // arrays and cubes: e2d with the layer as 256-byte units of the layer stride
+            c[1] = y;
+            c[2] = vr(L_.vreg());
+            emit(imul(kPh, R(z), CBuf{0, static_cast<uint16_t>(ib + 12)}), c[2], z);
+            n = 3, dim = SuDim::kE2d;
+        } else if (has_y) {
+            c[1] = y, n = 2, dim = SuDim::k2d;
+        }
+        ct = c[0];
+        if (n > 1 || ct.k != kVReg) {
+            ct = vr(L_.vreg(n));
+            for (uint8_t i = 0; i < n; ++i) mov_to(vr(ct.v, i), c[i]);
+        }
+    }
+    const uint8_t slot = static_cast<uint8_t>(k);
+
+    if (st) {
+        if (o_.img_global) emit(with_pred(stg(kPh, 0, kPh, true, mt), p), val, gaddr, kZ, kZ, 0);
+        else emit(with_pred(sust_p(kPh, 0xf, slot, dim, kPh), p), val, ct, kZ, kZ, 0);
+        return finish();
+    }
+    if (atom) {
+        using gpu::shader::AtomOp;
+        AtomHw op = AtomHw::kAdd;
+        bool sgn = false;
+        switch (in.atom) {
+        case AtomOp::kAdd: op = AtomHw::kAdd; break;
+        case AtomOp::kIMin: op = AtomHw::kMin, sgn = true; break;
+        case AtomOp::kIMax: op = AtomHw::kMax, sgn = true; break;
+        case AtomOp::kUMin: op = AtomHw::kMin; break;
+        case AtomOp::kUMax: op = AtomHw::kMax; break;
+        case AtomOp::kAnd: op = AtomHw::kAnd; break;
+        case AtomOp::kOr: op = AtomHw::kOr; break;
+        case AtomOp::kXor: op = AtomHw::kXor; break;
+        case AtomOp::kXchg: op = AtomHw::kExch; break;
+        case AtomOp::kCmpXchg: op = AtomHw::kCas; break;
+        }
+        const bool cas = op == AtomHw::kCas;
+        Val addr = gaddr;
+        if (!o_.img_global) {
+            addr = vr(L_.vreg(2));
+            for (uint8_t w = 0; w < 2; ++w) mov_to(vr(addr.v, w), kZ);
+            emit(with_pred(sulea(kPh, MemType::kB32, slot, dim, kPh), p), addr, ct); // as Mesa, only in bounds
+        }
+        const uint32_t d = L_.vreg();
+        mov_to(vr(d), kZ);
+        LInst& a = emit(with_pred(atomg(op, kPh, kPh, 0, cas ? Reg{0} : R(data), true, sgn, cas ? Reg{1} : RZ), p), vr(d), addr,
+                        data, cas ? vr(data.v, 1) : kZ);
+        a.pos[0] = 43, a.pos[2] = 14;
+        if (in.dst.mask & 1) res[0] = d;
+        for (uint8_t i = 1; i < 4; ++i)
+            if (in.dst.mask & (1u << i)) mov_to(vr(res[i] = res_vreg(in, i, alias)), kZ);
+        return finish();
+    }
+
+    // loads: the raw words (0 outside), then the components
+    const uint32_t words = bytes < 4 ? 1 : bytes / 4;
+    const uint32_t raw = L_.vreg(static_cast<uint8_t>(words));
+    for (uint8_t w = 0; w < words; ++w) mov_to(vr(raw, w), kZ);
+    LInst& ld = o_.img_global ? emit(with_pred(ldg(kPh, kPh, 0, true, mt), p), vr(raw), gaddr)
+                              : emit(with_pred(suld_b(kPh, mt, slot, dim, kPh), p), vr(raw), ct);
+    ld.early_clobber = true;
+    const bool flt = f.kind == nv::kImgUnorm || f.kind == nv::kImgSnorm || f.kind == nv::kImgFloat;
+    for (uint8_t ch = 0; ch < 4; ++ch) {
+        if (!(in.dst.mask & (1u << ch))) continue;
+        const uint8_t m = f.bgra && ch != 3 ? static_cast<uint8_t>(2 - ch) : ch;
+        res[ch] = res_vreg(in, ch, alias);
+        if (m < nc) {
+            Val u = img_unpack(f, raw, m);
+            if (f.srgb && ch != 3) u = srgb(u, false);
+            mov_to(vr(res[ch]), u);
+        } else {
+            mov_to(vr(res[ch]), ch == 3 ? imm(flt ? f2u(1.0f) : 1u) : kZ);
+        }
+    }
+    finish();
+}
+
+// Global image path: u64 address of texel (x, y, z) in the block-linear VM view (GF100 GOB 64 bytes x 8 rows,
+// blocks of 2^ty GOB rows and 2^tz slices); offsets fit 32 bits (img_slot refuses larger layouts)
+Val Isel::img_addr(uint16_t ib, Val x, Val y, Val z, bool has_y, bool has_z, bool l3d, uint32_t lb) {
+    auto cb = [&](uint32_t w) { return CBuf{0, static_cast<uint16_t>(ib + 4 * w)}; };
+    const Val xb = vr(L_.vreg()), off = vr(L_.vreg()), t = vr(L_.vreg());
+    if (lb) emit(shl(kPh, R(x), IImm{lb}), xb, x);
+    else mov_to(xb, x);
+    emit(lop(kPh, LogicOp::kAnd, kPh, IImm{63}), off, xb);
+    emit(shr(kPh, kPh, IImm{6}, false), t, xb); // GOB column, blocks of (9 + ty + tz) address bits
+    emit(shl(kPh, kPh, cb(13)), t, t);
+    emit(iadd(kPh, kPh, kPh), off, off, t);
+    if (has_y) {
+        const Val g = vr(L_.vreg()), yb = vr(L_.vreg()), u = vr(L_.vreg());
+        emit(lop(kPh, LogicOp::kAnd, R(y), IImm{7}), u, y);
+        emit(shl(kPh, kPh, IImm{6}), u, u);
+        emit(iadd(kPh, kPh, kPh), off, off, u);
+        emit(shr(kPh, R(y), IImm{3}, false), g, y);
+        emit(shr(kPh, kPh, cb(7), false), yb, g); // block row
+        emit(shl(kPh, kPh, cb(7)), u, yb);
+        emit(iadd(kPh, kPh, kPh, false, true), u, g, u); // GOB row in the block
+        emit(shl(kPh, kPh, IImm{9}), u, u);
+        emit(iadd(kPh, kPh, kPh), off, off, u);
+        emit(imul(kPh, kPh, cb(10)), u, yb);
+        emit(iadd(kPh, kPh, kPh), off, off, u);
+    }
+    if (l3d) { // slice z + first z: z block row and slice in the block
+        const Val zz = vr(L_.vreg()), zb = vr(L_.vreg()), u = vr(L_.vreg());
+        if (has_z) emit(iadd(kPh, R(z), cb(4)), zz, z);
+        else mov_to(zz, cbv(0, ib + 16));
+        emit(shr(kPh, kPh, cb(5), false), zb, zz);
+        emit(shl(kPh, kPh, cb(5)), u, zb);
+        emit(iadd(kPh, kPh, kPh, false, true), u, zz, u);
+        emit(shl(kPh, kPh, cb(12)), u, u);
+        emit(iadd(kPh, kPh, kPh), off, off, u);
+        emit(imul(kPh, kPh, cb(11)), u, zb);
+        emit(iadd(kPh, kPh, kPh), off, off, u);
+    } else if (has_z) { // layers
+        const Val u = vr(L_.vreg());
+        emit(imul(kPh, R(z), cb(11)), u, z);
+        emit(iadd(kPh, kPh, kPh), off, off, u);
+    }
+    const uint32_t pr = L_.vreg(2);
+    emit(iadd_cc(kPh, kPh, cb(8)), vr(pr, 0), off);
+    emit(iadd_x(kPh, RZ, cb(9)), vr(pr, 1));
+    return vr(pr);
+}
+
+// Exact round to nearest of sat(x) * max (gpu::sw unorm): FFMA and truncation, minus one where the fused
+// residual sat(x) * max + 0.5 - t is negative
+Val Isel::pack_unorm(Val x, uint32_t max) {
+    const uint32_t c = L_.vreg(), t = L_.vreg(), ti = L_.vreg(), tf = L_.vreg(), h = L_.vreg(), r = L_.vreg();
+    sat_to(c, reg(x, true));
+    op_ffma(t, vr(c), imm(f2u(static_cast<float>(max))), imm(f2u(0.5f)), false);
+    emit(f2i(kPh, kPh, false, Rnd::kZ, kF), vr(ti), kZ, vr(t));
+    emit(i2f(kPh, kPh, false), vr(tf), kZ, vr(ti));
+    emit(fadd(kPh, kPh, FImm{f2u(0.5f)}, Mod::kNegA | kF), vr(h), vr(tf));
+    op_ffma(r, vr(c), imm(f2u(static_cast<float>(max))), vr(h), false);
+    const uint8_t p0 = pnext_;
+    const Pred p = pnew();
+    op_fsetp(p, Cmp::kLt, vr(r), kZ);
+    emitp(iadd(kPh, kPh, IImm{0xffffffffu}), p, vr(ti), vr(ti));
+    pnext_ = p0;
+    return vr(ti);
+}
+
+// gpu::sw PxNorm signed: floor(clamp(x, -1, 1) * max + 0.5) in single precision, low bits
+Val Isel::pack_snorm(Val x, uint32_t max, uint32_t bits) {
+    const uint32_t lo = L_.vreg(), cl = L_.vreg(), m = L_.vreg(), a = L_.vreg(), i = L_.vreg();
+    op_fmnmx(lo, reg(x, true), imm(f2u(1.0f)), false, false);
+    op_fmnmx(cl, vr(lo), imm(f2u(-1.0f)), true, false);
+    op_fmul(m, vr(cl), imm(f2u(static_cast<float>(max))), false);
+    op_fadd(a, vr(m), imm(f2u(0.5f)), false);
+    emit(f2i(kPh, kPh, true, Rnd::kM, kF), vr(i), kZ, vr(a));
+    if (bits < 32) emit(lop(kPh, LogicOp::kAnd, kPh, IImm{(1u << bits) - 1}), vr(i), vr(i));
+    return vr(i);
+}
+
+// gpu::sw f2uf<M>: unsigned small float with a 5-bit exponent, nearest even, saturating; negative 0, NaN max + 2
+Val Isel::pack_ufloat(Val x, uint32_t mb) {
+    const uint32_t max = (31u << mb) - 1u;
+    const Val v = reg(x, false), ax = vr(L_.vreg()), e = vr(L_.vreg()), mant = vr(L_.vreg()), vv = vr(L_.vreg());
+    const Val sh = vr(L_.vreg()), r = vr(L_.vreg()), h = vr(L_.vreg()), n = vr(L_.vreg());
+    const uint8_t p0 = pnext_;
+    emit(lop(kPh, LogicOp::kAnd, R(v), IImm{0x7fffffffu}), ax, v);
+    emit(shr(kPh, kPh, IImm{23}, false), e, ax);
+    emit(lop(kPh, LogicOp::kAnd, kPh, IImm{0x7fffffu}), mant, ax);
+    emit(lop(kPh, LogicOp::kOr, kPh, IImm{0x800000u}), mant, mant);
+    emit(iadd(kPh, kPh, IImm{0u - (112u << 23)}), vv, ax);
+    const Pred pd = pnew();
+    emit(isetp(pd, Cmp::kLt, kPh, IImm{113}, false), kZ, e);
+    emit(selp(kPh, kPh, kPh, pd), vv, mant, vv); // denormal: the mantissa with its implicit one
+    emit(iadd(kPh, kPh, IImm{136u - mb}, true), sh, e); // shift max(23 - M, 136 - M - e), at most 31
+    emit(imnmx(kPh, kPh, IImm{23u - mb}, true, true), sh, sh);
+    emit(imnmx(kPh, kPh, IImm{31}, false, true), sh, sh);
+    emit(shr(kPh, kPh, kPh, false), r, vv, sh); // nearest even: + half - 1 + lsb, then shift
+    emit(lop(kPh, LogicOp::kAnd, kPh, IImm{1}), r, r);
+    emit(iadd(kPh, kPh, kPh), n, vv, r);
+    mov_to(h, imm(1));
+    emit(shl(kPh, kPh, kPh), h, h, sh);
+    emit(shr(kPh, kPh, IImm{1}, false), h, h);
+    emit(iadd(kPh, kPh, kPh), n, n, h);
+    emit(iadd(kPh, kPh, IImm{0xffffffffu}), n, n);
+    emit(shr(kPh, kPh, kPh, false), n, n, sh);
+    emit(imnmx(kPh, kPh, IImm{max}, false, false), n, n);
+    const Pred q = pnew();
+    const Val inf = vr(L_.vreg());
+    mov_to(inf, imm(0x7f800000u));
+    emit(isetp(q, Cmp::kEq, kPh, kPh, false), kZ, ax, inf);
+    emitp(mov(kPh, IImm{max + 1}), q, n);
+    emit(isetp(q, Cmp::kLt, R(v), IImm{0}, true), kZ, v);
+    emitp(mov(kPh, RZ), q, n);
+    emit(isetp(q, Cmp::kGt, kPh, kPh, false), kZ, ax, inf);
+    emitp(mov(kPh, IImm{max + 2}), q, n);
+    pnext_ = p0;
+    return n;
+}
+
+// Texel words of the four channel values (sRGB already encoded) as the gpu::sw pack functions store them
+Val Isel::img_pack(const nv::ImgFmt& f, const Val* v) {
+    const uint32_t bytes = f.bytes(), nc = f.comps(), words = bytes < 4 ? 1 : bytes / 4;
+    const uint32_t raw = L_.vreg(static_cast<uint8_t>(words));
+    bool init[4] = {};
+    uint32_t o = 0;
+    for (uint8_t m = 0; m < nc; ++m) {
+        const uint32_t b = f.bits[m], sh = o % 32, w = o / 32;
+        o += b;
+        const Val x = v[f.bgra && m != 3 ? 2 - m : m];
+        Val e;
+        switch (f.kind) {
+        case nv::kImgUnorm: e = pack_unorm(x, b == 32 ? 0xffffffffu : (1u << b) - 1); break;
+        case nv::kImgSnorm: e = pack_snorm(x, (1u << (b - 1)) - 1, b); break;
+        case nv::kImgFloat:
+            if (b == 32) {
+                e = reg(x, false);
+            } else if (b == 16) {
+                e = vr(L_.vreg());
+                emit(f2f_to_half(kPh, kPh), e, kZ, reg(x, false));
+                emit(lop(kPh, LogicOp::kAnd, kPh, IImm{0xffff}), e, e);
+            } else {
+                e = pack_ufloat(x, b - 5);
+            }
+            break;
+        default: // integers keep their low bits
+            e = reg(x, false);
+            if (b < 32) {
+                const Val t = vr(L_.vreg());
+                emit(lop(kPh, LogicOp::kAnd, R(e), IImm{(1u << b) - 1}), t, e);
+                e = t;
+            }
+            break;
+        }
+        if (sh) {
+            const Val t = vr(L_.vreg());
+            emit(shl(kPh, R(e), IImm{sh}), t, e);
+            e = t;
+        }
+        if (!init[w]) mov_to(vr(raw, static_cast<uint8_t>(w)), e), init[w] = true;
+        else emit(lop(kPh, LogicOp::kOr, kPh, R(e)), vr(raw, static_cast<uint8_t>(w)), vr(raw, static_cast<uint8_t>(w)), e);
+    }
+    return vr(raw);
+}
+
 const char* Isel::run() {
     fp_ = m_.stage == Stage::kFragment;
     cs_ = m_.stage == Stage::kCompute;
@@ -1628,7 +2079,7 @@ const char* Isel::run() {
     exit_seq();
     sph_.kills = p_.kills;
     sph_.broadcast = o_.color0_broadcast;
-    p_.early_depth = fp_ && m_.early_depth && !p_.kills && !p_.writes_depth;
+    p_.early_depth = fp_ && m_.early_depth; // NVK: SET_API_MANDATED_EARLY_Z = early_fragment_tests
     if (!err_ && (L_.failed() || cf_.failed())) err_ = "out of memory";
     return err_;
 }
