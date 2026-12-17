@@ -1240,9 +1240,19 @@ bool blit_rect(Device& d, const P::Surface& dst, const P::Rect& dr, const P::Sur
                           ? d.blt_tiled && blt_copy(d, di.bytes, {to.addr, to.pitch, to.tiled_y}, dr.x, dr.y,
                                                     {from.addr, from.pitch, from.tiled_y}, sr.x, sr.y, dr.w, dr.h)
                           : blt_blit(d, ds, dr, ss, sr);
-    if (!done && copy && d.blt_tiled && rects_overlap(ds, dr, ss, sr)) { // within the same rows
+    if (!done && copy && (d.blt_tiled || to.tiled_y) && rects_overlap(ds, dr, ss, sr)) { // within the same rows
         const uint32_t row = (dr.w * di.bytes + 63) & ~63u;
         if (!staging(d, uint64_t{row} * dr.h)) return false;
+        if (!d.blt_tiled) {
+            CopyRect out, in;
+            from.format = to.format = fmt_uint_alias(di.bytes), from.integer = to.integer = true;
+            out.dst = from, out.dst.addr = d.r3d->staging.gtt, out.dst.pitch = row, out.dst.tiled_y = false;
+            out.dst.width = dr.w, out.dst.height = dr.h;
+            out.src = from, out.sx = sr.x, out.sy = sr.y, in.src = out.dst, in.dst = to, in.dx = dr.x, in.dy = dr.y;
+            out.w = in.w = dr.w, out.h = in.h = dr.h;
+            if (!rect_copies(d, &out, 1) || !rect_copies(d, &in, 1)) return no(d, "blit within rows");
+            return shadows_gpu_wrote(d, ds.mem), true;
+        }
         const BltSurf mid{d.r3d->staging.gtt, row};
         if (!blt_copy(d, di.bytes, mid, 0, 0, {from.addr, from.pitch, from.tiled_y}, sr.x, sr.y, dr.w, dr.h) ||
             !blt_copy(d, di.bytes, {to.addr, to.pitch, to.tiled_y}, dr.x, dr.y, mid, 0, 0, dr.w, dr.h))

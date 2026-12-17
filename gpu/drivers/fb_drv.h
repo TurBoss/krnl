@@ -338,6 +338,8 @@ struct FbDev {
     // needed. One view at a time; false: no view now, gpu-srv copies through a linear BO.
     bool (*color_cpu_begin)(FbDev* self, const ColorSurf& s, const gpu::pipe::Rect& r, bool keep, CpuRows& out) = nullptr;
     void (*color_cpu_end)(FbDev* self, const ColorSurf& s, const gpu::pipe::Rect& r, bool written) = nullptr;
+    // Optional: pixels of r to rows of the CPU that are `pitch` apart, for large reads. False: through a view.
+    bool (*color_read)(FbDev* self, const ColorSurf& s, const gpu::pipe::Rect& r, uint8_t* out, uint32_t pitch) = nullptr;
     // Optional: the 2D engine, if dst or src is tiled; queued in order with other work. Copies handle overlap like memmove
     // or refuse it. False leaves dst alone: not this operation on these surfaces, the pipe takes it.
     bool (*color_2d)(FbDev* self, const ColorOp& op) = nullptr;

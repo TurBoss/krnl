@@ -51,7 +51,7 @@ uint64_t tile_at(uint32_t tiling, uint32_t pitch, uint64_t x, uint64_t y) {
 
 enum : uint32_t { kEngine = 1, kPipe = 2, kBlit = 4, kView = 8 };
 uint32_t g_off, g_flaky, g_declined; // hooks that always and sometimes decline; those that did
-uint32_t g_fills, g_copies2d, g_monos, g_tiled_draws, g_tiled_blits, g_views;
+uint32_t g_fills, g_copies2d, g_monos, g_tiled_draws, g_tiled_blits, g_views, g_reads;
 uint64_t g_fence;
 bool g_no_clear;
 bool declines(uint32_t what) {
@@ -193,6 +193,16 @@ void card_end(fb::FbDev*, const fb::ColorSurf& s, const P::Rect& r, bool written
     check(!outside, "the CPU wrote outside of its view");
     for (uint32_t y = 0; written && y < r.h; ++y)
         for (uint32_t x = 0; x < row; ++x) *byte_of(s, r.x * b + x, r.y + y) = g_stage[kMargin + size_t{y} * g_stage_pitch + x];
+}
+
+bool card_read(fb::FbDev*, const fb::ColorSurf& s, const P::Rect& r, uint8_t* out, uint32_t pitch) {
+    known(s, "color_read"), check(!g_open, "a read within a view");
+    const uint32_t b = pixel_bytes(s.fmt), row = r.w * b;
+    check(r.w && r.h && r.x + r.w <= s.width && r.y + r.h <= s.height && pitch >= row && pitch < row + 4, "the rectangle of color_read");
+    const bool fails = declines(kView); // in the middle
+    for (uint32_t y = 0; y < (fails ? r.h / 2 : r.h); ++y)
+        for (uint32_t x = 0; x < row; ++x) out[size_t{y} * pitch + x] = fails ? 0x5a : *byte_of(s, r.x * b + x, r.y + y);
+    return g_reads += !fails, !fails;
 }
 
 bool card_2d(fb::FbDev*, const fb::ColorOp& op) {
@@ -795,7 +805,7 @@ fb::FbDev* fb::probe_fb(abi::IoRing&) {
     d.pipe_draw_supported = [](fb::FbDev*, const P::State&, const P::Draw&) { return !declines(kPipe); };
     d.pipe_copy = [](fb::FbDev*, uint64_t to, uint64_t from, uint64_t n) { return plain(to, n, "pipe_copy"), plain(from, n, "pipe_copy"), memmove(at(to), at(from), n), true; };
     d.pipe_2d_pitch = 64, d.pipe_cpu_upload = true, d.pipe_tex_linear = true;
-    d.color_layout = card_layout, d.color_2d = card_2d, d.color_cpu_begin = card_begin, d.color_cpu_end = card_end;
+    d.color_layout = card_layout, d.color_2d = card_2d, d.color_cpu_begin = card_begin, d.color_cpu_end = card_end, d.color_read = card_read;
     d.color_show = [](fb::FbDev*, const fb::ColorSurf& s, bool) { return known(s, "color_show"), check(s.shows, "color_show"), g_display = {true, s, 0, g_display.shows + 1}, true; };
     return &d;
 }
@@ -808,8 +818,8 @@ int main(int argc, char** argv) {
     paths();
     g_card.pipe_tex_linear = true, commands(argc > 1 ? static_cast<uint32_t>(atoi(argv[1])) : 39);
     g_card.pipe_tex_linear = false, commands(13); // sources are copied before they are sampled
-    check(g_fills && g_copies2d && g_monos && g_tiled_draws && g_tiled_blits && g_views, "each path ran: %u %u %u %u %u %u", g_fills, g_copies2d, g_monos, g_tiled_draws, g_tiled_blits, g_views);
-    printf("color_test: %d checks, %d failed; %u fills, %u copies, %u mono, %u draws, %u blits, %u views\n", g_pass + g_fail, g_fail, g_fills, g_copies2d, g_monos, g_tiled_draws, g_tiled_blits, g_views);
+    check(g_fills && g_copies2d && g_monos && g_tiled_draws && g_tiled_blits && g_views && g_reads, "each path ran: %u %u %u %u %u %u", g_fills, g_copies2d, g_monos, g_tiled_draws, g_tiled_blits, g_views);
+    printf("color_test: %d checks, %d failed; %u fills, %u copies, %u mono, %u draws, %u blits, %u views, %u reads\n", g_pass + g_fail, g_fail, g_fills, g_copies2d, g_monos, g_tiled_draws, g_tiled_blits, g_views, g_reads);
     fflush(stdout);
     _Exit(g_fail != 0);
 }

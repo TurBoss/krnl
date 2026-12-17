@@ -109,13 +109,15 @@ Bridge can do after Intel's manual, with the state of the driver, is in [intel-g
 - The engine orders overlapping copies within one surface itself, in all 8 directions.
 - Rows of `XY_MONO_SRC_COPY_IMMEDIATE` are padded to 16 bits, the command to 8 bytes.
 - The self-test at the start checks all of this with the CPU. What fails stays on the CPU.
-- Y tiles are copied by the render engine. The blitter can do it after a switch (`BCS_SWCTRL`, 1 to 16 bytes per texel
-  were correct), but the two engines wait for each other: glgears at 2160x1440 fell from 126 to 55 frames per second.
+- Y tiles are copied by the render engine. The blitter of Sandy Bridge has none (PRM volume 1 part 2, 4.5.5: "Linear and X-Major
+  only"). That of Haswell can do it after a switch (`BCS_SWCTRL`, 1 to 16 bytes per texel were correct), for which the manual asks
+  for a flush, so the two engines wait for each other: glgears at 2160x1440 fell from 126 to 55 frames per second.
+- Large reads go through 2 MB of cached memory. The GPU writes one half while the CPU copies from the other (`read_bands()`).
 
-## X-tiled windows (`tiles.cc`)
+## Tiled colour buffers (`tiles.cc`)
 
 Buffers with the hints target and scanout in a format of the plane (BGRA8, also sRGB) get X tiles from `color_layout`, 512 bytes x
-8 rows each. Other buffers stay linear for now. They are drawn to, sampled and copied as they are, without a copy in Y tiles.
+8 rows each. Buffers with the hint target alone (renderbuffers, windows that are copied to the screen) get Y tiles.
 `tile_scanout` starts on, `set tile_scanout 0` makes new buffers linear. The firmware's framebuffer stays linear. The first buffer
 with `kGemFlagScanout` is placed there, as `kDrmCapBoScanout` in the answer tells the client. On a machine with a
 console that is the terminal, for as long as it runs. A program that gets the screen itself was not tried on this hardware since. Windows have two tiled buffers. `tiled=` in the status counts the
@@ -138,9 +140,29 @@ shows 320 to 378 linear and 772 to 971 in tiles. `glbench raster`, medians of si
 | 16 layers back to front, front to back | 1721, 155 | 399, 75 |
 | frame with swap | 8455 | 6876 |
 
-A colour buffer that is not for the screen has linear rows and a Y-tiled shadow from a full clear until the CPU reads it
-(`render_shadow.cc`), and then draws like the linear window: a copy of 1024x1024 into a renderbuffer takes 565 us, and 1760 us once
-`glReadPixels` has read that renderbuffer.
+Off the screen, buffers are in Y tiles (`tile_rt`, on): 128 bytes x 32 rows, the fastest for the render engine and the sampler. There
+is no second copy. Draws, reads, uploads, 2D commands and blits use these tiles:
+
+| Access | Unit |
+|---|---|
+| draws, sampling, blits | render engine |
+| fills and copies of 2D commands, also between tiles and rows (`tiles_2d()`) | render engine; a copy within the same pixels goes through `staging` |
+| text of 1 bpp | pipe of gpu-srv |
+| reads by the CPU | render engine to cached memory, fewer than 24 texels one by one |
+| pixels the CPU only writes | aperture behind a fence with the bit Tile Walk |
+
+MacBook Air, `glbench`, 1024x1024, in us, before (linear rows and a Y-tiled copy from a full clear to the first read) and with Y tiles:
+
+| us | before | Y tiles |
+|---|---|---|
+| copy of a texture to a renderbuffer | 560 | 561 |
+| the same after `glReadPixels` read the renderbuffer | 1754 | 562 |
+| `glReadPixels` of the renderbuffer | 3014 | 4098 |
+
+That read waited for the GPU after each MB. Since then the GPU works ahead, which is not measured yet.
+
+Linear are: the firmware's framebuffer, where the kernel writes its log; buffers shared with clients; buffer objects and buffer
+textures; 1D textures, as one row gains nothing; 2D surfaces without a hint; and all of them if the GPU swizzles address bits.
 
 - `color_show` writes pitch, offset and `DSPCNTR` only if they change, then `DSPSURF`, which takes up all of them at the next
   vertical blank. `hw_set_scanout`, a mode change and the stop of gpu-srv go back to linear rows in the same way.
@@ -149,20 +171,22 @@ A colour buffer that is not for the screen has linear rows and a Y-tiled shadow 
   address are the firmware's if a fence shows them as rows (Apple), else they are left from half a flip.
 - A gpu-srv from before X tiles stops on such a plane (`the plane shows a tiled surface`) and goes on with `boot-fb`, so the screen
   cannot be read. Load the present one over rshd: `echo load gpu-srv <file> > /proc/svc`. Tried on the Surface.
-- `color_2d`: the blitter fills, copies (linear to tiles and back, too) and draws text in X tiles, with the pitch in dwords.
+- `color_2d` in X tiles: the blitter fills, copies (linear to tiles and back, too) and draws text in X tiles, with the pitch in dwords.
   Pixels of 64 and 128 bits are copied as several, fills of them are refused.
-- `color_cpu_begin` copies what the CPU reads to cached memory with the blitter, and `color_cpu_end` copies it back if the CPU wrote.
+- `color_cpu_begin` copies what the CPU reads from X tiles to cached memory with the blitter, and `color_cpu_end` copies it back if the CPU wrote.
   Fewer than 24 texels are read one by one without a fence. An uncached read of 32 bits takes 83 ns on the HD 3000, with a fence or without.
   Reading the window of 1366x768 took 94 ms that way and takes 3.2 ms now, 3.0 ms from linear rows (`glbench read`).
 - Pixels that the CPU only writes go to the aperture behind a fence register, 16 on Gen6 and 32 on Gen7.5. The least
-  recently used one is taken, freeing the buffer gives its register back. All are cleared at the start.
+  recently used one is taken, freeing the buffer gives its register back. A reset of the
+  engines keeps the registers (PRM volume 1 part 2), so they are cleared when the driver stops, and at the start before the
+  entries of the GTT change.
 - The self-test of the blitter runs again in X tiles, with the CPU behind a fence. If both do not see the same tiles, or if
   the GPU swizzles address bits in another way than the display (`tiling:` in the log), all buffers stay linear.
 - `plane_tiled`, `plane_stride` and `plane_offset` (in the pool) in `/dev/fb0/ctl` are read from the registers of the plane.
 - `set crc 1` has the pipe calculate a checksum of each frame of the plane (`set crc 2`: behind cursor and colour conversion), until
   `set crc 0`. Each read of the status then waits for the end of a frame and shows `crc_frame` and `crc`. Haswell has one sum,
   Sandy Bridge three. `set plane_tiled 0` shows tiles as rows, to prove that the sum sees it.
-- `tiletest [flips]` compares a tiled buffer with a linear one after the same commands, read through a fence and through a copy by the
+- `tiletest [flips]` compares tiled buffers, for the screen and off it, with a linear one after the same commands, read through a fence and through a copy by the
   GPU, then the registers of the plane and the checksums after each flip. `tiletest hold` shows tiles for a minute.
 
 ## Display (`display.cc`)
@@ -317,7 +341,7 @@ What differs from Gen7.5:
 - Every flush of the render cache and every depth stall follows a stall and a write without flush bits.
 - 4x multisampling keeps the colour samples interleaved: resolves fetch by sample number, clears draw with all samples.
   Formats up to 64 bits a pixel and surfaces up to 4096×4094.
-- Render targets of 128 bits a pixel cannot be Y-tiled and stay linear, layered ones through a linear shadow.
+- Render targets of 128 bits a pixel cannot be Y-tiled and are X-tiled.
 - From the errata of the PRM, in use on the MacBook Air: at most 28 GS threads, a draw of one point after
   power up (`power_up60()`), and a rejected draw before the VS takes URB space of the GS (`emit_gs_fence()`).
 - The draw after power up goes ahead of the first batch, whoever sends it, as `request_batch()` runs it. The start of the

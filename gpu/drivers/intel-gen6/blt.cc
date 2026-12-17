@@ -169,29 +169,44 @@ bool mono_hook(FbDev* self, uint32_t off, uint32_t pitch_px, uint32_t x, uint32_
 // Memory for d.readback with at least that many bytes
 bool readback_reserve(Device& d, uint64_t bytes) {
     if (d.readback.size >= bytes) return true;
-    if (d.readback && !engine_idle(*d.bcs)) return false;
+    if (d.readback && !gpu_idle(d)) return false;
     if (d.readback) sysmem_free(d, d.readback);
     return sysmem_alloc(d, d.readback, bytes);
+}
+
+// `copy(y, n, gtt)` has the GPU write n rows to cached memory and returns its engine, or null. It does so for the next band
+// while the CPU reads one, and both stay in the cache of the CPU.
+template <class Copy> bool read_bands(Device& d, uint32_t row, uint32_t h, uint8_t* dst, size_t dst_row, size_t bytes, Copy&& copy) {
+    constexpr uint32_t kBandBytes = 1u << 20;
+    const uint32_t most = row < kBandBytes ? kBandBytes / row : 1, band = most * row;
+    if (!readback_reserve(d, h > most ? uint64_t{2} * (band > kBandBytes ? band : kBandBytes) : uint64_t{h} * row)) return false;
+    Engine* e = nullptr;
+    uint32_t seqno[2] = {}, asked = 0;
+    for (uint32_t y = 0, n; y < h; y += n) {
+        for (; asked < h && asked - y < 2 * most; asked += most) {
+            const uint32_t half = asked / most & 1;
+            if (!(e = copy(asked, h - asked < most ? h - asked : most, d.readback.gtt + half * band))) return false;
+            (void)engine_poll(*e, seqno[half] = request_seqno(*e)); // a fence for each
+        }
+        const uint32_t half = y / most & 1;
+        n = h - y < most ? h - y : most;
+        if (!engine_wait(*e, seqno[half])) return false;
+        for (uint32_t i = 0; i < n; ++i, dst += dst_row) __builtin_memcpy(dst, d.readback.cpu + size_t{half} * band + size_t{i} * row, bytes);
+    }
+    return true;
 }
 
 // Reads through the aperture are uncached, so the blitter copies to cached memory first.
 bool read_rect_hook(FbDev* self, uint64_t vram_off, uint32_t level_off, uint32_t pitch, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                     uint32_t* dst) {
-    constexpr uint32_t kReadbackBytes = 1u << 20; // stays in the cache of the CPU
     Device& d = dev(self);
     const Surf s{uint64_t{vram_off} + level_off, pitch, x, y};
     const uint32_t row = (w * 4 + 63) & ~63u;
     if (s.off >= d.vram_bytes || !rect_ok(d, s, w, h, 4) || row > kMaxPitch || uint64_t{w} * h < kBltReadTexels ||
-        (d.r3d && !before_cpu_access(d, rows(s, h), false)) || !readback_reserve(d, kReadbackBytes)) return false;
-    const uint32_t most = kReadbackBytes / row;
-    for (uint32_t at = 0, n; at < h; at += n) {
-        n = h - at < most ? h - at : most;
-        Surf from = s;
-        from.y += at;
-        if (!emit_copy(d, static_cast<uint32_t>(d.readback.gtt), {0, row, 0, 0}, from, w, n, 4) || !engine_idle(*d.bcs)) return false;
-        for (uint32_t i = 0; i < n; ++i, dst += w) __builtin_memcpy(dst, d.readback.cpu + size_t{i} * row, size_t{w} * 4);
-    }
-    return true;
+        (d.r3d && !before_cpu_access(d, rows(s, h), false))) return false;
+    return read_bands(d, row, h, reinterpret_cast<uint8_t*>(dst), size_t{w} * 4, size_t{w} * 4, [&](uint32_t at, uint32_t n, uint64_t gtt) {
+        return emit_copy(d, static_cast<uint32_t>(gtt), {0, row, 0, 0}, {s.off, pitch, x, y + at}, w, n, 4) ? d.bcs : nullptr;
+    });
 }
 
 void wait_idle_hook(FbDev* self) { (void)engine_idle(*dev(self).bcs); }
@@ -284,7 +299,7 @@ constexpr uint32_t kTestBytes = 2 * kTestRows * (2 * kTileX + kTestWindow);
 // Wrong pixels: the blitter and the fences do not see the same tiles, or a command does not know them.
 bool tiles_test(Device& d, uint64_t off, const TestArea& linear) {
     const TestArea a{off, 2 * kTileX, kTileX - 16, true}, b{off + area_bytes(a), a.pitch, a.left, true};
-    if (!fence_take(d, a.off, area_bytes(a), a.pitch) || !fence_take(d, b.off, area_bytes(b), b.pitch)) return false;
+    if (!fence_take(d, a.off, area_bytes(a), a.pitch, kTilesX) || !fence_take(d, b.off, area_bytes(b), b.pitch, kTilesX)) return false;
     bool ok = true;
     for (uint32_t bytes = 1; ok && bytes <= 4; bytes *= 2)
         ok = fill_test(d, a, bytes) && copy_test(d, linear, a, bytes, 1, 2, 5, 3) && copy_test(d, a, linear, bytes, 1, 2, 5, 3) &&
@@ -362,48 +377,74 @@ bool blt_blit(Device& d, const gpu::pipe::Surface& ds, const gpu::pipe::Rect& dr
               const gpu::pipe::Rect& sr) {
     const auto& f = gpu::pipe::fmt_info(ds.fmt);
     const uint32_t n = f.bytes > 4 ? f.bytes / 4 : 1;
-    if (!d.bcs || !d.bcs->ok || ds.fmt != ss.fmt || f.compressed || !ds.pitch || !ss.pitch || dr.w != sr.w || dr.h != sr.h)
+    if (!d.bcs || !d.bcs->ok || ds.fmt != ss.fmt || f.compressed || !ds.pitch || !ss.pitch || ds.tiling == kTilesY || ss.tiling == kTilesY ||
+        dr.w != sr.w || dr.h != sr.h)
         return false;
     return copy(d, {ds.mem.vram, ds.pitch, dr.x * n, dr.y, ds.tiling != 0}, {ss.mem.vram, ss.pitch, sr.x * n, sr.y, ss.tiling != 0},
                 dr.w * n, dr.h, f.bytes / n);
 }
 
-// A few texels of X tiles, each read on its own
+// A few texels, each read on its own. Y tiles are stored by columns of 16 bytes.
 static void read_tiles(const Device& d, const ColorSurf& s, const gpu::pipe::Rect& r, uint32_t row) {
+    constexpr uint32_t kColumn = 16;
+    const uint32_t bytes = gpu::pipe::fmt_info(s.fmt).bytes;
+    const bool y_tiles = s.tiling == kTilesY;
+    const uint32_t wide = y_tiles ? kTileY : kTileX, tall = kPage / wide;
     for (uint32_t y = 0; y < r.h; ++y)
-        for (uint32_t x = 0; x < r.w; ++x) {
-            const uint32_t sy = r.y + y, at = (r.x + x) * 4, tile = sy / kTileXRows * (s.pitch / kTileX) + at / kTileX;
-            const uint64_t off = s.vram_off + uint64_t{tile} * kPage + sy % kTileXRows * kTileX + at % kTileX;
-            reinterpret_cast<uint32_t*>(d.readback.cpu + size_t{y} * row)[x] = *reinterpret_cast<const volatile uint32_t*>(d.aperture + off);
+        for (uint32_t i = 0; i < r.w * bytes; ++i) {
+            const uint32_t sy = r.y + y, at = r.x * bytes + i, in = at % wide;
+            const uint64_t off = s.vram_off + uint64_t{sy / tall * (s.pitch / wide) + at / wide} * kPage;
+            d.readback.cpu[size_t{y} * row + i] =
+                d.aperture[off + (y_tiles ? in / kColumn * kColumn * tall + sy % tall * kColumn + in % kColumn : sy % tall * wide + in)];
         }
 }
 
-bool tiles_read(Device& d, const ColorSurf& s, const gpu::pipe::Rect& r, CpuRows& out) {
+static uint32_t row_bytes(const ColorSurf& s, const gpu::pipe::Rect& r) { return (r.w * gpu::pipe::fmt_info(s.fmt).bytes + 63) & ~63u; }
+
+// The engine that copies r to linear rows, null: none can
+static Engine* copy_out(Device& d, const ColorSurf& s, const gpu::pipe::Rect& r, uint64_t gtt, uint32_t row) {
+    if (s.tiling == kTilesY) return tiles_draw(d, s, r, gtt, row, false) ? d.rcs : nullptr;
     const Surf from{s.vram_off, s.pitch, r.x, r.y, true};
-    const uint32_t row = (r.w * 4 + 63) & ~63u;
-    if (gpu::pipe::fmt_info(s.fmt).bytes != 4 || !rect_ok(d, from, r.w, r.h, 4) || row > kMaxPitch ||
-        !before_read(d, rows(from, r.h)) || !readback_reserve(d, uint64_t{row} * r.h)) return false;
+    return gpu::pipe::fmt_info(s.fmt).bytes == 4 && row <= kMaxPitch && rect_ok(d, from, r.w, r.h, 4) &&
+           emit_copy(d, static_cast<uint32_t>(gtt), {0, row, 0, 0}, from, r.w, r.h, 4) ? d.bcs : nullptr;
+}
+
+bool tiles_read(Device& d, const ColorSurf& s, const gpu::pipe::Rect& r, CpuRows& out) {
+    const uint32_t row = row_bytes(s, r);
+    if (!before_read(d, {s.vram_off, s.bytes}) || !readback_reserve(d, uint64_t{row} * r.h)) return false;
     if (uint64_t{r.w} * r.h < kBltReadTexels) {
         if (!gpu_idle(d)) return false;
         read_tiles(d, s, r, row);
-    } else if (!emit_copy(d, static_cast<uint32_t>(d.readback.gtt), {0, row, 0, 0}, from, r.w, r.h, 4) ||
-               !engine_idle(*d.bcs)) {
+    } else if (Engine* e = copy_out(d, s, r, d.readback.gtt, row); !e || !engine_idle(*e)) {
         return false;
     }
     out = {d.readback.cpu, row};
     return true;
 }
 
+bool color_read_hook(FbDev* self, const ColorSurf& s, const gpu::pipe::Rect& r, uint8_t* out, uint32_t pitch) {
+    Device& d = dev(self);
+    if (!s.tiling || uint64_t{r.w} * r.h < kBltReadTexels || !before_read(d, {s.vram_off, s.bytes})) return false;
+    const uint32_t row = row_bytes(s, r);
+    return read_bands(d, row, r.h, out, pitch, size_t{r.w} * gpu::pipe::fmt_info(s.fmt).bytes, [&](uint32_t y, uint32_t n, uint64_t gtt) {
+        return copy_out(d, s, {r.x, r.y + y, r.w, n}, gtt, row);
+    });
+}
+
 bool tiles_write(Device& d, const ColorSurf& s, const gpu::pipe::Rect& r) {
-    const Surf to{s.vram_off, s.pitch, r.x, r.y, true}, from{d.readback.gtt - d.pool, (r.w * 4 + 63) & ~63u, 0, 0};
-    const gpu::pipe::Mem m = rows(to, r.h);
-    return before_write(d, m) && emit_copy(d, d.pool + static_cast<uint32_t>(to.off), to, from, r.w, r.h, 4) && wrote(d, m);
+    const uint32_t row = row_bytes(s, r);
+    const gpu::pipe::Mem m{s.vram_off, s.bytes};
+    if (!before_write(d, m)) return false;
+    const Surf to{s.vram_off, s.pitch, r.x, r.y, true}, from{d.readback.gtt - d.pool, row, 0, 0};
+    return (s.tiling == kTilesY ? tiles_draw(d, s, r, d.readback.gtt, row, true)
+                                : emit_copy(d, d.pool + static_cast<uint32_t>(to.off), to, from, r.w, r.h, 4)) && wrote(d, m);
 }
 
 // Pixels of more than 32 bits are copied as several.
 bool color_2d_hook(FbDev* self, const ColorOp& op) {
     Device& d = dev(self);
     const uint32_t n = op.bytes > 4 ? op.bytes / 4 : 1;
+    if (op.dst->tiling == kTilesY || (op.src && op.src->tiling == kTilesY)) return tiles_2d(d, op);
     const Surf to{op.dst->vram_off, op.dst->pitch, op.x * n, op.y, op.dst->tiling != 0};
     if (!d.bcs || !d.bcs->ok) return false;
     switch (op.kind) {

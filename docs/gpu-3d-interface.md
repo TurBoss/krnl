@@ -579,6 +579,7 @@ If the destination or the source is tiled, gpu-srv tries in this order:
   `begin` returns the aperture and `end` does nothing; the least recently used fence is taken when none is free.
 - Without one `begin` lets the GPU copy the rectangle to linear staging memory if its pixels are kept, and `end` lets it copy
   the rectangle back if it was written. Detiling by the CPU is the last resort.
+- `color_read` is optional, for large reads: the driver copies pixels to rows of the CPU itself and can work ahead.
 - The driver may widen the rectangle to whole tiles for itself. `at` points at the first pixel of `r` all the same. If `keep`
   is false, the pixels outside `r` still have to survive.
 - `begin` returns false if there is no view, for example outside the aperture. gpu-srv then copies the rectangle to a linear
