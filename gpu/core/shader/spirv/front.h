@@ -88,6 +88,8 @@ struct Ptr {
     uint32_t dcomp = kNo;              // temp holding a dynamic vector component (registers)
     uint32_t cstride = 4, mstride = 0; // buffers
     uint32_t texel = kNo;              // OpImageTexelPointer: texels_ index
+    uint32_t edyn = kNo, ecount = 0;   // arrays of blocks: temp holding a dynamic element, elements from elem
+    uint8_t edyn_c = 0;
     uint8_t dyn_c = 0, vdyn_c = 0, dcomp_c = 0, comp = 0xff, row_major = 0, dyn16 = 1, vcomps = 4;
 };
 
@@ -231,6 +233,29 @@ public:
     Src to_temp(const Src& s, uint8_t n);
     void copy_slots(uint32_t dst_temp, uint32_t vid, uint32_t type, uint32_t nslots, uint32_t first = 0);
     uint8_t slot_mask(uint32_t tid, uint32_t slot) { const uint8_t c = slot_comps(tid, slot); return static_cast<uint8_t>((1u << c) - 1); }
+    // Dynamically indexed descriptor arrays: f runs for each element under the condition that the index selects it
+    template <class F> bool each_elem(const Ptr& p, F&& f) {
+        if (p.edyn == kNo) return f(p);
+        for (uint32_t k = 0; k < p.ecount && ok(); ++k) {
+            Ptr q = p;
+            q.edyn = kNo, q.elem += k;
+            emit(Op::kIf, {}, op2(Op::kIEq, 1, rsrc(p.edyn, swz_rep(p.edyn_c)), imm_s(k)));
+            if (!f(q)) return false;
+            emit(Op::kEndIf);
+        }
+        return ok();
+    }
+    template <class F> bool each_res(const Res& r, F&& f) {
+        if (r.dyn == kNo) return f(r);
+        for (uint32_t k = 0; k < r.count && ok(); ++k) {
+            Res q = r;
+            q.dyn = kNo, q.ielem += k;
+            emit(Op::kIf, {}, op2(Op::kIEq, 1, rsrc(r.dyn, swz_rep(r.dyn_c)), imm_s(k)));
+            if (!f(q)) return false;
+            emit(Op::kEndIf);
+        }
+        return ok();
+    }
 
     // instructions (inst.cc)
     bool emit_block(const Block& b);
@@ -248,6 +273,7 @@ public:
     bool interpolate(uint32_t rid, uint32_t type, uint32_t pid, Op op, const Src& at);
     bool load_ptr(const Ptr& p0, uint32_t rid, uint32_t type);
     bool store_ptr(const Ptr& p, uint32_t vid, uint32_t slot0);
+    bool dyn_block_load(const Ptr& p, uint32_t rid, uint32_t type);
     bool buf_load(const Ptr& p, uint32_t type, uint32_t out_base, uint32_t depth);
     bool array_length(const In& in);
     bool materialize_input(Var& v);

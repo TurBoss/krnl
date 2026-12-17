@@ -170,7 +170,7 @@ struct GemBo {
     volatile uint32_t* pixels = nullptr;
 };
 
-constexpr uint64_t kPoolMinBytes = 256u * 1024u; // first mapping of system memory for BOs without VRAM
+constexpr uint64_t kPoolMinBytes = 256u * 1024u; // pools of system memory for smaller BOs without VRAM
 constexpr uint64_t kMaxBoBytes = 0xfffff000u; // sizes and offsets of the ABI are 32-bit, the heaps refuse what does not fit
 constinit gpu::RangeHeap g_vram_heap; // [fb_bytes, vram_total): offscreen VRAM
 // Freed VRAM BO ranges the GPU may still access: back to g_vram_heap once their fence token passed
@@ -1544,19 +1544,26 @@ void gpusrv::vram_free(uint64_t off, uint64_t bytes) { g_vram_heap.release(off, 
 
 namespace {
 
-// The pool grows by committed mappings: a BO the free memory cannot back fails here (GL_OUT_OF_MEMORY) instead of
-// a demand fault killing gpu-srv later. Steps stay small so free memory is not tied up ahead of use.
+// Committed mappings: a BO the free memory cannot back fails here (GL_OUT_OF_MEMORY) instead of a demand fault
+// killing gpu-srv later. Large BOs have their own, so their memory goes back; small ones share pools.
 bool slab_alloc(abi::IoRing& ring, uint64_t bytes, uint64_t& va) {
-    va = g_slab_heap.alloc(bytes);
+    const bool own = bytes >= kPoolMinBytes;
+    va = own ? 0 : g_slab_heap.alloc(bytes);
     if (va) return true;
-    const uint64_t step = bytes < kPoolMinBytes ? kPoolMinBytes : bytes;
-    uint64_t sva = 0;
-    abi::Sqe mp = usr::make_sqe(abi::OpCode::kMap, 0, 0, static_cast<uint32_t>(step), abi::kProtRead | abi::kProtWrite, 202);
-    mp.aux[0] = reinterpret_cast<uintptr_t>(&sva);
-    if (usr::ring_call(ring, mp) != 0 || !sva) return false;
-    g_slab_heap.release(sva, step);
+    const uint64_t step = own ? bytes : kPoolMinBytes;
+    if (step > ~uint32_t{0}) return false;
+    void* p = usr::map_pages(ring, static_cast<size_t>(step));
+    if (!p) return false;
+    va = reinterpret_cast<uintptr_t>(p);
+    if (own) return true;
+    g_slab_heap.release(va, step);
     va = g_slab_heap.alloc(bytes);
     return va != 0;
+}
+
+void slab_free(abi::IoRing& ring, uint64_t va, uint64_t bytes) {
+    if (bytes < kPoolMinBytes) return g_slab_heap.release(va, bytes);
+    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, va, static_cast<uint32_t>(bytes), 0, 202));
 }
 
 // Typed pipe texture: validates dimensions and computes the size in the driver's layout.
@@ -1755,7 +1762,8 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
             bo.flags &= ~abi::kGemFlagVram;
             bo.alloc = va, bo.alloc_sz = aligned;
             bo.pixels = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(va));
-            for (uint64_t i = 0; i < aligned / 4; ++i) bo.pixels[i] = 0;
+            if (aligned < kPoolMinBytes) // new mappings are zero
+                for (uint64_t i = 0; i < aligned / 4; ++i) bo.pixels[i] = 0;
         } else {
             static bool warned = false;
             if (!warned) warned = true, warn_bo_alloc(ring, "BO allocation failed:", aligned);
@@ -1810,7 +1818,7 @@ int32_t gem_close(abi::IoRing& ring, fb::FbDev* dev, uint32_t pid, uint32_t hand
                                                (bo.size + 4095u) & ~4095u, 0, 203));
         if (bo.alloc_sz && !deferred) {
             if (bo.in_vram || bo.shared) gpu_release(dev, bo.alloc, bo.alloc_sz, bo.sys, bo.shared ? bo.shm_id : 0u);
-            else g_slab_heap.release(bo.alloc, bo.alloc_sz);
+            else slab_free(ring, bo.alloc, bo.alloc_sz);
         }
         bo_account(bo, false);
         bo = GemBo{};

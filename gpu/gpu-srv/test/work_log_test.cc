@@ -185,8 +185,8 @@ void hang_watch() {
         const uint32_t step = polls ? 50000 : kHangLookUs;
         Busy b;
         HangWatch w;
-        uint32_t fence = 5;
-        const auto ask = [&] { return polls ? w.poll(b, 0x2000, true, fence) : w.look(b, 0x2000, true, fence); };
+        uint32_t fence = 5, want = 100;
+        const auto ask = [&] { return polls ? w.poll(b, 0x2000, true, fence, want) : w.look(b, 0x2000, true, fence, want); };
         const auto near = [&](uint64_t t, uint64_t want) { return t >= want && t <= want + 4 * step; };
         check(near(b.given_up(step, ask), kRequestUs) && w.overtime(), "a request that makes progress without end");
         w.restart();
@@ -200,6 +200,10 @@ void hang_watch() {
         check(!ask(), "a new request");
         b.now += 3600000000ull, ++fence;
         check(!ask() && near(b.given_up(step, ask), kRequestUs), "time without work does not count");
+        w.restart(), want = fence;
+        check(!ask(), "a request reached between two looks");
+        b.now += 3600000000ull, ++want;
+        check(!ask() && near(b.given_up(step, ask), kRequestUs), "nor does it after such a request");
     }
 }
 

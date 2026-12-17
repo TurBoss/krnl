@@ -74,4 +74,13 @@ constexpr uint32_t fmt2d_expand_rgb(abi::Fmt2d f, uint32_t px) {
     return ch(i.r, 16) | ch(i.g, 8) | ch(i.b, 0);
 }
 
+// Channel k (0 red, 1 green, 2 blue) of a pixel word as unorm at the centre of its code: a GPU converting it back to
+// the channel's bits with less than exact precision still rounds to the same code (8.8 makes 10-bit channels exact)
+constexpr float fmt2d_unorm(abi::Fmt2d f, uint32_t px, int k) {
+    const Fmt2dInfo& i = fmt2d(f);
+    const Chan2d c = k == 0 ? i.r : k == 1 ? i.g : i.b;
+    const uint32_t max = (1u << c.bits) - 1u;
+    return c.bits ? static_cast<float>(px >> c.shift & max) / static_cast<float>(max) : 0.0f;
+}
+
 } // namespace gpu

@@ -253,9 +253,11 @@ struct Event {
 struct QueryPool {
     VkQueryType type = VK_QUERY_TYPE_OCCLUSION;
     uint32_t count = 0;
-    Vec<uint64_t> value;
-    Vec<uint8_t> avail; // QueryState
-    Vec<uint32_t> ids;  // pipe query id per query (0: not created yet)
+    uint32_t stats = 0;    // VkQueryPipelineStatisticFlags of a statistics pool
+    uint32_t nvals = 1;    // values per query: one per statistic
+    Vec<uint64_t> value;   // nvals per query
+    Vec<uint8_t> avail;    // QueryState per query
+    Vec<uint32_t> ids;     // pipe query id per value (0: not created yet)
 };
 enum QueryState : uint8_t { kUnavailable, kAvailable, kEnded }; // kEnded: the server has or gets the result
 
@@ -450,6 +452,8 @@ void batches_poll(VkDevice_T& d, bool wait);
 void batches_release(VkDevice_T& d);
 uint32_t query_id(); // a new pipe query id
 void query_fetch(VkDevice_T& d, QueryPool& q, uint32_t index, bool wait);
+// Values of query k as vkGetQueryPoolResults writes them, then availability by flags; returns the bytes
+uint32_t query_bytes(const QueryPool& q, uint32_t k, VkQueryResultFlags flags, uint8_t* dst);
 void query_pool_release(VkDevice_T& d, QueryPool& q);
 
 } // namespace vki

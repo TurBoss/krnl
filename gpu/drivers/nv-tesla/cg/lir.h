@@ -138,6 +138,8 @@ const char* select(const gpu::shader::Module& m, const G80Options& o, Lir& L, G8
 const char* zero_copies(Lir& L);
 // peep.cc: side effect free instructions whose result is never read go
 const char* drop_dead(Lir& L);
+// peep.cc: moves repeating an earlier move of the block whose registers are unchanged go
+const char* same_moves(Lir& L);
 // peep.cc: word stores to l[] in one block merge into b64 / b128 stores of register tuples
 const char* vector_stores(Lir& L);
 const char* vector_loads(Lir& L);
