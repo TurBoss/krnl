@@ -66,9 +66,9 @@ bool emit_part(Device& d, Batch& b, const ComputeSetup& s, const ComputeThreads&
         return x;
     });
 
-    snb::end_of_pipe(b);
-    select_pipeline(b, PIPELINE_SELECT::Media);
+    put_cmd(b, T3DSTATE_GS{}); // the state of draws keeps two units for GS threads, also from media threads
     snb::emit_base(b);
+    select_pipeline(b, PIPELINE_SELECT::Media);
     MEDIA_VFE_STATE vfe;
     vfe.MaximumNumberofThreads = threads - 1, vfe.NumberofURBEntries = kUrbEntries, vfe.URBEntryAllocationSize = regs;
     vfe.CURBEAllocationSize = p.push_regs ? p.push_regs : 1;
@@ -121,7 +121,6 @@ bool emit_part(Device& d, Batch& b, const ComputeSetup& s, const ComputeThreads&
 } // namespace
 
 bool compute60(Device& d, Batch& b, const ComputeSetup& s) {
-    if (s.indirect) return no(d, "indirect dispatch");
     ComputeThreads t;
     if (!t.init(s) || t.n > hw_caps(d).cs_threads) return no(d, "workgroup size");
     if (s.shared_bytes && !scratch_grow(d, kScratchShared, s.shared_bytes)) return no(d, "shared memory");
