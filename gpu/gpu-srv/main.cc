@@ -797,7 +797,7 @@ constexpr uint32_t kCsVerts = 4096u; // vertices the server transforms before ot
 
 gpu::Vec<uint8_t> g_cmd; // the command that runs, out of reach of the client
 
-// Runs the commands from off on, resume: after finishing the draw the last call left with kPipeMore.
+// Runs the commands from off on, resume: after finishing the one the last call left with kPipeMore.
 // shared: the client can write to cs meanwhile, so each command is copied before it is checked, upload data excepted.
 int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_t cs_bytes, size_t& off, bool resume, bool shared) {
     if (!dev || (!resume && (!cs || cs_bytes < 4u))) return abi::kErrInval;
