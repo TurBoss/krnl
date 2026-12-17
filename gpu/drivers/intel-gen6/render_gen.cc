@@ -13,7 +13,8 @@ const StateGen& gen(const Device& d) { return d.snb() ? kState60 : kState75; }
 } // namespace
 
 const HwCaps& hw_caps(const Device& d) {
-    static constexpr HwCaps kGen75 = {.samples = 1 | 4 | 8, .system_copies = true, .polygon_ids = false, .raw_images = true};
+    static constexpr HwCaps kGen75 = {.samples = 1 | 4 | 8, .system_copies = true, .polygon_ids = false, .raw_images = true,
+                                      .empty_samples = true};
     constexpr uint32_t kGt1Threads = 24, kGt2Threads = 60; // PRM volume 1 part 1, 3.2.1
     // crocus_screen.c, genxml field widths; a vertex URB entry has at most 5 x 128 bytes
     static constexpr HwCaps kGen60 = {

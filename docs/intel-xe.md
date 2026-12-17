@@ -582,7 +582,7 @@ The same backend compiles for Haswell; `Gen` holds the differences. Facts follow
   Multisampled textures have the stencil as an interleaved `R8_UINT` surface of its own, the one that draws use.
 - **Draws without a target:** drawing rectangle, guardband and null surface have the maximum size and all layers, so that
   only the viewport and the scissor limit the draw. The samples of `kPipeSetTargets` (`kPipeFeat2EmptySamples`,
-  GL_ARB_framebuffer_no_attachments; Gfx12 and Gfx6) go to 3DSTATE_MULTISAMPLE, the sample mask and the program variant
+  GL_ARB_framebuffer_no_attachments) go to 3DSTATE_MULTISAMPLE, the sample mask and the program variant
   as those of a target do; the null surface has no sample count.
 - **BC6H and BC7** (`kPipeFeat2TexBptc`; with BC1 to BC5 Vulkan `textureCompressionBC`): surface formats 417 to 420, 16 byte
   blocks laid out like BC3. Haswell has the formats too, its driver does not announce them yet. The software pipe decodes
