@@ -147,7 +147,8 @@ bool vm_init(Device& d) {
         !map_big(d, d.vm_pd, kVmBlBase, 0, d.bar1_size, kKindBlColor) ||
         !map_big(d, d.vm_pd, kVmZ16Base, 0, d.bar1_size, kKindZ16) ||
         !map_big(d, d.vm_pd, kVmZ24Base, 0, d.bar1_size, kKindZ24S8) ||
-        !map_big(d, d.vm_pd, kVmZ32FBase, 0, d.bar1_size, kKindZ32F))
+        !map_big(d, d.vm_pd, kVmZ32FBase, 0, d.bar1_size, kKindZ32F) ||
+        !map_big(d, d.vm_pd, kVmZ32S8Base, 0, d.bar1_size, kKindZ32S8))
         return d.fail("vm: gpu page tables");
 
     (void)bar_flush(m);

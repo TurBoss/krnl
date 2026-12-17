@@ -278,6 +278,7 @@ struct Accel {
     gpu::RangeHeap code_heap[2]; // window offsets + kCodeBias, so a window moves when it grows
     gpu::Vec<Prog*> code_resident[2]; // evictable programs in each window
     uint32_t code_epoch = 0;          // counts evictions: programs move
+    uint32_t draw_checks = 0;         // draw_ok runs
     bool code_dirty = false;
     gpu::Vec<Prog*> ff;          // fixed-function programs, keyed by ff_key
     gpu::Vec<uint32_t> ff_key;

@@ -77,6 +77,18 @@ bool pipe_fmt_caps(fb::FbDev* dev, gpu::pipe::PipeFmt fmt, uint32_t& caps, const
 void pipe_client_destroy(fb::FbDev* dev, PipeClient* pc);
 void pipe_reap(fb::FbDev* dev, bool all); // frees shaders the GPU finished with; all: waits for it
 
+// Waits for the GPU's queued work; while the driver has no ring there is none that ever finishes
+inline void gpu_wait_idle(fb::FbDev* dev) {
+    if (dev->hw_wait_idle && !dev->hw_lost) dev->hw_wait_idle(dev);
+}
+// Release token of objects freed while the driver has no ring (FbDev::hw_lost): held until it has a new one
+constexpr uint64_t kHeldToken = ~uint64_t{0};
+// Whether an object released with token may go now; all: everything but what is held, after a wait for the GPU
+inline bool token_passed(fb::FbDev* dev, uint64_t token, bool all) {
+    if (dev->hw_lost) return false;
+    return token == kHeldToken || all || !dev->hw_fence_passed || dev->hw_fence_passed(dev, token);
+}
+
 constexpr bool is_pipe_op(abi::GpuCmdOp op) {
     return op >= abi::GpuCmdOp::kPipeShaderCreate && op <= abi::GpuCmdOp::kPipeSetStorageTexelBuffer;
 }
@@ -88,6 +100,9 @@ int32_t pipe_resume(fb::FbDev* dev, PipeClient& pc, FileId file, uint32_t& slice
 // payload: the data of an upload_head() command, nullptr when it follows its head in cmd.
 int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, FileId file, const uint8_t* cmd, uint32_t words, uint32_t* slice = nullptr,
                   const uint8_t* payload = nullptr);
+// pipe_exec for a client whose GPU is gone (lost ring, or a file from before it): objects are freed, queries and fences
+// end lost at once, everything else is kErrReset. Asks the driver for no work.
+int32_t pipe_exec_lost(fb::FbDev* dev, PipeClient& pc, const uint8_t* cmd, uint32_t words);
 // Words before the data of a command whose data is only copied to a BO, never interpreted; 0: any other command
 uint32_t upload_head(abi::GpuCmdOp op);
 
@@ -95,7 +110,8 @@ uint32_t upload_head(abi::GpuCmdOp op);
 void mode_missing(const fb::FbDev* dev, const char* mode);
 
 // DrmOp::kPipeQuery: result of an ended query; with wait, blocks until it is available.
-int32_t pipe_query_result(fb::FbDev* dev, PipeClient& pc, uint32_t id, bool wait, abi::PipeQueryResult& out);
+// gone: the client's GPU is gone, a result that is not there yet never comes.
+int32_t pipe_query_result(fb::FbDev* dev, PipeClient& pc, uint32_t id, bool wait, abi::PipeQueryResult& out, bool gone = false);
 
 // Pending console notices (a client with a mismatched IR wire version, the first software stand-in of each
 // reason); each is returned once and stays valid until the next call, then null
