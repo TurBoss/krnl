@@ -1633,6 +1633,13 @@ $(USER_DIR)/vklost.elf: user/vklost/main.cc user/vklost/shaders.h gpu/vk/vk_int.
 	$(CXX) $(USER_CXXFLAGS) -Wno-missing-field-initializers -Iinclude/libc -Igpu -Iuser/vklost -c user/vklost/main.cc -o $(USER_DIR)/vklost.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/vklost.o $(USER_VK_LIB) $(LIBC_LIB) $(USER_LIB)
 
+all: $(USER_DIR)/shmbuf.elf
+
+$(USER_DIR)/shmbuf.elf: user/shmbuf/main.cc gpu/vk/vk_int.h $(VK_HDRS) $(ABI_HDRS) $(USER_VK_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Wno-missing-field-initializers -Iinclude/libc -Igpu -c user/shmbuf/main.cc -o $(USER_DIR)/shmbuf.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/shmbuf.o $(USER_VK_LIB) $(LIBC_LIB) $(USER_LIB)
+
 # Boot modules are embedded without symbol tables; the unstripped ELFs stay in $(USER_DIR) for symbolizing
 BOOT_STRIP ?= llvm-strip
 BOOT_ELFS := $(patsubst $(USER_DIR)/%,$(USER_DIR)/boot/%,$(USER_ELFS))
