@@ -5731,10 +5731,40 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             }
         } else if (fd.server_fid == 7) { // /
             static constexpr const char* kRootDirs[] = {"boot", "dev", "etc", "net", "proc", "srv", "tmp"};
+            struct RootEntry {
+                const char* data;
+                size_t len;
+            };
+            RootEntry dirs[32];
+            size_t ndirs = 0;
+            auto cmp_entry = [](const RootEntry& a, const RootEntry& b) {
+                size_t n = a.len < b.len ? a.len : b.len;
+                for (size_t i = 0; i < n; ++i) {
+                    if (a.data[i] != b.data[i]) {
+                        return static_cast<uint8_t>(a.data[i]) < static_cast<uint8_t>(b.data[i]) ? -1 : 1;
+                    }
+                }
+                return a.len < b.len ? -1 : (a.len > b.len ? 1 : 0);
+            };
+            auto add_dir = [&](const char* name, size_t len) {
+                RootEntry e{name, len};
+                for (size_t i = 0; i < ndirs; ++i) {
+                    if (cmp_entry(dirs[i], e) == 0) return;
+                }
+                if (ndirs >= 32) return;
+                size_t pos = ndirs++;
+                dirs[pos] = e;
+                while (pos > 0 && cmp_entry(dirs[pos - 1], dirs[pos]) > 0) {
+                    RootEntry tmp = dirs[pos - 1];
+                    dirs[pos - 1] = dirs[pos];
+                    dirs[pos] = tmp;
+                    --pos;
+                }
+            };
             for (const char* name : kRootDirs) {
-                if (!out.empty()) out += ' ';
-                out += name;
-                out += '/';
+                size_t len = 0;
+                while (name[len] != '\0') ++len;
+                add_dir(name, len);
             }
             for (size_t i = 0; i < g_services.size(); ++i) {
                 const ServiceEndpoint& svc = g_services[i];
@@ -5744,11 +5774,11 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 size_t pos = 0;
                 while (pos < len && name[pos] != '/') ++pos;
                 if (pos != len) continue;
-                bool listed = false;
-                for (const char* builtin : kRootDirs) listed |= str_eq(name, len, builtin);
-                if (listed) continue;
-                out += ' ';
-                out += name;
+                add_dir(name, len);
+            }
+            for (size_t i = 0; i < ndirs; ++i) {
+                if (i > 0) out += ' ';
+                out.append(dirs[i].data, dirs[i].len);
                 out += '/';
             }
         } else if (fd.server_fid == 8) { // /srv
