@@ -6198,13 +6198,19 @@ int32_t handle_ipc_recv(Task* t, const abi::Sqe& sqe) {
             t->sleep_until = 0;
             return status;
         };
+        // The oldest message of all endpoints: a read of one file must not overtake the write to another before it.
+        size_t oldest = g_services.size();
+        uint32_t oldest_id = 0;
         for (uint64_t mask = g_ready_services; mask; mask &= mask - 1) {
             for (size_t i = static_cast<size_t>(__builtin_ctzll(mask)); i < g_services.size(); i += 64) {
                 ServiceEndpoint& svc = g_services[i];
-                if (svc.active && svc.owner_task_idx == process_idx() && svc.head != svc.tail) {
-                    return ended(dequeue_ipc_msg(static_cast<uint32_t>(i), static_cast<hal::VirtAddr>(sqe.addr)));
-                }
+                if (!svc.active || svc.owner_task_idx != process_idx() || svc.head == svc.tail) continue;
+                const uint32_t id = svc.at(svc.head).req_id;
+                if (oldest == g_services.size() || static_cast<int32_t>(id - oldest_id) < 0) oldest = i, oldest_id = id;
             }
+        }
+        if (oldest != g_services.size()) {
+            return ended(dequeue_ipc_msg(static_cast<uint32_t>(oldest), static_cast<hal::VirtAddr>(sqe.addr)));
         }
         const bool kcons_owner = __atomic_load_n(&g_kcons_owner_id, __ATOMIC_ACQUIRE) == static_cast<int32_t>(t->pid);
         if (kcons_owner) g_kcons_waiting = false;

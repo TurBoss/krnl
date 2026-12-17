@@ -1,7 +1,8 @@
-// Descriptors of a server that ended: never those of another server or of another file
+// Descriptors of a server that ended, and the order in which a server gets the requests to its files
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "common/ready_files.h"
 #include "common/ring_client.h"
 #include "libc/stdio.h"
 #include "libc/string.h"
@@ -37,6 +38,36 @@ namespace {
             _exit(0);
         }
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0, static_cast<uint32_t>(status), 3));
+    }
+}
+
+// Reads of either path answer with the letter written last to the other one; 'x' ends the server. The sleep lets
+// requests to both gather.
+[[noreturn]] void serve_pair(const char* const (&paths)[2]) {
+    abi::IoRing& ring = *usr::heap_ring();
+    int32_t ep[2];
+    for (int i = 0; i < 2; ++i) {
+        ep[i] = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(paths[i]),
+                                                   static_cast<uint32_t>(strlen(paths[i])), 0, 1));
+        if (ep[i] < 0) _exit(1);
+    }
+    for (char written[2] = {'-', '-'};;) {
+        abi::IpcMsg msg;
+        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg),
+                                               sizeof(msg), 0, 2)) <= 0) continue;
+        const int at = static_cast<int32_t>(usr::msg_endpoint(msg)) == ep[1];
+        if (msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) continue;
+        int32_t status = abi::kErrInval;
+        if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite) && msg.shm_id == 0) {
+            if (msg.data[0] == 'x') _exit(0);
+            written[at] = msg.data[0], status = 1;
+        } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead) && msg.len >= 2) {
+            if (char* to = usr::map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len)) {
+                to[msg.shm_offset] = written[!at], to[msg.shm_offset + 1] = static_cast<char>('0' + at), status = 2;
+            }
+        }
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0, static_cast<uint32_t>(status), 3));
+        usr::sleep_ms(ring, 50);
     }
 }
 
@@ -116,6 +147,22 @@ bool serve_ok() {
         close(old);
         check(r.says(fe, "E1"), "closing the old one closed the new one");
         close(fe), e.end();
+    }
+    { // a request to one file does not overtake an earlier one to another file of the server
+        static constexpr const char* kPair[2] = {"/serve-1", "/serve-2"};
+        const pid_t pid = fork();
+        if (pid == 0) serve_pair(kPair);
+        const int32_t f[2] = {open_file(kPair[0], abi::kOpenRead | abi::kOpenWrite), open_file(kPair[1], abi::kOpenRead | abi::kOpenWrite)};
+        const auto send = [&](int32_t fd, const char* letter) {
+            return usr::ring_call(r.ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd),
+                                                        reinterpret_cast<uintptr_t>(letter), 1, 0, 5));
+        };
+        check(r.says(f[0], "-0"), "read of a server with two files");
+        check(send(f[0], "a") == 1 && r.says(f[1], "a1"), "the read of the second file overtook a write to the first");
+        check(send(f[1], "b") == 1 && r.says(f[0], "b0"), "the read of the first file overtook a write to the second");
+        int st;
+        if (send(f[0], "x") == 1) waitpid(pid, &st, 0);
+        close(f[0]), close(f[1]);
     }
     return ok;
 }
