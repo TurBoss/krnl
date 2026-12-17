@@ -1000,7 +1000,9 @@ bool Ctx::setup(uint8_t* vr, uint64_t vsize, const pipe::State& s, const pipe::D
     lastp = gsp ? gsp : tep ? tep : vsp;
     if (fsp && ip::info(fsp).stage != shader::Stage::kFragment) return false;
     raster_on = setup_targets() && !(s.rs.flags & abi::kPipeRsDiscard);
-    if (!raster_on && !s.so.nbuf && !prims) return true; // nothing observable to draw
+    const bool stores = !sample && (ip::info(vsp).stores || (gsp && ip::info(gsp).stores) || (tep && (ip::info(tcp).stores || ip::info(tep).stores)));
+    const bool visible = s.so.nbuf || prims || stores; // without rasterization
+    if (!raster_on && !visible) return true;
 
     const pipe::Raster& rs = s.rs;
     ncd = static_cast<uint32_t>(__builtin_popcount(rs.clip_mask));
@@ -1018,7 +1020,7 @@ bool Ctx::setup(uint8_t* vr, uint64_t vsize, const pipe::State& s, const pipe::D
     bool any = false;
     for (uint32_t i = 0; i < s.views; ++i) setup_view(pipe::view(s, i), views[i]), any |= views[i].on;
     raster_on = raster_on && any;
-    if (!raster_on && !s.so.nbuf && !prims) return true;
+    if (!raster_on && !visible) return true;
 
     for (uint32_t i = 0; i < shader::kMaxVertexStreams; ++i) so_verts[i] = s.so.vertices[i];
     if (!setup_link() || !setup_vertex() || !setup_stage(vm, vsp, 0)) return false;
