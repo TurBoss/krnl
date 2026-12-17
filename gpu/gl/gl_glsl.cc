@@ -523,6 +523,7 @@ void free_shader(GLuint name) {
     Obj* o = obj(name);
     if (!o || o->kind != kObjShader) return;
     gpu::destroy(o->s);
+    label_drop(GL_SHADER, name);
     *o = {};
 }
 
@@ -612,6 +613,7 @@ void free_program(GLuint name) {
     if (!o || o->kind != kObjProgram) return;
     ProgObj* p = o->p;
     release_link(*p);
+    label_drop(GL_PROGRAM, name);
     *o = {};
     for (GLuint s : p->attached) shader_unref(s);
     gpu::destroy(p);

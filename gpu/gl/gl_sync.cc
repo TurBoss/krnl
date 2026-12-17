@@ -144,6 +144,7 @@ void glDeleteSync(GLsync sync) {
     GlSync* o = find_sync(sync);
     if (!o) return set_err(GL_INVALID_VALUE);
     if (ctx().glsl) query_cmd(abi::GpuCmdOp::kPipeQueryDestroy, sync_query(sync));
+    label_drop(GL_SYNC_FENCE, static_cast<GLuint>(reinterpret_cast<uintptr_t>(sync)));
     *o = GlSync{};
 }
 

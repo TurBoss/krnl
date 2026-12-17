@@ -346,7 +346,8 @@ else
                    arb_internalformat_query arb_internalformat_query2 arb_clear_texture arb_copy_image arb_get_texture_sub_image arb_invalidate_subdata \
                    arb_texture_view arb_shading_language_420pack arb_separate_shader_objects arb_enhanced_layouts arb_shader_draw_parameters arb_program_interface_query arb_get_program_binary arb_buffer_storage arb_transform_feedback2 arb_transform_feedback3 arb_sample_shading arb_viewport_array arb_cull_distance arb_stencil_texturing arb_framebuffer_no_attachments amd_vertex_shader_layer amd_vertex_shader_viewport_index \
                    arb_direct_state_access arb_query_buffer_object arb_arrays_of_arrays \
-                   arb_shader_storage_buffer_object arb_shader_atomic_counters arb_shader_image_load_store arb_shader_image_size arb_compute_shader; do
+                   arb_shader_storage_buffer_object arb_shader_atomic_counters arb_shader_image_load_store arb_shader_image_size arb_compute_shader \
+                   arb_clip_control arb_texture_stencil8 arb_robustness khr_debug arb_debug_output; do
             for dir in "$PIGLIT_SRC/tests/spec/$ext"{,/api,/execution,/compiler}; do SUITE_DIRS+=("$ext:$dir"); done
         done
     fi

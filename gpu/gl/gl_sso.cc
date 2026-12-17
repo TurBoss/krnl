@@ -74,6 +74,7 @@ void glDeleteProgramPipelines(GLsizei n, const GLuint* pipelines) {
         for (GLuint& s : p->stage) take(s, 0u);
         take(p->compute, 0u);
         take(p->active, 0u);
+        label_drop(GL_PROGRAM_PIPELINE, pipelines[i]);
         *p = {};
     }
 }

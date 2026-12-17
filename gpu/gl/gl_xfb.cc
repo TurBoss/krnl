@@ -270,6 +270,7 @@ void glDeleteTransformFeedbacks(GLsizei n, const GLuint* ids) {
         object_restart(ids[i]);
         if (g.xfb.appends == ids[i] + 1u) g.xfb.appends = 0u;
         g.xfb_objects[ids[i] - 1u] = {};
+        label_drop(GL_TRANSFORM_FEEDBACK, ids[i]);
     }
     sweep_buffers();
 }

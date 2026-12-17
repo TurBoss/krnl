@@ -16,8 +16,10 @@ alignas(GlContext) uint8_t g_gl_storage[sizeof(GlContext)];
 gpu::Vec<DisplayList>* g_dlists = nullptr;
 DlBlock* g_dl_free = nullptr;
 
-void set_err(GLenum e) {
-    if (ctx().last_error == GL_NO_ERROR) ctx().last_error = e;
+void set_err(GLenum e, const char* where) {
+    GlContext& g = ctx();
+    if (g.last_error == GL_NO_ERROR) g.last_error = e;
+    if (g.debug_output) debug_error(e, where);
 }
 
 uint8_t clamp_u8(float f) {
@@ -1109,9 +1111,12 @@ GLboolean glCreateContextWithBuffering(GLboolean double_buffer) { return glCreat
 namespace {
 bool g_win_alpha = true;
 struct { GLint version; bool core, forward; } g_attribs{}; // of the next context
+bool g_debug = false;
 } // namespace
 
-static void set_gl_cap(GLenum cap, bool en);
+void glContextDebug(GLboolean on) { g_debug = on != GL_FALSE; }
+
+static void set_gl_cap(GLenum cap, bool en, const char* where = __builtin_FUNCTION());
 
 void glContextAttribs(GLint major, GLint minor, GLboolean core, GLboolean forward) {
     g_attribs = {major * 10 + minor, core != GL_FALSE, forward != GL_FALSE};
@@ -1289,6 +1294,8 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     g_attribs = {};
     g.core = want.version >= 32 ? want.core : want.version == 31 && want.forward;
     g.fwd_compat = want.version >= 30 && want.forward;
+    g.debug_ctx = g_debug, g_debug = false;
+    if (g.debug_ctx) debug_enable(GL_DEBUG_OUTPUT, true);
     if ((g.caps & abi::kDrmCapPipe) != 0u) glsl_init();
     const int have = gl33() ? 33 : gl32() ? 32 : gl31() ? 31 : gl30() ? 30 : g.glsl ? 21 : 15;
     if (want.version > have) {
@@ -1353,6 +1360,7 @@ void glDestroyContext() {
     for (uint32_t i = 0; i < kEvalMaps; ++i) g.eval1[i].pts.release(), g.eval2[i].pts.release();
     g.accum.release();
     g.names.release(), g.fb_verts.release();
+    debug_release();
     close_bo(g.z_bo);
     if (g.double_buf) close_bo(g.bo[1]);
     close_bo(g.bo[0]);
@@ -1660,16 +1668,16 @@ static uint32_t cap_groups(GLenum cap) {
         cap == GL_SECONDARY_COLOR_ARRAY || cap == GL_FOG_COORD_ARRAY || cap == GL_EDGE_FLAG_ARRAY || cap == GL_INDEX_ARRAY)
         return 0u;
     if (cap == GL_TEXTURE_CUBE_MAP_SEAMLESS) return kSgTex;
-    if (cap == GL_PRIMITIVE_RESTART) return 0u;
+    if (cap == GL_PRIMITIVE_RESTART || cap == GL_DEBUG_OUTPUT || cap == GL_DEBUG_OUTPUT_SYNCHRONOUS) return 0u;
     if (cap == GL_MULTISAMPLE) return kSgRaster | kSgFrag;
     if (cap == GL_SAMPLE_ALPHA_TO_COVERAGE || cap == GL_SAMPLE_MASK || cap == GL_SAMPLE_SHADING) return kSgFrag;
     return kSgAll;
 }
 
-static void set_gl_cap(GLenum cap, bool en) {
+static void set_gl_cap(GLenum cap, bool en, const char* where) {
     GlContext& g = ctx();
     state_changed(cap_groups(cap));
-    if (g.in_begin) return set_err(GL_INVALID_OPERATION);
+    if (g.in_begin) return set_err(GL_INVALID_OPERATION, where);
     auto apply = [&](bool& field, bool mark_state, bool mark_fog = false) {
         if (field == en) return;
         flush_tris();
@@ -1704,6 +1712,7 @@ static void set_gl_cap(GLenum cap, bool en) {
     else if (cap == GL_FOG)                   apply(g.fog_en, false, true);
     else if (cap == GL_MULTISAMPLE)           apply(g.multisample_en, false);
     else if (cap == GL_VERTEX_PROGRAM_POINT_SIZE) g.prog_point_size = en;
+    else if (cap == GL_DEBUG_OUTPUT || cap == GL_DEBUG_OUTPUT_SYNCHRONOUS) debug_enable(cap, en);
     else if (cap == GL_SAMPLE_ALPHA_TO_COVERAGE) apply(g.sample_cov_en, false);
     else if (cap == GL_POLYGON_OFFSET_FILL)    apply(g.poly_offset_fill, false);
     else if (cap == GL_POLYGON_OFFSET_LINE)    apply(g.poly_offset_line, false);
@@ -1719,7 +1728,7 @@ static void set_gl_cap(GLenum cap, bool en) {
         bool unit;
         const int b = misc_cap_bit(cap, unit);
         if (b < 0 || (cap == GL_FRAMEBUFFER_SRGB && !srgb_ok()) || (cap == GL_RASTERIZER_DISCARD && !xfb_ok()) ||
-            (cap == GL_PRIMITIVE_RESTART && !restart_ok()) || (cap == GL_SAMPLE_SHADING && !sample_shading_ok())) return set_err(GL_INVALID_ENUM);
+            (cap == GL_PRIMITIVE_RESTART && !restart_ok()) || (cap == GL_SAMPLE_SHADING && !sample_shading_ok())) return set_err(GL_INVALID_ENUM, where);
         uint8_t& u = g.tex_units[g.active_tex_unit].gen_en;
         flush_tris();
         if (unit) u = static_cast<uint8_t>(en ? u | 1u << b : u & ~(1u << b));
@@ -1776,6 +1785,7 @@ static int cap_state(GLenum cap) {
     if (cap == GL_TEXTURE_COORD_ARRAY)        return g.tex_units[g.client_tex_unit].va_uv_en ? 1 : 0;
     if (cap == GL_EDGE_FLAG_ARRAY)            return g.va_edge_en ? 1 : 0;
     if (cap == GL_INDEX_ARRAY)                return g.va_idx_en ? 1 : 0;
+    if (cap == GL_DEBUG_OUTPUT || cap == GL_DEBUG_OUTPUT_SYNCHRONOUS) return debug_enabled(cap) ? 1 : 0;
     bool unit;
     const int b = misc_cap_bit(cap, unit);
     if (b < 0 || (cap == GL_SAMPLE_SHADING && !sample_shading_ok())) return -1;
@@ -2363,6 +2373,7 @@ int get_float_state(GLenum pname, GLfloat* p) {
     if (const int v = cap_state(pname); v >= 0) return p[0] = static_cast<float>(v), 1;
     if (const int n = arb_state(pname, p)) return n;
     if (const int n = view_state(pname, p)) return n;
+    if (GLint v; debug_state(pname, v)) return p[0] = static_cast<float>(v), 1;
     if (blend_state_name(pname)) return p[0] = static_cast<float>(blend_state(g.blend[0], pname)), 1;
     switch (pname) {
     case GL_ALPHA_TEST_FUNC:               return p[0] = static_cast<float>(g.alpha_func), 1;
@@ -2859,7 +2870,7 @@ void glGetIntegerv(GLenum pname, GLint* params) {
     } else if (pname == GL_CONTEXT_PROFILE_MASK && gl32()) {
         params[0] = static_cast<GLint>(g.core ? GL_CONTEXT_CORE_PROFILE_BIT : GL_CONTEXT_COMPATIBILITY_PROFILE_BIT);
     } else if (pname == GL_CONTEXT_FLAGS) {
-        params[0] = g.fwd_compat ? GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT : 0;
+        params[0] = (g.fwd_compat ? GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT : 0) | (g.debug_ctx ? GL_CONTEXT_FLAG_DEBUG_BIT : 0);
     } else {
         set_err(GL_INVALID_ENUM);
     }
@@ -4170,6 +4181,7 @@ void glDeleteTextures(GLsizei n, const GLuint* textures) {
         if (!tp || !tp->allocated) continue;
         GlTexture& t = *tp;
         tex_detach(id);
+        label_drop(GL_TEXTURE, id);
         glsl_tex_delete(t);
         if (t.gem_handle != 0u) {
             abi::DrmReq cl{};
@@ -5126,7 +5138,7 @@ void glDeleteLists(GLuint list, GLsizei range) {
     if (range < 0) return set_err(GL_INVALID_VALUE);
     if (list == 0u || range == 0) return;
     for (GLsizei i = 0; i < range; ++i, ++list) {
-        if (DisplayList* dl = dlist(list)) release_list(*dl);
+        if (DisplayList* dl = dlist(list)) label_drop(GL_DISPLAY_LIST, list), release_list(*dl);
     }
 }
 
@@ -5280,6 +5292,7 @@ void glDeleteBuffers(GLsizei n, const GLuint* buffers) {
     for (GLsizei i = 0; i < n; ++i) {
         const GLuint id = buffers[i];
         GlBuffer* bp = find_buf(g, id);
+        label_drop(GL_BUFFER, id);
         if (!bp || !bp->allocated) g.buf_names.remove(id); // never bound
         else if (!bp->deleted) {
             if (g.bound_vbo == id) g.bound_vbo = 0u;
@@ -5521,6 +5534,7 @@ void glPopClientAttrib() {
 }
 
 void glGetPointerv(GLenum pname, GLvoid** params) {
+    if (params && debug_pointer(pname, params)) return;
     if (core_rejects()) return;
     if (begin_reject() || !params) return;
     const GlContext& g = ctx();
@@ -6102,6 +6116,7 @@ void glDeleteQueries(GLsizei n, const GLuint* ids) {
         if (q->active) end_query(*q); // the name becomes unused at once
         if (q->on_server) query_cmd(abi::GpuCmdOp::kPipeQueryDestroy, ids[i]);
         xfb_query_drop(ids[i]);
+        label_drop(GL_QUERY, ids[i]);
         *q = GlQuery{};
     }
 }
@@ -7070,6 +7085,20 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glMemoryBarrier),
         GL_PROC(glDispatchCompute),
         GL_PROC(glClipControl),
+        GL_PROC(glDebugMessageControl),
+        GL_PROC(glDebugMessageControlARB),
+        GL_PROC(glDebugMessageInsert),
+        GL_PROC(glDebugMessageInsertARB),
+        GL_PROC(glDebugMessageCallback),
+        GL_PROC(glDebugMessageCallbackARB),
+        GL_PROC(glGetDebugMessageLog),
+        GL_PROC(glGetDebugMessageLogARB),
+        GL_PROC(glPushDebugGroup),
+        GL_PROC(glPopDebugGroup),
+        GL_PROC(glObjectLabel),
+        GL_PROC(glGetObjectLabel),
+        GL_PROC(glObjectPtrLabel),
+        GL_PROC(glGetObjectPtrLabel),
         GL_PROC(glDispatchComputeIndirect),
         GL_PROC(glProgramUniform1f),
         GL_PROC(glProgramUniform1fv),

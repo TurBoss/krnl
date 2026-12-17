@@ -818,6 +818,7 @@ void glDeleteFramebuffers(GLsizei n, const GLuint* framebuffers) {
         if (g.bound_fbo == id) glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
         if (g.read_fbo == id) glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
         gem_free(f->dummy_color);
+        label_drop(GL_FRAMEBUFFER, id);
         *f = GlFbo{};
     }
 }
@@ -1039,6 +1040,7 @@ void glDeleteRenderbuffers(GLsizei n, const GLuint* renderbuffers) {
         if (g.bound_rbo == id) g.bound_rbo = 0u;
         detach_all(g, GL_RENDERBUFFER, id);
         gem_free(r->handle);
+        label_drop(GL_RENDERBUFFER, id);
         *r = GlRbo{};
     }
 }

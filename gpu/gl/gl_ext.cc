@@ -65,6 +65,8 @@ constexpr Ext kExts[] = {
     {"GL_AMD_conservative_depth", kInteger},
     {"GL_ARB_copy_image", kImgCopy},
     {"GL_ARB_cull_distance", kCull},
+    {"GL_KHR_debug", kNone},
+    {"GL_ARB_debug_output", kNone},
     {"GL_ARB_depth_buffer_float", kDepthFloat},
     {"GL_ARB_depth_clamp", kDepthClamp},
     {"GL_ARB_depth_texture", kShadow, true},

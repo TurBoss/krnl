@@ -840,6 +840,8 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     DynArray<GlSync> syncs;  // fences, the GLsync of entry i is i + 1
     bool      core;          // core profile: fixed function and the other removed features do not exist
     bool      fwd_compat;    // created with the forward-compatible flag
+    bool      debug_ctx, debug_output; // created as debug context, GL_DEBUG_OUTPUT
+    struct DebugState* debug; // gl_debug.cc, with the first use
     DynArray<GlFbo>       fbos;
     DynArray<GlRbo>       rbos;
     DynArray<GlTexRt>     tex_rts;
@@ -1237,7 +1239,14 @@ bool query_cmd(abi::GpuCmdOp op, uint32_t id, uint32_t type = kQuerySamples, uin
 // Internal passes (stencil image bit planes) are excluded from the active query
 void query_pause(bool pause);
 
-void set_err(GLenum e);
+void set_err(GLenum e, const char* where = __builtin_FUNCTION());
+void debug_error(GLenum e, const char* where);   // message of an error
+bool debug_enable(GLenum cap, bool on);          // GL_DEBUG_OUTPUT, GL_DEBUG_OUTPUT_SYNCHRONOUS
+bool debug_enabled(GLenum cap);
+bool debug_state(GLenum pname, GLint& v);
+bool debug_pointer(GLenum pname, GLvoid** p);
+void debug_release();
+void label_drop(GLenum kind, GLuint name);       // the object of this name ends
 int state_count(GLenum pname); // values of a glGet state, gl_ctx.cc
 // Errors of the calls in this scope only; an earlier error stays the one that glGetError returns
 struct ErrScope {
@@ -1269,9 +1278,9 @@ bool dl_record_call(DlCall* call); // takes ownership; true when the command is 
 
 // Commands not allowed between Begin and End (GL 2.1 section 2.6.3); true when the caller returns
 // Functions the core profile removes
-inline bool core_rejects() {
+inline bool core_rejects(const char* where = __builtin_FUNCTION()) {
     if (!ctx().core) return false;
-    set_err(GL_INVALID_OPERATION);
+    set_err(GL_INVALID_OPERATION, where);
     return true;
 }
 bool enum_removed(GLenum e);    // e does not exist in this core context (enums from 0x0b00 on)
@@ -1283,9 +1292,9 @@ inline bool draw_mode_valid(GLenum mode) {
            (mode >= GL_LINES_ADJACENCY && mode <= GL_TRIANGLE_STRIP_ADJACENCY && gs_ok());
 }
 
-inline bool begin_reject() {
+inline bool begin_reject(const char* where = __builtin_FUNCTION()) {
     if (!ctx().in_begin) return false;
-    set_err(GL_INVALID_OPERATION);
+    set_err(GL_INVALID_OPERATION, where);
     return true;
 }
 
@@ -1309,15 +1318,15 @@ template <class F> bool dl_compile_call(const void* data, size_t data_bytes, con
     ctx().rec_list_id = rec;
     return true;
 }
-template <class F> bool gl_compile_data(const void* data, size_t data_bytes, const F& fn) {
-    return ctx().rec_list_id ? dl_compile_call(data, data_bytes, fn) : begin_reject();
+template <class F> bool gl_compile_data(const void* data, size_t data_bytes, const F& fn, const char* where = __builtin_FUNCTION()) {
+    return ctx().rec_list_id ? dl_compile_call(data, data_bytes, fn) : begin_reject(where);
 }
 // Commands allowed between Begin and End (vertex attributes) only compile
 template <class F> bool dl_compile_attr(const F& fn) {
     return ctx().rec_list_id && dl_compile_call(nullptr, 0u, [fn](const void*) { fn(); });
 }
-template <class F> bool gl_compile(const F& fn) {
-    return gl_compile_data(nullptr, 0u, [fn](const void*) { fn(); });
+template <class F> bool gl_compile(const F& fn, const char* where = __builtin_FUNCTION()) {
+    return gl_compile_data(nullptr, 0u, [fn](const void*) { fn(); }, where);
 }
 
 // Unpack pixel store state; images compile with the state of compile time (GL 2.1 section 5.4)
@@ -1407,8 +1416,8 @@ uint32_t px_elem_bytes(GLenum type);
 bool px_packed_load(GLenum type, const uint8_t* p, bool swap, int64_t c[4]);
 bool px_packed_store(GLenum type, uint8_t* p, bool swap, const int64_t c[4]);
 template <class F> bool gl_compile_image(const void* pixels, GLsizei w, GLsizei h, GLsizei d, GLenum format, GLenum type,
-                                         const F& fn) {
-    if (!ctx().rec_list_id) return begin_reject();
+                                         const F& fn, const char* where = __builtin_FUNCTION()) {
+    if (!ctx().rec_list_id) return begin_reject(where);
     const UnpackState st = UnpackState::save();
     const uint64_t bytes = image_bytes(false, w, h, d, format, type);
     if (bytes > static_cast<size_t>(-1)) return set_err(GL_OUT_OF_MEMORY), true; // too large for a list
