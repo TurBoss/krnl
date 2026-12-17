@@ -32,8 +32,6 @@ void samplecnt(Pb& pb, PipeCtx& c, bool on) {
 }
 bool prims_report(Device& d, PipeCtx& c, const P::State& st, QSlot (&pq)[kCounters][2], uint32_t e);
 
-uint32_t mip(uint32_t v, uint32_t l) { return (v >> l) ? v >> l : 1; }
-
 // ---- formats ----
 
 using nv::ev;
@@ -58,64 +56,6 @@ uint32_t vtx_fmt(PipeFmt f) {
     if (!nv::g80::vtx_code(f, size, type, bgra)) return 0;
     return size << 21 | type << 27 | (bgra ? 0x80000000u : 0u);
 }
-
-// ---- block-linear layout (nvc0_miptree_init_layout_tiled) ----
-
-uint32_t tile_mode(uint32_t ny, uint32_t nz, bool l3d) {
-    uint32_t t = ny > 64 ? 0x40 : ny > 32 ? 0x30 : ny > 16 ? 0x20 : ny > 8 ? 0x10 : 0;
-    if (!l3d) return t;
-    if (t > 0x20) t = 0x20;
-    if (nz > 16 && t < 0x20) return t | 0x500;
-    if (nz > 8) return t | 0x400;
-    if (nz > 4) return t | 0x300;
-    if (nz > 2) return t | 0x200;
-    if (nz > 1) return t | 0x100;
-    return t;
-}
-
-struct Level {
-    uint64_t off = 0;
-    uint32_t pitch = 0, tile = 0, nbx = 0, nby = 0, depth = 1, width = 0, height = 0;
-};
-
-struct Layout {
-    uint32_t cpp = 0, layers = 1, tile0 = 0;
-    bool l3d = false;
-    uint64_t layer_stride = 0, size = 0;
-};
-
-// Layout of the whole texture and, when `want` < levels, of that level.
-Layout tex_layout(PipeFmt fmt, abi::PipeTexTarget target, uint32_t w0, uint32_t h0, uint32_t d0, uint32_t levels,
-                  uint32_t want = ~0u, Level* out = nullptr) {
-    const P::FmtInfo& fi = P::fmt_info(fmt);
-    Layout ly;
-    ly.cpp = fi.bytes;
-    ly.l3d = target == abi::PipeTexTarget::k3D;
-    ly.layers = ly.l3d ? 1 : d0;
-    uint64_t total = 0;
-    for (uint32_t l = 0; l < levels; ++l) {
-        Level lv;
-        lv.width = mip(w0, l), lv.height = mip(h0, l), lv.depth = ly.l3d ? mip(d0, l) : 1;
-        lv.nbx = fi.compressed ? (lv.width + 3) / 4 : lv.width;
-        lv.nby = fi.compressed ? (lv.height + 3) / 4 : lv.height;
-        lv.tile = tile_mode(lv.nby, lv.depth, ly.l3d);
-        lv.pitch = static_cast<uint32_t>(align_up(uint64_t{lv.nbx} * ly.cpp, 64));
-        lv.off = total;
-        if (!l) ly.tile0 = lv.tile;
-        if (l == want && out) *out = lv;
-        total += uint64_t{lv.pitch} * align_up(lv.nby, 8u << ((lv.tile >> 4) & 0xf)) *
-                 align_up(lv.depth, 1u << ((lv.tile >> 8) & 0xf));
-    }
-    const uint32_t t = ly.tile0;
-    ly.layer_stride = ly.layers > 1 ? align_up(total, 512ull << ((t + (t >> 4) + (t >> 8)) & 0xf)) : total;
-    ly.size = ly.layer_stride * ly.layers;
-    return ly;
-}
-
-Layout tex_layout(const P::Texture& t, uint32_t want = ~0u, Level* out = nullptr) {
-    return tex_layout(t.fmt, t.target, t.width, t.height, t.depth, t.levels, want, out);
-}
-
 
 // ---- TIC / TSC ----
 
@@ -1250,10 +1190,10 @@ void pipe_caps(FbDev*, abi::PipeCaps& c) {
     c.features2 |= abi::kPipeFeat2FineDerivatives | abi::kPipeFeat2TargetReads;
     c.samples_bits = 32; // per report; intervals sum in 64 bits
     // Mesa nvc0 on Fermi: 1024 threads, 48 KiB shared (CACHE_SPLIT); storage buffers by the c[0] table of the
-    // SM20 contract, no storage images yet
+    // SM20 contract, eight storage images in the IMAGE slots
     c.features |= abi::kPipeFeatCompute;
     c.max_cs_threads = 1024, c.max_cs_size_x = 1024, c.max_cs_size_y = 1024, c.max_cs_size_z = 64;
-    c.max_cs_shared = 48 * 1024, c.max_cs_storage_bufs = kSm20MaxBufs, c.max_cs_images = 0;
+    c.max_cs_shared = 48 * 1024, c.max_cs_storage_bufs = kSm20MaxBufs, c.max_cs_images = kSm20MaxImages;
     c.point_size_gran = c.line_width_gran = fu(0.1f);
 }
 

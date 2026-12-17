@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "layout.h"
 #include "prog.h"
 
 #include "core/pipe.h"
@@ -28,7 +29,7 @@ inline constexpr uint32_t kCounters = sizeof(kCounterType) / sizeof(kCounterType
 
 inline constexpr uint32_t kStageCs = 2, kCbStages = P::kGfxStages + 1; // gpu::pipe stage of compute
 inline constexpr uint32_t kAuxBytes = 256, kCbMax = 65536, kCbUser = 15;
-inline constexpr uint32_t kCpAuxBytes = 512; // compute c[0]: storage buffer info (Sm20 contract)
+inline constexpr uint32_t kCpAuxBytes = 768; // compute c[0]: storage buffer and image info (Sm20 contract)
 inline constexpr uint32_t kHwUnits = 16;     // TEX_LIMITS 0x54: 16 samplers, 32 textures per stage
 
 struct PipeCtx {
@@ -71,7 +72,6 @@ struct PipeCtx {
 
 inline PipeCtx& ctx(Device& d) { return *d.accel->pipe; }
 inline uint64_t gpu_va(const Device& d, uint64_t base, const P::Mem& m) { return base + d.scanout_vram + m.vram; }
-inline uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); }
 
 // pipe.cc
 // Pipe-owned TIC/TSC pair for (stage, unit); rewritten only when its contents change. May wait.

@@ -219,7 +219,58 @@ Fermi compute repeats the same TLS on the compute object (`NVC0_CP(TEMP_ADDRESS_
   the aliasing.
 kCsInvocations is counted by the CPU, as Mesa does. **UNVERIFIED on hardware:** whether our GR context accepts 0x90C0,
 the FLUSH bit meanings (Mesa names only CODE, GLOBAL and CB), and whether WAIT_FOR_IDLE on the COMPUTE object drains
-launches before later 3D work. Not done yet: storage images (`max_cs_images` 0).
+launches before later 3D work.
+
+### 1.4.1 Storage images in compute (`max_cs_images` 8)
+
+Sources: Mesa `nvc0_validate_suf` / `nvc0_compute_validate_surfaces` (nvc0_tex.c), `emitSULDB` / `emitSUSTx` /
+`emitSULEA` (codegen/nv50_ir_emit_nvc0.cpp), `NVC0LoweringPass::handleSurfaceOpNVC0` and envydis (`-m gf100 -V gf100`)
+for the encodings; envytools docs/hw/memory/g80-surface.rst for the block-linear layout. No Mesa code is copied.
+
+**Surface slots.** IMAGE(i) at 0x2700 + 0x20 i (8 slots, COMPUTE object; the 3D methods at the same offsets alias them):
+address high, address low, width, height, format word, tile mode. The format word is `rt << 4 | 0x14 << 12` with the
+render target format of the access format (the sRGB formats use their linear format; the shader encodes and decodes
+sRGB). Tile mode is the level's `tile_mode & 0xff` (Z tiling is never given to the slot). Unbound slots are
+`0, 0, 0, 0, 0x14000, 0`. Every dispatch with images clears all 8 slots on the 3D object, then writes all 8 on the COMPUTE
+object, as Mesa does.
+
+**Layouts.** Arrays, cube maps and cube arrays use the e2d mode (dim 3): (x, y, z) with z = layer, which the shader
+multiplies by `layer_stride >> 8`, so that the third coordinate is an address offset in 256-byte units. 3D textures are given to the slot
+as one 2D surface: the Z blocks of a block row are laid side by side, `(pitch / cpp) << tz` texels wide, and the Z block
+rows are stacked, `rows * ceil(depth / 2^tz)` rows high. The shader maps (x, y, z) to
+`x' = (x & (2^tx - 1)) | ((((x >> tx) << tz) + (z & (2^tz - 1))) << tx)` and `y' = y + (z >> tz) * rows`, where tx = 6 for byte x
+and 6 - log2(cpp) for texel x. The sm20_test simulator checks this mapping against the envytools block formula. Layered
+1D images use e2d with y = 0.
+
+**Program variants.** The SUST.P conversion comes from the slot format, while loads (SULD.B) return the raw texel,
+which the shader unpacks (unorm, snorm, half, R11G11B10F, RGB10A2, 565/5551, sRGB, BGRA). A compute program with
+images is therefore a shell: `program_variant` compiles and caches one variant per set of bound image formats (key: the
+nv::ImgFmt of every unit plus the 3D flag; failed compiles are cached too). nv::ImgFmt is shared with nv-tesla
+(gpu/drivers/nv-common/img_fmt.h).
+
+**Ops.** Loads: SULD.B of the texel size into a zeroed register tuple. Stores: SUST.P with mask 0xf in texel x.
+Atomics (R32UI/R32I, and exchange on R32F): SULEA gives the 64-bit address, then a global ATOM/CAS. The out-of-range mode field
+(bits 47..48) stays 0 ("zero").
+
+**Bounds.** The info block in c[0] at `kSm20ImgInfo` (0x120, 0x20 per slot, after the storage buffer table) holds width,
+height, layers or depth, `layer_stride >> 8`, first slice, tz, Z block rows and a pad word. Every image access is
+predicated on `x < width && y < height && z < layers` (unsigned) with the format of the unit bound. Out-of-range or
+unbound loads return 0 (alpha 1 for formats with fewer than four components, as gpu::sw), and stores and atomics are
+skipped (atomics return 0). Nothing relies on the hardware's own out-of-range handling. imageSize comes from uniforms.
+
+**Refused** (the dispatch fails): memory outside VRAM or smaller than the layout, a level outside the texture,
+multisample and buffer images, slot heights above 0xffff, addresses that are not 256-byte aligned, and stores or atomics
+on formats without a render target format (B4G4R4A4: loads use a raw UINT slot format of the texel size).
+
+**UNVERIFIED on hardware:**
+- The e2d third coordinate as a 256-byte address offset (derived from Mesa's lowering, not documented).
+- The zeta field 0x14 in the format word and the slot height limit 0xffff.
+- SUST.P conversion: rounding of unorm/snorm/half, integer clamping or wrapping of out-of-range values (the simulator
+  uses the gpu::sw pack functions), and whether RGB10A2UI/R11G11B10F/565/5551 slot formats accept stores.
+- The raw UINT slot formats (0xf6, 0xf1, 0xe4, 0xcd, 0xc2) used for loads of formats without a render target format.
+- Whether the 3D IMAGE slots must be cleared before compute (Mesa does it, so we do).
+- SULEA results for out-of-range coordinates (the driver predicates it, so the result is never used).
+- The SULD.B cache mode "ca" and the out-of-range mode "zero" (both 0) as the defaults.
 
 ### 1.5 Constant buffers
 
@@ -729,6 +780,7 @@ Mesa's rnndb calls 0x1114 `WRCACHE_FLUSH` (X:786), but the official header names
 - Encoding of inline DRAW_INLINE_VERTEX 0x1640 on 0x9097 (nvc0 Mesa never uses it).
 - Whether a disabled TCP needs a valid SP_START_ID.
 - 3D→2D ordering without SERIALIZE; semantics of 0x02d4/0x1930/0x1144.
+- Compute storage images: e2d layer offsets, slot zeta field, SUST.P conversion and raw slot formats (§1.4.1).
 
 ---
 
