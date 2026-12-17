@@ -1641,12 +1641,13 @@ $(USER_DIR)/fbsuite.elf: user/fbsuite/main.cc user/common/fbshown.h include/GL/g
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/fbsuite/main.cc -o $(USER_DIR)/fbsuite.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/fbsuite.o $(USER_GL_LIB) $(LIBC_LIB) $(USER_LIB)
 
-$(USER_DIR)/glbench.elf: user/glbench/main.cc user/glbench/raster.cc user/glbench/glsl.cc user/glbench/bench.h include/GL/gl.h $(USER_GL_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/glbench.elf: user/glbench/main.cc user/glbench/raster.cc user/glbench/read.cc user/glbench/glsl.cc user/glbench/bench.h include/GL/gl.h $(USER_GL_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/glbench/main.cc -o $(USER_DIR)/glbench.o
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/glbench/raster.cc -o $(USER_DIR)/glbench_raster.o
+	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/glbench/read.cc -o $(USER_DIR)/glbench_read.o
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/glbench/glsl.cc -o $(USER_DIR)/glbench_glsl.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/glbench.o $(USER_DIR)/glbench_raster.o $(USER_DIR)/glbench_glsl.o $(USER_GL_LIB) $(LIBC_LIB) $(USER_LIB)
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/glbench.o $(USER_DIR)/glbench_raster.o $(USER_DIR)/glbench_read.o $(USER_DIR)/glbench_glsl.o $(USER_GL_LIB) $(LIBC_LIB) $(USER_LIB)
 
 $(USER_DIR)/2dsuite.elf: user/2dsuite/main.cc user/common/fbshown.h user/common/drm2d.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) include/SDL/SDL.h $(USER_SDL_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
