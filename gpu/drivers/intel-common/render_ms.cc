@@ -193,8 +193,8 @@ bool ms_tex_surface(const Device& d, const P::Texture& t, HwSurf& out) {
     const ShadowKind kind = color ? ShadowKind::kColor : t.stencil ? ShadowKind::kStencil : ShadowKind::kDepth;
     Aspect a;
     if (!target_aspect(d, t.fmt, kind, a)) return false;
-    const MsImage m = image(d, t.width, t.height, t.samples, kind, a.bytes);
-    const uint64_t start = t.stencil ? stencil_offset(d, t.fmt, t.width, t.height, t.depth, t.samples) : 0;
+    const MsImage m = image(d, t.width, t.height, t.samples, hw_caps(d).zs_combined && !color ? ShadowKind::kDepth : kind, a.bytes);
+    const uint64_t start = t.stencil && !hw_caps(d).zs_combined ? stencil_offset(d, t.fmt, t.width, t.height, t.depth, t.samples) : 0;
     out.addr = pool_gtt(d) + t.mem.vram + start, out.bytes = t.mem.size - start;
     // the depth of a packed 64-bit format is an R32_FLOAT surface of its own where stencil is apart
     if (!t.stencil) out.format = fmt_tex(t.fmt == P::PipeFmt::kZ32FloatS8X24Uint && !hw_caps(d).zs_combined ? P::PipeFmt::kZ32Float : t.fmt);

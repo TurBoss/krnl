@@ -33,7 +33,7 @@ struct HwCaps {
     bool compute = true;
     bool polygon_ids = true;     // primitive ids count quads and polygons, otherwise the triangles of them
     uint32_t storage_range = 0;  // bytes of a storage buffer when graphics stages read them, too
-    bool raw_images = false;     // images of compute shaders are raw buffers (eu::ImageAccess::bytes)
+    uint32_t raw_images = 0;     // images of compute shaders are raw buffers aligned to this (eu::ImageAccess::bytes), 0: typed
     bool sample_shading = false; // eu::CgOptions::per_sample and what else programs take from single samples
     bool bptc = false;           // BC6H and BC7 textures
     bool multi_viewport = false; // several viewports, vertex shaders write the layer and viewport index
@@ -44,6 +44,7 @@ struct HwCaps {
     bool empty_samples = false;  // multisampled draws without targets (State::empty_samples)
     bool gs_streams = false;     // geometry programs write stream output, vertices are URB entries of their own
     bool tessellation = false;
+    uint32_t max_store = 16384;  // bytes of an ordered write with store commands, a draw copies more than that faster
 };
 const HwCaps& hw_caps(const Device& d); // of each driver
 
@@ -401,6 +402,7 @@ inline uint32_t minify(uint32_t v, uint32_t l) { return v >> l ? v >> l : 1; }
 // render_shadow.cc: Y-tiled colour / depth / stencil and Intel mip layout copies of linear gpu::pipe surfaces
 bool depth_supported(Device& d, const gpu::pipe::Surface& zs);
 uint8_t channel_select(uint8_t swizzle); // of a pipe texture, as in HwSurf::swizzle
+uint8_t channel_select(const Device& d, const gpu::pipe::Texture& t, uint32_t c); // also where its stencil is
 bool gather_surface(HwSurf& s); // Gfx7.5: changes the surface of a texture to what gather4 needs; false: nothing to change
 Mem driver_alloc(Device& d, uint64_t bytes, bool cpu_visible = false);
 bool tex_supported(Device& d, const gpu::pipe::Texture& t);

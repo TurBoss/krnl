@@ -302,6 +302,19 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
 - **Failure:** a failing RCS is logged and disabled. The display and blitter keep working, and every draw
   runs in software.
 
+### Start, stop and crash of gpu-srv (`driver.cc`, `engine.cc`)
+
+- **Start:** `engines_stop()` resets both engine domains before anything is set up, as an earlier driver may have left them running.
+  Then `kDevMapPciDmaKeep` tells the kernel that this driver gives the GPU memory.
+- **Orderly stop** (`hw_stop`, e.g. `load gpu-srv <path>` in `/proc/svc`): waits up to 1 s for the work of each engine, resets them
+  and releases the hold.
+- **Crash or kill:** the kernel holds the DMA memory until the next driver has reset the engines. The log says so:
+  `pci 07:00.0 was not stopped, keeps 2048 KiB of driver #682`, later `stopped, frees 2048 KiB`.
+- If the engines do not stop, the driver starts without the call, and memory that the kernel holds stays held.
+- The display reads only LMEM and needs no part in this.
+
+Tested on the DG1: several replacements in a row, and a kill followed by a new gpu-srv that passes `gltest`.
+
 ### EU instruction set and SWSB (`eu/gen.cc`, `eu/encode.cc`, `eu/flow.cc`, `eu/swsb.cc`)
 
 - **Generation table (`gen.cc`):** `struct Gen` describes one hardware generation as data: field positions,
@@ -597,13 +610,13 @@ The same backend compiles for Haswell; `Gen` holds the differences. Facts follow
   - Workarounds: 3DSTATE_HS precedes every `3DPRIMITIVE` (Wa_16011107343) because each draw has its full state; twice the
     number of instances stays below the threads (Wa_1604578095).
   - Limits: 32 vertices a patch, 32 vec4s per vertex and per patch, 1024 vec4s for a patch with all its vertices.
-- **Stencil views** (`kFmtCapTexture` of `kS8Uint`, GL_ARB_stencil_texturing; Gfx12 only so far): the stencil byte is read
+- **Stencil views** (`kFmtCapTexture` of `kS8Uint`, GL_ARB_stencil_texturing; Gfx12 and Gfx6): the stencil byte is read
   as a channel of the packed linear texels, alpha of `R8G8B8A8_UINT` for Z24S8 and green of `R32G32_UINT` for Z32F S8X24
   (whose X24 bits are 0). The channel select moves it to red, and the border colour is the same in all channels.
   Multisampled textures have the stencil as an interleaved `R8_UINT` surface of its own, the one that draws use.
 - **Draws without a target:** drawing rectangle, guardband and null surface have the maximum size and all layers, so that
   only the viewport and the scissor limit the draw. The samples of `kPipeSetTargets` (`kPipeFeat2EmptySamples`,
-  GL_ARB_framebuffer_no_attachments; Gfx12 only so far) go to 3DSTATE_MULTISAMPLE, the sample mask and the program variant
+  GL_ARB_framebuffer_no_attachments) go to 3DSTATE_MULTISAMPLE, the sample mask and the program variant
   as those of a target do; the null surface has no sample count.
 - **BC6H and BC7** (`kPipeFeat2TexBptc`; with BC1 to BC5 Vulkan `textureCompressionBC`): surface formats 417 to 420, 16 byte
   blocks laid out like BC3. Haswell has the formats too, its driver does not announce them yet. The software pipe decodes

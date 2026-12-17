@@ -309,7 +309,7 @@ VarKey stage_key(const Device& d, const P::State& st, uint32_t stage, P::Shader*
         const P::TexBinding& tb = st.tex[stage][u];
         if (!(units >> u & 1) || !tb.bound()) continue;
         uint32_t v = 0;
-        for (uint32_t c = 0; c < 4; ++c) v |= uint32_t{channel_select(tb.tex.swizzle[c])} << (3 * c);
+        for (uint32_t c = 0; c < 4; ++c) v |= uint32_t{channel_select(d, tb.tex, c)} << (3 * c);
         k.swizzle[u] = v == kIdentity ? 0 : static_cast<uint16_t>(v | eu::CgOptions::kTexSwizzle);
     }
     gather_ones(st, stage, any, k);
@@ -818,7 +818,7 @@ P::Mem written(const P::Image& im, const ImageLevel& l) {
 // Images as buffers of texels, split where they exceed the size of such a surface
 bool setup_images(Device& d, const P::State& st, ComputeSetup& s, Images& out) {
     uint32_t bti = eu::kBtImage;
-    const bool raw = hw_caps(d).raw_images;
+    const uint32_t raw = hw_caps(d).raw_images;
     for (const S::Image& i : st.cs_ir->images) {
         const P::Image& im = st.img[i.unit];
         eu::ImageAccess& a = out.access[i.unit];
@@ -840,7 +840,7 @@ bool setup_images(Device& d, const P::State& st, ComputeSetup& s, Images& out) {
         const uint32_t bytes = P::fmt_info(im.tex.fmt).bytes;
         if (raw && texels) { // a surface of whole dwords
             const uint64_t at = pool_va(d, im.tex.mem) + l.offset;
-            a.skew = at & 3;
+            a.skew = at & (raw - 1);
             const uint64_t size = (a.skew + texels * bytes + 3) & ~uint64_t{3};
             if (size > 0x7fffffffu) return no(d, "image too large");
             HwSurf h;
@@ -883,18 +883,24 @@ bool setup_dispatch(Device& d, P::State& st, const P::Dispatch& x, ComputeSetup&
     return setup_stage(d, st, P::kStageCs, *s.cs, s.stage) && (scratch_grow(d, kScratchCs, s.cs->prog.scratch) || no(d, "scratch space"));
 }
 
-[[maybe_unused]] bool dispatch_supported_hook(FbDev* self, const P::State&, const P::Dispatch& x) {
-    Device& d = dev(self);
-    return !x.indirect.size || hw_caps(d).cs_indirect || no(d, "indirect dispatch");
+// Counts for hardware that cannot read them itself: waits for the work that may write them
+bool read_counts(Device& d, P::Dispatch& x) {
+    if (!before_cpu_access(d, x.indirect, false) || !gpu_idle(d)) return false;
+    const auto* p = reinterpret_cast<const volatile uint32_t*>(pool_cpu(d, x.indirect.vram));
+    for (uint32_t k = 0; k < 3; ++k) x.groups[k] = abi::le32_to_cpu(p[k]);
+    x.indirect = {};
+    return true;
 }
 
-[[maybe_unused]] bool dispatch_hook(FbDev* self, P::State& st, const P::Dispatch& x) {
+[[maybe_unused]] bool dispatch_hook(FbDev* self, P::State& st, const P::Dispatch& call) {
     Device& d = dev(self);
     if (!d.r3d || !d.r3d->ok) return no(d, "no render engine");
     if (!st.cs || !st.cs_ir) return no(d, "no compute shader");
+    P::Dispatch x = call;
+    if (x.indirect.size && x.indirect.size < 12) return no(d, "indirect buffer");
+    if (x.indirect.size && !hw_caps(d).cs_indirect && !read_counts(d, x)) return no_else(d, "indirect buffer sync");
     for (uint32_t k = 0; k < 3 && !x.indirect.size; ++k)
         if (!x.groups[k] || x.groups[k] > P::kMaxGroups) return true;
-    if (x.indirect.size && x.indirect.size < 12) return no(d, "indirect buffer");
     auto* s = gpu::make<ComputeSetup>();
     if (!s) return no(d, "out of memory");
     ++d.r3d->serial;
@@ -1062,7 +1068,6 @@ bool mono_hook(FbDev* self, uint32_t dst_off, uint32_t pitch_px, uint32_t x, uin
 
 // Writes in order with the draws, without waiting for them: the data travels in the batch.
 bool write_rows_hook(FbDev* self, uint64_t dst, uint64_t pitch, const void* data, uint32_t row, uint32_t rows) {
-    constexpr uint64_t kMaxStore = 16 * 1024; // the command streamer stores slower than a draw copies
     constexpr uint64_t kMaxOpenWrites = 256 * 1024;
     Device& d = dev(self);
     if (!row || !rows) return true;
@@ -1078,7 +1083,7 @@ bool write_rows_hook(FbDev* self, uint64_t dst, uint64_t pitch, const void* data
     }
     if (!before_gpu_write(d, m)) return false;
     const uint64_t va = pool_gtt(d) + dst;
-    if (!((dst | pitch | row) & 3) && uint64_t{row} * rows <= kMaxStore) {
+    if (!((dst | pitch | row) & 3) && uint64_t{row} * rows <= hw_caps(d).max_store) {
         OpenDraws& o = d.r3d->od;
         const Range r{va, va + span};
         if ((o.open && (draws_read(o, r) || draws_write(o, r))) || o.writes.cmd.size() * 4 > kMaxOpenWrites)
@@ -1096,8 +1101,51 @@ bool write_hook(FbDev* self, uint64_t dst, const void* data, uint32_t bytes) {
     return write_rows_hook(self, dst, bytes, data, bytes, 1);
 }
 
+// As texels of the largest size that the alignment allows
+bool copy_rows_hook(FbDev* self, uint64_t dst, uint64_t dst_pitch, uint64_t src, uint64_t src_pitch, uint32_t row, uint32_t rows) {
+    Device& d = dev(self);
+    const uint32_t max = hw_caps(d).max_dim, max_pitch = hw_caps(d).max_pitch;
+    if (!row || !rows) return true;
+    if (!d.r3d || !d.r3d->ok) return no(d, "no render engine");
+    if (rows > 1 && (dst_pitch < row || src_pitch < row || dst_pitch > max_pitch || src_pitch > max_pitch)) return no(d, "copy row pitch");
+    const P::Mem to{dst, dst_pitch * (rows - 1) + row}, from{src, src_pitch * (rows - 1) + row};
+    if (!pool_has(d, dst, to.size) || !pool_has(d, src, from.size) || (dst < src + from.size && src < dst + to.size))
+        return no(d, "copy ranges");
+    uint32_t bytes = 16;
+    while ((dst | src | row | (rows > 1 ? dst_pitch | src_pitch : 0)) & (bytes - 1)) bytes /= 2;
+    ++d.r3d->serial;
+    if (!before_gpu_read(d, from) || !before_gpu_write(d, to)) return no(d, "copy surface sync");
+    for (uint32_t y = 0, h; y < rows; y += h) {
+        h = rows - y < max ? rows - y : max;
+        for (uint32_t x = 0, w; x < row; x += w) {
+            w = row - x < max * bytes ? row - x : max * bytes;
+            const auto part = [&](uint64_t at, uint64_t pitch) {
+                P::Surface s;
+                s.fmt = uint_fmt(bytes), s.width = w / bytes, s.height = h;
+                s.pitch = rows > 1 ? static_cast<uint32_t>(pitch) : (w + 63) & ~63u;
+                s.mem = {at + y * pitch + x, (h - 1) * pitch + w};
+                return s;
+            };
+            const P::Surface ds = part(dst, dst_pitch), ss = part(src, src_pitch);
+            const P::Rect r{0, 0, ds.width, h};
+            if (!blt_blit(d, ds, r, ss, r) &&
+                !rect_blit(d, rt_surf(d, ds), r, rt_surf(d, ss), r, abi::PipeFilter::kNearest, true, false, false))
+                return no(d, "copy draw");
+        }
+    }
+    shadows_gpu_wrote(d, to);
+    return true;
+}
+
 bool copy_hook(FbDev* self, uint64_t dst, uint64_t src, uint64_t bytes) {
     Device& d = dev(self);
+    constexpr uint32_t kRow = 1u << 16;
+    if ((dst | src) & 63 || bytes & 3) { // not for the linear copies of the blitter
+        const auto rows = static_cast<uint32_t>(bytes / kRow), rest = static_cast<uint32_t>(bytes % kRow);
+        const uint64_t at = bytes - rest;
+        if (copy_rows_hook(self, dst, kRow, src, kRow, kRow, rows) && copy_rows_hook(self, dst + at, kRow, src + at, kRow, rest, 1))
+            return true;
+    }
     if (!before_gpu_read(d, P::Mem{src, bytes}) || !before_gpu_write(d, P::Mem{dst, bytes})) return false;
     if (!blt_copy_linear(d, dst, src, bytes)) return false;
     shadows_gpu_wrote(d, P::Mem{dst, bytes});
@@ -1143,12 +1191,12 @@ void render_hook(Device& d) {
     b.pipe_shader_destroy = shader_destroy_hook;
     b.pipe_draw = draw_hook;
     if constexpr (kCompute)
-        if (hw_caps(d).compute) b.pipe_dispatch = dispatch_hook, b.pipe_dispatch_supported = dispatch_supported_hook;
+        if (hw_caps(d).compute) b.pipe_dispatch = dispatch_hook;
     b.pipe_draw_supported = supported_hook;
     b.pipe_clear = clear_hook;
     b.pipe_blit = blit_hook, b.pipe_blit_region = blit_region_hook, b.pipe_tex_size = tex_size_hook;
     b.pipe_write = write_hook, b.pipe_write_rows = write_rows_hook;
-    b.pipe_copy = copy_hook;
+    b.pipe_copy = copy_hook, b.pipe_copy_rows = copy_rows_hook;
     // linear surfaces take any multiple of the element size; every batch invalidates the read caches
     b.pipe_2d_pitch = 1, b.pipe_tex_linear = true, b.pipe_cpu_upload = true, b.pipe_tex_views = true;
     b.hw_blit_mono1bpp = mono_hook;

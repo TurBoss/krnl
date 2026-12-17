@@ -171,6 +171,7 @@ constexpr Ext kExts[] = {
     {"GL_EXT_transform_feedback", kXfb},
     {"GL_EXT_vertex_array_bgra", kGlsl},
     {"GL_NV_primitive_restart", kGlsl, true},
+    {"GL_NV_half_float", kNone, true},
     {"GL_NV_texture_rectangle", kGlsl, true},
     {"GL_OES_read_format", kGlsl, true},
 };
@@ -236,11 +237,16 @@ uint32_t max_aniso() { return ctx().glsl && ctx().pipe_caps.max_aniso >= 2u ? ct
 
 uint32_t extension_count() {
     uint32_t n = 0;
+    if (hw_fixed(ctx())) {
+        while (fixed_extension(n)) ++n;
+        return n;
+    }
     for (const Ext& e : kExts) n += listed(e);
     return n;
 }
 
 const char* extension_name(uint32_t i) {
+    if (hw_fixed(ctx())) return fixed_extension(i);
     for (const Ext& e : kExts)
         if (listed(e) && i-- == 0u) return e.name;
     return nullptr;
@@ -269,14 +275,13 @@ bool gl33() { return gl32() && has(kDualSrc) && has(kRgb10Ui) && has(kTimer) && 
 const char* extension_string() {
     DynArray<char>& s = ctx().extensions;
     if (s.count) return s.data;
-    for (const Ext& e : kExts) {
-        if (!listed(e)) continue;
+    for (uint32_t i = 0; const char* name = extension_name(i); ++i) {
         const size_t at = s.count;
         size_t n = 0;
-        while (e.name[n]) ++n;
+        while (name[n]) ++n;
         if (!s.resize(at + n + 1u)) return s.release(), "";
         if (at) s[at - 1u] = ' '; // over the previous terminator
-        __builtin_memcpy(s.data + at, e.name, n + 1u);
+        __builtin_memcpy(s.data + at, name, n + 1u);
     }
     return s.data;
 }

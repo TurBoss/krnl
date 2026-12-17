@@ -13,6 +13,8 @@ constexpr uint32_t kCursorBytes = 64 * 64 * 4, kFrameUs = 100000;
 
 uint32_t rd(const Device& d, uint32_t r) { return d.rd(d.disp.pipe + r); }
 void wr(const Device& d, uint32_t r, uint32_t v) { d.wr(d.disp.pipe + r, v); }
+uint32_t cursor_stride(const Device& d) { return d.snb() ? reg::kSnbCurStride : reg::kPipeStride; }
+void cur_wr(const Device& d, uint32_t r, uint32_t v) { d.wr(d.disp.pipe / reg::kPipeStride * cursor_stride(d) + r, v); }
 
 bool set_scanout_hook(FbDev* self, uint32_t off, bool vsync) {
     Device& d = dev(self);
@@ -31,7 +33,7 @@ void cursor_watermark(Device& d) {
     constexpr uint32_t kMask = 0xff, kLines = 16;
     const uint32_t n = d.disp.pipe / reg::kPipeStride, r = n == 0 ? reg::kWm0A : n == 1 ? reg::kWm0B : reg::kWm0C;
     if ((d.rd(r) & kMask) < kLines) d.rmw(r, kMask, kLines);
-    if (d.hsw() && d.disp.self_refresh) return; // these levels have room for it
+    if (d.disp.self_refresh) return; // these levels have room for it
     for (uint32_t i = 0; i < 3; ++i) d.rmw(reg::kWmLp1 + 4 * i, reg::kWmLpEnable, 0);
 }
 
@@ -55,14 +57,14 @@ bool cursor_move_hook(FbDev* self, int32_t x, int32_t y, bool visible) {
         if (on) cursor_watermark(d);
         // The cursor takes the plane's way through gamma and colour conversion.
         const uint32_t plane = rd(d, reg::kDspCntr);
-        wr(d, reg::kCurFbc, 0);
-        wr(d, reg::kCurCntr, !on ? 0u : reg::kCurMode64Argb | (plane & reg::kDspGamma ? reg::kCurGamma : 0u) |
-                                        (plane & reg::kDspCsc ? reg::kCurCsc : 0u));
+        if (!d.snb()) cur_wr(d, reg::kCurFbc, 0);
+        cur_wr(d, reg::kCurCntr, !on ? 0u : reg::kCurMode64Argb | (d.snb() ? reg::kNoTrickle : 0u) |
+                                            (plane & reg::kDspGamma ? reg::kCurGamma : 0u) | (plane & reg::kDspCsc ? reg::kCurCsc : 0u));
         s.cursor_on = on;
     }
     const auto coord = [](int32_t v) { return v < 0 ? 1u << 15 | static_cast<uint32_t>(-v) : static_cast<uint32_t>(v); };
-    wr(d, reg::kCurPos, coord(y) << 16 | coord(x));
-    wr(d, reg::kCurBase, on ? d.pool + s.cursor : 0u);
+    cur_wr(d, reg::kCurPos, coord(y) << 16 | coord(x));
+    cur_wr(d, reg::kCurBase, on ? d.pool + s.cursor : 0u);
     return true;
 }
 
@@ -120,13 +122,20 @@ void get_modes_hook(FbDev* self, gpu::Vec<abi::DrmModeInfo>& out) {
     }
 }
 
-// Pixel clock from the link clock and its M/N ratio; only the panel's port has a fixed one.
-uint32_t refresh_rate(const Device& d) {
+// 0: not known. Sandy Bridge drives a panel on its own port or else the link to the PCH, which has one clock.
+uint32_t link_khz(const Device& d) {
     static constexpr uint32_t kLinkKhz[] = {540000, 270000, 162000};
-    const uint32_t t = d.disp.trans, sel = d.rd(reg::kPortClkSelA) >> 29, n = d.rd(t + reg::kLinkN1) & 0xffffff;
+    const uint32_t sel = d.rd(reg::kPortClkSelA) >> 29, port = d.snb() ? d.rd(reg::kDpA) : 0;
+    if (!d.snb()) return d.disp.trans == reg::kTransEdp && sel < 3 ? kLinkKhz[sel] : 0;
+    return port >> 31 && (port >> 30 & 1) == d.disp.pipe / reg::kPipeStride && (port >> 16 & 3) == 1 ? 162000 : 270000;
+}
+
+// Pixel clock from the link clock and its M/N ratio
+uint32_t refresh_rate(const Device& d) {
+    const uint32_t t = d.disp.trans, link = link_khz(d), n = d.rd(t + reg::kLinkN1) & 0xffffff;
     const uint32_t total = ((d.rd(t + reg::kHtotal) >> 16) + 1) * ((d.rd(t + reg::kVtotal) >> 16) + 1);
-    if (t != reg::kTransEdp || sel > 2 || !n) return 60;
-    const uint64_t khz = abi::divmod_u64_u32(uint64_t{kLinkKhz[sel]} * (d.rd(t + reg::kLinkM1) & 0xffffff), n);
+    if (!link || !n) return 60;
+    const uint64_t khz = abi::divmod_u64_u32(uint64_t{link} * (d.rd(t + reg::kLinkM1) & 0xffffff), n);
     return static_cast<uint32_t>(abi::divmod_u64_u32(khz * 1000 + total / 2, total));
 }
 
@@ -164,19 +173,36 @@ bool fenced(const Device& d, uint32_t fb) {
     return false;
 }
 
+void read_timing(Device& d) {
+    Display& s = d.disp;
+    s.width = (d.rd(s.trans + reg::kHtotal) & 0xffff) + 1, s.height = (d.rd(s.trans + reg::kVtotal) & 0xffff) + 1;
+    s.refresh = refresh_rate(d);
+    d.log("display: panel ", s.width, " x ", s.height);
+    d.log("display: refresh ", s.refresh, " LP watermark ", d.rd(reg::kWmLp1));
+}
+
+// The image of the cursor takes the end of the pool.
+void flips_and_cursor(Device& d) {
+    d.hw_set_scanout = set_scanout_hook;
+    if (d.vram_bytes < d.fb_bytes + kCursorBytes) return d.log("display: no room for a cursor");
+    d.vram_bytes -= kCursorBytes; // page aligned, as the pool
+    d.disp.cursor = static_cast<uint32_t>(d.vram_bytes);
+    d.hw_cursor = true;
+    d.hw_cursor_set = cursor_set_hook;
+    d.hw_cursor_move = cursor_move_hook;
+}
+
 } // namespace
 
-// Sandy Bridge has two fixed plane/pipe pairs and a separate linear offset.
-// Keep firmware timings and accept only a verified XRGB8888 scanout that the CPU sees linear.
+// Sandy Bridge has two fixed plane/pipe pairs. Firmware timings stay, and only XRGB8888 that the CPU sees linear is accepted.
+// A linear plane may show another surface, from an earlier instance of the driver.
 bool snb_display_init(Device& d, uint32_t fb) {
     constexpr uint32_t kFormat = 0xfu << 26, kXrgb = 6u << 26, kRotate = 1u << 15;
     if (!d.width || !d.height || d.width > d.pitch / 4 || d.height > 4096 || d.width > 8192 ||
         d.pitch > 32767 || d.pte_base < 0x200000) return d.fail("display: invalid Sandy Bridge layout");
-    if (((d.rd(reg::kCurCntr) | d.rd(reg::kSnbCurBCntr)) & reg::kCurMode) ||
-        ((d.rd(reg::kDvsCntr) | d.rd(reg::kDvsCntr + reg::kPipeStride)) & reg::kDspEnable))
-        return d.fail("display: active cursor or sprite");
+    if ((d.rd(reg::kDvsCntr) | d.rd(reg::kDvsCntr + reg::kPipeStride)) & reg::kDspEnable) return d.fail("display: active sprite");
     for (uint32_t i = 0; i < 2; ++i) {
-        d.disp.pipe = i * reg::kPipeStride;
+        d.disp.pipe = d.disp.trans = i * reg::kPipeStride;
         if (!(rd(d, reg::kPipeConf) & (1u << 31))) continue;
         const uint32_t ctl = rd(d, reg::kDspCntr);
         d.log("display: plane ", ctl, " stride ", rd(d, reg::kDspStride));
@@ -186,10 +212,10 @@ bool snb_display_init(Device& d, uint32_t fb) {
         const uint32_t src = rd(d, reg::kPipeSrc);
         if (((src >> 16) & 0x1fff) + 1 != d.width || (src & 0xfff) + 1 != d.height ||
             (rd(d, reg::kDspStride) & ~63u) != d.pitch) continue;
-        const uint64_t surface = rd(d, reg::kDspSurf) & ~(kPage - 1);
-        const bool tiled = ctl & reg::kDspTiled;
-        if (surface + (tiled ? 0 : rd(d, reg::kDspLinOff)) != fb) continue;
-        if (tiled && (rd(d, reg::kDspOffset) || !fenced(d, fb))) return d.fail("display: tiled surface without a matching fence");
+        if (ctl & reg::kDspTiled) {
+            if ((rd(d, reg::kDspSurf) & ~(kPage - 1)) != fb) continue;
+            if (rd(d, reg::kDspOffset) || !fenced(d, fb)) return d.fail("display: tiled surface without a matching fence");
+        }
         return true;
     }
     return d.fail("display: no matching Sandy Bridge plane");
@@ -207,6 +233,8 @@ bool display_make_linear(Device& d, uint32_t fb) {
     }
     for (uint32_t i = 0; i < fence_count(d); ++i) d.wr(reg::kFenceLo + i * 8, 0);
     (void)d.rd(reg::kFenceLo);
+    read_timing(d);
+    flips_and_cursor(d);
     if (!tiled) return true;
     for (uint32_t i = 0; i < words; ++i) d.pixels[i] = image[i];
     wmb();
@@ -217,13 +245,30 @@ bool display_make_linear(Device& d, uint32_t fb) {
     return true;
 }
 
+// How the firmware, or an earlier instance, left swizzling, memory channels and fences
+void tiling_log(const Device& d) {
+    d.log("tiling: control ", d.rd(reg::kTileCtl), " arbiter mode ", d.rd(reg::kArbMode));
+    d.log("tiling: display arbiter ", d.rd(reg::kArbCtl));
+    d.log("tiling: memory channels ", d.rd(reg::kDimmC0), " ", d.rd(reg::kDimmC1));
+    for (uint32_t i = 0; i < fence_count(d); ++i) {
+        const uint32_t lo = d.rd(reg::kFenceLo + i * 8);
+        if (lo & reg::kFenceValid) d.log("tiling: fence ", lo, " ", d.rd(reg::kFenceHi + i * 8));
+    }
+}
+
 // An earlier instance of the driver may have left another surface and the cursor on, in memory that is gone.
 bool display_take(Device& d, uint32_t fb) {
-    if (!d.hsw()) return d.fail("display: needs a Haswell display engine");
-    if (!find_pipe(d)) return false;
-    wr(d, reg::kCurCntr, 0);
-    wr(d, reg::kCurBase, 0);
-    if ((rd(d, reg::kDspSurf) & ~(kPage - 1)) == fb || rd(d, reg::kDspOffset) || rd(d, reg::kDspCntr) & reg::kDspTiled) return true;
+    if (!d.snb() && !d.hsw()) return d.fail("display: needs a Sandy Bridge or Haswell display engine");
+    if (d.hsw() && !find_pipe(d)) return false;
+    for (uint32_t i = 0; i < (d.snb() ? 2u : 1u); ++i) {
+        const uint32_t at = d.snb() ? i * reg::kSnbCurStride : d.disp.pipe;
+        d.wr(reg::kCurCntr + at, 0);
+        d.wr(reg::kCurBase + at, 0);
+    }
+    const uint32_t skip = d.snb() ? rd(d, reg::kDspLinOff) : 0;
+    if (rd(d, reg::kDspCntr) & reg::kDspTiled || (!d.snb() && rd(d, reg::kDspOffset))) return true;
+    if ((rd(d, reg::kDspSurf) & ~(kPage - 1)) == fb && !skip) return true;
+    if (skip) wr(d, reg::kDspLinOff, 0);
     wr(d, reg::kDspSurf, fb);
     (void)d.wait_for([&] { return rd(d, reg::kDspSurfLive) == fb; }, kFrameUs);
     return true;
@@ -249,7 +294,7 @@ bool display_used(const Device& d, gpu::Vec<GttRange>& used) {
     const uint32_t pipes = d.snb() ? 2 : d.hsw() && !well ? 1 : 3;
     for (uint32_t i = 0; i < pipes; ++i) {
         const uint32_t at = i * reg::kPipeStride, sprite = at + (d.snb() ? reg::kDvsCntr : reg::kSprCntr);
-        const uint32_t cur = d.snb() && i ? reg::kSnbCurBCntr : at + reg::kCurCntr, mode = d.rd(cur) & reg::kCurMode;
+        const uint32_t cur = reg::kCurCntr + i * cursor_stride(d), mode = d.rd(cur) & reg::kCurMode;
         plane(at + reg::kDspCntr, (d.rd(at + reg::kPipeSrc) & 0xfff) + 1);
         plane(sprite, (d.rd(sprite + reg::kSpriteSize) >> 16 & 0xfff) + 1);
         const uint32_t size = (mode & 7) == 2 ? 128 : (mode & 7) == 3 ? 256 : 64;
@@ -260,25 +305,16 @@ bool display_used(const Device& d, gpu::Vec<GttRange>& used) {
 
 bool display_init(Device& d) {
     Display& s = d.disp;
-    const uint32_t ht = d.rd(s.trans + reg::kHtotal), vt = d.rd(s.trans + reg::kVtotal);
-    s.width = (ht & 0xffff) + 1, s.height = (vt & 0xffff) + 1;
-    s.refresh = refresh_rate(d);
-    d.log("display: panel ", s.width, " x ", s.height);
-    d.log("display: refresh ", s.refresh, " LP watermark ", d.rd(reg::kWmLp1));
+    read_timing(d);
     const uint32_t cntr = rd(d, reg::kDspCntr), surf = rd(d, reg::kDspSurf), src = rd(d, reg::kPipeSrc);
     d.log("display: plane ", cntr, " stride ", rd(d, reg::kDspStride));
     d.log("display: surface ", surf, " source size ", src);
     d.log("display: fitter ", d.rd(reg::kPfCtl + d.disp.pipe / reg::kPipeStride * reg::kPfStride), " watermark ", d.rd(reg::kWm0A));
     if (cntr & reg::kDspTiled) return d.fail("display: the plane shows a tiled surface");
-    d.vram_bytes -= kCursorBytes; // page aligned, as the pool
-    d.disp.cursor = static_cast<uint32_t>(d.vram_bytes);
+    flips_and_cursor(d);
     if (!show_size(d, s.width, s.height) && !show_size(d, d.width, d.height)) return d.fail("display: no mode fits");
-    d.hw_set_scanout = set_scanout_hook;
     d.hw_set_mode = set_mode_hook;
     d.hw_get_modes = get_modes_hook;
-    d.hw_cursor = true;
-    d.hw_cursor_set = cursor_set_hook;
-    d.hw_cursor_move = cursor_move_hook;
     return true;
 }
 

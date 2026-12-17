@@ -640,6 +640,54 @@ void test_clear_copy_image() {
     free_image(dst);
 }
 
+// Regions with gaps between rows and layers in the buffer, at every alignment of small texels, in both directions
+void test_copy_rows(VkFormat fmt, uint32_t texel, const char* name) {
+    constexpr uint32_t kW = 93, kH = 41, kLayers = 2, kLevels = 2, kGap = 0xee;
+    g_test = name;
+    const uint32_t w = kW / 2, h = kH / 2, all = w * h * texel;
+    Img img = make_image(fmt, kW, kH, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_TILING_OPTIMAL, 0, 1, kLayers, kLevels);
+    Buf first = make_buffer(all * kLayers, VK_BUFFER_USAGE_TRANSFER_SRC_BIT), last = make_buffer(all * kLayers, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    uint32_t bad = 0;
+    for (uint32_t k = 0; k < 12; ++k) {
+        const uint32_t x = k % 5, y = k % 3, cw = w - x - k % 7, ch = h - y - k % 4, rl = cw + k % 6, ih = ch + k % 3, off = k * texel;
+        const VkDeviceSize size = off + VkDeviceSize{rl} * ih * kLayers * texel;
+        Buf up = make_buffer(size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT), down = make_buffer(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        for (uint32_t i = 0; i < all * kLayers; ++i) first.map[i] = static_cast<uint8_t>(i * 7 + (i >> 8) + k);
+        for (uint32_t i = 0; i < size; ++i) up.map[i] = static_cast<uint8_t>(i * 13 + (i >> 8) * 5 + 3 * k), down.map[i] = kGap;
+        VkBufferImageCopy whole{}, part{};
+        whole.imageSubresource = part.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, kLayers};
+        whole.imageExtent = {w, h, 1};
+        part.bufferOffset = off, part.bufferRowLength = rl, part.bufferImageHeight = ih;
+        part.imageOffset = {static_cast<int32_t>(x), static_cast<int32_t>(y), 0}, part.imageExtent = {cw, ch, 1};
+        begin();
+        barrier(img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+        vkCmdCopyBufferToImage(C.cmd, first.buf, img.img, VK_IMAGE_LAYOUT_GENERAL, 1, &whole);
+        barrier(img, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+        vkCmdCopyBufferToImage(C.cmd, up.buf, img.img, VK_IMAGE_LAYOUT_GENERAL, 1, &part);
+        barrier(img, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+        vkCmdCopyImageToBuffer(C.cmd, img.img, VK_IMAGE_LAYOUT_GENERAL, last.buf, 1, &whole);
+        vkCmdCopyImageToBuffer(C.cmd, img.img, VK_IMAGE_LAYOUT_GENERAL, down.buf, 1, &part);
+        submit();
+        for (uint32_t l = 0; l < kLayers; ++l)
+            for (uint32_t i = 0; i < all; ++i) {
+                const uint32_t px = i / texel % w, py = i / texel / w;
+                const bool in = px >= x && px < x + cw && py >= y && py < y + ch;
+                const uint32_t at = in ? off + ((l * ih + py - y) * rl + px - x) * texel + i % texel : 0;
+                bad += last.map[l * all + i] != (in ? up.map[at] : first.map[l * all + i]);
+            }
+        for (uint32_t i = 0; i < size; ++i) {
+            const uint32_t t = i < off ? 0 : (i - off) / texel;
+            const bool in = i >= off && t % rl < cw && t / rl % ih < ch;
+            bad += down.map[i] != (in ? up.map[i] : kGap);
+        }
+        free_buffer(up), free_buffer(down);
+    }
+    char msg[64];
+    snprintf(msg, sizeof(msg), "%u wrong bytes", bad);
+    check(!bad, msg);
+    free_buffer(first), free_buffer(last), free_image(img);
+}
+
 void test_draw() {
     g_test = "render-pass-draw";
     Img rt = make_image(kColorFmt, W, H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
@@ -5237,6 +5285,11 @@ extern "C" int main() { // krnl libc entry
         test_memory();
         test_buffers();
         test_clear_copy_image();
+        test_copy_rows(VK_FORMAT_R8_UNORM, 1, "copy-rows-1");
+        test_copy_rows(VK_FORMAT_R16_SFLOAT, 2, "copy-rows-2");
+        test_copy_rows(VK_FORMAT_R8G8B8A8_UNORM, 4, "copy-rows-4");
+        test_copy_rows(VK_FORMAT_R16G16B16A16_SFLOAT, 8, "copy-rows-8");
+        test_copy_rows(VK_FORMAT_R32G32B32A32_SFLOAT, 16, "copy-rows-16");
         test_draw();
     test_no_attachments(1);
     test_no_attachments(4);

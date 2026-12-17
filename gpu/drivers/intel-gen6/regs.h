@@ -34,6 +34,8 @@ inline constexpr uint32_t kDramClock = 0x145e04, kMemLatency = 0x145d10;
 
 // Fences that show a tiled surface linear in the aperture, 8 bytes each
 inline constexpr uint32_t kFenceLo = 0x100000, kFenceHi = 0x100004, kFenceValid = 1, kFenceTileY = 2;
+// Whether the address bits of tiled surfaces are swizzled for two memory channels, for the GPU and the display (kArbCtl bit 13)
+inline constexpr uint32_t kTileCtl = 0x101000, kArbMode = 0x4030, kDimmC0 = 0x145004, kDimmC1 = 0x145008;
 
 // Engines, relative to the ring base
 inline constexpr uint32_t kRcsBase = 0x2000, kVcsBase = 0x12000, kVecsBase = 0x1a000, kBcsBase = 0x22000;
@@ -81,7 +83,7 @@ inline constexpr uint32_t kHtotal = 0x60000, kVtotal = 0x6000c, kTransEdp = 0xf0
 inline constexpr uint32_t kLinkM1 = 0x60040, kLinkN1 = 0x60044, kPortClkSelA = 0x46100;
 inline constexpr uint32_t kDspCntr = 0x70180, kDspStride = 0x70188, kDspSurf = 0x7019c, kDspOffset = 0x701a4, kDspSurfLive = 0x701ac;
 inline constexpr uint32_t kPipeConf = 0x70008, kScanline = 0x70000, kDspLinOff = 0x70184, kDvsCntr = 0x72180;
-inline constexpr uint32_t kSnbCurBCntr = 0x700c0;
+inline constexpr uint32_t kSnbCurStride = 0x40; // between the cursors of its pipes
 inline constexpr uint32_t kSprCntr = 0x70280; // sprites from Gen7 on
 // Planes and sprites, relative to their control register
 inline constexpr uint32_t kPlaneLinOff = 0x4, kPlaneStride = 0x8, kSpriteSize = 0x10, kPlaneSurf = 0x1c, kPlaneOffset = 0x24, kPlaneLive = 0x2c;
@@ -90,7 +92,11 @@ inline constexpr uint32_t kFrameCount = 0x70040;
 inline constexpr uint32_t kDspEnable = 1u << 31, kDspGamma = 1u << 30, kDspCsc = 1u << 24, kDspTiled = 1u << 10;
 inline constexpr uint32_t kCurCntr = 0x70080, kCurBase = 0x70084, kCurPos = 0x70088, kCurFbc = 0x700a0;
 inline constexpr uint32_t kCurMode64Argb = 0x27, kCurGamma = 1u << 26, kCurCsc = 1u << 24;
+inline constexpr uint32_t kNoTrickle = 1u << 14; // planes and cursors of Sandy Bridge: fetch in bursts only
+inline constexpr uint32_t kDpA = 0x64000;            // the panel port of Sandy Bridge
 inline constexpr uint32_t kWm0A = 0x45100, kWm0B = 0x45104, kWm0C = 0x45200, kWmLp1 = 0x45108, kWmLpEnable = 1u << 31;
+inline constexpr uint32_t kWmLpSprite = 0x45120, kArbCtl = 0x45000;
+inline constexpr uint32_t kMemSelfRefresh = 0x145060; // of the memory controller: bit 16 on, 15:0 idle cycles before it
 inline constexpr uint32_t kDispChicken1 = 0x42000, kDispChicken2 = 0x42004, kDispClockGate = 0x42020;
 inline constexpr uint32_t kDeImr = 0x44004, kDeIir = 0x44008, kDeIer = 0x4400c;
 inline constexpr uint32_t kErrInt = 0x44040; // Gen7: bit 3n = the FIFO of pipe n ran empty

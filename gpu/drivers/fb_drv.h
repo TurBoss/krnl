@@ -133,7 +133,14 @@ struct FbDev {
     // like vram_off past the end of video memory; cpu is the mapping for the CPU. Given back once no GPU work uses it.
     bool (*hw_sys_take)(FbDev* self, uint64_t bytes, uint64_t& off, uint8_t*& cpu) = nullptr;
     void (*hw_sys_give)(FbDev* self, uint64_t off) = nullptr;
-    uint64_t sys_limit = 0; // set by gpu-srv: bytes hw_sys_take may hold at once
+    uint64_t sys_limit = 0; // set by gpu-srv: most bytes that hw_sys_take and shared buffers may hold together
+    uint64_t sys_used = 0;  // held of them: a driver with hw_sys_map counts those of hw_sys_take, gpu-srv the shared buffers
+    // Optional pair, only with hw_fence: the GPU reaches the pages of a shared buffer at off, an offset like that of hw_sys_take.
+    // bus: `count` addresses of pages of `page` bytes; cpu: their mapping. No flush is needed. False: it has mapped nothing.
+    bool (*hw_sys_map)(FbDev* self, const uint64_t* bus, uint32_t count, uint32_t page, uint8_t* cpu, uint64_t& off) = nullptr;
+    // The token of their last work has passed. When it returns, the GPU cannot reach the pages any more.
+    void (*hw_sys_unmap)(FbDev* self, uint64_t off) = nullptr;
+    uint64_t sys_max_addr = 0; // set by the driver: highest end address of a page for hw_sys_map, 0 = any
     bool pipe_tex_vram = false; // textures in system memory cannot be drawn with: creating one fails instead
     // Brings rectangle (x, y, w, h) of the surface at vram_off up to date for a CPU read; GPU copies stay valid.
     bool (*hw_sync_read)(FbDev* self, uint64_t vram_off, uint32_t x, uint32_t y, uint32_t w, uint32_t h) = nullptr;
@@ -228,8 +235,6 @@ struct FbDev {
     bool (*pipe_draw)(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Draw& draw) = nullptr;
     // Compute (abi::kPipeFeatCompute in pipe_caps): st.cs with the stage 2 constants and textures, sbuf and img
     bool (*pipe_dispatch)(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Dispatch& d) = nullptr;
-    // Optional, for pipe_dispatch what pipe_draw_supported is for draws
-    bool (*pipe_dispatch_supported)(FbDev* self, const gpu::pipe::State& st, const gpu::pipe::Dispatch& d) = nullptr;
     // Optional: false when the driver cannot execute this resolved draw; gpu-srv then runs it in software
     // (same conditions as the per-shader fallback).
     bool (*pipe_draw_supported)(FbDev* self, const gpu::pipe::State& st, const gpu::pipe::Draw& draw) = nullptr;
@@ -239,6 +244,9 @@ struct FbDev {
     // Optional: rows of packed bytes whose destinations are pitch bytes apart (nullptr: one pipe_write per row).
     bool (*pipe_write_rows)(FbDev* self, uint64_t dst, uint64_t pitch, const void* data, uint32_t row, uint32_t rows) = nullptr;
     bool (*pipe_copy)(FbDev* self, uint64_t dst, uint64_t src, uint64_t bytes) = nullptr;
+    // Optional: rows between ranges that do not overlap, each with a pitch of its own (nullptr or false: the CPU copies).
+    bool (*pipe_copy_rows)(FbDev* self, uint64_t dst, uint64_t dst_pitch, uint64_t src, uint64_t src_pitch, uint32_t row,
+                           uint32_t rows) = nullptr;
     // Optional: zeroes a new BO range [vram_off, vram_off + bytes) with the GPU, ordered before later GPU work and
     // pipe writes like them (gpu-srv CPU access waits with hw_wait_idle); false leaves it to the CPU.
     bool (*hw_vram_clear)(FbDev* self, uint64_t vram_off, uint64_t bytes) = nullptr;

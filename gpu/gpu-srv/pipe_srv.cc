@@ -190,6 +190,13 @@ float clampf(float v, float lo, float hi) { return !(v >= lo) ? lo : (v > hi ? h
 
 } // namespace
 
+// kPipeCopyTexBuffer and where it goes on
+struct TexCopy {
+    uint8_t cmd[14 * 4];
+    uint32_t layer = 0, row = 0;
+    bool more = false;
+};
+
 struct PipeClient {
     pipe::State st;
     Losses* losses = nullptr;
@@ -197,6 +204,7 @@ struct PipeClient {
     pipe::Fixed ff;
     pipe::Draw draw;    // the fixed-function draw that is not finished
     fb::tnl::Cursor at; // where it goes on
+    TexCopy copy;
     bool sw_draw = false; // resolved draw runs in software on mapped VRAM (shader beyond the hardware)
     const char* sw_why = nullptr; // why, for a hardware driver
     bool tex_views = false; // resolved textures use views or unnormalized samplers
@@ -813,12 +821,25 @@ int32_t shader_destroy(fb::FbDev* dev, PipeClient& pc, uint32_t id) {
     return abi::kErrNoEnt;
 }
 
+// Between ranges that do not overlap, in the widest accesses that both addresses allow: every one to VRAM costs the same
+void copy_bytes(volatile uint8_t* d, const volatile uint8_t* s, uint64_t n) {
+    const uintptr_t differ = reinterpret_cast<uintptr_t>(d) ^ reinterpret_cast<uintptr_t>(s);
+    auto run = [&]<typename T>(T) {
+        using Unit [[gnu::may_alias]] = T;
+        for (; n && (reinterpret_cast<uintptr_t>(d) & (sizeof(T) - 1)); --n) *d++ = *s++;
+        for (; n >= sizeof(T); n -= sizeof(T), d += sizeof(T), s += sizeof(T))
+            *reinterpret_cast<volatile Unit*>(d) = *reinterpret_cast<const volatile Unit*>(s);
+    };
+    if (!(differ & (sizeof(uintptr_t) - 1))) run(uintptr_t{});
+    else if (!(differ & 3)) run(uint32_t{});
+    for (; n; --n) *d++ = *s++;
+}
+
 // Ordered CPU-side write into a BO: driver queue when available, else after the GPU is idle.
 bool bo_write(fb::FbDev* dev, const BoView& v, uint64_t off, const uint8_t* src, uint32_t n) {
     if (hw_mode(dev) && v.in_vram && dev->pipe_write) return dev->pipe_write(dev, v.vram + off, src, n);
     if (v.in_vram && dev->hw_wait_idle) dev->hw_wait_idle(dev); // the GPU only reaches VRAM BOs
-    volatile uint8_t* d = v.cpu + off;
-    for (uint32_t i = 0; i < n; ++i) d[i] = src[i];
+    copy_bytes(v.cpu + off, src, n);
     return true;
 }
 
@@ -896,7 +917,9 @@ int32_t buf_copy(fb::FbDev* dev, uint32_t pid, uint32_t dh, uint32_t doff, uint3
     if ((d.in_vram || s.in_vram) && dev->hw_wait_idle) dev->hw_wait_idle(dev);
     volatile uint8_t* dp = d.cpu + doff;
     const volatile uint8_t* sp = s.cpu + soff;
-    if (dp < sp) {
+    if (dp + n <= sp || sp + n <= dp) {
+        copy_bytes(dp, sp, n);
+    } else if (dp < sp) {
         for (uint32_t i = 0; i < n; ++i) dp[i] = sp[i];
     } else {
         for (uint32_t i = n; i-- > 0;) dp[i] = sp[i];
@@ -910,11 +933,7 @@ void tex_row_copy(volatile uint8_t* tp, volatile uint8_t* bp, uint64_t row, uint
                   uint32_t tb, bool to_buf) {
     const uint32_t zbytes = tb == 8 ? 4 : 3, sbyte = tb == 8 ? 4 : 3;
     if (!aspect || !zs) {
-        for (uint64_t i = 0; i < row; ++i) {
-            if (to_buf) bp[i] = tp[i];
-            else tp[i] = bp[i];
-        }
-        return;
+        return to_buf ? copy_bytes(bp, tp, row) : copy_bytes(tp, bp, row);
     }
     for (uint32_t i = 0; i < w; ++i) {
         volatile uint8_t* t = tp + i * tb;
@@ -931,9 +950,18 @@ void tex_row_copy(volatile uint8_t* tp, volatile uint8_t* bp, uint64_t row, uint
     }
 }
 
-// Raw texel copy between a texture region and a buffer (kPipeCopyTexBuffer).
-int32_t tex_copy_buffer(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd) {
-    auto arg = [&](uint32_t i) { return abi::rd_le32(cmd + 4 * i); };
+// Rows between ranges in VRAM by the GPU, in order with its other work; false: left to the CPU
+bool gpu_copy_rows(fb::FbDev* dev, uint64_t dst, uint64_t dst_pitch, uint64_t src, uint64_t src_pitch, uint32_t row, uint32_t rows) {
+    if (dst < src + (rows - 1) * src_pitch + row && src < dst + (rows - 1) * dst_pitch + row) return false;
+    if (rows == 1 || (row == dst_pitch && row == src_pitch))
+        return dev->pipe_copy && dev->pipe_copy(dev, dst, src, uint64_t{row} * rows);
+    return dev->pipe_copy_rows && dev->pipe_copy_rows(dev, dst, dst_pitch, src, src_pitch, row, rows);
+}
+
+// Raw texel copy between a texture region and a buffer (kPipeCopyTexBuffer), from c.layer and c.row on. What the CPU
+// copies is taken off budget.
+int32_t tex_copy_buffer(fb::FbDev* dev, uint32_t pid, TexCopy& c, uint32_t& budget) {
+    auto arg = [&](uint32_t i) { return abi::rd_le32(c.cmd + 4 * i); };
     const uint32_t flags = arg(1), level = arg(3), layer = arg(4), x = arg(5), y = arg(6), w = arg(7), h = arg(8);
     const uint32_t layers = arg(9), boff = arg(11), row_bytes = arg(12), layer_bytes = arg(13);
     const bool to_buf = flags & abi::kPipeCopyToBuffer;
@@ -962,43 +990,57 @@ int32_t tex_copy_buffer(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd) {
         (w % bw && x + w != lw) || (h % bw && y + h != lh))
         return abi::kErrInval;
     const uint32_t tb = aspect == abi::kPipeCopyStencil ? 1u : aspect == abi::kPipeCopyDepth && zs ? 4u : fi.bytes;
-    const uint64_t row = uint64_t{(w + bw - 1) / bw} * tb, rows = (h + bw - 1) / bw;
-    if (row_bytes < row || (layers > 1 && layer_bytes < row_bytes * rows)) return abi::kErrInval;
-    const uint64_t span = uint64_t{layers - 1} * layer_bytes + (rows - 1) * row_bytes + row;
+    const uint32_t row = (w + bw - 1) / bw * tb, trow = (w + bw - 1) / bw * fi.bytes, rows = (h + bw - 1) / bw;
+    if (row_bytes < row || (layers > 1 && layer_bytes < uint64_t{row_bytes} * rows)) return abi::kErrInval;
+    const uint64_t span = uint64_t{layers - 1} * layer_bytes + uint64_t{rows - 1} * row_bytes + row;
     if (boff > bv.size || span > bv.size - boff) return abi::kErrInval;
     const uint64_t pitch = typed ? uint64_t{(lw + bw - 1) / bw} * fi.bytes : tv.pitch;
-    if (hw_mode(dev) && ((typed && (tv.tex.driver_layout || tv.tex.driver_zs)) || (!typed && bo_driver_zs(dev, tv)))) {
-        if (!typed) return abi::kErrNotImpl; // depth renderbuffers have no texture for the driver hooks
-        // driver layout: whole texel rows through the driver, read back first for reads and aspect writes
-        const bool read = to_buf || aspect;
-        if (!tv.in_vram || (!to_buf && !dev->pipe_tex_write) || (read && !dev->pipe_tex_read)) return abi::kErrNotImpl;
-        if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
-        const uint64_t trow = uint64_t{(w + bw - 1) / bw} * fi.bytes;
-        Vec<uint8_t> packed;
-        if (!packed.resize(trow * rows)) return abi::kErrNoMem;
-        pipe::Texture tt = tv.tex;
-        tt.mem = {tv.vram, tv.size};
-        for (uint32_t l = 0; l < layers; ++l) {
-            if (read && !dev->pipe_tex_read(dev, tt, level, layer + l, x, y, w, h, packed.data())) return abi::kErrInval;
-            for (uint64_t r = 0; r < rows; ++r)
-                tex_row_copy(packed.data() + r * trow, bv.cpu + boff + l * uint64_t{layer_bytes} + r * row_bytes, row, w,
-                             aspect, zs, fi.bytes, to_buf);
-            if (!to_buf && !dev->pipe_tex_write(dev, tt, level, layer + l, x, y, w, h, packed.data())) return abi::kErrInval;
-        }
-        return 0;
+    const bool own = hw_mode(dev) && (typed ? tv.tex.driver_layout || tv.tex.driver_zs : bo_driver_zs(dev, tv));
+    const bool read = to_buf || aspect; // aspect writes keep the other bits
+    if (own) {
+        // depth renderbuffers have no texture for the driver hooks
+        if (!typed || !tv.in_vram || (!to_buf && !dev->pipe_tex_write) || (read && !dev->pipe_tex_read)) return abi::kErrNotImpl;
     }
-    if ((tv.in_vram || bv.in_vram) && dev->hw_wait_idle) dev->hw_wait_idle(dev);
-    for (uint32_t l = 0; l < layers; ++l) {
-        const uint64_t tbase = typed ? pipe::linear_offset(tv.tex, level, layer + l) : 0;
-        if (tbase + (uint64_t{y / bw} + rows - 1) * pitch + uint64_t{x / bw} * fi.bytes + uint64_t{(w + bw - 1) / bw} * fi.bytes > tv.size)
-            return abi::kErrInval;
-        for (uint64_t r = 0; r < rows; ++r) {
-            volatile uint8_t* tp = tv.cpu + tbase + (y / bw + r) * pitch + uint64_t{x / bw} * fi.bytes;
-            volatile uint8_t* bp = bv.cpu + boff + l * uint64_t{layer_bytes} + r * row_bytes;
-            tex_row_copy(tp, bp, row, w, aspect, zs, fi.bytes, to_buf);
+    auto buf_at = [&](uint32_t l, uint32_t r) { return boff + uint64_t{l} * layer_bytes + uint64_t{r} * row_bytes; };
+    auto tex_at = [&](uint32_t l, uint32_t r) {
+        return (typed ? pipe::linear_offset(tv.tex, level, layer + l) : 0) + (uint64_t{y / bw} + r) * pitch + uint64_t{x / bw} * fi.bytes;
+    };
+    if (!own && tex_at(layers - 1, rows - 1) + trow > tv.size) return abi::kErrInval;
+    if (!own && hw_mode(dev) && tv.in_vram && bv.in_vram && !(aspect && zs) && !c.row) {
+        for (; c.layer < layers; ++c.layer) {
+            const uint64_t t = tv.vram + tex_at(c.layer, 0), b = bv.vram + buf_at(c.layer, 0);
+            if (!(to_buf ? gpu_copy_rows(dev, b, row_bytes, t, pitch, row, rows) : gpu_copy_rows(dev, t, pitch, b, row_bytes, row, rows)))
+                break;
         }
+    }
+    if (c.layer == layers) return 0;
+    if ((tv.in_vram || bv.in_vram) && dev->hw_wait_idle) dev->hw_wait_idle(dev);
+    constexpr uint32_t kUnit = 64; // bytes that count as one vertex
+    const uint32_t cost = (trow + kUnit - 1) / kUnit;
+    Vec<uint8_t> packed; // driver layout: whole texel rows go through the driver
+    pipe::Texture tt = tv.tex;
+    tt.mem = {tv.vram, tv.size};
+    while (c.layer < layers) {
+        if (!budget) return kPipeMore;
+        const uint32_t most = budget / cost ? budget / cost : 1, l = c.layer, r0 = c.row;
+        const uint32_t n = most < rows - r0 ? most : rows - r0, ty = y + r0 * bw, th = n * bw < h - r0 * bw ? n * bw : h - r0 * bw;
+        budget -= budget / cost ? n * cost : budget;
+        if (own && !packed.resize(size_t{trow} * n)) return abi::kErrNoMem;
+        if (own && read && !dev->pipe_tex_read(dev, tt, level, layer + l, x, ty, w, th, packed.data())) return abi::kErrInval;
+        for (uint32_t r = 0; r < n; ++r)
+            tex_row_copy(own ? packed.data() + size_t{r} * trow : tv.cpu + tex_at(l, r0 + r), bv.cpu + buf_at(l, r0 + r), row, w,
+                         aspect, zs, fi.bytes, to_buf);
+        if (own && !to_buf && !dev->pipe_tex_write(dev, tt, level, layer + l, x, ty, w, th, packed.data())) return abi::kErrInval;
+        c.row += n;
+        if (c.row == rows) c.row = 0, ++c.layer;
     }
     return 0;
+}
+
+int32_t tex_copy_turn(fb::FbDev* dev, PipeClient& pc, uint32_t pid, uint32_t& budget) {
+    const int32_t r = tex_copy_buffer(dev, pid, pc.copy, budget);
+    pc.copy.more = r == kPipeMore;
+    return r;
 }
 
 // Rect inside the surface, computed without wrap.
@@ -1344,20 +1386,13 @@ bool sw_linear_compute(const pipe::State& st) {
 int32_t run_dispatch(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const pipe::Dispatch& d) {
     if (const int32_t r = resolve_compute(dev, pc, pid, false)) return r;
     const SwMem sm(dev);
-    reason_clear(dev);
-    if (!pc.sw_dispatch && dev->pipe_dispatch_supported && !dev->pipe_dispatch_supported(dev, pc.st, d)) {
-        if (!sw_fallback(dev) || !sw_linear_compute(pc.st)) return abi::kErrNotImpl;
-        if (const int32_t r = resolve_compute(dev, pc, pid, true)) return r;
-        sw_used_driver(dev, kOpDispatch);
-    } else if (pc.sw_dispatch && hw_mode(dev)) {
-        sw_used(dev, kOpDispatch, dev->pipe_dispatch ? "compute shader in software" : "no driver compute");
-    }
     if (!pc.sw_dispatch) {
         reason_clear(dev);
         if (dev->pipe_dispatch(dev, pc.st, d)) return driver_ok(dev, kOpDispatch), ++g_pipe_hw_dispatches, 0;
         return hw_failed(dev, kOpDispatch), abi::kErrInval;
     }
     if (!g_sw_backend.dispatch || (hw_mode(dev) && (!sw_fallback(dev) || !sw_linear_compute(pc.st)))) return abi::kErrNotImpl;
+    if (hw_mode(dev)) sw_used(dev, kOpDispatch, dev->pipe_dispatch ? "compute shader in software" : "no driver compute");
     ++g_pipe_sw_dispatches;
     if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
     return g_sw_backend.dispatch(sm.base, sm.extent, pc.st, d) ? 0 : abi::kErrInval;
@@ -1662,7 +1697,7 @@ bool needs_shaders(GpuCmdOp op) {
 
 int32_t pipe_resume(fb::FbDev* dev, PipeClient& pc, uint32_t pid, uint32_t& budget) {
     const FixedScope scope(pc.fixed);
-    return fixed_draw(dev, pc, pid, budget);
+    return pc.copy.more ? tex_copy_turn(dev, pc, pid, budget) : fixed_draw(dev, pc, pid, budget);
 }
 
 uint32_t upload_head(GpuCmdOp op) { return op == GpuCmdOp::kBufWrite ? 4 : op == GpuCmdOp::kTexWrite ? 8 : 0; }
@@ -2126,7 +2161,11 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
     case GpuCmdOp::kPipeQueryBegin: return need(4) ? query_begin(dev, pc, arg(1), arg(2), arg(3)) : abi::kErrInval;
     case GpuCmdOp::kPipeQueryEnd: return need(2) ? query_end(dev, pc, arg(1)) : abi::kErrInval;
     case GpuCmdOp::kPipeQueryDestroy: return need(2) ? query_destroy(dev, pc, arg(1)) : abi::kErrInval;
-    case GpuCmdOp::kPipeCopyTexBuffer: return need(14) ? tex_copy_buffer(dev, pid, cmd) : abi::kErrInval;
+    case GpuCmdOp::kPipeCopyTexBuffer:
+        if (!need(14)) return abi::kErrInval;
+        pc.copy = {};
+        __builtin_memcpy(pc.copy.cmd, cmd, sizeof(pc.copy.cmd));
+        return tex_copy_turn(dev, pc, pid, budget);
     default: return abi::kErrInval;
     }
 }

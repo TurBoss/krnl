@@ -61,6 +61,7 @@ constexpr uint32_t kDrmCapTexAny     = 1u << 12; // Textured draws take any size
 constexpr uint32_t kDrmCapComposite  = 1u << 13; // 2D surfaces (kGemFlag2d), kComposite, kText and converting kBlit2d
 constexpr uint32_t kDrmCapCompositeHw= 1u << 14; // kComposite and kText execute on the GPU
 constexpr uint32_t kDrmCapHwScanout  = 1u << 15; // Can switch the displayed BO instead of copying to a fixed framebuffer
+constexpr uint32_t kDrmCapShmBuffer  = 1u << 16; // kGemFlagShm with kGemFlagBuffer: buffers shared with the GPU, for all uses of one
 
 // Most the server maps of one client SHM object; offsets and sizes are checked against the object's own size.
 constexpr uint32_t kDrmShmWindowMax = 64u << 20;
@@ -74,7 +75,8 @@ constexpr uint32_t kDrmShmMaxBytes = 4096u;
 #endif
 
 // GEM allocation flags (DrmReq::flags for kGemCreate)
-constexpr uint32_t kGemFlagShm         = 1u << 0; // Kernel SHM-backed (zero-copy CPU mmap)
+constexpr uint32_t kGemFlagShm         = 1u << 0; // Kernel SHM-backed (zero-copy CPU mmap): surfaces of one page, with
+                                                  // kDrmCapShmBuffer buffers of any size (docs/gpu-shared-memory.md)
 constexpr uint32_t kGemFlagVram        = 1u << 1; // Hardware VRAM-backed (scanout/offscreen)
 constexpr uint32_t kGemFlagScanout     = 1u << 2; // Primary scanout framebuffer BO
 constexpr uint32_t kGemFlagDepth       = 1u << 3; // 16-bit depth (Z) buffer BO
@@ -180,7 +182,7 @@ struct alignas(8) DrmResp {
     uint32_t pitch;      // Bytes per scanline
     uint32_t bpp;        // Bits per pixel
     uint32_t size;       // BO size in bytes or total VRAM bytes; kCsSubmit: how often the client lost work (DrmResetStatus)
-    uint32_t shm_id;     // Kernel SHM id for kGemFlagShm BO (map via kShmMap)
+    uint32_t shm_id;     // Kernel SHM id for kGemFlagShm BO (map via kShmMap), 0: the BO is not shared
     uint32_t caps;       // kDrmCap* bitmask
     uint32_t vram_off;   // Offset in hardware VRAM for kGemFlagVram BO
     uint32_t fence_seq;  // Monotonic completion fence sequence number

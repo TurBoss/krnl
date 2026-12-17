@@ -46,6 +46,9 @@ struct GttRange {
 struct Device;
 struct Render;
 
+// The GPU has read the ring up to at when the fence is reached.
+struct RingMark { uint32_t seqno, at; };
+
 // Ring buffer engine. Commands take effect at the next ring_submit(). The blitter writes a fence when somebody waits,
 // the render engine behind every batch.
 struct Engine {
@@ -58,6 +61,9 @@ struct Engine {
     bool     rest_saved = false;  // the latter holds its state
     uint32_t tail = 0, submitted = 0, space = 0; // bytes
     uint32_t seqno = 0;           // last fence
+    uint32_t fenced = 0;          // where it starts in the ring
+    gpu::Vec<RingMark> marks;     // of the fences since the space was counted, from first_mark on
+    size_t   first_mark = 0;
     bool     dirty = false;       // commands behind the last fence
     bool     stale_tlb = false;
     bool     ok = false;
@@ -222,6 +228,7 @@ bool blt_init(Device& d);
 
 // display.cc
 bool snb_display_init(Device& d, uint32_t fb);
+void tiling_log(const Device& d);
 bool display_take(Device& d, uint32_t fb);
 bool display_used(const Device& d, gpu::Vec<GttRange>& used);
 bool display_make_linear(Device& d, uint32_t fb);
