@@ -30,6 +30,32 @@ inline VI vifloor(VF x) {
     return i + (__builtin_convertvector(i, VF) > x);
 }
 
+// Doubles of the four lanes, from vectors of their low and high words
+typedef double VD __attribute__((vector_size(16), may_alias));
+typedef int64_t VL __attribute__((vector_size(16), may_alias));
+typedef float VF2 __attribute__((vector_size(8), may_alias));
+struct VD4 {
+    VD v[2];
+};
+inline VD splat(double d) { return VD{d, d}; }
+inline VD vsel(VL m, VD a, VD b) { return reinterpret_cast<VD>((m & reinterpret_cast<VL>(a)) | (~m & reinterpret_cast<VL>(b))); }
+inline void vjoin(VU lo, VU hi, VD4& d) {
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    d.v[0] = reinterpret_cast<VD>(__builtin_shufflevector(lo, hi, 0, 4, 1, 5)), d.v[1] = reinterpret_cast<VD>(__builtin_shufflevector(lo, hi, 2, 6, 3, 7));
+#else
+    d.v[0] = reinterpret_cast<VD>(__builtin_shufflevector(hi, lo, 0, 4, 1, 5)), d.v[1] = reinterpret_cast<VD>(__builtin_shufflevector(hi, lo, 2, 6, 3, 7));
+#endif
+}
+inline void vsplit(const VD4& d, VU& lo, VU& hi) {
+    const VU a = reinterpret_cast<VU>(d.v[0]), b = reinterpret_cast<VU>(d.v[1]);
+    const VU even = __builtin_shufflevector(a, b, 0, 2, 4, 6), odd = __builtin_shufflevector(a, b, 1, 3, 5, 7);
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    lo = even, hi = odd;
+#else
+    lo = odd, hi = even;
+#endif
+}
+
 // Bit l of the result: lane l of a comparison result is true
 inline uint32_t vbits(VI m) {
 #ifdef __SSE__

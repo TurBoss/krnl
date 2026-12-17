@@ -873,6 +873,13 @@ bool store_ranges(const DrawSetup& s, gpu::Vec<Range>& out) {
     return ok;
 }
 
+bool draws_stencil(const DrawSetup& s) { return s.ds.stencil && (s.ds.front.writemask || s.ds.back.writemask); }
+bool writes_stencil(const DrawSetup& s) { return s.has_stencil && draws_stencil(s); }
+// One buffer for both is the depth buffer
+bool writes_depth(const Device& d, const DrawSetup& s) {
+    return s.has_depth && ((s.ds.depth_test && s.ds.depth_write) || (hw_caps(d).zs_combined && draws_stencil(s)));
+}
+
 // Adds the draw to the open batch, or to a new one where it cannot follow the draws in there.
 bool append_draw(Device& d, const DrawSetup& s) {
     OpenDraws& o = d.r3d->od;
@@ -881,7 +888,7 @@ bool append_draw(Device& d, const DrawSetup& s) {
     bool next = o.open && same_targets(o, s) && o.draws.state.size() * 4 < kOpenBatchState;
     for (const Range& r : reads) next = next && !draws_write(o, r);
     for (const Range& r : stores) next = next && !draws_write(o, r) && !draws_read(o, r);
-    const bool depth_written = s.has_depth && s.ds.depth_write, stencil_written = s.has_stencil && s.ds.stencil;
+    const bool depth_written = writes_depth(d, s), stencil_written = writes_stencil(s);
     if (next && ((depth_written && !o.depth_written) || (stencil_written && !o.stencil_written)))
         for (const Range& r : o.reads) // sampled by the draws before
             next = next && !(depth_written && meet(range_of(s.depth), r)) && !(stencil_written && meet(range_of(s.stencil), r));
@@ -963,7 +970,9 @@ bool draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         if (d.r3d->stream_pos[k].pos.gtt == s->so_count) stream_forget(*d.r3d, k);
     if (ok)
         for (uint32_t i = 0; i < st.ncolor; ++i)
-            if (st.color[i].valid()) shadows_gpu_wrote(d, st.color[i].mem);
+            if (st.color[i].valid()) shadows_gpu_wrote(d, st.color[i].mem), shadow_drawn(d, s->rt[i]);
+    if (ok && writes_depth(d, *s)) shadow_drawn(d, s->depth);
+    if (ok && writes_stencil(*s)) shadow_drawn(d, s->stencil);
     if (ok) {
         shader_wrote(d, st.vs_ir, st.gfx_sbuf[0], st.gfx_img[0]);
         shader_wrote(d, st.fs_ir, st.gfx_sbuf[1], st.gfx_img[1]);

@@ -105,6 +105,8 @@ struct Options {
     uint32_t max_control_texture_units = 16, max_eval_texture_units = 16;
     bool gpu_shader5 = false; // GL_ARB_gpu_shader5
     bool derivative_control = false; // GL_ARB_derivative_control
+    bool shader_precision = false; // GL_ARB_shader_precision (no language changes)
+    bool es_derivatives = true; // GL_OES_standard_derivatives in GLSL ES 1.00 (the context advertises it)
     bool group_vote = false;  // the driver has Op::kVoteAny, else the groups of GL_ARB_shader_group_vote have one invocation
     uint32_t max_geometry_invocations = 32, max_vertex_streams = 4;
     uint32_t max_subroutines = 256, max_subroutine_locations = 1024; // GL_ARB_shader_subroutine, per stage
@@ -122,8 +124,13 @@ struct Options {
     uint32_t max_compute_texture_units = 0;
 };
 
-// Per-stage uniform components (gl_MaxVertexUniformComponents): the stage's whole buffer
-inline uint32_t stage_uniform_components(const Options& o) { return o.max_uniform_vec4s * 4; }
+// Per-stage uniform components (gl_MaxVertexUniformComponents). An element of an array takes a vec4 of the buffer, but
+// counts with its own components, one for a scalar (GL 4.6 section 7.6).
+inline uint32_t stage_uniform_components(const Options& o) {
+    constexpr uint32_t kRequired = 1024; // by OpenGL, also where scalar arrays of that size do not fit
+    const uint32_t n = o.max_uniform_vec4s;
+    return n >= kRequired ? n : n * 4 < kRequired ? n * 4 : kRequired;
+}
 
 // Uniform blocks of a program (GL_MAX_COMBINED_UNIFORM_BLOCKS): those of every stage
 inline uint32_t combined_blocks(const Options& o) { return o.max_stage_blocks * ((o.max_version >= 150 ? 3u : 2u) + (o.tessellation ? 2u : 0u)); }
@@ -197,6 +204,7 @@ constexpr uint32_t kShDiscard = 1u << 0, kShFragDepth = 1u << 1, kShFragColor = 
 struct Shader {
     Stage stage = Stage::kVertex;
     bool ok = false;
+    bool no_memory = false; // nothing else is valid then
     bool es = false;
     uint16_t version = 110;
     uint16_t es3 = 0; // 300 or 310: GLSL ES 3, based on desktop GLSL version with es false
@@ -413,6 +421,7 @@ constexpr uint32_t kPrgPointSize = 1u << 0, kPrgClipVertex = 1u << 1, kPrgDiscar
 
 struct Program {
     bool ok = false;
+    bool no_memory = false; // nothing else is valid then
     bool compute = false;        // vs is a compute shader, the program's only stage with the index 0 of per-stage arrays
     Module vs, fs, gs, tc, te;   // validated IR
     bool has_gs = false, has_tc = false, has_te = false;

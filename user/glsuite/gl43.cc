@@ -1582,6 +1582,52 @@ bool builds(const char* vs, const char* fs, const char* cs, const char* head = k
     return ok;
 }
 
+// Draws add to what the ones before them wrote to the same level and layer, also after a clear and beside other levels
+void texture_barrier() {
+    constexpr GLsizei kSize = 256; // enough for tiles
+    static const struct { GLenum target; GLsizei levels, layers; bool depth; } kCase[] = {
+        {GL_TEXTURE_2D, 1, 1, false}, {GL_TEXTURE_2D, 3, 1, false}, {GL_TEXTURE_2D_ARRAY, 1, 3, false},
+        {GL_TEXTURE_2D, 1, 1, true}, {GL_TEXTURE_2D, 3, 1, true}, {GL_TEXTURE_2D_ARRAY, 1, 3, true}};
+    static GLfloat out[kSize][kSize];
+    GLuint fb;
+    glGenFramebuffers(1, &fb);
+    for (const auto& c : kCase) {
+        const bool array = c.target == GL_TEXTURE_2D_ARRAY;
+        GLuint t;
+        glGenTextures(1, &t), glBindTexture(c.target, t), nearest(c.target);
+        if (array) glTexStorage3D(c.target, c.levels, c.depth ? GL_DEPTH_COMPONENT32F : GL_R32F, kSize, kSize, c.layers);
+        else glTexStorage2D(c.target, c.levels, c.depth ? GL_DEPTH_COMPONENT32F : GL_R32F, kSize, kSize);
+        glBindFramebuffer(GL_FRAMEBUFFER, fb), glViewport(0, 0, kSize, kSize);
+        const GLenum at = c.depth ? GL_DEPTH_ATTACHMENT : GL_COLOR_ATTACHMENT0;
+        if (array) glFramebufferTextureLayer(GL_FRAMEBUFFER, at, t, 0, c.layers - 1);
+        else glFramebufferTexture2D(GL_FRAMEBUFFER, at, c.target, t, 0);
+        glDrawBuffer(c.depth ? GL_NONE : GL_COLOR_ATTACHMENT0), glReadBuffer(c.depth ? GL_NONE : GL_COLOR_ATTACHMENT0);
+        glClearDepth(0.125), glClearColor(0.125f, 0, 0, 0), glClear(c.depth ? GL_DEPTH_BUFFER_BIT : GL_COLOR_BUFFER_BIT);
+        glClearDepth(1);
+        char fs[512];
+        snprintf(fs, sizeof fs, "#version 330\nuniform %s t; %svoid main() { ivec2 c = ivec2(gl_FragCoord.xy);\n"
+                                "  %s = texelFetch(t, %s, 0).x + (c.x + c.y) %% 2 * 0.125 + 0.0625; }",
+                 array ? "sampler2DArray" : "sampler2D", c.depth ? "" : "out float o; ", c.depth ? "gl_FragDepth" : "o",
+                 array ? "ivec3(c, 2)" : "c");
+        const GLuint p = program(kVs, fs);
+        glUseProgram(p), glDepthFunc(GL_ALWAYS);
+        if (c.depth) glEnable(GL_DEPTH_TEST);
+        for (int k = 0; k < 4; ++k) draw(), glTextureBarrier();
+        glDisable(GL_DEPTH_TEST);
+        glReadPixels(0, 0, kSize, kSize, c.depth ? GL_DEPTH_COMPONENT : GL_RED, GL_FLOAT, out);
+        int bad = 0;
+        for (int y = 0; y < kSize; ++y)
+            for (int x = 0; x < kSize; ++x) bad += out[y][x] != 0.375f + static_cast<float>((x + y) % 2) * 0.5f;
+        if (bad) {
+            printf("  %s of %d levels, %d layers: %d pixels, the first is %d/10000\n", c.depth ? "depth" : "colour",
+                   c.levels, c.layers, bad, static_cast<int>(out[0][0] * 10000));
+            g_ok = false;
+        }
+        glDeleteProgram(p), glDeleteTextures(1, &t);
+    }
+    glDeleteFramebuffers(1, &fb);
+}
+
 void refusal() {
     const char* const kPlainFs = "out vec4 o; void main() { o = vec4(1); }";
     static const struct { const char *ext, *use; } kExt[] = {
@@ -1710,6 +1756,7 @@ constexpr Test kTests[] = {
     {"wide_samples_8", wide_samples_8, {"GL_ARB_texture_multisample", "GL_ARB_texture_storage"}},
     {"wide_stencil", wide_stencil, {"GL_ARB_texture_storage"}},
     {"tall_stencil", tall_stencil, {"GL_ARB_texture_storage"}},
+    {"texture_barrier", texture_barrier, {"GL_ARB_texture_barrier", "GL_ARB_texture_storage", "GL_ARB_depth_buffer_float"}},
     {"gl43_refusal", refusal, {}},
 };
 

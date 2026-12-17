@@ -127,7 +127,7 @@ struct SpirvReflection {
     bool early_fragment_tests = false, depth_replacing = false, uses_discard = false;
 };
 
-// Optional caller mapping; a callback returning < 0 fails the compile.
+// Optional caller mapping; a callback returning < 0 fails the compile. It must not allocate (usr::Session).
 struct SpirvResolver {
     void* ctx = nullptr;
     int (*ubo)(void* ctx, uint32_t set, uint32_t binding, uint32_t index) = nullptr; // -> cbuf 1..15, all buffers
@@ -177,9 +177,11 @@ struct SpirvError {
     const char* msg = nullptr;
     uint32_t word = 0;   // word offset of the offending instruction
     uint32_t opcode = 0; // its opcode, or a detail value
+    bool no_memory = false; // not the fault of the module
 };
 
-// Translates one entry point. Input is untrusted: malformed modules fail with an error, never crash.
+// Translates one entry point. Input is untrusted: malformed modules fail with an error, never crash. out and refl are
+// empty after a failure. Runs in a heap session: code in spirv/ does not have to check allocations.
 bool spirv_to_ir(const uint32_t* words, size_t count, const SpirvOptions& opt, Module& out,
                  SpirvReflection* refl = nullptr, SpirvError* err = nullptr);
 

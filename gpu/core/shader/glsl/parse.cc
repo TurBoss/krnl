@@ -1132,7 +1132,7 @@ uint32_t Parser::call(uint32_t name, Vec<uint32_t>& args, const Token& at) {
         if (is_image(bm.in) && !check_image(bm.in, args[0])) return err_node(at);
         if (is_image_query(bm.in)) sh.flags |= kShImageSize;
         if (bm.in == In::kTexSamples) sh.flags |= kShTexSamples;
-        if (const uint32_t o = tex_offset_arg(bm.in); o && !is_const(args[o])) {
+        if (const uint32_t o = args.empty() ? 0 : tex_offset_arg(bm.in, sh.nodes[args[0]].type.samp); o && !is_const(args[o])) {
             error_n(args[o], "texel offset must be a constant expression");
             return err_node(at);
         } else if (o && bm.in < In::kTexelFetch) {
@@ -1428,7 +1428,7 @@ uint32_t Parser::primary() {
             return err_node(t);
         }
         if (sh.syms[e->id].bi == Bi::kInstanceId && !ext[kExtInstanced] && !ext[kExtGpuShader4]) {
-            error(t, "gl_InstanceID requires '#extension GL_ARB_draw_instanced'");
+            error(t, "gl_InstanceID requires '#extension GL_ARB_draw_instanced' or 'GL_EXT_draw_instanced'");
             return err_node(t);
         }
         if (sh.syms[e->id].bi == Bi::kDrawParam && !ext[kExtDrawParams] && str_ends(sh.names.str(t.val), "ARB")) {
@@ -1675,7 +1675,7 @@ bool Parser::parse_layout(Quals& q, uint8_t member) {
             error(id, m.c_str());
             return false;
         }
-        if ((seen & bit) && !ext[kExtEnhanced] && at != &Quals::binding && at != &Quals::offset && at != &Quals::stream) { // the last of these counts
+        if ((seen & bit) && !ext[kExtEnhanced] && at != &Quals::binding && at != &Quals::offset) { // the last of these counts
             error(id, "layout qualifier given twice");
             return false;
         }
@@ -2433,7 +2433,7 @@ void Parser::io_block(const Quals& q) {
         sh.io_blocks.push(b);
         for (Symbol& m : mem) {
             Str full;
-            full << bs << '.' << sh.names.str(m.io_name);
+            full << sh.names.str(b.name) << '.' << sh.names.str(m.io_name); // intern() may move the names
             m.name = sh.names.intern(full.c_str(), full.v.size()), m.io_block = id;
             m.type = m.type.wrap(b.arr);
             sh.syms.push(m);
@@ -3326,7 +3326,7 @@ void Parser::external() {
         return;
     }
     if (q.sub) return subroutine(q, at);
-    if (q.io && sh.v150() && !sh.es3 && is(T::kIdent) && la(1).kind == T::kLBrace) {
+    if (q.io && (sh.v150() || builtin) && !sh.es3 && is(T::kIdent) && la(1).kind == T::kLBrace) {
         if (q.q == Qual::kVarying || vertex_qual(q.q) || patch_qual(q.q)) return io_block(q);
         error(at, q.q == Qual::kAttribute ? "vertex shader inputs cannot be interface blocks" : "fragment shader outputs cannot be interface blocks");
     }
@@ -3756,21 +3756,7 @@ bool image_format(uint32_t gl_enum) {
     return false;
 }
 
-bool compile(Stage stage, const char* src, size_t len, const Options& opt, Shader& out) {
-    return compile_units(stage, &src, &len, 1, opt, out);
-}
-
-bool compile_units(Stage stage, const char* const* src, const size_t* len, uint32_t n, const Options& opt, Shader& out) {
-    // Field-wise reset avoids a memset of a large temporary in freestanding builds
-    out.ok = false, out.flags = 0, out.main = kNoSlot, out.prelude_syms = 0;
-    out.log.reset(), out.names.pool.reset(), out.names.off.reset(), out.names.hash.reset();
-    out.structs.reset(), out.members.reset(), out.syms.reset(), out.nodes.reset(), out.fns.reset();
-    out.edges.reset(), out.lists.reset(), out.consts.reset(), out.globals.reset(), out.inits.reset();
-    for (int k = 0; k < 2; ++k) out.per_vertex[k] = 0, out.per_vertex_bare[k] = false;
-    for (uint32_t& s : out.xfb_stride) s = kNoSlot;
-    for (uint32_t& s : out.local_size) s = 0;
-    out.blocks.reset(), out.io_blocks.reset(), out.gs_has_in = out.gs_has_out = false, out.gs_max_vertices = out.gs_invocations = kNoSlot;
-    out.patch_vertices = kNoSlot, out.tess_set = 0, out.domain = Domain::kTriangles, out.spacing = Spacing::kEqual, out.ccw = true, out.point_mode = false;
+static bool compile_all(Stage stage, const char* const* src, const size_t* len, uint32_t n, const Options& opt, Shader& out) {
     out.stage = stage, out.opt = opt, out.es = opt.es;
     // Each unit is preprocessed on its own; the token streams follow each other, every one ending in EOF
     Vec<Token> toks;
@@ -3803,8 +3789,9 @@ bool compile_units(Stage stage, const char* const* src, const size_t* len, uint3
         return false;
     }
     out.version = version;
-    if ((stage == Stage::kTessCtrl || stage == Stage::kTessEval) && (!ext[kExtTess] || !out.v150())) {
-        log_str(out.log, "error: tessellation shaders require GLSL 4.00, or GLSL 1.50 and '#extension GL_ARB_tessellation_shader'\n");
+    // GL_ARB_tessellation_shader enables the stages in any version (its GLSL 1.50 requirement is on implementations)
+    if ((stage == Stage::kTessCtrl || stage == Stage::kTessEval) && !ext[kExtTess]) {
+        log_str(out.log, "error: tessellation shaders require GLSL 4.00 or '#extension GL_ARB_tessellation_shader'\n");
         return false;
     }
     Str pre;
@@ -3926,8 +3913,15 @@ bool compile_units(Stage stage, const char* const* src, const size_t* len, uint3
         ok = false;
     }
     log_str(out.log, "");
-    out.ok = ok;
     return ok;
+}
+
+bool compile(Stage stage, const char* src, size_t len, const Options& opt, Shader& out) {
+    return compile_units(stage, &src, &len, 1, opt, out);
+}
+
+bool compile_units(Stage stage, const char* const* src, const size_t* len, uint32_t n, const Options& opt, Shader& out) {
+    return fill(out, [&](Shader& made) { return compile_all(stage, src, len, n, opt, made); });
 }
 
 } // namespace gpu::shader::glsl
