@@ -680,6 +680,9 @@ without depth test 1.16 ms, blended ones 0.08 ms, models 0.04 ms.
 
 - A flip waits for the GPU. Without that the GPU is idle for 0.7 instead of 6.8 % of the time, but the rate only goes from 138.4 to
   139.4 fps, most likely as the power limit then lowers its clock. At 640x480 it goes from 526 to 557 fps.
+- No fast colour clears. The surface state of Haswell has one bit per channel for the clear value, so 0 or 1, and Quake clears to
+  0.5. They also need a whole tiled surface of 32 bits per pixel or more without mip levels and layers, and a resolve before the
+  surface is sampled, shown or read. What a program that clears to black would gain is not measured. MCS for samples is another matter.
 - gpu-srv polls the fence for 90 % of a CPU. Sleeping until the interrupt of the fence saves 1.6 W and is slower: 114.9 instead of
   139.4 fps, 132.5 with `clock_floor`. A CPU that sleeps slows the ring between the GPU and the memory.
 
