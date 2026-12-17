@@ -14,6 +14,7 @@ enum P : uint8_t {
     pGO,             // out float genType, N = 1..4
     pGB,             // bool genType, N = 1..4
     pGI, pI,         // int genType, N = 1..4 / int
+    pGIO, pGUO,      // out int / uint genType, N = 1..4
     pGU, pU,         // uint genType, N = 1..4 / uint
     pVN, pIN, pUN, pBN, // vecN / ivecN / uvecN / bvecN, N = 2..4
     pM, pMT,         // matCxR / matRxC
@@ -29,16 +30,18 @@ constexpr uint32_t fGeom = 256, fBits = 512, // GL_ARB_shader_bit_encoding
                    f140 = 8192, f150 = 16384, fPack = 32768; // GL_ARB_shading_language_packing
 constexpr uint32_t fMem = 1u << 16,     // GL_ARB_shader_storage_buffer_object or GL_ARB_compute_shader
                    fBar = 1u << 17,     // or GL_ARB_shader_image_load_store
+                   fSync = 1u << 21,    // compute and control shaders
+                   fGs5 = 1u << 22,     // GL_ARB_gpu_shader5
                    fComp = 1u << 18, fCtr = 1u << 19, fCtrOps = 1u << 20; // compute shaders, GL_ARB_shader_atomic_counters and _ops
-constexpr uint32_t fG4 = 1u << 21,     // GLSL 1.30 or GL_EXT_gpu_shader4
-                   fG4Only = 1u << 22; // names of GL_EXT_gpu_shader4
+constexpr uint32_t fG4 = 1u << 23,     // GLSL 1.30 or GL_EXT_gpu_shader4
+                   fG4Only = 1u << 24; // names of GL_EXT_gpu_shader4
 
 struct Fn {
     const char* name;
     In in;
     P ret;
     uint8_t np;
-    P p[3];
+    P p[4];
     uint32_t flags;
 };
 
@@ -55,7 +58,7 @@ constexpr Fn kFns[] = {
     {"memoryBarrierImage", In::kMemoryBarrier, pVoid, 0, {}, fMem},
     {"memoryBarrierShared", In::kMemoryBarrier, pVoid, 0, {}, fComp},
     {"groupMemoryBarrier", In::kMemoryBarrier, pVoid, 0, {}, fComp},
-    {"barrier", In::kBarrier, pVoid, 0, {}, fComp},
+    {"barrier", In::kBarrier, pVoid, 0, {}, fSync},
     {"atomicCounter", In::kCounterRead, pU, 1, {pA}, fCtr},
     {"atomicCounterIncrement", In::kCounterInc, pU, 1, {pA}, fCtr},
     {"atomicCounterDecrement", In::kCounterDec, pU, 1, {pA}, fCtr},
@@ -70,6 +73,30 @@ constexpr Fn kFns[] = {
     {"atomicCounterCompSwapARB", In::kCounterCompSwap, pU, 3, {pA, pU, pU}, fCtrOps},
     {"EmitVertex", In::kEmitVertex, pVoid, 0, {}, fGeom},
     {"EndPrimitive", In::kEndPrimitive, pVoid, 0, {}, fGeom},
+    {"EmitStreamVertex", In::kEmitStreamVertex, pVoid, 1, {pI}, fGeom | fGs5},
+    {"EndStreamPrimitive", In::kEndStreamPrimitive, pVoid, 1, {pI}, fGeom | fGs5},
+    {"fma", In::kFma, pG, 3, {pG, pG, pG}, fGs5},
+    {"frexp", In::kFrexp, pG, 2, {pG, pGIO}, fGs5},
+    {"ldexp", In::kLdexp, pG, 2, {pG, pGI}, fGs5},
+    {"bitfieldExtract", In::kBitfieldExtract, pGI, 3, {pGI, pI, pI}, fGs5},
+    {"bitfieldExtract", In::kBitfieldExtract, pGU, 3, {pGU, pI, pI}, fGs5},
+    {"bitfieldInsert", In::kBitfieldInsert, pGI, 4, {pGI, pGI, pI, pI}, fGs5},
+    {"bitfieldInsert", In::kBitfieldInsert, pGU, 4, {pGU, pGU, pI, pI}, fGs5},
+    {"bitfieldReverse", In::kBitfieldReverse, pGI, 1, {pGI}, fGs5},
+    {"bitfieldReverse", In::kBitfieldReverse, pGU, 1, {pGU}, fGs5},
+    {"bitCount", In::kBitCount, pGI, 1, {pGI}, fGs5},
+    {"bitCount", In::kBitCount, pGI, 1, {pGU}, fGs5},
+    {"findLSB", In::kFindLsb, pGI, 1, {pGI}, fGs5},
+    {"findLSB", In::kFindLsb, pGI, 1, {pGU}, fGs5},
+    {"findMSB", In::kFindMsb, pGI, 1, {pGI}, fGs5},
+    {"findMSB", In::kFindMsb, pGI, 1, {pGU}, fGs5},
+    {"uaddCarry", In::kUaddCarry, pGU, 3, {pGU, pGU, pGUO}, fGs5},
+    {"usubBorrow", In::kUsubBorrow, pGU, 3, {pGU, pGU, pGUO}, fGs5},
+    {"umulExtended", In::kUmulExtended, pVoid, 4, {pGU, pGU, pGUO, pGUO}, fGs5},
+    {"imulExtended", In::kImulExtended, pVoid, 4, {pGI, pGI, pGIO, pGIO}, fGs5},
+    {"interpolateAtCentroid", In::kInterpCentroid, pG, 1, {pG}, fFrag | fGs5},
+    {"interpolateAtSample", In::kInterpSample, pG, 2, {pG, pI}, fFrag | fGs5},
+    {"interpolateAtOffset", In::kInterpOffset, pG, 2, {pG, pV2}, fFrag | fGs5},
     {"radians", In::kRadians, pG, 1, {pG}, 0},
     {"degrees", In::kDegrees, pG, 1, {pG}, 0},
     {"sin", In::kSin, pG, 1, {pG}, 0},
@@ -152,14 +179,14 @@ constexpr Fn kFns[] = {
     {"transpose", In::kTranspose, pMT, 1, {pM}, fDesk | f120},
     {"determinant", In::kDeterminant, pF, 1, {pMS}, fDesk | f150},
     {"inverse", In::kInverse, pMS, 1, {pMS}, fDesk | f140},
-    {"packUnorm2x16", In::kPackUnorm2x16, pU, 1, {pV2}, fDesk | fPack},
+    {"packUnorm2x16", In::kPackUnorm2x16, pU, 1, {pV2}, fDesk | fPack | fGs5},
     {"packSnorm2x16", In::kPackSnorm2x16, pU, 1, {pV2}, fDesk | fPack},
-    {"packUnorm4x8", In::kPackUnorm4x8, pU, 1, {pV4}, fDesk | fPack},
-    {"packSnorm4x8", In::kPackSnorm4x8, pU, 1, {pV4}, fDesk | fPack},
-    {"unpackUnorm2x16", In::kUnpackUnorm2x16, pV2, 1, {pU}, fDesk | fPack},
+    {"packUnorm4x8", In::kPackUnorm4x8, pU, 1, {pV4}, fDesk | fPack | fGs5},
+    {"packSnorm4x8", In::kPackSnorm4x8, pU, 1, {pV4}, fDesk | fPack | fGs5},
+    {"unpackUnorm2x16", In::kUnpackUnorm2x16, pV2, 1, {pU}, fDesk | fPack | fGs5},
     {"unpackSnorm2x16", In::kUnpackSnorm2x16, pV2, 1, {pU}, fDesk | fPack},
-    {"unpackUnorm4x8", In::kUnpackUnorm4x8, pV4, 1, {pU}, fDesk | fPack},
-    {"unpackSnorm4x8", In::kUnpackSnorm4x8, pV4, 1, {pU}, fDesk | fPack},
+    {"unpackUnorm4x8", In::kUnpackUnorm4x8, pV4, 1, {pU}, fDesk | fPack | fGs5},
+    {"unpackSnorm4x8", In::kUnpackSnorm4x8, pV4, 1, {pU}, fDesk | fPack | fGs5},
     {"packHalf2x16", In::kPackHalf2x16, pU, 1, {pV2}, fDesk | fPack},
     {"unpackHalf2x16", In::kUnpackHalf2x16, pV2, 1, {pU}, fDesk | fPack},
     {"lessThan", In::kLessThan, pBN, 2, {pVN, pVN}, 0},
@@ -210,7 +237,7 @@ constexpr uint32_t s1 = sb(Samp::k1D), s2 = sb(Samp::k2D), s3 = sb(Samp::k3D), s
                    s2AS = sb(Samp::k2DArrayShadow), sMs = sb(Samp::k2DMS) | sb(Samp::k2DMSArray),
                    sBuf = sb(Samp::kBuffer), sCA = sb(Samp::kCubeArray), sCAS = sb(Samp::kCubeArrayShadow);
 constexpr uint32_t sPlain = s1 | s2 | s3, sArr = s1A | s2A, sProj = sPlain | s1S | s2S,
-                   sProjR = sProj | sRect;
+                   sProjR = sProj | sRect, sGather5 = sRect | s2S | s2AS; // gathers of GL_ARB_gpu_shader5
 constexpr TexFn kTexFns[] = {
     {"texture1D", kTexImplicit, fDesk, s1, true},
     {"texture1DProj", kTexImplicit | tProj, fDesk, s1, true},
@@ -379,11 +406,13 @@ constexpr TexelFn kTexelFns[] = {
     {"textureSize", In::kTexSize, sPlain | sC | sCA | sCAS | sArr | s1S | s2S | sCS | s1AS | s2AS | sMs | sRect | sBuf, f130},
     {"textureQueryLevels", In::kTexLevels, sPlain | sC | sCA | sCAS | sArr | s1S | s2S | sCS | s1AS | s2AS, fDesk | fLevels},
     {"textureQueryLOD", In::kTexLodq, sPlain | sC | sCA | sCAS | sArr | s1S | s2S | sCS | s1AS | s2AS, fDesk | fFrag | fLodq},
-    {"textureGather", In::kTexGather, s2 | s2A | sC | sCA, fDesk | fGather},
-    {"textureGatherOffset", In::kTexGatherOffset, s2 | s2A, fDesk | fGather},
+    {"textureGather", In::kTexGather, s2 | s2A | sC | sCA | sGather5 | sCS | sCAS, fDesk | fGather},
+    {"textureGatherOffset", In::kTexGatherOffset, s2 | s2A | sGather5, fDesk | fGather},
+    {"textureGatherOffsets", In::kTexGatherOffsets, s2 | s2A | sGather5, fDesk | fGather},
 };
 
-bool uses_n(P p) { return p == pG || p == pGO || p == pGB || p == pGI || p == pGU || p == pVN || p == pIN || p == pUN || p == pBN; }
+bool is_out(P p) { return p == pGO || p == pGIO || p == pGUO; }
+bool uses_n(P p) { return is_out(p) || p == pG || p == pGB || p == pGI || p == pGU || p == pVN || p == pIN || p == pUN || p == pBN; }
 bool uses_m(P p) { return p == pM || p == pMT || p == pMR || p == pMC || p == pMS; }
 
 Type concrete(P p, uint8_t n, uint8_t c, uint8_t r) {
@@ -395,9 +424,9 @@ Type concrete(P p, uint8_t n, uint8_t c, uint8_t r) {
     case pV3: return mk(Base::kFloat, 3);
     case pV4: return mk(Base::kFloat, 4);
     case pG: case pGO: case pVN: return mk(Base::kFloat, n);
-    case pIN: case pGI: return mk(Base::kInt, n);
+    case pIN: case pGI: case pGIO: return mk(Base::kInt, n);
     case pI: return mk(Base::kInt);
-    case pUN: case pGU: return mk(Base::kUint, n);
+    case pUN: case pGU: case pGUO: return mk(Base::kUint, n);
     case pU: return mk(Base::kUint);
     case pBN: case pGB: return mk(Base::kBool, n);
     case pM: return mk(Base::kFloat, r, c);
@@ -413,6 +442,7 @@ Type concrete(P p, uint8_t n, uint8_t c, uint8_t r) {
 const char* unavailable(const Shader& sh, uint32_t flags, const uint32_t* exts) {
     const bool v13 = !sh.es && sh.version >= 130;
     if ((flags & fComp) && sh.stage != Stage::kCompute) return "is only available in compute shaders";
+    if ((flags & fSync) && sh.stage != Stage::kCompute && sh.stage != Stage::kTessCtrl) return "is only available in compute and tessellation control shaders";
     if ((flags & fBar) ? !exts[kExtSsbo] && !exts[kExtCompute] && !exts[kExtImages] && !exts[kExtCounters]
                        : (flags & fMem) && !exts[kExtSsbo] && !exts[kExtCompute])
         return "requires '#extension GL_ARB_shader_storage_buffer_object'";
@@ -429,9 +459,11 @@ const char* unavailable(const Shader& sh, uint32_t flags, const uint32_t* exts) 
     if ((flags & f150) && (sh.es || sh.version < 150)) return "requires GLSL 1.50";
     if ((flags & fFrag) && sh.stage != Stage::kFragment) return "is only available in fragment shaders";
     if ((flags & fLod) && !exts[kExtTexLod]) return "requires '#extension GL_ARB_shader_texture_lod'";
-    if ((flags & fBits) && !exts[kExtBitEnc]) return "requires '#extension GL_ARB_shader_bit_encoding'";
-    if ((flags & fPack) && !exts[kExtPacking]) return "requires '#extension GL_ARB_shading_language_packing'";
-    if ((flags & fGather) && !exts[kExtTexGather]) return "requires '#extension GL_ARB_texture_gather'";
+    const bool gs5 = exts[kExtGpuShader5];
+    if ((flags & fGs5) && !(flags & fPack) && !gs5) return "requires '#extension GL_ARB_gpu_shader5'";
+    if ((flags & fBits) && !exts[kExtBitEnc] && !gs5) return "requires '#extension GL_ARB_shader_bit_encoding'";
+    if ((flags & fPack) && !exts[kExtPacking] && !((flags & fGs5) && gs5)) return "requires '#extension GL_ARB_shading_language_packing'";
+    if ((flags & fGather) && !exts[kExtTexGather] && !gs5) return "requires '#extension GL_ARB_texture_gather'";
     if ((flags & fLodq) && !exts[kExtTexLodq]) return "requires '#extension GL_ARB_texture_query_lod'";
     if ((flags & fLevels) && !exts[kExtTexLevels]) return "requires '#extension GL_ARB_texture_query_levels'";
     if ((flags & fVert) && sh.stage != Stage::kVertex && !v13 && !exts[kExtTexLod] && !g4) return "is only available in vertex shaders";
@@ -439,17 +471,13 @@ const char* unavailable(const Shader& sh, uint32_t flags, const uint32_t* exts) 
     return nullptr;
 }
 
-bool conv_ok(const Type& from, const Type& to) {
-    return from.integer() && to.base == Base::kFloat && !from.arr() && from.cols == 1 && to.cols == 1 &&
-           from.rows == to.rows;
-}
 
 // Matches the arguments against n parameters: 0 no match, 1 match with the needed conversions in mask
-bool match_args(const Type* params, const Type* args, uint32_t n, bool conv, uint8_t& mask) {
+bool match_args(const Type* params, const Type* args, uint32_t n, bool conv, bool i2u, uint8_t& mask) {
     mask = 0;
     for (uint32_t i = 0; i < n; ++i) {
         if (params[i] == args[i]) continue;
-        if (!conv || !conv_ok(args[i], params[i])) return false;
+        if (!conv || !conv_ok(args[i], params[i], i2u)) return false;
         mask |= static_cast<uint8_t>(1u << i);
     }
     return true;
@@ -515,7 +543,7 @@ int resolve_texture(const Shader& sh, const char* name, const Type* args, uint32
     const uint32_t skip = samp && (sk == Samp::kCubeArray || ref_arg) ? f130 : 0;
     auto finish = [&](In in, const Type& ret, uint32_t np) {
         for (int pass = 0; pass < (allow_conv ? 2 : 1); ++pass)
-            if (np == n && match_args(out.params, args, n, pass, out.conv_mask)) {
+            if (np == n && match_args(out.params, args, n, pass, exts[kExtGpuShader5], out.conv_mask)) {
                 out.in = in, out.ret = ret, out.n = n;
                 return true;
             }
@@ -529,15 +557,21 @@ int resolve_texture(const Shader& sh, const char* name, const Type* args, uint32
             *msg = u;
             return -3;
         }
-        if (!samp || !(f.samps & sb(sk))) continue;
+        const bool gather = is_gather(f.in);
+        if (!samp || !(f.samps & sb(sk)) || (gather && !exts[kExtGpuShader5] && (f.in == In::kTexGatherOffsets || ((sGather5 | sCS | sCAS) & sb(sk))))) continue;
         const uint8_t nc = static_cast<uint8_t>((cube ? 2 : ss.dims) + ss.array);
         uint32_t np = 0;
         out.params[np++] = args[0];
         if (f.in >= In::kTexLevels) {
             const bool lodq = f.in == In::kTexLodq;
             if (f.in != In::kTexLevels) out.params[np++] = mk(Base::kFloat, static_cast<uint8_t>(ss.dims + (ss.array && !lodq)));
-            if (f.in == In::kTexGatherOffset) out.params[np++] = mk(Base::kInt, ss.dims);
+            if (gather && ss.shadow) out.params[np++] = mk(Base::kFloat);
+            if (f.in == In::kTexGatherOffset) out.params[np++] = mk(Base::kInt, 2);
+            if (f.in == In::kTexGatherOffsets) out.params[np++] = mk(Base::kInt, 2).array_of(4);
             const Type ret = f.in == In::kTexLevels ? mk(Base::kInt) : lodq ? mk(Base::kFloat, 2) : mk(args[0].ret, 4);
+            if (finish(f.in, ret, np)) return 1;
+            if (!gather || ss.shadow || !exts[kExtGpuShader5]) continue;
+            out.params[np++] = mk(Base::kInt); // the component
             if (finish(f.in, ret, np)) return 1;
             continue;
         }
@@ -584,78 +618,86 @@ int resolve_texture(const Shader& sh, const char* name, const Type* args, uint32
 struct BiVar {
     const char* name;
     Bi bi;
-    uint8_t stage; // 1 VS, 2 FS, 4 GS, 8 CS
+    uint8_t stage; // bit per Stage
     uint8_t loc;
     bool ro;
 };
+constexpr uint8_t bVs = 1, bFs = 2, bCs = 4, bGs = 8, bTc = 16, bTe = 32, bOut = bVs | bGs | bTe, bIn = bGs | bTc | bTe; // BiVar::stage
 constexpr BiVar kBiVars[] = {
-    {"gl_Position", Bi::kPosition, 5, 0, false},
-    {"gl_PointSize", Bi::kPointSize, 5, 0, false},
-    {"gl_ClipVertex", Bi::kClipVertex, 5, 0, false},
-    {"gl_FrontColor", Bi::kFrontColor, 5, 0, false},
-    {"gl_BackColor", Bi::kBackColor, 5, 0, false},
-    {"gl_FrontSecondaryColor", Bi::kFrontSecondaryColor, 5, 0, false},
-    {"gl_BackSecondaryColor", Bi::kBackSecondaryColor, 5, 0, false},
-    {"gl_TexCoord", Bi::kTexCoord, 7, 0, false},
-    {"gl_FogFragCoord", Bi::kFogFragCoord, 7, 0, false},
-    {"gl_Vertex", Bi::kAttrib, 1, 0, true},
-    {"gl_Normal", Bi::kAttrib, 1, 2, true},
-    {"gl_Color", Bi::kAttrib, 1, 3, true},
-    {"gl_SecondaryColor", Bi::kAttrib, 1, 4, true},
-    {"gl_FogCoord", Bi::kAttrib, 1, 5, true},
-    {"gl_MultiTexCoord0", Bi::kAttrib, 1, 8, true},
-    {"gl_MultiTexCoord1", Bi::kAttrib, 1, 9, true},
-    {"gl_MultiTexCoord2", Bi::kAttrib, 1, 10, true},
-    {"gl_MultiTexCoord3", Bi::kAttrib, 1, 11, true},
-    {"gl_MultiTexCoord4", Bi::kAttrib, 1, 12, true},
-    {"gl_MultiTexCoord5", Bi::kAttrib, 1, 13, true},
-    {"gl_MultiTexCoord6", Bi::kAttrib, 1, 14, true},
-    {"gl_MultiTexCoord7", Bi::kAttrib, 1, 15, true},
-    {"gl_InstanceIDARB", Bi::kInstanceId, 1, 0, true},
-    {"gl_InstanceID", Bi::kInstanceId, 1, 0, true}, // ARB_draw_instanced allows both names
-    {"gl_VertexID", Bi::kVertexId, 1, 0, true},
-    {"gl_BaseVertexARB", Bi::kDrawParam, 1, 0, true},
-    {"gl_BaseInstanceARB", Bi::kDrawParam, 1, 0, true},
-    {"gl_DrawIDARB", Bi::kDrawParam, 1, 0, true},
-    {"gl_ClipDistance", Bi::kClipDistance, 5, 0, false},
-    {"gl_ClipDistance", Bi::kClipDistance, 2, 0, true},
-    {"gl_CullDistance", Bi::kCullDistance, 5, 0, false},
-    {"gl_CullDistance", Bi::kCullDistance, 2, 0, true},
-    {"gl_PrimitiveIDIn", Bi::kPrimitiveIdIn, 4, 0, true},
-    {"gl_PrimitiveID", Bi::kPrimitiveId, 4, 0, false},
-    {"gl_PrimitiveID", Bi::kPrimitiveId, 2, 0, true},
-    {"gl_Layer", Bi::kLayer, 5, 0, false},
-    {"gl_Layer", Bi::kLayer, 2, 0, true},
-    {"gl_ViewportIndex", Bi::kViewport, 5, 0, false},
-    {"gl_ViewportIndex", Bi::kViewport, 2, 0, true},
-    {"gl_PerVertex.gl_Position", Bi::kPosition, 4, 0, true},
-    {"gl_PerVertex.gl_PointSize", Bi::kPointSize, 4, 0, true},
-    {"gl_PerVertex.gl_ClipDistance", Bi::kClipDistance, 4, 0, true},
-    {"gl_PerVertex.gl_CullDistance", Bi::kCullDistance, 4, 0, true},
-    {"gl_PerVertex.gl_ClipVertex", Bi::kClipVertex, 4, 0, true},
-    {"gl_PerVertex.gl_FrontColor", Bi::kFrontColor, 4, 0, true},
-    {"gl_PerVertex.gl_BackColor", Bi::kBackColor, 4, 0, true},
-    {"gl_PerVertex.gl_FrontSecondaryColor", Bi::kFrontSecondaryColor, 4, 0, true},
-    {"gl_PerVertex.gl_BackSecondaryColor", Bi::kBackSecondaryColor, 4, 0, true},
-    {"gl_PerVertex.gl_TexCoord", Bi::kTexCoord, 4, 0, true},
-    {"gl_PerVertex.gl_FogFragCoord", Bi::kFogFragCoord, 4, 0, true},
-    {"gl_NumWorkGroups", Bi::kNumGroups, 8, 0, true},
-    {"gl_WorkGroupSize", Bi::kGroupSize, 8, 0, true},
-    {"gl_WorkGroupID", Bi::kGroupId, 8, 0, true},
-    {"gl_LocalInvocationID", Bi::kLocalId, 8, 0, true},
-    {"gl_GlobalInvocationID", Bi::kGlobalId, 8, 0, true},
-    {"gl_LocalInvocationIndex", Bi::kLocalIndex, 8, 0, true},
-    {"gl_FragCoord", Bi::kFragCoord, 2, 0, true},
-    {"gl_FrontFacing", Bi::kFrontFacing, 2, 0, true},
-    {"gl_PointCoord", Bi::kPointCoord, 2, 0, true},
-    {"gl_FragColor", Bi::kFragColor, 2, 0, false},
-    {"gl_FragData", Bi::kFragData, 2, 0, false},
-    {"gl_FragDepth", Bi::kFragDepth, 2, 0, false},
-    {"gl_SampleID", Bi::kSampleId, 2, 0, true},
-    {"gl_SamplePosition", Bi::kSamplePos, 2, 0, true},
-    {"gl_SampleMask", Bi::kSampleMask, 2, 0, false},
-    {"gl_Color", Bi::kColor, 2, 0, true},
-    {"gl_SecondaryColor", Bi::kSecondaryColor, 2, 0, true},
+    {"gl_Position", Bi::kPosition, bOut, 0, false},
+    {"gl_PointSize", Bi::kPointSize, bOut, 0, false},
+    {"gl_ClipVertex", Bi::kClipVertex, bOut, 0, false},
+    {"gl_FrontColor", Bi::kFrontColor, bOut, 0, false},
+    {"gl_BackColor", Bi::kBackColor, bOut, 0, false},
+    {"gl_FrontSecondaryColor", Bi::kFrontSecondaryColor, bOut, 0, false},
+    {"gl_BackSecondaryColor", Bi::kBackSecondaryColor, bOut, 0, false},
+    {"gl_TexCoord", Bi::kTexCoord, bOut | bFs, 0, false},
+    {"gl_FogFragCoord", Bi::kFogFragCoord, bOut | bFs, 0, false},
+    {"gl_Vertex", Bi::kAttrib, bVs, 0, true},
+    {"gl_Normal", Bi::kAttrib, bVs, 2, true},
+    {"gl_Color", Bi::kAttrib, bVs, 3, true},
+    {"gl_SecondaryColor", Bi::kAttrib, bVs, 4, true},
+    {"gl_FogCoord", Bi::kAttrib, bVs, 5, true},
+    {"gl_MultiTexCoord0", Bi::kAttrib, bVs, 8, true},
+    {"gl_MultiTexCoord1", Bi::kAttrib, bVs, 9, true},
+    {"gl_MultiTexCoord2", Bi::kAttrib, bVs, 10, true},
+    {"gl_MultiTexCoord3", Bi::kAttrib, bVs, 11, true},
+    {"gl_MultiTexCoord4", Bi::kAttrib, bVs, 12, true},
+    {"gl_MultiTexCoord5", Bi::kAttrib, bVs, 13, true},
+    {"gl_MultiTexCoord6", Bi::kAttrib, bVs, 14, true},
+    {"gl_MultiTexCoord7", Bi::kAttrib, bVs, 15, true},
+    {"gl_InstanceIDARB", Bi::kInstanceId, bVs, 0, true},
+    {"gl_InstanceID", Bi::kInstanceId, bVs, 0, true}, // ARB_draw_instanced allows both names
+    {"gl_VertexID", Bi::kVertexId, bVs, 0, true},
+    {"gl_BaseVertexARB", Bi::kDrawParam, bVs, 0, true},
+    {"gl_BaseInstanceARB", Bi::kDrawParam, bVs, 0, true},
+    {"gl_DrawIDARB", Bi::kDrawParam, bVs, 0, true},
+    {"gl_ClipDistance", Bi::kClipDistance, bOut, 0, false},
+    {"gl_ClipDistance", Bi::kClipDistance, bFs, 0, true},
+    {"gl_CullDistance", Bi::kCullDistance, bOut, 0, false},
+    {"gl_CullDistance", Bi::kCullDistance, bFs, 0, true},
+    {"gl_PrimitiveIDIn", Bi::kPrimitiveIdIn, bGs, 0, true},
+    {"gl_PrimitiveID", Bi::kPrimitiveId, bGs, 0, false},
+    {"gl_PrimitiveID", Bi::kPrimitiveId, bFs, 0, true},
+    {"gl_Layer", Bi::kLayer, bVs | bGs, 0, false},
+    {"gl_Layer", Bi::kLayer, bFs, 0, true},
+    {"gl_ViewportIndex", Bi::kViewport, bVs | bGs, 0, false},
+    {"gl_ViewportIndex", Bi::kViewport, bFs, 0, true},
+    {"gl_PerVertex.gl_Position", Bi::kPosition, bIn, 0, true},
+    {"gl_PerVertex.gl_PointSize", Bi::kPointSize, bIn, 0, true},
+    {"gl_PerVertex.gl_ClipDistance", Bi::kClipDistance, bIn, 0, true},
+    {"gl_PerVertex.gl_CullDistance", Bi::kCullDistance, bIn, 0, true},
+    {"gl_PerVertex.gl_ClipVertex", Bi::kClipVertex, bIn, 0, true},
+    {"gl_PerVertex.gl_FrontColor", Bi::kFrontColor, bIn, 0, true},
+    {"gl_PerVertex.gl_BackColor", Bi::kBackColor, bIn, 0, true},
+    {"gl_PerVertex.gl_FrontSecondaryColor", Bi::kFrontSecondaryColor, bIn, 0, true},
+    {"gl_PerVertex.gl_BackSecondaryColor", Bi::kBackSecondaryColor, bIn, 0, true},
+    {"gl_PerVertex.gl_TexCoord", Bi::kTexCoord, bIn, 0, true},
+    {"gl_PerVertex.gl_FogFragCoord", Bi::kFogFragCoord, bIn, 0, true},
+    {"gl_PrimitiveID", Bi::kPrimitiveIdIn, bTc | bTe, 0, true},
+    {"gl_PatchVerticesIn", Bi::kPatchVertices, bTc | bTe, 0, true},
+    {"gl_InvocationID", Bi::kInvocationId, bTc | bGs, 0, true},
+    {"gl_TessCoord", Bi::kTessCoord, bTe, 0, true},
+    {"gl_TessLevelOuter", Bi::kTessOuter, bTc | bTe, 0, true}, // outputs of control shaders are not read-only
+    {"gl_TessLevelInner", Bi::kTessInner, bTc | bTe, 0, true},
+    {"gl_NumWorkGroups", Bi::kNumGroups, bCs, 0, true},
+    {"gl_WorkGroupSize", Bi::kGroupSize, bCs, 0, true},
+    {"gl_WorkGroupID", Bi::kGroupId, bCs, 0, true},
+    {"gl_LocalInvocationID", Bi::kLocalId, bCs, 0, true},
+    {"gl_GlobalInvocationID", Bi::kGlobalId, bCs, 0, true},
+    {"gl_LocalInvocationIndex", Bi::kLocalIndex, bCs, 0, true},
+    {"gl_FragCoord", Bi::kFragCoord, bFs, 0, true},
+    {"gl_FrontFacing", Bi::kFrontFacing, bFs, 0, true},
+    {"gl_PointCoord", Bi::kPointCoord, bFs, 0, true},
+    {"gl_FragColor", Bi::kFragColor, bFs, 0, false},
+    {"gl_FragData", Bi::kFragData, bFs, 0, false},
+    {"gl_FragDepth", Bi::kFragDepth, bFs, 0, false},
+    {"gl_SampleID", Bi::kSampleId, bFs, 0, true},
+    {"gl_SamplePosition", Bi::kSamplePos, bFs, 0, true},
+    {"gl_SampleMask", Bi::kSampleMask, bFs, 0, false},
+    {"gl_SampleMaskIn", Bi::kSampleMaskIn, bFs, 0, true},
+    {"gl_Color", Bi::kColor, bFs, 0, true},
+    {"gl_SecondaryColor", Bi::kSecondaryColor, bFs, 0, true},
 };
 
 void line(Str& s, const char* a, uint32_t v) { s << a << v << ";\n"; }
@@ -666,11 +708,11 @@ int resolve_builtin(const Shader& sh, const char* name, const Type* args, uint32
                     const uint32_t* exts, BuiltinMatch& out, const char** msg) {
     if (const int r = resolve_texture(sh, name, args, n, allow_conv, exts, out, msg)) return r;
     if (const int r = resolve_image(name, args, n, exts, out, msg)) return r;
-    bool named = false;
+    bool named = false, many = false;
     const char* why = nullptr;
-    for (int pass = 0; pass < 2; ++pass) {
-        if (pass && !allow_conv) break;
-        int matches = 0;
+    const bool i2u = exts[kExtGpuShader5];
+    Vec<BuiltinMatch> found;
+    for (int pass = 0; pass < (allow_conv ? 2 : 1) && found.empty(); ++pass) {
         for (const Fn& f : kFns) {
             if (!str_eq(f.name, name)) continue;
             named = true;
@@ -682,13 +724,20 @@ int resolve_builtin(const Shader& sh, const char* name, const Type* args, uint32
             for (uint8_t nn = gn ? (g1 ? 1 : 2) : 1; nn <= (gn ? 4 : 1); ++nn)
                 for (uint8_t c = gm ? 2 : 1; c <= (gm ? 4 : 1); ++c)
                     for (uint8_t r = gm ? 2 : 1; r <= (gm ? 4 : 1); ++r) {
-                        uint8_t mask = 0;
+                        BuiltinMatch b;
+                        b.in = f.in, b.ret = concrete(f.ret, nn, c, r), b.n = f.np, b.conv_mask = 0;
                         bool ok = true;
                         for (uint8_t i = 0; i < f.np && ok; ++i) {
-                            const Type pt = concrete(f.p[i], nn, c, r);
+                            const Type pt = b.params[i] = concrete(f.p[i], nn, c, r);
                             if (pt == args[i]) continue;
-                            if (pass && f.p[i] != pGO && conv_ok(args[i], pt)) mask |= static_cast<uint8_t>(1u << i);
+                            if (pass && !is_out(f.p[i]) && conv_ok(args[i], pt, i2u)) b.conv_mask |= static_cast<uint8_t>(1u << i);
                             else ok = false;
+                        }
+                        // The same concrete signature may come from two patterns, e.g. mod(g, f) with N = 1
+                        for (const BuiltinMatch& o : found) {
+                            bool same = o.in == b.in;
+                            for (uint8_t i = 0; i < f.np && same; ++i) same = o.params[i] == b.params[i];
+                            ok &= !same;
                         }
                         if (!ok) continue;
                         const bool fixed = f.in == In::kFtransform && !sh.es && !sh.compat();
@@ -697,21 +746,18 @@ int resolve_builtin(const Shader& sh, const char* name, const Type* args, uint32
                             why = u;
                             continue;
                         }
-                        if (matches) {
-                            // The same concrete signature from another pattern (e.g. mod(g, f) with N = 1)
-                            bool same = out.in == f.in;
-                            for (uint8_t i = 0; i < f.np && same; ++i) same = out.params[i] == concrete(f.p[i], nn, c, r);
-                            if (!same) ++matches;
-                            continue;
-                        }
-                        ++matches;
-                        out.in = f.in, out.ret = concrete(f.ret, nn, c, r), out.n = f.np, out.conv_mask = mask;
-                        for (uint8_t i = 0; i < f.np; ++i) out.params[i] = concrete(f.p[i], nn, c, r);
+                        if (!found.push(b)) return -1;
                     }
         }
-        if (matches == 1) return 1;
-        if (matches > 1) return -2;
     }
+    // GLSL 4.00: the one that converts fewer arguments than, and none besides those of, every other one
+    for (const BuiltinMatch& b : found) {
+        bool best = found.size() == 1 || i2u;
+        for (const BuiltinMatch& o : found) best = best && (&o == &b || (b.conv_mask != o.conv_mask && !(b.conv_mask & ~o.conv_mask)));
+        if (best) return out = b, 1;
+        many = true;
+    }
+    if (many) return -2;
     if (why) {
         *msg = why;
         return -3;
@@ -732,10 +778,10 @@ bool is_builtin_fn(const char* name) {
 }
 
 bool intrin_const_foldable(In in) {
-    if (is_texture(in) || is_image(in) || has_effects(in)) return false;
+    if (is_texture(in) || is_image(in) || is_emit(in) || is_interpolate(in) || has_effects(in) || out_args(in) != kNone) return false;
     switch (in) {
     case In::kBufLen: case In::kCounterRead:
-    case In::kFtransform: case In::kModf: case In::kEmitVertex: case In::kEndPrimitive:
+    case In::kFtransform:
     case In::kNoise1: case In::kNoise2: case In::kNoise3: case In::kNoise4:
         return false;
     default: return true;
@@ -743,7 +789,7 @@ bool intrin_const_foldable(In in) {
 }
 
 Bi builtin_var(const Shader& sh, const char* name, uint32_t& loc, bool& readonly) {
-    const uint8_t st = sh.stage == Stage::kVertex ? 1 : sh.stage == Stage::kFragment ? 2 : sh.stage == Stage::kGeometry ? 4 : 8;
+    const uint8_t st = static_cast<uint8_t>(1u << static_cast<uint32_t>(sh.stage));
     for (const BiVar& v : kBiVars)
         if ((v.stage & st) && str_eq(v.name, name)) {
             loc = v.bi == Bi::kDrawParam ? kNone : v.loc, readonly = v.ro;
@@ -759,7 +805,7 @@ void prelude_fixed(Str& s);
 
 void prelude_text(const Shader& sh, bool gpu_shader4, Str& s) {
     const Options& o = sh.opt;
-    const bool vs = sh.stage == Stage::kVertex, gs = sh.stage == Stage::kGeometry;
+    const bool vs = sh.stage == Stage::kVertex, gs = sh.stage == Stage::kGeometry, tc = sh.stage == Stage::kTessCtrl, te = sh.stage == Stage::kTessEval;
     if (sh.es) {
         line(s, "const mediump int gl_MaxVertexAttribs = ", o.max_vertex_attribs);
         line(s, "const mediump int gl_MaxVertexUniformVectors = ", stage_uniform_components(o) / 4);
@@ -819,10 +865,27 @@ void prelude_text(const Shader& sh, bool gpu_shader4, Str& s) {
         line(s, "const int gl_MaxGeometryUniformComponents = ", stage_uniform_components(o));
         line(s, "const int gl_MaxGeometryVaryingComponents = ", o.max_varying_vec4s * 4);
     }
+    if (o.tessellation && sh.v150()) {
+        line(s, "const int gl_MaxPatchVertices = ", o.max_patch_vertices);
+        line(s, "const int gl_MaxTessGenLevel = ", o.max_tess_level);
+        line(s, "const int gl_MaxTessPatchComponents = ", o.max_patch_vec4s * 4);
+        line(s, "const int gl_MaxTessControlTotalOutputComponents = ", o.max_control_vec4s * 4);
+        constexpr const char* kStage[2] = {"Control", "Evaluation"};
+        for (uint32_t k = 0; k < 2; ++k) {
+            s << "const int gl_MaxTess" << kStage[k];
+            line(s, "InputComponents = ", o.max_varying_vec4s * 4);
+            s << "const int gl_MaxTess" << kStage[k];
+            line(s, "OutputComponents = ", o.max_varying_vec4s * 4);
+            s << "const int gl_MaxTess" << kStage[k];
+            line(s, "UniformComponents = ", stage_uniform_components(o));
+            s << "const int gl_MaxTess" << kStage[k];
+            line(s, "TextureImageUnits = ", k ? o.max_eval_texture_units : o.max_control_texture_units);
+        }
+    }
     // Limits of writable memory; per-stage ones are indexed by Stage
-    auto stages = [&](const char* what, const uint32_t (&v)[4], uint32_t all) {
-        constexpr const char* kStage[4] = {"Vertex", "Fragment", "Compute", "Geometry"};
-        for (uint32_t k = 0; k < 4; ++k) {
+    auto stages = [&](const char* what, const uint32_t (&v)[kStages], uint32_t all) {
+        constexpr const char* kStage[kStages] = {"Vertex", "Fragment", "Compute", "Geometry", "TessControl", "TessEvaluation"};
+        for (uint32_t k = 0; k < kStages; ++k) {
             if (k == 2 && !o.compute) continue;
             s << "const int gl_Max" << kStage[k] << what;
             line(s, " = ", v[k]);
@@ -832,15 +895,12 @@ void prelude_text(const Shader& sh, bool gpu_shader4, Str& s) {
     };
     if (o.atomic_counters && v13) {
         stages("AtomicCounters", o.max_counters, o.max_combined_counters);
-        // Named by the extension, the stages do not exist
-        s << "const int gl_MaxTessControlAtomicCounters = 0;\nconst int gl_MaxTessEvaluationAtomicCounters = 0;\n";
         stages("AtomicCounterBuffers", o.max_counter_buffers, o.max_combined_counter_buffers);
         line(s, "const int gl_MaxAtomicCounterBindings = ", o.max_counter_bindings);
         line(s, "const int gl_MaxAtomicCounterBufferSize = ", o.max_counter_buffer_size);
     }
     if (o.images && v13) {
         stages("ImageUniforms", o.max_images, o.max_combined_images);
-        s << "const int gl_MaxTessControlImageUniforms = 0;\nconst int gl_MaxTessEvaluationImageUniforms = 0;\n";
         line(s, "const int gl_MaxImageUnits = ", o.max_image_units);
         line(s, "const int gl_MaxCombinedImageUnitsAndFragmentOutputs = ", o.max_shader_outputs);
         line(s, "const int gl_MaxCombinedShaderOutputResources = ", o.max_shader_outputs);
@@ -858,19 +918,28 @@ void prelude_text(const Shader& sh, bool gpu_shader4, Str& s) {
              "uvec3 gl_GlobalInvocationID;\nuint gl_LocalInvocationIndex;\n";
         return;
     }
-    if (cull) s << "varying float gl_CullDistance[];\n"; // an output or an input in every stage
+    if (cull && !tc) s << "varying float gl_CullDistance[];\n"; // an output or an input in the other stages
     if (compat) prelude_fixed(s);
-    if (gs) {
+    if (gs || tc || te) {
         constexpr const char* kCompat[] = {"vec4 gl_FrontColor", "vec4 gl_BackColor", "vec4 gl_FrontSecondaryColor",
                                            "vec4 gl_BackSecondaryColor", "vec4 gl_TexCoord[]", "float gl_FogFragCoord"};
-        if (sh.v150()) { // interface blocks
-            s << "in gl_PerVertex { vec4 gl_Position; float gl_PointSize; float gl_ClipDistance[];";
+        auto block = [&](const char* dir, const char* inst) {
+            s << dir << " gl_PerVertex { vec4 gl_Position; float gl_PointSize; float gl_ClipDistance[];";
             if (cull) s << " float gl_CullDistance[];";
             for (uint32_t k = 0; compat && k < 6; ++k) s << ' ' << kCompat[k] << ';';
-            s << (compat ? " vec4 gl_ClipVertex; } gl_in[];\n" : " } gl_in[];\n");
+            s << (compat ? " vec4 gl_ClipVertex; } " : " } ") << inst << ";\n";
+        };
+        if (sh.v150()) block("in", "gl_in[]"); // interface blocks
+        if (tc) block("out", "gl_out[]");
+        if (tc || te) {
+            s << "int gl_PatchVerticesIn;\nint gl_PrimitiveID;\n" << (tc ? "int gl_InvocationID;\n" : "vec3 gl_TessCoord;\nvec4 gl_Position;\nfloat gl_PointSize;\n");
+            constexpr const char* kLevels[] = {"gl_TessLevelOuter[4]", "gl_TessLevelInner[2]"};
+            for (const char* v : kLevels) s << "patch " << (tc ? "out float " : "in float ") << v << ";\n";
         }
-        s << "int gl_PrimitiveIDIn;\nint gl_PrimitiveID;\nint gl_Layer;\nvec4 gl_Position;\nfloat gl_PointSize;\n";
-        if (o.max_viewports) s << "int gl_ViewportIndex;\n";
+        if (tc) return;
+        if (gs) s << "int gl_PrimitiveIDIn;\nint gl_PrimitiveID;\nint gl_Layer;\nvec4 gl_Position;\nfloat gl_PointSize;\n";
+        if (gs && o.gpu_shader5) s << "int gl_InvocationID;\n";
+        if (gs && o.max_viewports) s << "int gl_ViewportIndex;\n";
         if (v13) s << "varying float gl_ClipDistance[];\n";
         for (uint32_t k = 0; compat && k < 6; ++k) s << "varying " << kCompat[k] << ";\n";
         if (compat) s << "vec4 gl_ClipVertex;\n";
@@ -896,6 +965,7 @@ void prelude_text(const Shader& sh, bool gpu_shader4, Str& s) {
         if (sh.v150() || gpu_shader4) s << "int gl_PrimitiveID;\n";
         if (v13 && o.max_viewports) s << "int gl_Layer;\nint gl_ViewportIndex;\n";
         if (sh.opt.sample_shading) s << "uniform int gl_NumSamples;\nint gl_SampleID;\nvec2 gl_SamplePosition;\nint gl_SampleMask[1];\n";
+        if (o.gpu_shader5) s << "int gl_SampleMaskIn[1];\n";
     }
 }
 

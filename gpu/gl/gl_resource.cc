@@ -49,6 +49,9 @@ uint16_t interfaces_with(GLenum prop) {
     case GL_NUM_ACTIVE_VARIABLES:
     case GL_ACTIVE_VARIABLES: return kBlocks | kXfbBuffer;
     case GL_REFERENCED_BY_GEOMETRY_SHADER: return gs_ok() ? kVars | kBlocks | kBufVar : 0;
+    case GL_REFERENCED_BY_TESS_CONTROL_SHADER:
+    case GL_REFERENCED_BY_TESS_EVALUATION_SHADER: return tess_ok() ? kVars | kBlocks | kBufVar : 0;
+    case GL_IS_PER_PATCH: return tess_ok() ? kInput | kOutput : 0;
     case GL_REFERENCED_BY_COMPUTE_SHADER: return compute_ok() ? kVars | kBlocks | kBufVar : 0;
     case GL_REFERENCED_BY_VERTEX_SHADER:
     case GL_REFERENCED_BY_FRAGMENT_SHADER: return kVars | kBlocks | kBufVar;
@@ -73,7 +76,11 @@ struct Query {
     const sl::Uniform& var(uint32_t i) const { return iface == kBufVar ? p->buffer_vars[i] : p->uniforms[i]; }
     bool referenced(uint32_t stages, GLenum by) const {
         if (p->compute) return by == GL_REFERENCED_BY_COMPUTE_SHADER && (stages & 1u);
-        return by != GL_REFERENCED_BY_COMPUTE_SHADER && (stages >> (by == GL_REFERENCED_BY_VERTEX_SHADER ? 0 : by == GL_REFERENCED_BY_FRAGMENT_SHADER ? 1 : 2) & 1u);
+        constexpr GLenum kBy[kGlStages] = {GL_REFERENCED_BY_VERTEX_SHADER, GL_REFERENCED_BY_FRAGMENT_SHADER, GL_REFERENCED_BY_GEOMETRY_SHADER,
+                                           GL_REFERENCED_BY_TESS_CONTROL_SHADER, GL_REFERENCED_BY_TESS_EVALUATION_SHADER};
+        for (uint32_t s = 0; s < kGlStages; ++s)
+            if (kBy[s] == by) return stages >> s & 1u;
+        return false;
     }
 
     const gpu::Vec<sl::Resource>& io() const { return iface == kInput ? p->inputs : p->outputs; }
@@ -202,6 +209,7 @@ GLint Query::value(uint32_t i, GLenum prop) const {
     case GL_LOCATION: return r.location == sl::kNoSlot ? -1 : static_cast<GLint>(r.location);
     case GL_LOCATION_INDEX: return r.builtin || r.stages != 2 ? -1 : r.index;
     case GL_LOCATION_COMPONENT: return r.component;
+    case GL_IS_PER_PATCH: return r.patch;
     default: return referenced(r.stages, prop);
     }
 }

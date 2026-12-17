@@ -1611,7 +1611,7 @@ uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t m
     }
     if (scratch) {
         const uint64_t va = d->vram_mc_base + d->scratch_off;
-        volatile uint32_t* v = ttab + kPipeMaxUnits * 12u;
+        volatile uint32_t* v = ttab + kGcnScratchDescDw;
         v[0] = abi::cpu_to_le32(static_cast<uint32_t>(va));
         v[1] = abi::cpu_to_le32(static_cast<uint32_t>(va >> 32) | 1u << 31); // SWIZZLE_ENABLE
         v[2] = abi::cpu_to_le32(0xFFFFFFFFu);
@@ -1626,7 +1626,7 @@ uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t m
             const VtxFmtDesc bf = map_img_fmt(tb.tex.fmt);
             uint8_t swz[4];
             for (uint32_t k = 0u; k < 4u; ++k) swz[k] = compose_swz(bf.swz, tb.tex.swizzle[k]);
-            write_vsharp(ttab + u * 12u, d->vram_mc_base + tb.tex.mem.vram, P::fmt_info(tb.tex.fmt).bytes,
+            write_vsharp(ttab + gcn_tex_dw(u), d->vram_mc_base + tb.tex.mem.vram, P::fmt_info(tb.tex.fmt).bytes,
                          tb.tex.width, bf.data_fmt, bf.num_fmt, swz);
             continue;
         }
@@ -1713,7 +1713,7 @@ uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t m
                               : first + P::view_layers(tb.tex) - 1u;
         const uint32_t t_depth = cube ? (depth / 6u ? depth / 6u : 1u) : depth;
 
-        volatile uint32_t* t = ttab + u * 12u;
+        volatile uint32_t* t = ttab + gcn_tex_dw(u);
         const uint64_t base256 = tex_mc >> 8;
         // debug (set tex_nobc 1): compressed textures sample their blocks as 32-bit channels
         const bool nobc = d->dbg_nobc && P::fmt_info(tb.tex.fmt).compressed;
@@ -3227,9 +3227,70 @@ bool pipe_clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
     return true;
 }
 
+// Ring-ordered writes as radeonsi's buffer uploads: the shaders of earlier draws drained, then the bytes inline in
+// WRITE_DATA (small) or staged in the vertex pool and copied by CP DMA; the pool waits for idle only when it wraps.
+// Dword aligned destinations and sizes only.
+constexpr uint32_t kRingWriteInline = 1024u;
+bool ring_write_ok(const GcnDev* d, uint64_t dst, uint64_t pitch, uint32_t row, uint32_t rows) {
+    return d->ring_ready && d->ring_write && !((dst | pitch | row) & 3u) && row && rows &&
+           uint64_t{row} * rows <= (d->vb_pool_bytes >> 2) && gcn_mem_gpu(d, dst, pitch * (rows - 1u) + row);
+}
+bool ring_write(GcnDev* d, uint64_t dst, uint64_t pitch, const uint8_t* s, uint32_t row, uint32_t rows) {
+    const uint32_t bytes = row * rows;
+    const bool inline_data = bytes <= kRingWriteInline;
+    if (!gcn_ring_wait_space(d, 8u + (inline_data ? rows * 5u + bytes / 4u : 0u))) return false;
+    gcn_ring_emit(d, pm4_type3(kPm4EventWrite, 1u));
+    gcn_ring_emit(d, (4u << 8) | 0x0Fu); // VS_PARTIAL_FLUSH
+    gcn_ring_emit(d, pm4_type3(kPm4EventWrite, 1u));
+    gcn_ring_emit(d, (4u << 8) | 0x10u); // PS_PARTIAL_FLUSH
+    gcn_ring_emit(d, pm4_type3(kPm4EventWrite, 1u));
+    gcn_ring_emit(d, (4u << 8) | 0x07u); // CS_PARTIAL_FLUSH
+    if (inline_data) {
+        for (uint32_t r = 0u; r < rows; ++r) {
+            const uint64_t mc = d->vram_mc_base + dst + pitch * r;
+            gcn_ring_emit(d, pm4_type3(kPm4WriteData, 3u + row / 4u));
+            gcn_ring_emit(d, (5u << 8) | (1u << 20)); // DST_SEL memory, WR_CONFIRM, ENGINE_SEL ME
+            gcn_ring_emit(d, static_cast<uint32_t>(mc));
+            gcn_ring_emit(d, static_cast<uint32_t>(mc >> 32));
+            for (uint32_t i = 0u; i < row; i += 4u) gcn_ring_emit(d, abi::rd_le32(s + size_t{r} * row + i));
+        }
+    } else {
+        volatile uint32_t* stg = nullptr;
+        const uint64_t stg_mc = gcn_alloc_vb(d, bytes, &stg);
+        for (uint32_t i = 0u; i < bytes; i += 4u) {
+            uint32_t v;
+            __builtin_memcpy(&v, s + i, 4u);
+            stg[i / 4u] = v;
+        }
+        gcn_hdp_flush(d);
+        for (uint32_t r = 0u; r < rows; ++r)
+            if (!gcn_emit_dma_copy(d, d->vram_mc_base + dst + pitch * r, stg_mc + uint64_t{r} * row, row)) return false;
+    }
+    gcn_ring_commit(d);
+    d->tc_dirty = true;
+    return true;
+}
+
+bool pipe_write_rows_hook(FbDev* self, uint64_t dst, uint64_t pitch, const void* data, uint32_t row, uint32_t rows) {
+    gcn_op(gcn_dev(self), 'W');
+    GcnDev* d = gcn_dev(self);
+    if (!row || !rows) return true;
+    if (ring_write_ok(d, dst, pitch, row, rows)) return ring_write(d, dst, pitch, static_cast<const uint8_t*>(data), row, rows);
+    volatile uint8_t* p = gcn_mem_cpu(d, dst, pitch * (rows - 1u) + row);
+    if (!p) return false;
+    if (d->ring_ready) gcn_wait_idle(self);
+    const auto* s = static_cast<const uint8_t*>(data);
+    for (uint32_t r = 0u; r < rows; ++r)
+        for (uint32_t i = 0u; i < row; ++i) p[pitch * r + i] = s[size_t{r} * row + i];
+    gcn_hdp_flush(d);
+    d->tc_dirty = true;
+    return true;
+}
+
 bool pipe_write_hook(FbDev* self, uint64_t dst, const void* data, uint32_t bytes) {
     gcn_op(gcn_dev(self), 'W');
     GcnDev* d = gcn_dev(self);
+    if (bytes && ring_write_ok(d, dst, bytes, bytes, 1u)) return ring_write(d, dst, bytes, static_cast<const uint8_t*>(data), bytes, 1u);
     volatile uint8_t* p = gcn_mem_cpu(d, dst, bytes);
     if (!p) return false;
     if (bytes == 0u) return true;
@@ -4660,7 +4721,7 @@ QueryState query_result_hook(FbDev* self, P::Query* hq, bool wait, uint64_t& val
 } // namespace
 
 // Debug settings of /dev/fb0/ctl "set <key> <value>": scratch_waves (cap, 0 = computed), scratch_even, sync, tex_2d,
-// tex_nobc, cpu_flip, novsync, upload_gpu, fast_clear, hiz, trace
+// tex_nobc, cpu_flip, novsync, upload_gpu, ring_write, fast_clear, hiz, trace
 bool hw_set_hook(FbDev* self, const char* key, size_t len, uint32_t v) {
     GcnDev* d = gcn_dev(self);
     auto is = [&](const char* k) {
@@ -4676,6 +4737,7 @@ bool hw_set_hook(FbDev* self, const char* key, size_t len, uint32_t v) {
     if (is("cpu_flip")) return d->dbg_cpu_flip = v != 0u, true;
     if (is("novsync")) return d->dbg_novsync = v != 0u, true;
     if (is("upload_gpu")) return d->upload_gpu = v != 0u, true;
+    if (is("ring_write")) return d->ring_write = v != 0u, true;
     if (is("fast_clear")) { // pending clears are eliminated: CBs bind no CMASK once off
         bool ok = true;
         while (!v && d->fc.size()) ok = fc_eliminate(d, d->fc[0].surf.mem.vram) && ok;
@@ -4711,6 +4773,7 @@ void gcn_pipe_attach(GcnDev* d) {
     b.hw_vram_reclaim     = gcn_vram_reclaim;
     b.hw_read_rect        = hw_read_rect_hook;
     b.pipe_write          = pipe_write_hook;
+    b.pipe_write_rows     = pipe_write_rows_hook;
     b.pipe_copy           = pipe_copy_hook;
     b.pipe_query_create   = query_create_hook;
     b.pipe_query_destroy  = query_destroy_hook;

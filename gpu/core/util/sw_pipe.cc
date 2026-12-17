@@ -543,8 +543,8 @@ struct Ctx {
         pipe::StreamDecl d;
     };
     Vec<Capture> caps;
-    uint32_t cap_off = 0, so_verts = 0; // vertices written so far
-    bool so_full = false, raster_on = false;
+    uint32_t cap_off = 0, so_verts[shader::kMaxVertexStreams] = {}; // vertices written so far
+    bool so_full[shader::kMaxVertexStreams] = {}, raster_on = false;
 
     Vec<float> vbuf, scratch, planes;
     uint32_t scratch_used = 0, scratch_cap = 0;
@@ -615,7 +615,7 @@ struct Ctx {
     void patch_prims();
     bool control();
     void geometry(const int32_t* slots, uint32_t n);
-    void emit(bool end);
+    void emit(bool end, uint32_t stream);
     void put_adj(int32_t s);
     void strip_adj(uint32_t i, bool last);
     bool to_layer(uint32_t l);
@@ -629,7 +629,7 @@ struct Ctx {
     void restart();
     void carry();
 
-    bool capture(const int32_t* slots, uint32_t n);
+    bool capture(const int32_t* slots, uint32_t n, uint32_t stream = 0);
     void tri(int32_t i0, int32_t i1, int32_t i2, uint8_t edges = 7, const Vtx* prov = nullptr);
     void line_prim(int32_t i0, int32_t i1);
     void point_prim(int32_t i0);
@@ -996,11 +996,11 @@ bool Ctx::setup(uint8_t* vr, uint64_t vsize, const pipe::State& s, const pipe::D
     raster_on = raster_on && any;
     if (!raster_on && !s.so.nbuf && !prims) return true;
 
-    so_verts = s.so.vertices;
+    for (uint32_t i = 0; i < shader::kMaxVertexStreams; ++i) so_verts[i] = s.so.vertices[i];
     if (!setup_link() || !setup_vertex() || !setup_stage(vm, vsp, 0)) return false;
     if (gsp && !setup_stage(gm, gsp, pipe::kStageGs)) return false;
     if (tep && (!setup_stage(tcm, tcp, pipe::kStageTcs) || !setup_stage(tem, tep, pipe::kStageTes))) return false;
-    gm.set_emit([](void* c, uint32_t, bool end) { static_cast<Ctx*>(c)->emit(end); }, this);
+    gm.set_emit([](void* c, uint32_t, bool end, uint32_t stream) { static_cast<Ctx*>(c)->emit(end, stream); }, this);
     if (fsp) {
         const ip::Info& fi = ip::info(fsp);
         if (!setup_stage(fsm, fsp, 1)) return false;
@@ -1285,7 +1285,7 @@ void Ctx::geometry(const int32_t* slots, uint32_t n) {
     in_gs = false;
 }
 
-void Ctx::emit(bool end) {
+void Ctx::emit(bool end, uint32_t stream) {
     if (end) {
         gn = 0;
         return;
@@ -1297,6 +1297,7 @@ void Ctx::emit(bool end) {
     gnext = (gnext + 1) % kGsRing;
     store_vertex(gm, 0, vtx(s), true);
     vtx(s)->edge = 1;
+    if (stream) return void(capture(&s, 1, stream)); // points that are not rasterized
     if (!gn) stip = 0;
     if (gi.gs_out == shader::GsPrim::kPoints) point_prim(s);
     else if (gi.gs_out == shader::GsPrim::kLines) gn ? line_prim(gb, s) : void();
@@ -1551,19 +1552,25 @@ Vtx* Ctx::lerp_vtx(const Vtx* a, const Vtx* b, float t) {
 
 // edges: bit k set if the edge from vertex k to the next is a polygon boundary edge
 // Writes the vertices of a primitive to the stream buffers if it fits in all of them; false without rasterization
-bool Ctx::capture(const int32_t* slots, uint32_t n) {
+bool Ctx::capture(const int32_t* slots, uint32_t n, uint32_t stream) {
     const pipe::StreamOut& so = st->so;
-    if (prims) ++prims->generated;
-    for (uint32_t b = 0; b < so.nbuf; ++b)
-        so_full |= so.buf[b].mem.vram >= vram_size || so.buf[b].mem.size > vram_size - so.buf[b].mem.vram ||
-                   (uint64_t{so_verts} + n) * so.buf[b].stride > so.buf[b].mem.size;
-    if (!so.nbuf || so_full) return raster_on;
-    if (prims) ++prims->written, prims->vertices += n;
-    for (uint32_t i = 0; i < n; ++i, ++so_verts) {
+    auto* count = prims ? &prims->stream[stream] : nullptr;
+    uint32_t& at = so_verts[stream];
+    bool &full = so_full[stream], any = false;
+    if (count) ++count->generated;
+    for (uint32_t b = 0; b < so.nbuf; ++b) {
+        if (so.buf[b].stream != stream) continue;
+        any = true;
+        full |= so.buf[b].mem.vram >= vram_size || so.buf[b].mem.size > vram_size - so.buf[b].mem.vram ||
+                (uint64_t{at} + n) * so.buf[b].stride > so.buf[b].mem.size;
+    }
+    if (!any || full) return raster_on;
+    if (count) ++count->written, count->vertices += n;
+    for (uint32_t i = 0; i < n; ++i, ++at) {
         const float* src = attr(vtx(slots[i])) + cap_off;
         for (const Capture& c : caps) {
             const pipe::StreamBuffer& b = so.buf[c.d.buffer];
-            __builtin_memcpy(mem_at(vram, b.mem.vram) + uint64_t{so_verts} * b.stride + c.d.offset, src, c.d.count * 4u);
+            if (b.stream == stream) __builtin_memcpy(mem_at(vram, b.mem.vram) + uint64_t{at} * b.stride + c.d.offset, src, c.d.count * 4u);
             src += c.d.count;
         }
     }
@@ -2229,7 +2236,7 @@ void sw_pipe_caps(abi::PipeCaps& c) {
                   abi::kPipeFeat2CullDistance | abi::kPipeFeat2Tessellation | abi::kPipeFeat2FragmentStores | abi::kPipeFeat2VertexStores;
     c.max_patch_vertices = shader::kMaxPatchVertices, c.max_tess_level = shader::kMaxTessLevel;
     c.max_tess_vec4s = 32, c.max_patch_vec4s = 32, c.max_tess_total_vec4s = 1024;
-    c.max_gather_comps = 4;
+    c.max_gather_comps = 4, c.max_vertex_streams = shader::kMaxVertexStreams;
     c.max_gs_vertices = shader::kMaxGsVertices, c.max_gs_vec4s = 4096, c.max_gs_inputs = c.max_gs_outputs = 32;
     c.max_tex_size = c.max_cube_size = kMaxDim, c.max_tex3d_size = 2048, c.max_layers = 2048;
     c.max_fs_units = c.max_vs_units = pipe::kMaxUnits, c.max_targets = pipe::kMaxTargets;

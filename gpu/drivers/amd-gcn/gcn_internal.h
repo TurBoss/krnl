@@ -772,6 +772,7 @@ struct GcnDev {
     uint32_t     vb_hold = 0;      // draws being built: gcn_wait_idle keeps their pool allocations
     bool         tex_2d = true;    // compressed textures in 2D_TILED_THIN1 where radeonsi picks it, else 1D
     bool         upload_gpu = true; // texture uploads and tiled reads on the GPU, else CPU copies and detiling
+    bool         ring_write = true; // pipe_write in ring order (WRITE_DATA, staged CP DMA), else CPU copies after an idle wait
     bool         fast_clear = true; // CMASK fast clears of tiled level 0 (new textures), else clear draws
     bool         cb_eliminate = false; // the next draws run CB_ELIMINATE_FAST_CLEAR
     bool         hiz = true;        // HTILE (HiZ, fast depth clears) on single-sampled depth level 0 (new binds)
@@ -1312,17 +1313,24 @@ constexpr uint8_t kGcnFsStipple = kGcnFsStippleFront | kGcnFsStippleBack;
 constexpr uint8_t kGcnFsPerSample = 1u << 3; // invocations per sample: inputs at their sample (PS_ITER_SAMPLES)
 
 // Stage texture table: T# (8 dwords) and S# (4 dwords) per unit, then the scratch V# (SPI_TMPRING_SIZE ring).
-// 16 units (Vulkan's minimum) keep every table entry below the SI / CIK SMRD offset limit of 256 dwords.
-constexpr uint32_t kGcnTexUnits = 16u;
+// Units 0..15 and the fixed descriptors stay below the SI / CIK SMRD immediate limit of 256 dwords; units 16..31
+// (storage image reads, texel buffers, input attachments beyond 16 samplers) follow the stipple rows and load
+// through an SGPR offset.
+constexpr uint32_t kGcnTexUnits = 32u, kGcnTexUnitsLow = 16u;
 constexpr uint32_t kGcnTexDwords = 12u;
-constexpr uint32_t kGcnScratchDescDw = kGcnTexUnits * kGcnTexDwords;
+constexpr uint32_t kGcnScratchDescDw = kGcnTexUnitsLow * kGcnTexDwords;
 // Stage texture table after the scratch V#: the stipple V#, the V#s of the graphics stage's read-only storage
 // buffers, then the 32 stipple rows, row r for pixel rows y % 32 == r with bit i for x % 32 == i (gcn_pipe.cc
 // orients them)
 constexpr uint32_t kGcnStippleDescDw = kGcnScratchDescDw + 4u;
 constexpr uint32_t kGcnGfxSbufs = 8u, kGcnGfxSbufDescDw = kGcnStippleDescDw + 4u;
 constexpr uint32_t kGcnStippleRowsDw = kGcnGfxSbufDescDw + kGcnGfxSbufs * 4u;
-constexpr uint32_t kGcnTexTableDw = kGcnStippleRowsDw + 32u;
+constexpr uint32_t kGcnTexHighDw = kGcnStippleRowsDw + 32u;
+constexpr uint32_t kGcnTexTableDw = kGcnTexHighDw + (kGcnTexUnits - kGcnTexUnitsLow) * kGcnTexDwords;
+// Dword offset of unit u's T# in the stage texture table
+constexpr uint32_t gcn_tex_dw(uint32_t u) {
+    return u < kGcnTexUnitsLow ? u * kGcnTexDwords : kGcnTexHighDw + (u - kGcnTexUnitsLow) * kGcnTexDwords;
+}
 static_assert(kGcnStippleRowsDw <= 256u, "SMRD dword offsets of the texture table");
 // CS user SGPRs: s[0:1] texture table, s[2:3] constant buffer table, s[4:5] storage buffer V#s, s[6:7] workgroup
 // counts, s[8:9] storage image table; the system SGPRs TGID X, Y, Z and the scratch wave offset follow
