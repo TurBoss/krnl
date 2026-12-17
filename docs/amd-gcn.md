@@ -358,7 +358,8 @@ verified.
   first. The letters are D draw, C clear, W write, Y copy, T/R texture write/read, B blit,
   G blit region, X dispatch, and i idle fence. draw= describes the last draw: primitive, count,
   indexed, instances; colour 0 and depth format:size; VS and FS VGPRs/SGPRs/scratch/params; and
-  the fragment textures unit:format:size:target:levels:layout:pitch.
+  the fragment textures unit:format:size:target:levels:layout:pitch@VRAM KiB+bytes. tex= then
+  gives the raw fragment T# and S# dwords of units 0 and 1.
 - **Display:** scanout=<offset in VRAM, decimal>:<GRPH_PITCH>:<GRPH_CONTROL>:<GRPH_UPDATE>:<X
   end>x<Y end>, and cursor=<offset>:<CUR_CONTROL>:<CUR_POSITION>:<CUR_SIZE>. Both are read back
   from the DCE registers. A flip with vsync waits until GRPH_SURFACE_UPDATE_PENDING (bit 2) clears.

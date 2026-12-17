@@ -1561,6 +1561,7 @@ uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t m
                                  (d->gen == GcnGen::kVi ? 1u << 31 : 0u));
         sm[3] = 0u;
     }
+    if (stg == 1u) for (uint32_t i = 0u; i < 24u; ++i) d->dbg_tex[i] = ttab[i]; // T# and S# of units 0, 1 for ctl
     return ttab_mc;
 }
 
@@ -1781,6 +1782,7 @@ void describe_draw(GcnDev* d, const P::State& st, const P::Draw& dr, const GcnPi
         if (!(fs->tex_mask >> u & 1u) || !tb.bound()) continue;
         num(",t", u), num(":", static_cast<uint32_t>(tb.tex.fmt)), num(":", tb.tex.width), num("x", tb.tex.height);
         num(":", static_cast<uint32_t>(tb.tex.target)), num(":", tb.tex.levels), num(":", tb.tex.driver_layout), num(":", tb.tex.pitch);
+        num("@", static_cast<uint32_t>(tb.tex.mem.vram >> 10)), num("k+", static_cast<uint32_t>(tb.tex.mem.size));
     }
     b[p] = 0;
 }

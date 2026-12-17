@@ -740,7 +740,8 @@ struct GcnDev {
         uint32_t grbm = 0, grbm2 = 0, cp_stat = 0, sh = 0, rptr = 0, wptr = 0, pkt = 0, done = 0, wait = 0;
         char where = 0; // s: ring space, i: idle fence
         char ops[32] = {};  // GcnDev::ops then, oldest first from nops
-        char draw[192] = {}; // GcnDev::dbg_last then
+        char draw[256] = {}; // GcnDev::dbg_last then
+        uint32_t tex[24] = {}; // GcnDev::dbg_tex then
         uint32_t nops = 0;
     } lost;
     bool         ring_ready = false;
@@ -819,7 +820,8 @@ struct GcnDev {
     uint32_t     scratch_cap = 0u; // debug (set scratch_waves N in /dev/fb0/ctl): at most N waves, 0 = computed
     bool         scratch_even = false; // debug (set scratch_even 1): WAVESIZE without the odd extra KiB
     bool         dbg_sync = false; // debug (set sync 1): wait for the GPU after every draw
-    char         dbg_last[192] = {}; // the last draw's state, shown with lost=
+    char         dbg_last[256] = {}; // the last draw's state, shown with lost=
+    uint32_t     dbg_tex[24] = {};   // the FS T# and S# of units 0 and 1 then
     // Query slots (gcn_pipe.cc): pages, free slots, those of destroyed queries the GPU may still write, the next fence
     gpu::Vec<uint64_t>  qfree;
     gpu::Vec<uint64_t>  qpages; // VRAM pages of the slots
