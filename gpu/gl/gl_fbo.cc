@@ -1361,8 +1361,7 @@ static abi::PipeFmt float_bits(abi::PipeFmt f) {
     using F = abi::PipeFmt;
     const F b = f == F::kR16Float ? F::kR16Uint : f == F::kR16G16Float ? F::kR16G16Uint : f == F::kR16G16B16A16Float ? F::kR16G16B16A16Uint
               : f == F::kR32Float ? F::kR32Uint : f == F::kR32G32Float ? F::kR32G32Uint : f == F::kR32G32B32A32Float ? F::kR32G32B32A32Uint : F::kNone;
-    constexpr uint32_t need = abi::kFmtCapTexture | abi::kFmtCapRender;
-    return b != F::kNone && (glsl_fmt_caps(b, 0u) & need) == need ? b : F::kNone;
+    return b != F::kNone && (glsl_fmt_caps(b, 0u) & abi::kFmtCapRender) ? b : F::kNone; // all of these are textures
 }
 
 // Rectangle of one image of a texture level into client memory with the pack pixel store state (GL 2.1 section 6.1.4).
