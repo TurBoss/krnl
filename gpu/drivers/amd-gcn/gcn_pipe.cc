@@ -2467,9 +2467,12 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     if (!code_resident(d, set, 4u)) return no(d, "shader pool full");
 
     // Flush CB+DB only when switching render targets or sampling a previously rendered target (RTT)
-    uint64_t cur_cb[kPipeMaxTargets];
-    for (uint32_t i = 0u; i < kPipeMaxTargets; ++i) cur_cb[i] = i < st.ncolor && st.color[i].valid() ? st.color[i].mem.vram : ~0ULL;
-    const uint64_t cur_zs = st.zs.valid() ? st.zs.mem.vram : ~0ULL;
+    uint64_t cur_cb[kPipeMaxTargets], cur_cb_bytes[kPipeMaxTargets];
+    for (uint32_t i = 0u; i < kPipeMaxTargets; ++i) {
+        const bool on = i < st.ncolor && st.color[i].valid();
+        cur_cb[i] = on ? st.color[i].mem.vram : ~0ULL, cur_cb_bytes[i] = on ? st.color[i].mem.size : 0u;
+    }
+    const uint64_t cur_zs = st.zs.valid() ? st.zs.mem.vram : ~0ULL, cur_zs_bytes = st.zs.valid() ? st.zs.mem.size : 0u;
     bool need_rt_flush = false;
     if (d->pipe_cb_dirty) {
         if (__builtin_memcmp(cur_cb, d->last_pipe_cb_vram, sizeof(cur_cb)) || cur_zs != d->last_pipe_zs_vram) {
@@ -2479,11 +2482,11 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
                 for (uint32_t u = 0u; u < kPipeMaxUnits; ++u) {
                     if (!((mask >> u) & 1u)) continue;
                     const P::TexBinding& tb = st.tex[stg][u];
-                    // the target may be a level or layer inside the texture
-                    const uint64_t b = tb.tex.mem.vram;
-                    auto in = [&](uint64_t v) { return v == b || (v > b && v - b < tb.tex.mem.size); };
-                    bool own = in(d->last_pipe_zs_vram);
-                    for (const uint64_t cb : d->last_pipe_cb_vram) own = own || in(cb);
+                    // the target may be a level or layer inside the texture, the texture a view inside the target
+                    const uint64_t b = tb.tex.mem.vram, e = b + (tb.tex.mem.size ? tb.tex.mem.size : 1u);
+                    auto in = [&](uint64_t v, uint64_t n) { return v != ~0ULL && v < e && b < v + (n ? n : 1u); };
+                    bool own = in(d->last_pipe_zs_vram, d->last_pipe_zs_bytes);
+                    for (uint32_t i = 0u; i < kPipeMaxTargets; ++i) own = own || in(d->last_pipe_cb_vram[i], d->last_pipe_cb_bytes[i]);
                     if (tb.bound() && own) {
                         need_rt_flush = true;
                         return;
@@ -3101,7 +3104,8 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     d->pipe_active = true;
     d->pipe_cb_dirty = true;
     __builtin_memcpy(d->last_pipe_cb_vram, cur_cb, sizeof(cur_cb));
-    d->last_pipe_zs_vram = cur_zs;
+    __builtin_memcpy(d->last_pipe_cb_bytes, cur_cb_bytes, sizeof(cur_cb_bytes));
+    d->last_pipe_zs_vram = cur_zs, d->last_pipe_zs_bytes = cur_zs_bytes;
     gcn_invalidate_cache(d);
     if (d->dbg_sync) gcn_wait_idle(self);
     return true;

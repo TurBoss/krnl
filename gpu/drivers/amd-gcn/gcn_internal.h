@@ -853,8 +853,9 @@ struct GcnDev {
     bool         pipe_active = false;
     bool         pipe_cb_dirty = false;
     bool         sh_ic_dirty = true;
-    uint64_t     last_pipe_cb_vram[gpu::pipe::kMaxTargets] = {};
-    uint64_t     last_pipe_zs_vram = ~0ULL;
+    // memory of the last draw's colour targets and depth target (offset, bytes; ~0 offset when unbound)
+    uint64_t     last_pipe_cb_vram[gpu::pipe::kMaxTargets] = {}, last_pipe_cb_bytes[gpu::pipe::kMaxTargets] = {};
+    uint64_t     last_pipe_zs_vram = ~0ULL, last_pipe_zs_bytes = 0u;
     GcnMsaaRegs  msaa; // multisampling registers as last written
     GcnPipeShader*      meta_sh[kGcnMetaShaders] = {}; // built on first use
     gpu::pipe::State*   meta_st = nullptr;              // state of internal rectangle draws
