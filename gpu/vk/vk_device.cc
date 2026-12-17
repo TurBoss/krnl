@@ -491,7 +491,9 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice physicalDevice, c
     d->queue.dev = d;
     d->ext_swapchain = sc;
     if (ci->pEnabledFeatures) d->features = *ci->pEnabledFeatures;
-    if (!losses_read(d->cs)) return destroy(a, d), VK_ERROR_DEVICE_LOST;
+    // a gpu-srv client of its own: objects, state and losses are not shared with other devices
+    if (!(d->file = drm_file_open())) return destroy(a, d), VK_ERROR_INITIALIZATION_FAILED;
+    if (!losses_read(*d)) return drm_file_close(d->file), destroy(a, d), VK_ERROR_DEVICE_LOST;
     *pDevice = d;
     return VK_SUCCESS;
 }
@@ -505,6 +507,7 @@ VKAPI_ATTR void VKAPI_CALL vkDestroyDevice(VkDevice device, const VkAllocationCa
         cs_flush(*device);
         gem_close(*device, device->scratch);
     }
+    drm_file_close(device->file); // gpu-srv frees what the application left
     destroy(pick(device, pAllocator), device);
 }
 

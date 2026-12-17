@@ -6,6 +6,7 @@
 #include "core/util/sw_fmt.h"
 #include "core/util/bc.h"
 #include "core/util/bptc.h"
+#include "core/util/etc2.h"
 
 namespace gpu::sw {
 namespace {
@@ -168,6 +169,17 @@ template <PipeFmt F> void fetch_texel(const TexUnit& u, const TexLevel& lv, uint
             uint16_t h[3];
             bptc::decode6(b, i, F == PipeFmt::kBc6hSfloat, h);
             o[0] = h2f(h[0]), o[1] = h2f(h[1]), o[2] = h2f(h[2]), o[3] = 1.0f;
+        } else if constexpr (bc::is_eac(F)) {
+            const etc2::Eac e = bc::eac_signed(F) ? etc2::Eac::kR11Signed : etc2::Eac::kR11;
+            const float max = bc::eac_signed(F) ? 1023.0f : 2047.0f;
+            o[0] = static_cast<float>(etc2::eac_texel(e, b, i)) / max, o[2] = 0.0f, o[3] = 1.0f;
+            o[1] = bc::block_bytes(F) == 16u ? static_cast<float>(etc2::eac_texel(e, b + 8, i)) / max : 0.0f;
+        } else if constexpr (bc::is_etc2(F)) {
+            constexpr bool kAlpha = F == PipeFmt::kEtc2Rgba8Unorm;
+            uint8_t t[4] = {0, 0, 0, 255};
+            etc2::decode_rgb(kAlpha ? b + 8 : b, F == PipeFmt::kEtc2Rgb8A1Unorm, t, i, i + 1);
+            if (kAlpha) t[3] = static_cast<uint8_t>(etc2::eac_texel(etc2::Eac::kAlpha, b, i));
+            for (int k = 0; k < 4; ++k) o[k] = un8(t[k]);
         } else if constexpr (F == PipeFmt::kBc7Unorm) {
             uint8_t t[4];
             bptc::decode7(b, i, t);
@@ -359,6 +371,8 @@ bool select_fns(PipeFmt f, FmtFns& o) {
         SW_TEX_FMT(kBc2Unorm) SW_TEX_FMT(kBc3Unorm) SW_TEX_FMT(kBc1Srgb) SW_TEX_FMT(kBc2Srgb) SW_TEX_FMT(kBc3Srgb) SW_TEX_FMT(kBc4Unorm)
         SW_TEX_FMT(kBc4Snorm) SW_TEX_FMT(kBc5Unorm) SW_TEX_FMT(kBc5Snorm) SW_TEX_FMT(kBc6hUfloat) SW_TEX_FMT(kBc6hSfloat)
         SW_TEX_FMT(kBc7Unorm) SW_TEX_FMT(kBc7Srgb)
+        SW_TEX_FMT(kEtc2Rgb8Unorm) SW_TEX_FMT(kEtc2Rgb8Srgb) SW_TEX_FMT(kEtc2Rgb8A1Unorm) SW_TEX_FMT(kEtc2Rgb8A1Srgb) SW_TEX_FMT(kEtc2Rgba8Unorm)
+        SW_TEX_FMT(kEtc2Rgba8Srgb) SW_TEX_FMT(kEacR11Unorm) SW_TEX_FMT(kEacR11Snorm) SW_TEX_FMT(kEacRg11Unorm) SW_TEX_FMT(kEacRg11Snorm)
 #undef SW_TEX_FMT
     default: return false;
     }

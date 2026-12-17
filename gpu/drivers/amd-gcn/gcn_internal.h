@@ -850,7 +850,7 @@ struct GcnDev {
     bool         pipe_active = false;
     bool         pipe_cb_dirty = false;
     bool         sh_ic_dirty = true;
-    uint64_t     last_pipe_cb_vram = ~0ULL;
+    uint64_t     last_pipe_cb_vram[gpu::pipe::kMaxTargets] = {};
     uint64_t     last_pipe_zs_vram = ~0ULL;
     GcnMsaaRegs  msaa; // multisampling registers as last written
     GcnPipeShader*      meta_sh[kGcnMetaShaders] = {}; // built on first use

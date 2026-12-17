@@ -1389,7 +1389,7 @@ $(USER_DIR)/gpu_ir_tgsi.o: gpu/core/ir/emit_tgsi.cc gpu/core/ir/ir.h gpu/core/st
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/gpu_bc.o: gpu/core/util/bc.cc gpu/core/util/bc.h gpu/core/util/bptc.h gpu/core/util/bptc_encode.h $(ABI_HDRS)
+$(USER_DIR)/gpu_bc.o: gpu/core/util/bc.cc gpu/core/util/bc.h gpu/core/util/etc2.h gpu/core/util/bptc.h gpu/core/util/bptc_encode.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 

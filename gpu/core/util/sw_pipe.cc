@@ -82,7 +82,7 @@ struct VsOut {
     uint32_t dst[4]; // attribute offsets per component (kNone = unused)
 };
 
-enum : uint8_t { kFsVary, kFsFlat, kFsFragCoord, kFsFrontFace, kFsPointCoord, kFsPrimId, kFsLayer, kFsView, kFsSamplePos, kFsConst };
+enum : uint8_t { kFsVary, kFsFlat, kFsFragCoord, kFsFrontFace, kFsPointCoord, kFsPrimId, kFsLayer, kFsView, kFsSamplePos, kFsHelper, kFsConst };
 struct FsIn {
     uint32_t reg;
     uint8_t kind;
@@ -791,6 +791,7 @@ bool Ctx::setup_link() {
             else if (io.sem == Sem::kLayer) in.kind = kFsLayer;
             else if (io.sem == Sem::kViewport) in.kind = kFsView;
             else if (io.sem == Sem::kSamplePos) in.kind = kFsSamplePos;
+            else if (io.sem == Sem::kHelper) in.kind = kFsHelper;
             else if (vs_find(io.sem, io.index) != kNone) {
                 const bool flat = io.interp == Interp::kFlat || io.sem == Sem::kPrimitiveId || (io.sem == Sem::kColor && (s.rs.flags & abi::kPipeRsFlatShade));
                 const uint32_t g = flat ? 2 : io.interp == Interp::kNoPerspective ? 1 : 0;
@@ -999,7 +1000,9 @@ bool Ctx::setup(uint8_t* vr, uint64_t vsize, const pipe::State& s, const pipe::D
     lastp = gsp ? gsp : tep ? tep : vsp;
     if (fsp && ip::info(fsp).stage != shader::Stage::kFragment) return false;
     raster_on = setup_targets() && !(s.rs.flags & abi::kPipeRsDiscard);
-    if (!raster_on && !s.so.nbuf && !prims) return true; // nothing observable to draw
+    const bool stores = !sample && (ip::info(vsp).stores || (gsp && ip::info(gsp).stores) || (tep && (ip::info(tcp).stores || ip::info(tep).stores)));
+    const bool visible = s.so.nbuf || prims || stores; // without rasterization
+    if (!raster_on && !visible) return true;
 
     const pipe::Raster& rs = s.rs;
     ncd = static_cast<uint32_t>(__builtin_popcount(rs.clip_mask));
@@ -1017,7 +1020,7 @@ bool Ctx::setup(uint8_t* vr, uint64_t vsize, const pipe::State& s, const pipe::D
     bool any = false;
     for (uint32_t i = 0; i < s.views; ++i) setup_view(pipe::view(s, i), views[i]), any |= views[i].on;
     raster_on = raster_on && any;
-    if (!raster_on && !s.so.nbuf && !prims) return true;
+    if (!raster_on && !visible) return true;
 
     for (uint32_t i = 0; i < shader::kMaxVertexStreams; ++i) so_verts[i] = s.so.vertices[i];
     if (!setup_link() || !setup_vertex() || !setup_stage(vm, vsp, 0)) return false;
@@ -2109,6 +2112,10 @@ void Ctx::flush(const Tri& t, const Setup& s) {
                 r[g].v[2][l] = u(frags.z[g][l]), r[g].v[3][l] = u(wi[g][l]);
             }
             break;
+        case kFsHelper:
+            for (uint32_t k = 0; k < n * ip::kLanes; ++k)
+                for (auto& c : r[k / ip::kLanes].v) c[k % ip::kLanes] = live >> k & 1 ? 0u : ~0u;
+            break;
         case kFsPointCoord:
             for (uint32_t k = 0; k < n * ip::kLanes; ++k) {
                 const uint32_t g = k / ip::kLanes, l = k % ip::kLanes;
@@ -2278,8 +2285,10 @@ void sw_pipe_caps(abi::PipeCaps& c) {
                  abi::kPipeFeatCubeFaces | abi::kPipeFeatCompute | abi::kPipeFeatGeometry | abi::kPipeFeatTexOffset |
                  abi::kPipeFeatDualSrc;
     c.features2 = abi::kPipeFeat2SampleShading | abi::kPipeFeat2MultiViewport | abi::kPipeFeat2VertexLayer |
-                  abi::kPipeFeat2TexBptc | abi::kPipeFeat2EmptySamples | abi::kPipeFeat2MirrorClamp |
+                  abi::kPipeFeat2TexBptc | abi::kPipeFeat2TexEtc2 | abi::kPipeFeat2EmptySamples | abi::kPipeFeat2MirrorClamp |
                   abi::kPipeFeat2CullDistance | abi::kPipeFeat2Tessellation | abi::kPipeFeat2FragmentStores | abi::kPipeFeat2VertexStores |
+                  abi::kPipeFeat2ShaderPrecision | abi::kPipeFeat2GroupVote | abi::kPipeFeat2FineDerivatives |
+                  abi::kPipeFeat2TargetReads | abi::kPipeFeat2HelperInput | abi::kPipeFeat2FloatExchange |
                   abi::kPipeFeat2PipelineStats | abi::kPipeFeat2DepthBounds;
     c.max_patch_vertices = shader::kMaxPatchVertices, c.max_tess_level = shader::kMaxTessLevel;
     c.max_tess_vec4s = 32, c.max_patch_vec4s = 32, c.max_tess_total_vec4s = 1024;
