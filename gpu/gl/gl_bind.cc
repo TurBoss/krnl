@@ -82,7 +82,7 @@ bool vertex_indexed(GLenum target, GLuint index, GLint64& v) {
     if (target != GL_VERTEX_BINDING_DIVISOR && target != GL_VERTEX_BINDING_OFFSET && target != GL_VERTEX_BINDING_STRIDE &&
         target != GL_VERTEX_BINDING_BUFFER)
         return false;
-    if (!ctx().glsl) return false;
+    if (!has_glsl(ctx())) return false;
     if (index >= kMaxAttribs) return set_err(GL_INVALID_VALUE), true;
     vertex_binding_get(ctx().attribs[index].bind, target, v);
     return true;

@@ -7,6 +7,7 @@
 #include "drivers/fb_drv.h"
 #include "drivers/intel-xe/mmio.h"
 #include "core/util/range_heap.h"
+#include "core/util/wait.h"
 #include "core/vec.h"
 #include "abi/syscall.h"
 
@@ -95,33 +96,10 @@ struct Device {
     }
     // Polls (rd(reg) & mask) == val; spins, then yields between polls, then sleeps scheduler ticks.
     bool wait(uint32_t reg, uint32_t mask, uint32_t val, uint32_t timeout_us) const;
-    template <class Cond> bool wait_for(Cond&& cond, uint32_t timeout_us) const {
-        for (uint32_t i = 0; i < kSpinPolls; ++i)
-            if (cond()) return true;
-        // Sleeps last a whole scheduler tick, so waits of a frame or less only yield
-        const uint32_t budget = timeout_us < kYieldUs ? timeout_us : kYieldUs;
-        uint64_t t0 = 0;
-        for (uint32_t i = 1;; ++i) {
-            sys.yield();
-            if (cond()) return true;
-            if (i % kClockPolls) continue;
-            const uint64_t t = sys.now_us();
-            if (!t0) t0 = t;
-            if (t - t0 >= budget || (!t && i >= kYieldPolls)) break;
-        }
-        for (uint32_t ms = (timeout_us - budget + 999) / 1000; ms;) {
-            const uint32_t n = ms < kSleepMs ? ms : kSleepMs;
-            sys.sleep_ms(n);
-            if (cond()) return true;
-            ms -= n;
-        }
-        return cond();
-    }
+    template <class Cond> bool wait_for(Cond&& cond, uint32_t timeout_us) const { return gpu::wait_for(sys, cond, timeout_us); }
     void delay_us(uint32_t us) const { sys.sleep_ms((us + 999) / 1000); }
     void log(const char* a, uint64_t v = ~0ull, const char* b = nullptr, uint64_t w = ~0ull) const;
     bool fail(const char* why);
-
-    static constexpr uint32_t kSpinPolls = 64, kClockPolls = 128, kYieldPolls = 4096, kYieldUs = 20000, kSleepMs = 10;
 };
 
 // uncore.cc

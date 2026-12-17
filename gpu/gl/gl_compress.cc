@@ -126,7 +126,7 @@ void define(GlTexture& t, uint32_t k, uint32_t level, uint32_t face, GLenum ifmt
     if (level == 0u) {
         t.base_fmt = base_internal_format(static_cast<GLint>(ifmt)), t.ifmt = ifmt;
         if (face < kCubeFaces) t.face_ifmt[face] = ifmt;
-        if (k == kTgt2D && !tex_gem_alloc(t, w, h, 0u)) return mem_drop(blk);
+        if (k == kTgt2D && old_3d(g) && !tex_gem_alloc(t, w, h, 0u)) return mem_drop(blk);
     }
     if (face < kCubeFaces) t.face_defined[face] &= ~(1u << level), cube_update(t);
     else t.pipe_defined &= ~(1u << level);
@@ -149,15 +149,14 @@ void comp_clamp(DynArray<uint32_t>& px) {
     }
 }
 
-// After images changed: the fixed-function copy where it is sampled, automatic mipmaps, dependent state
+// After images changed: the plain BO of the triangle commands, automatic mipmaps, dependent state
 void changed(GlTexture& t, uint32_t k, uint32_t level, uint32_t face) {
     GlContext& g = ctx();
     state_changed(kSgTexObj);
-    if (k == kTgt2D && tex_gem_defined(t)) {
+    if (k == kTgt2D && t.gem_handle) {
         const GlCompImage* im = comp_find(t, level, face);
         DynArray<uint32_t> px{};
-        if (tex_pipe_primary(t)) t.gem_stale = true;
-        else if (im && comp_decode(*im, 0u, 0u, im->w, im->h, px)) {
+        if (im && comp_decode(*im, 0u, 0u, im->w, im->h, px)) {
             if (gpu::bc::is_signed(im->fmt)) comp_clamp(px);
             with_packed_transfer([&] { tex_gem_write(t, level, 0u, 0u, im->w, im->h, GL_BGRA, GL_UNSIGNED_BYTE, px.data); });
         }
@@ -194,13 +193,14 @@ bool block_rect(const GlCompImage& im, GLint x, GLint y, GLsizei w, GLsizei h) {
 
 } // namespace
 
+bool s3tc_ok() { return has_glsl(ctx()) || (hw_fixed(ctx()) && (ctx().pipe_caps.features & abi::kPipeFeatTexCompressed)); }
 bool bptc_ok() { return ctx().glsl && integer_ok() && (ctx().pipe_caps.features2 & abi::kPipeFeat2TexBptc); }
 bool comp_sliced(uint32_t k, GLint ifmt) { return tgt_depth_layers(k) || (k == kTgt3D && comp_fmt(ifmt) >= PipeFmt::kBc6hUfloat); }
 
 bool rgtc_ok() { return ctx().glsl && (ctx().pipe_caps.features & abi::kPipeFeatTexRgtc); }
 
 abi::PipeFmt comp_fmt(GLint ifmt) {
-    if (!ctx().glsl) return PipeFmt::kNone;
+    if (!s3tc_ok()) return PipeFmt::kNone;
     switch (ifmt) {
     case GL_COMPRESSED_RED_RGTC1: return rgtc_ok() ? PipeFmt::kBc4Unorm : PipeFmt::kNone;
     case GL_COMPRESSED_SIGNED_RED_RGTC1: return rgtc_ok() ? PipeFmt::kBc4Snorm : PipeFmt::kNone;
@@ -221,7 +221,7 @@ abi::PipeFmt comp_fmt(GLint ifmt) {
 }
 
 uint32_t comp_query_formats(GLint* out) {
-    if (!ctx().glsl) return 0u;
+    if (!s3tc_ok()) return 0u;
     uint32_t n = 0;
     for (GLenum f : kQueryFormats) {
         if (out) out[n] = static_cast<GLint>(f);
@@ -443,7 +443,7 @@ void comp_gen_mips(GlTexture& t) {
         }
         px.release(), one.release();
     }
-    if (k == kTgt2D) t.gem_stale = tex_pipe_primary(t);
+    if (k == kTgt2D) t.gem_stale = false;
 }
 
 } // namespace glint

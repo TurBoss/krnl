@@ -12,8 +12,8 @@ namespace fb::xe {
 
 namespace {
 
-// BCS0 at BLT_RING_BASE 0x22000 (L/gt/intel_engine_regs.h, L/i915_reg.h:262); BLIT_CCTL and GEN12_BLT_TLB_INV_CR.
-constexpr uint32_t kBase = 0x22000, kBlitCctl = kBase + 0x204, kBltTlbInv = 0xcee4;
+// BCS0 (L/gt/intel_engine_regs.h): BLIT_CCTL and GEN12_BLT_TLB_INV_CR.
+constexpr uint32_t kBase = kBcsBase, kBlitCctl = kBase + 0x204, kBltTlbInv = 0xcee4;
 constexpr uint32_t kXyColorBlt = 2u << 29 | 0x50u << 22 | 3u << 20 | (7 - 2); // BLT_WRITE_RGBA
 constexpr uint32_t kXyFastCopyBlt = 2u << 29 | 0x42u << 22 | (10 - 2);
 // Gfx12 commands with a depth field for 8 and 16 bpp (Mesa gen120.xml, blorp_xy_block_copy_blt, isl blitter MOCS 1)

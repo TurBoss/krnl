@@ -44,8 +44,21 @@ makes framebuffers with the format incomplete. Vulkan's format properties follow
 `kFmtCapTexture` for `kS8Uint`, formats with depth and stencil have no `VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT`, because
 views may select either aspect; D16, X8_D24 and D32 stay sampled.
 
-Persistent maps (ARB_buffer_storage) are memory of the program. libGL compares it with the last state before each draw
-and sends what changed. Writes of the GPU are visible after a fence or glFinish.
+Buffer objects exist twice, in the program and on the GPU. libGL keeps the ranges that changed (`gpu/gl/gl_spans.h`) and
+sends them with the next command that reads the buffer. Persistent maps (ARB_buffer_storage) are memory of the program.
+libGL compares it with the last state before each draw and sends what changed. Writes of the GPU are visible after a
+fence or glFinish.
+
+### Vulkan submissions
+
+libvk records commands and sends them with vkQueueSubmit, which does not wait for the GPU:
+
+- Each submission ends with a fence query of the server. A submission with vkCmdWaitEvents is cut there; what follows is
+  sent when the host sets the event.
+- When the fence passes, libvk reads results back and then signals the VkFence, in the order of the submissions.
+- Mapped memory is memory of the program. `Memory::known` is what the GPU buffer holds. A submission sends the bytes that
+  the host changed, reading back takes only the bytes that the GPU changed, so both may write into the same memory object.
+- A command the server refuses makes the call return `VK_ERROR_UNKNOWN`, the device stays usable.
 
 ## Commands
 
@@ -67,6 +80,45 @@ and the polygon and line stipple are in the raster state and `kPipeSetStipple`.
 
 Vertex attributes have fixed locations (`kFixed*`): position, normal, colour, secondary colour, fog coordinate, texture
 coordinates from 8 on. Cards with shaders never see this state, libGL generates their shaders from it as before.
+
+## libGL
+
+| Device | State and vertices | Textures |
+|---|---|---|
+| cards with shaders | generated shaders, or the program of the client | pipe |
+| fixed-function cards with the pipe | fixed-function state (`gl/gl_fixed.cc`) and the buffers | pipe |
+| cards with the triangle commands only, software displays | vertex work in libGL, triangle commands | plain buffers, and a copy for the pipe |
+
+`old_3d()` tells the last row, `hw_fixed()` the one before, `has_glsl()` whether there are shaders. Software displays stay
+there for speed until step 5 is decided:
+
+| QEMU with KVM, 1280x800, three runs each | triangle commands | software pipe |
+|---|---|---|
+| glgears | 612 to 630 fps | 376 to 393 fps (159 before spans and vectors) |
+| glgears --stress 4 | 297 to 305 fps | 201 to 207 fps (112 before) |
+| gldemo 200, GLSL in both cases | | 0.8 s (1.5 s before) |
+
+The two do not draw the same: the triangle commands have 16 bits of depth, no stencil, colours without perspective and
+texture coordinates that are exact every 16 pixels only.
+
+On fixed-function cards:
+
+- Textures are stored as the RGBA of their base format, in 16 bits where the internal format allows it. Sizes other than
+  powers of two are an error where the card cannot sample them.
+- Materials that change between glBegin and glEnd are vertex attributes (`kPipeMatVertex`).
+- Colour images of glDrawPixels are a texture while texturing is off. Other images and bitmaps are rectangles of equal
+  neighbours in a row.
+- A window draw to the front and back buffer runs twice, as the cards have one colour target.
+- `PipeCaps::target_align` is the granularity of the width of render targets. Renderbuffers get columns beside the image, a
+  texture of another width is rendered through a copy.
+
+## Software pipe
+
+`raster()` walks rows of 2x2 quads between the edges of a triangle. `quad()` does the early tests and collects quads of the
+same triangle, `flush()` interpolates and shades up to `kGroups` of them in one run of the interpreter, `output()` does
+the late tests and writes. A fragment program that only copies inputs is not interpreted. Constant inputs are set once
+per triangle. Vectors are those of the compiler (`core/shader/vec.h`), so 32-bit and big-endian targets build the same
+code, and the result does not depend on how many quads run together.
 
 ## Shared T&L layer (`gpu/drivers/common/`)
 
@@ -137,18 +189,30 @@ instructions). They are not corrected, as step 5 removes them.
 
 | Drivers | Change |
 |---|---|
-| matrox-mga, ati-radeon, intel-i915, amd-r300, amd-r600, intel-i965 | old hooks become the one draw function |
+| matrox-mga, ati-radeon, intel-i915 | old hooks become the one draw function |
+| amd-r300, amd-r600, intel-i965 | old hooks are replaced by the pipe |
 | nv-tesla, nv-fermi, amd-gcn, virtio-gpu | old hooks are removed, they have the pipe |
 | intel-xe, intel-gen6 | none |
 
-amd-r300, amd-r600 and intel-i965 have programmable hardware and can get shaders later.
+amd-r300, amd-r600 and intel-i965 have programmable hardware and get the pipe like the other cards with shaders. None of
+them compiles the shader IR today. Their drivers translate fragment programs line by line from TGSI text, without flow
+control, and have no vertex shaders. What is missing, with rough sizes in lines of code:
+
+| Driver | Shader compiler | Pipe hooks and state | Note |
+|---|---|---|---|
+| amd-r300 | vertex and fragment programs, two fragment instruction sets (R300, R500): 3000 | 2500 | no integers, flow control on R500 only |
+| amd-r600 | VLIW5 instruction groups, clauses, control flow stack, register allocation: 3500 | 3000 | no code generator of another driver fits; instruction encoding is there |
+| intel-i965 | `intel-xe/eu` encodes Gfx4 and Gfx4.5, but selects no code for them: 1000 for messages, payloads and flow control, and 1000 for the programs that set up, clip and split primitives | 2000 with ring and memory | `intel-common` starts at Gen6; the simulator of the shader tests can be extended |
+
+The sizes are estimates from nv-tesla and amd-gcn (compilers of 2700 and 3300 lines, 3300 and 2800 for the hooks).
 
 ## Steps
 
 1. [x] State commands, caps, T&L layer with host tests against the software pipe
-2. [x] matrox-mga, host-tested only; the old hooks stay until step 5
-3. [ ] libGL sends the fixed-function state, its CPU vertex path and the second copy of textures are removed
-4. [ ] The other fixed-function drivers: ati-radeon and intel-i915 done, host-tested only
+2. [x] matrox-mga, host-tested only, without the old hooks
+3. [x] libGL sends the fixed-function state. Its CPU vertex path and the second copy of textures are left for the devices
+   of steps 4 and 5, see the table in libGL above
+4. [ ] The other drivers: ati-radeon and intel-i915 done, host-tested only; amd-r300, amd-r600 and intel-i965 need a compiler
 5. [ ] tri3d uses OpenGL; old commands, hooks and their handling in gpu-srv and the pipe drivers are removed
 
 Before and after: Quake timedemo on every card at hand, gltest, glsuite.
@@ -173,6 +237,8 @@ without them returns `QueryState::kLost` for a query; its clients then see "unkn
 
 ## Tests
 
+- `gl_glsl_test` (not in the repository) draws the GL tests on the software pipe, on the fixed-function level with the T&L
+  layer, and random GL 1.x scenes on both.
 - `glsuite` (`user/glsuite/gl4.cc`): pixels of the OpenGL 4 extensions that the driver has.
 - `gpu/gpu-srv/test/run_work_log.sh`: who is told what after a reset.
 - `gpu/gpu-srv/test/run_fixed.sh`: server and T&L layer. Vertices against the GL 2.1 formulas in double precision,

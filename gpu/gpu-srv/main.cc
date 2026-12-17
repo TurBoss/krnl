@@ -892,7 +892,7 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
         } else if (op == abi::GpuCmdOp::k3dClear && words >= 3u) {
             gpusrv::BoView dst;
             if (gpusrv::bo_view(dev, arg(1), cctx.client_pid, dst)) {
-                gpusrv::fill_2d(dev, dst, 0u, 0u, dst.width, dst.height, arg(2));
+                gpusrv::clear_2d(dev, dst, arg(2));
             }
         } else if (op == abi::GpuCmdOp::k3dSetState && words >= 3u) {
             cctx.zbuf_handle = arg(1);
