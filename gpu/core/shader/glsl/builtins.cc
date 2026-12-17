@@ -23,9 +23,11 @@ enum P : uint8_t {
 
 constexpr uint8_t fFrag = 1, fVert = 2, fDesk = 4, f120 = 8, fDeriv = 16, fArr = 32, f130 = 64,
                   fLod = 128; // GL_ARB_shader_texture_lod
-constexpr uint16_t fGeom = 256, fBits = 512, // GL_ARB_shader_bit_encoding
+constexpr uint32_t fGeom = 256, fBits = 512, // GL_ARB_shader_bit_encoding
                    fGather = 1024, fLodq = 2048, fLevels = 4096, // GL_ARB_texture_gather, _query_lod, _query_levels
-                   f140 = 8192, f150 = 16384, fPack = 32768; // GL_ARB_shading_language_packing
+                   f140 = 8192, f150 = 16384, fPack = 32768, // GL_ARB_shading_language_packing
+                   fG4 = 1u << 16,     // GLSL 1.30 or GL_EXT_gpu_shader4
+                   fG4Only = 1u << 17; // names of GL_EXT_gpu_shader4
 
 struct Fn {
     const char* name;
@@ -33,7 +35,7 @@ struct Fn {
     P ret;
     uint8_t np;
     P p[3];
-    uint16_t flags;
+    uint32_t flags;
 };
 
 constexpr Fn kFns[] = {
@@ -71,12 +73,12 @@ constexpr Fn kFns[] = {
     {"max", In::kMax, pGI, 2, {pGI, pI}, 0},
     {"clamp", In::kClamp, pGI, 3, {pGI, pGI, pGI}, 0},
     {"clamp", In::kClamp, pGI, 3, {pGI, pI, pI}, 0},
-    {"min", In::kMin, pGU, 2, {pGU, pGU}, f130},
-    {"min", In::kMin, pGU, 2, {pGU, pU}, f130},
-    {"max", In::kMax, pGU, 2, {pGU, pGU}, f130},
-    {"max", In::kMax, pGU, 2, {pGU, pU}, f130},
-    {"clamp", In::kClamp, pGU, 3, {pGU, pGU, pGU}, f130},
-    {"clamp", In::kClamp, pGU, 3, {pGU, pU, pU}, f130},
+    {"min", In::kMin, pGU, 2, {pGU, pGU}, f130 | fG4},
+    {"min", In::kMin, pGU, 2, {pGU, pU}, f130 | fG4},
+    {"max", In::kMax, pGU, 2, {pGU, pGU}, f130 | fG4},
+    {"max", In::kMax, pGU, 2, {pGU, pU}, f130 | fG4},
+    {"clamp", In::kClamp, pGU, 3, {pGU, pGU, pGU}, f130 | fG4},
+    {"clamp", In::kClamp, pGU, 3, {pGU, pU, pU}, f130 | fG4},
     {"min", In::kMin, pG, 2, {pG, pG}, 0},
     {"min", In::kMin, pG, 2, {pG, pF}, 0},
     {"max", In::kMax, pG, 2, {pG, pG}, 0},
@@ -93,7 +95,8 @@ constexpr Fn kFns[] = {
     {"acosh", In::kAcosh, pG, 1, {pG}, f130},
     {"atanh", In::kAtanh, pG, 1, {pG}, f130},
     {"trunc", In::kTrunc, pG, 1, {pG}, f130},
-    {"round", In::kRound, pG, 1, {pG}, f130},
+    {"round", In::kRound, pG, 1, {pG}, f130 | fG4},
+    {"truncate", In::kTrunc, pG, 1, {pG}, fG4Only},
     {"roundEven", In::kRound, pG, 1, {pG}, f130},
     {"isnan", In::kIsnan, pGB, 1, {pG}, f130},
     {"isinf", In::kIsinf, pGB, 1, {pG}, f130},
@@ -147,12 +150,12 @@ constexpr Fn kFns[] = {
     {"any", In::kAny, pB, 1, {pBN}, 0},
     {"all", In::kAll, pB, 1, {pBN}, 0},
     {"not", In::kNot, pBN, 1, {pBN}, 0},
-    {"lessThan", In::kLessThan, pBN, 2, {pUN, pUN}, f130},
-    {"lessThanEqual", In::kLessThanEqual, pBN, 2, {pUN, pUN}, f130},
-    {"greaterThan", In::kGreaterThan, pBN, 2, {pUN, pUN}, f130},
-    {"greaterThanEqual", In::kGreaterThanEqual, pBN, 2, {pUN, pUN}, f130},
-    {"equal", In::kEqual, pBN, 2, {pUN, pUN}, f130},
-    {"notEqual", In::kNotEqual, pBN, 2, {pUN, pUN}, f130},
+    {"lessThan", In::kLessThan, pBN, 2, {pUN, pUN}, f130 | fG4},
+    {"lessThanEqual", In::kLessThanEqual, pBN, 2, {pUN, pUN}, f130 | fG4},
+    {"greaterThan", In::kGreaterThan, pBN, 2, {pUN, pUN}, f130 | fG4},
+    {"greaterThanEqual", In::kGreaterThanEqual, pBN, 2, {pUN, pUN}, f130 | fG4},
+    {"equal", In::kEqual, pBN, 2, {pUN, pUN}, f130 | fG4},
+    {"notEqual", In::kNotEqual, pBN, 2, {pUN, pUN}, f130 | fG4},
     {"dFdx", In::kDFdx, pG, 1, {pG}, fFrag | fDeriv},
     {"dFdy", In::kDFdy, pG, 1, {pG}, fFrag | fDeriv},
     {"fwidth", In::kFwidth, pG, 1, {pG}, fFrag | fDeriv},
@@ -167,7 +170,7 @@ constexpr uint8_t tProj = kTexProj, tOff = kTexOffset;
 struct TexFn {
     const char* name;
     uint8_t form; // TexMode | tProj | tOff
-    uint8_t flags;
+    uint32_t flags;
     uint32_t samps; // bit per Samp
     bool old;       // names before GLSL 1.30: shadow lookups return vec4, float samplers only
 };
@@ -228,6 +231,77 @@ constexpr TexFn kTexFns[] = {
     {"texture2DRectProjGradARB", kTexGrad | tProj, fDesk | fLod, sR, true},
     {"shadow2DRectGradARB", kTexGrad, fDesk | fLod, sRS, true},
     {"shadow2DRectProjGradARB", kTexGrad | tProj, fDesk | fLod, sRS, true},
+    // GL_EXT_gpu_shader4 names; they take integer samplers as the older ones do with the extension
+    {"shadowCube", kTexImplicit, fDesk | fG4Only, sCS, true},
+    {"texture1DGrad", kTexGrad, fDesk | fG4Only, s1, true},
+    {"texture1DProjGrad", kTexGrad | tProj, fDesk | fG4Only, s1, true},
+    {"texture2DGrad", kTexGrad, fDesk | fG4Only, s2, true},
+    {"texture2DProjGrad", kTexGrad | tProj, fDesk | fG4Only, s2, true},
+    {"texture3DGrad", kTexGrad, fDesk | fG4Only, s3, true},
+    {"texture3DProjGrad", kTexGrad | tProj, fDesk | fG4Only, s3, true},
+    {"textureCubeGrad", kTexGrad, fDesk | fG4Only, sC, true},
+    {"shadow1DGrad", kTexGrad, fDesk | fG4Only, s1S, true},
+    {"shadow1DProjGrad", kTexGrad | tProj, fDesk | fG4Only, s1S, true},
+    {"shadow2DGrad", kTexGrad, fDesk | fG4Only, s2S, true},
+    {"shadow2DProjGrad", kTexGrad | tProj, fDesk | fG4Only, s2S, true},
+    {"texture2DRectGrad", kTexGrad, fDesk | fG4Only, sR, true},
+    {"texture2DRectProjGrad", kTexGrad | tProj, fDesk | fG4Only, sR, true},
+    {"shadow2DRectGrad", kTexGrad, fDesk | fG4Only, sRS, true},
+    {"shadow2DRectProjGrad", kTexGrad | tProj, fDesk | fG4Only, sRS, true},
+    {"texture1DArrayGrad", kTexGrad, fDesk | fG4Only, s1A, true},
+    {"texture2DArrayGrad", kTexGrad, fDesk | fG4Only, s2A, true},
+    {"shadow1DArrayGrad", kTexGrad, fDesk | fG4Only, s1AS, true},
+    {"shadow2DArrayGrad", kTexGrad, fDesk | fG4Only, s2AS, true},
+    {"shadowCubeGrad", kTexGrad, fDesk | fG4Only, sCS, true},
+    {"texture1DOffset", kTexImplicit | tOff, fDesk | fG4Only, s1, true},
+    {"texture1DProjOffset", kTexImplicit | tProj | tOff, fDesk | fG4Only, s1, true},
+    {"texture1DLodOffset", kTexLod | tOff, fDesk | fG4Only, s1, true},
+    {"texture1DProjLodOffset", kTexLod | tProj | tOff, fDesk | fG4Only, s1, true},
+    {"texture1DGradOffset", kTexGrad | tOff, fDesk | fG4Only, s1, true},
+    {"texture1DProjGradOffset", kTexGrad | tProj | tOff, fDesk | fG4Only, s1, true},
+    {"texture2DOffset", kTexImplicit | tOff, fDesk | fG4Only, s2, true},
+    {"texture2DProjOffset", kTexImplicit | tProj | tOff, fDesk | fG4Only, s2, true},
+    {"texture2DLodOffset", kTexLod | tOff, fDesk | fG4Only, s2, true},
+    {"texture2DProjLodOffset", kTexLod | tProj | tOff, fDesk | fG4Only, s2, true},
+    {"texture2DGradOffset", kTexGrad | tOff, fDesk | fG4Only, s2, true},
+    {"texture2DProjGradOffset", kTexGrad | tProj | tOff, fDesk | fG4Only, s2, true},
+    {"texture3DOffset", kTexImplicit | tOff, fDesk | fG4Only, s3, true},
+    {"texture3DProjOffset", kTexImplicit | tProj | tOff, fDesk | fG4Only, s3, true},
+    {"texture3DLodOffset", kTexLod | tOff, fDesk | fG4Only, s3, true},
+    {"texture3DProjLodOffset", kTexLod | tProj | tOff, fDesk | fG4Only, s3, true},
+    {"texture3DGradOffset", kTexGrad | tOff, fDesk | fG4Only, s3, true},
+    {"texture3DProjGradOffset", kTexGrad | tProj | tOff, fDesk | fG4Only, s3, true},
+    {"texture2DRectOffset", kTexImplicit | tOff, fDesk | fG4Only, sR, true},
+    {"texture2DRectProjOffset", kTexImplicit | tProj | tOff, fDesk | fG4Only, sR, true},
+    {"texture2DRectGradOffset", kTexGrad | tOff, fDesk | fG4Only, sR, true},
+    {"texture2DRectProjGradOffset", kTexGrad | tProj | tOff, fDesk | fG4Only, sR, true},
+    {"shadow2DRectOffset", kTexImplicit | tOff, fDesk | fG4Only, sRS, true},
+    {"shadow2DRectProjOffset", kTexImplicit | tProj | tOff, fDesk | fG4Only, sRS, true},
+    {"shadow2DRectGradOffset", kTexGrad | tOff, fDesk | fG4Only, sRS, true},
+    {"shadow2DRectProjGradOffset", kTexGrad | tProj | tOff, fDesk | fG4Only, sRS, true},
+    {"shadow1DOffset", kTexImplicit | tOff, fDesk | fG4Only, s1S, true},
+    {"shadow1DProjOffset", kTexImplicit | tProj | tOff, fDesk | fG4Only, s1S, true},
+    {"shadow1DLodOffset", kTexLod | tOff, fDesk | fG4Only, s1S, true},
+    {"shadow1DProjLodOffset", kTexLod | tProj | tOff, fDesk | fG4Only, s1S, true},
+    {"shadow1DGradOffset", kTexGrad | tOff, fDesk | fG4Only, s1S, true},
+    {"shadow1DProjGradOffset", kTexGrad | tProj | tOff, fDesk | fG4Only, s1S, true},
+    {"shadow2DOffset", kTexImplicit | tOff, fDesk | fG4Only, s2S, true},
+    {"shadow2DProjOffset", kTexImplicit | tProj | tOff, fDesk | fG4Only, s2S, true},
+    {"shadow2DLodOffset", kTexLod | tOff, fDesk | fG4Only, s2S, true},
+    {"shadow2DProjLodOffset", kTexLod | tProj | tOff, fDesk | fG4Only, s2S, true},
+    {"shadow2DGradOffset", kTexGrad | tOff, fDesk | fG4Only, s2S, true},
+    {"shadow2DProjGradOffset", kTexGrad | tProj | tOff, fDesk | fG4Only, s2S, true},
+    {"texture1DArrayOffset", kTexImplicit | tOff, fDesk | fG4Only, s1A, true},
+    {"texture1DArrayLodOffset", kTexLod | tOff, fDesk | fG4Only, s1A, true},
+    {"texture1DArrayGradOffset", kTexGrad | tOff, fDesk | fG4Only, s1A, true},
+    {"texture2DArrayOffset", kTexImplicit | tOff, fDesk | fG4Only, s2A, true},
+    {"texture2DArrayLodOffset", kTexLod | tOff, fDesk | fG4Only, s2A, true},
+    {"texture2DArrayGradOffset", kTexGrad | tOff, fDesk | fG4Only, s2A, true},
+    {"shadow1DArrayOffset", kTexImplicit | tOff, fDesk | fG4Only, s1AS, true},
+    {"shadow1DArrayLodOffset", kTexLod | tOff, fDesk | fG4Only, s1AS, true},
+    {"shadow1DArrayGradOffset", kTexGrad | tOff, fDesk | fG4Only, s1AS, true},
+    {"shadow2DArrayOffset", kTexImplicit | tOff, fDesk | fG4Only, s2AS, true},
+    {"shadow2DArrayGradOffset", kTexGrad | tOff, fDesk | fG4Only, s2AS, true},
     {"texture", kTexImplicit, f130, sRect | sPlain | sC | sCA | sCAS | sArr | s1S | s2S | sCS | s1AS | s2AS, false},
     {"textureProj", kTexImplicit | tProj, f130, sProjR, false},
     {"textureLod", kTexLod, f130, sPlain | sC | sCA | sArr | s1S | s2S | s1AS, false},
@@ -247,9 +321,30 @@ struct TexelFn {
     const char* name;
     In in;
     uint32_t samps;
-    uint16_t flags;
+    uint32_t flags;
 };
 constexpr TexelFn kTexelFns[] = {
+    {"texelFetch1D", In::kTexelFetch, s1, fDesk | fG4Only},
+    {"texelFetch1DOffset", In::kTexelFetchOffset, s1, fDesk | fG4Only},
+    {"texelFetch2D", In::kTexelFetch, s2, fDesk | fG4Only},
+    {"texelFetch2DOffset", In::kTexelFetchOffset, s2, fDesk | fG4Only},
+    {"texelFetch3D", In::kTexelFetch, s3, fDesk | fG4Only},
+    {"texelFetch3DOffset", In::kTexelFetchOffset, s3, fDesk | fG4Only},
+    {"texelFetch2DRect", In::kTexelFetch, sR, fDesk | fG4Only},
+    {"texelFetch2DRectOffset", In::kTexelFetchOffset, sR, fDesk | fG4Only},
+    {"texelFetch1DArray", In::kTexelFetch, s1A, fDesk | fG4Only},
+    {"texelFetch1DArrayOffset", In::kTexelFetchOffset, s1A, fDesk | fG4Only},
+    {"texelFetch2DArray", In::kTexelFetch, s2A, fDesk | fG4Only},
+    {"texelFetch2DArrayOffset", In::kTexelFetchOffset, s2A, fDesk | fG4Only},
+    {"texelFetchBuffer", In::kTexelFetch, sBuf, fDesk | fG4Only},
+    {"textureSize1D", In::kTexSize, s1, fDesk | fG4Only},
+    {"textureSize2D", In::kTexSize, s2, fDesk | fG4Only},
+    {"textureSize3D", In::kTexSize, s3, fDesk | fG4Only},
+    {"textureSizeCube", In::kTexSize, sC, fDesk | fG4Only},
+    {"textureSize1DArray", In::kTexSize, s1A, fDesk | fG4Only},
+    {"textureSize2DArray", In::kTexSize, s2A, fDesk | fG4Only},
+    {"textureSize2DRect", In::kTexSize, sR, fDesk | fG4Only},
+    {"textureSizeBuffer", In::kTexSize, sBuf, fDesk | fG4Only},
     {"texelFetch", In::kTexelFetch, sPlain | sArr | sMs | sR | sBuf, f130},
     {"texelFetchOffset", In::kTexelFetchOffset, sPlain | sArr | sR, f130},
     {"textureSize", In::kTexSize, sPlain | sC | sCA | sCAS | sArr | s1S | s2S | sCS | s1AS | s2AS | sMs | sRect | sBuf, f130},
@@ -285,12 +380,14 @@ Type concrete(P p, uint8_t n, uint8_t c, uint8_t r) {
     return mk(Base::kVoid);
 }
 
-const char* unavailable(const Shader& sh, uint16_t flags, const uint32_t* exts) {
+const char* unavailable(const Shader& sh, uint32_t flags, const uint32_t* exts) {
     const bool v13 = !sh.es && sh.version >= 130;
     if ((flags & fGeom) && sh.stage != Stage::kGeometry) return "is only available in geometry shaders";
     if ((flags & fDesk) && sh.es) return "is not available in GLSL ES";
-    if ((flags & f130) && !v13) return "requires GLSL 1.30";
-    if ((flags & fArr) && !v13 && !exts[kExtTexArray]) return "requires '#extension GL_EXT_texture_array'";
+    const bool g4 = exts[kExtGpuShader4];
+    if ((flags & fG4Only) && !g4) return "requires '#extension GL_EXT_gpu_shader4'";
+    if ((flags & f130) && !v13 && !((flags & fG4) && g4)) return "requires GLSL 1.30";
+    if ((flags & fArr) && !v13 && !exts[kExtTexArray] && !(g4 && sh.opt.texture_array)) return "requires '#extension GL_EXT_texture_array'";
     if ((flags & f120) && (sh.es || sh.version < 120)) return "requires GLSL 1.20";
     if ((flags & f140) && (sh.es || sh.version < 140)) return "requires GLSL 1.40";
     if ((flags & f150) && (sh.es || sh.version < 150)) return "requires GLSL 1.50";
@@ -301,7 +398,7 @@ const char* unavailable(const Shader& sh, uint16_t flags, const uint32_t* exts) 
     if ((flags & fGather) && !exts[kExtTexGather]) return "requires '#extension GL_ARB_texture_gather'";
     if ((flags & fLodq) && !exts[kExtTexLodq]) return "requires '#extension GL_ARB_texture_query_lod'";
     if ((flags & fLevels) && !exts[kExtTexLevels]) return "requires '#extension GL_ARB_texture_query_levels'";
-    if ((flags & fVert) && sh.stage != Stage::kVertex && !v13 && !exts[kExtTexLod]) return "is only available in vertex shaders";
+    if ((flags & fVert) && sh.stage != Stage::kVertex && !v13 && !exts[kExtTexLod] && !g4) return "is only available in vertex shaders";
     if ((flags & fDeriv) && sh.es && !exts[kExtDerivatives]) return "requires GL_OES_standard_derivatives";
     return nullptr;
 }
@@ -331,7 +428,7 @@ int resolve_texture(const Shader& sh, const char* name, const Type* args, uint32
     const SampShape ss = samp_shape(sk);
     const bool cube = ss.dims == 3 && sk != Samp::k3D, ref_arg = sk == Samp::kCubeArrayShadow; // the reference is an argument of its own
     // The functions come with the types in GL_ARB_texture_cube_map_array, whatever the version
-    const uint16_t skip = samp && (sk == Samp::kCubeArray || ref_arg) ? f130 : 0;
+    const uint32_t skip = samp && (sk == Samp::kCubeArray || ref_arg) ? f130 : 0;
     auto finish = [&](In in, const Type& ret, uint32_t np) {
         for (int pass = 0; pass < (allow_conv ? 2 : 1); ++pass)
             if (np == n && match_args(out.params, args, n, pass, out.conv_mask)) {
@@ -344,7 +441,7 @@ int resolve_texture(const Shader& sh, const char* name, const Type* args, uint32
         if (!str_eq(f.name, name)) continue;
         named = true;
         const bool ms = samp && (sMs & sb(sk)); // these types come with their extension
-        if (const char* u = unavailable(sh, ms ? fDesk : static_cast<uint16_t>(f.flags & ~skip), exts)) {
+        if (const char* u = unavailable(sh, ms ? fDesk : f.flags & ~skip, exts)) {
             *msg = u;
             return -3;
         }
@@ -369,11 +466,11 @@ int resolve_texture(const Shader& sh, const char* name, const Type* args, uint32
     for (const TexFn& f : kTexFns) {
         if (!str_eq(f.name, name)) continue;
         named = true;
-        if (const char* u = unavailable(sh, static_cast<uint16_t>(f.flags & ~skip), exts)) {
+        if (const char* u = unavailable(sh, f.flags & ~skip, exts)) {
             *msg = u;
             return -3;
         }
-        if (!samp || !(f.samps & sb(sk)) || (f.old && args[0].ret != Base::kFloat)) continue;
+        if (!samp || !(f.samps & sb(sk)) || (f.old && args[0].ret != Base::kFloat && !exts[kExtGpuShader4])) continue;
         const bool proj = f.form & tProj, off = f.form & tOff;
         const uint8_t mode = f.form & 3;
         // 1D shadow coordinates leave .y unused; projective 1D and 2D lookups also take a vec4 with q in .w
@@ -566,7 +663,7 @@ namespace {
 void prelude_fixed(Str& s);
 }
 
-void prelude_text(const Shader& sh, Str& s) {
+void prelude_text(const Shader& sh, bool gpu_shader4, Str& s) {
     const Options& o = sh.opt;
     const bool vs = sh.stage == Stage::kVertex, gs = sh.stage == Stage::kGeometry;
     if (sh.es) {
@@ -656,14 +753,15 @@ void prelude_text(const Shader& sh, Str& s) {
         s << "int gl_InstanceIDARB;\nint gl_InstanceID;\nvec4 gl_Position;\nfloat gl_PointSize;\n";
         if (o.draw_parameters && sh.v140()) s << "uniform int gl_BaseVertexARB, gl_BaseInstanceARB, gl_DrawIDARB;\n";
         if (v13 && o.vertex_layer) s << (o.max_viewports ? "int gl_Layer;\nint gl_ViewportIndex;\n" : "int gl_Layer;\n");
-        if (v13) s << "int gl_VertexID;\nvarying float gl_ClipDistance[];\n";
+        if (v13 || gpu_shader4) s << "int gl_VertexID;\n";
+        if (v13) s << "varying float gl_ClipDistance[];\n";
     } else {
         s << "vec4 gl_FragCoord;\nbool gl_FrontFacing;\nvec4 gl_FragColor;\nvec4 gl_FragData[gl_MaxDrawBuffers];\n"
              "float gl_FragDepth;\nvec2 gl_PointCoord;\n";
         if (compat)
             s << "varying vec4 gl_Color;\nvarying vec4 gl_SecondaryColor;\nvarying vec4 gl_TexCoord[];\nvarying float gl_FogFragCoord;\n";
         if (v13) s << "varying float gl_ClipDistance[];\n";
-        if (sh.v150()) s << "int gl_PrimitiveID;\n";
+        if (sh.v150() || gpu_shader4) s << "int gl_PrimitiveID;\n";
         if (v13 && o.max_viewports) s << "int gl_Layer;\nint gl_ViewportIndex;\n";
         if (sh.opt.sample_shading) s << "uniform int gl_NumSamples;\nint gl_SampleID;\nvec2 gl_SamplePosition;\nint gl_SampleMask[1];\n";
     }
