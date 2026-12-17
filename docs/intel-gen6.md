@@ -435,16 +435,16 @@ depth and 279 µs on linear colour.
 
 | Order | Step | What should get faster | Measured with | Switch |
 |---|---|---|---|---|
-| 1 | textures in Y tiles | sampling; no second copy in memory; more work for small uploads | Quake; glbench `update ... + draw`; a new sampling test | `tile_tex` |
+| 1 | textures in Y tiles | sampling; no second copy in memory; more work for small uploads | Quake; glbench `sample ...`, `update ... + draw` | `tile_tex` |
 | 2 | X-tiled windows and flips | the copy per frame goes: 4 MB at 1366x768, 12 MB at 2160x1440 | glgears, Quake, `glsuite --present` | `tile_scanout` |
 | 3 | colour targets always tiled | targets without a full clear, or after a write back | glbench `quad`, `blended`, 16 layers | `tile_rt` |
-| 4 | separate stencil and HiZ | depth clears, hidden pixels, shadow maps without a copy | glbench `depth`, 16 layers, and a new full clear of depth; Quake | `hiz` |
-| 5 | fast colour clear on Haswell | clears to 0 and 1; may lose by the resolve before each flip | glbench `clear + finish`; glgears | `fast_clear` |
-| 6 | MCS on Haswell | multisampled drawing | a new test with 4 and 8 samples | `mcs` |
+| 4 | separate stencil and HiZ | depth clears, hidden pixels, shadow maps without a copy | glbench `clear depth, window`, `16 layers, ...`; Quake | `hiz` |
+| 5 | fast colour clear on Haswell | clears to 0 and 1; may lose by the resolve before each flip | glbench `clear colour ..., window`, `frame`; glgears | `fast_clear` |
+| 6 | MCS on Haswell | multisampled drawing | glbench `4 samples`, `8 samples` | `mcs` |
 
-- glbench never swaps, and its clears of 1024x768 are only a part of the window, which no fast clear takes; `clear + finish`
-  is a full one, of colour. A full clear of depth is missing. It has no test for sampling, HiZ with many hidden pixels, or
-  multisampling. These come first, so that there are numbers from before.
+- `glbench raster` runs the tests for these steps at window size: full clears, sampling along rows and columns, magnified and
+  minified, 16 layers front to back and back to front, 4 and 8 samples, and frames with swap. It reads each picture back and
+  reports wrong ones, so that no time comes from work that was skipped. `glbench` runs all tests.
 - On Gen6 a Z24S8 window gains nothing from step 4 until the stencil is separate. libGL always takes Z24S8, so nearly all
   programs wait for it.
 - X-tiled windows are second because they do not depend on the shared part as much as the rest: the display, gpu-srv and the

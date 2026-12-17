@@ -2,46 +2,17 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "GL/gl.h"
+#include "bench.h"
 #include "libc/fcntl.h"
-#include "libc/stdio.h"
 #include "libc/stdlib.h"
+#include "libc/string.h"
 #include "libc/unistd.h"
+
+using namespace glbench;
 
 namespace {
 
-constexpr uint32_t kMinTime = 300000; // us per measurement
-
 int g_clock = -1;
-
-uint32_t now_us() {
-    char buf[96];
-    const int n = static_cast<int>(pread(g_clock, buf, sizeof(buf), 0));
-    uint32_t us = 0;
-    for (int i = 0; i + 3 < n; ++i) {
-        if (buf[i] != 'u' || buf[i + 1] != 's' || buf[i + 2] != '=') continue;
-        for (int j = i + 3; j < n && buf[j] >= '0' && buf[j] <= '9'; ++j) us = us * 10u + static_cast<uint32_t>(buf[j] - '0');
-        break;
-    }
-    return us;
-}
-
-// Repeats f until kMinTime has passed; reports the time of one call
-template <class F> void bench(const char* name, uint32_t per_call, const F& f) {
-    f(); // shaders, textures and buffers exist from here on
-    glFinish();
-    uint32_t n = 0, batch = 1, t = 0;
-    const uint32_t t0 = now_us();
-    do {
-        for (uint32_t i = 0; i < batch; ++i) f();
-        n += batch;
-        glFinish();
-        t = now_us() - t0;
-        if (t < kMinTime / 8u) batch *= 2u;
-    } while (t < kMinTime);
-    const uint64_t ns = uint64_t{t} * 1000u / (uint64_t{n} * per_call);
-    printf("%-28s %8u.%02u us  (%u)\n", name, static_cast<uint32_t>(ns / 1000u), static_cast<uint32_t>(ns % 1000u / 10u), n * per_call);
-}
 
 void quad(float x, float y, float s) {
     glBegin(GL_QUADS);
@@ -79,11 +50,28 @@ void gpu_status(const char* when) {
 
 } // namespace
 
-extern "C" int main(int, char**) {
+uint32_t glbench::now_us() {
+    char buf[96];
+    const int n = static_cast<int>(pread(g_clock, buf, sizeof(buf), 0));
+    uint32_t us = 0;
+    for (int i = 0; i + 3 < n; ++i) {
+        if (buf[i] != 'u' || buf[i + 1] != 's' || buf[i + 2] != '=') continue;
+        for (int j = i + 3; j < n && buf[j] >= '0' && buf[j] <= '9'; ++j) us = us * 10u + static_cast<uint32_t>(buf[j] - '0');
+        break;
+    }
+    return us;
+}
+
+extern "C" int main(int argc, char** argv) {
     if (!glCreateContext()) return printf("[glbench] no GL context\n"), 1;
     g_clock = open("/dev/time", O_RDONLY);
     if (g_clock < 0) return printf("[glbench] no clock\n"), 1;
     printf("[glbench] %s\n", reinterpret_cast<const char*>(glGetString(GL_RENDERER)));
+    if (argc > 1 && strcmp(argv[1], "raster") == 0) {
+        const uint32_t wrong = raster_tests();
+        printf("[glbench] %u wrong pictures\n", wrong);
+        return wrong != 0;
+    }
     glViewport(0, 0, 1024, 768);
     glMatrixMode(GL_PROJECTION), glLoadIdentity(), glOrtho(0, 1024, 0, 768, -1, 1);
     glMatrixMode(GL_MODELVIEW), glLoadIdentity();
@@ -178,6 +166,8 @@ extern "C" int main(int, char**) {
     }
     if (const GLenum e = glGetError()) printf("[glbench] GL error %x\n", e);
     free(px);
+    const uint32_t wrong = raster_tests();
+    printf("[glbench] %u wrong pictures\n", wrong);
     close(g_clock);
-    return 0;
+    return wrong != 0;
 }
