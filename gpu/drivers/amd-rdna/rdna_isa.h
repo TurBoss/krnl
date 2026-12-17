@@ -171,6 +171,8 @@ struct Encoder {
         lane_mask(kExec, 7, 1);
         word(0xbfa50002u); // S_CBRANCH_EXECZ over the export
         word(0xf8000941u); word(0); // EXP PRIM v0 DONE
+        // The export reads v0 after issue; v0 is overwritten below.
+        word(0xbf89fff0u); // S_WAITCNT expcnt(0)
         word(0x8b07ff03u); word(0xffu); // S_AND_B32 s7, s3, vertex count
         lane_mask(4, 7, 1);
         smov(kExec, 4);

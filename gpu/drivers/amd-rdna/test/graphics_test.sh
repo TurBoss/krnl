@@ -48,7 +48,7 @@ for cpu in ("gfx1010", "gfx1032"):
 def lane_mask(dst):
     return f"s_bfm_b32 s1, s7, 0\ns_bitcmp1_b32 s7, 5\ns_cselect_b32 {dst}, -1, s1\n"
 ngg = ("s_bfe_u32 s6, s3, 0x40018\ns_lshl_b32 s6, s6, 5\ns_bfe_u32 s7, s3, 0x80008\n" + lane_mask("exec_lo") +
-       "s_cbranch_execz 2\nexp prim v0, off, off, off done\ns_and_b32 s7, s3, 0xff\n" + lane_mask("s4") +
+       "s_cbranch_execz 2\nexp prim v0, off, off, off done\ns_waitcnt expcnt(0)\ns_and_b32 s7, s3, 0xff\n" + lane_mask("s4") +
        "s_mov_b32 exec_lo, s4\ns_and_b32 s5, s5, 0x7fff\ns_lshl_b32 s5, s5, 9\n"
        "s_mov_b64 s[0:1], s[8:9]\ns_mov_b64 s[100:101], s[12:13]\ns_mov_b64 s[2:3], s[10:11]\n"
        "s_mov_b64 s[102:103], s[14:15]\nv_mov_b32 v0, v5\n")
