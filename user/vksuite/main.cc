@@ -5671,13 +5671,6 @@ void* thread_job(void* arg) {
 
 void test_threads() {
     g_test = "threads";
-#if !__STDC_HOSTED__
-    // the krnl heap needs its lock first (usr::malloc from several threads)
-    if (!getenv("VKSUITE_THREADS")) {
-        printf("[vksuite] skip %s: set VKSUITE_THREADS=1 once usr::malloc is thread-safe\n", g_test);
-        return;
-    }
-#endif
     constexpr uint32_t kThreads = 4;
     VkRenderPass rp = make_pass(1, VK_FORMAT_UNDEFINED);
     pthread_mutex_t ql;

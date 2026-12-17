@@ -58,7 +58,8 @@ inline uint32_t storage_range(const abi::PipeCaps& c) {
 }
 bool drm_open(Conn& c);                                       // connects and fills c; refcounted
 void drm_close();
-// Sleeping lock word: 0 free, 1 held, 2 held and waited for; the transport sleeps and wakes
+// Sleeping lock word: 0 free, 1 held, 2 held and waited for, the usr::Mutex protocol; the transport sleeps and wakes
+// (on krnl through usr::heap_ring(), in host tests without krnl futexes)
 void lock_wait(volatile uint32_t* w, uint32_t v); // returns after a wake or when *w != v, or for no reason
 void lock_wake(volatile uint32_t* w);
 struct Lock {

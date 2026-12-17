@@ -169,17 +169,13 @@ bool drm_call(const abi::DrmReq& req, abi::DrmResp* out) {
     return w.call(req, out);
 }
 
-// Sleeps on the ring of an idle slot; without one (no memory) the caller spins
+// The calling thread's ring, as the heap lock uses it (libc's per thread ring, else the heap's)
 void lock_wait(volatile uint32_t* w, uint32_t v) {
-    Slot* s = g_tp.ring_ready ? slot_get() : nullptr;
-    if (s) usr::futex_wait(s->ring, w, v);
-    slot_put(s);
+    if (abi::IoRing* r = usr::heap_ring()) usr::futex_wait(*r, w, v);
 }
 
 void lock_wake(volatile uint32_t* w) {
-    Slot* s = g_tp.ring_ready ? slot_get() : nullptr;
-    if (s) usr::futex_wake(s->ring, w, 1);
-    slot_put(s);
+    if (abi::IoRing* r = usr::heap_ring()) usr::futex_wake(*r, w, 1);
 }
 
 uint8_t* buf_map(uint32_t shm_id, size_t bytes) {

@@ -162,8 +162,7 @@ grows with the number of threads at once. Requests and answers share the one `/d
 keeps each request together with its answer. Entry points that change device state (memory, objects that upload, the
 queue, fences, events, queries, pipeline caches) take the device lock; `vkWaitForFences` and `vkQueueWaitIdle` drop it
 between polls, so another thread can set an event the queue waits for. Recording into command buffers takes no lock,
-as Vulkan has the application keep a pool to one thread. Without libc's heap lock, usr::malloc is not yet safe for
-threads, so vksuite runs its threads test on krnl only with `VKSUITE_THREADS=1`.
+as Vulkan has the application keep a pool to one thread. Locks wait on `usr::heap_ring()`, the calling thread's ring.
 
 ## Commands
 
