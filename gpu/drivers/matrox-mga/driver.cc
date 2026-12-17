@@ -99,6 +99,7 @@ constexpr uintptr_t kMgaPrimEnd     = 0x1E5C; // Primary DMA end physical addres
 constexpr uintptr_t kMgaDmaPad      = 0x1C54; // No-op register for DMA_BLOCK padding
 
 constexpr uint32_t  kMgaSoftTrapBit     = 1u << 0;
+constexpr uint32_t  kMgaStatusVsyncPen  = 1u << 4; // since CRTC11 cleared it
 constexpr uint32_t  kMgaSoftReset       = 1u << 0;
 constexpr uint32_t  kMgaStatusDwgBusy   = 1u << 16;
 constexpr uint32_t  kMgaStatusEndPrDma  = 1u << 17;
@@ -252,6 +253,7 @@ struct MgaDev {
     bool       is_g450_dac = false;
     MgaChipset chipset = MgaChipset::kG400;
     uint32_t   scanout_vram_off = 0;
+    bool       flip_pending = false; // the last buffer shown may still be on the screen
     uint32_t  cur_pitch_px = 0;
     uint32_t  cursor_vram_off = 0;
     uint32_t  cursor_hot_x = 0, cursor_hot_y = 0;
@@ -377,6 +379,7 @@ constexpr uint32_t kMgaVtxChunk    = 16384u;
 constexpr uint32_t kMgaDmaSpare    = 256u;      // end of the primary buffer, for what a submission adds
 constexpr uint32_t kMgaSyncMask    = 0x3FFFFFFFu; // DWGSYNC has no bits 1:0
 constexpr uint64_t kMgaSpinUs      = 500u;     // a sleep takes a clock tick at least
+constexpr uint64_t kMgaFrameUs     = 50000u;   // longer than a frame of any mode
 constexpr uint64_t kMgaStallUs     = 2000000u;  // no register moved: no single triangle takes this long
 constexpr uint32_t kMgaBlindPolls  = 2000000u;  // without a clock
 
@@ -502,6 +505,34 @@ void mga_dma_pack_block(MgaDev* m) {
     m->pend_cnt = 0u;
 }
 
+// Forgets the last vertical sync, the status has the next one
+void mga_vsync_arm(MgaDev* m, bool irq) {
+    const uint8_t v = static_cast<uint8_t>((r_crtc(m->mmio, 0x11) & ~0x30u) | (irq ? 0u : 0x20u));
+    w_crtc(m->mmio, 0x11, v);
+    w_crtc(m->mmio, 0x11, v | 0x10u);
+}
+
+// The display takes a new buffer with the vertical sync, only then the old one may be drawn to
+void mga_flip_wait(MgaDev* m) {
+    if (!m->flip_pending) return;
+    m->flip_pending = false;
+    auto shown = [m] { return (r32(m->mmio, kMgaStatus) & kMgaStatusVsyncPen) != 0u; };
+    if (!m->ring) {
+        for (uint32_t i = 0; i < kMgaBlindPolls && !shown(); ++i) {}
+        return;
+    }
+    if (shown()) return;
+    const uint64_t start = usr::clock_us(*m->ring);
+    const uint8_t v = r_crtc(m->mmio, 0x11);
+    if (m->irq_claimed) w_crtc(m->mmio, 0x11, v & ~0x20u); // a sync since then interrupts at once
+    while (!shown() && usr::clock_us(*m->ring) - start < kMgaFrameUs) {
+        if (m->irq_claimed) (void)usr::ring_call(*m->ring, usr::make_sqe(abi::OpCode::kIrqWait, m->irq, 0, 0, 20u, 134));
+        else usr::sleep_ms(*m->ring, 1u);
+        if (m->irq_claimed) w32(m->mmio, kMgaIClear, kMgaSoftTrapBit);
+    }
+    mga_vsync_arm(m, false);
+}
+
 // Sends what was emitted as one submission, after the one before
 void mga_dma_kick(MgaDev* m) {
     if (!m->dma_enabled) return;
@@ -513,6 +544,7 @@ void mga_dma_kick(MgaDev* m) {
         mga_dma_pack_block(m);
     }
     if (m->prim_tail == m->prim_start || !mga_dma_wait(m)) return;
+    mga_flip_wait(m);
     ++m->seq;
     const bool sync = !mga_is_storm(m);
     m->pend_reg[0] = m->pend_reg[1] = kMgaDmaPad;
@@ -585,6 +617,7 @@ void mga_wait_idle(FbDev* self) {
     auto* m = reinterpret_cast<MgaDev*>(self);
     mga_dma_kick(m);
     mga_dma_wait(m);
+    mga_flip_wait(m); // the CPU draws next
     mga_wait_idle_mmio(m->mmio);
     w8(m->mmio, 0x1FFFu, 0u); // MGAREG_CACHEFLUSH: flush G400 3D pixel write cache to VRAM
     mga_wait_idle_mmio(m->mmio);
@@ -934,14 +967,9 @@ bool mga_hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync) {
     w_crtc(mmio, 0x0D, crtcd);
     w_ecrt(mmio, 0x00, crtcext0);
     if (vsync && vram_off != m->scanout_vram_off) {
-        // Wait for the VBLANK edge (MGAREG_STATUS bit 3 = STAT_vsyncsts) so CRTC latches the new
-        // frontbuffer before the client clears the old frontbuffer (tear/flicker-free 60 Hz double buffering).
-        for (uint32_t spin = 0; spin < 200000u; ++spin) {
-            if ((r32(mmio, kMgaStatus) & 0x08u) == 0u) break;
-        }
-        for (uint32_t spin = 0; spin < 200000u; ++spin) {
-            if ((r32(mmio, kMgaStatus) & 0x08u) != 0u) break;
-        }
+        mga_vsync_arm(m, false);
+        m->flip_pending = true;
+        if (!m->dma_enabled) mga_flip_wait(m); // drawing starts with the next register
     }
     m->scanout_vram_off = vram_off;
     return true;
