@@ -633,6 +633,36 @@ the guilty resets stay with the process: the screen and the mappings are given u
 fid the server does not know, from an open of a server before it, is answered with `kErrReset`. Unfinished command
 streams take turns by process first, then by open.
 
+### Unfinished work of a client
+
+`Pace` (`gpu/gpu-srv/pace.h`) limits the GPU work that clients have unfinished to 30 ms together, with an equal share for each
+client that has some. It only uses `hw_fence` and `hw_fence_passed`; drivers without them have no limit.
+
+- The server counts commands by kind (draw, clear, copy, compute, upload, the old ones) and sets a fence when those since the last
+  one are worth a quarter of the share, after 64 commands at the latest. When fences pass, the time between them gives the mean
+  time of each kind. A client may go on while its unfinished commands are expected to take less than its share. Light clients
+  therefore need neither a clock nor a fence of their own in most command streams.
+- A kind that is not known yet starts with one command and doubles with each fence. A command that takes longer than the share
+  runs alone, so the least wait of the others is one command of each busy client.
+- A client that is held back keeps the rest of its stream in the server, like after a slice of vertices (`kPipeMore`). The server
+  looks again each millisecond or with the next request and serves the others. Later requests of the same file wait in
+  `DrmClientCtx::waiting`; closing the file answers them all with an error. A lost ring ends the limit, the stream then gets
+  `kErrReset`.
+- Known limit: when commands of one kind get costlier by far at once, what was let in with the old estimate has to run once:
+  with draws of 20 us followed by draws of 13 ms, up to 18 s in the simulation of `run_pace.sh`.
+
+Measured on the Surface Pro 3, one program that blits 64 MiB targets without end (13 ms each), a second one that draws a
+triangle and waits for it: the longest wait was 19 s, now 82 ms, 28 ms on average. `/dev/fb0/ctl` answered after up to 548 ms,
+now 0.3 ms. After the first program was killed with the pool full, the next client waited 26 s, now 0.1 s. Alone, the blits take
+as long as before, Quake has the same 730 to 760 fps at 320x240 and 176 at 1920x1080; in `glbench` a quad after a blend state change went
+from 12 to 13 us, the rest is within the noise.
+
+The server still waits for the whole GPU, now for a bounded time, in these cases: the CPU reads or writes a buffer or texture that
+the driver has no copy for (`buf_read`, `bo_write`, `surface_write`, `cpu_sync`, the software paths of copies, blits, clears, draws and
+dispatches, `/dev/fb0/data`), video memory or shader memory is full (`vram_reap`, `pipe_reap`), and for queries, fences and the
+release of objects that a driver has no hook for. A buffer of 64 KiB or more is cleared by the CPU without `hw_vram_clear`: 5 to 20 ms for
+64 MiB on the Surface. A clear queued by intel-gen6 would save that.
+
 ## GPU resets
 
 A reset takes all queued work of an engine, also that of other clients. Each client learns about its own losses:
