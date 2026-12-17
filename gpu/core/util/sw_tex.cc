@@ -701,16 +701,16 @@ void tex_sample(void* stage, const TexReq& q) {
         float lf = ti.layer != kNo ? f(s0.v[ti.layer][l]) : 0.0f;
         lf = fm::floor(fm::clamp(lf, 0.0f, 16777216.0f) + 0.5f);
         layer[l] = static_cast<uint32_t>(lf);
+        if (u.dims < 3 && ti.layer != kNo) {
+            const uint32_t n = u.lv[u.base_level].d / (ti.cube ? 6 : 1);
+            layer[l] = layer[l] < n ? layer[l] : n - 1;
+        }
         if (ti.cube) {
             for (uint32_t k = 0; k < 3; ++k) dir[l][k] = c[l][k];
             face[l] = cube_face(dir[l]);
             cube_st(dir[l], face[l], c[l][0], c[l][1]);
             c[l][2] = 0.0f;
             layer[l] = layer[l] * 6 + face[l];
-        }
-        if (u.dims < 3 && ti.layer != kNo && !ti.cube) {
-            const uint32_t n = u.lv[u.base_level].d;
-            layer[l] = layer[l] < n ? layer[l] : n - 1;
         }
     }
 
