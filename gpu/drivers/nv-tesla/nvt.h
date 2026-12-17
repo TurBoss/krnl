@@ -78,6 +78,10 @@ struct Chan {
     bool work = false; // methods or data queued after the last fence
     bool lost = false; // a fence timed out: the channel is not used again
     uint64_t waits = 0, wait_ns = 0, yields = 0, slow = 0; // fence_poll calls that waited, their time, yields, waits over 1 ms
+    // Slow waits by what was still busy 1 ms in: PFIFO fetching, PGRAPH, or neither; PGRAPH status and method then
+    uint64_t slow_fetch = 0, slow_gr = 0, slow_idle = 0;
+    uint32_t slow_gr_status = 0, slow_gr_mthd = 0;
+    uint64_t res_c = 0, res_c_bytes = 0, res_z = 0, res_z_bytes = 0; // colour and depth copies written back
 };
 
 struct Gr {

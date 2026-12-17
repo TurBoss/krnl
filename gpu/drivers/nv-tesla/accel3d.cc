@@ -828,6 +828,7 @@ bool csurf_copy(Device& d, const CSurf& c, bool to_pitch) {
 bool resolve_one(Device& d, CSurf& c) {
     if (!c.active) return true;
     if (!csurf_copy(d, c, true)) return false;
+    ++d.chan.res_c, d.chan.res_c_bytes += csurf_span(c);
     pad_dirty(d, c.key, csurf_span(c));
     c.active = false;
     c.clean = true;
@@ -1009,6 +1010,7 @@ bool zeta_copy(Device& d, const ZSurf& z, bool to_bo) {
 bool zeta_resolve_one(Device& d, ZSurf& z) {
     if (!z.active) return true;
     if (!zeta_copy(d, z, true)) return false;
+    ++d.chan.res_z, d.chan.res_z_bytes += zeta_span(z);
     pad_dirty(d, z.key, zeta_span(z));
     z.active = false;
     z.last_use = next_seq(d);
