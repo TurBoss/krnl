@@ -570,14 +570,29 @@ struct GcnTexLevel {
     uint64_t off = 0, slice_bytes = 0, total = 0;
     bool macro = false; // 2D_TILED_THIN1
 };
+inline bool gcn_tex_level_args(uint32_t bpe, uint32_t width, uint32_t height, uint32_t slices, uint32_t levels,
+                               uint32_t level, uint32_t blk, uint32_t interleave, const GcnTex2d* m2) {
+    return bpe && bpe <= 16u && !(bpe & (bpe - 1u)) && width && height && slices && levels && levels <= 16u &&
+           level < levels && width <= 16384u && height <= 16384u && slices <= 16384u && (blk == 1u || blk == 4u) &&
+           (!m2 || (interleave && m2->pitch_align && m2->height_align && m2->base_align));
+}
+// Whether level 0 is 2D_TILED_THIN1 (DegradeTo1D), as gcn_tex_level reports it in macro
+inline bool gcn_tex_level0_macro(uint32_t bpe, uint32_t width, uint32_t height, uint32_t slices, bool is3d, uint32_t levels,
+                                 uint32_t blk, uint32_t interleave, const GcnTex2d* m2) {
+    if (!m2 || !gcn_tex_level_args(bpe, width, height, slices, levels, 0u, blk, interleave, m2)) return false;
+    if (is3d) return true;
+    uint32_t w = width, h = height;
+    if (levels > 1u) w = gcn_next_pow2(w), h = gcn_next_pow2(h);
+    w = (w + blk - 1u) / blk, h = (h + blk - 1u) / blk;
+    auto up = [](uint32_t v, uint32_t a) { return (v + a - 1u) / a * a; };
+    const uint64_t pad = uint64_t{up(w, m2->pitch_align)} * up(h, m2->height_align);
+    return w >= m2->pitch_align && h >= m2->height_align && 2u * pad <= 3u * uint64_t{w} * h;
+}
 inline bool gcn_tex_level(uint32_t bpe, uint32_t width, uint32_t height, uint32_t slices, bool is3d, uint32_t levels,
                           uint32_t level, uint32_t layer, GcnTexLevel& o, uint32_t blk = 1u, uint32_t interleave = 0u,
                           const GcnTex2d* m2 = nullptr) {
     o = {};
-    if (!bpe || bpe > 16u || (bpe & (bpe - 1u)) || !width || !height || !slices || !levels || levels > 16u ||
-        level >= levels || width > 16384u || height > 16384u || slices > 16384u || (blk != 1u && blk != 4u) ||
-        (m2 && (!interleave || !m2->pitch_align || !m2->height_align || !m2->base_align)))
-        return false;
+    if (!gcn_tex_level_args(bpe, width, height, slices, levels, level, blk, interleave, m2)) return false;
     const bool tiled = interleave != 0u;
     const uint32_t pitch_align = tiled || 64u / bpe <= 8u ? 8u : 64u / bpe;
     const uint32_t slice_align = tiled ? (interleave / bpe > 64u ? interleave / bpe : 64u) : 256u / bpe > 64u ? 256u / bpe : 64u;
