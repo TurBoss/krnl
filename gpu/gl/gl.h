@@ -38,6 +38,7 @@ typedef int16_t   GLshort;
 typedef int32_t   GLint;
 typedef uint8_t   GLubyte;
 typedef uint16_t  GLushort;
+typedef uint16_t  GLhalfNV;
 typedef uint32_t  GLuint;
 typedef int32_t   GLsizei;
 typedef float     GLfloat;
@@ -228,6 +229,7 @@ typedef struct __GLsync* GLsync;
 #define GL_4_BYTES                     0x1409u
 #define GL_DOUBLE                      0x140Au
 #define GL_HALF_FLOAT                  0x140Bu
+#define GL_HALF_FLOAT_NV               0x140Bu
 #define GL_FIXED                       0x140Cu
 #define GL_UNSIGNED_SHORT_4_4_4_4      0x8033u
 #define GL_UNSIGNED_SHORT_5_5_5_1      0x8034u
@@ -753,6 +755,39 @@ void      glTexBufferRange(GLenum target, GLenum internalformat, GLuint buffer, 
 void      glPrimitiveRestartIndex(GLuint index);
 void      glPrimitiveRestartIndexNV(GLuint index);
 void      glPrimitiveRestartNV(void);
+// NV_half_float
+void      glVertex2hNV(GLhalfNV x, GLhalfNV y);
+void      glVertex2hvNV(const GLhalfNV* v);
+void      glVertex3hNV(GLhalfNV x, GLhalfNV y, GLhalfNV z);
+void      glVertex3hvNV(const GLhalfNV* v);
+void      glVertex4hNV(GLhalfNV x, GLhalfNV y, GLhalfNV z, GLhalfNV w);
+void      glVertex4hvNV(const GLhalfNV* v);
+void      glNormal3hNV(GLhalfNV x, GLhalfNV y, GLhalfNV z);
+void      glNormal3hvNV(const GLhalfNV* v);
+void      glColor3hNV(GLhalfNV r, GLhalfNV g, GLhalfNV b);
+void      glColor3hvNV(const GLhalfNV* v);
+void      glColor4hNV(GLhalfNV r, GLhalfNV g, GLhalfNV b, GLhalfNV a);
+void      glColor4hvNV(const GLhalfNV* v);
+void      glTexCoord1hNV(GLhalfNV s);
+void      glTexCoord1hvNV(const GLhalfNV* v);
+void      glTexCoord2hNV(GLhalfNV s, GLhalfNV t);
+void      glTexCoord2hvNV(const GLhalfNV* v);
+void      glTexCoord3hNV(GLhalfNV s, GLhalfNV t, GLhalfNV r);
+void      glTexCoord3hvNV(const GLhalfNV* v);
+void      glTexCoord4hNV(GLhalfNV s, GLhalfNV t, GLhalfNV r, GLhalfNV q);
+void      glTexCoord4hvNV(const GLhalfNV* v);
+void      glMultiTexCoord1hNV(GLenum target, GLhalfNV s);
+void      glMultiTexCoord1hvNV(GLenum target, const GLhalfNV* v);
+void      glMultiTexCoord2hNV(GLenum target, GLhalfNV s, GLhalfNV t);
+void      glMultiTexCoord2hvNV(GLenum target, const GLhalfNV* v);
+void      glMultiTexCoord3hNV(GLenum target, GLhalfNV s, GLhalfNV t, GLhalfNV r);
+void      glMultiTexCoord3hvNV(GLenum target, const GLhalfNV* v);
+void      glMultiTexCoord4hNV(GLenum target, GLhalfNV s, GLhalfNV t, GLhalfNV r, GLhalfNV q);
+void      glMultiTexCoord4hvNV(GLenum target, const GLhalfNV* v);
+void      glFogCoordhNV(GLhalfNV fog);
+void      glFogCoordhvNV(const GLhalfNV* fog);
+void      glSecondaryColor3hNV(GLhalfNV r, GLhalfNV g, GLhalfNV b);
+void      glSecondaryColor3hvNV(const GLhalfNV* v);
 void      glEndTransformFeedback(void);
 void      glTransformFeedbackVaryings(GLuint program, GLsizei count, const GLchar* const* varyings, GLenum mode);
 void      glGetTransformFeedbackVarying(GLuint program, GLuint index, GLsizei bufsize, GLsizei* length, GLsizei* size,
