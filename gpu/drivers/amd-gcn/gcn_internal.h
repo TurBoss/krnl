@@ -690,7 +690,8 @@ struct GcnPipeShader;
 constexpr uint32_t  kGcnVtxDivOff               = 16u * 16u;
 constexpr uint32_t  kGcnVtxSoOff                = 2u * 16u * 16u; // stream output buffer V#s
 constexpr uint32_t  kGcnVtxRingOff              = kGcnVtxSoOff + abi::kPipeMaxStreamBuffers * 16u; // ES: ESGS, copy: GSVS
-constexpr uint32_t  kGcnVtxTabBytes             = kGcnVtxRingOff + 16u;
+constexpr uint32_t  kGcnVtxEdgeOff              = kGcnVtxRingOff + 16u; // VS: edge flag bytes (R8 UINT by vertex)
+constexpr uint32_t  kGcnVtxTabBytes             = kGcnVtxEdgeOff + 16u;
 // GS: s[0:1] ring table (ESGS V#, GSVS V#), s[2:3] constants, s[4:5] textures; gs2vs offset, wave id, scratch follow
 constexpr uint32_t  kGcnGsUserSgprs             = 7u;
 constexpr uint32_t  kGcnGsTabBytes              = 16u + 16u * gpu::shader::kMaxVertexStreams; // ESGS, GSVS per stream
@@ -1352,6 +1353,7 @@ struct GcnCgOpts {
     uint16_t gs_copy_max = 0u;
     uint8_t gs_copy_streams = 1u; // copy shader: vertex streams of the GS, those above 0 for stream output only
     bool vs_primid = false; // VS without a GS: export the VGT primitive id (v2) for the FS
+    bool edge_flag = false; // VS without a GS: export the edge flag of the vertex from its byte (kGcnVtxEdgeOff)
     uint8_t samples = 0u;   // FS: sample count InterpS takes the standard locations of (0: the input's value)
 };
 // A per-vertex geometry shader input: its ESGS slot is its position in the list
@@ -1423,6 +1425,7 @@ struct GcnPipeShader {
     bool     uses_front_face = false;
     bool     uses_instance_id = false;
     bool     vs_primid = false; // VS: exports VSPrimID, needs VGT_PRIMITIVEID_EN and VGPR_COMP_CNT 2
+    bool     edge_flag = false; // VS: exports the edge flag (misc vector y), needs USE_VTX_EDGE_FLAG
     bool     writes_point_size = false, writes_layer = false;
     uint8_t  clip_dist_mask = 0u, cull_dist_mask = 0u; // VS: the slots of the 8 distances, clip ones first
     uint8_t  pos_exports = 1u; // VS: POS0 and the misc and distance vectors after it

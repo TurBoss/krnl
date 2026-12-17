@@ -162,7 +162,7 @@ constexpr uint16_t kMsgGsEmit = 0x22u, kMsgGsCut = 0x12u, kMsgGsDone = 0x03u;
 // SMRD: s_load_dword{,x2,x4,x8}, s_buffer_load_dword{,x2,x4}
 constexpr uint16_t kSmLoad2 = 1, kSmLoad4 = 2, kSmLoad8 = 3, kSmBuf4 = 10;
 // MUBUF: buffer_load_format_xyzw, buffer_load_dword(x4), buffer_store_dword
-constexpr SOp kBufLoadFmt4{3, 3}, kBufStoreFmt4{7, 7}, kBufLoad1{0x0C, 0x14}, kBufLoad4{0x0E, 0x17}, kBufStore1{0x1C, 0x1C};
+constexpr SOp kBufLoadFmt1{0, 0}, kBufLoadFmt4{3, 3}, kBufStoreFmt4{7, 7}, kBufLoad1{0x0C, 0x14}, kBufLoad4{0x0E, 0x17}, kBufStore1{0x1C, 0x1C};
 // buffer_atomic_* in AtomOp order (add, smin, smax, umin, umax, and, or, xor, swap, cmpswap)
 constexpr SOp kBufAtom[] = {{0x32, 0x42}, {0x35, 0x44}, {0x37, 0x46}, {0x36, 0x45}, {0x38, 0x47},
                             {0x39, 0x48}, {0x3A, 0x49}, {0x3B, 0x4A}, {0x30, 0x40}, {0x31, 0x41}};
@@ -3221,6 +3221,9 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
     // ES: es2gs offset; GS: gs2vs offset and wave id
     const bool es = g.vs && opts.es, copy = g.vs && opts.gs_copy_max, vs_primid = g.vs && !es && !copy && opts.vs_primid;
     out_meta.vs_primid = vs_primid;
+    const bool edge = g.vs && !es && !copy && opts.edge_flag;
+    out_meta.edge_flag = edge;
+    uint32_t r_edge = kNone;
     const gpu::pipe::StreamOut* so = g.vs && !es && opts.so && opts.so->nbuf ? opts.so : nullptr;
     const uint32_t hw_sgprs = g.cs   ? kGcnCsSgprs
                               : so   ? kGcnVsUserSgprs + 2u + so->nbuf + 1u
@@ -3340,6 +3343,14 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
             for (uint8_t c = 0; c < 4; ++c) g.copy(R(g.io_reg(g.in_vr, i, c)), R(v.v, c));
         }
         if (vs_primid && hw_vgprs < 3u) hw_vgprs = 3u;
+        if (edge) { // byte of the vertex as R8 UINT, 0 or 1 (radeonsi's umin with 1)
+            const Opd eb = g.smrd(kSmLoad4, R(g.r_vtab), kGcnVtxEdgeOff, 4), ev = g.tv();
+            g.wait_lgkm();
+            g.mubuf(kBufLoadFmt1, ev, R(vid), eb, H(kInl0), 0, kFIdxen);
+            g.wait_vm();
+            r_edge = g.vreg(Rc::kV);
+            g.valu(VOp::kMinU, R(r_edge), H(128u + 1u), ev);
+        }
     } else if (g.gs) {
         // v0, v1 vertex offsets 0, 1, v2 primitive id, v3..v6 offsets 2..5, v7 invocation id (SI-VI)
         g.r_vtab = g.fixed(Rc::kS, 0, 2);
@@ -3695,10 +3706,12 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
         // position vectors after POS0 come packed in the order the PA takes them: misc (point size x, layer z),
         // then clip distances 0..3 and 4..7 (radeonsi's VS_OUT_MISC_VEC_ENA, VS_OUT_CCDIST0/1_VEC_ENA)
         uint8_t pos_n = 1;
-        if (psize_idx >= 0 || layer_idx >= 0) {
-            const Opd v[4] = {psize_idx >= 0 ? outv(static_cast<uint32_t>(psize_idx), 0) : Opd{}, {},
+        if (psize_idx >= 0 || layer_idx >= 0 || r_edge != kNone) { // edge flag y, an integer
+            const Opd v[4] = {psize_idx >= 0 ? outv(static_cast<uint32_t>(psize_idx), 0) : Opd{},
+                              r_edge != kNone ? R(r_edge) : Opd{},
                               layer_idx >= 0 ? outv(static_cast<uint32_t>(layer_idx), 0) : Opd{}, {}};
-            g.exp(static_cast<uint8_t>(12u + pos_n++), v, (psize_idx >= 0 ? 0x1u : 0u) | (layer_idx >= 0 ? 0x4u : 0u), 0);
+            g.exp(static_cast<uint8_t>(12u + pos_n++), v,
+                  (psize_idx >= 0 ? 0x1u : 0u) | (r_edge != kNone ? 0x2u : 0u) | (layer_idx >= 0 ? 0x4u : 0u), 0);
         }
         // the 8 distances of the PA: clip distance k in slot k, cull distances packed behind the written clip
         // components (radeonsi's culldist_mask << num_clipdist)

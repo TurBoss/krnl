@@ -362,6 +362,14 @@ ImgFmtDesc map_tex_fmt(P::PipeFmt f) {
     return d;
 }
 
+// Row pitch in texels of LINEAR_GENERAL images: 256 bytes and at least 64 texels (addrlib's interleaved rule;
+// Kabini reads rows of 8-byte texels 32 apart from 64)
+uint32_t lin_pitch_align(uint32_t bpp) { return bpp >= 4u ? 64u : 256u / bpp; }
+uint32_t lin_pitch_bytes(uint32_t row, uint32_t bpp) {
+    const uint32_t a = lin_pitch_align(bpp) * bpp;
+    return (row + a - 1u) / a * a;
+}
+
 struct VtxFmtDesc {
     uint32_t data_fmt = 0u;
     uint32_t num_fmt = 0u;
@@ -720,12 +728,14 @@ void gs_copy_module(const GcnGsInfo& gi, S::Module& cm) {
     cm.emit(S::Op::kRet);
 }
 // primid: without a GS the VS exports the VGT primitive id for an FS that reads it (radeonsi vs_export_prim_id)
+// edge: the VS exports the edge flags of polygon edges (edge_flags)
 GcnPipeShader* vs_for_stream(GcnDev* d, GcnPipeShader* vs, const P::State& st, const GcnGsInfo* gi = nullptr,
-                             bool primid = false) {
-    if (!st.so.nbuf && !primid) return vs;
+                             bool primid = false, bool edge = false) {
+    if (!st.so.nbuf && !primid && !edge) return vs;
     if (!vs->variants) return no(d, "stream output variant"), nullptr;
     for (GcnPipeShader* v : vs->variants->list)
-        if (!v->es && v->vs_primid == primid && (st.so.nbuf ? so_same(v->so, st.so) : !v->so)) return v;
+        if (!v->es && v->vs_primid == primid && v->edge_flag == edge && (st.so.nbuf ? so_same(v->so, st.so) : !v->so))
+            return v;
     S::Module m;
     if (gi) gs_copy_module(*gi, m);
     else if (!S::deserialize(vs->variants->wire.data(), vs->variants->wire.size(), m))
@@ -733,7 +743,7 @@ GcnPipeShader* vs_for_stream(GcnDev* d, GcnPipeShader* vs, const P::State& st, c
     GcnCgOpts o;
     o.so = &st.so;
     o.gs_copy_max = vs->gs_copy ? vs->gs_max_vert : 0u, o.gs_copy_streams = vs->gs_copy ? vs->gs_streams : 1u;
-    o.vs_primid = primid;
+    o.vs_primid = primid, o.edge_flag = edge;
     GcnPipeShader* v = shader_upload(d, m, o);
     if (!v) return no(d, "stream output variant"), nullptr;
     if (!vs->variants->list.push(v)) {
@@ -791,6 +801,16 @@ bool gs_takes(S::GsPrim g, abi::PipePrim p) {
     return false;
 }
 
+// Edge flags of the draw's vertices matter for polygons drawn as lines or points; the edges of geometry shader
+// output all are boundaries
+bool edge_flags(const P::State& st, abi::PipePrim p) {
+    using PP = abi::PipePrim;
+    const bool poly = p == PP::kTriangles || p == PP::kTriangleStrip || p == PP::kTriangleFan || p == PP::kQuads ||
+                      p == PP::kQuadStrip || p == PP::kPolygon;
+    return st.edge.on && !st.gs && !st.tes_ir && poly &&
+           (st.rs.poly_front != abi::PipePolyMode::kFill || st.rs.poly_back != abi::PipePolyMode::kFill);
+}
+
 // The hardware stages of a draw: the vertex shader (as ES before a geometry shader), the GS and the shader in the
 // VS stage (the vertex shader, else the GS copy shader), each with the stream output variant where it applies
 struct DrawShaders {
@@ -801,7 +821,7 @@ bool draw_shaders(GcnDev* d, const P::State& st, abi::PipePrim prim, DrawShaders
         bool primid = false;
         const GcnPipeShader* fs = gcn_sh(st.fs);
         for (uint32_t k = 0u; k < fs->num_params; ++k) primid |= fs->varyings[k].sem == S::Sem::kPrimitiveId;
-        ds.vx = ds.vs = vs_for_stream(d, gcn_sh(st.vs), st, nullptr, primid);
+        ds.vx = ds.vs = vs_for_stream(d, gcn_sh(st.vs), st, nullptr, primid, edge_flags(st, prim));
         return ds.vs != nullptr;
     }
     ds.gs = gcn_sh(st.gs);
@@ -1787,8 +1807,8 @@ uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t m
             if (tb.tex.stencil) tex_mc += zl.s_off;
         }
         if (db_tiled) pitch_px = (pitch_px + 7u) & ~7u;
-        // GCN LINEAR_GENERAL requires 256-byte row pitch and 256-byte base alignment
-        const uint32_t align_px = (tf.bpp >= 256u) ? 1u : (256u / tf.bpp);
+        // LINEAR_GENERAL needs its row pitch and a 256-byte base alignment
+        const uint32_t align_px = lin_pitch_align(tf.bpp);
         if (ms) tex_mc = mv.mc, pitch_px = mv.pitch, last_lvl = static_cast<uint32_t>(__builtin_ctz(tb.tex.samples));
         if (!ms && !db_tiled && !col_drv && ((pitch_px & (align_px - 1u)) != 0u || (tb.tex.mem.vram & 255u) != 0u)) {
             const uint32_t apitch = (ew + align_px - 1u) & ~(align_px - 1u);
@@ -2393,6 +2413,13 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         for (uint32_t s = 0u; s < gs->gs_streams; ++s) // the streams' regions of a wave one after another
             write_ring_vsharp(gstab + 4u + s * 4u, gsvs_mc + uint64_t{s} * stride * 64u, stride, 64u, true, 1u, d->gen);
     }
+    if (vs->edge_flag) { // a byte per vertex as R8 UINT; vertices past the buffer read 0 (no edge)
+        const uint8_t swz[4] = {4u, 0u, 0u, 0u};
+        const uint32_t stride = st.edge.stride ? st.edge.stride : 1u;
+        const uint64_t n = st.edge.mem.size / stride;
+        write_vsharp(vtab + kGcnVtxEdgeOff / 4u, d->vram_mc_base + st.edge.mem.vram, stride,
+                     static_cast<uint32_t>(n > 0xFFFFFFFFu ? 0xFFFFFFFFu : n), kGcnBufFmt8, kGcnBufNumUint, swz);
+    }
     for (uint32_t b = 0u; b < st.so.nbuf; ++b) { // raw V#s of the stream buffers, stores bounded by their size
         const uint8_t swz[4] = {4u, 5u, 6u, 7u};
         const P::StreamBuffer& sb = st.so.buf[b];
@@ -2782,9 +2809,10 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     // USE_VTX_POINT_SIZE, USE_VTX_RENDER_TARGET_INDX on layered targets, VS_OUT_MISC_VEC_ENA and _SIDE_BUS_ENA,
     // VS_OUT_CCDIST0/1_VEC_ENA, CLIP_DIST_ENA of the enabled clip distances and CULL_DIST_ENA of the written cull
     // distances (radeonsi si_get_vs_out_cntl)
-    const bool misc = vs->writes_point_size || vs->writes_layer;
+    const bool misc = vs->writes_point_size || vs->writes_layer || vs->edge_flag;
     const uint32_t dists = vs->clip_dist_mask | vs->cull_dist_mask;
     const uint32_t vs_out_cntl = (st.rs.clip_mask & 0xFFu) | uint32_t{vs->cull_dist_mask} << 8 | (vtx_psize ? 1u << 16 : 0u) |
+                                 (vs->edge_flag ? 1u << 17 : 0u) | // USE_VTX_EDGE_FLAG
                                  (vs->writes_layer && layered_targets(st) ? 1u << 18 : 0u) |
                                  (misc ? 1u << 21 | 1u << 24 : 0u) | ((dists & 0x0Fu) ? 1u << 22 : 0u) |
                                  ((dists & 0xF0u) ? 1u << 23 : 0u);
@@ -3629,7 +3657,9 @@ const char* blit_draw_refusal(const P::Surface& ds, const P::Surface& ss, uint32
     // integer texels pass through as raw words: both sides integer or neither
     if (!depth && P::fmt_is_integer(ss.fmt) != P::fmt_is_integer(ds.fmt))
         return val = pipe_ev(ss.fmt), "blit between integer and other formats";
-    if (ds.mem.vram & 255u) return "blit destination alignment";
+    // linear colour destinations off the CB's 256-byte base alignment take the staged draw (CP DMA rows of dwords)
+    if ((ds.mem.vram & 255u) && (depth || !ds.pitch || col_layout(ds) || ((ds.mem.vram | ds.pitch) & 3u)))
+        return "blit destination alignment";
     if (depth && (ss.mem.vram & 255u)) return "blit source alignment";
     return nullptr;
 }
@@ -3690,7 +3720,8 @@ bool blit_draw_staged(GcnDev* d, const P::Surface& ds, const P::Rect& dr, const 
 bool blit_draw_tc(GcnDev* d, const P::Surface& ds, const P::Rect& dr, const P::Surface& ss, const float tc_px[4],
                   abi::PipeFilter filter, bool scaled) {
     const bool depth = is_draw_depth(ds.fmt);
-    if (!depth && !cb_linear_pitch_ok(ds)) return blit_draw_staged(d, ds, dr, ss, tc_px, filter, scaled);
+    if (!depth && (!cb_linear_pitch_ok(ds) || (ds.mem.vram & 255u)))
+        return blit_draw_staged(d, ds, dr, ss, tc_px, filter, scaled);
     if (col_layout(ss) && !ss.level && !fc_eliminate(d, ss.mem.vram)) return false;
     if (!ss.level && !hz_decompress(d, ss.mem.vram)) return false;
     P::State* st = meta_state(d);
@@ -3883,7 +3914,7 @@ bool zs_write(GcnDev* d, const P::Surface& ds, uint32_t x, uint32_t y, uint32_t 
     uint32_t val = FbDev::kPipeNoReasonVal;
     if (const char* why = zs_refusal(nullptr, ds, l, val)) return no(d, why, val);
     if (uint64_t{x} + w > ds.width || uint64_t{y} + h > ds.height) return no(d, "depth write region");
-    const uint32_t bpp = P::fmt_info(ds.fmt).bytes, pitch = (w * bpp + 255u) & ~255u;
+    const uint32_t bpp = P::fmt_info(ds.fmt).bytes, pitch = lin_pitch_bytes(w * bpp, bpp);
     const uint32_t band = zs_band_rows(d, pitch, h);
     if (!band) return no(d, "depth write width", w);
     gcn_pipe_flush_rt(d);
@@ -4502,7 +4533,8 @@ const char* img_entry(const GcnDev* d, const P::Image& im, GcnImgEntry& e, uint3
     const uint32_t type = t.target == abi::PipeTexTarget::kBuffer ? 0u : is3d || cube ? kGcnImgType2DArray : img_type(t);
     GcnTexLevel cl;
     const bool chain = t.driver_layout && col_chain_level(d, t, l, 0u, cl);
-    const bool lin = !t.driver_layout && !((va | pitch) & 255u) && (n <= 1u || slice == pitch * h) && pitch / bpp <= 0x4000u;
+    const bool lin = !t.driver_layout && !(va & 255u) && !(pitch % bpp) && !(pitch / bpp % lin_pitch_align(bpp)) &&
+                     (n <= 1u || slice == pitch * h) && pitch / bpp <= 0x4000u;
     if (tf.valid && !tf.internal && (type == kGcnImgType1D || type == kGcnImgType2D || type == kGcnImgType1DArray ||
                                      type == kGcnImgType2DArray) && (chain || lin)) {
         const uint32_t first = chain && !is3d ? t.first_layer : 0u;
@@ -4666,7 +4698,7 @@ bool col_upload(GcnDev* d, const P::Texture& t, uint32_t level, uint32_t layer, 
     const uint32_t ex = x / blk, ey = y / blk, ew = (w + blk - 1u) / blk, eh = (h + blk - 1u) / blk;
     const uint32_t lew = (lw + blk - 1u) / blk, leh = (lh + blk - 1u) / blk;
     const bool dma = cl.tile_index == kGcnTileLinearAligned && ex == 0u && ew == lew;
-    const uint32_t row = ew * bpe, pitch = dma ? cl.pitch_px * bpe : (row + 255u) & ~255u;
+    const uint32_t row = ew * bpe, pitch = dma ? cl.pitch_px * bpe : lin_pitch_bytes(row, bpe);
     const uint32_t band = zs_band_rows(d, pitch, eh);
     GcnPipeShader* cs = dma ? nullptr : meta_shader(d, kMetaUpload);
     if (!band || (!dma && (!cs || pitch / bpe > 0x4000u))) return done = false, true;
@@ -4731,7 +4763,7 @@ bool col_download(GcnDev* d, const P::Texture& t, uint32_t level, uint32_t layer
     if (x > lw || w > lw - x || y > lh || h > lh - y || (x | y) % blk || layer >= n || !w || !h) return true;
     const uint32_t ex = x / blk, ey = y / blk, ew = (w + blk - 1u) / blk, eh = (h + blk - 1u) / blk;
     const uint32_t lew = (lw + blk - 1u) / blk, leh = (lh + blk - 1u) / blk;
-    const uint32_t row = ew * bpe, pitch = (row + 255u) & ~255u;
+    const uint32_t row = ew * bpe, pitch = lin_pitch_bytes(row, bpe);
     const uint32_t band = zs_band_rows(d, pitch, eh);
     GcnPipeShader* cs = meta_shader(d, kMetaDownload);
     if (!band || !cs || pitch / bpe > 0x4000u) return true;
