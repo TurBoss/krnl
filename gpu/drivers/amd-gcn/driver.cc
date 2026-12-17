@@ -316,9 +316,11 @@ void gcn_ring_emit(GcnDev* d, uint32_t dw) {
     ++d->ring_work;
 }
 
-// The traced registers: DB_RENDER_CONTROL..DB_DEPTH_SLICE, DB_DEPTH_CONTROL..DB_SHADER_CONTROL, PA_SC_AA_CONFIG,
+// The traced registers: DB_RENDER_CONTROL..DB_DEPTH_SLICE (with the screen scissor), the window offset and scissor,
+// the generic and viewport 0 scissors, viewport 0, DB_DEPTH_CONTROL..DB_SHADER_CONTROL, PA_SC_AA_CONFIG,
 // CB_COLOR0_BASE..CB_COLOR0_FMASK_SLICE
-constexpr uint32_t kTraceRanges[4][2] = {{0x28000u, 0x2805Cu}, {0x28800u, 0x2880Cu}, {0x28BE0u, 0x28BE0u}, {0x28C60u, 0x28C8Cu}};
+constexpr uint32_t kTraceRanges[7][2] = {{0x28000u, 0x2805Cu}, {0x28200u, 0x2820Cu}, {0x28240u, 0x28254u}, {0x2843Cu, 0x28450u},
+                                         {0x28800u, 0x2880Cu}, {0x28BE0u, 0x28BE0u}, {0x28C60u, 0x28C8Cu}};
 constexpr uint32_t kTraceDraws = 12u;
 uint32_t trace_count() {
     uint32_t cnt = 0u;
