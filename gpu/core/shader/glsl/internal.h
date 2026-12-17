@@ -297,6 +297,7 @@ constexpr uint8_t kFnSubType = 16; // a subroutine type: calls the function of i
 struct Function {
     uint32_t name;
     Type ret;
+    uint8_t ret_prec = 0;     // GLSL ES precision of the result
     uint32_t params, nparams; // symbol ids in Shader::lists
     uint32_t body = kNone;
     uint32_t line = 0;
