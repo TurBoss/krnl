@@ -38,12 +38,14 @@ struct Plane {
     uint64_t start = 0; // in the texture
     Aspect a;
     ShadowKind kind = ShadowKind::kColor;
+    uint32_t parts = 1; // texels of a.view in an element: copies draw those too large for a target in these tiles in halves
 };
 
 bool plane_of(const Device& d, const P::Texture& t, ShadowKind kind, Plane& p) {
     if (!target_aspect(d, t.fmt, kind, p.a)) return false;
     if (hw_caps(d).zs_combined && kind == ShadowKind::kStencil) kind = ShadowKind::kDepth;
     p.kind = kind, p.y = native_layout(d, t, kind, p.a.bytes);
+    if (p.y.tiled && !p.y.tiled_x && p.a.bytes > hw_caps(d).max_tiled_bytes) p.parts = 2, p.a.view = p.a.linear = fmt_uint_alias(p.a.bytes / 2);
     if (kind == ShadowKind::kStencil)
         if (Aspect z; target_aspect(d, t.fmt, ShadowKind::kDepth, z)) p.start = native_layout(d, t, ShadowKind::kDepth, z.bytes).bytes;
     return p.y.bytes != 0;
@@ -62,15 +64,15 @@ void place(const Device& d, const P::Mem& m, const Plane& p, HwSurf& s) {
     s.tiled_x = p.y.tiled_x, s.tiled_y = p.y.tiled && !p.y.tiled_x;
 }
 
-// One image of a plane for copies of its elements as unsigned integers, where x and y have to be added. Elements are blocks
+// One image of a plane for copies of its parts as unsigned integers, where x and y have to be added. Elements are blocks
 // for compressed formats, whose levels are parts of one large image as the hardware aligns those of other formats differently.
 // flat: without levels, layers and the layout of such
 HwSurf elements(const Device& d, const P::Texture& t, const Plane& p, uint32_t level, uint32_t slice, uint32_t& x, uint32_t& y, bool flat = false) {
     HwSurf s;
     place(d, t.mem, p, s);
     s.format = p.a.view, s.integer = true, x = y = 0;
-    const uint32_t bw = block(t), w = (minify(t.width, level) + bw - 1) / bw, h = (minify(t.height, level) + bw - 1) / bw;
-    if (!flat && p.y.tiled && !p.y.w_tiled && !p.y.volume && bw == 1) {
+    const uint32_t bw = block(t), w = (minify(t.width, level) + bw - 1) / bw * p.parts, h = (minify(t.height, level) + bw - 1) / bw;
+    if (!flat && p.y.tiled && !p.y.w_tiled && !p.y.volume && bw == 1 && p.parts == 1) {
         s.width = t.width, s.height = t.height, s.lod = s.min_lod = level, s.layer = slice;
         return s;
     }
@@ -82,9 +84,9 @@ HwSurf elements(const Device& d, const P::Texture& t, const Plane& p, uint32_t l
         return s;
     }
     const Tile tile = tile_of(p.y);
-    const uint32_t columns = p.y.w_tiled ? kTileW : tile.bytes / p.a.bytes, rows = p.y.w_tiled ? kTileW : tile.rows;
-    s.addr += uint64_t{at.y / rows * tile.rows} * s.pitch + uint64_t{at.x / columns} * (kTileBytes * kTileRows);
-    x = at.x % columns, y = at.y % rows;
+    const uint32_t columns = p.y.w_tiled ? kTileW : tile.bytes * p.parts / p.a.bytes, rows = p.y.w_tiled ? kTileW : tile.rows;
+    s.addr += uint64_t{at.y / rows * tile.rows} * s.pitch + uint64_t{at.x * p.parts / columns} * (kTileBytes * kTileRows);
+    x = at.x * p.parts % columns, y = at.y % rows;
     s.width = x + w, s.height = y + h, s.bytes = 0;
     return s;
 }
@@ -132,8 +134,9 @@ bool region_draws(const Device& d, const P::Texture& t, uint32_t level, uint32_t
         CopyRect c;
         uint32_t x, y;
         HwSurf tex = elements(d, t, p[i], level, slice, x, y), lin = linear;
-        lin.integer = true, lin.width = r.w, lin.height = r.h;
-        x += r.x, y += r.y;
+        const uint32_t parts = p[i].parts;
+        lin.integer = true, lin.width = r.w * parts, lin.height = r.h;
+        x += r.x * parts, y += r.y;
         lin.format = aspect ? p[i].a.view : p[i].a.linear;
         if (to_linear) {
             if (!aspect) c.mask = p[i].a.mask;
@@ -144,7 +147,7 @@ bool region_draws(const Device& d, const P::Texture& t, uint32_t level, uint32_t
             if (!aspect) lin.swizzle[0] = static_cast<uint8_t>(4 + p[i].a.channel);
             c.dst = tex, c.src = lin, c.dx = x, c.dy = y;
         }
-        c.w = r.w, c.h = r.h;
+        c.w = r.w * parts, c.h = r.h;
         if (!out.push(c)) return false;
     }
     return !out.empty();
