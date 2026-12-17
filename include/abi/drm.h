@@ -524,6 +524,7 @@ constexpr uint32_t kPipeFeat2MirrorClamp = 1u << 11; // PipeWrap::kMirrorClampTo
 constexpr uint32_t kPipeFeat2ShaderPrecision = 1u << 12;
 constexpr uint32_t kPipeFeat2GroupVote = 1u << 13;       // shader::Op::kVoteAny
 constexpr uint32_t kPipeFeat2FineDerivatives = 1u << 14; // kDdx within the pixel's own row of the quad, kDdy within its column
+constexpr uint32_t kPipeFeat2TargetReads = 1u << 15;     // a draw may sample texels of its own targets that earlier draws wrote
 
 // Limits of the executing backend; 0 = no fixed limit. Point size and line width are f32 bits.
 struct PipeCaps {

@@ -2778,6 +2778,8 @@ void glGetIntegerv(GLenum pname, GLint* params) {
         params[0] = static_cast<GLint>(g.bound_indirect);
     } else if (pname == GL_QUERY_BUFFER_BINDING && has_glsl(g)) {
         params[0] = static_cast<GLint>(g.bound_query_buf);
+    } else if (pname == GL_PARAMETER_BUFFER_BINDING && has_glsl(g)) {
+        params[0] = static_cast<GLint>(g.bound_param_buf);
     } else if (pname == GL_MAX_TEXTURE_BUFFER_SIZE && tex_buffer_ok()) {
         params[0] = static_cast<GLint>(g.pipe_caps.max_texel_buffer);
     } else if (pname == GL_TEXTURE_BUFFER_OFFSET_ALIGNMENT && tex_buffer_ok()) {
@@ -5325,6 +5327,7 @@ void glDeleteBuffers(GLsizei n, const GLuint* buffers) {
             if (g.bound_copy_read == id) g.bound_copy_read = 0u;
             if (g.bound_indirect == id) g.bound_indirect = 0u;
             if (g.bound_query_buf == id) g.bound_query_buf = 0u;
+            if (g.bound_param_buf == id) g.bound_param_buf = 0u;
             if (g.bound_copy_write == id) g.bound_copy_write = 0u;
             xfb_buffer_deleted(id);
             ubo_buffer_deleted(id);
@@ -6174,7 +6177,7 @@ void glint::query_start(GLenum target, uint32_t stream, GLuint id) {
     *cur = id;
     const uint32_t t = query_target(target);
     xfb_query_drop(id);
-    if (t == kNoQueryTarget) q.result = xfb_count(target, stream); // counted on the CPU, the difference is the result
+    if (t == kNoQueryTarget) xfb_count_close(), q.result = xfb_count(target, stream); // counted on the CPU, the difference is the result
     else if (query_bits(target)) q.on_server = query_cmd(abi::GpuCmdOp::kPipeQueryBegin, id, t);
 }
 
@@ -6216,15 +6219,15 @@ bool query_value(GLuint id, GLenum pname, uint64_t& v) {
     if (q->pending) {
         uint64_t r = 0u;
         const bool wait = pname == GL_QUERY_RESULT;
-        if (q->target == GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN) {
+        if (query_target(q->target) == kNoQueryTarget && q->target != GL_TIMESTAMP) {
             q->pending = !xfb_query_result(id, wait, q->result);
         } else {
             const QueryPoll p = query_poll(id, wait, r);
-            if (p == QueryPoll::kReady) q->result = r + (q->gpu_part ? q->result : 0u);
+            if (p == QueryPoll::kReady) q->result = r;
             q->pending = p == QueryPoll::kPending;
         }
     }
-    const uint64_t n = q->target == GL_ANY_SAMPLES_PASSED ? q->result != 0u : q->result;
+    const uint64_t n = q->target == GL_ANY_SAMPLES_PASSED || overflow_target(q->target) ? q->result != 0u : q->result;
     v = pname != GL_QUERY_RESULT_AVAILABLE ? n : (q->pending ? GL_FALSE : GL_TRUE);
     return pname != GL_QUERY_RESULT_NO_WAIT || !q->pending;
 }
@@ -6259,13 +6262,13 @@ void glBeginConditionalRender(GLuint id, GLenum mode) {
     const GlQuery* q = find_query(g, id);
     if (g.cond_query) return set_err(GL_INVALID_OPERATION);
     if (!q || !q->created) return set_err(GL_INVALID_VALUE);
-    uint64_t known = GL_TRUE, samples = 0u;
+    uint64_t known = GL_TRUE, result = 0u;
     const bool wait = mode == GL_QUERY_WAIT || mode == GL_QUERY_BY_REGION_WAIT;
-    if (q->active || query_target(q->target) != kQuerySamples) return set_err(GL_INVALID_OPERATION);
+    if (q->active || (query_target(q->target) != kQuerySamples && !overflow_target(q->target))) return set_err(GL_INVALID_OPERATION);
     flush_tris();
     if (!wait && !query_value(id, GL_QUERY_RESULT_AVAILABLE, known)) return;
-    if (known && !query_value(id, GL_QUERY_RESULT, samples)) return;
-    g.cond_query = id, g.cond_discard = known && (samples != 0u) == inverted;
+    if (known && !query_value(id, GL_QUERY_RESULT, result)) return;
+    g.cond_query = id, g.cond_discard = known && (result != 0u) == inverted;
 }
 
 void glEndConditionalRender() {
@@ -7126,7 +7129,9 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glShaderStorageBlockBinding),
         GL_PROC(glGetActiveAtomicCounterBufferiv),
         GL_PROC(glBindImageTexture),
-        GL_PROC(glMemoryBarrier),
+        GL_PROC(glMemoryBarrier), GL_PROC(glTextureBarrier), GL_PROC(glTextureBarrierNV),
+        GL_PROC(glMultiDrawArraysIndirectCount), GL_PROC(glMultiDrawArraysIndirectCountARB),
+        GL_PROC(glMultiDrawElementsIndirectCount), GL_PROC(glMultiDrawElementsIndirectCountARB),
         GL_PROC(glDispatchCompute),
         GL_PROC(glClipControl),
         GL_PROC(glGetGraphicsResetStatus),

@@ -524,6 +524,14 @@ void glPatchParameterfv(GLenum pname, const GLfloat *values);
 #define GL_QUERY_BY_REGION_WAIT       0x8E15u
 #define GL_QUERY_BY_REGION_NO_WAIT    0x8E16u
 // GL_ARB_conditional_render_inverted
+#define GL_PARAMETER_BUFFER_ARB             0x80EEu
+#define GL_PARAMETER_BUFFER                 GL_PARAMETER_BUFFER_ARB
+#define GL_PARAMETER_BUFFER_BINDING_ARB     0x80EFu
+#define GL_PARAMETER_BUFFER_BINDING         GL_PARAMETER_BUFFER_BINDING_ARB
+#define GL_TRANSFORM_FEEDBACK_OVERFLOW_ARB  0x82ECu
+#define GL_TRANSFORM_FEEDBACK_OVERFLOW      GL_TRANSFORM_FEEDBACK_OVERFLOW_ARB
+#define GL_TRANSFORM_FEEDBACK_STREAM_OVERFLOW_ARB 0x82EDu
+#define GL_TRANSFORM_FEEDBACK_STREAM_OVERFLOW GL_TRANSFORM_FEEDBACK_STREAM_OVERFLOW_ARB
 #define GL_QUERY_WAIT_INVERTED              0x8E17u
 #define GL_QUERY_NO_WAIT_INVERTED           0x8E18u
 #define GL_QUERY_BY_REGION_WAIT_INVERTED    0x8E19u
@@ -3109,6 +3117,12 @@ void glGetActiveAtomicCounterBufferiv(GLuint program, GLuint bufferIndex, GLenum
 #define GL_MAX_COMBINED_IMAGE_UNIFORMS                       0x90CF
 void glBindImageTexture(GLuint unit, GLuint texture, GLint level, GLboolean layered, GLint layer, GLenum access, GLenum format);
 void glMemoryBarrier(GLbitfield barriers);
+void glTextureBarrier();
+void glTextureBarrierNV();
+void glMultiDrawArraysIndirectCount(GLenum mode, const GLvoid* indirect, GLintptr drawcount, GLsizei maxdrawcount, GLsizei stride);
+void glMultiDrawArraysIndirectCountARB(GLenum mode, const GLvoid* indirect, GLintptr drawcount, GLsizei maxdrawcount, GLsizei stride);
+void glMultiDrawElementsIndirectCount(GLenum mode, GLenum type, const GLvoid* indirect, GLintptr drawcount, GLsizei maxdrawcount, GLsizei stride);
+void glMultiDrawElementsIndirectCountARB(GLenum mode, GLenum type, const GLvoid* indirect, GLintptr drawcount, GLsizei maxdrawcount, GLsizei stride);
 
 // GL_ARB_compute_shader
 #define GL_COMPUTE_SHADER                                    0x91B9

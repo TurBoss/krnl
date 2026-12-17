@@ -173,11 +173,13 @@ struct GlXfbObject {
     uint64_t range_at[kMaxStreams]; // vertices ahead of the ranges that draws with one append to
     bool recording() const { return active && !paused; }
 };
-// Primitives that draws with a geometry shader recorded: counted by server query kCountQuery + index on behalf of a
-// feedback object and the query active meanwhile
+enum PrimQuery : uint32_t { kPrimsGenerated, kPrimsWritten, kStreamOverflow, kAnyOverflow, kPrimQueries, kPrimCounts = 2 };
+// Primitives that draws with a geometry shader made or recorded: counted by server query kCountQuery + index on behalf
+// of a feedback object and the queries active meanwhile. An overflow is the difference of the two counts.
 struct GlXfbCount {
     bool     allocated, ready, used; // used: the server has its query
-    uint32_t object, query;          // object: name + 1; 0 for none or gone
+    bool     generated;
+    uint32_t object, query, over[2]; // object: name + 1; 0 for none or gone. over: queries of the stream's and of any overflow
     uint64_t value;
     uint32_t stream;
 };
@@ -185,9 +187,9 @@ constexpr uint32_t kCountQuery = 0x40000000u; // above the query names
 struct GlXfb : GlXfbObject {
     uint32_t object; // its name
     uint32_t bound;  // GL_TRANSFORM_FEEDBACK_BUFFER
-    uint64_t generated, written; // primitives so far, without those of GlXfbCount
-    uint32_t query[2][kMaxStreams]; // active queries of these counts by vertex stream
-    uint32_t count[kMaxStreams];    // index + 1 of the open GlXfbCount
+    uint64_t generated, written, lost; // primitives so far, without those of GlXfbCount; lost: no room for them in a recording
+    uint32_t query[kPrimQueries][kMaxStreams]; // active queries by vertex stream, of kAnyOverflow the first only
+    uint32_t count[kPrimCounts][kMaxStreams];  // index + 1 of the open GlXfbCount
     uint32_t appends;            // name + 1 of the object the pipe can append to
 };
 
@@ -845,6 +847,7 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     uint32_t  bound_tex_buf;
     uint32_t  bound_indirect; // ARB_draw_indirect
     uint32_t  bound_query_buf; // ARB_query_buffer_object
+    uint32_t  bound_param_buf; // ARB_indirect_parameters
     uint32_t  restart_index; // GL_PRIMITIVE_RESTART
     GLuint    base_instance; // first element of per-instance arrays in the draw in progress (ARB_base_instance)
     GLint     base_vertex;   // added to the indices of the draw in progress (ARB_draw_elements_base_vertex)
@@ -1112,7 +1115,11 @@ size_t xfb_room(const GlXfbBinding& b); // bytes of the buffer range
 void prim_queries(bool on);
 bool xfb_query_result(uint32_t id, bool wait, uint64_t& v); // adds the counts of query id, false while one is pending
 void xfb_query_drop(uint32_t id);
-inline void xfb_count_close() { for (uint32_t& c : ctx().xfb.count) c = 0u; } // the next draw with a geometry shader starts another
+inline void xfb_count_close() { // the next draw with a geometry shader starts others
+    for (auto& k : ctx().xfb.count)
+        for (uint32_t& c : k) c = 0u;
+}
+inline bool overflow_target(GLenum target) { return target == GL_TRANSFORM_FEEDBACK_OVERFLOW || target == GL_TRANSFORM_FEEDBACK_STREAM_OVERFLOW; }
 GlXfbObject* xfb_object(GLuint name); // object of a name, 0 for the default one; nullptr with an error for others
 uint64_t xfb_verts(const GlXfbObject& o, uint32_t name, uint32_t stream); // vertices recorded, waits for those of geometry shaders
 bool xfb_uses_buffer(uint32_t id);     // by an object other than the bound one
@@ -1231,6 +1238,7 @@ inline uint32_t* buf_binding(GlContext& g, GLenum target) {
     case GL_DISPATCH_INDIRECT_BUFFER: return compute_ok() ? &g.storage.dispatch_bound : nullptr;
     case GL_DRAW_INDIRECT_BUFFER: return has_glsl(g) ? &g.bound_indirect : nullptr;
     case GL_QUERY_BUFFER:         return has_glsl(g) ? &g.bound_query_buf : nullptr;
+    case GL_PARAMETER_BUFFER:     return has_glsl(g) ? &g.bound_param_buf : nullptr;
     case GL_TEXTURE_BUFFER:       return tex_buffer_ok() ? &g.bound_tex_buf : nullptr;
     default:                      return nullptr;
     }
@@ -1269,7 +1277,7 @@ inline uint32_t query_target(GLenum target) {
 // GL_QUERY_COUNTER_BITS of a target; primitives are counted by libGL
 inline uint32_t query_bits(GLenum target) {
     const uint32_t t = query_target(target);
-    if (target == GL_ANY_SAMPLES_PASSED) return 1u;
+    if (target == GL_ANY_SAMPLES_PASSED || overflow_target(target)) return 1u;
     return t == kQuerySamples ? query_counter_bits() : t == kQueryTime ? query_timer_bits() : 32u;
 }
 // Result of an ended server query; with wait it polls until there is one, kPending only without

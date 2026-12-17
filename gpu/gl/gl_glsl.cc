@@ -3123,7 +3123,7 @@ bool record_begin(abi::PipePrim prim, uint32_t n) {
         room = v < room ? v : room;
     }
     uint64_t wr = room > x.verts ? (room - x.verts) / vpp : 0u;
-    wr = wr < np ? wr : np;
+    wr = wr < np ? wr : np, x.lost += np - wr;
     if (!wr) return false;
     uint32_t bufs[abi::kPipeMaxStreamBuffers * 4], *d = bufs;
     for (uint32_t i = 0; i < sl::kMaxCaptureBuffers; ++i) {

@@ -11,7 +11,7 @@ namespace {
 
 // Requirements besides the programmable pipeline (kGlsl)
 enum Need : uint8_t { kNone, kGlsl, kCube, kQuery, kNpot, kShadow, kTex3d, kInstancing, kIndepBlend, kIndepEnable, kDualSrc, kDepthClamp, kDepthFloat, kColorFloat, kSrgb, kPackedFloat, kTexArray,
-                      kInteger, kXfb, kTexLod, kRgtc, kSamples, kNormWide, kTexMs, kCubeFaces, kTexBuffer, kTimer, kCompat, kGather, kCubeArray, kRgb10Ui, kAniso, kImgRaw, kImgCopy, kTexView, kEnhanced, kDrawParams, kSampleShading, kViewports, kVertexLayer, kVertexView, kBptc, kCull, kStencilTex, kNoAttach, kSsbo, kCounters, kImages, kCompute, kTess, kGpuShader5, kSubroutine, kMirrorClamp, kTexBufferRgb, kPrecision, kFineDeriv };
+                      kInteger, kXfb, kTexLod, kRgtc, kSamples, kNormWide, kTexMs, kCubeFaces, kTexBuffer, kTimer, kCompat, kGather, kCubeArray, kRgb10Ui, kAniso, kImgRaw, kImgCopy, kTexView, kEnhanced, kDrawParams, kSampleShading, kViewports, kVertexLayer, kVertexView, kBptc, kCull, kStencilTex, kNoAttach, kSsbo, kCounters, kImages, kCompute, kTess, kGpuShader5, kSubroutine, kMirrorClamp, kTexBufferRgb, kPrecision, kFineDeriv, kTargetReads };
 
 struct Ext {
     const char* name;
@@ -36,6 +36,8 @@ constexpr Ext kExts[] = {
     {"GL_ARB_texture_mirrored_repeat", kNone, true},
     {"GL_ARB_texture_compression_rgtc", kRgtc},
     {"GL_ARB_texture_rg", kNone},
+    {"GL_ARB_texture_barrier", kTargetReads},
+    {"GL_NV_texture_barrier", kTargetReads},
     {"GL_ARB_texture_rgb10_a2ui", kRgb10Ui},
     {"GL_ARB_texture_multisample", kTexMs},
     {"GL_ARB_texture_cube_map_array", kCubeArray},
@@ -98,6 +100,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_half_float_pixel", kColorFloat},
     {"GL_ARB_half_float_vertex", kGlsl},
     {"GL_ARB_instanced_arrays", kInstancing},
+    {"GL_ARB_indirect_parameters", kInstancing},
     {"GL_ARB_internalformat_query", kGlsl},
     {"GL_ARB_internalformat_query2", kGlsl},
     {"GL_ARB_invalidate_subdata", kGlsl},
@@ -161,6 +164,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_transform_feedback2", kXfb},
     {"GL_ARB_transform_feedback3", kXfb},
     {"GL_ARB_transform_feedback_instanced", kXfb},
+    {"GL_ARB_transform_feedback_overflow_query", kXfb},
     {"GL_ARB_uniform_buffer_object", kGlsl},
     {"GL_ARB_vertex_attrib_binding", kGlsl},
     {"GL_ARB_vertex_program", kGlsl, true},
@@ -254,6 +258,7 @@ bool has(Need n) {
     case kGpuShader5: return gs5_ok();
     case kSubroutine: return subroutine_ok();
     case kFineDeriv: return glsl_options().derivative_control;
+    case kTargetReads: return g.pipe_caps.features2 & abi::kPipeFeat2TargetReads;
     case kPrecision: return g.pipe_caps.features2 & abi::kPipeFeat2ShaderPrecision;
     case kMirrorClamp: return mirror_clamp_ok();
     case kTexBufferRgb: return tex_buffer_rgb_ok();

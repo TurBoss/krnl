@@ -345,6 +345,13 @@ void glBindImageTextures(GLuint first, GLsizei count, const GLuint* textures) {
 }
 
 // Commands run in order and see what earlier ones wrote; buffers are read back when the application asks for them
+// Drivers order draws that use the same memory (kPipeFeat2TargetReads), geometry kept back must not join later one
+void glTextureBarrier() {
+    if (gl_compile([] { glTextureBarrier(); })) return;
+    if (!begin_reject()) glsl_imm_flush(), flush_tris();
+}
+void glTextureBarrierNV() { glTextureBarrier(); }
+
 void glMemoryBarrier(GLbitfield barriers) {
     if (gl_compile([=] { glMemoryBarrier(barriers); })) return;
     if (begin_reject()) return;

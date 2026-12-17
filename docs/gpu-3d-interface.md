@@ -56,6 +56,9 @@ libGL offers an extension when the caps have what it needs, and nothing has to b
 | ARB_derivative_control | `kPipeFeat2FineDerivatives` |
 | ARB_shader_texture_image_samples | multisampled textures in shaders |
 | ARB_shader_group_vote | integers in shaders; groups of more than one invocation with `kPipeFeat2GroupVote` |
+| ARB_texture_barrier, NV_texture_barrier | `kPipeFeat2TargetReads` |
+| ARB_indirect_parameters | instancing: libGL reads the number of draws from the buffer |
+| ARB_transform_feedback_overflow_query | stream output; with geometry shaders the two primitive queries of each stream |
 | ARB_compute_shader | the same as for images, `kPipeFeatCompute`, 1024 invocations, 32 KiB of shared memory, more than 8 storage buffers, 8 images |
 
 Subroutines never reach a driver. The GLSL compiler makes a function of each subroutine type that compares the index in
@@ -73,8 +76,8 @@ of each version is there as extensions, where the caps have what they need:
 | 4.0 | ARB_gpu_shader_fp64 |
 | 4.1 | ARB_vertex_attrib_64bit, ARB_shader_precision on hardware |
 | 4.3 | ARB_ES3_compatibility (ETC2 and EAC formats, conservative occlusion queries, fixed restart index) |
-| 4.5 | ARB_ES3_1_compatibility, ARB_texture_barrier |
-| 4.6 | ARB_indirect_parameters, ARB_pipeline_statistics_query, ARB_gl_spirv, ARB_spirv_extensions, ARB_transform_feedback_overflow_query |
+| 4.5 | ARB_ES3_1_compatibility |
+| 4.6 | ARB_pipeline_statistics_query, ARB_gl_spirv, ARB_spirv_extensions |
 
 `kPipeFeat2ShaderPrecision` promises the error limits of ARB_shader_precision: 2.5 ulp for a division, 2 for an inverse
 square root, 3 for a square root, exponent and logarithm, 16 for a power. The software pipe has it: at most 1.5 ulp for
@@ -93,6 +96,13 @@ value. The software pipe and the Intel drivers have the bit.
 
 `textureSamples()` and `imageSamples()` read words that libGL writes into the constants before each draw, like the sizes of
 images. Multisampled images cannot be accessed (`GL_MAX_IMAGE_SAMPLES` is 0), but their samples can be asked for.
+
+`kPipeFeat2TargetReads` allows a texture that is also a target of the draw. The draw sees what earlier draws wrote to it,
+without a command in between. `glTextureBarrier` only ends libGL's own batch of immediate geometry.
+
+An overflow of transform feedback is the difference between the primitives a stream made and those it recorded while
+recording was on. libGL knows both numbers for plain draws. With geometry and tessellation shaders it has the driver count
+them (`kPrimsGenerated`, `kPrimsWritten`), with one query of each kind per stream for all GL queries together.
 
 The GLSL compiler knows `#version` up to 460, with the features of these versions that exist as extensions. `#version 400`
 and later stay errors in libGL as long as it reports 3.3.
