@@ -1441,7 +1441,7 @@ void glClearColor(GLclampf r, GLclampf g_c, GLclampf b, GLclampf a) {
     float* cc = ctx().clear_color;
     cc[0] = r, cc[1] = g_c, cc[2] = b, cc[3] = a;
     for (int i = 0; i < 4; ++i) ctx().clear_int[i] = int_bits(cc[i]);
-    ctx().clear_rgb = (static_cast<uint32_t>(clamp_u8(r)) << 16) |
+    ctx().clear_rgb = (static_cast<uint32_t>(clamp_u8(a)) << 24) | (static_cast<uint32_t>(clamp_u8(r)) << 16) |
                       (static_cast<uint32_t>(clamp_u8(g_c)) << 8) |
                       static_cast<uint32_t>(clamp_u8(b));
 }
