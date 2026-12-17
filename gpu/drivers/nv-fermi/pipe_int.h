@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "layout.h"
 #include "prog.h"
 
 #include "core/pipe.h"
@@ -27,8 +28,11 @@ inline constexpr abi::PipeQueryType kCounterType[] = {
 inline constexpr uint32_t kCounters = sizeof(kCounterType) / sizeof(kCounterType[0]);
 
 inline constexpr uint32_t kStageCs = 2, kCbStages = P::kGfxStages + 1; // gpu::pipe stage of compute
-inline constexpr uint32_t kAuxBytes = 256, kCbMax = 65536, kCbUser = 15;
-inline constexpr uint32_t kCpAuxBytes = 512; // compute c[0]: storage buffer info (Sm20 contract)
+// c[0] of every stage: driver words, storage buffer table and image info (Sm20 contract)
+inline constexpr uint32_t kAuxBytes = 1024, kCbMax = 65536, kCbUser = 15;
+inline constexpr uint32_t kCpAuxBytes = kAuxBytes;
+// IMAGE(i) at 0x20 i on 3D and COMPUTE (aliased): address high / low, width, height, format, tile mode
+inline constexpr uint32_t kImageSlots = 0x2700;
 inline constexpr uint32_t kHwUnits = 16;     // TEX_LIMITS 0x54: 16 samplers, 32 textures per stage
 
 struct PipeCtx {
@@ -43,7 +47,11 @@ struct PipeCtx {
     };
     Mem aux, ucb, cp_aux;
     Ring staging;
-    uint32_t aux_shadow[P::kGfxStages][8]{};
+    uint32_t aux_shadow[P::kGfxStages][kAuxBytes / 4]{};
+    uint32_t aux_shadow_n[P::kGfxStages]{}; // words of aux_shadow uploaded
+    uint32_t img3d[kSm20MaxImages][6]{};    // 3D IMAGE slots as emitted (valid with `valid`)
+    bool img3d_set = false;                 // a draw wrote the 3D IMAGE slots
+    const Program* last_prog[P::kGfxStages]{}; // programs (variants) as bound
     gpu::Vec<uint32_t> cb_shadow[kCbStages][P::kMaxCbufs];
     Slot slot[P::kGfxStages][16];
     TexCache tex[kCbStages][P::kMaxUnits];
@@ -71,7 +79,6 @@ struct PipeCtx {
 
 inline PipeCtx& ctx(Device& d) { return *d.accel->pipe; }
 inline uint64_t gpu_va(const Device& d, uint64_t base, const P::Mem& m) { return base + d.scanout_vram + m.vram; }
-inline uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); }
 
 // pipe.cc
 // Pipe-owned TIC/TSC pair for (stage, unit); rewritten only when its contents change. May wait.
@@ -86,5 +93,12 @@ void pipe_cs_invocations(Device& d, uint64_t n);
 
 // compute.cc
 bool pipe_dispatch(FbDev* self, P::State& st, const P::Dispatch& dp);
+// c[0] words a program with nimg images reads
+uint32_t storage_aux_words(uint32_t nimg);
+// c[0] storage buffer table of p from nsbuf bindings and the image info; false: refused
+bool storage_aux(Device& d, const Program& p, const P::Mem* sbuf, uint32_t nsbuf, const ImgSlot* img, uint32_t nimg, uint32_t* aux);
+// The program (variant of an image shell) for the bound images with their slots in img_units order; nullptr: refused
+const Program* image_program(Device& d, const Program* p, const gpu::shader::Module& ir, const P::Image* bound, uint32_t units,
+                             ImgSlot* img, uint32_t& nimg);
 
 } // namespace fb::nvf
