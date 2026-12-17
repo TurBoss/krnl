@@ -826,28 +826,4 @@ void accel_hook(Device& d) {
     pipe_hook(d);
 }
 
-void accel_lost(Device& d) {
-    chan_lost(d);
-    FbDev& b = d.base;
-    if (!b.hw_2d_accel && !b.hw_3d_accel) return;
-    b.hw_2d_accel = b.hw_3d_accel = b.hw_dual_tex = b.hw_warp1 = b.hw_tex16 = b.hw_stencil = false;
-    b.hw_fill_rect = nullptr;
-    b.hw_blit_2d = nullptr;
-    b.hw_blit_mono1bpp = nullptr;
-    b.hw_wait_idle = nullptr;
-    b.hw_upload_tex = nullptr;
-    b.hw_clear_z16 = nullptr;
-    b.hw_clear_z24s8 = nullptr;
-    b.hw_draw_tex_tris_f = nullptr;
-    b.hw_draw_dual_tex_tris_f = nullptr;
-    b.hw_set_3d_state = nullptr;
-    b.hw_set_alpha_func = nullptr;
-    b.hw_set_fog = nullptr;
-    b.hw_set_stencil = nullptr;
-    b.hw_set_z_format = nullptr;
-    b.hw_set_tex_meta = nullptr;
-    // The pipe hooks stay: the driver has them from its start, gpu-srv calls none of them while hw_lost
-    d.log("accel: channel lost, 2D and 3D acceleration disabled");
-}
-
 } // namespace fb::nvf

@@ -15,8 +15,6 @@ constexpr uint32_t kFenceWords = 5; // two fences always fit in the ring tail ke
 uint32_t userd_rd(Device& d, uint32_t off) { return d.vrd32(d.chan.userd.vram + d.chan.id * 0x1000 + off); }
 void userd_wr(Device& d, uint32_t off, uint32_t v) { d.vwr32(d.chan.userd.vram + d.chan.id * 0x1000 + off, v); }
 
-uint32_t fence_value(Device& d) { return d.vrd32(d.chan.fence.vram); }
-
 void pbdma_intr(Device& d, uint32_t i) {
     const Mmio& m = d.mmio;
     const uint32_t base = 0x040000 + i * 0x2000;
@@ -212,18 +210,6 @@ bool hw_work(FbDev* self, uint32_t n, GpuWork& w) {
     if (n) return false;
     w = GpuWork{c.work_count, c.seq + 1, c.seq + (c.work ? 1u : 0u), c.lost ? c.seq : fence_value(d)};
     return true;
-}
-
-void chan_lost(Device& d) {
-    Chan& c = d.chan;
-    if (c.lost) return;
-    // Queued work is lost: work without a fence takes the next sequence, all fences count as reached
-    c.lost = true;
-    d.base.hw_lost = true;
-    const uint32_t hung = fence_value(d) + 1;
-    if (c.work) ++c.seq, c.work = false;
-    const bool named = static_cast<int32_t>(c.seq - hung) >= 0;
-    if (d.base.gpu_reset) d.base.gpu_reset(&d.base, {false, named, 0u, hung, c.seq});
 }
 
 bool fence_wait(Device& d, uint32_t seq, uint64_t timeout_ns) {
