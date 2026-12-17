@@ -623,7 +623,8 @@ int32_t resolve_stage(fb::FbDev* dev, PipeClient& pc, FileId file, uint32_t s, c
             return abi::kErrInval;
         const auto vt = static_cast<abi::PipeTexTarget>(b.target);
         const bool ms = vt == abi::PipeTexTarget::k2DMS || vt == abi::PipeTexTarget::k2DMSArray;
-        if (ms != (v.tex.samples > 1)) return abi::kErrInval;
+        const bool flat = v.tex.target == abi::PipeTexTarget::k2D || v.tex.target == abi::PipeTexTarget::k2DArray;
+        if (ms ? !flat || v.tex.levels != 1 : v.tex.samples > 1) return abi::kErrInval; // one sample has both views
         const uint32_t depth = v.tex.depth, first = b.first_layer;
         const bool is3d = v.tex.target == abi::PipeTexTarget::k3D;
         const uint32_t n = is3d ? depth : (b.layers ? b.layers : (first < depth ? depth - first : 0));

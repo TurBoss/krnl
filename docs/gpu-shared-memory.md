@@ -38,7 +38,7 @@ Memory that the program and the GPU both use, with no copy, or with one copy tha
 
 | Driver | Way to system memory | Today | Usable for |
 |---|---|---|---|
-| intel-gen6 | global GTT, any page below 2^40 (2^39 on Haswell), cached entries see the CPU cache | shared buffers | 1, 2, 3 |
+| intel-gen6 | global GTT, any page below 2^40 (2^39 on Haswell), cached entries see the CPU cache | shared buffers, BOs in system memory (`hw_sys_take`) | 1, 2, 3 |
 | intel-xe | page tables, 4 KiB pages over PCIe, snooped | BOs in system memory (`hw_sys_take`), each below 4 GiB | 1, 2, 3 |
 | amd-gcn | GART, 4 KiB pages below 2^40, snooped; at most 8 times the size of the video memory | BOs in system memory (`hw_sys_take`) | 1, 2, 3 |
 | nv-tesla | page tables of the channel, 4 KiB pages, snooped | own staging memory, one page table of 32 MiB | 1, 2, 3 |

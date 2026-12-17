@@ -17,6 +17,13 @@ Bridge can do after Intel's manual, with the state of the driver, is in [intel-g
 - BAR0: registers in the lower half, GTT entries (32 bits each) in the upper half. BAR2: CPU aperture, 256 MiB here.
 - `FbDev::pixels` starts at the firmware framebuffer, whose entries stay. Behind it the aperture maps the rest of
   stolen memory and then system memory, at most an eighth of it.
+- A BO the pool has no room for gets system pages of its own behind the aperture (`hw_sys_take`), and the system has them back
+  when it is closed and the GPU is done with it. The limits are free memory, `sys_limit` and the free range of the GTT. The
+  entries are cached, as those of shared buffers. Textures, depth and colour buffers keep their tiles there; what a plane, the cursor
+  or a fence register reads stays in the pool, so a window buffer behind the aperture gets Y tiles and its flips are copies.
+  SURFACE_STATE (PRM volume 4 part 1) allows tiles in "Main Memory", not in "System Memory (cacheable, snooped)". The entries of
+  Sandy Bridge have no snooped kind, only uncached and LLC, so we read that as a rule for older chips; the tests below agree.
+  Run on both generations, on Sandy Bridge with pages above 4 GiB, too; host test: `gpu/drivers/intel-gen6/test/run_sysmem.sh`.
 - Pool entries are uncached: the display does not see the last level cache. The pages are flushed from the CPU caches
   first, as dirty lines would overwrite them later.
 - All entries that nobody has allocated point to one zeroed scratch page, after the start and again when memory is freed,
@@ -162,7 +169,9 @@ run each, GPU at 1200 MHz. Surface Pro 3: means of two alternating runs, each st
 | `glReadPixels` of the window (1366x768, 2160x1440) | 4099 | 2639 | 11063 | 6773 |
 
 glgears (529 frames per second at 2160x1440) and Quake did not change (Air, `timedemo demo1`, 1366x768: 312 to 321 before, 313 to 321 now).
-Some runs of `sample magnified` and `sample 1:1` on the Air took up to three times as long as the others; the cause is not known.
+4 of 12 runs of `sample magnified` and `sample 1:1` on the Air took up to three times as long as the others: not reproduced in 40
+later runs (spread up to 6 %), cause unknown. The slow runs were on kernel 903193cc, with the battery charging and read errors of the
+SSD in the log, the later ones on 30d26f65. Above 90 °C the GT clock fell to 1100 MHz although 1200 MHz were requested.
 
 Linear are: the firmware's framebuffer, where the kernel writes its log; buffers shared with clients; buffer objects and buffer
 textures; 1D textures, as one row gains nothing; 2D surfaces without a hint; and all of them if the GPU swizzles address bits.
@@ -330,8 +339,31 @@ The warnings are `gl-2.1-point-smooth` and `ext_transform_feedback/tessellation`
 fans. The latter test warns by design: the order in which decomposed primitives are recorded is not defined.
 
 `arb_texture_multisample-large-float-texture` takes the largest texture that can be created, 128 MB here, and adds a target of
-8 to 64 MB for each of its 4 to 16 samples or layers without freeing any: 256 to 384 MB. The pool is the 256 MB aperture. A larger
-pool does not help, as the first texture grows with it; this needs buffers that are bound on demand.
+8 to 64 MB for each of its 4 to 16 samples or layers without freeing any: 256 to 384 MB. The pool is the 256 MB aperture. More
+memory does not help, as the first texture grows with it: with BOs in system memory the Surface creates 1 GiB, and the targets
+of 64 or 128 MiB behind it then reach `sys_limit`, 1344 MiB of the 2 GiB GTT. It passes with sizes that fit, such as `--width 2048
+--height 2048 --samples 8`. The default size needs buffers that are bound on demand.
+
+With BOs in system memory these pass on the Surface, commit 109649f5: `texturing-large-tex` (28 s, 105 s before colour buffers had
+native tiles), `arb_texture_multisample-teximage-3d-multisample`, `arb_texture_buffer_object-max-size` and
+`-texture-buffer-size-clamp`. All 477 multisample and texture buffer tests but `large-float-texture`: 301 pass, 176 skip. glsuite:
+189 passed, vksuite: 3783 checks, 0 failures.
+
+A client with 512 MiB of render targets, killed ten times while it drew, left the same number of free pages each time. The pages of
+a dead client go back with the next allocation after its work, not at once.
+
+On the Air (9eda5633) 1 GiB of render targets that were drawn to, sampled, copied, uploaded to and read back had no wrong texel. After
+five such kills the next client waited 10 s each time; free pages: 938599 before, then 938314, 938313, 938241, 938240, 938240. The
+same program ended normally five times: 938370 each time after the next allocation. What took the pages of the first round is not known.
+
+`bigbuf [MiB [held MiB [kind [seconds]]]]` draws to, copies, uploads to and reads back more targets than the pool holds. Before colour
+and depth buffers got system pages, each draw to a renderbuffer failed with GL_INVALID_OPERATION once the pool was full. Now 640 MiB of
+renderbuffers with a depth buffer have no wrong texel on the Air, also while the program holds 1792 MiB more, and `fbsuite`, `glsuite` and `gltest`
+pass while another client keeps the pool full.
+
+Open: that client's blits of 2048×2048 RGBA32F take 13.2 ms each, the ring holds about 2000 of them, and the GPU finishes them
+although the client is dead. The first allocation of the next client, which is cleared, then waited 26 to 28 s in `gpu_idle()`, and
+gpu-srv answered nobody meanwhile. The server has no limit for the time of the work that one client may queue.
 
 ## 3D on Sandy Bridge (`render_state60.cc`)
 
@@ -426,14 +458,30 @@ What differs from Gen7.5:
   - An engine reset ends a thread that never ends, and the test suites pass after it.
 
   The shader compiler builds such threads (`eu/compute60.cc`, payload in `eu/cg.h`), the driver starts one `MEDIA_OBJECT` for
-  each. Workgroups have at most 60 threads on a GT2 and 24 on a GT1, so 960 and 384 invocations with 16 lanes; larger ones are
-  refused when the pipeline is made. OpenGL asks for 1024, so `GL_ARB_compute_shader` must not be announced. GT1 ran in the
-  host test only. What the programs rely on beyond the probe:
+  each. Workgroups have at most 60 threads on a GT2 and 24 on a GT1, so 960 and 384 invocations with 16 lanes. In larger ones
+  a thread runs several sets of 16 one after the other, see below. GT1 ran in the host test only. OpenGL still has no compute
+  shaders here: libGL offers them together with the stores of fragment shaders, which are missing. What the programs rely on
+  beyond the probe:
   - Accesses of a thread are processed in order (PRM volume 4 part 1, 3.4), also on different surfaces. A fence is therefore one
     read whose answer is waited for, before each barrier and at the end of the thread.
   - Storage buffers that are not bound need a surface of 16 bytes for the fence, and the program knows that they are empty.
   - Surfaces check sizes in units of 16 bytes. The program compares every access with the size in dwords from the driver.
   - Shared memory is a part of a buffer, its start comes with the thread. It is not cleared.
+
+  **Several sets a thread** (`lower_cs_sets()` in `shader/ir.cc`, for any hardware with too few threads; not yet run on the
+  hardware). 1024 invocations are 32 threads with 2 sets on GT2 and 22 with 3 on GT1. Set k of thread n is k * threads + n.
+  - The module is split at its barriers. Each part comes once per set with temps and arrays of its own, the barrier once behind
+    them. A value that lives over a barrier takes 2 or 3 times the registers; the code grows as much.
+  - Barriers may be in branches and loops, as GLSL 4.60 (8.16) allows for compute shaders. The thread enters these once for all
+    sets, as long as any channel of any set does, and flags keep which channels run. `break`, `continue` and `return` clear
+    them, so channels of their own may go on with a loop or leave it. A part they leave early is a loop that runs once.
+  - The group of `anyInvocation()` is a set. The specification leaves the grouping to the implementation (GLSL 4.60, 8.19).
+  - Channels without an invocation have the local id 0xffff, and only the last set of a thread can have them.
+  - A loop with a barrier whose body is longer than 16384 instructions with all its sets cannot be compiled, as a loop of that
+    length without sets. The compiler returns "branch or loop longer than a jump reaches", which the driver logs. IF, ELSE, WHILE,
+    BREAK and CONT have 16 bits in units of 64 bits (PRM volume 4 part 2, 8.3.5, 8.3.15, 8.3.20, 8.3.49). Only JMPI has 32 bits, as
+    an immediate or from a register (8.3.21). It moves the whole thread on the flag of one channel and does not touch the
+    instruction pointers of the channels, so it could replace these jumps where all channels agree, as around barriers. Not built.
 
   Counts of indirect dispatches are read by the CPU (`HwCaps::cs_indirect`), as each thread needs a command of its own. The
   server waits for the GPU before that. Without the wait a dispatch saw the counts from before the one that wrote them.

@@ -12,6 +12,7 @@ struct Partition {
     uint32_t number;       // from 1
     uint64_t start, count; // sectors
     char     label[24];
+    char     uuid[37];     // of GPT, or disk signature and number of MBR; empty without one
     int32_t  ep;           // endpoint of the block service
 };
 

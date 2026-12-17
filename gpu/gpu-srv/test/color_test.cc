@@ -5,6 +5,7 @@
 
 #include "mock_kernel.h"
 #include "core/util/sw_pipe.h"
+#include <algorithm>
 #include <cstdarg>
 
 namespace P = gpu::pipe;
@@ -35,9 +36,9 @@ bool one_in(uint32_t n) { return !rnd(n); }
 
 // --- the card ---
 
-constexpr size_t kVram = 24u << 20, kScratch = 8u << 20;
+constexpr size_t kVram = 24u << 20, kScratch = 8u << 20, kSys = 24u << 20, kSysAt = kVram + kScratch;
 constexpr uint32_t kW = 320, kH = 200, kPitch = 1280, kPrivate = 8192;
-std::vector<uint32_t> g_vram((kVram + kScratch) / 4);
+std::vector<uint32_t> g_vram((kSysAt + kSys) / 4);
 fb::FbDev g_card;
 uint8_t* at(uint64_t off) { return reinterpret_cast<uint8_t*>(g_vram.data()) + off; }
 
@@ -156,6 +157,25 @@ bool card_layout(fb::FbDev*, fb::ColorSurf& s) {
     s.align = shown ? 65536 : 8192;
     s.bytes = uint64_t{s.pitch} * ((s.height + th - 1) / th * th) + kPrivate;
     return true;
+}
+
+// System pages behind video memory, zeroed and anywhere that color_layout's alignment allows
+struct SysPages { uint64_t off, bytes; };
+std::vector<SysPages> g_sys;
+uint32_t g_sys_takes;
+bool card_sys_take(fb::FbDev* d, uint64_t bytes, uint64_t& off, uint8_t*& cpu) {
+    uint64_t to = kSysAt;
+    for (const SysPages& p : g_sys) // in order of their offsets
+        if (to + bytes > p.off) to = (p.off + p.bytes + 8191) & ~uint64_t{8191};
+        else break;
+    if (to + bytes > kSysAt + kSys) return false;
+    g_sys.insert(std::find_if(g_sys.begin(), g_sys.end(), [&](const SysPages& p) { return p.off > to; }), {to, bytes});
+    d->sys_used += bytes, ++g_sys_takes;
+    return memset(at(to), 0, bytes), off = to, cpu = at(to), true;
+}
+void card_sys_give(fb::FbDev* d, uint64_t off) {
+    const auto p = std::find_if(g_sys.begin(), g_sys.end(), [&](const SysPages& x) { return x.off == off; });
+    if (check(p != g_sys.end(), "system pages given back twice")) d->sys_used -= p->bytes, g_sys.erase(p);
 }
 
 struct Display {
@@ -327,6 +347,18 @@ bool intact(const GemBo& b) {
     return true;
 }
 
+// Fills video memory while it exists
+struct Full {
+    Client c{50};
+    std::vector<uint32_t> all;
+    explicit Full(bool fill = true) {
+        for (uint32_t side = 1024; fill && side >= 32; side /= 2)
+            for (bool in = true; in;) all.push_back(c.make(side, side, abi::kGemFlagVram)), in = bo(all.back()).in_vram;
+    }
+    ~Full() { c.leave(); }
+};
+
+bool g_pairs_sys; // the tiled ones of new pairs get system pages
 // The same surface twice: tiled and linear
 struct Pair {
     uint32_t h[2] = {};
@@ -338,9 +370,14 @@ Pair make_pair(Client& c, uint32_t w, uint32_t h, uint32_t use, bool rgb565 = fa
     Pair p;
     const uint32_t flags = abi::kGemFlagVram | (rgb565 ? abi::kGemFlagFmtRgb565 : 0u);
     p.w = w, p.ht = h, p.fmt = rgb565 ? Fmt2d::kRgb565 : Fmt2d::kArgb8888, p.tiled = true;
-    p.h[0] = c.make(w, h, flags, use), p.h[1] = c.make(w, h, flags);
+    {
+        Full f(g_pairs_sys);
+        p.h[0] = c.make(w, h, flags, use);
+    }
+    p.h[1] = c.make(w, h, flags);
     const GemBo &t = bo(p.h[0]), &l = bo(p.h[1]);
-    check(t.color.tiling == (use & abi::kTexUseScanout ? kX : kY) && !t.pixels && t.size == t.color.bytes && !(t.vram_off % t.color.align), "a tiled buffer");
+    check(t.color.tiling == (use & abi::kTexUseScanout && !t.sys ? kX : kY) && t.color.shows == (!t.sys && use & abi::kTexUseScanout && !rgb565) && !t.pixels && t.size == t.color.bytes && !(t.vram_off % t.color.align), "a tiled buffer");
+    check(t.sys == g_pairs_sys, "in system pages or not");
     check(!l.color.tiling && l.pixels, "a buffer without a hint is linear");
     return p;
 }
@@ -731,6 +768,43 @@ void display() {
     e.leave();
 }
 
+// They go back with the next allocation
+void pages_back(const char* what) {
+    Client c(52);
+    c.make(kW, kH, abi::kGemFlagVram), c.leave();
+    check(g_sys.empty() && !g_card.sys_used, "%s: %zu ranges of system pages are still held", what, g_sys.size());
+}
+// No plane reads system pages
+void full_pool() {
+    constexpr uint32_t kShown = abi::kTexUseTarget | abi::kTexUseScanout;
+    g_card.hw_sys_take = card_sys_take, g_card.hw_sys_give = card_sys_give;
+    {
+        Client a(51);
+        const uint32_t pool = a.make(kW, kH, abi::kGemFlagVram, kShown);
+        Full f;
+        const uint32_t x = a.make(kW, kH, abi::kGemFlagVram, kShown), y = a.make(kW, kH, abi::kGemFlagVram, abi::kTexUseTarget), l = a.make(kW, kH, abi::kGemFlagVram);
+        for (uint32_t h : {x, y}) check(bo(h).sys && bo(h).color.tiling == kY && !bo(h).color.shows && !bo(h).pixels && bo(h).vram_off >= kSysAt, "tiles in system pages");
+        check(!bo(l).sys && !bo(l).color.tiling && bo(l).pixels, "without a hint: rows");
+        paint(pool, 1), paint(x, 2), paint(y, 3);
+        for (uint32_t off : {0u, uint32_t{kEngine}, uint32_t{kEngine | kPipe}, uint32_t{kPipe}}) { // without a view: no room for the linear copy
+            check(a.flip(pool) == 0 && g_display.tiled && screen_is(1), "a flip to the pool"), g_off = off;
+            check(a.flip(x) == 0 && !g_display.tiled && !g_display.off && screen_is(2) && data_is(a, 2), "a flip to system pages copies (off %x)", off);
+            check(a.flip(y) == 0 && !g_display.tiled && !g_display.off && screen_is(3), "also that of a target only (off %x)", off), g_off = 0;
+        }
+        const GemBo& z = bo(a.make(kW, kH, abi::kGemFlagVram | abi::kGemFlagDepth24S8, abi::kTexUseDepth));
+        check(z.sys && z.in_vram && !z.color.tiling && z.vram_off >= kSysAt, "a depth buffer in system pages");
+        a.control("set tile_rt 0");
+        const uint32_t n = g_sys_takes, r = a.make(kW, kH, abi::kGemFlagVram, kShown);
+        check(g_sys_takes == n && !bo(r).color.tiling && bo(r).pixels, "tile_rt off: rows");
+        a.control("set tile_rt 1");
+        std::vector<uint32_t> all; // until the system has none left, too
+        while (bo(all.emplace_back(a.make(1000, 1000, abi::kGemFlagVram, abi::kTexUseTarget))).color.tiling) {}
+        check(all.size() > 3 && !bo(all.back()).sys && bo(all.back()).pixels, "no system pages: rows");
+        a.leave();
+    }
+    pages_back("full_pool");
+}
+
 // A part is presented while the display shows a buffer that the client flipped
 void parts() {
     constexpr uint32_t kShown = abi::kTexUseTarget | abi::kTexUseScanout;
@@ -818,6 +892,9 @@ int main(int argc, char** argv) {
     paths();
     g_card.pipe_tex_linear = true, commands(argc > 1 ? static_cast<uint32_t>(atoi(argv[1])) : 39);
     g_card.pipe_tex_linear = false, commands(13); // sources are copied before they are sampled
+    g_card.pipe_tex_linear = true, full_pool();
+    g_pairs_sys = true, commands(26), g_pairs_sys = false;
+    pages_back("commands"), check(g_sys_takes > 80, "only %u times system pages", g_sys_takes);
     check(g_fills && g_copies2d && g_monos && g_tiled_draws && g_tiled_blits && g_views && g_reads, "each path ran: %u %u %u %u %u %u", g_fills, g_copies2d, g_monos, g_tiled_draws, g_tiled_blits, g_views);
     printf("color_test: %d checks, %d failed; %u fills, %u copies, %u mono, %u draws, %u blits, %u views, %u reads\n", g_pass + g_fail, g_fail, g_fills, g_copies2d, g_monos, g_tiled_draws, g_tiled_blits, g_views, g_reads);
     fflush(stdout);

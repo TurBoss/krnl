@@ -3546,7 +3546,7 @@ bool resolve_srv_target(const char* srv_path, size_t srv_len, const char** targe
     static constexpr SrvDef kBuiltins[] = {
         {"/srv/cons",  "/dev/cons", false},
         {"/srv/blk",   "/dev/blk0", false},
-        {"/srv/fs",    "/fs",       true},
+        {"/srv/ext2",  "/ext2",     true},
         {"/srv/net",   "/net",      true},
         {"/srv/tmpfs", "/tmp/note", false},
         {"/srv/svc",   "/proc/svc", false},
@@ -3836,7 +3836,7 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     const char* resolved = norm_path.c_str();
     const size_t resolved_len = norm_path.size();
 
-    // 1. Exact-match registered user-space Plan 9 servers first (e.g., /dev/cons, /etc/motd).
+    // 1. Exact-match registered user-space Plan 9 servers first (e.g., /dev/cons, /tmp/note).
     for (size_t i = 0; i < g_services.size(); ++i) {
         if (g_services[i].active && !g_services[i].is_prefix &&
             str_eq(resolved, resolved_len, g_services[i].path.data())) {
@@ -3846,7 +3846,7 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
     }
 
-    // 2. Longest-prefix match for mounted Plan 9 filesystem servers (e.g., /fs -> /fs/alpha.txt).
+    // 2. Longest-prefix match for mounted Plan 9 filesystem servers (e.g., /ext2 -> /ext2/etc/hostname).
     int32_t best_svc = -1;
     size_t best_len = 0;
     for (size_t i = 0; i < g_services.size(); ++i) {
@@ -5672,9 +5672,9 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                     break;
                 }
             }
-            out += "fs/ net/ proc/ srv/ tmp/";
+            out += "net/ proc/ srv/ tmp/";
         } else if (fd.server_fid == 8) { // /srv
-            static constexpr const char* kSrvNames[] = {"cons", "blk", "fs", "net", "tmpfs", "svc"};
+            static constexpr const char* kSrvNames[] = {"cons", "blk", "ext2", "net", "tmpfs", "svc"};
             bool first = true;
             for (const char* sn : kSrvNames) {
                 kern::String full("/srv/");
@@ -5703,7 +5703,6 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             else if (str_eq(g_services[i].path.data(), g_services[i].path.size(), "/fat")) fstype = "vfat";
             else if (str_eq(g_services[i].path.data(), g_services[i].path.size(), "/nfs")) fstype = "nfs4";
             else if (str_eq(g_services[i].path.data(), g_services[i].path.size(), "/tmp")) fstype = "tmpfs";
-            else if (str_eq(g_services[i].path.data(), g_services[i].path.size(), "/fs")) fstype = "ramfs";
             out.fmt("%s %s %s %s 0 0\n", src, g_services[i].path.data(), fstype,
                     g_services[i].remote_cpu != 0 ? "rw,c1" : "rw");
         }
@@ -8850,7 +8849,7 @@ int32_t handle_chdir(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return commit_cwd();
         }
     }
-    // 3. Exact prefix service mountpoints (e.g. /fs, /ext2, /dev/pts, /net/tcp) or namespace binds.
+    // 3. Exact prefix service mountpoints (e.g. /ext2, /fat, /dev/pts, /net/tcp) or namespace binds.
     for (size_t i = 0; i < g_services.size(); ++i) {
         if (g_services[i].active && g_services[i].is_prefix &&
             str_eq(cand, cand_len, g_services[i].path.data())) {
@@ -8861,7 +8860,7 @@ int32_t handle_chdir(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                                      (!g_namespaces[process_of(t).ns].isolated && g_namespaces[0].find(cand, cand_len)))) {
         return commit_cwd();
     }
-    // 4. Subdirectory inside a prefix-mounted server (e.g. /fs/sub, /ext2/bin): validate via kStat IPC.
+    // 4. Subdirectory inside a prefix-mounted server (e.g. /ext2/bin): validate via kStat IPC.
     int32_t best_svc = -1;
     size_t best_len = 0;
     for (size_t i = 0; i < g_services.size(); ++i) {

@@ -95,9 +95,8 @@ def build_piglit_disk(krnl_root, piglit_src, piglit_bin_dir, shader_tests, disk_
                 f.seek(2048 * 512)
                 shutil.copyfileobj(ef, f)
             f.seek(446)
-            p1 = struct.pack("<BBBBBBBBII", 0, 0, 0, 0, 0x7F, 0, 0, 0, 64, 1984)
             p2 = struct.pack("<BBBBBBBBII", 0, 0, 0, 0, 0x83, 0, 0, 0, 2048, 2048 * size_mib)
-            f.write(p1 + p2 + bytes(32) + b"\x55\xaa")
+            f.write(bytes(16) + p2 + bytes(32) + b"\x55\xaa")
 
     return bins, copied_shaders
 
@@ -171,9 +170,6 @@ def main():
 
     ovmf = find_ovmf()
     esp_dir = os.path.join(args.krnl_root, "build", "x86_64-efi", "esp")
-    nvvars = os.path.join(esp_dir, "NvVars")
-    if os.path.exists(nvvars):
-        os.unlink(nvvars)
 
     env = os.environ.copy()
     env.setdefault("LIBGL_DRIVERS_PATH", "/usr/lib64/dri")
@@ -184,7 +180,7 @@ def main():
         "qemu-system-x86_64", "-machine", "pc", "-smp", "2", "-no-reboot", "-m", "512M",
         "-drive", f"if=pflash,format=raw,readonly=on,file={ovmf}",
         "-drive", f"file={disk_path},format=raw,if=ide",
-        "-drive", f"format=raw,file=fat:rw:{esp_dir},if=ide",
+        "-kernel", os.path.join(esp_dir, "EFI", "BOOT", "BOOTX64.EFI"), "-append", "root=/dev/blk0p2",
         "-display", "egl-headless", "-vga", "none",
         "-device", "virtio-vga-gl,id=gpu0",
         "-serial", "stdio", "-monitor", "none",

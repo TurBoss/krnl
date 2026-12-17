@@ -78,18 +78,18 @@ test_arch() {
         "\[kern\] krnl booting on" \
         "\[kern\] spawned task #0 \(init\)" \
         "\[kern\] spawned task #1 \(cons-srv\)" \
-        "\[kern\] spawned task #4 \(net-srv\)" \
-        "\[kern\] spawned task #5 \(tmpfs-srv\)" \
+        "\[kern\] spawned task #3 \(net-srv\)" \
+        "\[kern\] spawned task #4 \(tmpfs-srv\)" \
         "\[kern\] spawned task #[78] \(sh\)" \
         "\[cons-srv\] driving UART directly from U-mode \(zero-copy SHM \+ IRQ delegated, /dev/ttyS0\.\.\)" \
         '\[sh\] \$ ls' \
-        '\[sh\] boot/ dev/ etc/ fs/ net/ proc/ srv/ tmp/' \
+        '\[sh\] boot/ dev/ etc/ ext2/ net/ proc/ srv/ tmp/' \
         '\[sh\] \$ mounts' \
         'cons-srv /dev/cons devfs rw 0 0' \
         'proc /proc procfs ro 0 0' \
         '\[sh\] \$ cat /dev/bus' \
         '\[sh\] cons\(kind=' \
-        '\[sh\] \$ cat /etc/motd' \
+        '\[sh\] \$ cat /ext2/etc/motd' \
         '\[sh\] \$ cat /proc/version' \
         '\[sh\] \$ cat /tmp/note' \
         '\[sh\] hello from planB tmpfs!' \
@@ -115,19 +115,12 @@ test_arch() {
         '\[sh\] persistent-disk-ok' \
         '\[sh\] mv OK' \
         '\[sh\] line1\+line2' \
-        '\[sh\] sectors=[0-9]+/1920 inodes=[0-9]+/128' \
         '\[sh\] beta-block-data' \
         '\[sh\] vfs_unlink OK \(alpha=ENOENT\)' \
-        '\[sh\] \$ fstest' \
-        '\[sh\] kpfs_v3 OK \(dir=2 big=1200B/3blk hits=[1-9]' \
-        '\[sh\] \$ ls /fs' \
-        'sub/' \
-        '\[sh\] \$ ls /fs/sub' \
-        '\[sh\] big' \
         '\[sh\] \$ exectest' \
         '\[sh\] elf_exec OK \(bytes=[0-9]+, exit=0\)' \
         '\[sh\] cp OK \(bytes=[0-9]+\)' \
-        '\[sh\] disk_exec OK \(/fs/bin/hello, bytes=[0-9]+, exit=0' \
+        '\[sh\] disk_exec OK \(/ext2/tmp/bin/hello, bytes=[0-9]+, exit=0' \
         '\[sh\] pipeline_out=lines=1 words=[0-9]+ bytes=[0-9]+' \
         '\[sh\] \$ smptest' \
         '\[sh\] smp_spawn OK \(tid=[0-9]+, exit=0\)' \
@@ -142,17 +135,13 @@ test_arch() {
         'thread [0-9]+: breakpoint at 0x[0-9a-f]+ main\+0x[08]' \
         'process [0-9]+ ended, code 0' \
         '\[sh\] thread_futex OK \(threads=2 counter=40 wake=2\)' \
-        '\[sh\] srv_mount OK \(srv=fs,tmpfs mount_read=OK umount=ENOENT\)' \
-        '\[sh\] fs_stat OK \(mode=0755 size=18 lsl=-rwxr-xr-x\)' \
-        '\[sh\] kpfs_v5 OK \(inodes=15/64\)' \
-        '\[sh\] uid_perm OK \(uid=1000 secret=EPERM persist_ro=OK persist_wr=EPERM\)' \
-        '\[sh\] klog_syslog OK \(klog=OK syslog=/fs/var/syslog exit=0\)' \
+        '\[sh\] srv_mount OK \(srv=ext2,tmpfs mount_read=OK umount=ENOENT\)' \
+        '\[sh\] klog_syslog OK \(klog=OK syslog=/ext2/var/log/syslog exit=0\)' \
         '\[sh\] rtc_alarm OK \(date=20[0-9]{2}-[0-9]{2}-[0-9]{2} alarm_exit=142\)' \
         '\[sh\] fork_exec OK \(fork_pipe=OK exec_exit=0\)' \
         '\[sh\] cow_fork OK \(faults=[2-9][0-9]* exit=0\)' \
         '\[sh\] sig_handler OK \(usr1=OK alrm=OK ign=OK exit=0\)' \
-        '\[sh\] sh_script OK \(var=hello-rc-ok chain=OK if=OK for=abc rc=/fs/etc/rc\)' \
-        '\[sh\] fs_sym_lock OK \(symlink=OK rmdir=ENOTEMPTY/ok flock=EAGAIN/sh2\)' \
+        '\[sh\] sh_script OK \(var=hello-rc-ok chain=OK if=OK for=abc rc=/ext2/tmp/rc\)' \
         '\[sh\] multiuser_svc OK \(login=guest/root svc_start=OK svc_stop=OK\)' \
         '\[sh\] nc_stream OK \(rx=NC-OK:part1-part2-END exit=0\)' \
         '\[sh\] mmap_shared OK \(shared_fork=OK boot_elf=OK fs_mmap=OK\)' \
@@ -163,7 +152,6 @@ test_arch() {
         '\[sh\] dyn_args OK \(argc=24 exit=0\)' \
         '\[sh\] sched_prio OK \(prio=OK aff=OK exit=0\)' \
         '\[sh\] ns_scale OK \(unshare=OK whiteout=OK shm16k=OK exit=0\)' \
-        '\[sh\] rootfs_kpfs6 OK \(sectors=1920 inodes=128 sync=OK pie_disk_exec=0\)' \
         '\[sh\] net2_rng OK \(backlog=2 dhcp=OK urandom=OK\)' \
         '\[sh\] posix_libc OK \(fork_pipe=OK malloc=OK snprintf=OK urandom=OK exit=0\)' \
         '\[sh\] ext2_rw OK \(host_read=OK mkdir=OK write_read=OK unlink=OK rename=OK indirect_exec=0 mbr=OK bin_exec=OK\)' \
@@ -174,17 +162,17 @@ test_arch() {
         '\[sh\] pipeline_out=last-line-ok' \
         '\[sh\] \$ captest' \
         '\[sh\] cap_attenuate OK \(sandbox child: dev=EPERM spawn=EPERM bind=EPERM\)' \
-        '\[sh\] stat /fs/sub kind=2 size=0' \
+        '\[sh\] stat /ext2/etc kind=2' \
         '\[sh\] reap_stress OK \(reaped=12, unmap=OK\)' \
         '\[sh\] pipeline_out=MULTI-PROC-PIPE!' \
         '\[sh\] PIPE-TO-FILE' \
         '\[sh\] bg pid=[0-9]+' \
         '\[sh\] wait pid=[0-9]+ exit=0' \
         '\[sh\] wait pid=[0-9]+ exit=1' \
-        'PATH=/ext2/bin:/fs/bin:/boot:/nfs/[a-z0-9_]+/bin:/nfs/bin' \
-        '\[kern\] killed task #5 \(tmpfs-srv\)' \
+        'PATH=/ext2/bin:/boot:/nfs/[a-z0-9_]+/bin:/nfs/bin' \
+        '\[kern\] killed task #4 \(tmpfs-srv\)' \
         '\[sh\] server_descriptors OK' \
-        '\[sh\] server_restart OK \(killed=#5, dead=ENOENT, respawned=#[0-9]+, read=OK\)' \
+        '\[sh\] server_restart OK \(killed=#4, dead=ENOENT, respawned=#[0-9]+, read=OK\)' \
         "\[kern\] user fault isolated! killing task #$tmpfs_pid \(tmpfs-srv\)" \
         "\[sh\] watchdog OK \(crashed=#$tmpfs_pid exit=[12][0-9][0-9] respawned=#[0-9]+ io=OK\)" \
         '\[sh\] uptime_ms=[0-9]+ ticks=[0-9]+' \
@@ -192,11 +180,11 @@ test_arch() {
         '\[sh\] pid=[78] name=sh state=R core=[0-9]+ pages=[0-9]+ caps=0x[0-9a-f]+' \
         '\[sh\] 0:svc\(/dev/cons\) 1:ticks' \
         '#[78]:sh\(R,c=[0-9]+,t=[0-9]+,sw=[0-9]+,pg=[0-9]+,fds=[0-9]+\)' \
-        '\[sh\] cap_audit OK \(init=0xff cons=0x3 blk=0x6 fs=0x2 net=0xa sh=0x70\)' \
-        '\[sh\] cons-srv:#1 blk-srv:#2 fs-srv:#3 net-srv:#4 tmpfs-srv:#5 restarts=0' \
+        '\[sh\] cap_audit OK \(init=0xff cons=0x3 blk=0x6 net=0xa sh=0x70\)' \
+        '\[sh\] cons-srv:#1 blk-srv:#2 net-srv:#3 tmpfs-srv:#4 restarts=0' \
         '\[sh\] svc_mgr OK \(/proc/svc restarts=1\)' \
         '\[sh\] tty_sigint OK \(edit=ac raw=OK sigint_exit=130\)' \
-        '^\[sh\] \$ env' '^PATH=/ext2/bin:/fs/bin:/boot' '^TMPDIR=/ext2/tmp' '^USER=krnl' \
+        '^\[sh\] \$ env' '^PATH=/ext2/bin:/boot' '^TMPDIR=/ext2/tmp' '^USER=krnl' \
         '\[sh\] pipeline_out=hello-grep-ok' \
         '\[sh\] pipeline_out=first-line' \
         '\[sh\] pipeline_out=(00000000  )?6b 72 6e 6c' \
@@ -205,9 +193,9 @@ test_arch() {
         '\[sh\] ps mounts args argv env cwd meminfo shm top uptime cpuinfo cputopo cmdline version rtc perf loadavg limits svc 0/ ' \
         '\[sh\] .*ticks time bus klog rtc pci acpi dt isa null zero urandom power' \
         '\[sh\] cd: /nonexistent: no such directory' \
-        '\[sh\] cd: /fs/persist: not a directory' \
-        '\[sh\] \$ cd /fs' \
-        '\[sh\] /fs$' \
+        '\[sh\] cd: /ext2/persist: not a directory' \
+        '\[sh\] \$ cd /ext2' \
+        '\[sh\] /ext2$' \
         '\[sh\] \$ cat persist' \
         '\[sh\] free_pages=[0-9]+ total_pages=[0-9]+ shm_active=[0-9]+ c1_cache=[0-9]+ tasks=[0-9]+' \
         '\[sh\] shm_refcount OK \(id=[0-9]+ unmap=OK\)' \
@@ -240,14 +228,8 @@ test_arch() {
     fi
 
     if [[ "${arch}" == "riscv64" || "${arch}" == "aarch64" || "${arch}" == "x86" || "${arch}" == "x86_64" ]]; then
-        if ! grep -Eq "\[sh\] Welcome to krnl planB USTAR FS!" <<<"${out}"; then
-            echo "FAIL (${arch}): missing sh cat /etc/motd output"
-            echo "--- Full output ---"
-            echo "${out}"
-            exit 1
-        fi
-        if ! grep -Eq "\[sh\] etc/motd" <<<"${out}"; then
-            echo "FAIL (${arch}): missing sh ls multi-file output"
+        if ! grep -Eq "\[sh\] Welcome to krnl planB ext2!" <<<"${out}"; then
+            echo "FAIL (${arch}): missing sh cat /ext2/etc/motd output"
             echo "--- Full output ---"
             echo "${out}"
             exit 1
@@ -367,7 +349,7 @@ e1k_out="$(timeout 45 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M
     -device virtio-blk-pci,drive=hd0,disable-modern=on \
     -netdev user,id=net0,guestfwd=tcp:10.0.2.100:80-null -device e1000,netdev=net0,mac=52:54:00:12:34:56 \
     -netdev user,id=net1 -device e1000,netdev=net1,mac=52:54:00:12:34:57 -device pci-testdev \
-    -kernel build/x86-pc-bios/krnl.elf < /dev/null 2>&1 || true)"
+    -kernel build/x86-pc-bios/krnl.elf -append root=/dev/blk0p2 < /dev/null 2>&1 || true)"
 for pat in \
     'e1000-net\(pci=0x[0-9a-f]+,irq=[0-9]+\)' \
     'dma memory of a driver that did not stop its device ok' \
@@ -396,7 +378,7 @@ fb_out="$(timeout 45 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M 
     -device virtio-blk-pci,drive=hd0,disable-modern=on \
     -netdev user,id=net0 -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on \
     -device bochs-display -device virtio-keyboard-pci \
-    -kernel build/x86-pc-bios/krnl.elf < /dev/null 2>&1 || true)"
+    -kernel build/x86-pc-bios/krnl.elf -append root=/dev/blk0p2 < /dev/null 2>&1 || true)"
 for pat in \
     '\[sh\] hid_input OK \(drv=virtio-input kbd=A mouse=5,2,L\)' \
     '\[sh\] fb_gfx OK \(320x200x32 pitch=1280 fmt=xrgb8888 drv=bochs-vbe hw=1 hw_cursor=[01]( [a-z_]+=[^ ]+)* px=0x112233 term=OK\)' \
@@ -422,7 +404,7 @@ ahci_out="$(timeout 45 qemu-system-i386 -machine pc -nographic -no-reboot -m 128
     -drive file=build/test-spare.img,format=raw,if=none,id=hd1 \
     -device ahci,id=spare -device ide-hd,drive=hd1,bus=spare.0 \
     -netdev user,id=net0 -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on \
-    -kernel build/x86-pc-bios/krnl.elf < /dev/null 2>&1 || true)"
+    -kernel build/x86-pc-bios/krnl.elf -append root=/dev/blk0p2 < /dev/null 2>&1 || true)"
 for pat in \
     '\[sh\] persistent-disk-ok' \
     '\[sh\] ext2_rw OK \(host_read=OK mkdir=OK write_read=OK unlink=OK rename=OK indirect_exec=0 mbr=OK bin_exec=OK\)' \
@@ -440,11 +422,11 @@ rm -f build/test-spare.img
 echo "PASS (ahci)"
 
 echo "=== Testing x86_64 UEFI Q35 (ACPI MADT + IOAPIC + AHCI + GOP) ==="
-rm -f build/test-disk.img build/x86_64-efi/esp/NvVars
+rm -f build/test-disk.img
 make -s ARCH=x86_64 DISK_IMG=build/test-disk.img build/test-disk.img
 cp build/test-disk.img build/test-spare.img
 # PCI discovery sees the add-in controller first. The onboard ICH9
-# carries both the spare disk and the UEFI system partition.
+# carries both the spare disk and the FAT disk.
 q35_out="$(timeout 60 qemu-system-x86_64 -machine q35 -smp 4 -nographic -no-reboot -m 128M \
     -drive if=pflash,format=raw,readonly=on,file="$OVMF" \
     -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
@@ -452,7 +434,8 @@ q35_out="$(timeout 60 qemu-system-x86_64 -machine q35 -smp 4 -nographic -no-rebo
     -device ahci,id=bootahci -device ide-hd,drive=hd0,bus=bootahci.0 \
     -device ide-hd,drive=hd1,bus=ide.0 \
     -drive format=raw,file=fat:rw:build/x86_64-efi/esp,if=none,id=esp0 \
-    -device ide-hd,drive=esp0,bus=ide.1,bootindex=1 \
+    -device ide-hd,drive=esp0,bus=ide.1 \
+    -kernel build/x86_64-efi/esp/EFI/BOOT/BOOTX64.EFI -append root=/dev/blk0p2 \
     -device pcie-root-port,id=rp0,slot=1 -device pci-testdev \
     -device pcie-root-port,id=rp1,slot=2 \
     -netdev user,id=net1 -device e1000,netdev=net1,bus=rp1,mac=52:54:00:12:34:57 \
@@ -508,14 +491,14 @@ if [[ $SMP == 1 ]]; then
 ones() { printf 'f%.0s' $(seq $(($1 / 4))); }
 while read -r arch cpus cores limit args; do
     echo "=== Testing ${cpus} CPUs (${arch}) ==="
-    rm -f build/test-disk.img build/x86_64-efi/esp/NvVars
+    rm -f build/test-disk.img
     make -s ARCH="$arch" DISK_IMG=build/test-disk.img build/test-disk.img
     blk="virtio-blk-device" net="virtio-net-device" boot=()
     case $arch in
     x86) blk="virtio-blk-pci,disable-modern=on" net="virtio-net-pci,disable-modern=on" boot=(-kernel build/x86-pc-bios/krnl.elf) ;;
     x86_64)
         blk="virtio-blk-pci,disable-modern=on" net="virtio-net-pci,disable-modern=on"
-        boot=(-drive if=pflash,format=raw,readonly=on,file="$OVMF" -drive format=raw,file=fat:rw:build/x86_64-efi/esp) ;;
+        boot=(-drive if=pflash,format=raw,readonly=on,file="$OVMF" -kernel build/x86_64-efi/esp/EFI/BOOT/BOOTX64.EFI) ;;
     *) boot=(-kernel "build/${arch}-qemu-virt/krnl.elf") ;;
     esac
     qemu=qemu-system-$arch
@@ -523,7 +506,7 @@ while read -r arch cpus cores limit args; do
     # shellcheck disable=SC2086
     many_out="$(timeout "$limit" "$qemu" $args -nographic -no-reboot \
         -drive file=build/test-disk.img,format=raw,if=none,id=hd0 -device "$blk,drive=hd0" \
-        -netdev user,id=net0 -device "$net,netdev=net0" "${boot[@]}" < /dev/null 2>&1 || true)"
+        -netdev user,id=net0 -device "$net,netdev=net0" "${boot[@]}" -append root=/dev/blk0p2 < /dev/null 2>&1 || true)"
     pats=("\[smp\] online_cpus=${cpus} mask=0x$(ones "$cpus") ipi_all=OK"
           '\[sh\] thread_futex OK' '\[sh\] sched_prio OK \(prio=OK aff=OK exit=0\)' '\[sh\] exit 0')
     if [[ $cores != 0 ]]; then
@@ -552,7 +535,7 @@ nvme_out="$(timeout 45 qemu-system-i386 -machine pc -nographic -no-reboot -m 128
     -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
     -device nvme,drive=hd0,serial=krnl-nvme \
     -netdev user,id=net0 -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on \
-    -kernel build/x86-pc-bios/krnl.elf < /dev/null 2>&1 || true)"
+    -kernel build/x86-pc-bios/krnl.elf -append root=/dev/blk0p2 < /dev/null 2>&1 || true)"
 for pat in \
     '\[sh\] persistent-disk-ok' \
     '\[sh\] ext2_rw OK \(host_read=OK mkdir=OK write_read=OK unlink=OK rename=OK indirect_exec=0 mbr=OK bin_exec=OK\)' \
@@ -579,9 +562,9 @@ usb_out="$(timeout 60 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M
     -netdev user,id=net0,guestfwd=tcp:10.0.2.100:80-cmd:cat -audiodev none,id=snd0 \
     -drive file=build/usb-disk.img,format=raw,if=none,id=hd1 \
     -device "$hc",id=usb $opts \
-    -kernel build/x86-pc-bios/krnl.elf < /dev/null 2>&1 || true)"
+    -kernel build/x86-pc-bios/krnl.elf -append root=/dev/blk0p2 < /dev/null 2>&1 || true)"
 for pat in \
-    '\[kern\] spawned task #6 \(usb-srv\)' \
+    '\[kern\] spawned task #5 \(usb-srv\)' \
     'blk-srv /dev/blk1 devfs' \
     'eth0 wired mac 52:54:00:12:34:56 driver usb-ecm usb [0-9]+ .*up link' \
     '\[sh\] 10\.0\.2\.2 icmp_echo_reply seq=1 ok' \
@@ -668,7 +651,7 @@ hid_out="$(timeout 60 "$QEMU_REDIR" -machine pc -nographic -no-reboot -m 128M \
     -device virtio-blk-pci,drive=hd0,disable-modern=on \
     -chardev socket,id=usb0,path=build/usb-hid.usb,server=on,wait=off \
     -device "$hc",id=usb -device usb-redir,chardev=usb0,bus=usb.0 \
-    -kernel build/x86-pc-bios/krnl.elf < /dev/null 2>&1 || true)"
+    -kernel build/x86-pc-bios/krnl.elf -append root=/dev/blk0p2 < /dev/null 2>&1 || true)"
 if ! wait "$usb_dev"; then
     echo "FAIL (usb-hid-device ${hc}): the device objected"
     cat build/usb-hid.log
@@ -726,7 +709,7 @@ usb_out="$(timeout 60 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M
     -netdev user,id=net0,guestfwd=tcp:10.0.2.100:80-cmd:cat \
     -device qemu-xhci,id=xhci ${hub:+-device usb-hub,bus=xhci.0,port=1} \
     -device usb-net,bus=xhci.0,port=${hub:+1.}1,netdev=net0,mac=52:54:00:12:34:56 \
-    -kernel build/x86-pc-bios/krnl.elf -append "net=${drv}" < /dev/null 2>&1 || true)"
+    -kernel build/x86-pc-bios/krnl.elf -append "root=/dev/blk0p2 net=${drv}" < /dev/null 2>&1 || true)"
 usb_net_check "$drv" "$drv" "$usb_out"
 echo "PASS (${drv}${hub:+ ${hub}})"
 done
@@ -751,7 +734,7 @@ usb_out="$(timeout 60 "$QEMU_REDIR" -machine pc -nographic -no-reboot -m 128M \
     -netdev stream,id=net1,server=on,addr.type=unix,addr.path=build/usb-net.net -netdev hubport,id=hub1,hubid=0,netdev=net1 \
     -chardev socket,id=usb0,path=build/usb-net.usb,server=on,wait=off \
     -device "$hc",id=usb -device usb-redir,chardev=usb0,bus=usb.0 \
-    -kernel build/x86-pc-bios/krnl.elf < /dev/null 2>&1 || true)"
+    -kernel build/x86-pc-bios/krnl.elf -append root=/dev/blk0p2 < /dev/null 2>&1 || true)"
 if ! wait "$usb_dev"; then
     echo "FAIL (usb-net-device): the adapter objected"
     cat build/usb-net.log
@@ -782,7 +765,7 @@ multi_out="$(timeout 60 qemu-system-i386 -machine pc -nographic -no-reboot -m 12
     -netdev user,id=net0,guestfwd=tcp:10.0.2.100:80-cmd:cat -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on \
     -netdev user,id=net1,net=10.0.3.0/24 -device e1000,netdev=net1,mac=52:54:00:12:34:57 \
     -netdev user,id=net2,net=10.0.4.0/24 -device rtl8139,netdev=net2,mac=52:54:00:12:34:58 \
-    -kernel build/x86-pc-bios/krnl.elf < /dev/null 2>&1 || true)"
+    -kernel build/x86-pc-bios/krnl.elf -append root=/dev/blk0p2 < /dev/null 2>&1 || true)"
 for pat in \
     'eth0 wired mac 52:54:00:12:34:56 driver virtio-net .*up link' \
     'eth1 wired mac 52:54:00:12:34:57 driver e1000 .*up link' \
@@ -803,12 +786,11 @@ done
 echo "PASS (multi-net)"
 
 echo "=== Testing x86_64 Diskless UEFI TFTP Net-Boot (no local ext2 disk) ==="
-rm -f build/x86_64-efi/esp/NvVars
 make -s ARCH=x86_64 pxe-stage
 pxe_out="$(timeout 60 qemu-system-x86_64 -machine pc -smp 2 -nographic -no-reboot -m 128M \
     -drive if=pflash,format=raw,readonly=on,file="$OVMF" \
-    -drive format=raw,file=fat:rw:build/x86_64-efi/esp,if=ide \
-    -netdev user,id=net0,tftp=$(pwd)/build/pxe,bootfile=BOOTX64.EFI \
+    -kernel build/pxe/BOOTX64.EFI -append root=tftp \
+    -netdev user,id=net0,tftp=$(pwd)/build/pxe \
     -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on < /dev/null 2>&1 || true)"
 for pat in \
     '\[sh\] pxe_tftp OK \(diskless_ext2=OK\)' \

@@ -245,10 +245,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     // Load cursor asset from /boot/cursor.cur (or /ext2/etc/cursor.cur)
     {
-        static constexpr const char* kCurPaths[3] = {
-            "/ext2/etc/cursor.cur", "/fs/etc/cursor.cur", "/boot/cursor.cur",
+        static constexpr const char* kCurPaths[2] = {
+            "/ext2/etc/cursor.cur", "/boot/cursor.cur",
         };
-        for (size_t i = 0; i < 3; ++i) {
+        for (size_t i = 0; i < 2; ++i) {
             const int32_t cfd = usr::p9_open(ring, kCurPaths[i], abi::kOpenRead);
             if (cfd >= 0) {
                 const bool ok = read_file(page, cfd, wm.cursor_file) &&

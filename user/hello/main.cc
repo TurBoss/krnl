@@ -948,7 +948,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(bfd), 0, 0, 0, 70));
         }
 
-        // 3. Service file-backed mmap of /fs/persist + kProtect RO
+        // 3. Service file-backed mmap of /ext2/persist + kProtect RO
         bool fs_ok = false;
         if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kMap, 0, kFsVa, kVmPage,
                                                abi::kProtRead | abi::kProtWrite, 71)) == 0) {
@@ -956,7 +956,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
             char* sbuf = sid > 0 ? reinterpret_cast<char*>(usr::shm_map(ring, static_cast<uint32_t>(sid), 4096)) : nullptr;
             if (sbuf) sbuf[0] = '\0';
             int32_t ffd = abi::kErrAgain;
-            while (ffd == abi::kErrAgain) ffd = usr::p9_open(ring, "/fs/persist", abi::kOpenRead);
+            while (ffd == abi::kErrAgain) ffd = usr::p9_open(ring, "/ext2/persist", abi::kOpenRead);
             if (ffd >= 0 && sbuf) {
                 abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(ffd), 0, 64, 0, 74);
                 rd.flags = abi::kSqeFlagShm;
@@ -1391,20 +1391,24 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         usr::p9_read(ring, ticks_fd, &ticks, sizeof(ticks));
     }
 
-    // Open /etc/motd served by user-space USTAR fs-srv (backed by blk-srv VirtIO DMA).
+    // /ext2/etc/motd from ext2-srv (backed by blk-srv DMA); a diskless volume has none.
     int32_t motd_fd = abi::kErrNoEnt;
-    while (motd_fd < 0) {
-        motd_fd = usr::p9_open(ring, "/etc/motd", abi::kOpenRead);
+    for (int tries = 0; tries < 100 && motd_fd < 0; ++tries) {
+        motd_fd = usr::p9_open(ring, "/ext2/etc/motd", abi::kOpenRead);
+        if (motd_fd < 0) usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 15));
     }
     char* motd_buf = shm_buf + 512;
-    motd_buf[0] = '\0';
-    abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(motd_fd),
-                                0, 64, 0, 15);
-    rd.flags = abi::kSqeFlagShm;
-    rd.aux[0] = static_cast<uint64_t>(shm_id);
-    rd.offset = 512;
-    usr::ring_call(ring, rd);
-    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(motd_fd), 0, 0, 0, 16));
+    for (size_t i = 0; i < 64; ++i) motd_buf[i] = '\0';
+    if (motd_fd >= 0) {
+        abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(motd_fd),
+                                    0, 63, 0, 15);
+        rd.flags = abi::kSqeFlagShm;
+        rd.aux[0] = static_cast<uint64_t>(shm_id);
+        rd.offset = 512;
+        usr::ring_call(ring, rd);
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(motd_fd), 0, 0, 0, 16));
+        for (size_t i = 0; i < 64; ++i) if (motd_buf[i] == '\n') motd_buf[i] = '\0';
+    }
 
     uint32_t remote_val = 0;
     const int32_t remote_fd = usr::p9_open(ring, "/dev/remote", abi::kOpenRead);

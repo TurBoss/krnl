@@ -23,11 +23,11 @@ bool probe_writable_dir(const char* dir) {
 
 const char* pick_target_dir(int argc, char** argv) {
     if (argc >= 2 && argv[1][0] == '/') return argv[1];
-    static constexpr const char* kCandidates[] = {"/ext2", "/fs", "/fs/tmp", "/tmp"};
+    static constexpr const char* kCandidates[] = {"/ext2/tmp", "/ext2", "/tmp"};
     for (size_t i = 0; i < sizeof(kCandidates) / sizeof(kCandidates[0]); ++i) {
         if (probe_writable_dir(kCandidates[i])) return kCandidates[i];
     }
-    return "/fs";
+    return "/ext2/tmp";
 }
 
 void format_mibs(uint64_t bytes, uint64_t dt_us, uint64_t& mib_int, uint32_t& mib_dec) {

@@ -2,6 +2,8 @@
 /* Copyright (C) 2026 René Rebe <rene@exactco.de> */
 /* SPDX-License-Identifier: GPL-2.0-only */
 
+#include "../../common/ppc_bootargs.S"
+
 .section .text.boot, "ax"
 .global _start
 
@@ -10,6 +12,8 @@
  *   r5 = Open Firmware client interface entry (saved for reference)
  */
 _start:
+    OF_BOOTARGS
+
     /* Disable external interrupts and address translation (enter clean real mode) */
     mfmsr %r3
     rlwinm %r3, %r3, 0, 17, 15   /* clear EE (bit 16) */

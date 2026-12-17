@@ -435,9 +435,9 @@ void refused(bool super) {
     // A request to a stopped service is answered after it continues.
     const pid_t client = start([] {
         while (g_shared->go == 0) sleep_ms(1);
-        const int fd = open("/fs/debugtest", O_CREAT | O_RDWR | O_TRUNC, 0644);
+        const int fd = open("/ext2/tmp/debugtest", O_CREAT | O_RDWR | O_TRUNC, 0644);
         g_shared->value = 1;
-        const bool ok = fd >= 0 && write(fd, "held", 4) == 4 && close(fd) == 0 && unlink("/fs/debugtest") == 0;
+        const bool ok = fd >= 0 && write(fd, "held", 4) == 4 && close(fd) == 0 && unlink("/ext2/tmp/debugtest") == 0;
         _exit(ok ? 12 : 13);
     });
     abi::DebugInfo info{};
@@ -446,7 +446,7 @@ void refused(bool super) {
         dbg::Process s(g_ring, id);
         if (s.attach() != 0) continue;
         s.info(info);
-        if (usr::str_eq(info.name, "fs-srv")) server = id;
+        if (usr::str_eq(info.name, "ext2-srv")) server = id;
         else s.detach();
     }
     dbg::Process s(g_ring, server);
@@ -516,7 +516,7 @@ void fork_and_exec() {
         const int st = exit_code(child);
         if (st != 5) _exit(st);
         char* const argv[] = {const_cast<char*>("hello"), nullptr};
-        execv("/fs/bin/hello", argv);
+        execv("/boot/hello", argv);
         _exit(96);
     });
     dbg::Process p(g_ring, static_cast<uint32_t>(pid)), any(g_ring, 0);

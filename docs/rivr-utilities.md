@@ -46,7 +46,7 @@ The RAM-backed `tmpfs-srv` exposes only `/tmp/note` for mount, cross-core I/O an
 | `jq`, `shuf`, `make` | Filter JSON, shuffle input and run makefile recipes through the krnl shell. |
 | `rsync`, `shred`, `strip`, `zip` | Copy local files, overwrite file contents, strip ELF files and create ZIP archives. The runtime cannot preserve arbitrary timestamps with `rsync -t`. |
 | `mkswap` | Write a swap header to a file. Activating swap requires VM support. |
-| `truncate` | Resize regular files on ext2 and KPFS. Growth reads as zeros. The stat format limits sizes to 268,435,455 bytes and filesystem limits can be lower. Partial shrink of ext4 extents is unsupported. |
+| `truncate` | Resize regular files on ext2. Growth reads as zeros. The stat format limits sizes to 268,435,455 bytes and filesystem limits can be lower. Partial shrink of ext4 extents is unsupported. |
 | `ntpdate` | Query an IPv4 NTP server or set the guest clock. Use `-q` or `-d` for read-only queries, `-p` for a custom UDP port and `-t` for the timeout in seconds. The guest real-time clock has whole-second resolution. |
 | `uptime` | Read uptime and one-, five- and fifteen-minute runnable task averages. The kernel samples every five seconds. |
 | `time`, `timeout` | Measure elapsed time and combined child CPU time, or signal a command after a deadline. The scheduler counts 10 ms ticks and has no user/system split. |
@@ -101,9 +101,9 @@ The shared commands use the same `--target <isa>-krnl -Os` rule. The application
 | `awk`, `printf`, `sed`, `expr`, `xargs` and other quoted commands | The shell and `kSpawnArgv` pass separate arguments, including empty strings. Disk ELFs receive an initial argument and environment vector. Text arguments still work for boot modules and `/proc/args`. |
 | `printenv`, `xargs`, `mktemp` | Disk programs inherit the shell environment, including `PATH` and `TMPDIR`. `/proc/env` holds it as `NAME=value` strings that end in NUL each, so values keep their spaces. |
 | `yes` and commands used in pipelines | The kernel reserves standard descriptors for disk ELFs and reports a closed pipe reader. The shell supports binary pipelines, input redirection and output redirection. |
-| `cksum`, `cmp`, `cpio`, `dd`, `gzip`, `install`, `patch`, `split`, `vi` and other file I/O | The optional `kSqeFlagWaitReply` returns the server's byte count, EOF or error before Rivr reuses a shared page. The ext2, KPFS and console servers release the previous client mapping when switching buffers. |
-| `mktemp`, `install` | Exclusive creation and file/directory creation modes on ext2 and KPFS. |
-| `readlink`, `realpath`, `test` and symbolic links in archives | No-follow stat, link-target queries and relative link resolution on ext2. KPFS also provides a link-target query. |
+| `cksum`, `cmp`, `cpio`, `dd`, `gzip`, `install`, `patch`, `split`, `vi` and other file I/O | The optional `kSqeFlagWaitReply` returns the server's byte count, EOF or error before Rivr reuses a shared page. The ext2 and console servers release the previous client mapping when switching buffers. |
+| `mktemp`, `install` | Exclusive creation and file/directory creation modes on ext2. |
+| `readlink`, `realpath`, `test` and symbolic links in archives | No-follow stat, link-target queries and relative link resolution on ext2. |
 
 The Rivr submodule supplies the runtime changes. The i386 entry point skips krnl's startup words to reach `argc`. The runtime reads existing clock, working directory and console endpoints for `date`, `cal`, `pwd` and `vi`. It uses `kSpawnElfBuf` and `kWait` for `xargs`, which splits batches to fit the argument limits. Smaller buffers keep `base64`, `seq`, `tac`, `gzip` and buffered streams within the guest's memory limits.
 
