@@ -350,15 +350,59 @@ The failures, from the logs of that run unless stated:
 Haswell passes 140 tests that are skipped here. 54 ask for `GL_ARB_texture_cube_map_array`, 80 for 6 or 8 samples, and
 `blit-mismatched-samples` for more than one sample count. 5 print no reason, by name they want 8 samples.
 
-## Native layouts (design, not built)
+## Native layouts of Haswell
+
+Textures and depth buffers exist once, in the layout of the hardware (`HwCaps::native_layout`, `render_native.cc`). There is no
+linear copy and no shadow that has to follow. `layout.cc` places them; a host test compares it with Mesa's `isl` for formats, sizes,
+levels, layers and 3D (583311 checks).
+
+| Surface | Layout |
+|---|---|
+| colour, 2D and cubes, arrays | Y tiles; levels and layers are named by number in the surface state |
+| 3D textures | Y tiles, level l has 2^l slices beside each other |
+| 1D textures | linear |
+| depth | Y tiles, `HALIGN_8` for D16 |
+| stencil | W tiles of their own behind the depth, 8 row alignment |
+
+- `RENDER_SURFACE_STATE` knows X and Y tiles only. Copies of stencil take the Y view of the W tiles with swizzled coordinates.
+- A 3D render target is a 3D surface with the depth of level 0 (`HwSurf::volume`) and names its slice. When such a surface is
+  sampled, `MinimumArrayElement` does not count, so a blit takes a slice as a 2D surface with `X Offset` and `Y Offset`
+  (`native_source()`). The PRM allows those for tiled surfaces, in steps of 4 and 2 texels.
+- Images stay raw buffers for all formats. The program calculates the byte in the Y tiles (`Isel::y_tiled()`) from the place of
+  the level and the distance of its layers, which are pushed for each image.
+- Not yet: textures that sample the stencil (`HwCaps::stencil_views`). W tiles need a copy in Y tiles for that, and a mark when
+  the stencil was written since.
+
+Surface Pro 3, the same tree (20565f1b), kernel and clients, with and without `native_layout`. Quake as in "Quake on the Surface",
+modes as the game reports them, three runs each; `glbench raster` at 2160x1440 with a texture of 4096x4096:
+
+| Test | without | with |
+|---|---|---|
+| Quake 640 x 480 windowed, linear window | 448.9, 449.5, 449.6 fps | 450.3, 452.9, 451.8 fps |
+| Quake 640 x 480 windowed, X-tiled window | 558.7, 501.1, 557.7 fps | 579.0, 572.7, 577.2 fps |
+| Quake 2160 x 1440 windowed, linear window | 106.7, 106.7, 106.7 fps | 106.8, 106.9, 106.7 fps |
+| Quake 2160 x 1440 windowed, X-tiled window | 140.0, 140.2, 140.3 fps | 140.4, 140.3, 140.5 fps |
+| sample 1:1 along rows | 1742 us | 1597 us |
+| sample 1:1 along columns | 3637 us | 1725 us |
+| sample minified, trilinear | 3383 us | 2014 us |
+| sample magnified, linear | 874 us | 867 us |
+| 16 layers, back to front | 2432 us | 2460 us |
+
+So sampling gets faster where the texels are far apart in rows. Quake gains 3 % in the small window and nothing in the large one,
+where depth and colour take the time; its textures are small. `glsuite` 142 pass, 1 skipped; `vksuite` 1677 checks, `2dsuite` 2203
+pass, all without failures.
+
+## Native layouts (design)
+
+Textures and depth are built for Haswell, see above. This section stays as the plan for Gen6 and for HiZ and fast clears on both.
 
 The rule is in coding-style.md, "GPU Data Paths". The shared part (`intel-common`: surfaces only in the native layout, no
 `render_shadow.cc`) belongs to the intel-xe work. This section says what Gen6 and Gen7.5 need from it, in its four steps.
 
 Sources: [P] Sandy Bridge PRM, [M] Mesa 27 (`isl`, `blorp`, `crocus`), [L] Linux i915, [C] our code. Nothing here was tried on
-hardware. "To check" marks what no source settles.
+hardware when it was written. "To check" marks what no source settles.
 
-### Today [C]
+### Gen6 today [C]
 
 | Surface | Linear original | Second copy |
 |---|---|---|
@@ -562,8 +606,8 @@ The Air has no numbers yet.
 ### Quake on the Surface
 
 TyrQuake (NQ, GL) without changes to its renderer, linked to the libGL of the same commit. `demo1` of the registered game, 969
-frames, three runs each, started at 60 °C or less. Main of 17 December 2026 before the native layouts: gpu-srv 308dec3f, libGL
-d8a200af; i7-4650U, HD 5000.
+frames, three runs each, started at 60 °C or less. Main of 17 December 2026: gpu-srv 308dec3f, libGL d8a200af; i7-4650U, HD 5000.
+Later numbers are in "Native layouts of Haswell".
 
 ```
 echo set tile_scanout 1 > /dev/fb0/ctl      # or 0, for new windows
