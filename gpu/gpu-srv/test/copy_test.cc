@@ -24,6 +24,7 @@ std::vector<uint32_t> g_vram(kVram / 4);
 uint8_t* vram() { return reinterpret_cast<uint8_t*>(g_vram.data()); }
 fb::FbDev g_card;
 bool g_own_layout;            // the driver keeps textures inverted
+uint64_t g_read;              // bytes by hw_read_rect
 int g_linear, g_rows, g_refuse; // refuse: calls of the copy hooks that succeed before one fails, -1: none fails
 
 bool refused() { return g_refuse >= 0 && g_refuse-- == 0; }
@@ -166,6 +167,26 @@ void turns(Mode mode) {
     a.close(img.bo.handle), a.close(buf.handle);
 }
 
+// Reads of a buffer from any offset: only its ends may be left to the CPU
+void reads(Client& c, std::mt19937& rng) {
+    constexpr uint32_t kBytes = 300000;
+    const abi::DrmResp buf = buffer(c, kBytes);
+    if (!check_bo(buf)) return;
+    uint8_t* b = vram() + buf.vram_off;
+    for (uint32_t i = 0; i < kBytes; ++i) b[i] = static_cast<uint8_t>(rng());
+    for (uint32_t i = 0; i < 200; ++i) {
+        const bool odd = i % 4 == 3;
+        const uint32_t off = i < 100 ? 16384 - i * 4 : static_cast<uint32_t>(rng() % 60000) & (odd ? ~0u : ~3u), n = 200000 + static_cast<uint32_t>(rng() % 9);
+        abi::DrmReq q{};
+        q.op = static_cast<uint32_t>(abi::DrmOp::kBufRead), q.handle = buf.handle, q.x = off, q.width = n;
+        q.cs_shm_id = c.shm, q.cs_shm_off = 4096;
+        g_read = 0;
+        check(c.call(q) >= 0 && !memcmp(c.mem() + 4096, b + off, n), "bytes of a read");
+        if (!(off & 3)) check(g_read + 2 * 256 + 4 >= n, "the GPU reads all but the ends");
+    }
+    c.close(buf.handle);
+}
+
 void set_mode(Mode m) {
     const bool gpu = m == kDriver || m == kRefusing;
     g_own_layout = m == kOwnLayout;
@@ -198,6 +219,11 @@ fb::FbDev* fb::probe_fb(abi::IoRing&) {
     d.name = "mock", d.pixels = g_vram.data(), d.hw_present = true;
     d.width = 320, d.height = 200, d.pitch = 1280, d.bpp = 32, d.fb_bytes = 1280 * 200, d.vram_bytes = kVram;
     d.pipe_draw = [](fb::FbDev*, P::State&, const P::Draw&) { return false; };
+    d.hw_read_rect = [](fb::FbDev*, uint64_t off, uint32_t level, uint32_t pitch, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t* to) {
+        if (uint64_t{w} * h < 64) return false; // faster with the CPU
+        for (uint32_t r = 0; r < h; ++r) memcpy(to + size_t{r} * w, vram() + off + level + (y + r) * uint64_t{pitch} + x * 4, w * 4);
+        return g_read += uint64_t{w} * h * 4, true;
+    };
     d.pipe_tex_size = [](fb::FbDev*, const P::Texture& t) {
         return g_own_layout ? P::linear_size(t.fmt, t.target, t.width, t.height, t.depth, t.levels) : 0;
     };
@@ -221,6 +247,7 @@ int main() {
         if (m == kDriver) check(g_linear > copies && g_rows > rows, "the driver copied");
         if (m == kCpu || m == kOwnLayout) turns(m);
     }
+    reads(c, rng);
     printf("copy_test: %d checks, %d failed, %d + %d copies by the driver\n", g_checks, g_failed, g_linear, g_rows);
     fflush(stdout);
     _Exit(g_failed != 0);
