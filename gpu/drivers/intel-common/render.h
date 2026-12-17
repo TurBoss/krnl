@@ -47,7 +47,8 @@ struct HwCaps {
     bool cull_distance = false;  // Sem::kCullDist
     bool stencil_views = false;  // textures read the stencil of packed depth formats (Texture::stencil)
     bool empty_samples = false;  // multisampled draws without targets (State::empty_samples)
-    bool doubles = false;        // shaders compute with doubles, all but kDFma
+    bool doubles = false;        // shaders compute with doubles
+    bool double_fma = false;     // also kDFma
     bool statistics = false;     // the stages count for abi::kPipeFeat2PipelineStats
     uint32_t ps_count_shift = 0; // log2 of what PS_INVOCATION_COUNT adds for a pixel
     bool gs_loops = false;       // one thread runs all invocations of a geometry shader

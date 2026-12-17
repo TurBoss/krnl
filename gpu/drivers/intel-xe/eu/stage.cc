@@ -191,7 +191,7 @@ bool Isel::used_inputs(Vec<uint8_t>& used) const {
     for (const S::Inst& x : m.code)
         for (uint32_t k = 0; k < S::op_info(x.op).srcs; ++k)
             if (x.src[k].file == S::File::kInput && x.src[k].index < ni)
-                for (uint32_t c = 0; c < 4; ++c) used[x.src[k].index] |= 1u << S::swz_comp(x.src[k].swizzle, c);
+                for (uint32_t c = 0; c < 4; ++c) used[x.src[k].index] |= 1u << S::swz_comp(swizzle_read(x, k), c);
     return true;
 }
 

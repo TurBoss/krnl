@@ -217,6 +217,7 @@ struct Program {
     bool at_sample = false;       // FS: positions and inputs are those of the sample; not where only the hardware asks for per_sample
     bool pos_offset = false, sample_mask_in = false; // FS: payload pieces requested
     bool sample_mask = false;     // FS: writes the sample mask
+    bool denormals = false;       // keeps denormal doubles; FS: 3DSTATE_PS has to say so
     bool pulls_bary = false;      // FS: sends messages to the pixel interpolator
     bool sample_table = false;    // FS: depends on CgOptions::samples without per_sample
     bool dual_source = false;     // FS: target 0 gets two colours, which only SIMD8 messages carry

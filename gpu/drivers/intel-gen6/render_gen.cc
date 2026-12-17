@@ -16,8 +16,9 @@ const HwCaps& hw_caps(const Device& d) {
     static constexpr HwCaps kGen75 = {.samples = 1 | 4 | 8, .system_copies = true, .polygon_ids = false, .storage_range = 1u << 30,
                                       .raw_images = 4, .raw_range = 1u << 30, .gfx_stores = true, .sample_shading = true,
                                       .multi_viewport = true, .cull_distance = true, .stencil_views = true, .empty_samples = true,
-                                      .statistics = true, .ps_count_shift = 2, .tessellation = true, .tess_domain = true,
-                                      .vertex_streams = gpu::shader::kMaxVertexStreams, .native_layout = true, .max_store = 1024};
+                                      .doubles = true, .double_fma = true, .statistics = true, .ps_count_shift = 2,
+                                      .tessellation = true, .tess_domain = true, .vertex_streams = gpu::shader::kMaxVertexStreams,
+                                      .native_layout = true, .max_store = 1024};
     constexpr uint32_t kGt1Threads = 24, kGt2Threads = 60; // PRM volume 1 part 1, 3.2.1
     // PRM volume 4 part 1, 2.2.1 and 2.11.2.1.1 (surfaces), 2.12 (samplers, gather4), 3.9.2.1.1 (messages), volume 2 part 1,
     // 1.4.7 (a vertex URB entry has at most 5 x 128 bytes), 2.2.1 (restart), 8.1.11 (logic operations); gx60 for field widths

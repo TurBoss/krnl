@@ -429,6 +429,51 @@ of floats; those of Haswell were compiled and validated.
 - Conversions to integers round toward zero, saturate and make 0 of NaN in one move (Sandy Bridge PRM, volume 4 part 2, 4.4.1;
   the same table in the Haswell PRM, Type Conversion).
 
+## Doubles of Haswell (`../intel-xe/eu/fp64.cc`)
+
+The driver reports `kPipeFeat2Doubles` and `kPipeFeat2DoubleFma` for Haswell, which makes it OpenGL 4.5 (read on a Surface
+Pro 3). All six stages have run on the hardware. The random programs of the host test run in the EU simulator for all of
+them, those of compute with barriers and shared memory in threads of 8 and 16 invocations.
+
+- The EU has 15 operations: addition, multiplication, MAD, minimum, maximum, the comparisons, and conversions from and to floats
+  and integers. `lower_doubles()` makes the others of these. MAD is `kDMad` and `kDFma`: the PRM does not say whether it
+  rounds once, the hardware does (below).
+- The IR keeps a double as two dwords, in two registers for 8 channels. The EU wants them side by side. An operation therefore
+  packs its operands, which takes 4 instructions each, and unpacks its result with 2. `fp.held` remembers the packed form of
+  temps and inputs up to their next write, so a chain of operations packs nothing. Dwords that nobody reads are dead code.
+- Where control flow brings values together, the packed form would be lost, for example in every turn of a loop. `dbl_plan()`
+  counts for each double of a temp the instructions of both ways, those in loops with more weight. Temps that win live in
+  packed form only, and access to their dwords costs an instruction. The loop of a Mandelbrot shader takes 18 instructions
+  instead of 30 for 8 pixels.
+- An instruction writes two registers at most, thus 8 doubles. Conversions from 32 bits and MAD run as halves of 4 channels.
+  MAD has no region that repeats one double, so constants are copied to all channels for it.
+- Packed doubles have their channels elsewhere than dwords. The register allocator lets them share registers only where no
+  channel is missing between them, as it does for messages (`lanes()` in `ra.cc`).
+
+Instructions of one operation for 8 doubles, operands packed: 1 for addition, multiplication, minimum and maximum, 2 for MAD,
+comparisons and conversions, 14 to 36 for the kinds of rounding. In a chain of the same operation each `kDRsq` takes 38,
+`kDSqrt` 41, `kDRcp` 49 and `kDDiv` 69.
+
+Denormal doubles follow bit 6 of cr0.0, which thread dispatch sets (Haswell PRM, 3D-Media-GPGPU Engine, "Control Register"):
+
+- Pixel shaders: bit 26 of 3DSTATE_PS DW 2, Denormal Mode. The field is in no other command or structure of the PRM: bits 15:14
+  beside the floating point mode are reserved in 3DSTATE_VS, HS and GS, and INTERFACE_DESCRIPTOR_DATA has a rounding mode only.
+- All other stages, compute included, have to set the bit themselves, with the thread control of the instruction at switch.
+- Programs on doubles keep denormals in every stage: `Program::denormals` for 3DSTATE_PS, `keep_denormals()` as the first
+  instruction elsewhere. All others are left alone.
+- Floats always flush denormals in arithmetic. Conversions and raw moves keep those of either type in any mode.
+
+Measured on a Surface Pro 3 (GT2, 0x0a26) in all six stages, 4096 operands each with all special cases:
+
+- With denormals kept every result is that of the CPU: addition, multiplication, MAD, minimum, maximum, comparisons and
+  conversions. Doubles out of range saturate in the conversion to integers, NaN gives 0.
+- MAD rounds once, in 2000 of 2000 cases that tell the difference.
+- With denormals flushed, a result becomes 0 when it is below the smallest normal number before rounding, also when rounding
+  would lift it there: 0x0010000000000000 times 0xbfefffffffffffff is -0.
+- The PRM states no accuracy for INV, RSQ and SQRT of floats. The largest relative errors of all floats of 0.5 to 2 are
+  1.9814 x 2^-24 for INV (at 0x3f7eff80), 1.7452 x 2^-24 for RSQ (0x3f74fff1) and 1.6254 x 2^-24 for SQRT (0x3f8eff75).
+  16777216 samples each with exponents of -125 to 124 have the same maxima. `start_error()` states 2^-22, twice that.
+
 ## Native layouts of Haswell
 
 Textures and depth buffers exist once, in the layout of the hardware (`HwCaps::native_layout`, `render_native.cc`). There is no
