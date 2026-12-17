@@ -63,7 +63,19 @@ struct PipeCtx {
     gpu::Vec<Access> busy; // buffer ranges pipe draws read and SIFC writes, until their fence passes
     Mem stage;              // 2D-aligned staging for blit surfaces outside the 2D pitch rules
     uint32_t stage_use = 0;
-    P::State last;
+    // State of the last draw that the next one compares with: a copy of all of P::State costs more than the draw
+    struct Last {
+        P::Viewport vp;
+        bool scissor_en = false;
+        P::Rect scissor;
+        uint32_t views = 1, ncolor = 0, blend_targets = 0;
+        P::View more_views[abi::kPipeMaxViewports - 1];
+        P::Blend blend[P::kMaxTargets];
+        float blend_color[4] = {};
+        P::DepthStencil ds;
+        bool zs_valid = false;
+        P::Raster rs;
+    } last;
     const Prog* last_vp = nullptr;
     const Prog* last_fp = nullptr;
     const Prog* last_gp = nullptr;
@@ -1917,10 +1929,11 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
         }
         samplecnt(pb, c, st.count_samples);
         emit_targets(pb, t);
-        const P::State& l = c.last;
+        const PipeCtx::Last& l = c.last;
         bool views_same = l.views == st.views;
         for (uint32_t i = 1; i < st.views && views_same; ++i) {
-            const P::View a = P::view(l, i), b = P::view(st, i);
+            const P::View& a = l.more_views[i - 1];
+            const P::View b = P::view(st, i);
             views_same = !__builtin_memcmp(&a.vp, &b.vp, sizeof(a.vp)) && a.scissor_en == b.scissor_en &&
                          !__builtin_memcmp(&a.scissor, &b.scissor, sizeof(a.scissor));
         }
@@ -1932,12 +1945,12 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
         if (!c.valid || __builtin_memcmp(&l.rs, &st.rs, sizeof(st.rs)) || c.last_vp != progs[0] || c.last_gp != progs[2] ||
             ((st.rs.flags & abi::kPipeRsPolyStipple) && t.h != c.fb_h))
             emit_raster(pb, st.rs, last->p.clip_mask, last->p.cull_mask, t.h);
-        if (!c.valid || l.ncolor != st.ncolor || blend_targets(l) != blend_targets(st) ||
+        if (!c.valid || l.ncolor != st.ncolor || l.blend_targets != blend_targets(st) ||
             __builtin_memcmp(l.blend, st.blend, st.ncolor ? st.ncolor * sizeof(P::Blend) : sizeof(P::Blend)) ||
             __builtin_memcmp(l.blend_color, st.blend_color, sizeof(st.blend_color)) ||
             (st.blend[0].dual_source() && c.last_fp != progs[1]))
             emit_blend(d, pb, st);
-        if (!c.valid || __builtin_memcmp(&l.ds, &st.ds, sizeof(st.ds)) || l.zs.valid() != st.zs.valid())
+        if (!c.valid || __builtin_memcmp(&l.ds, &st.ds, sizeof(st.ds)) || l.zs_valid != st.zs.valid())
             emit_ds(pb, st);
         if (!c.valid || c.last_vp != progs[0] || c.last_fp != progs[1] || c.last_gp != progs[2] ||
             ((l.rs.flags ^ st.rs.flags) & kLinkageFlags) || l.rs.clip_mask != st.rs.clip_mask || !so_same(c, st.so)) {
@@ -2066,7 +2079,17 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
         const uint64_t size = st.ib.mem.size, s0 = start < size ? start : size, e0 = end < size ? end : size;
         if (e0 > s0) busy_add(d, d.scanout_vram + st.ib.mem.vram + s0, e0 - s0, false);
     }
-    __builtin_memcpy(&c.last, &st, sizeof(st));
+    PipeCtx::Last& l = c.last;
+    // memcpy keeps the padding the comparisons above see
+    __builtin_memcpy(&l.vp, &st.vp, sizeof(l.vp));
+    __builtin_memcpy(&l.scissor, &st.scissor, sizeof(l.scissor));
+    if (st.views > 1) __builtin_memcpy(l.more_views, st.more_views, (st.views - 1) * sizeof(P::View));
+    __builtin_memcpy(l.blend, st.blend, sizeof(l.blend));
+    __builtin_memcpy(l.blend_color, st.blend_color, sizeof(l.blend_color));
+    __builtin_memcpy(&l.ds, &st.ds, sizeof(l.ds));
+    __builtin_memcpy(&l.rs, &st.rs, sizeof(l.rs));
+    l.scissor_en = st.scissor_en, l.views = st.views, l.ncolor = st.ncolor, l.blend_targets = blend_targets(st);
+    l.zs_valid = st.zs.valid();
     c.last_vp = progs[0], c.last_fp = progs[1], c.last_gp = progs[2];
     c.fb_w = t.w, c.fb_h = t.h;
     c.valid = c.busy3d = true;
