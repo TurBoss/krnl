@@ -466,6 +466,8 @@ struct GlFbo {
     GlAttach att[kAttCount];
     GLenum   draw_bufs[kMaxDrawBuffers], read_buf;
     uint32_t dummy_color, dummy_w, dummy_h, dummy_samples; // fixed-function colour target without colour attachment
+    GLint    def_w, def_h, def_layers, def_samples;        // without attachments (GL_ARB_framebuffer_no_attachments)
+    bool     def_fixed;
 };
 
 // Render target of an attached texture level: top-down like window surfaces, synced to the texture's
@@ -1065,6 +1067,7 @@ void xfb_release();
 // gl_viewport.cc
 bool viewports_ok(); // GL_ARB_viewport_array
 bool cull_distance_ok(); // GL_ARB_cull_distance
+bool no_attach_ok();     // GL_ARB_framebuffer_no_attachments
 bool stencil_tex_ok(); // GL_ARB_stencil_texturing
 uint32_t max_viewports();
 bool vertex_layer_ok(); // gl_Layer and gl_ViewportIndex in vertex shaders
@@ -1448,6 +1451,8 @@ inline bool multi_target(const GlContext& g) {
     uint32_t b[kMaxDrawBuffers];
     return (g.bound_fbo ? g.dfb.ncolors : window_draw_bos(g, b)) > 1u;
 }
+// Draws reach no image, only the viewport and the scissor limit them in the pipe
+inline bool no_targets(const GlContext& g) { return g.bound_fbo && !g.dfb.ncolors && !g.dfb.zs; }
 inline uint32_t draw_samples(const GlContext& g) { return g.bound_fbo ? g.dfb.samples : 0u; }
 inline uint32_t read_samples(const GlContext& g) { return g.read_fbo ? g.rfb.samples : 0u; }
 // GL_MAX_SAMPLES, 0 without multisampled render targets

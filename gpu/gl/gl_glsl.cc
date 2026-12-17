@@ -1886,10 +1886,11 @@ void emit_targets() {
     const bool raw = g.bound_fbo && g.dfb.any_srgb && !misc_cap_on<GL_FRAMEBUFFER_SRGB>();
     bool views = raw;
     for (uint32_t i = 0; i < n; ++i) views |= color[i].view != abi::PipeFmt::kNone;
-    const uint32_t len = 5 + (views ? 4 : 3) * n;
-    uint32_t w[5 + 4 * kMaxDrawBuffers];
+    const uint32_t samples = no_targets(g) && no_attach_ok() ? g.dfb.samples : 0u;
+    const uint32_t len = samples ? 6u : 5 + (views ? 4 : 3) * n;
+    uint32_t w[6 + 4 * kMaxDrawBuffers];
     hdr(w, GpuCmdOp::kPipeSetTargets, static_cast<uint16_t>(len));
-    w[1] = n, w[2] = zs.handle ? zs.handle : abi::kPipeNone, w[3] = zs.level, w[4] = zs.layer;
+    w[1] = n, w[2] = zs.handle ? zs.handle : abi::kPipeNone, w[3] = zs.level, w[4] = zs.layer, w[5] = samples;
     for (uint32_t i = 0; i < n; ++i)
         w[5 + 3 * i] = color[i].handle ? color[i].handle : abi::kPipeNone, w[6 + 3 * i] = color[i].level, w[7 + 3 * i] = color[i].layer;
     for (uint32_t i = 0; views && i < n; ++i)
@@ -1927,12 +1928,14 @@ void scissor_words(bool on, const uint32_t sc[4], uint32_t w[5]) {
     uint32_t x0 = 0, y0 = 0, x1 = ~0u, y1 = ~0u;
     const bool win = window_in_part(g); // pixels beside the window do not belong to it (GL 2.1 section 4.1.1)
     if (win) y0 = g.height - g.win_h, x1 = g.win_w, y1 = g.height;
+    const bool none = no_targets(g); // nor do those outside of a framebuffer whose images the draw does not reach
+    if (none) x1 = g.dfb.width, y0 = draw_up(g) ? 0u : g.dfb.height - g.dfb.rows, y1 = y0 + g.dfb.rows;
     if (on) {
         x0 = x0 > sc[0] ? x0 : sc[0], y0 = y0 > sc[1] ? y0 : sc[1];
         x1 = x1 < sc[0] + sc[2] ? x1 : sc[0] + sc[2], y1 = y1 < sc[1] + sc[3] ? y1 : sc[1] + sc[3];
         if (x1 <= x0 || y1 <= y0) x1 = x0, y1 = y0;
     }
-    w[0] = on || win, w[1] = x0, w[2] = y0, w[3] = x1 - x0, w[4] = y1 - y0;
+    w[0] = on || win || none, w[1] = x0, w[2] = y0, w[3] = x1 - x0, w[4] = y1 - y0;
     if (!w[0]) w[1] = w[2] = w[3] = w[4] = 0;
 }
 
@@ -2051,7 +2054,7 @@ bool coord_upper_left() {
 // Target row the window coordinates count from: a window is the lower part of its buffers, attachments can be higher
 // than their framebuffer
 uint32_t coord_row(const GlContext& g, bool upper) {
-    if (!upper) return abi::kPipeNone;
+    if (!upper) return no_targets(g) && !draw_up(g) ? g.dfb.height : abi::kPipeNone;
     const uint32_t rows = g.bound_fbo ? g.dfb.rows : g.win_h;
     return draw_up(g) ? rows : active_fb_height(g) - rows;
 }
@@ -3581,7 +3584,7 @@ bool ff_pipe_active() {
     const GlslState* st = S();
     const bool counting = g.active_query[kQuerySamples] && query_counter_bits();
     return g.ready && st != nullptr &&
-           ((g.caps & abi::kDrmCapPipeHw) != 0u || counting || g.win_rgb || multi_target(g) || draw_wide(g) || draw_int(g) || (g.bound_fbo && g.dfb.any_srgb) || g.xfb.query[0] || misc_cap_on<GL_RASTERIZER_DISCARD>() || draw_samples(g) || ff_pipe_tex_bound(g) || arb_active()) &&
+           ((g.caps & abi::kDrmCapPipeHw) != 0u || counting || g.win_rgb || multi_target(g) || draw_wide(g) || draw_int(g) || (g.bound_fbo && g.dfb.any_srgb) || no_targets(g) || g.xfb.query[0] || misc_cap_on<GL_RASTERIZER_DISCARD>() || draw_samples(g) || ff_pipe_tex_bound(g) || arb_active()) &&
            !glsl_active();
 }
 
@@ -5945,7 +5948,7 @@ bool glsl_clear(GLbitfield mask, bool force) {
                     g.stencil_writemask != 0xffu || draw_targets(color) > 1u)) return false;
     emit_fragment_ops();
     emit_depth_stencil(true);
-    bool clr_c = (mask & GL_COLOR_BUFFER_BIT) != 0u && color_write_mask(g) != 0u && fb_any_draw_buffer(g);
+    bool clr_c = (mask & GL_COLOR_BUFFER_BIT) != 0u && color_write_mask(g) != 0u && fb_any_draw_buffer(g) && (!g.bound_fbo || g.dfb.ncolors);
     if (clr_c && draw_int(g)) { // each buffer to the value of its type
         for (uint32_t i = 0; i < g.dfb.ncolors; ++i) {
             uint32_t v[4];

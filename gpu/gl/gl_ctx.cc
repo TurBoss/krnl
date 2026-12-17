@@ -2680,7 +2680,11 @@ void glGetIntegerv(GLenum pname, GLint* params) {
         params[0] = static_cast<GLint>(max_tex_size());
     } else if (pname == GL_MAX_COLOR_ATTACHMENTS) {
         params[0] = static_cast<GLint>(max_draw_buffers(g));
-    } else if (pname == GL_MAX_SAMPLES) {
+    } else if ((pname == GL_MAX_FRAMEBUFFER_WIDTH || pname == GL_MAX_FRAMEBUFFER_HEIGHT) && no_attach_ok()) {
+        params[0] = static_cast<GLint>(max_tex_size());
+    } else if (pname == GL_MAX_FRAMEBUFFER_LAYERS && no_attach_ok()) {
+        params[0] = static_cast<GLint>(max_tex_layers());
+    } else if (pname == GL_MAX_SAMPLES || (pname == GL_MAX_FRAMEBUFFER_SAMPLES && no_attach_ok())) {
         params[0] = static_cast<GLint>(max_samples(g));
     } else if ((pname == GL_MAX_COLOR_TEXTURE_SAMPLES || pname == GL_MAX_DEPTH_TEXTURE_SAMPLES || pname == GL_MAX_INTEGER_SAMPLES) &&
                tex_ms_ok()) {
@@ -7609,6 +7613,8 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glFramebufferRenderbuffer),
         GL_PROC_ALIAS(glFramebufferRenderbufferEXT, glFramebufferRenderbuffer),
         GL_PROC(glGetFramebufferAttachmentParameteriv),
+        GL_PROC(glFramebufferParameteri),
+        GL_PROC(glGetFramebufferParameteriv),
         GL_PROC_ALIAS(glGetFramebufferAttachmentParameterivEXT, glGetFramebufferAttachmentParameteriv),
         GL_PROC(glBlitFramebuffer),
         GL_PROC_ALIAS(glBlitFramebufferEXT, glBlitFramebuffer),

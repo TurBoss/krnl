@@ -10,7 +10,7 @@ namespace {
 
 // Requirements besides the programmable pipeline (kGlsl)
 enum Need : uint8_t { kNone, kGlsl, kCube, kQuery, kNpot, kShadow, kTex3d, kInstancing, kIndepBlend, kIndepEnable, kDualSrc, kDepthClamp, kDepthFloat, kColorFloat, kSrgb, kPackedFloat, kTexArray,
-                      kInteger, kXfb, kTexLod, kRgtc, kSamples, kNormWide, kTexMs, kCubeFaces, kTexBuffer, kTimer, kCompat, kGather, kCubeArray, kRgb10Ui, kAniso, kImgRaw, kImgCopy, kTexView, kEnhanced, kDrawParams, kSampleShading, kViewports, kVertexLayer, kVertexView, kBptc, kCull, kStencilTex };
+                      kInteger, kXfb, kTexLod, kRgtc, kSamples, kNormWide, kTexMs, kCubeFaces, kTexBuffer, kTimer, kCompat, kGather, kCubeArray, kRgb10Ui, kAniso, kImgRaw, kImgCopy, kTexView, kEnhanced, kDrawParams, kSampleShading, kViewports, kVertexLayer, kVertexView, kBptc, kCull, kStencilTex, kNoAttach };
 
 struct Ext {
     const char* name;
@@ -116,6 +116,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_seamless_cube_map", kCubeFaces},
     {"GL_ARB_shadow", kShadow, true},
     {"GL_ARB_stencil_texturing", kStencilTex},
+    {"GL_ARB_framebuffer_no_attachments", kNoAttach},
     {"GL_ARB_sync", kNone},
     {"GL_ARB_texture_compression_bptc", kBptc},
     {"GL_ARB_viewport_array", kViewports},
@@ -212,6 +213,7 @@ bool has(Need n) {
     case kBptc: return bptc_ok();
     case kCull: return cull_distance_ok();
     case kStencilTex: return stencil_tex_ok();
+    case kNoAttach: return no_attach_ok();
     case kVertexLayer: return vertex_layer_ok();
     case kVertexView: return vertex_layer_ok() && viewports_ok();
     case kEnhanced: return enhanced_ok();
