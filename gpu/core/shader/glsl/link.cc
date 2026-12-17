@@ -149,6 +149,7 @@ struct Linker {
     uint32_t pack_uniforms(uint32_t s);
     void flatten(const UniSym& u, const Type& t, Str& name, const StageWords& slot, uint32_t samp, uint32_t n, bool top);
     void defaults(const UniSym& u);
+    bool same_block(const Shader& x, const Block& a, const Shader& y, const Block& b) const;
     void blocks(bool buf);
     void explicit_uniforms(Vec<Uniform>& to, const Shader& sh, const Type& t, const Member& m, uint32_t d, uint32_t off, uint32_t block, uint8_t stages);
     void counters();
@@ -754,6 +755,10 @@ void Linker::explicit_uniforms(Vec<Uniform>& to, const Shader& sh, const Type& t
     to.push(un);
 }
 
+bool Linker::same_block(const Shader& x, const Block& a, const Shader& y, const Block& b) const {
+    return a.packing == b.packing && a.arr == b.arr && a.instance == b.instance && same_struct_types(x, mk_struct(a.strct), y, mk_struct(b.strct));
+}
+
 // Blocks are active whether used or not; one declared in both stages has to match. buf: storage blocks
 void Linker::blocks(bool buf) {
     const uint32_t first = buf ? 0 : 1; // constant buffer 0 holds the other uniforms
@@ -775,9 +780,9 @@ void Linker::blocks(bool buf) {
                 for (uint32_t k = 0; k < os.blocks.size(); ++k) {
                     const Block& o = os.blocks[k];
                     if (o.storage != buf || !str_eq(os.names.str(o.name), nm)) continue;
-                    if (o.packing != b.packing || o.arr != b.arr || o.instance != b.instance ||
-                        !same_struct_types(os, mk_struct(o.strct), sh, mk_struct(b.strct)))
-                        return error_pair(kind_name, nm, "' declared differently in the ", e, s);
+                    const bool same = same_block(os, o, sh, b);
+                    if (!same && spirv(s)) continue; // they only have the binding in common, as of modules an optimizer has trimmed
+                    if (!same) return error_pair(kind_name, nm, "' declared differently in the ", e, s);
                     at = block_at[e][k];
                     if (o.binding != kNone && b.binding != kNone && o.binding != b.binding)
                         return error(kind_name, nm, "' has different explicit bindings");
@@ -796,7 +801,7 @@ void Linker::blocks(bool buf) {
                 uint8_t in = 0;
                 for (uint32_t e : stages())
                     for (const Block& o : st(e).blocks)
-                        if (e >= s && o.storage == buf && str_eq(st(e).names.str(o.name), nm)) in |= static_cast<uint8_t>(1u << e);
+                        if (e >= s && o.storage == buf && str_eq(st(e).names.str(o.name), nm) && (!spirv(s) || same_block(sh, b, st(e), o))) in |= static_cast<uint8_t>(1u << e);
                 for (uint32_t k = 0; k < n; ++k) {
                     Str name;
                     name << nm;
@@ -1418,7 +1423,7 @@ void Linker::capture_layouts() {
     const Shader& sh = ls();
     for (uint32_t i = 0; i < sh.syms.size() && ok; ++i) {
         const Symbol& s = sh.syms[i];
-        if (s.xfb_offset == kNone || s.qual != Qual::kVarying || !(s.flags & (kSymGlobal | kSymBuiltin)) || s.hidden) continue;
+        if (s.xfb_offset == kNone || (s.qual != Qual::kVarying && s.bi == Bi::kNone) || !(s.flags & (kSymGlobal | kSymBuiltin)) || s.hidden) continue;
         const IoBlock* b = s.io_block != kNone ? &sh.io_blocks[s.io_block] : nullptr;
         uint32_t span = 0, n = 1; // bytes of one block of an array
         CapSym cs;

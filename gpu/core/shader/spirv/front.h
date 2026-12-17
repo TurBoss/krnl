@@ -123,6 +123,7 @@ struct Func {
 
 struct Block {
     uint32_t label = 0, func = 0, order = 0, begin = 0, body = 0, merge = 0, term = 0, end = 0, preds = 0;
+    uint32_t mark = 0, rank = 0; // of case_order()
     uint8_t emitted = 0;
 };
 
@@ -379,6 +380,7 @@ public:
     uint8_t arm(uint32_t from, uint32_t to, uint32_t merge);
     uint8_t cond_branch(uint32_t from, const In& in, uint32_t merge, uint32_t stop, bool& end, uint32_t& next);
     uint8_t switch_branch(uint32_t from, const In& in, uint32_t merge);
+    bool case_order(Vec<uint32_t>& ent, const In& t, uint32_t merge);
     uint8_t ret_exit(const In& in);
     void after_nested(uint8_t& pend, uint32_t& guards);
     bool phi_copies(uint32_t from_label, uint32_t to_blk);
@@ -503,7 +505,7 @@ public:
 
     uint32_t entry_ = kNo, entry_func_ = kNo, mem_model_ = 0;
     uint64_t work_ = 0, work_max_ = 0;
-    uint32_t depth_ = 0;
+    uint32_t depth_ = 0, marks_ = 0;
     uint32_t push_size_ = 0, push_vec4s_ = 0, cur_blk_ = kNo, nsizes_ = 0;
     uint32_t frag_coord_ = kNo, layer_in_ = kNo; // FS inputs of input attachment reads
     uint32_t local_size_[3] = {1, 1, 1}, local_id_[3] = {kNo, kNo, kNo}, shared_ = 0;

@@ -447,6 +447,7 @@ bool Front::arith(const In& in) {
             r = op2(Op::kAdd, n, abs(dx), abs(dy));
         } else {
             r = op1(op == OpDPdx || op == OpDPdxFine || op == OpDPdxCoarse ? Op::kDdx : Op::kDdy, n, a);
+            if (opt_.opengl && (op == OpDPdy || op == OpDPdyFine || op == OpDPdyCoarse)) r = op2(Op::kMul, n, r, imm_f(-1.0f)); // y points up
         }
         break;
     default:

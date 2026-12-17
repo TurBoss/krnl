@@ -174,7 +174,7 @@ struct Import {
                     (shadow_target(f.unit_info_[i].target) ? shadow : plain) = true;
             if (shadow && plain) return void(fail("elements of an array of samplers used with and without a comparison"));
             Symbol s;
-            s.name = u.loc != spv::kNo ? name("location", u.loc) : name("uniform without location", static_cast<uint32_t>(sh.stage), k);
+            s.name = u.loc != spv::kNo ? name("uniform", u.loc) : name("uniform without location", static_cast<uint32_t>(sh.stage), k);
             s.type = type_of(u.type, shadow);
             s.qual = Qual::kUniform, s.flags = kSymGlobal | kSymUsed, s.loc = u.loc;
             s.place = t.elems ? u.unit : v.base + u.slot;
