@@ -23,6 +23,7 @@ constexpr uint32_t kMaxBulk = 2u << 20;
 
 uint32_t align(uint32_t v, uint32_t a) { return (v + a - 1) / a * a; }
 
+uint64_t hiz_start(uint64_t bytes) { return (bytes + 4095) & ~uint64_t{4095}; }
 bool is_color(const P::Texture& t) { return P::fmt_info(t.fmt).kind != P::kDepth; }
 uint32_t block(const P::Texture& t) { return P::fmt_info(t.fmt).compressed ? 4 : 1; }
 
@@ -53,14 +54,6 @@ void place(const Device& d, const P::Mem& m, const Plane& p, HwSurf& s) {
     s.addr = pool_gtt(d) + m.vram + p.start, s.bytes = p.y.bytes;
     s.pitch = p.y.pitch, s.qpitch = p.y.qpitch, s.mip_rows = p.y.mip_rows;
     s.halign = p.y.halign, s.valign = p.y.valign, s.tiled_y = p.y.tiled, s.w_tiled = p.y.w_tiled, s.native = true;
-}
-
-P::Texture texture_of(const P::Surface& s) {
-    P::Texture t;
-    t.fmt = s.fmt, t.mem = s.mem, t.driver_layout = !s.driver_zs, t.driver_zs = s.driver_zs;
-    t.width = s.width, t.height = s.height;
-    if (!s.driver_zs) t.target = s.target, t.width = s.tex_width, t.height = s.tex_height, t.depth = s.depth, t.levels = s.levels;
-    return t;
 }
 
 // One image of a plane for copies of its elements as unsigned integers, where x and y have to be added. Elements are blocks
@@ -125,6 +118,10 @@ bool region_draws(const Device& d, const P::Texture& t, uint32_t level, uint32_t
     return !out.empty();
 }
 
+bool whole(const P::Texture& t, uint32_t level, const P::Rect& px) {
+    return !px.x && !px.y && px.w >= minify(t.width, level) && px.h >= minify(t.height, level);
+}
+
 uint32_t copy_bytes(const P::Texture& t, uint32_t aspect) { // of an element
     if (aspect == abi::kPipeCopyStencil) return 1;
     return aspect && P::fmt_has_stencil(t.fmt) ? 4 : P::fmt_info(t.fmt).bytes;
@@ -172,6 +169,14 @@ bool store_small(Device& d, const P::Texture& t, uint32_t level, uint32_t slice,
 
 } // namespace
 
+P::Texture native_texture(const P::Surface& s) {
+    P::Texture t;
+    t.fmt = s.fmt, t.mem = s.mem, t.driver_layout = !s.driver_zs, t.driver_zs = s.driver_zs;
+    t.width = s.width, t.height = s.height;
+    if (!s.driver_zs) t.target = s.target, t.width = s.tex_width, t.height = s.tex_height, t.depth = s.depth, t.levels = s.levels;
+    return t;
+}
+
 // Linear memory for reads and moves
 bool staging(Device& d, uint64_t bytes) {
     Mem& m = d.r3d->staging;
@@ -190,7 +195,18 @@ uint64_t native_size(const Device& d, const P::Texture& t) {
         return 0;
     Plane p[2];
     const uint32_t n = planes(d, t, p);
-    return n ? p[n - 1].start + p[n - 1].y.bytes : 0;
+    if (!n) return 0;
+    const uint64_t end = p[n - 1].start + p[n - 1].y.bytes, hiz = is_color(t) || hw.zs_combined ? 0 : hiz_size(d, t);
+    return hiz ? hiz_start(end) + hiz : end;
+}
+
+bool native_hiz(const Device& d, const P::Texture& t, uint32_t level, HwSurf& s) {
+    Plane p[2];
+    const uint32_t n = is_native(t) && !is_color(t) && !hw_caps(d).zs_combined ? planes(d, t, p) : 0;
+    const uint64_t bytes = n ? hiz_size(d, t) : 0, start = bytes ? hiz_start(p[n - 1].start + p[n - 1].y.bytes) : 0;
+    if (!bytes || t.mem.size < start + bytes || !hiz_place(d, t, level, s.hiz)) return false;
+    s.hiz.addr += pool_gtt(d) + t.mem.vram + start;
+    return true;
 }
 
 bool native_tex_surface(const Device& d, const P::Texture& t, HwSurf& out) {
@@ -203,7 +219,7 @@ bool native_tex_surface(const Device& d, const P::Texture& t, HwSurf& out) {
 }
 
 bool native_surface(const Device& d, const P::Surface& s, ShadowKind kind, HwSurf& out) {
-    const P::Texture t = texture_of(s);
+    const P::Texture t = native_texture(s);
     Plane p;
     if (!plane_of(d, t, kind, p)) return false;
     const bool color = kind == ShadowKind::kColor;
@@ -225,7 +241,7 @@ bool native_surface(const Device& d, const P::Surface& s, ShadowKind kind, HwSur
 bool native_source(const Device& d, const P::Surface& s, HwSurf& out) {
     if (!native_surface(d, s, ShadowKind::kColor, out)) return false;
     if (!out.volume) return true;
-    const P::Texture t = texture_of(s);
+    const P::Texture t = native_texture(s);
     Plane p;
     uint32_t x, y;
     if (block(t) != 1 || !plane_of(d, t, ShadowKind::kColor, p)) return false;
@@ -257,6 +273,7 @@ bool native_write(Device& d, const P::Texture& t, uint32_t level, uint32_t slice
     const auto* from = static_cast<const uint8_t*>(data);
     const uint32_t row = r.w * P::fmt_info(t.fmt).bytes;
     if (!r.w || !r.h) return true;
+    if (!hiz_access(d, t, level, 1, slice, 1, true, whole(t, level, px))) return false;
     if (store_small(d, t, level, slice, r, from)) return true;
     const uint32_t fit = kMaxBulk / row;
     for (uint32_t y = 0, n; y < r.h; y += n) {
@@ -275,7 +292,7 @@ bool native_read(Device& d, const P::Texture& t, uint32_t level, uint32_t slice,
     const P::Rect r = in_elements(t, px);
     const uint32_t row = r.w * P::fmt_info(t.fmt).bytes;
     if (!r.w || !r.h) return true;
-    if (row > kSlotBytes || !staging(d, kReadSlots * kSlotBytes)) return false;
+    if (row > kSlotBytes || !staging(d, kReadSlots * kSlotBytes) || !hiz_access(d, t, level, 1, slice, 1, false, false)) return false;
     const Mem& m = d.r3d->staging;
     auto* to = static_cast<uint8_t*>(data);
     struct Part { uint32_t seqno, y, n; } parts[kReadSlots]; // by slot
@@ -315,6 +332,7 @@ bool native_copy(Device& d, const P::Texture& t, uint32_t level, uint32_t slice,
     if ((vram | pitch) & (bytes - 1) || pitch < row || pitch > hw_caps(d).max_pitch) return false;
     const P::Mem m{vram, uint64_t{pitch} * (r.h - 1) + row};
     if (!pool_has(d, vram, m.size) || !(to_mem ? before_gpu_write(d, m) : before_gpu_read(d, m))) return false;
+    if (aspect != abi::kPipeCopyStencil && !hiz_access(d, t, level, 1, slice, 1, !to_mem, whole(t, level, px))) return false;
     HwSurf lin;
     lin.addr = pool_gtt(d) + vram, lin.pitch = pitch;
     gpu::Vec<CopyRect> list;
@@ -326,10 +344,13 @@ bool native_copy(Device& d, const P::Texture& t, uint32_t level, uint32_t slice,
 
 // Through linear memory, as the parts may overlap
 bool native_move(Device& d, const P::Surface& dst, const P::Rect& dr, const P::Surface& src, const P::Rect& sr, uint32_t aspect) {
-    const P::Texture to = texture_of(dst), from = texture_of(src);
+    const P::Texture to = native_texture(dst), from = native_texture(src);
     const uint32_t row = dr.w * copy_bytes(to, aspect);
     if (!dr.w || !dr.h) return true;
     if (!staging(d, uint64_t{row} * dr.h)) return false;
+    if (aspect != abi::kPipeCopyStencil && (!hiz_access(d, from, src.level, 1, src.layer, 1, false, false) ||
+                                            !hiz_access(d, to, dst.level, 1, dst.layer, 1, true, whole(to, dst.level, dr) && !same_image(dst, src))))
+        return false;
     HwSurf lin;
     lin.addr = d.r3d->staging.gtt, lin.pitch = row;
     gpu::Vec<CopyRect> out, in;

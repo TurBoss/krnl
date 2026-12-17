@@ -681,7 +681,8 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageB
         s.has_stencil = ds.stencil && has_stencil(st.zs);
         const bool writes = ds.front.writemask || ds.back.writemask, one = hw_caps(d).zs_combined && s.has_stencil;
         if (one) s.has_depth = true, s.has_stencil = false; // in the same buffer
-        if (s.has_depth && !zs_target(d, st.zs, ShadowKind::kDepth, ds.depth_write || (one && writes), false, s.depth))
+        if (s.has_depth && is_native(st.zs) ? !native_surface(d, st.zs, ShadowKind::kDepth, s.depth) || !hiz_draw(d, st.zs, s.depth)
+                                            : s.has_depth && !zs_target(d, st.zs, ShadowKind::kDepth, ds.depth_write || (one && writes), false, s.depth))
             return no(d, "depth target shadow");
         if (s.has_stencil && !zs_target(d, st.zs, ShadowKind::kStencil, writes, false, s.stencil))
             return no(d, "stencil target shadow");
@@ -748,7 +749,8 @@ Range range_of(const HwSurf& s) {
 bool meet(const Range& a, const Range& b) { return a.start < b.end && b.start < a.end; }
 bool same_surf(const HwSurf& a, const HwSurf& b) {
     return a.addr == b.addr && a.format == b.format && a.pitch == b.pitch && a.width == b.width && a.height == b.height &&
-           a.tiled_y == b.tiled_y && a.tiled_x == b.tiled_x && a.depth == b.depth && a.lod == b.lod && a.layer == b.layer;
+           a.tiled_y == b.tiled_y && a.tiled_x == b.tiled_x && a.depth == b.depth && a.lod == b.lod && a.layer == b.layer &&
+           a.hiz.addr == b.hiz.addr && a.hiz.clear == b.hiz.clear;
 }
 
 // Undoes a partly written addition to a batch
@@ -930,6 +932,7 @@ bool draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     ok = ok && (append_draw(d, *s) || no(d, "draw batch")) && (!counts || draws_submit(d) || no(d, "query submission"));
     for (HwQuery* x : q)
         if (ok && x) x->counted = true;
+    if (ok && s->has_depth && s->depth.hiz.bound() && s->ds.depth_test && s->ds.depth_write) hiz_wrote(d, st.zs);
     for (size_t k = d.r3d->stream_pos.size(); !ok && s->so_count && k-- > 0;) // nothing to append to
         if (d.r3d->stream_pos[k].pos.gtt == s->so_count) stream_forget(*d.r3d, k);
     if (ok)
@@ -1353,6 +1356,7 @@ void render_hook(Device& d) {
     b.pipe_2d_pitch = 1, b.pipe_tex_linear = true, b.pipe_cpu_upload = true, b.pipe_tex_views = true;
     b.hw_blit_mono1bpp = mono_hook;
     query_hook(d);
+    if (!b.hw_set) b.hw_set = [](FbDev* self, const char* key, size_t len, uint32_t value) { return render_set(dev(self), key, len, value); };
     b.hw_flush = flush_hook;
     b.hw_wait_idle = wait_idle_hook;
     b.hw_sync_read = sync_read_hook;

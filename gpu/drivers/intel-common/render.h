@@ -106,6 +106,14 @@ struct HwShader {
 
 inline constexpr uint32_t kTilesX = 1, kTilesY = 2; // ColorSurf::tiling
 
+// Hierarchical depth buffer of one level of a depth surface
+struct HizSurf {
+    uint64_t addr = 0;
+    uint32_t pitch = 0, qpitch = 0; // bytes, rows of pixels between layers
+    float clear = 0.0f;             // of all texels in blocks that only the hierarchical buffer has cleared
+    bool bound() const { return pitch != 0; }
+};
+
 // Surface as the 3D pipeline addresses it: render target, texture, RAW buffer or depth buffer.
 struct HwSurf {
     uint64_t addr = 0;                   // GPU address, or offset in the batch's bulk data when local
@@ -128,6 +136,7 @@ struct HwSurf {
     bool mip_rows = false;               // Gen7: layers are apart as if each had mip levels
     bool native = false;                 // in the layout of a texture: width and height are those of level 0, layers count
     uint8_t swizzle[4] = {4, 5, 6, 7};   // SCS_RED .. SCS_ALPHA
+    HizSurf hiz;                         // depth buffers
     bool bound() const { return pitch || bytes; } // the pool may start at address 0
     uint32_t level_w() const { return width >> lod ? width >> lod : 1; }
     uint32_t level_h() const { return height >> lod ? height >> lod : 1; }
@@ -306,6 +315,21 @@ struct OpenDraws {
     gpu::Vec<Range> stores;  // stream output, storage buffers and images written
 };
 
+// What is right about a level and layer of a depth buffer with a hierarchical buffer. Others than depth tests read kInvalid
+// and kResolved as they are.
+enum class HizState : uint8_t {
+    kInvalid,    // depth: the hierarchical buffer is set up before the next depth test
+    kResolved,   // both, each on its own
+    kCompressed, // only both together, also with cleared blocks
+    kClear,      // the same, every texel has the clear value
+};
+struct HizImage {
+    gpu::pipe::Texture tex;
+    uint32_t layers = 1;
+    float clear = 0.0f;
+    gpu::Vec<HizState> state; // layers of level 0, of level 1, ...
+};
+
 struct Render {
     OpenDraws od;
     Mem arena;                // batch chunks (CPU-visible, GGTT mapped)
@@ -319,6 +343,9 @@ struct Render {
     gpu::Vec<KernelChunk*> kernels; // instruction memory, grows by chunks
     ShaderCache shaders;            // those of the pipe hooks
     gpu::Vec<Shadow*> shadows;
+    gpu::Vec<HizImage*> hiz;
+    uint32_t hiz_resets = 0;        // of the engine when their states were right
+    bool use_hiz = true;            // `set hiz 0`
     uint32_t serial = 0;
     HwShader* empty_fs = nullptr; // bound when the pipe state has no fragment shader
     HwShader *rect_vs = nullptr, *rect_sample = nullptr, *rect_fetch = nullptr, *rect_const = nullptr,
@@ -477,6 +504,7 @@ inline bool same_image(const gpu::pipe::Surface& a, const gpu::pipe::Surface& b)
     return a.mem.vram == b.mem.vram && (!is_native(a) || (a.level == b.level && a.layer < b.layer + b.layers && b.layer < a.layer + a.layers));
 }
 uint64_t native_size(const Device& d, const gpu::pipe::Texture& t); // 0: linear
+gpu::pipe::Texture native_texture(const gpu::pipe::Surface& s); // all of the texture that s is an image of
 bool native_tex_surface(const Device& d, const gpu::pipe::Texture& t, HwSurf& out); // completes tex_surface()
 // Level and layers of s as render target, depth or stencil buffer, or for reads of that level
 bool native_surface(const Device& d, const gpu::pipe::Surface& s, ShadowKind kind, HwSurf& out);
@@ -487,9 +515,29 @@ bool native_read(Device& d, const gpu::pipe::Texture& t, uint32_t level, uint32_
 // FbDev::pipe_tex_copy
 bool native_copy(Device& d, const gpu::pipe::Texture& t, uint32_t level, uint32_t slice, const gpu::pipe::Rect& r, uint32_t aspect,
                  uint64_t vram, uint32_t pitch, bool to_mem);
+bool native_hiz(const Device& d, const gpu::pipe::Texture& t, uint32_t level, HwSurf& s); // s.hiz of that level; false: it has none
 bool staging(Device& d, uint64_t bytes); // Render::staging has that size
 bool native_move(Device& d, const gpu::pipe::Surface& dst, const gpu::pipe::Rect& dr, const gpu::pipe::Surface& src,
                  const gpu::pipe::Rect& sr, uint32_t aspect); // copy within an image; aspect: 0 or abi::kPipeCopy*
+
+// render_hiz.cc: hierarchical depth of native textures and depth buffers
+void hiz_free(Device& d, const gpu::pipe::Mem& m);
+// Before anything but a depth test reads or writes these images as they are in memory. whole: all texels are written.
+bool hiz_access(Device& d, const gpu::pipe::Texture& t, uint32_t level, uint32_t levels, uint32_t layer, uint32_t layers, bool write, bool whole);
+bool hiz_draw(Device& d, const gpu::pipe::Surface& zs, HwSurf& depth);  // before depth tests: depth.hiz, if it can be used
+void hiz_wrote(Device& d, const gpu::pipe::Surface& zs);                // after a draw with depth.hiz that writes depth
+bool hiz_clear(Device& d, const gpu::pipe::Surface& zs, float z, const uint8_t* stencil); // the whole image; false: not this way
+bool render_set(Device& d, const char* key, size_t len, uint32_t value); // FbDev::hw_set
+// Of each driver. The buffer is behind the planes of the texture, aligned to 4 KiB.
+enum class HizOp : uint8_t {
+    kClear,     // the whole level gets the clear value
+    kResolve,   // depth gets what only the hierarchical buffer has
+    kAmbiguate, // the hierarchical buffer gets values that are right for any depth
+};
+uint64_t hiz_size(const Device& d, const gpu::pipe::Texture& t); // 0: the texture has none
+bool hiz_place(const Device& d, const gpu::pipe::Texture& t, uint32_t level, HizSurf& out); // addr: offset in the buffer
+// On one layer of depth, with everything around it. stencil: cleared to value as well; first: the batch is empty
+bool emit_hiz(Device& d, Batch& b, const HwSurf& depth, HizOp op, const HwSurf* stencil, uint8_t value, bool first);
 
 // render_ms.cc: multisampled surfaces, which only exist in the driver's layout
 uint64_t ms_tex_size(const Device& d, const gpu::pipe::Texture& t); // 0: not multisampled or unsupported
