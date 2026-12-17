@@ -15,7 +15,7 @@ constexpr bool is_2d_op(abi::GpuCmdOp op) {
 
 // Executes one command of words 32-bit words. Returns 0 or a negative kErr*; fills, copies and mono blits with
 // invalid arguments are skipped as they always were.
-int32_t exec_2d(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd, uint32_t words);
+int32_t exec_2d(fb::FbDev* dev, FileId file, const uint8_t* cmd, uint32_t words);
 
 // kFillRect and kBlit2d for the server's own use.
 int32_t clear_2d(fb::FbDev* dev, const BoView& d, uint32_t argb); // all of the surface, with the alpha of the colour

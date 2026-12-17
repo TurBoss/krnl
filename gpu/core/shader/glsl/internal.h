@@ -5,10 +5,30 @@
 #pragma once
 
 #include "core/shader/glsl.h"
+#include "common/mem.h"
+#include "common/session.h"
 
 namespace gpu::shader::glsl {
 
 constexpr uint32_t kNone = 0xffffffffu;
+
+void log_str(Vec<char>& log, const char* s);
+
+// body(made) fills a Shader or a Program, which goes to out as the last step. Without memory for all of it out is empty but for
+// no_memory. Code in body() does not have to check allocations. Process-wide tables grow in Session::outside().
+template <class T, class Body> bool fill(T& out, Body&& body) {
+    out.~T(); // what out had is from before the session
+    new (&out) T();
+    const bool fits = usr::Session::run([&] {
+        T made;
+        made.ok = body(made);
+        out = static_cast<T&&>(made);
+    });
+    if (fits) return out.ok;
+    out.no_memory = true;
+    if (out.log.reserve(32)) log_str(out.log, "error: out of memory\n");
+    return false;
+}
 
 // kImage: samp is its dimension, ret the component type; kAtomic: atomic_uint
 enum class Base : uint8_t { kError, kVoid, kBool, kInt, kUint, kFloat, kSampler, kImage, kAtomic, kStruct };
@@ -331,7 +351,6 @@ struct Str {
 
 // Log line "FILE:LINE(COL): error: msg"
 void diag(Vec<char>& log, bool error, uint32_t file, uint32_t line, uint32_t col, const char* msg);
-void log_str(Vec<char>& log, const char* s);
 
 // Type helpers
 void type_str(const Shader& sh, const Type& t, Str& out);

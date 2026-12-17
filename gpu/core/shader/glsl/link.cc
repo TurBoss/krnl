@@ -1835,62 +1835,42 @@ bool Linker::run(const AttribBinding* binds, size_t nb, const AttribBinding* fra
            !p.outputs.failed() && !p.buffer_vars.failed();
 }
 
-void reset(Program& out) {
-    // Field-wise reset avoids a memset of a large temporary in freestanding builds
-    for (uint32_t s = 0; s < kLinkStages; ++s) {
-        Module* m = &out.stage(s);
-        m->stage = Stage::kVertex, m->early_depth = false, m->color0_all = false, m->temps = 0;
-        m->inputs.reset(), m->outputs.reset(), m->cbufs.reset(), m->samplers.reset(), m->arrays.reset();
-        m->imm.reset(), m->code.reset(), m->sbufs.reset(), m->images.reset();
-        m->gs_in = m->gs_out = GsPrim::kPoints, m->gs_max_vertices = 0, m->gs_invocations = 1, m->shared_bytes = 0;
-        m->patch_vertices = 0, m->domain = Domain::kTriangles, m->spacing = Spacing::kEqual, m->ccw = true, m->point_mode = false;
-        for (uint32_t& l : m->local_size) l = 1;
-    }
-    out.ok = false, out.active_uniforms = out.varying_vec4s = out.color_outputs = out.flags = 0;
-    out.int_outputs = out.clip_distances = out.cull_distances = 0, out.color_qualified[0] = out.color_qualified[1] = false;
-    out.frag_outputs.reset(), out.captured.reset(), out.capture_decls.reset(), out.capture_separate = false;
-    for (uint16_t& s : out.capture_stride) s = 0;
-    out.strings.reset(), out.uniforms.reset(), out.locations.reset(), out.blocks.reset(), out.samplers.reset(), out.attribs.reset();
-    out.storage.reset(), out.counters.reset(), out.buffer_vars.reset(), out.images.reset();
-    for (uint32_t s = 0; s < kLinkStages; ++s) {
-        out.uniform_vec4s[s] = 0, out.spare[s] = out.sampler_lod[s] = out.sbuf_size[s] = out.image_size[s] = out.tex_samples[s] = kNoSlot;
-        out.defaults[s].reset();
-    }
-    out.log.reset(), out.io_in.reset(), out.io_out.reset(), out.inputs.reset(), out.outputs.reset();
-    out.subroutines.reset(), out.sub_uniforms.reset(), out.sub_compat.reset();
-    out.has_gs = out.has_tc = out.has_te = out.separable = out.compute = false;
-}
-
 } // namespace
 
 // Only the last member of a storage block is sized at run time; indices of the others are constant
 static bool arrays_sized(const Shader* s, Program& out) {
     if (!s || !(s->flags & kShNoSize)) return true;
     log_str(out.log, "error: only the last member of a storage block may be an array without a size\n");
-    return out.ok = false;
+    return false;
 }
 
 bool link_compute(const Shader& cs, Program& out, bool separable) {
-    reset(out);
-    if (!arrays_sized(&cs, out)) return out.strings.push(0), false;
-    out.compute = true, out.separable = separable;
-    Linker l(cs, cs, nullptr, nullptr, nullptr, out, separable);
-    out.ok = l.run_compute();
-    if (out.strings.empty()) out.strings.push(0);
-    log_str(out.log, "");
-    return out.ok;
+    return fill(out, [&](Program& made) {
+        made.compute = true, made.separable = separable;
+        bool ok = arrays_sized(&cs, made);
+        if (ok) {
+            Linker l(cs, cs, nullptr, nullptr, nullptr, made, separable);
+            ok = l.run_compute();
+        }
+        if (made.strings.empty()) made.strings.push(0);
+        log_str(made.log, "");
+        return ok;
+    });
 }
 
 bool link(const Shader& vs, const Shader& fs, const AttribBinding* binds, size_t nbinds, Program& out,
           const AttribBinding* frag, size_t nfrag, const Capture& capture, const Shader* gs, bool separable, const Shader* tc, const Shader* te) {
-    reset(out);
-    if (!arrays_sized(&vs, out) || !arrays_sized(&fs, out) || !arrays_sized(gs, out) || !arrays_sized(tc, out) || !arrays_sized(te, out)) return out.strings.push(0), false;
-    out.has_gs = gs != nullptr, out.has_tc = tc != nullptr, out.has_te = te != nullptr, out.separable = separable;
-    Linker l(vs, fs, gs, tc, te, out, separable);
-    out.ok = l.run(binds, nbinds, frag, nfrag, capture);
-    if (out.strings.empty()) out.strings.push(0);
-    log_str(out.log, "");
-    return out.ok;
+    return fill(out, [&](Program& made) {
+        made.has_gs = gs != nullptr, made.has_tc = tc != nullptr, made.has_te = te != nullptr, made.separable = separable;
+        bool ok = arrays_sized(&vs, made) && arrays_sized(&fs, made) && arrays_sized(gs, made) && arrays_sized(tc, made) && arrays_sized(te, made);
+        if (ok) {
+            Linker l(vs, fs, gs, tc, te, made, separable);
+            ok = l.run(binds, nbinds, frag, nfrag, capture);
+        }
+        if (made.strings.empty()) made.strings.push(0);
+        log_str(made.log, "");
+        return ok;
+    });
 }
 
 namespace {
