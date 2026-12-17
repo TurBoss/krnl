@@ -370,7 +370,10 @@ the Kabini boot script keeps it at 0.
   VGT_LS_HS_CONFIG has them with the vertex counts, SET_CONTEXT_REG INDEX 2 from GFX7 on. LDS_SIZE of
   RSRC2_LS (512 byte granules, 256 on GFX6) is written twice on GFX7 but Hawaii. IA_MULTI_VGT_PARAM
   PRIMGROUP_SIZE is patches - 1, with SWITCH_ON_EOI and PARTIAL_ES_WAVE_ON for patch ids and
-  PARTIAL_VS_WAVE_ON where radeonsi has it.
+  PARTIAL_VS_WAVE_ON where radeonsi has it. IA_MULTI_VGT_PARAM is a context register on GFX6-8
+  (amdgpu gfx_7/gfx_8 headers: mmIA_MULTI_VGT_PARAM 0xa2aa), written with SET_CONTEXT_REG INDEX 1 from
+  GFX7 on as radeonsi does; the uconfig copy at 0x30960 exists from GFX9 only. Until 2026-12-17 CIK wrote
+  it there, so the IA never saw a primitive group size, SWITCH_ON_EOP or the tessellation settings.
 - **VGT_TF_PARAM:** the domain type, partitioning, topology (GL's counter-clockwise triangles as
   OUTPUT_TRIANGLE_CW, points in point mode), DISTRIBUTION_MODE on GFX8 parts of two or more SEs
   (DONUTS on Tonga, TRAPEZOIDS later). VGT_HOS_MAX_TESS_LEVEL 64, MIN 0.

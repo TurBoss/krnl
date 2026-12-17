@@ -3220,8 +3220,11 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         if (eoi && (gcn_hawaii(d) || (d->gen == GcnGen::kVi && gs))) ia_multi |= 1u << 16;
         if (eoi && dev_in(d, 0x6640u, 0x665Fu) && dr.instances > 1u) ia_multi |= 1u << 16;
     }
-    if (d->gen == GcnGen::kCik) pm4_set_uconfig_reg(emit, kUcIaMultiVgtParam, ia_multi);
-    else pm4_set_context_reg(emit, kCtxIaMultiVgtParam, ia_multi);
+    // a context register up to GFX8 (amdgpu gfx_7/gfx_8 mmIA_MULTI_VGT_PARAM 0xa2aa), SET_CONTEXT_REG INDEX 1 from
+    // GFX7 on (radeonsi radeon_opt_set_context_reg_idx)
+    emit(pm4_type3(kPm4SetContextReg, 2u));
+    emit(((kCtxIaMultiVgtParam - kPm4ContextRegBase) >> 2) | (d->gen != GcnGen::kSi ? 1u << 28 : 0u));
+    emit(ia_multi);
     // FLAT_SHADE inputs take the provoking vertex; point sprites replace PT_SPRITE_TEX inputs by (s, t, 0, 1)
     pm4_set_context_reg(emit, kCtxSpiInterpControl0,
                         1u | ((st.rs.flags & abi::kPipeRsPointSprite) ? 1u << 1 : 0u) | 2u << 2 | 3u << 5 | 0u << 8 |

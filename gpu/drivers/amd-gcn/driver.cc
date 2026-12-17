@@ -1971,11 +1971,10 @@ void gcn_emit_static_init(GcnDev* d) {
     pm4_set_context_reg(emit, 0x28A94u, 0u);     // VGT_MULTI_PRIM_IB_RESET_EN
     pm4_set_context_reg(emit, 0x28AA0u, 0u);     // VGT_INSTANCE_STEP_RATE_0
     pm4_set_context_reg(emit, 0x28AA4u, 0u);     // VGT_INSTANCE_STEP_RATE_1
-    if (d->gen == GcnGen::kCik) {
-        pm4_set_uconfig_reg(emit, 0x30960u, 0x7Fu); // CIK IA_MULTI_VGT_PARAM (PRIMGROUP_SIZE=127)
-    } else {
-        pm4_set_context_reg(emit, 0x28AA8u, 0x7Fu); // SI/VI IA_MULTI_VGT_PARAM (PRIMGROUP_SIZE=127)
-    }
+    // IA_MULTI_VGT_PARAM PRIMGROUP_SIZE 128: a context register up to GFX8, INDEX 1 from GFX7 on
+    emit(pm4_type3(kPm4SetContextReg, 2u));
+    emit(((kCtxIaMultiVgtParam - kPm4ContextRegBase) >> 2) | (d->gen != GcnGen::kSi ? 1u << 28 : 0u));
+    emit(0x7Fu);
     pm4_set_context_reg(emit, 0x28A6Cu, 0u);         // VGT_GS_OUT_PRIM_TYPE
     pm4_set_context_reg(emit, 0x28C40u, 0u);         // PA_SC_SHADER_CONTROL
     for (uint32_t i = 1u; i < 8u; ++i) {
