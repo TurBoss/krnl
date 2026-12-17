@@ -3975,7 +3975,7 @@ QueryState query_result_hook(FbDev* self, P::Query* hq, bool wait, uint64_t& val
 
 } // namespace
 
-// Debug settings of /dev/fb0/ctl "set <key> <value>": scratch_waves (cap, 0 = computed), scratch_even, sync, tex_2d
+// Debug settings of /dev/fb0/ctl "set <key> <value>": scratch_waves (cap, 0 = computed), scratch_even, sync, tex_2d, tex_nobc, cpu_flip, novsync
 bool hw_set_hook(FbDev* self, const char* key, size_t len, uint32_t v) {
     GcnDev* d = gcn_dev(self);
     auto is = [&](const char* k) {
@@ -3988,6 +3988,8 @@ bool hw_set_hook(FbDev* self, const char* key, size_t len, uint32_t v) {
     if (is("sync")) return d->dbg_sync = v != 0u, true;
     if (is("tex_2d")) return d->tex_2d = v != 0u, true; // for textures sized afterwards
     if (is("tex_nobc")) return d->dbg_nobc = v != 0u, true;
+    if (is("cpu_flip")) return d->dbg_cpu_flip = v != 0u, true;
+    if (is("novsync")) return d->dbg_novsync = v != 0u, true;
     return false;
 }
 

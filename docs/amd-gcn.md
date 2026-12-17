@@ -362,12 +362,16 @@ verified.
   gives the raw fragment T# and S# dwords of units 0 and 1.
 - **Display:** scanout=<offset in VRAM, decimal>:<GRPH_PITCH>:<GRPH_CONTROL>:<GRPH_UPDATE>:<X
   end>x<Y end>, and cursor=<offset>:<CUR_CONTROL>:<CUR_POSITION>:<CUR_SIZE>. Both are read back
-  from the DCE registers. A flip with vsync waits until GRPH_SURFACE_UPDATE_PENDING (bit 2) clears.
+  from the DCE registers. A vsync flip goes through the ring: an EOP fence after the frame, the
+  address written by WRITE_DATA, then WAIT_REG_MEM until GRPH_SURFACE_UPDATE_PENDING (bit 2) clears,
+  so later draws into the old front buffer wait for vblank and gpu-srv does not (ring_flips= in ctl).
 - **Debug settings** (`echo set <key> <value> > /dev/fb0/ctl`): scratch_waves N caps the
   scratch ring at N waves (0: computed). scratch_even 1 drops the extra KiB that makes WAVESIZE
   odd. sync 1 waits for the GPU after every draw, so lost= names the draw that hangs.
   tex_2d 0 keeps compressed textures created afterwards in 1D tiling (default 1: 2D where radeonsi
   picks it).
+  tex_nobc 1 samples compressed textures as 32-bit block channels. cpu_flip 1 waits for vsync flips
+  on the CPU. novsync 1 makes every flip immediate (Quake timedemo: 45.3 fps, 30.8 with vsync).
 
 ## Rasterization
 

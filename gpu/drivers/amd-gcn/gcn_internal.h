@@ -664,6 +664,7 @@ constexpr size_t    kMaxDynPsCache              = 64u;
 constexpr uint32_t  kWbRptrIdx                  = 0u;
 constexpr uint32_t  kWbFenceIdx                 = 16u;
 constexpr uint32_t  kWbIhWptrIdx                = 32u;
+constexpr uint32_t  kWbFlipIdx                  = 48u; // EOP fence of the frame a ring flip shows
 
 struct GcnPipeShader;
 // VS vertex table: 16 V#s, then per location the instance divisor {enabled, m, s1, s2} (gcn_vtx_divisor)
@@ -846,6 +847,9 @@ struct GcnDev {
     uint32_t     scratch_cap = 0u; // debug (set scratch_waves N in /dev/fb0/ctl): at most N waves, 0 = computed
     bool         scratch_even = false; // debug (set scratch_even 1): WAVESIZE without the odd extra KiB
     bool         dbg_sync = false; // debug (set sync 1): wait for the GPU after every draw
+    bool         dbg_cpu_flip = false; // debug (set cpu_flip 1): vsync flips wait on the CPU, not in the ring
+    uint32_t     flip_seq = 0u, cp_flips = 0u;
+    bool         dbg_novsync = false; // debug (set novsync 1): every flip immediate
     bool         dbg_nobc = false; // debug (set tex_nobc 1): compressed textures sample as 32-bit block channels
     char         dbg_last[256] = {}; // the last draw's state, shown with lost=
     uint32_t     dbg_tex[24] = {};   // the FS T# and S# of units 0 and 1 then

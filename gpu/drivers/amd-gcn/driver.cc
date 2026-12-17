@@ -1369,6 +1369,7 @@ void gcn_hw_status(FbDev* self, gpu::Vec<char>& out) {
     p = usr::append_str(buf, p, " scratch="), p = usr::append_uint(buf, p, d->scratch_waves);
     p = usr::append_str(buf, p, "x"), p = usr::append_uint(buf, p, d->scratch_wave_bytes);
     p = usr::append_str(buf, p, " cus="), p = usr::append_uint(buf, p, d->num_cu);
+    p = usr::append_str(buf, p, " ring_flips="), p = usr::append_uint(buf, p, d->cp_flips);
     if (d->mmio && d->base.width) { // the DCE registers: displayed surface and cursor plane
         const uintptr_t o = d->crtc_off;
         const uint64_t prim = uint64_t{r32(d, kRegGrphPrimaryAddrHi + o) & 0xFFu} << 32 | r32(d, kRegGrphPrimaryAddr + o);
@@ -1719,6 +1720,36 @@ bool gcn_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp)
 bool gcn_hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync) {
     auto* d = reinterpret_cast<GcnDev*>(self);
     if (vram_off >= d->base.vram_bytes) return false;
+    if (d->dbg_novsync) vsync = false;
+    if (vsync && d->ring_ready && !d->dbg_cpu_flip && (r32(d, kRegCrtcControl + d->crtc_off) & 1u) &&
+        gcn_ring_wait_space(d, 48u)) {
+        // In the ring: the frame drawn and flushed (EOP fence), the address written, then the CP holds later work
+        // until the flip is taken at vblank; the caller does not wait
+        const uint64_t surf_mc = d->vram_mc_base + vram_off, wb = d->wb_mc + kWbFlipIdx * 4u;
+        const uint32_t seq = ++d->flip_seq;
+        const uintptr_t o = d->crtc_off;
+        auto emit = [d](uint32_t dw) { gcn_ring_emit(d, dw); };
+        auto wreg = [&](uintptr_t reg, uint32_t v) {
+            emit(pm4_type3(kPm4WriteData, 4u));
+            emit(1u << 20); // DST_SEL register, WR_CONFIRM
+            emit(static_cast<uint32_t>(reg >> 2));
+            emit(0u);
+            emit(v);
+        };
+        w32(d, kRegGrphFlipControl + o, 0u);
+        gcn_emit_cache_sync(d, kCoherAll);
+        pm4_event_write_eop(emit, kEventBottomOfPipeTs, kEventIdxEop, wb, 1u, 0u, seq, 0u, 0u);
+        pm4_wait_reg_mem(emit, 3u | 1u << 4, static_cast<uint32_t>(wb), static_cast<uint32_t>(wb >> 32), seq,
+                         0xFFFFFFFFu);
+        wreg(kRegGrphPrimaryAddrHi + o, static_cast<uint32_t>(surf_mc >> 32) & 0xFFu);
+        wreg(kRegGrphSecondaryAddrHi + o, static_cast<uint32_t>(surf_mc >> 32) & 0xFFu);
+        wreg(kRegGrphSecondaryAddr + o, static_cast<uint32_t>(surf_mc) & 0xFFFFFF00u);
+        wreg(kRegGrphPrimaryAddr + o, static_cast<uint32_t>(surf_mc) & 0xFFFFFF00u);
+        pm4_wait_reg_mem(emit, 3u, static_cast<uint32_t>((kRegGrphUpdate + o) >> 2), 0u, 0u, kGrphSurfaceUpdatePending);
+        gcn_ring_commit(d);
+        ++d->cp_flips;
+        return true;
+    }
 
     if (d->ring_ready) gcn_wait_idle(self);
     gcn_hdp_flush(d);
