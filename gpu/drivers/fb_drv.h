@@ -237,6 +237,9 @@ struct FbDev {
     // Optional: rows of packed bytes whose destinations are pitch bytes apart (nullptr: one pipe_write per row).
     bool (*pipe_write_rows)(FbDev* self, uint64_t dst, uint64_t pitch, const void* data, uint32_t row, uint32_t rows) = nullptr;
     bool (*pipe_copy)(FbDev* self, uint64_t dst, uint64_t src, uint64_t bytes) = nullptr;
+    // Optional: rows between ranges that do not overlap, each with a pitch of its own (nullptr or false: the CPU copies).
+    bool (*pipe_copy_rows)(FbDev* self, uint64_t dst, uint64_t dst_pitch, uint64_t src, uint64_t src_pitch, uint32_t row,
+                           uint32_t rows) = nullptr;
     // Optional: zeroes a new BO range [vram_off, vram_off + bytes) with the GPU, ordered before later GPU work and
     // pipe writes like them (gpu-srv CPU access waits with hw_wait_idle); false leaves it to the CPU.
     bool (*hw_vram_clear)(FbDev* self, uint64_t vram_off, uint64_t bytes) = nullptr;
