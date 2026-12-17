@@ -14,6 +14,21 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
   compared against 0 by v_cmp and the two ORed, so every lane gets the same bool without SCC.
 - **Helper input** (kPipeFeat2HelperInput): true in the lanes s_wqm adds to the starting pixels and
   in those the stipple drops (not in r_live at the start of the fragment shader).
+- **Doubles** (kPipeFeat2Doubles, kPipeFeat2DoubleFma): each double of a source is copied into a VGPR
+  pair. Neg and abs become VOP3 modifiers, and results are written back word by word.
+  - Native: v_add/mul/fma/min/max_f64, the f64 compares, and the conversions to and from f32, i32
+    and u32. On GFX7+ also v_floor/ceil/trunc/rndne_f64.
+  - DMad and DFma both use v_fma_f64. It rounds once: Sea Islands ISA (Feb 2013) section 12.10 says "A
+    single round is performed on the sum - the product of src0 and src1 is not truncated or rounded".
+    The Kabini confirmed it bit for bit (tmp/hw-am/f64p, 2026-12-17).
+  - gcn_native_doubles() lists the native set. lower_doubles() replaces the other ops before
+    compiling: DDiv, DRcp, DSqrt and DRsq (v_rcp/v_rsq/v_sqrt_f64 are approximations), DFract
+    (v_fract_f64 stops below 1.0), DSign, and the rounding ops on GFX6.
+  - FLOAT_MODE keeps f64 denormals. Sat is the VOP3 clamp alone. Section 6.2.1 of the same manual
+    says the clamp range is [-1.0, +1.0], but the Kabini clamps f64 results to [0, 1] and returns +0
+    for -0 and NaN (DX10_CLAMP).
+  - VALU ops on doubles read and write their pairs whole for liveness. Pairs never spill; the
+    single registers around them do.
 
 ## Compute
 
@@ -578,6 +593,9 @@ verified.
   - Per-vertex sizes are used only with kPipeRsProgPointSize (USE_VTX_POINT_SIZE), clamped to
     [1, 2048] by PA_SU_POINT_MINMAX.
   - Without per-vertex sizes, MINMAX forces the state's size.
+- **Polygon offset:** POLY_OFFSET_FRONT_ENABLE and BACK_ENABLE are set per face. A face is offset
+  when the offset of the mode it is drawn in (fill, line or point) is enabled. PARA_ENABLE stays
+  off, so line and point primitives are not offset, as GL requires.
 - **Line stipple:** PA_SC_LINE_STIPPLE, reset per line of a list and per packet of strips and
   loops. It needs SWITCH_ON_EOP (and WD_SWITCH_ON_EOP from CIK) in IA_MULTI_VGT_PARAM.
 - **Point sprites:** kPointCoord inputs are PT_SPRITE_TEX parameters. SPI_INTERP_CONTROL_0

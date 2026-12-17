@@ -54,9 +54,15 @@ Requests and control transfers are writes that wait for the reply. Bulk, interru
 | Device | Service | Controllers |
 |--------|---------|-------------|
 | HID keyboards, mice, tablets, touch screens, pens | `hid-srv` | UHCI, OHCI, EHCI, xHCI |
-| Mass storage with 512-byte sectors | `blk-srv`, at boot only | UHCI, OHCI, EHCI, xHCI |
+| Mass storage with 512-byte sectors: Bulk-Only (`usb-msc`), USB Attached SCSI (`usb-uas`) | `blk-srv`, at boot only | UHCI, OHCI, EHCI, xHCI |
 | Audio | `snd-srv`, started at boot when there is a PCI sound controller | UHCI, OHCI, xHCI |
 | Ethernet: CDC NCM (`usb-ncm`), CDC ECM (`usb-ecm`), RNDIS (`usb-rndis`) | `net-srv` | UHCI, OHCI, EHCI, xHCI |
+
+A bulk pipe can have streams (`UsbPipe::streams`, xHCI only): every transfer names its stream, the device picks the stream it works on, and each has a transfer ring of its own. Transfers of different streams finish in any order and are reported in the order queued.
+
+`usb-uas` is preferred where a device offers both storage protocols. It splits a request into commands of up to 16 KiB and runs four of them at once through the SCSI core (`ScsiHba::exec_queue`). At SuperSpeed the tag of a command is its stream ID; UAS requires streams there, so without them the disk runs in Bulk-Only mode if it can. At high speed the device announces each data stage instead. Bridges that Linux reports to fail in UAS mode are listed in the driver and use Bulk-Only.
+
+A command without an answer for 20 s, or a failed transfer, ends all commands: the pipes are stopped and the logical unit is reset. If that fails, the interface setting is selected again and the reset repeated; after that the disk reports errors until the next boot. There is no reset of the USB port yet. Only LUN 0 is used.
 
 `hid-srv` serves every HID interface of every device. `hid/core/hid_report.cc` parses the report descriptor and `hid/core/hid_input.cc` turns reports into events; neither depends on USB. A device without a usable descriptor runs in the boot protocol, described by a built-in descriptor.
 
@@ -84,6 +90,27 @@ The three drivers share one engine (`net/drivers/usb-net.cc`: transfer queues, n
 Frames leave at once while fewer than two transfers are under way. Behind those they are collected, and the next transfer takes all that fit.
 
 `scripts/usb-net-device.cc` emulates such adapters for QEMU's `usb-redir` and reports every message of the host that breaks the protocol. `scripts/test.sh` uses it if `QEMU_REDIR` names a QEMU (i386 or x86_64) built with `--enable-usb-redir`, and otherwise reports these tests as skipped.
+
+## Waits of the disk drivers
+
+`wait_done()` in `blk/drivers/blk_drv.h` is the only wait for a disk. A driver passes what "done" and "acknowledge the interrupt" mean for its device.
+
+- The limit is 20 s by the clock (`kIoTimeoutMs`), as a drive may take 10 to 15 s to spin up. Counts of looks or of interrupts say nothing
+  about time: other devices on the line use them up. Resets have the limits of their specification, such as `CAP.TO` of NVMe.
+- `kIrqWait` that blocks returns `kErrAgain`; only the repeated call tells whether the interrupt or the time ended it. After four requests in
+  a row without their interrupt the driver polls every millisecond.
+- While it waits, the driver says that it works (`usr::still_working()`), so clients go on waiting, for 30 s in all.
+- A request ends only with its own completion: the command identifier of NVMe, the used index that reaches the available one of VirtIO, the tag of
+  USB mass storage, the ORB address of SBP-2.
+- After the limit the driver resets the device before it returns, since only that ends the DMA into the buffers. The request fails. A device
+  that does not come back is off: its requests fail at once.
+
+`blk-srv` keeps a page that the disk refuses in its cache and answers a sync (a read of length 0, or a write to `/dev/blk0.ctl`) with
+`kErrIo`. `ext2-srv` does the same with its blocks, and `fsync()` returns `EIO`. `fs-srv` still hands out zeros for a sector that it cannot read.
+
+`scripts/test-nvme.cc` and `scripts/test-virtio-blk.cc` run the drivers on the host against a device that answers late, out of order or never, with a
+clock of their own (`scripts/fake-kernel.h`). `/ext2/bin/bench_disk` reads and writes a known pattern from several processes; to see late
+answers, slow the disk of QEMU down once it is loaded (`block_set_io_throttle`).
 
 ## 3. Planned Next Step: Scoped Per-Device Hardware Capabilities
 To move device register I/O completely out of the HAL into standalone user-space PCI drivers (`virtio-blk-drv`, `virtio-net-drv`, `e1000-drv`, `fb-drv`):

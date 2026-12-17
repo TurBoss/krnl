@@ -66,30 +66,6 @@ void copy_line(char* dst, size_t dst_cap, size_t* out_len, const char* src, uint
     *out_len = n;
 }
 
-constexpr int kBlkIoMaxRetries = 500;
-
-// Re-enter kSleep after the timer wakes us to consume its deadline.
-// Otherwise a later block read can wake before blk-srv has replied.
-void blk_retry_sleep(abi::IoRing& ring, uint32_t ms) {
-    const auto sleep = usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, ms, 303);
-    while (usr::ring_call(ring, sleep) == abi::kErrAgain) {}
-}
-
-int32_t blk_ring_call_bounded(abi::IoRing& ring, const abi::Sqe& sqe) {
-    int32_t r = abi::kErrAgain;
-    for (int tries = 0; tries < kBlkIoMaxRetries && r == abi::kErrAgain; ++tries) {
-        r = usr::ring_call(ring, sqe);
-        if (r == abi::kErrAgain) {
-            if (tries < 64) {
-                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 303));
-            } else {
-                blk_retry_sleep(ring, 1u);
-            }
-        }
-    }
-    return r;
-}
-
 bool read_blk_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, uint32_t sector, uint32_t shm_off = 0) {
     abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(blk_fd),
                                 0, 512, 0, 300);
@@ -97,23 +73,23 @@ bool read_blk_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, uint32_
     rd.aux[0] = shm_id;
     rd.offset = shm_off;
     rd.aux[1] = static_cast<uint64_t>(sector) << 9;
-    return blk_ring_call_bounded(ring, rd) >= 0;
+    return usr::call_service(ring, rd) >= 0;
 }
 
 bool write_blk_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, uint32_t sector, uint32_t shm_off = 0) {
     abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(blk_fd),
                                 0, 512, 0, 301);
-    wr.flags = abi::kSqeFlagShm;
+    wr.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
     wr.aux[0] = shm_id;
     wr.offset = shm_off;
     wr.aux[1] = static_cast<uint64_t>(sector) << 9;
-    if (blk_ring_call_bounded(ring, wr) < 0) return false;
+    if (usr::call_service(ring, wr) < 0) return false;
     // FIFO barrier against blk-srv so SHM buffer is never overwritten before DMA completes.
     abi::Sqe sync = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(blk_fd), 0, 0, 0, 302);
     sync.flags = abi::kSqeFlagShm;
     sync.aux[0] = shm_id;
     sync.offset = 0;
-    return blk_ring_call_bounded(ring, sync) >= 0;
+    return usr::call_service(ring, sync) >= 0;
 }
 
 } // namespace
@@ -127,7 +103,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     for (int attempt = 0; attempt < 750; ++attempt) { // disks behind USB take seconds
         blk_fd = usr::p9_open(ring, "/dev/blk0", abi::kOpenRead | abi::kOpenWrite);
         if (blk_fd >= 0) break;
-        blk_retry_sleep(ring, 20u);
+        usr::sleep_ms(ring, 20u);
     }
     if (blk_fd < 0) {
         usr::queue_exit(ring, 0);
@@ -355,7 +331,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     auto writeback_sector = [&](uint64_t sec, uint8_t* data) {
         const uint32_t shm_off = (static_cast<uint32_t>(sec) & 3u) * 512u;
         for (size_t i = 0; i < 512; ++i) shm_buf[shm_off + i] = static_cast<char>(data[i]);
-        write_blk_sector(ring, blk_fd, static_cast<uint32_t>(shm_id), static_cast<uint32_t>(sec), shm_off);
+        return write_blk_sector(ring, blk_fd, static_cast<uint32_t>(shm_id), static_cast<uint32_t>(sec), shm_off);
     };
 
     auto cached_read_sector = [&](uint32_t sec, uint8_t out[512]) {
@@ -366,24 +342,17 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 for (size_t i = 0; i < 512; ++i) out[i] = src[i];
                 return;
             }
-            const uint32_t slot = sec_cache.insert_or_acquire(sec, writeback_sector);
-            uint8_t* dst = sec_cache.slot_data(slot);
-            for (size_t i = 0; i < 512; ++i) dst[i] = 0;
-            if (read_blk_sector(ring, blk_fd, static_cast<uint32_t>(shm_id), sec, 3072)) {
-                for (size_t i = 0; i < 512; ++i) dst[i] = static_cast<uint8_t>(shm_buf[3072 + i]);
-            }
-            for (size_t i = 0; i < 512; ++i) out[i] = dst[i];
-            return;
         }
         for (size_t i = 0; i < 512; ++i) out[i] = 0;
-        if (read_blk_sector(ring, blk_fd, static_cast<uint32_t>(shm_id), sec, 3072)) {
-            for (size_t i = 0; i < 512; ++i) out[i] = static_cast<uint8_t>(shm_buf[3072 + i]);
-        }
+        if (!read_blk_sector(ring, blk_fd, static_cast<uint32_t>(shm_id), sec, 3072)) return;
+        for (size_t i = 0; i < 512; ++i) out[i] = static_cast<uint8_t>(shm_buf[3072 + i]);
+        const uint32_t slot = sec_cache.ready() ? sec_cache.insert_or_acquire(sec, writeback_sector) : usr::kCacheNil;
+        if (slot != usr::kCacheNil) __builtin_memcpy(sec_cache.slot_data(slot), out, 512);
     };
 
     auto cached_write_sector = [&](uint32_t sec, const uint8_t in[512]) {
-        if (sec_cache.ready()) {
-            const uint32_t slot = sec_cache.insert_or_acquire(sec, writeback_sector);
+        const uint32_t slot = sec_cache.ready() ? sec_cache.insert_or_acquire(sec, writeback_sector) : usr::kCacheNil;
+        if (slot != usr::kCacheNil) {
             uint8_t* dst = sec_cache.slot_data(slot);
             for (size_t i = 0; i < 512; ++i) dst[i] = in[i];
             sec_cache.mark_dirty(slot);
@@ -1009,13 +978,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     while (wlen > 0 && (cmd[wlen - 1] == '\n' || cmd[wlen - 1] == '\r' || cmd[wlen - 1] == ' ')) --wlen;
                     cmd[wlen] = '\0';
                     ctl_resp_len = 0;
+                    bool sync_failed = false;
                     if (wlen == 4 && cmd[0] == 's' && cmd[1] == 'y' && cmd[2] == 'n' && cmd[3] == 'c') {
-                        sec_cache.flush_all(writeback_sector);
+                        const bool written = sec_cache.flush_all(writeback_sector);
                         flush_super();
                         for (uint32_t s = 0; s < kInodeSectors; ++s) {
                             flush_inode(static_cast<size_t>(s) * kInodesPerSector);
                         }
-                        ctl_resp_len = usr::append_str(ctl_resp, 0, "sync OK");
+                        ctl_resp_len = usr::append_str(ctl_resp, 0, written ? "sync OK" : "sync ERR");
+                        if (!written) sync_failed = true;
                     } else if (wlen > 6 && cmd[0] == 'c' && cmd[1] == 'h' && cmd[2] == 'm' &&
                         cmd[3] == 'o' && cmd[4] == 'd' && cmd[5] == ' ') {
                         const char* p = cmd + 6;
@@ -1197,7 +1168,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     ctl_resp[ctl_resp_len] = '\0';
                     has_reply = true;
                     reply_req_id = msg.req_id;
-                    reply_status = msg.len;
+                    reply_status = sync_failed ? static_cast<uint32_t>(abi::kErrIo) : msg.len;
                     continue;
                 }
                 src = ctl_resp;

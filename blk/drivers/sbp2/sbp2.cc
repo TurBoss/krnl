@@ -2,8 +2,10 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "common/klog.h"
 #include "drivers/sbp2/sbp2.h"
 #include "ohci/ohci.h"
+#include "usr/usr.h"
 
 namespace blk::sbp2 {
 namespace {
@@ -26,9 +28,7 @@ bool pop_matching_status(Sbp2Hba* hba, uint64_t orb_pa, StatusBlock* out_sb) {
     for (uint32_t i = 0u; i < hba->status_count; ++i) {
         const uint32_t idx = (hba->status_head + i) % kOrbRingSize;
         const StatusBlock& sb = hba->status_queue[idx];
-        const bool match = (sb.src != 0u) || (want == 0u) ||
-                           ((sb.orb_offset & 0x0000FFFFFFFFFFFFULL) == want);
-        if (!match) continue;
+        if ((sb.orb_offset & 0x0000FFFFFFFFFFFFULL) != want) continue;
 
         if (out_sb) *out_sb = sb;
         if (i == 0u) {
@@ -51,7 +51,7 @@ void sbp2_status_fifo_cb(void* ctx, uint16_t /*src_node_id*/, uint64_t /*dest_of
                          const uint8_t* data, uint32_t len) {
     auto* hba = static_cast<Sbp2Hba*>(ctx);
     StatusBlock sb{};
-    if (!parse_status_block(data, len, &sb)) return;
+    if (!parse_status_block(data, len, &sb) || sb.src == 2u) return; // 2 = unsolicited, belongs to no ORB
 
     if (hba->status_count == kOrbRingSize) {
         hba->status_head = (hba->status_head + 1u) % kOrbRingSize;
@@ -62,7 +62,9 @@ void sbp2_status_fifo_cb(void* ctx, uint16_t /*src_node_id*/, uint64_t /*dest_of
     ++hba->status_count;
 }
 
-bool wait_for_status(Sbp2Hba* hba, uint64_t orb_pa, StatusBlock* out_sb) {
+constexpr uint32_t kMgmtTimeoutMs = 5000;
+
+bool wait_for_status(Sbp2Hba* hba, uint64_t orb_pa, uint32_t ms, StatusBlock* out_sb) {
     if (pop_matching_status(hba, orb_pa, out_sb)) return true;
 
     // Short active poll spin before sleeping so fast SSDs/bridges complete in microseconds.
@@ -71,11 +73,13 @@ bool wait_for_status(Sbp2Hba* hba, uint64_t orb_pa, StatusBlock* out_sb) {
         if (pop_matching_status(hba, orb_pa, out_sb)) return true;
     }
 
-    for (uint32_t tries = 0u; tries < 500u; ++tries) {
+    Deadline limit(*hba->ring, ms);
+    do {
+        usr::still_working(*hba->ring);
         if (hba->host->wait_event) hba->host->wait_event(hba->host, 2u);
         if (hba->host->poll_ar_req) (void)hba->host->poll_ar_req(hba->host);
         if (pop_matching_status(hba, orb_pa, out_sb)) return true;
-    }
+    } while (!limit.passed());
     return false;
 }
 
@@ -97,6 +101,19 @@ bool sbp2_agent_reset(Sbp2Hba* hba, Sbp2Target* tgt) {
     tgt->agent_active = false;
     return firewire::write_quadlet(hba->host, tgt->generation, tgt->node_id, tgt->speed,
                                    tgt->cmd_agent_addr + abi::kSbp2RegAgentReset, 0u);
+}
+
+// Ends the commands of a target that does not answer: until it confirms, it may still read or write their buffers.
+void sbp2_abort(Sbp2Hba* hba, Sbp2Target* tgt) {
+    usr::KlogLine(*hba->ring).s("sbp2: no answer from the disk, aborting its commands");
+    static constexpr uint8_t kSteps[] = {abi::kSbp2FuncAbortTaskSet, abi::kSbp2FuncLogicalUnitRst, abi::kSbp2FuncTargetReset};
+    for (const uint8_t func : kSteps) {
+        if (!sbp2_mgmt_orb(hba, tgt, func)) continue;
+        (void)sbp2_agent_reset(hba, tgt);
+        return;
+    }
+    usr::KlogLine(*hba->ring).s("sbp2: the disk confirms nothing, it is off");
+    tgt->active = false;
 }
 
 bool sbp2_ensure_online(Sbp2Hba* hba, Sbp2Target* tgt) {
@@ -379,8 +396,8 @@ bool sbp2_submit_batch(Sbp2Hba* hba, uint8_t target, Sbp2CmdReq* reqs, size_t co
 
         for (size_t i = 0u; i < chunk; ++i) {
             StatusBlock sb{};
-            if (!wait_for_status(hba, orb_pas[i], &sb)) {
-                (void)sbp2_agent_reset(hba, tgt);
+            if (!wait_for_status(hba, orb_pas[i], kIoTimeoutMs, &sb)) {
+                sbp2_abort(hba, tgt);
                 return false;
             }
 
@@ -445,7 +462,7 @@ bool sbp2_mgmt_orb(Sbp2Hba* hba, Sbp2Target* tgt, uint8_t func) {
     }
 
     StatusBlock sb{};
-    if (!wait_for_status(hba, mgmt_orb_pa, &sb)) return false;
+    if (!wait_for_status(hba, mgmt_orb_pa, kMgmtTimeoutMs, &sb)) return false;
     if (sb.resp != abi::kSbp2RespRequestComplete || sb.sbp_status != abi::kSbp2StatusOk) {
         return false;
     }
@@ -472,10 +489,11 @@ bool sbp2_mgmt_orb(Sbp2Hba* hba, Sbp2Target* tgt, uint8_t func) {
     return true;
 }
 
-bool init_sbp2_hba(Sbp2Hba* hba, firewire::FwHost* host, Sbp2DmaMem* dma, uint64_t dma_pa) {
+bool init_sbp2_hba(Sbp2Hba* hba, abi::IoRing& ring, firewire::FwHost* host, Sbp2DmaMem* dma, uint64_t dma_pa) {
     if (!hba || !host || !dma) return false;
     *hba = Sbp2Hba{};
     hba->host   = host;
+    hba->ring   = &ring;
     hba->dma    = dma;
     hba->dma_pa = dma_pa;
     for (size_t i = 0u; i < kOrbRingSize; ++i) hba->orb_owner[i] = 0xFFu;
@@ -529,6 +547,7 @@ bool init_sbp2_hba(Sbp2Hba* hba, firewire::FwHost* host, Sbp2DmaMem* dma, uint64
 }
 
 BlkDev* probe_sbp2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
+    usr::init_heap(&ring); // for the log
     firewire::FwHost* host = firewire::probe_ohci_pci(ring, pinfo);
     if (!host) return nullptr;
 
@@ -542,7 +561,7 @@ BlkDev* probe_sbp2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
 
     __builtin_memset(reinterpret_cast<void*>(va), 0, sizeof(Sbp2DmaMem));
 
-    if (!init_sbp2_hba(&g_sbp2_hba, host, reinterpret_cast<Sbp2DmaMem*>(va), pa)) {
+    if (!init_sbp2_hba(&g_sbp2_hba, ring, host, reinterpret_cast<Sbp2DmaMem*>(va), pa)) {
         return nullptr;
     }
     return scsi::attach_scsi_disk(&g_sbp2_hba.base, ring);
