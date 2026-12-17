@@ -188,6 +188,18 @@ Severity: **C** = critical (reachable from an unprivileged task), **H** = high,
   (`hal/mips64/sgi-ip32/hal.cc:175`); ASID reused without flush → new process can
   reach the previous owner's freed frames.
 
+### H11. ext2-srv ignores permission bits on open (separate change)
+- `fs/ext2-srv/main.cc` only refuses writes to a regular file without any write bit; owner, group
+  and other bits against `client_uid`/`client_gid` are not checked, so uid 1000 reads a root file
+  with mode 0600. KPFS had this check and the `uid_perm` self-test (uid 1000: 0600 file → EPERM,
+  0644 file read OK and write EPERM); both went with KPFS. Add the check to the open path of
+  ext2-srv and bring the test back on `/ext2/tmp`.
+
+### H12. No file locks
+- KPFS had the only advisory locks (`flock` through `/fs/ctl`); nothing else implements them and no
+  program in the tree uses them now. A future `flock()`/`fcntl(F_SETLK)` has to fail with
+  `ENOLCK` (or `ENOSYS`) on servers without locks, never report a lock it does not hold.
+
 ---
 
 ## Medium
