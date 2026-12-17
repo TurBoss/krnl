@@ -263,7 +263,6 @@ bool blt_init(Device& d);
 bool color_2d_hook(FbDev* self, const ColorOp& op);
 
 // tiles.cc
-inline constexpr uint32_t kTilesX = 1; // ColorSurf::tiling
 inline constexpr uint32_t kTileX = 512, kTileXRows = 8; // bytes wide
 uint32_t fence_count(const Device& d);
 void fences_clear(Device& d);

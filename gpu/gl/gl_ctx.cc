@@ -1265,12 +1265,14 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     // A window smaller than the screen is copied, as a flip would replace what is around it
     g.covers = g.win_w >= res.width && g.win_h >= res.height;
     const bool direct = accelerated && !wide && (!double_buffer || (g.covers && (g.caps & abi::kDrmCapHwScanout)));
-    gc.flags = abi::kGemFlagVram | (direct ? abi::kGemFlagScanout : 0u);
+    // The framebuffer itself is linear: windows that flip leave it alone when others are faster
+    const bool framebuffer = direct && !(double_buffer && (g.caps & abi::kDrmCapTileScanout));
+    gc.flags = abi::kGemFlagVram | (framebuffer ? abi::kGemFlagScanout : 0u);
     gc.x = abi::kTexUseTarget | (direct || (g.caps & abi::kDrmCapHwScanout) ? abi::kTexUseScanout : 0u);
     abi::DrmResp r0{};
     if (drm_call(gc, &r0) && r0.handle != 0u) {
         g.bo[0] = g.bo[1] = r0.handle;
-        g.front_present = !direct;
+        g.front_present = !framebuffer;
         gc.flags = abi::kGemFlagVram;
         abi::DrmResp r1{};
         if (double_buffer && drm_call(gc, &r1) && r1.handle != 0u) {
