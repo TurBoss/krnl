@@ -299,6 +299,7 @@ struct Import {
             if (w.d.flags & spv::kDCentroid) s.flags |= kSymCentroid;
             if (w.d.flags & spv::kDSample) s.flags |= kSymSample;
         }
+        if (sh.stage == Stage::kVertex && !w.out) used = 15; // OpEntryPoint lists the attribute interface, read or not
         if (used) s.flags |= static_cast<uint16_t>(kSymUsed | (w.out ? kSymWritten : 0));
         if (w.d.flags & spv::kDInvariant) s.flags |= kSymInvariant;
         s.stream = static_cast<uint8_t>(w.d.stream);
