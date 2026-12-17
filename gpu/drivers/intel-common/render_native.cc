@@ -278,6 +278,8 @@ static bool grow(Device& d, Mem& m, uint64_t bytes, bool sys) {
 // Linear memory for reads and moves
 bool staging(Device& d, uint64_t bytes) { return grow(d, d.r3d->staging, bytes, true); }
 
+bool index_memory(Device& d, uint64_t bytes) { return grow(d, d.r3d->indices, bytes, true); }
+
 static bool loan_surface(const Device& d, P::PipeFmt f, const TargetSize& size, HwSurf& s, uint64_t& bytes) {
     const bool color = P::fmt_info(f).kind != P::kDepth;
     const ShadowKind kind = color ? ShadowKind::kColor : ShadowKind::kDepth;

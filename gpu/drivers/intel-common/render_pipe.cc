@@ -353,27 +353,9 @@ bool attrib_ok(const Device& d, const P::State& st) {
     return true;
 }
 
-// Does the index fetch know the restart index, with this primitive?
-bool restart_ok(const Device& d, const P::State& st, const P::Draw& dr) {
-    if (hw_caps(d).any_restart || !dr.indexed || !st.ib.restart) return true;
-    const uint32_t ones = st.ib.index_bytes < 4 ? (1u << (8 * st.ib.index_bytes)) - 1 : ~0u;
-    if (st.ib.restart_index != ones) return no(d, "primitive restart index", st.ib.restart_index);
-    switch (dr.prim) {
-    case abi::PipePrim::kTriangleStripAdj: // the parity of a triangle in its strip is not known
-        if (!st.gs || !hw_caps(d).gs_streams) return true;
-        [[fallthrough]];
-    case abi::PipePrim::kLineLoop:
-    case abi::PipePrim::kTriangleFan:
-    case abi::PipePrim::kQuads:
-    case abi::PipePrim::kQuadStrip:
-    case abi::PipePrim::kPolygon: return no(d, "primitive restart with topology", pipe_ev(dr.prim));
-    default: return true;
-    }
-}
-
 bool supported_hook(FbDev* self, const P::State& st, const P::Draw& dr) {
     Device& d = dev(self);
-    if (!attrib_ok(d, st) || !restart_ok(d, st, dr)) return false;
+    if (!attrib_ok(d, st)) return false;
     if (st.gs && !hw_caps(d).geometry) return no(d, "geometry shader");
     if ((st.tes || dr.prim == abi::PipePrim::kPatches) && !hw_caps(d).tessellation) return no(d, "tessellation");
     if (st.so.nbuf && !hw_caps(d).stream_out) return no(d, "stream output");
@@ -699,7 +681,7 @@ bool return_loans(Device& d, const P::State& st, const DrawSetup& s) {
     return ok && (!(written & kLoanZs) || give_back(d, st.zs, s.depth));
 }
 
-bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageBind* gs_stage, TessBind* tess) {
+bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageBind* gs_stage, TessBind* tess, const IndexList* list) {
     Images images[P::kStages];
     const Images* bound[P::kStages] = {};
     const S::Module* const ir[P::kStages] = {st.vs_ir, st.fs_ir, nullptr, st.gs_ir, tess ? st.tcs_ir : nullptr, tess ? st.tes_ir : nullptr};
@@ -817,7 +799,10 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageB
     } else if (!setup_stream_pos(d, s)) {
         return false;
     }
-    if (dr.indexed) {
+    if (list) {
+        s.ib_addr = list->addr, s.ib_size = dr.count * 4, s.ib_bytes = 4;
+        s.ib_restart = list->cut, s.restart_index = ~0u;
+    } else if (dr.indexed) {
         s.ib_addr = pool_va(d, st.ib.mem), s.ib_bytes = st.ib.index_bytes;
         s.ib_size = st.ib.mem.size > 0xffffffffu ? 0xffffffffu : uint32_t(st.ib.mem.size);
         s.ib_restart = st.ib.restart, s.restart_index = st.ib.restart_index;
@@ -828,6 +813,7 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageB
 
 // Open draws share a batch until its state reaches this size (binding tables stay below 64 KB).
 constexpr uint32_t kOpenBatchState = 32 * 1024;
+constexpr size_t kOpenBatchCommands = 1024 * 1024; // or its commands this one
 
 using Range = OpenDraws::Range;
 
@@ -973,7 +959,8 @@ bool append_draw(Device& d, const DrawSetup& s) {
     OpenDraws& o = d.r3d->od;
     gpu::Vec<Range> reads, stores;
     if (!read_ranges(s, reads) || !store_ranges(s, stores)) return false;
-    bool next = o.open && same_targets(o, s) && o.draws.state.size() * 4 < kOpenBatchState;
+    bool next = o.open && same_targets(o, s) && o.draws.state.size() * 4 < kOpenBatchState &&
+                o.draws.cmd.size() * 4 < kOpenBatchCommands;
     for (const Range& r : reads) next = next && !draws_write(o, r);
     for (const Range& r : stores) next = next && !draws_write(o, r) && !draws_read(o, r);
     const bool depth_written = writes_depth(d, s), stencil_written = writes_stencil(s);
@@ -1019,8 +1006,7 @@ bool counts_in(const P::State& st, uint32_t kind) {
     return st.count_stats && !(raster && (st.rs.flags & abi::kPipeRsDiscard));
 }
 
-bool draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
-    Device& d = dev(self);
+bool draw_one(Device& d, P::State& st, const P::Draw& dr, const IndexList* list = nullptr, const DrawPart* part = nullptr, uint32_t parts = 0) {
     if (!d.r3d || !d.r3d->ok) return no(d, "no render engine");
     if (!st.vs) return no(d, "no vertex shader");
     // shadows are refreshed by their own submissions before the draw batch is built
@@ -1031,7 +1017,8 @@ bool draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     if (!s || (gs && !gs_stage) || (st.tes && !tess))
         return gpu::destroy(s), gpu::destroy(gs_stage), gpu::destroy(tess), no(d, "out of memory");
     ++d.r3d->serial;
-    bool ok = setup_draw(d, st, dr, *s, gs_stage, tess), counts = false;
+    bool ok = setup_draw(d, st, dr, *s, gs_stage, tess, list), counts = false;
+    s->part = part, s->parts = parts;
     HwQuery* q[kCountKinds];
     bool open = false;
     for (uint32_t k = 0; k < kCountKinds; ++k) {
@@ -1073,6 +1060,18 @@ bool draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     }
     gpu::destroy(s), gpu::destroy(gs_stage), gpu::destroy(tess);
     return ok;
+}
+
+bool draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
+    Device& d = dev(self);
+    if (indices_native(d, st, dr)) return draw_one(d, st, dr);
+    if (!d.r3d || !d.r3d->ok) return no(d, "no render engine");
+    IndexList list;
+    if (!indices_rewrite(d, st, dr, list)) return false;
+    constexpr size_t kParts = 32768; // of a batch
+    for (size_t i = 0, n = list.draws.size(); i < n; i += kParts)
+        if (!draw_one(d, st, list.draw, &list, &list.draws[i], static_cast<uint32_t>(n - i < kParts ? n - i : kParts))) return false;
+    return true;
 }
 
 bool setup_dispatch(Device& d, P::State& st, const P::Dispatch& x, ComputeSetup& s) {

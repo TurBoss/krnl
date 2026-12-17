@@ -26,7 +26,7 @@ const HwCaps& hw_caps(const Device& d) {
         .max_dim = 8192, .max_layers = 512, .max_pitch = 1u << 17, .max_vs_rows = 10,
         .max_units = 16, .max_tiled_bytes = 8, .samples = 1 | 4,
         .surface_swizzle = false, .copy_consts = false, .system_copies = true,
-        .any_restart = false, .zs_combined = true, .zs_apart = true, .smooth_hiz = false,
+        .edge_quads = false, .any_restart = false, .zs_combined = true, .zs_apart = true, .smooth_hiz = false,
         .logic_int = false, .gather = false, .ms_blocks = true,
         .polygon_ids = false, .raw_images = 16, .sample_shading = true, .multi_viewport = true, .cs_threads = kGt2Threads, .cs_indirect = false,
         .cull_distance = true, .stencil_views = true, .empty_samples = true, .statistics = true, .gs_loops = true, .gs_streams = true,

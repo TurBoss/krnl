@@ -728,10 +728,14 @@ bool draw_at(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows& 
     T3DPRIMITIVE p;
     p.PrimitiveTopologyType = op ? kRectList : topology(s);
     p.VertexAccessType = s.draw.indexed ? T3DPRIMITIVE::RANDOM : T3DPRIMITIVE::SEQUENTIAL;
-    p.VertexCountPerInstance = s.draw.count, p.StartVertexLocation = s.draw.first;
     p.InstanceCount = s.draw.instances, p.StartInstanceLocation = s.draw.base_instance;
     p.BaseVertexLocation = s.draw.indexed ? s.draw.base_vertex : 0;
-    put_cmd(b, p);
+    const DrawPart all{s.draw.first, s.draw.count};
+    for (uint32_t i = 0; i < (s.parts ? s.parts : 1); ++i) {
+        const DrawPart& part = s.parts ? s.part[i] : all;
+        p.VertexCountPerInstance = part.count, p.StartVertexLocation = part.first;
+        put_cmd(b, p);
+    }
     store_counts(b, s, true, s.so_count ? s.so_count + 8 : 0);
     if (uncounted) no_depth_count(b, false);
     if (b.oom) return false;

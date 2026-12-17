@@ -378,8 +378,11 @@ What differs from Gen7.5:
   (bac43b8bb7a) saw lock-ups with such surfaces on Gen6; the tests here, with 4 samples, ran without one.
 - Surfaces have no channel selects and the command streamer cannot copy constants from memory. Both go into the
   shader variant: `CgOptions::tex_swizzle` and `pull_bufs`.
-- Primitive restart works with an index of all ones and with points, lines, triangles and strips. Logic operations
-  need UNORM targets. Other draws are declined with the reason.
+- The index fetch restarts at an index of all ones with points, lines, triangles and strips, and has no edge flags for quads
+  (PRM volume 2 part 1, 2.2.1 and VERTEX_ELEMENT_STATE). For other draws the CPU waits for the engine and writes other indices
+  (`render_index.cc`): all ones where the restart was, lists instead of fans, loops and quad strips, one polygon for each quad
+  with edge flags. `gl_PrimitiveID` counts on, except that of polygons without a geometry shader, which is 0.
+- Logic operations need UNORM targets. Other draws are declined with the reason.
 - Textures use `VALIGN_2`, compressed ones, depth and layered targets `VALIGN_4`. Array layers are always `h0 + h1 + 11 *
   valign` rows apart.
 - Every flush of the render cache and every depth stall follows a stall and a write without flush bits.
@@ -397,7 +400,7 @@ What differs from Gen7.5:
 - Barycentrics at the centroid are invalid for unlit pixels; those take the values at the pixel centre, which
   derivatives need.
 - Geometry shaders get the odd triangles of a strip as vertices i, i+1, i+2 and reorder them themselves. With adjacency
-  the parity comes from the primitive id, so primitive restart inside such strips is declined.
+  the parity comes from the primitive id, so with primitive restart inside such strips the CPU writes a list.
 - The hardware has no geometry shader instances: the invocations run in a loop of one thread and collect their vertices in
   scratch memory. Together they may emit up to 1024, the most primitives FF_SYNC counts for a thread (Sandy Bridge PRM,
   volume 4 part 2, 2.4.4.1). Above that the draw runs in software, counted as `geometry shader invocations`.
