@@ -190,6 +190,8 @@ private:
     uint32_t bary_mode(const gpu::shader::Io& io) const;
     Opnd interpolated(uint32_t input, uint32_t comp, const Opnd* x, const Opnd* y); // x and y per 8 channels
     void interpolate(const gpu::shader::Inst& in);
+    void bary_at(const gpu::shader::Inst& in, bool np, Opnd xy[2]);
+    Opnd slot_numbers();
     Opnd sample_id();
     void sample_offsets(Opnd xy[2]); // position of the sample in the pixel
     const char* place_attrs(); // at: attribute of each input
