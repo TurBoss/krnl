@@ -527,7 +527,8 @@ struct KeyHash {
     void add32(uint32_t v) { add(&v, 4); }
 };
 
-CacheKey stage_key(const ShaderModule& m, const VkPipelineShaderStageCreateInfo& st, gpu::shader::Stage stage) {
+CacheKey stage_key(const ShaderModule& m, const VkPipelineShaderStageCreateInfo& st, gpu::shader::Stage stage,
+                   const gpu::shader::SpirvTessModes& tm) {
     KeyHash h;
     h.add32(static_cast<uint32_t>(stage));
     size_t n = 0;
@@ -545,6 +546,9 @@ CacheKey stage_key(const ShaderModule& m, const VkPipelineShaderStageCreateInfo&
                 h.add(static_cast<const uint8_t*>(si->pData) + e.offset, e.size);
         }
     }
+    if (stage == gpu::shader::Stage::kTessCtrl || stage == gpu::shader::Stage::kTessEval)
+        h.add32(tm.set | static_cast<uint32_t>(tm.domain) << 4 | static_cast<uint32_t>(tm.spacing) << 8 | (tm.ccw ? 1u << 12 : 0u) |
+                (tm.point_mode ? 1u << 13 : 0u) | uint32_t{tm.patch_vertices} << 16);
     return {{h.a, h.b}};
 }
 
@@ -607,9 +611,9 @@ bool stage_unblob(const uint8_t* p, uint32_t n, gpu::shader::Stage stage, gpu::s
 }
 
 VkResult compile_stage(VkDevice device, PipelineCache* cache, const VkPipelineShaderStageCreateInfo& st, gpu::shader::Stage stage,
-                       StageProgram& out) {
+                       StageProgram& out, const gpu::shader::SpirvTessModes& tm = {}) {
     const ShaderModule* m = VKO(ShaderModule, st.module);
-    const CacheKey key = stage_key(*m, st, stage);
+    const CacheKey key = stage_key(*m, st, stage, tm);
     uint32_t cached_bytes = 0;
     const uint8_t* cached = cache ? cache_find(*cache, key, cached_bytes) : nullptr;
     Vec<uint8_t> wire;
@@ -623,6 +627,7 @@ VkResult compile_stage(VkDevice device, PipelineCache* cache, const VkPipelineSh
     gpu::shader::SpirvOptions opt{};
     opt.stage = stage;
     opt.entry = st.pName;
+    opt.tess = tm, opt.tess_upper_left = true;
     opt.cube_arrays = device->features.imageCubeArray == VK_TRUE; // ImageCubeArray needs the feature enabled
     opt.tex_offsets = device->phys->inst->conn.pipe.features & abi::kPipeFeatTexOffset;
     opt.dual_source = device->phys->inst->conn.pipe.features & abi::kPipeFeatDualSrc;
@@ -672,13 +677,16 @@ abi::PipePrim map_prim(VkPrimitiveTopology t, bool& ok) {
     case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY: return abi::PipePrim::kLineStripAdj;
     case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY: return abi::PipePrim::kTrianglesAdj;
     case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY: return abi::PipePrim::kTriangleStripAdj;
-    default: ok = false; return abi::PipePrim::kTriangles; // patches need tessellation
+    case VK_PRIMITIVE_TOPOLOGY_PATCH_LIST: return abi::PipePrim::kPatches;
+    default: ok = false; return abi::PipePrim::kTriangles;
     }
 }
 
 void pipeline_free(VkDevice device, Pipeline* p, const VkAllocationCallbacks* a) {
     if (!p) return;
     shader_destroy(*device, p->vs.id);
+    shader_destroy(*device, p->tcs.id);
+    shader_destroy(*device, p->tes.id);
     shader_destroy(*device, p->gs.id);
     shader_destroy(*device, p->fs.id);
     shader_destroy(*device, p->cs.id);
@@ -691,13 +699,31 @@ VkResult create_graphics(VkDevice device, PipelineCache* cache, const VkGraphics
     if (!p) return VK_ERROR_OUT_OF_HOST_MEMORY;
     p->layout = VKO(PipelineLayout, ci.layout);
     VkResult r = VK_SUCCESS;
+    const VkPipelineShaderStageCreateInfo *tc = nullptr, *te = nullptr;
     for (uint32_t i = 0; i < ci.stageCount && r == VK_SUCCESS; ++i) {
         const VkPipelineShaderStageCreateInfo& st = ci.pStages[i];
         if (st.stage == VK_SHADER_STAGE_VERTEX_BIT) r = compile_stage(device, cache, st, gpu::shader::Stage::kVertex, p->vs);
         else if (st.stage == VK_SHADER_STAGE_FRAGMENT_BIT) r = compile_stage(device, cache, st, gpu::shader::Stage::kFragment, p->fs);
         else if (st.stage == VK_SHADER_STAGE_GEOMETRY_BIT && device->features.geometryShader)
             r = compile_stage(device, cache, st, gpu::shader::Stage::kGeometry, p->gs);
-        else r = VK_ERROR_INITIALIZATION_FAILED; // the tessellation feature is not supported
+        else if (st.stage == VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT && device->features.tessellationShader) tc = &st;
+        else if (st.stage == VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT && device->features.tessellationShader) te = &st;
+        else r = VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (r == VK_SUCCESS && (tc || te)) { // either stage may declare the modes
+        using gpu::shader::Stage;
+        gpu::shader::SpirvTessModes tm;
+        auto modes = [&](const VkPipelineShaderStageCreateInfo& st, Stage s) {
+            const Vec<uint32_t>& w = VKO(ShaderModule, st.module)->words;
+            return gpu::shader::spirv_tess_modes(w.data(), w.size(), st.pName, s, tm);
+        };
+        const VkPipelineTessellationStateCreateInfo* ts = ci.pTessellationState;
+        if (!tc || !te || !ts || !ts->patchControlPoints || ts->patchControlPoints > device->phys->inst->conn.pipe.max_patch_vertices ||
+            !modes(*tc, Stage::kTessCtrl) || !modes(*te, Stage::kTessEval))
+            r = VK_ERROR_INITIALIZATION_FAILED;
+        else p->patch_vertices = ts->patchControlPoints;
+        if (r == VK_SUCCESS) r = compile_stage(device, cache, *tc, Stage::kTessCtrl, p->tcs, tm);
+        if (r == VK_SUCCESS) r = compile_stage(device, cache, *te, Stage::kTessEval, p->tes, tm);
     }
     if (r != VK_SUCCESS) return pipeline_free(device, p, a), r;
     if (const auto* vi = ci.pVertexInputState) {
@@ -705,7 +731,8 @@ VkResult create_graphics(VkDevice device, PipelineCache* cache, const VkGraphics
         copy_array(p->attribs, vi->pVertexAttributeDescriptions, vi->vertexAttributeDescriptionCount);
     }
     p->prim = map_prim(ci.pInputAssemblyState->topology, p->prim_ok);
-    if (p->prim >= abi::PipePrim::kLinesAdj && !device->features.geometryShader) p->prim_ok = false;
+    if (p->prim == abi::PipePrim::kPatches ? !p->tes.id : p->prim >= abi::PipePrim::kLinesAdj && !device->features.geometryShader) p->prim_ok = false;
+    if (p->tes.id && p->prim != abi::PipePrim::kPatches) p->prim_ok = false;
     p->restart = ci.pInputAssemblyState->primitiveRestartEnable;
     if (ci.pDynamicState)
         for (uint32_t i = 0; i < ci.pDynamicState->dynamicStateCount; ++i)

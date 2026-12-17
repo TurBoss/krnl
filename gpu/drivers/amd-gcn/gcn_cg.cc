@@ -3265,7 +3265,7 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
         for (uint32_t i = 0; i < n_in; ++i) {
             const S::Io& in = ir.inputs[i];
             g.gs_slot[i] = -1;
-            if (!S::gs_prim_input(in.sem)) {
+            if (!S::prim_input(in.sem)) {
                 g.gs_slot[i] = static_cast<int32_t>(slots++);
                 continue;
             }

@@ -43,6 +43,7 @@ struct HwCaps {
     bool stencil_views = false;  // textures read the stencil of packed depth formats (Texture::stencil)
     bool empty_samples = false;  // multisampled draws without targets (State::empty_samples)
     bool gs_streams = false;     // geometry programs write stream output, vertices are URB entries of their own
+    bool tessellation = false;
     uint32_t max_store = 16384;  // bytes of an ordered write with store commands, a draw copies more than that faster
 };
 const HwCaps& hw_caps(const Device& d); // of each driver
@@ -149,6 +150,10 @@ struct StageBind {
     HwCbuf buf[eu::kMaxBufs]; // storage buffers, 0 bytes: unbound
 };
 
+struct TessBind {
+    StageBind tcs, tes;
+};
+
 // Draws counting what passes them: samples, primitives after the last vertex stage, primitives streamed out
 enum CountKind : uint32_t { kCountSamples, kCountGenerated, kCountWritten, kCountKinds };
 
@@ -158,6 +163,12 @@ struct DrawSetup {
     const struct HwShader* fs = nullptr;
     const struct HwShader* gs = nullptr;  // optional
     gpu::shader::GsPrim gs_in = gpu::shader::GsPrim::kPoints, gs_out = gpu::shader::GsPrim::kPoints;
+    const struct HwShader *tcs = nullptr, *tes = nullptr; // both or none
+    gpu::shader::Domain domain = gpu::shader::Domain::kTriangles; // of tes, with the next two
+    gpu::shader::Spacing spacing = gpu::shader::Spacing::kEqual;
+    bool ccw = false, point_mode = false;
+    uint32_t patch_vertices = 0;          // of input patches
+    const struct HwShader* last() const { return gs ? gs : tes ? tes : vs; } // feeds stream output, the clipper and fs
     HwSurf rt[gpu::pipe::kMaxTargets];
     bool rt_alpha_one[gpu::pipe::kMaxTargets] = {}; // format without alpha: destination alpha reads 1
     uint32_t nrt = 0;
@@ -173,6 +184,7 @@ struct DrawSetup {
     gpu::pipe::Multisample ms;
     StageBind stage[gpu::pipe::kGfxStages];
     const StageBind* gs_stage = nullptr;  // with gs
+    const TessBind* tess_stage = nullptr; // with tcs and tes
     HwVb vb[gpu::pipe::kMaxVertexBuffers];
     HwElem elem[gpu::pipe::kMaxAttribs];  // by VS input location
     bool elem_valid[gpu::pipe::kMaxAttribs] = {};
@@ -254,11 +266,12 @@ struct Shadow {
 
 // Entry sizes the URB is divided by, in rows of 512 bits or 4 VUE slots, the same for all draws of a batch
 struct UrbRows {
-    uint32_t vs = 8, gs = 0; // gs 0: without a geometry shader
-    bool holds(const UrbRows& r) const { return vs >= r.vs && gs >= r.gs; }
+    uint32_t vs = 8, hs = 0, ds = 0, gs = 0; // 0: without the stage
+    bool holds(const UrbRows& r) const { return vs >= r.vs && hs >= r.hs && ds >= r.ds && gs >= r.gs; }
 };
-inline constexpr uint32_t kMaxGsRows = 512;
-enum ScratchStage : uint32_t { kScratchVs, kScratchFs, kScratchGs, kScratchCs, kScratchShared, kScratchStages }; // kScratchShared: Gfx6
+inline constexpr uint32_t kMaxGsRows = 512; // of geometry and control shaders
+// kScratchShared: Gfx6
+enum ScratchStage : uint32_t { kScratchVs, kScratchFs, kScratchGs, kScratchHs, kScratchDs, kScratchCs, kScratchShared, kScratchStages };
 inline constexpr uint32_t kCsThreads = 112 * 6; // per dual subslice (Mesa intel_device_info.c)
 
 // Consecutive draws into the same targets share a batch that is submitted when anything else needs the engine.

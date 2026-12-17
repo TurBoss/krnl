@@ -26,12 +26,17 @@ struct VarKey {
     uint8_t id_shift = 0;           // CgOptions::prim_id_shift
     uint8_t samples = 0;            // CgOptions::samples of programs that depend on them
     bool per_sample = false;
+    // Control programs: CgOptions::patch_vertices and isolines. Evaluation programs: vertices of the patch and how many of the
+    // outputs before are values of the patch
+    uint8_t patch_vertices = 0, patch_slots = 0;
+    bool isolines = false;
     bool operator==(const VarKey& k) const {
         for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u)
             if (swizzle[u] != k.swizzle[u]) return false;
         return clamp == k.clamp && targets == k.targets && flat == k.flat && a0 == k.a0 && pull == k.pull && pass == k.pass &&
                pass_id == k.pass_id && polygon == k.polygon && pv_first == k.pv_first && strip == k.strip && id_shift == k.id_shift &&
-               samples == k.samples && per_sample == k.per_sample;
+               samples == k.samples && per_sample == k.per_sample && patch_vertices == k.patch_vertices && patch_slots == k.patch_slots &&
+               isolines == k.isolines;
     }
     // As the program was first compiled, but for targets and flat
     bool plain() const {
@@ -99,6 +104,12 @@ void caps_hook(FbDev* self, abi::PipeCaps& c) {
     if (hw.cull_distance) c.features2 |= abi::kPipeFeat2CullDistance;
     if (hw.empty_samples) c.features2 |= abi::kPipeFeat2EmptySamples;
     if (hw.geometry) c.features |= abi::kPipeFeatGeometry;
+    if (hw.tessellation) {
+        c.features2 |= abi::kPipeFeat2Tessellation;
+        // one URB entry of 32 KB holds the outputs of a patch and the levels
+        c.max_patch_vertices = S::kMaxPatchVertices, c.max_tess_level = S::kMaxTessLevel;
+        c.max_tess_vec4s = eu::kMaxAttrs, c.max_patch_vec4s = 32, c.max_tess_total_vec4s = 1024;
+    }
     if (hw.storage_range) c.max_gfx_storage_bufs = P::kMaxGfxStorageBufs, c.max_storage_range = hw.storage_range;
     if (hw.stream_out) c.features |= abi::kPipeFeatStreamOut;
     if (hw.cube_arrays) c.features |= abi::kPipeFeatTexCubeArray;
@@ -171,13 +182,28 @@ HwShader* variant(Device& d, PipeShader* p, const S::Module& ir, const VarKey& k
     o.pull_bufs = key.pull, o.prim_id_shift = key.id_shift;
     if (key.samples) o.samples = key.samples, o.sample_pos = P::sample_positions(key.samples), o.per_sample = key.per_sample;
     for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u) o.tex_swizzle[u] = key.swizzle[u];
-    if (linked) o.prev_vue = &v->prev;
+    o.patch_vertices = key.patch_vertices, o.isolines = key.isolines;
+    eu::PatchLayout patch;
+    if (ir.stage == S::Stage::kTessEval) {
+        for (size_t i = 0; i < v->prev.size(); ++i) ok = ok && (i < key.patch_slots ? patch.patch : patch.vertex).push(v->prev[i]);
+        patch.vertices = key.patch_vertices, o.prev_patch = &patch;
+    } else if (linked) {
+        o.prev_vue = &v->prev;
+    }
     if (ns) o.streams = &v->streams, o.gs_pass = key.pass, o.gs_polygon = key.polygon;
     o.pv_first = key.pv_first, o.gs_strip = key.strip;
     if (images) o.images = images->access;
     if (!ok || !(v->sh = shader_create(d, key.clamp || key.pass ? m : ir, o))) return gpu::destroy(v), nullptr;
     (void)p->variants.push(v);
     return v->sh;
+}
+
+// Outputs of a control program as an evaluation program is linked to them
+bool patch_outputs(const eu::PatchLayout& l, VarKey& key, gpu::Vec<eu::VueSlot>& out) {
+    key.patch_vertices = static_cast<uint8_t>(l.vertices), key.patch_slots = static_cast<uint8_t>(l.patch.size());
+    for (const eu::VueSlot& s : l.patch) (void)out.push(s);
+    for (const eu::VueSlot& s : l.vertex) (void)out.push(s);
+    return !out.failed();
 }
 
 // Inputs the stage before writes
@@ -201,10 +227,18 @@ P::Shader* shader_create_hook(FbDev* self, const S::Module& ir) {
     p->color0_all = ir.stage == S::Stage::kFragment && ir.color0_all;
     for (const S::Io& io : ir.inputs) p->color_in |= ir.stage == S::Stage::kFragment && io.sem == S::Sem::kColor;
     gpu::Vec<eu::VueSlot> in;
+    VarKey key;
     bool ok = true;
-    p->linked = ir.stage == S::Stage::kGeometry || (ir.stage == S::Stage::kFragment && ir.inputs.size() > eu::kSwizAttrs);
+    p->linked = S::vertex_arrays(ir.stage) || (ir.stage == S::Stage::kFragment && ir.inputs.size() > eu::kSwizAttrs);
     // Outputs that are exactly the inputs show whether it can run at all
-    if (p->linked) ok = linked_inputs(ir, in) && variant(d, p, ir, {}, in);
+    if (ir.stage == S::Stage::kTessCtrl) key.patch_vertices = S::kMaxPatchVertices;
+    if (ir.stage == S::Stage::kTessEval) {
+        eu::PatchLayout l;
+        l.vertices = S::kMaxPatchVertices;
+        for (const S::Io& io : ir.inputs)
+            if (io.sem == S::Sem::kPatch || !S::prim_input(io.sem)) ok = (io.sem == S::Sem::kPatch ? l.patch : l.vertex).push({io.sem, io.index}) && ok;
+        ok = ok && patch_outputs(l, key, in) && variant(d, p, ir, key, in);
+    } else if (p->linked) ok = linked_inputs(ir, in) && variant(d, p, ir, key, in);
     else ok = (p->var[0][0] = shader_create(d, ir, eu::CgOptions{})) != nullptr;
     if (!ok) {
         gpu::destroy(p);
@@ -332,6 +366,7 @@ bool supported_hook(FbDev* self, const P::State& st, const P::Draw& dr) {
     Device& d = dev(self);
     if (!attrib_ok(d, st) || !restart_ok(d, st, dr)) return false;
     if (st.gs && !hw_caps(d).geometry) return no(d, "geometry shader");
+    if ((st.tes || dr.prim == abi::PipePrim::kPatches) && !hw_caps(d).tessellation) return no(d, "tessellation");
     if (st.so.nbuf && !hw_caps(d).stream_out) return no(d, "stream output");
     if (st.so.nbuf && hw_caps(d).gs_streams && !st.gs) { // the geometry program in between has no such input
         if (dr.prim >= abi::PipePrim::kLinesAdj) return no(d, "stream output with topology", pipe_ev(dr.prim));
@@ -348,7 +383,7 @@ bool supported_hook(FbDev* self, const P::State& st, const P::Draw& dr) {
     if (st.zs.valid() && (st.ds.depth_test || st.ds.depth_write || st.ds.stencil) && !depth_supported(d, st.zs))
         return false;
     for (uint32_t s = 0; s < P::kStages; ++s)
-        for (uint32_t u = 0; (s < P::kGfxStages || (s == P::kStageGs && st.gs)) && u < P::kMaxUnits; ++u)
+        for (uint32_t u = 0; (s < P::kGfxStages || (s == P::kStageGs && st.gs) || (s >= P::kStageTcs && st.tes)) && u < P::kMaxUnits; ++u)
             if (st.tex[s][u].bound() && !tex_supported(d, st.tex[s][u].tex)) return false;
     return true;
 }
@@ -471,14 +506,31 @@ HwShader* stream_program(Device& d, const P::State& st, const P::Draw& dr, DrawS
     return st.vs_ir ? variant(d, ps(st.vs), *st.vs_ir, key, s.vs->prog.vue, nullptr, &out) : nullptr;
 }
 
-bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageBind* gs_stage) {
+// Programs and state of both tessellation stages
+bool setup_tess(Device& d, const P::State& st, DrawSetup& s, TessBind& bind) {
+    if (!st.tcs || !st.tcs_ir || !st.tes_ir) return no(d, "no control shader");
+    const S::Module& ir = *st.tes_ir;
+    VarKey hkey = stage_key(d, st, P::kStageTcs, st.tcs), dkey = stage_key(d, st, P::kStageTes, st.tes);
+    hkey.patch_vertices = static_cast<uint8_t>(st.patch_vertices), hkey.isolines = ir.domain == S::Domain::kIsolines;
+    s.tcs = variant(d, ps(st.tcs), *st.tcs_ir, hkey, s.vs->prog.vue);
+    if (!s.tcs) return no(d, "control program variant");
+    gpu::Vec<eu::VueSlot> out;
+    s.tes = patch_outputs(s.tcs->prog.patch, dkey, out) ? variant(d, ps(st.tes), ir, dkey, out) : nullptr;
+    if (!s.tes) return no(d, "evaluation program variant");
+    s.domain = ir.domain, s.spacing = ir.spacing, s.ccw = ir.ccw, s.point_mode = ir.point_mode;
+    s.patch_vertices = st.patch_vertices, s.tess_stage = &bind;
+    return setup_stage(d, st, P::kStageTcs, *s.tcs, bind.tcs) && setup_stage(d, st, P::kStageTes, *s.tes, bind.tes);
+}
+
+bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageBind* gs_stage, TessBind* tess) {
     const VarKey vkey = stage_key(d, st, 0, st.vs);
     s.vs = vkey.plain() ? ps(st.vs)->var[0][0] : st.vs_ir ? variant(d, ps(st.vs), *st.vs_ir, vkey, {}) : nullptr;
     if (!s.vs) return no(d, "vertex program variant");
+    if (tess && !setup_tess(d, st, s, *tess)) return false;
     const bool streams = st.so.nbuf && hw_caps(d).gs_streams;
     if (st.gs && st.gs_ir) s.gs_in = st.gs_ir->gs_in, s.gs_out = st.gs_ir->gs_out;
     if (streams) s.gs = stream_program(d, st, dr, s);
-    else if (st.gs && st.gs_ir) s.gs = variant(d, ps(st.gs), *st.gs_ir, gs_key(d, st, dr), s.vs->prog.vue);
+    else if (st.gs && st.gs_ir) s.gs = variant(d, ps(st.gs), *st.gs_ir, gs_key(d, st, dr), s.last()->prog.vue);
     if ((st.gs || streams) && !s.gs) return no(d, "geometry program variant");
     if (s.gs) s.gs_stage = gs_stage;
     if (st.gs && !setup_stage(d, st, P::kStageGs, *s.gs, *gs_stage)) return false;
@@ -493,7 +545,7 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageB
         if (fkey.per_sample || any_program(ps(st.fs)).sample_table) fkey.samples = static_cast<uint8_t>(s.samples);
     }
     s.fs = st.fs ? fs_variant(d, st.fs, st.fs_ir, fkey, st.ncolor, st.rs.flags & abi::kPipeRsFlatShade,
-                              st.ms.alpha_to_coverage, (s.gs ? s.gs : s.vs)->prog.vue)
+                              st.ms.alpha_to_coverage, s.last()->prog.vue)
                  : d.r3d->empty_fs;
     if (!s.fs) return no(d, "fragment program variant");
     s.nrt = st.ncolor;
@@ -541,7 +593,7 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageB
         s.vb[i].addr = pool_va(d, v.mem), s.vb[i].size = v.mem.size > 0xffffffffu ? 0xffffffffu : uint32_t(v.mem.size);
         s.vb[i].stride = v.stride, s.vb[i].divisor = v.divisor;
     }
-    if (st.edge.on && !st.gs) { // the edges of geometry shader output all are boundaries
+    if (st.edge.on && !st.gs && !st.tes) { // the edges of geometry and evaluation shader output all are boundaries
         const uint64_t n = st.edge.mem.size;
         s.edge.addr = pool_va(d, st.edge.mem), s.edge.size = n > 0xffffffffu ? 0xffffffffu : uint32_t(n);
         s.edge.stride = st.edge.stride, s.edge_flags = true;
@@ -682,6 +734,7 @@ bool read_ranges(const DrawSetup& s, gpu::Vec<Range>& out) {
     };
     stage(s.stage[0]), stage(s.stage[1]);
     if (s.gs) stage(*s.gs_stage);
+    if (s.tes) stage(s.tess_stage->tcs), stage(s.tess_stage->tes);
     return ok;
 }
 
@@ -698,6 +751,10 @@ bool append_draw(Device& d, const DrawSetup& s) {
     }
     UrbRows rows;
     if (const uint32_t n = (s.vs->prog.vue_slots + 3) / 4; n > rows.vs) rows.vs = n;
+    if (s.tes) {
+        const uint32_t n = (s.tes->prog.vue_slots + 3) / 4;
+        rows.hs = s.tcs->prog.gs_entry_rows, rows.ds = n > rows.vs ? n : rows.vs;
+    }
     if (s.gs) rows.gs = s.gs->prog.gs_entry_rows;
     next = next && o.urb.holds(rows);
     if (o.open && !next && !draws_submit(d)) return false;
@@ -728,9 +785,11 @@ bool draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     DrawSetup* s = gpu::make<DrawSetup>();
     const bool gs = st.gs || (st.so.nbuf && hw_caps(d).gs_streams);
     StageBind* gs_stage = gs ? gpu::make<StageBind>() : nullptr;
-    if (!s || (gs && !gs_stage)) return gpu::destroy(s), gpu::destroy(gs_stage), no(d, "out of memory");
+    TessBind* tess = st.tes ? gpu::make<TessBind>() : nullptr;
+    if (!s || (gs && !gs_stage) || (st.tes && !tess))
+        return gpu::destroy(s), gpu::destroy(gs_stage), gpu::destroy(tess), no(d, "out of memory");
     ++d.r3d->serial;
-    bool ok = setup_draw(d, st, dr, *s, gs_stage), counts = false;
+    bool ok = setup_draw(d, st, dr, *s, gs_stage, tess), counts = false;
     HwQuery* q[kCountKinds];
     for (uint32_t k = 0; k < kCountKinds; ++k) {
         q[k] = (k == kCountSamples ? st.count_samples : st.count_prims) ? d.r3d->query[k] : nullptr;
@@ -748,7 +807,7 @@ bool draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     if (ok)
         for (uint32_t i = 0; i < st.ncolor; ++i)
             if (st.color[i].valid()) shadows_gpu_wrote(d, st.color[i].mem);
-    gpu::destroy(s), gpu::destroy(gs_stage);
+    gpu::destroy(s), gpu::destroy(gs_stage), gpu::destroy(tess);
     return ok;
 }
 

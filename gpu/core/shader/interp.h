@@ -72,17 +72,24 @@ struct Info {
     bool color0_all;                               // FS: kColor 0 goes to every render target
     bool straight;                                 // no control flow, kills or stores: idle lanes may run
     bool pass;                                     // every output is an input as it is, see pass_input()
-    bool barrier;                                  // CS: has Barrier instructions
+    bool barrier;                                  // CS, TCS: has Barrier instructions
     bool stores;                                   // writes global memory or images (stores, atomics)
     uint32_t local_size[3], shared_bytes;          // CS: workgroup size and shared memory
     GsPrim gs_in, gs_out;                          // GS: primitive types and vertex limit
     uint32_t gs_max_vertices, gs_invocations;
-    uint32_t vertices;                             // input registers per input, 1 except for a GS
+    uint32_t vertices;                             // input registers per input, 1 except for GS, TCS and TES
+    uint32_t patch_vertices;                       // TCS: output vertices
+    Domain domain;                                 // TES: domain and modes
+    Spacing spacing;
+    bool ccw, point_mode;
 };
 const Info& info(const Program* p);
 const Io& input(const Program* p, uint32_t i);
 const Io& output(const Program* p, uint32_t i);
 uint32_t find_output(const Program* p, Sem sem, uint8_t index); // ~0u if not written
+// Word of component c of output o of a vertex in the memory of an output patch; those of the patch are in vertex 0
+inline uint32_t patch_word(const Info& i, uint32_t vertex, uint32_t o, uint32_t c) { return (vertex * i.outputs + o) * 4 + c; }
+inline uint32_t patch_words(const Info& i) { return patch_word(i, i.patch_vertices, 0, 0); }
 uint32_t pass_input(const Program* p, uint32_t output);         // Info::pass: the input an output is
 
 class Machine {
@@ -99,6 +106,11 @@ public:
     void set_mem(MemFn fn, void* user) { mem_ = fn, mem_user_ = user; }
     void set_interp(InterpFn fn, void* user) { interp_ = fn, interp_user_ = user; } // without: the value in the register
     void set_emit(EmitFn fn, void* user) { emit_ = fn, emit_user_ = user; }
+    // Control shaders: memory of the output patch, patch_word() words, and the output vertex of each lane
+    void set_patch(uint32_t* words, const uint32_t* vertex, uint32_t lanes) {
+        patch_ = words;
+        for (uint32_t l = 0; l < lanes && l < kRunLanes; ++l) patch_vtx_[l] = vertex[l];
+    }
 
     // Registers of lane group `group`; the groups of a register follow each other
     Reg* in(uint32_t i, uint32_t vertex = 0, uint32_t group = 0) { return file_.data() + (in_base_ + vertex * inputs_ + i) * kGroups + group; }
@@ -109,7 +121,7 @@ public:
     // Returns the lanes that completed: not killed and within the instruction budget.
     uint32_t run(uint32_t lanes, bool quad);
 
-    // Compute: start() then resume() until it returns true; with barriers, resume() returns false at each
+    // Compute and control shaders: start() then resume() until it returns true; with barriers, resume() returns false at each
     // Barrier, so the caller runs every other group of the workgroup up to it before resuming this one.
     void start(uint32_t lanes, bool quad, bool barriers);
     bool resume();
@@ -149,6 +161,8 @@ private:
     Vec<uint32_t> uni_; // immediates | constant buffers, 4 words per vec4
     Vec<Frame> stack_;
     uint32_t in_base_ = 0, out_base_ = 0, executed_ = 0, group_ = 0, inputs_ = 0;
+    uint32_t* patch_ = nullptr;
+    uint32_t patch_vtx_[kRunLanes] = {};
     TexFn tex_ = nullptr;
     void* tex_user_ = nullptr;
 };

@@ -381,7 +381,7 @@ Tested on the DG1: several replacements in a row, and a kill followed by a new g
 
 ### Shader backend (`eu/isel.cc`, `eu/stage.cc`, `eu/ra.cc`, `eu/cg.cc`)
 
-- Compiles `gpu::shader::Module` to Gfx12 code: SIMD8 VS and GS, SIMD8 and SIMD16 FS. `CgOptions::gen` selects Gfx7.5
+- Compiles `gpu::shader::Module` to Gfx12 code: SIMD8 VS, HS, DS and GS, SIMD8 and SIMD16 FS. `CgOptions::gen` selects Gfx7.5
   instead, see below. Hardware ABI details follow Mesa 21.3.9
   (`brw_fs*`, `brw_vec4*`, genxml).
 - **Instruction selection:** all IR ALU, integer, conversion, derivative, texture and flow control ops.
@@ -430,7 +430,7 @@ Tested on the DG1: several replacements in a row, and a kill followed by a new g
   `opt_test` runs random programs on virtual registers (flow control, predication, NoMask code, 8 channel halves,
   sampler and scratch messages) as they are and optimized, scheduled or spilled (29333 checks).
 - **Not verified on hardware:** the OWORD block spill messages and SIMD16 dispatch,
-  the optimizer and the scheduler.
+  the optimizer and the scheduler, all of tessellation.
 
 ### Gfx7.5 programs (`CgOptions::gen = gen_for(75)`)
 
@@ -487,12 +487,13 @@ The same backend compiles for Haswell; `Gen` holds the differences. Facts follow
   2. Cache invalidation, `DRAWING_RECTANGLE` and the 1x sample pattern.
   3. `PUSH_CONSTANT_ALLOC`, viewports with a guardband, and the URB.
   4. Blend and depth/stencil state, push constants, surfaces, binding tables and samplers.
-  5. VS, CLIP, SF, RASTER, SBE, WM, PS, `PS_EXTRA` and `PS_BLEND`.
+  5. VS, HS, TE, DS, GS, stream output, CLIP, SF, RASTER, SBE, WM, PS, `PS_EXTRA` and `PS_BLEND`.
   6. Depth buffer, VF and `3DPRIMITIVE`.
   7. A final `PIPE_CONTROL` with `IndirectStatePointersDisable`.
-- **URB:** 768 KiB, 8 L3 banks, 4 KiB push constants. One VS URB entry is 8 rows (at most 32 VUE slots).
-  The entry count follows `intel_get_urb_config` with only the VS active. A VS with more slots falls back
-  to software.
+- **URB:** 768 KiB, 8 L3 banks of which the compute engine keeps 4 KiB each, 32 KiB push constants. VS and DS entries have
+  8 rows (32 VUE slots) or what a larger VUE needs; those of HS and GS are as large as the program says.
+  `urb_split()` divides the URB between VS, HS, DS and GS as `intel_get_urb_config` does. Draws share a batch while their
+  entries fit into those of the batch.
 - **Push constants:**
   - Gen12 push constants are re-emitted in every batch.
   - Buffer 3 holds the absolute address (the anv/iris shift, which avoids `CS_DEBUG_MODE2`).
@@ -588,7 +589,27 @@ The same backend compiles for Haswell; `Gen` holds the differences. Facts follow
   select it there, and cull distances take the free components (`Program::clip_mask`, `cull_mask`). Readers (geometry and
   fragment shaders, stream output) need `Sem::kCullDist` vec4s in one piece: a vec4 that has a slot of its own is read from
   there, one that shares a slot is written a second time behind the distances. `UserClipDistanceCullTestEnableBitmask` is
-  set in 3DSTATE_VS or 3DSTATE_GS, whichever is last, and forced to the same value in 3DSTATE_CLIP.
+  set in 3DSTATE_VS, 3DSTATE_DS or 3DSTATE_GS, whichever is last, and forced to the same value in 3DSTATE_CLIP.
+- **Tessellation** (`kPipeFeat2Tessellation`, Vulkan `tessellationShader`; Gfx12 only so far), `eu/tess.cc` and
+  `emit_tessellation()`:
+  - Patches are `_3DPRIM_PATCHLIST_n`. gpu-srv makes a control shader for draws without one, so HS and DS are always both on.
+  - **HS:** MULTI_PATCH dispatch, a thread per output vertex (Instance Count) for up to 8 patches, one a channel. Payload: g1
+    URB handles of the patches, the primitive ids if read, a GRF of vertex handles per input vertex, push constants. Inputs
+    are read from the URB through the handles. The program depends on the patch size and on the VUE of the vertex shader.
+  - **URB entry of a patch** (`PatchLayout`), in slots of 16 bytes: two with the levels, the values of the patch, then those of
+    each vertex, at most 32 KiB. The levels are in the reversed order of Gfx12 (`PatchHeaderLayout`): REVERSED for quads
+    and isolines, REVERSED_TRI_INSIDE_SEPARATE for triangles. The two outer levels of isolines change places, so the
+    program also depends on the domain.
+  - **Barrier:** a data port fence, which Mesa uses for outputs before Gfx12.5, then a barrier message to the gateway with the
+    barrier id of g0.2 and the number of threads.
+  - **DS:** SIMD8_SINGLE_PATCH, a domain point per channel: u, v, w in g1 to g3, g4 URB handles, push constants from g5. Patch
+    data is read through the handle in g0.0, the primitive id is g0.1. Outputs are a VUE as from a VS.
+  - **3DSTATE_TE** names the winding with v down, so counter-clockwise of the IR is `OUTPUT_TRI_CW`.
+  - The last of VS, DS and GS feeds stream output, the clipper and the fragment shader. `DerefBlockSize` is per polygon with
+    a GS and with fewer than 324 DS entries.
+  - Workarounds: 3DSTATE_HS precedes every `3DPRIMITIVE` (Wa_16011107343) because each draw has its full state; twice the
+    number of instances stays below the threads (Wa_1604578095).
+  - Limits: 32 vertices a patch, 32 vec4s per vertex and per patch, 1024 vec4s for a patch with all its vertices.
 - **Stencil views** (`kFmtCapTexture` of `kS8Uint`, GL_ARB_stencil_texturing; Gfx12 and Gfx6): the stencil byte is read
   as a channel of the packed linear texels, alpha of `R8G8B8A8_UINT` for Z24S8 and green of `R32G32_UINT` for Z32F S8X24
   (whose X24 bits are 0). The channel select moves it to red, and the border colour is the same in all channels.
@@ -735,6 +756,12 @@ Coverage:
   the software pipeline. `tmp/xe-cg-test/cs_test.cc` does the same with generated programs: ids, masks, atomics, barriers,
   every image format and target, spilling, random access orders.
 
+- **Tessellation:** `tmp/xe-cg-test/tess.inc` runs HS and DS programs, also those from SPIR-V, on the EU simulator and
+  compares URB entries with the interpreter; barriers stop the threads of a patch. `tmp/xe-test/tess3d.inc` checks the packets
+  of all domains, spacings, windings and patch sizes, the URB partition, constants, textures and samplers of both stages, a GS
+  and stream output behind the DS. The tessellator itself is not modelled: `gpu/core/util/test/run_tess.sh` compares the
+  software one with Mesa's.
+
 - **1 bpp text:** target, vertices and glyph words are read back from the submitted batch, the fragment shader runs in
   the IR interpreter, and every pixel is compared with the glyph bits.
 
@@ -790,6 +817,8 @@ tmp/xegen /home/ai/src/linux gpu/drivers/intel-xe/xe_tables.h
    - the gen12 A0 buffer workaround on DG1;
    - seamless cube filtering (`CUBE` + `OVERRIDE` as i965) compared with the software path;
    - the `SAMPLER_STATE` shadow function inversion and the result channels of shadow compares;
+   - `gl_PrimitiveID` in a fragment shader behind a DS without GS: the SBE override is programmed as in Mesa, which does not
+     say that the id is that of the patch;
    - the shader-side items listed in BUGS.md (MATH POW edge cases, PointCoord orientation, the FragCoord
      +0.5 offset, SEL with NaN).
 8. **Engine workarounds:** whether the gen12 indirect-context timestamp WA and the AUX-table invalidation
