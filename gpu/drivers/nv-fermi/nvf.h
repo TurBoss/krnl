@@ -25,7 +25,10 @@ inline constexpr uint64_t kVmBlBase = 0x2000000000ull; // block-linear color ali
 inline constexpr uint64_t kVmZ16Base = 0x4000000000ull;
 inline constexpr uint64_t kVmZ24Base = 0x6000000000ull;
 inline constexpr uint64_t kVmZ32FBase = 0x8000000000ull;
-inline constexpr uint32_t kKindPitch = 0x00, kKindZ16 = 0x01, kKindZ24S8 = 0x11, kKindZ32F = 0x7b, kKindBlColor = 0xfe;
+inline constexpr uint64_t kVmZ32S8Base = 0xa000000000ull;
+// storage kinds of envytools gf100_vm.xml (uncompressed)
+inline constexpr uint32_t kKindPitch = 0x00, kKindZ16 = 0x01, kKindZ24S8 = 0x11, kKindZ32F = 0x7b, kKindZ32S8 = 0xc3,
+                          kKindBlColor = 0xfe;
 
 inline constexpr uint64_t kUserdSize = 128 * 0x1000;
 
