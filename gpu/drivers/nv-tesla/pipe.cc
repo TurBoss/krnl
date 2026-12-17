@@ -107,8 +107,10 @@ struct PipeCtx {
     uint32_t fb_w = 0, fb_h = 0; // render area the viewport state was emitted for
     Words<target_words(P::kMaxTargets)> targets; // the target binding emitted last, current while valid
     Words<kMsWords> ms;                           // and the multisample state
-    // Bindings as emitted, current while valid (Mesa nv50 emits changed ones only); 0: unknown
+    // Bindings and vertex inputs as emitted, current while valid (Mesa nv50 emits changed ones only); 0: unknown
     uint32_t tsc_bound[kDrvStages][kHwUnits]{}, tic_bound[kDrvStages][kTicUnits]{};
+    uint32_t vtx[P::kMaxAttribs][7]{}; // VERTEX_ATTRIB_FORMAT, then VERTEX_ARRAY_FETCH and LIMIT or the constant
+    uint32_t vtx_known = 0;            // locations whose vtx words are in the hardware
     Prog* null_fs = nullptr; // bound when the state has no fragment shader (depth-only passes)
     Prog* clear_vp = nullptr; // position from attribute 0 (stencil clears with a partial write mask)
     Prog* blit_vp = nullptr;  // conversion blits (blit_3d)
@@ -1606,10 +1608,15 @@ bool emit_vertex(Device& d, Pb& pb, const P::State& st, const Prog& vp) {
         const P::Attrib* at = nullptr;
         for (uint32_t i = 0; i < st.nattrib; ++i)
             if (st.attrib[i].location == loc) at = &st.attrib[i];
+        uint32_t* const known = c.vtx[loc];
+        const bool same = c.vtx_known >> loc & 1;
         if (!at || !st.vb[at->slot].mem.size || none) {
-            pb.mthd(k3d, mVtxAttrib + loc * 4, kAttrConst);
-            pb.mthd(k3d, mVtxAttr4f + loc * 16, st.attrib_value[loc][0], st.attrib_value[loc][1],
-                    st.attrib_value[loc][2], st.attrib_value[loc][3]);
+            const uint32_t w[7] = {kAttrConst, st.attrib_value[loc][0], st.attrib_value[loc][1], st.attrib_value[loc][2],
+                                   st.attrib_value[loc][3], 0, 0};
+            if (same && !__builtin_memcmp(known, w, sizeof(w))) continue;
+            pb.mthd(k3d, mVtxAttrib + loc * 4, w[0]);
+            pb.mthd(k3d, mVtxAttr4f + loc * 16, w[1], w[2], w[3], w[4]);
+            __builtin_memcpy(known, w, sizeof(w)), c.vtx_known |= 1u << loc;
             continue;
         }
         const P::VertexBuffer& vb = st.vb[at->slot];
@@ -1617,14 +1624,18 @@ bool emit_vertex(Device& d, Pb& pb, const P::State& st, const Prog& vp) {
         bool bgra;
         if (!nv::g80::vtx_code(at->fmt, size, type, bgra)) return false;
         const uint64_t va = va_of(d, vb.mem.vram) + at->offset, end = va_of(d, vb.mem.vram) + vb.mem.size - 1;
-        pb.mthd(k3d, mVtxAttrib + loc * 4, size << 19 | (type | type << 3) << 25 | (bgra ? 0x80000000u : 0u) | loc);
-        pb.mthd(k3d, mVtxFetch + loc * 16, 0x20000000u | vb.stride, hi(va), lo(va), vb.divisor);
-        pb.mthd(k3d, mVtxLimit + loc * 8, hi(end), lo(end));
+        const uint32_t w[7] = {size << 19 | (type | type << 3) << 25 | (bgra ? 0x80000000u : 0u) | loc,
+                               0x20000000u | vb.stride, hi(va), lo(va), vb.divisor, hi(end), lo(end)};
         fetch |= 1u << loc;
         if (vb.divisor) inst |= 1u << loc;
+        if (same && !__builtin_memcmp(known, w, sizeof(w))) continue;
+        pb.mthd(k3d, mVtxAttrib + loc * 4, w[0]);
+        pb.mthd(k3d, mVtxFetch + loc * 16, w[1], w[2], w[3], w[4]);
+        pb.mthd(k3d, mVtxLimit + loc * 8, w[5], w[6]);
+        __builtin_memcpy(known, w, sizeof(w)), c.vtx_known |= 1u << loc;
     }
     for (uint32_t loc = 0; loc < P::kMaxAttribs; ++loc) {
-        if ((c.fetch_mask & ~fetch) >> loc & 1) pb.mthd(k3d, mVtxFetch + loc * 16, 0);
+        if ((c.fetch_mask & ~fetch) >> loc & 1) pb.mthd(k3d, mVtxFetch + loc * 16, 0), c.vtx_known &= ~(1u << loc);
         if ((c.inst_mask ^ inst) >> loc & 1) pb.mthd(k3d, mVtxPerInstance + loc * 4, inst >> loc & 1);
     }
     c.fetch_mask = fetch, c.inst_mask = inst;
@@ -1911,6 +1922,7 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
     if (!a.pipe_state) c.valid = false, c.fetch_mask |= a.fetch_mask;
     if (!c.valid) {
         __builtin_memset(c.tsc_bound, 0, sizeof(c.tsc_bound)), __builtin_memset(c.tic_bound, 0, sizeof(c.tic_bound));
+        c.vtx_known = 0;
     }
     if (!resident(d, progs[0]) || !resident(d, progs[1]) || (progs[2] && !resident(d, progs[2])))
         return no(d, "program larger than its code window");
