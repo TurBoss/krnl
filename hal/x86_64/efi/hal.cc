@@ -1367,6 +1367,7 @@ bool g_rdmsr_fixup_ok = false;
 uint32_t g_vtd_units = 0, g_vtd_stopped = 0, g_vtd_unreachable = 0;
 uint32_t g_dma_stopped[0x10000 / 32]; // a bit for each bus, slot and function of the devices that stop_firmware_dma() stopped
 bool g_boot_services_taken = false;
+const char* g_hidden_dma = nullptr; // why efi=take left the memory alone
 
 // Where the memory went that the kernel does not get.
 void report_efi_memory(hal::Report& r) {
@@ -1390,7 +1391,7 @@ void report_efi_memory(hal::Report& r) {
 void boot_report(void (*put)(const char* s, size_t len)) {
     hal::Report r{put};
     report_efi_memory(r);
-    if (g_boot_efi) r.s("[efi] boot services memory ").s(g_boot_services_taken ? "taken\n" : "left alone\n");
+    if (g_boot_efi) r.s("[efi] boot services memory ").s(g_boot_services_taken ? "taken" : "left alone").s(g_hidden_dma ? ", may not be able to stop " : "").s(g_hidden_dma ? g_hidden_dma : "").s("\n");
     for (uint32_t at = 0; at < 0x10000u; ++at) {
         if (!(g_dma_stopped[at / 32] >> at % 32 & 1u)) continue;
         const uint32_t id = pci_read32(static_cast<uint8_t>(at >> 8), (at >> 3) & 31u, at & 7u, 0x00);
@@ -1682,10 +1683,24 @@ bool stop_firmware_dma() {
     return any;
 }
 
+// A device in ACPI mode that could go on with DMA, or nullptr. Its registers are known only after running AML.
+const char* hidden_dma_device() {
+    const char* found = nullptr;
+    hal::acpi_each_table(g_acpi.rsdp, g_kernel_identity_limit, [&](uint64_t pa, uint64_t len) {
+        if (found) return;
+        if (pa >= g_kernel_identity_limit || len > g_kernel_identity_limit - pa) found = "devices of an ACPI table out of reach";
+        const auto* t = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(pa));
+        if (!found && (hal::acpi_detail::sig_eq(t, "DSDT") || hal::acpi_detail::sig_eq(t, "SSDT"))) found = hal::acpi_dma_id(t, static_cast<uint32_t>(len));
+    });
+    return found;
+}
+
 // The firmware's page tables, stack, GDT and IDT are in this memory, and the loop in which the other CPUs wait.
 void take_boot_services_memory() {
     if (!g_boot_efi || !hal::cmdline_has(g_cmdline, "efi=take")) return;
-    if (!g_lapic.active() || g_unreachable_cpus != 0 || g_vtd_unreachable != 0 || !stop_firmware_dma()) return;
+    if (!g_lapic.active() || g_unreachable_cpus != 0 || g_vtd_unreachable != 0) return;
+    g_hidden_dma = hidden_dma_device();
+    if (g_hidden_dma || !stop_firmware_dma()) return;
     init_secondary_cpus();
     hal::acpi_each_table(g_acpi.rsdp, g_kernel_identity_limit, keep_boot_services_range);
     if (g_gop_fb_phys != 0) keep_boot_services_range(g_gop_fb_phys, uint64_t{g_gop_fb_pitch} * g_gop_fb_h);

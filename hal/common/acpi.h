@@ -538,6 +538,30 @@ void acpi_each_table(uint64_t rsdp_pa, uint64_t max_phys, F&& f) {
     }
 }
 
+// Controllers that write memory on their own and that firmware may hide from PCI (ACPI mode): DMA engines of serial buses, SD hosts.
+inline constexpr char kAcpiDmaIds[][9] = {"INTL9C60", "80862286", "808622C0", "80864BB4", "80864BB5", "80864BB6",
+    "80860F14", "80860F16", "80865ACA", "80865ACC", "80865AD0", "INT33BB", "INT33C6", "INT3436", "INT344D", "PNP0D40", "AMDI0040", "AMDI0041"};
+
+// The first of these ids in a DSDT or SSDT, as a string or an EISA number, or nullptr. Whether the device is on takes AML to tell.
+inline const char* acpi_dma_id(const uint8_t* aml, uint32_t len) {
+    const auto digit = [](char c) { return static_cast<uint32_t>(c <= '9' ? c - '0' : c - 'A' + 10); };
+    const auto same = [](const uint8_t* p, const auto* want, uint32_t n) {
+        for (uint32_t i = 0; i < n; ++i) if (p[i] != static_cast<uint8_t>(want[i])) return false;
+        return true;
+    };
+    for (const char (&id)[9] : kAcpiDmaIds) {
+        const uint32_t n = id[7] ? 8u : 7u;
+        const uint32_t vendor = (id[0] & 31u) << 10 | (id[1] & 31u) << 5 | (id[2] & 31u);
+        const uint8_t eisa[4] = {static_cast<uint8_t>(vendor >> 8), static_cast<uint8_t>(vendor),
+                                 static_cast<uint8_t>(digit(id[3]) << 4 | digit(id[4])), static_cast<uint8_t>(digit(id[5]) << 4 | digit(id[6]))};
+        for (uint32_t at = 36; at + 5u <= len; ++at) {
+            if (aml[at] == 0x0Du && at + n + 2u <= len && same(aml + at + 1, id, n + 1u)) return id;
+            if (aml[at] == 0x0Cu && n == 7u && same(aml + at + 1, eisa, 4)) return id;
+        }
+    }
+    return nullptr;
+}
+
 // Parses ACPI RSDP -> XSDT/RSDT -> MADT/FADT/MCFG/HPET + DSDT AML into `out`.
 inline bool acpi_parse_tables(uint64_t rsdp_pa, uint64_t max_phys, AcpiInfo& out) {
     out = AcpiInfo{};

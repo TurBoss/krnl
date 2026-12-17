@@ -193,6 +193,12 @@ Firmware may leave devices running, such as a network card with its receive ring
 displays, and the log names them (`[efi] dma stopped: ...`). All of the memory is left alone when a device, a CPU or a
 VT-d unit may be out of reach, or without a local APIC.
 
+It is also left alone when the DSDT or an SSDT names a controller that writes memory and that firmware may take off the
+PCI bus (ACPI mode): the DMA engines of the serial buses and SD host controllers, `kAcpiDmaIds`. Where their registers
+are and whether they are on takes AML to tell, which runs much later, so the name is enough. The Surface Pro 3 is such a
+machine: the DMA engine INTL9C60 of its I2C controllers has `_STA` 0xF and is not on the PCI bus. The log then says
+`[efi] boot services memory left alone, may not be able to stop INTL9C60`. A MacBook Air 2011 names none.
+
 GRUB passes the option on: `chainloader /BOOTX64.EFI efi=take`.
 
 ## Remaining limits
