@@ -15,7 +15,7 @@ size_t gcn_settings_str(const GcnDev* d, char* buf, size_t p) {
         const char* key;
         bool on;
     } set[] = {{" upload_gpu=", d->upload_gpu}, {" ring_write=", d->ring_write}, {" tex_2d=", d->tex_2d},
-               {" fast_clear=", d->fast_clear}, {" hiz=", d->hiz}, {" dma_clear=", d->dma_clear}};
+               {" fast_clear=", d->fast_clear}, {" hiz=", d->hiz}, {" dma_clear=", d->dma_clear}, {" blit_draw=", d->blit_draw}};
     for (const auto& s : set) p = usr::append_str(buf, p, s.key), buf[p++] = s.on ? '1' : '0';
     return p;
 }
@@ -4906,7 +4906,7 @@ QueryState query_result_hook(FbDev* self, P::Query* hq, bool wait, uint64_t& val
 } // namespace
 
 // Debug settings of /dev/fb0/ctl "set <key> <value>": scratch_waves (cap, 0 = computed), scratch_even, sync, tex_2d,
-// tex_nobc, cpu_flip, novsync, upload_gpu, ring_write, fast_clear, hiz, dma_clear, trace
+// tex_nobc, cpu_flip, novsync, upload_gpu, ring_write, fast_clear, hiz, dma_clear, blit_draw, trace
 bool hw_set_hook(FbDev* self, const char* key, size_t len, uint32_t v) {
     GcnDev* d = gcn_dev(self);
     auto is = [&](const char* k) {
@@ -4930,6 +4930,7 @@ bool hw_set_hook(FbDev* self, const char* key, size_t len, uint32_t v) {
     }
     if (is("hiz")) return d->hiz = v != 0u, true; // for depth BOs sized afterwards
     if (is("dma_clear")) return d->dma_clear = v != 0u, true;
+    if (is("blit_draw")) return d->blit_draw = v != 0u, true;
     if (is("trace")) {
         d->dbg_trace = v != 0u, d->trace_copies = v == 2u, d->trace_next = 0u, d->trace_parsed = d->ring_wptr, d->trace_ops.clear(), d->trace_vb.clear();
         return true;
@@ -5001,5 +5002,34 @@ bool gcn_track_add(GcnDev* d, uint64_t lo, uint64_t hi, bool write) {
 void gcn_track_done(GcnDev* d, bool ok) {
     d->untracked = !ok;
     d->tracked_work = d->ring_work;
+}
+} // namespace fb::gcn
+
+namespace fb::gcn {
+// 2D copies of 32-bit pixels as a blit draw (the CB copies faster than CP DMA, which also stalls the CP): large
+// rectangles between distinct, aligned surfaces at a pitch the CB takes; false leaves the copy to CP DMA
+bool gcn_blit_2d_draw(GcnDev* d, uint32_t dst_off, uint32_t src_off, uint32_t pitch_px, uint32_t dx, uint32_t dy,
+                      uint32_t sx, uint32_t sy, uint32_t w, uint32_t h) {
+    constexpr uint32_t kMinPixels = 16384u;
+    if (!d->ring_ready || !d->pipeline_inited || uint64_t{w} * h < kMinPixels || ((dst_off | src_off) & 255u) || pitch_px % 16u ||
+        pitch_px > 16384u || dx + w > pitch_px || sx + w > pitch_px || dy + h > 16384u || sy + h > 16384u)
+        return false;
+    const uint64_t pb = uint64_t{pitch_px} * 4u;
+    const uint64_t d0 = dst_off + uint64_t{dy} * pb, d1 = dst_off + uint64_t{dy + h} * pb;
+    const uint64_t s0 = src_off + uint64_t{sy} * pb, s1 = src_off + uint64_t{sy + h} * pb;
+    if (d0 < s1 && s0 < d1) return false;
+    auto surf = [&](uint32_t off, uint32_t rows) {
+        P::Surface s;
+        s.fmt = P::PipeFmt::kB8G8R8A8Unorm, s.width = pitch_px, s.height = rows, s.pitch = static_cast<uint32_t>(pb);
+        s.mem = {off, pb * rows};
+        return s;
+    };
+    const P::Surface ds = surf(dst_off, dy + h), ss = surf(src_off, sy + h);
+    if (!gcn_mem_gpu(d, ds.mem.vram, ds.mem.size) || !gcn_mem_gpu(d, ss.mem.vram, ss.mem.size)) return false;
+    uint32_t val = 0u;
+    if (blit_draw_refusal(ds, ss, val)) return false;
+    if (!blit_draw(d, ds, {dx, dy, w, h}, ss, {sx, sy, w, h}, abi::PipeFilter::kNearest, false, false)) return false;
+    gcn_pipe_flush_rt(d); // complete in memory as the CP DMA copy (scanout, CPU)
+    return true;
 }
 } // namespace fb::gcn
