@@ -333,6 +333,7 @@ void glPatchParameterfv(GLenum pname, const GLfloat *values);
 #define GL_REPEAT                     0x2901u
 #define GL_CLAMP_TO_EDGE              0x812Fu
 #define GL_MIRRORED_REPEAT            0x8370u
+#define GL_MIRROR_CLAMP_TO_EDGE       0x8743u
 #define GL_TEXTURE_ENV                0x2300u
 #define GL_TEXTURE_ENV_MODE           0x2200u
 #define GL_TEXTURE_ENV_COLOR          0x2201u

@@ -98,6 +98,7 @@ void caps_hook(FbDev* self, abi::PipeCaps& c) {
                  abi::kPipeFeatDepthFloat | abi::kPipeFeatSrgb | abi::kPipeFeatFmtWide |
                  abi::kPipeFeatTexRgtc | abi::kPipeFeatCubeFaces | abi::kPipeFeatTexOffset | abi::kPipeFeatDualSrc;
     if (hw.samples > 1) c.features |= abi::kPipeFeatTexMs;
+    c.features2 |= abi::kPipeFeat2MirrorClamp;
     if (hw.sample_shading) c.features2 |= abi::kPipeFeat2SampleShading;
     if (hw.bptc) c.features2 |= abi::kPipeFeat2TexBptc;
     if (hw.multi_viewport) c.features2 |= abi::kPipeFeat2MultiViewport | abi::kPipeFeat2VertexLayer;

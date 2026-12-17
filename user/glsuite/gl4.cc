@@ -247,6 +247,36 @@ void cube_arrays() {
     glDeleteTextures(2, t), glDeleteProgram(p);
 }
 
+// One mirrored copy at each side, then the edge; from texture parameters and from a sampler object
+void mirror_clamp() {
+    GLuint t, s;
+    GLfloat texel[3][5][5][4];
+    for (int i = 0; i < 75; ++i) {
+        GLfloat* const v = texel[i / 25][i / 5 % 5][i % 5];
+        v[0] = static_cast<GLfloat>(i % 5 + 1) / 8, v[1] = static_cast<GLfloat>(i / 5 % 5 + 1) / 8, v[2] = static_cast<GLfloat>(i / 25 + 1) / 8, v[3] = 1;
+    }
+    const auto at = [](int x) { return x < 8 ? 7 - x : x - 8; };
+    const auto edge = [](int x, int n) { return static_cast<float>((x < n ? x : n - 1) + 1) / 8; };
+    glGenTextures(1, &t), glBindTexture(GL_TEXTURE_3D, t), glTexImage3D(GL_TEXTURE_3D, 0, GL_RGBA16F, 5, 5, 3, 0, GL_RGBA, GL_FLOAT, texel), nearest(GL_TEXTURE_3D);
+    glGenSamplers(1, &s), glSamplerParameteri(s, GL_TEXTURE_MIN_FILTER, GL_NEAREST), glSamplerParameteri(s, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    // Two pixels for a texel, texels -8 to 7 of a row and of a column; the slice follows the row
+    const GLuint p = program(kVs, "#version 130\nuniform sampler3D t; out vec4 o; void main() { vec2 c = floor(gl_FragCoord.xy / 2) - 7.5; o = texture(t, vec3(c / 5, c.x / 3)); }");
+    static constexpr GLenum kWraps[3] = {GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T, GL_TEXTURE_WRAP_R};
+    for (int k = 0; k < 2; ++k) {
+        for (const GLenum w : kWraps) {
+            GLint v = 0;
+            if (k) glSamplerParameteri(s, w, GL_MIRROR_CLAMP_TO_EDGE), glGetSamplerParameteriv(s, w, &v);
+            else glTexParameteri(GL_TEXTURE_3D, w, GL_MIRROR_CLAMP_TO_EDGE), glGetTexParameteriv(GL_TEXTURE_3D, w, &v);
+            g_ok = g_ok && v == GL_MIRROR_CLAMP_TO_EDGE;
+        }
+        for (int i = 0; k && i < 3; ++i) glTexParameteri(GL_TEXTURE_3D, kWraps[i], GL_REPEAT);
+        glBindSampler(0, k ? s : 0), glUseProgram(p), clear(), draw(), read();
+        for (int y = 0; y < kN; y += 3)
+            for (int x = 0; x < kN; x += 3) expect(x, y, edge(at(x / 2), 5), edge(at(y / 2), 5), edge(at(x / 2), 3));
+    }
+    glBindSampler(0, 0), glDeleteSamplers(1, &s), glDeleteTextures(1, &t), glDeleteProgram(p);
+}
+
 // A quarter for each instance: in front of all planes, behind one, behind two in part only, and clipped in the middle
 void cull_distances() {
     const char* vs = "#version 150\n#extension GL_ARB_cull_distance : require\nout gl_PerVertex { vec4 gl_Position; float gl_ClipDistance[1]; float gl_CullDistance[3]; }; out vec3 vc;\n"
@@ -537,6 +567,7 @@ void gl4_tests(void (*check)(const char* name, bool ok), bool (*skip)(const char
     run("GL_ARB_transform_feedback2", feedback);
     run("GL_ARB_texture_cube_map_array", cube_arrays);
     run("GL_ARB_cull_distance", cull_distances);
+    run("GL_ARB_texture_mirror_clamp_to_edge", mirror_clamp);
     run("GL_ARB_sample_shading", [&] { sample_shading(fb); });
     run("GL_ARB_viewport_array", [&] { viewports(fb); });
     run("GL_AMD_vertex_shader_viewport_index", [&] { vertex_layers(fb); });

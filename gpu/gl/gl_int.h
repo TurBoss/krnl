@@ -1768,6 +1768,7 @@ bool fixed_env_ok(GLenum pname, GLenum e);    // texture environment modes and c
 bool fixed_factor_ok(GLenum f, bool dst);
 bool fixed_equation_ok(GLenum e);
 bool fixed_wrap_ok(GLenum w);
+bool mirror_clamp_ok(); // GL_ARB_texture_mirror_clamp_to_edge
 bool fixed_target_ok(uint32_t k);             // texture target index
 bool fixed_image_ok(uint32_t k, GLenum base, uint32_t w, uint32_t h); // texture image of a base format
 bool s3tc_ok();                               // S3TC images, decoded where a programmable device does not sample them

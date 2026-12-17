@@ -11,6 +11,7 @@ namespace {
 
 bool wrap_ok(GLenum w) {
     if (enum_removed(w)) return false;
+    if (w == GL_MIRROR_CLAMP_TO_EDGE) return mirror_clamp_ok();
     return (w == GL_CLAMP || w == GL_CLAMP_TO_EDGE || w == GL_REPEAT || w == GL_CLAMP_TO_BORDER || w == GL_MIRRORED_REPEAT) &&
            fixed_wrap_ok(w);
 }

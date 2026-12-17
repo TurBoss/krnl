@@ -519,6 +519,7 @@ constexpr uint32_t kPipeFeat2Tessellation = 1u << 6; // control and evaluation s
 // Stores and atomics on storage buffers and images, MemBar; without the bit the stage only reads them
 constexpr uint32_t kPipeFeat2FragmentStores = 1u << 7; // fragment shaders, with Module::early_depth deciding their tests
 constexpr uint32_t kPipeFeat2VertexStores = 1u << 8;   // vertex, control, evaluation and geometry shaders
+constexpr uint32_t kPipeFeat2MirrorClamp = 1u << 11; // PipeWrap::kMirrorClampToEdge; 9 and 10 are taken
 
 // Limits of the executing backend; 0 = no fixed limit. Point size and line width are f32 bits.
 struct PipeCaps {
