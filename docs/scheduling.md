@@ -64,6 +64,17 @@ A shared line stays masked until every driver the interrupt has woken has taken
 notice of it, for two ticks at most. If the first one opened it, the device of the
 next would raise it again and again before that driver gets to run.
 
+MSI and MSI-X bypass the interrupt controller's mask, so the kernel masks them at the
+function: with the MSI mask bit, the MSI-X vector control bit, or by clearing MSI
+Enable when the function has no mask bits (then the claimants are woken once on
+reopening, since interrupts in between are lost). An MSI source stays masked from the
+boot until a driver claims it and again once its last claimant is gone. 32 interrupts
+in a row while every claimant still has one pending hold the source like a shared
+line: masked, opened again by its drivers or after two ticks, logged once as
+`[kern] irq 272 (00:05.0): MSI fires without its driver looking, now opened every 20 ms only`.
+Drivers that service their device reset the count, so busy disks and network cards
+are not limited.
+
 The HAL has to acknowledge the interrupt **before** it calls `on_irq()`, because the
 call may return in another task, and has to load the frame of the current task
 afterwards.
