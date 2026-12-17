@@ -198,6 +198,11 @@ uint64_t ms_tex_size(const Device& d, const P::Texture& t) {
         return 0; // the surface state counts slices
     // Copies see the texels of all samples as one surface. The sampler and targets take formats of 64 bits (isl_format.c).
     if (hw.ms_blocks && (P::fmt_info(t.fmt).bytes > 8 || t.width * 2 > hw.max_dim || t.height * 2 + 4 > hw.max_dim)) return 0;
+    const uint64_t end = ms_plane_bytes(d, t), hiz = color || hw.zs_combined || !end ? 0 : hiz_size(d, t);
+    return hiz ? hiz_start(end) + hiz : end;
+}
+
+uint64_t ms_plane_bytes(const Device& d, const P::Texture& t) {
     return texture_bytes(d, t.fmt, t.width, t.height, t.depth, t.samples);
 }
 

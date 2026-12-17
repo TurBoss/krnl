@@ -34,7 +34,7 @@ HizShape hiz_shape(const P::Texture& t) {
 } // namespace
 
 uint64_t hiz_size(const Device&, const P::Texture& t) {
-    if (t.target == abi::PipeTexTarget::k3D) return 0;
+    if (t.target == abi::PipeTexTarget::k3D || t.samples > 1) return 0;
     const HizShape s = hiz_shape(t);
     return uint64_t{s.pitch} * 32 * ((uint64_t{s.rows} * layer_count(t) + 15) / 16);
 }

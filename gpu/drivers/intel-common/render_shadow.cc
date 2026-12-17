@@ -316,10 +316,10 @@ bool tex_supported(Device& d, const P::Texture& t) {
 bool zs_target(Device& d, const P::Surface& zs, ShadowKind kind, bool write, bool discard, HwSurf& out) {
     Render& r = *d.r3d;
     Aspect a;
-    if (zs.samples > 1) return ms_target(d, zs, kind, out);
-    if (is_native(zs))
-        return (kind != ShadowKind::kDepth || hiz_access(d, native_texture(zs), zs.level, 1, zs.layer, zs.layers, write, discard)) &&
-               native_surface(d, zs, kind, out);
+    const bool ms = zs.samples > 1;
+    if (ms || is_native(zs))
+        return (kind != ShadowKind::kDepth || hiz_access(d, native_texture(zs), ms ? 0 : zs.level, 1, zs.layer, zs.layers, write, discard)) &&
+               (ms ? ms_target(d, zs, kind, out) : native_surface(d, zs, kind, out));
     if (!target_aspect(d, zs.fmt, kind, a)) return false;
     if (hw_caps(d).zs_combined) kind = ShadowKind::kDepth;
     Shadow* s = find(d, zs.mem.vram, kind);
@@ -401,7 +401,23 @@ bool depth_clear(Device& d, const P::Surface& zs, const P::Rect& r, bool depth, 
     const bool full = !r.x && !r.y && r.w >= zs.width && r.h >= zs.height;
     HwSurf t;
     bool sten = smask && has_stencil(zs);
-    if (sten && (is_native(zs) || zs.samples > 1)) stencil_wrote(d, zs.mem);
+    const bool own = is_native(zs) || zs.samples > 1;
+    if (sten && own) stencil_wrote(d, zs.mem);
+    if (depth && full && own) {
+        const bool both = sten && smask == 0xff;
+        if (hiz_clear(d, zs, z, both ? &sval : nullptr)) depth = false, sten = sten && !both;
+    }
+    // A part of the image is drawn, so that the hierarchical depth stays current
+    if (depth && own && hiz_draw(d, zs, t) && t.hiz.bound()) {
+        HwSurf st;
+        if (sten && !zs_target(d, zs, ShadowKind::kStencil, true, false, st)) return false;
+        hiz_wrote(d, zs); // before the draws: a later layer may fail
+        for (uint32_t l = 0; l < zs.layers; ++l) {
+            const HwSurf tl = layer_of(t, l), sl = sten ? layer_of(st, l) : HwSurf{};
+            if (!rect_clear_zs(d, &tl, z, sten ? &sl : nullptr, smask, sval, r)) return false;
+        }
+        return true;
+    }
     if (zs.samples > 1) {
         HwSurf st;
         if ((depth && !zs_target(d, zs, ShadowKind::kDepth, true, full, t)) ||
@@ -410,21 +426,6 @@ bool depth_clear(Device& d, const P::Surface& zs, const P::Rect& r, bool depth, 
         for (uint32_t l = 0; l < zs.layers; ++l) {
             const HwSurf tl = layer_of(t, l), sl = layer_of(st, l);
             if (!rect_clear_zs(d, depth ? &tl : nullptr, z, sten ? &sl : nullptr, smask, sval, r)) return false;
-        }
-        return true;
-    }
-    if (depth && full && is_native(zs)) {
-        const bool both = sten && smask == 0xff;
-        if (hiz_clear(d, zs, z, both ? &sval : nullptr)) depth = false, sten = sten && !both;
-    }
-    // A part of the image is drawn, so that the hierarchical depth stays current
-    if (depth && is_native(zs) && native_surface(d, zs, ShadowKind::kDepth, t) && hiz_draw(d, zs, t) && t.hiz.bound()) {
-        HwSurf st;
-        if (sten && !zs_target(d, zs, ShadowKind::kStencil, true, false, st)) return false;
-        hiz_wrote(d, zs); // before the draws: a later layer may fail
-        for (uint32_t l = 0; l < zs.layers; ++l) {
-            const HwSurf tl = layer_of(t, l), sl = sten ? layer_of(st, l) : HwSurf{};
-            if (!rect_clear_zs(d, &tl, z, sten ? &sl : nullptr, smask, sval, r)) return false;
         }
         return true;
     }
@@ -525,7 +526,8 @@ bool tex_surface(Device& d, const P::Texture& t, HwSurf& out) {
     }
     const bool copy = kStencilW && t.stencil && stencil_apart(d, t);
     if (t.samples > 1)
-        return out.depth = P::view_layers(t), out.layer = t.first_layer, copy ? r8_surface(d, t, out) : ms_tex_surface(d, t, out);
+        return out.depth = P::view_layers(t), out.layer = t.first_layer, copy ? r8_surface(d, t, out) :
+               (t.stencil || hiz_access(d, t, 0, 1, t.first_layer, out.depth, false, false)) && ms_tex_surface(d, t, out);
     const bool is3d = t.target == abi::PipeTexTarget::k3D;
     out.depth = P::view_layers(t) ? P::view_layers(t) : 1;
     out.layer = is3d ? 0 : t.first_layer;
