@@ -690,6 +690,13 @@ without them returns `QueryState::kLost` for a query; its clients then see "unkn
 - `gpu/gpu-srv/test/run_work_log.sh`: who is told what after a reset, when there is one, and who is refused.
 - `gpu/gpu-srv/test/run_lost.sh`: a driver that loses its ring mid-work, also withdrawing its hooks: what is refused,
   what goes on, and opens before and after the new ring.
+- `srv_close` (not in the repository, `tmp/srv-close-test/build.sh`): `main.cc` on the nv-tesla simulator (G86, DMA
+  staging) closes a client that streams textures, draws and copies while the channel is held or lags behind. Checks that
+  VRAM, `hw_sys_take` ranges and shaders go only after the GPU ran their fence, that released ranges stay unwritten, that
+  the server unmaps the client's SHM at once while no page of it is reachable by the GPU, and that another client and the
+  channel go on. nv-tesla has no `hw_sys_take`: the harness hands out VRAM outside the server's heap in its place. The
+  simulator executes 2D, M2MF and clears, not draws, so pixels are checked through copies. nv-tesla has no `hw_rest`
+  either, so the server reaps retired memory and shaders with the next allocation or shader, not when it goes idle.
 - `gpu/gpu-srv/test/run_file.sh`: two opens of one process, forks that close first or last, handles of another open,
   guilty resets over two opens, the screen until the last open.
 - `vklost` (`user/vklost/main.cc`): an endless draw on real hardware with two other processes (`vklost busy` while
