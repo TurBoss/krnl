@@ -34,7 +34,7 @@ enum class OpKind { kLoad, kStore, kFill };
 // for clears. Slots 0 and 1 are the linear and tiled surfaces, 2 and 3
 // the per-axis contributions to DepthLayout::offset. They include the
 // 64 KiB tile numbers, which add, and intra-tile bits, which XOR.
-inline bool build(gpu::shader::Module& m, OpKind kind, bool packed) {
+inline bool build(gpu::shader::Module& m, OpKind kind, bool packed, bool wide = false) {
     using namespace gpu::shader;
     const bool fill = kind == OpKind::kFill, store = kind == OpKind::kStore;
     m.stage = Stage::kCompute;
@@ -59,7 +59,7 @@ inline bool build(gpu::shader::Module& m, OpKind kind, bool packed) {
         m.emit(Op::kAnd, reg(col), rsrc(col), rsrc(tmp));
     }
     m.emit(Op::kIf, {}, rsrc(col));
-    m.emit(Op::kShl, reg(col), x, imm(2));
+    m.emit(Op::kShl, reg(col), x, imm(wide ? 3u : 2u));
     m.emit(Op::kIMul, reg(linear), y, param(1));
     m.emit(Op::kIAdd, reg(linear), rsrc(linear), rsrc(col));
     Dst dst{};
@@ -72,6 +72,7 @@ inline bool build(gpu::shader::Module& m, OpKind kind, bool packed) {
         m.emit(Op::kStG, dst, rsrc(linear), rsrc(value));
     } else {
         const auto tiled = m.temp(), row = m.temp();
+        if (wide) m.emit(Op::kShl, reg(col), x, imm(2));
         m.emit(Op::kShl, reg(row), y, imm(2));
         m.emit(Op::kLdG, reg(col), rsrc(col)).unit = 2;
         m.emit(Op::kLdG, reg(row), rsrc(row)).unit = 3;

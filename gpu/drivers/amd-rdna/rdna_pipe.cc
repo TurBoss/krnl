@@ -256,22 +256,24 @@ bool smoke(Device& d) {
 // the exposed VRAM heap. Never put a CPU address into a GPU descriptor.
 bool linear_depth(Device& d, const P::Surface& zs, Range& out) {
     const uint64_t begin = reinterpret_cast<uintptr_t>(d.base.pixels);
+    const bool wide = zs.fmt == abi::PipeFmt::kZ32FloatS8X24Uint;
+    const uint32_t bpp = wide ? 8u : 4u;
     if (!d.queue.ready || !d.vram || begin < d.vram || zs.mem.vram < begin || (zs.mem.vram & 3u) ||
         !zs.width || !zs.height || zs.width > 16384 || zs.height > 16384 || zs.samples != 1 ||
-        zs.layers != 1 || zs.tiling || zs.driver_zs || zs.pitch < zs.width * 4u || (zs.pitch & 3u) ||
-        (zs.fmt != abi::PipeFmt::kZ24UnormS8Uint && zs.fmt != abi::PipeFmt::kZ32Float)) return false;
+        zs.layers != 1 || zs.tiling || zs.driver_zs || zs.pitch < zs.width * bpp || (zs.pitch & 3u) ||
+        (zs.fmt != abi::PipeFmt::kZ24UnormS8Uint && zs.fmt != abi::PipeFmt::kZ32Float && !wide)) return false;
     const uint64_t off = zs.mem.vram - begin, absolute = zs.mem.vram - d.vram;
-    const uint64_t bytes = (zs.height - 1ull) * zs.pitch + 4ull * zs.width;
+    const uint64_t bytes = (zs.height - 1ull) * zs.pitch + uint64_t{bpp} * zs.width;
     if (off >= d.base.vram_bytes || bytes > d.base.vram_bytes - off || bytes > zs.mem.size ||
         absolute >= d.bytes || bytes > d.bytes - absolute) return false;
     out = {0, static_cast<uint32_t>(bytes), static_cast<uint32_t>(absolute), false, true};
     return true;
 }
 
-bool depth_program(Device& d, ComputeShader& cs, depth::OpKind kind, bool packed) {
+bool depth_program(Device& d, ComputeShader& cs, depth::OpKind kind, bool packed, bool wide = false) {
     if (!cs.code.empty()) return true;
     S::Module ir;
-    return depth::build(ir, kind, packed) && compile_compute(d.isa, ir, cs);
+    return depth::build(ir, kind, packed, wide) && compile_compute(d.isa, ir, cs);
 }
 } // namespace
 
@@ -283,8 +285,10 @@ bool depth_convert(Device& d, const P::Surface& zs, uint32_t tiled_offset,
         uint64_t{tiled_offset} + layout.bytes > uint64_t{d.render} + d.render_bytes) return false;
     l.ranges[1] = {0, layout.bytes, tiled_offset, false, true};
     const bool packed = zs.fmt == abi::PipeFmt::kZ24UnormS8Uint;
-    auto& cs = store ? d.depth_store[packed] : d.depth_load[packed];
-    if (!depth_program(d, cs, store ? depth::OpKind::kStore : depth::OpKind::kLoad, packed)) return false;
+    const bool wide = zs.fmt == abi::PipeFmt::kZ32FloatS8X24Uint;
+    const uint32_t idx = packed ? 1u : wide ? 2u : 0u;
+    auto& cs = store ? d.depth_store[idx] : d.depth_load[idx];
+    if (!depth_program(d, cs, store ? depth::OpKind::kStore : depth::OpKind::kLoad, packed, wide)) return false;
     const uint32_t params[] = {abi::cpu_to_le32(zs.width), abi::cpu_to_le32(zs.pitch), abi::cpu_to_le32(zs.height), 0};
     gpu::Vec<uint32_t> lut;
     if (!lut.resize(zs.width + zs.height)) return false;
@@ -302,7 +306,7 @@ bool depth_convert(Device& d, const P::Surface& zs, uint32_t tiled_offset,
 
 bool depth_fill(Device& d, const P::Surface& zs, uint32_t value, uint32_t mask) {
     Layout l;
-    if (!linear_depth(d, zs, l.ranges[0])) return false;
+    if (zs.fmt == abi::PipeFmt::kZ32FloatS8X24Uint || !linear_depth(d, zs, l.ranges[0])) return false;
     if (!mask) return true;
     auto& cs = d.depth_mask;
     const uint32_t params[] = {abi::cpu_to_le32(zs.width), abi::cpu_to_le32(zs.pitch),

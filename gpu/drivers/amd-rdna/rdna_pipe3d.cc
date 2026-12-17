@@ -240,7 +240,7 @@ const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& 
     pl.depth = st.zs.valid() && (st.ds.depth_test || st.ds.bounds);
     if (pl.depth) {
         const auto& z = st.zs;
-        if (z.fmt != F::kZ24UnormS8Uint && z.fmt != F::kZ32Float) return "depth format";
+        if (z.fmt != F::kZ24UnormS8Uint && z.fmt != F::kZ32Float && z.fmt != F::kZ32FloatS8X24Uint) return "depth format";
         if (z.tiling || z.driver_zs || !z.pitch || z.layers != 1 || !in_vram(d, z.mem)) return "depth layout";
         if (!pl.ntargets) pl.width = z.width, pl.height = z.height;
         if (z.width != pl.width || z.height != pl.height) return "depth size";
@@ -627,7 +627,9 @@ bool clear(FbDev* self, P::State& st, const P::Clear& op) {
     const auto& z = st.zs;
     const bool depth = (op.mask & abi::kPipeClearDepth) && (all || st.ds.depth_write) && z.valid();
     const uint32_t stencil = op.mask & abi::kPipeClearStencil && z.valid() ? (all ? 255u : st.ds.front.writemask) : 0;
-    if ((depth || stencil) && (st.scissor_en || (z.fmt != F::kZ24UnormS8Uint && z.fmt != F::kZ32Float) ||
+    const bool zok = z.fmt == F::kZ24UnormS8Uint || z.fmt == F::kZ32Float ||
+                     (z.fmt == F::kZ32FloatS8X24Uint && !stencil);
+    if ((depth || stencil) && (st.scissor_en || !zok ||
                                z.tiling || z.driver_zs || !z.pitch || z.layers != 1 || !in_vram(d, z.mem))) {
         self->pipe_reason = st.scissor_en ? "scissored clear" : "depth clear";
         return false;
@@ -675,6 +677,112 @@ bool clear(FbDev* self, P::State& st, const P::Clear& op) {
         }
     }
     ++d.hw_clears;
+    return true;
+}
+
+bool pipe_blit(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::Surface& src, const P::Rect& sr,
+               abi::PipeFilter filter, bool mirror_x, bool mirror_y) {
+    auto& d = *reinterpret_cast<Device*>(self);
+    if (!dr.w || !dr.h || !sr.w || !sr.h) return true;
+    if (dst.samples != 1 || src.samples != 1 || dst.tiling || src.tiling || dst.driver_zs || src.driver_zs ||
+        !dst.pitch || !src.pitch || dst.layers != 1 || src.layers != 1 ||
+        !in_vram(d, dst.mem) || !in_vram(d, src.mem)) {
+        self->pipe_reason = "blit layout";
+        return false;
+    }
+    const uint64_t s0 = src.mem.vram, s1 = s0 + src.mem.size, d0 = dst.mem.vram, d1 = d0 + dst.mem.size;
+    if (s0 < d1 && d0 < s1) {
+        self->pipe_reason = "overlapping blit";
+        return false;
+    }
+    overlap_resolve(d, src.mem.vram, src.mem.size);
+    overlap_resolve(d, dst.mem.vram, dst.mem.size);
+    const P::FmtInfo& df = P::fmt_info(dst.fmt);
+    // Fast path: unscaled, unmirrored, same-format 1/2/4-byte copy via MEC compute.
+    if (dst.fmt == src.fmt && dr.w == sr.w && dr.h == sr.h && !mirror_x && !mirror_y && self->hw_copy_area &&
+        (df.bytes == 1 || df.bytes == 2 || df.bytes == 4) &&
+        !((uint64_t{dr.x} * df.bytes) & 3u) && !((uint64_t{sr.x} * df.bytes) & 3u) &&
+        !((uint64_t{dr.w} * df.bytes) & 3u)) {
+        if (self->hw_copy_area(self, Area{dst.mem.vram, dst.pitch, dr.x, dr.y},
+                               Area{src.mem.vram, src.pitch, sr.x, sr.y}, dr.w, dr.h, df.bytes)) {
+            ++d.hw_blits;
+            return true;
+        }
+    }
+    // General 3D textured-quad blit for scaling, mirroring, filtering, and color format conversion.
+    const FormatInfo* dfi = nullptr;
+    if (!d.gfx.ready || d.texture.vs.empty() || d.texture.ps.empty() ||
+        !target_format(dst.fmt, dfi) || P::fmt_is_integer(dst.fmt) || P::fmt_is_integer(src.fmt) ||
+        df.kind == P::kDepth || P::fmt_info(src.fmt).kind == P::kDepth ||
+        (dst.pitch & 255) || (vram_mc(d, dst.mem.vram) & 255) ||
+        dst.width > 16384 || dst.height > 16384 ||
+        uint64_t{dst.pitch} * (dst.height - 1) + uint64_t{dst.width} * df.bytes > dst.mem.size) {
+        self->pipe_reason = "blit format";
+        return false;
+    }
+    P::TexBinding tb{};
+    tb.tex.mem = src.mem, tb.tex.fmt = src.fmt, tb.tex.target = abi::PipeTexTarget::k2D;
+    tb.tex.width = src.width, tb.tex.height = src.height, tb.tex.depth = 1, tb.tex.levels = 1, tb.tex.samples = 1;
+    tb.tex.pitch = src.pitch;
+    for (uint8_t c = 0; c < 4; ++c) tb.tex.swizzle[c] = c;
+    tb.samp.wrap[0] = tb.samp.wrap[1] = tb.samp.wrap[2] = abi::PipeWrap::kClampToEdge;
+    tb.samp.min = tb.samp.mag = filter, tb.samp.mip = abi::PipeMipFilter::kNone;
+    ImageView iv;
+    uint32_t samp[4];
+    const char* why = nullptr;
+    if (!image_descriptor(d.isa, tb.tex, vram_mc(d, src.mem.vram), iv, why) ||
+        !sampler_descriptor(d.isa, tb, samp, why)) {
+        self->pipe_reason = why ? why : "blit source";
+        return false;
+    }
+    if (!upload(d, d.texture.vs, d.blit_vs_mc, d.blit_vs_gen) ||
+        !upload(d, d.texture.ps, d.blit_ps_mc, d.blit_ps_gen) || d.blit_vs_gen != d.code_gen) {
+        if (!upload(d, d.texture.vs, d.blit_vs_mc, d.blit_vs_gen) ||
+            !upload(d, d.texture.ps, d.blit_ps_mc, d.blit_ps_gen)) {
+            self->pipe_reason = "blit shader";
+            return false;
+        }
+    }
+    Frame f{d};
+    f.used = (depth_reserve(d) + 65535u) & ~65535u;
+    uint64_t v_mc = 0;
+    uint8_t* vp = f.alloc(6u * 32u, v_mc, 256);
+    if (!vp) {
+        self->pipe_reason = "blit memory";
+        return false;
+    }
+    const float x0 = static_cast<float>(dr.x), y0 = static_cast<float>(dr.y);
+    const float x1 = static_cast<float>(dr.x + dr.w), y1 = static_cast<float>(dr.y + dr.h);
+    const float iw = 1.0f / static_cast<float>(src.width), ih = 1.0f / static_cast<float>(src.height);
+    float u0 = static_cast<float>(sr.x) * iw, u1 = static_cast<float>(sr.x + sr.w) * iw;
+    float v0 = static_cast<float>(sr.y) * ih, v1 = static_cast<float>(sr.y + sr.h) * ih;
+    if (mirror_x) { const float t = u0; u0 = u1; u1 = t; }
+    if (mirror_y) { const float t = v0; v0 = v1; v1 = t; }
+    const float verts[6][8] = {
+        {x0, y0, 0, 1, u0, v0, 0, 0}, {x1, y0, 0, 1, u1, v0, 0, 0}, {x1, y1, 0, 1, u1, v1, 0, 0},
+        {x0, y0, 0, 1, u0, v0, 0, 0}, {x1, y1, 0, 1, u1, v1, 0, 0}, {x0, y1, 0, 1, u0, v1, 0, 0},
+    };
+    __builtin_memcpy(vp, verts, sizeof verts);
+    DrawState s{.isa = d.isa, .attr_ring = d.attr_ring ? d.mc + d.attr_ring : 0};
+    s.width = dst.width, s.height = dst.height;
+    s.x0 = dr.x, s.y0 = dr.y, s.x1 = dr.x + dr.w, s.y1 = dr.y + dr.h;
+    s.vs = d.blit_vs_mc, s.ps = d.blit_ps_mc;
+    s.prim = abi::PipePrim::kTriangles, s.vertices = 6;
+    if (!vertex_descriptor(d.isa, v_mc, 6, s.vs_user)) return false;
+    s.vs_user_count = 4, s.vs_vgprs = 16;
+    for (uint32_t i = 0; i < 8; ++i) s.ps_user[i] = iv.words[i];
+    for (uint32_t i = 0; i < 4; ++i) s.ps_user[8 + i] = samp[i];
+    s.ps_user_count = 12;
+    s.ntargets = 1, s.shader_mask = 15;
+    s.targets[0] = {vram_mc(d, dst.mem.vram), dst.pitch, 0, dfi->cb, dfi->number, dfi->swap, df.bytes, 15};
+    uint32_t cmd[kDrawMaxDw];
+    const uint32_t n = emit_draw(cmd, kDrawMaxDw, s);
+    if (!n || !gfx_ring_submit(d, d.gfx, cmd, n)) {
+        self->pipe_reason = "blit failed";
+        return false;
+    }
+    d.invalidate();
+    ++d.hw_blits;
     return true;
 }
 
@@ -729,6 +837,7 @@ void attach_pipe3d(Device& d) {
     b.pipe_draw_supported = supported;
     b.pipe_draw = draw;
     b.pipe_clear = clear;
+    b.pipe_blit = pipe_blit;
     b.pipe_tex_views = true;
     b.pipe_2d_pitch = 256;
     b.pipe_tex_linear = true;
