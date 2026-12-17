@@ -335,7 +335,8 @@ per command. Larger payloads corrupted terminal text on HD 3000. Wider rows use 
   with another geometry or evaluation program, stream output, several viewports, stippled strips, integer targets, and while
   a query counts primitives or statistics. `set line_quads 0` in `/dev/fb0/ctl` leaves all to the hardware.
   Surface Pro 3, ns for each smooth line, width 1: 54 instead of 20 (2 pixels long), 172 instead of 111 (20), 1243 instead of
-  936 (200). Not run on Sandy Bridge and DG1 yet.
+  936 (200). MacBook Air: 121 instead of 21, 178 instead of 106, 1093 instead of 862. Lines that are not smooth take the
+  same time as before on both. Not run on DG1 yet.
 - `gather4` cannot select green of R32G32 surfaces. Programs gather from surfaces of their own (`kBtGather`) with the format
   for `ld` messages, where green is in blue.
 
@@ -442,6 +443,10 @@ would be a sequence of 32 bit integer ones. Both are large, and neither was meas
   derivatives need.
 - Geometry shaders get the odd triangles of a strip as vertices i, i+1, i+2 and reorder them themselves. With adjacency
   the parity comes from the primitive id, so with primitive restart inside such strips the CPU writes a list.
+- Only one GS thread at a time can output vertices. `FF_SYNC` waits for its turn, so the PRM wants it behind the rest of the
+  program (volume 2 part 1, 4.5). Up to 64 components of vertices are held in registers until then (`hold()` in
+  `eu/geom60.cc`), an unknown number in scratch memory, which is slower: the program for smooth lines took 665 ns for each
+  line that way and takes 121 ns now. Programs with more components and a known number write them as they come.
 - The hardware has no geometry shader instances: the invocations run in a loop of one thread and collect their vertices in
   scratch memory. Together they may emit up to 1024, the most primitives FF_SYNC counts for a thread (Sandy Bridge PRM,
   volume 4 part 2, 2.4.4.1). Above that the draw runs in software, counted as `geometry shader invocations`.
@@ -558,14 +563,13 @@ Results on the MacBook Air (`8086:0116`), 1366×768, 2026-12-17:
 | `vksuite` | 3920 checks, 0 failures, 111 dispatches on the GPU (`cs_sw=0`) |
 | piglit, all 4867 tests of the Haswell run, commit c74b1f31 | 4488 pass, 336 skip, 5 warn, 38 fail |
 
-No test drew in software. 30 of the failures are fixed since, each commit names its tests. Left are 8:
+No test drew in software. 33 of the failures are fixed since, each commit names its tests. Left are 5:
 
 - `arb_framebuffer_object-blit-scaled-linear`: up to 4/255 away from a filter calculated in the shader. The filter steps of 1/64
   were measured with a program of their own (see above). Volumes 1, 2 and 4 of the PRM give no precision, Mesa gives 8 bits for
   Gfx7 and 8 (`anv_device.c` of hasvk) and nothing for Gfx6. That the steps are the cause here is inferred.
 - These fail on Haswell as well: `arb_texture_multisample-large-float-texture` with `--array --fp16` and without arguments,
-  `general-line-smooth-coverage`, `general-line-smooth-stipple`, `general-vs-point_size-zero`, `glsl-fs-inline-explosion` and
-  `glsl-vs-inline-explosion`. RGBA32F has too many bits for samples here, which is why the first two fail (inferred for
+  `glsl-fs-inline-explosion` and `glsl-vs-inline-explosion`. RGBA32F has too many bits for samples here, which is why the first two fail (inferred for
   `--fp16`, whose test does not look at the error).
 
 Haswell passes more tests that are skipped here: they ask for 6 or 8 samples, more than one sample count,

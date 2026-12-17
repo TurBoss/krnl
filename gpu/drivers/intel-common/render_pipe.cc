@@ -83,7 +83,7 @@ struct PipeShader : ShaderCache::Node {
 };
 struct LineProgram {
     uint64_t key = 0;
-    PipeShader* sh = nullptr;
+    PipeShader* sh = nullptr; // nullptr: cannot be built
     S::Module ir;
     uint16_t cb = 0; // constants of util::line_aa_params()
 };
@@ -245,7 +245,10 @@ void pipe_shader_free(PipeShader* p) {
     for (auto& group : p->var)
         for (HwShader* v : group) shader_destroy(v);
     for (Variant* v : p->variants) shader_destroy(v->sh), gpu::destroy(v);
-    for (LineProgram* l : p->lines) pipe_shader_free(l->sh), gpu::destroy(l);
+    for (LineProgram* l : p->lines) {
+        if (l->sh) pipe_shader_free(l->sh);
+        gpu::destroy(l);
+    }
     gpu::destroy(p);
 }
 
@@ -1103,16 +1106,16 @@ bool draw_one(Device& d, P::State& st, const P::Draw& dr, const IndexList* list 
     return ok;
 }
 
-// `build` makes the module and returns whether it could
+// `build` makes the module and returns whether it could; a failure is remembered, as every draw asks
 template <class Build> const LineProgram* line_program(Device& d, P::Shader* of, uint64_t key, Build&& build) {
     for (const LineProgram* l : ps(of)->lines)
-        if (l->key == key) return l;
+        if (l->key == key) return l->sh ? l : nullptr;
     auto* l = gpu::make<LineProgram>();
     if (!l) return nullptr;
     l->key = key;
-    if (!build(*l) || l->cb >= P::kMaxCbufs || !(l->sh = pipe_shader_make(d, l->ir))) return gpu::destroy(l), nullptr;
-    if (!ps(of)->lines.push(l)) return pipe_shader_free(l->sh), gpu::destroy(l), nullptr;
-    return l;
+    if (!ps(of)->lines.push(l)) return gpu::destroy(l), nullptr;
+    if (build(*l) && l->cb < P::kMaxCbufs) l->sh = pipe_shader_make(d, l->ir);
+    return l->sh ? l : nullptr;
 }
 
 // Smooth lines as quads with the coverage GL asks for; the antialiasing of the hardware gives short segments full pixels.
