@@ -961,8 +961,10 @@ bool Isel::prepass() {
             if (in.unit >= 32 || !o_.image_fmt || !o_.image_fmt[in.unit].bits[0]) return fail("image format not supported");
             if (is_ms(in.target)) return fail("multisampled images are not implemented");
             const G80ImgFmt& f = o_.image_fmt[in.unit];
-            if (in.op == Op::kAtomImg && (f.bits[0] != 32 || f.bits[1] || (f.kind != kImgUint && f.kind != kImgSint)))
-                return fail("image atomics need an r32ui / r32i format");
+            // exchange moves the 32 bits unchanged, so r32f takes it too
+            const bool xchg_f = in.atom == AtomOp::kXchg && f.kind == kImgFloat;
+            if (in.op == Op::kAtomImg && (f.bits[0] != 32 || f.bits[1] || (f.kind != kImgUint && f.kind != kImgSint && !xchg_f)))
+                return fail("image atomics need an r32ui / r32i format (r32f: exchange only)");
             p_.img_units |= 1u << in.unit;
         }
         if (in.op == Op::kLdG || in.op == Op::kStG || in.op == Op::kAtomG) {
