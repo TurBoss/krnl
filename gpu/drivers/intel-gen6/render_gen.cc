@@ -15,7 +15,7 @@ const StateGen& gen(const Device& d) { return d.snb() ? kState60 : kState75; }
 const HwCaps& hw_caps(const Device& d) {
     static constexpr HwCaps kGen75 = {.samples = 1 | 4 | 8, .system_copies = true, .polygon_ids = false, .storage_range = 1u << 30,
                                       .raw_images = 4, .raw_range = 1u << 30, .gfx_stores = true, .sample_shading = true,
-                                      .multi_viewport = true, .cull_distance = true, .stencil_views = true, .empty_samples = true,
+                                      .multi_viewport = true, .cull_distance = true, .stencil_views = true, .empty_samples = true, .stencil_target = true,
                                       .doubles = true, .double_fma = true, .statistics = true, .ps_count_shift = 2,
                                       .tessellation = true, .tess_domain = true, .vertex_streams = gpu::shader::kMaxVertexStreams,
                                       .native_layout = true, .color_shadows = false, .max_store = 1024};

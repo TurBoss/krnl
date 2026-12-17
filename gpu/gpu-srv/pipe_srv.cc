@@ -232,6 +232,7 @@ struct PipeClient {
     uint32_t color_h[pipe::kMaxTargets] = {}, color_level[pipe::kMaxTargets] = {}, color_layer[pipe::kMaxTargets] = {};
     PipeFmt color_fmt[pipe::kMaxTargets] = {}; // kNone: the image's
     uint32_t zs_h = kPipeNone, zs_level = 0, zs_layer = 0;
+    uint32_t stencil_h = kPipeNone, stencil_level = 0, stencil_layer = 0; // kPipeNone: that of zs_h
     uint32_t empty_samples = 0; // kPipeSetTargets samples of draws without targets, 0 = unset
     VbBind vb[pipe::kMaxVertexBuffers];
     IbBind ib;
@@ -328,7 +329,7 @@ bool sw_linear(const pipe::Surface& s) { return !s.valid() || (s.pitch && !s.dri
 bool sw_linear(const pipe::State& st) {
     for (uint32_t i = 0; i < st.ncolor; ++i)
         if (!sw_linear(st.color[i])) return false;
-    if (!sw_linear(st.zs)) return false;
+    if (!sw_linear(st.zs) || st.stencil.valid()) return false;
     for (uint32_t s = 0; s < pipe::kGfxStages; ++s)
         for (uint32_t u = 0; u < pipe::kMaxUnits; ++u)
             if (const pipe::Texture& t = st.tex[s][u].tex; t.driver_layout || t.driver_zs || t.tiling) return false;
@@ -758,6 +759,13 @@ int32_t resolve(fb::FbDev* dev, PipeClient& pc, FileId file, bool draw, bool ind
     st.zs = {};
     if (pc.zs_h != kPipeNone && !surface(dev, file, pc.zs_h, true, pc.zs_level, pc.zs_layer, st.zs))
         return abi::kErrInval;
+    st.stencil = {};
+    if (pc.stencil_h != kPipeNone) {
+        const pipe::Surface &z = st.zs, &s = st.stencil;
+        if (!z.valid() || !surface(dev, file, pc.stencil_h, true, pc.stencil_level, pc.stencil_layer, st.stencil) || !pipe::fmt_has_stencil(s.fmt) ||
+            s.samples != z.samples || s.layers != z.layers)
+            return abi::kErrInval;
+    }
     const uint32_t samples = pipe::target_samples(st);
     bool bound = st.zs.valid();
     for (uint32_t i = 0; i < st.ncolor; ++i) {
@@ -2038,6 +2046,13 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, FileId file, const uint8_t* cm
             if ((es & (es - 1)) || es > 16 || (es > 1 && !(caps.sample_counts & es))) return abi::kErrInval;
             if (es > 1 && !(caps.features2 & abi::kPipeFeat2EmptySamples)) return abi::kErrNotImpl;
         }
+        const bool stencil = need(9 + 4 * n) && arg(6 + 4 * n) != kPipeNone;
+        if (stencil) {
+            abi::PipeCaps caps;
+            pipe_caps(dev, caps);
+            if (!(caps.features2 & abi::kPipeFeat2StencilTarget)) return abi::kErrNotImpl;
+        }
+        pc.stencil_h = stencil ? arg(6 + 4 * n) : kPipeNone, pc.stencil_level = stencil ? arg(7 + 4 * n) : 0, pc.stencil_layer = stencil ? arg(8 + 4 * n) : 0;
         pc.empty_samples = es, st.empty_samples = es ? es : 1;
         st.dirty |= pipe::kDirtyTargets;
         return resolve(dev, pc, file, false);
@@ -2398,12 +2413,12 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, FileId file, const uint8_t* cm
         uint32_t layers = st.zs.layers;
         for (uint32_t i = 0; i < st.ncolor; ++i) layers = st.color[i].layers > layers ? st.color[i].layers : layers;
         if (layers == 1) return run_clear(dev, pc, c);
-        uint32_t count[pipe::kMaxTargets], zs_first = pc.zs_layer;
+        uint32_t count[pipe::kMaxTargets], zs_first = pc.zs_layer, stencil_first = pc.stencil_layer;
         for (uint32_t i = 0; i < st.ncolor; ++i) count[i] = st.color[i].layers;
         const uint32_t zs_count = st.zs.layers;
-        (void)layer_range(zs_first, 1);
+        (void)layer_range(zs_first, 1), (void)layer_range(stencil_first, 1);
         for (uint32_t l = 0; l < layers; ++l) {
-            st.zs = {}, st.dirty |= pipe::kDirtyTargets;
+            st.zs = st.stencil = {}, st.dirty |= pipe::kDirtyTargets;
             for (uint32_t i = 0; i < st.ncolor; ++i) {
                 uint32_t first = pc.color_layer[i];
                 (void)layer_range(first, 1);
@@ -2412,6 +2427,7 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, FileId file, const uint8_t* cm
                     (void)surface(dev, file, pc.color_h[i], false, pc.color_level[i], first + l, st.color[i], pc.color_fmt[i]);
             }
             if (pc.zs_h != kPipeNone && l < zs_count) (void)surface(dev, file, pc.zs_h, true, pc.zs_level, zs_first + l, st.zs);
+            if (pc.stencil_h != kPipeNone && l < zs_count) (void)surface(dev, file, pc.stencil_h, true, pc.stencil_level, stencil_first + l, st.stencil);
             if (const int32_t r = run_clear(dev, pc, c)) return r;
         }
         return 0;

@@ -121,6 +121,7 @@ void caps_hook(FbDev* self, abi::PipeCaps& c) {
     if (hw.cull_distance) c.features2 |= abi::kPipeFeat2CullDistance;
     if (hw.statistics) c.features2 |= abi::kPipeFeat2PipelineStats;
     if (hw.doubles) c.features2 |= abi::kPipeFeat2Doubles;
+    if (hw.stencil_target) c.features2 |= abi::kPipeFeat2StencilTarget;
     if (hw.empty_samples) c.features2 |= abi::kPipeFeat2EmptySamples;
     if (hw.geometry) c.features |= abi::kPipeFeatGeometry, c.max_vertex_streams = hw.vertex_streams;
     if (hw.tessellation) {
@@ -674,6 +675,11 @@ bool alike(const P::Surface& a, const P::Surface& b) {
            is_2d(a) == is_2d(b) && volume == (b.target == abi::PipeTexTarget::k3D) && (!volume || a.depth == b.depth);
 }
 
+// One command has the level and the layers of both
+bool zs_fit(const HwSurf& z, const HwSurf& s) {
+    return z.lod == s.lod && z.layer == s.layer && z.depth == s.depth && ((!z.lod && !z.layer && z.depth == 1) || (z.width == s.width && z.height == s.height));
+}
+
 // Without HwCaps::level_targets the size, level and layers of all targets have to agree, unless they are single surfaces.
 // Colour of such draws is bound as it is or as a copy in s.loan, for depth size says what the copy has to be like.
 bool fit_targets(Device& d, const P::State& st, DrawSetup& s, TargetSize& size) {
@@ -785,7 +791,8 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageB
     if (has_int || (!hw_caps(d).smooth_hiz && !draws_lines(st, dr, s))) // not allowed by the hardware, costs hierarchical depth
         s.rs.flags &= ~abi::kPipeRsLineSmooth;
     const P::DepthStencil& ds = st.ds;
-    s.has_stencil = st.zs.valid() && ds.stencil && has_stencil(st.zs);
+    const P::Surface& sten = P::stencil_target(st);
+    s.has_stencil = sten.valid() && ds.stencil && has_stencil(sten);
     const bool one = s.has_stencil && zs_combined(d, st.zs), tied = s.has_stencil && zs_tied(d, st.zs);
     s.has_depth = st.zs.valid() && (ds.depth_test || ds.depth_write || one || tied);
     TargetSize size;
@@ -801,8 +808,9 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageB
                                             : zs_target(d, st.zs, ShadowKind::kDepth, ds.depth_write || (one && writes), false, s.depth)))
             return no(d, "depth target shadow");
         if (tied && !lent && !s.depth.hiz.bound()) return no(d, "stencil without hierarchical depth");
-        if (s.has_stencil && !zs_target(d, st.zs, ShadowKind::kStencil, writes, false, s.stencil))
+        if (s.has_stencil && !zs_target(d, sten, ShadowKind::kStencil, writes, false, s.stencil))
             return no(d, "stencil target shadow");
+        if (st.stencil.valid() && s.has_depth && s.has_stencil && !zs_fit(s.depth, s.stencil)) return no(d, "depth and stencil of different shape");
         s.fb_width = sized && s.fb_width < st.zs.width ? s.fb_width : st.zs.width;
         s.fb_height = sized && s.fb_height < st.zs.height ? s.fb_height : st.zs.height;
         s.layers = s.layers > st.zs.layers ? s.layers : st.zs.layers;
@@ -888,11 +896,11 @@ void keep_zs(const OpenDraws& o, DrawSetup& s, const HwCaps& hw) {
     if (!o.open || o.samples != s.samples || (o.has_depth && (o.depth.lod || o.depth.depth > 1) && !hw.level_targets)) return;
     if (o.has_depth && o.depth.hiz.bound() && !hw.smooth_hiz && s.rs.flags & abi::kPipeRsLineSmooth) return;
     auto covers = [&](const HwSurf& z) { return z.level_w() >= s.fb_width && z.level_h() >= s.fb_height && z.depth >= s.layers; };
-    if (!s.has_depth && o.has_depth && covers(o.depth)) {
+    if (!s.has_depth && o.has_depth && covers(o.depth) && (!s.has_stencil || zs_fit(o.depth, s.stencil))) {
         s.has_depth = true, s.depth = o.depth, s.ds.depth_test = s.ds.depth_write = false;
         if (!s.has_stencil) s.ds.stencil = false;
     }
-    const bool fits = !hw.zs_apart || (s.has_depth && same_surf(s.depth, o.depth));
+    const bool fits = hw.zs_apart ? s.has_depth && same_surf(s.depth, o.depth) : !s.has_depth || zs_fit(s.depth, o.stencil);
     if (!s.has_stencil && o.has_stencil && fits && covers(o.stencil)) s.has_stencil = true, s.stencil = o.stencil, s.ds.stencil = false;
 }
 
@@ -1084,8 +1092,8 @@ bool draw_one(Device& d, P::State& st, const P::Draw& dr, const IndexList* list 
     for (HwQuery* x : q)
         if (ok && x) x->counted = true;
     if (ok && s->has_depth && s->depth.hiz.bound() && s->ds.depth_test && s->ds.depth_write) hiz_wrote(d, st.zs);
-    if (ok && s->has_stencil && s->ds.stencil && (s->ds.front.writemask || s->ds.back.writemask) && (is_native(st.zs) || st.zs.samples > 1))
-        stencil_wrote(d, st.zs.mem);
+    if (ok && s->has_stencil && s->ds.stencil && (s->ds.front.writemask || s->ds.back.writemask) && (is_native(P::stencil_target(st)) || st.zs.samples > 1))
+        stencil_wrote(d, P::stencil_target(st).mem);
     for (size_t k = d.r3d->stream_pos.size(); !ok && s->so_count && k-- > 0;) // nothing to append to
         if (d.r3d->stream_pos[k].pos.gtt == s->so_count) stream_forget(*d.r3d, k);
     if (ok)
@@ -1250,12 +1258,15 @@ bool clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
     const P::Surface& z = st.zs;
     if (!z.valid() || !(c.mask & (abi::kPipeClearDepth | abi::kPipeClearStencil))) return true;
     const bool cd = (c.mask & abi::kPipeClearDepth) && (nomask || st.ds.depth_write);
-    const uint8_t sm = (c.mask & abi::kPipeClearStencil) && has_stencil(z)
+    const P::Surface& sten = P::stencil_target(st);
+    const uint8_t sm = (c.mask & abi::kPipeClearStencil) && has_stencil(sten)
                            ? (nomask ? 0xff : st.ds.front.writemask)
                            : 0;
     const P::Rect r = clear_rect(st, z.width, z.height);
     if (!r.w || !r.h || (!cd && !sm)) return true;
-    return depth_clear(d, z, r, cd, c.depth, sm, c.stencil) || no_else(d, "depth clear");
+    const bool apart = st.stencil.valid(), zs = cd || !apart;
+    const bool ok = (!zs || depth_clear(d, z, r, cd, c.depth, apart ? 0 : sm, c.stencil)) && (!apart || !sm || depth_clear(d, sten, r, false, 0, sm, c.stencil));
+    return ok || no_else(d, "depth clear");
 }
 
 // May the copy read what it writes? Different views of the same memory count as overlapping.

@@ -90,9 +90,14 @@ struct File {
         r.op = static_cast<uint32_t>(abi::DrmOp::kResetStatus), r.cs_shm_id = shm, r.cs_shm_off = 8192;
         return call(r) >= 0 && (abi::rd_le32(mem() + 8208) & abi::kResetGpuDown);
     }
-    uint32_t surface() {
+    int32_t read(uint32_t h) {
         abi::DrmReq r{};
-        r.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate), r.flags = abi::kGemFlagVram | abi::kGemFlag2d, r.width = 64, r.height = 32;
+        r.op = static_cast<uint32_t>(abi::DrmOp::kReadPixels), r.handle = h, r.width = 8, r.height = 8, r.cs_shm_id = shm, r.cs_shm_off = 8192;
+        return ask(r).status;
+    }
+    uint32_t surface(uint32_t kind = abi::kGemFlag2d) {
+        abi::DrmReq r{};
+        r.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate), r.flags = abi::kGemFlagVram | kind, r.width = 64, r.height = 32;
         r.fmt = static_cast<uint32_t>(abi::Fmt2d::kXrgb8888);
         const abi::DrmResp a = ask(r);
         return a.status ? 0 : a.handle;
@@ -130,6 +135,8 @@ void lost_ring(bool withdraw) {
     check(!a.copy(y, x) && g_gpu_copies == 1, "a copy on the GPU");
     check(!a.submit({7, static_cast<uint32_t>(abi::PipeQueryType::kFence), 0}, GpuCmdOp::kPipeQueryBegin) &&
           !a.submit({7}, GpuCmdOp::kPipeQueryEnd) && a.query(7, false) == 0u, "a fence of work not done");
+    const uint32_t rows = a.surface(0), flat = a.surface();
+    check(rows && flat && !a.read(rows) && !a.read(flat), "reads of rows");
     lose(withdraw);
     File b(11 + withdraw * 10); // opened after the loss
     const int busy = g_busy;
@@ -143,6 +150,8 @@ void lost_ring(bool withdraw) {
     check(!a.submit({8, static_cast<uint32_t>(abi::PipeQueryType::kFence), 0}, GpuCmdOp::kPipeQueryBegin) &&
           !a.submit({8}, GpuCmdOp::kPipeQueryEnd) && a.query(8, true) == abi::kPipeQueryLost && !a.submit({8}, GpuCmdOp::kPipeQueryDestroy),
           "new fences and queries are lost at once");
+    check(a.read(rows) == abi::kErrReset && !a.read(flat), "rows that the GPU may have drawn to are not read, 2D surfaces are");
+    check(!b.read(b.surface(0)), "a file without lost work reads its rows");
     const int destroyed = g_destroyed, freed = g_freed, queries = g_queries;
     check(!a.submit({1}, GpuCmdOp::kPipeShaderDestroy) && !a.close(x) && !a.submit({7}, GpuCmdOp::kPipeQueryDestroy),
           "objects can be freed");

@@ -52,6 +52,7 @@ struct HwCaps {
     bool cull_distance = false;  // Sem::kCullDist
     bool stencil_views = false;  // textures read the stencil of packed depth formats (Texture::stencil)
     bool empty_samples = false;  // multisampled draws without targets (State::empty_samples)
+    bool stencil_target = false; // stencil may come from another image than depth
     bool doubles = false;        // shaders compute with doubles
     bool double_fma = false;     // also kDFma
     bool statistics = false;     // the stages count for abi::kPipeFeat2PipelineStats

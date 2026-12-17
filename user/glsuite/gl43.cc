@@ -1423,6 +1423,105 @@ void integer_border() {
     glDeleteTextures(1, &t), glDeleteProgram(p[0][0]), glDeleteProgram(p[0][1]), glDeleteProgram(p[1][0]), glDeleteProgram(p[1][1]);
 }
 
+// Depth and stencil from two images: cleared, drawn, read, blitted, copied, exchanged and deleted
+void depth_stencil_apart() {
+    const GLuint at = pipeline(nullptr, "uniform float z; out vec4 o; void main() { gl_FragDepth = z; o = vec4(1); }");
+    const GLint z = glGetUniformLocation(at, "z");
+    constexpr int kW = 64;
+    GLint old = 0;
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &old);
+    static struct { GLfloat z; GLuint s; } ds[kW * kW];
+    static GLfloat dz[kW * kW];
+    static GLubyte ss[kW * kW];
+    glUseProgram(at), glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    for (int way = 0; way < 6 && g_ok; ++way) {
+        const bool textures = way & 1;
+        const GLsizei samples = way >= 4 ? 4 : 0;
+        const GLenum zf = way & 2 ? GL_DEPTH_COMPONENT32F : GL_DEPTH_COMPONENT24;
+        if (textures && samples) continue;
+        // Framebuffers 0 and 1 have three images each, 2 is for the images of 1
+        GLuint f[3], rb[7] = {}, t[4] = {};
+        glGenFramebuffers(3, f), glGenRenderbuffers(7, rb), glGenTextures(4, t);
+        const auto look = [&](const char* how, const auto& wz, const auto& ws) {
+            for (int packed = 0; packed < 2; ++packed) {
+                if (packed) glReadPixels(0, 0, kW, kW, GL_DEPTH_STENCIL, GL_FLOAT_32_UNSIGNED_INT_24_8_REV, ds);
+                else glReadPixels(0, 0, kW, kW, GL_DEPTH_COMPONENT, GL_FLOAT, dz), glReadPixels(0, 0, kW, kW, GL_STENCIL_INDEX, GL_UNSIGNED_BYTE, ss);
+                int bad_z = 0, bad_s = 0;
+                for (int i = 0; i < kW * kW; ++i)
+                    bad_z += !close(packed ? ds[i].z : dz[i], wz(i % kW, i / kW), 1e-6f), bad_s += (packed ? ds[i].s & 0xff : ss[i]) != static_cast<GLuint>(ws(i % kW, i / kW));
+                if (bad_z || bad_s) printf("  way %d, %s%s: %d depths and %d stencils are wrong\n", way, how, packed ? ", together" : "", bad_z, bad_s), g_ok = false;
+            }
+        };
+        const auto drawn_z = [](int x, int y) { return x >= kW - 8 && y < 8 ? 0.5f : x >= kW / 2 ? 0.75f : y < kW / 2 ? 0.125f : 0.25f; };
+        const auto drawn_s = [](int x, int y) { return x < 8 && y < 8 ? 0x11 : x >= kW / 2 ? 0x35 : y < kW / 2 ? 0x7e : 0x80; };
+        for (int k = 0; k < 2; ++k) {
+            const GLsizei n = k ? 0 : samples;
+            glBindFramebuffer(GL_FRAMEBUFFER, f[k]);
+            for (int i = 0; i < 3; ++i) {
+                const GLenum ifmt = i == 0 ? GL_RGBA8 : i == 1 ? zf : GL_DEPTH24_STENCIL8, where = i == 0 ? GL_COLOR_ATTACHMENT0 : i == 1 ? GL_DEPTH_ATTACHMENT : GL_STENCIL_ATTACHMENT;
+                if (textures && i) {
+                    glBindTexture(GL_TEXTURE_2D, t[2 * k + i - 1]), nearest(GL_TEXTURE_2D);
+                    if (i == 1) glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(ifmt), kW, kW, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
+                    else glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, kW, kW, 0, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, nullptr);
+                    glFramebufferTexture2D(GL_FRAMEBUFFER, where, GL_TEXTURE_2D, t[2 * k + i - 1], 0);
+                } else {
+                    glBindRenderbuffer(GL_RENDERBUFFER, rb[3 * k + i]), glRenderbufferStorageMultisample(GL_RENDERBUFFER, n, ifmt, kW, kW);
+                    glFramebufferRenderbuffer(GL_FRAMEBUFFER, where, GL_RENDERBUFFER, rb[3 * k + i]);
+                }
+            }
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, f[0]);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_UNSUPPORTED) snprintf(g_lacks, sizeof g_lacks, "depth and stencil from two images");
+        else {
+            glViewport(0, 0, kW, kW), glClearDepth(0.75), glClearStencil(0x35), glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+            // The left half passes, then its lower part passes again while its upper part fails the test of depth
+            glEnable(GL_DEPTH_TEST), glDepthFunc(GL_LESS), glEnable(GL_STENCIL_TEST), glEnable(GL_SCISSOR_TEST);
+            glStencilFunc(GL_ALWAYS, 0x7f, 0xff), glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE), glScissor(0, 0, kW / 2, kW), glUniform1f(z, 0.25f), draw();
+            glStencilFunc(GL_EQUAL, 0x7f, 0xff), glStencilOp(GL_KEEP, GL_INCR, GL_DECR), glScissor(0, 0, kW, kW / 2), glUniform1f(z, 0.125f), draw();
+            glScissor(0, kW / 2, kW, kW / 2), glUniform1f(z, 0.875f), draw();
+            glScissor(0, 0, 8, 8), glClearStencil(0x11), glClear(GL_STENCIL_BUFFER_BIT);
+            glScissor(kW - 8, 0, 8, 8), glClearDepth(0.5), glClear(GL_DEPTH_BUFFER_BIT), glDisable(GL_SCISSOR_TEST);
+            if (!samples) look("drawn", drawn_z, drawn_s);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, f[1]), glClearStencil(0), glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+            glBlitFramebuffer(0, 0, kW, kW, 0, 0, kW, kW, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, f[1]), look("blit of depth", drawn_z, [](int, int) { return 0; });
+            glClear(GL_DEPTH_BUFFER_BIT), glBindFramebuffer(GL_READ_FRAMEBUFFER, f[0]);
+            glBlitFramebuffer(0, 0, kW, kW, 0, 0, kW, kW, GL_STENCIL_BUFFER_BIT, GL_NEAREST);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, f[1]), look("blit of stencil", [](int, int) { return 0.5f; }, drawn_s);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, f[0]), glBlitFramebuffer(0, 0, kW, kW, 0, 0, kW, kW, GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT, GL_NEAREST);
+            glBindFramebuffer(GL_FRAMEBUFFER, f[1]), look("blit of both", drawn_z, drawn_s);
+            GLuint whole;
+            glGenTextures(1, &whole), glBindTexture(GL_TEXTURE_2D, whole), nearest(GL_TEXTURE_2D), glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, 0, 0, kW, kW, 0);
+            glBindFramebuffer(GL_FRAMEBUFFER, f[2]), glDrawBuffer(GL_NONE), glReadBuffer(GL_NONE);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, whole, 0), look("copy to a texture", drawn_z, drawn_s);
+            // The depth buffer of 1 with a second stencil buffer in turn: draws of one must not reach the stencil of the other
+            glBindRenderbuffer(GL_RENDERBUFFER, rb[6]), glRenderbufferStorage(GL_RENDERBUFFER, GL_STENCIL_INDEX8, kW, kW);
+            if (!textures) {
+                glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, rb[4]);
+                glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, rb[6]);
+                glClearStencil(0), glClear(GL_STENCIL_BUFFER_BIT), glStencilFunc(GL_ALWAYS, 0, 0xff), glStencilOp(GL_KEEP, GL_KEEP, GL_INCR);
+                for (int i = 0; i < 3; ++i) // nearer each time: every draw passes
+                    for (int k = 1; k < 3; ++k) glBindFramebuffer(GL_FRAMEBUFFER, f[k]), glUniform1f(z, 0.1f - 0.01f * static_cast<float>(2 * i + k)), draw();
+                look("second stencil buffer", [](int, int) { return 0.04f; }, [](int, int) { return 3; });
+                glBindFramebuffer(GL_FRAMEBUFFER, f[1]), look("first stencil buffer", [](int, int) { return 0.04f; }, [&](int x, int y) { return drawn_s(x, y) + 3; });
+                // Deleted from the bound framebuffer, the other image stays in use
+                glDeleteRenderbuffers(1, &rb[5]), glUniform1f(z, 0.02f), draw();
+                glReadPixels(0, 0, kW, kW, GL_DEPTH_COMPONENT, GL_FLOAT, dz);
+                glBindFramebuffer(GL_FRAMEBUFFER, f[2]), glDeleteRenderbuffers(1, &rb[4]), glUniform1f(z, 0.9f), draw();
+                glReadPixels(0, 0, kW, kW, GL_STENCIL_INDEX, GL_UNSIGNED_BYTE, ss);
+                int bad = 0;
+                for (int i = 0; i < kW * kW; ++i) bad += !close(dz[i], 0.02f, 1e-6f) || ss[i] != 4;
+                if (bad) printf("  way %d, one of the two deleted: %d pixels are wrong\n", way, bad), g_ok = false;
+            }
+            glDeleteTextures(1, &whole);
+        }
+        glDisable(GL_DEPTH_TEST), glDisable(GL_STENCIL_TEST);
+        glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(old)), glDeleteFramebuffers(3, f), glDeleteRenderbuffers(7, rb), glDeleteTextures(4, t);
+    }
+    glClearDepth(1), glClearStencil(0), glDepthFunc(GL_LESS), glStencilFunc(GL_ALWAYS, 0, ~0u), glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+    glPixelStorei(GL_PACK_ALIGNMENT, 4), glViewport(0, 0, kN, kN), glDeleteProgram(at);
+}
+
 // Layers with the stencil attached alone, cleared, drawn and cleared together
 void stencil_layers() {
     const GLuint show = pipeline(nullptr, "uniform usampler2DArray t; uniform int at; out vec4 o; void main() { o = vec4(float(texture(t, vec3(gl_FragCoord.xy / 32.0, at)))) / 255.0; }");
@@ -2210,6 +2309,7 @@ constexpr Test kTests[] = {
     {"one_sample_mask", one_sample, {"GL_ARB_texture_multisample"}},
     {"stencil_texturing", stencil_texturing, {"GL_ARB_stencil_texturing", "GL_ARB_texture_storage"}},
     {"integer_border", integer_border, {"GL_EXT_texture_integer"}},
+    {"depth_stencil_apart", depth_stencil_apart, {"GL_ARB_depth_buffer_float"}},
     {"stencil_layers", stencil_layers, {"GL_ARB_stencil_texturing"}},
     {"stencil_updates", stencil_updates, {"GL_ARB_stencil_texturing"}},
     {"wide_samples_4", wide_samples_4, {"GL_ARB_texture_multisample", "GL_ARB_texture_storage"}},

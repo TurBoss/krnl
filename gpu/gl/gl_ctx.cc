@@ -4916,11 +4916,12 @@ static void copy_to_pipe(GlTexture& t, uint32_t l, uint32_t layer, GLint xoffset
     const bool depth = depth_base(t.base_fmt);
     if (!depth && !read_class_ok(fmt)) return;
     const bool index = t.base_fmt == GL_STENCIL_INDEX, has = index ? read_has_stencil(g) : read_has_depth(g);
-    const GlImagePlace src = !depth ? fb_color_place(g) : has ? fb_zs_place(g) : GlImagePlace{};
+    const GlImagePlace src = !depth ? fb_color_place(g) : !has ? GlImagePlace{} : index ? fb_stencil_place(g) : fb_zs_place(g);
     if (!src.handle) return set_err(GL_INVALID_OPERATION);
     // Whole texels of one depth format copy fastest; the part that a texture lacks has no meaning
-    const bool same = read_zs_fmt(g) == fmt, stencil = index || (t.base_fmt == GL_DEPTH_STENCIL ? read_has_stencil(g) : same);
-    const uint32_t mask = !depth ? abi::kPipeBlitColor : (!index || same ? abi::kPipeBlitDepth : 0u) | (stencil ? abi::kPipeBlitStencil : 0u);
+    const bool same = (index ? read_stencil_fmt(g) : read_zs_fmt(g)) == fmt, stencil = index || (t.base_fmt == GL_DEPTH_STENCIL ? read_has_stencil(g) : same);
+    const bool two = t.base_fmt == GL_DEPTH_STENCIL && stencil && g.read_fbo && g.rfb.zs_apart;
+    const uint32_t mask = !depth ? abi::kPipeBlitColor : (!index || same ? abi::kPipeBlitDepth : 0u) | (stencil && !two ? abi::kPipeBlitStencil : 0u);
     flush_tris();
     const int32_t fb_h = static_cast<int32_t>(fb_read_height(g));
     const int32_t d[4] = {xoffset, yoffset, xoffset + width, yoffset + height};
@@ -4931,6 +4932,8 @@ static void copy_to_pipe(GlTexture& t, uint32_t l, uint32_t layer, GLint xoffset
     const abi::PipeFmt df = depth ? abi::PipeFmt::kNone : raw_view(at.view, fmt);
     const abi::PipeFmt sf = depth || !g.read_fbo ? abi::PipeFmt::kNone : raw_view(src.view, g.rfb.color_fmt);
     glsl_blit(at.handle, at.level, src.handle, src.level, d, s, clip, mask, false, cube && at.stored ? 0u : at.first + layer, src.layer, df, sf);
+    if (const GlImagePlace sten = fb_stencil_place(g); two)
+        glsl_blit(at.handle, at.level, sten.handle, sten.level, d, s, clip, abi::kPipeBlitStencil, false, cube && at.stored ? 0u : at.first + layer, sten.layer);
     g.state_dirty = true;
     tex_changed(t);
 }
@@ -6819,7 +6822,7 @@ void glint::read_pixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum 
     const uint32_t fb_h = fb_read_height(g);
     const bool has_alpha = fb_read_alpha(g);
     const GLenum base = g.read_fbo ? g.rfb.color_base : window_base(g);
-    const abi::PipeFmt zf = depth || stencil ? read_zs_fmt(g) : g.read_fbo ? g.rfb.color_fmt : kColorFmt;
+    const abi::PipeFmt zf = depth ? read_zs_fmt(g) : stencil ? read_stencil_fmt(g) : g.read_fbo ? g.rfb.color_fmt : kColorFmt;
     // Pixels outside the framebuffer are undefined (section 4.3.2): their client memory stays untouched
     // Clip [x, x+width) x [y, y+height) against the framebuffer: the window of the default one
     const int32_t lim_w = static_cast<int32_t>(g.read_fbo ? fb_w : g.win_w);
@@ -6836,16 +6839,19 @@ void glint::read_pixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum 
     const bool up = read_up(g);
     auto src_x = static_cast<uint32_t>(cx0), src_y = static_cast<uint32_t>(up ? cy0 : static_cast<int32_t>(fb_h) - cy1);
     const uint32_t words = fmt_words(zf);
-    // Reads take plain surfaces: images inside a texture go through a scratch one
-    GlImagePlace at = depth || stencil ? fb_zs_place(g) : fb_color_place(g);
+    // Reads take plain surfaces: images inside a texture go through a scratch one, as do depth and stencil of two images
+    GlImagePlace at = depth ? fb_zs_place(g) : stencil ? fb_stencil_place(g) : fb_color_place(g);
+    const bool two = packed_ds && g.read_fbo && g.rfb.zs_apart;
     uint32_t scratch = 0u;
-    if (at.part) {
+    if (at.part || two) {
         if (!(scratch = gem_new(static_cast<uint32_t>(clip_w), static_cast<uint32_t>(clip_h), zf))) return set_err(GL_OUT_OF_MEMORY);
         const int32_t d[4] = {0, 0, clip_w, clip_h};
         const int32_t s[4] = {cx0, static_cast<int32_t>(src_y), cx1, static_cast<int32_t>(src_y) + clip_h};
         const uint32_t clip[4] = {0u, 0u, static_cast<uint32_t>(clip_w), static_cast<uint32_t>(clip_h)};
-        const uint32_t mask = depth || stencil ? abi::kPipeBlitDepth | abi::kPipeBlitStencil : abi::kPipeBlitColor;
+        const uint32_t mask = two ? abi::kPipeBlitDepth : depth || stencil ? abi::kPipeBlitDepth | abi::kPipeBlitStencil : abi::kPipeBlitColor;
         glsl_blit(scratch, 0u, at.handle, at.level, d, s, clip, mask, false, 0u, at.layer, abi::PipeFmt::kNone, at.view);
+        if (const GlImagePlace sten = fb_stencil_place(g); two)
+            glsl_blit(scratch, 0u, sten.handle, sten.level, d, s, clip, abi::kPipeBlitStencil, false, 0u, sten.layer);
         flush_cs();
         at = {scratch, 0u, 0u}, src_x = src_y = 0u;
     }

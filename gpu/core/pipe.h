@@ -364,6 +364,7 @@ struct State {
     Surface color[kMaxTargets];
     uint32_t ncolor = 0;
     Surface zs;
+    Surface stencil; // only if not in zs, see stencil_target()
     uint32_t empty_samples = 1; // samples of draws without any valid target
     Viewport vp; // viewport index 0
     bool scissor_en = false;
@@ -422,6 +423,7 @@ struct Dispatch {
 inline View view(const State& st, uint32_t i) { return i ? st.more_views[i - 1] : View{st.vp, st.scissor_en, st.scissor}; }
 
 // Samples per pixel of the bound targets
+inline const Surface& stencil_target(const State& st) { return st.stencil.valid() ? st.stencil : st.zs; }
 inline uint32_t target_samples(const State& st) {
     for (uint32_t i = 0; i < st.ncolor; ++i)
         if (st.color[i].valid()) return st.color[i].samples;
