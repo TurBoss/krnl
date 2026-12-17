@@ -104,6 +104,13 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
 - **Debug setting msaa 0:** caps offer sample count 1 only, with neither kPipeFeatTexMs nor sample
   shading, and format caps drop kFmtCapMultisample. GL and Vulkan then offer no multisampled
   visuals, renderbuffers or textures. Like gfx_stores, set it before clients start.
+- **OpenGL version by setting:** CIK reaches OpenGL 4.5 with all settings on, and also with only
+  upload_gpu, ring_write, fast_clear, hiz and tex_2d at 0. msaa 0 gives OpenGL 2.1, because GL 3.0
+  needs MAX_SAMPLES of at least 4. msaa 1 with gfx_stores and tess at 0 gives 3.3. 4.5 needs all
+  three. The Kabini-safe runs stay at 2.1 until multisampling is proven on the Kabini.
+  tmp/piglit-host-gcn/glver.sh lists what stops a set of settings below 4.5.
+- **Texture size:** 16384 texels per edge for 1D, 2D, cube and render targets. The T# stores
+  width and height minus one in 14 bits. 3D textures go up to 2048.
 - **Border colours:** S# BORDER_COLOR_TYPE TRANS_BLACK, OPAQUE_BLACK or OPAQUE_WHITE when the
   colour is one of those (or no wrap mode uses it), else REGISTER with BORDER_COLOR_PTR into the
   border table, as radeonsi does. The table has one entry per distinct colour and lives in video
