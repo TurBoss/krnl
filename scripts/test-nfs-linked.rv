@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Build with rivr/build/rivr --target x86-64-krnl -Os scripts/test-nfs-linked.rv -o test-nfs-linked
+// Run on krnl with a disposable writable NFS file and a path that does not exist.
+// The first file is overwritten. Use short paths so the kernel can batch the requests.
+import std;
+import std.io;
+
+fn isize main(isize argc, **u8 argv) {
+    if argc != 3 {
+        print("usage: test-nfs-linked /nfs/scratch /nfs/missing");
+        return 1;
+    }
+    [2048]u8 src;
+    [2048]u8 dst;
+    for (isize i = 0; i < 2048; i += 1)
+        src[i] = (i * 37 + 11) as u8;
+
+    // Exercise the linked close after an error, then reuse the same client.
+    if readfile(argv[2], &dst[0], 2048) >= 0 {
+        print("expected the second path to be missing");
+        return 1;
+    }
+    [4]i64 sizes = [2048, 2047, 19, 1];
+    for (isize k = 0; k < countof(sizes); k += 1) {
+        i64 n = sizes[k];
+        i64 w = writefile(argv[1], &src[0], n);
+        if w != n {
+            printf("writefile: expected %d, got %d\n", n, w);
+            return 1;
+        }
+        for (isize pass = 0; pass < 8; pass += 1) {
+            i64 r = readfile(argv[1], &dst[0], 2048);
+            if r != n {
+                printf("readfile: expected %d, got %d\n", n, r);
+                return 1;
+            }
+            for (isize i = 0; i < n as isize; i += 1) {
+                if dst[i] != src[i] {
+                    printf("bad byte at %d\n", i as i64);
+                    return 1;
+                }
+                dst[i] = 0;
+            }
+        }
+    }
+    print("PASS linked NFS reads and writes");
+    0
+}

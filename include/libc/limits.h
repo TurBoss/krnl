@@ -6,6 +6,14 @@
 
 #include_next <limits.h>
 
+#ifndef IOV_MAX
+#define IOV_MAX 1024
+#endif
+
+#ifndef SSIZE_MAX
+#define SSIZE_MAX __INTPTR_MAX__
+#endif
+
 #ifndef PATH_MAX
 #define PATH_MAX 4096
 #endif

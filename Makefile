@@ -581,7 +581,7 @@ $(USER_DIR)/libdbg_symbols.o: user/libdbg/symbols.cc user/libdbg/symbols.h user/
 $(DBG_LIB): $(USER_DIR)/libdbg.o $(USER_DIR)/libdbg_symbols.o
 	rm -f $@ && $(AR) rcs $@ $^
 
-$(USER_DIR)/libc.o: user/libc/libc.cc user/common/session.h include/libc/setjmp.h user/common/env_text.h user/common/file_position.h user/common/memops.h user/common/tlsf.h user/libc/fltconv.h user/libc/internal.h user/libc/lock.h include/libc/unistd.h include/libc/fcntl.h include/libc/sys/wait.h include/libc/string.h include/libc/stdlib.h include/libc/stdio.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
+$(USER_DIR)/libc.o: user/libc/libc.cc include/libc/sys/uio.h include/libc/sys/types.h include/libc/limits.h user/common/session.h include/libc/setjmp.h user/common/env_text.h user/common/file_position.h user/common/memops.h user/common/tlsf.h user/libc/fltconv.h user/libc/internal.h user/libc/lock.h include/libc/unistd.h include/libc/fcntl.h include/libc/sys/wait.h include/libc/string.h include/libc/stdlib.h include/libc/stdio.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
 
@@ -613,7 +613,7 @@ $(USER_DIR)/libc_scanf.o: user/libc/scanf.cc user/libc/fltconv.h include/libc/st
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
 
-$(USER_DIR)/libc_posix.o: user/libc/posix_ext.cc user/libc/internal.h user/libc/lock.h include/libc/errno.h include/libc/stdlib.h include/libc/string.h include/libc/time.h include/libc/sys/time.h include/libc/sys/socket.h include/libc/netinet/in.h include/libc/arpa/inet.h include/libc/netdb.h $(ABI_HDRS)
+$(USER_DIR)/libc_posix.o: user/libc/posix_ext.cc user/libc/internal.h user/libc/lock.h include/libc/errno.h include/libc/stdlib.h include/libc/string.h include/libc/time.h include/libc/sys/time.h include/libc/sys/socket.h include/libc/netinet/in.h include/libc/arpa/inet.h include/libc/netdb.h include/libc/termios.h include/libc/sys/ioctl.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
 
@@ -655,7 +655,7 @@ $(LIBCXX_LIB): $(USER_DIR)/libcxx_new.o $(USER_DIR)/libcxx_cxa_abi.o $(USER_DIR)
 	rm -f $@ && $(AR) rcs $@ $^
 
 # Core system servers (srv/), block subsystem (blk/), and networking subsystem (net/).
-$(USER_DIR)/cons-srv.elf: srv/cons-srv/main.cc user/common/ring_client.h user/common/ready_files.h user/common/shm_map.h $(ABI_HDRS) gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/cons-srv.elf: srv/cons-srv/main.cc include/abi/tty.h user/common/memops.h user/common/ring_client.h user/common/ready_files.h user/common/shm_map.h $(ABI_HDRS) gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c srv/cons-srv/main.cc -o $(USER_DIR)/cons-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/cons-srv.o $(USER_LIB)
@@ -945,10 +945,11 @@ $(USER_DIR)/tasktest.elf: user/tasktest/main.cc include/abi/pci.h user/common/pc
 	$(CXX) $(USER_CXXFLAGS) -c user/tasktest/main.cc -o $(USER_DIR)/tasktest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/tasktest.o $(LIBC_LIB)
 
-$(USER_DIR)/filetest.elf: user/filetest/main.cc user/common/file_position.h user/common/ring_client.h $(LIBC_LIB) $(USER_LD)
+$(USER_DIR)/filetest.elf: user/filetest/main.cc user/common/file_position.h user/common/ring_client.h include/libc/termios.h include/libc/sys/ioctl.h include/libc/signal.h $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/filetest/main.cc -o $(USER_DIR)/filetest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/filetest.o $(LIBC_LIB)
+$(USER_DIR)/filetest.elf: include/libc/sys/select.h include/libc/sys/uio.h
 
 $(USER_DIR)/threadtest.elf: user/threadtest/main.cc user/common/session.h user/common/tlsf.h include/libc/pthread.h include/libc/semaphore.h user/common/ring_client.h $(LIBC_LIB) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
@@ -1280,7 +1281,7 @@ $(USER_DIR)/virtio-gpu-drv.elf: gpu/drivers/virtio-gpu/main.cc $(ABI_HDRS) user/
 	$(CXX) $(USER_CXXFLAGS) -c gpu/drivers/virtio-gpu/main.cc -o $(USER_DIR)/virtio-gpu-drv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/virtio-gpu-drv.o $(USER_LIB)
 
-$(USER_DIR)/hid-srv.elf: hid/hid-srv/main.cc $(HID_DRV_H) $(HID_DRV_OBJS) $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/hid-srv.elf: hid/hid-srv/main.cc user/common/open_files.h user/common/ready_files.h user/common/vec.h $(HID_DRV_H) $(HID_DRV_OBJS) $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ihid -c hid/hid-srv/main.cc -o $(USER_DIR)/hid-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/hid-srv.o $(HID_DRV_OBJS) $(USER_LIB)

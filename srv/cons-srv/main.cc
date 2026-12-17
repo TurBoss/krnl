@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "common/ready_files.h"
+#include "abi/tty.h"
+#include "common/memops.h"
 #include "common/ring_client.h"
 #include "parport.h"
 #include "usr/usr.h"
@@ -393,6 +395,59 @@ private:
     gpu::Vec<Read> reads_;
 };
 
+struct Terminal {
+    abi::TtyWindow window{24, 80, 0, 0};
+    bool echo = false;
+    bool echo_raw = false; // Legacy rawon leaves echo to the shell.
+    bool signals = true;
+    bool min_byte = true;
+
+    bool echoes(const LineQueue& input) const { return echo && (!input.raw() || echo_raw); }
+};
+
+int32_t tty_control(Terminal& tty, LineQueue& input, const abi::IpcMsg& msg, char* page, bool& resized) {
+    if (!page) return abi::kErrInval;
+    char* payload = page + msg.shm_offset;
+    switch (static_cast<abi::TtyControl>(msg.file_offset)) {
+        case abi::TtyControl::kGetAttributes: {
+            abi::TtyAttributes attrs{0u, tty.min_byte ? 1u : 0u};
+            if (!input.raw()) attrs.local_flags |= abi::kTtyCanonical;
+            if (tty.echoes(input)) attrs.local_flags |= abi::kTtyEcho;
+            if (tty.signals) attrs.local_flags |= abi::kTtySignals;
+            usr::memops::copy_up(payload, &attrs, sizeof(attrs));
+            return abi::kErrOk;
+        }
+        case abi::TtyControl::kSetAttributes:
+        case abi::TtyControl::kSetAttributesFlush: {
+            abi::TtyAttributes attrs{};
+            usr::memops::copy_up(&attrs, payload, sizeof(attrs));
+            if (attrs.min_bytes > 1 || attrs.local_flags & ~(abi::kTtyCanonical | abi::kTtyEcho | abi::kTtySignals))
+                return abi::kErrInval;
+            if (msg.file_offset == static_cast<uint32_t>(abi::TtyControl::kSetAttributesFlush)) input.clear();
+            const bool raw = !(attrs.local_flags & abi::kTtyCanonical);
+            if (input.raw() != raw) input.set_raw(raw);
+            tty.echo = (attrs.local_flags & abi::kTtyEcho) != 0;
+            tty.echo_raw = true;
+            tty.signals = (attrs.local_flags & abi::kTtySignals) != 0;
+            tty.min_byte = attrs.min_bytes != 0;
+            return abi::kErrOk;
+        }
+        case abi::TtyControl::kGetWindow:
+            usr::memops::copy_up(payload, &tty.window, sizeof(tty.window));
+            return abi::kErrOk;
+        case abi::TtyControl::kSetWindow: {
+            abi::TtyWindow window{};
+            usr::memops::copy_up(&window, payload, sizeof(window));
+            resized = window.rows != tty.window.rows || window.cols != tty.window.cols ||
+                      window.xpixel != tty.window.xpixel || window.ypixel != tty.window.ypixel;
+            tty.window = window;
+            return abi::kErrOk;
+        }
+        default:
+            return abi::kErrNotTty;
+    }
+}
+
 // Pseudo-terminals at /dev/pts/N/{master,slave,ctl}; "ptmx" allocates one and returns its ctl.
 class PtyTable {
 public:
@@ -416,7 +471,8 @@ public:
     // Answers the request, and before it the parked reads that it gave input. report() tells what is ready then.
     template <typename Report> void serve(const abi::IpcMsg& msg, char* client_page, Report report) {
         bool parked = false;
-        const uint32_t status = handle(msg, client_page, parked), idx = (msg.fid - 1u) / 3u;
+        uint32_t resize_pid = 0;
+        const uint32_t status = handle(msg, client_page, parked, resize_pid), idx = (msg.fid - 1u) / 3u;
         if (msg.fid != 0 && idx < ptys_.size()) {
             Pty& p = *ptys_[idx];
             while (!p.readers.empty() && p.readable())
@@ -428,25 +484,35 @@ public:
         }
         report();
         if (!parked) usr::ring_call(*ring_, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0, status, 103));
+        signal(resize_pid, abi::kSigWinch);
     }
 
 private:
     struct Pty;
 
-    uint32_t handle(const abi::IpcMsg& msg, char* client_page, bool& parked) {
-        const uint32_t status = answer(msg, client_page, parked);
+    uint32_t handle(const abi::IpcMsg& msg, char* client_page, bool& parked, uint32_t& resize_pid) {
+        const uint32_t status = answer(msg, client_page, parked, resize_pid);
         if (!usr::msg_nonblock(msg) || msg.len == 0) return status;
         const bool nothing = status == 0 && msg.op == static_cast<uint32_t>(abi::OpCode::kRead) && (msg.fid - 1u) % 3u == kMaster;
         return nothing || status == static_cast<uint32_t>(abi::kErrAgain) ? static_cast<uint32_t>(abi::kErrWouldBlock) : status;
     }
 
-    uint32_t answer(const abi::IpcMsg& msg, char* client_page, bool& parked) {
+    uint32_t answer(const abi::IpcMsg& msg, char* client_page, bool& parked, uint32_t& resize_pid) {
         if (msg.op == static_cast<uint32_t>(abi::OpCode::kOpen)) return open(msg);
         if (msg.fid == 0) return static_cast<uint32_t>(abi::kErrBadFd);
         const uint32_t idx = (msg.fid - 1u) / 3u, role = (msg.fid - 1u) % 3u;
         if (idx >= ptys_.size() || !ptys_[idx]->used) return static_cast<uint32_t>(abi::kErrBadFd);
         Pty& p = *ptys_[idx];
-        if (msg.op == static_cast<uint32_t>(abi::OpCode::kIsatty)) return role == kSlave ? 1u : 0u;
+        if (msg.op == static_cast<uint32_t>(abi::OpCode::kIsatty)) {
+            return role == kSlave || (role == kMaster && (msg.file_offset & abi::kIsattyPosix)) ? 1u : 0u;
+        }
+        if (msg.op == static_cast<uint32_t>(abi::OpCode::kTtyControl)) {
+            if (role == kCtl) return abi::kErrNotTty;
+            bool resized = false;
+            const int32_t status = tty_control(p.tty, p.m2s, msg, client_page, resized);
+            if (resized) resize_pid = p.fg_pid;
+            return status;
+        }
         if (msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) {
             closed(idx, role);
             return abi::kErrOk;
@@ -463,6 +529,7 @@ private:
         }
         if (msg.op != static_cast<uint32_t>(abi::OpCode::kRead)) return static_cast<uint32_t>(abi::kErrNotImpl);
         if (msg.shm_id == 0 || !client_page) return static_cast<uint32_t>(abi::kErrInval);
+        if (role == kSlave && p.m2s.raw() && !p.tty.min_byte && !p.readable()) return 0;
         if (role == kSlave && msg.file_offset == 1 && !usr::msg_nonblock(msg) &&
             (!p.readable() || !p.readers.empty()) && p.readers.add(msg)) {
             parked = true;
@@ -488,18 +555,20 @@ private:
         ByteQueue s2m{kOutputLimit};
         ParkedReads readers; // of the slave
         uint32_t idx = 0, fg_pid = 0, owner = 0;
-        uint8_t open_roles = 0;
-        bool echo = false, hup = false, used = false, fixed = false;
+        uint32_t opens[3]{};
+        Terminal tty{};
+        bool hup = false, used = false, fixed = false;
 
         void reset() {
             m2s.clear();
             m2s.set_raw(false);
             s2m.clear();
             fg_pid = 0;
-            echo = hup = false;
+            tty = {};
+            hup = false;
         }
         bool readable() const { return hup || m2s.ready(); }
-        void echo_str(const char* s) { if (echo) (void)s2m.push(s, usr::cstr_len(s)); }
+        void echo_str(const char* s) { if (tty.echoes(m2s)) (void)s2m.push(s, usr::cstr_len(s)); }
     };
 
     static uint32_t fid(uint32_t idx, uint32_t role) { return idx * 3u + role + 1u; }
@@ -536,13 +605,13 @@ private:
         };
         if (is(0, "ptmx")) {
             uint32_t idx = kReserved;
-            while (idx < ptys_.size() && (ptys_[idx]->used || ptys_[idx]->open_roles)) ++idx;
+            while (idx < ptys_.size() && ptys_[idx]->used) ++idx;
             Pty* p = (idx < ptys_.size()) ? ptys_[idx] : add(false);
             if (!p) return static_cast<uint32_t>(abi::kErrNoMem);
             p->reset();
             p->used = true;
             p->owner = msg.client_id;
-            p->open_roles = 1u << kCtl;
+            p->opens[kCtl] = 1;
             return fid(idx, kCtl);
         }
         uint32_t idx = 0;
@@ -557,17 +626,18 @@ private:
         Pty& p = *ptys_[idx];
         // Only the allocating task may drive an allocated PTY's master side.
         if (role == kMaster && !p.fixed && p.owner != msg.client_id) return static_cast<uint32_t>(abi::kErrPerm);
-        p.open_roles = static_cast<uint8_t>(p.open_roles | (1u << role));
+        ++p.opens[role];
         return fid(idx, role);
     }
 
-    // The kernel reports a close once the last fd sharing a fid goes away.
+    // Each open gets one close notification, even if its descriptor was duplicated.
     void closed(uint32_t idx, uint32_t role) {
         Pty& p = *ptys_[idx];
-        p.open_roles = static_cast<uint8_t>(p.open_roles & ~(1u << role));
+        if (p.opens[role] == 0) return;
+        --p.opens[role];
         if (p.fixed) return;
-        if (role == kMaster) hangup(p);
-        if (p.open_roles == 0) {
+        if (role == kMaster && p.opens[kMaster] == 0) hangup(p);
+        if (p.opens[kMaster] == 0 && p.opens[kSlave] == 0 && p.opens[kCtl] == 0) {
             while (!p.readers.empty()) p.readers.answer_first(*ring_, [](char*, uint32_t) { return static_cast<int32_t>(abi::kErrReset); });
             p.reset();
             p.used = false;
@@ -579,14 +649,15 @@ private:
         size_t i = 0;
         for (; i < n; ++i) {
             char c = src[i];
-            if (p.m2s.raw()) {
-                if (!p.m2s.push(c)) break;
-                continue;
-            }
-            if (c == 0x03) { // Ctrl-C: flush the line and interrupt the foreground task
+            if (p.tty.signals && c == 0x03) { // Ctrl-C: flush the line and interrupt the foreground task
                 p.m2s.clear();
                 p.echo_str("^C\r\n");
                 signal(p.fg_pid, abi::kSigInt);
+                continue;
+            }
+            if (p.m2s.raw()) {
+                if (!p.m2s.push(c)) break;
+                if (p.tty.echoes(p.m2s)) (void)p.s2m.push(c);
                 continue;
             }
             if (c == kCtrlD) {
@@ -602,7 +673,7 @@ private:
             }
             if (c == '\r') c = '\n';
             if (!p.m2s.push(c)) break;
-            if (!p.echo) continue;
+            if (!p.tty.echoes(p.m2s)) continue;
             if (c == '\n') {
                 p.echo_str("\r\n");
             } else if (static_cast<uint8_t>(c) < 0x20 && c != '\t') {
@@ -632,7 +703,7 @@ private:
         n = usr::append_str(st, n, " fg=");
         n = usr::append_uint(st, n, p.fg_pid);
         n = usr::append_str(st, n, p.m2s.raw() ? " raw=1" : " raw=0");
-        n = usr::append_str(st, n, p.echo ? " echo=1" : " echo=0");
+        n = usr::append_str(st, n, p.tty.echo ? " echo=1" : " echo=0");
         n = usr::append_str(st, n, p.hup ? " hup=1\n" : " hup=0\n");
         const size_t at = offset < n ? static_cast<size_t>(offset) : n;
         n = n - at < len ? n - at : len;
@@ -659,15 +730,21 @@ private:
             return !w[i] && i == len;
         };
         if (is("reset")) {
+            const abi::TtyWindow window = p.tty.window;
             p.reset();
+            p.tty.window = window;
         } else if (is("rawon")) {
             p.m2s.set_raw(true);
+            p.tty.echo_raw = false;
+            p.tty.signals = false;
+            p.tty.min_byte = true;
         } else if (is("rawoff")) {
             p.m2s.set_raw(false);
+            p.tty.signals = true;
         } else if (is("echoon")) {
-            p.echo = true;
+            p.tty.echo = true;
         } else if (is("echooff")) {
-            p.echo = false;
+            p.tty.echo = false;
         } else if (is("hangup")) {
             hangup(p);
         } else if (is("free")) {
@@ -736,6 +813,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     constexpr uint32_t kStageLimit = 4096; // received during transmit, before the line discipline ran
     constexpr size_t kMaxUarts = 4;
     struct UartPort {
+        Terminal tty{};
         abi::ConsoleDevInfo dev{};
         bool     present = false;
         bool     dtr = true;
@@ -755,6 +833,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     UartPort uarts[kMaxUarts]{};
     uarts[0].dev = dev;
     uarts[0].present = true;
+    uarts[0].tty.echo = true;
 
     static constexpr uint16_t kComPorts[kMaxUarts] = {0x3F8u, 0x2F8u, 0x3E8u, 0x2E8u};
     static constexpr uint32_t kComIrqs[kMaxUarts]  = {4u, 3u, 4u, 3u};
@@ -830,7 +909,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     auto push_rx_char = [&](UartPort& u, char c) {
         if (!u.rx.raw()) {
-            if (c == 0x03) { // Ctrl-C -> SIGINT to foreground task
+            if (u.tty.signals && c == 0x03) { // Ctrl-C -> SIGINT to foreground task
                 send_sigint(u);
                 return;
             }
@@ -848,21 +927,22 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     };
 
     auto rx_input = [&](UartPort& u, char ch) {
-        if (ch == 0x03 && u.fg_pid != 0) {
-            hw_write(u.dev, "^C\n", 3, &u.stage);
+        const bool echo = u.tty.echoes(u.rx);
+        if (u.tty.signals && ch == 0x03 && (!u.rx.raw() || u.fg_pid != 0)) {
+            if (echo || u.rx.raw()) hw_write(u.dev, "^C\n", 3, &u.stage);
             send_sigint(u);
-        } else if (u.rx.raw() || ch == kCtrlD) {
+        } else if (u.rx.raw()) {
+            if (echo) hw_putc_raw(u.dev, ch, &u.stage);
             push_rx_char(u, ch);
-        } else if (ch == 0x03) {
-            hw_write(u.dev, "^C\n", 3, &u.stage);
-            send_sigint(u);
+        } else if (ch == kCtrlD) {
+            push_rx_char(u, ch);
         } else if (ch == '\r' || ch == '\n') {
-            hw_write(u.dev, "\n", 1, &u.stage);
+            if (echo) hw_write(u.dev, "\n", 1, &u.stage);
             push_rx_char(u, '\n');
         } else if (ch == '\b' || ch == 0x7F) {
-            if (u.rx.erase()) hw_write(u.dev, "\b \b", 3, &u.stage);
-        } else if (ch >= 0x20 && ch < 0x7F) {
-            hw_putc_raw(u.dev, ch, &u.stage);
+            if (u.rx.erase() && echo) hw_write(u.dev, "\b \b", 3, &u.stage);
+        } else if (ch == 0x03 || (ch >= 0x20 && ch < 0x7F)) {
+            if (echo && ch != 0x03) hw_putc_raw(u.dev, ch, &u.stage);
             push_rx_char(u, ch);
         }
     };
@@ -999,10 +1079,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         } else if (n >= 5 && src[0] == 'r' && src[1] == 'a' && src[2] == 'w' &&
                                    src[3] == 'o' && src[4] == 'n') {
                             u.rx.set_raw(true);
+                            u.tty.echo_raw = false;
+                            u.tty.signals = true;
+                            u.tty.min_byte = true;
                             reply_status = static_cast<uint32_t>(n);
                         } else if (n >= 6 && src[0] == 'r' && src[1] == 'a' && src[2] == 'w' &&
                                    src[3] == 'o' && src[4] == 'f' && src[5] == 'f') {
                             u.rx.set_raw(false);
+                            u.tty.signals = true;
                             reply_status = static_cast<uint32_t>(n);
                         } else if (n >= 5 && src[0] == 'c' && src[1] == 't' && src[2] == 'r' &&
                                    src[3] == 'l' && src[4] == 'c') {
@@ -1169,8 +1253,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
             UartPort& u = uart_of(usr::msg_endpoint(msg));
             const bool console = &u == &uarts[0];
+            bool resized = false;
             if (msg.op == static_cast<uint32_t>(abi::OpCode::kIsatty)) {
                 reply_status = 1u;
+            } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kTtyControl)) {
+                drain_uart_rx(u);
+                reply_status = tty_control(u.tty, u.rx, msg, client_page, resized);
+                polled.update(ring, events_of);
             } else if (msg.op != static_cast<uint32_t>(abi::OpCode::kRead) &&
                        msg.op != static_cast<uint32_t>(abi::OpCode::kWrite)) {
                 reply_status = other_op(msg.op);
@@ -1181,11 +1270,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     drain_uart_rx(u);
                     // Interactive reads wait for input in order, without holding up other clients.
                     const bool waits = !u.rx.ready() || !u.parked.empty();
-                    if (console && msg.file_offset == 1 && waits && !nonblock &&
+                    const bool immediate = u.rx.raw() && !u.tty.min_byte;
+                    if (console && msg.file_offset == 1 && waits && !immediate && !nonblock &&
                         u.parked.add(msg)) {
                         continue;
                     }
-                    reply_status = waits && nonblock ? static_cast<uint32_t>(abi::kErrWouldBlock)
+                    reply_status = waits && nonblock && !immediate ? static_cast<uint32_t>(abi::kErrWouldBlock)
                                                      : rx_take(u, client_page + msg.shm_offset, msg.len);
                     polled.update(ring, events_of);
                 }
@@ -1204,6 +1294,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
                                                0, 0, reply_status, 104));
+            if (resized && u.fg_pid != 0) {
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSignal, u.fg_pid, 0, 0, abi::kSigWinch, 110));
+            }
         } else if (r < 0 && r != abi::kErrAgain) {
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 115));
         }

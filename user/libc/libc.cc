@@ -5,6 +5,7 @@
 #include "libc/unistd.h"
 #include "libc/fcntl.h"
 #include "libc/sys/wait.h"
+#include "libc/sys/uio.h"
 #include "libc/sys/stat.h"
 #include "libc/sys/socket.h"
 #include "libc/dirent.h"
@@ -496,6 +497,22 @@ int32_t set_env(const char* text, size_t len) {
 
 namespace krnl_libc {
 
+int32_t tty_control(int fd, abi::TtyControl cmd, void* data, uint32_t len, bool write) {
+    if (fd < 0) return abi::kErrBadFd;
+    abi::Sqe sq = usr::make_sqe(abi::OpCode::kTtyControl, static_cast<uint32_t>(fd), 0, len,
+                               static_cast<uint32_t>(cmd), 2);
+    sq.flags = abi::kSqeFlagWaitReply;
+    if (len != 0) {
+        if (!ensure_libc_shm()) return abi::kErrNoMem;
+        if (write) memcpy(t_shm_buf, data, len);
+        sq.flags |= abi::kSqeFlagShm;
+        sq.aux[0] = t_shm_id;
+    }
+    const int32_t r = ring_call_retry(libc_ring(), sq);
+    if (r == 0 && len != 0 && !write) memcpy(data, t_shm_buf, len);
+    return r;
+}
+
 __thread Thread* t_self;
 bool g_threaded = false;
 Thread* g_first = nullptr;
@@ -766,7 +783,8 @@ int open(const char* path, int flags, ...) {
         if (flags & O_NONBLOCK) (void)krnl_libc::file_status(r, abi::kStatusSet | abi::kStatusNonBlock);
         return static_cast<int>(r);
     }
-    errno = r == abi::kErrAgain ? ETIMEDOUT : r == abi::kErrNoMem ? EMFILE : r == abi::kErrExists ? EEXIST : ENOENT;
+    errno = r == abi::kErrAgain ? ETIMEDOUT : r == abi::kErrNoMem ? EMFILE :
+            r == abi::kErrBusy ? EBUSY : r == abi::kErrExists ? EEXIST : ENOENT;
     return -1;
 }
 
@@ -883,7 +901,8 @@ off_t lseek(int fd, off_t offset, int whence) {
     }
     usr::FilePosition pos(libc_ring(), fd);
     const uint64_t base = whence == SEEK_END ? usr::file_size(libc_ring(), fd, pos.at) : pos.at;
-    const int64_t to = static_cast<int64_t>(base) + offset;
+    int64_t to;
+    if (__builtin_add_overflow(static_cast<int64_t>(base), offset, &to)) { errno = EOVERFLOW; return -1; }
     if (to >= 0) pos.at = static_cast<uint64_t>(to);
     return result(to);
 }
@@ -961,6 +980,47 @@ ssize_t write(int fd, const void* buf, size_t count) {
     if (r > 0 && f->append) pos.at = usr::file_size(libc_ring(), fd, pos.at);
     return r;
 }
+
+// Present one operation to the descriptor. In particular a short pipe read
+// must not wait for the next vector, and one datagram must stay one datagram.
+static ssize_t vector_io(int fd, const iovec* iov, int count, bool writing) {
+    if (count < 0 || count > IOV_MAX) { errno = EINVAL; return -1; }
+    if (!iov && count) { errno = EFAULT; return -1; }
+    size_t size = 0;
+    int first = -1;
+    for (int i = 0; i < count; ++i) {
+        if (!iov[i].iov_len) continue;
+        if (iov[i].iov_len > SSIZE_MAX - size) { errno = EINVAL; return -1; }
+        if (!iov[i].iov_base) { errno = EFAULT; return -1; }
+        if (first < 0) first = i;
+        size += iov[i].iov_len;
+    }
+    if (!size) return 0;
+    if (iov[first].iov_len == size)
+        return writing ? write(fd, iov[first].iov_base, size) : read(fd, iov[first].iov_base, size);
+
+    unsigned char local[512];
+    auto* buf = size <= sizeof(local) ? local : static_cast<unsigned char*>(malloc(size));
+    if (!buf) { errno = ENOMEM; return -1; }
+    const auto copy = [&](size_t bytes) {
+        size_t at = 0;
+        for (int i = first; i < count && at < bytes; ++i) {
+            const size_t n = iov[i].iov_len < bytes - at ? iov[i].iov_len : bytes - at;
+            if (!n) continue;
+            if (writing) memcpy(buf + at, iov[i].iov_base, n);
+            else memcpy(iov[i].iov_base, buf + at, n);
+            at += n;
+        }
+    };
+    if (writing) copy(size);
+    const ssize_t result = writing ? write(fd, buf, size) : read(fd, buf, size);
+    if (!writing && result > 0) copy(static_cast<size_t>(result));
+    if (buf != local) free(buf);
+    return result;
+}
+
+ssize_t readv(int fd, const iovec* iov, int count) { return vector_io(fd, iov, count, false); }
+ssize_t writev(int fd, const iovec* iov, int count) { return vector_io(fd, iov, count, true); }
 
 int close(int fd) {
     set_file(fd, nullptr);
@@ -1616,11 +1676,12 @@ int feof(FILE* stream) { return (stream && stream->eof) ? 1 : 0; }
 int ferror(FILE* stream) { return (stream && stream->err) ? 1 : 0; }
 void clearerr(FILE* stream) { if (stream) { stream->eof = false; stream->err = false; } }
 
-int fseek(FILE* stream, long offset, int whence) {
-    if (!stream) return -1;
+int fseeko(FILE* stream, off_t offset, int whence) {
+    if (!stream) { errno = EINVAL; return -1; }
     StreamGuard g(stream);
     if (is_stream(stream->fd)) { errno = ESPIPE; return -1; }
-    if (whence == SEEK_CUR) offset -= static_cast<long>(stream->unread()) + (stream->unget_ch >= 0);
+    const off_t buffered = static_cast<off_t>(stream->unread()) + (stream->unget_ch >= 0);
+    if (whence == SEEK_CUR && __builtin_sub_overflow(offset, buffered, &offset)) { errno = EOVERFLOW; return -1; }
     if (lseek(stream->fd, offset, whence) < 0) return -1;
     stream->rbuf_len = stream->rbuf_at = 0; // lseek counted what was unread
     (void)stop_reading(stream);
@@ -1628,12 +1689,25 @@ int fseek(FILE* stream, long offset, int whence) {
     return 0;
 }
 
-long ftell(FILE* stream) {
-    if (!stream) return -1L;
+off_t ftello(FILE* stream) {
+    if (!stream) { errno = EINVAL; return -1; }
     StreamGuard g(stream);
     const off_t at = lseek(stream->fd, 0, SEEK_CUR);
-    return at < 0 ? -1L : static_cast<long>(at) - static_cast<long>(stream->unread()) - (stream->unget_ch >= 0);
+    return at < 0 ? -1 : at - stream->unread() - (stream->unget_ch >= 0);
 }
+
+int fseek(FILE* stream, long offset, int whence) { return fseeko(stream, offset, whence); }
+
+long ftell(FILE* stream) {
+    const off_t at = ftello(stream);
+    if (at > __LONG_MAX__) { errno = EOVERFLOW; return -1; }
+    return static_cast<long>(at);
+}
+
+// off_t is already 64 bits on all krnl targets.
+FILE* fopen64(const char* path, const char* mode) { return fopen(path, mode); }
+int fseeko64(FILE* stream, off64_t offset, int whence) { return fseeko(stream, offset, whence); }
+off64_t ftello64(FILE* stream) { return ftello(stream); }
 
 void rewind(FILE* stream) {
     StreamGuard g(stream);

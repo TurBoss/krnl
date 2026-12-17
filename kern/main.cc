@@ -7,6 +7,7 @@
 #include "abi/isa.h"
 #include "abi/pci.h"
 #include "abi/ring.h"
+#include "abi/tty.h"
 #include "abi/syscall.h"
 #include "bytebuf.h"
 #include "idset.h"
@@ -5729,15 +5730,27 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 out += g_boot->modules[i].name;
             }
         } else if (fd.server_fid == 7) { // /
-            out += "boot/ dev/ etc/ ";
+            static constexpr const char* kRootDirs[] = {"boot", "dev", "etc", "net", "proc", "srv", "tmp"};
+            for (const char* name : kRootDirs) {
+                if (!out.empty()) out += ' ';
+                out += name;
+                out += '/';
+            }
             for (size_t i = 0; i < g_services.size(); ++i) {
                 const ServiceEndpoint& svc = g_services[i];
-                if (svc.active && svc.is_prefix && str_eq(svc.path.data(), svc.path.size(), "/ext2")) {
-                    out += "ext2/ ";
-                    break;
-                }
+                if (!svc.active || !svc.is_prefix || svc.path.size() <= 1) continue;
+                const char* name = svc.path.data() + 1;
+                const size_t len = svc.path.size() - 1;
+                size_t pos = 0;
+                while (pos < len && name[pos] != '/') ++pos;
+                if (pos != len) continue;
+                bool listed = false;
+                for (const char* builtin : kRootDirs) listed |= str_eq(name, len, builtin);
+                if (listed) continue;
+                out += ' ';
+                out += name;
+                out += '/';
             }
-            out += "net/ proc/ srv/ tmp/";
         } else if (fd.server_fid == 8) { // /srv
             static constexpr const char* kSrvNames[] = {"cons", "blk", "ext2", "net", "tmpfs", "svc"};
             bool first = true;
@@ -5871,30 +5884,56 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     return fd.kind == FdKind::kService ? no_service(fd) : abi::kErrNotImpl;
 }
 
-// Terminal servers answer for their own descriptors, e.g. a PTY slave but not its master.
-int32_t handle_isatty(Task* t, const abi::Sqe& sqe, bool* should_resched) {
-    if (t->pending_ipc_done && t->pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kIsatty)) {
+// Terminal servers distinguish their data descriptors from control files on the same endpoint.
+int32_t handle_terminal(Task* t, const abi::Sqe& sqe, bool* should_resched) {
+    if (t->pending_ipc_done && t->pending_ipc_op == sqe.opcode) {
         t->pending_ipc_done = false;
         t->pending_ipc_op = 0;
-        return t->pending_ipc_status == 1 ? 1 : 0;
+        return t->pending_ipc_status;
     }
-    // Unbound standard descriptors of disk executables fall back to /dev/cons.
+    const auto op = static_cast<abi::OpCode>(sqe.opcode);
+    const bool probe = op == abi::OpCode::kIsatty;
     Task& m = process_of(t);
-    if (!m.fds.open(sqe.handle)) return m.reserve_stdio && sqe.handle < 3 ? 1 : abi::kErrBadFd;
+    // Unbound standard descriptors of disk executables fall back to /dev/cons.
+    if (!m.fds.open(sqe.handle)) {
+        const bool implicit_console = probe && !(sqe.op_flags & abi::kIsattyPosix) && m.reserve_stdio && sqe.handle < 3;
+        return implicit_console ? 1 : abi::kErrBadFd;
+    }
     const FdEntry& fd = m.fds[sqe.handle];
     ServiceEndpoint* const server = service_of(fd);
-    if (!server) return 0;
+    if (!server || !server->terminal || server->remote_cpu != 0) return probe ? 0 : abi::kErrNotTty;
+
+    uint32_t bytes = 0;
+    if (!probe) {
+        switch (static_cast<abi::TtyControl>(sqe.op_flags)) {
+            case abi::TtyControl::kGetAttributes:
+            case abi::TtyControl::kSetAttributes:
+            case abi::TtyControl::kSetAttributesFlush: bytes = sizeof(abi::TtyAttributes); break;
+            case abi::TtyControl::kGetWindow:
+            case abi::TtyControl::kSetWindow: bytes = sizeof(abi::TtyWindow); break;
+            default: return abi::kErrNotTty;
+        }
+        if (sqe.len != bytes || (bytes && (!(sqe.flags & abi::kSqeFlagShm) ||
+            !validate_shm_range(static_cast<uint32_t>(sqe.aux[0]), sqe.offset, bytes)))) return abi::kErrInval;
+    }
+
     ServiceEndpoint& svc = *server;
-    if (!svc.terminal || svc.remote_cpu != 0) return 0;
-    if (!svc.room()) return wait_service_space(t, fd.service_idx, abi::OpCode::kIsatty, should_resched);
+    if (!svc.room()) return wait_service_space(t, fd.service_idx, op, should_resched);
     abi::IpcMsg& msg = svc.at(svc.tail);
     msg = {};
     msg.req_id = new_req_id();
     msg.client_id = t->pid;
     msg.client_uid = t->uid;
     msg.client_gid = t->gid;
-    msg.op = static_cast<uint32_t>(abi::OpCode::kIsatty);
+    msg.op = sqe.opcode;
     msg.fid = fd.server_fid;
+    msg.file_offset = sqe.op_flags;
+    if (bytes) {
+        msg.len = bytes;
+        msg.shm_id = static_cast<uint32_t>(sqe.aux[0]);
+        msg.shm_offset = static_cast<uint32_t>(sqe.offset);
+        shm_grant(svc.owner_task_idx, msg.shm_id);
+    }
     ++svc.tail;
     wake_service_waiters(fd.service_idx);
     t->set_state(TaskState::kBlocked);
@@ -5905,7 +5944,7 @@ int32_t handle_isatty(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     await_reply(*t);
     t->blocked_xcore = false;
     t->pending_ipc_done = false;
-    t->pending_ipc_op = static_cast<uint8_t>(abi::OpCode::kIsatty);
+    t->pending_ipc_op = sqe.opcode;
     *should_resched = true;
     return abi::kErrAgain;
 }
@@ -8527,7 +8566,7 @@ void deliver_signal(size_t task_idx, uint32_t sig) {
         return;
     }
     const hal::VirtAddr handler = (sig == abi::kSigKill) ? abi::kSigDfl : p.sig_handlers[sig];
-    if (handler == abi::kSigIgn) return;
+    if (handler == abi::kSigIgn || (handler == abi::kSigDfl && sig == abi::kSigWinch)) return;
     const hal::VirtAddr stack = t.sig_stack_top ? t.sig_stack_top : own_signal_stack(t);
     if (handler != abi::kSigDfl && stack != 0) {
         if (!takes_signals(t) || (t.stopped & kStopDebug) != 0 || (t.running_on_cpu >= 0 && t.running_on_cpu != static_cast<int32_t>(current_cpu()))) {
@@ -8627,7 +8666,7 @@ int32_t handle_signal(Task* caller, const abi::Sqe& sqe, bool* should_resched) {
         return abi::kErrPerm;
     }
     if ((caller->caps & kCapSuper) == 0 &&
-        !((caller->caps & kCapConsole) != 0 && (sig == abi::kSigInt || sig == abi::kSigHup)) &&
+        !((caller->caps & kCapConsole) != 0 && (sig == abi::kSigInt || sig == abi::kSigHup || sig == abi::kSigWinch)) &&
         t.parent_tid != caller->pid && t.uid != caller->uid) {
         return abi::kErrPerm;
     }
@@ -10319,7 +10358,8 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         case abi::OpCode::kRead:
             return handle_read(t, sqe, should_resched);
         case abi::OpCode::kIsatty:
-            return handle_isatty(t, sqe, should_resched);
+        case abi::OpCode::kTtyControl:
+            return handle_terminal(t, sqe, should_resched);
         case abi::OpCode::kFtruncate:
         case abi::OpCode::kWrite:
             return handle_write(t, sqe, should_resched);
@@ -10498,6 +10538,16 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 }
                 t->sig_stack_top = st;
             }
+            if (sqe.aux[1] != 0) {
+                const auto slot = static_cast<hal::VirtAddr>(sqe.aux[1]);
+                const auto previous = static_cast<hal::VirtAddr>(sqe.aux[2]);
+                const auto callback = static_cast<hal::VirtAddr>(sqe.offset);
+                hal::VirtAddr old = 0;
+                if ((slot & (alignof(hal::VirtAddr) - 1u)) ||
+                    !copy_from_user(&old, slot, sizeof(old)) ||
+                    (previous != 0 && !copy_to_user(previous, &old, sizeof(old))) ||
+                    !copy_to_user(slot, &callback, sizeof(callback))) return abi::kErrPerm;
+            }
             process_of(t).sig_handlers[sig] = h;
             return abi::kErrOk;
         }
@@ -10617,8 +10667,8 @@ int32_t dispatch_linked_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched, 
     }
 
     const bool wait_io = (sqe.flags & abi::kSqeFlagWaitReply) &&
-                         (sqe.opcode == static_cast<uint8_t>(abi::OpCode::kRead) ||
-                          sqe.opcode == static_cast<uint8_t>(abi::OpCode::kWrite));
+                         (op == abi::OpCode::kRead || op == abi::OpCode::kWrite ||
+                          op == abi::OpCode::kTtyControl || op == abi::OpCode::kIsatty);
     if (res == abi::kErrAgain && *should_resched && (linked || use_last_fd || wait_io || op == abi::OpCode::kPoll || t->blocked_space_svc1)) {
         *retry_in_place = true;
         return res;
