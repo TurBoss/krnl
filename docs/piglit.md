@@ -136,3 +136,13 @@ tmp/piglit-rshd <host> <list> <outdir> 30 'svc start gpu-srv' 'svc start nfs-srv
   (40, 215, 0) instead of (0, 255, 0). The tests compare with a plain input and expect that one at the pixel centre.
   The software pipe evaluates it at each sample, which GLSL 4.60 section 4.5 allows: an input with neither `centroid`
   nor `sample` "may be interpolated anywhere within the pixel and a single value may be assigned to each sample".
+
+## 6. Open Work on libGL
+
+Skipped on every driver, the hardware does not matter:
+
+- `GL_EXT_separate_shader_objects`, the version before the one of ARB (12 tests).
+- The options `GL_NV_vertex_program2_option` and `GL_NV_fragment_program_option` of assembly programs, and a second address
+  register (14).
+- `GL_EXT_texture_buffer_object` (2).
+- `GL_3DFX_texture_compression_FXT1` (1), where the sampler knows the format, as on Intel.

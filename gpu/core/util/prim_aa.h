@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include "core/pipe.h"
 #include "core/shader/ir.h"
 #include <stdint.h>
 
@@ -30,6 +31,14 @@ bool line_aa_gs(const gpu::Vec<gpu::shader::Io>& vs_out, uint64_t flat, bool fir
 // constants at binding *b (the first free one). Front facing reads true. False when it addresses colour outputs
 // relatively or already reads kLineVarying.
 bool line_aa_fs(const gpu::shader::Module& in, gpu::shader::Module& out, uint16_t* b);
+
+// Whether a draw has smooth lines that can be such quads: not of a geometry or evaluation program, with stream output or in
+// several viewports. The stipple of strips goes on across their segments, that of the quads does not.
+bool line_aa_draw(const pipe::State& st, const pipe::Draw& dr);
+// Bit i: output i of the vertex stage is flat for these inputs of the fragment stage
+uint64_t line_aa_flat(const gpu::Vec<gpu::shader::Io>& vs_out, const gpu::Vec<gpu::shader::Io>& fs_in, uint32_t raster_flags);
+// Raster state of the quads: neither culled, offset nor two-sided, the fragment program has the stipple
+void line_aa_raster(pipe::Raster& rs);
 
 // Smooth points the rasterizer draws as squares of their size with PointCoord across them: the copy of fragment
 // module in that multiplies the alpha of its colour outputs by clamp(size / 2 - distance from the centre, 0, 1),

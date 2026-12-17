@@ -329,6 +329,13 @@ per command. Larger payloads corrupted terminal text on HD 3000. Wider rows use 
     execution mask (7, "Vertex Shader Stage"), the GS unit in its dispatch mask (2b, `3DSTATE_GS`, Dispatch Mode).
 - Without a geometry shader the hardware counts the triangles of quads and polygons in `gl_PrimitiveID`
   (`HwCaps::polygon_ids`); a fragment program variant shifts the id.
+- "Smooth lines": the antialiasing of the rasterizer gives short segments full pixels, GL wants the covered area (GL 4.6
+  compatibility 14.5.2.2). So lines are quads from a geometry program with the coverage in the fragment program
+  (`core/util/prim_aa.h`, `line_quads()` in `render_pipe.cc`), only while `GL_LINE_SMOOTH` is on. The hardware still draws those
+  with another geometry or evaluation program, stream output, several viewports, stippled strips, integer targets, and while
+  a query counts primitives or statistics. `set line_quads 0` in `/dev/fb0/ctl` leaves all to the hardware.
+  Surface Pro 3, ns for each smooth line, width 1: 54 instead of 20 (2 pixels long), 172 instead of 111 (20), 1243 instead of
+  936 (200). Not run on Sandy Bridge and DG1 yet.
 - `gather4` cannot select green of R32G32 surfaces. Programs gather from surfaces of their own (`kBtGather`) with the format
   for `ld` messages, where green is in blue.
 
@@ -343,7 +350,13 @@ per command. Larger payloads corrupted terminal text on HD 3000. Wider rows use 
 | piglit, depth and stencil blits, copies and mipmaps (221), commit a72d48fa | 189 pass, 32 skip, no blit on the CPU |
 | piglit, viewport, scissor, clip, line and 3D texture tests (293), older | 252 pass, 37 skip, 4 fail |
 
-DG1 fails the same 4 of the last row: smooth line coverage (2) and shaders over the instruction limit after inlining (2).
+| piglit, all 4867, commit 7814c21e | 4617 pass, 236 skip, 5 warn, 9 fail. Of these, smooth lines (2) and `general-vs-point_size-zero` are fixed since; left are `large-float-texture` (4) and the instruction limit after inlining (2) |
+
+Of the 236 skipped, 112 ask for what the hardware does not have: 110 for 16 samples, 2 for a stencil value of the fragment
+program (no such output found in the PRM). 103 ask for what we do not offer: depth and stencil from two buffers (73) and the
+open work on libGL in `piglit.md`. The other 21 need arguments, another GL version or something else of the test environment.
+
+DG1 fails the same 4 of the row before: smooth line coverage (2) and shaders over the instruction limit after inlining (2).
 The warnings are `gl-2.1-point-smooth` and `ext_transform_feedback/tessellation` with `flat_first` for quads, quad strips and triangle
 fans. The latter test warns by design: the order in which decomposed primitives are recorded is not defined.
 
@@ -838,8 +851,9 @@ HiZ takes 16 bytes for 8x4 samples, an eighth of 32-bit depth [P, M]. Operations
   size is a multiple of 8x4, on Gen6 always. We start with the rule of Haswell on both.
 - Gen6: no fast clear of D16 when the width is not a multiple of 16, and a valid clear value in `3DSTATE_CLEAR_PARAMS` before
   the first use [P].
-- The PRM forbids HiZ while `3DSTATE_SF` antialiases lines, from Sandy Bridge on. Our smooth lines use that bit. On Gen6 a
-  separate stencil needs HiZ, so such lines draw into a copy with both in one buffer, see "Native layouts of Sandy Bridge".
+- The PRM forbids HiZ while `3DSTATE_SF` antialiases lines, from Sandy Bridge on. Smooth lines that the hardware
+  draws use that bit, see "Smooth lines". On Gen6 a separate stencil needs HiZ, so those draw into a copy with both in one
+  buffer, see "Native layouts of Sandy Bridge".
 - Flushes around each operation differ: Gen6 wants a write cache flush before, then a depth stall and a depth flush after it.
   On Haswell flush and stall must be two commands, together they lock up the engine [M].
 
