@@ -5,6 +5,7 @@
 #pragma once
 
 #include "accel.h"
+#include "cg/sm20_cg.h"
 
 namespace fb::nvf {
 
@@ -22,14 +23,24 @@ struct Program {
     bool writes_depth = false, kills = false, early_z = false;
     bool dual_source = false; // FP: delivers the second colour of dual source blending
     uint32_t shared_bytes = 0; // CP: s[] per block
-    uint32_t sbuf_mask = 0;    // CP: storage buffer bindings accessed
+    uint32_t sbuf_mask = 0;    // storage buffer bindings accessed
     bool barriers = false;     // CP: BAR.SYNC
+    bool stores = false;       // storage buffer or image stores and atomics
+    uint32_t img_units = 0;    // IR image units accessed (image k: the k-th unit)
+    // With images: compiled per bound image keys, variants of a shell without code; a failed compile stays
+    // as its key's variant without code
+    bool img_shell = false, img_failed = false;
+    Sm20Image img_key[32]; // per IR image unit
+    Program* img_variants = nullptr; // shell: the first variant
+    Program* img_next = nullptr;     // variant: the next one of its shell
 };
 
 inline Program* prog(gpu::pipe::Shader* s) { return reinterpret_cast<Program*>(s); }
 inline gpu::pipe::Shader* handle(Program* p) { return reinterpret_cast<gpu::pipe::Shader*>(p); }
 
 Program* program_create(Device& d, const gpu::shader::Module& ir);
+// The compute program of a shell for these image keys (32 entries), compiled on first use; nullptr: refused
+Program* program_variant(Device& d, Program& shell, const gpu::shader::Module& ir, const Sm20Image* key);
 void program_destroy(Device& d, Program* p);
 void pipe_forget(Device& d, const Program* p); // drop cached bindings before the object is freed
 

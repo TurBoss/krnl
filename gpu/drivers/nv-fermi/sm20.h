@@ -219,13 +219,13 @@ enum class TexHwDim : uint8_t { k1d = 0, k1dArray = 1, k2d = 2, k2dArray = 3, k3
            f(bit(m, Mod::kAbsA), 7) | f(has(m, Mod::kNegB), 8) | f(has(m, Mod::kNegA), 9) | f(7, 49) | f(max, 52);
 }
 
-// emitSET to predicate, integer (:1167): bit 5 signed
-[[nodiscard]] constexpr Insn isetp(Pred d, Cmp cc, Reg a, const Src& b, bool sgn) {
+// emitSET to predicate, integer (:1167): bit 5 signed; the result is ANDed with predicate pp (49..51, not at 52)
+[[nodiscard]] constexpr Insn isetp(Pred d, Cmp cc, Reg a, const Src& b, bool sgn, Pred pp = PT) {
     using namespace sm20;
-    if (!valid(a) || !src_ok(b) || b.kind == Src::Kind::kImm || is_limm(b) || d.n > 7 || uint8_t(cc) > 7)
+    if (!valid(a) || !src_ok(b) || b.kind == Src::Kind::kImm || is_limm(b) || d.n > 7 || uint8_t(cc) > 7 || pp.n > 7)
         return kBadInsn;
-    return base(Unit::kInt, 0x06) | f(sgn, 5) | f(7, 14) | f(d.n, 17) | reg(a, 20) | src_b(b) | f(7, 49) |
-           f(uint8_t(cc), 55);
+    return base(Unit::kInt, 0x06) | f(sgn, 5) | f(7, 14) | f(d.n, 17) | reg(a, 20) | src_b(b) | f(pp.n, 49) |
+           f(pp.neg, 52) | f(uint8_t(cc), 55);
 }
 
 // emitUADD (:718): IADD / IADD32I, neg bits 8 (b) and 9 (a); a 32-bit immediate folds the b negation
@@ -311,6 +311,18 @@ enum class TexHwDim : uint8_t { k1d = 0, k1dArray = 1, k2d = 2, k2dArray = 3, k3
     if (s.kind == Src::Kind::kIImm) return kBadInsn;
     return cvt_base(0x05, d, s, dbytes) | f(has(m, Mod::kSat), 5) | f(bit(m, Mod::kAbsA), 6) | f(sgn, 7) |
            f(has(m, Mod::kNegA), 8) | f(uint8_t(r), 49) | f(bit(m, Mod::kFtz), 55);
+}
+// F2F.F32.F16 of the low half of s (emitCVT source size 1 << 23), exact
+[[nodiscard]] constexpr Insn f2f_from_half(Reg d, Reg s) {
+    using namespace sm20;
+    const Insn i = cvt_base(0x04, d, s);
+    return i == kBadInsn ? i : (i & ~f(3, 23)) | f(1, 23);
+}
+// F2F.F16.F32 into the low half of d (emitCVT destination size 1 << 20), rounded per r
+[[nodiscard]] constexpr Insn f2f_to_half(Reg d, Reg s, Rnd r = Rnd::kN) {
+    using namespace sm20;
+    const Insn i = cvt_base(0x04, d, s, 2);
+    return i == kBadInsn ? i : i | f(uint8_t(r), 49);
 }
 [[nodiscard]] constexpr Insn i2f(Reg d, const Src& s, bool sgn, Rnd r = Rnd::kN) {
     using namespace sm20;
@@ -434,6 +446,34 @@ enum class AtomHw : uint8_t { kAdd = 0, kMin, kMax, kInc, kDec, kAnd, kOr, kXor,
     using namespace sm20;
     if (scope > 2) return kBadInsn;
     return base(Unit::kMem, 0x38) | f(scope, 5);
+}
+
+// GF100 surface ops on image slot `slot` (emitSULDB, emitSUSTx, emitSULEA with emitSUAddr / emitSUDim; envydis
+// suldb / sustp / suleab): slot immediate 26..28 with bit 46, coordinates from c at 20, dim at 44..45, out-of-range
+// mode 47..48 left 0 ("zero": loads 0, stores ignored); type 5..7 and caching 8..9 (0, ca / wb) as LD / ST
+enum class SuDim : uint8_t { k1d = 0, k2d = 1, kE2d = 3 }; // e2d: x, y and a third coordinate (arrays, cubes)
+[[nodiscard]] constexpr Insn su_base(uint8_t opc, uint8_t slot, SuDim dim, Reg c) {
+    using namespace sm20;
+    if (slot > 7 || !valid(c)) return kBadInsn;
+    return base(Unit::kMem, opc) | f(slot, 26) | f(1, 46) | reg(c, 20) | f(uint8_t(dim), 44);
+}
+// d..: raw bytes of the texel at byte column c.x (x * bytes per texel)
+[[nodiscard]] constexpr Insn suld_b(Reg d, MemType t, uint8_t slot, SuDim dim, Reg c) {
+    using namespace sm20;
+    if (!valid(d)) return kBadInsn;
+    return su_base(0x35, slot, dim, c) | f(uint8_t(t), 5) | reg(d, 14);
+}
+// v..v+3 converted to the slot's format, components in mask, at texel column c.x
+[[nodiscard]] constexpr Insn sust_p(Reg v, uint8_t mask, uint8_t slot, SuDim dim, Reg c) {
+    using namespace sm20;
+    if (!valid(v) || !mask || mask > 0xf) return kBadInsn;
+    return su_base(0x37, slot, dim, c) | reg(v, 14) | f(mask, 49);
+}
+// d, d+1: 64-bit address of the texel at byte column c.x; no predicate output (pt at 54..56)
+[[nodiscard]] constexpr Insn sulea(Reg d, MemType t, uint8_t slot, SuDim dim, Reg c) {
+    using namespace sm20;
+    if (!valid(d) || (d.n != 63 && (d.n & 1))) return kBadInsn;
+    return su_base(0x3c, slot, dim, c) | f(uint8_t(t), 5) | reg(d, 14) | f(7, 54);
 }
 
 // emitTEX (:1321) p-mode: s0 = [layer] coords, s1 = lod/bias, depth reference (or TXD derivatives);

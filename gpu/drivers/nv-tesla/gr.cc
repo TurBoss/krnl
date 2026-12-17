@@ -121,6 +121,17 @@ uint32_t gr_take_error(Device& d, bool fail) {
     d.log("gr: status ", stat, " subc/method ", m.rd(0x400704));
     d.log("gr: data ", m.rd(0x400708), " class ", m.rd(0x400814) & 0xffff);
     if (stat & 0x00100000) d.log("gr: data error code ", m.rd(0x400110)); // nv50_data_error_names
+    if (!d.gr.err[0]) {
+        const uint32_t units = stat & 0x00200000 ? m.rd(0x400108) : 0;
+        d.gr.err[0] = stat, d.gr.err[1] = m.rd(0x400704), d.gr.err[2] = m.rd(0x400708), d.gr.err[3] = m.rd(0x400814) & 0xffff;
+        d.gr.err[4] = units, d.gr.err[5] = stat & 0x00100000 ? m.rd(0x400110) : units & 0x002 ? m.rd(0x406800) : 0;
+        for (uint32_t i = 0, tps = m.rd(0x001540); (units & 0x100) && i < 16; ++i) {
+            const uint32_t prop = d.chip->chipset < 0xa0 ? 0x408e08 + (i << 12) : 0x408708 + (i << 11);
+            if (!(tps & 1u << i) || !(m.rd(prop) & 0x7fffffff)) continue;
+            d.gr.err[5] = m.rd(prop), d.gr.err[6] = m.rd(prop + 8), d.gr.err[7] = m.rd(prop + 0xc), d.gr.err[8] = m.rd(prop + 0x10);
+            break;
+        }
+    }
     // nv50_gr_trap_handler: 0x400108 trapped units; M2MF (bit 1) status 0x406800 = NOTIFY/IN/OUT, details follow
     if (stat & 0x00200000) {
         const uint32_t units = m.rd(0x400108);

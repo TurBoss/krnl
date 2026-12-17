@@ -87,6 +87,9 @@ struct Chan {
 
 struct Gr {
     uint32_t ctx_size = 0; // bytes, from the context program generator
+    // First PGRAPH error for /dev/fb0/ctl: status, subchannel/method, data, class, trapped units, unit status, and for
+    // PROP traps the first TP's e10 / e14 / e18
+    uint32_t err[9] = {};
 };
 
 // Page tables of the BAR1 VM and the channel VM, one per 512 MiB PDE.
