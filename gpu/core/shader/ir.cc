@@ -765,6 +765,211 @@ const char* lower_gs_invocations(const Module& in, Module& out) {
     return out.failed() ? "out of memory" : nullptr;
 }
 
+namespace {
+
+// lower_cs_sets(). Control flow without a barrier is copied for each set. A branch or loop with one is entered by the whole
+// thread while any set has a channel in it, and flags tell which have: leaving it or the shader early only clears them.
+struct CsSets {
+    struct Level {
+        const Level* up = nullptr;
+        uint32_t on = kNoRel, first = 0; // temp of the flag of set 0, the first set that needs one
+        uint32_t run = kNoRel;           // body of a loop: channels that have not left it
+        bool masked(uint32_t s) const { return on != kNoRel && s >= first; }
+    };
+
+    const Module& in;
+    Module& out;
+    const uint32_t sets;
+    Vec<uint32_t> mid = {}, close = {}; // If -> Else or kNoRel, If -> EndIf, Loop -> EndLoop
+    Vec<bool> barrier = {}, ret = {};   // in the block that starts, for ret also the loop that ends here
+    Vec<uint32_t> inputs = {};          // of each set
+
+    static Src flag(uint32_t t, uint32_t s) { return rsrc(t + s, swz_rep(0)); }
+    Src all() { return msrc(out.imm_u(~0u, ~0u, ~0u, ~0u)); }
+    Src none() { return msrc(out.imm_u(0, 0, 0, 0)); }
+
+    const char* run(bool partial);
+    bool match();
+    Src own(Src v, uint32_t s) const;
+    void copy(const Inst& i, uint32_t s);
+    void leave(const Level& l, uint32_t s, Op how);
+    void leave_unless(Src v);
+    Src any(uint32_t flags);
+    void part(uint32_t a, uint32_t b, const Level& l);
+    void blocks(uint32_t a, uint32_t b, const Level& l);
+    void branch(uint32_t i, const Level& l);
+    void loop(uint32_t i, const Level& l);
+};
+
+bool CsSets::match() {
+    const uint32_t n = static_cast<uint32_t>(in.code.size());
+    if (!mid.resize(n) || !close.resize(n) || !barrier.resize(n) || !ret.resize(n)) return false;
+    Vec<uint32_t> open;
+    for (uint32_t i = 0; i < n; ++i) {
+        const Op op = in.code[i].op;
+        mid[i] = close[i] = kNoRel, barrier[i] = ret[i] = false;
+        if (op == Op::kIf || op == Op::kLoop) open.push(i);
+        else if (op == Op::kElse) mid[open.back()] = i;
+        else if (op == Op::kEndIf || op == Op::kEndLoop) close[open.back()] = i, ret[i] = ret[open.back()], open.pop();
+        else if (op == Op::kBarrier) barrier[i] = true;
+        for (const uint32_t o : open) barrier[o] = barrier[o] || op == Op::kBarrier, ret[o] = ret[o] || op == Op::kRet;
+    }
+    return !open.failed();
+}
+
+Src CsSets::own(Src v, uint32_t s) const {
+    if (v.file == File::kTemp) v.index += s * in.temps;
+    if (v.file == File::kInput) v.index = inputs[s * in.inputs.size() + v.index];
+    if (v.rel != kNoRel) v.rel += s * in.temps;
+    return v;
+}
+
+void CsSets::copy(const Inst& i, uint32_t s) {
+    Inst t = i;
+    for (Src& v : t.src) v = own(v, s);
+    if (t.dst.file == File::kTemp) t.dst.index += s * in.temps;
+    if (t.dst.rel != kNoRel) t.dst.rel += s * in.temps;
+    out.code.push(t);
+}
+
+// The running channels of set s leave the shader, the innermost loop with a barrier, or its turn
+void CsSets::leave(const Level& l, uint32_t s, Op how) {
+    for (const Level* k = &l; k; k = k->up) {
+        out.emit(Op::kMov, rdst(k->on + s, 1), none());
+        if (k->run == kNoRel) continue;
+        if (how != Op::kCont) out.emit(Op::kMov, rdst(k->run + s, 1), none());
+        if (how != Op::kRet) return;
+    }
+}
+
+void CsSets::leave_unless(Src v) { out.emit(Op::kIf, {}, v), out.emit(Op::kElse), out.emit(Op::kBreak), out.emit(Op::kEndIf); }
+
+Src CsSets::any(uint32_t flags) {
+    const uint32_t v = out.temp();
+    out.emit(Op::kMov, rdst(v, 1), flag(flags, 0));
+    for (uint32_t s = 1; s < sets; ++s) out.emit(Op::kOr, rdst(v, 1), flag(v, 0), flag(flags, s));
+    out.emit(Op::kVoteAny, rdst(v, 1), flag(v, 0));
+    return flag(v, 0);
+}
+
+// Instructions a to b - 1, which have no barrier. Channels that leave early go to the end of a loop that runs once.
+void CsSets::part(uint32_t a, uint32_t b, const Level& l) {
+    bool early = false;
+    for (uint32_t i = a, loops = 0; i < b; ++i) {
+        const Op op = in.code[i].op;
+        loops += op == Op::kLoop, loops -= op == Op::kEndLoop;
+        early |= op == Op::kRet || (!loops && (op == Op::kBreak || op == Op::kCont));
+    }
+    for (uint32_t s = 0; s < sets && a < b; ++s) {
+        if (l.masked(s)) out.emit(Op::kIf, {}, flag(l.on, s));
+        if (early) out.emit(Op::kLoop);
+        for (uint32_t i = a, loops = 0; i < b; ++i) {
+            const Op op = in.code[i].op;
+            if (op == Op::kRet || (!loops && (op == Op::kBreak || op == Op::kCont))) {
+                leave(l, s, op), out.emit(Op::kBreak);
+                continue;
+            }
+            copy(in.code[i], s);
+            loops += op == Op::kLoop, loops -= op == Op::kEndLoop;
+            if (op == Op::kEndLoop && ret[i]) leave_unless(flag(l.on, s));
+        }
+        if (early && out.code.back().op != Op::kBreak) out.emit(Op::kBreak);
+        if (early) out.emit(Op::kEndLoop);
+        if (l.masked(s)) out.emit(Op::kEndIf);
+    }
+}
+
+void CsSets::blocks(uint32_t a, uint32_t b, const Level& l) {
+    for (uint32_t i = a; i < b; ++i) {
+        const Op op = in.code[i].op;
+        const uint32_t next = op == Op::kIf || op == Op::kLoop ? close[i] : i;
+        if (barrier[i]) {
+            part(a, i, l), a = next + 1;
+            if (op == Op::kIf) branch(i, l);
+            else if (op == Op::kLoop) loop(i, l);
+            else out.code.push(in.code[i]);
+        }
+        i = next;
+    }
+    part(a, b, l);
+}
+
+void CsSets::branch(uint32_t i, const Level& l) {
+    const uint32_t other = mid[i], end = close[i];
+    Level yes{&l, out.temp(sets)}, no{&l, out.temp(sets)};
+    for (uint32_t s = 0; s < sets; ++s) {
+        const Src c = own(in.code[i].src[0], s);
+        out.emit(Op::kSel, rdst(yes.on + s, 1), c, all(), none());
+        out.emit(Op::kSel, rdst(no.on + s, 1), c, none(), all());
+        if (!l.masked(s)) continue;
+        out.emit(Op::kAnd, rdst(yes.on + s, 1), flag(yes.on, s), flag(l.on, s));
+        out.emit(Op::kAnd, rdst(no.on + s, 1), flag(no.on, s), flag(l.on, s));
+    }
+    out.emit(Op::kIf, {}, any(yes.on));
+    blocks(i + 1, other != kNoRel ? other : end, yes);
+    out.emit(Op::kEndIf);
+    if (other == kNoRel) return;
+    out.emit(Op::kIf, {}, any(no.on));
+    blocks(other + 1, end, no);
+    out.emit(Op::kEndIf);
+}
+
+void CsSets::loop(uint32_t i, const Level& l) {
+    Level body{&l, out.temp(sets)};
+    body.run = out.temp(sets);
+    for (uint32_t s = 0; s < sets; ++s) out.emit(Op::kMov, rdst(body.run + s, 1), l.masked(s) ? flag(l.on, s) : all());
+    out.emit(Op::kLoop);
+    leave_unless(any(body.run));
+    for (uint32_t s = 0; s < sets; ++s) out.emit(Op::kMov, rdst(body.on + s, 1), flag(body.run, s));
+    blocks(i + 1, close[i], body);
+    out.emit(Op::kEndLoop);
+}
+
+const char* CsSets::run(bool partial) {
+    constexpr const char* kNoMemory = "out of memory";
+    const uint32_t ni = static_cast<uint32_t>(in.inputs.size());
+    if (!out.copy_header(in) || !match() || !inputs.resize(size_t{ni} * sets)) return kNoMemory;
+    out.code.clear();
+    out.temps = in.temps * sets;
+    for (uint32_t s = 0; s < sets; ++s) {
+        for (uint32_t k = 0; s && k < in.arrays.size(); ++k) out.array(in.arrays[k].first + s * in.temps, in.arrays[k].len);
+        for (uint32_t k = 0; k < ni; ++k) {
+            const Io& io = in.inputs[k];
+            const bool each = io.sem == Sem::kLocalId || io.sem == Sem::kGlobalId || io.sem == Sem::kLocalIndex;
+            inputs[s * ni + k] = each ? out.input(io.sem, static_cast<uint8_t>(s), io.interp, io.mask) : k;
+        }
+    }
+    // A return outside of control flow ends the program
+    uint32_t end = 0;
+    bool early = false;
+    for (uint32_t depth = 0; end < in.code.size() && (depth || in.code[end].op != Op::kRet); ++end) {
+        const Op op = in.code[end].op;
+        depth += op == Op::kIf || op == Op::kLoop, depth -= op == Op::kEndIf || op == Op::kEndLoop;
+        early |= op == Op::kRet;
+    }
+    Level top;
+    if (early || partial) {
+        top.on = out.temp(sets), top.first = early ? 0 : sets - 1;
+        for (uint32_t s = top.first; s < sets; ++s) out.emit(Op::kMov, rdst(top.on + s, 1), all());
+    }
+    if (partial) {
+        uint32_t c = 0;
+        while (c < 2 && in.local_size[c] < 2) ++c;
+        const uint32_t size = in.local_size[c], last = sets - 1;
+        const uint32_t id = out.input(Sem::kLocalId, static_cast<uint8_t>(last), Interp::kFlat, static_cast<uint8_t>(1u << c));
+        out.emit(Op::kULt, rdst(top.on + last, 1), isrc(id, swz_rep(c)), msrc(out.imm_u(size, size, size, size)));
+    }
+    blocks(0, end, top);
+    return out.failed() ? kNoMemory : nullptr;
+}
+
+} // namespace
+
+const char* lower_cs_sets(const Module& in, uint32_t sets, bool partial, Module& out) {
+    if (in.stage != Stage::kCompute || sets < 2) return "not a compute shader with several sets";
+    return CsSets{in, out, sets}.run(partial);
+}
+
 const char* passthrough_control(const Module& tes, uint32_t patch_vertices, Module& out) {
     if (tes.stage != Stage::kTessEval || !patch_vertices || patch_vertices > kMaxPatchVertices) return "not an evaluation shader or a bad patch";
     out = Module{};

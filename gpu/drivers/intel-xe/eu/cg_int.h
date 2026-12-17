@@ -19,6 +19,12 @@ inline uint32_t max_cs_threads(const CgOptions& o) {
     return o.cs_threads ? o.cs_threads : o.gen && o.gen->verx10 < 70 ? kMaxCsThreads6 : kMaxCsThreads;
 }
 
+// Sets of channels that a thread runs one after the other: more than one where the threads of Gfx6 are too few for a workgroup
+inline uint32_t cs_sets(const gpu::shader::Module& m, const CgOptions& o, uint32_t simd) {
+    const uint32_t all = simd * max_cs_threads(o), n = m.local_size[0] * m.local_size[1] * m.local_size[2];
+    return o.gen && o.gen->verx10 < 70 ? (n + all - 1) / all : 1;
+}
+
 // Virtual register of size GRFs. Payloads and responses of messages need consecutive registers; a message that ends the
 // thread must be sourced from g112 and up. Before Gfx7 payloads are in message registers, which cannot be read.
 enum class RegKind : uint8_t { kValue, kPayload, kLastPayload, kResponse };

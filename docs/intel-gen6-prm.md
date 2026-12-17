@@ -176,17 +176,32 @@ Measured on HD 3000 with a probe that offers stores, 1024 pixels with one store 
 | writes its own depth | 1024 | 1024 | 0 |
 | OpenGL asks for | 1024 | 1024 | 1024 |
 
-So the driver has to do this once it offers stores (it does not today, `gfx_stores` is off on Gen6): write the interpolated depth if a
-depth test may fail. If a stencil test may fail, draw twice [inference]: first with the stores alone, without tests and without writes of
-colour, depth and stencil, then with the tests and without the stores. That is no way for shaders whose colour, depth or `discard`
-depends on what a store or an atomic operation returned, or on memory the draw itself writes.
+Plan, not built yet (`gfx_stores` is off on Gen6). Everything here is an [inference] from the table above:
+
+| Draw | What it takes |
+|---|---|
+| No depth or stencil test that can fail | nothing |
+| `early_fragment_tests` without `discard`, sample mask or alpha test | nothing, as far as measured; the manual does not promise the early test |
+| `early_fragment_tests` with one of these | two passes: first the shader, testing but not writing depth and stencil; then depth and stencil alone |
+| Depth test can fail | the shader writes its interpolated depth |
+| Stencil test can fail | first a pass over the pixels that fail: functions inverted, stencil kept, no depth test, no colour; then the normal draw |
+
+- The two passes of a stencil test run each fragment once, so what stores and atomics return may go into colour, depth or `discard`.
+- That holds while the draw does not change the outcome of its own tests. A draw that writes stencil, or depth in the case of
+  `early_fragment_tests`, has to go primitive by primitive, as the pixels of one primitive do not overlap.
+- Transform feedback, queries of vertices and primitives and the stores of other stages belong to one of the passes only.
+- With 4 samples, computed depth has restrictions on the dispatch width per pixel (V2P1 3DSTATE_WM), and the interpolated depth is
+  one value for all samples. Such draws run per sample, which GL 4.6 allows (7.13.1: 1 to N invocations for N covered samples).
+- Computed Depth must be off without a depth buffer (V2P1 3DSTATE_WM).
+- To be measured first: whether the depth in the payload equals the one of the fixed function to the last bit, with polygon offset
+  and depth clamping too. If not, the depth test takes the pass over failing pixels as well.
 
 ## Compute through the media pipeline (V2P2)
 
 | Feature | Manual | Driver | Gap |
 |---|---|---|---|
 | Threads | V1P1 3.2.1.1: GT2 12 EUs with 5 threads, GT1 6 with 4: 60 and 24 | same | none |
-| Invocations per group | no limit in the manual; the EU has a 32-bit dispatch mask and two 16-bit flag subregisters (V4P2) | threads x 16 = 960 / 384 | **ours** |
+| Invocations per group | no limit in the manual; the EU has a 32-bit dispatch mask and two 16-bit flag subregisters (V4P2) | 1024: several sets of 16 a thread above 960 / 384 | none |
 | Barrier | MEDIA_GATEWAY_STATE 1.7.5: 16 barriers, thread count to 60 | used | none |
 | Shared memory | no field in the interface descriptor (1.7.4) | 64 KB in a buffer | none possible |
 | Dispatch | MEDIA_OBJECT 1.7.7; MEDIA_OBJECT_WALKER 1.7.9 [DevSNB+]: local and global loops, scoreboard | MEDIA_OBJECT for each thread | **walker unused** |
@@ -195,10 +210,9 @@ depends on what a store or an atomic operation returned, or on memory the draw i
 | Indirect dispatch | no command reads the counts | CPU reads them after an idle wait | avoidable, see below the table |
 | Scratch | 1 KB to 12 KB per thread [DevSNB] | own scratch; docs record the field as unusable | manual and measurement differ |
 
-**More than 960 invocations.** Vulkan's minimum of 128 is met on both. GL 4.3 asks for 1024: 18 invocations per thread on GT2, 43 on GT1.
-32 lanes give 1920 and 768, so GT1 would still be short. Running several sets of 16 one after the other in a thread,
-split at the barriers by the compiler, has no such bound and covers GT1 too [inference].
-The docs note "32 lanes are not worth building"; that is a measurement of speed, not of the limit.
+**More than 960 invocations.** GL 4.3 asks for 1024: 18 invocations per thread on GT2, 43 on GT1. 32 lanes give 1920 and 768,
+so GT1 would still be short. The compiler runs several sets of 16 one after the other in a thread, split at the barriers
+(`lower_cs_sets()`).
 
 **Indirect without the CPU** [inference]: a first thread reads the counts and writes a batch with MEDIA_OBJECT, walker or 3DPRIMITIVE commands,
 which the ring starts after a flush. The same serves indirect draws, whose commands libGL reads with the CPU today.

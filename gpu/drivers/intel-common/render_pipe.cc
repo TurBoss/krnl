@@ -123,8 +123,8 @@ void caps_hook(FbDev* self, abi::PipeCaps& c) {
     if (hw.cube_arrays) c.features |= abi::kPipeFeatTexCubeArray;
     if (kCompute && hw.compute) {
         c.features |= abi::kPipeFeatCompute;
-        // threads of 16 channels; shared memory of a subslice a workgroup gets at most (INTERFACE_DESCRIPTOR_DATA)
-        c.max_cs_threads = c.max_cs_size_x = c.max_cs_size_y = c.max_cs_size_z = hw.cs_threads * 16;
+        // shared memory of a subslice a workgroup gets at most (INTERFACE_DESCRIPTOR_DATA)
+        c.max_cs_threads = c.max_cs_size_x = c.max_cs_size_y = c.max_cs_size_z = eu::kMaxCsItems;
         c.max_cs_shared = 65536, c.max_cs_storage_bufs = eu::kMaxBufs, c.max_cs_images = eu::kMaxImageUnits;
     }
     c.max_gs_vertices = 256, c.max_gs_vec4s = 256, c.max_gs_inputs = c.max_gs_outputs = eu::kMaxAttrs;
