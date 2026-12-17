@@ -1141,6 +1141,16 @@ size_t read_console_line(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, ch
     return n;
 }
 
+using ShEnv = usr::Vec<char>; // as in common/env_text.h
+const char* sh_search_path(abi::IoRing& ring, ShEnv& env);
+int32_t sh_stat_path(abi::IoRing& ring, const char* path, abi::StatInfo& info);
+
+bool sh_command_separator(char c) { return c == '|' || c == '&' || c == ';'; }
+
+bool sh_completion_separator(char c) {
+    return sh_space(c) || sh_command_separator(c) || c == '<' || c == '>';
+}
+
 [[gnu::noinline]] size_t read_interactive_line(abi::IoRing& ring, int32_t cons_fd, const char* ctl_path,
                                                uint32_t shm_id, char* shm_buf, const char* prompt,
                                                ShBuf& line) {
@@ -1195,94 +1205,113 @@ size_t read_console_line(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, ch
     // slash cannot move the next search into the selected directory.
     static constexpr char kBuiltins[] =
         "ls cat cd pwd echo env export history help ps top free df mounts clear exit ";
-    static char matches[sizeof(kBuiltins) + kListingBytes];
-    size_t match_end = 0, next_match = 0, replace_from = 0;
+    usr::Vec<char> matches;
+    size_t next_match = 0, word = 0, replace_from = 0, replace_to = 0;
+    bool command = false;
     auto try_tab_complete = [&]() {
-        if (cur != len) return;
-        if (match_end == 0) {
-            size_t word = len;
-            while (word && !sh_space(out[word - 1]) && out[word - 1] != '|') --word;
-            replace_from = len;
+        if (matches.empty()) {
+            word = cur;
+            while (word && !sh_completion_separator(out[word - 1])) --word;
+            replace_from = cur;
             while (replace_from > word && out[replace_from - 1] != '/') --replace_from;
+            replace_to = cur;
+            while (replace_to < len && !sh_completion_separator(out[replace_to]) && out[replace_to] != '/') ++replace_to;
+            const bool followed_by_slash = out[replace_to] == '/';
 
             size_t prev = word;
             while (prev && sh_space(out[prev - 1])) --prev;
-            const bool command = replace_from == word && (prev == 0 || out[prev - 1] == '|');
-            if (command && word == len) return;
+            command = !followed_by_slash && replace_from == word && (prev == 0 || sh_command_separator(out[prev - 1]));
+            if (command && word == cur) return;
+            const size_t prefix_len = cur - replace_from;
 
-            char dir[64] = ".";
-            size_t used = 0;
-            if (command) {
-                sh_copy(dir, sizeof(dir), "/ext2/bin");
-                used = usr::append_str(matches, 0, kBuiltins);
-            } else if (replace_from > word) {
-                size_t n = replace_from - word;
-                if (n > 1) --n; // Keep the slash for the root directory.
-                if (n >= sizeof(dir)) return;
-                for (size_t i = 0; i < n; ++i) dir[i] = out[word + i];
-                dir[n] = '\0';
-            }
+            auto append_matches = [&](const char* listing) {
+                for (const char* end = listing; *end;) {
+                    const char* name = end;
+                    while (*end && !sh_space(*end) && *end != '\r') ++end;
+                    size_t size = static_cast<size_t>(end - name);
+                    if (*end) ++end;
+                    if (!size || size < prefix_len || __builtin_memcmp(name, out + replace_from, prefix_len) != 0) continue;
+                    const bool directory = name[size - 1] == '/';
+                    if ((command && directory) || (followed_by_slash && !directory)) continue;
+                    if (followed_by_slash) --size;
 
-            auto append_dir_entries = [&](const char* dpath) {
-                if (used > 0 && used + 1 < sizeof(matches) && matches[used - 1] != ' ')
-                    matches[used++] = ' ';
-                const int32_t n = read_listing(ring, shm_id, shm_buf, dpath, matches + used,
-                                               sizeof(matches) - used - 1);
-                if (n > 0) used += static_cast<size_t>(n);
+                    bool duplicate = false;
+                    for (size_t at = 0; at < matches.size();) {
+                        const size_t existing = usr::cstr_len(matches.data() + at);
+                        if (existing == size && __builtin_memcmp(matches.data() + at, name, size) == 0) {
+                            duplicate = true;
+                            break;
+                        }
+                        at += existing + 1;
+                    }
+                    if (!duplicate && matches.reserve(matches.size() + size + 1)) {
+                        matches.append(name, size);
+                        matches.push('\0');
+                    }
+                }
             };
-            append_dir_entries(dir);
-            if (command) {
-                append_dir_entries(
-#if defined(__i386__)
-                    "/nfs/x86/bin"
-#elif defined(__x86_64__)
-                    "/nfs/x86_64/bin"
-#elif defined(__riscv)
-                    "/nfs/riscv64/bin"
-#elif defined(__aarch64__)
-                    "/nfs/aarch64/bin"
-#elif defined(__powerpc64__)
-                    "/nfs/ppc64/bin"
-#elif defined(__powerpc__)
-                    "/nfs/ppc/bin"
-#elif defined(__mips__)
-                    "/nfs/mips64/bin"
-#elif defined(__sparc__)
-                    "/nfs/sparc64/bin"
-#else
-                    "/nfs/bin"
-#endif
-                );
-            }
-            matches[used] = '\0';
+            auto append_dir = [&](const char* dir) {
+                abi::StatInfo info{};
+                if (sh_stat_path(ring, dir, info) == 0) {
+                    if (info.kind != 2) return;
+                    usr::Vec<char> listing;
+                    if (usr::read_all(ring, dir, listing)) append_matches(listing.data());
+                } else {
+                    // Kernel directories such as /boot and / still supply listings without stat.
+                    char listing[kListingBytes + 1];
+                    const int32_t n = read_listing(ring, shm_id, shm_buf, dir, listing, kListingBytes);
+                    if (n <= 0) return;
+                    listing[n] = '\0';
+                    append_matches(listing);
+                }
+            };
 
-            // Compact the listing in place, skipping duplicate built-in and disk names.
-            next_match = 0;
-            for (size_t pos = 0; pos < used;) {
-                const size_t start = pos;
-                while (pos < used && !sh_space(matches[pos]) && matches[pos] != '\r') ++pos;
-                const size_t size = pos - start;
-                matches[pos++] = '\0';
-                if (!size || !grow(replace_from + size + 1) || !starts_with(matches + start, out + replace_from))
-                    continue;
-                bool duplicate = false;
-                for (size_t i = 0; i < match_end; i += usr::cstr_len(matches + i) + 1) {
-                    if (cmd_eq(matches + i, matches + start)) { duplicate = true; break; }
+            ShText dir;
+            if (command) {
+                append_matches(kBuiltins);
+                ShEnv env;
+                for (const char* at = sh_search_path(ring, env);;) {
+                    const char* end = at;
+                    while (*end && *end != ':') ++end;
+                    if (end == at) append_dir(".");
+                    else if (dir.assign(at, static_cast<size_t>(end - at))) append_dir(dir.p);
+                    if (!*end) break;
+                    at = end + 1;
                 }
-                if (!duplicate) {
-                    for (size_t i = 0; i <= size; ++i) matches[match_end++] = matches[start + i];
-                }
+            } else if (replace_from == word) {
+                append_dir(".");
+            } else if (dir.assign(out + word, replace_from - word)) {
+                append_dir(dir.p);
             }
-            if (match_end == 0) return;
+            next_match = 0;
+            if (matches.empty()) return;
         }
 
-        const char* match = matches + next_match;
-        len = cur = usr::append_str(out, replace_from, match);
-        out[len] = '\0';
-        next_match += len - replace_from + 1;
-        if (next_match == match_end) {
+        const char* match = matches.data() + next_match;
+        const size_t size = usr::cstr_len(match);
+        bool add_slash = false;
+        if (!command && size && matches.size() == size + 1 && match[size - 1] != '/' && out[replace_to] != '/') {
+            // NFS entries and symlinks may name directories without a trailing slash.
+            ShText path;
+            const size_t dir_len = replace_from - word;
+            if (path.assign(out + word, dir_len) && path.reserve(dir_len + size + 1)) {
+                __builtin_memcpy(path.p + dir_len, match, size + 1);
+                abi::StatInfo info{};
+                add_slash = sh_stat_path(ring, path.p, info) == 0 && info.kind == 2;
+            }
+        }
+        const size_t new_cur = replace_from + size + add_slash;
+        const size_t tail = len - replace_to;
+        if (!grow(new_cur + tail + 1)) return;
+        __builtin_memmove(out + new_cur, out + replace_to, tail + 1);
+        __builtin_memcpy(out + replace_from, match, size);
+        if (add_slash) out[new_cur - 1] = '/';
+        cur = replace_to = new_cur;
+        len = new_cur + tail;
+        next_match += size + 1;
+        if (next_match == matches.size()) {
             // A unique directory can be completed further on the next Tab.
-            if (match == matches) match_end = 0;
+            if (match == matches.data()) matches.clear();
             next_match = 0;
         }
         redraw();
@@ -1331,7 +1360,7 @@ size_t read_console_line(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, ch
         int32_t i = 0;
         for (; i < rc && !done; ++i) {
             const char ch = rchunk[i];
-            if (ch != '\t') match_end = 0;
+            if (ch != '\t') matches.clear();
             if (esc == 1) {
                 esc = (ch == '[') ? 2 : 0;
                 continue;
@@ -1476,8 +1505,6 @@ static const char* g_ctl_path = "/dev/consctl";
 
 bool sh_exec_path(abi::IoRing& ring, const char* name, ShBuf& path);
 
-using ShEnv = usr::Vec<char>; // as in common/env_text.h
-
 #if defined(__i386__)
 #define SH_ARCH "x86"
 #elif defined(__x86_64__)
@@ -1500,6 +1527,12 @@ constexpr char kDefaultPath[] = "/ext2/bin:/fs/bin:/boot:/nfs/" SH_ARCH "/bin:/n
 
 void env_load(abi::IoRing& ring, ShEnv& env) {
     if (usr::read_all(ring, "/proc/env", env)) env.pop(); // the NUL of read_all
+}
+
+const char* sh_search_path(abi::IoRing& ring, ShEnv& env) {
+    env_load(ring, env);
+    const char* value = usr::env_value(env.data(), env.size(), "PATH", 4);
+    return value ? value : kDefaultPath;
 }
 
 bool env_store(abi::IoRing& ring, const char* env, size_t len) {
@@ -4629,9 +4662,7 @@ bool sh_exec_path(abi::IoRing& ring, const char* name, ShBuf& path) {
         if (*p == '/') return path.assign(name, nlen);
     }
     ShEnv env;
-    env_load(ring, env);
-    const char* dir = usr::env_value(env.data(), env.size(), "PATH", 4);
-    if (!dir) dir = kDefaultPath;
+    const char* dir = sh_search_path(ring, env);
     for (;; ++dir) {
         size_t dlen = 0;
         while (dir[dlen] != '\0' && dir[dlen] != ':') ++dlen;
