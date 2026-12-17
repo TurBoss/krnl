@@ -300,6 +300,53 @@ counts as a vec4 of the GSVS stride), 32 inputs and 32 outputs.
 - **Refused by name:** "geometry output size" (a GS lane's vertices reach 16 KiB), "geometry input
   primitive", "geometry rings".
 
+## Tessellation
+
+The GFX6-8 tessellation pipeline as radeonsi runs it (si_shader_tess, ac_nir_lower_tess_io_to_mem,
+ac_compute_num_tess_patches), with kPipeFeat2Tessellation: 32 patch vertices, level 64, 32 vec4s per
+vertex, 30 per patch besides the levels, 1024 in all. The `tess` switch (`echo set tess 0 > /dev/fb0/ctl`)
+takes the feature away from contexts created afterwards and refuses the draws. Untested on GCN hardware;
+the Kabini boot script keeps it at 0.
+- **Stages:** VGT_SHADER_STAGES_EN = LS_EN, HS_EN, DYNAMIC_HS and VS_EN DS, or ES_EN DS in front of a GS.
+  - The vertex shader runs as LS: a variant keyed by the control shader's per-vertex inputs
+    (GcnSoKey::ls) stores them to LDS at RelAutoIndex (v1) * stride + slot * 16, stride slots * 16 + 4.
+    The instance id moves to v2 (VGPR_COMP_CNT 2).
+  - The control shader runs as HS, a variant keyed by the evaluation shader's inputs and domain
+    (GcnSoKey::tes_vtx, tes_patch). v0 is the patch id, v1 the patch in the workgroup (bits 0-7) and the
+    invocation (bits 8-12). Its 12 user SGPRs: the ring table (offchip V#, TF V#), constants, textures,
+    then the layout (input patch bytes, LDS output base, offchip attribute stride, patch base and stride,
+    input vertices); then the offchip and TF offsets. Outputs it reads back and all patch outputs are
+    also written to LDS after the inputs of all patches.
+  - At its end, after a barrier, each invocation stores its vertex's outputs the TES reads to the offchip
+    ring at slot * attribute stride + (patch * vertices + vertex) * 16. Invocation 0 stores the patch
+    outputs from LDS at patch base + slot * patch stride + patch * 16, the dynamic control word
+    0x80000000 (patch 0) and the factors at 4 + patch * factors * 4 of the TF ring: outer, then inner,
+    isolines with the two outer levels swapped.
+  - The evaluation shader runs in the VS (or ES) stage with u, v, the patch in the workgroup and the
+    patch id in v0-v3 (VGPR_COMP_CNT 3 with the patch id), 10 user SGPRs (its table with the offchip V#,
+    constants, textures, attribute stride, patch base, patch stride, output vertices) and the offchip
+    offset (OC_LDS_EN) after the stream output SGPRs, or before an unused one and the es2gs offset.
+- **Workgroups:** patches per HS workgroup 192 / max(input, output vertices), at most 127, at most 16
+  on multi-SE parts without distributed tessellation, within the 32 KiB LDS and a workgroup's offchip
+  buffer (each attribute aligned to 256), without a partly filled last wave; GFX6 one wave.
+  VGT_LS_HS_CONFIG has them with the vertex counts, SET_CONTEXT_REG INDEX 2 from GFX7 on. LDS_SIZE of
+  RSRC2_LS (512 byte granules, 256 on GFX6) is written twice on GFX7 but Hawaii. IA_MULTI_VGT_PARAM
+  PRIMGROUP_SIZE is patches - 1, with SWITCH_ON_EOI and PARTIAL_ES_WAVE_ON for patch ids and
+  PARTIAL_VS_WAVE_ON where radeonsi has it.
+- **VGT_TF_PARAM:** the domain type, partitioning, topology (GL's counter-clockwise triangles as
+  OUTPUT_TRIANGLE_CW, points in point mode), DISTRIBUTION_MODE on GFX8 parts of two or more SEs
+  (DONUTS on Tonga, TRAPEZOIDS later). VGT_HOS_MAX_TESS_LEVEL 64, MIN 0.
+- **Rings:** from vram_take, the offchip ring for 4 workgroups per CU (127 per SE from GFX7 but
+  Carrizo and Stoney, 63 on GFX6) of 8K dwords (4K on Hawaii, with OFFCHIP_GRANULARITY), the TF ring
+  3 KiB per CU behind it. The next tessellated draw sends VS_PARTIAL_FLUSH, VGT_FLUSH,
+  VGT_TF_RING_SIZE, VGT_HS_OFFCHIP_PARAM (OFFCHIP_BUFFERING minus 1 on GFX8) and VGT_TF_MEMORY_BASE.
+  Video memory pressure gives them back after the GS rings.
+- **Refused by name:** "tessellation switched off", "tessellation shaders", "tessellation of" (other
+  primitives than patches), "patches without tessellation", "tessellation layout" (patch vertices),
+  "tessellation rings".
+- The host test runs LS, HS and TES end to end on the GFX8 emulator for each domain and spacing with
+  the driver's layout and compares the domain points of the stored factors with the sw tessellator.
+
 ## System memory BOs (GART)
 
 - **Purpose:** gpu-srv's hw_sys_take/hw_sys_give place pipe BOs in system memory once VRAM is
