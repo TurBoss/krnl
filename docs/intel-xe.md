@@ -507,8 +507,33 @@ The same backend compiles for Haswell; `Gen` holds the differences. Facts follow
   - Wa_1408224581: a `PIPE_CONTROL` after the depth buffer.
   - Wa_1409600907: a depth-stall flush before depth state changes.
   - The header-only SBE workaround.
-- **Shadows** (`render_shadow.cc`). gpu-srv surfaces are linear, with levels outer and layers inner
-  (`pipe::linear_offset`). The GPU needs other layouts in two cases:
+- **Native layout** (`render_native.cc`, `HwCaps::native_layout`). Typed textures and all depth buffers exist once, in the
+  hardware's layout: there is no linear original and no copy. Sampling, drawing, clears, blits and storage images use
+  any level and layer in place, by its number in the surface state.
+  - Y tiles with all levels and layers (`GFX4_2D`), also for 3D textures. Stencil follows depth as an R8 surface with the
+    same levels and layers. 1D colour textures are linear (`GFX9_1D`), 1D depth is laid out as 2D.
+  - Alignment in elements: colour 4x4, depth 8x4, D16 8x8, stencil 16x8. 32-bit colour needs HALIGN 8 in Y tiles
+    (GEN_BUG_1406667188), and the slices of a 3D texture start at whole tile rows (Surface QPitch).
+  - Uploads travel in the batch: small ones as stores into the 16-byte columns of the tiles, larger ones as the source of a
+    copy draw. Reads are draws into system memory. Copies with buffers (`pipe_tex_copy`) are one draw per layer and aspect.
+  - Levels of compressed formats are copied as parts of one large uint surface that starts at their tile, as the hardware
+    aligns the levels of uint formats to other sizes.
+  - Copies within one image go through linear memory, as the parts may overlap.
+  - Storage images are typed 2D surfaces with texel coordinates, 1D ones buffers of texels. The bounds are still compared in
+    the shader.
+  - Linear remain: formats with 3, 6 or 12 bytes, sizes above the limits, and everything after `set tile_tex 0`.
+- **Window buffers** (`tiles.cc`, see "Colour buffers in the driver's layout" in gpu-3d-interface.md) are in Y tiles, too, so
+  drawing, sampling, 2D fills and copies use them in place.
+  - The plane shows Y tiles with `PLANE_CTL` tiling 4, a stride in tiles and its own watermarks, which count whole groups of
+    four lines. A flip to another layout waits for `PLANE_SURFLIVE`, so that stride and address change together.
+  - The CPU has no linear view of tiles in LMEM. Its rows are blitter copies in system memory.
+  - Copies that overlap go in bands of rows, or through system memory within the same rows.
+  - `tile_rt` is on. `tile_scanout` is off until `tiletest` ran on a DG1 with a monitor.
+- **Order:** a batch ends before a draw that samples what the open draws wrote, for which a native texture counts with all its
+  levels. Depth and stencil that draws only test do not end it.
+- **Shadows** (`render_shadow.cc`) serve the surfaces that are still linear, with levels outer and layers inner
+  (`pipe::linear_offset`): colour buffers of windows, and textures without a native layout. The GPU needs other layouts in
+  two cases:
   - Depth and stencil buffers are always Y-tiled on Gen12 (not W-tiled as before), and stencil is a separate
     R8 buffer. Each has its own shadow, copied with UINT colour views (`R16_UINT`, `R32_UINT`,
     `R8G8B8A8_UINT` for Z24S8, `R8_UINT` for stencil). Resolving Z24S8 writes RGB for depth and alpha for

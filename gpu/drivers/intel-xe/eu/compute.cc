@@ -282,8 +282,8 @@ ImageAccess Isel::image_access(uint32_t unit) const {
     return a;
 }
 
-// Images are linear: typed buffer surfaces of their texels, each kImageTexels long, or a raw buffer. The index of the texel is
-// computed here.
+// Tiled images are surfaces addressed by texel and layer. Linear ones are typed buffer surfaces of their texels, each
+// kImageTexels long, or a raw buffer: the index of the texel is computed here.
 void Isel::image(const S::Inst& x) {
     const bool st = x.op == S::Op::kStImg, atom = x.op == S::Op::kAtomImg, cx = atom && x.atom == S::AtomOp::kCmpXchg;
     const ImageAccess ia = image_access(x.unit);
@@ -304,7 +304,8 @@ void Isel::image(const S::Inst& x) {
     const uint32_t slot = static_cast<uint32_t>(push_slot(kDriverCb, 1u + x.unit));
     auto size = [&](uint32_t k) { return push_const(slot, k, Type::kUD); };
     Opnd at = c[0];
-    if (used[1] || used[2]) {
+    const uint32_t coords = !ia.tiled ? 1 : used[2] ? 3 : 2;
+    if (!ia.tiled && (used[1] || used[2])) {
         Opnd row = c[1];
         if (used[2] && used[1]) {
             const Opnd first = vtmp(Type::kUD), r = vtmp(Type::kUD);
@@ -366,14 +367,14 @@ void Isel::image(const S::Inst& x) {
         for (uint32_t h = 0; h < wr; ++h) { // typed messages take 8 channels
             auto narrow = [&](VInst& v) -> VInst& { return width(v, 8, 8 * h); };
             const uint32_t data = st ? 4 : atom ? cx ? 2 : 1 : 0;
-            const Opnd msg = payload(1 + data);
-            msg_mov(msg, 0, part(at, h)), narrow(code.back());
+            const Opnd msg = payload(coords + data);
+            for (uint32_t k = 0; k < coords; ++k) msg_mov(msg, k, part(k ? c[k] : at, h)), narrow(code.back());
             for (uint32_t k = 0; k < data; ++k) {
                 const Opnd v = st ? native ? val[k] : k ? imm(0, Type::kUD) : val[0] : cx && !k ? cmpv : val[0];
-                msg_mov(msg, 1 + k, part(v, h)), narrow(code.back());
+                msg_mov(msg, coords + k, part(v, h)), narrow(code.back());
             }
             const Opnd r = send(atom ? hdc_typed_atomic(hw_atomic(x.atom), bti, 8 * h, regs_back != 0, g) : hdc_typed(st, bti, st ? 4 : n, 8 * h, g),
-                                msg, 1 + data, regs_back);
+                                msg, coords + data, regs_back);
             narrow(code.back()).i.pred = kPredNormal, code.back().order = st || atom ? kOrderWrite : kOrderRead;
             for (uint32_t k = 0; k < regs_back; ++k) {
                 Opnd from = r;

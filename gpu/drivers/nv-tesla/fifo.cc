@@ -64,8 +64,8 @@ void write_fence(Device& d) {
     p[1] = abi::cpu_to_le32(c.seq + 1);
     c.push_put += kFenceWords;
     ++c.seq;
-    push_kick(d);
     c.work = false;
+    push_kick(d);
 }
 
 } // namespace
@@ -192,6 +192,7 @@ void push_commit(Device& d, volatile uint32_t* end) {
     Chan& c = d.chan;
     c.push_put = static_cast<uint32_t>((reinterpret_cast<volatile uint8_t*>(end) - d.bar1 - c.push.vram) / 4);
     c.work = true;
+    ++c.work_count;
 }
 
 namespace {
@@ -204,6 +205,7 @@ bool ib_entry(Device& d, uint64_t va, uint32_t len) {
     const uint32_t next = (c.gp_put + 1) & (c.gp_entries - 1);
     if (!m.wait(2000 * kMsec, [&] { return m.rd(userd(d, kUserdGpGet)) != next; })) {
         d.fail("fifo: gpfifo full timeout");
+        accel_lost(d);
         return false;
     }
     d.vwr32(c.gpfifo.vram + c.gp_put * 8ull, static_cast<uint32_t>(va));
@@ -242,6 +244,7 @@ bool push_data(Device& d, uint64_t va, uint32_t words) {
     if (!ib_entry(d, va, words)) return false;
     gp_put(d);
     c.work = true;
+    ++c.work_count;
     return true;
 }
 
@@ -300,8 +303,17 @@ bool fence_poll(Device& d, uint32_t seq, uint64_t timeout_ns) {
 
 bool fence_done(Device& d, uint32_t seq) {
     if (static_cast<int32_t>(d.chan.seq_done - seq) >= 0) return true;
-    d.chan.seq_done = d.mmio.rd(userd(d, kUserdRef));
-    return static_cast<int32_t>(d.chan.seq_done - seq) >= 0;
+    return static_cast<int32_t>(fence_reached(d) - seq) >= 0;
+}
+
+uint32_t fence_reached(Device& d) { return d.chan.seq_done = d.mmio.rd(userd(d, kUserdRef)); }
+
+// One engine: requests are the fences; work after the newest one completes with the next
+bool hw_work(FbDev* self, uint32_t n, GpuWork& w) {
+    const Chan& c = dev(self).chan;
+    if (n) return false;
+    w = GpuWork{c.work_count, c.seq + 1, c.seq + (c.work ? 1u : 0u), c.seq_done};
+    return true;
 }
 
 namespace {

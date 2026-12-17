@@ -769,7 +769,7 @@ bool Machine::resume() {
             continue;
         case Op::kEmit:
         case Op::kEndPrim:
-            if (emit_) emit_(emit_user_, exec, in.op == Op::kEndPrim);
+            if (emit_) emit_(emit_user_, exec, in.op == Op::kEndPrim, in.unit);
             ++pc;
             continue;
         case Op::kLdG:

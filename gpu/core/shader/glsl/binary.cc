@@ -11,7 +11,7 @@ using namespace detail;
 namespace {
 
 constexpr uint32_t kMagic = 0x474c5042; // "GLPB", native byte order: binaries do not move between machines
-constexpr uint32_t kFormat = 3;         // bumped when Program gets a field or one changes its meaning but not its size
+constexpr uint32_t kFormat = 4;         // bumped when Program gets a field or one changes its meaning but not its size
 
 uint32_t hash(const uint8_t* p, size_t n, uint32_t h) {
     for (size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 0x01000193u;
@@ -65,9 +65,11 @@ struct Load {
 
 // Every field of a linked program but its log, in one order for both directions
 template <class A, class P> void fields(A& a, P& p) {
-    a.pod(p.compute), a.pod(p.has_gs), a.pod(p.separable), a.pod(p.capture_separate), a.pod(p.color_qualified);
+    a.pod(p.compute), a.pod(p.has_gs), a.pod(p.has_tc), a.pod(p.has_te), a.pod(p.separable), a.pod(p.capture_separate), a.pod(p.color_qualified);
     a.module(p.vs), a.module(p.fs);
     if (a.ok && p.has_gs) a.module(p.gs);
+    if (a.ok && p.has_tc) a.module(p.tc);
+    if (a.ok && p.has_te) a.module(p.te);
     a.vec(p.strings), a.vec(p.uniforms), a.pod(p.active_uniforms), a.vec(p.locations), a.vec(p.blocks), a.vec(p.samplers);
     a.vec(p.storage), a.vec(p.counters), a.vec(p.buffer_vars), a.vec(p.images);
     a.vec(p.attribs), a.vec(p.frag_outputs), a.vec(p.captured), a.vec(p.capture_decls), a.pod(p.capture_stride);

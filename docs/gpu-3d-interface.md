@@ -45,7 +45,9 @@ libGL offers an extension when the caps have what it needs, and nothing has to b
 | ARB_shader_storage_buffer_object | `kPipeFeat2FragmentStores`, `max_gfx_storage_bufs` of 16, `max_storage_range` of 16 MiB |
 | ARB_shader_atomic_counters, ARB_shader_atomic_counter_ops | the same: counters are storage buffers 8 to 15 |
 | ARB_shader_image_load_store, ARB_shader_image_size | the same, `max_gfx_images` of 8, buffer textures, texture formats of every image format |
-| ARB_compute_shader | the same, `kPipeFeatCompute`, 1024 invocations, 32 KiB of shared memory, more than 8 storage buffers, 8 images |
+| ARB_tessellation_shader | `kPipeFeat2Tessellation`, geometry shaders; blocks, counters and images in both stages with `kPipeFeat2VertexStores` |
+| ARB_gpu_shader5 | `max_vertex_streams` of 4, stream output, `kPipeFeat2SampleShading`, `max_gather_comps` of 4; the IR's `kInterp*` operations |
+| ARB_compute_shader | the same as for images, `kPipeFeatCompute`, 1024 invocations, 32 KiB of shared memory, more than 8 storage buffers, 8 images |
 
 Shader writes follow these rules:
 
@@ -94,7 +96,25 @@ choice, it makes the triangles of D3D11 hardware, as Mesa's software tessellator
 
 libvk reports `tessellationShader` and `tessellationShader` together with `geometryShader`; point size in both stages is
 `shaderTessellationAndGeometryPointSize`. The origin of the domain is the upper left corner: libvk is Vulkan 1.0 without
-VK_KHR_maintenance2, which has the choice. libGL does not offer ARB_tessellation_shader yet.
+VK_KHR_maintenance2, which has the choice.
+
+libGL makes whole patches of indexed draws with primitive restart itself, so drivers see no restart index with `kPatches`.
+A draw with an evaluation shader counts its primitives and feedback vertices on the device, like one with a geometry shader.
+
+### Vertex streams
+
+Geometry shaders may emit points to the streams 0 to `PipeCaps::max_vertex_streams` - 1. Zero means stream 0 only.
+
+- `Inst::unit` of `Op::kEmit` and `Op::kEndPrim` is the stream, `shader::vertex_streams()` the number in use. Other streams
+  than 0 need point output. Only stream 0 is rasterized.
+- A stream output buffer records one stream, named in each `PipeStreamDecl` of the buffer. Each stream stops on its own at
+  the first primitive that does not fit in all buffers of the stream.
+- `kPrimsGenerated` and `kPrimsWritten` count the stream named by `kPipeQueryBegin`; one query per type and stream is active.
+- gpu-srv refuses shaders, declarations and queries with streams that the driver does not report.
+
+Of the backends only the software pipe has streams. A driver needs `StreamBuffer::stream` and `StreamDecl::stream` in its stream
+output setup, the stream of each vertex in the control data of the geometry shader, and queries per stream:
+`FbDev::pipe_query_create` has no argument for it yet.
 
 ### Vulkan submissions
 
@@ -279,8 +299,14 @@ Used by gpu-srv as soon as a driver sets the hooks. The driver chooses how a pla
 The switches are settings in `/dev/fb0/ctl` for new buffers of drivers with the four hooks and `pipe_draw`. `tile_scanout`
 starts as `FbDev::tile_scanout` says, off unless the driver sets it for hardware where it was tried. `tile_rt` starts on; a
 driver that only wants shown buffers tiled returns false for the others. The status shows both and the number of `tiled`
-buffers. Linear stay: 2D surfaces, depth, buffers with mipmaps, the buffer that
+buffers. With `tile_scanout` gpu-srv reports `kDrmCapTileScanout`, and libGL takes two new buffers for a window that
+flips, even if the firmware's framebuffer is free to be one. Linear stay: 2D surfaces, depth, buffers with mipmaps, the buffer that
 aliases the firmware's framebuffer, and a buffer for which video memory has no room in the tiled size.
+
+Typed textures and depth buffers have their own hooks (`pipe_tex_size`, `pipe_zs_size`, `pipe_tex_write`, `pipe_tex_read`).
+`pipe_tex_copy` copies between such an image and a buffer on the GPU; without it, or where it returns false, the texels go
+through the CPU. A driver that also takes linear textures sets `FbDev::linear_tex` and gets the setting `tile_tex`, which
+starts on. Like the others it decides about new textures only.
 
 | Hook | Purpose |
 |---|---|
