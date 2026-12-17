@@ -1255,16 +1255,16 @@ static_assert(kGcnStippleRowsDw <= 256u, "SMRD dword offsets of the texture tabl
 // counts, s[8:9] storage image table; the system SGPRs TGID X, Y, Z and the scratch wave offset follow
 constexpr uint32_t kGcnCsUserSgprs = 10u;
 constexpr uint32_t kGcnCsSgprs = kGcnCsUserSgprs + 4u;
-// Storage image table entry: a format V# of the level (OFFEN) and its geometry; 16 entries keep the
-// SI / CIK SMRD dword offsets of all of them below 256
-constexpr uint32_t kGcnMaxImages = 16u, kGcnImgEntryBytes = 48u;
+// Storage image table entry: a T# of the level (MIMG), or a format V# of it (OFFEN) in the first four dwords, and its
+// geometry; 16 entries keep the SI / CIK SMRD dword offsets of all of them below 256
+constexpr uint32_t kGcnMaxImages = 16u, kGcnImgEntryBytes = 64u;
 struct GcnImgEntry {
-    uint32_t vsharp[4];
+    uint32_t desc[8];
     uint32_t w, h, d;     // texels, rows, layers or slices; 0 when unbound
-    uint32_t pitch, slice; // bytes between rows and between layers / slices
-    uint32_t shift;       // log2 of the texel bytes
+    uint32_t pitch, slice; // V#: bytes between rows and between layers / slices
+    uint32_t shift;       // V#: log2 of the texel bytes
     uint32_t atomics;     // 1: 32-bit integer texels take atomics
-    uint32_t pad;
+    uint32_t tsharp;      // 1: desc is a T#
 };
 static_assert(sizeof(GcnImgEntry) == kGcnImgEntryBytes);
 

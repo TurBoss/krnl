@@ -3499,7 +3499,33 @@ const char* img_entry(const GcnDev* d, const P::Image& im, GcnImgEntry& e, uint3
     const uint64_t va = t.mem.vram + off;
     if (slice * n > 0xFFFFFFFFu) return "storage image size";
     if ((va | pitch | slice) % align) return "storage image alignment";
-    write_vsharp(e.vsharp, d->vram_mc_base + va, 0u, static_cast<uint32_t>(slice * n), f.data_fmt, f.num_fmt, f.swz);
+    // T# as radeonsi on GFX6-8: the base at the level (BASE_LEVEL 0, the level's pitch and tile, POW2_PAD of the
+    // chain), 3D as 2D_ARRAY of its slices, the view's layers from BASE_ARRAY; driver chains and linear levels the
+    // texture unit addresses as LINEAR_GENERAL (256-byte base and rows, layers pitch * rows apart); others the V#
+    const ImgFmtDesc tf = map_tex_fmt(t.fmt);
+    const uint32_t type = t.target == abi::PipeTexTarget::kBuffer ? 0u : is3d ? kGcnImgType2DArray : img_type(t);
+    GcnTexLevel cl;
+    const bool chain = t.driver_layout && col_chain_level(d, t, l, 0u, cl) && !cl.macro;
+    const bool lin = !t.driver_layout && !((va | pitch) & 255u) && (n <= 1u || slice == pitch * h) && pitch / bpp <= 0x4000u;
+    if (tf.valid && !tf.internal && (type == kGcnImgType1D || type == kGcnImgType2D || type == kGcnImgType1DArray ||
+                                     type == kGcnImgType2DArray) && (chain || lin)) {
+        const uint64_t b256 = (d->vram_mc_base + (chain ? t.mem.vram + cl.off : va)) >> 8;
+        const uint32_t first = chain && !is3d ? t.first_layer : 0u;
+        const uint32_t depth = chain && !is3d ? (t.depth ? t.depth : 1u) : n;
+        const uint32_t tp = chain ? cl.pitch_px : static_cast<uint32_t>(pitch / bpp);
+        uint32_t sw = 0u;
+        for (uint32_t k = 0u; k < 4u; ++k) sw |= uint32_t{compose_swz(tf.swz, static_cast<uint8_t>(abi::kPipeSwzR + k))} << (3u * k);
+        e.desc[0] = abi::cpu_to_le32(static_cast<uint32_t>(b256));
+        e.desc[1] = abi::cpu_to_le32(static_cast<uint32_t>(b256 >> 32 & 0xFFu) | (tf.data_fmt & 0x3Fu) << 20 | (tf.num_fmt & 0xFu) << 26);
+        e.desc[2] = abi::cpu_to_le32(((w - 1u) & 0x3FFFu) | ((h - 1u) & 0x3FFFu) << 14 | 4u << 28); // PERF_MOD 4
+        e.desc[3] = abi::cpu_to_le32(sw | (chain ? cl.tile_index : kGcnTileLinearGeneral) << 20 |
+                                     (chain && t.levels > 1u ? 1u : 0u) << 25 | type << 28);
+        e.desc[4] = abi::cpu_to_le32(((depth - 1u) & 0x1FFFu) | ((tp - 1u) & 0x3FFFu) << 13);
+        e.desc[5] = abi::cpu_to_le32(first | (first + n - 1u) << 13); // BASE_ARRAY, LAST_ARRAY
+        e.tsharp = abi::cpu_to_le32(1u);
+    } else {
+        write_vsharp(e.desc, d->vram_mc_base + va, 0u, static_cast<uint32_t>(slice * n), f.data_fmt, f.num_fmt, f.swz);
+    }
     e.w = abi::cpu_to_le32(w);
     e.h = abi::cpu_to_le32(h), e.d = abi::cpu_to_le32(n), e.pitch = abi::cpu_to_le32(static_cast<uint32_t>(pitch));
     e.slice = abi::cpu_to_le32(static_cast<uint32_t>(slice));
