@@ -444,6 +444,7 @@ constexpr uint32_t  kGcnBufNumFloat             = 7u;
 constexpr uint32_t  kGcnDepthFmt16              = 1u; // Z_16
 constexpr uint32_t  kGcnDepthFmt24              = 2u; // Z_24
 constexpr uint32_t  kGcnDepthFmt32F             = 3u; // Z_32_FLOAT
+constexpr uint32_t  kGcnMaxRtDim                = 16384u; // PA_SC scissors and CB/DB surfaces
 constexpr uint32_t  kGcnDbTileModeIndex         = 5u; // 1D depth (amdgpu's tables): DB_Z_INFO TILE_MODE_INDEX, T#s
 constexpr uint32_t  kGcnTileModes = 32u, kGcnMacroTileModes = 16u; // GB_TILE_MODE0..31, GB_MACROTILE_MODE0..15
 

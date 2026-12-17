@@ -565,7 +565,7 @@ void pipe_caps_hook(FbDev* self, abi::PipeCaps& c) {
     c.sample_counts = 1u;
     if (gcn_dev(self)->gen != GcnGen::kSi) {
         c.sample_counts |= 2u | 4u | 8u, c.features |= abi::kPipeFeatTexMs;
-        c.features2 |= abi::kPipeFeat2SampleShading;
+        c.features2 |= abi::kPipeFeat2SampleShading | abi::kPipeFeat2EmptySamples;
     }
     c.max_tex_size = 8192u;
     c.max_cube_size = 8192u;
@@ -1027,17 +1027,17 @@ uint64_t ms_base(const GcnDev* d, uint64_t vram, const GcnMsLayout& l) {
     return mc + l.start(mc);
 }
 
-// T# view of a multisampled texture: its colour or depth slices, or with driver_zs and kR8Uint the stencil slices of a
-// depth texture with stencil (the driver's blits): first slice, pitch and tile mode index
+// T# view of a multisampled texture: its colour or depth slices, or the stencil slices of a depth texture with stencil
+// (stencil views, or driver_zs and kR8Uint in the driver's blits): first slice, pitch and tile mode index
 struct MsView {
     uint64_t mc = 0;
     uint32_t pitch = 0, tile = 0;
 };
 bool ms_tex_view(const GcnDev* d, const P::Texture& t, MsView& v) {
     GcnMsLayout l;
-    const bool stencil = t.driver_zs && t.fmt == P::PipeFmt::kR8Uint;
+    const bool stencil = t.stencil || (t.driver_zs && t.fmt == P::PipeFmt::kR8Uint);
     P::Texture z = t;
-    if (stencil) z.fmt = P::PipeFmt::kZ24UnormS8Uint, z.driver_layout = true;
+    if (stencil) z.fmt = t.stencil ? t.fmt : P::PipeFmt::kZ24UnormS8Uint, z.driver_layout = true, z.stencil = false;
     if (!ms_tex_layout(d, z, l)) return false;
     v.mc = ms_base(d, t.mem.vram, l) + (stencil ? l.s_off : 0u);
     v.pitch = l.c.pitch, v.tile = stencil ? l.s.tile_index : l.c.tile_index;
@@ -1229,6 +1229,7 @@ uint32_t pipe_fmt_caps_hook(FbDev* self, abi::PipeFmt f) {
     GcnMsLayout ml;
     if ((c & abi::kFmtCapRender) && tf.valid && !tf.internal && gcn_ms_layout(gcn_dev(self), f, 2u, 8u, 8u, 1u, ml))
         c |= abi::kFmtCapMultisample;
+    if (f == P::PipeFmt::kS8Uint) c |= abi::kFmtCapTexture; // stencil views: the STENCIL_8 plane as R8_UINT
     return c;
 }
 
@@ -1255,7 +1256,8 @@ bool tex_stage_ok(GcnDev* d, const P::State& st, uint32_t stg, const GcnPipeShad
             continue;
         }
         if (!img_type(tb.tex)) return no(d, "texture target", pipe_ev(tb.tex.target));
-        const ImgFmtDesc tf = map_tex_fmt(tb.tex.fmt);
+        if (tb.tex.stencil && !P::fmt_has_stencil(tb.tex.fmt)) return no(d, "stencil view without stencil", pipe_ev(tb.tex.fmt));
+        const ImgFmtDesc tf = map_tex_fmt(tb.tex.stencil ? P::PipeFmt::kR8Uint : tb.tex.fmt);
         if (!tf.valid || tf.internal) return no(d, "texture format", pipe_ev(tb.tex.fmt));
         MsView mv;
         if (tb.tex.samples > 1u) {
@@ -1474,9 +1476,11 @@ uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t m
                          tb.tex.width, bf.data_fmt, bf.num_fmt, swz);
             continue;
         }
+        // stencil views sample the STENCIL_8 plane as 8-bit uint, at the depth's pitch and tile mode as the DB keeps it
         const bool zs_plane = (tb.tex.driver_zs || tb.tex.driver_layout) && P::fmt_has_stencil(tb.tex.fmt);
-        const ImgFmtDesc tf = map_tex_fmt(zs_plane && tb.tex.fmt == P::PipeFmt::kZ32FloatS8X24Uint ? P::PipeFmt::kZ32Float
-                                                                                                   : tb.tex.fmt);
+        const ImgFmtDesc tf = map_tex_fmt(tb.tex.stencil ? P::PipeFmt::kR8Uint
+                                          : zs_plane && tb.tex.fmt == P::PipeFmt::kZ32FloatS8X24Uint ? P::PipeFmt::kZ32Float
+                                                                                                    : tb.tex.fmt);
         if (!tf.valid) continue;
 
         const uint32_t depth = tb.tex.depth > 0u ? tb.tex.depth : 1u; // 3D slices or stored layers
@@ -1504,9 +1508,10 @@ uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t m
         }
         GcnZsLayout zl;
         if (db_tiled && !tb.tex.pitch &&
-            (zs_chain ? gcn_zs_level(tb.tex.fmt, tb.tex.width, tb.tex.height, tb.tex.levels, 0u, zl)
+            (zs_chain ? gcn_zs_level(tb.tex.fmt, tb.tex.width, tb.tex.height, tb.tex.levels, 0u, zl, depth)
                       : gcn_zs_layout(tb.tex.fmt, tb.tex.width, tb.tex.height, 0u, zl))) {
             pitch_px = zl.pitch_px;
+            if (tb.tex.stencil) tex_mc += zl.s_off;
         }
         if (db_tiled) pitch_px = (pitch_px + 7u) & ~7u;
         // GCN LINEAR_GENERAL requires 256-byte row pitch and 256-byte base alignment
@@ -1770,8 +1775,10 @@ void emit_msaa(GcnDev* d, const P::State& st, const P::Blend& b0, bool int0, boo
         for (uint32_t k = 0u; k < 16u; k += n) q |= m << k;
         r.aa_mask = q | q << 16;
         if (iter) r.eqaa |= ln << 4, r.iter = true; // PS_ITER_SAMPLES: every sample
-        if (st.ms.alpha_to_coverage && !int0 && b0.color_mask) r.a2m = 1u | 3u << 8 | 1u << 10 | 2u << 14 | 1u << 16;
     }
+    // alpha to coverage also with one sample (Vulkan); DB_ALPHA_TO_MASK as radeonsi, dithered offsets
+    if ((on || n == 1u) && st.ms.alpha_to_coverage && !int0 && b0.color_mask)
+        r.a2m = 1u | 3u << 8 | 1u << 10 | 2u << 14 | 1u << 16;
     GcnMsaaRegs& c = d->msaa;
     if (r.locs_n != c.locs_n) {
         uint32_t locs[16] = {}, dist[16] = {};
@@ -2296,6 +2303,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
                         1u | ((st.rs.flags & abi::kPipeRsPointSprite) ? 1u << 1 : 0u) | 2u << 2 | 3u << 5 | 0u << 8 |
                             1u << 11 | ((st.rs.flags & abi::kPipeRsPointSpriteLowerLeft) ? 1u << 14 : 0u));
 
+    if (fb_w == 0u) fb_w = fb_h = kGcnMaxRtDim; // no target: the viewport and the scissor alone limit the draw
     uint32_t sc_x0 = 0u, sc_y0 = 0u, sc_x1 = fb_w, sc_y1 = fb_h;
     if (st.scissor_en) {
         sc_x0 = st.scissor.x;
