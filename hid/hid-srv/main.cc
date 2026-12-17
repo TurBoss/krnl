@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "abi/input.h"
+#include "common/open_files.h"
 #include "common/ready_files.h"
 #include "common/ring_client.h"
 #include "drivers/hid_drv.h"
@@ -19,6 +20,10 @@ char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t off, uint32_t 
 template <size_t N>
 struct EventQueue {
     abi::InputEvent buf[N]{};
+    // Only the exclusive open may consume events until its last close.
+    uint32_t owner = 0;
+    bool readable(uint32_t fid) const { return !owner || owner == fid; }
+
     size_t head = 0;
     size_t tail = 0;
 
@@ -106,13 +111,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     const int32_t ep_ctl = usr::ring_call(ring, usr::make_sqe(
         abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kCtlPath), sizeof(kCtlPath) - 1, 0, 100));
     const int32_t ep_kbd = usr::ring_call(ring, usr::make_sqe(
-        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kKbdPath), sizeof(kKbdPath) - 1, abi::kServePoll, 101));
+        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kKbdPath), sizeof(kKbdPath) - 1, abi::kServePoll | abi::kServeOpenNotify, 101));
     const int32_t ep_mouse = usr::ring_call(ring, usr::make_sqe(
-        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kMousePath), sizeof(kMousePath) - 1, abi::kServePoll, 102));
+        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kMousePath), sizeof(kMousePath) - 1, abi::kServePoll | abi::kServeOpenNotify, 102));
 
     usr::ReadyFiles polled;
-    const auto events_of = [&](uint32_t endpoint, uint32_t) {
-        return (static_cast<int32_t>(endpoint) == ep_kbd ? state.kbd : state.mouse).count() ? uint32_t{abi::kPollIn} : 0u;
+    struct Reader { bool used = false; };
+    usr::OpenFiles<Reader> readers;
+    const auto events_of = [&](uint32_t endpoint, uint32_t fid) -> uint32_t {
+        const auto& queue = static_cast<int32_t>(endpoint) == ep_kbd ? state.kbd : state.mouse;
+        return queue.readable(fid) && queue.count() ? abi::kPollIn : 0u;
     };
     abi::IpcMsg msg{};
     const bool hw_poll = (drv && drv->hw_present && drv->poll_hw);
@@ -143,7 +151,35 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             polled.add(ring, msg, events_of(usr::msg_endpoint(msg), msg.fid));
             continue;
         }
+        const bool input = ep == ep_kbd || ep == ep_mouse;
+        auto& queue = ep == ep_kbd ? state.kbd : state.mouse;
+        if (input && msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) {
+            // The kernel sends this notification on the last reference, also on exit.
+            polled.closed(msg);
+            readers.close(msg.fid);
+            if (queue.owner == msg.fid) {
+                queue.owner = 0;
+                queue.head = queue.tail; // Do not deliver leftover input to the terminal.
+            }
+            continue;
+        }
         int32_t reply_code = 0;
+        if (input && msg.op == static_cast<uint32_t>(abi::OpCode::kOpen)) {
+            const bool exclusive = (msg.file_offset & abi::kOpenExclusive) != 0;
+            if (exclusive && queue.owner) {
+                reply_code = abi::kErrBusy;
+            } else if (const int32_t slot = readers.free_slot(); slot >= 0) {
+                readers[slot].used = true;
+                reply_code = slot + 1;
+                if (exclusive) queue.owner = static_cast<uint32_t>(reply_code);
+            } else {
+                reply_code = abi::kErrNoMem;
+            }
+            polled.update(ring, events_of);
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0,
+                                               static_cast<uint32_t>(reply_code), 105));
+            continue;
+        }
         char* shm = nullptr;
         char* buf = nullptr;
         if (msg.shm_id != 0) {
@@ -163,18 +199,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (msg.shm_id == 0 || !shm) {
                 reply_code = abi::kErrInval;
             } else if (ep == ep_kbd && msg.file_offset == abi::kKbdHeldKeyOffset) {
-                if (state.held_key.type && msg.len >= sizeof(state.held_key)) {
+                if (state.kbd.readable(msg.fid) && state.held_key.type && msg.len >= sizeof(state.held_key)) {
                     __builtin_memcpy(buf, &state.held_key, sizeof(state.held_key));
                     reply_code = sizeof(state.held_key);
                 }
-            } else if (ep == ep_kbd && buf) {
-                const size_t n = state.kbd.pop_bytes(buf, msg.len);
-                if (n == 0) {
-                    for (size_t i = 0; i < msg.len; ++i) buf[i] = 0;
-                }
-                reply_code = static_cast<int32_t>(n);
-            } else if (ep == ep_mouse && buf) {
-                const size_t n = state.mouse.pop_bytes(buf, msg.len);
+            } else if (input && buf) {
+                const size_t n = queue.readable(msg.fid) ? queue.pop_bytes(buf, msg.len) : 0;
                 if (n == 0) {
                     for (size_t i = 0; i < msg.len; ++i) buf[i] = 0;
                 }
