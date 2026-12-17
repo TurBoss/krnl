@@ -1294,7 +1294,7 @@ int vsnprintf(char* buf, size_t cap, const char* fmt, va_list ap) {
             emit(fmt[i]);
             continue;
         }
-        ++i;
+        const size_t start = i++;
         if (fmt[i] == '\0') break;
         bool left = false, plus = false, space = false, zero = false, alt = false;
         while (true) {
@@ -1402,6 +1402,8 @@ int vsnprintf(char* buf, size_t cap, const char* fmt, va_list ap) {
             if (!left && zero && !is_special) emit_pad(pad, '0');
             for (size_t k = pfx_len; k < fb.len; ++k) emit(fb.p[k]);
             if (left) emit_pad(pad, ' ');
+        } else { // unknown conversions print as they are, like in glibc
+            for (size_t k = start; k <= i; ++k) emit(fmt[k]);
         }
     }
     if (cap > 0) buf[(pos < cap) ? pos : (cap - 1)] = '\0';

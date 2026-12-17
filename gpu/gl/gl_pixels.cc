@@ -418,6 +418,8 @@ GLenum base_internal_format(GLint f) {
     case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT: case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT:
     case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT:
         return s3tc_ok() ? GL_RGBA : GL_NONE;
+    case GL_COMPRESSED_RGBA_BPTC_UNORM: case GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM: return bptc_ok() ? GL_RGBA : GL_NONE;
+    case GL_COMPRESSED_RGB_BPTC_SIGNED_FLOAT: case GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT: return bptc_ok() ? GL_RGB : GL_NONE;
     case GL_COMPRESSED_RED_RGTC1: case GL_COMPRESSED_SIGNED_RED_RGTC1: return rgtc_ok() ? GL_RED : GL_NONE;
     case GL_COMPRESSED_RG_RGTC2: case GL_COMPRESSED_SIGNED_RG_RGTC2: return rgtc_ok() ? GL_RG : GL_NONE;
     case 4: case GL_RGBA: case GL_RGBA2: case GL_RGBA4: case GL_RGB5_A1: case GL_RGBA8: case GL_RGB10_A2:
@@ -504,8 +506,9 @@ abi::PipeFmt color_fmt(GLenum ifmt) {
     case GL_SLUMINANCE_ALPHA: case GL_SLUMINANCE8_ALPHA8: case GL_COMPRESSED_SRGB: case GL_COMPRESSED_SRGB_ALPHA:
     case GL_COMPRESSED_SLUMINANCE: case GL_COMPRESSED_SLUMINANCE_ALPHA: case GL_COMPRESSED_SRGB_S3TC_DXT1_EXT:
     case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT: case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT:
-    case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT:
+    case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT: case GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM:
         return srgb_ok() ? kSrgbFmt : kColorFmt;
+    case GL_COMPRESSED_RGB_BPTC_SIGNED_FLOAT: case GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT: return abi::PipeFmt::kR16G16B16A16Float;
     default: break;
     }
     if (const abi::PipeFmt f = int_fmt(ifmt); f != abi::PipeFmt::kNone) return f;
@@ -579,13 +582,28 @@ abi::PipeFmt tex_store_fmt(const GlTexture& t) {
     return hw_fixed(ctx()) ? fixed_store_fmt(t.ifmt) : store_fmt(t.base_fmt, image_fmt(t.base_fmt, t.ifmt));
 }
 
+bool fmt_renderable(abi::PipeFmt f) {
+    if (gpu::pipe::fmt_info(f).compressed || f == PF::kR9G9B9E5Float) return false;
+    return !fmt_is_snorm(f) || fmt_can(f, abi::kFmtCapRender);
+}
+
+abi::PipeFmt target_fmt(GLenum base, GLenum ifmt, bool rbo) {
+    const abi::PipeFmt f = image_fmt(base, ifmt);
+    return rbo || !fbo_direct(ctx()) ? f : store_fmt(base, f);
+}
+
 uint32_t texel_bytes(abi::PipeFmt f) { return gpu::pipe::fmt_info(f).bytes; }
 
 void narrow_texels(abi::PipeFmt from, abi::PipeFmt to, const uint32_t* src, uint32_t n, uint8_t* dst) {
     if (hw_fixed(ctx())) return fixed_pack16(to, src, n, dst);
     const uint32_t step = fmt_words(from), bytes = texel_bytes(to);
-    const bool bgra = from == kColorFmt;
+    const bool bgra = from == kColorFmt, swap = raw_fmt(from) == kColorFmt && raw_fmt(to) == abi::PipeFmt::kR8G8B8A8Unorm;
     for (uint32_t i = 0; i < n; ++i, src += step, dst += bytes) {
+        if (swap) {
+            const uint32_t v = (src[0] & 0xff00ff00u) | (src[0] >> 16 & 0xffu) | (src[0] & 0xffu) << 16;
+            __builtin_memcpy(dst, &v, 4);
+            continue;
+        }
         if (bytes >= 4u) {
             __builtin_memcpy(dst, src, bytes);
             continue;

@@ -30,7 +30,7 @@ constexpr uint32_t kKeyVb = 0x20, kKeyAttr = kKeyVb + 16, kKeyTex = kKeyAttr + g
                    kKeySamp = kKeyTex + gpu::shader::glsl::kLinkStages * gpu::pipe::kMaxUnits,
                    kKeyBlend1 = kKeySamp + gpu::shader::glsl::kLinkStages * gpu::pipe::kMaxUnits,
                    kKeyUbo = kKeyBlend1 + kMaxDrawBuffers - 1,
-                   kKeyFixed = kKeyUbo + gpu::shader::glsl::kLinkStages * gpu::pipe::kMaxCbufs, kKeyCount = kKeyFixed + kFxCount;
+                   kKeyViews = kKeyUbo + gpu::shader::glsl::kLinkStages * gpu::pipe::kMaxCbufs, kKeyFixed = kKeyViews + 1, kKeyCount = kKeyFixed + kFxCount;
 
 inline uint32_t key_of(abi::GpuCmdOp op) { return static_cast<uint32_t>(op) - 0x0200u; }
 inline void hdr(uint32_t* w, abi::GpuCmdOp op, uint32_t n) { w[0] = abi::gpu_cmd_hdr(op, static_cast<uint16_t>(n)); }

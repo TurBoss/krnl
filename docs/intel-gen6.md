@@ -53,11 +53,15 @@ Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt
 - It is checked when somebody waits for a fence or polls one, and by `rest_hook` while work is unfinished. `recover()` names
   the request that hung and the last one that was lost; see "GPU resets" in `gpu-3d-interface.md`.
 - The kernel ends a call to the server after 5 s. libGL and libvk poll a fence before they read pixels, textures, buffers
-  or query results, so longer draws are fine. Deleting a shader behind one still waits in the server.
+  or query results, so longer draws are fine.
 - After a reset the ring runs before the setup commands of the engine go in, then drawing goes on (`rcs: restarted`).
 - The GT clock is RP0 from a submission until gpu-srv had no request for 50 ms and both engines are done, then RPn.
 - Then the GT may sleep (RC6). The first access to a GT register takes forcewake (`Device::wake`), `rest_hook` releases
   it. No state of the pipeline is kept, so the next command is preceded by the setup of the engine again.
+- Shaders and buffers that a client gives back are released when the fence of the work queued by then has passed
+  (`fence_hook()`), by the next request or 50 ms after the last one. The server waits for the GPU only when it needs their
+  memory. MacBook Air, a client that uses and deletes 32 programs while another one draws a second at a time: 2.9 ms for each
+  and 3.7 ms at most, before 121 and 985 ms. Writes to buffers and textures still wait for the GPU.
 - GTT entries, display registers, fences in memory and the residency counter (`0x138108`) do not wake the GT. The
   timestamp runs on in RC6 on Sandy Bridge.
 - `/dev/fb0/ctl` shows `gt_mhz` (only while awake), `gt_request_mhz` and `rc6_ms`. Written there, `set clock_saving 0`

@@ -433,12 +433,18 @@ constexpr BiVar kBiVars[] = {
     {"gl_InstanceIDARB", Bi::kInstanceId, 1, 0, true},
     {"gl_InstanceID", Bi::kInstanceId, 1, 0, true}, // ARB_draw_instanced allows both names
     {"gl_VertexID", Bi::kVertexId, 1, 0, true},
+    {"gl_BaseVertexARB", Bi::kDrawParam, 1, 0, true},
+    {"gl_BaseInstanceARB", Bi::kDrawParam, 1, 0, true},
+    {"gl_DrawIDARB", Bi::kDrawParam, 1, 0, true},
     {"gl_ClipDistance", Bi::kClipDistance, 5, 0, false},
     {"gl_ClipDistance", Bi::kClipDistance, 2, 0, true},
     {"gl_PrimitiveIDIn", Bi::kPrimitiveIdIn, 4, 0, true},
     {"gl_PrimitiveID", Bi::kPrimitiveId, 4, 0, false},
     {"gl_PrimitiveID", Bi::kPrimitiveId, 2, 0, true},
-    {"gl_Layer", Bi::kLayer, 4, 0, false},
+    {"gl_Layer", Bi::kLayer, 5, 0, false},
+    {"gl_Layer", Bi::kLayer, 2, 0, true},
+    {"gl_ViewportIndex", Bi::kViewport, 5, 0, false},
+    {"gl_ViewportIndex", Bi::kViewport, 2, 0, true},
     {"gl_PerVertex.gl_Position", Bi::kPosition, 4, 0, true},
     {"gl_PerVertex.gl_PointSize", Bi::kPointSize, 4, 0, true},
     {"gl_PerVertex.gl_ClipDistance", Bi::kClipDistance, 4, 0, true},
@@ -546,7 +552,7 @@ Bi builtin_var(const Shader& sh, const char* name, uint32_t& loc, bool& readonly
     const uint8_t st = sh.stage == Stage::kVertex ? 1 : sh.stage == Stage::kFragment ? 2 : 4;
     for (const BiVar& v : kBiVars)
         if ((v.stage & st) && str_eq(v.name, name)) {
-            loc = v.loc, readonly = v.ro;
+            loc = v.bi == Bi::kDrawParam ? kNone : v.loc, readonly = v.ro;
             return v.bi;
         }
     loc = kNone, readonly = false;
@@ -598,6 +604,11 @@ void prelude_text(const Shader& sh, Str& s) {
         s << "const int gl_MinProgramTexelOffset = " << o.min_texel_offset << ";\n"
           << "const int gl_MaxProgramTexelOffset = " << o.max_texel_offset << ";\n";
     }
+    if (sh.v140() && o.max_xfb_buffers) { // GL_ARB_enhanced_layouts
+        line(s, "const int gl_MaxTransformFeedbackBuffers = ", o.max_xfb_buffers);
+        line(s, "const int gl_MaxTransformFeedbackInterleavedComponents = ", o.max_xfb_components);
+    }
+    if (v13 && o.max_viewports) line(s, "const int gl_MaxViewports = ", o.max_viewports);
     if (sh.v150()) {
         line(s, "const int gl_MaxVertexOutputComponents = ", o.max_varying_vec4s * 4);
         line(s, "const int gl_MaxGeometryInputComponents = ", o.max_varying_vec4s * 4);
@@ -620,6 +631,7 @@ void prelude_text(const Shader& sh, Str& s) {
             s << (compat ? " vec4 gl_ClipVertex; } gl_in[];\n" : " } gl_in[];\n");
         }
         s << "int gl_PrimitiveIDIn;\nint gl_PrimitiveID;\nint gl_Layer;\nvec4 gl_Position;\nfloat gl_PointSize;\n";
+        if (o.max_viewports) s << "int gl_ViewportIndex;\n";
         if (v13) s << "varying float gl_ClipDistance[];\n";
         for (uint32_t k = 0; compat && k < 6; ++k) s << "varying " << kCompat[k] << ";\n";
         if (compat) s << "vec4 gl_ClipVertex;\n";
@@ -632,6 +644,8 @@ void prelude_text(const Shader& sh, Str& s) {
                  "varying vec4 gl_BackSecondaryColor;\nvarying vec4 gl_TexCoord[];\nvarying float gl_FogFragCoord;\n";
         }
         s << "int gl_InstanceIDARB;\nint gl_InstanceID;\nvec4 gl_Position;\nfloat gl_PointSize;\n";
+        if (o.draw_parameters && sh.v140()) s << "uniform int gl_BaseVertexARB, gl_BaseInstanceARB, gl_DrawIDARB;\n";
+        if (v13 && o.vertex_layer) s << (o.max_viewports ? "int gl_Layer;\nint gl_ViewportIndex;\n" : "int gl_Layer;\n");
         if (v13) s << "int gl_VertexID;\nvarying float gl_ClipDistance[];\n";
     } else {
         s << "vec4 gl_FragCoord;\nbool gl_FrontFacing;\nvec4 gl_FragColor;\nvec4 gl_FragData[gl_MaxDrawBuffers];\n"
@@ -640,7 +654,8 @@ void prelude_text(const Shader& sh, Str& s) {
             s << "varying vec4 gl_Color;\nvarying vec4 gl_SecondaryColor;\nvarying vec4 gl_TexCoord[];\nvarying float gl_FogFragCoord;\n";
         if (v13) s << "varying float gl_ClipDistance[];\n";
         if (sh.v150()) s << "int gl_PrimitiveID;\n";
-        if (sh.opt.sample_shading) s << "int gl_SampleID;\nvec2 gl_SamplePosition;\nint gl_SampleMask[1];\n";
+        if (v13 && o.max_viewports) s << "int gl_Layer;\nint gl_ViewportIndex;\n";
+        if (sh.opt.sample_shading) s << "uniform int gl_NumSamples;\nint gl_SampleID;\nvec2 gl_SamplePosition;\nint gl_SampleMask[1];\n";
     }
 }
 

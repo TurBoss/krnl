@@ -23,6 +23,25 @@ What the hardware lacks is not drawn by a software rasterizer. The CPU only does
 vertex work, texture format conversion, mipmap reduction. A mode outside the caps uses the closest one of the hardware
 and is logged once, with its name.
 
+### OpenGL 4 extensions
+
+libGL offers an extension when the caps have what it needs, and nothing has to be added to libGL for a card:
+
+| Extension | Needs from the driver |
+|---|---|
+| ARB_texture_view, ARB_copy_image, ARB_clear_texture | views of textures as other formats of the same size; `kFormatCaps` of these formats |
+| ARB_sample_shading | `kPipeFeat2SampleShading`, multisampling |
+| ARB_viewport_array, ARB_fragment_layer_viewport | `kPipeFeat2MultiViewport`, geometry shaders |
+| AMD_vertex_shader_layer | `kPipeFeat2VertexLayer`, geometry shaders; AMD_vertex_shader_viewport_index also `kPipeFeat2MultiViewport` |
+| ARB_texture_compression_bptc | `kPipeFeat2TexBptc`, two- and three-dimensional images |
+| ARB_shader_draw_parameters | instancing, buffer textures |
+
+`glGetInternalformativ` answers from `kFormatCaps` of the format that the texture is stored in, so a missing bit there
+makes framebuffers with the format incomplete.
+
+Persistent maps (ARB_buffer_storage) are memory of the program. libGL compares it with the last state before each draw
+and sends what changed. Writes of the GPU are visible after a fence or glFinish.
+
 ## Commands
 
 Buffers, textures, samplers, targets, viewport, scissor, blending, depth, stencil, raster state, clears and draws are
@@ -184,6 +203,7 @@ without them returns `QueryState::kLost` for a query; its clients then see "unkn
 
 - `gl_glsl_test` (not in the repository) draws the GL tests on the software pipe, on the fixed-function level with the T&L
   layer, and random GL 1.x scenes on both.
+- `glsuite` (`user/glsuite/gl4.cc`): pixels of the OpenGL 4 extensions that the driver has.
 - `gpu/gpu-srv/test/run_work_log.sh`: who is told what after a reset.
 - `gpu/gpu-srv/test/run_fixed.sh`: server and T&L layer. Vertices against the GL 2.1 formulas in double precision,
   pictures against GLSL that does the same on the software pipe, split draws, two clients, random commands.

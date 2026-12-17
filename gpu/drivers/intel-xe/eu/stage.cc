@@ -189,7 +189,8 @@ bool Isel::used_inputs(Vec<uint8_t>& used) const {
 }
 
 uint32_t Isel::bary_mode(const S::Io& io) const {
-    const uint32_t at = p.per_sample && !io.centroid ? 2 : io.centroid; // kPerspPixel, kPerspCentroid, kPerspSample
+    // kPerspPixel, kPerspCentroid, kPerspSample: a sample is the only point its invocation covers
+    const uint32_t at = p.per_sample ? 2 : io.centroid;
     return (io.interp == S::Interp::kNoPerspective ? kNonPerspPixel : kPerspPixel) + at;
 }
 
