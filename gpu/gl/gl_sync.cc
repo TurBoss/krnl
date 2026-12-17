@@ -108,7 +108,6 @@ void elements_indirect(GLenum mode, GLenum type, const GLvoid* indirect, GLsizei
 // Most work ends within a few polls; longer waits sleep between them, so other clients are served
 void glint::sync_finish() {
     GlContext& g = ctx();
-    if (!has_glsl(g)) return flush_cs(); // drivers without queries run synchronously
     if (g.imm_pending) glsl_imm_flush();
     if (g.gpu_idle && !g.cs_pos) return;
     query_cmd(abi::GpuCmdOp::kPipeQueryBegin, kFinishQuery, static_cast<uint32_t>(abi::PipeQueryType::kFence));
