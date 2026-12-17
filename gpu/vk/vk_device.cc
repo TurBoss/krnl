@@ -100,7 +100,11 @@ VkPhysicalDeviceFeatures supported_features(VkPhysicalDevice p) {
     s.largePoints = cap_f32(caps(p).max_point_size, 1.0f) > 1.0f ? VK_TRUE : VK_FALSE;
     s.samplerAnisotropy = caps(p).max_aniso >= 2 ? VK_TRUE : VK_FALSE;
     s.textureCompressionBC = bc_formats(p->inst->conn) ? VK_TRUE : VK_FALSE;
+    // the frontend selects descriptor array elements by a chain of conditions
+    s.shaderUniformBufferArrayDynamicIndexing = VK_TRUE;
     s.shaderSampledImageArrayDynamicIndexing = VK_TRUE;
+    s.shaderStorageBufferArrayDynamicIndexing = VK_TRUE;
+    s.shaderStorageImageArrayDynamicIndexing = VK_TRUE;
     s.shaderClipDistance = VK_TRUE;
     s.shaderCullDistance = (p->inst->conn.pipe.features2 & abi::kPipeFeat2CullDistance) ? VK_TRUE : VK_FALSE;
     s.shaderStorageImageExtendedFormats = extended_storage_formats(p->inst->conn) ? VK_TRUE : VK_FALSE;
