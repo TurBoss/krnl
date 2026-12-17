@@ -657,7 +657,7 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageB
                  : d.r3d->empty_fs;
     if (!s.fs) return no(d, "fragment program variant");
     s.nrt = st.ncolor;
-    bool sized = false;
+    bool sized = false, has_int = false;
     for (uint32_t i = 0; i < st.ncolor; ++i) {
         s.blend[i] = st.blend[i];
         // Factors of a second colour the program does not deliver: undefined in the APIs, not allowed by the hardware
@@ -670,6 +670,7 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageB
         if (!draw_target(d, st.color[i], false, s.rt[i])) return no(d, "colour target shadow");
         s.rt_alpha_one[i] = P::fmt_info(st.color[i].fmt).comps < 4;
         s.blend[i].logic &= P::fmt_info(st.color[i].fmt).kind != P::kFloat;
+        has_int |= P::fmt_is_integer(st.color[i].fmt);
         s.fb_width = sized && s.fb_width < st.color[i].width ? s.fb_width : st.color[i].width;
         s.fb_height = sized && s.fb_height < st.color[i].height ? s.fb_height : st.color[i].height;
         s.layers = s.layers > st.color[i].layers ? s.layers : st.color[i].layers;
@@ -694,6 +695,7 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageB
         s.fb_width = s.fb_height = hw_caps(d).max_dim, s.layers = hw_caps(d).max_layers;
     }
     s.ds = st.ds, s.rs = st.rs, s.views = st.views;
+    if (has_int) s.rs.flags &= ~abi::kPipeRsLineSmooth; // not allowed by the hardware
     for (uint32_t i = 0; i < s.views; ++i) s.view[i] = P::view(st, i);
     if (!setup_stage(d, st, 0, *s.vs, st.vs_ir, s.stage[0]) || !setup_stage(d, st, 1, *s.fs, st.fs_ir, s.stage[1])) return false;
     for (uint32_t i = 0; i < P::kMaxVertexBuffers; ++i) {
