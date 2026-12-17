@@ -362,6 +362,10 @@ ImgFmtDesc map_tex_fmt(P::PipeFmt f) {
     return d;
 }
 
+// Row pitch in texels of LINEAR_GENERAL images: 256 bytes and at least 64 texels (addrlib's interleaved rule;
+// Kabini reads rows of 8-byte texels 32 apart from 64)
+uint32_t lin_pitch_align(uint32_t bpp) { return bpp >= 4u ? 64u : 256u / bpp; }
+
 struct VtxFmtDesc {
     uint32_t data_fmt = 0u;
     uint32_t num_fmt = 0u;
@@ -1797,8 +1801,8 @@ uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t m
             if (tb.tex.stencil) tex_mc += zl.s_off;
         }
         if (db_tiled) pitch_px = (pitch_px + 7u) & ~7u;
-        // GCN LINEAR_GENERAL requires 256-byte row pitch and 256-byte base alignment
-        const uint32_t align_px = (tf.bpp >= 256u) ? 1u : (256u / tf.bpp);
+        // LINEAR_GENERAL needs its row pitch and a 256-byte base alignment
+        const uint32_t align_px = lin_pitch_align(tf.bpp);
         if (ms) tex_mc = mv.mc, pitch_px = mv.pitch, last_lvl = static_cast<uint32_t>(__builtin_ctz(tb.tex.samples));
         if (!ms && !db_tiled && !col_drv && ((pitch_px & (align_px - 1u)) != 0u || (tb.tex.mem.vram & 255u) != 0u)) {
             const uint32_t apitch = (ew + align_px - 1u) & ~(align_px - 1u);
@@ -4511,7 +4515,8 @@ const char* img_entry(const GcnDev* d, const P::Image& im, GcnImgEntry& e, uint3
     const uint32_t type = t.target == abi::PipeTexTarget::kBuffer ? 0u : is3d || cube ? kGcnImgType2DArray : img_type(t);
     GcnTexLevel cl;
     const bool chain = t.driver_layout && col_chain_level(d, t, l, 0u, cl);
-    const bool lin = !t.driver_layout && !((va | pitch) & 255u) && (n <= 1u || slice == pitch * h) && pitch / bpp <= 0x4000u;
+    const bool lin = !t.driver_layout && !(va & 255u) && !(pitch % bpp) && !(pitch / bpp % lin_pitch_align(bpp)) &&
+                     (n <= 1u || slice == pitch * h) && pitch / bpp <= 0x4000u;
     if (tf.valid && !tf.internal && (type == kGcnImgType1D || type == kGcnImgType2D || type == kGcnImgType1DArray ||
                                      type == kGcnImgType2DArray) && (chain || lin)) {
         const uint32_t first = chain && !is3d ? t.first_layer : 0u;
