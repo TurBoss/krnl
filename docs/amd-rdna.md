@@ -1,8 +1,9 @@
 # AMD RDNA driver
 
 The first hardware target is Navi 23 (PCI `1002:73ff`, tested on an RX 6600 XT).
-Navi 33 (PCI `1002:7480`, RX 7600, GC 11.0.2) runs wave32 compute; its graphics
-ring and draws are not implemented yet.
+Navi 33 (PCI `1002:7480`, RX 7600, GC 11.0.2) runs wave32 compute and the
+graphics ring; its triangle probe draws on hardware, and the GFX11 draws are
+being brought up through the pipe_draw backend.
 The driver keeps the boot firmware's 32-bit linear scanout. The GPU executes wave32 compute,
 aligned framebuffer fills and copies, and a subset of single-sample graphics
 draws. The shared software renderer handles other draws, composition and text. There is no DCN mode setting, page flipping
@@ -125,7 +126,9 @@ discovery table (`rdna_discovery.cc`). The queue code has GFX10.1, GFX10.3
 and GFX11 resource allocation variants. RDNA1 has host compiler coverage
 only. On GFX11 the vertex stage is an NGG passthrough primitive shader
 (`isa::Encoder::ngg_begin`): it exports the primitive and position and
-stores the varying to the attribute ring. Pixel shaders interpolate with
+stores the varying to the attribute ring. Export data is read after issue,
+so the prologue waits for expcnt(0) before it reuses v0; without the wait
+the primitive carries vertex ids and the setup unit culls it as zero area. Pixel shaders interpolate with
 LDS_PARAM_LOAD and V_INTERP_P10/P2_F32 in whole quads. `emit_draw` programs
 the NGG stage without GS_ALLOC_REQ (PRIMGEN_PASSTHRU_NO_MSG), radeonsi's GE
 ring registers and an attribute ring of 1408 KiB per shader engine, whose
@@ -172,8 +175,24 @@ A warm reboot resets the PSP. A server restart in the same boot finds the
 secure OS alive and adopts the firmware if the KM ring is its own.
 
 Results: `info=wave32_compute`, all four MEC pipes active, and the
-compute self-test passes. GL compute needs a raster pipe, so `glsuite --gl43`
-reports 52 failures (error 502) until the GFX11 graphics ring and NGG draws exist.
+compute self-test passes. The triangle probe reports `gfx=triangle_ok`: a
+64×64 red triangle with depth 0.5, 2016 pixel shader invocations.
+
+INTERACTIVE=1 images start neither `nfs-srv` nor `gpu-srv`. Without the NFS
+mount the driver reports `info=missing_firmware`, so start them in order:
+
+    svc start nfs-srv
+    echo mount 192.168.0.1 2049 /srv/nfsroot/krnl > /nfs/ctl
+    svc start gpu-srv
+
+`svc restart` only restarts core services; replace `gpu-srv` with
+`svc stop gpu-srv` and `svc start gpu-srv`.
+
+For draws that complete without output, the PA_SU, PA_SC and SX performance
+counters (`soc21_enum.h` event names, selects in uconfig 0x364xx-0x36axx,
+CP_PERFMON_CNTL 0x36020, read per SE through GRBM_GFX_INDEX) locate where
+the primitive is dropped. SU_INPUT_PRIM versus SU_ZERO_AREA_CULL_PRIM found
+the export hazard above.
 
 ## Test order
 
