@@ -5248,6 +5248,67 @@ bool col_download(GcnDev* d, const P::Texture& t, uint32_t level, uint32_t layer
     return true;
 }
 
+// A region of a colour chain level and layer to or from rows of whole elements in GPU memory at vram_off, pitch bytes
+// apart, on the GPU in order with its other work: CP DMA for whole rows of linear levels with the level's pitch, else
+// image loads and stores through both T#s (the buffer rows 256-byte aligned in linear pitch steps). False leaves both
+// alone: gpu-srv goes through pipe_tex_read and pipe_tex_write.
+bool pipe_tex_copy_hook(FbDev* self, const P::Texture& t, uint32_t level, uint32_t layer, const P::Rect& r, uint32_t aspect,
+                        uint64_t vram_off, uint32_t pitch, bool to_mem) {
+    GcnDev* d = gcn_dev(self);
+    gcn_op(d, 'C');
+    const uint32_t bpe = P::fmt_info(t.fmt).bytes, blk = tex_blk(t.fmt);
+    const P::PipeFmt uf = bpe == 1u ? P::PipeFmt::kR8Uint : bpe == 2u ? P::PipeFmt::kR16Uint : bpe == 4u ? P::PipeFmt::kR32Uint
+                        : bpe == 8u ? P::PipeFmt::kR32G32Uint : bpe == 16u ? P::PipeFmt::kR32G32B32A32Uint : P::PipeFmt::kNone;
+    GcnTexLevel cl;
+    if (aspect || !t.driver_layout || P::fmt_info(t.fmt).kind == P::kDepth || !d->ring_ready || !d->upload_gpu ||
+        uf == P::PipeFmt::kNone || !col_chain(t) || !col_chain_level(d, t, level, 0u, cl) || !gcn_mem_gpu(d, t.mem.vram, cl.total))
+        return false;
+    auto mip = [level](uint32_t v) { return v >> level ? v >> level : 1u; };
+    const bool is3d = t.target == abi::PipeTexTarget::k3D;
+    const uint32_t lw = mip(t.width), lh = mip(t.height), n = is3d ? mip(t.depth ? t.depth : 1u) : (t.depth ? t.depth : 1u);
+    if (!r.w || !r.h || r.x > lw || r.w > lw - r.x || r.y > lh || r.h > lh - r.y || (r.x | r.y) % blk || layer >= n) return false;
+    const uint32_t ex = r.x / blk, ey = r.y / blk, ew = (r.w + blk - 1u) / blk, eh = (r.h + blk - 1u) / blk;
+    const uint32_t lew = (lw + blk - 1u) / blk, leh = (lh + blk - 1u) / blk, row = ew * bpe;
+    if (pitch < row || pitch % bpe || !gcn_mem_gpu(d, vram_off, uint64_t{pitch} * (eh - 1u) + row)) return false;
+    const uint64_t buf_mc = d->vram_mc_base + vram_off, lvl_mc = d->vram_mc_base + t.mem.vram + cl.off;
+    const bool dma = cl.tile_index == kGcnTileLinearAligned && ex == 0u && ew == lew && pitch == cl.pitch_px * bpe;
+    if (!dma && ((buf_mc & 255u) || pitch % (lin_pitch_align(bpe) * bpe) || pitch / bpe > 0x4000u || eh > 0x4000u)) return false;
+    GcnPipeShader* cs = dma ? nullptr : meta_shader(d, to_mem ? kMetaDownload : kMetaUpload);
+    if (!dma && !cs) return false;
+    if (!level && !fc_eliminate(d, t.mem.vram)) return false;
+    gcn_pipe_flush_rt(d);
+    if (!gcn_ring_wait_space(d, 8u)) return no(d, "no command ring");
+    const uint32_t evs[3] = {0x0Fu, 0x10u, kEventCsPartialFlush}; // VS, PS and CS partial flush: earlier users of both
+    for (uint32_t ev : evs) {
+        gcn_ring_emit(d, pm4_type3(kPm4EventWrite, 1u));
+        gcn_ring_emit(d, 4u << 8 | ev);
+    }
+    if (dma) {
+        const uint64_t at = lvl_mc + uint64_t{layer} * cl.slice_bytes + uint64_t{ey} * pitch, bytes = uint64_t{pitch} * (eh - 1u) + row;
+        gcn_emit_cache_sync(d, coher_l2(d)); // written-back L2 lines and no stale ones on either side
+        if (bytes > 0xFFFFFFFFu || !gcn_emit_dma_copy(d, to_mem ? buf_mc : at, to_mem ? at : buf_mc, static_cast<uint32_t>(bytes)))
+            return no(d, "no command ring");
+        gcn_emit_cache_sync(d, kCoherTcActionEna | kCoherTcl1ActionEna);
+    } else {
+        const VbHold hold(d);
+        const ImgFmtDesc tf = map_tex_fmt(uf);
+        GcnImgEntry e[2] = {};
+        GcnImgEntry& lv = e[to_mem ? 1 : 0];
+        GcnImgEntry& buf = e[to_mem ? 0 : 1];
+        write_img_tsharp(lv.desc, tf, {lvl_mc, lew, leh, n, cl.pitch_px, cl.tile_index, kGcnImgType2DArray, 0u, n - 1u, t.levels > 1u});
+        write_img_tsharp(buf.desc, tf, {buf_mc, ew, eh, 1u, pitch / bpe, kGcnTileLinearGeneral, kGcnImgType2DArray, 0u, 0u, false});
+        // uploads end the target's lanes at the region, downloads read the whole level
+        lv.w = abi::cpu_to_le32(to_mem ? lew : ex + ew), lv.h = abi::cpu_to_le32(to_mem ? leh : ey + eh);
+        lv.d = abi::cpu_to_le32(to_mem ? n : layer + 1u);
+        buf.w = abi::cpu_to_le32(ew), buf.h = abi::cpu_to_le32(eh), buf.d = abi::cpu_to_le32(1u);
+        const uint32_t off[4] = {ex, ey, layer, 0u};
+        if (!img_copy_launch(d, cs, e, off, ew, eh)) return false;
+    }
+    gcn_ring_commit(d);
+    d->tc_dirty = true;
+    return true;
+}
+
 bool pipe_dispatch_hook(FbDev* self, P::State& st, const P::Dispatch& dp) {
     gcn_op(gcn_dev(self), 'X');
     GcnDev* d = gcn_dev(self);
@@ -5628,6 +5689,7 @@ void gcn_pipe_attach(GcnDev* d) {
     b.pipe_zs_size        = pipe_zs_size_hook;
     b.pipe_tex_size       = pipe_tex_size_hook;
     b.pipe_tex_write      = pipe_tex_write_hook;
+    b.pipe_tex_copy       = pipe_tex_copy_hook;
     b.pipe_tex_read       = pipe_tex_read_hook;
     b.hw_vram_free        = hw_vram_free_hook;
     b.hw_vram_reclaim     = gcn_vram_reclaim;
