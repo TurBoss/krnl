@@ -187,7 +187,9 @@ per command. Larger payloads corrupted terminal text on HD 3000. Wider rows use 
   ends, and the topology has to be points (PRM, `3DSTATE_GS`, Control Data Format). The stream output stage stays on for such
   a program also without buffers: off, it ignores Render Stream Select and points of all streams are drawn. It ignores
   a stream without declarations, also for the counters (PRM, Stream Output Function), so that one gets a declaration for
-  a buffer that is off. With all four buffers in use there is none, and the primitives of such a stream are not counted.
+  a buffer that is off. With all four buffers in use there is none, and the primitives of such a stream are not counted:
+  a declaration for a buffer in use would move its offset by the pitch for each vertex, also without data (PRM,
+  `SO_WRITE_OFFSET`). The PRM does not say what an empty one without any buffer does.
 - Compute shaders run through the media pipeline (`render_compute.cc`): `MEDIA_VFE_STATE`, push constants by `MEDIA_CURBE_LOAD`,
   `GPGPU_WALKER`, shared memory in an L3 partition. Images are raw buffers (`HwCaps::raw_images`), the program packs and unpacks
   the texels: typed reads do not have all formats. The PRM (3D-Media-GPGPU Engine, p. 213) has two lists with the same title and an

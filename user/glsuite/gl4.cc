@@ -448,6 +448,7 @@ void sample_shading(GLuint fb) {
 
 // Derivatives of a centroid input at the edges of slanted triangles, beside the same input without centroid. The input is the
 // position in the window, so the latter is 1, and the former is off by the distance of two centroids, less than a pixel.
+// The software pipe draws a pass at each sample, so there it is exact.
 void centroid_inputs(GLuint fb) {
     GLint max = 0, n = 0;
     glGetIntegerv(GL_MAX_SAMPLES, &max);
