@@ -28,7 +28,7 @@ bool out_capable(Insn b) {
     const uint32_t l = lo(b), h = hi(b);
     if ((l & 3) != 1 || (h & 3) != 0 || (h & 0x48) || g80::predicated(b)) return false;
     switch (l >> 28) {
-    case 0x1: return b == g80::mov(0, 0) || (b & ~(Insn{0x7f} << 9)) == g80::ld_a(0, 0);
+    case 0x1: return b == g80::mov(0, 0) || b == g80::mov(0, g80::kRZ) || (b & ~(Insn{0x7f} << 9)) == g80::ld_a(0, 0);
     case 0x2: case 0x3: case 0xa: case 0xe: return true;
     case 0xb: return (h & 0xe0000000u) != 0xc0000000u; // not preop
     case 0xc: return !(h & 0x80000000u);               // not quadop
@@ -124,6 +124,31 @@ bool l_range(const LInst& in, uint32_t& a, uint32_t& b) {
 
 // Definitions dead after their instruction go, repeated for the inputs of the removed ones (zero initialized
 // temps overwritten before any read, unused results)
+// "mov $s $r63; ...; [(cc $c)] mov $d $s" in one block with no write of $s in between: the copy reads $r63, and the
+// first move goes once nothing else reads $s (a temp named after the block's zero copied into results)
+const char* zero_copies(Lir& L) {
+    Live lv;
+    if (const char* e = liveness(L, lv)) return e;
+    Vec<uint32_t> zero_blk; // 1 + block in which the vreg holds zero
+    if (!zero_blk.resize(L.vregs.size())) return "out of memory";
+    for (uint32_t& z : zero_blk) z = 0;
+    for (size_t b = 0; b < lv.nb; ++b)
+        for (uint32_t i = lv.bstart[b]; i < lv.bstart[b + 1]; ++i) {
+            LInst& in = L.code[i];
+            const uint32_t blk = static_cast<uint32_t>(b + 1);
+            if (in.kind == Kind::kNormal && g80::with_pred(in.bits, g80::Pred{}) == g80::mov(0, 0) && in.slot[1].v != kNoV &&
+                !in.slot[1].sub && !in.slot[1].half && zero_blk[in.slot[1].v] == blk) {
+                in.bits |= Insn{g80::kRZ} << g80::kPosA;
+                in.slot[1] = Ref{};
+            }
+            for_defs(in, [&](uint32_t v) { zero_blk[v] = 0; });
+            if (in.kind == Kind::kNormal && in.bits == g80::mov(0, g80::kRZ) && in.defs == 1 && !in.partial &&
+                in.slot[0].v != kNoV && !in.slot[0].sub && !in.slot[0].half && L.vregs[in.slot[0].v].size == 1)
+                zero_blk[in.slot[0].v] = blk;
+        }
+    return nullptr;
+}
+
 const char* drop_dead(Lir& L) {
     Vec<uint32_t> live;
     Vec<uint8_t> dead;
