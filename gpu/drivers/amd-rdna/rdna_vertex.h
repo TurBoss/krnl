@@ -1,4 +1,4 @@
-// AMD RDNA legacy wave32 vertex shader ABI for GFX10.x.
+// AMD RDNA wave32 vertex shader ABI: legacy VS on GFX10.x, NGG primitive shader on GFX11.
 // SPDX-License-Identifier: GPL-2.0-only
 #pragma once
 
@@ -19,7 +19,9 @@ struct VertexShader {
 // within record zero. Unbound locations use one vec4 from attrib_value.
 // The code depends on the IR, linked varying, input formats and strides,
 // never on the addresses, uniform values or instance of the draw.
-// Exports homogeneous position in POS0 and the linked varying in PARAM0.
+// Exports homogeneous position in POS0 and the linked varying in PARAM0. On GFX11
+// the tables arrive in user SGPRs s[8:11] with the attribute ring V# in s[12:15],
+// and the varying goes to attribute ring slot 0 (isa::Encoder::ngg_begin).
 bool compile_vertex(Isa target, const gpu::pipe::State& st, uint32_t fs_input, VertexShader& out);
 
 } // namespace fb::rdna

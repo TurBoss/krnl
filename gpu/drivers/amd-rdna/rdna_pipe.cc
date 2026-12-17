@@ -324,7 +324,7 @@ bool depth_resolve(Device& d) {
     bool ok = true;
     if (d.z_dirty) {
         DepthLayout layout;
-        ok = d.queue.ready && layout.init(d.read(d.regs.gb_addr_config), d.cached_z.width, d.cached_z.height) &&
+        ok = d.queue.ready && layout.init(d.isa, d.read(d.regs.gb_addr_config), d.cached_z.width, d.cached_z.height) &&
              depth_convert(d, d.cached_z, d.render, layout, true);
         if (ok) ++d.z_stores;
     }
@@ -355,7 +355,7 @@ bool depth_clear_tiles(Device& d, const P::Surface& zs, uint32_t bits) {
     DepthLayout layout;
     Range linear;
     if (!d.render || zs.mem.vram < reinterpret_cast<uintptr_t>(d.base.pixels) + d.base.fb_bytes ||
-        !linear_depth(d, zs, linear) || !layout.init(d.read(d.regs.gb_addr_config), zs.width, zs.height) ||
+        !linear_depth(d, zs, linear) || !layout.init(d.isa, d.read(d.regs.gb_addr_config), zs.width, zs.height) ||
         layout.bytes > d.render_bytes || (!same_depth(d.cached_z, zs) && !depth_resolve(d))) return false;
     Layout l;
     l.ranges[0] = {0, layout.bytes, d.render, false, true};

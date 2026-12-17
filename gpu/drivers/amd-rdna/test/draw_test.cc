@@ -10,19 +10,31 @@ using namespace fb::rdna;
 
 void tiling() {
     DepthLayout z;
-    assert(!z.init(~0u, 64, 64));
-    assert(!z.init(0x343, 0, 32));
-    assert(!z.init(0x343, 100, 16385));
+    assert(!z.init(Isa::kGfx103, ~0u, 64, 64));
+    assert(!z.init(Isa::kGfx103, 0x343, 0, 32));
+    assert(!z.init(Isa::kGfx103, 0x343, 100, 16385));
     // GFX10.3, eight pipes, eight packers. Crossing a tile boundary
     // changes the address permutation in addition to the macro index.
-    assert(z.init(0x343, 257, 129) && z.tiles == 3 && z.bytes == 6 * 65536);
+    assert(z.init(Isa::kGfx103, 0x343, 257, 129) && z.tiles == 3 && z.bytes == 6 * 65536);
     assert(z.offset(0, 0) == 0 && z.offset(7, 7) == 252);
     assert(z.offset(16, 16) == 0x100 && z.offset(32, 32) == 0x8400);
     assert(z.offset(128, 0) == 0x14100 && z.offset(0, 128) == 0x32100);
     assert(z.offset(128, 128) == 0x46000);
-    const uint32_t configs[] = {0, 1, 2, 0x101, 0x102, 0x103, 0x202, 0x203, 0x204, 0x303, 0x304};
-    for (uint32_t config : configs) {
-        assert(z.init(config, 257, 129));
+    // GFX11 Navi 33 reference addresses from AMD addrlib (Gfx11Lib, SW_64KB_Z_X).
+    struct Point { uint32_t x, y, offset; };
+    constexpr Point navi33[] = {{0, 0, 0x0}, {7, 7, 0xfc}, {16, 16, 0x100}, {32, 32, 0x8400}, {128, 0, 0x14100},
+                                {0, 128, 0x32100}, {128, 128, 0x46000}, {200, 77, 0x1bd88}, {255, 128, 0x4ce54},
+                                {3, 100, 0xc494}, {97, 33, 0xa00c}, {256, 128, 0x52100}};
+    assert(!z.init(Isa::kGfx11, 0x606, 64, 64) && !z.init(Isa::kGfx101, 0x343, 64, 64));
+    assert(z.init(Isa::kGfx11, 0x343, 257, 129) && z.tiles == 3 && z.bytes == 6 * 65536);
+    for (const auto& p : navi33) assert(z.offset(p.x, p.y) == p.offset);
+    struct Config { Isa isa; uint32_t value; };
+    const Config configs[] = {{Isa::kGfx103, 0}, {Isa::kGfx103, 1}, {Isa::kGfx103, 2}, {Isa::kGfx103, 0x101},
+                              {Isa::kGfx103, 0x102}, {Isa::kGfx103, 0x103}, {Isa::kGfx103, 0x202}, {Isa::kGfx103, 0x203},
+                              {Isa::kGfx103, 0x204}, {Isa::kGfx103, 0x303}, {Isa::kGfx103, 0x304},
+                              {Isa::kGfx11, 0}, {Isa::kGfx11, 0x202}, {Isa::kGfx11, 0x303}, {Isa::kGfx11, 0x404}, {Isa::kGfx11, 0x505}};
+    for (const auto& config : configs) {
+        assert(z.init(config.isa, config.value, 257, 129));
         bool touched[6 * 128 * 128]{};
         for (uint32_t y = 0; y < 256; ++y) {
             for (uint32_t x = 0; x < 384; ++x) {

@@ -2436,6 +2436,7 @@ extern "C" void bzimage_main(uint32_t mb_magic, uint32_t mb_info_pa, uint32_t bo
                 const uint32_t bpp   = vbe[0x19];
                 const uint32_t fb_pa = rd32(vbe, 0x28);
                 if (fb_pa != 0u && w > 0u && h > 0u && bpp == 32u && pitch >= w * 4u) {
+                    g_fb_source    = "vbe";
                     g_gop_fb_phys  = fb_pa;
                     g_gop_fb_w     = w;
                     g_gop_fb_h     = h;

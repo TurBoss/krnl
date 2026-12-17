@@ -139,12 +139,97 @@ struct Encoder {
     }
     void end() { word(gfx11() ? 0xbfb00000u : 0xbf810000u); }
 
-    // GFX10 legacy position, parameter and colour exports. DONE only on
-    // the last position and colour, with a valid pixel mask for the latter.
+    // Position, GFX10 parameter and colour exports. DONE only on the last
+    // position and colour. GFX10 colour exports also set the valid mask bit,
+    // which GFX11 removed. GFX11 has no parameter exports.
     void export4(uint32_t target, uint32_t first) {
-        const uint32_t flags = target == 0 ? 0x1800u : target == 12 ? 0x800u : 0;
+        if (gfx11() && target >= 32) ok = false;
+        const uint32_t flags = target == 0 ? (gfx11() ? 0x800u : 0x1800u) : target == 12 ? 0x800u : 0;
         word(0xf800000fu | target << 4 | flags);
         word(first | (first + 1) << 8 | (first + 2) << 16 | (first + 3) << 24);
+    }
+    void wait_vm() { word(gfx11() ? 0xbf8903f7u : 0xbf8c3f70u); }
+
+    // GFX11 NGG passthrough primitive shader, radeonsi's merged GS layout:
+    // s3 = merged wave info, s5 = attribute ring offset in 512 B units,
+    // user SGPRs s[8:11] stage data and s[12:15] the attribute ring V#,
+    // v0 = the packed primitive, v5 = vertex ID. VGT_SHADER_STAGES_EN sets
+    // PRIMGEN_PASSTHRU_NO_MSG, so no GS_ALLOC_REQ precedes the exports.
+    // Afterwards s[0:3] hold the stage data, s4 the vertex lanes (EXEC),
+    // s5 the ring byte offset, s6 the wave's first subgroup thread,
+    // s[100:103] the ring V# and v0 the vertex ID.
+    static constexpr uint32_t kRingDesc = 100;
+    void lane_mask(uint32_t dst, uint32_t count, uint32_t tmp) {
+        word(0x95008000u | tmp << 16 | count); // S_BFM_B32 tmp, count, 0
+        word(0xbf0d8500u | count); // S_BITCMP1_B32 count, 5
+        word(0x980000c1u | dst << 16 | tmp << 8); // S_CSELECT_B32 dst, -1, tmp
+    }
+    void ngg_begin() {
+        word(0x9306ff03u); word(0x00040018u); // S_BFE_U32 s6, s3, wave ID
+        word(0x84068506u); // S_LSHL_B32 s6, s6, 5
+        word(0x9307ff03u); word(0x00080008u); // S_BFE_U32 s7, s3, primitive count
+        lane_mask(kExec, 7, 1);
+        word(0xbfa50002u); // S_CBRANCH_EXECZ over the export
+        word(0xf8000941u); word(0); // EXP PRIM v0 DONE
+        word(0x8b07ff03u); word(0xffu); // S_AND_B32 s7, s3, vertex count
+        lane_mask(4, 7, 1);
+        smov(kExec, 4);
+        word(0x8b05ff05u); word(0x7fffu); // S_AND_B32 s5, s5, 0x7fff
+        word(0x84058905u); // S_LSHL_B32 s5, s5, 9
+        for (uint32_t i = 0; i < 4; i += 2) {
+            word(0xbe800108u | i << 16 | (8 + i)); // S_MOV_B64 s[i:i+1], s[8+i:9+i]
+            word(0xbe80010cu | (kRingDesc + i) << 16 | i); // S_MOV_B64 s[100+i:], s[12+i:]
+        }
+        v1(Mov, 0, v(5));
+    }
+    // The attribute ring stores complete before the position export, as
+    // radeonsi does for the GFX11 attribute ring ordering erratum.
+    void ngg_end(uint32_t pos, uint32_t param, uint32_t tmp) {
+        smov(kExec, 4);
+        word(0xbfa50007u); // S_CBRANCH_EXECZ to S_ENDPGM
+        word(0xd71f0000u | tmp); word(0x02000cc1u); // V_MBCNT_LO_U32_B32 tmp, -1, s6
+        word(0xe0740000u); // BUFFER_STORE_B128 IDXEN, swizzled by the V#
+        word(0x05800000u | (kRingDesc / 4) << 16 | param << 8 | tmp); // SOFFSET = s5
+        word(0xbc7c0000u); // S_WAITCNT_VSCNT null, 0
+        export4(12, pos);
+        end();
+    }
+
+    // Parameter interpolation for one channel with perspective I,J in
+    // v[ij:ij+1] and M0 holding the primitive mask. GFX10 reads the plane
+    // coefficients with V_INTERP_*. GFX11 loads them into the four lanes of
+    // each quad with LDS_PARAM_LOAD, so all quad lanes must be active and
+    // dst must differ from scratch. Flat takes the provoking vertex's P0.
+    static constexpr uint32_t kLiveMask = 20;
+    void interp_begin(uint32_t prim_mask) {
+        smov(gfx11() ? 125 : 124, prim_mask); // M0
+        if (!gfx11()) return;
+        smov(kLiveMask, kExec);
+        word(0xbefe1c7eu); // S_WQM_B32 exec_lo, exec_lo
+    }
+    void interp_end() {
+        if (gfx11()) smov(kExec, kLiveMask);
+    }
+    void interpolate(uint32_t dst, uint32_t attr, uint32_t chan, bool flat, uint32_t ij, uint32_t scratch) {
+        if (!gfx11()) {
+            const uint32_t ins = 0xc8000000u | dst << 18 | attr << 10 | chan << 8;
+            if (flat) word(ins | 2u << 16 | 2u); // V_INTERP_MOV_F32 P0
+            else {
+                word(ins | ij); // V_INTERP_P1_F32
+                word(ins | 1u << 16 | (ij + 1)); // V_INTERP_P2_F32
+            }
+            return;
+        }
+        if (dst == scratch || attr > 63) ok = false;
+        word(0xce000000u | attr << 10 | chan << 8 | scratch); // LDS_PARAM_LOAD, WAIT_VA_VDST 0
+        if (flat) {
+            word(0xbf89fff0u); // S_WAITCNT EXPCNT(0)
+            word(0x7e0002fau | dst << 17); word(0xff000000u | scratch); // V_MOV_B32 DPP quad_perm [0,0,0,0]
+            return;
+        }
+        // V_INTERP_P10_F32 dst, P10, I, P0 and V_INTERP_P2_F32 dst, P20, J, dst, WAIT_EXP 0.
+        word(0xcd000000u | dst); word(v(scratch) | v(ij) << 9 | v(scratch) << 18);
+        word(0xcd010000u | dst); word(v(scratch) | v(ij + 1) << 9 | v(dst) << 18);
     }
 
     // Every memory instruction completes before the next use of its address,

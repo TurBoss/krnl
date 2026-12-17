@@ -14,15 +14,22 @@ using namespace fb::rdna;
 void descriptors(Isa target) {
     uint32_t v[4];
     constexpr uint64_t base = 0xa5'12345600ull;
-    assert(vertex_descriptor(base, 9, v));
-    assert(v[0] == 0x12345600 && v[1] == 0xa5 && v[2] == 288 && v[3] == 0x31014fac);
-    assert(!vertex_descriptor(base + 1, 1, v));
-    assert(!vertex_descriptor(base, 0, v));
-    assert(!vertex_descriptor(base, 1u << 27, v));
-    assert(!vertex_descriptor((1ull << 48) - 32, 2, v));
+    assert(vertex_descriptor(target, base, 9, v));
+    assert(v[0] == 0x12345600 && v[1] == 0xa5 && v[2] == 288 && v[3] == raw_buffer_control(target));
+    assert(!vertex_descriptor(target, base + 1, 1, v));
+    assert(!vertex_descriptor(target, base, 0, v));
+    assert(!vertex_descriptor(target, base, 1u << 27, v));
+    assert(!vertex_descriptor(target, (1ull << 48) - 32, 2, v));
 
     gpu::pipe::TexBinding binding;
     auto& t = binding.tex;
+    if (target == Isa::kGfx11) {
+        t.fmt = abi::PipeFmt::kR8G8B8A8Unorm;
+        t.width = t.height = 4;
+        t.mem.size = 64;
+        assert(!sample_supported(target, binding)); // no GFX11 T# yet
+        return;
+    }
     auto& s = binding.samp;
     t.fmt = abi::PipeFmt::kR8G8B8A8Unorm;
     t.width = 70;
@@ -75,7 +82,7 @@ void output(const gpu::Vec<uint32_t>& code) {
 } // namespace
 
 int main() {
-    for (Isa target : {Isa::kGfx101, Isa::kGfx103}) {
+    for (Isa target : {Isa::kGfx101, Isa::kGfx103, Isa::kGfx11}) {
         descriptors(target);
         GraphicsShaders shaders;
         assert(compile_graphics(target, false, shaders));
@@ -85,8 +92,7 @@ int main() {
         output(shaders.ps);
         assert(compile_sample_graphics(target, shaders));
         output(shaders.ps);
-        assert(!compile_graphics(Isa::kGfx11, false, shaders));
-        assert(shaders.vs.empty() && shaders.ps.empty());
+        shaders = {};
         isa::Encoder encoder{target, shaders.ps};
         emit_sample_2d_lz(encoder, 4, 12, 16, 24);
         output(shaders.ps);

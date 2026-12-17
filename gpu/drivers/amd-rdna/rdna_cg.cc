@@ -75,9 +75,10 @@ struct Compiler : Encoder {
             }
             constexpr uint32_t ops[] = {12, 13, 15, 14}; // BUFFER_LOAD_DWORD, X2, X3, X4
             const uint32_t dst = vs_input(i);
-            word(0xe000d000u | ops[count - 1] << 18); // OFFEN, GLC, DLC
-            word(0x80030000u | dst << 8 | Addr); // s[12:15], SOFFSET = 0
-            word(0xbf8c3f70u); // S_WAITCNT VM_CNT(0)
+            if (gfx11()) word(0xe0006000u | (19u + count) << 18); // BUFFER_LOAD_B32..B128 OFFEN, GLC, DLC
+            else word(0xe000d000u | ops[count - 1] << 18);
+            word((gfx11() ? 0x80430000u : 0x80030000u) | dst << 8 | Addr); // s[12:15], SOFFSET = 0
+            wait_vm();
             for (uint32_t c = count; c < 4; ++c) imm(dst + c, c == 3 ? 0x3f800000 : 0);
         }
         return ok;
@@ -86,7 +87,8 @@ struct Compiler : Encoder {
     bool vertex(const gpu::pipe::State& st, uint32_t pos, uint32_t param) {
         // Unlike a compute return, every VS return must reach the exports
         // with its accumulated outputs. Preserve the original live lanes.
-        smov(4, kExec);
+        if (gfx11()) ngg_begin();
+        else smov(4, kExec);
         if (!fetch_inputs(st)) return false;
         // The supported VS has no storage accesses after vertex fetch.
         // Keep a single uniform V# live across control flow and loops.
@@ -97,6 +99,10 @@ struct Compiler : Encoder {
         }
         for (uint32_t r = vs_output(0); r < vs_output(ir.outputs.size()); ++r) imm(r, 0);
         if (!run()) return false;
+        if (gfx11()) {
+            ngg_end(vs_output(pos), vs_output(param), T);
+            return ok;
+        }
         smov(kExec, 4);
         export4(12, vs_output(pos)); // POS0
         export4(32, vs_output(param)); // PARAM0
@@ -303,6 +309,7 @@ struct Compiler : Encoder {
         const Op op = i.op;
         if (op == Op::kIf || op == Op::kLoop) {
             const uint32_t saved = stack.empty() ? Save + 1 : stack.back().saved + (stack.back().loop ? 2 : 1);
+            // The GFX11 VS keeps its attribute ring descriptor above StackTop.
             if (saved + (op == Op::kLoop ? 1u : 0u) >= StackTop) {
                 ok = false;
                 return;
@@ -639,7 +646,7 @@ bool compile_fragment(Isa target, const S::Module& ir, FragmentIo& io, uint32_t 
 
 bool compile_vertex(Isa target, const gpu::pipe::State& st, uint32_t fs_input, VertexShader& out) {
     out = {};
-    if ((target != Isa::kGfx101 && target != Isa::kGfx103) || !st.vs_ir || !st.fs_ir ||
+    if (target > Isa::kGfx11 || !st.vs_ir || !st.fs_ir ||
         st.nattrib > gpu::pipe::kMaxAttribs || fs_input >= st.fs_ir->inputs.size()) return false;
     const auto& ir = *st.vs_ir;
     const auto& in = st.fs_ir->inputs[fs_input];

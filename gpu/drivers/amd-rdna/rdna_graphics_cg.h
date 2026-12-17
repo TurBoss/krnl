@@ -1,4 +1,4 @@
-// Legacy wave32 hardware VS and PS interface for GFX10.x
+// Wave32 hardware VS and PS interface: legacy VS on GFX10.x, NGG on GFX11
 // SPDX-License-Identifier: GPL-2.0-only
 #pragma once
 
@@ -8,7 +8,9 @@
 namespace fb::rdna {
 
 // Vertices are interleaved float4 vectors, starting with window XYZ, reciprocal W and
-// one varying. VS takes a byte-addressed V# in s[0:3] and vertex ID in v0.
+// one varying. VS takes a byte-addressed V# in s[0:3] and vertex ID in v0. The GFX11
+// primitive shader takes it in user SGPRs s[8:11] and the attribute ring V# in
+// s[12:15] (isa::Encoder::ngg_begin) and stores the varying to the ring.
 // PS takes the primitive mask in s0 (no texture) and perspective centre I,J in v[0:1].
 // Program SPI_PS_INPUT_CNTL_0.FLAT_SHADE consistently with the PS variant.
 struct GraphicsShaders {
@@ -18,7 +20,7 @@ struct GraphicsShaders {
 bool compile_graphics(Isa target, bool flat, GraphicsShaders& out);
 
 // Returns four host-order words for SPI_SHADER_USER_DATA_VS_0..3.
-bool vertex_descriptor(uint64_t mc, uint32_t vertex_count, uint32_t out[4]);
+bool vertex_descriptor(Isa target, uint64_t mc, uint32_t vertex_count, uint32_t out[4]);
 
 // Single-level 2D sampling. The VS exports texture coordinates in PARAM0.
 // PS receives T# in s[0:7], S# in s[8:11], then the primitive mask in s12.
