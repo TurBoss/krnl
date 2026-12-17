@@ -499,7 +499,7 @@ void batch_end(VkDevice_T& d, Fence* fence); // the commands so far are a batch 
 // Completes the batches the GPU has finished. Reading results back takes an idle GPU: with wait also while later
 // batches run, else the batch stays pending until they have finished.
 void batches_poll(VkDevice_T& d, bool wait);
-void fence_forget(VkDevice_T& d, const Fence* f);
+void fence_abandon(VkDevice_T& d, Fence* f);
 void batches_release(VkDevice_T& d);
 uint32_t query_id(); // a new pipe query id
 void query_fetch(VkDevice_T& d, QueryPool& q, uint32_t index, bool wait);

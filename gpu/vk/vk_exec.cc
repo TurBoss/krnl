@@ -420,7 +420,8 @@ void batches_poll(VkDevice_T& d, bool wait) {
     while (n--) b.pop();
 }
 
-void fence_forget(VkDevice_T& d, const Fence* f) {
+void fence_abandon(VkDevice_T& d, Fence* f) {
+    f->signaled = true; // nobody waits for work that does not run
     for (Batch& b : d.batches)
         if (b.fence == f) b.fence = nullptr;
     for (size_t i = d.queue.head; i < d.queue.pending.size(); ++i)
@@ -1828,7 +1829,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit(VkQueue queue, uint32_t n, const Vk
     }
     queue_pump(*queue);
     const VkResult r = device_status(d, errors);
-    if (r != VK_SUCCESS && fence) fence_forget(d, VKO(Fence, fence)); // the application may destroy it now
+    if (r != VK_SUCCESS && fence) fence_abandon(d, VKO(Fence, fence)); // the application may destroy it now
     return r;
 }
 

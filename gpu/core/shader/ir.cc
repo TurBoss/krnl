@@ -517,11 +517,8 @@ struct Lower {
             if (i.op == Op::kTxb) m.emit(Op::kAdd, rdst(lam, 1), rx(lam), x(i.src[1]));
         }
         const uint32_t lm = op2(Op::kMin, 1, rx(op2(Op::kMax, 1, rx(op2(Op::kAdd, 1, rx(lam), pc(p0, 1))), pc(p0, 2))), pc(p0, 3));
-        // Minification past 0.5 for a linear magnification with nearest minification and mipmaps, else past 0
         const Src mode = pc(p0, 0), last = pc(p1, 0), magl = pc(p1, 2), minl = pc(p1, 3);
-        const uint32_t ml = op3(Op::kMad, 1, neg(magl), minl, magl);
-        const uint32_t cthr = op3(Op::kSel, 1, rx(op2(Op::kSgt, 1, mode, cf(0))), rx(op2(Op::kMul, 1, rx(ml), cf(1))), cf(0));
-        const uint32_t minify = op2(Op::kSgt, 1, rx(lm), rx(cthr));
+        const uint32_t minify = op2(Op::kSgt, 1, rx(lm), cf(0));
         const uint32_t lin = op3(Op::kSel, 1, rx(minify), minl, magl);
         // Levels as sw_tex sample_lane: nearest ceil(lm + 0.5) - 1, linear floor(lm) and the next with the fraction
         const uint32_t dn = op3(Op::kSel, 1, rx(op2(Op::kSle, 1, rx(lm), cf(1))), cf(0),
