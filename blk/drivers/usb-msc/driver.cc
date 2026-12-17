@@ -39,6 +39,16 @@ struct UsbMscDev {
     uint64_t    total_sectors = 0;
 };
 
+// Bulk-only transport 5.3.4: makes the device drop its command, so that no data or status of it arrives later.
+void msc_reset(UsbMscDev* d) {
+    const usb::UsbMscEndpoint& ep = d->ep;
+    const usb::UsbDevice& dev = usb::client_device(d->hcd);
+    (void)d->hcd->control_xfer(d->hcd, dev.addr, dev.speed, dev.ep0_max_pkt,
+                               usb::make_setup(0x21u, 0xFFu, 0u, ep.iface_num, 0u), nullptr, 0u);
+    (void)usb::usb_clear_halt(d->hcd, dev, ep.ep_in, true, ep.max_pkt_in);
+    (void)usb::usb_clear_halt(d->hcd, dev, ep.ep_out, false, ep.max_pkt_out);
+}
+
 bool msc_bot_cmd(UsbMscDev* d, const uint8_t* cdb, uint8_t cdb_len,
                  void* data, uint32_t data_len, bool is_in) {
     const usb::UsbMscEndpoint& ep = d->ep;
@@ -55,17 +65,20 @@ bool msc_bot_cmd(UsbMscDev* d, const uint8_t* cdb, uint8_t cdb_len,
     cbw.cb_len = (cdb_len <= 16u) ? cdb_len : 16u;
     for (uint8_t i = 0; i < cbw.cb_len; ++i) cbw.cb[i] = cdb[i];
 
-    if (bulk(false, &cbw, sizeof(cbw)) < static_cast<int32_t>(sizeof(cbw))) return false;
+    auto fail = [&] {
+        msc_reset(d);
+        return false;
+    };
+    if (bulk(false, &cbw, sizeof(cbw)) < static_cast<int32_t>(sizeof(cbw))) return fail();
 
     // A device that refuses the data stage stalls it; the status follows all the same.
     const bool moved = !data_len || !data || bulk(is_in, data, data_len) >= 0;
 
     MscCsw csw{};
     const auto want = static_cast<int32_t>(sizeof(csw));
-    if (bulk(true, &csw, sizeof(csw)) < want && bulk(true, &csw, sizeof(csw)) < want) return false;
-    return moved && abi::le32_to_cpu(csw.sig) == kCswSig &&
-           abi::le32_to_cpu(csw.tag) == cur_tag &&
-           csw.status == 0u;
+    if (bulk(true, &csw, sizeof(csw)) < want && bulk(true, &csw, sizeof(csw)) < want) return fail();
+    if (abi::le32_to_cpu(csw.sig) != kCswSig || abi::le32_to_cpu(csw.tag) != cur_tag || csw.status > 1u) return fail();
+    return moved && csw.status == 0u;
 }
 
 bool msc_read_sector(BlkDev* self, abi::IoRing& /*ring*/, uint64_t sector, char* out_buf, size_t len) {

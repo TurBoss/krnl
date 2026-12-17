@@ -500,27 +500,29 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         return ok;
     };
     auto cache_writeback_page = [&](uint64_t page_idx, uint8_t* data) {
-        hw_write_raw(page_idx << 3, data, 4096u);
+        return hw_write_raw(page_idx << 3, data, 4096u);
     };
-    auto cache_flush_all = [&]() {
-        blk_cache.flush_all(cache_writeback_page);
-    };
+    // These return false when the disk refuses a page, which then stays in the cache.
+    auto cache_flush_all = [&]() { return blk_cache.flush_all(cache_writeback_page); };
     auto cache_flush_range = [&](uint64_t first_sec, uint32_t nsecs) {
-        if (!blk_cache.ready() || nsecs == 0 || blk_cache.stats().dirty_slots == 0) return;
+        if (!blk_cache.ready() || nsecs == 0 || blk_cache.stats().dirty_slots == 0) return true;
         const uint64_t p0 = first_sec >> 3;
         const uint64_t p1 = (first_sec + nsecs - 1u) >> 3;
         for (uint64_t p = p0; p <= p1; ++p) {
-            blk_cache.flush_key(p, cache_writeback_page);
+            const uint32_t slot = blk_cache.peek(p);
+            if (slot != usr::kCacheNil && blk_cache.is_dirty(slot) && !blk_cache.flush_key(p, cache_writeback_page)) return false;
         }
+        return true;
     };
     auto cache_invalidate_range = [&](uint64_t first_sec, uint32_t nsecs) {
-        if (!blk_cache.ready() || nsecs == 0) return;
-        cache_flush_range(first_sec, nsecs);
+        if (!blk_cache.ready() || nsecs == 0) return true;
+        if (!cache_flush_range(first_sec, nsecs)) return false;
         const uint64_t p0 = first_sec >> 3;
         const uint64_t p1 = (first_sec + nsecs - 1u) >> 3;
         for (uint64_t p = p0; p <= p1; ++p) {
             blk_cache.invalidate(p);
         }
+        return true;
     };
 
     OpenTable opens;
@@ -611,8 +613,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                     size_t m = 0;
                     while (!msg.shm_id && m < sizeof(kDetach) - 1 && m < msg.len && msg.data[m] == kDetach[m]) ++m;
                     reply_code = static_cast<int32_t>(msg.len);
-                    if (m < sizeof(kDetach) - 1) cache_flush_all();
-                    else if (!detach_disk1()) reply_code = abi::kErrBusy;
+                    if (m < sizeof(kDetach) - 1) {
+                        if (!cache_flush_all()) reply_code = abi::kErrIo;
+                    } else if (!detach_disk1()) {
+                        reply_code = abi::kErrBusy;
+                    }
                 } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) {
                     reply_code = abi::kErrOk;
                 } else {
@@ -701,8 +706,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                 if (valid_ep && msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) {
                     reply_code = abi::kErrOk;
                 } else if (valid_ep && is_read && msg.len == 0) {
-                    if (blk_cache.stats().dirty_slots > 0) cache_flush_all();
-                    reply_code = 0;
+                    reply_code = cache_flush_all() ? 0 : abi::kErrIo;
                 } else if (valid_ep && (is_read || is_write) && msg.shm_id != 0 && msg.len > 0) {
                     const uint64_t part_bytes = (lba_limit == 0xFFFFFFFFFFFFFFFFULL)
                         ? 0xFFFFFFFFFFFFFFFFULL
@@ -723,8 +727,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                             const uint64_t first_sec = lba_base + (msg.file_offset >> 9);
                             const uint64_t end_byte = msg.file_offset + req_len;
                             const uint32_t span_secs = static_cast<uint32_t>(((end_byte + 511u) >> 9) - (msg.file_offset >> 9));
-                            cache_flush_range(first_sec, span_secs);
-                            char* dst = map_client_shm(ring, msg.shm_id);
+                            char* dst = cache_flush_range(first_sec, span_secs) ? map_client_shm(ring, msg.shm_id) : nullptr;
                             if (dst) {
                                 uint8_t sec_buf[512];
                                 uint32_t done = 0;
@@ -777,8 +780,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                                         if (is_write) {
                                             if (slot == usr::kCacheNil) {
                                                 slot = blk_cache.insert_or_acquire(page_idx, cache_writeback_page);
-                                                if (take_secs < 8u &&
-                                                    !hw_read_raw(page_idx << 3, blk_cache.slot_data(slot), 4096u)) {
+                                                if (slot == usr::kCacheNil ||
+                                                    (take_secs < 8u &&
+                                                     !hw_read_raw(page_idx << 3, blk_cache.slot_data(slot), 4096u))) {
                                                     blk_cache.invalidate(page_idx);
                                                     if (!hw_write_raw(cur_sec, target + done_secs * 512u, take_bytes)) {
                                                         reply_code = abi::kErrInval;
@@ -794,7 +798,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                                         } else {
                                             if (slot == usr::kCacheNil) {
                                                 slot = blk_cache.insert_or_acquire(page_idx, cache_writeback_page);
-                                                if (!hw_read_raw(page_idx << 3, blk_cache.slot_data(slot), 4096u)) {
+                                                if (slot == usr::kCacheNil ||
+                                                    !hw_read_raw(page_idx << 3, blk_cache.slot_data(slot), 4096u)) {
                                                     blk_cache.invalidate(page_idx);
                                                     if (!hw_read_raw(cur_sec, target + done_secs * 512u, take_bytes)) {
                                                         reply_code = abi::kErrInval;
@@ -812,7 +817,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                                     if (is_write) {
                                         const uint32_t dirty_limit = (blk_cache.slot_count() * 3u) / 4u;
                                         if (dirty_limit > 0 && blk_cache.stats().dirty_slots >= dirty_limit) {
-                                            cache_flush_all();
+                                            (void)cache_flush_all(); // what fails stays, and the next sync reports it
                                         }
                                     } else {
                                         mb();
@@ -821,14 +826,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                                 }
                             }
                             if (!done_cached) {
-                                if (is_write) {
-                                    // Flush boundary dirty pages and invalidate any cached pages overlapping a direct write.
-                                    cache_invalidate_range(phys_sec, nsecs);
-                                } else {
-                                    cache_flush_range(phys_sec, nsecs);
-                                }
+                                // Flush boundary dirty pages; a direct write also drops the cached pages it overlaps.
                                 bool sg_attempted = false;
-                                if (dev && dev->io_direct_sg && (req_len & 511u) == 0 &&
+                                if (!(is_write ? cache_invalidate_range(phys_sec, nsecs) : cache_flush_range(phys_sec, nsecs))) {
+                                    reply_code = abi::kErrIo;
+                                    sg_attempted = true;
+                                } else if (dev && dev->io_direct_sg && (req_len & 511u) == 0 &&
                                     (msg.shm_offset & 511u) == 0 && req_len <= 65536u &&
                                     msg.shm_offset + req_len <= kMaxShmPages * 4096u) {
                                     const uint32_t end_page = (msg.shm_offset + req_len + 4095u) / 4096u;

@@ -23,10 +23,21 @@ struct SgSeg {
     uint32_t byte_len;
 };
 
+// Interrupt of a controller; one that is not delivered is found out, and the waits go on without it.
+struct IrqLine {
+    uint32_t id = 0;
+    uint32_t wakeups = 0;
+    uint32_t missed = 0; // requests in a row that ended without their interrupt
+
+    void claim(abi::IoRing& ring, uint32_t irq) {
+        if (irq && usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, irq, 0, 0, 0, 0)) == 0) id = irq;
+    }
+    bool usable() const { return id != 0 && missed < 4u; }
+};
+
 struct BlkDev {
     const char* name = nullptr;
-    uint32_t irq_id = 0;
-    uint32_t irq_wakeups = 0;
+    IrqLine irq;
     uint32_t pci_bdf = 0; // set when bound in /dev/pci
     uint32_t max_dma_bytes = 4096u;
 
@@ -53,6 +64,63 @@ inline uintptr_t blk_dma_va_base() {
 }
 
 inline void blk_mb() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+
+// Limit of one request: a drive may take 10 to 15 s to spin up, and the clients of a server wait 30 s in all.
+constexpr uint32_t kIoTimeoutMs = 20000;
+
+// Time limit that starts with the first look; counts a millisecond per look should the clock not answer.
+class Deadline {
+public:
+    Deadline(abi::IoRing& ring, uint32_t ms) : ring_(ring), limit_(ms * 1000ULL) {}
+    bool passed() {
+        const uint64_t at = usr::clock_us(ring_);
+        now_ = at ? at : now_ + 1000u;
+        if (!start_) start_ = now_;
+        return used_us() >= limit_;
+    }
+    uint64_t used_us() const { return now_ - start_; }
+
+private:
+    abi::IoRing& ring_;
+    uint64_t limit_, start_ = 0, now_ = 0;
+};
+
+// Waits until done() is true, at most ms by the clock. ack() clears the interrupt at the device: before a look, so that
+// what completes later raises a new one, and once at the end.
+template <class Done, class Ack>
+bool wait_done(abi::IoRing& ring, IrqLine* irq, uint32_t ms, Done done, Ack ack) {
+    for (uint32_t i = 0; i < 64u; ++i) {
+        if (!done()) continue;
+        ack();
+        return true;
+    }
+    const abi::Sqe yield = usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 0);
+    Deadline limit(ring, ms);
+    for (;;) {
+        usr::still_working(ring);
+        int32_t r = 1;
+        if (irq && irq->usable()) {
+            const abi::Sqe wait = usr::make_sqe(abi::OpCode::kIrqWait, irq->id, 0, 0, 20u, 0);
+            while ((r = usr::ring_call(ring, wait)) == abi::kErrAgain) {} // the repeated call tells what ended the wait
+            if (r > 0) ++irq->wakeups, irq->missed = 0;
+            if (r < 0) irq->missed = ~0u;
+        } else if (limit.used_us() < 2000u) {
+            usr::ring_call(ring, yield);
+        } else {
+            usr::sleep_ms(ring, 1u);
+        }
+        ack();
+        if (done()) {
+            if (r == 0) ++irq->missed;
+            return true;
+        }
+        if (limit.passed()) return done();
+    }
+}
+template <class Done>
+bool wait_done(abi::IoRing& ring, IrqLine* irq, uint32_t ms, Done done) {
+    return wait_done(ring, irq, ms, done, [] {});
+}
 
 // Per-driver probe entry points (implemented in blk/drivers/<name>/driver.cc).
 BlkDev* probe_blk_ipc(abi::IoRing& ring);

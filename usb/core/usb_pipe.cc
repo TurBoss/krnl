@@ -172,7 +172,12 @@ bool usb_pipe_recover(UsbHcd* hcd, UsbPipe* p) {
                              make_setup(0x02u, kReqClearFeature, 0u, ep, 0u), nullptr, 0u) >= 0;
 }
 
-constexpr uint32_t kBulkTimeoutMs = 10000; // a drive may take seconds to spin up
+bool usb_clear_halt(UsbHcd* hcd, const UsbDevice& dev, uint8_t ep, bool is_in, uint16_t max_pkt) {
+    UsbPipe* p = sync_pipe(hcd, dev, ep, is_in, max_pkt);
+    return p && usb_pipe_recover(hcd, p);
+}
+
+constexpr uint32_t kBulkTimeoutMs = 20000; // a drive may take 10 to 15 s to spin up
 
 int32_t usb_bulk_xfer(UsbHcd* hcd, const UsbDevice& dev, uint8_t ep, bool is_in, uint16_t max_pkt, void* buf, uint32_t len) {
     if (len && !buf) return -1;
@@ -186,6 +191,7 @@ int32_t usb_bulk_xfer(UsbHcd* hcd, const UsbDevice& dev, uint8_t ep, bool is_in,
         UsbXfer x{};
         bool got = usb_pipe_submit(hcd, p, 0, chunk) && usb_pipe_next(hcd, p, &x);
         for (uint32_t ms = 0; !got && ms < kBulkTimeoutMs;) {
+            usr::still_working(*hcd->ring);
             if (usb_pipe_wait(hcd, p, 10u)) ms += 10u;
             got = usb_pipe_next(hcd, p, &x);
         }

@@ -2,7 +2,9 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "common/klog.h"
 #include "scsi/scsi.h"
+#include "usr/usr.h"
 
 // Native Symbios Logic / NCR 53C8xx (53C810 / 53C875 / 53C895A) SCSI HBA Driver
 // (PCI vendor 0x1000, BAR1 MMIO + SCRIPTS DMA engine). Endian-clean for LE & BE hosts.
@@ -10,6 +12,7 @@
 namespace blk::scsi {
 namespace {
 
+constexpr uintptr_t kLsiScntl1  = 0x01;
 constexpr uintptr_t kLsiScid    = 0x04;
 constexpr uintptr_t kLsiDstat   = 0x0C;
 constexpr uintptr_t kLsiIstat   = 0x14;
@@ -173,28 +176,22 @@ bool lsi_exec_cdb_sg(ScsiHba* hba, abi::IoRing& ring, uint8_t target, uint8_t lu
     w32(d->mmio, kLsiDsp, d->dma_pa);
 
     bool ok = false;
-    for (uint32_t spin = 0; spin < 1000000u; ++spin) {
-        const uint8_t istat = r8(d->mmio, kLsiIstat);
-        if ((istat & 0x03u) != 0u) {
-            const uint8_t s0 = r8(d->mmio, kLsiSist0);
-            const uint8_t s1 = r8(d->mmio, kLsiSist1);
-            const uint8_t ds = r8(d->mmio, kLsiDstat);
-            if ((istat & 0x02u) != 0u || (s0 != 0u) || (s1 != 0u)) {
-                // SCSI interrupt (e.g. Selection Timeout STO or phase mismatch): reset cleanly
-                lsi_reset(d->mmio);
-                return false;
-            }
-            if ((ds & 0x04u) != 0u) { // SIR (SCRIPTS INT)
-                ok = (r32(d->mmio, kLsiDsps) == 1u);
-                break;
-            }
-            lsi_reset(d->mmio);
-            return false;
-        }
-        if ((spin & 0x3FFFu) == 0x3FFFu) {
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 128));
-        }
+    uint8_t istat = 0;
+    if (!wait_done(ring, nullptr, kIoTimeoutMs, [&] { return ((istat = r8(d->mmio, kLsiIstat)) & 0x03u) != 0u; })) {
+        // The bus reset makes the target forget the command, the chip reset ends its SCRIPTS and DMA.
+        usr::KlogLine(ring).s("lsi53c8xx: no answer from the disk, resetting the bus");
+        w8(d->mmio, kLsiScntl1, 0x08u); // RST, at least 25 us
+        usr::sleep_ms(ring, 1u);
+        w8(d->mmio, kLsiScntl1, 0x00u);
+        lsi_reset(d->mmio);
+        usr::sleep_ms(ring, 250u); // targets may take that long to accept a selection
+        return false;
     }
+    const uint8_t s0 = r8(d->mmio, kLsiSist0);
+    const uint8_t s1 = r8(d->mmio, kLsiSist1);
+    const uint8_t ds = r8(d->mmio, kLsiDstat);
+    // SCSI interrupts are a selection timeout or a phase mismatch; the end of the SCRIPTS is SIR with 1.
+    if ((istat & 0x02u) == 0u && s0 == 0u && s1 == 0u && (ds & 0x04u) != 0u) ok = r32(d->mmio, kLsiDsps) == 1u;
     if (!ok) {
         lsi_reset(d->mmio);
         return false;
@@ -258,6 +255,7 @@ BlkDev* probe_lsi53c8xx_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     auto* raw = reinterpret_cast<uint8_t*>(va);
     for (size_t i = 0; i < sizeof(LsiDmaMem); ++i) raw[i] = 0u;
 
+    usr::init_heap(&ring); // for the log
     lsi_reset(d.mmio);
 
     d.base.name          = "lsi53c8xx";
