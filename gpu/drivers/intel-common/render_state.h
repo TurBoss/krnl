@@ -409,13 +409,14 @@ inline int32_t vue_slot(const eu::Program& vs, const eu::FsInput& in) {
     return -1;
 }
 
-// Stream output declarations: VUE slots in buffer order with holes for skipped components, at most 128.
+// Stream output declarations of a vertex stream: VUE slots in buffer order with holes for skipped components, at most 128.
 // used: the buffers written
 template <class SO_DECL>
-bool stream_decls(const P::StreamOut& so, const eu::Program& vs, gpu::Vec<SO_DECL>& decls, uint32_t& used) {
+bool stream_decls(const P::StreamOut& so, const eu::Program& vs, gpu::Vec<SO_DECL>& decls, uint32_t& used, uint32_t stream = 0) {
     uint32_t next[abi::kPipeMaxStreamBuffers] = {};
     for (uint32_t i = 0; i < so.ndecl; ++i) {
         const P::StreamDecl& d = so.decl[i];
+        if (d.stream != stream) continue;
         SO_DECL e;
         e.OutputBufferSlot = d.buffer;
         used |= 1u << d.buffer;

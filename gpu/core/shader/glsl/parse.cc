@@ -7,7 +7,7 @@
 namespace gpu::shader::glsl {
 namespace {
 
-enum EntKind : uint8_t { kEntVar, kEntStruct, kEntFn, kEntBlock, kEntIoBlock };
+enum EntKind : uint8_t { kEntVar, kEntStruct, kEntFn, kEntBlock, kEntIoBlock, kEntSubType };
 
 constexpr uint32_t kIoName = 0x80000000u; // Ent::id of a kEntBlock naming an input or output block
 
@@ -39,6 +39,9 @@ struct Quals {
     uint8_t mem = 0;                     // kMem*
     uint8_t format = 0;                  // image format: index into kImageFormats + 1
     bool early = false;                  // layout(early_fragment_tests)
+    bool sub = false;                    // 'subroutine', for a function with nsub types at sub_types in Shader::lists
+    uint32_t sub_types = 0, nsub = 0;
+    uint32_t sub_type = kNone;           // type of a subroutine uniform, a Function
     bool layout = false;                 // has a layout qualifier, the first at token at
     Token at{};
     uint16_t aux() const { return static_cast<uint16_t>((centroid ? kSymCentroid : 0) | (sample ? kSymSample : 0)); }
@@ -271,6 +274,7 @@ struct Parser {
     uint32_t ctor(const Type& t, Vec<uint32_t>& args, const Token& at);
     uint32_t call(uint32_t name, Vec<uint32_t>& args, const Token& at);
     uint32_t user_call(uint32_t name, Vec<uint32_t>& args, const Token& at);
+    uint32_t sub_call(uint32_t sid, const Token& at);
     Member* unsized_member(uint32_t n);
     void note_index(uint32_t base, uint32_t idx);
 
@@ -327,7 +331,12 @@ struct Parser {
     void redeclare_builtin(const Quals& q, const Type& t, const Token& name, uint32_t init);
     void check_io_type(const Quals& q, const Type& t, const Token& name);
     uint32_t switch_stmt();
-    void function(const Type& ret, const Token& name);
+    void function(const Type& ret, const Token& name, const Quals* sub = nullptr);
+    void subroutine(Quals& q, const Token& at);
+    bool subroutine_types(Quals& q);
+    uint32_t sub_name(uint32_t name);
+    void check_subroutine(uint32_t fid, const Token& at);
+    void subroutine_bodies();
     uint32_t statement(bool new_scope = true);
     uint32_t compound(bool new_scope);
     uint32_t simple_or_decl();
@@ -932,6 +941,14 @@ uint32_t Parser::ctor(const Type& t, Vec<uint32_t>& args, const Token& at) {
     return fold(n);
 }
 
+// Name without what sub_name() puts in front of it
+static const char* shown(const char* s) {
+    const char* from = s;
+    for (; *s; ++s)
+        if (*s == ' ') from = s + 1;
+    return from;
+}
+
 uint32_t Parser::user_call(uint32_t name, Vec<uint32_t>& args, const Token& at) {
     Vec<uint32_t> found;
     for (int pass = 0; pass < (allow_conv() ? 2 : 1) && found.empty(); ++pass) {
@@ -955,7 +972,7 @@ uint32_t Parser::user_call(uint32_t name, Vec<uint32_t>& args, const Token& at) 
     const uint32_t best = best_of(found, static_cast<uint32_t>(args.size()), exact);
     if (found.empty()) {
         Str m;
-        m << "no matching overload for call to '" << sh.names.str(name) << "'";
+        m << "no matching overload for call to '" << shown(sh.names.str(name)) << "'";
         error(at, m.c_str());
         return err_node(at);
     }
@@ -982,6 +999,33 @@ uint32_t Parser::user_call(uint32_t name, Vec<uint32_t>& args, const Token& at) 
     }
     if (cur_fn != kNone) sh.edges.push({cur_fn, best});
     return node(NK::kCall, fn.ret, at, best, list(args), static_cast<uint32_t>(args.size()));
+}
+
+// A subroutine uniform, whose only use is to be called: the function of its type gets the index before the arguments
+uint32_t Parser::sub_call(uint32_t sid, const Token& at) {
+    uint32_t n = sym_ref(sid, at);
+    while (ty(n).arr() && is(T::kLBracket)) {
+        const Token br = cur();
+        DepthGuard dg(*this);
+        if (!dg.ok) return err_node(at);
+        advance();
+        const uint32_t i = expr();
+        if (!expect(T::kRBracket, "expected ']'")) return err_node(at);
+        n = index(n, i, br);
+    }
+    if (ty(n).arr() && is(T::kDot)) return n; // length()
+    if (erroneous(n)) return n;
+    if (ty(n).arr() || !is(T::kLParen)) return error(at, "subroutine uniforms can only be called"), err_node(at);
+    DepthGuard dg(*this);
+    if (!dg.ok) return err_node(at);
+    advance();
+    Vec<uint32_t> args;
+    args.push(n);
+    call_args(args);
+    if (dead) return err_node(at);
+    for (uint32_t a : args)
+        if (erroneous(a)) return err_node(at);
+    return user_call(sh.fns[sh.syms[sid].sub].name, args, at);
 }
 
 // Whether an image may be used by a built-in function
@@ -1339,6 +1383,7 @@ uint32_t Parser::primary() {
             return ctor(ct, args, t);
         }
         advance();
+        if (e && e->kind == kEntVar && sh.syms[e->id].sub != kNone) return sub_call(e->id, t);
         if (is(T::kLParen) && (!e || e->kind == kEntFn || fn_namespace())) {
             DepthGuard dg(*this);
             if (!dg.ok) return err_node(t);
@@ -1353,7 +1398,7 @@ uint32_t Parser::primary() {
         }
         if (!e || e->kind != kEntVar) {
             Str m;
-            m << (e ? "function '" : "undeclared identifier '") << sh.names.str(t.val) << (e ? "' used as a variable" : "'");
+            m << (e && e->kind == kEntSubType ? "subroutine type '" : e ? "function '" : "undeclared identifier '") << sh.names.str(t.val) << (e ? "' used as a variable" : "'");
             error(t, m.c_str());
             return err_node(t);
         }
@@ -1500,7 +1545,7 @@ struct LayoutValue {
 };
 static constexpr LayoutValue kLayoutValues[] = {
     {"location", &Quals::loc, {kExtExplicitAttribLoc, kExtUniformLoc, kExtSeparate, kExtSeparate}, kInIo},
-    {"index", &Quals::index, {kExtExplicitAttribLoc, kExtExplicitAttribLoc, kExtExplicitAttribLoc, kExtExplicitAttribLoc}, 0},
+    {"index", &Quals::index, {kExtExplicitAttribLoc, kExtUniformLoc, kExtUniformLoc, kExtUniformLoc}, 0},
     {"binding", &Quals::binding, {kExt420Pack, kExtSsbo, kExtCounters, kExtImages}, 0},
     {"component", &Quals::component, {kExtEnhanced, kExtEnhanced, kExtEnhanced, kExtEnhanced}, kInIo},
     {"offset", &Quals::offset, {kExtEnhanced, kExtEnhanced, kExtEnhanced, kExtEnhanced}, kInUniform},
@@ -1657,6 +1702,11 @@ bool Parser::check_layout(const Quals& q) {
     if (q.align != kNone && (!q.align || q.align & (q.align - 1))) return bad("layout(align) must be a power of two");
     if (q.xfb_offset != kNone && q.xfb_offset % 4) return bad("layout(xfb_offset) must be a multiple of 4");
     if (xfb && (!out || fs)) return bad("transform feedback layout qualifiers only apply to outputs of vertex processing stages");
+    if (q.sub && !uni) {
+        if (q.loc != kNone || q.component != kNone) return bad("layout(location) does not apply to subroutines");
+        if (q.index != kNone && !ext[kExtUniformLoc]) return bad("the layout(index) of subroutines requires '#extension GL_ARB_explicit_uniform_location'");
+        return q.index == kNone || q.index < sh.opt.max_subroutines || bad("layout(index) exceeds GL_MAX_SUBROUTINES");
+    }
     if (q.component != kNone && q.loc == kNone) return bad("layout(component) requires a location");
     if (q.component != kNone && q.component > 3) return bad("layout(component) must be 0 to 3");
     if (q.index != kNone && q.loc == kNone) return bad("layout(index) requires a location");
@@ -1665,6 +1715,7 @@ bool Parser::check_layout(const Quals& q) {
     if (uni) {
         if (!ext[kExtUniformLoc]) return bad("layout qualifiers must be followed by 'in' or 'out'");
         if (q.index != kNone) return bad("layout(index) only applies to fragment shader outputs");
+        if (q.sub) return q.loc < sh.opt.max_subroutine_locations || bad("location exceeds GL_MAX_SUBROUTINE_UNIFORM_LOCATIONS");
         return q.loc < sh.opt.max_uniform_locations || bad("uniform location exceeds GL_MAX_UNIFORM_LOCATIONS");
     }
     if (!q.io) return bad("layout qualifiers must be followed by 'in' or 'out'");
@@ -1682,6 +1733,12 @@ bool Parser::parse_quals(Quals& q) {
         const Token t = cur();
         if (const uint8_t m = mem_qual(t.kind)) { // in any order
             q.mem |= m;
+            continue;
+        }
+        if (is(T::kSubroutine)) {
+            if (q.sub) return error(t, "duplicate 'subroutine' qualifier"), false;
+            q.sub = true;
+            if (la(1).kind == T::kLParen && !subroutine_types(q)) return false;
             continue;
         }
         const uint16_t interp = is(T::kFlat) ? kSymFlat : is(T::kSmooth) ? kSymSmooth : is(T::kNoPerspective) ? kSymNoPersp : 0;
@@ -2632,6 +2689,7 @@ void Parser::opaque_uniform(const Quals& q, const Type& t, const Token& nm, Symb
 }
 
 uint32_t Parser::declarator(const Quals& q, Type t, const Token& nm, bool local) {
+    const uint32_t link_name = q.sub_type != kNone ? sub_name(nm.val) : nm.val;
     const char* name = sh.names.str(nm.val);
     t = array_suffix(t);
     if (t.err()) {
@@ -2750,10 +2808,10 @@ uint32_t Parser::declarator(const Quals& q, Type t, const Token& nm, bool local)
     // Globals of the same stage share one definition across compilation units
     if (!local && !builtin)
         for (uint32_t g : sh.globals) {
-            if (g >= unit_syms || sh.syms[g].name != nm.val) continue;
+            if (g >= unit_syms || sh.syms[g].name != link_name) continue;
             Symbol& ps = sh.syms[g];
             const bool sized = !t.unsized() && !ps.type.unsized();
-            if (ps.block != kNone || ps.qual != qq || t.elem() != ps.type.elem() || t.arr() != ps.type.arr() || (sized && t != ps.type) ||
+            if (ps.block != kNone || ps.qual != qq || ps.sub != q.sub_type || t.elem() != ps.type.elem() || t.arr() != ps.type.arr() || (sized && t != ps.type) ||
                 (t.arr() && t.length() > 0 && ps.max_index >= t.length())) {
                 error(nm, "global variable declared with a different type in another shader of the stage");
                 return kNone;
@@ -2824,7 +2882,7 @@ uint32_t Parser::declarator(const Quals& q, Type t, const Token& nm, bool local)
             return kNone;
         }
     Symbol s;
-    s.name = nm.val, s.type = t, s.qual = qq, s.line = nm.line;
+    s.name = link_name, s.type = t, s.qual = qq, s.line = nm.line, s.sub = q.sub_type;
     if (init != kNone && !local) s.flags |= kSymInitialized;
     if (q.invariant) s.flags |= kSymInvariant;
     s.flags |= q.interp | q.aux();
@@ -2870,14 +2928,151 @@ uint32_t Parser::declaration(const Quals& q, const Type& t, bool prec, const Tok
     return node(NK::kBlock, mk(Base::kVoid), at, kNone, list(stmts), static_cast<uint32_t>(stmts.size()));
 }
 
-void Parser::function(const Type& ret, const Token& name) {
+// Name for the linker: a stage's subroutine types and uniforms are not seen by other stages or as other names
+uint32_t Parser::sub_name(uint32_t name) {
+    Str s;
+    s << "subroutine " << static_cast<uint32_t>(sh.stage) << ' ' << sh.names.str(name);
+    return sh.names.intern(s.v.data(), s.v.size());
+}
+
+// subroutine(type, ...), up to the closing parenthesis
+bool Parser::subroutine_types(Quals& q) {
+    advance(), advance();
+    Vec<uint32_t> types;
+    for (;; advance()) {
+        const Token t = cur();
+        if (!is(T::kIdent)) return syntax("expected the name of a subroutine type"), false;
+        const Ent* e = lookup(t.val);
+        if (!e || e->kind != kEntSubType) {
+            Str m;
+            m << "'" << sh.names.str(t.val) << "' is not a subroutine type";
+            return error(t, m.c_str()), false;
+        }
+        types.push(e->id);
+        advance();
+        if (is(T::kRParen)) break;
+        if (!is(T::kComma)) return syntax("expected ',' or ')' after a subroutine type"), false;
+    }
+    q.sub_types = list(types), q.nsub = static_cast<uint32_t>(types.size());
+    return true;
+}
+
+// Declaration with 'subroutine': of a type, of a function of such types or of a uniform
+void Parser::subroutine(Quals& q, const Token& at) {
+    const bool uni = q.q == Qual::kUniform && !q.nsub;
+    if ((q.q != Qual::kNone && !uni) || q.invariant || q.precise || q.aux() || q.interp || q.prec || q.mem || q.packing != Packing::kNone || q.major ||
+        q.binding != kNone || q.offset != kNone || q.align != kNone)
+        error(at, "qualifier not allowed with 'subroutine'");
+    if (uni) {
+        const Ent* e = is(T::kIdent) ? lookup(cur().val) : nullptr;
+        if (!e || e->kind != kEntSubType) return syntax("expected the name of a subroutine type");
+        q.sub_type = e->id;
+        advance();
+        declaration(q, mk(Base::kUint), false, at);
+        return;
+    }
+    bool prec = false;
+    const Type t = parse_type(prec);
+    if (dead || t.err()) return syntax("expected a function after 'subroutine'");
+    const Token name = cur();
+    if (!is(T::kIdent) || la(1).kind != T::kLParen) return syntax("expected a function after 'subroutine'");
+    if (!q.nsub && q.layout) error(at, "layout qualifiers do not apply to subroutine types");
+    advance();
+    check_prec(t, prec, at);
+    function(t, name, &q);
+}
+
+// A function must match its subroutine types exactly
+void Parser::check_subroutine(uint32_t fid, const Token& at) {
+    const Function& fn = sh.fns[fid];
+    for (uint32_t k = 0; k < fn.nsub; ++k) {
+        const Function& t = sh.fns[sh.lists[fn.sub + k]];
+        bool same = t.ret == fn.ret && t.nparams == fn.nparams + 1;
+        for (uint32_t i = 0; i < fn.nparams && same; ++i) {
+            const Symbol &a = sh.syms[sh.lists[fn.params + i]], &b = sh.syms[sh.lists[t.params + i + 1]];
+            same = a.type == b.type && a.qual == b.qual && (a.flags & kSymReadOnly) == (b.flags & kSymReadOnly);
+        }
+        if (!same) error(at, "function does not match its subroutine type");
+    }
+}
+
+// Subroutine indices, and the bodies of subroutine types: a call of the function with the index in the first parameter
+void Parser::subroutine_bodies() {
+    const uint32_t nf = static_cast<uint32_t>(sh.fns.size());
+    Vec<uint8_t> taken;
+    for (uint32_t f = 0; f < nf; ++f) {
+        const Function& fn = sh.fns[f];
+        if (!fn.nsub) continue;
+        bool other = false, twice = fn.index != kNone && fn.index < taken.size() && taken[fn.index];
+        for (uint32_t g = 0; g < nf; ++g) other |= g != f && sh.fns[g].name == fn.name;
+        if (other) error_at(0, fn.line, 1, "functions with subroutine types cannot be overloaded");
+        if (twice) error_at(0, fn.line, 1, "layout(index) given to more than one subroutine");
+        if (fn.index != kNone && (fn.index < taken.size() || taken.resize(fn.index + 1))) taken[fn.index] = 1;
+    }
+    uint32_t next = 0;
+    for (uint32_t f = 0; f < nf; ++f) {
+        if (!sh.fns[f].nsub || sh.fns[f].index != kNone) continue;
+        while (next < taken.size() && taken[next]) ++next;
+        if (next >= sh.opt.max_subroutines) return error_at(0, sh.fns[f].line, 1, "too many subroutines");
+        sh.fns[f].index = next++;
+    }
+    for (uint32_t t = 0; t < nf && !failed; ++t) {
+        if (!(sh.fns[t].flags & kFnSubType)) continue;
+        Token at{};
+        at.line = sh.fns[t].line;
+        const Type ret = sh.fns[t].ret;
+        const uint32_t np = sh.fns[t].nparams;
+        Vec<uint32_t> fit, stmts;
+        for (uint32_t f = 0; f < nf; ++f)
+            for (uint32_t k = 0; k < sh.fns[f].nsub; ++k)
+                if (sh.lists[sh.fns[f].sub + k] == t) {
+                    fit.push(f);
+                    break;
+                }
+        if (fit.empty()) continue;
+        auto param = [&](uint32_t i) {
+            Symbol& s = sh.syms[sh.lists[sh.fns[t].params + i]];
+            s.flags |= s.qual == Qual::kIn ? kSymUsed : kSymUsed | kSymWritten;
+            return node(NK::kVar, s.type, at, sh.lists[sh.fns[t].params + i]);
+        };
+        uint32_t result = kNone;
+        if (fit.size() > 1 && ret.base != Base::kVoid) {
+            Symbol s;
+            s.name = sh.names.intern("subroutine result", 17), s.type = ret, s.line = at.line;
+            sh.syms.push(s);
+            result = static_cast<uint32_t>(sh.syms.size() - 1);
+            stmts.push(node(NK::kDecl, ret, at, result));
+        }
+        for (uint32_t f : fit) {
+            Vec<uint32_t> args;
+            for (uint32_t i = 1; i < np; ++i) args.push(param(i));
+            uint32_t n = node(NK::kCall, ret, at, f, list(args), np - 1);
+            sh.edges.push({t, f});
+            if (result != kNone) n = node(NK::kAssign, ret, at, node(NK::kVar, ret, at, result), n);
+            if (fit.size() == 1) {
+                stmts.push(ret.base == Base::kVoid ? node(NK::kExpr, mk(Base::kVoid), at, n) : node(NK::kReturn, mk(Base::kVoid), at, n));
+                break;
+            }
+            const uint32_t now = node(NK::kBinary, mk(Base::kBool), at, param(0), cnode(mk(Base::kUint), &sh.fns[f].index, 1, at), kNone, kNone, kEq);
+            stmts.push(node(NK::kIf, mk(Base::kVoid), at, now, node(NK::kExpr, mk(Base::kVoid), at, n)));
+        }
+        if (result != kNone) stmts.push(node(NK::kReturn, mk(Base::kVoid), at, node(NK::kVar, ret, at, result)));
+        sh.fns[t].body = node(NK::kBlock, mk(Base::kVoid), at, kNone, list(stmts), static_cast<uint32_t>(stmts.size()));
+        sh.fns[t].flags |= kFnDefined;
+    }
+}
+
+// sub: declared with 'subroutine', without types in front of it a subroutine type itself
+void Parser::function(const Type& ret, const Token& name, const Quals* sub) {
+    const bool type = sub && !sub->nsub;
+    const uint32_t link_name = type ? sub_name(name.val) : name.val;
     advance(); // '('
     const char* nm = sh.names.str(name.val);
     if (!builtin && starts_with(nm, "gl_")) error(name, "identifiers starting with 'gl_' are reserved");
     if (sh.es && is_builtin_fn(nm)) error(name, "built-in functions cannot be redefined in GLSL ES");
-    if (const Ent* e = lookup(name.val); e && e->kind != kEntFn && (e->kind != kEntVar || !fn_namespace())) {
+    if (const Ent* e = lookup(name.val); e && (type ? e->kind != kEntSubType : e->kind != kEntFn && (e->kind != kEntVar || !fn_namespace()))) {
         Str m;
-        m << "'" << nm << "' redeclared as a function";
+        m << "'" << nm << "' redeclared as a " << (type ? "subroutine type" : "function");
         error(name, m.c_str());
     }
     if (ret.arr() && (sh.es || sh.version < 120)) error(name, "array return types require GLSL 1.20");
@@ -2886,9 +3081,14 @@ void Parser::function(const Type& ret, const Token& name) {
     bool declared = false;
     for (uint32_t i = marks.size() > 1 ? marks[1] : 0; i < ents.size(); ++i)
         if (ents[i].name == name.val && ents[i].kind == kEntFn) declared = true;
-    if (!declared) declare(name.val, kEntFn, kNone);
+    if (!declared && !type) declare(name.val, kEntFn, kNone);
     push_scope();
     Vec<uint32_t> params;
+    if (type) {
+        Symbol s;
+        s.name = sh.names.intern("subroutine index", 16), s.type = mk(Base::kUint), s.qual = Qual::kIn, s.flags = kSymParam, s.line = name.line;
+        sh.syms.push(s), params.push(static_cast<uint32_t>(sh.syms.size() - 1));
+    }
     if (is(T::kVoid) && la(1).kind == T::kRParen) advance();
     while (!is(T::kRParen) && !dead) {
         Quals q;
@@ -2950,9 +3150,10 @@ void Parser::function(const Type& ret, const Token& name) {
     uint32_t fid = kNone;
     for (uint32_t f = 0; f < sh.fns.size(); ++f) {
         const Function& fn = sh.fns[f];
-        if (fn.name != name.val || fn.nparams != params.size()) continue;
-        bool same = true;
+        if (fn.name != link_name) continue;
+        bool same = fn.nparams == params.size();
         for (uint32_t i = 0; i < fn.nparams && same; ++i) same = sh.syms[sh.lists[fn.params + i]].type == sh.syms[params[i]].type;
+        if (!same && type) error(name, "subroutine type redeclared with different parameters");
         if (!same) continue;
         fid = f;
         if (fn.ret != ret) error(name, "function redeclared with a different return type");
@@ -2968,9 +3169,10 @@ void Parser::function(const Type& ret, const Token& name) {
         break;
     }
     const bool body = is(T::kLBrace);
+    nm = sh.names.str(name.val); // new names may have moved it
     if (fid == kNone) {
         Function fn;
-        fn.name = name.val, fn.ret = ret, fn.line = name.line;
+        fn.name = link_name, fn.ret = ret, fn.line = name.line, fn.flags = type ? kFnSubType : 0;
         fn.params = list(params), fn.nparams = static_cast<uint32_t>(params.size());
         sh.fns.push(fn);
         fid = static_cast<uint32_t>(sh.fns.size() - 1);
@@ -2980,10 +3182,12 @@ void Parser::function(const Type& ret, const Token& name) {
         if (ret.base != Base::kVoid || ret.arr() || !params.empty()) error(name, "main() must be 'void main()'");
         sh.main = fid;
     }
-    if (!body || cur_fn != kNone) {
-        if (body) error(name, "function definitions are not allowed inside functions");
-        expect(T::kSemi, "expected ';' or function body");
+    if (!body || type || cur_fn != kNone) {
+        if (body && !type) error(name, "function definitions are not allowed inside functions");
+        if (sub && !type) error(name, "only the definition of a function may name its subroutine types");
+        expect(T::kSemi, type ? "expected ';' after a subroutine type" : "expected ';' or function body");
         pop_scope();
+        if (type && !lookup(name.val)) declare(name.val, kEntSubType, fid);
         return;
     }
     if (sh.fns[fid].flags & kFnDefined) {
@@ -2995,6 +3199,7 @@ void Parser::function(const Type& ret, const Token& name) {
         if (sh.syms[sid].name == sh.names.intern("", 0)) error(name, "function definition parameters must be named");
     sh.fns[fid].params = list(params);
     sh.fns[fid].flags |= kFnDefined;
+    if (sub) sh.fns[fid].sub = sub->sub_types, sh.fns[fid].nsub = sub->nsub, sh.fns[fid].index = sub->index, check_subroutine(fid, name);
     const uint32_t saved = cur_fn;
     cur_fn = fid, saw_return = false;
     const uint32_t b = compound(false);
@@ -3030,6 +3235,7 @@ void Parser::external() {
         advance();
         return;
     }
+    if (q.sub) return subroutine(q, at);
     if (q.io && sh.v150() && is(T::kIdent) && la(1).kind == T::kLBrace) {
         if (q.q == Qual::kVarying || vertex_qual(q.q) || patch_qual(q.q)) return io_block(q);
         error(at, q.q == Qual::kAttribute ? "vertex shader inputs cannot be interface blocks" : "fragment shader outputs cannot be interface blocks");
@@ -3410,6 +3616,7 @@ void Parser::resolve_prototypes() {
 
 // Recursion detection and transitive global-write flags
 void Parser::finish() {
+    subroutine_bodies();
     resolve_prototypes();
     const uint32_t nf = static_cast<uint32_t>(sh.fns.size());
     Vec<uint8_t> state;

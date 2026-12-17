@@ -1652,7 +1652,7 @@ uint32_t type_bytes(GLenum t) {
     }
 }
 
-uint32_t elem_bytes(GLint size, GLenum type) { return attr_packed(type) ? 4u : static_cast<uint32_t>(size) * type_bytes(type); }
+uint32_t elem_bytes(GLint size, GLenum type) { return attr_word(type) ? 4u : static_cast<uint32_t>(size) * type_bytes(type); }
 
 bool make_src(const void* ptr, uint32_t vbo, GLint size, GLenum type, bool norm, GLsizei stride, Src& s) {
     GlContext& g = ctx();
@@ -1755,7 +1755,7 @@ void read_elem(const Src& s, const uint8_t* p, float* out) {
         __builtin_memcpy(out + c, &v, 4);
     }
     if (s.integer) return;
-    if (attr_packed(s.type)) {
+    if (attr_word(s.type)) {
         uint32_t v;
         __builtin_memcpy(&v, p, 4);
         for (uint32_t c = 0; c < n; ++c) out[c] = packed_comp(v, s.type, s.bgra && c < 3u ? 2u - c : c, s.norm);
@@ -1803,6 +1803,8 @@ abi::PipeFmt direct_fmt(const Src& s) {
         return n == 4 ? (s.norm ? F::kR16G16B16A16Snorm : F::kR16G16B16A16Sscaled) : F::kNone;
     case GL_UNSIGNED_SHORT:
         return !s.norm ? F::kNone : n == 2 ? F::kR16G16Unorm : n == 4 ? F::kR16G16B16A16Unorm : F::kNone;
+    case GL_UNSIGNED_INT_10F_11F_11F_REV:
+        return glsl_fmt_caps(F::kR11G11B10Float, 0u) & abi::kFmtCapVertex ? F::kR11G11B10Float : F::kNone;
     default: return F::kNone;
     }
 }
@@ -1943,6 +1945,7 @@ uint32_t wrap(GLenum w) {
     else if (w == GL_CLAMP_TO_EDGE) r = W::kClampToEdge;
     else if (w == kGlClampToBorder) r = W::kClampToBorder;
     else if (w == GL_MIRRORED_REPEAT) r = W::kMirroredRepeat;
+    else if (w == GL_MIRROR_CLAMP_TO_EDGE) r = W::kMirrorClampToEdge;
     return static_cast<uint32_t>(r);
 }
 
@@ -2224,7 +2227,7 @@ void emit_raster() {
     w[2] = static_cast<uint32_t>(cull);
     w[3] = poly_mode(g.poly_mode_front);
     w[4] = poly_mode(g.poly_mode_back);
-    w[5] = fbits(g.poly_offset_factor), w[6] = fbits(g.poly_offset_units), w[7] = fbits(0.0f);
+    w[5] = fbits(g.poly_offset_factor), w[6] = fbits(g.poly_offset_units), w[7] = fbits(g.poly_offset_clamp);
     // Widths clamp to the implementation range (GL 2.1 section 3.4); aliased widths round in the backend
     const float lw_max = g.pipe_caps.max_line_width ? __builtin_bit_cast(float, g.pipe_caps.max_line_width) : g.line_width;
     const float lw = g.line_width < 1.0f ? 1.0f : g.line_width > lw_max ? lw_max : g.line_width;
@@ -3789,6 +3792,30 @@ uint32_t glsl_stages(GLuint name) {
     const ProgObj* p = o && o->kind == kObjProgram ? o->p : nullptr;
     if (p && p->exec && p->prg.compute) return 1u << kGlStages;
     return p && p->exec ? (p->own_vs ? 1u : 0u) | (p->own_fs ? 2u : 0u) | (p->prg.has_gs ? 4u : 0u) | (p->prg.has_tc ? 8u : 0u) | (p->prg.has_te ? 16u : 0u) : 0u;
+}
+
+bool glsl_in_use() { return S() && S()->cur_name; }
+
+// Program in use for a binding stage, also from the bound pipeline object
+static ProgObj* stage_prog(uint32_t stage) {
+    GLuint name[sl::kLinkStages] = {}, used = S() ? S()->cur_name : 0u;
+    if (S() && !used) {
+        pipeline_stages(name);
+        used = stage < sl::kLinkStages ? name[stage] : pipeline_compute();
+    }
+    return used && (glsl_stages(used) >> stage & 1u) ? obj(used)->p : nullptr;
+}
+const sl::Program* glsl_stage_program(uint32_t stage) {
+    const ProgObj* p = stage_prog(stage);
+    return p ? &p->prg : nullptr;
+}
+void glsl_stage_store(uint32_t stage, uint32_t uniform, uint32_t element, uint32_t v) {
+    ProgObj* p = stage_prog(stage);
+    store_uniform(*p, p->prg.uniforms[uniform], element * 4u, v);
+}
+uint32_t glsl_stage_load(uint32_t stage, uint32_t uniform, uint32_t element) {
+    const ProgObj* p = stage_prog(stage);
+    return load_uniform(*p, p->prg.uniforms[uniform], element * 4u);
 }
 
 bool glsl_separable(GLuint name) {
@@ -6422,6 +6449,8 @@ bool glsl_get_integer(GLenum pname, GLint* params) {
     case GL_MAX_VERTEX_UNIFORM_COMPONENTS:
     case GL_MAX_FRAGMENT_UNIFORM_COMPONENTS: *params = static_cast<GLint>(sl::stage_uniform_components(o)); return true;
     case GL_MAX_UNIFORM_LOCATIONS: *params = static_cast<GLint>(o.max_uniform_locations); return true;
+    case GL_MAX_SUBROUTINES: *params = static_cast<GLint>(o.max_subroutines); return subroutine_ok();
+    case GL_MAX_SUBROUTINE_UNIFORM_LOCATIONS: *params = static_cast<GLint>(o.max_subroutine_locations); return subroutine_ok();
     case GL_MAX_VARYING_FLOATS: *params = static_cast<GLint>(o.max_varying_vec4s * 4u); return true;
     // GL_ARB_ES2_compatibility: vec4 counts, an online compiler and no binary formats
     case GL_MAX_VERTEX_UNIFORM_VECTORS:
@@ -6654,6 +6683,7 @@ void glUseProgram(GLuint prog) {
     ProgObj* old = old_name ? st->cur : nullptr;
     st->cur = p, st->cur_name = prog, st->pipe_stale = !prog;
     if (old && old != p && old->del && !old->pipe_refs) free_program(old_name);
+    subroutines_reset(~0u);
 }
 
 void glValidateProgram(GLuint prog) {
@@ -7111,7 +7141,7 @@ void glVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboolean norm
     if (begin_reject() || vao_missing()) return;
     if (index >= kMaxAttribs) return set_err(GL_INVALID_VALUE);
     if (ctx().core && pointer && !ctx().bound_vbo) return set_err(GL_INVALID_OPERATION);
-    if (!array_args(kArrAll | kArrPacked | arr_type(GL_FIXED), 1, 4, true, size, type, stride, pointer)) return;
+    if (!array_args(kArrAll | kArrPacked | kArrPackedFloat | arr_type(GL_FIXED), 1, 4, true, size, type, stride, pointer)) return;
     if (size == GL_BGRA && !normalized) return set_err(GL_INVALID_OPERATION);
     attrib_pointer(index, size, type, normalized != GL_FALSE, false, stride, pointer);
 }

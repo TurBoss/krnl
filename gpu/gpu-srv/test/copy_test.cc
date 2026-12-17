@@ -55,8 +55,8 @@ struct Client {
         r.op = static_cast<uint32_t>(abi::DrmOp::kGemClose), r.handle = h;
         call(r);
     }
-    abi::DrmReq stream(std::vector<uint32_t> cmd) {
-        cmd.insert(cmd.begin(), static_cast<uint32_t>(GpuCmdOp::kPipeCopyTexBuffer) | static_cast<uint32_t>(cmd.size() + 1) << 16);
+    abi::DrmReq stream(std::vector<uint32_t> cmd, GpuCmdOp op = GpuCmdOp::kPipeCopyTexBuffer) {
+        cmd.insert(cmd.begin(), static_cast<uint32_t>(op) | static_cast<uint32_t>(cmd.size() + 1) << 16);
         abi::DrmReq r{};
         r.op = static_cast<uint32_t>(abi::DrmOp::kCsSubmit), r.cs_bytes = static_cast<uint32_t>(cmd.size() * 4);
         r.cs_shm_id = shm, r.cs_shm_off = 4096;
@@ -160,7 +160,8 @@ void turns(Mode mode) {
     memset(vram() + buf.vram_off, 0x5a, kBytes);
     const uint32_t polls = mock::g_kernel.polls;
     check(a.call(a.stream({0, img.bo.handle, 0, 0, 0, 0, kSize, kSize, 1, buf.handle, 0, kSize * 4, kBytes})) >= 0, "large copy");
-    check(mock::g_kernel.polls - polls >= kBytes / kTurn - 1, "it looks for other requests between its parts");
+    // not before the second part, and after the last one the answer comes first
+    check(mock::g_kernel.polls - polls >= kBytes / kTurn - 2, "it looks for other requests between its parts");
     const uint8_t want = mode == kOwnLayout ? 0xa5 : 0x5a;
     bool ok = true;
     for (uint32_t i = 0; i < kBytes; ++i) ok &= vram()[img.bo.vram_off + i] == want;
@@ -286,6 +287,41 @@ void set_mode(Mode m) {
     };
 }
 
+// What the driver refuses and nobody else can do ends with an error and is listed with the driver's reason
+void refusals(Client& c) {
+    set_mode(kOwnRefusing), g_refuse = -1;
+    const Image a = image(c, PipeFmt::kR8G8B8A8Unorm, 32, 32, 1, 1), b = image(c, PipeFmt::kR8G8B8A8Unorm, 32, 32, 1, 1);
+    const abi::DrmResp buf = buffer(c, 4096);
+    if (!check_bo(a.bo) || !check_bo(b.bo) || !check_bo(buf)) return;
+    const fb::FbDev card = g_card;
+    g_card.pipe_tex_copy = nullptr;
+    g_card.pipe_tex_write = [](fb::FbDev* d, const P::Texture&, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, const void*) {
+        return d->pipe_reason = "no writes", false;
+    };
+    g_card.pipe_clear = [](fb::FbDev* d, P::State&, const P::Clear&) { return d->pipe_reason = "no clears", false; };
+    g_card.pipe_blit = [](fb::FbDev* d, const P::Surface&, const P::Rect&, const P::Surface&, const P::Rect&, abi::PipeFilter, bool, bool) {
+        return d->pipe_reason = "no blits", false;
+    };
+    const auto refused = [&](const abi::DrmReq& q, const char* entry) {
+        const auto listed = [&] {
+            gpu::Vec<char> v;
+            gpusrv::pipe_sw_stats(v), (void)v.push('\0');
+            return strstr(v.data(), entry) != nullptr;
+        };
+        const bool before = listed();
+        check(!before && c.call(q) < 0 && listed(), entry);
+    };
+    const uint32_t ha = a.bo.handle, hb = b.bo.handle;
+    check(c.call(c.stream({1, abi::kPipeNone, 0, 0, ha, 0, 0}, GpuCmdOp::kPipeSetTargets)) >= 0, "targets");
+    refused(c.stream({abi::kPipeClearColor, 0, 0, 0, 0, 0, 0}, GpuCmdOp::kPipeClear), "pipe_fail[clear:no_clears]=1");
+    refused(c.stream({ha, 0, 0, 0, 0, 8, 8, hb, 0, 0, 0, 0, 8, 8, 0}, GpuCmdOp::kPipeBlit), "pipe_fail[blit:no_blits]=1");
+    refused(c.stream({ha, 0, 0, hb, 0, 0, 0, 0, 8, 8, 0, 0, 8, 8, 0, 0, 32, 32, abi::kPipeBlitColor, 0}, GpuCmdOp::kPipeBlitRegion), "pipe_fail[blit:no_blits]=2");
+    refused(c.stream({0, ha, 0, 0, 0, 0, 8, 8, 1, buf.handle, 0, 32, 256}), "pipe_fail[copy:no_writes]=1");
+    g_card.pipe_tex_copy = card.pipe_tex_copy, g_card.pipe_tex_write = card.pipe_tex_write;
+    g_card.pipe_clear = card.pipe_clear, g_card.pipe_blit = card.pipe_blit;
+    c.close(ha), c.close(hb), c.close(buf.handle);
+}
+
 } // namespace
 
 fb::FbDev* fb::probe_fb(abi::IoRing&) {
@@ -325,7 +361,7 @@ int main() {
         if (own(m))
             for (int i = 0; i < 60; ++i) pixels(c, rng), depth_buffer(c, rng);
     }
-    reads(c, rng);
+    reads(c, rng), refusals(c);
     printf("copy_test: %d checks, %d failed, %d + %d copies by the driver\n", g_checks, g_failed, g_linear, g_rows);
     fflush(stdout);
     _Exit(g_failed != 0);

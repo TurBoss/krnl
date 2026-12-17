@@ -243,30 +243,32 @@ S::Module zs_fs(bool w, bool scaled) {
     return m;
 }
 
-// Texel copy between a linear surface and an image in W tiles, which is bound as a surface of Y tiles.
-// c0 = width, height, first row of the image. to: the W tiles are the target.
+// Texel copy between a linear surface and an image in W tiles, which is bound as a surface of Y tiles. to: the W tiles are
+// the target. c0 = width, height, first texel of the rectangle in W tiles (else only the image's row), c1 = first texel read
 S::Module w_fs(bool to) {
     S::Module m;
     m.stage = S::Stage::kFragment;
     const uint32_t tc = m.input(S::Sem::kGeneric, 0, S::Interp::kNoPerspective), o = m.output(S::Sem::kColor);
     m.sampler(0, S::TexTarget::k2D, S::TexRet::kUint);
-    m.cbuf(0, 1);
+    m.cbuf(0, 2);
     const uint32_t t = m.temp(), p = m.temp(), q = m.temp();
-    const auto X = S::swz_rep(0), Y = S::swz_rep(1), Z = S::swz_rep(2);
+    const auto X = S::swz_rep(0), Y = S::swz_rep(1), Z = S::swz_rep(2), ZW = S::swz(2, 3, 2, 3);
     const uint32_t zero = m.imm_u(0, 0, 0, 0);
     m.emit(S::Op::kFloor, S::rdst(t, 3), S::isrc(tc));
     m.emit(S::Op::kF2I, S::rdst(t, 3), S::rsrc(t));
     m.emit(S::Op::kMov, S::rdst(p, 4), S::msrc(zero));
     if (to) {
         tile_swizzle(m, p, t, q, true);
-        m.emit(S::Op::kISub, S::rdst(p, 2), S::rsrc(p, Y), S::csrc(0, 0, Z));
+        m.emit(S::Op::kISub, S::rdst(p, 3), S::rsrc(p), S::csrc(0, 0, ZW));
         m.emit(S::Op::kIGe, S::rdst(q, 3), S::rsrc(p), S::csrc(0, 0));
         m.emit(S::Op::kOr, S::rdst(q, 1), S::rsrc(q, X), S::rsrc(q, Y));
-        m.emit(S::Op::kILt, S::rdst(q, 2), S::rsrc(p, Y), S::msrc(zero));
-        m.emit(S::Op::kOr, S::rdst(q, 1), S::rsrc(q, X), S::rsrc(q, Y));
+        m.emit(S::Op::kILt, S::rdst(t, 3), S::rsrc(p), S::msrc(zero));
+        m.emit(S::Op::kOr, S::rdst(t, 1), S::rsrc(t, X), S::rsrc(t, Y));
+        m.emit(S::Op::kOr, S::rdst(q, 1), S::rsrc(q, X), S::rsrc(t, X));
         m.emit(S::Op::kKill, S::Dst{}, S::rsrc(q, X));
+        m.emit(S::Op::kIAdd, S::rdst(p, 3), S::rsrc(p), S::csrc(0, 1));
     } else {
-        m.emit(S::Op::kIAdd, S::rdst(t, 2), S::rsrc(t, Y), S::csrc(0, 0, Z));
+        m.emit(S::Op::kIAdd, S::rdst(t, 3), S::rsrc(t), S::csrc(0, 0, ZW));
         tile_swizzle(m, p, t, q, false);
     }
     S::Inst& f = m.emit(S::Op::kTxf, S::odst(o), S::rsrc(p), S::rsrc(p, Z));
@@ -551,15 +553,16 @@ bool rect_copies(Device& d, const CopyRect* c, uint32_t n, const void* bulk, uin
         HwSurf dst = c[i].dst, src = c[i].src;
         P::Rect r{c[i].dx, c[i].dy, c[i].w, c[i].h}, from{c[i].sx, c[i].sy, c[i].w, c[i].h};
         const HwShader* fs = d.r3d->rect_fetch;
-        uint32_t k[4] = {c[i].w, c[i].h, 0, 0};
+        uint32_t k[8] = {c[i].w, c[i].h};
         const bool to = dst.w_tiled;
         if (to || src.w_tiled) {
             HwSurf& w = to ? dst : src;
-            k[2] = w.layer * w.qpitch; // a multiple of 8 rows
+            const uint32_t row = w.layer * w.qpitch; // a multiple of 8
+            k[3] = row;
             HwShader*& x = d.r3d->rect_w[to];
             if (!x && !(x = build(d, w_fs(to), "w_fs"))) return false;
             fs = x, w = w_view(w);
-            if (to) from = r = w_rect(r, k[2]);
+            if (to) k[2] = r.x, k[3] += r.y, k[4] = c[i].sx, k[5] = c[i].sy, from = r = w_rect(r, row);
         }
         const float tc[4] = {static_cast<float>(from.x), static_cast<float>(from.y), static_cast<float>(from.x + from.w),
                              static_cast<float>(from.y + from.h)};

@@ -92,10 +92,11 @@ private:
         uint32_t vertices = 0;                            // first GRF of the input vertex handles
         uint32_t max = 0, total = 0, stride = 0, base = 0; // vertices; OWORDs of a vertex and before the first
         uint32_t n = 0;                                   // fixed: vertices written
-        bool fixed = false, cuts = false, guard = false, ended = false;
-        Opnd handle, count, off, bits;                    // URB handle; vertices so far, their OWORDs, strip ends of the last 32
+        uint32_t ctl_bits = 0;                            // of control data: strip ends (cuts) or streams (sid)
+        bool fixed = false, cuts = false, sid = false, guard = false, ended = false;
+        Opnd handle, count, off, bits;                    // URB handle; vertices so far, their OWORDs, control data not yet written
         Opnd even;                                        // CgOptions::gs_strip: 0 for an odd triangle, else 1 << 30
-        Vec<uint32_t> words;                              // fixed: strip ends
+        Vec<uint32_t> words;                              // fixed: control data
         Vec<GsVertexIn> in, used;                         // read at the start / by the current IR instruction
     } gs;
     // control and evaluation shaders, with the vertex handles and inputs of gs
@@ -214,9 +215,9 @@ private:
     void gs_vertex(uint32_t at, const Opnd* off, bool eot);
     Opnd live_or_zero(Opnd v);
     Opnd gs_input(const gpu::shader::Src& s, uint32_t comp);
-    void gs_emit();
+    void gs_emit(uint32_t stream);
     void gs_end_prim();
-    void gs_write_cuts();
+    void gs_write_ctl();
     void gs_end();
 
     bool fixed_inputs(Vec<GsVertexIn>& need) const; // read from a vertex known at compile time, or from the patch
@@ -250,6 +251,7 @@ private:
     void mem_atomic(const gpu::shader::Inst& in);
     void atomic_result(const gpu::shader::Inst& in, Opnd old);
     ImageAccess image_access(uint32_t unit) const;
+    Opnd y_tiled(const gpu::shader::Inst& in, const ImageAccess& ia, Opnd x, Opnd y, Opnd z, Opnd pitch);
     void image(const gpu::shader::Inst& in);
     void raw_image(const gpu::shader::Inst& in, const ImageAccess& ia, Opnd at, const Opnd val[4], Opnd cmpv,
                    uint32_t back, Opnd raw[4]);

@@ -98,12 +98,13 @@ void caps_hook(FbDev* self, abi::PipeCaps& c) {
                  abi::kPipeFeatDepthFloat | abi::kPipeFeatSrgb | abi::kPipeFeatFmtWide |
                  abi::kPipeFeatTexRgtc | abi::kPipeFeatCubeFaces | abi::kPipeFeatTexOffset | abi::kPipeFeatDualSrc;
     if (hw.samples > 1) c.features |= abi::kPipeFeatTexMs;
+    c.features2 |= abi::kPipeFeat2MirrorClamp;
     if (hw.sample_shading) c.features2 |= abi::kPipeFeat2SampleShading;
     if (hw.bptc) c.features2 |= abi::kPipeFeat2TexBptc;
     if (hw.multi_viewport) c.features2 |= abi::kPipeFeat2MultiViewport | abi::kPipeFeat2VertexLayer;
     if (hw.cull_distance) c.features2 |= abi::kPipeFeat2CullDistance;
     if (hw.empty_samples) c.features2 |= abi::kPipeFeat2EmptySamples;
-    if (hw.geometry) c.features |= abi::kPipeFeatGeometry;
+    if (hw.geometry) c.features |= abi::kPipeFeatGeometry, c.max_vertex_streams = hw.vertex_streams;
     if (hw.tessellation) {
         c.features2 |= abi::kPipeFeat2Tessellation;
         // one URB entry of 32 KB holds the outputs of a patch and the levels
@@ -403,6 +404,20 @@ P::Mem written(const P::Image& im, const ImageLevel& l) {
 
 constexpr uint32_t kTiledImage = 0xffu << 16; // in the place of the number of surfaces
 
+// A native texture as a raw buffer, and where the program finds the level and layers (eu::kImagePlace)
+bool raw_image(const Device& d, const P::Image& im, uint32_t place[4], HwSurf& h) {
+    const P::Texture& t = im.tex;
+    const TexLayout y = native_layout(d, t, ShadowKind::kColor, P::fmt_info(t.fmt).bytes);
+    const bool volume = t.target == abi::PipeTexTarget::k3D && !im.slice;
+    const uint32_t l = im.level;
+    const TexPos at = native_pos(d, t, y, l, volume ? 0 : t.first_layer);
+    place[0] = at.x, place[1] = at.y, place[2] = y.qpitch, place[3] = 0;
+    if (volume) place[2] = native_pos(d, t, y, l, 1u << l).y - at.y, place[3] = (l ? native_pos(d, t, y, l, 1).x : 0) | l << 16;
+    h = HwSurf{};
+    h.type = kSurftypeBuffer, h.pitch = 1, h.width = static_cast<uint32_t>(y.bytes), h.addr = pool_va(d, t.mem);
+    return y.bytes <= hw_caps(d).raw_range;
+}
+
 // Images as surfaces of their texture, or as buffers of texels, split where they exceed the size of such a surface
 bool setup_images(Device& d, const S::Module& ir, const P::Image* img, StageBind& s, Images& out) {
     uint32_t bti = eu::kBtImage;
@@ -417,10 +432,12 @@ bool setup_images(Device& d, const S::Module& ir, const P::Image* img, StageBind
             if (!fmt_image(im.tex.fmt, raw, a, surface)) return no(d, "image format", pipe_ev(im.tex.fmt));
             if ((is_native(im.tex) && !is_1d(im.tex)) || im.tex.tiling) { // the hardware finds the texels
                 HwSurf h;
-                if (bti >= eu::kBtEnd || raw || !native_image(d, im, h)) return no(d, "image level or layers");
+                if (raw && im.tex.tiling) return no(d, "image of a tiled colour buffer");
+                if (bti >= eu::kBtEnd || !native_image(d, im, h)) return no(d, "image level or layers");
                 if (im.tex.tiling && !before_gpu_write(d, im.tex.mem)) return no(d, "image sync");
-                const uint32_t dims[4] = {minify(im.tex.width, im.level), minify(im.tex.height, im.level), h.depth, 0};
+                const uint32_t dims[4] = {minify(im.tex.width, im.level), minify(im.tex.height, im.level), h.depth, h.pitch * 32};
                 __builtin_memcpy(s.driver[1 + i.unit], dims, sizeof(dims));
+                if (raw && !raw_image(d, im, s.driver[eu::kImagePlace + i.unit], h)) return no(d, "image too large");
                 h.format = surface, a.tiled = true, a.bti = static_cast<uint8_t>(bti);
                 if (!s.images.push({bti++, h, i.writes}) || !out.key.push(static_cast<uint32_t>(im.tex.fmt) | kTiledImage)) return no(d, "out of memory");
                 continue;
@@ -1072,7 +1089,7 @@ bool blit_rect(Device& d, const P::Surface& dst, const P::Rect& dr, const P::Sur
         if (const abi::PipeFmt bits = uint_fmt(P::fmt_info(ds.fmt).bytes); bits != abi::PipeFmt::kNone && fmt_render(bits))
             ds.fmt = ss.fmt = bits;
     if (!d.r3d || !d.r3d->ok) return no(d, "no render engine");
-    if (!fmt_render(ds.fmt) || fmt_tex(ss.fmt) == kNoSurfaceFormat)
+    if (!fmt_render(ds.fmt) || fmt_tex(ss.fmt) == kNoSurfaceFormat || !P::fmt_is_texture(ss.fmt))
         return no(d, "blit formats dst<<8|src", pipe_ev(ds.fmt) << 8 | pipe_ev(ss.fmt));
     const P::FmtInfo &di = P::fmt_info(ds.fmt), &si = P::fmt_info(ss.fmt);
     const bool dint = di.kind == P::kUint || di.kind == P::kSint, sint = si.kind == P::kUint || si.kind == P::kSint;

@@ -19,7 +19,7 @@ bool exit_capable(const LInst& in) {
     if (in.kind != Kind::kNormal || (l & 3) != 1 || (h & 3) != 0) return false;
     switch (l >> 28) {
     case 0x0: return (h & 0xffc00000u) == 0x80c00000u; // st o[]
-    case 0x1: return in.bits == g80::mov(0, 0);
+    case 0x1: return in.bits == g80::mov(0, 0) || in.bits == g80::mov(0, g80::kRZ); // Mesa: exit mov b32 $r3 $r63
     case 0x2: case 0x3: case 0xa: case 0xb: case 0xe: return true;
     case 0xc: return !(h & 0x80000000u); // fmul, not quadop
     case 0xd: return (h & 0xe0000000u) == 0; // logic
@@ -128,6 +128,7 @@ bool g80_compile(const gpu::shader::Module& m, const G80Options& o, G80Program& 
         cg::Lir L;
         cg::Vec<uint8_t> phys;
         e = cg::select(loop ? looped : m, o, L, p);
+        if (!e) e = cg::zero_copies(L);
         if (!e) e = cg::drop_dead(L);
         if (!e) e = cg::vector_stores(L);
         if (!e) e = cg::vector_loads(L);
