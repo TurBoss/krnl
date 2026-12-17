@@ -349,10 +349,29 @@ uint32_t query_id() {
 
 void query_fetch(VkDevice_T& d, QueryPool& q, uint32_t index, bool wait) {
     if (q.avail[index] != kEnded) return;
-    uint64_t value = 0;
-    if (wait) (void)query_wait(d, q.ids[index], value);
-    else if (cs_flush(d), query_poll(d, q.ids[index], value) == Poll::kPending) return;
-    q.value[index] = value, q.avail[index] = kAvailable;
+    if (!wait) cs_flush(d);
+    for (uint32_t j = 0; j < q.nvals; ++j) {
+        const uint32_t i = index * q.nvals + j;
+        uint64_t value = 0;
+        if (wait) (void)query_wait(d, q.ids[i], value);
+        else if (query_poll(d, q.ids[i], value) == Poll::kPending) return;
+        q.value[i] = value;
+    }
+    q.avail[index] = kAvailable;
+}
+
+uint32_t query_bytes(const QueryPool& q, uint32_t k, VkQueryResultFlags flags, uint8_t* dst) {
+    const bool b64 = flags & VK_QUERY_RESULT_64_BIT, av = q.avail[k] == kAvailable;
+    const uint32_t n = q.nvals + ((flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) ? 1u : 0u);
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint64_t v = i < q.nvals ? (av ? q.value[k * q.nvals + i] : 0u) : av ? 1u : 0u;
+        if (b64) __builtin_memcpy(dst + 8 * i, &v, 8);
+        else {
+            const uint32_t x = static_cast<uint32_t>(v);
+            __builtin_memcpy(dst + 4 * i, &x, 4);
+        }
+    }
+    return n * (b64 ? 8u : 4u);
 }
 
 void query_pool_release(VkDevice_T& d, QueryPool& q) {
@@ -1429,30 +1448,17 @@ struct Exec {
     }
 
     // --- queries ---
-    void query_bytes(QueryPool& q, uint32_t k, VkQueryResultFlags flags, uint8_t* dst) {
-        const bool b64 = flags & VK_QUERY_RESULT_64_BIT;
-        const uint64_t v[2] = {q.value[k], q.avail[k] == kAvailable ? 1u : 0u};
-        for (int i = 0; i < ((flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) ? 2 : 1); ++i) {
-            if (b64) __builtin_memcpy(dst + 8 * i, &v[i], 8);
-            else {
-                const uint32_t x = static_cast<uint32_t>(v[i]);
-                __builtin_memcpy(dst + 4 * i, &x, 4);
-            }
-        }
-    }
-
     void copy_queries(const CCopyQuery& c) {
-        const uint32_t w = ((c.flags & VK_QUERY_RESULT_64_BIT) ? 8u : 4u) * ((c.flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) ? 2u : 1u);
+        const uint32_t ws = (c.flags & VK_QUERY_RESULT_64_BIT) ? 8u : 4u;
         for (uint32_t i = 0; i < c.count; ++i) {
             const uint32_t k = c.first + i;
             query_fetch(d, *c.pool, k, true);
             if (!c.pool->avail[k] && !(c.flags & (VK_QUERY_RESULT_PARTIAL_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT))) continue;
-            uint8_t b[16];
-            query_bytes(*c.pool, k, c.flags, b);
+            uint8_t b[(abi::kPipeQueryStats + 1) * 8];
+            const uint32_t w = query_bytes(*c.pool, k, c.flags, b);
             // without availability or partial results, unavailable values are not written
-            const uint32_t n = c.pool->avail[k] || (c.flags & VK_QUERY_RESULT_PARTIAL_BIT) ? w : w / 2u;
-            const uint32_t skip = c.pool->avail[k] || (c.flags & VK_QUERY_RESULT_PARTIAL_BIT) ? 0u : w / 2u;
-            buf_write(*c.dst, c.off + i * c.stride + skip, b + skip, n);
+            const uint32_t skip = c.pool->avail[k] || (c.flags & VK_QUERY_RESULT_PARTIAL_BIT) ? 0u : c.pool->nvals * ws;
+            buf_write(*c.dst, c.off + i * c.stride + skip, b + skip, w - skip);
         }
     }
 
@@ -1639,26 +1645,37 @@ void Exec::op(const Hdr& h, const void* a) {
         }
         case Op::kResetQuery: {
             const CQuery& c = *static_cast<const CQuery*>(a);
-            for (uint32_t i = 0; i < c.count; ++i) c.pool->avail[c.first + i] = kUnavailable, c.pool->value[c.first + i] = 0;
+            for (uint32_t i = 0; i < c.count; ++i) {
+                c.pool->avail[c.first + i] = kUnavailable;
+                for (uint32_t j = 0; j < c.pool->nvals; ++j) c.pool->value[(c.first + i) * c.pool->nvals + j] = 0;
+            }
             break;
         }
         case Op::kBeginQuery: {
             const CQuery& c = *static_cast<const CQuery*>(a);
             QueryPool& q = *c.pool;
-            if (q.type != VK_QUERY_TYPE_OCCLUSION) break;
-            if (!q.ids[c.first]) q.ids[c.first] = query_id();
+            if (q.type != VK_QUERY_TYPE_OCCLUSION && q.type != VK_QUERY_TYPE_PIPELINE_STATISTICS) break;
             q.avail[c.first] = kUnavailable;
-            const uint32_t w[4] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeQueryBegin, 4), q.ids[c.first],
-                                   static_cast<uint32_t>(abi::PipeQueryType::kSamplesPassed), 0};
-            emit(w);
+            // statistics: one pipe query per flag, in the order of the bits
+            for (uint32_t j = 0, bits = q.stats; j < q.nvals; ++j, bits &= bits - 1) {
+                uint32_t& id = q.ids[c.first * q.nvals + j];
+                if (!id) id = query_id();
+                const uint32_t type = q.type == VK_QUERY_TYPE_OCCLUSION ? static_cast<uint32_t>(abi::PipeQueryType::kSamplesPassed)
+                                                                       : abi::kPipeQueryStatFirst + static_cast<uint32_t>(__builtin_ctz(bits));
+                const uint32_t w[4] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeQueryBegin, 4), id, type, 0};
+                emit(w);
+            }
             break;
         }
         case Op::kEndQuery: {
             const CQuery& c = *static_cast<const CQuery*>(a);
             QueryPool& q = *c.pool;
-            if (q.type != VK_QUERY_TYPE_OCCLUSION || !q.ids[c.first]) break;
-            const uint32_t w[2] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeQueryEnd, 2), q.ids[c.first]};
-            emit(w);
+            if ((q.type != VK_QUERY_TYPE_OCCLUSION && q.type != VK_QUERY_TYPE_PIPELINE_STATISTICS) || (q.nvals && !q.ids[c.first * q.nvals]))
+                break;
+            for (uint32_t j = 0; j < q.nvals; ++j) {
+                const uint32_t w[2] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeQueryEnd, 2), q.ids[c.first * q.nvals + j]};
+                if (w[1]) emit(w);
+            }
             q.avail[c.first] = kEnded;
             break;
         }

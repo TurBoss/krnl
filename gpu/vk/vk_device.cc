@@ -109,6 +109,8 @@ VkPhysicalDeviceFeatures supported_features(VkPhysicalDevice p) {
     s.shaderCullDistance = (p->inst->conn.pipe.features2 & abi::kPipeFeat2CullDistance) ? VK_TRUE : VK_FALSE;
     s.shaderStorageImageExtendedFormats = extended_storage_formats(p->inst->conn) ? VK_TRUE : VK_FALSE;
     s.occlusionQueryPrecise = caps(p).samples_bits ? VK_TRUE : VK_FALSE; // the pipe counts samples exactly
+    s.pipelineStatisticsQuery = (caps(p).features2 & abi::kPipeFeat2PipelineStats) ? VK_TRUE : VK_FALSE;
+    s.inheritedQueries = VK_TRUE; // secondaries run inline, within the queries of the primary
     // stores need storage buffer bindings in the stages
     const bool gsb = caps(p).max_gfx_storage_bufs != 0;
     s.vertexPipelineStoresAndAtomics = gsb && (caps(p).features2 & abi::kPipeFeat2VertexStores) ? VK_TRUE : VK_FALSE;
@@ -695,10 +697,15 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateQueryPool(VkDevice device, const VkQueryP
     auto* q = make<QueryPool>(pick(device, pAllocator));
     if (!q) return VK_ERROR_OUT_OF_HOST_MEMORY;
     q->type = ci->queryType, q->count = ci->queryCount;
-    if (!q->value.resize(q->count) || !q->avail.resize(q->count) ||
-        !q->ids.resize(q->count))
+    if (q->type == VK_QUERY_TYPE_PIPELINE_STATISTICS) {
+        q->stats = ci->pipelineStatistics & ((1u << abi::kPipeQueryStats) - 1);
+        q->nvals = static_cast<uint32_t>(__builtin_popcount(q->stats));
+    }
+    const size_t nv = size_t{q->count} * q->nvals;
+    if (!q->value.resize(nv) || !q->avail.resize(q->count) || !q->ids.resize(nv))
         return destroy(pick(device, pAllocator), q), VK_ERROR_OUT_OF_HOST_MEMORY;
-    for (uint32_t i = 0; i < q->count; ++i) q->value[i] = 0, q->avail[i] = 0;
+    for (uint64_t& v : q->value) v = 0;
+    for (uint8_t& a : q->avail) a = 0;
     for (uint32_t& id : q->ids) id = 0;
     *pPool = handle<VkQueryPool>(q);
     return VK_SUCCESS;
@@ -719,8 +726,8 @@ VKAPI_ATTR VkResult VKAPI_CALL vkGetQueryPoolResults(VkDevice device, VkQueryPoo
     QueryPool* q = VKO(QueryPool, pool);
     VkResult res = VK_SUCCESS;
     auto* out = static_cast<uint8_t*>(pData);
-    const bool b64 = flags & VK_QUERY_RESULT_64_BIT;
-    const size_t w = b64 ? 8u : 4u;
+    const size_t ws = (flags & VK_QUERY_RESULT_64_BIT) ? 8u : 4u, vals = ws * q->nvals;
+    const size_t w = vals + ((flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) ? ws : 0u);
     for (uint32_t i = 0; i < count; ++i) {
         const uint32_t k = first + i;
         uint8_t* dst = out + i * stride;
@@ -729,22 +736,11 @@ VKAPI_ATTR VkResult VKAPI_CALL vkGetQueryPoolResults(VkDevice device, VkQueryPoo
         if (device->cs.lost) return VK_ERROR_DEVICE_LOST;
         const bool av = q->avail[k] == kAvailable;
         if (!av) res = VK_NOT_READY;
-        if (av || (flags & VK_QUERY_RESULT_PARTIAL_BIT)) {
-            const uint64_t v = av ? q->value[k] : 0u;
-            if (b64) __builtin_memcpy(dst, &v, 8);
-            else {
-                const uint32_t v32 = static_cast<uint32_t>(v);
-                __builtin_memcpy(dst, &v32, 4);
-            }
-        }
-        if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) {
-            const uint64_t a = av ? 1u : 0u;
-            if (b64) __builtin_memcpy(dst + 8, &a, 8);
-            else {
-                const uint32_t a32 = static_cast<uint32_t>(a);
-                __builtin_memcpy(dst + 4, &a32, 4);
-            }
-        }
+        uint8_t b[(abi::kPipeQueryStats + 1) * 8];
+        query_bytes(*q, k, flags, b);
+        // unavailable values are only written as partial results
+        if (av || (flags & VK_QUERY_RESULT_PARTIAL_BIT)) __builtin_memcpy(dst, b, vals);
+        if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) __builtin_memcpy(dst + vals, b + vals, ws);
     }
     return res;
 }
