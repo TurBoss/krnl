@@ -58,9 +58,18 @@ volatile int g_value, g_expected, g_count;
     return false;
 }
 
+// Both in one function, whose own registers have to survive.
+[[gnu::noinline]] bool within(unsigned long tag) {
+    const unsigned long a = whole(tag), b = whole(tag + 1), c = whole(tag + 2), d = whole(tag + 3);
+    const int r = setjmp(g_env.env);
+    if (!r) longjmp(g_env.env, 5);
+    return r == 5 && a == whole(tag) && b == whole(tag + 1) && c == whole(tag + 2) && d == whole(tag + 3);
+}
+
 } // namespace
 
 bool jump_ok() {
+    if (!within(7)) return printf("[libctest] longjmp within a function failed\n"), false;
     for (uint64_t& g : g_env.guard) g = 0x5a5a5a5a5a5a5a5aull;
     static constexpr int kValues[][2] = {{1, 1}, {0, 1}, {-5, -5}, {0x7fffffff, 0x7fffffff}};
     for (const auto& v : kValues) {

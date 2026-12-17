@@ -299,13 +299,14 @@ setjmp:
     mov 0, %o0
 
 longjmp:
+    save %sp, -176, %sp // flushw leaves out the window it runs in: that may be the one of setjmp's caller
     flushw
-    ldx [%o0], %fp
-    ldx [%o0 + 8], %i7
-    sra %o1, 0, %o1
-    movrz %o1, 1, %o1
+    ldx [%i0], %fp
+    ldx [%i0 + 8], %i7
+    sra %i1, 0, %i1
+    movrz %i1, 1, %i1
     ret
-    restore %o1, 0, %o0
+    restore %i1, 0, %o0
 
 #else
 #error "setjmp of this architecture"
