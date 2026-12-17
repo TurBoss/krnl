@@ -51,6 +51,7 @@ struct FsVariant {
 };
 
 constexpr uint32_t kFragIndex1 = 1u << 31;
+static_assert(sl::kLinkStages == kGlStages);
 struct ProgObj {
     bool del = false, linked = false, validated = false;
     bool exec = false; // executables of the last successful link (kept in use across a failed relink)
@@ -575,7 +576,9 @@ void release_link(ProgObj& p) {
         }
         for (size_t i = 0; i < st->join_cache.size();) {
             JoinEntry& e = st->join_cache[i];
-            if (e.src[0] != &p && e.src[1] != &p && e.src[2] != &p) {
+            bool uses = false;
+            for (const ProgObj* q : e.src) uses |= q == &p;
+            if (!uses) {
                 ++i;
                 continue;
             }
@@ -3710,7 +3713,9 @@ ProgObj* pipeline_program(const GLuint (&name)[sl::kLinkStages], const char*& ba
     bad = nullptr;
     for (uint32_t s = 0; s < sl::kLinkStages; ++s)
         if (name[s] && (glsl_stages(name[s]) >> s & 1u)) src[s] = obj(name[s])->p;
-    if (!src[0] && !src[1] && !src[2]) return nullptr;
+    bool any = false;
+    for (const ProgObj* p : src) any |= p != nullptr;
+    if (!any) return nullptr;
     uint32_t units = 0;
     for (uint32_t s = 0; s < sl::kLinkStages; ++s) {
         const ProgObj* p = src[s];
@@ -3719,21 +3724,30 @@ ProgObj* pipeline_program(const GLuint (&name)[sl::kLinkStages], const char*& ba
         for (uint32_t k = 0; k < s; ++k) seen |= src[k] == p;
         if (!seen) units += static_cast<uint32_t>(p->units.size());
         if (!p->prg.separable) bad = "error: a program of the pipeline is not separable";
-        const uint32_t own = (p->own_vs ? 1u : 0u) | (p->own_fs ? 2u : 0u) | (p->prg.has_gs ? 4u : 0u);
+        const uint32_t own = glsl_stages(name[s]);
         for (uint32_t k = 0; k < sl::kLinkStages; ++k)
             if ((own >> k & 1u) && src[k] != p) bad = "error: a program is not active for all of its stages";
+        for (uint32_t k = 0, left = 0; k < sl::kLinkStages; ++k) { // in the order of the pipeline
+            const ProgObj* q = src[sl::kPipeOrder[k]];
+            if (q == p && left == 2u) bad = "error: another program is active between two stages of a program";
+            left = q == p ? 1u : q && left ? 2u : left;
+        }
     }
-    if (src[2] && !src[0]) bad = "error: a geometry shader needs a vertex shader";
-    if (src[2] && src[0] == src[1] && src[0] != src[2]) bad = "error: another program is active between two stages of a program";
+    if ((src[sl::kLinkGeometry] || src[sl::kLinkControl] || src[sl::kLinkEval]) && !src[0]) bad = "error: geometry and tessellation shaders need a vertex shader";
+    if (src[sl::kLinkControl] && !src[sl::kLinkEval]) bad = "error: a tessellation control shader needs an evaluation shader";
     if (units > kMaxUnits) bad = "error: too many samplers";
     if (bad) return nullptr;
     if (!src[0]) src[0] = src[1]; // fixed-function stand-ins the programs were linked with
-    if (!src[1]) src[1] = src[2] ? src[2] : src[0];
-    if (src[0] == src[1] && (!src[2] || src[2] == src[0])) return src[0];
+    if (!src[1]) src[1] = src[sl::kLinkGeometry] ? src[sl::kLinkGeometry] : src[sl::kLinkEval] ? src[sl::kLinkEval] : src[0];
+    bool one = true;
+    for (const ProgObj* p : src) one &= !p || p == src[0];
+    if (one) return src[0];
     for (const JoinEntry& e : st->join_cache)
-        if (e.src[0] == src[0] && e.src[1] == src[1] && e.src[2] == src[2]) return e.prog;
+        if (!__builtin_memcmp(e.src, src, sizeof src)) return e.prog;
     ProgObj* p = join_build(src);
-    if (p && st->join_cache.push(JoinEntry{{src[0], src[1], src[2]}, p})) return p;
+    JoinEntry e{{}, p};
+    __builtin_memcpy(e.src, src, sizeof src);
+    if (p && st->join_cache.push(e)) return p;
     if (p) release_link(*p), gpu::destroy(p);
     return bad = "error: out of memory", nullptr;
 }
@@ -3744,7 +3758,7 @@ ProgObj* pipeline_program(const GLuint (&name)[sl::kLinkStages], const char*& ba
 uint32_t glsl_stages(GLuint name) {
     const Obj* o = obj(name);
     const ProgObj* p = o && o->kind == kObjProgram ? o->p : nullptr;
-    if (p && p->exec && p->prg.compute) return 8u;
+    if (p && p->exec && p->prg.compute) return 1u << kGlStages;
     return p && p->exec ? (p->own_vs ? 1u : 0u) | (p->own_fs ? 2u : 0u) | (p->prg.has_gs ? 4u : 0u) : 0u;
 }
 
@@ -6070,8 +6084,8 @@ const sl::Program* glsl_program(GLuint name, Vec<uint32_t>** block_bind, bool* l
     return p ? &p->prg : nullptr;
 }
 
-void glsl_programs_used(GLuint (&prog)[3]) {
-    prog[0] = prog[1] = prog[2] = 0u;
+void glsl_programs_used(GLuint (&prog)[kGlStages]) {
+    for (GLuint& p : prog) p = 0u;
     if (S()->cur_name) prog[0] = S()->cur_name;
     else pipeline_stages(prog);
 }

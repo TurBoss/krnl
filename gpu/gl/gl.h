@@ -79,6 +79,45 @@ typedef struct __GLsync* GLsync;
 #define GL_QUADS          0x0007u
 #define GL_QUAD_STRIP     0x0008u
 #define GL_POLYGON        0x0009u
+// GL_ARB_tessellation_shader
+#define GL_PATCHES                  0x000Eu
+#define GL_PATCH_VERTICES                                    0x8E72
+#define GL_PATCH_DEFAULT_INNER_LEVEL                         0x8E73
+#define GL_PATCH_DEFAULT_OUTER_LEVEL                         0x8E74
+#define GL_TESS_CONTROL_OUTPUT_VERTICES                      0x8E75
+#define GL_TESS_GEN_MODE                                     0x8E76
+#define GL_TESS_GEN_SPACING                                  0x8E77
+#define GL_TESS_GEN_VERTEX_ORDER                             0x8E78
+#define GL_TESS_GEN_POINT_MODE                               0x8E79
+#define GL_ISOLINES                                          0x8E7A
+#define GL_FRACTIONAL_ODD                                    0x8E7B
+#define GL_FRACTIONAL_EVEN                                   0x8E7C
+#define GL_MAX_PATCH_VERTICES                                0x8E7D
+#define GL_MAX_TESS_GEN_LEVEL                                0x8E7E
+#define GL_MAX_TESS_CONTROL_UNIFORM_COMPONENTS               0x8E7F
+#define GL_MAX_TESS_EVALUATION_UNIFORM_COMPONENTS            0x8E80
+#define GL_MAX_TESS_CONTROL_TEXTURE_IMAGE_UNITS              0x8E81
+#define GL_MAX_TESS_EVALUATION_TEXTURE_IMAGE_UNITS           0x8E82
+#define GL_MAX_TESS_CONTROL_OUTPUT_COMPONENTS                0x8E83
+#define GL_MAX_TESS_PATCH_COMPONENTS                         0x8E84
+#define GL_MAX_TESS_CONTROL_TOTAL_OUTPUT_COMPONENTS          0x8E85
+#define GL_MAX_TESS_EVALUATION_OUTPUT_COMPONENTS             0x8E86
+#define GL_TESS_EVALUATION_SHADER                            0x8E87
+#define GL_TESS_CONTROL_SHADER                               0x8E88
+#define GL_MAX_TESS_CONTROL_UNIFORM_BLOCKS                   0x8E89
+#define GL_MAX_TESS_EVALUATION_UNIFORM_BLOCKS                0x8E8A
+#define GL_MAX_TESS_CONTROL_INPUT_COMPONENTS                 0x886C
+#define GL_MAX_TESS_EVALUATION_INPUT_COMPONENTS              0x886D
+#define GL_MAX_COMBINED_TESS_CONTROL_UNIFORM_COMPONENTS      0x8E1E
+#define GL_MAX_COMBINED_TESS_EVALUATION_UNIFORM_COMPONENTS   0x8E1F
+#define GL_UNIFORM_BLOCK_REFERENCED_BY_TESS_CONTROL_SHADER    0x84F0
+#define GL_UNIFORM_BLOCK_REFERENCED_BY_TESS_EVALUATION_SHADER 0x84F1
+#define GL_IS_PER_PATCH                                      0x92E7
+#define GL_REFERENCED_BY_TESS_CONTROL_SHADER                 0x9307
+#define GL_REFERENCED_BY_TESS_EVALUATION_SHADER              0x9308
+#define GL_PRIMITIVE_RESTART_FOR_PATCHES_SUPPORTED           0x8221
+void glPatchParameteri(GLenum pname, GLint value);
+void glPatchParameterfv(GLenum pname, const GLfloat *values);
 // GL 3.2: geometry shaders
 #define GL_LINES_ADJACENCY          0x000Au
 #define GL_LINE_STRIP_ADJACENCY     0x000Bu
@@ -2811,6 +2850,8 @@ void glGetProgramStringARB(GLenum target, GLenum pname, void *string);
 #define GL_VERTEX_SHADER_BIT                   0x00000001u
 #define GL_FRAGMENT_SHADER_BIT                 0x00000002u
 #define GL_GEOMETRY_SHADER_BIT                 0x00000004u
+#define GL_TESS_CONTROL_SHADER_BIT             0x00000008u
+#define GL_TESS_EVALUATION_SHADER_BIT          0x00000010u
 #define GL_ALL_SHADER_BITS                     0xffffffffu
 #define GL_PROGRAM_SEPARABLE                   0x8258
 #define GL_ACTIVE_PROGRAM                      0x8259

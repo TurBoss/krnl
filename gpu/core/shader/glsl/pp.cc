@@ -71,7 +71,7 @@ constexpr const char* kReserved130[] = {
 // Extensions that make 'layout' a keyword
 constexpr uint32_t kLayoutExts[] = {kExtExplicitAttribLoc, kExtUniformLoc, kExtUbo, kExtFragCoord, kExt420Pack,
                                     kExtConsDepth, kExtAmdConsDepth, kExtSeparate, kExtEnhanced, kExtSsbo, kExtCounters, kExtImages,
-                                    kExtCompute};
+                                    kExtCompute, kExtTess};
 // Keywords that come with an extension
 struct ExtKw {
     const char* s;
@@ -82,7 +82,7 @@ constexpr ExtKw kExtKws[] = {
     {"buffer", T::kBuffer, {kExtSsbo, kExtSsbo}},       {"shared", T::kShared, {kExtCompute, kExtCompute}},
     {"coherent", T::kCoherent, {kExtSsbo, kExtImages}}, {"volatile", T::kVolatile, {kExtSsbo, kExtImages}},
     {"restrict", T::kRestrict, {kExtSsbo, kExtImages}}, {"readonly", T::kReadOnly, {kExtSsbo, kExtImages}},
-    {"writeonly", T::kWriteOnly, {kExtSsbo, kExtImages}},
+    {"writeonly", T::kWriteOnly, {kExtSsbo, kExtImages}}, {"patch", T::kPatch, {kExtTess, kExtTess}},
 };
 constexpr uint32_t kNumExtKws = sizeof(kExtKws) / sizeof(kExtKws[0]);
 constexpr const char* kExtNames[] = {"GL_ARB_texture_rectangle", "GL_OES_standard_derivatives", "GL_ARB_draw_buffers",
@@ -97,7 +97,8 @@ constexpr const char* kExtNames[] = {"GL_ARB_texture_rectangle", "GL_OES_standar
                                      "GL_ARB_viewport_array", "GL_ARB_fragment_layer_viewport", "GL_AMD_vertex_shader_layer",
                                      "GL_AMD_vertex_shader_viewport_index", "GL_ARB_cull_distance",
                                      "GL_ARB_shader_storage_buffer_object", "GL_ARB_shader_atomic_counters", "GL_ARB_shader_atomic_counter_ops",
-                                     "GL_ARB_shader_image_load_store", "GL_ARB_shader_image_size", "GL_ARB_compute_shader"};
+                                     "GL_ARB_shader_image_load_store", "GL_ARB_shader_image_size", "GL_ARB_compute_shader",
+                                     "GL_ARB_tessellation_shader"};
 static_assert(sizeof(kExtNames) / sizeof(kExtNames[0]) == kNumExt);
 
 struct Lexer {
@@ -963,7 +964,7 @@ void Pp::do_version(const Token* t, size_t n) {
     const uint32_t v = t[0].val;
     if (v == 100) {
         sh.es = true;
-    } else if ((v == 110 || v == 120 || v == 130 || v == 140 || v == 150 || v == 330) && v <= sh.opt.max_version && !sh.opt.es) {
+    } else if ((v == 110 || v == 120 || v == 130 || v == 140 || v == 150 || v == 330 || v == 400 || v == 410 || v == 420 || v == 430) && v <= sh.opt.max_version && !sh.opt.es) {
         sh.es = false;
     } else {
         Str s;
@@ -978,8 +979,19 @@ void Pp::do_version(const Token* t, size_t n) {
 
 // Extensions whose features are part of the shader's version
 bool Pp::in_version(uint32_t id) const {
-    return (sh.v140() && (id == kExtUbo || id == kExtTexRect || id == kExtInstanced)) || (sh.v150() && (id == kExtFragCoord || id == kExtTexMs)) ||
-           (sh.v330() && (id == kExtExplicitAttribLoc || id == kExtBitEnc));
+    constexpr struct {
+        uint16_t version;
+        uint32_t ext;
+    } kPart[] = {
+        {140, kExtUbo}, {140, kExtTexRect}, {140, kExtInstanced}, {150, kExtFragCoord}, {150, kExtTexMs}, {330, kExtExplicitAttribLoc},
+        {330, kExtBitEnc}, {400, kExtTess}, {400, kExtTexGather}, {400, kExtTexLodq}, {400, kExtCubeArray}, {400, kExtSampleShading},
+        {410, kExtSeparate}, {410, kExtViewport}, {420, kExt420Pack}, {420, kExtConsDepth}, {420, kExtPacking}, {420, kExtCounters},
+        {420, kExtImages}, {430, kExtAoA}, {430, kExtUniformLoc}, {430, kExtTexLevels}, {430, kExtSsbo}, {430, kExtImageSize},
+        {430, kExtCompute}, {430, kExtFragLayer},
+    };
+    for (const auto& p : kPart)
+        if (p.ext == id && !sh.es && sh.version >= p.version) return true;
+    return false;
 }
 
 // Extensions the context does not offer to the shader
@@ -1010,6 +1022,7 @@ bool Pp::unsupported(uint32_t id) const {
     case kExtCounters: case kExtCounterOps: return !o.atomic_counters;
     case kExtImages: case kExtImageSize: return !o.images;
     case kExtCompute: return !o.compute;
+    case kExtTess: return !o.tessellation;
     default: return false;
     }
 }
@@ -1297,7 +1310,8 @@ bool preprocess(Shader& sh, const char* src, size_t len, Vec<Token>& out, Vec<ui
 
 bool tokenize_plain(Shader& sh, const char* src, size_t len, Vec<Token>& out) {
     Vec<uint32_t> ext;
-    ext.resize(kNumExt);
+    if (!ext.resize(kNumExt)) return false;
+    ext[kExtTess] = sh.stage == Stage::kTessCtrl || sh.stage == Stage::kTessEval; // 'patch'
     Pp pp(sh, src, len, ext);
     Lexer lx{sh, src, len};
     if (!lx.run(pp.raw)) return false;

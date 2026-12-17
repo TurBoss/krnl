@@ -8,7 +8,8 @@ using namespace glint;
 
 namespace {
 
-constexpr GLbitfield kStageBit[3] = {GL_VERTEX_SHADER_BIT, GL_FRAGMENT_SHADER_BIT, GL_GEOMETRY_SHADER_BIT};
+constexpr GLbitfield kStageBit[kGlStages] = {GL_VERTEX_SHADER_BIT, GL_FRAGMENT_SHADER_BIT, GL_GEOMETRY_SHADER_BIT, GL_TESS_CONTROL_SHADER_BIT,
+                                             GL_TESS_EVALUATION_SHADER_BIT};
 
 GlPipeline* find(GLuint name) {
     GlContext& g = ctx();
@@ -35,9 +36,9 @@ void take(GLuint& ref, GLuint prog) {
 
 namespace glint {
 
-bool pipeline_stages(GLuint (&stage)[3]) {
+bool pipeline_stages(GLuint (&stage)[kGlStages]) {
     const GlPipeline* p = find(ctx().bound_pipeline);
-    for (uint32_t s = 0; p && s < 3; ++s) stage[s] = p->stage[s];
+    for (uint32_t s = 0; p && s < kGlStages; ++s) stage[s] = p->stage[s];
     return p != nullptr;
 }
 
@@ -106,9 +107,9 @@ void glUseProgramStages(GLuint pipeline, GLbitfield stages, GLuint program) {
     if (bound && g.xfb.recording()) return set_err(GL_INVALID_OPERATION);
     if (bound) glsl_pipeline_changed();
     const uint32_t has = program ? glsl_stages(program) : 0u;
-    for (uint32_t s = 0; s < 3; ++s)
+    for (uint32_t s = 0; s < kGlStages; ++s)
         if (stages & kStageBit[s]) take(p->stage[s], has >> s & 1u ? program : 0u);
-    if (stages & GL_COMPUTE_SHADER_BIT) take(p->compute, has & 8u ? program : 0u);
+    if (stages & GL_COMPUTE_SHADER_BIT) take(p->compute, has >> kGlStages ? program : 0u);
     p->validated = false;
 }
 

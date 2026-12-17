@@ -137,6 +137,9 @@ bool gl_timestamp(GLint64& ns); // GL_TIMESTAMP, false without GL_ARB_timer_quer
 bool glsl_buffer_reserve(uint32_t id); // GPU memory for the buffer's current size, gl_glsl.cc
 void sync_finish(); // waits until the GPU completed every command, gl_sync.cc
 
+// Shader stages of a program apart from compute, in the order of gpu::shader::glsl::LinkStage
+constexpr uint32_t kGlStages = 5;
+
 struct GlQuery {
     bool     allocated; // name in use (GenQueries or BeginQuery)
     bool     created;   // object exists: BeginQuery was called (IsQuery)
@@ -159,7 +162,7 @@ struct GlXfbObject {
     bool     active, paused, ended; // ended: after a glEndTransformFeedback
     bool     started; // a draw with a geometry shader recorded since glBeginTransformFeedback
     GLenum   mode;
-    GLuint   prog[3]; // programs it records with, referenced while active
+    GLuint   prog[kGlStages]; // programs it records with, referenced while active
     GlXfbBinding bind[abi::kPipeMaxStreamBuffers];
     uint64_t verts;   // recorded since glBeginTransformFeedback without a geometry shader
     uint64_t range_at; // vertices ahead of the ranges that draws with one append to
@@ -207,11 +210,11 @@ struct GlStorage {
     GlImageUnit  image[kMaxImageUnits];
 };
 
-// Program pipeline object (gl_sso.cc): program names per stage, 0 vertex, 1 fragment, 2 geometry
+// Program pipeline object (gl_sso.cc): program names per stage, in the order of glsl::LinkStage
 struct GlPipeline {
     bool        allocated, created; // named by glGenProgramPipelines, and used since
     bool        validated;
-    GLuint      stage[3], compute;
+    GLuint      stage[kGlStages], compute;
     GLuint      active;             // glActiveShaderProgram
     const char* log;                // why glValidateProgramPipeline failed
 };
@@ -1132,7 +1135,7 @@ bool xfb_indexed(GLenum target, GLuint index, GLint64& v);
 uint64_t xfb_count(GLenum target); // primitives counted so far for a primitive query target
 uint32_t* query_slot(GLenum target); // active query of a target, nullptr for unknown ones
 uint32_t glsl_capture_buffers();
-void glsl_programs_used(GLuint (&prog)[3]); // names in use: the program, or those of the pipeline's stages // bit per buffer the program in use records to, 0 without captured varyings
+void glsl_programs_used(GLuint (&prog)[kGlStages]); // names in use: the program, or those of the pipeline's stages // bit per buffer the program in use records to, 0 without captured varyings
 bool bind_range(GLuint first, GLsizei count, GLuint limit); // of the bind commands for several objects, gl_bind.cc
 void glsl_buffer_sync(uint32_t id); // makes the CPU copy of a buffer current after the GPU wrote to it
 
@@ -1649,7 +1652,7 @@ void glsl_shutdown();
 bool glsl_active();
 bool units_invalid(); // the program in use reads one unit through samplers of different types
 // Program pipeline objects (gl_sso.cc) and the programs in them
-bool pipeline_stages(GLuint (&stage)[3]); // of the bound pipeline object, false without one
+bool pipeline_stages(GLuint (&stage)[kGlStages]); // of the bound pipeline object, false without one
 GLuint pipeline_active();                 // its active program
 GLuint pipeline_compute();                // its compute program
 bool glsl_separable(GLuint prog);         // whether a pipeline can use the program, else sets the error
@@ -1657,7 +1660,7 @@ bool glsl_linked(GLuint prog);            // the same for an active program
 uint32_t glsl_stages(GLuint prog);        // bit per stage with an executable
 void glsl_prog_ref(GLuint prog, bool add); // a pipeline stage takes or drops it
 void glsl_pipeline_changed();             // the bound pipeline object or its stages
-const char* glsl_pipeline_invalid(const GLuint (&stage)[3]); // why the stages cannot draw
+const char* glsl_pipeline_invalid(const GLuint (&stage)[kGlStages]); // why the stages cannot draw
 // GL 2.1 enables whose state is only stored and queried (GL 2.1 table 6.x); others are GL_INVALID_ENUM
 constexpr GLenum kMiscCaps[] = {
     GL_DITHER, GL_AUTO_NORMAL, GL_COLOR_LOGIC_OP, GL_INDEX_LOGIC_OP, GL_LINE_SMOOTH, GL_LINE_STIPPLE,

@@ -102,7 +102,11 @@ bool xfb_uses_buffer(uint32_t id) {
 }
 
 bool xfb_uses_program(GLuint prog) {
-    auto uses = [=](const GlXfbObject& o) { return o.active && (o.prog[0] == prog || o.prog[1] == prog || o.prog[2] == prog); };
+    auto uses = [=](const GlXfbObject& o) {
+        for (GLuint p : o.prog)
+            if (o.active && p == prog) return true;
+        return false;
+    };
     return uses(ctx().xfb) || other_object(uses);
 }
 
@@ -307,10 +311,11 @@ void glPauseTransformFeedback() {
 void glResumeTransformFeedback() {
     if (gl_compile([] { glResumeTransformFeedback(); })) return;
     GlContext& g = ctx();
-    GLuint prog[3];
+    GLuint prog[kGlStages];
     glsl_programs_used(prog);
-    if (!g.xfb.active || !g.xfb.paused || prog[0] != g.xfb.prog[0] || prog[1] != g.xfb.prog[1] || prog[2] != g.xfb.prog[2])
-        return set_err(GL_INVALID_OPERATION);
+    bool same = g.xfb.active && g.xfb.paused;
+    for (uint32_t s = 0; s < kGlStages; ++s) same &= prog[s] == g.xfb.prog[s];
+    if (!same) return set_err(GL_INVALID_OPERATION);
     glsl_imm_flush(), flush_tris(); // not recorded
     g.xfb.paused = false;
 }

@@ -133,9 +133,12 @@ inline Type mk_struct(uint32_t s) {
 }
 inline Type err_type() { return mk(Base::kError); }
 
-// kFragOut: user-defined fragment shader output. kGeomIn: geometry shader input, an array of one element per vertex
+// kFragOut: user-defined fragment shader output. kVertIn: input of a geometry or tessellation shader, an array of one
+// element per vertex. kVertOut: the same of control shader outputs. kPatchIn, kPatchOut: of the patch
 // kBuffer: shader storage block or member of one. kShared: shared variable of a compute shader
-enum class Qual : uint8_t { kNone, kConst, kAttribute, kUniform, kVarying, kFragOut, kIn, kOut, kInout, kGeomIn, kBuffer, kShared };
+enum class Qual : uint8_t { kNone, kConst, kAttribute, kUniform, kVarying, kFragOut, kIn, kOut, kInout, kVertIn, kVertOut, kPatchIn, kPatchOut, kBuffer, kShared };
+inline bool vertex_qual(Qual q) { return q == Qual::kVertIn || q == Qual::kVertOut; }
+inline bool patch_qual(Qual q) { return q == Qual::kPatchIn || q == Qual::kPatchOut; }
 
 // Memory qualifiers of storage block members and images
 constexpr uint8_t kMemCoherent = 1, kMemVolatile = 2, kMemRestrict = 4, kMemReadOnly = 8, kMemWriteOnly = 16;
@@ -154,6 +157,7 @@ enum class Bi : uint8_t {
     kPrimitiveIdIn, kPrimitiveId, kLayer, // GLSL 1.50
     kViewport,               // GL_ARB_viewport_array
     kDrawParam,              // GL_ARB_shader_draw_parameters: uniforms listed as attributes
+    kInvocationId, kPatchVertices, kTessCoord, kTessOuter, kTessInner, // GL_ARB_tessellation_shader
     kNumGroups, kGroupSize, kGroupId, kLocalId, kGlobalId, kLocalIndex, // GL_ARB_compute_shader
 };
 
@@ -213,7 +217,7 @@ struct Symbol {
     uint16_t flags = 0;
     uint32_t value = kNone; // const pool offset: const value or uniform initializer
     int32_t max_index = -1; // highest constant array index used
-    int32_t max_vertex = -1; // highest vertex number used, of a geometry shader input
+    int32_t max_vertex = -1; // highest vertex number used, of an input or output with an element per vertex
     bool hidden = false;     // left out of a gl_PerVertex redeclaration
     uint32_t loc = kNone;   // built-in attribute location, or layout(location) of a user input / output
     uint8_t index = 0;      // layout(index) of a fragment output
@@ -278,6 +282,10 @@ struct Edge {
 } // namespace detail
 
 using namespace detail;
+
+// Inputs of the stage before, and outputs, of shader stage s
+inline Qual in_qual(Stage s) { return vertex_arrays(s) ? Qual::kVertIn : s == Stage::kVertex ? Qual::kAttribute : Qual::kVarying; }
+inline Qual out_qual(Stage s) { return s == Stage::kTessCtrl ? Qual::kVertOut : s == Stage::kFragment ? Qual::kFragOut : Qual::kVarying; }
 
 inline bool is_distance(Bi b) { return b == Bi::kClipDistance || b == Bi::kCullDistance; }
 
@@ -387,7 +395,7 @@ enum class T : uint8_t {
     kAttribute, kConst, kUniform, kVarying, kCentroid, kInvariant, kBreak, kContinue, kDo, kFor, kWhile, kIf,
     kElse, kIn, kOut, kInout, kTrue, kFalse, kDiscard, kReturn, kStruct, kVoid, kPrecision, kLowp, kMediump,
     kHighp, kTypeName, kReserved, kFlat, kSmooth, kNoPerspective, kSwitch, kCase, kDefault, kLayout,
-    kBuffer, kShared, kCoherent, kVolatile, kRestrict, kReadOnly, kWriteOnly,
+    kBuffer, kShared, kCoherent, kVolatile, kRestrict, kReadOnly, kWriteOnly, kPatch,
 };
 
 // kTokIo: 'in' / 'out' with GL_ARB_explicit_attrib_location enabled, usable as global storage qualifiers; kTokUint: integer
@@ -426,7 +434,7 @@ constexpr uint32_t kExtTexRect = 0, kExtDerivatives = 1, kExtDrawBuffers = 2, kE
                    kExtSampleShading = 19, kExt420Pack = 20, kExtConsDepth = 21, kExtAmdConsDepth = 22, kExtSeparate = 23,
                    kExtEnhanced = 24, kExtDrawParams = 25, kExtViewport = 26, kExtFragLayer = 27, kExtVsLayer = 28,
                    kExtVsViewport = 29, kExtCullDist = 30, kExtSsbo = 31, kExtCounters = 32, kExtCounterOps = 33, kExtImages = 34,
-                   kExtImageSize = 35, kExtCompute = 36, kNumExt = 37;
+                   kExtImageSize = 35, kExtCompute = 36, kExtTess = 37, kNumExt = 38;
 
 // Built-in functions
 enum class In : uint8_t {
@@ -539,7 +547,7 @@ bool lower_shader(LowerIn& in, Module& m);
 
 // The dimension of s that its highest constant index sizes: the one inside the vertex or block array, else the outermost
 inline uint32_t sized_dim(const Shader& sh, const Symbol& s) {
-    return s.io_block != kNone ? sh.io_blocks[s.io_block].arr.dims() : s.qual == Qual::kGeomIn ? 1 : 0;
+    return s.io_block != kNone ? sh.io_blocks[s.io_block].arr.dims() : vertex_qual(s.qual) ? 1 : 0;
 }
 
 // Dimension an index applied to node base selects in: the indices between base and the variable under it; kNone
