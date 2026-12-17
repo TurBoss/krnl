@@ -8,7 +8,7 @@ trap 'rm -rf "$tmp"' EXIT
 drv=gpu/drivers/amd-rdna
 "${CXX:-g++}" -std=c++20 -O2 -Wall -Wextra -Werror -Iinclude -Iuser -Igpu \
     "$drv"/rdna_cg.cc gpu/core/shader/ir.cc "$drv"/test/vertex_test.cc -o "$tmp/test"
-python3 - "$tmp/test" "$drv/test" <<'PY'
+python3 -B - "$tmp/test" "$drv/test" <<'PY'
 import os
 import re
 import shutil

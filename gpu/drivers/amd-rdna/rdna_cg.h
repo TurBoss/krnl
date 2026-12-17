@@ -15,9 +15,11 @@ constexpr uint32_t wave32_vgpr_alloc(Isa isa, uint32_t count) {
     return (count + granule - 1) & ~(granule - 1);
 }
 
-// GFX10.x raw byte addressing, XYZW, BUF_FMT_32_UINT, RESOURCE_LEVEL,
-// OOB_SELECT_RAW. A zero descriptor denotes an unbound resource.
-constexpr uint32_t kRawBufferControl = 0xfacu | (20u << 12) | (1u << 24) | (3u << 28);
+// Raw byte addressing, XYZW, BUF_FMT_32_UINT, OOB_SELECT_RAW, and on GFX10.x
+// RESOURCE_LEVEL, a reserved bit on GFX11. A zero descriptor denotes an unbound resource.
+constexpr uint32_t raw_buffer_control(Isa isa) {
+    return 0xfacu | (20u << 12) | (isa == Isa::kGfx11 ? 0 : 1u << 24) | (3u << 28);
+}
 
 struct ComputeShader {
     gpu::Vec<uint32_t> code;

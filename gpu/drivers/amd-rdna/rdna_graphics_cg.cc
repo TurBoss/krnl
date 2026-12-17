@@ -87,8 +87,7 @@ bool vertex_descriptor(uint64_t mc, uint32_t vertex_count, uint32_t out[4]) {
     out[0] = static_cast<uint32_t>(mc);
     out[1] = static_cast<uint32_t>(mc >> 32);
     out[2] = vertex_count * kVertexBytes;
-    // XYZW, BUF_FMT_32_UINT, RESOURCE_LEVEL, OOB_SELECT_RAW.
-    out[3] = kRawBufferControl;
+    out[3] = raw_buffer_control(Isa::kGfx103); // graphics is GFX10.x only
     return true;
 }
 

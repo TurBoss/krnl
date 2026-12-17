@@ -6,15 +6,19 @@
 #include "drivers/amd-rdna/rdna_queue.h"
 #include "drivers/amd-rdna/rdna_gfx_ring.h"
 #include "drivers/amd-rdna/rdna_graphics_cg.h"
+#include "drivers/amd-rdna/rdna_regs.h"
+#include "drivers/amd-rdna/rdna_discovery.h"
+#include "drivers/amd-rdna/rdna_fw.h"
+#include "drivers/amd-rdna/rdna_smu.h"
 #include "drivers/common/gpu_util.h"
 #include "drivers/fb_drv.h"
 
 namespace fb::rdna {
 
-inline void raw_buffer(uint8_t* dst, uint64_t address, uint32_t bytes) {
+inline void raw_buffer(Isa isa, uint8_t* dst, uint64_t address, uint32_t bytes) {
     abi::wr_le64(dst, address);
     abi::wr_le32(dst + 8, bytes & ~3u);
-    abi::wr_le32(dst + 12, kRawBufferControl);
+    abi::wr_le32(dst + 12, raw_buffer_control(isa));
 }
 
 struct Device {
@@ -35,6 +39,11 @@ struct Device {
     uint32_t arena = 0, psp_status = 0;
     abi::IoRing* ring = nullptr;
     Isa isa = Isa::kGfx103;
+    Regs regs = gc103_regs();
+    Discovery ip;
+    CpStarts cp_starts;
+    SmuState smu;
+    bool gc_on = true; // GC 11 registers are readable once the RLC autoload completed
     uintptr_t mmio = 0, vram = 0, doorbell = 0;
     uint64_t mc = 0, physical = 0;
     uint32_t bytes = 0, doorbell_bytes = 0, floor = 0;
@@ -51,18 +60,28 @@ struct Device {
     bool wait(uint32_t dw, uint32_t mask, uint32_t value, uint32_t timeout_us) const;
     void delay(uint32_t us) const;
 
+    // VRAM beyond the CPU-visible BAR through MM_INDEX/MM_INDEX_HI/MM_DATA.
+    void vram_read(uint64_t offset, uint8_t* out, uint32_t bytes) const {
+        for (uint32_t i = 0; i + 4 <= bytes; i += 4) {
+            const uint64_t at = offset + i;
+            write(0, static_cast<uint32_t>(at) | 0x80000000u);
+            write(6, static_cast<uint32_t>(at >> 31));
+            abi::wr_le32(out + i, read(1));
+        }
+    }
+
+    // HDP 6.0 has no read cache to invalidate.
     void invalidate() const {
-        constexpr uint32_t kInvalidate = 0xf20 + 0xd1; // HDP_READ_CACHE_INVALIDATE
-        write(kInvalidate, 1);
-        (void)read(kInvalidate);
+        if (!regs.hdp_invalidate) return;
+        write(regs.hdp_invalidate, 1);
+        (void)read(regs.hdp_invalidate);
     }
 
     void flush() const {
         // Drain WC stores, then wait for NBIO's HDP memory flush (PF register, not the remapped alias).
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
-        constexpr uint32_t kFlush = 0xd20 + 0xf7;
-        write(kFlush, 0);
-        (void)read(kFlush);
+        write(regs.hdp_flush, 0);
+        (void)read(regs.hdp_flush);
     }
 
     // Downwards from the visible aperture, never into scanout or the firmware carve-out.
