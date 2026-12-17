@@ -21,11 +21,12 @@ static_assert(P::kMaxVertexBuffers <= kEdgeVb);
 constexpr uint32_t kSlotBytes = 16;   // constant attribute bytes per location
 constexpr uint32_t kClInvocations = 0x2338, kSoPrimsWritten = 0x2288;
 
-// Threads and URB of a GT (Mesa intel_device_info.c); the entries have units of 128 bytes
+// Threads and URB of a GT (PRM volume 1 part 1, 3.2.1.1; volume 2 part 1, 1.4.7, 3DSTATE_VS, GS and WM; volume 4 part 2, 2.1).
+// With RenderingEnabled the GS has at most 28 threads.
 struct Limits {
     uint32_t vs_threads, gs_threads, wm_threads, urb_kb, entries;
 };
-constexpr Limits kLimits[2] = {{24, 21, 40, 32, 256}, {60, 60, 80, 64, 256}};
+constexpr Limits kLimits[2] = {{24, 21, 40, 32, 256}, {60, 28, 80, 64, 256}};
 const Limits& limits(const Device& d) { return kLimits[d.chip->gt - 1]; }
 
 // Writes after the pipeline go to addr, relative to the batch when local.
