@@ -39,6 +39,10 @@ void status_hook(FbDev* self, gpu::Vec<char>& out) {
     add(out, " gt_request_mhz=", d.power.clock * kStepMhz);
     add(out, " rc6=", d.power.rc6 ? 1u : 0u);
     add(out, " rc6_ms=", uint64_t{d.rd(reg::kRc6Time)} * 128 / 100000);
+    const uint32_t plane = d.disp.pipe;
+    add(out, " plane_tiled=", d.rd(plane + reg::kDspCntr) & reg::kDspTiled ? 1u : 0u);
+    add(out, " plane_stride=", d.rd(plane + reg::kDspStride));
+    add(out, " plane_offset=", uint64_t{d.rd(plane + reg::kDspSurfLive) - d.pool});
     if (d.disp.self_refresh) add(out, " self_refresh=1 underrun=", underrun_seen(d) ? 1u : 0u);
 }
 

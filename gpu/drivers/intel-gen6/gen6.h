@@ -80,6 +80,13 @@ struct Engine {
     uint32_t work = 0;            // GpuWork::count
 };
 
+// A register that shows X tiles at a pool offset as linear rows in the aperture
+struct Fence {
+    uint64_t off = 0, bytes = 0; // no bytes: free
+    uint32_t pitch = 0;
+    uint64_t last_use = 0;
+};
+
 struct Power {
     uint32_t rp0 = 0, rpn = 0;            // fastest and slowest clock in steps of 50 MHz
     uint32_t clock = 0;                   // as requested
@@ -97,6 +104,8 @@ struct Display {
     uint32_t cursor = 0;                  // pool offset of the cursor image
     uint32_t hot_x = 0, hot_y = 0;
     bool     cursor_on = false;
+    uint32_t stride = 0;                  // of the surface on the screen
+    bool     tiled = false;               // it has X tiles
     bool     self_refresh = false;        // the LP watermarks are on
     bool     underrun = false;            // the FIFO ran empty since then
 };
@@ -120,6 +129,11 @@ struct Device : FbDev, intel::Io {
     uint64_t shown = 0;                   // pool offset of the surface on the screen
     Mem readback;
     bool overlap = false;                 // the blitter orders overlapping copies itself
+    bool overlap_x = false;               // also within X tiles
+    bool tiles_x = false;                 // blitter and fences agree about X tiles
+    gpu::Vec<Fence> fences;
+    uint64_t fence_use = 0;
+    void (*pipe_vram_free)(FbDev*, uint64_t, uint64_t) = nullptr; // the render code's part of hw_vram_free
     bool blt_tiled = false;               // its copies from and to Y tiles passed their self-test
     mutable uint32_t fifo_free = 0;       // GT register writes until the queue has to be looked at again
     char info[256]{};
@@ -241,6 +255,16 @@ bool rcs_park(Device& d); // before the GT may sleep; false: it must not
 
 // blt.cc
 bool blt_init(Device& d);
+bool color_2d_hook(FbDev* self, const ColorOp& op);
+
+// tiles.cc
+inline constexpr uint32_t kTilesX = 1; // ColorSurf::tiling
+inline constexpr uint32_t kTileX = 512, kTileXRows = 8; // bytes wide
+uint32_t fence_count(const Device& d);
+void fences_clear(Device& d);
+void fences_drop(Device& d, uint64_t off, uint64_t bytes);
+bool fence_take(Device& d, uint64_t off, uint64_t bytes, uint32_t pitch); // until others need its register
+void color_hooks(Device& d);
 
 // display.cc
 bool snb_display_init(Device& d, uint32_t fb);
@@ -249,5 +273,6 @@ bool display_take(Device& d, uint32_t fb);
 bool display_used(const Device& d, gpu::Vec<GttRange>& used);
 bool display_make_linear(Device& d, uint32_t fb);
 bool display_init(Device& d);
+bool color_show_hook(FbDev* self, const ColorSurf& s, bool vsync);
 
 } // namespace fb::gen6
