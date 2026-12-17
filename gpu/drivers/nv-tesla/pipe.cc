@@ -877,25 +877,26 @@ bool draw_ok(Device& d, const P::State& st, const P::Draw& dr) {
     for (uint32_t s = 0; s < kDrvStages; ++s) {
         if (!progs[s]) continue;
         const G80Program& p = progs[s]->p;
-        for (uint32_t u = 0; u < 32; ++u) {
+        for (uint32_t m = p.tex_mask; m; m &= m - 1) {
+            const auto u = static_cast<uint32_t>(__builtin_ctz(m));
             uint32_t level, levels;
             bool copy;
-            if (!(p.tex_mask >> u & 1)) continue;
             P::TexBinding g;
             const P::TexBinding& tb = unit_binding(st, *progs[s], s, u, g);
             if (!tb.bound()) return no(d, "unbound texture unit", u);
             if (!tex_ok(d, tb, level, levels, copy, p.level_mask >> u & 1)) return false;
         }
-        for (uint32_t b = 0; b < kG80GfxSbufs; ++b) {
+        for (uint32_t m = p.gmem_mask & ((1u << kG80GfxSbufs) - 1); m; m &= m - 1) {
+            const auto b = static_cast<uint32_t>(__builtin_ctz(m));
             uint32_t level, levels;
             bool copy;
             P::TexBinding tb;
-            if (!(p.gmem_mask >> b & 1)) continue;
             if (!sbuf_tex(st, s, b, tb)) return no(d, "unbound storage buffer", b);
             if (!tex_ok(d, tb, level, levels, copy)) return false;
         }
-        for (uint32_t b = 1; b < 32; ++b) {
-            if (!(p.cbuf_mask >> b & 1) || b == progs[s]->lodq_cb) continue;
+        for (uint32_t m = p.cbuf_mask & ~1u; m; m &= m - 1) {
+            const auto b = static_cast<uint32_t>(__builtin_ctz(m));
+            if (b == progs[s]->lodq_cb) continue;
             if (b >= kCbSlots || b - 1 >= P::kMaxCbufs) return no(d, "constant buffer slot", b);
             const P::CBuf& cb = st.cb[kPipeStage[s]][b - 1];
             if (cb.mem.size) { // a buffer object is bound in place (Mesa nv50_constbufs_validate), 256-byte aligned
@@ -1887,29 +1888,31 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
         return no(d, "program larger than its code window");
 
     // Copies of sampled surfaces go back to their BOs; texture entries may wait on fences.
+    // The loops over units and slots visit the set bits of their masks only
     for (uint32_t s = 0; s < kDrvStages; ++s)
-        for (uint32_t u = 0; u < kG80UnitBinds && progs[s]; ++u)
-            if (progs[s]->p.tex_mask >> u & 1) {
-                const P::Texture& t = st.tex[kPipeStage[s]][src_unit(*progs[s], u)].tex;
-                resolve(d, d.scanout_vram + t.mem.vram, t.mem.size);
-            }
-    uint32_t tic[kDrvStages][kG80UnitBinds]{}, tex_mask[kDrvStages]{};
+        for (uint32_t m = progs[s] ? progs[s]->p.tex_mask : 0u; m; m &= m - 1) {
+            const P::Texture& t = st.tex[kPipeStage[s]][src_unit(*progs[s], static_cast<uint32_t>(__builtin_ctz(m)))].tex;
+            resolve(d, d.scanout_vram + t.mem.vram, t.mem.size);
+        }
+    uint32_t tic[kDrvStages][kG80UnitBinds], tex_mask[kDrvStages]{};
     bool tex_written = false;
     for (uint32_t s = 0; s < kDrvStages; ++s)
-        for (uint32_t u = 0; u < kG80UnitBinds && progs[s]; ++u) {
+        for (uint32_t m = progs[s] ? progs[s]->p.tex_mask : 0u; m; m &= m - 1) {
+            const auto u = static_cast<uint32_t>(__builtin_ctz(m));
             uint32_t level, levels;
             bool copy;
             P::TexBinding g;
             const P::TexBinding& tb = unit_binding(st, *progs[s], s, u, g);
-            if (!(progs[s]->p.tex_mask >> u & 1) || !tex_ok(d, tb, level, levels, copy, progs[s]->p.level_mask >> u & 1)) continue;
+            if (!tex_ok(d, tb, level, levels, copy, progs[s]->p.level_mask >> u & 1)) continue;
             if (!tex_entry(d, s, g80_unit_tic(u), tb, level, copy ? levels : 0, tex_written, tic[s][u])) return false;
             tex_mask[s] |= 1u << u;
         }
-    uint32_t sbtic[kDrvStages][kG80GfxSbufs]{}, sb_mask[kDrvStages]{};
+    uint32_t sbtic[kDrvStages][kG80GfxSbufs], sb_mask[kDrvStages]{};
     for (uint32_t s = 0; s < kDrvStages; ++s)
-        for (uint32_t b = 0; b < kG80GfxSbufs && progs[s]; ++b) {
+        for (uint32_t m = progs[s] ? progs[s]->p.gmem_mask & ((1u << kG80GfxSbufs) - 1) : 0u; m; m &= m - 1) {
+            const auto b = static_cast<uint32_t>(__builtin_ctz(m));
             P::TexBinding tb;
-            if (!(progs[s]->p.gmem_mask >> b & 1) || !sbuf_tex(st, s, b, tb)) continue;
+            if (!sbuf_tex(st, s, b, tb)) continue;
             if (!tex_entry(d, s, kG80SbufTic + b, tb, 0, 0, tex_written, sbtic[s][b])) return false;
             sb_mask[s] |= 1u << b;
         }
@@ -1988,19 +1991,21 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
             pb.mthd(k3d, mTexCacheCtl, 0x20); // texels may have been rendered or uploaded since the last draw
         }
         for (uint32_t s = 0; s < kDrvStages; ++s)
-            for (uint32_t u = 0; u < kG80UnitBinds; ++u)
-                if (tex_mask[s] >> u & 1) {
-                    if (u < kHwUnits) pb.mthd(k3d, mBindTsc + kHwStage[s] * 8, tic[s][u] << 12 | u << 4 | 1);
-                    pb.mthd(k3d, mBindTic + kHwStage[s] * 8, tic[s][u] << 9 | g80_unit_tic(u) << 1 | 1);
-                }
+            for (uint32_t m = tex_mask[s]; m; m &= m - 1) {
+                const auto u = static_cast<uint32_t>(__builtin_ctz(m));
+                if (u < kHwUnits) pb.mthd(k3d, mBindTsc + kHwStage[s] * 8, tic[s][u] << 12 | u << 4 | 1);
+                pb.mthd(k3d, mBindTic + kHwStage[s] * 8, tic[s][u] << 9 | g80_unit_tic(u) << 1 | 1);
+            }
         for (uint32_t s = 0; s < kDrvStages; ++s) {
             const uint32_t fetch = tex_mask[s] >> kHwUnits;
             // fetch bindings and storage buffers name TSC 0: bound to one of their entries when unit 0 is unused
             if ((fetch || sb_mask[s]) && !(tex_mask[s] & 1))
                 pb.mthd(k3d, mBindTsc + kHwStage[s] * 8,
                         (fetch ? tic[s][kHwUnits + __builtin_ctz(fetch)] : sbtic[s][__builtin_ctz(sb_mask[s])]) << 12 | 1);
-            for (uint32_t b = 0; b < kG80GfxSbufs; ++b)
-                if (sb_mask[s] >> b & 1) pb.mthd(k3d, mBindTic + kHwStage[s] * 8, sbtic[s][b] << 9 | (kG80SbufTic + b) << 1 | 1);
+            for (uint32_t m = sb_mask[s]; m; m &= m - 1) {
+                const auto b = static_cast<uint32_t>(__builtin_ctz(m));
+                pb.mthd(k3d, mBindTic + kHwStage[s] * 8, sbtic[s][b] << 9 | (kG80SbufTic + b) << 1 | 1);
+            }
         }
         if (!emit_vertex(d, pb, st, *progs[0])) return false;
         if (c.mem_dirty) pb.mthd(k3d, mVtxArrayFlush, 0);
@@ -2054,16 +2059,14 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
     for (const Prog* pr : progs)
         if (pr) const_cast<Prog*>(pr)->last_use = seq;
     for (uint32_t s = 0; s < kDrvStages; ++s)
-        for (uint32_t u = 0; u < kG80UnitBinds; ++u)
-            if (tex_mask[s] >> u & 1) c.tex_seq[tic[s][u] - kTexAccel] = seq;
+        for (uint32_t m = tex_mask[s]; m; m &= m - 1) c.tex_seq[tic[s][__builtin_ctz(m)] - kTexAccel] = seq;
     mark_used(d, t);
     busy_prune(d);
     for (uint32_t s = 0; s < kDrvStages; ++s)
-        for (uint32_t u = 0; u < kG80UnitBinds; ++u)
-            if (tex_mask[s] >> u & 1) {
-                const P::Texture& t = st.tex[kPipeStage[s]][src_unit(*progs[s], u)].tex;
-                busy_add(d, d.scanout_vram + t.mem.vram, t.mem.size, false);
-            }
+        for (uint32_t m = tex_mask[s]; m; m &= m - 1) {
+            const P::Texture& t = st.tex[kPipeStage[s]][src_unit(*progs[s], static_cast<uint32_t>(__builtin_ctz(m)))].tex;
+            busy_add(d, d.scanout_vram + t.mem.vram, t.mem.size, false);
+        }
     // Only the fetched bytes stay busy, so later writes behind them in a streaming buffer take the BAR1 path.
     uint32_t slots = 0;
     for (uint32_t i = 0; i < st.nattrib; ++i)
@@ -2075,15 +2078,15 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
         if (bytes) busy_add(d, d.scanout_vram + st.vb[slot].mem.vram + off, bytes, false);
     }
     for (uint32_t s = 0; s < kDrvStages; ++s)
-        for (uint32_t b = 1; b < kCbSlots && progs[s]; ++b) {
+        for (uint32_t m = progs[s] ? progs[s]->p.cbuf_mask & ((1u << kCbSlots) - 2) : 0u; m; m &= m - 1) {
+            const auto b = static_cast<uint32_t>(__builtin_ctz(m));
             const P::CBuf& cb = st.cb[kPipeStage[s]][b - 1];
-            if ((progs[s]->p.cbuf_mask >> b & 1) && b != progs[s]->lodq_cb && cb.mem.size)
-                busy_add(d, d.scanout_vram + cb.mem.vram, cb.mem.size, false);
+            if (b != progs[s]->lodq_cb && cb.mem.size) busy_add(d, d.scanout_vram + cb.mem.vram, cb.mem.size, false);
         }
     for (uint32_t s = 0; s < kDrvStages; ++s)
-        for (uint32_t b = 0; b < kG80GfxSbufs && progs[s]; ++b) {
-            const P::Mem& m = st.gfx_sbuf[kPipeStage[s]][b];
-            if ((progs[s]->p.gmem_mask >> b & 1) && m.size) busy_add(d, d.scanout_vram + m.vram, m.size, false);
+        for (uint32_t m = progs[s] ? progs[s]->p.gmem_mask & ((1u << kG80GfxSbufs) - 1) : 0u; m; m &= m - 1) {
+            const P::Mem& sb = st.gfx_sbuf[kPipeStage[s]][__builtin_ctz(m)];
+            if (sb.size) busy_add(d, d.scanout_vram + sb.vram, sb.size, false);
         }
     for (uint32_t b = 0; b < st.so.nbuf; ++b) busy_add(d, d.scanout_vram + st.so.buf[b].mem.vram, st.so.buf[b].mem.size, true);
     if (dr.indexed) {
