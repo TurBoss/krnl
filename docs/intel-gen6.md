@@ -209,8 +209,9 @@ per command. Larger payloads corrupted terminal text on HD 3000. Wider rows use 
     behind the entries of the hull shader. A batch that draws patches clears it with `MI_URB_CLEAR` behind a pipeline flush, each
     patch leaves its semaphore at 0.
   - Hull shader entries are limited to 128 (GT1: 64), those of the domain shader to 10 up to 960 (GT1: 384), in multiples of 8 below
-    9 rows. Where the stages want more than there is, each gets its minimum and a share of the rest. The largest patch and
-    the largest output of a geometry shader that the limits allow fit together on every GT.
+    9 rows. Where the stages want more than there is, each gets its minimum and a share of the rest. Programs at all announced
+    limits at once need entries of 10, 305, 10 and 409 rows (VS, HS, DS, GS), which just fit on GT1. Larger ones together would
+    be refused (`UrbSplit::fits`).
 - Compute shaders run through the media pipeline (`render_compute.cc`): `MEDIA_VFE_STATE`, push constants by `MEDIA_CURBE_LOAD`,
   `GPGPU_WALKER`, shared memory in an L3 partition. Images are raw buffers (`HwCaps::raw_images`), the program packs and unpacks
   the texels: typed reads do not have all formats. The PRM (3D-Media-GPGPU Engine, p. 213) has two lists with the same title and an
