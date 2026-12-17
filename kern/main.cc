@@ -814,10 +814,13 @@ uint32_t pci_decode_bits(const PciDevice& d) {
     return bits;
 }
 
+// The bus master bit of a bridge lets the devices below it reach memory.
+bool pci_is_bridge(const PciDevice& d) { return d.cls == abi::kPciClassBridge; }
+
 // The memory of a released device goes back to the system, so it must not master the bus any more.
 void pci_stop_dma(PciDevice& d) {
     d.dma_on = false;
-    if (!g_hal || !g_hal->pci_read32 || !g_hal->pci_write32) return;
+    if (pci_is_bridge(d) || !g_hal || !g_hal->pci_read32 || !g_hal->pci_write32) return;
     const uint32_t cmd = g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand) & 0xFFFFu;
     if (!(cmd & abi::kPciCmdBusMaster)) return;
     d.cmd = static_cast<uint16_t>(cmd & ~abi::kPciCmdBusMaster);
@@ -830,7 +833,7 @@ void pci_stop_dma(PciDevice& d) {
 uint32_t pci_command_for_driver(const PciDevice& d, uint32_t cmd) {
     const bool usb = d.cls == abi::kPciClassSerial && d.sub == 0x03u;
     if (d.cls == abi::kPciClassDisplay) cmd |= abi::kPciCmdBusMaster;
-    else if (!d.dma_on && !usb) cmd &= ~uint32_t{abi::kPciCmdBusMaster};
+    else if (!d.dma_on && !usb && !pci_is_bridge(d)) cmd &= ~uint32_t{abi::kPciCmdBusMaster};
     return cmd | pci_decode_bits(d);
 }
 
