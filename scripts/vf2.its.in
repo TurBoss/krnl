@@ -16,6 +16,14 @@
 			load = <@LOAD@>;
 			entry = <@ENTRY@>;
 		};
+		fdt-1 {
+			description = "VisionFive 2 device tree";
+			data = /incbin/("@FDT@");
+			type = "flat_dt";
+			arch = "riscv";
+			compression = "none";
+			load = <@FDT_LOAD@>;
+		};
 	};
 
 	configurations {
@@ -23,6 +31,7 @@
 		conf-1 {
 			description = "krnl on VisionFive 2";
 			kernel = "kernel-1";
+			fdt = "fdt-1";
 		};
 	};
 };

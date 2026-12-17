@@ -4,8 +4,7 @@ Copyright (C) 2026 René Rebe <rene@exactco.de>
 SPDX-License-Identifier: GPL-2.0-only
 
 `hal/riscv64/visionfive2/` is the first board port beyond QEMU `virt`. It brings up the
-microkernel, user space, SMP and the real-time scheduler on the 4× SiFive U74 cores and
-has not been run on a board yet.
+microkernel, user space, SMP and the real-time scheduler on the 4× SiFive U74 cores.
 
 ## Hardware
 
@@ -28,27 +27,37 @@ Outputs:
 
 - `build/riscv64-visionfive2/krnl.elf` — linked at `0x48000000`
 - `build/riscv64-visionfive2/krnl.bin` — flat kernel image
-- `build/riscv64-visionfive2/vf2.itb` — U-Boot FIT image (`load`/`entry` `0x48000000`), built by
-  `scripts/mkfit.py` from `scripts/vf2.its.in` with `dtc`
+- `build/riscv64-visionfive2/visionfive2.dtb` — board device tree, built with `dtc` from the
+  vendored mainline JH7110 sources in `hal/riscv64/visionfive2/dts/` (the wrapper sets the
+  memory node to the 8 GiB VisionFive 2; adjust it for 2/4 GiB boards)
+- `build/riscv64-visionfive2/vf2.itb` — U-Boot FIT image with kernel (`load`/`entry`
+  `0x48000000`) and FDT (`load` `0x46000000`), built by `scripts/mkfit.py` from
+  `scripts/vf2.its.in` with `dtc`
 
 `make ... run` refuses to launch QEMU for this platform and prints the image path.
 The QEMU `virt` target (`PLATFORM=qemu-virt`, the default) is unchanged.
 
 ## Booting
 
-1. Copy `vf2.itb` to the FAT partition of the boot SD card (e.g. `/boot/vf2.itb`).
-2. From U-Boot (serial console 115200 8N1):
+The stock U-Boot bootcmd looks for partition 3 (`vf2_uEnv.txt`/extlinux), so with a plain
+FAT card boot it manually. Boot mode pins (RGPIO_1, RGPIO_0): QSPI flash = 0, 0 (both jumpers
+installed/on), SDIO 3.0 = 0, 1, eMMC = 1, 0, UART = 1, 1. Use QSPI flash mode.
+
+1. Copy `vf2.itb` to the FAT partition of the microSD card (root of the partition).
+2. From the stock U-Boot prompt (serial console 115200 8N1):
 
 ```
-fatload mmc 0:1 0x84000000 vf2.itb
+mmc list
+fatload mmc 1:1 0x84000000 vf2.itb
 bootm 0x84000000
 ```
 
-`bootm` loads the kernel to `load` (`0x48000000`) and enters it in S-mode with `a0` = boot
-hart id and `a1` = U-Boot's device tree, as `start.S` expects. OpenSBI stays resident in the
-low DRAM; the HAL reserves everything from `0x40000000` through the aligned kernel end plus
-the DTB and any `/reserved-memory` nodes, so only the remaining RAM reaches the page
-allocator.
+Stock U-Boot numbers the SD card as `mmc 1` (`sdio1@16020000: 1 (SD)`) and eMMC as `mmc 0`;
+`mmc list` shows which is current. `bootm` loads the kernel to `0x48000000` and the FDT to
+`0x46000000`, then enters the kernel in S-mode with `a0` = boot hart id and `a1` = FDT
+address, as `start.S` expects. OpenSBI stays resident in the low DRAM; the HAL reserves
+everything from `0x40000000` through the aligned kernel end plus the DTB and any
+`/reserved-memory` nodes, so only the remaining RAM reaches the page allocator.
 
 ## What the HAL does
 

@@ -409,6 +409,11 @@ $(TARGET): $(HAL_OBJS) $(KERN_LIB) $(HAL_DIR)/linker.ld
 
 ifeq ($(PLATFORM),visionfive2)
 FIT_LOAD_ADDR ?= 0x48000000
+FIT_FDT_LOAD_ADDR ?= 0x46000000
+VF2_DTS_DIR := hal/riscv64/visionfive2/dts
+VF2_DTS := $(VF2_DTS_DIR)/visionfive2.dts
+VF2_DTB := $(BUILD_DIR)/visionfive2.dtb
+VF2_DTS_DEPS := $(shell find $(VF2_DTS_DIR) -type f)
 
 all: $(BUILD_DIR)/vf2.itb
 
@@ -419,9 +424,14 @@ $(BUILD_DIR)/krnl.bin: $(TARGET)
 	@mkdir -p $(dir $@)
 	llvm-objcopy -O binary $< $@
 
-$(BUILD_DIR)/vf2.itb: $(BUILD_DIR)/krnl.bin scripts/mkfit.py scripts/vf2.its.in
+$(VF2_DTB): $(VF2_DTS) $(VF2_DTS_DEPS)
 	@mkdir -p $(dir $@)
-	python3 scripts/mkfit.py $(BUILD_DIR)/krnl.bin $(FIT_LOAD_ADDR) $@ $(BUILD_DIR)/vf2.its
+	clang -E -nostdinc -undef -x assembler-with-cpp -I$(VF2_DTS_DIR) -I$(VF2_DTS_DIR)/include $(VF2_DTS) -o $(BUILD_DIR)/visionfive2.dts
+	dtc -I dts -O dtb -o $@ $(BUILD_DIR)/visionfive2.dts
+
+$(BUILD_DIR)/vf2.itb: $(BUILD_DIR)/krnl.bin $(VF2_DTB) scripts/mkfit.py scripts/vf2.its.in
+	@mkdir -p $(dir $@)
+	FIT_FDT_LOAD_ADDR=$(FIT_FDT_LOAD_ADDR) python3 scripts/mkfit.py $(BUILD_DIR)/krnl.bin $(FIT_LOAD_ADDR) $(VF2_DTB) $@ $(BUILD_DIR)/vf2.its
 endif
 
 ifeq ($(ARCH),x86)

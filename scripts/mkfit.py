@@ -21,15 +21,19 @@ def parse_addr(text: str) -> int:
 
 
 def main() -> None:
-    if len(sys.argv) not in (4, 5):
-        sys.exit(f"usage: {sys.argv[0]} <kernel.bin> <load_addr> <out.itb> [out.its]")
+    if len(sys.argv) not in (5, 6):
+        sys.exit(f"usage: {sys.argv[0]} <kernel.bin> <load_addr> <fdt.dtb> <out.itb> [out.its]")
     kernel_path = os.path.abspath(sys.argv[1])
     load_addr = parse_addr(sys.argv[2])
-    out_path = sys.argv[3]
-    its_path = sys.argv[4] if len(sys.argv) == 5 else None
+    fdt_load = parse_addr(os.environ.get("FIT_FDT_LOAD_ADDR", "0x46000000"))
+    fdt_path = os.path.abspath(sys.argv[3])
+    out_path = sys.argv[4]
+    its_path = sys.argv[5] if len(sys.argv) == 6 else None
 
     if not os.path.isfile(kernel_path):
         sys.exit(f"kernel binary not found: {kernel_path}")
+    if not os.path.isfile(fdt_path):
+        sys.exit(f"device tree not found: {fdt_path}")
 
     try:
         with open(TEMPLATE, "r", encoding="utf-8") as f:
@@ -38,9 +42,12 @@ def main() -> None:
         sys.exit(f"cannot read template {TEMPLATE}: {e}")
 
     addr = f"0x{load_addr:x}"
+    fdt_addr = f"0x{fdt_load:x}"
     its = its.replace("@KERNEL@", kernel_path)
     its = its.replace("@LOAD@", addr)
     its = its.replace("@ENTRY@", addr)
+    its = its.replace("@FDT@", fdt_path)
+    its = its.replace("@FDT_LOAD@", fdt_addr)
 
     temp_its = None
     if its_path is None:
@@ -67,7 +74,7 @@ def main() -> None:
                 pass
 
     size = os.path.getsize(out_path)
-    print(f"FIT image: {out_path} ({size} bytes, load/entry {addr})")
+    print(f"FIT image: {out_path} ({size} bytes, load/entry {addr}, fdt {fdt_load:#x})")
 
 
 if __name__ == "__main__":
