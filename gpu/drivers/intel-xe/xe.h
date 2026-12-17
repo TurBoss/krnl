@@ -75,6 +75,7 @@ struct Device {
     Engine* rcs = nullptr;
     Render* r3d = nullptr;  // RCS 3D pipeline state (pipe hooks)
     Mem scanout;          // driver-owned framebuffer pool behind FbDev::pixels
+    SysMem cpu_rows;      // linear rows of a tiled colour buffer for the CPU, grown on demand
     SysMem readback;      // blitter target of pixel reads, allocated on first use
     Mem scratch;          // zeroed page behind every unused GGTT entry
     gpu::RangeHeap sys_heap;   // PPGTT addresses [kSysVa, kSysVa + kSysVaBytes)
@@ -168,6 +169,7 @@ bool display_connected(const Device& d); // a monitor shows the framebuffer
 // blt.cc
 bool blt_init(Device& d);
 void blt_hook(Device& d);
+void color_hooks(Device& d); // tiles.cc, after render_hook
 bool blt_wait_idle(Device& d);
 
 // engine.cc: gpu-srv's buffers in system memory
