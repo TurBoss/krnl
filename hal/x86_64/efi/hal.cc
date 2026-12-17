@@ -1685,6 +1685,8 @@ void take_boot_services_memory() {
     if (!g_boot_efi || !hal::cmdline_has(g_cmdline, "efi=take")) return;
     if (!g_lapic.active() || g_unreachable_cpus != 0 || g_vtd_unreachable != 0 || !stop_firmware_dma()) return;
     init_secondary_cpus();
+    hal::acpi_each_table(g_acpi.rsdp, g_kernel_identity_limit, keep_boot_services_range);
+    if (g_gop_fb_phys != 0) keep_boot_services_range(g_gop_fb_phys, uint64_t{g_gop_fb_pitch} * g_gop_fb_h);
     g_boot_services_taken = true;
     const PageFmt fmt{g_giant_pages};
     const uint64_t mapped = (g_giant_pages ? kIdentityMax : g_kernel_identity_limit) >> 30;
@@ -1710,8 +1712,6 @@ void exit_uefi_boot_services(EfiHandle image_handle, EfiSystemTable* st) {
                 g_efi_mmap_desc = desc_size;
                 g_mem.clear();
                 each_efi_ram(false, [](uint64_t base, uint64_t end) { g_mem.add(base, end - base); });
-                hal::acpi_each_table(g_acpi.rsdp, kIdentityMax, keep_boot_services_range);
-                if (g_gop_fb_phys != 0) keep_boot_services_range(g_gop_fb_phys, uint64_t{g_gop_fb_pitch} * g_gop_fb_h);
                 return;
             }
         }

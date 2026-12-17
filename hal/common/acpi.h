@@ -511,16 +511,16 @@ inline uint64_t acpi_find_rsdp_bios() {
     return 0;
 }
 
-// Calls f(address, length) for the RSDP and every table it leads to.
+// Calls f(address, length) for the RSDP and every table it leads to. Those beyond max_phys are not read.
 template <typename F>
 void acpi_each_table(uint64_t rsdp_pa, uint64_t max_phys, F&& f) {
     const auto at = [](uint64_t pa) { return reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(pa)); };
     const auto table = [&](uint64_t pa) -> uint32_t {
-        if (pa == 0 || pa >= max_phys || max_phys - pa < 36u) return 0;
-        const uint32_t len = acpi_detail::rd32(at(pa) + 4u);
-        if (len > max_phys - pa) return 0;
-        f(pa, len);
-        return len;
+        if (pa == 0) return 0;
+        const bool near = pa < max_phys && max_phys - pa >= 36u;
+        const uint32_t len = near ? acpi_detail::rd32(at(pa) + 4u) : 36u;
+        f(pa, len > 36u ? len : 36u);
+        return near && len <= max_phys - pa ? len : 0;
     };
     if (rsdp_pa == 0 || rsdp_pa >= max_phys || max_phys - rsdp_pa < 36u) return;
     const uint8_t* rsdp = at(rsdp_pa);
