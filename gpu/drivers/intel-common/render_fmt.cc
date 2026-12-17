@@ -97,7 +97,7 @@ constexpr FmtMap kMap[] = {
     {kBc1Srgb, kNoFmt, false, true},                        // kBc1Srgb
     {kBc2Srgb, kNoFmt, false, true},                        // kBc2Srgb
     {kBc3Srgb, kNoFmt, false, true},                        // kBc3Srgb
-    {kR11G11B10Float, kNoFmt, true, true},                  // kR11G11B10Float
+    {kR11G11B10Float, kR11G11B10Float, true, true},         // kR11G11B10Float
     {kR9G9B9E5Float, kNoFmt, false, true},                  // kR9G9B9E5Float
     {kR10G10B10A2Uint, kR10G10B10A2Uint, true, false},      // kR10G10B10A2Uint
     {kBc4Unorm, kNoFmt, false, true},                       // kBc4Unorm

@@ -538,6 +538,12 @@ inline void fetch_attr(PipeFmt fmt, const uint8_t* p, uint32_t o[4]) {
         o[2] = fmath::bits(unorm_f((v >> 20) & 1023, 1023)), o[3] = fmath::bits(unorm_f(v >> 30, 3));
         return;
     }
+    if (fmt == PipeFmt::kR11G11B10Float) {
+        float v[4];
+        unpack_r11g11b10f(ld32(p), v);
+        for (uint32_t c = 0; c < 3; ++c) o[c] = fmath::bits(v[c]);
+        return;
+    }
     const uint32_t sz = fi.bytes / fi.comps;
     for (uint32_t c = 0; c < fi.comps; ++c) {
         const uint8_t* q = p + c * sz;

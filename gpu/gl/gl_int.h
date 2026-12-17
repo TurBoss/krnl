@@ -1791,7 +1791,10 @@ constexpr uint32_t kArrCoord = kArrFloats | arr_type(GL_SHORT) | arr_type(GL_INT
 constexpr uint32_t kArrAll = kArrNormal | arr_type(GL_UNSIGNED_BYTE) | arr_type(GL_UNSIGNED_SHORT) | arr_type(GL_UNSIGNED_INT);
 // GL_ARB_vertex_type_2_10_10_10_rev: four components in one word
 constexpr uint32_t kArrPacked = 1u << 31;
+// GL_ARB_vertex_type_10f_11f_11f_rev: three, only for generic attributes
+constexpr uint32_t kArrPackedFloat = 1u << 30;
 inline bool attr_packed(GLenum t) { return t == GL_INT_2_10_10_10_REV || t == GL_UNSIGNED_INT_2_10_10_10_REV; }
+inline bool attr_word(GLenum t) { return attr_packed(t) || t == GL_UNSIGNED_INT_10F_11F_11F_REV; }
 float packed_comp(uint32_t v, GLenum type, uint32_t c, bool norm);
 bool array_args(uint32_t types, GLint min_size, GLint max_size, bool bgra, GLint size, GLenum type, GLsizei stride, const void* ptr);
 void buffer_free(uint32_t id);
