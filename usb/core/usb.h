@@ -189,6 +189,7 @@ struct UsbHcd {
     uint16_t    max_ctrl = 4096;  // largest control data stage
     uint32_t    max_buf = 16384;  // largest pipe buffer
     uint32_t    irq_id = 0;     // claimed interrupt line, 0 = polled
+    bool        announces = false; // no port change goes without an interrupt
     abi::IoRing* ring = nullptr;
     UsbPipe*    pipes = nullptr;
     uint64_t    dma_limit = 0x100000000ull; // end of the memory the controller can address
@@ -207,9 +208,11 @@ struct UsbHcd {
     bool    (*port_connected)(UsbHcd* hcd, uint8_t port) = nullptr;
     // Connection change since the last call
     bool    (*port_changed)(UsbHcd* hcd, uint8_t port) = nullptr;
-    // Optional, for controllers whose interrupt announces port changes: whether one did since the last call
+    // Optional, for controllers whose interrupt can announce port changes: whether one did since the last call
     bool    (*ports_event)(UsbHcd* hcd) = nullptr;
     bool    (*port_reset)(UsbHcd* hcd, uint8_t port, UsbSpeed* out_speed) = nullptr;
+    // Optional: no root port has a device, the controller may stop until the next port_reset()
+    void    (*rest)(UsbHcd* hcd) = nullptr;
     bool    (*hub_child_attach)(UsbHcd* hcd, uint8_t hub_addr, uint8_t hub_port,
                                 uint8_t hub_nports, UsbSpeed child_speed) = nullptr;
     void    (*detach)(UsbHcd* hcd, uint8_t addr) = nullptr; // optional: forgets a removed device

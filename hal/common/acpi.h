@@ -31,7 +31,7 @@ struct AcpiInfo {
     uint32_t ecam_start_bus = 0;
     uint64_t hpet_base = 0;
     uint16_t hpet_min_tick = 0;
-    const uint8_t* madt = nullptr;    // read again by acpi_list_cpus once the caller has room for the ids
+    const uint8_t* madt = nullptr;    // read again by acpi_list_cpus and acpi_each_ioapic
     uint32_t madt_len = 0;
     const uint8_t* dmar = nullptr;    // VT-d units
     uint32_t dmar_len = 0;
@@ -460,6 +460,18 @@ inline bool scan_rsdp_range(uintptr_t start, uintptr_t end, uint64_t& rsdp_out) 
 }
 
 } // namespace acpi_detail
+
+// Calls each(address, first line) for the I/O APICs; without access to the MADT for the first one only.
+template <typename Each>
+void acpi_each_ioapic(const AcpiInfo& info, Each each) {
+    if (!info.madt && info.ioapic_base) each(static_cast<uint32_t>(info.ioapic_base), info.ioapic_gsi_base);
+    for (uint32_t off = 44u; info.madt && off + 2u <= info.madt_len;) {
+        const uint8_t* e = info.madt + off;
+        if (e[1] < 2u || off + e[1] > info.madt_len) break;
+        off += e[1];
+        if (e[0] == 1u && e[1] >= 12u) each(acpi_detail::rd32(e + 4u), acpi_detail::rd32(e + 8u));
+    }
+}
 
 // Writes the APIC ids of the enabled CPUs: boot_id first, then the others once each in firmware order.
 // ids needs room for cpu_count + 1 entries. CPUs above max_id cannot be addressed and are counted in skipped.

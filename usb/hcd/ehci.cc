@@ -21,7 +21,7 @@ constexpr uintptr_t kOpCfgFlag   = 0x40;
 constexpr uintptr_t kOpPortSc    = 0x44;
 
 constexpr uint32_t kCmdRs = 1u << 0, kCmdReset = 1u << 1, kCmdPse = 1u << 4, kCmdAse = 1u << 5, kCmdIaad = 1u << 6;
-constexpr uint32_t kStsInt = 3u << 0, kStsIaa = 1u << 5, kStsHch = 1u << 12;
+constexpr uint32_t kStsInt = 3u << 0, kStsIaa = 1u << 5, kStsHch = 1u << 12, kStsPss = 1u << 14, kStsAss = 1u << 15;
 
 constexpr uint32_t kPortConnect = 1u << 0, kPortChange = 1u << 1, kPortEnable = 1u << 2, kPortReset = 1u << 8, kPortPower = 1u << 12;
 constexpr uint32_t kPortOwner = 1u << 13;
@@ -107,15 +107,26 @@ struct EhciHcd {
         for (uint32_t i = 0; i < 5u; ++i) t.buf_hi[i] = 0u;
     }
 
+    // Turns a schedule on or off and waits until the controller has followed. One that runs reads memory all the time.
+    void schedule(uint32_t cmd, uint32_t sts, bool on) const {
+        const uint32_t now = reg(kOpCmd);
+        if (((now & cmd) != 0u) == on) return;
+        set(kOpCmd, on ? now | cmd : now & ~cmd);
+        for (uint32_t t = 0; t < 4096u + 10u && ((reg(kOpSts) & sts) != 0u) != on; ++t) {
+            if (t < 4096u) usb_delay(*base.ring, 1u); else usb_sleep_ms(*base.ring, 10u);
+        }
+    }
+
     void link_async(EhciQh& q, uint32_t qh_pa) const {
         q.horiz = sh->head.horiz;
         usb_mb();
         *const_cast<volatile uint32_t*>(&sh->head.horiz) = abi::cpu_to_le32(qh_pa | kTypeQh);
-        usb_mb();
+        schedule(kCmdAse, kStsAss, true);
     }
 
     // Waits until the controller holds no reference to queue heads already taken off the asynchronous list.
     void async_advance() const {
+        if (sh->head.horiz == abi::cpu_to_le32(phys(&sh->head) | kTypeQh)) return schedule(kCmdAse, kStsAss, false);
         set(kOpSts, kStsIaa);
         set(kOpCmd, reg(kOpCmd) | kCmdIaad);
         for (uint32_t t = 0; t < 4096u + 10u && !(reg(kOpSts) & kStsIaa); ++t) {
@@ -248,7 +259,7 @@ void start_pipe(EhciHcd* d, UsbPipe* p) {
     m->qh.horiz = d->frames()[0];
     usb_mb();
     for (uint32_t i = 0; i < 1024u; i += 8u) d->frames()[i] = abi::cpu_to_le32(pa | kTypeQh);
-    usb_mb();
+    d->schedule(kCmdPse, kStsPss, true);
 }
 
 void unlink_pipe(EhciHcd* d, UsbPipe* p) {
@@ -262,7 +273,9 @@ void unlink_pipe(EhciHcd* d, UsbPipe* p) {
     }
     for (UsbPipe* o = d->base.pipes; o; o = o->next) if (o != p && o->hc_va) relink(&mem(o)->qh.horiz);
     usb_mb();
-    if (p->is_intr) usb_sleep_ms(*d->base.ring, 10u); else d->async_advance();
+    if (!p->is_intr) return d->async_advance();
+    if (d->frames()[0] == abi::cpu_to_le32(kTerminate)) d->schedule(kCmdPse, kStsPss, false);
+    else usb_sleep_ms(*d->base.ring, 10u);
 }
 
 bool ehci_pipe_open(UsbHcd* hcd, UsbPipe* p) {
@@ -388,7 +401,7 @@ UsbHcd* probe_ehci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d->set(kOpSts,       0x3Fu);
     d->set(kOpPeriodic,  static_cast<uint32_t>(d->pa));
     d->set(kOpAsyncAddr, d->phys(&head));
-    d->set(kOpCmd,       (1u << 16) | kCmdAse | kCmdPse | kCmdRs); // interrupt after at most one microframe
+    d->set(kOpCmd,       (1u << 16) | kCmdRs); // interrupt after at most one microframe
     d->set(kOpCfgFlag,   1u);
     for (uint32_t p = 0; p < ports; ++p) {
         const uint32_t st = d->reg(kOpPortSc + p * 4u);

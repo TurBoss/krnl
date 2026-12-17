@@ -79,42 +79,6 @@ char* g_tx_shm_buf = nullptr;
 bool g_interactive = false;
 // Inherited stdout is not a terminal (sh in a pipeline or redirected): print there, appending.
 bool g_pipe_stdout = false;
-int32_t g_last_bg_pid = -1;
-
-struct Job {
-    bool    used;
-    int32_t pid;
-    bool    stopped;
-    char    cmd[48];
-};
-Job g_jobs[8]{};
-
-void job_add(int32_t pid, const char* cmd) {
-    if (pid < 0) return;
-    for (size_t i = 0; i < 8; ++i) {
-        if (!g_jobs[i].used) {
-            g_jobs[i].used = true;
-            g_jobs[i].pid = pid;
-            g_jobs[i].stopped = false;
-            size_t k = 0;
-            while (cmd[k] != '\0' && k + 1 < sizeof(g_jobs[i].cmd)) {
-                g_jobs[i].cmd[k] = cmd[k];
-                ++k;
-            }
-            g_jobs[i].cmd[k] = '\0';
-            return;
-        }
-    }
-}
-
-void job_remove(int32_t pid) {
-    for (size_t i = 0; i < 8; ++i) {
-        if (g_jobs[i].used && g_jobs[i].pid == pid) {
-            g_jobs[i].used = false;
-        }
-    }
-}
-
 struct ShFunc {
     bool used;
     char name[32];
@@ -192,6 +156,58 @@ struct ShText : ShBuf {
     ShText& operator=(const ShText&) = delete;
     ~ShText() { release(); }
 };
+
+struct Job {
+    int32_t pid = 0; // of the last program of the pipeline, 0 for a free number
+    int32_t code = -1; // once it has ended
+    ShBuf cmd{};
+};
+usr::Vec<Job> g_jobs;
+usr::Vec<int32_t> g_job_parts; // the other programs of the pipelines
+
+size_t job_add(int32_t pid, const char* cmd) {
+    size_t n = 0;
+    while (n < g_jobs.size() && g_jobs[n].pid != 0) ++n;
+    if (n == g_jobs.size() && !g_jobs.push(Job{})) return 0;
+    Job& j = g_jobs[n];
+    j.pid = pid, j.code = -1;
+    if (!j.cmd.assign(cmd, usr::cstr_len(cmd))) return j.pid = 0, 0;
+    return n + 1;
+}
+
+// Notices which jobs have ended.
+void jobs_poll(abi::IoRing& ring) {
+    const auto ended = [&](int32_t pid, int32_t& code) {
+        code = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(pid), 0, 0, abi::kWaitNoHang, 906));
+        if (code < 0 && code != abi::kErrAgain) code = 127; // somebody else has waited for it
+        return code >= 0;
+    };
+    int32_t code = 0;
+    for (Job& j : g_jobs) if (j.pid != 0 && j.code < 0 && ended(j.pid, code)) j.code = code;
+    for (size_t i = 0; i < g_job_parts.size();) {
+        if (!ended(g_job_parts[i], code)) { ++i; continue; }
+        g_job_parts[i] = g_job_parts[g_job_parts.size() - 1];
+        g_job_parts.pop();
+    }
+}
+
+int32_t job_wait(abi::IoRing& ring, Job& j) {
+    const int32_t code = j.code >= 0 ? j.code : wait_retry(ring, j.pid);
+    j.pid = 0;
+    return code;
+}
+
+// The job with this number, without one the last.
+Job* job_number(const char* arg) {
+    while (*arg == ' ' || *arg == '%') ++arg;
+    if (*arg != '\0') {
+        uint32_t n = 0;
+        for (; *arg >= '0' && *arg <= '9' && n < 100000u; ++arg) n = n * 10u + static_cast<uint32_t>(*arg - '0');
+        return *arg == '\0' && n >= 1 && n <= g_jobs.size() && g_jobs[n - 1].pid != 0 ? &g_jobs[n - 1] : nullptr;
+    }
+    for (size_t i = g_jobs.size(); i > 0; --i) if (g_jobs[i - 1].pid != 0) return &g_jobs[i - 1];
+    return nullptr;
+}
 
 // Shell words decoded back to back as NUL-terminated strings: text is the packed argv block.
 struct ShWords {
@@ -1462,6 +1478,26 @@ bool sh_exec_path(abi::IoRing& ring, const char* name, ShBuf& path);
 
 using ShEnv = usr::Vec<char>; // as in common/env_text.h
 
+#if defined(__i386__)
+#define SH_ARCH "x86"
+#elif defined(__x86_64__)
+#define SH_ARCH "x86_64"
+#elif defined(__riscv)
+#define SH_ARCH "riscv64"
+#elif defined(__aarch64__)
+#define SH_ARCH "aarch64"
+#elif defined(__powerpc64__)
+#define SH_ARCH "ppc64"
+#elif defined(__powerpc__)
+#define SH_ARCH "ppc"
+#elif defined(__mips__)
+#define SH_ARCH "mips64"
+#elif defined(__sparc__)
+#define SH_ARCH "sparc64"
+#endif
+constexpr char kDefaultPath[] = "/ext2/bin:/fs/bin:/boot:/nfs/" SH_ARCH "/bin:/nfs/bin";
+#undef SH_ARCH
+
 void env_load(abi::IoRing& ring, ShEnv& env) {
     if (usr::read_all(ring, "/proc/env", env)) env.pop(); // the NUL of read_all
 }
@@ -1493,6 +1529,13 @@ bool env_change(abi::IoRing& ring, const char* name, size_t name_len, const char
     (void)env.resize(usr::env_remove(env.data(), env.size(), name, name_len));
     if (value) env.append(name, name_len), env.push('='), env.append(value, value_len), env.push('\0');
     return !env.failed() && env_store(ring, env.data(), env.size());
+}
+
+void env_default(abi::IoRing& ring, const char* name, const char* value) {
+    const size_t len = usr::cstr_len(name);
+    ShEnv env;
+    env_load(ring, env);
+    if (!usr::env_value(env.data(), env.size(), name, len)) (void)env_change(ring, name, len, value, usr::cstr_len(value));
 }
 
 [[gnu::noinline]] void eval_cmd_capture(abi::IoRing& ring, uint32_t shm_id, char* shm_buf,
@@ -2560,12 +2603,22 @@ bool env_change(abi::IoRing& ring, const char* name, size_t name_len, const char
              rc == 0 ? "[sh] smt_place OK\n" : rc == 3 ? "[sh] smt_place n/a\n" : "[sh] smt_place FAIL\n");
 }
 
+// Runs a test program without rights, then with those of the shell and the argument "super".
+int32_t spawn_plain_and_super(abi::IoRing& ring, const char* mod, uint32_t len, const char* args, size_t args_len) {
+    int32_t rc = 0;
+    for (uint32_t super = 0; super < 2; ++super) {
+        abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, super ? abi::kCapSuper | abi::kCapSpawn : 0u, reinterpret_cast<uintptr_t>(mod), len,
+                                    super ? static_cast<uint32_t>(abi::kSpawnArgv) : 0u, 268);
+        if (super) sp.aux[0] = reinterpret_cast<uintptr_t>(args), sp.aux[1] = args_len;
+        const int32_t tid = usr::ring_call(ring, sp);
+        rc |= (tid >= 0) ? wait_retry(ring, tid) : -1;
+    }
+    return rc;
+}
+
 [[gnu::noinline]] void run_tasktest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
-    static constexpr char kMod[] = "tasktest";
-    const int32_t tid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
-                                                           reinterpret_cast<uintptr_t>(kMod),
-                                                           sizeof(kMod) - 1, 0, 268));
-    const int32_t rc = (tid >= 0) ? wait_retry(ring, tid) : -1;
+    static constexpr char kMod[] = "tasktest", kArgs[] = "tasktest\0super";
+    const int32_t rc = spawn_plain_and_super(ring, kMod, sizeof(kMod) - 1, kArgs, sizeof(kArgs));
     sh_print(ring, cons_fd, shm_id, shm_buf,
              rc == 0 ? "[sh] many_tasks OK\n" : "[sh] many_tasks FAIL\n");
 }
@@ -2593,16 +2646,7 @@ bool env_change(abi::IoRing& ring, const char* name, size_t name_len, const char
 // Without rights it debugs its own children, with those of the shell also services.
 [[gnu::noinline]] void run_debugtest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
     static constexpr char kMod[] = "debugtest", kArgs[] = "debugtest\0super";
-    static constexpr bool kRounds[] = {false, true};
-    int32_t rc = 0;
-    for (const bool super : kRounds) {
-        const uint32_t caps = super ? abi::kCapSuper | abi::kCapSpawn : 0u;
-        abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, caps, reinterpret_cast<uintptr_t>(kMod), sizeof(kMod) - 1,
-                                    super ? static_cast<uint32_t>(abi::kSpawnArgv) : 0u, 268);
-        if (super) sp.aux[0] = reinterpret_cast<uintptr_t>(kArgs), sp.aux[1] = sizeof(kArgs);
-        const int32_t tid = usr::ring_call(ring, sp);
-        rc |= (tid >= 0) ? wait_retry(ring, tid) : -1;
-    }
+    const int32_t rc = spawn_plain_and_super(ring, kMod, sizeof(kMod) - 1, kArgs, sizeof(kArgs));
     sh_print(ring, cons_fd, shm_id, shm_buf, rc == 0 ? "[sh] debug OK\n" : "[sh] debug FAIL\n");
 }
 
@@ -4017,69 +4061,60 @@ bool release_spare(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const char
     bool has_spare_ahci = false;
     bool has_bochs_bdf = false;
     bool has_vinput_bdf = false;
-    const int32_t fd = usr::p9_open(ring, "/dev/pci", abi::kOpenRead);
-    if (fd >= 0) {
-        scratch[0] = '\0';
-        abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, kScratchLen, 0, 89);
-        rd.flags = abi::kSqeFlagShm;
-        rd.aux[0] = shm_id;
-        rd.offset = kScratchOff;
-        const int32_t n = usr::ring_call(ring, rd);
-        usr::close(ring, fd);
-        if (n > 0) {
-            ok = true;
-            const uint32_t ulen = (static_cast<uint32_t>(n) < kScratchLen) ? static_cast<uint32_t>(n) : kScratchLen;
-            scratch[ulen] = '\0';
-            if (!(scratch[0] == 'n' && scratch[1] == 'o' && scratch[2] == 'n' && scratch[3] == 'e')) {
-                auto h2 = [](const char* p) -> uint8_t {
-                    auto d = [](char c) -> uint8_t {
-                        if (c >= '0' && c <= '9') return static_cast<uint8_t>(c - '0');
-                        if (c >= 'a' && c <= 'f') return static_cast<uint8_t>(10 + c - 'a');
-                        if (c >= 'A' && c <= 'F') return static_cast<uint8_t>(10 + c - 'A');
-                        return 0;
-                    };
-                    return static_cast<uint8_t>((d(p[0]) << 4) | d(p[1]));
+    usr::Vec<char> rows;
+    if (usr::read_all(ring, "/dev/pci", rows) && rows.size() > 1) {
+        ok = true;
+        const char* const pci = rows.data();
+        const auto ulen = static_cast<uint32_t>(rows.size() - 1); // without the NUL
+        if (!(pci[0] == 'n' && pci[1] == 'o' && pci[2] == 'n' && pci[3] == 'e')) {
+            auto h2 = [](const char* p) -> uint8_t {
+                auto d = [](char c) -> uint8_t {
+                    if (c >= '0' && c <= '9') return static_cast<uint8_t>(c - '0');
+                    if (c >= 'a' && c <= 'f') return static_cast<uint8_t>(10 + c - 'a');
+                    if (c >= 'A' && c <= 'F') return static_cast<uint8_t>(10 + c - 'A');
+                    return 0;
                 };
-                if (ulen >= 7 && scratch[2] == ':' && scratch[5] == '.') {
-                    for (size_t k = 0; k < 7; ++k) first_bdf_str[k] = scratch[k];
-                    first_bdf_str[7] = '\0';
-                    first_bdf = abi::pci_encode_bdf(h2(scratch), h2(scratch + 3),
-                                                    static_cast<uint8_t>(scratch[6] - '0'));
-                    has_first_bdf = true;
+                return static_cast<uint8_t>((d(p[0]) << 4) | d(p[1]));
+            };
+            if (ulen >= 7 && pci[2] == ':' && pci[5] == '.') {
+                for (size_t k = 0; k < 7; ++k) first_bdf_str[k] = pci[k];
+                first_bdf_str[7] = '\0';
+                first_bdf = abi::pci_encode_bdf(h2(pci), h2(pci + 3),
+                                                static_cast<uint8_t>(pci[6] - '0'));
+                has_first_bdf = true;
+            }
+            for (uint32_t i = 0; i < ulen; ++i) {
+                if (pci[i] == '\n') ++devs;
+            }
+            // Detect Intel e1000 (8086:100e) BDF for standalone isolated driver spawn test.
+            for (uint32_t i = 0; i + 17 <= ulen; ) {
+                uint32_t eol = i;
+                while (eol < ulen && pci[eol] != '\n') ++eol;
+                if (eol - i >= 17 && pci[i + 2] == ':' && pci[i + 5] == '.' &&
+                    pci[i + 8] == '8' && pci[i + 9] == '0' && pci[i + 10] == '8' &&
+                    pci[i + 11] == '6' && pci[i + 12] == ':' && pci[i + 13] == '1' &&
+                    pci[i + 14] == '0' && pci[i + 15] == '0' && pci[i + 16] == 'e') {
+                    has_spare_e1000 |= usr::pci_driver_is(pci + i, eol - i, "none");
                 }
-                for (uint32_t i = 0; i < ulen; ++i) {
-                    if (scratch[i] == '\n') ++devs;
+                if (eol - i >= 17 && pci[i + 2] == ':' && pci[i + 5] == '.' &&
+                    pci[i + 8] == '8' && pci[i + 9] == '0' && pci[i + 10] == '8' &&
+                    pci[i + 11] == '6' && pci[i + 12] == ':' && pci[i + 13] == '2' &&
+                    pci[i + 14] == '9' && pci[i + 15] == '2' && pci[i + 16] == '2') {
+                    has_spare_ahci |= usr::pci_driver_is(pci + i, eol - i, "none");
                 }
-                // Detect Intel e1000 (8086:100e) BDF for standalone isolated driver spawn test.
-                for (uint32_t i = 0; i + 17 <= ulen; ) {
-                    uint32_t eol = i;
-                    while (eol < ulen && scratch[eol] != '\n') ++eol;
-                    if (eol - i >= 17 && scratch[i + 2] == ':' && scratch[i + 5] == '.' &&
-                        scratch[i + 8] == '8' && scratch[i + 9] == '0' && scratch[i + 10] == '8' &&
-                        scratch[i + 11] == '6' && scratch[i + 12] == ':' && scratch[i + 13] == '1' &&
-                        scratch[i + 14] == '0' && scratch[i + 15] == '0' && scratch[i + 16] == 'e') {
-                        has_spare_e1000 |= usr::pci_driver_is(scratch + i, eol - i, "none");
-                    }
-                    if (eol - i >= 17 && scratch[i + 2] == ':' && scratch[i + 5] == '.' &&
-                        scratch[i + 8] == '8' && scratch[i + 9] == '0' && scratch[i + 10] == '8' &&
-                        scratch[i + 11] == '6' && scratch[i + 12] == ':' && scratch[i + 13] == '2' &&
-                        scratch[i + 14] == '9' && scratch[i + 15] == '2' && scratch[i + 16] == '2') {
-                        has_spare_ahci |= usr::pci_driver_is(scratch + i, eol - i, "none");
-                    }
-                    if (eol - i >= 17 && scratch[i + 2] == ':' && scratch[i + 5] == '.' &&
-                        scratch[i + 8] == '1' && scratch[i + 9] == '2' && scratch[i + 10] == '3' &&
-                        scratch[i + 11] == '4' && scratch[i + 12] == ':' && scratch[i + 13] == '1' &&
-                        scratch[i + 14] == '1' && scratch[i + 15] == '1' && scratch[i + 16] == '1') {
-                        has_bochs_bdf = true;
-                    }
-                    if (eol - i >= 17 && scratch[i + 2] == ':' && scratch[i + 5] == '.' &&
-                        scratch[i + 8] == '1' && scratch[i + 9] == 'a' && scratch[i + 10] == 'f' &&
-                        scratch[i + 11] == '4' && scratch[i + 12] == ':' && scratch[i + 13] == '1' &&
-                        scratch[i + 14] == '0' && scratch[i + 15] == '5' && scratch[i + 16] == '2') {
-                        has_vinput_bdf = true;
-                    }
-                    i = (eol < ulen) ? (eol + 1) : ulen;
+                if (eol - i >= 17 && pci[i + 2] == ':' && pci[i + 5] == '.' &&
+                    pci[i + 8] == '1' && pci[i + 9] == '2' && pci[i + 10] == '3' &&
+                    pci[i + 11] == '4' && pci[i + 12] == ':' && pci[i + 13] == '1' &&
+                    pci[i + 14] == '1' && pci[i + 15] == '1' && pci[i + 16] == '1') {
+                    has_bochs_bdf = true;
                 }
+                if (eol - i >= 17 && pci[i + 2] == ':' && pci[i + 5] == '.' &&
+                    pci[i + 8] == '1' && pci[i + 9] == 'a' && pci[i + 10] == 'f' &&
+                    pci[i + 11] == '4' && pci[i + 12] == ':' && pci[i + 13] == '1' &&
+                    pci[i + 14] == '0' && pci[i + 15] == '5' && pci[i + 16] == '2') {
+                    has_vinput_bdf = true;
+                }
+                i = (eol < ulen) ? (eol + 1) : ulen;
             }
         }
     }
@@ -4572,36 +4607,22 @@ bool sh_exec_path(abi::IoRing& ring, const char* name, ShBuf& path) {
     for (const char* p = name; *p != '\0'; ++p) {
         if (*p == '/') return path.assign(name, nlen);
     }
-    static constexpr const char* kDirs[] = {
-        "/ext2/bin/", "/fs/bin/", "/boot/",
-#if defined(__i386__)
-        "/nfs/x86/bin/",
-#elif defined(__x86_64__)
-        "/nfs/x86_64/bin/",
-#elif defined(__riscv)
-        "/nfs/riscv64/bin/",
-#elif defined(__aarch64__)
-        "/nfs/aarch64/bin/",
-#elif defined(__powerpc64__)
-        "/nfs/ppc64/bin/",
-#elif defined(__powerpc__)
-        "/nfs/ppc/bin/",
-#elif defined(__mips__)
-        "/nfs/mips64/bin/",
-#elif defined(__sparc__)
-        "/nfs/sparc64/bin/",
-#endif
-        "/nfs/bin/"
-    };
-    for (const char* dir : kDirs) {
-        const size_t dlen = usr::cstr_len(dir);
-        if (!path.reserve(dlen + nlen + 1)) return false;
-        sh_copy(path.p, dlen + 1, dir);
+    ShEnv env;
+    env_load(ring, env);
+    const char* dir = usr::env_value(env.data(), env.size(), "PATH", 4);
+    if (!dir) dir = kDefaultPath;
+    for (;; ++dir) {
+        size_t dlen = 0;
+        while (dir[dlen] != '\0' && dir[dlen] != ':') ++dlen;
+        if (!path.reserve(dlen + nlen + 2)) return false;
+        for (size_t i = 0; i < dlen; ++i) path.p[i] = dir[i];
+        dir += dlen;
+        if (dlen > 0 && path.p[dlen - 1] != '/') path.p[dlen++] = '/';
         sh_copy(path.p + dlen, nlen + 1, name);
         abi::StatInfo info{};
         if (sh_stat_path(ring, path.p, info) == 0 && info.kind == 1) return true;
+        if (*dir == '\0') return false;
     }
-    return false;
 }
 
 int32_t sh_open_output(abi::IoRing& ring, const ShRedirection& redir) {
@@ -4735,7 +4756,7 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
 }
 
 [[gnu::noinline]] int32_t sh_run_pipeline(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf,
-                        const char* raw, bool pipeline) {
+                        const char* raw, bool pipeline, bool* missing = nullptr, bool background = false) {
     constexpr size_t kMaxStages = 4;
     static ShBuf stage[kMaxStages];
     static char source[241];
@@ -4771,6 +4792,8 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         infile = sh_open_retry(ring, redirect.in, abi::kOpenRead);
         if (infile < 0) return 1;
     }
+    // The terminal's input is for the program in front.
+    if (background && infile < 0) infile = sh_open_retry(ring, "/dev/null", abi::kOpenRead);
     if (redirect.out[0] != '\0') {
         outfile = sh_open_output(ring, redirect);
         if (outfile < 0) {
@@ -4787,20 +4810,26 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         const bool last = i + 1 == count;
         // An interactive shell gives the last stage the terminal, so pagers can draw and read keys;
         // the headless self-test captures it as pipeline_out.
-        const bool to_term = last && outfile < 0 && !g_pipe_stdout && (!pipeline || g_interactive || g_std[1] >= 0);
+        const bool to_term = last && outfile < 0 && !g_pipe_stdout && (!pipeline || background || g_interactive || g_std[1] >= 0);
         const bool capture = !last || (pipeline && outfile < 0 && !to_term && !g_pipe_stdout);
         int32_t pair[2] = {-1, -1};
         if (capture && usr::pipe(ring, pair) != 0) { status = 1; break; }
         if (i == 0 && shell_source) pipe_source = pair[1];
         else {
             const bool single = count == 1 && !pipeline;
-            if (last && (single || to_term)) sh_return_typeahead(ring, cons_fd);
+            const bool front = !background && last && (single || to_term);
+            if (front) sh_return_typeahead(ring, cons_fd);
             const int32_t output = capture ? pair[1] : outfile >= 0 ? outfile : g_pipe_stdout ? 1 : g_std[1];
             pids[i] = sh_launch(ring, shm_id, shm_buf, words, i == 0 ? std_or(infile, 0) : infile, output,
                                 pipeline, g_std[2]);
+            if (background && count == 1 && pids[i] == abi::kErrNoEnt) { // a program of the boot image
+                pids[i] = sh_spawn_module(ring, words.words[0], words.count > 1 ? stage[0].p : nullptr, 2, infile, output, g_std[2]);
+                if (pids[i] < 0) pids[i] = abi::kErrNoEnt;
+            }
             if (pair[1] >= 0) usr::close(ring, pair[1]);
+            if (missing && pids[i] == abi::kErrNoEnt) *missing = true;
             if (pids[i] < 0) status = pids[i] == abi::kErrNoEnt ? 127 : pids[i] == abi::kErrInval ? 2 : 126;
-            else if (last && (single || to_term)) {
+            else if (front) {
                 fg = true;
                 sh_set_fg_pid(ring, pids[i]);
             }
@@ -4820,6 +4849,11 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
     }
     if (infile >= 0) usr::close(ring, infile);
     if (outfile >= 0) usr::close(ring, outfile);
+    if (background) {
+        for (size_t i = 0; i < count; ++i) if (pids[i] >= 0 && (status != 0 || i + 1 < count)) (void)g_job_parts.push(pids[i]);
+        if (status == 0 && !job_add(pids[count - 1], raw)) status = 1;
+        return status;
+    }
     for (size_t i = 0; i < count; ++i) {
         if (pids[i] < 0) continue;
         const int32_t result = wait_retry(ring, pids[i]);
@@ -4829,6 +4863,36 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
     return status;
 }
 
+void print_job_end(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf, const char* what, int32_t pid, int32_t code) {
+    char line[96];
+    size_t pos = usr::append_str(line, 0, what);
+    pos = usr::append_uint(line, pos, static_cast<uint64_t>(pid > 0 ? pid : 0));
+    pos = usr::append_str(line, pos, " exit=");
+    pos = usr::append_uint(line, pos, static_cast<uint64_t>(code >= 0 ? code : 99));
+    line[usr::append_str(line, pos, "\n")] = '\0';
+    sh_print(ring, cons_fd, shm_id, shm_buf, line);
+}
+
+// Jobs that have ended are forgotten once the user has been told.
+[[gnu::noinline]] void print_jobs(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf, bool ended_only) {
+    jobs_poll(ring);
+    for (size_t i = 0; i < g_jobs.size(); ++i) {
+        Job& j = g_jobs[i];
+        if (j.pid == 0 || (ended_only && j.code < 0)) continue;
+        ShText text;
+        if (!text.reserve(usr::cstr_len(j.cmd.p) + 96)) return;
+        size_t pos = usr::append_str(text.p, 0, "[sh] [");
+        pos = usr::append_uint(text.p, pos, i + 1);
+        pos = usr::append_str(text.p, pos, j.code >= 0 ? "] Done exit=" : "] Running pid=");
+        pos = usr::append_uint(text.p, pos, static_cast<uint64_t>(j.code >= 0 ? j.code : j.pid));
+        pos = usr::append_str(text.p, pos, " ");
+        pos = usr::append_str(text.p, pos, j.cmd.p);
+        text.p[usr::append_str(text.p, pos, "\n")] = '\0';
+        sh_print(ring, cons_fd, shm_id, shm_buf, text.p);
+        if (j.code >= 0) j.pid = 0;
+    }
+}
+
 [[gnu::noinline]] void run_cmd_single(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                                       uint32_t shm_id, char* shm_buf, const char* cmd, const char* quoted = nullptr) {
     const char* raw = quoted ? quoted : cmd;
@@ -4836,30 +4900,16 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
     static int32_t tmpfs_pid = -1;  // Local server spawned by restarttest or watchdogtest.
     size_t pos = 0;
 
-    // Generic background job: "<cmd> &"
     const size_t cmd_len = usr::cstr_len(cmd);
-    const char* bg = sh_find_operator(raw, "&");
-    if (bg && !bg[1] && cmd_len >= 3 && cmd[cmd_len - 2] == ' ' && cmd[cmd_len - 1] == '&') {
-        char base[128];
-        size_t blen = cmd_len - 2;
-        if (blen >= sizeof(base)) blen = sizeof(base) - 1;
-        for (size_t i = 0; i < blen; ++i) base[i] = cmd[i];
-        base[blen] = '\0';
-        static constexpr char kMod[] = "hello";
-        const char* mod_name = cmd_eq(base, "hello") ? kMod : base;
-        abi::Sqe bsq = usr::make_sqe(abi::OpCode::kSpawn, 0, reinterpret_cast<uintptr_t>(mod_name),
-                                     static_cast<uint32_t>(usr::cstr_len(mod_name)), 2, 82);
-        bsq.aux[2] = abi::spawn_stdio(-1, g_std[1], g_std[2]);
-        const int32_t pid = usr::ring_call(ring, bsq);
-        g_last_status = pid >= 0 ? 0 : 1;
-        if (pid >= 0) {
-            g_last_bg_pid = pid;
-            job_add(pid, base);
-        }
-        pos = 0;
-        pos = usr::append_str(line, pos, pid >= 0 ? "[sh] bg pid=" : "[sh] bg FAIL pid=");
-        pos = usr::append_uint(line, pos, static_cast<uint64_t>(pid >= 0 ? pid : 0));
-        pos = usr::append_str(line, pos, "\n");
+    if (const char* const amp = sh_find_operator(raw, "&"); amp && !amp[1]) {
+        ShText job;
+        size_t len = static_cast<size_t>(amp - raw);
+        while (len > 0 && sh_space(raw[len - 1])) --len;
+        const bool many = sh_find_operator(raw, "|") != nullptr;
+        bool missing = false;
+        g_last_status = job.assign(raw, len) ? sh_run_pipeline(ring, cons_fd, shm_id, shm_buf, job.p, many, &missing, true) : 1;
+        pos = usr::append_str(line, pos, g_last_status == 0 ? "[sh] bg pid=" : missing ? "[sh] bg FAIL: no such program\n" : "[sh] bg FAIL\n");
+        if (g_last_status == 0) pos = usr::append_uint(line, pos, static_cast<uint64_t>(job_number("")->pid)), line[pos++] = '\n';
         line[pos] = '\0';
         sh_print(ring, cons_fd, shm_id, shm_buf, line);
         return;
@@ -4894,90 +4944,50 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
         }
         g_last_status = 0;
     } else if (cmd_eq(cmd, "jobs")) {
-        for (size_t i = 0; i < 8; ++i) {
-            if (!g_jobs[i].used) continue;
-            pos = 0;
-            pos = usr::append_str(line, pos, "[sh] [");
-            pos = usr::append_uint(line, pos, i + 1);
-            pos = usr::append_str(line, pos, g_jobs[i].stopped ? "] Stopped pid=" : "] Running pid=");
-            pos = usr::append_uint(line, pos, static_cast<uint64_t>(g_jobs[i].pid));
-            pos = usr::append_str(line, pos, " ");
-            pos = usr::append_str(line, pos, g_jobs[i].cmd);
-            pos = usr::append_str(line, pos, "\n");
-            line[pos] = '\0';
-            sh_print(ring, cons_fd, shm_id, shm_buf, line);
-        }
+        print_jobs(ring, cons_fd, shm_id, shm_buf, false);
         g_last_status = 0;
     } else if (cmd_eq(cmd, "fg") || (starts_with(cmd, "fg ") && cmd[3] != '\0')) {
-        size_t jidx = 8;
-        if (starts_with(cmd, "fg ")) {
-            const uint32_t jn = parse_u32(cmd + 3);
-            if (jn >= 1 && jn <= 8 && g_jobs[jn - 1].used) jidx = jn - 1;
-        } else {
-            for (size_t i = 8; i > 0; --i) {
-                if (g_jobs[i - 1].used) { jidx = i - 1; break; }
+        jobs_poll(ring);
+        Job* const j = job_number(cmd + 2);
+        if (j) {
+            const int32_t pid = j->pid;
+            if (j->code < 0) {
+                sh_set_fg_pid(ring, pid);
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSignal, static_cast<uint32_t>(pid), 0, 0, abi::kSigCont, 95));
             }
-        }
-        if (jidx < 8) {
-            const int32_t pid = g_jobs[jidx].pid;
-            g_jobs[jidx].stopped = false;
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSignal, static_cast<uint32_t>(pid),
-                                               0, 0, abi::kSigCont, 95));
-            const int32_t code = wait_retry(ring, pid);
-            job_remove(pid);
-            if (pid == g_last_bg_pid) g_last_bg_pid = -1;
-            g_last_status = code;
-            pos = 0;
-            pos = usr::append_str(line, pos, "[sh] fg pid=");
-            pos = usr::append_uint(line, pos, static_cast<uint64_t>(pid));
-            pos = usr::append_str(line, pos, " exit=");
-            pos = usr::append_uint(line, pos, static_cast<uint64_t>(code >= 0 ? code : 99));
-            pos = usr::append_str(line, pos, "\n");
-            line[pos] = '\0';
-            sh_print(ring, cons_fd, shm_id, shm_buf, line);
+            g_last_status = job_wait(ring, *j);
+            sh_set_fg_pid(ring, 0);
+            print_job_end(ring, cons_fd, shm_id, shm_buf, "[sh] fg pid=", pid, g_last_status);
         } else {
             g_last_status = 1;
         }
     } else if (cmd_eq(cmd, "bg") || (starts_with(cmd, "bg ") && cmd[3] != '\0')) {
-        size_t jidx = 8;
-        if (starts_with(cmd, "bg ")) {
-            const uint32_t jn = parse_u32(cmd + 3);
-            if (jn >= 1 && jn <= 8 && g_jobs[jn - 1].used) jidx = jn - 1;
-        } else {
-            for (size_t i = 8; i > 0; --i) {
-                if (g_jobs[i - 1].used) { jidx = i - 1; break; }
-            }
-        }
-        if (jidx < 8) {
-            g_jobs[jidx].stopped = false;
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSignal, static_cast<uint32_t>(g_jobs[jidx].pid),
-                                               0, 0, abi::kSigCont, 95));
-            g_last_status = 0;
-            pos = 0;
+        jobs_poll(ring);
+        Job* const j = job_number(cmd + 2);
+        g_last_status = j && j->code < 0 ? 0 : 1;
+        if (g_last_status == 0) {
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSignal, static_cast<uint32_t>(j->pid), 0, 0, abi::kSigCont, 95));
             pos = usr::append_str(line, pos, "[sh] bg pid=");
-            pos = usr::append_uint(line, pos, static_cast<uint64_t>(g_jobs[jidx].pid));
+            pos = usr::append_uint(line, pos, static_cast<uint64_t>(j->pid));
             pos = usr::append_str(line, pos, " resumed\n");
             line[pos] = '\0';
             sh_print(ring, cons_fd, shm_id, shm_buf, line);
-        } else {
-            g_last_status = 1;
         }
-    } else if (cmd_eq(cmd, "wait") || (starts_with(cmd, "wait ") && cmd[5] != '\0')) {
-        const int32_t pid = starts_with(cmd, "wait ") ? static_cast<int32_t>(parse_u32(cmd + 5)) : g_last_bg_pid;
-        const int32_t code = (pid > 0) ? wait_retry(ring, pid) : -1;
+    } else if (cmd_eq(cmd, "wait")) {
+        g_last_status = 0;
+        for (Job& j : g_jobs) {
+            if (j.pid == 0) continue;
+            const int32_t pid = j.pid;
+            g_last_status = job_wait(ring, j);
+            print_job_end(ring, cons_fd, shm_id, shm_buf, "[sh] wait pid=", pid, g_last_status);
+        }
+    } else if (starts_with(cmd, "wait ") && cmd[5] != '\0') {
+        Job* j = cmd[5] == '%' ? job_number(cmd + 5) : nullptr;
+        const int32_t pid = j ? j->pid : static_cast<int32_t>(parse_u32(cmd + 5));
+        for (Job& k : g_jobs) if (pid > 0 && k.pid == pid) j = &k;
+        const int32_t code = j ? job_wait(ring, *j) : pid > 0 ? wait_retry(ring, pid) : -1;
         g_last_status = code >= 0 ? code : 99;
-        if (code >= 0) {
-            job_remove(pid);
-            if (pid == g_last_bg_pid) g_last_bg_pid = -1;
-        }
-        pos = 0;
-        pos = usr::append_str(line, pos, "[sh] wait pid=");
-        pos = usr::append_uint(line, pos, static_cast<uint64_t>(pid >= 0 ? pid : 0));
-        pos = usr::append_str(line, pos, " exit=");
-        pos = usr::append_uint(line, pos, static_cast<uint64_t>(g_last_status));
-        pos = usr::append_str(line, pos, "\n");
-        line[pos] = '\0';
-        sh_print(ring, cons_fd, shm_id, shm_buf, line);
+        print_job_end(ring, cons_fd, shm_id, shm_buf, "[sh] wait pid=", pid, g_last_status);
     } else if (cmd_eq(cmd, "ls")) {
         char cwd[64]{};
         const int32_t cfd = usr::p9_open(ring, "/proc/cwd", abi::kOpenRead);
@@ -6567,8 +6577,9 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
             }
             return;
         }
-        g_last_status = sh_run_pipeline(ring, cons_fd, shm_id, shm_buf, raw, false);
-        if (g_last_status == 127) {
+        bool missing = false;
+        g_last_status = sh_run_pipeline(ring, cons_fd, shm_id, shm_buf, raw, false, &missing);
+        if (missing) {
             ShText text;
             if (!text.reserve(cmd_len + 64)) return;
             pos = usr::append_str(text.p, 0, "[sh] unknown command: ");
@@ -6823,6 +6834,12 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                 if (cmdline[i] == ';') { next_op = 1; ++i; break; }
                 if (cmdline[i] == '&' && cmdline[i + 1] == '&') { next_op = 2; i += 2; break; }
                 if (cmdline[i] == '|' && cmdline[i + 1] == '|') { next_op = 3; i += 2; break; }
+                if (cmdline[i] == '&') { // stays with its command
+                    if (!seg.reserve(sl + 2)) { g_last_status = 1; return; }
+                    seg.p[sl++] = cmdline[i++];
+                    next_op = 1;
+                    break;
+                }
             }
             if (!seg.reserve(sl + 2)) { g_last_status = 1; return; }
             seg.p[sl++] = cmdline[i];
@@ -6890,8 +6907,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         }
     }
 
-    static constexpr char kDefEnv[] = "PATH=/ext2/bin:/fs/bin:/boot\0TMPDIR=/ext2/tmp";
-    (void)env_store(ring, kDefEnv, sizeof(kDefEnv));
+    env_default(ring, "PATH", kDefaultPath);
+    env_default(ring, "TMPDIR", "/ext2/tmp");
 
     // Check /proc/args for CLI modes: "sh -c <cmd>", "sh --pty <slave>", or "sh <script>".
     ShText cli_args;
@@ -6957,6 +6974,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                  "krnl sh (type 'help' or 'exit')\n");
         ShText rx;
         for (;;) {
+            print_jobs(ring, cons_fd, static_cast<uint32_t>(shm_id), shm_buf, true);
             const size_t rn = read_interactive_line(ring, cons_fd, pty_ctl,
                                                     static_cast<uint32_t>(shm_id), shm_buf, "$ ", rx);
             const char* rx_cmd = rn ? rx.p : "";
@@ -7006,6 +7024,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
              "\n[sh] krnl planB interactive shell (type 'help', or 'exit' to shutdown)\n");
     ShText rx;
     for (;;) {
+        print_jobs(ring, cons_fd, static_cast<uint32_t>(shm_id), shm_buf, true);
         const size_t rn = read_interactive_line(ring, cons_fd, "/dev/consctl",
                                                 static_cast<uint32_t>(shm_id), shm_buf, "krnl$ ", rx);
         const char* rx_cmd = rn ? rx.p : "";
@@ -7142,6 +7161,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /fs/pipeout");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "hello &");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "wait");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "test a = b & wait"); // arguments, exit code
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "timeout 9 env"); // other programs use the search path
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "restarttest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "watchdogtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /dev/time");

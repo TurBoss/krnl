@@ -45,7 +45,8 @@ wait_for() {
 		since "$3" | grep -a -q -E "$2" && return 0
 		sleep 0.2
 	done
-	return 1
+	# the reader ends when the remote session closes right after its last output
+	since "$3" | grep -a -q -E "$2"
 }
 
 if [ -n "${HW_HOST:-}" ]; then

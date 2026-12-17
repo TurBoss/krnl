@@ -28,6 +28,7 @@ public:
         first_free_ = 0;
     }
     T& operator[](size_t i) { return v_[i]; }
+    size_t size() const { return v_.size(); }
 
 private:
     Vec<T> v_;

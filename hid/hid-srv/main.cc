@@ -115,18 +115,19 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     for (;;) {
         abi::Sqe recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 104);
         if (hw_poll) {
-            recv.op_flags = abi::kIpcRecvWakeIrq;
-            recv.aux[0] = abi::kIrqAny;
             if (drv->event) {
                 recv.op_flags |= abi::kIpcRecvWakeFutex;
                 recv.aux[2] = reinterpret_cast<uintptr_t>(drv->event);
                 recv.offset = drv->arm(drv);
             }
-            if (drv->poll_ms) {
+            drv->poll_hw(drv, ring, sink);
+            if (drv->poll_ms) { // the driver sees by itself which interrupts arrive
                 recv.op_flags |= abi::kIpcRecvTimeout;
                 recv.aux[1] = drv->poll_ms;
+            } else {
+                recv.op_flags |= abi::kIpcRecvWakeIrq;
+                recv.aux[0] = abi::kIrqAny;
             }
-            drv->poll_hw(drv, ring, sink);
         }
         polled.update(ring, events_of);
         const int32_t r = usr::ipc_recv(ring, recv);

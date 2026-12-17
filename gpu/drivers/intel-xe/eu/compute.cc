@@ -48,11 +48,13 @@ const char* Isel::cs_prologue() {
         ids |= s == S::Sem::kLocalId || s == S::Sem::kGlobalId ? used[i] & 7u : s == S::Sem::kLocalIndex ? 7u : 0;
     }
     p.grf_start = push_base = 1;
-    if (m.shared_bytes && g.verx10 < 80) { // the index of the shared memory goes from the header to the state register
+    const bool old = g.verx10 < 70;
+    if (const char* e = old ? cs6_start() : nullptr) return e;
+    if (m.shared_bytes && !old && g.verx10 < 80) { // the index of the shared memory goes from the header to the state register
         const Opnd sr{arf(kArfState, Type::kUW, 4), kNoV};
         once(emit(Op::kMov, sr, Opnd{scalar(grf(0, Type::kUW, 2)), kNoV})).order = kOrderWrite;
     }
-    uint32_t next = push_base + p.push_regs;
+    uint32_t next = push_base + p.push_regs + old;
     Opnd local[3];
     for (uint32_t c = 0; c < 3; ++c) {
         local[c] = imm(0, Type::kUD);
@@ -64,7 +66,7 @@ const char* Isel::cs_prologue() {
     payload_end = next > kFirstGrf ? next : kFirstGrf;
 
     constexpr uint8_t kGroupDw[] = {1, 6, 7};
-    auto group = [&](uint32_t c) { return Opnd{scalar(grf(0, Type::kUD, kGroupDw[c] * 4u)), kNoV}; };
+    auto group = [&](uint32_t c) { return old ? cs6_thread(kCsGroup + c) : Opnd{scalar(grf(0, Type::kUD, kGroupDw[c] * 4u)), kNoV}; };
     for (uint32_t i = 0; i < m.inputs.size(); ++i) {
         const S::Sem s = m.inputs[i].sem;
         Opnd* v = &in[i * 4];
@@ -96,10 +98,12 @@ const char* Isel::cs_prologue() {
             }
         }
     }
+    if (old) cs6_lanes();
     return err;
 }
 
 void Isel::cs_end() {
+    if (g.verx10 < 70) fence6(); // nothing waits for writes of a thread that has ended
     const Opnd msg = payload(1, true);
     msg_header(msg, phys(0, Type::kUD));
     send(thread_end(g), msg, 1, 0);
@@ -117,6 +121,7 @@ void Isel::sync(uint8_t fn) {
 // Accesses before are done for every invocation that runs after it. The only thread of a workgroup sees its own shared
 // memory accesses in order anyway.
 void Isel::fence() {
+    if (g.verx10 < 70) return fence6();
     bool shared = false;
     for (const S::Inst& x : m.code) shared |= x.op == S::Op::kLdS || x.op == S::Op::kStS || x.op == S::Op::kAtomS;
     const bool one = g.verx10 < 110; // covers the shared memory, too
@@ -135,6 +140,7 @@ void Isel::barrier() {
     fence();
     if (!p.many_threads) return;
     p.barrier = true;
+    if (g.verx10 < 70) return barrier6();
     const Opnd msg = payload(1);
     msg_header(msg, imm(0, Type::kUD));
     Opnd id = msg;
@@ -160,6 +166,7 @@ bool Isel::slm_range(Opnd a, uint32_t bytes, bool& pred) {
 }
 
 void Isel::mem_access(const S::Inst& x) {
+    if (g.verx10 < 70) return mem_access6(x);
     const bool buf = x.op == S::Op::kLdG || x.op == S::Op::kStG, st = x.op == S::Op::kStG || x.op == S::Op::kStS;
     const uint8_t bti = buf ? static_cast<uint8_t>(kBtBuf + x.unit) : kBtiSlm;
     const uint32_t mask = x.dst.mask & S::kMaskAll;
@@ -206,6 +213,7 @@ Opnd Isel::selected(Opnd v, bool pred) {
 }
 
 void Isel::mem_atomic(const S::Inst& x) {
+    if (g.verx10 < 70) return mem_atomic6(x, hw_atomic(x.atom));
     const bool buf = x.op == S::Op::kAtomG, cx = x.atom == S::AtomOp::kCmpXchg;
     const Opnd a = fetch(x.src[0], 0, Type::kUD, false), v = fetch(x.src[1], 0, Type::kUD, false);
     const Opnd c = cx ? fetch(x.src[2], 0, Type::kUD, false) : Opnd{};
@@ -238,6 +246,7 @@ void Isel::atomic_result(const S::Inst& x, Opnd old) {
 // Images are linear: typed buffer surfaces of their texels, each kImageTexels long, or a raw buffer. The index of the texel is
 // computed here.
 void Isel::image(const S::Inst& x) {
+    if (g.verx10 < 70) return fail("images of compute shaders");
     const bool st = x.op == S::Op::kStImg, atom = x.op == S::Op::kAtomImg, cx = atom && x.atom == S::AtomOp::kCmpXchg;
     ImageAccess ia;
     ia.bti = static_cast<uint8_t>(kBtImage + x.unit);

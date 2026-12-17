@@ -471,6 +471,7 @@ struct PciDevice {
     kern::pci::Bar bars[abi::kPciNumBars];
     uint32_t owner_pid;
     uint32_t dma_pid; // process that mapped the function first and may have given it memory, bound or not
+    uint32_t dma_keep; // entry of g_dma_keeps + 1, 0 = none
     abi::VirtioPciCaps virtio;
     char     driver[24];
 };
@@ -644,6 +645,7 @@ void enumerate_pci_bus_num(uint8_t bus, int32_t parent) {
             if (!g_hal->pci_host_window || !g_hal->pci_host_window(0, &hw)) pci_assign_unset_bar0(d);
             d.owner_pid     = 0;
             d.dma_pid       = 0;
+            d.dma_keep      = 0;
             d.msi_cap       = 0;
             d.msix_cap      = 0;
             d.msi_enabled   = 0;
@@ -4006,6 +4008,74 @@ ShmObject* shm_obj_locked(uint32_t shm_id) {
     return o.pa0 != 0 ? &o : nullptr;
 }
 
+void shm_unref(uint32_t shm_id, uint32_t n);
+
+// Memory that devices may still write to when the process they got it from has ended.
+struct DmaKeep {
+    uint32_t pid;     // 0 = free entry
+    uint32_t devices; // PciDevice::dma_keep of so many
+    bool ended;       // without stopping them: pages and shms hold its memory
+    kern::PageArray pages;
+    kern::Vec<kern::ShmRef> shms;
+};
+kern::Table<DmaKeep> g_dma_keeps;
+
+size_t dma_kept_pages(const DmaKeep& k) {
+    size_t n = k.pages.size();
+    kern::SpinLockGuard sg(g_shm_lock);
+    for (const kern::ShmRef& r : k.shms)
+        if (const ShmObject* o = shm_obj_locked(r.id)) n += o->npages;
+    return n;
+}
+
+void log_dma_kept(const PciDevice& d, const DmaKeep& k, const char* what) {
+    kern::String out;
+    out.fmt("[kern] pci %02x:%02x.%u %s %llu KiB of driver #%u\n", d.bus, d.slot, d.func, what,
+            static_cast<unsigned long long>(dma_kept_pages(k)) * (g_boot->page_size / 1024u), k.pid);
+    kwrite(out.c_str());
+}
+
+// The device does no DMA any more.
+void dma_forget(PciDevice& d) {
+    if (d.dma_keep == 0) return;
+    DmaKeep& k = g_dma_keeps[d.dma_keep - 1u];
+    d.dma_keep = 0;
+    if (--k.devices != 0) return;
+    if (k.ended) {
+        log_dma_kept(d, k, "stopped, frees");
+        for (const kern::ShmRef& r : k.shms) shm_unref(r.id, 1);
+        k.shms.release();
+        k.pages.free_all_and_clear(g_pmm);
+    }
+    k = DmaKeep{};
+}
+
+DmaKeep* dma_keep_of(uint32_t pid) {
+    for (size_t i = 0; pid != 0 && i < g_dma_keeps.size(); ++i)
+        if (g_dma_keeps[i].pid == pid && !g_dma_keeps[i].ended) return &g_dma_keeps[i];
+    return nullptr;
+}
+
+int32_t set_dma_keep(const Task& t, const abi::Sqe& sqe) {
+    const uint32_t bdf = static_cast<uint32_t>(sqe.aux[0]);
+    for (PciDevice& d : g_pci_devs) {
+        if (d.bus != ((bdf >> 8) & 0xFFu) || d.slot != ((bdf >> 3) & 0x1Fu) || d.func != (bdf & 0x7u)) continue;
+        if (t.pid == 0 || (t.pid != d.owner_pid && t.pid != d.dma_pid)) return abi::kErrPerm;
+        if (sqe.aux[1] > 1) return abi::kErrInval;
+        dma_forget(d);
+        if (sqe.aux[1] == 0) return abi::kErrOk;
+        size_t i = 0;
+        if (const DmaKeep* k = dma_keep_of(t.pid)) while (&g_dma_keeps[i] != k) ++i;
+        else while (i < g_dma_keeps.size() && g_dma_keeps[i].pid != 0) ++i;
+        if (!g_dma_keeps.reserve(i + 1u)) return abi::kErrNoMem;
+        g_dma_keeps[i].pid = t.pid;
+        ++g_dma_keeps[i].devices;
+        d.dma_keep = static_cast<uint32_t>(i + 1u);
+        return abi::kErrOk;
+    }
+    return abi::kErrNoEnt;
+}
+
 bool shm_can_access_locked(uint32_t task_slot, uint32_t shm_id) {
     const ShmObject* o = shm_obj_locked(shm_id);
     return o && o->allowed.has(task_slot);
@@ -5171,10 +5241,14 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 if (b0.size != 0) out.fmt(",%llu", static_cast<unsigned long long>(b0.size));
                 if (d.msi_cap != 0) out += ",msi";
                 if (d.msix_cap != 0) out += ",msix";
-                out.fmt(") irq=%u bm=%u drv=%s name=%s\n",
+                out.fmt(") irq=%u bm=%u drv=%s",
                         d.irq, ((d.cmd & abi::kPciCmdBusMaster) != 0) ? 1u : 0u,
-                        d.driver[0] != '\0' ? d.driver : "none",
-                        abi::pci_device_name(d.vendor, d.device, d.cls, d.sub));
+                        d.driver[0] != '\0' ? d.driver : "none");
+                if (d.dma_keep != 0 && g_dma_keeps[d.dma_keep - 1u].ended) {
+                    out.fmt(" kept_kib=%llu", static_cast<unsigned long long>(dma_kept_pages(g_dma_keeps[d.dma_keep - 1u])) *
+                                                  (g_boot->page_size / 1024u));
+                }
+                out.fmt(" name=%s\n", abi::pci_device_name(d.vendor, d.device, d.cls, d.sub));
             }
         }
         return emit_read_result(sqe, out.c_str(), out.size());
@@ -6417,6 +6491,7 @@ int32_t set_pci_routes(const abi::Sqe& sqe) {
 }
 
 int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
+    if (sqe.op_flags == abi::kDevMapPciDmaKeep) return set_dma_keep(*t, sqe);
     if (sqe.op_flags == abi::kDevMapPciCfgWrite) {
         // Owner-only masked write32 to the device-specific config region (no header/BAR access).
         abi::PciCfgWrite w{};
@@ -6908,6 +6983,7 @@ int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
             r->owned = 1;
             ++o->refs;
         }
+        r->dma = 1;
         return abi::kErrOk;
     }
     size_t num_pages = (sqe.len == 0) ? 1 : ((sqe.len + page_sz - 1) / page_sz);
@@ -6959,7 +7035,7 @@ int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
         owned.push(g_pmm,
                       pa + static_cast<hal::PhysAddr>(i) * page_sz,
                       base_va + static_cast<hal::VirtAddr>(i) * page_sz,
-                      static_cast<uint8_t>(hal::kMapRead | hal::kMapWrite));
+                      static_cast<uint8_t>(hal::kMapRead | hal::kMapWrite), 1);
     }
     if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]), &pa, sizeof(pa))) {
         return abi::kErrPerm;
@@ -7099,7 +7175,7 @@ int32_t handle_shm_create(Task* t, const abi::Sqe& sqe) {
         shm_unref(sid, 1);
         return abi::kErrNoMem;
     }
-    r->owned = 1;
+    r->owned = 1, r->dma = dma ? 1 : 0;
     const uint64_t pa = dma ? static_cast<uint64_t>(shm_page_pa(sid, 0)) : 0u;
     if (dma && !copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]), &pa, sizeof(pa))) {
         r->owned = 0;
@@ -7242,7 +7318,8 @@ int32_t handle_shm_unmap(Task* t, const abi::Sqe& sqe) {
 }
 
 // Unmaps and unreferences every SHM object of a process (leader) address space.
-void release_task_shm(Task& t) {
+// With `keep` the references to DMA memory move there.
+void release_task_shm(Task& t, DmaKeep* keep = nullptr) {
     release_pending_path_shm(&t);
     if (t.is_thread) return;
     const uint32_t page_sz = g_boot->page_size;
@@ -7258,8 +7335,15 @@ void release_task_shm(Task& t) {
     }
     if (unmapped_any) tlb_shootdown_broadcast(aspace);
     for (const kern::ShmRef& r : t.vm.shms) {
-        const uint32_t n = (r.va != 0 ? 1u : 0u) + (r.owned ? 1u : 0u);
+        const uint32_t n = (r.va != 0 ? 1u : 0u) + (r.owned && !(keep && r.dma) ? 1u : 0u);
         if (n > 0) shm_unref(r.id, n);
+    }
+    if (keep) {
+        for (size_t i = t.vm.shms.size(); i-- > 0;)
+            if (!t.vm.shms[i].dma) t.vm.shms.erase(i);
+        keep->shms = t.vm.shms;
+        t.vm.shms = {};
+        return;
     }
     t.vm.shms.clear();
 }
@@ -7382,14 +7466,22 @@ void release_task_resources(Task& child) {
     if (!child.is_thread) {
         release_pci_bindings(child.id);
         close_task_fds(child);
+        DmaKeep* const keep = dma_keep_of(child.id);
         if (child.aspace != hal::kInvalidAspace) {
-            release_task_shm(child);
+            release_task_shm(child, keep);
             free_task_vmas(child, child.aspace);
             tlb_shootdown_broadcast(child.aspace);
             g_hal->aspace_destroy(child.aspace);
             child.aspace = hal::kInvalidAspace;
         } else {
-            release_task_shm(child);
+            release_task_shm(child, keep);
+        }
+        if (keep) {
+            child.owned.free_all_but_dma(g_pmm);
+            keep->pages.transfer_from(g_pmm, child.owned);
+            keep->ended = true;
+            for (const PciDevice& d : g_pci_devs)
+                if (d.dma_keep != 0 && &g_dma_keeps[d.dma_keep - 1u] == keep) log_dma_kept(d, *keep, "was not stopped, keeps");
         }
         child.owned.free_all_and_clear(g_pmm);
         child.vm.release();
@@ -9291,16 +9383,26 @@ int32_t handle_thread_exit(Task* t, const abi::Sqe& sqe, bool* should_resched) {
 alignas(16) static uint8_t g_fork_page_buf[kern::Pmm::kPageSize];
 
 // The child has one thread, a copy of the caller.
+int32_t fork_failed(const char* what, const Task& p) {
+    KlogBuf log;
+    log.puts("[kern] fork of task #"), log.put_uint(p.id), log.puts(" ("), log.puts(p.name);
+    log.puts(") failed at: "), log.puts(what);
+    log.puts(", pages="), log.put_uint(static_cast<uint32_t>(p.owned.size()));
+    log.puts(" free="), log.put_uint(static_cast<uint32_t>(g_pmm.free_pages())), log.puts("\n");
+    klog_emit_unlocked_kern(log);
+    return abi::kErrNoMem;
+}
+
 int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_child_out) {
     *forked_child_out = nullptr;
     Task* const parent = &process_of(caller);
 
     const size_t slot = free_task_slot();
-    if (slot == kNoTask) return abi::kErrNoMem;
+    if (slot == kNoTask) return fork_failed("task", *parent);
 
     const hal::AspaceId aspace = g_hal->aspace_create();
     if (aspace != hal::kInvalidAspace) dev_maps_forget(aspace);
-    if (aspace == hal::kInvalidAspace) return abi::kErrNoMem;
+    if (aspace == hal::kInvalidAspace) return fork_failed("address space", *parent);
 
     const uint32_t page_sz = g_boot->page_size;
     const hal::VirtAddr page_mask = static_cast<hal::VirtAddr>(page_sz - 1);
@@ -9361,7 +9463,7 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
 
     if (!child.owned.reserve(g_pmm, parent->owned.size())) {
         reap_task(child);
-        return abi::kErrNoMem;
+        return fork_failed("page list", *parent);
     }
     for (size_t i = 0; i < parent->owned.size(); ++i) {
         if (parent->owned[i].pa == 0) {
@@ -9390,7 +9492,7 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
             const hal::PhysAddr cpa = g_pmm.alloc_page();
             if (cpa == 0) {
                 reap_task(child);
-                return abi::kErrNoMem;
+                return fork_failed("ring page", *parent);
             }
             if (!copy_from_user(g_fork_page_buf, va, page_sz)) {
                 g_pmm.free_page(cpa);
@@ -9401,7 +9503,7 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
             if (!g_hal->aspace_map_page(aspace, va, cpa, mflags)) {
                 g_pmm.free_page(cpa);
                 reap_task(child);
-                return abi::kErrNoMem;
+                return fork_failed("map ring page", *parent);
             }
             // If parent's ring page was CoW from an earlier fork, break CoW for parent now.
             if ((parent->owned[i].flags & kPageFlagCow) != 0) {
@@ -9413,7 +9515,7 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
                     if (ppa == 0) {
                         g_pmm.free_page(cpa);
                         reap_task(child);
-                        return abi::kErrNoMem;
+                        return fork_failed("copy of ring page", *parent);
                     }
                     g_hal->phys_write(ppa, g_fork_page_buf, page_sz);
                     g_hal->aspace_map_page(parent->aspace, va, ppa, mflags);
@@ -9427,12 +9529,12 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
             // MAP_SHARED or Read-only/executable page: share zero-copy with refcount bump (no CoW).
             if (!g_pmm.retain_page(pa)) {
                 reap_task(child);
-                return abi::kErrNoMem;
+                return fork_failed("shared page", *parent);
             }
             if (!g_hal->aspace_map_page(aspace, va, pa, mflags)) {
                 g_pmm.free_page(pa);
                 reap_task(child);
-                return abi::kErrNoMem;
+                return fork_failed("map shared page", *parent);
             }
             child.owned.push(g_pmm, pa, va, static_cast<uint8_t>(mflags | (is_shared ? kPageFlagShared : 0u)));
         } else {
@@ -9440,12 +9542,12 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
             const uint32_t ro_flags = mflags & ~hal::kMapWrite;
             if (!g_pmm.retain_page(pa)) {
                 reap_task(child);
-                return abi::kErrNoMem;
+                return fork_failed("page", *parent);
             }
             if (!g_hal->aspace_map_page(aspace, va, pa, ro_flags)) {
                 g_pmm.free_page(pa);
                 reap_task(child);
-                return abi::kErrNoMem;
+                return fork_failed("map page", *parent);
             }
             g_hal->aspace_map_page(parent->aspace, va, pa, ro_flags);
             parent->owned[i].flags = static_cast<uint8_t>(mflags | kPageFlagCow);
@@ -9457,7 +9559,7 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
     if (g_hal->aspace_query_page != nullptr) {
         if (!child.vm.vmas.reserve(parent->vm.vmas.size())) {
             reap_task(child);
-            return abi::kErrNoMem;
+            return fork_failed("list of mappings", *parent);
         }
         for (Vma& pv : parent->vm.vmas) {
             Vma* cv = child.vm.vmas.push_back(pv);
@@ -9474,12 +9576,12 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
                 if (g_hal->aspace_query_page(parent->aspace, va, &pa, nullptr) && pa != 0) {
                     if (!g_pmm.retain_page(pa)) {
                         reap_task(child);
-                        return abi::kErrNoMem;
+                        return fork_failed("mapped page", *parent);
                     }
                     if (!g_hal->aspace_map_page(aspace, va, pa, hw_flags)) {
                         g_pmm.free_page(pa);
                         reap_task(child);
-                        return abi::kErrNoMem;
+                        return fork_failed("map mapped page", *parent);
                     }
                     if (make_cow) {
                         g_hal->aspace_map_page(parent->aspace, va, pa, hw_flags);
@@ -9496,7 +9598,7 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
         if (v && (v->flags & kPageFlagCow) != 0 && g_hal->aspace_query_page(aspace, va, &pa, &hw) &&
             (hw & hal::kMapWrite) == 0 && !fault_user_page(&child, va, true)) {
             reap_task(child);
-            return abi::kErrNoMem;
+            return fork_failed("page of child ring", *parent);
         }
     }
     ++parent->page_changes;
@@ -9509,7 +9611,7 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
     if (!child.args.assign(parent->args) || !child.env.assign(parent->env) ||
         !child.cwd.assign(parent->cwd) || !child.fds.reserve(parent->fds.size())) {
         reap_task(child);
-        return abi::kErrNoMem;
+        return fork_failed("strings or files", *parent);
     }
     child.reserve_stdio = parent->reserve_stdio;
     child.pending_path_shm = 0;
@@ -9518,7 +9620,7 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
         if (!parent->fds.open(i)) continue;
         if (!retain_open(parent->fds[i])) {
             reap_task(child);
-            return abi::kErrNoMem;
+            return fork_failed("open file", *parent);
         }
         (void)child.fds.put(i, parent->fds[i]); // reserved above
         retain_pipe_fd(parent->fds[i]);
@@ -9526,7 +9628,7 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
     // The debugger gets the child before it runs: its program text has the same changes.
     if (parent->debug != 0 && !debug_add(g_debug_targets[parent->debug - 1u].debugger, child)) {
         reap_task(child);
-        return abi::kErrNoMem;
+        return fork_failed("debugger", *parent);
     }
     child.set_state(TaskState::kRunnable);
     (void)debug_report(child, abi::kDebugFork, parent->pid, 0);
