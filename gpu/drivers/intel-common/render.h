@@ -33,7 +33,8 @@ struct HwCaps {
     bool compute = true;
     bool polygon_ids = true;     // primitive ids count quads and polygons, otherwise the triangles of them
     uint32_t storage_range = 0;  // bytes of a storage buffer when graphics stages read them, too
-    uint32_t raw_images = 0;     // images of compute shaders are raw buffers aligned to this (eu::ImageAccess::bytes), 0: typed
+    uint32_t raw_images = 0;     // images of shaders are raw buffers aligned to this (eu::ImageAccess::bytes), 0: typed
+    bool gfx_stores = false;     // graphics stages write storage buffers, read and write images
     bool sample_shading = false; // eu::CgOptions::per_sample and what else programs take from single samples
     bool bptc = false;           // BC6H and BC7 textures
     bool multi_viewport = false; // several viewports, vertex shaders write the layer and viewport index
@@ -143,12 +144,23 @@ struct HwCbuf {
     uint32_t bytes = 0;
 };
 
+struct ImageSurf {
+    uint32_t bti = 0;
+    HwSurf surf; // format 0 with pitch 1: RAW buffer
+    bool writes = false;
+};
+
 // Resources of one shader stage
 struct StageBind {
     HwSurf tex[eu::kMaxTexUnits];
     gpu::pipe::Sampler samp[eu::kMaxTexUnits];
     HwCbuf cb[gpu::pipe::kMaxCbufs];
     HwCbuf buf[eu::kMaxBufs]; // storage buffers, 0 bytes: unbound
+    uint32_t buf_writes = 0;  // those the program writes, a bit each
+    gpu::Vec<ImageSurf> images;
+    uint32_t image_end = 0;   // binding table entries up to the last image
+    // eu::kDriverCb: workgroup counts (graphics stages get their vec4 with the draw), images, sizes of storage buffers
+    uint32_t driver[eu::kCsSizes + eu::kMaxBufs / 4][4] = {};
 };
 
 struct TessBind {
@@ -215,13 +227,6 @@ struct ComputeSetup {
     uint32_t groups[3] = {};
     uint64_t indirect = 0;         // GPU address of the counts when set
     uint32_t local_size[3] = {1, 1, 1}, shared_bytes = 0;
-    uint32_t driver[eu::kCsSizes + eu::kMaxBufs / 4][4] = {}; // eu::kDriverCb: workgroup counts, images, sizes of storage buffers
-    struct ImageSurf {
-        uint32_t bti = 0;
-        HwSurf surf; // format 0 with pitch 1: RAW buffer
-    };
-    gpu::Vec<ImageSurf> images;
-    uint32_t image_end = 0;        // binding table entries up to the last image
 };
 
 // Counter values at the begin and end of one interval of a query, complete with HwQuery::end_seqno.
@@ -288,7 +293,7 @@ struct OpenDraws {
     HwSurf rt[gpu::pipe::kMaxTargets], depth, stencil;
     bool has_depth = false, has_stencil = false;
     gpu::Vec<Range> reads;   // textures and buffers
-    gpu::Vec<Range> streams; // stream output buffers
+    gpu::Vec<Range> stores;  // stream output, storage buffers and images written
 };
 
 struct Render {

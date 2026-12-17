@@ -276,7 +276,9 @@ struct Module {
     Spacing spacing = Spacing::kEqual;
     bool ccw = true;         // triangles are counter-clockwise with u to the right and v up
     bool point_mode = false; // points at the vertices instead of triangles or lines
-    bool early_depth = false; // FS without discard / depth write may run depth test first
+    // FS: depth, stencil and samples count before the shader, whose discard and depth output then do not change them.
+    // Without it a shader that stores has them after it
+    bool early_depth = false;
     bool color0_all = false;  // FS kColor 0 is written to every bound render target (gl_FragColor)
     uint32_t temps = 0;
     Vec<Io> inputs, outputs;

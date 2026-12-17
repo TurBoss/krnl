@@ -23,6 +23,7 @@ public:
     static bool offered(const fb::FbDev* d) {
         return d && d->pixels && (!d->pipe_draw || (d->hw_sys_map && d->hw_sys_unmap && d->hw_fence && d->hw_fence_passed));
     }
+    static uint64_t client_limit(const fb::FbDev* d) { return offered(d) ? d->sys_limit / 2 : 0; }
     bool has(uint32_t shm_id) const { return all_.find(shm_id); }
     uint64_t bytes(uint32_t pid = 0) const { // of one client or of all
         uint64_t n = 0;
@@ -35,7 +36,7 @@ public:
         const uint32_t page = page_bytes(ring);
         if (!page) return abi::kErrNoMem;
         bytes = (bytes + page - 1u) & ~uint64_t{page - 1u};
-        if (bytes > ~uint32_t{0} || d->sys_used + bytes > d->sys_limit || this->bytes(pid) + bytes > d->sys_limit / 2) return abi::kErrNoMem;
+        if (bytes > ~uint32_t{0} || d->sys_used + bytes > d->sys_limit || this->bytes(pid) + bytes > client_limit(d)) return abi::kErrNoMem;
         const auto len = static_cast<uint32_t>(bytes);
         abi::Sqe q = usr::make_sqe(abi::OpCode::kShmCreate, pid, 0, len, abi::kShmDmaPages, 201);
         q.aux[2] = d->pipe_draw ? d->sys_max_addr : 0;
