@@ -316,6 +316,10 @@ test_arch() {
             echo "FAIL (${arch}): libctest found no /ext2"
             exit 1
         fi
+        if ! grep -q '\[sh\] sync OK' <<<"${sh_out}"; then
+            echo "FAIL (${arch}): sync reports an error"
+            exit 1
+        fi
         if ! grep -Eq '\[sh\] pci_bus OK \(devs=[1-9][0-9]* bound=[1-9][0-9]*' <<<"${out}"; then
             echo "FAIL (${arch}): expected >= 1 enumerated & bound PCI device via devmgr"
             exit 1
