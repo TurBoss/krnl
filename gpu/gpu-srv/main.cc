@@ -2258,6 +2258,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     fb::FbDev* dev = fb::probe_fb(ring);
     g_dev = dev;
     if (dev) dev->vram_take = vram_take, dev->vram_give = vram_give, dev->mode_missing = gpusrv::mode_missing;
+    if (dev) g_tile_scanout = dev->tile_scanout;
     if (dev) dev->gpu_reset = [](fb::FbDev* d, const fb::GpuReset& r) { g_work.reset(d, r), g_shared.reset(r); };
     if (dev) {
         dev->sys_limit = usr::query_system_ram_bytes(ring) / 2; // the rest stays for programs
