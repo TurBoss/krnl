@@ -1437,7 +1437,8 @@ bool validate(const Module& m, const char** err) {
             if (in.atom > AtomOp::kCmpXchg) return fail("bad atomic op");
         }
         if (in.op == Op::kBarrier && !cs && m.stage != Stage::kTessCtrl) return fail("barrier outside compute and control shaders");
-        if ((in.op == Op::kDdx || in.op == Op::kDdy || in.op == Op::kKill || in.op == Op::kLodq) && m.stage != Stage::kFragment)
+        if ((in.op == Op::kDdx || in.op == Op::kDdy || in.op == Op::kKill || in.op == Op::kLodq || in.op == Op::kOrder) &&
+            m.stage != Stage::kFragment)
             return fail("fragment-only op");
         if (is_interp(in.op)) {
             const Src& s = in.src[0];
