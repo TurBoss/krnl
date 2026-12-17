@@ -374,7 +374,8 @@ verified.
   on the CPU. trace 1 follows the ring's context registers and shows, for the last 12 draws, trace=<draw
   serial>,<register>=<value> of the DB, scissor, viewport 0, CB_COLOR0 and MSAA registers that are not 0. It also logs
   op=<name>:<values>/ok|no(reason) for the 2D fills and blits, pipe blits, texture writes and draws (vertex and
-  index sums as the CPU sees them), and vbnow= the vertex sums read again. The op log keeps its newest 6 KiB. blitr
+  index sums as the CPU sees them), and vbnow= the vertex sums read again. The op log keeps its newest 64 KiB; trace 2 logs only blits
+  and texture writes in it. blitr
   and blit entries end with both pitches, level << 16 | layer of both surfaces and the path as a character code:
   S clipped scaled span draw, Z depth conversion draws, M multisampled, W whole DB-layout DMA, D linear DMA, z DB
   layout blit, R blit draw, C CPU, - none (declined early). upload_gpu 0 makes texture uploads CPU copies after an idle wait. novsync 1 makes every flip immediate (Quake timedemo: 45.3 fps, 30.8 with vsync).

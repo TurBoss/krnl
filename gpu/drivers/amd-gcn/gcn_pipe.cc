@@ -8,11 +8,11 @@
 
 namespace fb::gcn {
 
-constexpr size_t kTraceOpsBytes = 6144u;
+constexpr size_t kTraceOpsBytes = 65536u;
 
 // Keeps the newest entries: the oldest whole ones make room
 void gcn_trace_op(GcnDev* d, const char* name, const uint32_t* v, uint32_t n, bool ok) {
-    if (!d->dbg_trace) return;
+    if (!d->dbg_trace || (d->trace_copies && name[0] != 'b' && name[0] != 't')) return;
     char b[256];
     size_t p = usr::append_str(b, 0, " op=");
     p = usr::append_str(b, p, name);
@@ -4243,7 +4243,7 @@ bool hw_set_hook(FbDev* self, const char* key, size_t len, uint32_t v) {
     if (is("novsync")) return d->dbg_novsync = v != 0u, true;
     if (is("upload_gpu")) return d->upload_gpu = v != 0u, true;
     if (is("trace")) {
-        d->dbg_trace = v != 0u, d->trace_next = 0u, d->trace_parsed = d->ring_wptr, d->trace_ops.clear(), d->trace_vb.clear();
+        d->dbg_trace = v != 0u, d->trace_copies = v == 2u, d->trace_next = 0u, d->trace_parsed = d->ring_wptr, d->trace_ops.clear(), d->trace_vb.clear();
         return true;
     }
     return false;

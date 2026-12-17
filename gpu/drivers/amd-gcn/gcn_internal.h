@@ -860,6 +860,7 @@ struct GcnDev {
     gpu::Vec<uint32_t> trace_ctx, trace_log;
     gpu::Vec<uint64_t> trace_vb; // with trace: vertex ranges of the draws, summed again for ctl (vbnow=)
     gpu::Vec<char> trace_ops; // with trace: 2D and pipe copies, blits and uploads, each with its result
+    bool         trace_copies = false; // trace 2: only blits and texture writes in the op log
     char         trace_path = '-'; // with trace: how the blit being traced ran (span, zs convert, DMA, draw, CPU)
     bool         dbg_nobc = false; // debug (set tex_nobc 1): compressed textures sample as 32-bit block channels
     char         dbg_last[256] = {}; // the last draw's state, shown with lost=
