@@ -17,6 +17,8 @@ struct StateGen {
 };
 extern const StateGen kState60, kState75;
 
+bool power_up60(Device& d); // the first batch with a draw
+
 // emit_compute() of the generations
 bool compute60(Device& d, Batch& b, const ComputeSetup& s);
 bool compute75(Device& d, Batch& b, const ComputeSetup& s);

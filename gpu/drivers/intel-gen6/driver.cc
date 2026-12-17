@@ -2,7 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "drivers/intel-common/render.h"
+#include "render_gen.h"
 #include "regs.h"
 #include "common/lru_cache.h"
 #include "core/mem.h"
@@ -82,7 +82,7 @@ void render_start(Device& d) {
         add(d, " rcs failed: ");
         return add(d, d.status);
     }
-    if (!render_init(d) || !rect_init(d)) {
+    if (!render_init(d) || !rect_init(d) || (d.snb() && !power_up60(d))) {
         add(d, " rcs 3d failed: ");
         return add(d, d.status);
     }

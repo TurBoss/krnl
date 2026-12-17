@@ -7,6 +7,7 @@
 
 #include "render_cmd60.h"
 #include "render_gen.h"
+#include "core/mem.h"
 #include "core/util/sw_fmt.h"
 
 namespace fb::gen6 {
@@ -101,6 +102,7 @@ void snb::fill_surface(uint32_t* p, const HwSurf& h, bool rt) {
         r.SurfaceFormat = fmt_uint_alias(4);
         r.TiledSurface = true, r.TileWalk = RENDER_SURFACE_STATE::TILEWALK_YMAJOR;
         r.Width = h.width - 1, r.Height = h.height - 1, r.Depth = r.RenderTargetViewExtent = h.depth - 1;
+        r.SurfaceBaseAddress = h.addr;
         return r.pack(p);
     }
     r.SurfaceFormat = h.format, r.SurfacePitch = h.pitch - 1, r.SurfaceBaseAddress = h.addr;
@@ -195,7 +197,7 @@ uint32_t cull_mode(abi::PipeCull c) {
 }
 
 // What all draws of a batch share besides the targets
-void emit_shared(Batch& b, const Limits& l, const DrawSetup& s, const UrbRows& rows) {
+void emit_shared(Batch& b, const Limits& l, const DrawSetup& s, const UrbRows& rows, uint32_t pixel) {
     constexpr uint32_t kRowsPerUnit = 2;
     T3DSTATE_DRAWING_RECTANGLE dr;
     dr.ClippedDrawingRectangleXMax = s.fb_width - 1, dr.ClippedDrawingRectangleYMax = s.fb_height - 1;
@@ -203,7 +205,7 @@ void emit_shared(Batch& b, const Limits& l, const DrawSetup& s, const UrbRows& r
     put_cmd(b, T3DSTATE_AA_LINE_PARAMETERS{});
     put_cmd(b, T3DSTATE_POLY_STIPPLE_OFFSET{});
     T3DSTATE_MULTISAMPLE ms;
-    ms.PixelLocation = T3DSTATE_MULTISAMPLE::CENTER, ms.NumberofMultisamples = static_cast<uint32_t>(__builtin_ctz(s.samples));
+    ms.PixelLocation = pixel, ms.NumberofMultisamples = static_cast<uint32_t>(__builtin_ctz(s.samples));
     const auto* at = P::sample_positions(4);
     ms.Sample0XOffset = at[0][0], ms.Sample0YOffset = at[0][1], ms.Sample1XOffset = at[1][0], ms.Sample1YOffset = at[1][1];
     ms.Sample2XOffset = at[2][0], ms.Sample2YOffset = at[2][1], ms.Sample3XOffset = at[3][0], ms.Sample3YOffset = at[3][1];
@@ -567,7 +569,8 @@ void emit_vertex_fetch(Batch& b, const DrawSetup& s, const eu::Program& vs) {
     }
 }
 
-bool draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows& rows) {
+// pixel: T3DSTATE_MULTISAMPLE::PixelLocation
+bool draw_at(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows& rows, uint32_t pixel) {
     if (!s.vs || !s.fs || (s.so.nbuf && !s.gs) || s.vs->prog.vue_slots > 4 * rows.vs) return false;
     if (s.gs && s.gs->prog.gs_entry_rows > rows.gs) return false;
     const eu::Program& vs = s.vs->prog;
@@ -591,7 +594,7 @@ bool draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows& row
     const HwSurf* zs = s.has_depth ? &s.depth : s.has_stencil ? &s.stencil : nullptr;
     if (!next) emit_base(b);
     before_flush(b);
-    if (!next) emit_shared(b, limits(d), s, rows), emit_depth(b, zs);
+    if (!next) emit_shared(b, limits(d), s, rows, pixel), emit_depth(b, zs);
     emit_viewports(b, s);
     if (!emit_blend(b, s, zs) || !gather_constants(b, s, st) || !emit_tables(b, s, st, null_ss)) return false;
     emit_geometry_stages(d, b, s, st);
@@ -620,6 +623,10 @@ bool draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows& row
     return !b.oom;
 }
 
+bool draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows& rows) {
+    return draw_at(d, b, s, next, rows, T3DSTATE_MULTISAMPLE::CENTER);
+}
+
 // Written once the commands before it have finished and their targets are flushed
 void timestamp(Batch& b, uint64_t addr) {
     before_flush(b);
@@ -637,5 +644,29 @@ void threads(const Device& d, uint32_t n[3]) {
 } // namespace
 
 constexpr StateGen kState60 = {draw, end_of_pipe, timestamp, threads};
+
+// The first draw after graphics power was off: a point at 0, 0 that tests depth and writes nothing (PRM volume 2 part 1,
+// chapter 8, errata BK83 and BJ84). The manual gives the addresses, every entry of the GTT is valid.
+bool power_up60(Device& d) {
+    constexpr uint32_t kSize = 32, kColorAt = 0x10000, kDepthAt = 0x20000; // a page of Y tiles
+    const uint32_t black[4] = {};
+    const float at[4] = {-1.0f, -1.0f, 0.0f, 1.0f};
+    auto* s = gpu::make<DrawSetup>();
+    if (!s) return false;
+    s->vs = d.r3d->rect_vs, s->fs = d.r3d->rect_const;
+    __builtin_memcpy(s->elem_const[0], at, sizeof(at));
+    s->nrt = 1, s->rt[0].type = kSurftypeNull;
+    s->rt[0].addr = kColorAt, s->rt[0].pitch = kSize * 4, s->rt[0].width = s->rt[0].height = kSize;
+    s->has_depth = true, s->depth.format = T3DSTATE_DEPTH_BUFFER::D32_FLOAT;
+    s->depth.addr = kDepthAt, s->depth.pitch = kSize * 4, s->depth.width = s->depth.height = kSize;
+    s->ds.depth_test = true, s->ds.depth_write = false, s->ds.depth_func = abi::PipeCompare::kAlways;
+    s->view[0].vp = {0, 0, kSize, kSize, 0, 1}, s->fb_width = s->fb_height = kSize;
+    s->stage[1].cb[0].cpu = reinterpret_cast<const uint8_t*>(black), s->stage[1].cb[0].bytes = sizeof(black);
+    s->draw.prim = abi::PipePrim::kPoints, s->draw.count = s->draw.instances = 1;
+    Batch b;
+    const bool ok = draw_at(d, b, *s, false, {}, T3DSTATE_MULTISAMPLE::UL_CORNER) && render_submit(d, b);
+    gpu::destroy(s);
+    return ok || d.fail("render: the draw after power up failed");
+}
 
 } // namespace fb::gen6
