@@ -837,7 +837,7 @@ int32_t resolve(fb::FbDev* dev, PipeClient& pc, uint32_t pid, bool draw, bool in
     return st.gs_ir ? resolve_stage(dev, pc, pid, pipe::kStageGs, st.gs_ir) : 0;
 }
 
-// Built-in values that take a feature of the driver
+// Built-in values and operations that take a feature of the driver
 bool sems_ok(fb::FbDev* dev, const shader::Module& m) {
     if (m.stage == shader::Stage::kTessCtrl || m.stage == shader::Stage::kTessEval) {
         abi::PipeCaps c;
@@ -848,6 +848,13 @@ bool sems_ok(fb::FbDev* dev, const shader::Module& m) {
         abi::PipeCaps c;
         pipe_caps(dev, c);
         if (n > c.max_vertex_streams) return false;
+    }
+    for (const shader::Inst& i : m.code) {
+        if (i.op != shader::Op::kVoteAny) continue;
+        abi::PipeCaps c;
+        pipe_caps(dev, c);
+        if (!(c.features2 & abi::kPipeFeat2GroupVote)) return false;
+        break;
     }
     bool view = false, vertex = false, cull = false;
     uint32_t clip_n = 0, cull_n = 0;

@@ -694,7 +694,7 @@ constexpr uint32_t  kGcnVtxEdgeOff              = kGcnVtxRingOff + 16u; // VS: e
 constexpr uint32_t  kGcnVtxTabBytes             = kGcnVtxEdgeOff + 16u;
 // GS: s[0:1] ring table (ESGS V#, GSVS V#), s[2:3] constants, s[4:5] textures; gs2vs offset, wave id, scratch follow
 constexpr uint32_t  kGcnGsUserSgprs             = 7u;
-constexpr uint32_t  kGcnGsTabBytes              = 32u;
+constexpr uint32_t  kGcnGsTabBytes              = 16u + 16u * gpu::shader::kMaxVertexStreams; // ESGS, GSVS per stream
 constexpr uint32_t  kGcnVsUserSgprs             = 7u; // s[0:1] vtab, s[2:3] constants, s[4:5] textures, s6 base instance
 // n / d = (t + ((n - t) >> s1)) >> s2, t = mulhi(m, n), for every 32-bit n and d >= 1
 inline void gcn_vtx_divisor(uint32_t d, uint32_t out[4]) {
@@ -851,7 +851,7 @@ struct GcnDev {
     bool         pipe_active = false;
     bool         pipe_cb_dirty = false;
     bool         sh_ic_dirty = true;
-    uint64_t     last_pipe_cb_vram = ~0ULL;
+    uint64_t     last_pipe_cb_vram[gpu::pipe::kMaxTargets] = {};
     uint64_t     last_pipe_zs_vram = ~0ULL;
     GcnMsaaRegs  msaa; // multisampling registers as last written
     GcnPipeShader*      meta_sh[kGcnMetaShaders] = {}; // built on first use
@@ -1351,6 +1351,7 @@ struct GcnCgOpts {
     const struct GcnGsIn* es = nullptr;
     uint32_t es_slots = 0u;
     uint16_t gs_copy_max = 0u;
+    uint8_t gs_copy_streams = 1u; // copy shader: vertex streams of the GS, those above 0 for stream output only
     bool vs_primid = false; // VS without a GS: export the VGT primitive id (v2) for the FS
     bool edge_flag = false; // VS without a GS: export the edge flag of the vertex from its byte (kGcnVtxEdgeOff)
     uint8_t samples = 0u;   // FS: sample count InterpS takes the standard locations of (0: the input's value)
@@ -1447,6 +1448,7 @@ struct GcnPipeShader {
     // Geometry: ESGS vec4 slots per vertex (ES, GS), GSVS dwords per vertex and output vertices (GS, copy shader)
     bool     es = false, gs_copy = false;
     uint16_t esgs_slots = 0u, gsvs_comps = 0u, gs_max_vert = 0u;
+    uint8_t  gs_streams = 1u;         // GS, copy shader: vertex streams, gsvs_comps each
     uint8_t  so_nbuf = 0u;            // VS: stream output buffers (SO_EN, SO_BASE0..n-1_EN)
     struct GcnSoKey* so = nullptr;    // VS: the stream output or ES slots compiled for, owned
     struct GcnGsInfo* gsi = nullptr;  // GS: its inputs, primitives and copy shader, owned
@@ -1475,7 +1477,7 @@ struct GcnPipeShader {
 // Stream output a VS variant was compiled for
 struct GcnSoKey {
     gpu::Vec<gpu::pipe::StreamDecl> decl;
-    uint32_t nbuf = 0u, stride[abi::kPipeMaxStreamBuffers] = {};
+    uint32_t nbuf = 0u, stride[abi::kPipeMaxStreamBuffers] = {}, stream[abi::kPipeMaxStreamBuffers] = {};
     gpu::Vec<GcnGsIn> es; // ES variant: the GS inputs
 };
 struct GcnGsInfo {
@@ -1484,6 +1486,7 @@ struct GcnGsInfo {
     GcnPipeShader* copy = nullptr;   // VS stage reading the GSVS ring
     gpu::shader::GsPrim in_prim = gpu::shader::GsPrim::kPoints, out_prim = gpu::shader::GsPrim::kPoints;
     uint8_t invocations = 1u;
+    uint8_t streams = 1u;
 };
 struct GcnPsVariants {
     gpu::Vec<uint8_t> wire;           // gpu::shader::serialize() of the module
