@@ -3686,7 +3686,10 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
             const Opd pv[4] = {lo, hi, {}, {}};
             g.exp(e.target, pv, 0xF, static_cast<uint16_t>(fl | kFCompr));
         };
-        if (depth_idx >= 0 || mask_idx >= 0) { // MRTZ: depth in R, the sample mask in B (SPI_SHADER_32_ABGR)
+        if (depth_idx < 0 && mask_idx >= 0) { // MRTZ of the sample mask alone: UINT16_ABGR, B in vsrc1 (radeonsi)
+            const Opd v[4] = {{}, R(g.io_reg(g.out_vr, static_cast<uint32_t>(mask_idx), 0)), {}, {}};
+            g.exp(8u, v, 0xC, static_cast<uint16_t>(kFVm | kFCompr | (exps.empty() ? kFDone : 0)));
+        } else if (depth_idx >= 0 || mask_idx >= 0) { // MRTZ: depth in R, the sample mask in B (SPI_SHADER_32_ABGR)
             Opd v[4] = {};
             if (depth_idx >= 0) v[0] = R(g.io_reg(g.out_vr, static_cast<uint32_t>(depth_idx), 0));
             if (mask_idx >= 0) v[2] = R(g.io_reg(g.out_vr, static_cast<uint32_t>(mask_idx), 0));

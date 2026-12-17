@@ -2135,11 +2135,12 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         pm4_set_context_reg(emit, kCtxDbDepthControl, 0u);
     }
     // Z_ORDER as radeonsi: EARLY_Z_THEN_LATE_Z, LATE_Z with EXEC_ON_HIER_FAIL for storage access (never RE_Z: the
-    // Kabini locked up with it in alpha-tested draws); Z_EXPORT, KILL and MASK_EXPORT_ENABLE; MRTZ 32_R, 32_ABGR
+    // Kabini locked up with it in alpha-tested draws); Z_EXPORT, KILL and MASK_EXPORT_ENABLE; MRTZ 32_R, 32_ABGR, UINT16_ABGR
     const uint32_t z_order = fs->sbuf_mask ? (0u << 4 | 1u << 9) : (1u << 4);
     pm4_set_context_reg(emit, kCtxDbShaderControl, z_order | (fs->writes_depth ? (1u << 0) : 0u) |
                                                        (fs->uses_kill ? (1u << 6) : 0u) | (fs->writes_mask ? 1u << 8 : 0u));
-    pm4_set_context_reg(emit, kCtxSpiShaderZFormat, fs->writes_mask ? 9u : fs->writes_depth ? 1u : 0u);
+    pm4_set_context_reg(emit, kCtxSpiShaderZFormat,
+                        fs->writes_mask ? (fs->writes_depth ? kGcnSpi32Abgr : kGcnSpiUint16Abgr) : fs->writes_depth ? kGcnSpi32R : 0u);
     // DB_COUNT_CONTROL: exact sample counts (PERFECT_ZPASS_COUNTS) only for draws of an open samples query
     uint32_t count_ctl = d->gen == GcnGen::kSi ? 1u : 0u; // ZPASS_INCREMENT_DISABLE; ZPASS_ENABLE = 0 from CIK
     if (st.count_samples)
