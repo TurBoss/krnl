@@ -471,7 +471,14 @@ $(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS) $(BENCH_ELFS)
 
 LIBUSR_OBJS := \
 	$(USER_DIR)/libusr_mem.o \
-	$(USER_DIR)/libusr_alloc.o
+	$(USER_DIR)/libusr_alloc.o \
+	$(USER_DIR)/libusr_context.o
+
+$(LIBC_LIB): $(USER_DIR)/libusr_context.o
+
+$(USER_DIR)/libusr_context.o: user/libusr/context.S
+	@mkdir -p $(dir $@)
+	$(CXX) --target=$(USER_TRIPLE) $(USER_AFLAGS) -c $< -o $@
 
 ifneq ($(filter x86 ppc,$(ARCH)),)
 LIBUSR_OBJS += $(USER_DIR)/libusr_div64.o
@@ -923,10 +930,11 @@ else
 	$(LD) -pie -T user/user_pie.ld -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/pietest.o
 endif
 
-$(USER_DIR)/libctest.elf: user/libctest/main.cc include/libc/math.h $(LIBC_LIB) $(USER_LD)
+$(USER_DIR)/libctest.elf: user/libctest/main.cc user/libctest/jump.cc include/libc/math.h include/libc/setjmp.h $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/libctest/main.cc -o $(USER_DIR)/libctest.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/libctest.o $(LIBC_LIB)
+	$(CXX) $(USER_CXXFLAGS) -c user/libctest/jump.cc -o $(USER_DIR)/libctest_jump.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/libctest.o $(USER_DIR)/libctest_jump.o $(LIBC_LIB)
 
 $(USER_DIR)/cxxtest.elf: user/cxxtest/main.cc $(LIBCXX_HEADERS) $(LIBCXX_LIB) $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
