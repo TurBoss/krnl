@@ -3,9 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "bench/bench_util.h"
+#include "libc/pthread.h"
 #include "libc/stdlib.h"
-
-#if defined(__riscv) && (__riscv_xlen == 64)
 
 namespace {
 
@@ -54,12 +53,64 @@ void sort_i64(int64_t* a, int32_t n) {
     sort_i64(a + i, n - i);
 }
 
+int32_t ring_op(abi::OpCode op, uint32_t flags, uint64_t aux) {
+    abi::IoRing ring;
+    usr::ring_init(ring);
+    return usr::ring_call(ring, usr::make_sqe(op, 0, 0, 0, flags, aux));
+}
+int32_t set_cpu(uint32_t cpu) { return ring_op(abi::OpCode::kSetAffinity, 1u << cpu, 1); }
+int32_t set_rt(uint32_t priority) { return ring_op(abi::OpCode::kSetSched, priority, 2); }
+
+struct Spin {
+    uint64_t ticks, first, last;
+    int32_t error;
+};
+
+void* spin(void* arg) {
+    auto& s = *static_cast<Spin*>(arg);
+    s.error = set_rt(5); // before the move: the other one keeps CPU 1 busy
+    if (s.error == 0) s.error = set_cpu(1);
+    s.first = rdtime();
+    while ((s.last = rdtime()) - s.first < s.ticks) {}
+    return nullptr;
+}
+
+void* wait_for_byte(void* arg) {
+    char c = 0;
+    if (set_cpu(1) == 0) (void)read(*static_cast<int*>(arg), &c, 1);
+    return nullptr;
+}
+
+// Two equal real-time tasks share CPU 1 while CPU 0 wakes others there: the first has to finish before the second runs.
+bool check_fifo(uint64_t freq_hz) {
+    constexpr uint32_t kWakes = 8;
+    pthread_t waiters[kWakes], threads[2];
+    int pipes[kWakes][2];
+    Spin spins[2]{{freq_hz / 5u, 0, 0, 0}, {freq_hz / 5u, 0, 0, 0}};
+    if (set_cpu(0) != 0) return false;
+    for (uint32_t i = 0; i < kWakes; ++i)
+        if (pipe(pipes[i]) != 0 || pthread_create(&waiters[i], nullptr, wait_for_byte, &pipes[i][0]) != 0) return false;
+    usleep(50000);
+    for (uint32_t i = 0; i < 2; ++i)
+        if (pthread_create(&threads[i], nullptr, spin, &spins[i]) != 0) return false;
+    for (auto& p : pipes) {
+        usleep(20000);
+        (void)write(p[1], "x", 1);
+    }
+    for (pthread_t t : threads) pthread_join(t, nullptr);
+    for (pthread_t t : waiters) pthread_join(t, nullptr);
+    for (auto& p : pipes) close(p[0]), close(p[1]);
+    const bool ok = spins[0].error == 0 && spins[1].error == 0 &&
+                    (spins[0].last <= spins[1].first || spins[1].last <= spins[0].first);
+    printf("[bench_rt] fifo: first %llu..%llu second %llu..%llu %s\n",
+           static_cast<unsigned long long>(spins[0].first), static_cast<unsigned long long>(spins[0].last),
+           static_cast<unsigned long long>(spins[1].first), static_cast<unsigned long long>(spins[1].last), ok ? "OK" : "FAIL");
+    return ok;
+}
+
 } // namespace
 
-#endif
-
 extern "C" int main(int argc, char** argv) {
-#if defined(__riscv) && (__riscv_xlen == 64)
     uint32_t hz = 1000;
     uint32_t iters = 4000;
     if (argc >= 2) {
@@ -92,6 +143,10 @@ extern "C" int main(int argc, char** argv) {
     }
 
     const uint32_t ncpus = bench::cpu_count();
+    if (ncpus > 1 && !check_fifo(freq_hz)) {
+        printf("[bench_rt] FAIL (equal priorities take the CPU from each other)\n");
+        return 1;
+    }
     const uint32_t target_cpu = (ncpus > 1) ? 1u : 0u;
     uint64_t period_ticks = freq_hz / hz;
     if (period_ticks < 1) period_ticks = 1;
@@ -198,10 +253,4 @@ extern "C" int main(int argc, char** argv) {
            early);
     printf("[bench_rt] PASS\n");
     return 0;
-#else
-    (void)argc;
-    (void)argv;
-    printf("[bench_rt] skipped (needs RISC-V rdtime)\n");
-    return 0;
-#endif
 }

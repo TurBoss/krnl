@@ -95,16 +95,22 @@ An explicit RT class sits above the nice levels. `kSetSched` (opcode 62) sets a 
 priority 1..8 (8 highest, 0 returns to nice scheduling); setting needs uid 0 or `kCapSuper`.
 The scheduler has 8 RT levels (`g_ready[0..7]`, priority 8..1) followed by the 40 nice
 levels (`g_ready[8..47]`). RT tasks keep a 255-tick slice that no tick decrements, so they
-run until they block or a higher RT priority wakes; equal priorities are FIFO. When any RT
+run until they block, yield or a higher RT priority wakes; only then equal priorities get
+their turn. When any RT
 task is ready on a CPU, the woken-service, IPC-handoff and service-queue shortcuts are
 skipped on that CPU, so a ready RT task is never bypassed. An RT task is never preempted by
 a server heuristic. A higher-priority RT task woken on a busy allowed CPU sets
 `need_resched` and sends an IPI; `on_timer_tick` and `on_irq` compare the effective priority
 (`outranks()`: any RT over nice, higher RT value, then nice). There is no priority
 inheritance yet: an RT task should not block on low-priority servers in its control loop.
+There is no limit on their CPU time either: an RT task that never waits keeps its CPU for
+good, and with one CPU that stops everything else, the shell and the drivers included. On
+machines with more CPUs pin such tasks away from CPU 0, which takes the device interrupts.
 
 `kSleepAbs` (opcode 63) blocks until `timer_now() >= aux[0]`, an absolute deadline in timer
 counter ticks, using the same two-phase repeat behaviour as `kSleep` (returns `kErrAgain`
 while waiting; repeat the same SQE until 0). `user/bench/bench_rt.cc` pins itself to CPU 1,
 sets RT priority 8, and measures the lateness of a 1 kHz absolute-deadline loop with
-`rdtime`, reporting min/avg/p50/p99/max in ticks.
+`rdtime`, reporting min/avg/p50/p99/max in ticks. Before that it checks that two equal RT
+tasks on one CPU run one after the other while another CPU wakes tasks there. It is built
+for riscv64 only, the one architecture where programs read the counter of `kSleepAbs`.

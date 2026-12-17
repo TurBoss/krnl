@@ -3265,8 +3265,12 @@ size_t pick_ready(hal::CpuId cpu, size_t old_idx, bool expired, bool leave) {
     const uint32_t start = last < g_task_count ? static_cast<uint32_t>(last) : 0u;
     // A task that a service has interrupted goes on with the rest of its slice.
     const bool resume = last != old_idx && task_eligible_for_cpu(last, cpu) && g_tasks[last].time_slice != 0;
+    // A real-time task only leaves the CPU to its equals when it waits or yields.
+    const bool keep = !expired && !leave && task_eligible_for_cpu(old_idx, cpu) && g_tasks[old_idx].rt_prio != 0;
     for (uint64_t levels = g_ready_levels; levels != 0; levels &= levels - 1u) {
         const int level = __builtin_ctzll(levels);
+        if (keep && g_tasks[old_idx].ready_level == level + 1) return old_idx;
+        if (level < kRtPriLevels && resume && g_tasks[last].ready_level == level + 1) return last;
         const size_t woken = expired ? kNoTask : pick_woken(cpu, old_idx, [level](const Task& t) { return t.ready_level == level + 1; });
         if (woken != kNoTask) return woken;
         if (resume && g_tasks[last].ready_level == level + 1) return last;
@@ -3356,6 +3360,7 @@ bool held_too_long(PerCpu& pc) {
 
 // True when an RT task that may run on cpu is ready. Scans the sets because bits in g_ready_levels may be stale.
 bool any_rt_ready_for(hal::CpuId cpu) {
+    if ((g_ready_levels & ((1ULL << kRtPriLevels) - 1u)) == 0) return false;
     for (int level = 0; level < kRtPriLevels; ++level) {
         for (uint32_t i = g_ready[level].next(0); i != kern::TaskSet::kNone; i = g_ready[level].next(i + 1u)) {
             if (task_eligible_for_cpu(i, cpu)) return true;
@@ -10429,6 +10434,7 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         case abi::OpCode::kFilePosition:
             return handle_file_position(t, sqe, should_resched);
         case abi::OpCode::kYield:
+            if (t->rt_prio != 0) t->time_slice = 0;
             *should_resched = true;
             return abi::kErrOk;
         case abi::OpCode::kSignal:
