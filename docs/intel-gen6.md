@@ -450,6 +450,8 @@ not yet run on the Air.
 - Levels of colour are aligned to 4x2 texels, those of depth to 4x4.
 - All targets of a draw have to have the same size unless they have one level and one layer. So a level or a slice of a volume
   is bound as a surface of its own with `X Offset` and `Y Offset` (`HwCaps::level_targets`, `slice_surface()`).
+- A lower level of depth needs the same level of colour textures of the same size, then both are bound with their level. Else the
+  draw gets a copy of the level in a buffer of its own, which is written back behind it (`zs_borrow()`).
 - Copies of compressed blocks of 16 bytes draw them as two texels of 64 bits.
 - The host test computes the place of each texel with the formulas of the PRM, for random sizes, levels and layers, and compares
   samplers, targets, copies, stores and images with it.

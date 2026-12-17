@@ -288,7 +288,7 @@ void emit_depth(Batch& b, const HwSurf* zs) {
     if (zs) {
         db.SurfaceType = T3DSTATE_DEPTH_BUFFER::SURFTYPE_2D, db.SurfaceFormat = zs->format;
         db.SurfacePitch = zs->pitch - 1, db.SurfaceBaseAddress = zs->addr;
-        db.Width = zs->width - 1, db.Height = zs->height - 1, db.MinimumArrayElement = zs->layer;
+        db.Width = zs->width - 1, db.Height = zs->height - 1, db.LOD = zs->lod, db.MinimumArrayElement = zs->layer;
         db.Depth = db.RenderTargetViewExtent = zs->depth - 1;
     }
     put_cmd(b, db);

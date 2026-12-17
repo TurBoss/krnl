@@ -621,6 +621,24 @@ bool setup_tess(Device& d, const P::State& st, DrawSetup& s, TessBind& bind, con
     return setup_stage(d, st, P::kStageTcs, *s.tcs, st.tcs_ir, bind.tcs) && setup_stage(d, st, P::kStageTes, *s.tes, &ir, bind.tes);
 }
 
+// The colour targets are the same level as depth, in textures of the same size
+bool same_level(const P::State& st) {
+    const P::Surface& z = st.zs;
+    for (uint32_t i = 0; i < st.ncolor; ++i)
+        if (const P::Surface& c = st.color[i]; c.valid() && (!is_native(c) || c.level != z.level || c.tex_width != z.tex_width ||
+            c.tex_height != z.tex_height || c.layers != z.layers || c.target == abi::PipeTexTarget::k3D || is_1d(native_texture(c))))
+            return false;
+    return true;
+}
+
+// Depth of a lower level where the hardware wants all targets to be the same one: colour is bound that way, or depth is a copy
+bool lower_depth(Device& d, const P::State& st, DrawSetup& s) {
+    if (!same_level(st)) return s.loan = true, zs_borrow(d, st.zs, s.depth);
+    for (uint32_t i = 0; i < st.ncolor; ++i)
+        if (st.color[i].valid() && !native_surface(d, st.color[i], ShadowKind::kColor, s.rt[i], false)) return false;
+    return true;
+}
+
 bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageBind* gs_stage, TessBind* tess) {
     Images images[P::kStages];
     const Images* bound[P::kStages] = {};
@@ -688,6 +706,7 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageB
             return no(d, "depth target shadow");
         if (s.has_stencil && !zs_target(d, st.zs, ShadowKind::kStencil, writes, false, s.stencil))
             return no(d, "stencil target shadow");
+        if (s.has_depth && s.depth.lod && !hw_caps(d).level_targets && !lower_depth(d, st, s)) return no(d, "depth of a lower level");
         s.fb_width = sized && s.fb_width < st.zs.width ? s.fb_width : st.zs.width;
         s.fb_height = sized && s.fb_height < st.zs.height ? s.fb_height : st.zs.height;
         s.layers = s.layers > st.zs.layers ? s.layers : st.zs.layers;
@@ -765,8 +784,8 @@ struct BatchMark {
 };
 
 // A draw without depth or stencil tests leaves the buffers of the draws before it bound, if they cover its targets.
-void keep_zs(const OpenDraws& o, DrawSetup& s, bool combined) {
-    if (!o.open || o.samples != s.samples) return;
+void keep_zs(const OpenDraws& o, DrawSetup& s, bool combined, bool levels) {
+    if (!o.open || o.samples != s.samples || (o.has_depth && o.depth.lod && !levels)) return;
     auto covers = [&](const HwSurf& z) { return z.level_w() >= s.fb_width && z.level_h() >= s.fb_height && z.depth >= s.layers; };
     if (!s.has_depth && o.has_depth && covers(o.depth)) {
         s.has_depth = true, s.depth = o.depth, s.ds.depth_test = s.ds.depth_write = false;
@@ -931,9 +950,10 @@ bool draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         s->count[k] = {q[k]->counted ? 0 : q[k]->open.gtt, q[k]->open.gtt + 8}, counts = true;
     }
     s->statistics = s->count[kCountSamples].end || !d.r3d->query[kCountSamples]; // no draw counts in somebody else's query
-    if (ok) keep_zs(d.r3d->od, *s, hw_caps(d).zs_combined);
+    if (ok) keep_zs(d.r3d->od, *s, hw_caps(d).zs_combined, hw_caps(d).level_targets);
     if (ok && !scratch_ready(d, *s)) ok = no(d, "scratch space");
     ok = ok && (append_draw(d, *s) || no(d, "draw batch")) && (!counts || draws_submit(d) || no(d, "query submission"));
+    if (ok && s->loan && (s->ds.depth_write || s->ds.stencil)) ok = draws_submit(d) && (zs_return(d, st.zs) || no(d, "depth of a lower level"));
     for (HwQuery* x : q)
         if (ok && x) x->counted = true;
     if (ok && s->has_depth && s->depth.hiz.bound() && s->ds.depth_test && s->ds.depth_write) hiz_wrote(d, st.zs);

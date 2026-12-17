@@ -49,7 +49,8 @@ struct HwCaps {
     uint32_t vertex_streams = 0; // of geometry shaders, 0: stream 0 only
     bool native_layout = false;  // textures and depth live in the hardware's layout only (render_native.cc)
     uint32_t max_store = 16384;  // bytes of an ordered write with store commands, a draw copies more than that faster
-    bool level_targets = true;   // targets of different sizes may be levels and slices, otherwise single surfaces in them
+    bool level_targets = true;   // targets of different sizes may be levels and slices, otherwise single surfaces in them; a
+                                 // depth buffer of a lower level needs colour of the same level and size
 };
 const HwCaps& hw_caps(const Device& d); // of each driver
 
@@ -214,6 +215,7 @@ struct DrawSetup {
     gpu::pipe::Blend blend[gpu::pipe::kMaxTargets];
     float blend_color[4] = {};
     bool has_depth = false, has_stencil = false;
+    bool loan = false; // depth is that of zs_borrow()
     HwSurf depth, stencil;
     gpu::pipe::DepthStencil ds;
     gpu::pipe::Raster rs;
@@ -359,6 +361,7 @@ struct Render {
     HwShader *rect_vs = nullptr, *rect_sample = nullptr, *rect_fetch = nullptr, *rect_const = nullptr,
              *rect_mono = nullptr, *rect_nearest = nullptr;
     Mem staging;                  // linear memory of reads and moves of native surfaces, grown on demand
+    Mem loan;                     // depth buffer of zs_borrow(), grown on demand
     HwShader* rect_zs[4] = {};       // + 1: between W tiles, + 2: scaled; all but the first created on first use
     HwShader* rect_depth[2] = {};    // depth from a fetched or filtered texel, created on first use
     HwShader* rect_w[2] = {};        // texel copies from and to W tiles, created on first use
@@ -526,7 +529,8 @@ uint64_t native_r8_bytes(const Device& d, const gpu::pipe::Texture& t);
 bool native_r8_copy(Device& d, const gpu::pipe::Texture& t, uint64_t gtt);
 bool native_r8_surface(const Device& d, const gpu::pipe::Texture& t, uint64_t gtt, HwSurf& out);
 // Level and layers of s as render target, depth or stencil buffer, or for reads of that level
-bool native_surface(const Device& d, const gpu::pipe::Surface& s, ShadowKind kind, HwSurf& out);
+// single: as one surface where HwCaps::level_targets is not set
+bool native_surface(const Device& d, const gpu::pipe::Surface& s, ShadowKind kind, HwSurf& out, bool single = true);
 bool native_source(const Device& d, const gpu::pipe::Surface& s, HwSurf& out); // colour to sample: a slice of a 3D texture is 2D
 bool native_image(const Device& d, const gpu::pipe::Image& im, HwSurf& out); // for typed messages, without a format
 bool native_write(Device& d, const gpu::pipe::Texture& t, uint32_t level, uint32_t slice, const gpu::pipe::Rect& r, const void* data);
@@ -536,6 +540,10 @@ bool native_copy(Device& d, const gpu::pipe::Texture& t, uint32_t level, uint32_
                  uint64_t vram, uint32_t pitch, bool to_mem);
 bool native_hiz(const Device& d, const gpu::pipe::Texture& t, uint32_t level, HwSurf& s); // s.hiz of that level; false: it has none
 bool staging(Device& d, uint64_t bytes); // Render::staging has that size
+// A copy of depth and stencil in one buffer without other levels, for draws that cannot have them where they are. The second
+// one writes it back after the draw.
+bool zs_borrow(Device& d, const gpu::pipe::Surface& zs, HwSurf& out);
+bool zs_return(Device& d, const gpu::pipe::Surface& zs);
 bool native_move(Device& d, const gpu::pipe::Surface& dst, const gpu::pipe::Rect& dr, const gpu::pipe::Surface& src,
                  const gpu::pipe::Rect& sr, uint32_t aspect); // copy within an image; aspect: 0 or abi::kPipeCopy*
 

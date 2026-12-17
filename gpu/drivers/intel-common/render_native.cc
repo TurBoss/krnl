@@ -253,13 +253,51 @@ P::Texture native_texture(const P::Surface& s) {
     return t;
 }
 
-// Linear memory for reads and moves
-bool staging(Device& d, uint64_t bytes) {
-    Mem& m = d.r3d->staging;
+static bool grow(Device& d, Mem& m, uint64_t bytes, bool sys) {
     if (m && m.size >= bytes) return true;
     if (m) (void)gpu_idle(d), mem_free(d, m);
-    m = sys_alloc(d, bytes);
-    return m || no(d, "staging memory", static_cast<uint32_t>(bytes));
+    m = sys ? sys_alloc(d, bytes) : driver_alloc(d, bytes);
+    return m || no(d, sys ? "staging memory" : "depth buffer copy", static_cast<uint32_t>(bytes));
+}
+
+// Linear memory for reads and moves
+bool staging(Device& d, uint64_t bytes) { return grow(d, d.r3d->staging, bytes, true); }
+
+static bool loan_surface(const Device& d, const P::Surface& zs, HwSurf& s, uint64_t& bytes) {
+    Aspect a;
+    if (!target_aspect(d, zs.fmt, ShadowKind::kDepth, a)) return false;
+    s = HwSurf{};
+    s.format = a.hw, s.width = zs.width, s.height = zs.height, s.pitch = align(zs.width * a.bytes, 128);
+    s.tiled_y = true, s.depth = zs.layers;
+    const uint32_t rows = target_rows(d, ShadowKind::kDepth, zs.height);
+    if (zs.layers > 1) s.qpitch = rows, s.mip_rows = true;
+    bytes = uint64_t{align(rows * zs.layers, kTileRows)} * s.pitch;
+    return true;
+}
+
+static bool loan_copy(Device& d, const P::Surface& zs, const HwSurf& s, bool back) {
+    const P::Texture t = native_texture(zs);
+    if (!hiz_access(d, t, zs.level, 1, zs.layer, zs.layers, back, back)) return false;
+    gpu::Vec<CopyRect> list;
+    for (uint32_t l = 0; l < zs.layers; ++l)
+        if (!region_draws(d, t, zs.level, zs.layer + l, {0, 0, zs.width, zs.height}, 0, layer_of(s, l), !back, list)) return false;
+    return rect_copies(d, list.data(), static_cast<uint32_t>(list.size()));
+}
+
+bool zs_borrow(Device& d, const P::Surface& zs, HwSurf& out) {
+    uint64_t bytes;
+    if (!loan_surface(d, zs, out, bytes) || !grow(d, d.r3d->loan, bytes, false)) return false;
+    out.addr = d.r3d->loan.gtt;
+    return loan_copy(d, zs, out, false);
+}
+
+bool zs_return(Device& d, const P::Surface& zs) {
+    HwSurf s;
+    uint64_t bytes;
+    if (!loan_surface(d, zs, s, bytes)) return false;
+    s.addr = d.r3d->loan.gtt;
+    stencil_wrote(d, zs.mem);
+    return loan_copy(d, zs, s, true);
 }
 
 uint64_t native_size(const Device& d, const P::Texture& t) {
@@ -296,13 +334,13 @@ bool native_tex_surface(const Device& d, const P::Texture& t, HwSurf& out) {
     return true;
 }
 
-bool native_surface(const Device& d, const P::Surface& s, ShadowKind kind, HwSurf& out) {
+bool native_surface(const Device& d, const P::Surface& s, ShadowKind kind, HwSurf& out, bool single) {
     const P::Texture t = native_texture(s);
     Plane p;
     if (!plane_of(d, t, kind, p)) return false;
     const bool color = kind == ShadowKind::kColor;
     out = HwSurf{};
-    if (s.layers == 1 && (!p.y.tiled || (color && !hw_caps(d).level_targets && (s.level || p.y.volume)))) {
+    if (s.layers == 1 && (!p.y.tiled || (color && single && !hw_caps(d).level_targets && (s.level || p.y.volume)))) {
         out = slice_surface(d, t, p, s.level, s.layer);
     } else {
         place(d, t.mem, p, out);
