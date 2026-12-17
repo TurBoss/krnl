@@ -2,8 +2,8 @@
 
 Status: decided as the direction of the project (2026-12-17): avoid expensive copies and double shadow copies wherever possible,
 in the long run zero copy, with DMA straight from and to the pages of programs, which the GPU reaches through its page tables. It
-applies to all GPU drivers, old and new. Steps 0 and 1 are done. Step 2 is built in gpu-srv, for intel-gen6 and the software pipe;
-libvk does not use it yet.
+applies to all GPU drivers, old and new. Steps 0 and 1 are done. Step 2 is built in gpu-srv, libvk, intel-gen6 and the
+software pipe; intel-xe has it on the branch xe-shm, not tested on the hardware yet.
 "To check" marks what has not been verified in our code, in Linux or on hardware.
 
 ## Today
@@ -126,6 +126,7 @@ of the client. The order of the first and the last does not matter.
 - A driver whose page table reaches less than that sets `sys_reach`, and `sys_limit` is at most this. On intel-gen6 it is three
   quarters of the global GTT behind the aperture; the rest is for the driver.
 - One client: half of `sys_limit` in shared buffers, at most a quarter of the RAM, counted by gpu-srv alone.
+  `kGetResources` reports it in MiB (`DrmResp::vram_off`), and libvk as the size of the heap of host-visible memory.
 - Bytes count until gpu-srv has let go of the pages, not only until `kGemClose`. Whole pages count.
 
 **Who may map it.** gpu-srv creates the object (`kShmCreate` with `kShmDmaPages`) and grants it to one client, the one that sent
@@ -209,6 +210,18 @@ fill and check the data in the same way, so this shows the order of magnitude, n
 | 4 MiB | 7846 | 1155 | 1423 |
 | 16 MiB | 28478 | 5201 | 5508 |
 
+**libvk with shared buffers**, same machine and kernel, `xferbench vk -t 250` with the programs and gpu-srv of b5267f96. Median in us, in
+brackets the values of the first table:
+
+| Path | 4 KiB | 64 KiB | 1 MiB | 16 MiB | 64 MiB |
+|---|---|---|---|---|---|
+| Mapped memory, 4 KiB changed | 27 (53) | 28 (68) | 25 (280) | 27 (4079) | 26 (13535) |
+| Mapped memory, all written | 25 (53) | 32 (139) | 306 (1689) | 6470 (31830) | 26763 (132072) |
+| Staging buffer to image | 26 (46) | 36 (128) | 307 (1823) | 6593 (32032) | 26812 (132342) |
+| Read back | 25 (40) | 36 (97) | 378 (1379) | 6566 (24159) | 26129 (95631) |
+
+- 64 copies of 4 KiB by the CPU alone took 6 us at the start and at the end, so the clock did not drop.
+
 - The CPU and the GPU share a limit for heat. Under load for minutes the clock drops, so a series needs pauses, and the speed of the CPU
   with it. `/dev/cpupower` shows the clock.
 - Stores by a compute shader against draws, for small writes into buffers in use: draws are faster above 1 KiB on Gen7.5 and above 2 KiB
@@ -240,8 +253,6 @@ Each step can be merged on its own and is measured against step 0.
 
 - **The kernel ends a request after 5 s** (`kIpcReplyTimeoutTicks`). gpu-srv serves other clients between the pieces of a long copy, but
   the client that copies still waits in one request. A copy that takes longer is reported as failed although it goes on.
-- **A client cannot ask how much it may share.** It only finds out by `kErrNoMem`. libvk is to report a quarter of the RAM as the
-  size of its heap, which is too much where `sys_reach` is the limit: 640 MiB on a Haswell with 8 GiB.
 - Vertex data in system memory over PCIe is slower for the GPU than video memory. Cards with their own memory should keep
   static buffers there and use shared memory for data that changes. Step 0 has to show where the limit is.
 - Whether the driver of a card may read pages that the program is writing at the same time without harm: the result may be

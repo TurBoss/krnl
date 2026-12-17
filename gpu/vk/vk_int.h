@@ -42,6 +42,7 @@ template <class T> void destroy(const VkAllocationCallbacks* a, T* p) {
 // --- DRM transport (vk_drm.cc on krnl; host tests provide their own) ---
 struct Conn {
     uint32_t width = 0, height = 0, caps = 0, vram_bytes = 0;
+    uint64_t host_bytes = 256u << 20; // heap of the host-visible type
     char driver[16]{};
     abi::PipeCaps pipe{};
     uint32_t fmt_caps[static_cast<uint32_t>(abi::PipeFmt::kCount)]{}; // abi::kFmtCap* per PipeFmt (DrmOp::kFormatCaps)
@@ -59,6 +60,8 @@ bool drm_open(Conn& c);                                       // connects and fi
 void drm_close();
 bool drm_call(const abi::DrmReq& req, abi::DrmResp* resp);    // true when resp.status == 0
 uint8_t* drm_shm(uint32_t& shm_id, size_t& bytes);            // window shared with gpu-srv; first 64 bytes for requests
+uint8_t* buf_map(uint32_t shm_id, size_t bytes);              // pages of a buffer shared with the GPU (kDrmCapShmBuffer)
+void buf_unmap(uint32_t shm_id);
 
 // --- Formats ---
 enum : uint8_t { kAspColor = 1, kAspDepth = 2, kAspStencil = 4 };
@@ -85,8 +88,9 @@ struct Memory {
     VkDeviceSize size = 0;
     uint32_t type = 0;
     uint32_t gem = 0;         // linear GEM buffer, created on first buffer use
-    uint8_t* shadow = nullptr; // host-visible types: host copy, uploaded before use and refreshed after GPU writes
-    uint8_t* known = nullptr;  // what gem holds without the GPU writes not read back yet: tells who changed a byte
+    uint32_t shm_id = 0;       // host-visible types: the GPU uses the pages at host itself, or else
+    uint8_t* host = nullptr;   // host is a copy, uploaded before use and refreshed after GPU writes
+    uint8_t* known = nullptr;  // only with a copy: what gem holds without the GPU writes not read back yet, tells who changed a byte
     bool mapped = false, host_dirty = false;
     uint64_t upload_epoch = 0;
     uint64_t gpu_lo = ~uint64_t{0}, gpu_hi = 0; // range written by the GPU and not read back yet
@@ -405,6 +409,7 @@ inline VkResult device_status(const VkDevice_T& d, uint32_t errors) {
 }
 uint32_t gem_create(abi::DrmReq& r);
 void gem_close(VkDevice_T& d, uint32_t h);
+bool mem_host(VkDevice_T& d, Memory& m);   // host and what belongs to it; mem_release also after a failure
 bool mem_gem(VkDevice_T& d, Memory& m);    // ensures the GEM buffer exists and holds the host's data
 void mem_release(VkDevice_T& d, Memory& m);
 void mem_written(VkDevice_T& d, Memory& m, uint64_t off, uint64_t bytes);
@@ -432,6 +437,7 @@ const uint8_t* cache_find(const PipelineCache& c, const CacheKey& key, uint32_t&
 bool cache_add(PipelineCache& c, const CacheKey& key, const uint8_t* blob, uint32_t bytes);
 void shader_destroy(VkDevice_T& d, uint32_t id);
 bool image_alloc(VkDevice_T& d, Image& img);
+uint32_t image_use(VkImageUsageFlags usage); // abi::kTexUse* hint of the storage
 uint64_t image_size(const Image& img);
 uint64_t linear_level_offset(const Image& img, uint32_t level, uint32_t layer, VkDeviceSize& row_pitch,
                              VkDeviceSize& layer_pitch);
