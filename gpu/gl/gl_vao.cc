@@ -308,6 +308,7 @@ void glDeleteVertexArrays(GLsizei n, const GLuint* arrays) {
         GlVao* v = find_vao(g, arrays[i]);
         if (!v) continue;
         if (g.bound_vao == arrays[i]) bind_vao(g, 0u);
+        label_drop(GL_VERTEX_ARRAY, arrays[i]);
         usr::free(v);
         g.vaos[arrays[i] - 1u] = nullptr;
     }

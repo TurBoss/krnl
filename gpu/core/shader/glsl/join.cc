@@ -100,6 +100,7 @@ bool join(const Program* const (&src)[kLinkStages], Program& out) {
         if (!src[s]) continue;
         ok = ok && copy_module(stage_of(*src[s], s), *mods[s]) && copy(out.defaults[s], src[s]->defaults[s]);
         out.uniform_vec4s[s] = src[s]->uniform_vec4s[s], out.spare[s] = src[s]->spare[s], out.sampler_lod[s] = src[s]->sampler_lod[s];
+        out.sbuf_size[s] = src[s]->sbuf_size[s], out.image_size[s] = src[s]->image_size[s];
     }
     if (!ok) return false;
     if (g && g != v) {
@@ -120,12 +121,16 @@ bool join(const Program* const (&src)[kLinkStages], Program& out) {
         for (uint32_t k = 0; k < kLinkStages; ++k)
             if (src[k] == p) stages |= static_cast<uint8_t>(1u << k);
         const uint32_t str = static_cast<uint32_t>(out.strings.size()), uni = static_cast<uint32_t>(out.uniforms.size()),
-                       blk = static_cast<uint32_t>(out.blocks.size()), smp = static_cast<uint32_t>(out.samplers.size());
+                       blk = static_cast<uint32_t>(out.blocks.size()), smp = static_cast<uint32_t>(out.samplers.size()),
+                       sto = static_cast<uint32_t>(out.storage.size()), ctr = static_cast<uint32_t>(out.counters.size()),
+                       img = static_cast<uint32_t>(out.images.size());
         out.strings.append(p->strings.data(), p->strings.size());
         for (Uniform u : p->uniforms) {
             u.name += str, u.stages &= stages, u.location = kNoSlot;
             if (u.sampler != kNoSlot) u.sampler += smp;
             if (u.block != kNoSlot) u.block += blk;
+            if (u.counter != kNoSlot) u.counter += ctr;
+            if (u.image != kNoSlot) u.image += img;
             for (uint32_t k = 0; k < kLinkStages; ++k)
                 if (!(stages >> k & 1u)) u.offset[k] = kNoSlot;
             out.uniforms.push(u);
@@ -136,6 +141,11 @@ bool join(const Program* const (&src)[kLinkStages], Program& out) {
                 if (!(stages >> k & 1u)) b.cbuf[k] = 0;
             out.blocks.push(b);
         }
+        // Stages outside of the program keep their slots, they do not refer to them
+        for (Uniform u : p->buffer_vars) u.name += str, u.block += sto, u.stages &= stages, out.buffer_vars.push(u);
+        for (StorageBlock b : p->storage) b.name += str, b.stages &= stages, b.writes &= stages, out.storage.push(b);
+        for (StorageBlock b : p->counters) b.stages &= stages, b.writes &= stages, out.counters.push(b);
+        for (ImageUnit u : p->images) u.uniform += uni, u.stages &= stages, u.writes &= stages, out.images.push(u);
         for (SamplerUnit u : p->samplers) {
             u.uniform += uni, u.stages &= stages;
             out.samplers.push(u);
@@ -157,7 +167,7 @@ bool join(const Program* const (&src)[kLinkStages], Program& out) {
     for (uint32_t k = 0; k < kMaxCaptureBuffers; ++k) out.capture_stride[k] = last->capture_stride[k];
     out.capture_separate = last->capture_separate;
     ok = copy(out.capture_decls, last->capture_decls) && !out.strings.failed() && !out.uniforms.failed() && !out.blocks.failed() &&
-         !out.samplers.failed() && !out.attribs.failed() && !out.frag_outputs.failed() && !out.captured.failed();
+         !out.samplers.failed() && !out.storage.failed() && !out.counters.failed() && !out.buffer_vars.failed() && !out.images.failed() && !out.attribs.failed() && !out.frag_outputs.failed() && !out.captured.failed();
     for (const Module* m : mods) ok = ok && !m->failed();
     return out.ok = ok;
 }

@@ -245,8 +245,8 @@ inline uint32_t fill_mode(abi::PipePolyMode m) {
 }
 
 // Binding table size: render targets 0..7, textures from kBtTex, pulled constants from kBtCbuf, storage buffers from kBtBuf,
-// gathers from kBtGather.
-inline uint32_t bt_entries(const eu::Program& p, bool fs, uint32_t nrt) {
+// images up to image_end, gathers from kBtGather.
+inline uint32_t bt_entries(const eu::Program& p, bool fs, uint32_t nrt, uint32_t image_end = 0) {
     uint32_t n = fs ? 1 : 0;
     if (fs) {
         for (uint32_t i = 0; i < P::kMaxTargets; ++i)
@@ -258,7 +258,7 @@ inline uint32_t bt_entries(const eu::Program& p, bool fs, uint32_t nrt) {
     if (p.pull.size()) n = eu::kBtCbuf + static_cast<uint32_t>(p.pull.size());
     if (p.sbuf_mask) n = eu::kBtBuf + 32 - static_cast<uint32_t>(__builtin_clz(p.sbuf_mask));
     if (p.gather_mask) n = eu::kBtGather + 32 - static_cast<uint32_t>(__builtin_clz(p.gather_mask));
-    return n;
+    return image_end > n ? image_end : n;
 }
 
 inline uint32_t sampler_count(uint32_t n) {
@@ -296,11 +296,15 @@ void push_data(Batch& b, const eu::Program& p, const HwCbuf* cb, const HwCbuf& d
 }
 
 template <class Copy>
-bool push_constants(Batch& b, const eu::Program& p, const HwCbuf* cb, const uint32_t drv[4], uint32_t& out, bool& copied, Copy&& copy) {
+bool push_constants(Batch& b, const eu::Program& p, const StageBind& bind, const uint32_t drv[4], uint32_t& out, bool& copied, Copy&& copy) {
     if (!p.push_regs) return true;
+    uint32_t all[eu::kCsSizes][4]; // with the sizes of images
+    const bool images = bind.image_end;
+    __builtin_memcpy(all[0], drv, 16);
+    if (images) __builtin_memcpy(all[1], bind.driver[1], sizeof(all) - 16);
     uint32_t* q = nullptr;
     out = b.alloc(p.push_regs * 32, 32, &q);
-    if (q) push_data(b, p, cb, {reinterpret_cast<const uint8_t*>(drv), 0, 16}, out, copied, copy);
+    if (q) push_data(b, p, bind.cb, {reinterpret_cast<const uint8_t*>(all), 0, images ? uint32_t{sizeof(all)} : 16u}, out, copied, copy);
     return !b.oom;
 }
 
@@ -364,6 +368,14 @@ bool stage_surfaces(Batch& b, const HwSurf* rt, uint32_t nrt, const StageBind& b
         if (!q) return false;
         Hw::raw(q, bind.buf[k].addr, bind.buf[k].bytes);
         b.state[st.bt / 4 + eu::kBtBuf + k] = off;
+    }
+    for (const ImageSurf& i : bind.images) {
+        uint32_t* q = nullptr;
+        const uint32_t off = b.alloc(Hw::kSurf, Hw::kSurf, &q);
+        if (!q) return false;
+        if (i.surf.pitch == 1 && !i.surf.format) Hw::raw(q, i.surf.addr, i.surf.width);
+        else Hw::surf(q, i.surf, false);
+        b.state[st.bt / 4 + i.bti] = off;
     }
     // samplers and border colours
     uint32_t n = 0;

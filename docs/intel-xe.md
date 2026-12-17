@@ -610,7 +610,7 @@ The same backend compiles for Haswell; `Gen` holds the differences. Facts follow
   - Workarounds: 3DSTATE_HS precedes every `3DPRIMITIVE` (Wa_16011107343) because each draw has its full state; twice the
     number of instances stays below the threads (Wa_1604578095).
   - Limits: 32 vertices a patch, 32 vec4s per vertex and per patch, 1024 vec4s for a patch with all its vertices.
-- **Stencil views** (`kFmtCapTexture` of `kS8Uint`, GL_ARB_stencil_texturing; Gfx12 and Gfx6): the stencil byte is read
+- **Stencil views** (`kFmtCapTexture` of `kS8Uint`, GL_ARB_stencil_texturing, GL_ARB_texture_stencil8; Gfx12 and Gfx6): the stencil byte is read
   as a channel of the packed linear texels, alpha of `R8G8B8A8_UINT` for Z24S8 and green of `R32G32_UINT` for Z32F S8X24
   (whose X24 bits are 0). The channel select moves it to red, and the border colour is the same in all channels.
   Multisampled textures have the stencil as an interleaved `R8_UINT` surface of its own, the one that draws use.
@@ -621,10 +621,16 @@ The same backend compiles for Haswell; `Gen` holds the differences. Facts follow
 - **BC6H and BC7** (`kPipeFeat2TexBptc`; with BC1 to BC5 Vulkan `textureCompressionBC`): surface formats 417 to 420, 16 byte
   blocks laid out like BC3. Haswell has the formats too, its driver does not announce them yet. The software pipe decodes
   them with `gpu/core/util/bptc.h`.
-- **Storage buffers of graphics stages** (`PipeCaps::max_gfx_storage_bufs`, read only): vertex, geometry and fragment programs
-  read them like compute programs, with untyped messages to RAW surfaces at `kBtBuf` + binding. The hardware checks the bounds;
-  unbound ones are null surfaces and read 0. Draws, transfers and dispatches that write what the open draws read start a new
-  batch, every batch ends with a data cache flush and begins with the invalidation.
+- **Storage buffers and images of graphics stages** (`PipeCaps::max_gfx_storage_bufs`, `max_gfx_images`; `HwCaps::gfx_stores`,
+  Gfx12 only so far, for writes and images): programs of all graphics stages, also hull and domain programs, use the messages and surfaces of compute
+  programs (below), with the sizes of images in push constants. Buffers are RAW surfaces at `kBtBuf` + binding. The hardware
+  checks the bounds; unbound ones are null surfaces and read 0. Draws, transfers and dispatches that write what the open draws
+  read or write, or read what they write, start a new batch; every batch begins with a data cache flush and the invalidation.
+- **Stores of fragment shaders:** the programs run with the vector mask, so their messages that write are predicated on the
+  pixels in f1.0. The channels of the other stages are all real. It starts with the dispatch mask in g1.7 and loses discarded pixels. Images combine it with the check of the
+  coordinates in f0.0. 3DSTATE_WM forces the dispatch and puts the tests behind the program (EDSC_PSEXEC), or before it for
+  `Module::early_depth` (EDSC_PREPS); 3DSTATE_PS_EXTRA has the UAV bit (iris_state.c, genX_gfx_state.c). UNVERIFIED on
+  hardware: the order of tests and stores.
 - **Range of a storage buffer** in every stage: `RENDER_SURFACE_STATE` holds 32 bits of bytes for RAW buffers (Width 7, Height
   14, Depth 11 bits), so `max_storage_range` is 4 GiB - 4, the last dword a 32-bit byte address reaches. Haswell announces
   neither of the two.
