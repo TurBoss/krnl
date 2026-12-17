@@ -14,7 +14,7 @@ constexpr uint32_t kGap = 128;            // between tail and head
 constexpr uint32_t kMaxCommand = kRingBytes / 8, kMaxUnfenced = kRingBytes / 4;
 using intel::kHangLookUs;
 constexpr uint32_t kFenceRepeats = 32;    // Gen7 may announce a flush before its write landed (GEN7_XCS_WA)
-constexpr uint32_t kFenceDwords = 3 + kFenceRepeats * 3 + 4 + 1;
+constexpr uint32_t kFenceDwords = 3 + kFenceRepeats * 3 + 4 + 2;
 constexpr uint32_t kInvalidateDwords = 3 * kPipeControlDwords;
 
 uint32_t rd(const Engine& e, uint32_t r) { return e.d->rd(e.base + r); }
@@ -28,6 +28,8 @@ void dump(const Engine& e) {
     d.log("  ipehr ", rd(e, reg::kIpehr), " ipeir ", rd(e, reg::kIpeir));
     d.log("  instdone ", rd(e, reg::kInstdone), " eir ", rd(e, reg::kEir));
     d.log("  fence ", seqno_done(e), " of ", e.seqno);
+    d.log("  request ran ms ", e.watch.ran_us() / 1000, " without progress ", e.watch.still_us() / 1000);
+    d.log("  looks ", e.watch.looks(), " sleeps ", d.irq.sleeps);
 }
 
 // xcs_resume(): an empty, disabled ring first, then the status page, then the ring.
@@ -107,6 +109,7 @@ void emit_fence(Engine& e) {
     if (e.render) {
         if (e.d->snb()) emit_before_flush(e);
         pipe_control(e, reg::kPcCsStall | reg::kPcFlush | reg::kPcWrite | reg::kPcGtt, static_cast<uint32_t>(e.hws.gtt) + kHwsSeqno, e.seqno);
+        ring_emit(e, reg::kMiUserInterrupt);
         return;
     }
     ring_emit(e, reg::kMiFlushDw | reg::kFlushInvalidateTlb | reg::kFlushStoreDw | reg::kFlushStoreIndex);
@@ -125,6 +128,7 @@ void emit_fence(Engine& e) {
     ring_emit(e, reg::kMiFlushDw);
     ring_emit(e, 0);
     ring_emit(e, 0);
+    ring_emit(e, reg::kMiUserInterrupt);
 }
 
 // The space comes from the fences: Sandy Bridge sometimes returns a wrong RING_HEAD while the ring is busy.
@@ -244,9 +248,19 @@ bool seqno_passed(const Engine& e, uint32_t seqno) { return static_cast<int32_t>
 
 bool engine_wait(Engine& e, uint32_t seqno) {
     if (!e.ok || !close_fence(e, seqno)) return false;
-    while (!e.d->wait_for([&] { return seqno_passed(e, seqno) || e.d->sys.stopping(); }, kHangLookUs))
+    const auto wait = [&] {
+        if (e.d->irq.on) return irq_sleep(e, seqno, kHangLookUs);
+        return e.d->wait_for([&] { return seqno_passed(e, seqno) || e.d->sys.stopping(); }, kHangLookUs);
+    };
+    while (!wait())
         if (e.watch.look(*e.d, e.base, e.render, seqno_done(e), seqno)) return recover(e);
     return seqno_passed(e, seqno);
+}
+
+bool engine_finish(Engine& e, uint32_t limit_us) {
+    const uint32_t seqno = request_seqno(e);
+    if (!e.ok || !close_fence(e, seqno)) return false;
+    return e.d->wait_for([&] { return seqno_passed(e, seqno); }, limit_us) || recover(e);
 }
 
 bool engine_poll(Engine& e, uint32_t seqno) {
@@ -259,6 +273,12 @@ bool engine_poll(Engine& e, uint32_t seqno) {
 bool engine_idle(Engine& e) { return engine_wait(e, request_seqno(e)); }
 
 bool request_batch(Engine& e, uint64_t gtt) {
+    if (const uint64_t first = e.prologue; first && e.ok) { // all work goes on without it, too
+        constexpr uint32_t kLimitUs = 1000000;
+        e.prologue = 0;
+        e.d->log("rcs: the draw after power up");
+        if (!request_batch(e, first) || !engine_finish(e, kLimitUs)) e.d->log("rcs: it failed, going on without it");
+    }
     if (!ring_begin(e, 2 + kInvalidateDwords)) return false;
     emit_invalidate(e);
     ring_emit(e, reg::kMiBatchBufferStart);

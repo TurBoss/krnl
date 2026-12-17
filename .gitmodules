@@ -1,3 +1,6 @@
 [submodule "rivr"]
 	path = rivr
 	url = https://github.com/rxrbln/rivr
+[submodule "ports"]
+	path = ports
+	url = https://github.com/rxrbln/krnl-ports

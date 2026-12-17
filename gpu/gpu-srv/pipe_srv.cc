@@ -1313,7 +1313,7 @@ int32_t blit(fb::FbDev* dev, FileId file, const uint8_t* cmd) {
                : abi::kErrInval;
 }
 
-// Clipped span of an edge pair and the source origin of an unscaled axis; false when scaled or out of the source.
+// Span of an unscaled axis, clipped to the destination and to pixels with a source texel; false when scaled.
 bool unscaled_span(int32_t d0, int32_t d1, int32_t s0, int32_t s1, uint32_t clip0, uint32_t clipn, uint32_t dlim,
                    uint32_t slim, int64_t& p0, int64_t& p1, bool& mirror) {
     const int64_t dd = int64_t{d1} - d0, sd = int64_t{s1} - s0;
@@ -1323,11 +1323,11 @@ bool unscaled_span(int32_t d0, int32_t d1, int32_t s0, int32_t s1, uint32_t clip
     if (p0 < clip0) p0 = clip0;
     if (p1 > int64_t{clip0} + clipn) p1 = int64_t{clip0} + clipn;
     if (p1 > dlim) p1 = dlim;
-    if (p0 >= p1) return true;
-    // source texel of destination p: s0 + (p - d0) unmirrored, s0 - (p - d0) - 1 mirrored
-    const int64_t a = mirror ? int64_t{s0} - (p0 - d0) - 1 : int64_t{s0} + (p0 - d0);
-    const int64_t z = mirror ? int64_t{s0} - (p1 - 1 - d0) - 1 : int64_t{s0} + (p1 - 1 - d0);
-    return a >= 0 && z >= 0 && a < slim && z < slim;
+    // source texel of destination p: p + s0 - d0 unmirrored, s0 + d0 - 1 - p mirrored; pixels without one keep their value
+    const int64_t l = mirror ? int64_t{s0} + d0 - slim : int64_t{d0} - s0;
+    if (p0 < l) p0 = l;
+    if (p1 > l + slim) p1 = l + slim;
+    return true;
 }
 
 // Colour region blits through the driver's blit: unscaled spans clipped exactly with mirrored axes as flags (one

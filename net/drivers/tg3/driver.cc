@@ -280,7 +280,7 @@ bool chip_reset(Tg3& d, abi::IoRing& ring) {
     cfg_wr(ring, d.bdf, kPciState, kPciStateRom | kPciStateRomRetry);
     char row[8];
     usr::pci_format_bdf(row, d.bdf);
-    if (usr::pci_bind(ring, row, "net-srv", d.pid) < 0) { // turns decoding and bus mastering on again
+    if (usr::pci_bind(ring, row, "net-srv", d.pid) < 0) { // turns decoding on again
         usr::KlogLine(ring).s("tg3: cannot enable the PCI function after the reset");
         return false;
     }
@@ -405,6 +405,7 @@ uint32_t led_mode(uint32_t config) {
 
 // Register setup between the chip reset and the first frame.
 bool start(Tg3& d) {
+    usr::pci_dma_on(*d.ipc, d.bdf); // all blocks stand still until they are enabled below
     d.wr(kCpmuPadRing, d.rd(kCpmuPadRing) | 1u << 18); // prevents transmit hangs
     const uint32_t grc = d.rd(kGrcMode);
     d.wr(kGrcMode, (grc & ~kGrcPciePortMask) | kGrcPcieDataLink); // window to the PCIe data link registers

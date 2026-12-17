@@ -8,15 +8,34 @@ set -euo pipefail
 export OVMF="${OVMF:-/usr/share/qemu/edk2-x86_64-code.fd}"
 
 # test.sh [--smp] [arch...]: the given architectures only, otherwise all of them and the emulated devices.
-# --smp adds runs with more CPUs, --intel-pci runs only the PC device tests.
+# --smp adds runs with more CPUs, --intel-pci runs only the PC device tests, --limits lists what cannot be tested.
+# Known limits of the emulators, shown after a failure: these are no bugs of krnl. Add new ones with their cause.
+limits() {
+    cat <<'LIMITS'
+Not testable in QEMU (known limits, no need to analyze them again):
+  ppc64 mac99, USB       no controller works (pci-ohci, usb-ehci, qemu-xhci): OpenBIOS leaves bar0=0x00000000
+  usb-ehci, speed        about 100 kB/s with any USB disk: QEMU polls an idle schedule ever more slowly (async_stepdown)
+  usb-uas, Bulk-Only     the device has no Bulk-Only setting: with qemu-xhci.streams=off there is no disk
+  usb-uas, full speed    the device has high and super speed descriptors only: no UHCI or OHCI
+  usb-uas, reset         CLEAR_FEATURE(ENDPOINT_HALT) is refused ("unhandled control request (req 0x201"), so the driver
+                         always goes on to its second step, which selects the interface setting again
+  USB port reset         with a request held back by block_set_io_throttle QEMU stops altogether, monitor included: it waits
+                         for that request with its lock held. Make the driver break a transfer instead
+  aic7xxx, fw-sbp2       QEMU has no such adapter: real hardware only
+Guest shell: dd skip= reads everything before the offset. Use a partition to reach far into a disk.
+LIMITS
+}
+trap 'rc=$?; [[ $rc == 0 || $rc == 2 ]] || limits' EXIT
+
 SMP=0 ONLY=0 INTEL_PCI=0
 TARGETS=()
 for arg in "$@"; do
     case $arg in
     --smp) SMP=1 ;;
     --intel-pci) INTEL_PCI=1 ;;
+    --limits) limits; exit 0 ;;
     riscv64|aarch64|x86|x86_64|ppc|ppc64|sparc64|mips64) TARGETS+=("$arg") ONLY=1 ;;
-    *) echo "usage: $0 [--intel-pci] [--smp] [riscv64|aarch64|x86|x86_64|ppc|ppc64|sparc64|mips64]..." >&2; exit 2 ;;
+    *) echo "usage: $0 [--limits] [--intel-pci] [--smp] [riscv64|aarch64|x86|x86_64|ppc|ppc64|sparc64|mips64]..." >&2; exit 2 ;;
     esac
 done
 if [[ $INTEL_PCI == 1 ]]; then
@@ -562,7 +581,8 @@ for pat in \
     'blk-srv /dev/blk1 devfs' \
     'eth0 wired mac 52:54:00:12:34:56 driver usb-ecm usb [0-9]+ .*up link' \
     '\[sh\] 10\.0\.2\.2 icmp_echo_reply seq=1 ok' \
-    "\[sh\] usb [0-9.-]+ id=[0-9]+ 46f4:0001 ${speed} cfg=1/1 if=0:blk-srv" \
+    "\[sh\] usb [0-9.-]+ id=[0-9]+ 46f4:000[13] ${speed} cfg=1/1 if=0:blk-srv" \
+    'usb-uas: disk with a queue of [0-9]+, streams' \
     '\[sh\] usb [0-9.-]+ id=[0-9]+ 0525:a4a2 full cfg=1/2 if=0:net-srv,1:net-srv' \
     '\[sh\] usb [0-9.-]+ id=[0-9]+ 46f4:0002 full ' \
     '\[sh\] hid_input OK \(drv=usb-hid kbd=A mouse=5,2,L\)' \
@@ -570,6 +590,7 @@ for pat in \
     '\[sh\] exit 0'
 do
     [[ $opts != *usb-audio* && $pat == *46f4:0002* ]] && continue
+    [[ $opts != *usb-uas* && $pat == usb-uas:* ]] && continue
     if ! grep -Eq "${pat}" <<<"${usb_out}"; then
         echo "FAIL (usb ${hc}): missing expected pattern: ${pat}"
         echo "${usb_out}"
@@ -579,6 +600,7 @@ done
 echo "PASS (usb ${hc%%,*})"
 done <<'ROWS'
 qemu-xhci super -device usb-kbd,bus=usb.0 -device usb-mouse,bus=usb.0 -device usb-storage,drive=hd1,bus=usb.0 -device usb-net,netdev=net0,mac=52:54:00:12:34:56,bus=usb.0 -device usb-audio,audiodev=snd0,bus=usb.0
+qemu-xhci super -device usb-kbd,bus=usb.0 -device usb-mouse,bus=usb.0 -device usb-uas,id=uas,bus=usb.0 -device scsi-hd,bus=uas.0,drive=hd1 -device usb-net,netdev=net0,mac=52:54:00:12:34:56,bus=usb.0
 pci-ohci,num-ports=6 full -device usb-kbd,bus=usb.0 -device usb-mouse,bus=usb.0 -device usb-storage,drive=hd1,bus=usb.0 -device usb-net,netdev=net0,mac=52:54:00:12:34:56,bus=usb.0 -device usb-audio,audiodev=snd0,bus=usb.0
 piix3-usb-uhci full -device usb-hub,bus=usb.0,port=1 -device usb-kbd,bus=usb.0,port=1.1 -device usb-storage,drive=hd1,bus=usb.0,port=1.2 -device usb-net,netdev=net0,mac=52:54:00:12:34:56,bus=usb.0,port=2 -device usb-audio,audiodev=snd0,bus=usb.0,port=1.3
 usb-ehci high -device pci-ohci,id=slow -device usb-kbd,bus=usb.0 -device usb-storage,drive=hd1,bus=usb.0 -device usb-net,netdev=net0,mac=52:54:00:12:34:56,bus=slow.0 -device usb-audio,audiodev=snd0,bus=slow.0
@@ -613,6 +635,13 @@ else
     build/test-acpi build/test-acpi.aml
     rm -f build/test-acpi build/test-acpi.aml build/test-acpi.log
 fi
+
+echo "=== Battery values and the SMBus of the embedded controller (host) ==="
+g++ -std=c++20 -g -O1 -Wall -Wextra -Wno-missing-field-initializers -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+    -Iinclude -Iuser -Ii2c -I. -o build/test-battery scripts/test-battery.cc i2c/busses/ec_smbus.cc i2c/core/core.cc \
+    acpi/drivers/battery/battery.cc acpi/core/ec.cc
+build/test-battery
+rm -f build/test-battery
 echo "PASS (hid-report)"
 
 # The emulated adapters and input devices need a QEMU with usb-redir (QEMU_REDIR, i386 or x86_64)

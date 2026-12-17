@@ -111,6 +111,16 @@ void fill_raw(uint32_t* p, uint64_t addr, uint32_t bytes) {
     r.pack(p);
 }
 
+bool scratch_surface(const Render& r, Batch& b, const eu::Program& p, ScratchStage k, const StageState& st) {
+    if (!p.scratch) return true;
+    uint32_t* q = nullptr;
+    const uint32_t at = b.alloc(Hw::kSurf, Hw::kSurf, &q);
+    if (!q) return false;
+    fill_raw(q, r.scratch[k].gtt, static_cast<uint32_t>(r.scratch[k].size));
+    b.state[st.bt / 4 + eu::kBtScratch] = at;
+    return true;
+}
+
 // Integer formats have their border colour behind the float one, packed as the texels are (crocus_upload_border_color).
 uint32_t border_color(Batch& b, const P::Sampler& s, const HwSurf& t) {
     SAMPLER_BORDER_COLOR_STATE bc;
@@ -236,7 +246,8 @@ T3DSTATE_MULTISAMPLE multisample_state(uint32_t samples) {
     return m;
 }
 
-uint32_t scratch_code(uint32_t bytes) { return static_cast<uint32_t>(__builtin_ctz(bytes)) - 10; } // 1 KiB << code
+// 1 KiB << code. The area starts at 0 for the hardware, so that threads get their offset in the surface
+uint32_t scratch_code(uint32_t bytes) { return static_cast<uint32_t>(__builtin_ctz(bytes)) - 10; }
 
 uint32_t cull_mode(abi::PipeCull c) {
     switch (c) {
@@ -286,15 +297,6 @@ void emit_shared(Batch& b, const DrawSetup& s, const UrbLimits& l, const UrbSpli
     if (uint32_t* p = b.dw(2)) p[0] = kUrbClear, p[1] = kSemaphoreBytes / kUnit << 16 | urb.semaphores * (64 / kUnit);
 }
 
-// In the format of the buffer
-uint32_t clear_value(const HwSurf& z) {
-    uint32_t v = 0;
-    if (z.format == T3DSTATE_DEPTH_BUFFER::D16_UNORM) return gpu::sw::unorm(z.hiz.clear, 65535);
-    if (z.format == T3DSTATE_DEPTH_BUFFER::D24_UNORM_X8_UINT) return gpu::sw::unorm24(z.hiz.clear);
-    __builtin_memcpy(&v, &z.hiz.clear, 4);
-    return v;
-}
-
 // The stencil buffer takes size and layers from the depth buffer, which is there without depth for that
 // (isl_emit_depth_stencil_hiz).
 void emit_depth(Batch& b, const DrawSetup& s) {
@@ -321,7 +323,7 @@ void emit_depth(Batch& b, const DrawSetup& s) {
     if (s.has_depth && s.depth.hiz.bound()) {
         db.HierarchicalDepthBufferEnable = true;
         hz.SurfacePitch = s.depth.hiz.pitch - 1, hz.SurfaceBaseAddress = s.depth.hiz.addr;
-        clear.DepthClearValue = clear_value(s.depth), clear.DepthClearValueValid = true;
+        clear.DepthClearValue = clear_value<T3DSTATE_DEPTH_BUFFER>(s.depth), clear.DepthClearValueValid = true;
     }
     put_cmd(b, db);
     put_cmd(b, hz);
@@ -408,7 +410,7 @@ template <class T> void put_constants(Batch& b, uint32_t regs, uint32_t data) {
     if (uint32_t* p = put_cmd(b, c); p && regs) b.reloc_cmd(p + 6);
 }
 
-bool emit_constants(Batch& b, const DrawSetup& s, StageState st[5]) {
+bool emit_constants(Batch& b, const DrawSetup& s, StageState st[5], bool tess) {
     const eu::Program &vs = s.vs->prog, &fs = s.fs->prog;
     const eu::Program* gs = s.gs ? &s.gs->prog : nullptr;
     const uint32_t base = s.draw.indexed ? static_cast<uint32_t>(s.draw.base_vertex) : s.draw.first;
@@ -430,17 +432,26 @@ bool emit_constants(Batch& b, const DrawSetup& s, StageState st[5]) {
     put_constants<T3DSTATE_CONSTANT_VS>(b, vs.push_regs, st[0].push);
     put_constants<T3DSTATE_CONSTANT_GS>(b, gs ? gs->push_regs : 0, st[2].push);
     put_constants<T3DSTATE_CONSTANT_PS>(b, fs.push_regs, st[1].push);
+    if (!tess) return !b.oom;
     put_constants<T3DSTATE_CONSTANT_HS>(b, s.tes ? s.tcs->prog.push_regs : 0, st[3].push);
     put_constants<T3DSTATE_CONSTANT_DS>(b, s.tes ? s.tes->prog.push_regs : 0, st[4].push);
     return !b.oom;
 }
 
-bool emit_tables(Batch& b, const DrawSetup& s, StageState st[5], uint32_t null_ss) {
+bool emit_tables(const Render& r, Batch& b, const DrawSetup& s, StageState st[5], uint32_t null_ss) {
     if (!stage_surfaces<Hw>(b, s, s.stage[0], s.vs->prog, null_ss, st[0]) ||
         !stage_surfaces<Hw>(b, s, s.stage[1], s.fs->prog, null_ss, st[1]) ||
         (s.gs && !stage_surfaces<Hw>(b, s, *s.gs_stage, s.gs->prog, null_ss, st[2])) ||
         (s.tes && (!stage_surfaces<Hw>(b, s, s.tess_stage->tcs, s.tcs->prog, null_ss, st[3]) ||
                    !stage_surfaces<Hw>(b, s, s.tess_stage->tes, s.tes->prog, null_ss, st[4]))))
+        return false;
+    const auto scratch = [&](const HwShader* h, ScratchStage k) {
+        if (!h || !h->prog.scratch) return true;
+        for (uint32_t i = st[k].nbt; i < kFullTable; ++i) b.state[st[k].bt / 4 + i] = null_ss;
+        return scratch_surface(r, b, h->prog, k, st[k]);
+    };
+    if (!scratch(s.vs, kScratchVs) || !scratch(s.fs, kScratchFs) || !scratch(s.gs, kScratchGs) ||
+        (s.tes && (!scratch(s.tcs, kScratchHs) || !scratch(s.tes, kScratchDs))))
         return false;
     T3DSTATE_BINDING_TABLE_POINTERS_VS bv;
     bv.PointertoVSBindingTable = st[0].bt;
@@ -566,9 +577,7 @@ void emit_tessellation(Batch& b, const Render& r, const Limits& l, const DrawSet
         h.KernelStartPointer = s.tcs->ksp, h.BindingTableEntryCount = st[3].nbt, h.SamplerCount = sampler_count(st[3].nsamp);
         h.MaximumNumberofThreads = l.hs_threads - 1, h.InstanceCount = hs.gs_invocations - 1;
         h.DispatchGRFStartRegisterForURBData = hs.grf_start, h.SemaphoreHandle = semaphores;
-        if (hs.scratch)
-            h.PerThreadScratchSpace = scratch_code(r.scratch_thread[kScratchHs]),
-            h.ScratchSpaceBasePointer = r.scratch[kScratchHs].gtt;
+        if (hs.scratch) h.PerThreadScratchSpace = scratch_code(r.scratch_thread[kScratchHs]);
 
         const bool tri = s.domain == S::Domain::kTriangles, lines = s.domain == S::Domain::kIsolines;
         t.TEEnable = true, t.MaximumTessellationFactorOdd = 63.0f, t.MaximumTessellationFactorNotOdd = 64.0f;
@@ -585,16 +594,14 @@ void emit_tessellation(Batch& b, const Render& r, const Limits& l, const DrawSet
         d.KernelStartPointer = s.tes->ksp, d.BindingTableEntryCount = st[4].nbt, d.SamplerCount = sampler_count(st[4].nsamp);
         d.MaximumNumberofThreads = l.ds_threads - 1;
         d.DispatchGRFStartRegisterForURBData = ds.grf_start, d.PatchURBEntryReadLength = ds.urb_read_regs;
-        if (ds.scratch)
-            d.PerThreadScratchSpace = scratch_code(r.scratch_thread[kScratchDs]),
-            d.ScratchSpaceBasePointer = r.scratch[kScratchDs].gtt;
+        if (ds.scratch) d.PerThreadScratchSpace = scratch_code(r.scratch_thread[kScratchDs]);
     }
     put_cmd(b, h);
     put_cmd(b, t);
     put_cmd(b, d);
 }
 
-void emit_geometry_stages(Device& d, Batch& b, const DrawSetup& s, const StageState st[5], uint32_t semaphores) {
+void emit_geometry_stages(Device& d, Batch& b, const DrawSetup& s, const StageState st[5], bool tess, uint32_t semaphores) {
     const Limits& l = limits(d);
     const Render& r = *d.r3d;
     const eu::Program& vs = s.vs->prog;
@@ -602,9 +609,9 @@ void emit_geometry_stages(Device& d, Batch& b, const DrawSetup& s, const StageSt
     x.KernelStartPointer = s.vs->ksp, x.BindingTableEntryCount = st[0].nbt, x.SamplerCount = sampler_count(st[0].nsamp);
     x.DispatchGRFStartRegisterForURBData = vs.grf_start, x.VertexURBEntryReadLength = vs.urb_read_regs;
     x.Enable = true, x.StatisticsEnable = s.statistics, x.VSaccessesUAV = stores(s.stage[0]), x.MaximumNumberofThreads = l.vs_threads - 1;
-    if (vs.scratch) x.PerThreadScratchSpace = scratch_code(r.scratch_thread[0]), x.ScratchSpaceBasePointer = r.scratch[0].gtt;
+    if (vs.scratch) x.PerThreadScratchSpace = scratch_code(r.scratch_thread[0]);
     put_cmd(b, x);
-    emit_tessellation(b, r, l, s, st, semaphores);
+    if (tess) emit_tessellation(b, r, l, s, st, semaphores);
     T3DSTATE_GS g;
     g.StatisticsEnable = s.statistics;
     if (!s.gs) {
@@ -624,7 +631,7 @@ void emit_geometry_stages(Device& d, Batch& b, const DrawSetup& s, const StageSt
     g.ControlDataFormat = gs.gs_streams > 1 ? T3DSTATE_GS::GSCTL_SID : T3DSTATE_GS::GSCTL_CUT, g.ControlDataHeaderSize = gs.gs_ctl_hwords;
     // the provoking vertex of the odd triangles of a strip keeps its place
     g.ReorderMode = s.rs.flags & abi::kPipeRsFlatFirst ? T3DSTATE_GS::LEADING : T3DSTATE_GS::TRAILING;
-    if (gs.scratch) g.PerThreadScratchSpace = scratch_code(r.scratch_thread[2]), g.ScratchSpaceBasePointer = r.scratch[2].gtt;
+    if (gs.scratch) g.PerThreadScratchSpace = scratch_code(r.scratch_thread[2]);
     put_cmd(b, g);
 }
 
@@ -730,7 +737,7 @@ bool emit_pixel(Device& d, Batch& b, const DrawSetup& s, const StageState& st, c
     x.PushConstantEnable = fs.push_regs > 0, x.AttributeEnable = fs.fs_inputs.size() > 0, x.PSAccessesUAV = fs.stores;
     x.DualSourceBlendEnable = fs.dual_source && s.nrt && s.blend[0].enable && s.blend[0].dual_source();
     x._8PixelDispatchEnable = true, x.DispatchGRFStartRegisterForConstantSetupData0 = fs.grf_start;
-    x.oMaskPresenttoRenderTarget = fs.sample_mask;
+    x.oMaskPresenttoRenderTarget = fs.sample_mask, x.DenormalMode = fs.denormals;
     if (fs.pos_offset) x.PositionXYOffsetSelect = T3DSTATE_PS::POSOFFSET_SAMPLE;
     if (fs.per_sample && fs.simd16) { // only one width can be dispatched per sample
         x._8PixelDispatchEnable = false, x._16PixelDispatchEnable = true;
@@ -739,7 +746,7 @@ bool emit_pixel(Device& d, Batch& b, const DrawSetup& s, const StageState& st, c
         x._16PixelDispatchEnable = true, x.KernelStartPointer2 = s.fs->ksp + fs.simd16;
         x.DispatchGRFStartRegisterForConstantSetupData2 = fs.grf_start16;
     }
-    if (fs.scratch) x.PerThreadScratchSpace = scratch_code(r.scratch_thread[1]), x.ScratchSpaceBasePointer = r.scratch[1].gtt;
+    if (fs.scratch) x.PerThreadScratchSpace = scratch_code(r.scratch_thread[1]);
     put_cmd(b, x);
     return true;
 }
@@ -839,7 +846,8 @@ bool draw_or_op(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRow
         return false;
     const eu::Program& last = s.last()->prog; // feeds stream output, the clipper and the fragment shader
     const UrbLimits& l = limits(d).urb;
-    const UrbSplit urb = urb_split(l, rows);
+    const bool tess = !next || rows.hs; // without control shaders in a batch their stages are turned off once
+    const UrbSplit urb = tess ? urb_split(l, rows) : UrbSplit{};
     if (!urb.fits) return false;
     StageState st[5]; // VS, PS, GS, HS, DS
 
@@ -851,9 +859,11 @@ bool draw_or_op(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRow
         st[3].nbt = bt_entries(s.tcs->prog, false, 0, s.tess_stage->tcs.image_end);
         st[4].nbt = bt_entries(s.tes->prog, false, 0, s.tess_stage->tes.image_end);
     }
-    for (StageState& x : st) {
+    const HwShader* const stages[5] = {s.vs, s.fs, s.gs, s.tcs, s.tes};
+    for (uint32_t i = 0; i < (s.tes ? 5 : 3); ++i) {
+        StageState& x = st[i];
         uint32_t* q = nullptr;
-        x.bt = b.alloc((x.nbt ? x.nbt : 1) * 4, 32, &q);
+        x.bt = b.alloc((stages[i] ? table_entries(stages[i]->prog, x.nbt) : 1) * 4, 32, &q);
         if (!q || x.bt >= 0x10000) return false;
     }
     HwSurf none;
@@ -869,8 +879,8 @@ bool draw_or_op(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRow
         emit_depth(b, s);
     }
     emit_viewports(b, s);
-    if (!emit_blend(b, s) || !emit_constants(b, s, st) || !emit_tables(b, s, st, null_ss)) return false;
-    emit_geometry_stages(d, b, s, st, urb.semaphores);
+    if (!emit_blend(b, s) || !emit_constants(b, s, st, tess) || !emit_tables(*d.r3d, b, s, st, null_ss)) return false;
+    emit_geometry_stages(d, b, s, st, tess, urb.semaphores);
     if (!emit_streamout(b, s, last)) return false;
     emit_raster(b, s, last);
     if (!emit_pixel(d, b, s, st[1], last)) return false;

@@ -78,6 +78,7 @@ struct Engine {
     intel::HangWatch watch;
     intel::ResetLog reset_log;
     uint32_t work = 0;            // GpuWork::count
+    uint64_t prologue = 0;        // batch that goes ahead of the next one, 0: none or done
 };
 
 // A register that shows X tiles at a pool offset as linear rows in the aperture
@@ -94,6 +95,14 @@ struct Power {
     bool     rc6 = false;                 // the GT sleeps without work
     bool     awake = false;               // forcewake held
     uint32_t wake_reg = 0, ack_reg = 0;   // of forcewake
+};
+
+struct Irq {
+    uint32_t line = 0;                    // 0: none
+    bool     on = false;                  // otherwise waits poll
+    uint32_t near = 1;                    // requests whose end a wait polls for; it sleeps during the ones before
+    uint32_t missed = 0;                  // sleeps in a row that no interrupt ended
+    uint32_t sleeps = 0;
 };
 
 struct Display {
@@ -127,12 +136,16 @@ struct Device : FbDev, intel::Io {
     Engine* bcs = nullptr;
     Engine* rcs = nullptr;
     Render* r3d = nullptr;                // 3D pipeline state (pipe hooks)
+    uint32_t gs_urb = 0;                  // Sandy Bridge: URB units from which on geometry shaders had entries, 0: none
     Display disp;
     mutable Power power;
+    Irq irq;
     uint64_t shown = 0;                   // pool offset of the surface on the screen
-    Mem readback;
+    Mem readback;                         // cached rows for the CPU, one user at a time
+    bool copied_rows = false;             // the open view of a tiled surface is in there
     bool overlap = false;                 // the blitter orders overlapping copies itself
     bool overlap_x = false;               // also within X tiles
+    bool swizzled = false;                // the GPU exchanges address bits of tiles, no native layouts
     bool tiles_x = false;                 // blitter and fences agree about X tiles
     gpu::Vec<Fence> fences;
     uint64_t fence_use = 0;
@@ -183,6 +196,12 @@ bool crc_set(Device& d, uint32_t source);
 bool crc_read(const Device& d, Crc& c);
 void clock_request(Device& d, uint32_t steps);
 void power_hook(Device& d);
+
+// irq.cc
+void irq_start(Device& d, uint32_t line);
+void irq_stop(Device& d);
+bool irq_sleep(Engine& e, uint32_t seqno, uint32_t timeout_us); // until the fence; false: not reached yet
+bool irq_flip(Device& d, uint32_t at, uint32_t timeout_us);     // shows the surface and sleeps until it is on the screen
 
 // gtt.cc
 bool gtt_init(Device& d, uint32_t gmch, uint32_t bdsm);
@@ -241,6 +260,7 @@ void ring_emit(Engine& e, uint32_t v);
 void ring_submit(Engine& e);
 bool engine_idle(Engine& e);
 bool engine_wait(Engine& e, uint32_t seqno);
+bool engine_finish(Engine& e, uint32_t limit_us); // all work within the time, otherwise the engine is reset: false
 uint32_t seqno_done(const Engine& e); // newest fence reached
 bool seqno_passed(const Engine& e, uint32_t seqno);
 bool engine_poll(Engine& e, uint32_t seqno); // engine_wait() without waiting: whether the fence is reached or lost
@@ -261,11 +281,14 @@ bool rcs_park(Device& d); // before the GT may sleep; false: it must not
 // blt.cc
 bool blt_init(Device& d);
 bool color_2d_hook(FbDev* self, const ColorOp& op);
+bool tiles_read(Device& d, const ColorSurf& s, const gpu::pipe::Rect& r, CpuRows& out); // into d.readback
+bool tiles_write(Device& d, const ColorSurf& s, const gpu::pipe::Rect& r);              // back from there
 
 // tiles.cc
 inline constexpr uint32_t kTileX = 512, kTileXRows = 8; // bytes wide
 uint32_t fence_count(const Device& d);
 void fences_clear(Device& d);
+void swizzle_off(Device& d);
 void fences_drop(Device& d, uint64_t off, uint64_t bytes);
 bool fence_take(Device& d, uint64_t off, uint64_t bytes, uint32_t pitch); // until others need its register
 void color_hooks(Device& d);
@@ -273,6 +296,7 @@ void color_hooks(Device& d);
 // display.cc
 bool snb_display_init(Device& d, uint32_t fb);
 void tiling_log(const Device& d);
+uint32_t tiled_planes(const Device& d);
 bool display_take(Device& d, uint32_t fb);
 bool display_used(const Device& d, gpu::Vec<GttRange>& used);
 bool display_make_linear(Device& d, uint32_t fb);

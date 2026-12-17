@@ -1273,7 +1273,7 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     abi::DrmResp r0{};
     if (drm_call(gc, &r0) && r0.handle != 0u) {
         g.bo[0] = g.bo[1] = r0.handle;
-        g.front_present = !framebuffer;
+        g.front_present = !(r0.caps & abi::kDrmCapBoScanout); // the screen may belong to another program
         gc.flags = abi::kGemFlagVram;
         abi::DrmResp r1{};
         if (double_buffer && drm_call(gc, &r1) && r1.handle != 0u) {
@@ -2367,8 +2367,9 @@ const GLubyte* glGetString(GLenum name) {
 const GLubyte* glGetStringi(GLenum name, GLuint index) {
     if (query_reject()) return nullptr;
     const bool glsl = name == GL_SHADING_LANGUAGE_VERSION && has_glsl(ctx());
-    if (!glsl && name != GL_EXTENSIONS) return set_err(GL_INVALID_ENUM), nullptr;
-    const char* s = glsl ? glsl_version_text(index) : extension_name(index);
+    const bool spirv = name == GL_SPIR_V_EXTENSIONS && spirv_ok();
+    if (!glsl && !spirv && name != GL_EXTENSIONS) return set_err(GL_INVALID_ENUM), nullptr;
+    const char* s = glsl ? glsl_version_text(index) : spirv ? spirv_extension_name(index) : extension_name(index);
     if (!s) set_err(GL_INVALID_VALUE);
     return reinterpret_cast<const GLubyte*>(s);
 }
@@ -2644,8 +2645,11 @@ void glGetIntegerv(GLenum pname, GLint* params) {
                            pname == GL_CURRENT_SECONDARY_COLOR || pname == GL_CURRENT_NORMAL || pname == GL_COLOR_CLEAR_VALUE ||
                            pname == GL_BLEND_COLOR || pname == GL_DEPTH_RANGE || pname == GL_DEPTH_CLEAR_VALUE;
         for (int i = 0; i < n; ++i) {
-            double v = color ? (4294967295.0 * fs[i] - 1.0) / 2.0 : fs[i];
-            v = v < 0.0 ? v - 0.5 : v + 0.5;
+            if (color) {
+                params[i] = to_snorm32(fs[i]);
+                continue;
+            }
+            const double v = fs[i] < 0.0f ? fs[i] - 0.5 : fs[i] + 0.5;
             params[i] = static_cast<GLint>(v > 2147483647.0 ? 2147483647.0 : v < -2147483648.0 ? -2147483648.0 : v);
         }
         if (pname == GL_INDEX_WRITEMASK) params[0] = static_cast<GLint>(ctx().index_mask);
@@ -2918,7 +2922,7 @@ int glint::state_count(GLenum pname) {
     case GL_VIEWPORT: case GL_SCISSOR_BOX: case GL_COLOR_WRITEMASK: return 4;
     case GL_MAX_VIEWPORT_DIMS: return 2;
     case GL_COMPRESSED_TEXTURE_FORMATS: return static_cast<int>(comp_query_formats(nullptr));
-    case GL_SHADER_BINARY_FORMATS: return 0;
+    case GL_SHADER_BINARY_FORMATS: return spirv_ok();
     default: return 1;
     }
 }
@@ -3608,7 +3612,7 @@ void glGetTexParameteriv(GLenum target, GLenum pname, GLint* params) {
     if (!err.ok()) return;
     // Border colour components map to the full integer range (GL 2.1 section 6.1.2).
     if (pname == GL_TEXTURE_BORDER_COLOR) {
-        for (int i = 0; i < 4; ++i) params[i] = static_cast<GLint>(static_cast<double>(f[i]) * 2147483647.0);
+        for (int i = 0; i < 4; ++i) params[i] = to_snorm32(f[i]);
     } else if (pname == GL_TEXTURE_SWIZZLE_RGBA) {
         for (int i = 0; i < 4; ++i) params[i] = static_cast<GLint>(f[i]);
     } else {
@@ -3658,7 +3662,7 @@ void glGetTexEnviv(GLenum target, GLenum pname, GLint* params) {
     glGetTexEnvfv(target, pname, f);
     if (!err.ok()) return;
     if (pname == GL_TEXTURE_ENV_COLOR) {
-        for (int i = 0; i < 4; ++i) params[i] = static_cast<GLint>(static_cast<double>(f[i]) * 2147483647.0);
+        for (int i = 0; i < 4; ++i) params[i] = to_snorm32(f[i]);
     } else {
         params[0] = static_cast<GLint>(f[0]);
     }
@@ -4004,7 +4008,7 @@ void glGetLightiv(GLenum light, GLenum pname, GLint* params) {
     // Colours map to the full integer range (GL 2.1 section 6.1.2)
     const bool color = pname == GL_AMBIENT || pname == GL_DIFFUSE || pname == GL_SPECULAR;
     for (int i = 0; i < light_count(pname); ++i)
-        params[i] = color ? static_cast<GLint>((4294967295.0 * f[i] - 1.0) / 2.0) : static_cast<GLint>(f[i] < 0 ? f[i] - 0.5f : f[i] + 0.5f);
+        params[i] = color ? to_snorm32(f[i]) : static_cast<GLint>(f[i] < 0 ? f[i] - 0.5f : f[i] + 0.5f);
 }
 
 void glLightModelfv(GLenum pname, const GLfloat* params) {
@@ -4093,7 +4097,7 @@ void glGetMaterialiv(GLenum face, GLenum pname, GLint* params) {
     const int n = pname == GL_SHININESS ? 1 : pname == GL_COLOR_INDEXES ? 3 : 4;
     const bool color = n == 4;
     for (int i = 0; i < n; ++i)
-        params[i] = color ? static_cast<GLint>((4294967295.0 * f[i] - 1.0) / 2.0) : static_cast<GLint>(f[i] + 0.5f);
+        params[i] = color ? to_snorm32(f[i]) : static_cast<GLint>(f[i] + 0.5f);
 }
 
 void glColorMaterial(GLenum face, GLenum mode) {
@@ -5855,7 +5859,7 @@ void glDrawElements(GLenum mode, GLsizei count, GLenum type, const void* indices
     if (!draw_mode_valid(mode) || (type != GL_UNSIGNED_BYTE && type != GL_UNSIGNED_SHORT && type != GL_UNSIGNED_INT))
         return set_err(GL_INVALID_ENUM);
     if (count < 0) return set_err(GL_INVALID_VALUE);
-    if (g.in_begin || draw_invalid() || (g.core && !g.bound_ibo)) return set_err(GL_INVALID_OPERATION);
+    if (g.in_begin || draw_invalid() || (g.core && !g.bound_ibo && !indices)) return set_err(GL_INVALID_OPERATION); // client memory: undefined
     if (!xfb_mode_ok(mode) || !fb_draw_ok()) return;
     if (fb_mode()) {
         const size_t sz = type == GL_UNSIGNED_BYTE ? 1u : type == GL_UNSIGNED_SHORT ? 2u : 4u;
@@ -7918,6 +7922,8 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glGetShaderPrecisionFormat),
         GL_PROC(glReleaseShaderCompiler),
         GL_PROC(glShaderBinary),
+        GL_PROC(glSpecializeShader),
+        GL_PROC_ALIAS(glSpecializeShaderARB, glSpecializeShader),
         GL_PROC(glCreateProgram),
         GL_PROC(glAttachShader),
         GL_PROC(glDetachShader),

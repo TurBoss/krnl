@@ -398,7 +398,7 @@ bool init_mmio_dev(VirtioNetDev& d, abi::IoRing& ring, uintptr_t mmio_va) {
     return true;
 }
 
-bool init_pci_io_dev(VirtioNetDev& d, abi::IoRing& ring, uint16_t port) {
+bool init_pci_io_dev(VirtioNetDev& d, abi::IoRing& ring, const abi::PciDevInfo& pinfo, uint16_t port) {
 #if defined(__i386__) || defined(__x86_64__)
     d.is_pci = true;
     d.is_pci_mmio = false;
@@ -407,6 +407,7 @@ bool init_pci_io_dev(VirtioNetDev& d, abi::IoRing& ring, uint16_t port) {
 
     io_w8(static_cast<uint16_t>(d.io_port + 0x12), 0);
     nic_mb();
+    usr::pci_dma_on(ring, pinfo);
     io_w8(static_cast<uint16_t>(d.io_port + 0x12), 1u | 2u);
     const uint32_t dev_feats = io_r32(static_cast<uint16_t>(d.io_port + 0x00));
     io_w32(static_cast<uint16_t>(d.io_port + 0x04), dev_feats & (1u << 5));
@@ -434,12 +435,12 @@ bool init_pci_io_dev(VirtioNetDev& d, abi::IoRing& ring, uint16_t port) {
     d.post_rx_buffers();
     return true;
 #else
-    (void)d; (void)ring; (void)port;
+    (void)d; (void)ring; (void)pinfo; (void)port;
     return false;
 #endif
 }
 
-bool init_pci_mmio_dev(VirtioNetDev& d, abi::IoRing& ring, uintptr_t mmio_va) {
+bool init_pci_mmio_dev(VirtioNetDev& d, abi::IoRing& ring, const abi::PciDevInfo& pinfo, uintptr_t mmio_va) {
     d.is_pci = false;
     d.is_pci_mmio = true;
     d.mmio = mmio_va;
@@ -447,6 +448,7 @@ bool init_pci_mmio_dev(VirtioNetDev& d, abi::IoRing& ring, uintptr_t mmio_va) {
 
     pci_mmio_w8(d.mmio + 0x12, 0);
     nic_mb();
+    usr::pci_dma_on(ring, pinfo);
     pci_mmio_w8(d.mmio + 0x12, 1u | 2u);
     const uint32_t dev_feats = pci_mmio_r32(d.mmio + 0x00);
     pci_mmio_w32(d.mmio + 0x04, dev_feats & (1u << 5));
@@ -477,15 +479,15 @@ bool init_pci_mmio_dev(VirtioNetDev& d, abi::IoRing& ring, uintptr_t mmio_va) {
 
 } // namespace
 
-NicDev* probe_virtio_net_mmio(abi::IoRing& ring, uintptr_t mmio_va, uint32_t irq) {
+NicDev* probe_virtio_net_mmio(abi::IoRing& ring, uintptr_t mmio_va, const abi::PciDevInfo& pinfo) {
     if (mmio_va == 0) return nullptr;
     NicProbe<VirtioNetDev> probe(ring);
     if (!probe.dev) return nullptr;
     const bool ok = (mmio_r32(mmio_va + kVirtioMagic) == 0x74726976u)
                         ? init_mmio_dev(*probe.dev, ring, mmio_va)
-                        : init_pci_mmio_dev(*probe.dev, ring, mmio_va);
+                        : init_pci_mmio_dev(*probe.dev, ring, pinfo, mmio_va);
     if (!ok) return nullptr;
-    bind_ops(*probe.dev, ring, irq);
+    bind_ops(*probe.dev, ring, pinfo.irq);
     return probe.done();
 }
 
@@ -495,8 +497,8 @@ NicDev* probe_virtio_net_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     // Both know the legacy registers in I/O BAR 0 only, reached by port instructions or a memory window.
     if (!abi::pci_bar_is_io(pinfo, 0)) return nullptr;
     const uintptr_t mmio = abi::pci_bar_va(pinfo, 0);
-    if (!(mmio ? init_pci_mmio_dev(*probe.dev, ring, mmio)
-               : init_pci_io_dev(*probe.dev, ring, abi::pci_bar_port(pinfo, 0)))) return nullptr;
+    if (!(mmio ? init_pci_mmio_dev(*probe.dev, ring, pinfo, mmio)
+               : init_pci_io_dev(*probe.dev, ring, pinfo, abi::pci_bar_port(pinfo, 0)))) return nullptr;
     bind_ops(*probe.dev, ring, pinfo.irq);
     return probe.done();
 }

@@ -33,6 +33,7 @@ struct Device {
     uint8_t   port = 0;               // of the parent or the root hub, from 0
     uint8_t   depth = 0;
     UsbDevice dev{};
+    uint8_t   desc[18]{};             // device descriptor
     usr::Vec<uint8_t> config{};       // selected configuration with its interfaces and endpoints
     usr::Vec<Claim> claims{};
     uint8_t   hub_ports = 0;
@@ -57,8 +58,12 @@ bool    device_configure(Device* d, uint8_t value);
 int32_t device_endpoint_iface(const Device* d, uint8_t ep);
 bool    device_has_iface(const Device* d, uint8_t iface);
 
-// Called before a device goes away (main.cc).
-void device_removed(Device* d);
+// Resets a device through its port; it keeps its id, address and claims. One that does not come back as it was is
+// removed, `d` is gone then.
+bool    device_reset(Device* d);
+
+// Called before a device goes away or is reset (main.cc).
+void device_pipes_gone(Device* d);
 void device_list_changed();
 
 } // namespace usb

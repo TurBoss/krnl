@@ -59,9 +59,9 @@ bool aspect(P::PipeFmt f, ShadowKind kind, Aspect& o) {
 }
 
 // One buffer for depth and stencil holds the linear texels as they are, for either kind.
-bool target_aspect(const Device& d, P::PipeFmt f, ShadowKind kind, Aspect& o) {
+bool target_aspect(P::PipeFmt f, ShadowKind kind, bool combined, Aspect& o) {
     if (!aspect(f, kind, o)) return false;
-    if (!hw_caps(d).zs_combined || kind == ShadowKind::kColor || !P::fmt_has_stencil(f)) return true;
+    if (!combined || kind == ShadowKind::kColor || !P::fmt_has_stencil(f)) return true;
     const bool wide = f == P::PipeFmt::kZ32FloatS8X24Uint;
     if (!aspect(f, ShadowKind::kDepth, o)) return false;
     o.hw = wide ? 0 : 2, o.mask = 0xf; // D32_FLOAT_S8X24_UINT, D24_UNORM_S8_UINT
@@ -103,7 +103,7 @@ HwSurf tiled_view(const Shadow& s, const Aspect& a) {
 // All layers of a target between its linear texels, of which a shadow has some channels, and the Y tiles
 bool copy_target(Device& d, const Shadow& s, bool upload) {
     Aspect a;
-    if (!target_aspect(d, s.fmt, s.kind, a)) return false;
+    if (!target_aspect(s.fmt, s.kind, hw_caps(d).zs_combined, a)) return false;
     bool blt = s.kind == ShadowKind::kColor && d.blt_tiled && !s.linear;
     const HwSurf all = tiled_view(s, a);
     gpu::Vec<CopyRect> list;
@@ -320,7 +320,7 @@ bool zs_target(Device& d, const P::Surface& zs, ShadowKind kind, bool write, boo
     if (ms || is_native(zs))
         return (kind != ShadowKind::kDepth || hiz_access(d, native_texture(zs), ms ? 0 : zs.level, 1, zs.layer, zs.layers, write, discard)) &&
                (ms ? ms_target(d, zs, kind, out) : native_surface(d, zs, kind, out));
-    if (!target_aspect(d, zs.fmt, kind, a)) return false;
+    if (!target_aspect(zs.fmt, kind, hw_caps(d).zs_combined, a)) return false;
     if (hw_caps(d).zs_combined) kind = ShadowKind::kDepth;
     Shadow* s = find(d, zs.mem.vram, kind);
     if (s && (s->fmt != zs.fmt || !same_target(*s, zs))) {
@@ -408,16 +408,18 @@ bool depth_clear(Device& d, const P::Surface& zs, const P::Rect& r, bool depth, 
         if (hiz_clear(d, zs, z, both ? &sval : nullptr)) depth = false, sten = sten && !both;
     }
     // A part of the image is drawn, so that the hierarchical depth stays current
-    if (depth && own && hiz_draw(d, zs, t) && t.hiz.bound()) {
+    const bool tied = sten && zs_tied(d, zs);
+    if ((depth || tied) && own && hiz_draw(d, zs, t) && t.hiz.bound()) {
         HwSurf st;
         if (sten && !zs_target(d, zs, ShadowKind::kStencil, true, false, st)) return false;
-        hiz_wrote(d, zs); // before the draws: a later layer may fail
+        if (depth) hiz_wrote(d, zs); // before the draws: a later layer may fail
         for (uint32_t l = 0; l < zs.layers; ++l) {
             const HwSurf tl = layer_of(t, l), sl = sten ? layer_of(st, l) : HwSurf{};
-            if (!rect_clear_zs(d, &tl, z, sten ? &sl : nullptr, smask, sval, r)) return false;
+            if (!rect_clear_zs(d, &tl, z, sten ? &sl : nullptr, smask, sval, r, depth)) return false;
         }
         return true;
     }
+    if (tied) return no(d, "stencil without hierarchical depth");
     if (zs.samples > 1) {
         HwSurf st;
         if ((depth && !zs_target(d, zs, ShadowKind::kDepth, true, full, t)) ||
@@ -431,8 +433,8 @@ bool depth_clear(Device& d, const P::Surface& zs, const P::Rect& r, bool depth, 
     }
     if (depth) {
         Aspect a;
-        const bool one = hw_caps(d).zs_combined && has_stencil(zs), both = one && smask == 0xff;
-        if (!target_aspect(d, zs.fmt, ShadowKind::kDepth, a) ||
+        const bool one = zs_combined(d, zs), both = one && smask == 0xff;
+        if (!target_aspect(zs.fmt, ShadowKind::kDepth, one, a) ||
             !zs_target(d, zs, ShadowKind::kDepth, true, full && (!one || both), t))
             return false;
         const float zc = z < 0.0f ? 0.0f : z > 1.0f ? 1.0f : z;
@@ -456,7 +458,7 @@ bool depth_clear(Device& d, const P::Surface& zs, const P::Rect& r, bool depth, 
             if (!rect_clear_color(d, layer_of(t, l), r, c, mask)) return false;
     }
     if (sten) {
-        if (!zs_target(d, zs, ShadowKind::kStencil, true, full && smask == 0xff && !hw_caps(d).zs_combined, t)) return false;
+        if (!zs_target(d, zs, ShadowKind::kStencil, true, full && smask == 0xff && !zs_combined(d, zs), t)) return false;
         for (uint32_t l = 0; l < zs.layers; ++l) {
             const HwSurf tl = layer_of(t, l);
             if (!rect_clear_zs(d, nullptr, 0, &tl, smask, sval, r)) return false;
@@ -466,7 +468,7 @@ bool depth_clear(Device& d, const P::Surface& zs, const P::Rect& r, bool depth, 
 }
 
 // Stencil in the driver's layout is a surface of its own unless it is in the depth buffer.
-static bool stencil_apart(const Device& d, const P::Texture& t) { return (t.samples > 1 || is_native(t)) && !hw_caps(d).zs_combined; }
+static bool stencil_apart(const Device& d, const P::Texture& t) { return (t.samples > 1 || is_native(t)) && !zs_combined(d, t); }
 
 // The stencil as unsigned integer in red, G and B 0, A 1
 uint8_t channel_select(const Device& d, const P::Texture& t, uint32_t c) {
@@ -578,7 +580,7 @@ void shadow_drawn(Device& d, const HwSurf& target) {
 }
 
 void stencil_wrote(Device& d, const P::Mem& m) {
-    if (kStencilW && !hw_caps(d).zs_combined) shadows_gpu_wrote(d, m);
+    if (const HwCaps& hw = hw_caps(d); kStencilW && (!hw.zs_combined || hw.zs_apart)) shadows_gpu_wrote(d, m);
 }
 
 void shadows_free(Device& d, const P::Mem& m) {

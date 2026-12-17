@@ -3,6 +3,8 @@
 // PCI bus bindings shared by boot services and the device manager.
 #pragma once
 
+#include "abi/pci.h"
+#include "klog.h"
 #include "ring_client.h"
 
 namespace usr {
@@ -26,6 +28,36 @@ inline int32_t pci_command(abi::IoRing& ring, const char* cmd, size_t len) {
                                                 reinterpret_cast<uintptr_t>(cmd), static_cast<uint32_t>(len), 0, 117));
     ring_call(ring, make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 118));
     return rc;
+}
+
+// Lets the device do DMA; its driver has reset it before. Nothing to do for devices that are not on a PCI bus.
+inline void pci_dma_on(abi::IoRing& ring, uint32_t bdf) {
+    abi::Sqe q = make_sqe(abi::OpCode::kDevMap, 0, 0, 0, abi::kDevMapPciDmaOn, 119);
+    q.aux[0] = bdf;
+    if (const int32_t r = ring_call(ring, q); r != 0) KlogLine(ring).s("pci: no DMA for device ").x(bdf).s(", error ").u(static_cast<uint32_t>(-r));
+}
+
+inline void pci_dma_on(abi::IoRing& ring, const abi::PciDevInfo& p) {
+    if (p.vendor) pci_dma_on(ring, abi::pci_encode_bdf(p.bus, p.slot, p.func));
+}
+
+// The VirtIO boot device of kDevMap op 1 and 2; without a vendor if it is not on a PCI bus.
+inline abi::PciDevInfo pci_info_of(const abi::BlkDevInfo& boot) {
+    abi::PciDevInfo p{};
+    p.present = boot.present;
+    p.irq = boot.irq;
+    if (boot.io_port) {
+        p.bar[0].addr = boot.io_port;
+        p.bar[0].flags = abi::kPciBarIo;
+    }
+    if (boot.pci_bdf) {
+        const uint32_t bdf = boot.pci_bdf - 1u;
+        p.vendor = abi::kPciVendVirtio;
+        p.bus = static_cast<uint8_t>(bdf >> 8);
+        p.slot = static_cast<uint8_t>(bdf >> 3 & 0x1Fu);
+        p.func = static_cast<uint8_t>(bdf & 7u);
+    }
+    return p;
 }
 
 // "BB:SS.F" and NUL of an address made by pci_encode_bdf.

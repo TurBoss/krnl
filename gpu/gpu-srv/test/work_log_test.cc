@@ -208,6 +208,18 @@ void hang_watch() {
         b.now += 3600000000ull, ++want;
         check(!ask() && near(b.given_up(step, ask), kRequestUs), "nor does it after such a request");
         check(polls == !b.told, "the kernel hears of waits that block, and only of them");
+        uint32_t reading = 0; // every fourth one of the clock fails
+        const auto unsure = [&] {
+            const uint64_t t = b.now;
+            if (++reading % 4 == 0) b.now = 0;
+            const bool r = ask();
+            return b.now = t, r;
+        };
+        w.restart(), b.moves = true;
+        check(b.given_up(step, unsure) >= kRequestUs, "a clock that cannot be read is no hang");
+        w.restart(), b.moves = false;
+        const uint64_t late = b.given_up(step, unsure);
+        check(late >= kHangUs && late <= 2 * kHangUs, "and hides none");
     }
 }
 

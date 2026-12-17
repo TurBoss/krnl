@@ -20,6 +20,7 @@ namespace {
 constexpr uint32_t kW = 64, kH = 64;
 const char* who = "";
 bool others_draw = false;
+int reset_seen = -1; // end of a pipe that closes when the process that hangs the GPU is done
 int checks, failed;
 
 uint64_t ms() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return uint64_t(t.tv_sec) * 1000 + t.tv_nsec / 1000000; }
@@ -261,7 +262,8 @@ int without() {
     who = "without work";
     Dev a;
     if (!begin() || !a.open()) return 1;
-    a.right("before"), pause_ms(5000), a.right("after"), counts(a, 0, 0, 0), a.close();
+    char c;
+    a.right("before"), (void)read(reset_seen, &c, 1), a.right("after"), counts(a, 0, 0, 0), a.close();
     return end();
 }
 
@@ -338,10 +340,13 @@ extern "C" int main(int argc, char** argv) {
     if (argc > 1 && !others_draw) return !strcmp(argv[1], "long") ? takes_long() : !strcmp(argv[1], "refused") ? refused() : hangs(true);
     int (*const others[])() = {queued, without};
     pid_t pid[2];
+    int done[2];
+    if (pipe(done)) return 1;
     for (int i = 0; i < 2; ++i)
-        if ((pid[i] = fork()) == 0) exit(others[i]());
-    pause_ms(1000);
+        if ((pid[i] = fork()) == 0) close(done[1]), reset_seen = done[0], exit(others[i]());
+    close(done[0]), pause_ms(1000);
     int rc = hangs(false);
+    close(done[1]);
     for (pid_t p : pid) {
         int st = -1;
         if (p > 0) waitpid(p, &st, 0);

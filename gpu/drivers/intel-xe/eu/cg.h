@@ -49,6 +49,7 @@ struct Gen; // gen.h
 // Gfx6 is like Gfx7.5 and differs further in:
 //  - Pulled constant buffers are typed buffers of R32G32B32A32_FLOAT with a pitch of 16 bytes.
 //  - Texture channel selects of the surface come as CgOptions::tex_swizzle; 16 samplers per stage.
+//  - resinfo does not know buffers: vec4s from kTexSizes on of kDriverCb hold the texels of buffer textures.
 //  - FS: programs writing depth or two colours are SIMD8 only.
 //  - GS: one primitive per thread, grf_start 2, SVBI payload always. gs_entry_rows is the size of one vertex, an entry each.
 //    Stream output is part of the program, also without a geometry shader: the driver builds one with stream_pass() from the
@@ -68,6 +69,7 @@ inline constexpr uint32_t kBtTex = 8, kMaxTexUnits = 32, kBtCbuf = kBtTex + kMax
 inline constexpr uint32_t kBtBuf = kBtCbuf + kMaxPullBufs, kMaxBufs = 32, kBtImage = kBtBuf + kMaxBufs, kMaxImageUnits = 32;
 inline constexpr uint32_t kBtGather = kBtImage + kMaxImageUnits; // surfaces for gather4 of Program::gather_mask units
 inline constexpr uint32_t kBtEnd = 240;         // binding table indices from here on are reserved
+inline constexpr uint32_t kBtScratch = kBtEnd;  // Gfx7.5: raw buffer with the scratch memory of all threads of the stage
 inline constexpr uint32_t kImageTexelBits = 27; // log2 of the elements of a typed buffer surface
 inline constexpr uint32_t kMaxCsThreads = 64, kMaxCsThreads6 = 60; // of a workgroup; on Gfx6
 inline constexpr uint32_t kCsScratchSlots = 128;
@@ -75,6 +77,7 @@ inline constexpr uint32_t kBtShared = kBtGather; // CS on Gfx6
 // Vec4s of kDriverCb after the sizes of images. Raw buffers in Y tiles: column and row of the level, rows from layer to layer,
 // for 3D also columns from slice to slice with the level in bits 16 and up. Then the sizes of storage buffers (Gfx6)
 inline constexpr uint32_t kImagePlace = 1 + kMaxImageUnits, kCsSizes = kImagePlace + kMaxImageUnits;
+inline constexpr uint32_t kTexSizes = kCsSizes + kMaxBufs / 4; // then a dword per texture unit: texels of buffer textures (Gfx6)
 // Dwords: written by barriers; group id x, y, z; start of the shared memory in dwords; channels in use; address of the scratch
 // memory, log2 of the bytes of a slot (10 to 21)
 enum CsThread6 : uint32_t { kCsBarrier = 0, kCsGroup = 1, kCsShared = 4, kCsLanes = 5, kCsScratch = 6, kCsScratchLog = 7 };
@@ -118,7 +121,7 @@ struct CgOptions {
     uint32_t max_push_regs = 32;  // GRFs of push constants (8 dwords each), the rest is pulled
     uint32_t pull_bufs = 0;       // constant buffer bindings that are only pulled, a bit each
     uint8_t rt_count = 1;         // FS: render targets written by a color0_all shader
-    bool src0_alpha = false;      // FS: targets after the first get the alpha of output 0 for alpha to coverage
+    bool alpha_to_coverage = false; // FS: by the alpha of output 0, which the other targets get too, or into a written sample mask
     uint8_t prim_id_shift = 0;    // FS: the hardware's primitive ids are shifted right by this
     bool flatshade = false;       // FS: smooth kColor inputs are flat (glShadeModel(GL_FLAT))
     uint32_t max_array_regs = 48; // GRFs for temp arrays, larger ones live in scratch memory
@@ -212,8 +215,10 @@ struct Program {
     bool early_tests = false;     // FS: depth and stencil tests come before the program
     uint8_t color_mask = 0;       // FS: render targets written
     bool per_sample = false;      // FS: one invocation per sample, only one of the programs is dispatched
+    bool at_sample = false;       // FS: positions and inputs are those of the sample; not where only the hardware asks for per_sample
     bool pos_offset = false, sample_mask_in = false; // FS: payload pieces requested
     bool sample_mask = false;     // FS: writes the sample mask
+    bool denormals = false;       // keeps denormal doubles; FS: 3DSTATE_PS has to say so
     bool pulls_bary = false;      // FS: sends messages to the pixel interpolator
     bool sample_table = false;    // FS: depends on CgOptions::samples without per_sample
     bool dual_source = false;     // FS: target 0 gets two colours, which only SIMD8 messages carry

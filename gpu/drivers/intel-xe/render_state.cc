@@ -145,7 +145,7 @@ void fill_rss(uint32_t* p, const HwSurf& h, bool rt) {
     r.SurfaceHorizontalAlignment = static_cast<uint32_t>(__builtin_ctz(h.halign)) - 1; // HALIGN_4 is 1, 8 and 16 follow
     r.SurfaceVerticalAlignment = static_cast<uint32_t>(__builtin_ctz(h.valign)) - 1;
     r.Width = h.width - 1, r.Height = h.height - 1;
-    r.SurfacePitch = h.type == kSurftype1D ? 0 : h.pitch - 1; // ignored for 1D
+    r.SurfacePitch = h.type == kSurftype1D && !h.tiled_y ? 0 : h.pitch - 1; // ignored for linear 1D
     r.SurfaceQPitch = h.qpitch >> 2;
     r.NumberofMultisamples = static_cast<uint32_t>(__builtin_ctz(h.samples)); // MSFMT_MSS: a slice per sample
     if (h.interleaved) r.MultisampledSurfaceStorageFormat = RENDER_SURFACE_STATE::MSFMT_DEPTH_STENCIL;
@@ -158,11 +158,12 @@ void fill_rss(uint32_t* p, const HwSurf& h, bool rt) {
     r.SurfaceArray = h.type != kSurftype3D && layers > 1; // Wa_1806565034
     if (rt) {
         r.MIPCountLOD = h.lod, r.MinimumArrayElement = h.layer;
-        r.Depth = r.RenderTargetViewExtent = h.depth - 1;
+        r.Depth = h.depth - 1;
     } else {
         r.MIPCountLOD = h.levels - 1, r.SurfaceMinLOD = h.min_lod, r.MinimumArrayElement = h.layer;
         r.Depth = h.type == kSurftypeCube ? h.depth / 6 - 1 : h.depth - 1;
     }
+    r.RenderTargetViewExtent = h.depth - 1; // also of typed access
     r.ShaderChannelSelectRed = h.swizzle[0], r.ShaderChannelSelectGreen = h.swizzle[1];
     r.ShaderChannelSelectBlue = h.swizzle[2], r.ShaderChannelSelectAlpha = h.swizzle[3];
     r.SurfaceBaseAddress = h.addr;
@@ -844,7 +845,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
         T3DSTATE_WM wm;
         wm.StatisticsEnable = s.statistics;
         wm.BarycentricInterpolationMode = fs.bary_mask;
-        wm.ForceThreadDispatchEnable = fs.kills || fs.sample_mask || fs.stores ? T3DSTATE_WM::ForceON : 0;
+        wm.ForceThreadDispatchEnable = !fs.early_tests && (fs.kills || fs.sample_mask || fs.stores) ? T3DSTATE_WM::ForceON : 0; // not with PREPS
         // tests and their writes before the program when it asks for it, otherwise a program that stores runs for all pixels
         wm.EarlyDepthStencilControl = fs.early_tests ? T3DSTATE_WM::EDSC_PREPS : fs.stores ? T3DSTATE_WM::EDSC_PSEXEC : T3DSTATE_WM::EDSC_NORMAL;
         wm.PointRasterizationRule = T3DSTATE_WM::RASTRULE_UPPER_RIGHT;

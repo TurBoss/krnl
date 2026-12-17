@@ -246,8 +246,9 @@ void ohci_wait_event(FwHost* host, uint32_t timeout_ms) {
     if (!c->ring) return;
     if (c->irq_id != 0u && !c->irq_wait_broken) {
         const uint32_t ms = (timeout_ms > 0u) ? timeout_ms : 1u;
-        const int32_t r = usr::ring_call(
-            *c->ring, usr::make_sqe(abi::OpCode::kIrqWait, c->irq_id, 0, 0, ms, 230));
+        const abi::Sqe wait = usr::make_sqe(abi::OpCode::kIrqWait, c->irq_id, 0, 0, ms, 230);
+        int32_t r;
+        while ((r = usr::ring_call(*c->ring, wait)) == abi::kErrAgain) {} // the repeated call tells what ended the wait
         if (r < 0) {
             c->irq_wait_broken = true;
         } else if (r > 0) {
@@ -815,6 +816,7 @@ FwHost* probe_ohci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         }
     }
     if (!reset_ok) return nullptr;
+    usr::pci_dma_on(ring, pinfo);
 
     // 2. Enable Link Power Status (LPS) and wait for PHY/link interface ready
     w32(c.mmio, kRegHcControlSet, kHcLps);
