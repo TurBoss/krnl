@@ -854,6 +854,8 @@ private:
     }
     void op_imul(uint32_t d, Val a, Val b);
     void op_idiv(uint32_t d, Val a, Val b, bool sgn, bool mod);
+    bool op_idiv_const(uint32_t d, Val a, uint32_t dbits, bool sgn, bool mod);
+    Val mulhi_const(const Val& n, uint32_t m);
     void op_f2i(uint32_t d, Val a, bool sgn);
 
     void alu(const Inst& in);
@@ -1530,6 +1532,81 @@ void Isel::op_idiv(uint32_t d, Val a, Val b, bool sgn, bool mod) {
     emitp(mov(0, kRZ), kSetTrue(z), vr(d));
 }
 
+// High word of the 64-bit product n * m from 16-bit halves through imad24 (every partial sum fits 32 bits)
+Val Isel::mulhi_const(const Val& n, uint32_t m) {
+    const Val ml = imm_reg(m & 0xffffu), mh = imm_reg(m >> 16);
+    const Val nl = vr(vnew()), nh = vr(vnew()), p0 = vr(vnew()), t = vr(vnew()), m1 = vr(vnew()), u = vr(vnew());
+    const Val m2 = vr(vnew()), a = vr(vnew()), b = vr(vnew()), h = vr(vnew()), r = vr(vnew());
+    emit(logic_imm(0, kAnd, 0, 0xffffu), nl, n);
+    emit(shift_imm(0, 0, 16, true, false), nh, n);
+    emit(imad24(0, 0, R(rf(ml)), R(kRZ)), p0, nl, ml);
+    emit(shift_imm(0, 0, 16, true, false), t, p0);
+    emit(imad24(0, 0, R(rf(mh)), R(0)), m1, nl, mh, t);
+    emit(logic_imm(0, kAnd, 0, 0xffffu), u, m1);
+    emit(imad24(0, 0, R(rf(ml)), R(0)), m2, nh, ml, u);
+    emit(shift_imm(0, 0, 16, true, false), a, m1);
+    emit(shift_imm(0, 0, 16, true, false), b, m2);
+    emit(imad24(0, 0, R(rf(mh)), R(0)), h, nh, mh, a);
+    emit(iadd(0, 0, R(0)), r, h, kZ, b);
+    return r;
+}
+
+// Division and remainder by a constant (not 0): the magnitude quotient as a multiply-high by a magic number
+// (Granlund, Montgomery: Division by Invariant Integers using Multiplication, 1994), signs as op_idiv
+bool Isel::op_idiv_const(uint32_t d, Val a, uint32_t dbits, bool sgn, bool mod) {
+    const bool dneg = sgn && static_cast<int32_t>(dbits) < 0;
+    const uint32_t D = dneg ? 0u - dbits : dbits;
+    if (!D) return false;
+    a = reg(a, false);
+    Val n = a;
+    if (sgn) {
+        const Val na = vr(vnew());
+        n = vr(vnew());
+        emit(iadd(0, kRZ, R(rf(a)), false, true), na, kZ, kZ, a);
+        emit(iminmax(0, rf(a), R(0), true, true), n, a, na);
+    }
+    Val q = n;
+    if (!(D & (D - 1))) {
+        if (D > 1) emit(shift_imm(0, 0, static_cast<uint32_t>(__builtin_ctz(D)), true, false), q = vr(vnew()), n);
+    } else {
+        const uint32_t l = 32u - static_cast<uint32_t>(__builtin_clz(D - 1)), p = l - 1; // l = ceil(log2 D)
+        const uint64_t m = ((uint64_t{1} << (32 + p)) + D - 1) / D;
+        if (m >> 32 == 0 && m * D - (uint64_t{1} << (32 + p)) <= (uint64_t{1} << p)) { // q = mulhi(n, m) >> p
+            const Val t = mulhi_const(n, static_cast<uint32_t>(m));
+            q = vr(vnew());
+            emit(shift_imm(0, 0, p, true, false), q, t);
+        } else { // 33-bit magic: q = (t + ((n - t) >> 1)) >> (l - 1)
+            const uint32_t m2 = static_cast<uint32_t>(((uint64_t{1} << 32) * ((uint64_t{1} << l) - D)) / D + 1);
+            const Val t = mulhi_const(n, m2), u = vr(vnew()), v = vr(vnew()), w = vr(vnew());
+            emit(iadd(0, 0, R(0), false, true), u, n, kZ, t);
+            emit(shift_imm(0, 0, 1, true, false), v, u);
+            emit(iadd(0, 0, R(0)), w, v, kZ, t);
+            q = vr(vnew());
+            emit(shift_imm(0, 0, l - 1, true, false), q, w);
+        }
+    }
+    Val res = q;
+    if (mod) {
+        const Val pr = vr(vnew()), dv = imm_reg(D);
+        res = vr(vnew());
+        if (D > 0xffu && D < 0x1000000u) emit(imad24(0, 0, R(rf(dv)), R(kRZ)), pr, q, dv); // q < 2^24
+        else op_imul(pr.v, q, dv);
+        emit(iadd(0, 0, R(0), false, true), res, n, kZ, pr);
+    }
+    if (!sgn) {
+        mov_to(vr(d), res);
+        return true;
+    }
+    // quotient sign: a ^ D, remainder sign: a
+    Val s = res;
+    if (!mod && dneg) emit(iadd(0, kRZ, R(0), false, true), s = vr(vnew()), kZ, kZ, res);
+    const uint8_t c = cnew();
+    emit(discard_dst(cwrite(iset(0, kLt, 0, R(kRZ), true), c)), kZ, a, kZ, kZ, 0);
+    mov_to(vr(d), s);
+    emitp(iadd(0, kRZ, R(0), false, true), kSetTrue(c), vr(d), kZ, kZ, vr(d));
+    return true;
+}
+
 // Truncating saturating conversion; NaN -> 0 by masking with (x == x)
 void Isel::op_f2i(uint32_t d, Val a, bool sgn) {
     a.neg = a.abs = false;
@@ -1741,10 +1818,14 @@ void Isel::alu(const Inst& in) {
         case Op::kIMax: op_bin(d, s0, s1, true, [](uint8_t a, Opnd b) { return iminmax(0, a, b, true, true); }); break;
         case Op::kUMin: op_bin(d, s0, s1, true, [](uint8_t a, Opnd b) { return iminmax(0, a, b, false, false); }); break;
         case Op::kUMax: op_bin(d, s0, s1, true, [](uint8_t a, Opnd b) { return iminmax(0, a, b, true, false); }); break;
-        case Op::kIDiv: op_idiv(d, s0, s1, true, false); break;
-        case Op::kUDiv: op_idiv(d, s0, s1, false, false); break;
-        case Op::kIMod: op_idiv(d, s0, s1, true, true); break;
-        case Op::kUMod: op_idiv(d, s0, s1, false, true); break;
+        case Op::kIDiv:
+        case Op::kUDiv:
+        case Op::kIMod:
+        case Op::kUMod: {
+            const bool sg = in.op == Op::kIDiv || in.op == Op::kIMod, md = in.op == Op::kIMod || in.op == Op::kUMod;
+            if (s1.k != kImm || !op_idiv_const(d, s0, s1.v, sg, md)) op_idiv(d, s0, s1, sg, md);
+            break;
+        }
         case Op::kShl:
         case Op::kIShr:
         case Op::kUShr: { // count & 31 made explicit
