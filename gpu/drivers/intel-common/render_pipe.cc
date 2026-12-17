@@ -797,6 +797,11 @@ bool setup_dispatch(Device& d, P::State& st, const P::Dispatch& x, ComputeSetup&
     return setup_stage(d, st, P::kStageCs, *s.cs, s.stage) && (scratch_grow(d, kScratchCs, s.cs->prog.scratch) || no(d, "scratch space"));
 }
 
+[[maybe_unused]] bool dispatch_supported_hook(FbDev* self, const P::State&, const P::Dispatch& x) {
+    Device& d = dev(self);
+    return !x.indirect.size || hw_caps(d).cs_indirect || no(d, "indirect dispatch");
+}
+
 [[maybe_unused]] bool dispatch_hook(FbDev* self, P::State& st, const P::Dispatch& x) {
     Device& d = dev(self);
     if (!d.r3d || !d.r3d->ok) return no(d, "no render engine");
@@ -1041,7 +1046,7 @@ void render_hook(Device& d) {
     b.pipe_shader_destroy = shader_destroy_hook;
     b.pipe_draw = draw_hook;
     if constexpr (kCompute)
-        if (hw_caps(d).compute) b.pipe_dispatch = dispatch_hook;
+        if (hw_caps(d).compute) b.pipe_dispatch = dispatch_hook, b.pipe_dispatch_supported = dispatch_supported_hook;
     b.pipe_draw_supported = supported_hook;
     b.pipe_clear = clear_hook;
     b.pipe_blit = blit_hook, b.pipe_blit_region = blit_region_hook, b.pipe_tex_size = tex_size_hook;

@@ -21,7 +21,7 @@ const HwCaps& hw_caps(const Device& d) {
         .max_units = 16, .max_tiled_bytes = 8, .samples = 1 | 4,
         .cube_arrays = false, .surface_swizzle = false, .copy_consts = false, .system_copies = true,
         .any_restart = false, .zs_combined = true, .logic_int = false, .gather = false, .ms_blocks = true,
-        .polygon_ids = false, .cs_threads = kGt2Threads, .gs_streams = true,
+        .polygon_ids = false, .cs_threads = kGt2Threads, .cs_indirect = false, .gs_streams = true,
     };
     static constexpr HwCaps kGen60Gt1 = [] {
         HwCaps c = kGen60;
