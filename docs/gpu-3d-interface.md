@@ -474,6 +474,7 @@ instructions). They are not corrected, as step 5 removes them.
 | matrox-mga, ati-radeon, intel-i915 | old hooks become the one draw function |
 | amd-r300, amd-r600, intel-i965 | old hooks are replaced by the pipe |
 | nv-tesla, nv-fermi, amd-gcn, virtio-gpu | old hooks are removed, they have the pipe |
+| [amd-rdna](amd-rdna.md#continuing-the-driver) | Navi 23 uses the host-addressed pipe with native compute and selected graphics draws |
 | intel-xe, intel-gen6 | none |
 
 amd-r300, amd-r600 and intel-i965 have programmable hardware and get the pipe like the other cards with shaders. None of

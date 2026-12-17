@@ -2,8 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 // Exercise the recorder and matrix replay on the host, without a DRM device.
-#include "gl/gl.h"
-#include "usr/usr.h"
+#include "gl/gl_int.h"
 #include <assert.h>
 #include <stdlib.h>
 
@@ -35,12 +34,16 @@ static void record_steps(GLuint list, unsigned steps, GLenum mode = GL_COMPILE) 
 }
 
 static float translation() {
-    GLfloat matrix[16];
+    GLfloat matrix[16]{};
     glGetFloatv(GL_MODELVIEW_MATRIX, matrix);
+    assert(matrix[15] == 1.0f); // the query must have written the matrix
     return matrix[12];
 }
 
 int main() {
+    // This host fixture has no DRM device. Enable queries on the zero-initialized
+    // compatibility context before setting up the modelview stack.
+    glint::ctx().ready = true;
     glMatrixMode(GL_MODELVIEW);
     glLoadIdentity();
     // The name table grows on demand: well past the old fixed limit of 64.
@@ -88,5 +91,23 @@ int main() {
     glLoadIdentity();
     glCallList(next);
     assert(translation() == 8000);
+    assert(glGetError() == GL_NO_ERROR);
+
+    // Feedback reports clip W. Replaying a recorded vertex must preserve
+    // the original homogeneous coordinates, including a non-unit W.
+    glLoadIdentity();
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glNewList(next, GL_COMPILE);
+    glBegin(GL_POINTS);
+    glVertex4f(1, 0, 0, 4);
+    glEnd();
+    glEndList();
+    GLfloat feedback[13]{};
+    glFeedbackBuffer(13, GL_4D_COLOR_TEXTURE, feedback);
+    glRenderMode(GL_FEEDBACK);
+    glCallList(next);
+    assert(glRenderMode(GL_RENDER) == 13);
+    assert(feedback[0] == GL_POINT_TOKEN && feedback[4] == 4.0f);
     assert(glGetError() == GL_NO_ERROR);
 }

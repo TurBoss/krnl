@@ -373,7 +373,7 @@ struct GlMaterial {
 };
 
 struct GlImmVert {
-    float   x, y, z, r, g, b, a, u, v, u1, v1;
+    float   x, y, z, w, r, g, b, a, u, v, u1, v1;
     uint8_t fog_f;
 };
 
@@ -429,7 +429,7 @@ inline void init_tex_unit(GlTexUnit& tu) {
 constexpr uint32_t kMaxListNesting = 64; // GL_MAX_LIST_NESTING
 
 enum class DlOpKind : uint8_t {
-    kBegin = 1, kEnd, kVertex3f, kColor4f, kNormal3f, kTexCoord2f,
+    kBegin = 1, kEnd, kVertex4f, kColor4f, kNormal3f, kTexCoord2f,
     kEnable, kDisable, kTranslate, kRotate, kScale, kPushMat, kPopMat,
     kBindTex, kShadeModel, kRasterPos4f, kWindowPos3f, kIndexf,
     kCallList, kListBase, kClear, kClearColor, kMaterial, kLight, kLightModel, kColorMaterial, kVertexAttrib,

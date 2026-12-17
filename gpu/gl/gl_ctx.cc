@@ -619,7 +619,7 @@ GlImmVert shade_vertex(float x, float y, float z, float r, float g_c, float b, f
         tu1 = tm1.m[0] * u1 + tm1.m[4] * v1 + tm1.m[12];
         tv1 = tm1.m[1] * u1 + tm1.m[5] * v1 + tm1.m[13];
     }
-    return GlImmVert{x, y, z, r, g_c, b, a, tu0, tv0, tu1, tv1, fog_f};
+    return GlImmVert{x, y, z, 1.0f, r, g_c, b, a, tu0, tv0, tu1, tv1, fog_f};
 }
 
 void emit_screen_line(const gpu::core::util::ScreenVertex& a, const gpu::core::util::ScreenVertex& b) {
@@ -661,11 +661,16 @@ inline uint8_t xform_outcode(float x, float y, float z, float w) {
 }
 
 inline XformVert xform_vert(const Mat4& mvp, const GlImmVert& v) {
-    const float cx = mvp.m[0] * v.x + mvp.m[4] * v.y + mvp.m[8]  * v.z + mvp.m[12];
-    const float cy = mvp.m[1] * v.x + mvp.m[5] * v.y + mvp.m[9]  * v.z + mvp.m[13];
-    const float cz = mvp.m[2] * v.x + mvp.m[6] * v.y + mvp.m[10] * v.z + mvp.m[14];
-    const float cw = mvp.m[3] * v.x + mvp.m[7] * v.y + mvp.m[11] * v.z + mvp.m[15];
+    const float cx = mvp.m[0] * v.x + mvp.m[4] * v.y + mvp.m[8]  * v.z + mvp.m[12] * v.w;
+    const float cy = mvp.m[1] * v.x + mvp.m[5] * v.y + mvp.m[9]  * v.z + mvp.m[13] * v.w;
+    const float cz = mvp.m[2] * v.x + mvp.m[6] * v.y + mvp.m[10] * v.z + mvp.m[14] * v.w;
+    const float cw = mvp.m[3] * v.x + mvp.m[7] * v.y + mvp.m[11] * v.z + mvp.m[15] * v.w;
     return XformVert{cx, cy, cz, cw, v.r, v.g, v.b, v.a, v.u, v.v, v.u1, v.v1, xform_outcode(cx, cy, cz, cw), v.fog_f};
+}
+
+inline ClipVertex clip_vert(const Mat4& mvp, const GlImmVert& v) {
+    const auto c = xform_vert(mvp, v);
+    return {c.cx, c.cy, c.cz, c.cw, c.r, c.g, c.b, c.a, c.u0, c.v0};
 }
 
 inline uint32_t pack_rgba_f(float r, float g, float b, float a) {
@@ -859,8 +864,8 @@ void submit_xform_tri(XformVert a, XformVert b, XformVert c) {
 void submit_model_line(const GlImmVert& a, const GlImmVert& b) {
     GlContext& g = ctx();
     const Mat4& mvp = get_mvp();
-    const ClipVertex c0 = gpu::core::util::transform_vertex(mvp, a.x, a.y, a.z, a.r, a.g, a.b, a.u, a.v, a.a);
-    const ClipVertex c1 = gpu::core::util::transform_vertex(mvp, b.x, b.y, b.z, b.r, b.g, b.b, b.u, b.v, b.a);
+    const ClipVertex c0 = clip_vert(mvp, a);
+    const ClipVertex c1 = clip_vert(mvp, b);
     if (c0.w <= 1e-4f || c1.w <= 1e-4f) return;
     ScreenTri tmp[gpu::core::util::kMaxClippedTris]{};
     if (gpu::core::util::clip_and_project_tri(c0, c1, c1, g.vp, CullMode::kNone, tmp) > 0u) {
@@ -871,7 +876,7 @@ void submit_model_line(const GlImmVert& a, const GlImmVert& b) {
 void submit_model_point(const GlImmVert& a) {
     GlContext& g = ctx();
     const Mat4& mvp = get_mvp();
-    const ClipVertex c0 = gpu::core::util::transform_vertex(mvp, a.x, a.y, a.z, a.r, a.g, a.b, a.u, a.v, a.a);
+    const ClipVertex c0 = clip_vert(mvp, a);
     if (c0.w <= 1e-4f || c0.z < 0.0f) return;
     ScreenTri tmp[gpu::core::util::kMaxClippedTris]{};
     if (gpu::core::util::clip_and_project_tri(c0, c0, c0, g.vp, CullMode::kNone, tmp) > 0u) {
@@ -1271,7 +1276,15 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     gc.flags = abi::kGemFlagVram | (framebuffer ? abi::kGemFlagScanout : 0u);
     gc.x = abi::kTexUseTarget | (direct || (g.caps & abi::kDrmCapHwScanout) ? abi::kTexUseScanout : 0u);
     abi::DrmResp r0{};
-    if (drm_call(gc, &r0) && r0.handle != 0u) {
+    bool allocated = drm_call(gc, &r0);
+    // Another client may own the fixed scanout and the device may have no
+    // spare VRAM. Present from a private color buffer in that case.
+    if (!allocated && framebuffer && r0.status == abi::kErrNoMem) {
+        gc.flags &= ~abi::kGemFlagScanout;
+        gc.x = abi::kTexUseTarget;
+        allocated = drm_call(gc, &r0);
+    }
+    if (allocated && r0.handle != 0u) {
         g.bo[0] = g.bo[1] = r0.handle;
         g.front_present = !(r0.caps & abi::kDrmCapBoScanout); // the screen may belong to another program
         gc.flags = abi::kGemFlagVram;
@@ -2964,13 +2977,6 @@ void glGetDoublev(GLenum pname, GLdouble* params) {
 }
 
 void glVertex2fv(const GLfloat* v) { if (v) glVertex2f(v[0], v[1]); }
-void glVertex4f(GLfloat x, GLfloat y, GLfloat z, GLfloat w) {
-    if (core_rejects()) return;
-    // Selection and feedback keep the clip w; compiled lists store the projected vertex
-    if (!ctx().rec_list_id && ctx().in_begin && fb_mode()) return fb_vertex(x, y, z, w);
-    if (w != 0.0f && w != 1.0f) glVertex3f(x / w, y / w, z / w);
-    else glVertex3f(x, y, z);
-}
 void glVertex4fv(const GLfloat* v) { if (v) glVertex4f(v[0], v[1], v[2], v[3]); }
 void glVertex2d(GLdouble x, GLdouble y) { glVertex2f(static_cast<GLfloat>(x), static_cast<GLfloat>(y)); }
 void glVertex3d(GLdouble x, GLdouble y, GLdouble z) { glVertex3f(static_cast<GLfloat>(x), static_cast<GLfloat>(y), static_cast<GLfloat>(z)); }
@@ -5067,17 +5073,23 @@ void glRectf(GLfloat x1, GLfloat y1, GLfloat x2, GLfloat y2) {
     g.rec_list_id = rec;
 }
 
-void glVertex3f(GLfloat x, GLfloat y, GLfloat z) {
+void glVertex3f(GLfloat x, GLfloat y, GLfloat z) { glVertex4f(x, y, z, 1.0f); }
+
+void glVertex4f(GLfloat x, GLfloat y, GLfloat z, GLfloat w) {
     if (core_rejects()) return;
-    if (dl_record(DlOp{DlOpKind::kVertex3f, 0u, {x, y, z, 0.0f}})) return;
+    if (dl_record(DlOp{DlOpKind::kVertex4f, 0u, {x, y, z, w}})) return;
     GlContext& g = ctx();
     if (!g.in_begin) return;
-    if (fb_mode()) return fb_vertex(x, y, z, 1.0f);
-    if (glsl_active() || ff_pipe_active()) return glsl_imm_vertex(x, y, z, 1.0f);
-    const GlImmVert v = shade_vertex(x, y, z, g.cur_r, g.cur_g, g.cur_b, g.cur_a,
-                                     g.cur_nx, g.cur_ny, g.cur_nz,
-                                     tc_s(g.tex_units[0]), tc_t(g.tex_units[0]),
-                                     tc_s(g.tex_units[1]), tc_t(g.tex_units[1]));
+    if (fb_mode()) return fb_vertex(x, y, z, w);
+    if (glsl_active() || ff_pipe_active()) return glsl_imm_vertex(x, y, z, w);
+    // Legacy lighting takes Cartesian positions. Keep homogeneous coordinates
+    // for transformation, clipping and perspective-correct interpolation.
+    const float iw = w != 0.0f ? 1.0f / w : 1.0f;
+    GlImmVert v = shade_vertex(x * iw, y * iw, z * iw, g.cur_r, g.cur_g, g.cur_b, g.cur_a,
+                               g.cur_nx, g.cur_ny, g.cur_nz,
+                               tc_s(g.tex_units[0]), tc_t(g.tex_units[0]),
+                               tc_s(g.tex_units[1]), tc_t(g.tex_units[1]));
+    v.x = x, v.y = y, v.z = z, v.w = w;
     switch (g.begin_mode) {
     case GL_POINTS:
         submit_model_point(v);
@@ -5243,7 +5255,7 @@ static void exec_list(const DisplayList& dl) {
             switch (op.kind) {
             case DlOpKind::kBegin:      glBegin(op.e0); break;
             case DlOpKind::kEnd:        glEnd(); break;
-            case DlOpKind::kVertex3f:   glVertex3f(op.f[0], op.f[1], op.f[2]); break;
+            case DlOpKind::kVertex4f:   glVertex4f(op.f[0], op.f[1], op.f[2], op.f[3]); break;
             case DlOpKind::kRasterPos4f: glRasterPos4f(op.f[0], op.f[1], op.f[2], op.f[3]); break;
             case DlOpKind::kWindowPos3f: glWindowPos3f(op.f[0], op.f[1], op.f[2]); break;
             case DlOpKind::kIndexf:     glIndexf(op.f[0]); break;

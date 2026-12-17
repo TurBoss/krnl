@@ -1,0 +1,25 @@
+// AMD RDNA legacy wave32 vertex shader ABI for GFX10.x.
+// SPDX-License-Identifier: GPL-2.0-only
+#pragma once
+
+#include "drivers/amd-rdna/rdna_cg.h"
+#include "core/pipe.h"
+
+namespace fb::rdna {
+
+struct VertexShader {
+    gpu::Vec<uint32_t> code;
+    uint32_t num_vgprs = 0;
+};
+
+// v0 is the zero-based vertex record number. s[0:1] points to one raw V#
+// per VS input, s[2:3] to one raw V# per constant buffer binding, as for
+// compute. Resident streams use hardware byte bounds. Staged streams use
+// checked, rebased indices. Descriptors start at the attribute's offset
+// within record zero. Unbound locations use one vec4 from attrib_value.
+// The code depends on the IR, linked varying, input formats and strides,
+// never on the addresses, uniform values or instance of the draw.
+// Exports homogeneous position in POS0 and the linked varying in PARAM0.
+bool compile_vertex(Isa target, const gpu::pipe::State& st, uint32_t fs_input, VertexShader& out);
+
+} // namespace fb::rdna

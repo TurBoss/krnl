@@ -457,6 +457,15 @@ struct Clear {
     uint8_t stencil = 0;
 };
 
+// Validated linear storage image view. The offset is relative to tex.mem.
+struct LinearImage {
+    PipeFmt fmt = PipeFmt::kNone;
+    uint32_t w = 0, h = 0, d = 0, pitch = 0;
+    uint64_t offset = 0, slice = 0;
+    bool operator==(const LinearImage&) const = default;
+};
+bool linear_image(const Image& im, LinearImage& view);
+
 // Byte size of mip level `l` for a width x height texture of format f (one layer).
 uint64_t level_bytes(PipeFmt f, uint32_t width, uint32_t height, uint32_t l);
 // Tightly packed linear layout: offset of (level, layer) and total size; depth = layers or 3D depth. Every sample of a
