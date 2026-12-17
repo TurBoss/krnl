@@ -14,10 +14,18 @@ bool componentwise(Op op) {
     return (c == OpClass::kF || c == OpClass::kI || c == OpClass::kAny) && !is_dp(op);
 }
 
+// Components a write or a source of operations on doubles stands for
+uint8_t written(const Inst& in) { return double_result(in.op) ? double_words(in.dst.mask) : in.dst.mask; }
+uint8_t word_swizzle(const Inst& in, const Src& s) { return double_sources(in.op) ? double_swizzle(s.swizzle) : s.swizzle; }
+
 // Components of a source read by an instruction
 uint8_t read_mask(const Inst& in, const Src& s) {
     uint8_t r = 0;
-    if (componentwise(in.op)) {
+    if (is_double(in.op)) {
+        const uint8_t n = double_sources(in.op) ? double_words(in.dst.mask) : in.dst.mask, sw = word_swizzle(in, s);
+        for (uint8_t c = 0; c < 4; ++c)
+            if (n & (1u << c)) r |= static_cast<uint8_t>(1u << swz_comp(sw, c));
+    } else if (componentwise(in.op)) {
         for (uint8_t c = 0; c < 4; ++c)
             if (in.dst.mask & (1u << c)) r |= static_cast<uint8_t>(1u << swz_comp(s.swizzle, c));
     } else {
@@ -111,7 +119,7 @@ struct Opt {
 
     static bool foldable(Op op) {
         const OpClass c = op_info(op).cls;
-        return (c == OpClass::kF || c == OpClass::kI || c == OpClass::kAny) && op != Op::kDdx && op != Op::kDdy && !is_interp(op);
+        return (c == OpClass::kF || c == OpClass::kI || c == OpClass::kAny || c == OpClass::kD) && op != Op::kDdx && op != Op::kDdy && !is_interp(op);
     }
 
     // An ALU op on immediates only becomes "MOV dst, imm"
@@ -122,9 +130,10 @@ struct Opt {
         for (uint32_t i = 0; i < nsrc(in); ++i) {
             const Src& sr = in.src[i];
             if (sr.file != File::kImm || sr.rel != kNoRel) return false;
+            const uint8_t sw = word_swizzle(in, sr);
             for (uint8_t k = 0; k < 4; ++k) {
-                uint32_t x = m.imm[sr.index * 4 + swz_comp(sr.swizzle, k)];
-                if (c == OpClass::kF || (in.op == Op::kSel && i > 0)) {
+                uint32_t x = m.imm[sr.index * 4 + swz_comp(sw, k)];
+                if (c == OpClass::kF || (in.op == Op::kSel && i > 0) || (double_sources(in.op) && (k & 1))) {
                     if (sr.abs) x &= 0x7fffffffu;
                     if (sr.neg) x ^= 0x80000000u;
                 }
@@ -133,7 +142,8 @@ struct Opt {
         }
         uint32_t r[4];
         if (!eval_alu(in, s, r)) return false;
-        const Dst d = in.dst;
+        Dst d = in.dst;
+        d.mask = written(in);
         in = Inst{};
         in.op = Op::kMov, in.dst = d, in.dst.sat = false;
         in.src[0] = msrc(m.imm_u(r[0], r[1], r[2], r[3]));
@@ -176,7 +186,7 @@ struct Opt {
                 const TempArray& a = m.arrays[arr_of[in.dst.index]];
                 for (uint32_t k = 0; k < a.len; ++k) forget(a.first + k, kMaskAll);
             } else {
-                forget(in.dst.index, in.dst.mask);
+                forget(in.dst.index, written(in));
             }
         };
         bool changed = false;
@@ -288,8 +298,9 @@ struct Opt {
                         if ((rd & (1u << c)) && !known[size_t{sr.index} * 4 + c]) all = false;
                     if (!all) continue;
                     uint32_t l[4] = {};
+                    const uint8_t sw = word_swizzle(in, sr);
                     for (uint8_t k = 0; k < 4; ++k) {
-                        const size_t at = size_t{sr.index} * 4 + swz_comp(sr.swizzle, k);
+                        const size_t at = size_t{sr.index} * 4 + swz_comp(sw, k);
                         if (known[at]) l[k] = val[at];
                     }
                     const Src o = sr;
@@ -317,6 +328,21 @@ struct Opt {
         return swz(c[0], c[1], c[2], c[3]);
     }
 
+    // Swizzle for source sr of u reading what "MOV sr, x" read, false if x does not hold its doubles in their order
+    static bool through(const Inst& u, const Src& sr, const Src& x, uint8_t& sw) {
+        sw = compose(x.swizzle, word_swizzle(u, sr));
+        if (!double_sources(u.op)) return true;
+        uint8_t d[2] = {};
+        for (uint8_t k = 0; k < 2; ++k) {
+            if (!(u.dst.mask & (1u << k))) continue;
+            const uint8_t lo = swz_comp(sw, 2 * k);
+            if ((lo & 1) || swz_comp(sw, 2 * k + 1) != lo + 1) return false;
+            d[k] = lo / 2;
+        }
+        sw = swz(d[0], d[1], 0, 0);
+        return true;
+    }
+
     // Forward: single-def "MOV t, x" replaced by x in all dominated uses
     bool forward() {
         bool changed = false;
@@ -332,6 +358,7 @@ struct Opt {
             if (x.file == File::kOutput) continue;
             const uint32_t end = blk_end[d];
             bool ok = true;
+            uint8_t sw = 0;
             for (uint32_t j = 0; j < m.code.size() && ok; ++j) {
                 const Inst& u = m.code[j];
                 for (uint32_t s = 0; s < nsrc(u); ++s) {
@@ -339,7 +366,7 @@ struct Opt {
                     const bool hit = (sr.file == File::kTemp && sr.index == t) || sr.rel == t;
                     if (!hit) continue;
                     if (j <= d || j > end) ok = false;
-                    if (sr.file == File::kTemp && sr.index == t && (read_mask(u, sr) & ~mv.dst.mask)) ok = false;
+                    if (sr.file == File::kTemp && sr.index == t && ((read_mask(u, sr) & ~mv.dst.mask) || !through(u, sr, x, sw))) ok = false;
                 }
                 if (u.dst.rel == t && (j <= d || j > end)) ok = false;
             }
@@ -351,9 +378,8 @@ struct Opt {
                     if (sr.rel == t) sr.rel = x.index, sr.rel_comp = swz_comp(x.swizzle, sr.rel_comp);
                     if (sr.file == File::kTemp && sr.index == t) {
                         const bool n = sr.neg, a = sr.abs;
-                        const uint8_t sw = sr.swizzle;
-                        sr = x;
-                        sr.swizzle = compose(x.swizzle, sw);
+                        (void)through(u, sr, x, sw);
+                        sr = x, sr.swizzle = sw;
                         sr.neg = n, sr.abs = a;
                     }
                 }
@@ -391,7 +417,7 @@ struct Opt {
             if (defs[t] != 1 || uses[t] != 1 || arr_of[t] != kNone || rel_use[t] || def_at[t] >= u) continue;
             const uint32_t d = def_at[t];
             Inst& df = m.code[d];
-            if (is_ctl(df.op) || df.dst.rel != kNoRel || df.dst.mask != mv.dst.mask) continue;
+            if (is_ctl(df.op) || df.dst.rel != kNoRel || written(df) != mv.dst.mask) continue;
             if (op_info(df.op).cls == OpClass::kMem && mv.dst.file != File::kTemp) continue;
             bool ident = true;
             for (uint8_t c = 0; c < 4; ++c)
@@ -403,8 +429,9 @@ struct Opt {
                 if (is_ctl(m.code[j].op) || touches(m.code[j], mv.dst)) clear = false;
             if (!clear) continue;
             const bool sat = df.dst.sat || mv.dst.sat;
+            const uint8_t mask = df.dst.mask;
             df.dst = mv.dst;
-            df.dst.sat = sat;
+            df.dst.sat = sat, df.dst.mask = mask;
             mv = Inst{};
             changed = true;
             analyze();
@@ -425,10 +452,11 @@ struct Opt {
                 const TempArray& a = m.arrays[arr_of[t]];
                 uint8_t read = 0;
                 for (uint32_t k = 0; k < a.len; ++k) read |= rmask[a.first + k];
-                if (!(read & in.dst.mask)) in = Inst{}, changed = true;
+                if (!(read & written(in))) in = Inst{}, changed = true;
                 continue;
             }
-            const uint8_t live = in.dst.mask & rmask[t];
+            uint8_t live = in.dst.mask & rmask[t];
+            if (double_result(in.op)) live = in.dst.mask & static_cast<uint8_t>((rmask[t] & 0x3 ? 1 : 0) | (rmask[t] & 0xc ? 2 : 0));
             if (!live) {
                 in = Inst{};
                 changed = true;
@@ -454,6 +482,17 @@ struct Opt {
         }
         return true;
     }
+    // The same for doubles whose high word is hi and whose low word is 0
+    bool double_is(const Inst& in, uint32_t i, uint32_t hi) const {
+        const Src& sr = in.src[i];
+        if (sr.file != File::kImm || sr.rel != kNoRel) return false;
+        for (uint8_t k = 0; k < 2; ++k) {
+            if (!(in.dst.mask & (1u << k))) continue;
+            const uint32_t* w = &m.imm[sr.index * 4 + 2 * (swz_comp(sr.swizzle, k) & 1)];
+            if (w[0] || ((sr.abs ? w[1] & 0x7fffffffu : w[1]) ^ (sr.neg ? 0x80000000u : 0)) != hi) return false;
+        }
+        return true;
+    }
     // Every lane read of an immediate condition is nonzero (1), zero (0), or mixed / not an immediate (-1)
     int imm_truth(const Inst& in, uint32_t i) const {
         const Src& sr = in.src[i];
@@ -471,8 +510,9 @@ struct Opt {
         return a.file == b.file && a.swizzle == b.swizzle && a.neg == b.neg && a.abs == b.abs && a.buf == b.buf &&
                a.index == b.index && a.rel == b.rel && (a.rel == kNoRel || a.rel_comp == b.rel_comp);
     }
-    static void to_mov(Inst& in, const Src& s) {
-        const Dst d = in.dst;
+    static void to_mov(Inst& in, Src s) {
+        Dst d = in.dst;
+        s.swizzle = word_swizzle(in, s), d.mask = written(in);
         in = Inst{};
         in.op = Op::kMov, in.dst = d, in.src[0] = s;
     }
@@ -481,6 +521,7 @@ struct Opt {
     // min / max / sel of one value, integer identities. x + 0.0 and x * 0.0 are not exact and stay.
     bool simplify() {
         constexpr uint32_t kOne = 0x3f800000u, kMinusOne = 0xbf800000u, kMinusZero = 0x80000000u;
+        constexpr uint32_t kOneD = 0x3ff00000u, kMinusOneD = 0xbff00000u; // high words
         bool changed = false;
         for (Inst& in : m.code) {
             const Src a = in.src[0], b = in.src[1], c = in.src[2];
@@ -511,6 +552,28 @@ struct Opt {
                     in.op = Op::kAdd, in.src[0] = n ? neg(b) : b, in.src[1] = c, in.src[2] = Src{};
                 } else if (imm_is(in, 2, kMinusZero)) {
                     in.op = Op::kMul, in.src[2] = Src{};
+                } else {
+                    done = false;
+                }
+                break;
+            case Op::kDMul:
+            case Op::kDAdd: {
+                const uint32_t none = in.op == Op::kDMul ? kOneD : kMinusZero;
+                if (!in.dst.sat && double_is(in, 1, none)) to_mov(in, a);
+                else if (!in.dst.sat && double_is(in, 0, none)) to_mov(in, b);
+                else done = false;
+                break;
+            }
+            case Op::kDMad:
+            case Op::kDFma:
+                if (double_is(in, 1, kOneD) || double_is(in, 1, kMinusOneD)) {
+                    in.src[0] = double_is(in, 1, kMinusOneD) ? neg(a) : a;
+                    in.op = Op::kDAdd, in.src[1] = c, in.src[2] = Src{};
+                } else if (double_is(in, 0, kOneD) || double_is(in, 0, kMinusOneD)) {
+                    in.src[0] = double_is(in, 0, kMinusOneD) ? neg(b) : b;
+                    in.op = Op::kDAdd, in.src[1] = c, in.src[2] = Src{};
+                } else if (double_is(in, 2, kMinusZero)) {
+                    in.op = Op::kDMul, in.src[2] = Src{};
                 } else {
                     done = false;
                 }

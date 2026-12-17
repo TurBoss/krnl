@@ -396,6 +396,19 @@ inline uint32_t f2u(float f) {
     return u;
 }
 
+// A double is two words, the low one first
+inline double get_double(const uint32_t* w) {
+    const uint64_t u = uint64_t{w[1]} << 32 | w[0];
+    double d;
+    __builtin_memcpy(&d, &u, 8);
+    return d;
+}
+inline void put_double(uint32_t* w, double d) {
+    uint64_t u;
+    __builtin_memcpy(&u, &d, 8);
+    w[0] = static_cast<uint32_t>(u), w[1] = static_cast<uint32_t>(u >> 32);
+}
+
 inline bool str_eq(const char* a, const char* b) {
     while (*a && *a == *b) ++a, ++b;
     return *a == *b;
@@ -559,7 +572,8 @@ bool fold_node(Shader& sh, uint32_t id);
 // Expression without side effects (no assignment, increment or user function call)
 bool pure_expr(const Shader& sh, uint32_t id);
 
-// IR evaluation of straight-line ALU code (constant folding); false on unsupported ops.
+// IR evaluation of straight-line ALU code (constant folding); false on unsupported ops. Sources have swizzle and modifiers
+// applied, those of operations on doubles as the words of both.
 bool eval_alu(const Inst& in, const uint32_t src[3][4], uint32_t out[4]);
 // Freestanding math used by the folder
 float fm_sin(float x);
