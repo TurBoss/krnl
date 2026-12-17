@@ -1928,7 +1928,34 @@ void gs_reset(Emit&& emit) {
 
 // The draw's bottom-of-pipe fence, and its VRAM ranges for CPU writes without ring_write: what it reads, and its
 // targets (written). Draws that store, stream out or count stay untracked; clean: no untracked work before it.
-void track_draw(GcnDev* d, const P::State& st, bool clean) {
+// Bytes of vertex buffer slot b that draw dr reads, from the start of its mem (bound offset): vertices or instances
+// the draw uses times the stride, plus the attributes' extent; the whole bound size where the range is unknown
+void vb_read_range(const P::State& st, const P::Draw& dr, uint32_t b, uint64_t& lo, uint64_t& hi) {
+    const P::VertexBuffer& vb = st.vb[b];
+    uint64_t ext = 0u;
+    for (uint32_t i = 0u; i < st.nattrib; ++i)
+        if (st.attrib[i].slot == b) {
+            const uint64_t e = uint64_t{st.attrib[i].offset} + P::fmt_info(st.attrib[i].fmt).bytes;
+            ext = e > ext ? e : ext;
+        }
+    lo = 0u, hi = vb.mem.size;
+    int64_t first = 0, last = -1; // element indices read
+    if (vb.divisor) {
+        first = dr.base_instance, last = first + (dr.instances + vb.divisor - 1u) / vb.divisor - 1;
+    } else if (!dr.indexed) {
+        first = dr.first, last = first + int64_t{dr.count} - 1;
+    } else if (dr.max_index != 0xffffffffu && dr.min_index <= dr.max_index) {
+        first = int64_t{dr.base_vertex} + dr.min_index, last = int64_t{dr.base_vertex} + dr.max_index;
+    } else {
+        return;
+    }
+    if (first < 0 || last < first || !ext) return;
+    lo = uint64_t(first) * vb.stride, hi = uint64_t(last) * vb.stride + ext;
+    if (hi > vb.mem.size) hi = vb.mem.size;
+    if (lo > hi) lo = hi;
+}
+
+void track_draw(GcnDev* d, const P::State& st, const P::Draw& dr, bool clean) {
     if (!d->wb_va) return void(d->untracked = true);
     auto emit = [d](uint32_t dw) { gcn_ring_emit(d, dw); };
     ++d->draw_fence;
@@ -1947,8 +1974,17 @@ void track_draw(GcnDev* d, const P::State& st, bool clean) {
     auto add = [&](const P::Mem& m, bool write) {
         if (ok && m.size) ok = d->busy.push({m.vram, m.vram + m.size, d->draw_fence, write});
     };
-    for (const P::VertexBuffer& vb : st.vb) add(vb.mem, false);
-    if (st.ib.index_bytes) add(st.ib.mem, false);
+    for (uint32_t b = 0u; b < P::kMaxVertexBuffers; ++b) {
+        if (!st.vb[b].mem.size) continue;
+        uint64_t lo, hi;
+        vb_read_range(st, dr, b, lo, hi);
+        if (hi > lo) add({st.vb[b].mem.vram + lo, hi - lo}, false);
+    }
+    if (dr.indexed && st.ib.index_bytes) {
+        const uint64_t lo = uint64_t{dr.first} * st.ib.index_bytes, n = uint64_t{dr.count} * st.ib.index_bytes;
+        if (lo < st.ib.mem.size) add({st.ib.mem.vram + lo, n < st.ib.mem.size - lo ? n : st.ib.mem.size - lo}, false);
+    }
+    add(st.edge.mem, false);
     for (const auto& stage : st.cb)
         for (const P::CBuf& cb : stage) add(cb.mem, false);
     for (const auto& stage : st.tex)
@@ -2742,7 +2778,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     if (st.so.nbuf) so_end(d, st, so_pos, emit);
     if (gs) gs_reset(emit); // later draws, blits and the 2D path run VS and PS only
     else if (st.count_prims) pm4_set_context_reg(emit, kCtxVgtStrmoutConfig, 0u);
-    track_draw(d, st, clean || d->idles != idles); // an idle during the draw passed the work before it
+    track_draw(d, st, dr, clean || d->idles != idles); // an idle during the draw passed the work before it
 
     // Defer CB+DB flush across back-to-back draws to the same render target, but kick the CP
     // ring every ~2048 dwords so the GPU overlaps execution with CPU command generation.
