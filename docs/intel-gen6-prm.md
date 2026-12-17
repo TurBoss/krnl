@@ -68,7 +68,7 @@ instead of boarder color". No other address mode has a border, so the sampler st
 The program would have to add the border colour, weighted with the part of the filter outside the map. That part is easy to tell for
 nearest filtering, but depends on the level for linear filtering. If texels of formats without alpha read alpha 0 out there and 1
 inside, a second sample through such a format gives the weight for all filters; the manual does not say so. A wrong
-guess would add the colour twice, so the driver does nothing until `snbprobe` has shown what the hardware returns.
+guess would add the colour twice, so the driver does nothing until a test on the GPU has shown what it returns.
 Black borders with alpha 0 are right in any case.
 
 ## Sampler and surfaces (V4P1 chapter 2)
