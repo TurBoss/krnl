@@ -343,7 +343,7 @@ int glint::select_state(GLenum pname, GLfloat* p) {
 GLint glRenderMode(GLenum mode) {
     if (core_rejects()) return 0;
     GlContext& g = ctx();
-    if (g.in_begin) return set_err(GL_INVALID_OPERATION), 0;
+    if (begin_reject()) return 0;
     if (mode != GL_RENDER && mode != GL_SELECT && mode != GL_FEEDBACK) return set_err(GL_INVALID_ENUM), 0;
     // Entering a mode needs its buffer (section 5.2, 5.3)
     if ((mode == GL_SELECT && !g.sel_buf) || (mode == GL_FEEDBACK && !g.fb_buf)) return set_err(GL_INVALID_OPERATION), 0;

@@ -35,6 +35,7 @@ libGL offers an extension when the caps have what it needs, and nothing has to b
 | AMD_vertex_shader_layer | `kPipeFeat2VertexLayer`, geometry shaders; AMD_vertex_shader_viewport_index also `kPipeFeat2MultiViewport` |
 | ARB_cull_distance | `kPipeFeat2CullDistance`, integers in shaders |
 | ARB_clip_control | nothing: every backend has `kPipeRsClipHalfZ`, the origin turns the viewport and the front face in libGL |
+| KHR_robustness, ARB_robustness | `DrmOp::kResetStatus`; robust buffer access is what gpu-srv does for every context |
 | KHR_debug, ARB_debug_output | nothing: libGL reports its errors with the command that raised them, `glContextDebug()` asks for a debug context |
 | ARB_stencil_texturing | `kFmtCapTexture` of `kS8Uint`, integers in shaders |
 | ARB_framebuffer_no_attachments | `kPipeFeat2EmptySamples` |
@@ -184,7 +185,10 @@ A reset takes all queued work of an engine, also that of other clients. Each cli
   clients shared the request, or the driver cannot tell. `kResetGpuDown`: the reset failed, nothing runs any more.
 - A query or fence whose work was lost has `available` = `kPipeQueryLost`, and no value.
 - libvk returns `VK_ERROR_DEVICE_LOST` from then on, until the application makes a new device. libGL goes on drawing;
-  a sync object counts as signaled, a query result is 0. There is no GL_KHR_robustness yet.
+  a sync object counts as signaled, a query result is 0.
+- GL_KHR_robustness: after `glContextRobustness(access, GL_TRUE)` a new context reports its losses with
+  `glGetGraphicsResetStatus()`. From a reported reset on it is lost: commands raise GL_CONTEXT_LOST. libGL looks for
+  resets in this query only.
 - A command that the server only refuses loses nothing: libvk returns `VK_ERROR_UNKNOWN` for that call and the device
   lives on. What a driver cannot do has to show in the limits, features and format properties before.
 

@@ -170,6 +170,7 @@ void glWaitSync(GLsync sync, GLbitfield flags, GLuint64 timeout) {
 }
 
 void glGetSynciv(GLsync sync, GLenum pname, GLsizei size, GLsizei* length, GLint* values) {
+    if (ctx().lost && pname == GL_SYNC_STATUS && size > 0 && values) *values = GL_SIGNALED; // ends polling
     if (begin_reject()) return;
     GlSync* o = find_sync(sync);
     if (!o || size < 0) return set_err(GL_INVALID_VALUE);

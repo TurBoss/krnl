@@ -18,6 +18,7 @@ DlBlock* g_dl_free = nullptr;
 
 void set_err(GLenum e, const char* where) {
     GlContext& g = ctx();
+    if (g.lost) e = GL_CONTEXT_LOST;
     if (g.last_error == GL_NO_ERROR) g.last_error = e;
     if (g.debug_output) debug_error(e, where);
 }
@@ -1111,10 +1112,11 @@ GLboolean glCreateContextWithBuffering(GLboolean double_buffer) { return glCreat
 namespace {
 bool g_win_alpha = true;
 struct { GLint version; bool core, forward; } g_attribs{}; // of the next context
-bool g_debug = false;
+bool g_debug = false, g_robust = false, g_lose = false;
 } // namespace
 
 void glContextDebug(GLboolean on) { g_debug = on != GL_FALSE; }
+void glContextRobustness(GLboolean access, GLboolean lose_on_reset) { g_robust = access != GL_FALSE, g_lose = lose_on_reset != GL_FALSE; }
 
 static void set_gl_cap(GLenum cap, bool en, const char* where = __builtin_FUNCTION());
 
@@ -1297,6 +1299,11 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     g.debug_ctx = g_debug, g_debug = false;
     if (g.debug_ctx) debug_enable(GL_DEBUG_OUTPUT, true);
     if ((g.caps & abi::kDrmCapPipe) != 0u) glsl_init();
+    g.robust = g_robust, g.lose_on_reset = g_lose, g_robust = g_lose = false;
+    if ((g.robust && !g.glsl) || (g.lose_on_reset && !robust_init())) {
+        glDestroyContext();
+        return false;
+    }
     const int have = gl33() ? 33 : gl32() ? 32 : gl31() ? 31 : gl30() ? 30 : g.glsl ? 21 : 15;
     if (want.version > have) {
         glDestroyContext();
@@ -1322,6 +1329,7 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
 void glDestroyContext() {
     GlContext& g = ctx();
     if (!g.ready) return;
+    g.lost = false;
     flush_tris();
     glsl_shutdown();
     flush_cs();
@@ -2387,6 +2395,8 @@ int get_float_state(GLenum pname, GLfloat* p) {
     case GL_SAMPLE_COVERAGE_INVERT:        return p[0] = g.sample_cov_inv ? 1.0f : 0.0f, 1;
     case GL_POLYGON_MODE:
         return p[0] = static_cast<float>(g.poly_mode_front), p[1] = static_cast<float>(g.poly_mode_back), 2;
+    case GL_RESET_NOTIFICATION_STRATEGY:   return p[0] = static_cast<float>(g.lose_on_reset ? GL_LOSE_CONTEXT_ON_RESET : GL_NO_RESET_NOTIFICATION), g.glsl ? 1 : 0;
+    case GL_CONTEXT_ROBUST_ACCESS:         return p[0] = g.robust ? 1.0f : 0.0f, g.glsl ? 1 : 0;
     case GL_CLIP_ORIGIN:                   return p[0] = static_cast<float>(g.clip_upper ? GL_UPPER_LEFT : GL_LOWER_LEFT), g.glsl ? 1 : 0;
     case GL_CLIP_DEPTH_MODE:               return p[0] = static_cast<float>(g.clip_zero ? GL_ZERO_TO_ONE : GL_NEGATIVE_ONE_TO_ONE), g.glsl ? 1 : 0;
     case GL_PROVOKING_VERTEX:              return p[0] = static_cast<float>(g.provoking), 1;
@@ -2870,7 +2880,7 @@ void glGetIntegerv(GLenum pname, GLint* params) {
     } else if (pname == GL_CONTEXT_PROFILE_MASK && gl32()) {
         params[0] = static_cast<GLint>(g.core ? GL_CONTEXT_CORE_PROFILE_BIT : GL_CONTEXT_COMPATIBILITY_PROFILE_BIT);
     } else if (pname == GL_CONTEXT_FLAGS) {
-        params[0] = (g.fwd_compat ? GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT : 0) | (g.debug_ctx ? GL_CONTEXT_FLAG_DEBUG_BIT : 0);
+        params[0] = (g.fwd_compat ? GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT : 0) | (g.debug_ctx ? GL_CONTEXT_FLAG_DEBUG_BIT : 0) | (g.robust ? GL_CONTEXT_FLAG_ROBUST_ACCESS_BIT : 0);
     } else {
         set_err(GL_INVALID_ENUM);
     }
@@ -3024,7 +3034,7 @@ void glGetPolygonStipple(GLubyte* mask) {
 static void tex_gen(GLenum coord, GLenum pname, const GLfloat* p) {
     state_changed(kSgFf | kSgBuiltin);
     GlContext& g = ctx();
-    if (g.in_begin) return set_err(GL_INVALID_OPERATION);
+    if (begin_reject()) return;
     if (coord < GL_S || coord > GL_Q) return set_err(GL_INVALID_ENUM);
     const uint32_t c = coord - GL_S;
     GlTexUnit& tu = g.tex_units[g.active_tex_unit];
@@ -3085,7 +3095,7 @@ void glTexGendv(GLenum coord, GLenum pname, const GLdouble* params) {
 // Values of glGetTexGen: the mode, or the four plane coefficients
 static bool get_tex_gen(GLenum coord, GLenum pname, float* out, uint32_t& n) {
     const GlContext& g = ctx();
-    if (g.in_begin) return set_err(GL_INVALID_OPERATION), false;
+    if (begin_reject()) return false;
     if (coord < GL_S || coord > GL_Q) return set_err(GL_INVALID_ENUM), false;
     const GlTexUnit& tu = g.tex_units[g.active_tex_unit];
     const uint32_t c = coord - GL_S;
@@ -6176,7 +6186,7 @@ namespace {
 
 // Ended query result; only QUERY_RESULT waits. False also for a QUERY_RESULT_NO_WAIT that is not available
 bool query_value(GLuint id, GLenum pname, uint64_t& v) {
-    if (begin_reject()) return false;
+    if (begin_reject()) return ctx().lost && pname == GL_QUERY_RESULT_AVAILABLE && (v = GL_TRUE); // ends polling
     GlContext& g = ctx();
     GlQuery* q = find_query(g, id);
     if (!q || !q->created || q->active) return set_err(GL_INVALID_OPERATION), false;
@@ -6711,7 +6721,7 @@ void glint::read_pixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum 
     if ((depth && !has_d) || (stencil && !has_s)) return set_err(GL_INVALID_OPERATION);
     if (!depth && !stencil && (!fb_read_color(g) || int_pixels(format) != (g.read_fbo && fmt_is_int(g.rfb.color_fmt))))
         return set_err(GL_INVALID_OPERATION);
-    if (g.in_begin) return set_err(GL_INVALID_OPERATION);
+    if (begin_reject()) return;
     if (!pixels || width == 0 || height == 0 || !g.ready || g.shm_buf == nullptr) return;
     flush_tris();
     flush_cs();
@@ -6892,7 +6902,7 @@ bool glint::px_buffer_ptr(bool pack, GLenum format, GLenum type, GLsizei w, GLsi
 bool glint::px_buffer_range(bool pack, uint64_t bytes, uint32_t elem, const void*& p) {
     GlContext& g = ctx();
     const uint32_t id = pack ? g.bound_pack_buf : g.bound_unpack_buf;
-    if (!id) return true;
+    if (!id) return !pack || pack_fits(bytes) || (set_err(GL_INVALID_OPERATION), false);
     const GlBuffer* bp = find_buf(g, id);
     const uint64_t off = reinterpret_cast<uintptr_t>(p);
     if (!bp || bp->locked() || (off & (elem - 1u)) || off > bp->size || bytes > bp->size - off)
@@ -7085,6 +7095,34 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glMemoryBarrier),
         GL_PROC(glDispatchCompute),
         GL_PROC(glClipControl),
+        GL_PROC(glGetGraphicsResetStatus),
+        GL_PROC_ALIAS(glGetGraphicsResetStatusARB, glGetGraphicsResetStatus),
+        GL_PROC(glReadnPixels),
+        GL_PROC_ALIAS(glReadnPixelsARB, glReadnPixels),
+        GL_PROC(glGetnUniformfv),
+        GL_PROC_ALIAS(glGetnUniformfvARB, glGetnUniformfv),
+        GL_PROC(glGetnUniformiv),
+        GL_PROC_ALIAS(glGetnUniformivARB, glGetnUniformiv),
+        GL_PROC(glGetnUniformuiv),
+        GL_PROC_ALIAS(glGetnUniformuivARB, glGetnUniformuiv),
+        GL_PROC(glGetnTexImage),
+        GL_PROC_ALIAS(glGetnTexImageARB, glGetnTexImage),
+        GL_PROC(glGetnCompressedTexImage),
+        GL_PROC_ALIAS(glGetnCompressedTexImageARB, glGetnCompressedTexImage),
+        GL_PROC(glGetnPolygonStipple),
+        GL_PROC_ALIAS(glGetnPolygonStippleARB, glGetnPolygonStipple),
+        GL_PROC(glGetnMapfv),
+        GL_PROC_ALIAS(glGetnMapfvARB, glGetnMapfv),
+        GL_PROC(glGetnMapdv),
+        GL_PROC_ALIAS(glGetnMapdvARB, glGetnMapdv),
+        GL_PROC(glGetnMapiv),
+        GL_PROC_ALIAS(glGetnMapivARB, glGetnMapiv),
+        GL_PROC(glGetnPixelMapfv),
+        GL_PROC_ALIAS(glGetnPixelMapfvARB, glGetnPixelMapfv),
+        GL_PROC(glGetnPixelMapuiv),
+        GL_PROC_ALIAS(glGetnPixelMapuivARB, glGetnPixelMapuiv),
+        GL_PROC(glGetnPixelMapusv),
+        GL_PROC_ALIAS(glGetnPixelMapusvARB, glGetnPixelMapusv),
         GL_PROC(glDebugMessageControl),
         GL_PROC(glDebugMessageControlARB),
         GL_PROC(glDebugMessageInsert),

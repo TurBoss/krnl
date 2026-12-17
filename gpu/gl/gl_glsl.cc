@@ -6278,7 +6278,7 @@ void glGetShaderPrecisionFormat(GLenum shadertype, GLenum precisiontype, GLint* 
 }
 
 GLuint glCreateShader(GLenum type) {
-    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION), 0u;
+    if (begin_reject()) return 0u;
     if (!ctx().glsl) { set_err(GL_INVALID_OPERATION); return 0; }
     if (type != GL_VERTEX_SHADER && type != GL_FRAGMENT_SHADER && !(type == GL_GEOMETRY_SHADER && gs_ok()) && !(type == GL_COMPUTE_SHADER && compute_ok())) { set_err(GL_INVALID_ENUM); return 0; }
     ShaderObj* s = gpu::make<ShaderObj>();
@@ -6290,7 +6290,7 @@ GLuint glCreateShader(GLenum type) {
 }
 
 void glShaderSource(GLuint shader_name, GLsizei count, const GLchar* const* strings, const GLint* lengths) {
-    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
+    if (begin_reject()) return;
     ShaderObj* s = shader(shader_name);
     if (!s) return;
     if (count < 0 || (count && !strings)) return set_err(GL_INVALID_VALUE);
@@ -6304,7 +6304,7 @@ void glShaderSource(GLuint shader_name, GLsizei count, const GLchar* const* stri
 }
 
 void glCompileShader(GLuint shader_name) {
-    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
+    if (begin_reject()) return;
     ShaderObj* s = shader(shader_name);
     if (!s) return;
     const gpu::shader::Stage stage = s->type == GL_VERTEX_SHADER ? gpu::shader::Stage::kVertex
@@ -6315,7 +6315,7 @@ void glCompileShader(GLuint shader_name) {
 }
 
 void glDeleteShader(GLuint shader_name) {
-    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
+    if (begin_reject()) return;
     if (!shader_name) return;
     ShaderObj* s = shader(shader_name);
     if (!s) return;
@@ -6330,7 +6330,7 @@ GLboolean glIsShader(GLuint name) {
 }
 
 void glGetShaderiv(GLuint shader_name, GLenum pname, GLint* params) {
-    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
+    if (begin_reject()) return;
     ShaderObj* s = shader(shader_name);
     if (!s || !params) return;
     switch (pname) {
@@ -6344,7 +6344,7 @@ void glGetShaderiv(GLuint shader_name, GLenum pname, GLint* params) {
 }
 
 void glGetShaderInfoLog(GLuint shader_name, GLsizei bufsize, GLsizei* length, GLchar* log) {
-    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
+    if (begin_reject()) return;
     ShaderObj* s = shader(shader_name);
     if (!s) return;
     if (bufsize < 0) return set_err(GL_INVALID_VALUE);
@@ -6353,7 +6353,7 @@ void glGetShaderInfoLog(GLuint shader_name, GLsizei bufsize, GLsizei* length, GL
 }
 
 void glGetShaderSource(GLuint shader_name, GLsizei bufsize, GLsizei* length, GLchar* source) {
-    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
+    if (begin_reject()) return;
     ShaderObj* s = shader(shader_name);
     if (!s) return;
     if (bufsize < 0) return set_err(GL_INVALID_VALUE);
@@ -6361,7 +6361,7 @@ void glGetShaderSource(GLuint shader_name, GLsizei bufsize, GLsizei* length, GLc
 }
 
 GLuint glCreateProgram() {
-    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION), 0u;
+    if (begin_reject()) return 0u;
     if (!ctx().glsl) { set_err(GL_INVALID_OPERATION); return 0; }
     ProgObj* p = gpu::make<ProgObj>();
     if (!p) { set_err(GL_OUT_OF_MEMORY); return 0; }
@@ -6371,7 +6371,7 @@ GLuint glCreateProgram() {
 }
 
 void glAttachShader(GLuint prog, GLuint shader_name) {
-    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
+    if (begin_reject()) return;
     ProgObj* p = program(prog);
     ShaderObj* s = p ? shader(shader_name) : nullptr;
     if (!s) return;
@@ -6382,7 +6382,7 @@ void glAttachShader(GLuint prog, GLuint shader_name) {
 }
 
 void glDetachShader(GLuint prog, GLuint shader_name) {
-    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
+    if (begin_reject()) return;
     ProgObj* p = program(prog);
     if (!p || !shader(shader_name)) return;
     for (size_t i = 0; i < p->attached.size(); ++i) {
@@ -6419,7 +6419,7 @@ bool program_binary(const ProgObj& p, Vec<uint8_t>& out) {
 } // namespace
 
 void glLinkProgram(GLuint prog) {
-    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
+    if (begin_reject()) return;
     ProgObj* p = program(prog);
     if (!p) return;
     if (xfb_uses_program(prog)) return set_err(GL_INVALID_OPERATION);
@@ -6447,7 +6447,7 @@ void glUseProgram(GLuint prog) {
 }
 
 void glValidateProgram(GLuint prog) {
-    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
+    if (begin_reject()) return;
     ProgObj* p = program(prog);
     if (!p) return;
     const bool clash = p->linked && units_clash(*p);
@@ -6457,7 +6457,7 @@ void glValidateProgram(GLuint prog) {
 }
 
 void glDeleteProgram(GLuint prog) {
-    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
+    if (begin_reject()) return;
     if (!prog) return;
     ProgObj* p = program(prog);
     if (!p) return;
@@ -6472,7 +6472,7 @@ GLboolean glIsProgram(GLuint name) {
 }
 
 void glGetProgramiv(GLuint prog, GLenum pname, GLint* params) {
-    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
+    if (begin_reject()) return;
     ProgObj* p = program(prog);
     if (!p || !params) return;
     const sl::Program& g = p->prg;
@@ -6535,7 +6535,7 @@ void glGetProgramiv(GLuint prog, GLenum pname, GLint* params) {
 }
 
 void glGetProgramInfoLog(GLuint prog, GLsizei bufsize, GLsizei* length, GLchar* log) {
-    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
+    if (begin_reject()) return;
     ProgObj* p = program(prog);
     if (!p) return;
     if (bufsize < 0) return set_err(GL_INVALID_VALUE);
@@ -6543,7 +6543,7 @@ void glGetProgramInfoLog(GLuint prog, GLsizei bufsize, GLsizei* length, GLchar* 
 }
 
 void glGetAttachedShaders(GLuint prog, GLsizei maxcount, GLsizei* count, GLuint* shaders) {
-    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
+    if (begin_reject()) return;
     ProgObj* p = program(prog);
     if (!p) return;
     if (maxcount < 0) return set_err(GL_INVALID_VALUE);
@@ -6569,7 +6569,7 @@ void bind_name(ProgObj& p, Vec<uint32_t>& off, Vec<uint32_t>& loc, const char* n
 } // namespace
 
 void glBindAttribLocation(GLuint prog, GLuint index, const GLchar* name) {
-    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
+    if (begin_reject()) return;
     ProgObj* p = program(prog);
     if (!p || !name) return;
     if (index >= kMaxAttribs) return set_err(GL_INVALID_VALUE);
@@ -6580,7 +6580,7 @@ void glBindAttribLocation(GLuint prog, GLuint index, const GLchar* name) {
 void glBindFragDataLocation(GLuint prog, GLuint color, const GLchar* name) { glBindFragDataLocationIndexed(prog, color, 0, name); }
 
 void glBindFragDataLocationIndexed(GLuint prog, GLuint color, GLuint index, const GLchar* name) {
-    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
+    if (begin_reject()) return;
     ProgObj* p = program(prog);
     if (!p || !name) return;
     const sl::Options& o = S()->opt;
@@ -6590,7 +6590,7 @@ void glBindFragDataLocationIndexed(GLuint prog, GLuint color, GLuint index, cons
 }
 
 void glTransformFeedbackVaryings(GLuint prog, GLsizei count, const GLchar* const* names, GLenum mode) {
-    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
+    if (begin_reject()) return;
     ProgObj* p = program(prog);
     if (!p) return;
     if (!xfb_ok() || (mode != GL_INTERLEAVED_ATTRIBS && mode != GL_SEPARATE_ATTRIBS)) return set_err(GL_INVALID_ENUM);
@@ -6612,7 +6612,7 @@ void glTransformFeedbackVaryings(GLuint prog, GLsizei count, const GLchar* const
 
 void glGetTransformFeedbackVarying(GLuint prog, GLuint index, GLsizei bufsize, GLsizei* length, GLsizei* size, GLenum* type,
                                    GLchar* name) {
-    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
+    if (begin_reject()) return;
     ProgObj* p = program(prog);
     if (!p) return;
     if (index >= p->prg.captured.size() || bufsize < 0) return set_err(GL_INVALID_VALUE);
@@ -6625,7 +6625,7 @@ void glGetTransformFeedbackVarying(GLuint prog, GLuint index, GLsizei bufsize, G
 
 namespace {
 GLint frag_output(GLuint prog, const GLchar* name, uint32_t& index) {
-    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION), -1;
+    if (begin_reject()) return -1;
     ProgObj* p = program(prog);
     if (!p) return -1;
     if (!p->linked) { set_err(GL_INVALID_OPERATION); return -1; }
@@ -6645,7 +6645,7 @@ GLint glGetFragDataIndex(GLuint prog, const GLchar* name) {
 }
 
 GLint glGetAttribLocation(GLuint prog, const GLchar* name) {
-    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION), -1;
+    if (begin_reject()) return -1;
     ProgObj* p = program(prog);
     if (!p) return -1;
     if (!p->linked) { set_err(GL_INVALID_OPERATION); return -1; }
@@ -6655,7 +6655,7 @@ GLint glGetAttribLocation(GLuint prog, const GLchar* name) {
 
 void glGetActiveAttrib(GLuint prog, GLuint index, GLsizei bufsize, GLsizei* length, GLint* size, GLenum* type,
                        GLchar* name) {
-    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
+    if (begin_reject()) return;
     ProgObj* p = program(prog);
     if (!p) return;
     if (!p->linked || index >= p->prg.attribs.size() || bufsize < 0) return set_err(GL_INVALID_VALUE);
@@ -6667,7 +6667,7 @@ void glGetActiveAttrib(GLuint prog, GLuint index, GLsizei bufsize, GLsizei* leng
 }
 
 GLint glGetUniformLocation(GLuint prog, const GLchar* name) {
-    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION), -1;
+    if (begin_reject()) return -1;
     ProgObj* p = program(prog);
     if (!p) return -1;
     if (!p->linked) { set_err(GL_INVALID_OPERATION); return -1; }
@@ -6679,7 +6679,7 @@ GLint glGetUniformLocation(GLuint prog, const GLchar* name) {
 
 void glGetActiveUniform(GLuint prog, GLuint index, GLsizei bufsize, GLsizei* length, GLint* size, GLenum* type,
                         GLchar* name) {
-    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
+    if (begin_reject()) return;
     ProgObj* p = program(prog);
     if (!p) return;
     if (!p->linked || index >= p->prg.active_uniforms || bufsize < 0) return set_err(GL_INVALID_VALUE);
@@ -6703,6 +6703,8 @@ template <class T> void get_uniform(GLuint prog, GLint loc, T* params) {
     const uint32_t ui = p->prg.locations[static_cast<uint32_t>(loc)].uniform, e = p->prg.locations[static_cast<uint32_t>(loc)].element;
     if (ui >= p->prg.uniforms.size()) return set_err(GL_INVALID_OPERATION);
     const sl::Uniform& u = p->prg.uniforms[ui];
+    const bool opaque = is_sampler_type(u.type) || u.image != sl::kNoSlot;
+    if (!pack_fits((opaque ? 1u : u.cols * u.rows) * sizeof(T))) return set_err(GL_INVALID_OPERATION);
     if (is_sampler_type(u.type)) {
         params[0] = static_cast<T>(u.sampler + e < p->units.size() ? p->units[u.sampler + e] : 0);
         return;
@@ -6727,15 +6729,15 @@ template <class T> void get_uniform(GLuint prog, GLint loc, T* params) {
 } // namespace
 
 void glGetUniformfv(GLuint prog, GLint loc, GLfloat* params) {
-    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
+    if (begin_reject()) return;
     get_uniform(prog, loc, params);
 }
 void glGetUniformiv(GLuint prog, GLint loc, GLint* params) {
-    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
+    if (begin_reject()) return;
     get_uniform(prog, loc, params);
 }
 void glGetUniformuiv(GLuint prog, GLint loc, GLuint* params) {
-    if (ctx().in_begin) return set_err(GL_INVALID_OPERATION);
+    if (begin_reject()) return;
     get_uniform(prog, loc, params);
 }
 

@@ -477,6 +477,9 @@ void        glWindowAlpha(GLboolean alpha);
 // has less. Contexts without a request are of the highest compatibility version.
 void        glContextAttribs(GLint major, GLint minor, GLboolean core, GLboolean forward);
 void        glContextDebug(GLboolean on); // the next context is a debug context
+// The next context has robust buffer access, or is lost with a GPU reset (GL_LOSE_CONTEXT_ON_RESET, which makes
+// glGetGraphicsResetStatus report it)
+void        glContextRobustness(GLboolean access, GLboolean lose_on_reset);
 uint32_t    glGetSubmissionCount(void); // Successful DRM command streams since context creation
 #ifdef __cplusplus
 bool        glCreateContext(void);
@@ -3278,6 +3281,31 @@ void glDebugMessageControlARB(GLenum source, GLenum type, GLenum severity, GLsiz
 void glDebugMessageInsertARB(GLenum source, GLenum type, GLuint id, GLenum severity, GLsizei length, const GLchar *buf);
 void glDebugMessageCallbackARB(GLDEBUGPROC callback, const void *userParam);
 GLuint glGetDebugMessageLogARB(GLuint count, GLsizei bufSize, GLenum *sources, GLenum *types, GLuint *ids, GLenum *severities, GLsizei *lengths, GLchar *messageLog);
+
+// GL_KHR_robustness, GL_ARB_robustness
+#define GL_CONTEXT_LOST                        0x0507
+#define GL_LOSE_CONTEXT_ON_RESET               0x8252
+#define GL_GUILTY_CONTEXT_RESET                0x8253
+#define GL_INNOCENT_CONTEXT_RESET              0x8254
+#define GL_UNKNOWN_CONTEXT_RESET               0x8255
+#define GL_RESET_NOTIFICATION_STRATEGY         0x8256
+#define GL_NO_RESET_NOTIFICATION               0x8261
+#define GL_CONTEXT_ROBUST_ACCESS               0x90F3
+#define GL_CONTEXT_FLAG_ROBUST_ACCESS_BIT      0x00000004
+GLenum glGetGraphicsResetStatus(void);
+void glReadnPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, GLsizei bufSize, GLvoid *data);
+void glGetnUniformfv(GLuint program, GLint location, GLsizei bufSize, GLfloat *params);
+void glGetnUniformiv(GLuint program, GLint location, GLsizei bufSize, GLint *params);
+void glGetnUniformuiv(GLuint program, GLint location, GLsizei bufSize, GLuint *params);
+void glGetnTexImage(GLenum target, GLint level, GLenum format, GLenum type, GLsizei bufSize, GLvoid *pixels);
+void glGetnCompressedTexImage(GLenum target, GLint level, GLsizei bufSize, GLvoid *pixels);
+void glGetnPolygonStipple(GLsizei bufSize, GLubyte *pattern);
+void glGetnMapfv(GLenum target, GLenum query, GLsizei bufSize, GLfloat *v);
+void glGetnMapdv(GLenum target, GLenum query, GLsizei bufSize, GLdouble *v);
+void glGetnMapiv(GLenum target, GLenum query, GLsizei bufSize, GLint *v);
+void glGetnPixelMapfv(GLenum map, GLsizei bufSize, GLfloat *values);
+void glGetnPixelMapuiv(GLenum map, GLsizei bufSize, GLuint *values);
+void glGetnPixelMapusv(GLenum map, GLsizei bufSize, GLushort *values);
 
 // Extension lookup helper (used by SDL_GL_GetProcAddress / eglGetProcAddress)
 void*  krnl_gl_get_proc_address(const char* name);

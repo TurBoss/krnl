@@ -842,6 +842,9 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     bool      fwd_compat;    // created with the forward-compatible flag
     bool      debug_ctx, debug_output; // created as debug context, GL_DEBUG_OUTPUT
     struct DebugState* debug; // gl_debug.cc, with the first use
+    bool      robust, lose_on_reset, lost; // GL_KHR_robustness, see glContextRobustness
+    uint32_t  losses[3];     // DrmResetStatus guilty, innocent, unknown that the application knows
+    uint64_t  pack_limit;    // bytes the client memory of a pack operation has plus 1, 0 without a limit
     DynArray<GlFbo>       fbos;
     DynArray<GlRbo>       rbos;
     DynArray<GlTexRt>     tex_rts;
@@ -1247,6 +1250,8 @@ bool debug_state(GLenum pname, GLint& v);
 bool debug_pointer(GLenum pname, GLvoid** p);
 void debug_release();
 void label_drop(GLenum kind, GLuint name);       // the object of this name ends
+bool robust_init();                              // reset counts of a new context
+inline bool pack_fits(uint64_t bytes) { return !ctx().pack_limit || bytes < ctx().pack_limit; }
 int state_count(GLenum pname); // values of a glGet state, gl_ctx.cc
 // Errors of the calls in this scope only; an earlier error stays the one that glGetError returns
 struct ErrScope {
@@ -1276,7 +1281,6 @@ struct DlCall {
 template <class F> struct DlCallOf : DlCall { F fn; };
 bool dl_record_call(DlCall* call); // takes ownership; true when the command is only compiled
 
-// Commands not allowed between Begin and End (GL 2.1 section 2.6.3); true when the caller returns
 // Functions the core profile removes
 inline bool core_rejects(const char* where = __builtin_FUNCTION()) {
     if (!ctx().core) return false;
@@ -1292,8 +1296,9 @@ inline bool draw_mode_valid(GLenum mode) {
            (mode >= GL_LINES_ADJACENCY && mode <= GL_TRIANGLE_STRIP_ADJACENCY && gs_ok());
 }
 
+// Commands not allowed between Begin and End (GL 2.1 section 2.6.3) or in a lost context; true when the caller returns
 inline bool begin_reject(const char* where = __builtin_FUNCTION()) {
-    if (!ctx().in_begin) return false;
+    if (!ctx().in_begin && !ctx().lost) return false;
     set_err(GL_INVALID_OPERATION, where);
     return true;
 }
