@@ -113,6 +113,16 @@ bool dst_ok(const Module& m, const Dst& d) {
     return d.file == File::kOutput && d.index < m.outputs.size();
 }
 
+// Masks, swizzles and modifiers of the ops on doubles, whose operands are otherwise checked
+bool double_ok(const Inst& in) {
+    if (in.dst.mask > 3 || (in.dst.sat && !double_result(in.op))) return false;
+    for (uint8_t i = 0; i < op_info(in.op).srcs; ++i) {
+        const Src& s = in.src[i];
+        if (double_sources(in.op) ? swz_comp(s.swizzle, 0) > 1 || swz_comp(s.swizzle, 1) > 1 : s.neg || s.abs) return false;
+    }
+    return true;
+}
+
 bool image_ok(const Module& m, const Inst& in) {
     for (const Image& i : m.images)
         if (i.unit == in.unit) return i.target == in.target && (in.op == Op::kLdImg || i.writes);
@@ -675,6 +685,13 @@ bool lower_gather_lodq(const Module& in, const uint8_t* gather_unit, uint16_t lo
     return !out.failed();
 }
 
+uint32_t double_ops(const Module& m) {
+    uint32_t set = 0;
+    for (const Inst& i : m.code)
+        if (is_double(i.op)) set |= double_bit(i.op);
+    return set;
+}
+
 bool Module::copy_header(const Module& m) {
     stage = m.stage, early_depth = m.early_depth, color0_all = m.color0_all, temps = m.temps;
     gs_in = m.gs_in, gs_out = m.gs_out, gs_max_vertices = m.gs_max_vertices, gs_invocations = m.gs_invocations;
@@ -1152,6 +1169,7 @@ bool validate(const Module& m, const char** err) {
             return fail("bad destination operand");
         }
         if (oi.cls == OpClass::kTex && !sampler_ok(m, in)) return fail("undeclared sampler or target mismatch");
+        if (oi.cls == OpClass::kD && !double_ok(in)) return fail("bad mask, swizzle or modifier of a double op");
         if (oi.cls == OpClass::kMem) {
             const bool g = in.op == Op::kLdG || in.op == Op::kStG || in.op == Op::kAtomG;
             const bool img = in.op == Op::kLdImg || in.op == Op::kStImg || in.op == Op::kAtomImg;

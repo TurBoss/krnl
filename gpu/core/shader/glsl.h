@@ -197,6 +197,7 @@ constexpr uint32_t kShDiscard = 1u << 0, kShFragDepth = 1u << 1, kShFragColor = 
 struct Shader {
     Stage stage = Stage::kVertex;
     bool ok = false;
+    bool no_memory = false; // nothing else is valid then
     bool es = false;
     uint16_t version = 110;
     uint16_t es3 = 0; // 300 or 310: GLSL ES 3, based on desktop GLSL version with es false
@@ -413,6 +414,7 @@ constexpr uint32_t kPrgPointSize = 1u << 0, kPrgClipVertex = 1u << 1, kPrgDiscar
 
 struct Program {
     bool ok = false;
+    bool no_memory = false; // nothing else is valid then
     bool compute = false;        // vs is a compute shader, the program's only stage with the index 0 of per-stage arrays
     Module vs, fs, gs, tc, te;   // validated IR
     bool has_gs = false, has_tc = false, has_te = false;

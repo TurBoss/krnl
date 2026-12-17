@@ -856,6 +856,12 @@ bool sems_ok(fb::FbDev* dev, const shader::Module& m) {
         if (!(c.features2 & abi::kPipeFeat2GroupVote)) return false;
         break;
     }
+    if (const uint32_t ops = shader::double_ops(m)) {
+        abi::PipeCaps c;
+        pipe_caps(dev, c);
+        if (!(c.features2 & abi::kPipeFeat2Doubles)) return false;
+        if (ops & shader::double_bit(shader::Op::kDFma) && !(c.features2 & abi::kPipeFeat2DoubleFma)) return false;
+    }
     bool view = false, vertex = false, cull = false;
     uint32_t clip_n = 0, cull_n = 0;
     for (const shader::Io& i : m.inputs) view |= i.sem == shader::Sem::kViewport, cull |= i.sem == shader::Sem::kCullDist;
