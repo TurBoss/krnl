@@ -1153,6 +1153,8 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     g.poly_mode_back = GL_FILL;
     blend_init(g);
     g.provoking = GL_LAST_VERTEX_CONVENTION;
+    g.patch_vertices = 3u;
+    for (float& l : g.patch_levels) l = 1.0f;
     g.clamp_color[0] = GL_TRUE, g.clamp_color[1] = g.clamp_color[2] = GL_FIXED_ONLY;
     g.logic_op = GL_COPY;
     g.line_stipple_pattern = 0xffffu, g.line_stipple_factor = 1u;
@@ -2298,6 +2300,7 @@ void glFinish() {
 }
 
 GLenum glGetError() {
+    if (!ctx().ready) return GL_NO_ERROR;
     if (ctx().in_begin) return set_err(GL_INVALID_OPERATION), GL_NO_ERROR;
     const GLenum e = ctx().last_error;
     ctx().last_error = GL_NO_ERROR;
@@ -2348,7 +2351,7 @@ uint32_t glint::max_cube_size() {
 uint32_t max_rect_size() { return ctx().glsl && fixed_target_ok(kTgtRect) ? max_tex_size() : 0u; }
 
 const GLubyte* glGetString(GLenum name) {
-    if (begin_reject()) return nullptr;
+    if (query_reject()) return nullptr;
     if (name == GL_VENDOR)     return reinterpret_cast<const GLubyte*>("krnl");
     if (name == GL_RENDERER)   return reinterpret_cast<const GLubyte*>(ctx().driver[0] ? ctx().driver : "krnl-sw");
     if (name == GL_VERSION && hw_fixed(ctx())) return reinterpret_cast<const GLubyte*>(fixed_version());
@@ -2363,7 +2366,7 @@ const GLubyte* glGetString(GLenum name) {
 }
 
 const GLubyte* glGetStringi(GLenum name, GLuint index) {
-    if (begin_reject()) return nullptr;
+    if (query_reject()) return nullptr;
     if (name != GL_EXTENSIONS) return set_err(GL_INVALID_ENUM), nullptr;
     const char* s = extension_name(index);
     if (!s) set_err(GL_INVALID_VALUE);
@@ -2401,6 +2404,10 @@ int get_float_state(GLenum pname, GLfloat* p) {
     case GL_CLIP_ORIGIN:                   return p[0] = static_cast<float>(g.clip_upper ? GL_UPPER_LEFT : GL_LOWER_LEFT), has_glsl(g) ? 1 : 0;
     case GL_CLIP_DEPTH_MODE:               return p[0] = static_cast<float>(g.clip_zero ? GL_ZERO_TO_ONE : GL_NEGATIVE_ONE_TO_ONE), has_glsl(g) ? 1 : 0;
     case GL_PROVOKING_VERTEX:              return p[0] = static_cast<float>(g.provoking), 1;
+    case GL_PATCH_DEFAULT_OUTER_LEVEL:     return tess_ok() ? put(g.patch_levels, 4) : 0;
+    case GL_PATCH_DEFAULT_INNER_LEVEL:     return tess_ok() ? put(g.patch_levels + 4, 2) : 0;
+    case GL_MIN_FRAGMENT_INTERPOLATION_OFFSET: return p[0] = -0.5f, gs5_ok();
+    case GL_MAX_FRAGMENT_INTERPOLATION_OFFSET: return p[0] = 0.5f, gs5_ok();
     case GL_QUADS_FOLLOW_PROVOKING_VERTEX_CONVENTION: return p[0] = 0.0f, !(g.core && gl33()); // not in core profiles since 3.3
     case GL_INDEX_BITS:                    return p[0] = 0.0f, 1;
     case GL_ATTRIB_STACK_DEPTH:            return p[0] = static_cast<float>(g.attrib_stack.count), 1;
@@ -2624,7 +2631,7 @@ static int array_state(const GlContext& g, GLenum pname) {
 }
 
 void glGetIntegerv(GLenum pname, GLint* params) {
-    if (begin_reject()) return;
+    if (query_reject()) return;
     if (enum_removed(pname)) return set_err(GL_INVALID_ENUM);
     if (!params || glsl_get_integer(pname, params)) return;
     if (GLint64 ns; pname == GL_TIMESTAMP && gl_timestamp(ns)) return (void)(*params = static_cast<GLint>(ns < 0x7fffffff ? ns : 0x7fffffff));
@@ -2905,7 +2912,7 @@ int glint::state_count(GLenum pname) {
 }
 
 void glGetFloatv(GLenum pname, GLfloat* params) {
-    if (begin_reject()) return;
+    if (query_reject()) return;
     if (enum_removed(pname)) return set_err(GL_INVALID_ENUM);
     if (!params || get_float_state(pname, params)) return;
     const GlContext& g = ctx();
@@ -2932,7 +2939,7 @@ void glGetFloatv(GLenum pname, GLfloat* params) {
 }
 
 void glGetDoublev(GLenum pname, GLdouble* params) {
-    if (begin_reject()) return;
+    if (query_reject()) return;
     if (enum_removed(pname)) return set_err(GL_INVALID_ENUM);
     if (!params) return;
     GLfloat fv[16]{};
@@ -3308,10 +3315,11 @@ void glGetTexLevelParameterfv(GLenum target, GLint level, GLenum pname, GLfloat*
     glGetTexLevelParameteriv(target, level, pname, &v);
     if (params && err.ok()) *params = static_cast<GLfloat>(v);
 }
-void glGetQueryiv(GLenum target, GLenum pname, GLint* params) {
+void glGetQueryiv(GLenum target, GLenum pname, GLint* params) { query_info(target, 0u, pname, params); }
+void glint::query_info(GLenum target, uint32_t stream, GLenum pname, GLint* params) {
     if (begin_reject()) return;
     const bool stamp = target == GL_TIMESTAMP && query_timer_bits();
-    const uint32_t* cur = query_slot(target);
+    const uint32_t* cur = query_slot(target, stream);
     if (!cur && !stamp) return set_err(GL_INVALID_ENUM);
     if (pname != GL_QUERY_COUNTER_BITS && pname != GL_CURRENT_QUERY) return set_err(GL_INVALID_ENUM);
     if (stamp) return params ? (void)(*params = pname == GL_CURRENT_QUERY ? 0 : 64) : void();
@@ -3638,7 +3646,7 @@ void glGetTexEnviv(GLenum target, GLenum pname, GLint* params) {
 }
 
 void glGetBooleanv(GLenum pname, GLboolean* params) {
-    if (begin_reject()) return;
+    if (query_reject()) return;
     if (enum_removed(pname)) return set_err(GL_INVALID_ENUM);
     if (!params) return;
     if (const int v = cap_state(pname); v >= 0) {
@@ -6089,9 +6097,9 @@ void glint::query_pause(bool pause) {
 // BeginQuery, which fixes their target.
 static void end_query(GlQuery& q) {
     flush_tris();
-    uint32_t& id = *query_slot(q.target);
+    uint32_t& id = *query_slot(q.target, q.stream);
     q.active = false;
-    if (query_target(q.target) == kNoQueryTarget) q.result = xfb_count(q.target) - q.result, q.pending = q.gpu_part, xfb_count_close();
+    if (query_target(q.target) == kNoQueryTarget) q.result = xfb_count(q.target, q.stream) - q.result, q.pending = q.gpu_part, xfb_count_close();
     else q.pending = q.on_server && query_cmd(abi::GpuCmdOp::kPipeQueryEnd, id);
     id = 0u;
 }
@@ -6137,8 +6145,11 @@ GLboolean glIsQuery(GLuint id) {
 
 void glBeginQuery(GLenum target, GLuint id) {
     if (gl_compile([=] { glBeginQuery(target, id); })) return;
+    query_start(target, 0u, id);
+}
+void glint::query_start(GLenum target, uint32_t stream, GLuint id) {
     GlContext& g = ctx();
-    uint32_t* cur = query_slot(target);
+    uint32_t* cur = query_slot(target, stream);
     if (!cur) return set_err(GL_INVALID_ENUM);
     if (id == 0u || *cur || id == g.cond_query) return set_err(GL_INVALID_OPERATION);
     if (g.core && !(find_query(g, id) && find_query(g, id)->allocated)) return set_err(GL_INVALID_OPERATION);
@@ -6149,11 +6160,11 @@ void glBeginQuery(GLenum target, GLuint id) {
     if (q.active || (q.created && q.target != target)) return set_err(GL_INVALID_OPERATION);
     flush_tris(); // earlier geometry is not counted
     q.allocated = q.created = q.active = true;
-    q.pending = q.gpu_part = false, q.result = 0u, q.target = target;
+    q.pending = q.gpu_part = false, q.result = 0u, q.target = target, q.stream = stream;
     *cur = id;
     const uint32_t t = query_target(target);
     xfb_query_drop(id);
-    if (t == kNoQueryTarget) q.result = xfb_count(target); // counted on the CPU, the difference is the result
+    if (t == kNoQueryTarget) q.result = xfb_count(target, stream); // counted on the CPU, the difference is the result
     else if (query_bits(target)) q.on_server = query_cmd(abi::GpuCmdOp::kPipeQueryBegin, id, t);
 }
 
@@ -6171,8 +6182,11 @@ void glQueryCounter(GLuint id, GLenum target) {
 
 void glEndQuery(GLenum target) {
     if (gl_compile([=] { glEndQuery(target); })) return;
+    query_stop(target, 0u);
+}
+void glint::query_stop(GLenum target, uint32_t stream) {
     GlContext& g = ctx();
-    const uint32_t* cur = query_slot(target);
+    const uint32_t* cur = query_slot(target, stream);
     if (!cur) return set_err(GL_INVALID_ENUM);
     GlQuery* q = find_query(g, *cur);
     if (!q || q->target != target) return set_err(GL_INVALID_OPERATION); // both occlusion targets share a slot
@@ -7036,7 +7050,7 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glDepthRangeArrayv), GL_PROC(glDepthRangeIndexed), GL_PROC(glGetDoublei_v), GL_PROC(glGetFloati_v),
         GL_PROC(glScissorArrayv), GL_PROC(glScissorIndexed), GL_PROC(glScissorIndexedv),
         GL_PROC(glViewportArrayv), GL_PROC(glViewportIndexedf), GL_PROC(glViewportIndexedfv),
-        GL_PROC(glMinSampleShading),
+        GL_PROC(glMinSampleShading), GL_PROC(glPatchParameteri), GL_PROC(glPatchParameterfv),
         GL_PROC_ALIAS(glMinSampleShadingARB, glMinSampleShading),
         GL_PROC(glGetQueryBufferObjecti64v),
         GL_PROC(glGetQueryBufferObjectiv),
@@ -7803,16 +7817,27 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glUniform3iv),
         GL_PROC(glUniform4iv),
         GL_PROC(glUniform1ui),
+        GL_PROC_ALIAS(glUniform1uiEXT, glUniform1ui),
         GL_PROC(glUniform2ui),
+        GL_PROC_ALIAS(glUniform2uiEXT, glUniform2ui),
         GL_PROC(glUniform3ui),
+        GL_PROC_ALIAS(glUniform3uiEXT, glUniform3ui),
         GL_PROC(glUniform4ui),
+        GL_PROC_ALIAS(glUniform4uiEXT, glUniform4ui),
         GL_PROC(glUniform1uiv),
+        GL_PROC_ALIAS(glUniform1uivEXT, glUniform1uiv),
         GL_PROC(glUniform2uiv),
+        GL_PROC_ALIAS(glUniform2uivEXT, glUniform2uiv),
         GL_PROC(glUniform3uiv),
+        GL_PROC_ALIAS(glUniform3uivEXT, glUniform3uiv),
         GL_PROC(glUniform4uiv),
+        GL_PROC_ALIAS(glUniform4uivEXT, glUniform4uiv),
         GL_PROC(glGetUniformuiv),
+        GL_PROC_ALIAS(glGetUniformuivEXT, glGetUniformuiv),
         GL_PROC(glBindFragDataLocation),
+        GL_PROC_ALIAS(glBindFragDataLocationEXT, glBindFragDataLocation),
         GL_PROC(glGetFragDataLocation),
+        GL_PROC_ALIAS(glGetFragDataLocationEXT, glGetFragDataLocation),
         GL_PROC(glBindFragDataLocationIndexed),
         GL_PROC(glGetFragDataIndex),
         GL_PROC(glUniformMatrix2fv),

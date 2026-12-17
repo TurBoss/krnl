@@ -52,8 +52,8 @@ struct MemReq {
     Reg* dst;
 };
 using MemFn = void (*)(void* user, const MemReq& req);
-// Geometry shaders: EmitVertex (the outputs hold the vertex) or, with end set, EndPrimitive in the given lanes
-using EmitFn = void (*)(void* user, uint32_t lanes, bool end);
+// Geometry shaders: EmitVertex (the outputs hold the vertex) or, with end set, EndPrimitive of a stream in the given lanes
+using EmitFn = void (*)(void* user, uint32_t lanes, bool end, uint32_t stream);
 
 // Interpolation op: all components of an input at the centroid (at null), a sample (.x i32) or an offset (.xy f32)
 using InterpFn = void (*)(void* user, Op op, uint32_t input, const Reg* at, Reg* dst);

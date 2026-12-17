@@ -17,33 +17,32 @@ template <typename T> bool copy(Vec<T>& d, const Vec<T>& s) {
 
 bool copy_module(const Module& s, Module& d) { return d.copy_header(s) && copy(d.code, s.code); }
 
-const Module& stage_of(const Program& p, uint32_t s) { return !s ? p.vs : s == 1 ? p.fs : p.gs; }
-
-// First generic index above all that io uses
-uint32_t free_slot(const Vec<Io>& io) {
+// First index above all that io uses with sem, kGeneric or kPatch
+uint32_t free_slot(const Vec<Io>& io, Sem sem) {
     uint32_t n = 0;
     for (const Io& i : io)
-        if (i.sem == Sem::kGeneric && i.index >= n) n = i.index + 1u;
+        if (i.sem == sem && i.index >= n) n = i.index + 1u;
     return n;
 }
 
 // The output slots every input variable reads: a variable at the same location and component, else one of the same name
 void connect(const Program& a, const Program& b, const Module& out, Module& in) {
-    const uint32_t none = free_slot(out.outputs);
     Vec<uint8_t> to;
-    uint32_t spare = none;
+    uint32_t spares[2] = {free_slot(out.outputs, Sem::kGeneric), free_slot(out.outputs, Sem::kPatch)};
     for (const Io& i : in.inputs) {
         uint32_t at = kNone;
-        if (i.sem == Sem::kGeneric)
+        const bool patch = i.sem == Sem::kPatch, user = patch || i.sem == Sem::kGeneric;
+        if (user)
             for (const IoVar& v : b.io_in) {
-                if (i.index < v.slot || i.index >= v.slot + v.slots) continue;
+                if (v.patch != patch || i.index < v.slot || i.index >= v.slot + v.slots) continue;
                 for (const IoVar& o : a.io_out) {
+                    if (o.patch != patch) continue;
                     const bool loc = v.location != kNoSlot && o.location != kNoSlot;
                     const bool same = loc ? v.location == o.location && v.component == o.component : str_eq(a.str(o.name), b.str(v.name));
                     if (same && i.index - v.slot < o.slots) at = o.slot + i.index - v.slot;
                 }
             }
-        to.push(static_cast<uint8_t>(i.sem != Sem::kGeneric ? i.index : at != kNone ? at : spare++));
+        to.push(static_cast<uint8_t>(!user ? i.index : at != kNone ? at : spares[patch]++));
     }
     if (to.size() != in.inputs.size()) return;
     for (uint32_t k = 0; k < to.size(); ++k) in.inputs[k].index = to[k];
@@ -55,11 +54,11 @@ bool provides(const Module& m, const Io& i) {
     return false;
 }
 
-// Fragment shader inputs no stage writes are undefined: zero instead
-void undefined_inputs(const Module& out, Module& in) {
+// Inputs with sem no stage writes are undefined: zero instead
+void undefined_inputs(const Module& out, Module& in, Sem sem) {
     Vec<uint32_t> to;
     uint32_t n = 0;
-    for (const Io& i : in.inputs) to.push(i.sem == Sem::kGeneric && !provides(out, i) ? kNone : n++);
+    for (const Io& i : in.inputs) to.push(i.sem == sem && !provides(out, i) ? kNone : n++);
     if (to.size() != in.inputs.size() || n == to.size()) return;
     const uint32_t zero = in.imm_f(0.0f, 0.0f, 0.0f, 0.0f);
     for (Inst& i : in.code)
@@ -73,15 +72,15 @@ void undefined_inputs(const Module& out, Module& in) {
     while (in.inputs.size() > n) in.inputs.pop();
 }
 
-// A vertex shader in front of a geometry shader writes all that one reads and leaves clipping and culling to it
-void feed_geometry(Module& vs, const Module& gs) {
-    uint32_t spare = free_slot(vs.outputs);
+// A stage in front of a tessellation or geometry shader writes all that one reads and leaves clipping and culling to it
+void feed(Module& vs, const Module& gs) {
+    uint32_t spare = free_slot(vs.outputs, Sem::kGeneric);
     for (const Io& i : gs.inputs)
         if (i.sem == Sem::kGeneric && i.index >= spare) spare = i.index + 1u;
     for (Io& o : vs.outputs)
         if (o.sem == Sem::kClipDist || o.sem == Sem::kCullDist) o.sem = Sem::kGeneric, o.index = static_cast<uint8_t>(spare++);
     for (const Io& i : gs.inputs) {
-        if (i.sem == Sem::kPrimitiveId || provides(vs, i)) continue;
+        if ((prim_input(i.sem) && (i.sem != Sem::kPatch || vs.stage != Stage::kTessCtrl)) || provides(vs, i)) continue;
         Dst d;
         d.file = File::kOutput, d.index = vs.output(i.sem, i.index, i.mask), d.mask = i.mask;
         Src s;
@@ -93,24 +92,27 @@ void feed_geometry(Module& vs, const Module& gs) {
 } // namespace
 
 bool join(const Program* const (&src)[kLinkStages], Program& out) {
-    Module* mods[kLinkStages] = {&out.vs, &out.fs, &out.gs};
-    const Program *v = src[0], *f = src[1], *g = src[2], *last = g ? g : v;
+    out.has_gs = src[kLinkGeometry], out.has_tc = src[kLinkControl], out.has_te = src[kLinkEval], out.separable = true;
+    const Program *v = src[kLinkVertex], *f = src[kLinkFragment], *last = src[out.last()];
     bool ok = true;
     for (uint32_t s = 0; s < kLinkStages; ++s) {
         if (!src[s]) continue;
-        ok = ok && copy_module(stage_of(*src[s], s), *mods[s]) && copy(out.defaults[s], src[s]->defaults[s]);
+        ok = ok && copy_module(src[s]->stage(s), out.stage(s)) && copy(out.defaults[s], src[s]->defaults[s]);
         out.uniform_vec4s[s] = src[s]->uniform_vec4s[s], out.spare[s] = src[s]->spare[s], out.sampler_lod[s] = src[s]->sampler_lod[s];
         out.sbuf_size[s] = src[s]->sbuf_size[s], out.image_size[s] = src[s]->image_size[s];
     }
     if (!ok) return false;
-    if (g && g != v) {
-        connect(*v, *g, out.vs, out.gs);
-        feed_geometry(out.vs, out.gs);
-    }
-    if (last != f) {
-        Module& m = g ? out.gs : out.vs;
-        connect(*last, *f, m, out.fs);
-        undefined_inputs(m, out.fs);
+    uint32_t a = kLinkVertex;
+    for (uint32_t b : kPipeOrder) {
+        if (b == kLinkVertex || !src[b]) continue;
+        if (src[a] != src[b]) {
+            Module &from = out.stage(a), &to = out.stage(b);
+            connect(*src[a], *src[b], from, to);
+            if (from.stage != Stage::kTessCtrl) undefined_inputs(from, to, Sem::kPatch);
+            if (b == kLinkFragment) undefined_inputs(from, to, Sem::kGeneric);
+            else feed(from, to);
+        }
+        a = b;
     }
     for (uint32_t s = 0; s < kLinkStages; ++s) {
         const Program* p = src[s];
@@ -160,7 +162,7 @@ bool join(const Program* const (&src)[kLinkStages], Program& out) {
     constexpr uint32_t kLast = kPrgPointSize | kPrgClipVertex | kPrgClipDistance, kFirst = kPrgVertexId;
     out.flags = (v->flags & kFirst) | (last->flags & kLast) | (f->flags & ~(kFirst | kLast));
     out.active_uniforms = static_cast<uint32_t>(out.uniforms.size());
-    out.has_gs = g != nullptr, out.separable = true, out.varying_vec4s = last->varying_vec4s;
+    out.varying_vec4s = last->varying_vec4s;
     out.color_outputs = f->color_outputs, out.int_outputs = f->int_outputs, out.clip_distances = last->clip_distances;
     out.cull_distances = last->cull_distances;
     for (uint32_t k = 0; k < 2; ++k) out.color_qualified[k] = f->color_qualified[k];
@@ -168,7 +170,7 @@ bool join(const Program* const (&src)[kLinkStages], Program& out) {
     out.capture_separate = last->capture_separate;
     ok = copy(out.capture_decls, last->capture_decls) && !out.strings.failed() && !out.uniforms.failed() && !out.blocks.failed() &&
          !out.samplers.failed() && !out.storage.failed() && !out.counters.failed() && !out.buffer_vars.failed() && !out.images.failed() && !out.attribs.failed() && !out.frag_outputs.failed() && !out.captured.failed();
-    for (const Module* m : mods) ok = ok && !m->failed();
+    for (uint32_t s = 0; s < kLinkStages; ++s) ok = ok && !out.stage(s).failed();
     return out.ok = ok;
 }
 

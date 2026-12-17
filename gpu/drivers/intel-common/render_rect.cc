@@ -306,8 +306,8 @@ struct RectBatch {
     // Fresh draw state for a rectangle r of dst; texture coordinates per corner (x0, y0, x1, y1).
     DrawSetup& begin(const HwSurf& dst, const P::Rect& r, const float tc[4], const HwShader* fs) {
         *s = DrawSetup{};
-        const float x0 = ndc(r.x, dst.width), x1 = ndc(r.x + r.w, dst.width);
-        const float y0 = ndc(r.y, dst.height), y1 = ndc(r.y + r.h, dst.height);
+        const uint32_t w = dst.level_w(), h = dst.level_h();
+        const float x0 = ndc(r.x, w), x1 = ndc(r.x + r.w, w), y0 = ndc(r.y, h), y1 = ndc(r.y + r.h, h);
         const float v[4][8] = {
             {x0, y0, 0, 1, tc[0], tc[1], 0, 1},
             {x1, y0, 0, 1, tc[2], tc[1], 0, 1},
@@ -323,9 +323,9 @@ struct RectBatch {
         s->vs = d.r3d->rect_vs, s->fs = fs;
         s->rt[0] = dst, s->nrt = 1;
         s->rt_alpha_one[0] = false;
-        s->view[0].vp = {0, 0, static_cast<float>(dst.width), static_cast<float>(dst.height), 0, 1};
+        s->view[0].vp = {0, 0, static_cast<float>(w), static_cast<float>(h), 0, 1};
         s->rs.flags = abi::kPipeRsFrontCcw, s->rs.cull = abi::PipeCull::kNone;
-        s->fb_width = dst.width, s->fb_height = dst.height;
+        s->fb_width = w, s->fb_height = h;
         s->draw.prim = abi::PipePrim::kTriangleStrip, s->draw.count = 4, s->draw.instances = 1;
         return *s;
     }
@@ -481,12 +481,13 @@ bool rect_blit(Device& d, const HwSurf& dst, const P::Rect& dr, const HwSurf& sr
     };
     P::Blit part = b;
     part.clip = dr;
-    const P::BlitSpan x = P::blit_span(part, 0, dst.width, src.width), y = P::blit_span(part, 1, dst.height, src.height);
+    const uint32_t sw = src.level_w(), sh = src.level_h();
+    const P::BlitSpan x = P::blit_span(part, 0, dst.level_w(), sw), y = P::blit_span(part, 1, dst.level_h(), sh);
     if (x.empty() || y.empty()) return true;
     const P::Rect r{x.p0, y.p0, x.p1 - x.p0, y.p1 - y.p0};
     if (fetch && (depth || !P::unscaled(b))) {
         uint32_t k[12];
-        step_consts(k, P::blit_steps(b, 0, x.p0, x.p1, src.width), P::blit_steps(b, 1, y.p0, y.p1, src.height));
+        step_consts(k, P::blit_steps(b, 0, x.p0, x.p1, sw), P::blit_steps(b, 1, y.p0, y.p1, sh));
         const float px[4] = {static_cast<float>(x.p0), static_cast<float>(y.p0), static_cast<float>(x.p1), static_cast<float>(y.p1)};
         DrawSetup& s = rb.begin(dst, r, px, d.r3d->rect_nearest);
         s.stage[1].cb[0].cpu = reinterpret_cast<const uint8_t*>(k), s.stage[1].cb[0].bytes = sizeof(k);
@@ -496,8 +497,8 @@ bool rect_blit(Device& d, const HwSurf& dst, const P::Rect& dr, const HwSurf& sr
     }
     float tc[4] = {x.s0, y.s0, x.s1, y.s1};
     if (!fetch) {
-        tc[0] /= static_cast<float>(src.width), tc[2] /= static_cast<float>(src.width);
-        tc[1] /= static_cast<float>(src.height), tc[3] /= static_cast<float>(src.height);
+        tc[0] /= static_cast<float>(sw), tc[2] /= static_cast<float>(sw);
+        tc[1] /= static_cast<float>(sh), tc[3] /= static_cast<float>(sh);
     }
     DrawSetup& s = rb.begin(dst, r, tc, fetch ? d.r3d->rect_fetch : d.r3d->rect_sample);
     s.stage[1].tex[0] = src;
@@ -543,12 +544,12 @@ bool rect_upload(Device& d, uint64_t va, uint64_t pitch, const uint8_t* data, ui
     return rb.ok;
 }
 
-bool rect_copies(Device& d, const CopyRect* c, uint32_t n) {
+bool rect_copies(Device& d, const CopyRect* c, uint32_t n, const void* bulk, uint32_t bulk_bytes) {
     RectBatch rb(d);
     if (!rb.ok) return false;
     for (uint32_t i = 0; i < n && rb.ok; ++i) {
         HwSurf dst = c[i].dst, src = c[i].src;
-        P::Rect r{0, 0, c[i].w, c[i].h};
+        P::Rect r{c[i].dx, c[i].dy, c[i].w, c[i].h}, from{c[i].sx, c[i].sy, c[i].w, c[i].h};
         const HwShader* fs = d.r3d->rect_fetch;
         uint32_t k[4] = {c[i].w, c[i].h, 0, 0};
         const bool to = dst.w_tiled;
@@ -558,15 +559,17 @@ bool rect_copies(Device& d, const CopyRect* c, uint32_t n) {
             HwShader*& x = d.r3d->rect_w[to];
             if (!x && !(x = build(d, w_fs(to), "w_fs"))) return false;
             fs = x, w = w_view(w);
-            if (to) r = w_rect(r, k[2]);
+            if (to) from = r = w_rect(r, k[2]);
         }
-        const float tc[4] = {0, static_cast<float>(r.y), static_cast<float>(r.w), static_cast<float>(r.y + r.h)};
+        const float tc[4] = {static_cast<float>(from.x), static_cast<float>(from.y), static_cast<float>(from.x + from.w),
+                             static_cast<float>(from.y + from.h)};
         DrawSetup& s = rb.begin(dst, r, tc, fs);
         s.blend[0].color_mask = c[i].mask;
         s.stage[1].cb[0].cpu = reinterpret_cast<const uint8_t*>(k), s.stage[1].cb[0].bytes = sizeof(k);
         s.stage[1].tex[0] = src;
         P::Sampler& sm = s.stage[1].samp[0];
         sm.min = sm.mag = abi::PipeFilter::kNearest, sm.mip = abi::PipeMipFilter::kNone;
+        rb.b.bulk = bulk, rb.b.bulk_bytes = bulk_bytes;
         rb.draw();
     }
     return rb.flush();

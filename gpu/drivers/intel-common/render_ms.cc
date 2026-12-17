@@ -164,10 +164,21 @@ bool aspect_blit_scaled(Device& d, const P::Surface& dst, const P::Surface& src,
     return rect_copy_zs(d, c);
 }
 
+// Blits within one image are defined where source and destination are apart.
+bool apart(const P::Surface& dst, const P::Surface& src, const P::Blit& b) {
+    if (!same_image(dst, src)) return true;
+    auto clear = [&](uint32_t i) {
+        const int32_t d0 = b.dst[i] < b.dst[i + 2] ? b.dst[i] : b.dst[i + 2], d1 = b.dst[i] < b.dst[i + 2] ? b.dst[i + 2] : b.dst[i];
+        const int32_t s0 = b.src[i] < b.src[i + 2] ? b.src[i] : b.src[i + 2], s1 = b.src[i] < b.src[i + 2] ? b.src[i + 2] : b.src[i];
+        return d1 <= s0 || s1 <= d0;
+    };
+    return is_native(dst) && (clear(0) || clear(1)); // linear ones share a shadow
+}
+
 // Depth or stencil between surfaces of other sizes or depth formats. The linear filter reduces depth alone.
 bool zs_blit_scaled(Device& d, const P::Surface& dst, const P::Surface& src, const P::Blit& b) {
     const bool depth = b.mask & abi::kPipeBlitDepth, stencil = b.mask & abi::kPipeBlitStencil;
-    if ((stencil && (b.filter != abi::PipeFilter::kNearest || !has_stencil(src) || !has_stencil(dst))) || dst.mem.vram == src.mem.vram) return false;
+    if ((stencil && (b.filter != abi::PipeFilter::kNearest || !has_stencil(src) || !has_stencil(dst))) || !apart(dst, src, b)) return false;
     const P::BlitSpan x = P::blit_span(b, 0, dst.width, src.width), y = P::blit_span(b, 1, dst.height, src.height);
     if (x.empty() || y.empty()) return true;
     const P::Rect dr{x.p0, y.p0, x.p1 - x.p0, y.p1 - y.p0};
@@ -236,12 +247,17 @@ bool blit_region(Device& d, const P::Surface& dst, const P::Surface& src, const 
     const bool ms = dst.samples > 1 || src.samples > 1;
     if (!ms && zs && (!P::unscaled(b) || dst.fmt != src.fmt)) return zs_blit_scaled(d, dst, src, b);
     if (!P::unscaled(b)) return false;
-    if (!ms && (!zs || dst.mem.vram == src.mem.vram ||
-                zs == (abi::kPipeBlitDepth | (has_stencil(dst) ? abi::kPipeBlitStencil : 0u))))
-        return false;
+    const bool native = is_native(dst) || is_native(src), all = zs == (abi::kPipeBlitDepth | (has_stencil(dst) ? abi::kPipeBlitStencil : 0u));
+    if (!ms && (!zs || (!native && (same_image(dst, src) || all)))) return false;
     const Axis x(b.dst[0], b.dst[2], b.src[0], b.src[2], b.clip.x, b.clip.w, dst.width, src.width);
     const Axis y(b.dst[1], b.dst[3], b.src[1], b.src[3], b.clip.y, b.clip.h, dst.height, src.height);
     if (x.empty() || y.empty()) return true;
+    if (!ms && same_image(dst, src)) {
+        if (x.scale > 0 && y.scale > 0)
+            return native_move(d, dst, {x.at(), y.at(), x.size(), y.size()}, src, {x.src(), y.src(), x.size(), y.size()},
+                               all ? 0 : zs == abi::kPipeBlitDepth ? abi::kPipeCopyDepth : abi::kPipeCopyStencil);
+        if (!apart(dst, src, b)) return false;
+    }
     if (zs)
         return (!(zs & abi::kPipeBlitDepth) || zs_aspect_blit(d, dst, src, ShadowKind::kDepth, x, y)) &&
                (!(zs & abi::kPipeBlitStencil) || zs_aspect_blit(d, dst, src, ShadowKind::kStencil, x, y));

@@ -394,6 +394,11 @@ if [[ -f "$LIBCXX" && -d "$KRNL_ROOT/include/c++" ]]; then
     link_test "shader_runner" "$SR_OBJ" "$PR_OBJ"
 fi
 
+# glslparsertest: compiler tests that carry the expected result in the shader
+GP_OBJ="$OBJ_DIR/tests/glslparsertest.o"
+compile_c "$PIGLIT_SRC/tests/glslparsertest/glslparsertest.c" "$GP_OBJ"
+link_test "glslparsertest" "$GP_OBJ"
+
 BUILT_CNT=$(find "$BIN_DIR" -maxdepth 1 -type f | wc -l)
 SKIP_CNT=$(find "$OBJ_DIR/tests" -maxdepth 1 -name '*.log' | wc -l)
 echo "Done! Built $BUILT_CNT binaries in $BIN_DIR ($SKIP_CNT skipped; logs in $OBJ_DIR/tests/*.log)"

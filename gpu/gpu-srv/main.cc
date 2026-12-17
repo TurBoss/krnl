@@ -391,6 +391,7 @@ uint64_t g_flips, g_copies; // presented images
 uint32_t g_scanout;         // video memory offset the display reads
 uint32_t g_scanout_pitch;   // of a surface in the driver's layout, 0: the screen's
 bool g_tile_scanout = false, g_tile_rt = true; // new colour buffers of clients that flip, or only draw, get the driver's layout
+bool g_tile_tex = true;                        // new typed textures get it, where FbDev::linear_tex leaves the choice
 
 // The driver's layout of a colour buffer for its uses; false: linear rows
 bool color_layout(fb::FbDev* dev, abi::Fmt2d fmt, uint32_t w, uint32_t h, uint32_t use, fb::ColorSurf& s) {
@@ -1583,12 +1584,13 @@ bool texture_desc(const fb::FbDev* dev, const abi::DrmReq& req, const gpusrv::Pi
             return false;
     }
     const bool fixed = gpusrv::pipe_is_fixed(pc);
-    bytes = (dev->pipe_draw || fixed) && dev->pipe_tex_size ? dev->pipe_tex_size(const_cast<fb::FbDev*>(dev), t) : 0;
+    const bool tile = g_tile_tex || !dev->linear_tex || t.samples > 1;
+    bytes = (dev->pipe_draw || fixed) && dev->pipe_tex_size && tile ? dev->pipe_tex_size(const_cast<fb::FbDev*>(dev), t) : 0;
     t.driver_layout = bytes != 0;
     if (!bytes && (fixed || (t.samples > 1 && dev->pipe_draw))) return false;
     if (!t.driver_layout) bytes = gpu::pipe::linear_size(t.fmt, t.target, t.width, t.height, t.depth, t.levels, t.samples);
     // Single-level single-sample 2D depth in the driver's depth/stencil layout
-    if (!t.driver_layout && t.levels == 1 && t.depth == 1 && t.samples == 1 &&
+    if (!t.driver_layout && tile && t.levels == 1 && t.depth == 1 && t.samples == 1 &&
         (t.target == PipeTexTarget::k2D || t.target == PipeTexTarget::kRect)) {
         const uint64_t zb = gpusrv::zs_layout_bytes(dev, t.fmt, t.width, t.height,
                                                     t.width * gpu::pipe::fmt_info(t.fmt).bytes);
@@ -2048,7 +2050,8 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
             const bool viewed = gpusrv::bo_view(dev, target_h, reader, v);
             if (req.handle == 0u && v.fmt == abi::Fmt2d::kNative && v.bpp == 32u) v.fmt = abi::Fmt2d::kXrgb8888;
             const bool as_2d = viewed && v.fmt != abi::Fmt2d::kNative && (raw || (v.flags & abi::kGemFlag2d) != 0u);
-            const bool driver_zs = viewed && gpusrv::bo_driver_zs(dev, v, cctx.pipe); // only the driver can read it
+            const bool placed = viewed && dev->pipe_tex_read && gpusrv::bo_driver_layout(dev, v, cctx.pipe);
+            if (placed && v.tex.levels > 1u) s.mip_levels = static_cast<uint8_t>(v.tex.levels); // only the size of a level matters
             const bool fmt_ok = as_2d ? !req.levels && !(raw && s.bpp < 8u && (req.x & 7u))
                                       : !raw && (s.bpp == 128u || s.bpp == 64u || s.bpp == 32u || s.bpp == 16u);
             const uint32_t words = !as_2d && s.bpp > 32u ? s.bpp / 32u : 1u; // of a texel in the client's buffer
@@ -2068,17 +2071,17 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
                     cctx.last_resp = resp;
                     return;
                 }
-                const bool copied = fits && !as_2d && s.is_vram && s.bpp >= 32u && dev->hw_read_rect &&
-                                    dev->hw_read_rect(dev, s.vram_off, loff, lp * words * 4u, req.x * words, req.y,
-                                                      rw * words, rh, out);
-                // Only the read rectangle of level 0 needs to be current; other cases wait for all GPU work
-                if (driver_zs && !copied) {
-                    const bool read = fits && !req.levels && gpusrv::pipe_is_fixed(cctx.pipe) && gpusrv::bo_read_zs(dev, v, {req.x, req.y, rw, rh}, out);
-                    resp.status = read ? 0 : abi::kErrNotImpl;
+                if (placed) { // only the driver can read it
+                    const bool read = fits && gpusrv::bo_read_zs(dev, v, {req.x, req.y, rw, rh}, out, req.levels);
+                    resp.status = read ? 0 : fits ? abi::kErrNotImpl : abi::kErrNoMem;
                     if (read) resp.width = rw, resp.height = rh, resp.size = static_cast<uint32_t>(need64);
                     cctx.last_resp = resp;
                     return;
                 }
+                const bool copied = fits && !as_2d && s.is_vram && s.bpp >= 32u && dev->hw_read_rect &&
+                                    dev->hw_read_rect(dev, s.vram_off, loff, lp * words * 4u, req.x * words, req.y,
+                                                      rw * words, rh, out);
+                // Only the read rectangle of level 0 needs to be current; other cases wait for all GPU work
                 const bool region = !copied && s.is_vram && loff == 0 && dev->hw_sync_read &&
                                     dev->hw_sync_read(dev, s.vram_off, req.x, req.y, rw, rh);
                 if (!copied && !region && dev->hw_wait_idle) dev->hw_wait_idle(dev);
@@ -2386,6 +2389,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     app_s(" cs_hw="), app_u(gpusrv::g_pipe_hw_dispatches), app_s(" cs_sw="), app_u(gpusrv::g_pipe_sw_dispatches);
                     gpusrv::pipe_sw_stats(out);
                     app_s(" flips="), app_u(g_flips), app_s(" copies="), app_u(g_copies);
+                    if (dev->linear_tex) app_s(" tile_tex="), app_u(g_tile_tex);
                     if (dev->color_layout) {
                         app_s(" tile_scanout="), app_u(g_tile_scanout), app_s(" tile_rt="), app_u(g_tile_rt);
                         uint64_t tiled = 0;
@@ -2552,7 +2556,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     size_t pos = end;
                     const uint32_t v = parse_dec(buf, msg.len, &pos);
                     const auto key = [&](const char* k) { return starts_with(buf + 4, end - 4, k) && end - 4 == usr::cstr_len(k); };
-                    bool* const tile = !dev->color_layout ? nullptr : key("tile_scanout") ? &g_tile_scanout : key("tile_rt") ? &g_tile_rt : nullptr;
+                    bool* const tile = dev->linear_tex && key("tile_tex") ? &g_tile_tex : !dev->color_layout ? nullptr : key("tile_scanout") ? &g_tile_scanout : key("tile_rt") ? &g_tile_rt : nullptr;
                     if (tile) *tile = v != 0u;
                     const bool ok = tile || (dev->hw_set && dev->hw_set(dev, buf + 4, end - 4, v));
                     reply_code = ok ? static_cast<int32_t>(msg.len) : abi::kErrInval;

@@ -164,16 +164,24 @@ bool fmt_image(PipeFmt f, bool raw, eu::ImageAccess& a, uint32_t& surface) {
     return true;
 }
 
-bool image_level(const gpu::pipe::Image& im, ImageLevel& l) {
+bool image_level(const Device& d, const gpu::pipe::Image& im, ImageLevel& l) {
     const gpu::pipe::Texture& t = im.tex;
     const uint32_t bytes = gpu::pipe::fmt_info(t.fmt).bytes;
-    if (!im.bound() || t.driver_layout || t.samples > 1 || im.level >= t.levels || !bytes) return false;
+    const bool native = im.bound() && is_native(t); // only 1D is in rows
+    if (!im.bound() || (native && !is_1d(t)) || t.samples > 1 || im.level >= t.levels || !bytes) return false;
     auto mip = [&](uint32_t v) { return v >> im.level ? v >> im.level : 1u; };
     const bool is3d = t.target == abi::PipeTexTarget::k3D;
     l.width = mip(t.width), l.height = mip(t.height), l.depth = is3d && !im.slice ? mip(t.depth ? t.depth : 1) : gpu::pipe::view_layers(t);
-    l.offset = gpu::pipe::linear_offset(t, im.level, is3d && !im.slice ? 0 : t.first_layer);
+    const uint32_t first = is3d && !im.slice ? 0 : t.first_layer;
     uint32_t pitch = l.width * bytes;
-    if (t.pitch >= pitch && t.levels <= 1 && t.target == abi::PipeTexTarget::k2D) pitch = t.pitch;
+    if (native) {
+        const TexLayout y = native_layout(d, t, ShadowKind::kColor, bytes);
+        const TexPos p = native_pos(d, t, y, im.level, first);
+        l.offset = uint64_t{p.y} * y.pitch + uint64_t{p.x} * bytes, pitch = y.pitch;
+    } else {
+        l.offset = gpu::pipe::linear_offset(t, im.level, first);
+    }
+    if (!native && t.pitch >= pitch && t.levels <= 1 && t.target == abi::PipeTexTarget::k2D) pitch = t.pitch;
     if (pitch % bytes || !l.depth) return false;
     l.row = pitch / bytes;
     l.texels = (uint64_t{l.height} * l.depth - 1) * l.row + l.width;

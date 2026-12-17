@@ -139,7 +139,7 @@ struct EdgeBind {
     uint32_t handle = kPipeNone, offset = 0, stride = 0;
 };
 struct StreamBind {
-    uint32_t handle = kPipeNone, offset = 0, size = 0, stride = 0;
+    uint32_t handle = kPipeNone, offset = 0, size = 0, stride = 0, stream = 0;
 };
 struct CbBind {
     uint32_t handle = kPipeNone, offset = 0, size = 0;
@@ -171,7 +171,14 @@ struct QueryObj {
     bool now = false; // kPipeQueryNow
     bool lost = false; // work without a driver query went with a reset
     uint32_t losses = 0; // of the client when the query began
+    uint32_t stream = 0; // vertex stream of a primitive query
 };
+
+// Active query slot: one per type, behind them those of the vertex streams from 1 on
+constexpr uint32_t kStreamQueries = 2, kQuerySlots = abi::kPipeQueryTypes + kStreamQueries * (shader::kMaxVertexStreams - 1);
+constexpr uint32_t active_slot(abi::PipeQueryType t, uint32_t stream) {
+    return stream ? abi::kPipeQueryTypes + (stream - 1) * kStreamQueries + (t == abi::PipeQueryType::kPrimsWritten) : static_cast<uint32_t>(t);
+}
 
 // Queries counting draws, whose driver intervals may be open: draws of other clients must not reach them.
 constexpr abi::PipeQueryType kDrawQueries[] = {abi::PipeQueryType::kSamplesPassed, abi::PipeQueryType::kPrimsGenerated,
@@ -208,6 +215,9 @@ struct PipeClient {
     bool sw_draw = false; // resolved draw runs in software on mapped VRAM (shader beyond the hardware)
     const char* sw_why = nullptr; // why, for a hardware driver
     bool tex_views = false; // resolved textures use views or unnormalized samplers
+    uint32_t cb_set[pipe::kStages] = {};  // st.cb entries resolve_stage may have filled
+    uint64_t tex_set[pipe::kStages] = {}; // st.tex entries it may have filled
+    static_assert(pipe::kMaxUnits < 64 && pipe::kMaxCbufs <= 32, "the masks of cb_set, tex_set and resolve_stage");
     Vec<ShaderObj> shaders;
     Vec<PassControl> pass;
     uint32_t vs_id = 0, fs_id = 0, gs_id = 0, tcs_id = 0, tes_id = 0;
@@ -221,7 +231,7 @@ struct PipeClient {
     StreamBind so[abi::kPipeMaxStreamBuffers];
     uint32_t nso = 0;
     bool so_append = false;
-    uint32_t so_vertices = 0; // written by software draws
+    uint32_t so_vertices[shader::kMaxVertexStreams] = {}; // written by software draws
     Vec<pipe::StreamDecl> so_decls;
     CbBind cb[pipe::kStages][pipe::kMaxCbufs];
     Vec<uint8_t> cb_data[pipe::kStages][pipe::kMaxCbufs];
@@ -233,8 +243,8 @@ struct PipeClient {
     SbufBind gfx_sbuf[pipe::kStages][pipe::kMaxGfxStorageBufs]; // graphics stages, never the compute slots
     ImgBind gfx_img[pipe::kStages][pipe::kMaxGfxImages];
     Vec<QueryObj*> queries;
-    QueryObj* active_q[abi::kPipeQueryTypes] = {}; // active query per abi::PipeQueryType
-    QueryObj* active(abi::PipeQueryType t) const { return active_q[static_cast<uint32_t>(t)]; }
+    QueryObj* active_q[kQuerySlots] = {};
+    QueryObj* active(abi::PipeQueryType t, uint32_t stream = 0) const { return active_q[active_slot(t, stream)]; }
     QueryObj* samples_q() const { return active(abi::PipeQueryType::kSamplesPassed); }
 };
 
@@ -473,15 +483,26 @@ bool bo_driver_zs(const fb::FbDev* dev, const BoView& v, const PipeClient* pc) {
     return zb && zb <= v.size;
 }
 
-bool bo_read_zs(fb::FbDev* dev, const BoView& v, const pipe::Rect& r, uint32_t* out) {
-    if (!dev->pipe_tex_read || !v.in_vram) return false;
+bool bo_driver_layout(const fb::FbDev* dev, const BoView& v, const PipeClient* pc) {
+    return bo_driver_zs(dev, v, pc) || (v.tex.driver_layout && (hw_mode(dev) || pipe_is_fixed(pc)));
+}
+
+// A BO in the driver's layout as the texture hooks take it, also a depth buffer without a typed texture
+static pipe::Texture driver_texture(const BoView& v) {
     pipe::Texture t = v.tex;
     if (t.fmt == PipeFmt::kNone) t.fmt = legacy_fmt(v), t.width = v.width, t.height = v.height, t.pitch = v.pitch, t.driver_zs = true;
     t.mem = {v.vram, v.size};
+    return t;
+}
+
+bool bo_read_zs(fb::FbDev* dev, const BoView& v, const pipe::Rect& r, uint32_t* out, uint32_t level) {
+    if (!dev->pipe_tex_read || !v.in_vram) return false;
+    const pipe::Texture t = driver_texture(v);
     const uint32_t cpp = pipe::fmt_info(t.fmt).bytes;
-    if (cpp > 4 || !dev->pipe_tex_read(dev, t, 0, 0, r.x, r.y, r.w, r.h, out)) return false;
+    if ((cpp != 2 && cpp % 4) || t.samples > 1 || level >= t.levels || !dev->pipe_tex_read(dev, t, level, 0, r.x, r.y, r.w, r.h, out))
+        return false;
     const auto* b = reinterpret_cast<const uint8_t*>(out);
-    for (size_t i = size_t{r.w} * r.h; i-- > 0;) // in place, from the end as 16 bits grow
+    for (size_t i = size_t{r.w} * r.h * (cpp > 4 ? cpp / 4 : 1); i-- > 0;) // in place, from the end as 16 bits grow
         out[i] = cpp == 2 ? uint32_t{b[i * 2]} | uint32_t{b[i * 2 + 1]} << 8 : abi::rd_le32(b + i * 4);
     return true;
 }
@@ -537,7 +558,11 @@ int32_t resolve_stage(fb::FbDev* dev, PipeClient& pc, uint32_t pid, uint32_t s, 
         for (const shader::Sampler& sm : mod->samplers)
             if (sm.unit < pipe::kMaxUnits) tex_used |= uint64_t{1} << sm.unit;
     }
-    for (uint32_t b = 0; b < pipe::kMaxCbufs; ++b) {
+    // Entries resolved before are cleared, the used ones filled: the others are still empty
+    const uint32_t cb_visit = pc.cb_set[s] | cb_used;
+    pc.cb_set[s] = cb_visit;
+    for (uint32_t left = cb_visit; left; left &= left - 1) {
+        const auto b = static_cast<uint32_t>(__builtin_ctz(left));
         pipe::CBuf& c = st.cb[s][b];
         c = {};
         const CbBind& cb = pc.cb[s][b];
@@ -551,7 +576,12 @@ int32_t resolve_stage(fb::FbDev* dev, PipeClient& pc, uint32_t pid, uint32_t s, 
             c.cpu = pc.cb_data[s][b].data(), c.bytes = static_cast<uint32_t>(pc.cb_data[s][b].size());
         }
     }
-    for (uint32_t u = 0; u < pipe::kMaxUnits; ++u) {
+    pc.cb_set[s] = cb_used;
+    tex_used &= (uint64_t{1} << pipe::kMaxUnits) - 1;
+    const uint64_t tex_visit = pc.tex_set[s] | tex_used;
+    pc.tex_set[s] = tex_visit;
+    for (uint64_t left = tex_visit; left; left &= left - 1) {
+        const auto u = static_cast<uint32_t>(__builtin_ctzll(left));
         pipe::TexBinding& tb = st.tex[s][u];
         const TexBind& b = pc.tex[s][u];
         tb.tex = {};
@@ -596,6 +626,7 @@ int32_t resolve_stage(fb::FbDev* dev, PipeClient& pc, uint32_t pid, uint32_t s, 
         tb.tex.base_level = b.base < v.tex.levels ? b.base : v.tex.levels - 1;
         tb.tex.max_level = b.max < v.tex.levels - 1 ? b.max : v.tex.levels - 1;
     }
+    pc.tex_set[s] = tex_used;
     if (s == pipe::kStageCs) return 0;
     for (pipe::Mem& m : st.gfx_sbuf[s]) m = {};
     if (mod)
@@ -749,13 +780,14 @@ int32_t resolve(fb::FbDev* dev, PipeClient& pc, uint32_t pid, bool draw, bool in
             return abi::kErrInval;
         st.edge.stride = pc.edge.stride, st.edge.on = true;
     }
-    st.so.append = pc.so_append, st.so.vertices = pc.so_append ? pc.so_vertices : 0;
+    st.so.append = pc.so_append;
+    for (uint32_t i = 0; i < shader::kMaxVertexStreams; ++i) st.so.vertices[i] = pc.so_append ? pc.so_vertices[i] : 0;
     st.so.nbuf = pc.nso, st.so.ndecl = static_cast<uint32_t>(pc.so_decls.size()), st.so.decl = pc.so_decls.data();
     for (uint32_t i = 0; i < pc.nso; ++i) {
         BoView v;
         if (!bo_view(dev, pc.so[i].handle, pid, v) || !bo_mem(dev, v, pc.so[i].offset, pc.so[i].size, st.so.buf[i].mem))
             return abi::kErrInval;
-        st.so.buf[i].stride = pc.so[i].stride;
+        st.so.buf[i].stride = pc.so[i].stride, st.so.buf[i].stream = pc.so[i].stream;
     }
     pc.tex_views = false;
     if (pc.fixed) {
@@ -794,6 +826,11 @@ bool sems_ok(fb::FbDev* dev, const shader::Module& m) {
         abi::PipeCaps c;
         pipe_caps(dev, c);
         if (!(c.features2 & abi::kPipeFeat2Tessellation) || m.patch_vertices > c.max_patch_vertices) return false;
+    }
+    if (const uint32_t n = m.stage == shader::Stage::kGeometry ? shader::vertex_streams(m) : 1; n > 1) {
+        abi::PipeCaps c;
+        pipe_caps(dev, c);
+        if (n > c.max_vertex_streams) return false;
     }
     bool view = false, vertex = false, cull = false;
     uint32_t clip_n = 0, cull_n = 0;
@@ -1109,12 +1146,10 @@ int32_t tex_copy_buffer(fb::FbDev* dev, uint32_t pid, TexCopy& c, uint32_t& budg
     if (boff > bv.size || span > bv.size - boff || bv.tiled()) return abi::kErrInval;
     if (tv.tiled()) return color_copy_buffer(dev, tv, bv, c, budget, {x, y, w, h}, boff, row_bytes, to_buf);
     const uint64_t pitch = typed ? uint64_t{(lw + bw - 1) / bw} * fi.bytes : tv.pitch;
-    const bool own = hw_mode(dev) && (typed ? tv.tex.driver_layout || tv.tex.driver_zs : bo_driver_zs(dev, tv));
+    const bool own = hw_mode(dev) && bo_driver_layout(dev, tv);
     const bool read = to_buf || aspect; // aspect writes keep the other bits
-    if (own) {
-        // depth renderbuffers have no texture for the driver hooks
-        if (!typed || !tv.in_vram || (!to_buf && !dev->pipe_tex_write) || (read && !dev->pipe_tex_read)) return abi::kErrNotImpl;
-    }
+    const pipe::Texture tt = own ? driver_texture(tv) : pipe::Texture{};
+    if (own && !tv.in_vram) return abi::kErrNotImpl;
     auto buf_at = [&](uint32_t l, uint32_t r) { return boff + uint64_t{l} * layer_bytes + uint64_t{r} * row_bytes; };
     auto tex_at = [&](uint32_t l, uint32_t r) {
         return (typed ? pipe::linear_offset(tv.tex, level, layer + l) : 0) + (uint64_t{y / bw} + r) * pitch + uint64_t{x / bw} * fi.bytes;
@@ -1127,13 +1162,15 @@ int32_t tex_copy_buffer(fb::FbDev* dev, uint32_t pid, TexCopy& c, uint32_t& budg
                 break;
         }
     }
+    if (own && bv.in_vram && dev->pipe_tex_copy && !c.row)
+        while (c.layer < layers && dev->pipe_tex_copy(dev, tt, level, layer + c.layer, {x, y, w, h}, aspect, bv.vram + buf_at(c.layer, 0), row_bytes, to_buf))
+            ++c.layer;
     if (c.layer == layers) return 0;
+    if (own && ((!to_buf && !dev->pipe_tex_write) || (read && !dev->pipe_tex_read))) return abi::kErrNotImpl;
     if ((tv.in_vram || bv.in_vram) && dev->hw_wait_idle) dev->hw_wait_idle(dev);
     constexpr uint32_t kUnit = 64; // bytes that count as one vertex
     const uint32_t cost = (trow + kUnit - 1) / kUnit;
     Vec<uint8_t> packed; // driver layout: whole texel rows go through the driver
-    pipe::Texture tt = tv.tex;
-    tt.mem = {tv.vram, tv.size};
     while (c.layer < layers) {
         if (!budget) return kPipeMore;
         const uint32_t most = budget / cost ? budget / cost : 1, l = c.layer, r0 = c.row;
@@ -1409,12 +1446,15 @@ int32_t run_draw(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const pipe::Draw&
     }
     uint64_t* samples = pc.samples_q() ? &pc.samples_q()->sw : nullptr;
     pipe::PrimCount prims;
-    QueryObj *gen = pc.active(abi::PipeQueryType::kPrimsGenerated), *wr = pc.active(abi::PipeQueryType::kPrimsWritten);
-    const bool count = gen || wr || pc.so_append;
+    bool count = pc.so_append;
+    for (uint32_t i = 0; i < shader::kMaxVertexStreams; ++i)
+        count |= pc.active(abi::PipeQueryType::kPrimsGenerated, i) || pc.active(abi::PipeQueryType::kPrimsWritten, i);
     if (!g_sw_backend.draw(sm.base, sm.extent, pc.st, d, samples, count ? &prims : nullptr)) return abi::kErrInval;
-    if (gen) gen->sw += prims.generated;
-    if (wr) wr->sw += prims.written;
-    pc.so_vertices += prims.vertices;
+    for (uint32_t i = 0; i < shader::kMaxVertexStreams; ++i) {
+        if (QueryObj* q = pc.active(abi::PipeQueryType::kPrimsGenerated, i)) q->sw += prims.stream[i].generated;
+        if (QueryObj* q = pc.active(abi::PipeQueryType::kPrimsWritten, i)) q->sw += prims.stream[i].written;
+        pc.so_vertices[i] += prims.stream[i].vertices;
+    }
     pc.st.dirty = 0;
     return 0;
 }
@@ -1523,8 +1563,20 @@ void timestamp_end(fb::FbDev* dev, QueryObj& q) {
     q.sw = clock ? dev->pipe_timestamp(dev) : host_now_ns();
 }
 
-int32_t query_begin(fb::FbDev* dev, PipeClient& pc, uint32_t id, uint32_t type, uint32_t flags) {
-    if (!id || type >= abi::kPipeQueryTypes || pc.active_q[type]) return abi::kErrInval;
+// Vertex streams the driver or the software pipe provides
+uint32_t max_streams(fb::FbDev* dev) {
+    abi::PipeCaps c;
+    pipe_caps(dev, c);
+    return c.max_vertex_streams ? c.max_vertex_streams : 1;
+}
+
+int32_t query_begin(fb::FbDev* dev, PipeClient& pc, uint32_t id, uint32_t what, uint32_t flags) {
+    const uint32_t type = what & 0xffu, stream = what >> 8;
+    if (!id || type >= abi::kPipeQueryTypes || stream >= shader::kMaxVertexStreams) return abi::kErrInval;
+    const auto t = static_cast<abi::PipeQueryType>(type);
+    if (stream && t != abi::PipeQueryType::kPrimsGenerated && t != abi::PipeQueryType::kPrimsWritten) return abi::kErrInval;
+    if (stream && stream >= max_streams(dev)) return abi::kErrNotImpl;
+    if (pc.active(t, stream)) return abi::kErrInval;
     QueryObj* q = find_query(pc, id);
     if (q && q->active) return abi::kErrInval;
     if (!q) {
@@ -1532,17 +1584,16 @@ int32_t query_begin(fb::FbDev* dev, PipeClient& pc, uint32_t id, uint32_t type, 
         if (!pc.queries.push(q)) return destroy(q), abi::kErrNoMem;
         q->id = id;
     }
-    const auto t = static_cast<abi::PipeQueryType>(type);
     for (abi::PipeQueryType k : kDrawQueries)
         if (g_fixed && t == k) return abi::kErrNotImpl; // nothing counts samples or primitives
-    if (!(flags & abi::kPipeQueryResume) || q->type != t) {
+    if (!(flags & abi::kPipeQueryResume) || q->type != t || q->stream != stream) {
         query_reset(dev, *q);
         q->losses = pc.losses ? pc.losses->total() : 0;
     }
-    q->type = t, q->now = (flags & abi::kPipeQueryNow) != 0u;
+    q->type = t, q->stream = stream, q->now = (flags & abi::kPipeQueryNow) != 0u;
     if (t == abi::PipeQueryType::kTimeElapsed && !timer_begin(dev, *q)) return abi::kErrNotImpl;
     q->active = true;
-    pc.active_q[type] = q;
+    pc.active_q[active_slot(t, stream)] = q;
     return 0;
 }
 
@@ -1557,17 +1608,17 @@ int32_t query_end(fb::FbDev* dev, PipeClient& pc, uint32_t id) {
         timestamp_end(dev, *q);
     } else {
         // A query without draws still completes after the work before it
-        if (!q->hw && hw_queries(dev)) query_for_draw(dev, pc);
+        if (!q->hw && !q->stream && hw_queries(dev)) query_for_draw(dev, pc);
         if (query_open(q)) query_close(dev, q->type);
     }
     q->active = false;
-    pc.active_q[static_cast<uint32_t>(q->type)] = nullptr;
+    pc.active_q[active_slot(q->type, q->stream)] = nullptr;
     if (!q->hw && hw_mode(dev) && pc.losses) q->lost |= pc.losses->since(q->losses);
     return 0;
 }
 
 void query_free(fb::FbDev* dev, PipeClient& pc, QueryObj* q) {
-    if (q->active) pc.active_q[static_cast<uint32_t>(q->type)] = nullptr;
+    if (q->active) pc.active_q[active_slot(q->type, q->stream)] = nullptr;
     query_reset(dev, *q);
     destroy(q);
 }
@@ -2008,7 +2059,7 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
         if (!need(3) || nb > abi::kPipeMaxStreamBuffers || nd > abi::kPipeMaxStreamDecls || !need(at + 3 * nd)) return abi::kErrInval;
         pc.nso = 0;
         if (!pc.so_decls.resize(nd)) return abi::kErrNoMem;
-        uint32_t end[abi::kPipeMaxStreamBuffers] = {}, xfb_max = 0;
+        uint32_t end[abi::kPipeMaxStreamBuffers] = {}, xfb_max = 0, streams = 1;
         for (uint32_t i = 0; i < nb; ++i) {
             const StreamBind b{arg(3 + 4 * i), arg(4 + 4 * i), arg(5 + 4 * i), arg(6 + 4 * i)};
             if (((b.offset | b.size | b.stride) & 3u) || b.stride > 2048u) return abi::kErrInval;
@@ -2016,22 +2067,25 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
         }
         for (uint32_t i = 0; i < nd; ++i) {
             const uint32_t out = arg(at + 3 * i), c = arg(at + 1 + 3 * i), off = arg(at + 2 + 3 * i);
-            const uint32_t first = c & 0xffu, n = c >> 8 & 0xffu, buf = c >> 16;
-            if (buf >= nb || !n || first + n > 4u || (off & 3u) || off < end[buf] || off > pc.so[buf].stride ||
+            const uint32_t first = c & 0xffu, n = c >> 8 & 0xffu, buf = c >> 16 & 0xffu, stream = c >> 24;
+            if (buf >= nb || (end[buf] && stream != pc.so[buf].stream) || !n || first + n > 4u || (off & 3u) || off < end[buf] || off > pc.so[buf].stride ||
                 n * 4u > pc.so[buf].stride - off)
                 return abi::kErrInval;
-            end[buf] = off + n * 4u;
+            end[buf] = off + n * 4u, pc.so[buf].stream = stream;
             if (!xfb_max) {
                 abi::PipeCaps caps;
                 pipe_caps(dev, caps);
                 xfb_max = caps.max_xfb_components ? caps.max_xfb_components : ~0u;
+                if (caps.max_vertex_streams) streams = caps.max_vertex_streams;
             }
-            if (end[buf] / 4u > xfb_max) return abi::kErrInval;
+            if (end[buf] / 4u > xfb_max || stream >= shader::kMaxVertexStreams) return abi::kErrInval;
+            if (stream >= streams) return abi::kErrNotImpl;
             pc.so_decls[i] = {static_cast<shader::Sem>(out & 0xffu), static_cast<uint8_t>(out >> 8), static_cast<uint8_t>(first),
-                              static_cast<uint8_t>(n), static_cast<uint8_t>(buf), static_cast<uint16_t>(off)};
+                              static_cast<uint8_t>(n), static_cast<uint8_t>(buf), static_cast<uint16_t>(off), static_cast<uint8_t>(stream)};
         }
         pc.nso = nb, pc.so_append = arg(1) & abi::kPipeStreamAppend, st.dirty |= pipe::kDirtyVertex;
-        if (nb && !pc.so_append) pc.so_vertices = 0;
+        for (uint32_t& v : pc.so_vertices)
+            if (nb && !pc.so_append) v = 0;
         return 0;
     }
     case GpuCmdOp::kPipeSetConstants: {
@@ -2260,7 +2314,10 @@ int32_t pipe_query_result(fb::FbDev* dev, PipeClient& pc, uint32_t id, bool wait
     const QueryObj* q = find_query(pc, id);
     if (!q || q->active) return abi::kErrInval;
     uint64_t hw = 0;
-    const fb::QueryState s = q->hw && hw_queries(dev) ? dev->pipe_query_result(dev, q->hw, wait, hw) : fb::QueryState::kReady;
+    // A lost device keeps at most pipe_query_result of its query hooks
+    const fb::QueryState s = !q->hw                 ? fb::QueryState::kReady
+                             : dev->pipe_query_result ? dev->pipe_query_result(dev, q->hw, wait, hw)
+                                                      : fb::QueryState::kLost;
     if (s == fb::QueryState::kPending) return wait ? abi::kErrIo : 0;
     bool lost = q->lost || s == fb::QueryState::kLost;
     if (s == fb::QueryState::kLost && pc.losses) {

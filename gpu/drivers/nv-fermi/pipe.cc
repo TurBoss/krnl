@@ -950,6 +950,47 @@ bool pipe_blit(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::S
     return true;
 }
 
+// Fence queries: the channel fence, a semaphore release after all prior work (write_fence), so the client polls
+// instead of gpu-srv waiting for the GPU. Other query types stay unsupported.
+struct FenceQuery {
+    uint32_t seq = 0;
+    bool active = false, ended = false;
+};
+
+FenceQuery* fq(P::Query* q) { return reinterpret_cast<FenceQuery*>(q); }
+
+P::Query* query_create(FbDev*, abi::PipeQueryType type) {
+    if (type != abi::PipeQueryType::kFence) return nullptr;
+    return reinterpret_cast<P::Query*>(gpu::make<FenceQuery>());
+}
+
+void query_destroy(FbDev*, P::Query* q) { gpu::destroy(fq(q)); }
+
+bool query_begin(FbDev*, P::Query* q) {
+    FenceQuery* f = fq(q);
+    if (f->active) return false;
+    f->active = true;
+    return true;
+}
+
+bool query_end(FbDev* self, P::Query* q) {
+    FenceQuery* f = fq(q);
+    if (!f->active) return false;
+    f->seq = fence_emit(dev(self)), f->active = false, f->ended = true;
+    return true;
+}
+
+QueryState query_result(FbDev* self, P::Query* q, bool wait, uint64_t& value) {
+    Device& d = dev(self);
+    const FenceQuery* f = fq(q);
+    if (f->ended && !fence_done(d, f->seq)) {
+        if (!wait) return push_kick(d), QueryState::kPending;
+        if (!fence_wait(d, f->seq)) return QueryState::kLost;
+    }
+    value = 0;
+    return QueryState::kReady;
+}
+
 } // namespace
 
 bool pipe_init(Device& d) {
@@ -1043,6 +1084,11 @@ void pipe_hook(Device& d) {
     b.pipe_2d_pitch = 128;
     b.pipe_tex_views = true;
     b.pipe_tex_read = pipe_tex_read;
+    b.pipe_query_create = query_create;
+    b.pipe_query_destroy = query_destroy;
+    b.pipe_query_begin = query_begin;
+    b.pipe_query_end = query_end;
+    b.pipe_query_result = query_result;
 }
 
 } // namespace fb::nvf
