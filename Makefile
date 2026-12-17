@@ -930,11 +930,12 @@ else
 	$(LD) -pie -T user/user_pie.ld -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/pietest.o
 endif
 
-$(USER_DIR)/libctest.elf: user/libctest/main.cc user/libctest/jump.cc include/libc/math.h include/libc/setjmp.h $(LIBC_LIB) $(USER_LD)
+$(USER_DIR)/libctest.elf: user/libctest/main.cc user/libctest/jump.cc user/libctest/serve.cc user/common/ring_client.h user/common/shm_map.h include/libc/math.h include/libc/setjmp.h $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/libctest/main.cc -o $(USER_DIR)/libctest.o
 	$(CXX) $(USER_CXXFLAGS) -c user/libctest/jump.cc -o $(USER_DIR)/libctest_jump.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/libctest.o $(USER_DIR)/libctest_jump.o $(LIBC_LIB)
+	$(CXX) $(USER_CXXFLAGS) -c user/libctest/serve.cc -o $(USER_DIR)/libctest_serve.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/libctest.o $(USER_DIR)/libctest_jump.o $(USER_DIR)/libctest_serve.o $(LIBC_LIB)
 
 $(USER_DIR)/cxxtest.elf: user/cxxtest/main.cc $(LIBCXX_HEADERS) $(LIBCXX_LIB) $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
