@@ -49,7 +49,9 @@ const char* compile_width(const gpu::shader::Module& m, const CgOptions& o, uint
     gpu::Vec<Inst> prog;
     CgOptions opt = o;
     const bool gs6 = g.verx10 < 70 && m.stage == gpu::shader::Stage::kGeometry;
-    gpu::shader::Module looped, steps;
+    gpu::shader::Module looped, steps, dbl;
+    const bool doubles = g.has(Type::kDF) && gpu::shader::double_ops(m);
+    if (doubles && !gpu::shader::lower_doubles(m, native_doubles(g), dbl)) return "out of memory";
     if (gs6) {
         const bool loop = m.gs_invocations > 1; // the hardware has no instances
         if (const char* bad = loop ? gpu::shader::lower_gs_invocations(m, looped) : nullptr) return bad;
@@ -60,7 +62,7 @@ const char* compile_width(const gpu::shader::Module& m, const CgOptions& o, uint
     for (;;) {
         p = Program{};
         p.stage = m.stage;
-        Isel is(gs6 ? steps : m, opt, g, simd, p);
+        Isel is(gs6 ? steps : doubles ? dbl : m, opt, g, simd, p);
         e = is.run();
         uint32_t hi = kGrfs;
         if (o.max_grfs && is.payload_end + o.max_grfs < hi) hi = is.payload_end + o.max_grfs;

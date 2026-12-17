@@ -131,8 +131,9 @@ tessellation and compute shaders are errors in contexts without these stages. In
 stencil images, the capture pass of polygons, the vertex of `glRasterPos`) pause the queries. Quads and polygons count as
 the triangles they are drawn with, which the extension leaves undefined.
 
-Doubles (ARB_gpu_shader_fp64) are the one large part of OpenGL 4.0 that is missing. The IR, its interpreter and the shared
-lowering have them. The compiler does not, so no driver reports `kPipeFeat2Doubles` yet, the software pipe neither.
+Doubles (ARB_gpu_shader_fp64) are the one large part of OpenGL 4.0 that is missing. The IR, its interpreter, the shared
+lowering and the shader compiler for Haswell (docs/intel-gen6.md) have them. The GLSL and SPIR-V compilers do not. No driver
+reports `kPipeFeat2Doubles` yet, the software pipe neither.
 
 - A double is two 32-bit components of a register, low word first: `xy` is double 0, `zw` double 1. A dvec3 or dvec4 takes
   two registers. Plain moves, selects, loads, stores, constants, inputs and outputs carry the words, so there are no

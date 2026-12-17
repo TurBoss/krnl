@@ -416,6 +416,33 @@ of floats; those of Haswell were compiled and validated.
 - Conversions to integers round toward zero, saturate and make 0 of NaN in one move (Sandy Bridge PRM, volume 4 part 2, 4.4.1;
   the same table in the Haswell PRM, Type Conversion).
 
+## Doubles of Haswell (`../intel-xe/eu/fp64.cc`)
+
+The compiler takes operations on doubles for Haswell. `kPipeFeat2Doubles` is off until the hardware has shown how it converts
+doubles out of range and NaN to integers, and how large the errors of INV, RSQ and SQRT are. The random programs of the host
+test ran in the EU simulator for vertex, control, evaluation, geometry and pixel shaders (8 and 16 pixels). Compute programs
+were compiled and validated only.
+
+- The EU has 15 operations: addition, multiplication, MAD, minimum, maximum, the comparisons, and conversions from and to floats
+  and integers. `lower_doubles()` makes the others of these. No `kDFma`: the PRM does not say whether MAD rounds once.
+- The IR keeps a double as two dwords, in two registers for 8 channels. The EU wants them side by side. An operation therefore
+  packs its operands, which takes 4 instructions each, and unpacks its result with 2. `fp.held` remembers the packed form of
+  temps and inputs up to their next write, so a chain of operations packs nothing. Dwords that nobody reads are dead code.
+- Where control flow brings values together, the packed form would be lost, for example in every turn of a loop. `dbl_plan()`
+  counts for each double of a temp the instructions of both ways, those in loops with more weight. Temps that win live in
+  packed form only, and access to their dwords costs an instruction. The loop of a Mandelbrot shader takes 18 instructions
+  instead of 30 for 8 pixels.
+- An instruction writes two registers at most, thus 8 doubles. Conversions from 32 bits and MAD run as halves of 4 channels.
+  MAD has no region that repeats one double, so constants are copied to all channels for it.
+- Packed doubles have their channels elsewhere than dwords. The register allocator lets them share registers only where no
+  channel is missing between them, as it does for messages (`lanes()` in `ra.cc`).
+
+Instructions of one operation for 8 doubles, operands packed: 1 for addition, multiplication, minimum and maximum, 2 for MAD,
+comparisons and conversions, 14 to 36 for the kinds of rounding, 40 for `kDRsq`, 42 for `kDSqrt`, 50 for `kDRcp`, 72 for `kDDiv`.
+
+Denormal doubles: only 3DSTATE_PS has a bit for them, other stages would have to write cr0. The IR leaves the choice open, so
+the compiler sets nothing.
+
 ## Native layouts of Haswell
 
 Textures and depth buffers exist once, in the layout of the hardware (`HwCaps::native_layout`, `render_native.cc`). There is no
