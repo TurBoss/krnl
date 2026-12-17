@@ -190,7 +190,8 @@ constexpr uint32_t kShDiscard = 1u << 0, kShFragDepth = 1u << 1, kShFragColor = 
                    kShBufLength = 1u << 11, kShImageSize = 1u << 12, // length() of runtime-sized arrays, imageSize()
                    kShNoSize = 1u << 13, // a storage block array that is not the last member has no size
                    kShStreams = 1u << 14, kShBadStream = 1u << 15, // emits to a vertex stream other than 0, beyond the limit
-                   kShTexSamples = 1u << 16; // textureSamples()
+                   kShPrecise = 1u << 16, // declares a precise variable, member or parameter
+                   kShTexSamples = 1u << 17; // textureSamples()
 
 // A compiled shader: log plus the checked AST link() consumes. Move-only.
 struct Shader {
