@@ -274,7 +274,8 @@ GPU reset status (`FbDev::hw_work`, `gpu_reset`):
 - **Requests:** the channel fences (`chan.seq`), engine 0. Work pushed after the newest fence completes with
   seq + 1. The count (`chan.work_count`) changes with every push and `push_data`, not with fences. `done` is the
   cached USERD reference (`seq_done`).
-- **Channel given up:** a fence timeout (also at a ring wrap) or a full GPFIFO. There is no channel recovery, so
+- **Channel given up:** a fence timeout (also at a ring wrap) or a full GPFIFO. Fence and staging report waits
+  time out 2 s after the channel's last progress, so a GPU that lags behind but advances is waited for. There is no channel recovery, so
   gpu_reset gets {ok = false, hung = USERD reference + 1, last = seq}; unfenced work takes seq + 1 first, and
   every fence counts as reached afterwards. This is reported once.
 - **PGRAPH busy 2 s after its fence passed** (`gr_drain`): the channel is given up too, unnamed. The fence only
@@ -359,7 +360,9 @@ Colour BOs (`color_layout`, docs/gpu-3d-interface.md) with the target hint and a
 `ColorSurf::tiling` = 0x100 | tile mode, pitch `align(w * 4, 64)`. Buffers that are also shown get tile mode 0, the
 one-GOB blocks of the display's block-linear scanout (`disp_flip`, G84+ cores only); the others the tile mode of their
 height. They are drawn, sampled and copied in place like driver-layout textures. `color_show` waits for the queued
-rendering and flips; `color_cpu_begin` gives no view, so gpu-srv copies through a linear BO with the pipe's blit.
+rendering and flips. `color_cpu_begin` reads the rectangle through the DMA staging (M2MF) into cached rows and
+`color_cpu_end` writes them back through staging slots with the 2D engine. MEASURED on the G86: the earlier linear
+copy read through uncached BAR1 cost 2.3 ms of gpu-srv CPU per 40x40 glReadPixels (piglit lodbias 32 s).
 Depth textures (Z24S8, Z32F, Z32F_S8X24) take the same layout in the window of their zeta storage type (`bl_base`:
 0x20, 0x40, 0x60 views); depth BOs without a typed texture (window and renderbuffer depth, `pipe_zs_size`, gpu-srv
 `driver_zs`) are one such level. Both are bound in place as ZETA with the level's tile mode in ZETA_ADDRESS word 3,
@@ -647,6 +650,15 @@ t)` macro (L:220), which packs lane 0 in the top bits. envydis prints qop0..qop3
 meaning was derived from the ddx/ddy constants: 0x99 = (sub, subr, sub, subr) on dx gives `x[1] - x[0]` on both
 lanes of the upper row. **UNVERIFIED** on hardware, but it is consistent with Mesa's TXD lowering tables (L:991-997).
 
+Explicit gradients on cube maps do not take this quad lowering: neighbours at c + d may lie on other faces (piglit
+tex-miplevel-selection textureGrad Cube: level 0 instead of 1 on the G86). lower_tex samples them with TXL at the GL
+lod on c's face, computed as for seamless filtering (ir.cc cube_lod). Shadow cube maps keep the quad lowering, as TXL
+would need 5 arguments. Next to the seamless lowering the other values of such a program took 61 of 63 registers
+before the quad lanes needed their 4-register tuple, and the register class keeps a register for the whole program, so
+the programs were refused (piglit tex-miplevel-selection textureGrad CubeShadow: "unknown value" on TWO). The allocator
+now keeps the top registers for the region values when that happens, as many as they need at once, and spills other
+values instead (g80_test cube_grad_shadow: 60 registers, 12 spills).
+
 ## S.3 Memory spaces
 
 | Space | Access | Addressing |
@@ -693,7 +705,8 @@ the next stack entry. Resuming a joinat entry that way continues *after* the joi
 `quadon` "temporarily enables all threads in the current quad, even if they were disabled before [by diverging,
 exitting, or not getting started at all]" (C:193-201). Its writes therefore reach registers of lanes that wait on
 another path. The allocator gives every value defined between `quadon` and `quadpop` a register that no other value
-uses (ra.cc register class). The test `fp_txd_divergent` fails without this.
+uses (ra.cc register class). The test `fp_txd_divergent` fails without this. When the other values have taken all
+registers that a region tuple could use, the allocation starts again with the top registers kept for region values.
 
 ## S.6 Program I/O and driver state (contract in `g80_cg.h`)
 

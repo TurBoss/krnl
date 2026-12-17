@@ -279,17 +279,23 @@ bool fence_poll(Device& d, uint32_t seq, uint64_t timeout_ns) {
     constexpr uint64_t kSpinNs = 20'000;
     if (fence_done(d, seq)) return true;
     Chan& c = d.chan;
-    const uint64_t start = d.mmio.ns(), end = start + timeout_ns;
+    const uint64_t start = d.mmio.ns();
+    uint64_t end = start + timeout_ns;
     auto done = [&](bool ok) {
         const uint64_t t = d.mmio.ns() - start;
         ++c.waits, c.wait_ns += t, c.slow += t > 1'000'000;
         return ok;
     };
     bool sampled = false;
+    uint64_t mark = chan_progress(d);
     for (;;) {
         if (fence_done(d, seq)) return done(true);
         const uint64_t now = d.mmio.ns();
-        if (now > end) return done(fence_done(d, seq));
+        if (now > end) { // the timeout counts from the last progress of the channel, a lagging GPU is no stall
+            const uint64_t m = chan_progress(d);
+            if (m == mark) return done(fence_done(d, seq));
+            mark = m, end = now + timeout_ns;
+        }
         if (!sampled && now - start > 1'000'000) {
             sampled = true;
             const uint32_t gr = d.mmio.rd(0x400700);
@@ -304,6 +310,11 @@ bool fence_poll(Device& d, uint32_t seq, uint64_t timeout_ns) {
 bool fence_done(Device& d, uint32_t seq) {
     if (static_cast<int32_t>(d.chan.seq_done - seq) >= 0) return true;
     return static_cast<int32_t>(fence_reached(d) - seq) >= 0;
+}
+
+// What the channel got through: GP_GET and the reference word; a change shows a GPU that still advances
+uint64_t chan_progress(Device& d) {
+    return uint64_t{d.mmio.rd(userd(d, kUserdGpGet))} << 32 | d.mmio.rd(userd(d, kUserdRef));
 }
 
 uint32_t fence_reached(Device& d) { return d.chan.seq_done = d.mmio.rd(userd(d, kUserdRef)); }

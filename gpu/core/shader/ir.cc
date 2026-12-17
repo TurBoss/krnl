@@ -461,20 +461,10 @@ struct Lower {
     // a + (b - a) w
     uint32_t lerp(uint8_t mask, const Src& a, const Src& b, const Src& w) { return op3(Op::kMad, mask, rsrc(op2(Op::kAdd, mask, b, neg(a))), w, a); }
 
-    // Seamless cube filtering when vec4 1 .y of the unit's parameters is set, else the instruction itself: the
-    // footprint texels are fetched on unit su (the faces as 2D array layers) where the direction through their
-    // centre points, so those past a face edge come from the adjacent face (Vulkan "Cube Map Edge Handling")
-    void seamless(const Inst& i, uint16_t binding, uint8_t su) {
-        const bool sh = i.target == TexTarget::kShadowCube;
-        const uint32_t pu = i.unit * kLodqVec4sPerUnit;
-        const Src p0 = csrc(binding, pu), p1 = csrc(binding, pu + 1), p2 = csrc(binding, pu + 2);
-        auto pc = [](const Src& p, uint8_t c) { return swizzled(p, swz_rep(c)); };
-        const uint32_t res = m.temp(), c = op1(Op::kMov, kMaskAll, i.src[0]);
-        m.emit(Op::kIf, {}, pc(p1, 1));
-        uint32_t sa, ta, mv, isx;
-        const uint32_t st = cube_face(rsrc(c), sa, ta, &mv, &isx);
-        // LOD from texel space derivatives of (s, t) on the face: implicit ones by the quotient rule,
-        // ds = (dsc - (sc / ma) dma) / (2 ma), explicit ones as differences s(d + dx) - s(d) (as sw_tex)
+    // LOD of cube direction c (st, sa, ta, mv from cube_face) before sampler bias and clamps, from texel space
+    // derivatives of (s, t) on c's face: implicit ones by the quotient rule, ds = (dsc - (sc / ma) dma) / (2 ma),
+    // explicit ones as differences s(d + dx) - s(d) (as sw_tex)
+    uint32_t cube_lod(const Inst& i, uint32_t c, uint32_t st, uint32_t sa, uint32_t ta, uint32_t mv) {
         uint32_t lam;
         if (i.op == Op::kTxl) {
             lam = op1(Op::kMov, 1, x(i.src[1]));
@@ -510,6 +500,22 @@ struct Lower {
             m.emit(Op::kMul, rdst(lam, 1), rx(lam), cf(1));
             if (i.op == Op::kTxb) m.emit(Op::kAdd, rdst(lam, 1), rx(lam), x(i.src[1]));
         }
+        return lam;
+    }
+
+    // Seamless cube filtering when vec4 1 .y of the unit's parameters is set, else the instruction itself: the
+    // footprint texels are fetched on unit su (the faces as 2D array layers) where the direction through their
+    // centre points, so those past a face edge come from the adjacent face (Vulkan "Cube Map Edge Handling")
+    void seamless(const Inst& i, uint16_t binding, uint8_t su) {
+        const bool sh = i.target == TexTarget::kShadowCube;
+        const uint32_t pu = i.unit * kLodqVec4sPerUnit;
+        const Src p0 = csrc(binding, pu), p1 = csrc(binding, pu + 1), p2 = csrc(binding, pu + 2);
+        auto pc = [](const Src& p, uint8_t c) { return swizzled(p, swz_rep(c)); };
+        const uint32_t res = m.temp(), c = op1(Op::kMov, kMaskAll, i.src[0]);
+        m.emit(Op::kIf, {}, pc(p1, 1));
+        uint32_t sa, ta, mv, isx;
+        const uint32_t st = cube_face(rsrc(c), sa, ta, &mv, &isx);
+        const uint32_t lam = cube_lod(i, c, st, sa, ta, mv);
         const uint32_t lm = op2(Op::kMin, 1, rx(op2(Op::kMax, 1, rx(op2(Op::kAdd, 1, rx(lam), pc(p0, 1))), pc(p0, 2))), pc(p0, 3));
         // Minification past 0.5 for a linear magnification with nearest minification and mipmaps, else past 0
         const Src mode = pc(p0, 0), last = pc(p1, 0), magl = pc(p1, 2), minl = pc(p1, 3);
@@ -607,6 +613,11 @@ struct Lower {
         Inst o = i;
         o.dst = rdst(res);
         o.src[0] = rsrc(c);
+        if (i.op == Op::kTxd && !sh) { // quad neighbours at c + d may lie on other faces: the GL lod on c's face
+            uint32_t sa2, ta2, mv2;
+            const uint32_t st2 = cube_face(rsrc(c), sa2, ta2, &mv2);
+            o.op = Op::kTxl, o.src[1] = rx(cube_lod(i, c, st2, sa2, ta2, mv2)), o.src[2] = {};
+        }
         m.code.push(o);
         m.emit(Op::kEndIf);
         m.emit(Op::kMov, i.dst, rsrc(res));

@@ -88,6 +88,7 @@ struct PipeCtx {
     };
     gpu::Vec<uint32_t> cb_shadow[kDrvStages][kCbSlots]; // words last uploaded to c[slot] of the stage
     gpu::Vec<uint32_t> scratch;
+    gpu::Vec<uint8_t> cpu_rows; // the rectangle of a colour BO open for the CPU (color_cpu_begin)
     bool cb_bound[kDrvStages][kCbSlots]{};
     uint64_t cb_obj[kDrvStages][kCbSlots]{};   // buffer object VA bound in place of the driver buffer, 0: none
     uint32_t cb_obj_bytes[kDrvStages][kCbSlots]{};
@@ -4089,9 +4090,60 @@ bool color_show(FbDev* self, const fb::ColorSurf& s, bool vsync) {
     return nv::disp_flip(d, d.scanout_vram + s.vram_off, s.pitch / 64, vsync);
 }
 
-// No CPU view: gpu-srv copies through a linear BO with the pipe's blit.
-bool color_cpu_begin(FbDev*, const fb::ColorSurf&, const P::Rect&, bool, fb::CpuRows&) { return false; }
-void color_cpu_end(FbDev*, const fb::ColorSurf&, const P::Rect&, bool) {}
+// The CPU works on a copy of the rectangle in cached memory: read through the staging buffer, written back through
+// staging slots by the 2D engine. Uncached BAR1 reads of a linear copy cost milliseconds per small glReadPixels.
+bool color_slice(const Device& d, const fb::ColorSurf& s, const P::Rect& r, BlSlice& o) {
+    const uint32_t tile = s.tiling & 0xff;
+    if ((s.tiling & ~0xffu) != kTiled || !r.w || !r.h || uint64_t{r.x} + r.w > s.width || uint64_t{r.y} + r.h > s.height ||
+        !in_fb(d, s.vram_off, s.bytes) || P::fmt_info(s.fmt).bytes != 4)
+        return false;
+    o.pitch = s.pitch, o.rows = bl_align(s.height, bl_tile_rows(tile)), o.tile = tile;
+    o.va = bl_base(s.fmt) + d.scanout_vram + s.vram_off;
+    return uint64_t{o.pitch} * o.rows <= s.bytes;
+}
+
+bool color_cpu_begin(FbDev* self, const fb::ColorSurf& s, const P::Rect& r, bool keep, fb::CpuRows& out) {
+    Device& d = dev(self);
+    if (!d.accel || !d.accel->pipe) return false;
+    PipeCtx& c = ctx(d);
+    BlSlice o;
+    const uint32_t row = r.w * 4;
+    if (!color_slice(d, s, r, o) || !c.cpu_rows.resize(size_t{row} * r.h)) return false;
+    if (keep && !stage_read_tiled(d, o.va, o.pitch, o.rows, o.tile, r.x * 4, r.y, row, r.h, raw_2d_fmt(4), 4,
+                                  c.cpu_rows.data()))
+        return false;
+    out = {c.cpu_rows.data(), row};
+    return true;
+}
+
+void color_cpu_end(FbDev* self, const fb::ColorSurf& s, const P::Rect& r, bool written) {
+    Device& d = dev(self);
+    PipeCtx& c = ctx(d);
+    BlSlice o;
+    const uint32_t row = r.w * 4, pitch = (row + 63) & ~63u;
+    if (!written) return;
+    if (!color_slice(d, s, r, o) || c.cpu_rows.size() < size_t{row} * r.h || pitch > Staging::kSlotBytes || !stage_map(d))
+        return d.log("color_cpu_end: CPU rows not written back, rows", r.h);
+    const Surf2d dst{o.va, 0, s.width, o.rows, true, raw_2d_fmt(4), o.tile};
+    batch_flush(d);
+    const uint32_t per = Staging::kSlotBytes / pitch;
+    for (uint32_t done = 0; done < r.h;) {
+        const uint32_t n = r.h - done < per ? r.h - done : per;
+        uint32_t off;
+        uint8_t* cpu;
+        if (!stage_slot(d, off, cpu)) return d.log("color_cpu_end: no staging, rows lost", r.h - done);
+        for (uint32_t i = 0; i < n; ++i) __builtin_memcpy(cpu + i * pitch, c.cpu_rows.data() + size_t{done + i} * row, row);
+        {
+            Pb pb(d, 2 + kCopyWords);
+            if (!pb.ok()) return d.log("color_cpu_end: no push buffer, rows lost", r.h - done);
+            pb.mthd(k3d, mSerialize, 0); // draws on the target finish first
+            copy_rect(pb, dst, {kVmSysBase + off, pitch, r.w, n, false, raw_2d_fmt(4)}, r.x, r.y + done, 0, 0, r.w, n);
+        }
+        if (!stage_used(d, n * pitch)) return d.log("color_cpu_end: staging failed, rows lost", r.h - done);
+        done += n;
+    }
+    c.mem_dirty = c.busy2d = true; // later draws order after the copies
+}
 
 void pipe_hook(Device& d) {
     if (!d.accel || !d.accel->pipe) return;
