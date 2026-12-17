@@ -408,6 +408,8 @@ bool setup_stage(Device& d, const P::State& st, uint32_t stage, const HwShader& 
             continue;
         }
         if (!tex_surface(d, tb.tex, out.tex[u])) return no_else(d, "texture shadow");
+        if (tb.tex.tiling && out.tex[u].addr != pool_va(d, tb.tex.mem)) return no(d, "view of a tiled colour buffer");
+        out.tex[u].tiled_x = tb.tex.tiling;
         out.samp[u] = sh.gather_mask >> u & 1 ? P::gather_sampler(tb.samp) : tb.samp;
         out.samp[u].unnormalized |= prog.rect_mask >> u & 1;
         // the surface moves the stencil to red, also that of the border
@@ -559,7 +561,7 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageB
             s.rt[i] = HwSurf{}, s.blend[i].color_mask = 0, s.blend[i].enable = s.blend[i].logic = false;
             continue;
         }
-        if (!color_target(d, st.color[i], false, s.rt[i])) return no(d, "colour target shadow");
+        if (!draw_target(d, st.color[i], false, s.rt[i])) return no(d, "colour target shadow");
         s.rt_alpha_one[i] = P::fmt_info(st.color[i].fmt).comps < 4;
         s.blend[i].logic &= P::fmt_info(st.color[i].fmt).kind != P::kFloat;
         s.fb_width = sized && s.fb_width < st.color[i].width ? s.fb_width : st.color[i].width;
@@ -636,12 +638,12 @@ Range range_of(const HwSurf& s) {
     if (s.bytes) return {s.addr, s.addr + s.bytes};
     const uint32_t rows = s.qpitch > s.height ? s.qpitch : s.height;
     const uint64_t all = uint64_t{rows} * (s.depth ? s.depth : 1) + uint64_t{s.layer} * s.qpitch;
-    return {s.addr, s.addr + s.pitch * (s.tiled_y ? (all + 31) & ~uint64_t{31} : all)};
+    return {s.addr, s.addr + s.pitch * (s.tiled_y ? (all + 31) & ~uint64_t{31} : s.tiled_x ? (all + 7) & ~uint64_t{7} : all)};
 }
 bool meet(const Range& a, const Range& b) { return a.start < b.end && b.start < a.end; }
 bool same_surf(const HwSurf& a, const HwSurf& b) {
     return a.addr == b.addr && a.format == b.format && a.pitch == b.pitch && a.width == b.width && a.height == b.height &&
-           a.tiled_y == b.tiled_y && a.depth == b.depth;
+           a.tiled_y == b.tiled_y && a.tiled_x == b.tiled_x && a.depth == b.depth;
 }
 
 // Undoes a partly written addition to a batch
@@ -826,6 +828,7 @@ bool setup_images(Device& d, const P::State& st, ComputeSetup& s, Images& out) {
         uint64_t texels = 0;
         ImageLevel l;
         if (im.bound()) {
+            if (im.tex.tiling) return no(d, "image of a tiled colour buffer");
             if (!fmt_image(im.tex.fmt, raw, a, surface) || !image_level(im, l)) return no(d, "image format or layout", pipe_ev(im.tex.fmt));
             texels = l.texels;
             if (!before_gpu_write(d, written(im, l))) return no(d, "image sync");
@@ -948,7 +951,7 @@ bool clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
                 if (!ms_clear_color(d, s, r, bits, m)) return no(d, "multisampled colour clear", pipe_ev(s.fmt));
                 continue;
             }
-            if (!color_target(d, s, full, t)) return no(d, "colour target shadow");
+            if (!draw_target(d, s, full, t)) return no(d, "colour target shadow");
             for (uint32_t l = 0; l < s.layers; ++l)
                 if (!rect_clear_color(d, layer_of(t, l), r, bits, m)) return no(d, "colour clear", pipe_ev(s.fmt));
             shadows_gpu_wrote(d, s.mem);
@@ -1004,7 +1007,8 @@ bool blit_rect(Device& d, const P::Surface& dst, const P::Rect& dr, const P::Sur
     if (rects_overlap(ds, dr, ss, sr)) { // the linear paths copy in bands
         if (!before_gpu_write(d, ds.mem) || !before_gpu_read(d, ss.mem)) return no(d, "blit surface sync");
         to = rt_surf(d, ds), from = rt_surf(d, ss);
-    } else if (!color_target(d, ds, false, to) || !color_source(d, ss, from)) {
+        to.tiled_x = ds.tiling, from.tiled_x = ss.tiling;
+    } else if (!draw_target(d, ds, false, to) || !read_source(d, ss, from)) {
         return no(d, "blit surface shadow");
     }
     const bool copy = !part && !mirror_x && !mirror_y && ds.fmt == ss.fmt && dr.w == sr.w && dr.h == sr.h;
@@ -1173,6 +1177,18 @@ bool vram_reclaim_hook(FbDev* self) { return vram_reclaim(dev(self)); }
 void vram_free_hook(FbDev* self, uint64_t vram_off, uint64_t bytes) { shadows_free(dev(self), {vram_off, bytes}); }
 
 } // namespace
+
+bool draw_target(Device& d, const P::Surface& s, bool discard, HwSurf& out) {
+    if (!s.tiling) return color_target(d, s, discard, out);
+    out = rt_surf(d, s), out.tiled_x = true;
+    return before_gpu_write(d, s.mem);
+}
+
+bool read_source(Device& d, const P::Surface& s, HwSurf& out) {
+    if (!s.tiling) return color_source(d, s, out);
+    out = rt_surf(d, s), out.tiled_x = true;
+    return before_gpu_read(d, s.mem);
+}
 
 bool shaders_trim(Device& d, size_t bytes) {
     ShaderCache& c = d.r3d->shaders;
