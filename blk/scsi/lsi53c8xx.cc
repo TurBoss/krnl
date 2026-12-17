@@ -257,6 +257,7 @@ BlkDev* probe_lsi53c8xx_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
 
     usr::init_heap(&ring); // for the log
     lsi_reset(d.mmio);
+    usr::pci_dma_on(ring, pinfo);
 
     d.base.name          = "lsi53c8xx";
     d.base.max_targets   = 8u;

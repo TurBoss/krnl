@@ -140,14 +140,9 @@ struct Scan {
         if (known(NicBus::kPlatform, 0)) return;
         NicDev* n = nullptr;
         if (net.io_port) {
-            abi::PciDevInfo pinfo{};
-            pinfo.present = 1;
-            pinfo.bar[0].addr = net.io_port;
-            pinfo.bar[0].flags = abi::kPciBarIo;
-            pinfo.irq = net.irq;
-            n = probe_virtio_net_pci(ring, pinfo);
+            n = probe_virtio_net_pci(ring, usr::pci_info_of(net));
         } else if (net.mmio_va) {
-            n = probe_virtio_net_mmio(ring, static_cast<uintptr_t>(net.mmio_va), net.irq);
+            n = probe_virtio_net_mmio(ring, static_cast<uintptr_t>(net.mmio_va), usr::pci_info_of(net));
         }
         if (n) add(n, NicBus::kPlatform, 0);
     }

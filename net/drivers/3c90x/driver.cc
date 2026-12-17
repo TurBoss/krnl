@@ -216,6 +216,7 @@ NicDev* probe_3c90x_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
 
     // 1. Global reset (preserve network/PCI config bits as needed; 0x0000 = full reset).
     issue_cmd(mmio, kCmdGlobalReset);
+    usr::pci_dma_on(ring, pinfo);
 
     // 2. Allocate contiguous DMA buffers: 4 KiB descriptor page + 16 KiB packet pool.
     NicProbe<Nic3c90x> probe(ring);

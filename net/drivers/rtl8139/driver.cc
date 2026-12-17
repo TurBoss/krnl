@@ -176,6 +176,7 @@ NicDev* probe_rtl8139_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     for (uint32_t i = 0; i < 100000u; ++i) {
         if ((r8(mmio, kRegCmd) & kCmdRst) == 0) break;
     }
+    usr::pci_dma_on(ring, pinfo);
 
     // 2. Allocate contiguous DMA buffers: 12 KiB RX ring + 8 KiB TX pool.
     NicProbe<Rtl8139Nic> probe(ring);

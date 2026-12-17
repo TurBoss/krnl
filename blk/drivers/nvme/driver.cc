@@ -61,6 +61,7 @@ constexpr uint32_t kCidUsed = 0x10000u;
 struct NvmeDev {
     BlkDev base;
     uintptr_t mmio = 0;
+    uint32_t  bdf = 0;
     uint32_t  dstrd_bytes = 4;
     uint32_t  ready_ms = 500; // the controller's own limit for becoming ready or stopping
     bool      running = false;
@@ -193,6 +194,7 @@ bool nvme_start(NvmeDev* d, abi::IoRing& ring) {
         nv_w32(d->mmio, kRegCc, cc & ~kCcEnable);
     }
     if (!nvme_wait_ready(d, ring, false)) return false;
+    usr::pci_dma_on(ring, d->bdf);
 
     nvme_clear_queue(d->admin);
     nvme_clear_queue(d->io);
@@ -350,6 +352,7 @@ BlkDev* probe_nvme_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     auto& d = g_nvme;
     d = NvmeDev{};
     d.mmio = abi::pci_bar_va(pinfo, 0);
+    d.bdf = abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func);
 
     usr::init_heap(&ring); // for the log
 

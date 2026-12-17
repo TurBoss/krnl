@@ -197,26 +197,31 @@ inline void console_write(const char* str, size_t len) {
     for (size_t i = 0; i < len; ++i) console_putc(str[i]);
 }
 
-inline uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset) {
-    if (bus != 0 || slot >= 32 || func >= 8 || offset >= 0x100u) return 0xFFFFFFFFu;
-    const uint32_t cfg = (slot < 11)
-        ? ((1u << 31) | (static_cast<uint32_t>(slot) << 11) | (static_cast<uint32_t>(func) << 8) | (offset & 0xFCu))
-        : ((1u << slot) | (static_cast<uint32_t>(func) << 8) | (offset & 0xFCu));
-    *reinterpret_cast<volatile uint32_t*>(kUniNorthCfgAddr) = abi::cpu_to_le32(cfg);
+// Selects a config register and returns its data port: UniNorth takes bit 2 of the offset from there.
+inline volatile uint32_t* uninorth_cfg(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset) {
+    if (bus != 0 || slot >= 32 || func >= 8 || offset >= 0x100u) return nullptr;
+    const uint32_t cfg = abi::cpu_to_le32((slot < 11 ? 1u << 31 | static_cast<uint32_t>(slot) << 11 : 1u << slot) |
+                                          static_cast<uint32_t>(func) << 8 | (offset & 0xFCu));
+    auto* const addr = reinterpret_cast<volatile uint32_t*>(kUniNorthCfgAddr);
+    *addr = cfg;
     asm volatile("eieio; sync" ::: "memory");
-    const uint32_t raw = *reinterpret_cast<const volatile uint32_t*>(kUniNorthCfgData);
+    (void)*addr; // the bridge needs it read back
+    asm volatile("eieio; sync" ::: "memory");
+    return reinterpret_cast<volatile uint32_t*>(kUniNorthCfgData + (offset & 4u));
+}
+
+inline uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset) {
+    const volatile uint32_t* const data = uninorth_cfg(bus, slot, func, offset);
+    if (!data) return 0xFFFFFFFFu;
+    const uint32_t raw = *data;
     asm volatile("eieio" ::: "memory");
     return abi::le32_to_cpu(raw);
 }
 
 inline void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset, uint32_t val) {
-    if (bus != 0 || slot >= 32 || func >= 8 || offset >= 0x100u) return;
-    const uint32_t cfg = (slot < 11)
-        ? ((1u << 31) | (static_cast<uint32_t>(slot) << 11) | (static_cast<uint32_t>(func) << 8) | (offset & 0xFCu))
-        : ((1u << slot) | (static_cast<uint32_t>(func) << 8) | (offset & 0xFCu));
-    *reinterpret_cast<volatile uint32_t*>(kUniNorthCfgAddr) = abi::cpu_to_le32(cfg);
-    asm volatile("eieio; sync" ::: "memory");
-    *reinterpret_cast<volatile uint32_t*>(kUniNorthCfgData) = abi::cpu_to_le32(val);
+    volatile uint32_t* const data = uninorth_cfg(bus, slot, func, offset);
+    if (!data) return;
+    *data = abi::cpu_to_le32(val);
     asm volatile("eieio; sync" ::: "memory");
 }
 

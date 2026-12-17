@@ -16,6 +16,7 @@
 #define sys_ring_enter host_sys_ring_enter // the system call of the host is not ours
 #include "abi/syscall.h"
 #undef sys_ring_enter
+#include "abi/pci.h"
 #include "abi/ring.h"
 
 namespace fake {
@@ -25,6 +26,7 @@ inline std::function<void()> device;       // looks at its registers and memory,
 inline bool irq_pending = false;           // set by the device
 inline bool irq_works = true;
 inline uint64_t sleep_until = 0;
+inline bool dma_on = false;                // the driver has asked for DMA
 inline uint32_t working = 0;               // calls of usr::still_working()
 inline std::string log;
 
@@ -55,6 +57,7 @@ inline int32_t call(const abi::Sqe& q) {
     switch (static_cast<abi::OpCode>(q.opcode)) {
     case abi::OpCode::kYield: pass(5); return 0;
     case abi::OpCode::kIrqClaim: return 0;
+    case abi::OpCode::kDevMap: return q.op_flags == abi::kDevMapPciDmaOn ? (dma_on = true, 0) : abi::kErrInval;
     case abi::OpCode::kSleep: return timed(q.op_flags, false);
     case abi::OpCode::kIrqWait: return timed(q.op_flags, true);
     case abi::OpCode::kIpcReply: ++working; return 0;
