@@ -481,6 +481,8 @@ would be a sequence of 32 bit integer ones. Both are large, and neither was meas
   beyond the probe:
   - Accesses of a thread are processed in order (PRM volume 4 part 1, 3.4), also on different surfaces. A fence is therefore one
     read whose answer is waited for, before each barrier and at the end of the thread.
+  - Surfaces of the data port have the Render Cache Read Write Mode on, which volume 4 part 1 (3.9.3, 3.9.7) asks for when it reads
+    through the render cache. For scratch memory it names a register, `SVG_WORK_CTL`, without saying where that is.
   - Storage buffers that are not bound need a surface of 16 bytes for the fence, and the program knows that they are empty.
   - Surfaces check sizes in units of 16 bytes. The program compares every access with the size in dwords from the driver.
   - Shared memory is a part of a buffer, its start comes with the thread. It is not cleared.

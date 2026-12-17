@@ -322,7 +322,7 @@ bool push_constants(Batch& b, const eu::Program& p, const StageBind& bind, const
 }
 
 // Surface states and binding table of one stage with nrt render targets. Hw describes the generation: kSurf and kAddr are the size of
-// RENDER_SURFACE_STATE and the place of the address in it, surf() and raw() fill it, sampler() and border() the others.
+// RENDER_SURFACE_STATE and the place of the address in it, surf(), raw() and storage() fill it, sampler() and border() the others.
 template <class Hw>
 bool stage_surfaces(Batch& b, const HwSurf* rt, uint32_t nrt, const StageBind& bind, const eu::Program& p, uint32_t null_ss,
                     StageState& st) {
@@ -379,14 +379,14 @@ bool stage_surfaces(Batch& b, const HwSurf* rt, uint32_t nrt, const StageBind& b
         uint32_t* q = nullptr;
         const uint32_t off = b.alloc(Hw::kSurf, Hw::kSurf, &q);
         if (!q) return false;
-        Hw::raw(q, bind.buf[k].addr, bind.buf[k].bytes);
+        Hw::storage(q, bind.buf[k].addr, bind.buf[k].bytes);
         b.state[st.bt / 4 + eu::kBtBuf + k] = off;
     }
     for (const ImageSurf& i : bind.images) {
         uint32_t* q = nullptr;
         const uint32_t off = b.alloc(Hw::kSurf, Hw::kSurf, &q);
         if (!q) return false;
-        if (i.surf.pitch == 1 && !i.surf.format) Hw::raw(q, i.surf.addr, i.surf.width);
+        if (i.surf.pitch == 1 && !i.surf.format) Hw::storage(q, i.surf.addr, i.surf.width);
         else Hw::surf(q, i.surf, false); // typed access takes the level from SurfaceMinLOD
         b.state[st.bt / 4 + i.bti] = off;
     }
