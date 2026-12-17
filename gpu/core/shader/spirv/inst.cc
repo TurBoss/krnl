@@ -281,8 +281,17 @@ bool Front::emit_inst(const In& in) {
         if (!ok() || !x.local || x.kind != kIdNone) return fail("bad result id", in[2]);
         if (op != OpVariable && op != OpUndef && !ty(in[1])) return false;
     }
-    if (m_.stage == Stage::kCompute && (op == OpImageRead || op == OpImageWrite)) return image_cs(in);
-    if (m_.stage == Stage::kCompute && op == OpImageQuerySize && in.wc >= 4) {
+    // graphics stages with image slots address storage images as compute does
+    const bool img_path = m_.stage == Stage::kCompute || opt_.gfx_images;
+    auto storage = [&](uint32_t x) { // input attachments stay on the texture path
+        if (m_.stage == Stage::kCompute) return true;
+        const Id& ii = id(x);
+        const Type* it = ok() && ii.kind == kIdRes ? ty(res_[ii.a].itype) : nullptr;
+        return it && it->kind == kTImage && it->sampled == 2 && it->dim != DimSubpassData;
+    };
+    if (img_path && (op == OpImageRead || op == OpImageWrite) && in.wc >= 4 && storage(op == OpImageWrite ? in[1] : in[3]))
+        return image_cs(in);
+    if (img_path && op == OpImageQuerySize && in.wc >= 4) {
         const Id& ii = id(in[3]);
         const Type* it = ok() && ii.kind == kIdRes ? ty(res_[ii.a].itype) : nullptr;
         if (it && it->kind == kTImage && it->sampled == 2) return image_size_cs(in);
@@ -908,15 +917,22 @@ bool Front::array_length(const In& in) {
     const Type* at = ty(mb.type);
     if (!at || at->kind != kTRtArr || !at->stride || mb.d.offset == kNo) return fail("bad OpArrayLength");
     const bool ss = v.backing == kBSsbo;
-    const uint32_t stride = at->stride, off = mb.d.offset, key = ss ? sbuf_key(p.var, p.elem, false) : cbuf_key(p.var, p.elem);
-    if (key == kNo) return false;
-    uint32_t& size_off = ss ? sbufs_[key].size_off : cbufs_[key].size_off;
-    if (size_off == kNo) size_off = nsizes_++ * 4;
-    const uint32_t so = size_off;
-    const Src size = csrc(kSizesBuf, so / 16, swz_rep(static_cast<uint8_t>((so / 4) & 3)));
-    Src n = op2(Op::kISub, 1, op2(Op::kUMax, 1, size, imm_s(off)), imm_s(off));
-    n = is_pow2(stride) ? op2(Op::kUShr, 1, n, imm_s(log2u(stride))) : op2(Op::kUDiv, 1, n, imm_s(stride));
-    set_src(in[2], in[1], n);
+    const uint32_t stride = at->stride, off = mb.d.offset, r = temp();
+    if (p.edyn != kNo) emit(Op::kMov, rdst(r, 1), imm_s(0));
+    const bool done = each_elem(p, [&](const Ptr& q) {
+        const uint32_t key = ss ? sbuf_key(q.var, q.elem, false) : cbuf_key(q.var, q.elem);
+        if (key == kNo) return false;
+        uint32_t& size_off = ss ? sbufs_[key].size_off : cbufs_[key].size_off;
+        if (size_off == kNo) size_off = nsizes_++ * 4;
+        const uint32_t so = size_off;
+        const Src size = csrc(kSizesBuf, so / 16, swz_rep(static_cast<uint8_t>((so / 4) & 3)));
+        Src n = op2(Op::kISub, 1, op2(Op::kUMax, 1, size, imm_s(off)), imm_s(off));
+        n = is_pow2(stride) ? op2(Op::kUShr, 1, n, imm_s(log2u(stride))) : op2(Op::kUDiv, 1, n, imm_s(stride));
+        emit(Op::kMov, rdst(r, 1), n);
+        return ok();
+    });
+    if (!done) return false;
+    set_src(in[2], in[1], rsrc(r, swz_rep(0)));
     return ok();
 }
 
@@ -1016,8 +1032,12 @@ bool Front::access_chain(const In& in) {
             const uint32_t eslots = e->slots, eelems = e->elems, stride = sh ? mem_size(t->elem) : t->stride, len = t->count, et = t->elem;
             if (v.backing == kBRes && !cst) {
                 if (p.dyn != kNo || !dyn_index(p, xi, eelems, false)) return fail("unsupported dynamic descriptor indexing");
+            } else if ((v.backing == kBUbo || v.backing == kBSsbo) && p.type == v.type && !cst) {
+                const Type* xt = val_type(xi);
+                if (t->kind != kTArr || p.edyn != kNo || !xt || xt->kind != kTInt) return fail("bad dynamic block array index");
+                const Src s = to_temp(comp(vsrc(xi), 0), 1);
+                p.edyn = s.index, p.edyn_c = swz_comp(s.swizzle, 0), p.ecount = len;
             } else if (v.backing == kBRes || ((v.backing == kBUbo || v.backing == kBSsbo) && p.type == v.type)) {
-                if (!cst) return fail("dynamic uniform block array indexing unsupported");
                 if (t->kind == kTArr && k >= len) return fail("descriptor index out of range");
                 p.elem += k * (v.backing == kBRes ? eelems : 1);
             } else if (buf) {
@@ -1175,6 +1195,7 @@ bool Front::load_ptr(const Ptr& p0, uint32_t rid, uint32_t type) {
     case kBSsbo:
     case kBShared:
         if (!t->slots || t->slots == kNo || p.texel != kNo) return fail("bad memory load type");
+        if (p.edyn != kNo) return dyn_block_load(p, rid, type);
         {
             const uint32_t base = srcs_alloc(t->slots);
             if (!ok() || !mem_access(p, type, base, 0, false)) return false;
@@ -1184,6 +1205,7 @@ bool Front::load_ptr(const Ptr& p0, uint32_t rid, uint32_t type) {
     case kBUbo:
     case kBPush:
         if (!t->slots || t->slots == kNo) return fail("bad buffer load type");
+        if (p.edyn != kNo) return dyn_block_load(p, rid, type);
         {
             const uint32_t base = srcs_alloc(t->slots);
             if (!ok() || !buf_load(p, type, base, 0)) return false;
@@ -1250,9 +1272,29 @@ void Front::mark_written(const Ptr& p, uint32_t type) {
     for (uint32_t s = 0; s < n && first + s < vt->slots; ++s) written_[v.wbase + first + s] = 1;
 }
 
+// Load through a dynamically indexed array of blocks: the selected element's value, 0 for an index out of range
+bool Front::dyn_block_load(const Ptr& p, uint32_t rid, uint32_t type) {
+    const uint32_t n = ty(type)->slots, tb = temp(n);
+    for (uint32_t s = 0; s < n; ++s) emit(Op::kMov, rdst(tb + s, slot_mask(type, s)), imm_s(0));
+    const bool ss = vars_[p.var].backing == kBSsbo;
+    const bool done = each_elem(p, [&](const Ptr& q) {
+        const uint32_t base = srcs_alloc(n);
+        if (!ok() || !(ss ? mem_access(q, type, base, 0, false) : buf_load(q, type, base, 0))) return false;
+        for (uint32_t s = 0; s < n; ++s) emit(Op::kMov, rdst(tb + s, slot_mask(type, s)), srcs_[base + s]);
+        return ok();
+    });
+    if (!done) return false;
+    const uint32_t base = srcs_alloc(n);
+    if (!ok()) return false;
+    for (uint32_t s = 0; s < n; ++s) srcs_[base + s] = rsrc(tb + s);
+    set_val(rid, type, base);
+    return ok();
+}
+
 bool Front::store_ptr(const Ptr& p, uint32_t vid, uint32_t slot0) {
+    if (p.edyn != kNo) return each_elem(p, [&](const Ptr& q) { return store_ptr(q, vid, slot0); });
     Var& v = vars_[p.var];
-    if (v.backing == kBSsbo && m_.stage != Stage::kCompute)
+    if (v.backing == kBSsbo && m_.stage != Stage::kCompute && !opt_.gfx_stores)
         return fail("storage buffer stores unsupported in graphics shaders");
     if ((v.backing == kBSsbo || v.backing == kBShared) && p.texel == kNo) return mem_access(p, id(vid).type, slot0, vid, true);
     if (v.backing == kBUbo && storage_var(p.var))

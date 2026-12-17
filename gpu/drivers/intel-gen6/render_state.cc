@@ -207,11 +207,21 @@ void store_count(Batch& b, uint32_t kind, uint64_t addr) {
         return flush(b, pc, addr);
     }
     // only stream 0 reaches the clipper
-    const uint32_t reg = kind == kCountGenerated  ? CL_INVOCATION_COUNT::kNum
-                         : kind < kCountWritten ? kSoStorageNeeded + 8 * (kind - kCountGenerated)
-                                                : kSoPrimsWritten + 8 * (kind - kCountWritten);
-    stall(b);
+    const uint32_t reg = kind >= kCountStats       ? stat_register(kind)
+                         : kind == kCountGenerated ? CL_INVOCATION_COUNT::kNum
+                         : kind < kCountWritten    ? kSoStorageNeeded + 8 * (kind - kCountGenerated)
+                                                   : kSoPrimsWritten + 8 * (kind - kCountWritten);
     for (uint32_t k = 0; k < 8; k += 4) store_reg(b, reg + k, addr + k);
+}
+
+// The registers are read when the draws before are done, the samples as they pass
+void store_counts(Batch& b, const DrawSetup& s, bool end) {
+    bool done = false;
+    for (uint32_t k = 0; k < kCountKinds; ++k) {
+        const uint64_t addr = end ? s.count[k].end : s.count[k].begin;
+        if (addr && k != kCountSamples && !done) stall(b), done = true;
+        store_count(b, k, addr);
+    }
 }
 
 T3DSTATE_MULTISAMPLE multisample_state(uint32_t samples) {
@@ -246,9 +256,6 @@ void emit_shared(Batch& b, const DrawSetup& s, const UrbLimits& l, const UrbSpli
     put_cmd(b, T3DSTATE_AA_LINE_PARAMETERS{});
     put_cmd(b, T3DSTATE_POLY_STIPPLE_OFFSET{});
     put_cmd(b, multisample_state(s.samples));
-    T3DSTATE_VF_STATISTICS vst;
-    vst.StatisticsEnable = true;
-    put_cmd(b, vst);
 
     // five equal parts, the pixel shader has the rest
     constexpr uint32_t kFirst = 18, kStages = 5;
@@ -594,12 +601,12 @@ void emit_geometry_stages(Device& d, Batch& b, const DrawSetup& s, const StageSt
     T3DSTATE_VS x;
     x.KernelStartPointer = s.vs->ksp, x.BindingTableEntryCount = st[0].nbt, x.SamplerCount = sampler_count(st[0].nsamp);
     x.DispatchGRFStartRegisterForURBData = vs.grf_start, x.VertexURBEntryReadLength = vs.urb_read_regs;
-    x.Enable = x.StatisticsEnable = true, x.VSaccessesUAV = stores(s.stage[0]), x.MaximumNumberofThreads = l.vs_threads - 1;
+    x.Enable = true, x.StatisticsEnable = s.statistics, x.VSaccessesUAV = stores(s.stage[0]), x.MaximumNumberofThreads = l.vs_threads - 1;
     if (vs.scratch) x.PerThreadScratchSpace = scratch_code(r.scratch_thread[0]), x.ScratchSpaceBasePointer = r.scratch[0].gtt;
     put_cmd(b, x);
     emit_tessellation(b, r, l, s, st, semaphores);
     T3DSTATE_GS g;
-    g.StatisticsEnable = true;
+    g.StatisticsEnable = s.statistics;
     if (!s.gs) {
         g.DispatchGRFStartRegisterForURBData = 1, g.IncludeVertexHandles = true;
         put_cmd(b, g);
@@ -626,7 +633,7 @@ void emit_raster(Batch& b, const DrawSetup& s, const eu::Program& last) {
     const bool last_pv = !(s.rs.flags & abi::kPipeRsFlatFirst), multisample = s.samples > 1 && (s.rs.flags & abi::kPipeRsMultisample);
     const uint32_t front = s.rs.flags & abi::kPipeRsFrontCcw ? 1 : 0, cull = cull_mode(s.rs.cull);
     T3DSTATE_CLIP c;
-    c.ClipEnable = c.EarlyCullEnable = c.GuardbandClipTestEnable = c.StatisticsEnable = true;
+    c.ClipEnable = c.EarlyCullEnable = c.GuardbandClipTestEnable = true, c.StatisticsEnable = s.statistics;
     c.FrontWinding = front, c.CullMode = cull;
     c.APIMode = s.rs.flags & abi::kPipeRsClipHalfZ ? T3DSTATE_CLIP::APIMODE_D3D : T3DSTATE_CLIP::APIMODE_OGL;
     c.ViewportXYClipTestEnable = !points_or_lines(s), c.ViewportZClipTestEnable = !(s.rs.flags & abi::kPipeRsDepthClamp);
@@ -642,7 +649,7 @@ void emit_raster(Batch& b, const DrawSetup& s, const eu::Program& last) {
     put_cmd(b, c);
 
     T3DSTATE_SF f;
-    f.ViewportTransformEnable = f.StatisticsEnable = true;
+    f.ViewportTransformEnable = true, f.StatisticsEnable = s.statistics;
     f.FrontWinding = front, f.CullMode = cull, f.ScissorRectangleEnable = true;
     f.FrontFaceFillMode = fill_mode(s.rs.poly_front), f.BackFaceFillMode = fill_mode(s.rs.poly_back);
     f.GlobalDepthOffsetEnableSolid = s.rs.flags & abi::kPipeRsOffsetFill;
@@ -880,7 +887,10 @@ bool draw_or_op(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRow
         ib.BufferStartingAddress = s.ib_addr, ib.BufferEndingAddress = s.ib_addr + s.ib_size - 1;
         put_cmd(b, ib);
     }
-    for (uint32_t k = 0; k < kCountKinds; ++k) store_count(b, k, s.count[k].begin);
+    T3DSTATE_VF_STATISTICS vst;
+    vst.StatisticsEnable = s.statistics;
+    put_cmd(b, vst);
+    store_counts(b, s, false);
     T3DPRIMITIVE p;
     p.PrimitiveTopologyType = op ? _3DPRIM_RECTLIST : topology(s);
     p.VertexAccessType = s.draw.indexed ? T3DPRIMITIVE::RANDOM : T3DPRIMITIVE::SEQUENTIAL;
@@ -889,7 +899,7 @@ bool draw_or_op(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRow
     p.BaseVertexLocation = s.draw.indexed ? s.draw.base_vertex : 0;
     put_cmd(b, p);
     if (s.so.nbuf) save_stream_pos(b, s);
-    for (uint32_t k = 0; k < kCountKinds; ++k) store_count(b, k, s.count[k].end);
+    store_counts(b, s, true);
     return !b.oom;
 }
 

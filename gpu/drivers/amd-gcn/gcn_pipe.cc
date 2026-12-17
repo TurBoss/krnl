@@ -15,7 +15,7 @@ size_t gcn_settings_str(const GcnDev* d, char* buf, size_t p) {
         const char* key;
         bool on;
     } set[] = {{" upload_gpu=", d->upload_gpu}, {" ring_write=", d->ring_write}, {" tex_2d=", d->tex_2d},
-               {" fast_clear=", d->fast_clear}, {" hiz=", d->hiz}, {" dma_clear=", d->dma_clear}};
+               {" fast_clear=", d->fast_clear}, {" hiz=", d->hiz}, {" dma_clear=", d->dma_clear}, {" blit_draw=", d->blit_draw}};
     for (const auto& s : set) p = usr::append_str(buf, p, s.key), buf[p++] = s.on ? '1' : '0';
     return p;
 }
@@ -3468,6 +3468,17 @@ bool pipe_copy_hook(FbDev* self, uint64_t dst, uint64_t src, uint64_t bytes) {
 bool is_draw_depth(P::PipeFmt f) { return f == P::PipeFmt::kZ16Unorm || f == P::PipeFmt::kZ32Float; }
 
 // Why a blit cannot draw: formats the CB or the texture unit lacks, depth the DB does not hold
+// The uint format of an element size, kNone without one
+P::PipeFmt raw_uint_fmt(uint32_t bytes) {
+    switch (bytes) {
+    case 1u: return P::PipeFmt::kR8Uint;
+    case 2u: return P::PipeFmt::kR16Uint;
+    case 4u: return P::PipeFmt::kR32Uint;
+    case 8u: return P::PipeFmt::kR32G32Uint;
+    case 16u: return P::PipeFmt::kR32G32B32A32Uint;
+    default: return P::PipeFmt::kNone;
+    }
+}
 const char* blit_draw_refusal(const P::Surface& ds, const P::Surface& ss, uint32_t& val) {
     const bool depth = P::fmt_info(ds.fmt).kind == P::kDepth;
     GcnZsLayout l;
@@ -4057,18 +4068,19 @@ bool zs_convert_blit(GcnDev* d, const P::Surface& ds, const P::Surface& ss, cons
     return ms_zs_copy(d, ds, dr, ss, tc, aspects, 0u, 0u, b.filter == abi::PipeFilter::kLinear && !P::unscaled(b));
 }
 
-// Scaled single-sampled colour blits that the clip or the surface edges cut (no rectangles for pipe_blit): one draw
-// over the clipped pixels with the source coordinates at their ends
+// Single-sampled colour blits that the clip or the surface edges cut (no rectangles for pipe_blit), unscaled ones only
+// past the source's edges (gpu-srv clips the rest exactly): one draw over the clipped pixels with the source
+// coordinates at their ends
 bool col_span_blit(GcnDev* d, const P::Surface& dsurf, const P::Surface& ssurf, const P::Blit& b) {
-    if (!(b.mask & abi::kPipeBlitColor) || P::unscaled(b) || P::fmt_info(dsurf.fmt).kind == P::kDepth ||
-        P::fmt_info(ssurf.fmt).kind == P::kDepth)
+    if (!(b.mask & abi::kPipeBlitColor) || P::fmt_info(dsurf.fmt).kind == P::kDepth || P::fmt_info(ssurf.fmt).kind == P::kDepth)
         return false;
     auto lo_hi = [](int32_t a, int32_t z, int64_t& l, int64_t& h) { l = a < z ? a : z, h = a < z ? z : a; };
     int64_t dx0, dx1, dy0, dy1, sx0, sx1, sy0, sy1;
     lo_hi(b.dst[0], b.dst[2], dx0, dx1), lo_hi(b.dst[1], b.dst[3], dy0, dy1);
     lo_hi(b.src[0], b.src[2], sx0, sx1), lo_hi(b.src[1], b.src[3], sy0, sy1);
-    if (dx0 >= b.clip.x && dy0 >= b.clip.y && dx1 <= int64_t{b.clip.x} + b.clip.w && dy1 <= int64_t{b.clip.y} + b.clip.h &&
-        dx1 <= dsurf.width && dy1 <= dsurf.height && sx0 >= 0 && sy0 >= 0 && sx1 <= ssurf.width && sy1 <= ssurf.height)
+    const bool src_in = sx0 >= 0 && sy0 >= 0 && sx1 <= ssurf.width && sy1 <= ssurf.height;
+    if (src_in && (P::unscaled(b) || (dx0 >= b.clip.x && dy0 >= b.clip.y && dx1 <= int64_t{b.clip.x} + b.clip.w &&
+                                      dy1 <= int64_t{b.clip.y} + b.clip.h && dx1 <= dsurf.width && dy1 <= dsurf.height)))
         return false;
     if (!d->ring_ready) return no(d, "no command ring");
     const P::Surface ds = col_linear(d, dsurf), ss = col_linear(d, ssurf);
@@ -4213,13 +4225,19 @@ bool pipe_blit_hook_do(FbDev* self, const P::Surface& dsurf, const P::Rect& dr,
             return ok;
         }
     }
-    // Scaled, format-converting, mirrored or unaligned blits draw on the 3D engine
+    // Scaled, format-converting, mirrored or unaligned blits draw on the 3D engine; unscaled copies of a format the CB
+    // does not write move its bits as the uint format of its element size (radeonsi's resource copies)
+    P::Surface rd = ds, rs = ss;
+    if (ds.fmt == ss.fmt && dr.w == sr.w && dr.h == sr.h && !db_zs && (!map_cb_fmt(ds.fmt).valid || map_cb_fmt(ds.fmt).internal)) {
+        const P::PipeFmt raw = raw_uint_fmt(zfi.bytes);
+        if (raw != P::PipeFmt::kNone && !zfi.compressed) rd.fmt = rs.fmt = raw, filter = abi::PipeFilter::kNearest;
+    }
     uint32_t val = FbDev::kPipeNoReasonVal;
-    const char* why = d->ring_ready ? blit_draw_refusal(ds, ss, val) : "no command ring";
+    const char* why = d->ring_ready ? blit_draw_refusal(rd, rs, val) : "no command ring";
     if (!why) {
         gcn_pipe_flush_rt(d);
         d->trace_path = 'R';
-        const bool ok = blit_draw(d, ds, dr, ss, sr, filter, mirror_x, mirror_y);
+        const bool ok = blit_draw(d, rd, dr, rs, sr, filter, mirror_x, mirror_y);
         if (ok && ds.driver_zs) gcn_zs_seen(d, ds.mem.vram, ds.fmt, ds.width, ds.height, ds.pitch);
         return ok;
     }
@@ -4913,7 +4931,7 @@ QueryState query_result_hook(FbDev* self, P::Query* hq, bool wait, uint64_t& val
 } // namespace
 
 // Debug settings of /dev/fb0/ctl "set <key> <value>": scratch_waves (cap, 0 = computed), scratch_even, sync, tex_2d,
-// tex_nobc, cpu_flip, novsync, upload_gpu, ring_write, fast_clear, hiz, dma_clear, trace
+// tex_nobc, cpu_flip, novsync, upload_gpu, ring_write, fast_clear, hiz, dma_clear, blit_draw, trace
 bool hw_set_hook(FbDev* self, const char* key, size_t len, uint32_t v) {
     GcnDev* d = gcn_dev(self);
     auto is = [&](const char* k) {
@@ -4937,6 +4955,7 @@ bool hw_set_hook(FbDev* self, const char* key, size_t len, uint32_t v) {
     }
     if (is("hiz")) return d->hiz = v != 0u, true; // for depth BOs sized afterwards
     if (is("dma_clear")) return d->dma_clear = v != 0u, true;
+    if (is("blit_draw")) return d->blit_draw = v != 0u, true;
     if (is("trace")) {
         d->dbg_trace = v != 0u, d->trace_copies = v == 2u, d->trace_next = 0u, d->trace_parsed = d->ring_wptr, d->trace_ops.clear(), d->trace_vb.clear();
         return true;
@@ -5008,5 +5027,34 @@ bool gcn_track_add(GcnDev* d, uint64_t lo, uint64_t hi, bool write) {
 void gcn_track_done(GcnDev* d, bool ok) {
     d->untracked = !ok;
     d->tracked_work = d->ring_work;
+}
+} // namespace fb::gcn
+
+namespace fb::gcn {
+// 2D copies of 32-bit pixels as a blit draw (the CB copies faster than CP DMA, which also stalls the CP): large
+// rectangles between distinct, aligned surfaces at a pitch the CB takes; false leaves the copy to CP DMA
+bool gcn_blit_2d_draw(GcnDev* d, uint32_t dst_off, uint32_t src_off, uint32_t pitch_px, uint32_t dx, uint32_t dy,
+                      uint32_t sx, uint32_t sy, uint32_t w, uint32_t h) {
+    constexpr uint32_t kMinPixels = 16384u;
+    if (!d->ring_ready || !d->pipeline_inited || uint64_t{w} * h < kMinPixels || ((dst_off | src_off) & 255u) || pitch_px % 16u ||
+        pitch_px > 16384u || dx + w > pitch_px || sx + w > pitch_px || dy + h > 16384u || sy + h > 16384u)
+        return false;
+    const uint64_t pb = uint64_t{pitch_px} * 4u;
+    const uint64_t d0 = dst_off + uint64_t{dy} * pb, d1 = dst_off + uint64_t{dy + h} * pb;
+    const uint64_t s0 = src_off + uint64_t{sy} * pb, s1 = src_off + uint64_t{sy + h} * pb;
+    if (d0 < s1 && s0 < d1) return false;
+    auto surf = [&](uint32_t off, uint32_t rows) {
+        P::Surface s;
+        s.fmt = P::PipeFmt::kB8G8R8A8Unorm, s.width = pitch_px, s.height = rows, s.pitch = static_cast<uint32_t>(pb);
+        s.mem = {off, pb * rows};
+        return s;
+    };
+    const P::Surface ds = surf(dst_off, dy + h), ss = surf(src_off, sy + h);
+    if (!gcn_mem_gpu(d, ds.mem.vram, ds.mem.size) || !gcn_mem_gpu(d, ss.mem.vram, ss.mem.size)) return false;
+    uint32_t val = 0u;
+    if (blit_draw_refusal(ds, ss, val)) return false;
+    if (!blit_draw(d, ds, {dx, dy, w, h}, ss, {sx, sy, w, h}, abi::PipeFilter::kNearest, false, false)) return false;
+    gcn_pipe_flush_rt(d); // complete in memory as the CP DMA copy (scanout, CPU)
+    return true;
 }
 } // namespace fb::gcn

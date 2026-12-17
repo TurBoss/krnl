@@ -793,6 +793,7 @@ struct GcnDev {
     bool         ring_write = true; // pipe_write in ring order (WRITE_DATA, staged CP DMA), else CPU copies after an idle wait
     bool         fast_clear = true; // CMASK fast clears of tiled level 0 (new textures), else clear draws
     bool         cb_eliminate = false; // the next draws run CB_ELIMINATE_FAST_CLEAR
+    bool         blit_draw = true;  // large 2D copies draw, else CP DMA
     bool         dma_clear = false; // whole RGBA8 targets and depth planes clear by CP DMA, else by draws
     bool         hiz = true;        // HTILE (HiZ, fast depth clears) on single-sampled depth level 0 (new binds)
     bool         db_decompress = false; // the next draws decompress the bound depth in place
@@ -964,6 +965,8 @@ bool     gcn_track_clean(const GcnDev* d);
 bool     gcn_track_fence(GcnDev* d);
 bool     gcn_track_add(GcnDev* d, uint64_t lo, uint64_t hi, bool write);
 void     gcn_track_done(GcnDev* d, bool ok);
+bool     gcn_blit_2d_draw(GcnDev* d, uint32_t dst_off, uint32_t src_off, uint32_t pitch_px, uint32_t dx, uint32_t dy,
+                          uint32_t sx, uint32_t sy, uint32_t w, uint32_t h);
 void     gcn_invalidate_cache(GcnDev* d);
 void     gcn_emit_cache_sync(GcnDev* d, uint32_t coher_cntl,
                              uint32_t size_256b = 0xFFFFFFFFu, uint64_t base_mc = 0u);

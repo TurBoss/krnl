@@ -1288,7 +1288,15 @@ void Isel::exit_seq() {
                         for (const Io& x : m_.outputs) own |= x.sem == Sem::kColor && x.index == t;
                         if (own) continue;
                     }
-                    out_reg(out_slot_[o] + 4 * t + c, vr(outv_[o * 4 + c]));
+                    Val v = vr(outv_[o * 4 + c]);
+                    const uint32_t rt = io.sem == Sem::kColor ? io.index + t : 8;
+                    if (rt < 8 && ((o_.clamp_unorm | o_.clamp_snorm) >> rt & 1)) {
+                        const uint32_t lo = vnew(), hi = vnew();
+                        op_fminmax(lo, v, imm(o_.clamp_snorm >> rt & 1 ? 0xbf800000u : 0u), true, false);
+                        op_fminmax(hi, vr(lo), imm(0x3f800000u), false, false);
+                        v = vr(hi);
+                    }
+                    out_reg(out_slot_[o] + 4 * t + c, v);
                 }
     }
     LInst& x = L_.put(set_exit(nop()), Kind::kExit);

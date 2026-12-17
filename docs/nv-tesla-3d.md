@@ -128,7 +128,8 @@ gpu-srv's software rasterizer reads depth BOs as pitch S8Z24 words. The driver k
 layout and renders into a **zeta copy** (`ZSurf`): the first GPU use copies BO → zeta with an unscaled raw
 32-bit 2D blit through the 0x20 view (Mesa `nv50_2d_format` copies 4-byte depth formats as colour, SU:58-80),
 except for a full clear; `resolve()` copies it back like the colour copies. A refused draw writes all copies
-back before gpu-srv draws it in software.
+back before gpu-srv draws it in software. Zeta copies remain only for pitch depth BOs (`set tiling 0`); by default
+depth lives in its zeta storage type in place (§12.1).
 
 G80-G98 have no Z16 zeta: ZETA format 0x13 Z16_UNORM and storage types 0x68-0x6f exist from GT200 only
 (RD:265, RV:121-131). The driver sets `hw_depth24` (`kDrmCapDepth24`), so libGL allocates Z24S8 depth
@@ -340,19 +341,30 @@ Uncompressed colour textures get the driver layout (`pipe_tex_size`, gpu-srv `dr
 nv50_miptree_init_layout_tiled with GOB depth 1. Per level l: pitch `align(w_l * bpp, 64)`, tile mode
 `nv50_tex_choose_tile_dims` of h_l (block height 1-32 GOBs, bits 7:4), size `pitch * align(h_l, 4 << ty) * d_l`
 (d_l > 1 only for 3D); layers are `align(chain, 64 << (ty_0 + 2))` apart. Exceptions, which keep the gpu-srv pitch
-layout: storage images (`kTexUseStorage`, compute addresses images as pitch), depth, multisample and compressed
-formats, layered targets on the G80 class (0x5097 TICs have no first level) and, with `set tiling 0`, every
+layout: storage images (`kTexUseStorage`, compute addresses images as pitch), Z16 depth (no zeta before GT200),
+multisample and compressed formats, layered targets on the G80 class (0x5097 TICs have no first level) and, with `set tiling 0`, every
 target but 3D. TICs carry the tile bits in word 2 (`tile << 18` for 7:4, `<< 17` for 11:8) and the view's level
 range in word 7 (`last << 4 | first`, G84+); on the G80 class the TIC is rebased to the base level.
 Render targets in the driver layout give the level's tile mode in RT_ADDRESS word 3. Writes and reads
-(`pipe_tex_write`, `pipe_tex_read`) and copies go through 2D surfaces and M2MF with the tile mode;
-`stage_read_tiled` copies into the readback buffer (the 2D engine for rows over 64 KiB).
+(`pipe_tex_write`, `pipe_tex_read`) and copies go through 2D surfaces and M2MF with the tile mode, buffer copies
+(`pipe_tex_copy`, whole texels) through M2MF in order with the queued work;
+`stage_read_tiled` copies into the readback buffer (the 2D engine for rows over 64 KiB). UNVERIFIED, off by default
+(`set tex_bar1 1`): writes under 64 KiB to a texture no queued work accesses are CPU stores in GOB order through
+BAR1, as `pipe_write` does for linear BOs. This needs the plain storage types to keep the GOB layout in memory.
+Targets drawn in place count as busy until their draw passes.
 
 Colour BOs (`color_layout`, docs/gpu-3d-interface.md) with the target hint and a BGRA8/RGBA8 format are one such level:
 `ColorSurf::tiling` = 0x100 | tile mode, pitch `align(w * 4, 64)`. Buffers that are also shown get tile mode 0, the
 one-GOB blocks of the display's block-linear scanout (`disp_flip`, G84+ cores only); the others the tile mode of their
 height. They are drawn, sampled and copied in place like driver-layout textures. `color_show` waits for the queued
 rendering and flips; `color_cpu_begin` gives no view, so gpu-srv copies through a linear BO with the pipe's blit.
+Depth textures (Z24S8, Z32F, Z32F_S8X24) take the same layout in the window of their zeta storage type (`bl_base`:
+0x20, 0x40, 0x60 views); depth BOs without a typed texture (window and renderbuffer depth, `pipe_zs_size`, gpu-srv
+`driver_zs`) are one such level. Both are bound in place as ZETA with the level's tile mode in ZETA_ADDRESS word 3,
+sampled in place, written by M2MF (the 2D engine traps in ZF32_X24S8 pages) and copied unscaled by M2MF. Other
+depth blits draw (Mesa nv50_blit_3d): the source sampled in its depth format, the destination bound in place as
+the colour view of its format (RGBA8 for Z24S8 and Z32F, RG32UI for Z32F_S8X24), as for multisampled depth.
+
 MEASURED on the G86: flips to these buffers (`tile_scanout` on by default); Quake in a 640x480 window 220 fps
 against 175 fps with linear buffers, whose presents copy the colour copy back first.
 
