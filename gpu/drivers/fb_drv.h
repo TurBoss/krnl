@@ -93,6 +93,9 @@ enum class QueryState : uint8_t { kPending, kReady, kLost };
 struct FbDev {
     const char* name = nullptr;
     bool hw_present = false;
+    // Set by the driver when it gives its ring or channel up (after gpu_reset with ok false), cleared once it has a new
+    // one. Meanwhile gpu-srv asks it for no GPU work and no wait; the pipe hooks stay, as a driver has them from its start.
+    bool hw_lost = false;
     bool hw_2d_accel = false;
     bool hw_3d_accel = false;
     bool hw_dual_tex = false;
@@ -284,7 +287,7 @@ struct FbDev {
     bool (*pipe_dispatch_supported)(FbDev* self, const gpu::pipe::State& st, const gpu::pipe::Dispatch& d) = nullptr;
     bool (*pipe_dispatch)(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Dispatch& d) = nullptr;
     // Optional: false when the driver cannot execute this resolved draw; gpu-srv then runs it in software
-    // (same conditions as the per-shader fallback).
+    // (same conditions as the per-shader fallback). A pipe_draw it accepted right before comes with Draw::supported.
     bool (*pipe_draw_supported)(FbDev* self, const gpu::pipe::State& st, const gpu::pipe::Draw& draw) = nullptr;
     bool (*pipe_clear)(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Clear& clear) = nullptr;
     // Writes and copies ordered with previously submitted GPU work.

@@ -147,9 +147,13 @@ constexpr uint32_t kMemTypes = 2; // 0: device local, 1: host visible + coherent
 VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateInstanceExtensionProperties(const char* pLayerName, uint32_t* pPropertyCount,
                                                                       VkExtensionProperties* pProperties) {
     if (pLayerName) return VK_ERROR_LAYER_NOT_PRESENT;
-    const VkExtensionProperties e[2] = {ext(VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_SURFACE_SPEC_VERSION),
-                                        ext(VK_KHR_DISPLAY_EXTENSION_NAME, VK_KHR_DISPLAY_SPEC_VERSION)};
-    return fill_array(e, 2, pPropertyCount, pProperties);
+    const VkExtensionProperties e[] = {
+        ext(VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_SURFACE_SPEC_VERSION),
+        ext(VK_KHR_DISPLAY_EXTENSION_NAME, VK_KHR_DISPLAY_SPEC_VERSION),
+        ext(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME, VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_SPEC_VERSION),
+        ext(VK_KHR_DEVICE_GROUP_CREATION_EXTENSION_NAME, VK_KHR_DEVICE_GROUP_CREATION_SPEC_VERSION),
+    };
+    return fill_array(e, sizeof(e) / sizeof(e[0]), pPropertyCount, pProperties);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateInstanceLayerProperties(uint32_t* pPropertyCount, VkLayerProperties*) {
@@ -165,11 +169,13 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateInstance(const VkInstanceCreateInfo* ci, 
         return VK_ERROR_INCOMPATIBLE_DRIVER;
     }
     if (ci->enabledLayerCount) return VK_ERROR_LAYER_NOT_PRESENT;
-    bool surf = false, disp = false;
+    bool surf = false, disp = false, props2 = false, groups = false;
     for (uint32_t i = 0; i < ci->enabledExtensionCount; ++i) {
         const char* n = ci->ppEnabledExtensionNames[i];
         if (str_eq(n, VK_KHR_SURFACE_EXTENSION_NAME)) surf = true;
         else if (str_eq(n, VK_KHR_DISPLAY_EXTENSION_NAME)) disp = true;
+        else if (str_eq(n, VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME)) props2 = true;
+        else if (str_eq(n, VK_KHR_DEVICE_GROUP_CREATION_EXTENSION_NAME)) groups = true;
         else return VK_ERROR_EXTENSION_NOT_PRESENT;
     }
     // the transport sets up the process heap: connect before the first allocation
@@ -181,7 +187,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateInstance(const VkInstanceCreateInfo* ci, 
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
     if (pAllocator) inst->alloc = *pAllocator, inst->has_alloc = true;
-    inst->ext_surface = surf, inst->ext_display = disp;
+    inst->ext_surface = surf, inst->ext_display = disp, inst->ext_props2 = props2, inst->ext_groups = groups;
     inst->conn = conn, inst->connected = connected;
     if (inst->connected && (inst->conn.caps & abi::kDrmCapPipe)) {
         inst->phys = make<VkPhysicalDevice_T>(pAllocator, VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
@@ -241,7 +247,8 @@ VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceImageFormatProperties(VkPhysic
         {VK_IMAGE_USAGE_STORAGE_BIT, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT},
         {VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT},
         {VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT},
-        {VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT, VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT},
+        {VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT},
+        {VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT, VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT}, // read with a texture unit
     };
     for (const Need& n : need)
         if ((usage & n.usage) && !(ff & n.feat)) return VK_ERROR_FORMAT_NOT_SUPPORTED;
@@ -480,7 +487,10 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice physicalDevice, c
             return VK_ERROR_EXTENSION_NOT_PRESENT;
     }
     const VkPhysicalDeviceFeatures have = supported_features(physicalDevice);
-    if (ci->pEnabledFeatures && !features_ok(have, *ci->pEnabledFeatures)) return VK_ERROR_FEATURE_NOT_PRESENT;
+    const VkPhysicalDeviceFeatures* want = ci->pEnabledFeatures;
+    for (auto* s = static_cast<const VkBaseInStructure*>(ci->pNext); s; s = s->pNext)
+        if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) want = &reinterpret_cast<const VkPhysicalDeviceFeatures2*>(s)->features;
+    if (want && !features_ok(have, *want)) return VK_ERROR_FEATURE_NOT_PRESENT;
     for (uint32_t i = 0; i < ci->queueCreateInfoCount; ++i)
         if (ci->pQueueCreateInfos[i].queueFamilyIndex != 0 || ci->pQueueCreateInfos[i].queueCount > 1)
             return VK_ERROR_INITIALIZATION_FAILED;
@@ -491,7 +501,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice physicalDevice, c
     d->phys = physicalDevice;
     d->queue.dev = d;
     d->ext_swapchain = sc;
-    if (ci->pEnabledFeatures) d->features = *ci->pEnabledFeatures;
+    if (want) d->features = *want;
     // a gpu-srv client of its own: objects, state and losses are not shared with other devices
     if (!(d->file = drm_file_open())) return destroy(a, d), VK_ERROR_INITIALIZATION_FAILED;
     if (!losses_read(*d)) return drm_file_close(d->file), destroy(a, d), VK_ERROR_DEVICE_LOST;

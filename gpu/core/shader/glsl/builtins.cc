@@ -24,6 +24,7 @@ enum P : uint8_t {
     pD, pU2,         // double, uvec2
 };
 
+using Flags = uint64_t;
 constexpr uint8_t fFrag = 1, fVert = 2, fDesk = 4, f120 = 8, fDeriv = 16, fArr = 32, f130 = 64,
                   fLod = 128; // GL_ARB_shader_texture_lod
 constexpr uint32_t fGeom = 256, fBits = 512, // GL_ARB_shader_bit_encoding
@@ -41,6 +42,7 @@ constexpr uint32_t fG4 = 1u << 23,     // GLSL 1.30 or GL_EXT_gpu_shader4
                    f310 = 1u << 29,    // also in GLSL ES 3.10
                    fSel = 1u << 30,    // GLSL ES 3.10, GLSL 4.50 or GL_ARB_ES3_1_compatibility
                    fDbl = 1u << 31;    // also with doubles in place of floats (GL_ARB_gpu_shader_fp64)
+constexpr uint64_t f400 = 1ull << 32;  // GLSL 4.00
 
 struct Fn {
     const char* name;
@@ -48,7 +50,7 @@ struct Fn {
     P ret;
     uint8_t np;
     P p[4];
-    uint32_t flags;
+    Flags flags;
 };
 
 constexpr Fn kFns[] = {
@@ -258,7 +260,7 @@ constexpr uint8_t tProj = kTexProj, tOff = kTexOffset;
 struct TexFn {
     const char* name;
     uint8_t form; // TexMode | tProj | tOff
-    uint32_t flags;
+    Flags flags;
     uint32_t samps; // bit per Samp
     bool old;       // names before GLSL 1.30: shadow lookups return vec4, float samplers only
 };
@@ -410,7 +412,7 @@ struct TexelFn {
     const char* name;
     In in;
     uint32_t samps;
-    uint32_t flags;
+    Flags flags;
 };
 constexpr TexelFn kTexelFns[] = {
     {"texelFetch1D", In::kTexelFetch, s1, fDesk | fG4Only},
@@ -440,7 +442,7 @@ constexpr TexelFn kTexelFns[] = {
     {"textureSamples", In::kTexSamples, sMs, fDesk | fTexSmp},
     {"textureQueryLevels", In::kTexLevels, sPlain | sC | sCA | sCAS | sArr | s1S | s2S | sCS | s1AS | s2AS, fDesk | fLevels},
     {"textureQueryLOD", In::kTexLodq, sPlain | sC | sCA | sCAS | sArr | s1S | s2S | sCS | s1AS | s2AS, fDesk | fFrag | fLodq},
-    {"textureQueryLod", In::kTexLodq, sPlain | sC | sCA | sCAS | sArr | s1S | s2S | sCS | s1AS | s2AS, fDesk | fFrag | fLodq | f460},
+    {"textureQueryLod", In::kTexLodq, sPlain | sC | sCA | sCAS | sArr | s1S | s2S | sCS | s1AS | s2AS, fDesk | fFrag | f400},
     {"textureGather", In::kTexGather, s2 | s2A | sC | sCA | sGather5 | sCS | sCAS, fDesk | fGather},
     {"textureGatherOffset", In::kTexGatherOffset, s2 | s2A | sGather5, fDesk | fGather},
     {"textureGatherOffsets", In::kTexGatherOffsets, s2 | s2A | sGather5, fDesk | fGather | fGs5},
@@ -477,7 +479,7 @@ Type concrete(P p, uint8_t n, uint8_t c, uint8_t r) {
 }
 
 // The same for GLSL ES 3.00 to 3.20, whose functions come without extensions
-const char* es3_unavailable(const Shader& sh, uint32_t flags) {
+const char* es3_unavailable(const Shader& sh, Flags flags) {
     constexpr uint32_t kNever = fG4Only | fVote | f460 | fDerCtl | fTexSmp | fLodq | fLevels | fCtrOps | fLod | fVert;
     constexpr uint32_t k310 = f310 | fSel | fComp | fSync | fMem | fBar | fCtr | fGather;
     const bool noise = (flags & fDesk) && !(flags & (f120 | f140 | f150 | fBits | fPack | fGather));
@@ -492,7 +494,7 @@ const char* es3_unavailable(const Shader& sh, uint32_t flags) {
     return nullptr;
 }
 
-const char* unavailable(const Shader& sh, uint32_t flags, const uint32_t* exts) {
+const char* unavailable(const Shader& sh, Flags flags, const uint32_t* exts) {
     if (sh.es3) return es3_unavailable(sh, flags);
     if ((flags & fSel) && (sh.es || (sh.version < 450 && !exts[kExtEs31]))) return "for integers requires '#extension GL_ARB_ES3_1_compatibility'";
     const bool v13 = !sh.es && sh.version >= 130;
@@ -512,7 +514,8 @@ const char* unavailable(const Shader& sh, uint32_t flags, const uint32_t* exts) 
     if ((flags & f120) && (sh.es || sh.version < 120)) return "requires GLSL 1.20";
     if ((flags & f140) && (sh.es || sh.version < 140)) return "requires GLSL 1.40";
     if ((flags & f150) && (sh.es || sh.version < 150)) return "requires GLSL 1.50";
-    if ((flags & f460) && (sh.es || sh.version < (flags & fLodq ? 400 : 460))) return flags & fLodq ? "requires GLSL 4.00" : "requires GLSL 4.60";
+    if ((flags & f400) && (sh.es || sh.version < 400)) return "requires GLSL 4.00";
+    if ((flags & f460) && (sh.es || sh.version < 460)) return "requires GLSL 4.60";
     if ((flags & fDerCtl) && !exts[kExtDerivControl]) return "requires '#extension GL_ARB_derivative_control'";
     if ((flags & fTexSmp) && !exts[kExtTexSamples]) return "requires '#extension GL_ARB_shader_texture_image_samples'";
     if ((flags & fVote) && !exts[kExtGroupVote]) return "requires '#extension GL_ARB_shader_group_vote'";
@@ -609,7 +612,7 @@ int resolve_texture(const Shader& sh, const char* name, const Type* args, uint32
     const bool cube = ss.dims == 3 && sk != Samp::k3D, ref_arg = sk == Samp::kCubeArrayShadow; // the reference is an argument of its own
     // The functions come with the types in GL_ARB_texture_cube_map_array, whatever the version
     const bool gather5 = exts[kExtGpuShader5] || sh.es3 >= 310; // more forms of the gathers
-    const uint32_t skip = samp && (sk == Samp::kCubeArray || ref_arg) ? f130 : 0;
+    const Flags skip = samp && (sk == Samp::kCubeArray || ref_arg) ? f130 : 0;
     auto finish = [&](In in, const Type& ret, uint32_t np) {
         for (int pass = 0; pass < (allow_conv ? 2 : 1); ++pass)
             if (np == n && match_args(out.params, args, n, pass, exts[kExtGpuShader5], out.conv_mask)) {
@@ -818,7 +821,7 @@ int resolve_builtin(const Shader& sh, const char* name, const Type* args, uint32
         }
         const bool fixed = f.in == In::kFtransform && !sh.es && !sh.compat();
         const bool vonly = f.in == In::kFtransform && sh.stage != Stage::kVertex;
-        const uint32_t flags = in_double ? f.flags & ~fGs5 : f.flags;
+        const Flags flags = in_double ? f.flags & ~fGs5 : f.flags;
         if (const char* u = vonly ? "is only available in vertex shaders" : fixed ? "requires a compatibility context in GLSL 1.40" : unavailable(sh, flags, exts)) why = u;
         else found.push(b);
     };
@@ -862,7 +865,7 @@ int resolve_builtin(const Shader& sh, const char* name, const Type* args, uint32
 }
 
 bool is_builtin_fn(const Shader& sh, const char* name) {
-    auto known = [&](const char* n, uint32_t flags) { return str_eq(n, name) && (!sh.es3 || !es3_unavailable(sh, flags)); };
+    auto known = [&](const char* n, Flags flags) { return str_eq(n, name) && (!sh.es3 || !es3_unavailable(sh, flags)); };
     for (const Fn& f : kFns)
         if (known(f.name, f.flags)) return true;
     for (const TexFn& f : kTexFns)
@@ -885,13 +888,38 @@ bool intrin_const_foldable(In in) {
     }
 }
 
+constexpr uint32_t kNumBiVars = sizeof(kBiVars) / sizeof(kBiVars[0]);
+constexpr int str_cmp(const char* a, const char* b) {
+    while (*a && *a == *b) ++a, ++b;
+    return static_cast<uint8_t>(*a) - static_cast<uint8_t>(*b);
+}
+// kBiVars by name, entries of one name in table order: lookups search it instead of the whole table
+struct BiVarIndex {
+    uint16_t at[kNumBiVars];
+    constexpr BiVarIndex() : at() {
+        for (uint32_t i = 0; i < kNumBiVars; ++i) {
+            uint32_t k = i;
+            for (; k > 0 && str_cmp(kBiVars[at[k - 1]].name, kBiVars[i].name) > 0; --k) at[k] = at[k - 1];
+            at[k] = static_cast<uint16_t>(i);
+        }
+    }
+};
+constexpr BiVarIndex kBiVarIndex;
+
 Bi builtin_var(const Shader& sh, const char* name, uint32_t& loc, bool& readonly) {
     const uint8_t st = static_cast<uint8_t>(1u << static_cast<uint32_t>(sh.stage));
-    for (const BiVar& v : kBiVars)
-        if ((v.stage & st) && str_eq(v.name, name)) {
-            loc = v.bi == Bi::kDrawParam ? kNone : v.loc, readonly = v.ro;
-            return v.bi;
-        }
+    uint32_t lo = 0, hi = kNumBiVars;
+    while (lo < hi) {
+        const uint32_t mid = (lo + hi) / 2;
+        if (str_cmp(kBiVars[kBiVarIndex.at[mid]].name, name) < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    for (; lo < kNumBiVars && str_eq(kBiVars[kBiVarIndex.at[lo]].name, name); ++lo) {
+        const BiVar& v = kBiVars[kBiVarIndex.at[lo]];
+        if (!(v.stage & st)) continue;
+        loc = v.bi == Bi::kDrawParam ? kNone : v.loc, readonly = v.ro;
+        return v.bi;
+    }
     loc = kNone, readonly = false;
     return Bi::kState;
 }

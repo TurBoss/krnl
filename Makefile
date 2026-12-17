@@ -313,7 +313,7 @@ endif
 # ACPI service and the drivers that use it
 ACPI_DRVS :=
 ifneq ($(filter x86 x86_64,$(ARCH)),)
-ACPI_DRVS := acpi-srv acpi-button-drv cpu-power-drv
+ACPI_DRVS := acpi-srv acpi-button-drv acpi-battery-drv cpu-power-drv
 EXT2_DRV_ELFS += $(ACPI_DRVS:%=$(USER_DIR)/%.elf)
 USER_ELFS += $(ACPI_DRVS:%=$(USER_DIR)/%.elf) # as above
 endif
@@ -1016,18 +1016,21 @@ I2C_SRV_OBJS := \
 	$(USER_DIR)/i2c_i801.o \
 	$(USER_DIR)/i2c_piix4.o \
 	$(USER_DIR)/i2c_probe.o \
+	$(USER_DIR)/i2c_ec_smbus.o \
+	$(USER_DIR)/i2c_acpi_ec.o \
+	$(USER_DIR)/acpi_client_client.o \
 	$(USER_DIR)/i2c_chips.o \
 	$(USER_DIR)/i2c_spd.o
-I2C_BUS_HDRS := i2c/busses/busses.h i2c/busses/smbus_host.h i2c/busses/match.h i2c/busses/i801_ids.h \
+I2C_BUS_HDRS := i2c/busses/busses.h i2c/busses/smbus_host.h i2c/busses/ec_smbus.h i2c/busses/match.h i2c/busses/i801_ids.h \
 	i2c/busses/piix4_ids.h gpu/core/vec.h user/common/vec.h
 
 $(USER_DIR)/i2c_%.o: i2c/core/%.cc $(I2C_CORE_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ii2c -c $< -o $@
 
-$(USER_DIR)/i2c_%.o: i2c/busses/%.cc $(I2C_CORE_HDRS) $(I2C_BUS_HDRS)
+$(USER_DIR)/i2c_%.o: i2c/busses/%.cc $(I2C_CORE_HDRS) $(I2C_BUS_HDRS) $(wildcard acpi/client/*.h)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Ii2c -c $< -o $@
+	$(CXX) $(USER_CXXFLAGS) -Ii2c -I. -c $< -o $@
 
 $(USER_DIR)/i2c_%.o: i2c/sensors/%.cc i2c/sensors/sensors.h gpu/core/vec.h user/common/vec.h i2c/sensors/jc42_ids.h hwmon/core/hwmon.h $(I2C_CORE_HDRS)
 	@mkdir -p $(dir $@)
@@ -1086,6 +1089,10 @@ $(USER_DIR)/acpi_button.o: acpi/drivers/button/main.cc $(ACPI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -I. -c $< -o $@
 
+$(USER_DIR)/acpi_battery_%.o: acpi/drivers/battery/%.cc $(wildcard acpi/drivers/battery/*.h) i2c/client/client.h $(ACPI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -I. -c $< -o $@
+
 $(USER_DIR)/cpu_power.o: power/drivers/cpu-power/main.cc $(ACPI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -I. -c $< -o $@
@@ -1094,6 +1101,9 @@ $(USER_DIR)/acpi-srv.elf: $(USER_DIR)/acpi_srv_main.o $(USER_DIR)/acpi_srv_hardw
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(filter %.o,$^) $(USER_LIB)
 
 $(USER_DIR)/acpi-button-drv.elf: $(USER_DIR)/acpi_button.o $(ACPI_CLIENT_OBJS) $(USER_LIB) $(USER_LD)
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(filter %.o,$^) $(USER_LIB)
+
+$(USER_DIR)/acpi-battery-drv.elf: $(USER_DIR)/acpi_battery_main.o $(USER_DIR)/acpi_battery_battery.o $(USER_DIR)/acpi_client_client.o $(USER_LIB) $(USER_LD)
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(filter %.o,$^) $(USER_LIB)
 
 $(USER_DIR)/cpu-power-drv.elf: $(USER_DIR)/cpu_power.o $(POWER_CPU_OBJS) $(USER_DIR)/acpi_srv_hardware.o $(USER_DIR)/acpi_core_ec.o $(USER_DIR)/acpi_core_fadt.o $(ACPI_CLIENT_OBJS) $(USER_LIB) $(USER_LD)
@@ -1326,7 +1336,7 @@ NVC_HDRS := gpu/drivers/nv-common/nv_mmio.h gpu/drivers/nv-common/gpu.h gpu/driv
 	gpu/drivers/nv-common/disp.h gpu/drivers/common/mode.h gpu/drivers/common/edid.h $(I2C_CORE_HDRS) \
 	gpu/core/util/range_heap.h gpu/core/vec.h user/common/vec.h $(FB_DRV_H) $(ABI_HDRS)
 
-NVF_SRCS := driver vm fifo gr accel pipe compute prog sm20
+NVF_SRCS := driver vm fifo gr accel lost pipe compute prog sm20
 NVF_CG_SRCS := isel ra emit
 NVF_OBJS := $(patsubst %,$(USER_DIR)/fb_nvf_%.o,$(NVF_SRCS)) $(patsubst %,$(USER_DIR)/fb_nvf_cg_%.o,$(NVF_CG_SRCS))
 NVF_HDRS := gpu/drivers/nv-fermi/cg/sm20_cg.h gpu/drivers/nv-fermi/cg/lir.h gpu/drivers/nv-fermi/nvf.h gpu/drivers/nv-fermi/accel.h gpu/drivers/nv-fermi/prog.h gpu/drivers/nv-fermi/pipe_int.h gpu/drivers/nv-fermi/sm20.h gpu/drivers/nv-fermi/gr_gf100_data.h gpu/drivers/nv-fermi/layout.h \
@@ -1342,7 +1352,7 @@ NVT_HDRS := gpu/drivers/nv-tesla/nvt.h gpu/drivers/nv-tesla/accel.h $(wildcard g
 INTEL_RENDER := render render_rect render_shadow render_native render_hiz render_ms render_pipe render_query render_fmt
 INTEL_RENDER_HDRS := gpu/drivers/intel-common/render.h gpu/drivers/common/shader_cache.h gpu/drivers/intel-common/render_state.h gpu/drivers/intel-common/render_compute.h gpu/drivers/intel-common/device.h gpu/drivers/intel-common/hang.h gpu/core/util/sw_fmt.h gpu/core/pipe.h gpu/drivers/intel-xe/eu/cg.h
 
-GEN6_OBJS := $(patsubst %,$(USER_DIR)/fb_gen6_%.o,driver gt gtt ring blt rcs display tiles crc render_gen render_state render_state60 render_compute render_compute60 layout watermark $(INTEL_RENDER)) $(USER_DIR)/fb_intel_io.o
+GEN6_OBJS := $(patsubst %,$(USER_DIR)/fb_gen6_%.o,driver gt irq gtt ring blt rcs display tiles crc render_gen render_state render_state60 render_compute render_compute60 layout watermark $(INTEL_RENDER)) $(USER_DIR)/fb_intel_io.o
 GEN6_HDRS := $(wildcard gpu/drivers/intel-gen6/*.h) $(INTEL_RENDER_HDRS) gpu/drivers/intel-xe/eu/gen.h gpu/drivers/intel-common/io.h gpu/drivers/intel-xe/mmio.h gpu/core/util/range_heap.h \
 	gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h user/common/lru_cache.h $(FB_DRV_H) $(ABI_HDRS) \
 	include/abi/pci.h user/common/ring_client.h user/common/stop.h user/common/shm_map.h
@@ -1372,6 +1382,7 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_gcn_pipe.o \
 	$(USER_DIR)/fb_gcn_gart.o \
 	$(USER_DIR)/fb_gcn_tiling.o \
+	$(USER_DIR)/fb_gcn_ring.o \
 	$(USER_DIR)/fb_common_mode.o \
 	$(USER_DIR)/fb_common_tnl.o \
 	$(NVC_OBJS) \
@@ -1483,6 +1494,10 @@ $(USER_DIR)/fb_gcn_gart.o: gpu/drivers/amd-gcn/gcn_gart.cc $(GCN_HDRS)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
 $(USER_DIR)/fb_gcn_tiling.o: gpu/drivers/amd-gcn/gcn_tiling.cc $(GCN_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+$(USER_DIR)/fb_gcn_ring.o: gpu/drivers/amd-gcn/gcn_ring.cc $(GCN_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
@@ -1669,7 +1684,7 @@ $(USER_DIR)/2dsuite.elf: user/2dsuite/main.cc user/common/fbshown.h user/common/
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/2dsuite.o $(USER_SDL_LIB) $(LIBC_LIB) $(USER_LIB)
 
 USER_VK_LIB  := build/$(ARCH)/libvk.a
-VK_OBJS      := $(patsubst %,$(USER_DIR)/vk_%.o,cmd device drm exec format object proc wsi)
+VK_OBJS      := $(patsubst %,$(USER_DIR)/vk_%.o,cmd device drm exec format object phys2 proc wsi)
 VK_HDRS      := include/vulkan/vulkan.h include/vulkan/vulkan_core.h include/vulkan/vk_platform.h
 
 $(VK_OBJS): $(USER_DIR)/vk_%.o: gpu/vk/vk_%.cc gpu/vk/vk_int.h gpu/vk/vk_cmd.h $(VK_HDRS) $(GPU_CORE_HDRS) $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h

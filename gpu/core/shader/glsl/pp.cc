@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "core/shader/glsl/internal.h"
+#include "common/lock.h"
+#include "common/session.h"
 
 namespace gpu::shader::glsl {
 namespace {
@@ -32,6 +34,16 @@ constexpr Punct kPuncts[] = {
     {"~", T::kTilde},       {"&", T::kAmp},         {"|", T::kPipe},       {"^", T::kCaret},
     {"=", T::kAssign},      {"##", T::kPaste},      {"#", T::kHash},
 };
+constexpr uint32_t kNumPuncts = sizeof(kPuncts) / sizeof(kPuncts[0]);
+// First entry of kPuncts per leading character (kNumPuncts: none); later ones with that character follow in table order
+struct PunctStart {
+    uint8_t at[256];
+    constexpr PunctStart() : at() {
+        for (uint32_t c = 0; c < 256; ++c) at[c] = kNumPuncts;
+        for (uint32_t i = kNumPuncts; i-- > 0;) at[static_cast<uint8_t>(kPuncts[i].s[0])] = static_cast<uint8_t>(i);
+    }
+};
+constexpr PunctStart kPunctStart;
 
 struct Kw {
     const char* s;
@@ -279,7 +291,9 @@ bool Lexer::run(Vec<Token>& out) {
             number(t);
         } else {
             t.kind = T::kOther;
-            for (const Punct& p : kPuncts) {
+            for (uint32_t pi = kPunctStart.at[static_cast<uint8_t>(ch)]; pi < kNumPuncts; ++pi) {
+                const Punct& p = kPuncts[pi];
+                if (p.s[0] != ch) continue;
                 size_t k = 0;
                 while (p.s[k] && i + k < n && s[i + k] == p.s[k]) ++k;
                 if (!p.s[k]) {
@@ -332,7 +346,7 @@ struct Pp {
     const char* src;
     size_t len;
     Vec<uint32_t>& ext;
-    const bool ctx_compat;       // the context has the fixed-function built-ins
+    bool ctx_compat;             // the context has the fixed-function built-ins
     bool profile_compat = false; // #version N compatibility
     Vec<Token> raw;
     Vec<char> spliced;   // the source without line continuations
@@ -345,6 +359,8 @@ struct Pp {
     Vec<Cond> conds;
     Vec<uint16_t> kw_of; // per name id: T | type index << 8, 0 = identifier
     Vec<uint8_t> gs4_of; // per name id: a keyword of this version only with GL_EXT_gpu_shader4
+    Vec<uint8_t> vers;   // per extension: part of the version
+    Vec<Token>* earlier = nullptr;
     uint32_t layout_id = kNoSlot; // name id of 'layout' (desktop)
     uint32_t ext_kw[kNumExtKws];  // and of kExtKws
     uint32_t unsigned_id = kNoSlot; // 'unsigned int' of GL_EXT_gpu_shader4
@@ -411,6 +427,8 @@ struct Pp {
     bool eval_expr(const Token* t, size_t n, int32_t& v);
     void expand(const Token* t, size_t n, Vec<Token>& out);
     void emit(const Token& t, Vec<Token>& out);
+    bool setup(Vec<Token>& out);
+    void predefines();
     void init_keywords();
     void init_es3_keywords();
     void set_keyword(const char* s, uint16_t v);
@@ -1360,32 +1378,11 @@ bool Pp::splice() {
     return !spliced.failed() && !joins.failed();
 }
 
-bool Pp::run(Vec<Token>& out) {
-    // ARB_texture_rectangle is enabled by default in desktop GLSL; #extension may disable it
-    if (!sh.es && ext.size() > kExtTexRect) ext[kExtTexRect] = 1;
-    if (!splice()) return false;
-    Lexer lx{sh, src, len};
-    lx.join = joins.data(), lx.njoin = joins.size();
-    if (!lx.run(raw)) return false;
-    // #version can only be the first directive; find it before classifying keywords
-    for (size_t k = 0; k < raw.size(); ++k) {
-        if (raw[k].kind == T::kNewline) continue;
-        if (raw[k].kind == T::kHash && k + 2 < raw.size() && raw[k + 1].kind == T::kIdent &&
-            str_eq(sh.names.str(raw[k + 1].val), "version")) {
-            pos = k;
-            const Token at = raw[k];
-            directive(out);
-            if (!ok) return false;
-            // GLSL ES 3.00 section 3.4; the shaders of many applications begin with a comment or an empty line
-            bool first = true;
-            for (uint32_t c = 0; c < at.off; ++c) first &= src[c] == ' ' || src[c] == '\t';
-            if (sh.es3 && !first) warn(at, "#version must be in the first line of the shader");
-        }
-        break;
-    }
-    if (sh.es3) ext[kExtTexRect] = 0;
-    for (uint32_t i = 0; i < kNumExt; ++i) ext[i] |= in_version(i);
-    init_keywords();
+// ---- Keywords and predefined macros, built once per key and copied into each compile ----
+// The key is what init_keywords(), predefines() and in_version() read. The copy's names come first; those the lexer found
+// before #version follow, with their tokens renamed.
+
+void Pp::predefines() {
     predefine("__LINE__", 0, 1);
     predefine("__FILE__", 0, 2);
     predefine("__VERSION__", sh.es3 ? sh.es3 : sh.version);
@@ -1419,6 +1416,188 @@ bool Pp::run(Vec<Token>& out) {
         if (!unsupported(kExtGpuShader4)) predefine("GL_EXT_gpu_shader4", 1);
         if (sh.opt.texture_gather) predefine("GL_ARB_texture_gather", 1), predefine("GL_ARB_texture_query_lod", 1);
     }
+}
+
+// The tables a key leaves, pairwise (dst, src)
+template <class F> void pp_vecs(Names& dn, Vec<uint16_t>& dk, Vec<uint8_t>& dg, Vec<uint8_t>& dv, Vec<Macro>& dm, Vec<uint32_t>& dmo,
+                                Vec<Token>& db, const Names& sn, const Vec<uint16_t>& sk, const Vec<uint8_t>& sg, const Vec<uint8_t>& sv,
+                                const Vec<Macro>& sm, const Vec<uint32_t>& smo, const Vec<Token>& sb, F&& f) {
+    f(dn.pool, sn.pool), f(dn.off, sn.off), f(dn.hash, sn.hash), f(dk, sk), f(dg, sg), f(dv, sv), f(dm, sm), f(dmo, smo), f(db, sb);
+}
+constexpr uint32_t kPpVecs = 9;
+
+struct PpBase {
+    Stage stage = Stage::kVertex;
+    bool es = false, profile_compat = false, ctx_compat = false;
+    uint16_t version = 0, es3 = 0;
+    Options opt;
+    Names names;
+    Vec<uint16_t> kw_of;
+    Vec<uint8_t> gs4_of, vers;
+    Vec<Macro> macros;
+    Vec<uint32_t> macro_of;
+    Vec<Token> bodies;
+    uint32_t layout_id = kNoSlot, unsigned_id = kNoSlot, ext_kw[kNumExtKws] = {};
+    uint32_t used = 0; // stamp of the last copy
+    size_t bytes = 0;
+};
+
+// More keys than this only come from contexts with many different Options; the one copied longest ago goes
+constexpr uint32_t kMaxPpBases = 32;
+constinit Vec<PpBase*> pp_bases;
+constinit usr::Lock pp_lock;
+constinit uint32_t pp_clock = 0;
+
+template <class F> void pp_vecs(Pp& d, PpBase& s, F&& f) {
+    pp_vecs(d.sh.names, d.kw_of, d.gs4_of, d.vers, d.macros, d.macro_of, d.bodies, s.names, s.kw_of, s.gs4_of, s.vers, s.macros, s.macro_of, s.bodies, f);
+}
+template <class F> void pp_vecs(PpBase& d, Pp& s, F&& f) {
+    pp_vecs(d.names, d.kw_of, d.gs4_of, d.vers, d.macros, d.macro_of, d.bodies, s.sh.names, s.kw_of, s.gs4_of, s.vers, s.macros, s.macro_of, s.bodies, f);
+}
+
+PpBase* pp_find(const Pp& p) {
+    for (PpBase* b : pp_bases)
+        if (b->stage == p.sh.stage && b->es == p.sh.es && b->es3 == p.sh.es3 && b->version == p.sh.version && b->profile_compat == p.profile_compat &&
+            b->ctx_compat == p.ctx_compat && b->opt == p.sh.opt)
+            return b;
+    return nullptr;
+}
+
+// Copies the tables of p's key into p, whose names were moved out before; false without them. The vectors are reserved in
+// the session, then filled under the lock without allocating.
+bool pp_get(Pp& p) {
+    size_t sizes[kPpVecs];
+    bool found = false;
+    usr::Session::outside([&] {
+        usr::Guard g(pp_lock);
+        PpBase* b = pp_find(p);
+        if (!b) return;
+        uint32_t i = 0;
+        pp_vecs(p, *b, [&](auto&, const auto& s) { sizes[i++] = s.size(); });
+        found = true;
+    });
+    if (!found) return false;
+    uint32_t i = 0;
+    PpBase none;
+    pp_vecs(p, none, [&](auto& x, const auto&) { x.reserve(sizes[i++]); });
+    bool copied = false;
+    usr::Session::outside([&] {
+        usr::Guard g(pp_lock);
+        PpBase* b = pp_find(p);
+        if (!b) return;
+        uint32_t j = 0;
+        bool fits = true;
+        pp_vecs(p, *b, [&](auto&, const auto& s) { fits &= s.size() == sizes[j++]; });
+        if (!fits) return;
+        pp_vecs(p, *b, [](auto& x, const auto& s) { x.copy_from(s); });
+        p.layout_id = b->layout_id, p.unsigned_id = b->unsigned_id;
+        for (uint32_t k = 0; k < kNumExtKws; ++k) p.ext_kw[k] = b->ext_kw[k];
+        b->used = ++pp_clock, copied = true;
+    });
+    return copied;
+}
+
+// Publishes the tables of s; without memory for all of them the compile gives up
+void pp_put(Pp& s) {
+    bool oom = false;
+    usr::Session::outside([&] {
+        PpBase* b = static_cast<PpBase*>(usr::malloc(sizeof(PpBase)));
+        if (!b) return void(oom = true);
+        new (b) PpBase;
+        b->stage = s.sh.stage, b->es = s.sh.es, b->es3 = s.sh.es3, b->version = s.sh.version, b->opt = s.sh.opt;
+        b->profile_compat = s.profile_compat, b->ctx_compat = s.ctx_compat;
+        bool ok = true;
+        pp_vecs(*b, s, [&](auto& x, const auto& y) {
+            ok &= x.copy_from(y);
+            b->bytes += y.size() * sizeof(y[0]);
+        });
+        b->layout_id = s.layout_id, b->unsigned_id = s.unsigned_id;
+        for (uint32_t k = 0; k < kNumExtKws; ++k) b->ext_kw[k] = s.ext_kw[k];
+        usr::Guard g(pp_lock);
+        const bool dup = pp_find(s);
+        if (!ok || dup || (pp_bases.size() < kMaxPpBases && !pp_bases.reserve(pp_bases.size() + 1))) {
+            oom = !dup;
+            b->~PpBase();
+            return usr::free(b);
+        }
+        if (pp_bases.size() >= kMaxPpBases) {
+            uint32_t old = 0;
+            for (uint32_t i = 1; i < pp_bases.size(); ++i)
+                if (pp_bases[i]->used < pp_bases[old]->used) old = i;
+            pp_bases[old]->~PpBase();
+            usr::free(pp_bases[old]);
+            pp_bases[old] = pp_bases.back(), pp_bases.pop();
+        }
+        b->used = ++pp_clock;
+        pp_bases.push(b);
+    });
+    if (oom) usr::Session::give_up();
+}
+
+// Keyword and macro tables of the key the #version gave, ahead of the names lexed so far
+bool Pp::setup(Vec<Token>& out) {
+    Names lexed = static_cast<Names&&>(sh.names);
+    sh.names = Names{};
+    if (!pp_get(*this)) {
+        Shader b;
+        b.stage = sh.stage, b.opt = sh.opt, b.es = sh.es, b.es3 = sh.es3, b.version = sh.version;
+        Vec<uint32_t> none;
+        Pp bp(b, nullptr, 0, none);
+        bp.ctx_compat = ctx_compat, bp.profile_compat = profile_compat;
+        bp.init_keywords();
+        bp.predefines();
+        bp.vers.resize(kNumExt);
+        for (uint32_t i = 0; i < kNumExt; ++i) bp.vers[i] = bp.in_version(i);
+        if (!bp.ok || !b.log.empty()) return false; // does not happen: the tables come from constant words
+        pp_put(bp);
+        pp_vecs(sh.names, kw_of, gs4_of, vers, macros, macro_of, bodies, b.names, bp.kw_of, bp.gs4_of, bp.vers, bp.macros, bp.macro_of, bp.bodies,
+                [](auto& x, const auto& y) { x.copy_from(y); });
+        layout_id = bp.layout_id, unsigned_id = bp.unsigned_id;
+        for (uint32_t k = 0; k < kNumExtKws; ++k) ext_kw[k] = bp.ext_kw[k];
+    }
+    Vec<uint32_t> to;
+    to.resize(lexed.count());
+    for (uint32_t id = 0; id < lexed.count(); ++id) {
+        const uint32_t end = id + 1 < lexed.count() ? lexed.off[id + 1] : static_cast<uint32_t>(lexed.pool.size());
+        to[id] = sh.names.intern(lexed.str(id), end - lexed.off[id] - 1);
+    }
+    auto rename = [&](Vec<Token>& v) {
+        for (Token& x : v) {
+            if (val_is_name(x)) x.val = to[x.val];
+            if (x.text != kNone) x.text = to[x.text];
+        }
+    };
+    rename(raw), rename(out);
+    if (earlier) rename(*earlier);
+    return !sh.names.pool.failed();
+}
+
+bool Pp::run(Vec<Token>& out) {
+    // ARB_texture_rectangle is enabled by default in desktop GLSL; #extension may disable it
+    if (!sh.es && ext.size() > kExtTexRect) ext[kExtTexRect] = 1;
+    if (!splice()) return false;
+    Lexer lx{sh, src, len};
+    lx.join = joins.data(), lx.njoin = joins.size();
+    if (!lx.run(raw)) return false;
+    // #version can only be the first directive; find it before classifying keywords
+    for (size_t k = 0; k < raw.size(); ++k) {
+        if (raw[k].kind == T::kNewline) continue;
+        if (raw[k].kind == T::kHash && k + 2 < raw.size() && raw[k + 1].kind == T::kIdent &&
+            str_eq(sh.names.str(raw[k + 1].val), "version")) {
+            pos = k;
+            const Token at = raw[k];
+            directive(out);
+            if (!ok) return false;
+            // GLSL ES 3.00 section 3.4; the shaders of many applications begin with a comment or an empty line
+            bool first = true;
+            for (uint32_t c = 0; c < at.off; ++c) first &= src[c] == ' ' || src[c] == '\t';
+            if (sh.es3 && !first) warn(at, "#version must be in the first line of the shader");
+        }
+        break;
+    }
+    if (sh.es3) ext[kExtTexRect] = 0;
+    if (!setup(out)) return false;
+    for (uint32_t i = 0; i < kNumExt; ++i) ext[i] |= vers[i];
     while (pos < raw.size()) {
         const Token& t = raw[pos];
         if (t.kind == T::kNewline) {
@@ -1457,6 +1636,14 @@ bool Pp::run(Vec<Token>& out) {
 
 } // namespace
 
+void pp_stats(uint32_t& count, size_t& bytes) {
+    usr::Session::outside([&] {
+        usr::Guard g(pp_lock);
+        count = static_cast<uint32_t>(pp_bases.size()), bytes = 0;
+        for (const PpBase* b : pp_bases) bytes += b->bytes;
+    });
+}
+
 uint32_t ext_id(const char* name) {
     for (uint32_t i = 0; i < kNumExt; ++i)
         if (str_eq(name, kExtNames[i])) return i;
@@ -1465,9 +1652,10 @@ uint32_t ext_id(const char* name) {
     return kNone;
 }
 
-bool preprocess(Shader& sh, const char* src, size_t len, Vec<Token>& out, Vec<uint32_t>& extensions) {
+bool preprocess(Shader& sh, const char* src, size_t len, Vec<Token>& out, Vec<uint32_t>& extensions, Vec<Token>& earlier) {
     extensions.resize(kNumExt);
     Pp pp(sh, src, len, extensions);
+    pp.earlier = &earlier;
     return pp.run(out);
 }
 
@@ -1477,6 +1665,7 @@ bool tokenize_plain(Shader& sh, const char* src, size_t len, Vec<Token>& out) {
     ext[kExtTess] = sh.stage == Stage::kTessCtrl || sh.stage == Stage::kTessEval; // 'patch'
     Pp pp(sh, src, len, ext);
     Lexer lx{sh, src, len};
+    pp.raw.reserve(len / 4), out.reserve(len / 4); // the built-in declarations: a token every 4 to 5 bytes
     if (!lx.run(pp.raw)) return false;
     pp.init_keywords();
     for (const Token& t : pp.raw)

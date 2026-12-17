@@ -642,7 +642,9 @@ A reset takes all queued work of an engine, also that of other clients. Each cli
   resets in this query only.
 - Work that makes progress without end is stopped, too: on Intel one request has 10 s (`intel-common/hang.h`).
   Until then the server may wait and answer nobody. It tells the kernel that it works (`kReplyWorking`), so programs beside it
-  wait for up to 30 s instead of 5 s and lose no frame. A driver does that in its blocking waits, on Intel in `HangWatch::look()`.
+  wait for up to 30 s instead of 5 s and lose no frame. A driver does that in its blocking waits, on Intel in `HangWatch::look()`,
+  on amd-gcn in `gcn_poll()` and on NVIDIA in `wait_working()` (`nv-common/wait.h`), each at least once a second of waiting;
+  every wait keeps its own limit.
 - After three guilty resets (`kMaxGuilty`) of all opens of a process the server refuses all its commands with `kErrReset`
   and reports `kResetGpuDown` to it: a new Vulkan device fails with `VK_ERROR_DEVICE_LOST`, a GL context with reset
   notification is lost. Each open reports only its own guilty resets. Closing the device does not help, the count stays
@@ -652,6 +654,20 @@ A reset takes all queued work of an engine, also that of other clients. Each cli
   fairly between processes; more counting does not solve it.
 - A command that the server only refuses loses nothing: libvk returns `VK_ERROR_UNKNOWN` for that call and the device
   lives on. What a driver cannot do has to show in the limits, features and format properties before.
+
+A driver that gives its ring or channel up (amd-gcn, nv-tesla, nv-fermi when a wait times out) calls `gpu_reset` with
+`ok` false and sets `FbDev::hw_lost` until it has a new ring. The device is lost, with no new error code:
+
+- The server answers `kErrReset` to pipe objects, shaders, draws, clears, copies, compute and the old 3D commands, also for
+  opens after the loss. It draws nothing in software: whether a driver has no pipe is a property of the driver from its
+  start (vintage cards, the boot framebuffer), so a driver keeps its pipe hooks when it loses the ring and the server asks
+  it for no work and no wait while `hw_lost` is set.
+- `kResetStatus` reports `kResetGpuDown` to every client. Freeing shaders, queries and buffers, `kResetStatus` and query
+  results go on; queries and fences end with `kPipeQueryLost` at once, also with `kPipeQueryWait`, so no client waits
+  forever. What is freed stays taken until there is a new ring, since the GPU may still use it.
+- The display is not the 3D engine: modesets, the console, dumb buffers and 2D commands go on with the CPU.
+- When the driver has a new ring it clears `hw_lost`. Opens from before stay refused and down (`DrmClientCtx::epoch`),
+  clients make new ones (a new VkDevice, a new GL context); the server releases what it held.
 
 Drivers take part with `FbDev::hw_work`, the request numbers of their engines, and call `FbDev::gpu_reset` after a reset
 (intel-gen6, intel-xe). `WorkLog` in `gpu/gpu-srv/work_log.h` keeps which client has work in which request. A driver
@@ -675,6 +691,15 @@ without them returns `QueryState::kLost` for a query; its clients then see "unkn
   `wide_*` and `tall_stencil` copy depth and stencil that take more than one surface of 16384 texels on Intel GPUs.
 - `gpu/core/util/test/run_tess.sh`: points and triangles of the software tessellator against Mesa's.
 - `gpu/gpu-srv/test/run_work_log.sh`: who is told what after a reset, when there is one, and who is refused.
+- `gpu/gpu-srv/test/run_lost.sh`: a driver that loses its ring mid-work, also withdrawing its hooks: what is refused,
+  what goes on, and opens before and after the new ring.
+- `srv_close` (not in the repository, `tmp/srv-close-test/build.sh`): `main.cc` on the nv-tesla simulator (G86, DMA
+  staging) closes a client that streams textures, draws and copies while the channel is held or lags behind. Checks that
+  VRAM, `hw_sys_take` ranges and shaders go only after the GPU ran their fence, that released ranges stay unwritten, that
+  the server unmaps the client's SHM at once while no page of it is reachable by the GPU, and that another client and the
+  channel go on. nv-tesla has no `hw_sys_take`: the harness hands out VRAM outside the server's heap in its place. The
+  simulator executes 2D, M2MF and clears, not draws, so pixels are checked through copies. nv-tesla has no `hw_rest`
+  either, so the server reaps retired memory and shaders with the next allocation or shader, not when it goes idle.
 - `gpu/gpu-srv/test/run_file.sh`: two opens of one process, forks that close first or last, handles of another open,
   guilty resets over two opens, the screen until the last open.
 - `vklost` (`user/vklost/main.cc`): an endless draw on real hardware with two other processes (`vklost busy` while

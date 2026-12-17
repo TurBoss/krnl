@@ -279,7 +279,7 @@ struct Pipeline {
 
 // Translated shader stages by SPIR-V, entry, stage and specialization; records are
 // {u64 key[2], u32 bytes, blob padded to 4 bytes}, the blob is the reflection and the IR wire format.
-constexpr uint8_t kCacheFormat = 4; // pipelineCacheUUID[11]: bumped when the record blob layout changes
+constexpr uint8_t kCacheFormat = 5; // pipelineCacheUUID[11]: bumped when the record blob layout changes
 struct PipelineCache {
     uint8_t uuid[VK_UUID_SIZE]{};
     Vec<uint8_t> data;
@@ -394,7 +394,7 @@ struct VkInstance_T {
     uintptr_t loader_magic = 0;
     vki::Conn conn;
     bool connected = false;
-    bool ext_surface = false, ext_display = false;
+    bool ext_surface = false, ext_display = false, ext_props2 = false, ext_groups = false;
     struct VkPhysicalDevice_T* phys = nullptr;
     vki::Display display;
     VkAllocationCallbacks alloc{};
@@ -499,6 +499,7 @@ void batch_end(VkDevice_T& d, Fence* fence); // the commands so far are a batch 
 // Completes the batches the GPU has finished. Reading results back takes an idle GPU: with wait also while later
 // batches run, else the batch stays pending until they have finished.
 void batches_poll(VkDevice_T& d, bool wait);
+void fence_abandon(VkDevice_T& d, Fence* f);
 void batches_release(VkDevice_T& d);
 uint32_t query_id(); // a new pipe query id
 void query_fetch(VkDevice_T& d, QueryPool& q, uint32_t index, bool wait);

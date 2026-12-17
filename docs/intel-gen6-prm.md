@@ -168,6 +168,19 @@ Kill Pixel prevents early writes of depth, not early rejection. For the stencil 
 In the other direction nothing guarantees the early test: the WM "will attempt to discard". `early_fragment_tests` may need
 a test in the shader or cannot be promised [inference].
 
+Measured on HD 3000 with a probe that offers stores, 1024 pixels with one store each, without `early_fragment_tests`:
+
+| Shader | Tests pass, or no colour mask | Depth test fails | Stencil test fails |
+|---|---|---|---|
+| plain, or with `discard` | 1024 | 0 | 0 |
+| writes its own depth | 1024 | 1024 | 0 |
+| OpenGL asks for | 1024 | 1024 | 1024 |
+
+So the driver has to do this once it offers stores (it does not today, `gfx_stores` is off on Gen6): write the interpolated depth if a
+depth test may fail. If a stencil test may fail, draw twice [inference]: first with the stores alone, without tests and without writes of
+colour, depth and stencil, then with the tests and without the stores. That is no way for shaders whose colour, depth or `discard`
+depends on what a store or an atomic operation returned, or on memory the draw itself writes.
+
 ## Compute through the media pipeline (V2P2)
 
 | Feature | Manual | Driver | Gap |

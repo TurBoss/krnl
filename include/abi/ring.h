@@ -152,6 +152,9 @@ enum AdviseOp : uint32_t {
     kAdvSync     = 3, // Flush dirty MAP_SHARED file-backed pages
 };
 
+// A read of length 0 on a disk writes out what blk-srv has cached of it; at this position (aux[1]) the drive does it with its own cache, too.
+constexpr uint64_t kBlkSyncDrive = 1ull << 62;
+
 enum SqeFlags : uint8_t {
     kSqeFlagShm       = 1u << 0, // Zero-copy read/write: aux[0] = shm_id, offset = byte offset
     kSqeFlagLink      = 1u << 1, // Linked SQE chain: retry on kErrAgain in-place, cancel rest on error

@@ -3771,11 +3771,11 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
                 if (in.sem == S::Sem::kVertexId) {
                     g.copy(R(g.io_reg(g.in_vr, i, 0)), R(vid));
                 } else {
-                    // VGPR_COMP_CNT = 3: INSTANCE_ID in v3 (LS: 2, in v2), plus base_instance
+                    // VGPR_COMP_CNT = 3: INSTANCE_ID in v3 (LS: 2, in v2)
                     out_meta.uses_instance_id = true;
                     if (iid == kNone) iid = g.fixed(Rc::kV, ls ? 2u : 3u);
                     hw_vgprs = ls ? 3u : 4u;
-                    g.valu(VOp::kAddI, R(g.io_reg(g.in_vr, i, 0)), R(g.r_base_inst), R(iid));
+                    g.copy(R(g.io_reg(g.in_vr, i, 0)), R(iid));
                 }
                 for (uint8_t c = 1; c < 4; ++c) g.copy(R(g.io_reg(g.in_vr, i, c)), H(kInl0));
                 continue;

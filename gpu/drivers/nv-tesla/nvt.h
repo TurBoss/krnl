@@ -130,7 +130,7 @@ struct Staging {
     uint32_t report_seq = 0; // last report sequence emitted
     // Per interval of scanout flips: pipe writes, BAR1 stores, staged writes and bytes, slot waits, PGRAPH idle waits
     struct Stats {
-        uint32_t flips, writes, bar1, staged, tex, tex_bar1, waits, idle_waits, grown, shrunk;
+        uint32_t flips, writes, bar1, staged, tex, waits, idle_waits, grown, shrunk;
         uint64_t staged_bytes;
     } stats{};
 };
@@ -170,8 +170,6 @@ struct Device : nv::Gpu {
     Staging stage;
     EngTrace trace;
     bool tiling = true; // new textures block-linear in their own storage ("set tiling", pipe_tex_size)
-    // small writes to idle block-linear levels as CPU stores in GOB order through BAR1 ("set tex_bar1"), UNVERIFIED
-    bool tex_bar1 = false;
 };
 
 inline Device& dev(FbDev* self) { return static_cast<Device&>(*reinterpret_cast<nv::Gpu*>(self)); }
@@ -211,6 +209,7 @@ bool fence_wait(Device& d, uint32_t seq, uint64_t timeout_ns = 2000 * kMsec);
 [[nodiscard]] bool fence_done(Device& d, uint32_t seq);
 [[nodiscard]] bool fence_poll(Device& d, uint32_t seq, uint64_t timeout_ns);
 uint32_t fence_reached(Device& d); // reference word of USERD, read now
+uint64_t chan_progress(Device& d); // GP_GET and reference word: changes while the channel advances
 bool hw_work(FbDev* self, uint32_t n, GpuWork& w);
 
 // gr.cc / grctx.cc

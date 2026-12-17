@@ -707,7 +707,8 @@ bool Ctx::setup_targets() {
     auto limit_layers = [&](const pipe::Surface& sf) {
         const uint64_t size = sf.mem.size < vram_size - sf.mem.vram ? sf.mem.size : vram_size - sf.mem.vram;
         uint32_t n = 1;
-        while (n < sf.layers && (uint64_t{n} + 1) * sf.layer_stride <= size) ++n;
+        const uint64_t last = uint64_t{sf.pitch} * sf.height; // a plane of one sample is shorter than the stride
+        while (n < sf.layers && n * sf.layer_stride + last <= size) ++n;
         layers = n < layers ? n : layers;
     };
     bool any = false;
@@ -857,6 +858,15 @@ bool Ctx::setup_link() {
         in.plane = nplanes_fs, nplanes_fs += 12;
     }
 
+    auto fs_dst = [&](const shader::Io& io, uint32_t (&dst)[4]) { // where the FS input linked to a distance starts
+        for (const FsIn& in : fins) {
+            if (in.kind != kFsVary && in.kind != kFsFlat) continue;
+            const shader::Io& fio = ip::input(fsp, in.reg);
+            if (fio.sem == io.sem && fio.index == io.index)
+                for (uint32_t c = 0; c < 4; ++c) dst[c] = in.off + c;
+        }
+        return dst[0] != kNone;
+    };
     // VS outputs: position, point size, linked varyings (front and back colors), clip distances.
     vouts.clear();
     for (uint32_t o = 0; o < vi.outputs; ++o) {
@@ -878,20 +888,15 @@ bool Ctx::setup_link() {
                 if (cull_mask >> g & 1) vc.dst[c] = cd_off + ncd + static_cast<uint32_t>(__builtin_popcount(cull_mask & ((1u << g) - 1)));
             }
             if (!vouts.push(vc)) return false;
-            // also read by the FS (linked like other varyings)
-            for (const FsIn& in : fins) {
-                if (in.kind != kFsVary && in.kind != kFsFlat) continue;
-                const shader::Io& fio = ip::input(fsp, in.reg);
-                if (fio.sem == io.sem && fio.index == io.index)
-                    for (uint32_t c = 0; c < 4; ++c) vo.dst[c] = in.off + c;
-            }
-            if (vo.dst[0] == kNone) continue;
+            if (!fs_dst(io, vo.dst)) continue;
         } else if (io.sem == Sem::kClipDist) {
             for (uint32_t c = 0; c < 4; ++c) {
                 const uint32_t g = 4u * io.index + c;
                 if (g < 32 && (s.rs.clip_mask >> g & 1))
                     vo.dst[c] = cd_off + static_cast<uint32_t>(__builtin_popcount(s.rs.clip_mask & ((1u << g) - 1)));
             }
+            VsOut vf{o, kOutAttr, {kNone, kNone, kNone, kNone}};
+            if (fs_dst(io, vf.dst) && !vouts.push(vf)) return false;
         } else {
             const bool back = io.sem == Sem::kBackColor;
             if (back && !(s.rs.flags & abi::kPipeRsTwoSide)) continue;

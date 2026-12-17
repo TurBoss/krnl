@@ -116,6 +116,8 @@ extern const uint8_t g_mod_acpi_srv_start[];
 extern const uint8_t g_mod_acpi_srv_end[];
 extern const uint8_t g_mod_acpi_button_drv_start[];
 extern const uint8_t g_mod_acpi_button_drv_end[];
+extern const uint8_t g_mod_acpi_battery_drv_start[];
+extern const uint8_t g_mod_acpi_battery_drv_end[];
 extern const uint8_t g_mod_cpu_power_drv_start[];
 extern const uint8_t g_mod_cpu_power_drv_end[];
 #endif
@@ -185,6 +187,7 @@ inline uint32_t fill_boot_modules(BootModule* mods) {
     add("amd-temp-drv", g_mod_amd_temp_drv_start, g_mod_amd_temp_drv_end);
     add("acpi-srv", g_mod_acpi_srv_start, g_mod_acpi_srv_end);
     add("acpi-button-drv", g_mod_acpi_button_drv_start, g_mod_acpi_button_drv_end);
+    add("acpi-battery-drv", g_mod_acpi_battery_drv_start, g_mod_acpi_battery_drv_end);
     add("cpu-power-drv", g_mod_cpu_power_drv_start, g_mod_cpu_power_drv_end);
 #endif
     return n;

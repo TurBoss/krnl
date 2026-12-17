@@ -7,12 +7,7 @@
 namespace gpu::shader {
 namespace {
 
-constexpr OpInfo kOps[] = {
-#define GPU_SHADER_OP_INFO(n, s, c) {#n, s, OpClass::c},
-    GPU_SHADER_OPS(GPU_SHADER_OP_INFO)
-#undef GPU_SHADER_OP_INFO
-};
-static_assert(sizeof(kOps) / sizeof(kOps[0]) == static_cast<size_t>(Op::kCount));
+static_assert(sizeof(kOpInfo) / sizeof(kOpInfo[0]) == static_cast<size_t>(Op::kCount));
 
 // Resource limits for untrusted modules
 // Temps and immediates follow what the code can address (wire indices are 32 bits): 8 temp operands and 3
@@ -52,7 +47,7 @@ bool sem_ok(Stage st, bool out, Sem s) {
         return s == Sem::kGeneric || s == Sem::kColor || s == Sem::kTexCoord || s == Sem::kFog || s == Sem::kPrimitiveId ||
                s == Sem::kFragCoord || s == Sem::kFrontFace || s == Sem::kPointCoord || s == Sem::kLayer ||
                s == Sem::kSampleId || s == Sem::kSamplePos || s == Sem::kSampleMask || s == Sem::kViewport ||
-               s == Sem::kCullDist || s == Sem::kHelper;
+               s == Sem::kClipDist || s == Sem::kCullDist || s == Sem::kHelper;
     return s == Sem::kColor || s == Sem::kDepth || s == Sem::kColor1 || s == Sem::kSampleMask;
 }
 
@@ -232,7 +227,6 @@ void put_reg(Out& o, File f, uint16_t buf, uint32_t idx, uint32_t rel, uint8_t r
 
 } // namespace
 
-const OpInfo& op_info(Op op) { return kOps[static_cast<uint8_t>(op) < static_cast<uint8_t>(Op::kCount) ? static_cast<uint8_t>(op) : 0]; }
 
 uint32_t Module::input(Sem sem, uint8_t index, Interp in, uint8_t mask) {
     for (uint32_t i = 0; i < inputs.size(); ++i)
@@ -467,20 +461,10 @@ struct Lower {
     // a + (b - a) w
     uint32_t lerp(uint8_t mask, const Src& a, const Src& b, const Src& w) { return op3(Op::kMad, mask, rsrc(op2(Op::kAdd, mask, b, neg(a))), w, a); }
 
-    // Seamless cube filtering when vec4 1 .y of the unit's parameters is set, else the instruction itself: the
-    // footprint texels are fetched on unit su (the faces as 2D array layers) where the direction through their
-    // centre points, so those past a face edge come from the adjacent face (Vulkan "Cube Map Edge Handling")
-    void seamless(const Inst& i, uint16_t binding, uint8_t su) {
-        const bool sh = i.target == TexTarget::kShadowCube;
-        const uint32_t pu = i.unit * kLodqVec4sPerUnit;
-        const Src p0 = csrc(binding, pu), p1 = csrc(binding, pu + 1), p2 = csrc(binding, pu + 2);
-        auto pc = [](const Src& p, uint8_t c) { return swizzled(p, swz_rep(c)); };
-        const uint32_t res = m.temp(), c = op1(Op::kMov, kMaskAll, i.src[0]);
-        m.emit(Op::kIf, {}, pc(p1, 1));
-        uint32_t sa, ta, mv, isx;
-        const uint32_t st = cube_face(rsrc(c), sa, ta, &mv, &isx);
-        // LOD from texel space derivatives of (s, t) on the face: implicit ones by the quotient rule,
-        // ds = (dsc - (sc / ma) dma) / (2 ma), explicit ones as differences s(d + dx) - s(d) (as sw_tex)
+    // LOD of cube direction c (st, sa, ta, mv from cube_face) before sampler bias and clamps, from texel space
+    // derivatives of (s, t) on c's face: implicit ones by the quotient rule, ds = (dsc - (sc / ma) dma) / (2 ma),
+    // explicit ones as differences s(d + dx) - s(d) (as sw_tex)
+    uint32_t cube_lod(const Inst& i, uint32_t c, uint32_t st, uint32_t sa, uint32_t ta, uint32_t mv) {
         uint32_t lam;
         if (i.op == Op::kTxl) {
             lam = op1(Op::kMov, 1, x(i.src[1]));
@@ -516,12 +500,25 @@ struct Lower {
             m.emit(Op::kMul, rdst(lam, 1), rx(lam), cf(1));
             if (i.op == Op::kTxb) m.emit(Op::kAdd, rdst(lam, 1), rx(lam), x(i.src[1]));
         }
+        return lam;
+    }
+
+    // Seamless cube filtering when vec4 1 .y of the unit's parameters is set, else the instruction itself: the
+    // footprint texels are fetched on unit su (the faces as 2D array layers) where the direction through their
+    // centre points, so those past a face edge come from the adjacent face (Vulkan "Cube Map Edge Handling")
+    void seamless(const Inst& i, uint16_t binding, uint8_t su) {
+        const bool sh = i.target == TexTarget::kShadowCube;
+        const uint32_t pu = i.unit * kLodqVec4sPerUnit;
+        const Src p0 = csrc(binding, pu), p1 = csrc(binding, pu + 1), p2 = csrc(binding, pu + 2);
+        auto pc = [](const Src& p, uint8_t c) { return swizzled(p, swz_rep(c)); };
+        const uint32_t res = m.temp(), c = op1(Op::kMov, kMaskAll, i.src[0]);
+        m.emit(Op::kIf, {}, pc(p1, 1));
+        uint32_t sa, ta, mv, isx;
+        const uint32_t st = cube_face(rsrc(c), sa, ta, &mv, &isx);
+        const uint32_t lam = cube_lod(i, c, st, sa, ta, mv);
         const uint32_t lm = op2(Op::kMin, 1, rx(op2(Op::kMax, 1, rx(op2(Op::kAdd, 1, rx(lam), pc(p0, 1))), pc(p0, 2))), pc(p0, 3));
-        // Minification past 0.5 for a linear magnification with nearest minification and mipmaps, else past 0
         const Src mode = pc(p0, 0), last = pc(p1, 0), magl = pc(p1, 2), minl = pc(p1, 3);
-        const uint32_t ml = op3(Op::kMad, 1, neg(magl), minl, magl);
-        const uint32_t cthr = op3(Op::kSel, 1, rx(op2(Op::kSgt, 1, mode, cf(0))), rx(op2(Op::kMul, 1, rx(ml), cf(1))), cf(0));
-        const uint32_t minify = op2(Op::kSgt, 1, rx(lm), rx(cthr));
+        const uint32_t minify = op2(Op::kSgt, 1, rx(lm), cf(0));
         const uint32_t lin = op3(Op::kSel, 1, rx(minify), minl, magl);
         // Levels as sw_tex sample_lane: nearest ceil(lm + 0.5) - 1, linear floor(lm) and the next with the fraction
         const uint32_t dn = op3(Op::kSel, 1, rx(op2(Op::kSle, 1, rx(lm), cf(1))), cf(0),
@@ -613,6 +610,11 @@ struct Lower {
         Inst o = i;
         o.dst = rdst(res);
         o.src[0] = rsrc(c);
+        if (i.op == Op::kTxd && !sh) { // quad neighbours at c + d may lie on other faces: the GL lod on c's face
+            uint32_t sa2, ta2, mv2;
+            const uint32_t st2 = cube_face(rsrc(c), sa2, ta2, &mv2);
+            o.op = Op::kTxl, o.src[1] = rx(cube_lod(i, c, st2, sa2, ta2, mv2)), o.src[2] = {};
+        }
         m.code.push(o);
         m.emit(Op::kEndIf);
         m.emit(Op::kMov, i.dst, rsrc(res));
@@ -669,7 +671,7 @@ bool lower_gather_lodq(const Module& in, const uint8_t* gather_unit, uint16_t lo
             units = i.unit + 1u > units ? i.unit + 1u : units;
             continue;
         }
-        if (i.op == Op::kTg4) {
+        if (i.op == Op::kTg4 && gather_unit) {
             const TexRet ret = [&] {
                 for (const Sampler& sp : in.samplers)
                     if (sp.unit == i.unit) return sp.ret;
@@ -678,7 +680,7 @@ bool lower_gather_lodq(const Module& in, const uint8_t* gather_unit, uint16_t lo
             out.sampler(gather_unit[i.unit], i.target, ret);
             l.gather(i);
         }
-        else if (i.op == Op::kLodq && lod_binding != kKeepLodq) l.lodq(i, lod_binding), units = i.unit + 1u > units ? i.unit + 1u : units;
+        else if (i.op == Op::kLodq && lod_binding != kKeepLodq && gather_unit) l.lodq(i, lod_binding), units = i.unit + 1u > units ? i.unit + 1u : units;
         else out.code.push(i);
     }
     if (units) out.cbuf(lod_binding, units * kLodqVec4sPerUnit);

@@ -1170,7 +1170,9 @@ struct Ext2Fs {
             })) ok = false;
         if (!g_use_mem_disk) {
             abi::Sqe sync = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(blk_fd), 0, 0, 0, 302);
-            sync.aux[1] = 0;
+            sync.flags = abi::kSqeFlagShm;
+            sync.aux[0] = shm_id;
+            sync.aux[1] = abi::kBlkSyncDrive;
             if (usr::call_service(*ring, sync) < 0) ok = false;
         }
         return ok;

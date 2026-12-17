@@ -152,6 +152,19 @@ inline uint32_t tic2_srgb(PipeFmt f) { return P::fmt_info(f).srgb ? 0x400u : 0u;
 // X32_S8X24_UINT: G8R24 and R32_B24G8 sizes reading G)
 inline constexpr uint8_t kSwzStencil = 0x80;
 
+// TIC word 0 of a format entry under a view swizzle
+inline uint32_t tic_format(const TexFmt& f, const uint8_t* swizzle) {
+    const uint32_t tg = f.zeta ? 4u : f.type;
+    uint32_t w = f.size | uint32_t{f.type} << 6 | tg << 9 | tg << 12 | tg << 15;
+    const uint32_t one = f.type == kSi || f.type == kUi ? kOneInt : kOneFloat;
+    for (uint32_t k = 0; k < 4; ++k) {
+        const uint8_t s = swizzle[k];
+        const uint32_t src = s <= abi::kPipeSwzA ? f.src[s] : s == abi::kPipeSwz0 ? 0u : one;
+        w |= src << (18 + 3 * k);
+    }
+    return w;
+}
+
 // TIC word 0: format, component types (depth formats read as FLOAT) and the texture swizzle.
 inline uint32_t tic_format(const P::Texture& t) {
     if (t.swizzle[0] == kSwzStencil)
@@ -166,16 +179,7 @@ inline uint32_t tic_format(const P::Texture& t) {
         }
         return w;
     }
-    const TexFmt& f = tex_fmt(t.fmt);
-    const uint32_t tg = f.zeta ? 4u : f.type;
-    uint32_t w = f.size | uint32_t{f.type} << 6 | tg << 9 | tg << 12 | tg << 15;
-    const uint32_t one = f.type == kSi || f.type == kUi ? kOneInt : kOneFloat;
-    for (uint32_t k = 0; k < 4; ++k) {
-        const uint8_t s = t.swizzle[k];
-        const uint32_t src = s <= abi::kPipeSwzA ? f.src[s] : s == abi::kPipeSwz0 ? 0u : one;
-        w |= src << (18 + 3 * k);
-    }
-    return w;
+    return tic_format(tex_fmt(t.fmt), t.swizzle);
 }
 
 // Vertex attribute FORMAT size code and TYPE (UNORM 2, SNORM 1, UINT 4, SINT 3, FLOAT 7, USCALED 5, SSCALED 6).

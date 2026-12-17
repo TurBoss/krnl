@@ -316,6 +316,10 @@ test_arch() {
             echo "FAIL (${arch}): libctest found no /ext2"
             exit 1
         fi
+        if ! grep -q '\[sh\] sync OK' <<<"${sh_out}"; then
+            echo "FAIL (${arch}): sync reports an error"
+            exit 1
+        fi
         if ! grep -Eq '\[sh\] pci_bus OK \(devs=[1-9][0-9]* bound=[1-9][0-9]*' <<<"${out}"; then
             echo "FAIL (${arch}): expected >= 1 enumerated & bound PCI device via devmgr"
             exit 1
@@ -635,6 +639,13 @@ else
     build/test-acpi build/test-acpi.aml
     rm -f build/test-acpi build/test-acpi.aml build/test-acpi.log
 fi
+
+echo "=== Battery values and the SMBus of the embedded controller (host) ==="
+g++ -std=c++20 -g -O1 -Wall -Wextra -Wno-missing-field-initializers -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+    -Iinclude -Iuser -Ii2c -I. -o build/test-battery scripts/test-battery.cc i2c/busses/ec_smbus.cc i2c/core/core.cc \
+    acpi/drivers/battery/battery.cc acpi/core/ec.cc
+build/test-battery
+rm -f build/test-battery
 echo "PASS (hid-report)"
 
 # The emulated adapters and input devices need a QEMU with usb-redir (QEMU_REDIR, i386 or x86_64)

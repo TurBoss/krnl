@@ -434,6 +434,7 @@ struct Draw {
     uint32_t first = 0, count = 0, instances = 1, base_instance = 0;
     int32_t base_vertex = 0;
     uint32_t min_index = 0, max_index = 0xffffffffu; // indexed: index values used, as glDrawRangeElements
+    bool supported = false; // FbDev::pipe_draw_supported accepted this draw with the same, unchanged state just before
 };
 
 // Primitives after the last vertex stage, and those written to the stream buffers, of every vertex stream
