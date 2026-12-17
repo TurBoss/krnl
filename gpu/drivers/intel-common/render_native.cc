@@ -23,7 +23,6 @@ constexpr uint32_t kMaxBulk = 2u << 20;
 
 uint32_t align(uint32_t v, uint32_t a) { return (v + a - 1) / a * a; }
 
-uint64_t hiz_start(uint64_t bytes) { return (bytes + 4095) & ~uint64_t{4095}; }
 bool is_color(const P::Texture& t) { return P::fmt_info(t.fmt).kind != P::kDepth; }
 uint32_t block(const P::Texture& t) { return P::fmt_info(t.fmt).compressed ? 4 : 1; }
 
@@ -211,6 +210,7 @@ P::Texture native_texture(const P::Surface& s) {
     P::Texture t;
     t.fmt = s.fmt, t.mem = s.mem, t.driver_layout = !s.driver_zs, t.driver_zs = s.driver_zs;
     t.width = s.width, t.height = s.height;
+    if (s.samples > 1) return t.samples = s.samples, t.depth = s.depth, t;
     if (!s.driver_zs) t.target = s.target, t.width = s.tex_width, t.height = s.tex_height, t.depth = s.depth, t.levels = s.levels;
     return t;
 }
@@ -240,8 +240,10 @@ uint64_t native_size(const Device& d, const P::Texture& t) {
 
 bool native_hiz(const Device& d, const P::Texture& t, uint32_t level, HwSurf& s) {
     Plane p[2];
-    const uint32_t n = is_native(t) && !is_color(t) && !hw_caps(d).zs_combined ? planes(d, t, p) : 0;
-    const uint64_t bytes = n ? hiz_size(d, t) : 0, start = bytes ? hiz_start(p[n - 1].start + p[n - 1].y.bytes) : 0;
+    if (is_color(t) || hw_caps(d).zs_combined) return false;
+    const uint32_t n = is_native(t) ? planes(d, t, p) : 0;
+    const uint64_t end = t.samples > 1 ? ms_plane_bytes(d, t) : n ? p[n - 1].start + p[n - 1].y.bytes : 0;
+    const uint64_t bytes = end ? hiz_size(d, t) : 0, start = hiz_start(end);
     if (!bytes || t.mem.size < start + bytes || !hiz_place(d, t, level, s.hiz)) return false;
     s.hiz.addr += pool_gtt(d) + t.mem.vram + start;
     return true;
