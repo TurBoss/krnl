@@ -21,17 +21,23 @@ namespace fb::nvf {
 //  - IR sampler unit u uses TIC index and TSC index unit_map[u] (u without a map).
 //  - Varyings by semantic: sm20_attr_addr(). FP colour output n goes to render target n.
 //  - Compute: code has no SPH (CP_START_ID at the first instruction, as Mesa nvc0), shared_bytes of s[] per
-//    block, block size = Module::local_size. Storage buffer b reads c[0][kSm20BufInfo + 16 b]: u64 address,
-//    u32 bytes accessible (the size rounded down to whole dwords); accesses outside are dropped, loads give 0.
-//    Image k (the k-th IR unit of Sm20Program::img_units) is image slot k (COMPUTE IMAGE(k)): the bound level,
-//    block-linear, with width in texels, the rt format and tile mode of the level (Z tiling masked off); a level
-//    with a 3D layout is bound as the 2D surface of its z blocks side by side (Mesa nvc0_validate_suf), arrays
-//    and cubes from their first layer. c[0][kSm20ImgInfo + 32 k] holds u32 words: width, height, layers (3D:
-//    depth), layer stride >> 8, first z (2D slice of a 3D level), log2 slices per block, rows of the level
-//    aligned to its block height. Texels convert per Sm20Options::images; accesses outside the level are
-//    dropped in the shader (loads give 0, the components the format lacks 0 and alpha 1, atomics 0).
+//    block, block size = Module::local_size.
+//  - Every stage: storage buffer b reads c[0][kSm20BufInfo + 16 b]: u64 address, u32 bytes accessible (the size
+//    rounded down to whole dwords); accesses outside are dropped, loads give 0.
+//  - Images: image k is the k-th IR unit of Sm20Program::img_units, the bound level in its block-linear layout
+//    (VM view), with c[0][kSm20ImgInfo + 64 k] holding u32 words: 0 width, 1 height, 2 layers (3D: depth),
+//    3 layer stride >> 8, 4 first z (2D slice of a 3D level), 5 tz (log2 slices per block), 6 rows of the level
+//    aligned to its block height, 7 ty (log2 GOB rows per block), 8/9 address of the level and first layer,
+//    10 bytes per block row, 11 bytes per layer (3D: per row of z blocks), 12 9 + ty, 13 9 + ty + tz.
+//    Without Sm20Options::img_global image k is surface slot k (IMAGE(k)) with width in texels, the rt format and
+//    tile mode of the level (Z tiling masked off); a level with a 3D layout is bound as the 2D surface of its z
+//    blocks side by side (Mesa nvc0_validate_suf), arrays and cubes from their first layer. With img_global the
+//    shader addresses the texels itself from words 7..13 and converts both ways. Texels convert per
+//    Sm20Options::images; accesses outside the level are dropped in the shader (loads give 0, the components the
+//    format lacks 0 and alpha 1, atomics 0).
 inline constexpr uint32_t kSm20BufInfo = 0x20, kSm20MaxBufs = 16; // after the 0x20 bytes above, up to 0x120
-inline constexpr uint32_t kSm20ImgInfo = 0x120, kSm20ImgInfoStride = 0x20, kSm20MaxImages = 8; // up to 0x220
+inline constexpr uint32_t kSm20ImgInfo = 0x120, kSm20ImgInfoStride = 0x40, kSm20MaxImages = 8; // up to 0x320
+inline constexpr uint32_t kSm20AuxBytes = kSm20ImgInfo + kSm20ImgInfoStride * kSm20MaxImages;
 // l[] per thread: Mesa nvc0_screen_resize_tls_area refuses (l[] * 32 + call stack) per warp of 1 MiB or more
 inline constexpr uint32_t kSm20LocalMax = (0x100000 - 0x200) / 32 & ~0xfu;
 
@@ -49,7 +55,8 @@ struct Sm20Options {
     bool flatshade = false;          // smooth FP kColor inputs use flat interpolation (glShadeModel)
     bool color0_broadcast = false;   // SPH writes colour 0 to all render targets (gl_FragColor)
     const uint8_t* unit_map = nullptr; // IR sampler unit -> TIC / TSC index (32 entries), nullptr: the same
-    const Sm20Image* images = nullptr; // CS: per IR image unit (32 entries)
+    const Sm20Image* images = nullptr; // per IR image unit (32 entries), needed by modules with images
+    bool img_global = false;           // images through global memory instead of the surface slots
 };
 
 struct Sm20Program {
@@ -64,12 +71,14 @@ struct Sm20Program {
     bool kills = false;        // FP: discard (SPH kill flag set)
     bool dual_source = false;  // FP: writes the second colour, in the registers of render target 1
     bool writes_depth = false; // FP: depth output (SPH flag set; deactivate ZCULL as Mesa does)
-    bool early_depth = false;  // FP: module allows early fragment tests (no discard / depth write)
+    bool early_depth = false;  // FP: tests before the shader (API_MANDATED_EARLY_Z), its depth output dropped
     bool point_size = false;   // VP: writes point size
     bool vertex_id = false, instance_id = false; // VP: system value inputs
     uint32_t shared_bytes = 0; // CP: s[] per block
-    uint32_t sbuf_mask = 0;    // CP: storage buffer bindings accessed (buffer info in c[0])
-    uint32_t img_units = 0;    // CP: IR image units accessed, at most kSm20MaxImages
+    uint32_t sbuf_mask = 0;    // storage buffer bindings accessed (buffer info in c[0])
+    uint32_t img_units = 0;    // IR image units accessed, at most kSm20MaxImages
+    bool mem_access = false;   // storage buffer or image access (SPH DoesLoadOrStore)
+    bool stores = false;       // storage buffer or image stores and atomics (SPH DoesGlobalStore)
     bool barriers = false;     // CP: BAR.SYNC
     uint32_t insns = 0;        // instructions
     uint32_t spills = 0;       // spilled values

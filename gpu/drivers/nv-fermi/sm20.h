@@ -318,6 +318,12 @@ enum class TexHwDim : uint8_t { k1d = 0, k1dArray = 1, k2d = 2, k2dArray = 3, k3
     const Insn i = cvt_base(0x04, d, s);
     return i == kBadInsn ? i : (i & ~f(3, 23)) | f(1, 23);
 }
+// F2F.F16.F32 into the low half of d (emitCVT destination size 1 << 20), rounded per r
+[[nodiscard]] constexpr Insn f2f_to_half(Reg d, Reg s, Rnd r = Rnd::kN) {
+    using namespace sm20;
+    const Insn i = cvt_base(0x04, d, s, 2);
+    return i == kBadInsn ? i : i | f(uint8_t(r), 49);
+}
 [[nodiscard]] constexpr Insn i2f(Reg d, const Src& s, bool sgn, Rnd r = Rnd::kN) {
     using namespace sm20;
     if (s.kind == Src::Kind::kImm) return kBadInsn;
