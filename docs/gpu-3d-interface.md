@@ -17,7 +17,12 @@ libGL, Vulkan --> pipe commands --> gpu-srv --> cards with shaders:    driver
 extensions whose features the card reports, and no GLSL. The caps have masks for it: texture environment modes, blend
 factors and equations, stencil operations, wrap modes and `kPipeFixed*` flags; formats are in `DrmOp::kFormatCaps`.
 A client gets this level only when it asks with `kPipeCapsFixed` in `DrmOp::kPipeCaps`. For all others such a card has
-the software pipe, as before.
+`PipeLevel::kNone`, and gpu-srv refuses their pipe commands.
+
+**Rule: a fixed-function card offers what its hardware does, and nothing else.** No GLSL, no ARB programs, no Vulkan device
+(`vkEnumeratePhysicalDevices` finds none), and no higher GL version or extension that the CPU would have to draw. A driver
+reports only modes its hardware has, and libGL gets the version and the extensions from these caps. The software pipe is for
+displays without a 3D engine.
 
 What the hardware lacks is not drawn by a software rasterizer. The CPU only does the small things programs rely on:
 vertex work, texture format conversion, mipmap reduction. A mode outside the caps uses the closest one of the hardware
@@ -430,6 +435,18 @@ each; GL_BLEND and some interpolations take both. The G200 has one unit with fix
 where its microcode is loaded, otherwise through the trapezoid registers with corners on whole pixels, without fog, a
 second texture, or stencil. Colour and depth buffer need the same pitch, a multiple of 32 pixels.
 
+Runs on a PCI G450 in a K6-III (glsuite, glbench, Quake), the other cards only on the model in `test/emu.h`. What this card showed:
+
+- A submission is complete when DWGSYNC has its number, the primary DMA is at its end and the engine is not busy. The number and
+  the soft trap interrupt come when the list was read, the engine may draw for milliseconds after that.
+- Different values written to DWGSYNC right after each other are mixed. To wait inside a list, the present value is written twice.
+- SRCORG and DSTORG take bus addresses (bit 0). They have to be at multiples of 64 bytes: the card ignores bit 5, which the G200
+  manual allows, and takes the pixels 32 bytes before.
+- The pixel format with stencil has the stencil value in the low byte, `kZ24UnormS8Uint` in the high one.
+
+Uploads and reads of more than 1 KiB are such copies, through the buffer of the vertices. The kernel gives out 256 KiB in one
+piece, which holds registers, microcode, vertices and these copies.
+
 ## Radeon R100, RV100, RV200
 
 `state.h` makes register values of the state, `driver.cc` sends them and the vertices, through the ring where the command
@@ -492,7 +509,7 @@ The sizes are estimates from nv-tesla and amd-gcn (compilers of 2700 and 3300 li
 ## Steps
 
 1. [x] State commands, caps, T&L layer with host tests against the software pipe
-2. [x] matrox-mga, host-tested only, without the old hooks
+2. [x] matrox-mga, without the old hooks
 3. [x] libGL sends the fixed-function state. Its CPU vertex path and the second copy of textures are left for the devices
    of steps 4 and 5, see the table in libGL above
 4. [ ] The other drivers: ati-radeon and intel-i915 done, host-tested only; amd-r300, amd-r600 and intel-i965 need a compiler
@@ -526,6 +543,12 @@ Typed textures and depth buffers have their own hooks (`pipe_tex_size`, `pipe_zs
 `pipe_tex_copy` copies between such an image and a buffer on the GPU; without it, or where it returns false, the texels go
 through the CPU. A driver that also takes linear textures sets `FbDev::linear_tex` and gets the setting `tile_tex`, which
 starts on. Like the others it decides about new textures only.
+
+Textures the driver does not lay out itself are in the gpu::pipe linear layout (`linear_offset`, `linear_pitch`,
+`linear_level_bytes` in core/pipe.cc, the one place that decides it). `FbDev::pipe_tex_row_align` pads the rows of every
+level of the textures gpu-srv allocates to that multiple (`Texture::row_align`), for hardware that reads linear rows only at
+its own pitch; uploads, copies, reads and software rendering follow it. Clients never see it: buffer copies keep the
+client's row length, and Vulkan's linear images live in client memory, tight, as `vkGetImageSubresourceLayout` reports.
 
 | Hook | Purpose |
 |---|---|

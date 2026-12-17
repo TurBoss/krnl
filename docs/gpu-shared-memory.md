@@ -46,7 +46,7 @@ Memory that the program and the GPU both use, with no copy, or with one copy tha
 | amd-r600, amd-r300 | PCIe GART (only known from Linux, `r600.c`, `r300.c`) | no code | 1, 2 to check |
 | ati-radeon | PCI GART, 32-bit addresses (only known from Linux, `RADEON_AIC_*` in `r100.c`) | no code | 1, 2 to check |
 | intel-i915, intel-i965 | GTT; all their memory is system memory, 32 and 36-bit addresses | own pages only | 1, 2 |
-| matrox-mga | no page table: bus master with physical addresses; `TEXORG` can name system memory | command DMA only | 1, in contiguous pieces |
+| matrox-mga | no page table: bus master with physical addresses; `TEXORG` can name system memory | commands, vertices, uploads and reads by staging | 1, in contiguous pieces |
 | virtio-gpu | page lists (`RESOURCE_ATTACH_BACKING`), the host copies | own window | 1 |
 | no GPU (boot-fb, bochs) | the CPU draws | reads shared memory | 2 without any copy |
 

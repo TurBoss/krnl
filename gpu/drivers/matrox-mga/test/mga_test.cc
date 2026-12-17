@@ -62,8 +62,10 @@ void open_card(CardKind k) {
     m.base.width = kW, m.base.height = kH, m.base.pitch = kW * 4, m.cur_pitch_px = kW;
     m.base.mode_missing = on_missing;
     m.dma_va = reinterpret_cast<uintptr_t>(g_dma), m.dma_pa = g_emu.dma_pa, m.dma_enabled = k != kTrapMmio;
-    // the small of the two layouts, to see the slots change
-    m.dma_slot_bytes = 8192, m.warp_ucode_off = 16384, m.warp_vtx_off = 24576, m.warp_vtx_slot_bytes = 20480;
+    // the smallest layout, to see the buffers start again
+    m.prim_bytes = 16384, m.warp_ucode_off = 16384, m.vtx_off = 24576, m.vtx_bytes = 40960;
+    if (m.dma_enabled) fb::mga_dma_begin(&m);
+    check(m.sync_reg == (k == kG400), "%s: DWGSYNC", kName[k]);
     if (k == kG400 || k == kG200) { // microcode of real sizes whose first byte is its number
         std::vector<uint8_t> fw;
         for (uint32_t i = 0; i < (k == kG400 ? 16u : 8u); ++i) {
@@ -95,6 +97,23 @@ void test_firmware() {
         bool ok = fb::mga_install_warp(&m, fw.data(), fw.size());
         for (int i = 0; i < 6; ++i) ok &= (m.warp_pipe_pa[i] != 0) == (k == kG400 || !(i & 1)) && !(m.warp_pipe_pa[i] & 255);
         check(ok, "microcode pipes of %s", kName[k]);
+    }
+}
+
+// Submissions of a single register each: the buffer has to start again before it reaches the microcode
+void test_small_submissions() {
+    for (const CardKind k : {kG400, kG200}) {
+        open_card(k);
+        fb::MgaDev& m = g_mga;
+        const std::vector<uint8_t> before(g_dma + m.warp_ucode_off, g_dma + m.vtx_off);
+        uint32_t most = 0;
+        for (uint32_t i = 0; i < 2000; ++i) {
+            fb::mga_emit(&m, fb::kMgaFCol, i);
+            fb::mga_dma_kick(&m);
+            most = std::max(most, m.prim_tail);
+        }
+        check(most <= m.prim_bytes, "%s: registers up to %u of %u bytes", kName[k], most, m.prim_bytes);
+        check(std::equal(before.begin(), before.end(), g_dma + m.warp_ucode_off), "%s: microcode overwritten", kName[k]);
     }
 }
 
@@ -270,11 +289,19 @@ P::Texture make_texture(uint32_t w, uint32_t h, PipeFmt fmt, uint32_t levels, ui
             }
         // in pieces, as glTexSubImage2D does
         const uint32_t cut = lh > 1 ? 1 + rnd(lh - 1) : lh;
+        if (g_mga.dma_enabled && rnd(2)) g_mga.vtx_tail |= 32; // as after an odd number of triangles
         bool ok = fb::mga_pipe_tex_write(&g_mga.base, t, l, 0, 0, 0, lw, cut, px.data());
         if (cut < lh) ok &= fb::mga_pipe_tex_write(&g_mga.base, t, l, 0, 0, cut, lw, lh - cut, &px[size_t{cut} * lw * n]);
         std::vector<uint8_t> back(px.size());
         ok &= fb::mga_pipe_tex_read(&g_mga.base, t, l, 0, 0, 0, lw, lh, back.data());
         card_tex_write(nullptr, t, l, 0, 0, 0, lw, lh, px.data());
+        if (n == 4 && !(lw & 31) && lw * lh > 256 && g_mga.dma_enabled && !fb::mga_is_storm(&g_mga)) { // glReadPixels and glGetTexImage
+            const uint32_t x = rnd(lw - 16), y = rnd(lh / 2), rw = lw - x, rh = lh - y;
+            std::vector<uint32_t> got(rw * rh);
+            bool same = rw * rh <= 256 || fb::mga_hw_read_rect(&g_mga.base, t.mem.vram, fb::level_offset(t, l), lw * 4, x, y, rw, rh, got.data());
+            for (uint32_t r = 0; same && rw * rh > 256 && r < rh; ++r) same = !memcmp(&got[r * rw], &px[((y + r) * lw + x) * 4], rw * 4);
+            check(same, "rectangle %u,%u %ux%u of level %u", x, y, rw, rh, l);
+        }
         check(ok && back == px, "texture %ux%u format %u level %u read back", w, h, static_cast<uint32_t>(fmt), l);
     }
     return t;
@@ -328,6 +355,10 @@ uint32_t pixel(const uint8_t* base, const P::Surface& s, uint32_t x, uint32_t y)
     memcpy(&v, base + s.mem.vram + y * s.pitch + size_t{x} * n, n);
     return v;
 }
+uint32_t card_pixel(const P::Surface& s, uint32_t x, uint32_t y) { // depth and stencil where the software has them
+    const uint32_t v = pixel(g_emu.vram.data(), s, x, y);
+    return s.fmt == PipeFmt::kZ24UnormS8Uint ? v >> 8 | v << 24 : v;
+}
 uint32_t distance(PipeFmt f, uint32_t a, uint32_t b) { // largest difference of a component in 255ths
     uint32_t d = 0;
     auto part = [&](int shift, int bits) {
@@ -366,7 +397,7 @@ uint64_t desktop() {
     return h;
 }
 
-// A copy in one surface, overlapping or not, or to another one: every byte of the card's memory
+// A copy in one surface, overlapping or not, or to another one, also upside down: every byte of the card's memory
 void test_blit(const P::Surface& from) {
     P::Surface to = from;
     if (rnd(2)) to.mem.vram = 8 << 20;
@@ -376,9 +407,10 @@ void test_blit(const P::Surface& from) {
     if (rnd(2)) dr.x = std::min(sr.x + rnd(8), kW - w), dr.y = std::min(sr.y + rnd(3), kH - h);
     for (uint32_t i = 0; i < kW * kH * n; ++i) g_emu.vram[from.mem.vram + i] = static_cast<uint8_t>(rnd(256));
     std::vector<uint8_t> want = g_emu.vram;
+    const bool flip = to.mem.vram != from.mem.vram && rnd(2);
     for (uint32_t y = 0; y < h; ++y)
-        memcpy(&want[to.mem.vram + (dr.y + y) * to.pitch + dr.x * n], &g_emu.vram[from.mem.vram + (sr.y + y) * from.pitch + sr.x * n], w * n);
-    const bool ok = fb::mga_pipe_blit(&g_mga.base, to, dr, from, sr, abi::PipeFilter::kNearest, false, false);
+        memcpy(&want[to.mem.vram + (dr.y + (flip ? h - 1 - y : y)) * to.pitch + dr.x * n], &g_emu.vram[from.mem.vram + (sr.y + y) * from.pitch + sr.x * n], w * n);
+    const bool ok = fb::mga_pipe_blit(&g_mga.base, to, dr, from, sr, abi::PipeFilter::kNearest, false, flip);
     fb::mga_wait_idle(&g_mga.base);
     check(ok && want == g_emu.vram, "%s: blit of %ux%u from %u,%u to %u,%u", g_where.c_str(), w, h, sr.x, sr.y, dr.x, dr.y);
 }
@@ -570,7 +602,7 @@ void test_pictures(CardKind kind, uint32_t rounds) {
             for (uint32_t x = 0; x < kW; ++x) {
                 const P::Surface &col = st->color[0], &z = st->zs;
                 const uint32_t a = pixel(g_emu.vram.data(), col, x, y), r = pixel(ref_bytes(), col, x, y);
-                const uint32_t za = pixel(g_emu.vram.data(), z, x, y), zr = pixel(ref_bytes(), z, x, y);
+                const uint32_t za = card_pixel(z, x, y), zr = pixel(ref_bytes(), z, x, y);
                 drawn += r != pixel(ref_bytes(), col, 0, 0) || zr != pixel(ref_bytes(), z, 0, 0);
                 const uint32_t d = distance(col.fmt, a, r);
                 const bool zbad = distance(z.fmt, za, zr) > (zf == PipeFmt::kZ16Unorm ? 2u : 8u);
@@ -600,7 +632,7 @@ void test_pictures(CardKind kind, uint32_t rounds) {
                    static_cast<unsigned long>(drawn), worst, wx, wy, tol) && g_fail < 12) {
             const P::Surface& col = st->color[0];
             printf("  card %08x software %08x, depth %08x %08x; format %u units %u fog %u sum %u alpha %u blend %d %u %u logic %d %u mask %x depth %d %d %u stencil %d tris %u\n",
-                   pixel(g_emu.vram.data(), col, wx, wy), pixel(ref_bytes(), col, wx, wy), pixel(g_emu.vram.data(), st->zs, wx, wy), pixel(ref_bytes(), st->zs, wx, wy),
+                   pixel(g_emu.vram.data(), col, wx, wy), pixel(ref_bytes(), col, wx, wy), card_pixel(st->zs, wx, wy), pixel(ref_bytes(), st->zs, wx, wy),
                    static_cast<uint32_t>(col.fmt), units, static_cast<uint32_t>(f->fog), f->frag_flags, static_cast<uint32_t>(f->alpha_func), b.enable,
                    static_cast<uint32_t>(b.src_rgb), static_cast<uint32_t>(b.dst_rgb), b.logic, static_cast<uint32_t>(b.logic_op), b.color_mask, st->ds.depth_test,
                    st->ds.depth_write, static_cast<uint32_t>(st->ds.depth_func), st->ds.stencil, tri.b.verts / 3);
@@ -671,6 +703,7 @@ int main(int argc, char** argv) {
     g_seed = argc > 2 ? strtoull(argv[2], nullptr, 0) : 1;
     g_mem = reinterpret_cast<uint8_t*>(g_vram.data()), g_mem_size = g_vram.size() * sizeof(g_vram[0]);
     test_firmware();
+    test_small_submissions();
     test_env(20);
     test_pattern();
     for (const CardKind k : {kG400, kG200, kTrapDma, kTrapMmio, kStorm}) test_2d(k, rounds), test_pictures(k, rounds);

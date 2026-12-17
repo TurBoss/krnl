@@ -189,7 +189,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateInstance(const VkInstanceCreateInfo* ci, 
     if (pAllocator) inst->alloc = *pAllocator, inst->has_alloc = true;
     inst->ext_surface = surf, inst->ext_display = disp, inst->ext_props2 = props2, inst->ext_groups = groups;
     inst->conn = conn, inst->connected = connected;
-    if (inst->connected && (inst->conn.caps & abi::kDrmCapPipe)) {
+    if (inst->connected && (inst->conn.caps & abi::kDrmCapPipe) && inst->conn.pipe.level > static_cast<uint32_t>(abi::PipeLevel::kFixed)) {
         inst->phys = make<VkPhysicalDevice_T>(pAllocator, VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
         if (!inst->phys) {
             drm_close();

@@ -227,6 +227,54 @@ The 2D suite passed 2,203 checks and issued 22 GPU and 2,118 CPU commands.
 The graphics tests ran after restarting the GPU service on resident firmware.
 These are project regression tests. Khronos conformance has not been established.
 
+## pipe_draw backend (GFX11)
+
+[rdna_pipe3d.cc](../gpu/drivers/amd-rdna/rdna_pipe3d.cc) attaches the
+`pipe_draw` hooks on GFX11 once the private triangle probe passes; GFX10.3
+keeps the raster path for now. Memory offsets are then relative to the
+front buffer (hardware mode, `host_address`). Shader objects carry a
+`ShaderBase` tag: compute programs stay in `rdna_pipe.cc`, graphics stages
+keep a variant cache. Pixel variants are keyed by `PixelKey`, vertex variants
+by the linked FS inputs, fetch formats, strides and raster flags. Code goes
+to a VRAM heap that is reset as a whole (`code_gen`). Each draw builds its
+input, constant buffer and image tables after the resident depth tiles in
+the render arena: the input table ends with the dword gl_VertexID adds.
+InstanceID counts from zero in VGPR3 of the GFX10.x VS (VGPR_COMP_CNT 3) and
+VGPR8 of the GFX11 NGG stage (ES_VGPR_COMP_CNT 3), as radv lays them out;
+`DrawState::instance_id` selects it and `isa::instance_vgpr` names it.
+Bound attributes are fetched with BUFFER_LOAD_FORMAT_XYZW by record index
+(IDXEN) from a typed V# (`vertex_descriptor`): STRIDE, the buffer FORMAT
+and DST_SEL convert normalized, scaled, integer, half and packed formats and
+supply (0, 0, 0, 1), and OOB_SELECT_STRUCTURED bounds the index by whole
+elements. Per-vertex descriptors start at the draw's first record,
+instance rate ones at the base instance; the VS divides the instance index
+by the divisor (shift, or a round-up multiply). Components must be aligned
+to their size, packed formats to 4 bytes, strides below 16384. Unbound
+inputs read their current value raw. The VS variant key holds only which
+inputs are bound and their divisors. Indices with a negative base
+vertex or 8 bits are rewritten in the driver. Formats, T#, S#, blend and
+ROP3 encodings are in [rdna_format.cc](../gpu/drivers/amd-rdna/rdna_format.cc),
+from AMD's register database for both generations.
+
+Targets and textures stay in the gpu::pipe linear layout, so gpu-srv can
+still render what the backend declines in software. The colour block takes
+linear rows only at the hardware pitch (multiples of 256 bytes), so the
+driver sets `pipe_tex_row_align` to 256: gpu-srv pads texture rows of every
+level to it. Linear surfaces with other pitches are still declined
+(`target pitch`). The native layouts (tiling, DCC, HTILE through
+`pipe_tex_size`, `pipe_zs_size` and `color_layout`) replace this once the
+draw coverage is high. Until then narrow levels cost memory: an R8 texture
+of width 1 takes 256 times its size, and narrow tall images can exceed
+gpu-srv's BO size limit. Copies between buffers and such textures leave the
+GPU, as amd-rdna has no `pipe_copy_rows` yet. The compilers report
+the refused construct (`FragmentShader::why`, `VertexShader::why`) as
+`pipe_reason`. `draws`, `draw_clears` and `draw_noop` in `/dev/fb0/ctl`
+count submitted, cleared and skipped operations.
+
+The host probe in the workspace (`tmp/piglit-host/rdna_probe.cc`,
+`RDNA_PROBE=1`) plans every draw of the host glsuite and vksuite against a
+fake GFX11 device and lists the decline reasons.
+
 ## Continuing the driver
 
 Start with Vulkan graphics coverage. The two sampled Vulkan draws above
@@ -249,9 +297,7 @@ A passing suite alone cannot show which stage moved to the GPU.
    descriptors and exports in the graphics backend. Add paired GLSL and
    SPIR-V cases and compare readback with the interpreter. Exercise
    `glsl_perspective_uv` and `glsl_bilinear_center` when changing sampling.
-3. **Expand vertex and render state coverage.** Add normalized attribute
-   conversion, instance divisors and primitive restart independently.
-   Compare indexed and sequential draws, including negative base vertices.
+3. **Expand vertex and render state coverage.** Compare indexed and sequential draws, including negative base vertices.
    Blending, stencil, multisampling and query accounting still need native
    implementations. Check `depth_stencil_visibility` after changing depth
    ownership. Test Z24 ties and masked clears across a 128-pixel tile edge.

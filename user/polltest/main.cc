@@ -657,6 +657,31 @@ bool run_limited(bool (*test)()) {
     return false;
 }
 
+// Opt-in on a serial console after "svc start hid-srv". This injects input.
+bool exclusive_input() {
+    const int ctl = open("/dev/hidctl", O_WRONLY);
+    if (ctl < 0) return false;
+    const auto check = [ctl](const char* path, const char* packet) {
+        const int other = open(path, O_RDONLY | O_NONBLOCK);
+        const int owner = open(path, O_RDONLY | O_EXCL | O_NONBLOCK);
+        if (other < 0 || owner < 0) return false;
+        const int copy = dup(owner);
+        if (copy < 0 || close(owner) || open(path, O_RDONLY | O_EXCL) >= 0 || errno != EBUSY) return false;
+        const auto inject = [&]() { return write(ctl, packet, strlen(packet)) == static_cast<ssize_t>(strlen(packet)); };
+        char buf[128];
+        pollfd fds[] = {{other, POLLIN, 0}, {copy, POLLIN, 0}};
+        if (!inject() || poll(fds, 2, 500) != 1 || fds[0].revents || fds[1].revents != POLLIN) return false;
+        if (read(other, buf, sizeof(buf)) > 0 || read(copy, buf, sizeof(buf)) <= 0) return false;
+        // Pending input must not leak to other readers when the grab ends.
+        if (!inject() || close(copy) || read(other, buf, sizeof(buf)) > 0) return false;
+        if (!inject() || poll(fds, 1, 500) != 1 || read(other, buf, sizeof(buf)) <= 0) return false;
+        close(other);
+        // Leave this one to process exit. The next run must be able to grab it.
+        return open(path, O_RDONLY | O_EXCL) >= 0;
+    };
+    return check("/dev/kbd", "sc 1E 9E") && check("/dev/mouse", "ms 08 05 02");
+}
+
 struct Test {
     const char* name;
     bool (*run)();
@@ -673,6 +698,11 @@ constexpr Test kTests[] = {
 
 // polltest [test]...
 extern "C" int main(int argc, char** argv) {
+    if (argc == 2 && strcmp(argv[1], "hid") == 0) {
+        const bool ok = run_limited(exclusive_input) && run_limited(exclusive_input);
+        printf("[polltest] exclusive HID %s\n", ok ? "OK" : "FAILED");
+        return ok ? 0 : 1;
+    }
     unsigned run = 0, good = 0;
     for (const Test& t : kTests) {
         bool wanted = argc < 2;

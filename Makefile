@@ -156,6 +156,12 @@ LIBC_LIB := build/$(ARCH)/libc.a
 LIBCXX_LIB := build/$(ARCH)/libcxx.a
 BUILD_DIR := build/$(ARCH)-$(PLATFORM)
 HAL_DIR     := hal/$(ARCH)/$(PLATFORM)
+ifeq ($(ARCH),riscv64)
+# The boards share the HAL and add a board.cc
+BOARD_DIR := $(HAL_DIR)
+HAL_DIR   := hal/riscv64/common
+KRNL_BASE := $(if $(filter visionfive2,$(PLATFORM)),0x48000000,0x80400000)
+endif
 
 COMMON_FLAGS := \
 	--target=$(TRIPLE) \
@@ -342,6 +348,10 @@ EXT2_TOOLS := $(RIVR_TOOLS) $(KRNL_RIVR_TOOLS) $(EXT2_CXX_TOOLS)
 EXT2_BIN_ELFS := $(EXT2_TOOLS:%=$(USER_DIR)/ext2_%.elf) $(USER_DIR)/hello_rivr.elf
 
 BENCH_NAMES := bench_ipc bench_timer bench_vm bench_smp bench_stress bench_fs bench_disk
+ifeq ($(ARCH),riscv64)
+BENCH_NAMES += bench_rt
+USER_ELFS += $(USER_DIR)/bench_rt.elf # in the boot image too, for boards without a disk driver
+endif
 BENCH_ELFS := $(BENCH_NAMES:%=$(USER_DIR)/%.elf)
 
 .PHONY: all run test test-gl-lists test-glgears clean bench
@@ -400,10 +410,45 @@ HAL_OBJS := \
 	$(BUILD_DIR)/hal/boot_mods.o \
 	$(BUILD_DIR)/hal/hal.o
 
+ifeq ($(ARCH),riscv64)
+LDFLAGS  += --defsym=KRNL_BASE=$(KRNL_BASE)
+HAL_OBJS += $(BUILD_DIR)/hal/board.o
+
+$(BUILD_DIR)/hal/board.o: $(BOARD_DIR)/board.cc $(wildcard $(HAL_DIR)/*.h include/hal/*.h include/abi/*.h)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+endif
+
 all: $(TARGET) $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS)
 
 $(TARGET): $(HAL_OBJS) $(KERN_LIB) $(HAL_DIR)/linker.ld
 	$(LD) $(LDFLAGS) -o $@ $(HAL_OBJS) $(KERN_LIB)
+
+ifeq ($(PLATFORM),visionfive2)
+FIT_FDT_LOAD_ADDR ?= 0x46000000
+VF2_DTS_DIR := hal/riscv64/visionfive2/dts
+VF2_DTS := $(VF2_DTS_DIR)/visionfive2.dts
+VF2_DTB := $(BUILD_DIR)/visionfive2.dtb
+VF2_DTS_DEPS := $(shell find $(VF2_DTS_DIR) -type f)
+
+all: $(BUILD_DIR)/vf2.itb
+
+.PHONY: fit
+fit: $(BUILD_DIR)/vf2.itb
+
+$(BUILD_DIR)/krnl.bin: $(TARGET)
+	@mkdir -p $(dir $@)
+	llvm-objcopy -O binary $< $@
+
+$(VF2_DTB): $(VF2_DTS) $(VF2_DTS_DEPS)
+	@mkdir -p $(dir $@)
+	clang -E -nostdinc -undef -x assembler-with-cpp -I$(VF2_DTS_DIR) -I$(VF2_DTS_DIR)/include $(VF2_DTS) -o $(BUILD_DIR)/visionfive2.dts
+	dtc -I dts -O dtb -o $@ $(BUILD_DIR)/visionfive2.dts
+
+$(BUILD_DIR)/vf2.itb: $(BUILD_DIR)/krnl.bin $(VF2_DTB) scripts/mkfit.py scripts/vf2.its.in
+	@mkdir -p $(dir $@)
+	FIT_FDT_LOAD_ADDR=$(FIT_FDT_LOAD_ADDR) python3 scripts/mkfit.py $(BUILD_DIR)/krnl.bin $(KRNL_BASE) $(VF2_DTB) $@ $(BUILD_DIR)/vf2.its
+endif
 
 ifeq ($(ARCH),x86)
 all: $(BUILD_DIR)/krnl.bzImage
@@ -425,6 +470,10 @@ $(BUILD_DIR)/hal/start.o: $(HAL_DIR)/start.S
 run: $(TARGET) $(DISK_IMG)
 ifeq ($(ARCH),mips64)
 	$(GXEMUL) $(GXEMULFLAGS) $(TARGET)
+else ifeq ($(PLATFORM),visionfive2)
+	@echo "VisionFive 2 FIT image: $(BUILD_DIR)/vf2.itb"
+	@echo "Copy vf2.itb to the board boot medium and boot it from U-Boot (e.g. bootm)."
+	@exit 1
 else
 	$(QEMU) $(QEMUFLAGS) -kernel $(TARGET) -append '$(CMDLINE)'
 endif
@@ -532,7 +581,7 @@ $(USER_DIR)/libdbg_symbols.o: user/libdbg/symbols.cc user/libdbg/symbols.h user/
 $(DBG_LIB): $(USER_DIR)/libdbg.o $(USER_DIR)/libdbg_symbols.o
 	rm -f $@ && $(AR) rcs $@ $^
 
-$(USER_DIR)/libc.o: user/libc/libc.cc user/common/session.h include/libc/setjmp.h user/common/env_text.h user/common/file_position.h user/common/memops.h user/common/tlsf.h user/libc/fltconv.h user/libc/internal.h user/libc/lock.h include/libc/unistd.h include/libc/fcntl.h include/libc/sys/wait.h include/libc/string.h include/libc/stdlib.h include/libc/stdio.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
+$(USER_DIR)/libc.o: user/libc/libc.cc include/libc/sys/uio.h include/libc/sys/types.h include/libc/limits.h user/common/session.h include/libc/setjmp.h user/common/env_text.h user/common/file_position.h user/common/memops.h user/common/tlsf.h user/libc/fltconv.h user/libc/internal.h user/libc/lock.h include/libc/unistd.h include/libc/fcntl.h include/libc/sys/wait.h include/libc/string.h include/libc/stdlib.h include/libc/stdio.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
 
@@ -564,7 +613,11 @@ $(USER_DIR)/libc_scanf.o: user/libc/scanf.cc user/libc/fltconv.h include/libc/st
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
 
-$(USER_DIR)/libc_posix.o: user/libc/posix_ext.cc user/libc/internal.h user/libc/lock.h include/libc/errno.h include/libc/stdlib.h include/libc/string.h include/libc/time.h include/libc/sys/time.h include/libc/sys/socket.h include/libc/netinet/in.h include/libc/arpa/inet.h include/libc/netdb.h $(ABI_HDRS)
+$(USER_DIR)/libc_posix.o: user/libc/posix_ext.cc user/libc/internal.h user/libc/lock.h include/libc/errno.h include/libc/stdlib.h include/libc/string.h include/libc/time.h include/libc/sys/time.h include/libc/sys/socket.h include/libc/netinet/in.h include/libc/arpa/inet.h include/libc/netdb.h include/libc/termios.h include/libc/sys/ioctl.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
+
+$(USER_DIR)/libc_calendar.o: user/libc/calendar.cc include/libc/time.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
 
@@ -580,7 +633,7 @@ $(USER_DIR)/libc_posix_std.o: user/libc/posix_std.cc include/libc/stdio.h includ
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
 
-$(LIBC_LIB): $(USER_DIR)/libc.o $(USER_DIR)/libc_fltconv.o $(USER_DIR)/libc_stdlib_ext.o $(USER_DIR)/libc_math.o $(USER_DIR)/libc_math_c99.o $(USER_DIR)/libc_fenv.o $(USER_DIR)/libc_softquad.o $(USER_DIR)/libc_scanf.o $(USER_DIR)/libc_posix.o $(USER_DIR)/libc_socket.o $(USER_DIR)/libc_posix_std.o $(USER_DIR)/libc_pthread.o
+$(LIBC_LIB): $(USER_DIR)/libc.o $(USER_DIR)/libc_fltconv.o $(USER_DIR)/libc_stdlib_ext.o $(USER_DIR)/libc_math.o $(USER_DIR)/libc_math_c99.o $(USER_DIR)/libc_fenv.o $(USER_DIR)/libc_softquad.o $(USER_DIR)/libc_scanf.o $(USER_DIR)/libc_posix.o $(USER_DIR)/libc_calendar.o $(USER_DIR)/libc_socket.o $(USER_DIR)/libc_posix_std.o $(USER_DIR)/libc_pthread.o
 	rm -f $@ && $(AR) rcs $@ $^
 
 LIBCXX_HEADERS := $(wildcard include/c++/*)
@@ -606,7 +659,7 @@ $(LIBCXX_LIB): $(USER_DIR)/libcxx_new.o $(USER_DIR)/libcxx_cxa_abi.o $(USER_DIR)
 	rm -f $@ && $(AR) rcs $@ $^
 
 # Core system servers (srv/), block subsystem (blk/), and networking subsystem (net/).
-$(USER_DIR)/cons-srv.elf: srv/cons-srv/main.cc user/common/ring_client.h user/common/ready_files.h user/common/shm_map.h $(ABI_HDRS) gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/cons-srv.elf: srv/cons-srv/main.cc include/abi/tty.h user/common/memops.h user/common/ring_client.h user/common/ready_files.h user/common/shm_map.h $(ABI_HDRS) gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c srv/cons-srv/main.cc -o $(USER_DIR)/cons-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/cons-srv.o $(USER_LIB)
@@ -896,10 +949,11 @@ $(USER_DIR)/tasktest.elf: user/tasktest/main.cc include/abi/pci.h user/common/pc
 	$(CXX) $(USER_CXXFLAGS) -c user/tasktest/main.cc -o $(USER_DIR)/tasktest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/tasktest.o $(LIBC_LIB)
 
-$(USER_DIR)/filetest.elf: user/filetest/main.cc user/common/file_position.h user/common/ring_client.h $(LIBC_LIB) $(USER_LD)
+$(USER_DIR)/filetest.elf: user/filetest/main.cc user/common/file_position.h user/common/ring_client.h include/libc/termios.h include/libc/sys/ioctl.h include/libc/signal.h $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/filetest/main.cc -o $(USER_DIR)/filetest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/filetest.o $(LIBC_LIB)
+$(USER_DIR)/filetest.elf: include/libc/sys/select.h include/libc/sys/uio.h
 
 $(USER_DIR)/threadtest.elf: user/threadtest/main.cc user/common/session.h user/common/tlsf.h include/libc/pthread.h include/libc/semaphore.h user/common/ring_client.h $(LIBC_LIB) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
@@ -936,7 +990,7 @@ else
 	$(LD) -pie -T user/user_pie.ld -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/pietest.o
 endif
 
-$(USER_DIR)/libctest.elf: user/libctest/main.cc user/libctest/jump.cc user/libctest/serve.cc user/common/ring_client.h user/common/shm_map.h include/libc/math.h include/libc/setjmp.h $(LIBC_LIB) $(USER_LD)
+$(USER_DIR)/libctest.elf: user/libctest/main.cc user/libctest/jump.cc user/libctest/serve.cc user/common/ring_client.h user/common/shm_map.h include/libc/math.h include/libc/setjmp.h include/libc/time.h $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/libctest/main.cc -o $(USER_DIR)/libctest.o
 	$(CXX) $(USER_CXXFLAGS) -c user/libctest/jump.cc -o $(USER_DIR)/libctest_jump.o
@@ -1231,7 +1285,7 @@ $(USER_DIR)/virtio-gpu-drv.elf: gpu/drivers/virtio-gpu/main.cc $(ABI_HDRS) user/
 	$(CXX) $(USER_CXXFLAGS) -c gpu/drivers/virtio-gpu/main.cc -o $(USER_DIR)/virtio-gpu-drv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/virtio-gpu-drv.o $(USER_LIB)
 
-$(USER_DIR)/hid-srv.elf: hid/hid-srv/main.cc $(HID_DRV_H) $(HID_DRV_OBJS) $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/hid-srv.elf: hid/hid-srv/main.cc user/common/open_files.h user/common/ready_files.h user/common/vec.h $(HID_DRV_H) $(HID_DRV_OBJS) $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ihid -c hid/hid-srv/main.cc -o $(USER_DIR)/hid-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/hid-srv.o $(HID_DRV_OBJS) $(USER_LIB)
@@ -1359,7 +1413,7 @@ XE_HDRS := gpu/drivers/intel-xe/xe.h gpu/drivers/intel-xe/render_cmd.h gpu/drive
 	gpu/core/util/range_heap.h gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h gpu/core/pipe.h $(FB_DRV_H) \
 	$(ABI_HDRS) user/common/ring_client.h user/common/stop.h user/common/shm_map.h
 
-RDNA_SRCS := driver rdna_device rdna_cg rdna_queue rdna_fw rdna_pipe rdna_gfx_ring rdna_graphics_cg rdna_draw rdna_raster rdna_discovery rdna_gfx11 rdna_smu
+RDNA_SRCS := driver rdna_device rdna_cg rdna_queue rdna_fw rdna_pipe rdna_pipe3d rdna_gfx_ring rdna_graphics_cg rdna_format rdna_draw rdna_raster rdna_discovery rdna_gfx11 rdna_smu
 RDNA_OBJS := $(patsubst %,$(USER_DIR)/fb_rdna_%.o,$(RDNA_SRCS))
 
 FB_DRV_OBJS := \
@@ -1852,7 +1906,19 @@ test-glgears:
 	$(CXX) -std=c++20 -O2 -Wall -Wextra -Werror -Iuser scripts/test_glgears.cc -o build/test_glgears
 	@build/test_glgears
 
-test: test-gl-lists test-glgears
+.PHONY: test-calendar test-input
+test-calendar:
+	@mkdir -p build
+	$(CXX) -std=c++20 -O2 -Wall -Wextra -Werror -fno-builtin -Iinclude \
+		scripts/test-calendar.cc user/libc/calendar.cc -o build/test-calendar
+	@build/test-calendar
+
+test-input:
+	@mkdir -p build
+	$(CXX) -std=c++20 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections -Iinclude -Iuser -Ihid scripts/test-input.cc -o build/test-input
+	@build/test-input
+
+test: test-calendar test-input test-gl-lists test-glgears
 	@bash scripts/test.sh
 
 clean:

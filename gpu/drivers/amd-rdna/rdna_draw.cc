@@ -85,7 +85,8 @@ struct Stream {
         sh(0xb11c, 0); // SPI_SHADER_LATE_ALLOC_VS
         sh(0xb1c0, 0); // SPI_SHADER_REQ_CTRL_VS
         const uint32_t vs[] = {static_cast<uint32_t>(d.vs >> 8), static_cast<uint32_t>(d.vs >> 40),
-                               kMode | (3u << 27) | ((d.vs_vgprs - 1) / 8), user_sgprs(d.vs_user_count)};
+                               kMode | (3u << 27) | (d.instance_id ? 3u << 24 : 0) | ((d.vs_vgprs - 1) / 8),
+                               user_sgprs(d.vs_user_count)}; // VGPR_COMP_CNT 3: InstanceID in v3
         pm4_set_sh_reg_seq(*this, 0xb120, vs, 4);
         if (d.vs_user_count) pm4_set_sh_reg_seq(*this, 0xb130, d.vs_user, d.vs_user_count);
         ctx(0x28b54, (1u << 23) | (2u << 15)); // VS_W32_EN, MAX_PRIMGRP_IN_WAVE
@@ -99,8 +100,9 @@ struct Stream {
         sh(0xb21c, kAllCus | kWaveLimit); // RSRC3_GS
         const uint32_t es[] = {static_cast<uint32_t>(d.vs >> 8), static_cast<uint32_t>(d.vs >> 40)};
         pm4_set_sh_reg_seq(*this, 0xb320, es, 2); // SPI_SHADER_PGM_LO/HI_ES
-        // GS_VGPR_COMP_CNT and ES_VGPR_COMP_CNT 0: packed primitive and VertexID only.
-        const uint32_t gs[] = {kMode | (3u << 25) | ((d.vs_vgprs - 1) / 8), user_sgprs(d.vs_user_count + 4)};
+        // GS_VGPR_COMP_CNT 0: packed primitive. ES_VGPR_COMP_CNT 0: VertexID, 3: also InstanceID in v8.
+        const uint32_t gs[] = {kMode | (3u << 25) | ((d.vs_vgprs - 1) / 8),
+                               user_sgprs(d.vs_user_count + 4) | (d.instance_id ? 3u << 16 : 0)};
         pm4_set_sh_reg_seq(*this, 0xb228, gs, 2); // SPI_SHADER_PGM_RSRC1/2_GS
         // Attribute ring V#: 32_32_32_32_FLOAT, a 16-byte slot for each
         // parameter of a vertex, 16-byte swizzle, 32-element index stride, unbounded.
@@ -218,9 +220,8 @@ struct Stream {
         const uint32_t zfunc = static_cast<uint32_t>(d.depth_func);
         ctx(0x28800, d.depth && d.depth_test ? 2u | (uint32_t{d.depth_write} << 2) | (zfunc << 4) : 0);
         ctx(0x28804, (3u << 16) | (1u << 20)); // DB_EQAA, single sample
-        // Early Z unless the shader exports depth or discards: then late Z.
-        const bool late = d.db_shader & 0x41u;
-        ctx(0x2880c, d.db_shader | (late ? 1u : 0) << 4 | (1u << 11) | (1u << 15)); // no alpha mask or dual quad
+        // EARLY_Z_THEN_LATE_Z as radv: the DB tests late itself for kill and Z export; LATE_Z is for memory writes.
+        ctx(0x2880c, d.db_shader | (1u << 4) | (1u << 11) | (1u << 15)); // no alpha mask or dual quad
     }
 
     void raster(const DrawState& d) {
@@ -344,7 +345,7 @@ uint32_t emit_draw(uint32_t* words, uint32_t capacity, const DrawState& d) {
     if (gfx11 && (d.vs_user_count != 4 || d.vs_vgprs < 6 || !d.attr_ring || (d.attr_ring & 65535) ||
                   d.attr_ring > kLimit - kAttrRingPerSe)) return 0;
     if (!words || !prim || (d.isa != Isa::kGfx103 && !gfx11) || !d.width || !d.height ||
-        !d.vs_vgprs || d.vs_vgprs > 256 || d.vs_user_count > 32 ||
+        !d.vs_vgprs || d.vs_vgprs > 256 || d.vs_user_count > 32 || (d.instance_id && d.vs_vgprs <= (gfx11 ? 8u : 3u)) ||
         d.cull > abi::PipeCull::kFrontAndBack || (d.native_vs && !valid_viewport(d)) ||
         d.width > kMaxDimension || d.height > kMaxDimension || !targets_valid(d) ||
         d.x0 >= d.x1 || d.y0 >= d.y1 || d.x1 > d.width || d.y1 > d.height ||

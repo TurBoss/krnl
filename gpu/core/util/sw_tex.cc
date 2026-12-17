@@ -402,10 +402,11 @@ void init_unit(TexStage& ts, uint32_t un) {
         TexLevel& lv = u.lv[l];
         lv.w = mip(t.width, l), lv.h = mip(t.height, l), lv.d = is3d ? mip(depth, l) : vl * t.samples; // a plane per sample
         lv.off = pipe::linear_offset(t, l, is3d ? 0 : t.first_layer);
-        lv.slice = pipe::level_bytes(t.fmt, t.width, t.height, l);
-        lv.pitch = fi.compressed ? ((lv.w + 3) / 4) * fi.bytes : lv.w * fi.bytes;
-        if (t.pitch && t.levels <= 1 && t.target == abi::PipeTexTarget::k2D && t.pitch >= lv.pitch) // rows apart
-            lv.slice = uint64_t{t.pitch} * (lv.h - 1) + lv.pitch, lv.pitch = t.pitch;
+        lv.slice = pipe::linear_level_bytes(t, l);
+        lv.pitch = pipe::linear_pitch(t, l);
+        if (pipe::custom_pitch(t) && lv.pitch == t.pitch) // rows apart
+            lv.slice = uint64_t{t.pitch} * ((fi.compressed ? (lv.h + 3) / 4 : lv.h) - 1) +
+                       (fi.compressed ? (lv.w + 3) / 4 : lv.w) * uint64_t{fi.bytes};
         lv.ok = lv.off <= size && lv.slice * lv.d <= size - lv.off;
     }
     u.base_level = t.base_level < u.levels ? t.base_level : u.levels - 1;

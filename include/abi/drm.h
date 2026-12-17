@@ -472,7 +472,7 @@ inline constexpr uint32_t fmts_2d(Fmt2d dst, Fmt2d src = Fmt2d::kNative, Fmt2d m
 // attributes at the PipeFixedAttrib locations and the textures of stage 1. Texture swizzles, views, layered
 // targets and sample queries do not exist. A mode that PipeCaps does not list draws with the closest one
 // of the hardware. Textures are only created in the formats and sizes the card can sample, buffers are read by the CPU.
-// Only a client that asks with kPipeCapsFixed gets this level, others see the software pipe on such a card.
+// Only a client that asks with kPipeCapsFixed gets this level, others get kNone on such a card: no shaders in software.
 enum class PipeLevel : uint32_t {
     kNone  = 0, // no 3D acceleration
     kFixed = 1, // fixed function only: state commands in place of shaders

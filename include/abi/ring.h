@@ -94,6 +94,7 @@ enum class OpCode : uint8_t {
     kFork        = 41, // clones current task (aspace, pages, fds, creds): parent gets child tid, child gets 0
     kExec        = 42, // replaces current task image in-place from boot module/ELF buffer (preserving PID & fds without kOpenCloseOnExec)
     kSigAction   = 43, // registers signal handler: handle=sig, addr=handler_va (0=dfl,1=ign), aux[0]=sig_stack_top
+                       // If aux[1] points to a user callback slot, exchange it with offset and write its old value to aux[2].
     kSigReturn   = 44, // restores interrupted user context after a user-space signal handler
     kSocketPair  = 45, // creates bidirectional local stream socket pair (int32_t[2] at addr, op_flags as kPipe) with SHM passing
     kSetPrio     = 46, // gets/sets task nice value [-20..19] (handle=tid or 0=self, op_flags=nice or 0x7FFFFFFF=query)
@@ -120,6 +121,12 @@ enum class OpCode : uint8_t {
                        // kErrInval for pipes and terminals
     kUnserve = 61, // handle = endpoint of the caller, which ends as if its server had: waiting requests fail, descriptors
                    // of kServePrefix and kServeOpenNotify paths stay dead -> 0
+    kSetSched    = 62, // handle = tid (0 or 0xFFFFFFFF = self); op_flags = real-time priority 1..8 (8 highest, FIFO, no
+                       // time slice), 0 = back to nice scheduling, 0x7FFFFFFF = query -> current RT priority (0 = none).
+                       // Setting needs uid 0 or kCapSuper
+    kSleepAbs    = 63, // aux[0] = absolute deadline in timer counter ticks (rdtime on RISC-V, /dev/time freq_hz): blocks
+                       // until timer_now() >= aux[0]; returns kErrAgain while waiting like kSleep, repeat the same SQE -> 0
+    kTtyControl  = 64, // handle = fd, op_flags = TtyControl, SHM payload as for kRead
 };
 
 // kServe op_flags.
@@ -246,6 +253,7 @@ enum ConsoleDevKind : uint32_t {
     kConsoleCom1Io         = 3,
     kConsoleEsccMmio       = 4,
     kConsole16550Stride256 = 5, // SGI O2 MACE ISA 16550A (0x100 register stride)
+    kConsoleDwApbMmio      = 6, // Synopsys DW-APB UART: 32-bit registers, reg-shift=2 (JH7110 / VisionFive 2)
 };
 
 struct ConsoleDevInfo {
@@ -307,6 +315,8 @@ struct PollFd {
     uint16_t revents;
 };
 
+inline constexpr uint32_t kIsattyPosix = 1u; // queries actual descriptors, including PTY masters
+
 enum Signal : uint32_t {
     kSigHup  = 1,
     kSigInt  = 2,
@@ -319,6 +329,7 @@ enum Signal : uint32_t {
     kSigTerm = 15,
     kSigCont = 18,
     kSigTstp = 20,
+    kSigWinch = 28,
 };
 
 // kDebug op_flags. handle = id of the process, or of one of its threads; attaching needs kCapSuper, or the process
@@ -395,6 +406,7 @@ enum ErrCode : int32_t {
     kErrTooBig   = -11, // argument list/environment exceeds the kernel's ARG_MAX budget (E2BIG)
     kErrIntr     = -12, // a signal handler ran during the wait (EINTR)
     kErrWouldBlock = -13, // the file is non-blocking and the operation would have to wait
+    kErrNotTty   = -14,
     kErrBusy     = -16, // resource held by another client (EBUSY), e.g. exclusive device open
     kErrTimedOut = -110,
 };

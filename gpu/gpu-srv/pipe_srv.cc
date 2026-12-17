@@ -456,7 +456,7 @@ bool surface(const fb::FbDev* dev, FileId file, uint32_t handle, bool depth, uin
             s.pitch = w * fi.bytes, s.driver_zs = true;
             if (!bo_mem(dev, v, 0, v.size, s.mem)) return false;
         } else {
-            s.pitch = w * fi.bytes;
+            s.pitch = pipe::linear_pitch(t, level);
             s.sample_stride = uint64_t{s.pitch} * h;
             const uint64_t at = pipe::linear_offset(t, level, layer);
             if (slices > 1) s.layer_stride = pipe::linear_offset(t, level, 1) - pipe::linear_offset(t, level, 0);
@@ -1055,7 +1055,7 @@ int32_t tex_write(fb::FbDev* dev, FileId file, const uint8_t* cmd, uint32_t word
         return dev->pipe_tex_write(dev, tt, level, layer, x, y, w, h, src) ? 0 : refused(dev, kOpCopy, true);
     }
     const uint64_t base = pipe::linear_offset(t, level, layer);
-    const uint64_t pitch = uint64_t{(lw + bw - 1) / bw} * fi.bytes;
+    const uint64_t pitch = pipe::linear_pitch(t, level);
     const uint64_t off = base + uint64_t{y / bw} * pitch + uint64_t{x / bw} * fi.bytes;
     return off + (rows - 1) * pitch + row <= v.size && bo_write_rows(dev, v, off, pitch, src, static_cast<uint32_t>(row),
                                                                    static_cast<uint32_t>(rows))
@@ -1194,7 +1194,7 @@ int32_t tex_copy_buffer(fb::FbDev* dev, FileId file, TexCopy& c, uint32_t& budge
     const uint64_t span = uint64_t{layers - 1} * layer_bytes + uint64_t{rows - 1} * row_bytes + row;
     if (boff > bv.size || span > bv.size - boff || bv.tiled()) return abi::kErrInval;
     if (tv.tiled()) return color_copy_buffer(dev, tv, bv, c, budget, {x, y, w, h}, boff, row_bytes, to_buf);
-    const uint64_t pitch = typed ? uint64_t{(lw + bw - 1) / bw} * fi.bytes : tv.pitch;
+    const uint64_t pitch = typed ? pipe::linear_pitch(tv.tex, level) : tv.pitch;
     const bool own = hw_mode(dev) && bo_driver_layout(dev, tv);
     const bool read = to_buf || aspect; // aspect writes keep the other bits
     const pipe::Texture tt = own ? driver_texture(tv) : pipe::Texture{};
@@ -1817,15 +1817,22 @@ void pipe_client_destroy(fb::FbDev* dev, PipeClient* pc) {
     destroy(pc);
 }
 
+static bool fixed_card(const fb::FbDev* dev) { return !dev->pipe_draw && dev->draw_tris && dev->pipe_caps; }
 bool pipe_set_fixed(const fb::FbDev* dev, PipeClient& pc) {
-    if (!dev->pipe_draw && dev->draw_tris && dev->pipe_caps) pc.fixed = true;
+    if (fixed_card(dev)) pc.fixed = true;
     return pc.fixed;
 }
 bool pipe_is_fixed(const PipeClient* pc) { return pc && pc->fixed; }
+// Shaders are not run in software for a card without them
+static bool no_shaders(const fb::FbDev* dev, const PipeClient* pc) { return fixed_card(dev) && !g_fixed && !pipe_is_fixed(pc); }
 
 void pipe_caps(fb::FbDev* dev, abi::PipeCaps& c, const PipeClient* pc) {
-    const FixedScope scope(g_fixed || pipe_is_fixed(pc));
     c = {};
+    if (no_shaders(dev, pc)) {
+        c.hw_level = static_cast<uint32_t>(abi::PipeLevel::kFixed), c.size = sizeof(c);
+        return;
+    }
+    const FixedScope scope(g_fixed || pipe_is_fixed(pc));
     if (hw_mode(dev) && dev->pipe_caps) {
         dev->pipe_caps(dev, c);
         c.features |= abi::kPipeFeatHw | (sw_fallback(dev) ? abi::kPipeFeatFallback : 0u);
@@ -1854,8 +1861,9 @@ void pipe_caps(fb::FbDev* dev, abi::PipeCaps& c, const PipeClient* pc) {
 }
 
 bool pipe_fmt_caps(fb::FbDev* dev, PipeFmt fmt, uint32_t& caps, const PipeClient* pc) {
-    const FixedScope scope(pipe_is_fixed(pc));
     caps = 0;
+    if (no_shaders(dev, pc)) return false;
+    const FixedScope scope(pipe_is_fixed(pc));
     if (hw_mode(dev)) return dev->pipe_fmt_caps && (caps = dev->pipe_fmt_caps(dev, fmt), true);
     if (g_sw_backend.fmt_caps) caps = g_sw_backend.fmt_caps(fmt);
     return g_sw_backend.fmt_caps != nullptr;
@@ -2022,6 +2030,7 @@ int32_t pipe_exec_lost(fb::FbDev* dev, PipeClient& pc, const uint8_t* cmd, uint3
 
 int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, FileId file, const uint8_t* cmd, uint32_t words, uint32_t* slice,
                   const uint8_t* payload) {
+    if (no_shaders(dev, &pc)) return abi::kErrNotImpl;
     const FixedScope scope(pc.fixed);
     uint32_t whole = ~0u;
     uint32_t& budget = slice ? *slice : whole;

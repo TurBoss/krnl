@@ -1349,6 +1349,7 @@ struct OpenFid {
     NfsStateId sid{};
 };
 usr::OpenFiles<OpenFid> g_fids;
+usr::ClientChains g_chains;
 NfsClient g_nfs;
 
 uint32_t alloc_fid() {
@@ -1414,6 +1415,22 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         int32_t reply_status = abi::kErrOk;
         g_nfs.cur_uid = msg.client_uid;
         g_nfs.cur_gid = msg.client_gid;
+
+        // In a batched open/read-or-write/close the kernel sends the later
+        // requests before it knows the fid returned by the open.
+        const bool linked = (msg.reserved & abi::kIpcFlagLink) != 0;
+        const bool last_fid = (msg.reserved & abi::kIpcFlagLastFid) != 0;
+        usr::ClientChain* chain = nullptr;
+        if (linked || last_fid) {
+            chain = g_chains.get(msg.client_id);
+            if (!chain) { reply_status = abi::kErrNoMem; goto send_reply; }
+            if (last_fid) msg.fid = chain->fid;
+            // Skip work after the first error, but still release an open fid.
+            if (chain->err < 0 && op != static_cast<uint32_t>(abi::OpCode::kClose)) {
+                reply_status = chain->err;
+                goto send_reply;
+            }
+        }
 
         if (ep == ep_ctl) {
             if (op == static_cast<uint32_t>(abi::OpCode::kRead)) {
@@ -1702,6 +1719,17 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         }
 
     send_reply:
+        if (chain) {
+            if (chain->err < 0) reply_status = chain->err;
+            if (!linked) {
+                chain->fid = 0;
+                chain->err = 0;
+            } else if (reply_status < 0) {
+                chain->err = reply_status;
+            } else if (op == static_cast<uint32_t>(abi::OpCode::kOpen)) {
+                chain->fid = static_cast<uint32_t>(reply_status);
+            }
+        }
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
                                            0, 0, static_cast<uint32_t>(reply_status), 263));
     }

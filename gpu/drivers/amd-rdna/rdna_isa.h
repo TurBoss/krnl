@@ -10,6 +10,9 @@ namespace fb::rdna::isa {
 // AMD RDNA 1/2/3 Shader ISA, instruction formats and opcode tables. ALU operands
 // in SRC0 use the hardware selector space, VGPR-only fields take register numbers.
 constexpr uint32_t v(uint32_t reg) { return 256u + reg; }
+// VS InstanceID with DrawState::instance_id: VGPR3 of the legacy VS
+// (VGPR_COMP_CNT 3), VGPR8 of the GFX11 NGG stage (ES_VGPR_COMP_CNT 3).
+constexpr uint32_t instance_vgpr(bool gfx11) { return gfx11 ? 8 : 3; }
 constexpr uint32_t kVcc = 106, kExec = 126, kZero = 128, kOne = 129, kMinusOne = 193, kLit = 255;
 
 enum Vop1 : uint32_t {
@@ -55,6 +58,12 @@ struct Encoder {
     void mul_lo(uint32_t dst, uint32_t a, uint32_t b) {
         word((gfx11() ? 0xd72c0000u : 0xd5690000u) | dst);
         word(v(b) << 9 | a);
+    }
+    void mul_hi_imm(uint32_t dst, uint32_t bits, uint32_t b) { // V_MUL_HI_U32 dst, bits, vb
+        const uint32_t a = selector(bits);
+        word((gfx11() ? 0xd72d0000u : 0xd56a0000u) | dst);
+        word(v(b) << 9 | a);
+        if (a == kLit) word(bits);
     }
     void scale(uint32_t dst, uint32_t mask_dst, uint32_t value, uint32_t den, uint32_t num) {
         word((gfx11() ? 0xd6fc0000u : 0xd56d0000u) | mask_dst << 8 | dst); // V_DIV_SCALE_F32

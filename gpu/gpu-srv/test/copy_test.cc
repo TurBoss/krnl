@@ -79,7 +79,10 @@ Image image(Client& c, PipeFmt f, uint32_t w, uint32_t h, uint32_t layers, uint3
     i.bo = c.create(r);
     i.t.fmt = f, i.t.width = w, i.t.height = h, i.t.depth = layers, i.t.levels = levels;
     i.t.target = layers > 1 ? abi::PipeTexTarget::k2DArray : abi::PipeTexTarget::k2D;
-    i.size = P::linear_size(f, i.t.target, w, h, layers, levels);
+    i.t.row_align = g_own_layout ? 0 : g_card.pipe_tex_row_align;
+    i.size = P::linear_offset(i.t, levels, 0);
+    if (i.bo.handle && !P::fmt_info(f).compressed && !g_own_layout)
+        check(i.bo.pitch == P::linear_pitch(i.t, 0), "row pitch of a texture");
     return i;
 }
 
@@ -95,8 +98,9 @@ bool check_bo(const abi::DrmResp& b) {
     return ok;
 }
 
-enum Mode { kDriver, kRefusing, kCpu, kOwnLayout, kOwnCopy, kOwnRefusing };
+enum Mode { kDriver, kRefusing, kCpu, kPadded, kPaddedCpu, kOwnLayout, kOwnCopy, kOwnRefusing };
 constexpr bool own(Mode m) { return m >= kOwnLayout; }
+constexpr bool padded(Mode m) { return m == kPadded || m == kPaddedCpu; }
 
 // One random region against a copy byte by byte
 void random_copy(Client& c, std::mt19937& rng, Mode mode) {
@@ -126,7 +130,7 @@ void random_copy(Client& c, std::mt19937& rng, Mode mode) {
     const uint8_t flip = own(mode) ? 0xff : 0;
     for (size_t i = 0; i < tex.size(); ++i) t[i] = tex[i] ^ flip;
     memcpy(b, mem.data(), bytes);
-    const uint32_t pitch = (lw + bw - 1) / bw * fi.bytes;
+    const uint32_t pitch = P::linear_pitch(img.t, level);
     for (uint32_t l = 0; l < n; ++l)
         for (uint32_t r = 0; r < rows; ++r)
             for (uint32_t i = 0; i < cols; ++i)
@@ -228,24 +232,27 @@ P::Rect part(std::mt19937& rng, uint32_t w, uint32_t h) {
     return {x, y, 1 + static_cast<uint32_t>(rng() % (w - x)), 1 + static_cast<uint32_t>(rng() % (h - y))};
 }
 
-// Reads of a level of a texture in the driver's layout
-void pixels(Client& c, std::mt19937& rng) {
+// Reads of a level of a texture in the driver's layout (inverted), or of level 0 in padded linear rows
+void pixels(Client& c, std::mt19937& rng, bool inverted) {
     constexpr PipeFmt kFmts[] = {PipeFmt::kR16Float, PipeFmt::kB8G8R8A8Unorm, PipeFmt::kR32G32Uint, PipeFmt::kR32G32B32A32Float, PipeFmt::kZ24UnormS8Uint};
     const PipeFmt f = kFmts[rng() % std::size(kFmts)];
     const Image img = image(c, f, 40 + static_cast<uint32_t>(rng() % 90), 40 + static_cast<uint32_t>(rng() % 90), 1, 3);
     if (!check_bo(img.bo)) return;
     for (uint64_t i = 0; i < img.size; ++i) vram()[img.bo.vram_off + i] = static_cast<uint8_t>(rng());
-    const uint32_t level = static_cast<uint32_t>(rng() % 3), bytes = P::fmt_info(f).bytes, out = bytes < 4 ? 4 : bytes;
+    const uint32_t level = inverted ? static_cast<uint32_t>(rng() % 3) : 0, bytes = P::fmt_info(f).bytes, out = bytes < 4 ? 4 : bytes;
     const uint32_t lw = img.t.width >> level;
     const P::Rect r = part(rng, lw, img.t.height >> level);
-    bool ok = c.call(read_pixels(c, img.bo.handle, level, r)) >= 0;
+    const int32_t rc = c.call(read_pixels(c, img.bo.handle, level, r));
+    bool ok = rc >= 0;
     for (uint32_t y = 0; y < r.h; ++y)
         for (uint32_t x = 0; x < r.w; ++x)
             for (uint32_t k = 0; k < out; ++k) {
-                const uint8_t v = vram()[img.bo.vram_off + P::linear_offset(img.t, level, 0) + ((r.y + y) * uint64_t{lw} + r.x + x) * bytes + k];
-                ok &= c.mem()[4096 + (size_t{y} * r.w + x) * out + k] == (k < bytes ? static_cast<uint8_t>(~v) : 0);
+                const uint8_t v = vram()[img.bo.vram_off + P::linear_offset(img.t, level, 0) + (r.y + y) * uint64_t{P::linear_pitch(img.t, level)} +
+                                         (r.x + x) * uint64_t{bytes} + k];
+                ok &= c.mem()[4096 + (size_t{y} * r.w + x) * out + k] == (k < bytes ? static_cast<uint8_t>(inverted ? ~v : v) : 0);
             }
-    check(ok, "pixels of a texture in the driver's layout");
+    check(ok, inverted ? "pixels of a texture in the driver's layout" : "pixels of a texture in padded rows");
+    if (!ok) printf("  pixels fmt %u level %u %ux%u rc %d\n", static_cast<uint32_t>(f), level, img.t.width, img.t.height, rc);
     c.close(img.bo.handle);
 }
 
@@ -273,8 +280,9 @@ void depth_buffer(Client& c, std::mt19937& rng) {
 }
 
 void set_mode(Mode m) {
-    const bool gpu = m == kDriver || m == kRefusing;
+    const bool gpu = m == kDriver || m == kRefusing || m == kPadded;
     g_own_layout = own(m);
+    g_card.pipe_tex_row_align = padded(m) ? 256 : 0;
     g_card.pipe_tex_copy = m < kOwnCopy ? nullptr : tex_copy;
     g_card.pipe_copy = !gpu ? nullptr : [](fb::FbDev*, uint64_t d, uint64_t s, uint64_t n) {
         if (refused()) return false;
@@ -351,7 +359,7 @@ int main() {
     std::thread(server_main, 0).detach();
     std::mt19937 rng(1);
     Client c(10);
-    for (const Mode m : {kDriver, kRefusing, kCpu, kOwnLayout, kOwnCopy, kOwnRefusing}) {
+    for (const Mode m : {kDriver, kRefusing, kCpu, kPadded, kPaddedCpu, kOwnLayout, kOwnCopy, kOwnRefusing}) {
         const int copies = g_linear, rows = g_rows;
         set_mode(m);
         for (int i = 0; i < 400; ++i) random_copy(c, rng, m);
@@ -359,7 +367,9 @@ int main() {
         if (m == kCpu || m == kOwnLayout) turns(m);
         if (m == kOwnCopy) check(g_own >= 400, "the driver copied its own layout");
         if (own(m))
-            for (int i = 0; i < 60; ++i) pixels(c, rng), depth_buffer(c, rng);
+            for (int i = 0; i < 60; ++i) pixels(c, rng, true), depth_buffer(c, rng);
+        if (padded(m))
+            for (int i = 0; i < 60; ++i) pixels(c, rng, false);
     }
     reads(c, rng), refusals(c);
     printf("copy_test: %d checks, %d failed, %d + %d copies by the driver\n", g_checks, g_failed, g_linear, g_rows);

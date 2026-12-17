@@ -1,0 +1,701 @@
+// pipe_draw backend: general vertex and pixel shaders, render state and linear targets
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "drivers/amd-rdna/rdna_device.h"
+#include "drivers/amd-rdna/rdna_depth.h"
+#include "drivers/amd-rdna/rdna_format.h"
+#include "drivers/amd-rdna/rdna_vertex.h"
+#include "core/mem.h"
+#include "core/util/sw_pipe.h"
+#include "core/util/sw_fmt.h"
+#include "core/shader/fmath.h"
+
+namespace fb::rdna {
+namespace {
+namespace P = gpu::pipe;
+namespace S = gpu::shader;
+using F = abi::PipeFmt;
+
+constexpr uint32_t kMaxVariants = 32;
+
+struct PsVariant {
+    PixelKey key;
+    PixelShader ps;
+    uint64_t mc = 0;
+    uint32_t gen = 0;
+};
+
+struct VsVariant {
+    gpu::Vec<uint32_t> key;
+    VertexShader vs;
+    uint64_t mc = 0;
+    uint32_t gen = 0;
+};
+
+struct Program : ShaderBase {
+    const S::Module* ir = nullptr;
+    gpu::Vec<PsVariant*> ps;
+    gpu::Vec<VsVariant*> vs;
+    Program() { graphics = true; }
+    ~Program() {
+        for (auto* v : ps) gpu::destroy(v);
+        for (auto* v : vs) gpu::destroy(v);
+    }
+};
+
+Program* prog(P::Shader* sh) { return reinterpret_cast<Program*>(sh); }
+
+template <typename T>
+void evict(gpu::Vec<T*>& list) {
+    if (list.size() < kMaxVariants) return;
+    gpu::destroy(list[0]);
+    for (size_t i = 1; i < list.size(); ++i) list[i - 1] = list[i];
+    list.pop();
+}
+
+const PsVariant* pixel_variant(Device& d, Program& p, const PixelKey& key, const char*& why) {
+    for (auto* v : p.ps)
+        if (v->key == key) return v->ps.fs.code.empty() ? (why = v->ps.fs.why, nullptr) : v;
+    evict(p.ps);
+    auto* v = gpu::make<PsVariant>();
+    if (!v || !p.ps.push(v)) {
+        gpu::destroy(v);
+        why = "out of memory";
+        return nullptr;
+    }
+    v->key = key;
+    if (!compile_pixel(d.isa, *p.ir, key, v->ps) || v->ps.fs.code.empty()) {
+        why = v->ps.fs.why ? v->ps.fs.why : "pixel shader";
+        v->ps.fs.code.clear();
+        v->ps.fs.why = why;
+        return nullptr;
+    }
+    return v;
+}
+
+// The VS depends on the linked FS inputs, which inputs are bound and their
+// instance divisors, and the raster flags compile_vertex reads; formats and
+// strides are in the descriptors.
+bool vertex_key(const P::State& st, const PixelShader& ps, gpu::Vec<uint32_t>& key) {
+    const auto& fs = *st.fs_ir;
+    bool ok = key.push(static_cast<uint32_t>(ps.params.size())) && key.push(st.rs.flags & abi::kPipeRsTwoSide) &&
+              key.push(st.rs.clip_mask);
+    for (uint8_t p : ps.params) ok &= key.push(uint32_t{static_cast<uint8_t>(fs.inputs[p].sem)} << 8 | fs.inputs[p].index);
+    for (const auto& in : st.vs_ir->inputs) {
+        uint32_t w = static_cast<uint32_t>(in.sem) << 28, div = 0;
+        for (uint32_t a = 0; a < st.nattrib && in.sem == S::Sem::kGeneric; ++a) {
+            const auto& at = st.attrib[a];
+            if (at.location != in.index || at.slot >= P::kMaxVertexBuffers) continue;
+            w |= 1u, div = st.vb[at.slot].divisor;
+        }
+        ok &= key.push(w) && key.push(div);
+    }
+    return ok;
+}
+
+const VsVariant* vertex_variant(Device& d, Program& p, const P::State& st, const PixelShader& ps, const char*& why) {
+    gpu::Vec<uint32_t> key;
+    if (!vertex_key(st, ps, key)) {
+        why = "out of memory";
+        return nullptr;
+    }
+    auto same = [&](const gpu::Vec<uint32_t>& k) {
+        if (k.size() != key.size()) return false;
+        for (size_t i = 0; i < k.size(); ++i)
+            if (k[i] != key[i]) return false;
+        return true;
+    };
+    for (auto* v : p.vs)
+        if (same(v->key)) return v->vs.code.empty() ? (why = v->vs.why, nullptr) : v;
+    evict(p.vs);
+    auto* v = gpu::make<VsVariant>();
+    if (!v || !p.vs.push(v)) {
+        gpu::destroy(v);
+        why = "out of memory";
+        return nullptr;
+    }
+    v->key = static_cast<gpu::Vec<uint32_t>&&>(key);
+    if (!compile_vertex(d.isa, st, ps.params.data(), static_cast<uint32_t>(ps.params.size()), v->vs) || v->vs.code.empty()) {
+        why = v->vs.why ? v->vs.why : "vertex shader";
+        v->vs.code.clear();
+        v->vs.why = why;
+        return nullptr;
+    }
+    return v;
+}
+
+// Code lives in its own heap until the heap is reset as a whole. Submission
+// is synchronous, so no queued work can still run code from before a reset.
+bool upload(Device& d, const gpu::Vec<uint32_t>& code, uint64_t& mc, uint32_t& gen) {
+    if (gen == d.code_gen && mc) return true;
+    // GFX10 and GFX11 prefetch past S_ENDPGM: keep 256 bytes of slack.
+    const uint32_t bytes = (static_cast<uint32_t>(code.size()) * 4u + 256u + 255u) & ~255u;
+    if (bytes > d.code_bytes) return false;
+    if (d.code_used + bytes > d.code_bytes) d.code_used = 0, ++d.code_gen;
+    auto* dst = reinterpret_cast<uint8_t*>(d.vram + d.code + d.code_used);
+    for (size_t i = 0; i < code.size(); ++i) abi::wr_le32(dst + 4 * i, code[i]);
+    __builtin_memset(dst + 4 * code.size(), 0, bytes - 4 * code.size());
+    mc = d.mc + d.code + d.code_used;
+    gen = d.code_gen;
+    d.code_used += bytes;
+    return true;
+}
+
+// Per-draw descriptors and staged data, after the resident depth tiles.
+struct Frame {
+    Device& d;
+    uint32_t used = 0;
+    uint8_t* alloc(uint64_t size, uint64_t& mc, uint32_t align = 256) {
+        const uint32_t pos = (used + align - 1) & ~(align - 1);
+        if (!size || pos >= d.render_bytes || size > d.render_bytes - pos) return nullptr;
+        mc = d.mc + d.render + pos;
+        used = pos + static_cast<uint32_t>(size);
+        return reinterpret_cast<uint8_t*>(d.vram + d.render + pos);
+    }
+};
+
+// GPU address of a hardware-mode VRAM offset
+uint64_t vram_mc(const Device& d, uint64_t off) {
+    return d.mc + (reinterpret_cast<uintptr_t>(d.base.pixels) - d.vram) + off;
+}
+
+bool in_vram(const Device& d, const P::Mem& m) {
+    return m.size && m.vram < d.base.vram_bytes && m.size <= d.base.vram_bytes - m.vram;
+}
+
+P::Surface host_surface(const Device& d, P::Surface s) {
+    s.mem.vram = host_address(d, s.mem.vram);
+    return s;
+}
+
+bool target_format(F fmt, const FormatInfo*& f) {
+    f = format_info(fmt);
+    return f && f->cb;
+}
+
+// Everything pipe_draw_supported decides; pipe_draw fills the DrawState from it.
+struct Plan {
+    const PsVariant* ps = nullptr;
+    const VsVariant* vs = nullptr;
+    uint32_t width = 0, height = 0, ntargets = 0;
+    bool depth = false, noop = false;
+};
+
+const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& pl) {
+    if (!d.gfx.ready) return "graphics ring lost";
+    if (!st.vs || !st.fs || !st.vs_ir || !st.fs_ir) return "fixed function";
+    if (st.gs_ir || st.tcs_ir || st.tes_ir) return "geometry or tessellation stage";
+    if (st.so.nbuf) return "stream output";
+    if (st.count_samples || st.count_prims || st.count_stats) return "queries";
+    if (st.gfx_stores) return "fragment stores";
+    if (st.views != 1) return "viewports";
+    const uint32_t rs = st.rs.flags;
+    if (rs & abi::kPipeRsDiscard) {
+        pl.noop = true;
+        return nullptr;
+    }
+    if (draw.prim < abi::PipePrim::kTriangles || draw.prim > abi::PipePrim::kPolygon) return "primitive type";
+    if (st.rs.poly_front != abi::PipePolyMode::kFill || st.rs.poly_back != abi::PipePolyMode::kFill) return "polygon mode";
+    if (rs & (abi::kPipeRsPolyStipple)) return "polygon stipple";
+    if (rs & abi::kPipeRsDepthClamp) return "depth clamp";
+    if ((rs & abi::kPipeRsOffsetFill) && (st.rs.offset_factor != 0 || st.rs.offset_units != 0)) return "polygon offset";
+    if (P::target_samples(st) != 1) return "multisampling";
+    if (!(st.ms.mask & 1) || st.ms.alpha_to_coverage || st.ms.alpha_to_one) return "sample mask";
+    if (st.ds.stencil) return "stencil";
+    if (st.ds.bounds) return "depth bounds";
+    if (st.stencil.valid()) return "separate stencil";
+    if (st.ib.restart && draw.indexed && st.ib.index_bytes == 1) return "8-bit restart";
+    // Targets: linear, 256-byte aligned rows in VRAM.
+    pl.width = pl.height = UINT32_MAX;
+    for (uint32_t i = 0; i < st.ncolor && i < P::kMaxTargets; ++i) {
+        const auto& c = st.color[i];
+        if (!c.valid()) continue;
+        const FormatInfo* f;
+        if (!target_format(c.fmt, f)) return "target format";
+        if (c.tiling || c.driver_zs || !c.pitch || c.layers != 1) return "target layout";
+        if (c.pitch & 255) return "target pitch";
+        if (!in_vram(d, c.mem)) return "target memory";
+        if (vram_mc(d, c.mem.vram) & 255) return "target alignment";
+        if (c.width > 16384 || c.height > 16384 || uint64_t{c.pitch} * (c.height - 1) + uint64_t{c.width} * P::fmt_info(c.fmt).bytes > c.mem.size)
+            return "target extent";
+        const auto& b = st.blend[i];
+        uint32_t ctl;
+        const char* why = nullptr;
+        if (!P::fmt_is_integer(c.fmt) && !b.logic && !blend_control(b, ctl, why)) return why;
+        if (b.logic && P::fmt_info(c.fmt).kind == P::kFloat) return "logic op on float target";
+        if (c.width < pl.width) pl.width = c.width;
+        if (c.height < pl.height) pl.height = c.height;
+        pl.ntargets = i + 1;
+    }
+    pl.depth = st.zs.valid() && st.ds.depth_test;
+    if (pl.depth) {
+        const auto& z = st.zs;
+        if (z.fmt != F::kZ24UnormS8Uint && z.fmt != F::kZ32Float) return "depth format";
+        if (z.tiling || z.driver_zs || !z.pitch || z.layers != 1 || !in_vram(d, z.mem)) return "depth layout";
+        if (!pl.ntargets) pl.width = z.width, pl.height = z.height;
+        if (z.width != pl.width || z.height != pl.height) return "depth size";
+    }
+    if (!pl.ntargets && !pl.depth) return "no targets";
+    if (pl.width > 16384 || pl.height > 16384 || !pl.width || !pl.height) return "target size";
+    // Viewport within the signed rasterizer range.
+    const auto& vp = st.vp;
+    auto fits = [](float v) { return v >= -32768.0f && v < 32768.0f; };
+    if (!(vp.w > 0) || vp.h == 0 || !fits(vp.x) || !fits(vp.y) || !fits(vp.x + vp.w) || !fits(vp.y + vp.h) ||
+        !(vp.znear >= 0 && vp.znear <= 1 && vp.zfar >= 0 && vp.zfar <= 1)) return "viewport";
+    // Textures of the pixel shader.
+    for (const auto& smp : st.fs_ir->samplers) {
+        if (smp.unit >= P::kMaxUnits) return "texture unit";
+        const auto& b = st.tex[1][smp.unit];
+        if (!b.bound()) continue;
+        uint64_t off, bytes;
+        uint32_t samp[4];
+        const char* why = nullptr;
+        if (!image_view(b.tex, off, bytes, why) || !sampler_descriptor(d.isa, b, samp, why)) return why;
+        if (!in_vram(d, b.tex.mem)) return "texture memory";
+        const uint32_t last = b.tex.max_level < b.tex.levels - 1 ? b.tex.max_level : b.tex.levels - 1;
+        if (last > b.tex.base_level && b.samp.mip != abi::PipeMipFilter::kNone) return "mipmapped texture";
+    }
+    // Vertex buffers in VRAM, formats, strides and alignment the typed V# takes.
+    for (uint32_t a = 0; a < st.nattrib; ++a) {
+        const auto& at = st.attrib[a];
+        if (at.slot >= P::kMaxVertexBuffers) return "vertex buffer";
+        const auto& vb = st.vb[at.slot];
+        if (!in_vram(d, vb.mem)) return "vertex buffer memory";
+        uint32_t w[4];
+        const char* why = nullptr;
+        if (!vertex_descriptor(d.isa, at.fmt, vb.stride, vram_mc(d, vb.mem.vram) + at.offset, vb.mem.size, w, why)) return why;
+    }
+    if (draw.indexed && (!in_vram(d, st.ib.mem) || !st.ib.index_bytes)) return "index buffer memory";
+    for (uint32_t s = 0; s < 2; ++s) {
+        const auto& cbufs = s ? st.fs_ir->cbufs : st.vs_ir->cbufs;
+        for (const auto& u : cbufs) {
+            if (u.binding >= P::kMaxCbufs) return "constant buffer";
+            const auto& c = st.cb[s][u.binding];
+            if (!c.cpu && c.bytes && !in_vram(d, c.mem)) return "constant buffer memory";
+        }
+    }
+    PixelKey key;
+    key.flat_colors = rs & abi::kPipeRsFlatShade;
+    key.targets = static_cast<uint8_t>(pl.ntargets ? pl.ntargets : 1);
+    const char* why = nullptr;
+    pl.ps = pixel_variant(d, *prog(st.fs), key, why);
+    if (!pl.ps) return why;
+    pl.vs = vertex_variant(d, *prog(st.vs), st, pl.ps->ps, why);
+    return pl.vs ? nullptr : why;
+}
+
+bool supported(FbDev* self, const P::State& st, const P::Draw& draw) {
+    auto& d = *reinterpret_cast<Device*>(self);
+    Plan pl;
+    const char* why = plan_draw(d, st, draw, pl);
+    if (why) self->pipe_reason = why;
+    return !why;
+}
+
+void raw_descriptor(Isa isa, uint8_t* dst, uint64_t mc, uint64_t bytes) {
+    raw_buffer(isa, dst, mc, bytes > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(bytes));
+}
+
+// Constant buffer table: one raw V# per binding of the stage.
+bool constants(Frame& f, const P::State& st, uint32_t stage, const S::Module& ir, uint64_t& table) {
+    auto* t = f.alloc(16 * P::kMaxCbufs, table);
+    if (!t) return false;
+    __builtin_memset(t, 0, 16 * P::kMaxCbufs);
+    for (const auto& u : ir.cbufs) {
+        const auto& c = st.cb[stage][u.binding];
+        if (!c.bytes) continue;
+        uint64_t mc;
+        if (c.cpu) {
+            auto* dst = f.alloc(c.bytes, mc, 16);
+            if (!dst) return false;
+            __builtin_memcpy(dst, c.cpu, c.bytes);
+        } else {
+            mc = vram_mc(f.d, c.mem.vram);
+        }
+        raw_descriptor(f.d.isa, t + 16 * u.binding, mc, c.cpu ? c.bytes : c.mem.size < c.bytes ? c.mem.size : c.bytes);
+    }
+    return true;
+}
+
+// Vertex input table. Descriptors start at the draw's first record, so the
+// hardware vertex index counts from it (sequential first or base vertex), and
+// instance rate ones at the base instance.
+bool inputs(Frame& f, const P::State& st, const P::Draw& draw, int64_t base, uint64_t& table) {
+    const auto& ir = *st.vs_ir;
+    const uint32_t n = static_cast<uint32_t>(ir.inputs.size());
+    auto* t = f.alloc(16 * n + 16, table);
+    if (!t) return false;
+    __builtin_memset(t, 0, 16 * n + 16);
+    abi::wr_le32(t + 16 * n, static_cast<uint32_t>(base));
+    for (uint32_t i = 0; i < n; ++i) {
+        const auto& io = ir.inputs[i];
+        if (io.sem != S::Sem::kGeneric) continue;
+        const P::Attrib* attr = nullptr;
+        for (uint32_t a = 0; a < st.nattrib; ++a)
+            if (st.attrib[a].location == io.index) attr = &st.attrib[a];
+        uint64_t mc;
+        if (attr) {
+            const auto& vb = st.vb[attr->slot];
+            const int64_t start = (vb.divisor ? int64_t{draw.base_instance} : base) * vb.stride + attr->offset;
+            if (start < 0) return false;
+            const uint64_t at = static_cast<uint64_t>(start);
+            const uint64_t span = at < vb.mem.size ? vb.mem.size - at : 0;
+            uint32_t w[4];
+            const char* why;
+            if (!vertex_descriptor(f.d.isa, attr->fmt, vb.stride, vram_mc(f.d, vb.mem.vram) + at, span, w, why)) return false;
+            for (uint32_t j = 0; j < 4; ++j) abi::wr_le32(t + 16 * i + 4 * j, w[j]);
+        } else {
+            auto* dst = f.alloc(16, mc, 16);
+            if (!dst || io.index >= P::kMaxAttribs) return false;
+            for (uint32_t j = 0; j < 4; ++j) abi::wr_le32(dst + 4 * j, st.attrib_value[io.index][j]);
+            raw_descriptor(f.d.isa, t + 16 * i, mc, 16);
+        }
+    }
+    return true;
+}
+
+// T# and S# of every pixel shader sampler unit, kImageStride bytes apart.
+bool images(Frame& f, const P::State& st, uint64_t& table) {
+    uint32_t units = 1;
+    for (const auto& s : st.fs_ir->samplers)
+        if (s.unit + 1 > units) units = s.unit + 1;
+    auto* t = f.alloc(uint64_t{kImageStride} * units, table);
+    if (!t) return false;
+    __builtin_memset(t, 0, kImageStride * units);
+    for (const auto& s : st.fs_ir->samplers) {
+        const auto& b = st.tex[1][s.unit];
+        if (!b.bound()) continue;
+        ImageView v;
+        uint32_t samp[4];
+        const char* why;
+        if (!image_descriptor(f.d.isa, b.tex, vram_mc(f.d, b.tex.mem.vram), v, why) ||
+            !sampler_descriptor(f.d.isa, b, samp, why)) return false;
+        uint8_t* dst = t + kImageStride * s.unit;
+        for (uint32_t i = 0; i < 8; ++i) abi::wr_le32(dst + 4 * i, v.words[i]);
+        for (uint32_t i = 0; i < 4; ++i) abi::wr_le32(dst + 32 + 4 * i, samp[i]);
+    }
+    return true;
+}
+
+// Index data: resident 16/32-bit indices directly, otherwise rewritten with
+// the base vertex applied. Returns the vertex base the descriptors add.
+bool indices(Frame& f, const P::State& st, const P::Draw& draw, DrawState& s, int64_t& base) {
+    const auto& ib = st.ib;
+    const uint32_t n = ib.index_bytes;
+    base = draw.indexed ? draw.base_vertex : draw.first;
+    if (!draw.indexed) return true;
+    const uint64_t first = uint64_t{draw.first} * n;
+    if ((n != 1 && n != 2 && n != 4) || first > ib.mem.size || uint64_t{draw.count} * n > ib.mem.size - first) return false;
+    s.restart = ib.restart;
+    if (n != 1 && draw.base_vertex >= 0 && !((ib.mem.vram + first) & (n - 1))) {
+        s.index_mc = vram_mc(f.d, ib.mem.vram) + first;
+        s.index_bytes = n;
+        s.restart_index = n == 2 ? ib.restart_index & 0xffffu : ib.restart_index;
+        return true;
+    }
+    // Rewrite: apply a negative base vertex, widen 8-bit indices.
+    const auto* src = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(host_address(f.d, ib.mem.vram))) + first;
+    const uint32_t restart = ib.restart_index & (n == 1 ? 0xffu : n == 2 ? 0xffffu : ~0u);
+    s.index_bytes = 4;
+    s.restart_index = ~0u;
+    auto* dst = f.alloc(uint64_t{draw.count} * 4, s.index_mc);
+    if (!dst) return false;
+    for (uint32_t i = 0; i < draw.count; ++i, src += n) {
+        const uint32_t raw = n == 1 ? *src : n == 2 ? abi::rd_le16(src) : abi::rd_le32(src);
+        if (ib.restart && raw == restart) {
+            abi::wr_le32(dst + 4 * i, ~0u);
+            continue;
+        }
+        const int64_t id = int64_t{raw} + draw.base_vertex;
+        // Negative vertices are undefined in GL and Vulkan: fetch vertex 0.
+        abi::wr_le32(dst + 4 * i, id < 0 ? 0 : static_cast<uint32_t>(id));
+    }
+    base = 0;
+    return true;
+}
+
+// Linear depth stays in native tiles at the start of the render arena while
+// only this backend touches it; every other access resolves it first.
+uint32_t depth_reserve(const Device& d) {
+    if (!d.cached_z.valid()) return 0;
+    DepthLayout l;
+    return l.init(d.isa, d.read(d.regs.gb_addr_config), d.cached_z.width, d.cached_z.height) ? l.bytes : d.render_bytes;
+}
+
+void overlap_resolve(Device& d, uint64_t off, uint64_t size) {
+    if (size && depth_overlaps(d, static_cast<uintptr_t>(host_address(d, off)), size)) (void)depth_resolve(d);
+}
+
+bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
+    auto& d = *reinterpret_cast<Device*>(self);
+    Plan pl;
+    if (const char* why = plan_draw(d, st, draw, pl)) {
+        self->pipe_reason = why;
+        return false;
+    }
+    if (pl.noop || !draw.count || !draw.instances) {
+        ++d.hw_noop;
+        return true;
+    }
+    // Memory the draw reads or writes other than its own depth buffer.
+    for (uint32_t i = 0; i < pl.ntargets; ++i)
+        if (st.color[i].valid()) overlap_resolve(d, st.color[i].mem.vram, st.color[i].mem.size);
+    for (const auto& smp : st.fs_ir->samplers) overlap_resolve(d, st.tex[1][smp.unit].tex.mem.vram, st.tex[1][smp.unit].tex.mem.size);
+    for (uint32_t a = 0; a < st.nattrib; ++a) overlap_resolve(d, st.vb[st.attrib[a].slot].mem.vram, st.vb[st.attrib[a].slot].mem.size);
+    if (draw.indexed) overlap_resolve(d, st.ib.mem.vram, st.ib.mem.size);
+    DrawState s{.isa = d.isa, .attr_ring = d.attr_ring ? d.mc + d.attr_ring : 0};
+    s.width = pl.width, s.height = pl.height;
+    if (pl.depth) {
+        DepthLayout layout;
+        const P::Surface zs = host_surface(d, st.zs);
+        if (!layout.init(d.isa, d.read(d.regs.gb_addr_config), zs.width, zs.height) || layout.bytes > d.render_bytes / 2) {
+            self->pipe_reason = "depth size";
+            return false;
+        }
+        if (!depth_acquire(d, zs, layout)) return false;
+        s.depth = d.mc + d.render;
+        s.depth_func = st.ds.depth_func;
+        s.depth_write = st.ds.depth_write;
+    }
+    Frame f{d};
+    f.used = (depth_reserve(d) + 65535u) & ~65535u;
+    auto* ps = const_cast<PsVariant*>(pl.ps);
+    auto* vs = const_cast<VsVariant*>(pl.vs);
+    if (!upload(d, ps->ps.fs.code, ps->mc, ps->gen) || !upload(d, vs->vs.code, vs->mc, vs->gen) ||
+        ps->gen != d.code_gen) {
+        // A reset during the second upload invalidated the first: retry once.
+        if (!upload(d, ps->ps.fs.code, ps->mc, ps->gen) || !upload(d, vs->vs.code, vs->mc, vs->gen)) {
+            self->pipe_reason = "shader too large";
+            return false;
+        }
+    }
+    s.vs = vs->mc, s.ps = ps->mc;
+    int64_t base;
+    uint64_t in_table, vs_cb, ps_cb, img;
+    if (!indices(f, st, draw, s, base) || !inputs(f, st, draw, base, in_table) ||
+        !constants(f, st, 0, *st.vs_ir, vs_cb) || !constants(f, st, 1, *st.fs_ir, ps_cb) || !images(f, st, img)) {
+        self->pipe_reason = "draw memory";
+        return false;
+    }
+    s.vs_user[0] = static_cast<uint32_t>(in_table), s.vs_user[1] = static_cast<uint32_t>(in_table >> 32);
+    s.vs_user[2] = static_cast<uint32_t>(vs_cb), s.vs_user[3] = static_cast<uint32_t>(vs_cb >> 32);
+    s.vs_user_count = 4;
+    s.vs_vgprs = vs->vs.num_vgprs < 8 ? 8 : vs->vs.num_vgprs;
+    const auto rows = P::coord_rows(st.rs.flags, st.rs.coord_row, s.height);
+    s.ps_user[0] = static_cast<uint32_t>(img), s.ps_user[1] = static_cast<uint32_t>(img >> 32);
+    s.ps_user[2] = static_cast<uint32_t>(ps_cb), s.ps_user[3] = static_cast<uint32_t>(ps_cb >> 32);
+    s.ps_user[4] = gpu::fmath::bits(rows.scale), s.ps_user[5] = gpu::fmath::bits(rows.offset);
+    s.ps_user_count = kPixelUserSgprs;
+    const auto& pso = ps->ps;
+    s.ps_general = true;
+    s.ps_vgprs = pso.fs.num_vgprs;
+    s.ps_input_ena = pso.input_ena;
+    s.col_format = pso.col_format;
+    s.z_format = pso.z_format;
+    s.db_shader = pso.db_control;
+    s.vs_params = s.ps_params = static_cast<uint32_t>(pso.params.size());
+    for (uint32_t p = 0; p < pso.params.size(); ++p) {
+        const auto& in = st.fs_ir->inputs[pso.params[p]];
+        bool linked = false;
+        for (const auto& o : st.vs_ir->outputs) linked |= o.sem == in.sem && o.index == in.index;
+        // Unwritten inputs read (0, 0, 0, 1) as in the software pipe.
+        s.ps_input_cntl[p] = (linked ? p : 0x20u | (1u << 8)) | (uint32_t{pso.flat[p]} << 10);
+    }
+    // Colour targets
+    s.ntargets = pl.ntargets ? pl.ntargets : 1;
+    s.shader_mask = 0;
+    bool logic = false;
+    for (uint32_t i = 0; i < pl.ntargets; ++i) {
+        const auto& c = st.color[i];
+        if (!c.valid()) continue;
+        const FormatInfo* fi;
+        target_format(c.fmt, fi);
+        auto& t = s.targets[i];
+        const bool exported = pso.mrt_mask >> i & 1;
+        t.mc = vram_mc(d, c.mem.vram), t.pitch = c.pitch, t.bytes = P::fmt_info(c.fmt).bytes;
+        t.format = fi->cb, t.number = fi->number, t.swap = fi->swap;
+        t.mask = exported ? st.blend[i].color_mask & 15 : 0;
+        const char* why;
+        if (!P::fmt_is_integer(c.fmt) && !st.blend[i].logic) blend_control(st.blend[i], t.blend, why);
+        logic |= st.blend[i].logic;
+        if (exported) s.shader_mask |= 15u << (4 * i);
+    }
+    if (logic) s.rop3 = rop3(st.blend[0].logic_op);
+    for (uint32_t c = 0; c < 4; ++c) s.blend_color[c] = st.blend_color[c];
+    // Raster state
+    s.native_vs = true;
+    s.prim = draw.prim;
+    s.vertices = draw.count;
+    s.instances = draw.instances;
+    s.instance_id = vs->vs.instance_id;
+    s.cull = st.rs.cull;
+    s.front_ccw = st.rs.flags & abi::kPipeRsFrontCcw;
+    s.half_z = st.rs.flags & abi::kPipeRsClipHalfZ;
+    s.flat_first = st.rs.flags & abi::kPipeRsFlatFirst;
+    s.vp_x = st.vp.x, s.vp_y = st.vp.y, s.vp_w = st.vp.w, s.vp_h = st.vp.h;
+    s.vp_near = st.vp.znear, s.vp_far = st.vp.zfar;
+    s.x0 = 0, s.y0 = 0, s.x1 = s.width, s.y1 = s.height;
+    if (st.scissor_en) {
+        const auto& r = st.scissor;
+        if (r.x >= s.width || r.y >= s.height || !r.w || !r.h) {
+            ++d.hw_noop;
+            return true;
+        }
+        s.x0 = r.x, s.y0 = r.y;
+        if (r.w < s.width - r.x) s.x1 = r.x + r.w;
+        if (r.h < s.height - r.y) s.y1 = r.y + r.h;
+    }
+    uint32_t cmd[kDrawMaxDw];
+    const uint32_t n = emit_draw(cmd, kDrawMaxDw, s);
+    if (!n) {
+        self->pipe_reason = "draw state";
+        return false;
+    }
+    if (!gfx_ring_submit(d, d.gfx, cmd, n)) {
+        d.graphics_info = "draw_failed";
+        return false;
+    }
+    if (pl.depth && s.depth_write) d.z_dirty = true;
+    d.invalidate();
+    ++d.hw_draws;
+    return true;
+}
+
+// Colour by the compute fill, depth in the resident tiles when that is all.
+bool clear(FbDev* self, P::State& st, const P::Clear& op) {
+    auto& d = *reinterpret_cast<Device*>(self);
+    const bool all = op.mask & abi::kPipeClearNoMasks;
+    if (!d.queue.ready || !self->hw_fill_area) return false;
+    if (st.scissor_en && !all) {
+        self->pipe_reason = "scissored clear";
+        return false;
+    }
+    if (P::target_samples(st) != 1) {
+        self->pipe_reason = "multisampled clear";
+        return false;
+    }
+    uint8_t pixel[16];
+    if (op.mask & abi::kPipeClearColor) {
+        for (uint32_t i = 0; i < st.ncolor && i < P::kMaxTargets; ++i) {
+            const auto& c = st.color[i];
+            if (!c.valid()) continue;
+            const uint32_t bytes = P::fmt_info(c.fmt).bytes;
+            if ((bytes != 1 && bytes != 2 && bytes != 4) || c.tiling || c.driver_zs || c.layers != 1 || !c.pitch ||
+                !in_vram(d, c.mem) || (!all && (st.blend[i].color_mask & 15) != 15) ||
+                !gpu::sw::sw_pack_clear(c.fmt, op, pixel)) {
+                self->pipe_reason = "colour clear";
+                return false;
+            }
+        }
+    }
+    const auto& z = st.zs;
+    const bool depth = (op.mask & abi::kPipeClearDepth) && (all || st.ds.depth_write) && z.valid();
+    const uint32_t stencil = op.mask & abi::kPipeClearStencil && z.valid() ? (all ? 255u : st.ds.front.writemask) : 0;
+    if ((depth || stencil) && ((z.fmt != F::kZ24UnormS8Uint && z.fmt != F::kZ32Float) || z.tiling || z.driver_zs ||
+                               !z.pitch || z.layers != 1 || !in_vram(d, z.mem))) {
+        self->pipe_reason = "depth clear";
+        return false;
+    }
+    if (op.mask & abi::kPipeClearColor) {
+        for (uint32_t i = 0; i < st.ncolor && i < P::kMaxTargets; ++i) {
+            const auto& c = st.color[i];
+            if (!c.valid()) continue;
+            overlap_resolve(d, c.mem.vram, c.mem.size);
+            const uint32_t bytes = P::fmt_info(c.fmt).bytes;
+            gpu::sw::sw_pack_clear(c.fmt, op, pixel);
+            const uint32_t value = bytes == 1 ? pixel[0] : bytes == 2 ? abi::rd_le16(pixel) : abi::rd_le32(pixel);
+            if (!self->hw_fill_area(self, Area{c.mem.vram, c.pitch}, c.width, c.height, bytes, value)) return false;
+        }
+    }
+    if (depth || stencil) {
+        const P::Surface zs = host_surface(d, z);
+        const float v = gpu::fmath::clamp(op.depth, 0.f, 1.f);
+        const bool packed = z.fmt == F::kZ24UnormS8Uint;
+        const uint32_t mask = packed ? (depth ? 0xffffffu : 0) | (stencil << 24) : (depth ? ~0u : 0);
+        const uint32_t bits = packed ? gpu::sw::unorm24(v) | (uint32_t{op.stencil} << 24) : gpu::fmath::bits(v);
+        const float native = packed ? float(bits & 0xffffffu) / 16777215.f : v;
+        if (mask && !(depth && !stencil && depth_clear_tiles(d, zs, gpu::fmath::bits(native)))) {
+            if (!depth_resolve(d) || !depth_fill(d, zs, bits, mask)) return false;
+        }
+    }
+    ++d.hw_clears;
+    return true;
+}
+
+} // namespace
+
+P::Shader* graphics_create(Device& d, const S::Module& ir) {
+    if (!d.base.pipe_draw || (ir.stage != S::Stage::kVertex && ir.stage != S::Stage::kFragment)) {
+        d.base.pipe_reason = "graphics stage";
+        return nullptr;
+    }
+    if (!ir.sbufs.empty() || !ir.images.empty()) {
+        d.base.pipe_reason = "storage access";
+        return nullptr;
+    }
+    auto* p = gpu::make<Program>();
+    if (!p) return nullptr;
+    p->ir = &ir;
+    // Pixel shaders compile once for the common key to report refusals early.
+    if (ir.stage == S::Stage::kFragment) {
+        const char* why = nullptr;
+        if (!pixel_variant(d, *p, PixelKey{}, why)) {
+            d.base.pipe_reason = why;
+            gpu::destroy(p);
+            return nullptr;
+        }
+    }
+    return reinterpret_cast<P::Shader*>(p);
+}
+
+void graphics_destroy(P::Shader* sh) { gpu::destroy(prog(sh)); }
+
+void attach_pipe3d(Device& d) {
+    if (!d.code) {
+        for (uint32_t size = 4u << 20; size >= (256u << 10); size >>= 1)
+            if ((d.code = d.alloc(size, 65536))) {
+                d.code_bytes = size;
+                break;
+            }
+        if (!d.code) return;
+    }
+    auto& b = d.base;
+    b.pipe_caps = [](FbDev*, abi::PipeCaps& c) {
+        // Software runs what the driver declines while layouts are linear.
+        gpu::sw::sw_pipe_caps(c);
+        if (c.max_cs_threads > 1024) c.max_cs_threads = 1024;
+        if (c.max_cs_size_x > 1024) c.max_cs_size_x = 1024;
+        if (c.max_cs_size_y > 1024) c.max_cs_size_y = 1024;
+        if (c.max_cs_size_z > 1024) c.max_cs_size_z = 1024;
+        if (c.max_cs_shared > 65536) c.max_cs_shared = 65536;
+    };
+    b.pipe_fmt_caps = [](FbDev*, abi::PipeFmt f) { return gpu::sw::sw_pipe_fmt_caps(f); };
+    b.pipe_draw_supported = supported;
+    b.pipe_draw = draw;
+    b.pipe_clear = clear;
+    b.pipe_tex_views = true;
+    b.pipe_2d_pitch = 256;
+    b.pipe_tex_linear = true;
+    b.pipe_cpu_upload = true;
+    b.tex_pitch_align = 256;
+    b.pipe_tex_row_align = 256; // the CB and texture unit take linear rows at 256 bytes
+    // Every CPU or software access waits for the GPU first: write back the tiles.
+    b.hw_wait_idle = [](FbDev* self) { (void)depth_resolve(*reinterpret_cast<Device*>(self)); };
+    b.pipe_resolve_host = [](FbDev* self, uintptr_t ptr, uint64_t size) {
+        return depth_resolve_host(*reinterpret_cast<Device*>(self), ptr, size);
+    };
+    b.pipe_cpu_wrote = [](FbDev* self, uint64_t off, uint64_t size) {
+        auto& dev = *reinterpret_cast<Device*>(self);
+        if (depth_overlaps(dev, static_cast<uintptr_t>(host_address(dev, off)), size)) depth_discard(dev);
+    };
+    b.hw_vram_free = [](FbDev* self, uint64_t off, uint64_t size) {
+        auto& dev = *reinterpret_cast<Device*>(self);
+        if (depth_overlaps(dev, reinterpret_cast<uintptr_t>(self->pixels) + off, size)) depth_discard(dev);
+    };
+    b.hw_3d_accel = true;
+    b.hw_depth24 = true;
+    d.graphics_info = "pipe_draw";
+}
+
+} // namespace fb::rdna

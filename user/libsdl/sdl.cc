@@ -185,6 +185,11 @@ Uint32 sdl_get_ticks_ms() {
                                static_cast<uint32_t>(tv.tv_usec) / 1000u);
 }
 
+void open_input() {
+    if (g_kbd_fd < 0)   g_kbd_fd   = open("/dev/kbd", O_RDONLY | O_EXCL | O_CLOEXEC);
+    if (g_mouse_fd < 0) g_mouse_fd = open("/dev/mouse", O_RDONLY | O_EXCL | O_CLOEXEC);
+}
+
 void pump_audio_slice() {
     if (g_snd_fd < 0 || g_audio_paused || !g_audio_spec.callback) return;
     const uint32_t now_ms = sdl_get_ticks_ms();
@@ -211,8 +216,7 @@ int SDL_Init(Uint32 flags) {
 
 int SDL_InitSubSystem(Uint32 flags) {
     if (flags & SDL_INIT_VIDEO) {
-        if (g_kbd_fd < 0)   g_kbd_fd   = open("/dev/kbd", O_RDONLY);
-        if (g_mouse_fd < 0) g_mouse_fd = open("/dev/mouse", O_RDONLY);
+        open_input();
     }
     return 0;
 }
@@ -426,8 +430,7 @@ int SDL_PollEvent(SDL_Event* event) {
     }
     static uint32_t hid_retry = 0;
     if ((g_kbd_fd < 0 || g_mouse_fd < 0) && (++hid_retry & 63u) == 1u) {
-        if (g_kbd_fd < 0)   g_kbd_fd   = open("/dev/kbd", O_RDONLY);
-        if (g_mouse_fd < 0) g_mouse_fd = open("/dev/mouse", O_RDONLY);
+        open_input();
     }
     if (g_kbd_fd >= 0) {
         if (g_kbd_head >= g_kbd_count) {

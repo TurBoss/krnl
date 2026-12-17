@@ -33,6 +33,8 @@ struct Compiler : Encoder {
     uint32_t uniform_binding = S::kNoRel;
     FragmentIo* io = nullptr;
     uint32_t live = 0;
+    const char* why = nullptr;
+    bool instance_id = false;
 
     Compiler(Isa isa, const S::Module& m, gpu::Vec<uint32_t>& out) : Encoder{isa, out}, ir(m) {}
 
@@ -40,46 +42,68 @@ struct Compiler : Encoder {
     uint32_t vs_output(uint32_t i) const { return vs_input(static_cast<uint32_t>(ir.inputs.size()) + i); }
     uint32_t tex_ops() const { return vs_output(static_cast<uint32_t>(ir.outputs.size())); }
 
-    // One raw attribute descriptor for each declared input. The caller
-    // validates the index and vertex buffer extents. Expand absent
-    // components to (0,0,0,1) as in the shared vertex fetch path.
+    // Record of an instance rate attribute: the instance index / divisor in Addr.
+    uint32_t instance_record(uint32_t divisor) {
+        instance_id = true;
+        const uint32_t x = instance_vgpr(gfx11());
+        if (divisor == 1) return x;
+        uint32_t l = 0;
+        while ((1ull << l) < divisor) ++l;
+        if (!(divisor & (divisor - 1))) {
+            v2_imm(UShr, Addr, l, x);
+            return Addr;
+        }
+        // Round-up multiply: q = (t + ((x - t) >> 1)) >> (l - 1), t = mulhi(x, m)
+        const auto m = static_cast<uint32_t>(((1ull << 32) * ((1ull << l) - divisor)) / divisor + 1);
+        mul_hi_imm(T, m, x);
+        v2(ISub, Addr, v(x), T);
+        v2_imm(UShr, Addr, 1, Addr);
+        v2(IAdd, Addr, v(T), Addr);
+        if (l > 1) v2_imm(UShr, Addr, l - 1, Addr);
+        return Addr;
+    }
+
+    // One typed V# per bound input (vertex_descriptor): the hardware converts the
+    // format and supplies (0,0,0,1) for absent components. An unbound input is a
+    // raw current value.
     bool fetch_inputs(const gpu::pipe::State& st) {
-        using F = abi::PipeFmt;
         for (uint32_t i = 0; i < ir.inputs.size(); ++i) {
             const auto& in = ir.inputs[i];
-            if (in.sem != S::Sem::kGeneric || in.index >= gpu::pipe::kMaxAttribs) return false;
-            uint32_t stride = 0, count = 4; // unbound input is a single current value
-            for (uint32_t a = 0; a < st.nattrib; ++a) {
-                const auto& attr = st.attrib[a];
-                if (attr.location != in.index) continue;
-                if (attr.slot >= gpu::pipe::kMaxVertexBuffers) return false;
-                const auto& vb = st.vb[attr.slot];
-                if (vb.divisor || ((attr.offset | vb.stride) & 3u)) return false;
-                stride = vb.stride;
-                switch (attr.fmt) {
-                case F::kR32Float: count = 1; break;
-                case F::kR32G32Float: count = 2; break;
-                case F::kR32G32B32Float: count = 3; break;
-                case F::kR32G32B32A32Float: count = 4; break;
-                default: return false;
-                }
-            }
-            descriptor(false, i);
-            imm(Addr, stride);
-            if (stride) {
-                // Raw V# bounds check the byte offset. Keep a large vertex
-                // ID from wrapping the multiply back into a valid record.
-                mul_lo(Addr, v(Addr), 0);
-                cmp_imm(UGe, (UINT32_MAX - 15) / stride, 0);
-                v2_imm(Select, Addr, 0xfffffff0u, Addr);
-            }
-            constexpr uint32_t ops[] = {12, 13, 15, 14}; // BUFFER_LOAD_DWORD, X2, X3, X4
             const uint32_t dst = vs_input(i);
-            if (gfx11()) word(0xe0006000u | (19u + count) << 18); // BUFFER_LOAD_B32..B128 OFFEN, GLC, DLC
-            else word(0xe000d000u | ops[count - 1] << 18);
-            word((gfx11() ? 0x80430000u : 0x80030000u) | dst << 8 | Addr); // s[12:15], SOFFSET = 0
+            if (in.sem == S::Sem::kVertexId) {
+                // The record number plus the draw's base, a dword after the V# table.
+                word(0xf4000300u); // S_LOAD_DWORD s12, s[0:1]
+                word((gfx11() ? 0xf8000000u : 0xfa000000u) | static_cast<uint32_t>(ir.inputs.size()) * 16u);
+                wait_lgkm();
+                v2(IAdd, dst, 12, 0);
+                for (uint32_t c = 1; c < 4; ++c) copy(dst + c, dst);
+                continue;
+            }
+            if (in.sem == S::Sem::kInstanceId) {
+                // Zero-based; the draw programs the VGPR count (DrawState::instance_id).
+                instance_id = true;
+                for (uint32_t c = 0; c < 4; ++c) copy(dst + c, instance_vgpr(gfx11()));
+                continue;
+            }
+            if (in.sem != S::Sem::kGeneric || in.index >= gpu::pipe::kMaxAttribs) return fail("vertex input semantic");
+            const gpu::pipe::Attrib* attr = nullptr;
+            for (uint32_t a = 0; a < st.nattrib; ++a)
+                if (st.attrib[a].location == in.index) attr = &st.attrib[a];
+            if (attr && attr->slot >= gpu::pipe::kMaxVertexBuffers) return fail("vertex buffer");
+            const uint32_t divisor = attr ? st.vb[attr->slot].divisor : 0;
+            const uint32_t record = divisor ? instance_record(divisor) : 0;
+            descriptor(false, i);
+            if (attr) {
+                // BUFFER_LOAD_FORMAT_XYZW IDXEN, GLC, DLC
+                word(gfx11() ? 0xe00c6000u : 0xe00ce000u);
+                word((gfx11() ? 0x80830000u : 0x80030000u) | dst << 8 | record); // s[12:15], SOFFSET = 0
+            } else {
+                imm(Addr, 0);
+                // BUFFER_LOAD_DWORDX4 / B128 OFFEN, GLC, DLC
+                word(gfx11() ? 0xe05c6000u : 0xe038d000u);
+                word((gfx11() ? 0x80430000u : 0x80030000u) | dst << 8 | Addr);
+            }
             wait_vm();
-            for (uint32_t c = count; c < 4; ++c) imm(dst + c, c == 3 ? 0x3f800000 : 0);
         }
         return ok;
     }
@@ -582,22 +606,27 @@ struct Compiler : Encoder {
         if (!io->texture(*this, i, tex_ops(), D)) ok = false;
     }
 
+    bool fail(const char* reason) {
+        if (!why) why = reason;
+        return false;
+    }
+
     bool run() {
         prologue();
         for (const S::Inst& i : ir.code) {
             const auto& info = S::op_info(i.op);
             if (info.cls == S::OpClass::kCtl) control(i);
             else if (info.cls == S::OpClass::kMem) {
-                if (ir.stage != S::Stage::kCompute) return false;
+                if (ir.stage != S::Stage::kCompute) return fail(info.name);
                 memory(i);
             }
             else if (info.cls == S::OpClass::kTex) {
-                if (!io) return false;
+                if (!io) return fail(info.name);
                 texture(i, info);
             }
-            else if (info.cls == S::OpClass::kD) return false;
+            else if (info.cls == S::OpClass::kD) return fail(info.name);
             else alu(i, info);
-            if (!ok) return false;
+            if (!ok) return fail(info.name);
             if (i.dst.file == S::File::kTemp || i.dst.file == S::File::kOutput) commit(i.dst);
         }
         if (ir.stage == S::Stage::kCompute) end();
@@ -640,12 +669,13 @@ bool compile_fragment(Isa target, const S::Module& ir, FragmentIo& io, uint32_t 
     }
     const uint32_t end = temp(ir.temps + ir.inputs.size() + ir.outputs.size(), 0) + (tex ? FragmentIo::kTexRegs : 0);
     const uint32_t regs = wave32_vgpr_alloc(target, end);
-    if (regs > 256) return false;
+    if (regs > 256) return (out.why = "pixel registers"), false;
     Compiler cg(target, ir, out.code);
     cg.io = &io;
     cg.live = live_sgpr;
     if (!cg.fragment(out.derivatives)) {
         out = {};
+        out.why = cg.why ? cg.why : "pixel interface";
         return false;
     }
     out.num_vgprs = regs;
@@ -658,18 +688,21 @@ bool compile_vertex(Isa target, const gpu::pipe::State& st, const uint8_t* fs_in
     if (target > Isa::kGfx11 || !st.vs_ir || !st.fs_ir || count > 32 || st.nattrib > gpu::pipe::kMaxAttribs)
         return false;
     const auto& ir = *st.vs_ir;
-    if (ir.stage != S::Stage::kVertex || st.fs_ir->stage != S::Stage::kFragment || !S::validate(ir) || !ir.sbufs.empty() || !ir.images.empty() ||
-        !ir.samplers.empty() || ir.shared_bytes || st.rs.clip_mask)
+    if (ir.stage != S::Stage::kVertex || st.fs_ir->stage != S::Stage::kFragment || !S::validate(ir) || ir.shared_bytes)
         return false;
+    out.why = !ir.sbufs.empty() || !ir.images.empty() ? "vertex storage access" : !ir.samplers.empty() ? "vertex textures"
+            : st.rs.clip_mask ? "clip planes" : nullptr;
+    if (out.why) return false;
     const uint32_t regs = wave32_vgpr_alloc(target, temp(ir.temps + ir.inputs.size() + ir.outputs.size(), 0));
-    if (regs > 256) return false;
+    if (regs > 256) return (out.why = "vertex registers"), false;
     uint32_t pos = S::kNoRel;
     uint8_t params[32];
     for (uint32_t n = 0; n < count; ++n) params[n] = Compiler::kUnlinked;
     for (uint32_t i = 0; i < ir.outputs.size(); ++i) {
         const auto& o = ir.outputs[i];
-        if (o.sem == S::Sem::kViewport || o.sem == S::Sem::kLayer || o.sem == S::Sem::kCullDist ||
-            (o.sem == S::Sem::kBackColor && (st.rs.flags & abi::kPipeRsTwoSide))) return false;
+        if (o.sem == S::Sem::kViewport || o.sem == S::Sem::kLayer || o.sem == S::Sem::kCullDist)
+            return (out.why = "viewport, layer or cull output"), false;
+        if (o.sem == S::Sem::kBackColor && (st.rs.flags & abi::kPipeRsTwoSide)) return (out.why = "two-sided colour"), false;
         if (o.sem == S::Sem::kPosition && !o.index) pos = i;
         for (uint32_t n = 0; n < count; ++n) {
             if (fs_inputs[n] >= st.fs_ir->inputs.size()) return false;
@@ -677,13 +710,15 @@ bool compile_vertex(Isa target, const gpu::pipe::State& st, const uint8_t* fs_in
             if (o.sem == in.sem && o.index == in.index && o.sem != S::Sem::kPosition) params[n] = static_cast<uint8_t>(i);
         }
     }
-    if (pos == S::kNoRel || ir.outputs.size() >= Compiler::kUnlinked) return false;
+    if (pos == S::kNoRel || ir.outputs.size() >= Compiler::kUnlinked) return (out.why = "no position"), false;
     Compiler cg(target, ir, out.code);
     if (!cg.vertex(st, pos, params, count)) {
         out = {};
+        out.why = cg.why ? cg.why : "vertex interface";
         return false;
     }
     out.num_vgprs = regs;
+    out.instance_id = cg.instance_id;
     return true;
 }
 

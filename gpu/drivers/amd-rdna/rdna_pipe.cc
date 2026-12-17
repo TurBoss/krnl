@@ -17,7 +17,7 @@ constexpr uint32_t kCode = (16u * kBuffers + 255u) & ~255u;
 
 // Image formats and strides are resolved at dispatch time. Keep one
 // specialization for each shader. Buffer addresses are never part of the key.
-struct Program {
+struct Program : ShaderBase {
     ComputeShader cs;
     S::LinearImages key;
 
@@ -71,23 +71,26 @@ struct Layout {
         return true;
     }
 
+    uint64_t host(uint64_t mem) const { return device ? host_address(*device, mem) : mem; }
+
     bool plan(const S::Module& ir, const Program& prog, const P::State& st) {
         if (!reserve(prog.cs)) return false;
         for (const auto& sb : ir.sbufs) {
             if (sb.binding >= P::kMaxStorageBufs) return false;
             const auto& m = st.sbuf[sb.binding];
-            if (!add(sb.binding, m.vram, m.size, sb.writes)) return false;
+            if (!add(sb.binding, host(m.vram), m.size, sb.writes)) return false;
         }
         for (const auto& im : ir.images) {
             const auto& v = prog.key.views[im.unit];
-            const uint64_t ptr = st.img[im.unit].tex.mem.vram;
+            const uint64_t ptr = host(st.img[im.unit].tex.mem.vram);
             if (v.offset > UINTPTR_MAX - ptr ||
                 !add(prog.key.slot[im.unit], ptr + v.offset, v.slice * v.d, im.writes)) return false;
         }
         for (const auto& cb : ir.cbufs) {
             if (cb.binding >= P::kMaxCbufs) return false;
             const auto& c = st.cb[2][cb.binding];
-            if (!add(P::kMaxStorageBufs + cb.binding, reinterpret_cast<uintptr_t>(c.cpu), c.bytes, false)) return false;
+            const uint64_t ptr = c.cpu ? reinterpret_cast<uintptr_t>(c.cpu) : c.mem.size ? host(c.mem.vram) : 0;
+            if (!add(P::kMaxStorageBufs + cb.binding, ptr, c.bytes, false)) return false;
         }
         return true;
     }
@@ -97,7 +100,7 @@ bool launch(Device& d, const ComputeShader& cs, const uint32_t local[3], const L
     QueueDispatch a{};
     for (unsigned i = 0; i < 3; ++i) {
         const uint32_t n = dp.indirect.size >= 12
-            ? abi::rd_le32(reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(dp.indirect.vram)) + 4u * i)
+            ? abi::rd_le32(reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(host_address(d, dp.indirect.vram))) + 4u * i)
             : dp.groups[i];
         if (!n || n > P::kMaxGroups) return true;
         a.groups[i] = a.user[4 + i] = n;
@@ -133,6 +136,7 @@ bool launch(Device& d, const ComputeShader& cs, const uint32_t local[3], const L
 
 P::Shader* create(FbDev* self, const S::Module& ir) {
     auto& d = *reinterpret_cast<Device*>(self);
+    if (ir.stage != S::Stage::kCompute) return graphics_create(d, ir);
     if (!d.queue.ready || !ir.samplers.empty()) {
         self->pipe_reason = d.queue.ready ? "compute sampler" : "compute queue lost";
         return nullptr;
@@ -397,7 +401,10 @@ const char* attach_compute(Device& d) {
     };
     b.pipe_compute_host = true;
     b.pipe_shader_create = create;
-    b.pipe_shader_destroy = [](FbDev*, P::Shader* sh) { gpu::destroy(reinterpret_cast<Program*>(sh)); };
+    b.pipe_shader_destroy = [](FbDev*, P::Shader* sh) {
+        if (reinterpret_cast<ShaderBase*>(sh)->graphics) graphics_destroy(sh);
+        else gpu::destroy(reinterpret_cast<Program*>(sh));
+    };
     b.pipe_dispatch_supported = supported;
     b.pipe_dispatch = dispatch;
     attach_blits(d);

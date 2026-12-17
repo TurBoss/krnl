@@ -21,6 +21,12 @@ inline void raw_buffer(Isa isa, uint8_t* dst, uint64_t address, uint32_t bytes) 
     abi::wr_le32(dst + 12, raw_buffer_control(isa));
 }
 
+// Base of every pipe::Shader: compute programs (rdna_pipe.cc) and graphics
+// stages with their variants (rdna_pipe3d.cc).
+struct ShaderBase {
+    bool graphics = false;
+};
+
 struct Device {
     FbDev base;
     Queue queue;
@@ -31,6 +37,9 @@ struct Device {
     uint32_t attr_ring = 0; // GFX11 attribute ring offset, kAttrRingPerSe per SE
     uint32_t draws = 0, sampled = 0, direct = 0, native_vs = 0, indexed = 0, clears = 0;
     uint32_t direct_vb = 0, direct_ib = 0;
+    // pipe_draw: shader code heap (reset as a whole), draws and clears submitted
+    uint32_t code = 0, code_bytes = 0, code_used = 0, code_gen = 1;
+    uint32_t hw_draws = 0, hw_clears = 0, hw_noop = 0;
     const char* graphics_info = "offline";
     ComputeShader fill, copy;
     ComputeShader depth_load[2], depth_store[2], depth_mask;
@@ -98,5 +107,13 @@ struct Device {
 
 const char* attach_compute(Device& d);
 void attach_raster(Device& d);
+// pipe_draw hooks with hardware-mode VRAM offsets; requires the graphics ring.
+void attach_pipe3d(Device& d);
+gpu::pipe::Shader* graphics_create(Device& d, const gpu::shader::Module& ir);
+void graphics_destroy(gpu::pipe::Shader* sh);
+// Hardware mode passes VRAM offsets relative to pixels; host addresses otherwise.
+inline uint64_t host_address(const Device& d, uint64_t mem) {
+    return d.base.pipe_draw ? reinterpret_cast<uintptr_t>(d.base.pixels) + mem : mem;
+}
 
 } // namespace fb::rdna

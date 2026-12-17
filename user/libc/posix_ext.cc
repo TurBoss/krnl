@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "internal.h"
+#include "common/ring_client.h"
 #include "abi/syscall.h"
 #include "libc/arpa/inet.h"
 #include "libc/assert.h"
@@ -184,6 +185,7 @@ char* strerror(int errnum) {
     case ENOTDIR:      return const_cast<char*>("Not a directory");
     case EISDIR:       return const_cast<char*>("Is a directory");
     case EINVAL:       return const_cast<char*>("Invalid argument");
+    case ENOTTY:       return const_cast<char*>("Inappropriate ioctl for device");
     case ENOSPC:       return const_cast<char*>("No space left on device");
     case EPIPE:        return const_cast<char*>("Broken pipe");
     case ECONNREFUSED: return const_cast<char*>("Connection refused");
@@ -313,56 +315,10 @@ int nanosleep(const struct timespec* req, struct timespec* rem) {
     return 0;
 }
 
-struct tm* gmtime_r(const time_t* timep, struct tm* result) {
-    if (!result) return nullptr;
-    struct tm& out = *result;
-    const int64_t t = timep ? *timep : 0;
-    int64_t days = t / 86400;
-    int64_t rem = t % 86400;
-    if (rem < 0) { rem += 86400; --days; }
-    out.tm_hour = static_cast<int>(rem / 3600);
-    out.tm_min  = static_cast<int>((rem % 3600) / 60);
-    out.tm_sec  = static_cast<int>(rem % 60);
-    out.tm_wday = static_cast<int>((days + 4) % 7);
-    if (out.tm_wday < 0) out.tm_wday += 7;
-    int64_t z = days + 719468;
-    int64_t era = (z >= 0 ? z : z - 146096) / 146097;
-    unsigned doe = static_cast<unsigned>(z - era * 146097);
-    unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    int64_t y = static_cast<int64_t>(yoe) + era * 400;
-    unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    unsigned mp = (5 * doy + 2) / 153;
-    unsigned d = doy - (153 * mp + 2) / 5 + 1;
-    unsigned m = mp < 10 ? mp + 3 : mp - 9;
-    y += (m <= 2);
-    out.tm_year = static_cast<int>(y - 1900);
-    out.tm_mon  = static_cast<int>(m - 1);
-    out.tm_mday = static_cast<int>(d);
-    out.tm_yday = static_cast<int>(doy);
-    out.tm_isdst = 0;
-    return result;
-}
-
-struct tm* gmtime(const time_t* timep) {
-    static struct tm buf;
-    return gmtime_r(timep, &buf);
-}
-
-struct tm* localtime(const time_t* timep) { return gmtime(timep); }
-struct tm* localtime_r(const time_t* timep, struct tm* result) { return gmtime_r(timep, result); }
-
-size_t strftime(char* s, size_t max, const char* format, const struct tm* tm) {
-    if (!s || max == 0 || !format || !tm) return 0;
-    const int n = snprintf(s, max, "%04d-%02d-%02d %02d:%02d:%02d",
-                           tm->tm_year + 1900, tm->tm_mon + 1, tm->tm_mday,
-                           tm->tm_hour, tm->tm_min, tm->tm_sec);
-    return (n > 0) ? (static_cast<size_t>(n) < max ? static_cast<size_t>(n) : max - 1) : 0;
-}
-
 // POSIX misc
 int select(int nfds, fd_set* readfds, fd_set* writefds, fd_set* exceptfds, struct timeval* timeout) {
     int count = 0;
-    if (nfds < 0 || nfds > FD_SETSIZE || (timeout && (timeout->tv_sec < 0 || timeout->tv_usec < 0))) {
+    if (nfds < 0 || nfds > FD_SETSIZE || (timeout && (timeout->tv_sec < 0 || timeout->tv_usec < 0 || timeout->tv_usec >= 1000000))) {
         errno = EINVAL;
         return -1;
     }
@@ -375,10 +331,24 @@ int select(int nfds, fd_set* readfds, fd_set* writefds, fd_set* exceptfds, struc
         int16_t ev = 0;
         if (readfds && FD_ISSET(fd, readfds))   ev |= POLLIN;
         if (writefds && FD_ISSET(fd, writefds)) ev |= POLLOUT;
+        // There is no urgent-data event yet. Still reject invalid exception-only descriptors.
+        if (!ev && exceptfds && FD_ISSET(fd, exceptfds) && fcntl(fd, F_GETFD) < 0) {
+            free(pfds);
+            errno = EBADF;
+            return -1;
+        }
         if (ev) { pfds[count].fd = fd; pfds[count].events = ev; pfds[count].revents = 0; ++count; }
     }
-    const int64_t wait = timeout ? static_cast<int64_t>(timeout->tv_sec) * 1000 + (timeout->tv_usec + 999) / 1000 : -1;
-    const int rc = poll(pfds, static_cast<nfds_t>(count), wait > INT32_MAX ? INT32_MAX : static_cast<int>(wait));
+    // Split long waits into whole-second chunks before converting to milliseconds.
+    time_t seconds = timeout ? timeout->tv_sec : 0;
+    constexpr int chunk = INT32_MAX / 1000 - 1;
+    int rc;
+    do {
+        const int part = seconds > chunk ? chunk : static_cast<int>(seconds);
+        seconds -= part;
+        const int ms = timeout ? part * 1000 + (seconds ? 0 : (timeout->tv_usec + 999) / 1000) : -1;
+        rc = poll(pfds, static_cast<nfds_t>(count), ms);
+    } while (!rc && seconds);
     int ready = rc < 0 ? -1 : 0;
     for (int i = 0; i < count && rc > 0; ++i) if (pfds[i].revents & POLLNVAL) ready = -1, errno = EBADF;
     if (ready == 0) {
@@ -393,6 +363,22 @@ int select(int nfds, fd_set* readfds, fd_set* writefds, fd_set* exceptfds, struc
     }
     free(pfds);
     return ready;
+}
+
+static int terminal_error(int32_t status) {
+    if (status >= 0) return status;
+    switch (status) {
+        case abi::kErrBadFd: errno = EBADF; break;
+        case abi::kErrNotTty: errno = ENOTTY; break;
+        case abi::kErrInval: errno = EINVAL; break;
+        case abi::kErrNotImpl: errno = ENOTSUP; break;
+        case abi::kErrNoMem: errno = ENOMEM; break;
+        case abi::kErrIntr:
+        case abi::kErrReset: errno = EINTR; break;
+        case abi::kErrTimedOut: errno = ETIMEDOUT; break;
+        default: errno = EIO; break;
+    }
+    return -1;
 }
 
 int fcntl(int fd, int cmd, ...) {
@@ -426,8 +412,40 @@ int fcntl(int fd, int cmd, ...) {
     return -1;
 }
 
-int ioctl(int /*fd*/, unsigned long /*request*/, ...) { return 0; }
-int isatty(int fd) { return (fd >= 0 && fd <= 2) ? 1 : 0; }
+int ioctl(int fd, unsigned long request, ...) {
+    if (request != TIOCGWINSZ && request != TIOCSWINSZ && request != FIONBIO) {
+        const int32_t status = krnl_libc::file_status(fd, abi::kStatusGet);
+        return terminal_error(status < 0 ? status : abi::kErrNotTty);
+    }
+    va_list ap;
+    va_start(ap, request);
+    if (request == FIONBIO) {
+        const int* enabled = va_arg(ap, int*);
+        va_end(ap);
+        if (!enabled) { errno = EFAULT; return -1; }
+        const int flags = fcntl(fd, F_GETFL);
+        return flags < 0 ? -1 : fcntl(fd, F_SETFL, (flags & ~O_NONBLOCK) | (*enabled ? O_NONBLOCK : 0));
+    }
+    auto* size = va_arg(ap, struct winsize*);
+    va_end(ap);
+    if (!size) { errno = EFAULT; return -1; }
+    const bool set = request == TIOCSWINSZ;
+    abi::TtyWindow window{};
+    if (set) window = {size->ws_row, size->ws_col, size->ws_xpixel, size->ws_ypixel};
+    const auto cmd = set ? abi::TtyControl::kSetWindow : abi::TtyControl::kGetWindow;
+    const int32_t status = krnl_libc::tty_control(fd, cmd, &window, sizeof(window), set);
+    if (status == 0 && !set) *size = {window.rows, window.cols, window.xpixel, window.ypixel};
+    return terminal_error(status);
+}
+
+int isatty(int fd) {
+    auto sq = usr::make_sqe(abi::OpCode::kIsatty, static_cast<uint32_t>(fd), 0, 0, abi::kIsattyPosix, 2);
+    sq.flags = abi::kSqeFlagWaitReply;
+    const int32_t status = usr::ring_call(krnl_libc::ring(), sq);
+    if (status == 1) return 1;
+    (void)terminal_error(status < 0 ? status : abi::kErrNotTty);
+    return 0;
+}
 int rmdir(const char* path) { return unlink(path); }
 uid_t getuid(void) { return 0; }
 uid_t geteuid(void) { return 0; }
@@ -532,8 +550,67 @@ struct hostent* gethostbyname(const char* name) {
 struct hostent* gethostbyaddr(const void* /*addr*/, socklen_t /*len*/, int /*type*/) { return nullptr; }
 
 // Signals & termios
-sighandler_t signal(int /*signum*/, sighandler_t /*handler*/) { return SIG_DFL; }
-int tcgetattr(int /*fd*/, struct termios* t) { if (t) memset(t, 0, sizeof(*t)); return 0; }
-int tcsetattr(int /*fd*/, int /*opt*/, const struct termios* /*t*/) { return 0; }
+static sighandler_t signal_callbacks[32];
+
+[[noreturn]] static void dispatch_signal(int signum) {
+    const int saved_errno = errno;
+    const auto callback = __atomic_load_n(&signal_callbacks[signum], __ATOMIC_ACQUIRE);
+    if (callback != SIG_DFL && callback != SIG_IGN) callback(signum);
+    errno = saved_errno;
+    // The interrupted libc operation may have left work in the thread's ring.
+    abi::IoRing ring;
+    usr::ring_init(ring);
+    usr::ring_push(ring, usr::make_sqe(abi::OpCode::kSigReturn, 0, 0, 0, 0, 0));
+    abi::sys_ring_enter(&ring, 0);
+    for (;;) {}
+}
+
+sighandler_t signal(int signum, sighandler_t handler) {
+    if (signum <= 0 || signum >= 32 || signum == SIGKILL || handler == SIG_ERR) {
+        errno = EINVAL;
+        return SIG_ERR;
+    }
+    sighandler_t previous = SIG_DFL;
+    const auto entry = handler == SIG_DFL || handler == SIG_IGN ? handler : dispatch_signal;
+    auto sq = usr::make_sqe(abi::OpCode::kSigAction, static_cast<uint32_t>(signum),
+                            reinterpret_cast<uintptr_t>(entry), 0, 0, 0);
+    sq.aux[1] = reinterpret_cast<uintptr_t>(&signal_callbacks[signum]);
+    sq.aux[2] = reinterpret_cast<uintptr_t>(&previous);
+    sq.offset = reinterpret_cast<uintptr_t>(handler);
+    abi::IoRing ring;
+    usr::ring_init(ring);
+    return terminal_error(usr::ring_call(ring, sq)) < 0 ? SIG_ERR : previous;
+}
+
+static_assert(ISIG == abi::kTtySignals && ICANON == abi::kTtyCanonical && ECHO == abi::kTtyEcho);
+
+void cfmakeraw(struct termios* t) {
+    t->c_iflag = t->c_oflag = t->c_cflag = t->c_lflag = 0;
+    t->c_cc[VMIN] = 1;
+    t->c_cc[VTIME] = 0;
+}
+
+int tcgetattr(int fd, struct termios* t) {
+    if (!t) { errno = EFAULT; return -1; }
+    abi::TtyAttributes attrs{};
+    const int32_t status = krnl_libc::tty_control(fd, abi::TtyControl::kGetAttributes, &attrs, sizeof(attrs));
+    if (status == 0) {
+        *t = {};
+        t->c_lflag = attrs.local_flags;
+        t->c_cc[VMIN] = static_cast<cc_t>(attrs.min_bytes);
+    }
+    return terminal_error(status);
+}
+
+int tcsetattr(int fd, int opt, const struct termios* t) {
+    if (!t) { errno = EFAULT; return -1; }
+    if (opt != TCSANOW && opt != TCSADRAIN && opt != TCSAFLUSH) { errno = EINVAL; return -1; }
+    if (t->c_iflag || t->c_oflag || t->c_cflag || (t->c_lflag & ~(ISIG | ICANON | ECHO)) ||
+        t->c_cc[VTIME] || t->c_cc[VMIN] > 1) { errno = ENOTSUP; return -1; }
+    // cons-srv has already passed earlier output to the UART or master queue.
+    const auto cmd = opt == TCSAFLUSH ? abi::TtyControl::kSetAttributesFlush : abi::TtyControl::kSetAttributes;
+    abi::TtyAttributes attrs{t->c_lflag, t->c_cc[VMIN]};
+    return terminal_error(krnl_libc::tty_control(fd, cmd, &attrs, sizeof(attrs), true));
+}
 
 } // extern "C"

@@ -1696,7 +1696,10 @@ bool texture_desc(const fb::FbDev* dev, const abi::DrmReq& req, const gpusrv::Pi
     bytes = (dev->pipe_draw || fixed) && dev->pipe_tex_size && tile ? dev->pipe_tex_size(const_cast<fb::FbDev*>(dev), t) : 0;
     t.driver_layout = bytes != 0;
     if (!bytes && (fixed || (t.samples > 1 && dev->pipe_draw))) return false;
-    if (!t.driver_layout) bytes = gpu::pipe::linear_size(t.fmt, t.target, t.width, t.height, t.depth, t.levels, t.samples);
+    if (!t.driver_layout) {
+        t.row_align = dev->pipe_draw && !fixed ? dev->pipe_tex_row_align : 0;
+        bytes = gpu::pipe::linear_offset(t, t.levels, 0);
+    }
     // Single-level single-sample 2D depth in the driver's depth/stencil layout
     if (!t.driver_layout && tile && t.levels == 1 && t.depth == 1 && t.samples == 1 &&
         (t.target == PipeTexTarget::k2D || t.target == PipeTexTarget::kRect)) {
@@ -1704,6 +1707,7 @@ bool texture_desc(const fb::FbDev* dev, const abi::DrmReq& req, const gpusrv::Pi
                                                     t.width * gpu::pipe::fmt_info(t.fmt).bytes);
         t.driver_zs = zb != 0;
         if (zb > bytes) bytes = zb;
+        if (t.driver_zs) t.row_align = 0;
     }
     t.serial = ++g_tex_serial;
     return bytes && bytes <= kMaxBoBytes;
@@ -1754,7 +1758,7 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
         if (!texture_desc(dev, req, cctx.pipe, tex, bytes)) return;
         w = tex.width, h = tex.height;
         bpp = gpu::pipe::fmt_info(tex.fmt).bytes * 8u;
-        pitch = gpu::pipe::fmt_info(tex.fmt).compressed ? 0u : tex.width * gpu::pipe::fmt_info(tex.fmt).bytes;
+        pitch = gpu::pipe::fmt_info(tex.fmt).compressed ? 0u : gpu::pipe::linear_pitch(tex, 0);
     } else if (is_2d) {
         fmt = static_cast<abi::Fmt2d>(req.fmt);
         if (!gpu::fmt2d_valid(fmt) || !req.width || !req.height || w > abi::kMaxTexDim || h > abi::kMaxTexDim) return;

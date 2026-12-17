@@ -1,4 +1,7 @@
 // HID keyboard and mouse input event ABI structures
+// On /dev/kbd and /dev/mouse, kOpenExclusive (O_EXCL) reserves events for
+// that open file until its last close. Other readers see an empty queue
+// and a competing exclusive open returns kErrBusy. Each device is independent.
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -26,6 +29,9 @@ struct InputEvent {
 };
 
 static_assert(sizeof(InputEvent) == 12, "InputEvent ABI size");
+
+// A SHM read from /dev/kbd at this offset returns the latest key press if it is still held.
+constexpr uint64_t kKbdHeldKeyOffset = UINT64_MAX;
 
 constexpr uint8_t kModShift = 1u << 0;
 constexpr uint8_t kModCtrl  = 1u << 1;
