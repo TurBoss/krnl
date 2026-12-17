@@ -3877,6 +3877,12 @@ $(USER_DIR)/dbits.elf: tests/dbits/main.cc include/GL/gl.h $(USER_GL_LIBS) $(LIB
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c tests/dbits/main.cc -o $(USER_DIR)/dbits.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/dbits.o $(USER_GL_LIBS) $(LIBC_LIB) $(USER_LIB)
 
+# Depth and stencil tests of fragment shaders that store: run by hand
+$(USER_DIR)/order.elf: tests/order/main.cc include/GL/gl.h $(USER_GL_LIBS) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c tests/order/main.cc -o $(USER_DIR)/order.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/order.o $(USER_GL_LIBS) $(LIBC_LIB) $(USER_LIB)
+
 # Speed of transfers between programs and the GPU: run by hand
 XFER_OBJS := $(patsubst %,$(USER_DIR)/xfer_%.o,main gl vk)
 
