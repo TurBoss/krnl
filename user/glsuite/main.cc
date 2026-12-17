@@ -1792,7 +1792,9 @@ extern "C" int main(int argc, char** argv) {
                                      !glIsEnabled(GL_DEPTH_CLAMP) && glGetError() == GL_NO_ERROR);
         }
 
-        {
+        const bool glsl = glGetString(GL_SHADING_LANGUAGE_VERSION) != nullptr;
+        if (!glsl) (void)glGetError(); // an unknown name for OpenGL 1.x
+        if (glsl) {
             // Incomplete textures of every target read (0, 0, 0, 1); a compressed level gives way to a generated one
             static const char* const look[4] = {"uniform sampler1D s; void main() { gl_FragColor = texture1D(s, 0.5); }\n",
                                                 "uniform sampler2D s; void main() { gl_FragColor = texture2D(s, vec2(0.5)); }\n",
@@ -1820,7 +1822,7 @@ extern "C" int main(int argc, char** argv) {
             check("incomplete_texture", ok && glGetError() == GL_NO_ERROR);
         }
 
-        {
+        if (glsl) {
             // Linear filtering next to a cube edge: per face, it clamps to the face's edge texels (the +X colour);
             // with GL_TEXTURE_CUBE_MAP_SEAMLESS it blends with the +Y face across the edge
             static const uint8_t col[6][3] = {{255, 0, 0}, {0, 255, 255}, {0, 255, 0}, {255, 0, 255}, {0, 0, 255}, {255, 255, 0}};
@@ -1953,13 +1955,15 @@ extern "C" int main(int argc, char** argv) {
                 return good;
             };
             const char* fs_s = "void main() { gl_FragColor = vec4(gl_TexCoord[0].xyz, 1.0); }\n";
-            const GLuint fs = glCreateShader(GL_FRAGMENT_SHADER), p = glCreateProgram();
-            glShaderSource(fs, 1, &fs_s, nullptr), glCompileShader(fs);
-            glAttachShader(p, fs), glLinkProgram(p);
+            const GLuint fs = glsl ? glCreateShader(GL_FRAGMENT_SHADER) : 0, p = glsl ? glCreateProgram() : 0;
+            if (glsl) {
+                glShaderSource(fs, 1, &fs_s, nullptr), glCompileShader(fs);
+                glAttachShader(p, fs), glLinkProgram(p);
+            }
             glClear(GL_COLOR_BUFFER_BIT);
             glPushAttrib(GL_POINT_BIT | GL_TEXTURE_BIT | GL_ENABLE_BIT);
             glPointSize(32.0f);
-            glUseProgram(p);
+            if (glsl) glUseProgram(p);
             point(40, 400); // no sprite: the vertex coordinates
             glEnable(GL_POINT_SPRITE);
             glTexEnvi(GL_POINT_SPRITE, GL_COORD_REPLACE, GL_TRUE);
@@ -1999,33 +2003,37 @@ extern "C" int main(int argc, char** argv) {
             ok = ok && glGetError() == GL_INVALID_VALUE;
             glPointParameterf(GL_TEXTURE_2D, 1.0f);
             ok = ok && glGetError() == GL_INVALID_ENUM;
-            ok = at(48, 408, 0, 255, 0) && ok;
-            ok = at(98, 408, 195, 60, 0) && ok; // 8.5 pixels right of and above the centre
-            ok = at(148, 408, 195, 195, 0) && ok;
-            ok = at(190, 400, 0, 255, 0) && ok;
+            if (glsl) { // the coordinates as colours
+                ok = at(48, 408, 0, 255, 0) && ok;
+                ok = at(98, 408, 195, 60, 0) && ok; // 8.5 pixels right of and above the centre
+                ok = at(148, 408, 195, 195, 0) && ok;
+                ok = at(190, 400, 0, 255, 0) && ok;
+            }
             ok = at(232, 392, 255, 0, 0) && at(248, 392, 0, 255, 0) && at(232, 408, 0, 0, 255) && ok;
             ok = at(282, 408, 255, 0, 0) && at(298, 408, 0, 255, 0) && at(282, 392, 0, 0, 255) && ok;
             ok = at(346, 400, 255, 255, 255) && at(350, 400, 0, 0, 0) && ok;
             ok = at(399, 400, 255, 255, 255) && at(404, 400, 0, 0, 0) && ok;
             // Polygons drawn as points are sprites too; here only front faces, back faces keep their coordinates
-            glClear(GL_COLOR_BUFFER_BIT);
-            glPushAttrib(GL_POINT_BIT | GL_POLYGON_BIT | GL_ENABLE_BIT);
-            glUseProgram(p);
-            glPointSize(32.0f);
-            glEnable(GL_POINT_SPRITE);
-            glTexEnvi(GL_POINT_SPRITE, GL_COORD_REPLACE, GL_TRUE);
-            for (int i = 0; i < 2; ++i) {
-                glPolygonMode(GL_FRONT, i ? GL_FILL : GL_POINT), glPolygonMode(GL_BACK, i ? GL_POINT : GL_FILL);
-                const float x = 100.0f + 100.0f * static_cast<float>(i);
-                glBegin(GL_TRIANGLES); // counter-clockwise: front
-                glTexCoord2f(0.0f, 1.0f);
-                glVertex2f(x, 100), glVertex2f(x + 60, 100), glVertex2f(x, 160);
-                glEnd();
+            if (glsl) {
+                glClear(GL_COLOR_BUFFER_BIT);
+                glPushAttrib(GL_POINT_BIT | GL_POLYGON_BIT | GL_ENABLE_BIT);
+                glUseProgram(p);
+                glPointSize(32.0f);
+                glEnable(GL_POINT_SPRITE);
+                glTexEnvi(GL_POINT_SPRITE, GL_COORD_REPLACE, GL_TRUE);
+                for (int i = 0; i < 2; ++i) {
+                    glPolygonMode(GL_FRONT, i ? GL_FILL : GL_POINT), glPolygonMode(GL_BACK, i ? GL_POINT : GL_FILL);
+                    const float x = 100.0f + 100.0f * static_cast<float>(i);
+                    glBegin(GL_TRIANGLES); // counter-clockwise: front
+                    glTexCoord2f(0.0f, 1.0f);
+                    glVertex2f(x, 100), glVertex2f(x + 60, 100), glVertex2f(x, 160);
+                    glEnd();
+                }
+                glUseProgram(0);
+                glPopAttrib();
+                ok = ok && at(108, 108, 195, 60, 0) && at(168, 108, 195, 60, 0) && at(125, 125, 0, 0, 0);
+                ok = at(208, 108, 0, 255, 0) && at(225, 125, 0, 255, 0) && ok;
             }
-            glUseProgram(0);
-            glPopAttrib();
-            ok = at(108, 108, 195, 60, 0) && at(168, 108, 195, 60, 0) && at(125, 125, 0, 0, 0);
-            ok = at(208, 108, 0, 255, 0) && at(225, 125, 0, 255, 0) && ok;
             check("point_sprites", ok);
             glDeleteTextures(1, &tex), glDeleteShader(fs), glDeleteProgram(p);
         }

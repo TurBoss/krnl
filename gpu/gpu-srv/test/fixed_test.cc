@@ -164,14 +164,24 @@ struct Client {
     std::vector<uint32_t> cs;
     size_t last = ~size_t{0};
     mock::Request req;
+    bool plain; // its requests find a display without 3D engine, for pictures of the software pipe
 
-    Client(uint32_t p) : pid(p), shm(100 + p) { mock::g_kernel.shm[shm].resize(8u << 20); }
+    Client(uint32_t p, bool sw = false) : pid(p), shm(100 + p), plain(sw) { mock::g_kernel.shm[shm].resize(8u << 20); }
     uint8_t* mem() { return mock::g_kernel.shm[shm].data(); }
 
+    void post(abi::OpCode op, uint32_t n) { // the server is idle where this matters
+        if (plain) g_card.draw_tris = nullptr;
+        mock::g_kernel.post(req, pid, op, shm, n);
+    }
+    int32_t wait() {
+        const int32_t r = mock::g_kernel.wait(req);
+        if (plain) g_card.draw_tris = soft::card_draw;
+        return r;
+    }
     int32_t call(abi::DrmReq r) {
         memcpy(mem(), &r, sizeof(r));
-        mock::g_kernel.post(req, pid, abi::OpCode::kWrite, shm, sizeof(r));
-        return mock::g_kernel.wait(req);
+        post(abi::OpCode::kWrite, sizeof(r));
+        return wait();
     }
     void begin_submit() { // answered later
         end_cmd();
@@ -180,16 +190,16 @@ struct Client {
         r.cs_shm_id = shm, r.cs_shm_off = 4096;
         memcpy(mem(), &r, sizeof(r)), memcpy(mem() + 4096, cs.data(), cs.size() * 4);
         cs.clear();
-        mock::g_kernel.post(req, pid, abi::OpCode::kWrite, shm, sizeof(r));
+        post(abi::OpCode::kWrite, sizeof(r));
     }
     int32_t end_submit() {
-        const int32_t r = mock::g_kernel.wait(req);
+        const int32_t r = wait();
         return r < 0 ? r : 0;
     }
     int32_t submit() { return begin_submit(), end_submit(); }
     abi::DrmResp read_resp() {
-        mock::g_kernel.post(req, pid, abi::OpCode::kRead, shm, sizeof(abi::DrmResp));
-        mock::g_kernel.wait(req);
+        post(abi::OpCode::kRead, sizeof(abi::DrmResp));
+        wait();
         memcpy(&resp, mem(), sizeof(resp));
         return resp;
     }
@@ -252,7 +262,7 @@ struct Client {
     }
 };
 
-static Client g_fix(10), g_ref(11);
+static Client g_fix(10), g_ref(11, true), g_other(14); // g_other does not ask for the fixed-function level
 constexpr uint32_t kW = 128, kH = 96;
 
 // State commands of the fixed-function part
@@ -1022,9 +1032,9 @@ static void test_slices(const Objects& o, uint32_t rounds) {
     mock::g_kernel.order.clear(), mock::g_kernel.polls = 0;
     g_fix.begin_submit();
     while ([] { std::lock_guard<std::mutex> l(mock::g_kernel.m); return !mock::g_kernel.polls && !g_fix.req.done; }()) std::this_thread::yield();
-    g_ref.cmd(GpuCmdOp::kNop);
-    check(!g_ref.submit(), "second client");
-    const bool first = [] { std::lock_guard<std::mutex> l(mock::g_kernel.m); return mock::g_kernel.order.size() == 1 && mock::g_kernel.order[0] == g_ref.pid; }();
+    g_other.cmd(GpuCmdOp::kNop);
+    check(!g_other.submit(), "second client");
+    const bool first = [] { std::lock_guard<std::mutex> l(mock::g_kernel.m); return mock::g_kernel.order.size() == 1 && mock::g_kernel.order[0] == g_other.pid; }();
     memset(g_fix.mem(), 0xff, 8192); // the server must not read the stream again
     check(!g_fix.end_submit(), "long draw");
     check(first, "the second client waited for the whole draw");
@@ -1201,8 +1211,10 @@ int main(int argc, char** argv) {
     if (argc > 2) g_seed = strtoull(argv[2], nullptr, 0);
     const char* out = argc > 3 ? argv[3] : nullptr;
     std::thread(server_main, 0).detach();
-    const abi::PipeCaps rc = g_ref.caps(0), fc = g_fix.caps(abi::kPipeCapsFixed);
-    check(rc.level == static_cast<uint32_t>(abi::PipeLevel::kSm4), "level %u without the request", rc.level);
+    const abi::PipeCaps fc = g_fix.caps(abi::kPipeCapsFixed), rc = g_ref.caps(0); // the first one waits for the probe
+    check(rc.level == static_cast<uint32_t>(abi::PipeLevel::kSm4), "level %u of the software pipe", rc.level);
+    check(g_other.caps(0).level == static_cast<uint32_t>(abi::PipeLevel::kNone), "a level without the request");
+    g_other.cmd(GpuCmdOp::kPipeBindShaders).u(0).u(0), check(g_other.submit() == abi::kErrNotImpl, "shaders on a fixed-function card");
     check(fc.level == static_cast<uint32_t>(abi::PipeLevel::kFixed) && fc.size == sizeof(fc) && fc.max_fs_units == 2, "level %u on request", fc.level);
     std::vector<uint32_t> img[2];
     for (int u = 0; u < 2; ++u)

@@ -6336,6 +6336,7 @@ bool init() {
     if (!check_vk(vkCreateInstance(&ici, nullptr, &C.inst), "vkCreateInstance")) return false;
     uint32_t n = 1;
     VkResult r = vkEnumeratePhysicalDevices(C.inst, &n, &C.phys);
+    if (r == VK_SUCCESS && !n) return printf("[vksuite] SKIP: no Vulkan device, the card has no shaders\n"), false;
     if (!check((r == VK_SUCCESS || r == VK_INCOMPLETE) && n == 1, "physical device")) return false;
     vkGetPhysicalDeviceProperties(C.phys, &C.props);
     vkGetPhysicalDeviceFeatures(C.phys, &C.features);

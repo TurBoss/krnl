@@ -156,6 +156,12 @@ LIBC_LIB := build/$(ARCH)/libc.a
 LIBCXX_LIB := build/$(ARCH)/libcxx.a
 BUILD_DIR := build/$(ARCH)-$(PLATFORM)
 HAL_DIR     := hal/$(ARCH)/$(PLATFORM)
+ifeq ($(ARCH),riscv64)
+# The boards share the HAL and add a board.cc
+BOARD_DIR := $(HAL_DIR)
+HAL_DIR   := hal/riscv64/common
+KRNL_BASE := $(if $(filter visionfive2,$(PLATFORM)),0x48000000,0x80400000)
+endif
 
 COMMON_FLAGS := \
 	--target=$(TRIPLE) \
@@ -342,6 +348,10 @@ EXT2_TOOLS := $(RIVR_TOOLS) $(KRNL_RIVR_TOOLS) $(EXT2_CXX_TOOLS)
 EXT2_BIN_ELFS := $(EXT2_TOOLS:%=$(USER_DIR)/ext2_%.elf) $(USER_DIR)/hello_rivr.elf
 
 BENCH_NAMES := bench_ipc bench_timer bench_vm bench_smp bench_stress bench_fs bench_disk
+ifeq ($(ARCH),riscv64)
+BENCH_NAMES += bench_rt
+USER_ELFS += $(USER_DIR)/bench_rt.elf # in the boot image too, for boards without a disk driver
+endif
 BENCH_ELFS := $(BENCH_NAMES:%=$(USER_DIR)/%.elf)
 
 .PHONY: all run test test-gl-lists test-glgears clean bench
@@ -400,10 +410,45 @@ HAL_OBJS := \
 	$(BUILD_DIR)/hal/boot_mods.o \
 	$(BUILD_DIR)/hal/hal.o
 
+ifeq ($(ARCH),riscv64)
+LDFLAGS  += --defsym=KRNL_BASE=$(KRNL_BASE)
+HAL_OBJS += $(BUILD_DIR)/hal/board.o
+
+$(BUILD_DIR)/hal/board.o: $(BOARD_DIR)/board.cc $(wildcard $(HAL_DIR)/*.h include/hal/*.h include/abi/*.h)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+endif
+
 all: $(TARGET) $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS)
 
 $(TARGET): $(HAL_OBJS) $(KERN_LIB) $(HAL_DIR)/linker.ld
 	$(LD) $(LDFLAGS) -o $@ $(HAL_OBJS) $(KERN_LIB)
+
+ifeq ($(PLATFORM),visionfive2)
+FIT_FDT_LOAD_ADDR ?= 0x46000000
+VF2_DTS_DIR := hal/riscv64/visionfive2/dts
+VF2_DTS := $(VF2_DTS_DIR)/visionfive2.dts
+VF2_DTB := $(BUILD_DIR)/visionfive2.dtb
+VF2_DTS_DEPS := $(shell find $(VF2_DTS_DIR) -type f)
+
+all: $(BUILD_DIR)/vf2.itb
+
+.PHONY: fit
+fit: $(BUILD_DIR)/vf2.itb
+
+$(BUILD_DIR)/krnl.bin: $(TARGET)
+	@mkdir -p $(dir $@)
+	llvm-objcopy -O binary $< $@
+
+$(VF2_DTB): $(VF2_DTS) $(VF2_DTS_DEPS)
+	@mkdir -p $(dir $@)
+	clang -E -nostdinc -undef -x assembler-with-cpp -I$(VF2_DTS_DIR) -I$(VF2_DTS_DIR)/include $(VF2_DTS) -o $(BUILD_DIR)/visionfive2.dts
+	dtc -I dts -O dtb -o $@ $(BUILD_DIR)/visionfive2.dts
+
+$(BUILD_DIR)/vf2.itb: $(BUILD_DIR)/krnl.bin $(VF2_DTB) scripts/mkfit.py scripts/vf2.its.in
+	@mkdir -p $(dir $@)
+	FIT_FDT_LOAD_ADDR=$(FIT_FDT_LOAD_ADDR) python3 scripts/mkfit.py $(BUILD_DIR)/krnl.bin $(KRNL_BASE) $(VF2_DTB) $@ $(BUILD_DIR)/vf2.its
+endif
 
 ifeq ($(ARCH),x86)
 all: $(BUILD_DIR)/krnl.bzImage
@@ -425,6 +470,10 @@ $(BUILD_DIR)/hal/start.o: $(HAL_DIR)/start.S
 run: $(TARGET) $(DISK_IMG)
 ifeq ($(ARCH),mips64)
 	$(GXEMUL) $(GXEMULFLAGS) $(TARGET)
+else ifeq ($(PLATFORM),visionfive2)
+	@echo "VisionFive 2 FIT image: $(BUILD_DIR)/vf2.itb"
+	@echo "Copy vf2.itb to the board boot medium and boot it from U-Boot (e.g. bootm)."
+	@exit 1
 else
 	$(QEMU) $(QEMUFLAGS) -kernel $(TARGET) -append '$(CMDLINE)'
 endif

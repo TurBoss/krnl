@@ -185,6 +185,16 @@ void hw_putc_raw(const abi::ConsoleDevInfo& dev, char c, ByteQueue* rx_stage = n
             pull();
         }
         if (lsr != 0xFFu) *reinterpret_cast<volatile uint8_t*>(base + 0x000) = static_cast<uint8_t>(c);
+    } else if (dev.kind == abi::kConsoleDwApbMmio) {
+        const auto base = static_cast<uintptr_t>(dev.mmio_va);
+        if (base == 0) return;
+        uint32_t lsr = 0;
+        for (uint32_t s = 0; s < kTxSpinLimit; ++s) {
+            lsr = *reinterpret_cast<volatile uint32_t*>(base + 0x14);
+            if ((lsr & (1u << 5)) != 0 || lsr == 0xFFFFFFFFu) break;
+            pull();
+        }
+        if (lsr != 0xFFFFFFFFu) *reinterpret_cast<volatile uint32_t*>(base + 0x00) = static_cast<uint32_t>(static_cast<uint8_t>(c));
     }
 #if defined(__i386__) || defined(__x86_64__)
     else if (dev.kind == abi::kConsoleCom1Io) {
@@ -241,6 +251,15 @@ bool hw_getc_nonblock(const abi::ConsoleDevInfo& dev, char* out) {
             *out = static_cast<char>(*reinterpret_cast<volatile uint8_t*>(base + 0x000));
             return true;
         }
+    } else if (dev.kind == abi::kConsoleDwApbMmio) {
+        const auto base = static_cast<uintptr_t>(dev.mmio_va);
+        if (base == 0) return false;
+        const uint32_t lsr = *reinterpret_cast<volatile uint32_t*>(base + 0x14);
+        if (lsr != 0xFFFFFFFFu && (lsr & 0x01u) != 0) {
+            const uint32_t rbr = *reinterpret_cast<volatile uint32_t*>(base + 0x00);
+            *out = static_cast<char>(rbr & 0xFFu);
+            return true;
+        }
     }
 #if defined(__i386__) || defined(__x86_64__)
     else if (dev.kind == abi::kConsoleCom1Io) {
@@ -280,6 +299,11 @@ void hw_enable_rx_irq(const abi::ConsoleDevInfo& dev) {
     } else if (dev.kind == abi::kConsolePl011Mmio) {
         const auto base = static_cast<uintptr_t>(dev.mmio_va);
         *reinterpret_cast<volatile uint32_t*>(base + 0x38) = (1u << 4); // IMSC: RXIM
+    } else if (dev.kind == abi::kConsoleDwApbMmio) {
+        const auto base = static_cast<uintptr_t>(dev.mmio_va);
+        if (base == 0) return;
+        *reinterpret_cast<volatile uint32_t*>(base + 0x08) = 0x81u; // FCR: FIFO on, trigger 8
+        *reinterpret_cast<volatile uint32_t*>(base + 0x04) = 0x01u; // IER: ERBFI
     }
 #if defined(__i386__) || defined(__x86_64__)
     else if (dev.kind == abi::kConsoleCom1Io) {

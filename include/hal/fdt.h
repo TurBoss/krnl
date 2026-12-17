@@ -460,6 +460,24 @@ public:
         return false;
     }
 
+    // Calls fn(base, size) for the memory reservation block and the fixed ranges of /reserved-memory.
+    template <typename Fn>
+    void for_each_reserved(Fn&& fn) const {
+        if (!base_) return;
+        for (uint32_t at = hdr_.off_mem_rsvmap; at >= 40u && at <= hdr_.totalsize - 16u; at += 16u) {
+            const uint64_t base = abi::rd_be64(base_ + at), size = abi::rd_be64(base_ + at + 8u);
+            if (base == 0 && size == 0) break;
+            if (size != 0) fn(base, size);
+        }
+        walk([&](const Node& n) {
+            if (n.depth != 2 || !detail::str_starts_with(n.path, "/reserved-memory/") || !n.is_okay()) return;
+            for (size_t i = 0; i < n.reg_count(); ++i) {
+                uint64_t base = 0, size = 0;
+                if (n.get_reg(i, base, size) && size != 0) fn(base, size);
+            }
+        });
+    }
+
 private:
     const uint8_t* base_ = nullptr;
     Header         hdr_{};
