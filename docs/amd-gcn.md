@@ -432,8 +432,13 @@ verified.
   on the CPU. trace 1 follows the ring's context registers and shows, for the last 12 draws, trace=<draw
   serial>,<register>=<value> of the DB, scissor, viewport 0, CB_COLOR0 and MSAA registers that are not 0. It also logs
   op=<name>:<values>/ok|no(reason) for the 2D fills and blits, pipe blits, texture writes and draws (vertex and
-  index sums as the CPU sees them), and vbnow= the vertex sums read again. upload_gpu 0 makes texture uploads CPU copies after an idle wait. ring_write 0 makes pipe_write CPU copies after an idle wait;
-  by default writes go in ring order as radeonsi's buffer uploads: the shaders of earlier draws drained, then
+  index sums as the CPU sees them), and vbnow= the vertex sums read again. upload_gpu 0 makes texture uploads CPU copies after an idle wait. ring_write 0 makes pipe_write CPU copies: each draw ends with a bottom-of-pipe fence
+  (EOP into write-back slot 56) and records the ranges it reads (vertex and index buffers, constant buffers, textures)
+  and its targets; a CPU write waits for the fence of the last draw that reads its range and not at all outside them.
+  It waits for idle for a target range (CB and DB caches), after draws that store, stream out or count, and after any
+  other ring work since the last idle. dma_clear 1 clears whole RGBA8 targets and depth planes by CP DMA; by default
+  clears draw rectangles as radeonsi's (CP DMA fills stalled the CP and the 32 KiB ring in the Quake profile).
+  With ring_write 1 (the default) writes go in ring order as radeonsi's buffer uploads: the shaders of earlier draws drained, then
   WRITE_DATA with the bytes inline up to 1 KiB, else staged in the vertex pool and copied by CP DMA (the pool waits for
   idle only when it wraps). Quake spent ~80% of gpu-srv's time in the idle wait of every buffer write before. novsync 1 makes every flip immediate (Quake timedemo: 45.3 fps, 30.8 with vsync).
   ctl also shows mc= (MC_VM_FB_LOCATION, AGP_TOP/BOT/BASE, system aperture low/high/default) and vga=
