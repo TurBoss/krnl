@@ -111,6 +111,11 @@ Buffers with the hints target and scanout in a format of the plane (BGRA8, also 
 - The self-test of the blitter runs again in X tiles, with the CPU behind a fence. If both do not see the same tiles, or if
   the GPU swizzles address bits in another way than the display (`tiling:` in the log), all buffers stay linear.
 - `plane_tiled`, `plane_stride` and `plane_offset` (in the pool) in `/dev/fb0/ctl` are read from the registers of the plane.
+- `set crc 1` has the pipe calculate a checksum of each frame of the plane (`set crc 2`: behind cursor and colour conversion), until
+  `set crc 0`. Each read of the status then waits for the end of a frame and shows `crc_frame` and `crc`. Haswell has one sum,
+  Sandy Bridge three, which were not tried yet. `set plane_tiled 0` shows tiles as rows, to prove that the sum sees it.
+- `tiletest [flips]` compares a tiled buffer with a linear one after the same commands, read through a fence and through a copy by the
+  GPU, then the registers of the plane and the checksums after each flip. `tiletest hold` shows tiles for a minute.
 
 ## Display (`display.cc`)
 

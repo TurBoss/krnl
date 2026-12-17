@@ -330,6 +330,13 @@ bool display_init(Device& d) {
     return true;
 }
 
+bool show_untiled(Device& d) {
+    if (!d.disp.tiled) return false;
+    plane_layout(d, d.disp.stride, false);
+    wr(d, reg::kDspSurf, d.pool + static_cast<uint32_t>(d.shown));
+    return true;
+}
+
 bool color_show_hook(FbDev* self, const ColorSurf& s, bool vsync) {
     Device& d = dev(self);
     if (s.tiling != kTilesX || !s.shows || s.width != d.width || s.height < d.height) return false;

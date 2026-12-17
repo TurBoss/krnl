@@ -108,7 +108,10 @@ struct Display {
     bool     tiled = false;               // it has X tiles
     bool     self_refresh = false;        // the LP watermarks are on
     bool     underrun = false;            // the FIFO ran empty since then
+    bool     crc = false;                 // checksums of frames are on
 };
+
+struct Crc { uint32_t frame, sum[3]; };  // Sandy Bridge has a sum for each colour
 
 struct Device : FbDev, intel::Io {
     const Chip* chip = nullptr;
@@ -176,6 +179,8 @@ void rc6_enable(Device& d, bool on);
 void clock_floor(Device& d, bool on);
 void watermarks(Device& d, bool on);
 bool underrun_seen(Device& d);
+bool crc_set(Device& d, uint32_t source);
+bool crc_read(const Device& d, Crc& c);
 void clock_request(Device& d, uint32_t steps);
 void power_hook(Device& d);
 
@@ -273,6 +278,7 @@ bool display_take(Device& d, uint32_t fb);
 bool display_used(const Device& d, gpu::Vec<GttRange>& used);
 bool display_make_linear(Device& d, uint32_t fb);
 bool display_init(Device& d);
+bool show_untiled(Device& d); // shows tiles as if they were rows, to test the checksums
 bool color_show_hook(FbDev* self, const ColorSurf& s, bool vsync);
 
 } // namespace fb::gen6
