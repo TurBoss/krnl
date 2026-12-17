@@ -421,8 +421,8 @@ of floats; those of Haswell were compiled and validated.
 ## Doubles of Haswell (`../intel-xe/eu/fp64.cc`)
 
 The driver reports `kPipeFeat2Doubles` and `kPipeFeat2DoubleFma` for Haswell, which makes it OpenGL 4.5 (read on a Surface
-Pro 3). All six stages have run on the hardware. The random programs of the host test ran in the EU simulator for vertex,
-control, evaluation, geometry and pixel shaders (8 and 16 pixels). Those for compute were compiled and validated only.
+Pro 3). All six stages have run on the hardware. The random programs of the host test run in the EU simulator for all of
+them, those of compute with barriers and shared memory in threads of 8 and 16 invocations.
 
 - The EU has 15 operations: addition, multiplication, MAD, minimum, maximum, the comparisons, and conversions from and to floats
   and integers. `lower_doubles()` makes the others of these. MAD is `kDMad` and `kDFma`: the PRM does not say whether it
