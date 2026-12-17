@@ -119,6 +119,7 @@ const char* Isel::gs_vec4_prologue() {
     payload_end = gs.vertices + S::gs_prim_vertices(m.gs_in) * p.urb_read_regs * (p.gs_dual ? 2 : 1);
     if (payload_end > kGrfs - kMinValues) return kNoRoom;
     if (payload_end < kFirstGrf) payload_end = kFirstGrf;
+    live_vec4(!p.gs_dual && m.gs_invocations == 1);
     return gs_plan();
 }
 

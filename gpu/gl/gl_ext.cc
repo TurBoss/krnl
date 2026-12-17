@@ -10,7 +10,7 @@ namespace {
 
 // Requirements besides the programmable pipeline (kGlsl)
 enum Need : uint8_t { kNone, kGlsl, kCube, kQuery, kNpot, kShadow, kTex3d, kInstancing, kIndepBlend, kIndepEnable, kDualSrc, kDepthClamp, kDepthFloat, kColorFloat, kSrgb, kPackedFloat, kTexArray,
-                      kInteger, kXfb, kTexLod, kRgtc, kSamples, kNormWide, kTexMs, kCubeFaces, kTexBuffer, kTimer, kCompat, kGather, kCubeArray, kRgb10Ui, kAniso, kImgRaw, kImgCopy, kTexView, kEnhanced, kDrawParams, kSampleShading, kViewports, kVertexLayer, kVertexView, kBptc, kCull, kStencilTex, kNoAttach, kSsbo, kCounters, kImages, kCompute, kTess, kGpuShader5, kSubroutine };
+                      kInteger, kXfb, kTexLod, kRgtc, kSamples, kNormWide, kTexMs, kCubeFaces, kTexBuffer, kTimer, kCompat, kGather, kCubeArray, kRgb10Ui, kAniso, kImgRaw, kImgCopy, kTexView, kEnhanced, kDrawParams, kSampleShading, kViewports, kVertexLayer, kVertexView, kBptc, kCull, kStencilTex, kNoAttach, kSsbo, kCounters, kImages, kCompute, kTess, kGpuShader5, kSubroutine, kMirrorClamp, kTexBufferRgb };
 
 struct Ext {
     const char* name;
@@ -101,6 +101,8 @@ constexpr Ext kExts[] = {
     {"GL_NV_conditional_render", kQuery},
     {"GL_ARB_point_parameters", kGlsl, true},
     {"GL_ARB_point_sprite", kGlsl},
+    {"GL_ARB_polygon_offset_clamp", kGlsl},
+    {"GL_EXT_polygon_offset_clamp", kGlsl},
     {"GL_ARB_provoking_vertex", kGlsl},
     {"GL_ARB_get_program_binary", kGlsl},
     {"GL_ARB_multi_bind", kGlsl},
@@ -136,9 +138,11 @@ constexpr Ext kExts[] = {
     {"GL_ARB_texture_compression_bptc", kBptc},
     {"GL_ARB_viewport_array", kViewports},
     {"GL_ARB_texture_buffer_object", kTexBuffer},
+    {"GL_ARB_texture_buffer_object_rgb32", kTexBufferRgb},
     {"GL_ARB_texture_buffer_range", kTexBuffer},
     {"GL_ARB_texture_cube_map", kCube, true},
     {"GL_ARB_texture_float", kColorFloat},
+    {"GL_ARB_texture_mirror_clamp_to_edge", kMirrorClamp},
     {"GL_ARB_texture_non_power_of_two", kNpot},
     {"GL_ARB_texture_rectangle", kGlsl},
     {"GL_ARB_texture_stencil8", kStencilTex},
@@ -152,6 +156,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_vertex_attrib_binding", kGlsl},
     {"GL_ARB_vertex_program", kGlsl, true},
     {"GL_ARB_vertex_shader", kGlsl},
+    {"GL_ARB_vertex_type_10f_11f_11f_rev", kGlsl},
     {"GL_ARB_vertex_type_2_10_10_10_rev", kGlsl},
     {"GL_EXT_abgr", kNone},
     {"GL_EXT_blend_color", kGlsl, true},
@@ -239,6 +244,8 @@ bool has(Need n) {
     case kTess: return tess_ok();
     case kGpuShader5: return gs5_ok();
     case kSubroutine: return subroutine_ok();
+    case kMirrorClamp: return mirror_clamp_ok();
+    case kTexBufferRgb: return tex_buffer_rgb_ok();
     case kVertexLayer: return vertex_layer_ok();
     case kVertexView: return vertex_layer_ok() && viewports_ok();
     case kEnhanced: return enhanced_ok();
@@ -257,6 +264,7 @@ bool listed(const Ext& e) { return has(e.need) && !(e.compat && ctx().core); }
 
 } // namespace
 
+bool mirror_clamp_ok() { return ctx().glsl && (ctx().pipe_caps.features2 & abi::kPipeFeat2MirrorClamp); }
 uint32_t max_aniso() { return ctx().glsl && ctx().pipe_caps.max_aniso >= 2u ? ctx().pipe_caps.max_aniso : 0u; }
 
 uint32_t extension_count() {

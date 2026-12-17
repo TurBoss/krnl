@@ -167,6 +167,23 @@ void Isel::live_only(VInst& send) {
     if (live) send.i.pred = kPredNormal, send.i.flag = live_flag;
 }
 
+// SIMD4x2 threads: the first channel of each vertex or primitive stores for all four, one: there is only the first of them
+void Isel::live_vec4(bool one) {
+    for (const S::StorageBuf& b : m.sbufs) live |= b.writes;
+    for (const S::Image& i : m.images) live |= i.writes;
+    if (live) once(emit(Op::kMov, Opnd{flag(live_flag), kNoV}, imm(one ? 0x01 : 0x11, Type::kUW)));
+}
+
+// Answer to the first channel of a vertex for all four: atomics have only this one, loads may differ while others write, and
+// the channels have to leave loops together
+Opnd Isel::of_vertex(Opnd v) {
+    if (!g.vec4_dispatch || (m.stage != S::Stage::kVertex && m.stage != S::Stage::kGeometry) || v.r.is_imm()) return v;
+    const Opnd r = vtmp(Type::kUD);
+    v.r = region(v.r, 4, 4, 0);
+    emit(Op::kMov, r, v);
+    return r;
+}
+
 // Limits an access of `bytes` at a to the shared memory of the workgroup, which the hardware does not know exactly; storage
 // buffer surfaces check every dword. False when the access is never inside, pred: f0.0 selects the channels that are.
 bool Isel::slm_range(Opnd a, uint32_t bytes, bool& pred) {
@@ -209,7 +226,7 @@ void Isel::mem_access(const S::Inst& x) {
             else if (st) live_only(code.back());
         }
         for (uint32_t k = 0; !st && k < n; ++k)
-            if (mask >> (at + k) & 1) val[at + k] = inside ? selected(resp(r, k, Type::kUD), pred) : imm(0, Type::kUD);
+            if (mask >> (at + k) & 1) val[at + k] = inside ? of_vertex(selected(resp(r, k, Type::kUD), pred)) : imm(0, Type::kUD);
         at += n;
     }
     for (uint32_t c = 0; !st && c < 4; ++c)
@@ -244,7 +261,7 @@ void Isel::mem_atomic(const S::Inst& x) {
         code.back().order = kOrderWrite;
         if (pred) code.back().i.pred = kPredNormal;
         else live_only(code.back());
-        if (ret) old = selected(resp(r, 0, Type::kUD), pred);
+        if (ret) old = of_vertex(selected(resp(r, 0, Type::kUD), pred));
     }
     atomic_result(x, old);
 }
@@ -392,7 +409,7 @@ void Isel::raw_image(const S::Inst& x, const ImageAccess& ia, Opnd at, const Opn
                           : hdc_untyped(st, ia.bti, st ? words : back, simd, g);
     const Opnd r = send(d, msg, wr * (1 + data), wr * back);
     code.back().i.pred = kPredNormal, code.back().order = st || atom ? kOrderWrite : kOrderRead;
-    for (uint32_t k = 0; k < back; ++k) raw[k] = selected(resp(r, k, Type::kUD), true);
+    for (uint32_t k = 0; k < back; ++k) raw[k] = of_vertex(selected(resp(r, k, Type::kUD), true));
 }
 
 Opnd Isel::calc(Op op, Type t, Opnd a, Opnd b, Opnd c) {

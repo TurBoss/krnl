@@ -62,13 +62,13 @@ of each version is there as extensions, where the caps have what they need:
 
 | Version | Missing |
 |---|---|
-| 4.0 | ARB_gpu_shader_fp64, ARB_texture_buffer_object_rgb32 |
+| 4.0 | ARB_gpu_shader_fp64 |
 | 4.1 | ARB_vertex_attrib_64bit, a check of the precision that ARB_shader_precision asks for |
 | 4.2 | ARB_map_buffer_alignment |
 | 4.3 | ARB_ES3_compatibility (ETC2 and EAC formats, conservative occlusion queries, fixed restart index), 96 combined texture units (80 now) |
-| 4.4 | ARB_texture_mirror_clamp_to_edge, ARB_vertex_type_10f_11f_11f_rev; `#version 440` and later |
+| 4.4 | `#version 440` and later |
 | 4.5 | ARB_ES3_1_compatibility, ARB_conditional_render_inverted, KHR_context_flush_control, ARB_derivative_control, ARB_shader_texture_image_samples, ARB_texture_barrier |
-| 4.6 | ARB_indirect_parameters, ARB_pipeline_statistics_query, ARB_polygon_offset_clamp, ARB_shader_group_vote, ARB_gl_spirv, ARB_spirv_extensions, ARB_transform_feedback_overflow_query, KHR_no_error |
+| 4.6 | ARB_indirect_parameters, ARB_pipeline_statistics_query, ARB_shader_group_vote, ARB_gl_spirv, ARB_spirv_extensions, ARB_transform_feedback_overflow_query, KHR_no_error |
 
 Doubles are the one large part of OpenGL 4.0: types, uniforms, varyings and built-in functions in the compiler, 64-bit
 operations in the IR and in every backend. Mesa lists DG1 without 64-bit floats and integers and builds doubles from 32-bit
@@ -441,6 +441,15 @@ A reset takes all queued work of an engine, also that of other clients. Each cli
 - GL_KHR_robustness: after `glContextRobustness(access, GL_TRUE)` a new context reports its losses with
   `glGetGraphicsResetStatus()`. From a reported reset on it is lost: commands raise GL_CONTEXT_LOST. libGL looks for
   resets in this query only.
+- Work that makes progress without end is stopped, too: on Intel one request has 10 s (`intel-common/hang.h`).
+  Until then the server may wait and answer nobody. The kernel ends a request after 5 s (`kErrTimedOut`), so a program beside it
+  can lose a frame with an error before the reset comes: in GL `GL_INVALID_OPERATION`, and glgears ends.
+- After three guilty resets (`kMaxGuilty`) the server refuses all commands of that process with `kErrReset` and reports
+  `kResetGpuDown` to it: a new Vulkan device fails with `VK_ERROR_DEVICE_LOST`, a GL context with reset notification is lost.
+  Closing the device does not help, the count stays until the process ends. Requests shared by several clients count for none.
+- Known limit: a child process starts at 0, and work of a process that has ended or closed the device before the reset is not
+  counted. A program that wants to do harm can still take the GPU for 10 s at a time. GPU time would have to be shared out
+  fairly between processes; more counting does not solve it.
 - A command that the server only refuses loses nothing: libvk returns `VK_ERROR_UNKNOWN` for that call and the device
   lives on. What a driver cannot do has to show in the limits, features and format properties before.
 
@@ -457,7 +466,9 @@ without them returns `QueryState::kLost` for a query; its clients then see "unkn
   shaders, images, atomic counters, stores of fragment and vertex shaders, clip control and texture reads. Tests that need
   something the context lacks are reported as skipped; `gl43_refusal` checks that it is refused.
 - `gpu/core/util/test/run_tess.sh`: points and triangles of the software tessellator against Mesa's.
-- `gpu/gpu-srv/test/run_work_log.sh`: who is told what after a reset.
+- `gpu/gpu-srv/test/run_work_log.sh`: who is told what after a reset, when there is one, and who is refused.
+- `vklost` (`user/vklost/main.cc`): an endless draw on real hardware with two other processes (`vklost busy` while
+  other programs draw); `vklost long`: a draw that makes progress for hours; `vklost refused`: three resets, then the refusal.
 - `gpu/gpu-srv/test/run_fixed.sh`: server and T&L layer. Vertices against the GL 2.1 formulas in double precision,
   pictures against GLSL that does the same on the software pipe, split draws, two clients, random commands.
 - `gpu/drivers/matrox-mga/test/run_mga.sh`: registers and vertices of the Matrox driver on a model of the card, pictures

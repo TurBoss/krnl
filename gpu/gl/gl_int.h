@@ -623,7 +623,7 @@ struct SavedAttrib {
     bool front_ccw;
     CullMode cull_mode;
     GLenum cull_face, poly_mode, poly_mode_front, poly_mode_back;
-    float poly_offset_factor, poly_offset_units;
+    float poly_offset_factor, poly_offset_units, poly_offset_clamp;
     // GL_LINE_BIT, GL_POLYGON_STIPPLE_BIT
     float line_width;
     uint16_t line_stipple_pattern, line_stipple_factor;
@@ -785,7 +785,7 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     GLenum    fog_coord_src;
     float     alpha_ref, line_width, sample_cov_val, min_sample_shading;
     uint32_t  sample_mask; // GL_SAMPLE_MASK_VALUE
-    float     poly_offset_factor, poly_offset_units;
+    float     poly_offset_factor, poly_offset_units, poly_offset_clamp;
     float     blend_color[4];
     GLenum    logic_op; // glLogicOp
     uint16_t  line_stipple_pattern, line_stipple_factor;
@@ -1095,6 +1095,7 @@ struct TexBufferView {
 };
 bool tex_buffer_ok();
 inline bool enhanced_ok() { return xfb_ok() && tex_buffer_ok(); } // GL_ARB_enhanced_layouts: GLSL 1.40
+bool tex_buffer_rgb_ok(); // GL_ARB_texture_buffer_object_rgb32
 abi::PipeFmt tex_buffer_fmt(GLenum ifmt); // kNone for formats buffer textures do not have
 bool tex_buffer_view(const GlTexture& t, TexBufferView& v);
 bool tex_buffer_level(const GlTexture& t, GLenum pname, GLint* v); // glGetTexLevelParameter
@@ -1776,6 +1777,7 @@ bool fixed_env_ok(GLenum pname, GLenum e);    // texture environment modes and c
 bool fixed_factor_ok(GLenum f, bool dst);
 bool fixed_equation_ok(GLenum e);
 bool fixed_wrap_ok(GLenum w);
+bool mirror_clamp_ok(); // GL_ARB_texture_mirror_clamp_to_edge
 bool fixed_target_ok(uint32_t k);             // texture target index
 bool fixed_image_ok(uint32_t k, GLenum base, uint32_t w, uint32_t h); // texture image of a base format
 bool s3tc_ok();                               // S3TC images, decoded where a programmable device does not sample them
@@ -1798,7 +1800,10 @@ constexpr uint32_t kArrCoord = kArrFloats | arr_type(GL_SHORT) | arr_type(GL_INT
 constexpr uint32_t kArrAll = kArrNormal | arr_type(GL_UNSIGNED_BYTE) | arr_type(GL_UNSIGNED_SHORT) | arr_type(GL_UNSIGNED_INT);
 // GL_ARB_vertex_type_2_10_10_10_rev: four components in one word
 constexpr uint32_t kArrPacked = 1u << 31;
+// GL_ARB_vertex_type_10f_11f_11f_rev: three, only for generic attributes
+constexpr uint32_t kArrPackedFloat = 1u << 30;
 inline bool attr_packed(GLenum t) { return t == GL_INT_2_10_10_10_REV || t == GL_UNSIGNED_INT_2_10_10_10_REV; }
+inline bool attr_word(GLenum t) { return attr_packed(t) || t == GL_UNSIGNED_INT_10F_11F_11F_REV; }
 float packed_comp(uint32_t v, GLenum type, uint32_t c, bool norm);
 bool array_args(uint32_t types, GLint min_size, GLint max_size, bool bgra, GLint size, GLenum type, GLsizei stride, const void* ptr);
 void buffer_free(uint32_t id);

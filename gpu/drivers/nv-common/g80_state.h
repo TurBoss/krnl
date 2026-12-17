@@ -180,7 +180,7 @@ inline uint32_t tic_format(const P::Texture& t) {
 
 // Vertex attribute FORMAT size code and TYPE (UNORM 2, SNORM 1, UINT 4, SINT 3, FLOAT 7, USCALED 5, SSCALED 6).
 inline bool vtx_code(PipeFmt f, uint32_t& size, uint32_t& type, bool& bgra) {
-    if (!P::fmt_is_vertex(f)) return false;
+    if (!P::fmt_is_vertex(f) || f == PipeFmt::kR11G11B10Float) return false;
     const P::FmtInfo& i = P::fmt_info(f);
     bgra = i.bgra;
     if (f == PipeFmt::kR10G10B10A2Unorm) return size = 0x30, type = 2, true;

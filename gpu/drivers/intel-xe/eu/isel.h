@@ -151,6 +151,8 @@ private:
     Opnd dst_comp(const gpu::shader::Dst& d, uint32_t c);
     void store(const gpu::shader::Dst& d, uint32_t c, Opnd v);
     void live_only(VInst& send);
+    void live_vec4(bool one);
+    Opnd of_vertex(Opnd v);
 
     static Op math_op(gpu::shader::Op op, uint8_t& fn);
     void math(uint8_t fn, Opnd d, Opnd a, bool sat = false);
