@@ -100,6 +100,7 @@ void stop_hook(FbDev* self) {
     Engine* const engines[] = {d.rcs, d.bcs};
     for (Engine* e : engines) if (e) (void)d.wait_for([&] { return engine_poll(*e, request_seqno(*e)); }, 1000000);
     const bool stopped = engines_stop(d);
+    irq_stop(d);
     gt_stop(d);
     if (stopped && shown) (void)d.sys.dma_keep(d.bdf, false);
 }
@@ -120,6 +121,7 @@ FbDev* probe_intel_gen6_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if (!start(ring, d, pinfo)) return nullptr; // its memory may be in the GTT already
     d.name = "intel-gen6";
     d.hw_present = true;
+    irq_start(d, pinfo.irq);
     clocks_init(d);
     d.power.clock_saving = true;
     rc6_enable(d, true);

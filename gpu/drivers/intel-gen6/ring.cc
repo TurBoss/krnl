@@ -14,7 +14,7 @@ constexpr uint32_t kGap = 128;            // between tail and head
 constexpr uint32_t kMaxCommand = kRingBytes / 8, kMaxUnfenced = kRingBytes / 4;
 using intel::kHangLookUs;
 constexpr uint32_t kFenceRepeats = 32;    // Gen7 may announce a flush before its write landed (GEN7_XCS_WA)
-constexpr uint32_t kFenceDwords = 3 + kFenceRepeats * 3 + 4 + 1;
+constexpr uint32_t kFenceDwords = 3 + kFenceRepeats * 3 + 4 + 2;
 constexpr uint32_t kInvalidateDwords = 3 * kPipeControlDwords;
 
 uint32_t rd(const Engine& e, uint32_t r) { return e.d->rd(e.base + r); }
@@ -107,6 +107,7 @@ void emit_fence(Engine& e) {
     if (e.render) {
         if (e.d->snb()) emit_before_flush(e);
         pipe_control(e, reg::kPcCsStall | reg::kPcFlush | reg::kPcWrite | reg::kPcGtt, static_cast<uint32_t>(e.hws.gtt) + kHwsSeqno, e.seqno);
+        ring_emit(e, reg::kMiUserInterrupt);
         return;
     }
     ring_emit(e, reg::kMiFlushDw | reg::kFlushInvalidateTlb | reg::kFlushStoreDw | reg::kFlushStoreIndex);
@@ -125,6 +126,7 @@ void emit_fence(Engine& e) {
     ring_emit(e, reg::kMiFlushDw);
     ring_emit(e, 0);
     ring_emit(e, 0);
+    ring_emit(e, reg::kMiUserInterrupt);
 }
 
 // The space comes from the fences: Sandy Bridge sometimes returns a wrong RING_HEAD while the ring is busy.
@@ -244,7 +246,11 @@ bool seqno_passed(const Engine& e, uint32_t seqno) { return static_cast<int32_t>
 
 bool engine_wait(Engine& e, uint32_t seqno) {
     if (!e.ok || !close_fence(e, seqno)) return false;
-    while (!e.d->wait_for([&] { return seqno_passed(e, seqno) || e.d->sys.stopping(); }, kHangLookUs))
+    const auto wait = [&] {
+        if (e.d->irq.on) return irq_sleep(e, seqno, kHangLookUs);
+        return e.d->wait_for([&] { return seqno_passed(e, seqno) || e.d->sys.stopping(); }, kHangLookUs);
+    };
+    while (!wait())
         if (e.watch.look(*e.d, e.base, e.render, seqno_done(e))) return recover(e);
     return seqno_passed(e, seqno);
 }
