@@ -3387,6 +3387,17 @@ int32_t copy_path_arg(kern::ByteBuf& out, uint64_t addr, uint64_t len) {
 
 uint32_t g_service_epoch = 0;
 
+// Whether descriptors wait for the next server of the path: those without a fid do, see handle_serve()
+bool awaits_server(const ServiceEndpoint& s, size_t idx) {
+    if (s.is_prefix || s.open_notify) return false;
+    for (size_t i = 0; i < g_task_count; ++i)
+        for (size_t k = 0; k < g_tasks[i].fds.size(); ++k) {
+            const FdEntry& fd = g_tasks[i].fds[k];
+            if (fd.kind == FdKind::kService && fd.service_idx == idx && fd.epoch == s.epoch) return true;
+        }
+    return false;
+}
+
 int32_t handle_serve(Task* t, const abi::Sqe& sqe) {
     if ((t->caps & kCapServer) == 0) {
         return abi::kErrPerm;
@@ -3402,7 +3413,7 @@ int32_t handle_serve(Task* t, const abi::Sqe& sqe) {
             return abi::kErrPerm;
         }
     }
-    // The endpoint that had the path, else a new one, else that of another path whose server ended
+    // The endpoint that had the path, else an unused one, else that of another path whose server ended for good
     const bool prefix = (sqe.op_flags & abi::kServePrefix) != 0;
     size_t i = g_services.size(), ended = i;
     bool same = false;
@@ -3411,7 +3422,7 @@ int32_t handle_serve(Task* t, const abi::Sqe& sqe) {
         if (s.active) continue;
         same = s.path.size() != 0 && s.is_prefix == prefix && str_eq(path.data(), path.size(), s.path.data());
         if (same || (i == g_services.size() && s.path.size() == 0)) i = k;
-        else if (ended == g_services.size()) ended = k;
+        else if (i == g_services.size() && ended == i && !awaits_server(s, k)) ended = k;
     }
     if (i == g_services.size()) i = ended;
     if (i == g_services.size() && !g_services.grow()) return abi::kErrNoMem;
