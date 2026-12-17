@@ -9,13 +9,21 @@ share the GTT format, ring buffer submission, the blitter and vec4 vertex shader
 | Ivy Bridge, Bay Trail | 70 | no PCI IDs yet: the display differs |
 | Sandy Bridge GT2, desktop and mobile | 60 | 2D on the firmware scanout, tested on `8086:0112` (HD 3000) at 800×600 and `8086:0116` (MacBook Air 2011) at 1366×768; 3D tested on `8086:0116` with `glsuite` and `gltest` |
 
-Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt/gen6_engine_cs.c`, `display/`).
+Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt/gen6_engine_cs.c`, `display/`). What Sandy
+Bridge can do after Intel's manual, with the state of the driver, is in [intel-gen6-prm.md](intel-gen6-prm.md).
 
 ## Memory (`gtt.cc`)
 
 - BAR0: registers in the lower half, GTT entries (32 bits each) in the upper half. BAR2: CPU aperture, 256 MiB here.
 - `FbDev::pixels` starts at the firmware framebuffer, whose entries stay. Behind it the aperture maps the rest of
   stolen memory and then system memory, at most an eighth of it.
+- A BO the pool has no room for gets system pages of its own behind the aperture (`hw_sys_take`), and the system has them back
+  when it is closed and the GPU is done with it. The limits are free memory, `sys_limit` and the free range of the GTT. The
+  entries are cached, as those of shared buffers. Textures, depth and colour buffers keep their tiles there; what a plane, the cursor
+  or a fence register reads stays in the pool, so a window buffer behind the aperture gets Y tiles and its flips are copies.
+  SURFACE_STATE (PRM volume 4 part 1) allows tiles in "Main Memory", not in "System Memory (cacheable, snooped)". The entries of
+  Sandy Bridge have no snooped kind, only uncached and LLC, so we read that as a rule for older chips; the tests below agree.
+  Run on both generations, on Sandy Bridge with pages above 4 GiB, too; host test: `gpu/drivers/intel-gen6/test/run_sysmem.sh`.
 - Pool entries are uncached: the display does not see the last level cache. The pages are flushed from the CPU caches
   first, as dirty lines would overwrite them later.
 - All entries that nobody has allocated point to one zeroed scratch page, after the start and again when memory is freed,
@@ -75,7 +83,16 @@ Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt
   the request that hung and the last one that was lost; see "GPU resets" in `gpu-3d-interface.md`.
 - The kernel ends a call to the server after 5 s. libGL and libvk poll a fence before they read pixels, textures, buffers
   or query results, so longer draws are fine.
-- After a reset the ring runs before the setup commands of the engine go in, then drawing goes on (`rcs: restarted`).
+- After a reset the ring runs before the setup commands of the engine go in, then drawing goes on (`rcs: restarted`). The
+  engine counts as back when a fence behind the setup is answered within 100 ms.
+- Otherwise the device is lost (`rcs: disabled`, `FbDev::hw_lost`): fences are not passed, queries are lost, pixels are not
+  read, the CPU may still write the screen. `rest_hook` resets the lost engine again after 1 s, 2 s, 4 s and so on, 8 times,
+  and ends the state when all engines answer (`gt: the engines answer again`). It needs a pause of 50 ms without requests.
+  - A reset during the copy for a read ends the fence, not the copy, so the read fails instead of returning old pixels.
+  - `gpu/drivers/intel-gen6/test/run_lost.sh` runs the driver on a model of the engines: resets that work, that do not end, after
+    which the ring answers nothing, and that never work, for both engines and chips.
+  - Surface Pro 3, a test build that took the first two resets of the render engine as failed: the client got errors,
+    the third reset brought the engine back, then gltest and glsuite passed. Sandy Bridge ran only the host test.
 - The GT clock is RP0 from a submission until gpu-srv had no request for 50 ms and both engines are done, then RPn.
 - Then the GT may sleep (RC6). The first access to a GT register takes forcewake (`Device::wake`), `rest_hook` releases
   it. No state of the pipeline is kept, so the next command is preceded by the setup of the engine again.
@@ -85,6 +102,9 @@ Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt
   and 3.7 ms at most, before 121 and 985 ms. Writes to buffers and textures still wait for the GPU.
 - GTT entries, display registers, fences in memory and the residency counter (`0x138108`) do not wake the GT. The
   timestamp runs on in RC6 on Sandy Bridge.
+- The driver asks for RP0 itself and does not use the thresholds of the hardware (`RP_CONTROL`). HD 3000, sampled every 10 ms: 1200 MHz
+  while awake, in glgears as in single clears and reads. Twelve runs of `glbench raster` in a row once brought it down to 500 to 1100 MHz
+  with 1200 requested, the same runs later only to 1100. What held it down is not known, the power limit is likely.
 - `/dev/fb0/ctl` shows `gt_mhz` (only while awake), `gt_request_mhz` and `rc6_ms`. Written there, `set clock_saving 0`
   and `set rc6 0` turn both off.
 - On Haswell the render engine locks up after every sleep when it goes to sleep with the state that draws leave: the restore
@@ -105,22 +125,73 @@ Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt
 - The engine orders overlapping copies within one surface itself, in all 8 directions.
 - Rows of `XY_MONO_SRC_COPY_IMMEDIATE` are padded to 16 bits, the command to 8 bytes.
 - The self-test at the start checks all of this with the CPU. What fails stays on the CPU.
-- Y tiles are copied by the render engine. The blitter can do it after a switch (`BCS_SWCTRL`, 1 to 16 bytes per texel
-  were correct), but the two engines wait for each other: glgears at 2160x1440 fell from 126 to 55 frames per second.
+- Y tiles are copied by the render engine. The blitter of Sandy Bridge has none (PRM volume 1 part 2, 4.5.5: "Linear and X-Major
+  only"). That of Haswell can do it after a switch (`BCS_SWCTRL`, 1 to 16 bytes per texel were correct), for which the manual asks
+  for a flush, so the two engines wait for each other: glgears at 2160x1440 fell from 126 to 55 frames per second.
+- Large reads go through 2 MB of cached memory. The GPU writes one half while the CPU copies from the other (`read_bands()`).
 
-## X-tiled windows (`tiles.cc`)
+## Tiled colour buffers (`tiles.cc`)
 
 Buffers with the hints target and scanout in a format of the plane (BGRA8, also sRGB) get X tiles from `color_layout`, 512 bytes x
-8 rows each. Other buffers stay linear for now. They are drawn to, sampled and copied as they are, without a copy in Y tiles.
-`tile_scanout` starts on for Haswell and off for Sandy Bridge, where `tiletest` did not run yet. The firmware's framebuffer
-stays linear. The first buffer with `kGemFlagScanout` is placed there; while a program holds it, windows have two tiled buffers.
-`tiled=` in the status counts the buffers in tiles.
+8 rows each. Buffers with the hint target alone (renderbuffers, windows that are copied to the screen) get Y tiles.
+`tile_scanout` starts on, `set tile_scanout 0` makes new buffers linear. The firmware's framebuffer stays linear. The first buffer
+with `kGemFlagScanout` is placed there, as `kDrmCapBoScanout` in the answer tells the client. On a machine with a
+console that is the terminal, for as long as it runs. A program that gets the screen itself was not tried on this hardware since. Windows have two tiled buffers. `tiled=` in the status counts the
+buffers in tiles.
 
 Surface Pro 3, glgears at 2160x1440 with both buffers linear and in tiles: 194 and 330 frames per second, 60.0 each with vsync.
 
 Surface Pro 3, `glbench raster` with `tile_scanout` 0 and 1, in us: clear colour 968 and 716, large texture along rows 2161 and 1711,
 along columns 5290 and 3649, magnified 2065 and 828, trilinear 3317 and 2712, 16 layers back to front 2562 and 2455, frame with swap
 46394 and 41878. One run each, the clock of the CPU was not noted. Depth, stencil and 4 samples did not change.
+
+MacBook Air at 1366x768: `tiletest 300` has 62 checks and none failed, glgears shows 59.8 frames per second with vsync. Without vsync it
+shows 320 to 378 linear and 772 to 971 in tiles. `glbench raster`, medians of six runs each with the GPU at 1200 MHz (1100 at least):
+
+| us | linear | X tiles |
+|---|---|---|
+| clear colour | 296 | 291 |
+| large texture along rows, along columns | 1719, 1720 | 621, 631 |
+| magnified, trilinear | 1719, 1726 | 401, 1018 |
+| 16 layers back to front, front to back | 1721, 155 | 399, 75 |
+| frame with swap | 8455 | 6876 |
+
+Off the screen, buffers are in Y tiles (`tile_rt`, on): 128 bytes x 32 rows, the fastest for the render engine and the sampler. There
+is no second copy. Draws, reads, uploads, 2D commands and blits use these tiles:
+
+| Access | Unit |
+|---|---|
+| draws, sampling, blits | render engine |
+| fills and copies of 2D commands, also between tiles and rows (`tiles_2d()`) | render engine; a copy within the same pixels goes through `staging` |
+| text of 1 bpp | pipe of gpu-srv |
+| reads by the CPU | render engine to cached memory, fewer than 24 texels one by one |
+| pixels the CPU only writes | aperture behind a fence with the bit Tile Walk |
+
+`glbench` in us, before (linear rows and a Y-tiled copy from a full clear to the first read) and now, both on the same kernel. MacBook Air: one
+run each, GPU at 1200 MHz. Surface Pro 3: means of two alternating runs, each started at 58 °C or less.
+
+| us | Air before | Air now | Surface before | Surface now |
+|---|---|---|---|---|
+| copy of a 1024x1024 texture to a renderbuffer | 582 | 588 | 494 | 490 |
+| the same after `glReadPixels` read the renderbuffer | 1769 | 587 | 787 | 492 |
+| `glReadPixels` of the renderbuffer | 3806 | 3242 | 3536 | 2250 |
+| `glReadPixels` of the window (1366x768, 2160x1440) | 4099 | 2639 | 11063 | 6773 |
+
+glgears (529 frames per second at 2160x1440) and Quake did not change (Air, `timedemo demo1`, 1366x768: 312 to 321 before, 313 to 321 now).
+4 of 12 runs of `sample magnified` and `sample 1:1` on the Air took up to three times as long as the others: not reproduced in 40
+later runs (spread up to 6 %), cause unknown. The slow runs were on kernel 903193cc, with the battery charging and read errors of the
+SSD in the log, the later ones on 30d26f65. Above 90 °C the GT clock fell to 1100 MHz although 1200 MHz were requested.
+
+Linear are: the firmware's framebuffer, where the kernel writes its log; buffers shared with clients; buffer objects and buffer
+textures; 1D textures, as one row gains nothing; 2D surfaces without a hint; and all of them if the GPU swizzles address bits.
+Draws and the sampler use these rows where they are (`HwCaps::color_shadows` is off). `shadows` and `shadow_kib` in
+`/dev/fb0/ctl` count copies of surfaces and what was converted to and from them, and have to stay 0 unless the GPU swizzles
+or `tile_tex` is 0. One copy is left: the sampler reads no W tiles, so a program that samples the stencil
+(`GL_ARB_stencil_texturing`) gets it as R8_UINT, see "Native layouts of Haswell". `stencil_copies` and `stencil_copy_kib` count these.
+To see them: `cat /dev/fb0/ctl` before and after a program; they count from the start of gpu-srv.
+
+Buffers may have pages of their own behind the aperture. Draws, copies, blits and reads of tiles work there. These paths take only buffers in
+the pool and refuse others: the screen (`show()`), `hw_read_rect`, and fences, so the rows that the CPU writes to tiles go through cached memory.
 
 - `color_show` writes pitch, offset and `DSPCNTR` only if they change, then `DSPSURF`, which takes up all of them at the next
   vertical blank. `hw_set_scanout`, a mode change and the stop of gpu-srv go back to linear rows in the same way.
@@ -129,17 +200,23 @@ along columns 5290 and 3649, magnified 2065 and 828, trilinear 3317 and 2712, 16
   address are the firmware's if a fence shows them as rows (Apple), else they are left from half a flip.
 - A gpu-srv from before X tiles stops on such a plane (`the plane shows a tiled surface`) and goes on with `boot-fb`, so the screen
   cannot be read. Load the present one over rshd: `echo load gpu-srv <file> > /proc/svc`. Tried on the Surface.
-- `color_2d`: the blitter fills, copies (linear to tiles and back, too) and draws text in X tiles, with the pitch in dwords.
+- `color_2d` in X tiles: the blitter fills, copies (linear to tiles and back, too) and draws text in X tiles, with the pitch in dwords.
   Pixels of 64 and 128 bits are copied as several, fills of them are refused.
-- `color_cpu_begin` waits for the GPU and returns the aperture behind a fence register, 16 on Gen6 and 32 on Gen7.5. The least
-  recently used one is taken, freeing the buffer gives its register back. All are cleared at the start.
+- `color_cpu_begin` copies what the CPU reads from X tiles to cached memory with the blitter, and `color_cpu_end` copies it back if the CPU wrote.
+  Fewer than 24 texels are read one by one without a fence. An uncached read of 32 bits takes 83 ns on the HD 3000, with a fence or without.
+  On a Surface Pro 3 both ways take the same time at 16 texels, about 9 us for a request (8 texels: 7.5 to 8.2 us one by one, 32: 11).
+  Reading the window of 1366x768 took 94 ms that way and takes 3.2 ms now, 3.0 ms from linear rows (`glbench read`).
+- Pixels that the CPU only writes go to the aperture behind a fence register, 16 on Gen6 and 32 on Gen7.5. The least
+  recently used one is taken, freeing the buffer gives its register back. A reset of the
+  engines keeps the registers (PRM volume 1 part 2), so they are cleared when the driver stops, and at the start before the
+  entries of the GTT change.
 - The self-test of the blitter runs again in X tiles, with the CPU behind a fence. If both do not see the same tiles, or if
   the GPU swizzles address bits in another way than the display (`tiling:` in the log), all buffers stay linear.
 - `plane_tiled`, `plane_stride` and `plane_offset` (in the pool) in `/dev/fb0/ctl` are read from the registers of the plane.
 - `set crc 1` has the pipe calculate a checksum of each frame of the plane (`set crc 2`: behind cursor and colour conversion), until
   `set crc 0`. Each read of the status then waits for the end of a frame and shows `crc_frame` and `crc`. Haswell has one sum,
-  Sandy Bridge three, which were not tried yet. `set plane_tiled 0` shows tiles as rows, to prove that the sum sees it.
-- `tiletest [flips]` compares a tiled buffer with a linear one after the same commands, read through a fence and through a copy by the
+  Sandy Bridge three. `set plane_tiled 0` shows tiles as rows, to prove that the sum sees it.
+- `tiletest [flips]` compares tiled buffers, for the screen and off it, with a linear one after the same commands, read through a fence and through a copy by the
   GPU, then the registers of the plane and the checksums after each flip. `tiletest hold` shows tiles for a minute.
 
 ## Display (`display.cc`)
@@ -206,7 +283,7 @@ per command. Larger payloads corrupted terminal text on HD 3000. Wider rows use 
   a buffer that is off. With all four buffers in use there is none, and the primitives of such a stream are not counted:
   a declaration for a buffer in use would move its offset by the pitch for each vertex, also without data (PRM,
   `SO_WRITE_OFFSET`). The PRM does not say what an empty one without any buffer does.
-- Tessellation uses the hull shader, tessellator and domain shader (`emit_tessellation()`). Not run on hardware yet. From the PRM:
+- Tessellation uses the hull shader, tessellator and domain shader (`emit_tessellation()`). It runs on a Surface Pro 3 (GT3). From the PRM:
   - The semaphores of the hull shader are a region of the URB of 16 rows of 64 bytes (2b, `3DSTATE_HS`, Semaphore Handle: "64 DWs
     (16 - 512b URB entries)"; `3DSTATE_GS` says 256 dwords for the same 16 rows, so the larger size is reserved). `urb_split()` puts it
     behind the entries of the hull shader. A batch that draws patches clears it with `MI_URB_CLEAR` behind a pipeline flush, each
@@ -215,6 +292,20 @@ per command. Larger payloads corrupted terminal text on HD 3000. Wider rows use 
     9 rows. Where the stages want more than there is, each gets its minimum and a share of the rest. Programs at all announced
     limits at once need entries of 10, 305, 10 and 409 rows (VS, HS, DS, GS), which just fit on GT1. Larger ones together would
     be refused (`UrbSplit::fits`).
+- Scratch memory on Haswell is a raw buffer in the binding table of the stage, entry 240 (`eu::kBtScratch`), not the stateless
+  surface of index 255. The PRM allows that one (volume 7, Stateless Model), but byte scattered reads on it now and then used the
+  surface state behind entry 255 of the table instead of the base in their header:
+  - Proof: with an entry 255 that pointed to a page with a known pattern, the failing reads returned that page, and followed when
+    it was moved. Without one they used old state memory behind the table. The header was right before and after the message.
+  - On a Surface Pro 3, 31 to 78 of 900 draws with 1920 bytes of scratch memory in the hull shader were wrong. The render engine
+    also stopped in 4 of 19,871 draws and in none of 21,600 with null surfaces in the whole table, so wrong surface states were most
+    likely the cause of that, too. With the surface: none wrong and no stop in 130,000 draws.
+  - What makes a message go wrong is open. Dword scattered messages showed no error in 1800 draws, a compute shader with byte
+    scattered ones none in 6500 dispatches. OWord blocks (spills) were not tested on the stateless surface.
+  - The scratch pointer in the commands is 0, so that g0.5 is the offset of the thread in the buffer (`scratch_surface()`). Accesses
+    outside of it read 0 and write nothing. Scattered messages need no header then.
+  - The table of a stage with scratch memory has all 256 entries, with null surfaces where nothing is used. The entry count in the
+    commands is only for prefetching (PRM volume 2b) and stays at the used ones.
 - Compute shaders run through the media pipeline (`render_compute.cc`): `MEDIA_VFE_STATE`, push constants by `MEDIA_CURBE_LOAD`,
   `GPGPU_WALKER`, shared memory in an L3 partition. Images are raw buffers (`HwCaps::raw_images`), the program packs and unpacks
   the texels: typed reads do not have all formats. The PRM (3D-Media-GPGPU Engine, p. 213) has two lists with the same title and an
@@ -238,6 +329,18 @@ per command. Larger payloads corrupted terminal text on HD 3000. Wider rows use 
     execution mask (7, "Vertex Shader Stage"), the GS unit in its dispatch mask (2b, `3DSTATE_GS`, Dispatch Mode).
 - Without a geometry shader the hardware counts the triangles of quads and polygons in `gl_PrimitiveID`
   (`HwCaps::polygon_ids`); a fragment program variant shifts the id.
+- Depth and stencil from two images (`HwCaps::stencil_target`, `State::stencil`): the surfaces are apart anyway, but
+  `3DSTATE_STENCIL_BUFFER` has only an address and a pitch. Level, layers and size of both come from `3DSTATE_DEPTH_BUFFER`
+  (`zs_fit()`), so libGL asks for images that are alike. Hierarchical depth works as with one image. Off for Sandy Bridge, which
+  has both in one buffer or ties stencil to hierarchical depth, and for DG1, where nobody has tested it.
+- "Smooth lines": the antialiasing of the rasterizer gives short segments full pixels, GL wants the covered area (GL 4.6
+  compatibility 14.5.2.2). So lines are quads from a geometry program with the coverage in the fragment program
+  (`core/util/prim_aa.h`, `line_quads()` in `render_pipe.cc`), only while `GL_LINE_SMOOTH` is on. The hardware still draws those
+  with another geometry or evaluation program, stream output, several viewports, stippled strips, integer targets, and while
+  a query counts primitives or statistics. `set line_quads 0` in `/dev/fb0/ctl` leaves all to the hardware.
+  Surface Pro 3, ns for each smooth line, width 1: 54 instead of 20 (2 pixels long), 172 instead of 111 (20), 1243 instead of
+  936 (200). MacBook Air: 121 instead of 21, 178 instead of 106, 1093 instead of 862. Lines that are not smooth take the
+  same time as before on both. Not run on DG1 yet.
 - `gather4` cannot select green of R32G32 surfaces. Programs gather from surfaces of their own (`kBtGather`) with the format
   for `ld` messages, where green is in blue.
 
@@ -252,41 +355,102 @@ per command. Larger payloads corrupted terminal text on HD 3000. Wider rows use 
 | piglit, depth and stencil blits, copies and mipmaps (221), commit a72d48fa | 189 pass, 32 skip, no blit on the CPU |
 | piglit, viewport, scissor, clip, line and 3D texture tests (293), older | 252 pass, 37 skip, 4 fail |
 
-DG1 fails the same 4 of the last row: smooth line coverage (2) and shaders over the instruction limit after inlining (2).
+| piglit, all 4867, commit 7814c21e | 4617 pass, 236 skip, 5 warn, 9 fail. Of these, smooth lines (2) and `general-vs-point_size-zero` are fixed since; left are `large-float-texture` (4) and the instruction limit after inlining (2) |
+
+Of the 236 skipped, 112 ask for what the hardware does not have: 110 for 16 samples, 2 for a stencil value of the fragment
+program (no such output found in the PRM). 73 ask for depth and stencil
+from two buffers and pass since, 30 for the open work on libGL in `piglit.md`. The other 21 need arguments, another GL version or something else of the test environment.
+
+DG1 fails the same 4 of the row before: smooth line coverage (2) and shaders over the instruction limit after inlining (2).
 The warnings are `gl-2.1-point-smooth` and `ext_transform_feedback/tessellation` with `flat_first` for quads, quad strips and triangle
 fans. The latter test warns by design: the order in which decomposed primitives are recorded is not defined.
 
 `arb_texture_multisample-large-float-texture` takes the largest texture that can be created, 128 MB here, and adds a target of
-8 to 64 MB for each of its 4 to 16 samples or layers without freeing any: 256 to 384 MB. The pool is the 256 MB aperture. A larger
-pool does not help, as the first texture grows with it; this needs buffers that are bound on demand.
+8 to 64 MB for each of its 4 to 16 samples or layers without freeing any: 256 to 384 MB. The pool is the 256 MB aperture. More
+memory does not help, as the first texture grows with it: with BOs in system memory the Surface creates 1 GiB, and the targets
+of 64 or 128 MiB behind it then reach `sys_limit`, 1344 MiB of the 2 GiB GTT. It passes with sizes that fit, such as `--width 2048
+--height 2048 --samples 8`. The default size needs buffers that are bound on demand.
+
+With BOs in system memory these pass on the Surface, commit 109649f5: `texturing-large-tex` (28 s, 105 s before colour buffers had
+native tiles), `arb_texture_multisample-teximage-3d-multisample`, `arb_texture_buffer_object-max-size` and
+`-texture-buffer-size-clamp`. All 477 multisample and texture buffer tests but `large-float-texture`: 301 pass, 176 skip. glsuite:
+189 passed, vksuite: 3783 checks, 0 failures.
+
+A client with 512 MiB of render targets, killed ten times while it drew, left the same number of free pages each time. The pages of
+a dead client go back with the next allocation after its work, not at once.
+
+On the Air (9eda5633) 1 GiB of render targets that were drawn to, sampled, copied, uploaded to and read back had no wrong texel. After
+five such kills the next client waited 10 s each time; free pages: 938599 before, then 938314, 938313, 938241, 938240, 938240. The
+same program ended normally five times: 938370 each time after the next allocation. What took the pages of the first round is not known.
+
+`dbits` draws triangles with the depth of the fixed function, then again with `gl_FragDepth = gl_FragCoord.z` and `GL_EQUAL`, and
+counts the samples. It covers 24 and 32F bits, 1 and 4 samples (these shaded per sample), two polygon offsets, depth clamping
+alone and with an offset, a reversed depth range, and triangles of 3 to 256 pixels or clipped ones. On the MacBook Air
+(`8086:0116`) with the server of main c74b1f31, one run of 1.15 s, all samples were equal. A control one step beside the right
+depth passed for none. 60 of the 180 cases of that run were named 16 bit, but libGL stores `GL_DEPTH_COMPONENT16` with 24 bits, so
+they are a repetition. Not covered: 4 samples shaded per pixel. Added later and not run on hardware yet: lines and points, how the
+fixed function rounds to 24 bits, and `depth-coord` of `vksuite`, which does the same with the 16 bit depth of Vulkan.
+
+`bigbuf [MiB [held MiB [kind [seconds]]]]` draws to, copies, uploads to and reads back more targets than the pool holds. Before colour
+and depth buffers got system pages, each draw to a renderbuffer failed with GL_INVALID_OPERATION once the pool was full. Now 640 MiB of
+renderbuffers with a depth buffer have no wrong texel on the Air, also while the program holds 1792 MiB more, and `fbsuite`, `glsuite` and `gltest`
+pass while another client keeps the pool full.
+
+That client's blits of 2048×2048 RGBA32F take 13.2 ms each on the Surface and the ring holds about 2000 of them, so the server once
+answered nobody for 26 to 28 s. It now limits the unfinished work of each client, see "Unfinished work of a client" in
+`docs/gpu-3d-interface.md`: the next client after such a kill waits 0.1 s.
 
 ## 3D on Sandy Bridge (`render_state60.cc`)
 
 `render_gen.cc` holds the limits of each generation (`HwCaps`) and calls the state packets through a `StateGen` table.
 What differs from Gen7.5:
 
-- Depth and stencil share one Y-tiled buffer, `D24_UNORM_S8_UINT` or `D32_FLOAT_S8X24_UINT`, with the same texels as the
-  linear surface. A separate stencil buffer forces the hierarchical depth buffer on, which would need its own memory
-  and resolves, and neither has a layout for array layers. The price is no hierarchical depth test.
+- Depth and stencil of linear surfaces and with 4 samples share one Y-tiled buffer, `D24_UNORM_S8_UINT` or
+  `D32_FLOAT_S8X24_UINT`, with the same texels as the linear surface. Textures have them apart, see below.
 - Stencil views read the byte out of these texels, also with 4 samples, and the shader moves it to red. Haswell has no
   stencil views: its multisampled stencil is a W-tiled surface of its own, which the sampler cannot read.
 - Multisampled draws without targets (`HwCaps::empty_samples`) use the null surface in `R32_UINT`. An old Mesa commit
   (bac43b8bb7a) saw lock-ups with such surfaces on Gen6; the tests here, with 4 samples, ran without one.
 - Surfaces have no channel selects and the command streamer cannot copy constants from memory. Both go into the
   shader variant: `CgOptions::tex_swizzle` and `pull_bufs`.
-- Primitive restart works with an index of all ones and with points, lines, triangles and strips. Logic operations
-  need UNORM targets. Other draws are declined with the reason.
+- The index fetch restarts at an index of all ones with points, lines, triangles and strips, and has no edge flags for quads
+  (PRM volume 2 part 1, 2.2.1 and VERTEX_ELEMENT_STATE). For other draws the CPU waits for the engine and writes other indices
+  (`render_index.cc`): all ones where the restart was, lists instead of fans, loops and quad strips, one polygon for each quad
+  with edge flags. `gl_PrimitiveID` counts on, except that of polygons without a geometry shader, which is 0.
+- Logic operations need UNORM targets. Other draws are declined with the reason.
 - Textures use `VALIGN_2`, compressed ones, depth and layered targets `VALIGN_4`. Array layers are always `h0 + h1 + 11 *
   valign` rows apart.
 - Every flush of the render cache and every depth stall follows a stall and a write without flush bits.
 - 4x multisampling keeps the colour samples interleaved: resolves fetch by sample number, clears draw with all samples.
+
+**Left out: tessellation and 64 bit numbers.** The pipeline goes from the vertex shader to the geometry shader, with no hull
+shader, tessellator or domain shader (PRM volume 2 part 1, 1.2.1). Register operands have no type for doubles (volume 4 part 2,
+fields `SrcType` and `DstType`). The text names doubles twice, for `NibCtrl` and as opcode `dim`, but describes no arithmetic.
+Tessellation would need its own passes that write patches and vertices to memory and read them again, and each double operation
+would be a sequence of 32 bit integer ones. Both are large, and neither was measured. Without them the driver stays at OpenGL
+3.3. The rule is in coding-style.md, "Features the Hardware Has Only in Part".
   Formats up to 64 bits a pixel and surfaces up to 4096×4094.
-- Render targets of 128 bits a pixel cannot be Y-tiled and stay linear, layered ones through a linear shadow.
+- RGBA32F, RGBA32UI and RGBA32I have one sample only: the PRM allows no "format with greater than 64 bits per element" on
+  surfaces with several (volume 4 part 1, SURFACE_STATE). `GL_MAX_COLOR_TEXTURE_SAMPLES`, `GL_MAX_INTEGER_SAMPLES` and
+  `GL_MAX_SAMPLES` stay at 4 for the other formats, though GL 4.6 section 22.3 then asks for 4 samples in every one.
+  `glGetInternalformativ` with `GL_SAMPLES` returns the right count for each format.
+- Render targets of 128 bits a pixel cannot be Y-tiled and are X-tiled.
+- From the errata of the PRM, in use on the MacBook Air: at most 28 GS threads, a draw of one point after
+  power up (`power_up60()`), and a rejected draw before the VS takes URB space of the GS (`emit_gs_fence()`).
+- The draw after power up goes ahead of the first batch, whoever sends it, as `request_batch()` runs it. The start of the
+  driver draws nothing. It is logged before it runs, has a second, and is given up with a reset of the engine after that. Once
+  for each start is enough: a reset does not switch the voltage off, RC6 keeps 450 mV at least, and there is no S3.
+- 3D textures have no border colour in R: samples outside read 0 (PRM volume 4 part 1, 2.11.3.1.1). Not handled, see
+  [intel-gen6-prm.md](intel-gen6-prm.md).
 - `gather4` is only right for texels up to 32 bits. Texture gather becomes four samples in the shader.
 - Barycentrics at the centroid are invalid for unlit pixels; those take the values at the pixel centre, which
   derivatives need.
 - Geometry shaders get the odd triangles of a strip as vertices i, i+1, i+2 and reorder them themselves. With adjacency
-  the parity comes from the primitive id, so primitive restart inside such strips is declined.
+  the parity comes from the primitive id, so with primitive restart inside such strips the CPU writes a list.
+- Only one GS thread at a time can output vertices. `FF_SYNC` waits for its turn, so the PRM wants it behind the rest of the
+  program (volume 2 part 1, 4.5). Up to 64 components of vertices are held in registers until then (`hold()` in
+  `eu/geom60.cc`), an unknown number in scratch memory, which is slower: the program for smooth lines took 665 ns for each
+  line that way and takes 121 ns now. Programs with more components and a known number write them as they come.
 - The hardware has no geometry shader instances: the invocations run in a loop of one thread and collect their vertices in
   scratch memory. Together they may emit up to 1024, the most primitives FF_SYNC counts for a thread (Sandy Bridge PRM,
   volume 4 part 2, 2.4.4.1). Above that the draw runs in software, counted as `geometry shader invocations`.
@@ -301,8 +465,9 @@ What differs from Gen7.5:
     on the colour and depth buffers (volume 2 part 1, 7.5.2). `3DSTATE_WM` has no field that moves the tests.
   - The pixel mask of a thread is in its payload (R1.7, with a copy for kills).
 - Compute shaders of Sandy Bridge run through the media pipeline, too (`render_compute60.cc`). The PRM documents threads,
-  16 barriers and atomics on buffers with the old value returned. There is no shared local memory, no typed image access, no
-  write below 32 bits and no `GPGPU_WALKER`. Mesa has compute from Gfx7 on.
+  16 barriers and atomics on buffers with the old value returned. There is no shared local memory, no write below 32 bits and
+  no `GPGPU_WALKER`. `SIMD8_IMAGE_WR` and `MEDIA_OBJECT_WALKER` exist (volume 4 part 1, 3.9.9.2.1; volume 2 part 2, 1.7.9),
+  but are not used. Mesa has compute from Gfx7 on.
   Measured with a probe on the MacBook Air, one `MEDIA_OBJECT` a thread:
   - All 13 atomic operations from 480 lanes on one dword: old values and result are those of one order of the operations.
   - Barriers of 8 and 48 threads, eight in a row: no thread went on early. Without them 375 of 384 checks were early.
@@ -346,14 +511,33 @@ What differs from Gen7.5:
   - An engine reset ends a thread that never ends, and the test suites pass after it.
 
   The shader compiler builds such threads (`eu/compute60.cc`, payload in `eu/cg.h`), the driver starts one `MEDIA_OBJECT` for
-  each. Workgroups have at most 60 threads on a GT2 and 24 on a GT1, so 960 and 384 invocations with 16 lanes; larger ones are
-  refused when the pipeline is made. OpenGL asks for 1024, so `GL_ARB_compute_shader` must not be announced. GT1 ran in the
-  host test only. What the programs rely on beyond the probe:
+  each. Workgroups have at most 60 threads on a GT2 and 24 on a GT1, so 960 and 384 invocations with 16 lanes. In larger ones
+  a thread runs several sets of 16 one after the other, see below. GT1 ran in the host test only. OpenGL still has no compute
+  shaders here: libGL offers them together with the stores of fragment shaders, which are missing. What the programs rely on
+  beyond the probe:
   - Accesses of a thread are processed in order (PRM volume 4 part 1, 3.4), also on different surfaces. A fence is therefore one
     read whose answer is waited for, before each barrier and at the end of the thread.
+  - Surfaces of the data port have the Render Cache Read Write Mode on, which volume 4 part 1 (3.9.3, 3.9.7) asks for when it reads
+    through the render cache. For scratch memory it names a register, `SVG_WORK_CTL`, without saying where that is. Haswell does
+    not need the mode: its messages use the data cache, for which the bit is "reserved and MBZ" in its SURFACE_STATE.
   - Storage buffers that are not bound need a surface of 16 bytes for the fence, and the program knows that they are empty.
   - Surfaces check sizes in units of 16 bytes. The program compares every access with the size in dwords from the driver.
   - Shared memory is a part of a buffer, its start comes with the thread. It is not cleared.
+
+  **Several sets a thread** (`lower_cs_sets()` in `shader/ir.cc`, for any hardware with too few threads; not yet run on the
+  hardware). 1024 invocations are 32 threads with 2 sets on GT2 and 22 with 3 on GT1. Set k of thread n is k * threads + n.
+  - The module is split at its barriers. Each part comes once per set with temps and arrays of its own, the barrier once behind
+    them. A value that lives over a barrier takes 2 or 3 times the registers; the code grows as much.
+  - Barriers may be in branches and loops, as GLSL 4.60 (8.16) allows for compute shaders. The thread enters these once for all
+    sets, as long as any channel of any set does, and flags keep which channels run. `break`, `continue` and `return` clear
+    them, so channels of their own may go on with a loop or leave it. A part they leave early is a loop that runs once.
+  - The group of `anyInvocation()` is a set. The specification leaves the grouping to the implementation (GLSL 4.60, 8.19).
+  - Channels without an invocation have the local id 0xffff, and only the last set of a thread can have them.
+  - A loop with a barrier whose body is longer than 16384 instructions with all its sets cannot be compiled, as a loop of that
+    length without sets. The compiler returns "branch or loop longer than a jump reaches", which the driver logs. IF, ELSE, WHILE,
+    BREAK and CONT have 16 bits in units of 64 bits (PRM volume 4 part 2, 8.3.5, 8.3.15, 8.3.20, 8.3.49). Only JMPI has 32 bits, as
+    an immediate or from a register (8.3.21). It moves the whole thread on the flag of one channel and does not touch the
+    instruction pointers of the channels, so it could replace these jumps where all channels agree, as around barriers. Not built.
 
   Counts of indirect dispatches are read by the CPU (`HwCaps::cs_indirect`), as each thread needs a command of its own. The
   server waits for the GPU before that. Without the wait a dispatch saw the counts from before the one that wrote them.
@@ -362,6 +546,10 @@ What differs from Gen7.5:
   by two atomics, which clear its bits and then set them, so texels beside it are not touched. A read of the same texel at the
   same time may see 0 and two different writes may mix; both need synchronisation in the API anyway. The base of a surface is
   aligned to 16 bytes, the program adds the rest. Gfx6 has no `f16to32` and `f32to16`, integer instructions convert half floats.
+- The sampler has no border colour for integer textures: with nearest filtering it returns 0 outside, and also for the outer half
+  of every edge texel. The PRM does not mention it, all eight formats of `integer_border` in `glsuite` show it. The sampler
+  clamps to the edge and the program selects the colour (`HwCaps::int_borders`, `int_tex_borders()` in `shader/ir.cc`). Texel
+  offsets count at the base level there, so `textureOffset()` is wrong beside the edge of the other levels.
 - `:uv` immediates do not work, although Mesa lists them for Gfx6: lanes 4 to 7 numbered with one shared the scratch memory
   of lanes 0 to 3. `:v` does, and the encoder refuses `:uv`. Scattered dword messages work for scratch memory, where Mesa
   uses them from Gfx7 on only.
@@ -369,35 +557,38 @@ What differs from Gen7.5:
 - `gl_PrimitiveID` without a geometry shader counts the triangles of quads and polygons (`HwCaps::polygon_ids`). Behind the
   program for stream output it is 0 for triangles, so that program writes the ids itself.
 
-Results on the MacBook Air (`8086:0116`), 1366×768, piglit with commit dd801b8b, the others with the geometry shader invocations:
+Results on the MacBook Air (`8086:0116`), 1366×768, 2026-12-17:
 
 | Test | Result |
 |---|---|
-| `2dsuite` | 2195 pass |
+| `2dsuite`, commit dd801b8b | 2195 pass |
 | `gltest` | 30 pass |
-| `glsuite` | 96 pass |
-| `vksuite` (2026-12-17) | 1405 checks, 0 failures, 57 dispatches on the GPU (`cs_sw=0`) |
-| piglit, every fourth test, multisampling, geometry shaders and OpenGL 3.3 (2102) | 1745 pass, 347 skip, 4 warn, 6 fail |
+| `glsuite` | 155 pass, 39 skip |
+| `vksuite` | 3920 checks, 0 failures, 111 dispatches on the GPU (`cs_sw=0`) |
+| piglit, all 4867 tests of the Haswell run, commit c74b1f31 | 4488 pass, 336 skip, 5 warn, 38 fail |
 
-The failures, from the logs of that run unless stated:
+No test drew in software. 33 of the failures are fixed since, each commit names its tests. Left are 5:
 
 - `arb_framebuffer_object-blit-scaled-linear`: up to 4/255 away from a filter calculated in the shader. The filter steps of 1/64
   were measured with a program of their own (see above). Volumes 1, 2 and 4 of the PRM give no precision, Mesa gives 8 bits for
   Gfx7 and 8 (`anv_device.c` of hasvk) and nothing for Gfx6. That the steps are the cause here is inferred.
-- `arb_texture_multisample-large-float-texture`: RGBA32F cannot be created with samples, it has too many bits to multisample
-  here. Both `--array` variants report `GL_OUT_OF_MEMORY`. `--fp16` alone reads zeros and reports no error. Inferred from its
-  source: it runs out of memory as well, and `create_float4_tex()` takes the error.
-- `gl-3.3/fb-null-attachment` wants a window of 1920×1080 and fails at x = 1366, the width of the screen.
+- These fail on Haswell as well: `arb_texture_multisample-large-float-texture` with `--array --fp16` and without arguments,
+  `glsl-fs-inline-explosion` and `glsl-vs-inline-explosion`. RGBA32F has too many bits for samples here, which is why the first two fail (inferred for
+  `--fp16`, whose test does not look at the error).
 
-Haswell passes 140 tests that are skipped here. 54 ask for `GL_ARB_texture_cube_map_array`, 80 for 6 or 8 samples, and
-`blit-mismatched-samples` for more than one sample count. 5 print no reason, by name they want 8 samples.
+Haswell passes more tests that are skipped here: they ask for 6 or 8 samples, more than one sample count,
+`GL_ARB_gpu_shader5`, `GL_ARB_compute_shader`, GLSL 4.30 or a context newer than 3.3.
 
 ## Votes, helper invocations, derivatives, own targets and exchanges
 
 `caps_hook()` reports these for every Intel chip. Checked for Haswell and Sandy Bridge against the PRM, programs of the compiler
 in the EU simulator and the batches of host tests, not yet on hardware. The simulator ran votes in all graphics stages, helper
-invocations, derivatives and conversions for both chips. It ran compute programs of Sandy Bridge only, with votes and the exchange
-of floats; those of Haswell were compiled and validated.
+invocations, derivatives and conversions for both chips, and their compute programs with votes and the exchange of floats.
+
+The simulator runs all threads of a workgroup up to each barrier in a random order (`cs_test 60` and `75` of `tmp/xe-cg-test75`).
+It has shared memory, the fences before a barrier, scratch memory and raw images, also in the tiles of the native layout. On
+Haswell it has doubles and messages for bytes, too. 29 faults seeded in the compiler for Haswell were all found, the last one
+after a change of the test: a missing fence shows only in programs without storage buffers.
 
 - `kPipeFeat2GroupVote`: a thread is the group. That is 8 or 16 pixels or work items, and two vertices, also of
   evaluation shaders. Two control shader invocations. Two primitives in geometry shaders of Haswell, or one where a thread has
@@ -411,12 +602,57 @@ of floats; those of Haswell were compiled and validated.
 - `kPipeFeat2TargetReads`: a draw that reads a range which open draws write starts a batch. The fence behind a batch flushes
   colour and depth, and the next one starts by invalidating the texture cache (`emit_fence()`, `emit_invalidate()`). Depth with a
   hierarchical buffer is resolved before it is sampled.
-  - With a shadow in between (all of Sandy Bridge, linear textures on Haswell) the texture makes the shadow of its own target
+  - With a shadow in between (linear textures, `tile_tex` 0) the texture makes the shadow of its own target
     write back its texels. The draw then goes into the shadow again, which `shadow_drawn()` notes. Without that the linear
     texels counted as current, and what depth, layered and mipmapped targets had got from the draw was lost.
-  - Stencil in one buffer with depth counts as a write to the depth buffer.
+  - Stencil in one buffer with depth counts as a write to the depth buffer. One of its own does not.
 - Conversions to integers round toward zero, saturate and make 0 of NaN in one move (Sandy Bridge PRM, volume 4 part 2, 4.4.1;
   the same table in the Haswell PRM, Type Conversion).
+
+## Doubles of Haswell (`../intel-xe/eu/fp64.cc`)
+
+The driver reports `kPipeFeat2Doubles` and `kPipeFeat2DoubleFma` for Haswell, which makes it OpenGL 4.5 (read on a Surface
+Pro 3). All six stages have run on the hardware. The random programs of the host test run in the EU simulator for all of
+them, those of compute with barriers and shared memory in threads of 8 and 16 invocations.
+
+- The EU has 15 operations: addition, multiplication, MAD, minimum, maximum, the comparisons, and conversions from and to floats
+  and integers. `lower_doubles()` makes the others of these. MAD is `kDMad` and `kDFma`: the PRM does not say whether it
+  rounds once, the hardware does (below).
+- The IR keeps a double as two dwords, in two registers for 8 channels. The EU wants them side by side. An operation therefore
+  packs its operands, which takes 4 instructions each, and unpacks its result with 2. `fp.held` remembers the packed form of
+  temps and inputs up to their next write, so a chain of operations packs nothing. Dwords that nobody reads are dead code.
+- Where control flow brings values together, the packed form would be lost, for example in every turn of a loop. `dbl_plan()`
+  counts for each double of a temp the instructions of both ways, those in loops with more weight. Temps that win live in
+  packed form only, and access to their dwords costs an instruction. The loop of a Mandelbrot shader takes 18 instructions
+  instead of 30 for 8 pixels.
+- An instruction writes two registers at most, thus 8 doubles. Conversions from 32 bits and MAD run as halves of 4 channels.
+  MAD has no region that repeats one double, so constants are copied to all channels for it.
+- Packed doubles have their channels elsewhere than dwords. The register allocator lets them share registers only where no
+  channel is missing between them, as it does for messages (`lanes()` in `ra.cc`).
+
+Instructions of one operation for 8 doubles, operands packed: 1 for addition, multiplication, minimum and maximum, 2 for MAD,
+comparisons and conversions, 14 to 36 for the kinds of rounding. In a chain of the same operation each `kDRsq` takes 38,
+`kDSqrt` 41, `kDRcp` 49 and `kDDiv` 69.
+
+Denormal doubles follow bit 6 of cr0.0, which thread dispatch sets (Haswell PRM, 3D-Media-GPGPU Engine, "Control Register"):
+
+- Pixel shaders: bit 26 of 3DSTATE_PS DW 2, Denormal Mode. The field is in no other command or structure of the PRM: bits 15:14
+  beside the floating point mode are reserved in 3DSTATE_VS, HS and GS, and INTERFACE_DESCRIPTOR_DATA has a rounding mode only.
+- All other stages, compute included, have to set the bit themselves, with the thread control of the instruction at switch.
+- Programs on doubles keep denormals in every stage: `Program::denormals` for 3DSTATE_PS, `keep_denormals()` as the first
+  instruction elsewhere. All others are left alone.
+- Floats always flush denormals in arithmetic. Conversions and raw moves keep those of either type in any mode.
+
+Measured on a Surface Pro 3 (GT2, 0x0a26) in all six stages, 4096 operands each with all special cases:
+
+- With denormals kept every result is that of the CPU: addition, multiplication, MAD, minimum, maximum, comparisons and
+  conversions. Doubles out of range saturate in the conversion to integers, NaN gives 0.
+- MAD rounds once, in 2000 of 2000 cases that tell the difference.
+- With denormals flushed, a result becomes 0 when it is below the smallest normal number before rounding, also when rounding
+  would lift it there: 0x0010000000000000 times 0xbfefffffffffffff is -0.
+- The PRM states no accuracy for INV, RSQ and SQRT of floats. The largest relative errors of all floats of 0.5 to 2 are
+  1.9814 x 2^-24 for INV (at 0x3f7eff80), 1.7452 x 2^-24 for RSQ (0x3f74fff1) and 1.6254 x 2^-24 for SQRT (0x3f8eff75).
+  16777216 samples each with exponents of -125 to 124 have the same maxima. `start_error()` states 2^-22, twice that.
 
 ## Native layouts of Haswell
 
@@ -493,6 +729,41 @@ Surface Pro 3, one build, `set hiz 0` and 1; Quake X-tiled, modes as the game re
 
 `glsuite` `depth_clears` and `depth_samples` compare clears, draws, blits and reads in random order with a model.
 
+## Native layouts of Sandy Bridge
+
+Like those of Haswell, with what the PRM has in another way (volume 1 part 1, 7.18; volume 4 part 1, 2.11.2). The suites
+pass on the MacBook Air.
+
+| Surface | Layout |
+|---|---|
+| colour with texels up to 8 bytes, blocks of compressed formats | Y tiles |
+| colour with texels of 16 bytes | X tiles; the PRM has no targets of 128 bits in Y tiles |
+| depth | Y tiles, hierarchical buffers behind it |
+| stencil of textures with one level | W tiles behind the depth |
+| stencil of textures with several levels, with layers whose height is no multiple of 8, or wider than 4096 | in the depth buffer |
+
+- Levels of colour are aligned to 4x2 texels, those of depth to 4x4.
+- All targets of a draw have to have the same size unless they have one level and one layer. So a level or a slice of a volume
+  is bound as a surface of its own with `X Offset` and `Y Offset` (`HwCaps::level_targets`, `slice_surface()`).
+- A lower level of depth needs the same level of colour textures of the same size, then both are bound with their level. Else the
+  draw gets a copy of the level in a buffer of its own, which is written back behind it (`borrow()`).
+- Layered draws have all targets as they are when level, texture size, number of layers and type agree. Else those that differ
+  from the first level 0 of a 2D array are copies of its size for the draw, colour as well (`fit_targets()`). Targets with
+  several samples cannot be copied that way, such draws are refused.
+- The PRM allows separate stencil only together with hierarchical depth, and that only with separate stencil (volume 2 part 1,
+  3DSTATE_DEPTH_BUFFER). Neither has levels. So `zs_combined()` chooses once for each texture, from its format and size only, and
+  `set hiz 0` turns hierarchical depth off just where no stencil depends on it.
+- Each level has a hierarchical buffer of its own, with 16 bytes for 8x4 pixels. Its layers are apart by the height of level 0 (7.5.3).
+  A smaller level whose size is no multiple of 8x4 has none, nor has `Z16` of a width that is no multiple of 16 (7.5.3.1), nor
+  have buffers with 4 samples.
+- Antialiased lines must not have hierarchical depth. Where they use the stencil of such a texture, the draw gets a copy with both in one
+  buffer. Other draws with `GL_LINE_SMOOTH` draw no lines and go without the bit.
+- A draw that does not count samples while others do has to set bit 7 of 0x2084 with an idle pipeline (3DSTATE_WM, DevSNBCO+).
+- Copies of compressed blocks of 16 bytes draw them as two texels of 64 bits.
+- The host test computes the place of each texel with the formulas of the PRM, for random sizes, levels and layers, and compares
+  samplers, targets, copies, stores and images with it. Another one reads the state of each primitive back and follows what depth
+  and its hierarchical buffer hold through random clears, draws and accesses.
+
 ## Native layouts (design)
 
 Textures and depth are built for Haswell, see above. This section stays as the plan for Gen6 and for fast colour clears on both.
@@ -503,7 +774,9 @@ The rule is in coding-style.md, "GPU Data Paths". The shared part (`intel-common
 Sources: [P] Sandy Bridge PRM, [M] Mesa 27 (`isl`, `blorp`, `crocus`), [L] Linux i915, [C] our code. Nothing here was tried on
 hardware when it was written. "To check" marks what no source settles.
 
-### Gen6 today [C]
+### Gen6 before this work [C]
+
+What the layouts are now is in "Tiled colour buffers" and "Native layouts of Sandy Bridge".
 
 | Surface | Linear original | Second copy |
 |---|---|---|
@@ -513,7 +786,7 @@ hardware when it was written. "To check" marks what no source settles.
 | depth, stencil | gpu-srv allocates it | Y tiles, W tiles for the stencil of Haswell |
 | multisampled | none | none: in the driver's layout already (`pipe_tex_size`) |
 
-So no texture is tiled today unless it was a target. A window that flips is copied from Y tiles to linear once a frame. A
+So no texture was tiled unless it was a target. A window that flips is copied from Y tiles to linear once a frame. A
 target that is written back stays linear until the next full clear.
 
 What still needs linear rows: buffers and buffer textures, storage images (raw buffers, see below), 1D textures (one row gains
@@ -586,9 +859,9 @@ HiZ takes 16 bytes for 8x4 samples, an eighth of 32-bit depth [P, M]. Operations
   size is a multiple of 8x4, on Gen6 always. We start with the rule of Haswell on both.
 - Gen6: no fast clear of D16 when the width is not a multiple of 16, and a valid clear value in `3DSTATE_CLEAR_PARAMS` before
   the first use [P].
-- The PRM forbids HiZ while `3DSTATE_SF` antialiases lines, from Sandy Bridge on. Our smooth lines use that bit. On Gen6 a
-  separate stencil needs HiZ, so it cannot just be turned off for them. crocus sets the bit and has no check for this. To
-  check on the Air; if it matters, such lines need their coverage from the fragment program, which we do not have yet.
+- The PRM forbids HiZ while `3DSTATE_SF` antialiases lines, from Sandy Bridge on. Smooth lines that the hardware
+  draws use that bit, see "Smooth lines". On Gen6 a separate stencil needs HiZ, so those draw into a copy with both in one
+  buffer, see "Native layouts of Sandy Bridge".
 - Flushes around each operation differ: Gen6 wants a write cache flush before, then a depth stall and a depth flush after it.
   On Haswell flush and stall must be two commands, together they lock up the engine [M].
 
@@ -606,7 +879,8 @@ Colour on Gen7.5 only:
 
 - Both planes show X tiles (`DSPCNTR` bit 10), 4 KiB aligned, 512 byte pitch, at most 32 KiB and on Gen6 4096 pixels [L]. The
   offset of Gen6 moves from `DSPLINOFF` to `DSPTILEOFF`. Flips stay a write of `DSPSURF`. All buffers of a chain have to have
-  the same tiling; a change of `DSPCNTR` takes effect with the same `DSPSURF` write (to check on the Air).
+  the same tiling; a change of `DSPCNTR` takes effect with the same `DSPSURF` write (Air: 300
+  flips among tiled and linear buffers, no checksum of a wrong frame).
 - The CPU sees such a buffer linear through a fence register. There are 16 on Gen6 and 32 on Gen7.5, for X and Y, not W, with
   a pitch in multiples of 128 bytes, and only in the aperture [L]. So fences are for plain colour buffers alone
   (gpu-3d-interface.md). All other CPU access goes through staging. Memory outside the aperture (`system_copies`) cannot be
@@ -668,6 +942,14 @@ Read on the Surface Pro 3, by the second gpu-srv after the boot: `TILECTL` 0, `A
 is clear), both channels 0x7a0010, no valid fence. So GPU and display agree there: no swizzling, although both memory
 channels have the same size. Our driver writes none of these registers on Haswell, so they should still be the firmware's; that
 the reset of the engines by the first gpu-srv changed them is not ruled out. On the Air: not read yet.
+
+Store commands and shaders with raw buffers write tiles at plain addresses. `swizzle_off()` in `tiles.cc` therefore clears the
+three switches at start, after the fences and before any tiled use. Where the firmware left them clear it writes nothing. The log
+has the values before and after; if those of the GPU do not change, textures stay linear (`Device::swizzled`).
+
+Planes of the firmware with X tiles: the one of the driver is made linear first, with its picture copied (`display_make_linear()`),
+on Haswell the driver does not start. The Air boots with a linear one as far as known. Others, of a second pipe or a sprite, are
+left alone, then the display keeps its swizzling and windows have no X tiles (`swizzle_agrees()`).
 
 ### Before the layout work
 
@@ -749,8 +1031,25 @@ without depth test 1.16 ms, blended ones 0.08 ms, models 0.04 ms.
 - No fast colour clears. The surface state of Haswell has one bit per channel for the clear value, so 0 or 1, and Quake clears to
   0.5. They also need a whole tiled surface of 32 bits per pixel or more without mip levels and layers, and a resolve before the
   surface is sampled, shown or read. What a program that clears to black would gain is not measured. MCS for samples is another matter.
-- gpu-srv polls the fence for 90 % of a CPU. Sleeping until the interrupt of the fence saves 1.6 W and is slower: 114.9 instead of
-  139.4 fps, 132.5 with `clock_floor`. A CPU that sleeps slows the ring between the GPU and the memory.
+- gpu-srv polls the fence for 80 to 90 % of a CPU. `set fence_irq 1` lets it sleep until the interrupt of each fence or flip instead.
+  Quake demo1 at 2160x1440, flipped, two runs each (8a62f4b1):
+
+  | waits | no vsync | package | vsync | package |
+  |---|---|---|---|---|
+  | poll (default) | 214 fps | 16.9 W | 59.9 fps | 15.2 and 15.6 W |
+  | sleep, `clock_floor` | 193 fps | 16.9 W | 59.8 fps | 14.1 W |
+  | sleep | 168 fps | 16.9 W | 59.8 fps | 13.7 and 13.8 W |
+
+  - A CPU that sleeps slows the ring between the GPU and the memory. Without vsync the package is at its limit either way, so a game
+    that draws as fast as it can saves no energy: 79 mJ per frame polling, 88 with interrupts and `clock_floor`.
+  - Measured before, at 139 fps: a frame has 22 fences and the server sleeps 15 times, as each of them wakes it. Only the last one
+    ends the wait. The GPU has nothing to do then until the flip is written, so the time that the CPU takes to wake adds to it.
+  - With `clock_floor` the ring has at least 1.8 GHz for a GT clock of 750 MHz, more than the 1.7 GHz of a polling CPU. So it does not
+    explain the last 5 % (0.37 ms per frame). The time to wake does if the CPU leaves C7, 166 us by the table of the kernel, once
+    or twice per frame: not measured yet.
+  - A short poll before the sleep does not help, as waits last most of the frame. Polling after it does if the CPU knows that the end
+    is near: `irq_sleep()` sleeps until only the last request is left. That gained nothing (193 fps). Sleeping only for the flip
+    with vsync may keep most of the saving: not measured yet.
 
 ## Testing without a reboot
 

@@ -25,7 +25,10 @@ inline constexpr uint64_t kVmBlBase = 0x2000000000ull; // block-linear color ali
 inline constexpr uint64_t kVmZ16Base = 0x4000000000ull;
 inline constexpr uint64_t kVmZ24Base = 0x6000000000ull;
 inline constexpr uint64_t kVmZ32FBase = 0x8000000000ull;
-inline constexpr uint32_t kKindPitch = 0x00, kKindZ16 = 0x01, kKindZ24S8 = 0x11, kKindZ32F = 0x7b, kKindBlColor = 0xfe;
+inline constexpr uint64_t kVmZ32S8Base = 0xa000000000ull;
+// storage kinds of envytools gf100_vm.xml (uncompressed)
+inline constexpr uint32_t kKindPitch = 0x00, kKindZ16 = 0x01, kKindZ24S8 = 0x11, kKindZ32F = 0x7b, kKindZ32S8 = 0xc3,
+                          kKindBlColor = 0xfe;
 
 inline constexpr uint64_t kUserdSize = 128 * 0x1000;
 
@@ -80,9 +83,11 @@ void push_kick(Device& d);
 uint32_t fence_emit(Device& d);
 bool fence_wait(Device& d, uint32_t seq, uint64_t timeout_ns = 2000 * kMsec);
 [[nodiscard]] bool fence_done(Device& d, uint32_t seq);
+inline uint32_t fence_value(Device& d) { return d.vrd32(d.chan.fence.vram); }
 bool hw_work(FbDev* self, uint32_t n, GpuWork& w);
-void chan_lost(Device& d); // once: marks the channel lost and calls FbDev::gpu_reset
 void fifo_poll_errors(Device& d);
+// lost.cc
+void chan_lost(Device& d); // once: marks the channel and the device lost (hw_lost) and calls FbDev::gpu_reset
 
 // gr.cc
 bool gr_init(Device& d);
@@ -92,7 +97,8 @@ void gr_poll_errors(Device& d);
 // accel.cc
 bool accel_init(Device& d);
 void accel_hook(Device& d);
-// Gives the channel up, drops the hooks for the software path and reports the reset
+// lost.cc: gives the channel up and drops the 2D and fixed-function hooks; the pipe hooks stay, gpu-srv refuses
+// their work while hw_lost
 void accel_lost(Device& d);
 
 // Push buffer writer: method headers per cl906f, data written straight into the BAR1 ring.

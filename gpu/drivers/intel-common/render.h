@@ -13,6 +13,8 @@ namespace fb::INTEL_NS {
 
 inline constexpr uint32_t kRelocState = 1u << 31, kRelocBulk = 1u << 30;
 
+inline constexpr uint32_t kMaxSlices = 2048; // of 3D textures
+
 // What differs between the generations of a driver
 struct HwCaps {
     uint32_t max_dim = 16384, max_layers = 2048; // of surfaces, and the layers of a render target
@@ -25,8 +27,12 @@ struct HwCaps {
     bool surface_swizzle = true; // surfaces select the channels, otherwise the shaders do (CgOptions::tex_swizzle)
     bool copy_consts = true;     // constants in GPU memory can be copied into push buffers, otherwise they are pulled
     bool system_copies = false;  // tiled copies may use system memory when the pool is full
+    bool int_borders = true;     // samplers have borders for integer textures, also without half a texel of the edge
+    bool edge_quads = true;      // edge flags of quads
     bool any_restart = true;     // any restart index with all primitives, otherwise all ones with lists and strips
     bool zs_combined = false;    // depth and stencil are one buffer
+    bool zs_apart = false;       // but not in native textures where hierarchical depth always works, see zs_combined()
+    bool smooth_hiz = true;      // hierarchical depth works for antialiased lines
     bool logic_int = true;       // logic operations also on targets that are not UNORM
     bool gather = true;          // gather4 of any channel and format
     bool ms_blocks = false;      // colour samples are interleaved like those of depth, 64 bits a sample at most
@@ -36,6 +42,7 @@ struct HwCaps {
     uint32_t raw_images = 0;     // images of shaders are raw buffers aligned to this (eu::ImageAccess::bytes), 0: typed
     uint32_t raw_range = 0x7fffffffu; // bytes of a raw buffer surface
     bool gfx_stores = false;     // graphics stages write storage buffers, read and write images
+    bool early_rejects = false;  // fragments that fail the depth test never run, unless the shader writes their depth
     bool sample_shading = false; // eu::CgOptions::per_sample and what else programs take from single samples
     bool bptc = false;           // BC6H and BC7 textures
     bool etc2 = false;           // ETC2 and EAC textures
@@ -45,7 +52,9 @@ struct HwCaps {
     bool cull_distance = false;  // Sem::kCullDist
     bool stencil_views = false;  // textures read the stencil of packed depth formats (Texture::stencil)
     bool empty_samples = false;  // multisampled draws without targets (State::empty_samples)
-    bool doubles = false;        // shaders compute with doubles, all but kDFma
+    bool stencil_target = false; // stencil may come from another image than depth
+    bool doubles = false;        // shaders compute with doubles
+    bool double_fma = false;     // also kDFma
     bool statistics = false;     // the stages count for abi::kPipeFeat2PipelineStats
     uint32_t ps_count_shift = 0; // log2 of what PS_INVOCATION_COUNT adds for a pixel
     bool gs_loops = false;       // one thread runs all invocations of a geometry shader
@@ -54,7 +63,10 @@ struct HwCaps {
     bool tess_domain = false;    // control programs depend on the domain and the spacing of the evaluation shader
     uint32_t vertex_streams = 0; // of geometry shaders, 0: stream 0 only
     bool native_layout = false;  // textures and depth live in the hardware's layout only (render_native.cc)
+    bool color_shadows = true;   // linear colour targets are drawn in tiled copies from a full clear on, otherwise where they are
     uint32_t max_store = 16384;  // bytes of an ordered write with store commands, a draw copies more than that faster
+    bool level_targets = true;   // targets of different sizes may be levels and slices, otherwise single surfaces in them; a
+                                 // depth buffer of a lower level needs colour of the same level and size
 };
 const HwCaps& hw_caps(const Device& d); // of each driver
 
@@ -132,14 +144,14 @@ struct HwSurf {
     uint32_t levels = 1, min_lod = 0;    // sampled: MIP count and base level
     uint32_t lod = 0, layer = 0;         // render target level, first array layer
     uint32_t volume = 0;                 // depth of level 0 where a render target is a 3D surface
-    uint16_t x_off = 0, y_off = 0;       // sampled: texels from addr to the first one, below a tile (Gen7)
+    uint16_t x_off = 0, y_off = 0;       // texels from addr to the first one, below a tile (Gen6, Gen7)
     uint32_t samples = 1;
     uint8_t halign = 4, valign = 4;      // elements the levels are aligned to
     bool interleaved = false; // MSFMT_DEPTH_STENCIL
     uint64_t bytes = 0;                  // extent in memory of multisampled and buffer surfaces
     bool tiled_y = false, integer = false, local = false;
     bool w_tiled = false;                // stencil before Gen12
-    bool tiled_x = false;                // colour buffers of gen6 for the screen
+    bool tiled_x = false;                // colour buffers of gen6 for the screen, and its textures with large texels
     void set_tiling(uint32_t tiling) { tiled_x = tiling == kTilesX, tiled_y = tiling == kTilesY; }
     bool mip_rows = false;               // Gen7: layers are apart as if each had mip levels
     bool native = false;                 // in the layout of a texture: width and height are those of level 0, layers count
@@ -186,7 +198,7 @@ struct StageBind {
     gpu::Vec<ImageSurf> images;
     uint32_t image_end = 0;   // binding table entries up to the last image
     // eu::kDriverCb: workgroup counts (graphics stages get their vec4 with the draw), images, sizes of storage buffers
-    uint32_t driver[eu::kCsSizes + eu::kMaxBufs / 4][4] = {};
+    uint32_t driver[eu::kTexSizes][4] = {};
 };
 
 struct TessBind {
@@ -206,6 +218,17 @@ enum CountKind : uint32_t {
 constexpr uint32_t stat_kind(abi::PipeQueryType t) { return kCountStats + static_cast<uint32_t>(t) - abi::kPipeQueryStatFirst; }
 static_assert(stat_kind(abi::PipeQueryType::kCsInvocations) == kCountDispatched);
 
+struct DrawPart {
+    uint32_t first, count;
+};
+
+// Counter values at the begin and end of one interval of a query, complete with HwQuery::end_seqno.
+struct QuerySlot {
+    uint64_t gtt = 0;
+    volatile uint32_t* cpu = nullptr;
+    uint32_t weight = 1; // of the counted
+};
+
 // Complete hardware state of one draw; pipe draws and internal rect draws both build one.
 struct DrawSetup {
     const struct HwShader* vs = nullptr;
@@ -224,7 +247,10 @@ struct DrawSetup {
     gpu::pipe::Blend blend[gpu::pipe::kMaxTargets];
     float blend_color[4] = {};
     bool has_depth = false, has_stencil = false;
+    uint32_t loan = 0; // targets that are copies (borrow()): a bit for each colour and kLoanZs
     HwSurf depth, stencil;
+    bool shader_zs = false;               // only the fragment program accesses depth, which has both (S::FragmentTests)
+    QuerySlot passed;                     // where it counts the samples that pass
     gpu::pipe::DepthStencil ds;
     gpu::pipe::Raster rs;
     gpu::pipe::View view[abi::kPipeMaxViewports];
@@ -250,6 +276,8 @@ struct DrawSetup {
     bool ib_restart = false;
     uint32_t restart_index = 0;
     gpu::pipe::Draw draw;
+    const DrawPart* part = nullptr; // of it, drawn one by one
+    uint32_t parts = 0;
     struct {
         uint64_t begin = 0, end = 0; // GPU addresses of the value before and after the draw, 0: not stored, not counted
     } count[kCountKinds];
@@ -266,12 +294,6 @@ struct ComputeSetup {
     uint32_t local_size[3] = {1, 1, 1}, shared_bytes = 0;
 };
 
-// Counter values at the begin and end of one interval of a query, complete with HwQuery::end_seqno.
-struct QuerySlot {
-    uint64_t gtt = 0;
-    volatile uint32_t* cpu = nullptr;
-    uint32_t weight = 1; // of the counted
-};
 struct HwQuery {
     gpu::Vec<QuerySlot> pend; // ended intervals not summed yet
     QuerySlot open;
@@ -363,17 +385,28 @@ struct Render {
     gpu::Vec<KernelChunk*> kernels; // instruction memory, grows by chunks
     ShaderCache shaders;            // those of the pipe hooks
     gpu::Vec<Shadow*> shadows;
+    uint64_t shadows_made = 0, shadow_bytes = 0; // since the start: copies of surfaces, bytes converted to and from them
+    uint64_t stencil_copies = 0, stencil_bytes = 0; // and those of W tiles for the sampler
+    uint64_t shader_tests = 0; // draws with S::FragmentTests
     gpu::Vec<HizImage*> hiz;
     uint32_t hiz_resets = 0;        // of the engine when their states were right
     bool use_hiz = true;            // `set hiz 0`
+    bool line_quads = true;         // `set line_quads 0`: smooth lines as the hardware has them
     uint32_t serial = 0;
     HwShader* empty_fs = nullptr; // bound when the pipe state has no fragment shader
     HwShader *rect_vs = nullptr, *rect_sample = nullptr, *rect_fetch = nullptr, *rect_const = nullptr,
              *rect_mono = nullptr, *rect_nearest = nullptr;
     Mem staging;                  // linear memory of reads and moves of native surfaces, grown on demand
+    Mem indices;                  // of indices_rewrite(), grown on demand
+    Mem loan[gpu::pipe::kMaxTargets + 1]; // targets of borrow(), grown on demand
     HwShader* rect_zs[4] = {};       // + 1: between W tiles, + 2: scaled; all but the first created on first use
     HwShader* rect_depth[2] = {};    // depth from a fetched or filtered texel, created on first use
     HwShader* rect_w[2] = {};        // texel copies from and to W tiles, created on first use
+    struct CopyFs {
+        uint32_t key;
+        HwShader* fs;
+    };
+    gpu::Vec<CopyFs> rect_swizzled;  // rect_fetch, rect_w and rect_zs with channel selects, without HwCaps::surface_swizzle
     HwShader* rect_resolve[4] = {}; // by log2(samples) - 1, created on first use
     Mem scratch[kScratchStages];  // shader scratch memory, grown on demand
     uint32_t scratch_thread[kScratchStages] = {}; // bytes per thread, a power of two
@@ -446,6 +479,7 @@ struct TexLayout {
     bool mip_rows = false; // HwSurf::mip_rows
     uint8_t halign = 4, valign = 4;
     bool tiled = false;    // Y tiles, or
+    bool tiled_x = false;  // X tiles as well, or
     bool w_tiled = false;  // W tiles as well: the pitch counts two rows
     bool volume = false;   // 3D levels are not laid out like arrays (HwSurf::volume)
 };
@@ -491,7 +525,7 @@ struct Aspect {
 };
 bool aspect(gpu::pipe::PipeFmt f, ShadowKind kind, Aspect& o);
 // As the tiled buffers of d have it; mask covers all they hold
-bool target_aspect(const Device& d, gpu::pipe::PipeFmt f, ShadowKind kind, Aspect& o);
+bool target_aspect(gpu::pipe::PipeFmt f, ShadowKind kind, bool combined, Aspect& o);
 // Depth or stencil buffer of zs for a draw. write: the draw updates it; discard: it overwrites every texel.
 bool zs_target(Device& d, const gpu::pipe::Surface& zs, ShadowKind kind, bool write, bool discard, HwSurf& out);
 bool depth_clear(Device& d, const gpu::pipe::Surface& zs, const gpu::pipe::Rect& r, bool depth, float z,
@@ -519,6 +553,16 @@ bool before_gpu_write(Device& d, const gpu::pipe::Mem& m);            // ... wri
 bool before_cpu_access(Device& d, const gpu::pipe::Mem& m, bool write);
 bool shadows_to_linear(Device& d);                                    // every linear copy current
 
+// render_index.cc: draws without HwCaps::any_restart or edge_quads
+struct IndexList {
+    uint64_t addr = 0; // indices of 32 bits in Render::indices until the next list
+    bool cut = false;  // at ~0
+    gpu::pipe::Draw draw; // all of them, drawn in parts: several only for polygons
+    gpu::Vec<DrawPart> draws;
+};
+bool indices_native(const Device& d, const gpu::pipe::State& st, const gpu::pipe::Draw& dr);
+bool indices_rewrite(Device& d, const gpu::pipe::State& st, const gpu::pipe::Draw& dr, IndexList& out);
+
 // render_native.cc: single-sampled textures and depth buffers in the driver's layout (FbDev::pipe_tex_size, pipe_zs_size)
 inline bool is_native(const gpu::pipe::Texture& t) { return (t.driver_layout || t.driver_zs) && t.samples <= 1; }
 inline bool is_native(const gpu::pipe::Surface& s) { return (s.driver_zs || (!s.pitch && s.tex_width)) && s.samples <= 1; }
@@ -528,13 +572,19 @@ inline bool same_image(const gpu::pipe::Surface& a, const gpu::pipe::Surface& b)
 }
 uint64_t native_size(const Device& d, const gpu::pipe::Texture& t); // 0: linear
 gpu::pipe::Texture native_texture(const gpu::pipe::Surface& s); // all of the texture that s is an image of
+// Depth and stencil are in one buffer, the same as long as the texture lives
+bool zs_combined(const Device& d, const gpu::pipe::Texture& t);
+bool zs_combined(const Device& d, const gpu::pipe::Surface& s);
+// Stencil can only be bound with hierarchical depth
+inline bool zs_tied(const Device& d, const gpu::pipe::Surface& s) { return hw_caps(d).zs_apart && has_stencil(s) && !zs_combined(d, s); }
 bool native_tex_surface(const Device& d, const gpu::pipe::Texture& t, HwSurf& out); // completes tex_surface()
 // The sampler reads no W tiles: a copy of the stencil in Y tiles at gtt, which takes r8_bytes(), and its surface for tex_surface()
 uint64_t native_r8_bytes(const Device& d, const gpu::pipe::Texture& t);
 bool native_r8_copy(Device& d, const gpu::pipe::Texture& t, uint64_t gtt);
 bool native_r8_surface(const Device& d, const gpu::pipe::Texture& t, uint64_t gtt, HwSurf& out);
 // Level and layers of s as render target, depth or stencil buffer, or for reads of that level
-bool native_surface(const Device& d, const gpu::pipe::Surface& s, ShadowKind kind, HwSurf& out);
+// single: as one surface where HwCaps::level_targets is not set
+bool native_surface(const Device& d, const gpu::pipe::Surface& s, ShadowKind kind, HwSurf& out, bool single = true);
 bool native_source(const Device& d, const gpu::pipe::Surface& s, HwSurf& out); // colour to sample: a slice of a 3D texture is 2D
 bool native_image(const Device& d, const gpu::pipe::Image& im, HwSurf& out); // for typed messages, without a format
 bool native_write(Device& d, const gpu::pipe::Texture& t, uint32_t level, uint32_t slice, const gpu::pipe::Rect& r, const void* data);
@@ -544,6 +594,15 @@ bool native_copy(Device& d, const gpu::pipe::Texture& t, uint32_t level, uint32_
                  uint64_t vram, uint32_t pitch, bool to_mem);
 bool native_hiz(const Device& d, const gpu::pipe::Texture& t, uint32_t level, HwSurf& s); // s.hiz of that level; false: it has none
 bool staging(Device& d, uint64_t bytes); // Render::staging has that size
+bool index_memory(Device& d, uint64_t bytes); // and Render::indices
+// A copy of a target as a surface of that size without other levels, for draws that cannot have it where it is; stencil is with
+// depth. Render::loan[slot] has it. The second one writes it back after the draw.
+struct TargetSize {
+    uint32_t w = 0, h = 0, layers = 1;
+};
+inline constexpr uint32_t kLoanZs = 1u << gpu::pipe::kMaxTargets;
+bool borrow(Device& d, const gpu::pipe::Surface& of, const TargetSize& size, uint32_t slot, HwSurf& out);
+bool give_back(Device& d, const gpu::pipe::Surface& to, const HwSurf& loan);
 bool native_move(Device& d, const gpu::pipe::Surface& dst, const gpu::pipe::Rect& dr, const gpu::pipe::Surface& src,
                  const gpu::pipe::Rect& sr, uint32_t aspect); // copy within an image; aspect: 0 or abi::kPipeCopy*
 
@@ -551,7 +610,8 @@ bool native_move(Device& d, const gpu::pipe::Surface& dst, const gpu::pipe::Rect
 void hiz_free(Device& d, const gpu::pipe::Mem& m);
 // Before anything but a depth test reads or writes these images as they are in memory. whole: all texels are written.
 bool hiz_access(Device& d, const gpu::pipe::Texture& t, uint32_t level, uint32_t levels, uint32_t layer, uint32_t layers, bool write, bool whole);
-bool hiz_draw(Device& d, const gpu::pipe::Surface& zs, HwSurf& depth);  // before depth tests: zs, with depth.hiz if it can be used
+// Before depth tests: zs, with depth.hiz if it can be used. allowed: by the draw
+bool hiz_draw(Device& d, const gpu::pipe::Surface& zs, HwSurf& depth, bool allowed = true);
 void hiz_wrote(Device& d, const gpu::pipe::Surface& zs);                // after a draw with depth.hiz that writes depth
 bool hiz_clear(Device& d, const gpu::pipe::Surface& zs, float z, const uint8_t* stencil); // the whole image; false: not this way
 bool render_set(Device& d, const char* key, size_t len, uint32_t value); // FbDev::hw_set
@@ -600,8 +660,9 @@ struct CopyRect {
 bool rect_init(Device& d);
 bool rect_clear_color(Device& d, const HwSurf& dst, const gpu::pipe::Rect& r, const uint32_t c[4], uint8_t mask);
 // Depth and stencil written by a draw, all samples; the stencil is kept where smask is 0
+// write: depth, otherwise it is only bound
 bool rect_clear_zs(Device& d, const HwSurf* depth, float z, const HwSurf* stencil, uint8_t smask, uint8_t v,
-                   const gpu::pipe::Rect& r);
+                   const gpu::pipe::Rect& r, bool write = true);
 // Rows of packed bytes into linear memory at a GPU address; data stays valid until the call returns
 bool rect_upload(Device& d, uint64_t va, uint64_t pitch, const uint8_t* data, uint32_t row, uint32_t rows);
 // bulk: what local sources hold

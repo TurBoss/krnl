@@ -25,7 +25,8 @@ bool Front::load_res(const Ptr& p, uint32_t rid, uint32_t type) {
     Res r;
     if (t->kind == kTSampler) r.svar = p.var, r.selem = p.elem;
     else r.ivar = p.var, r.ielem = p.elem, r.itype = type;
-    if (p.dyn != kNo) r.dyn = p.dyn, r.dyn_c = p.dyn_c, r.dyn_smp = t->kind == kTSampler, r.count = vt->elems - p.elem;
+    r.etype = type;
+    if (p.edyn != kNo) r.dyn = p.edyn, r.dyn_c = p.edyn_c, r.dyn_smp = t->kind == kTSampler, r.count = vt->elems - p.elem, r.step = p.estep;
     res_.push(r);
     if (res_.failed()) return fail("out of memory");
     Id& x = ids_[rid];
@@ -33,11 +34,12 @@ bool Front::load_res(const Ptr& p, uint32_t rid, uint32_t type) {
     return true;
 }
 
-bool Front::res_unit(const Res& r, bool dref, uint8_t& unit, TexTarget& tgt, const Type*& it) {
+// The unit of a texture; a query takes the target other instructions gave it
+bool Front::res_unit(const Res& r, bool dref, bool query, uint8_t& unit, TexTarget& tgt, const Type*& it) {
     it = ty(r.itype);
     if (!it || r.ivar == kNo) return fail("texture operation without image");
     if (it->ms && it->dim != DimSubpassData && (it->dim != Dim2D || it->sampled == 2)) return fail("multisampled storage images unsupported");
-    const bool shadow = dref || it->shadow == 1, arr = it->arrayed;
+    const bool shadow = dref || (it->shadow && (query || !opt_.opengl)), arr = it->arrayed; // OpenGL ignores Depth
     TexKind kind = TexKind::kSampled;
     if (it->dim == DimSubpassData) {
         if (m_.stage != Stage::kFragment || arr) return fail("input attachment outside a fragment shader");
@@ -74,20 +76,26 @@ bool Front::res_unit(const Res& r, bool dref, uint8_t& unit, TexTarget& tgt, con
         if (arr && !opt_.cube_arrays) return fail("cube map arrays not supported by the device");
         tgt = shadow ? (arr ? TexTarget::kShadowCubeArray : TexTarget::kShadowCube) : arr ? TexTarget::kCubeArray : TexTarget::kCube;
         break;
+    case DimRect:
+        if (arr || !opt_.opengl) return fail("unsupported rectangle texture");
+        tgt = shadow ? TexTarget::kShadowRect : TexTarget::kRect;
+        break;
     default: return fail("unsupported image dimension", it->dim);
     }
     if (kind != TexKind::kSampled && r.svar != kNo) return fail("image kind used with a sampler");
     const TexRet ret = it->scalar == kTFloat ? TexRet::kFloat : it->sign ? TexRet::kInt : TexRet::kUint;
     for (uint32_t i = 0; i < units_.size(); ++i) {
-        const UnitKey& u = units_[i];
+        UnitKey& u = units_[i];
         if (u.ivar == r.ivar && u.ielem == r.ielem && u.svar == r.svar && u.selem == r.selem) {
+            if (u.query && !query) unit_info_[i].target = tgt, u.query = false;
+            if (query && opt_.opengl) tgt = unit_info_[i].target;
             if (unit_info_[i].target != tgt) return fail("texture used with conflicting targets");
             unit = static_cast<uint8_t>(i);
             return true;
         }
     }
     if (units_.size() >= 32) return fail("too many texture units");
-    units_.push({r.ivar, r.ielem, r.svar, r.selem, 0});
+    units_.push({r.ivar, r.ielem, r.svar, r.selem, query && opt_.opengl});
     TexBinding tb;
     tb.target = tgt, tb.ret = ret, tb.kind = kind;
     if (kind == TexKind::kStorageImage || kind == TexKind::kTexelBuffer) tb.format = it->format;
@@ -110,7 +118,7 @@ Inst* Front::tex_op(const Res& r, const uint8_t* units, const Src* conds, uint32
         if (r.dyn != kNo) emit(Op::kIf, {}, conds[k]);
         last = &emit(op, d, a, b, c);
         last->unit = units[k], last->target = tgt;
-        if (op != Op::kTxs && op != Op::kTg4 && op != Op::kLodq)
+        if (op != Op::kTxs && op != Op::kLodq)
             for (int j = 0; j < 3; ++j) last->offset[j] = toff_[j];
         if (r.dyn != kNo) emit(Op::kEndIf);
     }
@@ -130,6 +138,45 @@ bool Front::native_offset(const Src& off, uint8_t spatial, TexTarget tgt) {
     return true;
 }
 
+// The gathers of OpenGL with offsets: the instructions take those within the limits, others move the coordinates
+bool Front::gather_offset(const In& in, const Res& r, const uint8_t* units, const Src* conds, uint32_t nu, TexTarget tgt, uint8_t ncoord, uint32_t cmp, const Src& gref) {
+    const uint32_t mask = in[6];
+    if ((mask != ImConstOffset && mask != ImOffset && mask != ImConstOffsets) || !offset_axes(tgt)) return fail("unsupported gather operand", mask);
+    if (in.wc < 8) return fail("missing image operand");
+    const Type *ct = val_type(in[4]), *ot = val_type(in[7]);
+    const uint32_t runs = mask == ImConstOffsets ? 4 : 1;
+    const bool dref = gref.file != File::kNone, rect = tgt == TexTarget::kRect || tgt == TexTarget::kShadowRect;
+    if (!ct || !ot || ct->scalar != kTFloat || ct->comps < ncoord) return fail("bad gather coordinate");
+    if (ot->scalar != kTInt || ot->slots != runs || slot_comps(ids_[in[7]].type, 0) != 2) return fail("bad gather offset");
+    const uint32_t c = temp(), t = temp(), one = temp();
+    emit(Op::kMov, rdst(c, mask_n(ncoord)), vsrc(in[4]));
+    if (dref) emit(Op::kMov, rdst(c, static_cast<uint8_t>(1u << ncoord)), gref);
+    for (uint32_t k = 0; k < runs && ok(); ++k) {
+        const Src off = vsrc(in[7], k);
+        int8_t o[2] = {0, 0};
+        if (off.file == File::kImm) {
+            for (uint8_t d = 0; d < 2; ++d) {
+                const int32_t v = static_cast<int32_t>(m_.imm[off.index * 4 + swz_comp(off.swizzle, d)]);
+                o[d] = static_cast<int8_t>(v < kMinTexelOffset ? kMinTexelOffset : v > kMaxTexelOffset ? kMaxTexelOffset : v);
+            }
+        } else if (runs > 1) {
+            return fail("gather offsets are not constant");
+        } else if (rect) {
+            emit(Op::kAdd, rdst(c, 3), rsrc(c), op1(Op::kI2F, 2, off));
+        } else { // in texels of the base level
+            const uint32_t sz = temp();
+            tex_op(r, units, conds, nu, tgt, Op::kTxs, rdst(sz), imm_s(0));
+            emit(Op::kAdd, rdst(c, 3), rsrc(c), op2(Op::kDiv, 2, op1(Op::kI2F, 2, off), op1(Op::kI2F, 2, rsrc(sz))));
+        }
+        toff_[0] = o[0], toff_[1] = o[1];
+        tex_op(r, units, conds, nu, tgt, Op::kTg4, rdst(runs > 1 ? one : t), rsrc(c), imm_s(cmp));
+        if (runs > 1) emit(Op::kMov, rdst(t, static_cast<uint8_t>(1u << k)), rsrc(one, swz_rep(3))); // texel i0, j0
+    }
+    toff_[0] = toff_[1] = 0;
+    set_src(in[2], in[1], rsrc(t));
+    return ok();
+}
+
 bool Front::image_inst(const In& in) {
     const uint16_t op = in.op;
     toff_[0] = toff_[1] = toff_[2] = 0;
@@ -145,7 +192,7 @@ bool Front::image_inst(const In& in) {
         if (r.dyn != kNo && sr.dyn != kNo) return fail("dynamic indices on both image and sampler");
         Res c = r;
         c.svar = sr.svar, c.selem = sr.selem, c.itype = rtype;
-        if (sr.dyn != kNo) c.dyn = sr.dyn, c.dyn_c = sr.dyn_c, c.dyn_smp = 1, c.count = sr.count;
+        if (sr.dyn != kNo) c.dyn = sr.dyn, c.dyn_c = sr.dyn_c, c.dyn_smp = 1, c.count = sr.count, c.step = sr.step;
         res_.push(c);
         if (res_.failed()) return fail("out of memory");
         Id& x = ids_[rid];
@@ -170,16 +217,20 @@ bool Front::image_inst(const In& in) {
     // Dynamically indexed descriptor arrays: one unit per element, selected by comparing the index.
     TexTarget tgt;
     const Type* it;
-    const uint32_t nu = r.dyn == kNo ? 1 : r.count;
-    if (!nu || nu > 32) return fail("descriptor array too large for dynamic indexing");
+    const bool query = op == OpImageQuerySizeLod || op == OpImageQuerySize || op == OpImageQueryLevels || op == OpImageQuerySamples;
     uint8_t units[32];
     Src conds[32];
-    for (uint32_t k = 0; k < nu; ++k) {
+    uint32_t nu = 0;
+    for (uint32_t k = 0; k < (r.dyn == kNo ? 1 : r.count); k += r.step) {
         Res e = r;
         (r.dyn_smp ? e.selem : e.ielem) += k;
-        if (!res_unit(e, dref, units[k], tgt, it)) return false;
-        if (r.dyn != kNo) conds[k] = op2(Op::kIEq, 1, rsrc(r.dyn, swz_rep(r.dyn_c)), imm_s(k));
+        if (opt_.opengl && r.dyn != kNo && elem_type(e.ivar, e.ielem) != r.etype) continue;
+        if (nu >= 32) return fail("descriptor array too large for dynamic indexing");
+        if (!res_unit(e, dref, query, units[nu], tgt, it)) return false;
+        if (r.dyn != kNo) conds[nu] = op2(Op::kIEq, 1, rsrc(r.dyn, swz_rep(r.dyn_c)), imm_s(k));
+        ++nu;
     }
+    if (!nu) return fail("descriptor index out of range");
     auto tex = [&](Op o, const Dst& d, const Src& a, const Src& b = {}, const Src& c = {}) {
         return tex_op(r, units, conds, nu, tgt, o, d, a, b, c);
     };
@@ -206,10 +257,7 @@ bool Front::image_inst(const In& in) {
         emit(Op::kMov, rdst(t), imm_s(0));
         for (uint32_t k = 0; k < nu; ++k) {
             uint32_t& so = unit_info_[units[k]].samples_offset;
-            if (so == kNoBinding) {
-                nsizes_ = (nsizes_ + 3) & ~3u;
-                so = nsizes_ * 4, nsizes_ += 4;
-            }
+            if (so == kNoBinding) so = size_slot(kSizeSamples, units[k]);
             if (r.dyn != kNo) emit(Op::kIf, {}, conds[k]);
             emit(Op::kMov, rdst(t), csrc(kSizesBuf, so / 16));
             if (r.dyn != kNo) emit(Op::kEndIf);
@@ -268,7 +316,7 @@ bool Front::image_inst(const In& in) {
         return ok();
     }
     if (op == OpImageGather || op == OpImageDrefGather) {
-        if (it->dim != Dim2D && it->dim != DimCube) return fail("gather from an image that is not 2D or cube");
+        if (it->dim != Dim2D && it->dim != DimCube && it->dim != DimRect) return fail("gather from an image that is not 2D or cube");
         if (in.wc < 6) return fail("short instruction", op);
         uint32_t cmp = 0;
         Src gref;
@@ -278,6 +326,7 @@ bool Front::image_inst(const In& in) {
             gref = comp(vsrc(in[5]), 0);
         }
         const uint32_t gmask = in.wc > 6 ? in[6] : 0;
+        if (opt_.opengl && gmask) return gather_offset(in, r, units, conds, nu, tgt, ncoord, cmp, gref);
         if (gmask & ~static_cast<uint32_t>(ImConstOffset)) return fail("unsupported gather operand", gmask);
         if (ct->scalar != kTFloat || ct->comps < ncoord) return fail("bad gather coordinate");
         const uint32_t c = temp();
@@ -363,6 +412,12 @@ bool Front::image_inst(const In& in) {
     } else if (proj) {
         const Src rq = op1(Op::kRcp, 1, comp(coord, qc));
         emit(Op::kMul, rdst(c, mask_n(ncoord + (dref ? 1 : 0))), rsrc(c), comp(rq, 0));
+    }
+    if (offset.file != File::kNone && spatial) {
+        if (it->dim == DimRect) {
+            emit(Op::kAdd, rdst(c, 3), rsrc(c), op1(Op::kI2F, 2, offset));
+            offset = {};
+        }
     }
     if (offset.file != File::kNone && spatial) {
         // Texel offsets in units of the sampled level (explicit lod) or the base level.

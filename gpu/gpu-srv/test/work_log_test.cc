@@ -115,12 +115,13 @@ void attribution(uint32_t seqno) {
 
 void failures() {
     Gpu g;
-    gpusrv::Losses a, b, idle, late;
-    g.look(idle), g.work(a, 0), g.work(b, 0), g.hang(0, false);
+    gpusrv::Losses a, b, idle, late, done, other;
+    g.look(idle), g.work(done, 0), g.e[0].done = g.e[0].last, g.work(other, 1), g.work(a, 0), g.work(b, 0), g.hang(0, false);
+    check(a.cut && b.cut && other.cut && !idle.cut && !done.cut, "unfinished work on any engine is cut, finished work is not");
     check(is(a, 1, 0, 0) && is(b, 0, 1, 0) && is(idle, 0, 1, 0), "a failed reset reaches every client");
     check(a.since(a.total()) && idle.since(idle.total()), "and everything after it is lost");
     g.look(late);
-    check(late.down && late.total() == 0, "also for a client that comes later");
+    check(late.down && !late.cut && late.total() == 0, "also for a client that comes later");
 
     Gpu h;
     h.dev.hw_work = nullptr;
@@ -208,6 +209,18 @@ void hang_watch() {
         b.now += 3600000000ull, ++want;
         check(!ask() && near(b.given_up(step, ask), kRequestUs), "nor does it after such a request");
         check(polls == !b.told, "the kernel hears of waits that block, and only of them");
+        uint32_t reading = 0; // every fourth one of the clock fails
+        const auto unsure = [&] {
+            const uint64_t t = b.now;
+            if (++reading % 4 == 0) b.now = 0;
+            const bool r = ask();
+            return b.now = t, r;
+        };
+        w.restart(), b.moves = true;
+        check(b.given_up(step, unsure) >= kRequestUs, "a clock that cannot be read is no hang");
+        w.restart(), b.moves = false;
+        const uint64_t late = b.given_up(step, unsure);
+        check(late >= kHangUs && late <= 2 * kHangUs, "and hides none");
     }
 }
 

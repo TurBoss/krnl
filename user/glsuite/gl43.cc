@@ -5,6 +5,7 @@
 #include "GL/gl.h"
 #include "gl4.h"
 #include "gltest.h"
+#include "shaders.h"
 #include "libc/stdlib.h"
 
 using namespace gltest;
@@ -67,7 +68,7 @@ bool same(const char* what, const GLuint* got, const GLuint* want, size_t n) {
 
 // Compares a buffer, read by a map or by a copy
 bool holds(const char* what, const Buffer& b, const GLuint* want, size_t n, bool map = false) {
-    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+    if (has("GL_ARB_shader_image_load_store") || has("GL_ARB_shader_storage_buffer_object")) glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
     glBindBuffer(GL_COPY_READ_BUFFER, b.id);
     if (map) {
         const void* p = glMapBufferRange(GL_COPY_READ_BUFFER, 0, static_cast<GLsizeiptr>(n * 4), GL_MAP_READ_BIT);
@@ -1145,6 +1146,65 @@ void depth_levels() {
     glDeleteFramebuffers(1, &f), glDeleteTextures(1, &t), glDeleteProgram(p), glDeleteProgram(s);
 }
 
+// Draws, clears, copies and reads of parts in any order, without a clear of a whole image after the first, against a model
+void color_turns() {
+    static const struct { GLenum fmt; GLuint keeps, sets; } kFormat[] = { // channels stored, and what reads find in the others
+        {GL_R8, 0xff, 0xff000000}, {GL_RG8, 0xffff, 0xff000000}, {GL_RGBA8, ~0u, 0}, {GL_SRGB8_ALPHA8, ~0u, 0}, {GL_RGB10_A2, ~0u, 0}, {GL_RGBA16F, ~0u, 0}, {GL_RGBA32F, ~0u, 0}};
+    static const GLint kSize[][2] = {{301, 203}, {128, 33}, {17, 5}};
+    constexpr GLint kMax = 301 * 203, kOps = 160;
+    static GLuint model[3][kMax], got[kMax];
+    GLuint f[3], rb[2], tex, seed = 1;
+    const auto rnd = [&](GLint n) { return static_cast<GLint>((seed = seed * 1664525u + 1013904223u) >> 16) % n; };
+    const GLuint p = pipeline(nullptr, "uniform vec4 c; out vec4 o; void main() { o = c; }");
+    const GLint at = glGetUniformLocation(p, "c");
+    GLint old = 0;
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &old), glUseProgram(p), glEnable(GL_SCISSOR_TEST);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1), glPixelStorei(GL_UNPACK_ALIGNMENT, 1), glGenFramebuffers(3, f);
+    for (const auto& c : kFormat)
+        for (const auto& size : kSize) {
+            const GLint w = size[0], h = size[1];
+            glGenRenderbuffers(2, rb), glGenTextures(1, &tex), glBindTexture(GL_TEXTURE_2D, tex), nearest(GL_TEXTURE_2D);
+            glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(c.fmt), w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            for (GLint i = 0; i < 3; ++i) { // two renderbuffers and a texture
+                glBindFramebuffer(GL_FRAMEBUFFER, f[i]);
+                if (i < 2) glBindRenderbuffer(GL_RENDERBUFFER, rb[i]), glRenderbufferStorage(GL_RENDERBUFFER, c.fmt, w, h), glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb[i]);
+                else glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+            }
+            glViewport(0, 0, w, h);
+            for (GLint op = 0; op < kOps && g_ok; ++op) {
+                const bool first = op < 3;
+                const GLint to = first ? op : rnd(3), from = (to + 1 + rnd(2)) % 3, kind = first ? 0 : rnd(5), rw = first ? w : 1 + rnd(w), rh = first ? h : 1 + rnd(h);
+                const GLint x = rnd(w - rw + 1), y = rnd(h - rh + 1), sx = rnd(w - rw + 1), sy = rnd(h - rh + 1);
+                const GLuint v = (static_cast<GLuint>(rnd(65536)) << 8 | static_cast<GLuint>(rnd(256)) | static_cast<GLuint>(rnd(2)) * 0xff000000u);
+                const GLfloat b[4] = {static_cast<GLfloat>(v & 255) / 255, static_cast<GLfloat>(v >> 8 & 255) / 255, static_cast<GLfloat>(v >> 16 & 255) / 255, static_cast<GLfloat>(v >> 24) / 255};
+                glBindFramebuffer(GL_FRAMEBUFFER, f[to]), glScissor(x, y, rw, rh);
+                if (kind == 0) glClearColor(b[0], b[1], b[2], b[3]), glClear(GL_COLOR_BUFFER_BIT);
+                else if (kind == 1) glUniform4fv(at, 1, b), draw();
+                else if (kind == 2) glBindFramebuffer(GL_READ_FRAMEBUFFER, f[from]), glBlitFramebuffer(sx, sy, sx + rw, sy + rh, x, y, x + rw, y + rh, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+                else if (kind == 3 && to == 2) glBindFramebuffer(GL_READ_FRAMEBUFFER, f[from]), glCopyTexSubImage2D(GL_TEXTURE_2D, 0, x, y, sx, sy, rw, rh);
+                for (GLint j = 0; j < rh && kind < 4; ++j)
+                    for (GLint i = 0; i < rw; ++i) {
+                        GLuint& m = model[to][(y + j) * w + x + i];
+                        if (kind < 2) m = (v & c.keeps) | c.sets;
+                        else if (kind == 2 || to == 2) m = model[from][(sy + j) * w + sx + i];
+                    }
+                const bool get = kind == 4 && to == 2 && rnd(2);
+                const GLint gx = get ? 0 : x, gy = get ? 0 : y, gw = get ? w : rw, gh = get ? h : rh;
+                if (get) glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, got);
+                else if (rnd(2)) glBindFramebuffer(GL_READ_FRAMEBUFFER, f[to]), glReadPixels(x, y, rw, rh, GL_RGBA, GL_UNSIGNED_BYTE, got);
+                else continue;
+                GLint bad = 0;
+                for (GLint j = 0; j < gh; ++j)
+                    for (GLint i = 0; i < gw; ++i)
+                        if (const GLuint g = got[j * gw + i], m = model[to][(gy + j) * w + gx + i]; g != m && !bad++)
+                            printf("  format %x, %dx%d, step %d of kind %d, image %d: pixel %d, %d is %08x, not %08x\n", c.fmt, w, h, op, kind, to, gx + i, gy + j, g, m);
+                if (bad) printf("  %d pixels differ\n", bad), g_ok = false;
+            }
+            glDeleteRenderbuffers(2, rb), glDeleteTextures(1, &tex);
+        }
+    glDisable(GL_SCISSOR_TEST), glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(old)), glDeleteFramebuffers(3, f), glDeleteProgram(p);
+}
+
 // Clears of the whole image and of parts, depth tested draws, blits and reads in any order, on levels and layers, against a model
 void depth_clears() {
     struct Pix { GLfloat z; GLuint s; };
@@ -1316,6 +1376,216 @@ void stencil_texturing() {
     glDeleteFramebuffers(1, &f), glDeleteTextures(2, t), glDeleteProgram(stencil), glDeleteProgram(depth);
 }
 
+// Integer textures with a border colour: every texel up to the edge, and the colour outside
+void integer_border() {
+    GLuint p[2][2];
+    for (int sign = 0; sign < 2; ++sign)
+        for (int moved = 0; moved < 2; ++moved) {
+            char src[220];
+            snprintf(src, sizeof(src), "uniform %csampler2D t; uniform ivec4 base; out vec4 o; void main() { o = vec4(ivec4(textureOffset(t, gl_FragCoord.xy / 16.0 - 0.5, ivec2(%d, %d))) - base) / 255.0; }",
+                     sign ? 'i' : 'u', moved * 2, -moved);
+            p[sign][moved] = pipeline(nullptr, src);
+        }
+    static const struct {
+        GLenum ifmt, fmt;
+        bool sign;
+    } formats[] = {{GL_R8UI, GL_RED_INTEGER, false}, {GL_RG8I, GL_RG_INTEGER, true}, {GL_RGBA8UI, GL_RGBA_INTEGER, false}, {GL_R16UI, GL_RED_INTEGER, false},
+                   {GL_RGBA16I, GL_RGBA_INTEGER, true}, {GL_R32UI, GL_RED_INTEGER, false}, {GL_RG32I, GL_RG_INTEGER, true}, {GL_RGBA32UI, GL_RGBA_INTEGER, false}};
+    // As floats all but the first set would not be finite
+    static const GLint borders[][4] = {{90, 60, 30, 1}, {-1, -2, -3, -4}, {0x7f800001, 0x7fc00000, -0x7fffff, -0x800000}};
+    GLuint t;
+    glGenTextures(1, &t), glBindTexture(GL_TEXTURE_2D, t), nearest(GL_TEXTURE_2D);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER), glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER);
+    for (const auto& f : formats) for (int set = 0; set < 3; ++set) {
+        const bool wide = f.ifmt == GL_R32UI || f.ifmt == GL_RG32I || f.ifmt == GL_RGBA32UI;
+        if (!wide && (set == 2 || (set && !f.sign))) continue; // not a value of the format
+        const GLint* const border = borders[set];
+        GLint base[4];
+        for (int c = 0; c < 4; ++c) base[c] = set ? border[c] - 50 : 0;
+        glTexParameterIiv(GL_TEXTURE_2D, GL_TEXTURE_BORDER_COLOR, border);
+        const int n = f.fmt == GL_RED_INTEGER ? 1 : f.fmt == GL_RG_INTEGER ? 2 : 4;
+        static GLint texel[8 * 8 * 4];
+        for (int i = 0; i < 64 * n; ++i) texel[i] = base[i % n] + i % 100 + 10;
+        glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(f.ifmt), 8, 8, 0, f.fmt, f.sign ? GL_INT : GL_UNSIGNED_INT, texel);
+        for (int moved = 0; moved < 2; ++moved) {
+            glUseProgram(p[f.sign][moved]), glUniform4iv(glGetUniformLocation(p[f.sign][moved], "base"), 1, base), clear(), draw(), read();
+            int in = 0, out = 0, x0 = 0, y0 = 0;
+            for (int y = 0; y < kN; ++y)
+                for (int x = 0; x < kN; ++x) {
+                    const int tx = x / 2 - 4 + moved * 2, ty = y / 2 - 4 - moved;
+                    const bool inside = tx >= 0 && tx < 8 && ty >= 0 && ty < 8;
+                    for (int c = 0; c < n; ++c)
+                        if (!close(g_px[y][x][c] * 255, static_cast<float>((inside ? texel[(ty * 8 + tx) * n + c] : border[c]) - base[c]), 0.01f)) ++(inside ? in : out), x0 = x, y0 = y;
+                }
+            if (in || out) printf("  format %x, border %d, offset %d: %d values inside and %d outside are wrong, %d at %d, %d\n", f.ifmt, set, moved, in, out, static_cast<int>(g_px[y0][x0][0] * 255), x0, y0), g_ok = false;
+        }
+    }
+    glDeleteTextures(1, &t), glDeleteProgram(p[0][0]), glDeleteProgram(p[0][1]), glDeleteProgram(p[1][0]), glDeleteProgram(p[1][1]);
+}
+
+// Bytes of red, and of red and green, read from textures and framebuffers with more, as many or fewer components
+void red_rows() {
+    constexpr int kW = 37, kH = 11;
+    static GLubyte src[kH][kW][4], got[kH * kW * 2 + 1];
+    for (int i = 0; i < kH * kW * 4; ++i) src[0][0][i] = static_cast<GLubyte>(i * 59 + i / 7);
+    GLuint t, f;
+    GLint old = 0;
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &old);
+    glGenFramebuffers(1, &f), glBindFramebuffer(GL_FRAMEBUFFER, f), glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    static const GLenum formats[] = {GL_R8, GL_RG8, GL_RGB8, GL_RGBA8};
+    for (int k = 0; k < 4; ++k) {
+        glGenTextures(1, &t), glBindTexture(GL_TEXTURE_2D, t), nearest(GL_TEXTURE_2D);
+        glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(formats[k]), kW, kH, 0, GL_RGBA, GL_UNSIGNED_BYTE, src);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t, 0);
+        for (int way = 0; way < 4; ++way) {
+            const int n = 1 + (way & 1), size = kW * kH * n;
+            got[size] = 0xa5;
+            if (way < 2) glGetTexImage(GL_TEXTURE_2D, 0, n == 1 ? GL_RED : GL_RG, GL_UNSIGNED_BYTE, got);
+            else glReadPixels(0, 0, kW, kH, n == 1 ? GL_RED : GL_RG, GL_UNSIGNED_BYTE, got);
+            int bad = got[size] != 0xa5;
+            for (int i = 0; i < size; ++i) bad += got[i] != (i % n <= k ? src[0][i / n][i % n] : 0);
+            if (bad) printf("  format %x, way %d: %d bytes are wrong\n", formats[k], way, bad), g_ok = false;
+        }
+        glDeleteTextures(1, &t);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(old)), glDeleteFramebuffers(1, &f), glPixelStorei(GL_PACK_ALIGNMENT, 4);
+}
+
+// Depth and stencil from two images: cleared, drawn, read, blitted, copied, exchanged and deleted
+void depth_stencil_apart() {
+    const GLuint at = pipeline(nullptr, "uniform float z; out vec4 o; void main() { gl_FragDepth = z; o = vec4(1); }");
+    const GLint z = glGetUniformLocation(at, "z");
+    constexpr int kW = 64;
+    GLint old = 0;
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &old);
+    static struct { GLfloat z; GLuint s; } ds[kW * kW];
+    static GLfloat dz[kW * kW];
+    static GLubyte ss[kW * kW];
+    glUseProgram(at), glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    for (int way = 0; way < 6 && g_ok; ++way) {
+        const bool textures = way & 1;
+        const GLsizei samples = way >= 4 ? 4 : 0;
+        const GLenum zf = way & 2 ? GL_DEPTH_COMPONENT32F : GL_DEPTH_COMPONENT24;
+        if (textures && samples) continue;
+        // Framebuffers 0 and 1 have three images each, 2 is for the images of 1
+        GLuint f[3], rb[7] = {}, t[4] = {};
+        glGenFramebuffers(3, f), glGenRenderbuffers(7, rb), glGenTextures(4, t);
+        const auto look = [&](const char* how, const auto& wz, const auto& ws) {
+            for (int packed = 0; packed < 2; ++packed) {
+                if (packed) glReadPixels(0, 0, kW, kW, GL_DEPTH_STENCIL, GL_FLOAT_32_UNSIGNED_INT_24_8_REV, ds);
+                else glReadPixels(0, 0, kW, kW, GL_DEPTH_COMPONENT, GL_FLOAT, dz), glReadPixels(0, 0, kW, kW, GL_STENCIL_INDEX, GL_UNSIGNED_BYTE, ss);
+                int bad_z = 0, bad_s = 0;
+                for (int i = 0; i < kW * kW; ++i)
+                    bad_z += !close(packed ? ds[i].z : dz[i], wz(i % kW, i / kW), 1e-6f), bad_s += (packed ? ds[i].s & 0xff : ss[i]) != static_cast<GLuint>(ws(i % kW, i / kW));
+                if (bad_z || bad_s) printf("  way %d, %s%s: %d depths and %d stencils are wrong\n", way, how, packed ? ", together" : "", bad_z, bad_s), g_ok = false;
+            }
+        };
+        const auto drawn_z = [](int x, int y) { return x >= kW - 8 && y < 8 ? 0.5f : x >= kW / 2 ? 0.75f : y < kW / 2 ? 0.125f : 0.25f; };
+        const auto drawn_s = [](int x, int y) { return x < 8 && y < 8 ? 0x11 : x >= kW / 2 ? 0x35 : y < kW / 2 ? 0x7e : 0x80; };
+        for (int k = 0; k < 2; ++k) {
+            const GLsizei n = k ? 0 : samples;
+            glBindFramebuffer(GL_FRAMEBUFFER, f[k]);
+            for (int i = 0; i < 3; ++i) {
+                const GLenum ifmt = i == 0 ? GL_RGBA8 : i == 1 ? zf : GL_DEPTH24_STENCIL8, where = i == 0 ? GL_COLOR_ATTACHMENT0 : i == 1 ? GL_DEPTH_ATTACHMENT : GL_STENCIL_ATTACHMENT;
+                if (textures && i) {
+                    glBindTexture(GL_TEXTURE_2D, t[2 * k + i - 1]), nearest(GL_TEXTURE_2D);
+                    if (i == 1) glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(ifmt), kW, kW, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
+                    else glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, kW, kW, 0, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, nullptr);
+                    glFramebufferTexture2D(GL_FRAMEBUFFER, where, GL_TEXTURE_2D, t[2 * k + i - 1], 0);
+                } else {
+                    glBindRenderbuffer(GL_RENDERBUFFER, rb[3 * k + i]), glRenderbufferStorageMultisample(GL_RENDERBUFFER, n, ifmt, kW, kW);
+                    glFramebufferRenderbuffer(GL_FRAMEBUFFER, where, GL_RENDERBUFFER, rb[3 * k + i]);
+                }
+            }
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, f[0]);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_UNSUPPORTED) snprintf(g_lacks, sizeof g_lacks, "depth and stencil from two images");
+        else {
+            glViewport(0, 0, kW, kW), glClearDepth(0.75), glClearStencil(0x35), glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+            // The left half passes, then its lower part passes again while its upper part fails the test of depth
+            glEnable(GL_DEPTH_TEST), glDepthFunc(GL_LESS), glEnable(GL_STENCIL_TEST), glEnable(GL_SCISSOR_TEST);
+            glStencilFunc(GL_ALWAYS, 0x7f, 0xff), glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE), glScissor(0, 0, kW / 2, kW), glUniform1f(z, 0.25f), draw();
+            glStencilFunc(GL_EQUAL, 0x7f, 0xff), glStencilOp(GL_KEEP, GL_INCR, GL_DECR), glScissor(0, 0, kW, kW / 2), glUniform1f(z, 0.125f), draw();
+            glScissor(0, kW / 2, kW, kW / 2), glUniform1f(z, 0.875f), draw();
+            glScissor(0, 0, 8, 8), glClearStencil(0x11), glClear(GL_STENCIL_BUFFER_BIT);
+            glScissor(kW - 8, 0, 8, 8), glClearDepth(0.5), glClear(GL_DEPTH_BUFFER_BIT), glDisable(GL_SCISSOR_TEST);
+            if (!samples) look("drawn", drawn_z, drawn_s);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, f[1]), glClearStencil(0), glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+            glBlitFramebuffer(0, 0, kW, kW, 0, 0, kW, kW, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, f[1]), look("blit of depth", drawn_z, [](int, int) { return 0; });
+            glClear(GL_DEPTH_BUFFER_BIT), glBindFramebuffer(GL_READ_FRAMEBUFFER, f[0]);
+            glBlitFramebuffer(0, 0, kW, kW, 0, 0, kW, kW, GL_STENCIL_BUFFER_BIT, GL_NEAREST);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, f[1]), look("blit of stencil", [](int, int) { return 0.5f; }, drawn_s);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, f[0]), glBlitFramebuffer(0, 0, kW, kW, 0, 0, kW, kW, GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT, GL_NEAREST);
+            glBindFramebuffer(GL_FRAMEBUFFER, f[1]), look("blit of both", drawn_z, drawn_s);
+            GLuint whole;
+            glGenTextures(1, &whole), glBindTexture(GL_TEXTURE_2D, whole), nearest(GL_TEXTURE_2D), glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, 0, 0, kW, kW, 0);
+            glBindFramebuffer(GL_FRAMEBUFFER, f[2]), glDrawBuffer(GL_NONE), glReadBuffer(GL_NONE);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, whole, 0), look("copy to a texture", drawn_z, drawn_s);
+            // The depth buffer of 1 with a second stencil buffer in turn: draws of one must not reach the stencil of the other
+            glBindRenderbuffer(GL_RENDERBUFFER, rb[6]), glRenderbufferStorage(GL_RENDERBUFFER, GL_STENCIL_INDEX8, kW, kW);
+            if (!textures) {
+                glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, rb[4]);
+                glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, rb[6]);
+                glClearStencil(0), glClear(GL_STENCIL_BUFFER_BIT), glStencilFunc(GL_ALWAYS, 0, 0xff), glStencilOp(GL_KEEP, GL_KEEP, GL_INCR);
+                for (int i = 0; i < 3; ++i) // nearer each time: every draw passes
+                    for (int k = 1; k < 3; ++k) glBindFramebuffer(GL_FRAMEBUFFER, f[k]), glUniform1f(z, 0.1f - 0.01f * static_cast<float>(2 * i + k)), draw();
+                look("second stencil buffer", [](int, int) { return 0.04f; }, [](int, int) { return 3; });
+                glBindFramebuffer(GL_FRAMEBUFFER, f[1]), look("first stencil buffer", [](int, int) { return 0.04f; }, [&](int x, int y) { return drawn_s(x, y) + 3; });
+                // Deleted from the bound framebuffer, the other image stays in use
+                glDeleteRenderbuffers(1, &rb[5]), glUniform1f(z, 0.02f), draw();
+                glReadPixels(0, 0, kW, kW, GL_DEPTH_COMPONENT, GL_FLOAT, dz);
+                glBindFramebuffer(GL_FRAMEBUFFER, f[2]), glDeleteRenderbuffers(1, &rb[4]), glUniform1f(z, 0.9f), draw();
+                glReadPixels(0, 0, kW, kW, GL_STENCIL_INDEX, GL_UNSIGNED_BYTE, ss);
+                int bad = 0;
+                for (int i = 0; i < kW * kW; ++i) bad += !close(dz[i], 0.02f, 1e-6f) || ss[i] != 4;
+                if (bad) printf("  way %d, one of the two deleted: %d pixels are wrong\n", way, bad), g_ok = false;
+            }
+            glDeleteTextures(1, &whole);
+        }
+        glDisable(GL_DEPTH_TEST), glDisable(GL_STENCIL_TEST);
+        glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(old)), glDeleteFramebuffers(3, f), glDeleteRenderbuffers(7, rb), glDeleteTextures(4, t);
+    }
+    glClearDepth(1), glClearStencil(0), glDepthFunc(GL_LESS), glStencilFunc(GL_ALWAYS, 0, ~0u), glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+    glPixelStorei(GL_PACK_ALIGNMENT, 4), glViewport(0, 0, kN, kN), glDeleteProgram(at);
+}
+
+// Layers with the stencil attached alone, cleared, drawn and cleared together
+void stencil_layers() {
+    const GLuint show = pipeline(nullptr, "uniform usampler2DArray t; uniform int at; out vec4 o; void main() { o = vec4(float(texture(t, vec3(gl_FragCoord.xy / 32.0, at)))) / 255.0; }");
+    const GLuint flat = pipeline(nullptr, "out vec4 o; void main() { o = vec4(1); }");
+    constexpr int kLayers = 6;
+    GLuint t, f;
+    GLint old = 0;
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &old);
+    for (int k = 0; k < 6; ++k) {
+        const int way = k % 3;
+        glGenTextures(1, &t), glBindTexture(GL_TEXTURE_2D_ARRAY, t);
+        if (k < 3) nearest(GL_TEXTURE_2D_ARRAY); // else with room for the other levels
+        glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_DEPTH24_STENCIL8, kN, kN, kLayers, 0, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, nullptr);
+        glGenFramebuffers(1, &f), glBindFramebuffer(GL_FRAMEBUFFER, f), glDrawBuffer(GL_NONE), glReadBuffer(GL_NONE);
+        for (int i = 0; i < (way == 2 ? 1 : kLayers); ++i) {
+            if (way == 2) glFramebufferTexture(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, t, 0);
+            else glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, t, 0, i);
+            that(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "framebuffer incomplete");
+            if (way != 1) glClearStencil(40 + i * 30), glClear(GL_STENCIL_BUFFER_BIT);
+            else glEnable(GL_STENCIL_TEST), glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE), glStencilFunc(GL_ALWAYS, 40 + i * 30, 255), glUseProgram(flat), draw();
+            glDisable(GL_STENCIL_TEST);
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(old)), glUseProgram(show), nearest(GL_TEXTURE_2D_ARRAY);
+        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_DEPTH_STENCIL_TEXTURE_MODE, GL_STENCIL_INDEX);
+        for (int i = 0; i < 2 * kLayers; ++i) {
+            static const GLenum axes[] = {GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T, GL_TEXTURE_WRAP_R};
+            for (const GLenum axis : axes)
+                glTexParameteri(GL_TEXTURE_2D_ARRAY, axis, i < kLayers ? GL_CLAMP_TO_EDGE : GL_CLAMP_TO_BORDER);
+            glUniform1i(glGetUniformLocation(show, "at"), i % kLayers), clear(), draw(), read();
+            for (int c = 0; c < 4; ++c) expect(c % 2 * 24 + 3, c / 2 * 24 + 5, static_cast<float>(40 + (way == 2 ? 0 : i % kLayers * 30)) / 255, static_cast<float>(40 + (way == 2 ? 0 : i % kLayers * 30)) / 255, static_cast<float>(40 + (way == 2 ? 0 : i % kLayers * 30)) / 255, 1e-4f);
+        }
+        glDeleteFramebuffers(1, &f), glDeleteTextures(1, &t);
+    }
+    glClearStencil(0), glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP), glDeleteProgram(show), glDeleteProgram(flat);
+}
+
 // A stencil view shows what clears, draws, blits and uploads wrote since it was last sampled, on levels, layers and samples
 void stencil_updates() {
     const GLuint show = pipeline(nullptr, "uniform usampler2DArray t; uniform ivec2 at; out vec4 o; void main() { o = vec4(texelFetch(t, ivec3(gl_FragCoord.xy, at.x), at.y).x, 0, 0, 255) / 255.0; }");
@@ -1371,6 +1641,44 @@ void stencil_updates() {
     }
     glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(old)), glViewport(0, 0, kN, kN), glClearStencil(0), glClearDepth(1);
     glDeleteFramebuffers(2, f), glDeleteTextures(2, t), glDeleteProgram(show), glDeleteProgram(show_ms), glDeleteProgram(flat);
+}
+
+// The sample mask also counts for textures with one sample; formats that have no such target get more. Others ignore it.
+void one_sample() {
+    const GLuint show = pipeline(nullptr, "uniform sampler2DMS t; uniform int n; out vec4 o; void main() { o = vec4(0); for (int i = 0; i < n; ++i) o += texelFetch(t, ivec2(gl_FragCoord.xy), i) / float(n); }");
+    const GLuint flat = pipeline(nullptr, "out vec4 o; void main() { o = vec4(0, 1, 0, 1); }");
+    GLint old = 0;
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &old);
+    const GLenum formats[] = {GL_RGBA32F, GL_RGBA8};
+    for (GLenum format : formats) {
+        GLuint t, f, q;
+        GLint n = 0;
+        glGenTextures(1, &t), glGenFramebuffers(1, &f), glGenQueries(1, &q);
+        glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, t), glTexImage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, 1, format, kN, kN, GL_TRUE);
+        glGetTexLevelParameteriv(GL_TEXTURE_2D_MULTISAMPLE, 0, GL_TEXTURE_SAMPLES, &n);
+        const GLuint all = (1u << n) - 1, masks[] = {0u, ~all, all, ~0u};
+        for (GLuint mask : masks) {
+            GLuint passed = 0;
+            glBindFramebuffer(GL_FRAMEBUFFER, f), glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D_MULTISAMPLE, t, 0);
+            that(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "framebuffer incomplete");
+            clear(1), glEnable(GL_SAMPLE_MASK), glSampleMaski(0, mask), glUseProgram(flat);
+            glBeginQuery(GL_SAMPLES_PASSED, q), draw(), glEndQuery(GL_SAMPLES_PASSED), glGetQueryObjectuiv(q, GL_QUERY_RESULT, &passed);
+            glDisable(GL_SAMPLE_MASK), glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(old));
+            glUseProgram(show), glUniform1i(glGetUniformLocation(show, "n"), n), clear(), draw(), read();
+            const bool drawn = mask & all, before = g_ok;
+            g_ok = true;
+            for (int y = 1; y < kN; y += 5)
+                for (int x = 1; x < kN; x += 5) expect(x, y, !drawn, drawn, 0);
+            that((passed != 0) == drawn, "samples passed");
+            if (!g_ok) printf("  format %x, %d sample(s), mask %x, %u passed\n", format, n, mask, passed);
+            g_ok = g_ok && before;
+        }
+        glDeleteFramebuffers(1, &f), glDeleteTextures(1, &t), glDeleteQueries(1, &q);
+    }
+    glEnable(GL_SAMPLE_MASK), glSampleMaski(0, 0), glUseProgram(flat), clear(1), draw(), glSampleMaski(0, ~0u), glDisable(GL_SAMPLE_MASK), read();
+    for (int y = 1; y < kN; y += 5)
+        for (int x = 1; x < kN; x += 5) expect(x, y, 0, 1, 0);
+    glDeleteProgram(show), glDeleteProgram(flat);
 }
 
 // ---- Depth and stencil beyond one surface of a copy ----
@@ -1766,6 +2074,71 @@ void float_exchange() {
     glDeleteProgram(swap), glDeleteProgram(look), glDeleteTextures(1, &t);
 }
 
+// Doubles in storage buffers and uniforms. The factors have 26 bits, so squares and products are exact
+void compute_doubles() {
+    constexpr GLuint kItems = 64, kRes = 12;
+    const GLuint p = compute(
+        "#extension GL_ARB_gpu_shader_fp64 : enable\nlayout(local_size_x = 8) in;\nuniform dvec2 k;\n"
+        "layout(std430, binding = 0) readonly buffer A { dvec2 v[]; };\nlayout(std430, binding = 1) writeonly buffer B { double o[]; };\n"
+        "void main() { uint n = gl_GlobalInvocationID.x * 12u; double a = v[gl_GlobalInvocationID.x].x, b = v[gl_GlobalInvocationID.x].y;\n"
+        "  o[n] = a + b; o[n + 1u] = a - b; o[n + 2u] = a * b; o[n + 3u] = a / b; o[n + 4u] = 1.0LF / b; o[n + 5u] = sqrt(a * a);\n"
+        "  o[n + 6u] = inversesqrt(b * b); o[n + 7u] = min(a, b); o[n + 8u] = floor(a); o[n + 9u] = double(float(a));\n"
+        "  o[n + 10u] = dot(dvec2(a, b), k); o[n + 11u] = (dmat2(a, 0.0LF, 0.0LF, b) * k).y;\n}");
+    static const GLdouble kK[2] = {3, 0.5};
+    static constexpr int64_t kUlps[kRes] = {0, 0, 0, 3, 3, 3, 3, 0, 0, 0, 0, 0};
+    Words in(kItems * 4), got(kItems * kRes * 2);
+    static GLdouble a[kItems], b[kItems];
+    GLuint seed = 1;
+    const auto factor = [&] {
+        const GLuint m = (seed = seed * 1664525u + 1013904223u) >> 6 | 1u << 25; // an odd last bit in half of them
+        return static_cast<double>(m) * (seed & 32 ? -0x1p-20 : 0x1p-24);
+    };
+    for (GLuint i = 0; i < kItems && in.n; ++i) a[i] = factor(), b[i] = factor(), memcpy(&in[i * 4], &a[i], 8), memcpy(&in[i * 4 + 2], &b[i], 8);
+    Buffer src(in), dst(kItems * kRes * 2);
+    src.bind(0), dst.bind(1), glUseProgram(p), glUniform2dv(glGetUniformLocation(p, "k"), 1, kK), dispatch(p, kItems / 8);
+    glBindBuffer(GL_COPY_READ_BUFFER, dst.id), glGetBufferSubData(GL_COPY_READ_BUFFER, 0, static_cast<GLsizeiptr>(got.n * 4), got.w);
+    int bad = 0;
+    for (GLuint i = 0; i < kItems && got.n; ++i) {
+        const double x = a[i], y = b[i], whole = static_cast<double>(static_cast<int64_t>(x));
+        const double want[kRes] = {x + y, x - y, x * y, x / y, 1 / y, __builtin_fabs(x), 1 / __builtin_fabs(y), x < y ? x : y, whole > x ? whole - 1 : whole,
+                                   static_cast<double>(static_cast<float>(x)), x * 3 + y * 0.5, y * 0.5};
+        for (GLuint k = 0; k < kRes; ++k) {
+            int64_t g, w;
+            memcpy(&g, &got[(i * kRes + k) * 2], 8), memcpy(&w, &want[k], 8);
+            if ((g > w ? g - w : w - g) > kUlps[k] && bad++ < 8) printf("  item %u, result %u: %08x %08x, not %08x %08x\n", i, k, static_cast<GLuint>(g >> 32), static_cast<GLuint>(g), static_cast<GLuint>(w >> 32), static_cast<GLuint>(w));
+        }
+    }
+    that(!bad, "doubles differ");
+    glDeleteProgram(p);
+}
+
+// Doubles as attributes, uniforms and varyings: one in a 2^-40 more than a float holds
+void attrib_doubles() {
+    const char* const head = "#version 150\n#extension GL_ARB_gpu_shader_fp64 : enable\n#extension GL_ARB_vertex_attrib_64bit : enable\n"
+                             "#extension GL_ARB_explicit_attrib_location : enable\n";
+    const GLuint p = glCreateProgram();
+    attach(p, GL_VERTEX_SHADER, "layout(location = 0) in vec2 pos; layout(location = 1) in dvec3 a; uniform dvec3 k; flat out dvec3 v;\n"
+                                "void main() { v = a * k; gl_Position = vec4(pos, 0.5, 1); }", head);
+    attach(p, GL_FRAGMENT_SHADER, "flat in dvec3 v; uniform dvec3 want; out vec4 o;\nvoid main() { o = vec4(equal(v, want), 1); }", head);
+    struct Vertex {
+        GLfloat  pos[2];
+        GLdouble a[3];
+    };
+    static const GLdouble kA[3] = {1 + 0x1p-40, -3, 1e300}, kK[3] = {3, 0x1p-60, 1e-300}, kWant[3] = {kA[0] * 3, kA[1] * 0x1p-60, kA[2] * 1e-300};
+    Vertex v[3];
+    for (int i = 0; i < 3; ++i) v[i] = {{i == 1 ? 3.0f : -1.0f, i == 2 ? 3.0f : -1.0f}, {kA[0], kA[1], kA[2]}};
+    GLuint b;
+    glGenBuffers(1, &b), glBindBuffer(GL_ARRAY_BUFFER, b), glBufferData(GL_ARRAY_BUFFER, sizeof v, v, GL_STATIC_DRAW);
+    glUseProgram(link(p)), glUniform3dv(glGetUniformLocation(p, "k"), 1, kK), glUniform3dv(glGetUniformLocation(p, "want"), 1, kWant);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), nullptr), glEnableVertexAttribArray(0);
+    glVertexAttribLPointer(1, 3, GL_DOUBLE, sizeof(Vertex), reinterpret_cast<const void*>(offsetof(Vertex, a))), glEnableVertexAttribArray(1);
+    clear(), draw(), read();
+    for (int y = 0; y < kN; ++y)
+        for (int x = 0; x < kN; ++x) expect(x, y, 1, 1, 1);
+    glDisableVertexAttribArray(0), glDisableVertexAttribArray(1), glBindBuffer(GL_ARRAY_BUFFER, 0), glDeleteBuffers(1, &b);
+    glDeleteProgram(p);
+}
+
 void refusal() {
     const char* const kPlainFs = "out vec4 o; void main() { o = vec4(1); }";
     static const struct { const char *ext, *use; } kExt[] = {
@@ -1842,6 +2215,78 @@ void refusal() {
     glDeleteProgram(p);
 }
 
+// ---- SPIR-V ----
+
+template <size_t N, size_t M = 1> void attach_module(GLuint p, GLenum stage, const uint32_t (&words)[N], const GLuint (&id)[M], const GLuint (&value)[M]) {
+    const GLuint s = glCreateShader(stage);
+    GLint ok = 0;
+    char log[512] = "";
+    glShaderBinary(1, &s, GL_SHADER_BINARY_FORMAT_SPIR_V, words, sizeof words);
+    glSpecializeShader(s, "main", id[0] == kAny ? 0 : M, id, value), glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+    if (!ok) glGetShaderInfoLog(s, sizeof log, nullptr, log), printf("  module: %s\n", log), g_ok = false;
+    glAttachShader(p, s), glDeleteShader(s);
+}
+
+// Uniforms by location, blocks and samplers by binding, captures by offset; then the same program from its binary
+void spirv_draw() {
+    GLuint p = glCreateProgram(), t[2], q;
+    attach_module(p, GL_VERTEX_SHADER, kSpv_plain_vert, {kAny}, {0}), attach_module(p, GL_FRAGMENT_SHADER, kSpv_bands_frag, {5}, {1});
+    link(p);
+    static const GLfloat kPos[] = {-1, -1, 3, -1, -1, 3}, kTexel[2][4] = {{9, 9, 9, 9}, {0.5f, 1, 0.25f, 1}}, kF[] = {9, 0.75f};
+    Words u(36), want(15);
+    for (int i = 0; i < 2; ++i) u[5 * i] = u[3 + 4 * i] = bits(0.5f);
+    u[11] = bits(0.25f), u[32] = bits(0.5f);
+    for (int i = 0; i < 3; ++i) {
+        GLuint* w = want.w + 5 * i;
+        w[0] = bits(i == 1 ? 2 : 0), w[1] = bits(i == 2 ? 2 : 0), w[2] = bits(0.25f), w[3] = bits(0.5f), w[4] = static_cast<GLuint>(i);
+    }
+    Buffer ub(u), vb(6, kPos);
+    ub.bind(3, GL_UNIFORM_BUFFER);
+    glBindBuffer(GL_ARRAY_BUFFER, vb.id), glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr), glEnableVertexAttribArray(0);
+    glGenTextures(2, t);
+    for (GLuint i = 0; i < 2; ++i)
+        glActiveTexture(GL_TEXTURE5 + i), glBindTexture(GL_TEXTURE_2D, t[i]), glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, 1, 1, 0, GL_RGBA, GL_FLOAT, kTexel[i]), nearest(GL_TEXTURE_2D);
+    for (int pass = 0; pass < 2; ++pass) {
+        Buffer cap(15);
+        cap.bind(0, GL_TRANSFORM_FEEDBACK_BUFFER);
+        glUseProgram(p), glUniform4f(2, 9, 0.5f, 9, 9), glUniform1fv(3, 2, kF), clear();
+        glBeginTransformFeedback(GL_TRIANGLES), draw(), glEndTransformFeedback(), read();
+        holds("captured word", cap, want);
+        for (int x = 1; x < kN; x += 5) {
+            const float f = (static_cast<float>(x) + 0.5f) / kN;
+            expect(x, 1, f, 1.5f / kN, 0.25f), expect(x, 6, f, 6.5f / kN, 0.25f);
+            expect(x, 12, 0.25f, 0.5f, 0.125f), expect(x, 20, 0.75f, 0.5f, 0.25f), expect(x, 28, 0, 0.5f, 0.25f);
+        }
+        if (pass || !has("GL_ARB_get_program_binary")) break;
+        GLint n = 0;
+        GLenum format = 0;
+        glGetProgramiv(p, GL_PROGRAM_BINARY_LENGTH, &n);
+        Words bin((static_cast<size_t>(n) + 3) / 4);
+        glGetProgramBinary(p, n, nullptr, &format, bin.w), glDeleteProgram(p);
+        q = glCreateProgram(), glProgramBinary(q, format, bin.w, n), glGetProgramiv(q, GL_LINK_STATUS, &n), p = q;
+        that(n, "program binary of modules not taken");
+    }
+    glBindBufferBase(GL_UNIFORM_BUFFER, 3, 0), glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, 0), glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glDisableVertexAttribArray(0), glActiveTexture(GL_TEXTURE0), glDeleteTextures(2, t), glDeleteProgram(p);
+}
+
+void spirv_compute() {
+    const GLuint p = glCreateProgram();
+    attach_module(p, GL_COMPUTE_SHADER, kSpv_group_comp, {1, 2}, {8, 100});
+    link(p);
+    GLint size[3] = {};
+    glGetProgramiv(p, GL_COMPUTE_WORK_GROUP_SIZE, size);
+    that(size[0] == 8 && size[1] == 2 && size[2] == 1, "specialized work group size");
+    Words want(3 * 32), sum(3);
+    for (GLuint i = 0; i < 48; ++i) want[2 * i] = (15 - i % 16) * 3 + i / 16 + 100, want[2 * i + 1] = i / 16 * 8 + i % 8;
+    sum[2] = 48;
+    Buffer b(want.n), n(3);
+    b.bind(4), n.bind(0, GL_ATOMIC_COUNTER_BUFFER);
+    glUseProgram(p), glUniform1ui(7, 3), dispatch(p, 3);
+    holds("word", b, want), holds("counter", n, sum);
+    glDeleteProgram(p);
+}
+
 struct Test {
     const char* name;
     void (*run)();
@@ -1886,9 +2331,15 @@ constexpr Test kTests[] = {
     {"texture_sub_image", texture_sub_image, {"GL_ARB_get_texture_sub_image", "GL_ARB_texture_storage"}},
     {"compressed_levels", compressed_levels, {"GL_EXT_texture_compression_s3tc"}},
     {"depth_levels", depth_levels, {"GL_ARB_texture_storage"}},
+    {"color_turns", color_turns, {}},
     {"depth_clears", depth_clears, {"GL_ARB_texture_storage"}},
     {"depth_samples", depth_samples, {"GL_ARB_texture_multisample"}},
+    {"one_sample_mask", one_sample, {"GL_ARB_texture_multisample"}},
     {"stencil_texturing", stencil_texturing, {"GL_ARB_stencil_texturing", "GL_ARB_texture_storage"}},
+    {"integer_border", integer_border, {"GL_EXT_texture_integer"}},
+    {"red_rows", red_rows, {"GL_ARB_texture_rg"}},
+    {"depth_stencil_apart", depth_stencil_apart, {"GL_ARB_depth_buffer_float"}},
+    {"stencil_layers", stencil_layers, {"GL_ARB_stencil_texturing"}},
     {"stencil_updates", stencil_updates, {"GL_ARB_stencil_texturing"}},
     {"wide_samples_4", wide_samples_4, {"GL_ARB_texture_multisample", "GL_ARB_texture_storage"}},
     {"wide_samples_8", wide_samples_8, {"GL_ARB_texture_multisample", "GL_ARB_texture_storage"}},
@@ -1901,6 +2352,10 @@ constexpr Test kTests[] = {
     {"group_vote", votes, {"GL_ARB_shader_group_vote"}},
     {"compute_group_vote", compute_votes, {COMPUTE, SSBO, "GL_ARB_shader_group_vote"}},
     {"float_exchange", float_exchange, {IMAGE, "GL_ARB_ES3_1_compatibility"}, GL_MAX_FRAGMENT_IMAGE_UNIFORMS},
+    {"compute_doubles", compute_doubles, {COMPUTE, SSBO, "GL_ARB_gpu_shader_fp64"}},
+    {"attrib_doubles", attrib_doubles, {"GL_ARB_gpu_shader_fp64", "GL_ARB_vertex_attrib_64bit"}},
+    {"spirv_draw", spirv_draw, {"GL_ARB_gl_spirv"}},
+    {"spirv_compute", spirv_compute, {"GL_ARB_gl_spirv", COMPUTE, SSBO}},
     {"gl43_refusal", refusal, {}},
 };
 
@@ -1911,6 +2366,7 @@ void gl43_tests(void (*check)(const char* name, bool ok), void (*skip)(const cha
     glGetIntegerv(GL_MAJOR_VERSION, &major), glGetIntegerv(GL_MINOR_VERSION, &minor), glGetIntegerv(GL_VIEWPORT, vp);
     while (glGetError()) {}
     const bool gl32 = major * 10 + minor >= 32;
+    printf("[glsuite] OpenGL %s, GLSL %s\n", reinterpret_cast<const char*>(glGetString(GL_VERSION)), reinterpret_cast<const char*>(glGetString(GL_SHADING_LANGUAGE_VERSION)));
     if (gl32) glPushAttrib(GL_ALL_ATTRIB_BITS), glDisable(GL_DEPTH_TEST), glDisable(GL_SCISSOR_TEST), glDisable(GL_BLEND), glDisable(GL_CULL_FACE), glDisable(GL_STENCIL_TEST);
     for (const Test& t : kTests) {
         if (only && !strstr(t.name, only)) continue;

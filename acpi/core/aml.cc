@@ -215,7 +215,12 @@ void Aml::store(const Ptr& v, const Target& t) {
     if (dst->type != Type::kRef) return assign(*dst, v);
     const Ptr to = dst->target;
     const size_t i = static_cast<size_t>(dst->num);
-    if (!dst->args) return assign(*to, v);
+    if (!dst->args) {
+        // Through a reference in an argument, only fields keep their type.
+        if (t.slot && to->type != Type::kField && to->type != Type::kBufField) copy_into(*to, *v);
+        else assign(*to, v);
+        return;
+    }
     if (to->type == Type::kPkg) {
         if (dst->num >= to->items.size()) return (void)fail("index");
         Ptr item = own(v);

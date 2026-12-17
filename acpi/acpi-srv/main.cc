@@ -22,7 +22,7 @@ struct Table {
     uint64_t addr;
 };
 
-enum class Kind : uint8_t { kFree, kDir, kTables, kDevices, kNamespace, kEval, kEvent, kTable };
+enum class Kind : uint8_t { kFree, kDir, kTables, kDevices, kNamespace, kEval, kEvent, kTable, kEc };
 
 struct File {
     Kind kind = Kind::kFree;
@@ -56,6 +56,8 @@ struct Service {
     int32_t read(File& f, const abi::IpcMsg& msg, const uint8_t** data);
     int32_t write(File& f, const abi::IpcMsg& msg);
     int32_t eval(File& f);
+    int32_t read_ec(File& f, const abi::IpcMsg& msg, const uint8_t** data);
+    int32_t write_ec(const uint8_t* pairs, uint32_t len);
     void devices(usr::Vec<uint8_t>& out);
     void objects(usr::Vec<uint8_t>& out);
     void encode(Writer& w, const Ptr& v, uint32_t depth);
@@ -447,6 +449,7 @@ int32_t Service::open(const abi::IpcMsg& msg) {
     else if (is("namespace")) kind = Kind::kNamespace;
     else if (is("event")) kind = Kind::kEvent;
     else if (is("eval")) kind = Kind::kEval;
+    else if (is("ec") && hw.ec.present()) kind = Kind::kEc;
     else if (is("tables") || is("tables/")) kind = Kind::kTables;
     else if (n > 7 && !__builtin_memcmp(p, "tables/", 7)) {
         p += 7, n -= 7;
@@ -455,7 +458,7 @@ int32_t Service::open(const abi::IpcMsg& msg) {
     }
     if (kind == Kind::kFree) return abi::kErrNoEnt;
     if (msg.op == static_cast<uint32_t>(abi::OpCode::kStat)) return 0;
-    if (kind == Kind::kEval && msg.client_uid) return abi::kErrPerm;
+    if ((kind == Kind::kEval || kind == Kind::kEc) && msg.client_uid) return abi::kErrPerm;
     size_t slot = 0;
     while (slot < files.size() && files[slot]->kind != Kind::kFree) ++slot;
     if (slot == files.size()) {
@@ -466,7 +469,7 @@ int32_t Service::open(const abi::IpcMsg& msg) {
     f.kind = kind, f.table = index, f.waits = false;
     f.in.reset(), f.out.reset();
     Text t;
-    if (kind == Kind::kDir) add_text(t, "devices event eval namespace tables\n");
+    if (kind == Kind::kDir) add_text(t, hw.ec.present() ? "devices ec event eval namespace tables\n" : "devices event eval namespace tables\n");
     if (kind == Kind::kTables) for (const Table& x : tables) add_text(t, x.name), t.push('\n');
     if (t.size()) f.out.append(reinterpret_cast<const uint8_t*>(t.data()), t.size());
     if (kind == Kind::kDevices) devices(f.out);
@@ -474,7 +477,26 @@ int32_t Service::open(const abi::IpcMsg& msg) {
     return static_cast<int32_t>(slot + 1);
 }
 
+int32_t Service::read_ec(File& f, const abi::IpcMsg& msg, const uint8_t** data) {
+    const uint32_t at = msg.file_offset < abi::kAcpiEcBytes ? static_cast<uint32_t>(msg.file_offset) : abi::kAcpiEcBytes;
+    const uint32_t n = msg.len < abi::kAcpiEcBytes - at ? msg.len : abi::kAcpiEcBytes - at;
+    if (!f.out.resize(n)) return abi::kErrNoMem;
+    for (uint32_t i = 0; i < n; ++i) if (!hw.ec.access(hw.machine(), at + i, false, &f.out[i])) return abi::kErrIo;
+    *data = f.out.data();
+    return static_cast<int32_t>(n);
+}
+
+int32_t Service::write_ec(const uint8_t* pairs, uint32_t len) {
+    if (!len || len % 2 || len > 2 * abi::kAcpiEcBytes) return abi::kErrInval;
+    for (uint32_t i = 0; i < len; i += 2) {
+        uint8_t v = pairs[i + 1];
+        if (!hw.ec.access(hw.machine(), pairs[i], true, &v)) return abi::kErrIo;
+    }
+    return static_cast<int32_t>(len);
+}
+
 int32_t Service::read(File& f, const abi::IpcMsg& msg, const uint8_t** data) {
+    if (f.kind == Kind::kEc) return read_ec(f, msg, data);
     const uint8_t* const p = f.kind == Kind::kTable ? tables[f.table].data : f.out.data();
     const size_t size = f.kind == Kind::kTable ? tables[f.table].len : f.out.size();
     if (f.kind == Kind::kEvent) { // whole lines, each is read once
@@ -489,7 +511,7 @@ int32_t Service::read(File& f, const abi::IpcMsg& msg, const uint8_t** data) {
 }
 
 int32_t Service::write(File& f, const abi::IpcMsg& msg) {
-    if (f.kind != Kind::kEval) return abi::kErrPerm;
+    if (f.kind != Kind::kEval && f.kind != Kind::kEc) return abi::kErrPerm;
     const uint8_t* src = reinterpret_cast<const uint8_t*>(msg.data);
     if (msg.shm_id) {
         const char* const base = shm.map(ring, msg.shm_id, msg.shm_offset, msg.len);
@@ -498,6 +520,7 @@ int32_t Service::write(File& f, const abi::IpcMsg& msg) {
     } else if (msg.len > sizeof(msg.data)) {
         return abi::kErrInval;
     }
+    if (f.kind == Kind::kEc) return write_ec(src, msg.len);
     if (!f.in.append(src, msg.len)) return abi::kErrNoMem;
     const uint32_t want = f.in.size() >= 4 ? get32(f.in.data()) : 0;
     int32_t rc = static_cast<int32_t>(msg.len);

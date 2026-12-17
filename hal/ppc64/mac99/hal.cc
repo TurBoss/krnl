@@ -478,6 +478,8 @@ extern "C" void hal_trap_handler(TrapFrame64* frame) {
     halt();
 }
 
+extern "C" char hal_bootargs[]; // filled by start.S
+
 extern "C" [[noreturn]] void hal_main(uint64_t of_entry) {
     const uint64_t trap_sp = reinterpret_cast<uint64_t>(_trap_stack_top);
     asm volatile("mtsprg 2, %0" : : "r"(trap_sp));
@@ -588,6 +590,7 @@ extern "C" [[noreturn]] void hal_main(uint64_t of_entry) {
         .platform_name = "mac99",
         .pci_io_phys = hal::ieee1275::kUniNorthPciIo,
         .call_frame = 32, // back chain, CR, link register and TOC
+        .cmdline = hal_bootargs,
     };
 
     kern_main(ops, boot);

@@ -93,6 +93,27 @@ const char* next_line(const char* p) {
     return p ? p + 1 : "";
 }
 
+// The power limits of a package, and what holds the clocks back at this moment.
+void show_limits(const char* line) {
+    static constexpr const char* kLimits[][2] = {{"pl1_mw", "pl1_us"}, {"pl2_mw", "pl2_us"}};
+    Field f, time;
+    const char* sep = "          power limits:";
+    for (const auto& l : kLimits) {
+        if (!find(line, l[0], f) || !find(line, l[1], time)) continue;
+        const double s = static_cast<double>(time.number()) / 1e6;
+        printf("%s %.1f W over %.3g %s", sep, static_cast<double>(f.number()) / 1000.0, s < 1.0 ? s * 1000.0 : s, s < 1.0 ? "ms" : "s");
+        sep = ",";
+    }
+    if (*sep == ',') printf(find(line, "pl_locked", f) && f.number() ? " (locked)\n" : "\n");
+    sep = "          held back by:";
+    for (const char* p = line; next_field(p, f);) {
+        if (f.key_len < 4 || memcmp(f.key, "by_", 3) != 0) continue;
+        printf("%s %.*s %.*s", sep, static_cast<int>(f.key_len - 3), f.key + 3, static_cast<int>(f.value_len), f.value);
+        sep = ",";
+    }
+    if (*sep == ',') printf("\n");
+}
+
 // Both snapshots have the same lines, one for each package and core.
 void show(const char* a, const char* b, double seconds) {
     for (; *a && *b; a = next_line(a), b = next_line(b)) {
@@ -129,6 +150,7 @@ void show(const char* a, const char* b, double seconds) {
         }
         if (any) printf("  other %.1f %%\n", rest);
         else printf("  no counters of idle states\n");
+        show_limits(b);
         if (!find(b, "limit", f)) continue;
         printf("          deepest state allowed: %.*s", static_cast<int>(f.value_len), f.value);
         if (find(b, "locked", f)) printf(f.number() ? " (locked)" : " (not locked)");

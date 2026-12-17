@@ -111,7 +111,7 @@ struct Sampler {
     float lod_bias = 0.0f, min_lod = -1000.0f, max_lod = 1000.0f;
     uint32_t max_aniso = 1;
     uint32_t compare = abi::kPipeNone; // PipeCompare for shadow samplers
-    float border[4] = {};
+    float border[4] = {}; // the bits of integers for integer formats and stencil, so any value
     bool unnormalized = false; // abi::kPipeSamplerUnnormalized
     bool cube_faces = false;   // abi::kPipeSamplerCubeFaces
 };
@@ -364,6 +364,7 @@ struct State {
     Surface color[kMaxTargets];
     uint32_t ncolor = 0;
     Surface zs;
+    Surface stencil; // only if not in zs, see stencil_target()
     uint32_t empty_samples = 1; // samples of draws without any valid target
     Viewport vp; // viewport index 0
     bool scissor_en = false;
@@ -422,6 +423,7 @@ struct Dispatch {
 inline View view(const State& st, uint32_t i) { return i ? st.more_views[i - 1] : View{st.vp, st.scissor_en, st.scissor}; }
 
 // Samples per pixel of the bound targets
+inline const Surface& stencil_target(const State& st) { return st.stencil.valid() ? st.stencil : st.zs; }
 inline uint32_t target_samples(const State& st) {
     for (uint32_t i = 0; i < st.ncolor; ++i)
         if (st.color[i].valid()) return st.color[i].samples;
@@ -434,6 +436,7 @@ struct Draw {
     uint32_t first = 0, count = 0, instances = 1, base_instance = 0;
     int32_t base_vertex = 0;
     uint32_t min_index = 0, max_index = 0xffffffffu; // indexed: index values used, as glDrawRangeElements
+    bool supported = false; // FbDev::pipe_draw_supported accepted this draw with the same, unchanged state just before
 };
 
 // Primitives after the last vertex stage, and those written to the stream buffers, of every vertex stream

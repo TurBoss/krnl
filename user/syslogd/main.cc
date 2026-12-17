@@ -2,13 +2,32 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "libc/errno.h"
 #include "libc/fcntl.h"
 #include "libc/stdio.h"
 #include "libc/stdlib.h"
+#include "libc/string.h"
 #include "libc/sys/stat.h"
 #include "libc/unistd.h"
 
-extern "C" int main(void) {
+// syslogd [file]: copies /dev/klog to file, /ext2/var/log/syslog by default. Started on purpose only,
+// since a test machine may hold disks of other systems; /nfs/... serves machines without a disk of ours.
+extern "C" int main(int argc, char** argv) {
+    const char* path = argc > 1 ? argv[1] : "/ext2/var/log/syslog";
+    const char* slash = strrchr(path, '/');
+    if (!slash || slash[1] == '\0') {
+        fprintf(stderr, "syslogd: %s: not a file path\n", path);
+        return 1;
+    }
+    char* dir = strdup(path);
+    if (!dir) return 1;
+    dir[slash == path ? 1 : slash - path] = '\0';
+    struct stat st{};
+    const bool have_dir = stat(dir, &st) == 0 && S_ISDIR(st.st_mode);
+    if (!have_dir) fprintf(stderr, "syslogd: %s: no such directory, %s not written\n", dir, path);
+    free(dir);
+    if (!have_dir) return 1;
+
     uint32_t ticks = 0;
     readfile(AT_FDCWD, "/dev/ticks", &ticks, sizeof(ticks), 0);
 
@@ -28,11 +47,12 @@ extern "C" int main(void) {
     }
     if (fd >= 0) close(fd);
 
-    mkdir("/fs/var", 0755);
-    if (writefile(AT_FDCWD, "/fs/var/syslog", text, len, O_WRONLY | O_CREAT | O_TRUNC) < 0) return 2;
+    if (writefile(AT_FDCWD, path, text, len, O_WRONLY | O_CREAT | O_TRUNC) < 0) {
+        fprintf(stderr, "syslogd: %s: %s\n", path, strerror(errno));
+        return 2;
+    }
 
     // FIFO sync barrier via stat before exiting.
-    struct stat st{};
-    stat("/fs/var/syslog", &st);
+    stat(path, &st);
     return 0;
 }

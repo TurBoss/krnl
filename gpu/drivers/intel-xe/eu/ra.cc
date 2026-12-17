@@ -63,12 +63,21 @@ struct LiveSet {
     }
 };
 
+// Bytes from one channel to the next
+uint32_t pitch(const Reg& r) { return type_size(r.type) * r.hstride; }
+
 // A wide instruction runs as two halves: the first half's result must not land on operands of the second.
 bool halves_overlap(const VInst& v, uint32_t s, const Nodes& N) {
     if (is_send(v.i.op)) return true;
     const Reg& r = v.i.src[s];
-    return v.vs[s] == kNoV || N.size_of(v.vs[s]) != 2 || N.size_of(v.vd) != 2 || r.vstride != 8 || r.width != 8 ||
-           r.hstride != 1 || type_size(r.type) != 4 || type_size(v.i.dst.type) != 4 || v.i.dst.hstride != 1;
+    return v.vs[s] == kNoV || N.size_of(v.vs[s]) != 2 || N.size_of(v.vd) != 2 || r.vstride != r.width * r.hstride ||
+           type_size(r.type) < 4 || pitch(r) * v.i.exec != 64 || pitch(v.i.dst) != pitch(r);
+}
+
+// Where the channels of a value are: 0 for a dword each, h + 1 for 8 bytes each from channel 8 * h on
+uint8_t lanes(const Inst& i) {
+    const bool wide = !i.nomask && !is_send(i.op) && i.exec >= 4 && type_size(i.dst.type) >= 4 && pitch(i.dst) == 8;
+    return wide ? static_cast<uint8_t>(i.group / 8 + 1) : 0;
 }
 
 // Blocks between the first and last one touching a node, whole loops included where it crosses their bounds. Channels
@@ -117,6 +126,44 @@ struct Spans {
             if (hi[v] >= b) over[k++] = v;
         over.resize(k);
         for (uint32_t v = head[b]; v != kNoV; v = next[v]) over.push(v);
+    }
+};
+
+// Waiting registers, the cheapest to spill for the room it frees first. Loads only fall, so an entry with an old load
+// is never too far back and is put in place when it comes up.
+struct Blocked {
+    struct Entry {
+        uint32_t cost, load, v;
+        bool before(const Entry& o) const {
+            const uint64_t a = uint64_t{cost} * o.load, b = uint64_t{o.cost} * load;
+            return a != b ? a < b : v < o.v;
+        }
+    };
+    Vec<Entry> heap;
+
+    void down(size_t k) {
+        for (const size_t n = heap.size();;) {
+            size_t least = k;
+            for (size_t c = 2 * k + 1; c <= 2 * k + 2 && c < n; ++c)
+                if (heap[c].before(heap[least])) least = c;
+            if (least == k) return;
+            const Entry t = heap[k];
+            heap[k] = heap[least], heap[least] = t, k = least;
+        }
+    }
+    void order() {
+        for (size_t k = heap.size() / 2; k-- > 0;) down(k);
+    }
+    uint32_t pop(const Vec<uint32_t>& load, const Vec<uint8_t>& state) {
+        while (!heap.empty()) {
+            Entry& top = heap[0];
+            const uint32_t v = top.v;
+            if (!state[v] && top.load == load[v]) return v;
+            if (state[v]) top = heap.back(), heap.pop();
+            else top.load = load[v];
+            down(0);
+        }
+        return kNoV;
     }
 };
 
@@ -183,16 +230,18 @@ struct Graph {
             for (uint32_t a = off[v]; a < off[v + 1]; ++a) load[v] += blocks(N.size_of(v), N.size_of(adj[a]));
             state[v] = load[v] < places(v);
         }
-        for (uint32_t v = nv; v-- > 0;)
+        Blocked blocked;
+        for (uint32_t v = nv; v-- > 0;) {
             if (state[v] == 1) low.push(v);
+            else if (!state[v] && !blocked.heap.push({cost[v], load[v], v})) return kNoMem;
+        }
+        blocked.order();
         for (; left; --left) {
             uint32_t pick = none;
             if (!low.empty()) {
                 pick = low.back(), low.pop();
-            } else { // blocked: the register that is cheapest to spill for the room it frees, coloured if possible
-                uint64_t pc = 0, pl = 1;
-                for (uint32_t v = 0; v < nv; ++v)
-                    if (!state[v] && (pick == none || uint64_t{cost[v]} * pl < pc * load[v])) pick = v, pc = cost[v], pl = load[v];
+            } else { // coloured if possible, else spilled
+                pick = blocked.pop(load, state);
             }
             state[pick] = 2;
             stack.push(pick);
@@ -243,22 +292,31 @@ const char* liveness(const Vec<VInst>& code, const Nodes& N, Liveness& L) {
             N.defs(code[ip], [&](uint32_t x) { bset(d, x); });
         }
     }
+    // Edges into each block; a block is looked at again when what it passes values to has changed
+    Vec<uint32_t> head, next;
+    Vec<uint8_t> todo;
+    if (!head.resize(nb) || !next.resize(L.edges.size()) || !todo.resize(nb)) return "out of memory";
+    for (size_t b = 0; b < nb; ++b) head[b] = kNoV, todo[b] = 1;
+    for (uint32_t e = 0; e < L.edges.size(); ++e) next[e] = head[L.edges[e].to], head[L.edges[e].to] = e;
     const size_t W = use.words;
-    for (bool changed = true; changed;) {
-        changed = false;
+    for (bool again = true; again;) {
+        again = false;
         for (size_t b = nb; b-- > 0;) {
-            uint32_t* o = L.out.row(b);
-            for (const CfgEdge& e : L.edges) {
-                if (e.from != b) continue;
-                const uint32_t* i = L.in.row(e.to);
-                for (size_t w = 0; w < W; ++w) o[w] |= i[w];
-            }
+            if (!todo[b]) continue;
+            todo[b] = 0;
             uint32_t* in = L.in.row(b);
-            const uint32_t *u = use.row(b), *d = def.row(b);
+            const uint32_t *u = use.row(b), *d = def.row(b), *o = L.out.row(b);
+            bool changed = false;
             for (size_t w = 0; w < W; ++w) {
                 const uint32_t x = u[w] | (o[w] & ~d[w]);
                 changed |= x != in[w];
                 in[w] = x;
+            }
+            for (uint32_t e = changed ? head[b] : kNoV; e != kNoV; e = next[e]) {
+                const uint32_t from = L.edges[e].from;
+                uint32_t* to = L.out.row(from);
+                for (size_t w = 0; w < W; ++w) to[w] |= in[w];
+                todo[from] = 1, again |= from >= b;
             }
         }
     }
@@ -310,9 +368,19 @@ const char* allocate(Vec<VInst>& code, const Vec<VReg>& regs, uint32_t payload, 
     if (!live.init(N.units) || !G.cost.resize(N.nv)) return "out of memory";
     Spans span;
     if (!span.init(code, N, L)) return kNoMem;
-    bool wide = false;
+    bool wide = false, packed = false;
+    constexpr uint8_t kMixed = 0xff; // written with different lanes()
+    Vec<uint8_t> place, written;     // lanes() of each register, which have one
+    if (!place.resize(N.base.size()) || !written.resize(N.base.size())) return kNoMem;
+    for (const VInst& v : code) {
+        if (v.vd == kNoV || v.i.nomask) continue;
+        const uint8_t at = lanes(v.i);
+        place[v.vd] = written[v.vd] && place[v.vd] != at ? kMixed : at;
+        written[v.vd] = 1, packed |= at != 0;
+    }
     for (const VReg& r : regs) wide |= r.kind == RegKind::kValue && r.size > 1;
     auto message = [&](uint32_t x) { return x < N.nv && regs[x].kind != RegKind::kValue; };
+    auto apart = [&](uint32_t x, uint32_t y) { return place[x] != place[y] || place[x] == kMixed; };
     uint32_t weight = 1;
     for (const VInst& v : code) {
         if (v.i.op == Op::kDo && weight < 1u << 15) weight <<= 3;
@@ -336,11 +404,12 @@ const char* allocate(Vec<VInst>& code, const Vec<VReg>& regs, uint32_t payload, 
                 };
                 for (const uint32_t u : live.list) conflict(u);
                 // NoMask writes reach the disabled channels of values that span this block, and so do 16 channel messages:
-                // their channels are not where a value in the same registers has them.
-                if (v.i.nomask || wide)
+                // their channels are not where a value in the same registers has them. The same holds for doubles and dwords.
+                if (v.i.nomask || wide || packed)
                     for (const uint32_t x : span.over)
-                        if (x != v.vd && N.in_mrf(x) == N.in_mrf(v.vd) && (v.i.nomask || message(v.vd) || message(x))) E.add(v.vd, x);
-                if (v.i.exec > 8 || is_send(v.i.op))
+                        if (x != v.vd && N.in_mrf(x) == N.in_mrf(v.vd) &&
+                            (v.i.nomask || (wide && (message(v.vd) || message(x))) || apart(v.vd, x))) E.add(v.vd, x);
+                if (v.i.exec > 8 || is_send(v.i.op) || pitch(v.i.dst) * v.i.exec > 32)
                     for (uint32_t s = 0; s < 3; ++s)
                         if (halves_overlap(v, s, N)) N.src(v, s, conflict);
                 if (!def_reads(v)) N.defs(v, [&](uint32_t u) { live.remove(u); });

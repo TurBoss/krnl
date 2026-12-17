@@ -431,7 +431,7 @@ bool Tool::command(const char* text) {
 
 // As the shell looks for programs
 bool find_program(const char* name, usr::Vec<char>& path) {
-    static constexpr const char* kDirs[] = {"", "/ext2/bin/", "/fs/bin/", "/boot/"};
+    static constexpr const char* kDirs[] = {"", "/ext2/bin/", "/boot/"};
     const bool has_dir = strchr(name, '/') != nullptr;
     for (size_t i = has_dir ? 0 : 1; i < (has_dir ? 1u : sizeof(kDirs) / sizeof(kDirs[0])); ++i) {
         path.clear();

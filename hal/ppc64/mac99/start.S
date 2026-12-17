@@ -2,6 +2,8 @@
 /* Copyright (C) 2026 René Rebe <rene@exactco.de> */
 /* SPDX-License-Identifier: GPL-2.0-only */
 
+#include "../../common/ppc_bootargs.S"
+
 .section .text.boot, "ax"
 .global _start
 
@@ -10,6 +12,8 @@
  *   r5 = Open Firmware client interface entry
  */
 _start:
+    OF_BOOTARGS
+
     /* Enter clean 64-bit Real Mode: MSR.SF = 1 (bit 63), MSR.ME = 1 (0x1000), EE=IR=DR=IP=0 */
     li      %r3, 1
     sldi    %r3, %r3, 63

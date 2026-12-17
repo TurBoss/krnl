@@ -519,7 +519,8 @@ struct GlFbView {
     uint32_t rows;   // of the framebuffer itself; height covers the highest attachment in top-down ones
     GLenum   color_base;                         // GL_NONE without colour buffer
     bool     depth, stencil, zs_24s8;            // zs_24s8: the depth buffer has stencil bits
-    abi::PipeFmt zs_fmt;
+    abi::PipeFmt zs_fmt, s_fmt;
+    bool     zs_apart;                           // depth in zs_at, stencil in s_at; otherwise both are the same
     abi::PipeFmt color_fmt;                      // of the first colour buffer
     bool     any_srgb;                           // a colour buffer is sRGB encoded
     bool     any_float;                          // a colour buffer has floating-point components
@@ -527,7 +528,7 @@ struct GlFbView {
     bool     any_wide;                           // fmt_wide holds for a colour buffer
     bool     any_int;                            // a colour buffer has integer components
     uint32_t colors[kMaxDrawBuffers];            // draw: colour buffer of each draw buffer, 0 for none
-    GlImagePlace color_at[kMaxDrawBuffers], zs_at;
+    GlImagePlace color_at[kMaxDrawBuffers], zs_at, s_at;
     GLenum   bases[kMaxDrawBuffers];
     abi::PipeFmt fmts[kMaxDrawBuffers];
     uint32_t ncolors;                            // draw buffers up to the last one with a colour buffer
@@ -1101,6 +1102,8 @@ void array_element(GLint i); // glArrayElement without GL_PRIMITIVE_RESTART
 inline bool restart_ok() { return has_glsl(ctx()); } // GL_PRIMITIVE_RESTART
 bool es3_ok();   // GL_ARB_ES3_compatibility
 bool es31_ok();  // GL_ARB_ES3_1_compatibility
+bool spirv_ok(); // GL_ARB_gl_spirv
+const char* spirv_extension_name(uint32_t i); // nullptr after the last
 bool stats_ok(); // GL_ARB_pipeline_statistics_query
 // Buffer textures (gl_texbuf.cc)
 constexpr GLintptr kTexBufferAlign = 16;
@@ -1639,6 +1642,8 @@ inline abi::PipeFmt window_zs_fmt(const GlContext& g) {
 }
 inline abi::PipeFmt active_zs_fmt(const GlContext& g) { return g.bound_fbo ? g.dfb.zs_fmt : window_zs_fmt(g); }
 inline abi::PipeFmt read_zs_fmt(const GlContext& g) { return g.read_fbo ? g.rfb.zs_fmt : window_zs_fmt(g); }
+inline abi::PipeFmt active_stencil_fmt(const GlContext& g) { return g.bound_fbo ? g.dfb.s_fmt : window_zs_fmt(g); }
+inline abi::PipeFmt read_stencil_fmt(const GlContext& g) { return g.read_fbo ? g.rfb.s_fmt : window_zs_fmt(g); }
 // Colour clamping (GL 3.0 sections 2.14.6, 3.8, 4.3.2): GL_FIXED_ONLY clamps while all colour buffers are fixed point
 inline bool draw_int(const GlContext& g) { return g.bound_fbo && g.dfb.any_int; }
 inline bool draw_float(const GlContext& g) { return g.bound_fbo && g.dfb.any_float; }
@@ -1846,6 +1851,17 @@ constexpr uint32_t kArrPackedFloat = 1u << 30;
 inline bool attr_packed(GLenum t) { return t == GL_INT_2_10_10_10_REV || t == GL_UNSIGNED_INT_2_10_10_10_REV; }
 inline bool attr_word(GLenum t) { return attr_packed(t) || t == GL_UNSIGNED_INT_10F_11F_11F_REV; }
 float packed_comp(uint32_t v, GLenum type, uint32_t c, bool norm);
+// Signed normalized integers of `bits` bits as floats and back: OpenGL 4.2 replaced the rule without an exact zero
+inline double from_snorm(double c, uint32_t bits) {
+    const double max = static_cast<double>((uint64_t{1} << (bits - 1u)) - 1u);
+    if (ctx().version < 42u) return (2.0 * c + 1.0) / (2.0 * max + 1.0);
+    return c < -max ? -1.0 : c / max;
+}
+inline GLint to_snorm32(double f) {
+    double v = ctx().version < 42u ? (4294967295.0 * f - 1.0) / 2.0 : 2147483647.0 * (f < -1.0 ? -1.0 : f);
+    v = v < 0.0 ? v - 0.5 : v + 0.5;
+    return static_cast<GLint>(v > 2147483647.0 ? 2147483647.0 : v < -2147483648.0 ? -2147483648.0 : v);
+}
 bool array_args(uint32_t types, GLint min_size, GLint max_size, bool bgra, GLint size, GLenum type, GLsizei stride, const void* ptr);
 void buffer_free(uint32_t id);
 void buffer_unmap(uint32_t id, GlBuffer& b);
@@ -1996,6 +2012,7 @@ uint32_t gem_new(uint32_t w, uint32_t h, abi::PipeFmt fmt, uint32_t samples = 0)
 void gem_free(uint32_t& h);
 GlImagePlace fb_color_place(const GlContext& g); // of the read buffers
 GlImagePlace fb_zs_place(const GlContext& g);
+GlImagePlace fb_stencil_place(const GlContext& g);
 void fb_tex_moved(const GlTexture& t); // its pipe storage was replaced
 bool fb_read_alpha(const GlContext& g);
 void tex_resolve(GlTexture& t);
@@ -2133,7 +2150,7 @@ void glsl_init_image(uint32_t image, bool zs, uint32_t alpha); // initial conten
 // Sets the components in mask of a colour target to those of (0, 0, 0, 1) within the rectangle r
 void glsl_fill_components(const GlImagePlace& at, abi::PipeFmt fmt, const uint32_t r[4], uint32_t mask);
 // Rows of stored texels that reach the client without pixel transfer operations or conversion of each component
-enum class PxRow : uint8_t { kNone, kBytes, kFloats, kHalves, kHalfFloats }; // kHalfFloats: stored halves to GL_FLOAT
+enum class PxRow : uint8_t { kNone, kBytes, kRed, kFloats, kHalves, kHalfFloats }; // kRed: the bytes of red, or red and green; kHalfFloats: stored halves to GL_FLOAT
 PxRow px_row_kind(abi::PipeFmt fmt, GLenum base, GLenum format, GLenum type);
 void px_row(PxRow kind, uint8_t* d, const uint32_t* s, uint32_t n, GLenum format, bool has_alpha);
 void glsl_clear_color(uint32_t i, const uint32_t v[4]); // draw buffer i to values of its type, float unless integer

@@ -13,8 +13,6 @@ extern const uint8_t g_mod_cons_srv_start[];
 extern const uint8_t g_mod_cons_srv_end[];
 extern const uint8_t g_mod_blk_srv_start[];
 extern const uint8_t g_mod_blk_srv_end[];
-extern const uint8_t g_mod_fs_srv_start[];
-extern const uint8_t g_mod_fs_srv_end[];
 extern const uint8_t g_mod_net_srv_start[];
 extern const uint8_t g_mod_net_srv_end[];
 extern const uint8_t g_mod_tmpfs_srv_start[];
@@ -116,6 +114,8 @@ extern const uint8_t g_mod_acpi_srv_start[];
 extern const uint8_t g_mod_acpi_srv_end[];
 extern const uint8_t g_mod_acpi_button_drv_start[];
 extern const uint8_t g_mod_acpi_button_drv_end[];
+extern const uint8_t g_mod_acpi_battery_drv_start[];
+extern const uint8_t g_mod_acpi_battery_drv_end[];
 extern const uint8_t g_mod_cpu_power_drv_start[];
 extern const uint8_t g_mod_cpu_power_drv_end[];
 #endif
@@ -133,7 +133,6 @@ inline uint32_t fill_boot_modules(BootModule* mods) {
     add("init",      g_mod_init_start,      g_mod_init_end);
     add("cons-srv",  g_mod_cons_srv_start,  g_mod_cons_srv_end);
     add("blk-srv",   g_mod_blk_srv_start,   g_mod_blk_srv_end);
-    add("fs-srv",    g_mod_fs_srv_start,    g_mod_fs_srv_end);
     add("net-srv",   g_mod_net_srv_start,   g_mod_net_srv_end);
     add("tmpfs-srv", g_mod_tmpfs_srv_start, g_mod_tmpfs_srv_end);
     add("usb-srv", g_mod_usb_srv_start, g_mod_usb_srv_end);
@@ -185,6 +184,7 @@ inline uint32_t fill_boot_modules(BootModule* mods) {
     add("amd-temp-drv", g_mod_amd_temp_drv_start, g_mod_amd_temp_drv_end);
     add("acpi-srv", g_mod_acpi_srv_start, g_mod_acpi_srv_end);
     add("acpi-button-drv", g_mod_acpi_button_drv_start, g_mod_acpi_button_drv_end);
+    add("acpi-battery-drv", g_mod_acpi_battery_drv_start, g_mod_acpi_battery_drv_end);
     add("cpu-power-drv", g_mod_cpu_power_drv_start, g_mod_cpu_power_drv_end);
 #endif
     return n;

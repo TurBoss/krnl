@@ -24,7 +24,7 @@ public:
     // While the caller blocks, every kHangLookUs; true when nothing moved for the limit, or the request behind fence takes too long.
     // Sleeps end early, so the clock counts.
     template <class Device> bool look(const Device& d, uint32_t base, bool render, uint32_t fence, uint32_t want) {
-        const uint64_t now = d.sys.now_us(), gone = now ? now - last_ : kHangLookUs;
+        const uint64_t now = d.sys.now_us(), gone = now && last_ ? now - last_ : kHangLookUs; // 0: no clock
         last_ = now;
         d.sys.still_working();
         return step(d, base, render, fence, want, gone);
@@ -33,14 +33,17 @@ public:
     // The same for a client that polls at its own pace; reading the clock takes longer than a poll
     template <class Device> bool poll(const Device& d, uint32_t base, bool render, uint32_t fence, uint32_t want) {
         if (skip_) return --skip_, false;
-        const uint64_t now = d.sys.now_us(), gone = now - last_;
-        if (armed_ && gone < kHangUs / 64) return skip_ = fast_ = fast_ < 15 ? fast_ * 2 + 1 : 15, false;
+        const uint64_t now = d.sys.now_us(), gone = now && last_ ? now - last_ : 0;
+        if (armed_ && (last_ || !now) && gone < kHangUs / 64) return skip_ = fast_ = fast_ < 15 ? fast_ * 2 + 1 : 15, false;
         last_ = now, fast_ = 0;
         return step(d, base, render, fence, want, gone);
     }
 
     void restart() { armed_ = false; }
     bool overtime() const { return ran_ >= kRequestUs; }
+    uint64_t ran_us() const { return ran_; }     // of the unfinished request, as far as somebody looked
+    uint32_t still_us() const { return still_; } // without progress
+    uint32_t looks() const { return looks_; }    // at this request
 
 private:
     template <class Device> bool step(const Device& d, uint32_t base, bool render, uint32_t fence, uint32_t want, uint64_t gone) {
@@ -49,7 +52,8 @@ private:
         uint32_t at[kPlaces] = {fence, d.rd(base + kActhd)};
         for (size_t i = 2; render && i < kPlaces; ++i) at[i] = d.rd(kCounter[i - 2]);
         const uint32_t units = d.rd(base + kInstdone);
-        ran_ = armed_ && fence == at_[0] ? ran_ + gone : 0; // the request behind the fence is the same since the last look
+        const bool same = armed_ && fence == at_[0];
+        ran_ = same ? ran_ + gone : 0, looks_ = same ? looks_ + 1 : 0; // the request behind the fence is the same since the last look
         if (!armed_ || __builtin_memcmp(at, at_, sizeof(at))) {
             __builtin_memcpy(at_, at, sizeof(at));
             units_ = units, still_ = 0;
@@ -69,6 +73,7 @@ private:
     uint32_t limit_;
     uint64_t last_ = 0, ran_ = 0;
     uint32_t at_[kPlaces] = {}, units_ = 0, still_ = 0;
+    uint32_t looks_ = 0;
     uint32_t skip_ = 0, fast_ = 0; // polls without a look at the clock, more of them while polls follow quickly
     bool armed_ = false;
 };

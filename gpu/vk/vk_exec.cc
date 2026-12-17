@@ -420,6 +420,14 @@ void batches_poll(VkDevice_T& d, bool wait) {
     while (n--) b.pop();
 }
 
+void fence_abandon(VkDevice_T& d, Fence* f) {
+    f->signaled = true; // nobody waits for work that does not run
+    for (Batch& b : d.batches)
+        if (b.fence == f) b.fence = nullptr;
+    for (size_t i = d.queue.head; i < d.queue.pending.size(); ++i)
+        if (d.queue.pending[i]->fence == f) d.queue.pending[i]->fence = nullptr;
+}
+
 void batches_release(VkDevice_T& d) {
     for (const Batch& b : d.batches) query_destroy(d, b.query);
     for (uint32_t q : d.batch_queries) query_destroy(d, q);
@@ -514,7 +522,10 @@ struct Exec {
     Pipeline* cpipe = nullptr;
     bool cpipe_dirty = true, cdesc_dirty = true, cpush_dirty = true;
     bool waiting = false; // for an event the host sets
-    uint8_t push[128]{};
+    struct Push {
+        uint8_t data[gpu::shader::kDrawConstVec4 * 16];
+        uint32_t draw[4]; // by DrawConst
+    } push{};
 
     template <size_t N> void emit(const uint32_t (&a)[N]) { cs_words(d, a, N); }
 
@@ -997,9 +1008,9 @@ struct Exec {
     void bind_stage(uint32_t stage, const StageProgram& prog, bool dirty) {
         const gpu::shader::SpirvReflection& r = prog.refl;
         if (!prog.id) return;
-        if (r.push_constant_size) {
-            const uint32_t a[3] = {stage, 0, sizeof(push)};
-            cs_data(d, GpuCmdOp::kPipeSetConstants, a, 3, push, sizeof(push));
+        if (r.push_constant_size || r.draw_consts) {
+            const uint32_t a[3] = {stage, 0, r.draw_consts ? static_cast<uint32_t>(sizeof(push)) : static_cast<uint32_t>(sizeof(push.data))};
+            cs_data(d, GpuCmdOp::kPipeSetConstants, a, 3, &push, a[2]);
         }
         if (!dirty) return;
         Vec<uint32_t> sizes; // OpArrayLength ranges in the hidden sizes cbuf
@@ -1118,10 +1129,10 @@ struct Exec {
             VkSamplerCreateInfo sc{};
             if (s) sc = s->ci;
             else sc.maxLod = 1000.0f;
-            float border[4] = {0, 0, 0, 0};
-            if (sc.borderColor == VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK || sc.borderColor == VK_BORDER_COLOR_INT_OPAQUE_BLACK) border[3] = 1;
-            if (sc.borderColor == VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE || sc.borderColor == VK_BORDER_COLOR_INT_OPAQUE_WHITE)
-                border[0] = border[1] = border[2] = border[3] = 1;
+            const bool ints = sc.borderColor == VK_BORDER_COLOR_INT_OPAQUE_BLACK || sc.borderColor == VK_BORDER_COLOR_INT_OPAQUE_WHITE;
+            const bool white = sc.borderColor == VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE || sc.borderColor == VK_BORDER_COLOR_INT_OPAQUE_WHITE;
+            const uint32_t one = ints ? 1u : f32_bits(1.0f), rgb = white ? one : 0u;
+            const uint32_t alpha = white || sc.borderColor == VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK || sc.borderColor == VK_BORDER_COLOR_INT_OPAQUE_BLACK ? one : 0u;
             const uint32_t sw[19] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetSampler, 19), stage, t.unit,
                                      static_cast<uint32_t>(sc.addressModeU), static_cast<uint32_t>(sc.addressModeV),
                                      static_cast<uint32_t>(sc.addressModeW), sc.minFilter == VK_FILTER_LINEAR ? 1u : 0u,
@@ -1130,14 +1141,16 @@ struct Exec {
                                      f32_bits(sc.minLod), f32_bits(sc.maxLod),
                                      sc.anisotropyEnable ? static_cast<uint32_t>(sc.maxAnisotropy) : 1u,
                                      sc.compareEnable ? static_cast<uint32_t>(sc.compareOp) & 7u : abi::kPipeNone,
-                                     f32_bits(border[0]), f32_bits(border[1]), f32_bits(border[2]), f32_bits(border[3]),
+                                     rgb, rgb, rgb, alpha,
                                      sc.unnormalizedCoordinates ? abi::kPipeSamplerUnnormalized : 0u};
             emit(sw);
         }
     }
 
-    bool prepare_draw(bool indexed) {
+    bool prepare_draw(bool indexed, uint32_t first_instance) {
         if (!pipe || !pipe->prim_ok) return false;
+        uint32_t& known = push.draw[gpu::shader::kDrawFirstInstance];
+        if (known != first_instance) known = first_instance, push_dirty |= pipe->vs.refl.draw_consts != 0;
         if (pipe_dirty) emit_pipeline();
         if (rs_dirty) emit_raster();
         if (ds_dirty) emit_ds();
@@ -1240,14 +1253,14 @@ struct Exec {
     }
 
     void draw(uint32_t count, uint32_t inst, uint32_t first, uint32_t first_inst) {
-        if (!count || !inst || !prepare_draw(false)) return;
+        if (!count || !inst || !prepare_draw(false, first_inst)) return;
         const uint32_t w[6] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeDraw, 6), static_cast<uint32_t>(pipe->prim), first, count, inst, first_inst};
         emit(w);
         draw_written();
     }
 
     void draw_indexed(uint32_t count, uint32_t inst, uint32_t first, int32_t vo, uint32_t first_inst) {
-        if (!count || !inst || !prepare_draw(true)) return;
+        if (!count || !inst || !prepare_draw(true, first_inst)) return;
         const uint32_t w[7] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeDrawIndexed, 7), static_cast<uint32_t>(pipe->prim), first, count,
                                static_cast<uint32_t>(vo), inst, first_inst};
         emit(w);
@@ -1593,8 +1606,8 @@ void Exec::op(const Hdr& h, const void* a) {
         }
         case Op::kPushConstants: {
             const CPush& c = *static_cast<const CPush*>(a);
-            if (c.offset < sizeof(push))
-                __builtin_memcpy(push + c.offset, trailing(a, sizeof(c)), c.offset + c.size > sizeof(push) ? sizeof(push) - c.offset : c.size);
+            if (c.offset < sizeof(push.data))
+                __builtin_memcpy(push.data + c.offset, trailing(a, sizeof(c)), c.offset + c.size > sizeof(push.data) ? sizeof(push.data) - c.offset : c.size);
             push_dirty = cpush_dirty = true;
             break;
         }
@@ -1815,7 +1828,9 @@ VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit(VkQueue queue, uint32_t n, const Vk
         if (!n) break;
     }
     queue_pump(*queue);
-    return device_status(d, errors);
+    const VkResult r = device_status(d, errors);
+    if (r != VK_SUCCESS && fence) fence_abandon(d, VKO(Fence, fence)); // the application may destroy it now
+    return r;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pi) {

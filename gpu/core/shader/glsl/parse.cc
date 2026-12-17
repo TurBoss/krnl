@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "core/shader/glsl/internal.h"
+#include "common/lock.h"
 
 namespace gpu::shader::glsl {
 namespace {
@@ -1021,8 +1022,9 @@ uint32_t Parser::user_call(uint32_t name, Vec<uint32_t>& args, const Token& at) 
             if (!lvalue(args[i], true, "out parameter")) return err_node(at);
             if (ps.qual == Qual::kOut) unread.push(args[i]);
         } else {
-            // Access rights and ordering of an image cannot be dropped, restrict can (GL_ARB_shader_image_load_store)
-            if (ps.type.base == Base::kImage && (mem_flags(args[i]) & ~ps.mem & ~kMemRestrict)) {
+            // Memory qualifiers of an image cannot be dropped; restrict can from GLSL 4.50 (bug 12664) and in GLSL ES 3.20
+            const uint8_t droppable = sh.es3 || sh.version >= 450 ? kMemRestrict : 0;
+            if (ps.type.base == Base::kImage && (mem_flags(args[i]) & ~ps.mem & ~droppable)) {
                 error_n(args[i], "image argument has memory qualifiers the parameter does not have");
                 return err_node(at);
             }
@@ -1826,7 +1828,7 @@ bool Parser::parse_quals(Quals& q) {
         }
         const uint16_t interp = is(T::kFlat) ? kSymFlat : is(T::kSmooth) ? kSymSmooth : is(T::kNoPerspective) ? kSymNoPersp : 0;
         // GL_EXT_gpu_shader4 also takes a global 'out' for fragment shader outputs (Mesa ast_to_hir.cpp)
-        const bool io = (v130() && (is(T::kIn) || is(T::kOut) || is(T::kInout))) || ((is(T::kIn) || is(T::kOut)) && (t.flags & kTokIo) && global()) ||
+        const bool io = (v130() && (is(T::kIn) || is(T::kOut) || is(T::kInout))) || ((is(T::kIn) || is(T::kOut)) && ((t.flags & kTokIo) || sh.stage == Stage::kTessCtrl || sh.stage == Stage::kTessEval) && global()) ||
                         (fs && ext[kExtGpuShader4] && is(T::kOut) && global());
         const bool storage = io || is(T::kConst) || is(T::kAttribute) || is(T::kUniform) || is(T::kVarying) || is(T::kBuffer) || is(T::kShared);
         const uint8_t prec = any_order() ? prec_qual(t.kind) : 0;
@@ -2428,6 +2430,13 @@ void Parser::io_block(const Quals& q) {
     if (mem.empty()) error(nm, "interface block must have at least one member");
     if (q.loc == kNone && with_loc && without) error(nm, "either all or none of the members need a location in a block without one");
     if (q.component != kNone) error(q.at, "layout(component) does not apply to blocks");
+    // GL_ARB_enhanced_layouts: the offset of an aggregate containing a double is a multiple of 8
+    if (q.xfb_offset != kNone && q.xfb_offset % 8)
+        for (const Symbol& s : mem)
+            if (has_base(sh, s.type, Base::kDouble)) {
+                error(q.at, "layout(xfb_offset) of a block with doubles must be a multiple of 8");
+                break;
+            }
     IoBlock b;
     b.name = nm.val, b.qual = q.q, b.count = static_cast<uint32_t>(mem.size());
     Token inst = nm;
@@ -3841,12 +3850,13 @@ bool image_format(uint32_t gl_enum) {
     return false;
 }
 
-static bool compile_all(Stage stage, const char* const* src, const size_t* len, uint32_t n, const Options& opt, Shader& out) {
+// Preprocesses the n units into out: tokens of each unit from starts[u], the extensions all of them enable; false after an
+// error, which is in the log
+static bool preprocess_all(Stage stage, const char* const* src, const size_t* len, uint32_t n, const Options& opt, Shader& out,
+                           Vec<Token>& toks, Vec<size_t>& starts, Vec<uint32_t>& ext) {
     out.stage = stage, out.opt = opt, out.es = opt.es;
     // Each unit is preprocessed on its own; the token streams follow each other, every one ending in EOF
-    Vec<Token> toks;
-    Vec<size_t> starts;
-    Vec<uint32_t> ext, uext;
+    Vec<uint32_t> uext;
     uint16_t version = 0;
     bool ok = true;
     bool compat = false;
@@ -3855,7 +3865,7 @@ static bool compile_all(Stage stage, const char* const* src, const size_t* len, 
         out.version = opt.es ? 100 : 110, out.es = opt.es, out.es3 = 0;
         out.opt.compat = opt.compat;
         Vec<Token> ut;
-        ok = preprocess(out, src[u], len[u], ut, uext) && starts.push(toks.size()) && toks.append(ut.data(), ut.size());
+        ok = preprocess(out, src[u], len[u], ut, uext, toks) && starts.push(toks.size()) && toks.append(ut.data(), ut.size());
         if (!ok) break;
         const uint32_t lang = out.es ? 100 : out.es3;
         if (u && lang != es) {
@@ -3884,31 +3894,221 @@ static bool compile_all(Stage stage, const char* const* src, const size_t* len, 
         log_str(out.log, "error: tessellation shaders require GLSL 4.00 or '#extension GL_ARB_tessellation_shader'\n");
         return false;
     }
-    Str pre;
-    prelude_text(out, ext.size() > kExtGpuShader4 && ext[kExtGpuShader4], pre);
-    Vec<Token> ptoks;
-    if (!tokenize_plain(out, pre.v.data(), pre.v.size(), ptoks)) {
-        log_str(out.log, "internal error: built-in declarations failed to tokenize\n");
-        return false;
+    return true;
+}
+
+namespace {
+
+// ---- Built-in declarations, parsed once per key and copied into each compile ----
+// The key is what prelude_text() and the parser of the declarations read: stage, version, profile, Options and the enabled
+// extensions. The user's source reaches neither: it is preprocessed again into the copy, so its names follow the built-in ones.
+
+// The state the declarations leave: the vectors (dst, src) pairwise, then the plain fields
+constexpr uint32_t kStateVecs = 17;
+template <class D, class S, class F> void state_vecs(D& d, Vec<Ent>& de, Vec<uint32_t>& dm, const S& s, const Vec<Ent>& se, const Vec<uint32_t>& sm, F&& f) {
+    f(d.names.pool, s.names.pool), f(d.names.off, s.names.off), f(d.names.hash, s.names.hash);
+    f(d.structs, s.structs), f(d.members, s.members), f(d.syms, s.syms), f(d.nodes, s.nodes), f(d.fns, s.fns), f(d.edges, s.edges);
+    f(d.blocks, s.blocks), f(d.io_blocks, s.io_blocks), f(d.lists, s.lists), f(d.consts, s.consts), f(d.globals, s.globals), f(d.inits, s.inits);
+    f(de, se), f(dm, sm);
+}
+void state_fields(const Shader& s, Shader& d) {
+    d.flags = s.flags, d.main = s.main, d.gs_has_in = s.gs_has_in, d.gs_has_out = s.gs_has_out, d.gs_in = s.gs_in, d.gs_out = s.gs_out;
+    d.gs_max_vertices = s.gs_max_vertices, d.gs_invocations = s.gs_invocations, d.blend_support = s.blend_support;
+    d.patch_vertices = s.patch_vertices, d.tess_set = s.tess_set, d.domain = s.domain, d.spacing = s.spacing, d.ccw = s.ccw, d.point_mode = s.point_mode;
+    for (uint32_t i = 0; i < 3; ++i) d.local_size[i] = s.local_size[i];
+    for (uint32_t i = 0; i < kMaxCaptureBuffers; ++i) d.xfb_stride[i] = s.xfb_stride[i];
+    for (uint32_t i = 0; i < 2; ++i) d.per_vertex[i] = s.per_vertex[i], d.per_vertex_bare[i] = s.per_vertex_bare[i];
+    d.prelude_syms = s.prelude_syms;
+}
+// Fields of an aggregate, array elements one by one: a field added to Shader has to be placed above or among the key fields
+struct AnyField {
+    template <class T> operator T() const;
+};
+template <class T, class... A> consteval uint32_t field_count(A... a) {
+    if constexpr (requires { T{a..., AnyField{}}; }) return field_count<T>(a..., AnyField{});
+    else return sizeof...(A);
+}
+// ir, uni_vec4s, sbuf_size, image_size, tex_samples and xfb are set only by compile_spirv(), so the copy keeps their defaults
+static_assert(field_count<Shader>() == 54, "Shader changed: copy the new field in state_vecs() or state_fields(), or key on it");
+
+struct Prelude {
+    Stage stage = Stage::kVertex;
+    bool es = false;
+    uint16_t version = 0, es3 = 0;
+    Options opt;
+    Vec<uint32_t> ext;
+    Shader sh;
+    Vec<Ent> ents;
+    Vec<uint32_t> marks;
+    uint32_t used = 0; // stamp of the last copy
+    size_t bytes = 0;
+};
+
+// More keys than this only come from contexts with many different Options; the one copied longest ago goes
+constexpr uint32_t kMaxPreludes = 32;
+constinit Vec<Prelude*> preludes;
+constinit usr::Lock prelude_lock;
+constinit uint32_t prelude_clock = 0, prelude_hits = 0, prelude_misses = 0;
+
+Prelude* prelude_find(const Shader& k, const Vec<uint32_t>& ext) {
+    for (Prelude* p : preludes) {
+        bool same = p->stage == k.stage && p->es == k.es && p->version == k.version && p->es3 == k.es3 && p->opt == k.opt && p->ext.size() == ext.size();
+        for (size_t i = 0; same && i < ext.size(); ++i) same = p->ext[i] == ext[i];
+        if (same) return p;
     }
-    Parser bp(out, ptoks, ext);
-    bp.push_scope();
-    bp.precf.back() = 1;
-    bp.run(true);
-    if (bp.failed) {
-        log_str(out.log, "internal error: built-in declarations failed to parse\n");
-        return false;
+    return nullptr;
+}
+
+void prelude_free(Prelude* p) {
+    p->~Prelude();
+    usr::free(p);
+}
+
+// Copies the state of k's key into d, ents and marks; false without one. d is reserved first in the session, then filled
+// under the lock without allocating.
+bool prelude_get(const Shader& k, const Vec<uint32_t>& ext, Shader& d, Vec<Ent>& ents, Vec<uint32_t>& marks) {
+    size_t sizes[kStateVecs];
+    bool found = false;
+    usr::Session::outside([&] {
+        usr::Guard g(prelude_lock);
+        const Prelude* p = prelude_find(k, ext);
+        if (!p) return void(++prelude_misses);
+        uint32_t i = 0;
+        state_vecs(d, ents, marks, p->sh, p->ents, p->marks, [&](auto&, const auto& s) { sizes[i++] = s.size(); });
+        found = true;
+    });
+    if (!found) return false;
+    uint32_t i = 0;
+    state_vecs(d, ents, marks, d, ents, marks, [&](auto& x, const auto&) { x.reserve(sizes[i++]); });
+    bool copied = false;
+    usr::Session::outside([&] {
+        usr::Guard g(prelude_lock);
+        Prelude* p = prelude_find(k, ext);
+        if (!p) return;
+        uint32_t j = 0;
+        bool fits = true;
+        state_vecs(d, ents, marks, p->sh, p->ents, p->marks, [&](auto&, const auto& s) { fits &= s.size() == sizes[j++]; });
+        if (!fits) return;
+        state_vecs(d, ents, marks, p->sh, p->ents, p->marks, [](auto& x, const auto& s) { x.copy_from(s); });
+        state_fields(p->sh, d);
+        p->used = ++prelude_clock, ++prelude_hits, copied = true;
+    });
+    return copied;
+}
+
+// Publishes the state s, e, m of k's key; without memory for all of it the compile gives up
+void prelude_put(const Shader& k, const Vec<uint32_t>& ext, const Shader& s, const Vec<Ent>& e, const Vec<uint32_t>& m) {
+    bool oom = false;
+    usr::Session::outside([&] {
+        Prelude* p = static_cast<Prelude*>(usr::malloc(sizeof(Prelude)));
+        if (!p) return void(oom = true);
+        new (p) Prelude;
+        p->stage = k.stage, p->es = k.es, p->version = k.version, p->es3 = k.es3, p->opt = k.opt;
+        bool ok = p->ext.copy_from(ext);
+        state_vecs(p->sh, p->ents, p->marks, s, e, m, [&](auto& x, const auto& y) {
+            ok &= x.copy_from(y);
+            p->bytes += y.size() * sizeof(y[0]);
+        });
+        state_fields(s, p->sh);
+        usr::Guard g(prelude_lock);
+        if (!ok || prelude_find(k, ext) || (preludes.size() < kMaxPreludes && !preludes.reserve(preludes.size() + 1))) {
+            oom = !ok || !prelude_find(k, ext);
+            return prelude_free(p);
+        }
+        if (preludes.size() >= kMaxPreludes) {
+            uint32_t old = 0;
+            for (uint32_t i = 1; i < preludes.size(); ++i)
+                if (preludes[i]->used < preludes[old]->used) old = i;
+            prelude_free(preludes[old]);
+            preludes[old] = preludes.back(), preludes.pop();
+        }
+        p->used = ++prelude_clock;
+        preludes.push(p);
+    });
+    if (oom) usr::Session::give_up();
+}
+
+} // namespace
+
+PreludeStats prelude_stats() {
+    PreludeStats st;
+    usr::Session::outside([&] {
+        usr::Guard g(prelude_lock);
+        st.count = static_cast<uint32_t>(preludes.size()), st.hits = prelude_hits, st.misses = prelude_misses;
+        for (const Prelude* p : preludes) st.bytes += p->bytes;
+    });
+    pp_stats(st.pp_count, st.pp_bytes);
+    return st;
+}
+
+static bool compile_all(Stage stage, const char* const* src, const size_t* len, uint32_t n, const Options& opt, Shader& out) {
+    Vec<Token> toks;
+    Vec<size_t> starts;
+    Vec<uint32_t> ext;
+    Vec<Ent> ents;
+    Vec<uint32_t> marks;
+    Vec<char> pre_log; // of declarations parsed here that warned: after the user's preprocessor messages, not cached
+    {
+        Shader k; // the key: what preprocessing finds
+        if (!preprocess_all(stage, src, len, n, opt, k, toks, starts, ext)) return out = static_cast<Shader&&>(k), false;
+        if (!prelude_get(k, ext, out, ents, marks)) {
+            Shader pre;
+            pre.stage = stage, pre.opt = k.opt, pre.es = k.es, pre.version = k.version, pre.es3 = k.es3;
+            Str text;
+            prelude_text(pre, ext.size() > kExtGpuShader4 && ext[kExtGpuShader4], text);
+            Vec<Token> ptoks;
+            if (!tokenize_plain(pre, text.v.data(), text.v.size(), ptoks)) {
+                out = static_cast<Shader&&>(k);
+                if (!pre.log.empty()) log_str(out.log, pre.log.data());
+                log_str(out.log, "internal error: built-in declarations failed to tokenize\n");
+                return false;
+            }
+            Parser bp(pre, ptoks, ext);
+            bp.push_scope();
+            bp.precf.back() = 1;
+            bp.run(true);
+            if (bp.failed) {
+                out = static_cast<Shader&&>(k);
+                if (!pre.log.empty()) log_str(out.log, pre.log.data());
+                log_str(out.log, "internal error: built-in declarations failed to parse\n");
+                return false;
+            }
+            pre.prelude_syms = static_cast<uint32_t>(pre.syms.size());
+            for (uint32_t i = 0; i < pre.prelude_syms; ++i) {
+                Symbol& s = pre.syms[i];
+                bool ro = false;
+                uint32_t loc = kNone;
+                s.bi = builtin_var(pre, pre.names.str(s.name), loc, ro);
+                s.loc = loc;
+                s.flags |= kSymBuiltin;
+                if (ro && s.qual != Qual::kVertOut && s.qual != Qual::kPatchOut) s.flags |= kSymReadOnly;
+            }
+            state_vecs(out, ents, marks, pre, bp.ents, bp.marks, [](auto& x, const auto& y) { x.copy_from(y); });
+            state_fields(pre, out);
+            if (pre.log.empty()) prelude_put(k, ext, pre, bp.ents, bp.marks);
+            else pre_log.copy_from(pre.log);
+        }
+        // What preprocessing set, and its tokens with the names of out: those of the declarations come first
+        out.stage = k.stage, out.es = k.es, out.version = k.version, out.es3 = k.es3, out.opt = k.opt, out.flags |= k.flags;
+        out.log.copy_from(k.log);
+        Vec<uint32_t> to;
+        to.resize(k.names.count());
+        for (uint32_t& x : to) x = kNone;
+        auto name = [&](uint32_t& id) {
+            if (to[id] == kNone) {
+                const char* s = k.names.str(id);
+                size_t l = 0;
+                while (s[l]) ++l;
+                to[id] = out.names.intern(s, l);
+            }
+            id = to[id];
+        };
+        for (Token& tk : toks) {
+            if (tk.text != kNone) name(tk.text);
+            if (val_is_name(tk)) name(tk.val);
+        }
     }
-    out.prelude_syms = static_cast<uint32_t>(out.syms.size());
-    for (uint32_t i = 0; i < out.prelude_syms; ++i) {
-        Symbol& s = out.syms[i];
-        bool ro = false;
-        uint32_t loc = kNone;
-        s.bi = builtin_var(out, out.names.str(s.name), loc, ro);
-        s.loc = loc;
-        s.flags |= kSymBuiltin;
-        if (ro && s.qual != Qual::kVertOut && s.qual != Qual::kPatchOut) s.flags |= kSymReadOnly;
-    }
+    if (!pre_log.empty()) log_str(out.log, pre_log.data());
     bool failed = false, coord_use = false, coord_decl = false, coord_ok = true, depth_ok = true;
     uint8_t coord = 0, depth = 0;
     bool depth_use = false;
@@ -3918,8 +4118,8 @@ static bool compile_all(Stage stage, const char* const* src, const size_t* len, 
         up.start = starts[u];
         up.unit_syms = static_cast<uint32_t>(out.syms.size()), up.unit_structs = static_cast<uint32_t>(out.structs.size());
         up.unit_blocks = static_cast<uint32_t>(out.blocks.size()), up.unit_io = static_cast<uint32_t>(out.io_blocks.size());
-        up.ents.copy_from(bp.ents);
-        up.marks.copy_from(bp.marks);
+        up.ents.copy_from(ents);
+        up.marks.copy_from(marks);
         up.precf.push(0);
         up.push_scope();
         up.precf.back() = !(out.es && stage == Stage::kFragment);
@@ -3978,7 +4178,7 @@ static bool compile_all(Stage stage, const char* const* src, const size_t* len, 
         failed = true;
     }
     out.flags |= (coord & 1 ? kShUpperLeft : 0u) | (coord & 2 ? kShPixelInteger : 0u);
-    ok = !failed && !out.nodes.failed() && !out.syms.failed() && !out.consts.failed() && !out.lists.failed() &&
+    bool ok = !failed && !out.nodes.failed() && !out.syms.failed() && !out.consts.failed() && !out.lists.failed() &&
          !out.fns.failed() && !out.names.pool.failed();
     if (!ok && !failed) log_str(out.log, "error: out of memory\n");
     for (uint32_t g : out.globals) {

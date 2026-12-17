@@ -85,7 +85,7 @@ Context* context(fb::FbDev* dev) {
 }
 
 void wait_idle(fb::FbDev* dev) {
-    if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
+    if (dev->hw_wait_idle && !dev->hw_lost) dev->hw_wait_idle(dev);
 }
 
 // Range of the ring for data no queued command references, aligned to a power of two; 0 when there is no VRAM for it.
@@ -147,7 +147,8 @@ bool is_bytes24(const Surf& s) { return s.info().bpp == 24; }
 uint32_t texels(const Fmt2dInfo& f, uint32_t w) { return f.bpp == 24 ? w * 3 : f.bpp == 1 ? (w + 7) / 8 : w; }
 
 bool target_ok(const fb::FbDev* dev, const Context& c, const Surf& d) {
-    if (!dev->pipe_2d_pitch || !dev->pipe_draw || !(dev->pipe_cpu_upload || dev->pipe_write) || !d.v.in_vram) return false;
+    if (dev->hw_lost || !dev->pipe_2d_pitch || !dev->pipe_draw || !(dev->pipe_cpu_upload || dev->pipe_write) || !d.v.in_vram)
+        return false;
     const uint32_t bytes = pipe::fmt_info(d.info().pipe).bytes, w = texels(d.info(), d.v.width);
     if ((!d.tiled() && (d.v.pitch % dev->pipe_2d_pitch || d.v.pitch % bytes)) || w > c.caps.max_tex_size || d.v.height > c.caps.max_tex_size)
         return false;
@@ -668,11 +669,13 @@ Surf native(const BoView& v) {
 bool is_8888(const Surf& s) { return s.info().bpp == 32 && s.info().r.bits == 8; }
 bool is_xrgb(const Surf& s) { return is_8888(s) && s.info().r.shift == 16; } // channel order of the mono hook
 
+// Not in system pages that the GPU reaches behind it: only pipe operations know those
+bool in_video_memory(const fb::FbDev* dev, const BoView& v) { return v.in_vram && (!dev->vram_bytes || v.vram < dev->vram_bytes); }
 
 // The 32-bit hooks address surfaces by VRAM offset and pixel pitch; a host GPU takes any surface with the
 // display's pitch for the front or back buffer.
 bool hook_ok(const fb::FbDev* dev, const BoView& v) {
-    return v.in_vram && !(v.pitch & 3) && (!dev->pipe_2d_host || host_only(dev, v) || v.pitch / 4 != dev->width);
+    return in_video_memory(dev, v) && !(v.pitch & 3) && (!dev->pipe_2d_host || host_only(dev, v) || v.pitch / 4 != dev->width);
 }
 
 fb::ColorSurf color_of(const Surf& s) {
@@ -684,7 +687,7 @@ fb::ColorSurf color_of(const Surf& s) {
 
 // The driver's 2D engine, for operations on a tiled surface
 bool engine_2d(fb::FbDev* dev, fb::ColorOp op, const Surf& d, const Surf* s = nullptr) {
-    if (!dev->color_2d || !d.v.in_vram || (s && !s->v.in_vram)) return false;
+    if (dev->hw_lost || !dev->color_2d || !d.v.in_vram || (s && !s->v.in_vram)) return false;
     const fb::ColorSurf dst = color_of(d), src = s ? color_of(*s) : fb::ColorSurf{};
     op.bytes = d.info().bytes(), op.dst = &dst, op.src = s ? &src : nullptr;
     return dev->color_2d(dev, op);
@@ -703,7 +706,7 @@ bool hw_fill(fb::FbDev* dev, const Surf& d, uint32_t x, uint32_t y, uint32_t w, 
     if (is_8888(d) && !(px >> 24) && dev->hw_fill_rect && hook_ok(dev, d.v) &&
         dev->hw_fill_rect(dev, static_cast<uint32_t>(d.v.vram), d.v.pitch / 4, x, y, w, h, px))
         return true;
-    if (!dev->hw_fill_area) return false;
+    if (!dev->hw_fill_area || !in_video_memory(dev, d.v)) return false;
     if (bytes == 3) // grey levels are equal bytes
         return (px & 0xff) == (px >> 8 & 0xff) && (px & 0xff) == px >> 16 &&
                dev->hw_fill_area(dev, {d.v.vram, d.v.pitch, x * 3, y}, w * 3, h, 1, px & 0xff);
@@ -724,7 +727,7 @@ bool hw_copy(fb::FbDev* dev, const Surf& d, const Surf& s, uint32_t dx, uint32_t
         dev->hw_blit_2d(dev, static_cast<uint32_t>(d.v.vram), static_cast<uint32_t>(s.v.vram), d.v.pitch / 4, dx, dy, sx,
                         sy, w, h))
         return true;
-    if (!dev->hw_copy_area) return false;
+    if (!dev->hw_copy_area || !in_video_memory(dev, d.v) || !in_video_memory(dev, s.v)) return false;
     const uint32_t k = bytes == 3 ? 3 : 1;
     return dev->hw_copy_area(dev, {d.v.vram, d.v.pitch, dx * k, dy}, {s.v.vram, s.v.pitch, sx * k, sy}, w * k, h, bytes / k);
 }

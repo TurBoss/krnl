@@ -47,7 +47,7 @@ bool sem_ok(Stage st, bool out, Sem s) {
         return s == Sem::kGeneric || s == Sem::kColor || s == Sem::kTexCoord || s == Sem::kFog || s == Sem::kPrimitiveId ||
                s == Sem::kFragCoord || s == Sem::kFrontFace || s == Sem::kPointCoord || s == Sem::kLayer ||
                s == Sem::kSampleId || s == Sem::kSamplePos || s == Sem::kSampleMask || s == Sem::kViewport ||
-               s == Sem::kCullDist || s == Sem::kHelper;
+               s == Sem::kClipDist || s == Sem::kCullDist || s == Sem::kHelper;
     return s == Sem::kColor || s == Sem::kDepth || s == Sem::kColor1 || s == Sem::kSampleMask;
 }
 
@@ -461,20 +461,10 @@ struct Lower {
     // a + (b - a) w
     uint32_t lerp(uint8_t mask, const Src& a, const Src& b, const Src& w) { return op3(Op::kMad, mask, rsrc(op2(Op::kAdd, mask, b, neg(a))), w, a); }
 
-    // Seamless cube filtering when vec4 1 .y of the unit's parameters is set, else the instruction itself: the
-    // footprint texels are fetched on unit su (the faces as 2D array layers) where the direction through their
-    // centre points, so those past a face edge come from the adjacent face (Vulkan "Cube Map Edge Handling")
-    void seamless(const Inst& i, uint16_t binding, uint8_t su) {
-        const bool sh = i.target == TexTarget::kShadowCube;
-        const uint32_t pu = i.unit * kLodqVec4sPerUnit;
-        const Src p0 = csrc(binding, pu), p1 = csrc(binding, pu + 1), p2 = csrc(binding, pu + 2);
-        auto pc = [](const Src& p, uint8_t c) { return swizzled(p, swz_rep(c)); };
-        const uint32_t res = m.temp(), c = op1(Op::kMov, kMaskAll, i.src[0]);
-        m.emit(Op::kIf, {}, pc(p1, 1));
-        uint32_t sa, ta, mv, isx;
-        const uint32_t st = cube_face(rsrc(c), sa, ta, &mv, &isx);
-        // LOD from texel space derivatives of (s, t) on the face: implicit ones by the quotient rule,
-        // ds = (dsc - (sc / ma) dma) / (2 ma), explicit ones as differences s(d + dx) - s(d) (as sw_tex)
+    // LOD of cube direction c (st, sa, ta, mv from cube_face) before sampler bias and clamps, from texel space
+    // derivatives of (s, t) on c's face: implicit ones by the quotient rule, ds = (dsc - (sc / ma) dma) / (2 ma),
+    // explicit ones as differences s(d + dx) - s(d) (as sw_tex)
+    uint32_t cube_lod(const Inst& i, uint32_t c, uint32_t st, uint32_t sa, uint32_t ta, uint32_t mv) {
         uint32_t lam;
         if (i.op == Op::kTxl) {
             lam = op1(Op::kMov, 1, x(i.src[1]));
@@ -510,12 +500,25 @@ struct Lower {
             m.emit(Op::kMul, rdst(lam, 1), rx(lam), cf(1));
             if (i.op == Op::kTxb) m.emit(Op::kAdd, rdst(lam, 1), rx(lam), x(i.src[1]));
         }
+        return lam;
+    }
+
+    // Seamless cube filtering when vec4 1 .y of the unit's parameters is set, else the instruction itself: the
+    // footprint texels are fetched on unit su (the faces as 2D array layers) where the direction through their
+    // centre points, so those past a face edge come from the adjacent face (Vulkan "Cube Map Edge Handling")
+    void seamless(const Inst& i, uint16_t binding, uint8_t su) {
+        const bool sh = i.target == TexTarget::kShadowCube;
+        const uint32_t pu = i.unit * kLodqVec4sPerUnit;
+        const Src p0 = csrc(binding, pu), p1 = csrc(binding, pu + 1), p2 = csrc(binding, pu + 2);
+        auto pc = [](const Src& p, uint8_t c) { return swizzled(p, swz_rep(c)); };
+        const uint32_t res = m.temp(), c = op1(Op::kMov, kMaskAll, i.src[0]);
+        m.emit(Op::kIf, {}, pc(p1, 1));
+        uint32_t sa, ta, mv, isx;
+        const uint32_t st = cube_face(rsrc(c), sa, ta, &mv, &isx);
+        const uint32_t lam = cube_lod(i, c, st, sa, ta, mv);
         const uint32_t lm = op2(Op::kMin, 1, rx(op2(Op::kMax, 1, rx(op2(Op::kAdd, 1, rx(lam), pc(p0, 1))), pc(p0, 2))), pc(p0, 3));
-        // Minification past 0.5 for a linear magnification with nearest minification and mipmaps, else past 0
         const Src mode = pc(p0, 0), last = pc(p1, 0), magl = pc(p1, 2), minl = pc(p1, 3);
-        const uint32_t ml = op3(Op::kMad, 1, neg(magl), minl, magl);
-        const uint32_t cthr = op3(Op::kSel, 1, rx(op2(Op::kSgt, 1, mode, cf(0))), rx(op2(Op::kMul, 1, rx(ml), cf(1))), cf(0));
-        const uint32_t minify = op2(Op::kSgt, 1, rx(lm), rx(cthr));
+        const uint32_t minify = op2(Op::kSgt, 1, rx(lm), cf(0));
         const uint32_t lin = op3(Op::kSel, 1, rx(minify), minl, magl);
         // Levels as sw_tex sample_lane: nearest ceil(lm + 0.5) - 1, linear floor(lm) and the next with the fraction
         const uint32_t dn = op3(Op::kSel, 1, rx(op2(Op::kSle, 1, rx(lm), cf(1))), cf(0),
@@ -607,6 +610,11 @@ struct Lower {
         Inst o = i;
         o.dst = rdst(res);
         o.src[0] = rsrc(c);
+        if (i.op == Op::kTxd && !sh) { // quad neighbours at c + d may lie on other faces: the GL lod on c's face
+            uint32_t sa2, ta2, mv2;
+            const uint32_t st2 = cube_face(rsrc(c), sa2, ta2, &mv2);
+            o.op = Op::kTxl, o.src[1] = rx(cube_lod(i, c, st2, sa2, ta2, mv2)), o.src[2] = {};
+        }
         m.code.push(o);
         m.emit(Op::kEndIf);
         m.emit(Op::kMov, i.dst, rsrc(res));
@@ -663,7 +671,7 @@ bool lower_gather_lodq(const Module& in, const uint8_t* gather_unit, uint16_t lo
             units = i.unit + 1u > units ? i.unit + 1u : units;
             continue;
         }
-        if (i.op == Op::kTg4) {
+        if (i.op == Op::kTg4 && gather_unit) {
             const TexRet ret = [&] {
                 for (const Sampler& sp : in.samplers)
                     if (sp.unit == i.unit) return sp.ret;
@@ -672,7 +680,7 @@ bool lower_gather_lodq(const Module& in, const uint8_t* gather_unit, uint16_t lo
             out.sampler(gather_unit[i.unit], i.target, ret);
             l.gather(i);
         }
-        else if (i.op == Op::kLodq && lod_binding != kKeepLodq) l.lodq(i, lod_binding), units = i.unit + 1u > units ? i.unit + 1u : units;
+        else if (i.op == Op::kLodq && lod_binding != kKeepLodq && gather_unit) l.lodq(i, lod_binding), units = i.unit + 1u > units ? i.unit + 1u : units;
         else out.code.push(i);
     }
     if (units) out.cbuf(lod_binding, units * kLodqVec4sPerUnit);
@@ -759,6 +767,211 @@ const char* lower_gs_invocations(const Module& in, Module& out) {
     return out.failed() ? "out of memory" : nullptr;
 }
 
+namespace {
+
+// lower_cs_sets(). Control flow without a barrier is copied for each set. A branch or loop with one is entered by the whole
+// thread while any set has a channel in it, and flags tell which have: leaving it or the shader early only clears them.
+struct CsSets {
+    struct Level {
+        const Level* up = nullptr;
+        uint32_t on = kNoRel, first = 0; // temp of the flag of set 0, the first set that needs one
+        uint32_t run = kNoRel;           // body of a loop: channels that have not left it
+        bool masked(uint32_t s) const { return on != kNoRel && s >= first; }
+    };
+
+    const Module& in;
+    Module& out;
+    const uint32_t sets;
+    Vec<uint32_t> mid = {}, close = {}; // If -> Else or kNoRel, If -> EndIf, Loop -> EndLoop
+    Vec<bool> barrier = {}, ret = {};   // in the block that starts, for ret also the loop that ends here
+    Vec<uint32_t> inputs = {};          // of each set
+
+    static Src flag(uint32_t t, uint32_t s) { return rsrc(t + s, swz_rep(0)); }
+    Src all() { return msrc(out.imm_u(~0u, ~0u, ~0u, ~0u)); }
+    Src none() { return msrc(out.imm_u(0, 0, 0, 0)); }
+
+    const char* run(bool partial);
+    bool match();
+    Src own(Src v, uint32_t s) const;
+    void copy(const Inst& i, uint32_t s);
+    void leave(const Level& l, uint32_t s, Op how);
+    void leave_unless(Src v);
+    Src any(uint32_t flags);
+    void part(uint32_t a, uint32_t b, const Level& l);
+    void blocks(uint32_t a, uint32_t b, const Level& l);
+    void branch(uint32_t i, const Level& l);
+    void loop(uint32_t i, const Level& l);
+};
+
+bool CsSets::match() {
+    const uint32_t n = static_cast<uint32_t>(in.code.size());
+    if (!mid.resize(n) || !close.resize(n) || !barrier.resize(n) || !ret.resize(n)) return false;
+    Vec<uint32_t> open;
+    for (uint32_t i = 0; i < n; ++i) {
+        const Op op = in.code[i].op;
+        mid[i] = close[i] = kNoRel, barrier[i] = ret[i] = false;
+        if (op == Op::kIf || op == Op::kLoop) open.push(i);
+        else if (op == Op::kElse) mid[open.back()] = i;
+        else if (op == Op::kEndIf || op == Op::kEndLoop) close[open.back()] = i, ret[i] = ret[open.back()], open.pop();
+        else if (op == Op::kBarrier) barrier[i] = true;
+        for (const uint32_t o : open) barrier[o] = barrier[o] || op == Op::kBarrier, ret[o] = ret[o] || op == Op::kRet;
+    }
+    return !open.failed();
+}
+
+Src CsSets::own(Src v, uint32_t s) const {
+    if (v.file == File::kTemp) v.index += s * in.temps;
+    if (v.file == File::kInput) v.index = inputs[s * in.inputs.size() + v.index];
+    if (v.rel != kNoRel) v.rel += s * in.temps;
+    return v;
+}
+
+void CsSets::copy(const Inst& i, uint32_t s) {
+    Inst t = i;
+    for (Src& v : t.src) v = own(v, s);
+    if (t.dst.file == File::kTemp) t.dst.index += s * in.temps;
+    if (t.dst.rel != kNoRel) t.dst.rel += s * in.temps;
+    out.code.push(t);
+}
+
+// The running channels of set s leave the shader, the innermost loop with a barrier, or its turn
+void CsSets::leave(const Level& l, uint32_t s, Op how) {
+    for (const Level* k = &l; k; k = k->up) {
+        out.emit(Op::kMov, rdst(k->on + s, 1), none());
+        if (k->run == kNoRel) continue;
+        if (how != Op::kCont) out.emit(Op::kMov, rdst(k->run + s, 1), none());
+        if (how != Op::kRet) return;
+    }
+}
+
+void CsSets::leave_unless(Src v) { out.emit(Op::kIf, {}, v), out.emit(Op::kElse), out.emit(Op::kBreak), out.emit(Op::kEndIf); }
+
+Src CsSets::any(uint32_t flags) {
+    const uint32_t v = out.temp();
+    out.emit(Op::kMov, rdst(v, 1), flag(flags, 0));
+    for (uint32_t s = 1; s < sets; ++s) out.emit(Op::kOr, rdst(v, 1), flag(v, 0), flag(flags, s));
+    out.emit(Op::kVoteAny, rdst(v, 1), flag(v, 0));
+    return flag(v, 0);
+}
+
+// Instructions a to b - 1, which have no barrier. Channels that leave early go to the end of a loop that runs once.
+void CsSets::part(uint32_t a, uint32_t b, const Level& l) {
+    bool early = false;
+    for (uint32_t i = a, loops = 0; i < b; ++i) {
+        const Op op = in.code[i].op;
+        loops += op == Op::kLoop, loops -= op == Op::kEndLoop;
+        early |= op == Op::kRet || (!loops && (op == Op::kBreak || op == Op::kCont));
+    }
+    for (uint32_t s = 0; s < sets && a < b; ++s) {
+        if (l.masked(s)) out.emit(Op::kIf, {}, flag(l.on, s));
+        if (early) out.emit(Op::kLoop);
+        for (uint32_t i = a, loops = 0; i < b; ++i) {
+            const Op op = in.code[i].op;
+            if (op == Op::kRet || (!loops && (op == Op::kBreak || op == Op::kCont))) {
+                leave(l, s, op), out.emit(Op::kBreak);
+                continue;
+            }
+            copy(in.code[i], s);
+            loops += op == Op::kLoop, loops -= op == Op::kEndLoop;
+            if (op == Op::kEndLoop && ret[i]) leave_unless(flag(l.on, s));
+        }
+        if (early && out.code.back().op != Op::kBreak) out.emit(Op::kBreak);
+        if (early) out.emit(Op::kEndLoop);
+        if (l.masked(s)) out.emit(Op::kEndIf);
+    }
+}
+
+void CsSets::blocks(uint32_t a, uint32_t b, const Level& l) {
+    for (uint32_t i = a; i < b; ++i) {
+        const Op op = in.code[i].op;
+        const uint32_t next = op == Op::kIf || op == Op::kLoop ? close[i] : i;
+        if (barrier[i]) {
+            part(a, i, l), a = next + 1;
+            if (op == Op::kIf) branch(i, l);
+            else if (op == Op::kLoop) loop(i, l);
+            else out.code.push(in.code[i]);
+        }
+        i = next;
+    }
+    part(a, b, l);
+}
+
+void CsSets::branch(uint32_t i, const Level& l) {
+    const uint32_t other = mid[i], end = close[i];
+    Level yes{&l, out.temp(sets)}, no{&l, out.temp(sets)};
+    for (uint32_t s = 0; s < sets; ++s) {
+        const Src c = own(in.code[i].src[0], s);
+        out.emit(Op::kSel, rdst(yes.on + s, 1), c, all(), none());
+        out.emit(Op::kSel, rdst(no.on + s, 1), c, none(), all());
+        if (!l.masked(s)) continue;
+        out.emit(Op::kAnd, rdst(yes.on + s, 1), flag(yes.on, s), flag(l.on, s));
+        out.emit(Op::kAnd, rdst(no.on + s, 1), flag(no.on, s), flag(l.on, s));
+    }
+    out.emit(Op::kIf, {}, any(yes.on));
+    blocks(i + 1, other != kNoRel ? other : end, yes);
+    out.emit(Op::kEndIf);
+    if (other == kNoRel) return;
+    out.emit(Op::kIf, {}, any(no.on));
+    blocks(other + 1, end, no);
+    out.emit(Op::kEndIf);
+}
+
+void CsSets::loop(uint32_t i, const Level& l) {
+    Level body{&l, out.temp(sets)};
+    body.run = out.temp(sets);
+    for (uint32_t s = 0; s < sets; ++s) out.emit(Op::kMov, rdst(body.run + s, 1), l.masked(s) ? flag(l.on, s) : all());
+    out.emit(Op::kLoop);
+    leave_unless(any(body.run));
+    for (uint32_t s = 0; s < sets; ++s) out.emit(Op::kMov, rdst(body.on + s, 1), flag(body.run, s));
+    blocks(i + 1, close[i], body);
+    out.emit(Op::kEndLoop);
+}
+
+const char* CsSets::run(bool partial) {
+    constexpr const char* kNoMemory = "out of memory";
+    const uint32_t ni = static_cast<uint32_t>(in.inputs.size());
+    if (!out.copy_header(in) || !match() || !inputs.resize(size_t{ni} * sets)) return kNoMemory;
+    out.code.clear();
+    out.temps = in.temps * sets;
+    for (uint32_t s = 0; s < sets; ++s) {
+        for (uint32_t k = 0; s && k < in.arrays.size(); ++k) out.array(in.arrays[k].first + s * in.temps, in.arrays[k].len);
+        for (uint32_t k = 0; k < ni; ++k) {
+            const Io& io = in.inputs[k];
+            const bool each = io.sem == Sem::kLocalId || io.sem == Sem::kGlobalId || io.sem == Sem::kLocalIndex;
+            inputs[s * ni + k] = each ? out.input(io.sem, static_cast<uint8_t>(s), io.interp, io.mask) : k;
+        }
+    }
+    // A return outside of control flow ends the program
+    uint32_t end = 0;
+    bool early = false;
+    for (uint32_t depth = 0; end < in.code.size() && (depth || in.code[end].op != Op::kRet); ++end) {
+        const Op op = in.code[end].op;
+        depth += op == Op::kIf || op == Op::kLoop, depth -= op == Op::kEndIf || op == Op::kEndLoop;
+        early |= op == Op::kRet;
+    }
+    Level top;
+    if (early || partial) {
+        top.on = out.temp(sets), top.first = early ? 0 : sets - 1;
+        for (uint32_t s = top.first; s < sets; ++s) out.emit(Op::kMov, rdst(top.on + s, 1), all());
+    }
+    if (partial) {
+        uint32_t c = 0;
+        while (c < 2 && in.local_size[c] < 2) ++c;
+        const uint32_t size = in.local_size[c], last = sets - 1;
+        const uint32_t id = out.input(Sem::kLocalId, static_cast<uint8_t>(last), Interp::kFlat, static_cast<uint8_t>(1u << c));
+        out.emit(Op::kULt, rdst(top.on + last, 1), isrc(id, swz_rep(c)), msrc(out.imm_u(size, size, size, size)));
+    }
+    blocks(0, end, top);
+    return out.failed() ? kNoMemory : nullptr;
+}
+
+} // namespace
+
+const char* lower_cs_sets(const Module& in, uint32_t sets, bool partial, Module& out) {
+    if (in.stage != Stage::kCompute || sets < 2) return "not a compute shader with several sets";
+    return CsSets{in, out, sets}.run(partial);
+}
+
 const char* passthrough_control(const Module& tes, uint32_t patch_vertices, Module& out) {
     if (tes.stage != Stage::kTessEval || !patch_vertices || patch_vertices > kMaxPatchVertices) return "not an evaluation shader or a bad patch";
     out = Module{};
@@ -777,37 +990,50 @@ const char* passthrough_control(const Module& tes, uint32_t patch_vertices, Modu
     return out.failed() ? "out of memory" : nullptr;
 }
 
+bool write_own_depth(const Module& in, Module& out) {
+    if (!out.copy_header(in)) return false;
+    out.code.clear();
+    const uint32_t at = out.input(Sem::kFragCoord);
+    out.emit(Op::kMov, odst(out.output(Sem::kDepth)), isrc(at, swz_rep(2))); // first, as the shader may return anywhere
+    for (const Inst& i : in.code) out.code.push(i);
+    return !out.failed();
+}
+
+// Coordinates of a sample that wrap: s for 1D, s and t for 2D and rectangles, s, t and r for 3D; those of cube maps do not
+static uint8_t wrapped_coords(const Inst& i) {
+    switch (i.op) {
+    case Op::kTex: case Op::kTxb: case Op::kTxl: case Op::kTxd: case Op::kTxp: case Op::kTg4: break;
+    default: return 0;
+    }
+    return i.target == TexTarget::kBuffer ? 1 : static_cast<uint8_t>((1u << offset_axes(i.target)) - 1);
+}
+
+// The coordinates of i in a temp for t, with the projective divide done
+static uint32_t divided_coords(const Inst& i, Inst& t, Module& out) {
+    const uint32_t c = out.temp();
+    if (i.op == Op::kTxp) {
+        const uint32_t r = out.temp();
+        out.emit(Op::kRcp, rdst(r, 0x1), swizzled(i.src[0], swz_rep(3)));
+        out.emit(Op::kMul, rdst(c), i.src[0], rsrc(r, swz_rep(0)));
+        t.op = Op::kTex;
+    } else {
+        out.emit(Op::kMov, rdst(c), i.src[0]);
+    }
+    return c;
+}
+
 bool clamp_tex_coords(const Module& in, const uint8_t* clamp, uint32_t units, Module& out) {
     if (!out.copy_header(in)) return false;
     out.code.clear();
     const uint32_t zero_f = out.imm_f(0.0f, 0.0f, 0.0f, 0.0f), zero_i = out.imm_u(0, 0, 0, 0);
     for (const Inst& i : in.code) {
         Inst t = i;
-        const bool coords = i.op == Op::kTex || i.op == Op::kTxb || i.op == Op::kTxl || i.op == Op::kTxd || i.op == Op::kTxp ||
-                            i.op == Op::kTg4;
-        // Coordinate components: s for 1D, s and t for 2D and rectangles, s, t and r for 3D; cube maps never clamp
-        uint8_t dims = 0;
-        switch (i.target) {
-        case TexTarget::k1D: case TexTarget::kBuffer: case TexTarget::k1DArray: case TexTarget::kShadow1D:
-        case TexTarget::kShadow1DArray: dims = 0x1; break;
-        case TexTarget::k3D: dims = 0x7; break;
-        case TexTarget::kCube: case TexTarget::kCubeArray: case TexTarget::kShadowCube: case TexTarget::kShadowCubeArray: break;
-        default: dims = 0x3; break;
-        }
-        const uint8_t mask = coords && i.unit < units ? static_cast<uint8_t>(clamp[i.unit] & dims) : 0u;
+        const uint8_t mask = i.unit < units ? static_cast<uint8_t>(clamp[i.unit] & wrapped_coords(i)) : 0u;
         if (!mask) {
             out.code.push(t);
             continue;
         }
-        const uint32_t c = out.temp();
-        if (i.op == Op::kTxp) { // the projective divide moves ahead of the clamp
-            const uint32_t r = out.temp();
-            out.emit(Op::kRcp, rdst(r, 0x1), swizzled(i.src[0], swz_rep(3)));
-            out.emit(Op::kMul, rdst(c), i.src[0], rsrc(r, swz_rep(0)));
-            t.op = Op::kTex;
-        } else {
-            out.emit(Op::kMov, rdst(c), i.src[0]);
-        }
+        const uint32_t c = divided_coords(i, t, out);
         const bool rect = i.target == TexTarget::kRect || i.target == TexTarget::kShadowRect;
         if (rect) {
             const uint32_t sz = out.temp();
@@ -823,6 +1049,44 @@ bool clamp_tex_coords(const Module& in, const uint8_t* clamp, uint32_t units, Mo
         }
         t.src[0] = rsrc(c);
         out.code.push(t);
+    }
+    return !out.failed();
+}
+
+bool int_tex_borders(const Module& in, const TexBorder* borders, uint32_t units, Module& out) {
+    if (!out.copy_header(in)) return false;
+    out.code.clear();
+    for (const Inst& i : in.code) {
+        Inst t = i;
+        const uint8_t mask = i.unit < units ? static_cast<uint8_t>(borders[i.unit].wrap & wrapped_coords(i)) : 0u;
+        if (!mask) {
+            out.code.push(t);
+            continue;
+        }
+        const uint32_t c = divided_coords(i, t, out), o = out.temp(), at = out.temp(), texel = out.temp();
+        const bool rect = i.target == TexTarget::kRect;
+        out.emit(Op::kMov, rdst(at), rsrc(c));
+        if (rect || has_tex_offset(i)) {
+            const uint32_t size = out.temp(), off = out.imm_f(i.offset[0], i.offset[1], i.offset[2], 0.0f);
+            Inst& q = out.emit(Op::kTxs, rdst(size), msrc(out.imm_u(0, 0, 0, 0)));
+            q.unit = i.unit, q.target = i.target;
+            out.emit(Op::kI2F, rdst(size), rsrc(size));
+            if (!rect) out.emit(Op::kMul, rdst(at, mask), rsrc(c), rsrc(size));
+            out.emit(Op::kAdd, rdst(at, mask), rsrc(at), msrc(off));
+            out.emit(Op::kSge, rdst(o, mask), rsrc(at), rsrc(size));
+        } else {
+            out.emit(Op::kSge, rdst(o, mask), rsrc(at), msrc(out.imm_f(1.0f, 1.0f, 1.0f, 1.0f)));
+        }
+        out.emit(Op::kSlt, rdst(at, mask), rsrc(at), msrc(out.imm_f(0.0f, 0.0f, 0.0f, 0.0f)));
+        out.emit(Op::kOr, rdst(o, mask), rsrc(o), rsrc(at));
+        const uint8_t first = static_cast<uint8_t>(__builtin_ctz(mask));
+        for (uint8_t k = static_cast<uint8_t>(first + 1); k < 3; ++k)
+            if (mask >> k & 1) out.emit(Op::kOr, rdst(o, static_cast<uint8_t>(1u << first)), rsrc(o, swz_rep(first)), rsrc(o, swz_rep(k)));
+        t.src[0] = rsrc(c), t.dst = rdst(texel);
+        out.code.push(t);
+        const uint32_t* b = borders[i.unit].color;
+        Inst& sel = out.emit(Op::kSel, i.dst, rsrc(o, swz_rep(first)), msrc(out.imm_u(b[0], b[1], b[2], b[3])), rsrc(texel));
+        sel.exact = i.exact;
     }
     return !out.failed();
 }
@@ -1173,7 +1437,8 @@ bool validate(const Module& m, const char** err) {
             if (in.atom > AtomOp::kCmpXchg) return fail("bad atomic op");
         }
         if (in.op == Op::kBarrier && !cs && m.stage != Stage::kTessCtrl) return fail("barrier outside compute and control shaders");
-        if ((in.op == Op::kDdx || in.op == Op::kDdy || in.op == Op::kKill || in.op == Op::kLodq) && m.stage != Stage::kFragment)
+        if ((in.op == Op::kDdx || in.op == Op::kDdy || in.op == Op::kKill || in.op == Op::kLodq || in.op == Op::kOrder) &&
+            m.stage != Stage::kFragment)
             return fail("fragment-only op");
         if (is_interp(in.op)) {
             const Src& s = in.src[0];

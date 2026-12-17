@@ -102,7 +102,9 @@ struct Dst {
     X(DRsq, 1, kD) X(DMin, 2, kD) X(DMax, 2, kD) X(DFloor, 1, kD) X(DCeil, 1, kD) X(DTrunc, 1, kD)                     \
     X(DRound, 1, kD) /* half to even */ X(DFract, 1, kD) X(DSign, 1, kD)                                               \
     X(F2D, 1, kD) X(I2D, 1, kD) X(U2D, 1, kD)                                                                          \
-    X(DLt, 2, kD) X(DGe, 2, kD) X(DEq, 2, kD) X(DNe, 2, kD) /* -> bool */ X(D2F, 1, kD) X(D2I, 1, kD) X(D2U, 1, kD)
+    X(DLt, 2, kD) X(DGe, 2, kD) X(DEq, 2, kD) X(DNe, 2, kD) /* -> bool */ X(D2F, 1, kD) X(D2I, 1, kD) X(D2U, 1, kD) \
+    /* fragment shaders: what follows runs after all earlier fragments of the pixel or sample are done */              \
+    X(Order, 0, kCtl)
 
 enum class Op : uint8_t {
 #define GPU_SHADER_OP_ENUM(n, s, c) k##n,
@@ -203,18 +205,18 @@ bool has_tex_offset(const Inst& i);
     kTexCoord,   /* VS output / FS input: fixed-function texture coordinate set n */                                   \
     kFog,        /* VS output / FS input: fog coordinate in .x */                                                      \
     kPointSize,  /* VS output: .x */                                                                                   \
-    kClipDist,   /* VS output: clip distances 4n..4n+3 (enabled ones selected by pipeline state) */                    \
+    kClipDist,   /* VS output / FS input: clip distances 4n..4n+3 (enabled ones selected by pipeline state) */         \
     kFragCoord,  /* FS input: window x, y, z, 1/w */                                                                   \
     kFrontFace,  /* FS input: bool in .x */                                                                            \
     kPointCoord, /* FS input: point sprite coordinate in .xy */                                                        \
     kDepth,      /* FS output: depth in .x */                                                                          \
     kVertexId,   /* VS input: i32 in .x */                                                                             \
-    kInstanceId, /* VS input: i32 in .x */                                                                             \
-    kLocalId,    /* CS input: u32 invocation in the workgroup in .xyz */                                               \
+    kInstanceId, /* VS input: i32 in .x, from 0 whatever the first instance of the draw */                             \
+    kLocalId,    /* CS input: u32 invocation in the workgroup in .xyz, index: set of lower_cs_sets() */                \
     kGroupId,    /* CS input: u32 workgroup in .xyz */                                                                 \
     kNumGroups,  /* CS input: u32 workgroup counts in .xyz */                                                          \
-    kGlobalId,   /* CS input: u32 group * size + local in .xyz */                                                      \
-    kLocalIndex, /* CS input: u32 flattened local invocation in .x */                                                 \
+    kGlobalId,   /* CS input: u32 group * size + local in .xyz, index as with kLocalId */                              \
+    kLocalIndex, /* CS input: u32 flattened local invocation in .x, index as with kLocalId */                         \
     kPrimitiveId, /* GS / TCS / TES / FS input, GS output: i32 in .x; of the primitive or patch, not per vertex */     \
     kLayer,      /* GS, VS output / FS input: i32 in .x, layer of the render targets */                                  \
     kColor1,     /* FS output: second source colour blended into render target 0 */                                    \
@@ -387,9 +389,23 @@ bool validate(const Module& m, const char** err = nullptr);
 // Copy of in with the coordinates of texture ops on units whose clamp[unit] bits are set (bit 0 s, 1 t, 2 r)
 // clamped to [0, 1], or [0, size] for rectangles: GL_CLAMP for hardware that only clamps to the border.
 bool clamp_tex_coords(const Module& in, const uint8_t* clamp, uint32_t units, Module& out);
+// Copy of in where samples of integer textures outside of [0, 1] give a colour, for hardware without such borders: the sampler
+// has to clamp to the edge. Texel offsets count at the base level.
+struct TexBorder {
+    uint8_t wrap = 0; // coordinates with a border: bit 0 s, 1 t, 2 r
+    uint32_t color[4] = {};
+    bool operator==(const TexBorder&) const = default;
+};
+bool int_tex_borders(const Module& in, const TexBorder* borders, uint32_t units, Module& out);
+// Copy of a fragment shader that writes the depth of its fragment, for hardware that otherwise tests it before the shader runs
+bool write_own_depth(const Module& in, Module& out);
 // Geometry shader with gs_invocations > 1 for backends without GS instancing: the body runs once per invocation
 // in one thread, kInvocationId reads the loop counter, EndPrim separates the runs. Error text, or nullptr.
 const char* lower_gs_invocations(const Module& in, Module& out);
+// Compute shader whose threads run several sets of channels one after the other, for hardware with fewer threads than a workgroup
+// needs. Each part between barriers comes once per set, with temps of its own; a set is the group of VoteAny. With `partial`
+// threads may have invocations in some channels of the last set only, the local ids of the others are 0xffff.
+const char* lower_cs_sets(const Module& in, uint32_t sets, bool partial, Module& out);
 // Control shader for draws without one: passes the vertices of the patch on to evaluation shader tes, with the
 // levels of constant buffer 0: outer in vec4 0, inner in vec4 1. Error text, or nullptr.
 const char* passthrough_control(const Module& tes, uint32_t patch_vertices, Module& out);
@@ -409,20 +425,22 @@ bool has_cube_filtering(const Module& m);
 // vec4 5n + 1 .y is set: the filter footprint's texels are fetched on unit seam_unit[u] (k2DArray, bound to
 // u's faces with pipe::seam_texture()) and for kShadowCube compared in the shader with
 // vec4 5n + 2 = (result for ref < texel, ref == texel, ref > texel, clamp ref to [0, 1]), giving r A + B with
-// A = vec4 5n + 3, B = vec4 5n + 4 (the texture swizzle of (r, 0, 0, 1)). kKeepLodq as the binding leaves LODQ alone.
+// A = vec4 5n + 3, B = vec4 5n + 4 (the texture swizzle of (r, 0, 0, 1)). kKeepLodq as the binding leaves LODQ alone,
+// a null gather_unit leaves TG4 and LODQ alone (only cube filtering with seam_unit is lowered).
 constexpr uint16_t kKeepLodq = 0xffff;
 bool lower_gather_lodq(const Module& in, const uint8_t* gather_unit, uint16_t lod_binding, Module& out,
                        const uint8_t* seam_unit = nullptr);
 constexpr uint32_t kLodqVec4sPerUnit = 5;
 
 // Copy of in where only the operations of native (double_bit() of each) are left of those on doubles. With native DAdd
-// and DMul the others become these, comparisons and conversions: division and roots are Newton steps within 2.5 ulp,
-// if kRcp, kRsq and kSqrt have a relative error of at most 2^-14 (1.7 ulp then, 8 with 2^-13): each backend has to check.
+// and DMul the others become these, comparisons and conversions: division and roots are Newton steps within 2.5 ulp.
+// start_error is the largest relative error of the backend's kRcp, kRsq and kSqrt, 2^-14 at most. From 2^-22 on the
+// reciprocal and the roots take fewer instructions.
 // Without them all is 32-bit integer and float operations, where add, mul, fma, division and root round correctly.
 // Denormals become 0, also in quotients and roots of the first case. in_turn puts the large ones of the second case in a
 // loop over both doubles: less code where each component takes an instruction of its own, but more of it is executed.
 // Every value has a temp of its own, compact_temps() packs them.
-bool lower_doubles(const Module& in, uint32_t native, Module& out, bool in_turn = false);
+bool lower_doubles(const Module& in, uint32_t native, Module& out, bool in_turn = false, float start_error = 0x1p-14f);
 
 // Drops writes to temps nobody reads and packs the temps by live range: arrays first (overlapping ones share
 // storage), then a linear scan over the rest. var_class[t] != 0 marks temps assigned more than once; without

@@ -141,13 +141,25 @@ struct IrqLine {
     uint32_t fires;
     uint32_t stray; // looks in a row that found no source
     uint64_t stray_tick; // of the first one
+    // MSI source of a PCI function: masked here until claimed, and while its claimants do not look
+    uint8_t msi;           // MsiMask: 0 none
+    bool msi_masked;
+    bool msi_logged;       // the storm was reported
+    bool msi_storm;        // masked for firing while no claimant looked
+    uint8_t msi_bus, msi_slot, msi_func;
+    uint16_t msi_reg;      // mask register (kMsiPerVector) or capability (kMsiEnableOnly)
+    volatile uint32_t* msix_ctrl; // vector control word (kMsiX)
+    uint32_t unserviced;   // fires in msi_tick while every claim was still pending
+    uint64_t msi_tick;
 };
+enum MsiMask : uint8_t { kMsiNone, kMsiPerVector, kMsiEnableOnly, kMsiX };
 kern::Table<IrqLine, 0> g_irq_lines; // by interrupt number, up to the highest one claimed
 kern::Vec<uint32_t> g_held_irqs;     // lines the timer opens after the grace period
 constexpr uint64_t kIrqShareGraceTicks = 2;
 constexpr uint32_t kIrqEarlyPerTick = 32;
 constexpr uint32_t kIrqLookEvery = 64, kIrqStrayLooks = 16; // 1024 interrupts without a source
 constexpr uint64_t kIrqStrayTicks = 100;                    // in this time limit the line
+constexpr uint32_t kIrqMsiStorm = 32; // MSI fires without a claimant looking before the source is held
 
 IrqClaim* irq_claim(uint64_t irq, uint32_t slot) {
     if (irq >= g_irq_lines.size()) return nullptr;
@@ -231,18 +243,32 @@ struct CorePmmCache {
 
 CorePmmCache g_c1_pmm{};
 
-char g_klog_boot[8192];
-char* g_klog = g_klog_boot;          // moves to a larger place once the memory size is known (grow_klog)
+char g_klog_boot[8192];              // keeps the start of the log after that
+char* g_klog = g_klog_boot;          // moves to its own place once the memory size is known (grow_klog)
 size_t g_klog_cap = sizeof(g_klog_boot); // power of two: byte seq is at g_klog[seq % cap]
 uint64_t g_klog_seq = 0; // bytes ever logged
+size_t g_klog_kept = 0;  // the first bytes, which stay in g_klog_boot
+uint64_t g_klog_base = 0; // oldest byte that the moved ring got
 
 // Oldest byte still in the ring.
-uint64_t klog_first() { return g_klog_seq > g_klog_cap ? g_klog_seq - g_klog_cap : 0; }
+uint64_t klog_first() { return g_klog_seq > g_klog_cap + g_klog_base ? g_klog_seq - g_klog_cap : g_klog_base; }
 
 // Copies up to cap bytes from seq on (g_klog_lock held).
 size_t klog_copy(char* dst, uint64_t seq, size_t cap) {
     size_t n = 0;
     for (; n < cap && seq + n < g_klog_seq; ++n) dst[n] = g_klog[static_cast<size_t>(seq + n) & (g_klog_cap - 1u)];
+    return n;
+}
+
+// What /dev/klog has at off: the start of the boot also when the ring has lost it, then a line that says so, then the ring.
+size_t klog_read(char* dst, uint64_t off, size_t cap) {
+    static constexpr char kGap[] = "\n[kern] a part of the log is missing here\n";
+    const uint64_t first = klog_first();
+    const bool gap = first > g_klog_kept;
+    const uint64_t head = gap ? g_klog_kept + sizeof(kGap) - 1u : g_klog_kept < g_klog_seq ? g_klog_kept : g_klog_seq;
+    if (off >= head) return klog_copy(dst, gap ? first + off - head : off, cap);
+    size_t n = 0;
+    for (; n < cap && off + n < head; ++n) dst[n] = off + n < g_klog_kept ? g_klog_boot[off + n] : kGap[off + n - g_klog_kept];
     return n;
 }
 
@@ -255,7 +281,10 @@ bool     g_kcons_waiting = false; // owner blocks in kIpcRecvAny with kIpcRecvWa
 
 void kwrite_buf(const char* s, size_t len) {
     kern::SpinLockGuard guard(g_klog_lock);
-    for (size_t i = 0; i < len; ++i) g_klog[static_cast<size_t>(g_klog_seq++) & (g_klog_cap - 1u)] = s[i];
+    for (size_t i = 0; i < len; ++i, ++g_klog_seq) {
+        if (g_klog_seq < g_klog_kept) g_klog_boot[g_klog_seq] = s[i];
+        g_klog[static_cast<size_t>(g_klog_seq) & (g_klog_cap - 1u)] = s[i];
+    }
     if (__atomic_load_n(&g_kcons_owner_id, __ATOMIC_ACQUIRE) >= 0) {
         __atomic_store_n(&g_kcons_pending, 1u, __ATOMIC_RELEASE);
         if (g_hal && g_hal->console_write_screen) g_hal->console_write_screen(s, len);
@@ -508,6 +537,32 @@ bool alloc_msi(hal::MsiRoute* out) {
     return false;
 }
 
+// Masks or unmasks an MSI source (kern lock held); config writes are single ECAM accesses on PCIe hosts
+void msi_set_masked(IrqLine& line, bool masked) {
+    if (line.msi == kMsiNone || line.msi_masked == masked) return;
+    line.msi_masked = masked;
+    if (line.msi == kMsiX) {
+        line.msix_ctrl[0] = (line.msix_ctrl[0] & ~1u) | (masked ? 1u : 0u);
+        return;
+    }
+    const uint32_t v = g_hal->pci_read32(line.msi_bus, line.msi_slot, line.msi_func, line.msi_reg);
+    if (line.msi == kMsiPerVector) {
+        g_hal->pci_write32(line.msi_bus, line.msi_slot, line.msi_func, line.msi_reg, masked ? v | 1u : v & ~1u);
+        return;
+    }
+    const uint32_t en = 1u << 16; // MSI Enable: without mask bits interrupts are lost while it is off
+    g_hal->pci_write32(line.msi_bus, line.msi_slot, line.msi_func, line.msi_reg, masked ? v & ~en : v | en);
+}
+
+// The MSI irq of d, masked until a driver claims it; lines that cannot be recorded stay unprotected and open
+void msi_record(const PciDevice& d, uint32_t irq, MsiMask kind, uint16_t reg, volatile uint32_t* msix_ctrl) {
+    if (!g_irq_lines.reserve(irq + 1u)) return;
+    IrqLine& line = g_irq_lines[irq];
+    line.msi = kind, line.msi_masked = line.msi_logged = line.msi_storm = false, line.unserviced = 0;
+    line.msi_bus = d.bus, line.msi_slot = d.slot, line.msi_func = d.func, line.msi_reg = reg, line.msix_ctrl = msix_ctrl;
+    if (line.claims.empty()) msi_set_masked(line, true);
+}
+
 bool pci_configure_msi(PciDevice& d) {
     if (!g_hal->pci_read32 || !g_hal->pci_write32) return false;
     if (d.hdr_type != 0 || d.cls == abi::kPciClassBridge || d.vendor == abi::kPciVendVirtio) {
@@ -552,6 +607,10 @@ bool pci_configure_msi(PciDevice& d) {
         d.cmd = static_cast<uint16_t>(new_cmd);
         d.irq = route.irq;
         d.msi_enabled = 1u;
+        // Mask Bits at cap+0x0C (32-bit address) or cap+0x10 (64-bit)
+        const uint16_t mask_reg = static_cast<uint16_t>(d.msi_cap + (is64 ? 16u : 12u));
+        if (has_pvm && mask_reg <= 0xFCu) msi_record(d, route.irq, kMsiPerVector, mask_reg, nullptr);
+        else msi_record(d, route.irq, kMsiEnableOnly, d.msi_cap, nullptr);
         return true;
     }
     if (d.msix_cap >= 0x40u && d.msix_cap <= 0xF0u && g_hal->map_mmio) {
@@ -576,6 +635,7 @@ bool pci_configure_msi(PciDevice& d) {
             g_hal->pci_write32(d.bus, d.slot, d.func, d.msix_cap, (w0 & 0xFFFFu) | ((mc | (1u << 15)) << 16));
             d.irq = route.irq;
             d.msi_enabled = 1u;
+            msi_record(d, route.irq, kMsiX, 0u, ent + 3);
             return true;
         }
     }
@@ -814,10 +874,13 @@ uint32_t pci_decode_bits(const PciDevice& d) {
     return bits;
 }
 
+// The bus master bit of a bridge lets the devices below it reach memory.
+bool pci_is_bridge(const PciDevice& d) { return d.cls == abi::kPciClassBridge; }
+
 // The memory of a released device goes back to the system, so it must not master the bus any more.
 void pci_stop_dma(PciDevice& d) {
     d.dma_on = false;
-    if (!g_hal || !g_hal->pci_read32 || !g_hal->pci_write32) return;
+    if (pci_is_bridge(d) || !g_hal || !g_hal->pci_read32 || !g_hal->pci_write32) return;
     const uint32_t cmd = g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand) & 0xFFFFu;
     if (!(cmd & abi::kPciCmdBusMaster)) return;
     d.cmd = static_cast<uint16_t>(cmd & ~abi::kPciCmdBusMaster);
@@ -830,7 +893,7 @@ void pci_stop_dma(PciDevice& d) {
 uint32_t pci_command_for_driver(const PciDevice& d, uint32_t cmd) {
     const bool usb = d.cls == abi::kPciClassSerial && d.sub == 0x03u;
     if (d.cls == abi::kPciClassDisplay) cmd |= abi::kPciCmdBusMaster;
-    else if (!d.dma_on && !usb) cmd &= ~uint32_t{abi::kPciCmdBusMaster};
+    else if (!d.dma_on && !usb && !pci_is_bridge(d)) cmd &= ~uint32_t{abi::kPciCmdBusMaster};
     return cmd | pci_decode_bits(d);
 }
 
@@ -3483,7 +3546,7 @@ bool resolve_srv_target(const char* srv_path, size_t srv_len, const char** targe
     static constexpr SrvDef kBuiltins[] = {
         {"/srv/cons",  "/dev/cons", false},
         {"/srv/blk",   "/dev/blk0", false},
-        {"/srv/fs",    "/fs",       true},
+        {"/srv/ext2",  "/ext2",     true},
         {"/srv/net",   "/net",      true},
         {"/srv/tmpfs", "/tmp/note", false},
         {"/srv/svc",   "/proc/svc", false},
@@ -3773,7 +3836,7 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     const char* resolved = norm_path.c_str();
     const size_t resolved_len = norm_path.size();
 
-    // 1. Exact-match registered user-space Plan 9 servers first (e.g., /dev/cons, /etc/motd).
+    // 1. Exact-match registered user-space Plan 9 servers first (e.g., /dev/cons, /tmp/note).
     for (size_t i = 0; i < g_services.size(); ++i) {
         if (g_services[i].active && !g_services[i].is_prefix &&
             str_eq(resolved, resolved_len, g_services[i].path.data())) {
@@ -3783,7 +3846,7 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
     }
 
-    // 2. Longest-prefix match for mounted Plan 9 filesystem servers (e.g., /fs -> /fs/alpha.txt).
+    // 2. Longest-prefix match for mounted Plan 9 filesystem servers (e.g., /ext2 -> /ext2/etc/hostname).
     int32_t best_svc = -1;
     size_t best_len = 0;
     for (size_t i = 0; i < g_services.size(); ++i) {
@@ -5055,7 +5118,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             size_t n = 0;
             {
                 kern::SpinLockGuard klg(g_klog_lock);
-                n = klog_copy(tmp, klog_first() + off + done, sqe.len - done < sizeof(tmp) ? sqe.len - done : sizeof(tmp));
+                n = klog_read(tmp, off + done, sqe.len - done < sizeof(tmp) ? sqe.len - done : sizeof(tmp));
             }
             if (n == 0) break;
             if (shm) shm_write_bytes(shm_id, sqe.offset + done, tmp, n);
@@ -5609,9 +5672,9 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                     break;
                 }
             }
-            out += "fs/ net/ proc/ srv/ tmp/";
+            out += "net/ proc/ srv/ tmp/";
         } else if (fd.server_fid == 8) { // /srv
-            static constexpr const char* kSrvNames[] = {"cons", "blk", "fs", "net", "tmpfs", "svc"};
+            static constexpr const char* kSrvNames[] = {"cons", "blk", "ext2", "net", "tmpfs", "svc"};
             bool first = true;
             for (const char* sn : kSrvNames) {
                 kern::String full("/srv/");
@@ -5640,7 +5703,6 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             else if (str_eq(g_services[i].path.data(), g_services[i].path.size(), "/fat")) fstype = "vfat";
             else if (str_eq(g_services[i].path.data(), g_services[i].path.size(), "/nfs")) fstype = "nfs4";
             else if (str_eq(g_services[i].path.data(), g_services[i].path.size(), "/tmp")) fstype = "tmpfs";
-            else if (str_eq(g_services[i].path.data(), g_services[i].path.size(), "/fs")) fstype = "ramfs";
             out.fmt("%s %s %s %s 0 0\n", src, g_services[i].path.data(), fstype,
                     g_services[i].remote_cpu != 0 ? "rw,c1" : "rw");
         }
@@ -6155,6 +6217,22 @@ int32_t dequeue_ipc_msg(uint32_t endpoint, hal::VirtAddr dst) {
     return static_cast<int32_t>(sizeof(msg));
 }
 
+bool irq_wake_claims(uint32_t irq, hal::CpuId cpu);
+void msi_log_storm(uint32_t irq, IrqLine& line);
+
+// Opens a line for its claimants: a masked MSI source too, whose interrupts were lost if it had no mask bits
+bool irq_open(uint32_t irq) {
+    if (irq < g_irq_lines.size()) {
+        IrqLine& line = g_irq_lines[irq];
+        if (line.msi_masked && !line.claims.empty()) {
+            msi_set_masked(line, false);
+            if (line.msi_storm && line.msi == kMsiEnableOnly) (void)irq_wake_claims(irq, current_cpu());
+            line.msi_storm = false;
+        }
+    }
+    return g_hal->irq_enable(static_cast<hal::IrqId>(irq));
+}
+
 // Shared lines unmask once every owner serviced its device since the last interrupt, at least those it woke. One
 // that did not wait may have nothing to service: lines open without it, but seldom enough to bound an interrupt storm.
 void irq_unmask_if_serviced(uint32_t irq) {
@@ -6177,7 +6255,7 @@ void irq_unmask_if_serviced(uint32_t irq) {
         }
         ++line.early;
     }
-    g_hal->irq_enable(static_cast<hal::IrqId>(irq));
+    (void)irq_open(irq);
 }
 
 // Opens the held lines whose grace period is over and returns the end of the next one, 0 without any.
@@ -6189,6 +6267,7 @@ uint64_t irq_release_held() {
         if (g_timer_ticks >= grace_end) {
             g_held_irqs.erase(i);
             g_irq_lines[irq].held = false;
+            msi_log_storm(irq, g_irq_lines[irq]);
             irq_unmask_if_serviced(irq);
             continue;
         }
@@ -6949,6 +7028,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                     const uint32_t w0 = g_hal->pci_read32(d.bus, d.slot, d.func, d.msix_cap);
                     g_hal->pci_write32(d.bus, d.slot, d.func, d.msix_cap, w0 & ~(1u << 31));
                 }
+                if (d.irq < g_irq_lines.size()) g_irq_lines[d.irq].msi = kMsiNone, g_irq_lines[d.irq].msi_masked = false;
                 g_hal->msi_free(d.irq);
                 d.msi_enabled = 0;
             }
@@ -7704,6 +7784,7 @@ void release_task_resources(Task& child) {
         kern::Vec<IrqClaim>& claims = g_irq_lines[irq].claims;
         claims.erase(static_cast<size_t>(c - claims.begin()));
         if (pending && !claims.empty()) irq_unmask_if_serviced(irq);
+        if (claims.empty()) msi_set_masked(g_irq_lines[irq], true); // until the next claim
     }
     child.irqs.release();
     {
@@ -8240,28 +8321,42 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
     return static_cast<int32_t>(new_id);
 }
 
+// Requests that the server has not taken yet fail.
+void end_service(size_t i) {
+    ServiceEndpoint& svc = g_services[i];
+    while (svc.head != svc.tail) {
+        const abi::IpcMsg& m = svc.at(svc.head);
+        wake_req_waiters(m.req_id, abi::kErrReset, kReqOwnerAny);
+        ++svc.head;
+    }
+    service_drained(i);
+    for (size_t k = g_lost_opens.size(); k-- > 0;)
+        if (g_lost_opens[k].svc_idx == i) g_lost_opens.erase(k);
+    svc.active = false;
+    svc.free_queue();
+    svc.late_notes.release();
+    if (svc.polls) forget_readiness(static_cast<uint32_t>(i));
+    wake_space_waiters(static_cast<uint32_t>(i));
+    svc.remote_cpu = 0;
+}
+
+int32_t handle_unserve(Task* t, const abi::Sqe& sqe) {
+    if (sqe.handle >= g_services.size() || !g_services[sqe.handle].active) return abi::kErrBadFd;
+    const ServiceEndpoint& svc = g_services[sqe.handle];
+    if (svc.remote_cpu != 0 || svc.owner_task_idx != process_of(t).slot) return abi::kErrPerm;
+    end_service(sqe.handle);
+    return abi::kErrOk;
+}
+
 void cleanup_task_services(uint32_t owner_idx, bool remote_only) {
     bool served = remote_only;
     for (size_t i = 0; i < g_services.size(); ++i) {
-        ServiceEndpoint& svc = g_services[i];
+        const ServiceEndpoint& svc = g_services[i];
         if (!svc.active) continue;
         const bool match = remote_only ? (svc.remote_cpu != 0) : (svc.remote_cpu == 0 && svc.owner_task_idx == owner_idx);
         if (!match) continue;
         served = true;
-        while (svc.head != svc.tail) {
-            const abi::IpcMsg& m = svc.at(svc.head);
-            wake_req_waiters(m.req_id, abi::kErrReset, kReqOwnerAny);
-            ++svc.head;
-        }
-        service_drained(i);
-        for (size_t k = g_lost_opens.size(); k-- > 0;)
-            if (g_lost_opens[k].svc_idx == i) g_lost_opens.erase(k);
-        svc.active = false;
-        svc.free_queue();
-        svc.late_notes.release();
-        if (svc.polls) forget_readiness(static_cast<uint32_t>(i));
-        wake_space_waiters(static_cast<uint32_t>(i));
-        svc.remote_cpu = 0;
+        end_service(i);
     }
     // Wake any client blocked on an already-popped in-flight single or batch request to this server.
     const uint32_t match_owner = remote_only ? kReqOwnerCore1 : owner_idx;
@@ -8754,7 +8849,7 @@ int32_t handle_chdir(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return commit_cwd();
         }
     }
-    // 3. Exact prefix service mountpoints (e.g. /fs, /ext2, /dev/pts, /net/tcp) or namespace binds.
+    // 3. Exact prefix service mountpoints (e.g. /ext2, /fat, /dev/pts, /net/tcp) or namespace binds.
     for (size_t i = 0; i < g_services.size(); ++i) {
         if (g_services[i].active && g_services[i].is_prefix &&
             str_eq(cand, cand_len, g_services[i].path.data())) {
@@ -8765,7 +8860,7 @@ int32_t handle_chdir(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                                      (!g_namespaces[process_of(t).ns].isolated && g_namespaces[0].find(cand, cand_len)))) {
         return commit_cwd();
     }
-    // 4. Subdirectory inside a prefix-mounted server (e.g. /fs/sub, /ext2/bin): validate via kStat IPC.
+    // 4. Subdirectory inside a prefix-mounted server (e.g. /ext2/bin): validate via kStat IPC.
     int32_t best_svc = -1;
     size_t best_len = 0;
     for (size_t i = 0; i < g_services.size(); ++i) {
@@ -10065,7 +10160,7 @@ int32_t handle_irq_claim(Task* t, const abi::Sqe& sqe) {
         g_irq_lines[irq].limited = false;
         log_driver_without_dma(t->pid, irq);
     }
-    return g_hal->irq_enable(irq) ? abi::kErrOk : abi::kErrInval;
+    return irq_open(irq) ? abi::kErrOk : abi::kErrInval;
 }
 
 int32_t handle_irq_poll(Task* t, const abi::Sqe& sqe) {
@@ -10145,6 +10240,8 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return handle_close(t, sqe);
         case abi::OpCode::kServe:
             return handle_serve(t, sqe);
+        case abi::OpCode::kUnserve:
+            return handle_unserve(t, sqe);
         case abi::OpCode::kIpcRecv: {
             int32_t res = handle_ipc_recv(t, sqe);
             if (res == abi::kErrAgain) {
@@ -11598,20 +11695,22 @@ bool TaskTable::grow() {
 }
 
 // One task per 128 KiB of RAM, so tasks run out of memory before the table is full on ordinary loads.
-// 1/8192 of the memory and a page per CPU, at most 16 MiB.
+// 1/8192 of the memory and a page per CPU, at most 16 MiB; never the first buffer, as that keeps the start of the log.
 void grow_klog(uint64_t ram, uint32_t cpus) {
     uint64_t want = (ram >> 13) + static_cast<uint64_t>(cpus) * 4096u;
     if (want > (16u << 20)) want = 16u << 20;
     size_t cap = g_klog_cap;
     while (cap * 2u <= want) cap *= 2u;
-    if (cap == g_klog_cap) return;
     auto* mem = boot_array<char>(cap);
     if (!mem) return;
     kern::SpinLockGuard guard(g_klog_lock);
-    for (uint64_t seq = klog_first(); seq < g_klog_seq; ++seq)
+    const uint64_t first = klog_first();
+    for (uint64_t seq = first; seq < g_klog_seq; ++seq)
         mem[static_cast<size_t>(seq) & (cap - 1u)] = g_klog[static_cast<size_t>(seq) & (g_klog_cap - 1u)];
     g_klog = mem;
     g_klog_cap = cap;
+    g_klog_base = first;
+    if (g_klog_seq <= sizeof(g_klog_boot)) g_klog_kept = sizeof(g_klog_boot);
 }
 
 void init_limits(uint32_t cpus) {
@@ -11773,13 +11872,40 @@ void irq_look_for_stray(uint32_t irq, IrqLine& line) {
     kwrite(out.c_str());
 }
 
-void on_irq(hal::IrqId irq) {
-    KernLockGuard guard;
-    if (irq >= g_irq_lines.size()) return;
-    g_irq_lines[irq].fire_tick = g_timer_ticks;
-    irq_look_for_stray(irq, g_irq_lines[irq]);
-    const hal::CpuId cpu = current_cpu();
-    const size_t cur = g_per_cpu[cpu].current_idx;
+// An MSI source that keeps firing while no claimant looks is masked and held like a shared line (kern lock held)
+void msi_check_storm(uint32_t irq, IrqLine& line) {
+    if (line.msi == kMsiNone) return;
+    for (const IrqClaim& c : line.claims) {
+        if (!c.pending) {
+            line.unserviced = 0; // a claimant has looked since the last
+            return;
+        }
+    }
+    if (line.msi_tick != g_timer_ticks) {
+        line.msi_tick = g_timer_ticks;
+        line.unserviced = 0;
+    }
+    if (++line.unserviced < kIrqMsiStorm) return;
+    msi_set_masked(line, true);
+    if (line.claims.empty()) return;
+    if (!line.held && !g_held_irqs.push_back(irq)) return msi_set_masked(line, false);
+    line.msi_storm = line.held = true;
+    note_timer_deadline(time_of_tick(line.fire_tick + kIrqShareGraceTicks));
+}
+
+// Reports once that a stormy MSI source is still unserviced when its grace period ends
+void msi_log_storm(uint32_t irq, IrqLine& line) {
+    if (!line.msi_storm || line.msi_logged) return;
+    for (const IrqClaim& c : line.claims) if (!c.pending) return;
+    line.msi_logged = true;
+    kern::String out;
+    out.fmt("[kern] irq %u (%02x:%02x.%u): MSI fires without its driver looking, now opened every %u ms only\n", irq,
+            line.msi_bus, line.msi_slot, line.msi_func, static_cast<uint32_t>(kIrqShareGraceTicks * 10u));
+    kwrite(out.c_str());
+}
+
+// Marks the interrupt pending for every claimant and wakes those waiting for it; true when one should preempt
+bool irq_wake_claims(uint32_t irq, hal::CpuId cpu) {
     bool preempt = false;
     for (IrqClaim& c : g_irq_lines[irq].claims) {
         c.pending = true;
@@ -11793,6 +11919,19 @@ void on_irq(hal::IrqId irq) {
         preempt |= task_eligible_for_cpu(c.slot, cpu) && pick_idle_cpu(t) == kern::CpuSet::kNone;
         kick_idle_cpu_for(c.slot);
     }
+    return preempt;
+}
+
+void on_irq(hal::IrqId irq) {
+    KernLockGuard guard;
+    if (irq >= g_irq_lines.size()) return;
+    IrqLine& line = g_irq_lines[irq];
+    line.fire_tick = g_timer_ticks;
+    irq_look_for_stray(irq, line);
+    msi_check_storm(irq, line);
+    const hal::CpuId cpu = current_cpu();
+    const size_t cur = g_per_cpu[cpu].current_idx;
+    const bool preempt = irq_wake_claims(irq, cpu);
     const bool idle = __atomic_load_n(&g_per_cpu[cpu].idle, __ATOMIC_ACQUIRE) != 0u;
     if (preempt && !idle && cur < g_task_count && makes_way(g_tasks[cur])) schedule_next();
 }

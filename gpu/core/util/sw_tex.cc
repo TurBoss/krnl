@@ -394,8 +394,10 @@ void init_unit(TexStage& ts, uint32_t un) {
     if (is3d && depth > maxdim) maxdim = depth;
     while (maxdim >> possible) ++possible;
     u.base = mem_at(ts.vram, t.mem.vram), u.tex = t, u.samp = b.samp;
-    u.levels = t.levels ? (t.levels < possible ? t.levels : possible) : 1;
+    // The border has the components of the format, as texels do
     const pipe::FmtInfo& fi = pipe::fmt_info(t.fmt);
+    for (uint32_t c = fi.kind == pipe::kDepth ? 1 : fi.comps; c < 4; ++c) u.samp.border[c] = c == 3 ? 1.0f : 0.0f;
+    u.levels = t.levels ? (t.levels < possible ? t.levels : possible) : 1;
     for (uint32_t l = 0; l < u.levels; ++l) {
         TexLevel& lv = u.lv[l];
         lv.w = mip(t.width, l), lv.h = mip(t.height, l), lv.d = is3d ? mip(depth, l) : vl * t.samples; // a plane per sample
@@ -479,8 +481,7 @@ struct Levels {
 };
 Levels select_levels(const TexUnit& u, bool rect, float lam) {
     const pipe::Sampler& s = u.samp;
-    const float cthr = (s.mag == PipeFilter::kLinear && s.min == PipeFilter::kNearest && s.mip != PipeMipFilter::kNone) ? 0.5f : 0.0f;
-    const bool minify = lam > cthr;
+    const bool minify = lam > 0.0f;
     const bool linear = (minify ? s.min : s.mag) == PipeFilter::kLinear;
     uint32_t l0 = u.base_level, l1 = l0;
     float frac = 0.0f;
@@ -522,7 +523,7 @@ void sample_lane(const TexUnit& u, bool rect, const float c[3], const int8_t off
     }
 }
 
-// Integer formats: nearest texel of the nearest level; the border colour converts to integers.
+// Integer formats: nearest texel of the nearest level; the border colour has their bits.
 void sample_lane_i(const TexUnit& u, bool rect, const float c[3], const int8_t off[3], uint32_t layer, float lam, uint32_t out[4]) {
     const pipe::Sampler& s = u.samp;
     uint32_t l = u.base_level;
@@ -543,8 +544,7 @@ void sample_lane_i(const TexUnit& u, bool rect, const float c[3], const int8_t o
         i[k] = static_cast<int32_t>(fm::floor(x)) + off[k];
         if (!u.cube) i[k] = wrap(i[k], n[k], u.wrap[k]);
         if (i[k] < 0 && !u.cube) {
-            const bool sgn = pipe::fmt_info(u.tex.fmt).kind == pipe::kSint;
-            for (int m = 0; m < 4; ++m) out[m] = sgn ? static_cast<uint32_t>(f2i(s.border[m])) : f2u(s.border[m]);
+            for (uint32_t m = 0, n = pipe::fmt_info(u.tex.fmt).comps; m < n; ++m) __builtin_memcpy(&out[m], &s.border[m], 4);
             return;
         }
     }
@@ -690,7 +690,8 @@ void tex_sample(void* stage, const TexReq& q) {
     const Target ti = target_info(q.target);
     Reg& o = *q.dst;
     if (q.op == Op::kTxs) return tex_size(u, ti, q.target, q);
-    if (!u.ok || shader::is_ms(q.target) != (u.tex.samples > 1)) {
+    const bool ms = u.tex.target == abi::PipeTexTarget::k2DMS || u.tex.target == abi::PipeTexTarget::k2DMSArray;
+    if (!u.ok || shader::is_ms(q.target) != (ms || u.tex.samples > 1)) {
         const float v[4] = {0.0f, 0.0f, 0.0f, 1.0f};
         for (uint32_t l = 0; l < kLanes; ++l) write_lane(o, l, v, nullptr, q.ret);
         return;
@@ -752,19 +753,19 @@ void tex_sample(void* stage, const TexReq& q) {
             }
             lam[l] = lod_from(dx, dy, nd);
         }
+    } else if (q.quad && ti.cube) {
+        // Direction differences of the quad on the face each lane selected (quotient rule of the GL 4.6 section 8.13)
+        float ddx[3], ddy[3];
+        for (uint32_t k = 0; k < 3; ++k) ddx[k] = dir[1][k] - dir[0][k], ddy[k] = dir[2][k] - dir[0][k];
+        for (uint32_t l = 0; l < kLanes; ++l) {
+            float dx[3], dy[3];
+            cube_dst(dir[l], ddx, face[l], dx[0], dx[1]), cube_dst(dir[l], ddy, face[l], dy[0], dy[1]);
+            for (uint32_t k = 0; k < 2; ++k) dx[k] *= scale[k], dy[k] *= scale[k];
+            lam[l] = lod_from(dx, dy, 2);
+        }
     } else if (q.quad) {
         float dx[3], dy[3];
-        if (ti.cube) {
-            // Direction differences on the face of a covered lane: helper lanes past a face edge pick another face
-            uint32_t r = 0;
-            while (r + 1 < kLanes && !(q.lanes >> r & 1)) ++r;
-            float ddx[3], ddy[3];
-            for (uint32_t k = 0; k < 3; ++k) ddx[k] = dir[1][k] - dir[0][k], ddy[k] = dir[2][k] - dir[0][k];
-            cube_dst(dir[r], ddx, face[r], dx[0], dx[1]), cube_dst(dir[r], ddy, face[r], dy[0], dy[1]);
-            for (uint32_t k = 0; k < 2; ++k) dx[k] *= scale[k], dy[k] *= scale[k];
-        } else {
-            for (uint32_t k = 0; k < nd; ++k) dx[k] = (c[1][k] - c[0][k]) * scale[k], dy[k] = (c[2][k] - c[0][k]) * scale[k];
-        }
+        for (uint32_t k = 0; k < nd; ++k) dx[k] = (c[1][k] - c[0][k]) * scale[k], dy[k] = (c[2][k] - c[0][k]) * scale[k];
         const float lq = lod_from(dx, dy, nd);
         for (uint32_t l = 0; l < kLanes; ++l) lam[l] = lq;
     }

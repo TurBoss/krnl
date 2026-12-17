@@ -216,23 +216,28 @@ private:
 // Batched server Reply+Recv in a single sys_ring_enter (L4 ReplyWait equivalent):
 // submits optional kIpcReply + kIpcRecv together, cutting server traps per RPC in half
 // and enabling immediate direct IPC handoff when the receive queue is empty.
-inline int32_t ipc_reply_and_recv(abi::IoRing& ring, uint32_t recv_ep, abi::IpcMsg* msg_out,
-                                  bool has_reply, uint32_t reply_req_id, uint32_t reply_status,
+inline int32_t ipc_reply_and_recv(abi::IoRing& ring, const abi::Sqe& recv, bool has_reply, uint32_t reply_req_id, uint32_t reply_status,
                                   uintptr_t reply_addr = 0, uint32_t reply_len = 0) {
     if (has_reply) {
         ring_push(ring, make_sqe(abi::OpCode::kIpcReply, reply_req_id, reply_addr, reply_len, reply_status, 240));
     }
-    ring_push(ring, make_sqe(abi::OpCode::kIpcRecv, recv_ep,
-                             reinterpret_cast<uintptr_t>(msg_out), sizeof(*msg_out), 0, 241));
+    ring_push(ring, recv);
     abi::sys_ring_enter(&ring, 0);
     int32_t recv_res = abi::kErrAgain;
     abi::Cqe cqe;
     while (ring_pop_cqe(ring, cqe)) {
-        if (cqe.user_data == 241) {
+        if (cqe.user_data == recv.user_data) {
             recv_res = cqe.result;
         }
     }
     return recv_res;
+}
+
+inline int32_t ipc_reply_and_recv(abi::IoRing& ring, uint32_t recv_ep, abi::IpcMsg* msg_out,
+                                  bool has_reply, uint32_t reply_req_id, uint32_t reply_status,
+                                  uintptr_t reply_addr = 0, uint32_t reply_len = 0) {
+    return ipc_reply_and_recv(ring, make_sqe(abi::OpCode::kIpcRecv, recv_ep, reinterpret_cast<uintptr_t>(msg_out), sizeof(*msg_out), 0, 241),
+                              has_reply, reply_req_id, reply_status, reply_addr, reply_len);
 }
 
 // The call that sleeps returns kErrAgain; unless it is repeated, the next sleep finds its deadline passed and ends at once
@@ -374,19 +379,24 @@ struct Mutex {
     void reset() { state = 0; } // in a fork child: the holder is not there
 };
 
-// Microseconds since boot from /dev/time ("uptime_ms=... ticks=... us=<n>"), 0 without a clock
-inline uint64_t clock_us(abi::IoRing& ring) {
-    const int32_t fd = p9_open(ring, "/dev/time", abi::kOpenRead);
-    if (fd < 0) return 0;
+// Microseconds since boot from fd, an open /dev/time ("uptime_ms=... ticks=... us=<n>"), 0 without a clock
+inline uint64_t clock_us_of(abi::IoRing& ring, int32_t fd) {
     char buf[96]{};
     const int32_t n = p9_read(ring, fd, buf, sizeof(buf) - 1u);
-    ring_call(ring, make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 0));
     uint64_t us = 0;
     for (int32_t i = 0; i + 3 < n; ++i) {
         if (buf[i] != 'u' || buf[i + 1] != 's' || buf[i + 2] != '=' || (i && buf[i - 1] != ' ')) continue;
         for (int32_t j = i + 3; j < n && buf[j] >= '0' && buf[j] <= '9'; ++j) us = us * 10u + static_cast<uint64_t>(buf[j] - '0');
         break;
     }
+    return us;
+}
+
+inline uint64_t clock_us(abi::IoRing& ring) {
+    const int32_t fd = p9_open(ring, "/dev/time", abi::kOpenRead);
+    if (fd < 0) return 0;
+    const uint64_t us = clock_us_of(ring, fd);
+    ring_call(ring, make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 0));
     return us;
 }
 

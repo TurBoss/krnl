@@ -20,6 +20,7 @@ constexpr uint32_t kMiB = 1u << 20;
 std::vector<uint32_t> g_vram(kVram / 4);
 fb::FbDev g_card;
 std::atomic<uint64_t> g_token, g_done;
+std::atomic<bool> g_quick; // work finishes at once, else when the test says so
 std::atomic<int> g_waits, g_maps, g_unmaps;
 std::atomic<bool> g_refuse;
 
@@ -94,6 +95,7 @@ void finish_all() { g_done = g_token.load(); }
 
 void contents(bool gpu) {
     Client c(10);
+    g_quick = true;
     check(c.caps() & abi::kDrmCapShmBuffer, "the capability");
     const int maps = g_maps;
     const abi::DrmResp a = c.make(5000), b = c.make(3 * kMiB), v = c.make(8192, abi::kGemFlagBuffer);
@@ -118,6 +120,7 @@ void contents(bool gpu) {
     check(c.submit({b.handle, 0, a.handle, 0, 16}, GpuCmdOp::kPipeCopyBuffer, b.shm_id) < 0, "commands from a shared buffer are refused");
     check(c.read(a.handle, 0, 64, b.shm_id) < 0, "results into one, too");
     check(exists(b.shm_id) && c.read(b.handle, 4090, 70000, c.shm) >= 0, "and it stays as it is");
+    g_quick = false;
     c.leave(), finish_all();
     check(gone_soon(a.shm_id) && gone_soon(b.shm_id) && !g_card.sys_used, "the client leaves: all pages are free");
 }
@@ -193,7 +196,7 @@ fb::FbDev* fb::probe_fb(abi::IoRing&) {
     d.hw_wait_idle = [](fb::FbDev*) { ++g_waits, finish_all(); };
     d.hw_rest = [](fb::FbDev*) { return g_done >= g_token; };
     d.hw_fence = [](fb::FbDev*) -> uint64_t { return ++g_token; };
-    d.hw_fence_passed = [](fb::FbDev*, uint64_t token) { return token <= g_done; };
+    d.hw_fence_passed = [](fb::FbDev*, uint64_t token) { return g_quick || token <= g_done; };
     d.pipe_draw = [](fb::FbDev*, gpu::pipe::State&, const gpu::pipe::Draw&) { return false; };
     d.pipe_copy = [](fb::FbDev*, uint64_t to, uint64_t from, uint64_t n) {
         for (uint64_t i = 0; i < n; ++i) *at(to + i) = *at(from + i);

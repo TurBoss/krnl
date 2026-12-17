@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "common/mount_args.h"
 #include "common/open_files.h"
 #include "common/ring_client.h"
 #include "abi/endian.h"
@@ -151,6 +152,7 @@ struct Fat32Fs {
     bool     cache_valid[kCacheSlots];
     bool     cache_dirty[kCacheSlots];
     uint32_t cache_clock;
+    bool write_lost; // a sector could not be written when its slot was needed; the next fsync says so
 
     bool sec_io_slot(bool is_write, uint32_t sec, size_t slot) {
         abi::Sqe sq = usr::make_sqe(is_write ? abi::OpCode::kWrite : abi::OpCode::kRead,
@@ -187,9 +189,10 @@ struct Fat32Fs {
             if (cache_age[i] < oldest) { oldest = cache_age[i]; victim = i; }
         }
         if (cache_valid[victim] && cache_dirty[victim]) {
-            sec_io_slot(true, cache_sec[victim], victim);
+            if (!sec_io_slot(true, cache_sec[victim], victim)) write_lost = true;
             cache_dirty[victim] = false;
         }
+        cache_valid[victim] = false; // until the caller has filled it
         *hit = false;
         return victim;
     }
@@ -230,16 +233,18 @@ struct Fat32Fs {
     }
 
     bool fsync_all() {
+        bool ok = !write_lost;
+        write_lost = false;
         for (size_t i = 0; i < kCacheSlots; ++i) {
-            if (cache_valid[i] && cache_dirty[i]) {
-                sec_io_slot(true, cache_sec[i], i);
-                cache_dirty[i] = false;
-            }
+            if (!cache_valid[i] || !cache_dirty[i]) continue;
+            if (sec_io_slot(true, cache_sec[i], i)) cache_dirty[i] = false;
+            else ok = false;
         }
         abi::Sqe sync = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(blk_fd), 0, 0, 0, 302);
-        sync.aux[1] = 0;
-        while (usr::ring_call(*ring, sync) == abi::kErrAgain) {}
-        return true;
+        sync.flags = abi::kSqeFlagShm;
+        sync.aux[0] = shm_id;
+        sync.aux[1] = abi::kBlkSyncDrive;
+        return usr::call_service(*ring, sync) >= 0 && ok;
     }
 
     bool probe_and_mount(int32_t fd) {
@@ -822,6 +827,11 @@ void close_file(Fat32Fs& fs, uint32_t fid) {
     if (!f.is_root && f.loc.entry_sec == 0u && f.loc.first_clus >= 2u && !find_open(f.loc)) fs.free_chain(f.loc.first_clus);
 }
 
+bool is_ctl_path(abi::IoRing& ring, const abi::IpcMsg& msg) {
+    const usr::IpcPathView path(ring, msg);
+    return path.ok() && path.len() == 4 && __builtin_memcmp(path.data(), ".ctl", 4) == 0;
+}
+
 // Stores a changed size or chain, with the time of the change.
 void store_entry(Fat32Fs& fs, abi::IoRing& ring, const DirEntryLoc& loc) {
     uint16_t fdate = 0, ftime = 0;
@@ -845,32 +855,21 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     fs.shm_id = static_cast<uint32_t>(shm_id);
     fs.shm_buf = shm_buf;
 
-    // Probe partition nodes /dev/blk0p3, p1, p4, p2, then raw /dev/blk0 for a FAT32 BPB.
-    static constexpr const char* kCandidates[5] = {
-        "/dev/blk0p3", "/dev/blk0p1", "/dev/blk0p4", "/dev/blk0p2", "/dev/blk0"
-    };
-    for (size_t i = 0; i < 5 && !fs.mounted; ++i) {
-        const int32_t fd = usr::p9_open(ring, kCandidates[i], abi::kOpenRead | abi::kOpenWrite);
-        if (fd < 0) continue;
-        if (!fs.probe_and_mount(fd)) {
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 102));
-        } else if (const int32_t ex = usr::claim_device(ring, kCandidates[i], abi::kOpenRead | abi::kOpenWrite, fd); ex >= 0) {
-            fs.blk_fd = ex;
-        } else { // held exclusively elsewhere (mkfs)
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 102));
-            fs.mounted = false;
-        }
-    }
+    // Serves nothing but the volume that mount names.
+    const usr::MountArgs args(ring);
+    const char* const at = args.at ? args.at : "/fat";
+    const int32_t dev = args.open(ring);
+    if (dev < 0 || !fs.probe_and_mount(dev)) usr::exit(ring, 1);
+    fs.blk_fd = dev;
 
-    static constexpr char kFatRoot[] = "/fat";
     // op_flags=3: prefix mount + batched linked IPC chains
     const int32_t ep_root = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
-                                                               reinterpret_cast<uintptr_t>(kFatRoot),
-                                                               sizeof(kFatRoot) - 1,
+                                                               reinterpret_cast<uintptr_t>(at),
+                                                               static_cast<uint32_t>(usr::cstr_len(at)),
                                                                abi::kServePrefix | abi::kServeBatch | abi::kServeFiles, 103));
 
     abi::IpcMsg msg;
-    for (;;) {
+    for (bool ending = false;;) {
         const int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcRecv,
                                                              static_cast<uint32_t>(ep_root),
                                                              reinterpret_cast<uintptr_t>(&msg),
@@ -884,8 +883,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         usr::ClientChain* ch = (is_linked || use_last_fid) ? g_chains.get(msg.client_id) : nullptr;
         if (use_last_fid) msg.fid = ch ? ch->fid : 0u;
 
-        if (!fs.mounted) {
-            reply_status = abi::kErrNoEnt;
+        constexpr uint32_t kChanges = abi::kOpenWrite | abi::kOpenCreate | abi::kOpenTrunc;
+        const bool changes = op == static_cast<uint32_t>(abi::OpCode::kOpen) ? (msg.file_offset & kChanges) != 0 && !is_ctl_path(ring, msg)
+                           : op == static_cast<uint32_t>(abi::OpCode::kWrite) ? msg.fid != kCtlFid
+                           : op == static_cast<uint32_t>(abi::OpCode::kMkdir) || op == static_cast<uint32_t>(abi::OpCode::kUnlink) ||
+                                 op == static_cast<uint32_t>(abi::OpCode::kRename);
+        if (changes && !args.rw) {
+            reply_status = abi::kErrPerm;
         } else if (ch && ch->err < 0) {
             if (op == static_cast<uint32_t>(abi::OpCode::kClose) && use_last_fid &&
                 g_fids.open(ch->fid)) {
@@ -1019,8 +1023,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     clen = sizeof(msg.data);
                 }
                 if (clen >= 4 && src[0] == 's' && src[1] == 'y' && src[2] == 'n' && src[3] == 'c') {
-                    fs.fsync_all();
-                    reply_status = static_cast<int32_t>(clen);
+                    reply_status = fs.fsync_all() ? static_cast<int32_t>(clen) : abi::kErrIo;
+                } else if (clen == 7 && __builtin_memcmp(src, "unmount", 7) == 0) {
+                    bool in_use = false;
+                    for (size_t i = 0; i < g_fids.size(); ++i) in_use |= g_fids[i].used;
+                    ending = msg.client_uid == 0 && !in_use && fs.fsync_all();
+                    reply_status = ending ? static_cast<int32_t>(clen) : msg.client_uid ? abi::kErrPerm : in_use ? abi::kErrBusy : abi::kErrIo;
                 } else {
                     reply_status = abi::kErrInval;
                 }
@@ -1229,5 +1237,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
                                            0, 0, static_cast<uint32_t>(reply_status), 105));
+        if (ending) usr::exit(ring, 0);
     }
 }

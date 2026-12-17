@@ -2,6 +2,26 @@
 /* Copyright (C) 2026 René Rebe <rene@exactco.de> */
 /* SPDX-License-Identifier: GPL-2.0-only */
 
+.section .data
+.balign 8
+.globl hal_bootargs
+hal_bootargs:
+    .space 256
+of_find_chosen:
+    .xword of_finddevice_name, 1, 1, of_chosen_name, -1
+of_get_bootargs:
+    .xword of_getprop_name, 4, 1, 0, of_bootargs_name, hal_bootargs, 255, 0
+of_finddevice_name: .asciz "finddevice"
+of_getprop_name:    .asciz "getprop"
+of_chosen_name:     .asciz "/chosen"
+of_bootargs_name:   .asciz "bootargs"
+
+.macro RELOCATE off
+    ldx     [%l2 + \off], %g1
+    add     %g1, %l1, %g1
+    stx     %g1, [%l2 + \off]
+.endm
+
 .section .text.boot, "ax"
 .global _start
 
@@ -10,6 +30,34 @@
  *   %o4 = IEEE 1275 Open Firmware client interface entry
  */
 _start:
+    /* bootargs of /chosen: the firmware needs its own translation, trap table and addresses of this image */
+    save    %sp, -192, %sp
+    brz,pn  %i4, 9f
+    nop
+1:
+    rd      %pc, %l1
+    sethi   %hi(1b), %l2
+    or      %l2, %lo(1b), %l2
+    sub     %l1, %l2, %l1
+    sethi   %hi(of_find_chosen), %l2
+    or      %l2, %lo(of_find_chosen), %l2
+    add     %l2, %l1, %l2
+    RELOCATE 0
+    RELOCATE 24
+    RELOCATE 40
+    RELOCATE 72
+    RELOCATE 80
+    jmpl    %i4, %o7
+    mov     %l2, %o0
+    ldx     [%l2 + 32], %l3
+    cmp     %l3, -1
+    be,pn   %xcc, 9f
+    stx     %l3, [%l2 + 64]
+    jmpl    %i4, %o7
+    add     %l2, 40, %o0
+9:
+    restore
+
     /* Disable interrupts (PSTATE = PRIV | PEF = 0x14), enable FPRS.FEF, clear TL, set clean window state */
     wrpr    %g0, 0x14, %pstate
     wr      %g0, 4, %fprs

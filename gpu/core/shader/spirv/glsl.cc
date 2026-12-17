@@ -205,7 +205,9 @@ bool Front::ext_inst(const In& in) {
     if (g >= GInterpolateAtCentroid && g <= GInterpolateAtOffset) {
         if (!opt_.sample_shading || nargs < (g == GInterpolateAtCentroid ? 1 : 2)) return fail("unsupported interpolation function", g);
         const Op op = g == GInterpolateAtCentroid ? Op::kInterpC : g == GInterpolateAtSample ? Op::kInterpS : Op::kInterpO;
-        return interpolate(rid, rtype, in[5], op, op == Op::kInterpC ? Src{} : arg(1));
+        Src at = op == Op::kInterpC ? Src{} : arg(1);
+        if (op == Op::kInterpO && opt_.opengl && upper_left_) at = op2(Op::kMul, 2, at, imm4f(1.0f, -1.0f, 0.0f, 0.0f)); // y of the offset points up
+        return interpolate(rid, rtype, in[5], op, at);
     }
     if (g == GModfStruct || g == GFrexpStruct) {
         if (t->kind != kTStruct || t->count != 2) return fail("bad struct result");

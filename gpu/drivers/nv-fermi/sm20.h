@@ -174,17 +174,34 @@ enum class Unit : uint8_t { kFloat = 0, kImm32 = 2, kInt = 3, kMove = 4, kMem = 
 }
 
 // emitVFETCH (:1650): d..d+comps-1 = a[addr]; hi word 0x06000000 (bit 57 set, unlike NAK sm20.rs)
-[[nodiscard]] constexpr Insn ald(Reg d, uint16_t addr, unsigned comps) {
+// vtx: vertex address from pfetch (geometry inputs), RZ otherwise
+[[nodiscard]] constexpr Insn ald(Reg d, uint16_t addr, unsigned comps, Reg vtx = RZ) {
     using namespace sm20;
     if (!valid(d) || comps - 1 > 3 || addr >= 0x400 || (addr & 3)) return kBadInsn;
-    return base(Unit::kTex, 0x01) | f(1, 57) | f(comps - 1, 5) | reg(d, 14) | reg(RZ, 20) | reg(RZ, 26) | f(addr, 32);
+    return base(Unit::kTex, 0x01) | f(1, 57) | f(comps - 1, 5) | reg(d, 14) | reg(RZ, 20) | reg(vtx, 26) | f(addr, 32);
+}
+
+// emitPFETCH (:1634): d = address of vertex idx + vtx of the input primitive (envydis "ld p[]")
+[[nodiscard]] constexpr Insn pfetch(Reg d, Reg idx, uint16_t vtx) {
+    using namespace sm20;
+    if (!valid(d)) return kBadInsn;
+    return base(Unit::kTex, 0x00) | reg(d, 14) | reg(idx, 20) | f(vtx, 26);
+}
+
+// emitOUT (:1692): d = output handle after emitting the vertex of handle h and / or ending its strip
+[[nodiscard]] constexpr Insn gs_out(Reg d, Reg h, bool emit, bool restart, uint8_t stream) {
+    using namespace sm20;
+    if (!valid(d) || stream > 3) return kBadInsn;
+    return base(Unit::kTex, 0x07) | f(emit, 5) | f(restart, 6) | reg(d, 14) | reg(h, 20) |
+           (stream ? f(3, 46) | f(stream, 26) : reg(RZ, 26));
 }
 
 // emitEXPORT (:1670): a[addr] = s..s+comps-1; hi word 0x0a000000
-[[nodiscard]] constexpr Insn ast(uint16_t addr, Reg s, unsigned comps) {
+// out: output handle of a geometry program (gs_out), RZ otherwise
+[[nodiscard]] constexpr Insn ast(uint16_t addr, Reg s, unsigned comps, Reg out = RZ) {
     using namespace sm20;
     if (!valid(s) || comps - 1 > 3 || addr >= 0x400 || (addr & ((comps == 3 ? 4 : comps) * 4 - 1))) return kBadInsn;
-    return base(Unit::kTex, 0x02) | f(1, 57) | f(comps - 1, 5) | reg(RZ, 20) | reg(s, 26) | f(addr, 32) | reg(RZ, 49);
+    return base(Unit::kTex, 0x02) | f(1, 57) | f(comps - 1, 5) | reg(RZ, 20) | reg(s, 26) | f(addr, 32) | reg(out, 49);
 }
 
 // emitINTERP (:1759) + emitInterpMode (:1725); perspective multiplies by w (PINTERP)
@@ -372,7 +389,7 @@ enum class TexHwDim : uint8_t { k1d = 0, k1dArray = 1, k2d = 2, k2dArray = 3, k3
 
 // emitMOV of a system value (:2047), sreg numbers of getSRegEncoding (:1990)
 enum class SReg : uint8_t {
-    kLaneId = 0x00, kTidX = 0x21, kTidY, kTidZ, kCtaIdX = 0x25, kCtaIdY, kCtaIdZ,
+    kLaneId = 0x00, kInvocationId = 0x11, kTidX = 0x21, kTidY, kTidZ, kCtaIdX = 0x25, kCtaIdY, kCtaIdZ,
     kNtidX = 0x29, kNtidY, kNtidZ, kNctaIdX = 0x2d, kNctaIdY, kNctaIdZ
 };
 [[nodiscard]] constexpr Insn s2r(Reg d, SReg s) {
@@ -494,6 +511,8 @@ enum class SuDim : uint8_t { k1d = 0, k2d = 1, kE2d = 3 }; // e2d: x, y and a th
 // One set of constant texel offsets in the s1 tuple after the lod / derivatives, before the reference (emitTEX
 // useOffsets == 1, packed by NVC0LoweringPass::handleTEX)
 [[nodiscard]] constexpr Insn tex_offsets(Insn i) { return i | Insn{1} << 54; }
+// TLD of a multisampled TIC: the sample index follows lod and offsets in s1 (envydis texms, bit 55)
+[[nodiscard]] constexpr Insn tex_ms(Insn i) { return i | Insn{1} << 55; }
 [[nodiscard]] constexpr uint32_t tex_offset_word(const int8_t* o) {
     return (o[0] & 0xfu) | (o[1] & 0xfu) << 4 | (o[2] & 0xfu) << 8;
 }

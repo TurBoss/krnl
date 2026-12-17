@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "common/mount_args.h"
 #include "common/open_files.h"
 #include "common/ring_client.h"
 #include "abi/endian.h"
@@ -280,26 +281,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     fs.shm_id = static_cast<uint32_t>(shm_id);
     fs.shm_buf = shm_buf;
 
-    static constexpr const char* kCandidates[5] = {
-        "/dev/blk0p4", "/dev/blk0p3", "/dev/blk0p1", "/dev/blk0p2", "/dev/blk0"
-    };
-    for (size_t i = 0; i < 5 && !fs.mounted; ++i) {
-        const int32_t fd = usr::p9_open(ring, kCandidates[i], abi::kOpenRead);
-        if (fd < 0) continue;
-        if (!fs.probe_and_mount(fd)) {
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 102));
-        } else if (const int32_t ex = usr::claim_device(ring, kCandidates[i], abi::kOpenRead, fd); ex >= 0) {
-            fs.blk_fd = ex;
-        } else { // held exclusively elsewhere (mkfs)
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 102));
-            fs.mounted = false;
-        }
-    }
+    // Serves nothing but the volume that mount names.
+    const usr::MountArgs args(ring);
+    const char* const at = args.at ? args.at : "/iso";
+    const int32_t dev = args.open(ring);
+    if (dev < 0 || !fs.probe_and_mount(dev)) usr::exit(ring, 1);
+    fs.blk_fd = dev;
 
-    static constexpr char kIsoRoot[] = "/iso";
     const int32_t ep_root = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
-                                                               reinterpret_cast<uintptr_t>(kIsoRoot),
-                                                               sizeof(kIsoRoot) - 1,
+                                                               reinterpret_cast<uintptr_t>(at),
+                                                               static_cast<uint32_t>(usr::cstr_len(at)),
                                                                abi::kServePrefix | abi::kServeBatch | abi::kServeFiles, 103));
 
     abi::IpcMsg msg;

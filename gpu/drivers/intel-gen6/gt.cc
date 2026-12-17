@@ -38,6 +38,7 @@ void status_hook(FbDev* self, gpu::Vec<char>& out) {
     // Looking at its clock would wake the GT.
     if (d.power.awake) add(out, " gt_mhz=", (d.rd(reg::kRpStat) >> (d.hsw() ? 7 : 8) & 0x7f) * kStepMhz);
     add(out, " gt_request_mhz=", d.power.clock * kStepMhz);
+    if (d.irq.on) add(out, " irq_sleeps=", d.irq.sleeps);
     add(out, " rc6=", d.power.rc6 ? 1u : 0u);
     add(out, " rc6_ms=", uint64_t{d.rd(reg::kRc6Time)} * 128 / 100000);
     const uint32_t plane = d.disp.pipe;
@@ -47,6 +48,11 @@ void status_hook(FbDev* self, gpu::Vec<char>& out) {
     if (Crc c; crc_read(d, c)) {
         add(out, " crc_frame=", c.frame), add(out, " crc=", c.sum[0]);
         for (uint32_t i = 1; d.snb() && i < 3; ++i) add(out, ":", c.sum[i]);
+    }
+    if (const Render* r = d.r3d) {
+        add(out, " shadows=", r->shadows_made), add(out, " shadow_kib=", r->shadow_bytes >> 10);
+        add(out, " stencil_copies=", r->stencil_copies), add(out, " stencil_copy_kib=", r->stencil_bytes >> 10);
+        add(out, " shader_tests=", r->shader_tests);
     }
     if (d.disp.self_refresh) add(out, " self_refresh=1 underrun=", underrun_seen(d) ? 1u : 0u);
 }
@@ -62,6 +68,8 @@ bool set_hook(FbDev* self, const char* key, size_t len, uint32_t value) {
     if (is("rc6")) return rc6_enable(d, value != 0), true;
     if (is("crc")) return crc_set(d, value);
     if (is("plane_tiled")) return !value && d.disp.crc && show_untiled(d);
+    if (is("fence_irq")) return value ? irq_start(d, d.irq.line) : irq_stop(d), true;
+    if (is("fence_near")) return d.irq.near = value, true;
     if (is("watermarks")) return watermarks(d, value != 0), true;
     if (is("clock_floor")) return clock_floor(d, value != 0), true;
     return render_set(d, key, len, value);
@@ -78,8 +86,21 @@ void sleep(Device& d) {
     d.power.awake = false;
 }
 
+// Lost engines get another reset at growing intervals; false when there is nothing left to try or to do
+bool try_return(Device& d) {
+    constexpr uint32_t kTries = 8, kFirstUs = 1000000;
+    if (d.tries == kTries) return false;
+    const uint64_t now = d.sys.now_us();
+    if (now < d.next_try) return true;
+    d.next_try = now + (uint64_t{kFirstUs} << d.tries++);
+    if (d.r3d) (void)draws_submit(d); // open draws use memory that goes back; without their engine they are dropped
+    if (engines_return(d)) d.tries = 0;
+    return true;
+}
+
 bool rest_hook(FbDev* self) {
     Device& d = dev(self);
+    if (d.hw_lost) return !try_return(d);
     Engine* const engines[] = {d.rcs, d.bcs};
     for (Engine* e : engines)
         if (e && !engine_poll(*e, request_seqno(*e))) return false;

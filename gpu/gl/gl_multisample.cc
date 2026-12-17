@@ -20,7 +20,7 @@ uint32_t sample_count(uint32_t n) {
     return 0u;
 }
 
-uint32_t sample_count(uint32_t n, abi::PipeFmt f) { return fmt_can(f, abi::kFmtCapMultisample) ? sample_count(n) : 0u; }
+uint32_t sample_count(uint32_t n, abi::PipeFmt f) { return fmt_can(f, abi::kFmtCapMultisample) ? sample_count(n) : n == 1u; }
 
 } // namespace glint
 

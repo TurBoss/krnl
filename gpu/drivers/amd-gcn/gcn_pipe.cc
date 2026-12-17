@@ -17,7 +17,8 @@ size_t gcn_settings_str(const GcnDev* d, char* buf, size_t p) {
         bool on;
     } set[] = {{" upload_gpu=", d->upload_gpu}, {" ring_write=", d->ring_write}, {" tex_2d=", d->tex_2d},
                {" fast_clear=", d->fast_clear}, {" hiz=", d->hiz}, {" dma_clear=", d->dma_clear}, {" blit_draw=", d->blit_draw},
-               {" gfx_stores=", d->gfx_stores}, {" msaa=", d->msaa_caps}, {" tess=", d->tess}};
+               {" gfx_stores=", d->gfx_stores}, {" msaa=", d->msaa_caps}, {" tess=", d->tess}, {" compute=", d->compute},
+               {" fences=", d->base.hw_fence != nullptr}};
     for (const auto& s : set) p = usr::append_str(buf, p, s.key), buf[p++] = s.on ? '1' : '0';
     return p;
 }
@@ -472,6 +473,7 @@ uint32_t map_wrap(abi::PipeWrap w) {
         case abi::PipeWrap::kClampToEdge:    return 2u; // SQ_TEX_CLAMP_LAST_TEXEL
         case abi::PipeWrap::kClampToBorder:  return 6u; // SQ_TEX_CLAMP_BORDER
         case abi::PipeWrap::kClamp:          return 4u; // SQ_TEX_CLAMP_HALF_BORDER (radeonsi si_tex_wrap)
+        case abi::PipeWrap::kMirrorClampToEdge: return 3u; // SQ_TEX_MIRROR_ONCE_LAST_TEXEL
         default:                             return 0u;
     }
 }
@@ -595,23 +597,25 @@ void pipe_caps_hook(FbDev* self, abi::PipeCaps& c) {
                  abi::kPipeFeatNpot | abi::kPipeFeatIndepBlend | abi::kPipeFeatDepthClamp |
                  abi::kPipeFeatTexFloat | abi::kPipeFeatRtFloat | abi::kPipeFeatInstancing |
                  abi::kPipeFeatTex3d | abi::kPipeFeatTexCube | abi::kPipeFeatTexArray | abi::kPipeFeatTexCubeArray |
-                 abi::kPipeFeatShadow | abi::kPipeFeatCubeFaces | abi::kPipeFeatTexOffset | abi::kPipeFeatCompute |
+                 abi::kPipeFeatShadow | abi::kPipeFeatCubeFaces | abi::kPipeFeatTexOffset |
                  abi::kPipeFeatTexCompressed | abi::kPipeFeatTexRgtc | abi::kPipeFeatSrgb | abi::kPipeFeatFmtWide |
                  abi::kPipeFeatDepthFloat | abi::kPipeFeatDualSrc | abi::kPipeFeatStreamOut |
                  abi::kPipeFeatGeometry;
     c.features2 = abi::kPipeFeat2TexBptc | abi::kPipeFeat2CullDistance | abi::kPipeFeat2FineDerivatives | abi::kPipeFeat2TargetReads |
                   abi::kPipeFeat2MultiViewport | abi::kPipeFeat2DepthBounds | abi::kPipeFeat2PipelineStats |
                   abi::kPipeFeat2GroupVote | abi::kPipeFeat2HelperInput | abi::kPipeFeat2FloatExchange |
-                  abi::kPipeFeat2Doubles | abi::kPipeFeat2DoubleFma; // native v_*_f64, the rest by lower_doubles()
+                  abi::kPipeFeat2Doubles | abi::kPipeFeat2DoubleFma | // native v_*_f64, the rest by lower_doubles()
+                  abi::kPipeFeat2MirrorClamp;
     // multisampled targets and textures in 2D macro tiles on CIK / VI, at the standard sample locations; sample
     // shading runs every sample
+    if (gcn_dev(self)->compute) c.features |= abi::kPipeFeatCompute;
     c.sample_counts = 1u;
     if (gcn_dev(self)->gen != GcnGen::kSi && gcn_dev(self)->msaa_caps) {
         c.sample_counts |= 2u | 4u | 8u, c.features |= abi::kPipeFeatTexMs;
         c.features2 |= abi::kPipeFeat2SampleShading | abi::kPipeFeat2EmptySamples;
     }
-    c.max_tex_size = 8192u;
-    c.max_cube_size = 8192u;
+    c.max_tex_size = 16384u; // T# WIDTH and HEIGHT minus one in 14 bits, kGcnMaxRtDim
+    c.max_cube_size = 16384u;
     c.samples_bits = 63; // ZPASS_DONE counts below the valid bit
     c.max_tex3d_size = 2048u;
     c.max_layers = 2048u; // GFX6-8 (Mesa max_texture_array_layers)
@@ -1752,9 +1756,6 @@ const char* samples_refusal(const GcnDev* d, const P::State& st) {
     if (n <= 1u) return nullptr;
     if (d->gen == GcnGen::kSi) return "multisampling on SI";
     if ((st.rs.flags & abi::kPipeRsMultisample) && st.ms.alpha_to_one) return "alpha to one";
-    if ((st.rs.flags & abi::kPipeRsMultisample) && st.ms.alpha_to_coverage && st.fs &&
-        (gcn_sh(st.fs)->writes_depth || gcn_sh(st.fs)->writes_mask))
-        return "alpha to coverage with a depth or sample mask output";
     return nullptr;
 }
 
@@ -1763,6 +1764,7 @@ bool ms_raster(const P::State& st) { return (st.rs.flags & abi::kPipeRsMultisamp
 const char* raster_refusal(const P::State& st, abi::PipePrim p, const GcnPipeShader* fs) {
     const uint32_t f = st.rs.flags;
     (void)fs;
+    if (f & abi::kPipeRsDiscard) return nullptr;
     if ((f & abi::kPipeRsPointSmooth) && point_raster(st, p) && !ms_raster(st)) return "smooth points";
     if ((f & abi::kPipeRsLineSmooth) && line_raster(st, p) && !ms_raster(st)) return "smooth lines";
     return nullptr;
@@ -1773,36 +1775,36 @@ const char* raster_refusal(const P::State& st, abi::PipePrim p, const GcnPipeSha
 // the quads and a fragment shader variant that weights alpha by coverage and stipple.
 bool aa_lines(const P::State& st, const P::Draw& dr) {
     using PP = abi::PipePrim;
-    return (st.rs.flags & abi::kPipeRsLineSmooth) && !ms_raster(st) &&
+    return (st.rs.flags & abi::kPipeRsLineSmooth) && !(st.rs.flags & abi::kPipeRsDiscard) && !ms_raster(st) &&
            (dr.prim == PP::kLines || dr.prim == PP::kLineStrip || dr.prim == PP::kLineLoop);
+}
+
+// The outputs of a vertex shader or the inputs of a fragment shader, read once from its module
+const gpu::Vec<S::Io>* shader_io(GcnPsVariants& v, bool inputs) {
+    if (!v.io_read) {
+        S::Module m;
+        if (!S::deserialize(v.wire.data(), v.wire.size(), m)) return nullptr;
+        for (const S::Io& o : inputs ? m.inputs : m.outputs)
+            if (!v.io.push(o)) return nullptr;
+        v.io_read = true;
+    }
+    return &v.io;
 }
 
 // The line geometry shader of the vertex shader for the flat inputs of the fragment shader and the provoking vertex
 GcnPipeShader* line_gs(GcnDev* d, const P::State& st) {
     GcnPsVariants& vv = *gcn_sh(st.vs)->variants;
-    const GcnPipeShader* fs = gcn_sh(st.fs);
-    if (!vv.outs_read) {
-        S::Module m;
-        if (!S::deserialize(vv.wire.data(), vv.wire.size(), m)) return no(d, "line geometry shader"), nullptr;
-        for (const S::Io& o : m.outputs)
-            if (!vv.outs.push(o)) return no(d, "out of memory"), nullptr;
-        vv.outs_read = true;
-    }
-    if (vv.outs.size() > 63u) return no(d, "line geometry shader outputs", vv.outs.size()), nullptr;
-    uint64_t flat = 0u;
-    for (uint32_t i = 0u; i < vv.outs.size(); ++i) {
-        const S::Io& o = vv.outs[i];
-        bool f = (o.sem == S::Sem::kColor || o.sem == S::Sem::kBackColor) && (st.rs.flags & abi::kPipeRsFlatShade);
-        for (uint32_t k = 0u; k < fs->num_params; ++k)
-            f = f || (fs->varyings[k].sem == o.sem && fs->varyings[k].index == o.index && fs->varyings[k].interp == S::Interp::kFlat);
-        flat |= uint64_t{f} << i;
-    }
+    const gpu::Vec<S::Io>* outs = shader_io(vv, false);
+    const gpu::Vec<S::Io>* ins = shader_io(*gcn_sh(st.fs)->variants, true);
+    if (!outs || !ins) return no(d, "line geometry shader"), nullptr;
+    if (outs->size() > 63u) return no(d, "line geometry shader outputs", outs->size()), nullptr;
+    const uint64_t flat = gpu::core::util::line_aa_flat(*outs, *ins, st.rs.flags);
     const bool first = st.rs.flags & abi::kPipeRsFlatFirst;
     const uint64_t key = flat | uint64_t{first} << 63;
     for (const GcnLineGs& g : vv.line_gs)
         if (g.key == key) return g.gs;
     S::Module m;
-    if (!gpu::core::util::line_aa_gs(vv.outs, flat, first, m)) return no(d, "line geometry shader"), nullptr;
+    if (!gpu::core::util::line_aa_gs(*outs, flat, first, m)) return no(d, "line geometry shader"), nullptr;
     GcnPipeShader* g = gs_create(d, m);
     if (!g) return nullptr;
     if (!vv.line_gs.push({key, g})) {
@@ -1836,6 +1838,7 @@ P::State* aa_line_state(GcnDev* d, const P::State& st, const P::Draw& dr) {
     if ((f & abi::kPipeRsLineStipple) && dr.prim != PP::kLines) return no(d, "stippled smooth line strips"), nullptr;
     if (st.views > 1u) return no(d, "smooth lines in several viewports", st.views), nullptr;
     if (!gcn_sh(st.vs)->variants || !gcn_sh(st.fs)->variants) return no(d, "smooth line shaders"), nullptr;
+    if (!gpu::core::util::line_aa_draw(st, dr)) return no(d, "smooth lines on integer targets"), nullptr; // the rest above
     GcnPipeShader* gs = line_gs(d, st);
     GcnPipeShader* fs = gs ? line_fs(d, st) : nullptr;
     if (!fs) return nullptr;
@@ -1846,9 +1849,7 @@ P::State* aa_line_state(GcnDev* d, const P::State& st, const P::Draw& dr) {
     P::State& as = *d->aa_st;
     as = st;
     as.gs = reinterpret_cast<P::Shader*>(gs), as.gs_ir = nullptr, as.fs = reinterpret_cast<P::Shader*>(fs);
-    as.rs.flags &= ~(abi::kPipeRsLineSmooth | abi::kPipeRsLineStipple | abi::kPipeRsTwoSide | abi::kPipeRsFlatShade |
-                     abi::kPipeRsPolyStipple | abi::kPipeRsOffsetFill | abi::kPipeRsOffsetLine | abi::kPipeRsOffsetPoint);
-    as.rs.cull = abi::PipeCull::kNone, as.rs.poly_front = as.rs.poly_back = abi::PipePolyMode::kFill;
+    gpu::core::util::line_aa_raster(as.rs);
     P::CBuf cb;
     cb.cpu = reinterpret_cast<const uint8_t*>(d->aa_cb), cb.bytes = sizeof(d->aa_cb);
     as.cb[P::kStageGs][0] = cb, as.cb[1][gcn_sh(st.fs)->variants->line_cb] = cb;
@@ -2023,14 +2024,16 @@ uint32_t target_rows(const P::State& st) {
 bool wrap_border(abi::PipeWrap w, bool linear) {
     return w == abi::PipeWrap::kClampToBorder || (linear && w == abi::PipeWrap::kClamp);
 }
-uint32_t border_word(GcnDev* d, const P::Sampler& s) {
+uint32_t border_word(GcnDev* d, const P::Sampler& s, bool integer) {
     const bool lin = s.min == abi::PipeFilter::kLinear || s.mag == abi::PipeFilter::kLinear;
     if (!wrap_border(s.wrap[0], lin) && !wrap_border(s.wrap[1], lin) && !wrap_border(s.wrap[2], lin)) return 0u;
-    const float* c = s.border;
-    if (c[0] == 0.0f && c[1] == 0.0f && c[2] == 0.0f && (c[3] == 0.0f || c[3] == 1.0f)) return c[3] == 0.0f ? 0u : 1u << 30;
-    if (c[0] == 1.0f && c[1] == 1.0f && c[2] == 1.0f && c[3] == 1.0f) return 2u << 30;
-    GcnBorder b;
-    for (uint32_t k = 0u; k < 4u; ++k) b.c[k] = f32_bits(c[k]);
+    constexpr uint32_t kOne = 0x3f800000u;
+    GcnBorder b; // compared as bits, integers may look like any float
+    static_assert(sizeof b.c == sizeof s.border);
+    __builtin_memcpy(b.c, s.border, sizeof b.c);
+    // integer formats and stencil: a preset's 1 would read as 1.0 or as integer 1, so only all zero is one
+    if (!(b.c[0] | b.c[1] | b.c[2]) && (!b.c[3] || (b.c[3] == kOne && !integer))) return b.c[3] ? 1u << 30 : 0u;
+    if (!integer && b.c[0] == kOne && b.c[1] == kOne && b.c[2] == kOne && b.c[3] == kOne) return 2u << 30;
     uint32_t i = 0u;
     while (i < d->bc.size() && __builtin_memcmp(d->bc[i].c, b.c, sizeof b.c)) ++i;
     if (i == d->bc.size()) {
@@ -2266,7 +2269,7 @@ uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t m
         // GFX8 ANISO_OVERRIDE: single-level textures filter without anisotropy (radeonsi's default)
         sm[2] = abi::cpu_to_le32(bias8 | (mag_f << 20) | (min_f << 22) | (mip_f << 26) |
                                  (d->gen == GcnGen::kVi ? 1u << 31 : 0u));
-        sm[3] = abi::cpu_to_le32(border_word(d, tb.samp));
+        sm[3] = abi::cpu_to_le32(border_word(d, tb.samp, P::fmt_is_integer(tb.tex.fmt) || tb.tex.stencil));
     }
     if (stg == 1u) for (uint32_t i = 0u; i < 24u; ++i) d->dbg_tex[i] = ttab[i]; // T# and S# of units 0, 1 for ctl
     return ttab_mc;
@@ -2551,11 +2554,8 @@ void cpu_write_wait(GcnDev* d, uint64_t lo, uint64_t hi) {
     if (!used) return;
     const auto* wb = reinterpret_cast<const volatile uint32_t*>(d->wb_va);
     if (d->ring_wptr != d->ring_committed_wptr) gcn_ring_commit(d);
-    for (uint32_t spin = 0u; spin < 5000000u; ++spin) {
-        if ((spin & 31u) == 0u) gcn_hdp_flush(d);
-        if (static_cast<int32_t>(abi::le32_to_cpu(wb[kWbDrawIdx]) - need) >= 0) return;
-        asm volatile("" ::: "memory");
-    }
+    if (gcn_poll(d, 5000000u, 31u, [&](uint32_t) { return static_cast<int32_t>(abi::le32_to_cpu(wb[kWbDrawIdx]) - need) >= 0; }))
+        return;
     gcn_wait_idle(&d->base); // the idle path takes down a hung ring
 }
 
@@ -2573,6 +2573,8 @@ void emit_msaa(GcnDev* d, const P::State& st, const P::Blend& b0, bool int0, boo
         r.eqaa |= ln | ln << 8 | ln << 12; // anchors, mask export, alpha to mask
         r.locs_n = n;
     }
+    // DECOMPRESS_Z_ON_FLUSH: "Should be set to 0 for 1xAA and 2xAA and 1 for 4xAA and 8xAA" (CIK register reference)
+    if (n >= 4u) r.ro2 = 1u << 8;
     if (on) {
         r.aa_config = ln | kMaxDist[ln] << 13 | ln << 20; // MSAA_NUM_SAMPLES, MAX_SAMPLE_DIST, MSAA_EXPOSED_SAMPLES
         r.line_cntl = 1u << 9;                            // EXPAND_LINE_WIDTH
@@ -2623,6 +2625,7 @@ void emit_msaa(GcnDev* d, const P::State& st, const P::Blend& b0, bool int0, boo
         pm4_set_context_reg_seq(emit, kCtxPaScAaMaskX0Y0X1Y0, v, 2u);
     }
     if (r.a2m != c.a2m) pm4_set_context_reg(emit, 0x28B70u, r.a2m); // DB_ALPHA_TO_MASK
+    if (r.ro2 != c.ro2) pm4_set_context_reg(emit, 0x28010u, r.ro2); // DB_RENDER_OVERRIDE2
     r.mode1 = gcn_sc_mode_cntl1(gcn_tile_pipes(d), dst_linear, r.iter);
     if (r.mode1 != c.mode1) pm4_set_context_reg(emit, kCtxPaScModeCntl1, r.mode1);
     if (r.iter != c.iter) pm4_set_context_reg(emit, kCtxSpiBarycCntl, r.iter ? 2u << 16 : 0u);
@@ -3116,11 +3119,9 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
             if (!d->db_decompress) hz->dirty = true;
         }
         pm4_set_context_reg(emit, 0x28ABCu, hz ? 2u : 0u); // DB_HTILE_SURFACE FULL_CACHE
-        // float depth without depth clamping keeps shader depth outside [0, 1]: DISABLE_VIEWPORT_CLAMP (radv)
-        const bool zf32 = st.zs.fmt == P::PipeFmt::kZ32Float || st.zs.fmt == P::PipeFmt::kZ32FloatS8X24Uint;
-        const bool no_vp_clamp = zf32 && fs->writes_depth && !(st.rs.flags & abi::kPipeRsDepthClamp);
-        pm4_set_context_reg(emit, kCtxDbRenderOverride, (hz ? 0u : (2u << 0) | (2u << 2) | (2u << 4)) | // FORCE_HIZ/HIS_DISABLE
-                                                             (no_vp_clamp ? 1u << 16 : 0u));
+        // shader depth on float targets is clamped as well (GL 4.6 section 15.2.3; Vulkan leaves values outside the
+        // range undefined): no DISABLE_VIEWPORT_CLAMP
+        pm4_set_context_reg(emit, kCtxDbRenderOverride, hz ? 0u : (2u << 0) | (2u << 2) | (2u << 4)); // FORCE_HIZ/HIS_DISABLE
         pm4_set_context_reg(emit, kCtxDbZReadBase, zbase);
         pm4_set_context_reg(emit, kCtxDbZWriteBase, zbase);
         pm4_set_context_reg(emit, kCtxDbDepthSize, (zp8 & 0x7FFu) | ((zh8 & 0x7FFu) << 11));
@@ -3261,7 +3262,8 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
                                                            (per_line ? 1u : 2u) << 29); // AUTO_RESET_CNTL
     }
     const bool msaa = P::target_samples(st) > 1u && (st.rs.flags & abi::kPipeRsMultisample);
-    pm4_set_context_reg(emit, kCtxPaScModeCntl0, (stipple ? 1u << 2 : 0u) | (msaa ? 1u : 0u)); // LINE_STIPPLE, MSAA_ENABLE
+    // LINE_STIPPLE, VPORT_SCISSOR_ENABLE (the per-viewport scissors above), MSAA_ENABLE
+    pm4_set_context_reg(emit, kCtxPaScModeCntl0, (stipple ? 1u << 2 : 0u) | 1u << 1 | (msaa ? 1u : 0u));
     emit_msaa(d, st, st.blend[0], st.ncolor && st.color[0].valid() && P::fmt_is_integer(st.color[0].fmt),
               fs->raster & kGcnFsPerSample, dst_linear);
     // the stipple needs SWITCH_ON_EOP (and WD_SWITCH_ON_EOP from CIK)
@@ -3280,8 +3282,11 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         if (eoi && (gcn_hawaii(d) || (d->gen == GcnGen::kVi && gs))) ia_multi |= 1u << 16;
         if (eoi && dev_in(d, 0x6640u, 0x665Fu) && dr.instances > 1u) ia_multi |= 1u << 16;
     }
-    if (d->gen == GcnGen::kCik) pm4_set_uconfig_reg(emit, kUcIaMultiVgtParam, ia_multi);
-    else pm4_set_context_reg(emit, kCtxIaMultiVgtParam, ia_multi);
+    // a context register up to GFX8 (amdgpu gfx_7/gfx_8 mmIA_MULTI_VGT_PARAM 0xa2aa), SET_CONTEXT_REG INDEX 1 from
+    // GFX7 on (radeonsi radeon_opt_set_context_reg_idx)
+    emit(pm4_type3(kPm4SetContextReg, 2u));
+    emit(((kCtxIaMultiVgtParam - kPm4ContextRegBase) >> 2) | (d->gen != GcnGen::kSi ? 1u << 28 : 0u));
+    emit(ia_multi);
     // FLAT_SHADE inputs take the provoking vertex; point sprites replace PT_SPRITE_TEX inputs by (s, t, 0, 1)
     pm4_set_context_reg(emit, kCtxSpiInterpControl0,
                         1u | ((st.rs.flags & abi::kPipeRsPointSprite) ? 1u << 1 : 0u) | 2u << 2 | 3u << 5 | 0u << 8 |
@@ -3340,7 +3345,9 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     pm4_set_context_reg(emit, kCtxSpiPsInputAddr, fs->ps_input_ena);
     for (uint32_t k = 0u; k < fs->num_params; ++k) {
         const auto& fi = fs->varyings[k];
-        uint32_t cntl = (3u << 8) | (1u << 5); // default (0,0,0,1) if unmatched
+        // unmatched: DEFAULT_VAL 1 (0,0,0,1); integer system values nobody writes read 0 (DEFAULT_VAL 0)
+        const bool sysval = fi.sem == S::Sem::kLayer || fi.sem == S::Sem::kViewport || fi.sem == S::Sem::kPrimitiveId;
+        uint32_t cntl = (sysval ? 0u : 1u << 8) | (1u << 5);
         // unqualified colour inputs follow the flat shading state
         const bool col = fi.sem == S::Sem::kColor || fi.sem == S::Sem::kBackColor;
         const bool flat = fi.interp == S::Interp::kFlat || (col && (st.rs.flags & abi::kPipeRsFlatShade));
@@ -5133,8 +5140,7 @@ bool cs_launch(GcnDev* d, const P::State& st, const GcnPipeShader* cs, const uin
     const uint32_t cu_en[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
     pm4_set_sh_reg_seq(emit, kShComputeStaticThreadMgmtSe0, cu_en, 2u);
     if (d->gen != GcnGen::kSi) pm4_set_sh_reg_seq(emit, kShComputeStaticThreadMgmtSe2, cu_en, 2u);
-    if (cs->uses_scratch)
-        pm4_set_sh_reg(emit, kShComputeTmpringSize, d->scratch_waves | (d->scratch_wave_bytes >> 10) << 12);
+    pm4_set_sh_reg(emit, kShComputeTmpringSize, cs->uses_scratch ? d->scratch_waves | (d->scratch_wave_bytes >> 10) << 12 : 0u);
     const uint64_t pc = (d->vram_mc_base + cs->code_off) >> 8;
     const uint32_t pgm[2] = {static_cast<uint32_t>(pc), static_cast<uint32_t>(pc >> 32)};
     pm4_set_sh_reg_seq(emit, kShComputePgmLo, pgm, 2u);
@@ -5397,6 +5403,7 @@ bool pipe_dispatch_hook(FbDev* self, P::State& st, const P::Dispatch& dp) {
     if (!d->ring_ready) return no(d, "no command ring");
     GcnPipeShader* cs = st.cs ? gcn_sh(st.cs) : nullptr;
     if (!cs || cs->stage != S::Stage::kCompute) return no(d, "compute shader");
+    if (!d->compute) return no(d, "compute switched off");
     if (!fc_resolve_state(d, st) || !hz_resolve_state(d, st)) return false;
     const bool indirect = dp.indirect.size >= 12u;
     if (!indirect)
@@ -5723,8 +5730,8 @@ QueryState query_result_hook(FbDev* self, P::Query* hq, bool wait, uint64_t& val
 } // namespace
 
 // Debug settings of /dev/fb0/ctl "set <key> <value>": scratch_waves (cap, 0 = computed), scratch_even, sync, tex_2d,
-// tex_nobc, cpu_flip, novsync, upload_gpu, ring_write, fast_clear, hiz, dma_clear, blit_draw, gfx_stores, msaa and tess
-// (caps of contexts created afterwards), trace
+// tex_nobc, cpu_flip, novsync, upload_gpu, ring_write, fast_clear, hiz, dma_clear, blit_draw, gfx_stores, msaa, tess and
+// compute (caps of contexts created afterwards), fences (hw_fence and hw_fence_passed), trace
 bool hw_set_hook(FbDev* self, const char* key, size_t len, uint32_t v) {
     GcnDev* d = gcn_dev(self);
     auto is = [&](const char* k) {
@@ -5752,6 +5759,12 @@ bool hw_set_hook(FbDev* self, const char* key, size_t len, uint32_t v) {
     if (is("gfx_stores")) return d->gfx_stores = v != 0u, true;
     if (is("msaa")) return d->msaa_caps = v != 0u, true;
     if (is("tess")) return d->tess = v != 0u, true;
+    if (is("compute")) return d->compute = v != 0u, true;
+    if (is("fences")) { // off: gpu-srv waits for idle instead, and no token of the hooks is pending
+        if (!v) gcn_wait_idle(self);
+        self->hw_fence = v ? gcn_fence : nullptr, self->hw_fence_passed = v ? gcn_fence_passed : nullptr;
+        return true;
+    }
     if (is("trace")) {
         d->dbg_trace = v != 0u, d->trace_copies = v == 2u, d->trace_next = 0u, d->trace_parsed = d->ring_wptr, d->trace_ops.clear(), d->trace_vb.clear();
         return true;
@@ -5779,6 +5792,8 @@ void gcn_pipe_attach(GcnDev* d) {
     b.pipe_tex_copy       = pipe_tex_copy_hook;
     b.pipe_tex_read       = pipe_tex_read_hook;
     b.hw_vram_free        = hw_vram_free_hook;
+    b.hw_fence            = gcn_fence;
+    b.hw_fence_passed     = gcn_fence_passed;
     b.hw_vram_reclaim     = gcn_vram_reclaim;
     b.hw_read_rect        = hw_read_rect_hook;
     b.pipe_write          = pipe_write_hook;
@@ -5791,6 +5806,7 @@ void gcn_pipe_attach(GcnDev* d) {
     b.pipe_query_result   = query_result_hook;
     // LINEAR_ALIGNED targets and LINEAR_GENERAL textures; each draw flushes HDP and syncs the texture cache
     b.pipe_2d_pitch = 256u, b.pipe_tex_linear = true, b.pipe_cpu_upload = true;
+    b.pipe_tex_vram = true; // the GPU reaches VRAM and the GART only: a target or texture without either fails at creation
     b.pipe_tex_views = true; // view targets and layer ranges in the T#, FORCE_UNNORMALIZED samplers
 }
 
@@ -5824,6 +5840,39 @@ bool gcn_track_add(GcnDev* d, uint64_t lo, uint64_t hi, bool write) {
 void gcn_track_done(GcnDev* d, bool ok) {
     d->untracked = !ok;
     d->tracked_work = d->ring_work;
+}
+
+// FbDev::hw_fence: amdgpu's gfx fence without a wait. Caches are flushed with it, so gpu-srv may reuse the memory of
+// the work before once it passed. GFX7-8 send a first EOP with seq - 1 as amdgpu does against cache flush problems.
+uint64_t gcn_fence(FbDev* self) {
+    GcnDev* d = gcn_dev(self);
+    if (!d->ring_ready || !d->wb_va) return 0u;
+    if (d->ring_work == d->fence_work && d->ring_wptr == d->fence_wptr) return d->fence_seq;
+    if (!gcn_ring_wait_space(d, 20u)) return 0u;
+    const uint32_t seq = ++d->fence_seq, work = d->ring_work;
+    const uint64_t at = d->wb_mc + kWbFenceIdx * 4u;
+    auto emit = [d](uint32_t dw) { gcn_ring_emit(d, dw); };
+    if (d->gen == GcnGen::kSi) {
+        gcn_emit_cache_sync(d, kCoherAll);
+        pm4_event_write_eop(emit, kEventCacheFlushAndInvTs, kEventIdxEop, at, 1u, 0u, seq);
+    } else {
+        const uint32_t tc = kEopTcl1ActionEn | kEopTcActionEn | (d->gen == GcnGen::kVi ? kEopTcWbActionEn : 0u);
+        pm4_event_write_eop(emit, kEventCacheFlushAndInvTs, kEventIdxEop, at, 1u, 0u, seq - 1u, 0u, tc);
+        pm4_event_write_eop(emit, kEventCacheFlushAndInvTs, kEventIdxEop, at, 1u, 0u, seq, 0u, tc);
+    }
+    gcn_ring_commit(d);
+    d->ring_work = work, d->fence_wptr = d->ring_wptr, d->fence_work = work;
+    return seq;
+}
+
+// A miss flushes the HDP and reads again; a hung GPU is gpu-srv's to find (Pace::poll calls hw_wait_idle)
+bool gcn_fence_passed(FbDev* self, uint64_t token) {
+    const GcnDev* d = gcn_dev(self);
+    const auto* wb = reinterpret_cast<const volatile uint32_t*>(d->wb_va);
+    auto passed = [wb, token] { return static_cast<int32_t>(abi::le32_to_cpu(wb[kWbFenceIdx]) - static_cast<uint32_t>(token)) >= 0; };
+    if (!wb || passed()) return true;
+    gcn_hdp_flush(d);
+    return passed();
 }
 } // namespace fb::gcn
 

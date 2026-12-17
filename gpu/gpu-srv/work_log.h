@@ -14,6 +14,7 @@ inline constexpr uint32_t kMaxGuilty = 3; // resets of a process before its comm
 struct Losses {
     uint32_t guilty = 0, innocent = 0, unknown = 0;
     bool down = false;
+    bool cut = false; // it may have had unfinished work when the GPU went down: what that wrote is undefined
     uint32_t total() const { return guilty + innocent + unknown; }
     bool since(uint32_t before) const { return down || total() != before; } // anything lost after total() was before
     bool refused() const { return guilty >= kMaxGuilty; }
@@ -75,6 +76,9 @@ public:
     }
 
     // FbDev::gpu_reset
+    // The driver has a new ring: later losses are those of new work, clients of before keep theirs
+    void revive() { down_ = false; }
+
     void reset(fb::FbDev* dev, const fb::GpuReset& r) {
         down_ |= !r.ok;
         if (fb::GpuWork w; r.named && r.engine < marks_.size() && dev->hw_work(dev, r.engine, w)) {
@@ -85,7 +89,7 @@ public:
         uint32_t sharers = r.named && has(nullptr, r, r.hung);
         for (const Losses* c : clients_) sharers += r.named && has(c, r, r.hung);
         for (Losses* c : clients_) {
-            c->down = down_;
+            c->down = down_, c->cut |= !r.ok && (!r.named || unfinished(c, r));
             if (!r.named) ++c->unknown;
             else if (has(c, r, r.hung)) ++(sharers == 1 ? c->guilty : c->unknown);
             else if (has(c, r, r.last)) ++c->innocent;
@@ -108,6 +112,12 @@ private:
     bool has(const Losses* c, const fb::GpuReset& r, uint32_t to) const {
         for (const Run& x : runs_)
             if (x.client == c && x.engine == r.engine && !before(x.last, r.hung) && !before(to, x.first)) return true;
+        return false;
+    }
+
+    bool unfinished(const Losses* c, const fb::GpuReset& r) const { // on any engine
+        for (const Run& x : runs_)
+            if (x.client == c && (x.engine != r.engine || !before(x.last, r.hung))) return true;
         return false;
     }
 

@@ -248,9 +248,9 @@ uint8_t Front::cond_branch(uint32_t from, const In& t, uint32_t merge, uint32_t 
         Scope s;
         s.kind = kSSel, s.merge = merge;
         scopes_.push(s);
-        emit(Op::kIf, {}, c);
+        emit(Op::kIf, {}, tl == fl ? imm_s(~0u) : c); // equal labels: one arm, always taken
         uint8_t p = arm(from, tl, merge);
-        if (fl != blocks_[merge].label || blocks_[merge].body != blocks_[merge].begin) {
+        if (tl != fl && (fl != blocks_[merge].label || blocks_[merge].body != blocks_[merge].begin)) {
             emit(Op::kElse);
             p |= arm(from, fl, merge);
         }
@@ -297,6 +297,54 @@ uint8_t Front::cond_branch(uint32_t from, const In& t, uint32_t merge, uint32_t 
     return pend;
 }
 
+// Sorts the entries of a switch by target: in the order of the module, where nothing falls through, else one that does
+// comes before the one it falls into
+bool Front::case_order(Vec<uint32_t>& ent, const In& t, uint32_t merge) {
+    const uint32_t ncase = (t.wc - 3) / 2, base = marks_;
+    auto tgt = [&](uint32_t e) { return block_of(e == ncase ? t[2] : t[4 + 2 * e]); };
+    if (!sort_idx(ent, [&](uint32_t a, uint32_t b) { return blocks_[tgt(a)].order < blocks_[tgt(b)].order; })) return fail("out of memory");
+    Vec<uint32_t> to, into, todo; // targets without repetition, the one each falls into
+    for (uint32_t e : ent)
+        if (const uint32_t b = tgt(e); b != merge && (to.empty() || to.back() != b)) to.push(b), into.push(kNo), blocks_[b].mark = ++marks_;
+    Vec<uint8_t> fallen;
+    if (!fallen.resize(to.size())) return fail("out of memory");
+    const auto ways_out = [&](uint32_t mark) {
+        if (merge != kNo) blocks_[merge].mark = mark;
+        for (const Scope& s : scopes_) {
+            const uint32_t out[] = {s.merge, s.cont, s.header, s.next_case};
+            for (uint32_t x : out)
+                if (x != kNo) blocks_[x].mark = mark;
+        }
+    };
+    ways_out(kNo);
+    const uint32_t done = base + static_cast<uint32_t>(to.size()) + 1;
+    marks_ = done;
+    for (uint32_t i = 0; i < to.size(); ++i) {
+        for (todo.push(to[i]); !todo.empty();) {
+            const In b = fetch(blocks_[todo.back()].term);
+            todo.pop();
+            const uint32_t first = b.op == OpBranch ? 1 : 2, last = b.op == OpBranch ? 2 : b.op == OpBranchConditional ? 4 : b.op == OpSwitch ? b.wc : 0;
+            for (uint32_t k = first; k < last; k += b.op == OpSwitch ? 2 : 1) {
+                Block& x = blocks_[block_of(b[k])];
+                if (x.mark == kNo || x.mark == done) continue;
+                if (x.mark <= base) {
+                    x.mark = done, todo.push(block_of(b[k]));
+                } else if (const uint32_t j = x.mark - base - 1; j != i) {
+                    into[i] = j, fallen[j] = 1; // reaches it
+                }
+            }
+        }
+    }
+    ways_out(0);
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < to.size(); ++i)
+        for (uint32_t j = fallen[i] & 1 ? kNo : i; j != kNo && !(fallen[j] & 2); j = into[j]) blocks_[to[j]].rank = n++, fallen[j] |= 2;
+    if (n != to.size()) return fail("switch cases that fall into each other");
+    if (merge != kNo) blocks_[merge].rank = kNo;
+    if (todo.failed() || to.failed() || into.failed()) return fail("out of memory");
+    return sort_idx(ent, [&](uint32_t a, uint32_t b) { return blocks_[tgt(a)].rank < blocks_[tgt(b)].rank; }) || fail("out of memory");
+}
+
 uint8_t Front::switch_branch(uint32_t from, const In& t, uint32_t merge) {
     const Type* st = val_type(t[1]);
     if (!st || st->kind != kTInt) return fail("switch selector is not an integer"), 0;
@@ -307,13 +355,12 @@ uint8_t Front::switch_branch(uint32_t from, const In& t, uint32_t merge) {
     s.kind = kSSwitch, s.merge = merge, s.flag = temp(1, 1), s.fall = temp(1, 1);
     emit(Op::kMov, rdst(s.flag, 1), imm_s(0));
     emit(Op::kMov, rdst(s.fall, 1), imm_s(0));
-    // Entries: case literal indices plus ncase for the default, sorted by target block order.
+    // Entries: case literal indices plus ncase for the default
     Vec<uint32_t> ent;
     for (uint32_t i = 0; i <= ncase; ++i) ent.push(i);
     if (ent.failed()) return fail("out of memory"), 0;
     auto tgt = [&](uint32_t e) { return e == ncase ? dflt : block_of(t[4 + 2 * e]); };
-    if (!ok() || !sort_idx(ent, [&](uint32_t a, uint32_t b) { return blocks_[tgt(a)].order < blocks_[tgt(b)].order; }))
-        return fail("out of memory"), 0;
+    if (!ok() || !case_order(ent, t, merge)) return 0;
     // Phi copies for every edge leaving the switch block happen up front: phi temps are only read in their block.
     for (uint32_t i = 0; i < ent.size(); ++i)
         if ((!i || tgt(ent[i]) != tgt(ent[i - 1])) && !phi_copies(from_label, tgt(ent[i]))) return 0;

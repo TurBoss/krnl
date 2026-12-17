@@ -80,7 +80,7 @@ const char* Isel::hs_ids(Opnd id) {
         const S::TempArray* a = x.dst.rel == S::kNoRel ? nullptr : array_of(x.dst.index);
         for (uint32_t t = a ? a->first : x.dst.index, end = a ? a->first + a->len : t + 1; t < end; ++t)
             for (uint32_t c = 0; c < 4; ++c)
-                if (x.dst.mask >> c & 1) tess.is_id[t * 4 + c] = from_id && !writes[t * 4 + c], writes[t * 4 + c] = 1;
+                if (written(x) >> c & 1) tess.is_id[t * 4 + c] = from_id && !writes[t * 4 + c], writes[t * 4 + c] = 1;
     }
     for (const S::Inst& x : m.code)
         for (uint32_t k = 0; k < S::op_info(x.op).srcs; ++k)

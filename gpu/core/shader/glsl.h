@@ -40,6 +40,10 @@
 // kColor 0 / n, gl_FragDepth kDepth. A written gl_ClipVertex becomes clip distances
 // dot(gl_ClipVertex, gl_ClipPlane[i]) for i = 0..7 in kClipDist 0 (planes 0-3) and 1 (4-7); a written
 // gl_ClipDistance supplies elements 0..Program::clip_distances-1 of them instead. gl_CullDistance becomes kCullDist 0 and 1.
+namespace gpu::shader {
+struct SpirvOptions;
+}
+
 namespace gpu::shader::glsl {
 
 constexpr uint32_t kNoSlot = 0xffffffffu;
@@ -124,6 +128,7 @@ struct Options {
     bool compute = false;
     uint32_t max_group_count[3] = {}, max_group_size[3] = {}, max_group_invocations = 0, max_shared_bytes = 0;
     uint32_t max_compute_texture_units = 0;
+    bool operator==(const Options&) const = default; // every field, the cached built-in declarations depend on them
 };
 
 // Per-stage uniform components (gl_MaxVertexUniformComponents). An element of an array takes a vec4 of the buffer, but
@@ -189,6 +194,7 @@ struct Function;
 struct Edge;
 struct Block;
 struct IoBlock;
+struct Xfb;
 } // namespace detail
 
 // Layout qualifiers of evaluation shaders
@@ -206,7 +212,8 @@ constexpr uint32_t kShDiscard = 1u << 0, kShFragDepth = 1u << 1, kShFragColor = 
                    kShNoSize = 1u << 13, // a storage block array that is not the last member has no size
                    kShStreams = 1u << 14, kShBadStream = 1u << 15, // emits to a vertex stream other than 0, beyond the limit
                    kShPrecise = 1u << 16, // declares a precise variable, member or parameter
-                   kShTexSamples = 1u << 17; // textureSamples()
+                   kShTexSamples = 1u << 17, // textureSamples()
+                   kShSpirv = 1u << 18, kShXfb = 1u << 19; // from a SPIR-V module, whose execution mode Xfb selects the captured outputs
 
 // A compiled shader: log plus the checked AST link() consumes. Move-only.
 struct Shader {
@@ -252,6 +259,11 @@ struct Shader {
     uint32_t per_vertex[2] = {0, 0};
     bool per_vertex_bare[2] = {false, false};
     uint32_t prelude_syms = 0; // symbols [0, prelude_syms) are built-in
+    // Of a SPIR-V module: the IR with the numbers of Symbol::place, locations instead of varying slots and constant buffer 0 of
+    // uni_vec4s, in which the sizes of Program::sbuf_size, image_size and tex_samples follow the uniforms
+    Module ir;
+    uint32_t uni_vec4s = 0, sbuf_size = kNoSlot, image_size = kNoSlot, tex_samples = kNoSlot;
+    Vec<detail::Xfb> xfb;
 
     bool v140() const { return !es && version >= 140; }
     bool v150() const { return !es && version >= 150; }
@@ -264,6 +276,24 @@ bool compile(Stage stage, const char* src, size_t len, const Options& opt, Shade
 // Compiles the n shaders attached to one stage of a program as separate compilation units: each is
 // preprocessed on its own and globals declared in several units are one variable.
 bool compile_units(Stage stage, const char* const* src, const size_t* len, uint32_t n, const Options& opt, Shader& out);
+
+// glSpecializeShader(): an entry point and values for specialization constants
+struct SpirvSpec {
+    const char* entry = nullptr;
+    const uint32_t *ids = nullptr, *values = nullptr;
+    uint32_t count = 0;
+};
+// Translates an entry point of a SPIR-V module, which may come from anywhere; returns out.ok. Shaders from modules link with
+// each other, without names: uniforms and varyings match by location, blocks, samplers and images by binding.
+bool compile_spirv(Stage stage, const uint32_t* words, size_t count, const SpirvSpec& spec, const Options& opt, Shader& out);
+void spirv_options(Stage stage, const Options& opt, SpirvOptions& out);
+// The cached built-in declarations of the process: keys held, copies made from them, keys parsed anew, bytes of the state held;
+// pp_*: the same for the preprocessor's keyword and macro tables
+struct PreludeStats {
+    uint32_t count = 0, hits = 0, misses = 0, pp_count = 0;
+    size_t bytes = 0, pp_bytes = 0;
+};
+PreludeStats prelude_stats();
 
 // glBindAttribLocation / glBindFragDataLocation pair
 struct AttribBinding {
@@ -485,6 +515,7 @@ struct Program {
     Vec<uint32_t> sub_compat;
     Vec<char> log;               // NUL-terminated link log
     const char* str(uint32_t off) const { return strings.data() + off; }
+    bool suffixed(uint32_t name, bool array) const { return array && *str(name); } // shown with "[0]"
 };
 
 // Links one vertex and one fragment shader with optional tessellation and geometry shaders between them; returns out.ok. binds are glBindAttribLocation pairs,

@@ -57,7 +57,7 @@ uint64_t texture_bytes(const Device& d, P::PipeFmt f, uint32_t w, uint32_t h, ui
     Aspect a;
     if (P::fmt_info(f).kind != P::kDepth)
         return fmt_render(f) ? image(d, w, h, samples, ShadowKind::kColor, P::fmt_info(f).bytes).bytes(images(d, true, samples) * layers) : 0;
-    if (!target_aspect(d, f, ShadowKind::kDepth, a)) return 0;
+    if (!target_aspect(f, ShadowKind::kDepth, hw_caps(d).zs_combined, a)) return 0;
     const uint64_t depth = image(d, w, h, samples, ShadowKind::kDepth, a.bytes).bytes(layers);
     return depth + (!hw_caps(d).zs_combined && aspect(f, ShadowKind::kStencil, a) ? image(d, w, h, samples, ShadowKind::kStencil, a.bytes).bytes(layers) : 0);
 }
@@ -105,24 +105,36 @@ struct Axis {
     uint32_t src() const { return static_cast<uint32_t>(scale > 0 ? p0 + offset : offset - p1 + 1); } // lowest source pixel
 };
 
+// Texels of one aspect between dst and src, which rect_copy_zs() gets as c. Where only one has stencil in the depth buffer, the
+// other is a copy that has it there as well.
+template <class Copy> bool zs_texels(Device& d, const P::Surface& dst, const P::Surface& src, ShadowKind kind, ZsCopy& c, Copy copy) {
+    Aspect da, sa;
+    if (!aspect(dst.fmt, kind, da) || !aspect(src.fmt, kind, sa)) return false;
+    const bool stencil = kind == ShadowKind::kStencil, to = zs_combined(d, dst), from = zs_combined(d, src);
+    const bool lend_dst = stencil && !to && from, lend_src = stencil && to && !from, both = to || lend_dst;
+    if (both) c.mask = da.mask;
+    const uint8_t read = stencil && (from || lend_src) ? sa.channel : 0, written = stencil && both ? da.channel : 0;
+    if (!target_aspect(dst.fmt, kind, both, da) || !target_aspect(src.fmt, kind, from || lend_src, sa)) return false;
+    if (stencil) stencil_wrote(d, dst.mem);
+    const bool full = !both && c.r.w == dst.width && c.r.h == dst.height;
+    if (!(lend_src ? borrow(d, src, {src.width, src.height, src.layers}, gpu::pipe::kMaxTargets, c.src) : zs_target(d, src, kind, false, false, c.src)) ||
+        !(lend_dst ? borrow(d, dst, {dst.width, dst.height, dst.layers}, gpu::pipe::kMaxTargets, c.dst) : zs_target(d, dst, kind, true, full, c.dst)))
+        return false;
+    copy();
+    c.dst.format = da.view, c.src.format = sa.view, c.dst.integer = c.src.integer = true;
+    if (read != written) c.src.swizzle[written] = static_cast<uint8_t>(4 + read);
+    return rect_copy_zs(d, c) && (!lend_dst || give_back(d, dst, c.dst));
+}
+
 bool zs_aspect_blit(Device& d, const P::Surface& dst, const P::Surface& src, ShadowKind kind, const Axis& x, const Axis& y) {
     Aspect da, sa;
     if (!aspect(dst.fmt, kind, da) || !aspect(src.fmt, kind, sa) || da.hw != sa.hw) return false;
     ZsCopy c;
-    const bool both = hw_caps(d).zs_combined && has_stencil(dst);
-    if (both) c.mask = da.mask;
-    if (hw_caps(d).zs_combined && da.channel != sa.channel) return false;
-    if (!target_aspect(d, dst.fmt, kind, da) || !target_aspect(d, src.fmt, kind, sa)) return false;
-    if (kind == ShadowKind::kStencil) stencil_wrote(d, dst.mem);
     c.r = {x.at(), y.at(), x.size(), y.size()};
-    const bool full = !both && c.r.w == dst.width && c.r.h == dst.height;
-    if (!zs_target(d, src, kind, false, false, c.src) || !zs_target(d, dst, kind, true, full, c.dst)) return false;
     zs_log2(dst.samples, c.dl), zs_log2(src.samples, c.sl);
     c.scale[0] = x.scale, c.scale[1] = y.scale;
     c.offset[0] = static_cast<int32_t>(x.offset), c.offset[1] = static_cast<int32_t>(y.offset);
-    texels(d, c.dst, c.dl), texels(d, c.src, c.sl);
-    c.dst.format = da.view, c.src.format = sa.view, c.dst.integer = c.src.integer = true;
-    return rect_copy_zs(d, c);
+    return zs_texels(d, dst, src, kind, c, [&] { texels(d, c.dst, c.dl), texels(d, c.src, c.sl); });
 }
 
 // Every sample of interleaved colour surfaces, or sample 0 for a destination without
@@ -140,30 +152,20 @@ bool color_blocks_blit(Device& d, const HwSurf& dst, const HwSurf& src, const Ax
 bool depth_blit(Device& d, const P::Surface& dst, const P::Surface& src, const P::Blit& b, const P::Rect& dr) {
     Aspect a;
     HwSurf to, from;
-    const bool full = !(hw_caps(d).zs_combined && has_stencil(dst)) && dr.w == dst.width && dr.h == dst.height;
-    if (!target_aspect(d, src.fmt, ShadowKind::kDepth, a) || !zs_target(d, src, ShadowKind::kDepth, false, false, from) ||
+    const bool full = !zs_combined(d, dst) && dr.w == dst.width && dr.h == dst.height, one = zs_combined(d, src);
+    if (!target_aspect(src.fmt, ShadowKind::kDepth, one, a) || !zs_target(d, src, ShadowKind::kDepth, false, false, from) ||
         !zs_target(d, dst, ShadowKind::kDepth, true, full, to))
         return false;
-    from.format = fmt_tex(src.fmt == P::PipeFmt::kZ32FloatS8X24Uint && !hw_caps(d).zs_combined ? P::PipeFmt::kZ32Float : src.fmt);
+    from.format = fmt_tex(src.fmt == P::PipeFmt::kZ32FloatS8X24Uint && !one ? P::PipeFmt::kZ32Float : src.fmt);
     return rect_blit(d, to, dr, from, b, b.filter, false, true);
 }
 
 // Texels of one aspect as they are
 bool aspect_blit_scaled(Device& d, const P::Surface& dst, const P::Surface& src, ShadowKind kind, const P::Blit& b, const P::Rect& dr) {
-    Aspect da, sa;
     ZsCopy c;
-    if (!aspect(dst.fmt, kind, da) || !aspect(src.fmt, kind, sa)) return false;
-    const bool both = hw_caps(d).zs_combined && has_stencil(dst);
-    if (both) c.mask = da.mask;
-    if (hw_caps(d).zs_combined && da.channel != sa.channel) return false;
-    if (!target_aspect(d, dst.fmt, kind, da) || !target_aspect(d, src.fmt, kind, sa)) return false;
-    if (kind == ShadowKind::kStencil) stencil_wrote(d, dst.mem);
-    const bool full = !both && dr.w == dst.width && dr.h == dst.height;
-    if (!zs_target(d, src, kind, false, false, c.src) || !zs_target(d, dst, kind, true, full, c.dst)) return false;
     c.r = dr, c.scaled = true;
     c.steps[0] = P::blit_steps(b, 0, dr.x, dr.x + dr.w, src.width), c.steps[1] = P::blit_steps(b, 1, dr.y, dr.y + dr.h, src.height);
-    c.dst.format = da.view, c.src.format = sa.view, c.dst.integer = c.src.integer = true;
-    return rect_copy_zs(d, c);
+    return zs_texels(d, dst, src, kind, c, [] {});
 }
 
 // Blits within one image are defined where source and destination are apart.
@@ -210,7 +212,7 @@ bool ms_tex_surface(const Device& d, const P::Texture& t, HwSurf& out) {
     const bool color = P::fmt_info(t.fmt).kind != P::kDepth;
     const ShadowKind kind = color ? ShadowKind::kColor : t.stencil ? ShadowKind::kStencil : ShadowKind::kDepth;
     Aspect a;
-    if (!target_aspect(d, t.fmt, kind, a)) return false;
+    if (!target_aspect(t.fmt, kind, hw_caps(d).zs_combined, a)) return false;
     const MsImage m = image(d, t.width, t.height, t.samples, hw_caps(d).zs_combined && !color ? ShadowKind::kDepth : kind, a.bytes);
     const uint64_t start = t.stencil && !hw_caps(d).zs_combined ? stencil_offset(d, t.fmt, t.width, t.height, t.depth, t.samples) : 0;
     out.addr = pool_gtt(d) + t.mem.vram + start, out.bytes = t.mem.size - start;
@@ -253,7 +255,7 @@ bool ms_r8_copy(Device& d, const P::Texture& t, uint64_t gtt) {
 
 bool ms_target(const Device& d, const P::Surface& s, ShadowKind kind, HwSurf& out) {
     Aspect a;
-    if (!target_aspect(d, s.fmt, kind, a)) return false;
+    if (!target_aspect(s.fmt, kind, hw_caps(d).zs_combined, a)) return false;
     const bool color = kind == ShadowKind::kColor;
     if (!color && hw_caps(d).zs_combined) kind = ShadowKind::kDepth;
     const MsImage m = image(d, s.width, s.height, s.samples, kind, a.bytes);

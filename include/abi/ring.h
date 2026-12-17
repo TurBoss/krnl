@@ -118,6 +118,8 @@ enum class OpCode : uint8_t {
     kFilePosition = 60, // handle = fd, addr = uint64_t*: gets the position of the open file there. op_flags = kPositionHold: others wait
                        // until the thread sets it, for files of kServeFiles servers and of /boot; kPositionSet: sets it from there -> 0,
                        // kErrInval for pipes and terminals
+    kUnserve = 61, // handle = endpoint of the caller, which ends as if its server had: waiting requests fail, descriptors
+                   // of kServePrefix and kServeOpenNotify paths stay dead -> 0
 };
 
 // kServe op_flags.
@@ -149,6 +151,9 @@ enum AdviseOp : uint32_t {
     kAdvWillNeed = 2, // Prefault lazy pages into physical memory
     kAdvSync     = 3, // Flush dirty MAP_SHARED file-backed pages
 };
+
+// A read of length 0 on a disk writes out what blk-srv has cached of it; at this position (aux[1]) the drive does it with its own cache, too.
+constexpr uint64_t kBlkSyncDrive = 1ull << 62;
 
 enum SqeFlags : uint8_t {
     kSqeFlagShm       = 1u << 0, // Zero-copy read/write: aux[0] = shm_id, offset = byte offset

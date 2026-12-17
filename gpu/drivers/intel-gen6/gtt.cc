@@ -183,6 +183,20 @@ const SysMap* sys_map_at(const Device& d, uint64_t off) {
     return i && off - d.sys_maps[i - 1].off < d.sys_maps[i - 1].size ? &d.sys_maps[i - 1] : nullptr;
 }
 
+static bool sys_map_add(Device& d, const SysMap& m) {
+    const size_t to = sys_maps_above(d, m.off);
+    size_t i = d.sys_maps.size();
+    if (!d.sys_maps.push({})) return false;
+    for (; i > to; --i) d.sys_maps[i] = d.sys_maps[i - 1];
+    d.sys_maps[i] = m;
+    return true;
+}
+
+static void sys_map_remove(Device& d, const SysMap* m) {
+    for (size_t i = static_cast<size_t>(m - &d.sys_maps[0]); i + 1 < d.sys_maps.size(); ++i) d.sys_maps[i] = d.sys_maps[i + 1];
+    d.sys_maps.pop();
+}
+
 // Cached entries: the engines see what is in the cache of the CPU, and the CPU what they write.
 void sys_hooks(Device& d) {
     d.sys_max_addr = d.hsw() ? 1ull << 39 : 1ull << 40;
@@ -191,11 +205,7 @@ void sys_hooks(Device& d) {
         const uint64_t size = uint64_t{count} * page;
         const uint64_t at = size && page % kPage == 0 ? d.gtt_heap.alloc(size, kPage) : 0;
         if (!at) return false;
-        const size_t to = sys_maps_above(d, at - d.pool);
-        size_t i = d.sys_maps.size();
-        if (!d.sys_maps.push({})) return d.gtt_heap.release(at, size), false;
-        for (; i > to; --i) d.sys_maps[i] = d.sys_maps[i - 1];
-        d.sys_maps[i] = {at - d.pool, size, cpu};
+        if (!sys_map_add(d, {at - d.pool, size, cpu, 0})) return d.gtt_heap.release(at, size), false;
         for (uint64_t i = 0; i < size; i += kPage)
             set_pte(d, static_cast<uint32_t>(at + i), pte(d, bus[i / page] + i % page, Cache::kLlc));
         gtt_flush(d);
@@ -209,8 +219,25 @@ void sys_hooks(Device& d) {
         unmap(d, d.pool + off, d.pool + off + m->size);
         gtt_flush(d); // the engines drop their copies of the entries before the next request
         d.gtt_heap.release(d.pool + off, m->size);
-        for (size_t i = static_cast<size_t>(m - &d.sys_maps[0]); i + 1 < d.sys_maps.size(); ++i) d.sys_maps[i] = d.sys_maps[i + 1];
-        d.sys_maps.pop();
+        sys_map_remove(d, m);
+    };
+    d.hw_sys_take = [](FbDev* self, uint64_t bytes, uint64_t& off, uint8_t*& cpu) {
+        Device& d = dev(self);
+        Mem m;
+        if (!bytes || bytes > d.sys_limit || d.sys_used > d.sys_limit - bytes || !sysmem_alloc(d, m, bytes)) return false;
+        if (!sys_map_add(d, {m.gtt - d.pool, m.size, m.cpu, m.handle})) return sysmem_free(d, m), false;
+        d.sys_used += m.size;
+        off = m.gtt - d.pool, cpu = m.cpu;
+        return true;
+    };
+    d.hw_sys_give = [](FbDev* self, uint64_t off) {
+        Device& d = dev(self);
+        const SysMap* s = sys_map_at(d, off);
+        if (!s || !s->handle) return;
+        Mem m{s->cpu, d.pool + s->off, s->size, s->handle, false};
+        sys_map_remove(d, s);
+        d.sys_used -= m.size;
+        sysmem_free(d, m);
     };
 }
 

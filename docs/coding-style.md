@@ -47,6 +47,14 @@ Every component (kernel, HAL, servers, libraries and all drivers, including GPU 
 - **Constants & namespaces**: Prefer `constexpr` over `#define` in C++ code; keep file-local helpers in anonymous `namespace { ... }`.
 - **Zero warnings**: All 8 architectures (`riscv64`, `aarch64`, `x86`, `x86_64`, `ppc`, `ppc64`, `mips64`, `sparc64`) must compile cleanly with `-Wall -Wextra -Werror`.
 
+## Small Code, Shared Between Components
+Decided by the maintainer on 2026-12-17, for the kernel, servers, libraries, compilers and drivers.
+- **Design and build minimal code**: Solve the task with the least code that is complete and correct. No layers, options or abstractions without a present use, and no code kept for later. When a change replaces something, the old code goes in the same change.
+- **Share instead of copying**: Common algorithms, compiler passes, support code and glue exist once and are used by the drivers of all vendors and by other components. Look for an existing version first, and extend it rather than writing a second one.
+- **Where shared code lives**: `gpu/core/` for everything independent of the vendor (shader IR and its passes, formats, allocators, software paths), `gpu/drivers/common/` for what several drivers use, `gpu/drivers/<vendor>-common/` for one vendor, `user/common/` for servers. A driver's own directory only has what is specific to its hardware: registers, command and instruction encodings, limits.
+- **Move code up with its second user**: When a second driver needs something, move it to the shared place in that change and convert the first user. Differences between chips are data (tables, capabilities), not copies of functions.
+- **Shared code stays neutral**: No special cases for one vendor in it, and no sharing that makes both sides more complicated than two short versions would be.
+
 ## Memory, Buffers & Dynamic Scaling
 - **Avoid statically sized buffers**: Do not bake large fixed-size arrays (e.g. static `.bss` ring buffers, socket/RPC buffers, caches, or formatted-string scratch buffers) into the kernel, servers, or drivers.
 - **Scale dynamically to system resources & hardware capabilities**: Size DMA/descriptor rings, I/O windows, block/page caches, and SHM/socket buffers dynamically at runtime using `kMap` / `kDmaAlloc` / `kShmCreate` (or `kern::String` / dynamic allocators) based on available system RAM, `user_vsize`, and queried hardware capabilities (e.g., NIC/NVMe/VirtIO/AHCI queue depths, maximum transfer sizes, and negotiated protocol limits) rather than hardcoded compile-time constants.
@@ -60,9 +68,17 @@ Project goal, decided by the maintainer on 2026-12-17. The plan and its steps ar
 - **Measure**: changes of upload, streaming and read paths are checked with `glbench`.
 - **Fastest native layout and features by default** (maintainer, 2026-12-17): drivers use the hardware's native tiling (macro/2D tiling, block-linear, X/Y/Tile4) for textures, render targets and depth buffers, and the fastest formats and features the hardware has (compression such as CMASK/HiZ, native formats over converted ones) throughout the stack. Linear layouts and simpler paths stay as fallbacks for cases the hardware cannot do, or as a debug switch to compare, never as the default.
 
+## Features the Hardware Has Only in Part
+Decided by the maintainer on 2026-12-17, for GPU drivers and all others.
+- **Build it when the hardware can carry it**: If a feature can be done halfway efficiently with what the hardware has, implement it, even if the hardware has no direct support or other drivers (Mesa, Linux) do not offer it. The vendor's manual decides what the hardware can do.
+- **Not at any price**: Leave it out, and do not report it, if it needs excessively complex code or does not perform reasonably. Write down what was considered and why it was left out, so that nobody starts again from zero.
+- **Measure first**: Before a larger emulation, a small probe on the real hardware shows that the idea works and what it costs. Normal paths must not get slower; only the cases that need the emulation pay for it.
+- **Offer it only when it works**: An extension or capability is reported when all of its functions and limits work. Where it goes beyond the version that a specification asks for, the driver's document says so.
+
 ## Git Workflow
 - **Always develop in an isolated `git worktree`**: Create a dedicated worktree and branch (`git worktree add -b <topic> ../krnl-<topic> main`) for every task so the primary checkout (`main`) stays clean and concurrent peer agents never collide.
 - **Verify, merge to `main`, and clean up**: Build and test inside the worktree, commit cleanly on the topic branch, merge into `main` once verified, and remove the temporary worktree and merged branch (`git worktree remove` / `git branch -d`) so stale build trees do not accumulate on disk.
+- **Merge fixes for vital regressions at once** (maintainer, 2026-12-17): A fix for a broken boot, network, disk, `sync` or build goes into `main` as soon as it works in one relevant test, on its own and before the rest of the branch, so that nobody spends time and tokens on finding the same fault again. Further tests follow on `main`. Look at the latest commits of `main` before you search for a regression, and tell the other agents about the fix.
 - **Run only tests that cover the change**: Compute is scarce and shared by all agents. Run the affected test on one architecture, others only for code that depends on them, and never repeat a passed run on the same code. The whole suite is for large changes to the kernel, libc or HAL.
 - **Two architectures at most for GPU work**: Build and test changes for modern, current and last generation GPUs on `x86_64` and at most one other architecture. Take a different RISC in turn (`ppc64`, `riscv64`, `aarch64`, then the others), so that all get covered over time. Do not build or test all of them for each change.
 - **No whole suite for minor merges without conflicts**: When `main` moved after the branch was tested, rebase or merge, build, and merge into `main`. Repeat tests only after conflicts or when both sides changed the same code, and then only those that cover it.

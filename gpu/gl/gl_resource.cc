@@ -134,13 +134,13 @@ struct Query {
     // Name of resource i and whether "[0]" follows it
     const char* name(uint32_t i, bool& array) const {
         array = false;
-        if (iface & (kUniform | kBufVar)) return array = var(i).is_array, p->str(var(i).name);
+        if (iface & (kUniform | kBufVar)) return array = p->suffixed(var(i).name, var(i).is_array), p->str(var(i).name);
         if (iface == kSub) return sub(i) ? p->str(sub(i)->name) : "";
         if (iface == kSubUniform) return array = sub_var(i).is_array, p->str(sub_var(i).name);
         if (iface == kBlock) return p->str(p->blocks[i].name);
         if (iface == kStorage) return p->str(p->storage[i].name);
         if (iface == kVarying) return p->str(p->captured[i].name);
-        return array = io()[i].is_array, p->str(io()[i].name);
+        return array = p->suffixed(io()[i].name, io()[i].is_array), p->str(io()[i].name);
     }
     uint32_t name_bytes(uint32_t i) const {
         bool array;
@@ -179,6 +179,7 @@ struct Query {
         return n;
     }
     uint32_t find(const char* s) const {
+        if (!*s) return GL_INVALID_INDEX; // not the resources of SPIR-V shaders
         for (uint32_t i = 0; i < count(); ++i) {
             if (iface == kVarying && p->captured[i].type == sl::GlType::kNone) continue; // not a variable
             if (iface == kSub && !sub(i)) continue;

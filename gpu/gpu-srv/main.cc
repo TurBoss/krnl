@@ -17,6 +17,7 @@
 #include "drivers/fb_drv.h"
 #include "gpu-srv/bo_index.h"
 #include "gpu-srv/color_view.h"
+#include "gpu-srv/pace.h"
 #include "gpu-srv/shared_buf.h"
 #include "gpu-srv/vram_zero.h"
 
@@ -92,7 +93,7 @@ uint32_t parse_hex32(const char* s, size_t len, size_t* pos) {
 
 // Software rendering into VRAM must not race engine work still queued on the same memory.
 void cpu_sync(fb::FbDev* dev, bool vram) {
-    if (vram && dev && dev->hw_wait_idle) dev->hw_wait_idle(dev);
+    if (vram && dev) gpusrv::gpu_wait_idle(dev);
 }
 
 void fb_fill_rect(fb::FbDev* dev, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb) {
@@ -182,6 +183,9 @@ struct Retiring {
     uint32_t shared; // SHM id of a shared buffer, or 0
 };
 gpu::Vec<Retiring> g_retiring;
+// Rings the driver gave up (FbDev::hw_lost) since the start, and whether it has none now as far as the server noticed
+uint32_t g_epoch = 0u;
+bool g_lost = false;
 constinit gpu::RangeHeap g_slab_heap;
 bool g_vram_heap_ready = false;
 uint32_t g_tex_serial = 0;
@@ -207,11 +211,15 @@ struct DrmClientCtx {
     abi::DrmResp last_resp{};
     gpusrv::PipeClient* pipe = nullptr; // pipe command state, created on first use
     gpusrv::Losses losses;
+    uint32_t     epoch = 0u; // g_epoch at its open: a file from before a lost ring stays refused
     // Command stream that used up its turn: what followed the unfinished draw and the request to answer
     bool         cs_busy = false;
     gpu::Vec<uint8_t> cs_rest;
     size_t       cs_off = 0; // into cs_rest
     uint32_t     cs_req = 0u, cs_len = 0u;
+    bool         cs_held = false; // before a command, for its unfinished GPU work
+    gpu::Vec<abi::IpcMsg> waiting; // requests that came meanwhile
+    gpusrv::Pace::Client pace;
     uint32_t     shown = 0u;      // surface it showed last
     uint64_t     shown_turn = 0u; // g_shown_turn then, 0: never
 };
@@ -344,6 +352,7 @@ size_t vram_total(const fb::FbDev* dev) {
 
 gpusrv::WorkLog g_work;
 gpusrv::Offenders g_offenders;
+gpusrv::Pace g_pace;
 
 // Work that the device gets meanwhile belongs to this client.
 struct WorkScope {
@@ -377,6 +386,8 @@ uint32_t process_guilty(uint32_t pid) {
     return n;
 }
 bool process_refused(uint32_t pid) { return process_guilty(pid) >= gpusrv::kMaxGuilty; }
+// Its GPU is gone: the driver has no ring, or had none since the file was opened
+bool file_lost(const fb::FbDev* dev, const DrmClientCtx& c) { return dev->hw_lost || c.epoch != g_epoch; }
 
 // kOpen: a new file, answered with its fid (> 0) or an error
 int32_t open_drm_file(uint32_t pid, uint16_t uid) {
@@ -395,7 +406,7 @@ int32_t open_drm_file(uint32_t pid, uint16_t uid) {
     DrmClientCtx* c = usr::make<DrmClientCtx>();
     if (!c || !g_drm_clients.push(c)) return usr::destroy(c), abi::kErrNoMem;
     g_next_fid = fid + 1u;
-    c->file = {fid}, c->slot_idx = slot, c->client_pid = pid, c->client_uid = uid;
+    c->file = {fid}, c->slot_idx = slot, c->client_pid = pid, c->client_uid = uid, c->epoch = g_epoch;
     if (g_drm_master_pid == 0u && pid != 0u) g_drm_master_pid = pid;
     return static_cast<int32_t>(fid);
 }
@@ -448,8 +459,28 @@ bool color_layout(fb::FbDev* dev, abi::Fmt2d fmt, uint32_t w, uint32_t h, uint32
     return ok;
 }
 
-bool set_scanout(fb::FbDev* dev, uint32_t off, bool vsync) {
-    const bool ok = dev->hw_set_scanout && dev->hw_set_scanout(dev, off, vsync);
+bool sys_take(abi::IoRing& ring, fb::FbDev* dev, uint64_t bytes, uint64_t& off, uint8_t*& cpu) {
+    if (!dev->hw_sys_take) return false;
+    if (dev->hw_sys_take(dev, bytes, off, cpu)) return true;
+    static constexpr const char* kL[] = {" bytes=", " sys_used="};
+    const uint64_t v[] = {bytes, dev->sys_used};
+    static bool warned = false;
+    if (!warned) warned = true, cons_log(ring, "no system pages for a BO:", kL, v, 2);
+    return false;
+}
+
+// System pages for a colour BO that video memory has no room for. No plane reads them, so the layout is that of a target only.
+bool color_sys_take(abi::IoRing& ring, fb::FbDev* dev, abi::Fmt2d fmt, uint32_t w, uint32_t h, uint32_t use, fb::ColorSurf& s, uint64_t& off) {
+    uint8_t* cpu = nullptr;
+    if (!color_layout(dev, fmt, w, h, use & ~abi::kTexUseScanout, s) || !sys_take(ring, dev, (s.bytes + 4095u) & ~uint64_t{4095}, off, cpu))
+        return false;
+    if (!(off & (s.align - 1u))) return true;
+    return dev->hw_sys_give(dev, off), false;
+}
+
+bool set_scanout(fb::FbDev* dev, uint64_t at, bool vsync) {
+    const uint32_t off = static_cast<uint32_t>(at);
+    const bool ok = at < vram_total(dev) && dev->hw_set_scanout && dev->hw_set_scanout(dev, off, vsync); // no plane reads system pages
     if (ok) g_scanout = off, g_scanout_pitch = 0;
     return ok;
 }
@@ -590,7 +621,7 @@ bool g_hw3d_enabled = true;
 
 // Makes the display read a surface; false if it cannot
 bool show(fb::FbDev* dev, const SurfaceView& s, bool vsync) {
-    if (!s.color.tiling) return flippable(dev, s) && set_scanout(dev, static_cast<uint32_t>(s.vram_off), vsync);
+    if (!s.color.tiling) return flippable(dev, s) && set_scanout(dev, s.vram_off, vsync);
     if (!s.color.shows || s.width != dev->width || s.height < dev->height || !dev->color_show(dev, s.color, vsync)) return false;
     g_scanout = static_cast<uint32_t>(s.vram_off), g_scanout_pitch = s.color.pitch;
     return true;
@@ -640,7 +671,7 @@ void surf_draw_gouraud_tri(fb::FbDev* dev, const SurfaceView& s, const SurfaceVi
                                  x0, y0, z0, rgb0, x1, y1, z1, rgb1, x2, y2, z2, rgb2)) {
         return;
     }
-    if (s.is_vram && dev && dev->hw_wait_idle) dev->hw_wait_idle(dev);
+    if (s.is_vram && dev) gpusrv::gpu_wait_idle(dev);
     const bool use_sw_z = has_z && zbuf->bpp == 16u;
     const gpu::core::util::SwDepthSurface sw_z = use_sw_z
         ? gpu::core::util::SwDepthSurface{reinterpret_cast<volatile uint16_t*>(zbuf->pixels), zbuf->width, zbuf->height, zbuf->stride}
@@ -668,7 +699,7 @@ void surf_draw_tex_tri(fb::FbDev* dev, const SurfaceView& dst, const SurfaceView
         }
     }
     if (tex.bpp != 32u) return;
-    if (dst.is_vram && dev && dev->hw_wait_idle) dev->hw_wait_idle(dev);
+    if (dst.is_vram && dev) gpusrv::gpu_wait_idle(dev);
     const bool use_sw_z = has_z && zbuf->bpp == 16u;
     const gpu::core::util::SwDepthSurface sw_z = use_sw_z
         ? gpu::core::util::SwDepthSurface{reinterpret_cast<volatile uint16_t*>(zbuf->pixels), zbuf->width, zbuf->height, zbuf->stride}
@@ -793,7 +824,7 @@ bool tex_level(const SurfaceView& t, uint32_t lvl, uint32_t& off, uint32_t& lw, 
 void buf_read(fb::FbDev* dev, const gpusrv::BoView& v, uint32_t off, uint32_t n, uint8_t* out) {
     constexpr uint32_t kRow = 16384, kMaxRows = 1024; // as a surface of 32-bit texels
     const uint64_t start = v.vram + off;
-    const bool gpu = v.in_vram && dev->hw_read_rect && !((start | reinterpret_cast<uintptr_t>(out)) & 3u);
+    const bool gpu = v.in_vram && dev->hw_read_rect && !dev->hw_lost && !((start | reinterpret_cast<uintptr_t>(out)) & 3u);
     for (uint32_t done = 0, part; done < n; done += part) {
         const uint64_t at = start + done;
         const uint32_t x = static_cast<uint32_t>(at % kRow), left = n - done;
@@ -806,7 +837,7 @@ void buf_read(fb::FbDev* dev, const gpusrv::BoView& v, uint32_t off, uint32_t n,
             continue;
         }
         // drivers leave small parts to the CPU, like the rest of a row that the buffer starts in
-        if (v.in_vram && dev->hw_wait_idle) dev->hw_wait_idle(dev);
+        if (v.in_vram) gpusrv::gpu_wait_idle(dev);
         part = gpu && w ? w * h : left;
         const volatile uint8_t* src = v.cpu + off + done;
         uint32_t i = 0;
@@ -845,16 +876,23 @@ uint32_t tex_read(const SurfaceView& t, uint32_t off, uint32_t idx) {
 
 // Pixels of a colour buffer in the driver's layout: rows of its format padded to words, or a word for each
 bool color_read(fb::FbDev* dev, const gpusrv::BoView& v, const gpu::pipe::Rect& r, bool raw, uint32_t* out) {
-    gpusrv::ColorView from;
-    if (!from.open(dev, v.color, r, true)) return false;
-    SurfaceView t;
-    t.pixels = reinterpret_cast<volatile uint32_t*>(from.at()), t.bpp = v.bpp, t.tex_fmt = v.tex_fmt;
-    const uint32_t row = r.w * (v.bpp / 8u), pitch = (row + 3u) & ~3u;
-    if (raw)
-        gpu::sw2d::copy({reinterpret_cast<uint8_t*>(out), pitch, r.h, pitch, abi::Fmt2d::kA8}, 0, 0,
-                        {from.at(), row, r.h, from.pitch(), abi::Fmt2d::kA8}, 0, 0, row, r.h);
-    for (uint32_t y = 0; !raw && y < r.h; ++y)
-        for (uint32_t x = 0; x < r.w; ++x) *out++ = tex_read(t, y * from.pitch(), x);
+    constexpr uint32_t kBandBytes = 1u << 20; // stays in the cache of the CPU between the two copies
+    const uint32_t row = r.w * (v.bpp / 8u), pitch = (row + 3u) & ~3u, most = row < kBandBytes ? kBandBytes / row : 1u;
+    if ((raw || v.bpp == 32u) && dev->color_read && dev->color_read(dev, v.color, r, reinterpret_cast<uint8_t*>(out), pitch)) {
+        for (size_t i = 0; !raw && i < size_t{r.w} * r.h; ++i) out[i] = abi::le32_to_cpu(out[i]);
+        return true;
+    }
+    for (uint32_t at = 0, n; at < r.h; at += n) {
+        n = r.h - at < most ? r.h - at : most;
+        gpusrv::ColorView from;
+        if (!from.open(dev, v.color, {r.x, r.y + at, r.w, n}, true)) return false;
+        SurfaceView t;
+        t.pixels = reinterpret_cast<volatile uint32_t*>(from.at()), t.bpp = v.bpp, t.tex_fmt = v.tex_fmt;
+        for (uint32_t y = 0; y < n; ++y, out += raw ? pitch / 4u : r.w) {
+            if (raw || v.bpp == 32u) __builtin_memcpy(out, from.at() + size_t{y} * from.pitch(), row);
+            for (uint32_t x = 0; !raw && x < r.w; ++x) out[x] = v.bpp == 32u ? abi::le32_to_cpu(out[x]) : tex_read(t, y * from.pitch(), x);
+        }
+    }
     return true;
 }
 
@@ -870,8 +908,7 @@ bool color_rows(fb::FbDev* dev, const GemBo& bo, size_t off, size_t n, char* out
     for (uint32_t y = 0; y < h; ++y) {
         const size_t at = size_t{y0 + y} * dev->pitch, end = at + size_t{w} * (bo.bpp / 8u);
         const size_t a = at > off ? at : off, b = end < off + n ? end : off + n;
-        const volatile uint8_t* row = from.at() + size_t{y} * from.pitch();
-        for (size_t i = a; i < b; ++i) out[i - off] = static_cast<char>(row[i - at]);
+        if (a < b) __builtin_memcpy(out + (a - off), from.at() + size_t{y} * from.pitch() + (a - at), b - a);
     }
     return true;
 }
@@ -904,7 +941,7 @@ bool tex_downsample(fb::FbDev* dev, const SurfaceView& t, uint32_t lvl, bool& sy
     if (t.is_vram && sp == sw && dev->hw_tex_downsample &&
         dev->hw_tex_downsample(dev, t.vram_off + d_o, t.vram_off + so, sw, sh, t.tex_fmt))
         return true;
-    if (t.is_vram && !synced && dev->hw_wait_idle) dev->hw_wait_idle(dev), synced = true;
+    if (t.is_vram && !synced) gpusrv::gpu_wait_idle(dev), synced = true;
     for (uint32_t y = 0; y < dh; ++y)
         for (uint32_t x = 0; x < dw; ++x) {
             const uint32_t x0 = x * 2u < sw ? x * 2u : sw - 1u, x1 = x0 + 1u < sw ? x0 + 1u : x0;
@@ -931,12 +968,14 @@ gpu::Vec<uint8_t> g_cmd; // the command that runs, out of reach of the client
 int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_t cs_bytes, size_t& off, bool resume, bool shared) {
     if (!dev || (!resume && (!cs || cs_bytes < 4u))) return abi::kErrInval;
     if (process_refused(cctx.client_pid)) return abi::kErrReset;
+    const bool lost = file_lost(dev, cctx); // only freeing, queries and the display go on
     uint32_t slice = kCsVerts;
     struct HwFlushGuard {
         fb::FbDev* d;
-        ~HwFlushGuard() { if (d && d->hw_flush) d->hw_flush(d); }
+        ~HwFlushGuard() { if (d && d->hw_flush && !d->hw_lost) d->hw_flush(d); }
     } flush_guard{dev};
-    if (gpusrv::pipe_is_fixed(cctx.pipe)) {
+    if (lost) {
+    } else if (gpusrv::pipe_is_fixed(cctx.pipe)) {
         g_last_3d_file = {}; // the registers are no client's of the old commands
     } else if (!(cctx.file == g_last_3d_file)) {
         push_hw_3d_state_screen(dev, cctx);
@@ -960,7 +999,10 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
         }
         g_last_3d_file = cctx.file;
     }
-    if (resume)
+    if (resume && lost) return abi::kErrReset;
+    const bool held = cctx.cs_held;
+    cctx.cs_held = false;
+    if (resume && !held)
         if (const int32_t r = gpusrv::pipe_resume(dev, *cctx.pipe, cctx.file, slice)) return r;
     while (off + 4u <= cs_bytes) {
         const uint32_t hdr = abi::rd_le32(cs + off);
@@ -969,6 +1011,8 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
         if (words == 0 || off + static_cast<size_t>(words) * 4u > cs_bytes) {
             return abi::kErrInval;
         }
+        if (const gpusrv::WorkKind kind = gpusrv::work_kind(op); !lost && kind != gpusrv::WorkKind::kNone && gpusrv::Pace::works(dev))
+            if ((cctx.cs_held = !g_pace.next(dev, cctx.pace, kind, gpusrv::host_now_ns))) return gpusrv::kPipeMore;
         const uint8_t* cmd = cs + off;
         const uint8_t* payload = nullptr;
         if (shared) {
@@ -984,6 +1028,11 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
         auto arg = [&](uint16_t idx) -> uint32_t { return abi::rd_le32(cmd + static_cast<size_t>(idx) * 4u); };
         if (op == abi::GpuCmdOp::kNop) {
             // No-op
+        } else if (lost && gpusrv::is_pipe_op(op)) {
+            if (!cctx.pipe && !(cctx.pipe = gpusrv::pipe_client_create(&cctx.losses))) return abi::kErrNoMem;
+            if (const int32_t r = gpusrv::pipe_exec_lost(dev, *cctx.pipe, cmd, words)) return off += size_t{words} * 4u, r;
+        } else if (lost && !gpusrv::is_2d_op(op) && op != abi::GpuCmdOp::kPresent) {
+            return off += size_t{words} * 4u, abi::kErrReset;
         } else if (gpusrv::is_pipe_op(op)) {
             if (!cctx.pipe && !(cctx.pipe = gpusrv::pipe_client_create(&cctx.losses))) return abi::kErrNoMem;
             if (const int32_t r = gpusrv::pipe_exec(dev, *cctx.pipe, cctx.file, cmd, words, &slice, payload)) {
@@ -1127,7 +1176,7 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                         continue;
                     }
                 }
-                if (tex.is_vram && dev->hw_wait_idle) dev->hw_wait_idle(dev);
+                if (tex.is_vram) gpusrv::gpu_wait_idle(dev);
                 for (uint32_t row = 0; row < h; ++row) {
                     volatile uint32_t* dst_row = tex.pixels + (y + row) * tex.stride + x;
                     for (uint32_t col = 0; col < w; ++col) {
@@ -1392,7 +1441,7 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                             dev->hw_tex_copy(dev, tex.vram_off + to, tp, lh, tex.tex_fmt, dx, dy, src.vram_off,
                                              src.stride, src.height, sx, sy, w, h, flip);
             if (!hw) {
-                if ((tex.is_vram || src.is_vram) && dev->hw_wait_idle) dev->hw_wait_idle(dev);
+                if (tex.is_vram || src.is_vram) gpusrv::gpu_wait_idle(dev);
                 for (uint32_t r = 0; r < h; ++r) {
                     const volatile uint32_t* srow = src.pixels + uint64_t{sy + (flip ? h - 1u - r : r)} * src.stride + sx;
                     for (uint32_t c = 0; c < w; ++c)
@@ -1426,7 +1475,7 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                         off += static_cast<size_t>(words) * 4u;
                         continue;
                     }
-                    if (tex.is_vram && dev->hw_wait_idle) dev->hw_wait_idle(dev);
+                    if (tex.is_vram) gpusrv::gpu_wait_idle(dev);
                     auto* base16 = reinterpret_cast<volatile uint16_t*>(
                         reinterpret_cast<volatile uint8_t*>(tex.pixels) + byte_off);
                     for (uint32_t row = 0; row < h; ++row) {
@@ -1472,7 +1521,7 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                         }
                     }
                     if (!hw_ok) {
-                        if (tex.is_vram && dev->hw_wait_idle) dev->hw_wait_idle(dev);
+                        if (tex.is_vram) gpusrv::gpu_wait_idle(dev);
                         auto* base32 = reinterpret_cast<volatile uint32_t*>(
                             reinterpret_cast<volatile uint8_t*>(tex.pixels) + byte_off);
                         for (uint32_t row = 0; row < h; ++row) {
@@ -1502,7 +1551,7 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
             const uint32_t z24_s8 = arg(2);
             const uint32_t cmask  = arg(3);
             if (resolve_surface(dev, arg(1), &zbuf, cctx.file) && zbuf.bpp == 32u) {
-                if (!(g_hw3d_enabled && zbuf.is_vram && dev->hw_clear_z24s8 &&
+                if (!(g_hw3d_enabled && zbuf.is_vram && zbuf.vram_off < dev->vram_bytes && dev->hw_clear_z24s8 &&
                       dev->hw_clear_z24s8(dev, zbuf.vram_off, zbuf.stride, zbuf.width, zbuf.height, z24_s8, cmask))) {
                     const uint32_t wmask = ((cmask & 1u) ? 0x00FFFFFFu : 0u) | ((cmask & 2u) ? 0xFF000000u : 0u);
                     if (wmask != 0u && zbuf.pixels) {
@@ -1531,14 +1580,13 @@ static void gpu_release(fb::FbDev* dev, uint64_t off, uint64_t bytes, bool sys, 
 }
 
 // Returns retired ranges, in the order of their tokens, to the heap: those whose token passed, all of them when `all`
-// (waiting for the GPU).
-// Without the fence hooks (a lost channel withdraws them) the GPU no longer runs.
+// (waiting for the GPU). While the driver has no ring none: the GPU may still use them until it has a new one.
 static void vram_reap(fb::FbDev* dev, bool all) {
-    if (all && g_retiring.size() && dev->hw_wait_idle) dev->hw_wait_idle(dev);
+    if (all && g_retiring.size()) gpusrv::gpu_wait_idle(dev);
     size_t n = 0;
     for (; n < g_retiring.size(); ++n) {
         const Retiring r = g_retiring[n];
-        if (!all && dev->hw_fence_passed && !dev->hw_fence_passed(dev, r.token)) break;
+        if (!gpusrv::token_passed(dev, r.token, all)) break;
         if (dev->hw_vram_free) dev->hw_vram_free(dev, r.vram_off, r.alloc_sz);
         gpu_release(dev, r.alloc, r.alloc_sz, r.sys, r.shared);
     }
@@ -1546,6 +1594,17 @@ static void vram_reap(fb::FbDev* dev, bool all) {
     if (!n) return;
     for (size_t i = n; i < g_retiring.size(); ++i) g_retiring[i - n] = g_retiring[i];
     while (n--) g_retiring.pop();
+}
+
+// Notices that the driver gave its ring up or has a new one. Files open at a loss stay refused (epoch); with the new
+// ring the GPU runs nothing from before, so what was held goes.
+static void lost_watch(fb::FbDev* dev) {
+    if (!dev || dev->hw_lost == g_lost) return;
+    g_lost = dev->hw_lost;
+    if (g_lost) return void(++g_epoch);
+    g_work.revive(), g_shared.revive(), g_pace.reset();
+    for (DrmClientCtx* c : g_drm_clients) c->pace = {};
+    vram_reap(dev, true), gpusrv::pipe_reap(dev, true);
 }
 
 // Also the driver's own allocations: no reaping here, hw_vram_free must not run inside the driver
@@ -1746,7 +1805,7 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
     if ((slot == g_gem_bos.size() && !g_gem_bos.push(GemBo{})) || !g_gem_index.reserve_one()) return;
 
     GemBo bo{};
-    bo.used = true, bo.owner = cctx.file, bo.flags = req.flags;
+    bo.used = true, bo.owner = cctx.file, bo.flags = req.flags & ~abi::kGemFlagScanout;
     bo.width = w, bo.height = h, bo.pitch = pitch, bo.bpp = bpp, bo.size = static_cast<uint32_t>(bytes);
     bo.tex_fmt = tex_fmt, bo.fmt = fmt, bo.mip_levels = mip_levels, bo.tex = tex, bo.use = hinted ? req.x : 0u;
     for (uint32_t k = 0; k + 1u < mip_levels; ++k) bo.mip_rel[k] = mip_rel[k];
@@ -1767,31 +1826,43 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
     } else if (home != BoHome::kShm) {
         uint64_t off = 0, va = 0;
         bool front_taken = false;
+        const bool depth = hinted && !pipe_bo && (req.flags & (abi::kGemFlagDepth | abi::kGemFlagDepth24S8));
+        const bool plain_color = want_vram && hinted && fmt != abi::Fmt2d::kNative && mip_levels == 1;
+        const bool gpu_only = (req.flags & abi::kGemFlagTexture) || (hinted && req.x & (abi::kTexUseTarget | abi::kTexUseDepth));
+        const auto warn_full = [&](uint64_t n) {
+            static bool warned = false;
+            if (!warned) warned = true, warn_bo_alloc(ring, "VRAM full, BO in system memory:", n);
+        };
+        const auto place_color = [&] {
+            bo.in_vram = true, bo.alloc = bo.vram_off = color.vram_off = off, bo.alloc_sz = (color.bytes + 4095u) & ~uint64_t{4095};
+            bo.color = color, bo.pitch = color.pitch, bo.size = static_cast<uint32_t>(color.bytes);
+        };
         const bool flippable = !pipe_bo && bo.bpp == 32u && bytes >= dev->fb_bytes; // may become the scanout
         for (const GemBo& o : g_gem_bos) front_taken |= o.used && o.in_vram && !o.alloc_sz;
         if ((req.flags & abi::kGemFlagScanout) && !front_taken && bytes <= dev->fb_bytes && dev->pixels &&
             can_access_scanout(cctx.client_pid, cctx.client_uid)) {
             bo.in_vram = true, bo.vram_off = 0; // aliases the boot scanout, not heap-owned
-        } else if (want_vram && hinted && fmt != abi::Fmt2d::kNative && mip_levels == 1 && color_layout(dev, fmt, w, h, req.x, color) &&
+            bo.flags |= abi::kGemFlagScanout, resp.caps |= abi::kDrmCapBoScanout;
+        } else if (plain_color && color_layout(dev, fmt, w, h, req.x, color) &&
                    gpusrv::vram_alloc(dev, (color.bytes + 4095u) & ~uint64_t{4095}, off,
                                       color.shows && dev->scanout_align > color.align ? dev->scanout_align : color.align > 4096u ? color.align : 4096u)) {
-            bo.in_vram = true, bo.alloc = bo.vram_off = color.vram_off = off, bo.alloc_sz = (color.bytes + 4095u) & ~uint64_t{4095};
-            bo.color = color, bo.pitch = color.pitch, bo.size = static_cast<uint32_t>(color.bytes);
+            place_color();
             gpusrv::vram_zero(dev, off, bo.alloc_sz);
         } else if (want_vram && gpusrv::vram_alloc(dev, aligned, off, flippable ? dev->scanout_align : 4096u)) {
             bo.in_vram = true, bo.alloc = off, bo.alloc_sz = aligned, bo.vram_off = off;
             if (is_2d) bo.flags |= abi::kGemFlagVram;
             // No data from the previous owner; drivers may also round reads up within the 4 KiB allocation.
             gpusrv::vram_zero(dev, off, aligned);
-        } else if (uint8_t* cpu = nullptr; want_vram && pipe_bo && dev->hw_sys_take && dev->hw_sys_take(dev, aligned, off, cpu)) {
-            static bool warned = false;
-            if (!warned) warned = true, warn_bo_alloc(ring, "VRAM full, BO in system memory:", aligned);
+        } else if (plain_color && !(req.flags & abi::kGemFlagScanout) && color_sys_take(ring, dev, fmt, w, h, req.x, color, off)) {
+            place_color(), bo.sys = true, warn_full(bo.alloc_sz);
+        } else if (uint8_t* cpu = nullptr; want_vram && (pipe_bo || depth || (plain_color && !(req.flags & abi::kGemFlagScanout))) &&
+                   sys_take(ring, dev, aligned, off, cpu)) {
+            warn_full(aligned);
             bo.in_vram = bo.sys = true, bo.alloc = bo.vram_off = off, bo.alloc_sz = aligned;
             bo.pixels = reinterpret_cast<volatile uint32_t*>(cpu);
-        } else if (!(req.flags & abi::kGemFlagScanout) && !((req.flags & abi::kGemFlagTexture) && (dev->pipe_tex_vram || fixed)) &&
+        } else if (!(req.flags & abi::kGemFlagScanout) && !((req.flags & abi::kGemFlagTexture) && fixed) && !(gpu_only && dev->pipe_tex_vram) &&
                    slab_alloc(ring, aligned, va)) {
-            static bool warned = false;
-            if (!warned && want_vram) warned = true, warn_bo_alloc(ring, "VRAM full, BO in system memory:", aligned);
+            if (want_vram) warn_full(aligned);
             bo.flags &= ~abi::kGemFlagVram;
             bo.alloc = va, bo.alloc_sz = aligned;
             bo.pixels = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(va));
@@ -1838,18 +1909,21 @@ int32_t gem_close(abi::IoRing& ring, fb::FbDev* dev, gpusrv::FileId file, uint32
         // The GPU may still read or write the range; it is reused only once idle.
         const uint64_t vbytes = bo.alloc_sz ? bo.alloc_sz : bo.size;
         bool deferred = false;
-        if (bo.in_vram && bo.alloc_sz && dev->hw_fence && dev->hw_fence_passed)
-            if (const uint64_t token = dev->hw_fence(dev)) deferred = g_retiring.push({bo.alloc, bo.alloc_sz, token, bo.vram_off, bo.sys, bo.shared ? bo.shm_id : 0u});
-        if (!deferred && bo.in_vram && dev->hw_vram_retire) {
+        if (bo.in_vram && bo.alloc_sz && (dev->hw_lost || (dev->hw_fence && dev->hw_fence_passed)))
+            if (const uint64_t token = dev->hw_lost ? gpusrv::kHeldToken : dev->hw_fence(dev))
+                deferred = g_retiring.push({bo.alloc, bo.alloc_sz, token, bo.vram_off, bo.sys, bo.shared ? bo.shm_id : 0u});
+        const bool kept = !deferred && bo.in_vram && dev->hw_lost; // no memory to hold it: stays taken
+        if (kept) {
+        } else if (!deferred && bo.in_vram && dev->hw_vram_retire) {
             dev->hw_vram_retire(dev, bo.vram_off, vbytes);
         } else if (!deferred && bo.in_vram) {
-            if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
+            gpusrv::gpu_wait_idle(dev);
             if (dev->hw_vram_free) dev->hw_vram_free(dev, bo.vram_off, vbytes);
         }
         if (bo.is_kmap && bo.pixels)
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, reinterpret_cast<uintptr_t>(bo.pixels),
                                                (bo.size + 4095u) & ~4095u, 0, 203));
-        if (bo.alloc_sz && !deferred) {
+        if (bo.alloc_sz && !deferred && !kept) {
             if (bo.in_vram || bo.shared) gpu_release(dev, bo.alloc, bo.alloc_sz, bo.sys, bo.shared ? bo.shm_id : 0u);
             else slab_free(ring, bo.alloc, bo.alloc_sz);
         }
@@ -1881,6 +1955,10 @@ bool process_lives(abi::IoRing& ring, uint32_t pid) {
     return fd >= 0;
 }
 
+void reply(abi::IoRing& ring, uint32_t req_id, int32_t code) {
+    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, req_id, 0, 0, static_cast<uint32_t>(code), 105));
+}
+
 // The last descriptor of a file went, maybe in another process than the opener
 void close_drm_file(abi::IoRing& ring, fb::FbDev* dev, gpusrv::FileId file) {
     size_t at = 0;
@@ -1895,7 +1973,9 @@ void close_drm_file(abi::IoRing& ring, fb::FbDev* dev, gpusrv::FileId file) {
         g_last_3d_file = {};
     }
     const bool shows = c->shown_turn != 0u && c->shown_turn == g_shown_turn;
-    g_work.forget(c->losses);
+    g_work.forget(c->losses), g_pace.forget(c->pace);
+    if (c->cs_busy) reply(ring, c->cs_req, abi::kErrInval); // its process may live on
+    for (const abi::IpcMsg& m : c->waiting) reply(ring, m.req_id, abi::kErrInval);
     const uint32_t pid = c->client_pid;
     if (c->losses.guilty) // the process keeps them for its other and later files
         g_offenders.keep(pid, g_offenders.guilty(pid) + c->losses.guilty, [&](uint32_t p) { return process_lives(ring, p); });
@@ -2060,8 +2140,8 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
         uint8_t* out = client_data(ring, cctx, req, sizeof(r), resp.status);
         if (out && !cctx.pipe) {
             resp.status = abi::kErrInval;
-        } else if (out && (resp.status = gpusrv::pipe_query_result(dev, *cctx.pipe, req.handle,
-                                                                   req.flags & abi::kPipeQueryWait, r)) == 0) {
+        } else if (out && (resp.status = gpusrv::pipe_query_result(dev, *cctx.pipe, req.handle, req.flags & abi::kPipeQueryWait,
+                                                                   r, file_lost(dev, cctx))) == 0) {
             abi::wr_le32(out, r.size), abi::wr_le32(out + 4, r.available);
             abi::wr_le32(out + 8, static_cast<uint32_t>(r.value)), abi::wr_le32(out + 12, static_cast<uint32_t>(r.value >> 32));
             resp.size = sizeof(r);
@@ -2069,7 +2149,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
     } else if (op == abi::DrmOp::kResetStatus) {
         if (uint8_t* out = client_data(ring, cctx, req, sizeof(abi::DrmResetStatus), resp.status)) {
             const gpusrv::Losses& l = cctx.losses;
-            const bool down = l.down || process_refused(cctx.client_pid);
+            const bool down = l.down || process_refused(cctx.client_pid) || file_lost(dev, cctx);
             const uint32_t w[] = {sizeof(abi::DrmResetStatus), l.guilty, l.innocent, l.unknown, down ? abi::kResetGpuDown : 0u, 0u};
             static_assert(sizeof(w) == sizeof(abi::DrmResetStatus));
             for (size_t i = 0; i < sizeof(w) / 4; ++i) abi::wr_le32(out + i * 4, w[i]);
@@ -2119,7 +2199,10 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
             const bool fmt_ok = as_2d ? !req.levels && !(raw && s.bpp < 8u && (req.x & 7u))
                                       : !raw && (s.bpp == 128u || s.bpp == 64u || s.bpp == 32u || s.bpp == 16u);
             const uint32_t words = !as_2d && s.bpp > 32u ? s.bpp / 32u : 1u; // of a texel in the client's buffer
-            if (!fmt_ok || req.width == 0 || req.height == 0 ||
+            const bool drawn = viewed && req.handle != 0u && !(v.flags & abi::kGemFlag2d) && cctx.losses.cut; // 2D goes on with the CPU
+            if ((placed || drawn) && file_lost(dev, cctx)) {
+                resp.status = abi::kErrReset; // the driver's layout needs the GPU, and rows may lack lost draws
+            } else if (!fmt_ok || req.width == 0 || req.height == 0 ||
                 !tex_level(s, req.levels, loff, lw, lh, lp) || req.x >= lw || req.y >= lh) {
                 resp.status = abi::kErrInval;
             } else {
@@ -2142,13 +2225,13 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
                     cctx.last_resp = resp;
                     return;
                 }
-                const bool copied = fits && !as_2d && s.is_vram && s.bpp >= 32u && dev->hw_read_rect &&
+                const bool copied = fits && !as_2d && s.is_vram && s.bpp >= 32u && dev->hw_read_rect && !dev->hw_lost &&
                                     dev->hw_read_rect(dev, s.vram_off, loff, lp * words * 4u, req.x * words, req.y,
                                                       rw * words, rh, out);
                 // Only the read rectangle of level 0 needs to be current; other cases wait for all GPU work
-                const bool region = !copied && s.is_vram && loff == 0 && dev->hw_sync_read &&
+                const bool region = !copied && s.is_vram && loff == 0 && dev->hw_sync_read && !dev->hw_lost &&
                                     dev->hw_sync_read(dev, s.vram_off, req.x, req.y, rw, rh);
-                if (!copied && !region && dev->hw_wait_idle) dev->hw_wait_idle(dev);
+                if (!copied && !region) gpusrv::gpu_wait_idle(dev);
                 if (!fits) {
                     resp.status = abi::kErrNoMem;
                 } else {
@@ -2286,10 +2369,6 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
     cctx.last_resp = resp;
 }
 
-void reply(abi::IoRing& ring, uint32_t req_id, int32_t code) {
-    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, req_id, 0, 0, static_cast<uint32_t>(code), 105));
-}
-
 // One more turn of a command stream that did not finish; its request is answered after the last one
 void continue_drm_cs(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx) {
     const WorkScope scope(dev, cctx.losses);
@@ -2303,8 +2382,8 @@ void continue_drm_cs(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx) {
 }
 
 // Gives the next file with an unfinished command stream its turn, round-robin over processes, then over
-// their files; false: there is none
-bool continue_any_cs(abi::IoRing& ring, fb::FbDev* dev) {
+// their files; false: there is none. held: one waits for the GPU to finish work of its client.
+bool continue_any_cs(abi::IoRing& ring, fb::FbDev* dev, bool& held) {
     static uint64_t turns = 0;
     auto process_turn = [](uint32_t pid) {
         uint64_t t = 0;
@@ -2314,8 +2393,15 @@ bool continue_any_cs(abi::IoRing& ring, fb::FbDev* dev) {
     };
     DrmClientCtx* next = nullptr;
     uint64_t next_pt = 0;
+    for (const DrmClientCtx* c : g_drm_clients) held |= c->cs_held;
+    if (held && gpusrv::Pace::works(dev)) g_pace.poll(dev, gpusrv::host_now_ns());
+    held = false;
     for (DrmClientCtx* c : g_drm_clients) {
         if (!c->cs_busy) continue;
+        if (c->cs_held && gpusrv::Pace::works(dev) && !g_pace.ready(c->pace)) {
+            held = true;
+            continue;
+        }
         const uint64_t pt = process_turn(c->client_pid);
         if (!next || pt < next_pt || (pt == next_pt && c->cs_turn < next->cs_turn)) next = c, next_pt = pt;
     }
@@ -2327,7 +2413,22 @@ bool continue_any_cs(abi::IoRing& ring, fb::FbDev* dev) {
 
 } // namespace
 
-uint64_t gpusrv::host_now_ns() { return g_ring ? usr::clock_us(*g_ring) * 1000u : 0u; }
+// The oldest request of a file that waited for its command stream and no longer has to
+static bool take_waiting(abi::IpcMsg& msg) {
+    for (DrmClientCtx* c : g_drm_clients) {
+        if (c->cs_busy || c->waiting.empty()) continue;
+        msg = c->waiting[0];
+        for (size_t i = 1; i < c->waiting.size(); ++i) c->waiting[i - 1] = c->waiting[i];
+        return c->waiting.pop(), true;
+    }
+    return false;
+}
+
+uint64_t gpusrv::host_now_ns() {
+    static int32_t fd = -1; // stays open: read for each command stream
+    if (g_ring && fd < 0) fd = usr::p9_open(*g_ring, "/dev/time", abi::kOpenRead);
+    return fd < 0 ? 0u : usr::clock_us_of(*g_ring, fd) * 1000u;
+}
 
 extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
     abi::IoRing ring;
@@ -2368,33 +2469,38 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     cons_log(ring, "serving /dev/fb0 /dev/dri/card0 drv=", nullptr, nullptr, 0, dev && dev->name ? dev->name : "none");
 
     constexpr uint32_t kRestMs = 50; // longer than a frame
+    constexpr uint32_t kHeldMs = 1;  // until it looks again whether the GPU finished work of a held client
     if (dev && dev->hw_stop && !usr::take_stop_requests(ring)) cons_log(ring, "no orderly stop", nullptr, nullptr, 0, "");
     abi::IpcMsg msg{};
     for (bool awake = true;;) {
         // unfinished command streams and new requests take turns
-        const bool busy = continue_any_cs(ring, dev);
+        bool held = false;
+        const bool busy = continue_any_cs(ring, dev, held);
         awake = (awake || busy) && dev && dev->hw_rest;
         abi::Sqe recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 104);
         if (busy) recv.op_flags = abi::kIpcRecvNoWait;
-        else if (awake) recv.op_flags = abi::kIpcRecvTimeout, recv.aux[1] = kRestMs;
+        else if (held || awake) recv.op_flags = abi::kIpcRecvTimeout, recv.aux[1] = held ? kHeldMs : kRestMs;
         usr::stop_ends_wait(recv);
-        const int32_t r = usr::ipc_recv(ring, recv);
+        const int32_t r = take_waiting(msg) ? 1 : usr::ipc_recv(ring, recv);
         if (usr::stop_requested()) {
             dev->hw_stop(dev);
             cons_log(ring, "stopped", nullptr, nullptr, 0, "");
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kExit, 0, 0, 0, 0, 0));
         }
-        if (!busy && awake && r == abi::kErrAgain) { // wakes an idle CPU once after the last request
+        if (!busy && !held && awake && r == abi::kErrAgain) { // wakes an idle CPU once after the last request
             awake = !dev->hw_rest(dev);
             vram_reap(dev, false), gpusrv::pipe_reap(dev, false);
         }
+        lost_watch(dev);
         if (r <= 0) continue;
         awake = true;
 
         const int32_t ep = static_cast<int32_t>(msg.reserved);
         int32_t reply_code = 0;
-        if (DrmClientCtx* c = ep == ep_drm && msg.op != static_cast<uint32_t>(abi::OpCode::kClose) ? find_drm_file({msg.fid}) : nullptr)
-            while (c->cs_busy) continue_drm_cs(ring, dev, *c); // requests of one file keep their order
+        if (DrmClientCtx* c = ep == ep_drm && msg.op != static_cast<uint32_t>(abi::OpCode::kClose) ? find_drm_file({msg.fid}) : nullptr; c && c->cs_busy) {
+            if (!c->waiting.push(msg)) reply(ring, msg.req_id, abi::kErrNoMem); // requests of one file keep their order
+            continue;
+        }
         char* shm = nullptr;
         if (msg.shm_id != 0) {
             shm = map_client_shm(ring, msg.shm_id, msg.client_id);
@@ -2572,11 +2678,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     reply_code = abi::kErrPerm;
                 } else {
                     const size_t off = static_cast<size_t>(msg.file_offset);
-                    if (dev->hw_wait_idle) dev->hw_wait_idle(dev); // reads at any offset see queued 2D work
+                    gpusrv::gpu_wait_idle(dev); // reads at any offset see queued 2D work
                     const volatile uint8_t* base = reinterpret_cast<const volatile uint8_t*>(dev->pixels);
                     size_t surf_bytes = dev->fb_bytes;
                     uint32_t active_vram = 0u;
                     const GemBo* tiled = nullptr;
+                    bool in_vram = true;
                     if (g_active_crtc_handle != abi::kDrmHandleScanout) {
                         for (size_t i = 0; i < g_gem_bos.size(); ++i) {
                             if (g_gem_bos[i].used && g_gem_bos[i].handle == g_active_crtc_handle && g_gem_bos[i].color.tiling) tiled = &g_gem_bos[i];
@@ -2584,6 +2691,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                 g_gem_bos[i].pixels) {
                                 base = reinterpret_cast<const volatile uint8_t*>(g_gem_bos[i].pixels);
                                 active_vram = g_gem_bos[i].vram_off;
+                                in_vram = g_gem_bos[i].in_vram;
                                 if (g_gem_bos[i].size < surf_bytes) surf_bytes = g_gem_bos[i].size;
                                 break;
                             }
@@ -2600,8 +2708,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                 dev->hw_sync_front(dev, active_vram, 0u, y0, dev->width, rh);
                             }
                         }
-                        const auto* src = base + off;
-                        for (size_t i = 0; !tiled && i < n; ++i) buf[i] = static_cast<char>(src[i]);
+                        gpusrv::BoView rows;
+                        rows.cpu = const_cast<uint8_t*>(base), rows.vram = active_vram, rows.size = surf_bytes, rows.in_vram = in_vram;
+                        if (!tiled) buf_read(dev, rows, static_cast<uint32_t>(off), static_cast<uint32_t>(n), reinterpret_cast<uint8_t*>(buf));
                         const bool ok = !tiled || !n || color_rows(dev, *tiled, off, n, buf);
                         reply_code = ok ? static_cast<int32_t>(n) : abi::kErrIo;
                     }
@@ -2614,7 +2723,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 } else if (starts_with(buf, msg.len, "hw3d ")) {
                     size_t pos = 5;
                     const uint32_t v = parse_dec(buf, msg.len, &pos);
-                    if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
+                    gpusrv::gpu_wait_idle(dev);
                     g_hw3d_enabled = (v != 0u);
                     reply_code = static_cast<int32_t>(msg.len);
                 } else if (starts_with(buf, msg.len, "set ")) {
@@ -2672,10 +2781,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     auto ensure_cursor_asset = [&]() -> bool {
                         if (cur_asset_tried) return cur_asset_len > 0;
                         cur_asset_tried = true;
-                        static constexpr const char* kPaths[3] = {
-                            "/ext2/etc/cursor.cur", "/fs/etc/cursor.cur", "/boot/cursor.cur",
+                        static constexpr const char* kPaths[2] = {
+                            "/ext2/etc/cursor.cur", "/boot/cursor.cur",
                         };
-                        for (size_t i = 0; i < 3; ++i) {
+                        for (size_t i = 0; i < 2; ++i) {
                             const int32_t cfd = usr::p9_open(ring, kPaths[i], abi::kOpenRead);
                             if (cfd >= 0) {
                                 const int32_t cn = usr::p9_read(ring, cfd, reinterpret_cast<char*>(cur_asset), sizeof(cur_asset));
@@ -2736,7 +2845,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     if (off < dev->fb_bytes) {
                         size_t n = msg.len;
                         if (n > dev->fb_bytes - off) n = dev->fb_bytes - off;
-                        if (dev->hw_wait_idle) dev->hw_wait_idle(dev); // CPU writes must not race queued 2D work
+                        gpusrv::gpu_wait_idle(dev); // CPU writes must not race queued 2D work
                         if ((off & 3u) == 0u && (n & 3u) == 0u) {
                             auto* dst32 = dev->pixels + (off / 4u);
                             const auto* src8 = reinterpret_cast<const uint8_t*>(buf);

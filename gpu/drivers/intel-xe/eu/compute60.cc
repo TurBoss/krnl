@@ -28,11 +28,11 @@ const char* Isel::cs6_start() {
 
 Opnd Isel::cs6_thread(uint32_t dw) const { return {scalar(grf(thread6, Type::kUD, dw * 4)), kNoV}; }
 
-// Threads start with 16 channels on: those behind the end of the workgroup skip the program. With 8 in use the others have to be
-// off as well, a loop that all 8 have left would go on for them.
+// Threads start with 16 channels on: those behind the end of the workgroup skip the program, or parts of it with several sets.
+// With 8 in use the others have to be off as well, a loop that all 8 have left would go on for them.
 void Isel::cs6_lanes() {
     const uint32_t* s = m.local_size;
-    if (simd == 16 && !(s[0] * s[1] * s[2] % simd)) return;
+    if (simd == 16 && (p.sets > 1 || !(s[0] * s[1] * s[2] % simd))) return;
     once(emit(Op::kMov, Opnd{flag(0), kNoV}, Opnd{scalar(grf(thread6, Type::kUW, kCsLanes * 4)), kNoV}));
     emit(Op::kIf, Opnd{null_reg(Type::kD), kNoV}).i.pred = kPredNormal;
     ++top_guards;
@@ -66,13 +66,17 @@ void Isel::barrier6() {
     once(emit(Op::kMov, Opnd{null_reg(), kNoV}, cs6_thread(kCsBarrier))).order = kOrderWrite; // keeps the register in use
 }
 
-// Sets f0.0 where dword `at` is inside the buffer, or the shared memory. False when it never is, pred: the flag has to be used.
-bool Isel::inside6(const S::Inst& x, bool buf, Opnd at, bool& pred) {
+// Sets f0.0 where dword `at` is inside the buffer, or the shared memory, for writes of fragment shaders in live pixels only.
+// False when it never is, pred: the flag has to be used.
+bool Isel::inside6(const S::Inst& x, bool buf, bool writes, Opnd at, bool& pred) {
     const uint32_t shared = m.shared_bytes / 4;
     pred = buf || !at.r.is_imm();
     if (!pred) return static_cast<uint32_t>(at.r.imm) < shared;
     if (!buf) return cmp(kCmL, at, imm(shared, Type::kUD)), shared != 0;
+    const bool some = live && writes;
+    if (some) once(emit(Op::kMov, Opnd{flag(0), kNoV}, Opnd{flag(live_flag), kNoV}));
     cmp(kCmG, push_const(static_cast<uint32_t>(push_slot(kDriverCb, kCsSizes + x.unit / 4u)), x.unit % 4u, Type::kUD), at);
+    if (some) code.back().i.pred = kPredNormal;
     return true;
 }
 
@@ -98,11 +102,13 @@ Opnd Isel::dword6(uint8_t bti, Opnd at, const Opnd* v, bool pred) {
     if (v) msg_mov(msg, 1 + wr, *v);
     const Opnd r = send(hdc_dword_scattered(v, bti, simd, g), msg, n, v ? 0 : wr, true);
     code.back().order = v ? kOrderWrite : kOrderRead;
+    if (ordered && !v) code.back().i.op = Op::kSendc, code.back().order = kOrderWrite, ordered = false;
     if (pred) code.back().i.pred = kPredNormal;
     return v ? Opnd{} : selected(resp(r, 0, Type::kUD), pred);
 }
 
 void Isel::mem_access6(const S::Inst& x) {
+    if (m.stage != S::Stage::kFragment && m.stage != S::Stage::kCompute) return fail("storage buffers of this stage");
     const bool buf = x.op == S::Op::kLdG || x.op == S::Op::kStG, st = x.op == S::Op::kStG || x.op == S::Op::kStS;
     const uint8_t bti = static_cast<uint8_t>(buf ? kBtBuf + x.unit : kBtShared);
     const Opnd base = dwords(fetch(x.src[0], 0, Type::kUD, false));
@@ -114,7 +120,7 @@ void Isel::mem_access6(const S::Inst& x) {
         const Opnd at = behind(base, c);
         bool pred = false;
         if (!st) val[c] = imm(0, Type::kUD);
-        if (!inside6(x, buf, at, pred)) continue;
+        if (!inside6(x, buf, st, at, pred)) continue;
         const Opnd r = dword6(bti, surface6(buf, at), st ? &val[c] : nullptr, pred);
         if (!st) val[c] = r;
     }
@@ -123,11 +129,12 @@ void Isel::mem_access6(const S::Inst& x) {
 }
 
 void Isel::mem_atomic6(const S::Inst& x, Atomic op) {
+    if (m.stage != S::Stage::kFragment && m.stage != S::Stage::kCompute) return fail("atomics of this stage");
     const bool buf = x.op == S::Op::kAtomG, cx = op == Atomic::kCmpWr;
     const Opnd at = dwords(fetch(x.src[0], 0, Type::kUD, false)), v = fetch(x.src[1], 0, Type::kUD, false);
     const Opnd c = cx ? fetch(x.src[2], 0, Type::kUD, false) : Opnd{};
     bool pred = false;
-    if (!inside6(x, buf, at, pred)) return atomic_result(x, imm(0, Type::kUD));
+    if (!inside6(x, buf, true, at, pred)) return atomic_result(x, imm(0, Type::kUD));
     atomic_result(x, atomic6(op, static_cast<uint8_t>(buf ? kBtBuf + x.unit : kBtShared), surface6(buf, at), v, c, pred));
 }
 
@@ -153,12 +160,12 @@ Opnd Isel::atomic6(Atomic op, uint8_t bti, Opnd off, Opnd v, Opnd c, bool pred) 
     return old;
 }
 
-// Texel at of an image where f0.0 is set. There is no write below a dword: two atomics clear and set the bits of a smaller texel
-// and leave those beside it alone.
+// Texel at of an image where f0.0 is set, its byte with tiles. There is no write below a dword: two atomics clear and set the
+// bits of a smaller texel and leave those beside it alone.
 void Isel::raw_image6(const S::Inst& x, Atomic op, const ImageAccess& ia, Opnd at, const Opnd val[4], Opnd cmpv, Opnd raw[4]) {
     const bool st = x.op == S::Op::kStImg;
     if (ia.bytes < 4) {
-        Opnd byte = ia.bytes > 1 ? calc(Op::kShl, Type::kUD, at, imm(1, Type::kUD)) : at;
+        Opnd byte = ia.bytes > 1 && !ia.tiled ? calc(Op::kShl, Type::kUD, at, imm(1, Type::kUD)) : at;
         if (ia.skew) byte = calc(Op::kAdd, Type::kUD, byte, imm(ia.skew, Type::kUD));
         const Opnd dw = dwords(byte);
         const Opnd bit = calc(Op::kShl, Type::kUD, calc(Op::kAnd, Type::kUD, byte, imm(3, Type::kUD)), imm(3, Type::kUD));
@@ -173,7 +180,7 @@ void Isel::raw_image6(const S::Inst& x, Atomic op, const ImageAccess& ia, Opnd a
         return;
     }
     const uint32_t words = ia.bytes / 4u;
-    const Opnd first = words > 1 ? calc(Op::kShl, Type::kUD, at, imm(static_cast<uint32_t>(__builtin_ctz(words)), Type::kUD)) : at;
+    const Opnd first = ia.tiled ? dwords(at) : words > 1 ? calc(Op::kShl, Type::kUD, at, imm(static_cast<uint32_t>(__builtin_ctz(words)), Type::kUD)) : at;
     const Opnd dw = behind(first, ia.skew / 4u);
     if (x.op == S::Op::kAtomImg) {
         raw[0] = atomic6(op, ia.bti, dw, val[0], cmpv, true);

@@ -197,6 +197,7 @@ struct Member {
     Type type;
     bool row_major = false; // matrices of a block member
     uint32_t offset = kNone, align = 0; // layout(offset, align) of a block member
+    uint32_t strides = 0, mstride = 0; // Packing::kExplicit: stride of every dimension in Shader::lists, and of matrices
     uint8_t mem = 0; // kMem* of a storage block member
     uint8_t prec = 0; // kPrec* in GLSL ES 3
     int32_t max_index = -1;   // unsized members: highest constant index, which sizes all but the last
@@ -209,7 +210,8 @@ struct Struct {
 };
 
 // layout(std140 / shared / packed) uniform Name { ... } [instance[array]]; every packing but std430 uses the std140 layout
-enum class Packing : uint8_t { kNone, kShared, kPacked, kStd140, kStd430 };
+// kExplicit: of SPIR-V, where every member has its offset and strides
+enum class Packing : uint8_t { kNone, kShared, kPacked, kStd140, kStd430, kExplicit };
 struct Block {
     uint32_t name;
     uint32_t strct;         // members
@@ -219,6 +221,7 @@ struct Block {
     Packing packing = Packing::kShared;
     uint32_t sym = 0;       // the instance, or the first member's symbol
     uint32_t binding = kNone; // layout(binding) of the first instance
+    uint32_t size = 0;      // bytes of kExplicit, with one element in an array without a size
     bool oversize = false;  // larger than 2 GiB: past any GL_MAX_*_BLOCK_SIZE, a link error
     bool tight() const { return packing == Packing::kStd430; }
 };
@@ -265,7 +268,16 @@ struct Symbol {
     uint32_t sub = kNone; // subroutine uniform: the Function of its type
     uint32_t line = 0;
     uint32_t block = kNone, memb = kNone; // uniform block and the member declared without an instance name
+    uint32_t place = kNone; // SPIR-V: the number the IR has for a uniform, its first vec4, sampler or image
     uint32_t io_block = kNone, io_name = kNone; // interface block and the member's own name
+};
+
+// SPIR-V: part of an output with XfbBuffer and Offset
+struct Xfb {
+    uint32_t sym;
+    Type type;
+    uint32_t slot, comp; // in the output
+    uint32_t buffer, offset;
 };
 
 enum class NK : uint8_t {
@@ -478,6 +490,8 @@ struct Token {
     uint32_t off = 0, len = 0;  // source range (raw tokens)
     uint32_t text = 0xffffffffu; // name holding the spelling of a pasted token
 };
+// Token::val is a name id: identifiers, the text of doubles and keywords but type names
+inline bool val_is_name(const Token& t) { return t.kind == T::kIdent || t.kind == T::kDoubleLit || (t.kind >= T::kAttribute && t.kind != T::kTypeName); }
 
 // Built-in type keywords (T::kTypeName, Token::val indexes kTypeNames)
 struct TypeKw {
@@ -491,7 +505,10 @@ extern const TypeKw kTypeKws[];
 extern const uint32_t kNumTypeKws;
 
 // Preprocesses src into parser tokens (keywords classified); sets sh.version/es. False on error.
-bool preprocess(Shader& sh, const char* src, size_t len, Vec<Token>& out, Vec<uint32_t>& extensions);
+// The cached keyword and macro tables: keys and bytes held
+void pp_stats(uint32_t& count, size_t& bytes);
+// earlier: tokens of units before, whose names are renamed with those of sh
+bool preprocess(Shader& sh, const char* src, size_t len, Vec<Token>& out, Vec<uint32_t>& extensions, Vec<Token>& earlier);
 // Tokenizes builtin prelude text without directives.
 bool tokenize_plain(Shader& sh, const char* src, size_t len, Vec<Token>& out);
 uint32_t ext_id(const char* name); // known extension index or kNone
@@ -613,6 +630,9 @@ float fm_pow(float x, float y);
 float fm_sqrt(float x);
 float fm_floor(float x);
 
+// Components of source s the instruction reads
+uint8_t read_mask(const Inst& in, const Src& s);
+
 // IR clean-up: constant folding, copy propagation, dead code elimination, temp compaction
 void optimize(Module& m);
 
@@ -643,6 +663,9 @@ struct LowerIn {
     uint32_t scalar_shadow = 0; // out: bit per sampler index read by shadow functions returning float
     Vec<uint32_t> const_data;   // out: read-only constant arrays placed after cbuf_vec4s, 4 lanes per vec4 slot
 };
+
+// Whether a fragment shader takes the depth and stencil tests before it runs; forced: it asks for them
+bool early_tests(const Module& m, bool forced);
 
 // Lowers main of a linked shader into m (unoptimized); false with log message on failure.
 bool lower_shader(LowerIn& in, Module& m);

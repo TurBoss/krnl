@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "drivers/blk_drv.h"
+#include "common/klog.h"
 #include "common/mem.h"
 #include "core/usb_client.h"
 #include "drivers/usb-uas/uas.h"
@@ -38,20 +39,32 @@ struct UsbMscDev {
     usb::UsbMscEndpoint ep{};
     uint32_t    tag = 1;
     uint64_t    total_sectors = 0;
+    bool        dead = false; // did not come back from a reset
 };
 
-// Bulk-only transport 5.3.4: makes the device drop its command, so that no data or status of it arrives later.
+bool msc_control(UsbMscDev* d, const usb::SetupPacket& setup) {
+    const usb::UsbDevice& dev = usb::client_device(d->hcd);
+    return d->hcd->control_xfer(d->hcd, dev.addr, dev.speed, dev.ep0_max_pkt, setup, nullptr, 0u) >= 0;
+}
+
+bool msc_select(UsbMscDev* d) {
+    return !d->ep.alt || msc_control(d, usb::make_setup(0x01u, usb::kReqSetInterface, d->ep.alt, d->ep.iface_num, 0u));
+}
+
+// Bulk-only transport 5.3.4: makes the device drop its command, so that no data or status of it arrives later. One that
+// refuses is reset through its port.
 void msc_reset(UsbMscDev* d) {
     const usb::UsbMscEndpoint& ep = d->ep;
     const usb::UsbDevice& dev = usb::client_device(d->hcd);
-    (void)d->hcd->control_xfer(d->hcd, dev.addr, dev.speed, dev.ep0_max_pkt,
-                               usb::make_setup(0x21u, 0xFFu, 0u, ep.iface_num, 0u), nullptr, 0u);
-    (void)usb::usb_clear_halt(d->hcd, dev, ep.ep_in, true, ep.max_pkt_in);
-    (void)usb::usb_clear_halt(d->hcd, dev, ep.ep_out, false, ep.max_pkt_out);
+    if (msc_control(d, usb::make_setup(0x21u, 0xFFu, 0u, ep.iface_num, 0u)) && usb::usb_clear_halt(d->hcd, dev, ep.ep_in, true, ep.max_pkt_in) &&
+        usb::usb_clear_halt(d->hcd, dev, ep.ep_out, false, ep.max_pkt_out)) return;
+    d->dead = !usb::client_reset(d->hcd) || !msc_select(d);
+    if (d->dead) usr::KlogLine(*d->hcd->ring).s("usb-msc: disk does not answer after a reset");
 }
 
 bool msc_bot_cmd(UsbMscDev* d, const uint8_t* cdb, uint8_t cdb_len,
                  void* data, uint32_t data_len, bool is_in) {
+    if (d->dead) return false;
     const usb::UsbMscEndpoint& ep = d->ep;
     auto bulk = [&](bool in, void* buf, uint32_t len) {
         return usb::usb_bulk_xfer(d->hcd, usb::client_device(d->hcd), in ? ep.ep_in : ep.ep_out, in, in ? ep.max_pkt_in : ep.max_pkt_out, buf, len);
@@ -116,6 +129,15 @@ bool msc_write_sector(BlkDev* self, abi::IoRing& /*ring*/, uint64_t sector, cons
     return msc_bot_cmd(d, cdb, 10u, const_cast<char*>(in_buf), static_cast<uint32_t>(len), false);
 }
 
+bool msc_sync(BlkDev* self, abi::IoRing& /*ring*/) {
+    auto* d = reinterpret_cast<UsbMscDev*>(self);
+    const uint8_t cdb[10] = {0x35u}; // SCSI SYNCHRONIZE CACHE(10)
+    if (msc_bot_cmd(d, cdb, 10u, nullptr, 0, true)) return true;
+    const uint8_t why[6] = {0x03u, 0, 0, 0, 18u, 0}; // REQUEST SENSE
+    uint8_t sense[18]{};
+    return msc_bot_cmd(d, why, 6u, sense, sizeof(sense), true) && (sense[2] & 0xFu) == 5u; // does not know it: has no cache
+}
+
 uint32_t rd_be32(const uint8_t* p) {
     return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) | (static_cast<uint32_t>(p[2]) << 8) | p[3];
 }
@@ -136,16 +158,18 @@ bool msc_start(UsbMscDev* d) {
     return sector == 512u; // the block layer addresses 512-byte sectors
 }
 
+void msc_release(BlkDev* self, abi::IoRing& /*ring*/) {
+    auto* d = reinterpret_cast<UsbMscDev*>(self);
+    usb::client_close(d->hcd);
+    usr::destroy(d);
+}
+
 BlkDev* open_disk(const abi::UsbDevInfo& info, const usb::UsbMscEndpoint& ep) {
     auto* d = usr::make<UsbMscDev>();
     if (!d) return nullptr;
     d->hcd = usb::client_open(info);
     d->ep = ep;
-    auto select = [&] {
-        return !ep.alt || d->hcd->control_xfer(d->hcd, info.addr, static_cast<usb::UsbSpeed>(info.speed), info.ep0_max_pkt,
-                                               usb::make_setup(0x01u, usb::kReqSetInterface, ep.alt, ep.iface_num, 0u), nullptr, 0u) >= 0;
-    };
-    if (!d->hcd || !usb::client_claim(d->hcd, ep.iface_num, "blk-srv") || !select() || !msc_start(d)) {
+    if (!d->hcd || !usb::client_claim(d->hcd, ep.iface_num, "blk-srv") || !msc_select(d) || !msc_start(d)) {
         usb::client_close(d->hcd);
         usr::destroy(d);
         return nullptr;
@@ -154,39 +178,58 @@ BlkDev* open_disk(const abi::UsbDevInfo& info, const usb::UsbMscEndpoint& ep) {
     d->base.max_copy_bytes = 4096u;
     d->base.read_sector = msc_read_sector;
     d->base.write_sector = msc_write_sector;
+    d->base.sync = msc_sync;
+    d->base.release = msc_release;
     return &d->base;
+}
+
+uint32_t g_last_id = 0;    // of the devices looked at
+uint32_t g_generation = 0; // of the device list then
+
+void open_device(const abi::UsbDevInfo& info, usr::Vec<BlkDev*>* out) {
+    usr::Vec<uint8_t> cfg;
+    if (!usb::client_selected_config(info, &cfg)) return;
+    auto add = [&](BlkDev* dev) {
+        if (!dev) return false;
+        dev->usb_id = info.id;
+        if (out->push(dev)) return true;
+        dev->release(dev, usb::client_ring());
+        return false;
+    };
+    const auto len = static_cast<uint16_t>(cfg.size());
+    usr::Vec<usb::UsbUasFunction> uas;
+    usr::Vec<uint8_t> taken; // interfaces in use by USB Attached SCSI; most offer Bulk-Only as well
+    (void)usb::parse_uas(cfg.data(), len, &uas);
+    for (const usb::UsbUasFunction& fn : uas) {
+        if (uas_suitable(info, cfg.data(), fn) && add(open_uas_disk(info, fn))) (void)taken.push(fn.iface_num);
+    }
+    auto is_taken = [&](uint8_t iface) {
+        for (const uint8_t t : taken) if (t == iface) return true;
+        return false;
+    };
+    usb::UsbFunctions f;
+    usb::parse_functions(cfg.data(), len, &f);
+    for (const usb::UsbMscEndpoint& ep : f.msc) if (ep.present() && !is_taken(ep.iface_num)) (void)add(open_disk(info, ep));
 }
 
 } // namespace
 
-size_t probe_usb_msc(abi::IoRing& ring, BlkDev** out, size_t max) {
-    constexpr uint32_t kServiceMs = 10000;
-    if (!max || !usb::client_attach(ring, kServiceMs)) return 0;
-    size_t n = 0;
-    abi::UsbDevInfo info{};
-    for (uint32_t id = 0; n < max && usb::client_next(id, &info); id = info.id) {
-        usr::Vec<uint8_t> cfg;
-        usb::UsbFunctions f;
-        usr::Vec<usb::UsbUasFunction> uas;
-        if (!usb::client_selected_config(info, &cfg)) continue;
-        const auto len = static_cast<uint16_t>(cfg.size());
-        usr::Vec<uint8_t> taken; // interfaces in use by USB Attached SCSI; most offer Bulk-Only as well
-        (void)usb::parse_uas(cfg.data(), len, &uas);
-        for (const usb::UsbUasFunction& fn : uas) {
-            if (n >= max || !uas_suitable(info, cfg.data(), fn) || (out[n] = open_uas_disk(info, fn)) == nullptr) continue;
-            ++n;
-            (void)taken.push(fn.iface_num);
-        }
-        auto is_taken = [&](uint8_t iface) {
-            for (const uint8_t t : taken) if (t == iface) return true;
-            return false;
-        };
-        usb::parse_functions(cfg.data(), len, &f);
-        for (const usb::UsbMscEndpoint& ep : f.msc) {
-            if (n < max && ep.present() && !is_taken(ep.iface_num) && (out[n] = open_disk(info, ep)) != nullptr) ++n;
-        }
+bool usb_disks_attach(abi::IoRing& ring, uint32_t wait_ms) { return usb::client_attach(ring, wait_ms); }
+bool usb_disks_changed() { return usb::client_generation() != g_generation; }
+const uint32_t* usb_disks_event() { return usb::client_event(); }
+uint32_t usb_disks_arm() { return usb::client_arm(); }
+bool usb_disk_present(const BlkDev* dev) { return usb::client_present(dev->usb_id); }
+
+void usb_disks_find(usr::Vec<BlkDev*>* out, bool all) {
+    g_generation = usb::client_generation();
+    if (all) g_last_id = 0;
+    const size_t known = all ? out->size() : 0u;
+    for (abi::UsbDevInfo info{}; usb::client_next(g_last_id, &info);) {
+        g_last_id = info.id;
+        size_t i = 0;
+        while (i < known && (*out)[i]->usb_id != info.id) ++i;
+        if (i == known) open_device(info, out);
     }
-    return n;
 }
 
 } // namespace blk

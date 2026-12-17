@@ -62,11 +62,10 @@ struct PataDev {
     bool         dma_ok = false;
     bool         timed_out = false; // the last request ended with a reset
     uint64_t     sectors = 0;
+    DmaMem       mem;
     PataDmaPage* dma = nullptr;
     uint32_t     dma_pa = 0;
 };
-
-PataDev g_pata{};
 
 inline uint8_t inb(uint16_t port) {
     uint8_t v = 0;
@@ -326,6 +325,25 @@ bool pata_write_sector(BlkDev* self, abi::IoRing& ring, uint64_t sector, const c
     return !d->timed_out && pata_io_pio(d, ring, sector, true, const_cast<char*>(in_buf));
 }
 
+bool pata_sync(BlkDev* self, abi::IoRing& ring) {
+    auto* d = reinterpret_cast<PataDev*>(self);
+    outb(static_cast<uint16_t>(d->io_base + kAtaDrive), static_cast<uint8_t>(0xE0u | ((d->drive & 1u) << 4)));
+    ata_delay400(d->ctrl_base);
+    outb(static_cast<uint16_t>(d->io_base + kAtaCmd), d->lba48 ? 0xEAu : 0xE7u); // FLUSH CACHE
+    ata_delay400(d->ctrl_base);
+    uint8_t st = 0;
+    if (ata_wait_not_busy(ring, d->io_base, kIoTimeoutMs, &st)) return (st & (kStErr | kStDf)) == 0u;
+    pata_reset(d, ring);
+    return false;
+}
+
+void pata_release(BlkDev* self, abi::IoRing& ring) {
+    auto* d = reinterpret_cast<PataDev*>(self);
+    if (d->bm_base) outb(static_cast<uint16_t>(d->bm_base + kBmCmd), 0u);
+    d->mem.free(ring);
+    usr::destroy(d);
+}
+
 bool identify_drive(abi::IoRing& ring, uint16_t io, uint16_t ctrl, uint8_t drive, uint64_t* out_sectors, bool* out_lba48) {
     // Disable IRQ on control port (nIEN = bit 1)
     outb(ctrl, 0x02u);
@@ -430,8 +448,9 @@ BlkDev* probe_pata_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         chosen = first;
     }
 
-    PataDev& d = g_pata;
-    d = PataDev{};
+    auto* dev = usr::make<PataDev>();
+    if (!dev) return nullptr;
+    PataDev& d = *dev;
     d.io_base   = chosen.io;
     d.ctrl_base = chosen.ctrl;
     d.bm_base   = chosen.bm;
@@ -443,15 +462,9 @@ BlkDev* probe_pata_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if (d.bm_base != 0u) {
         for (uint32_t ch = 0; ch < 2u; ++ch) outb(static_cast<uint16_t>(bm_root + ch * 8u + kBmCmd), 0u); // no transfer goes on
         usr::pci_dma_on(ring, pinfo);
-        uint64_t pa = 0;
-        const uintptr_t va = blk_dma_va_base();
-        abi::Sqe sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, va, 4096u, 0, 115);
-        sqe.aux[0] = reinterpret_cast<uintptr_t>(&pa);
-        if (usr::ring_call(ring, sqe) == 0 && pa != 0 && pa + 4096u <= 0xFFFFFFFFULL) {
-            d.dma    = reinterpret_cast<PataDmaPage*>(va);
-            d.dma_pa = static_cast<uint32_t>(pa);
-            d.dma_ok = true;
-        }
+        d.dma_ok = d.mem.alloc(ring, 4096u, kDma32);
+        d.dma    = reinterpret_cast<PataDmaPage*>(d.mem.va);
+        d.dma_pa = static_cast<uint32_t>(d.mem.pa);
     }
 
     d.base.name            = d.dma_ok ? "pata-dma" : "pata-pio";
@@ -460,6 +473,9 @@ BlkDev* probe_pata_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.write_sector    = pata_write_sector;
     d.base.io_direct_batch = d.dma_ok ? pata_io_direct_batch : nullptr;
     d.base.io_direct_sg    = d.dma_ok ? pata_io_direct_sg : nullptr;
+    d.base.dma32           = true;
+    d.base.sync            = pata_sync;
+    d.base.release         = pata_release;
     return &d.base;
 }
 #else

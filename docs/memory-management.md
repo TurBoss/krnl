@@ -179,6 +179,28 @@ the margin for the first time can still be killed.
   once its working layout is established, and they are bounded by its window
   (x86: 2.75 GiB window -> at most 704 PT pages).
 
+### Memory of the UEFI firmware (x86_64)
+
+The boot log has a line with the size of each type of the UEFI memory map (`[efi] memory: ...`). The kernel gets the free ranges.
+With the boot option `efi=take` it also gets those of the boot services (43 MiB with OVMF, at every RAM size), in
+`take_boot_services_memory()`. The firmware's page tables, stack, GDT, IDT and the wait loop of the other CPUs are in
+there. By then the kernel runs on its own ones, and an INIT has taken the other CPUs out of that loop. Before that,
+page tables come from free ranges only. Never taken are the first MiB, ranges that hold an ACPI table or the
+framebuffer, and the memory of the loader and the runtime services.
+
+Firmware may leave devices running, such as a network card with its receive ring after a start over the network.
+`stop_firmware_dma()` clears the bus master bit of all PCI functions first, except bridges, interrupt controllers and
+displays, and the log names them (`[efi] dma stopped: ...`). All of the memory is left alone when a device, a CPU or a
+VT-d unit may be out of reach, or without a local APIC.
+
+It is also left alone when the DSDT or an SSDT names a controller that writes memory and that firmware may take off the
+PCI bus (ACPI mode): the DMA engines of the serial buses and SD host controllers, `kAcpiDmaIds`. Where their registers
+are and whether they are on takes AML to tell, which runs much later, so the name is enough. The Surface Pro 3 is such a
+machine: the DMA engine INTL9C60 of its I2C controllers has `_STA` 0xF and is not on the PCI bus. The log then says
+`[efi] boot services memory left alone, may not be able to stop INTL9C60`. A MacBook Air 2011 names none.
+
+GRUB passes the option on: `chainloader /BOOTX64.EFI efi=take`.
+
 ## Remaining limits
 
 | Limit | Where | Effect |

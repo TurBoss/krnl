@@ -23,11 +23,17 @@ void fill_raw(uint32_t* p, uint64_t addr, uint32_t bytes);
 uint32_t border_color(Batch& b, const P::Sampler& s, const HwSurf& t);
 void fill_sampler(uint32_t* p, const P::Sampler& s, const HwSurf& t, uint32_t border_off);
 
+// Scratch memory is a surface in the binding table. Messages on the stateless one, index 255, now and then take the surface
+// state of that entry: the table of a stage with scratch memory has all 256, null surfaces where nothing is used.
+inline constexpr uint32_t kFullTable = 256;
+inline uint32_t table_entries(const eu::Program& p, uint32_t used) { return p.scratch ? kFullTable : used ? used : 1; }
+bool scratch_surface(const Render& r, Batch& b, const eu::Program& p, ScratchStage k, const StageState& st);
+
 // For stage_surfaces()
 struct Hw {
     static constexpr uint32_t kSurf = 32, kAddr = 4;
     static constexpr auto surf = fill_surface;
-    static constexpr auto raw = fill_raw;
+    static constexpr auto raw = fill_raw, storage = fill_raw;
     static constexpr auto sampler = fill_sampler;
     static constexpr auto border = border_color;
 };

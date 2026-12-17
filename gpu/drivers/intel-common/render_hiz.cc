@@ -100,6 +100,8 @@ template <class Want> bool run(Device& d, HizImage& h, Span levels, Span layers,
     return submit_ops(d, b);
 }
 
+bool in_use(const Device& d, const P::Surface& zs) { return d.r3d->use_hiz || zs_tied(d, zs); }
+
 bool inside(const HizImage& h, const P::Surface& zs) { return zs.level < h.tex.levels && zs.layer < h.layers && zs.layers <= h.layers - zs.layer; }
 
 } // namespace
@@ -116,11 +118,11 @@ bool hiz_access(Device& d, const P::Texture& t, uint32_t level, uint32_t levels,
     return true;
 }
 
-bool hiz_draw(Device& d, const P::Surface& zs, HwSurf& depth) {
+bool hiz_draw(Device& d, const P::Surface& zs, HwSurf& depth, bool allowed) {
     const P::Texture t = native_texture(zs);
     if (!(zs.samples > 1 ? ms_target(d, zs, ShadowKind::kDepth, depth) : native_surface(d, zs, ShadowKind::kDepth, depth))) return false;
     HwSurf s = depth;
-    HizImage* h = d.r3d->use_hiz && native_hiz(d, t, zs.level, s) ? take(d, t) : nullptr;
+    HizImage* h = allowed && in_use(d, zs) && native_hiz(d, t, zs.level, s) ? take(d, t) : nullptr;
     if (!h || !inside(*h, zs)) return hiz_access(d, t, zs.level, 1, zs.layer, zs.layers, true, false);
     if (!run(d, *h, {zs.level}, {zs.layer, zs.layers}, HizOp::kAmbiguate, [](HizState x) { return x == HizState::kInvalid; }))
         return no(d, "hierarchical depth");
@@ -136,7 +138,7 @@ void hiz_wrote(Device& d, const P::Surface& zs) {
 bool hiz_clear(Device& d, const P::Surface& zs, float z, const uint8_t* stencil) {
     const P::Texture t = native_texture(zs);
     HwSurf s;
-    HizImage* h = d.r3d->use_hiz && native_hiz(d, t, zs.level, s) ? take(d, t) : nullptr;
+    HizImage* h = in_use(d, zs) && native_hiz(d, t, zs.level, s) ? take(d, t) : nullptr;
     if (!h || !inside(*h, zs)) return false;
     z = !(z > 0.0f) ? 0.0f : z > 1.0f ? 1.0f : z; // as the format stores it
     if (t.fmt == P::PipeFmt::kZ16Unorm) z = static_cast<float>(gpu::sw::unorm(z, 65535)) / 65535.0f;
@@ -152,8 +154,9 @@ bool hiz_clear(Device& d, const P::Surface& zs, float z, const uint8_t* stencil)
 }
 
 bool render_set(Device& d, const char* key, size_t len, uint32_t value) {
-    if (!d.r3d || len != 3 || __builtin_memcmp(key, "hiz", 3)) return false;
-    d.r3d->use_hiz = value != 0;
+    const bool hiz = len == 3 && !__builtin_memcmp(key, "hiz", 3), lines = len == 10 && !__builtin_memcmp(key, "line_quads", 10);
+    if (!d.r3d || (!hiz && !lines)) return false;
+    (hiz ? d.r3d->use_hiz : d.r3d->line_quads) = value != 0;
     return true;
 }
 
