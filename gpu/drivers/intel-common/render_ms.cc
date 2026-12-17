@@ -113,7 +113,7 @@ template <class Copy> bool zs_texels(Device& d, const P::Surface& dst, const P::
     const bool stencil = kind == ShadowKind::kStencil, to = zs_combined(d, dst), from = zs_combined(d, src);
     const bool lend_dst = stencil && !to && from, lend_src = stencil && to && !from, both = to || lend_dst;
     if (both) c.mask = da.mask;
-    if (stencil && both && da.channel != sa.channel) return false;
+    const uint8_t read = stencil && (from || lend_src) ? sa.channel : 0, written = stencil && both ? da.channel : 0;
     if (!target_aspect(dst.fmt, kind, both, da) || !target_aspect(src.fmt, kind, from || lend_src, sa)) return false;
     if (stencil) stencil_wrote(d, dst.mem);
     const bool full = !both && c.r.w == dst.width && c.r.h == dst.height;
@@ -122,6 +122,7 @@ template <class Copy> bool zs_texels(Device& d, const P::Surface& dst, const P::
         return false;
     copy();
     c.dst.format = da.view, c.src.format = sa.view, c.dst.integer = c.src.integer = true;
+    if (read != written) c.src.swizzle[written] = static_cast<uint8_t>(4 + read);
     return rect_copy_zs(d, c) && (!lend_dst || give_back(d, dst, c.dst));
 }
 

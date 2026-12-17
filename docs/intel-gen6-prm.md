@@ -278,6 +278,7 @@ which the ring starts after a flush. The same serves indirect draws, whose comma
 | Vertex buffers | 33 buffers, 34 elements, pitch to 2048, step rate U32 | offered | none |
 | Instancing, base instance, base vertex | StartInstance and BaseVertex in 3DPRIMITIVE | offered | none |
 | Primitive restart | 2.2.1: only the largest index of the type; "DevSNB: N" for fans, quads, quad strips, polygons, line loops | other cases converted | none |
+| Edge flags | VERTEX_ELEMENT_STATE: "not supported for QUADLIST" | one polygon for each quad, indices by the CPU | none |
 | VUE size | 1.4.7: entry of 1 to 5 rows of 1024 bits | max_vs_rows 10 | none |
 | Constants | 3DSTATE_CONSTANT_*: four buffers, 1 to 3 with "GraphicsAddress[31:5]", buffer 0 by INSTPM; sum at most 32 registers in VS, 64 in GS and PS | copied by the CPU or pulled | **push from GPU memory** |
 | GS limits | 1024 primitives; stream output 3066 vertices per thread (V4P2 2.4.4.1) | 256 vertices | above GL's minimum |

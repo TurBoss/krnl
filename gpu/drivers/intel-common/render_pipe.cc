@@ -15,6 +15,8 @@ namespace S = gpu::shader;
 // What a program depends on besides its module
 struct VarKey {
     uint64_t clamp = 0;             // coordinates of GL_CLAMP samplers, 3 bits per unit
+    uint32_t borders = 0;           // units with a border without HwCaps::int_borders
+    S::TexBorder border[eu::kMaxTexUnits];
     uint32_t targets = 1;           // a broadcast colour goes to
     bool flat = false, a0 = false;  // shade model, CgOptions::alpha_to_coverage
     uint32_t pull = 0;              // constant buffers in GPU memory the hardware cannot copy
@@ -34,7 +36,7 @@ struct VarKey {
     S::Spacing spacing = S::Spacing::kEqual;
     bool operator==(const VarKey& k) const {
         for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u)
-            if (swizzle[u] != k.swizzle[u]) return false;
+            if (swizzle[u] != k.swizzle[u] || ((borders | k.borders) >> u & 1 && !(border[u] == k.border[u]))) return false;
         return clamp == k.clamp && targets == k.targets && flat == k.flat && a0 == k.a0 && pull == k.pull && pass == k.pass &&
                pass_id == k.pass_id && polygon == k.polygon && pv_first == k.pv_first && strip == k.strip && id_shift == k.id_shift &&
                samples == k.samples && per_sample == k.per_sample && own_depth == k.own_depth && patch_vertices == k.patch_vertices &&
@@ -44,7 +46,7 @@ struct VarKey {
     bool plain() const {
         for (uint16_t s : swizzle)
             if (s) return false;
-        return !clamp && !a0 && !pull && !id_shift && !samples && !own_depth;
+        return !clamp && !borders && !a0 && !pull && !id_shift && !samples && !own_depth;
     }
 };
 
@@ -129,7 +131,7 @@ void caps_hook(FbDev* self, abi::PipeCaps& c) {
         c.max_cs_shared = 65536, c.max_cs_storage_bufs = eu::kMaxBufs, c.max_cs_images = eu::kMaxImageUnits;
     }
     c.max_gs_vertices = 256, c.max_gs_vec4s = 256, c.max_gs_inputs = c.max_gs_outputs = eu::kMaxAttrs;
-    c.max_tex_size = c.max_cube_size = hw.max_dim, c.max_tex3d_size = 2048, c.max_layers = hw.max_layers;
+    c.max_tex_size = c.max_cube_size = hw.max_dim, c.max_tex3d_size = kMaxSlices, c.max_layers = hw.max_layers;
     c.max_fs_units = c.max_vs_units = c.max_tex_bindings = hw.max_units, c.max_targets = P::kMaxTargets;
     c.max_attribs = P::kMaxAttribs, c.max_varyings = eu::kMaxAttrs, c.max_cbuf_vec4s = 4096;
     c.max_texel_buffer = kMaxTexelBuffer;
@@ -180,14 +182,15 @@ HwShader* variant(Device& d, PipeShader* p, const S::Module& ir, const VarKey& k
     for (const eu::VueSlot& s : prev) ok = ok && (!linked || v->prev.push(s));
     for (size_t i = 0; images && i < images->key.size(); ++i) ok = ok && v->images.push(images->key[i]);
     for (size_t i = 0; i < ns; ++i) ok = ok && v->streams.push((*streams)[i]);
-    S::Module clamped, m;
+    S::Module clamped, bordered, m;
     const S::Module* from = &ir;
     if (ok && key.clamp) {
         uint8_t units[eu::kMaxTexUnits];
         for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u) units[u] = static_cast<uint8_t>(key.clamp >> (u * 3) & 7);
         ok = S::clamp_tex_coords(ir, units, eu::kMaxTexUnits, clamped), from = &clamped;
     }
-    if (ok && key.pass) ok = eu::stream_pass(ir, static_cast<S::GsPrim>(key.pass - 1), key.pass_id, m), from = &m;
+    if (ok && key.borders) ok = S::int_tex_borders(*from, key.border, eu::kMaxTexUnits, bordered), from = &bordered;
+    if (ok && key.pass) ok = eu::stream_pass(*from, static_cast<S::GsPrim>(key.pass - 1), key.pass_id, m), from = &m;
     if (ok && key.own_depth) ok = S::write_own_depth(*from, m), from = &m;
     eu::CgOptions o;
     o.rt_count = static_cast<uint8_t>(key.targets), o.flatshade = key.flat, o.alpha_to_coverage = key.a0;
@@ -306,6 +309,19 @@ void gather_ones(const P::State& st, uint32_t stage, const eu::Program& prog, Va
     }
 }
 
+// The border of an integer texture as its program sees it
+bool int_border(const P::TexBinding& tb, S::TexBorder& b) {
+    if (!tb.tex.stencil && !P::fmt_is_integer(tb.tex.fmt)) return false;
+    for (uint32_t k = 0; k < 3; ++k)
+        if (tb.samp.wrap[k] == abi::PipeWrap::kClampToBorder) b.wrap |= static_cast<uint8_t>(1u << k);
+    const uint32_t comps = tb.tex.stencil ? 1 : P::fmt_info(tb.tex.fmt).comps;
+    for (uint32_t c = 0; c < 4; ++c) {
+        const uint32_t s = tb.tex.swizzle[c];
+        b.color[c] = s < comps ? fbits(tb.samp.border[s]) : s == abi::kPipeSwzA || s == abi::kPipeSwz1;
+    }
+    return b.wrap;
+}
+
 // What the program of a stage has to know about the bound textures and constant buffers
 VarKey stage_key(const Device& d, const P::State& st, uint32_t stage, P::Shader* s) {
     VarKey k;
@@ -324,6 +340,8 @@ VarKey stage_key(const Device& d, const P::State& st, uint32_t stage, P::Shader*
         for (uint32_t c = 0; c < 4; ++c) v |= uint32_t{channel_select(d, tb.tex, c)} << (3 * c);
         k.swizzle[u] = v == kIdentity ? 0 : static_cast<uint16_t>(v | eu::CgOptions::kTexSwizzle);
     }
+    for (uint32_t u = 0; !hw_caps(d).int_borders && u < eu::kMaxTexUnits; ++u)
+        if (units >> u & 1 && st.tex[stage][u].bound() && int_border(st.tex[stage][u], k.border[u])) k.borders |= 1u << u;
     gather_ones(st, stage, any, k);
     if (hw_caps(d).copy_consts) return k;
     const auto in_gpu = [&](uint32_t b) { return b < P::kMaxCbufs && !st.cb[stage][b].cpu && st.cb[stage][b].mem.size; };
@@ -356,27 +374,9 @@ bool attrib_ok(const Device& d, const P::State& st) {
     return true;
 }
 
-// Does the index fetch know the restart index, with this primitive?
-bool restart_ok(const Device& d, const P::State& st, const P::Draw& dr) {
-    if (hw_caps(d).any_restart || !dr.indexed || !st.ib.restart) return true;
-    const uint32_t ones = st.ib.index_bytes < 4 ? (1u << (8 * st.ib.index_bytes)) - 1 : ~0u;
-    if (st.ib.restart_index != ones) return no(d, "primitive restart index", st.ib.restart_index);
-    switch (dr.prim) {
-    case abi::PipePrim::kTriangleStripAdj: // the parity of a triangle in its strip is not known
-        if (!st.gs || !hw_caps(d).gs_streams) return true;
-        [[fallthrough]];
-    case abi::PipePrim::kLineLoop:
-    case abi::PipePrim::kTriangleFan:
-    case abi::PipePrim::kQuads:
-    case abi::PipePrim::kQuadStrip:
-    case abi::PipePrim::kPolygon: return no(d, "primitive restart with topology", pipe_ev(dr.prim));
-    default: return true;
-    }
-}
-
 bool supported_hook(FbDev* self, const P::State& st, const P::Draw& dr) {
     Device& d = dev(self);
-    if (!attrib_ok(d, st) || !restart_ok(d, st, dr)) return false;
+    if (!attrib_ok(d, st)) return false;
     if (st.gs && !hw_caps(d).geometry) return no(d, "geometry shader");
     if ((st.tes || dr.prim == abi::PipePrim::kPatches) && !hw_caps(d).tessellation) return no(d, "tessellation");
     if (st.so.nbuf && !hw_caps(d).stream_out) return no(d, "stream output");
@@ -517,6 +517,8 @@ bool setup_stage(Device& d, const P::State& st, uint32_t stage, const HwShader& 
         if (tb.tex.tiling) out.tex[u].set_tiling(tb.tex.tiling);
         out.samp[u] = sh.gather_mask >> u & 1 ? P::gather_sampler(tb.samp) : tb.samp;
         out.samp[u].unnormalized |= prog.rect_mask >> u & 1;
+        if (!hw_caps(d).int_borders && out.tex[u].integer) // the program has the border
+            for (abi::PipeWrap& w : out.samp[u].wrap) w = w == abi::PipeWrap::kClampToBorder ? abi::PipeWrap::kClampToEdge : w;
         // the surface moves the stencil to red, also that of the border
         if (tb.tex.stencil)
             for (float& c : out.samp[u].border) c = tb.samp.border[0];
@@ -703,7 +705,7 @@ bool return_loans(Device& d, const P::State& st, const DrawSetup& s) {
     return ok && (!(written & kLoanZs) || give_back(d, st.zs, s.depth));
 }
 
-bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageBind* gs_stage, TessBind* tess) {
+bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageBind* gs_stage, TessBind* tess, const IndexList* list) {
     Images images[P::kStages];
     const Images* bound[P::kStages] = {};
     const S::Module* const ir[P::kStages] = {st.vs_ir, st.fs_ir, nullptr, st.gs_ir, tess ? st.tcs_ir : nullptr, tess ? st.tes_ir : nullptr};
@@ -826,7 +828,10 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageB
     } else if (!setup_stream_pos(d, s)) {
         return false;
     }
-    if (dr.indexed) {
+    if (list) {
+        s.ib_addr = list->addr, s.ib_size = dr.count * 4, s.ib_bytes = 4;
+        s.ib_restart = list->cut, s.restart_index = ~0u;
+    } else if (dr.indexed) {
         s.ib_addr = pool_va(d, st.ib.mem), s.ib_bytes = st.ib.index_bytes;
         s.ib_size = st.ib.mem.size > 0xffffffffu ? 0xffffffffu : uint32_t(st.ib.mem.size);
         s.ib_restart = st.ib.restart, s.restart_index = st.ib.restart_index;
@@ -837,6 +842,7 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageB
 
 // Open draws share a batch until its state reaches this size (binding tables stay below 64 KB).
 constexpr uint32_t kOpenBatchState = 32 * 1024;
+constexpr size_t kOpenBatchCommands = 1024 * 1024; // or its commands this one
 
 using Range = OpenDraws::Range;
 
@@ -982,7 +988,8 @@ bool append_draw(Device& d, const DrawSetup& s) {
     OpenDraws& o = d.r3d->od;
     gpu::Vec<Range> reads, stores;
     if (!read_ranges(s, reads) || !store_ranges(s, stores)) return false;
-    bool next = o.open && same_targets(o, s) && o.draws.state.size() * 4 < kOpenBatchState;
+    bool next = o.open && same_targets(o, s) && o.draws.state.size() * 4 < kOpenBatchState &&
+                o.draws.cmd.size() * 4 < kOpenBatchCommands;
     for (const Range& r : reads) next = next && !draws_write(o, r);
     for (const Range& r : stores) next = next && !draws_write(o, r) && !draws_read(o, r);
     const bool depth_written = writes_depth(d, s), stencil_written = writes_stencil(s);
@@ -1028,8 +1035,7 @@ bool counts_in(const P::State& st, uint32_t kind) {
     return st.count_stats && !(raster && (st.rs.flags & abi::kPipeRsDiscard));
 }
 
-bool draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
-    Device& d = dev(self);
+bool draw_one(Device& d, P::State& st, const P::Draw& dr, const IndexList* list = nullptr, const DrawPart* part = nullptr, uint32_t parts = 0) {
     if (!d.r3d || !d.r3d->ok) return no(d, "no render engine");
     if (!st.vs) return no(d, "no vertex shader");
     // shadows are refreshed by their own submissions before the draw batch is built
@@ -1040,7 +1046,8 @@ bool draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     if (!s || (gs && !gs_stage) || (st.tes && !tess))
         return gpu::destroy(s), gpu::destroy(gs_stage), gpu::destroy(tess), no(d, "out of memory");
     ++d.r3d->serial;
-    bool ok = setup_draw(d, st, dr, *s, gs_stage, tess), counts = false;
+    bool ok = setup_draw(d, st, dr, *s, gs_stage, tess, list), counts = false;
+    s->part = part, s->parts = parts;
     HwQuery* q[kCountKinds];
     bool open = false;
     for (uint32_t k = 0; k < kCountKinds; ++k) {
@@ -1082,6 +1089,18 @@ bool draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     }
     gpu::destroy(s), gpu::destroy(gs_stage), gpu::destroy(tess);
     return ok;
+}
+
+bool draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
+    Device& d = dev(self);
+    if (indices_native(d, st, dr)) return draw_one(d, st, dr);
+    if (!d.r3d || !d.r3d->ok) return no(d, "no render engine");
+    IndexList list;
+    if (!indices_rewrite(d, st, dr, list)) return false;
+    constexpr size_t kParts = 32768; // of a batch
+    for (size_t i = 0, n = list.draws.size(); i < n; i += kParts)
+        if (!draw_one(d, st, list.draw, &list, &list.draws[i], static_cast<uint32_t>(n - i < kParts ? n - i : kParts))) return false;
+    return true;
 }
 
 bool setup_dispatch(Device& d, P::State& st, const P::Dispatch& x, ComputeSetup& s) {

@@ -293,24 +293,25 @@ HwShader* build(Device& d, const S::Module& m, const char* name, const eu::CgOpt
     return s;
 }
 
-// The program of a texel copy from src. Where surfaces select no channels, there is one for each selection.
-const HwShader* copy_fs(Device& d, const HwSurf& src, bool from_w, bool to_w) {
+// The program of module() for texels of src: plain, or one of `kind` with its channel selects where surfaces have none
+template <class F> const HwShader* select_fs(Device& d, const HwSurf& src, uint32_t kind, HwShader*& plain, const char* name, F module) {
     constexpr uint32_t kIdentity = 4 | 5 << 3 | 6 << 6 | 7 << 9;
     Render& r = *d.r3d;
     uint32_t swz = 0;
     for (uint32_t c = 0; c < 4; ++c) swz |= uint32_t{src.swizzle[c]} << (3 * c);
-    if (hw_caps(d).surface_swizzle || swz == kIdentity) {
-        if (!from_w && !to_w) return r.rect_fetch;
-        HwShader*& x = r.rect_w[to_w];
-        return x ? x : x = build(d, w_fs(to_w), "w_fs");
-    }
-    const uint32_t key = swz | (to_w ? 2u : from_w ? 1u : 0u) << 12;
+    if (hw_caps(d).surface_swizzle || swz == kIdentity) return plain ? plain : plain = build(d, module(), name);
+    const uint32_t key = swz | kind << 12;
     for (const Render::CopyFs& x : r.rect_swizzled)
         if (x.key == key) return x.fs;
     eu::CgOptions o;
     o.tex_swizzle[0] = static_cast<uint16_t>(swz | eu::CgOptions::kTexSwizzle);
-    HwShader* x = build(d, from_w || to_w ? w_fs(to_w) : fetch_fs(), "copy_fs", o);
+    HwShader* x = build(d, module(), name, o);
     return x && r.rect_swizzled.push({key, x}) ? x : nullptr;
+}
+
+const HwShader* copy_fs(Device& d, const HwSurf& src, bool from_w, bool to_w) {
+    if (!from_w && !to_w) return select_fs(d, src, 0, d.r3d->rect_fetch, "copy_fs", fetch_fs);
+    return select_fs(d, src, to_w ? 2 : 1, d.r3d->rect_w[to_w], "w_fs", [&] { return w_fs(to_w); });
 }
 
 float ndc(uint32_t v, uint32_t size) { return 2.0f * static_cast<float>(v) / static_cast<float>(size) - 1.0f; }
@@ -504,8 +505,9 @@ bool rect_copy_zs(Device& d, const ZsCopy& c) {
     };
     const bool w = c.dst.w_tiled;
     if (w != c.src.w_tiled) return false;
-    HwShader*& fs = d.r3d->rect_zs[(w ? 1 : 0) + (c.scaled ? 2 : 0)];
-    if (!fs && !(fs = build(d, zs_fs(w, c.scaled), "zs_fs"))) return false;
+    const uint32_t kind = (w ? 1 : 0) + (c.scaled ? 2 : 0);
+    const HwShader* fs = select_fs(d, c.src, 3 + kind, d.r3d->rect_zs[kind], "zs_fs", [&] { return zs_fs(w, c.scaled); });
+    if (!fs) return false;
     RectBatch rb(d);
     if (!rb.ok) return false;
     const TileParts to(d, c.dst), from(d, c.src);
