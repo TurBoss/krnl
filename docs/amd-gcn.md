@@ -57,18 +57,20 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
   - ANISO_OVERRIDE on GFX8.
   PipeCaps::max_aniso is 16.
 - **Texture units:** 16 per stage (kGcnTexUnits, the Vulkan minimum). The texture table holds a T#
-  and an S# per unit, then the scratch V#, the stipple V#, the storage buffer V#s, the stipple
-  rows and the address of the stage's image table. Every V# stays below the 256-dword SMRD offset
+  and an S# per unit, then the scratch V#, the stipple V#, the addresses of the stage's storage
+  buffer and image tables, and the stipple rows. Every V# stays below the 256-dword SMRD offset
   limit of SI and CIK.
 - **Vertex textures (kPipeFeatVsTexture):** the VS texture table is at s[4:5]. The VS samples at
   LOD 0 (IMAGE_SAMPLE_LZ); max_vs_units is kPipeMaxUnits.
 - **Colour targets:** up to 8 (CB_COLOR0..7). SPI_SHADER_COL_FORMAT and CB_SHADER_MASK give
   4 bits per target.
-- **Graphics storage buffers and images:** VS, GS and FS use up to 8 storage buffers
-  (max_gfx_storage_bufs) and 16 images (max_gfx_images), with loads, stores, atomics and MemBar
-  as in compute (kPipeFeat2FragmentStores, kPipeFeat2VertexStores). The buffer V#s are in the stage's
-  texture table. The image table (GcnImgEntry per image, as compute's) is at the address the
-  texture table holds after the stipple rows. max_storage_range is 2 GiB (32-bit offsets).
+- **Graphics storage buffers and images:** VS, GS and FS use up to 16 storage buffers
+  (max_gfx_storage_bufs, so GL places atomic counter buffers behind 8 blocks) and 16 images
+  (max_gfx_images), with loads, stores, atomics and MemBar as in compute
+  (kPipeFeat2FragmentStores, kPipeFeat2VertexStores). Both are descriptor lists as radeonsi's:
+  the storage buffer table (a V# per binding up to the highest used) and the image table
+  (GcnImgEntry per image, as compute's) are at the addresses the texture table holds after the
+  stipple V#. max_storage_range is 2 GiB (32-bit offsets).
   - Fragment shaders store and do atomics only for live pixels: EXEC is narrowed to the exact
     mask without the helper lanes of s_wqm, as in ACO's exact mode.
   - DB_SHADER_CONTROL follows radeonsi's si_shader_ps table. Module::early_depth sets

@@ -1359,20 +1359,20 @@ constexpr uint8_t kGcnFsPerSample = 1u << 3; // invocations per sample: inputs a
 constexpr uint32_t kGcnTexUnits = 32u, kGcnTexUnitsLow = 16u;
 constexpr uint32_t kGcnTexDwords = 12u;
 constexpr uint32_t kGcnScratchDescDw = kGcnTexUnitsLow * kGcnTexDwords;
-// Stage texture table after the scratch V#: the stipple V#, the V#s of the graphics stage's storage buffers, then the
-// 32 stipple rows, row r for pixel rows y % 32 == r with bit i for x % 32 == i (gcn_pipe.cc orients them), then the
-// address of the stage's storage image table (GcnImgEntry per image of the shader)
+// Stage texture table after the scratch V#: the stipple V#, the addresses of the graphics stage's storage buffer table
+// (a V# per binding, as radeonsi's descriptor lists) and storage image table (GcnImgEntry per image of the shader),
+// then the 32 stipple rows, row r for pixel rows y % 32 == r with bit i for x % 32 == i (gcn_pipe.cc orients them)
 constexpr uint32_t kGcnStippleDescDw = kGcnScratchDescDw + 4u;
-constexpr uint32_t kGcnGfxSbufs = 8u, kGcnGfxSbufDescDw = kGcnStippleDescDw + 4u;
-constexpr uint32_t kGcnStippleRowsDw = kGcnGfxSbufDescDw + kGcnGfxSbufs * 4u;
-constexpr uint32_t kGcnGfxImgPtrDw = kGcnStippleRowsDw + 32u;
-constexpr uint32_t kGcnTexHighDw = kGcnGfxImgPtrDw + 4u;
+constexpr uint32_t kGcnGfxSbufs = 16u, kGcnGfxSbufPtrDw = kGcnStippleDescDw + 4u, kGcnGfxImgPtrDw = kGcnGfxSbufPtrDw + 2u;
+constexpr uint32_t kGcnStippleRowsDw = kGcnGfxSbufPtrDw + 4u;
+constexpr uint32_t kGcnTexHighDw = kGcnStippleRowsDw + 32u;
 constexpr uint32_t kGcnTexTableDw = kGcnTexHighDw + (kGcnTexUnits - kGcnTexUnitsLow) * kGcnTexDwords;
 // Dword offset of unit u's T# in the stage texture table
 constexpr uint32_t gcn_tex_dw(uint32_t u) {
     return u < kGcnTexUnitsLow ? u * kGcnTexDwords : kGcnTexHighDw + (u - kGcnTexUnitsLow) * kGcnTexDwords;
 }
 static_assert(kGcnStippleRowsDw <= 256u, "SMRD dword offsets of the texture table");
+static_assert(kGcnGfxSbufs <= gpu::pipe::kMaxGfxStorageBufs && kGcnGfxSbufs <= gpu::pipe::kMaxStorageBufs);
 // CS user SGPRs: s[0:1] texture table, s[2:3] constant buffer table, s[4:5] storage buffer V#s, s[6:7] workgroup
 // counts, s[8:9] storage image table; the system SGPRs TGID X, Y, Z and the scratch wave offset follow
 constexpr uint32_t kGcnCsUserSgprs = 10u;
