@@ -478,8 +478,8 @@ int32_t dma_keep(abi::IoRing& ring, uint32_t bdf, bool keep) {
 
 // Bus addresses of shared memory made of single pages, without a limit and with one that the first object was above
 bool dma_pages(abi::IoRing& ring) {
-    const uint32_t page = static_cast<uint32_t>(sysconf(_SC_PAGESIZE)), n = 4u * 1024u * 1024u / page;
-    auto* pa = static_cast<uint64_t*>(calloc(n + 1u, sizeof(uint64_t)));
+    const uint32_t page = static_cast<uint32_t>(sysconf(_SC_PAGESIZE)), most = 4u * 1024u * 1024u / page;
+    auto* pa = static_cast<uint64_t*>(calloc(most + 1u, sizeof(uint64_t)));
     const auto pin = [&](int32_t id, uint32_t how, uint64_t off, uint32_t len, uint64_t* out) {
         abi::Sqe q = usr::make_sqe(abi::OpCode::kDmaAlloc, static_cast<uint32_t>(id), 0, len, how, 1);
         q.offset = off, q.aux[0] = reinterpret_cast<uintptr_t>(out);
@@ -488,6 +488,7 @@ bool dma_pages(abi::IoRing& ring) {
     bool ok = pa != nullptr;
     uint64_t limit = 0;
     for (unsigned round = 0; ok && round < 2; ++round) {
+        const uint32_t n = round ? most / 2u : most; // so that enough pages below the limit are free
         abi::Sqe q = usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, n * page, abi::kShmDmaPages, 1);
         q.aux[2] = limit;
         const int32_t id = usr::ring_call(ring, q);
