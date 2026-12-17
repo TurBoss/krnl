@@ -44,13 +44,9 @@ inline void     w32(const GcnDev* d, uintptr_t reg, uint32_t v) { mmio_w32(d->mm
 
 // --- Bounded HDP Coherency Flush ---
 void gcn_hdp_flush(const GcnDev* d) {
-    asm volatile("" ::: "memory");
-    w32(d, kRegHdpMemCoherencyFlush, 0u);
-    for (uint32_t i = 0; i < 1000u; ++i) {
-        const uint32_t v = r32(d, kRegHdpMemCoherencyFlush);
-        if (v == 0u || v == 0xFFFFFFFFu) break;
-        asm volatile("" ::: "memory");
-    }
+    __atomic_thread_fence(__ATOMIC_SEQ_CST); // write-combined BAR stores reach HDP first
+    w32(d, kRegHdpMemCoherencyFlush, 1u); // as amdgpu cik_flush_hdp
+    (void)r32(d, kRegHdpMemCoherencyFlush);
     (void)r32(d, kRegHdpRegCoherencyFlush);
     (void)r32(d, kRegHdpNonsurfaceBase);
 }
