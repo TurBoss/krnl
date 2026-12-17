@@ -18,7 +18,7 @@ uint32_t gem_new(uint32_t w, uint32_t h, abi::PipeFmt fmt, uint32_t samples) {
     abi::DrmReq r{};
     if (const uint32_t a = ctx().pipe_caps.target_align; a > 1u) w = (w + a - 1u) / a * a; // columns beside the image
     r.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
-    r.width = w, r.height = h;
+    r.width = w, r.height = h, r.x = fmt_is_ds(fmt) ? abi::kTexUseDepth : abi::kTexUseTarget;
     if (samples || fmt_words(fmt) > 1u || fmt == kSrgbFmt || fmt_wide(fmt) || fmt_is_int(fmt)) {
         r.flags = abi::kGemFlagTexture, r.fmt = static_cast<uint32_t>(fmt), r.levels = r.depth = 1u, r.pitch = samples;
         r.target = static_cast<uint32_t>(abi::PipeTexTarget::k2D);
