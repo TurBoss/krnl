@@ -222,7 +222,8 @@ tests off:
 
 **Helper and killed pixels.** The payload has the pixel mask twice. The first one "must not be modified by the Pixel Shader
 kernel"; the copy "can be modified as the pixel shader thread executes in order to turn off pixels based on kill instructions"
-(V2P1, pixel shader payload, R1.7). Stores have to take the copy as their execution mask.
+(V2P1, pixel shader payload, R1.7). A flag starts with the copy and loses the killed pixels, writes and atomics run where it is
+set. The shader runs without colour writes too (3DSTATE_WM, Thread Dispatch Enable).
 
 **Barriers.** What the manual says about the caches:
 
@@ -242,6 +243,10 @@ What follows from it [inference]:
 - `glMemoryBarrier()` takes two PIPE_CONTROL: one with bits 20 and 12, then one with the read caches that the barrier bits
   name. In a single one the read caches would be invalid before the writes are in memory. Bit 1 must not be in the first.
 - Between two draws that store to the same buffer without a barrier OpenGL promises no order, so nothing is needed.
+
+What the driver does: a draw that reads or writes a range which an open draw writes starts a batch, whether there was a barrier or
+not. Every batch starts with both PIPE_CONTROL (`emit_base()`), so `glMemoryBarrier()` needs nothing of its own. A pixel shader
+does not wait for its writes at the end, V4P1 3.3 asks for that of "all non-pixel shaders".
 
 ## Compute through the media pipeline (V2P2)
 

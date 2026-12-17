@@ -644,7 +644,7 @@ void emit_pixel(Device& d, Batch& b, const DrawSetup& s, const StageState& st, c
     if (fs.at_sample) x.PositionZWInterpolationMode = T3DSTATE_WM::INTERP_SAMPLE;
     x.oMaskPresenttoRenderTarget = fs.sample_mask;
     x.PixelShaderKillsPixel = fs.kills || a2c || fs.sample_mask;
-    x.ThreadDispatchEnable = writable || fs.writes_depth || x.PixelShaderKillsPixel;
+    x.ThreadDispatchEnable = writable || fs.writes_depth || x.PixelShaderKillsPixel || fs.stores;
     x.DualSourceBlendEnable = fs.dual_source && s.nrt && s.blend[0].enable && s.blend[0].dual_source();
     if (s.samples > 1) {
         if (s.rs.flags & abi::kPipeRsMultisample) x.MultisampleRasterizationMode = T3DSTATE_WM::MSRASTMODE_ON_PATTERN;
