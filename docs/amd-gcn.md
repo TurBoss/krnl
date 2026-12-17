@@ -343,6 +343,16 @@ verified.
 - **Queries:** results that are not collected once the ring is down are kLost, with or without
   waiting.
 - **Open:** no GRBM/SRBM soft reset and CP restart after a timeout (amdgpu gfx_v*_soft_reset).
+- **/dev/fb0/ctl:** resets=, gart_kib=, and scratch=<waves>x<bytes per wave>. After a timeout,
+  lost= gives where (s: ring space, i: idle fence), GRBM_STATUS/2, CP_STAT, rptr/wptr, the last
+  packet header, the fences done and waited for, and ops: the last 32 pipe operations, oldest
+  first. The letters are D draw, C clear, W write, Y copy, T/R texture write/read, B blit,
+  G blit region, X dispatch, and i idle fence. draw= describes the last draw: primitive, count,
+  indexed, instances; colour 0 and depth format:size; VS and FS VGPRs/SGPRs/scratch/params; and
+  the fragment textures unit:format:size:target:levels:layout:pitch.
+- **Debug settings** (`echo set <key> <value> > /dev/fb0/ctl`): scratch_waves N caps the
+  scratch ring at N waves (0: computed). scratch_even 1 drops the extra KiB that makes WAVESIZE
+  odd. sync 1 waits for the GPU after every draw, so lost= names the draw that hangs.
 
 ## Rasterization
 

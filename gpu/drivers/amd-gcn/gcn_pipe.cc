@@ -1736,7 +1736,32 @@ void emit_msaa(GcnDev* d, const P::State& st, const P::Blend& b0, bool int0, boo
     c = r;
 }
 
+// The draw for /dev/fb0/ctl (last=): primitive, count, indexed; colour 0 and depth format:size; VS and FS VGPRs,
+// SGPRs, scratch; fragment textures unit:format:size:target:levels:layout
+void describe_draw(GcnDev* d, const P::State& st, const P::Draw& dr, const GcnPipeShader* vs, const GcnPipeShader* fs) {
+    char* b = d->dbg_last;
+    const size_t cap = sizeof(d->dbg_last) - 24u;
+    size_t p = 0;
+    auto num = [&](const char* k, uint32_t v) {
+        if (p < cap) p = usr::append_str(b, p, k), p = usr::append_uint(b, p, v);
+    };
+    num("p", static_cast<uint32_t>(dr.prim)), num(",n", dr.count), num(",x", dr.indexed), num(",i", dr.instances);
+    if (st.ncolor && st.color[0].valid())
+        num(",c", static_cast<uint32_t>(st.color[0].fmt)), num(":", st.color[0].width), num("x", st.color[0].height);
+    if (st.zs.valid()) num(",z", static_cast<uint32_t>(st.zs.fmt)), num(":", st.zs.width), num("x", st.zs.height), num(":", st.zs.driver_zs);
+    num(",v", vs->num_vgprs), num("/", vs->num_sgprs), num("/", vs->uses_scratch), num("/", vs->num_params);
+    num(",f", fs->num_vgprs), num("/", fs->num_sgprs), num("/", fs->uses_scratch), num("/", fs->num_params);
+    for (uint32_t u = 0u; u < kPipeMaxUnits; ++u) {
+        const P::TexBinding& tb = st.tex[1][u];
+        if (!(fs->tex_mask >> u & 1u) || !tb.bound()) continue;
+        num(",t", u), num(":", static_cast<uint32_t>(tb.tex.fmt)), num(":", tb.tex.width), num("x", tb.tex.height);
+        num(":", static_cast<uint32_t>(tb.tex.target)), num(":", tb.tex.levels), num(":", tb.tex.driver_layout), num(":", tb.tex.pitch);
+    }
+    b[p] = 0;
+}
+
 bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
+    gcn_op(gcn_dev(self), 'D');
     GcnDev* d = gcn_dev(self);
     if (!d->ring_ready) return no(d, "no command ring");
     if (!st.vs || !st.fs) return no(d, "program pair");
@@ -1751,6 +1776,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     GcnPipeShader* fs = fs_for_targets(d, gcn_sh(st.fs), st, dr.prim);
     if (!fs) return false;
     ++d->draw_serial;
+    describe_draw(d, st, dr, vs, fs);
     GcnPipeShader* const set[4] = {vx, gs, vs == vx ? nullptr : vs, fs};
     uint32_t lane = 0u;
     for (const GcnPipeShader* sh : set)
@@ -2302,6 +2328,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     d->last_pipe_cb_vram = cur_cb;
     d->last_pipe_zs_vram = cur_zs;
     gcn_invalidate_cache(d);
+    if (d->dbg_sync) gcn_wait_idle(self);
     return true;
 }
 
@@ -2531,6 +2558,7 @@ uint8_t float_to_unorm8(float v) {
 }
 
 bool pipe_clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
+    gcn_op(gcn_dev(self), 'C');
     GcnDev* d = gcn_dev(self);
     if (!d->ring_ready) return no(d, "no command ring");
     // layered targets: every layer is cleared, one rectangle each
@@ -2674,6 +2702,7 @@ bool pipe_clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
 }
 
 bool pipe_write_hook(FbDev* self, uint64_t dst, const void* data, uint32_t bytes) {
+    gcn_op(gcn_dev(self), 'W');
     GcnDev* d = gcn_dev(self);
     volatile uint8_t* p = gcn_mem_cpu(d, dst, bytes);
     if (!p) return false;
@@ -2696,6 +2725,7 @@ bool pipe_write_hook(FbDev* self, uint64_t dst, const void* data, uint32_t bytes
 }
 
 bool pipe_copy_hook(FbDev* self, uint64_t dst, uint64_t src, uint64_t bytes) {
+    gcn_op(gcn_dev(self), 'Y');
     GcnDev* d = gcn_dev(self);
     if (bytes == 0u) return true;
     if (!gcn_mem_gpu(d, dst, bytes) || !gcn_mem_gpu(d, src, bytes)) return false;
@@ -3037,6 +3067,7 @@ volatile uint8_t* col_rows(GcnDev* d, const P::Texture& t, uint32_t level, uint3
 
 bool pipe_tex_write_hook(FbDev* self, const P::Texture& tex, uint32_t level, uint32_t layer, uint32_t x, uint32_t y,
                          uint32_t w, uint32_t h, const void* data) {
+    gcn_op(gcn_dev(self), 'T');
     GcnDev* d = gcn_dev(self);
     uint32_t pitch = 0u;
     if (tex.driver_layout && P::fmt_info(tex.fmt).kind != P::kDepth) {
@@ -3060,6 +3091,7 @@ bool pipe_tex_write_hook(FbDev* self, const P::Texture& tex, uint32_t level, uin
 
 bool pipe_tex_read_hook(FbDev* self, const P::Texture& tex, uint32_t level, uint32_t layer, uint32_t x, uint32_t y,
                         uint32_t w, uint32_t h, void* data) {
+    gcn_op(gcn_dev(self), 'R');
     GcnDev* d = gcn_dev(self);
     uint32_t pitch = 0u;
     if (tex.driver_layout && P::fmt_info(tex.fmt).kind != P::kDepth) {
@@ -3247,6 +3279,7 @@ bool col_span_blit(GcnDev* d, const P::Surface& dsurf, const P::Surface& ssurf, 
 }
 
 bool pipe_blit_region_hook(FbDev* self, const P::Surface& ds, const P::Surface& ss, const P::Blit& b) {
+    gcn_op(gcn_dev(self), 'G');
     GcnDev* d = gcn_dev(self);
     if (ds.samples <= 1u && ss.samples <= 1u) return zs_convert_blit(d, ds, ss, b) || col_span_blit(d, ds, ss, b);
     if (!d->ring_ready) return no(d, "no command ring");
@@ -3289,6 +3322,7 @@ bool pipe_blit_region_hook(FbDev* self, const P::Surface& ds, const P::Surface& 
 
 bool pipe_blit_hook(FbDev* self, const P::Surface& dsurf, const P::Rect& dr,
                     const P::Surface& ssurf, const P::Rect& sr, abi::PipeFilter filter, bool mirror_x, bool mirror_y) {
+    gcn_op(gcn_dev(self), 'B');
     GcnDev* d = gcn_dev(self);
     if (!d->base.pixels) return no(d, "no CPU view of VRAM");
     // Levels and layers of colour chains are linear rows
@@ -3539,6 +3573,7 @@ bool cs_launch(GcnDev* d, const P::State& st, const GcnPipeShader* cs, const uin
 }
 
 bool pipe_dispatch_hook(FbDev* self, P::State& st, const P::Dispatch& dp) {
+    gcn_op(gcn_dev(self), 'X');
     GcnDev* d = gcn_dev(self);
     if (!d->ring_ready) return no(d, "no command ring");
     GcnPipeShader* cs = st.cs ? gcn_sh(st.cs) : nullptr;
@@ -3827,7 +3862,7 @@ QueryState query_result_hook(FbDev* self, P::Query* hq, bool wait, uint64_t& val
 
 } // namespace
 
-// Debug settings of /dev/fb0/ctl "set <key> <value>": scratch_waves (cap, 0 = computed), scratch_even
+// Debug settings of /dev/fb0/ctl "set <key> <value>": scratch_waves (cap, 0 = computed), scratch_even, sync
 bool hw_set_hook(FbDev* self, const char* key, size_t len, uint32_t v) {
     GcnDev* d = gcn_dev(self);
     auto is = [&](const char* k) {
@@ -3837,6 +3872,7 @@ bool hw_set_hook(FbDev* self, const char* key, size_t len, uint32_t v) {
     };
     if (is("scratch_waves")) return d->scratch_cap = v, true;
     if (is("scratch_even")) return d->scratch_even = v != 0u, true;
+    if (is("sync")) return d->dbg_sync = v != 0u, true;
     return false;
 }
 

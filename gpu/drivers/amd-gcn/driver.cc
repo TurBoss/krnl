@@ -1289,6 +1289,9 @@ size_t gcn_lost_str(const GcnDev* d, char* buf, size_t p) {
     hex(",pkt:", l.pkt);
     p = usr::append_str(buf, p, ",done:"), p = usr::append_uint(buf, p, l.done);
     p = usr::append_str(buf, p, ",wait:"), p = usr::append_uint(buf, p, l.wait);
+    p = usr::append_str(buf, p, ",ops:");
+    for (uint32_t i = 0; i < sizeof(l.ops); ++i)
+        if (const char c = l.ops[(l.nops + i) % sizeof(l.ops)]) buf[p++] = c;
     return p;
 }
 
@@ -1296,6 +1299,9 @@ void gcn_ring_disable(GcnDev* d, char where) {
     auto& l = d->lost;
     l.grbm = r32(d, kRegGrbmStatus), l.grbm2 = r32(d, 0x8014u), l.cp_stat = r32(d, kRegCpStat), l.sh = r32(d, 0x9B7Cu);
     l.rptr = r32(d, kRegCpRb0Rptr) & kRingMaskDw, l.wptr = d->ring_wptr, l.where = where, l.wait = d->fence_seq;
+    for (uint32_t i = 0; i < sizeof(l.ops); ++i) l.ops[i] = d->ops[i];
+    for (uint32_t i = 0; i < sizeof(l.draw); ++i) l.draw[i] = d->dbg_last[i];
+    l.nops = d->nops;
     l.pkt = abi::le32_to_cpu(reinterpret_cast<volatile uint32_t*>(d->ring_va)[l.rptr]);
     l.done = d->wb_va ? abi::le32_to_cpu(reinterpret_cast<volatile uint32_t*>(d->wb_va)[kWbFenceIdx]) : 0u;
     if (d->ring) {
@@ -1322,7 +1328,7 @@ void gcn_ring_disable(GcnDev* d, char where) {
 // /dev/fb0/ctl: ring timeouts, the registers of the last one, the GART size
 void gcn_hw_status(FbDev* self, gpu::Vec<char>& out) {
     const auto* d = reinterpret_cast<const GcnDev*>(self);
-    char buf[224]{};
+    char buf[320]{};
     size_t p = usr::append_str(buf, 0, " resets=");
     p = usr::append_uint(buf, p, d->reset_count);
     p = usr::append_str(buf, p, " gart_kib=");
@@ -1331,6 +1337,10 @@ void gcn_hw_status(FbDev* self, gpu::Vec<char>& out) {
     p = usr::append_str(buf, p, "x"), p = usr::append_uint(buf, p, d->scratch_wave_bytes);
     if (d->lost.where) buf[p++] = ' ', p = gcn_lost_str(d, buf, p);
     for (size_t i = 0; i < p; ++i) (void)out.push(buf[i]);
+    if (d->lost.where && d->lost.draw[0]) {
+        for (const char* c = " draw="; *c; ++c) (void)out.push(*c);
+        for (const char* c = d->lost.draw; *c; ++c) (void)out.push(*c);
+    }
 }
 
 bool gcn_hw_work(FbDev* self, uint32_t n, GpuWork& w) {
@@ -1424,6 +1434,7 @@ void gcn_wait_idle(FbDev* self) {
     }
 
     const uint64_t fence_mc = d->wb_mc + (kWbFenceIdx * 4u);
+    gcn_op(d, 'i');
     if (!gcn_ring_wait_space(d, 28u)) return;
     const uint32_t seq = ++d->fence_seq, work = d->ring_work;
 

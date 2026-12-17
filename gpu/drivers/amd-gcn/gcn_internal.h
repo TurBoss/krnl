@@ -721,10 +721,15 @@ struct GcnDev {
     uint32_t     fence_wptr = 0; // ring_wptr after the newest fence: work past it completes with fence_seq + 1
     uint32_t     ring_work = 0;  // changes with every dword of work, see FbDev::hw_work
     uint32_t     reset_count = 0;
+    char         ops[32] = {}; // the last pipe operations (gcn_op), shown with lost=
+    uint32_t     nops = 0;
     // Registers at the last ring timeout, for /dev/fb0/ctl (lost=)
     struct {
         uint32_t grbm = 0, grbm2 = 0, cp_stat = 0, sh = 0, rptr = 0, wptr = 0, pkt = 0, done = 0, wait = 0;
         char where = 0; // s: ring space, i: idle fence
+        char ops[32] = {};  // GcnDev::ops then, oldest first from nops
+        char draw[192] = {}; // GcnDev::dbg_last then
+        uint32_t nops = 0;
     } lost;
     bool         ring_ready = false;
     bool         shaders_inited = false;
@@ -800,6 +805,8 @@ struct GcnDev {
     uint32_t     scratch_wave_bytes = 0u, scratch_waves = 0u;
     uint32_t     scratch_cap = 0u; // debug (set scratch_waves N in /dev/fb0/ctl): at most N waves, 0 = computed
     bool         scratch_even = false; // debug (set scratch_even 1): WAVESIZE without the odd extra KiB
+    bool         dbg_sync = false; // debug (set sync 1): wait for the GPU after every draw
+    char         dbg_last[192] = {}; // the last draw's state, shown with lost=
     // Query slots (gcn_pipe.cc): pages, free slots, those of destroyed queries the GPU may still write, the next fence
     gpu::Vec<uint64_t>  qfree;
     gpu::Vec<uint64_t>  qpages; // VRAM pages of the slots
@@ -827,6 +834,7 @@ struct GcnDev {
 
 // --- Shared Driver Helpers (implemented in driver.cc) ---
 void     gcn_hdp_flush(const GcnDev* d);
+inline void gcn_op(GcnDev* d, char c) { d->ops[d->nops++ % sizeof(d->ops)] = c; }
 void     gcn_ring_emit(GcnDev* d, uint32_t dw);
 void     gcn_ring_commit(GcnDev* d);
 bool     gcn_ring_wait_space(GcnDev* d, uint32_t dwords);
