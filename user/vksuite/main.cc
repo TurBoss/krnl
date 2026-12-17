@@ -5174,7 +5174,7 @@ void test_pipeline_statistics() {
     const VkDeviceSize off = 0;
     quad(reinterpret_cast<Vtx*>(G.vb.map), -1, -1, 0, 1, 1, 0.5f, 0); // left half
 
-    // every counter around one draw
+    // every counter around one draw; those of stages that the pipeline does not have are undefined
     VkQueryPool all = stats_pool(kAll);
     begin();
     vkCmdResetQueryPool(C.cmd, all, 0, 1);
@@ -5192,14 +5192,9 @@ void test_pipeline_statistics() {
         stats_check("input assembly vertices", v[0], 6, 6);
         stats_check("input assembly primitives", v[1], 2, 2);
         stats_check("vertex shader invocations", v[2], 4, 6);
-        stats_check("geometry shader invocations", v[3], 0, 0);
-        stats_check("geometry shader primitives", v[4], 0, 0);
-        stats_check("clipping invocations", v[5], 2, 2);
-        stats_check("clipping primitives", v[6], 2, 2);
+        stats_check("clipping invocations", v[5], 2, UINT64_MAX); // may process or output a primitive more than once
+        stats_check("clipping primitives", v[6], 2, UINT64_MAX);
         stats_check("fragment shader invocations", v[7], px, 2 * px);
-        stats_check("control shader patches", v[8], 0, 0);
-        stats_check("evaluation shader invocations", v[9], 0, 0);
-        stats_check("compute shader invocations", v[10], 0, 0);
     }
 
     // a clear, which the driver may draw as a rectangle, and a draw that discards are between two counted draws
@@ -5308,7 +5303,6 @@ void test_pipeline_statistics() {
     const auto* r = reinterpret_cast<const uint64_t*>(res.map);
     stats_check("secondary: vertex shader invocations", r[0], 4, 6);
     stats_check("secondary: fragment shader invocations", r[1], px, 2 * px);
-    stats_check("secondary: compute shader invocations", r[2], 0, 0);
     stats_check("secondary: availability", r[3], 1, 1);
     vkFreeCommandBuffers(C.dev, C.pool, 1, &sec);
     free_buffer(res);
@@ -5336,7 +5330,7 @@ void test_pipeline_statistics() {
             stats_check("geometry: input assembly primitives", v[1], 1, 1);
             stats_check("geometry: geometry shader invocations", v[3], 32, 32);
             stats_check("geometry: geometry shader primitives", v[4], 32 * 30, 32 * 30);
-            stats_check("geometry: clipping invocations", v[5], 32 * 30, 32 * 30);
+            stats_check("geometry: clipping invocations", v[5], 32 * 30, UINT64_MAX);
             stats_check("geometry: fragment shader invocations", v[7], 30 * 32, 2 * 30 * 32);
         }
         vkDestroyPipeline(C.dev, gp, nullptr);
@@ -5358,10 +5352,7 @@ void test_pipeline_statistics() {
         vkCmdDispatch(C.cmd, 3, 2, 1);
         vkCmdEndQuery(C.cmd, some, 0);
         submit();
-        if (stats_results(some, v, 3)) {
-            stats_check("dispatch: vertex shader invocations", v[0], 0, 0);
-            stats_check("dispatch: compute shader invocations", v[2], 24, 24);
-        }
+        if (stats_results(some, v, 3)) stats_check("dispatch: compute shader invocations", v[2], 24, 24);
         // direct and indirect ones, one of them empty
         static const uint32_t kCounts[2][3] = {{2, 2, 1}, {3, 0, 1}};
         Buf n = make_buffer(sizeof(kCounts), VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
