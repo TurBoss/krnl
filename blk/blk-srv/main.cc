@@ -284,7 +284,7 @@ bool flush_disk(const Disk& d) {
     return g_cache.flush_if([&](uint64_t key) { return key >> kKeyShift == d.number; }, write_page);
 }
 
-// The same, and the drive writes its own cache: the disk may lose its power then.
+// The same, and the drive writes its own cache: the disk may lose its power then. For sync, fsync() and before a disk goes.
 bool sync_disk(const Disk& d) {
     if (!flush_disk(d)) return false;
     if (d.written && d.dev && d.dev->sync && !d.dev->sync(d.dev, g_ring)) return false;
@@ -292,9 +292,9 @@ bool sync_disk(const Disk& d) {
     return true;
 }
 
-bool flush_disks() {
+bool sync_disks() {
     bool ok = true;
-    for (const Disk* d : g_disks) ok &= flush_disk(*d);
+    for (const Disk* d : g_disks) ok &= sync_disk(*d);
     return ok;
 }
 
@@ -331,7 +331,8 @@ bool cached_io(const Disk& d, bool write, uint64_t sec, uint8_t* buf, uint32_t s
         if (write) g_cache.mark_dirty(slot);
     }
     const uint32_t limit = g_cache.slot_count() * 3u / 4u;
-    if (write && limit && g_cache.stats().dirty_slots >= limit) (void)flush_disks(); // what fails stays, and the next sync reports it
+    if (write && limit && g_cache.stats().dirty_slots >= limit)
+        for (const Disk* each : g_disks) (void)flush_disk(*each); // what fails stays, and the next sync reports it
     return true;
 }
 
@@ -471,7 +472,7 @@ int32_t write_ctl(const abi::IpcMsg& msg) {
     }
     if (text && msg.len >= sizeof(kScan) - 1u && __builtin_memcmp(text, kScan, sizeof(kScan) - 1u) == 0)
         return update_disks(true) ? len : static_cast<int32_t>(abi::kErrNoMem);
-    return flush_disks() ? len : static_cast<int32_t>(abi::kErrIo);
+    return sync_disks() ? len : static_cast<int32_t>(abi::kErrIo);
 }
 
 int32_t read_parts(const Disk& d, const abi::IpcMsg& msg) {
@@ -484,7 +485,7 @@ int32_t read_parts(const Disk& d, const abi::IpcMsg& msg) {
 
 int32_t read_write(const Disk& d, uint64_t first, uint64_t count, const abi::IpcMsg& msg) {
     const bool write = msg.op == static_cast<uint32_t>(abi::OpCode::kWrite);
-    if (!write && !msg.len) return flush_disk(d) ? 0 : static_cast<int32_t>(abi::kErrIo);
+    if (!write && !msg.len) return (msg.file_offset == abi::kBlkSyncDrive ? sync_disk(d) : flush_disk(d)) ? 0 : static_cast<int32_t>(abi::kErrIo);
     if (!msg.len || msg.len > kRequestBytes) return abi::kErrInval;
     const uint64_t at = msg.file_offset / 512u;
     const auto skip = static_cast<uint32_t>(msg.file_offset & 511u);
