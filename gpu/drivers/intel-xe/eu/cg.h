@@ -68,7 +68,10 @@ inline constexpr uint32_t kBtEnd = 240;         // binding table indices from he
 inline constexpr uint32_t kImageTexelBits = 27; // log2 of the elements of a typed buffer surface
 inline constexpr uint32_t kMaxCsThreads = 64, kMaxCsThreads6 = 60; // of a workgroup; on Gfx6
 inline constexpr uint32_t kCsScratchSlots = 128;
-inline constexpr uint32_t kBtShared = kBtGather, kCsSizes = 1 + kMaxImageUnits; // CS on Gfx6
+inline constexpr uint32_t kBtShared = kBtGather; // CS on Gfx6
+// Vec4s of kDriverCb after the sizes of images. Raw buffers in Y tiles: column and row of the level, rows from layer to layer,
+// for 3D also columns from slice to slice with the level in bits 16 and up. Then the sizes of storage buffers (Gfx6)
+inline constexpr uint32_t kImagePlace = 1 + kMaxImageUnits, kCsSizes = kImagePlace + kMaxImageUnits;
 // Dwords: written by barriers; group id x, y, z; start of the shared memory in dwords; channels in use; address of the scratch
 // memory, log2 of the bytes of a slot (10 to 21)
 enum CsThread6 : uint32_t { kCsBarrier = 0, kCsGroup = 1, kCsShared = 4, kCsLanes = 5, kCsScratch = 6, kCsScratchLog = 7 };
@@ -103,7 +106,7 @@ struct ImageAccess {
     bool srgb = false, integer = false;
     bool atomic = true;             // a 32-bit integer format
     uint8_t bti = 0, surfaces = 1;  // binding table entries
-    bool tiled = false;             // a 2D surface with layers, addressed by texel
+    bool tiled = false;             // a 2D surface with layers, addressed by texel; raw buffers: Y tiles (kImagePlace)
     uint8_t bytes = 0, skew = 0;    // raw buffers: texel size, 0 for typed ones, and the offset of the first texel
 };
 
@@ -186,7 +189,8 @@ struct Program {
     // GS; HS, too: gs_entry_rows, gs_invocations (a thread each) and gs_prim_id, the latter for DS as well
     uint32_t gs_entry_rows = 0;   // URB entry size in 64 byte rows
     uint32_t gs_invocations = 1;
-    uint32_t gs_ctl_hwords = 0;   // control data header: a bit per vertex that ends the strip after it, 0 without
+    uint32_t gs_ctl_hwords = 0;   // control data header: a bit per vertex that ends the strip after it, or two with its stream
+    uint32_t gs_streams = 1;      // vertex streams, more than one only with points
     uint32_t gs_vertices = 0;     // vertices written when gs_fixed, the most otherwise
     bool gs_fixed = false;        // the vertex count is known: not in the URB entry, where it never is on Gfx7.5
     bool gs_dual = false;         // Gfx7.5: DUAL_OBJECT dispatch; otherwise DUAL_INSTANCE with invocations, SINGLE without

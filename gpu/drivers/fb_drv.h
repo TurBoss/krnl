@@ -303,8 +303,9 @@ struct FbDev {
     // Optional: the CPU changed this range of an offscreen surface the driver may hold a copy of.
     void (*pipe_cpu_wrote)(FbDev* self, uint64_t off, uint64_t bytes) = nullptr;
     // Queries (abi::PipeQueryType): the result sums the intervals between begin and end since creation, to which
-    // only draws with State::count_samples contribute. gpu-srv keeps at most one interval open on the device.
-    gpu::pipe::Query* (*pipe_query_create)(FbDev* self, abi::PipeQueryType type) = nullptr;
+    // only draws with State::count_samples contribute. gpu-srv keeps at most one interval of a kind open on the device.
+    // stream: vertex stream of a primitive query, below PipeCaps::max_vertex_streams
+    gpu::pipe::Query* (*pipe_query_create)(FbDev* self, abi::PipeQueryType type, uint32_t stream) = nullptr;
     void (*pipe_query_destroy)(FbDev* self, gpu::pipe::Query* q) = nullptr;
     bool (*pipe_query_begin)(FbDev* self, gpu::pipe::Query* q) = nullptr;
     bool (*pipe_query_end)(FbDev* self, gpu::pipe::Query* q) = nullptr;

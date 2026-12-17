@@ -90,8 +90,12 @@ void store_counter(Batch& b, uint32_t reg, uint64_t addr) {
 
 void store_count(Batch& b, uint32_t kind, uint64_t addr) {
     if (!addr) return;
-    if (kind == kCountSamples) depth_count(b, addr);
-    else store_counter(b, kind == kCountGenerated ? reg::kClInvocationCount : reg::kSoNumPrimsWritten0, addr);
+    if (kind == kCountSamples) return depth_count(b, addr);
+    // only stream 0 reaches the clipper
+    const uint32_t reg = kind == kCountGenerated  ? reg::kClInvocationCount
+                         : kind < kCountWritten ? reg::kSoPrimStorageNeeded0 + 8 * (kind - kCountGenerated)
+                                                : reg::kSoNumPrimsWritten0 + 8 * (kind - kCountWritten);
+    store_counter(b, reg, addr);
 }
 
 } // namespace
@@ -184,8 +188,6 @@ void fill_sampler(uint32_t* p, const P::Sampler& s, const HwSurf& t, uint32_t bo
     x.pack(p);
 }
 
-namespace {
-
 // Sample locations (intel_sample_positions.h has the same ones)
 T3DSTATE_SAMPLE_PATTERN sample_pattern() {
     T3DSTATE_SAMPLE_PATTERN p;
@@ -202,8 +204,6 @@ T3DSTATE_SAMPLE_PATTERN sample_pattern() {
 #undef XE_SAMPLE
     return p;
 }
-
-} // namespace
 
 uint32_t scratch_code(uint32_t bytes) { return static_cast<uint32_t>(__builtin_ctz(bytes)) - 10; } // 1 KiB << code
 
@@ -230,15 +230,16 @@ void copy_dword(Batch& b, uint32_t to, uint64_t from) {
 
 namespace {
 
-// Stream output stage
+// Stream output stage. Off, it would pass the points of all vertex streams on to the rasterizer.
 bool emit_streamout(Batch& b, const DrawSetup& s, const eu::Program& vs) {
     const P::StreamOut& so = s.so;
-    if (!so.nbuf) {
+    if (!so.nbuf && vs.gs_streams == 1) {
         T3DSTATE_STREAMOUT off;
         off.RenderingDisable = (s.rs.flags & abi::kPipeRsDiscard) && !s.count[kCountGenerated].end;
         put_cmd(b, off);
         return !b.oom;
     }
+    uint32_t off = abi::kPipeMaxStreamBuffers; // a disabled buffer
     for (uint32_t i = 0; i < abi::kPipeMaxStreamBuffers; ++i) {
         T3DSTATE_SO_BUFFER x;
         x._3DCommandOpcode = 0, x._3DCommandSubOpcode = 0x60 + i; // 3DSTATE_SO_BUFFER_INDEX_0.. of gen12
@@ -248,19 +249,35 @@ bool emit_streamout(Batch& b, const DrawSetup& s, const eu::Program& vs) {
             // all ones: go on from the position the hardware stored
             x.StreamOffsetWriteEnable = true, x.StreamOffset = so.append ? 0xffffffffu : 0;
             x.StreamOutputBufferOffsetAddressEnable = true, x.StreamOutputBufferOffsetAddress = s.so_offset[i];
+        } else {
+            off = i;
         }
         put_cmd(b, x);
     }
-    gpu::Vec<SO_DECL> decls;
-    uint32_t used = 0;
-    if (!stream_decls(so, vs, decls, used)) return false;
+    gpu::Vec<SO_DECL> decls[S::kMaxVertexStreams];
+    uint32_t used[S::kMaxVertexStreams] = {}, entries = 0;
+    for (uint32_t k = 0; k < S::kMaxVertexStreams; ++k) {
+        if (!stream_decls(so, vs, decls[k], used[k], k)) return false;
+        // A stream without declarations is ignored: with one for a disabled buffer its primitives are counted
+        if (k && k < vs.gs_streams && !decls[k].size() && off < abi::kPipeMaxStreamBuffers) {
+            SO_DECL none;
+            none.OutputBufferSlot = off, none.HoleFlag = true, none.ComponentMask = 1;
+            if (!decls[k].push(none)) return false;
+            used[k] = 1u << off;
+        }
+        if (decls[k].size() > entries) entries = static_cast<uint32_t>(decls[k].size());
+    }
     T3DSTATE_SO_DECL_LIST l;
-    l.DWordLength = 1 + 2 * static_cast<uint32_t>(decls.size());
-    l.StreamtoBufferSelects0 = used, l.NumEntries0 = static_cast<uint32_t>(decls.size());
+    l.DWordLength = 1 + 2 * entries;
+    l.StreamtoBufferSelects0 = used[0], l.NumEntries0 = static_cast<uint32_t>(decls[0].size());
+    l.StreamtoBufferSelects1 = used[1], l.NumEntries1 = static_cast<uint32_t>(decls[1].size());
+    l.StreamtoBufferSelects2 = used[2], l.NumEntries2 = static_cast<uint32_t>(decls[2].size());
+    l.StreamtoBufferSelects3 = used[3], l.NumEntries3 = static_cast<uint32_t>(decls[3].size());
     put_cmd(b, l);
-    for (const SO_DECL& d : decls) {
+    const auto entry = [&](uint32_t k, uint32_t i) { return i < decls[k].size() ? decls[k][i] : SO_DECL{}; };
+    for (uint32_t i = 0; i < entries; ++i) {
         SO_DECL_ENTRY e;
-        e.Stream0Decl = d;
+        e.Stream0Decl = entry(0, i), e.Stream1Decl = entry(1, i), e.Stream2Decl = entry(2, i), e.Stream3Decl = entry(3, i);
         put_cmd(b, e);
     }
     PIPE_CONTROL pc; // required after the list on gen11+
@@ -271,7 +288,8 @@ bool emit_streamout(Batch& b, const DrawSetup& s, const eu::Program& vs) {
     // Without rendering nothing reaches the clipper, whose counter the primitive query reads; it discards then
     x.RenderingDisable = (s.rs.flags & abi::kPipeRsDiscard) && !s.count[kCountGenerated].end;
     x.ReorderMode = s.rs.flags & abi::kPipeRsFlatFirst ? T3DSTATE_STREAMOUT::LEADING : T3DSTATE_STREAMOUT::TRAILING;
-    x.Stream0VertexReadLength = (vs.vue_slots + 1) / 2 - 1;
+    x.Stream0VertexReadLength = x.Stream1VertexReadLength = (vs.vue_slots + 1) / 2 - 1; // RenderStreamSelect stays 0
+    x.Stream2VertexReadLength = x.Stream3VertexReadLength = x.Stream0VertexReadLength;
     x.Buffer0SurfacePitch = so.buf[0].stride, x.Buffer1SurfacePitch = so.nbuf > 1 ? so.buf[1].stride : 0;
     x.Buffer2SurfacePitch = so.nbuf > 2 ? so.buf[2].stride : 0, x.Buffer3SurfacePitch = so.nbuf > 3 ? so.buf[3].stride : 0;
     put_cmd(b, x);
@@ -917,50 +935,9 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
         put_cmd(b, scp);
     }
 
-    // depth buffer; D16 needs the HiZ plane optimisation off (Wa_14010455700, Wa_1806527549)
     if (!next) {
-        const bool d16 = s.has_depth && s.depth.format == T3DSTATE_DEPTH_BUFFER::D16_UNORM;
-        if (r.d16 != static_cast<int8_t>(d16)) {
-            end_of_pipe(b, scratch, true);
-            COMMON_SLICE_CHICKEN1 c1;
-            c1.HIZPlaneOptimizationdisablebit = d16, c1.HIZPlaneOptimizationdisablebitMask = true;
-            uint32_t w = 0;
-            c1.pack(&w);
-            lri(b, COMMON_SLICE_CHICKEN1::kNum, w);
-            HIZ_CHICKEN hc;
-            hc.HZDepthTestLEGEOptimizationDisable = d16, hc.HZDepthTestLEGEOptimizationDisableMask = true;
-            hc.pack(&w);
-            lri(b, HIZ_CHICKEN::kNum, w);
-            r.d16 = static_cast<int8_t>(d16);
-        }
-        T3DSTATE_DEPTH_BUFFER db;
-        if (s.has_depth) {
-            db.SurfaceType = T3DSTATE_DEPTH_BUFFER::SURFTYPE_2D, db.SurfaceFormat = s.depth.format;
-            db.Width = s.depth.width - 1, db.Height = s.depth.height - 1, db.SurfacePitch = s.depth.pitch - 1;
-            db.SurfaceBaseAddress = s.depth.addr, db.DepthWriteEnable = true;
-            db.Depth = db.RenderTargetViewExtent = s.depth.depth - 1, db.SurfaceQPitch = s.depth.qpitch >> 2;
-            db.LOD = s.depth.lod, db.MinimumArrayElement = s.depth.layer;
-        } else {
-            db.SurfaceType = T3DSTATE_DEPTH_BUFFER::SURFTYPE_NULL, db.SurfaceFormat = T3DSTATE_DEPTH_BUFFER::D32_FLOAT;
-        }
-        db.MOCS = kMocs;
-        put_cmd(b, db);
-        T3DSTATE_STENCIL_BUFFER sb;
-        if (s.has_stencil) {
-            sb.SurfaceType = T3DSTATE_STENCIL_BUFFER::SURFTYPE_2D, sb.StencilWriteEnable = true;
-            sb.Width = s.stencil.width - 1, sb.Height = s.stencil.height - 1, sb.SurfacePitch = s.stencil.pitch - 1;
-            sb.SurfaceBaseAddress = s.stencil.addr, sb.MOCS = kMocs;
-            sb.Depth = sb.RenderTargetViewExtent = s.stencil.depth - 1, sb.SurfaceQPitch = s.stencil.qpitch >> 2;
-            sb.SurfLOD = s.stencil.lod, sb.MinimumArrayElement = s.stencil.layer;
-        } else {
-            sb.SurfaceType = T3DSTATE_STENCIL_BUFFER::SURFTYPE_NULL;
-        }
-        put_cmd(b, sb);
-        put_cmd(b, T3DSTATE_HIER_DEPTH_BUFFER{});
-        put_cmd(b, T3DSTATE_CLEAR_PARAMS{});
-        PIPE_CONTROL w; // Wa_1408224581 (applied unconditionally like iris)
-        w.PostSyncOperation = PIPE_CONTROL::WriteImmediateData;
-        pipe_control(b, w, scratch);
+        depth_workarounds(d, b, s.has_depth && s.depth.format == T3DSTATE_DEPTH_BUFFER::D16_UNORM, scratch);
+        depth_buffers(b, s.has_depth ? &s.depth : nullptr, s.has_stencil ? &s.stencil : nullptr, scratch);
     }
 
     // vertex fetch and the draw

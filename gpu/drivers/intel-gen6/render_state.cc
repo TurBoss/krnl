@@ -81,6 +81,7 @@ void fill_surface(uint32_t* p, const HwSurf& h, bool rt) {
     }
     r.TiledSurface = h.tiled_y || h.tiled_x;
     r.TileWalk = h.tiled_y ? RENDER_SURFACE_STATE::TILEWALK_YMAJOR : RENDER_SURFACE_STATE::TILEWALK_XMAJOR;
+    if (h.halign == 8) r.SurfaceHorizontalAlignment = RENDER_SURFACE_STATE::HALIGN_8;
     r.SurfaceArray = h.type != kSurftype3D;
     r.SurfaceArraySpacing = h.mip_rows ? RENDER_SURFACE_STATE::ARYSPC_FULL : RENDER_SURFACE_STATE::ARYSPC_LOD0;
     r.Width = h.width - 1, r.Height = h.height - 1;
@@ -88,8 +89,9 @@ void fill_surface(uint32_t* p, const HwSurf& h, bool rt) {
     if (h.interleaved) r.MultisampledSurfaceStorageFormat = RENDER_SURFACE_STATE::MSFMT_DEPTH_STENCIL;
     r.CubeFaceEnablePositiveX = r.CubeFaceEnableNegativeX = r.CubeFaceEnablePositiveY = true;
     r.CubeFaceEnableNegativeY = r.CubeFaceEnablePositiveZ = r.CubeFaceEnableNegativeZ = true;
-    r.MinimumArrayElement = h.layer;
+    r.MinimumArrayElement = h.layer, r.XOffset = h.x_off / 4, r.YOffset = h.y_off / 2;
     r.Depth = h.type == kSurftypeCube ? h.depth / 6 - 1 : h.depth - 1;
+    if (rt && h.volume) r.Depth = h.volume - 1;
     if (rt) r.MIPCountLOD = h.lod, r.RenderTargetViewExtent = h.depth - 1;
     else r.MIPCountLOD = h.levels - 1, r.SurfaceMinLOD = h.min_lod;
     r.pack(p);
@@ -275,7 +277,7 @@ void emit_depth(Batch& b, const DrawSetup& s) {
     if (s.has_depth || s.has_stencil) {
         const HwSurf& z = s.has_depth ? s.depth : s.stencil;
         db.SurfaceType = T3DSTATE_DEPTH_BUFFER::SURFTYPE_2D;
-        db.Width = z.width - 1, db.Height = z.height - 1, db.MinimumArrayElement = z.layer;
+        db.Width = z.width - 1, db.Height = z.height - 1, db.MinimumArrayElement = z.layer, db.LOD = z.lod;
         db.Depth = db.RenderTargetViewExtent = z.depth - 1;
         db.StencilWriteEnable = s.has_stencil;
     }
@@ -469,6 +471,12 @@ void save_stream_pos(Batch& b, const DrawSetup& s) {
         if (s.so_offset[i]) store_reg(b, kSoWriteOffset + 4 * i, s.so_offset[i]);
 }
 
+bool stores(const StageBind& bind) {
+    bool w = bind.buf_writes;
+    for (const ImageSurf& i : bind.images) w |= i.writes;
+    return w;
+}
+
 void emit_geometry_stages(Device& d, Batch& b, const DrawSetup& s, const StageState st[3]) {
     const Limits& l = limits(d);
     const Render& r = *d.r3d;
@@ -476,7 +484,7 @@ void emit_geometry_stages(Device& d, Batch& b, const DrawSetup& s, const StageSt
     T3DSTATE_VS x;
     x.KernelStartPointer = s.vs->ksp, x.BindingTableEntryCount = st[0].nbt, x.SamplerCount = sampler_count(st[0].nsamp);
     x.DispatchGRFStartRegisterForURBData = vs.grf_start, x.VertexURBEntryReadLength = vs.urb_read_regs;
-    x.Enable = x.StatisticsEnable = true, x.MaximumNumberofThreads = l.vs_threads - 1;
+    x.Enable = x.StatisticsEnable = true, x.VSaccessesUAV = stores(s.stage[0]), x.MaximumNumberofThreads = l.vs_threads - 1;
     if (vs.scratch) x.PerThreadScratchSpace = scratch_code(r.scratch_thread[0]), x.ScratchSpaceBasePointer = r.scratch[0].gtt;
     put_cmd(b, x);
     put_cmd(b, T3DSTATE_HS{});
@@ -491,7 +499,7 @@ void emit_geometry_stages(Device& d, Batch& b, const DrawSetup& s, const StageSt
     }
     const eu::Program& gs = s.gs->prog;
     g.KernelStartPointer = s.gs->ksp, g.BindingTableEntryCount = st[2].nbt, g.SamplerCount = sampler_count(st[2].nsamp);
-    g.Enable = true, g.IncludePrimitiveID = gs.gs_prim_id, g.MaximumNumberofThreads = l.gs_threads - 1;
+    g.Enable = true, g.GSaccessesUAV = stores(*s.gs_stage), g.IncludePrimitiveID = gs.gs_prim_id, g.MaximumNumberofThreads = l.gs_threads - 1;
     g.DispatchMode = gs.gs_dual ? T3DSTATE_GS::DISPATCH_MODE_DUAL_OBJECT
                    : gs.gs_invocations > 1 ? T3DSTATE_GS::DISPATCH_MODE_DUAL_INSTANCE : T3DSTATE_GS::DISPATCH_MODE_SINGLE;
     g.InstanceControl = gs.gs_invocations - 1;
@@ -585,7 +593,9 @@ bool emit_pixel(Device& d, Batch& b, const DrawSetup& s, const StageState& st, c
     wm.PixelShaderUsesSourceDepth = fs.src_depth, wm.PixelShaderUsesSourceW = fs.src_w;
     wm.PixelShaderComputedDepthMode = fs.writes_depth ? T3DSTATE_WM::PSCDEPTH_ON : T3DSTATE_WM::PSCDEPTH_OFF;
     wm.PixelShaderKillsPixel = fs.kills || a2c;
-    wm.ThreadDispatchEnable = writable || fs.writes_depth || wm.PixelShaderKillsPixel;
+    wm.ThreadDispatchEnable = writable || fs.writes_depth || wm.PixelShaderKillsPixel || fs.stores;
+    wm.PSUAVonly = fs.stores && !writable && !fs.writes_depth;
+    wm.EarlyDepthStencilControl = fs.early_tests ? T3DSTATE_WM::EDSC_PREPS : fs.stores ? T3DSTATE_WM::EDSC_PSEXEC : T3DSTATE_WM::EDSC_NORMAL;
     if (s.samples > 1) {
         if (s.rs.flags & abi::kPipeRsMultisample) wm.MultisampleRasterizationMode = T3DSTATE_WM::MSRASTMODE_ON_PATTERN;
         wm.MultisampleDispatchMode = T3DSTATE_WM::MSDISPMODE_PERPIXEL;
@@ -598,7 +608,7 @@ bool emit_pixel(Device& d, Batch& b, const DrawSetup& s, const StageState& st, c
     T3DSTATE_PS x;
     x.KernelStartPointer0 = s.fs->ksp, x.BindingTableEntryCount = st.nbt, x.SamplerCount = sampler_count(st.nsamp);
     x.MaximumNumberofThreads = limits(d).wm_threads - 1, x.SampleMask = sm.SampleMask;
-    x.PushConstantEnable = fs.push_regs > 0, x.AttributeEnable = fs.fs_inputs.size() > 0;
+    x.PushConstantEnable = fs.push_regs > 0, x.AttributeEnable = fs.fs_inputs.size() > 0, x.PSAccessesUAV = fs.stores;
     x.DualSourceBlendEnable = fs.dual_source && s.nrt && s.blend[0].enable && s.blend[0].dual_source();
     x._8PixelDispatchEnable = true, x.DispatchGRFStartRegisterForConstantSetupData0 = fs.grf_start;
     if (fs.simd16) { // beside SIMD8 the 16 pixel kernel is number 2
@@ -678,8 +688,9 @@ bool draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows& row
     StageState st[3]; // VS, PS, GS
 
     // binding tables first: their pointers are 64 KB offsets from the surface state base
-    st[0].nbt = bt_entries(s.vs->prog, false, 0), st[1].nbt = bt_entries(s.fs->prog, true, s.nrt);
-    if (s.gs) st[2].nbt = bt_entries(s.gs->prog, false, 0);
+    st[0].nbt = bt_entries(s.vs->prog, false, 0, s.stage[0].image_end);
+    st[1].nbt = bt_entries(s.fs->prog, true, s.nrt, s.stage[1].image_end);
+    if (s.gs) st[2].nbt = bt_entries(s.gs->prog, false, 0, s.gs_stage->image_end);
     for (StageState& x : st) {
         uint32_t* q = nullptr;
         x.bt = b.alloc((x.nbt ? x.nbt : 1) * 4, 32, &q);

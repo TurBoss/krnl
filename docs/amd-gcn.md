@@ -149,6 +149,9 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
     ("blit between integer and other formats").
   - sRGB decodes in the T# and encodes in the CB. Unscaled copies within one sRGB format use UNORM
     views on both sides, so the words are kept.
+  - Linear targets need a pitch of a multiple of max(8, 64 / bpe) pixels for the CB (AddrLib's
+    linear alignment). Other pitches, such as GL's readback rows 3 texels wide, draw into staging
+    rows in the vertex pool, and CP DMA then copies those rows to the destination.
 - **Integer gathers:** GFX6-8 gather integer texels from a footprint half a texel up and to the right.
   The coordinates move back by -0.5 / size of the base level (from the T#), or by -0.5 for rectangles
   and unnormalized samplers (FORCE_UNNORMALIZED, read from the S# in the shader).
@@ -321,7 +324,12 @@ verified.
   (MSAA_NUM_SAMPLES, MAX_SAMPLE_DIST 4/6/7, MSAA_EXPOSED_SAMPLES), PA_SC_LINE_CNTL
   EXPAND_LINE_WIDTH, PA_SC_AA_MASK from the sample mask, and DB_ALPHA_TO_MASK with radeonsi's
   dithered offsets. Without the flag, every sample takes the pixel centre's coverage. DB_EQAA
-  carries the targets' sample count either way. These registers are written only when they
+  carries the targets' sample count either way, with radeonsi's HIGH_QUALITY_INTERSECTIONS,
+  INCOHERENT_EQAA_READS and STATIC_ANCHOR_ASSOCIATIONS also at 1 sample. PA_SC_MODE_CNTL_1 is
+  radeonsi's GFX6-8 value (gcn_sc_mode_cntl1): walk and supertile order, WALK_SIZE for linear
+  targets or WALK_FENCE with the GB_ADDR_CONFIG pipes for tiled ones, FORCE_EOV_CNTDWN / _REZ,
+  and no out-of-order rasterization (radeonsi uses that only on GFX8-9 with two or more shader
+  engines; before 2026-12-17 the driver set OUT_OF_ORDER_PRIMITIVE_ENABLE by mistake). These registers are written only when they
   change (GcnDev::msaa; gcn_emit_static_init resets them). DB_COUNT_CONTROL SAMPLE_RATE is set
   for samples queries.
 - **Refused:** targets with different sample counts, alpha to one, alpha to coverage with a
@@ -329,6 +337,8 @@ verified.
 - **Textures:** 2D_MSAA / 2D_MSAA_ARRAY T#s with the 2D tile index, LAST_LEVEL log2(samples).
   TXF is IMAGE_LOAD with the sample index last, without FMASK. Internal views of a depth
   texture's stencil slices use kR8Uint with driver_zs.
+- **Clears:** multisampled colour and depth targets always draw. The CP DMA fills of whole planes
+  only know linear rows and the 1D depth planes.
 - **Blits (pipe_blit_region):** unscaled only.
   - Resolves: colour is the average of the samples (kMetaResolve2/4/8); integer colour,
     depth and stencil take sample 0. Depth only resolves into the DB layout.
@@ -345,6 +355,8 @@ verified.
   - **Inputs:** SPI_PS_INPUT_ENA and _ADDR enable just the barycentrics in use: perspective or
     linear (noperspective), each at the center, the centroid or the sample. Then come
     POS_*_FLOAT, FRONT_FACE, ANCILLARY and SAMPLE_COVERAGE, and the VGPRs follow in bit order.
+    At least one barycentric pair is enabled, and POS_W_FLOAT always has a perspective one
+    (radeonsi: the GPU hangs otherwise).
     BC_OPTIMIZE_DISABLE (SPI_PS_IN_CONTROL) keeps the centroid barycentrics valid in fully
     covered quads, so the shader never has to select the center (Mesa does that with
     PRIM_MASK bit 31).
@@ -425,11 +437,20 @@ verified.
   on the CPU. trace 1 follows the ring's context registers and shows, for the last 12 draws, trace=<draw
   serial>,<register>=<value> of the DB, scissor, viewport 0, CB_COLOR0 and MSAA registers that are not 0. It also logs
   op=<name>:<values>/ok|no(reason) for the 2D fills and blits, pipe blits, texture writes and draws (vertex and
-  index sums as the CPU sees them), and vbnow= the vertex sums read again. upload_gpu 0 makes texture uploads CPU copies after an idle wait. ring_write 0 makes pipe_write CPU copies after an idle wait;
-  by default writes go in ring order as radeonsi's buffer uploads: the shaders of earlier draws drained, then
+  index sums as the CPU sees them), and vbnow= the vertex sums read again. The op log keeps its newest 64 KiB; trace 2
+  logs only blits and texture writes in it. blitr and blit entries end with both pitches, level << 16 | layer of both
+  surfaces and the path as a character code: S clipped scaled span draw, Z depth conversion draws, M multisampled, W
+  whole DB-layout DMA, D linear DMA, z DB layout blit, R blit draw, C CPU, - none (declined early).
+  upload_gpu 0 makes texture uploads CPU copies after an idle wait. ring_write 0 makes pipe_write CPU copies: each draw ends with a bottom-of-pipe fence
+  (EOP into write-back slot 56) and records the ranges it reads (vertex and index buffers, constant buffers, textures)
+  and its targets; a CPU write waits for the fence of the last draw that reads its range and not at all outside them.
+  It waits for idle for a target range (CB and DB caches), after draws that store, stream out or count, and after any
+  other ring work since the last idle. dma_clear 1 clears whole RGBA8 targets and depth planes by CP DMA; by default
+  clears draw rectangles as radeonsi's (CP DMA fills stalled the CP and the 32 KiB ring in the Quake profile).
+  With ring_write 1 (the default) writes go in ring order as radeonsi's buffer uploads: the shaders of earlier draws drained, then
   WRITE_DATA with the bytes inline up to 1 KiB, else staged in the vertex pool and copied by CP DMA (the pool waits for
   idle only when it wraps). Quake spent ~80% of gpu-srv's time in the idle wait of every buffer write before. novsync 1 makes every flip immediate (Quake timedemo: 45.3 fps, 30.8 with vsync).
-  ctl also shows mc= (MC_VM_FB_LOCATION, AGP_TOP/BOT/BASE, system aperture low/high/default) and vga=
+  ctl also shows the settings (upload_gpu= ring_write= tex_2d= fast_clear= hiz=), mc= (MC_VM_FB_LOCATION, AGP_TOP/BOT/BASE, system aperture low/high/default) and vga=
   (VGA_RENDER_CONTROL, VGA_HDP_CONTROL, VGA_MEMORY_BASE_ADDRESS and _HIGH, D1..D6VGA_CONTROL). Init turns the legacy
   VGA render engine and its memory access off as amdgpu does; left on, it redraws its text buffer into VRAM on a timer.
 
@@ -462,6 +483,9 @@ verified.
   The rows are stored bit-reversed and in target row order; with kPipeRsFragCoordLowerLeft
   they count from the bottom of the target. Stippled pixels leave only the live mask, so
   they stay helper lanes for derivatives until export.
+- **Exec mask:** the fragment shader saves the starting pixels as the live mask before
+  s_wqm adds the helper lanes, and restores it before the exports, as LLVM and ACO do: helper
+  lanes never export with VM set.
 - **Refused, named:**
   - "smooth points";
   - "smooth lines".
@@ -486,6 +510,10 @@ verified.
   with the shader, and the variants are cached with it (radeonsi's spi_shader_col_format key).
   Written MRTs with no bound target get no export. The internal clear and blit shaders use the same
   variants.
+  A shader that exports neither colour nor MRTZ still gets SPI_SHADER_COL_FORMAT 32_R for MRT0,
+  not in CB_SHADER_MASK. Without export memory GFX6-8 ignore the EXEC mask, so KILL would not
+  apply (radeonsi). Examples are depth-only draws with discard and the stencil bit passes of blits
+  and uploads.
 - **Dual-source blending (kPipeFeatDualSrc):** as radeonsi does it.
   - An FS variant exports the second colour (Sem::kColor1) to MRT1 in target 0's export format and
     drops any further colours.

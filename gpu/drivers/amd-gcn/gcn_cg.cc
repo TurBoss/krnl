@@ -3350,6 +3350,7 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
         if (stip) ena |= 0xFu << 8, out_meta.uses_kill = true;
         if (stip && stip != kGcnFsStipple) ena |= 1u << 12;
         if (!(ena & 0x77u)) ena |= 1u << 1; // one barycentric pair at least (radeonsi)
+        if ((ena >> 11 & 1u) && !(ena & 0xFu)) ena |= 1u << 1; // POS_W_FLOAT needs a perspective pair (radeonsi)
         out_meta.ps_input_ena = static_cast<uint16_t>(ena);
         out_meta.uses_frag_coord = ena >> 8 & 1u;
         out_meta.uses_front_face = ena >> 12 & 1u;
@@ -3361,9 +3362,10 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
         };
         hw_vgprs = at(16);
         const uint32_t pos = at(8), ff = at(12), anc = at(13), cov = at(14);
+        // r_live the pixels the wave started with: the exports run without the helper lanes (LLVM and ACO)
         g.sop1(kSMovB32, H(kM0), R(g.r_prim));
-        g.sop1(kSWqmB64, H(kExec), H(kExec));
         g.sop1(kSMovB64, R(g.r_live), H(kExec));
+        g.sop1(kSWqmB64, H(kExec), H(kExec));
         g.sop1(kSMovB64, R(g.r_run), H(kExec));
         for (uint32_t b = 0; b < 7; ++b)
             for (uint32_t k = 0; k < 2; ++k) {
@@ -3495,7 +3497,7 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
     const uint32_t endb = g.new_block();
     g.edge(last, endb);
     for (uint32_t b : g.rets) g.edge(b, endb);
-    if (g.has_kill_or_ret) g.sop1(kSMovB64, H(kExec), R(g.r_live));
+    if (g.has_kill_or_ret || g.fs) g.sop1(kSMovB64, H(kExec), R(g.r_live));
     if (g.fs && out_meta.uses_kill) { // all lanes killed: the NULL export with DONE and EXEC 0, as LLVM and ACO
         const uint32_t live = g.new_label();
         g.branch(kPExecnz, live);

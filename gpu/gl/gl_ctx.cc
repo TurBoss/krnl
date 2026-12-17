@@ -2086,7 +2086,7 @@ void glPushAttrib(GLbitfield mask) {
     s.stencil_back_writemask = g.stencil_back_writemask;
     s.front_ccw = g.front_ccw; s.cull_mode = g.cull_mode; s.cull_face = g.cull_face;
     s.poly_mode = g.poly_mode; s.poly_mode_front = g.poly_mode_front; s.poly_mode_back = g.poly_mode_back;
-    s.poly_offset_factor = g.poly_offset_factor; s.poly_offset_units = g.poly_offset_units;
+    s.poly_offset_factor = g.poly_offset_factor; s.poly_offset_units = g.poly_offset_units; s.poly_offset_clamp = g.poly_offset_clamp;
     s.line_stipple_pattern = g.line_stipple_pattern, s.line_stipple_factor = g.line_stipple_factor;
     for (int i = 0; i < 32; ++i) s.poly_stipple[i] = g.poly_stipple[i];
     s.provoking = g.provoking; s.line_width = g.line_width;
@@ -2223,7 +2223,7 @@ void glPopAttrib() {
         g.poly_mode = s.poly_mode; g.poly_mode_front = s.poly_mode_front; g.poly_mode_back = s.poly_mode_back;
         g.poly_offset_fill = s.poly_offset_fill; g.poly_offset_line = s.poly_offset_line;
         g.poly_offset_point = s.poly_offset_point;
-        g.poly_offset_factor = s.poly_offset_factor; g.poly_offset_units = s.poly_offset_units;
+        g.poly_offset_factor = s.poly_offset_factor; g.poly_offset_units = s.poly_offset_units; g.poly_offset_clamp = s.poly_offset_clamp;
     }
     if (m & GL_POLYGON_BIT) caps(GL_POLYGON_SMOOTH, GL_POLYGON_STIPPLE);
     if (m & GL_LINE_BIT) {
@@ -2396,6 +2396,7 @@ int get_float_state(GLenum pname, GLfloat* p) {
     case GL_LINE_WIDTH:                    return put(&g.line_width, 1);
     case GL_POLYGON_OFFSET_FACTOR:         return put(&g.poly_offset_factor, 1);
     case GL_POLYGON_OFFSET_UNITS:          return put(&g.poly_offset_units, 1);
+    case GL_POLYGON_OFFSET_CLAMP:          return put(&g.poly_offset_clamp, 1);
     case GL_SAMPLE_COVERAGE_VALUE:         return put(&g.sample_cov_val, 1);
     case GL_MIN_SAMPLE_SHADING_VALUE:      return put(&g.min_sample_shading, sample_shading_ok());
     case GL_SAMPLE_COVERAGE_INVERT:        return p[0] = g.sample_cov_inv ? 1.0f : 0.0f, 1;
@@ -6274,13 +6275,15 @@ void glGetQueryObjectui64vEXT(GLuint id, GLenum pname, GLuint64EXT* params) { qu
 void glGetQueryObjecti64v(GLuint id, GLenum pname, GLint64* params) { glGetQueryObjecti64vEXT(id, pname, params); }
 void glGetQueryObjectui64v(GLuint id, GLenum pname, GLuint64* params) { glGetQueryObjectui64vEXT(id, pname, params); }
 
-void glPolygonOffset(GLfloat factor, GLfloat units) {
+// GL_ARB_polygon_offset_clamp
+void glPolygonOffsetClamp(GLfloat factor, GLfloat units, GLfloat clamp) {
     state_changed(kSgRaster);
-    if (gl_compile([=] { glPolygonOffset(factor, units); })) return;
+    if (gl_compile([=] { glPolygonOffsetClamp(factor, units, clamp); })) return;
     GlContext& g = ctx();
-    g.poly_offset_factor = factor;
-    g.poly_offset_units = units;
+    g.poly_offset_factor = factor, g.poly_offset_units = units, g.poly_offset_clamp = clamp;
 }
+void glPolygonOffsetClampEXT(GLfloat factor, GLfloat units, GLfloat clamp) { glPolygonOffsetClamp(factor, units, clamp); }
+void glPolygonOffset(GLfloat factor, GLfloat units) { glPolygonOffsetClamp(factor, units, 0.0f); }
 
 namespace {
 // Colour buffer selection: GL_NONE or a colour attachment on framebuffer objects, front / back on the window
@@ -7053,6 +7056,9 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glScissorArrayv), GL_PROC(glScissorIndexed), GL_PROC(glScissorIndexedv),
         GL_PROC(glViewportArrayv), GL_PROC(glViewportIndexedf), GL_PROC(glViewportIndexedfv),
         GL_PROC(glMinSampleShading), GL_PROC(glPatchParameteri), GL_PROC(glPatchParameterfv),
+        GL_PROC(glGetSubroutineUniformLocation), GL_PROC(glGetSubroutineIndex), GL_PROC(glGetActiveSubroutineUniformiv),
+        GL_PROC(glGetActiveSubroutineUniformName), GL_PROC(glGetActiveSubroutineName), GL_PROC(glUniformSubroutinesuiv),
+        GL_PROC(glGetUniformSubroutineuiv), GL_PROC(glGetProgramStageiv),
         GL_PROC_ALIAS(glMinSampleShadingARB, glMinSampleShading),
         GL_PROC(glGetQueryBufferObjecti64v),
         GL_PROC(glGetQueryBufferObjectiv),
@@ -7546,6 +7552,8 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glPointSize),
         GL_PROC(glPolygonMode),
         GL_PROC(glPolygonOffset),
+        GL_PROC(glPolygonOffsetClamp),
+        GL_PROC(glPolygonOffsetClampEXT),
         GL_PROC(glPopAttrib),
         GL_PROC(glPopMatrix),
         GL_PROC(glPushAttrib),

@@ -8,17 +8,36 @@
 
 namespace fb::gcn {
 
-constexpr size_t kTraceOpsBytes = 6144u;
+constexpr size_t kTraceOpsBytes = 65536u;
 
+size_t gcn_settings_str(const GcnDev* d, char* buf, size_t p) {
+    const struct {
+        const char* key;
+        bool on;
+    } set[] = {{" upload_gpu=", d->upload_gpu}, {" ring_write=", d->ring_write}, {" tex_2d=", d->tex_2d},
+               {" fast_clear=", d->fast_clear}, {" hiz=", d->hiz}, {" dma_clear=", d->dma_clear}};
+    for (const auto& s : set) p = usr::append_str(buf, p, s.key), buf[p++] = s.on ? '1' : '0';
+    return p;
+}
+
+// Keeps the newest entries: the oldest whole ones make room
 void gcn_trace_op(GcnDev* d, const char* name, const uint32_t* v, uint32_t n, bool ok) {
-    if (!d->dbg_trace || d->trace_ops.size() > kTraceOpsBytes) return;
-    char b[160];
+    if (!d->dbg_trace || (d->trace_copies && name[0] != 'b' && name[0] != 't')) return;
+    char b[256];
     size_t p = usr::append_str(b, 0, " op=");
     p = usr::append_str(b, p, name);
     for (uint32_t i = 0u; i < n && p < sizeof(b) - 16u; ++i) b[p++] = i ? ',' : ':', p = usr::append_uint(b, p, v[i]);
     p = usr::append_str(b, p, ok ? "/ok" : "/no");
-    if (!ok && d->base.pipe_reason) b[p++] = '(', p = usr::append_str(b, p, d->base.pipe_reason), b[p++] = ')';
-    for (size_t i = 0; i < p; ++i) (void)d->trace_ops.push(b[i] == ' ' && i ? '_' : b[i]);
+    if (!ok && d->base.pipe_reason && p < sizeof(b) - 80u)
+        b[p++] = '(', p = usr::append_str(b, p, d->base.pipe_reason), b[p++] = ')';
+    gpu::Vec<char>& t = d->trace_ops;
+    if (t.size() + p > kTraceOpsBytes) {
+        size_t cut = t.size() + p - kTraceOpsBytes;
+        while (cut < t.size() && t[cut] != ' ') ++cut;
+        for (size_t i = cut; i < t.size(); ++i) t[i - cut] = t[i];
+        (void)t.resize(t.size() - cut);
+    }
+    for (size_t i = 0; i < p; ++i) (void)t.push(b[i] == ' ' && i ? '_' : b[i]);
 }
 
 namespace {
@@ -347,9 +366,11 @@ struct VtxFmtDesc {
 };
 
 // Vertex attribute formats by component size and kind (ac_get_vtx_format_info): 8 / 16 / 32-bit components, one,
-// two or four of them (three only of 32 bits); missing components read 0, 0, 1
+// two or four of them (three only of 32 bits), and the packed 2_10_10_10 and 10_11_11; missing components read 0, 0, 1
 VtxFmtDesc map_vtx_fmt(P::PipeFmt f) {
     if (!P::fmt_is_vertex(f)) return {};
+    if (f == P::PipeFmt::kR10G10B10A2Unorm) return {kGcnBufFmt2_10_10_10, kGcnBufNumUnorm, {4u, 5u, 6u, 7u}, true};
+    if (f == P::PipeFmt::kR11G11B10Float) return {kGcnBufFmt10_11_11, kGcnBufNumFloat, {4u, 5u, 6u, 1u}, true};
     const P::FmtInfo& fi = P::fmt_info(f);
     const uint32_t cb = fi.comps ? fi.bytes / fi.comps : 0u;
     if (fi.srgb || fi.comps * cb != fi.bytes || (fi.comps == 3u && cb != 4u) || (cb == 1u && fi.kind == P::kFloat))
@@ -1907,18 +1928,77 @@ void gs_reset(Emit&& emit) {
     pm4_set_context_reg(emit, kCtxVgtGsInstanceCnt, 0u);
 }
 
+// The draw's bottom-of-pipe fence, and its VRAM ranges for CPU writes without ring_write: what it reads, and its
+// targets (written). Draws that store, stream out or count stay untracked; clean: no untracked work before it.
+void track_draw(GcnDev* d, const P::State& st, bool clean) {
+    if (!d->wb_va) return void(d->untracked = true);
+    auto emit = [d](uint32_t dw) { gcn_ring_emit(d, dw); };
+    ++d->draw_fence;
+    pm4_event_write_eop(emit, kEventBottomOfPipeTs, kEventIdxEop, d->wb_mc + kWbDrawIdx * 4u, 1u, 0u, d->draw_fence, 0u, 0u);
+    const auto* wb = reinterpret_cast<const volatile uint32_t*>(d->wb_va);
+    const uint32_t passed = abi::le32_to_cpu(wb[kWbDrawIdx]);
+    size_t keep = 0u;
+    for (size_t i = 0u; i < d->busy.size(); ++i)
+        if (static_cast<int32_t>(d->busy[i].seq - passed) > 0) d->busy[keep++] = d->busy[i];
+    d->busy.resize(keep);
+    bool ok = clean && !st.so.nbuf && !st.gfx_stores && !st.count_samples && !st.count_prims;
+    for (const auto& stage : st.gfx_sbuf)
+        for (const P::Mem& m : stage) ok = ok && !m.size;
+    for (const auto& stage : st.gfx_img)
+        for (const P::Image& im : stage) ok = ok && !im.bound();
+    auto add = [&](const P::Mem& m, bool write) {
+        if (ok && m.size) ok = d->busy.push({m.vram, m.vram + m.size, d->draw_fence, write});
+    };
+    for (const P::VertexBuffer& vb : st.vb) add(vb.mem, false);
+    if (st.ib.index_bytes) add(st.ib.mem, false);
+    for (const auto& stage : st.cb)
+        for (const P::CBuf& cb : stage) add(cb.mem, false);
+    for (const auto& stage : st.tex)
+        for (const P::TexBinding& tb : stage)
+            if (tb.tex.fmt != P::PipeFmt::kNone) add(tb.tex.mem, false);
+    for (uint32_t i = 0u; i < st.ncolor; ++i)
+        if (st.color[i].valid()) add(st.color[i].mem, true);
+    if (st.zs.valid()) add(st.zs.mem, true);
+    d->untracked = !ok;
+    d->tracked_work = d->ring_work;
+}
+
+// Before a CPU write of [lo, hi): the tracked draws that read the range have passed their fences; idle after
+// untracked work or for a range a draw renders to (its data may still sit in the CB and DB caches)
+void cpu_write_wait(GcnDev* d, uint64_t lo, uint64_t hi) {
+    if (!d->ring_ready) return;
+    if (d->untracked || d->ring_work != d->tracked_work) return gcn_wait_idle(&d->base);
+    uint32_t need = 0u;
+    bool used = false;
+    for (size_t i = 0u; i < d->busy.size(); ++i) {
+        const GcnBusy& b = d->busy[i];
+        if (b.lo >= hi || lo >= b.hi) continue;
+        if (b.write) return gcn_wait_idle(&d->base);
+        need = b.seq, used = true; // in fence order
+    }
+    if (!used) return;
+    const auto* wb = reinterpret_cast<const volatile uint32_t*>(d->wb_va);
+    if (d->ring_wptr != d->ring_committed_wptr) gcn_ring_commit(d);
+    for (uint32_t spin = 0u; spin < 5000000u; ++spin) {
+        if ((spin & 31u) == 0u) gcn_hdp_flush(d);
+        if (static_cast<int32_t>(abi::le32_to_cpu(wb[kWbDrawIdx]) - need) >= 0) return;
+        asm volatile("" ::: "memory");
+    }
+    gcn_wait_idle(&d->base); // the idle path takes down a hung ring
+}
+
 // Multisampling as radeonsi's si_emit_msaa_config and si_emit_sample_locations: the rasterizer takes the targets'
 // samples with kPipeRsMultisample, else every sample follows the pixel centre. The standard locations (gpu::pipe)
 // in 1/16 pixel from the centre for all four pixels of the quad, centroid priority by distance from the centre.
 // Registers change only with their values (gcn_emit_static_init resets the copy in GcnDev).
-void emit_msaa(GcnDev* d, const P::State& st, const P::Blend& b0, bool int0, bool iter) {
+void emit_msaa(GcnDev* d, const P::State& st, const P::Blend& b0, bool int0, bool iter, bool dst_linear) {
     auto emit = [d](uint32_t dw) { gcn_ring_emit(d, dw); };
     const uint32_t n = P::target_samples(st), ln = static_cast<uint32_t>(__builtin_ctz(n));
     const bool on = n > 1u && (st.rs.flags & abi::kPipeRsMultisample);
     static constexpr uint32_t kMaxDist[4] = {0u, 4u, 6u, 7u};
     GcnMsaaRegs r;
     if (n > 1u) {
-        r.eqaa = ln | ln << 8 | ln << 12 | 1u << 16 | 1u << 17 | 1u << 20; // anchors, mask export, alpha to mask
+        r.eqaa |= ln | ln << 8 | ln << 12; // anchors, mask export, alpha to mask
         r.locs_n = n;
     }
     if (on) {
@@ -1971,10 +2051,9 @@ void emit_msaa(GcnDev* d, const P::State& st, const P::Blend& b0, bool int0, boo
         pm4_set_context_reg_seq(emit, kCtxPaScAaMaskX0Y0X1Y0, v, 2u);
     }
     if (r.a2m != c.a2m) pm4_set_context_reg(emit, 0x28B70u, r.a2m); // DB_ALPHA_TO_MASK
-    if (r.iter != c.iter) {
-        pm4_set_context_reg(emit, kCtxPaScModeCntl1, kGcnPaScModeCntl1 | (r.iter ? 1u << 16 : 0u));
-        pm4_set_context_reg(emit, kCtxSpiBarycCntl, r.iter ? 2u << 16 : 0u);
-    }
+    r.mode1 = gcn_sc_mode_cntl1(gcn_tile_pipes(d), dst_linear, r.iter);
+    if (r.mode1 != c.mode1) pm4_set_context_reg(emit, kCtxPaScModeCntl1, r.mode1);
+    if (r.iter != c.iter) pm4_set_context_reg(emit, kCtxSpiBarycCntl, r.iter ? 2u << 16 : 0u);
     c = r;
 }
 
@@ -2013,6 +2092,8 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     if (!st.vs || !st.fs) return no(d, "program pair");
     if (dr.count == 0u) return true;
     if (!fc_resolve_state(d, st) || !hz_resolve_state(d, st)) return false;
+    const bool clean = !d->untracked && d->ring_work == d->tracked_work; // resolves are untracked work
+    const uint32_t idles = d->idles;
     const bool has_zs = st.zs.valid() && (st.ds.depth_test || st.ds.depth_write || st.ds.stencil || d->db_decompress);
     if (has_zs) hz_of(d, st.zs, true);
     if (d->vb_write_off + 65536u > d->vb_pool_bytes) gcn_wait_idle(self);
@@ -2183,7 +2264,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     for (uint32_t b = 0u; b < st.so.nbuf; ++b)
         if (!so_position(d, st.so.buf[b].mem.vram, st.so.buf[b].mem.vram + st.so.buf[b].mem.size, st.so.append, so_pos[b]))
             return false;
-    if (!gcn_ring_wait_space(d, 448u + (st.so.nbuf || st.count_prims ? kSoDwords : 0u) + (gs ? kGsDwords : 0u)))
+    if (!gcn_ring_wait_space(d, 456u + (st.so.nbuf || st.count_prims ? kSoDwords : 0u) + (gs ? kGsDwords : 0u)))
         return false;
     auto emit = [d](uint32_t dw) { gcn_ring_emit(d, dw); };
 
@@ -2199,6 +2280,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     // 4. Color Targets (CB_COLOR0..n) + Blend State
     uint32_t fb_w = 0u, fb_h = 0u;
     uint32_t target_mask = 0u;
+    bool dst_linear = false;
     uint32_t shader_mask = 0u;
     const bool dual = dual_src(st) && fs->dual_src;
     for (uint32_t i = 0u; i < kPipeMaxTargets; ++i) {
@@ -2245,7 +2327,9 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
                 pm4_set_context_reg_seq(emit, cb_reg + 0x1Cu, cm, 4u);
             }
             GcnTexLevel tl;
-            if (col_tiled_level(d, s, tl)) { // a level of a tiled chain: its start, the layers as slices from SLICE_START
+            const bool tiled_lvl = col_tiled_level(d, s, tl);
+            dst_linear |= cb_vals[5] == 8u && !tiled_lvl; // ARRAY_LINEAR_ALIGNED
+            if (tiled_lvl) { // a level of a tiled chain: its start, the layers as slices from SLICE_START
                 const uint32_t pt = tl.pitch_px / 8u - 1u, sl = tl.pitch_px / 8u * (tl.height / 8u) - 1u;
                 const uint32_t n = s.layers > 1u ? s.layers : 1u;
                 cb_vals[0] = static_cast<uint32_t>((dst_mc + tl.off) >> 8);
@@ -2301,7 +2385,11 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     pm4_set_context_reg_seq(emit, kCtxCbBlendRed, bcol, 4u);
     pm4_set_context_reg(emit, kCtxCbTargetMask, target_mask);
     pm4_set_context_reg(emit, kCtxCbShaderMask, shader_mask);
-    pm4_set_context_reg(emit, kCtxSpiShaderColFormat, fs->mrt_mask ? fs->col_fmt : 0u);
+    // GFX6-8 ignore the EXEC mask without export memory, so KILL would not apply: 32_R for MRT0 when nothing else is
+    // exported, not in CB_SHADER_MASK (radeonsi si_shader_variant_info)
+    const uint32_t col_fmt = fs->mrt_mask ? fs->col_fmt : 0u;
+    pm4_set_context_reg(emit, kCtxSpiShaderColFormat,
+                        col_fmt || fs->writes_depth || fs->writes_mask ? col_fmt : kGcnSpi32R);
     // Stoney's RB+ takes dual-source blending without its optimizations (DISABLE_DUAL_QUAD, SX_MRTn_BLEND_OPT 0)
     const bool rbplus = d->device_id == 0x98E4u;
     // MODE: CB_NORMAL, or CB_ELIMINATE_FAST_CLEAR for the eliminate pass
@@ -2484,7 +2572,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     const bool msaa = P::target_samples(st) > 1u && (st.rs.flags & abi::kPipeRsMultisample);
     pm4_set_context_reg(emit, kCtxPaScModeCntl0, (stipple ? 1u << 2 : 0u) | (msaa ? 1u : 0u)); // LINE_STIPPLE, MSAA_ENABLE
     emit_msaa(d, st, st.blend[0], st.ncolor && st.color[0].valid() && P::fmt_is_integer(st.color[0].fmt),
-              fs->raster & kGcnFsPerSample);
+              fs->raster & kGcnFsPerSample, dst_linear);
     // the stipple needs SWITCH_ON_EOP (and WD_SWITCH_ON_EOP from CIK)
     // PARTIAL_VS_WAVE_ON with a GS on GFX8, which radeonsi needs on Tonga, Fiji and Polaris against a hang
     const uint32_t ia_multi = 0x7Fu | (stipple ? (1u << 17) | (d->gen != GcnGen::kSi ? 1u << 20 : 0u) : 0u) |
@@ -2656,6 +2744,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     if (st.so.nbuf) so_end(d, st, so_pos, emit);
     if (gs) gs_reset(emit); // later draws, blits and the 2D path run VS and PS only
     else if (st.count_prims) pm4_set_context_reg(emit, kCtxVgtStrmoutConfig, 0u);
+    track_draw(d, st, clean || d->idles != idles); // an idle during the draw passed the work before it
 
     // Defer CB+DB flush across back-to-back draws to the same render target, but kick the CP
     // ring every ~2048 dwords so the GPU overlaps execution with CPU command generation.
@@ -3055,6 +3144,7 @@ uint8_t float_to_unorm8(float v) {
     return static_cast<uint8_t>(v * 255.0f + 0.5f);
 }
 
+bool cb_linear_pitch_ok(const P::Surface& s);
 bool pipe_clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
     gcn_op(gcn_dev(self), 'C');
     GcnDev* d = gcn_dev(self);
@@ -3156,7 +3246,8 @@ bool pipe_clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
     const bool gpu_zs = !zs_why && (cd || cs);
     gcn_pipe_flush_rt(d);
 
-    // Whole unmasked RGBA8 rows fill by CP DMA; masked, scissored or other formats draw a rectangle
+    // Clears draw rectangles as radeonsi's (the CB and DB write faster than CP DMA); whole unmasked single-sample RGBA8
+    // rows fill by CP DMA with dma_clear and at linear pitches the CB does not take
     if (gpu_color) {
         for (uint32_t i = 0u; i < st.ncolor; ++i) {
             const P::Surface& s = st.color[i];
@@ -3165,7 +3256,8 @@ bool pipe_clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
             if (m == 0u) continue;
             const P::Rect r = clear_rect(st, s.width, s.height);
             if (r.w == 0u || r.h == 0u) continue;
-            if (m != 0xFu || col_layout(s) || (s.fmt != P::PipeFmt::kR8G8B8A8Unorm && s.fmt != P::PipeFmt::kB8G8R8A8Unorm)) {
+            if (!(d->dma_clear || !cb_linear_pitch_ok(s)) || m != 0xFu || col_layout(s) || s.samples > 1u ||
+                (s.fmt != P::PipeFmt::kR8G8B8A8Unorm && s.fmt != P::PipeFmt::kB8G8R8A8Unorm)) {
                 if (!clear_color_draw(d, s, m, r, c)) return false;
                 continue;
             }
@@ -3195,14 +3287,14 @@ bool pipe_clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
         }
     }
 
-    // Whole planes fill by CP DMA (a constant does not depend on the tiling); scissored or stencil-masked clears and
-    // those of level 0s with HTILE (which the DB keeps up to date) draw
+    // Whole planes of multisampled depth and with dma_clear fill by CP DMA (a constant does not depend on the
+    // tiling); others, scissored or stencil-masked clears and level 0s with HTILE (the DB keeps it current) draw
     if (gpu_zs) {
         if (st.zs.driver_zs) gcn_zs_seen(d, st.zs.mem.vram, st.zs.fmt, st.zs.width, st.zs.height, st.zs.pitch);
         const P::Rect r = clear_rect(st, st.zs.width, st.zs.height);
         const bool whole = r.x == 0u && r.y == 0u && r.w == st.zs.width && r.h == st.zs.height;
         if (r.w == 0u || r.h == 0u) {
-        } else if (!whole || (cs && swmask != 0xFFu) || hz_of(d, st.zs, true)) {
+        } else if (!(d->dma_clear || st.zs.samples > 1u) || !whole || (cs && swmask != 0xFFu) || hz_of(d, st.zs, true)) {
             if (!clear_zs_draw(d, st.zs, cd, cs, swmask, r, c)) return false;
         } else {
             const uint64_t db_mc = d->vram_mc_base + st.zs.mem.vram;
@@ -3278,7 +3370,7 @@ bool pipe_write_rows_hook(FbDev* self, uint64_t dst, uint64_t pitch, const void*
     if (ring_write_ok(d, dst, pitch, row, rows)) return ring_write(d, dst, pitch, static_cast<const uint8_t*>(data), row, rows);
     volatile uint8_t* p = gcn_mem_cpu(d, dst, pitch * (rows - 1u) + row);
     if (!p) return false;
-    if (d->ring_ready) gcn_wait_idle(self);
+    cpu_write_wait(d, dst, dst + pitch * (rows - 1u) + row);
     const auto* s = static_cast<const uint8_t*>(data);
     for (uint32_t r = 0u; r < rows; ++r)
         for (uint32_t i = 0u; i < row; ++i) p[pitch * r + i] = s[size_t{r} * row + i];
@@ -3294,7 +3386,7 @@ bool pipe_write_hook(FbDev* self, uint64_t dst, const void* data, uint32_t bytes
     volatile uint8_t* p = gcn_mem_cpu(d, dst, bytes);
     if (!p) return false;
     if (bytes == 0u) return true;
-    if (d->ring_ready) gcn_wait_idle(self);
+    cpu_write_wait(d, dst, dst + bytes);
     const auto* s = static_cast<const uint8_t*>(data);
     const uint32_t dw = ((dst & 3u) == 0u) ? (bytes >> 2) : 0u;
     if (dw > 0u) {
@@ -3352,10 +3444,63 @@ const char* blit_draw_refusal(const P::Surface& ds, const P::Surface& ss, uint32
     return nullptr;
 }
 
+// Staging of internal copies in the vertex pool: rows of 256-byte aligned pitch, bands that leave room for
+// the copy's draws (rect_draw reserves 64 KiB each) so the pool does not wrap under them
+constexpr uint32_t kZsDrawReserve = 11u * (65536u + 256u) + 512u;
+uint32_t zs_band_rows(const GcnDev* d, uint32_t row_bytes, uint32_t h) {
+    const uint32_t room = d->vb_pool_bytes > kZsDrawReserve ? d->vb_pool_bytes - kZsDrawReserve : 0u;
+    const uint32_t rows = row_bytes ? room / row_bytes : 0u;
+    return rows < h ? rows : h;
+}
+uint64_t zs_staging(GcnDev* d, uint32_t bytes, volatile uint32_t** cpu) {
+    gcn_reserve_vb(d, bytes + kZsDrawReserve);
+    d->vb_write_off = (d->vb_write_off + 255u) & ~255u;
+    return gcn_alloc_vb(d, bytes, cpu) - d->vram_mc_base;
+}
+
+// Linear colour targets the CB takes: pitch in pixels a multiple of max(8, 64 / bpe) (AddrLib SiLib's linear
+// pitch alignment); tiled chains and multisampled layouts are pitch 0
+bool cb_linear_pitch_ok(const P::Surface& s) {
+    const uint32_t bpe = P::fmt_info(s.fmt).bytes, a = 64u / bpe > 8u ? 64u / bpe : 8u;
+    return !s.pitch || !bpe || (s.pitch % bpe == 0u && (s.pitch / bpe) % a == 0u);
+}
+bool blit_draw_tc(GcnDev* d, const P::Surface& ds, const P::Rect& dr, const P::Surface& ss, const float tc_px[4],
+                  abi::PipeFilter filter, bool scaled);
+// Blit draws into targets of other pitches: bands drawn into staging rows of the vertex pool, then copied to the
+// destination rows by CP DMA (radeonsi blits to such pitches through a temporary as well)
+bool blit_draw_staged(GcnDev* d, const P::Surface& ds, const P::Rect& dr, const P::Surface& ss, const float tc_px[4],
+                      abi::PipeFilter filter, bool scaled) {
+    const uint32_t bpe = P::fmt_info(ds.fmt).bytes, row = dr.w * bpe, sp = (row + 255u) & ~255u;
+    const uint32_t band = zs_band_rows(d, sp, dr.h);
+    if (!band) return no(d, "blit staging width", dr.w);
+    for (uint32_t r = 0u; r < dr.h; r += band) {
+        const uint32_t n = dr.h - r < band ? dr.h - r : band;
+        volatile uint32_t* stg = nullptr;
+        P::Surface ls = ds;
+        ls.width = dr.w, ls.height = n, ls.pitch = sp, ls.layers = 1u, ls.layer_stride = 0u;
+        ls.mem = {zs_staging(d, sp * n, &stg), uint64_t{sp} * n};
+        const float dy = tc_px[3] - tc_px[1];
+        const float tc[4] = {tc_px[0], tc_px[1] + dy * static_cast<float>(r) / static_cast<float>(dr.h), tc_px[2],
+                             tc_px[1] + dy * static_cast<float>(r + n) / static_cast<float>(dr.h)};
+        if (!blit_draw_tc(d, ls, {0u, 0u, dr.w, n}, ss, tc, filter, scaled)) return false;
+        d->pipe_cb_dirty = true;
+        gcn_pipe_flush_rt(d);
+        for (uint32_t i = 0u; i < n; ++i) {
+            const uint64_t dmc = d->vram_mc_base + ds.mem.vram + uint64_t{dr.y + r + i} * ds.pitch + uint64_t{dr.x} * bpe;
+            if (!gcn_emit_dma_copy(d, dmc, d->vram_mc_base + ls.mem.vram + uint64_t{i} * sp, row)) return false;
+            if ((i & 63u) == 63u) gcn_ring_commit(d);
+        }
+        gcn_emit_cache_sync(d, kCoherTcActionEna | kCoherTcl1ActionEna);
+        d->tc_dirty = true;
+    }
+    return true;
+}
+
 // tc: source pixels at the rectangle's corners (x0, y0, x1, y1)
 bool blit_draw_tc(GcnDev* d, const P::Surface& ds, const P::Rect& dr, const P::Surface& ss, const float tc_px[4],
                   abi::PipeFilter filter, bool scaled) {
     const bool depth = is_draw_depth(ds.fmt);
+    if (!depth && !cb_linear_pitch_ok(ds)) return blit_draw_staged(d, ds, dr, ss, tc_px, filter, scaled);
     if (col_layout(ss) && !ss.level && !fc_eliminate(d, ss.mem.vram)) return false;
     if (!ss.level && !hz_decompress(d, ss.mem.vram)) return false;
     P::State* st = meta_state(d);
@@ -3500,20 +3645,6 @@ bool zs_detile_draw(GcnDev* d, const P::Surface& ss, const GcnZsLayout& l, const
     const float tc[4] = {static_cast<float>(sr.x), static_cast<float>(sr.y), static_cast<float>(sr.x + sr.w),
                          static_cast<float>(sr.y + sr.h)};
     return rect_draw(d, *st, {0u, 0u, sr.w, sr.h}, pitch_px, sr.h, 0.0f, tc);
-}
-
-// Staging of internal depth copies in the vertex pool: rows of 256-byte aligned pitch, bands that leave room for
-// the copy's draws (rect_draw reserves 64 KiB each) so the pool does not wrap under them
-constexpr uint32_t kZsDrawReserve = 11u * (65536u + 256u) + 512u;
-uint32_t zs_band_rows(const GcnDev* d, uint32_t row_bytes, uint32_t h) {
-    const uint32_t room = d->vb_pool_bytes > kZsDrawReserve ? d->vb_pool_bytes - kZsDrawReserve : 0u;
-    const uint32_t rows = row_bytes ? room / row_bytes : 0u;
-    return rows < h ? rows : h;
-}
-uint64_t zs_staging(GcnDev* d, uint32_t bytes, volatile uint32_t** cpu) {
-    gcn_reserve_vb(d, bytes + kZsDrawReserve);
-    d->vb_write_off = (d->vb_write_off + 255u) & ~255u;
-    return gcn_alloc_vb(d, bytes, cpu) - d->vram_mc_base;
 }
 
 // Reads x, y, w, h of a DB layout surface as packed texels (gpu::pipe layout of its format) into dst rows of dpitch
@@ -3878,6 +4009,7 @@ bool zs_convert_blit(GcnDev* d, const P::Surface& ds, const P::Surface& ss, cons
     const P::Rect dr{x.p0, y.p0, x.p1 - x.p0, y.p1 - y.p0};
     const float tc[4] = {x.s0, y.s0, x.s1, y.s1};
     gcn_pipe_flush_rt(d);
+    d->trace_path = 'Z';
     return ms_zs_copy(d, ds, dr, ss, tc, aspects, 0u, 0u, b.filter == abi::PipeFilter::kLinear && !P::unscaled(b));
 }
 
@@ -3906,6 +4038,7 @@ bool col_span_blit(GcnDev* d, const P::Surface& dsurf, const P::Surface& ssurf, 
     const P::Rect dr{x.p0, y.p0, x.p1 - x.p0, y.p1 - y.p0};
     const float tc[4] = {x.s0, y.s0, x.s1, y.s1};
     gcn_pipe_flush_rt(d);
+    d->trace_path = 'S';
     return blit_draw_tc(d, ds, dr, ss, tc, b.filter, true);
 }
 
@@ -3914,6 +4047,7 @@ bool pipe_blit_region_hook_do(FbDev* self, const P::Surface& ds, const P::Surfac
     GcnDev* d = gcn_dev(self);
     if (ds.samples <= 1u && ss.samples <= 1u) return zs_convert_blit(d, ds, ss, b) || col_span_blit(d, ds, ss, b);
     if (!d->ring_ready) return no(d, "no command ring");
+    d->trace_path = 'M';
     if (!P::unscaled(b)) return no(d, "scaled multisampled blit");
     if (ds.samples > 1u && ss.samples > 1u && ds.samples != ss.samples) return no(d, "multisampled blit between sample counts");
     const bool depth = P::fmt_info(ds.fmt).kind == P::kDepth;
@@ -3976,6 +4110,7 @@ bool pipe_blit_hook_do(FbDev* self, const P::Surface& dsurf, const P::Rect& dr,
         if (!hz_decompress(d, ss.mem.vram)) return false;
         hz_drop(d, ds.mem.vram, ds.mem.vram + 1u);
         gcn_pipe_flush_rt(d);
+        d->trace_path = 'W';
         if (gcn_emit_dma_copy(d, d->vram_mc_base + ds.mem.vram, d->vram_mc_base + ss.mem.vram,
                               static_cast<uint32_t>(dl.total))) {
             gcn_emit_cache_sync(d, kCoherDbActionEna | kCoherDbDestBaseEna | kCoherTcActionEna | kCoherTcl1ActionEna);
@@ -3994,6 +4129,7 @@ bool pipe_blit_hook_do(FbDev* self, const P::Surface& dsurf, const P::Rect& dr,
             const uint32_t spitch = (ss.pitch >= ss.width * fi.bytes) ? ss.pitch : (ss.width * fi.bytes);
             if ((row_bytes & 3u) == 0u && ((dr.x * fi.bytes) & 3u) == 0u && ((sr.x * fi.bytes) & 3u) == 0u &&
                 (ds.mem.vram & 3u) == 0u && (ss.mem.vram & 3u) == 0u) {
+                d->trace_path = 'D';
                 if (dr.x == 0u && sr.x == 0u && row_bytes == dpitch && dpitch == spitch) {
                     const uint64_t dmc = d->vram_mc_base + ds.mem.vram + static_cast<uint64_t>(dr.y) * dpitch;
                     const uint64_t smc = d->vram_mc_base + ss.mem.vram + static_cast<uint64_t>(sr.y) * spitch;
@@ -4028,6 +4164,7 @@ bool pipe_blit_hook_do(FbDev* self, const P::Surface& dsurf, const P::Rect& dr,
         bool handled = false;
         const bool ok = zs_blit(d, ds, dr, ss, sr, mirror_x, mirror_y, handled);
         if (handled) {
+            d->trace_path = 'z';
             if (ok && ds.driver_zs) gcn_zs_seen(d, ds.mem.vram, ds.fmt, ds.width, ds.height, ds.pitch);
             return ok;
         }
@@ -4037,6 +4174,7 @@ bool pipe_blit_hook_do(FbDev* self, const P::Surface& dsurf, const P::Rect& dr,
     const char* why = d->ring_ready ? blit_draw_refusal(ds, ss, val) : "no command ring";
     if (!why) {
         gcn_pipe_flush_rt(d);
+        d->trace_path = 'R';
         const bool ok = blit_draw(d, ds, dr, ss, sr, filter, mirror_x, mirror_y);
         if (ok && ds.driver_zs) gcn_zs_seen(d, ds.mem.vram, ds.fmt, ds.width, ds.height, ds.pitch);
         return ok;
@@ -4045,6 +4183,7 @@ bool pipe_blit_hook_do(FbDev* self, const P::Surface& dsurf, const P::Rect& dr,
     if (db_zs || tiled) return no(d, why, val);
     if (mirror_x || mirror_y) return no(d, "mirrored blit");
     pipe_cpu_done(d->base, why, val);
+    d->trace_path = 'C';
     if (d->ring_ready) gcn_wait_idle(self);
     auto* base = reinterpret_cast<uint8_t*>(const_cast<uint32_t*>(d->base.pixels));
     const bool ok = gpu::sw::sw_pipe_blit(base, d->base.vram_bytes, ds, dr, ss, sr, filter);
@@ -4063,24 +4202,30 @@ bool pipe_tex_write_hook(FbDev* self, const P::Texture& tex, uint32_t level, uin
 }
 
 bool pipe_blit_region_hook(FbDev* self, const P::Surface& ds, const P::Surface& ss, const P::Blit& b) {
+    gcn_dev(self)->trace_path = '-';
     const bool ok = pipe_blit_region_hook_do(self, ds, ss, b);
-    const uint32_t v[22] = {static_cast<uint32_t>(ds.mem.vram >> 10), static_cast<uint32_t>(ds.fmt), ds.width, ds.height,
+    const uint32_t v[27] = {static_cast<uint32_t>(ds.mem.vram >> 10), static_cast<uint32_t>(ds.fmt), ds.width, ds.height,
                             ds.samples, static_cast<uint32_t>(ss.mem.vram >> 10), static_cast<uint32_t>(ss.fmt), ss.width,
                             ss.height, ss.samples, static_cast<uint32_t>(b.dst[0]), static_cast<uint32_t>(b.dst[1]),
                             static_cast<uint32_t>(b.dst[2]), static_cast<uint32_t>(b.dst[3]), static_cast<uint32_t>(b.src[0]),
                             static_cast<uint32_t>(b.src[1]), static_cast<uint32_t>(b.src[2]), static_cast<uint32_t>(b.src[3]),
-                            b.clip.x, b.clip.y, b.clip.w << 16 | b.clip.h, b.mask << 4 | static_cast<uint32_t>(b.filter)};
-    gcn_trace_op(gcn_dev(self), "blitr", v, 22u, ok);
+                            b.clip.x, b.clip.y, b.clip.w << 16 | b.clip.h, b.mask << 4 | static_cast<uint32_t>(b.filter),
+                            ds.pitch, ss.pitch, ds.level << 16 | ds.layer, ss.level << 16 | ss.layer,
+                            static_cast<uint32_t>(gcn_dev(self)->trace_path)};
+    gcn_trace_op(gcn_dev(self), "blitr", v, 27u, ok);
     return ok;
 }
 
 bool pipe_blit_hook(FbDev* self, const P::Surface& dsurf, const P::Rect& dr, const P::Surface& ssurf, const P::Rect& sr,
                     abi::PipeFilter filter, bool mirror_x, bool mirror_y) {
+    gcn_dev(self)->trace_path = '-';
     const bool ok = pipe_blit_hook_do(self, dsurf, dr, ssurf, sr, filter, mirror_x, mirror_y);
-    const uint32_t v[14] = {static_cast<uint32_t>(dsurf.mem.vram >> 10), static_cast<uint32_t>(dsurf.fmt), dr.x, dr.y, dr.w, dr.h,
+    const uint32_t v[19] = {static_cast<uint32_t>(dsurf.mem.vram >> 10), static_cast<uint32_t>(dsurf.fmt), dr.x, dr.y, dr.w, dr.h,
                             static_cast<uint32_t>(ssurf.mem.vram >> 10), static_cast<uint32_t>(ssurf.fmt), sr.x, sr.y, sr.w, sr.h,
-                            static_cast<uint32_t>(filter), (mirror_x ? 1u : 0u) | (mirror_y ? 2u : 0u)};
-    gcn_trace_op(gcn_dev(self), "blit", v, 14u, ok);
+                            static_cast<uint32_t>(filter), (mirror_x ? 1u : 0u) | (mirror_y ? 2u : 0u), dsurf.pitch, ssurf.pitch,
+                            dsurf.level << 16 | dsurf.layer, ssurf.level << 16 | ssurf.layer,
+                            static_cast<uint32_t>(gcn_dev(self)->trace_path)};
+    gcn_trace_op(gcn_dev(self), "blit", v, 19u, ok);
     return ok;
 }
 
@@ -4637,8 +4782,9 @@ bool emit_fence(GcnDev* d, const GcnQSlot& s) {
     return true;
 }
 
-P::Query* query_create_hook(FbDev* self, abi::PipeQueryType type) {
+P::Query* query_create_hook(FbDev* self, abi::PipeQueryType type, uint32_t stream) {
     using T = abi::PipeQueryType;
+    if (stream) return no(gcn_dev(self), "query of a vertex stream"), nullptr;
     if (type != T::kSamplesPassed && type != T::kFence && type != T::kPrimsGenerated && type != T::kPrimsWritten)
         return no(gcn_dev(self), "query type", pipe_ev(type)), nullptr;
     GcnQuery* q = gpu::make<GcnQuery>();
@@ -4721,7 +4867,7 @@ QueryState query_result_hook(FbDev* self, P::Query* hq, bool wait, uint64_t& val
 } // namespace
 
 // Debug settings of /dev/fb0/ctl "set <key> <value>": scratch_waves (cap, 0 = computed), scratch_even, sync, tex_2d,
-// tex_nobc, cpu_flip, novsync, upload_gpu, ring_write, fast_clear, hiz, trace
+// tex_nobc, cpu_flip, novsync, upload_gpu, ring_write, fast_clear, hiz, dma_clear, trace
 bool hw_set_hook(FbDev* self, const char* key, size_t len, uint32_t v) {
     GcnDev* d = gcn_dev(self);
     auto is = [&](const char* k) {
@@ -4744,8 +4890,9 @@ bool hw_set_hook(FbDev* self, const char* key, size_t len, uint32_t v) {
         return d->fast_clear = v != 0u, ok;
     }
     if (is("hiz")) return d->hiz = v != 0u, true; // for depth BOs sized afterwards
+    if (is("dma_clear")) return d->dma_clear = v != 0u, true;
     if (is("trace")) {
-        d->dbg_trace = v != 0u, d->trace_next = 0u, d->trace_parsed = d->ring_wptr, d->trace_ops.clear(), d->trace_vb.clear();
+        d->dbg_trace = v != 0u, d->trace_copies = v == 2u, d->trace_next = 0u, d->trace_parsed = d->ring_wptr, d->trace_ops.clear(), d->trace_vb.clear();
         return true;
     }
     return false;
