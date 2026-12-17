@@ -2150,7 +2150,7 @@ void glsl_init_image(uint32_t image, bool zs, uint32_t alpha); // initial conten
 // Sets the components in mask of a colour target to those of (0, 0, 0, 1) within the rectangle r
 void glsl_fill_components(const GlImagePlace& at, abi::PipeFmt fmt, const uint32_t r[4], uint32_t mask);
 // Rows of stored texels that reach the client without pixel transfer operations or conversion of each component
-enum class PxRow : uint8_t { kNone, kBytes, kFloats, kHalves, kHalfFloats }; // kHalfFloats: stored halves to GL_FLOAT
+enum class PxRow : uint8_t { kNone, kBytes, kRed, kFloats, kHalves, kHalfFloats }; // kRed: the bytes of red, or red and green; kHalfFloats: stored halves to GL_FLOAT
 PxRow px_row_kind(abi::PipeFmt fmt, GLenum base, GLenum format, GLenum type);
 void px_row(PxRow kind, uint8_t* d, const uint32_t* s, uint32_t n, GLenum format, bool has_alpha);
 void glsl_clear_color(uint32_t i, const uint32_t v[4]); // draw buffer i to values of its type, float unless integer

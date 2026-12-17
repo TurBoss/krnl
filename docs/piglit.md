@@ -146,3 +146,5 @@ Skipped on every driver, the hardware does not matter:
   register (14).
 - `GL_EXT_texture_buffer_object` (2).
 - `GL_3DFX_texture_compression_FXT1` (1), where the sampler knows the format, as on Intel.
+- 4097 components of fragment uniforms (1): we offer 4087. An element of a scalar array takes a vec4 of the constant buffer, whose
+  4096 vec4s of 64 KiB also hold the clip planes and the alpha reference.

@@ -6769,6 +6769,8 @@ PxRow glint::px_row_kind(abi::PipeFmt fmt, GLenum base, GLenum format, GLenum ty
     if (raw_fmt(fmt) == kColorFmt && type == GL_UNSIGNED_BYTE && (base == GL_RGBA || base == GL_RGB) &&
         (format == GL_RGBA || format == GL_BGRA || format == GL_RGB || format == GL_BGR))
         return PxRow::kBytes;
+    const bool red = base == GL_RED || base == GL_RG || base == GL_RGB || base == GL_RGBA;
+    if (raw_fmt(fmt) == kColorFmt && type == GL_UNSIGNED_BYTE && red && (format == GL_RED || (format == GL_RG && base != GL_RED))) return PxRow::kRed;
     if (base != GL_RGBA || format != GL_RGBA) return PxRow::kNone;
     if (fmt == abi::PipeFmt::kR32G32B32A32Float) return type == GL_FLOAT ? PxRow::kFloats : PxRow::kNone;
     if (fmt != abi::PipeFmt::kR16G16B16A16Float) return PxRow::kNone;
@@ -6776,6 +6778,13 @@ PxRow glint::px_row_kind(abi::PipeFmt fmt, GLenum base, GLenum format, GLenum ty
 }
 
 void glint::px_row(PxRow kind, uint8_t* d, const uint32_t* s, uint32_t n, GLenum format, bool has_alpha) {
+    if (kind == PxRow::kRed) {
+        if (format == GL_RED)
+            for (uint32_t i = 0; i < n; ++i) d[i] = static_cast<uint8_t>(s[i] >> 16);
+        else
+            for (size_t i = 0; i < n; ++i) d[2 * i] = static_cast<uint8_t>(s[i] >> 16), d[2 * i + 1] = static_cast<uint8_t>(s[i] >> 8);
+        return;
+    }
     if (kind == PxRow::kFloats) return void(__builtin_memcpy(d, s, size_t{n} * 16u));
     if (kind == PxRow::kHalves || kind == PxRow::kHalfFloats) {
         for (size_t i = 0; i < size_t{n} * 4u; ++i) { // client rows may be unaligned
