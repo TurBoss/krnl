@@ -453,7 +453,47 @@ depth and 279 µs on linear colour.
   beside them.
 
 To read on both machines before step 2, without changing anything: the three swizzle registers, the sizes of the memory
-channels (`MAD_DIMM_C0` and `C1`), the fences the firmware left.
+channels (`MAD_DIMM_C0` and `C1`), the fences the firmware left. gpu-srv logs them at its start, in lines with "tiling:".
+
+Read on the Surface Pro 3, by the second gpu-srv after the boot: `TILECTL` 0, `ARB_MODE` 0, `DISP_ARB_CTL` 0x16661056 (bit 13
+is clear), both channels 0x7a0010, no valid fence. So GPU and display agree there: no swizzling, although both memory
+channels have the same size. Our driver writes none of these registers on Haswell, so they should still be the firmware's; that
+the reset of the engines by the first gpu-srv changed them is not ruled out. On the Air: not read yet.
+
+### Before the layout work
+
+`glbench` of commit c87f0d11 on the Surface Pro 3 (HD 5000, 2160x1440), gpu-srv 7b491ed7, kernel ada2b6fe. Two runs, 0 wrong
+pictures in both. The GPU ran at 750 to 850 MHz in the first part of the plain run. Times in µs; with layers and samples
+for one layer of the whole window, 3.1 million pixels.
+
+| Test | Plain run | `raster` run |
+|---|---|---|
+| clear colour 0 | 886 | 876 |
+| clear colour 0.4 | 873 | 828 |
+| clear depth | 1100 | 1070 |
+| clear stencil | 248 | 240 |
+| clear depth and stencil | 1359 | 1295 |
+| sample 1:1 along rows, texture 4096x4096 | 2183 | 2123 |
+| sample 1:1 along columns | 3845 | 3775 |
+| sample magnified, linear | 2101 | 2024 |
+| sample minified, trilinear | 3104 | 3221 |
+| 16 layers, front to back | 834 | 852 |
+| 16 layers, back to front | 2550 | 2555 |
+| 4 samples, 16 layers | 10548 | 10462 |
+| 4 samples, resolve | 3874 | 3868 |
+| 8 samples | not supported | not supported |
+| frame: clear, 16 layers back to front, swap without vsync | 47824 | 46378 |
+
+- Along columns the linear texture takes 1.8 times as long as along rows. This is what step 1 should remove.
+- The 16 layers of a frame alone take 41 ms, the clears of colour and stencil 1 ms. That leaves 4 to 6 ms for the swap with
+  its copy from tiles to linear, the part that step 2 can save. Calculated from the other rows, not measured.
+- 8 samples: the framebuffer was refused. Colour and depth would need 190 MiB of the 255 MiB pool; whether that is the
+  reason was not checked.
+
+Some tests of plain `glbench`, 1024x768: clear colour 207, clear depth 287, 16 layers of `quad` 181, `blended` 364 and `depth`
+170 for each, `update 16x16 + draw` 27, `update 256x256 + draw` 164.
+
+The Air has no numbers yet.
 
 ## Testing without a reboot
 
