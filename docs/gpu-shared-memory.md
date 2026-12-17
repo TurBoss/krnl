@@ -2,8 +2,8 @@
 
 Status: decided as the direction of the project (2026-12-17): avoid expensive copies and double shadow copies wherever possible,
 in the long run zero copy, with DMA straight from and to the pages of programs, which the GPU reaches through its page tables. It
-applies to all GPU drivers, old and new. Steps 0 and 1 are done. Step 2 is built in gpu-srv, libvk, intel-gen6, intel-xe (not tested on the
-hardware yet) and the software pipe.
+applies to all GPU drivers, old and new. Steps 0 and 1 are done. Step 2 is built in gpu-srv, libvk, intel-gen6 and the
+software pipe; intel-xe has it on the branch xe-shm, not tested on the hardware yet.
 "To check" marks what has not been verified in our code, in Linux or on hardware.
 
 ## Today
@@ -121,7 +121,7 @@ of the client. The order of the first and the last does not matter.
 **Limits.** Both end in `kErrNoMem`, and gpu-srv checks both before it creates the object.
 - All clients: `sys_limit`, half of the RAM, is one budget for shared buffers and `hw_sys_take` together. `sys_used` is the only count
   of it. gpu-srv adds the shared buffers, the driver what `hw_sys_take` holds, its own uses included, and both compare with it.
-- amd-gcn counts in a `sys_bytes` of its own today. It changes to `sys_used` in the commit that adds its
+- amd-gcn and intel-xe count in a `sys_bytes` of their own today. Each changes to `sys_used` in the commit that adds its
   `hw_sys_map`; before that the driver has no shared buffers that could be missing in its count.
 - A driver whose page table reaches less than that sets `sys_reach`, and `sys_limit` is at most this. On intel-gen6 it is three
   quarters of the global GTT behind the aperture; the rest is for the driver.
@@ -209,6 +209,18 @@ fill and check the data in the same way, so this shows the order of magnitude, n
 | 1 MiB | 1929 | 273 | 362 |
 | 4 MiB | 7846 | 1155 | 1423 |
 | 16 MiB | 28478 | 5201 | 5508 |
+
+**libvk with shared buffers**, same machine and kernel, `xferbench vk -t 250` with the programs and gpu-srv of b5267f96. Median in us, in
+brackets the values of the first table:
+
+| Path | 4 KiB | 64 KiB | 1 MiB | 16 MiB | 64 MiB |
+|---|---|---|---|---|---|
+| Mapped memory, 4 KiB changed | 27 (53) | 28 (68) | 25 (280) | 27 (4079) | 26 (13535) |
+| Mapped memory, all written | 25 (53) | 32 (139) | 306 (1689) | 6470 (31830) | 26763 (132072) |
+| Staging buffer to image | 26 (46) | 36 (128) | 307 (1823) | 6593 (32032) | 26812 (132342) |
+| Read back | 25 (40) | 36 (97) | 378 (1379) | 6566 (24159) | 26129 (95631) |
+
+- 64 copies of 4 KiB by the CPU alone took 6 us at the start and at the end, so the clock did not drop.
 
 - The CPU and the GPU share a limit for heat. Under load for minutes the clock drops, so a series needs pauses, and the speed of the CPU
   with it. `/dev/cpupower` shows the clock.
