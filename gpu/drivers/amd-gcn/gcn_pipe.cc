@@ -866,6 +866,25 @@ P::Blend cb_blend(const P::Blend& b) {
     if (min_max(o.eq_a)) o.src_a = o.dst_a = abi::PipeBlendFactor::kOne;
     return o;
 }
+// Logic ops (ROP3, the same for all targets) act on UNORM and integer targets and replace their blending; GL
+// ignores them on the others, which the CB cannot do in the same draw (logic_mixed)
+bool logic_target(const P::Surface& s) {
+    const CbFmtDesc cf = map_cb_fmt(s.fmt);
+    return cf.num_type == kCbNumUnorm || cf.num_type == kCbNumUint || cf.num_type == kCbNumSint;
+}
+uint32_t logic_rop3(const P::State& st, bool* mixed = nullptr) {
+    if (mixed) *mixed = false;
+    if (!st.ncolor || !st.blend[0].logic || st.blend[0].logic_op == abi::PipeLogicOp::kCopy) return 0xCCu;
+    bool on = false, off = false;
+    for (uint32_t i = 0u; i < st.ncolor && i < P::kMaxTargets; ++i)
+        if (st.color[i].valid()) (logic_target(st.color[i]) ? on : off) = true;
+    if (mixed) *mixed = on && off;
+    if (!on) return 0xCCu;
+    // GL order to the truth table of (source, destination), radeonsi's ROP3 = func | func << 4
+    static constexpr uint8_t kFunc[16] = {0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
+    const uint32_t f = kFunc[static_cast<uint32_t>(st.blend[0].logic_op) & 15u];
+    return f | f << 4;
+}
 // Target 0 blends with the second colour (MRT1, CB_BLEND1_CONTROL ENABLE only, as radeonsi)
 bool dual_src(const P::State& st) {
     return st.ncolor && st.color[0].valid() && !P::fmt_is_integer(st.color[0].fmt) && cb_blend(st.blend[0]).dual_source();
@@ -1498,6 +1517,9 @@ bool pipe_draw_supported_hook(FbDev* self, const P::State& st, const P::Draw& dr
     if (st.zs.valid() && (st.zs.layers > 1u || st.zs.samples > 1u) && !zs_layered_ok(d, st.zs))
         return no(d, "layered depth target layout");
     if (const char* why = samples_refusal(d, st)) return no(d, why);
+    bool logic_mixed = false;
+    (void)logic_rop3(st, &logic_mixed);
+    if (logic_mixed) return no(d, "logic op with targets it does not apply to");
     if (st.so.nbuf) { // VGT writes points, lines and triangles; strips decompose, the others are not captured
         if (!st.gs && (dr.prim == abi::PipePrim::kLineLoop || dr.prim >= abi::PipePrim::kQuads))
             return no(d, "stream output primitive", pipe_ev(dr.prim));
@@ -2368,6 +2390,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     bool dst_linear = false;
     uint32_t shader_mask = 0u;
     const bool dual = dual_src(st) && fs->dual_src;
+    const uint32_t rop3 = logic_rop3(st);
     for (uint32_t i = 0u; i < kPipeMaxTargets; ++i) {
         const uint32_t cb_reg = kCtxCbColor0Base + i * kCtxCbColorStride;
         if (i < st.ncolor && st.color[i].valid()) {
@@ -2441,7 +2464,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
 
             const P::Blend bl = cb_blend(st.blend[i]);
             uint32_t bctl = 0u;
-            if (bl.enable && !cb_int) {
+            if (bl.enable && !cb_int && rop3 == 0xCCu) {
                 bctl = map_blend_factor(bl.src_rgb) |
                        (map_blend_eq(bl.eq_rgb) << 5) |
                        (map_blend_factor(bl.dst_rgb) << 8) |
@@ -2479,7 +2502,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     const bool rbplus = d->device_id == 0x98E4u;
     // MODE: CB_NORMAL, or CB_ELIMINATE_FAST_CLEAR for the eliminate pass
     pm4_set_context_reg(emit, kCtxCbColorControl,
-                        (d->cb_eliminate ? 2u : 1u) << 4 | (0xCCu << 16) | (rbplus && dual ? 1u : 0u));
+                        (d->cb_eliminate ? 2u : 1u) << 4 | (rop3 << 16) | (rbplus && dual ? 1u : 0u));
     if (rbplus && dual) pm4_set_context_reg(emit, kCtxSxMrt0BlendOpt, 0u), pm4_set_context_reg(emit, kCtxSxMrt0BlendOpt + 4u, 0u);
 
     // 5. Depth & Stencil Buffer (DB_Z_INFO + DB_STENCIL_INFO + DB_DEPTH_CONTROL)

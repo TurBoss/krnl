@@ -521,6 +521,13 @@ verified.
 - **CB_COLOR_INFO:**
   - BLEND_CLAMP for normalized formats; BLEND_BYPASS (and no blending) for integer formats.
   - ROUND_MODE truncates everything except normalized formats.
+- **Logic ops:** CB_COLOR_CONTROL ROP3 is the GL op's truth table, radeonsi's func | func << 4. It
+  acts on UNORM and integer targets and turns their blending off. Float, SNORM and sRGB targets
+  ignore it (GL), and the draw keeps ROP3 COPY. Draws with targets of both kinds are refused, since
+  ROP3 holds for all targets.
+- **Exports:** an export reads its VGPRs after it issues. Writes to them wait for expcnt(0) first,
+  as do labels and branches while exports are outstanding; the same applies to the data VGPRs of
+  SI buffer stores.
 - **Export formats:** each target's SPI_SHADER_COL_FORMAT is chosen to carry all the components the
   CB stores and blends, including alpha (the blend-with-alpha choice of ac_choose_spi_color_formats):
   - FP16_ABGR, or UINT16 / SINT16_ABGR, for components of up to 16 bits;
