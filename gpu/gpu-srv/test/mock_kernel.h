@@ -32,6 +32,8 @@ struct Kernel {
     std::deque<Request*> queue;
     std::map<uint32_t, Request*> open; // received, not answered
     std::map<uint32_t, std::vector<uint8_t>> shm;
+    std::map<uint32_t, uint32_t> granted; // objects of the server: the client that may map them
+    uint32_t next_shm = 5000;
     std::map<std::string, uint32_t> endpoints;
     uint32_t next_req = 1;
     std::string log;            // /dev/cons
@@ -80,6 +82,17 @@ struct Kernel {
             if (s.aux[1]) *reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(s.aux[1])) = it->second.size();
             return 0;
         }
+        case abi::OpCode::kShmCreate:
+            shm[next_shm].resize((size_t{s.len} + 4095) & ~size_t{4095}), granted[next_shm] = s.handle;
+            return static_cast<int32_t>(next_shm++);
+        case abi::OpCode::kShmUnmap: return granted.erase(s.handle) ? shm.erase(s.handle), 0 : 0;
+        case abi::OpCode::kDmaAlloc: { // pages at the addresses of the host
+            const auto it = shm.find(s.handle);
+            if (it == shm.end() || s.op_flags != abi::kDmaShmPages || s.len > it->second.size()) return abi::kErrInval;
+            for (uint32_t i = 0; i < s.len / 4096; ++i)
+                reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(s.aux[0]))[i] = reinterpret_cast<uintptr_t>(it->second.data()) + i * 4096;
+            return 0;
+        }
         case abi::OpCode::kMap: {
             const size_t n = (size_t{s.len} + 4095) & ~size_t{4095};
             void* p = aligned_alloc(4096, n);
@@ -94,13 +107,13 @@ struct Kernel {
         }
     }
 
-    // A client's blocking request on /dev/dri/card0 with the payload at the start of its object
-    void post(Request& r, uint32_t pid, abi::OpCode op, uint32_t shm_id, uint32_t len) {
+    // A client's blocking request with the payload at the start of its object
+    void post(Request& r, uint32_t pid, abi::OpCode op, uint32_t shm_id, uint32_t len, const char* file = "/dev/dri/card0", uint64_t offset = 0) {
         std::unique_lock<std::mutex> lock(m);
-        wake.wait(lock, [&] { return endpoints.count("/dev/dri/card0"); });
+        wake.wait(lock, [&] { return endpoints.count(file); });
         r = {};
         r.msg.client_id = pid, r.msg.op = static_cast<uint32_t>(op), r.msg.len = len, r.msg.shm_id = shm_id;
-        r.msg.reserved = endpoints["/dev/dri/card0"];
+        r.msg.reserved = endpoints[file], r.msg.file_offset = offset;
         queue.push_back(&r);
         wake.notify_all();
     }

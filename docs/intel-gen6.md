@@ -92,6 +92,40 @@ Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt
 - Y tiles are copied by the render engine. The blitter can do it after a switch (`BCS_SWCTRL`, 1 to 16 bytes per texel
   were correct), but the two engines wait for each other: glgears at 2160x1440 fell from 126 to 55 frames per second.
 
+## X-tiled windows (`tiles.cc`)
+
+Buffers with the hints target and scanout in a format of the plane (BGRA8, also sRGB) get X tiles from `color_layout`, 512 bytes x
+8 rows each. Other buffers stay linear for now. They are drawn to, sampled and copied as they are, without a copy in Y tiles.
+`tile_scanout` starts on for Haswell and off for Sandy Bridge, where `tiletest` did not run yet. The firmware's framebuffer
+stays linear. The first buffer with `kGemFlagScanout` is placed there; while a program holds it, windows have two tiled buffers.
+`tiled=` in the status counts the buffers in tiles.
+
+Surface Pro 3, glgears at 2160x1440 with both buffers linear and in tiles: 194 and 330 frames per second, 60.0 each with vsync.
+
+Surface Pro 3, `glbench raster` with `tile_scanout` 0 and 1, in us: clear colour 968 and 716, large texture along rows 2161 and 1711,
+along columns 5290 and 3649, magnified 2065 and 828, trilinear 3317 and 2712, 16 layers back to front 2562 and 2455, frame with swap
+46394 and 41878. One run each, the clock of the CPU was not noted. Depth, stencil and 4 samples did not change.
+
+- `color_show` writes pitch, offset and `DSPCNTR` only if they change, then `DSPSURF`, which takes up all of them at the next
+  vertical blank. `hw_set_scanout`, a mode change and the stop of gpu-srv go back to linear rows in the same way.
+- An instance that was killed may leave tiles on the screen. `display_take` finds them by their address, which is not that of the
+  firmware's framebuffer, and makes the plane linear before any memory is given back. Tiles at that
+  address are the firmware's if a fence shows them as rows (Apple), else they are left from half a flip.
+- A gpu-srv from before X tiles stops on such a plane (`the plane shows a tiled surface`) and goes on with `boot-fb`, so the screen
+  cannot be read. Load the present one over rshd: `echo load gpu-srv <file> > /proc/svc`. Tried on the Surface.
+- `color_2d`: the blitter fills, copies (linear to tiles and back, too) and draws text in X tiles, with the pitch in dwords.
+  Pixels of 64 and 128 bits are copied as several, fills of them are refused.
+- `color_cpu_begin` waits for the GPU and returns the aperture behind a fence register, 16 on Gen6 and 32 on Gen7.5. The least
+  recently used one is taken, freeing the buffer gives its register back. All are cleared at the start.
+- The self-test of the blitter runs again in X tiles, with the CPU behind a fence. If both do not see the same tiles, or if
+  the GPU swizzles address bits in another way than the display (`tiling:` in the log), all buffers stay linear.
+- `plane_tiled`, `plane_stride` and `plane_offset` (in the pool) in `/dev/fb0/ctl` are read from the registers of the plane.
+- `set crc 1` has the pipe calculate a checksum of each frame of the plane (`set crc 2`: behind cursor and colour conversion), until
+  `set crc 0`. Each read of the status then waits for the end of a frame and shows `crc_frame` and `crc`. Haswell has one sum,
+  Sandy Bridge three, which were not tried yet. `set plane_tiled 0` shows tiles as rows, to prove that the sum sees it.
+- `tiletest [flips]` compares a tiled buffer with a linear one after the same commands, read through a fence and through a copy by the
+  GPU, then the registers of the plane and the checksums after each flip. `tiletest hold` shows tiles for a minute.
+
 ## Display (`display.cc`)
 
 Sandy Bridge validates a single active XRGB8888 primary plane on pipe A or B against the firmware
@@ -106,7 +140,7 @@ per command. Larger payloads corrupted terminal text on HD 3000. Wider rows use 
 - The cursor of pipe B has its registers at `0x700c0`, not a pipe further. There is no `CUR_FBC_CTL`, and i915 switches
   trickle feed off for it. The watermark field has 5 bits (i915 sets 6 for 64 pixels, the driver 16).
 - A start finds the cursor and the surface of an instance that was killed, and puts the firmware's framebuffer back.
-- Flips and cursor have run only against simulated registers so far, not on the MacBook Air.
+- Flips and cursor work on the MacBook Air: 60 frames per second over 900 flips, `glsuite --present`, the cursor looked right.
 
 ### Haswell
 
@@ -287,6 +321,215 @@ The failures, from the logs of that run unless stated:
 
 Haswell passes 140 tests that are skipped here. 54 ask for `GL_ARB_texture_cube_map_array`, 80 for 6 or 8 samples, and
 `blit-mismatched-samples` for more than one sample count. 5 print no reason, by name they want 8 samples.
+
+## Native layouts (design, not built)
+
+The rule is in coding-style.md, "GPU Data Paths". The shared part (`intel-common`: surfaces only in the native layout, no
+`render_shadow.cc`) belongs to the intel-xe work. This section says what Gen6 and Gen7.5 need from it, in its four steps.
+
+Sources: [P] Sandy Bridge PRM, [M] Mesa 27 (`isl`, `blorp`, `crocus`), [L] Linux i915, [C] our code. Nothing here was tried on
+hardware. "To check" marks what no source settles.
+
+### Today [C]
+
+| Surface | Linear original | Second copy |
+|---|---|---|
+| texture, one level | sampled linear | none, or the tiled target it was drawn in |
+| texture with levels, layers, cube, 3D | filled by uploads | Intel level layout, but **linear**; all levels are copied again after any write |
+| colour target above 128x128 texels | page flips, CPU, copies | Y tiles after a full clear, until the first write back |
+| depth, stencil | gpu-srv allocates it | Y tiles, W tiles for the stencil of Haswell |
+| multisampled | none | none: in the driver's layout already (`pipe_tex_size`) |
+
+So no texture is tiled today unless it was a target. A window that flips is copied from Y tiles to linear once a frame. A
+target that is written back stays linear until the next full clear.
+
+What still needs linear rows: buffers and buffer textures, storage images (raw buffers, see below), 1D textures (one row gains
+nothing), the rows of uploads and reads, and the firmware's framebuffer for text and panics.
+
+### Step 1: sampled textures
+
+- Y tiles for everything the sampler reads, with the layout of `tex_layout()`, which is right for both generations. Only the
+  pitch (128 bytes) and the size (32 rows) are rounded up to whole tiles.
+- The base of a surface is a page. Levels and layers are named by number in the surface state (as `layer_of()` does), no
+  longer by an address inside the surface: that only works for linear ones.
+- Uploads: staging rows in cached GTT pages, then a copy draw into the tiles (`rect_copies()`). The blitter copies Y tiles
+  only after a switch that makes the engines wait for each other (see Blitter). It copies X tiles without one [L].
+- Storage images of both generations are raw buffers (`HwCaps::raw_images`), the program calculates the address. In tiles it
+  has to calculate the tile address, too. Until then a texture that is bound as an image is the one case for a linear layout.
+  With the usage hint `kTexUseStorage` it starts linear. As that is only a hint, the conversion hook below
+  stays necessary.
+
+### Step 2: colour targets
+
+| | Gen6 | Gen7.5 |
+|---|---|---|
+| up to 64 bits a pixel | Y tiles | Y tiles |
+| 128 bits a pixel | X tiles or linear only [P, M] | Y tiles |
+| `VALIGN_4` | depth, 4 samples; we use it for layered targets, too | all targets in Y tiles [M] |
+| fast clear | none: no MCS before Gen7 [M] | see step 4 |
+
+- `max_tiled_bytes` (8 on Gen6) becomes "which tiling for this format": RGBA32F targets go into X tiles, not linear.
+- Scanout takes X tiles or linear, never Y [M, L]. Window buffers are therefore X-tiled on both, see "Scanout".
+
+### Step 3: depth with separate stencil
+
+| | Gen6 | Gen7.5 |
+|---|---|---|
+| packed depth and stencil | possible, but without HiZ [P] | not possible |
+| separate stencil | only together with HiZ, both bits have to be equal [P] | independent |
+| tiling of stencil | W | W |
+| levels of stencil and HiZ | hardware knows level 0 only [P] | as for depth |
+| sampler reads W tiles | no | no |
+
+So on Gen6 steps 3 and 4 are one step. Haswell has step 3 already, in `create_tiled()`.
+
+- Placement on Gen6 [M]: one image per level, each starting at a tile. Level 1 is below level 0, the others follow to its
+  right. The driver gives the hardware the address of the level. Width and height stay those of level 0, so the layers of each
+  level are `align(height of level 0, 2)` rows apart in stencil and `ceil(height / 8) * 4` rows in HiZ (`HZ_Height` in [P]).
+  Depth itself keeps the normal level layout. This replaces the sentence above that neither has a layout for array layers.
+- The PRM contradicts itself: volume 2 part 1, 7.5.4.1 names Y tiles for separate stencil, volume 1 part 2, 4.5.2.1 W tiles.
+  Mesa uses W tiles. To check first, by reading a drawn stencil buffer back.
+- Haswell keeps its layout: rows between layers for 8 row alignment, level named by number.
+- Reading the stencil in shaders: crocus copies it into an `R8_UINT` texture before it is sampled (Gen7) [M]. We take the same
+  way on both generations, only for textures that are really sampled as stencil, and again only after the stencil was written.
+  Haswell gets stencil views by this, Gen6 keeps those it has. The copy uses the W swizzle of `tile_swizzle()`. Reading W
+  tiles in the shader without a copy is the alternative; it costs a program variant and has no wrap modes or levels.
+- `pipe_tex_read`/`pipe_tex_write` have to join and split packed texels: Z24 and S8 lie in two surfaces.
+
+### Step 4: HiZ, fast clear, MCS
+
+HiZ takes 16 bytes for 8x4 samples, an eighth of 32-bit depth [P, M]. Operations are a rectangle with a bit in `3DSTATE_WM`:
+
+| Operation | When | Cost |
+|---|---|---|
+| clear | full depth clear | writes HiZ only |
+| depth resolve | before anything else reads depth: sampler, copies, CPU | a pass over the surface |
+| HiZ resolve | after depth was written other than by drawing | a pass over the surface |
+
+- State per level and layer: clear, compressed with clear, compressed, resolved, HiZ invalid. A shadow map costs one depth
+  resolve per use after drawing. The sampler reads the tiles in place, without today's copy.
+- One clear value per surface. Another value needs a resolve of all levels and layers that still use the old one.
+- Rectangles cover whole 8x4 blocks. Level 0 can be rounded up. Further levels: crocus uses HiZ there on Haswell only if their
+  size is a multiple of 8x4, on Gen6 always. We start with the rule of Haswell on both.
+- Gen6: no fast clear of D16 when the width is not a multiple of 16, and a valid clear value in `3DSTATE_CLEAR_PARAMS` before
+  the first use [P].
+- The PRM forbids HiZ while `3DSTATE_SF` antialiases lines, from Sandy Bridge on. Our smooth lines use that bit. On Gen6 a
+  separate stencil needs HiZ, so it cannot just be turned off for them. crocus sets the bit and has no check for this. To
+  check on the Air; if it matters, such lines need their coverage from the fragment program, which we do not have yet.
+- Flushes around each operation differ: Gen6 wants a write cache flush before, then a depth stall and a depth flush after it.
+  On Haswell flush and stall must be two commands, together they lock up the engine [M].
+
+Colour on Gen7.5 only:
+
+- Fast clear of single-sampled targets: 1 bit for 8x4 pixels of 32 bits in Y tiles, 16x2 in X tiles. Only 2D with one level
+  and one layer, tiled, 32 bits a pixel and more [M].
+- The clear colour has one bit per channel, 0 or 1, no integer formats. Other colours are cleared as today.
+- Neither the sampler nor the display understands it, so a resolve comes before both. A window that is cleared and then
+  covered by drawing has few blocks left to resolve, but the pass still runs.
+- MCS for 4 and 8 samples: 8 and 32 bits a pixel. It must be cleared before the first draw. The sampler can use it, but our
+  fetch has to read the MCS texel first (`ld_mcs`), as intel-xe will need, too.
+
+### Scanout
+
+- Both planes show X tiles (`DSPCNTR` bit 10), 4 KiB aligned, 512 byte pitch, at most 32 KiB and on Gen6 4096 pixels [L]. The
+  offset of Gen6 moves from `DSPLINOFF` to `DSPTILEOFF`. Flips stay a write of `DSPSURF`. All buffers of a chain have to have
+  the same tiling; a change of `DSPCNTR` takes effect with the same `DSPSURF` write (to check on the Air).
+- The CPU sees such a buffer linear through a fence register. There are 16 on Gen6 and 32 on Gen7.5, for X and Y, not W, with
+  a pitch in multiples of 128 bytes, and only in the aperture [L]. So fences are for plain colour buffers alone
+  (gpu-3d-interface.md). All other CPU access goes through staging. Memory outside the aperture (`system_copies`) cannot be
+  drawn by the CPU.
+- The framebuffer for text can stay linear at first. Later it gets a fence, as Apple's firmware does it.
+- **Address swizzling**: with two equal memory channels Linux lets GPU and display XOR address bits into bit 6 of tiled
+  surfaces, 9 and 10 for X tiles, 9 for Y tiles (`TILECTL` 0x101000, `ARB_MODE` 0x4030, `DISP_ARB_CTL` 0x45000 bit 13). The
+  driver does not set these, it uses what the firmware left. As long as all three agree, nobody notices. Before X tiles are
+  shown they have to be read and set together. CPU access without a fence has to do the XOR itself, a reason not to do it at
+  all.
+
+### What the shared part has to offer
+
+For intel-xe to agree to:
+
+1. Tiling per surface instead of `tiled_y`: linear, X, Y, W, chosen by a hook of the generation from format, use and samples.
+2. Layout per aspect, also a hook: address, pitch, rows between layers and tile offset for (aspect, level, layer), with the
+   aspects colour, depth, stencil, HiZ, MCS. A formula with one level layout for all aspects does not fit Gen6.
+3. Aspects bind separately, with "stencil needs HiZ" as a property of the generation.
+4. State per level and layer with one function "prepare for this use" (draw, sample, copy, CPU, display), which calls
+   `resolve` hooks. Generations without HiZ or MCS leave them empty.
+5. A copy for reading of one aspect (stencil as R8), updated when it is used.
+6. Conversion of a texture to another layout when it is first bound as a raw image.
+7. Staging for uploads and reads behind `pipe_tex_write`/`pipe_tex_read`, with a place for the shared buffers of
+   gpu-shared-memory.md as the source.
+
+For gpu-srv: colour BOs of windows have no layout hook today, only depth has one (`pipe_zs_size`), and the software paths for
+text and 2D write linear rows. They need a tiling that the driver chooses, and the driver has to provide the CPU view.
+
+### Order, gain and switches
+
+Each step gets a setting in `/dev/fb0/ctl` that returns to the simple path for new surfaces, to compare on one boot. No gain
+has been measured on these chips. The one number we have is from DG1 (commit 71257773): the same fill takes 101 µs on Y-tiled
+depth and 279 µs on linear colour.
+
+| Order | Step | What should get faster | Measured with | Switch |
+|---|---|---|---|---|
+| 1 | textures in Y tiles | sampling; no second copy in memory; more work for small uploads | Quake; glbench `sample ...`, `update ... + draw` | `tile_tex` |
+| 2 | X-tiled windows and flips | the copy per frame goes: 4 MB at 1366x768, 12 MB at 2160x1440 | glgears, Quake, `glsuite --present` | `tile_scanout` |
+| 3 | colour targets always tiled | targets without a full clear, or after a write back | glbench `quad`, `blended`, 16 layers | `tile_rt` |
+| 4 | separate stencil and HiZ | depth clears, hidden pixels, shadow maps without a copy | glbench `clear depth, window`, `16 layers, ...`; Quake | `hiz` |
+| 5 | fast colour clear on Haswell | clears to 0 and 1; may lose by the resolve before each flip | glbench `clear colour ..., window`, `frame`; glgears | `fast_clear` |
+| 6 | MCS on Haswell | multisampled drawing | glbench `4 samples`, `8 samples` | `mcs` |
+
+- `glbench raster` runs the tests for these steps at window size: full clears, sampling along rows and columns, magnified and
+  minified, 16 layers front to back and back to front, 4 and 8 samples, and frames with swap. It reads each picture back and
+  reports wrong ones, so that no time comes from work that was skipped. `glbench` runs all tests.
+- On Gen6 a Z24S8 window gains nothing from step 4 until the stencil is separate. libGL always takes Z24S8, so nearly all
+  programs wait for it.
+- X-tiled windows are second because they do not depend on the shared part as much as the rest: the display, gpu-srv and the
+  choice of tiling.
+- Risk: step 4 is the most likely one to lock up the engine, by its flush rules. It needs the Air and the Surface and somebody
+  beside them.
+
+To read on both machines before step 2, without changing anything: the three swizzle registers, the sizes of the memory
+channels (`MAD_DIMM_C0` and `C1`), the fences the firmware left. gpu-srv logs them at its start, in lines with "tiling:".
+
+Read on the Surface Pro 3, by the second gpu-srv after the boot: `TILECTL` 0, `ARB_MODE` 0, `DISP_ARB_CTL` 0x16661056 (bit 13
+is clear), both channels 0x7a0010, no valid fence. So GPU and display agree there: no swizzling, although both memory
+channels have the same size. Our driver writes none of these registers on Haswell, so they should still be the firmware's; that
+the reset of the engines by the first gpu-srv changed them is not ruled out. On the Air: not read yet.
+
+### Before the layout work
+
+`glbench` of commit c87f0d11 on the Surface Pro 3 (HD 5000, 2160x1440), gpu-srv 7b491ed7, kernel ada2b6fe. Two runs, 0 wrong
+pictures in both. The GPU ran at 750 to 850 MHz in the first part of the plain run. Times in µs; with layers and samples
+for one layer of the whole window, 3.1 million pixels.
+
+| Test | Plain run | `raster` run |
+|---|---|---|
+| clear colour 0 | 886 | 876 |
+| clear colour 0.4 | 873 | 828 |
+| clear depth | 1100 | 1070 |
+| clear stencil | 248 | 240 |
+| clear depth and stencil | 1359 | 1295 |
+| sample 1:1 along rows, texture 4096x4096 | 2183 | 2123 |
+| sample 1:1 along columns | 3845 | 3775 |
+| sample magnified, linear | 2101 | 2024 |
+| sample minified, trilinear | 3104 | 3221 |
+| 16 layers, front to back | 834 | 852 |
+| 16 layers, back to front | 2550 | 2555 |
+| 4 samples, 16 layers | 10548 | 10462 |
+| 4 samples, resolve | 3874 | 3868 |
+| 8 samples | not supported | not supported |
+| frame: clear, 16 layers back to front, swap without vsync | 47824 | 46378 |
+
+- Along columns the linear texture takes 1.8 times as long as along rows. This is what step 1 should remove.
+- The 16 layers of a frame alone take 41 ms, the clears of colour and stencil 1 ms. That leaves 4 to 6 ms for the swap with
+  its copy from tiles to linear, the part that step 2 can save. Calculated from the other rows, not measured.
+- 8 samples: the framebuffer was refused. Colour and depth would need 190 MiB of the 255 MiB pool; whether that is the
+  reason was not checked.
+
+Some tests of plain `glbench`, 1024x768: clear colour 207, clear depth 287, 16 layers of `quad` 181, `blended` 364 and `depth`
+170 for each, `update 16x16 + draw` 27, `update 256x256 + draw` 164.
+
+The Air has no numbers yet.
 
 ## Testing without a reboot
 

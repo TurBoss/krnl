@@ -125,7 +125,8 @@ void Isel::fence() {
     bool shared = false;
     for (const S::Inst& x : m.code) shared |= x.op == S::Op::kLdS || x.op == S::Op::kStS || x.op == S::Op::kAtomS;
     const bool one = g.verx10 < 110; // covers the shared memory, too
-    bool need[2] = {!m.sbufs.empty() || !m.images.empty(), shared && p.many_threads};
+    const bool outputs = m.stage == S::Stage::kTessCtrl && m.patch_vertices > 1; // Mesa orders these with the same fence
+    bool need[2] = {!m.sbufs.empty() || !m.images.empty() || outputs, shared && p.many_threads};
     if (one) need[0] |= need[1], need[1] = false;
     else sync(kSyncAllWr);
     for (uint32_t slm = 0; slm < 2; ++slm) {
@@ -138,7 +139,8 @@ void Isel::fence() {
 
 void Isel::barrier() {
     fence();
-    if (!p.many_threads) return;
+    const bool control = m.stage == S::Stage::kTessCtrl; // one thread per invocation
+    if (control ? m.patch_vertices == 1 : !p.many_threads) return;
     p.barrier = true;
     if (g.verx10 < 70) return barrier6();
     const Opnd msg = payload(1);
@@ -146,6 +148,11 @@ void Isel::barrier() {
     Opnd id = msg;
     id.r = grf(0, Type::kUD, 8);
     once(emit(Op::kAnd, id, Opnd{scalar(grf(0, Type::kUD, 8)), kNoV}, imm(barrier_id_mask(g), Type::kUD))).partial = true;
+    if (control) { // the gateway counts the threads itself
+        Opnd from = id;
+        from.r = scalar(id.r);
+        once(emit(Op::kOr, id, from, imm(uint32_t{m.patch_vertices} << 8 | 1u << 15, Type::kUD))).partial = true;
+    }
     send(gateway(Gateway::kBarrier, g), msg, 1, 0);
     width(code.back(), 8).i.nomask = true, code.back().order = kOrderWrite;
     if (g.verx10 >= 120) return sync(kSyncBar);
@@ -154,6 +161,11 @@ void Isel::barrier() {
 }
 
 // ------------------------------------------------------------------------------------------- buffers
+
+// Discarded pixels and those that only serve derivatives store nothing
+void Isel::live_only(VInst& send) {
+    if (live) send.i.pred = kPredNormal, send.i.flag = live_flag;
+}
 
 // Limits an access of `bytes` at a to the shared memory of the workgroup, which the hardware does not know exactly; storage
 // buffer surfaces check every dword. False when the access is never inside, pred: f0.0 selects the channels that are.
@@ -194,6 +206,7 @@ void Isel::mem_access(const S::Inst& x) {
             r = send(hdc_untyped(st, bti, n, simd, g), msg, wr * (st ? 1 + n : 1), st ? 0 : wr * n);
             code.back().order = st ? kOrderWrite : kOrderRead;
             if (pred) code.back().i.pred = kPredNormal;
+            else if (st) live_only(code.back());
         }
         for (uint32_t k = 0; !st && k < n; ++k)
             if (mask >> (at + k) & 1) val[at + k] = inside ? selected(resp(r, k, Type::kUD), pred) : imm(0, Type::kUD);
@@ -230,6 +243,7 @@ void Isel::mem_atomic(const S::Inst& x) {
                             ret ? wr : 0);
         code.back().order = kOrderWrite;
         if (pred) code.back().i.pred = kPredNormal;
+        else live_only(code.back());
         if (ret) old = selected(resp(r, 0, Type::kUD), pred);
     }
     atomic_result(x, old);
@@ -302,7 +316,8 @@ void Isel::image(const S::Inst& x) {
         if (mask >> k & 1 && stored(k)) n = native ? k + 1 : 1;
     const uint32_t regs_back = atom ? (x.dst.file != S::File::kNone && (mask & 1) ? 1 : 0) : st ? 0 : n;
 
-    bool first = true;
+    bool first = !live || !(st || atom);
+    if (!first) once(emit(Op::kMov, Opnd{flag(0), kNoV}, Opnd{flag(live_flag), kNoV}));
     for (uint32_t k = 0; k < 3; ++k) { // f0.0: inside
         if (!used[k]) continue;
         cmp(kCmL, c[k], size(k));
@@ -310,7 +325,7 @@ void Isel::image(const S::Inst& x) {
         first = false;
     }
     for (uint32_t k = 0; !st && !atom && k < 4; ++k)
-        if (mask >> k & 1 && !stored(k)) res[k] = k < 3 ? imm(0, Type::kUD) : selected(imm(ia.integer ? 1 : fbits(1.0f), Type::kUD), true);
+        if (mask >> k & 1 && !stored(k)) res[k] = imm(k < 3 ? 0 : ia.integer ? 1 : fbits(1.0f), Type::kUD);
     if (ia.bytes) {
         for (uint32_t k = 0; !st && !atom && k < 4; ++k)
             if (mask >> k & 1 && stored(k)) n = ia.off[k] / 32u + 1;

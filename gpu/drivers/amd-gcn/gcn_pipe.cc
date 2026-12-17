@@ -914,7 +914,7 @@ GcnPipeShader* gs_create(GcnDev* d, const S::Module& ir) {
     gi->in_prim = ir.gs_in, gi->out_prim = ir.gs_out, gi->invocations = ir.gs_invocations;
     bool ok = true;
     for (const S::Io& in : ir.inputs)
-        if (!S::gs_prim_input(in.sem)) ok &= gi->in.push({in.sem, in.index});
+        if (!S::prim_input(in.sem)) ok &= gi->in.push({in.sem, in.index});
     for (const S::Io& o : ir.outputs) ok &= gi->out.push(o);
     S::Module cm;
     gs_copy_module(*gi, cm);

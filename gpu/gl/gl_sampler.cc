@@ -232,6 +232,7 @@ void glDeleteSamplers(GLsizei count, const GLuint* samplers) {
         if (!s) continue;
         for (GlTexUnit& u : g.tex_units)
             if (u.sampler == samplers[i]) u.sampler = 0u;
+        label_drop(GL_SAMPLER, samplers[i]);
         *s = GlSampler{};
     }
     g.state_dirty = true;

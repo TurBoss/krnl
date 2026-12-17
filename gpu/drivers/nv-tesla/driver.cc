@@ -83,6 +83,33 @@ constexpr Chip kChips[] = {
 
 constinit Device g_dev;
 
+// Fence wait counters, and what the display reads; a colour copy stands for its pitch surface
+void status_hook(FbDev* self, gpu::Vec<char>& out) {
+    Device& d = *reinterpret_cast<Device*>(self);
+    {
+        const Chan& c = d.chan;
+        char buf[448];
+        size_t n = usr::append_str(buf, 0, " fence_waits=");
+        n = usr::append_uint(buf, n, c.waits), n = usr::append_str(buf, n, " fence_wait_us=");
+        n = usr::append_uint(buf, n, c.wait_ns / 1000), n = usr::append_str(buf, n, " fence_yields=");
+        n = usr::append_uint(buf, n, c.yields), n = usr::append_str(buf, n, " fence_slow=");
+        n = usr::append_uint(buf, n, c.slow), n = usr::append_str(buf, n, " fence_slow_fetch=");
+        n = usr::append_uint(buf, n, c.slow_fetch), n = usr::append_str(buf, n, " fence_slow_gr=");
+        n = usr::append_uint(buf, n, c.slow_gr), n = usr::append_str(buf, n, " fence_slow_idle=");
+        n = usr::append_uint(buf, n, c.slow_idle), n = usr::append_str(buf, n, " fence_gr_status=");
+        n = usr::append_uint(buf, n, c.slow_gr_status), n = usr::append_str(buf, n, " fence_gr_mthd=");
+        n = usr::append_uint(buf, n, c.slow_gr_mthd), n = usr::append_str(buf, n, " resolves_colour=");
+        n = usr::append_uint(buf, n, c.res_c), n = usr::append_str(buf, n, ":");
+        n = usr::append_uint(buf, n, c.res_c_bytes >> 10), n = usr::append_str(buf, n, "kib resolves_depth=");
+        n = usr::append_uint(buf, n, c.res_z), n = usr::append_str(buf, n, ":");
+        n = usr::append_uint(buf, n, c.res_z_bytes >> 10), n = usr::append_str(buf, n, "kib");
+        (void)out.append(buf, n);
+    }
+    nv::disp_scanout_status(d, out, [](nv::Gpu& g, uint64_t surf, uint64_t& key, uint32_t& pitch) {
+        return accel3d_scanout_copy(static_cast<Device&>(g), surf, key, pitch);
+    });
+}
+
 // PTIMER must advance or every timeout loop below would spin forever.
 bool timer_runs(const Mmio& m) {
     const uint64_t t0 = m.ns();
@@ -248,6 +275,7 @@ FbDev* probe_nv_tesla_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
 
     // The firmware framebuffer stays usable without display takeover.
     const bool disp = nv::disp_init(d, *d.chip->disp);
+    d.base.hw_status = status_hook;
     if (disp) {
         nv::disp_hook(d);
         if (accel3d) accel3d_hook_scanout(d);

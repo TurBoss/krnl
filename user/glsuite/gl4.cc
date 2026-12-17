@@ -82,6 +82,27 @@ void texture_view() {
     glDeleteTextures(2, t), glDeleteProgram(p);
 }
 
+// Halves that are NaN keep their bits from an integer texture through a float view to the client
+void view_bits() {
+    static const GLenum fmt[3][4] = {{GL_R16UI, GL_R16F, GL_RED_INTEGER, GL_RED}, {GL_RG16UI, GL_RG16F, GL_RG_INTEGER, GL_RG},
+                                     {GL_RGBA16UI, GL_RGBA16F, GL_RGBA_INTEGER, GL_RGBA}};
+    for (int k = 0; k < 3; ++k) {
+        GLuint t[2];
+        GLushort in[32], out[32] = {};
+        for (int i = 0; i < 32; ++i) in[i] = static_cast<GLushort>(i % 3 ? 0x3c00 + i : (i & 1 ? 0xfe00 : 0x7e00) + i);
+        glGenTextures(2, t), glBindTexture(GL_TEXTURE_2D, t[0]), glTexStorage2D(GL_TEXTURE_2D, 1, fmt[k][0], 8, 1);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 8, 1, fmt[k][2], GL_UNSIGNED_SHORT, in);
+        glTextureView(t[1], GL_TEXTURE_2D, t[0], fmt[k][1], 0, 1, 0, 1), glBindTexture(GL_TEXTURE_2D, t[1]);
+        glGetTexImage(GL_TEXTURE_2D, 0, fmt[k][3], GL_HALF_FLOAT, out);
+        for (int i = 0; i < 8 << k; ++i) {
+            if (in[i] == out[i]) continue;
+            printf("  format %d value %d: %x, not %x\n", k, i, out[i], in[i]);
+            g_ok = false;
+        }
+        glDeleteTextures(2, t);
+    }
+}
+
 void copy_clear() {
     GLuint t[2];
     static GLfloat texel[4][16][16][4];
@@ -348,7 +369,7 @@ void gl4_tests(void (*check)(const char* name, bool ok), bool (*skip)(const char
     glPushAttrib(GL_ALL_ATTRIB_BITS);
     glDisable(GL_DEPTH_TEST), glDisable(GL_SCISSOR_TEST), glDisable(GL_BLEND), glDisable(GL_CULL_FACE), glDisable(GL_STENCIL_TEST);
     while (glGetError()) {}
-    run("GL_ARB_texture_view", texture_view);
+    run("GL_ARB_texture_view", [] { texture_view(), view_bits(); });
     run("GL_ARB_copy_image", copy_clear);
     run("GL_ARB_texture_compression_bptc", bptc);
     run("GL_ARB_enhanced_layouts", separate);

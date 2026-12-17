@@ -10,8 +10,9 @@
 namespace gpu::shader::interp {
 namespace {
 
-enum : uint8_t { kSNone, kSReg, kSUni, kSRegRel, kSUniRel };
-enum : uint8_t { kDNone, kDReg, kDRegRel };
+// kSPatch, kDPatch: outputs of a control shader, idx = output; hi = vertices, 1 for outputs of the patch
+enum : uint8_t { kSNone, kSReg, kSUni, kSRegRel, kSUniRel, kSPatch };
+enum : uint8_t { kDNone, kDReg, kDRegRel, kDPatch };
 constexpr uint8_t kModAbs = 1, kModNeg = 2;
 constexpr uint32_t kNone = 0xffffffffu;
 
@@ -121,11 +122,17 @@ bool decode_src(const Module& m, const Program& p, const Src& s, bool mods, DSrc
         return array_of(m, s.index, d.lo, d.hi);
     case File::kInput:
         d.kind = kSReg, d.idx = in_base + s.index;
-        if (m.stage != Stage::kGeometry) return s.rel == kNoRel;
+        if (!vertex_arrays(m.stage)) return s.rel == kNoRel;
         d.idx += s.buf * nin;
         if (s.rel != kNoRel) d.kind = kSRegRel, d.stride = nin, d.lo = in_base, d.hi = out_base;
         return s.buf < p.info.vertices;
-    case File::kOutput: d.kind = kSReg, d.idx = out_base + s.index; return s.rel == kNoRel;
+    case File::kOutput:
+        if (m.stage == Stage::kTessCtrl) {
+            d.kind = kSPatch, d.idx = s.index, d.lo = s.buf, d.hi = patch_io(m.outputs[s.index].sem) ? 1 : m.patch_vertices;
+            return true;
+        }
+        d.kind = kSReg, d.idx = out_base + s.index;
+        return s.rel == kNoRel;
     case File::kImm: d.kind = kSUni, d.idx = s.index; return s.rel == kNoRel;
     case File::kConst: {
         const Program::Cb* cb = find_cb(p, s.buf);
@@ -155,6 +162,10 @@ bool decode_dst(const Module& m, const Program& p, const Dst& s, bool sat, DDst&
         d.kind = kDRegRel;
         return array_of(m, s.index, d.lo, d.hi);
     case File::kOutput:
+        if (m.stage == Stage::kTessCtrl) {
+            d.kind = kDPatch, d.idx = s.index, d.hi = patch_io(m.outputs[s.index].sem) ? 1 : m.patch_vertices;
+            return s.rel == kNoRel;
+        }
         d.kind = kDReg, d.idx = m.temps + static_cast<uint32_t>(m.inputs.size()) * p.info.vertices + s.index;
         return s.rel == kNoRel;
     default: return false;
@@ -210,8 +221,16 @@ bool link_cf(Program& p) {
     return true;
 }
 
+// Memory of a control shader's output patch
+struct PatchMem {
+    uint32_t* words;
+    const uint32_t* vertex; // of the lanes
+    uint32_t outputs;
+};
+
 // tmp: kGroups registers for operands that are not read in place
-__attribute__((always_inline)) inline void fetch(const DSrc& s, uint32_t fm, uint32_t ng, const Reg* R, const uint32_t* U, V* tmp, Opd& o) {
+__attribute__((always_inline)) inline void fetch(const DSrc& s, uint32_t fm, uint32_t ng, const Reg* R, const uint32_t* U, const PatchMem& P,
+                                                 V* tmp, Opd& o) {
     switch (s.kind) {
     case kSReg: {
         const auto* r = reinterpret_cast<const VU*>(R + s.idx * kGroups);
@@ -240,6 +259,16 @@ __attribute__((always_inline)) inline void fetch(const DSrc& s, uint32_t fm, uin
         for (uint32_t c = 0; c < 4; ++c) o.p[c] = tmp->vu + c;
         o.step = 4;
         break;
+    case kSPatch:
+        for (uint32_t g = 0; g < ng; ++g)
+            for (uint32_t l = 0; l < kLanes; ++l) {
+                const uint32_t v = s.lo + (s.rel == kNoRel ? 0 : R[s.rel * kGroups + g].v[s.rel_comp][l]);
+                for (uint32_t c = 0; c < 4; ++c)
+                    if (fm >> c & 1) tmp[g].u[c][l] = v < s.hi && P.words ? P.words[(v * P.outputs + s.idx) * 4 + s.swz[c]] : 0;
+            }
+        for (uint32_t c = 0; c < 4; ++c) o.p[c] = tmp->vu + c;
+        o.step = 4;
+        break;
     default:
         for (uint32_t c = 0; c < 4; ++c) tmp->vu[c] = splat(0u), o.p[c] = tmp->vu + c;
         o.step = 0;
@@ -261,7 +290,7 @@ inline void gather(const Opd& o, uint32_t g, V& r) {
     for (uint32_t c = 0; c < 4; ++c) r.vu[c] = o.p[c][g * o.step];
 }
 
-inline void store(const DDst& d, V* r, uint32_t exec, uint32_t ng, Reg* R) {
+inline void store(const DDst& d, V* r, uint32_t exec, uint32_t ng, Reg* R, const PatchMem& P) {
     const uint32_t dm = d.mask;
     if (d.sat)
         for (uint32_t c = 0; c < 4; ++c)
@@ -282,6 +311,13 @@ inline void store(const DDst& d, V* r, uint32_t exec, uint32_t ng, Reg* R) {
             if (i - d.lo >= d.hi - d.lo) continue;
             for (uint32_t c = 0; c < 4; ++c)
                 if (dm >> c & 1) R[i * kGroups + g].v[c][l] = r[g].u[c][l];
+        }
+    } else if (d.kind == kDPatch && P.words) {
+        for (uint32_t k = 0; k < ng * kLanes; ++k) {
+            const uint32_t v = d.hi == 1 ? 0 : P.vertex[k];
+            if (!(exec >> k & 1) || v >= d.hi) continue;
+            for (uint32_t c = 0; c < 4; ++c)
+                if (dm >> c & 1) P.words[(v * P.outputs + d.idx) * 4 + c] = r[k / kLanes].u[c][k % kLanes];
         }
     }
 }
@@ -325,7 +361,8 @@ Program* create(const Module& m) {
     for (uint32_t k = 0; k < 3; ++k) inf.local_size[k] = m.local_size[k];
     inf.shared_bytes = m.shared_bytes;
     inf.gs_in = m.gs_in, inf.gs_out = m.gs_out, inf.gs_max_vertices = m.gs_max_vertices, inf.gs_invocations = m.gs_invocations;
-    inf.vertices = m.stage == Stage::kGeometry ? gs_prim_vertices(m.gs_in) : 1;
+    inf.vertices = m.stage == Stage::kGeometry ? gs_prim_vertices(m.gs_in) : vertex_arrays(m.stage) ? kMaxPatchVertices : 1;
+    inf.patch_vertices = m.patch_vertices, inf.domain = m.domain, inf.spacing = m.spacing, inf.ccw = m.ccw, inf.point_mode = m.point_mode;
     p->ins.append(m.inputs.data(), m.inputs.size());
     p->outs.append(m.outputs.data(), m.outputs.size());
     p->imm.append(m.imm.data(), m.imm.size());
@@ -381,6 +418,7 @@ Program* create(const Module& m) {
                      in.op == Op::kLodq;
     }
     if (m.stage != Stage::kFragment) inf.derivs = false;
+    if (m.stage == Stage::kTessCtrl) inf.straight = false; // outputs are stores
     ok = ok && p->pass.resize(inf.outputs);
     for (uint32_t& i : p->pass) i = kNone;
     inf.pass = ok;
@@ -477,6 +515,7 @@ bool Machine::resume() {
     Frame* const st = stack_.data();
     uint32_t sp = s_.sp, loop = s_.loop, n = s_.n, pc = s_.pc;
     const bool quad = s_.quad;
+    const PatchMem pm{patch_, patch_vtx_, P.info.outputs};
     const DInst* const code = P.code.data();
     const uint32_t len = static_cast<uint32_t>(P.code.size());
     const uint32_t ng = s_.ng, full = static_cast<uint32_t>((uint64_t{1} << (kLanes * ng)) - 1);
@@ -485,9 +524,9 @@ bool Machine::resume() {
     Opd a, b, c;
     VU* out = nullptr;
 
-#define F1 fetch(in.s[0], in.fm[0], ng, R, U, ta, a)
-#define F2 F1, fetch(in.s[1], in.fm[1], ng, R, U, tb, b)
-#define F3 F2, fetch(in.s[2], in.fm[2], ng, R, U, tc, c)
+#define F1 fetch(in.s[0], in.fm[0], ng, R, U, pm, ta, a)
+#define F2 F1, fetch(in.s[1], in.fm[1], ng, R, U, pm, tb, b)
+#define F3 F2, fetch(in.s[2], in.fm[2], ng, R, U, pm, tc, c)
 // Every written component of every group: X, Y, Z are the operands, O the result
 #define EACH(...)                                                                                                      \
     for (uint32_t k = 0; k < 4; ++k)                                                                                   \
@@ -760,7 +799,7 @@ bool Machine::resume() {
         }
         default: ++pc; continue;
         }
-        if (!direct) store(in.d, r, exec, ng, R);
+        if (!direct) store(in.d, r, exec, ng, R, pm);
         ++pc;
     }
 out:

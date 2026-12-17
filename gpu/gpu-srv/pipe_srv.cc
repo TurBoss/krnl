@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "gpu-srv/pipe_srv.h"
-#include "gpu-srv/draw2d.h"
+#include "gpu-srv/color_view.h"
 #include "core/mem.h"
 #include "core/util/sw_2d.h"
 #include "drivers/common/tnl.h"
@@ -123,6 +123,12 @@ struct ShaderObj {
     void* sw = nullptr;
 };
 
+// Control shader made for draws without one, for an evaluation shader and a patch size
+struct PassControl {
+    uint32_t tes_id = 0, vertices = 0;
+    ShaderObj obj;
+};
+
 struct VbBind {
     uint32_t handle = kPipeNone, offset = 0, stride = 0, divisor = 0;
 };
@@ -184,6 +190,13 @@ float clampf(float v, float lo, float hi) { return !(v >= lo) ? lo : (v > hi ? h
 
 } // namespace
 
+// kPipeCopyTexBuffer and where it goes on
+struct TexCopy {
+    uint8_t cmd[14 * 4];
+    uint32_t layer = 0, row = 0;
+    bool more = false;
+};
+
 struct PipeClient {
     pipe::State st;
     Losses* losses = nullptr;
@@ -191,11 +204,13 @@ struct PipeClient {
     pipe::Fixed ff;
     pipe::Draw draw;    // the fixed-function draw that is not finished
     fb::tnl::Cursor at; // where it goes on
+    TexCopy copy;
     bool sw_draw = false; // resolved draw runs in software on mapped VRAM (shader beyond the hardware)
     const char* sw_why = nullptr; // why, for a hardware driver
     bool tex_views = false; // resolved textures use views or unnormalized samplers
     Vec<ShaderObj> shaders;
-    uint32_t vs_id = 0, fs_id = 0, gs_id = 0;
+    Vec<PassControl> pass;
+    uint32_t vs_id = 0, fs_id = 0, gs_id = 0, tcs_id = 0, tes_id = 0;
     uint32_t color_h[pipe::kMaxTargets] = {}, color_level[pipe::kMaxTargets] = {}, color_layer[pipe::kMaxTargets] = {};
     PipeFmt color_fmt[pipe::kMaxTargets] = {}; // kNone: the image's
     uint32_t zs_h = kPipeNone, zs_level = 0, zs_layer = 0;
@@ -214,8 +229,9 @@ struct PipeClient {
     uint32_t cs_id = 0;
     bool sw_dispatch = false; // resolved dispatch runs in software
     SbufBind sbuf[pipe::kMaxStorageBufs];
-    SbufBind gfx_sbuf[pipe::kStages][pipe::kMaxGfxStorageBufs]; // graphics stages, never the compute slots
     ImgBind img[pipe::kMaxImages];
+    SbufBind gfx_sbuf[pipe::kStages][pipe::kMaxGfxStorageBufs]; // graphics stages, never the compute slots
+    ImgBind gfx_img[pipe::kStages][pipe::kMaxGfxImages];
     Vec<QueryObj*> queries;
     QueryObj* active_q[abi::kPipeQueryTypes] = {}; // active query per abi::PipeQueryType
     QueryObj* active(abi::PipeQueryType t) const { return active_q[static_cast<uint32_t>(t)]; }
@@ -286,15 +302,18 @@ bool sw_fallback(const fb::FbDev* dev) {
     return dev->pipe_draw && dev->pixels && g_sw_backend.shader_create && g_sw_backend.draw;
 }
 
-// Surfaces of textures in a driver layout (pitch 0) or depth in its depth/stencil layout are only for the driver.
-bool sw_linear(const pipe::Surface& s) { return !s.valid() || (s.pitch && !s.driver_zs); }
+// Surfaces of textures in a driver layout (pitch 0), depth in its depth/stencil layout and tiled colour are only for the driver.
+bool sw_linear(const pipe::Surface& s) { return !s.valid() || (s.pitch && !s.driver_zs && !s.tiling); }
 bool sw_linear(const pipe::State& st) {
     for (uint32_t i = 0; i < st.ncolor; ++i)
         if (!sw_linear(st.color[i])) return false;
     if (!sw_linear(st.zs)) return false;
     for (uint32_t s = 0; s < pipe::kGfxStages; ++s)
         for (uint32_t u = 0; u < pipe::kMaxUnits; ++u)
-            if (st.tex[s][u].tex.driver_layout || st.tex[s][u].tex.driver_zs) return false;
+            if (const pipe::Texture& t = st.tex[s][u].tex; t.driver_layout || t.driver_zs || t.tiling) return false;
+    for (const auto& stage : st.gfx_img)
+        for (const pipe::Image& im : stage)
+            if (im.tex.driver_layout) return false;
     return true;
 }
 
@@ -354,8 +373,9 @@ struct SwMem {
 };
 
 // Memory range of a BO in the addressing the executing backend uses; buffers of fixed-function draws are for the CPU.
+// Tiled BOs have no such range.
 bool bo_mem(const fb::FbDev* dev, const BoView& v, uint64_t off, uint64_t size, pipe::Mem& m, bool buffer = false) {
-    if (off > v.size || size > v.size - off) return false;
+    if (off > v.size || size > v.size - off || v.tiled()) return false;
     if (hw_mode(dev) && !(buffer && g_fixed)) {
         if (!v.in_vram) return false;
         m = {v.vram + off, size};
@@ -414,7 +434,10 @@ bool surface(const fb::FbDev* dev, uint32_t pid, uint32_t handle, bool depth, ui
         if (level || layer_range(layer, 1) != 1 || layer) return false;
         s.fmt = legacy_fmt(v), s.width = v.width, s.height = v.height, s.pitch = v.pitch;
         s.driver_zs = bo_driver_zs(dev, v);
-        if (s.fmt == PipeFmt::kNone || !s.pitch || uint64_t{s.pitch} * s.height > v.size ||
+        if (v.tiled()) {
+            if (!dev->pipe_draw || g_fixed) return false;
+            s = color_surface(v.color);
+        } else if (s.fmt == PipeFmt::kNone || !s.pitch || uint64_t{s.pitch} * s.height > v.size ||
             !bo_mem(dev, v, 0, s.driver_zs ? v.size : uint64_t{s.pitch} * s.height, s.mem))
             return false;
     }
@@ -464,6 +487,44 @@ bool bo_read_zs(fb::FbDev* dev, const BoView& v, const pipe::Rect& r, uint32_t* 
 }
 
 namespace {
+
+// Images the shader declares, from the n slots bound
+int32_t resolve_images(fb::FbDev* dev, uint32_t pid, const shader::Module& m, const ImgBind* bind, pipe::Image* out, uint32_t n_slots) {
+    for (uint32_t i = 0; i < n_slots; ++i) out[i] = {};
+    for (const shader::Image& si : m.images) {
+        if (si.unit >= n_slots) return abi::kErrInval;
+        const ImgBind& b = bind[si.unit];
+        if (b.handle == kPipeNone) continue;
+        BoView v;
+        pipe::Image& im = out[si.unit];
+        if (b.buffer != (si.target == shader::TexTarget::kBuffer)) return abi::kErrInval;
+        if (b.buffer) {
+            if (!bo_view(dev, b.handle, pid, v) || v.tex.fmt != PipeFmt::kNone ||
+                !bo_mem(dev, v, b.first_layer, uint64_t{b.layers} * pipe::fmt_info(b.fmt).bytes, im.tex.mem))
+                return abi::kErrInval;
+            im.tex.fmt = b.fmt, im.tex.target = abi::PipeTexTarget::kBuffer;
+            im.tex.width = b.layers, im.tex.height = im.tex.depth = im.tex.levels = im.tex.layers = 1;
+            continue;
+        }
+        if (!bo_view(dev, b.handle, pid, v) || v.tex.fmt == PipeFmt::kNone || v.tex.samples > 1 || b.level >= v.tex.levels ||
+            !bo_mem(dev, v, 0, v.size, im.tex.mem))
+            return abi::kErrInval;
+        const bool is3d = v.tex.target == abi::PipeTexTarget::k3D;
+        const bool slice = is3d && si.target != shader::TexTarget::k3D;
+        const uint32_t depth = slice ? (v.tex.depth >> b.level ? v.tex.depth >> b.level : 1) : is3d ? 1 : v.tex.depth, first = b.first_layer;
+        const uint32_t n = b.layers ? b.layers : (first < depth ? depth - first : 0);
+        if (first >= depth || !n || n > depth - first) return abi::kErrInval;
+        const PipeFmt f = b.fmt != PipeFmt::kNone ? b.fmt : v.tex.fmt;
+        if (!pipe::fmt_view_ok(v.tex.fmt, f) || pipe::fmt_info(f).compressed || pipe::fmt_info(f).kind == pipe::kDepth)
+            return abi::kErrInval;
+        const pipe::Mem mem = im.tex.mem;
+        im.tex = v.tex;
+        im.tex.mem = mem, im.tex.fmt = f, im.level = b.level;
+        im.slice = slice;
+        if (!is3d || slice) im.tex.first_layer = first, im.tex.layers = n;
+    }
+    return 0;
+}
 
 // Constant buffers and textures of stage s that module mod declares, and textures tex_used
 int32_t resolve_stage(fb::FbDev* dev, PipeClient& pc, uint32_t pid, uint32_t s, const shader::Module* mod, uint64_t tex_used = 0) {
@@ -545,8 +606,57 @@ int32_t resolve_stage(fb::FbDev* dev, PipeClient& pc, uint32_t pid, uint32_t s, 
             if (b.handle == kPipeNone) continue; // reads return 0
             if (!b.size || !bo_view(dev, b.handle, pid, v) || !bo_mem(dev, v, b.offset, b.size, st.gfx_sbuf[s][sb.binding]))
                 return abi::kErrInval;
+            st.gfx_stores |= sb.writes;
         }
+    if (mod)
+        for (const shader::Image& im : mod->images) st.gfx_stores |= im.writes;
+    return mod ? resolve_images(dev, pid, *mod, pc.gfx_img[s], st.gfx_img[s], pipe::kMaxGfxImages) : 0;
+}
+
+// Driver program of a module, or the software one; 0 or an error, after which the object is freed
+int32_t shader_compile(fb::FbDev* dev, ShaderObj& obj) {
+    if (hw_mode(dev)) {
+        reason_clear(dev);
+        const bool offer = obj.ir->stage != shader::Stage::kCompute || hw_compute(dev);
+        if (!offer) dev->pipe_reason = "compute stage"; // the driver has no compute dispatch
+        pipe_reap(dev, false);
+        obj.hw = dev->pipe_shader_create && offer ? dev->pipe_shader_create(dev, *obj.ir) : nullptr;
+        if (!obj.hw && offer && !g_retired.empty()) { // they may hold the memory it needs
+            pipe_reap(dev, true);
+            reason_clear(dev);
+            obj.hw = dev->pipe_shader_create ? dev->pipe_shader_create(dev, *obj.ir) : nullptr;
+        }
+        if (!obj.hw && sw_fallback(dev) && (obj.sw = g_sw_backend.shader_create(*obj.ir)))
+            dev->pipe_shader_create ? sw_used_driver(dev, kOpShader) : sw_used(dev, kOpShader, "no driver shaders");
+        if (!obj.hw && !obj.sw) return shader_free(dev, obj), abi::kErrNotImpl;
+    } else if (g_sw_backend.shader_create) {
+        obj.sw = g_sw_backend.shader_create(*obj.ir);
+        if (!obj.sw) return shader_free(dev, obj), abi::kErrNoMem;
+    }
     return 0;
+}
+
+// The control shader of a draw that has only an evaluation shader; nullptr: it cannot be compiled
+ShaderObj* pass_control(fb::FbDev* dev, PipeClient& pc, const ShaderObj& tes) {
+    for (PassControl& p : pc.pass)
+        if (p.tes_id == tes.id && p.vertices == pc.st.patch_vertices) return &p.obj;
+    PassControl p{tes.id, pc.st.patch_vertices, {}};
+    p.obj.ir = make<shader::Module>();
+    if (!p.obj.ir) return nullptr;
+    if (shader::passthrough_control(*tes.ir, p.vertices, *p.obj.ir)) return shader_free(dev, p.obj), nullptr;
+    if (shader_compile(dev, p.obj)) return nullptr;
+    if (!pc.pass.push(p)) return shader_free(dev, p.obj), nullptr;
+    return &pc.pass.back().obj;
+}
+
+// The evaluation shader goes away, and the control shaders made for it
+void pass_retire(fb::FbDev* dev, PipeClient& pc, uint32_t tes_id, uint64_t token) {
+    for (size_t i = pc.pass.size(); i-- > 0;) {
+        if (pc.pass[i].tes_id != tes_id) continue;
+        shader_retire(dev, pc.pass[i].obj, token);
+        pc.pass[i] = pc.pass.back();
+        pc.pass.pop();
+    }
 }
 
 // Shaders of a draw; force_sw: the software programs
@@ -555,16 +665,21 @@ int32_t resolve_shaders(fb::FbDev* dev, PipeClient& pc, bool force_sw) {
     ShaderObj* vs = pc.vs_id ? find_shader(pc, pc.vs_id) : nullptr;
     ShaderObj* fs = pc.fs_id ? find_shader(pc, pc.fs_id) : nullptr;
     ShaderObj* gs = pc.gs_id ? find_shader(pc, pc.gs_id) : nullptr;
-    if (!vs || (pc.fs_id && !fs) || (pc.gs_id && !gs)) return abi::kErrInval;
+    ShaderObj* tes = pc.tes_id ? find_shader(pc, pc.tes_id) : nullptr;
+    ShaderObj* tcs = pc.tcs_id ? find_shader(pc, pc.tcs_id) : nullptr;
+    if (!vs || (pc.fs_id && !fs) || (pc.gs_id && !gs) || (pc.tes_id && !tes) || (pc.tcs_id && (!tcs || !tes))) return abi::kErrInval;
+    if (tes && !tcs && !(tcs = pass_control(dev, pc, *tes))) return abi::kErrNotImpl;
     // Without driver queries, draws of an active samples query are counted in software.
     const bool sw_query = pc.samples_q() && hw_mode(dev) && !hw_queries(dev) && sw_fallback(dev);
     // Driver programs when every bound shader has one, otherwise the software programs.
-    pc.sw_draw = force_sw || sw_query || !hw_mode(dev) || !vs->hw || (fs && !fs->hw) || (gs && !gs->hw);
+    pc.sw_draw = force_sw || sw_query || !hw_mode(dev) || !vs->hw || (fs && !fs->hw) || (gs && !gs->hw) ||
+                 (tes && (!tes->hw || !tcs->hw));
     if (!force_sw)
         pc.sw_why = sw_query ? "samples query without driver queries" : !vs->hw ? "vertex shader in software"
-                    : gs && !gs->hw ? "geometry shader in software" : "fragment shader in software";
+                    : gs && !gs->hw ? "geometry shader in software" : tes && (!tes->hw || !tcs->hw) ? "tessellation in software"
+                                                                                                    : "fragment shader in software";
     // software programs of shaders the driver compiled are created when a draw first needs them
-    ShaderObj* const objs[3] = {vs, fs, gs};
+    ShaderObj* const objs[5] = {vs, fs, gs, tcs, tes};
     for (ShaderObj* s : objs)
         if (pc.sw_draw && s && !s->sw && (!g_sw_backend.shader_create || !(s->sw = g_sw_backend.shader_create(*s->ir))))
             return abi::kErrNotImpl;
@@ -572,6 +687,8 @@ int32_t resolve_shaders(fb::FbDev* dev, PipeClient& pc, bool force_sw) {
     st.vs = handle(vs), st.vs_ir = vs->ir;
     st.fs = handle(fs), st.fs_ir = fs ? fs->ir : nullptr;
     st.gs = handle(gs), st.gs_ir = gs ? gs->ir : nullptr;
+    st.tcs = handle(tcs), st.tcs_ir = tcs ? tcs->ir : nullptr;
+    st.tes = handle(tes), st.tes_ir = tes ? tes->ir : nullptr;
     return 0;
 }
 
@@ -599,7 +716,9 @@ int32_t resolve(fb::FbDev* dev, PipeClient& pc, uint32_t pid, bool draw, bool in
     if (!draw) return 0;
 
     st.ff = pc.fixed ? &pc.ff : nullptr;
-    if (pc.fixed) pc.sw_draw = false, st.vs = st.fs = st.gs = nullptr, st.vs_ir = st.fs_ir = st.gs_ir = nullptr;
+    if (pc.fixed)
+        pc.sw_draw = false, st.vs = st.fs = st.gs = st.tcs = st.tes = nullptr,
+        st.vs_ir = st.fs_ir = st.gs_ir = st.tcs_ir = st.tes_ir = nullptr;
     else if (const int32_t r = resolve_shaders(dev, pc, force_sw)) return r;
 
     uint32_t vb_used = 0;
@@ -654,19 +773,34 @@ int32_t resolve(fb::FbDev* dev, PipeClient& pc, uint32_t pid, bool draw, bool in
         }
         return pc.tex_views || st.ncolor > 1 ? abi::kErrNotImpl : 0;
     }
+    st.gfx_stores = false;
     for (uint32_t s = 0; s < pipe::kGfxStages; ++s)
         if (const int32_t r = resolve_stage(dev, pc, pid, s, s ? st.fs_ir : st.vs_ir)) return r;
+    if (st.tes_ir) {
+        if (const int32_t r = resolve_stage(dev, pc, pid, pipe::kStageTcs, st.tcs_ir)) return r;
+        if (const int32_t r = resolve_stage(dev, pc, pid, pipe::kStageTes, st.tes_ir)) return r;
+        if (!pc.tcs_id) {
+            st.cb[pipe::kStageTcs][0] = {};
+            st.cb[pipe::kStageTcs][0].cpu = reinterpret_cast<const uint8_t*>(st.tess_levels);
+            st.cb[pipe::kStageTcs][0].bytes = sizeof(st.tess_levels);
+        }
+    }
     return st.gs_ir ? resolve_stage(dev, pc, pid, pipe::kStageGs, st.gs_ir) : 0;
 }
 
 // Built-in values that take a feature of the driver
 bool sems_ok(fb::FbDev* dev, const shader::Module& m) {
+    if (m.stage == shader::Stage::kTessCtrl || m.stage == shader::Stage::kTessEval) {
+        abi::PipeCaps c;
+        pipe_caps(dev, c);
+        if (!(c.features2 & abi::kPipeFeat2Tessellation) || m.patch_vertices > c.max_patch_vertices) return false;
+    }
     bool view = false, vertex = false, cull = false;
     uint32_t clip_n = 0, cull_n = 0;
     for (const shader::Io& i : m.inputs) view |= i.sem == shader::Sem::kViewport, cull |= i.sem == shader::Sem::kCullDist;
     for (const shader::Io& i : m.outputs) {
         view |= i.sem == shader::Sem::kViewport;
-        vertex |= m.stage == shader::Stage::kVertex && (i.sem == shader::Sem::kViewport || i.sem == shader::Sem::kLayer);
+        vertex |= (m.stage == shader::Stage::kVertex || m.stage == shader::Stage::kTessEval) && (i.sem == shader::Sem::kViewport || i.sem == shader::Sem::kLayer);
         const uint32_t n = static_cast<uint32_t>(__builtin_popcount(i.mask & 0xfu));
         if (i.sem == shader::Sem::kClipDist) clip_n += n;
         if (i.sem == shader::Sem::kCullDist) cull = true, cull_n += n;
@@ -677,6 +811,29 @@ bool sems_ok(fb::FbDev* dev, const shader::Module& m) {
     // cull distances share the 8 distances of the hardware with the clip distances
     if (cull && (!(c.features2 & abi::kPipeFeat2CullDistance) || clip_n + cull_n > 8)) return false;
     return (!view || c.features2 & abi::kPipeFeat2MultiViewport) && (!vertex || c.features2 & abi::kPipeFeat2VertexLayer);
+}
+
+// Whether kPipeSetImage slots of a stage exist; those of the compute stage are checked by its shaders
+int32_t gfx_image_slot(fb::FbDev* dev, uint32_t stage, uint32_t slot) {
+    if (stage == pipe::kStageCs) return 0;
+    abi::PipeCaps caps;
+    pipe_caps(dev, caps);
+    if (!caps.max_gfx_images) return abi::kErrNotImpl;
+    return slot >= caps.max_gfx_images || slot >= pipe::kMaxGfxImages ? abi::kErrInval : 0;
+}
+
+// Storage buffers and images of a graphics stage: below the slots of the caps, written where the stage may
+bool gfx_storage_ok(fb::FbDev* dev, const shader::Module& m) {
+    if (m.sbufs.empty() && m.images.empty()) return true;
+    abi::PipeCaps caps;
+    pipe_caps(dev, caps);
+    const uint32_t bit = m.stage == shader::Stage::kFragment ? abi::kPipeFeat2FragmentStores : abi::kPipeFeat2VertexStores;
+    const bool stores = caps.features2 & bit;
+    for (const shader::StorageBuf& b : m.sbufs)
+        if ((b.writes && !stores) || b.binding >= caps.max_gfx_storage_bufs || b.binding >= pipe::kMaxGfxStorageBufs) return false;
+    for (const shader::Image& i : m.images)
+        if ((i.writes && !stores) || i.unit >= caps.max_gfx_images || i.unit >= pipe::kMaxGfxImages) return false;
+    return true;
 }
 
 int32_t shader_create(fb::FbDev* dev, PipeClient& pc, uint32_t id, const uint8_t* wire, uint32_t nbytes) {
@@ -698,34 +855,12 @@ int32_t shader_create(fb::FbDev* dev, PipeClient& pc, uint32_t id, const uint8_t
         return abi::kErrInval;
     }
     if (!sems_ok(dev, *obj.ir)) return shader_free(dev, obj), abi::kErrNotImpl;
-    if (obj.ir->stage != shader::Stage::kCompute && !obj.ir->sbufs.empty()) {
-        // graphics storage buffers: read only, below the slots of the caps
-        abi::PipeCaps caps;
-        pipe_caps(dev, caps);
-        for (const shader::StorageBuf& sb : obj.ir->sbufs)
-            if (sb.writes || sb.binding >= caps.max_gfx_storage_bufs || sb.binding >= pipe::kMaxGfxStorageBufs)
-                return shader_free(dev, obj), abi::kErrNotImpl;
-    }
-    if (hw_mode(dev)) {
-        reason_clear(dev);
-        const bool offer = obj.ir->stage != shader::Stage::kCompute || hw_compute(dev);
-        if (!offer) dev->pipe_reason = "compute stage"; // the driver has no compute dispatch
-        pipe_reap(dev, false);
-        obj.hw = dev->pipe_shader_create && offer ? dev->pipe_shader_create(dev, *obj.ir) : nullptr;
-        if (!obj.hw && offer && !g_retired.empty()) { // they may hold the memory it needs
-            pipe_reap(dev, true);
-            reason_clear(dev);
-            obj.hw = dev->pipe_shader_create ? dev->pipe_shader_create(dev, *obj.ir) : nullptr;
-        }
-        if (!obj.hw && sw_fallback(dev) && (obj.sw = g_sw_backend.shader_create(*obj.ir)))
-            dev->pipe_shader_create ? sw_used_driver(dev, kOpShader) : sw_used(dev, kOpShader, "no driver shaders");
-        if (!obj.hw && !obj.sw) return shader_free(dev, obj), abi::kErrNotImpl;
-    } else if (g_sw_backend.shader_create) {
-        obj.sw = g_sw_backend.shader_create(*obj.ir);
-        if (!obj.sw) return shader_free(dev, obj), abi::kErrNoMem;
-    }
+    if (obj.ir->stage != shader::Stage::kCompute && !gfx_storage_ok(dev, *obj.ir)) return shader_free(dev, obj), abi::kErrNotImpl;
+    if (const int32_t r = shader_compile(dev, obj)) return r;
     if (ShaderObj* old = find_shader(pc, id)) {
-        shader_retire(dev, *old, release_token(dev));
+        const uint64_t token = release_token(dev);
+        pass_retire(dev, pc, id, token);
+        shader_retire(dev, *old, token);
         *old = obj;
         return 0;
     }
@@ -736,24 +871,41 @@ int32_t shader_create(fb::FbDev* dev, PipeClient& pc, uint32_t id, const uint8_t
 int32_t shader_destroy(fb::FbDev* dev, PipeClient& pc, uint32_t id) {
     for (size_t i = 0; i < pc.shaders.size(); ++i) {
         if (pc.shaders[i].id != id) continue;
-        shader_retire(dev, pc.shaders[i], release_token(dev));
+        const uint64_t token = release_token(dev);
+        pass_retire(dev, pc, id, token);
+        shader_retire(dev, pc.shaders[i], token);
         pc.shaders[i] = pc.shaders.back();
         pc.shaders.pop();
         if (pc.vs_id == id) pc.vs_id = 0;
         if (pc.fs_id == id) pc.fs_id = 0;
         if (pc.cs_id == id) pc.cs_id = 0;
         if (pc.gs_id == id) pc.gs_id = 0;
+        if (pc.tcs_id == id) pc.tcs_id = 0;
+        if (pc.tes_id == id) pc.tes_id = 0;
         return 0;
     }
     return abi::kErrNoEnt;
+}
+
+// Between ranges that do not overlap, in the widest accesses that both addresses allow: every one to VRAM costs the same
+void copy_bytes(volatile uint8_t* d, const volatile uint8_t* s, uint64_t n) {
+    const uintptr_t differ = reinterpret_cast<uintptr_t>(d) ^ reinterpret_cast<uintptr_t>(s);
+    auto run = [&]<typename T>(T) {
+        using Unit [[gnu::may_alias]] = T;
+        for (; n && (reinterpret_cast<uintptr_t>(d) & (sizeof(T) - 1)); --n) *d++ = *s++;
+        for (; n >= sizeof(T); n -= sizeof(T), d += sizeof(T), s += sizeof(T))
+            *reinterpret_cast<volatile Unit*>(d) = *reinterpret_cast<const volatile Unit*>(s);
+    };
+    if (!(differ & (sizeof(uintptr_t) - 1))) run(uintptr_t{});
+    else if (!(differ & 3)) run(uint32_t{});
+    for (; n; --n) *d++ = *s++;
 }
 
 // Ordered CPU-side write into a BO: driver queue when available, else after the GPU is idle.
 bool bo_write(fb::FbDev* dev, const BoView& v, uint64_t off, const uint8_t* src, uint32_t n) {
     if (hw_mode(dev) && v.in_vram && dev->pipe_write) return dev->pipe_write(dev, v.vram + off, src, n);
     if (v.in_vram && dev->hw_wait_idle) dev->hw_wait_idle(dev); // the GPU only reaches VRAM BOs
-    volatile uint8_t* d = v.cpu + off;
-    for (uint32_t i = 0; i < n; ++i) d[i] = src[i];
+    copy_bytes(v.cpu + off, src, n);
     return true;
 }
 
@@ -778,7 +930,13 @@ int32_t surface_write(fb::FbDev* dev, const BoView& v, const uint8_t* cmd, uint3
     const auto row = static_cast<uint32_t>(f.row_bytes(w)), first = static_cast<uint32_t>(uint64_t{x} * f.bpp / 8);
     if (uint64_t{row} * h > uint64_t{words - 8u} * 4u) return abi::kErrInval;
     int32_t rc;
-    if (host_write_2d(dev, v, x, y, w, h, src, row, rc)) return rc;
+    if (host_write_2d(dev, v, x, y, w, h, src, row, rc) && (!v.tiled() || rc != abi::kErrNotImpl)) return rc;
+    if (v.tiled()) {
+        ColorView to;
+        if (!to.open(dev, v.color, {x, y, w, h}, false)) return abi::kErrIo;
+        for (uint32_t r = 0; r < h; ++r) copy_bytes(to.at() + size_t{r} * to.pitch(), src + size_t{r} * row, row);
+        return to.close(true) ? 0 : abi::kErrIo;
+    }
     if (hw_mode(dev) && v.in_vram && dev->pipe_write)
         return bo_write_rows(dev, v, uint64_t{y} * v.pitch + first, v.pitch, src, row, h) ? 0 : abi::kErrInval;
     if (v.in_vram && dev->hw_wait_idle) dev->hw_wait_idle(dev);
@@ -824,14 +982,16 @@ int32_t tex_write(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd, uint32_t wor
 int32_t buf_copy(fb::FbDev* dev, uint32_t pid, uint32_t dh, uint32_t doff, uint32_t sh, uint32_t soff, uint32_t n) {
     BoView d, s;
     if (!bo_view(dev, dh, pid, d) || !bo_view(dev, sh, pid, s) || doff > d.size || n > d.size - doff ||
-        soff > s.size || n > s.size - soff)
+        soff > s.size || n > s.size - soff || d.tiled() || s.tiled())
         return abi::kErrInval;
     if (hw_mode(dev) && d.in_vram && s.in_vram && dev->pipe_copy)
         return dev->pipe_copy(dev, d.vram + doff, s.vram + soff, n) ? 0 : abi::kErrInval;
     if ((d.in_vram || s.in_vram) && dev->hw_wait_idle) dev->hw_wait_idle(dev);
     volatile uint8_t* dp = d.cpu + doff;
     const volatile uint8_t* sp = s.cpu + soff;
-    if (dp < sp) {
+    if (dp + n <= sp || sp + n <= dp) {
+        copy_bytes(dp, sp, n);
+    } else if (dp < sp) {
         for (uint32_t i = 0; i < n; ++i) dp[i] = sp[i];
     } else {
         for (uint32_t i = n; i-- > 0;) dp[i] = sp[i];
@@ -845,11 +1005,7 @@ void tex_row_copy(volatile uint8_t* tp, volatile uint8_t* bp, uint64_t row, uint
                   uint32_t tb, bool to_buf) {
     const uint32_t zbytes = tb == 8 ? 4 : 3, sbyte = tb == 8 ? 4 : 3;
     if (!aspect || !zs) {
-        for (uint64_t i = 0; i < row; ++i) {
-            if (to_buf) bp[i] = tp[i];
-            else tp[i] = bp[i];
-        }
-        return;
+        return to_buf ? copy_bytes(bp, tp, row) : copy_bytes(tp, bp, row);
     }
     for (uint32_t i = 0; i < w; ++i) {
         volatile uint8_t* t = tp + i * tb;
@@ -866,9 +1022,59 @@ void tex_row_copy(volatile uint8_t* tp, volatile uint8_t* bp, uint64_t row, uint
     }
 }
 
-// Raw texel copy between a texture region and a buffer (kPipeCopyTexBuffer).
-int32_t tex_copy_buffer(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd) {
-    auto arg = [&](uint32_t i) { return abi::rd_le32(cmd + 4 * i); };
+// Rows between ranges in VRAM by the GPU, in order with its other work; false: left to the CPU
+bool gpu_copy_rows(fb::FbDev* dev, uint64_t dst, uint64_t dst_pitch, uint64_t src, uint64_t src_pitch, uint32_t row, uint32_t rows) {
+    if (dst < src + (rows - 1) * src_pitch + row && src < dst + (rows - 1) * dst_pitch + row) return false;
+    if (rows == 1 || (row == dst_pitch && row == src_pitch))
+        return dev->pipe_copy && dev->pipe_copy(dev, dst, src, uint64_t{row} * rows);
+    return dev->pipe_copy_rows && dev->pipe_copy_rows(dev, dst, dst_pitch, src, src_pitch, row, rows);
+}
+
+// tex_copy_buffer() for a colour BO in the driver's layout: the 2D engine, a blit, or the CPU through a view
+int32_t color_copy_buffer(fb::FbDev* dev, const BoView& t, const BoView& b, TexCopy& c, uint32_t& budget, const pipe::Rect& r,
+                          uint32_t boff, uint32_t row_bytes, bool to_buf) {
+    if (!hw_mode(dev)) return abi::kErrInval;
+    const uint32_t bytes = pipe::fmt_info(t.color.fmt).bytes, row = r.w * bytes;
+    if (!c.row && b.in_vram) {
+        fb::ColorSurf rows;
+        rows.vram_off = b.vram + boff, rows.fmt = t.color.fmt, rows.width = r.w, rows.height = r.h, rows.pitch = row_bytes;
+        rows.bytes = uint64_t{row_bytes} * (r.h - 1) + row;
+        fb::ColorOp op;
+        op.kind = fb::ColorOpKind::kCopy, op.bytes = bytes, op.w = r.w, op.h = r.h;
+        op.dst = to_buf ? &rows : &t.color, op.src = to_buf ? &t.color : &rows;
+        (to_buf ? op.sx : op.x) = r.x, (to_buf ? op.sy : op.y) = r.y;
+        if (dev->color_2d && dev->color_2d(dev, op)) return 0;
+        constexpr uint32_t kAlign = 256; // of what every driver draws to and samples
+        const bool fits = !(rows.vram_off % kAlign) && !(row_bytes % kAlign) && dev->pipe_2d_pitch && !(row_bytes % dev->pipe_2d_pitch);
+        const pipe::Surface ts = color_surface(t.color), bs = color_surface(rows);
+        const pipe::Rect all{0, 0, r.w, r.h};
+        if (fits && dev->pipe_blit && (to_buf ? dev->pipe_blit(dev, bs, all, ts, r, abi::PipeFilter::kNearest, false, false)
+                                              : dev->pipe_blit(dev, ts, r, bs, all, abi::PipeFilter::kNearest, false, false)))
+            return 0;
+    }
+    const uint32_t cost = (row + 63) / 64;
+    while (c.row < r.h) {
+        if (!budget) return kPipeMore;
+        const uint32_t most = budget / cost ? budget / cost : 1, n = most < r.h - c.row ? most : r.h - c.row;
+        budget -= budget / cost ? n * cost : budget;
+        if (b.in_vram && dev->hw_wait_idle) dev->hw_wait_idle(dev);
+        ColorView v;
+        if (!v.open(dev, t.color, {r.x, r.y + c.row, r.w, n}, to_buf)) return abi::kErrIo;
+        for (uint32_t i = 0; i < n; ++i) {
+            uint8_t *tp = v.at() + size_t{i} * v.pitch(), *bp = b.cpu + boff + uint64_t{c.row + i} * row_bytes;
+            to_buf ? copy_bytes(bp, tp, row) : copy_bytes(tp, bp, row);
+        }
+        if (!v.close(!to_buf)) return abi::kErrIo;
+        c.row += n;
+    }
+    c.row = 0;
+    return 0;
+}
+
+// Raw texel copy between a texture region and a buffer (kPipeCopyTexBuffer), from c.layer and c.row on. What the CPU
+// copies is taken off budget.
+int32_t tex_copy_buffer(fb::FbDev* dev, uint32_t pid, TexCopy& c, uint32_t& budget) {
+    auto arg = [&](uint32_t i) { return abi::rd_le32(c.cmd + 4 * i); };
     const uint32_t flags = arg(1), level = arg(3), layer = arg(4), x = arg(5), y = arg(6), w = arg(7), h = arg(8);
     const uint32_t layers = arg(9), boff = arg(11), row_bytes = arg(12), layer_bytes = arg(13);
     const bool to_buf = flags & abi::kPipeCopyToBuffer;
@@ -897,43 +1103,58 @@ int32_t tex_copy_buffer(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd) {
         (w % bw && x + w != lw) || (h % bw && y + h != lh))
         return abi::kErrInval;
     const uint32_t tb = aspect == abi::kPipeCopyStencil ? 1u : aspect == abi::kPipeCopyDepth && zs ? 4u : fi.bytes;
-    const uint64_t row = uint64_t{(w + bw - 1) / bw} * tb, rows = (h + bw - 1) / bw;
-    if (row_bytes < row || (layers > 1 && layer_bytes < row_bytes * rows)) return abi::kErrInval;
-    const uint64_t span = uint64_t{layers - 1} * layer_bytes + (rows - 1) * row_bytes + row;
-    if (boff > bv.size || span > bv.size - boff) return abi::kErrInval;
+    const uint32_t row = (w + bw - 1) / bw * tb, trow = (w + bw - 1) / bw * fi.bytes, rows = (h + bw - 1) / bw;
+    if (row_bytes < row || (layers > 1 && layer_bytes < uint64_t{row_bytes} * rows)) return abi::kErrInval;
+    const uint64_t span = uint64_t{layers - 1} * layer_bytes + uint64_t{rows - 1} * row_bytes + row;
+    if (boff > bv.size || span > bv.size - boff || bv.tiled()) return abi::kErrInval;
+    if (tv.tiled()) return color_copy_buffer(dev, tv, bv, c, budget, {x, y, w, h}, boff, row_bytes, to_buf);
     const uint64_t pitch = typed ? uint64_t{(lw + bw - 1) / bw} * fi.bytes : tv.pitch;
-    if (hw_mode(dev) && ((typed && (tv.tex.driver_layout || tv.tex.driver_zs)) || (!typed && bo_driver_zs(dev, tv)))) {
-        if (!typed) return abi::kErrNotImpl; // depth renderbuffers have no texture for the driver hooks
-        // driver layout: whole texel rows through the driver, read back first for reads and aspect writes
-        const bool read = to_buf || aspect;
-        if (!tv.in_vram || (!to_buf && !dev->pipe_tex_write) || (read && !dev->pipe_tex_read)) return abi::kErrNotImpl;
-        if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
-        const uint64_t trow = uint64_t{(w + bw - 1) / bw} * fi.bytes;
-        Vec<uint8_t> packed;
-        if (!packed.resize(trow * rows)) return abi::kErrNoMem;
-        pipe::Texture tt = tv.tex;
-        tt.mem = {tv.vram, tv.size};
-        for (uint32_t l = 0; l < layers; ++l) {
-            if (read && !dev->pipe_tex_read(dev, tt, level, layer + l, x, y, w, h, packed.data())) return abi::kErrInval;
-            for (uint64_t r = 0; r < rows; ++r)
-                tex_row_copy(packed.data() + r * trow, bv.cpu + boff + l * uint64_t{layer_bytes} + r * row_bytes, row, w,
-                             aspect, zs, fi.bytes, to_buf);
-            if (!to_buf && !dev->pipe_tex_write(dev, tt, level, layer + l, x, y, w, h, packed.data())) return abi::kErrInval;
-        }
-        return 0;
+    const bool own = hw_mode(dev) && (typed ? tv.tex.driver_layout || tv.tex.driver_zs : bo_driver_zs(dev, tv));
+    const bool read = to_buf || aspect; // aspect writes keep the other bits
+    if (own) {
+        // depth renderbuffers have no texture for the driver hooks
+        if (!typed || !tv.in_vram || (!to_buf && !dev->pipe_tex_write) || (read && !dev->pipe_tex_read)) return abi::kErrNotImpl;
     }
-    if ((tv.in_vram || bv.in_vram) && dev->hw_wait_idle) dev->hw_wait_idle(dev);
-    for (uint32_t l = 0; l < layers; ++l) {
-        const uint64_t tbase = typed ? pipe::linear_offset(tv.tex, level, layer + l) : 0;
-        if (tbase + (uint64_t{y / bw} + rows - 1) * pitch + uint64_t{x / bw} * fi.bytes + uint64_t{(w + bw - 1) / bw} * fi.bytes > tv.size)
-            return abi::kErrInval;
-        for (uint64_t r = 0; r < rows; ++r) {
-            volatile uint8_t* tp = tv.cpu + tbase + (y / bw + r) * pitch + uint64_t{x / bw} * fi.bytes;
-            volatile uint8_t* bp = bv.cpu + boff + l * uint64_t{layer_bytes} + r * row_bytes;
-            tex_row_copy(tp, bp, row, w, aspect, zs, fi.bytes, to_buf);
+    auto buf_at = [&](uint32_t l, uint32_t r) { return boff + uint64_t{l} * layer_bytes + uint64_t{r} * row_bytes; };
+    auto tex_at = [&](uint32_t l, uint32_t r) {
+        return (typed ? pipe::linear_offset(tv.tex, level, layer + l) : 0) + (uint64_t{y / bw} + r) * pitch + uint64_t{x / bw} * fi.bytes;
+    };
+    if (!own && tex_at(layers - 1, rows - 1) + trow > tv.size) return abi::kErrInval;
+    if (!own && hw_mode(dev) && tv.in_vram && bv.in_vram && !(aspect && zs) && !c.row) {
+        for (; c.layer < layers; ++c.layer) {
+            const uint64_t t = tv.vram + tex_at(c.layer, 0), b = bv.vram + buf_at(c.layer, 0);
+            if (!(to_buf ? gpu_copy_rows(dev, b, row_bytes, t, pitch, row, rows) : gpu_copy_rows(dev, t, pitch, b, row_bytes, row, rows)))
+                break;
         }
+    }
+    if (c.layer == layers) return 0;
+    if ((tv.in_vram || bv.in_vram) && dev->hw_wait_idle) dev->hw_wait_idle(dev);
+    constexpr uint32_t kUnit = 64; // bytes that count as one vertex
+    const uint32_t cost = (trow + kUnit - 1) / kUnit;
+    Vec<uint8_t> packed; // driver layout: whole texel rows go through the driver
+    pipe::Texture tt = tv.tex;
+    tt.mem = {tv.vram, tv.size};
+    while (c.layer < layers) {
+        if (!budget) return kPipeMore;
+        const uint32_t most = budget / cost ? budget / cost : 1, l = c.layer, r0 = c.row;
+        const uint32_t n = most < rows - r0 ? most : rows - r0, ty = y + r0 * bw, th = n * bw < h - r0 * bw ? n * bw : h - r0 * bw;
+        budget -= budget / cost ? n * cost : budget;
+        if (own && !packed.resize(size_t{trow} * n)) return abi::kErrNoMem;
+        if (own && read && !dev->pipe_tex_read(dev, tt, level, layer + l, x, ty, w, th, packed.data())) return abi::kErrInval;
+        for (uint32_t r = 0; r < n; ++r)
+            tex_row_copy(own ? packed.data() + size_t{r} * trow : tv.cpu + tex_at(l, r0 + r), bv.cpu + buf_at(l, r0 + r), row, w,
+                         aspect, zs, fi.bytes, to_buf);
+        if (own && !to_buf && !dev->pipe_tex_write(dev, tt, level, layer + l, x, ty, w, th, packed.data())) return abi::kErrInval;
+        c.row += n;
+        if (c.row == rows) c.row = 0, ++c.layer;
     }
     return 0;
+}
+
+int32_t tex_copy_turn(fb::FbDev* dev, PipeClient& pc, uint32_t pid, uint32_t& budget) {
+    const int32_t r = tex_copy_buffer(dev, pid, pc.copy, budget);
+    pc.copy.more = r == kPipeMore;
+    return r;
 }
 
 // Rect inside the surface, computed without wrap.
@@ -952,6 +1173,7 @@ int32_t cpu_blit(fb::FbDev* dev, const pipe::Surface& ds, const pipe::Surface& s
     } d, r;
     auto stage = [&](Stage& t, const pipe::Surface& s, int64_t x0, int64_t y0, int64_t x1, int64_t y1) {
         t.s = s, t.box = {};
+        if (s.tiling) return static_cast<int>(abi::kErrNotImpl);
         if (s.pitch) return t.s.mem.vram += reinterpret_cast<uintptr_t>(dev->pixels), 0;
         if (!dev->pipe_tex_read || !dev->pipe_tex_write) return static_cast<int>(abi::kErrNotImpl);
         x0 = x0 < 0 ? 0 : x0, y0 = y0 < 0 ? 0 : y0;
@@ -1139,8 +1361,13 @@ int32_t fixed_draw(fb::FbDev* dev, PipeClient& pc, uint32_t pid, uint32_t& budge
     return ++g_pipe_hw_draws, pc.st.dirty = 0, 0;
 }
 
+// Primitives the tessellator makes of a patch, as draws of them
+abi::PipePrim tess_prim(const shader::Module& tes) {
+    return tes.point_mode ? abi::PipePrim::kPoints : tes.domain == shader::Domain::kIsolines ? abi::PipePrim::kLines : abi::PipePrim::kTriangles;
+}
+
 int32_t run_draw(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const pipe::Draw& d, uint32_t& budget) {
-    if (d.prim > abi::PipePrim::kTriangleStripAdj || !d.count || !d.instances || d.instances > kMaxInstances)
+    if (d.prim > abi::PipePrim::kPatches || !d.count || !d.instances || d.instances > kMaxInstances)
         return abi::kErrInval;
     if (d.indexed && (pc.ib.handle == kPipeNone)) return abi::kErrInval;
     if (pc.fixed) {
@@ -1149,7 +1376,9 @@ int32_t run_draw(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const pipe::Draw&
         return fixed_draw(dev, pc, pid, budget);
     }
     if (const int32_t r = resolve(dev, pc, pid, true, d.indexed)) return r;
-    if (pc.st.gs_ir && d.prim != gs_draw_prim(pc.st.gs_ir->gs_in, d.prim)) return abi::kErrInval;
+    if ((d.prim == abi::PipePrim::kPatches) != (pc.st.tes_ir != nullptr)) return abi::kErrInval;
+    const abi::PipePrim prim = pc.st.tes_ir ? tess_prim(*pc.st.tes_ir) : d.prim;
+    if (pc.st.gs_ir && prim != gs_draw_prim(pc.st.gs_ir->gs_in, prim)) return abi::kErrInval;
     const SwMem sm(dev);
     // state the driver cannot execute runs in software for this draw only
     reason_clear(dev);
@@ -1226,38 +1455,7 @@ int32_t resolve_compute(fb::FbDev* dev, PipeClient& pc, uint32_t pid, bool force
         if (!b.size || !bo_view(dev, b.handle, pid, v) || !bo_mem(dev, v, b.offset, b.size, st.sbuf[sb.binding]))
             return abi::kErrInval;
     }
-    for (pipe::Image& im : st.img) im = {};
-    for (const shader::Image& si : cs->ir->images) {
-        if (si.unit >= pipe::kMaxImages) return abi::kErrInval;
-        const ImgBind& b = pc.img[si.unit];
-        if (b.handle == kPipeNone) continue;
-        BoView v;
-        pipe::Image& im = st.img[si.unit];
-        if (b.buffer != (si.target == shader::TexTarget::kBuffer)) return abi::kErrInval;
-        if (b.buffer) {
-            if (!bo_view(dev, b.handle, pid, v) || v.tex.fmt != PipeFmt::kNone ||
-                !bo_mem(dev, v, b.first_layer, uint64_t{b.layers} * pipe::fmt_info(b.fmt).bytes, im.tex.mem))
-                return abi::kErrInval;
-            im.tex.fmt = b.fmt, im.tex.target = abi::PipeTexTarget::kBuffer;
-            im.tex.width = b.layers, im.tex.height = im.tex.depth = im.tex.levels = im.tex.layers = 1;
-            continue;
-        }
-        if (!bo_view(dev, b.handle, pid, v) || v.tex.fmt == PipeFmt::kNone || v.tex.samples > 1 || b.level >= v.tex.levels ||
-            !bo_mem(dev, v, 0, v.size, im.tex.mem))
-            return abi::kErrInval;
-        const bool is3d = v.tex.target == abi::PipeTexTarget::k3D;
-        const uint32_t depth = is3d ? 1 : v.tex.depth, first = b.first_layer;
-        const uint32_t n = b.layers ? b.layers : (first < depth ? depth - first : 0);
-        if (first >= depth || !n || n > depth - first) return abi::kErrInval;
-        const PipeFmt f = b.fmt != PipeFmt::kNone ? b.fmt : v.tex.fmt;
-        if (!pipe::fmt_view_ok(v.tex.fmt, f) || pipe::fmt_info(f).compressed || pipe::fmt_info(f).kind == pipe::kDepth)
-            return abi::kErrInval;
-        const pipe::Mem m = im.tex.mem;
-        im.tex = v.tex;
-        im.tex.mem = m, im.tex.fmt = f, im.level = b.level;
-        if (!is3d) im.tex.first_layer = first, im.tex.layers = n;
-    }
-    return 0;
+    return resolve_images(dev, pid, *cs->ir, pc.img, st.img, pipe::kMaxImages);
 }
 
 bool sw_linear_compute(const pipe::State& st) {
@@ -1413,6 +1611,7 @@ void pipe_client_destroy(fb::FbDev* dev, PipeClient* pc) {
     if (!pc) return;
     const uint64_t token = pc->shaders.empty() ? 0 : release_token(dev);
     for (ShaderObj& s : pc->shaders) shader_retire(dev, s, token);
+    for (PassControl& p : pc->pass) shader_retire(dev, p.obj, token);
     for (QueryObj* q : pc->queries) query_free(dev, *pc, q);
     destroy(pc);
 }
@@ -1582,7 +1781,7 @@ bool needs_shaders(GpuCmdOp op) {
 
 int32_t pipe_resume(fb::FbDev* dev, PipeClient& pc, uint32_t pid, uint32_t& budget) {
     const FixedScope scope(pc.fixed);
-    return fixed_draw(dev, pc, pid, budget);
+    return pc.copy.more ? tex_copy_turn(dev, pc, pid, budget) : fixed_draw(dev, pc, pid, budget);
 }
 
 uint32_t upload_head(GpuCmdOp op) { return op == GpuCmdOp::kBufWrite ? 4 : op == GpuCmdOp::kTexWrite ? 8 : 0; }
@@ -1641,7 +1840,21 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
         const uint32_t gid = need(4) ? arg(3) : 0;
         const ShaderObj* gs = gid ? find_shader(pc, gid) : nullptr;
         if (gid && (!gs || gs->ir->stage != shader::Stage::kGeometry)) return abi::kErrInval;
-        pc.vs_id = arg(1), pc.fs_id = arg(2), pc.gs_id = gid, st.dirty |= pipe::kDirtyShaders;
+        const uint32_t tc = need(6) ? arg(4) : 0, te = need(6) ? arg(5) : 0;
+        const ShaderObj *tcs = tc ? find_shader(pc, tc) : nullptr, *tes = te ? find_shader(pc, te) : nullptr;
+        if ((tc && (!te || !tcs || tcs->ir->stage != shader::Stage::kTessCtrl)) || (te && (!tes || tes->ir->stage != shader::Stage::kTessEval)))
+            return abi::kErrInval;
+        pc.vs_id = arg(1), pc.fs_id = arg(2), pc.gs_id = gid, pc.tcs_id = tc, pc.tes_id = te, st.dirty |= pipe::kDirtyShaders;
+        return 0;
+    }
+    case GpuCmdOp::kPipeSetTessellation: {
+        abi::PipeCaps caps;
+        pipe_caps(dev, caps);
+        if (!(caps.features2 & abi::kPipeFeat2Tessellation)) return abi::kErrNotImpl;
+        if (!need(8) || !arg(1) || arg(1) > caps.max_patch_vertices || arg(1) > shader::kMaxPatchVertices) return abi::kErrInval;
+        st.patch_vertices = arg(1);
+        for (uint32_t i = 0; i < 6; ++i) st.tess_levels[i] = argf(2 + i);
+        st.dirty |= pipe::kDirtyShaders | pipe::kDirtyCbufs;
         return 0;
     }
     case GpuCmdOp::kPipeSetTargets: {
@@ -1912,7 +2125,7 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
     case GpuCmdOp::kPipeSetStorageBuffer: {
         const uint32_t stage = arg(1), slot = arg(2);
         if (!need(6) || stage >= pipe::kStages || slot >= pipe::kMaxStorageBufs) return abi::kErrInval;
-        if (stage != pipe::kStageCs) { // read-only ranges of graphics stages
+        if (stage != pipe::kStageCs) {
             abi::PipeCaps caps;
             pipe_caps(dev, caps);
             if (!caps.max_gfx_storage_bufs) return abi::kErrNotImpl;
@@ -1930,21 +2143,21 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
         if (!need(8) || stage >= pipe::kStages || slot >= pipe::kMaxImages ||
             (fmt != kPipeNone && fmt >= static_cast<uint32_t>(PipeFmt::kCount)))
             return abi::kErrInval;
-        if (stage != 2) return abi::kErrNotImpl;
-        ImgBind& b = pc.img[slot];
+        if (const int32_t r = gfx_image_slot(dev, stage, slot)) return r;
+        ImgBind& b = stage == pipe::kStageCs ? pc.img[slot] : pc.gfx_img[stage][slot];
         b = {};
         b.handle = arg(3), b.fmt = fmt == kPipeNone ? PipeFmt::kNone : static_cast<PipeFmt>(fmt);
         b.level = arg(5), b.first_layer = arg(6), b.layers = arg(7);
-        st.dirty |= pipe::kDirtyCompute;
+        st.dirty |= stage == pipe::kStageCs ? pipe::kDirtyCompute : pipe::kDirtyCbufs;
         return 0;
     }
     case GpuCmdOp::kPipeSetStorageTexelBuffer: {
         const uint32_t stage = arg(1), slot = arg(2), h = arg(3), fmt = arg(4);
         if (!need(7) || stage >= pipe::kStages || slot >= pipe::kMaxImages) return abi::kErrInval;
-        if (stage != 2) return abi::kErrNotImpl;
-        ImgBind& b = pc.img[slot];
+        if (const int32_t r = gfx_image_slot(dev, stage, slot)) return r;
+        ImgBind& b = stage == pipe::kStageCs ? pc.img[slot] : pc.gfx_img[stage][slot];
         b = {};
-        st.dirty |= pipe::kDirtyCompute;
+        st.dirty |= stage == pipe::kStageCs ? pipe::kDirtyCompute : pipe::kDirtyCbufs;
         if (h == kPipeNone) return 0;
         if (fmt >= static_cast<uint32_t>(PipeFmt::kCount) || !pipe::fmt_is_texture(static_cast<PipeFmt>(fmt)) ||
             pipe::fmt_info(static_cast<PipeFmt>(fmt)).compressed || pipe::fmt_info(static_cast<PipeFmt>(fmt)).kind == pipe::kDepth)
@@ -2020,7 +2233,7 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
     case GpuCmdOp::kBufWrite: {
         BoView v;
         const uint32_t off = arg(2), n = arg(3);
-        if (!need(4) || n > (words - 4u) * 4u || !bo_view(dev, arg(1), pid, v) || off > v.size || n > v.size - off)
+        if (!need(4) || n > (words - 4u) * 4u || !bo_view(dev, arg(1), pid, v) || off > v.size || n > v.size - off || v.tiled())
             return abi::kErrInval;
         return bo_write(dev, v, off, payload ? payload : cmd + 16, n) ? 0 : abi::kErrInval;
     }
@@ -2032,7 +2245,11 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
     case GpuCmdOp::kPipeQueryBegin: return need(4) ? query_begin(dev, pc, arg(1), arg(2), arg(3)) : abi::kErrInval;
     case GpuCmdOp::kPipeQueryEnd: return need(2) ? query_end(dev, pc, arg(1)) : abi::kErrInval;
     case GpuCmdOp::kPipeQueryDestroy: return need(2) ? query_destroy(dev, pc, arg(1)) : abi::kErrInval;
-    case GpuCmdOp::kPipeCopyTexBuffer: return need(14) ? tex_copy_buffer(dev, pid, cmd) : abi::kErrInval;
+    case GpuCmdOp::kPipeCopyTexBuffer:
+        if (!need(14)) return abi::kErrInval;
+        pc.copy = {};
+        __builtin_memcpy(pc.copy.cmd, cmd, sizeof(pc.copy.cmd));
+        return tex_copy_turn(dev, pc, pid, budget);
     default: return abi::kErrInval;
     }
 }

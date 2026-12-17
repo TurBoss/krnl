@@ -60,9 +60,9 @@ TexImage tex_image(const Device&, const P::Texture& t, const TexLayout& y, uint3
 uint32_t target_rows(const Device&, ShadowKind, uint32_t height) { return align(height, 32); }
 
 const HwCaps& hw_caps(const Device&) {
-    static constexpr HwCaps kCaps = {.samples = 1 | 2 | 4 | 8 | 16, .system_copies = true, .storage_range = 0xfffffffcu,
+    static constexpr HwCaps kCaps = {.samples = 1 | 2 | 4 | 8 | 16, .system_copies = true, .storage_range = 0xfffffffcu, .gfx_stores = true,
                                      .sample_shading = true, .bptc = true, .multi_viewport = true, .cull_distance = true,
-                                     .stencil_views = true, .empty_samples = true};
+                                     .stencil_views = true, .empty_samples = true, .tessellation = true};
     return kCaps;
 }
 

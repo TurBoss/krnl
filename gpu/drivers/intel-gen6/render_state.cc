@@ -79,7 +79,7 @@ void fill_surface(uint32_t* p, const HwSurf& h, bool rt) {
         buffer_size(r, h.width);
         return r.pack(p);
     }
-    r.TiledSurface = h.tiled_y;
+    r.TiledSurface = h.tiled_y || h.tiled_x;
     r.TileWalk = h.tiled_y ? RENDER_SURFACE_STATE::TILEWALK_YMAJOR : RENDER_SURFACE_STATE::TILEWALK_XMAJOR;
     r.SurfaceArray = h.type != kSurftype3D;
     r.SurfaceArraySpacing = h.mip_rows ? RENDER_SURFACE_STATE::ARYSPC_FULL : RENDER_SURFACE_STATE::ARYSPC_LOD0;
@@ -376,9 +376,9 @@ bool emit_constants(Batch& b, const DrawSetup& s, StageState st[3]) {
     const P::CoordRows fc = P::coord_rows(s.rs.flags, s.rs.coord_row, s.fb_height);
     const uint32_t fdrv[4] = {fbits(fc.scale), fbits(fc.offset), 0, 0};
     bool copied = false;
-    if (!push_constants(b, vs, s.stage[0].cb, vdrv, st[0].push, copied, copy_dword) ||
-        !push_constants(b, fs, s.stage[1].cb, fdrv, st[1].push, copied, copy_dword) ||
-        (gs && !push_constants(b, *gs, s.gs_stage->cb, fdrv, st[2].push, copied, copy_dword)))
+    if (!push_constants(b, vs, s.stage[0], vdrv, st[0].push, copied, copy_dword) ||
+        !push_constants(b, fs, s.stage[1], fdrv, st[1].push, copied, copy_dword) ||
+        (gs && !push_constants(b, *gs, *s.gs_stage, fdrv, st[2].push, copied, copy_dword)))
         return false;
     if (copied) { // the copies land before the constants are read
         PIPE_CONTROL pc;
@@ -717,7 +717,7 @@ bool draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows& row
     }
     for (uint32_t k = 0; k < kCountKinds; ++k) store_count(b, k, s.count[k].begin);
     T3DPRIMITIVE p;
-    p.PrimitiveTopologyType = topology(s.draw.prim);
+    p.PrimitiveTopologyType = topology(s);
     p.VertexAccessType = s.draw.indexed ? T3DPRIMITIVE::RANDOM : T3DPRIMITIVE::SEQUENTIAL;
     p.VertexCountPerInstance = s.draw.count, p.StartVertexLocation = s.draw.first;
     p.InstanceCount = s.draw.instances, p.StartInstanceLocation = s.draw.base_instance;
