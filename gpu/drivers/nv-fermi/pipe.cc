@@ -150,6 +150,14 @@ namespace {
 
 // ---- framebuffer ----
 
+// Colour target format (Mesa nv50_formats.c render targets: integer, snorm, sRGB, 16-bit normalized and more)
+uint32_t rt_code(PipeFmt f) {
+    const P::FmtInfo& fi = P::fmt_info(f);
+    return f == PipeFmt::kNone || f >= PipeFmt::kCount || fi.compressed || fi.kind == P::kDepth ? 0u : nv::g80::rt_fmt(f);
+}
+
+bool int_target(const P::Surface& s) { return s.valid() && P::fmt_is_integer(s.fmt); }
+
 struct Fb {
     uint32_t w = 0, h = 0;
     bool any_linear = false;
@@ -173,18 +181,18 @@ bool emit_color(Device& d, Pb& pb, uint32_t i, const P::Surface& s, Fb& fb) {
         pb.sq(k3d, 0x0800 + i * 0x40, 0, 0, 64, 0, 0, 0, 1, 0, 0);
         return true;
     }
-    const TexFmt& f = tex_fmt(s.fmt);
+    const uint32_t rt = rt_code(s.fmt);
     Level lv;
     Layout ly;
-    if (!f.rt) return no(d, "colour target format", ev(s.fmt));
+    if (!rt) return no(d, "colour target format", ev(s.fmt));
     if (!surf_level(s, lv, ly)) return no(d, "colour target level or size");
     if (s.pitch) {
         const uint64_t va = gpu_va(d, kVmBase, s.mem);
-        pb.sq(k3d, 0x0800 + i * 0x40, hi(va), lo(va), s.pitch, s.height, f.rt, 0x1000, 1, 0, 0);
+        pb.sq(k3d, 0x0800 + i * 0x40, hi(va), lo(va), s.pitch, s.height, rt, 0x1000, 1, 0, 0);
         fb.any_linear = true;
     } else {
         const uint64_t va = gpu_va(d, kVmBlBase, s.mem) + lv.off;
-        pb.sq(k3d, 0x0800 + i * 0x40, hi(va), lo(va), lv.width, lv.height, f.rt, (ly.l3d ? 1u << 16 : 0u) | lv.tile,
+        pb.sq(k3d, 0x0800 + i * 0x40, hi(va), lo(va), lv.width, lv.height, rt, (ly.l3d ? 1u << 16 : 0u) | lv.tile,
               s.layer + 1, static_cast<uint32_t>(ly.layer_stride >> 2), s.layer);
     }
     fb.w = fb.w < lv.width ? fb.w : lv.width;
@@ -194,6 +202,7 @@ bool emit_color(Device& d, Pb& pb, uint32_t i, const P::Surface& s, Fb& fb) {
 
 bool emit_fb(Device& d, Pb& pb, const P::State& st, Fb& fb) {
     fb = {0xffffffffu, 0xffffffffu, false};
+    pb.imm(k3d, 0x15b8, 1); // FRAMEBUFFER_SRGB: sRGB targets encode
     for (uint32_t i = 0; i < st.ncolor; ++i)
         if (!emit_color(d, pb, i, st.color[i], fb)) return false;
     if (st.zs.valid()) {
@@ -305,7 +314,8 @@ using nv::g80::blend_eq;
 using nv::g80::blend_fac;
 using nv::g80::color_mask;
 
-// Factors of a second colour the program does not deliver are undefined in the APIs: no blending
+// Factors of a second colour the program does not deliver are undefined in the APIs: no blending. Integer targets
+// do not blend either (the APIs' rule; Mesa's state tracker clears their enables, nvc0 does not)
 bool dual_missing(const P::State& st, uint32_t i) {
     return st.blend[i].dual_source() && (i || !st.fs || !prog(st.fs)->dual_source);
 }
@@ -317,12 +327,14 @@ void emit_blend(Pb& pb, const P::State& st) {
         same = same && __builtin_memcmp(&st.blend[i], &st.blend[0], sizeof(P::Blend)) == 0;
     // dual source blending only reaches target 0
     same = same && (n == 1 || !st.blend[0].dual_source());
-    pb.imm(k3d, 0x19c4, 0);
+    // LOGIC_OP_ENABLE, LOGIC_OP (GL enum) replace blending (Mesa nvc0_blend_state_create)
+    const bool logic = st.blend[0].logic;
+    pb.sq(k3d, 0x19c4, logic ? 1 : 0, 0x1500u + static_cast<uint32_t>(st.blend[0].logic_op));
     pb.imm(k3d, 0x12e4, same ? 0 : 1);
     if (same) {
         const P::Blend& b = st.blend[0];
-        const bool on = b.enable && !dual_missing(st, 0);
-        for (uint32_t i = 0; i < P::kMaxTargets; ++i) pb.sq(k3d, 0x1360 + i * 4, on ? 1 : 0);
+        const bool on = b.enable && !logic && !dual_missing(st, 0);
+        for (uint32_t i = 0; i < P::kMaxTargets; ++i) pb.sq(k3d, 0x1360 + i * 4, on && !int_target(st.color[i]) ? 1 : 0);
         if (b.enable) {
             pb.sq(k3d, 0x1340, blend_eq(b.eq_rgb), blend_fac(b.src_rgb, false), blend_fac(b.dst_rgb, false),
                   blend_eq(b.eq_a), blend_fac(b.src_a, true));
@@ -334,7 +346,7 @@ void emit_blend(Pb& pb, const P::State& st) {
         pb.imm(k3d, 0x0f90, 0);
         for (uint32_t i = 0; i < n; ++i) {
             const P::Blend& b = st.blend[i];
-            pb.sq(k3d, 0x1360 + i * 4, b.enable && !dual_missing(st, i) ? 1 : 0);
+            pb.sq(k3d, 0x1360 + i * 4, b.enable && !logic && !dual_missing(st, i) && !int_target(st.color[i]) ? 1 : 0);
             pb.sq(k3d, 0x1e00 + i * 0x20, 1, blend_eq(b.eq_rgb), blend_fac(b.src_rgb, false),
                   blend_fac(b.dst_rgb, false), blend_eq(b.eq_a), blend_fac(b.src_a, true), blend_fac(b.dst_a, true));
             pb.sq(k3d, 0x1a00 + i * 4, color_mask(b.color_mask));
@@ -631,7 +643,9 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
         if (!c.valid || !same(&l.rs, &st.rs, sizeof(st.rs))) emit_raster(pb, st.rs);
         if (!c.valid || l.rs.clip_mask != st.rs.clip_mask || c.last_prog[0] != progs[0])
             pb.sq(k3d, 0x1510, st.rs.clip_mask & progs[0]->clip_mask);
-        if (!c.valid || l.ncolor != st.ncolor || !same(l.blend, st.blend, sizeof(st.blend)) ||
+        bool ints_same = true; // integer targets turn blending off
+        for (uint32_t i = 0; i < P::kMaxTargets; ++i) ints_same &= int_target(l.color[i]) == int_target(st.color[i]);
+        if (!c.valid || l.ncolor != st.ncolor || !same(l.blend, st.blend, sizeof(st.blend)) || !ints_same ||
             !same(l.blend_color, st.blend_color, sizeof(st.blend_color)) || (st.blend[0].dual_source() && l.fs != st.fs))
             emit_blend(pb, st);
         if (!c.valid || !same(&l.ds, &st.ds, sizeof(st.ds)) || l.zs.fmt != st.zs.fmt || l.zs.valid() != st.zs.valid())
@@ -733,13 +747,35 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
     return true;
 }
 
+namespace {
+
+void clear_words(const P::Surface& s, const P::Clear& cl, uint32_t* w) {
+    if (!int_target(s)) {
+        for (uint32_t k = 0; k < 4; ++k) w[k] = fu(cl.color[k]);
+        return;
+    }
+    const nv::ImgFmt f = nv::img_fmt(s.fmt);
+    for (uint32_t k = 0; k < 4; ++k) {
+        const uint32_t b = f.bits[k] ? f.bits[k] : 32, v = cl.color_bits[k];
+        if (f.kind == nv::kImgSint) {
+            const int64_t lo_ = -(int64_t{1} << (b - 1)), hi_ = (int64_t{1} << (b - 1)) - 1, x = static_cast<int32_t>(v);
+            w[k] = static_cast<uint32_t>(static_cast<int32_t>(x < lo_ ? lo_ : x > hi_ ? hi_ : x));
+        } else {
+            const uint64_t hi_ = (uint64_t{1} << b) - 1;
+            w[k] = static_cast<uint32_t>(v > hi_ ? hi_ : v);
+        }
+    }
+}
+
+} // namespace
+
 bool pipe_clear(FbDev* self, P::State& st, const P::Clear& cl) {
     Device& d = dev(self);
     Accel& a = *d.accel;
     PipeCtx& c = ctx(d);
     if (!a.pipe_state) c.valid = false;
     const bool masks = !(cl.mask & abi::kPipeClearNoMasks);
-    Pb pb(d, 142 + 12 * P::kMaxTargets + kPipeLeaveWords);
+    Pb pb(d, 142 + 17 * P::kMaxTargets + kPipeLeaveWords);
     if (!pb.ok()) return no(d, "push buffer");
     samplecnt(pb, c, false); // clears add no samples
     Fb fb;
@@ -772,14 +808,23 @@ bool pipe_clear(FbDev* self, P::State& st, const P::Clear& cl) {
     }
     bool first = true;
     if (cl.mask & abi::kPipeClearColor) {
-        pb.sq(k3d, 0x0d80, fu(cl.color[0]), fu(cl.color[1]), fu(cl.color[2]), fu(cl.color[3]));
+        // CLEAR_COLOR words per target: floats, or integers clamped to the target's components (as gpu::sw); one
+        // CLEAR_COLOR for each set of targets with the same words
+        uint32_t words[P::kMaxTargets][4];
+        bool done[P::kMaxTargets]{};
+        for (uint32_t i = 0; i < st.ncolor; ++i) clear_words(st.color[i], cl, words[i]);
         for (uint32_t i = 0; i < st.ncolor; ++i) {
-            if (!st.color[i].valid()) continue;
-            const uint8_t m = masks ? st.blend[i].color_mask : 0xf;
-            const uint32_t mode = (m & 0xf) << 2;
-            if (!mode && !(first && zs_mode)) continue;
-            pb.sq(k3d, 0x19d0, mode | i << 6 | (first ? zs_mode : 0));
-            first = false;
+            if (done[i] || !st.color[i].valid()) continue;
+            pb.sq(k3d, 0x0d80, words[i][0], words[i][1], words[i][2], words[i][3]);
+            for (uint32_t j = i; j < st.ncolor; ++j) {
+                if (done[j] || !st.color[j].valid() || !same(words[j], words[i], sizeof(words[i]))) continue;
+                done[j] = true;
+                const uint8_t m = masks ? st.blend[j].color_mask : 0xf;
+                const uint32_t mode = (m & 0xf) << 2;
+                if (!mode && !(first && zs_mode)) continue;
+                pb.sq(k3d, 0x19d0, mode | j << 6 | (first ? zs_mode : 0));
+                first = false;
+            }
         }
     }
     if (first && zs_mode) pb.sq(k3d, 0x19d0, zs_mode);
@@ -1274,19 +1319,18 @@ void pipe_caps(FbDev*, abi::PipeCaps& c) {
     c.point_size_gran = c.line_width_gran = fu(0.1f);
 }
 
-// Formats as this backend's draws, textures and vertex fetch accept them: colour targets of the TIC table (sRGB
-// formats share the unorm entry without encoding, so they do not render), texel buffers, no multisampling
+// Formats as this backend's draws, textures and vertex fetch accept them: colour targets of nv::g80::rt_fmt
+// (integer ones without blending), texel buffers, no multisampling
 uint32_t pipe_fmt_caps(FbDev*, PipeFmt f) {
     uint32_t c = vtx_fmt(f) ? abi::kFmtCapVertex : 0u;
     if (f == PipeFmt::kNone || f >= PipeFmt::kCount) return c;
     if (buf_fmt(f).size) c |= abi::kFmtCapTexBuffer;
     if (!P::fmt_is_texture(f)) return c;
-    const P::FmtInfo& fi = P::fmt_info(f);
     const TexFmt& t = tex_fmt(f);
     const bool integer = P::fmt_is_integer(f);
     if (t.size && !integer) c |= abi::kFmtCapFilter;
     const bool zs = t.zeta && f != PipeFmt::kZ32FloatS8X24Uint;
-    const bool colour = t.rt && !fi.srgb && !fi.compressed && fi.kind != P::kDepth;
+    const bool colour = rt_code(f) != 0;
     if (zs || colour) c |= abi::kFmtCapRender;
     if (colour && !integer) c |= abi::kFmtCapBlend;
     return c;

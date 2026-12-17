@@ -853,6 +853,34 @@ Mesa's rnndb calls 0x1114 `WRCACHE_FLUSH` (X:786), but the official header names
 
 ---
 
+### 4.5 Colour target formats, integer targets, logic op and clears (programmable pipe)
+
+Sources: Mesa nv50_formats.c (render target codes and U_IC = U_IB on 0xc0: the snorm and 16-bit normalized
+targets blend), nvc0_blend_state_create, nvc0_clear; envytools gf100_3d.xml (FRAMEBUFFER_SRGB 0x15b8, LOGIC_OP_ENABLE
+0x19c4, LOGIC_OP 0x19c8). No Mesa code is copied.
+
+- **Formats.** RT_FORMAT comes from `nv::g80::rt_fmt`: the TIC table targets plus sRGB (0xd6, 0xd0), snorm, 16-bit
+  normalized, RG16F, RG32F and the integer formats (0xf6 R8UI ... 0xc1 RGBA32I, 0xd2 RGB10A2UI). Every non-integer
+  one blends (kFmtCapBlend), integer ones render only. The 2D engine blit still takes only the TIC table targets.
+- **sRGB.** Every framebuffer emission writes FRAMEBUFFER_SRGB = 1, so sRGB targets encode (and blend in linear
+  space); Mesa nvc0 never writes the method and relies on its default. With sRGB textures decoding (TIC and TSC
+  SRGB_CONVERSION) the driver reports kPipeFeatSrgb, and with the wide formats sampling and rendering,
+  kPipeFeatFmtWide.
+- **Integer targets** do not blend: their BLEND_ENABLE(i) is 0 whatever the blend state (Mesa's state tracker
+  clears them, nvc0 does not), and a draw whose targets change between integer and not re-emits the enables. Dual
+  source blending only reaches target 0 and is off for an integer target 0 like any blending.
+- **Logic op.** kPipeSetLogicOp sets LOGIC_OP_ENABLE and LOGIC_OP = 0x1500 + op (the GL enum order of PipeLogicOp)
+  and clears every BLEND_ENABLE, as nvc0_blend_state_create does. It applies to every bound target.
+- **Clears.** CLEAR_COLOR 0x0d80 holds float bits for float and normalized targets and, for integer targets,
+  `Clear::color_bits` clamped to each component's range (as gpu::sw), so the hardware never sees out-of-range
+  values. Targets with the same words share one CLEAR_COLOR, then one CLEAR_BUFFERS each.
+
+**UNVERIFIED on hardware:**
+- FRAMEBUFFER_SRGB = 1 as the switch for sRGB encoding and linear blending of sRGB targets.
+- Logic op on float targets bound together with normalized ones (the APIs leave float targets unchanged by the
+  logic op; nothing here keeps the hardware from applying it).
+- CLEAR_COLOR words taken as raw integers by integer targets (Mesa nvc0_clear relies on it).
+
 # Part B: push buffer, 2D class 0x902D, M2MF 0x9039, TIC/TSC
 
 Copyright (c) 2026 René Rebe <rene@exactco.de>
