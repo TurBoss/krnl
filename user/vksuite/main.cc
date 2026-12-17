@@ -5282,6 +5282,46 @@ void test_pipeline_statistics() {
         for (VkShaderModule s : m) vkDestroyShaderModule(C.dev, s, nullptr);
     }
 
+    // two patches of quads in point mode with 21 points each, control shaders with four invocations
+    if (C.features.tessellationShader) {
+        VkShaderModule m[4] = {MODULE(kSpv_gs_adj_vert), MODULE(kSpv_tess_levels_tesc), MODULE(kSpv_tess_pt_quad_tese),
+                               MODULE(kSpv_gs_color_frag)};
+        const VkPushConstantRange pcr{VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, 0, 24};
+        VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        plci.pushConstantRangeCount = 1, plci.pPushConstantRanges = &pcr;
+        VkPipelineLayout layout = VK_NULL_HANDLE;
+        vkCreatePipelineLayout(C.dev, &plci, nullptr, &layout);
+        PipeDesc td;
+        td.vs = m[0], td.tcs = m[1], td.tes = m[2], td.fs = m[3], td.layout = layout, td.rp = rp;
+        td.topo = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST, td.patch = 4;
+        VkPipeline tp = make_pipeline(td);
+        static constexpr float kLevels[6] = {6, 3, 2, 4, 4, 3};
+        constexpr uint32_t kPoints = 6 + 3 + 2 + 4 + 3 * 2;
+        begin();
+        vkCmdResetQueryPool(C.cmd, all, 0, 1);
+        begin_pass(rp, fb, &cc, 1);
+        vkCmdBeginQuery(C.cmd, all, 0, 0);
+        vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, tp);
+        vkCmdBindVertexBuffers(C.cmd, 0, 1, &G.vb.buf, &off);
+        vkCmdPushConstants(C.cmd, layout, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, 0, sizeof(kLevels), kLevels);
+        vkCmdDraw(C.cmd, 8, 1, 0, 0);
+        vkCmdEndQuery(C.cmd, all, 0);
+        vkCmdEndRenderPass(C.cmd);
+        submit();
+        if (stats_results(all, v, 11)) {
+            stats_check("tessellation: input assembly vertices", v[0], 8, 8);
+            stats_check("tessellation: control shader patches", v[8], 2, 2);
+            stats_check("tessellation: evaluation shader invocations", v[9], 2 * kPoints, 4 * 2 * kPoints);
+            stats_check("tessellation: geometry shader invocations", v[3], 0, 0);
+            stats_check("tessellation: clipping invocations", v[5], 2 * kPoints, 2 * kPoints);
+            printf("[vksuite] two patches: %llu evaluation shader invocations for %u points\n",
+                   static_cast<unsigned long long>(v[9]), 2 * kPoints);
+        }
+        vkDestroyPipeline(C.dev, tp, nullptr);
+        vkDestroyPipelineLayout(C.dev, layout, nullptr);
+        for (VkShaderModule s : m) vkDestroyShaderModule(C.dev, s, nullptr);
+    }
+
     // a dispatch of 3x2 groups of 4 invocations
     if (g_compute) {
         const VkDescriptorType t = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
