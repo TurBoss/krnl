@@ -3158,7 +3158,8 @@ void Lower::tess_io(uint32_t i) {
     const Symbol& s = sh.syms[i];
     const SymLink& l = links[i];
     const bool vertex = vertex_qual(s.qual), patch = patch_qual(s.qual), out = s.qual == Qual::kVertOut || s.qual == Qual::kPatchOut;
-    const bool dist = is_distance(s.bi), user = s.bi == Bi::kNone || s.bi == Bi::kClipVertex, level = patch && !user;
+    const bool dist = is_distance(s.bi), user = s.bi == Bi::kNone || s.bi == Bi::kClipVertex || s.bi == Bi::kBoundingBox;
+    const bool level = s.bi == Bi::kTessOuter || s.bi == Bi::kTessInner;
     const Type t = eff_type(i);
     Vec<SlotDesc> sl;
     slot_list(sh, vertex ? t.elem() : t, sl);

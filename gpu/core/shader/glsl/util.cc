@@ -233,7 +233,8 @@ Std140 std140(const Shader& sh, const Type& t, bool rowm, bool tight) {
     if (t.arr()) {
         if (!tight && l.align < 16) l.align = 16;
         l.stride = (l.size + l.align - 1) & ~(l.align - 1);
-        l.size = l.stride * t.count();
+        const uint64_t n = uint64_t{l.stride} * t.count();
+        l.size = n > kMaxBlockBytes ? kMaxBlockBytes : static_cast<uint32_t>(n); // saturates: such a block never links
     }
     return l;
 }
@@ -244,17 +245,19 @@ uint32_t std140_stride(const Shader& sh, const Type& t, bool rowm, bool tight) {
 
 // Offset of a member; for member == s.count the size of the structure
 uint32_t std140_offset(const Shader& sh, const Struct& s, uint32_t member, bool rowm, bool tight) {
-    uint32_t off = 0, max = tight ? 4 : 16;
+    uint64_t off = 0, max = tight ? 4 : 16;
     for (uint32_t i = 0; i < s.count; ++i) {
         const Member& m = sh.members[s.first + i];
         const Std140 l = std140(sh, m.type, rowm || m.row_major, tight);
         if (l.align > max) max = l.align;
-        off = (off + l.align - 1) & ~(l.align - 1);
+        off = (off + l.align - 1) & ~uint64_t{l.align - 1};
         if (m.offset != kNone) off = m.offset;
-        if (i == member) return off;
+        if (off > kMaxBlockBytes) off = kMaxBlockBytes;
+        if (i == member) return static_cast<uint32_t>(off);
         off += l.size;
     }
-    return (off + max - 1) & ~(max - 1);
+    off = (off + max - 1) & ~(max - 1);
+    return off > kMaxBlockBytes ? kMaxBlockBytes : static_cast<uint32_t>(off);
 }
 
 uint32_t samplers(const Shader& sh, const Type& t) {

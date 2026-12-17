@@ -356,6 +356,8 @@ constexpr uint32_t  kEventZpassDone             = 21u; // EVENT_INDEX 1: each RB
 constexpr uint32_t  kPm4DrawIndex2              = 0x27u;
 // Stream output (legacy, GFX6-8): VGT counts what fits, the VS stores
 constexpr uint32_t  kEventSoVgtStreamoutFlush   = 31u;
+constexpr uint32_t  kEventPipelineStatStart     = 25u; // the statistics counters count (EVENT_INDEX 0)
+constexpr uint32_t  kEventSamplePipelineStat    = 30u; // EVENT_INDEX 2: the 11 64-bit statistics counters
 constexpr uint32_t  kEventSampleStreamoutStats  = 32u; // EVENT_INDEX 3: stream 0 {storage needed, written}
 constexpr uint32_t  kPm4StrmoutBufferUpdate     = 0x34u;
 constexpr uint32_t  kCtxTaBcBaseAddr            = 0x28080u; // _HI at 0x28084 from CIK
@@ -877,8 +879,9 @@ struct GcnDev {
     bool         pipe_active = false;
     bool         pipe_cb_dirty = false;
     bool         sh_ic_dirty = true;
-    uint64_t     last_pipe_cb_vram[gpu::pipe::kMaxTargets] = {};
-    uint64_t     last_pipe_zs_vram = ~0ULL;
+    // memory of the last draw's colour targets and depth target (offset, bytes; ~0 offset when unbound)
+    uint64_t     last_pipe_cb_vram[gpu::pipe::kMaxTargets] = {}, last_pipe_cb_bytes[gpu::pipe::kMaxTargets] = {};
+    uint64_t     last_pipe_zs_vram = ~0ULL, last_pipe_zs_bytes = 0u;
     GcnMsaaRegs  msaa; // multisampling registers as last written
     GcnPipeShader*      meta_sh[kGcnMetaShaders] = {}; // built on first use
     gpu::pipe::State*   meta_st = nullptr;              // state of internal rectangle draws
@@ -946,6 +949,8 @@ struct GcnDev {
 
     // gpu::pipe shader code: the 64 KiB tail pool at kShPipeBase first, then video memory from gpu-srv (vram_take)
     gpu::RangeHeap* pipe_heap = nullptr;
+    gpu::pipe::State* aa_st = nullptr; // the draw of antialiased lines or points, the line constants (line_aa_params)
+    uint32_t     aa_cb[8] = {};
     gpu::Vec<GcnPipeShader*> pipe_shaders; // live pipe shaders, least recently drawn evicted first
     uint32_t     draw_serial = 0u;
     // SPI_TMPRING_SIZE scratch ring from vram_take: waves * wave_bytes
@@ -1465,7 +1470,7 @@ struct GcnPipeShader {
     bool     uses_instance_id = false;
     bool     vs_primid = false; // VS: exports VSPrimID, needs VGT_PRIMITIVEID_EN and VGPR_COMP_CNT 2
     bool     edge_flag = false; // VS: exports the edge flag (misc vector y), needs USE_VTX_EDGE_FLAG
-    bool     writes_point_size = false, writes_layer = false;
+    bool     writes_point_size = false, writes_layer = false, writes_viewport = false;
     uint8_t  clip_dist_mask = 0u, cull_dist_mask = 0u; // VS: the slots of the 8 distances, clip ones first
     uint8_t  pos_exports = 1u; // VS: POS0 and the misc and distance vectors after it
     bool     uses_kill = false;
@@ -1537,6 +1542,10 @@ struct GcnGsInfo {
     uint8_t invocations = 1u;
     uint8_t streams = 1u;
 };
+struct GcnLineGs {
+    uint64_t key; // flat output mask, provoking vertex first in bit 63
+    GcnPipeShader* gs;
+};
 // Control and evaluation shaders: the per-vertex inputs (TCS: the LS stores them, TES: the HS stores them), the TES's
 // patch inputs and domain; owned by the shader created from the module
 struct GcnTessIo {
@@ -1548,6 +1557,14 @@ struct GcnTessIo {
 struct GcnPsVariants {
     gpu::Vec<uint8_t> wire;           // gpu::shader::serialize() of the module
     gpu::Vec<GcnPipeShader*> list;
+    // Antialiased line quads (core/util/prim_aa.h): the FS coverage variant, a base shader, and its constant
+    // buffer; the VS outputs and the line geometry shaders made for them
+    GcnPipeShader* line_fs = nullptr;
+    uint16_t line_cb = 0u;
+    GcnPipeShader* point_fs = nullptr; // FS: the smooth point coverage variant (point_aa_fs)
+    bool outs_read = false;
+    gpu::Vec<gpu::shader::Io> outs;
+    gpu::Vec<GcnLineGs> line_gs;
 };
 
 // Implemented in gcn_cg.cc
