@@ -805,6 +805,23 @@ struct GcnMsaaRegs {
     bool iter = false; // SPI_BARYC_CNTL POS_FLOAT_LOCATION at the sample
 };
 
+constexpr uint32_t kGcnTexUnits = 32u, kGcnTexUnitsLow = 16u; // texture units per stage
+
+// A draw's state for /dev/fb0/ctl (lost=), kept as numbers each draw and written out only when read
+struct GcnDrawNote {
+    struct Tex {
+        uint32_t unit, fmt, width, height, target, levels, layout, pitch, kib, size;
+    };
+    bool set = false, color = false, zs = false;
+    uint32_t prim = 0, count = 0, indexed = 0, instances = 0;
+    uint32_t cfmt = 0, cw = 0, ch = 0, zfmt = 0, zw = 0, zh = 0, zdrv = 0;
+    uint32_t vs[4] = {}, fs[4] = {}; // VGPRs, SGPRs, scratch, parameters
+    uint32_t ntex = 0;
+    Tex tex[kGcnTexUnits] = {};
+};
+// The note as text: p<prim>,n<count>,x<indexed>,i<instances>[,c<fmt>:<w>x<h>][,z<fmt>:<w>x<h>:<driver_zs>],v..,f..,t..
+size_t gcn_draw_note_text(const GcnDrawNote& n, char* buf, size_t size);
+
 // A VRAM range a draw reads or writes (its render targets), passed once kWbDrawIdx reaches seq
 struct GcnBusy {
     uint64_t lo = 0, hi = 0;
@@ -884,7 +901,7 @@ struct GcnDev {
         uint32_t grbm = 0, grbm2 = 0, cp_stat = 0, sh = 0, rptr = 0, wptr = 0, pkt = 0, done = 0, wait = 0;
         char where = 0; // s: ring space, i: idle fence
         char ops[32] = {};  // GcnDev::ops then, oldest first from nops
-        char draw[256] = {}; // GcnDev::dbg_last then
+        GcnDrawNote draw; // GcnDev::dbg_last then
         uint32_t tex[24] = {}; // GcnDev::dbg_tex then
         uint32_t nops = 0;
     } lost;
@@ -987,7 +1004,7 @@ struct GcnDev {
     bool         trace_copies = false; // trace 2: only blits and texture writes in the op log
     char         trace_path = '-'; // with trace: how the blit being traced ran (span, zs convert, DMA, draw, CPU)
     bool         dbg_nobc = false; // debug (set tex_nobc 1): compressed textures sample as 32-bit block channels
-    char         dbg_last[256] = {}; // the last draw's state, shown with lost=
+    GcnDrawNote  dbg_last; // the last draw's state, shown with lost=
     uint32_t     dbg_tex[24] = {};   // the FS T# and S# of units 0 and 1 then
     gpu::Vec<uint32_t> dbg_fs, lost_fs; // with sync: the last draw's FS code, and that at the timeout (fscode=)
     // Query slots (gcn_pipe.cc): pages, free slots, those of destroyed queries the GPU may still write, the next fence
@@ -1429,8 +1446,7 @@ constexpr uint8_t kGcnFsPerSample = 1u << 3; // invocations per sample: inputs a
 // Stage texture table: T# (8 dwords) and S# (4 dwords) per unit, then the scratch V# (SPI_TMPRING_SIZE ring).
 // Units 0..15 and the fixed descriptors stay below the SI / CIK SMRD immediate limit of 256 dwords; units 16..31
 // (storage image reads, texel buffers, input attachments beyond 16 samplers) follow the stipple rows and load
-// through an SGPR offset.
-constexpr uint32_t kGcnTexUnits = 32u, kGcnTexUnitsLow = 16u;
+// through an SGPR offset (kGcnTexUnits, kGcnTexUnitsLow above GcnDev).
 constexpr uint32_t kGcnTexDwords = 12u;
 constexpr uint32_t kGcnScratchDescDw = kGcnTexUnitsLow * kGcnTexDwords;
 // Stage texture table after the scratch V#: the stipple V#, the addresses of the graphics stage's storage buffer table

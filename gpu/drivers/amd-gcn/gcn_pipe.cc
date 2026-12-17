@@ -2570,33 +2570,58 @@ void emit_msaa(GcnDev* d, const P::State& st, const P::Blend& b0, bool int0, boo
     c = r;
 }
 
-// The draw for /dev/fb0/ctl (last=): primitive, count, indexed; colour 0 and depth format:size; VS and FS VGPRs,
+// The draw for /dev/fb0/ctl (lost=): primitive, count, indexed; colour 0 and depth format:size; VS and FS VGPRs,
 // SGPRs, scratch; fragment textures unit:format:size:target:levels:layout
 void describe_draw(GcnDev* d, const P::State& st, const P::Draw& dr, const GcnPipeShader* vs, const GcnPipeShader* fs) {
-    char* b = d->dbg_last;
-    const size_t cap = sizeof(d->dbg_last) - 24u;
-    size_t p = 0;
-    auto num = [&](const char* k, uint32_t v) {
-        if (p < cap) p = usr::append_str(b, p, k), p = usr::append_uint(b, p, v);
-    };
-    num("p", static_cast<uint32_t>(dr.prim)), num(",n", dr.count), num(",x", dr.indexed), num(",i", dr.instances);
-    if (st.ncolor && st.color[0].valid())
-        num(",c", static_cast<uint32_t>(st.color[0].fmt)), num(":", st.color[0].width), num("x", st.color[0].height);
-    if (st.zs.valid()) num(",z", static_cast<uint32_t>(st.zs.fmt)), num(":", st.zs.width), num("x", st.zs.height), num(":", st.zs.driver_zs);
-    num(",v", vs->num_vgprs), num("/", vs->num_sgprs), num("/", vs->uses_scratch), num("/", vs->num_params);
-    num(",f", fs->num_vgprs), num("/", fs->num_sgprs), num("/", fs->uses_scratch), num("/", fs->num_params);
-    for (uint32_t u = 0u; u < kPipeMaxUnits; ++u) {
+    GcnDrawNote& n = d->dbg_last;
+    n.set = true;
+    n.prim = static_cast<uint32_t>(dr.prim), n.count = dr.count, n.indexed = dr.indexed, n.instances = dr.instances;
+    n.color = st.ncolor && st.color[0].valid();
+    if (n.color) n.cfmt = static_cast<uint32_t>(st.color[0].fmt), n.cw = st.color[0].width, n.ch = st.color[0].height;
+    n.zs = st.zs.valid();
+    if (n.zs) n.zfmt = static_cast<uint32_t>(st.zs.fmt), n.zw = st.zs.width, n.zh = st.zs.height, n.zdrv = st.zs.driver_zs;
+    n.vs[0] = vs->num_vgprs, n.vs[1] = vs->num_sgprs, n.vs[2] = vs->uses_scratch, n.vs[3] = vs->num_params;
+    n.fs[0] = fs->num_vgprs, n.fs[1] = fs->num_sgprs, n.fs[2] = fs->uses_scratch, n.fs[3] = fs->num_params;
+    n.ntex = 0;
+    for (uint32_t m = fs->tex_mask; m; m &= m - 1u) {
+        const uint32_t u = static_cast<uint32_t>(__builtin_ctz(m));
         const P::TexBinding& tb = st.tex[1][u];
-        if (!(fs->tex_mask >> u & 1u) || !tb.bound()) continue;
-        num(",t", u), num(":", static_cast<uint32_t>(tb.tex.fmt)), num(":", tb.tex.width), num("x", tb.tex.height);
-        num(":", static_cast<uint32_t>(tb.tex.target)), num(":", tb.tex.levels), num(":", tb.tex.driver_layout), num(":", tb.tex.pitch);
-        num("@", static_cast<uint32_t>(tb.tex.mem.vram >> 10)), num("k+", static_cast<uint32_t>(tb.tex.mem.size));
+        if (!tb.bound()) continue;
+        n.tex[n.ntex++] = {u, static_cast<uint32_t>(tb.tex.fmt), tb.tex.width, tb.tex.height, static_cast<uint32_t>(tb.tex.target),
+                           tb.tex.levels, tb.tex.driver_layout, tb.tex.pitch, static_cast<uint32_t>(tb.tex.mem.vram >> 10),
+                           static_cast<uint32_t>(tb.tex.mem.size)};
     }
-    b[p] = 0;
     d->dbg_fs.clear();
     if (d->dbg_sync && fs->code)
         for (uint32_t i = 0u; i < fs->code_bytes / 4u; ++i) (void)d->dbg_fs.push(fs->code[i]);
 }
+
+} // namespace
+
+size_t gcn_draw_note_text(const GcnDrawNote& n, char* b, size_t size) {
+    if (!size) return 0;
+    const size_t cap = size > 24u ? size - 24u : 0u;
+    size_t p = 0;
+    auto num = [&](const char* k, uint32_t v) {
+        if (p < cap) p = usr::append_str(b, p, k), p = usr::append_uint(b, p, v);
+    };
+    if (n.set) {
+        num("p", n.prim), num(",n", n.count), num(",x", n.indexed), num(",i", n.instances);
+        if (n.color) num(",c", n.cfmt), num(":", n.cw), num("x", n.ch);
+        if (n.zs) num(",z", n.zfmt), num(":", n.zw), num("x", n.zh), num(":", n.zdrv);
+        num(",v", n.vs[0]), num("/", n.vs[1]), num("/", n.vs[2]), num("/", n.vs[3]);
+        num(",f", n.fs[0]), num("/", n.fs[1]), num("/", n.fs[2]), num("/", n.fs[3]);
+        for (uint32_t i = 0; i < n.ntex; ++i) {
+            const GcnDrawNote::Tex& t = n.tex[i];
+            num(",t", t.unit), num(":", t.fmt), num(":", t.width), num("x", t.height), num(":", t.target), num(":", t.levels);
+            num(":", t.layout), num(":", t.pitch), num("@", t.kib), num("k+", t.size);
+        }
+    }
+    b[p] = 0;
+    return p;
+}
+
+namespace {
 
 // Cache sync after shader stores: L1 and L2 write back and invalidate (TC_ACTION_ENA alone invalidates on VI)
 uint32_t coher_l2(const GcnDev* d) {
