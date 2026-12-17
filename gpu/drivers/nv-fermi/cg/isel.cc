@@ -593,13 +593,17 @@ bool Isel::prepass() {
 
     // FP outputs: colours packed by render target order, depth after the last colour (nvc0_fp_assign_output_slots)
     if (fp_) {
+        // the second source colour of blending is the output of render target 1 (Mesa nvc0: colour index 1)
         uint32_t ncol = 0;
         for (uint8_t rt = 0; rt < 8; ++rt)
-            for (uint32_t o = 0; o < m_.outputs.size(); ++o)
-                if (m_.outputs[o].sem == Sem::kColor && m_.outputs[o].index == rt) {
-                    fp_rank_[o] = 4 * ncol++;
-                    sph_.color_rts |= static_cast<uint8_t>(1u << rt);
-                }
+            for (uint32_t o = 0; o < m_.outputs.size(); ++o) {
+                const Io& io = m_.outputs[o];
+                if (!(io.sem == Sem::kColor && io.index == rt) && !(io.sem == Sem::kColor1 && rt == 1)) continue;
+                if (sph_.color_rts & (1u << rt)) return fail("second colour beside colour output 1");
+                fp_rank_[o] = 4 * ncol++;
+                sph_.color_rts |= static_cast<uint8_t>(1u << rt);
+                if (io.sem == Sem::kColor1 && out_wr_[o]) p_.dual_source = true;
+            }
         for (uint32_t o = 0; o < m_.outputs.size(); ++o) {
             const Io& io = m_.outputs[o];
             if (io.sem == Sem::kColor && io.index >= 8) return fail("colour output index >= 8");

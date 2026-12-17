@@ -360,16 +360,24 @@ using nv::g80::blend_eq;
 using nv::g80::blend_fac;
 using nv::g80::color_mask;
 
+// Factors of a second colour the program does not deliver are undefined in the APIs: no blending
+bool dual_missing(const P::State& st, uint32_t i) {
+    return st.blend[i].dual_source() && (i || !st.fs || !prog(st.fs)->dual_source);
+}
+
 void emit_blend(Pb& pb, const P::State& st) {
     const uint32_t n = st.ncolor ? st.ncolor : 1;
     bool same = true;
     for (uint32_t i = 1; i < n; ++i)
         same = same && __builtin_memcmp(&st.blend[i], &st.blend[0], sizeof(P::Blend)) == 0;
+    // dual source blending only reaches target 0
+    same = same && (n == 1 || !st.blend[0].dual_source());
     pb.imm(k3d, 0x19c4, 0);
     pb.imm(k3d, 0x12e4, same ? 0 : 1);
     if (same) {
         const P::Blend& b = st.blend[0];
-        for (uint32_t i = 0; i < P::kMaxTargets; ++i) pb.sq(k3d, 0x1360 + i * 4, b.enable ? 1 : 0);
+        const bool on = b.enable && !dual_missing(st, 0);
+        for (uint32_t i = 0; i < P::kMaxTargets; ++i) pb.sq(k3d, 0x1360 + i * 4, on ? 1 : 0);
         if (b.enable) {
             pb.sq(k3d, 0x1340, blend_eq(b.eq_rgb), blend_fac(b.src_rgb, false), blend_fac(b.dst_rgb, false),
                   blend_eq(b.eq_a), blend_fac(b.src_a, true));
@@ -381,7 +389,7 @@ void emit_blend(Pb& pb, const P::State& st) {
         pb.imm(k3d, 0x0f90, 0);
         for (uint32_t i = 0; i < n; ++i) {
             const P::Blend& b = st.blend[i];
-            pb.sq(k3d, 0x1360 + i * 4, b.enable ? 1 : 0);
+            pb.sq(k3d, 0x1360 + i * 4, b.enable && !dual_missing(st, i) ? 1 : 0);
             pb.sq(k3d, 0x1e00 + i * 0x20, 1, blend_eq(b.eq_rgb), blend_fac(b.src_rgb, false),
                   blend_fac(b.dst_rgb, false), blend_eq(b.eq_a), blend_fac(b.src_a, true), blend_fac(b.dst_a, true));
             pb.sq(k3d, 0x1a00 + i * 4, color_mask(b.color_mask));
@@ -632,7 +640,7 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
         if (!c.valid || l.rs.clip_mask != st.rs.clip_mask || l.vs != st.vs)
             pb.sq(k3d, 0x1510, st.rs.clip_mask & progs[0]->clip_mask);
         if (!c.valid || l.ncolor != st.ncolor || !same(l.blend, st.blend, sizeof(st.blend)) ||
-            !same(l.blend_color, st.blend_color, sizeof(st.blend_color)))
+            !same(l.blend_color, st.blend_color, sizeof(st.blend_color)) || (st.blend[0].dual_source() && l.fs != st.fs))
             emit_blend(pb, st);
         if (!c.valid || !same(&l.ds, &st.ds, sizeof(st.ds)) || l.zs.fmt != st.zs.fmt || l.zs.valid() != st.zs.valid())
             emit_ds(pb, st);
@@ -1040,7 +1048,7 @@ void pipe_caps(FbDev*, abi::PipeCaps& c) {
                  abi::kPipeFeatNpot | abi::kPipeFeatTex3d | abi::kPipeFeatTexCube | abi::kPipeFeatTexArray |
                  abi::kPipeFeatTexFloat | abi::kPipeFeatRtFloat | abi::kPipeFeatTexCompressed |
                  abi::kPipeFeatInstancing | abi::kPipeFeatIndepBlend | abi::kPipeFeatDepthClamp | abi::kPipeFeatShadow |
-                 abi::kPipeFeatTexCubeArray | abi::kPipeFeatTexOffset;
+                 abi::kPipeFeatTexCubeArray | abi::kPipeFeatTexOffset | abi::kPipeFeatDualSrc;
     c.max_tex_size = c.max_cube_size = 16384, c.max_tex3d_size = 2048, c.max_layers = 2048;
     c.max_fs_units = c.max_vs_units = kHwUnits, c.max_targets = P::kMaxTargets, c.max_attribs = P::kMaxAttribs;
     c.max_varyings = 0x1f0 / 16, c.max_cbuf_vec4s = kCbMax / 16;
