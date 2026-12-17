@@ -36,6 +36,7 @@ Program* program_create(Device& d, const gpu::shader::Module& ir) {
     p->cbuf_mask = sp.cbuf_mask >> 1, p->tex_mask = sp.tex_mask, p->input_mask = sp.attr_mask;
     __builtin_memcpy(p->unit_src, src, sizeof src);
     p->clip_mask = sp.clip_mask, p->writes_depth = sp.writes_depth, p->kills = sp.kills, p->early_z = sp.early_depth;
+    p->dual_source = sp.dual_source;
     // The range may have held code of a destroyed program that earlier draws still run: drain, then upload
     // in stream order; pipe_draw issues the code MEM_BARRIER.
     {

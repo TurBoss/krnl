@@ -38,6 +38,7 @@ struct HwCaps {
     bool gfx_stores = false;     // graphics stages write storage buffers, read and write images
     bool sample_shading = false; // eu::CgOptions::per_sample and what else programs take from single samples
     bool bptc = false;           // BC6H and BC7 textures
+    bool etc2 = false;           // ETC2 and EAC textures
     bool multi_viewport = false; // several viewports, vertex shaders write the layer and viewport index
     uint32_t cs_threads = eu::kMaxCsThreads; // most of a workgroup
     bool cs_indirect = true;     // the GPU reads the counts of indirect dispatches

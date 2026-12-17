@@ -480,7 +480,7 @@ const char* Isel::prologue() {
             fragcoord = true;
             continue;
         }
-        if (io.sem == S::Sem::kFrontFace || io.sem == S::Sem::kLayer || io.sem == S::Sem::kViewport) continue;
+        if (io.sem == S::Sem::kFrontFace || io.sem == S::Sem::kLayer || io.sem == S::Sem::kViewport || io.sem == S::Sem::kHelper) continue;
         if (io.sem == S::Sem::kSampleId || io.sem == S::Sem::kSamplePos || io.sem == S::Sem::kSampleMask) {
             p.pos_offset |= io.sem == S::Sem::kSamplePos, p.sample_mask_in |= io.sem == S::Sem::kSampleMask;
             continue;
@@ -593,6 +593,16 @@ const char* Isel::prologue() {
             emit(Op::kShr, l, Opnd{scalar(facing), kNoV}, imm(layer ? 16 : 27, Type::kUD));
             emit(Op::kAnd, l, l, imm(layer ? 0x7ff : 0xf, Type::kUD));
             for (uint32_t c = 0; c < 4; ++c) in[i * 4 + c] = l;
+            continue;
+        }
+        if (io.sem == S::Sem::kHelper) { // not in the mask of lit pixels or samples in g1.7 (low word)
+            if (!used[i]) continue;
+            const Opnd r = vtmp(Type::kUD);
+            once(emit(Op::kMov, Opnd{flag(0), kNoV}, Opnd{scalar(grf(1, Type::kUW, 28)), kNoV}));
+            emit(Op::kMov, r, imm(~0u, Type::kUD));
+            VInst& lit = emit(Op::kMov, r, imm(0, Type::kUD));
+            lit.i.pred = kPredNormal, lit.partial = true;
+            for (uint32_t c = 0; c < 4; ++c) in[i * 4 + c] = r;
             continue;
         }
         if (io.sem == S::Sem::kSampleId) {

@@ -686,6 +686,12 @@ The same backend compiles for Haswell; `Gen` holds the differences. Facts follow
     would rasterize all streams.
   - Queries: `CL_INVOCATION_COUNT` and `SO_PRIM_STORAGE_NEEDED1..3` for generated primitives, `SO_NUM_PRIMS_WRITTEN0..3`.
   - Not yet run on hardware.
+- **Votes** (`kPipeFeat2GroupVote`, GL_ARB_shader_group_vote): a group is a thread. f0.0 is cleared, a compare writes the bits
+  of its running channels, and the flag register moves to a register that all channels read. Discarded pixels are masked out.
+  Not yet run on hardware.
+- **Helper invocations** (`kPipeFeat2HelperInput`, `Sem::kHelper`): g1.7 has the mask of the lit pixels, or samples of a program
+  that runs per sample, while the dispatch mask has whole subspans (PRM volume 9, pixel shader payload). The program starts
+  with a move of the mask to f0.0 that selects between true and false. Not yet run on hardware.
 - **Stencil views** (`kFmtCapTexture` of `kS8Uint`, GL_ARB_stencil_texturing, GL_ARB_texture_stencil8; Gfx12 and Gfx6): the stencil byte is read
   as a channel of the packed linear texels, alpha of `R8G8B8A8_UINT` for Z24S8 and green of `R32G32_UINT` for Z32F S8X24
   (whose X24 bits are 0). The channel select moves it to red, and the border colour is the same in all channels.
@@ -697,6 +703,8 @@ The same backend compiles for Haswell; `Gen` holds the differences. Facts follow
 - **BC6H and BC7** (`kPipeFeat2TexBptc`; with BC1 to BC5 Vulkan `textureCompressionBC`): surface formats 417 to 420, 16 byte
   blocks laid out like BC3. Haswell has the formats too, its driver does not announce them yet. The software pipe decodes
   them with `gpu/core/util/bptc.h`.
+- **ETC2 and EAC** (`kPipeFeat2TexEtc2`, GL_ARB_ES3_compatibility): surface formats 426 to 431 and 448 to 451 of Gfx8 and
+  later, with the block layout of BC1 and BC3. Vulkan `textureCompressionETC2` is not announced yet.
 - **Storage buffers and images of graphics stages** (`PipeCaps::max_gfx_storage_bufs`, `max_gfx_images`; `HwCaps::gfx_stores`,
   Gfx12 only so far, for writes and images): programs of all graphics stages, also hull and domain programs, use the messages and surfaces of compute
   programs (below), with the sizes of images in push constants. Buffers are RAW surfaces at `kBtBuf` + binding. The hardware
@@ -737,7 +745,8 @@ Gfx12.0 still runs compute shaders on the media pipeline (`GPGPU_WALKER`, not th
 - **Images:** the linear texels of the level as typed buffer surfaces of up to 2^27 texels each. The shader checks the
   coordinates against (width, height, layers, row length) in a driver constant. Formats without typed messages (BGRA8, 565,
   4444, 5551, 10:10:10:2, sRGB, R11G11B10) are packed and unpacked by the shader from R16_UINT or R32_UINT, so programs with
-  images are variants by bound format. R9G9B9E5 is refused.
+  images are variants by bound format. R9G9B9E5 is refused. R32_FLOAT images are R32_UINT surfaces, which typed atomics need
+  (PRM volume 9); the bits are the same for reads and writes.
 - **Shared memory:** BTI 254, 64 KB at most. The shader checks addresses, because the hardware rounds the size up.
 - **Barriers:** data cache fences (buffers, shared memory), then the gateway message and `SYNC.BAR`. A workgroup that fits
   one thread only needs the fence.
