@@ -473,15 +473,26 @@ bool bo_driver_zs(const fb::FbDev* dev, const BoView& v, const PipeClient* pc) {
     return zb && zb <= v.size;
 }
 
-bool bo_read_zs(fb::FbDev* dev, const BoView& v, const pipe::Rect& r, uint32_t* out) {
-    if (!dev->pipe_tex_read || !v.in_vram) return false;
+bool bo_driver_layout(const fb::FbDev* dev, const BoView& v, const PipeClient* pc) {
+    return bo_driver_zs(dev, v, pc) || (v.tex.driver_layout && (hw_mode(dev) || pipe_is_fixed(pc)));
+}
+
+// A BO in the driver's layout as the texture hooks take it, also a depth buffer without a typed texture
+static pipe::Texture driver_texture(const BoView& v) {
     pipe::Texture t = v.tex;
     if (t.fmt == PipeFmt::kNone) t.fmt = legacy_fmt(v), t.width = v.width, t.height = v.height, t.pitch = v.pitch, t.driver_zs = true;
     t.mem = {v.vram, v.size};
+    return t;
+}
+
+bool bo_read_zs(fb::FbDev* dev, const BoView& v, const pipe::Rect& r, uint32_t* out, uint32_t level) {
+    if (!dev->pipe_tex_read || !v.in_vram) return false;
+    const pipe::Texture t = driver_texture(v);
     const uint32_t cpp = pipe::fmt_info(t.fmt).bytes;
-    if (cpp > 4 || !dev->pipe_tex_read(dev, t, 0, 0, r.x, r.y, r.w, r.h, out)) return false;
+    if ((cpp != 2 && cpp % 4) || t.samples > 1 || level >= t.levels || !dev->pipe_tex_read(dev, t, level, 0, r.x, r.y, r.w, r.h, out))
+        return false;
     const auto* b = reinterpret_cast<const uint8_t*>(out);
-    for (size_t i = size_t{r.w} * r.h; i-- > 0;) // in place, from the end as 16 bits grow
+    for (size_t i = size_t{r.w} * r.h * (cpp > 4 ? cpp / 4 : 1); i-- > 0;) // in place, from the end as 16 bits grow
         out[i] = cpp == 2 ? uint32_t{b[i * 2]} | uint32_t{b[i * 2 + 1]} << 8 : abi::rd_le32(b + i * 4);
     return true;
 }
@@ -1109,12 +1120,10 @@ int32_t tex_copy_buffer(fb::FbDev* dev, uint32_t pid, TexCopy& c, uint32_t& budg
     if (boff > bv.size || span > bv.size - boff || bv.tiled()) return abi::kErrInval;
     if (tv.tiled()) return color_copy_buffer(dev, tv, bv, c, budget, {x, y, w, h}, boff, row_bytes, to_buf);
     const uint64_t pitch = typed ? uint64_t{(lw + bw - 1) / bw} * fi.bytes : tv.pitch;
-    const bool own = hw_mode(dev) && (typed ? tv.tex.driver_layout || tv.tex.driver_zs : bo_driver_zs(dev, tv));
+    const bool own = hw_mode(dev) && bo_driver_layout(dev, tv);
     const bool read = to_buf || aspect; // aspect writes keep the other bits
-    if (own) {
-        // depth renderbuffers have no texture for the driver hooks
-        if (!typed || !tv.in_vram || (!to_buf && !dev->pipe_tex_write) || (read && !dev->pipe_tex_read)) return abi::kErrNotImpl;
-    }
+    const pipe::Texture tt = own ? driver_texture(tv) : pipe::Texture{};
+    if (own && !tv.in_vram) return abi::kErrNotImpl;
     auto buf_at = [&](uint32_t l, uint32_t r) { return boff + uint64_t{l} * layer_bytes + uint64_t{r} * row_bytes; };
     auto tex_at = [&](uint32_t l, uint32_t r) {
         return (typed ? pipe::linear_offset(tv.tex, level, layer + l) : 0) + (uint64_t{y / bw} + r) * pitch + uint64_t{x / bw} * fi.bytes;
@@ -1127,13 +1136,15 @@ int32_t tex_copy_buffer(fb::FbDev* dev, uint32_t pid, TexCopy& c, uint32_t& budg
                 break;
         }
     }
+    if (own && bv.in_vram && dev->pipe_tex_copy && !c.row)
+        while (c.layer < layers && dev->pipe_tex_copy(dev, tt, level, layer + c.layer, {x, y, w, h}, aspect, bv.vram + buf_at(c.layer, 0), row_bytes, to_buf))
+            ++c.layer;
     if (c.layer == layers) return 0;
+    if (own && ((!to_buf && !dev->pipe_tex_write) || (read && !dev->pipe_tex_read))) return abi::kErrNotImpl;
     if ((tv.in_vram || bv.in_vram) && dev->hw_wait_idle) dev->hw_wait_idle(dev);
     constexpr uint32_t kUnit = 64; // bytes that count as one vertex
     const uint32_t cost = (trow + kUnit - 1) / kUnit;
     Vec<uint8_t> packed; // driver layout: whole texel rows go through the driver
-    pipe::Texture tt = tv.tex;
-    tt.mem = {tv.vram, tv.size};
     while (c.layer < layers) {
         if (!budget) return kPipeMore;
         const uint32_t most = budget / cost ? budget / cost : 1, l = c.layer, r0 = c.row;
