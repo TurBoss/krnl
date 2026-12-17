@@ -46,10 +46,14 @@ struct EventQueue {
 struct HidState {
     EventQueue<64> kbd;
     EventQueue<64> mouse;
+    abi::InputEvent held_key{};
 };
 
 void sink_push_kbd(void* ctx, const abi::InputEvent& ev) {
-    static_cast<HidState*>(ctx)->kbd.push(ev);
+    auto& state = *static_cast<HidState*>(ctx);
+    if (ev.value == 1) state.held_key = ev;
+    else if (ev.value == 0 && (ev.code == state.held_key.code || ev.mods != state.held_key.mods)) state.held_key = {};
+    state.kbd.push(ev);
 }
 
 void sink_push_mouse(void* ctx, const abi::InputEvent& ev) {
@@ -158,6 +162,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
             if (msg.shm_id == 0 || !shm) {
                 reply_code = abi::kErrInval;
+            } else if (ep == ep_kbd && msg.file_offset == abi::kKbdHeldKeyOffset) {
+                if (state.held_key.type && msg.len >= sizeof(state.held_key)) {
+                    __builtin_memcpy(buf, &state.held_key, sizeof(state.held_key));
+                    reply_code = sizeof(state.held_key);
+                }
             } else if (ep == ep_kbd && buf) {
                 const size_t n = state.kbd.pop_bytes(buf, msg.len);
                 if (n == 0) {

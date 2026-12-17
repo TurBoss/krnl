@@ -24,6 +24,20 @@ constexpr uint32_t kAnsiColors[8] = {
     0x00FFFFFFu, // 7: white
 };
 
+constexpr uint32_t kTickMs = 10;
+constexpr uint64_t kRepeatDelayTicks = 500 / kTickMs;
+constexpr uint64_t kRepeatIntervalTicks = 50 / kTickMs;
+
+const char* arrow_sequence(uint16_t code) {
+    switch (code) {
+    case 103: case 0x48: return "\x1b[A"; // Up
+    case 108: case 0x50: return "\x1b[B"; // Down
+    case 106: case 0x4D: return "\x1b[C"; // Right
+    case 105: case 0x4B: return "\x1b[D"; // Left
+    default: return nullptr;
+    }
+}
+
 struct TermState {
     uint32_t cx = 0;
     uint32_t cy = 0;
@@ -780,54 +794,79 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         term_write(ring, cfd, dfd, static_cast<uint32_t>(shm_id), shm_buf, width, height, pitch, ts, "UNKNOWN\n$ ");
     };
 
+    auto write_pty_key = [&](const char* bytes, uint32_t len) {
+        if (pty_m < 0) return false;
+        return usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(pty_m),
+                                                 reinterpret_cast<uintptr_t>(bytes), len, 0, 25)) == static_cast<int32_t>(len);
+    };
+    auto write_key = [&](const abi::InputEvent& key) {
+        if (key.ascii == 0) {
+            const char* seq = arrow_sequence(key.code);
+            return seq && write_pty_key(seq, 3);
+        }
+        const char ch = static_cast<char>(key.ascii);
+        if (once_mode) {
+            if (ch == '\b' || ch == 127) {
+                if (ts.cx >= kFontW) {
+                    ts.cx -= kFontW;
+                    draw_char(ring, dfd, static_cast<uint32_t>(shm_id), shm_buf, pitch, ts.cx, ts.cy, ' ', ts.fg, ts.bg);
+                }
+            } else {
+                const char text[] = {ch, '\0'};
+                term_write(ring, cfd, dfd, static_cast<uint32_t>(shm_id), shm_buf, width, height, pitch, ts, text);
+            }
+        }
+        return write_pty_key(&ch, 1);
+    };
+
+    auto key_is_held = [&](const abi::InputEvent& key) {
+        abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(kfd), 0, sizeof(key), 0, 20);
+        rd.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
+        rd.aux[0] = static_cast<uint32_t>(shm_id);
+        rd.aux[1] = abi::kKbdHeldKeyOffset;
+        int32_t n = abi::kErrAgain;
+        while (n == abi::kErrAgain) n = usr::ring_call(ring, rd);
+        if (n != sizeof(key)) return false;
+        const auto& held = *reinterpret_cast<const abi::InputEvent*>(shm_buf);
+        return held.type == key.type && held.code == key.code && held.ascii == key.ascii && held.mods == key.mods;
+    };
+
+    abi::InputEvent repeat_key{};
+    uint64_t repeat_at = 0;
     auto poll_input_once = [&]() -> bool {
         bool pty_handled = false;
         if (kfd < 0) kfd = usr::p9_open(ring, "/dev/kbd", abi::kOpenRead);
         if (mfd < 0) mfd = usr::p9_open(ring, "/dev/mouse", abi::kOpenRead);
         if (kfd >= 0) {
-            for (size_t z = 0; z < 120; ++z) shm_buf[z] = 0;
-            abi::Sqe krd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(kfd), 0, 120, 0, 20);
+            // Read the keyboard queue before checking the repeat deadline, including pending releases.
+            const uint32_t key_bytes = once_mode ? 120 : 64 * sizeof(abi::InputEvent);
+            abi::Sqe krd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(kfd), 0, key_bytes, 0, 20);
             krd.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply; // 0 means no events, not a full buffer
             krd.aux[0] = static_cast<uint32_t>(shm_id);
             int32_t kn = abi::kErrAgain;
             while (kn == abi::kErrAgain) kn = usr::ring_call(ring, krd);
-            if (kn < 0) close_fd(ring, kfd), kfd = -1; // the server ended, its successor is opened
+            if (kn < 0) {
+                close_fd(ring, kfd);
+                kfd = -1;
+                repeat_key = {};
+            }
             if (kn > 0) {
                 const size_t n = static_cast<size_t>(kn) / sizeof(abi::InputEvent);
                 const auto* evs = reinterpret_cast<const abi::InputEvent*>(shm_buf);
                 for (size_t i = 0; i < n; ++i) {
-                    if (evs[i].type == 0) break;
-                    if (evs[i].type == static_cast<uint16_t>(abi::InputEvType::kKey) && evs[i].value == 1) {
-                        if (evs[i].ascii != 0) {
-                            const char ch = static_cast<char>(evs[i].ascii);
-                            if (once_mode) {
-                                if (ch == '\b' || ch == 127) {
-                                    if (ts.cx >= 8) {
-                                        ts.cx -= 8;
-                                        draw_char(ring, dfd, static_cast<uint32_t>(shm_id), shm_buf, pitch, ts.cx, ts.cy, ' ', ts.fg, ts.bg);
-                                    }
-                                } else {
-                                    char ch_s[2] = {ch, '\0'};
-                                    term_write(ring, cfd, dfd, static_cast<uint32_t>(shm_id), shm_buf,
-                                               width, height, pitch, ts, ch_s);
-                                }
-                            }
-                            if (pty_m >= 0) {
-                                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(pty_m),
-                                                                   reinterpret_cast<uintptr_t>(&ch), 1, 0, 25));
-                            }
-                        } else if (pty_m >= 0) {
-                            const char* seq = nullptr;
-                            const uint16_t kc = evs[i].code;
-                            if (kc == 103 || kc == 0x48) seq = "\x1b[A";      // Up
-                            else if (kc == 108 || kc == 0x50) seq = "\x1b[B"; // Down
-                            else if (kc == 106 || kc == 0x4D) seq = "\x1b[C"; // Right
-                            else if (kc == 105 || kc == 0x4B) seq = "\x1b[D"; // Left
-                            if (seq) {
-                                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(pty_m),
-                                                                   reinterpret_cast<uintptr_t>(seq), 3, 0, 25));
-                            }
-                        }
+                    const abi::InputEvent key = evs[i];
+                    if (key.type == 0) break;
+                    if (key.type != static_cast<uint16_t>(abi::InputEvType::kKey)) continue;
+                    if (key.value == 0 && (key.code == repeat_key.code || key.mods != repeat_key.mods)) repeat_key = {};
+                    if (key.value != 1) continue;
+
+                    // A new press replaces the repeat key. Hardware repeat presses postpone the software timer.
+                    repeat_key = {};
+                    const bool sent = write_key(key);
+                    const bool repeatable = key.ascii == '\b' || key.ascii >= ' ' || key.ascii == 0;
+                    if (!once_mode && sent && repeatable && !(key.mods & (abi::kModCtrl | abi::kModAlt))) {
+                        repeat_key = key;
+                        repeat_at = 0;
                     }
                 }
             }
@@ -1081,16 +1120,36 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
         }
         uint32_t wait_ms = gpu_gone || kfd < 0 || mfd < 0 || (sh_pid > 0 && sh_status < 0) ? 500 : abi::kPollForever;
-        if (g_cur_enabled && g_cur_blinks < kBlinks) {
+        const bool blink = g_cur_enabled && g_cur_blinks < kBlinks;
+        if (blink || repeat_key.type) {
             uint64_t now = 0;
-            (void)usr::p9_read(ring, ticks_fd, &now, sizeof(now));
-            if (!g_cur_blink_at) g_cur_blink_at = now + kBlinkTicks;
-            if (now >= g_cur_blink_at) {
-                g_cur_blink_at = now + kBlinkTicks;
-                g_cur_visible = ++g_cur_blinks % 2u == 0;
-                term_flush(ring, static_cast<uint32_t>(shm_id), shm_buf);
+            if (usr::p9_read(ring, ticks_fd, &now, sizeof(now)) == sizeof(now)) {
+                auto wake_at = [&](uint64_t deadline) {
+                    const uint32_t ms = static_cast<uint32_t>(deadline - now) * kTickMs;
+                    if (ms < wait_ms) wait_ms = ms;
+                };
+                if (repeat_key.type) {
+                    if (!repeat_at) {
+                        repeat_at = now + kRepeatDelayTicks;
+                    } else if (now >= repeat_at) {
+                        // The service still sees releases that another reader consumed or a full queue dropped.
+                        if (!key_is_held(repeat_key) || !write_key(repeat_key)) repeat_key = {};
+                        repeat_at = now + kRepeatIntervalTicks;
+                    }
+                    if (repeat_key.type) wake_at(repeat_at);
+                }
+                if (blink) {
+                    if (!g_cur_blink_at) g_cur_blink_at = now + kBlinkTicks;
+                    if (now >= g_cur_blink_at) {
+                        g_cur_blink_at = now + kBlinkTicks;
+                        g_cur_visible = ++g_cur_blinks % 2u == 0;
+                        term_flush(ring, static_cast<uint32_t>(shm_id), shm_buf);
+                    }
+                    wake_at(g_cur_blink_at);
+                }
+            } else {
+                repeat_key = {};
             }
-            wait_ms = static_cast<uint32_t>(g_cur_blink_at - now) * 10u;
         }
         abi::PollFd fds[] = {{kfd, abi::kPollIn, 0}, {mfd, abi::kPollIn, 0}, {pty_m, abi::kPollIn, 0}, {sh_status, 0, 0},
                               {gpu_status, 0, 0}};
