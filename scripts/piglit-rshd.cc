@@ -7,6 +7,8 @@
 //   list: one "label<TAB>command" per line. outdir receives results.tsv and <n>.log for non-passing tests.
 //   The setup commands run whenever the machine has no /dev/fb0 (first connect, after a reboot).
 //   RSHD_PASSWORD overrides the default password "test".
+//   The target has to run an INTERACTIVE=1 image: in a plain one the console shell exits after its self-tests
+//   and the kernel powers off when this session, the last client, ends.
 #include <netdb.h>
 #include <poll.h>
 #include <sys/socket.h>

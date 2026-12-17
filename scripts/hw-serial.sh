@@ -9,6 +9,8 @@
 # "unknown command" (default 2: the first run of a binary just copied to NFS often does).
 # The line is written in one burst; HW_PACE=<ms> spaces the characters instead.
 # HW_HOST=<host>[:port] logs in to rshd instead (port 2323, password RSHD_PASSWORD or "test", prompt "$ ").
+# Each call is one session; the target has to run an INTERACTIVE=1 image (see hw-cycle.sh), whose console
+# shell stays a client: otherwise the end of the last session powers it off.
 # There is no default device: the serial console moves between test machines, and a line typed
 # into the wrong one starts services there.
 set -u
