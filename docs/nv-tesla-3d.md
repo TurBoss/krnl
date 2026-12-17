@@ -349,10 +349,11 @@ range in word 7 (`last << 4 | first`, G84+); on the G80 class the TIC is rebased
 Render targets in the driver layout give the level's tile mode in RT_ADDRESS word 3. Writes and reads
 (`pipe_tex_write`, `pipe_tex_read`) and copies go through 2D surfaces and M2MF with the tile mode, buffer copies
 (`pipe_tex_copy`, whole texels) through M2MF in order with the queued work;
-`stage_read_tiled` copies into the readback buffer (the 2D engine for rows over 64 KiB). UNVERIFIED, off by default
-(`set tex_bar1 1`): writes under 64 KiB to a texture no queued work accesses are CPU stores in GOB order through
-BAR1, as `pipe_write` does for linear BOs. This needs the plain storage types to keep the GOB layout in memory.
-Targets drawn in place count as busy until their draw passes.
+`stage_read_tiled` copies into the readback buffer (the 2D engine for rows over 64 KiB). MEASURED on the G86 and
+removed: small writes to idle levels as CPU stores in GOB order through BAR1 (`set tex_bar1 1`, as `pipe_write` for
+linear BOs) left 52 and 267 wrong texels in 2000 lightmap-like subrect uploads (bar1-probe) and took 1111 us per
+upload and draw against 1135 us through the staging copies. Targets drawn in place count as busy until their draw
+passes.
 
 Colour BOs (`color_layout`, docs/gpu-3d-interface.md) with the target hint and a BGRA8/RGBA8 format are one such level:
 `ColorSurf::tiling` = 0x100 | tile mode, pitch `align(w * 4, 64)`. Buffers that are also shown get tile mode 0, the
@@ -368,9 +369,13 @@ the colour view of its format (Mesa nv50_blit_zeta_to_colour_format: RGBA8 for Z
 R32G32_FLOAT for Z32F_S8X24), as for multisampled depth. MEASURED on the G86: RG32UI in Z32_S8_X24 pages traps
 PROP RT_STORAGE_TYPE_MISMATCH (piglit getteximage-depth). Copies through colour copies and pitch surfaces keep the
 exact views (RGBA8 for Z32F, RG32UI for Z32F_S8X24).
+Scaled linear depth blits (glGenerateMipmap) sample the depth with a linear filter and the stencil nearest;
+scaled linear blits that include stencil are refused, stencil has no filter.
 
-MEASURED on the G86: flips to these buffers (`tile_scanout` on by default); Quake in a 640x480 window 220 fps
-against 175 fps with linear buffers, whose presents copy the colour copy back first.
+MEASURED on the G86: flips to these buffers (`tile_scanout` on by default); Quake timedemo demo1 runs at
+270 fps in a 640x480 window and 160 fps fullscreen at 1024x768 (main 20c9d0ce + ccc44ebd, INTERACTIVE=1,
+2026-12-17). An earlier measurement gave 220 fps in the window against 175 fps with linear buffers, whose
+presents copy the colour copy back first.
 
 ### 12.2 Draw tier
 
@@ -438,6 +443,9 @@ Vulkan 1.0 limits (`pipe_caps`, libvk `vk_device.cc`):
 - Viewport arrays (multiViewport): 16 VIEWPORT_SCALE / TRANSLATE, DEPTH_RANGE, VIEWPORT_HORIZ and SCISSOR entries;
   the GP's viewport index through GP_VIEWPORT_ID_ENABLE and SEMANTIC_VIEWPORT, also for the FP (Mesa
   nv50_fp_linkage_validate). The VP cannot write it (no kPipeFeat2VertexLayer, as Mesa nv50).
+- Depth clamp: DEPTH_RANGE holds the depth range only with clamping (VIEW_VOLUME_CLIP_CTRL 0x1098), [0, 1]
+  otherwise. MEASURED on the G86: without clamping, fragments whose shader depth lies beyond DEPTH_RANGE are
+  discarded (glsuite clamped_depth, written 0.875 in range 0.25..0.75); the GL leaves them unclipped.
 - Cull distances: after the enabled clip distances in the 8 hardware distances, CULL in CLIP_DISTANCE_MODE 0x1940
   and enabled in CLIP_DISTANCE_ENABLE (Mesa nv50_program.c); more than 8 together are declined.
 

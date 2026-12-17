@@ -151,6 +151,7 @@ struct Fat32Fs {
     bool     cache_valid[kCacheSlots];
     bool     cache_dirty[kCacheSlots];
     uint32_t cache_clock;
+    bool write_lost; // a sector could not be written when its slot was needed; the next fsync says so
 
     bool sec_io_slot(bool is_write, uint32_t sec, size_t slot) {
         abi::Sqe sq = usr::make_sqe(is_write ? abi::OpCode::kWrite : abi::OpCode::kRead,
@@ -187,9 +188,10 @@ struct Fat32Fs {
             if (cache_age[i] < oldest) { oldest = cache_age[i]; victim = i; }
         }
         if (cache_valid[victim] && cache_dirty[victim]) {
-            sec_io_slot(true, cache_sec[victim], victim);
+            if (!sec_io_slot(true, cache_sec[victim], victim)) write_lost = true;
             cache_dirty[victim] = false;
         }
+        cache_valid[victim] = false; // until the caller has filled it
         *hit = false;
         return victim;
     }
@@ -230,16 +232,17 @@ struct Fat32Fs {
     }
 
     bool fsync_all() {
+        bool ok = !write_lost;
+        write_lost = false;
         for (size_t i = 0; i < kCacheSlots; ++i) {
-            if (cache_valid[i] && cache_dirty[i]) {
-                sec_io_slot(true, cache_sec[i], i);
-                cache_dirty[i] = false;
-            }
+            if (!cache_valid[i] || !cache_dirty[i]) continue;
+            if (sec_io_slot(true, cache_sec[i], i)) cache_dirty[i] = false;
+            else ok = false;
         }
         abi::Sqe sync = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(blk_fd), 0, 0, 0, 302);
-        sync.aux[1] = 0;
-        while (usr::ring_call(*ring, sync) == abi::kErrAgain) {}
-        return true;
+        sync.flags = abi::kSqeFlagShm;
+        sync.aux[0] = shm_id;
+        return usr::call_service(*ring, sync) >= 0 && ok;
     }
 
     bool probe_and_mount(int32_t fd) {
@@ -1019,8 +1022,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     clen = sizeof(msg.data);
                 }
                 if (clen >= 4 && src[0] == 's' && src[1] == 'y' && src[2] == 'n' && src[3] == 'c') {
-                    fs.fsync_all();
-                    reply_status = static_cast<int32_t>(clen);
+                    reply_status = fs.fsync_all() ? static_cast<int32_t>(clen) : abi::kErrIo;
                 } else {
                     reply_status = abi::kErrInval;
                 }
