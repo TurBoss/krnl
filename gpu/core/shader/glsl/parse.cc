@@ -3269,6 +3269,8 @@ void Parser::function(const Type& ret, const Token& name, const Quals* sub) {
     }
     const bool body = is(T::kLBrace);
     nm = sh.names.str(name.val); // new names may have moved it
+    // GLSL ES 1.00 section 4.2.7: one prototype and one definition at most
+    if (sh.es && !builtin && !body && fid != kNone && !(sh.fns[fid].flags & kFnDefined)) error(name, "function prototype repeated");
     if (fid == kNone) {
         Function fn;
         fn.name = link_name, fn.ret = ret, fn.line = name.line, fn.flags = type ? kFnSubType : 0;
