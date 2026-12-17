@@ -118,7 +118,7 @@ struct CgOptions {
     uint32_t max_push_regs = 32;  // GRFs of push constants (8 dwords each), the rest is pulled
     uint32_t pull_bufs = 0;       // constant buffer bindings that are only pulled, a bit each
     uint8_t rt_count = 1;         // FS: render targets written by a color0_all shader
-    bool src0_alpha = false;      // FS: targets after the first get the alpha of output 0 for alpha to coverage
+    bool alpha_to_coverage = false; // FS: by the alpha of output 0, which the other targets get too, or into a written sample mask
     uint8_t prim_id_shift = 0;    // FS: the hardware's primitive ids are shifted right by this
     bool flatshade = false;       // FS: smooth kColor inputs are flat (glShadeModel(GL_FLAT))
     uint32_t max_array_regs = 48; // GRFs for temp arrays, larger ones live in scratch memory
