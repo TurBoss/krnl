@@ -282,15 +282,35 @@ S::Module empty_fs() {
     return m;
 }
 
-HwShader* build(Device& d, const S::Module& m, const char* name) {
+HwShader* build(Device& d, const S::Module& m, const char* name, const eu::CgOptions& o = {}) {
     const char* err = nullptr;
     if (!S::validate(m, &err)) {
         d.log("render: internal shader invalid:", ~0ull, name);
         return nullptr;
     }
-    HwShader* s = shader_create(d, m, eu::CgOptions{});
+    HwShader* s = shader_create(d, m, o);
     if (!s) d.log("render: internal shader did not compile:", ~0ull, name);
     return s;
+}
+
+// The program of a texel copy from src. Where surfaces select no channels, there is one for each selection.
+const HwShader* copy_fs(Device& d, const HwSurf& src, bool from_w, bool to_w) {
+    constexpr uint32_t kIdentity = 4 | 5 << 3 | 6 << 6 | 7 << 9;
+    Render& r = *d.r3d;
+    uint32_t swz = 0;
+    for (uint32_t c = 0; c < 4; ++c) swz |= uint32_t{src.swizzle[c]} << (3 * c);
+    if (hw_caps(d).surface_swizzle || swz == kIdentity) {
+        if (!from_w && !to_w) return r.rect_fetch;
+        HwShader*& x = r.rect_w[to_w];
+        return x ? x : x = build(d, w_fs(to_w), "w_fs");
+    }
+    const uint32_t key = swz | (to_w ? 2u : from_w ? 1u : 0u) << 12;
+    for (const Render::CopyFs& x : r.rect_swizzled)
+        if (x.key == key) return x.fs;
+    eu::CgOptions o;
+    o.tex_swizzle[0] = static_cast<uint16_t>(swz | eu::CgOptions::kTexSwizzle);
+    HwShader* x = build(d, from_w || to_w ? w_fs(to_w) : fetch_fs(), "copy_fs", o);
+    return x && r.rect_swizzled.push({key, x}) ? x : nullptr;
 }
 
 float ndc(uint32_t v, uint32_t size) { return 2.0f * static_cast<float>(v) / static_cast<float>(size) - 1.0f; }
@@ -562,16 +582,15 @@ bool rect_copies(Device& d, const CopyRect* c, uint32_t n, const void* bulk, uin
     for (uint32_t i = 0; i < n && rb.ok; ++i) {
         HwSurf dst = c[i].dst, src = c[i].src;
         P::Rect r{c[i].dx, c[i].dy, c[i].w, c[i].h}, from{c[i].sx, c[i].sy, c[i].w, c[i].h};
-        const HwShader* fs = d.r3d->rect_fetch;
         uint32_t k[8] = {c[i].w, c[i].h};
         const bool to = dst.w_tiled;
+        const HwShader* fs = copy_fs(d, src, src.w_tiled, to);
+        if (!fs) return false;
         if (to || src.w_tiled) {
             HwSurf& w = to ? dst : src;
             const TexPos at = w_pos(w);
             k[2] = at.x, k[3] = at.y;
-            HwShader*& x = d.r3d->rect_w[to];
-            if (!x && !(x = build(d, w_fs(to), "w_fs"))) return false;
-            fs = x, w = w_view(w);
+            w = w_view(w);
             if (to) k[2] += r.x, k[3] += r.y, k[4] = c[i].sx, k[5] = c[i].sy, from = r = w_rect(r, at);
         }
         const float tc[4] = {static_cast<float>(from.x), static_cast<float>(from.y), static_cast<float>(from.x + from.w),
