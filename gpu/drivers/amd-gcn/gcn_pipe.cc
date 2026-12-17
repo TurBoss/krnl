@@ -718,12 +718,14 @@ void gs_copy_module(const GcnGsInfo& gi, S::Module& cm) {
     cm.emit(S::Op::kRet);
 }
 // primid: without a GS the VS exports the VGT primitive id for an FS that reads it (radeonsi vs_export_prim_id)
+// edge: the VS exports the edge flags of polygon edges (edge_flags)
 GcnPipeShader* vs_for_stream(GcnDev* d, GcnPipeShader* vs, const P::State& st, const GcnGsInfo* gi = nullptr,
-                             bool primid = false) {
-    if (!st.so.nbuf && !primid) return vs;
+                             bool primid = false, bool edge = false) {
+    if (!st.so.nbuf && !primid && !edge) return vs;
     if (!vs->variants) return no(d, "stream output variant"), nullptr;
     for (GcnPipeShader* v : vs->variants->list)
-        if (!v->es && v->vs_primid == primid && (st.so.nbuf ? so_same(v->so, st.so) : !v->so)) return v;
+        if (!v->es && v->vs_primid == primid && v->edge_flag == edge && (st.so.nbuf ? so_same(v->so, st.so) : !v->so))
+            return v;
     S::Module m;
     if (gi) gs_copy_module(*gi, m);
     else if (!S::deserialize(vs->variants->wire.data(), vs->variants->wire.size(), m))
@@ -731,7 +733,7 @@ GcnPipeShader* vs_for_stream(GcnDev* d, GcnPipeShader* vs, const P::State& st, c
     GcnCgOpts o;
     o.so = &st.so;
     o.gs_copy_max = vs->gs_copy ? vs->gs_max_vert : 0u;
-    o.vs_primid = primid;
+    o.vs_primid = primid, o.edge_flag = edge;
     GcnPipeShader* v = shader_upload(d, m, o);
     if (!v) return no(d, "stream output variant"), nullptr;
     if (!vs->variants->list.push(v)) {
@@ -789,6 +791,16 @@ bool gs_takes(S::GsPrim g, abi::PipePrim p) {
     return false;
 }
 
+// Edge flags of the draw's vertices matter for polygons drawn as lines or points; the edges of geometry shader
+// output all are boundaries
+bool edge_flags(const P::State& st, abi::PipePrim p) {
+    using PP = abi::PipePrim;
+    const bool poly = p == PP::kTriangles || p == PP::kTriangleStrip || p == PP::kTriangleFan || p == PP::kQuads ||
+                      p == PP::kQuadStrip || p == PP::kPolygon;
+    return st.edge.on && !st.gs && !st.tes_ir && poly &&
+           (st.rs.poly_front != abi::PipePolyMode::kFill || st.rs.poly_back != abi::PipePolyMode::kFill);
+}
+
 // The hardware stages of a draw: the vertex shader (as ES before a geometry shader), the GS and the shader in the
 // VS stage (the vertex shader, else the GS copy shader), each with the stream output variant where it applies
 struct DrawShaders {
@@ -799,7 +811,7 @@ bool draw_shaders(GcnDev* d, const P::State& st, abi::PipePrim prim, DrawShaders
         bool primid = false;
         const GcnPipeShader* fs = gcn_sh(st.fs);
         for (uint32_t k = 0u; k < fs->num_params; ++k) primid |= fs->varyings[k].sem == S::Sem::kPrimitiveId;
-        ds.vx = ds.vs = vs_for_stream(d, gcn_sh(st.vs), st, nullptr, primid);
+        ds.vx = ds.vs = vs_for_stream(d, gcn_sh(st.vs), st, nullptr, primid, edge_flags(st, prim));
         return ds.vs != nullptr;
     }
     ds.gs = gcn_sh(st.gs);
@@ -2382,6 +2394,13 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         write_ring_vsharp(gstab, esgs_mc, 0u, d->esgs_bytes, false, 0u, d->gen);
         write_ring_vsharp(gstab + 4, gsvs_mc, 4u * gs->gsvs_comps * gs->gs_max_vert, 64u, true, 1u, d->gen);
     }
+    if (vs->edge_flag) { // a byte per vertex as R8 UINT; vertices past the buffer read 0 (no edge)
+        const uint8_t swz[4] = {4u, 0u, 0u, 0u};
+        const uint32_t stride = st.edge.stride ? st.edge.stride : 1u;
+        const uint64_t n = st.edge.mem.size / stride;
+        write_vsharp(vtab + kGcnVtxEdgeOff / 4u, d->vram_mc_base + st.edge.mem.vram, stride,
+                     static_cast<uint32_t>(n > 0xFFFFFFFFu ? 0xFFFFFFFFu : n), kGcnBufFmt8, kGcnBufNumUint, swz);
+    }
     for (uint32_t b = 0u; b < st.so.nbuf; ++b) { // raw V#s of the stream buffers, stores bounded by their size
         const uint8_t swz[4] = {4u, 5u, 6u, 7u};
         const P::StreamBuffer& sb = st.so.buf[b];
@@ -2771,9 +2790,10 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     // USE_VTX_POINT_SIZE, USE_VTX_RENDER_TARGET_INDX on layered targets, VS_OUT_MISC_VEC_ENA and _SIDE_BUS_ENA,
     // VS_OUT_CCDIST0/1_VEC_ENA, CLIP_DIST_ENA of the enabled clip distances and CULL_DIST_ENA of the written cull
     // distances (radeonsi si_get_vs_out_cntl)
-    const bool misc = vs->writes_point_size || vs->writes_layer;
+    const bool misc = vs->writes_point_size || vs->writes_layer || vs->edge_flag;
     const uint32_t dists = vs->clip_dist_mask | vs->cull_dist_mask;
     const uint32_t vs_out_cntl = (st.rs.clip_mask & 0xFFu) | uint32_t{vs->cull_dist_mask} << 8 | (vtx_psize ? 1u << 16 : 0u) |
+                                 (vs->edge_flag ? 1u << 17 : 0u) | // USE_VTX_EDGE_FLAG
                                  (vs->writes_layer && layered_targets(st) ? 1u << 18 : 0u) |
                                  (misc ? 1u << 21 | 1u << 24 : 0u) | ((dists & 0x0Fu) ? 1u << 22 : 0u) |
                                  ((dists & 0xF0u) ? 1u << 23 : 0u);
