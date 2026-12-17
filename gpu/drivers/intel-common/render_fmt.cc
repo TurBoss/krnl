@@ -170,7 +170,7 @@ bool image_level(const gpu::pipe::Image& im, ImageLevel& l) {
     if (!im.bound() || t.driver_layout || t.samples > 1 || im.level >= t.levels || !bytes) return false;
     auto mip = [&](uint32_t v) { return v >> im.level ? v >> im.level : 1u; };
     const bool is3d = t.target == abi::PipeTexTarget::k3D;
-    l.width = mip(t.width), l.height = mip(t.height), l.depth = is3d && !im.slice ? mip(t.depth ? t.depth : 1) : gpu::pipe::view_layers(t);
+    l.width = mip(t.width), l.height = mip(t.height), l.depth = !is3d ? gpu::pipe::view_layers(t) : im.slice ? 1 : mip(t.depth ? t.depth : 1);
     l.offset = gpu::pipe::linear_offset(t, im.level, is3d && !im.slice ? 0 : t.first_layer);
     uint32_t pitch = l.width * bytes;
     if (t.pitch >= pitch && t.levels <= 1 && t.target == abi::PipeTexTarget::k2D) pitch = t.pitch;
