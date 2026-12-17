@@ -461,7 +461,10 @@ void random_sampler(P::Sampler& s, P::Texture& t) {
     }
     if (t.levels <= 3 || s.mip == abi::PipeMipFilter::kNone) return;
     if (one_in(5)) t.base_level = 1, t.max_level = 2, s.min = s.mag;
-    else if (one_in(5)) s.min = s.mag, s.min_lod = static_cast<float>(rnd(2)), s.max_lod = s.min_lod + static_cast<float>(rnd(3));
+    else if (one_in(5)) {
+        s.min_lod = static_cast<float>(rnd(2)), s.max_lod = s.min_lod + static_cast<float>(rnd(3));
+        if (s.max_lod > 0) s.min = s.mag; // otherwise it is always the filter for magnification
+    }
 }
 
 void test_pictures(uint32_t rounds) {
@@ -652,10 +655,49 @@ void corners(const P::Texture& t, uint32_t level, uint32_t face, float (*tc)[3])
             tc[k][i] = cube ? kMajor[face][i] + kS[face][i] * (k & 1 ? 1.0f : -1.0f) + kT[face][i] * (k >> 1 ? 1.0f : -1.0f) : i == 0 ? (k & 1 ? (rect ? w : 1) : 0) : i == 1 ? (k >> 1 ? (rect ? h : 1) : 0) : volume ? (static_cast<float>(face) + 0.5f) / static_cast<float>(slices) : 0;
 }
 
+// Draws b to w x h pixels with a level and face at the corners of the quad; the pixels that differ from the software pipe
+uint32_t quad_differs(const P::TexBinding& b, uint32_t level, uint32_t face, float w, float h, uint32_t tolerance) {
+    auto f = std::make_unique<P::Fixed>();
+    std::unique_ptr<P::State> st(new_state(*f));
+    *f = {};
+    st->ncolor = 1, st->color[0] = window(PipeFmt::kB8G8R8A8Unorm, kColorAt), st->tex[1][0] = b;
+    f->unit[0].flags = abi::kPipeEnvEnable;
+    plain_env(f->unit[0].env), f->unit[0].env.op_rgb = f->unit[0].env.op_a = static_cast<uint32_t>(PipeEnvOp::kReplace);
+    float tc[4][3] = {};
+    corners(b.tex, level, face, tc);
+    std::vector<float> data;
+    quad(data, 1, 0, w, h, 0, ~0u, tc);
+    fb::tnl::Batch tri;
+    tri.data = data.data(), tri.verts = 6, tri.stride = 10, tri.units = 1;
+    g_notes.clear();
+    check(dev()->draw_tris(dev(), *st, tri), "%s: draw", g_where.c_str());
+    on_reference(*st, nullptr, &tri);
+    g_rig.finish();
+    const std::vector<uint32_t> hw = pixels(st->color[0], true), sw = pixels(st->color[0], false);
+    uint32_t bad = 0;
+    for (uint32_t y = 0; y < static_cast<uint32_t>(h); ++y)
+        for (uint32_t x = 0; x < static_cast<uint32_t>(w); ++x) bad += distance(PipeFmt::kB8G8R8A8Unorm, hw[y * kW + x], sw[y * kW + x]) > tolerance;
+    return bad;
+}
+
+// With a level of detail of 0 at most, smaller pictures come from level 0 with the filter for magnification
+void test_max_lod() {
+    g_rig.open(), g_where = g_rig.name + ", largest level of detail 0";
+    P::TexBinding b;
+    b.tex = make_texture(PipeTexTarget::k2D, 16, 16, PipeFmt::kB8G8R8A8Unorm, 5, kTexAt);
+    b.samp.max_lod = 0;
+    for (uint32_t mip = 0; mip < 3; ++mip)
+        for (const bool linear : {false, true}) {
+            b.samp.mip = static_cast<abi::PipeMipFilter>(mip);
+            b.samp.mag = linear ? abi::PipeFilter::kLinear : abi::PipeFilter::kNearest, b.samp.min = linear ? abi::PipeFilter::kNearest : abi::PipeFilter::kLinear;
+            const uint32_t bad = quad_differs(b, 0, 0, 7.25f, 5.25f, 2);
+            check(!bad && g_notes.empty(), "%s: mipmap filter %u, linear %d: %u pixels differ", g_where.c_str(), mip, linear, bad);
+        }
+}
+
 // Every level, face and slice one to one after all of them were written: they are where the hardware looks for them
 void test_levels() {
     g_rig.open();
-    auto f = std::make_unique<P::Fixed>();
     struct Kind {
         PipeTexTarget target;
         uint32_t w, h, d;
@@ -674,30 +716,13 @@ void test_levels() {
             t = make_texture(k.target, k.w, k.h, fmt, t.levels, kTexAt, k.d);
             for (uint32_t level = 0; level < t.levels; ++level)
                 for (uint32_t layer = 0; layer < (cube ? 6 : std::max(k.d >> level, 1u)); ++layer) {
-                    std::unique_ptr<P::State> st(new_state(*f));
-                    *f = {};
-                    st->ncolor = 1, st->color[0] = window(PipeFmt::kB8G8R8A8Unorm, kColorAt);
-                    f->unit[0].flags = abi::kPipeEnvEnable;
-                    plain_env(f->unit[0].env), f->unit[0].env.op_rgb = f->unit[0].env.op_a = static_cast<uint32_t>(PipeEnvOp::kReplace);
-                    P::TexBinding& b = st->tex[1][0];
+                    P::TexBinding b;
                     b.tex = t, b.tex.base_level = level, b.samp.cube_faces = true, b.samp.mip = abi::PipeMipFilter::kNone, b.samp.mag = b.samp.min = abi::PipeFilter::kNearest;
-                    float tc[4][3] = {};
-                    corners(t, level, layer, tc);
-                    const uint32_t w = std::max(k.w >> level, 1u), h = std::max(k.h >> level, 1u);
-                    std::vector<float> data;
-                    quad(data, 1, 0, static_cast<float>(w), static_cast<float>(h), 0, ~0u, tc);
-                    fb::tnl::Batch tri;
-                    tri.data = data.data(), tri.verts = 6, tri.stride = 10, tri.units = 1;
-                    g_where = g_rig.name + ", levels", g_notes.clear();
-                    const bool ok = dev()->draw_tris(dev(), *st, tri), none = g_notes == std::set<std::string>{g_rig.level_note};
+                    g_where = g_rig.name + ", levels";
+                    const uint32_t bad = quad_differs(b, level, layer, static_cast<float>(std::max(k.w >> level, 1u)), static_cast<float>(std::max(k.h >> level, 1u)), 1);
+                    const bool none = g_notes == std::set<std::string>{g_rig.level_note};
                     check(none || g_notes.empty(), "%s: notes", g_where.c_str());
-                    on_reference(*st, nullptr, &tri);
-                    g_rig.finish();
-                    const std::vector<uint32_t> hw = pixels(st->color[0], true), sw = pixels(st->color[0], false);
-                    uint32_t bad = 0;
-                    for (uint32_t y = 0; y < h; ++y)
-                        for (uint32_t x = 0; x < w; ++x) bad += !none && distance(PipeFmt::kB8G8R8A8Unorm, hw[y * kW + x], sw[y * kW + x]) > 1;
-                    if (!check(ok && !bad, "%s: target %u %ux%ux%u format %u level %u layer %u: %u pixels differ", g_rig.name.c_str(), static_cast<uint32_t>(k.target), k.w, k.h, k.d,
+                    if (!check(none || !bad, "%s: target %u %ux%ux%u format %u level %u layer %u: %u pixels differ", g_rig.name.c_str(), static_cast<uint32_t>(k.target), k.w, k.h, k.d,
                                static_cast<uint32_t>(fmt), level, layer, bad)) return;
                 }
         }

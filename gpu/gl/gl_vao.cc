@@ -5,6 +5,7 @@
 // The bound object's state lives in GlContext, where the array commands and draws use it; a bind exchanges it.
 
 #include "gl/gl_int.h"
+#include "core/util/sw_fmt.h"
 
 namespace glint {
 
@@ -31,7 +32,7 @@ bool uses(const GlArrayState& s, uint32_t buf) {
     bool used = s.ibo == buf || a.va_pos_vbo == buf || a.va_col_vbo == buf || a.va_norm_vbo == buf || a.va_sec_vbo == buf ||
                 a.va_fog_vbo == buf || a.va_edge_vbo == buf || a.va_idx_vbo == buf;
     for (size_t i = 0; i < kMaxTexUnits; ++i) used |= s.tex[i].va_uv_vbo == buf;
-    for (size_t i = 0; i < gpu::pipe::kMaxAttribs; ++i) used |= s.attribs[i].vbo == buf;
+    for (size_t i = 0; i < gpu::pipe::kMaxAttribs; ++i) used |= s.attribs[i].bind.buf == buf;
     return used;
 }
 
@@ -84,7 +85,23 @@ void arrays_init(GlClientArrays& a, GlTexCoordArray* tex, GlVertexAttrib* attrib
     a.va_pos_sz = a.va_col_sz = 4, a.va_sec_sz = 3;
     a.va_pos_type = a.va_col_type = a.va_norm_type = a.va_sec_type = a.va_fog_type = a.va_idx_type = GL_FLOAT;
     for (size_t i = 0; tex && i < kMaxTexUnits; ++i) tex[i] = GlTexCoordArray{}, tex[i].va_uv_sz = 4, tex[i].va_uv_type = GL_FLOAT;
-    for (size_t i = 0; i < gpu::pipe::kMaxAttribs; ++i) attribs[i] = GlVertexAttrib{}, attribs[i].size = 4, attribs[i].type = GL_FLOAT;
+    attribs_init(attribs);
+}
+
+GlVertexAttrib* vao_attribs(uint32_t id, uint32_t** ibo) {
+    GlContext& g = ctx();
+    GlVao* v = find_vao(g, id);
+    if (id == g.bound_vao) return ibo ? void(*ibo = &g.bound_ibo) : void(), g.attribs;
+    GlArrayState* s = !id ? g.vao_default : v && v->created ? &v->state : nullptr;
+    if (s && ibo) *ibo = &s->ibo;
+    return s ? s->attribs : nullptr;
+}
+
+void vao_create(GLsizei n, GLuint* ids) {
+    if (begin_reject()) return;
+    const ErrScope err;
+    gen_vaos(n, ids);
+    for (GLsizei i = 0; err.ok() && ids && i < n; ++i) ctx().vaos[ids[i] - 1u]->created = ctx().vaos[ids[i] - 1u]->arb = true;
 }
 
 void vao_release() {
@@ -95,12 +112,12 @@ void vao_release() {
     g.vao_default = nullptr, g.bound_vao = 0u;
 }
 
-// Frees deleted buffers that no array state and no texture uses any more
+// Frees deleted buffers that no array state, texture or feedback object uses any more
 void sweep_buffers() {
     GlContext& g = ctx();
     if (!g.deleted_bufs) return;
     g.buffers.each([&](uint32_t id, const GlBuffer& b) {
-        if (b.deleted && !buffer_in_vao(id) && !buffer_in_texture(id)) buffer_free(id), --g.deleted_bufs;
+        if (b.deleted && !buffer_in_vao(id) && !buffer_in_texture(id) && !xfb_uses_buffer(id)) buffer_free(id), --g.deleted_bufs;
     });
 }
 
@@ -118,8 +135,9 @@ bool array_args(uint32_t types, GLint min_size, GLint max_size, bool bgra, GLint
     bgra = bgra && size == GL_BGRA;
     if ((!bgra && (size < min_size || size > max_size)) || stride < 0) return set_err(GL_INVALID_VALUE), false;
     const bool packed = (types & kArrPacked) && ctx().glsl && attr_packed(type);
-    if (packed && !bgra && size != 4) return set_err(GL_INVALID_OPERATION), false;
-    if (!packed && (type < GL_BYTE || type > GL_FIXED || !(types >> (type - GL_BYTE) & 1u))) return set_err(GL_INVALID_ENUM), false;
+    const bool floats = (types & kArrPackedFloat) && ctx().glsl && type == GL_UNSIGNED_INT_10F_11F_11F_REV;
+    if ((packed && !bgra && size != 4) || (floats && size != 3)) return set_err(GL_INVALID_OPERATION), false;
+    if (!packed && !floats && (type < GL_BYTE || type > GL_FIXED || !(types >> (type - GL_BYTE) & 1u))) return set_err(GL_INVALID_ENUM), false;
     if (bgra && type != GL_UNSIGNED_BYTE && !packed) return set_err(GL_INVALID_OPERATION), false; // EXT_vertex_array_bgra
     const GlVao* v = find_vao(g, g.bound_vao);
     if (v && v->arb && !g.bound_vbo && ptr) return set_err(GL_INVALID_OPERATION), false;
@@ -128,6 +146,11 @@ bool array_args(uint32_t types, GLint min_size, GLint max_size, bool bgra, GLint
 
 // Signed components as GL 2.1 table 2.9 for the other signed types
 float packed_comp(uint32_t v, GLenum type, uint32_t c, bool norm) {
+    if (type == GL_UNSIGNED_INT_10F_11F_11F_REV) {
+        float f[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        gpu::sw::unpack_r11g11b10f(v, f);
+        return f[c];
+    }
     const uint32_t bits = c < 3u ? 10u : 2u;
     const float max = static_cast<float>((1u << bits) - 1u);
     v <<= 32u - bits - 10u * c;
@@ -158,14 +181,14 @@ using namespace glint;
 
 namespace {
 // The first n components of a packed value; false with an error for other types
-bool unpack_attr(GLenum type, GLuint v, uint32_t n, bool norm, float out[4]) {
-    if (!attr_packed(type)) return set_err(GL_INVALID_ENUM), false;
+bool unpack_attr(GLenum type, GLuint v, uint32_t n, bool norm, float out[4], bool floats = false) {
+    if (!(floats ? attr_word(type) : attr_packed(type))) return set_err(GL_INVALID_ENUM), false;
     for (uint32_t c = 0; c < 4u; ++c) out[c] = c < n ? packed_comp(v, type, c, norm) : c == 3u ? 1.0f : 0.0f;
     return true;
 }
 void attrib_packed(GLuint index, GLenum type, GLboolean norm, GLuint v, uint32_t n) {
     float f[4];
-    if (unpack_attr(type, v, n, norm, f)) glVertexAttrib4f(index, f[0], f[1], f[2], f[3]);
+    if (unpack_attr(type, v, n, norm, f, true)) glVertexAttrib4f(index, f[0], f[1], f[2], f[3]);
 }
 void texcoord_packed(GLenum unit, GLenum type, GLuint v, uint32_t n) {
     float f[4];
@@ -292,6 +315,7 @@ void glDeleteVertexArrays(GLsizei n, const GLuint* arrays) {
         GlVao* v = find_vao(g, arrays[i]);
         if (!v) continue;
         if (g.bound_vao == arrays[i]) bind_vao(g, 0u);
+        label_drop(GL_VERTEX_ARRAY, arrays[i]);
         usr::free(v);
         g.vaos[arrays[i] - 1u] = nullptr;
     }
@@ -307,7 +331,8 @@ GLboolean glIsVertexArray(GLuint array) {
 void glVertexAttribDivisor(GLuint index, GLuint divisor) {
     if (begin_reject()) return;
     if (index >= gpu::pipe::kMaxAttribs) return set_err(GL_INVALID_VALUE);
-    ctx().attribs[index].divisor = divisor;
+    GlVertexAttrib& a = ctx().attribs[index];
+    a.binding = index, a.bind.divisor = divisor;
 }
 
 void glDrawArraysInstanced(GLenum mode, GLint first, GLsizei count, GLsizei instances) {
@@ -316,7 +341,7 @@ void glDrawArraysInstanced(GLenum mode, GLint first, GLsizei count, GLsizei inst
     GlContext& g = ctx();
     if (!pipe_draws(g)) return per_instance(instances, [=] { glDrawArrays(mode, first, count); });
     if (!draw_mode_valid(mode)) return set_err(GL_INVALID_ENUM);
-    if (g.in_begin || (g.core && draw_invalid())) return set_err(GL_INVALID_OPERATION);
+    if (g.in_begin || draw_invalid()) return set_err(GL_INVALID_OPERATION);
     if (xfb_mode_ok(mode) && fb_draw_ok()) glsl_draw_arrays(mode, first, count, static_cast<uint32_t>(instances));
 }
 
@@ -326,7 +351,7 @@ void glDrawElementsInstanced(GLenum mode, GLsizei count, GLenum type, const GLvo
     GlContext& g = ctx();
     if (!pipe_draws(g)) return per_instance(instances, [=] { glDrawElements(mode, count, type, indices); });
     if (!draw_mode_valid(mode)) return set_err(GL_INVALID_ENUM);
-    if (g.in_begin || (g.core && (draw_invalid() || !g.bound_ibo))) return set_err(GL_INVALID_OPERATION);
+    if (g.in_begin || draw_invalid() || (g.core && !g.bound_ibo)) return set_err(GL_INVALID_OPERATION);
     if (xfb_mode_ok(mode) && fb_draw_ok()) glsl_draw_elements(mode, count, type, indices, static_cast<uint32_t>(instances));
 }
 

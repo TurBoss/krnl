@@ -252,7 +252,10 @@ bool load_segment(const hal::HalOps& ops,
 
     // Large zero-initialized .bss (pure or tail of .data+.bss, > 256 KiB): defer to a demand-paged anonymous VMA.
     if (ops.aspace_query_page != nullptr && (map_flags & hal::kMapExec) == 0 && res.bss_start == 0) {
-        const uint64_t data_end = (p_filesz == 0) ? seg_start : ((vaddr + p_filesz + kPgMask) & ~kPgMask);
+        uint64_t data_end = (p_filesz == 0) ? seg_start : ((vaddr + p_filesz + kPgMask) & ~kPgMask);
+        // A page has one owner: what the segment before has loaded is not part of the VMA.
+        for (size_t i = 0; i < res.pages.size(); ++i)
+            if (res.pages[i].va >= data_end && res.pages[i].va < seg_end) data_end = static_cast<uint64_t>(res.pages[i].va) + kPgSz;
         if (seg_end > data_end && seg_end - data_end > 256ULL * 1024) {
             res.bss_start = static_cast<hal::VirtAddr>(data_end);
             res.bss_end   = static_cast<hal::VirtAddr>(seg_end);
@@ -268,6 +271,7 @@ bool load_segment(const hal::HalOps& ops,
 
     for (uint64_t page_va = seg_start; page_va < load_end; page_va += kPgSz) {
         size_t existing_idx = 0;
+        uint32_t page_flags = map_flags;
         hal::PhysAddr pa = find_loaded_pa(res, static_cast<hal::VirtAddr>(page_va), &existing_idx);
         if (pa != 0) {
             const uint32_t combined = static_cast<uint32_t>(res.pages[existing_idx].flags) | map_flags;
@@ -281,16 +285,21 @@ bool load_segment(const hal::HalOps& ops,
                 res.pages[existing_idx].flags = static_cast<uint8_t>(combined);
             }
         } else {
-            pa = pmm.alloc_page();
+            if (page_va >= res.bss_start && page_va < res.bss_end) { // the end of .bss and this segment share a page
+                if (page_va + kPgSz != res.bss_end || (map_flags & hal::kMapExec) != 0) return false;
+                res.bss_end = static_cast<hal::VirtAddr>(page_va);
+                page_flags |= hal::kMapRead | hal::kMapWrite;
+            }
+            pa = pmm.alloc_page(PageUse::kUser);
             if (pa == 0) {
                 return false;
             }
             ops.phys_zero(pa, Pmm::kPageSize);
-            if (!ops.aspace_map_page(aspace, static_cast<hal::VirtAddr>(page_va), pa, map_flags)) {
+            if (!ops.aspace_map_page(aspace, static_cast<hal::VirtAddr>(page_va), pa, page_flags)) {
                 pmm.free_page(pa);
                 return false;
             }
-            if (!res.pages.push(pmm, pa, static_cast<hal::VirtAddr>(page_va), static_cast<uint8_t>(map_flags))) {
+            if (!res.pages.push(pmm, pa, static_cast<hal::VirtAddr>(page_va), static_cast<uint8_t>(page_flags))) {
                 ops.aspace_map_page(aspace, static_cast<hal::VirtAddr>(page_va), 0, 0);
                 pmm.free_page(pa);
                 return false;

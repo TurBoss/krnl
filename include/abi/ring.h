@@ -14,7 +14,7 @@ inline constexpr uint32_t kRingMask = kRingCapacity - 1;
 inline constexpr uint32_t kDmaAllocMaxPages = 64; // largest kDmaAlloc, in pages of at least 4 KiB
 inline constexpr size_t   kPathMax = 4096;    // POSIX PATH_MAX (including NUL)
 inline constexpr size_t   kNameMax = 255;     // POSIX NAME_MAX
-inline constexpr uint32_t kIpcRecvAny = 0xFFFFFFFFu; // Receive from any owned service endpoint
+inline constexpr uint32_t kIpcRecvAny = 0xFFFFFFFFu; // Receive from any owned service endpoint, in the order of arrival
 inline constexpr uint32_t kIpcRecvNoWait = 1u;  // kIpcRecvAny op_flags: poll, kErrAgain when idle
 inline constexpr uint32_t kIpcRecvWakeIrq = 2u; // kIpcRecvAny op_flags: claimed IRQ aux[0] also ends the wait; 0 if it was pending already
 inline constexpr uint32_t kIrqAny = 0xFFFFFFFFu; // kIrqWait handle, kIpcRecvWakeIrq aux[0]: every line the task claimed
@@ -23,6 +23,9 @@ inline constexpr uint32_t kIpcRecvTimeout = 4u; // kIpcRecvAny op_flags: wait at
 inline constexpr uint32_t kIpcRecvLazy = 32u; // with kIpcRecvTimeout: the timeout wakes no idle CPU, it waits for one that has work
 inline constexpr uint32_t kIpcRecvWakeFutex = 16u; // kIpcRecvAny op_flags: a change of the uint32_t at aux[2] from `offset`, with kFutexWake, ends the wait -> 0
 inline constexpr uint32_t kShmDma = 1u; // kShmCreate op_flags: contiguous memory, at most kDmaAllocMaxPages
+inline constexpr uint32_t kShmDmaPages = 2u; // kShmCreate op_flags: single pages that a device can reach, of any number
+inline constexpr uint32_t kShmGivenUp = 1u; // kShmUnmap op_flags
+inline constexpr uint32_t kDmaShm = 1u, kDmaIsa = 2u, kDmaShmPages = 3u; // kDmaAlloc op_flags
 inline constexpr uint32_t kIpcRecvWakeKlog = 8u; // kIpcRecvAny op_flags, /dev/kcons owner: unprinted kernel log text ends the wait -> 0
 
 enum class Syscall : uint32_t {
@@ -44,12 +47,15 @@ enum class OpCode : uint8_t {
     kShmCreate = 10, // allocates a shared memory object of len bytes (min one page) -> shm_id
                      // op_flags = kShmDma, needs the rights of kDmaAlloc: for the caller and task `handle` alone,
                      // writes uint64_t phys to aux[0], aux[2] = highest end address (0 = any)
+                     // op_flags = kShmDmaPages: the same without phys, each page ends at or below aux[2]
     kShmMap    = 11, // handle = shm_id, addr = VA or 0 (kernel first fit), len = bytes (0 = all), op_flags = kMapGuard,
                      // aux[0] = uint64_t* va_out, aux[1] = uint64_t* bytes_out (mapped length) -> 0;
                      // re-mapping a mapped id returns its VA
     kBind      = 12, // Plan 9 namespace bind: addr=alias, len=alias_len, aux[0]=target, aux[1]=target_len
     kDmaAlloc  = 13, // capability-gated: maps len bytes of contiguous DMA memory at addr, writes uint64_t phys to aux[0];
                      // addr 0 = kernel first fit, uint64_t VA to aux[1]; aux[2] = highest end address (0 = any)
+                     // kDmaIsa: below 16 MiB, within 64 KiB. kDmaShm: pins shm `handle` until kShmUnmap or exit, phys of
+                     // byte `offset`, len ends in that page. kDmaShmPages: the same for whole pages, aux[0] = uint64_t[len / page]
     kSpawn     = 14, // spawns a new user task from boot module name (addr, len) -> task_id
     kIrqClaim  = 15, // capability-gated: claims hardware IRQ (handle = irq) -> 0
     kIrqPoll   = 16, // returns pending IRQ count for claimed IRQ (handle = irq)
@@ -67,6 +73,7 @@ enum class OpCode : uint8_t {
     kSleep     = 26, // blocks task for op_flags milliseconds (woken by timer tick) -> 0
     kChdir     = 27, // updates per-task working directory (addr = path, len = path_len) -> 0
     kShmUnmap  = 28, // handle = shm_id: drops the caller's mapping and creator/pin reference, frees at refcount 0 -> 0
+                     // op_flags = kShmGivenUp: only if the creator has dropped the object or ended, else kErrBusy
     kRename    = 29, // renames file via prefix-mounted server (addr/len=src, aux[0]/aux[1]=dst) -> 0
     kPoll      = 30, // waits for events of descriptors (addr = PollFd*, len = count) for op_flags ms, 0 = only looks,
                      // kPollForever = no limit -> ready count, kErrIntr: a signal was handled

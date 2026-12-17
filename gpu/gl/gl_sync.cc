@@ -19,19 +19,20 @@ uint32_t sync_query(GLsync s) { return kSyncQuery + static_cast<uint32_t>(reinte
 bool poll(GLsync s, GlSync& o) {
     uint64_t v;
     if (!o.signaled) o.signaled = query_poll(sync_query(s), false, v) != QueryPoll::kPending;
+    if (o.signaled) glsl_maps_sync();
     return o.signaled;
 }
 
 // Adds v to the indices of the draws in its scope
 struct BaseVertex {
-    explicit BaseVertex(GLint v) { ctx().base_vertex = v; }
-    ~BaseVertex() { ctx().base_vertex = 0; }
+    explicit BaseVertex(GLint v) { ctx().base_vertex = v, set_draw_param(kBaseVertex, static_cast<uint32_t>(v)); }
+    ~BaseVertex() { ctx().base_vertex = 0, set_draw_param(kBaseVertex, 0); }
     BaseVertex(const BaseVertex&) = delete;
     BaseVertex& operator=(const BaseVertex&) = delete;
 };
 struct BaseInstance {
-    explicit BaseInstance(GLuint v) { ctx().base_instance = v; }
-    ~BaseInstance() { ctx().base_instance = 0; }
+    explicit BaseInstance(GLuint v) { ctx().base_instance = v, set_draw_param(kBaseInstance, v); }
+    ~BaseInstance() { ctx().base_instance = 0, set_draw_param(kBaseInstance, 0); }
     BaseInstance(const BaseInstance&) = delete;
     BaseInstance& operator=(const BaseInstance&) = delete;
 };
@@ -48,10 +49,24 @@ const uint8_t* indirect_cmds(const GLvoid* indirect, uint32_t words, GLsizei dra
     if (!g.bound_indirect) return static_cast<const uint8_t*>(indirect); // client memory in compatibility contexts
     const GlBuffer* b = find_buf(g, g.bound_indirect);
     const uint64_t last = uint64_t{static_cast<uint32_t>(draws) - 1u} * stride;
-    if (!b || !b->ptr || b->mapped || at > b->size || bytes > b->size - at || last > b->size - at - bytes)
+    if (!b || !b->ptr || b->locked() || at > b->size || bytes > b->size - at || last > b->size - at - bytes)
         return set_err(GL_INVALID_OPERATION), nullptr;
     glsl_buffer_sync(g.bound_indirect);
     return b->ptr + at;
+}
+
+// Number of draws at that offset in the buffer of GL_PARAMETER_BUFFER; false with an error
+bool draw_count(GLintptr at, GLsizei max, GLsizei& draws) {
+    GlContext& g = ctx();
+    if (begin_reject()) return false;
+    const GlBuffer* b = g.bound_param_buf ? find_buf(g, g.bound_param_buf) : nullptr;
+    if (!b || g.rec_list_id) return set_err(GL_INVALID_OPERATION), false;
+    if (at < 0 || (at & 3) || max < 0) return set_err(GL_INVALID_VALUE), false;
+    if (!b->ptr || b->locked() || b->size < 4u || static_cast<size_t>(at) > b->size - 4u) return set_err(GL_INVALID_OPERATION), false;
+    glsl_buffer_sync(g.bound_param_buf);
+    __builtin_memcpy(&draws, b->ptr + at, sizeof(draws));
+    draws = draws < 0 ? 0 : draws < max ? draws : max;
+    return true;
 }
 
 void arrays_indirect(GLenum mode, const GLvoid* indirect, GLsizei draws, GLsizei stride) {
@@ -62,9 +77,11 @@ void arrays_indirect(GLenum mode, const GLvoid* indirect, GLsizei draws, GLsizei
     for (GLsizei i = 0; p && i < draws; ++i, p += step) {
         uint32_t c[4]; // count, instances, first, base instance
         __builtin_memcpy(c, p, sizeof c);
+        set_draw_param(kDrawId, static_cast<uint32_t>(i));
         if (c[0] && c[1])
             glDrawArraysInstancedBaseInstance(mode, static_cast<GLint>(c[2]), static_cast<GLsizei>(c[0]), static_cast<GLsizei>(c[1]), c[3]);
     }
+    set_draw_param(kDrawId, 0);
 }
 
 void elements_indirect(GLenum mode, GLenum type, const GLvoid* indirect, GLsizei draws, GLsizei stride) {
@@ -78,10 +95,12 @@ void elements_indirect(GLenum mode, GLenum type, const GLvoid* indirect, GLsizei
     for (GLsizei i = 0; p && i < draws; ++i, p += step) {
         uint32_t c[5]; // count, instances, first index, base vertex, base instance
         __builtin_memcpy(c, p, sizeof c);
+        set_draw_param(kDrawId, static_cast<uint32_t>(i));
         if (c[0] && c[1])
             glDrawElementsInstancedBaseVertexBaseInstance(mode, static_cast<GLsizei>(c[0]), type, reinterpret_cast<const GLvoid*>(c[2] * size),
                                                           static_cast<GLsizei>(c[1]), static_cast<GLint>(c[3]), c[4]);
     }
+    set_draw_param(kDrawId, 0);
 }
 
 } // namespace
@@ -89,7 +108,7 @@ void elements_indirect(GLenum mode, GLenum type, const GLvoid* indirect, GLsizei
 // Most work ends within a few polls; longer waits sleep between them, so other clients are served
 void glint::sync_finish() {
     GlContext& g = ctx();
-    if (!g.glsl) return flush_cs(); // drivers without the pipe run synchronously
+    if (!has_glsl(g)) return flush_cs(); // drivers without queries run synchronously
     if (g.imm_pending) glsl_imm_flush();
     if (g.gpu_idle && !g.cs_pos) return;
     query_cmd(abi::GpuCmdOp::kPipeQueryBegin, kFinishQuery, static_cast<uint32_t>(abi::PipeQueryType::kFence));
@@ -119,10 +138,10 @@ GLsync glFenceSync(GLenum condition, GLbitfield flags) {
     size_t i = 0;
     while (i < g.syncs.count && g.syncs[i].allocated) ++i;
     if (i == g.syncs.count && !g.syncs.resize(i + 1u)) return set_err(GL_OUT_OF_MEMORY), nullptr;
-    g.syncs[i] = GlSync{true, g.glsl == nullptr}; // drivers without the pipe run synchronously
+    g.syncs[i] = GlSync{true, !has_glsl(g)}; // drivers without queries run synchronously
     flush_tris();
     const GLsync s = reinterpret_cast<GLsync>(i + 1u);
-    if (g.glsl) {
+    if (has_glsl(g)) {
         query_cmd(abi::GpuCmdOp::kPipeQueryBegin, sync_query(s), static_cast<uint32_t>(abi::PipeQueryType::kFence));
         query_cmd(abi::GpuCmdOp::kPipeQueryEnd, sync_query(s));
     }
@@ -138,7 +157,8 @@ void glDeleteSync(GLsync sync) {
     if (begin_reject() || !sync) return;
     GlSync* o = find_sync(sync);
     if (!o) return set_err(GL_INVALID_VALUE);
-    if (ctx().glsl) query_cmd(abi::GpuCmdOp::kPipeQueryDestroy, sync_query(sync));
+    if (has_glsl(ctx())) query_cmd(abi::GpuCmdOp::kPipeQueryDestroy, sync_query(sync));
+    label_drop(GL_SYNC_FENCE, static_cast<GLuint>(reinterpret_cast<uintptr_t>(sync)));
     *o = GlSync{};
 }
 
@@ -164,6 +184,7 @@ void glWaitSync(GLsync sync, GLbitfield flags, GLuint64 timeout) {
 }
 
 void glGetSynciv(GLsync sync, GLenum pname, GLsizei size, GLsizei* length, GLint* values) {
+    if (ctx().lost && pname == GL_SYNC_STATUS && size > 0 && values) *values = GL_SIGNALED; // ends polling
     if (begin_reject()) return;
     GlSync* o = find_sync(sync);
     if (!o || size < 0) return set_err(GL_INVALID_VALUE);
@@ -181,9 +202,10 @@ void glGetSynciv(GLsync sync, GLenum pname, GLsizei size, GLsizei* length, GLint
 }
 
 void glGetInteger64v(GLenum pname, GLint64* params) {
-    if (begin_reject() || !params) return;
+    if (query_reject() || !params) return;
     if (pname == GL_TIMESTAMP && gl_timestamp(*params)) return;
     if (pname == GL_MAX_SERVER_WAIT_TIMEOUT) return (void)(*params = 0x7fffffffffffffffll);
+    if (pname == GL_MAX_ELEMENT_INDEX && es3_ok()) return (void)(*params = 0xffffffffll);
     GLint v[16] = {};
     const ErrScope err;
     glGetIntegerv(pname, v);
@@ -225,14 +247,30 @@ void glMultiDrawArraysIndirect(GLenum mode, const GLvoid* indirect, GLsizei draw
 void glMultiDrawElementsIndirect(GLenum mode, GLenum type, const GLvoid* indirect, GLsizei drawcount, GLsizei stride) {
     elements_indirect(mode, type, indirect, drawcount, stride);
 }
+void glMultiDrawArraysIndirectCount(GLenum mode, const GLvoid* indirect, GLintptr drawcount, GLsizei maxdrawcount, GLsizei stride) {
+    if (GLsizei n; draw_count(drawcount, maxdrawcount, n)) arrays_indirect(mode, indirect, n, stride);
+}
+void glMultiDrawArraysIndirectCountARB(GLenum mode, const GLvoid* indirect, GLintptr drawcount, GLsizei maxdrawcount, GLsizei stride) {
+    glMultiDrawArraysIndirectCount(mode, indirect, drawcount, maxdrawcount, stride);
+}
+void glMultiDrawElementsIndirectCount(GLenum mode, GLenum type, const GLvoid* indirect, GLintptr drawcount, GLsizei maxdrawcount, GLsizei stride) {
+    if (GLsizei n; draw_count(drawcount, maxdrawcount, n)) elements_indirect(mode, type, indirect, n, stride);
+}
+void glMultiDrawElementsIndirectCountARB(GLenum mode, GLenum type, const GLvoid* indirect, GLintptr drawcount, GLsizei maxdrawcount, GLsizei stride) {
+    glMultiDrawElementsIndirectCount(mode, type, indirect, drawcount, maxdrawcount, stride);
+}
 void glMultiDrawElementsBaseVertex(GLenum mode, const GLsizei* count, GLenum type, const GLvoid* const* indices, GLsizei draws, const GLint* base) {
     if (!draw_mode_valid(mode)) return set_err(GL_INVALID_ENUM);
     if (draws < 0) return set_err(GL_INVALID_VALUE);
     if (!count || !indices || !base) return;
     for (GLsizei i = 0; i < draws; ++i)
         if (count[i] < 0) return set_err(GL_INVALID_VALUE);
-    for (GLsizei i = 0; i < draws; ++i)
-        if (count[i]) glDrawElementsBaseVertex(mode, count[i], type, indices[i], base[i]);
+    for (GLsizei i = 0; i < draws; ++i) {
+        if (!count[i]) continue;
+        set_draw_param(kDrawId, static_cast<uint32_t>(i));
+        glDrawElementsBaseVertex(mode, count[i], type, indices[i], base[i]);
+    }
+    set_draw_param(kDrawId, 0);
 }
 
 } // extern "C"

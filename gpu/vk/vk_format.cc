@@ -30,9 +30,15 @@ constexpr uint16_t kSoftNorm = kTex | kRt | kFlt | kBlend | kSoft, kSoftInt = kT
 const FormatInfo& format_info(VkFormat f) {
     static FormatInfo none;
     static FormatInfo t[VK_FORMAT_ASTC_12x12_SRGB_BLOCK + 1];
-    static bool init = false;
-    if (!init) {
-        init = true;
+    static uint32_t init = 0; // 0 empty, 1 being filled, 2 filled
+    if (__atomic_load_n(&init, __ATOMIC_ACQUIRE) != 2) {
+        uint32_t e = 0;
+        if (!__atomic_compare_exchange_n(&init, &e, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE)) {
+            while (__atomic_load_n(&init, __ATOMIC_ACQUIRE) != 2) {
+            }
+            const auto i = static_cast<uint32_t>(f);
+            return i < sizeof(t) / sizeof(t[0]) ? t[i] : none;
+        }
         t[VK_FORMAT_R8_UNORM] = mk(PipeFmt::kR8Unorm, 1, kColor);
         t[VK_FORMAT_R8G8_UNORM] = mk(PipeFmt::kR8G8Unorm, 2, kColor);
         t[VK_FORMAT_R8G8B8A8_UNORM] = mk(PipeFmt::kR8G8B8A8Unorm, 4, kColor);
@@ -116,6 +122,7 @@ const FormatInfo& format_info(VkFormat f) {
         t[VK_FORMAT_R32G32B32_UINT] = mk(PipeFmt::kR32G32B32Uint, 12, kVtx);
         t[VK_FORMAT_R32G32B32_SINT] = mk(PipeFmt::kR32G32B32Sint, 12, kVtx);
         t[VK_FORMAT_A8B8G8R8_USCALED_PACK32] = t[VK_FORMAT_R8G8B8A8_USCALED];
+        __atomic_store_n(&init, 2u, __ATOMIC_RELEASE);
     }
     const uint32_t i = static_cast<uint32_t>(f);
     return i < sizeof(t) / sizeof(t[0]) ? t[i] : none;
@@ -127,6 +134,15 @@ VkSampleCountFlags sample_counts(const Conn& c, bool sampled) {
     if (sampled && !(c.pipe.features & abi::kPipeFeatTexMs)) return VK_SAMPLE_COUNT_1_BIT;
     return (c.pipe.sample_counts & kAll) | VK_SAMPLE_COUNT_1_BIT;
 }
+
+// Whether the driver has a capability (abi::kFmtCap*) for a format; true when it reports none or falls back to software
+bool fmt_cap(const Conn& c, abi::PipeFmt f, uint32_t cap) {
+    return !(c.pipe.features & abi::kPipeFeatHw) || (c.pipe.features & abi::kPipeFeatFallback) || !c.has_fmt_caps ||
+           (c.fmt_caps[static_cast<uint32_t>(f)] & cap);
+}
+
+// Whether views of the stencil aspect can be sampled; gpu-srv refuses them without the report
+bool stencil_views(const Conn& c) { return c.fmt_caps[static_cast<uint32_t>(abi::PipeFmt::kS8Uint)] & abi::kFmtCapTexture; }
 
 VkFormatProperties format_props(const Conn& c, VkFormat f) {
     VkFormatProperties p{};
@@ -149,22 +165,24 @@ VkFormatProperties format_props(const Conn& c, VkFormat f) {
     bool vtx = fi.vertex && (!fi.vertex_ext || wide);
     if (c.has_fmt_caps) vtx = fi.vertex && (c.fmt_caps[static_cast<uint32_t>(fi.pipe)] & abi::kFmtCapVertex);
     if (!hw) tex = fi.texture, rt = fi.render, vtx = fi.vertex;
+    rt = rt && fmt_cap(c, fi.pipe, abi::kFmtCapRender);
     if (tex) {
-        p.optimalTilingFeatures |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT |
-                                   VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
-        if (fi.filter) p.optimalTilingFeatures |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+        p.optimalTilingFeatures |= VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        // a view of a combined format may select either aspect
+        if (!(fi.aspects & kAspStencil) || stencil_views(c)) p.optimalTilingFeatures |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+        if (fi.filter && fmt_cap(c, fi.pipe, abi::kFmtCapFilter)) p.optimalTilingFeatures |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
     }
     if (tex && rt) {
         if (fi.aspects & kAspColor) {
             p.optimalTilingFeatures |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
-            if (fi.blend) p.optimalTilingFeatures |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
+            if (fi.blend && fmt_cap(c, fi.pipe, abi::kFmtCapBlend)) p.optimalTilingFeatures |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
         } else {
             p.optimalTilingFeatures |= VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
         }
     }
     // read-only storage images and texel buffers are texel fetches from (1D) textures
     if (tex && !comp && (fi.aspects & kAspColor)) {
-        p.bufferFeatures |= VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT;
+        if (!c.pipe.max_texel_buffer || fmt_cap(c, fi.pipe, abi::kFmtCapTexBuffer)) p.bufferFeatures |= VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT;
         // storage access needs a SPIR-V image format; shared-exponent RGB has none
         if (fi.pipe != abi::PipeFmt::kR9G9B9E5Float) {
             p.optimalTilingFeatures |= VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;

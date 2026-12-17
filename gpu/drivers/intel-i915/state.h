@@ -247,7 +247,8 @@ inline void texture_state(const FbDev* dev, const pipe::TexBinding& b, uint32_t 
     const uint32_t most = layout.sampled_levels() - 1u, base = t.base_level < most ? t.base_level : most, end = t.max_level < most ? t.max_level : most;
     const bool mip = s.mip != abi::PipeMipFilter::kNone && end > base;
     if (cube && !s.cube_faces && (s.min == abi::PipeFilter::kLinear || s.mag == abi::PipeFilter::kLinear)) note(dev, "filter across cube map edges");
-    if (base && s.min != s.mag) note(dev, "magnification filter with a base level"); // the level of detail counts from level 0
+    const abi::PipeFilter minify = tnl::min_filter(s);
+    if (base && minify != s.mag) note(dev, "magnification filter with a base level"); // the level of detail counts from level 0
     if (most + 1u < t.levels && t.max_level > most && (t.base_level > most || s.mip != abi::PipeMipFilter::kNone)) note(dev, kNoteSmallBlocks);
     // in steps of 1/16 and 1/4 from level 0 on
     auto lod = [&](float v, float steps) {
@@ -255,10 +256,10 @@ inline void texture_state(const FbDev* dev, const pipe::TexBinding& b, uint32_t 
     };
     const uint32_t min_lod = mip ? lod(s.min_lod, 16.0f) : base * 16u;
     uint32_t max_lod = mip ? lod(fm::max(s.max_lod, s.min_lod), 4.0f) : base * 4u;
+    const uint32_t mip_filter = mip && max_lod ? (s.mip == abi::PipeMipFilter::kLinear ? 3u : 1u) : base ? 1u : 0u;
     if (!max_lod) max_lod = 1; // at 0 the filter for minification would not be used
-    const uint32_t mip_filter = mip ? (s.mip == abi::PipeMipFilter::kLinear ? 3u : 1u) : base ? 1u : 0u;
     const uint32_t aniso = s.max_aniso > 1u && !cube ? 2u : 0u;
-    const uint32_t min = aniso ? aniso : s.min == abi::PipeFilter::kLinear, mag = aniso ? aniso : s.mag == abi::PipeFilter::kLinear;
+    const uint32_t min = aniso ? aniso : minify == abi::PipeFilter::kLinear, mag = aniso ? aniso : s.mag == abi::PipeFilter::kLinear;
     const auto bias = static_cast<uint32_t>(fm::ifloor(fm::clamp(s.lod_bias, -16.0f, 15.9375f) * 16.0f + 0.5f)) & 0x1ffu;
     constexpr uint32_t kNormalized = 1u << 5, kAllFaces = 0x3fu << 15;
     map[0] = static_cast<uint32_t>(t.mem.vram);

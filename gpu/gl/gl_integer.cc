@@ -130,6 +130,7 @@ bool integer_ok() {
     return ctx().glsl && (ctx().pipe_caps.features & kNeed) == kNeed;
 }
 
+bool stencil_tex_ok() { return integer_ok() && (glsl_fmt_caps(abi::PipeFmt::kS8Uint, 0u) & abi::kFmtCapTexture); }
 bool rgb10_a2ui_ok() { return integer_ok() && (glsl_fmt_caps(abi::PipeFmt::kR10G10B10A2Uint, 0u) & abi::kFmtCapRender); }
 
 abi::PipeFmt int_fmt(GLenum ifmt) {
@@ -212,8 +213,8 @@ bool fmt_class_ok(abi::PipeFmt a, abi::PipeFmt b) {
 }
 
 bool sub_format_ok(const GlTexture& t, GLenum format, GLenum type) {
-    if (const GLenum e = format == GL_STENCIL_INDEX ? GL_INVALID_ENUM : px_error(format, type)) return set_err(e), false;
-    if (int_pixels(format) == (int_fmt(t.ifmt) != abi::PipeFmt::kNone) && depth_base(format) == depth_base(t.base_fmt)) return true;
+    if (const GLenum e = px_error(format, type)) return set_err(e), false;
+    if (int_pixels(format) == (int_fmt(t.ifmt) != abi::PipeFmt::kNone) && format_agrees(t.base_fmt, format)) return true;
     return set_err(GL_INVALID_OPERATION), false;
 }
 
@@ -301,9 +302,7 @@ void glVertexAttribIPointer(GLuint index, GLint size, GLenum type, GLsizei strid
     if (index >= gpu::pipe::kMaxAttribs) return set_err(GL_INVALID_VALUE);
     if (ctx().core && pointer && !ctx().bound_vbo) return set_err(GL_INVALID_OPERATION);
     if (!array_args(kArrAll & ~kArrFloats, 1, 4, false, size, type, stride, pointer)) return;
-    GlVertexAttrib& a = ctx().attribs[index];
-    a.size = size, a.type = type, a.normalized = false, a.integer = true, a.stride = stride;
-    a.ptr = pointer, a.vbo = ctx().bound_vbo;
+    attrib_pointer(index, size, type, false, true, stride, pointer);
 }
 void glGetVertexAttribIiv(GLuint index, GLenum pname, GLint* params) { get_attrib_int(index, pname, params); }
 void glGetVertexAttribIuiv(GLuint index, GLenum pname, GLuint* params) { get_attrib_int(index, pname, reinterpret_cast<GLint*>(params)); }

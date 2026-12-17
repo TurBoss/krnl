@@ -948,7 +948,7 @@ on the session, `Ctrl-C`, and several sessions at once. Setup on real hardware: 
 - Telnet (RFC 854): offers `WILL ECHO` and `WILL SGA`, refuses other options, skips subnegotiation,
   handles `IAC IAC`, maps `IP`/`EC`/`EL` to `Ctrl-C`/DEL/`Ctrl-U`. Input CR LF, CR NUL and bare LF become CR;
   output LF becomes CR LF and 0xFF is doubled. A raw `nc` client works the same way.
-- Login: banner with `/etc/hostname` (else `/ext2/etc/hostname`) and `/etc/version`; `Password:` without
+- Login: banner with `/etc/hostname` (else `/ext2/etc/hostname`) and `/proc/version`; `Password:` without
   echo; constant-time comparison; 2 s delay after a failure, 3 attempts, 60 s timeout. Successes and
   failures are logged with the peer address.
 - Session: `ptmx` → PTY N, `echoon`, open the master, spawn `sh --pty /dev/pts/N/slave` with rshd's own
@@ -1090,6 +1090,8 @@ on the session, `Ctrl-C`, and several sessions at once. Setup on real hardware: 
 ## 37. Limits That Follow the Memory
 
 Tables start small and grow on demand. Where a limit is needed, it comes from the usable RAM, so the same kernel runs from 16 MiB to several TiB. `/proc/limits` prints the limits and what is in use.
+
+`/proc/meminfo` (`free`) tells what the used pages are for: shared memory (`shm_pages=`), processes (`user_pages=`), the kernel (`kernel_pages=`), page tables (`pt=`) and processes that nobody has waited for yet (`zombies=`, `zombie_pages=`). `/proc/shm` lists the shared memory objects with size, references, creator and holders, `/proc/<pid>/status` the pages of one process (`rss=`). A count that grows with each run of a program is memory that something keeps.
 
 | Resource | Limit | 512 MiB | 1 TiB |
 |---|---|---|---|

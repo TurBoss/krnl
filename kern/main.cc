@@ -115,6 +115,7 @@ struct ShmObject {
     uint32_t npages;
     uint32_t refs;
     uint32_t owner;
+    bool given_up;                 // its creator has dropped it
     SlotList allowed;              // task slots, plus kShmCore1
     hal::PhysAddr page(size_t i) const { return i == 0 ? pa0 : more[i - 1u]; }
 };
@@ -443,7 +444,16 @@ enum class FdKind : uint8_t {
     kDevKcons    = 38,// Virtual /dev/kcons (console server's feed of unprinted kernel log text)
     kProcLimits  = 39,// Virtual /proc/limits (sizes derived from the memory: descriptors per task, tasks, pipe memory)
     kProcCpuidle = 40,// Virtual /proc/cpuidle (idle states of the CPUs and their use; a state can be added by writing an IdleStateSpec)
+    kProcShm     = 42,// Virtual /proc/shm (shared memory objects: size, references, who created and who holds them)
+    kProcVersion = 41,// Virtual /proc/version (kernel version, source revision, build time, architecture)
 };
+
+#ifndef KRNL_VERSION
+#define KRNL_VERSION "0.16"
+#endif
+#ifndef KRNL_GIT_REV
+#define KRNL_GIT_REV "unknown"
+#endif
 
 struct PciDevice {
     uint8_t  bus;
@@ -1038,6 +1048,7 @@ struct FdEntry {
     uint32_t flags;
     uint32_t server_fid;
     uint32_t file; // entry of g_open_files once it is needed, 0 before
+    uint32_t epoch; // of the server, see service_of()
 };
 
 // What a kServePoll server told about a file.
@@ -1056,6 +1067,7 @@ struct OpenFile {
     Readiness ready;
     uint64_t position;
     uint32_t holder; // task slot + 1 between kPositionHold and kPositionSet
+    uint32_t epoch;
 };
 kern::Table<OpenFile> g_open_files;
 size_t g_open_files_free = 1; // none free below, 0 stays unused
@@ -1071,7 +1083,7 @@ OpenFile* open_file(FdEntry& fd) {
         while (i < g_open_files.size() && g_open_files[i].refs != 0) ++i;
         if (!g_open_files.reserve(i + 1u)) return nullptr;
         const bool service = fd.kind == FdKind::kService;
-        g_open_files[i] = OpenFile{1, service ? fd.service_idx : ~0u, fd.server_fid, false, {}, 0, 0};
+        g_open_files[i] = OpenFile{1, service ? fd.service_idx : ~0u, fd.server_fid, false, {}, 0, 0, fd.epoch};
         g_open_files_free = i + 1u;
         fd.file = static_cast<uint32_t>(i);
     }
@@ -1224,7 +1236,8 @@ struct ServiceEndpoint {
     bool files;       // kServeFiles
     Readiness ready;  // of all files of an exact path, which share fid 0
     uint32_t remote_cpu;
-    kern::ByteBuf path;
+    uint32_t epoch;     // another one for each server whose descriptors are not those of the server before
+    kern::ByteBuf path; // stays when the server ends
     uint32_t owner_task_idx;
     uint32_t last_client_slot;
     abi::IpcMsg* queue;
@@ -1340,7 +1353,7 @@ struct Task {
     int32_t pending_ipc_status;
     uint16_t pending_ipc_svc;
     uint8_t pending_ipc_op;
-    uint32_t pending_open_flags;
+    uint32_t pending_open_flags, pending_open_epoch;
     uint32_t pending_path_shm;
     int32_t chain_fd_plus1;
     int32_t chain_err;
@@ -1389,6 +1402,7 @@ struct Task {
     bool woke;     // it has made another task ready since it last waited
     int8_t hands_over; // how often it waited soon after that, below 0 after it went on running instead
     uint8_t ran_on;    // how often it did, up to kMaxRanOn
+    uint32_t held_by;  // CPU + 1 that keeps it for itself (PerCpu::held), 0 without one
     int32_t running_on_cpu;
     uint32_t last_cpu;
     hal::VirtAddr blocked_futex_va; // in shared memory offset | 1, 0 = none
@@ -1986,6 +2000,19 @@ public:
 };
 ServiceTable g_services;
 
+// The server of a descriptor, nullptr for other kinds and once the server ended, also when another took its endpoint.
+ServiceEndpoint* service_of(const FdEntry& fd) {
+    if (fd.kind != FdKind::kService || fd.service_idx >= g_services.size()) return nullptr;
+    ServiceEndpoint& svc = g_services[fd.service_idx];
+    return svc.active && svc.epoch == fd.epoch ? &svc : nullptr;
+}
+
+// An operation on a descriptor without a server: kErrReset when another one took the endpoint
+int32_t no_service(const FdEntry& fd) {
+    return fd.kind == FdKind::kService && fd.service_idx < g_services.size() && g_services[fd.service_idx].epoch != fd.epoch
+               ? abi::kErrReset : abi::kErrInval;
+}
+
 // Bit n is set while any endpoint i with i % 64 == n has queued messages; RecvAny visits only those.
 uint64_t g_ready_services = 0;
 
@@ -2069,7 +2096,8 @@ inline Task* current_task() {
     return (idx < g_task_count) ? &g_tasks[idx] : nullptr;
 }
 
-bool fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write);
+enum class PageFault : uint8_t { kResolved, kRefused, kNoPage };
+PageFault fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write);
 bool fault_user_range(Task* t, hal::VirtAddr va, size_t len, bool for_write);
 
 bool copy_from_user(void* dst, hal::VirtAddr src, size_t len) {
@@ -2191,6 +2219,7 @@ inline bool task_eligible_for_cpu(size_t idx, hal::CpuId cpu) {
     const Task& t = g_tasks[idx];
     if (!t.runnable()) return false;
     if (t.running_on_cpu != -1 && t.running_on_cpu != static_cast<int32_t>(cpu)) return false;
+    if (t.held_by != 0 && t.held_by != cpu + 1u) return false;
     return affinity(t).test(cpu);
 }
 
@@ -2210,9 +2239,9 @@ bool has_passed(uint64_t at) { return at != 0 && g_hal->timer_now() >= at; }
 bool deadline_due(const uint64_t& next = g_next_deadline) { return has_passed(load_deadline(next)); }
 uint64_t reply_deadline() { return g_hal->timer_now() + static_cast<uint64_t>(kIpcReplyTimeoutTicks) * g_tick_interval; }
 
-// A ready task that no CPU runs.
+// A ready task that no CPU runs or keeps for itself.
 bool waits_for_cpu(const Task& t) {
-    return !__atomic_load_n(&t.stopped, __ATOMIC_RELAXED) && __atomic_load_n(&t.running_on_cpu, __ATOMIC_ACQUIRE) == -1;
+    return !__atomic_load_n(&t.stopped, __ATOMIC_RELAXED) && __atomic_load_n(&t.held_by, __ATOMIC_RELAXED) == 0 && __atomic_load_n(&t.running_on_cpu, __ATOMIC_ACQUIRE) == -1;
 }
 
 // Lock-free hint for an idle CPU: something to run here, a deadline, or another CPU asked for a look. May be
@@ -2324,16 +2353,52 @@ bool request_waits(uint32_t req_id, uint32_t owner) {
     return false;
 }
 
+bool send_note(uint32_t svc_idx, const ServiceNote& n);
+
+// Opens whose task ended or stopped waiting before the answer: the server closes them again.
+struct LostOpen {
+    uint32_t req_id, svc_idx;
+    ServiceNote close;
+};
+kern::Vec<LostOpen> g_lost_opens;
+
+// The task will not take the file that it asked a server to open.
+void give_up_open(Task& t) {
+    if (t.pending_ipc_op != static_cast<uint8_t>(abi::OpCode::kOpen)) return;
+    ServiceNote close{abi::OpCode::kClose, t.pid, 0, 0, t.uid, t.gid};
+    if (t.pending_ipc_done) {
+        close.fid = static_cast<uint32_t>(t.pending_ipc_status);
+        if (t.pending_ipc_status > 0 && g_services[t.pending_ipc_svc].active) (void)send_note(t.pending_ipc_svc, close);
+        t.pending_ipc_done = false;
+    } else if (t.blocked_needs_reply && t.blocked_req_id != 0) {
+        (void)g_lost_opens.push_back(LostOpen{t.blocked_req_id, t.pending_ipc_svc, close});
+    }
+}
+
+void close_lost_open(uint32_t req_id, int32_t reply_status, uint32_t caller_owner) {
+    for (size_t i = 0; i < g_lost_opens.size(); ++i) {
+        LostOpen lost = g_lost_opens[i];
+        const ServiceEndpoint& svc = g_services[lost.svc_idx];
+        const uint32_t owner = svc.remote_cpu != 0 ? kReqOwnerCore1 : svc.owner_task_idx;
+        if (lost.req_id != req_id || (caller_owner != kReqOwnerAny && caller_owner != owner)) continue;
+        g_lost_opens.erase(i);
+        lost.close.fid = static_cast<uint32_t>(reply_status);
+        if (reply_status > 0) (void)send_note(lost.svc_idx, lost.close);
+        return;
+    }
+}
+
 void wake_req_waiters(uint32_t req_id, int32_t reply_status, uint32_t caller_owner) {
     if (req_id == 0) return;
     const ReqSender& sender = g_req_senders[req_id & g_req_sender_mask];
     if (sender.req_id == req_id) {
-        (void)finish_request(sender.slot, req_id, reply_status, caller_owner);
-        return;
+        if (finish_request(sender.slot, req_id, reply_status, caller_owner)) return;
+    } else {
+        for (uint32_t i : tasks_in(TaskState::kBlocked)) {
+            if (finish_request(i, req_id, reply_status, caller_owner)) return;
+        }
     }
-    for (uint32_t i : tasks_in(TaskState::kBlocked)) {
-        if (finish_request(i, req_id, reply_status, caller_owner)) return;
-    }
+    close_lost_open(req_id, reply_status, caller_owner);
 }
 
 // Wakes as many tasks as the queue has room for, all of them when the service is gone.
@@ -2807,6 +2872,7 @@ void interrupt_task(const Task& t) {
 
 // Drops whatever an ending task waits for.
 void forget_waits(Task& t) {
+    give_up_open(t);
     t.sleep_until = 0;
     t.poll_until = 0;
     t.poll_interrupted = false;
@@ -3102,6 +3168,7 @@ void hold_ready_task(Task& waker, PerCpu& pc, hal::CpuId cpu) {
     g_to_place.clear(i);
     g_place_due = false;
     pc.held = i;
+    g_tasks[i].held_by = cpu + 1u;
     pc.held_seen = false;
     if (pc.hold_at != 0) return;
     pc.hold_at = g_hal->timer_now() + g_hold_time;
@@ -3113,6 +3180,7 @@ void release_held(PerCpu& pc) {
     if (pc.held == kNoTask) return;
     g_to_place.set(static_cast<uint32_t>(pc.held));
     g_place_due = true;
+    __atomic_store_n(&g_tasks[pc.held].held_by, 0u, __ATOMIC_RELAXED);
     pc.held = kNoTask;
 }
 
@@ -3128,6 +3196,7 @@ bool held_too_long(PerCpu& pc) {
         pc.hold_at = now + g_hold_time;
         return false;
     }
+    __atomic_store_n(&g_tasks[pc.held].held_by, 0u, __ATOMIC_RELAXED);
     pc.held = kNoTask;
     if (pc.current_idx < g_task_count) { // each wrong guess doubles the waits until the next one
         Task& t = g_tasks[pc.current_idx];
@@ -3275,9 +3344,9 @@ void schedule_next() {
     }
 }
 
-int32_t alloc_fd(Task* t, FdKind kind, uint32_t service_idx, uint32_t flags, uint32_t server_fid = 0) {
+int32_t alloc_fd(Task* t, FdKind kind, uint32_t service_idx, uint32_t flags, uint32_t server_fid = 0, uint32_t epoch = 0) {
     // A missing standard stream must not alias the next file opened by an ELF.
-    return process_of(t).fds.add(FdEntry{kind, service_idx, flags, server_fid, 0}, t->reserve_stdio ? 3 : 0);
+    return process_of(t).fds.add(FdEntry{kind, service_idx, flags, server_fid, 0, epoch}, t->reserve_stdio ? 3 : 0);
 }
 
 struct ByteBufGuard {
@@ -3292,6 +3361,8 @@ int32_t copy_path_arg(kern::ByteBuf& out, uint64_t addr, uint64_t len) {
     out.set_size(static_cast<size_t>(len));
     return abi::kErrOk;
 }
+
+uint32_t g_service_epoch = 0;
 
 int32_t handle_serve(Task* t, const abi::Sqe& sqe) {
     if ((t->caps & kCapServer) == 0) {
@@ -3308,20 +3379,33 @@ int32_t handle_serve(Task* t, const abi::Sqe& sqe) {
             return abi::kErrPerm;
         }
     }
-    size_t i = 0;
-    while (i < g_services.size() && g_services[i].active) ++i;
+    // The endpoint that had the path, else a new one, else that of another path whose server ended
+    const bool prefix = (sqe.op_flags & abi::kServePrefix) != 0;
+    size_t i = g_services.size(), ended = i;
+    bool same = false;
+    for (size_t k = 0; k < g_services.size() && !same; ++k) {
+        const ServiceEndpoint& s = g_services[k];
+        if (s.active) continue;
+        same = s.path.size() != 0 && s.is_prefix == prefix && str_eq(path.data(), path.size(), s.path.data());
+        if (same || (i == g_services.size() && s.path.size() == 0)) i = k;
+        else if (ended == g_services.size()) ended = k;
+    }
+    if (i == g_services.size()) i = ended;
     if (i == g_services.size() && !g_services.grow()) return abi::kErrNoMem;
     ServiceEndpoint& svc = g_services[i];
-    if (!svc.path.assign(path)) return abi::kErrNoMem;
+    // Descriptors without a fid go on with the next server of the path, all others end with theirs.
+    const bool notify = !prefix && (sqe.op_flags & abi::kServeOpenNotify) != 0;
+    if (!same || prefix || notify || svc.open_notify) svc.epoch = ++g_service_epoch;
+    if (!same && !svc.path.assign(path)) return abi::kErrNoMem;
     svc.owner_task_idx = static_cast<uint32_t>(process_idx());
     svc.last_client_slot = kNoTask;
     svc.head = 0;
     svc.tail = 0;
-    svc.is_prefix = (sqe.op_flags & abi::kServePrefix) != 0;
+    svc.is_prefix = prefix;
     svc.supports_batch = (sqe.op_flags & abi::kServeBatch) != 0;
     svc.terminal = (sqe.op_flags & abi::kServeTerminal) != 0;
     svc.streaming = (sqe.op_flags & abi::kServeStreaming) != 0;
-    svc.open_notify = !svc.is_prefix && (sqe.op_flags & abi::kServeOpenNotify) != 0;
+    svc.open_notify = notify;
     svc.polls = (sqe.op_flags & abi::kServePoll) != 0;
     svc.files = (sqe.op_flags & abi::kServeFiles) != 0;
     svc.active = true;
@@ -3607,6 +3691,7 @@ int32_t forward_open(Task* t, uint32_t svc_idx, const char* sub, size_t sub_len,
     t->pending_ipc_svc = static_cast<uint16_t>(svc_idx);
     t->pending_ipc_op = static_cast<uint8_t>(abi::OpCode::kOpen);
     t->pending_open_flags = sqe.op_flags;
+    t->pending_open_epoch = g_services[svc_idx].epoch;
     *should_resched = true;
     return abi::kErrAgain;
 }
@@ -3614,13 +3699,13 @@ int32_t forward_open(Task* t, uint32_t svc_idx, const char* sub, size_t sub_len,
 int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (t->pending_ipc_done && t->pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kOpen)) {
         release_pending_path_shm(t);
+        const int32_t fd = t->pending_ipc_status < 0 ? t->pending_ipc_status
+                         : alloc_fd(t, FdKind::kService, t->pending_ipc_svc, t->pending_open_flags,
+                                    static_cast<uint32_t>(t->pending_ipc_status), t->pending_open_epoch);
+        if (fd < 0) give_up_open(*t);
         t->pending_ipc_done = false;
         t->pending_ipc_op = 0;
-        if (t->pending_ipc_status < 0) {
-            return t->pending_ipc_status;
-        }
-        return alloc_fd(t, FdKind::kService, t->pending_ipc_svc, t->pending_open_flags,
-                        static_cast<uint32_t>(t->pending_ipc_status));
+        return fd;
     }
     kern::String raw_path;
     const int32_t cerr = copy_user_path(static_cast<hal::VirtAddr>(sqe.addr), sqe.len, raw_path);
@@ -3640,7 +3725,7 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             str_eq(resolved, resolved_len, g_services[i].path.data())) {
             if (abi::must_create(sqe.op_flags)) return abi::kErrExists;
             if (g_services[i].open_notify) return forward_open(t, static_cast<uint32_t>(i), ".", 1, sqe, should_resched);
-            return alloc_fd(t, FdKind::kService, static_cast<uint32_t>(i), sqe.op_flags);
+            return alloc_fd(t, FdKind::kService, static_cast<uint32_t>(i), sqe.op_flags, 0, g_services[i].epoch);
         }
     }
 
@@ -3683,6 +3768,9 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     }
     if (str_eq(resolved, resolved_len, "/proc/meminfo")) {
         return alloc_fd(t, FdKind::kProcMeminfo, 0, sqe.op_flags);
+    }
+    if (str_eq(resolved, resolved_len, "/proc/shm")) {
+        return alloc_fd(t, FdKind::kProcShm, 0, sqe.op_flags);
     }
     if (str_eq(resolved, resolved_len, "/proc/top")) {
         return alloc_fd(t, FdKind::kProcTop, 0, sqe.op_flags);
@@ -3773,6 +3861,9 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     }
     if (str_eq(resolved, resolved_len, "/proc/cmdline")) {
         return alloc_fd(t, FdKind::kProcCmdline, 0, sqe.op_flags);
+    }
+    if (str_eq(resolved, resolved_len, "/proc/version")) {
+        return alloc_fd(t, FdKind::kProcVersion, 0, sqe.op_flags);
     }
     if (str_eq(resolved, resolved_len, "/proc/perf")) {
         return alloc_fd(t, FdKind::kProcPerf, 0, sqe.op_flags);
@@ -3873,9 +3964,8 @@ int32_t stat_open_file(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (!process_of(t).fds.open(sqe.handle)) return abi::kErrBadFd;
     const FdEntry& fd = process_of(t).fds[sqe.handle];
     if (fd.kind == FdKind::kBootElf && fd.server_fid < g_boot->module_count) return stat_boot_module(sqe, fd.server_fid);
-    const bool asks = fd.kind == FdKind::kService && fd.server_fid != 0 && fd.service_idx < g_services.size() &&
-                      g_services[fd.service_idx].active && g_services[fd.service_idx].files;
-    if (!asks) return put_stat(sqe, {.inode = 0, .kind = 4, .size = 0, .blocks = 0});
+    const ServiceEndpoint* svc = service_of(fd);
+    if (!svc || fd.server_fid == 0 || !svc->files) return put_stat(sqe, {.inode = 0, .kind = 4, .size = 0, .blocks = 0});
     return send_meta_op(t, fd.service_idx, abi::OpCode::kStat, 0, nullptr, 0, fd.server_fid, should_resched);
 }
 
@@ -4158,6 +4248,16 @@ int32_t emit_read_span(const abi::Sqe& sqe, const void* data, size_t rem, bool n
     return static_cast<int32_t>(copy_len);
 }
 
+// Pages that a process has of its own, or shares with others after a fork. Looks at every address it has reserved.
+size_t resident_pages(const Task& p) {
+    size_t n = 0;
+    for (size_t i = 0; i < p.owned.size(); ++i) n += p.owned[i].pa != 0;
+    if (!g_hal->aspace_query_page || p.aspace == hal::kInvalidAspace) return n;
+    for (const Vma& v : p.vm.vmas)
+        for (hal::VirtAddr va = v.start; va < v.end; va += g_boot->page_size) n += g_hal->aspace_query_page(p.aspace, va, nullptr, nullptr);
+    return n;
+}
+
 int32_t emit_read_result(const abi::Sqe& sqe, const void* data, size_t data_len, bool nul_terminate_shm = true) {
     const size_t file_off = static_cast<size_t>(sqe.aux[1]);
     if (file_off >= data_len) {
@@ -4226,15 +4326,18 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         char cmd[32]{};
         size_t clen = 0;
         if (!write_payload(t, sqe, cmd, sizeof(cmd) - 1, clen)) return abi::kErrInval;
-        if (cmd[0] == 'o' && cmd[1] == 'f' && cmd[2] == 'f') __atomic_store_n(&g_pc_on, false, __ATOMIC_RELEASE);
-        if (cmd[0] == 'o' && cmd[1] == 'n') {
+        auto stop_sampling = [] {
             __atomic_store_n(&g_pc_on, false, __ATOMIC_RELEASE);
+            while (__atomic_load_n(&g_pc_users, __ATOMIC_ACQUIRE)) {} // ticks still using the ring
+        };
+        if (cmd[0] == 'o' && cmd[1] == 'f' && cmd[2] == 'f') stop_sampling(), g_pc_ring.release();
+        if (cmd[0] == 'o' && cmd[1] == 'n') {
+            stop_sampling();
             size_t want = 0;
             for (size_t i = 2; i < clen && (cmd[i] == ' ' || (cmd[i] >= '0' && cmd[i] <= '9')); ++i)
                 if (cmd[i] != ' ' && want < (size_t{1} << 24)) want = want * 10 + static_cast<size_t>(cmd[i] - '0');
             want = want ? want : kPcDefaultSamples;
             if (want != g_pc_ring.size()) {
-                while (__atomic_load_n(&g_pc_users, __ATOMIC_ACQUIRE)) {} // ticks still using the old ring
                 g_pc_ring.release();
                 if (g_pc_ring.reserve(want))
                     for (size_t i = 0; i < want; ++i) g_pc_ring.push_back(PcSample{0u, 0u, 0u});
@@ -4455,11 +4558,9 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         wake_pipe_pollers(p);
         return static_cast<int32_t>(done);
     }
-    if (fd.kind != FdKind::kService || fd.service_idx >= g_services.size() || !g_services[fd.service_idx].active) {
-        return abi::kErrInval;
-    }
-
-    ServiceEndpoint& svc = g_services[fd.service_idx];
+    ServiceEndpoint* const server = service_of(fd);
+    if (!server) return no_service(fd);
+    ServiceEndpoint& svc = *server;
     abi::IpcMsg msg{};
     msg.req_id = new_req_id();
     msg.client_id = t->pid;
@@ -4592,6 +4693,7 @@ void perf_pc_table(kern::String& out, uint32_t n, bool with_caller, uint32_t top
             out.fmt("pc #%u %llx %u\n", tab[best].task, static_cast<unsigned long long>(tab[best].pc), tab[best].n);
         tab[best].n = 0;
     }
+    tab.release();
 }
 
 void perf_pc_report(kern::String& out) {
@@ -4685,8 +4787,9 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             if (k == FdKind::kNone) continue;
             if (!out.empty()) out += ' ';
             out.fmt("%u:", static_cast<unsigned int>(i));
-            if (k == FdKind::kService && process_of(target).fds[i].service_idx < g_services.size()) {
-                out.fmt("svc(%s)", g_services[process_of(target).fds[i].service_idx].path.data());
+            if (k == FdKind::kService) {
+                const ServiceEndpoint* svc = service_of(process_of(target).fds[i]);
+                out.fmt("svc(%s)", svc ? svc->path.data() : "ended");
             } else if (k == FdKind::kTicks) { out += "ticks"; }
             else if (k == FdKind::kPipeRead) { out += "pipe-r"; }
             else if (k == FdKind::kPipeWrite) { out += "pipe-w"; }
@@ -4765,6 +4868,34 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 static_cast<unsigned long long>(g_pmm.total_usable_bytes() >> 12),
                 shm_active, static_cast<uint32_t>(g_c1_pmm.count), active_tasks,
                 g_cow_faults, g_demand_faults, g_pt_pages_alloc, g_stack_grows);
+        uint32_t zombies = 0;
+        size_t zombie_pages = 0;
+        for (uint32_t i : tasks_in(TaskState::kExited)) {
+            if (g_tasks[i].is_thread) continue;
+            ++zombies;
+            zombie_pages += resident_pages(g_tasks[i]);
+        }
+        out.fmt(" shm_pages=%llu user_pages=%llu kernel_pages=%llu zombies=%u zombie_pages=%llu",
+                static_cast<unsigned long long>(g_pmm.used_pages(kern::PageUse::kShm)),
+                static_cast<unsigned long long>(g_pmm.used_pages(kern::PageUse::kUser)),
+                static_cast<unsigned long long>(g_pmm.used_pages(kern::PageUse::kKernel)),
+                zombies, static_cast<unsigned long long>(zombie_pages));
+        return emit_read_result(sqe, out.c_str(), out.size());
+    }
+    if (fd.kind == FdKind::kProcShm) {
+        kern::String out;
+        {
+            kern::SpinLockGuard sg(g_shm_lock);
+            for (size_t o = 0; o < g_shm.size(); ++o) {
+                if (g_shm[o].pa0 == 0) continue;
+                const auto id = static_cast<uint32_t>(o + 1u);
+                out.fmt("id=%u pages=%u refs=%u owner=%u%s", id, g_shm[o].npages, g_shm[o].refs, g_shm[o].owner,
+                        g_shm[o].owner == 0 || find_task_by_id(g_shm[o].owner) ? "" : "(ended)");
+                for (size_t i = 0; i < g_task_count; ++i)
+                    if (g_tasks[i].state != TaskState::kUnused && g_tasks[i].vm.shm(id)) out.fmt(" #%u:%s", g_tasks[i].id, g_tasks[i].name);
+                out += '\n';
+            }
+        }
         return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kProcCwd) {
@@ -5154,6 +5285,15 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         return emit_read_result(sqe, out.c_str(), out.size());
     }
+    if (fd.kind == FdKind::kProcVersion) {
+        kern::String out;
+        out += "krnl " KRNL_VERSION " (" KRNL_GIT_REV ", " __DATE__ " " __TIME__ ") ";
+        out += g_boot->arch_name;
+        out += ' ';
+        out += g_boot->platform_name;
+        out += '\n';
+        return emit_read_result(sqe, out.c_str(), out.size());
+    }
     if (fd.kind == FdKind::kProcCmdline) {
         kern::String out;
         if (g_boot && g_boot->cmdline && g_boot->cmdline[0]) out += g_boot->cmdline;
@@ -5369,7 +5509,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 target->id, target->name, st, core, static_cast<uint32_t>(target->owned.size()),
                 target->caps, target->uid, target->gid, static_cast<int>(target->nice));
         cpuset_hex(affinity(*target), [&](char c) { out += c; });
-        out.fmt(" sw=%u", target->switches);
+        out.fmt(" sw=%u rss=%llu", target->switches, static_cast<unsigned long long>(resident_pages(process_of(target))));
         return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kVfsDir) {
@@ -5385,7 +5525,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             }
         };
         if (fd.server_fid == 0) { // /proc
-            out += "ps mounts args argv env cwd meminfo top uptime cpuinfo cputopo cmdline rtc perf loadavg limits";
+            out += "ps mounts args argv env cwd meminfo shm top uptime cpuinfo cputopo cmdline version rtc perf loadavg limits";
             list_svc_prefix("/proc", 5);
             for (size_t i = 0; i < g_task_count; ++i) {
                 if (g_tasks[i].state != TaskState::kUnused) {
@@ -5498,8 +5638,8 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         return static_cast<int32_t>(sizeof(uint32_t));
     }
-    if (fd.kind == FdKind::kService && fd.service_idx < g_services.size() && g_services[fd.service_idx].active) {
-        ServiceEndpoint& svc = g_services[fd.service_idx];
+    if (ServiceEndpoint* const server = service_of(fd)) {
+        ServiceEndpoint& svc = *server;
         if ((sqe.flags & abi::kSqeFlagShm) == 0) {
             return abi::kErrInval;
         }
@@ -5552,13 +5692,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         *should_resched = true;
         return abi::kErrAgain;
     }
-    return abi::kErrNotImpl;
-}
-
-bool is_terminal_service(const FdEntry& fd) {
-    if (fd.kind != FdKind::kService || fd.service_idx >= g_services.size()) return false;
-    const ServiceEndpoint& svc = g_services[fd.service_idx];
-    return svc.active && svc.terminal && svc.remote_cpu == 0;
+    return fd.kind == FdKind::kService ? no_service(fd) : abi::kErrNotImpl;
 }
 
 // Terminal servers distinguish their data descriptors from control files on the same endpoint.
@@ -5577,7 +5711,8 @@ int32_t handle_terminal(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return implicit_console ? 1 : abi::kErrBadFd;
     }
     const FdEntry& fd = m.fds[sqe.handle];
-    if (!is_terminal_service(fd)) return probe ? 0 : abi::kErrNotTty;
+    ServiceEndpoint* const server = service_of(fd);
+    if (!server || !server->terminal || server->remote_cpu != 0) return probe ? 0 : abi::kErrNotTty;
 
     uint32_t bytes = 0;
     if (!probe) {
@@ -5593,7 +5728,7 @@ int32_t handle_terminal(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             !validate_shm_range(static_cast<uint32_t>(sqe.aux[0]), sqe.offset, bytes)))) return abi::kErrInval;
     }
 
-    ServiceEndpoint& svc = g_services[fd.service_idx];
+    ServiceEndpoint& svc = *server;
     if (!svc.room()) return wait_service_space(t, fd.service_idx, op, should_resched);
     abi::IpcMsg& msg = svc.at(svc.tail);
     msg = {};
@@ -5652,14 +5787,15 @@ bool send_note(uint32_t svc_idx, const ServiceNote& n) {
 void notify_service_close(Task& t, size_t fd_idx) {
     const FdEntry& fd = t.fds[fd_idx];
     const bool last = release_open(fd);
-    if (fd.service_idx >= g_services.size() || !g_services[fd.service_idx].active) return;
-    ServiceEndpoint& svc = g_services[fd.service_idx];
+    const ServiceEndpoint* const server = service_of(fd);
+    if (!server) return;
+    const ServiceEndpoint& svc = *server;
     if (svc.is_prefix || svc.open_notify) { // the fid belongs to one open, also across tasks
         if (!last || fd.server_fid == 0) return;
     } else {
         for (size_t fi = 0; fi < t.fds.size(); ++fi) {
             const FdEntry& e = t.fds[fi];
-            if (fi != fd_idx && e.kind == FdKind::kService && e.service_idx == fd.service_idx && e.server_fid == fd.server_fid) return;
+            if (fi != fd_idx && service_of(e) == server && e.server_fid == fd.server_fid) return;
         }
     }
     (void)send_note(fd.service_idx, ServiceNote{abi::OpCode::kClose, t.id, fd.server_fid, 0, t.uid, t.gid});
@@ -5672,7 +5808,7 @@ void close_entry(Task& t, size_t fd_idx) {
     if (is_pipe(fd)) {
         close_pipe_fd(fd);
     } else if (fd.kind == FdKind::kService) {
-        if (fd.service_idx < g_services.size()) wake_pollers(g_services[fd.service_idx].ready.pollers, kPollAny);
+        if (ServiceEndpoint* svc = service_of(fd)) wake_pollers(svc->ready.pollers, kPollAny);
         notify_service_close(t, fd_idx);
     } else {
         (void)release_open(fd);
@@ -5754,9 +5890,10 @@ uint16_t pipe_events(const FdEntry& fd) {
 
 // Where the readiness of a descriptor is kept, nullptr when its server does not tell it.
 Readiness* file_readiness(const Task* t, FdEntry& fd, bool* no_memory) {
-    if (fd.kind != FdKind::kService || fd.service_idx >= g_services.size()) return nullptr;
-    ServiceEndpoint& svc = g_services[fd.service_idx];
-    if (!svc.active || !svc.polls || svc.remote_cpu != 0 || svc.owner_task_idx == process_of(t).slot) return nullptr;
+    ServiceEndpoint* const server = service_of(fd);
+    if (!server) return nullptr;
+    ServiceEndpoint& svc = *server;
+    if (!svc.polls || svc.remote_cpu != 0 || svc.owner_task_idx == process_of(t).slot) return nullptr;
     const bool own = svc.is_prefix || svc.open_notify;
     OpenFile* f = own ? open_file(fd) : nullptr;
     *no_memory = own && !f;
@@ -5805,8 +5942,7 @@ int32_t look_at_fds(Task* t, const abi::Sqe& sqe, uint64_t* answer_by) {
                     if (!r->known && !has_passed(r->answer_by) && r->answer_by > *answer_by) *answer_by = r->answer_by;
                 } else if (no_memory) {
                     return abi::kErrNoMem;
-                } else if (fd.kind == FdKind::kService && fd.service_idx < g_services.size() &&
-                           g_services[fd.service_idx].active && g_services[fd.service_idx].room()) {
+                } else if (ServiceEndpoint* svc = service_of(fd); svc && svc->room()) {
                     rev |= abi::kPollOut;
                 }
             }
@@ -5862,7 +5998,7 @@ int32_t handle_ready(Task* t, const abi::Sqe& sqe) {
     if (svc.is_prefix || svc.open_notify) {
         if (sqe.addr == 0 || sqe.addr >= g_open_files.size()) return abi::kErrNoEnt;
         OpenFile& f = g_open_files[static_cast<size_t>(sqe.addr)];
-        if (f.refs == 0 || f.service_idx != sqe.handle || f.server_fid != sqe.len) return abi::kErrNoEnt;
+        if (f.refs == 0 || f.service_idx != sqe.handle || f.epoch != svc.epoch || f.server_fid != sqe.len) return abi::kErrNoEnt;
         r = &f.ready;
     }
     const bool first = !r->known;
@@ -5873,7 +6009,8 @@ int32_t handle_ready(Task* t, const abi::Sqe& sqe) {
 }
 
 bool is_terminal(const FdEntry& fd) {
-    return fd.kind == FdKind::kService && fd.service_idx < g_services.size() && g_services[fd.service_idx].terminal;
+    const ServiceEndpoint* svc = service_of(fd);
+    return svc && svc->terminal;
 }
 
 int32_t handle_file_status(Task* t, const abi::Sqe& sqe) {
@@ -5901,7 +6038,8 @@ int32_t handle_file_status(Task* t, const abi::Sqe& sqe) {
 
 // Files whose reads and writes end soon, so that others can wait for the position.
 bool can_hold_position(const FdEntry& fd) {
-    return fd.kind == FdKind::kBootElf || (fd.kind == FdKind::kService && fd.service_idx < g_services.size() && g_services[fd.service_idx].files);
+    const ServiceEndpoint* svc = service_of(fd);
+    return fd.kind == FdKind::kBootElf || (svc && svc->files);
 }
 
 int32_t handle_file_position(Task* t, const abi::Sqe& sqe, bool* should_resched) {
@@ -5957,8 +6095,8 @@ int32_t handle_pipe(Task* t, const abi::Sqe& sqe) {
     if (sqe.len < sizeof(int32_t) * 2) return abi::kErrInval;
     const uint32_t p = pipe_create();
     if (p == kNoPipe) return abi::kErrNoMem;
-    const int32_t res = open_fd_pair(t, sqe, FdEntry{FdKind::kPipeRead, p, abi::kOpenRead, 0, 0},
-                                     FdEntry{FdKind::kPipeWrite, p, abi::kOpenWrite, 0, 0});
+    const int32_t res = open_fd_pair(t, sqe, FdEntry{FdKind::kPipeRead, p, abi::kOpenRead, 0, 0, 0},
+                                     FdEntry{FdKind::kPipeWrite, p, abi::kOpenWrite, 0, 0, 0});
     if (res < 0) pipe_free(p);
     return res;
 }
@@ -5970,8 +6108,8 @@ int32_t handle_socketpair(Task* t, const abi::Sqe& sqe) {
     int32_t res = abi::kErrNoMem;
     if (b != kNoPipe) {
         constexpr uint32_t rw = abi::kOpenRead | abi::kOpenWrite;
-        res = open_fd_pair(t, sqe, FdEntry{FdKind::kSocket, b, rw, a, 0},
-                           FdEntry{FdKind::kSocket, a, rw, b, 0});
+        res = open_fd_pair(t, sqe, FdEntry{FdKind::kSocket, b, rw, a, 0, 0},
+                           FdEntry{FdKind::kSocket, a, rw, b, 0, 0});
     }
     if (res < 0) {
         if (b != kNoPipe) pipe_free(b);
@@ -6088,13 +6226,19 @@ int32_t handle_ipc_recv(Task* t, const abi::Sqe& sqe) {
             t->sleep_until = 0;
             return status;
         };
+        // The oldest message of all endpoints: a read of one file must not overtake the write to another before it.
+        size_t oldest = g_services.size();
+        uint32_t oldest_id = 0;
         for (uint64_t mask = g_ready_services; mask; mask &= mask - 1) {
             for (size_t i = static_cast<size_t>(__builtin_ctzll(mask)); i < g_services.size(); i += 64) {
                 ServiceEndpoint& svc = g_services[i];
-                if (svc.active && svc.owner_task_idx == process_idx() && svc.head != svc.tail) {
-                    return ended(dequeue_ipc_msg(static_cast<uint32_t>(i), static_cast<hal::VirtAddr>(sqe.addr)));
-                }
+                if (!svc.active || svc.owner_task_idx != process_idx() || svc.head == svc.tail) continue;
+                const uint32_t id = svc.at(svc.head).req_id;
+                if (oldest == g_services.size() || static_cast<int32_t>(id - oldest_id) < 0) oldest = i, oldest_id = id;
             }
+        }
+        if (oldest != g_services.size()) {
+            return ended(dequeue_ipc_msg(static_cast<uint32_t>(oldest), static_cast<hal::VirtAddr>(sqe.addr)));
         }
         const bool kcons_owner = __atomic_load_n(&g_kcons_owner_id, __ATOMIC_ACQUIRE) == static_cast<int32_t>(t->pid);
         if (kcons_owner) g_kcons_waiting = false;
@@ -6963,11 +7107,63 @@ bool task_va_range_busy(const Task* t, hal::VirtAddr start_va, size_t num_pages)
 }
 
 // Contiguous pages that end at or below `limit` (0 = anywhere), for devices with short DMA addresses.
-hal::PhysAddr dma_alloc_pages(size_t num_pages, uint64_t limit) {
-    const hal::PhysAddr pa = g_pmm.alloc_contiguous(num_pages);
+hal::PhysAddr dma_alloc_pages(size_t num_pages, uint64_t limit, kern::PageUse use) {
+    const hal::PhysAddr pa = g_pmm.alloc_contiguous(num_pages, use);
     if (pa == 0 || limit == 0 || static_cast<uint64_t>(pa) + num_pages * g_boot->page_size <= limit) return pa;
     g_pmm.free_contiguous(pa, num_pages);
-    return g_pmm.alloc_contiguous_below(num_pages, static_cast<hal::PhysAddr>(limit), 0);
+    return g_pmm.alloc_contiguous_below(num_pages, static_cast<hal::PhysAddr>(limit), 0, use);
+}
+
+// A page that ends at or below `limit` (0 = anywhere). `from` is 0 for the first page of an object.
+hal::PhysAddr dma_alloc_page(uint64_t limit, size_t& from, kern::PageUse use) {
+    if (from == 0) {
+        const hal::PhysAddr pa = g_pmm.alloc_page(use);
+        if (pa == 0 || limit == 0 || static_cast<uint64_t>(pa) + g_boot->page_size <= limit) return pa;
+        g_pmm.free_page(pa);
+    }
+    return g_pmm.alloc_page_below(static_cast<hal::PhysAddr>(limit), from, use);
+}
+
+// Physical addresses of shared memory for direct DMA: of one byte (kDmaShm) or of each page in a range (kDmaShmPages).
+int32_t dma_pin_shm(Task* t, const abi::Sqe& sqe) {
+    const uint32_t page_sz = g_boot->page_size, page_shift = static_cast<uint32_t>(__builtin_ctz(page_sz));
+    const uint32_t shm_id = sqe.handle, page_off = static_cast<uint32_t>(sqe.offset & (page_sz - 1u));
+    const bool range = sqe.op_flags == abi::kDmaShmPages;
+    {
+        kern::SpinLockGuard sg(g_shm_lock);
+        const ShmObject* o = shm_obj_locked(shm_id);
+        if (!o) return abi::kErrInval;
+        if (!shm_can_access_locked(process_idx(), shm_id)) return abi::kErrPerm;
+        const uint64_t size = static_cast<uint64_t>(o->npages) << page_shift;
+        if (sqe.len == 0 || sqe.offset >= size || sqe.len > size - sqe.offset) return abi::kErrInval;
+        if (range ? ((page_off | sqe.len) & (page_sz - 1u)) != 0 : sqe.len > page_sz - page_off) return abi::kErrInval;
+    }
+    // The pin reference keeps the pages alive for the device until kShmUnmap or exit, also when not all addresses get out.
+    kern::ShmRef* r = process_of(t).vm.shm_add(shm_id);
+    if (!r) return abi::kErrNoMem;
+    if (!r->owned) {
+        kern::SpinLockGuard sg(g_shm_lock);
+        ShmObject* o = shm_obj_locked(shm_id);
+        if (!o) {
+            process_of(t).vm.shm_drop_if_unused(shm_id);
+            return abi::kErrInval;
+        }
+        r->owned = 1;
+        ++o->refs;
+    }
+    r->dma = 1;
+    const size_t first = static_cast<size_t>(sqe.offset >> page_shift), count = range ? sqe.len >> page_shift : 1u;
+    uint64_t pa[32];
+    for (size_t at = 0, n; at < count; at += n) {
+        n = count - at < 32u ? count - at : 32u;
+        {
+            kern::SpinLockGuard sg(g_shm_lock);
+            const ShmObject* o = shm_obj_locked(shm_id);
+            for (size_t i = 0; i < n; ++i) pa[i] = static_cast<uint64_t>(o->page(first + at + i)) + page_off;
+        }
+        if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]) + at * sizeof(*pa), pa, n * sizeof(*pa))) return abi::kErrPerm;
+    }
+    return abi::kErrOk;
 }
 
 int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
@@ -6975,50 +7171,7 @@ int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
         return abi::kErrPerm;
     }
     const uint32_t page_sz = g_boot->page_size;
-    // op_flags == 1: resolve physical address of a pinned SHM slice for zero-copy direct DMA.
-    if (sqe.op_flags == 1) {
-        const uint32_t shm_id = sqe.handle;
-        hal::PhysAddr base_pa = 0;
-        uint32_t page_off = 0;
-        {
-            kern::SpinLockGuard sg(g_shm_lock);
-            const ShmObject* o = shm_obj_locked(shm_id);
-            if (!o) {
-                return abi::kErrInval;
-            }
-            if (!shm_can_access_locked(process_idx(), shm_id)) {
-                return abi::kErrPerm;
-            }
-            if (sqe.offset >= static_cast<uint64_t>(o->npages) * page_sz) {
-                return abi::kErrInval;
-            }
-            const uint64_t page_idx = sqe.offset >> __builtin_ctz(page_sz);
-            page_off = static_cast<uint32_t>(sqe.offset & (page_sz - 1u));
-            if (sqe.len == 0 || sqe.len > page_sz - page_off) {
-                return abi::kErrInval;
-            }
-            base_pa = o->page(static_cast<size_t>(page_idx));
-        }
-        const uint64_t pa = static_cast<uint64_t>(base_pa) + page_off;
-        if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]), &pa, sizeof(pa))) {
-            return abi::kErrPerm;
-        }
-        // The pin reference keeps the pages alive for the device until kShmUnmap or exit.
-        kern::ShmRef* r = process_of(t).vm.shm_add(shm_id);
-        if (!r) return abi::kErrNoMem;
-        if (!r->owned) {
-            kern::SpinLockGuard sg(g_shm_lock);
-            ShmObject* o = shm_obj_locked(shm_id);
-            if (!o) {
-                process_of(t).vm.shm_drop_if_unused(shm_id);
-                return abi::kErrInval;
-            }
-            r->owned = 1;
-            ++o->refs;
-        }
-        r->dma = 1;
-        return abi::kErrOk;
-    }
+    if (sqe.op_flags == abi::kDmaShm || sqe.op_flags == abi::kDmaShmPages) return dma_pin_shm(t, sqe);
     size_t num_pages = (sqe.len == 0) ? 1 : ((sqe.len + page_sz - 1) / page_sz);
     if (num_pages > abi::kDmaAllocMaxPages || (sqe.addr & (page_sz - 1u)) != 0) {
         return abi::kErrInval;
@@ -7043,10 +7196,9 @@ int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
     if (!owned.reserve(g_pmm, owned.size() + num_pages)) {
         return abi::kErrNoMem;
     }
-    // op_flags == 2: 24-bit ISA DMA allocation (< 16 MiB, not crossing a 64 KiB boundary).
-    const hal::PhysAddr pa = (sqe.op_flags == 2)
-        ? g_pmm.alloc_contiguous_below(num_pages, 0x01000000u, 0x10000u)
-        : dma_alloc_pages(num_pages, sqe.aux[2]);
+    const hal::PhysAddr pa = (sqe.op_flags == abi::kDmaIsa)
+        ? g_pmm.alloc_contiguous_below(num_pages, 0x01000000u, 0x10000u, kern::PageUse::kUser)
+        : dma_alloc_pages(num_pages, sqe.aux[2], kern::PageUse::kUser);
     if (pa == 0) {
         return abi::kErrNoMem;
     }
@@ -7091,7 +7243,7 @@ void shm_free_if_unreferenced(size_t idx) {
 }
 
 // Creates a zeroed SHM object of npages with one reference; returns its id, or 0 when out of memory.
-// With `dma` the pages are contiguous and end at or below `limit` (0 = anywhere).
+// All pages end at or below `limit` (0 = anywhere), with `dma` they are contiguous.
 uint32_t shm_alloc(size_t npages, uint32_t owner, const SlotList& allow, bool dma = false, uint64_t limit = 0) {
     if (npages == 0 || npages > g_pmm.free_pages() || npages > 0xFFFFFFFFu) return 0;
     ShmObject obj{};
@@ -7105,13 +7257,15 @@ uint32_t shm_alloc(size_t npages, uint32_t owner, const SlotList& allow, bool dm
         obj.more.release();
     };
     if (npages > 1 && !obj.more.reserve(npages - 1u)) return 0;
-    const hal::PhysAddr base = dma ? dma_alloc_pages(npages, limit) : 0;
+    const hal::PhysAddr base = dma ? dma_alloc_pages(npages, limit, kern::PageUse::kShm) : 0;
     if (dma && base == 0) {
         obj.more.release();
         return 0;
     }
+    size_t from = 0;
     for (size_t p = 0; p < npages; ++p) {
-        const hal::PhysAddr pa = dma ? base + static_cast<hal::PhysAddr>(p) * g_boot->page_size : g_pmm.alloc_page();
+        const hal::PhysAddr pa = dma ? base + static_cast<hal::PhysAddr>(p) * g_boot->page_size
+                                     : dma_alloc_page(limit, from, kern::PageUse::kShm);
         if (pa == 0) {
             discard();
             return 0;
@@ -7168,6 +7322,17 @@ void shm_unref(uint32_t shm_id, uint32_t n) {
     shm_free_if_unreferenced(shm_id - 1u);
 }
 
+void shm_give_up(uint32_t shm_id, uint32_t pid) {
+    kern::SpinLockGuard sg(g_shm_lock);
+    if (ShmObject* o = shm_obj_locked(shm_id)) o->given_up |= o->owner == pid;
+}
+
+bool shm_given_up(uint32_t shm_id) {
+    kern::SpinLockGuard sg(g_shm_lock);
+    const ShmObject* o = shm_obj_locked(shm_id);
+    return !o || o->given_up;
+}
+
 void release_pending_path_shm(Task* t) {
     if (!t || t->pending_path_shm == 0) return;
     const uint32_t sid = t->pending_path_shm;
@@ -7181,12 +7346,12 @@ int32_t handle_shm_create(Task* t, const abi::Sqe& sqe) {
     const uint64_t npages64 = (sqe.len > page_sz)
         ? ((static_cast<uint64_t>(sqe.len) + page_sz - 1ULL) >> page_shift)
         : 1ULL;
-    const bool dma = (sqe.op_flags & abi::kShmDma) != 0;
-    if (dma && (npages64 > abi::kDmaAllocMaxPages || sqe.aux[0] == 0)) return abi::kErrInval;
-    if (dma && (t->caps & (kCapConsole | kCapBlk | kCapNet)) == 0 && !task_owns_pci_dev(t->pid)) return abi::kErrPerm;
+    const bool dma = (sqe.op_flags & abi::kShmDma) != 0, pages = (sqe.op_flags & abi::kShmDmaPages) != 0;
+    if (dma && (pages || npages64 > abi::kDmaAllocMaxPages || sqe.aux[0] == 0)) return abi::kErrInval;
+    if ((dma || pages) && (t->caps & (kCapConsole | kCapBlk | kCapNet)) == 0 && !task_owns_pci_dev(t->pid)) return abi::kErrPerm;
     SlotList allow;
     (void)allow.add(static_cast<uint32_t>(process_idx()));
-    if (dma) {
+    if (dma || pages) {
         const Task* client = sqe.handle ? find_task_by_id(sqe.handle) : nullptr;
         if (client) (void)allow.add(client->slot);
     } else if (t->is_server) {
@@ -7198,7 +7363,7 @@ int32_t handle_shm_create(Task* t, const abi::Sqe& sqe) {
             }
         }
     }
-    const uint32_t sid = shm_alloc(static_cast<size_t>(npages64), t->pid, allow, dma, sqe.aux[2]); // takes over the list
+    const uint32_t sid = shm_alloc(static_cast<size_t>(npages64), t->pid, allow, dma, dma || pages ? sqe.aux[2] : 0); // takes over the list
     if (sid == 0) {
         allow.release();
         return abi::kErrNoMem;
@@ -7321,6 +7486,7 @@ int32_t handle_shm_unmap(Task* t, const abi::Sqe& sqe) {
         kern::SpinLockGuard sg(g_shm_lock);
         if (sid == 0 || sid > g_shm.size()) return abi::kErrInval;
     }
+    if ((sqe.op_flags & abi::kShmGivenUp) != 0 && !shm_given_up(sid)) return abi::kErrBusy;
     const uint32_t page_sz = g_boot->page_size;
     kern::VmMap& vm = process_of(t).vm;
     kern::ShmRef* r = vm.shm(sid);
@@ -7343,6 +7509,7 @@ int32_t handle_shm_unmap(Task* t, const abi::Sqe& sqe) {
     if (r && r->owned) {
         r->owned = 0;
         ++ref_dec;
+        shm_give_up(sid, t->pid);
     }
     vm.shm_drop_if_unused(sid);
     if (ref_dec > 0) shm_unref(sid, ref_dec);
@@ -7369,6 +7536,7 @@ void release_task_shm(Task& t, DmaKeep* keep = nullptr) {
     if (unmapped_any) tlb_shootdown_broadcast(aspace);
     for (const kern::ShmRef& r : t.vm.shms) {
         const uint32_t n = (r.va != 0 ? 1u : 0u) + (r.owned && !(keep && r.dma) ? 1u : 0u);
+        if (r.owned) shm_give_up(r.id, t.pid);
         if (n > 0) shm_unref(r.id, n);
     }
     if (keep) {
@@ -7670,7 +7838,7 @@ int32_t build_user_stack(hal::AspaceId aspace, kern::PageArray& pages, const Str
     if (!pages.reserve(g_pmm, pages.size() + npages)) return abi::kErrNoMem;
     const size_t first = pages.size();
     for (size_t i = 0; i < npages; ++i) {
-        const hal::PhysAddr pa = g_pmm.alloc_page();
+        const hal::PhysAddr pa = g_pmm.alloc_page(kern::PageUse::kUser);
         if (pa == 0) return abi::kErrNoMem;
         g_hal->phys_zero(pa, page);
         const hal::VirtAddr va = low + static_cast<hal::VirtAddr>(i * page);
@@ -8039,13 +8207,14 @@ void cleanup_task_services(uint32_t owner_idx, bool remote_only) {
             ++svc.head;
         }
         service_drained(i);
+        for (size_t k = g_lost_opens.size(); k-- > 0;)
+            if (g_lost_opens[k].svc_idx == i) g_lost_opens.erase(k);
         svc.active = false;
         svc.free_queue();
         svc.late_notes.release();
         if (svc.polls) forget_readiness(static_cast<uint32_t>(i));
         wake_space_waiters(static_cast<uint32_t>(i));
         svc.remote_cpu = 0;
-        svc.path.release();
     }
     // Wake any client blocked on an already-popped in-flight single or batch request to this server.
     const uint32_t match_owner = remote_only ? kReqOwnerCore1 : owner_idx;
@@ -8180,6 +8349,7 @@ void deliver_signal(size_t task_idx, uint32_t sig) {
             t.blocked_futex_va = 0;
             t.blocked_svc_idx = -1;
             if (t.blocked_needs_reply) {
+                give_up_open(t);
                 t.blocked_needs_reply = false;
                 t.blocked_deadline = 0;
                 t.blocked_req_id = 0;
@@ -8286,11 +8456,11 @@ bool debug_page(Task& p, hal::VirtAddr va, bool write, hal::PhysAddr* pa) {
     }
     if (write && (flags & kPageFlagShared) != 0) return false;
     if (!g_hal->aspace_query_page(p.aspace, va, pa, nullptr) || *pa == 0) {
-        if (!fault_user_page(&p, va, false) || !g_hal->aspace_query_page(p.aspace, va, pa, nullptr)) return false;
+        if (fault_user_page(&p, va, false) != PageFault::kResolved || !g_hal->aspace_query_page(p.aspace, va, pa, nullptr)) return false;
         ++p.page_changes;
     }
     if (!write || g_pmm.ref_count(*pa) <= 1) return true;
-    const hal::PhysAddr copy = g_pmm.alloc_page();
+    const hal::PhysAddr copy = g_pmm.alloc_page(kern::PageUse::kUser);
     if (copy == 0) return false;
     const auto prot = static_cast<uint8_t>(flags & (hal::kMapRead | hal::kMapWrite | hal::kMapExec));
     if (!read_aspace(p.aspace, va, page_sz) || !g_hal->aspace_map_page(p.aspace, va, copy, prot)) {
@@ -8786,7 +8956,7 @@ int32_t handle_map(Task* t, const abi::Sqe& sqe) {
         if (is_lazy)   vflags |= kPageFlagLazy;
         if (!is_lazy) {
             for (size_t i = 0; i < num_pages; ++i) {
-                const hal::PhysAddr pa = g_pmm.alloc_page();
+                const hal::PhysAddr pa = g_pmm.alloc_page(kern::PageUse::kUser);
                 if (pa == 0) {
                     for (size_t j = 0; j < i; ++j) {
                         hal::PhysAddr rpa = 0;
@@ -8843,7 +9013,7 @@ int32_t handle_map(Task* t, const abi::Sqe& sqe) {
                 owned.push(g_pmm, 0, base_va + i * page_sz, static_cast<uint8_t>(map_flags | kPageFlagLazy));
                 continue;
             }
-            const hal::PhysAddr pa = g_pmm.alloc_page();
+            const hal::PhysAddr pa = g_pmm.alloc_page(kern::PageUse::kUser);
             if (pa == 0) {
                 rollback_owned(i);
                 return abi::kErrNoMem;
@@ -9233,7 +9403,7 @@ int32_t handle_advise(Task* t, const abi::Sqe& sqe) {
             const uint32_t mflags = static_cast<uint32_t>(v.flags & (hal::kMapRead | hal::kMapWrite | hal::kMapExec));
             for (hal::VirtAddr va = lo; va < hi; va += page_sz) {
                 if (!g_hal->aspace_query_page(t->aspace, va, nullptr, nullptr)) {
-                    const hal::PhysAddr pa = g_pmm.alloc_page();
+                    const hal::PhysAddr pa = g_pmm.alloc_page(kern::PageUse::kUser);
                     if (pa == 0) return abi::kErrNoMem;
                     g_hal->phys_zero(pa, page_sz);
                     if (v.kind == VmaKind::kFile && v.mod_idx < g_boot->module_count) {
@@ -9416,16 +9586,26 @@ int32_t handle_thread_exit(Task* t, const abi::Sqe& sqe, bool* should_resched) {
 alignas(16) static uint8_t g_fork_page_buf[kern::Pmm::kPageSize];
 
 // The child has one thread, a copy of the caller.
+int32_t fork_failed(const char* what, const Task& p) {
+    KlogBuf log;
+    log.puts("[kern] fork of task #"), log.put_uint(p.id), log.puts(" ("), log.puts(p.name);
+    log.puts(") failed at: "), log.puts(what);
+    log.puts(", pages="), log.put_uint(static_cast<uint32_t>(p.owned.size()));
+    log.puts(" free="), log.put_uint(static_cast<uint32_t>(g_pmm.free_pages())), log.puts("\n");
+    klog_emit_unlocked_kern(log);
+    return abi::kErrNoMem;
+}
+
 int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_child_out) {
     *forked_child_out = nullptr;
     Task* const parent = &process_of(caller);
 
     const size_t slot = free_task_slot();
-    if (slot == kNoTask) return abi::kErrNoMem;
+    if (slot == kNoTask) return fork_failed("task", *parent);
 
     const hal::AspaceId aspace = g_hal->aspace_create();
     if (aspace != hal::kInvalidAspace) dev_maps_forget(aspace);
-    if (aspace == hal::kInvalidAspace) return abi::kErrNoMem;
+    if (aspace == hal::kInvalidAspace) return fork_failed("address space", *parent);
 
     const uint32_t page_sz = g_boot->page_size;
     const hal::VirtAddr page_mask = static_cast<hal::VirtAddr>(page_sz - 1);
@@ -9486,7 +9666,7 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
 
     if (!child.owned.reserve(g_pmm, parent->owned.size())) {
         reap_task(child);
-        return abi::kErrNoMem;
+        return fork_failed("page list", *parent);
     }
     for (size_t i = 0; i < parent->owned.size(); ++i) {
         if (parent->owned[i].pa == 0) {
@@ -9512,10 +9692,10 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
 #endif
         if (is_ring_page) {
             // Eagerly copy only the IoRing page(s) so kernel CQE writes for parent & child stay isolated.
-            const hal::PhysAddr cpa = g_pmm.alloc_page();
+            const hal::PhysAddr cpa = g_pmm.alloc_page(kern::PageUse::kUser);
             if (cpa == 0) {
                 reap_task(child);
-                return abi::kErrNoMem;
+                return fork_failed("ring page", *parent);
             }
             if (!copy_from_user(g_fork_page_buf, va, page_sz)) {
                 g_pmm.free_page(cpa);
@@ -9526,7 +9706,7 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
             if (!g_hal->aspace_map_page(aspace, va, cpa, mflags)) {
                 g_pmm.free_page(cpa);
                 reap_task(child);
-                return abi::kErrNoMem;
+                return fork_failed("map ring page", *parent);
             }
             // If parent's ring page was CoW from an earlier fork, break CoW for parent now.
             if ((parent->owned[i].flags & kPageFlagCow) != 0) {
@@ -9534,11 +9714,11 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
                     g_hal->aspace_map_page(parent->aspace, va, pa, mflags);
                     parent->owned[i].flags = static_cast<uint8_t>(mflags);
                 } else {
-                    const hal::PhysAddr ppa = g_pmm.alloc_page();
+                    const hal::PhysAddr ppa = g_pmm.alloc_page(kern::PageUse::kUser);
                     if (ppa == 0) {
                         g_pmm.free_page(cpa);
                         reap_task(child);
-                        return abi::kErrNoMem;
+                        return fork_failed("copy of ring page", *parent);
                     }
                     g_hal->phys_write(ppa, g_fork_page_buf, page_sz);
                     g_hal->aspace_map_page(parent->aspace, va, ppa, mflags);
@@ -9552,12 +9732,12 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
             // MAP_SHARED or Read-only/executable page: share zero-copy with refcount bump (no CoW).
             if (!g_pmm.retain_page(pa)) {
                 reap_task(child);
-                return abi::kErrNoMem;
+                return fork_failed("shared page", *parent);
             }
             if (!g_hal->aspace_map_page(aspace, va, pa, mflags)) {
                 g_pmm.free_page(pa);
                 reap_task(child);
-                return abi::kErrNoMem;
+                return fork_failed("map shared page", *parent);
             }
             child.owned.push(g_pmm, pa, va, static_cast<uint8_t>(mflags | (is_shared ? kPageFlagShared : 0u)));
         } else {
@@ -9565,12 +9745,12 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
             const uint32_t ro_flags = mflags & ~hal::kMapWrite;
             if (!g_pmm.retain_page(pa)) {
                 reap_task(child);
-                return abi::kErrNoMem;
+                return fork_failed("page", *parent);
             }
             if (!g_hal->aspace_map_page(aspace, va, pa, ro_flags)) {
                 g_pmm.free_page(pa);
                 reap_task(child);
-                return abi::kErrNoMem;
+                return fork_failed("map page", *parent);
             }
             g_hal->aspace_map_page(parent->aspace, va, pa, ro_flags);
             parent->owned[i].flags = static_cast<uint8_t>(mflags | kPageFlagCow);
@@ -9582,7 +9762,7 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
     if (g_hal->aspace_query_page != nullptr) {
         if (!child.vm.vmas.reserve(parent->vm.vmas.size())) {
             reap_task(child);
-            return abi::kErrNoMem;
+            return fork_failed("list of mappings", *parent);
         }
         for (Vma& pv : parent->vm.vmas) {
             Vma* cv = child.vm.vmas.push_back(pv);
@@ -9599,12 +9779,12 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
                 if (g_hal->aspace_query_page(parent->aspace, va, &pa, nullptr) && pa != 0) {
                     if (!g_pmm.retain_page(pa)) {
                         reap_task(child);
-                        return abi::kErrNoMem;
+                        return fork_failed("mapped page", *parent);
                     }
                     if (!g_hal->aspace_map_page(aspace, va, pa, hw_flags)) {
                         g_pmm.free_page(pa);
                         reap_task(child);
-                        return abi::kErrNoMem;
+                        return fork_failed("map mapped page", *parent);
                     }
                     if (make_cow) {
                         g_hal->aspace_map_page(parent->aspace, va, pa, hw_flags);
@@ -9619,9 +9799,9 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
         hal::PhysAddr pa = 0;
         uint32_t hw = 0;
         if (v && (v->flags & kPageFlagCow) != 0 && g_hal->aspace_query_page(aspace, va, &pa, &hw) &&
-            (hw & hal::kMapWrite) == 0 && !fault_user_page(&child, va, true)) {
+            (hw & hal::kMapWrite) == 0 && fault_user_page(&child, va, true) != PageFault::kResolved) {
             reap_task(child);
-            return abi::kErrNoMem;
+            return fork_failed("page of child ring", *parent);
         }
     }
     ++parent->page_changes;
@@ -9634,7 +9814,7 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
     if (!child.args.assign(parent->args) || !child.env.assign(parent->env) ||
         !child.cwd.assign(parent->cwd) || !child.fds.reserve(parent->fds.size())) {
         reap_task(child);
-        return abi::kErrNoMem;
+        return fork_failed("strings or files", *parent);
     }
     child.reserve_stdio = parent->reserve_stdio;
     child.pending_path_shm = 0;
@@ -9643,7 +9823,7 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
         if (!parent->fds.open(i)) continue;
         if (!retain_open(parent->fds[i])) {
             reap_task(child);
-            return abi::kErrNoMem;
+            return fork_failed("open file", *parent);
         }
         (void)child.fds.put(i, parent->fds[i]); // reserved above
         retain_pipe_fd(parent->fds[i]);
@@ -9651,7 +9831,7 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
     // The debugger gets the child before it runs: its program text has the same changes.
     if (parent->debug != 0 && !debug_add(g_debug_targets[parent->debug - 1u].debugger, child)) {
         reap_task(child);
-        return abi::kErrNoMem;
+        return fork_failed("debugger", *parent);
     }
     child.set_state(TaskState::kRunnable);
     (void)debug_report(child, abi::kDebugFork, parent->pid, 0);
@@ -10690,6 +10870,7 @@ void expire_deadlines(bool busy) {
             if (waits_for_debugged(g_tasks[i])) {
                 g_tasks[i].blocked_deadline = reply_deadline();
             } else if (g_tasks[i].blocked_needs_reply) {
+                give_up_open(g_tasks[i]);
                 g_tasks[i].blocked_needs_reply = false;
                 g_tasks[i].blocked_deadline = 0;
                 g_tasks[i].blocked_req_id = 0;
@@ -10961,16 +11142,16 @@ intptr_t on_syscall(hal::Word num, hal::Word arg0, hal::Word /*arg1*/, hal::Word
     return abi::kErrNotImpl;
 }
 
-bool fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write) {
+PageFault fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write) {
     const uint32_t page_sz = g_boot->page_size;
     Task& vt = process_of(t);
     // 1. VMA-backed demand paging (lazy anon, lazy stack, demand-paged file) & VMA CoW write faults.
     const size_t vi = vt.vm.first_extent_above(page_va, page_sz);
     if (g_hal->aspace_query_page != nullptr && vi < vt.vm.vmas.size() && vt.vm.vmas[vi].start <= page_va) {
         Vma& v = vt.vm.vmas[vi];
-        if (v.has_guard && page_va == v.end) return false; // Guard page: always trap!
+        if (v.has_guard && page_va == v.end) return PageFault::kRefused; // Guard page: always trap!
         const uint32_t orig_flags = static_cast<uint32_t>(v.flags & (hal::kMapRead | hal::kMapWrite | hal::kMapExec));
-        if (orig_flags == 0 || (for_write && (orig_flags & hal::kMapWrite) == 0)) return false;
+        if (orig_flags == 0 || (for_write && (orig_flags & hal::kMapWrite) == 0)) return PageFault::kRefused;
         hal::PhysAddr old_pa = 0;
         uint32_t hw_flags = 0;
         if (g_hal->aspace_query_page(t->aspace, page_va, &old_pa, &hw_flags) && old_pa != 0) {
@@ -10980,58 +11161,59 @@ bool fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write) {
                 if (g_pmm.ref_count(old_pa) <= 1) {
                     g_hal->aspace_map_page(t->aspace, page_va, old_pa, orig_flags);
                     ++g_cow_faults;
-                    return true;
+                    return PageFault::kResolved;
                 }
-                const hal::PhysAddr new_pa = g_pmm.alloc_page();
-                if (new_pa != 0 && g_hal->copy_from_user(g_fork_page_buf, page_va, page_sz)) {
+                const hal::PhysAddr new_pa = g_pmm.alloc_page(kern::PageUse::kUser);
+                if (new_pa == 0) return PageFault::kNoPage;
+                if (g_hal->copy_from_user(g_fork_page_buf, page_va, page_sz)) {
                     g_hal->phys_write(new_pa, g_fork_page_buf, page_sz);
                     if (g_hal->aspace_map_page(t->aspace, page_va, new_pa, orig_flags)) {
                         tlb_shootdown_broadcast(t->aspace);
                         g_pmm.free_page(old_pa);
                         ++g_cow_faults;
-                        return true;
+                        return PageFault::kResolved;
                     }
                 }
-                if (new_pa != 0) g_pmm.free_page(new_pa);
+                g_pmm.free_page(new_pa);
             }
-            return false;
+            return PageFault::kRefused;
         }
         // Non-resident page inside VMA: demand-zero or demand-paged file fill
-        const hal::PhysAddr new_pa = g_pmm.alloc_page();
-        if (new_pa != 0) {
-            g_hal->phys_zero(new_pa, page_sz);
-            if (v.kind == VmaKind::kFile && v.mod_idx < g_boot->module_count) {
-                const hal::BootModule& m = g_boot->modules[v.mod_idx];
-                const size_t off = v.file_off + static_cast<size_t>(page_va - v.start);
-                if (off < m.size) {
-                    size_t cn = m.size - off;
-                    if (cn > page_sz) cn = page_sz;
-                    g_hal->phys_write(new_pa, m.data + off, cn);
-                }
+        const hal::PhysAddr new_pa = g_pmm.alloc_page(kern::PageUse::kUser);
+        if (new_pa == 0) return PageFault::kNoPage;
+        g_hal->phys_zero(new_pa, page_sz);
+        if (v.kind == VmaKind::kFile && v.mod_idx < g_boot->module_count) {
+            const hal::BootModule& m = g_boot->modules[v.mod_idx];
+            const size_t off = v.file_off + static_cast<size_t>(page_va - v.start);
+            if (off < m.size) {
+                size_t cn = m.size - off;
+                if (cn > page_sz) cn = page_sz;
+                g_hal->phys_write(new_pa, m.data + off, cn);
             }
-            if (map_filled_page(t->aspace, page_va, new_pa, orig_flags)) {
-                ++g_demand_faults;
-                if (page_va >= user_stack_low()) ++g_stack_grows;
-                return true;
-            }
-            g_pmm.free_page(new_pa);
         }
-        return false;
+        if (map_filled_page(t->aspace, page_va, new_pa, orig_flags)) {
+            ++g_demand_faults;
+            if (page_va >= user_stack_low()) ++g_stack_grows;
+            return PageFault::kResolved;
+        }
+        g_pmm.free_page(new_pa);
+        return PageFault::kNoPage; // for the page table
     }
     for (size_t i = 0; i < vt.owned.size(); ++i) {
         if (vt.owned[i].pa != 0 && vt.owned[i].va == page_va &&
             (vt.owned[i].flags & kPageFlagCow) != 0) {
             const hal::PhysAddr old_pa = vt.owned[i].pa;
             const uint32_t orig_flags = static_cast<uint32_t>(vt.owned[i].flags & ~kPageFlagCow);
-            if (for_write && (orig_flags & hal::kMapWrite) == 0) return false;
+            if (for_write && (orig_flags & hal::kMapWrite) == 0) return PageFault::kRefused;
             if (g_pmm.ref_count(old_pa) <= 1) {
                 g_hal->aspace_map_page(t->aspace, page_va, old_pa, orig_flags);
                 vt.owned[i].flags = static_cast<uint8_t>(orig_flags);
                 ++g_cow_faults;
-                return true;
+                return PageFault::kResolved;
             }
-            const hal::PhysAddr new_pa = g_pmm.alloc_page();
-            if (new_pa != 0 && g_hal->copy_from_user(g_fork_page_buf, page_va, page_sz)) {
+            const hal::PhysAddr new_pa = g_pmm.alloc_page(kern::PageUse::kUser);
+            if (new_pa == 0) return PageFault::kNoPage;
+            if (g_hal->copy_from_user(g_fork_page_buf, page_va, page_sz)) {
                 g_hal->phys_write(new_pa, g_fork_page_buf, page_sz);
                 if (g_hal->aspace_map_page(t->aspace, page_va, new_pa, orig_flags)) {
                     tlb_shootdown_broadcast(t->aspace);
@@ -11039,32 +11221,31 @@ bool fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write) {
                     vt.owned[i].pa = new_pa;
                     vt.owned[i].flags = static_cast<uint8_t>(orig_flags);
                     ++g_cow_faults;
-                    return true;
+                    return PageFault::kResolved;
                 }
             }
-            if (new_pa != 0) g_pmm.free_page(new_pa);
-            return false;
+            g_pmm.free_page(new_pa);
+            return PageFault::kRefused;
         }
         // Demand-zero lazy kMap reservation: allocate and zero physical page on first touch.
         if (vt.owned[i].pa == 0 && vt.owned[i].va == page_va &&
             (vt.owned[i].flags & kPageFlagLazy) != 0) {
             const uint32_t orig_flags = static_cast<uint32_t>(vt.owned[i].flags & ~kPageFlagLazy);
-            if (for_write && (orig_flags & hal::kMapWrite) == 0) return false;
-            const hal::PhysAddr new_pa = g_pmm.alloc_page();
-            if (new_pa != 0) {
-                g_hal->phys_zero(new_pa, page_sz);
-                if (map_filled_page(t->aspace, page_va, new_pa, orig_flags)) {
-                    vt.owned[i].pa = new_pa;
-                    vt.owned[i].flags = static_cast<uint8_t>(orig_flags);
-                    ++g_demand_faults;
-                    return true;
-                }
-                g_pmm.free_page(new_pa);
+            if (for_write && (orig_flags & hal::kMapWrite) == 0) return PageFault::kRefused;
+            const hal::PhysAddr new_pa = g_pmm.alloc_page(kern::PageUse::kUser);
+            if (new_pa == 0) return PageFault::kNoPage;
+            g_hal->phys_zero(new_pa, page_sz);
+            if (map_filled_page(t->aspace, page_va, new_pa, orig_flags)) {
+                vt.owned[i].pa = new_pa;
+                vt.owned[i].flags = static_cast<uint8_t>(orig_flags);
+                ++g_demand_faults;
+                return PageFault::kResolved;
             }
-            return false;
+            g_pmm.free_page(new_pa);
+            return PageFault::kNoPage; // for the page table
         }
     }
-    return false;
+    return PageFault::kRefused;
 }
 
 // Another thread resolved the same fault first, or this CPU had an old translation: try the access again. The page
@@ -11100,7 +11281,7 @@ bool fault_user_range(Task* t, hal::VirtAddr va, size_t len, bool for_write) {
             }
         }
         if (!resident) {
-            if (!fault_user_page(t, page_va, for_write)) return false;
+            if (fault_user_page(t, page_va, for_write) != PageFault::kResolved) return false;
             ++process_of(t).page_changes;
         }
         const hal::VirtAddr next = page_va + page_sz;
@@ -11202,7 +11383,8 @@ void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) 
     }
     const uint32_t page_sz = g_boot->page_size;
     const hal::VirtAddr page_va = fault_addr & ~static_cast<hal::VirtAddr>(page_sz - 1);
-    if (fault_user_page(t, page_va, false)) {
+    const PageFault res = fault_user_page(t, page_va, false);
+    if (res == PageFault::kResolved) {
         ++process_of(t).page_changes;
         return;
     }
@@ -11213,7 +11395,7 @@ void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) 
     }
     {
         KlogBuf log;
-        log.puts("[kern] user fault isolated! killing task #");
+        log.puts(res == PageFault::kNoPage ? "[kern] no free page: killing task #" : "[kern] user fault isolated! killing task #");
         log.put_uint(t->id);
         log.puts(" (");
         log.puts(t->name);
@@ -11565,7 +11747,7 @@ void on_irq(hal::IrqId irq) {
 }
 
 hal::PhysAddr pmm_alloc_pt_page() {
-    const hal::PhysAddr pa = g_pmm.alloc_page();
+    const hal::PhysAddr pa = g_pmm.alloc_page(kern::PageUse::kPageTable);
     if (pa != 0) __atomic_fetch_add(&g_pt_pages_alloc, 1u, __ATOMIC_RELAXED);
     return pa;
 }
@@ -11759,12 +11941,6 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
     g_clock_due = g_clock_start + g_tick_interval;
     if (g_hal->rtc_unix_secs) g_rtc_base_secs = g_hal->rtc_unix_secs();
 
-#ifndef KRNL_VERSION
-#define KRNL_VERSION "0.16"
-#endif
-#ifndef KRNL_GIT_REV
-#define KRNL_GIT_REV "unknown"
-#endif
     kwrite("[kern] krnl booting on ");
     kwrite(boot.arch_name);
     kwrite(" (");

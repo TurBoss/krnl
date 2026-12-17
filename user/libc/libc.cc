@@ -21,7 +21,9 @@
 #include "../common/file_position.h"
 #include "../common/memops.h"
 #include "../common/ring_client.h"
+#include "../common/session.h"
 #include "../common/tlsf.h"
+#include "usr/usr.h"
 #include "fltconv.h"
 #include "internal.h"
 
@@ -589,6 +591,16 @@ uintptr_t make_tls(uintptr_t at) {
 
 } // namespace krnl_libc
 
+// Programs with a library that uses the heap of libusr have that heap, too. It takes ring and session of the thread from here.
+namespace usr {
+[[gnu::weak]] void heap_fork_begin();
+[[gnu::weak]] void heap_fork_end(bool child);
+}
+abi::IoRing* usr::heap_ring() { return &krnl_libc::t_self->ring; }
+
+static __thread usr::Session* t_session;
+usr::Session*& usr::heap_session() { return t_session; }
+
 bool krnl_libc::wait_ready(int fd, uint16_t events, uint16_t* now) {
     abi::PollFd p{fd, events, 0};
     abi::Sqe sq = usr::make_sqe(abi::OpCode::kPoll, 0, reinterpret_cast<uintptr_t>(&p), 1, 0, 2);
@@ -1069,13 +1081,14 @@ int stat(const char* path, struct stat* st) {
     return stat_of(usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(path), static_cast<uint32_t>(strlen(path)), 0, 11), st);
 }
 
-int mkdir(const char* path, uint32_t /*mode*/) {
+int mkdir(const char* path, uint32_t mode) {
     if (!path) { errno = EINVAL; return -1; }
     abi::Sqe sq = usr::make_sqe(abi::OpCode::kMkdir, 0, reinterpret_cast<uintptr_t>(path),
                                 static_cast<uint32_t>(strlen(path)), 0, 12);
+    sq.op_flags = abi::kCreateMode | ((mode & abi::kCreateModeMask) << abi::kCreateModeShift);
     const int32_t r = ring_call_retry(libc_ring(), sq);
     if (r == 0) return 0;
-    errno = (r == abi::kErrAgain) ? EAGAIN : EIO;
+    errno = r == abi::kErrAgain ? EAGAIN : r == abi::kErrExists ? EEXIST : r == abi::kErrNoEnt ? ENOENT : r == abi::kErrNoMem ? ENOSPC : r == abi::kErrPerm ? EACCES : EIO;
     return -1;
 }
 
@@ -1173,7 +1186,9 @@ pid_t fork(void) {
     using krnl_libc::Fork;
     if (krnl_libc::g_thread_fork) krnl_libc::g_thread_fork(Fork::kPrepare);
     for (Lock* l : kForkLocks) l->lock();
+    if (usr::heap_fork_begin) usr::heap_fork_begin();
     const pid_t r = static_cast<pid_t>(usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kFork, 0, 0, 0, 0, 5)));
+    if (usr::heap_fork_end) usr::heap_fork_end(r == 0);
     if (r == 0) {
         g_pid = usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kGetId, 0, 0, 0, 0, 5));
         krnl_libc::t_self->tid = static_cast<uint32_t>(g_pid);
@@ -1310,7 +1325,7 @@ int vsnprintf(char* buf, size_t cap, const char* fmt, va_list ap) {
             emit(fmt[i]);
             continue;
         }
-        ++i;
+        const size_t start = i++;
         if (fmt[i] == '\0') break;
         bool left = false, plus = false, space = false, zero = false, alt = false;
         while (true) {
@@ -1418,6 +1433,8 @@ int vsnprintf(char* buf, size_t cap, const char* fmt, va_list ap) {
             if (!left && zero && !is_special) emit_pad(pad, '0');
             for (size_t k = pfx_len; k < fb.len; ++k) emit(fb.p[k]);
             if (left) emit_pad(pad, ' ');
+        } else { // unknown conversions print as they are, like in glibc
+            for (size_t k = start; k <= i; ++k) emit(fmt[k]);
         }
     }
     if (cap > 0) buf[(pos < cap) ? pos : (cap - 1)] = '\0';

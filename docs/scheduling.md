@@ -40,7 +40,8 @@ A program that answers or asks another one mostly waits next. Waking an idle CPU
 the other one is useless then, and can start a state in which both wake each other on
 different CPUs with every message, at ten times the cost. So each task counts whether
 it waits soon after it has made another one ready (`Task::hands_over`). After two
-such waits its CPU keeps the next task for itself (`PerCpu::held`).
+such waits its CPU keeps the next task for itself (`PerCpu::held`). No other CPU takes
+it meanwhile (`Task::held_by`): each move would bring both to a CPU that is still slow.
 
 The timer limits this guess: if the task still runs after 250 to 500 us, an idle CPU
 gets the held one. The task then has to wait 2 times before the next guess, and twice
