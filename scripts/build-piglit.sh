@@ -62,7 +62,7 @@ if [[ "$ARCH" == "x86_64" ]]; then
     USER_LD="$KRNL_ROOT/user/user64.ld"
 elif [[ "$ARCH" == "x86" ]]; then
     TRIPLE="i686-unknown-none-elf"
-    ARCH_FLAGS="-march=i686 -mno-mmx -mno-sse -mno-sse2"
+    ARCH_FLAGS="-march=i586 -mno-mmx -mno-sse -mno-sse2"
     USER_LD="$KRNL_ROOT/user/user32.ld"
 else
     echo "Unsupported ARCH=$ARCH" >&2
