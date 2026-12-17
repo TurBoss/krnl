@@ -850,6 +850,11 @@ void glFramebufferTexture(GLenum target, GLenum attachment, GLuint texture, GLin
 
 void glFramebufferTextureLayer(GLenum target, GLenum attachment, GLuint texture, GLint level, GLint layer) {
     if (begin_reject()) return;
+    // Cube maps name a face (GL_ARB_direct_state_access, GL 4.5 section 9.2.8)
+    if (const GlTexture* t = xfb_ok() ? user_tex(texture) : nullptr; t && t->target == GL_TEXTURE_CUBE_MAP) {
+        if (layer < 0 || layer >= static_cast<GLint>(kCubeFaces)) return set_err(GL_INVALID_VALUE);
+        return glFramebufferTexture2D(target, attachment, GL_TEXTURE_CUBE_MAP_POSITIVE_X + static_cast<GLenum>(layer), texture, level);
+    }
     tex_attach(target, attachment, GL_TEXTURE_3D, texture, level, 4u, layer);
 }
 

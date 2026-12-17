@@ -262,11 +262,7 @@ void glNamedFramebufferTexture(GLuint framebuffer, GLenum attachment, GLuint tex
 }
 void glNamedFramebufferTextureLayer(GLuint framebuffer, GLenum attachment, GLuint texture, GLint level, GLint layer) {
     const NamedFbo f(framebuffer, GL_READ_FRAMEBUFFER);
-    if (!f.ok) return;
-    const GlTexture* t = user_tex(texture);
-    if (!t || t->target != GL_TEXTURE_CUBE_MAP) return glFramebufferTextureLayer(GL_READ_FRAMEBUFFER, attachment, texture, level, layer);
-    if (layer < 0 || layer >= static_cast<GLint>(kCubeFaces)) return set_err(GL_INVALID_VALUE);
-    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, attachment, GL_TEXTURE_CUBE_MAP_POSITIVE_X + static_cast<GLenum>(layer), texture, level);
+    if (f.ok) glFramebufferTextureLayer(GL_READ_FRAMEBUFFER, attachment, texture, level, layer);
 }
 void glNamedFramebufferDrawBuffer(GLuint framebuffer, GLenum buf) {
     const NamedFbo f(framebuffer, GL_DRAW_FRAMEBUFFER);
