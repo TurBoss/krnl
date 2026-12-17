@@ -612,8 +612,8 @@ void pipe_caps_hook(FbDev* self, abi::PipeCaps& c) {
         c.sample_counts |= 2u | 4u | 8u, c.features |= abi::kPipeFeatTexMs;
         c.features2 |= abi::kPipeFeat2SampleShading | abi::kPipeFeat2EmptySamples;
     }
-    c.max_tex_size = 8192u;
-    c.max_cube_size = 8192u;
+    c.max_tex_size = 16384u; // T# WIDTH and HEIGHT minus one in 14 bits, kGcnMaxRtDim
+    c.max_cube_size = 16384u;
     c.samples_bits = 63; // ZPASS_DONE counts below the valid bit
     c.max_tex3d_size = 2048u;
     c.max_layers = 2048u; // GFX6-8 (Mesa max_texture_array_layers)
