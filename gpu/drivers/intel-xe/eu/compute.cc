@@ -125,7 +125,8 @@ void Isel::fence() {
     bool shared = false;
     for (const S::Inst& x : m.code) shared |= x.op == S::Op::kLdS || x.op == S::Op::kStS || x.op == S::Op::kAtomS;
     const bool one = g.verx10 < 110; // covers the shared memory, too
-    bool need[2] = {!m.sbufs.empty() || !m.images.empty(), shared && p.many_threads};
+    const bool outputs = m.stage == S::Stage::kTessCtrl && m.patch_vertices > 1; // Mesa orders these with the same fence
+    bool need[2] = {!m.sbufs.empty() || !m.images.empty() || outputs, shared && p.many_threads};
     if (one) need[0] |= need[1], need[1] = false;
     else sync(kSyncAllWr);
     for (uint32_t slm = 0; slm < 2; ++slm) {
