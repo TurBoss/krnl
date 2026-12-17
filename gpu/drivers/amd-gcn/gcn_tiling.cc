@@ -99,6 +99,24 @@ bool gcn_tile_programmed(const GcnDev* d, uint32_t index) {
     return d->gen != GcnGen::kVi || index == kGcnTileLinearGeneral || chip_tiles(d).tile[index] != 0u;
 }
 
+bool gcn_db_htile(const GcnDev* d, uint32_t pitch_px, uint32_t height_px, uint32_t slices, GcnHtile& h) {
+    auto pipes_of = [d](uint32_t index) {
+        const uint32_t pc = gcn_tile_mode(d, index) >> 6 & 0x1Fu;
+        return pc >= 16u ? 16u : pc >= 8u ? 8u : pc >= 4u ? 4u : 2u;
+    };
+    const uint32_t pipes = pipes_of(kGcnDbTileModeIndex);
+    if (!pitch_px || !height_px || !slices) return false;
+    uint32_t w = 16384u / 32u, hh = 1u; // HtileCacheBits over 32 bits per 8x8 tile, halved until near square
+    while (w > hh * 2u * pipes && !(w & 1u)) w /= 2u, hh *= 2u;
+    // slices of 2 KiB cache lines times the chip's pipes: those of tile mode 0 (addrlib's m_pipes)
+    const uint64_t mw = 8u * w, mh = 8u * hh * pipes, line = 2048u * pipes_of(0u);
+    const uint64_t p = (pitch_px + mw - 1u) / mw * mw, r = (height_px + mh - 1u) / mh * mh;
+    h.slice = (p * r / 16u + line - 1u) / line * line;
+    h.bytes = h.slice * slices;
+    h.align = gcn_interleave(d) * pipes;
+    return true;
+}
+
 uint32_t gcn_db_depth_info(const GcnDev* d) {
     if (d->gen == GcnGen::kSi) return 0u;
     const uint32_t t = gcn_tile_mode(d, kGcnDbTileModeIndex);

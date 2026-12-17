@@ -15,7 +15,7 @@ namespace {
 
 const sl::Options& opt() { return glsl_options(); }
 
-constexpr uint32_t kVs = 0, kFs = 1, kCs = 2, kGs = 3; // per-stage limits of sl::Options
+constexpr uint32_t kVs = 0, kFs = 1, kCs = 2, kGs = 3, kTc = 4, kTe = 5; // per-stage limits of sl::Options
 constexpr uint32_t kMaxCounterBytes = 65536;
 
 // glBindImageTexture's target rules: textures with layers to select from
@@ -34,7 +34,7 @@ bool compute_ok() { return has_glsl(ctx()) && opt().compute; }
 void storage_limits(sl::Options& o) {
     const abi::PipeCaps& c = ctx().pipe_caps;
     const bool fs = o.max_version >= 140 && (c.features2 & abi::kPipeFeat2FragmentStores), vs = c.features2 & abi::kPipeFeat2VertexStores;
-    const bool gs = vs && o.max_version >= 150, cs = fs && (c.features & abi::kPipeFeatCompute) && c.max_cs_threads;
+    const bool gs = vs && o.max_version >= 150, ts = vs && o.tessellation, cs = fs && (c.features & abi::kPipeFeatCompute) && c.max_cs_threads;
     auto least = [](uint32_t a, uint32_t b) { return a < b ? a : b; };
     // Storage blocks come first, the counter buffers of a stage take the slots behind them
     constexpr uint32_t kBlocks = 8, kImages = 8; // what the extensions require of fragment and compute shaders
@@ -43,10 +43,10 @@ void storage_limits(sl::Options& o) {
     if (gfx >= kBlocks && c.max_storage_range >= 1u << 24) {
         o.storage_buffers = true;
         const uint32_t ctr = least(gfx - kBlocks, kMaxCounterBindings), cctr = cbufs > kBlocks ? least(cbufs - kBlocks, kMaxCounterBindings) : 0u;
-        const uint32_t n[4] = {vs ? kBlocks : 0u, gfx - ctr, cbufs - cctr, gs ? kBlocks : 0u};
-        const uint32_t k[4] = {vs ? ctr : 0u, ctr, cctr, gs ? ctr : 0u};
-        for (uint32_t s = 0; s < 4; ++s) o.max_storage_blocks[s] = n[s], o.max_counter_buffers[s] = k[s], o.max_counters[s] = k[s] ? kMaxCounterBytes / 4u : 0u;
-        const uint32_t all = n[kVs] + n[kFs] + n[kGs], call = k[kVs] + k[kFs] + k[kGs];
+        const uint32_t n[sl::kStages] = {vs ? kBlocks : 0u, gfx - ctr, cbufs - cctr, gs ? kBlocks : 0u, ts ? kBlocks : 0u, ts ? kBlocks : 0u};
+        const uint32_t k[sl::kStages] = {vs ? ctr : 0u, ctr, cctr, gs ? ctr : 0u, ts ? ctr : 0u, ts ? ctr : 0u};
+        for (uint32_t s = 0; s < sl::kStages; ++s) o.max_storage_blocks[s] = n[s], o.max_counter_buffers[s] = k[s], o.max_counters[s] = k[s] ? kMaxCounterBytes / 4u : 0u;
+        const uint32_t all = n[kVs] + n[kFs] + n[kGs] + n[kTc] + n[kTe], call = k[kVs] + k[kFs] + k[kGs] + k[kTc] + k[kTe];
         o.max_combined_storage_blocks = all > n[kCs] ? all : n[kCs], o.max_combined_counter_buffers = call > k[kCs] ? call : k[kCs];
         o.max_storage_bindings = kMaxSsboBindings;
         o.max_storage_block_size = least(c.max_storage_range, 0x7ffffffcu);
@@ -56,8 +56,8 @@ void storage_limits(sl::Options& o) {
     const uint32_t img = fs ? least(c.max_gfx_images, gpu::pipe::kMaxGfxImages) : 0u, cimg = cs ? least(c.max_cs_images, gpu::pipe::kMaxImages) : 0u;
     if (img >= kImages && classes_ok() && tex_buffer_ok()) {
         o.images = true, o.max_image_units = kMaxImageUnits;
-        const uint32_t n[4] = {vs ? img : 0u, img, cimg, gs ? img : 0u}, all = n[kVs] + n[kFs] + n[kGs];
-        for (uint32_t s = 0; s < 4; ++s) o.max_images[s] = n[s];
+        const uint32_t n[sl::kStages] = {vs ? img : 0u, img, cimg, gs ? img : 0u, ts ? img : 0u, ts ? img : 0u}, all = n[kVs] + n[kFs] + n[kGs] + n[kTc] + n[kTe];
+        for (uint32_t s = 0; s < sl::kStages; ++s) o.max_images[s] = n[s];
         o.max_combined_images = all > n[kCs] ? all : n[kCs];
     }
     o.max_shader_outputs = o.max_combined_images + o.max_combined_storage_blocks + o.max_draw_buffers;
@@ -153,10 +153,14 @@ bool storage_get_integer(GLenum pname, const sl::Options& o, GLint& v) {
     case GL_MAX_COMPUTE_ATOMIC_COUNTERS: return num(counters_ok() && compute_ok(), o.max_counters[kCs]);
     case GL_MAX_COMBINED_ATOMIC_COUNTERS: return num(counters_ok(), o.max_combined_counters);
     // Required by the extension whether the stages exist or not
-    case GL_MAX_TESS_CONTROL_ATOMIC_COUNTER_BUFFERS: case GL_MAX_TESS_EVALUATION_ATOMIC_COUNTER_BUFFERS:
-    case GL_MAX_TESS_CONTROL_ATOMIC_COUNTERS: case GL_MAX_TESS_EVALUATION_ATOMIC_COUNTERS: return num(counters_ok(), 0u);
-    case GL_MAX_TESS_CONTROL_IMAGE_UNIFORMS: case GL_MAX_TESS_EVALUATION_IMAGE_UNIFORMS: return num(images_ok(), 0u);
-    case GL_MAX_TESS_CONTROL_SHADER_STORAGE_BLOCKS: case GL_MAX_TESS_EVALUATION_SHADER_STORAGE_BLOCKS: return num(ssbo_ok(), 0u);
+    case GL_MAX_TESS_CONTROL_ATOMIC_COUNTER_BUFFERS: return num(counters_ok(), o.max_counter_buffers[kTc]);
+    case GL_MAX_TESS_EVALUATION_ATOMIC_COUNTER_BUFFERS: return num(counters_ok(), o.max_counter_buffers[kTe]);
+    case GL_MAX_TESS_CONTROL_ATOMIC_COUNTERS: return num(counters_ok(), o.max_counters[kTc]);
+    case GL_MAX_TESS_EVALUATION_ATOMIC_COUNTERS: return num(counters_ok(), o.max_counters[kTe]);
+    case GL_MAX_TESS_CONTROL_IMAGE_UNIFORMS: return num(images_ok(), o.max_images[kTc]);
+    case GL_MAX_TESS_EVALUATION_IMAGE_UNIFORMS: return num(images_ok(), o.max_images[kTe]);
+    case GL_MAX_TESS_CONTROL_SHADER_STORAGE_BLOCKS: return num(ssbo_ok(), o.max_storage_blocks[kTc]);
+    case GL_MAX_TESS_EVALUATION_SHADER_STORAGE_BLOCKS: return num(ssbo_ok(), o.max_storage_blocks[kTe]);
     case GL_MAX_ATOMIC_COUNTER_BUFFER_SIZE: return num(counters_ok(), o.max_counter_buffer_size);
     case GL_MAX_ATOMIC_COUNTER_BUFFER_BINDINGS: return num(counters_ok(), o.max_counter_bindings);
     case GL_MAX_IMAGE_UNITS: return num(images_ok(), o.max_image_units);
@@ -300,8 +304,8 @@ void glGetActiveAtomicCounterBufferiv(GLuint program, GLuint index, GLenum pname
     case GL_ATOMIC_COUNTER_BUFFER_REFERENCED_BY_VERTEX_SHADER: *params = stages & 1u; break;
     case GL_ATOMIC_COUNTER_BUFFER_REFERENCED_BY_FRAGMENT_SHADER: *params = stages >> 1 & 1u; break;
     case GL_ATOMIC_COUNTER_BUFFER_REFERENCED_BY_GEOMETRY_SHADER: *params = stages >> 2 & 1u; break;
-    case GL_ATOMIC_COUNTER_BUFFER_REFERENCED_BY_TESS_CONTROL_SHADER:
-    case GL_ATOMIC_COUNTER_BUFFER_REFERENCED_BY_TESS_EVALUATION_SHADER: *params = 0; break;
+    case GL_ATOMIC_COUNTER_BUFFER_REFERENCED_BY_TESS_CONTROL_SHADER: *params = stages >> 3 & 1u; break;
+    case GL_ATOMIC_COUNTER_BUFFER_REFERENCED_BY_TESS_EVALUATION_SHADER: *params = stages >> 4 & 1u; break;
     case GL_ATOMIC_COUNTER_BUFFER_REFERENCED_BY_COMPUTE_SHADER: *params = p->compute; break;
     default: set_err(GL_INVALID_ENUM); break;
     }
