@@ -2,7 +2,7 @@
 
 ## Goal
 
-Reuse the `krnl` microkernel, `io_uring` ABI, planB namespace, PIE ELF loader (`kern/elf.cc`), and user-space tools (`sh`, `fs-srv`, menu/loader) as a **firmware-hosted bootloader** on platforms like **SGI MIPS ARCS** (IP22/IP27/IP30/IP32), **x86_64 UEFI**, and **PowerMac Open Firmware** — without taking over the firmware's page tables or losing access to firmware disk, filesystem, console, and network (BOOTP/TFTP) services.
+Reuse the `krnl` microkernel, `io_uring` ABI, planB namespace, PIE ELF loader (`kern/elf.cc`), and user-space tools (`sh`, `ext2-srv`, menu/loader) as a **firmware-hosted bootloader** on platforms like **SGI MIPS ARCS** (IP22/IP27/IP30/IP32), **x86_64 UEFI**, and **PowerMac Open Firmware** — without taking over the firmware's page tables or losing access to firmware disk, filesystem, console, and network (BOOTP/TFTP) services.
 
 ---
 

@@ -95,7 +95,7 @@ fn isize main() {
 
     // 5. VFS file-backed MAP_SHARED mmap + MS_SYNC (kAdvSync) dirty writeback
     bool vfs_ok = false;
-    *u8 wb_path = "/fs/mmap_wb.txt";
+    *u8 wb_path = "/ext2/tmp/mmap_wb.txt";
     i64 wfd = krnl_open(wb_path, O_RDWR | O_CREAT | O_TRUNC);
     if wfd >= 0 {
         *u8 init_s = "INITIAL-DATA\n";

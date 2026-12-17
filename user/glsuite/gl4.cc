@@ -80,6 +80,131 @@ void copy_clear() {
     glDeleteTextures(2, t), glDeleteProgram(p);
 }
 
+// Copies and clears of 16 byte texels, whose bits a view of the other format shows; the integers are NaN as floats
+void wide_texels() {
+    static GLuint texel[4][16][16][4];
+    static const GLuint fill[4] = {0x3f000000u, 0xc0000000u, 0x41000000u, 0x3e800000u};
+    const GLuint p = program(kVs, "#version 150\nuniform usampler2DArray t; uniform uint base; out vec4 o;\n"
+                                  "void main() {\n  ivec2 c = ivec2(gl_FragCoord.xy);\n"
+                                  "  ivec3 at = ivec3(c % 16, c.x / 16 + 2 * (c.y / 16)), s = at - ivec3(3, 3, 1);\n"
+                                  "  uvec4 want = uvec4(0x3f000000u, 0xc0000000u, 0x41000000u, 0x3e800000u);\n"
+                                  "  if (at.z >= 2 && at.x >= 5 && at.x < 12 && at.y >= 6 && at.y < 11)\n"
+                                  "    want = base + uint(s.x + 16 * s.y + 256 * s.z) * 4096u + uvec4(0u, 64u, 128u, 192u);\n"
+                                  "  if (at.z == 3 && at.x >= 7 && at.x < 9 && at.y >= 8 && at.y < 10) want = uvec4(0u);\n"
+                                  "  o = vec4(all(equal(texelFetch(t, at, 0), want)));\n}");
+    for (int k = 0; k < 4; ++k) { // source and target as floats or integers
+        const bool ints = k & 1, to = k & 2;
+        const GLuint base = ints ? 0x7f800001u : 0x3f800000u;
+        for (GLuint i = 0; i < 4096; ++i)
+            texel[i >> 10][i >> 6 & 15][i >> 2 & 15][i & 3] = base + (i >> 2) * 4096u + (i & 3) * 64u;
+        GLuint t[3];
+        glGenTextures(3, t);
+        for (int i = 0; i < 2; ++i) {
+            glBindTexture(GL_TEXTURE_2D_ARRAY, t[i]);
+            glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1 + i, (i ? to : ints) ? GL_RGBA32UI : GL_RGBA32F, 16 << i, 16 << i, 4);
+        }
+        glBindTexture(GL_TEXTURE_2D_ARRAY, t[0]);
+        glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, 16, 16, 4, ints ? GL_RGBA_INTEGER : GL_RGBA,
+                        ints ? GL_UNSIGNED_INT : GL_FLOAT, texel);
+        const GLenum fmt = to ? GL_RGBA_INTEGER : GL_RGBA, type = to ? GL_UNSIGNED_INT : GL_FLOAT;
+        glClearTexImage(t[1], 1, fmt, type, fill);
+        glCopyImageSubData(t[0], GL_TEXTURE_2D_ARRAY, 0, 2, 3, 1, t[1], GL_TEXTURE_2D_ARRAY, 1, 5, 6, 2, 7, 5, 2);
+        glClearTexSubImage(t[1], 1, 7, 8, 3, 2, 2, 1, fmt, type, nullptr);
+        glTextureView(t[2], GL_TEXTURE_2D_ARRAY, t[1], GL_RGBA32UI, 1, 1, 0, 4);
+        glBindTexture(GL_TEXTURE_2D_ARRAY, t[2]), nearest(GL_TEXTURE_2D_ARRAY);
+        glUseProgram(p), glUniform1ui(glGetUniformLocation(p, "base"), base), clear(), draw(), read();
+        for (int y = 0; y < kN; ++y)
+            for (int x = 0; x < kN; ++x) expect(x, y, 1, 1, 1);
+        glDeleteTextures(3, t);
+    }
+    glDeleteProgram(p);
+}
+
+void refused(const char* what, GLenum fmt) {
+    const GLenum e = glGetError();
+    if (e != GL_INVALID_OPERATION) printf("  %s of format %x with 4 samples: error %x\n", what, fmt, e), g_ok = false;
+}
+
+// Copies, clears and views of images with 4 samples, or with the only one of formats that cannot have more
+void sample_images(GLuint fb) {
+    struct Format {
+        GLenum fmt, view;
+        const char *type, *vtype, *same; // samplers, whether texel w of the view has the bits of texel f
+    };
+    static const Format list[] = {
+        {GL_RGBA8, GL_R32UI, "", "u", "w.x == (a.x | a.y << 8 | a.z << 16 | a.w << 24)"},
+        {GL_RG32F, GL_RG32UI, "", "u", "w.xy == floatBitsToUint(f.xy)"},
+        {GL_RGBA32F, GL_RGBA32UI, "", "u", "w == floatBitsToUint(f)"},
+        {GL_RGBA32UI, GL_RGBA32F, "u", "", "f == floatBitsToUint(w)"},
+    };
+    static const GLubyte fill[4] = {17, 34, 51, 68};
+    for (const Format& l : list) {
+        const bool ints = l.fmt == GL_RGBA32UI;
+        GLint most = 0;
+        glGetInternalformativ(GL_TEXTURE_2D_MULTISAMPLE_ARRAY, l.fmt, GL_SAMPLES, 1, &most);
+        GLuint t[3], rb, own;
+        glGenTextures(3, t), glGenRenderbuffers(1, &rb), glBindRenderbuffer(GL_RENDERBUFFER, rb);
+        if (most < 4) {
+            printf("  format %x has %d sample(s) at most\n", l.fmt, most);
+            while (glGetError()) {}
+            glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, t[2]);
+            glTexImage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, 4, l.fmt, 16, 16, GL_TRUE), refused("texture", l.fmt);
+            glTexStorage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, 4, l.fmt, 16, 16, GL_TRUE), refused("storage", l.fmt);
+            glRenderbufferStorageMultisample(GL_RENDERBUFFER, 4, l.fmt, 16, 16), refused("renderbuffer", l.fmt);
+            glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, 0), glDeleteTextures(1, &t[2]), glGenTextures(1, &t[2]);
+        }
+        const GLint n = most < 4 ? 1 : 4;
+        const GLenum ms = GL_TEXTURE_2D_MULTISAMPLE_ARRAY;
+        for (int i = 0; i < 2; ++i) glBindTexture(ms, t[i]), glTexStorage3DMultisample(ms, n, l.fmt, 16, 16, 3, GL_TRUE);
+        char src[1600];
+        snprintf(src, sizeof src,
+                 "#version 330\nuniform ivec2 at; out %s o;\nvoid main() {\n"
+                 "  uvec4 v = uvec4(uvec2(gl_FragCoord.xy) * 4u, at.x * 16 + at.y * 64, 255);\n  o = %s;\n}",
+                 ints ? "uvec4" : "vec4", ints ? "v" : "vec4(v) / 255.0");
+        const GLuint fillp = program(kVs, src);
+        snprintf(src, sizeof src,
+                 "#version 330\nuniform %ssampler2DMSArray t; uniform %ssampler2DMSArray v;\n"
+                 "uniform int z, n; out vec4 o;\nvoid main() {\n"
+                 "  ivec2 c = ivec2(gl_FragCoord.xy);\n  ivec3 at = ivec3(c %% 16, z), s = at - ivec3(2, 2, -1);\n"
+                 "  int i = (c.x / 16 + 2 * (c.y / 16)) %% n;\n"
+                 "  %svec4 f = texelFetch(t, at, i); %svec4 w = texelFetch(v, at, i);\n"
+                 "  uvec4 a = uvec4(%s), want = uvec4(17, 34, 51, 68);\n"
+                 "  if (z < 2 && at.x >= 3 && at.x < 12 && at.y >= 4 && at.y < 11)\n"
+                 "    want = uvec4(s.x * 4, s.y * 4, i * 16 + s.z * 64, 255);\n"
+                 "  if (z == 1 && at.x >= 5 && at.x < 8 && at.y >= 6 && at.y < 8) want = uvec4(0);\n%s"
+                 "  o = vec4(a == want, %s, textureSize(t) == ivec3(16, 16, 3) && textureSize(v) == ivec3(16, 16, 3), 1);\n}",
+                 l.type, l.vtype, l.type, l.vtype, ints ? "f" : "round(f * 255.0)",
+                 l.fmt == GL_RG32F ? "  a.zw = want.zw = uvec2(0);\n" : "", l.same);
+        const GLuint show = program(kVs, src);
+        // Each sample of each layer has a colour of its own
+        glGenFramebuffers(1, &own), glBindFramebuffer(GL_FRAMEBUFFER, own), glViewport(0, 0, 16, 16);
+        glUseProgram(fillp), glEnable(GL_SAMPLE_MASK);
+        for (GLint z = 0; z < 3; ++z) {
+            glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, t[0], 0, z);
+            for (GLint i = 0; i < n; ++i)
+                glSampleMaski(0, 1u << i), glUniform2i(glGetUniformLocation(fillp, "at"), i, z), draw();
+        }
+        glSampleMaski(0, ~0u), glDisable(GL_SAMPLE_MASK);
+        glBindFramebuffer(GL_FRAMEBUFFER, fb), glViewport(0, 0, kN, kN);
+        const GLenum fmt = ints ? GL_RGBA_INTEGER : GL_RGBA;
+        glClearTexImage(t[1], 0, fmt, GL_UNSIGNED_BYTE, fill);
+        glCopyImageSubData(t[0], ms, 0, 1, 2, 1, t[1], ms, 0, 3, 4, 0, 9, 7, 2);
+        glClearTexSubImage(t[1], 0, 5, 6, 1, 3, 2, 1, fmt, GL_UNSIGNED_BYTE, nullptr);
+        glTextureView(t[2], ms, t[1], l.view, 0, 1, 0, 3);
+        glUseProgram(show), glUniform1i(glGetUniformLocation(show, "v"), 1), glUniform1i(glGetUniformLocation(show, "n"), n);
+        glActiveTexture(GL_TEXTURE1), glBindTexture(ms, t[2]), glActiveTexture(GL_TEXTURE0), glBindTexture(ms, t[1]);
+        for (GLint z = 0; z < 3; ++z) {
+            glUniform1i(glGetUniformLocation(show, "z"), z), clear(), draw(), read();
+            for (int y = 0; y < kN; ++y)
+                for (int x = 0; x < kN; ++x) expect(x, y, 1, 1, 1);
+        }
+        if (const GLenum e = glGetError()) printf("  format %x: error %x\n", l.fmt, e), g_ok = false;
+        glActiveTexture(GL_TEXTURE1), glBindTexture(ms, 0), glActiveTexture(GL_TEXTURE0), glBindTexture(ms, 0);
+        glBindRenderbuffer(GL_RENDERBUFFER, 0), glDeleteTextures(3, t), glDeleteRenderbuffers(1, &rb);
+        glDeleteFramebuffers(1, &own), glDeleteProgram(fillp), glDeleteProgram(show);
+    }
+}
+
 // The sampler against the decoder of libGL; texelFetch would convert sRGB texels in any case
 void bptc() {
     static const GLenum fmt[4] = {GL_COMPRESSED_RGBA_BPTC_UNORM, GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM, GL_COMPRESSED_RGB_BPTC_SIGNED_FLOAT, GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT};
@@ -717,6 +842,15 @@ void gl4_tests(void (*check)(const char* name, bool ok), bool (*skip)(const char
     while (glGetError()) {}
     run("GL_ARB_texture_view", [] { texture_view(), view_bits(); });
     run("GL_ARB_copy_image", copy_clear);
+    const char* need = "GL_ARB_texture_view"; // the first missing one of all that the next two tests use
+    static const char* const also[] = {"GL_ARB_copy_image", "GL_ARB_clear_texture", "GL_ARB_texture_storage_multisample",
+                                       "GL_ARB_internalformat_query"};
+    for (int i = 0; i < 2; ++i)
+        if (has(need)) need = also[i];
+    run("texels of 16 bytes", wide_texels, need);
+    for (int i = 2; i < 4; ++i)
+        if (has(need)) need = also[i];
+    run("images with samples", [&] { sample_images(fb); }, need);
     run("GL_ARB_texture_compression_bptc", bptc);
     run("GL_ARB_enhanced_layouts", separate);
     run("GL_ARB_shader_draw_parameters", draw_parameters);

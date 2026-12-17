@@ -1412,7 +1412,7 @@ bool mga_load_warp_fw(abi::IoRing& ring, MgaDev* m) {
     const bool g200 = mga_is_g200(m);
     const char* const kPaths[2] = {
         g200 ? "/nfs/firmware/matrox/g200_warp.fw" : "/nfs/firmware/matrox/g400_warp.fw",
-        g200 ? "/fs/lib/firmware/matrox/g200_warp.fw" : "/fs/lib/firmware/matrox/g400_warp.fw",
+        g200 ? "/lib/firmware/matrox/g200_warp.fw" : "/lib/firmware/matrox/g400_warp.fw",
     };
     int32_t fd = -1;
     for (const char* p : kPaths) {

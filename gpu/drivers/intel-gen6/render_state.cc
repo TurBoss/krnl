@@ -729,7 +729,7 @@ bool emit_pixel(Device& d, Batch& b, const DrawSetup& s, const StageState& st, c
     put_cmd(b, wm);
 
     T3DSTATE_SAMPLE_MASK sm;
-    sm.SampleMask = s.samples > 1 ? s.ms.mask & ((1u << s.samples) - 1) : 1;
+    sm.SampleMask = s.ms.mask & ((1u << s.samples) - 1);
     put_cmd(b, sm);
     T3DSTATE_PS x;
     x.KernelStartPointer0 = s.fs->ksp, x.BindingTableEntryCount = st.nbt, x.SamplerCount = sampler_count(st.nsamp);

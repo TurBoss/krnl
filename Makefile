@@ -5,6 +5,8 @@
 ARCH ?= riscv64
 VIRT_CPUS ?= 2
 DISK_IMG ?= build/$(ARCH)/disk.img
+# Kernel command line of the run targets
+CMDLINE ?= root=/dev/blk0p2
 .DEFAULT_GOAL := all
 
 INTERACTIVE ?= 0
@@ -244,7 +246,6 @@ USER_ELFS := \
 	$(USER_DIR)/init.elf \
 	$(USER_DIR)/cons-srv.elf \
 	$(USER_DIR)/blk-srv.elf \
-	$(USER_DIR)/fs-srv.elf \
 	$(USER_DIR)/net-srv.elf \
 	$(USER_DIR)/tmpfs-srv.elf \
 	$(USER_DIR)/usb-srv.elf \
@@ -379,12 +380,10 @@ $(BUILD_DIR)/krnl.bzImage $(BUILD_DIR)/krnl64.elf: $(BUILD_DIR)/hal/bzimage_setu
 	python3 scripts/mk_bzimage64.py $(BUILD_DIR)/hal/bzimage_setup.bin $(BUILD_DIR)/krnl_bz.pe $(BUILD_DIR)/krnl.bzImage $(BUILD_DIR)/krnl64.elf
 
 run: $(TARGET) $(DISK_IMG)
-	@rm -f $(ESP_DIR)/NvVars
-	$(QEMU) $(QEMUFLAGS) -drive format=raw,file=fat:rw:$(ESP_DIR)
+	$(QEMU) $(QEMUFLAGS) -kernel $(TARGET) -append '$(CMDLINE)'
 
 run-kvm: $(TARGET) $(DISK_IMG)
-	@rm -f $(ESP_DIR)/NvVars
-	$(QEMU) -enable-kvm -cpu host $(QEMUFLAGS) -drive format=raw,file=fat:rw:$(ESP_DIR)
+	$(QEMU) -enable-kvm -cpu host $(QEMUFLAGS) -kernel $(TARGET) -append '$(CMDLINE)'
 
 else
 
@@ -427,7 +426,7 @@ run: $(TARGET) $(DISK_IMG)
 ifeq ($(ARCH),mips64)
 	$(GXEMUL) $(GXEMULFLAGS) $(TARGET)
 else
-	$(QEMU) $(QEMUFLAGS) -kernel $(TARGET)
+	$(QEMU) $(QEMUFLAGS) -kernel $(TARGET) -append '$(CMDLINE)'
 endif
 
 endif
@@ -435,11 +434,10 @@ endif
 IMAGE_DIR := build/$(ARCH)/image
 EXT2_SIZE_MIB := 12
 $(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS) $(BENCH_ELFS)
-	@rm -rf $(IMAGE_DIR)/rootfs $(IMAGE_DIR)/ext2root $(IMAGE_DIR)/ext2.img
-	@mkdir -p $(dir $@) $(IMAGE_DIR)/rootfs/etc $(IMAGE_DIR)/ext2root/etc $(IMAGE_DIR)/ext2root/tmp $(IMAGE_DIR)/ext2root/bin $(IMAGE_DIR)/ext2root/drv
-	@printf 'Welcome to krnl planB USTAR FS!\n' > $(IMAGE_DIR)/rootfs/etc/motd
-	@tar --format=ustar -C $(IMAGE_DIR)/rootfs -cf $@ etc/motd
+	@rm -rf $@ $(IMAGE_DIR)/ext2root $(IMAGE_DIR)/ext2.img
+	@mkdir -p $(dir $@) $(IMAGE_DIR)/ext2root/etc $(IMAGE_DIR)/ext2root/tmp $(IMAGE_DIR)/ext2root/bin $(IMAGE_DIR)/ext2root/drv $(IMAGE_DIR)/ext2root/var/log
 	@truncate -s $$((1 + $(EXT2_SIZE_MIB)))M $@
+	@printf 'Welcome to krnl planB ext2!\n' > $(IMAGE_DIR)/ext2root/etc/motd
 	@printf 'hello from real Linux ext2!' > $(IMAGE_DIR)/ext2root/etc/hello.txt
 	@printf 'krnl\n' > $(IMAGE_DIR)/ext2root/etc/hostname
 	@seq 1 100000 > $(IMAGE_DIR)/ext2root/etc/seq.txt
@@ -467,7 +465,7 @@ $(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS) $(BENCH_ELFS)
 	@cp assets/font8x8.psf $(IMAGE_DIR)/ext2root/etc/font8x8.psf
 	@/sbin/mke2fs -q -t ext2 -b 1024 -O none,filetype -F -d $(IMAGE_DIR)/ext2root $(IMAGE_DIR)/ext2.img $(EXT2_SIZE_MIB)M
 	@dd if=$(IMAGE_DIR)/ext2.img of=$@ bs=512 seek=2048 conv=notrunc status=none
-	@python3 -c 'import struct; f=open("$@","r+b"); f.seek(446); p1=struct.pack("<BBBBBBBBII",0,0,0,0,0x7f,0,0,0,64,1984); p2=struct.pack("<BBBBBBBBII",0,0,0,0,0x83,0,0,0,2048,2048 * $(EXT2_SIZE_MIB)); f.write(p1+p2+bytes(32)+b"\x55\xaa"); f.close()'
+	@python3 -c 'import struct; f=open("$@","r+b"); f.seek(446); p2=struct.pack("<BBBBBBBBII",0,0,0,0,0x83,0,0,0,2048,2048 * $(EXT2_SIZE_MIB)); f.write(bytes(16)+p2+bytes(32)+b"\x55\xaa"); f.close()'
 
 LIBUSR_OBJS := \
 	$(USER_DIR)/libusr_mem.o \
@@ -732,11 +730,6 @@ $(USER_DIR)/blk-srv.elf: blk/blk-srv/main.cc blk/blk-srv/partitions.h $(USER_DIR
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c blk/blk-srv/main.cc -o $(USER_DIR)/blk-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/blk-srv.o $(USER_DIR)/blk_partitions.o $(BLK_DRV_OBJS) $(USER_LIB)
 
-$(USER_DIR)/fs-srv.elf: fs/fs-srv/main.cc user/common/open_files.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h $(USER_LIB) $(USER_LD)
-	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -c fs/fs-srv/main.cc -o $(USER_DIR)/fs-srv.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/fs-srv.o $(USER_LIB)
-
 # Network drivers: net/drivers/<name>/driver.cc
 NET_DRVS := ether-ipc virtio-net e1000 e100 pcnet32 rtl8111 rtl8139 3c90x via-rhine sungem tg3 $(USB_NET_DRVS)
 NET_DRV_OBJS := $(USER_DIR)/net_nic.o $(USER_DIR)/net_probe.o $(USER_DIR)/net_usb-net.o $(NET_DRVS:%=$(USER_DIR)/net_%.o) $(USB_CLIENT_OBJS)
@@ -787,23 +780,23 @@ pxe-stage: all $(EXT2_BIN_ELFS)
 	@mkdir -p build/pxe
 	@cp -f build/x86_64-efi/esp/EFI/BOOT/BOOTX64.EFI build/pxe/BOOTX64.EFI 2>/dev/null || true
 	@printf 'pxe-tftp-ok\n' > build/pxe/pxe.txt
-	@rm -rf build/pxe-ext2 && mkdir -p build/pxe-ext2/etc build/pxe-ext2/bin build/pxe-ext2/drv
+	@rm -rf build/pxe-ext2 && mkdir -p build/pxe-ext2/etc build/pxe-ext2/bin build/pxe-ext2/drv build/pxe-ext2/tmp build/pxe-ext2/var/log
 	@printf 'hello from real Linux ext2!' > build/pxe-ext2/etc/hello.txt
 	@printf 'tftp-diskless-ok\n' > build/pxe-ext2/etc/pxe.txt
+	@printf 'Welcome to krnl planB ext2!\n' > build/pxe-ext2/etc/motd
 	@cp $(USER_DIR)/ext2_cat.elf build/pxe-ext2/bin/cat
 	@cp $(USER_DIR)/ext2_ls.elf build/pxe-ext2/bin/ls
 	@cp $(USER_DIR)/ext2_ps.elf build/pxe-ext2/bin/ps
 	@cp $(USER_DIR)/bochs-vbe-drv.elf build/pxe-ext2/drv/bochs-vbe-drv
 	@cp assets/font8x16.psf build/pxe-ext2/etc/font8x16.psf
 	@cp assets/font8x8.psf build/pxe-ext2/etc/font8x8.psf
-	@/sbin/mke2fs -q -t ext2 -b 1024 -O none,filetype -F -d build/pxe-ext2 build/pxe/ext2-net.img 256
+	@/sbin/mke2fs -q -t ext2 -b 1024 -O none,filetype -F -d build/pxe-ext2 build/pxe/ext2-net.img 2048
 
 run-pxe: pxe-stage
-	@rm -f build/x86_64-efi/esp/NvVars
 	qemu-system-x86_64 -machine pc -smp 2 -nographic -no-reboot -m 128M \
 		-drive if=pflash,format=raw,readonly=on,file=/usr/share/qemu/edk2-x86_64-code.fd \
-		-drive format=raw,file=fat:rw:build/x86_64-efi/esp,if=ide \
-		-netdev user,id=net0,tftp=$(CURDIR)/build/pxe,bootfile=BOOTX64.EFI \
+		-kernel build/pxe/BOOTX64.EFI -append root=tftp \
+		-netdev user,id=net0,tftp=$(CURDIR)/build/pxe \
 		-device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on
 $(USER_DIR)/.interactive_mode: FORCE
 	@mkdir -p $(dir $@)
@@ -837,11 +830,10 @@ gdb:
 run-gui:
 ifeq ($(ARCH),x86_64)
 	$(MAKE) --no-print-directory ARCH=x86_64 GUI=1 $(TARGET) $(DISK_IMG)
-	@rm -f $(ESP_DIR)/NvVars
-	$(QEMU) $(filter-out -nographic,$(QEMUFLAGS)) -serial stdio -drive format=raw,file=fat:rw:$(ESP_DIR)
+	$(QEMU) $(filter-out -nographic,$(QEMUFLAGS)) -serial stdio -kernel $(TARGET) -append '$(CMDLINE)'
 else
 	$(MAKE) --no-print-directory ARCH=$(ARCH) GUI=1 $(TARGET) $(DISK_IMG)
-	$(QEMU) $(filter-out -nographic,$(QEMUFLAGS)) -serial stdio -device bochs-display -kernel $(TARGET)
+	$(QEMU) $(filter-out -nographic,$(QEMUFLAGS)) -serial stdio -device bochs-display -kernel $(TARGET) -append '$(CMDLINE)'
 endif
 
 $(USER_DIR)/tmpfs-srv.elf: fs/tmpfs-srv/main.cc user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
@@ -854,7 +846,7 @@ $(USER_DIR)/wc.elf: user/wc/main.cc $(LIBC_LIB) $(USER_LD)
 	$(CXX) $(USER_CXXFLAGS) -c user/wc/main.cc -o $(USER_DIR)/wc.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/wc.o $(LIBC_LIB)
 
-$(USER_DIR)/init.elf: user/init/main.cc user/common/read_all.h user/common/vec.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD) $(USER_DIR)/.interactive_mode
+$(USER_DIR)/init.elf: user/init/main.cc user/common/volume.h user/common/read_all.h user/common/vec.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD) $(USER_DIR)/.interactive_mode
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/init/main.cc -o $(USER_DIR)/init.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/init.o $(USER_LIB)
@@ -1131,17 +1123,17 @@ $(USER_DIR)/hello_rivr.elf: user/rivr/hello.rv $(RIVR_RUNTIME_DEPS)
 	@mkdir -p $(dir $@)
 	rivr/build/rivr --target $(RIVR_TARGET) -O2 $< -o $@
 
-$(USER_DIR)/ext2-srv.elf: fs/ext2-srv/main.cc user/common/open_files.h include/fs/ext2.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/ext2-srv.elf: fs/ext2-srv/main.cc user/common/mount_args.h user/common/volume.h user/common/read_all.h user/common/open_files.h include/fs/ext2.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c fs/ext2-srv/main.cc -o $(USER_DIR)/ext2-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2-srv.o $(USER_LIB)
 
-$(USER_DIR)/fat-srv.elf: fs/fat-srv/main.cc user/common/open_files.h user/common/vec.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/fat-srv.elf: fs/fat-srv/main.cc user/common/mount_args.h user/common/volume.h user/common/read_all.h user/common/open_files.h user/common/vec.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c fs/fat-srv/main.cc -o $(USER_DIR)/fat-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/fat-srv.o $(USER_LIB)
 
-$(USER_DIR)/iso9660-srv.elf: fs/iso9660-srv/main.cc user/common/open_files.h user/common/vec.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/iso9660-srv.elf: fs/iso9660-srv/main.cc user/common/mount_args.h user/common/volume.h user/common/read_all.h user/common/open_files.h user/common/vec.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c fs/iso9660-srv/main.cc -o $(USER_DIR)/iso9660-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/iso9660-srv.o $(USER_LIB)
@@ -1161,7 +1153,7 @@ $(USER_DIR)/wm-srv.elf: gpu/wm-srv/main.cc user/common/vec.h user/common/ring_cl
 	$(CXX) $(USER_CXXFLAGS) -c gpu/wm-srv/main.cc -o $(USER_DIR)/wm-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/wm-srv.o $(USER_LIB)
 
-$(USER_DIR)/hfs-srv.elf: fs/hfs-srv/main.cc user/common/open_files.h user/common/vec.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/hfs-srv.elf: fs/hfs-srv/main.cc user/common/mount_args.h user/common/volume.h user/common/read_all.h user/common/open_files.h user/common/vec.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c fs/hfs-srv/main.cc -o $(USER_DIR)/hfs-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/hfs-srv.o $(USER_LIB)
@@ -1718,6 +1710,12 @@ $(USER_DIR)/tiletest.elf: user/tiletest/main.cc user/common/drm2d.h $(ABI_HDRS) 
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/tiletest/main.cc -o $(USER_DIR)/tiletest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/tiletest.o $(LIBC_LIB) $(USER_LIB)
+
+# More render targets than video memory holds: run by hand
+$(USER_DIR)/bigbuf.elf: user/bigbuf/main.cc include/GL/gl.h $(USER_GL_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/bigbuf/main.cc -o $(USER_DIR)/bigbuf.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/bigbuf.o $(USER_GL_LIB) $(LIBC_LIB) $(USER_LIB)
 
 # Speed of transfers between programs and the GPU: run by hand
 XFER_OBJS := $(patsubst %,$(USER_DIR)/xfer_%.o,main gl vk)

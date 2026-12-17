@@ -459,6 +459,16 @@ bool color_layout(fb::FbDev* dev, abi::Fmt2d fmt, uint32_t w, uint32_t h, uint32
     return ok;
 }
 
+// System pages for a colour BO that video memory has no room for. No plane reads them, so the layout is that of a target only.
+bool color_sys_take(fb::FbDev* dev, abi::Fmt2d fmt, uint32_t w, uint32_t h, uint32_t use, fb::ColorSurf& s, uint64_t& off) {
+    uint8_t* cpu = nullptr;
+    if (!dev->hw_sys_take || !color_layout(dev, fmt, w, h, use & ~abi::kTexUseScanout, s) ||
+        !dev->hw_sys_take(dev, (s.bytes + 4095u) & ~uint64_t{4095}, off, cpu))
+        return false;
+    if (!(off & (s.align - 1u))) return true;
+    return dev->hw_sys_give(dev, off), false;
+}
+
 bool set_scanout(fb::FbDev* dev, uint32_t off, bool vsync) {
     const bool ok = dev->hw_set_scanout && dev->hw_set_scanout(dev, off, vsync);
     if (ok) g_scanout = off, g_scanout_pitch = 0;
@@ -1531,7 +1541,7 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
             const uint32_t z24_s8 = arg(2);
             const uint32_t cmask  = arg(3);
             if (resolve_surface(dev, arg(1), &zbuf, cctx.file) && zbuf.bpp == 32u) {
-                if (!(g_hw3d_enabled && zbuf.is_vram && dev->hw_clear_z24s8 &&
+                if (!(g_hw3d_enabled && zbuf.is_vram && zbuf.vram_off < dev->vram_bytes && dev->hw_clear_z24s8 &&
                       dev->hw_clear_z24s8(dev, zbuf.vram_off, zbuf.stride, zbuf.width, zbuf.height, z24_s8, cmask))) {
                     const uint32_t wmask = ((cmask & 1u) ? 0x00FFFFFFu : 0u) | ((cmask & 2u) ? 0xFF000000u : 0u);
                     if (wmask != 0u && zbuf.pixels) {
@@ -1806,32 +1816,41 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
     } else if (home != BoHome::kShm) {
         uint64_t off = 0, va = 0;
         bool front_taken = false;
+        const bool depth = hinted && !pipe_bo && (req.flags & (abi::kGemFlagDepth | abi::kGemFlagDepth24S8));
+        const bool plain_color = want_vram && hinted && fmt != abi::Fmt2d::kNative && mip_levels == 1;
+        const auto warn_full = [&](uint64_t n) {
+            static bool warned = false;
+            if (!warned) warned = true, warn_bo_alloc(ring, "VRAM full, BO in system memory:", n);
+        };
+        const auto place_color = [&] {
+            bo.in_vram = true, bo.alloc = bo.vram_off = color.vram_off = off, bo.alloc_sz = (color.bytes + 4095u) & ~uint64_t{4095};
+            bo.color = color, bo.pitch = color.pitch, bo.size = static_cast<uint32_t>(color.bytes);
+        };
         const bool flippable = !pipe_bo && bo.bpp == 32u && bytes >= dev->fb_bytes; // may become the scanout
         for (const GemBo& o : g_gem_bos) front_taken |= o.used && o.in_vram && !o.alloc_sz;
         if ((req.flags & abi::kGemFlagScanout) && !front_taken && bytes <= dev->fb_bytes && dev->pixels &&
             can_access_scanout(cctx.client_pid, cctx.client_uid)) {
             bo.in_vram = true, bo.vram_off = 0; // aliases the boot scanout, not heap-owned
             bo.flags |= abi::kGemFlagScanout, resp.caps |= abi::kDrmCapBoScanout;
-        } else if (want_vram && hinted && fmt != abi::Fmt2d::kNative && mip_levels == 1 && color_layout(dev, fmt, w, h, req.x, color) &&
+        } else if (plain_color && color_layout(dev, fmt, w, h, req.x, color) &&
                    gpusrv::vram_alloc(dev, (color.bytes + 4095u) & ~uint64_t{4095}, off,
                                       color.shows && dev->scanout_align > color.align ? dev->scanout_align : color.align > 4096u ? color.align : 4096u)) {
-            bo.in_vram = true, bo.alloc = bo.vram_off = color.vram_off = off, bo.alloc_sz = (color.bytes + 4095u) & ~uint64_t{4095};
-            bo.color = color, bo.pitch = color.pitch, bo.size = static_cast<uint32_t>(color.bytes);
+            place_color();
             gpusrv::vram_zero(dev, off, bo.alloc_sz);
         } else if (want_vram && gpusrv::vram_alloc(dev, aligned, off, flippable ? dev->scanout_align : 4096u)) {
             bo.in_vram = true, bo.alloc = off, bo.alloc_sz = aligned, bo.vram_off = off;
             if (is_2d) bo.flags |= abi::kGemFlagVram;
             // No data from the previous owner; drivers may also round reads up within the 4 KiB allocation.
             gpusrv::vram_zero(dev, off, aligned);
-        } else if (uint8_t* cpu = nullptr; want_vram && pipe_bo && dev->hw_sys_take && dev->hw_sys_take(dev, aligned, off, cpu)) {
-            static bool warned = false;
-            if (!warned) warned = true, warn_bo_alloc(ring, "VRAM full, BO in system memory:", aligned);
+        } else if (plain_color && !(req.flags & abi::kGemFlagScanout) && color_sys_take(dev, fmt, w, h, req.x, color, off)) {
+            place_color(), bo.sys = true, warn_full(bo.alloc_sz);
+        } else if (uint8_t* cpu = nullptr; want_vram && (pipe_bo || depth) && dev->hw_sys_take && dev->hw_sys_take(dev, aligned, off, cpu)) {
+            warn_full(aligned);
             bo.in_vram = bo.sys = true, bo.alloc = bo.vram_off = off, bo.alloc_sz = aligned;
             bo.pixels = reinterpret_cast<volatile uint32_t*>(cpu);
         } else if (!(req.flags & abi::kGemFlagScanout) && !((req.flags & abi::kGemFlagTexture) && (dev->pipe_tex_vram || fixed)) &&
                    slab_alloc(ring, aligned, va)) {
-            static bool warned = false;
-            if (!warned && want_vram) warned = true, warn_bo_alloc(ring, "VRAM full, BO in system memory:", aligned);
+            if (want_vram) warn_full(aligned);
             bo.flags &= ~abi::kGemFlagVram;
             bo.alloc = va, bo.alloc_sz = aligned;
             bo.pixels = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(va));
@@ -2749,10 +2768,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     auto ensure_cursor_asset = [&]() -> bool {
                         if (cur_asset_tried) return cur_asset_len > 0;
                         cur_asset_tried = true;
-                        static constexpr const char* kPaths[3] = {
-                            "/ext2/etc/cursor.cur", "/fs/etc/cursor.cur", "/boot/cursor.cur",
+                        static constexpr const char* kPaths[2] = {
+                            "/ext2/etc/cursor.cur", "/boot/cursor.cur",
                         };
-                        for (size_t i = 0; i < 3; ++i) {
+                        for (size_t i = 0; i < 2; ++i) {
                             const int32_t cfd = usr::p9_open(ring, kPaths[i], abi::kOpenRead);
                             if (cfd >= 0) {
                                 const int32_t cn = usr::p9_read(ring, cfd, reinterpret_cast<char*>(cur_asset), sizeof(cur_asset));

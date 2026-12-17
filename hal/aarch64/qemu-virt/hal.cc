@@ -1064,6 +1064,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .dev_vbase = kDevVirtBase,
         .dev_vsize = kDevVirtSize,
         .phys_map_base = kDirectBase,
+        .cmdline = hal::fdt::bootargs(phys_ptr(dtb_addr)),
     };
 
     kern_main(ops, boot);

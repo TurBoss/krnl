@@ -334,8 +334,8 @@ fn isize run_selftest() {
         }
     }
 
-    // 2. Write a valid 48kHz 16-bit stereo RIFF/WAVE file (480 frames = 1920 bytes) to /fs/test.wav
-    *u8 wav_path = "/fs/test.wav";
+    // 2. Write a valid 48kHz 16-bit stereo RIFF/WAVE file (480 frames = 1920 bytes) to /ext2/tmp/test.wav
+    *u8 wav_path = "/ext2/tmp/test.wav";
     u32 nframes = 480;
     u32 data_sz = nframes * 4;
     bool wav_written = false;
@@ -366,7 +366,7 @@ fn isize run_selftest() {
         if (wn == (44 + data_sz) as i64) wav_written = true;
     }
 
-    // 3. Play /fs/test.wav via real RIFF/WAVE parser -> /dev/snd/pcmC0D0p
+    // 3. Play /ext2/tmp/test.wav via real RIFF/WAVE parser -> /dev/snd/pcmC0D0p
     u32 played_frames = 0;
     bool wav_ok = false;
     if wav_written {

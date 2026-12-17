@@ -1433,6 +1433,44 @@ void stencil_updates() {
     glDeleteFramebuffers(2, f), glDeleteTextures(2, t), glDeleteProgram(show), glDeleteProgram(show_ms), glDeleteProgram(flat);
 }
 
+// The sample mask also counts for textures with one sample; formats that have no such target get more. Others ignore it.
+void one_sample() {
+    const GLuint show = pipeline(nullptr, "uniform sampler2DMS t; uniform int n; out vec4 o; void main() { o = vec4(0); for (int i = 0; i < n; ++i) o += texelFetch(t, ivec2(gl_FragCoord.xy), i) / float(n); }");
+    const GLuint flat = pipeline(nullptr, "out vec4 o; void main() { o = vec4(0, 1, 0, 1); }");
+    GLint old = 0;
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &old);
+    const GLenum formats[] = {GL_RGBA32F, GL_RGBA8};
+    for (GLenum format : formats) {
+        GLuint t, f, q;
+        GLint n = 0;
+        glGenTextures(1, &t), glGenFramebuffers(1, &f), glGenQueries(1, &q);
+        glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, t), glTexImage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, 1, format, kN, kN, GL_TRUE);
+        glGetTexLevelParameteriv(GL_TEXTURE_2D_MULTISAMPLE, 0, GL_TEXTURE_SAMPLES, &n);
+        const GLuint all = (1u << n) - 1, masks[] = {0u, ~all, all, ~0u};
+        for (GLuint mask : masks) {
+            GLuint passed = 0;
+            glBindFramebuffer(GL_FRAMEBUFFER, f), glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D_MULTISAMPLE, t, 0);
+            that(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "framebuffer incomplete");
+            clear(1), glEnable(GL_SAMPLE_MASK), glSampleMaski(0, mask), glUseProgram(flat);
+            glBeginQuery(GL_SAMPLES_PASSED, q), draw(), glEndQuery(GL_SAMPLES_PASSED), glGetQueryObjectuiv(q, GL_QUERY_RESULT, &passed);
+            glDisable(GL_SAMPLE_MASK), glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(old));
+            glUseProgram(show), glUniform1i(glGetUniformLocation(show, "n"), n), clear(), draw(), read();
+            const bool drawn = mask & all, before = g_ok;
+            g_ok = true;
+            for (int y = 1; y < kN; y += 5)
+                for (int x = 1; x < kN; x += 5) expect(x, y, !drawn, drawn, 0);
+            that((passed != 0) == drawn, "samples passed");
+            if (!g_ok) printf("  format %x, %d sample(s), mask %x, %u passed\n", format, n, mask, passed);
+            g_ok = g_ok && before;
+        }
+        glDeleteFramebuffers(1, &f), glDeleteTextures(1, &t), glDeleteQueries(1, &q);
+    }
+    glEnable(GL_SAMPLE_MASK), glSampleMaski(0, 0), glUseProgram(flat), clear(1), draw(), glSampleMaski(0, ~0u), glDisable(GL_SAMPLE_MASK), read();
+    for (int y = 1; y < kN; y += 5)
+        for (int x = 1; x < kN; x += 5) expect(x, y, 0, 1, 0);
+    glDeleteProgram(show), glDeleteProgram(flat);
+}
+
 // ---- Depth and stencil beyond one surface of a copy ----
 
 // Textures of depth and stencil v / 256 and v, with samples or layers (never both)
@@ -2086,6 +2124,7 @@ constexpr Test kTests[] = {
     {"color_turns", color_turns, {}},
     {"depth_clears", depth_clears, {"GL_ARB_texture_storage"}},
     {"depth_samples", depth_samples, {"GL_ARB_texture_multisample"}},
+    {"one_sample_mask", one_sample, {"GL_ARB_texture_multisample"}},
     {"stencil_texturing", stencil_texturing, {"GL_ARB_stencil_texturing", "GL_ARB_texture_storage"}},
     {"stencil_updates", stencil_updates, {"GL_ARB_stencil_texturing"}},
     {"wide_samples_4", wide_samples_4, {"GL_ARB_texture_multisample", "GL_ARB_texture_storage"}},

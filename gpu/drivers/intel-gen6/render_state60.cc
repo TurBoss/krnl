@@ -580,7 +580,7 @@ void emit_pixel(Device& d, Batch& b, const DrawSetup& s, const StageState& st, c
     bool writable = false;
     for (uint32_t i = 0; i < s.nrt; ++i) writable |= s.blend[i].color_mask != 0;
     T3DSTATE_SAMPLE_MASK sm;
-    sm.SampleMask = s.samples > 1 ? s.ms.mask & ((1u << s.samples) - 1) : 1;
+    sm.SampleMask = s.ms.mask & ((1u << s.samples) - 1);
     put_cmd(b, sm);
     put_constants<T3DSTATE_CONSTANT_PS>(b, fs.push_regs, st.push);
 
