@@ -4659,7 +4659,8 @@ QueryState query_result_hook(FbDev* self, P::Query* hq, bool wait, uint64_t& val
 
 } // namespace
 
-// Debug settings of /dev/fb0/ctl "set <key> <value>": scratch_waves (cap, 0 = computed), scratch_even, sync, tex_2d, tex_nobc, cpu_flip, novsync
+// Debug settings of /dev/fb0/ctl "set <key> <value>": scratch_waves (cap, 0 = computed), scratch_even, sync, tex_2d,
+// tex_nobc, cpu_flip, novsync, upload_gpu, fast_clear, hiz, trace
 bool hw_set_hook(FbDev* self, const char* key, size_t len, uint32_t v) {
     GcnDev* d = gcn_dev(self);
     auto is = [&](const char* k) {
@@ -4675,6 +4676,12 @@ bool hw_set_hook(FbDev* self, const char* key, size_t len, uint32_t v) {
     if (is("cpu_flip")) return d->dbg_cpu_flip = v != 0u, true;
     if (is("novsync")) return d->dbg_novsync = v != 0u, true;
     if (is("upload_gpu")) return d->upload_gpu = v != 0u, true;
+    if (is("fast_clear")) { // pending clears are eliminated: CBs bind no CMASK once off
+        bool ok = true;
+        while (!v && d->fc.size()) ok = fc_eliminate(d, d->fc[0].surf.mem.vram) && ok;
+        return d->fast_clear = v != 0u, ok;
+    }
+    if (is("hiz")) return d->hiz = v != 0u, true; // for depth BOs sized afterwards
     if (is("trace")) {
         d->dbg_trace = v != 0u, d->trace_next = 0u, d->trace_parsed = d->ring_wptr, d->trace_ops.clear(), d->trace_vb.clear();
         return true;

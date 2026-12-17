@@ -126,7 +126,8 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
     blitted from, the eliminate pass (a rectangle per layer with CB_ELIMINATE_FAST_CLEAR) writes the
     colour into the cleared tiles; afterwards FAST_CLEAR is off until the next fast clear, which
     writes all of the CMASK, so it never needs an initial value. The debug setting fast_clear 0
-    leaves the CMASK out of new chains.
+    first runs the eliminate pass of every pending fast clear, then leaves the CMASK out of new chains
+    and stops fast clears.
   - Clears and blits of tiled levels draw. A source level is a 2D view of the chain (BASE_LEVEL,
     BASE_ARRAY). CP DMA and the CPU handle linear rows only.
   - Uploads write tiled levels with image_store (col_upload). Reads of tiled levels detile on the GPU
