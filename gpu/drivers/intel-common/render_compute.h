@@ -26,11 +26,12 @@ struct ComputeThreads {
 };
 
 // Binding table with all surfaces and samplers. The first state of the batch: the table has to lie in the first 64 KB.
-// scratch: 16 bytes post-sync operations may write to
-template <class Hw> bool compute_surfaces(Batch& b, const ComputeSetup& s, StageState& st, uint32_t& scratch) {
+// scratch: 16 bytes post-sync operations may write to. entries: least number of them in the table
+template <class Hw> bool compute_surfaces(Batch& b, const ComputeSetup& s, StageState& st, uint32_t& scratch, uint32_t entries = 0) {
     const eu::Program& p = s.cs->prog;
     st.nbt = bt_entries(p, false, 0);
     if (s.image_end > st.nbt) st.nbt = s.image_end;
+    if (entries > st.nbt) st.nbt = entries;
     uint32_t* q = nullptr;
     st.bt = b.alloc((st.nbt ? st.nbt : 1) * 4, 32, &q);
     scratch = b.alloc(16, 16, &q);

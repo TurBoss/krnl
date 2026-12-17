@@ -854,6 +854,64 @@ struct Ext2Fs {
         resize_inode(raw, 0);
     }
 
+    // Gives back an inode without links, with its blocks.
+    void release_inode(uint32_t ino, uint8_t raw[128]) {
+        const uint16_t type = rd_le16(raw + ext2::kInoMode) & ext2::kSIfmt;
+        if (type != ext2::kSIflnk || rd_le32(raw + ext2::kInoSize) > ext2::kFastSymlinkMax) free_inode_blocks(raw);
+        for (size_t i = 0; i < 128; ++i) raw[i] = 0;
+        settle_released(write_inode(ino, raw));
+        free_inode(ino, type == ext2::kSIfdir);
+    }
+
+    // Files that are open but have no name are in the list that starts in the super block and goes on in i_dtime.
+    // The next mount releases them if their last close never came.
+    bool orphan_add(uint32_t ino, uint8_t raw[128]) {
+        wr_le16(raw + ext2::kInoLinksCount, 0);
+        wr_le32(raw + ext2::kInoDtime, rd_le32(sb_raw + ext2::kSbLastOrphan));
+        if (!write_inode(ino, raw)) return false;
+        wr_le32(sb_raw + ext2::kSbLastOrphan, ino);
+        return flush_super_and_gd();
+    }
+
+    void orphan_release(uint32_t ino) {
+        uint8_t raw[128], before[128];
+        if (!read_inode(ino, raw)) return;
+        const uint32_t next = rd_le32(raw + ext2::kInoDtime);
+        uint32_t at = rd_le32(sb_raw + ext2::kSbLastOrphan);
+        if (at == ino) {
+            wr_le32(sb_raw + ext2::kSbLastOrphan, next);
+        } else {
+            for (uint32_t n = 0; at != 0 && n < inodes_count; ++n) {
+                if (!read_inode(at, before)) return;
+                const uint32_t follows = rd_le32(before + ext2::kInoDtime);
+                if (follows == ino) break;
+                at = follows;
+            }
+            if (at == 0) return;
+            wr_le32(before + ext2::kInoDtime, next);
+            if (!write_inode(at, before)) return;
+        }
+        release_inode(ino, raw);
+        flush_super_and_gd();
+    }
+
+    // An entry with links stays a file: its deletion or an ext4 truncation did not reach the disk.
+    void release_orphans() {
+        if ((feature_incompat & ext2::kIncompatRecover) != 0) return;
+        uint8_t raw[128];
+        while (const uint32_t ino = rd_le32(sb_raw + ext2::kSbLastOrphan)) {
+            const bool ok = ino > 10 && read_inode(ino, raw) && rd_le16(raw + ext2::kInoMode) != 0;
+            if (ok && rd_le16(raw + ext2::kInoLinksCount) == 0) {
+                orphan_release(ino);
+                continue;
+            }
+            wr_le32(sb_raw + ext2::kSbLastOrphan, ok ? rd_le32(raw + ext2::kInoDtime) : 0);
+            wr_le32(raw + ext2::kInoDtime, 0);
+            if (ok) (void)write_inode(ino, raw);
+            flush_super_and_gd();
+        }
+    }
+
     // A symlink target may live in a recursive lookup's temporary buffer.
     struct MissingLeaf {
         uint32_t parent = 0;
@@ -1347,6 +1405,7 @@ struct Ext2Fs {
         bg_inode_table  = gd_inode_table(0);
         bg_free_blocks  = gd_free_blocks(0);
         bg_free_inodes  = gd_free_inodes(0);
+        release_orphans();
         return true;
     }
 };
@@ -1356,12 +1415,36 @@ struct OpenFid {
     bool writable;
     uint32_t ino;
     uint32_t next_off; // end of the last read, to detect sequential reads
+    bool deleted;      // has no name any more
 };
 
 constexpr uint32_t kCtlFid = 0x7FFFFFFFu; // above all open files
 constexpr uint32_t kStatFsFid = 0x7FFFFFFEu;
 usr::OpenFiles<OpenFid> g_fids;
 usr::ClientChains g_chains;
+
+bool is_open(uint32_t ino, bool deleted) {
+    bool found = false;
+    for (size_t i = 0; i < g_fids.size(); ++i) {
+        if (!g_fids[i].used || g_fids[i].ino != ino) continue;
+        g_fids[i].deleted = g_fids[i].deleted || deleted;
+        found = true;
+    }
+    return found;
+}
+
+// After the last link is gone: those who have the file open keep it.
+void drop_inode(Ext2Fs& fs, uint32_t ino, uint8_t raw[128]) {
+    if (is_open(ino, true)) (void)fs.orphan_add(ino, raw);
+    else fs.release_inode(ino, raw);
+}
+
+void close_file(Ext2Fs& fs, uint32_t fid) {
+    if (!g_fids.open(fid)) return;
+    const OpenFid f = g_fids[fid - 1u];
+    g_fids.close(fid);
+    if (f.deleted && !is_open(f.ino, false)) fs.orphan_release(f.ino);
+}
 
 bool is_dot_or_dotdot(const char* s, size_t n) {
     return (n == 1 && s[0] == '.') || (n == 2 && s[0] == '.' && s[1] == '.');
@@ -1436,7 +1519,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (ch && ch->err < 0) {
             if (op == static_cast<uint32_t>(abi::OpCode::kClose) && use_last_fid &&
                 g_fids.open(ch->fid)) {
-                g_fids.close(ch->fid);
+                close_file(fs, ch->fid);
                 ch->fid = 0;
             }
             reply_status = ch->err;
@@ -1516,6 +1599,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             g_fids[slot].writable = (msg.file_offset & abi::kOpenWrite) != 0;
                             g_fids[slot].ino = ino;
                             g_fids[slot].next_off = 0;
+                            g_fids[slot].deleted = false;
                             reply_status = slot + 1; // 1-based fid
                         }
                     }
@@ -1542,22 +1626,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 sp = usr::append_uint(sbuf, sp, fs.block_size);
                 sbuf[sp++] = '\n';
                 sbuf[sp] = '\0';
-                const size_t n = (msg.len < sp) ? msg.len : sp;
-                char* dst = client_page;
-                if (dst) {
-                    for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = sbuf[i];
-                    if (n < msg.len) dst[msg.shm_offset + n] = '\0';
-                }
-                reply_status = static_cast<int32_t>(n);
+                reply_status = static_cast<int32_t>(usr::read_slice(sbuf, sp, msg.file_offset, client_page + msg.shm_offset, msg.len));
             } else if (fid == kCtlFid) {
-                const size_t rlen = usr::cstr_len(g_ctl_resp);
-                const size_t n = (msg.len < rlen) ? msg.len : rlen;
-                char* dst = client_page;
-                if (dst) {
-                    for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = g_ctl_resp[i];
-                    if (n < msg.len) dst[msg.shm_offset + n] = '\0';
-                }
-                reply_status = static_cast<int32_t>(n);
+                reply_status = static_cast<int32_t>(usr::read_slice(g_ctl_resp, usr::cstr_len(g_ctl_resp), msg.file_offset,
+                                                                    client_page + msg.shm_offset, msg.len));
             } else if (!g_fids.open(fid)) {
                 reply_status = abi::kErrBadFd;
             } else {
@@ -1938,7 +2010,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kClose)) {
             const uint32_t fid = msg.fid;
-            g_fids.close(fid);
+            close_file(fs, fid);
             if (use_last_fid && ch) ch->fid = 0;
         } else if (op == static_cast<uint32_t>(abi::OpCode::kMkdir)) {
             usr::IpcPathView pv(ring, msg);
@@ -2018,7 +2090,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 uint8_t raw[128];
                 if (fs.read_inode(rem_ino, raw)) {
                     const uint16_t rmode = rd_le16(raw + ext2::kInoMode);
-                    const uint32_t rsize = rd_le32(raw + ext2::kInoSize);
                     const uint16_t rnlink = rd_le16(raw + ext2::kInoLinksCount);
                     const bool is_dir = ((rmode & ext2::kSIfmt) == ext2::kSIfdir);
                     if (!is_dir && rnlink > 1u) {
@@ -2026,12 +2097,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         wr_le32(raw + ext2::kInoCtime, read_rtc_epoch(ring));
                         fs.write_inode(rem_ino, raw);
                     } else {
-                        if (!((rmode & ext2::kSIfmt) == ext2::kSIflnk && rsize <= ext2::kFastSymlinkMax)) {
-                            fs.free_inode_blocks(raw);
-                        }
-                        for (size_t z = 0; z < 128; ++z) raw[z] = 0;
-                        fs.settle_released(fs.write_inode(rem_ino, raw));
-                        fs.free_inode(rem_ino, is_dir);
+                        drop_inode(fs, rem_ino, raw);
                         if (is_dir) {
                             fs.adjust_parent_links(parent_ino, -1);
                             fs.flush_super_and_gd();
@@ -2105,12 +2171,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             wr_le16(oraw + ext2::kInoLinksCount, static_cast<uint16_t>(onlink - 1u));
                             fs.write_inode(rem_ino, oraw);
                         } else {
-                            if (!(otype == ext2::kSIflnk && rd_le32(oraw + ext2::kInoSize) <= 60u)) {
-                                fs.free_inode_blocks(oraw);
-                            }
-                            for (size_t z = 0; z < 128; ++z) oraw[z] = 0;
-                            fs.settle_released(fs.write_inode(rem_ino, oraw));
-                            fs.free_inode(rem_ino, odir);
+                            drop_inode(fs, rem_ino, oraw);
                             // Removing a directory drops its ".." link even for a same-parent rename.
                             if (odir) fs.adjust_parent_links(dp, -1);
                         }

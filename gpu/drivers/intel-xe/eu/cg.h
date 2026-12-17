@@ -47,10 +47,12 @@ struct Gen; // gen.h
 //    vertex shader. Entry k of CgOptions::streams writes binding table entry kBtStream + k, a typed buffer with the stride of
 //    the stream buffer as its pitch, the offset of the entry in its address and a format of as many components as are kept.
 //    Stream index 0 (3DSTATE_GS_SVB_INDEX) counts vertices in all of them and its maximum is the room for vertices.
-//  - CS: one MEDIA_OBJECT per thread, at most kMaxCsThreads6 in a workgroup. Its data follows the push constants: a GRF with the
-//    dwords of CsThread6, then the local ids. The shared memory of a workgroup is a part of the buffer at kBtShared, which no
-//    other running one uses. Vec4s from kCsSizes on of kDriverCb hold the dwords of storage buffers 0.., 0 for those not bound.
-//    A program with a barrier needs the barrier id in g0; the barrier may write any byte. No images.
+//  - CS: one MEDIA_OBJECT per thread, at most CgOptions::cs_threads in a workgroup. Its data follows the push constants: a GRF
+//    with the dwords of CsThread6, then the local ids. The shared memory of a workgroup is a part of the buffer at kBtShared,
+//    which no other running one uses. Vec4s from kCsSizes on of kDriverCb hold the dwords of storage buffers 0.., 0 for those
+//    not bound, which still need a surface of 16 bytes: reads of null surfaces never return. A program with a barrier needs the
+//    barrier id in g0; the barrier may write any byte. The slots of MEDIA_VFE_STATE's scratch space are not freed, it has to be
+//    off. Programs with Program::scratch use kCsScratchSlots parts by the number of the hardware thread. No images.
 inline constexpr uint16_t kDriverCb = 0xffff;
 inline constexpr uint32_t kSamplerStateBytes = 16;
 inline constexpr uint32_t kMaxAttrs = 32, kSwizAttrs = 16; // of a fragment shader, and those 3DSTATE_SBE_SWIZ covers
@@ -59,11 +61,12 @@ inline constexpr uint32_t kBtBuf = kBtCbuf + kMaxPullBufs, kMaxBufs = 32, kBtIma
 inline constexpr uint32_t kBtGather = kBtImage + kMaxImageUnits; // surfaces for gather4 of Program::gather_mask units
 inline constexpr uint32_t kBtEnd = 240;         // binding table indices from here on are reserved
 inline constexpr uint32_t kImageTexelBits = 27; // log2 of the elements of a typed buffer surface
-inline constexpr uint32_t kMaxCsThreads = 64, kMaxCsThreads6 = 48; // of a workgroup; on Gfx6
+inline constexpr uint32_t kMaxCsThreads = 64, kMaxCsThreads6 = 60; // of a workgroup; on Gfx6
+inline constexpr uint32_t kCsScratchSlots = 128;
 inline constexpr uint32_t kBtShared = kBtGather, kCsSizes = 1 + kMaxImageUnits; // CS on Gfx6
-enum CsThread6 : uint32_t { // dwords: written by barriers; group id x, y, z; start of the shared memory in dwords; channels in use
-    kCsBarrier = 0, kCsGroup = 1, kCsShared = 4, kCsLanes = 5,
-};
+// Dwords: written by barriers; group id x, y, z; start of the shared memory in dwords; channels in use; address of the scratch
+// memory, log2 of the bytes of a slot (10 to 21)
+enum CsThread6 : uint32_t { kCsBarrier = 0, kCsGroup = 1, kCsShared = 4, kCsLanes = 5, kCsScratch = 6, kCsScratchLog = 7 };
 inline constexpr uint32_t kBtStream = kBtCbuf + kMaxPullBufs, kMaxStreams = 128; // GS on Gfx6
 
 struct VueSlot {
@@ -118,6 +121,7 @@ struct CgOptions {
     uint32_t samples = 1;
     const float (*sample_pos)[2] = nullptr;
     bool per_sample = false;
+    uint32_t cs_threads = 0;      // CS: most threads of a workgroup, 0: those of the generation
     const ImageAccess* images = nullptr; // CS: per unit; native (before Gfx9: R32_UINT) at kBtImage + unit without it
 };
 

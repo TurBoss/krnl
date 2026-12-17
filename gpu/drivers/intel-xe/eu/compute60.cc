@@ -28,10 +28,11 @@ const char* Isel::cs6_start() {
 
 Opnd Isel::cs6_thread(uint32_t dw) const { return {scalar(grf(thread6, Type::kUD, dw * 4)), kNoV}; }
 
-// Threads start with all channels on: those behind the end of the workgroup skip the program
+// Threads start with 16 channels on: those behind the end of the workgroup skip the program. With 8 in use the others have to be
+// off as well, a loop that all 8 have left would go on for them.
 void Isel::cs6_lanes() {
     const uint32_t* s = m.local_size;
-    if (!(s[0] * s[1] * s[2] % simd)) return;
+    if (simd == 16 && !(s[0] * s[1] * s[2] % simd)) return;
     once(emit(Op::kMov, Opnd{flag(0), kNoV}, Opnd{scalar(grf(thread6, Type::kUW, kCsLanes * 4)), kNoV}));
     emit(Op::kIf, Opnd{null_reg(Type::kD), kNoV}).i.pred = kPredNormal;
     ++top_guards;
@@ -44,7 +45,7 @@ void Isel::fence6() {
     const Opnd msg = payload(1);
     msg_header(msg, scratch_hdr);
     const uint8_t bti = static_cast<uint8_t>(shared ? kBtShared : kBtBuf + m.sbufs[0].binding);
-    const Opnd r = send(hdc_oword_block(false, bti, 2, true, g), msg, 1, 1, true);
+    const Opnd r = send(hdc_oword_block(false, bti, 1, true, g), msg, 1, 1, true);
     width(code.back(), 8).i.nomask = true, code.back().order = kOrderWrite;
     once(emit(Op::kMov, Opnd{null_reg(), kNoV}, Opnd{scalar(r.r), r.v})).order = kOrderWrite; // waits for it
 }
@@ -138,6 +139,25 @@ void Isel::mem_atomic6(const S::Inst& x, Atomic op) {
         if (pred) got.i.pred = kPredNormal;
     }
     atomic_result(x, old);
+}
+
+// Each hardware thread has a slot: unit (sr0.0 bits 11:8) times 8 and its thread (bits 2:0)
+const char* cs6_scratch(Vec<Inst>& prog, uint32_t thread) {
+    Vec<Inst> all;
+    const auto put = [&](Op op, Reg dst, Reg a, Reg b) {
+        Inst i;
+        i.op = op, i.exec = 1, i.nomask = true, i.dst = dst, i.src[0] = a, i.src[1] = b;
+        all.push(i);
+    };
+    const auto at = [](uint32_t nr, uint32_t dw) { return scalar(grf(nr, Type::kUD, dw * 4)); };
+    const Reg tmp = at(thread, kCsBarrier), base = at(thread, kCsScratch), log = at(thread, kCsScratchLog);
+    const Reg size = at(0, 3), space = at(0, 5), id = scalar(arf(kArfState, Type::kUD));
+    put(Op::kShr, tmp, id, imm_ud(5)), put(Op::kAnd, tmp, tmp, imm_ud(0xf << 3));
+    put(Op::kShl, tmp, tmp, log), put(Op::kAdd, base, base, tmp);
+    put(Op::kAnd, tmp, id, imm_ud(7)), put(Op::kShl, tmp, tmp, log), put(Op::kAdd, base, base, tmp);
+    put(Op::kAnd, space, space, imm_ud(0x3ff)), put(Op::kOr, space, space, base);
+    put(Op::kAdd, size, size, log), put(Op::kAdd, size, size, imm_d(-10)); // 1 KB << code
+    return all.append(prog.data(), prog.size()) && !all.failed() ? (prog = static_cast<Vec<Inst>&&>(all), nullptr) : "out of memory";
 }
 
 } // namespace fb::xe::eu::cg

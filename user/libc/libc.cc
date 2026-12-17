@@ -1053,13 +1053,14 @@ int stat(const char* path, struct stat* st) {
     return stat_of(usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(path), static_cast<uint32_t>(strlen(path)), 0, 11), st);
 }
 
-int mkdir(const char* path, uint32_t /*mode*/) {
+int mkdir(const char* path, uint32_t mode) {
     if (!path) { errno = EINVAL; return -1; }
     abi::Sqe sq = usr::make_sqe(abi::OpCode::kMkdir, 0, reinterpret_cast<uintptr_t>(path),
                                 static_cast<uint32_t>(strlen(path)), 0, 12);
+    sq.op_flags = abi::kCreateMode | ((mode & abi::kCreateModeMask) << abi::kCreateModeShift);
     const int32_t r = ring_call_retry(libc_ring(), sq);
     if (r == 0) return 0;
-    errno = (r == abi::kErrAgain) ? EAGAIN : EIO;
+    errno = r == abi::kErrAgain ? EAGAIN : r == abi::kErrExists ? EEXIST : r == abi::kErrNoEnt ? ENOENT : r == abi::kErrNoMem ? ENOSPC : r == abi::kErrPerm ? EACCES : EIO;
     return -1;
 }
 

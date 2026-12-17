@@ -5,9 +5,8 @@
 // Field values follow Mesa crocus (crocus_state.c) and isl unless noted. All addresses are in the global GTT, whose entries
 // choose the caching: the memory object control fields stay 0.
 
-#include "drivers/intel-common/render_state.h"
+#include "render_cmd60.h"
 #include "render_gen.h"
-#include "gen60_genxml.h"
 #include "core/util/sw_fmt.h"
 
 namespace fb::gen6 {
@@ -60,11 +59,17 @@ void sync(Batch& b, PIPE_CONTROL pc) {
     flush(b, pc, b.alloc(8, 8, &q), true);
 }
 
-void end_of_pipe(Batch& b) {
+} // namespace
+
+void snb::end_of_pipe(Batch& b) {
     PIPE_CONTROL pc;
     pc.RenderTargetCacheFlushEnable = pc.DepthCacheFlushEnable = true;
     sync(b, pc);
 }
+
+namespace {
+
+using namespace snb;
 
 void store_count(Batch& b, uint32_t kind, uint64_t addr) {
     if (!addr) return;
@@ -85,8 +90,10 @@ void buffer_size(RENDER_SURFACE_STATE& r, uint32_t elements) {
     r.Width = n & 0x7f, r.Height = n >> 7 & 0x1fff, r.Depth = n >> 20 & 0x7f;
 }
 
+} // namespace
+
 // isl_surf_fill_state for the subset the driver uses. The shaders select the channels.
-void fill_surface(uint32_t* p, const HwSurf& h, bool rt) {
+void snb::fill_surface(uint32_t* p, const HwSurf& h, bool rt) {
     RENDER_SURFACE_STATE r;
     r.SurfaceType = h.type;
     if (h.type == kSurftypeNull) {
@@ -118,7 +125,7 @@ void fill_surface(uint32_t* p, const HwSurf& h, bool rt) {
 }
 
 // Pulled constants are fetched as vec4 elements (cg.h).
-void fill_raw(uint32_t* p, uint64_t addr, uint32_t bytes) {
+void snb::fill_raw(uint32_t* p, uint64_t addr, uint32_t bytes) {
     constexpr uint32_t kRgba32Float = 0, kVec4 = 16;
     RENDER_SURFACE_STATE r;
     r.SurfaceType = kSurftypeBuffer, r.SurfaceFormat = kRgba32Float, r.SurfaceBaseAddress = addr, r.SurfacePitch = kVec4 - 1;
@@ -127,7 +134,7 @@ void fill_raw(uint32_t* p, uint64_t addr, uint32_t bytes) {
 }
 
 // The colour in every encoding a texel may have (crocus_upload_border_color)
-uint32_t border_color(Batch& b, const P::Sampler& s, const HwSurf&) {
+uint32_t snb::border_color(Batch& b, const P::Sampler& s, const HwSurf&) {
     SAMPLER_BORDER_COLOR_STATE bc;
 #define CHANNEL(c, v)                                                                                 \
     bc.BorderColorFloat##c = v, bc.BorderColorFloat16##c = gpu::sw::f2h(v);                           \
@@ -142,7 +149,7 @@ uint32_t border_color(Batch& b, const P::Sampler& s, const HwSurf&) {
     return b.state_of(bc, 32);
 }
 
-void fill_sampler(uint32_t* p, const P::Sampler& s, const HwSurf& t, uint32_t border_off) {
+void snb::fill_sampler(uint32_t* p, const P::Sampler& s, const HwSurf& t, uint32_t border_off) {
     constexpr uint32_t kWrap = 0, kClamp = 2;
     constexpr float kMaxLod = 13.0f;
     auto x = sampler_state<SAMPLER_STATE>(s, t, border_off);
@@ -155,29 +162,8 @@ void fill_sampler(uint32_t* p, const P::Sampler& s, const HwSurf& t, uint32_t bo
     x.pack(p);
 }
 
-// For stage_surfaces()
-struct Hw {
-    static constexpr uint32_t kSurf = 32, kAddr = 4;
-    static constexpr auto surf = fill_surface;
-    static constexpr auto raw = fill_raw;
-    static constexpr auto sampler = fill_sampler;
-    static constexpr auto border = border_color;
-};
-
-uint32_t scratch_code(uint32_t bytes) { return static_cast<uint32_t>(__builtin_ctz(bytes)) - 10; } // 1 KiB << code
-
-uint32_t cull_mode(abi::PipeCull c) {
-    switch (c) {
-    case abi::PipeCull::kNone: return T3DSTATE_SF::CULLMODE_NONE;
-    case abi::PipeCull::kFront: return T3DSTATE_SF::CULLMODE_FRONT;
-    case abi::PipeCull::kBack: return T3DSTATE_SF::CULLMODE_BACK;
-    case abi::PipeCull::kFrontAndBack: return T3DSTATE_SF::CULLMODE_BOTH;
-    }
-    return T3DSTATE_SF::CULLMODE_NONE;
-}
-
 // Flush, then the state base addresses of the batch, then nothing cached from before is valid
-void emit_base(Batch& b) {
+void snb::emit_base(Batch& b) {
     constexpr uint32_t kTop = 0xfffff000;
     end_of_pipe(b);
     STATE_BASE_ADDRESS a;
@@ -191,6 +177,20 @@ void emit_base(Batch& b) {
     inv.InstructionCacheInvalidateEnable = inv.TextureCacheInvalidationEnable = true;
     inv.ConstantCacheInvalidationEnable = inv.StateCacheInvalidationEnable = inv.VFCacheInvalidationEnable = true;
     sync(b, inv);
+}
+
+namespace {
+
+uint32_t scratch_code(uint32_t bytes) { return static_cast<uint32_t>(__builtin_ctz(bytes)) - 10; } // 1 KiB << code
+
+uint32_t cull_mode(abi::PipeCull c) {
+    switch (c) {
+    case abi::PipeCull::kNone: return T3DSTATE_SF::CULLMODE_NONE;
+    case abi::PipeCull::kFront: return T3DSTATE_SF::CULLMODE_FRONT;
+    case abi::PipeCull::kBack: return T3DSTATE_SF::CULLMODE_BACK;
+    case abi::PipeCull::kFrontAndBack: return T3DSTATE_SF::CULLMODE_BOTH;
+    }
+    return T3DSTATE_SF::CULLMODE_NONE;
 }
 
 // What all draws of a batch share besides the targets

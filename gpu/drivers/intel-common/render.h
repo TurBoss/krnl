@@ -37,6 +37,8 @@ struct HwCaps {
     bool sample_shading = false; // eu::CgOptions::per_sample and what else programs take from single samples
     bool bptc = false;           // BC6H and BC7 textures
     bool multi_viewport = false; // several viewports, vertex shaders write the layer and viewport index
+    uint32_t cs_threads = eu::kMaxCsThreads; // most of a workgroup
+    bool cs_indirect = true;     // the GPU reads the counts of indirect dispatches
     bool gs_streams = false;     // geometry programs write stream output, vertices are URB entries of their own
 };
 const HwCaps& hw_caps(const Device& d); // of each driver
@@ -196,7 +198,7 @@ struct ComputeSetup {
     uint32_t groups[3] = {};
     uint64_t indirect = 0;         // GPU address of the counts when set
     uint32_t local_size[3] = {1, 1, 1}, shared_bytes = 0;
-    uint32_t driver[1 + eu::kMaxImageUnits][4] = {}; // eu::kDriverCb
+    uint32_t driver[eu::kCsSizes + eu::kMaxBufs / 4][4] = {}; // eu::kDriverCb: workgroup counts, images, sizes of storage buffers
     struct ImageSurf {
         uint32_t bti = 0;
         HwSurf surf; // format 0 with pitch 1: RAW buffer
@@ -252,7 +254,7 @@ struct UrbRows {
     bool holds(const UrbRows& r) const { return vs >= r.vs && gs >= r.gs; }
 };
 inline constexpr uint32_t kMaxGsRows = 512;
-enum ScratchStage : uint32_t { kScratchVs, kScratchFs, kScratchGs, kScratchCs, kScratchStages };
+enum ScratchStage : uint32_t { kScratchVs, kScratchFs, kScratchGs, kScratchCs, kScratchShared, kScratchStages }; // kScratchShared: Gfx6
 inline constexpr uint32_t kCsThreads = 112 * 6; // per dual subslice (Mesa intel_device_info.c)
 
 // Consecutive draws into the same targets share a batch that is submitted when anything else needs the engine.

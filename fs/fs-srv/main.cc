@@ -150,12 +150,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     char motd[128];
     size_t motd_len = 0;
-    char version[128];
-    size_t version_len = 0;
     char ls_buf[192];
     size_t ls_len = 0;
     for (size_t i = 0; i < sizeof(motd); ++i) motd[i] = 0;
-    for (size_t i = 0; i < sizeof(version); ++i) version[i] = 0;
     for (size_t i = 0; i < sizeof(ls_buf); ++i) ls_buf[i] = 0;
 
     // Scan multi-sector USTAR archive on /dev/blk0.
@@ -192,10 +189,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (read_blk_sector(ring, blk_fd, static_cast<uint32_t>(shm_id), sector + 1)) {
                 copy_line(motd, sizeof(motd), &motd_len, shm_buf, fsize);
             }
-        } else if (name_matches(entry_name, "etc/version") && fsize > 0) {
-            if (read_blk_sector(ring, blk_fd, static_cast<uint32_t>(shm_id), sector + 1)) {
-                copy_line(version, sizeof(version), &version_len, shm_buf, fsize);
-            }
         }
         sector += 1 + data_sectors;
     }
@@ -206,21 +199,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         for (size_t i = 0; i < motd_len; ++i) motd[i] = kDefault[i];
         motd[motd_len] = '\0';
     }
-    if (version_len == 0) {
-        static constexpr char kDefVer[] = "krnl-fallback";
-        version_len = sizeof(kDefVer) - 1;
-        for (size_t i = 0; i < version_len; ++i) version[i] = kDefVer[i];
-        version[version_len] = '\0';
-    }
     if (ls_len == 0) {
-        static constexpr char kDefLs[] = "etc/motd etc/version (fallback)";
+        static constexpr char kDefLs[] = "etc/motd (fallback)";
         ls_len = sizeof(kDefLs) - 1;
         for (size_t i = 0; i < ls_len; ++i) ls_buf[i] = kDefLs[i];
         ls_buf[ls_len] = '\0';
     }
 
     static constexpr char kMotdPath[]    = "/etc/motd";
-    static constexpr char kVerPath[]     = "/etc/version";
     static constexpr char kLsPath[]      = "/fs/ls";
     static constexpr char kCachePath[]   = "/fs/cache";
     static constexpr char kStatfsPath[]  = "/fs/statfs";
@@ -230,9 +216,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     const int32_t ep_motd   = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                                  reinterpret_cast<uintptr_t>(kMotdPath),
                                                                  sizeof(kMotdPath) - 1, 0, 102));
-    const int32_t ep_ver    = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
-                                                                 reinterpret_cast<uintptr_t>(kVerPath),
-                                                                 sizeof(kVerPath) - 1, 0, 103));
     const int32_t ep_ls     = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                                  reinterpret_cast<uintptr_t>(kLsPath),
                                                                  sizeof(kLsPath) - 1, 0, 104));
@@ -278,6 +261,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     constexpr size_t kIndirectEntries = 256; // 128 KiB single-indirect (256 x uint16_t)
     constexpr size_t kMaxFileBlocks = kDirectBlocks + kIndirectEntries;
 
+    constexpr uint8_t kNamed = 1;
+    constexpr uint8_t kUnnamed = 2; // deleted, but open
     struct KpfsInode {
         char     name[32];
         uint32_t size;
@@ -288,7 +273,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         uint16_t uid;                    // Owner UID
         uint16_t gid;                    // Owner GID
         uint8_t  kind;                   // 1 = file, 2 = directory
-        uint8_t  used;
+        uint8_t  used;                   // 0 = free, kNamed or kUnnamed
         uint8_t  pad[8];
     };
     static_assert(sizeof(KpfsInode) == 64, "KpfsInode must be 64 bytes (8 per sector)");
@@ -415,7 +400,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     auto find_inode = [&](const char* name) -> int32_t {
         for (size_t i = 0; i < kMaxInodes; ++i) {
-            if (inodes[i].used && name_matches(inodes[i].name, name)) {
+            if (inodes[i].used == kNamed && name_matches(inodes[i].name, name)) {
                 return static_cast<int32_t>(i);
             }
         }
@@ -453,7 +438,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     auto has_children = [&](const char* dir) {
         for (const auto& in : inodes) {
-            if (in.used && is_descendant(in.name, dir)) return true;
+            if (in.used == kNamed && is_descendant(in.name, dir)) return true;
         }
         return false;
     };
@@ -470,7 +455,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (is_descendant(dst, src) || has_children(dst)) return false;
         const size_t slen = usr::cstr_len(src);
         for (const auto& in : inodes) {
-            if (in.used && is_descendant(in.name, src) &&
+            if (in.used == kNamed && is_descendant(in.name, src) &&
                 dlen + usr::cstr_len(in.name + slen) >= sizeof(in.name)) return false;
         }
         return true;
@@ -513,6 +498,42 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         }
         in.size = 0;
     };
+
+    auto is_open = [&](size_t ino) {
+        for (size_t i = 0; i < fids.size(); ++i)
+            if (fids[i].used && fids[i].inode_idx == ino) return true;
+        return false;
+    };
+
+    // A file without a name is free when nobody has it open. The caller writes the super block.
+    auto drop_inode = [&](size_t ino) {
+        auto& in = inodes[ino];
+        in.name[0] = '\0';
+        in.used = kUnnamed;
+        if (!is_open(ino)) {
+            truncate_inode(in);
+            in.used = 0;
+            in.kind = 0;
+        }
+        locks[ino] = InodeLock{};
+        flush_inode(ino);
+    };
+
+    auto close_file = [&](uint32_t fid) {
+        if (!fids.open(fid)) return;
+        const uint32_t ino = fids[fid - 1u].inode_idx;
+        fids.close(fid);
+        if (ino >= kMaxInodes || inodes[ino].used != kUnnamed || is_open(ino)) return;
+        drop_inode(ino);
+        flush_super();
+    };
+
+    // Their last close never came.
+    for (size_t i = 0; i < kMaxInodes; ++i) {
+        if (inodes[i].used != kUnnamed) continue;
+        drop_inode(i);
+        flush_super();
+    }
 
     auto get_file_sector = [&](uint32_t ino, size_t blk, bool alloc, bool* allocated_new) -> uint16_t {
         *allocated_new = false;
@@ -752,12 +773,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     } else if (inodes[ino].kind == 2 && has_children(inodes[ino].name)) {
                         reply_code = abi::kErrInval;
                     } else {
-                        truncate_inode(inodes[ino]);
-                        inodes[ino].used = 0;
-                        inodes[ino].kind = 0;
-                        inodes[ino].name[0] = '\0';
-                        locks[ino] = InodeLock{};
-                        flush_inode(static_cast<size_t>(ino));
+                        drop_inode(static_cast<size_t>(ino));
                         flush_super();
                         reply_code = abi::kErrOk;
                     }
@@ -775,20 +791,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     } else if (old_dst != ino && !can_rename(ino, dst, old_dst)) {
                         reply_code = abi::kErrInval;
                     } else {
-                        if (old_dst >= 0 && old_dst != ino) {
-                            truncate_inode(inodes[old_dst]);
-                            inodes[old_dst].used = 0;
-                            inodes[old_dst].kind = 0;
-                            inodes[old_dst].name[0] = '\0';
-                            locks[old_dst] = InodeLock{};
-                        }
+                        if (old_dst >= 0 && old_dst != ino) drop_inode(static_cast<size_t>(old_dst));
                         // Rewrite the subtree in place and flush each affected sector once.
                         bool dirty[kInodeSectors]{};
-                        if (old_dst >= 0) dirty[old_dst / kInodesPerSector] = true;
                         const bool dir = inodes[ino].kind == 2;
                         for (size_t i = 0; i < kMaxInodes; ++i) {
                             auto& in = inodes[i];
-                            if (!in.used) continue;
+                            if (in.used != kNamed) continue;
                             const bool child = i != static_cast<size_t>(ino);
                             if (child && (!dir || !is_descendant(in.name, src))) continue;
                             char name[sizeof(in.name)];
@@ -810,7 +819,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                : !fids[msg.fid - 1].writable ? abi::kErrPerm
                                : resize_file(fids[msg.fid - 1].inode_idx, msg.file_offset);
                 } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) {
-                    fids.close(msg.fid);
+                    close_file(msg.fid);
                 } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
                     if (fids.open(msg.fid)) {
                         const uint32_t ino = fids[msg.fid - 1].inode_idx;
@@ -879,7 +888,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             size_t pfx_len = 0;
                             while (dir_pfx[pfx_len] != '\0') ++pfx_len;
                             for (size_t i = 0; i < kMaxInodes; ++i) {
-                                if (!inodes[i].used) continue;
+                                if (inodes[i].used != kNamed || (ino != 0xFFFFFFFFu && inodes[ino].used != kNamed)) continue;
                                 const char* entry = inodes[i].name;
                                 if (pfx_len != 0) {
                                     size_t k = 0;
@@ -948,10 +957,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             char cache_buf[80];
             const char* src = motd;
             size_t src_len = motd_len;
-            if (static_cast<int32_t>(msg.reserved) == ep_ver) {
-                src = version;
-                src_len = version_len;
-            } else if (static_cast<int32_t>(msg.reserved) == ep_ls) {
+            if (static_cast<int32_t>(msg.reserved) == ep_ls) {
                 src = ls_buf;
                 src_len = ls_len;
             } else if (static_cast<int32_t>(msg.reserved) == ep_cache) {
@@ -1121,9 +1127,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         } else if (has_children(inodes[ino].name)) {
                             ctl_resp_len = usr::append_str(ctl_resp, 0, "ENOTEMPTY");
                         } else {
-                            inodes[ino].used = 0;
-                            locks[ino] = InodeLock{};
-                            flush_inode(static_cast<size_t>(ino));
+                            drop_inode(static_cast<size_t>(ino));
                             flush_super();
                             ctl_resp_len = usr::append_str(ctl_resp, 0, "ok");
                         }
@@ -1202,7 +1206,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 static char lsl_buf[384];
                 size_t p = 0;
                 for (size_t i = 0; i < kMaxInodes && p + 40 < sizeof(lsl_buf); ++i) {
-                    if (!inodes[i].used) continue;
+                    if (inodes[i].used != kNamed) continue;
                     const auto& in = inodes[i];
                     if (p > 0) lsl_buf[p++] = ' ';
                     lsl_buf[p++] = (in.kind == 2) ? 'd' : (in.kind == 3 ? 'l' : '-');

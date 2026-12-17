@@ -392,6 +392,37 @@ hal::PhysAddr Pmm::alloc_contiguous_below(size_t num_pages, hal::PhysAddr max_pa
     return pa;
 }
 
+size_t Pmm::find_page_below(hal::PhysAddr max_pa, size_t from) const {
+    for (size_t i = 0; i < segment_count_ && segments_[i].base < max_pa; ++i) {
+        const Segment& s = segments_[i];
+        const size_t below = static_cast<size_t>((max_pa - s.base) >> kPageShift);
+        const size_t end = s.first + (below < s.pages ? below : s.pages);
+        for (size_t idx = from > s.first ? from : s.first; idx < end;) {
+            const uint32_t w = bitmap_[idx / 32u] >> (idx % 32u);
+            if (w & 1u) return idx;
+            idx += w ? static_cast<size_t>(__builtin_ctz(w)) : 32u - idx % 32u;
+        }
+    }
+    return kNone;
+}
+
+hal::PhysAddr Pmm::alloc_page_below(hal::PhysAddr max_pa, size_t& from) {
+    if (!bitmap_) return 0;
+    for (size_t pass = 0; pass < 2; ++pass) {
+        lock();
+        const size_t idx = find_page_below(max_pa, from);
+        if (idx != kNone) take_run(idx, 1);
+        unlock();
+        if (idx != kNone) {
+            from = idx + 1u;
+            return addr_of(idx);
+        }
+        from = 0;
+        if (pass == 0) drain_per_cpu_caches();
+    }
+    return 0;
+}
+
 void Pmm::free_contiguous(hal::PhysAddr pa, size_t num_pages) {
     for (size_t i = 0; i < num_pages; ++i) {
         free_page(pa + static_cast<hal::PhysAddr>(i) * kPageSize);
