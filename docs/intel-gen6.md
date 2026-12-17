@@ -440,8 +440,14 @@ were compiled and validated only.
 Instructions of one operation for 8 doubles, operands packed: 1 for addition, multiplication, minimum and maximum, 2 for MAD,
 comparisons and conversions, 14 to 36 for the kinds of rounding, 40 for `kDRsq`, 42 for `kDSqrt`, 50 for `kDRcp`, 72 for `kDDiv`.
 
-Denormal doubles: only 3DSTATE_PS has a bit for them, other stages would have to write cr0. The IR leaves the choice open, so
-the compiler sets nothing.
+Denormal doubles follow bit 6 of cr0.0, which thread dispatch sets (Haswell PRM, 3D-Media-GPGPU Engine, "Control Register"):
+
+- Pixel shaders: bit 26 of 3DSTATE_PS DW 2, Denormal Mode. The field is in no other command or structure of the PRM: bits 15:14
+  beside the floating point mode are reserved in 3DSTATE_VS, HS and GS, and INTERFACE_DESCRIPTOR_DATA has a rounding mode only.
+- All other stages, compute included, have to set the bit themselves, with the thread control of the instruction at switch.
+- Floats always flush denormals in arithmetic. Conversions and raw moves keep those of either type in any mode.
+
+The IR leaves the choice open, so driver and compiler set nothing.
 
 ## Native layouts of Haswell
 
