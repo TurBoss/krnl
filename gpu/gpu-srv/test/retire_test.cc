@@ -155,6 +155,22 @@ void refusal() {
     c.leave();
 }
 
+// A draw that pipe_draw_supported accepted comes marked, so the driver need not check it again
+void marked() {
+    Client c(15);
+    static int seen; // 0: no draw, 1: unmarked, 2: marked
+    const fb::FbDev card = g_card;
+    g_card.pipe_draw = [](fb::FbDev*, gpu::pipe::State&, const gpu::pipe::Draw& d) { return seen = 1 + d.supported, true; };
+    g_card.pipe_draw_supported = [](fb::FbDev*, const gpu::pipe::State&, const gpu::pipe::Draw&) { return true; };
+    check(c.shader(1) && c.shader(2, 1) && c.submit({1, 2}, GpuCmdOp::kPipeBindShaders), "shaders");
+    const std::vector<uint32_t> draw{static_cast<uint32_t>(abi::PipePrim::kTriangles), 0, 3, 1, 0};
+    check(c.submit(draw, GpuCmdOp::kPipeDraw) && seen == 2, "accepted by pipe_draw_supported: marked");
+    g_card.pipe_draw_supported = nullptr, seen = 0;
+    check(c.submit(draw, GpuCmdOp::kPipeDraw) && seen == 1, "without it: not marked");
+    g_card.pipe_draw = card.pipe_draw, g_card.pipe_draw_supported = card.pipe_draw_supported;
+    c.leave();
+}
+
 } // namespace
 
 fb::FbDev* fb::probe_fb(abi::IoRing&) {
@@ -179,6 +195,7 @@ int main() {
     memory();
     without_fences();
     refusal();
+    marked();
     printf("retire_test: %d checks, %d failed\n", g_checks, g_failed);
     fflush(stdout);
     _Exit(g_failed != 0);
