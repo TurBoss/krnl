@@ -1428,7 +1428,7 @@ uint32_t Parser::primary() {
             return err_node(t);
         }
         if (sh.syms[e->id].bi == Bi::kInstanceId && !ext[kExtInstanced] && !ext[kExtGpuShader4]) {
-            error(t, "gl_InstanceID requires '#extension GL_ARB_draw_instanced'");
+            error(t, "gl_InstanceID requires '#extension GL_ARB_draw_instanced' or 'GL_EXT_draw_instanced'");
             return err_node(t);
         }
         if (sh.syms[e->id].bi == Bi::kDrawParam && !ext[kExtDrawParams] && str_ends(sh.names.str(t.val), "ARB")) {

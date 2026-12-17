@@ -706,6 +706,7 @@ constexpr BiVar kBiVars[] = {
     {"gl_MultiTexCoord6", Bi::kAttrib, bVs, 14, true},
     {"gl_MultiTexCoord7", Bi::kAttrib, bVs, 15, true},
     {"gl_InstanceIDARB", Bi::kInstanceId, bVs, 0, true},
+    {"gl_InstanceIDEXT", Bi::kInstanceId, bVs, 0, true}, // GL_EXT_draw_instanced
     {"gl_InstanceID", Bi::kInstanceId, bVs, 0, true}, // ARB_draw_instanced allows both names
     {"gl_VertexID", Bi::kVertexId, bVs, 0, true},
     {"gl_BaseVertexARB", Bi::kDrawParam, bVs, 0, true},
@@ -930,7 +931,7 @@ void prelude_text(const Shader& sh, bool gpu_shader4, Str& s) {
         line(s, "const mediump int gl_MaxDrawBuffers = ", o.max_draw_buffers);
         s << "struct gl_DepthRangeParameters { highp float near; highp float far; highp float diff; };\n"
              "uniform gl_DepthRangeParameters gl_DepthRange;\n";
-        if (vs) s << "highp vec4 gl_Position;\nmediump float gl_PointSize;\n";
+        if (vs) s << "highp vec4 gl_Position;\nmediump float gl_PointSize;\n" << (o.instancing ? "highp int gl_InstanceIDEXT;\n" : "");
         else
             s << "mediump vec4 gl_FragCoord;\nbool gl_FrontFacing;\nmediump vec4 gl_FragColor;\n"
                  "mediump vec4 gl_FragData[gl_MaxDrawBuffers];\nmediump vec2 gl_PointCoord;\n";
@@ -1061,7 +1062,7 @@ void prelude_text(const Shader& sh, bool gpu_shader4, Str& s) {
             s << "vec4 gl_ClipVertex;\nvarying vec4 gl_FrontColor;\nvarying vec4 gl_BackColor;\nvarying vec4 gl_FrontSecondaryColor;\n"
                  "varying vec4 gl_BackSecondaryColor;\nvarying vec4 gl_TexCoord[];\nvarying float gl_FogFragCoord;\n";
         }
-        s << "int gl_InstanceIDARB;\nint gl_InstanceID;\nvec4 gl_Position;\nfloat gl_PointSize;\n";
+        s << "int gl_InstanceIDARB;\nint gl_InstanceIDEXT;\nint gl_InstanceID;\nvec4 gl_Position;\nfloat gl_PointSize;\n";
         if (o.draw_parameters && sh.v140()) s << "uniform int gl_BaseVertexARB, gl_BaseInstanceARB, gl_DrawIDARB;\n";
         if (o.draw_parameters && sh.version >= 460) s << "uniform int gl_BaseVertex, gl_BaseInstance, gl_DrawID;\n";
         if (v13 && o.vertex_layer) s << (o.max_viewports ? "int gl_Layer;\nint gl_ViewportIndex;\n" : "int gl_Layer;\n");

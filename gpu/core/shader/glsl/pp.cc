@@ -1175,7 +1175,9 @@ void Pp::do_extension(const Token* t, size_t n) {
         return;
     }
     const uint32_t id = ext_id(nm);
-    if (id == kNone || unsupported(id)) {
+    // GLSL ES takes the EXT name only (the ARB one is no ES extension)
+    const bool es_instanced = (sh.es || sh.es3) && id == kExtInstanced && sh.opt.instancing && str_eq(nm, "GL_EXT_draw_instanced");
+    if (id == kNone || (unsupported(id) && !es_instanced)) {
         Str s;
         s << "extension '" << nm << "' is not supported";
         if (req) error(t[0], s.c_str());
@@ -1373,15 +1375,17 @@ bool Pp::run(Vec<Token>& out) {
     predefine("__VERSION__", sh.es3 ? sh.es3 : sh.version);
     if (sh.es3) {
         predefine("GL_ES", 1), predefine("GL_FRAGMENT_PRECISION_HIGH", 1);
+        if (sh.opt.instancing) predefine("GL_EXT_draw_instanced", 1);
     } else if (sh.es) {
         predefine("GL_ES", 1);
         if (sh.stage == Stage::kFragment) predefine("GL_FRAGMENT_PRECISION_HIGH", 1);
         predefine("GL_OES_standard_derivatives", 1);
+        if (sh.opt.instancing) predefine("GL_EXT_draw_instanced", 1);
     } else {
         predefine("GL_ARB_texture_rectangle", 1);
         if (ctx_compat && sh.opt.max_version >= 140) predefine("GL_ARB_compatibility", 1);
         predefine("GL_ARB_draw_buffers", 1);
-        if (sh.opt.instancing) predefine("GL_ARB_draw_instanced", 1);
+        if (sh.opt.instancing) predefine("GL_ARB_draw_instanced", 1), predefine("GL_EXT_draw_instanced", 1);
         if (sh.opt.texture_array) predefine("GL_EXT_texture_array", 1);
         if (sh.opt.texture_ms) predefine("GL_ARB_texture_multisample", 1);
         if (sh.opt.uniform_blocks) predefine("GL_ARB_uniform_buffer_object", 1);
@@ -1440,6 +1444,8 @@ bool Pp::run(Vec<Token>& out) {
 uint32_t ext_id(const char* name) {
     for (uint32_t i = 0; i < kNumExt; ++i)
         if (str_eq(name, kExtNames[i])) return i;
+    // other names of the same shading language extension
+    if (str_eq(name, "GL_EXT_draw_instanced")) return kExtInstanced;
     return kNone;
 }
 
