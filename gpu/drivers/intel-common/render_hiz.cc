@@ -118,11 +118,11 @@ bool hiz_access(Device& d, const P::Texture& t, uint32_t level, uint32_t levels,
     return true;
 }
 
-bool hiz_draw(Device& d, const P::Surface& zs, HwSurf& depth) {
+bool hiz_draw(Device& d, const P::Surface& zs, HwSurf& depth, bool allowed) {
     const P::Texture t = native_texture(zs);
     if (!(zs.samples > 1 ? ms_target(d, zs, ShadowKind::kDepth, depth) : native_surface(d, zs, ShadowKind::kDepth, depth))) return false;
     HwSurf s = depth;
-    HizImage* h = in_use(d, zs) && native_hiz(d, t, zs.level, s) ? take(d, t) : nullptr;
+    HizImage* h = allowed && in_use(d, zs) && native_hiz(d, t, zs.level, s) ? take(d, t) : nullptr;
     if (!h || !inside(*h, zs)) return hiz_access(d, t, zs.level, 1, zs.layer, zs.layers, true, false);
     if (!run(d, *h, {zs.level}, {zs.layer, zs.layers}, HizOp::kAmbiguate, [](HizState x) { return x == HizState::kInvalid; }))
         return no(d, "hierarchical depth");

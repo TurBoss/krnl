@@ -621,6 +621,14 @@ bool setup_tess(Device& d, const P::State& st, DrawSetup& s, TessBind& bind, con
     return setup_stage(d, st, P::kStageTcs, *s.tcs, st.tcs_ir, bind.tcs) && setup_stage(d, st, P::kStageTes, *s.tes, &ir, bind.tes);
 }
 
+bool draws_lines(const P::State& st, const P::Draw& dr, const DrawSetup& s) {
+    if (s.gs ? s.gs_out == S::GsPrim::kLines : s.tes && !s.point_mode && s.domain == S::Domain::kIsolines) return true;
+    if (st.rs.poly_front == abi::PipePolyMode::kLine || st.rs.poly_back == abi::PipePolyMode::kLine) return true;
+    using Prim = abi::PipePrim;
+    return !s.gs && !s.tes && (dr.prim == Prim::kLines || dr.prim == Prim::kLineStrip || dr.prim == Prim::kLineLoop ||
+                               dr.prim == Prim::kLinesAdj || dr.prim == Prim::kLineStripAdj);
+}
+
 // The colour targets are the same level as depth, in textures of the same size
 bool same_level(const P::State& st) {
     const P::Surface& z = st.zs;
@@ -695,19 +703,23 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageB
         sized = true;
     }
     for (uint32_t k = 0; k < 4; ++k) s.blend_color[k] = st.blend_color[k];
+    s.rs = st.rs;
+    if (has_int || (!hw_caps(d).smooth_hiz && !draws_lines(st, dr, s))) // not allowed by the hardware, costs hierarchical depth
+        s.rs.flags &= ~abi::kPipeRsLineSmooth;
     if (st.zs.valid()) {
         const P::DepthStencil& ds = st.ds;
         s.has_depth = ds.depth_test || ds.depth_write;
         s.has_stencil = ds.stencil && has_stencil(st.zs);
         const bool writes = ds.front.writemask || ds.back.writemask, one = s.has_stencil && zs_combined(d, st.zs);
-        const bool tied = s.has_stencil && zs_tied(d, st.zs);
+        const bool tied = s.has_stencil && zs_tied(d, st.zs), smooth = !hw_caps(d).smooth_hiz && s.rs.flags & abi::kPipeRsLineSmooth;
         if (one || tied) s.has_depth = true;
-        if (one) s.has_stencil = false; // in the same buffer
+        if (tied && smooth && !(s.loan = zs_borrow(d, st.zs, s.depth))) return no(d, "stencil of antialiased lines");
+        if (one || s.loan) s.has_stencil = false; // in the same buffer
         const bool own = is_native(st.zs) || st.zs.samples > 1;
-        if (s.has_depth && !(own ? hiz_draw(d, st.zs, s.depth)
-                                 : zs_target(d, st.zs, ShadowKind::kDepth, ds.depth_write || (one && writes), false, s.depth)))
+        if (s.has_depth && !s.loan && !(own ? hiz_draw(d, st.zs, s.depth, !smooth)
+                                            : zs_target(d, st.zs, ShadowKind::kDepth, ds.depth_write || (one && writes), false, s.depth)))
             return no(d, "depth target shadow");
-        if (tied && !s.depth.hiz.bound()) return no(d, "stencil without hierarchical depth");
+        if (tied && !s.loan && !s.depth.hiz.bound()) return no(d, "stencil without hierarchical depth");
         if (s.has_stencil && !zs_target(d, st.zs, ShadowKind::kStencil, writes, false, s.stencil))
             return no(d, "stencil target shadow");
         if (s.has_depth && s.depth.lod && !hw_caps(d).level_targets && !lower_depth(d, st, s)) return no(d, "depth of a lower level");
@@ -717,8 +729,7 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageB
     } else if (!sized) { // no target: the viewport and the scissor alone limit the draw
         s.fb_width = s.fb_height = hw_caps(d).max_dim, s.layers = hw_caps(d).max_layers;
     }
-    s.ds = st.ds, s.rs = st.rs, s.views = st.views;
-    if (has_int) s.rs.flags &= ~abi::kPipeRsLineSmooth; // not allowed by the hardware
+    s.ds = st.ds, s.views = st.views;
     for (uint32_t i = 0; i < s.views; ++i) s.view[i] = P::view(st, i);
     if (!setup_stage(d, st, 0, *s.vs, st.vs_ir, s.stage[0]) || !setup_stage(d, st, 1, *s.fs, st.fs_ir, s.stage[1])) return false;
     for (uint32_t i = 0; i < P::kMaxVertexBuffers; ++i) {
@@ -790,6 +801,7 @@ struct BatchMark {
 // A draw without depth or stencil tests leaves the buffers of the draws before it bound, if they cover its targets.
 void keep_zs(const OpenDraws& o, DrawSetup& s, const HwCaps& hw) {
     if (!o.open || o.samples != s.samples || (o.has_depth && (o.depth.lod || o.depth.depth > 1) && !hw.level_targets)) return;
+    if (o.has_depth && o.depth.hiz.bound() && !hw.smooth_hiz && s.rs.flags & abi::kPipeRsLineSmooth) return;
     auto covers = [&](const HwSurf& z) { return z.level_w() >= s.fb_width && z.level_h() >= s.fb_height && z.depth >= s.layers; };
     if (!s.has_depth && o.has_depth && covers(o.depth)) {
         s.has_depth = true, s.depth = o.depth, s.ds.depth_test = s.ds.depth_write = false;

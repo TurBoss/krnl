@@ -28,6 +28,7 @@ struct HwCaps {
     bool any_restart = true;     // any restart index with all primitives, otherwise all ones with lists and strips
     bool zs_combined = false;    // depth and stencil are one buffer
     bool zs_apart = false;       // but not in native textures where hierarchical depth always works, see zs_combined()
+    bool smooth_hiz = true;      // hierarchical depth works for antialiased lines
     bool logic_int = true;       // logic operations also on targets that are not UNORM
     bool gather = true;          // gather4 of any channel and format
     bool ms_blocks = false;      // colour samples are interleaved like those of depth, 64 bits a sample at most
@@ -557,7 +558,8 @@ bool native_move(Device& d, const gpu::pipe::Surface& dst, const gpu::pipe::Rect
 void hiz_free(Device& d, const gpu::pipe::Mem& m);
 // Before anything but a depth test reads or writes these images as they are in memory. whole: all texels are written.
 bool hiz_access(Device& d, const gpu::pipe::Texture& t, uint32_t level, uint32_t levels, uint32_t layer, uint32_t layers, bool write, bool whole);
-bool hiz_draw(Device& d, const gpu::pipe::Surface& zs, HwSurf& depth);  // before depth tests: zs, with depth.hiz if it can be used
+// Before depth tests: zs, with depth.hiz if it can be used. allowed: by the draw
+bool hiz_draw(Device& d, const gpu::pipe::Surface& zs, HwSurf& depth, bool allowed = true);
 void hiz_wrote(Device& d, const gpu::pipe::Surface& zs);                // after a draw with depth.hiz that writes depth
 bool hiz_clear(Device& d, const gpu::pipe::Surface& zs, float z, const uint8_t* stencil); // the whole image; false: not this way
 bool render_set(Device& d, const char* key, size_t len, uint32_t value); // FbDev::hw_set
