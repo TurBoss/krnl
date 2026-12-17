@@ -1707,7 +1707,13 @@ bool hw_sync_read(FbDev* self, uint64_t vram_off, uint32_t x, uint32_t y, uint32
     if (!to_vram(d, vram_off, 1, key)) return false;
     for (size_t i = 0; i < a.cs.size(); ++i) {
         CSurf& c = a.cs[i];
-        if (!c.active || c.key != key) continue;
+        if (!c.active) continue;
+        // layered copies are keyed at layer 0: a later layer goes back whole
+        if (c.layers > 1 && key > c.key && key < c.key + csurf_span(c)) {
+            if (!resolve_one(d, c)) return false;
+            continue;
+        }
+        if (c.key != key) continue;
         if (x >= c.w || y >= c.h) break;
         const uint32_t rw = w < c.w - x ? w : c.w - x, rh = h < c.h - y ? h : c.h - y;
         if ((rw == c.w && rh == c.h) || !pitch_aligned(c) || c.b128) { // unaligned pitch surfaces copy row by row
@@ -1722,7 +1728,8 @@ bool hw_sync_read(FbDev* self, uint64_t vram_off, uint32_t x, uint32_t y, uint32
         break;
     }
     for (size_t i = 0; i < a.zs.size(); ++i)
-        if (a.zs[i].active && a.zs[i].key == key && !zeta_resolve_one(d, a.zs[i])) return false;
+        if (a.zs[i].active && key >= a.zs[i].key && key < a.zs[i].key + zeta_span(a.zs[i]) && !zeta_resolve_one(d, a.zs[i]))
+            return false;
     // Also covers engines still writing the pitch surface directly: the fence passes before PGRAPH finishes
     return fence_wait(d, fence_emit(d)) && d.mmio.wait(2000 * kMsec, [&] { return gr_idle(d); });
 }
@@ -1894,12 +1901,15 @@ bool hw_read_rect(FbDev* self, uint64_t vram_off, uint32_t level_off, uint32_t p
     batch_flush(d);
     Surf2d src{kVmBase + key, pitch, pitch / 4, y + h, false};
     for (size_t i = 0; i < a.cs.size(); ++i)
-        if (a.cs[i].active && a.cs[i].key == key) {
+        if (a.cs[i].active && a.cs[i].layers > 1 && key > a.cs[i].key && key < a.cs[i].key + csurf_span(a.cs[i])) {
+            if (!resolve_one(d, a.cs[i])) return false; // a later layer of a layered copy
+        } else if (a.cs[i].active && a.cs[i].key == key) {
             if (a.cs[i].pitch != pitch || a.cs[i].b128 || x + w > a.cs[i].w || y + h > a.cs[i].h) return false;
             src = block_of(a.cs[i]);
         }
     for (size_t i = 0; i < a.zs.size(); ++i)
-        if (a.zs[i].active && a.zs[i].key == key && !zeta_resolve_one(d, a.zs[i])) return false;
+        if (a.zs[i].active && key >= a.zs[i].key && key < a.zs[i].key + zeta_span(a.zs[i]) && !zeta_resolve_one(d, a.zs[i]))
+            return false;
     if (!src.block && ((src.pitch & 63) || (key & 0xff) || x + w > pitch / 4)) return false;
     const uint32_t rows = st.bytes / sp;
     for (uint32_t r = 0; r < h; r += rows) {

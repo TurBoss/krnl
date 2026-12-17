@@ -2377,7 +2377,8 @@ View blit_view(Device& d, const P::Surface& s, const P::Rect& r, uint32_t fmt, S
     if (!in_fb(d, s.mem.vram, s.mem.size) || !bytes || !s.pitch || s.pitch / bytes < s.width || s.width > kMaxDim ||
         s.height > kMaxDim || uint64_t{s.pitch} * s.height > s.mem.size)
         return View::kFail;
-    if (cs) resolve(d, key, uint64_t{s.pitch} * s.height), cs = nullptr;
+    // also a layered copy that holds this layer past its base
+    resolve(d, key, uint64_t{s.pitch} * s.height), cs = nullptr;
     v = {kVmBase + key, s.pitch, s.width, s.height, false, fmt};
     return (s.pitch & 63) || (key & 0xff) ? View::kStaged : View::kDirect;
 }
