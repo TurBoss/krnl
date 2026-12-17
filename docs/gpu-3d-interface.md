@@ -222,14 +222,15 @@ fence or glFinish.
 
 ### Versions
 
-libGL reports the highest version whose features and limits the device has, up to 4.5. 4.6 needs ARB_gl_spirv and
-ARB_spirv_extensions, which are missing. Both lists stand in `gpu/gl/gl_ext.cc`: `kParts` names the extensions that each
-specification lists as new, with the conditions of the extension table, and `kLimits` the least values of its tables of
-limits, which are read through `glGetIntegerv`. `GL_VERSION`, the numbers, the list of GLSL versions, the `#version` that
-compiles and the choice of a context all follow from it.
+libGL reports the highest version whose features and limits the device has, up to 4.6. Both lists stand in
+`gpu/gl/gl_ext.cc`: `kParts` names the extensions that each specification lists as new, with the conditions of the
+extension table, and `kLimits` the least values of its tables of limits, which are read through
+`glGetIntegerv`. `GL_VERSION`, the numbers, the list of GLSL versions, the `#version` that compiles and the choice of a
+context all follow from it.
 
-The software pipe, intel-xe and Haswell (intel-gen6) reach 4.5. The others stay at 3.3 until they have all that 4.0 asks for,
-doubles among it. One limit of 3.2 counts from 4.0 on only: the G80 has fewer than 128 components of fragment inputs and
+intel-xe reaches 4.6. 4.5 is the version of Haswell (intel-gen6), whose driver has no pipeline statistics, and of the software
+pipe, which does not filter anisotropically. The others stay at 3.3 until they have all that 4.0 asks for, doubles among it.
+One limit of 3.2 counts from 4.0 on only: the G80 has fewer than 128 components of fragment inputs and
 everything else of 3.3.
 
 `glContextAttribs()` and GLUT ask for a version by the rules of GLX_ARB_create_context:
@@ -259,6 +260,21 @@ section 4.7.1, which are those of Vulkan for single precision:
 
 So the manual of DG1 promises less than the table for `inversesqrt` and for `log2` outside [0.5, 2]. That is a bound:
 a DG1 measured with `glsuite --precision` stays within the table (docs/intel-xe.md). The manuals at hand give no limits for the functions of NVIDIA.
+
+### SPIR-V modules in OpenGL
+
+`glSpecializeShader()` translates a module with the front end of libvk (`gpu/core/shader/spirv/`) into the IR. The option
+`opengl` selects the conventions of appendix C of OpenGL 4.6, which the module does not tell: the window origin below, the
+depth range, `VertexId` and `InstanceId`, atomic counters, no push constants and descriptor sets.
+
+`gpu/core/shader/glsl/spirv.cc` describes the result to the GLSL linker as a shader with symbols instead of a syntax tree.
+Their names come from locations, bindings and offsets ("uniform 4", "binding 2"), so stages match as in GLSL; after linking
+the names are empty, which section 7.3.1 allows. Packing, limits, program binaries, pipelines and queries have no second path.
+
+- Only what the entry point uses is active.
+- Not taken: separate images and samplers, one sampler used with and without a depth comparison, captured members in
+  arrays of structures, and several shaders of one stage with a module among them.
+- Blocks of two stages that differ at the same binding are two blocks, as optimizers remove members.
 
 ### Tessellation
 
@@ -654,6 +670,7 @@ without them returns `QueryState::kLost` for a query; its clients then see "unkn
 - `glsuite --gl43 [part of a name]` (`user/glsuite/gl43.cc`, also part of the whole `glsuite`): storage buffers, compute
   shaders, images, atomic counters, stores of fragment and vertex shaders, clip control and texture reads. Tests that need
   something the context lacks are reported as skipped; `gl43_refusal` checks that it is refused.
+  `spirv_*` run modules from `user/glsuite/shaders`, which `user/vksuite/gen_shaders.sh glsuite opengl` puts into `shaders.h`.
   `wide_*` and `tall_stencil` copy depth and stencil that take more than one surface of 16384 texels on Intel GPUs.
 - `gpu/core/util/test/run_tess.sh`: points and triangles of the software tessellator against Mesa's.
 - `gpu/gpu-srv/test/run_work_log.sh`: who is told what after a reset, when there is one, and who is refused.

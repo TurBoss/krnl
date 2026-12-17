@@ -114,7 +114,8 @@ Bridge can do after Intel's manual, with the state of the driver, is in [intel-g
 Buffers with the hints target and scanout in a format of the plane (BGRA8, also sRGB) get X tiles from `color_layout`, 512 bytes x
 8 rows each. Other buffers stay linear for now. They are drawn to, sampled and copied as they are, without a copy in Y tiles.
 `tile_scanout` starts on, `set tile_scanout 0` makes new buffers linear. The firmware's framebuffer stays linear. The first buffer
-with `kGemFlagScanout` is placed there; while a program holds it, windows have two tiled buffers. `tiled=` in the status counts the
+with `kGemFlagScanout` is placed there, as `kDrmCapBoScanout` in the answer tells the client. On a machine with a
+console that is the terminal, for as long as it runs. A program that gets the screen itself was not tried on this hardware since. Windows have two tiled buffers. `tiled=` in the status counts the
 buffers in tiles.
 
 Surface Pro 3, glgears at 2160x1440 with both buffers linear and in tiles: 194 and 330 frames per second, 60.0 each with vsync.
