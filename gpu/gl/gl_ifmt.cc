@@ -299,7 +299,7 @@ bool query(const Res& r, GLenum pname, int64_t& v) {
     case GL_IMAGE_COMPATIBILITY_CLASS: return num(img, img ? image_class(image_unit_fmt(r.ifmt)) : 0u);
     case GL_IMAGE_PIXEL_FORMAT: return num(img, pixel_param(r, false));
     case GL_IMAGE_PIXEL_TYPE: return num(img, pixel_param(r, true));
-    case GL_IMAGE_FORMAT_COMPATIBILITY_TYPE: return num(images_ok() && !r.rbo(), GL_IMAGE_FORMAT_COMPATIBILITY_BY_SIZE);
+    case GL_IMAGE_FORMAT_COMPATIBILITY_TYPE: return num(images_ok() && !r.rbo() && r.k != kTgtBuffer, GL_IMAGE_FORMAT_COMPATIBILITY_BY_SIZE); // a texture parameter
     // Without defined feedback loops
     case GL_SIMULTANEOUS_TEXTURE_AND_DEPTH_TEST:
     case GL_SIMULTANEOUS_TEXTURE_AND_STENCIL_TEST: case GL_SIMULTANEOUS_TEXTURE_AND_DEPTH_WRITE:

@@ -56,7 +56,7 @@ struct BuiltinRef {
 // Fragment shader with lowered state: alpha function code and replaced texture coordinate sets
 struct FsVariant {
     // clamp: colour outputs to [0, 1]; flat: the unqualified one of two colours; up: dFdy for bottom-up targets;
-    // unmask: gl_SampleMask has no effect
+    // unmask: gl_SampleMask has no effect, of gl_SampleMaskIn only bit 0 is left
     uint32_t af, coords, faces, clamp, flat, up, unmask, id;
 };
 
@@ -77,7 +77,7 @@ struct ProgObj {
     uint32_t vs_id = 0, fs_id = 0, gs_id = 0, tc_id = 0, te_id = 0, cs_id = 0;
     int8_t fs_ddy = -1; // the fragment shader has y derivatives, -1 before the first draw
     int8_t views = -1;   // the last vertex stage selects a viewport
-    int8_t fs_mask = -1; // the same for gl_SampleMask
+    int8_t fs_mask = -1; // the same for gl_SampleMask and gl_SampleMaskIn
     Vec<uint32_t> cb[sl::kLinkStages]; // uniform storage per stage, 4 words per vec4 slot
     Vec<uint8_t> units;  // GL texture unit per sampler index
     int8_t clash = 0;    // samplers of different types share a unit, -1 when units changed
@@ -2790,6 +2790,23 @@ uint32_t sample_mask_output(const gpu::shader::Module& m) {
     return o;
 }
 
+// gl_SampleMaskIn without multisample rasterization (OpenGL 4.6 section 15.2.2)
+void one_sample_input(gpu::shader::Module& m) {
+    namespace S = gpu::shader;
+    uint32_t i = 0;
+    while (i < m.inputs.size() && m.inputs[i].sem != S::Sem::kSampleMask) ++i;
+    if (i == m.inputs.size()) return;
+    const uint32_t t = m.temp(), one = m.imm_u(1, 1, 1, 1);
+    Vec<S::Inst> code = static_cast<Vec<S::Inst>&&>(m.code);
+    m.code = Vec<S::Inst>{};
+    m.emit(S::Op::kAnd, S::rdst(t), S::isrc(i), S::msrc(one));
+    for (S::Inst in : code) {
+        for (S::Src& s : in.src)
+            if (s.file == S::File::kInput && s.index == i) s.file = S::File::kTemp, s.index = t;
+        m.code.push(in);
+    }
+}
+
 bool reads_ddy(const gpu::shader::Module& m) {
     for (const gpu::shader::Inst& in : m.code)
         if (in.op == gpu::shader::Op::kDdy) return true;
@@ -2811,7 +2828,10 @@ uint32_t fs_variant_id(ProgObj& p) {
     const uint32_t flat = g.shade_model == GL_FLAT && colors_qualified();
     if (p.fs_ddy < 0) p.fs_ddy = reads_ddy(p.prg.fs);
     const uint32_t up = p.fs_ddy && draw_up(g);
-    if (p.fs_mask < 0) p.fs_mask = sample_mask_output(p.prg.fs) < p.prg.fs.outputs.size();
+    if (p.fs_mask < 0) {
+        p.fs_mask = sample_mask_output(p.prg.fs) < p.prg.fs.outputs.size();
+        for (const gpu::shader::Io& in : p.prg.fs.inputs) p.fs_mask |= in.sem == gpu::shader::Sem::kSampleMask;
+    }
     const uint32_t unmask = p.fs_mask && !(draw_samples(g) && g.multisample_en);
     if (!af && !coords && !clamp && !flat && !up && !unmask) return p.fs_id;
     // The reference value takes a component no uniform uses, else a vec4 after the fragment stage's uniforms
@@ -2836,7 +2856,8 @@ uint32_t fs_variant_id(ProgObj& p) {
         if (unmask) {
             namespace SH = gpu::shader;
             const uint32_t o = sample_mask_output(m), all = m.imm_u(~0u, ~0u, ~0u, ~0u);
-            wrap_output(m, o, m.temp(), [&] { m.emit(SH::Op::kMov, SH::odst(o, m.outputs[o].mask), SH::msrc(all)); });
+            if (o < m.outputs.size()) wrap_output(m, o, m.temp(), [&] { m.emit(SH::Op::kMov, SH::odst(o, m.outputs[o].mask), SH::msrc(all)); });
+            one_sample_input(m);
         }
         return sprite || alpha || sat_out || flat || up || unmask;
     });

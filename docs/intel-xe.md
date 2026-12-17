@@ -513,9 +513,9 @@ The same backend compiles for Haswell; `Gen` holds the differences. Facts follow
 - **Instructions** (`legalize.cc`): MAD, BFE and BFI2 only exist with align16 operands; derivatives are align16 ADDs.
   There is no CSEL, and BFI2 stays SIMD8 (WaForceSIMD8ForBFIInstruction). There is no SWSB and no split SEND, so spill
   writes copy their data behind the header.
-- **Test:** `cg_test 75` runs the programs above on the simulator in SIMD4x2 (VS, GS with two or one primitives) and at both
-  FS widths, with elk's validator, a decode and encode round trip, and the region rules of compressed instructions.
-  2949238 checks; `tmp/mut75.sh` seeds faults to show that they are found.
+- **Test:** `cg_test 75` (`tmp/xe-cg-test75`) runs the programs above on the simulator in SIMD4x2 (VS, GS with two or one
+  primitives) and at both FS widths, with elk's validator, a decode and encode round trip, and the region rules of compressed
+  instructions. 11288749 checks; `tmp/mut75.sh` seeds faults to show that they are found.
 - **On hardware:** the results are in [intel-gen6.md](intel-gen6.md).
 
 ### 3D pipe (`render*.cc`, phase 4)
@@ -755,8 +755,10 @@ The same backend compiles for Haswell; `Gen` holds the differences. Facts follow
 - **Stores of fragment shaders:** the programs run with the vector mask, so their messages that write are predicated on the
   pixels in f1.0. The channels of the other stages are all real. It starts with the dispatch mask in g1.7 and loses discarded pixels. Images combine it with the check of the
   coordinates in f0.0. 3DSTATE_WM forces the dispatch and puts the tests behind the program (EDSC_PSEXEC), or before it for
-  `Module::early_depth` (EDSC_PREPS); 3DSTATE_PS_EXTRA has the UAV bit (iris_state.c, genX_gfx_state.c). UNVERIFIED on
-  hardware: the order of tests and stores.
+  `Module::early_depth` (EDSC_PREPS, which must not force the dispatch); 3DSTATE_PS_EXTRA has the UAV bit (iris_state.c,
+  genX_gfx_state.c). Tests and stores come in the right order on the DG1. Occlusion queries do not see discarded pixels also with
+  tests before the program: the hardware counts behind it (piglit `arb_shader_image_load_store-early-z`, "occlusion query
+  test/early-z pass", a known failure of Mesa on these generations too).
 - **Range of a storage buffer** in every stage: `RENDER_SURFACE_STATE` holds 32 bits of bytes for RAW buffers (Width 7, Height
   14, Depth 11 bits), so `max_storage_range` is 4 GiB - 4, the last dword a 32-bit byte address reaches. Haswell announces
   neither of the two.
@@ -978,7 +980,8 @@ The exponent plus LOG of the mantissa does not suffice, as its absolute error of
 
 First run on 2026-12-15: DG1 `8086:4905` in an AMD Zen 2 machine whose firmware assigned neither BAR.
 
-Run of 2026-12-17 (72abe417): `glsuite` 183/183, `vksuite` 4570/4570, `2dsuite` 2203/2203, `vklost` in all modes. New on the card
+Piglit on 2026-12-17: 5304 of 5642 tests pass and 161 do not apply, of 2820 more commands of its OpenGL profile 2386 pass and 420 do
+not apply. Run of 2026-12-17 (72abe417): `glsuite` 183/183, `vksuite` 4570/4570, `2dsuite` 2203/2203, `vklost` in all modes. New on the card
 were native tiling, HiZ, GPU resets, tessellation, storage buffers and images, Vulkan compute and doubles. `glbench`, clear, 16
 layers and swap at 1920x1080: 2.25 ms, 3.30 ms with `set hiz 0` and `set tile_tex 0`.
 
@@ -994,6 +997,8 @@ layers and swap at 1920x1080: 2.25 ms, 3.30 ms with `set hiz 0` and `set tile_te
   - Cube directions with a largest component other than 1 select a level of detail that is too low where a pixel
     quad reaches beyond the edge of a face.
   - `PS_DEPTH_COUNT` does not advance for draws without `3DSTATE_WM` StatisticsEnable.
+  - Sampling a 1D surface in Y tiles, as depth always is, needs its pitch. The field is ignored for linear 1D surfaces only.
+  - A shader that writes a sample mask switches alpha to coverage off. The compiler combines both (`Isel::alpha_mask()`).
 
 ## Hardware bring-up checklist
 

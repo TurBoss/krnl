@@ -844,16 +844,19 @@ uint32_t tex_read(const SurfaceView& t, uint32_t off, uint32_t idx) {
 
 // Pixels of a colour buffer in the driver's layout: rows of its format padded to words, or a word for each
 bool color_read(fb::FbDev* dev, const gpusrv::BoView& v, const gpu::pipe::Rect& r, bool raw, uint32_t* out) {
-    gpusrv::ColorView from;
-    if (!from.open(dev, v.color, r, true)) return false;
-    SurfaceView t;
-    t.pixels = reinterpret_cast<volatile uint32_t*>(from.at()), t.bpp = v.bpp, t.tex_fmt = v.tex_fmt;
-    const uint32_t row = r.w * (v.bpp / 8u), pitch = (row + 3u) & ~3u;
-    if (raw)
-        gpu::sw2d::copy({reinterpret_cast<uint8_t*>(out), pitch, r.h, pitch, abi::Fmt2d::kA8}, 0, 0,
-                        {from.at(), row, r.h, from.pitch(), abi::Fmt2d::kA8}, 0, 0, row, r.h);
-    for (uint32_t y = 0; !raw && y < r.h; ++y)
-        for (uint32_t x = 0; x < r.w; ++x) *out++ = tex_read(t, y * from.pitch(), x);
+    constexpr uint32_t kBandBytes = 1u << 20; // stays in the cache of the CPU between the two copies
+    const uint32_t row = r.w * (v.bpp / 8u), pitch = (row + 3u) & ~3u, most = row < kBandBytes ? kBandBytes / row : 1u;
+    for (uint32_t at = 0, n; at < r.h; at += n) {
+        n = r.h - at < most ? r.h - at : most;
+        gpusrv::ColorView from;
+        if (!from.open(dev, v.color, {r.x, r.y + at, r.w, n}, true)) return false;
+        SurfaceView t;
+        t.pixels = reinterpret_cast<volatile uint32_t*>(from.at()), t.bpp = v.bpp, t.tex_fmt = v.tex_fmt;
+        for (uint32_t y = 0; y < n; ++y, out += raw ? pitch / 4u : r.w) {
+            if (raw || v.bpp == 32u) __builtin_memcpy(out, from.at() + size_t{y} * from.pitch(), row);
+            for (uint32_t x = 0; !raw && x < r.w; ++x) out[x] = v.bpp == 32u ? abi::le32_to_cpu(out[x]) : tex_read(t, y * from.pitch(), x);
+        }
+    }
     return true;
 }
 
@@ -869,8 +872,7 @@ bool color_rows(fb::FbDev* dev, const GemBo& bo, size_t off, size_t n, char* out
     for (uint32_t y = 0; y < h; ++y) {
         const size_t at = size_t{y0 + y} * dev->pitch, end = at + size_t{w} * (bo.bpp / 8u);
         const size_t a = at > off ? at : off, b = end < off + n ? end : off + n;
-        const volatile uint8_t* row = from.at() + size_t{y} * from.pitch();
-        for (size_t i = a; i < b; ++i) out[i - off] = static_cast<char>(row[i - at]);
+        if (a < b) __builtin_memcpy(out + (a - off), from.at() + size_t{y} * from.pitch() + (a - at), b - a);
     }
     return true;
 }
@@ -2575,6 +2577,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     size_t surf_bytes = dev->fb_bytes;
                     uint32_t active_vram = 0u;
                     const GemBo* tiled = nullptr;
+                    bool in_vram = true;
                     if (g_active_crtc_handle != abi::kDrmHandleScanout) {
                         for (size_t i = 0; i < g_gem_bos.size(); ++i) {
                             if (g_gem_bos[i].used && g_gem_bos[i].handle == g_active_crtc_handle && g_gem_bos[i].color.tiling) tiled = &g_gem_bos[i];
@@ -2582,6 +2585,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                 g_gem_bos[i].pixels) {
                                 base = reinterpret_cast<const volatile uint8_t*>(g_gem_bos[i].pixels);
                                 active_vram = g_gem_bos[i].vram_off;
+                                in_vram = g_gem_bos[i].in_vram;
                                 if (g_gem_bos[i].size < surf_bytes) surf_bytes = g_gem_bos[i].size;
                                 break;
                             }
@@ -2598,8 +2602,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                 dev->hw_sync_front(dev, active_vram, 0u, y0, dev->width, rh);
                             }
                         }
-                        const auto* src = base + off;
-                        for (size_t i = 0; !tiled && i < n; ++i) buf[i] = static_cast<char>(src[i]);
+                        gpusrv::BoView rows;
+                        rows.cpu = const_cast<uint8_t*>(base), rows.vram = active_vram, rows.size = surf_bytes, rows.in_vram = in_vram;
+                        if (!tiled) buf_read(dev, rows, static_cast<uint32_t>(off), static_cast<uint32_t>(n), reinterpret_cast<uint8_t*>(buf));
                         const bool ok = !tiled || !n || color_rows(dev, *tiled, off, n, buf);
                         reply_code = ok ? static_cast<int32_t>(n) : abi::kErrIo;
                     }

@@ -45,17 +45,24 @@ bool color_layout_hook(FbDev* self, ColorSurf& s) {
     return true;
 }
 
-bool color_cpu_begin_hook(FbDev* self, const ColorSurf& s, const gpu::pipe::Rect& r, bool, CpuRows& out) {
+// What the CPU reads is copied to cached memory, and back when it wrote there. Pixels it only writes combine in the aperture.
+bool color_cpu_begin_hook(FbDev* self, const ColorSurf& s, const gpu::pipe::Rect& r, bool keep, CpuRows& out) {
     Device& d = dev(self);
     if (s.tiling != kTilesX || s.vram_off > d.vram_bytes || s.bytes > d.vram_bytes - s.vram_off) return false;
     if (r.x > s.width || r.w > s.width - r.x || r.y > s.height || r.h > s.height - r.y) return false;
+    d.copied_rows = keep;
+    if (keep) return tiles_read(d, s, r, out);
     if (!gpu_idle(d) || !fence_take(d, s.vram_off, s.bytes, s.pitch)) return false;
     const uint64_t at = s.vram_off + uint64_t{r.y} * s.pitch + uint64_t{r.x} * gpu::pipe::fmt_info(s.fmt).bytes;
     out = {const_cast<uint8_t*>(d.aperture) + at, s.pitch};
     return true;
 }
 
-void color_cpu_end_hook(FbDev*, const ColorSurf&, const gpu::pipe::Rect&, bool) { wmb(); }
+void color_cpu_end_hook(FbDev* self, const ColorSurf& s, const gpu::pipe::Rect& r, bool written) {
+    Device& d = dev(self);
+    wmb();
+    if (written && d.copied_rows && !tiles_write(d, s, r)) d.log("blt: pixels of the CPU did not reach a tiled buffer");
+}
 
 void vram_free_hook(FbDev* self, uint64_t off, uint64_t bytes) {
     fences_drop(dev(self), off, bytes);

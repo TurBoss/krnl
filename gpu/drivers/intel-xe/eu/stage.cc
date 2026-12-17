@@ -1283,6 +1283,29 @@ void Isel::vue_write_vec4(uint32_t at, const Opnd* off, bool eot) {
     }
 }
 
+// The hardware has no alpha to coverage for shaders that write a sample mask (PRM volume 9, Alpha Coverage). Sample i is covered
+// from alpha 16 * i' + 8 of 256 on, i' its number with the four bits reversed: even steps for every power of two of samples
+Opnd Isel::alpha_mask(Opnd alpha, Opnd mask) {
+    const Opnd a = vtmp(Type::kF), n = vtmp(Type::kUD), x = vtmp(Type::kUD), t = vtmp(Type::kUD);
+    emit(Op::kMov, a, alpha).i.sat = true;
+    emit(Op::kMul, a, a, Opnd{imm_f(16.0f), kNoV});
+    emit(Op::kAdd, a, a, Opnd{imm_f(0.5f), kNoV});
+    emit(Op::kMov, n, a);
+    emit(Op::kShl, x, materialize(imm(1, Type::kUD)), n);
+    emit(Op::kAdd, x, x, imm(~0u, Type::kUD));
+    const struct { uint32_t by, bits; } swap[] = {{7, 0x00aa}, {2, 0x0c0c}}; // the outer and the inner two bits of the number
+    for (const auto& s : swap) {
+        emit(Op::kShr, t, x, imm(s.by, Type::kUD));
+        emit(Op::kXor, t, t, x);
+        emit(Op::kAnd, t, t, imm(s.bits, Type::kUD));
+        emit(Op::kXor, x, x, t);
+        emit(Op::kShl, t, t, imm(s.by, Type::kUD));
+        emit(Op::kXor, x, x, t);
+    }
+    emit(Op::kAnd, x, x, mask);
+    return x;
+}
+
 void Isel::rt_writes() {
     if (halts) emit(Op::kHalt, Opnd{null_reg(Type::kD), kNoV}); // halted channels resume here
     const uint32_t no = static_cast<uint32_t>(m.outputs.size());
@@ -1304,6 +1327,7 @@ void Isel::rt_writes() {
         if (color[r] != kNone) p.color_mask |= static_cast<uint8_t>(1u << r), last = r;
     if (last == kNone && src1 != kNone) p.color_mask = 1, last = 0; // blends with the second colour alone, the first is undefined
     p.dual_source = src1 != kNone && !last; // the second colour is dropped beside further targets
+    const Opnd mask_out = omask == kNone ? Opnd{} : o.alpha_to_coverage && color[0] != kNone ? alpha_mask(vreg(out_v(color[0], 3), Type::kF), vreg(out_v(omask, 0), Type::kUD)) : vreg(out_v(omask, 0), Type::kUD);
     // g0 and g1, which carry the live pixels and the dispatched ones of dual source messages
     const bool masks = g.verx10 < 70 && (p.kills || p.dual_source);
     const uint32_t hdr = (g.verx10 < 110 && p.color_mask > 1) || masks ? 2 : 0;
@@ -1311,7 +1335,7 @@ void Isel::rt_writes() {
         const bool null_rt = last == kNone;
         if (!null_rt && color[r] == kNone && r != last) continue;
         const bool is_last = null_rt || r == last;
-        const bool a0 = o.src0_alpha && !null_rt && r && color[0] != kNone && color[r] != color[0];
+        const bool a0 = o.alpha_to_coverage && !p.sample_mask && !null_rt && r && color[0] != kNone && color[r] != color[0];
         const uint32_t mat = hdr + (a0 ? wr : 0), at = mat + p.sample_mask; // alpha, sample masks, colours, depth
         const uint32_t zat = at + (p.dual_source ? 8 : 4) * wr;
         const uint32_t mlen = zat + (depth_out != kNone ? wr : 0);
@@ -1326,7 +1350,7 @@ void Isel::rt_writes() {
         }
         if (a0) msg_mov(msg, hdr, vreg(out_v(color[0], 3), Type::kUD));
         if (p.sample_mask) { // a word for each channel
-            Opnd bits = vreg(out_v(omask, 0), Type::kUW);
+            Opnd bits = typed(mask_out, Type::kUW);
             bits.r = region(bits.r, 16, 8, 2);
             emit(Op::kMov, Opnd{offset(retype(msg.r, Type::kUW), mat * kGrfBytes), msg.v}, bits).i.nomask = true;
         }
