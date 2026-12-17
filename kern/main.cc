@@ -9383,16 +9383,26 @@ int32_t handle_thread_exit(Task* t, const abi::Sqe& sqe, bool* should_resched) {
 alignas(16) static uint8_t g_fork_page_buf[kern::Pmm::kPageSize];
 
 // The child has one thread, a copy of the caller.
+int32_t fork_failed(const char* what, const Task& p) {
+    KlogBuf log;
+    log.puts("[kern] fork of task #"), log.put_uint(p.id), log.puts(" ("), log.puts(p.name);
+    log.puts(") failed at: "), log.puts(what);
+    log.puts(", pages="), log.put_uint(static_cast<uint32_t>(p.owned.size()));
+    log.puts(" free="), log.put_uint(static_cast<uint32_t>(g_pmm.free_pages())), log.puts("\n");
+    klog_emit_unlocked_kern(log);
+    return abi::kErrNoMem;
+}
+
 int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_child_out) {
     *forked_child_out = nullptr;
     Task* const parent = &process_of(caller);
 
     const size_t slot = free_task_slot();
-    if (slot == kNoTask) return abi::kErrNoMem;
+    if (slot == kNoTask) return fork_failed("task", *parent);
 
     const hal::AspaceId aspace = g_hal->aspace_create();
     if (aspace != hal::kInvalidAspace) dev_maps_forget(aspace);
-    if (aspace == hal::kInvalidAspace) return abi::kErrNoMem;
+    if (aspace == hal::kInvalidAspace) return fork_failed("address space", *parent);
 
     const uint32_t page_sz = g_boot->page_size;
     const hal::VirtAddr page_mask = static_cast<hal::VirtAddr>(page_sz - 1);
@@ -9453,7 +9463,7 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
 
     if (!child.owned.reserve(g_pmm, parent->owned.size())) {
         reap_task(child);
-        return abi::kErrNoMem;
+        return fork_failed("page list", *parent);
     }
     for (size_t i = 0; i < parent->owned.size(); ++i) {
         if (parent->owned[i].pa == 0) {
@@ -9482,7 +9492,7 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
             const hal::PhysAddr cpa = g_pmm.alloc_page();
             if (cpa == 0) {
                 reap_task(child);
-                return abi::kErrNoMem;
+                return fork_failed("ring page", *parent);
             }
             if (!copy_from_user(g_fork_page_buf, va, page_sz)) {
                 g_pmm.free_page(cpa);
@@ -9493,7 +9503,7 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
             if (!g_hal->aspace_map_page(aspace, va, cpa, mflags)) {
                 g_pmm.free_page(cpa);
                 reap_task(child);
-                return abi::kErrNoMem;
+                return fork_failed("map ring page", *parent);
             }
             // If parent's ring page was CoW from an earlier fork, break CoW for parent now.
             if ((parent->owned[i].flags & kPageFlagCow) != 0) {
@@ -9505,7 +9515,7 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
                     if (ppa == 0) {
                         g_pmm.free_page(cpa);
                         reap_task(child);
-                        return abi::kErrNoMem;
+                        return fork_failed("copy of ring page", *parent);
                     }
                     g_hal->phys_write(ppa, g_fork_page_buf, page_sz);
                     g_hal->aspace_map_page(parent->aspace, va, ppa, mflags);
@@ -9519,12 +9529,12 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
             // MAP_SHARED or Read-only/executable page: share zero-copy with refcount bump (no CoW).
             if (!g_pmm.retain_page(pa)) {
                 reap_task(child);
-                return abi::kErrNoMem;
+                return fork_failed("shared page", *parent);
             }
             if (!g_hal->aspace_map_page(aspace, va, pa, mflags)) {
                 g_pmm.free_page(pa);
                 reap_task(child);
-                return abi::kErrNoMem;
+                return fork_failed("map shared page", *parent);
             }
             child.owned.push(g_pmm, pa, va, static_cast<uint8_t>(mflags | (is_shared ? kPageFlagShared : 0u)));
         } else {
@@ -9532,12 +9542,12 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
             const uint32_t ro_flags = mflags & ~hal::kMapWrite;
             if (!g_pmm.retain_page(pa)) {
                 reap_task(child);
-                return abi::kErrNoMem;
+                return fork_failed("page", *parent);
             }
             if (!g_hal->aspace_map_page(aspace, va, pa, ro_flags)) {
                 g_pmm.free_page(pa);
                 reap_task(child);
-                return abi::kErrNoMem;
+                return fork_failed("map page", *parent);
             }
             g_hal->aspace_map_page(parent->aspace, va, pa, ro_flags);
             parent->owned[i].flags = static_cast<uint8_t>(mflags | kPageFlagCow);
@@ -9549,7 +9559,7 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
     if (g_hal->aspace_query_page != nullptr) {
         if (!child.vm.vmas.reserve(parent->vm.vmas.size())) {
             reap_task(child);
-            return abi::kErrNoMem;
+            return fork_failed("list of mappings", *parent);
         }
         for (Vma& pv : parent->vm.vmas) {
             Vma* cv = child.vm.vmas.push_back(pv);
@@ -9566,12 +9576,12 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
                 if (g_hal->aspace_query_page(parent->aspace, va, &pa, nullptr) && pa != 0) {
                     if (!g_pmm.retain_page(pa)) {
                         reap_task(child);
-                        return abi::kErrNoMem;
+                        return fork_failed("mapped page", *parent);
                     }
                     if (!g_hal->aspace_map_page(aspace, va, pa, hw_flags)) {
                         g_pmm.free_page(pa);
                         reap_task(child);
-                        return abi::kErrNoMem;
+                        return fork_failed("map mapped page", *parent);
                     }
                     if (make_cow) {
                         g_hal->aspace_map_page(parent->aspace, va, pa, hw_flags);
@@ -9588,7 +9598,7 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
         if (v && (v->flags & kPageFlagCow) != 0 && g_hal->aspace_query_page(aspace, va, &pa, &hw) &&
             (hw & hal::kMapWrite) == 0 && !fault_user_page(&child, va, true)) {
             reap_task(child);
-            return abi::kErrNoMem;
+            return fork_failed("page of child ring", *parent);
         }
     }
     ++parent->page_changes;
@@ -9601,7 +9611,7 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
     if (!child.args.assign(parent->args) || !child.env.assign(parent->env) ||
         !child.cwd.assign(parent->cwd) || !child.fds.reserve(parent->fds.size())) {
         reap_task(child);
-        return abi::kErrNoMem;
+        return fork_failed("strings or files", *parent);
     }
     child.reserve_stdio = parent->reserve_stdio;
     child.pending_path_shm = 0;
@@ -9610,7 +9620,7 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
         if (!parent->fds.open(i)) continue;
         if (!retain_open(parent->fds[i])) {
             reap_task(child);
-            return abi::kErrNoMem;
+            return fork_failed("open file", *parent);
         }
         (void)child.fds.put(i, parent->fds[i]); // reserved above
         retain_pipe_fd(parent->fds[i]);
@@ -9618,7 +9628,7 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
     // The debugger gets the child before it runs: its program text has the same changes.
     if (parent->debug != 0 && !debug_add(g_debug_targets[parent->debug - 1u].debugger, child)) {
         reap_task(child);
-        return abi::kErrNoMem;
+        return fork_failed("debugger", *parent);
     }
     child.set_state(TaskState::kRunnable);
     (void)debug_report(child, abi::kDebugFork, parent->pid, 0);

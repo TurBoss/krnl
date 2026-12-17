@@ -273,6 +273,31 @@ bool own_timeouts() {
     return ok;
 }
 
+// The end of .data and the begin of a large .bss are in one page, which must not be freed twice.
+volatile unsigned g_set = 7;
+volatile char g_large[400 * 1024];
+bool forks_keep_data() {
+    const uintptr_t page = reinterpret_cast<uintptr_t>(&g_set) & ~uintptr_t{4095}, size = 4096;
+    bool ok = true;
+    for (unsigned i = 0; i < 24 && ok; ++i) {
+        const pid_t pid = fork();
+        if (pid == 0) {
+            const bool same = g_set == 7u + i && g_large[i * size] == 0;
+            g_set = 0;
+            g_large[i * size] = 1;
+            char* const other = static_cast<char*>(malloc(1u << 18)); // takes what was freed by mistake
+            if (other) memset(other, 0xAA, 1u << 18);
+            _exit(same && other && g_set == 0 ? 0 : 1);
+        }
+        int st = -1;
+        if (pid < 0) printf("[tasktest] fork %u: errno=%d FAILED\n", i, errno);
+        ok = pid > 0 && waitpid(pid, &st, 0) == pid && st == 0 && g_set == 7u + i && g_large[i * size] == 0;
+        g_set = g_set + 1u;
+    }
+    printf("[tasktest] data page %lx after forks %s\n", static_cast<unsigned long>(page), ok ? "ok" : "FAILED");
+    return ok;
+}
+
 // waitpid() tells an exit code from a signal.
 bool exit_statuses() {
     struct Case { int code, signal, seen; } constexpr kCases[] = {
@@ -594,7 +619,7 @@ extern "C" int main(int argc, char** argv) {
     unlink(kFile);
     const bool shared = busy_tasks_share(), answered = answers_beside_busy_tasks(), slept = idle_cpus_sleep();
     const bool exact = short_sleeps(), lazy = lazy_wait_ends();
-    const bool own = in_time("timeouts", own_timeouts), statuses = in_time("exit statuses", exit_statuses);
+    const bool data = in_time("data page", forks_keep_data), own = in_time("timeouts", own_timeouts), statuses = in_time("exit statuses", exit_statuses);
     const bool itself = in_time("signals", signals_to_itself), stopped = in_time("servers stop", servers_stop);
-    return made == n && up == n && good == n && none_left && shared && answered && slept && exact && lazy && own && statuses && itself && stopped ? 0 : 1;
+    return made == n && up == n && good == n && none_left && shared && answered && slept && exact && lazy && data && own && statuses && itself && stopped ? 0 : 1;
 }
