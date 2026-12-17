@@ -250,6 +250,8 @@ struct PipeDesc {
     const VkRect2D* scissors = nullptr;
     uint32_t nviewports = 1;
     bool dynamic_viewports = false;
+    bool depth_bounds = false, dynamic_depth_bounds = false;
+    float zmin = 0.0f, zmax = 1.0f;
     VkFormat color_fmt = VK_FORMAT_R32G32B32A32_SFLOAT; // vertex format of the colour attribute (location 1)
 };
 
@@ -290,7 +292,8 @@ VkPipeline make_pipeline(const PipeDesc& d) {
     ms.sampleShadingEnable = d.sample_shading, ms.minSampleShading = 1.0f;
     VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
     ds.depthTestEnable = d.depth, ds.depthWriteEnable = d.depth && d.depth_write, ds.depthCompareOp = d.depth_op;
-    ds.stencilTestEnable = d.stencil, ds.front = ds.back = d.st, ds.maxDepthBounds = 1.0f;
+    ds.stencilTestEnable = d.stencil, ds.front = ds.back = d.st;
+    ds.depthBoundsTestEnable = d.depth_bounds, ds.minDepthBounds = d.zmin, ds.maxDepthBounds = d.zmax;
     VkPipelineColorBlendAttachmentState cba[2]{};
     for (uint32_t i = 0; i < d.targets; ++i) {
         cba[i].colorWriteMask = d.write_mask, cba[i].blendEnable = d.blend;
@@ -311,6 +314,7 @@ VkPipeline make_pipeline(const PipeDesc& d) {
     if (d.dynamic_blend) dyn[ndyn++] = VK_DYNAMIC_STATE_BLEND_CONSTANTS;
     if (d.dynamic_bias) dyn[ndyn++] = VK_DYNAMIC_STATE_DEPTH_BIAS;
     if (d.dynamic_line_width) dyn[ndyn++] = VK_DYNAMIC_STATE_LINE_WIDTH;
+    if (d.dynamic_depth_bounds) dyn[ndyn++] = VK_DYNAMIC_STATE_DEPTH_BOUNDS;
     VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
     dy.dynamicStateCount = ndyn, dy.pDynamicStates = dyn;
     VkGraphicsPipelineCreateInfo ci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
@@ -821,6 +825,66 @@ void test_cull_distance() {
     vkDestroyFramebuffer(C.dev, fb, nullptr);
     vkDestroyRenderPass(C.dev, rp, nullptr);
     free_image(rt);
+}
+
+// Depth bounds: fragments pass where the stored depth lies in the bounds of the pipeline or of vkCmdSetDepthBounds,
+// whatever their own depth, with the depth test off
+void test_depth_bounds() {
+    g_test = "depth-bounds";
+    if (!C.features.depthBounds) {
+        printf("[vksuite] skip %s: no depthBounds\n", g_test);
+        return;
+    }
+    const VkFormat zf = C.depth_fmt != VK_FORMAT_UNDEFINED ? C.depth_fmt : C.ds_fmt;
+    if (!check(zf != VK_FORMAT_UNDEFINED, "depth format available")) return;
+    Img rt = make_image(kColorFmt, W, H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    Img z = make_image(zf, W, H, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+    VkRenderPass rp = make_pass(1, zf);
+    const VkImageView views[2] = {rt.view, z.view};
+    VkFramebuffer fb = make_fb(rp, views, 2);
+    PipeDesc pd;
+    pd.vs = G.color_vs, pd.fs = G.color_fs, pd.layout = G.push_layout, pd.rp = rp, pd.depth = true, pd.depth_op = VK_COMPARE_OP_ALWAYS;
+    VkPipeline pz = make_pipeline(pd);
+    pd.depth = false, pd.depth_bounds = true, pd.zmin = 0.5f, pd.zmax = 0.8f;
+    VkPipeline pb = make_pipeline(pd);
+    pd.dynamic_depth_bounds = true, pd.zmin = 0.0f, pd.zmax = 0.0f;
+    VkPipeline pdyn = make_pipeline(pd);
+    Vtx* v = reinterpret_cast<Vtx*>(G.vb.map);
+    quad(v, -1, -1, 0, 1, 1, 0, 0);       // left red
+    quad(v + 6, 0, -1, 1, 1, 0, 0, 1);    // right blue
+    quad(v + 12, -1, -1, 1, 1, 1, 1, 0);  // full yellow
+    quad(v + 18, -1, -1, 1, 1, 0, 1, 0);  // full green
+    quad(v + 24, -1, -1, 1, 1, 1, 0, 1);  // full magenta
+    begin();
+    const VkClearValue cc[2] = {clear_color(0, 0, 0, 1), clear_ds(1.0f, 0)};
+    begin_pass(rp, fb, cc, 2);
+    bind_vb();
+    vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pz);
+    push(0, 0, 0.25f, kWhite);
+    vkCmdDraw(C.cmd, 6, 1, 0, 0);
+    push(0, 0, 0.75f, kWhite);
+    vkCmdDraw(C.cmd, 6, 1, 6, 0);
+    vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pb); // [0.5, 0.8]: the right half
+    push(0, 0, 0.1f, kWhite);
+    vkCmdDraw(C.cmd, 6, 1, 12, 0);
+    vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pdyn);
+    vkCmdSetDepthBounds(C.cmd, 0.0f, 0.3f); // the left half
+    vkCmdDraw(C.cmd, 6, 1, 18, 0);
+    vkCmdSetDepthBounds(C.cmd, 0.8f, 1.0f); // neither
+    vkCmdDraw(C.cmd, 6, 1, 24, 0);
+    vkCmdEndRenderPass(C.cmd);
+    submit();
+    Rgba px[W * H];
+    readback(rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, px);
+    expect_px(px, W, 4, 4, {0, 255, 0, 255});
+    expect_px(px, W, 12, 28, {0, 255, 0, 255});
+    expect_px(px, W, 20, 4, {255, 255, 0, 255});
+    expect_px(px, W, 28, 28, {255, 255, 0, 255});
+    const VkPipeline ps[3] = {pz, pb, pdyn};
+    for (VkPipeline p : ps) vkDestroyPipeline(C.dev, p, nullptr);
+    vkDestroyFramebuffer(C.dev, fb, nullptr);
+    vkDestroyRenderPass(C.dev, rp, nullptr);
+    free_image(z), free_image(rt);
 }
 
 void test_depth_stencil() {
@@ -5667,6 +5731,7 @@ extern "C" int main() { // krnl libc entry
     test_no_attachments(4);
     test_cull_distance();
         test_depth_stencil();
+        test_depth_bounds();
         test_depth_clear_copy();
         test_ubo_dynamic();
         test_texture();
