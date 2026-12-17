@@ -32,7 +32,6 @@ uint32_t align(uint32_t v, uint32_t a) { return (v + a - 1) / a * a; }
 const char* Isel::gs_prologue() {
     if (!o.prev_vue) return "geometry shader without a vertex layout";
     if (g.verx10 < 70) return gs6_prologue();
-    if (g.verx10 < 80 && S::vertex_streams(m) > 1) return "geometry shader with vertex streams";
     if (g.vec4_dispatch) return gs_vec4_prologue();
     const uint32_t nv = S::gs_prim_vertices(m.gs_in);
     uint32_t next = 2;
@@ -276,7 +275,7 @@ void Isel::gs_write_ctl() {
         if (gs.ctl_bits > 32) {
             const Opnd last = vtmp(Type::kUD), dw = vtmp(Type::kUD), c = vtmp(Type::kUD), bit = vtmp(Type::kUD);
             emit(Op::kAdd, typed(last, Type::kD), typed(gs.count, Type::kD), imm(~0u, Type::kD));
-            emit(Op::kShr, dw, last, imm(5, Type::kUD));
+            emit(Op::kShr, dw, last, imm(gs.sid ? 4 : 5, Type::kUD));
             emit(Op::kAnd, c, dw, imm(3, Type::kUD));
             emit(Op::kShl, bit, imm(0x100, Type::kUD), c); // the dword of the OWORD
             ch = live_or_zero(bit);

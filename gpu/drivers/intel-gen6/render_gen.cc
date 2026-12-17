@@ -16,7 +16,7 @@ const HwCaps& hw_caps(const Device& d) {
     static constexpr HwCaps kGen75 = {.samples = 1 | 4 | 8, .system_copies = true, .polygon_ids = false, .storage_range = 1u << 30,
                                       .raw_images = 4, .raw_range = 1u << 30, .gfx_stores = true, .sample_shading = true,
                                       .multi_viewport = true, .cull_distance = true, .stencil_views = true, .empty_samples = true,
-                                      .native_layout = true, .max_store = 1024};
+                                      .vertex_streams = gpu::shader::kMaxVertexStreams, .native_layout = true, .max_store = 1024};
     constexpr uint32_t kGt1Threads = 24, kGt2Threads = 60; // PRM volume 1 part 1, 3.2.1
     // crocus_screen.c, genxml field widths; a vertex URB entry has at most 5 x 128 bytes
     static constexpr HwCaps kGen60 = {

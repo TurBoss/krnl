@@ -176,7 +176,7 @@ constexpr uint32_t kEdgeVb = 30;      // vertex buffer slot of the polygon edge 
 constexpr uint32_t kConstVb = 31;     // of constant attributes and the element with the vertex and instance id
 static_assert(P::kMaxVertexBuffers <= kEdgeVb);
 constexpr uint32_t kSlotBytes = 16;   // constant attribute bytes per location
-constexpr uint32_t kSoPrimsWritten = 0x5200, kSoWriteOffset = 0x5280;
+constexpr uint32_t kSoPrimsWritten = 0x5200, kSoStorageNeeded = 0x5240, kSoWriteOffset = 0x5280;
 
 // Threads and URB of a GT (Mesa intel_device_info.c). The URB has half of the L3 cache, see rcs.cc.
 struct Limits {
@@ -203,7 +203,10 @@ void store_count(Batch& b, uint32_t kind, uint64_t addr) {
         pc.DepthStallEnable = true, pc.PostSyncOperation = PIPE_CONTROL::WritePSDepthCount;
         return flush(b, pc, addr);
     }
-    const uint32_t reg = kind == kCountGenerated ? CL_INVOCATION_COUNT::kNum : kSoPrimsWritten;
+    // only stream 0 reaches the clipper
+    const uint32_t reg = kind == kCountGenerated  ? CL_INVOCATION_COUNT::kNum
+                         : kind < kCountWritten ? kSoStorageNeeded + 8 * (kind - kCountGenerated)
+                                                : kSoPrimsWritten + 8 * (kind - kCountWritten);
     stall(b);
     for (uint32_t k = 0; k < 8; k += 4) store_reg(b, reg + k, addr + k);
 }
@@ -438,12 +441,14 @@ bool emit_tables(Batch& b, const DrawSetup& s, StageState st[3], uint32_t null_s
     return true;
 }
 
-// The write positions are registers that memory keeps between the draws.
+// The write positions are registers that memory keeps between the draws. Off, the stage would pass the points of all vertex
+// streams on to the rasterizer (3DSTATE_STREAMOUT, Render Stream Select).
 bool emit_streamout(Batch& b, const DrawSetup& s, const eu::Program& vs) {
     const P::StreamOut& so = s.so;
-    if (!so.nbuf) return put_cmd(b, T3DSTATE_STREAMOUT{}) != nullptr; // the clipper discards
+    if (!so.nbuf && vs.gs_streams <= 1) return put_cmd(b, T3DSTATE_STREAMOUT{}) != nullptr; // the clipper discards
     stall(b);
     bool on[abi::kPipeMaxStreamBuffers] = {};
+    uint32_t off = abi::kPipeMaxStreamBuffers; // a disabled buffer
     for (uint32_t i = 0; i < abi::kPipeMaxStreamBuffers; ++i) {
         T3DSTATE_SO_BUFFER x;
         x.SOBufferIndex = i, x.MOCS = kMocs;
@@ -457,19 +462,35 @@ bool emit_streamout(Batch& b, const DrawSetup& s, const eu::Program& vs) {
                 l.RegisterOffset = kSoWriteOffset + 4 * i;
                 put_cmd(b, l);
             }
+        } else {
+            off = i;
         }
         put_cmd(b, x);
     }
-    gpu::Vec<SO_DECL> decls;
-    uint32_t used = 0;
-    if (!stream_decls(so, vs, decls, used)) return false;
+    gpu::Vec<SO_DECL> decls[S::kMaxVertexStreams];
+    uint32_t used[S::kMaxVertexStreams] = {}, entries = 0;
+    for (uint32_t k = 0; k < S::kMaxVertexStreams; ++k) {
+        if (!stream_decls(so, vs, decls[k], used[k], k)) return false;
+        // A stream without declarations is ignored: with one for a disabled buffer its primitives are counted
+        if (k && k < vs.gs_streams && !decls[k].size() && off < abi::kPipeMaxStreamBuffers) {
+            SO_DECL none;
+            none.OutputBufferSlot = off, none.HoleFlag = true, none.ComponentMask = 1;
+            if (!decls[k].push(none)) return false;
+            used[k] = 1u << off;
+        }
+        if (decls[k].size() > entries) entries = static_cast<uint32_t>(decls[k].size());
+    }
     T3DSTATE_SO_DECL_LIST l;
-    l.DWordLength = 1 + 2 * static_cast<uint32_t>(decls.size());
-    l.StreamtoBufferSelects0 = used, l.NumEntries0 = static_cast<uint32_t>(decls.size());
+    l.DWordLength = 1 + 2 * entries;
+    l.StreamtoBufferSelects0 = used[0], l.NumEntries0 = static_cast<uint32_t>(decls[0].size());
+    l.StreamtoBufferSelects1 = used[1], l.NumEntries1 = static_cast<uint32_t>(decls[1].size());
+    l.StreamtoBufferSelects2 = used[2], l.NumEntries2 = static_cast<uint32_t>(decls[2].size());
+    l.StreamtoBufferSelects3 = used[3], l.NumEntries3 = static_cast<uint32_t>(decls[3].size());
     put_cmd(b, l);
-    for (const SO_DECL& d : decls) {
+    const auto entry = [&](uint32_t k, uint32_t i) { return i < decls[k].size() ? decls[k][i] : SO_DECL{}; };
+    for (uint32_t i = 0; i < entries; ++i) {
         SO_DECL_ENTRY e;
-        e.Stream0Decl = d;
+        e.Stream0Decl = entry(0, i), e.Stream1Decl = entry(1, i), e.Stream2Decl = entry(2, i), e.Stream3Decl = entry(3, i);
         put_cmd(b, e);
     }
     T3DSTATE_STREAMOUT x;
@@ -478,7 +499,8 @@ bool emit_streamout(Batch& b, const DrawSetup& s, const eu::Program& vs) {
     // Without rendering nothing reaches the clipper, whose counter the primitive query reads; it discards then
     x.RenderingDisable = (s.rs.flags & abi::kPipeRsDiscard) && !s.count[kCountGenerated].end;
     x.ReorderMode = s.rs.flags & abi::kPipeRsFlatFirst ? T3DSTATE_STREAMOUT::LEADING : T3DSTATE_STREAMOUT::TRAILING;
-    x.Stream0VertexReadLength = (vs.vue_slots + 1) / 2 - 1;
+    x.Stream0VertexReadLength = x.Stream1VertexReadLength = (vs.vue_slots + 1) / 2 - 1; // RenderStreamSelect stays 0
+    x.Stream2VertexReadLength = x.Stream3VertexReadLength = x.Stream0VertexReadLength;
     return put_cmd(b, x) != nullptr;
 }
 
@@ -525,7 +547,7 @@ void emit_geometry_stages(Device& d, Batch& b, const DrawSetup& s, const StageSt
     g.DispatchGRFStartRegisterForURBData = gs.grf_start, g.VertexURBEntryReadLength = gs.urb_read_regs;
     g.OutputTopology = s.gs_out == S::GsPrim::kPoints ? 1 : s.gs_out == S::GsPrim::kLines ? 3 : 5; // list or strips
     g.OutputVertexSize = (gs.vue_slots + 1) / 2 * 2 - 1;
-    g.ControlDataFormat = T3DSTATE_GS::GSCTL_CUT, g.ControlDataHeaderSize = gs.gs_ctl_hwords;
+    g.ControlDataFormat = gs.gs_streams > 1 ? T3DSTATE_GS::GSCTL_SID : T3DSTATE_GS::GSCTL_CUT, g.ControlDataHeaderSize = gs.gs_ctl_hwords;
     // the provoking vertex of the odd triangles of a strip keeps its place
     g.ReorderMode = s.rs.flags & abi::kPipeRsFlatFirst ? T3DSTATE_GS::LEADING : T3DSTATE_GS::TRAILING;
     if (gs.scratch) g.PerThreadScratchSpace = scratch_code(r.scratch_thread[2]), g.ScratchSpaceBasePointer = r.scratch[2].gtt;

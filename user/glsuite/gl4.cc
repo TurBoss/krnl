@@ -603,19 +603,23 @@ void gpu_shader5() {
 #define GS5_HEAD "#version 150\n#extension GL_ARB_gpu_shader5 : require\n"
     const GLuint p = glCreateProgram();
     attach(p, GL_VERTEX_SHADER, "#version 150\nflat out int id; void main() { id = gl_VertexID; gl_Position = vec4(0); }");
-    attach(p, GL_GEOMETRY_SHADER, GS5_HEAD "layout(points, invocations = 2) in; layout(points, max_vertices = 3) out;\n"
-                                           "flat in int id[]; layout(stream = 0) out float a; layout(stream = 1) out float b;\n"
+    attach(p, GL_GEOMETRY_SHADER, GS5_HEAD "layout(points, invocations = 2) in; layout(points, max_vertices = 4) out;\n"
+                                           "flat in int id[]; layout(stream = 0) out float a; layout(stream = 1) out float b; layout(stream = 2) out float c;\n"
                                            "void main() { a = id[0] * 2 + gl_InvocationID; EmitStreamVertex(0); EndStreamPrimitive(0);\n"
-                                           "  for (int i = 0; i < 2; ++i) { b = 100 + id[0] * 4 + gl_InvocationID * 2 + i; EmitStreamVertex(1); EndStreamPrimitive(1); } }");
+                                           "  for (int i = 0; i < 2; ++i) { b = 100 + id[0] * 4 + gl_InvocationID * 2 + i; EmitStreamVertex(1); EndStreamPrimitive(1); }\n"
+                                           "  if (id[0] > 0) { c = 1; EmitStreamVertex(2); EndStreamPrimitive(2); } }");
     const char* names[3] = {"a", "gl_NextBuffer", "b"};
     glTransformFeedbackVaryings(p, 3, names, GL_INTERLEAVED_ATTRIBS), link(p);
-    GLuint b[2], q[2], made[2] = {0, 0};
-    glGenBuffers(2, b), glGenQueries(2, q);
+    GLuint b[2], q[3], made[3] = {0, 0, 0};
+    glGenBuffers(2, b), glGenQueries(3, q);
     for (GLuint i = 0; i < 2; ++i) glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, i, b[i]), glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, 64, nullptr, GL_DYNAMIC_COPY);
     for (GLuint i = 0; i < 2; ++i) glBeginQueryIndexed(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, i, q[i]);
+    glBeginQueryIndexed(GL_PRIMITIVES_GENERATED, 2, q[2]); // nothing of stream 2 is captured
     glEnable(GL_RASTERIZER_DISCARD);
     glUseProgram(p), glBeginTransformFeedback(GL_POINTS), glDrawArrays(GL_POINTS, 0, 3), glEndTransformFeedback();
     glDisable(GL_RASTERIZER_DISCARD);
+    glEndQueryIndexed(GL_PRIMITIVES_GENERATED, 2), glGetQueryObjectuiv(q[2], GL_QUERY_RESULT, &made[2]);
+    if (made[2] != 4) printf("  stream 2: %u primitives, not 4\n", made[2]), g_ok = false;
     for (GLuint i = 0; i < 2; ++i) {
         GLfloat v[12] = {};
         const GLuint n = i ? 12 : 6;
@@ -639,7 +643,7 @@ void gpu_shader5() {
         glUniform1i(glGetUniformLocation(f, "n"), n), clear(), draw(), read();
         expect(9, 20, 0.25f, n ? 0.25f : 1, n ? 0.75f : 0.375f);
     }
-    glActiveTexture(GL_TEXTURE0), glDeleteTextures(2, t), glDeleteBuffers(2, b), glDeleteQueries(2, q), glDeleteProgram(p), glDeleteProgram(f);
+    glActiveTexture(GL_TEXTURE0), glDeleteTextures(2, t), glDeleteBuffers(2, b), glDeleteQueries(3, q), glDeleteProgram(p), glDeleteProgram(f);
 }
 
 // Functions that uniforms select per stage, with arguments, results and an array
