@@ -92,7 +92,7 @@ VInst& Isel::push(VInst v) {
         return o;
     };
     auto put = [&](uint32_t k, Opnd o) { i.src[k] = o.r, v.vs[k] = o.v; };
-    if (two && i.src[0].is_imm()) {
+    if (two && i.src[0].is_imm() && i.src[0].type != Type::kDF) { // lower_constants() takes those, too
         if (!i.src[1].is_imm() && commutative(i)) {
             const Opnd x = take(0), y = take(1);
             put(0, y), put(1, x);
@@ -157,7 +157,7 @@ void Isel::plan_scratch() {
     for (const S::TempArray& a : m.arrays) {
         ScratchArray x{a.first, a.len, 0, 0, 0};
         for (const S::Inst& in : m.code)
-            if (in.dst.file == S::File::kTemp && array_of(in.dst.index) == &a) x.mask |= in.dst.mask & S::kMaskAll;
+            if (in.dst.file == S::File::kTemp && array_of(in.dst.index) == &a) x.mask |= written(in);
         const uint32_t n = static_cast<uint32_t>(__builtin_popcount(x.mask));
         x.comps = static_cast<uint8_t>(n == 3 ? 4 : n); // power of two strides
         used += x.len * x.comps;
@@ -280,6 +280,7 @@ Opnd Isel::fetch_raw(const S::Src& s, uint32_t comp) {
     case S::File::kTemp:
         if (const ScratchArray* a = scratch_array(s.index)) return scratch_read(*a, s, c);
         if (s.rel != S::kNoRel) return array_read(s, c);
+        if (dbl_lives(s.index, c / 2)) return dbl_dword(dbl_home(s.index * 2 + c / 2), c % 2, vtmp(Type::kUD));
         return vreg(temp_v(s.index, c), Type::kUD);
     case S::File::kOutput: return m.stage == S::Stage::kTessCtrl ? hs_output(s, c) : vreg(out_v(s.index, c), Type::kUD);
     case S::File::kInput: return S::vertex_arrays(m.stage) ? gs_input(s, c) : input(s.index, c);
@@ -350,6 +351,7 @@ Opnd Isel::dst_comp(const S::Dst& d, uint32_t c) {
 
 void Isel::store(const S::Dst& d, uint32_t c, Opnd v) {
     if (in_memory(d)) array_write(d, c, v);
+    else if (d.file == S::File::kTemp && dbl_lives(d.index, c / 2)) dbl_put(dbl_home(d.index * 2 + c / 2), c % 2, v, false);
     else emit(Op::kMov, dst_comp(d, c), typed(v, Type::kUD));
 }
 
@@ -407,8 +409,33 @@ void Isel::mul_word(Opnd d, Opnd a, Opnd w) {
     emit(Op::kMul, d, w, a);
 }
 
+// Results of a mask or a shift show it, which is enough for the digits of lower_doubles()
+void Isel::note_words(const S::Inst& in) {
+    const S::OpClass cls = S::op_info(in.op).cls;
+    if (cls == S::OpClass::kCtl) ++block;
+    if (in.dst.file != S::File::kTemp || in.dst.rel != S::kNoRel || array_of(in.dst.index)) return;
+    const auto bounded = [&](const S::Src& s, uint32_t c, uint32_t least, uint32_t most) {
+        const uint32_t v = s.file == S::File::kImm ? m.imm[s.index * 4 + S::swz_comp(s.swizzle, c)] : 0u;
+        return s.file == S::File::kImm && v >= least && v <= most;
+    };
+    uint32_t found = 0; // before the write: sources may be the old value
+    for (uint32_t c = 0; c < 4; ++c) {
+        const bool word = in.op == S::Op::kAnd    ? bounded(in.src[0], c, 0, 0xffff) || bounded(in.src[1], c, 0, 0xffff) || is_word(in.src[0], c) || is_word(in.src[1], c)
+                          : in.op == S::Op::kUShr ? bounded(in.src[1], c, 16, 31) || is_word(in.src[0], c)
+                                                  : in.op == S::Op::kMov && is_word(in.src[0], c);
+        found |= uint32_t{word} << c;
+    }
+    const uint8_t mask = S::double_result(in.op) ? S::double_words(in.dst.mask) : in.dst.mask;
+    for (uint32_t c = 0; c < 4; ++c)
+        if (mask >> c & 1) words[in.dst.index * 4 + c] = found >> c & 1 ? block : 0;
+}
+
+bool Isel::is_word(const S::Src& s, uint32_t comp) const {
+    return s.file == S::File::kTemp && s.rel == S::kNoRel && !s.neg && !s.abs && words[s.index * 4 + S::swz_comp(s.swizzle, comp)] == block;
+}
+
 // D x D -> low 32 bits on Gen12 without a dword multiplier (fs_visitor::lower_mul_dword_inst).
-void Isel::imul(Opnd d, Opnd a, Opnd b) {
+void Isel::imul(Opnd d, Opnd a, Opnd b, bool word_a, bool word_b) {
     const Opnd lo = vtmp(Type::kUD), hi = vtmp(Type::kUD);
     a = typed(a, Type::kUD);
     if (a.r.is_imm() && b.r.is_imm()) {
@@ -418,6 +445,9 @@ void Isel::imul(Opnd d, Opnd a, Opnd b) {
     if (a.r.is_imm() && !b.r.is_imm()) { // the halves are taken from b, which alone may be immediate
         const Opnd t = a;
         a = typed(b, Type::kUD), b = t;
+    } else if (word_a && !word_b && !b.r.is_imm()) {
+        const Opnd t = a;
+        a = typed(b, Type::kUD), b = t, word_b = true;
     }
     if (a.r.is_imm() || a.r.neg || a.r.abs) a = materialize(a); // Wa_1604601757: no modifiers with a word source
     if (b.r.is_imm()) {
@@ -439,6 +469,7 @@ void Isel::imul(Opnd d, Opnd a, Opnd b) {
         const bool one = b.r.width == 1 && !b.r.vstride && !b.r.hstride; // uniform: one value for all channels
         auto words = [&](Reg r) { return one ? scalar(r) : region(r, 16, 8, 2); };
         b0.r = words(retype(b.r, Type::kUW));
+        if (word_b) return mul_word(typed(d, Type::kUD), a, b0);
         b1.r = words(offset(retype(b.r, Type::kUW), 2));
         mul_word(lo, a, b0);
         mul_word(hi, a, b1);
@@ -632,7 +663,7 @@ void Isel::alu(const S::Inst& in, uint32_t c, Opnd d) {
         emit(Op::kAdd, dd, D(0), b);
         break;
     }
-    case S::Op::kIMul: imul(dd, D(0), D(1)); break;
+    case S::Op::kIMul: imul(dd, D(0), D(1), is_word(in.src[0], c), is_word(in.src[1], c)); break;
     case S::Op::kINeg: {
         Opnd a = D(0);
         if (a.r.is_imm()) a = materialize(a);
@@ -764,6 +795,7 @@ void Isel::inst(const S::Inst& in) {
     }
     if (oi.cls == S::OpClass::kTex) return tex(in);
     if (S::is_interp(in.op)) return interpolate(in);
+    if (fp.on && S::is_double(in.op)) return dbl_op(in);
 
     if (in.op == S::Op::kVoteAny) {
         const Opnd r = vote(in);
@@ -774,7 +806,8 @@ void Isel::inst(const S::Inst& in) {
 
     uint8_t mask = in.dst.mask & S::kMaskAll;
     const bool dp = in.op == S::Op::kDp2 || in.op == S::Op::kDp3 || in.op == S::Op::kDp4;
-    const bool via_tmp = in_memory(in.dst) || overlaps(in);
+    const bool packed = in.dst.file == S::File::kTemp && (dbl_lives(in.dst.index, 0) || dbl_lives(in.dst.index, 1));
+    const bool via_tmp = in_memory(in.dst) || packed || overlaps(in);
     Opnd res[4];
     if (dp) {
         const uint32_t nc = in.op == S::Op::kDp2 ? 2 : in.op == S::Op::kDp3 ? 3 : 4;
@@ -833,7 +866,7 @@ Opnd Isel::vote(const S::Inst& x) {
 
 const char* Isel::run() {
     const uint32_t nt = m.temps, no = static_cast<uint32_t>(m.outputs.size());
-    if (!tv.resize(size_t{nt} * 4) || !ov.resize(size_t{no} * 4)) return "out of memory";
+    if (!tv.resize(size_t{nt} * 4) || !words.resize(size_t{nt} * 4) || !ov.resize(size_t{no} * 4)) return "out of memory";
     for (uint32_t& v : tv) v = kNoV;
     for (uint32_t& v : ov) v = kNoV;
     if (m.stage == S::Stage::kCompute) {
@@ -845,6 +878,8 @@ const char* Isel::run() {
     if (const char* e = plan_constants()) return e;
     if (const char* e = prologue()) return e;
     plan_scratch();
+    fp.on = S::double_ops(m) && g.has(Type::kDF);
+    if (fp.on && (!fp.held.resize((size_t{nt} + m.inputs.size()) * 2) || !dbl_plan())) return "out of memory";
     if (err) return err;
     // outputs start at 0 like the IR defines
     const bool control = m.stage == S::Stage::kTessCtrl; // whose outputs are in the URB
@@ -865,8 +900,12 @@ const char* Isel::run() {
         if (err) break;
         if (g.verx10 < 70 && in.op == S::Op::kEmit && in.unit == static_cast<uint8_t>(Gs6::kTail)) returned = false;
         if (returned) continue;
-        inst(in);
-        if (control && in.dst.file == S::File::kOutput && !err) hs_store(in.dst);
+        if (fp.on) dbl_flow(in);
+        fp.on && !S::is_double(in.op) ? dbl_other(in) : inst(in);
+        note_words(in);
+        S::Dst d = in.dst;
+        d.mask = written(in);
+        if (control && d.file == S::File::kOutput && !err) hs_store(d);
     }
     if (err) return err;
     if (!flow.empty()) return "unbalanced control flow";

@@ -53,6 +53,7 @@ bool remote_pipe_open(UsbHcd* hcd, UsbPipe* p) {
     i.max_pkt   = p->max_pkt;
     i.max_burst = p->max_burst;
     i.interval  = p->interval;
+    i.streams   = static_cast<uint16_t>(p->streams);
     i.slots     = p->slots;
     i.bufs      = p->bufs;
     i.buf_size  = p->buf_size;
@@ -76,6 +77,7 @@ void remote_pipe_queue(UsbHcd* /*hcd*/, UsbPipe* p, uint32_t n) {
     abi::UsbRing::Entry& e = r->xfer[n & (p->slots - 1u)];
     e.buf = x.buf;
     e.len = x.len;
+    e.stream = x.stream;
     e.status = abi::kUsbPending;
     __atomic_store_n(&r->tail, n + 1u, __ATOMIC_SEQ_CST);
     if (!__atomic_load_n(&g_events->idle, __ATOMIC_SEQ_CST) || !__atomic_exchange_n(&g_events->idle, 0u, __ATOMIC_SEQ_CST)) return;
@@ -105,10 +107,7 @@ bool remote_pipe_wait(UsbHcd* /*hcd*/, UsbPipe* p, uint32_t ms) {
     const uint32_t seen = client_arm();
     const abi::UsbRing* r = ring_of(p);
     if (__atomic_load_n(&r->gone, __ATOMIC_SEQ_CST) || __atomic_load_n(&r->done, __ATOMIC_SEQ_CST) != p->done) return false;
-    abi::Sqe q = usr::make_sqe(abi::OpCode::kFutexWait, 0, reinterpret_cast<uintptr_t>(client_event()), sizeof(uint32_t), seen, 225);
-    q.aux[0] = ms ? ms : 1u;
-    (void)usr::ring_call(*g_ring, q);
-    return __atomic_load_n(client_event(), __ATOMIC_ACQUIRE) == seen;
+    return client_wait(seen, ms);
 }
 
 bool remote_pipe_reset(UsbHcd* hcd, UsbPipe* p) { return request(abi::UsbOp::kPipeReset, self(hcd)->id, p->hc_id) == abi::kErrOk; }
@@ -157,6 +156,8 @@ bool client_attach(abi::IoRing& ring, uint32_t wait_ms) {
     return g_events != nullptr;
 }
 
+abi::IoRing& client_ring() { return *g_ring; }
+
 uint32_t client_generation() { return g_events ? __atomic_load_n(&g_events->devices, __ATOMIC_ACQUIRE) : 0u; }
 
 bool client_next(uint32_t after, abi::UsbDevInfo* info) {
@@ -176,6 +177,7 @@ UsbHcd* client_open(const abi::UsbDevInfo& info) {
     b.remote       = true;
     b.ring         = g_ring;
     b.max_buf      = info.max_buf;
+    b.max_streams  = info.max_streams;
     b.control_xfer = remote_control;
     b.pipe_open    = remote_pipe_open;
     b.pipe_queue   = remote_pipe_queue;
@@ -231,7 +233,24 @@ bool client_claim(UsbHcd* hcd, uint8_t iface, const char* driver) {
     return request(abi::UsbOp::kClaim, self(hcd)->id, iface) == abi::kErrOk;
 }
 
+bool client_reset(UsbHcd* hcd) {
+    while (hcd->pipes) usb_pipe_close(hcd, hcd->pipes);
+    return request(abi::UsbOp::kReset, self(hcd)->id) == abi::kErrOk;
+}
+
+bool client_present(uint32_t id) {
+    abi::UsbDevInfo info{};
+    return id && client_next(id - 1u, &info) && info.id == id;
+}
+
 const uint32_t* client_event() { return g_events ? &g_events->event : nullptr; }
+
+bool client_wait(uint32_t seen, uint32_t ms) {
+    abi::Sqe q = usr::make_sqe(abi::OpCode::kFutexWait, 0, reinterpret_cast<uintptr_t>(client_event()), sizeof(uint32_t), seen, 225);
+    q.aux[0] = ms ? ms : 1u;
+    (void)usr::ring_call(*g_ring, q);
+    return __atomic_load_n(client_event(), __ATOMIC_ACQUIRE) == seen;
+}
 
 uint32_t client_arm() {
     const uint32_t seen = __atomic_load_n(&g_events->event, __ATOMIC_SEQ_CST);

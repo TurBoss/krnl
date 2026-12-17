@@ -1428,7 +1428,7 @@ void tex_gen_mips_cpu(GlTexture& t) {
     GlContext& g = ctx();
     const uint32_t base = t.base_level > 0 ? static_cast<uint32_t>(t.base_level) : 0u;
     const bool is3d = t.target == GL_TEXTURE_3D;
-    uint32_t w = level_dim(t.width, base), h = level_dim(t.height, base), d = tex_slices(t, t.depth, base);
+    uint32_t w = level_dim(t.width, base), h = level_dim(t.height, base), d = t.target == GL_TEXTURE_CUBE_MAP ? kCubeFaces : tex_slices(t, t.depth, base);
     const uint32_t top = t.pipe_levels ? t.pipe_levels - 1u : 0u;
     const uint32_t q = t.max_level >= 0 && static_cast<uint32_t>(t.max_level) < top ? static_cast<uint32_t>(t.max_level) : top;
     if (base >= q) return;
@@ -1463,7 +1463,10 @@ void tex_gen_mips_cpu(GlTexture& t) {
         if (srgb && !enc.copy_from(dst)) return set_err(GL_OUT_OF_MEMORY);
         for (size_t i = 0; srgb && i < enc.size(); ++i)
             if (i % 4u != 3u) enc[i] = gpu::sw::srgb_encode(enc[i]);
-        glsl_tex_image(t, l, 0, 0, dw, dh, dw, GL_RGBA, GL_FLOAT, srgb ? enc.data() : dst.data(), true, false, 0, dd);
+        const float* px = srgb ? enc.data() : dst.data();
+        for (uint32_t f = 0; f < kCubeFaces && t.target == GL_TEXTURE_CUBE_MAP; ++f)
+            glsl_tex_image(t, l, 0, 0, dw, dh, dw, GL_RGBA, GL_FLOAT, px + size_t{f} * dw * dh * 4u, true, false, f);
+        if (t.target != GL_TEXTURE_CUBE_MAP) glsl_tex_image(t, l, 0, 0, dw, dh, dw, GL_RGBA, GL_FLOAT, px, true, false, 0, dd);
         if (!src.copy_from(dst)) return set_err(GL_OUT_OF_MEMORY);
         w = dw, h = dh, d = dd;
     }

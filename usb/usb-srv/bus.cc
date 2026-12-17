@@ -59,7 +59,7 @@ void remove(Device* d) {
         c = g_devices; // the list has changed
     }
     UsbHcd* hcd = d->host->hcd;
-    device_removed(d);
+    device_pipes_gone(d);
     usb_pipe_close(hcd, &d->status);
     if (hcd->detach) hcd->detach(hcd, d->dev.addr);
     d->host->used[d->dev.addr / 32u] &= ~(1u << (d->dev.addr % 32u));
@@ -105,6 +105,22 @@ void prove_irq(Device* d) {
     d->host->irq_seen = true;
 }
 
+// Gives the device that answers at address 0 the address `addr` and reads its device descriptor.
+bool address(Device* d, uint8_t addr) {
+    UsbDevice& v = d->dev;
+    constexpr uint16_t kValue = kDescDevice << 8;
+    v.addr = 0u;
+    v.ep0_max_pkt = v.speed == UsbSpeed::kSuper ? 512u : v.speed == UsbSpeed::kHigh ? 64u : 8u;
+    // The first 8 bytes hold bMaxPacketSize0.
+    if (ctrl(*d, make_setup(0x80u, kReqGetDescriptor, kValue, 0u, 8u), d->desc) < 8) return false;
+    const uint8_t mps0 = d->desc[7];
+    if (v.speed != UsbSpeed::kSuper && (mps0 == 8u || mps0 == 16u || mps0 == 32u || mps0 == 64u)) v.ep0_max_pkt = mps0;
+    if (ctrl(*d, make_setup(0x00u, kReqSetAddress, addr, 0u, 0u)) < 0) return false;
+    v.addr = addr;
+    usb_sleep_ms(g_ring, 2u);
+    return ctrl(*d, make_setup(0x80u, kReqGetDescriptor, kValue, 0u, 18u), d->desc) >= 18;
+}
+
 // Enumerates the device that answers at address 0.
 bool attach(Host* h, Device* parent, uint8_t port, UsbSpeed speed) {
     UsbHcd* hcd = h->hcd;
@@ -120,19 +136,9 @@ bool attach(Host* h, Device* parent, uint8_t port, UsbSpeed speed) {
     d->depth = parent ? static_cast<uint8_t>(parent->depth + 1u) : 0u;
     UsbDevice& v = d->dev;
     v.speed = speed;
-    v.ep0_max_pkt = speed == UsbSpeed::kSuper ? 512u : speed == UsbSpeed::kHigh ? 64u : 8u;
-
-    uint8_t desc[18]{};
-    constexpr uint16_t kValue = kDescDevice << 8;
+    const uint8_t* desc = d->desc;
     const bool ok = [&] {
-        // The first 8 bytes hold bMaxPacketSize0.
-        if (ctrl(*d, make_setup(0x80u, kReqGetDescriptor, kValue, 0u, 8u), desc) < 8) return false;
-        const uint8_t mps0 = desc[7];
-        if (speed != UsbSpeed::kSuper && (mps0 == 8u || mps0 == 16u || mps0 == 32u || mps0 == 64u)) v.ep0_max_pkt = mps0;
-        if (ctrl(*d, make_setup(0x00u, kReqSetAddress, addr, 0u, 0u)) < 0) return false;
-        v.addr = addr;
-        usb_sleep_ms(g_ring, 2u);
-        if (ctrl(*d, make_setup(0x80u, kReqGetDescriptor, kValue, 0u, 18u), desc) < 18) return false;
+        if (!address(d, addr)) return false;
         v.dev_class = desc[4];
         v.vendor    = abi::rd_le16(desc + 8);
         v.product   = abi::rd_le16(desc + 10);
@@ -173,9 +179,33 @@ int32_t port_feature(Device* hub, bool set, uint16_t feature, uint32_t port) {
     return ctrl(*hub, make_setup(0x23u, set ? 0x03u : 0x01u, feature, static_cast<uint16_t>(port), 0u));
 }
 
+enum class PortReset : uint8_t { kReady, kRetry, kGone };
+
+// Resets port `port` of a hub, whose device then answers at address 0.
+PortReset hub_port_reset(Device* hub, uint32_t port, UsbSpeed* speed) {
+    uint8_t st[4]{};
+    if (port_feature(hub, true, kPortReset, port) < 0) return PortReset::kGone;
+    bool ready = false;
+    for (uint32_t t = 0; t < 50u && !ready; ++t) {
+        usb_sleep_ms(g_ring, 10u);
+        if (!port_status(hub, port, st)) return PortReset::kGone;
+        ready = (st[0] & 0x13u) == 0x03u; // connected, enabled, reset finished
+    }
+    (void)port_feature(hub, false, 20u, port); // C_PORT_RESET
+    (void)port_feature(hub, false, 16u, port); // C_PORT_CONNECTION
+    if (!(st[0] & 1u)) return PortReset::kGone;
+    if (!ready) return PortReset::kRetry;
+    const uint16_t bits = abi::rd_le16(st);
+    *speed = hub->dev.speed == UsbSpeed::kSuper ? UsbSpeed::kSuper
+           : (bits & 0x0200u) ? UsbSpeed::kLow : (bits & 0x0400u) ? UsbSpeed::kHigh : UsbSpeed::kFull;
+    usb_sleep_ms(g_ring, 10u); // reset recovery
+    UsbHcd* hcd = hub->host->hcd;
+    return !hcd->hub_child_attach || hcd->hub_child_attach(hcd, hub->dev.addr, static_cast<uint8_t>(port), hub->hub_ports, *speed)
+               ? PortReset::kReady : PortReset::kRetry;
+}
+
 // Port numbers of a hub start at 1.
 void hub_port(Device* hub, uint32_t port) {
-    const bool ss = hub->dev.speed == UsbSpeed::kSuper;
     uint8_t st[4]{};
     if (!port_status(hub, port, st)) return;
     const uint16_t changes = abi::rd_le16(st + 2);
@@ -191,25 +221,9 @@ void hub_port(Device* hub, uint32_t port) {
     if (changes & 1u) usb_sleep_ms(g_ring, 100u); // debounce
 
     for (uint32_t tries = 0; tries < 3u; ++tries) {
-        if (port_feature(hub, true, kPortReset, port) < 0) return;
-        bool ready = false;
-        for (uint32_t t = 0; t < 50u && !ready; ++t) {
-            usb_sleep_ms(g_ring, 10u);
-            if (!port_status(hub, port, st)) return;
-            ready = (st[0] & 0x13u) == 0x03u; // connected, enabled, reset finished
-        }
-        (void)port_feature(hub, false, 20u, port); // C_PORT_RESET
-        (void)port_feature(hub, false, 16u, port); // C_PORT_CONNECTION
-        if (!(st[0] & 1u)) return;
-        if (!ready) continue;
-        const uint16_t bits = abi::rd_le16(st);
-        const UsbSpeed speed = ss ? UsbSpeed::kSuper
-                             : (bits & 0x0200u) ? UsbSpeed::kLow : (bits & 0x0400u) ? UsbSpeed::kHigh : UsbSpeed::kFull;
-        usb_sleep_ms(g_ring, 10u); // reset recovery
-        UsbHcd* hcd = hub->host->hcd;
-        if (hcd->hub_child_attach &&
-            !hcd->hub_child_attach(hcd, hub->dev.addr, static_cast<uint8_t>(port), hub->hub_ports, speed)) continue;
-        if (attach(hub->host, hub, static_cast<uint8_t>(port - 1u), speed)) return;
+        UsbSpeed speed = UsbSpeed::kFull;
+        const PortReset r = hub_port_reset(hub, port, &speed);
+        if (r == PortReset::kGone || (r == PortReset::kReady && attach(hub->host, hub, static_cast<uint8_t>(port - 1u), speed))) return;
     }
 }
 
@@ -400,6 +414,56 @@ bool device_configure(Device* d, uint8_t value) {
         d->dev.config_val = value;
         return true;
     }
+    return false;
+}
+
+bool device_reset(Device* d) {
+    Host* h = d->host;
+    UsbHcd* hcd = h->hcd;
+    const UsbDevice was = d->dev;
+    uint8_t desc[18];
+    __builtin_memcpy(desc, d->desc, sizeof(desc));
+    device_pipes_gone(d);
+    Device* const hub = d->parent;
+    const uint8_t port = d->port;
+    const bool replaced = !hub && hcd->port_changed(hcd, port); // since the last look
+    bool ok = false, there = !replaced;
+    if (hub && hcd->detach) hcd->detach(hcd, was.addr);
+    for (uint32_t tries = 0; there && !ok && tries < 3u; ++tries) {
+        bool ready = false;
+        if (hub) {
+            const PortReset r = hub_port_reset(hub, port + 1u, &d->dev.speed);
+            ready = r == PortReset::kReady;
+            there = r != PortReset::kGone;
+        } else {
+            ready = hcd->port_reset(hcd, port, &d->dev.speed);
+            there = hcd->port_connected(hcd, port);
+            usb_sleep_ms(g_ring, 10u); // reset recovery
+        }
+        ok = ready && address(d, was.addr);
+        if (ready && !ok && hub && hcd->detach) hcd->detach(hcd, d->dev.addr);
+    }
+    const bool answers = ok;
+    usr::Vec<uint8_t> config;
+    for (uint8_t i = 0; ok && i < was.configs; ++i) if (read_config(*d, i, &config) && config[5] == was.config_val) break;
+    ok = ok && d->dev.speed == was.speed && __builtin_memcmp(desc, d->desc, sizeof(desc)) == 0 && config.size() == d->config.size() &&
+         __builtin_memcmp(config.data(), d->config.data(), config.size()) == 0 &&
+         ctrl(*d, make_setup(0x00u, kReqSetConfig, was.config_val, 0u, 0u)) >= 0;
+    {
+        usr::KlogLine log(g_ring);
+        log_port(log, h, hub, port);
+        log.s(ok ? " reset" : " did not come back from a reset");
+    }
+    if (ok) {
+        if (!hub) (void)hcd->port_changed(hcd, port); // of the reset itself
+        return true;
+    }
+    d->dev.addr = was.addr;
+    remove(d);
+    if (!hub) h->connected[port] = !answers && !replaced && hcd->port_connected(hcd, port) ? 1u : 0u;
+    if (!answers && !replaced) return false; // left alone until it is plugged in again
+    if (hub) hub_port(hub, port + 1u);
+    else root_port(h, port);
     return false;
 }
 

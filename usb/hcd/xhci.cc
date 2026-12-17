@@ -1,4 +1,4 @@
-// USB 3.x xHCI host controller driver (control, queued bulk/interrupt pipes, USB 2.0 and 3.x hubs)
+// USB 3.x xHCI host controller driver (control, queued bulk/interrupt pipes, bulk streams, USB 2.0 and 3.x hubs)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -55,6 +55,31 @@ constexpr uint32_t kPortChanges = 0x00FE0000u; // write-1-to-clear change bits
 constexpr uint32_t kRingTrbs = 256; // one 4 KiB page, the last TRB links back
 constexpr uint32_t kPage = 4096;
 
+// Memory of a pipe with streams: the linear stream context array, then one small ring per stream
+struct StreamLayout {
+    uint32_t contexts; // power of two, the one of stream 0 is reserved
+    uint32_t trbs;     // per ring
+    uint32_t first;    // offset of the ring of stream 1
+    uint32_t total;
+};
+
+StreamLayout stream_layout(const UsbPipe& p) {
+    StreamLayout l{4u, 8u, 0u, 0u};
+    while (l.contexts <= p.streams) l.contexts *= 2u;
+    while (l.trbs < p.slots * 2u) l.trbs *= 2u;
+    const uint32_t ring = l.trbs * static_cast<uint32_t>(sizeof(XhciTrb));
+    l.first = (l.contexts * 16u + ring - 1u) & ~(ring - 1u);
+    l.total = l.first + p.streams * ring;
+    return l;
+}
+
+// Offset of the ring that carries the transfers of `stream`
+uint32_t ring_offset(const UsbPipe& p, uint32_t stream) {
+    if (!p.streams) return 0u;
+    const StreamLayout l = stream_layout(p);
+    return l.first + (stream - 1u) * l.trbs * static_cast<uint32_t>(sizeof(XhciTrb));
+}
+
 struct XhciSlot {
     XhciSlot* next = nullptr;
     uint8_t   slot_id = 0;
@@ -90,6 +115,7 @@ struct XhciHcd {
     uint32_t cmd_enq = 0, cmd_cycle = 1, evt_deq = 0, evt_cycle = 1;
     XhciSlot* slots = nullptr;
     XhciSlot* fresh = nullptr; // answers at address 0
+    uint32_t  retry_port = 0;  // number of a root port whose device was not addressed, 0 = none
 
     bool      cmd_done = false;
     bool      port_event = false; // a root port has changed
@@ -105,7 +131,7 @@ struct XhciHcd {
 
     // Writes one TRB; the cycle bit goes last and hands it to the controller. Returns its index.
     static uint32_t push(uintptr_t ring_va, uint64_t ring_pa, uint32_t* enq, uint32_t* cycle, uint64_t param, uint32_t status,
-                         uint32_t ctrl) {
+                         uint32_t ctrl, uint32_t trbs = kRingTrbs) {
         auto* t = reinterpret_cast<volatile XhciTrb*>(ring_va);
         auto put = [&](uint32_t i, uint64_t p, uint32_t s, uint32_t c) {
             t[i].param = abi::cpu_to_le64(p);
@@ -113,7 +139,7 @@ struct XhciHcd {
             usb_mb();
             t[i].ctrl = abi::cpu_to_le32(c | *cycle);
         };
-        if (*enq == kRingTrbs - 1u) {
+        if (*enq == trbs - 1u) {
             put(*enq, ring_pa, 0u, (kTrbLink << 10) | (1u << 1));
             *enq = 0;
             *cycle ^= 1u;
@@ -137,9 +163,12 @@ struct XhciHcd {
             if (p->hc_id != ((static_cast<uint32_t>(slot) << 8) | dci)) continue;
             if (p->done == p->tail || (cc >= kCcStopped && cc <= kCcStoppedShort)) return;
             uint32_t n = p->done;
-            while (n != p->tail && trb != p->hc_pa + p->slot(n).hw * sizeof(XhciTrb)) ++n;
+            auto is_at = [&](const UsbXfer& t) {
+                return t.state == XferState::kPending && trb == p->hc_pa + ring_offset(*p, t.stream) + t.hw * sizeof(XhciTrb);
+            };
+            while (n != p->tail && !is_at(p->slot(n))) ++n;
             if (n == p->tail) return; // left over from before a reset
-            for (; p->done != n; ++p->done) { // isochronous packets without an event missed their frame
+            for (; !p->streams && p->done != n; ++p->done) { // isochronous packets without an event missed their frame
                 p->slot(p->done).len = 0u;
                 p->slot(p->done).state = XferState::kError;
             }
@@ -147,7 +176,7 @@ struct XhciHcd {
             const bool ok = cc == kCcSuccess || cc == kCcShort;
             x.len = ok && rem <= x.len ? x.len - rem : 0u;
             x.state = ok ? XferState::kDone : XferState::kError;
-            ++p->done;
+            while (p->done != p->tail && p->slot(p->done).state != XferState::kPending) ++p->done;
             return;
         }
     }
@@ -237,7 +266,10 @@ struct XhciHcd {
         XhciSlot** link = &slots;
         while (*link && *link != s) link = &(*link)->next;
         if (*link) *link = s->next;
-        if (fresh == s) fresh = nullptr;
+        if (fresh == s) {
+            fresh = nullptr;
+            if (!s->depth) retry_port = s->port;
+        }
         usb_dma_free(s->va);
         usr::free(s);
     }
@@ -280,7 +312,12 @@ struct XhciHcd {
 
     bool configure_pipe(XhciSlot& s, UsbPipe* p, bool again) {
         const uint32_t dci = p->hc_id & 0xFFu;
-        __builtin_memset(reinterpret_cast<void*>(p->hc_va), 0, kPage);
+        const StreamLayout l = stream_layout(*p);
+        __builtin_memset(reinterpret_cast<void*>(p->hc_va), 0, p->streams ? l.total : kPage);
+        for (uint32_t i = 1; i <= p->streams; ++i) { // primary transfer ring, cycle state 1
+            reinterpret_cast<volatile uint64_t*>(p->hc_va)[i * 2u] = abi::cpu_to_le64((p->hc_pa + ring_offset(*p, i)) | (1u << 1) | 1u);
+            p->hc_streams[i - 1u] = UsbRingPos{0u, 1u};
+        }
         p->hc_enq = 0;
         p->hc_cycle = 1;
         if (dci > s.max_dci) s.max_dci = static_cast<uint8_t>(dci);
@@ -299,6 +336,11 @@ struct XhciHcd {
         const uint32_t type = (p->is_isoc ? 1u : p->is_intr ? 3u : 2u) + (p->is_in ? 4u : 0u);
         const uint32_t esit = p->is_intr || p->is_isoc ? p->max_pkt * (burst + 1u) : 0u;
         ep_ctx(dci, type, p->max_pkt, burst, interval, p->hc_pa, esit ? p->max_pkt : p->buf_size, esit);
+        if (p->streams) { // linear array of 2^(MaxPStreams + 1) contexts instead of a ring
+            uint32_t* c = in_ctx(dci + 1u);
+            c[0] |= abi::cpu_to_le32((static_cast<uint32_t>(__builtin_ctz(l.contexts)) - 1u) << 10 | 1u << 15);
+            c[2] = abi::cpu_to_le32(static_cast<uint32_t>(p->hc_pa));
+        }
         return command(pa + kInCtx, kTrbCfgEp, static_cast<uint32_t>(s.slot_id) << 24);
     }
 };
@@ -332,7 +374,7 @@ bool xhci_port_reset(UsbHcd* hcd, uint8_t port, UsbSpeed* out_speed) {
     const uintptr_t reg = port_reg(x, port);
 
     // A retry starts over with the devices found behind this port.
-    bool again = false;
+    bool again = x->retry_port == port + 1u;
     for (XhciSlot* s = x->slots; s;) {
         XhciSlot* next = s->next;
         if (s->port == port + 1u) {
@@ -341,6 +383,8 @@ bool xhci_port_reset(UsbHcd* hcd, uint8_t port, UsbSpeed* out_speed) {
         }
         s = next;
     }
+
+    x->retry_port = 0u;
 
     // USB 3.x links train to the enabled state by themselves; a link that failed to needs a warm reset.
     uint32_t st = mm32(reg);
@@ -367,7 +411,9 @@ bool xhci_port_reset(UsbHcd* hcd, uint8_t port, UsbSpeed* out_speed) {
         *out_speed = s.speed_id >= 4u ? UsbSpeed::kSuper : s.speed_id == 3u ? UsbSpeed::kHigh
                    : s.speed_id == 2u ? UsbSpeed::kLow : UsbSpeed::kFull;
     }
-    return x->attach(s);
+    if (x->attach(s)) return true;
+    x->retry_port = port + 1u;
+    return false;
 }
 
 bool xhci_hub_child_attach(UsbHcd* hcd, uint8_t hub_addr, uint8_t hub_port, uint8_t hub_nports, UsbSpeed speed) {
@@ -444,8 +490,12 @@ int32_t xhci_control_xfer(UsbHcd* hcd, uint8_t addr, UsbSpeed /*speed*/, uint16_
 bool xhci_pipe_open(UsbHcd* hcd, UsbPipe* p) {
     auto* x = self(hcd);
     XhciSlot* s = x->find(p->dev_addr);
-    if (!s || !p->ep_num || p->ep_num > 15u || p->slots >= kRingTrbs - 1u) return false;
-    p->hc_va = usb_dma_alloc(*hcd->ring, kPage, &p->hc_pa, hcd->dma_limit);
+    if (!s || !p->ep_num || p->ep_num > 15u || p->slots >= (p->streams ? kRingTrbs / 2u + 1u : kRingTrbs - 1u)) return false;
+    if (p->streams) {
+        p->hc_streams = static_cast<UsbRingPos*>(usr::malloc(p->streams * sizeof(UsbRingPos)));
+        if (!p->hc_streams) return false;
+    }
+    p->hc_va = usb_dma_alloc(*hcd->ring, p->streams ? stream_layout(*p).total : kPage, &p->hc_pa, hcd->dma_limit);
     if (!p->hc_va) return false;
     p->hc_id = (static_cast<uint32_t>(s->slot_id) << 8) | (p->ep_num * 2u + (p->is_in ? 1u : 0u));
     if (x->configure_pipe(*s, p, false)) return true;
@@ -456,9 +506,13 @@ bool xhci_pipe_open(UsbHcd* hcd, UsbPipe* p) {
 
 void xhci_pipe_queue(UsbHcd* hcd, UsbPipe* p, uint32_t n) {
     UsbXfer& t = p->slot(n);
-    t.hw = XhciHcd::push(p->hc_va, p->hc_pa, &p->hc_enq, &p->hc_cycle, t.buf == kNoBuf ? 0u : p->data_pa(t.buf), t.len,
-                         (p->is_isoc ? (kTrbIsoch << 10) | kTrbSia : kTrbNormal << 10) | kTrbIoc | (p->is_in ? kTrbIsp : 0u));
-    self(hcd)->doorbell(static_cast<uint8_t>(p->hc_id >> 8), p->hc_id & 0xFFu);
+    const uint32_t ring = ring_offset(*p, t.stream);
+    UsbRingPos* s = p->streams ? &p->hc_streams[t.stream - 1u] : nullptr;
+    t.hw = XhciHcd::push(p->hc_va + ring, p->hc_pa + ring, s ? &s->enq : &p->hc_enq, s ? &s->cycle : &p->hc_cycle,
+                         t.buf == kNoBuf ? 0u : p->data_pa(t.buf), t.len,
+                         (p->is_isoc ? (kTrbIsoch << 10) | kTrbSia : kTrbNormal << 10) | kTrbIoc | (p->is_in ? kTrbIsp : 0u),
+                         s ? stream_layout(*p).trbs : kRingTrbs);
+    self(hcd)->doorbell(static_cast<uint8_t>(p->hc_id >> 8), (p->hc_id & 0xFFu) | (static_cast<uint32_t>(t.stream) << 16));
 }
 
 void xhci_pipe_poll(UsbHcd* hcd, UsbPipe* /*p*/) { self(hcd)->poll(); }
@@ -488,7 +542,8 @@ void xhci_pipe_close(UsbHcd* hcd, UsbPipe* p) {
 }
 
 void xhci_detach(UsbHcd* hcd, uint8_t addr) {
-    if (XhciSlot* s = addr ? self(hcd)->find(addr) : nullptr) self(hcd)->drop_slot(s);
+    auto* x = self(hcd);
+    if (XhciSlot* s = addr ? x->find(addr) : x->fresh) x->drop_slot(s);
 }
 
 bool xhci_irq_ack(UsbHcd* hcd) {
@@ -609,6 +664,9 @@ UsbHcd* probe_xhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     b.ring = &ring;
     b.num_ports = static_cast<uint8_t>(nports);
     b.dma_limit = (hccparams1 & 1u) ? ~0ull : 0x100000000ull;
+    const uint32_t psa = (hccparams1 >> 12) & 0xFu; // MaxPSASize: up to 2^(psa + 1) contexts, stream 0 is reserved
+    b.max_streams = psa ? (2u << psa) - 1u : 0u;
+    if (b.max_streams > 0xFFFDu) b.max_streams = 0xFFFDu; // the IDs above have a meaning of their own
     x->op = mmio + caplen;
     x->db = mmio + dboff;
     x->rt = mmio + rtsoff;
@@ -630,6 +688,7 @@ UsbHcd* probe_xhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         return nullptr;
     }
 
+    usr::pci_dma_on(ring, pinfo);
     w32(x->op + 0x38u, max_slots);
     w64(x->op + 0x30u, x->pa + XhciHcd::kDcbaa);
     w64(x->op + 0x18u, (x->pa + XhciHcd::kCmd) | 1u);

@@ -10,6 +10,7 @@
 #include "core/shader/fmath.h"
 #include "core/shader/glsl.h"
 #include "core/shader/interp.h"
+#include "core/shader/spirv.h"
 #include "core/vec.h"
 #include "common/session.h"
 #ifdef GL_STATE_VERIFY
@@ -42,6 +43,8 @@ struct ShaderObj {
     bool del = false, compiled = false;
     uint32_t refs = 0;
     Vec<char> src;
+    Vec<uint32_t> module; // SPIR-V of glShaderBinary, kept until it is specialized
+    bool spirv = false, specialized = false;
     sl::Shader sh;
 };
 
@@ -53,7 +56,7 @@ struct BuiltinRef {
 // Fragment shader with lowered state: alpha function code and replaced texture coordinate sets
 struct FsVariant {
     // clamp: colour outputs to [0, 1]; flat: the unqualified one of two colours; up: dFdy for bottom-up targets;
-    // unmask: gl_SampleMask has no effect
+    // unmask: gl_SampleMask has no effect, of gl_SampleMaskIn only bit 0 is left
     uint32_t af, coords, faces, clamp, flat, up, unmask, id;
 };
 
@@ -74,7 +77,7 @@ struct ProgObj {
     uint32_t vs_id = 0, fs_id = 0, gs_id = 0, tc_id = 0, te_id = 0, cs_id = 0;
     int8_t fs_ddy = -1; // the fragment shader has y derivatives, -1 before the first draw
     int8_t views = -1;   // the last vertex stage selects a viewport
-    int8_t fs_mask = -1; // the same for gl_SampleMask
+    int8_t fs_mask = -1; // the same for gl_SampleMask and gl_SampleMaskIn
     Vec<uint32_t> cb[sl::kLinkStages]; // uniform storage per stage, 4 words per vec4 slot
     Vec<uint8_t> units;  // GL texture unit per sampler index
     int8_t clash = 0;    // samplers of different types share a unit, -1 when units changed
@@ -1468,6 +1471,10 @@ void link_program(ProgObj& p) {
     for (uint32_t s = 0; s < kBindStages; ++s) {
         if (num[kCs] && others) return set_log(p.log, "error: compute shaders do not link with shaders of other types");
         if (num[s] < 2) continue;
+        // The text has no rule for symbols two modules of one stage would share; Mesa refuses them too
+        for (GLuint name : p.attached)
+            if (const Obj* o = obj(name); o && o->kind == kObjShader && o->s->spirv && stage_of(o->s->type) == s)
+                return set_log(p.log, "error: more than one shader of a type with a SPIR-V module among them");
         if (!compile_combined_stage(p, kStageKinds[s].type, kStageKinds[s].stage, joined[s], p.log)) return;
         shs[s] = &joined[s];
     }
@@ -1508,16 +1515,16 @@ void install_program(ProgObj& p, sl::Program& np, bool keep, bool own_vs, bool o
     p.exec = false;
     p.prg = static_cast<sl::Program&&>(np);
     log_copy(p.log, p.prg.log);
-    bool cb_ok = true;
+    bool cb_ok = true; // reset() also forgets a failure of the link before
     for (uint32_t s = 0; s < sl::kLinkStages; ++s) {
-        p.cb[s].clear();
+        p.cb[s].reset();
         p.cb[s].append(p.prg.defaults[s].data(), p.prg.defaults[s].size());
         cb_ok &= !p.cb[s].failed();
     }
     p.sg_stale = kSgAll;
-    p.units.clear();
+    p.units.reset();
     p.units.resize(p.prg.samplers.size());
-    p.block_bind.clear();
+    p.block_bind.reset();
     p.block_bind.resize(p.prg.blocks.size());
     p.storage_bind.clear(), p.image_unit.clear();
     cb_ok &= p.storage_bind.resize(p.prg.storage.size()) && p.image_unit.resize(p.prg.images.size());
@@ -1785,13 +1792,13 @@ bool attr_source(const AttrIn& in, Src& s, float* cur, bool arrays = true) {
 
 float read_comp(const uint8_t* p, GLenum type, bool norm) {
     switch (type) {
-    case GL_BYTE: { int8_t v; __builtin_memcpy(&v, p, 1); return norm ? (2.0f * v + 1.0f) / 255.0f : v; }
+    case GL_BYTE: { int8_t v; __builtin_memcpy(&v, p, 1); return norm ? static_cast<float>(from_snorm(v, 8)) : v; }
     case GL_UNSIGNED_BYTE: return norm ? *p / 255.0f : *p;
-    case GL_SHORT: { int16_t v; __builtin_memcpy(&v, p, 2); return norm ? (2.0f * v + 1.0f) / 65535.0f : v; }
+    case GL_SHORT: { int16_t v; __builtin_memcpy(&v, p, 2); return norm ? static_cast<float>(from_snorm(v, 16)) : v; }
     case GL_UNSIGNED_SHORT: { uint16_t v; __builtin_memcpy(&v, p, 2); return norm ? v / 65535.0f : v; }
     case GL_INT: {
         int32_t v; __builtin_memcpy(&v, p, 4);
-        return norm ? static_cast<float>((2.0 * v + 1.0) / 4294967295.0) : static_cast<float>(v);
+        return norm ? static_cast<float>(from_snorm(v, 32)) : static_cast<float>(v);
     }
     case GL_UNSIGNED_INT: {
         uint32_t v; __builtin_memcpy(&v, p, 4);
@@ -2783,6 +2790,23 @@ uint32_t sample_mask_output(const gpu::shader::Module& m) {
     return o;
 }
 
+// gl_SampleMaskIn without multisample rasterization (OpenGL 4.6 section 15.2.2)
+void one_sample_input(gpu::shader::Module& m) {
+    namespace S = gpu::shader;
+    uint32_t i = 0;
+    while (i < m.inputs.size() && m.inputs[i].sem != S::Sem::kSampleMask) ++i;
+    if (i == m.inputs.size()) return;
+    const uint32_t t = m.temp(), one = m.imm_u(1, 1, 1, 1);
+    Vec<S::Inst> code = static_cast<Vec<S::Inst>&&>(m.code);
+    m.code = Vec<S::Inst>{};
+    m.emit(S::Op::kAnd, S::rdst(t), S::isrc(i), S::msrc(one));
+    for (S::Inst in : code) {
+        for (S::Src& s : in.src)
+            if (s.file == S::File::kInput && s.index == i) s.file = S::File::kTemp, s.index = t;
+        m.code.push(in);
+    }
+}
+
 bool reads_ddy(const gpu::shader::Module& m) {
     for (const gpu::shader::Inst& in : m.code)
         if (in.op == gpu::shader::Op::kDdy) return true;
@@ -2804,7 +2828,10 @@ uint32_t fs_variant_id(ProgObj& p) {
     const uint32_t flat = g.shade_model == GL_FLAT && colors_qualified();
     if (p.fs_ddy < 0) p.fs_ddy = reads_ddy(p.prg.fs);
     const uint32_t up = p.fs_ddy && draw_up(g);
-    if (p.fs_mask < 0) p.fs_mask = sample_mask_output(p.prg.fs) < p.prg.fs.outputs.size();
+    if (p.fs_mask < 0) {
+        p.fs_mask = sample_mask_output(p.prg.fs) < p.prg.fs.outputs.size();
+        for (const gpu::shader::Io& in : p.prg.fs.inputs) p.fs_mask |= in.sem == gpu::shader::Sem::kSampleMask;
+    }
     const uint32_t unmask = p.fs_mask && !(draw_samples(g) && g.multisample_en);
     if (!af && !coords && !clamp && !flat && !up && !unmask) return p.fs_id;
     // The reference value takes a component no uniform uses, else a vec4 after the fragment stage's uniforms
@@ -2829,7 +2856,8 @@ uint32_t fs_variant_id(ProgObj& p) {
         if (unmask) {
             namespace SH = gpu::shader;
             const uint32_t o = sample_mask_output(m), all = m.imm_u(~0u, ~0u, ~0u, ~0u);
-            wrap_output(m, o, m.temp(), [&] { m.emit(SH::Op::kMov, SH::odst(o, m.outputs[o].mask), SH::msrc(all)); });
+            if (o < m.outputs.size()) wrap_output(m, o, m.temp(), [&] { m.emit(SH::Op::kMov, SH::odst(o, m.outputs[o].mask), SH::msrc(all)); });
+            one_sample_input(m);
         }
         return sprite || alpha || sat_out || flat || up || unmask;
     });
@@ -3779,6 +3807,13 @@ void glsl_dispatch(const uint32_t* groups, size_t indirect) {
     push_words(w, groups ? 4u : 3u);
     mark_writes();
     st->wr_bufs.clear(), st->wr_texs.clear();
+}
+
+const char* spirv_extension_name(uint32_t i) {
+    if (!spirv_ok()) return nullptr;
+    gpu::shader::SpirvOptions o;
+    sl::spirv_options(gpu::shader::Stage::kVertex, S()->opt, o);
+    return gpu::shader::spirv_extension(o, i);
 }
 
 uint32_t glsl_max_version() { return S() ? S()->opt.max_version : 0u; }
@@ -6541,8 +6576,13 @@ bool glsl_get_integer(GLenum pname, GLint* params) {
     case GL_MAX_FRAGMENT_UNIFORM_VECTORS: *params = static_cast<GLint>(sl::stage_uniform_components(o) / 4u); return true;
     case GL_MAX_VARYING_VECTORS: *params = static_cast<GLint>(o.max_varying_vec4s); return true;
     case GL_SHADER_COMPILER: *params = GL_TRUE; return true;
-    case GL_NUM_SHADER_BINARY_FORMATS: *params = 0; return true;
-    case GL_SHADER_BINARY_FORMATS: return true;
+    case GL_NUM_SHADER_BINARY_FORMATS: *params = spirv_ok(); return true;
+    case GL_SHADER_BINARY_FORMATS:
+        if (spirv_ok()) *params = GL_SHADER_BINARY_FORMAT_SPIR_V;
+        return true;
+    case GL_NUM_SPIR_V_EXTENSIONS:
+        for (*params = 0; spirv_extension_name(static_cast<uint32_t>(*params));) ++*params;
+        return spirv_ok();
     case GL_NUM_PROGRAM_BINARY_FORMATS: *params = 1; return true;
     case GL_PROGRAM_BINARY_FORMATS: *params = GL_PROGRAM_BINARY_FORMAT_KRNL; return true;
     case GL_IMPLEMENTATION_COLOR_READ_FORMAT: case GL_IMPLEMENTATION_COLOR_READ_TYPE: {
@@ -6580,18 +6620,43 @@ namespace sl = gpu::shader::glsl;
 
 // --- GL 2.0 API ---------------------------------------------------------------------------------
 
-// GL_ARB_ES2_compatibility: the compiler stays resident, no binary formats; all precisions are IEEE single floats
-// and 32-bit integers.
+// GL_ARB_ES2_compatibility: the compiler stays resident; all precisions are IEEE single floats and 32-bit integers.
 void glReleaseShaderCompiler() { (void)begin_reject(); }
 
-void glShaderBinary(GLsizei count, const GLuint* shaders, GLenum, const void*, GLsizei length) {
+void glShaderBinary(GLsizei count, const GLuint* shaders, GLenum format, const void* binary, GLsizei length) {
     if (begin_reject()) return;
     if (count < 0 || length < 0) return set_err(GL_INVALID_VALUE);
+    for (GLsizei i = 0; i < count; ++i)
+        if (!shader(shaders ? shaders[i] : 0u)) return;
+    if (format != GL_SHADER_BINARY_FORMAT_SPIR_V || !spirv_ok()) return set_err(GL_INVALID_ENUM);
+    const size_t words = static_cast<size_t>(length) / 4u;
+    uint32_t head[5] = {};
+    if (binary && words >= 5u) __builtin_memcpy(head, binary, sizeof(head)); // the pointer may be unaligned
+    if (length % 4 || !gpu::shader::spirv_header(head, 5)) return set_err(GL_INVALID_VALUE);
     for (GLsizei i = 0; i < count; ++i) {
-        const GLuint sh = shaders ? shaders[i] : 0u;
-        if (!glIsShader(sh)) return set_err(glIsProgram(sh) ? GL_INVALID_OPERATION : GL_INVALID_VALUE);
+        ShaderObj& s = *shader(shaders[i]);
+        s.src.clear(), s.sh = sl::Shader{};
+        s.compiled = s.specialized = s.spirv = false;
+        if (!s.module.resize(words)) return s.module.clear(), set_err(GL_OUT_OF_MEMORY);
+        __builtin_memcpy(s.module.data(), binary, words * 4u);
+        s.spirv = true;
     }
-    set_err(GL_INVALID_ENUM);
+}
+
+void glSpecializeShader(GLuint shader_name, const GLchar* entry, GLuint count, const GLuint* index, const GLuint* value) {
+    if (begin_reject()) return;
+    ShaderObj* s = shader(shader_name);
+    if (!s) return;
+    if (!s->spirv || s->specialized) return set_err(GL_INVALID_OPERATION);
+    if (!entry || (count && (!index || !value))) return set_err(GL_INVALID_VALUE);
+    const gpu::shader::Stage stage = kStageKinds[stage_of(s->type)].stage;
+    using Found = gpu::shader::SpirvEntry;
+    const Found f = gpu::shader::spirv_find_entry(s->module.data(), s->module.size(), entry, stage, index, count);
+    if (f != Found::kFound) return set_err(f == Found::kStage ? GL_INVALID_OPERATION : GL_INVALID_VALUE);
+    s->sh = sl::Shader{};
+    sl::compile_spirv(stage, s->module.data(), s->module.size(), {entry, index, value, count}, S()->opt, s->sh);
+    s->compiled = s->specialized = built(s->sh);
+    if (s->specialized) s->module = {};
 }
 
 void glGetShaderPrecisionFormat(GLenum shadertype, GLenum precisiontype, GLint* range, GLint* precision) {
@@ -6621,6 +6686,7 @@ void glShaderSource(GLuint shader_name, GLsizei count, const GLchar* const* stri
     if (!s) return;
     if (count < 0 || (count && !strings)) return set_err(GL_INVALID_VALUE);
     s->src.clear();
+    if (s->spirv) s->module = {}, s->spirv = s->specialized = false;
     for (GLsizei i = 0; i < count; ++i) {
         if (!strings[i]) continue;
         const size_t n = lengths && lengths[i] >= 0 ? static_cast<size_t>(lengths[i]) : cstr_len(strings[i]);
@@ -6633,6 +6699,7 @@ void glCompileShader(GLuint shader_name) {
     if (begin_reject()) return;
     ShaderObj* s = shader(shader_name);
     if (!s) return;
+    if (s->spirv) return set_err(GL_INVALID_OPERATION);
     const gpu::shader::Stage stage = kStageKinds[stage_of(s->type)].stage;
     s->sh = sl::Shader{};
     sl::compile(stage, s->src.data(), s->src.size(), S()->opt, s->sh);
@@ -6664,6 +6731,10 @@ void glGetShaderiv(GLuint shader_name, GLenum pname, GLint* params) {
     case GL_COMPILE_STATUS: *params = s->compiled; break;
     case GL_INFO_LOG_LENGTH: *params = log_len(s->sh.log); break;
     case GL_SHADER_SOURCE_LENGTH: *params = s->src.size() ? static_cast<GLint>(s->src.size() + 1u) : 0; break;
+    case GL_SPIR_V_BINARY:
+        if (spirv_ok()) *params = s->spirv;
+        else set_err(GL_INVALID_ENUM);
+        break;
     default: set_err(GL_INVALID_ENUM); break;
     }
 }
@@ -6824,7 +6895,7 @@ void glGetProgramiv(GLuint prog, GLenum pname, GLint* params) {
     case GL_ACTIVE_UNIFORM_MAX_LENGTH:
         for (uint32_t i = 0; i < g.active_uniforms; ++i) {
             const sl::Uniform& u = g.uniforms[i];
-            const GLint n = static_cast<GLint>(cstr_len(g.str(u.name)) + (u.is_array ? 4u : 1u));
+            const GLint n = static_cast<GLint>(cstr_len(g.str(u.name)) + (g.suffixed(u.name, u.is_array) ? 4u : 1u));
             maxlen = n > maxlen ? n : maxlen;
         }
         *params = p->linked ? maxlen : 0;
@@ -7014,7 +7085,7 @@ void glGetActiveUniform(GLuint prog, GLuint index, GLsizei bufsize, GLsizei* len
     const char* nm = p->prg.str(u.name);
     Vec<char> full;
     full.append(nm, cstr_len(nm));
-    if (u.is_array) full.append("[0]", 3);
+    if (p->prg.suffixed(u.name, u.is_array)) full.append("[0]", 3);
     copy_str(full.data(), full.size(), bufsize, length, name);
     if (size) *size = static_cast<GLint>(u.array);
     if (type) *type = static_cast<GLenum>(u.type);

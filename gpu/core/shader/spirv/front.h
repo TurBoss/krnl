@@ -17,6 +17,7 @@ constexpr uint32_t kMaxCodePre = 1u << 20;   // emitted instructions
 constexpr uint32_t kMaxPool = 1u << 20;      // constant / value pool entries
 constexpr uint32_t kMaxDepth = 96;           // nested constructs and calls
 constexpr uint8_t kMaxTypeDepth = 24;
+constexpr uint32_t kAttribHalf = 128; // OpenGL: input with the second half of the dvec3 or dvec4 attribute at that location
 
 enum IdKind : uint8_t { kIdNone, kIdType, kIdConst, kIdVal, kIdPtr, kIdRes, kIdFunc, kIdLabel, kIdGlsl, kIdIgnore, kIdGroup };
 
@@ -24,6 +25,7 @@ struct Id {
     uint8_t kind = kIdNone;
     uint8_t local = 0; // result of a function body instruction (reset per inlined call)
     uint8_t phi = 0;
+    uint8_t listed = 0; // in the interface of the entry point
     uint32_t type = 0; // result type id
     uint32_t a = 0;    // payload: type / cpool slot / srcs index / ptr / res / func / block
     uint32_t blk = kNo; // defining block of a phi
@@ -42,7 +44,7 @@ struct Type {
     uint32_t elem = 0;   // component / column / element / pointee / image / return type id
     uint32_t count = 0;  // matrix columns, array length, struct members, function parameters
     uint32_t slots = 0;  // vec4 registers in register form, kNo when too large
-    uint32_t elems = 1;  // descriptor elements (arrays of images / samplers / blocks)
+    uint32_t elems = 0;  // descriptor elements: images, samplers and blocks in the type
     uint32_t first = 0;  // struct: members_ index; function: params_ index
     uint32_t stride = 0; // ArrayStride
     uint32_t storage = 0;
@@ -57,17 +59,19 @@ struct DVec {
 
 enum DecoFlag : uint16_t {
     kDFlat = 1, kDNoPersp = 2, kDCentroid = 4, kDBlock = 8, kDBufferBlock = 16, kDRowMajor = 32, kDColMajor = 64,
-    kDSample = 128, kDPatch = 256, kDInvariant = 512,
+    kDSample = 128, kDPatch = 256, kDInvariant = 512, kDBinding = 1024, kDNoContract = 2048, kDComponent = 4096, kDShared = 8192,
 };
 
 struct Deco {
     uint32_t location = kNo, component = 0, builtin = kNo, set = 0, binding = 0, offset = kNo;
     uint32_t array_stride = 0, matrix_stride = 0, spec_id = kNo, index = 0, input_index = kNo;
+    uint32_t xfb_buffer = kNo, xfb_stride = kNo, stream = 0;
     uint16_t flags = 0;
 };
 
 struct Member {
     uint32_t type = 0, slot = 0;
+    uint32_t elem = 0; // descriptor elements of the members before it
     Deco d;
 };
 
@@ -75,12 +79,15 @@ struct DecRec {
     uint32_t target, member, kind, value, next;
 };
 
-enum Backing : uint8_t { kBReg, kBIn, kBOut, kBUbo, kBPush, kBRes, kBSsbo, kBShared, kBControl }; // kBSsbo, kBShared: compute memory; kBControl: control shader outputs
+// kBSsbo, kBShared: compute memory; kBControl: control shader outputs; kBUni: OpenGL uniforms outside of blocks, in registers
+// of constant buffer 0, with the samplers and images among them; kBCounter: atomic counters
+enum Backing : uint8_t { kBReg, kBIn, kBOut, kBUbo, kBPush, kBRes, kBSsbo, kBShared, kBControl, kBUni, kBCounter };
 
 struct Var {
     uint32_t id = 0, sc = 0, type = 0; // pointee type id
-    uint8_t backing = kBReg, arr = 0, mapped = 0;
-    uint32_t base = kNo;  // reg/out: temps; in: srcs_; ubo: first cbuf key; res: descriptor key; shared: bytes
+    uint8_t backing = kBReg, arr = 0, mapped = 0, used = 0;
+    uint32_t base = kNo;  // reg/out: temps; in: srcs_; ubo: first cbuf key; res: descriptor key; shared: bytes; uni: vec4
+    uint32_t init = kNo;  // uni: constant
     uint32_t wbase = kNo; // out: written_ flags
     uint32_t ibase = kNo; // in: srcs_ of the inputs themselves, also when copied to temps
     uint32_t vslots = 0;  // in, control: slots of one vertex of an array of vertices, 0 for all others
@@ -96,14 +103,16 @@ struct Ptr {
     uint32_t dcomp = kNo;              // temp holding a dynamic vector component (registers)
     uint32_t cstride = 0, mstride = 0; // buffers; cstride 0: components follow each other
     uint32_t texel = kNo;              // OpImageTexelPointer: texels_ index
-    uint32_t edyn = kNo, ecount = 0;   // arrays of blocks: temp holding a dynamic element, elements from elem
+    uint32_t edyn = kNo, estep = 1;    // temp holding a dynamic descriptor element behind elem, a multiple of estep
     uint8_t edyn_c = 0;
     uint8_t dyn_c = 0, vdyn_c = 0, dcomp_c = 0, comp = 0xff, row_major = 0, dyn16 = 1, vcomps = 4;
+    uint8_t inner = 0; // buffers: inside of the block
 };
 
 struct Res {
     uint32_t ivar = kNo, ielem = 0, svar = kNo, selem = 0, itype = 0;
-    uint32_t dyn = kNo, count = 0; // dynamic element offset temp (image or sampler side), elements from the base
+    uint32_t etype = 0; // as loaded: the elements a dynamic index may name have it
+    uint32_t dyn = kNo, count = 0, step = 1; // dynamic element offset temp (image or sampler side), elements from the base
     uint8_t dyn_c = 0, dyn_smp = 0;
 };
 
@@ -114,6 +123,7 @@ struct Func {
 
 struct Block {
     uint32_t label = 0, func = 0, order = 0, begin = 0, body = 0, merge = 0, term = 0, end = 0, preds = 0;
+    uint32_t mark = 0, rank = 0; // of case_order()
     uint8_t emitted = 0;
 };
 
@@ -129,7 +139,7 @@ struct Scope {
 
 struct UnitKey {
     uint32_t ivar, ielem, svar, selem;
-    uint8_t unit;
+    bool query; // OpenGL: so far only queries, which do not tell a shadow target
 };
 
 struct CbufKey {
@@ -140,6 +150,7 @@ struct CbufKey {
 struct SbufKey {
     uint32_t var, elem, size_off;
     bool writes;
+    bool counter; // OpenGL: the atomic counters of one binding, var is one of them
 };
 
 struct ImgKey {
@@ -153,6 +164,19 @@ struct TexelPtr {
 };
 
 constexpr uint16_t kSizesBuf = 0xffff; // placeholder cbuf of the storage buffer sizes until assign_bindings
+
+// What a range of the sizes buffer describes: a storage buffer, an image or the samples of a texture unit
+enum SizeKind : uint8_t { kSizeSbuf, kSizeImage, kSizeSamples };
+struct SizeItem {
+    uint32_t key;
+    SizeKind kind;
+};
+
+// OpenGL: a uniform outside of blocks that is no structure, with its place in the variable and, for samplers and images,
+// the number of its first unit in the IR
+struct UniLeaf {
+    uint32_t var, type, slot, elem, loc, unit;
+};
 
 struct ControlSlot {
     Sem sem = Sem::kGeneric;
@@ -199,6 +223,7 @@ public:
     bool define_const(const In& in);
     bool spec_op(const In& in);
     bool define_var(const In& in, bool local);
+    bool mark_interface();
     bool assign_bindings();
     bool map_input(Var& v);
     bool collect_io(uint32_t type, const Deco& d, uint32_t& loc, uint32_t slot, uint16_t flags, uint32_t builtin, uint32_t depth);
@@ -209,6 +234,24 @@ public:
     uint8_t res_kind(uint32_t var);
     bool storage_var(uint32_t var);
     uint32_t cbuf_key(uint32_t var, uint32_t elem);
+    const Type* leaf_type(uint32_t tid);
+    uint32_t leaf_id(uint32_t tid);
+
+    // OpenGL (opengl.cc)
+    bool gl_capability(uint32_t cap);
+    bool gl_var(Var& v, const Type& t);
+    bool gl_interface();
+    bool gl_leaves(uint32_t var, uint32_t tid, uint32_t slot, uint32_t elem, uint32_t& loc, uint32_t depth);
+    bool gl_number();
+    bool gl_sizes();
+    uint32_t gl_unit(uint32_t var, uint32_t elem);
+    uint32_t gl_slots(uint32_t n);
+    Src gl_draw_param(uint32_t builtin);
+    uint32_t counter_key(uint32_t var, bool writes);
+    bool vote(const In& in);
+    uint32_t elem_type(uint32_t var, uint32_t elem);
+    uint32_t size_slot(SizeKind kind, uint32_t key);
+    bool uni_load(const Ptr& p, uint32_t rid, uint32_t type);
 
     // id / type / value helpers (module.cc)
     Id& id(uint32_t x);
@@ -247,7 +290,8 @@ public:
     // Dynamically indexed descriptor arrays: f runs for each element under the condition that the index selects it
     template <class F> bool each_elem(const Ptr& p, F&& f) {
         if (p.edyn == kNo) return f(p);
-        for (uint32_t k = 0; k < p.ecount && ok(); ++k) {
+        const uint32_t n = ty(vars_[p.var].type)->elems;
+        for (uint32_t k = 0; p.elem + k < n && ok(); k += p.estep) {
             Ptr q = p;
             q.edyn = kNo, q.elem += k;
             emit(Op::kIf, {}, op2(Op::kIEq, 1, rsrc(p.edyn, swz_rep(p.edyn_c)), imm_s(k)));
@@ -258,9 +302,10 @@ public:
     }
     template <class F> bool each_res(const Res& r, F&& f) {
         if (r.dyn == kNo) return f(r);
-        for (uint32_t k = 0; k < r.count && ok(); ++k) {
+        for (uint32_t k = 0; k < r.count && ok(); k += r.step) {
             Res q = r;
             q.dyn = kNo, q.ielem += k;
+            if (opt_.opengl && elem_type(q.ivar, q.ielem) != r.etype) continue;
             emit(Op::kIf, {}, op2(Op::kIEq, 1, rsrc(r.dyn, swz_rep(r.dyn_c)), imm_s(k)));
             if (!f(q)) return false;
             emit(Op::kEndIf);
@@ -289,7 +334,9 @@ public:
     bool array_length(const In& in);
     bool materialize_input(Var& v);
     bool declare_array(Var& v);
-    bool dyn_index(Ptr& p, uint32_t idx_id, uint32_t scale, bool bytes);
+    bool dyn_index(Ptr& p, uint32_t idx_id, uint32_t scale);
+    bool dyn_elem(Ptr& p, uint32_t idx_id, uint32_t scale);
+    bool index_sum(uint32_t& sum, uint8_t& sum_c, uint32_t idx_id, uint32_t scale);
     Src dyn_rel(const Ptr& p, Src s);
     void mark_written(const Ptr& p, uint32_t type);
     Src sel_comp(const Src& v, const Src& idx, uint8_t n);
@@ -333,6 +380,7 @@ public:
     uint8_t arm(uint32_t from, uint32_t to, uint32_t merge);
     uint8_t cond_branch(uint32_t from, const In& in, uint32_t merge, uint32_t stop, bool& end, uint32_t& next);
     uint8_t switch_branch(uint32_t from, const In& in, uint32_t merge);
+    bool case_order(Vec<uint32_t>& ent, const In& t, uint32_t merge);
     uint8_t ret_exit(const In& in);
     void after_nested(uint8_t& pend, uint32_t& guards);
     bool phi_copies(uint32_t from_label, uint32_t to_blk);
@@ -386,12 +434,13 @@ public:
 
     // images (image.cc)
     bool image_inst(const In& in);
-    bool res_unit(const Res& r, bool dref, uint8_t& unit, TexTarget& tgt, const Type*& it);
+    bool res_unit(const Res& r, bool dref, bool query, uint8_t& unit, TexTarget& tgt, const Type*& it);
     int8_t toff_[3] = {}; // native texel offsets of the next sampling instructions
     bool native_offset(const Src& off, uint8_t spatial, TexTarget tgt);
     Inst* tex_op(const Res& r, const uint8_t* units, const Src* conds, uint32_t n, TexTarget tgt, Op op, const Dst& d,
                  const Src& a, const Src& b = {}, const Src& c = {});
     bool load_res(const Ptr& p, uint32_t rid, uint32_t type);
+    bool gather_offset(const In& in, const Res& r, const uint8_t* units, const Src* conds, uint32_t nu, TexTarget tgt, uint8_t ncoord, uint32_t cmp, const Src& gref);
 
     // input
     const uint32_t* w_;
@@ -430,6 +479,15 @@ public:
     Vec<SbufKey> sbufs_;
     Vec<ImgKey> imgs_;
     Vec<TexelPtr> texels_;
+    Vec<SizeItem> size_items_;
+    Vec<uint8_t> unit_at_;            // OpenGL: final number per entry of units_, while gl_sizes() runs
+    Vec<UniLeaf> uniforms_;           // OpenGL, of the variables in use
+    Vec<uint32_t> cbuf_at_, sbuf_at_; // OpenGL: first buffer of every variable, kNo without one
+    Vec<uint32_t> sbuf_unit_;         // OpenGL: number per entry of sbufs_
+    uint32_t uni_vec4s_ = 0, draw_at_[3] = {kNo, kNo, kNo}; // OpenGL: constant buffer 0, the draw parameters in it
+    uint32_t nsbufs_ = 0, nimages_ = 0, nsamplers_ = 0;     // OpenGL: IR numbers in use
+    uint32_t sbuf_size_ = kNo, image_size_ = kNo, tex_samples_ = kNo; // OpenGL: their sizes in constant buffer 0
+    bool xfb_ = false, streams_ = false, bad_stream_ = false, attribs_ = false, write_any_ = false, origin_ = false, sized_ = false;
     Vec<OutSlot> outslots_;
     Vec<ControlSlot> control_;
     SpirvTessModes tess_;
@@ -447,7 +505,7 @@ public:
 
     uint32_t entry_ = kNo, entry_func_ = kNo, mem_model_ = 0;
     uint64_t work_ = 0, work_max_ = 0;
-    uint32_t depth_ = 0;
+    uint32_t depth_ = 0, marks_ = 0;
     uint32_t push_size_ = 0, push_vec4s_ = 0, cur_blk_ = kNo, nsizes_ = 0;
     uint32_t frag_coord_ = kNo, layer_in_ = kNo; // FS inputs of input attachment reads
     uint32_t local_size_[3] = {1, 1, 1}, local_id_[3] = {kNo, kNo, kNo}, shared_ = 0;

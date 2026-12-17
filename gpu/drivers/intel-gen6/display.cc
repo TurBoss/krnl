@@ -286,6 +286,21 @@ bool display_take(Device& d, uint32_t fb) {
     return true;
 }
 
+// On Haswell only pipe A works without the power well.
+static uint32_t pipes(const Device& d) {
+    const bool well = (d.rd(reg::kPowerWellBios) | d.rd(reg::kPowerWellDriver)) & reg::kPowerWellOn;
+    return d.snb() ? 2 : d.hsw() && !well ? 1 : 3;
+}
+
+// How many planes and sprites show X tiles
+uint32_t tiled_planes(const Device& d) {
+    uint32_t n = 0;
+    const auto tiled = [&](uint32_t r) { return (d.rd(r) & (reg::kDspEnable | reg::kDspTiled)) == (reg::kDspEnable | reg::kDspTiled); };
+    for (uint32_t at = 0; at < pipes(d) * reg::kPipeStride; at += reg::kPipeStride)
+        n += tiled(at + reg::kDspCntr), n += tiled(at + (d.snb() ? reg::kDvsCntr : reg::kSprCntr));
+    return n;
+}
+
 // What planes, sprites and cursors of all pipes read. The sprites of Sandy Bridge can scale, but none may be on there.
 bool display_used(const Device& d, gpu::Vec<GttRange>& used) {
     bool ok = true;
@@ -301,10 +316,7 @@ bool display_used(const Device& d, gpu::Vec<GttRange>& used) {
         add((d.rd(r + reg::kPlaneSurf) & ~(kPage - 1)) + skip, uint64_t{pitch} * rows);
         add((d.rd(r + reg::kPlaneLive) & ~(kPage - 1)) + skip, uint64_t{pitch} * rows);
     };
-    // On Haswell only pipe A works without the power well.
-    const bool well = (d.rd(reg::kPowerWellBios) | d.rd(reg::kPowerWellDriver)) & reg::kPowerWellOn;
-    const uint32_t pipes = d.snb() ? 2 : d.hsw() && !well ? 1 : 3;
-    for (uint32_t i = 0; i < pipes; ++i) {
+    for (uint32_t i = 0; i < pipes(d); ++i) {
         const uint32_t at = i * reg::kPipeStride, sprite = at + (d.snb() ? reg::kDvsCntr : reg::kSprCntr);
         const uint32_t cur = reg::kCurCntr + i * cursor_stride(d), mode = d.rd(cur) & reg::kCurMode;
         plane(at + reg::kDspCntr, (d.rd(at + reg::kPipeSrc) & 0xfff) + 1);

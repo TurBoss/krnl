@@ -1,15 +1,15 @@
 // GL 1.0 - 2.1 entry points that convert their arguments and forward to the float entry points.
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
-#include "gl/gl.h"
+#include "gl/gl_int.h"
 #include "core/util/sw_fmt.h"
 
 namespace {
 
-// Integer colour and normal components (GL 2.1 table 2.9): signed (2c + 1) / (2^b - 1), unsigned c / (2^b - 1).
-inline float nf(GLbyte c) { return (2.0f * c + 1.0f) / 255.0f; }
-inline float nf(GLshort c) { return (2.0f * c + 1.0f) / 65535.0f; }
-inline float nf(GLint c) { return static_cast<float>((2.0 * c + 1.0) / 4294967295.0); }
+// Integer colour and normal components
+inline float nf(GLbyte c) { return static_cast<float>(glint::from_snorm(c, 8)); }
+inline float nf(GLshort c) { return static_cast<float>(glint::from_snorm(c, 16)); }
+inline float nf(GLint c) { return static_cast<float>(glint::from_snorm(c, 32)); }
 inline float nf(GLubyte c) { return c / 255.0f; }
 inline float nf(GLushort c) { return c / 65535.0f; }
 inline float nf(GLuint c) { return static_cast<float>(c / 4294967295.0); }

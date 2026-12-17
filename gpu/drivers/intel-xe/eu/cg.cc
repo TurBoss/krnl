@@ -49,7 +49,9 @@ const char* compile_width(const gpu::shader::Module& m, const CgOptions& o, uint
     gpu::Vec<Inst> prog;
     CgOptions opt = o;
     const bool gs6 = g.verx10 < 70 && m.stage == gpu::shader::Stage::kGeometry;
-    gpu::shader::Module looped, steps;
+    gpu::shader::Module looped, steps, dbl;
+    const bool doubles = g.has(Type::kDF) && gpu::shader::double_ops(m);
+    if (doubles && !gpu::shader::lower_doubles(m, native_doubles(g), dbl, false, start_error(g))) return "out of memory";
     if (gs6) {
         const bool loop = m.gs_invocations > 1; // the hardware has no instances
         if (const char* bad = loop ? gpu::shader::lower_gs_invocations(m, looped) : nullptr) return bad;
@@ -60,7 +62,7 @@ const char* compile_width(const gpu::shader::Module& m, const CgOptions& o, uint
     for (;;) {
         p = Program{};
         p.stage = m.stage;
-        Isel is(gs6 ? steps : m, opt, g, simd, p);
+        Isel is(gs6 ? steps : doubles ? dbl : m, opt, g, simd, p);
         e = is.run();
         uint32_t hi = kGrfs;
         if (o.max_grfs && is.payload_end + o.max_grfs < hi) hi = is.payload_end + o.max_grfs;
@@ -80,7 +82,9 @@ const char* compile_width(const gpu::shader::Module& m, const CgOptions& o, uint
             opt.max_push_regs = p.push_regs / 2, pushed = p.push_regs;
             continue;
         }
-        if (!e && !prog.reserve(is.code.size())) e = "out of memory";
+        if (!e && !prog.reserve(is.code.size() + 1)) e = "out of memory";
+        p.denormals = doubles && g.has(Type::kDF);
+        if (!e && p.denormals && m.stage != gpu::shader::Stage::kFragment) prog.push(keep_denormals());
         if (!e)
             for (const VInst& v : is.code) prog.push(v.i);
         break;
@@ -130,12 +134,26 @@ static const char* compile_fragment(const gpu::shader::Module& m, const CgOption
     return e || !o.simd16 ? e : add_simd16(m, o, p);
 }
 
+// Both doubles of a register side by side run fastest. Beyond kMaxInsts one after the other is better: 40 percent less code
+// and a quarter of the time to compile for 13 to 35 percent more instructions executed (docs/intel-xe.md). No compact_temps():
+// every value in a register of its own is what the passes here want.
+const char* integer_doubles(const gpu::shader::Module& m, gpu::shader::Module& out) {
+    constexpr size_t kMaxInsts = 4096;
+    const bool ok = gpu::shader::lower_doubles(m, 0, out) && (out.code.size() <= kMaxInsts || gpu::shader::lower_doubles(m, 0, out, true));
+    return ok ? nullptr : "out of memory";
+}
+
 } // namespace cg
 
-bool compile(const gpu::shader::Module& m, const CgOptions& o, Program& p, const char** err) {
-    const char* e = m.stage == gpu::shader::Stage::kCompute    ? cg::compile_compute(m, o, p)
-                    : m.stage == gpu::shader::Stage::kFragment ? cg::compile_fragment(m, o, p)
-                                                               : cg::compile_width(m, o, 8, p, nullptr);
+bool compile(const gpu::shader::Module& in, const CgOptions& o, Program& p, const char** err) {
+    gpu::shader::Module low;
+    const bool doubles = gpu::shader::double_ops(in) && !(o.gen ? *o.gen : gfx12()).has(Type::kDF);
+    const gpu::shader::Module& m = doubles ? low : in;
+    const char* e = doubles ? cg::integer_doubles(in, low) : nullptr;
+    if (!e)
+        e = m.stage == gpu::shader::Stage::kCompute    ? cg::compile_compute(m, o, p)
+            : m.stage == gpu::shader::Stage::kFragment ? cg::compile_fragment(m, o, p)
+                                                       : cg::compile_width(m, o, 8, p, nullptr);
     if (e && err) *err = e;
     return !e;
 }

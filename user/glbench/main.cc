@@ -67,8 +67,9 @@ extern "C" int main(int argc, char** argv) {
     g_clock = open("/dev/time", O_RDONLY);
     if (g_clock < 0) return printf("[glbench] no clock\n"), 1;
     printf("[glbench] %s\n", reinterpret_cast<const char*>(glGetString(GL_RENDERER)));
-    if (argc > 1 && strcmp(argv[1], "raster") == 0) {
-        const uint32_t wrong = raster_tests();
+    const bool raster = argc > 1 && strcmp(argv[1], "raster") == 0;
+    if (raster || (argc > 1 && strcmp(argv[1], "read") == 0)) {
+        const uint32_t wrong = raster ? raster_tests() : read_tests();
         printf("[glbench] %u wrong pictures\n", wrong);
         return wrong != 0;
     }

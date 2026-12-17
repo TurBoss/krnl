@@ -202,6 +202,7 @@ NicDev* probe_via_rhine_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         d.w8(kRegMiscCr1, static_cast<uint8_t>(d.r8(kRegMiscCr1) | 0x40u));
         for (int t = 0; t < 100000; ++t) nic_mb();
     }
+    usr::pci_dma_on(ring, pinfo);
 
     // 3. Reload EEPROM so PAR0..PAR5 contains the factory MAC address.
     d.w8(kRegEecsr, 0x20u);

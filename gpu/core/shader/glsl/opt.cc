@@ -18,7 +18,8 @@ bool componentwise(Op op) {
 uint8_t written(const Inst& in) { return double_result(in.op) ? double_words(in.dst.mask) : in.dst.mask; }
 uint8_t word_swizzle(const Inst& in, const Src& s) { return double_sources(in.op) ? double_swizzle(s.swizzle) : s.swizzle; }
 
-// Components of a source read by an instruction
+} // namespace
+
 uint8_t read_mask(const Inst& in, const Src& s) {
     uint8_t r = 0;
     if (is_double(in.op)) {
@@ -34,6 +35,8 @@ uint8_t read_mask(const Inst& in, const Src& s) {
     }
     return r;
 }
+
+namespace {
 
 struct Opt {
     Module& m;

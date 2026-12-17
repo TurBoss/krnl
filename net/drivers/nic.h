@@ -7,6 +7,7 @@
 #include "abi/endian.h"
 #include "abi/pci.h"
 #include "common/mem.h"
+#include "common/pci_client.h"
 #include "common/ring_client.h"
 #include "common/vec.h"
 #include "usr/usr.h"
@@ -168,7 +169,7 @@ inline void nic_wait_rx_irq(NicDev* nic, abi::IoRing& ring) {
 
 // Per-driver probe entry points (implemented in net/drivers/<name>/driver.cc).
 NicDev* probe_ether_ipc(abi::IoRing& ring, uint32_t unit); // /dev/ether<unit>
-NicDev* probe_virtio_net_mmio(abi::IoRing& ring, uintptr_t mmio_va, uint32_t irq);
+NicDev* probe_virtio_net_mmio(abi::IoRing& ring, uintptr_t mmio_va, const abi::PciDevInfo& pinfo);
 NicDev* probe_virtio_net_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_e1000_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_e100_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);

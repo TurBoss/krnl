@@ -257,6 +257,12 @@ bool engine_wait(Engine& e, uint32_t seqno) {
     return seqno_passed(e, seqno);
 }
 
+bool engine_finish(Engine& e, uint32_t limit_us) {
+    const uint32_t seqno = request_seqno(e);
+    if (!e.ok || !close_fence(e, seqno)) return false;
+    return e.d->wait_for([&] { return seqno_passed(e, seqno); }, limit_us) || recover(e);
+}
+
 bool engine_poll(Engine& e, uint32_t seqno) {
     if (!e.ok || seqno_passed(e, seqno) || !close_fence(e, seqno)) return true;
     if (!e.watch.poll(*e.d, e.base, e.render, seqno_done(e), seqno)) return false;
@@ -267,6 +273,12 @@ bool engine_poll(Engine& e, uint32_t seqno) {
 bool engine_idle(Engine& e) { return engine_wait(e, request_seqno(e)); }
 
 bool request_batch(Engine& e, uint64_t gtt) {
+    if (const uint64_t first = e.prologue; first && e.ok) { // all work goes on without it, too
+        constexpr uint32_t kLimitUs = 1000000;
+        e.prologue = 0;
+        e.d->log("rcs: the draw after power up");
+        if (!request_batch(e, first) || !engine_finish(e, kLimitUs)) e.d->log("rcs: it failed, going on without it");
+    }
     if (!ring_begin(e, 2 + kInvalidateDwords)) return false;
     emit_invalidate(e);
     ring_emit(e, reg::kMiBatchBufferStart);

@@ -155,6 +155,7 @@ void parse_functions(const uint8_t* cfg, uint16_t total_len, UsbFunctions* out) 
                 // USB Mass Storage Class (0x08), SCSI Transparent (0x06), Bulk-Only Transport (0x50)
                 if ((out->msc.empty() || out->msc[out->msc.size() - 1u].iface_num != cur_iface) && out->msc.push(UsbMscEndpoint{})) {
                     out->msc[out->msc.size() - 1u].iface_num = cur_iface;
+                    out->msc[out->msc.size() - 1u].alt = cur_alt;
                 }
                 UsbMscEndpoint* m = out->msc.empty() || !max_p ? nullptr : &out->msc[out->msc.size() - 1u];
                 if (m && is_in && !m->ep_in) {
@@ -176,6 +177,44 @@ bool parse_net(uint8_t kinds, const uint8_t* cfg, uint16_t len, UsbNetFunction* 
         if ((kinds & net_kind_bit(kind)) && parse_net_kind(kind, cfg, len, out)) return true;
     }
     return false;
+}
+
+bool parse_uas(const uint8_t* cfg, uint16_t len, usr::Vec<UsbUasFunction>* out) {
+    UsbUasFunction f{};
+    UsbBulkEndpoint ep{};
+    bool in_uas = false, is_in = false;
+    auto finish = [&] {
+        if (in_uas && f.cmd.ep && f.status.ep && f.in.ep && f.out.ep) (void)out->push(f);
+        in_uas = false;
+    };
+    for (uint32_t off = 0; off + 2u <= len && cfg[off] >= 2u && off + cfg[off] <= len; off += cfg[off]) {
+        const uint8_t* d = cfg + off;
+        const uint8_t n = d[0];
+        if (d[1] == kDescInterface && n >= 9u) {
+            finish();
+            in_uas = d[5] == 0x08u && d[6] == 0x06u && d[7] == 0x62u; // Mass Storage, SCSI, USB Attached SCSI
+            f = UsbUasFunction{};
+            f.iface_num = d[2];
+            f.alt = d[3];
+            ep = UsbBulkEndpoint{};
+        } else if (d[1] == kDescEndpoint && n >= 7u) {
+            ep = UsbBulkEndpoint{};
+            if ((d[3] & 3u) != 2u) continue;
+            is_in = (d[2] & 0x80u) != 0u;
+            ep.ep = d[2] & 0x0Fu;
+            ep.max_pkt = abi::rd_le16(d + 4) & 0x7FFu;
+        } else if (d[1] == kDescSsCompanion && n >= 6u) {
+            const uint32_t exponent = d[3] & 0x1Fu;
+            ep.burst = d[2];
+            ep.streams = exponent && exponent <= 16u ? 1u << exponent : 0u;
+        } else if (in_uas && d[1] == kDescPipeUsage && n >= 3u && ep.max_pkt) {
+            UsbBulkEndpoint* const pipes[] = {&f.cmd, &f.status, &f.in, &f.out};
+            const uint32_t id = d[2] - 1u;
+            if (id < 4u && is_in == (id == 1u || id == 2u)) *pipes[id] = ep;
+        }
+    }
+    finish();
+    return !out->empty();
 }
 
 } // namespace usb
