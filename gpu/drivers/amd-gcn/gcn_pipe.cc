@@ -1065,17 +1065,19 @@ uint64_t pipe_zs_size_hook(FbDev*, abi::PipeFmt fmt, uint32_t width, uint32_t he
     return gcn_zs_layout(fmt, width, height, pitch, l) ? l.total : 0u;
 }
 
-// Colour textures with mip chains: the LINEAR_ALIGNED chain the texture unit addresses from level 0 (POW2_PAD)
+// Colour textures with mip chains: the LINEAR_ALIGNED chain the texture unit addresses from level 0 (POW2_PAD);
+// compressed textures, also single levels, in ARRAY_1D_TILED_THIN1 (GCN samples them tiled only)
 bool col_chain(const P::Texture& t) {
     const ImgFmtDesc f = map_tex_fmt(t.fmt);
-    return t.levels > 1u && t.samples <= 1u && f.valid && !f.internal && P::fmt_info(t.fmt).kind != P::kDepth &&
+    return (t.levels > 1u || P::fmt_info(t.fmt).compressed) && t.samples <= 1u && f.valid && !f.internal && P::fmt_info(t.fmt).kind != P::kDepth &&
            img_type(t);
 }
 // Texels per element side: 4x4 blocks of compressed formats
 uint32_t tex_blk(P::PipeFmt f) { return P::fmt_info(f).compressed ? 4u : 1u; }
 bool col_chain_level(const P::Texture& t, uint32_t level, uint32_t layer, GcnTexLevel& l) {
+    const bool bc = P::fmt_info(t.fmt).compressed;
     return gcn_tex_level(P::fmt_info(t.fmt).bytes, t.width, t.height, t.depth, t.target == abi::PipeTexTarget::k3D,
-                         t.levels, level, layer, l, tex_blk(t.fmt)) && l.total <= t.mem.size;
+                         t.levels, level, layer, l, tex_blk(t.fmt), bc) && l.total <= t.mem.size;
 }
 // Colour surface of a level and layer of such a chain (pitch 0)
 bool col_layout(const P::Surface& s) {
@@ -1085,7 +1087,7 @@ bool col_layout(const P::Surface& s) {
 P::Surface col_linear(const P::Surface& s) {
     GcnTexLevel l;
     const uint32_t bpe = P::fmt_info(s.fmt).bytes;
-    if (!col_layout(s) || !gcn_tex_level(bpe, s.tex_width, s.tex_height, s.depth, s.target == abi::PipeTexTarget::k3D,
+    if (!col_layout(s) || P::fmt_info(s.fmt).compressed || !gcn_tex_level(bpe, s.tex_width, s.tex_height, s.depth, s.target == abi::PipeTexTarget::k3D,
                                          s.levels, s.level, s.layer, l) || l.total > s.mem.size)
         return s;
     P::Surface o = s;
@@ -1139,8 +1141,8 @@ uint64_t pipe_tex_size_hook(FbDev* self, const P::Texture& t) {
     }
     if (col_chain(t)) {
         GcnTexLevel cl;
-        return gcn_tex_level(P::fmt_info(t.fmt).bytes, t.width, t.height, t.depth,
-                             t.target == abi::PipeTexTarget::k3D, t.levels, 0u, 0u, cl, tex_blk(t.fmt)) ? cl.total : 0u;
+        return gcn_tex_level(P::fmt_info(t.fmt).bytes, t.width, t.height, t.depth, t.target == abi::PipeTexTarget::k3D,
+                             t.levels, 0u, 0u, cl, tex_blk(t.fmt), P::fmt_info(t.fmt).compressed) ? cl.total : 0u;
     }
     if (P::fmt_info(t.fmt).kind != P::kDepth || t.samples > 1u || t.target == abi::PipeTexTarget::k3D ||
         !(img_type(t) || t.target == abi::PipeTexTarget::kRect))
@@ -1203,6 +1205,7 @@ bool tex_stage_ok(GcnDev* d, const P::State& st, uint32_t stg, const GcnPipeShad
         if (tb.tex.driver_layout && P::fmt_info(tb.tex.fmt).kind != P::kDepth &&
             (!col_chain(tb.tex) || !col_chain_level(tb.tex, 0u, 0u, cl)))
             return no(d, "texture layout", u);
+        if (!tb.tex.driver_layout && P::fmt_info(tb.tex.fmt).compressed) return no(d, "linear compressed texture", u);
         // The linear layout gives the T# level 0 only: other base levels and mip filtering stay unsampled
         const uint32_t top = tb.tex.levels ? tb.tex.levels - 1u : 0u;
         const uint32_t last = tb.tex.max_level < top ? tb.tex.max_level : top;
@@ -1492,10 +1495,10 @@ uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t m
                                 (static_cast<uint32_t>(s1) << 3) |
                                 (static_cast<uint32_t>(s2) << 6) |
                                 (static_cast<uint32_t>(s3) << 9) | (base_lvl << 12) | (last_lvl << 16) |
-                                // TILING_INDEX: 2D for multisampled, 1D depth for DB layouts, LINEAR_ALIGNED chains,
-                                // else LINEAR_GENERAL; LAST_LEVEL log2 samples for multisampled
-                                ((ms ? mv.tile : db_tiled ? kGcnDbTileModeIndex : col_drv ? kGcnTileLinearAligned
-                                                                                       : kGcnTileLinearGeneral) << 20) |
+                                // TILING_INDEX: 2D for multisampled, 1D depth for DB layouts, 1D thin compressed and
+                                // LINEAR_ALIGNED colour chains, else LINEAR_GENERAL; LAST_LEVEL log2 samples for multisampled
+                                ((ms ? mv.tile : db_tiled ? kGcnDbTileModeIndex : col_drv && blk > 1u ? kGcnTile1dThin
+                                  : col_drv ? kGcnTileLinearAligned : kGcnTileLinearGeneral) << 20) |
                                 ((chain && tb.tex.levels > 1u ? 1u : 0u) << 25) | // POW2_PAD: stored mip chains
                                 (hw_type << 28));  // TYPE: SQ_RSRC_IMG_*
         t[4] = abi::cpu_to_le32(((t_depth - 1u) & 0x1FFFu) | (((pitch_px * blk - 1u) & 0x3FFFu) << 13));
@@ -3019,34 +3022,42 @@ bool hw_read_rect_hook(FbDev* self, uint64_t vram_off, uint32_t level_off, uint3
     return false;
 }
 
-// Region of a colour chain level and layer as CPU rows: nullptr outside the level or the CPU view of VRAM
-volatile uint8_t* col_rows(GcnDev* d, const P::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y,
-                           uint32_t w, uint32_t h, uint32_t& pitch) {
+// Copies a region of a colour chain level and layer from or to rows of whole elements at data; false outside the
+// level or without a CPU view of VRAM. Linear chains are rows of the level pitch, compressed ones 1D tiled.
+bool col_copy(GcnDev* d, const P::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w,
+              uint32_t h, uint8_t* data, bool to_tex) {
     GcnTexLevel l;
     const uint32_t lw = t.width >> level ? t.width >> level : 1u, lh = t.height >> level ? t.height >> level : 1u;
     volatile uint8_t* base = gcn_mem_cpu(d, t.mem.vram, t.mem.size);
     if (!base || !t.driver_layout || !col_chain(t) || !col_chain_level(t, level, layer, l) ||
         x > lw || w > lw - x || y > lh || h > lh - y)
-        return nullptr;
+        return false;
     const uint32_t bpe = P::fmt_info(t.fmt).bytes, blk = tex_blk(t.fmt);
-    if ((x | y) % blk) return nullptr;
-    pitch = l.pitch_px * bpe;
-    return base + static_cast<size_t>(l.off) + size_t{y / blk} * pitch + x / blk * bpe;
+    if ((x | y) % blk) return false;
+    const bool tiled = P::fmt_info(t.fmt).compressed;
+    const uint32_t ex = x / blk, ey = y / blk, ew = (w + blk - 1u) / blk, eh = (h + blk - 1u) / blk;
+    volatile uint8_t* lvl = base + l.off;
+    for (uint32_t r = 0u; r < eh; ++r)
+        for (uint32_t e = 0u; e < ew; ++e) {
+            const uint64_t at = tiled ? gcn_tile1d_off(ex + e, ey + r, l.pitch_px, bpe)
+                                      : (uint64_t{ey + r} * l.pitch_px + ex + e) * bpe;
+            uint8_t* p = data + (size_t{r} * ew + e) * bpe;
+            for (uint32_t b = 0u; b < bpe; ++b)
+                if (to_tex) lvl[at + b] = p[b];
+                else p[b] = lvl[at + b];
+        }
+    return true;
 }
 
 bool pipe_tex_write_hook(FbDev* self, const P::Texture& tex, uint32_t level, uint32_t layer, uint32_t x, uint32_t y,
                          uint32_t w, uint32_t h, const void* data) {
     GcnDev* d = gcn_dev(self);
-    uint32_t pitch = 0u;
     if (tex.driver_layout && P::fmt_info(tex.fmt).kind != P::kDepth) {
-        volatile uint8_t* dst = col_rows(d, tex, level, layer, x, y, w, h, pitch);
-        if (!dst) return no(d, "texture region");
+        GcnTexLevel l;
+        if (!col_chain(tex) || !col_chain_level(tex, level, layer, l)) return no(d, "texture region");
         if (d->ring_ready) gcn_wait_idle(self); // draws may still sample it
-        const auto* src = static_cast<const uint8_t*>(data);
-        const uint32_t blk = tex_blk(tex.fmt), rows = (h + blk - 1u) / blk;
-        const size_t row = size_t{(w + blk - 1u) / blk} * P::fmt_info(tex.fmt).bytes;
-        for (uint32_t r = 0u; r < rows; ++r)
-            for (size_t b = 0u; b < row; ++b) dst[size_t{r} * pitch + b] = src[r * row + b];
+        if (!col_copy(d, tex, level, layer, x, y, w, h, static_cast<uint8_t*>(const_cast<void*>(data)), true))
+            return no(d, "texture region");
         gcn_hdp_flush(d);
         d->tc_dirty = true;
         return true;
@@ -3060,17 +3071,12 @@ bool pipe_tex_write_hook(FbDev* self, const P::Texture& tex, uint32_t level, uin
 bool pipe_tex_read_hook(FbDev* self, const P::Texture& tex, uint32_t level, uint32_t layer, uint32_t x, uint32_t y,
                         uint32_t w, uint32_t h, void* data) {
     GcnDev* d = gcn_dev(self);
-    uint32_t pitch = 0u;
     if (tex.driver_layout && P::fmt_info(tex.fmt).kind != P::kDepth) {
-        const volatile uint8_t* src = col_rows(d, tex, level, layer, x, y, w, h, pitch);
-        if (!src) return no(d, "texture region");
+        GcnTexLevel l;
+        if (!col_chain(tex) || !col_chain_level(tex, level, layer, l)) return no(d, "texture region");
         gcn_wait_idle(self); // after the draws that rendered to it
         gcn_hdp_flush(d);
-        auto* dst = static_cast<uint8_t*>(data);
-        const uint32_t blk = tex_blk(tex.fmt), rows = (h + blk - 1u) / blk;
-        const size_t row = size_t{(w + blk - 1u) / blk} * P::fmt_info(tex.fmt).bytes;
-        for (uint32_t r = 0u; r < rows; ++r)
-            for (size_t b = 0u; b < row; ++b) dst[r * row + b] = src[size_t{r} * pitch + b];
+        if (!col_copy(d, tex, level, layer, x, y, w, h, static_cast<uint8_t*>(data), false)) return no(d, "texture region");
         return true;
     }
     if (!zs_tex(tex, level, layer)) return no(d, "driver layout texture");
