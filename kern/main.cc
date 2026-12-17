@@ -4292,15 +4292,18 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         char cmd[32]{};
         size_t clen = 0;
         if (!write_payload(t, sqe, cmd, sizeof(cmd) - 1, clen)) return abi::kErrInval;
-        if (cmd[0] == 'o' && cmd[1] == 'f' && cmd[2] == 'f') __atomic_store_n(&g_pc_on, false, __ATOMIC_RELEASE);
-        if (cmd[0] == 'o' && cmd[1] == 'n') {
+        auto stop_sampling = [] {
             __atomic_store_n(&g_pc_on, false, __ATOMIC_RELEASE);
+            while (__atomic_load_n(&g_pc_users, __ATOMIC_ACQUIRE)) {} // ticks still using the ring
+        };
+        if (cmd[0] == 'o' && cmd[1] == 'f' && cmd[2] == 'f') stop_sampling(), g_pc_ring.release();
+        if (cmd[0] == 'o' && cmd[1] == 'n') {
+            stop_sampling();
             size_t want = 0;
             for (size_t i = 2; i < clen && (cmd[i] == ' ' || (cmd[i] >= '0' && cmd[i] <= '9')); ++i)
                 if (cmd[i] != ' ' && want < (size_t{1} << 24)) want = want * 10 + static_cast<size_t>(cmd[i] - '0');
             want = want ? want : kPcDefaultSamples;
             if (want != g_pc_ring.size()) {
-                while (__atomic_load_n(&g_pc_users, __ATOMIC_ACQUIRE)) {} // ticks still using the old ring
                 g_pc_ring.release();
                 if (g_pc_ring.reserve(want))
                     for (size_t i = 0; i < want; ++i) g_pc_ring.push_back(PcSample{0u, 0u, 0u});
@@ -4658,6 +4661,7 @@ void perf_pc_table(kern::String& out, uint32_t n, bool with_caller, uint32_t top
             out.fmt("pc #%u %llx %u\n", tab[best].task, static_cast<unsigned long long>(tab[best].pc), tab[best].n);
         tab[best].n = 0;
     }
+    tab.release();
 }
 
 void perf_pc_report(kern::String& out) {
