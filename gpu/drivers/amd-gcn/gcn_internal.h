@@ -515,41 +515,66 @@ constexpr uint32_t  kGcnTileLinearAligned       = 8u; // GB_TILE_MODE8: ARRAY_LI
 constexpr uint32_t  kGcnTileLinearGeneral       = 9u; // GB_TILE_MODE9: the driver's ARRAY_LINEAR_GENERAL
 constexpr uint32_t  kGcnTile1dThin              = 13u; // GB_TILE_MODE13: ARRAY_1D_TILED_THIN1, THIN micro tiles
 
+constexpr uint32_t  kGcnTile2dThin              = 14u; // GB_TILE_MODE14: 2D_TILED_THIN1, non-displayable
+
 // Colour mip chain in addrlib's GFX6-8 LINEAR_ALIGNED layout with pow2Pad (the T# POW2_PAD addressing): level 0
 // pow2-padded, later levels from the level 0 pitch; pitch in max(8, 64 / bpe) texel steps until a slice is a
 // multiple of max(64, 256 / bpe) texels; slices pow2-padded in number; levels 256-byte aligned. slices: stored
 // layers (6 per cube), or the 3D depth halved per level. Offsets from the texture start, at the slice of layer.
 // Compressed formats (blk 4): sizes pow2-padded in texels, then whole blocks; pitches and rows in blocks (elements).
-// tiled: ARRAY_1D_TILED_THIN1 instead (compressed textures, which GCN samples tiled only): pitch and rows in 8s.
+// interleave (the pipe interleave bytes): ARRAY_1D_TILED_THIN1 instead, pitch in 8s until a slice is a multiple of
+// the interleave, rows in 8s. m2: 2D_TILED_THIN1 levels of those macro tile alignments while a level covers a macro tile (addrlib
+// ComputeSurfaceMipLevelTileMode), 1D after; level 0 stays 1D when 2D would pad it by half (addrlib opt4Space).
+struct GcnTex2d {
+    uint32_t pitch_align = 0, height_align = 0, base_align = 0;
+    bool mips = false; // later levels may stay 2D (the bank and pipe interleave thresholds hold)
+};
 struct GcnTexLevel {
-    uint32_t pitch_px = 0, height = 0, base_pitch_px = 0;
+    uint32_t pitch_px = 0, height = 0, base_pitch_px = 0, tile_index = 0, align = 256;
     uint64_t off = 0, slice_bytes = 0, total = 0;
+    bool macro = false; // 2D_TILED_THIN1
 };
 inline bool gcn_tex_level(uint32_t bpe, uint32_t width, uint32_t height, uint32_t slices, bool is3d, uint32_t levels,
-                          uint32_t level, uint32_t layer, GcnTexLevel& o, uint32_t blk = 1u, bool tiled = false) {
+                          uint32_t level, uint32_t layer, GcnTexLevel& o, uint32_t blk = 1u, uint32_t interleave = 0u,
+                          const GcnTex2d* m2 = nullptr) {
     o = {};
     if (!bpe || bpe > 16u || (bpe & (bpe - 1u)) || !width || !height || !slices || !levels || levels > 16u ||
-        level >= levels || width > 16384u || height > 16384u || slices > 16384u || (blk != 1u && blk != 4u))
+        level >= levels || width > 16384u || height > 16384u || slices > 16384u || (blk != 1u && blk != 4u) ||
+        (m2 && (!interleave || !m2->pitch_align || !m2->height_align || !m2->base_align)))
         return false;
+    const bool tiled = interleave != 0u;
     const uint32_t pitch_align = tiled || 64u / bpe <= 8u ? 8u : 64u / bpe;
-    const uint32_t slice_align = tiled ? 64u : 256u / bpe > 64u ? 256u / bpe : 64u;
+    const uint32_t slice_align = tiled ? (interleave / bpe > 64u ? interleave / bpe : 64u) : 256u / bpe > 64u ? 256u / bpe : 64u;
+    auto up = [](uint32_t v, uint32_t a) { return (v + a - 1u) / a * a; };
     uint64_t size = 0;
     uint32_t base = 0;
+    bool two_d = m2 != nullptr;
     for (uint32_t l = 0; l < levels; ++l) {
         const uint32_t base_px = base * blk;
         uint32_t w = l ? (base_px >> l ? base_px >> l : 1u) : width, h = height >> l ? height >> l : 1u;
         uint32_t n = is3d ? (slices >> l ? slices >> l : 1u) : slices;
         if (levels > 1u) w = gcn_next_pow2(w), h = gcn_next_pow2(h), n = gcn_next_pow2(n);
         w = (w + blk - 1u) / blk, h = (h + blk - 1u) / blk;
-        if (tiled) h = (h + 7u) & ~7u;
-        uint32_t p = (w + pitch_align - 1u) & ~(pitch_align - 1u);
-        while ((uint64_t{p} * h) % slice_align) p += pitch_align;
+        if (two_d && !l && !is3d) { // DegradeTo1D
+            const uint64_t pad = uint64_t{up(w, m2->pitch_align)} * up(h, m2->height_align);
+            two_d = w >= m2->pitch_align && h >= m2->height_align && 2u * pad <= 3u * uint64_t{w} * h;
+        }
+        if (two_d && l) two_d = m2->mips && w >= m2->pitch_align && h >= m2->height_align;
+        uint32_t p, align = 256u;
+        if (two_d) {
+            p = up(w, m2->pitch_align), h = up(h, m2->height_align), align = m2->base_align;
+        } else {
+            if (tiled) h = (h + 7u) & ~7u;
+            p = up(w, pitch_align);
+            while ((uint64_t{p} * h) % slice_align) p += pitch_align;
+        }
         if (!l) base = p;
-        const uint64_t off = (size + 255u) & ~uint64_t{255}, bytes = uint64_t{p} * h * bpe;
+        const uint64_t off = (size + align - 1u) / align * align, bytes = uint64_t{p} * h * bpe;
         size = off + bytes * n;
         if (l != level) continue;
         if (layer >= n) return false;
-        o.pitch_px = p, o.height = h, o.off = off + bytes * layer, o.slice_bytes = bytes;
+        o.pitch_px = p, o.height = h, o.off = off + bytes * layer, o.slice_bytes = bytes, o.align = align;
+        o.macro = two_d, o.tile_index = two_d ? kGcnTile2dThin : tiled ? kGcnTile1dThin : kGcnTileLinearAligned;
     }
     o.base_pitch_px = base, o.total = size;
     return true;
@@ -715,6 +740,7 @@ struct GcnDev {
     uintptr_t    vb_va = 0;
     uint32_t     vb_write_off = 0;
     uint32_t     vb_hold = 0;      // draws being built: gcn_wait_idle keeps their pool allocations
+    bool         tex_2d = true;    // compressed textures in 2D_TILED_THIN1 where radeonsi picks it, else 1D
     uint32_t     shader_vram_off = 0;
     uintptr_t    shader_va = 0;
     uint32_t     mono_vram_off = 0;
@@ -886,11 +912,21 @@ enum class GcnSurfKind : uint8_t { kColor, kDepth, kStencil };
 struct GcnMacroLayout {
     uint32_t tile_index = 0, macro_index = 0, pitch = 0, height = 0, pitch_align = 0, height_align = 0;
     uint32_t base_align = 0, tile_split = 0, banks = 0, bank_w = 0, bank_h = 0, aspect = 0;
+    uint32_t pipes = 0, pipe_config = 0, interleave = 0; // GB_TILE_MODE PIPE_CONFIG, pipe interleave bytes
     uint64_t slice_bytes = 0;
 };
 // depth: the depth layout a stencil plane goes with (kStencil only)
 bool gcn_macro_layout(const GcnDev* d, GcnSurfKind kind, uint32_t bpe, uint32_t samples, uint32_t width,
                       uint32_t height, GcnMacroLayout& o, const GcnMacroLayout* depth = nullptr);
+// Pipe interleave bytes (GB_ADDR_CONFIG PIPE_INTERLEAVE_SIZE)
+uint32_t gcn_interleave(const GcnDev* d);
+// 2D_TILED_THIN1 colour textures of bpe bytes per element (CIK / VI): the macro tile layout and the chain
+// alignments for gcn_tex_level
+bool     gcn_tex_2d(const GcnDev* d, uint32_t bpe, GcnMacroLayout& m, GcnTex2d& o);
+// Byte offset of element (x, y) of slice `slice` in a single-sample 2D_TILED_THIN1 level of pitch and height
+// elements (addrlib ComputeSurfaceAddrFromCoordMacroTiled, non-displayable micro tiles, no bank or pipe swizzle)
+uint64_t gcn_tile2d_off(const GcnMacroLayout& m, uint32_t x, uint32_t y, uint32_t slice, uint32_t pitch,
+                        uint32_t height, uint32_t bpe);
 // DB_DEPTH_INFO of a 2D depth layout: ARRAY_MODE, PIPE_CONFIG and the GB_MACROTILE_MODE bank fields
 uint32_t gcn_db_depth_info_2d(const GcnDev* d, const GcnMacroLayout& z);
 
