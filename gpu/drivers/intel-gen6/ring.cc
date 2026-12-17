@@ -265,6 +265,12 @@ bool engine_poll(Engine& e, uint32_t seqno) {
 bool engine_idle(Engine& e) { return engine_wait(e, request_seqno(e)); }
 
 bool request_batch(Engine& e, uint64_t gtt) {
+    if (const uint64_t first = e.prologue; first && e.ok) { // all work goes on without it, too
+        constexpr uint32_t kLimitUs = 1000000;
+        e.prologue = 0;
+        e.d->log("rcs: the draw after power up");
+        if (!request_batch(e, first) || !engine_finish(e, kLimitUs)) e.d->log("rcs: it failed, going on without it");
+    }
     if (!ring_begin(e, 2 + kInvalidateDwords)) return false;
     emit_invalidate(e);
     ring_emit(e, reg::kMiBatchBufferStart);

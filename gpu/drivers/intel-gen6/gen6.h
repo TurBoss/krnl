@@ -78,6 +78,7 @@ struct Engine {
     intel::HangWatch watch;
     intel::ResetLog reset_log;
     uint32_t work = 0;            // GpuWork::count
+    uint64_t prologue = 0;        // batch that goes ahead of the next one, 0: none or done
 };
 
 // A register that shows X tiles at a pool offset as linear rows in the aperture

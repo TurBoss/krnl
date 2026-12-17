@@ -684,15 +684,14 @@ void threads(const Device& d, uint32_t n[3]) {
 
 constexpr StateGen kState60 = {draw, end_of_pipe, timestamp, threads};
 
-// The first draw after graphics power was off: a point at 0, 0 that tests depth and writes nothing (PRM volume 2 part 1,
-// chapter 8, errata BK83 and BJ84). The manual gives the addresses, every entry of the GTT is valid. 3D works without it, too.
-bool power_up60(Device& d) {
+// The first draw after the graphics voltage was 0, so neither a reset nor RC6 needs it again: a point at 0, 0 that tests depth
+// and writes nothing (PRM volume 2 part 1, chapter 8, BK83 and BJ84). The manual gives the addresses, every GTT entry is valid.
+void power_up60(Device& d) {
     constexpr uint32_t kSize = 32, kColorAt = 0x10000, kDepthAt = 0x20000; // a page of Y tiles
-    constexpr uint32_t kLimitUs = 1000000;
     const uint32_t black[4] = {};
     const float at[4] = {-1.0f, -1.0f, 0.0f, 1.0f};
     auto* s = gpu::make<DrawSetup>();
-    if (!s) return true;
+    if (!s) return;
     s->vs = d.r3d->rect_vs, s->fs = d.r3d->rect_const;
     __builtin_memcpy(s->elem_const[0], at, sizeof(at));
     s->nrt = 1, s->rt[0].type = kSurftypeNull;
@@ -704,10 +703,17 @@ bool power_up60(Device& d) {
     s->stage[1].cb[0].cpu = reinterpret_cast<const uint8_t*>(black), s->stage[1].cb[0].bytes = sizeof(black);
     s->draw.prim = abi::PipePrim::kPoints, s->draw.count = s->draw.instances = 1;
     Batch b;
-    if (!draw_at(d, b, *s, false, {}, T3DSTATE_MULTISAMPLE::UL_CORNER) || !render_submit(d, b) || !engine_finish(*d.rcs, kLimitUs))
-        d.log("render: the draw after power up failed, going on without it");
+    uint32_t* end = draw_at(d, b, *s, false, {}, T3DSTATE_MULTISAMPLE::UL_CORNER) ? b.dw(2) : nullptr;
     gpu::destroy(s);
-    return d.rcs->ok;
+    const uint64_t state = (b.state.size() * 4 + 63) & ~uint64_t{63};
+    const Mem m = end ? mem_alloc(d, state + b.cmd.size() * 4, true) : Mem{};
+    if (!m) return d.log("render: no draw after power up");
+    end[0] = kMiBatchEnd;
+    for (uint32_t at : b.relocs) (at & kRelocState ? b.state[at & ~kRelocState] : b.cmd[at]) += static_cast<uint32_t>(m.gtt);
+    auto* p = reinterpret_cast<volatile uint32_t*>(mem_cpu(d, m));
+    for (size_t i = 0; i < b.state.size(); ++i) p[i] = abi::cpu_to_le32(b.state[i]);
+    for (size_t i = 0; i < b.cmd.size(); ++i) p[state / 4 + i] = abi::cpu_to_le32(b.cmd[i]);
+    d.rcs->prologue = m.gtt + state;
 }
 
 } // namespace fb::gen6

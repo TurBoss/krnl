@@ -82,10 +82,11 @@ void render_start(Device& d) {
         add(d, " rcs failed: ");
         return add(d, d.status);
     }
-    if (!render_init(d) || !rect_init(d) || (d.snb() && !power_up60(d))) {
+    if (!render_init(d) || !rect_init(d)) {
         add(d, " rcs 3d failed: ");
         return add(d, d.status);
     }
+    if (d.snb()) power_up60(d);
     const auto text = d.hw_blit_mono1bpp; // the blitter needs no change of engines for text
     render_hook(d);
     if (text) d.hw_blit_mono1bpp = text;

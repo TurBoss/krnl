@@ -54,7 +54,7 @@ the table of names in V1P1. The text covers several generations: marks like [Dev
 | At most 28 GS threads while Rendering Enabled is set, which is always | V2P1 4.2.1, "valid range is [0,27]" | `kLimits` |
 | VS entries: 24 to 256, GT1 to 128. GS: up to 256, GT1 254, in multiples of 4 | V2P1 1.4.7 | `kLimits`, `emit_urb()` |
 | Before the VS takes URB space of the GS: a split without GS entries and a dummy draw | V2P1 1.4.7 | `emit_gs_fence()` |
-| After power up, before all other draws: one point with a null target and a depth test that always passes (BK83, BJ84) | V2P1 chapter 8 | `power_up60()` |
+| After the graphics voltage was 0 (power up, S3, S4), before all other draws: one point with a null target and a depth test that always passes (BK83, BJ84) | V2P1 chapter 8 | `power_up60()`, sent by `request_batch()` |
 | No 3D texture border in R, see below | V4P1 2.11.3.1.1 | not handled |
 
 **Border colour of 3D textures.** With `TEXCOORDMODE_CLAMP_BORDER` for the third coordinate, samples outside the map "will clamp to 0
