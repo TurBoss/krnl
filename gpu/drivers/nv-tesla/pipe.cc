@@ -85,6 +85,9 @@ struct PipeCtx {
     uint32_t tex_next = 0;
     gpu::Vec<Access> busy; // buffer ranges pipe draws read and SIFC writes, until their fence passes
     Mem stage;              // 2D-aligned staging for blit surfaces outside the 2D pitch rules
+    Mem shadow[P::kMaxTargets]; // RGBA32F blend shadows of targets the hardware does not blend (draw_shadowed)
+    uint32_t shadow_use[P::kMaxTargets]{};
+    P::State shadow_st; // the draw on the shadows
     uint32_t stage_use = 0;
     uint32_t busy_read = 0; // chan.seq when busy_prune last read the fence counter
     // State of the last draw that the next one compares with: a copy of all of P::State costs more than the draw
@@ -143,6 +146,8 @@ struct PipeCtx {
     uint32_t so_nbuf = 0;
 };
 
+bool hw_blend(PipeFmt f);
+
 namespace {
 using nv::g80::blend_eq;
 using nv::g80::blend_fac;
@@ -167,7 +172,15 @@ using nv::ev;
 using nv::no;
 // gpu-srv offsets are relative to the scanout base; the driver pools above them are off limits.
 bool in_fb(const Device& d, uint64_t off, uint64_t bytes) {
-    return bytes && off <= d.base.vram_bytes && bytes <= d.base.vram_bytes - off;
+    if (bytes && off <= d.base.vram_bytes && bytes <= d.base.vram_bytes - off) return true;
+    // the blend shadows lie in driver VRAM beyond the FbDev range
+    const PipeCtx* c = d.accel ? d.accel->pipe : nullptr;
+    if (c && bytes)
+        for (const Mem& m : c->shadow)
+            if (m.size && off >= m.vram - d.scanout_vram && off - (m.vram - d.scanout_vram) <= m.size &&
+                bytes <= m.size - (off - (m.vram - d.scanout_vram)))
+                return true;
+    return false;
 }
 uint32_t attr_used(const Prog& vp, uint32_t loc) { return vp.p.attr_en[loc / 8] >> (loc % 8 * 4) & 0xf; }
 
@@ -1957,12 +1970,15 @@ bool draw_strip_adj(FbDev* self, const P::State& st, const P::Draw& dr, uint32_t
 bool prims_report(Device& d, PipeCtx& c, const P::State& st, QSlot (&pq)[2][2], uint32_t e);
 
 bool pipe_draw_supported(FbDev* self, const P::State& st, const P::Draw& dr) { return draw_ok(dev(self), st, dr); }
+uint32_t shadow_mask(const P::State& st);
+bool draw_shadowed(FbDev* self, const P::State& st, const P::Draw& dr, uint32_t mask);
 
 bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
     Device& d = dev(self);
     Accel& a = *d.accel;
     PipeCtx& c = ctx(d);
     if (!draw_ok(d, st, dr)) return false;
+    if (const uint32_t m = shadow_mask(st)) return draw_shadowed(self, st, dr, m);
     batch_flush(d);
     const Prog* progs[kDrvStages] = {prog(st.vs), fp_for(d, st), st.gs ? prog(st.gs) : nullptr};
     const Prog* last = progs[2] ? progs[2] : progs[0];
@@ -2742,6 +2758,78 @@ bool pipe_blit_region(FbDev* self, const P::Surface& dst, const P::Surface& src,
     return blit_draw(self, dst, {x0, y0, x1 - x0, y1 - y0}, src, c0, filter, cmask);
 }
 
+// ---- blending of formats the hardware does not blend: beyond Mesa nv50, which leaves them unblended ----
+// 16-bit normalized and 8-bit snorm targets render without blending (hw_blend). A blended draw renders into an
+// RGBA32F shadow of each such target, copied in before and converted back after it: values clamp between draws.
+
+uint32_t shadow_mask(const P::State& st) {
+    uint32_t m = 0;
+    if (st.blend[0].logic) return 0;
+    for (uint32_t i = 0; i < st.ncolor && i < P::kMaxTargets; ++i)
+        if (blends(st, i) && !hw_blend(st.color[i].fmt)) m |= 1u << i;
+    return m;
+}
+
+// RGBA32F pitch surface of target i's size, grown once the GPU is done with the old one
+bool shadow_surface(Device& d, uint32_t i, const P::Surface& t, P::Surface& sh) {
+    PipeCtx& c = ctx(d);
+    const uint32_t pitch = (t.width * 16 + 63) & ~63u;
+    const uint64_t bytes = uint64_t{pitch} * t.height;
+    Mem& m = c.shadow[i];
+    if (m.size < bytes) {
+        if (m.size) {
+            resolve(d, m.vram, m.size); // colour copies of the old shadow land before the memory goes
+            wait_seq(d, c.shadow_use[i]);
+            d.gpu_heap.release(m.vram, m.size);
+        }
+        m = d.alloc(d.gpu_heap, bytes, 0x100);
+        if (m.size && m.vram < d.scanout_vram) d.gpu_heap.release(m.vram, m.size), m = {};
+        if (!m.size) return false;
+    }
+    sh = {};
+    sh.fmt = PipeFmt::kR32G32B32A32Float, sh.width = t.width, sh.height = t.height, sh.pitch = pitch;
+    sh.mem = {m.vram - d.scanout_vram, bytes};
+    return true;
+}
+
+bool shadow_copy(FbDev* self, const P::Surface& dst, const P::Surface& src) {
+    const float c0[4] = {1, 1, 0, 0};
+    return blit_draw(self, dst, {0, 0, dst.width, dst.height}, src, c0, abi::PipeFilter::kNearest, 0xf);
+}
+
+bool draw_shadowed(FbDev* self, const P::State& st, const P::Draw& dr, uint32_t mask) {
+    Device& d = dev(self);
+    PipeCtx& c = ctx(d);
+    P::State& ss = c.shadow_st;
+    ss = st;
+    bool snorm_only = true, all_unorm = true;
+    for (uint32_t i = 0; i < st.ncolor; ++i)
+        if (st.color[i].valid()) all_unorm = all_unorm && P::fmt_info(st.color[i].fmt).kind == P::kUnorm;
+    for (uint32_t m = mask; m; m &= m - 1) {
+        const auto i = static_cast<uint32_t>(__builtin_ctz(m));
+        const P::Surface& t = st.color[i];
+        P::Surface sh;
+        if (t.samples > 1 || t.layers > 1 || !t.pitch) return no(d, "blend shadow of a multisampled, layered or 3D target", i);
+        if (!shadow_surface(d, i, t, sh)) return no(d, "blend shadow memory", i);
+        if (!shadow_copy(self, sh, t)) return false;
+        const P::FmtInfo& fi = P::fmt_info(t.fmt);
+        ss.color[i] = sh;
+        ss.blend[i].color_mask &= static_cast<uint8_t>((1u << fi.comps) - 1); // missing components stay 0, 0, 1
+        snorm_only = snorm_only && fi.kind == P::kSnorm;
+    }
+    // fixed-point targets clamp the constant and the source colour before blending; snorm sources stay unclamped
+    const float lo = snorm_only ? -1.0f : 0.0f;
+    for (float& v : ss.blend_color) v = v < lo ? lo : v > 1.0f ? 1.0f : v;
+    if (all_unorm) ss.rs.flags |= abi::kPipeRsClampFragColor;
+    if (!pipe_draw(self, ss, dr)) return false;
+    for (uint32_t m = mask; m; m &= m - 1) {
+        const auto i = static_cast<uint32_t>(__builtin_ctz(m));
+        if (!shadow_copy(self, st.color[i], ss.color[i])) return false;
+        c.shadow_use[i] = next_seq(d);
+    }
+    return true;
+}
+
 // Resolve (Mesa nv50_blit_3d with a multisampled source): the samples are a rectangle (w << sx) x (h << sy), so the
 // bilinear filter at the corner shared by the 2 or 4 samples of a pixel averages them. Integer formats and
 // multisampled destinations take sample 0 (as Mesa without per-sample shading).
@@ -3496,8 +3584,16 @@ void pipe_after_cp(Device& d, Pb& pb) {
     pb.word(cb_index(kStageFp, 1) << 12 | 1 << 8 | kProgFp | 1);
 }
 
-// Formats as draws, textures and vertex fetch accept them (Mesa nv50_formats.c): 16-bit normalized and 8-bit snorm
-// colour targets are "C" formats that render but do not blend on G80
+// 16-bit normalized and 8-bit snorm colour targets are "C" formats that render but do not blend on G80 (Mesa
+// nv50_formats.c): their blended draws go through draw_shadowed
+bool hw_blend(PipeFmt f) {
+    const P::FmtInfo& fi = P::fmt_info(f);
+    const bool norm16 = fi.bytes / fi.comps == 2 && (fi.kind == P::kUnorm || fi.kind == P::kSnorm);
+    const bool snorm8 = fi.bytes / fi.comps == 1 && fi.kind == P::kSnorm;
+    return !norm16 && !snorm8;
+}
+
+// Formats as draws, textures and vertex fetch accept them (Mesa nv50_formats.c)
 uint32_t pipe_fmt_caps(FbDev*, PipeFmt f) {
     uint32_t size, type, c = 0;
     bool bgra;
@@ -3511,9 +3607,7 @@ uint32_t pipe_fmt_caps(FbDev*, PipeFmt f) {
     const bool zs = zeta_fmt(f) != kZetaFmtNone, colour = !fi.compressed && fi.kind != P::kDepth && nv::g80::rt_fmt(f);
     if (!zs && !colour) return c;
     c |= abi::kFmtCapRender | (ms_kind(f, 2) ? abi::kFmtCapMultisample : 0u);
-    const bool norm16 = fi.bytes / fi.comps == 2 && (fi.kind == P::kUnorm || fi.kind == P::kSnorm);
-    const bool snorm8 = fi.bytes / fi.comps == 1 && fi.kind == P::kSnorm;
-    if (colour && !integer && !norm16 && !snorm8) c |= abi::kFmtCapBlend;
+    if (colour && !integer) c |= abi::kFmtCapBlend;
     return c;
 }
 

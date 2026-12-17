@@ -428,8 +428,19 @@ Rasterization the hardware does its own way (Mesa nv50 programs the same state; 
   abutting segments overlaps (general-line-smooth-coverage: 255 where 127 adds up to one), and stippled smooth
   lines switch per pixel instead of with piglit's one-pixel analytic ramp (general-line-smooth-stipple: 24 94 24
   where 0 127 0 is expected).
-- Blending of norm16 and snorm8 formats is not supported (fbo-blending-formats, fbo-blending-snorm); Mesa skips
-  these subtests through ARB_internalformat_query2 FRAMEBUFFER_BLEND.
+
+Blending of norm16 and snorm8 targets (beyond Mesa nv50, which marks them non-blendable and lets piglit skip the
+fbo-blending-formats / fbo-blending-snorm subtests through ARB_internalformat_query2 FRAMEBUFFER_BLEND):
+- The G86 renders these "C" formats but does not blend them. `pipe_fmt_caps` reports kFmtCapBlend anyway, and a
+  blended draw goes through `draw_shadowed`: each such target is copied into an RGBA32F pitch shadow in driver VRAM
+  (blit_draw), the draw blends there and the shadow is converted back by a second blit_draw. The write-back after
+  every draw keeps the clamping between draws exact; the cost is two full-target copies per blended draw.
+- Components the format lacks are masked in the shadow draw, so they read as 0, 0, 1 as on the target. The blend
+  constant is clamped to [0, 1] ([-1, 1] when all shadowed targets are snorm), and FRAG_COLOR_CLAMP clamps the
+  source colour when every target is unorm. Snorm source colours outside [-1, 1] blend unclamped (the hardware
+  clamp is [0, 1] only); destination and result clamp exactly.
+- Logic ops keep the target. Multisampled, layered and native 3D targets are declined (`no()`).
+- The host test is nvt_test `test_blend_shadow` (draw order, formats, clamps). UNVERIFIED on hardware.
 
 # Part S: shaders (G80 / Tesla sm_1x code generator)
 
