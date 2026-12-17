@@ -433,6 +433,8 @@ struct Draw {
 struct PrimCount {
     uint64_t generated = 0, written = 0;
     uint32_t vertices = 0; // written
+    uint64_t stats[abi::kPipeQueryStats] = {}; // by PipeQueryType from kPipeQueryStatFirst
+    uint64_t& stat(abi::PipeQueryType t) { return stats[static_cast<uint32_t>(t) - abi::kPipeQueryStatFirst]; }
 };
 
 struct Clear {

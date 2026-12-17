@@ -174,8 +174,13 @@ struct QueryObj {
 };
 
 // Queries counting draws, whose driver intervals may be open: draws of other clients must not reach them.
-constexpr abi::PipeQueryType kDrawQueries[] = {abi::PipeQueryType::kSamplesPassed, abi::PipeQueryType::kPrimsGenerated,
-                                               abi::PipeQueryType::kPrimsWritten};
+using QT = abi::PipeQueryType;
+constexpr QT kDrawQueries[] = {QT::kSamplesPassed, QT::kPrimsGenerated, QT::kPrimsWritten, QT::kIaVertices, QT::kIaPrims,
+                               QT::kVsInvocations, QT::kGsInvocations, QT::kGsPrims, QT::kClipInvocations, QT::kClipPrims,
+                               QT::kFsInvocations, QT::kTcsPatches, QT::kTesInvocations};
+constexpr QT kDispatchQueries[] = {QT::kCsInvocations};
+
+bool stat_query(QT t) { return static_cast<uint32_t>(t) >= abi::kPipeQueryStatFirst; }
 QueryObj* g_open[abi::kPipeQueryTypes] = {};
 
 float f32(uint32_t u) {
@@ -349,17 +354,21 @@ QueryObj* find_query(PipeClient& pc, uint32_t id) {
     return nullptr;
 }
 
-// Opens the driver intervals of the client's draw queries for a hardware draw; other intervals close first.
-void query_for_draw(fb::FbDev* dev, PipeClient& pc) {
-    for (abi::PipeQueryType t : kDrawQueries) {
+// Opens the driver intervals of the client's draw (dispatch) queries for a hardware draw; other intervals close first.
+template <size_t N> void query_for(fb::FbDev* dev, PipeClient& pc, const QT (&types)[N], bool sw) {
+    for (abi::PipeQueryType t : types) {
         QueryObj* q = pc.active(t);
         QueryObj*& open = g_open[static_cast<uint32_t>(t)];
         if (open && open != q) query_close(dev, t);
-        if (!q || pc.sw_draw || open == q || !hw_queries(dev)) continue;
+        if (!q || sw || open == q || !hw_queries(dev)) continue;
         reason_clear(dev);
         if ((q->hw || (q->hw = dev->pipe_query_create(dev, q->type))) && dev->pipe_query_begin(dev, q->hw)) open = q;
-        else sw_used_driver(dev, kOpQuery); // this draw is not counted
+        else sw_used_driver(dev, kOpQuery); // this work is not counted
     }
+}
+
+void query_for_draw(fb::FbDev* dev, PipeClient& pc) {
+    query_for(dev, pc, kDrawQueries, pc.sw_draw);
     pc.st.count_samples = query_open(pc.samples_q());
     pc.st.count_prims = query_open(pc.active(abi::PipeQueryType::kPrimsGenerated)) ||
                         query_open(pc.active(abi::PipeQueryType::kPrimsWritten));
@@ -1357,10 +1366,13 @@ int32_t run_draw(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const pipe::Draw&
     uint64_t* samples = pc.samples_q() ? &pc.samples_q()->sw : nullptr;
     pipe::PrimCount prims;
     QueryObj *gen = pc.active(abi::PipeQueryType::kPrimsGenerated), *wr = pc.active(abi::PipeQueryType::kPrimsWritten);
-    const bool count = gen || wr || pc.so_append;
+    bool count = gen || wr || pc.so_append;
+    for (uint32_t i = 0; i < abi::kPipeQueryStats; ++i) count |= pc.active_q[abi::kPipeQueryStatFirst + i] != nullptr;
     if (!g_sw_backend.draw(sm.base, sm.extent, pc.st, d, samples, count ? &prims : nullptr)) return abi::kErrInval;
     if (gen) gen->sw += prims.generated;
     if (wr) wr->sw += prims.written;
+    for (uint32_t i = 0; i < abi::kPipeQueryStats; ++i)
+        if (QueryObj* q = pc.active_q[abi::kPipeQueryStatFirst + i]) q->sw += prims.stats[i];
     pc.so_vertices += prims.vertices;
     pc.st.dirty = 0;
     return 0;
@@ -1414,9 +1426,20 @@ bool sw_linear_compute(const pipe::State& st) {
 }
 
 // Commands run in order: software dispatches wait for the GPU, which then sees their writes in memory.
+// Invocations of a software dispatch; indirect group counts are read where the backend reads them
+uint64_t cs_invocations(const SwMem& sm, const pipe::State& st, const pipe::Dispatch& d) {
+    uint64_t n = uint64_t{st.cs_ir->local_size[0]} * st.cs_ir->local_size[1] * st.cs_ir->local_size[2];
+    if (d.indirect.size < 12) return n * d.groups[0] * d.groups[1] * d.groups[2];
+    if (d.indirect.vram > sm.extent || sm.extent - d.indirect.vram < 12) return 0;
+    const auto* p = reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(sm.base) + d.indirect.vram);
+    for (uint32_t i = 0; i < 3; ++i) n *= abi::rd_le32(p + i * 4);
+    return n;
+}
+
 int32_t run_dispatch(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const pipe::Dispatch& d) {
     if (const int32_t r = resolve_compute(dev, pc, pid, false)) return r;
     const SwMem sm(dev);
+    query_for(dev, pc, kDispatchQueries, pc.sw_dispatch);
     if (!pc.sw_dispatch) {
         reason_clear(dev);
         if (dev->pipe_dispatch(dev, pc.st, d)) return driver_ok(dev, kOpDispatch), ++g_pipe_hw_dispatches, 0;
@@ -1426,7 +1449,9 @@ int32_t run_dispatch(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const pipe::D
     if (hw_mode(dev)) sw_used(dev, kOpDispatch, dev->pipe_dispatch ? "compute shader in software" : "no driver compute");
     ++g_pipe_sw_dispatches;
     if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
-    return g_sw_backend.dispatch(sm.base, sm.extent, pc.st, d) ? 0 : abi::kErrInval;
+    if (!g_sw_backend.dispatch(sm.base, sm.extent, pc.st, d)) return abi::kErrInval;
+    if (QueryObj* q = pc.active(abi::PipeQueryType::kCsInvocations)) q->sw += cs_invocations(sm, pc.st, d);
+    return 0;
 }
 
 // Time queries: a driver timer brackets the GPU work, otherwise the CPU clock after the GPU idles.
@@ -1482,6 +1507,11 @@ int32_t query_begin(fb::FbDev* dev, PipeClient& pc, uint32_t id, uint32_t type, 
     const auto t = static_cast<abi::PipeQueryType>(type);
     for (abi::PipeQueryType k : kDrawQueries)
         if (g_fixed && t == k) return abi::kErrNotImpl; // nothing counts samples or primitives
+    if (stat_query(t)) {
+        abi::PipeCaps caps;
+        pipe_caps(dev, caps);
+        if (!(caps.features2 & abi::kPipeFeat2PipelineStats)) return abi::kErrNotImpl;
+    }
     if (!(flags & abi::kPipeQueryResume) || q->type != t) {
         query_reset(dev, *q);
         q->losses = pc.losses ? pc.losses->total() : 0;
@@ -1504,7 +1534,8 @@ int32_t query_end(fb::FbDev* dev, PipeClient& pc, uint32_t id) {
         timestamp_end(dev, *q);
     } else {
         // A query without draws still completes after the work before it
-        if (!q->hw && hw_queries(dev)) query_for_draw(dev, pc);
+        if (!q->hw && hw_queries(dev)) q->type == abi::PipeQueryType::kCsInvocations ? query_for(dev, pc, kDispatchQueries, false)
+                                                                                     : query_for_draw(dev, pc);
         if (query_open(q)) query_close(dev, q->type);
     }
     q->active = false;

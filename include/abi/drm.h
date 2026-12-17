@@ -517,6 +517,7 @@ constexpr uint32_t kPipeFeat2Tessellation = 1u << 6; // control and evaluation s
 // Stores and atomics on storage buffers and images, MemBar; without the bit the stage only reads them
 constexpr uint32_t kPipeFeat2FragmentStores = 1u << 7; // fragment shaders, with Module::early_depth deciding their tests
 constexpr uint32_t kPipeFeat2VertexStores = 1u << 8;   // vertex, control, evaluation and geometry shaders
+constexpr uint32_t kPipeFeat2PipelineStats = 1u << 9;  // the statistics queries, PipeQueryType::kIaVertices to kCsInvocations
 
 // Limits of the executing backend; 0 = no fixed limit. Point size and line width are f32 bits.
 struct PipeCaps {
@@ -693,8 +694,17 @@ constexpr uint32_t kPipeClearNoMasks = 1u << 8; // ignore write masks (Vulkan); 
 // One query per type is active at a time.
 // kPrimsGenerated and kPrimsWritten (kPipeFeatGeometry) count the primitives after the last vertex stage and those
 // that fitted into the stream buffers.
-enum class PipeQueryType : uint32_t { kSamplesPassed, kTimeElapsed, kFence, kTimestamp, kPrimsGenerated, kPrimsWritten };
-constexpr uint32_t kPipeQueryTypes = 6;
+// Statistics (kPipeFeat2PipelineStats), in the order of VkQueryPipelineStatisticFlagBits: vertices and primitives
+// the draws assemble, vertex shader invocations, geometry shader invocations and the primitives they emit,
+// primitives reaching clipping and those it passes on, fragment shader invocations, patches of control shaders,
+// evaluation shader invocations, compute shader invocations of dispatches.
+enum class PipeQueryType : uint32_t {
+    kSamplesPassed, kTimeElapsed, kFence, kTimestamp, kPrimsGenerated, kPrimsWritten,
+    kIaVertices, kIaPrims, kVsInvocations, kGsInvocations, kGsPrims, kClipInvocations, kClipPrims, kFsInvocations,
+    kTcsPatches, kTesInvocations, kCsInvocations
+};
+constexpr uint32_t kPipeQueryTypes = 17;
+constexpr uint32_t kPipeQueryStatFirst = 6, kPipeQueryStats = 11;
 constexpr uint32_t kPipeQueryNow    = 1u << 1; // kPipeQueryBegin of a kTimestamp
 constexpr uint32_t kPipeQueryResume = 1u << 0; // kPipeQueryBegin: add to the previous result instead of restarting
 constexpr uint32_t kPipeQueryWait   = 1u << 0; // DrmOp::kPipeQuery: block until the result is available
