@@ -490,6 +490,11 @@ verified.
   {storage needed, written} with bit 63 set at begin and 16 bytes further at end. Draws with
   State::count_prims and no stream output enable STREAMOUT_0_EN without buffers, as radeonsi does
   for generated queries.
+- **Pipeline statistics** (kPipeFeat2PipelineStats): PIPELINESTAT_START, then SAMPLE_PIPELINESTAT
+  (EVENT_INDEX 2) writes the 11 64-bit counters at begin and 88 bytes further at end. The hardware
+  order is PS invocations, clipper primitives out and in, VS, GS invocations, GS primitives, IA
+  primitives and vertices, HS, DS and CS invocations (radeonsi). The counters keep running. The
+  driver's own blit and clear draws count too, which Vulkan allows for clears.
 - **Slots:** come from 4 KiB pages of vram_take.
   - Slots of destroyed queries return once their fence passes.
   - hw_vram_reclaim gives back the pages once no slot is in use.
@@ -595,9 +600,34 @@ verified.
 - **Exec mask:** the fragment shader saves the starting pixels as the live mask before
   s_wqm adds the helper lanes, and restores it before the exports, as LLVM and ACO do: helper
   lanes never export with VM set.
+- **Smooth lines** (core/util/prim_aa.h, shared with nv-tesla): the rasterizer's smooth lines do not
+  cover pixels as GL says. Line lists, strips and loops get a line geometry shader per VS (keyed by
+  flat outputs and provoking vertex) that makes a quad per segment, and the FS coverage variant
+  (line_aa_fs). line_aa_params() goes into GS buffer 0 and the variant's buffer. For the quads,
+  hardware stipple, culling, offset and two-sided colour are off. A GS was chosen over a VS-only
+  expansion (stream output, then 4 or 6 vertices per segment read back from the buffer). Emulator
+  wave steps per 64 segments with 3 VS outputs, measured for the GS path: about 760 (ES 2 x 36,
+  GS 570, copy 4 x 30). For the VS-only path, estimated from the measured parts (segment setup
+  about 160 steps, one corner about 100): about 1080 with quads and 1590 with triangles, because
+  every vertex repeats the setup. The VS-only path also needs a second pass, a buffer sized by
+  the draw, and a vertex count the CPU knows.
+- **Smooth points:** point sprites with the FS variant point_aa_fs. It weights alpha by
+  clamp(size / 2 - distance, 0, 1), with the size taken from the PointCoord derivative. This covers
+  point lists, and polygons drawn as points on both sides.
+- With multisampling, smoothing is ignored (GL 4.6 sections 14.4.3, 14.5.4).
+- **Depth bounds** (kPipeFeat2DepthBounds): DB_DEPTH_CONTROL DEPTH_BOUNDS_ENABLE with
+  DB_DEPTH_BOUNDS_MIN/MAX. On its own it enables the DB; without a depth target, samples pass.
+- **Viewport arrays** (kPipeFeat2MultiViewport): a VS or GS copy shader that writes the viewport index
+  exports it in w of the misc position vector, read with USE_VTX_VIEWPORT_INDX. Every index in use
+  gets its own PA_CL_VPORT transform, PA_SC_VPORT_ZMIN/ZMAX and PA_SC_VPORT_SCISSOR. The screen,
+  window and generic scissors then cover the target. Without the output, only viewport 0 is set.
 - **Refused, named:**
-  - "smooth points";
-  - "smooth lines".
+  - "smooth points" (polygons with one face filled and the other drawn as points);
+  - "smooth lines" (polygons drawn as lines);
+  - "stippled smooth line strips" (the stipple runs on across segments);
+  - "smooth lines after a geometry or tessellation shader", "smooth points after a geometry or
+    tessellation shader";
+  - "smooth lines with stream output", "smooth lines in several viewports".
 
 ## Render targets and colour exports
 

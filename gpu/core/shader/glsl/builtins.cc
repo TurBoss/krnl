@@ -468,14 +468,18 @@ Type concrete(P p, uint8_t n, uint8_t c, uint8_t r) {
     return mk(Base::kVoid);
 }
 
-// The same for GLSL ES 3.00 and 3.10, whose functions come without extensions
+// The same for GLSL ES 3.00 to 3.20, whose functions come without extensions
 const char* es3_unavailable(const Shader& sh, uint32_t flags) {
-    constexpr uint32_t kNever = fGeom | fG4Only | fVote | f460 | fDerCtl | fTexSmp | fLodq | fLevels | fCtrOps | fLod | fVert;
+    constexpr uint32_t kNever = fG4Only | fVote | f460 | fDerCtl | fTexSmp | fLodq | fLevels | fCtrOps | fLod | fVert;
     constexpr uint32_t k310 = f310 | fSel | fComp | fSync | fMem | fBar | fCtr | fGather;
     const bool noise = (flags & fDesk) && !(flags & (f120 | f140 | f150 | fBits | fPack | fGather));
-    if ((flags & kNever) || noise || ((flags & fGs5) && !(flags & (f310 | fPack)))) return "is not available in GLSL ES";
+    // GLSL ES 3.20 has geometry shaders without vertex streams, and the functions of GL_ARB_gpu_shader5 it took
+    if ((flags & kNever) || noise || ((flags & fGeom) && (flags & fGs5))) return "is not available in GLSL ES";
+    if (((flags & fGeom) || ((flags & fGs5) && !(flags & (f310 | fPack)))) && sh.es3 < 320) return "requires GLSL ES 3.20";
     if ((flags & k310) && sh.es3 < 310) return "requires GLSL ES 3.10";
-    if ((flags & (fComp | fSync)) && sh.stage != Stage::kCompute) return "is only available in compute shaders";
+    if ((flags & fGeom) && sh.stage != Stage::kGeometry) return "is only available in geometry shaders";
+    if ((flags & fComp) && sh.stage != Stage::kCompute) return "is only available in compute shaders";
+    if ((flags & fSync) && sh.stage != Stage::kCompute && sh.stage != Stage::kTessCtrl) return "is only available in compute and tessellation control shaders";
     if ((flags & fFrag) && sh.stage != Stage::kFragment) return "is only available in fragment shaders";
     return nullptr;
 }
@@ -544,7 +548,9 @@ constexpr struct {
 int resolve_image(const Shader& sh, const char* name, const Type* args, uint32_t n, const uint32_t* exts, BuiltinMatch& out, const char** msg) {
     for (const auto& f : kImageFns) {
         if (!str_eq(f.name, name)) continue;
-        if (sh.es3 && f.in > In::kImageSize) return *msg = "is not available in GLSL ES", -3;
+        // GLSL ES 3.20 has the image atomics, not imageSamples()
+        if (sh.es3 && (f.in == In::kImageSamples || (f.in > In::kImageSize && sh.es3 < 320)))
+            return *msg = f.in == In::kImageSamples ? "is not available in GLSL ES" : "requires GLSL ES 3.20", -3;
         const uint32_t need = f.in == In::kImageSize ? kExtImageSize : f.in == In::kImageSamples ? kExtTexSamples : kExtImages;
         if (!exts[need]) {
             *msg = need == kExtImages      ? "requires '#extension GL_ARB_shader_image_load_store'"
@@ -743,6 +749,7 @@ constexpr BiVar kBiVars[] = {
     {"gl_TessCoord", Bi::kTessCoord, bTe, 0, true},
     {"gl_TessLevelOuter", Bi::kTessOuter, bTc | bTe, 0, true}, // outputs of control shaders are not read-only
     {"gl_TessLevelInner", Bi::kTessInner, bTc | bTe, 0, true},
+    {"gl_BoundingBox", Bi::kBoundingBox, bTc, 0, false},
     {"gl_NumWorkGroups", Bi::kNumGroups, bCs, 0, true},
     {"gl_WorkGroupSize", Bi::kGroupSize, bCs, 0, true},
     {"gl_WorkGroupID", Bi::kGroupId, bCs, 0, true},
@@ -888,8 +895,8 @@ void prelude_es3(const Shader& sh, Str& s) {
       << ";\nstruct gl_DepthRangeParameters { highp float near; highp float far; highp float diff; };\nuniform gl_DepthRangeParameters gl_DepthRange;\n";
     if (sh.es3 >= 310) {
         auto stages = [&](const char* what, const uint32_t (&v)[kStages], uint32_t all) {
-            constexpr const char* kStage[] = {"Vertex", "Fragment", "Compute"}; // by Stage
-            for (uint32_t k = 0; k < 3; ++k) {
+            constexpr const char* kStage[kStages] = {"Vertex", "Fragment", "Compute", "Geometry", "TessControl", "TessEvaluation"};
+            for (uint32_t k = 0; k < (sh.es3 >= 320 ? kStages : 3u); ++k) {
                 s << "const mediump int gl_Max" << kStage[k] << what;
                 line(s, " = ", v[k]);
             }
@@ -910,9 +917,55 @@ void prelude_es3(const Shader& sh, Str& s) {
         line(s, "const mediump int gl_MaxComputeUniformComponents = ", stage_uniform_components(o));
         line(s, "const mediump int gl_MaxComputeTextureImageUnits = ", o.max_compute_texture_units);
     }
-    if (sh.stage == Stage::kVertex) s << "highp int gl_VertexID;\nhighp int gl_InstanceID;\nhighp vec4 gl_Position;\nhighp float gl_PointSize;\n";
-    else if (sh.stage == Stage::kFragment) s << "highp vec4 gl_FragCoord;\nbool gl_FrontFacing;\nmediump vec2 gl_PointCoord;\nhighp float gl_FragDepth;\n" << (sh.es3 >= 310 ? "bool gl_HelperInvocation;\n" : "");
-    else prelude_compute(s);
+    // GLSL ES 3.20 sections 7.1 and 7.2: geometry and tessellation shaders, sample variables
+    const uint32_t mask_words = (o.max_samples + 31) / 32;
+    if (sh.es3 >= 320) {
+        line(s, "const mediump int gl_MaxGeometryInputComponents = ", o.max_varying_vec4s * 4);
+        line(s, "const mediump int gl_MaxGeometryOutputComponents = ", o.max_varying_vec4s * 4);
+        line(s, "const mediump int gl_MaxGeometryTextureImageUnits = ", o.max_geometry_texture_units);
+        line(s, "const mediump int gl_MaxGeometryOutputVertices = ", o.max_geometry_vertices);
+        line(s, "const mediump int gl_MaxGeometryTotalOutputComponents = ", o.max_geometry_components);
+        line(s, "const mediump int gl_MaxGeometryUniformComponents = ", stage_uniform_components(o));
+        line(s, "const mediump int gl_MaxPatchVertices = ", o.max_patch_vertices);
+        line(s, "const mediump int gl_MaxTessGenLevel = ", o.max_tess_level);
+        line(s, "const mediump int gl_MaxTessPatchComponents = ", o.max_patch_vec4s * 4);
+        line(s, "const mediump int gl_MaxTessControlTotalOutputComponents = ", o.max_control_vec4s * 4);
+        constexpr const char* kTess[2] = {"Control", "Evaluation"};
+        for (uint32_t k = 0; k < 2; ++k) {
+            s << "const mediump int gl_MaxTess" << kTess[k];
+            line(s, "InputComponents = ", o.max_varying_vec4s * 4);
+            s << "const mediump int gl_MaxTess" << kTess[k];
+            line(s, "OutputComponents = ", o.max_varying_vec4s * 4);
+            s << "const mediump int gl_MaxTess" << kTess[k];
+            line(s, "UniformComponents = ", stage_uniform_components(o));
+            s << "const mediump int gl_MaxTess" << kTess[k];
+            line(s, "TextureImageUnits = ", k ? o.max_eval_texture_units : o.max_control_texture_units);
+        }
+        line(s, "const mediump int gl_MaxSamples = ", o.max_samples);
+    }
+    switch (sh.stage) {
+    case Stage::kVertex: s << "highp int gl_VertexID;\nhighp int gl_InstanceID;\nhighp vec4 gl_Position;\nhighp float gl_PointSize;\n"; break;
+    case Stage::kFragment:
+        s << "highp vec4 gl_FragCoord;\nbool gl_FrontFacing;\nmediump vec2 gl_PointCoord;\nhighp float gl_FragDepth;\n" << (sh.es3 >= 310 ? "bool gl_HelperInvocation;\n" : "");
+        if (sh.es3 >= 320)
+            s << "highp int gl_PrimitiveID;\nhighp int gl_Layer;\nlowp int gl_SampleID;\nmediump vec2 gl_SamplePosition;\nhighp int gl_SampleMaskIn[" << mask_words
+              << "];\nhighp int gl_SampleMask[" << mask_words << "];\n";
+        break;
+    case Stage::kCompute: prelude_compute(s); break;
+    case Stage::kTessCtrl:
+        s << "in gl_PerVertex { highp vec4 gl_Position; } gl_in[];\nout gl_PerVertex { highp vec4 gl_Position; } gl_out[];\nhighp int gl_PatchVerticesIn;\n"
+             "highp int gl_PrimitiveID;\nhighp int gl_InvocationID;\npatch out highp float gl_TessLevelOuter[4];\npatch out highp float gl_TessLevelInner[2];\n"
+             "patch out highp vec4 gl_BoundingBox[2];\n";
+        break;
+    case Stage::kTessEval:
+        s << "in gl_PerVertex { highp vec4 gl_Position; } gl_in[];\nhighp int gl_PatchVerticesIn;\nhighp int gl_PrimitiveID;\nhighp vec3 gl_TessCoord;\n"
+             "patch in highp float gl_TessLevelOuter[4];\npatch in highp float gl_TessLevelInner[2];\nhighp vec4 gl_Position;\n";
+        break;
+    case Stage::kGeometry:
+        s << "in gl_PerVertex { highp vec4 gl_Position; } gl_in[];\nhighp int gl_PrimitiveIDIn;\nhighp int gl_InvocationID;\nhighp vec4 gl_Position;\n"
+             "highp int gl_PrimitiveID;\nhighp int gl_Layer;\n";
+        break;
+    }
 }
 }
 

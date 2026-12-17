@@ -117,6 +117,9 @@ tmp/piglit-rshd <host> <list> <outdir> 30 'svc start gpu-srv' 'svc start nfs-srv
   shader does not write. The test expects the inputs to match the outputs by declaration order (Mesa's behaviour).
   Without location qualifiers, GL 4.6 core section 7.4.1 matches separable stage interfaces by name, and inputs
   without a matching output are undefined. The compiler keeps matching by name.
+- `glsl-es-1.00/compiler/qualifiers/fn-{out,inout}-array-allowed-cstyle.{vert,frag}`: the tests declare
+  `float[2] x;`. The GLSL ES 1.00 grammar (chapter 9) has no array type specifiers, which arrive with GLSL 1.20 and
+  ES 3.00, so the compiler rejects them ("array types require GLSL 1.20"). Mesa accepts them.
 - `arb_gpu_shader5/interpolateAtOffset` and `interpolateAtSample`, also with `-nonconst`, on the software pipe only:
   (40, 215, 0) instead of (0, 255, 0). The tests compare with a plain input and expect that one at the pixel centre.
   The software pipe evaluates it at each sample, which GLSL 4.60 section 4.5 allows: an input with neither `centroid`

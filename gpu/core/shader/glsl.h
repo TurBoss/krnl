@@ -231,6 +231,7 @@ struct Shader {
     bool gs_has_in = false, gs_has_out = false;
     GsPrim gs_in = GsPrim::kPoints, gs_out = GsPrim::kPoints;
     uint32_t gs_max_vertices = kNoSlot, gs_invocations = kNoSlot;
+    uint16_t blend_support = 0; // GLSL ES 3.20 layout(blend_support_*) out: bit per equation, MULTIPLY to HSL_LUMINOSITY
     // Layout qualifiers of the tessellation stages; tess_set: kTess* declared by an evaluation shader
     uint32_t patch_vertices = kNoSlot;
     uint8_t tess_set = 0;
