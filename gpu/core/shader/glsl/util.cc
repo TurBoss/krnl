@@ -89,12 +89,16 @@ const TypeKw kTypeKws[] = {
 const uint32_t kNumTypeKws = sizeof(kTypeKws) / sizeof(kTypeKws[0]);
 
 uint32_t Names::intern(const char* s, size_t n) {
-    const uint32_t f = find(s, n);
-    if (f != kNoSlot) return f;
+    const uint32_t h = hash_str(s, n);
+    if (!hash.empty()) {
+        for (uint32_t b = h & (hash.size() - 1); hash[b] != kNoSlot; b = (b + 1) & (hash.size() - 1))
+            if (str_eqn(s, n, pool.data() + off[hash[b]])) return hash[b];
+    }
+    // The keywords and built-in names of one compile fit the first table
     if (off.size() * 2 >= hash.size()) {
-        const size_t cap = hash.size() ? hash.size() * 2 : 256;
-        if (!hash.resize(cap)) return kNoSlot;
-        for (uint32_t& h : hash) h = kNoSlot;
+        const size_t cap = hash.size() ? hash.size() * 2 : 1024;
+        if (!hash.resize(cap) || (pool.empty() && !pool.reserve(8192))) return kNoSlot;
+        for (uint32_t& x : hash) x = kNoSlot;
         for (uint32_t id = 0; id < off.size(); ++id) {
             const char* p = pool.data() + off[id];
             size_t len = 0;
@@ -106,7 +110,7 @@ uint32_t Names::intern(const char* s, size_t n) {
     }
     const uint32_t id = static_cast<uint32_t>(off.size());
     if (!off.push(static_cast<uint32_t>(pool.size())) || !pool.append(s, n) || !pool.push(0)) return kNoSlot;
-    uint32_t b = hash_str(s, n) & (hash.size() - 1);
+    uint32_t b = h & (hash.size() - 1);
     while (hash[b] != kNoSlot) b = (b + 1) & (hash.size() - 1);
     hash[b] = id;
     return id;
