@@ -612,6 +612,9 @@ is clear), both channels 0x7a0010, no valid fence. So GPU and display agree ther
 channels have the same size. Our driver writes none of these registers on Haswell, so they should still be the firmware's; that
 the reset of the engines by the first gpu-srv changed them is not ruled out. On the Air: not read yet.
 
+Store commands and shaders with raw buffers write tiles at plain addresses. `swizzle_off()` in `tiles.cc` therefore clears the
+three switches at start, after the fences and before any tiled use. Where the firmware left them clear it writes nothing.
+
 ### Before the layout work
 
 `glbench` of commit c87f0d11 on the Surface Pro 3 (HD 5000, 2160x1440), gpu-srv 7b491ed7, kernel ada2b6fe. Two runs, 0 wrong

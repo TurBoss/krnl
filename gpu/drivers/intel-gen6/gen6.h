@@ -269,6 +269,7 @@ bool color_2d_hook(FbDev* self, const ColorOp& op);
 inline constexpr uint32_t kTileX = 512, kTileXRows = 8; // bytes wide
 uint32_t fence_count(const Device& d);
 void fences_clear(Device& d);
+void swizzle_off(const Device& d);
 void fences_drop(Device& d, uint64_t off, uint64_t bytes);
 bool fence_take(Device& d, uint64_t off, uint64_t bytes, uint32_t pitch); // until others need its register
 void color_hooks(Device& d);

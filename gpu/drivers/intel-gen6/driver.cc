@@ -74,7 +74,9 @@ bool start(abi::IoRing& ring, Device& d, const abi::PciDevInfo& p) {
     if (!pool_init(d, fb, bytes, ap.map_size, usr::query_system_ram_bytes(ring))) return false;
     d.aperture = reinterpret_cast<volatile uint8_t*>(abi::pci_bar_va(p, 2)) + fb;
     d.pixels = reinterpret_cast<volatile uint32_t*>(d.aperture);
-    return d.snb() ? display_make_linear(d, fb) : display_init(d);
+    if (!(d.snb() ? display_make_linear(d, fb) : display_init(d))) return false;
+    swizzle_off(d);
+    return true;
 }
 
 void render_start(Device& d) {

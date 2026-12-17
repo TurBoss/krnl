@@ -21,9 +21,11 @@ void fence_write(const Device& d, uint32_t i, const Fence& f) {
     (void)d.rd(lo);
 }
 
+uint32_t arbiter_bit(const Device& d) { return 1u << (d.snb() ? 4 : 5); }
+
 // With two memory channels address bits may be swizzled, by the GPU, its arbiter and the display alike or not at all.
 bool swizzle_agrees(const Device& d) {
-    const bool gpu = d.rd(reg::kTileCtl) & reg::kTileSwizzle, arbiter = d.rd(reg::kArbMode) >> (d.snb() ? 4 : 5) & 1;
+    const bool gpu = d.rd(reg::kTileCtl) & reg::kTileSwizzle, arbiter = d.rd(reg::kArbMode) & arbiter_bit(d);
     const bool display = d.rd(reg::kArbCtl) & reg::kArbCtlSwizzle;
     if (gpu == arbiter && gpu == display) return true;
     d.log("tiling: no X tiles, swizzling differs: GPU ", gpu, " display ", display);
@@ -63,6 +65,18 @@ void vram_free_hook(FbDev* self, uint64_t off, uint64_t bytes) {
 } // namespace
 
 uint32_t fence_count(const Device& d) { return d.gen7() ? 32 : 16; }
+
+// Store commands write tiles at plain addresses, so no client may swizzle (i915_gem_init_swizzling() has the registers). Engines
+// and planes must not use tiles now.
+void swizzle_off(const Device& d) {
+    const bool gpu = d.rd(reg::kTileCtl) & reg::kTileSwizzle, arbiter = d.rd(reg::kArbMode) & arbiter_bit(d);
+    const bool display = d.rd(reg::kArbCtl) & reg::kArbCtlSwizzle;
+    if (!gpu && !arbiter && !display) return;
+    d.rmw(reg::kArbCtl, reg::kArbCtlSwizzle, 0);
+    d.rmw(reg::kTileCtl, reg::kTileSwizzle, 0);
+    d.wr(reg::kArbMode, arbiter_bit(d) << 16); // masked
+    d.log("tiling: swizzling off, control ", d.rd(reg::kTileCtl), " arbiter mode ", d.rd(reg::kArbMode));
+}
 
 void fences_clear(Device& d) {
     d.fences.clear();
