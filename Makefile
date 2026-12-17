@@ -313,7 +313,7 @@ endif
 # ACPI service and the drivers that use it
 ACPI_DRVS :=
 ifneq ($(filter x86 x86_64,$(ARCH)),)
-ACPI_DRVS := acpi-srv acpi-button-drv cpu-power-drv
+ACPI_DRVS := acpi-srv acpi-button-drv acpi-battery-drv cpu-power-drv
 EXT2_DRV_ELFS += $(ACPI_DRVS:%=$(USER_DIR)/%.elf)
 USER_ELFS += $(ACPI_DRVS:%=$(USER_DIR)/%.elf) # as above
 endif
@@ -1089,6 +1089,10 @@ $(USER_DIR)/acpi_button.o: acpi/drivers/button/main.cc $(ACPI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -I. -c $< -o $@
 
+$(USER_DIR)/acpi_battery_%.o: acpi/drivers/battery/%.cc $(wildcard acpi/drivers/battery/*.h) i2c/client/client.h $(ACPI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -I. -c $< -o $@
+
 $(USER_DIR)/cpu_power.o: power/drivers/cpu-power/main.cc $(ACPI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -I. -c $< -o $@
@@ -1097,6 +1101,9 @@ $(USER_DIR)/acpi-srv.elf: $(USER_DIR)/acpi_srv_main.o $(USER_DIR)/acpi_srv_hardw
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(filter %.o,$^) $(USER_LIB)
 
 $(USER_DIR)/acpi-button-drv.elf: $(USER_DIR)/acpi_button.o $(ACPI_CLIENT_OBJS) $(USER_LIB) $(USER_LD)
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(filter %.o,$^) $(USER_LIB)
+
+$(USER_DIR)/acpi-battery-drv.elf: $(USER_DIR)/acpi_battery_main.o $(USER_DIR)/acpi_battery_battery.o $(USER_DIR)/acpi_client_client.o $(USER_LIB) $(USER_LD)
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(filter %.o,$^) $(USER_LIB)
 
 $(USER_DIR)/cpu-power-drv.elf: $(USER_DIR)/cpu_power.o $(POWER_CPU_OBJS) $(USER_DIR)/acpi_srv_hardware.o $(USER_DIR)/acpi_core_ec.o $(USER_DIR)/acpi_core_fadt.o $(ACPI_CLIENT_OBJS) $(USER_LIB) $(USER_LD)
