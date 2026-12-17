@@ -112,6 +112,7 @@ struct Samples {
 const char* size_name(uint64_t bytes, char (&s)[16]) {
     const bool m = bytes >= 1u << 20;
     if (!bytes) return "-";
+    if (bytes < 1024) return snprintf(s, sizeof(s), "%u B", static_cast<uint32_t>(bytes)), s;
     return snprintf(s, sizeof(s), "%u %s", static_cast<uint32_t>(bytes >> (m ? 20 : 10)), m ? "MiB" : "KiB"), s;
 }
 
@@ -196,10 +197,11 @@ namespace {
 
 // Memory to memory, without the GPU: its time changes with the speed of the CPU, which can drop during a run
 struct Copy final : Transfer {
-    uint8_t* to = static_cast<uint8_t*>(malloc(kMinSize));
+    uint8_t* mem = static_cast<uint8_t*>(malloc(kMinSize + 64));
+    uint8_t* to = mem + (64 - reinterpret_cast<uintptr_t>(mem) % 64); // its speed depends on the alignment
     Copy() { batch = 256; }
-    ~Copy() { free(to); }
-    bool prepare(uint32_t) override { return to || why("out of memory"); }
+    ~Copy() { free(mem); }
+    bool prepare(uint32_t) override { return mem || why("out of memory"); }
     bool run(uint32_t k) override {
         for (uint32_t i = 0; i < 64; ++i) {
             memcpy(to, source(k + i), kMinSize);
@@ -225,9 +227,11 @@ extern "C" int main(int argc, char** argv) {
         else if (!strcmp(a, "vk")) gl = false;
         else if (!strcmp(a, "-t") && i + 1 < argc) g_opt.min_ms = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
         else if (!strcmp(a, "-m") && i + 1 < argc) g_opt.max_size = uint64_t{strtoul(argv[++i], nullptr, 10)} << 10;
+        else if (!strcmp(a, "-s") && i + 1 < argc) g_opt.min_size = strtoul(argv[++i], nullptr, 10) & ~uint64_t{3}, g_opt.step = 2;
         else if (!strcmp(a, "-p") && i + 1 < argc) g_opt.only = argv[++i];
-        else return printf("usage: xferbench [gl|vk] [-t <ms per line>] [-m <largest size in KiB>] [-p <part of a name>]\n"), 2;
+        else return printf("usage: xferbench [gl|vk] [-t <ms per line>] [-s <smallest size in bytes, then doubled>] [-m <largest size in KiB>] [-p <part of a name>]\n"), 2;
     }
+    if (!g_opt.min_size) return printf("[xferbench] sizes are multiples of 4 bytes\n"), 2;
     g_pattern = static_cast<uint8_t*>(malloc(g_opt.max_size + kSeeds * kSeedStep));
     if (!g_pattern) return printf("[xferbench] out of memory\n"), 1;
     for (uint64_t i = 0; i < (g_opt.max_size + kSeeds * kSeedStep) / 4; ++i) {

@@ -179,6 +179,9 @@ uint32_t width_of(uint64_t size) {
     return w;
 }
 
+// Images are square: every second size when they double
+bool square(uint64_t size) { return uint64_t{width_of(size)} * width_of(size) * 4 == size; }
+
 // Whole images: RGBA bytes, or RGB ones that have no equal format in most drivers
 struct Image final : Transfer {
     const uint32_t w;
@@ -368,11 +371,11 @@ void run_gl() {
     sizes("gl glBufferData", [](uint64_t n) { path<Upload>("gl glBufferData", n, n, n, false); });
     sizes("gl glBufferSubData in use", [](uint64_t n) { path<Upload>("gl glBufferSubData in use", n, n, n, true); });
     sizes("gl 16 x 4 KiB, 16 draws", [](uint64_t n) { path<Stream>("gl 16 x 4 KiB, 16 draws", n, Stream::kDraws * Stream::kPiece, n); });
-    sizes("gl glTexImage2D RGBA", [](uint64_t n) { path<Image>("gl glTexImage2D RGBA", n, n, n, false, false); });
-    sizes("gl glTexSubImage2D RGBA", [](uint64_t n) { path<Image>("gl glTexSubImage2D RGBA", n, n, n, false, true); });
-    sizes("gl glTexImage2D RGB", [](uint64_t n) { path<Image>("gl glTexImage2D RGB", n, n / 4 * 3, n, true, false); });
-    sizes("gl glTexSubImage2D RGB", [](uint64_t n) { path<Image>("gl glTexSubImage2D RGB", n, n / 4 * 3, n, true, true); });
-    sizes("gl glReadPixels", [](uint64_t n) { path<ReadPixels>("gl glReadPixels", n, n, n); });
+    sizes("gl glTexImage2D RGBA", [](uint64_t n) { if (square(n)) path<Image>("gl glTexImage2D RGBA", n, n, n, false, false); });
+    sizes("gl glTexSubImage2D RGBA", [](uint64_t n) { if (square(n)) path<Image>("gl glTexSubImage2D RGBA", n, n, n, false, true); });
+    sizes("gl glTexImage2D RGB", [](uint64_t n) { if (square(n)) path<Image>("gl glTexImage2D RGB", n, n / 4 * 3, n, true, false); });
+    sizes("gl glTexSubImage2D RGB", [](uint64_t n) { if (square(n)) path<Image>("gl glTexSubImage2D RGB", n, n / 4 * 3, n, true, true); });
+    sizes("gl glReadPixels", [](uint64_t n) { if (square(n)) path<ReadPixels>("gl glReadPixels", n, n, n); });
     sizes("gl glGetBufferSubData", [](uint64_t n) { path<ReadBuffer>("gl glGetBufferSubData", n, n, n); });
     glFinish(), free(g_px);
 }

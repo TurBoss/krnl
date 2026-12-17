@@ -13,7 +13,8 @@ namespace xfer {
 
 struct Options {
     uint32_t min_ms = 300; // measured time of a line
-    uint64_t max_size = 64u << 20;
+    uint64_t min_size = 4096, max_size = 64u << 20;
+    uint32_t step = 4; // from one size to the next
     const char* only = nullptr;
 };
 extern Options g_opt;
@@ -48,7 +49,7 @@ void refused(const char* path, uint64_t size);
 // f(size) for the sizes of a path, unless the command line leaves it out
 template <class F> void sizes(const char* path, const F& f) {
     if (g_opt.only && !strstr(path, g_opt.only)) return;
-    for (uint64_t n = kMinSize; n <= g_opt.max_size; n *= 4) f(n);
+    for (uint64_t n = g_opt.min_size; n <= g_opt.max_size; n *= g_opt.step) f(n);
 }
 
 void run_gl();

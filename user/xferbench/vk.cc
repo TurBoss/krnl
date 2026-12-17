@@ -176,15 +176,16 @@ struct Rewrite final : Transfer {
 
 struct Image : Memory {
     VkImage img = VK_NULL_HANDLE;
-    uint32_t w = 1;
+    uint32_t w = 1, h = 1;
     ~Image() { vkDestroyImage(g_dev, img, nullptr); }
     bool create(uint64_t size) {
         while (uint64_t{w} * w * 4 < size) w *= 2;
+        h = static_cast<uint32_t>(size / 4 / w);
         VkPhysicalDeviceProperties p;
         vkGetPhysicalDeviceProperties(g_phys, &p);
         if (p.limits.maxImageDimension2D < w) return why("images have at most %u texels in a row", p.limits.maxImageDimension2D);
         VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-        ci.imageType = VK_IMAGE_TYPE_2D, ci.format = VK_FORMAT_R8G8B8A8_UNORM, ci.extent = {w, w, 1}, ci.mipLevels = ci.arrayLayers = 1;
+        ci.imageType = VK_IMAGE_TYPE_2D, ci.format = VK_FORMAT_R8G8B8A8_UNORM, ci.extent = {w, h, 1}, ci.mipLevels = ci.arrayLayers = 1;
         ci.samples = VK_SAMPLE_COUNT_1_BIT, ci.tiling = VK_IMAGE_TILING_OPTIMAL;
         ci.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
         VkMemoryRequirements r;
@@ -201,7 +202,7 @@ struct Image : Memory {
     }
     VkBufferImageCopy region() const {
         VkBufferImageCopy r{};
-        r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, r.imageExtent = {w, w, 1};
+        r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, r.imageExtent = {w, h, 1};
         return r;
     }
 };
@@ -218,7 +219,7 @@ struct Staging final : Transfer {
     }
     static Image* new_images(uint32_t n) {
         auto* p = static_cast<Image*>(calloc(n, sizeof(Image)));
-        for (uint32_t i = 0; p && i < n; ++i) p[i].w = 1;
+        for (uint32_t i = 0; p && i < n; ++i) p[i].w = p[i].h = 1;
         return p;
     }
     bool prepare(uint32_t k) override {
