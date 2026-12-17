@@ -3,7 +3,9 @@
 The `amd-gcn` driver covers Southern Islands, Sea Islands and Volcanic Islands (gfx6-8).
 Mesa (radeonsi, ACO) and the register JSONs serve as the hardware reference. No code is
 copied from them. The compute path is host-tested only, in `tmp/gcn-test`: the PM4 ring is
-emulated and the results are compared with `gpu::sw`. It has not been tested on GCN hardware.
+emulated and the results are compared with `gpu::sw`. The first dispatch on GCN hardware (Kabini,
+2026-12-17, piglit clearbuffer-depth-cs-probe: 160x160 groups, a texelFetch of a depth texture and
+an atomic counter) locked up the whole machine. The cause is not known yet.
 
 ## Shader compiler
 
@@ -24,6 +26,11 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
   - gcn_native_doubles() lists the native set. lower_doubles() replaces the other ops before
     compiling: DDiv, DRcp, DSqrt and DRsq (v_rcp/v_rsq/v_sqrt_f64 are approximations), DFract
     (v_fract_f64 stops below 1.0), DSign, and the rounding ops on GFX6.
+  - The DDiv/DRcp start value is v_rcp_f32 of the divisor's mantissa in [1, 2), rounded to f32: within
+    1 ulp (Sea Islands ISA section 12.8, V_RCP_F32 "Reciprocal, < 1 ulp error") plus the rounding, below
+    1.5 x 2^-23 relative. Denormal and huge divisors never reach it; zero or 0x7ff exponents take the
+    special path, which flushes denormal divisors (GLSL 4.60 section 4.7.1 allows it). So Vulkan must
+    never report shaderDenormPreserveFloat64 on amd-gcn with this lowering.
   - FLOAT_MODE keeps f64 denormals. Sat is the VOP3 clamp alone. Section 6.2.1 of the same manual
     says the clamp range is [-1.0, +1.0], but the Kabini clamps f64 results to [0, 1] and returns +0
     for -0 and NaN (DX10_CLAMP).
@@ -51,6 +58,7 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
     it writes all three as 0.
   - Then PFP_SYNC_ME, SET_BASE and DISPATCH_INDIRECT read the copied counts.
 - **After every dispatch:** CS_PARTIAL_FLUSH, then L2 write-back and invalidate.
+- **COMPUTE_TMPRING_SIZE** is written with every dispatch, as 0 without scratch.
 - **SH_MEM_CONFIG, SH_MEM_BASES, SH_MEM_APE1_BASE/LIMIT** are per VMID, selected by
   SRBM_GFX_CNTL.VMID (bits 7:4). gcn_sh_mem_init writes all 16 as gfx_v7_0/gfx_v8_0_constants_init:
   ALIGNMENT_MODE UNALIGNED (bits 3:2 = 3), DEFAULT_MTYPE NC (VMID 0 on VI: UC), APE1_MTYPE UC,
@@ -58,6 +66,9 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
   gfx_7_2_d.h / gfx_7_2_sh_mask.h; the CIK 3D register reference does not list these registers.
   Earlier bug: the driver wrote 0x1 (PTR32, not UNALIGNED) for one VMID only, 1 into APE1_LIMIT
   (0x8C30) instead of APE1_BASE, and 0 into 0x8C38, which is SQC_POLICY.
+- **Debug setting compute 0:** caps drop kPipeFeatCompute and dispatches are refused ("compute
+  switched off"). As with gfx_stores, set it before clients start. The Kabini boot script keeps it
+  at 0 until compute has run there.
 - **Storage images:**
   - Accessed as typed buffers, not through MIMG. s[8:9] points to a table of up to 16 entries, one
     per image the shader declares. Each entry holds a format V# of the bound level and its geometry:
@@ -348,8 +359,12 @@ counts as a vec4 of the GSVS stride), 32 inputs and 32 outputs.
 The GFX6-8 tessellation pipeline as radeonsi runs it (si_shader_tess, ac_nir_lower_tess_io_to_mem,
 ac_compute_num_tess_patches), with kPipeFeat2Tessellation: 32 patch vertices, level 64, 32 vec4s per
 vertex, 30 per patch besides the levels, 1024 in all. The `tess` switch (`echo set tess 0 > /dev/fb0/ctl`)
-takes the feature away from contexts created afterwards and refuses the draws. Untested on GCN hardware;
-the Kabini boot script keeps it at 0.
+takes the feature away from contexts created afterwards and refuses the draws. Tessellation has never
+drawn a pixel on CIK hardware: on the Kabini (2026-12-17, tess 1) the draws were accepted but left the
+target untouched (16in-1out, 1in-1out, barrier), and tes-clip-vertex-different-from-position hung the GPU
+(GRBM VGT_BUSY, SPI_BUSY). The host emulator matches all tessellation pipelines, so the cause is in what it
+does not model (rings, VGT and SPI setup). The switch stays 0 on the Kabini, and GL 4.0 and later on amd-gcn
+depend on it.
 - **Stages:** VGT_SHADER_STAGES_EN = LS_EN, HS_EN, DYNAMIC_HS and VS_EN DS, or ES_EN DS in front of a GS.
   - The vertex shader runs as LS: a variant keyed by the control shader's per-vertex inputs
     (GcnSoKey::ls) stores them to LDS at RelAutoIndex (v1) * stride + slot * 16, stride slots * 16 + 4.
@@ -447,8 +462,19 @@ the Kabini boot script keeps it at 0.
 
 ## Multisampling (CIK / VI)
 
-Untested on GCN hardware. SI stays at 1 sample ("multisampling on SI") until the CIK path is
-verified.
+SI stays at 1 sample ("multisampling on SI") until the CIK path is verified. On the Kabini
+(2026-12-17, msaa 1) full-coverage draws into 4x and 8x targets work: the clears, per-sample shading,
+interpolateAt*, resolves. Draws that cover only some of a pixel's samples at 4x or 8x hang the GPU (GRBM
+SPI_BUSY, SC_BUSY, DB_BUSY). Examples are a partial sample mask (arb_texture_multisample
+sample-mask-execution), the per-sample multisampled blit (arb_sample_shading builtin-gl-sample-id 4) and a
+per-sample stencil test (stencil-clear). A diagnostic boot with PA_SC_AA_MASK forced full did not hang.
+Neither DEPTH_BEFORE_SHADER, the AA mask replication, nor the 2D macro layout (1D thin with twice the
+allocation hung the same way) changed it. The colour targets have no FMASK (COMPRESSION 0, FMASK = base,
+radeonsi's AMD_DEBUG=nofmask), and radeonsi always gives MSAA colour an FMASK on GFX6-8. But a
+diagnostic FMASK and CMASK in the expanded state (identity FMASK, with and without COMPRESSION) hung the
+same way, as did DB_RENDER_OVERRIDE2 DECOMPRESS_Z_ON_FLUSH at 4x and 8x. The MSAA registers match what
+radeonsi writes for the same target and mask. The cause is open and parked (2026-12-17); the msaa switch
+stays 0 on CIK until it is found.
 
 - **Caps:** sample_counts 1, 2, 4, 8 and kPipeFeatTexMs. The sample locations are the standard
   ones of gpu::pipe (sample_pos stays zero), programmed in 1/16 pixel for all four pixels of
@@ -622,7 +648,7 @@ verified.
   idle only when it wraps). Quake spent ~80% of gpu-srv's time in the idle wait of every buffer write before. novsync 1 makes every flip immediate (Quake timedemo: 45.3 fps, 30.8 with vsync).
   fences 0 drops hw_fence and hw_fence_passed after an idle wait (gpu-srv then waits for idle and has no limit
   for the unfinished work of a client), 1 brings them back: the A/B switch for their cost.
-  ctl also shows the settings (upload_gpu= ring_write= tex_2d= fast_clear= hiz= dma_clear= blit_draw= gfx_stores= msaa= tess= fences=), mc= (MC_VM_FB_LOCATION, AGP_TOP/BOT/BASE, system aperture low/high/default) and vga=
+  ctl also shows the settings (upload_gpu= ring_write= tex_2d= fast_clear= hiz= dma_clear= blit_draw= gfx_stores= msaa= tess= compute= fences=), mc= (MC_VM_FB_LOCATION, AGP_TOP/BOT/BASE, system aperture low/high/default) and vga=
   (VGA_RENDER_CONTROL, VGA_HDP_CONTROL, VGA_MEMORY_BASE_ADDRESS and _HIGH, D1..D6VGA_CONTROL). Init turns the legacy
   VGA render engine and its memory access off as amdgpu does; left on, it redraws its text buffer into VRAM on a timer.
 

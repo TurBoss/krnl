@@ -17,7 +17,7 @@ size_t gcn_settings_str(const GcnDev* d, char* buf, size_t p) {
         bool on;
     } set[] = {{" upload_gpu=", d->upload_gpu}, {" ring_write=", d->ring_write}, {" tex_2d=", d->tex_2d},
                {" fast_clear=", d->fast_clear}, {" hiz=", d->hiz}, {" dma_clear=", d->dma_clear}, {" blit_draw=", d->blit_draw},
-               {" gfx_stores=", d->gfx_stores}, {" msaa=", d->msaa_caps}, {" tess=", d->tess},
+               {" gfx_stores=", d->gfx_stores}, {" msaa=", d->msaa_caps}, {" tess=", d->tess}, {" compute=", d->compute},
                {" fences=", d->base.hw_fence != nullptr}};
     for (const auto& s : set) p = usr::append_str(buf, p, s.key), buf[p++] = s.on ? '1' : '0';
     return p;
@@ -597,7 +597,7 @@ void pipe_caps_hook(FbDev* self, abi::PipeCaps& c) {
                  abi::kPipeFeatNpot | abi::kPipeFeatIndepBlend | abi::kPipeFeatDepthClamp |
                  abi::kPipeFeatTexFloat | abi::kPipeFeatRtFloat | abi::kPipeFeatInstancing |
                  abi::kPipeFeatTex3d | abi::kPipeFeatTexCube | abi::kPipeFeatTexArray | abi::kPipeFeatTexCubeArray |
-                 abi::kPipeFeatShadow | abi::kPipeFeatCubeFaces | abi::kPipeFeatTexOffset | abi::kPipeFeatCompute |
+                 abi::kPipeFeatShadow | abi::kPipeFeatCubeFaces | abi::kPipeFeatTexOffset |
                  abi::kPipeFeatTexCompressed | abi::kPipeFeatTexRgtc | abi::kPipeFeatSrgb | abi::kPipeFeatFmtWide |
                  abi::kPipeFeatDepthFloat | abi::kPipeFeatDualSrc | abi::kPipeFeatStreamOut |
                  abi::kPipeFeatGeometry;
@@ -608,6 +608,7 @@ void pipe_caps_hook(FbDev* self, abi::PipeCaps& c) {
                   abi::kPipeFeat2MirrorClamp;
     // multisampled targets and textures in 2D macro tiles on CIK / VI, at the standard sample locations; sample
     // shading runs every sample
+    if (gcn_dev(self)->compute) c.features |= abi::kPipeFeatCompute;
     c.sample_counts = 1u;
     if (gcn_dev(self)->gen != GcnGen::kSi && gcn_dev(self)->msaa_caps) {
         c.sample_counts |= 2u | 4u | 8u, c.features |= abi::kPipeFeatTexMs;
@@ -5078,8 +5079,7 @@ bool cs_launch(GcnDev* d, const P::State& st, const GcnPipeShader* cs, const uin
     const uint32_t cu_en[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
     pm4_set_sh_reg_seq(emit, kShComputeStaticThreadMgmtSe0, cu_en, 2u);
     if (d->gen != GcnGen::kSi) pm4_set_sh_reg_seq(emit, kShComputeStaticThreadMgmtSe2, cu_en, 2u);
-    if (cs->uses_scratch)
-        pm4_set_sh_reg(emit, kShComputeTmpringSize, d->scratch_waves | (d->scratch_wave_bytes >> 10) << 12);
+    pm4_set_sh_reg(emit, kShComputeTmpringSize, cs->uses_scratch ? d->scratch_waves | (d->scratch_wave_bytes >> 10) << 12 : 0u);
     const uint64_t pc = (d->vram_mc_base + cs->code_off) >> 8;
     const uint32_t pgm[2] = {static_cast<uint32_t>(pc), static_cast<uint32_t>(pc >> 32)};
     pm4_set_sh_reg_seq(emit, kShComputePgmLo, pgm, 2u);
@@ -5281,6 +5281,7 @@ bool pipe_dispatch_hook(FbDev* self, P::State& st, const P::Dispatch& dp) {
     if (!d->ring_ready) return no(d, "no command ring");
     GcnPipeShader* cs = st.cs ? gcn_sh(st.cs) : nullptr;
     if (!cs || cs->stage != S::Stage::kCompute) return no(d, "compute shader");
+    if (!d->compute) return no(d, "compute switched off");
     if (!fc_resolve_state(d, st) || !hz_resolve_state(d, st)) return false;
     const bool indirect = dp.indirect.size >= 12u;
     if (!indirect)
@@ -5602,8 +5603,8 @@ QueryState query_result_hook(FbDev* self, P::Query* hq, bool wait, uint64_t& val
 } // namespace
 
 // Debug settings of /dev/fb0/ctl "set <key> <value>": scratch_waves (cap, 0 = computed), scratch_even, sync, tex_2d,
-// tex_nobc, cpu_flip, novsync, upload_gpu, ring_write, fast_clear, hiz, dma_clear, blit_draw, gfx_stores, msaa and tess
-// (caps of contexts created afterwards), fences (hw_fence and hw_fence_passed), trace
+// tex_nobc, cpu_flip, novsync, upload_gpu, ring_write, fast_clear, hiz, dma_clear, blit_draw, gfx_stores, msaa, tess and
+// compute (caps of contexts created afterwards), fences (hw_fence and hw_fence_passed), trace
 bool hw_set_hook(FbDev* self, const char* key, size_t len, uint32_t v) {
     GcnDev* d = gcn_dev(self);
     auto is = [&](const char* k) {
@@ -5631,6 +5632,7 @@ bool hw_set_hook(FbDev* self, const char* key, size_t len, uint32_t v) {
     if (is("gfx_stores")) return d->gfx_stores = v != 0u, true;
     if (is("msaa")) return d->msaa_caps = v != 0u, true;
     if (is("tess")) return d->tess = v != 0u, true;
+    if (is("compute")) return d->compute = v != 0u, true;
     if (is("fences")) { // off: gpu-srv waits for idle instead, and no token of the hooks is pending
         if (!v) gcn_wait_idle(self);
         self->hw_fence = v ? gcn_fence : nullptr, self->hw_fence_passed = v ? gcn_fence_passed : nullptr;
