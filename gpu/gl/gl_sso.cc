@@ -99,7 +99,8 @@ void glBindProgramPipeline(GLuint pipeline) {
 void glUseProgramStages(GLuint pipeline, GLbitfield stages, GLuint program) {
     if (gl_compile([=] { glUseProgramStages(pipeline, stages, program); })) return;
     GlContext& g = ctx();
-    const GLbitfield all = GL_VERTEX_SHADER_BIT | GL_FRAGMENT_SHADER_BIT | (gs_ok() ? GL_GEOMETRY_SHADER_BIT : 0u) | (compute_ok() ? GL_COMPUTE_SHADER_BIT : 0u);
+    const GLbitfield all = GL_VERTEX_SHADER_BIT | GL_FRAGMENT_SHADER_BIT | (gs_ok() ? GL_GEOMETRY_SHADER_BIT : 0u) | (compute_ok() ? GL_COMPUTE_SHADER_BIT : 0u) |
+                           (tess_ok() ? GL_TESS_CONTROL_SHADER_BIT | GL_TESS_EVALUATION_SHADER_BIT : 0u);
     if (stages != GL_ALL_SHADER_BITS && (stages & ~all)) return set_err(GL_INVALID_VALUE);
     GlPipeline* p = use(pipeline);
     if (!p || (program && !glsl_separable(program))) return;
@@ -131,6 +132,10 @@ void glGetProgramPipelineiv(GLuint pipeline, GLenum pname, GLint* params) {
     case GL_GEOMETRY_SHADER:
         if (!gs_ok()) return set_err(GL_INVALID_ENUM);
         *params = static_cast<GLint>(p->stage[2]);
+        break;
+    case GL_TESS_CONTROL_SHADER: case GL_TESS_EVALUATION_SHADER:
+        if (!tess_ok()) return set_err(GL_INVALID_ENUM);
+        *params = static_cast<GLint>(p->stage[pname == GL_TESS_CONTROL_SHADER ? 3 : 4]);
         break;
     case GL_COMPUTE_SHADER:
         if (!compute_ok()) return set_err(GL_INVALID_ENUM);

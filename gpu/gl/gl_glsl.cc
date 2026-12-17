@@ -64,7 +64,7 @@ struct ProgObj {
     bool cap_separate = false;
     sl::Program prg;
     Vec<char> log;
-    uint32_t vs_id = 0, fs_id = 0, gs_id = 0, cs_id = 0;
+    uint32_t vs_id = 0, fs_id = 0, gs_id = 0, tc_id = 0, te_id = 0, cs_id = 0;
     int8_t fs_ddy = -1; // the fragment shader has y derivatives, -1 before the first draw
     int8_t views = -1;   // the last vertex stage selects a viewport
     int8_t fs_mask = -1; // the same for gl_SampleMask
@@ -76,9 +76,9 @@ struct ProgObj {
     Vec<uint8_t> image_unit;           // GL image unit per image index
     const ProgObj* blk_src = nullptr;  // program whose blocks this derived one reads
     Vec<BuiltinRef> builtins;
-    uint32_t cb_gen[sl::kLinkStages] = {1, 1, 1}, cb_h[sl::kLinkStages] = {}, cb_h_bytes[sl::kLinkStages] = {};
+    uint32_t cb_gen[sl::kLinkStages] = {1, 1, 1, 1, 1}, cb_h[sl::kLinkStages] = {}, cb_h_bytes[sl::kLinkStages] = {};
     Vec<FsVariant> fs_variants;
-    // Variants of the last vertex stage (the geometry shader if there is one), created on demand
+    // Variants of the last stage before rasterization, created on demand
     uint32_t vs_clip_id[2] = {}; // clipping gl_Position against user planes, raw and colour clamped
     uint32_t vs_raw_id = 0;      // without the colour clamp
     bool user_fs = false;  // the fragment stage is an application program (alpha test lowered into it)
@@ -130,7 +130,15 @@ struct IdxRange {
 enum class CapPass : uint8_t { kBoth, kRecord, kDraw, kProbe };
 
 // Stage number of binding stage s in pipe commands
-constexpr uint32_t pipe_stage(uint32_t s) { return s < 2u ? s : s == 2u ? gpu::pipe::kStageGs : gpu::pipe::kStageCs; }
+constexpr uint32_t pipe_stage(uint32_t s) {
+    constexpr uint32_t kStage[kBindStages] = {0, 1, gpu::pipe::kStageGs, gpu::pipe::kStageTcs, gpu::pipe::kStageTes, gpu::pipe::kStageCs};
+    return kStage[s];
+}
+// Pipe shader of link stage s, 0 without one
+uint32_t& stage_id(ProgObj& p, uint32_t s) {
+    uint32_t* const ids[sl::kLinkStages] = {&p.vs_id, &p.fs_id, &p.gs_id, &p.tc_id, &p.te_id};
+    return *ids[s];
+}
 // Binding stage of link stage s; a compute program has one stage
 uint32_t bind_stage(const ProgObj& p, uint32_t s) { return p.prg.compute ? sl::kLinkStages : s; }
 
@@ -592,12 +600,12 @@ void release_link(ProgObj& p) {
     }
     pipe_shader_destroy(p.vs_id);
     pipe_shader_destroy(p.fs_id);
-    pipe_shader_destroy(p.gs_id);
+    pipe_shader_destroy(p.gs_id), pipe_shader_destroy(p.tc_id), pipe_shader_destroy(p.te_id);
     pipe_shader_destroy(p.vs_raw_id);
     pipe_shader_destroy(p.cs_id);
     p.cs_id = 0;
     for (uint32_t& id : p.vs_clip_id) pipe_shader_destroy(id), id = 0;
-    p.vs_id = p.fs_id = p.gs_id = p.vs_raw_id = 0, p.fs_ddy = p.fs_mask = p.views = -1;
+    p.vs_id = p.fs_id = p.gs_id = p.tc_id = p.te_id = p.vs_raw_id = 0, p.fs_ddy = p.fs_mask = p.views = -1;
     for (const FsVariant& v : p.fs_variants) pipe_shader_destroy(v.id);
     p.fs_variants.clear();
     gpu::shader::interp::destroy(p.vs_cpu);
@@ -1209,8 +1217,8 @@ bool lower_position_clip(gpu::shader::Module& m, uint32_t slot) {
 // Last vertex stage of program p for the current user clip planes and vertex colour clamping
 uint32_t vs_variant_id(ProgObj& p) {
     const GlContext& g = ctx();
-    const uint32_t s = p.gs_id ? 2u : 0u, base = s ? p.gs_id : p.vs_id;
-    const gpu::shader::Module& last = s ? p.prg.gs : p.prg.vs;
+    const uint32_t s = p.prg.last(), base = stage_id(p, s);
+    const gpu::shader::Module& last = p.prg.stage(s);
     const bool clamp = vertex_clamp(g);
     // Integer capable devices have the constants to spare; before GLSL 1.30 this clipping is undefined
     if (g.clip_plane_mask && p.own_vs && S()->opt.max_version >= 130 &&
@@ -1332,6 +1340,30 @@ bool compile_ff(gpu::shader::Stage stage, sl::Shader& out) {
     return true;
 }
 
+// Shader types by link stage, then compute
+constexpr struct {
+    GLenum type;
+    gpu::shader::Stage stage;
+} kStageKinds[kBindStages] = {{GL_VERTEX_SHADER, gpu::shader::Stage::kVertex}, {GL_FRAGMENT_SHADER, gpu::shader::Stage::kFragment},
+                              {GL_GEOMETRY_SHADER, gpu::shader::Stage::kGeometry}, {GL_TESS_CONTROL_SHADER, gpu::shader::Stage::kTessCtrl},
+                              {GL_TESS_EVALUATION_SHADER, gpu::shader::Stage::kTessEval}, {GL_COMPUTE_SHADER, gpu::shader::Stage::kCompute}};
+// Index in there, kBindStages for other enums and types the context does not have
+uint32_t stage_of(GLenum type) {
+    uint32_t s = 0;
+    while (s < kBindStages && kStageKinds[s].type != type) ++s;
+    const bool have = s < sl::kLinkGeometry || (s == sl::kLinkGeometry ? gs_ok() : s < sl::kLinkStages ? tess_ok() : compute_ok());
+    return have ? s : kBindStages;
+}
+
+// Pipe shaders of every stage of the program; the last one before rasterization clamps colours
+bool create_stages(ProgObj& p) {
+    if (p.prg.compute) return p.cs_id = create_pipe_shader(p.prg.vs);
+    bool ok = true;
+    for (uint32_t s = 0; s < sl::kLinkStages; ++s)
+        if (p.prg.has(s)) ok &= (stage_id(p, s) = s == sl::kLinkFragment ? create_pipe_shader(p.prg.fs) : create_vertex_shader(p.prg.stage(s), s == p.prg.last())) != 0;
+    return ok;
+}
+
 bool compile_combined_stage(const ProgObj& p, GLenum gl_stage, gpu::shader::Stage stage,
                             sl::Shader& out, Vec<char>& log) {
     Vec<const char*> srcs;
@@ -1386,56 +1418,43 @@ void install_empty(ProgObj& p, bool keep) {
 void link_program(ProgObj& p) {
     const bool keep = begin_link(p);
     sl::Program np;
-    const sl::Shader* vs = nullptr;
-    const sl::Shader* fs = nullptr;
-    const sl::Shader* gs = nullptr;
-    const sl::Shader* cs = nullptr;
-    uint32_t nvs = 0, nfs = 0, ngs = 0, ncs = 0;
+    const sl::Shader* shs[kBindStages] = {}; // compute at kLinkStages
+    uint32_t num[kBindStages] = {};
+    constexpr uint32_t kCs = sl::kLinkStages;
     for (GLuint name : p.attached) {
         Obj* o = obj(name);
         if (!o || o->kind != kObjShader) continue;
-        if (o->s->type == GL_VERTEX_SHADER) vs = &o->s->sh, ++nvs;
-        else if (o->s->type == GL_GEOMETRY_SHADER) gs = &o->s->sh, ++ngs;
-        else if (o->s->type == GL_COMPUTE_SHADER) cs = &o->s->sh, ++ncs;
-        else fs = &o->s->sh, ++nfs;
+        const uint32_t s = stage_of(o->s->type);
+        shs[s] = &o->s->sh, ++num[s];
         if (!o->s->compiled) return set_log(p.log, "error: attached shader is not compiled");
     }
-    if (ncs) {
-        if (nvs || nfs || ngs) return set_log(p.log, "error: compute shaders do not link with shaders of other types");
-        sl::Shader joined;
-        if (ncs > 1) {
-            if (!compile_combined_stage(p, GL_COMPUTE_SHADER, gpu::shader::Stage::kCompute, joined, p.log)) return;
-            cs = &joined;
-        }
-        if (!sl::link_compute(*cs, np, p.separable)) {
+    uint32_t others = 0;
+    for (uint32_t s = 0; s < kCs; ++s) others += num[s];
+    sl::Shader joined[kBindStages]; // of several shader objects, or the fixed-function stand-in
+    for (uint32_t s = 0; s < kBindStages; ++s) {
+        if (num[kCs] && others) return set_log(p.log, "error: compute shaders do not link with shaders of other types");
+        if (num[s] < 2) continue;
+        if (!compile_combined_stage(p, kStageKinds[s].type, kStageKinds[s].stage, joined[s], p.log)) return;
+        shs[s] = &joined[s];
+    }
+    if (num[kCs]) {
+        if (!sl::link_compute(*shs[kCs], np, p.separable)) {
             p.log.clear();
             p.log.append(np.log.data(), np.log.size());
             return;
         }
         return install_program(p, np, keep, false, false);
     }
-    if (!nvs && ngs && !p.separable) return set_log(p.log, "error: a geometry shader needs a vertex shader");
-    if (!nvs && !nfs && !ngs) {
+    if (!num[0] && others > num[1] && !p.separable) return set_log(p.log, "error: geometry and tessellation shaders need a vertex shader");
+    if (!others) {
         if (ctx().core) return set_log(p.log, "error: no shader objects are attached");
         // OpenGL 2.0 compatibility profile allows linking an empty program (fixed-function fallback).
         return install_empty(p, keep);
     }
-    sl::Shader ffv, fff, joined_gs;
-    if (nvs > 1) {
-        if (!compile_combined_stage(p, GL_VERTEX_SHADER, gpu::shader::Stage::kVertex, ffv, p.log)) return;
-        vs = &ffv;
-    } else if (!vs && !compile_ff(gpu::shader::Stage::kVertex, ffv)) {
-        return set_log(p.log, "error: fixed-function vertex stage");
-    }
-    if (nfs > 1) {
-        if (!compile_combined_stage(p, GL_FRAGMENT_SHADER, gpu::shader::Stage::kFragment, fff, p.log)) return;
-        fs = &fff;
-    } else if (!fs && !compile_ff(gpu::shader::Stage::kFragment, fff)) {
-        return set_log(p.log, "error: fixed-function fragment stage");
-    }
-    if (ngs > 1) {
-        if (!compile_combined_stage(p, GL_GEOMETRY_SHADER, gpu::shader::Stage::kGeometry, joined_gs, p.log)) return;
-        gs = &joined_gs;
+    for (uint32_t s = 0; s < 2; ++s) {
+        if (shs[s]) continue;
+        if (!compile_ff(kStageKinds[s].stage, joined[s])) return set_log(p.log, "error: fixed-function stage");
+        shs[s] = &joined[s];
     }
     Vec<sl::AttribBinding> binds, frag;
     for (size_t i = 0; i < p.bind_off.size(); ++i) binds.push({p.bind_names.data() + p.bind_off[i], p.bind_loc[i]});
@@ -1444,18 +1463,18 @@ void link_program(ProgObj& p) {
     for (uint32_t off : p.cap_off) names.push(p.cap_names.data() + off);
     const sl::Capture cap{names.data(), static_cast<uint32_t>(names.size()), p.cap_separate,
                           p.cap_separate ? max_cap_sep_comps() : max_cap_comps()};
-    if (!sl::link(vs ? *vs : ffv, fs ? *fs : fff, binds.data(), binds.size(), np, frag.data(), frag.size(), cap, gs, p.separable)) {
+    if (!sl::link(*shs[0], *shs[1], binds.data(), binds.size(), np, frag.data(), frag.size(), cap, shs[sl::kLinkGeometry], p.separable,
+                  shs[sl::kLinkControl], shs[sl::kLinkEval])) {
         p.log.clear();
         p.log.append(np.log.data(), np.log.size());
         return;
     }
-    install_program(p, np, keep, nvs != 0, nfs != 0);
+    install_program(p, np, keep, num[0] != 0, num[1] != 0);
 }
 
 // Makes a linked program the executables of p
 void install_program(ProgObj& p, sl::Program& np, bool keep, bool own_vs, bool own_fs) {
     GlslState* st = S();
-    const bool gs = np.has_gs;
     if (keep) release_link(p);
     p.exec = false;
     p.prg = static_cast<sl::Program&&>(np);
@@ -1491,14 +1510,7 @@ void install_program(ProgObj& p, sl::Program& np, bool keep, bool own_vs, bool o
         if (p.prg.blocks[i].binding != sl::kNoSlot) p.block_bind[i] = p.prg.blocks[i].binding;
     p.clash = -1;
     flush_tris();
-    if (p.prg.compute) {
-        p.cs_id = create_pipe_shader(p.prg.vs);
-    } else {
-        p.vs_id = create_vertex_shader(p.prg.vs, !gs);
-        p.fs_id = create_pipe_shader(p.prg.fs);
-        if (gs) p.gs_id = create_vertex_shader(p.prg.gs, true);
-    }
-    if (!(p.prg.compute ? p.cs_id : p.vs_id && p.fs_id && (!gs || p.gs_id)) || !cb_ok || p.units.failed() || p.block_bind.failed()) {
+    if (!create_stages(p) || !cb_ok || p.units.failed() || p.block_bind.failed()) {
         release_link(p);
         return set_log(p.log, "error: out of memory creating pipeline shaders");
     }
@@ -2034,7 +2046,7 @@ void emit_views(ProgObj& p) {
     const GlContext& g = ctx();
     if (p.views < 0) {
         p.views = 0;
-        for (const gpu::shader::Io& o : (p.gs_id ? p.prg.gs : p.prg.vs).outputs) p.views |= o.sem == gpu::shader::Sem::kViewport;
+        for (const gpu::shader::Io& o : p.prg.stage(p.prg.last()).outputs) p.views |= o.sem == gpu::shader::Sem::kViewport;
     }
     if (!p.views) return;
     const bool up = draw_up(g);
@@ -2336,10 +2348,9 @@ float sampling_lod_bias(const GlContext& g, uint32_t unit, const GlSampling& sm)
 bool units_clash(ProgObj& p) {
     if (p.clash >= 0) return p.clash;
     const auto& su = p.prg.samplers;
-    const gpu::shader::Module* const mods[sl::kLinkStages] = {&p.prg.vs, &p.prg.fs, &p.prg.gs};
     auto read = [&](const sl::SamplerUnit& u) { // not so elements of a sampler array no lookup selects
         for (uint32_t s = 0; s < sl::kLinkStages; ++s)
-            for (const gpu::shader::Sampler& m : mods[s]->samplers)
+            for (const gpu::shader::Sampler& m : p.prg.stage(s).samplers)
                 if ((u.stages >> s & 1u) && m.unit == u.unit[s]) return true;
         return false;
     };
@@ -2754,11 +2765,17 @@ struct UnitBases {
 
 void bind_shaders(ProgObj& p) {
     // Probes run the vertex shader alone
-    const uint32_t last = vs_variant_id(p), n = p.gs_id && S()->cap_pass != CapPass::kProbe ? 4u : 3u;
-    uint32_t w[4];
+    const uint32_t last = vs_variant_id(p), s = p.prg.last(), n = S()->cap_pass == CapPass::kProbe ? 3u : p.te_id ? 6u : p.gs_id ? 4u : 3u;
+    auto id = [&](uint32_t k) { return k == s ? last : stage_id(p, k); };
+    uint32_t w[8];
     hdr(w, GpuCmdOp::kPipeBindShaders, n);
-    w[1] = p.gs_id ? p.vs_id : last, w[2] = fs_variant_id(p), w[3] = last;
+    w[1] = id(sl::kLinkVertex), w[2] = fs_variant_id(p), w[3] = id(sl::kLinkGeometry), w[4] = p.tc_id, w[5] = id(sl::kLinkEval);
     emit(key_of(GpuCmdOp::kPipeBindShaders), w, n);
+    if (n < 6u) return;
+    hdr(w, GpuCmdOp::kPipeSetTessellation, 8);
+    w[1] = ctx().patch_vertices;
+    __builtin_memcpy(w + 2, ctx().patch_levels, sizeof(ctx().patch_levels));
+    emit(kKeyTess, w, 8);
 }
 
 void emit_program_state(ProgObj& p) {
@@ -2969,6 +2986,7 @@ bool native_prim(GLenum mode, abi::PipePrim& prim) {
     case GL_LINE_STRIP_ADJACENCY: prim = abi::PipePrim::kLineStripAdj; return true;
     case GL_TRIANGLES_ADJACENCY: prim = abi::PipePrim::kTrianglesAdj; return true;
     case GL_TRIANGLE_STRIP_ADJACENCY: prim = abi::PipePrim::kTriangleStripAdj; return true;
+    case GL_PATCHES: prim = abi::PipePrim::kPatches; return true;
     default: break;
     }
     if (S()->cap_pass == CapPass::kRecord) return prim = abi::PipePrim::kTriangles, false;
@@ -3016,6 +3034,7 @@ uint32_t prim_count(abi::PipePrim prim, uint32_t n) {
     case P::kLineStripAdj: return n < 4u ? 0u : n - 3u;
     case P::kTrianglesAdj: return n / 6u;
     case P::kTriangleStripAdj: return n < 6u ? 0u : n / 2u - 2u;
+    case P::kPatches: return n / ctx().patch_vertices;
     default: return n < 3u ? 0u : n - 2u;
     }
 }
@@ -3043,9 +3062,8 @@ void push_stream_out(const sl::Program& prg, const uint32_t* bufs, uint32_t nb, 
         if (Mirror* m = prg.capture_stride[i] ? st->mirrors.find(x.bind[i].buf) : nullptr) m->gpu = true, m->gen = ++st->buf_seq;
 }
 
-// Draws with a geometry shader: only the device knows how many primitives it makes, so it counts them and goes on
-// recording after the last vertex
-bool record_begin_gs() {
+// Draws of prims_unknown(): the device counts the primitives and goes on recording after the last vertex
+bool record_begin_counted() {
     GlXfb& x = ctx().xfb;
     const sl::Program& prg = S()->cur->prg;
     const uint32_t used = glsl_capture_buffers();
@@ -3071,14 +3089,13 @@ bool record_begin_gs() {
     return true;
 }
 
-// Counts the primitives of the next draw and sends the buffer ranges transform feedback records them to; without
-// a geometry shader their size is known. True when record_end() has to follow the draw.
+// Counts the primitives of the next draw and sends the buffer ranges transform feedback records them to. True when record_end() has to follow the draw.
 bool record_begin(abi::PipePrim prim, uint32_t n) {
     GlContext& g = ctx();
     GlslState* st = S();
     GlXfb& x = g.xfb;
     if (st->cap_pass == CapPass::kDraw || st->cap_pass == CapPass::kProbe) return false;
-    if (gs_active()) return record_begin_gs();
+    if (prims_unknown()) return record_begin_counted();
     const uint64_t np = uint64_t{st->prims ? st->prims : prim_count(prim, n)} * st->instances;
     x.generated += np;
     if (!x.recording() || !np) return false;
@@ -3107,7 +3124,7 @@ bool record_begin(abi::PipePrim prim, uint32_t n) {
 }
 
 void record_end(bool recorded) {
-    if (gs_active() && S()->cap_pass != CapPass::kProbe) prim_queries(false);
+    if (prims_unknown() && S()->cap_pass != CapPass::kProbe) prim_queries(false);
     if (!recorded) return;
     uint32_t w[3];
     hdr(w, GpuCmdOp::kPipeSetStreamOut, 3);
@@ -3118,7 +3135,7 @@ void record_end(bool recorded) {
 // Recorded quads and polygons that are outlined, drawn as points or numbered
 bool record_split(GLenum mode) {
     const GlContext& g = ctx();
-    return g.xfb.recording() && mode >= GL_QUADS && S()->cap_pass == CapPass::kBoth &&
+    return g.xfb.recording() && mode >= GL_QUADS && mode <= GL_POLYGON && S()->cap_pass == CapPass::kBoth &&
            (g.poly_mode_front != GL_FILL || g.poly_mode_back != GL_FILL || numbers_prims());
 }
 
@@ -3183,6 +3200,10 @@ bool append_list(GLenum mode, const uint32_t* in, uint32_t n, Vec<uint32_t>& out
         prim = abi::PipePrim::kLines;
         for (uint32_t i = 0; i + 1 < n; i += mode == GL_LINES ? 2 : 1) put(i), put(i + 1);
         if (mode == GL_LINE_LOOP && n > 1) put(n - 1), put(0);
+        return ok;
+    case GL_PATCHES: // without the vertices of an incomplete one
+        prim = abi::PipePrim::kPatches;
+        for (uint32_t i = 0; i < n - n % ctx().patch_vertices; ++i) put(i);
         return ok;
     case GL_LINES_ADJACENCY:
     case GL_LINE_STRIP_ADJACENCY:
@@ -3515,7 +3536,7 @@ bool glsl_init() {
     o.max_uniform_bindings = kMaxUboBindings, o.separate = true;
     o.draw_parameters = (caps.features & abi::kPipeFeatInstancing) && tex_buffer_ok();
     o.max_xfb_buffers = xfb_ok() ? sl::kMaxCaptureBuffers : 0u, o.max_xfb_components = max_cap_comps();
-    storage_limits(o);
+    tess_limits(o), storage_limits(o);
     o.uniform_blocks = true, o.max_block_size = lim(caps.max_cbuf_vec4s, 4096) * 16u;
     auto grp = [st](uint32_t key, uint32_t n, uint32_t bit) {
         for (uint32_t i = 0; i < n; ++i) st->key_grp[key + i] = static_cast<uint8_t>(1u + sg_index(bit));
@@ -3636,10 +3657,13 @@ void glsl_dispatch(const uint32_t* groups, size_t indirect) {
 
 uint32_t glsl_max_version() { return S() ? S()->opt.max_version : 0u; }
 // GL primitive class the last vertex stage of a draw of mode outputs: GL_POINTS, GL_LINES or GL_TRIANGLES;
-// kNoDrawClass when the geometry shader takes other primitives
+// kNoDrawClass when the geometry or tessellation shaders take other primitives
 GLenum glsl_draw_class(GLenum mode) {
     using P = gpu::shader::GsPrim;
-    const GLenum in = mode == GL_POINTS ? GL_POINTS
+    const ProgObj* p = tess_active() ? S()->cur : nullptr;
+    if ((mode == GL_PATCHES) != (p != nullptr) || (p && !p->te_id)) return kNoDrawClass;
+    const gpu::shader::Module* te = p ? &p->prg.te : nullptr;
+    const GLenum in = te ? (te->point_mode ? GL_POINTS : te->domain == gpu::shader::Domain::kIsolines ? GL_LINES : GL_TRIANGLES) : mode == GL_POINTS ? GL_POINTS
                     : (mode <= GL_LINE_STRIP || mode == GL_LINES_ADJACENCY || mode == GL_LINE_STRIP_ADJACENCY) ? GL_LINES : GL_TRIANGLES;
     if (!gs_active()) return in;
     const gpu::shader::Module& gs = S()->cur->prg.gs;
@@ -3691,11 +3715,7 @@ ProgObj* join_build(ProgObj* const (&src)[sl::kLinkStages]) {
     ok = ok && sl::join(in, p->prg) && p->units.resize(p->prg.samplers.size()) && p->block_bind.resize(p->prg.blocks.size()) &&
          p->storage_bind.resize(p->prg.storage.size()) && p->image_unit.resize(p->prg.images.size());
     for (uint32_t i = 0; ok && i < p->prg.uniforms.size(); ++i) ok = !p->prg.uniforms[i].builtin || add_builtin(*p, i);
-    if (ok && p->prg.has_gs) ok = (p->gs_id = create_vertex_shader(p->prg.gs, true)) != 0;
-    if (ok) {
-        p->vs_id = create_vertex_shader(p->prg.vs, !p->prg.has_gs), p->fs_id = create_pipe_shader(p->prg.fs);
-        ok = p->vs_id && p->fs_id;
-    }
+    ok = ok && create_stages(*p);
     if (!ok) {
         release_link(*p);
         gpu::destroy(p);
@@ -3735,7 +3755,7 @@ ProgObj* pipeline_program(const GLuint (&name)[sl::kLinkStages], const char*& ba
     }
     if ((src[sl::kLinkGeometry] || src[sl::kLinkControl] || src[sl::kLinkEval]) && !src[0]) bad = "error: geometry and tessellation shaders need a vertex shader";
     if (src[sl::kLinkControl] && !src[sl::kLinkEval]) bad = "error: a tessellation control shader needs an evaluation shader";
-    if (units > kMaxUnits) bad = "error: too many samplers";
+    if (units > st->opt.max_combined_texture_units) bad = "error: too many samplers";
     if (bad) return nullptr;
     if (!src[0]) src[0] = src[1]; // fixed-function stand-ins the programs were linked with
     if (!src[1]) src[1] = src[sl::kLinkGeometry] ? src[sl::kLinkGeometry] : src[sl::kLinkEval] ? src[sl::kLinkEval] : src[0];
@@ -3759,7 +3779,7 @@ uint32_t glsl_stages(GLuint name) {
     const Obj* o = obj(name);
     const ProgObj* p = o && o->kind == kObjProgram ? o->p : nullptr;
     if (p && p->exec && p->prg.compute) return 1u << kGlStages;
-    return p && p->exec ? (p->own_vs ? 1u : 0u) | (p->own_fs ? 2u : 0u) | (p->prg.has_gs ? 4u : 0u) : 0u;
+    return p && p->exec ? (p->own_vs ? 1u : 0u) | (p->own_fs ? 2u : 0u) | (p->prg.has_gs ? 4u : 0u) | (p->prg.has_tc ? 8u : 0u) | (p->prg.has_te ? 16u : 0u) : 0u;
 }
 
 bool glsl_separable(GLuint name) {
@@ -3828,6 +3848,7 @@ bool units_invalid() {
 }
 
 bool gs_active() { return glsl_active() && S()->cur->gs_id; }
+bool tess_active() { return glsl_active() && (S()->cur->te_id || S()->cur->tc_id); }
 
 // With the old triangle commands only, fixed function runs on the software pipe where they do not do what is asked for.
 namespace {
@@ -4684,7 +4705,7 @@ ProgObj* mix_build_program(const ProgObj& g, const ArbProg& ap, uint32_t stage, 
 // Program for the GLSL program in use: itself, or combined with the ARB program of a stage it lacks
 ProgObj* mix_resolve_program(ProgObj& glsl) {
     GlslState* st = S();
-    if (glsl.gs_id) return st->ff_cur = st->ff_cur && st->ff_cur->mix_src ? nullptr : st->ff_cur, &glsl;
+    if (glsl.gs_id || glsl.te_id) return st->ff_cur = st->ff_cur && st->ff_cur->mix_src ? nullptr : st->ff_cur, &glsl;
     uint32_t stage = 2;
     const ArbProg* ap = nullptr;
     for (uint32_t s = 0; s < 2 && !ap; ++s)
@@ -4881,8 +4902,8 @@ void glsl_draw_elements(GLenum mode, GLsizei count, GLenum type, const void* ind
     abi::PipePrim prim;
     const bool native = native_prim(mode, prim);
     // Captured primitives are counted and placed one by one, so restart indices are resolved here, also next to
-    // line loops of a single vertex, which are no primitive
-    bool lists = restart && g.xfb.recording() && !gs_active() && st->cap_pass != CapPass::kDraw;
+    // line loops of a single vertex, which are no primitive, and for patches, which not all hardware restarts
+    bool lists = restart && ((g.xfb.recording() && !prims_unknown() && st->cap_pass != CapPass::kDraw) || mode == GL_PATCHES);
     if (restart && mode == GL_LINE_LOOP) segments([&](uint32_t, uint32_t k) { lists |= k == 1; });
     if (lists || !native) {
         Vec<uint32_t> seq, all;
@@ -5129,7 +5150,7 @@ void glsl_imm_end() {
     const bool edges = edge_flags_used(st->imm_mode) && st->imm_edge.size() == n;
     // Vertices per primitive of independent ones
     const uint32_t per = !native || st->imm_mode == GL_POINTS ? 1u : st->imm_mode == GL_LINES ? 2u : st->imm_mode == GL_TRIANGLES ? 3u
-                       : st->imm_mode == GL_LINES_ADJACENCY ? 4u : st->imm_mode == GL_TRIANGLES_ADJACENCY ? 6u : 0u;
+                       : st->imm_mode == GL_LINES_ADJACENCY ? 4u : st->imm_mode == GL_TRIANGLES_ADJACENCY ? 6u : st->imm_mode == GL_PATCHES ? g.patch_vertices : 0u;
     const bool list = per != 0u;
     // An incomplete last line or triangle must not take vertices of the next primitive
     const uint32_t used = list ? n - n % per : n;
@@ -6372,6 +6393,7 @@ bool glsl_get_integer(GLenum pname, GLint* params) {
     const sl::Options& o = st->opt;
     if (ubo_get_integer(pname, o, *params)) return true;
     if (GLint v; storage_get_integer(pname, o, v)) return *params = v, true;
+    if (GLint v; tess_get_integer(pname, o, v)) return *params = v, true;
     switch (pname) {
     case GL_CURRENT_PROGRAM: *params = static_cast<GLint>(st->cur_name); return true;
     case GL_PROGRAM_PIPELINE_BINDING: *params = static_cast<GLint>(ctx().bound_pipeline); return true;
@@ -6452,7 +6474,7 @@ void glGetShaderPrecisionFormat(GLenum shadertype, GLenum precisiontype, GLint* 
 GLuint glCreateShader(GLenum type) {
     if (begin_reject()) return 0u;
     if (!has_glsl(ctx())) { set_err(GL_INVALID_OPERATION); return 0; }
-    if (type != GL_VERTEX_SHADER && type != GL_FRAGMENT_SHADER && !(type == GL_GEOMETRY_SHADER && gs_ok()) && !(type == GL_COMPUTE_SHADER && compute_ok())) { set_err(GL_INVALID_ENUM); return 0; }
+    if (stage_of(type) == kBindStages) return set_err(GL_INVALID_ENUM), 0u;
     ShaderObj* s = gpu::make<ShaderObj>();
     if (!s) { set_err(GL_OUT_OF_MEMORY); return 0; }
     s->type = type;
@@ -6479,9 +6501,7 @@ void glCompileShader(GLuint shader_name) {
     if (begin_reject()) return;
     ShaderObj* s = shader(shader_name);
     if (!s) return;
-    const gpu::shader::Stage stage = s->type == GL_VERTEX_SHADER ? gpu::shader::Stage::kVertex
-                                   : s->type == GL_GEOMETRY_SHADER ? gpu::shader::Stage::kGeometry
-                                   : s->type == GL_COMPUTE_SHADER ? gpu::shader::Stage::kCompute : gpu::shader::Stage::kFragment;
+    const gpu::shader::Stage stage = kStageKinds[stage_of(s->type)].stage;
     s->sh = sl::Shader{};
     s->compiled = sl::compile(stage, s->src.data(), s->src.size(), S()->opt, s->sh);
 }
@@ -6650,7 +6670,7 @@ void glGetProgramiv(GLuint prog, GLenum pname, GLint* params) {
     const sl::Program& g = p->prg;
     GLint maxlen = 0;
     if (pname == GL_COMPUTE_WORK_GROUP_SIZE && compute_ok() && !p->linked) return set_err(GL_INVALID_OPERATION);
-    if (ubo_program_iv(g, pname, params) || storage_program_iv(g, pname, params)) return;
+    if (ubo_program_iv(g, pname, params) || storage_program_iv(g, pname, params) || tess_program_iv(g, p->linked, pname, params)) return;
     switch (pname) {
     case GL_DELETE_STATUS: *params = p->del; break;
     case GL_LINK_STATUS: *params = p->linked; break;

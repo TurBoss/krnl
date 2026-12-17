@@ -10,7 +10,7 @@ namespace {
 
 // Requirements besides the programmable pipeline (kGlsl)
 enum Need : uint8_t { kNone, kGlsl, kCube, kQuery, kNpot, kShadow, kTex3d, kInstancing, kIndepBlend, kIndepEnable, kDualSrc, kDepthClamp, kDepthFloat, kColorFloat, kSrgb, kPackedFloat, kTexArray,
-                      kInteger, kXfb, kTexLod, kRgtc, kSamples, kNormWide, kTexMs, kCubeFaces, kTexBuffer, kTimer, kCompat, kGather, kCubeArray, kRgb10Ui, kAniso, kImgRaw, kImgCopy, kTexView, kEnhanced, kDrawParams, kSampleShading, kViewports, kVertexLayer, kVertexView, kBptc, kCull, kStencilTex, kNoAttach, kSsbo, kCounters, kImages, kCompute };
+                      kInteger, kXfb, kTexLod, kRgtc, kSamples, kNormWide, kTexMs, kCubeFaces, kTexBuffer, kTimer, kCompat, kGather, kCubeArray, kRgb10Ui, kAniso, kImgRaw, kImgCopy, kTexView, kEnhanced, kDrawParams, kSampleShading, kViewports, kVertexLayer, kVertexView, kBptc, kCull, kStencilTex, kNoAttach, kSsbo, kCounters, kImages, kCompute, kTess };
 
 struct Ext {
     const char* name;
@@ -116,6 +116,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_shading_language_100", kGlsl, true},
     {"GL_ARB_separate_shader_objects", kGlsl},
     {"GL_ARB_compute_shader", kCompute},
+    {"GL_ARB_tessellation_shader", kTess},
     {"GL_ARB_shader_atomic_counter_ops", kCounters},
     {"GL_ARB_shader_atomic_counters", kCounters},
     {"GL_ARB_shader_image_load_store", kImages},
@@ -232,6 +233,7 @@ bool has(Need n) {
     case kCounters: return counters_ok();
     case kImages: return images_ok();
     case kCompute: return compute_ok();
+    case kTess: return tess_ok();
     case kVertexLayer: return vertex_layer_ok();
     case kVertexView: return vertex_layer_ok() && viewports_ok();
     case kEnhanced: return enhanced_ok();

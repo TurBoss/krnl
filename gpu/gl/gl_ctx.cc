@@ -1153,6 +1153,8 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     g.poly_mode_back = GL_FILL;
     blend_init(g);
     g.provoking = GL_LAST_VERTEX_CONVENTION;
+    g.patch_vertices = 3u;
+    for (float& l : g.patch_levels) l = 1.0f;
     g.clamp_color[0] = GL_TRUE, g.clamp_color[1] = g.clamp_color[2] = GL_FIXED_ONLY;
     g.logic_op = GL_COPY;
     g.line_stipple_pattern = 0xffffu, g.line_stipple_factor = 1u;
@@ -2401,6 +2403,8 @@ int get_float_state(GLenum pname, GLfloat* p) {
     case GL_CLIP_ORIGIN:                   return p[0] = static_cast<float>(g.clip_upper ? GL_UPPER_LEFT : GL_LOWER_LEFT), has_glsl(g) ? 1 : 0;
     case GL_CLIP_DEPTH_MODE:               return p[0] = static_cast<float>(g.clip_zero ? GL_ZERO_TO_ONE : GL_NEGATIVE_ONE_TO_ONE), has_glsl(g) ? 1 : 0;
     case GL_PROVOKING_VERTEX:              return p[0] = static_cast<float>(g.provoking), 1;
+    case GL_PATCH_DEFAULT_OUTER_LEVEL:     return tess_ok() ? put(g.patch_levels, 4) : 0;
+    case GL_PATCH_DEFAULT_INNER_LEVEL:     return tess_ok() ? put(g.patch_levels + 4, 2) : 0;
     case GL_QUADS_FOLLOW_PROVOKING_VERTEX_CONVENTION: return p[0] = 0.0f, !(g.core && gl33()); // not in core profiles since 3.3
     case GL_INDEX_BITS:                    return p[0] = 0.0f, 1;
     case GL_ATTRIB_STACK_DEPTH:            return p[0] = static_cast<float>(g.attrib_stack.count), 1;
@@ -7036,7 +7040,7 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glDepthRangeArrayv), GL_PROC(glDepthRangeIndexed), GL_PROC(glGetDoublei_v), GL_PROC(glGetFloati_v),
         GL_PROC(glScissorArrayv), GL_PROC(glScissorIndexed), GL_PROC(glScissorIndexedv),
         GL_PROC(glViewportArrayv), GL_PROC(glViewportIndexedf), GL_PROC(glViewportIndexedfv),
-        GL_PROC(glMinSampleShading),
+        GL_PROC(glMinSampleShading), GL_PROC(glPatchParameteri), GL_PROC(glPatchParameterfv),
         GL_PROC_ALIAS(glMinSampleShadingARB, glMinSampleShading),
         GL_PROC(glGetQueryBufferObjecti64v),
         GL_PROC(glGetQueryBufferObjectiv),

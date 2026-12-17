@@ -119,7 +119,7 @@ void xfb_release() {
 bool xfb_mode_ok(GLenum mode) {
     GlContext& g = ctx();
     const GlXfb& x = g.xfb;
-    if (!x.recording() && !gs_active()) return true;
+    if (!x.recording() && !prims_unknown() && mode != GL_PATCHES) return true;
     const GLenum out = glsl_draw_class(mode);
     bool ok = out != kNoDrawClass && (!x.recording() || x.mode == out);
     const uint32_t used = x.recording() ? glsl_capture_buffers() : 0u;

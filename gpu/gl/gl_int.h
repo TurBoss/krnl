@@ -84,7 +84,7 @@ using gpu::core::util::ScreenTri;
 constexpr size_t kMatrixStackDepth = 32;
 // ARB_vertex_program matrices GL_MATRIXi_ARB and their stack depth
 constexpr uint32_t kMaxProgramMatrices = 8, kProgMatrixStackDepth = 8;
-constexpr size_t kMaxTexUnits      = 48; // storage, image_units() is the limit; fixed function uses the first kMaxFfUnits
+constexpr size_t kMaxTexUnits      = 80; // storage, image_units() is the limit; fixed function uses the first kMaxFfUnits
 constexpr size_t kMaxStageTexUnits = 32; // limit of the pipe applies, GL_MAX_(VERTEX_)TEXTURE_IMAGE_UNITS
 constexpr size_t kMaxFfUnits       = 4;
 constexpr size_t kMaxTexCoords     = 8; // GL_MAX_TEXTURE_COORDS: units with coordinates and texture matrices
@@ -160,11 +160,11 @@ struct GlXfbBinding {
 struct GlXfbObject {
     bool     allocated, created;
     bool     active, paused, ended; // ended: after a glEndTransformFeedback
-    bool     started; // a draw with a geometry shader recorded since glBeginTransformFeedback
+    bool     started; // a draw of prims_unknown() recorded since glBeginTransformFeedback
     GLenum   mode;
     GLuint   prog[kGlStages]; // programs it records with, referenced while active
     GlXfbBinding bind[abi::kPipeMaxStreamBuffers];
-    uint64_t verts;   // recorded since glBeginTransformFeedback without a geometry shader
+    uint64_t verts;   // recorded since glBeginTransformFeedback by other draws
     uint64_t range_at; // vertices ahead of the ranges that draws with one append to
     bool recording() const { return active && !paused; }
 };
@@ -186,7 +186,7 @@ struct GlXfb : GlXfbObject {
 };
 
 // Uniform buffer binding points (gl_ubo.cc)
-constexpr uint32_t kMaxUboBindings = 36u, kUboAlign = 256u;
+constexpr uint32_t kMaxUboBindings = 60u, kUboAlign = 256u;
 struct GlUboBinding {
     uint32_t buf;
     size_t   off, size; // size 0: up to the end of the buffer
@@ -842,6 +842,8 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     uint32_t  restart_index; // GL_PRIMITIVE_RESTART
     GLuint    base_instance; // first element of per-instance arrays in the draw in progress (ARB_base_instance)
     GLint     base_vertex;   // added to the indices of the draw in progress (ARB_draw_elements_base_vertex)
+    uint32_t  patch_vertices;  // GL_PATCH_VERTICES
+    float     patch_levels[6]; // GL_PATCH_DEFAULT_OUTER_LEVEL, _INNER_LEVEL
     uint32_t  draw_param[3]; // DrawParam of it, as vertex shaders read them (ARB_shader_draw_parameters)
     DynArray<GlPipeline> pipelines;
     DynArray<GlXfbObject> xfb_objects;
@@ -1129,6 +1131,13 @@ int view_indexed(GLenum target, GLuint index, double v[4]);
 void scissor_storage(const int32_t gl[4], uint32_t out[4]); // in rows of the draw framebuffer, x, y, w, h (gl_fbo.cc)
 bool gs_ok();     // geometry shaders, adjacency primitives and layered framebuffers
 bool gs_active(); // the program in use has a geometry shader
+bool tess_active(); // it has tessellation shaders
+inline bool prims_unknown() { return gs_active() || tess_active(); } // only the device knows how many primitives a draw makes
+// gl_tess.cc
+bool tess_ok(); // GL_ARB_tessellation_shader
+void tess_limits(gpu::shader::glsl::Options& o);
+bool tess_get_integer(GLenum pname, const gpu::shader::glsl::Options& o, GLint& v);
+bool tess_program_iv(const gpu::shader::glsl::Program& p, bool linked, GLenum pname, GLint* params);
 constexpr GLenum kNoDrawClass = 0xffffffffu;
 GLenum glsl_draw_class(GLenum mode);
 void xfb_buffer_deleted(uint32_t id);
@@ -1313,7 +1322,7 @@ bool ifmt_removed(GLenum ifmt); // the same of texture and renderbuffer formats
 bool vao_missing();             // INVALID_OPERATION in core contexts without a vertex array object
 inline bool draw_mode_valid(GLenum mode) {
     return mode <= (ctx().core ? GL_TRIANGLE_FAN : GL_POLYGON) ||
-           (mode >= GL_LINES_ADJACENCY && mode <= GL_TRIANGLE_STRIP_ADJACENCY && gs_ok());
+           (mode >= GL_LINES_ADJACENCY && mode <= GL_TRIANGLE_STRIP_ADJACENCY && gs_ok()) || (mode == GL_PATCHES && tess_ok());
 }
 
 // Commands not allowed between Begin and End (GL 2.1 section 2.6.3) or in a lost context; true when the caller returns

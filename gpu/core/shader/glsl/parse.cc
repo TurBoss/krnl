@@ -726,7 +726,9 @@ uint32_t Parser::index(uint32_t base, uint32_t idx, const Token& at) {
     } else {
         // Also gl_TexCoord: a variable index needs a sized redeclaration (GLSL 1.10 section 7.6)
         const Symbol* bs = root(base);
-        if (bt.length() < 0 && !(bs && (bs->qual == Qual::kBuffer || bs->qual == Qual::kVertOut))) {
+        const Node& bb = sh.nodes[base];
+        const bool verts = bb.kind == NK::kIoBlock && sh.io_blocks[bb.a].qual == Qual::kVertOut; // another shader may have the layout
+        if (bt.length() < 0 && !verts && !(bs && (bs->qual == Qual::kBuffer || bs->qual == Qual::kVertOut))) {
             error_n(idx, "implicitly sized array indexed with a non-constant expression");
             return err_node(at);
         }

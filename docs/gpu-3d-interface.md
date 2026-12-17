@@ -45,6 +45,7 @@ libGL offers an extension when the caps have what it needs, and nothing has to b
 | ARB_shader_storage_buffer_object | `kPipeFeat2FragmentStores`, `max_gfx_storage_bufs` of 16, `max_storage_range` of 16 MiB |
 | ARB_shader_atomic_counters, ARB_shader_atomic_counter_ops | the same: counters are storage buffers 8 to 15 |
 | ARB_shader_image_load_store, ARB_shader_image_size | the same, `max_gfx_images` of 8, buffer textures, texture formats of every image format |
+| ARB_tessellation_shader | `kPipeFeat2Tessellation`, geometry shaders; blocks, counters and images in both stages with `kPipeFeat2VertexStores` |
 | ARB_compute_shader | the same, `kPipeFeatCompute`, 1024 invocations, 32 KiB of shared memory, more than 8 storage buffers, 8 images |
 
 Shader writes follow these rules:
@@ -94,7 +95,10 @@ choice, it makes the triangles of D3D11 hardware, as Mesa's software tessellator
 
 libvk reports `tessellationShader` and `tessellationShader` together with `geometryShader`; point size in both stages is
 `shaderTessellationAndGeometryPointSize`. The origin of the domain is the upper left corner: libvk is Vulkan 1.0 without
-VK_KHR_maintenance2, which has the choice. libGL does not offer ARB_tessellation_shader yet.
+VK_KHR_maintenance2, which has the choice.
+
+libGL makes whole patches of indexed draws with primitive restart itself, so drivers see no restart index with `kPatches`.
+A draw with an evaluation shader counts its primitives and feedback vertices on the device, like one with a geometry shader.
 
 ### Vulkan submissions
 
