@@ -818,6 +818,28 @@ bool double_spec_op(uint32_t op) {
 }
 } // namespace
 
+// The part of constant in[at] that the literal indices from in[first] on select
+bool Front::const_path(const In& in, uint32_t at, uint32_t first, ConstPath& c) {
+    if (!val_type(in[at]) || ids_[in[at]].kind != kIdConst) return fail("bad composite constant");
+    c = {ids_[in[at]].type, 0, kNo};
+    for (uint32_t i = first; i < in.wc; ++i) {
+        const Type* t = ty(c.type);
+        if (!t) return false;
+        const uint32_t k = in[i], n = t->kind == kTVec ? t->comps : t->kind == kTMat || t->kind == kTArr || t->kind == kTStruct ? t->count : 0;
+        if (k >= n) return fail("bad index into a constant");
+        if (t->kind == kTVec) {
+            c.comp = k, c.type = t->elem;
+        } else if (t->kind == kTStruct) {
+            c.slot += members_[t->first + k].slot, c.type = members_[t->first + k].type;
+        } else {
+            const Type* e = ty(t->elem);
+            if (!e) return false;
+            c.slot += k * e->slots, c.type = t->elem;
+        }
+    }
+    return ok();
+}
+
 bool Front::spec_op(const In& in) {
     if (in.wc < 5) return fail("short instruction", in.op);
     Id& x = id(in[2]);
@@ -839,36 +861,13 @@ bool Front::spec_op(const In& in) {
     if (t->kind <= kTVec && t->wide && !double_spec_op(op)) return fail("unsupported OpSpecConstantOp on doubles", op);
     switch (op) {
     case OpCompositeExtract: {
-        const Type* ct = val_type(in[4]);
-        if (!ct || ids_[in[4]].kind != kIdConst) return fail("bad spec extract");
-        uint32_t tid = ids_[in[4]].type, slot = 0, cc = 0;
-        bool comp_sel = false;
-        for (uint32_t i = 5; i < in.wc; ++i) {
-            const Type* tt = ty(tid);
-            if (!tt) return false;
-            const uint32_t k = in[i];
-            if (tt->kind == kTVec && !comp_sel) {
-                if (k >= tt->comps) return fail("bad extract index");
-                cc = k, comp_sel = true, tid = tt->elem;
-            } else if (tt->kind == kTMat || tt->kind == kTArr) {
-                if (k >= tt->count) return fail("bad extract index");
-                const Type* e = ty(tt->elem);
-                if (!e) return false;
-                slot += k * e->slots, tid = tt->elem;
-            } else if (tt->kind == kTStruct) {
-                if (k >= tt->count) return fail("bad extract index");
-                slot += members_[tt->first + k].slot, tid = members_[tt->first + k].type;
-            } else {
-                return fail("bad extract index");
-            }
-        }
-        if (tid != in[1]) return fail("extract type mismatch");
+        ConstPath c;
+        if (!const_path(in, 4, 5, c)) return false;
+        if (c.type != in[1]) return fail("extract type mismatch");
         for (uint32_t s = 0; s < tslots; ++s) {
-            const uint32_t* c = cslot(in[4], slot + s);
-            uint32_t l[4] = {c[0], c[1], c[2], c[3]};
+            const uint32_t* from = cslot(in[4], c.slot + s);
             uint32_t* p = &cpool_[(size_t{base} + s) * 4];
-            if (comp_sel) for (uint32_t k = 0; k < w; ++k) p[k] = cslot(in[4], slot)[cc * w + k];
-            else for (uint32_t k = 0; k < 4; ++k) p[k] = l[k];
+            for (uint32_t k = 0; k < (c.comp == kNo ? 4 : w); ++k) p[k] = from[(c.comp == kNo ? 0 : c.comp * w) + k];
         }
         x.kind = kIdConst, x.type = in[1], x.a = base;
         return ok();
@@ -887,14 +886,17 @@ bool Front::spec_op(const In& in) {
         break;
     }
     case OpCompositeInsert: {
+        ConstPath c;
         if (in.wc < 7) return fail("bad spec insert");
-        // object, composite, single level index into vectors only (common case)
-        const Type* ct = val_type(in[5]);
-        if (!ct || ct->kind != kTVec || ct->slots != tslots || in.wc != 7 || in[6] >= ct->comps) return fail("unsupported spec insert");
-        const uint32_t* c = opnd(1);
-        for (uint32_t i = 0; i < 4 * tslots; ++i) r[i] = c[i];
-        for (uint32_t j = 0; j < w; ++j) r[in[6] * w + j] = opnd(0)[j];
-        break;
+        if (!const_path(in, 5, 6, c)) return false;
+        const Type* ot = val_type(in[4]);
+        if (!ot || ids_[in[4]].kind != kIdConst || ids_[in[4]].type != c.type || ids_[in[5]].type != in[1]) return fail("bad spec insert");
+        for (uint32_t s = 0; s < tslots; ++s) __builtin_memcpy(&cpool_[(size_t{base} + s) * 4], cslot(in[5], s), 16);
+        uint32_t* p = &cpool_[(size_t{base} + c.slot) * 4];
+        if (c.comp != kNo) __builtin_memcpy(p + c.comp * w, cslot(in[4], 0), 4 * w);
+        else for (uint32_t s = 0; s < ot->slots; ++s) __builtin_memcpy(p + 4 * s, cslot(in[4], s), 16);
+        x.kind = kIdConst, x.type = in[1], x.a = base;
+        return ok();
     }
     case OpSelect: {
         const uint32_t* c = opnd(0);
@@ -1199,7 +1201,7 @@ bool Front::map_input(Var& v) {
             if (opt_.opengl && (l.builtin == BiVertexIndex || l.builtin == BiInstanceIndex)) return fail("built-in of Vulkan", l.builtin);
             switch (l.builtin) {
             case BiClipDistance:
-                if (!fs || !opt_.opengl || l.belem >= 8) return fail("unsupported input built-in", l.builtin);
+                if (!fs || l.belem >= 8) return fail("bad input built-in", l.builtin);
                 sem = Sem::kClipDist, index = l.belem / 4, l.comp = static_cast<uint8_t>(l.belem % 4);
                 break;
             case BiVertexIndex: case BiVertexId: if (fs) return fail("bad input built-in", l.builtin); sem = Sem::kVertexId; break;
@@ -1235,7 +1237,7 @@ bool Front::map_input(Var& v) {
             index = l.loc;
         }
         Interp ip = Interp::kSmooth;
-        if (m_.stage == Stage::kCompute || sem == Sem::kPrimitiveId || sem == Sem::kLayer || sem == Sem::kHelper || (sem >= Sem::kSampleId && sem < Sem::kPatch)) ip = Interp::kFlat;
+        if (m_.stage == Stage::kCompute || sem == Sem::kPrimitiveId || sem == Sem::kLayer || sem == Sem::kHelper || (sem >= Sem::kSampleId && sem <= Sem::kViewport)) ip = Interp::kFlat;
         else if (l.flags & kDFlat || (fs && (l.scalar != kTFloat || l.wide) && l.builtin == kNo)) ip = Interp::kFlat;
         else if (l.flags & kDNoPersp) ip = Interp::kNoPerspective;
         const uint8_t mask = static_cast<uint8_t>(mask_n(l.n) << l.comp);
@@ -1247,6 +1249,12 @@ bool Front::map_input(Var& v) {
         const uint8_t c = l.comp;
         const uint8_t sw = swz(c, static_cast<uint8_t>(c + 1 > 3 ? 3 : c + 1), static_cast<uint8_t>(c + 2 > 3 ? 3 : c + 2), 3);
         for (uint32_t k = 0; k < nv; ++k) srcs_[base + k * v.vslots + l.slot] = gsrc(k, r, sw);
+        if (l.builtin == BiInstanceIndex) { // counts from the first instance of the draw
+            Vec<Inst>* saved = out_;
+            out_ = &pro_;
+            srcs_[base + l.slot] = op2(Op::kIAdd, 1, srcs_[base + l.slot], draw_const(kDrawFirstInstance));
+            out_ = saved;
+        }
         // The IR has pixel centres at half-integers, and sample positions along the axes of kFragCoord
         const bool center = sem == Sem::kFragCoord && pixel_int_, flip = sem == Sem::kSamplePos && upper_left_;
         if (opt_.opengl && (center || flip)) {
@@ -1490,12 +1498,19 @@ bool Front::assign_bindings() {
             refl_->ubos.push(u);
         }
     }
+    if (draw_consts_ && push_vec4s_ <= kDrawConstVec4) push_vec4s_ = kDrawConstVec4 + 1;
     if (push_vec4s_) {
         m_.cbuf(0, push_vec4s_);
+        if (refl_) refl_->draw_consts = draw_consts_;
         if (refl_) refl_->push_constant_size = push_size_;
     }
     if ((m_.stage == Stage::kCompute || !sbufs_.empty() || !imgs_.empty()) && !assign_compute()) return false;
     return ok() && !m_.failed();
+}
+
+Src Front::draw_const(uint8_t which) {
+    draw_consts_ |= static_cast<uint8_t>(1u << which);
+    return csrc(0, kDrawConstVec4, swz_rep(which));
 }
 
 uint32_t Front::push_block_size(uint32_t tid) { return buf_size(*this, tid, 0, false, 0); }

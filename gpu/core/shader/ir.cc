@@ -52,7 +52,7 @@ bool sem_ok(Stage st, bool out, Sem s) {
         return s == Sem::kGeneric || s == Sem::kColor || s == Sem::kTexCoord || s == Sem::kFog || s == Sem::kPrimitiveId ||
                s == Sem::kFragCoord || s == Sem::kFrontFace || s == Sem::kPointCoord || s == Sem::kLayer ||
                s == Sem::kSampleId || s == Sem::kSamplePos || s == Sem::kSampleMask || s == Sem::kViewport ||
-               s == Sem::kCullDist || s == Sem::kHelper;
+               s == Sem::kClipDist || s == Sem::kCullDist || s == Sem::kHelper;
     return s == Sem::kColor || s == Sem::kDepth || s == Sem::kColor1 || s == Sem::kSampleMask;
 }
 

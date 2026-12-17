@@ -221,6 +221,10 @@ public:
     bool global_inst(const In& in);
     bool define_type(const In& in);
     bool define_const(const In& in);
+    struct ConstPath {
+        uint32_t type, slot, comp; // comp: kNo unless the path ends in a vector
+    };
+    bool const_path(const In& in, uint32_t at, uint32_t first, ConstPath& c);
     bool spec_op(const In& in);
     bool define_var(const In& in, bool local);
     bool mark_interface();
@@ -247,6 +251,7 @@ public:
     uint32_t gl_unit(uint32_t var, uint32_t elem);
     uint32_t gl_slots(uint32_t n);
     Src gl_draw_param(uint32_t builtin);
+    Src draw_const(uint8_t which);
     uint32_t counter_key(uint32_t var, bool writes);
     bool vote(const In& in);
     uint32_t elem_type(uint32_t var, uint32_t elem);
@@ -506,6 +511,7 @@ public:
     uint32_t entry_ = kNo, entry_func_ = kNo, mem_model_ = 0;
     uint64_t work_ = 0, work_max_ = 0;
     uint32_t depth_ = 0, marks_ = 0;
+    uint8_t draw_consts_ = 0;
     uint32_t push_size_ = 0, push_vec4s_ = 0, cur_blk_ = kNo, nsizes_ = 0;
     uint32_t frag_coord_ = kNo, layer_in_ = kNo; // FS inputs of input attachment reads
     uint32_t local_size_[3] = {1, 1, 1}, local_id_[3] = {kNo, kNo, kNo}, shared_ = 0;

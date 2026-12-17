@@ -197,13 +197,13 @@ bool has_tex_offset(const Inst& i);
     kTexCoord,   /* VS output / FS input: fixed-function texture coordinate set n */                                   \
     kFog,        /* VS output / FS input: fog coordinate in .x */                                                      \
     kPointSize,  /* VS output: .x */                                                                                   \
-    kClipDist,   /* VS output: clip distances 4n..4n+3 (enabled ones selected by pipeline state) */                    \
+    kClipDist,   /* VS output / FS input: clip distances 4n..4n+3 (enabled ones selected by pipeline state) */         \
     kFragCoord,  /* FS input: window x, y, z, 1/w */                                                                   \
     kFrontFace,  /* FS input: bool in .x */                                                                            \
     kPointCoord, /* FS input: point sprite coordinate in .xy */                                                        \
     kDepth,      /* FS output: depth in .x */                                                                          \
     kVertexId,   /* VS input: i32 in .x */                                                                             \
-    kInstanceId, /* VS input: i32 in .x */                                                                             \
+    kInstanceId, /* VS input: i32 in .x, from 0 whatever the first instance of the draw */                             \
     kLocalId,    /* CS input: u32 invocation in the workgroup in .xyz */                                               \
     kGroupId,    /* CS input: u32 workgroup in .xyz */                                                                 \
     kNumGroups,  /* CS input: u32 workgroup counts in .xyz */                                                          \
