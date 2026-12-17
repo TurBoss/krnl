@@ -542,8 +542,9 @@ struct Opt {
     }
     static void to_mov(Inst& in, const Src& s) {
         const Dst d = in.dst;
+        const bool exact = in.exact;
         in = Inst{};
-        in.op = Op::kMov, in.dst = d, in.src[0] = s;
+        in.op = Op::kMov, in.dst = d, in.src[0] = s, in.exact = exact;
     }
 
     // Exact algebraic identities (IEEE signed zero, infinities and NaN; integers wrap): x * 1, x + -0.0, mad by 1,
