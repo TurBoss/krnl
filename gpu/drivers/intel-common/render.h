@@ -43,6 +43,7 @@ struct HwCaps {
     bool stencil_views = false;  // textures read the stencil of packed depth formats (Texture::stencil)
     bool empty_samples = false;  // multisampled draws without targets (State::empty_samples)
     bool gs_streams = false;     // geometry programs write stream output, vertices are URB entries of their own
+    uint32_t max_store = 16384;  // bytes of an ordered write with store commands, a draw copies more than that faster
 };
 const HwCaps& hw_caps(const Device& d); // of each driver
 

@@ -701,23 +701,28 @@ bool tex_level(const SurfaceView& t, uint32_t lvl, uint32_t& off, uint32_t& lw, 
 // Bytes of a linear buffer; the GPU copies larger parts of video memory, whose CPU reads cross the bus one by one
 void buf_read(fb::FbDev* dev, const gpusrv::BoView& v, uint32_t off, uint32_t n, uint8_t* out) {
     constexpr uint32_t kRow = 16384, kMaxRows = 1024; // as a surface of 32-bit texels
-    uint64_t at = v.vram + off;
-    uint32_t done = 0;
-    while (v.in_vram && dev->hw_read_rect && !((at | reinterpret_cast<uintptr_t>(out)) & 3u) && n - done >= 4u) {
+    const uint64_t start = v.vram + off;
+    const bool gpu = v.in_vram && dev->hw_read_rect && !((start | reinterpret_cast<uintptr_t>(out)) & 3u);
+    for (uint32_t done = 0, part; done < n; done += part) {
+        const uint64_t at = start + done;
         const uint32_t x = static_cast<uint32_t>(at % kRow), left = n - done;
         const uint32_t h = x || left < kRow ? 1u : left / kRow < kMaxRows ? left / kRow : kMaxRows;
         const uint32_t w = h > 1u || left >= kRow - x ? kRow - x : left & ~3u;
         auto* d = reinterpret_cast<uint32_t*>(out + done);
-        if (!dev->hw_read_rect(dev, at - x, 0, kRow, x / 4u, 0, w / 4u, h, d)) break;
-        for (uint32_t i = 0; i < w / 4u * h; ++i) d[i] = abi::le32_to_cpu(d[i]);
-        at += uint64_t{w} * h, done += w * h;
+        if (gpu && w && dev->hw_read_rect(dev, at - x, 0, kRow, x / 4u, 0, w / 4u, h, d)) {
+            part = w * h;
+            for (uint32_t i = 0; i < part / 4u; ++i) d[i] = abi::le32_to_cpu(d[i]);
+            continue;
+        }
+        // drivers leave small parts to the CPU, like the rest of a row that the buffer starts in
+        if (v.in_vram && dev->hw_wait_idle) dev->hw_wait_idle(dev);
+        part = gpu && w ? w * h : left;
+        const volatile uint8_t* src = v.cpu + off + done;
+        uint32_t i = 0;
+        for (; i < part && ((reinterpret_cast<uintptr_t>(src + i) | reinterpret_cast<uintptr_t>(out + done + i)) & 3u); ++i) out[done + i] = src[i];
+        for (; part - i >= 4u; i += 4u) *reinterpret_cast<uint32_t*>(out + done + i) = *reinterpret_cast<const volatile uint32_t*>(src + i);
+        for (; i < part; ++i) out[done + i] = src[i];
     }
-    if (done == n) return;
-    if (v.in_vram && dev->hw_wait_idle) dev->hw_wait_idle(dev);
-    const volatile uint8_t* src = v.cpu + off;
-    for (; done < n && ((reinterpret_cast<uintptr_t>(src + done) | reinterpret_cast<uintptr_t>(out + done)) & 3u); ++done) out[done] = src[done];
-    for (; n - done >= 4u; done += 4u) *reinterpret_cast<uint32_t*>(out + done) = *reinterpret_cast<const volatile uint32_t*>(src + done);
-    for (; done < n; ++done) out[done] = src[done];
 }
 
 uint32_t texel_from_argb(uint32_t px, uint8_t fmt) {
@@ -797,7 +802,7 @@ constexpr uint32_t kCsVerts = 4096u; // vertices the server transforms before ot
 
 gpu::Vec<uint8_t> g_cmd; // the command that runs, out of reach of the client
 
-// Runs the commands from off on, resume: after finishing the draw the last call left with kPipeMore.
+// Runs the commands from off on, resume: after finishing the one the last call left with kPipeMore.
 // shared: the client can write to cs meanwhile, so each command is copied before it is checked, upload data excepted.
 int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_t cs_bytes, size_t& off, bool resume, bool shared) {
     if (!dev || (!resume && (!cs || cs_bytes < 4u))) return abi::kErrInval;
