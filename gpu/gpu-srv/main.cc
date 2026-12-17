@@ -1943,11 +1943,11 @@ bool process_lives(abi::IoRing& ring, uint32_t pid) {
     return fd >= 0;
 }
 
-// The last descriptor of a file went, maybe in another process than the opener
 void reply(abi::IoRing& ring, uint32_t req_id, int32_t code) {
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, req_id, 0, 0, static_cast<uint32_t>(code), 105));
 }
 
+// The last descriptor of a file went, maybe in another process than the opener
 void close_drm_file(abi::IoRing& ring, fb::FbDev* dev, gpusrv::FileId file) {
     size_t at = 0;
     while (at < g_drm_clients.size() && !(g_drm_clients[at]->file == file)) ++at;
