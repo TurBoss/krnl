@@ -1022,8 +1022,9 @@ uint32_t Parser::user_call(uint32_t name, Vec<uint32_t>& args, const Token& at) 
             if (!lvalue(args[i], true, "out parameter")) return err_node(at);
             if (ps.qual == Qual::kOut) unread.push(args[i]);
         } else {
-            // Access rights and ordering of an image cannot be dropped, restrict can (GL_ARB_shader_image_load_store)
-            if (ps.type.base == Base::kImage && (mem_flags(args[i]) & ~ps.mem & ~kMemRestrict)) {
+            // Memory qualifiers of an image cannot be dropped; restrict can from GLSL 4.50 (bug 12664) and in GLSL ES 3.20
+            const uint8_t droppable = sh.es3 || sh.version >= 450 ? kMemRestrict : 0;
+            if (ps.type.base == Base::kImage && (mem_flags(args[i]) & ~ps.mem & ~droppable)) {
                 error_n(args[i], "image argument has memory qualifiers the parameter does not have");
                 return err_node(at);
             }
