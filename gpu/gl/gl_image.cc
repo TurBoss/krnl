@@ -127,11 +127,9 @@ bool slice_at(const GlTexture& t, uint32_t level, uint32_t z, Slice& s) {
 void sync_texels(GlTexture& t) {
     flush_tris();
     tex_resolve(t);
-    if (t.pipe_stale) tex_pipe_refresh(t);
 }
 void texels_changed(GlTexture& t) {
     state_changed(kSgTexObj);
-    t.gem_stale = true;
     ctx().state_dirty = true;
     tex_changed(t);
 }
@@ -177,7 +175,7 @@ void clear_image(GLuint texture, GLint level, const TexRegion* sub, GLenum forma
 
 // The texture of a region query, whose level may lack an image; null after an error
 GlTexture* query_tex(GLuint texture, GLint level, TexRegion& r, GLsizei size) {
-    GlTexture* t = ctx().glsl ? user_tex(texture) : nullptr;
+    GlTexture* t = has_glsl(ctx()) ? user_tex(texture) : nullptr;
     if (!t || t->target == GL_TEXTURE_BUFFER || tgt_ms(tex_tgt(t->target))) return set_err(GL_INVALID_OPERATION), nullptr;
     if (!level_ok(*t, level)) return set_err(GL_INVALID_VALUE), nullptr;
     const uint32_t base = t->base_level > 0 && t->base_level < 32 ? static_cast<uint32_t>(t->base_level) : 0u;

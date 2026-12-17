@@ -10,7 +10,7 @@ namespace glint {
 namespace sl = gpu::shader::glsl;
 using gpu::Vec;
 
-bool ubo_ok() { return ctx().glsl != nullptr; }
+bool ubo_ok() { return has_glsl(ctx()); }
 
 // Bytes of the bound range inside the buffer's current size
 size_t ubo_range(const GlUboBinding& b) {

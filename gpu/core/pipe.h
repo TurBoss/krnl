@@ -34,8 +34,8 @@ bool fmt_is_integer(PipeFmt f); // unnormalized integer components
 bool fmt_is_vertex(PipeFmt f);  // usable as vertex attribute
 
 constexpr uint32_t kMaxTargets = 8, kMaxVertexBuffers = 16, kMaxAttribs = 16, kMaxCbufs = 16, kMaxUnits = 32;
-constexpr uint32_t kStages = 4, kGfxStages = 2; // vertex, fragment, compute, geometry
-constexpr uint32_t kStageCs = 2, kStageGs = 3;
+constexpr uint32_t kStages = 6, kGfxStages = 2; // vertex, fragment, compute, geometry, control, evaluation
+constexpr uint32_t kStageCs = 2, kStageGs = 3, kStageTcs = 4, kStageTes = 5;
 constexpr uint32_t kMaxStorageBufs = 32, kMaxImages = 32;
 constexpr uint32_t kMaxGfxStorageBufs = 16, kMaxGfxImages = 16; // per graphics stage (PipeCaps::max_gfx_storage_bufs, max_gfx_images)
 constexpr uint32_t kMaxSamples = 16;
@@ -374,6 +374,11 @@ struct State {
     const shader::Module* fs_ir = nullptr;
     Shader* gs = nullptr; // optional; constants and textures are stage kStageGs of cb / tex
     const shader::Module* gs_ir = nullptr;
+    // Both or none: gpu-srv makes the control shader of draws without one (shader::passthrough_control)
+    Shader *tcs = nullptr, *tes = nullptr;
+    const shader::Module *tcs_ir = nullptr, *tes_ir = nullptr;
+    uint32_t patch_vertices = 3; // of PipePrim::kPatches
+    float tess_levels[8] = {1, 1, 1, 1, 1, 1}; // defaults, outer and inner: constant buffer 0 of that control shader
     const Fixed* ff = nullptr; // PipeLevel::kFixed: takes the place of the shaders
     EdgeFlags edge;
     VertexBuffer vb[kMaxVertexBuffers];
@@ -391,8 +396,8 @@ struct State {
     const shader::Module* cs_ir = nullptr;
     Mem sbuf[kMaxStorageBufs]; // size 0 = unbound
     Image img[kMaxImages];
-    // Graphics stages (vertex, fragment, geometry; the compute row is unused): storage buffers by IR binding and
-    // images by unit, those the bound shaders declare; size 0 = unbound
+    // Graphics stages (the compute row is unused): storage buffers by IR binding and images by unit, those the
+    // bound shaders declare; size 0 = unbound
     Mem gfx_sbuf[kStages][kMaxGfxStorageBufs];
     Image gfx_img[kStages][kMaxGfxImages];
     bool gfx_stores = false; // a bound shader declares one of them for writing

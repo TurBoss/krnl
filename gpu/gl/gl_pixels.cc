@@ -415,11 +415,11 @@ GLenum base_internal_format(GLint f) {
     case 3: case GL_RGB: case GL_R3_G3_B2: case GL_RGB4: case GL_RGB5: case GL_RGB565: case GL_RGB8: case GL_RGB10:
     case GL_RGB12: case GL_RGB16: case GL_SRGB: case GL_SRGB8: case GL_COMPRESSED_RGB: case GL_COMPRESSED_SRGB:
         return GL_RGB;
-    case GL_COMPRESSED_RGB_S3TC_DXT1_EXT: case GL_COMPRESSED_SRGB_S3TC_DXT1_EXT: return ctx().glsl ? GL_RGB : GL_NONE;
+    case GL_COMPRESSED_RGB_S3TC_DXT1_EXT: case GL_COMPRESSED_SRGB_S3TC_DXT1_EXT: return s3tc_ok() ? GL_RGB : GL_NONE;
     case GL_COMPRESSED_RGBA_S3TC_DXT1_EXT: case GL_COMPRESSED_RGBA_S3TC_DXT3_EXT: case GL_COMPRESSED_RGBA_S3TC_DXT5_EXT:
     case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT: case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT:
     case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT:
-        return ctx().glsl ? GL_RGBA : GL_NONE;
+        return s3tc_ok() ? GL_RGBA : GL_NONE;
     case GL_COMPRESSED_RGBA_BPTC_UNORM: case GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM: return bptc_ok() ? GL_RGBA : GL_NONE;
     case GL_COMPRESSED_RGB_BPTC_SIGNED_FLOAT: case GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT: return bptc_ok() ? GL_RGB : GL_NONE;
     case GL_COMPRESSED_RED_RGTC1: case GL_COMPRESSED_SIGNED_RED_RGTC1: return rgtc_ok() ? GL_RED : GL_NONE;
@@ -581,6 +581,10 @@ abi::PipeFmt store_fmt(GLenum base, abi::PipeFmt f) {
     return f;
 }
 
+abi::PipeFmt tex_store_fmt(const GlTexture& t) {
+    return hw_fixed(ctx()) ? fixed_store_fmt(t.ifmt) : store_fmt(t.base_fmt, image_fmt(t.base_fmt, t.ifmt));
+}
+
 bool fmt_renderable(abi::PipeFmt f) {
     if (gpu::pipe::fmt_info(f).compressed || f == PF::kR9G9B9E5Float) return false;
     return !fmt_is_snorm(f) || fmt_can(f, abi::kFmtCapRender);
@@ -594,6 +598,7 @@ abi::PipeFmt target_fmt(GLenum base, GLenum ifmt, bool rbo) {
 uint32_t texel_bytes(abi::PipeFmt f) { return gpu::pipe::fmt_info(f).bytes; }
 
 void narrow_texels(abi::PipeFmt from, abi::PipeFmt to, const uint32_t* src, uint32_t n, uint8_t* dst) {
+    if (hw_fixed(ctx())) return fixed_pack16(to, src, n, dst);
     const uint32_t step = fmt_words(from), bytes = texel_bytes(to);
     const bool bgra = from == kColorFmt, swap = raw_fmt(from) == kColorFmt && raw_fmt(to) == abi::PipeFmt::kR8G8B8A8Unorm;
     for (uint32_t i = 0; i < n; ++i, src += step, dst += bytes) {

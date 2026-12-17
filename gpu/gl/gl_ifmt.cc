@@ -91,7 +91,7 @@ struct Res {
 
 Res resource(GLenum target, uint32_t k, GLenum ifmt) {
     Res r{target, ifmt, GL_NONE, k, false, abi::PipeFmt::kNone, abi::PipeFmt::kNone, abi::PipeFmt::kNone, abi::PipeFmt::kNone};
-    if (!ctx().glsl || (k < kTgtCount && !tgt_ok(k)) || ifmt_removed(ifmt)) return r;
+    if (!has_glsl(ctx()) || (k < kTgtCount && !tgt_ok(k)) || ifmt_removed(ifmt)) return r;
     if (r.buffer()) {
         r.fmt = r.drawn = r.store = tex_buffer_fmt(ifmt), r.ok = tex_buffer_ok() && r.fmt != abi::PipeFmt::kNone;
         r.base = r.ok ? base_internal_format(static_cast<GLint>(ifmt)) : GL_NONE;

@@ -272,17 +272,17 @@ bool Front::atomic(const In& in) {
 }
 
 bool Front::barrier(const In& in) {
-    const bool cs = m_.stage == Stage::kCompute;
+    const bool cs = m_.stage == Stage::kCompute, tc = m_.stage == Stage::kTessCtrl;
     if (in.op == OpMemoryBarrier) {
         // Graphics stages reject storage writes, so their memory barriers have nothing to order
         if (cs) emit(Op::kMemBar);
         return ok();
     }
-    if (!cs) return fail("control barriers need compute or tessellation shaders", in.op);
+    if (!cs && !tc) return fail("control barriers need compute or tessellation shaders", in.op);
     uint32_t exec = 0, sem = 0;
     if (in.wc < 4 || !const_u32(in[1], exec) || !const_u32(in[3], sem)) return fail("bad OpControlBarrier");
     if (exec == ScopeWorkgroup) emit(Op::kBarrier);
-    else if (sem) emit(Op::kMemBar);
+    else if (cs && sem) emit(Op::kMemBar);
     return ok();
 }
 

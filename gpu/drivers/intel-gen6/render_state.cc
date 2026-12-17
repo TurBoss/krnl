@@ -717,7 +717,7 @@ bool draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows& row
     }
     for (uint32_t k = 0; k < kCountKinds; ++k) store_count(b, k, s.count[k].begin);
     T3DPRIMITIVE p;
-    p.PrimitiveTopologyType = topology(s.draw.prim);
+    p.PrimitiveTopologyType = topology(s);
     p.VertexAccessType = s.draw.indexed ? T3DPRIMITIVE::RANDOM : T3DPRIMITIVE::SEQUENTIAL;
     p.VertexCountPerInstance = s.draw.count, p.StartVertexLocation = s.draw.first;
     p.InstanceCount = s.draw.instances, p.StartInstanceLocation = s.draw.base_instance;

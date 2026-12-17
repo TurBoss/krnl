@@ -405,11 +405,35 @@ void sizes(const char* dir) {
     unlink(path);
 }
 
+// Deletes files it has open and waits: for tests of what is left after the machine stops.
+int hold(int argc, char** argv) {
+    for (int i = 2; i < argc; ++i) {
+        const int fd = open(argv[i], O_RDWR | O_CREAT, 0644);
+        if (fd < 0 || write(fd, argv[i], strlen(argv[i])) < 0 || unlink(argv[i]) != 0) return 1;
+    }
+    printf("[filetest] holds %d deleted files\n", argc - 2);
+    for (;;) usleep(100000);
+}
+
+// What the file system says about its free space, empty where it has no such file.
+void space(const char* dir, char (&text)[128]) {
+    const bool ext2 = strncmp(dir, "/ext2", 5) == 0;
+    const int fd = ext2 || strncmp(dir, "/fs", 3) == 0 ? open(ext2 ? "/ext2/.statfs" : "/fs/statfs", O_RDONLY) : -1;
+    const ssize_t n = fd >= 0 ? read(fd, text, sizeof(text) - 1) : 0;
+    text[n > 0 ? n : 0] = '\0';
+    if (fd >= 0) close(fd);
+}
+
 // Open files whose name is gone or belongs to another file.
 void deleted(const char* dir) {
     char path[64], other[64], c = 0;
     snprintf(path, sizeof(path), "%s/filetest.siz", dir);
     snprintf(other, sizeof(other), "%s/filetest.oth", dir);
+    unlink(path);
+    unlink(other);
+    char before[128], after[128];
+    usleep(300000); // for the closes of the checks before this one
+    space(dir, before);
     const int a = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644), b = open(path, O_RDWR);
     static char block[3000];
     check(write(a, "new", 3) == 3 && unlink(path) == 0 && lseek(a, 0, SEEK_SET) == 0 && write(a, "gone", 4) == 4, "write to a deleted file", errno);
@@ -421,6 +445,49 @@ void deleted(const char* dir) {
     const int open_files[] = {a, b, e, o};
     for (const int fd : open_files) close(fd);
     unlink(other);
+
+    // Several at once, closed in another order, also by the end of a process.
+    const auto many = [&] {
+        int fds[12];
+        bool ok = true;
+        for (int i = 0; i < 12; ++i) {
+            fds[i] = open(path, O_RDWR | O_CREAT | O_EXCL, 0644);
+            ok = ok && write(fds[i], block, 2000u + static_cast<unsigned>(i)) == 2000 + i && unlink(path) == 0;
+        }
+        for (int i = 0; i < 12; ++i) ok = ok && lseek(fds[i * 5 % 12], 0, SEEK_END) == 2000 + i * 5 % 12;
+        for (int i = 0; i < 12; i += 2) ok = close(fds[i * 5 % 12]) == 0 && ok;
+        return ok;
+    };
+    int st = -1;
+    const pid_t child = fork();
+    if (child == 0) _exit(many() ? 0 : 1);
+    check(waitpid(child, &st, 0) == child && st == 0, "deleted files of a process", st);
+
+    // Killed at any time, also between an open and its answer.
+    for (unsigned round = 0; round < 16; ++round) {
+        const pid_t pid = fork();
+        if (pid == 0) for (;;) {
+            const int fd = open(path, O_RDWR | O_CREAT, 0644);
+            (void)write(fd, block, 600);
+            unlink(path);
+            close(fd);
+        }
+        usleep(5000u + round * 1700u);
+        kill(pid, abi::kSigKill);
+        check(waitpid(pid, &st, 0) == pid && WIFSIGNALED(st), "a killed process", st);
+        unlink(path);
+    }
+    check(mkdir(path, 0755) == 0, "mkdir", errno);
+    check(fails(mkdir(path, 0755), EEXIST), "mkdir of a directory that exists", errno);
+    const int d = open(path, O_RDONLY);
+    struct stat info = {};
+    check(d >= 0 && rmdir(path) == 0 && fstat(d, &info) == 0 && S_ISDIR(info.st_mode) && fails(stat(path, &info), ENOENT), "a deleted directory", errno);
+    close(d);
+    // Servers hear of the last close a little later.
+    space(dir, after);
+    for (int i = 0; i < 100 && strcmp(before, after) != 0; ++i) usleep(50000), space(dir, after);
+    if (strcmp(before, after) != 0) printf("[filetest] %s before, %s after\n", before, after);
+    check(strcmp(before, after) == 0, "space of deleted files", 0);
 }
 
 // The processes that have an open file share its position, and write one after the other.
@@ -637,18 +704,19 @@ void close_on_exec() {
 
 } // namespace
 
-// filetest [files] [pipes], or --directory for the checks of one file system; with --after-exec, --arguments, --copy, --wait and --line it is the program that the test executes
+// filetest [files] [pipes], --directory for the checks of one file system, or --hold; with --after-exec, --arguments, --copy, --wait and --line it is the program that the test executes
 extern "C" int main(int argc, char** argv) {
     if (argc > 1 && strcmp(argv[1], "--after-exec") == 0) return after_exec(argc, argv);
     if (argc > 1 && strcmp(argv[1], "--arguments") == 0) return long_arguments(argc, argv);
     if (argc > 1 && strcmp(argv[1], "--copy") == 0) return argc > 2 ? copy(argc, argv) : 7;
     if (argc > 1 && strcmp(argv[1], "--wait") == 0) return getchar() == EOF && feof(stdin) ? 0 : 1;
     if (argc > 1 && strcmp(argv[1], "--line") == 0) return one_line();
+    if (argc > 2 && strcmp(argv[1], "--hold") == 0) return hold(argc, argv);
     if (argc > 2 && strcmp(argv[1], "--directory") == 0) {
         creation(argv[2]);
         positions(argv[2]);
         sizes(argv[2]);
-        deleted(argv[2]); // /fs and /ext2 do not keep such files yet
+        deleted(argv[2]);
         printf("[filetest] %s failed=%d\n", argv[2], g_bad);
         return g_bad ? 1 : 0;
     }
@@ -665,7 +733,8 @@ extern "C" int main(int argc, char** argv) {
     creation("/fs");
     positions("/fs");
     sizes("/fs");
-    if (access("/ext2/tmp", F_OK) == 0) creation("/ext2/tmp"), positions("/ext2/tmp"), sizes("/ext2/tmp");
+    deleted("/fs");
+    if (access("/ext2/tmp", F_OK) == 0) creation("/ext2/tmp"), positions("/ext2/tmp"), sizes("/ext2/tmp"), deleted("/ext2/tmp");
     short_write();
     close_on_exec();
     arguments();

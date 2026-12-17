@@ -207,7 +207,8 @@ struct StageProgram {
 struct Pipeline {
     VkPipelineBindPoint bind = VK_PIPELINE_BIND_POINT_GRAPHICS;
     PipelineLayout* layout = nullptr;
-    StageProgram vs, gs, fs, cs;
+    StageProgram vs, tcs, tes, gs, fs, cs;
+    uint32_t patch_vertices = 3;
     // fixed state; dynamic state bits select the command buffer values instead
     uint32_t dynamic = 0; // 1 << VkDynamicState
     abi::PipePrim prim = abi::PipePrim::kTriangles;

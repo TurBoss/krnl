@@ -36,12 +36,12 @@ struct StageMem {
     Buf sb[pipe::kMaxStorageBufs];
     ImgUnit img[pipe::kMaxImages];
     Buf shared;
-    uint32_t writers = ~0u; // lanes whose stores and atomics take effect: helper invocations have none
+    const shader::interp::Machine* m = nullptr; // what runs the stage
+    uint32_t writers = ~0u; // lanes of its groups whose stores and atomics take effect: helper invocations have none
 };
 
-// Binds n storage buffers and images, clipped to VRAM
-void stage_mem_init(StageMem& m, uint8_t* vram, uint64_t vram_size, const pipe::Mem* sb, uint32_t nsb, const pipe::Image* img,
+// Binds n storage buffers and images, clipped to VRAM, to the stage that runner runs
+void stage_mem_init(StageMem& m, shader::interp::Machine& runner, uint8_t* vram, uint64_t vram_size, const pipe::Mem* sb, uint32_t nsb, const pipe::Image* img,
                     uint32_t nimg);
-void stage_mem_access(void* stage_mem, const shader::interp::MemReq& q); // shader::interp::MemFn
 
 } // namespace gpu::sw

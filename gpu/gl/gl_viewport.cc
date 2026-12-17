@@ -160,7 +160,7 @@ void glDepthRangeIndexed(GLuint index, GLclampd n, GLclampd f) {
 // GL_ARB_clip_control
 void glClipControl(GLenum origin, GLenum depth) {
     if (gl_compile([=] { glClipControl(origin, depth); })) return;
-    if (!ctx().glsl) return set_err(GL_INVALID_OPERATION);
+    if (!has_glsl(ctx())) return set_err(GL_INVALID_OPERATION);
     if ((origin != GL_LOWER_LEFT && origin != GL_UPPER_LEFT) || (depth != GL_NEGATIVE_ONE_TO_ONE && depth != GL_ZERO_TO_ONE)) return set_err(GL_INVALID_ENUM);
     flush_tris();
     state_changed(kSgRaster);

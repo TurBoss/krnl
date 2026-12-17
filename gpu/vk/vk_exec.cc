@@ -728,8 +728,13 @@ struct Exec {
 
     void emit_pipeline() {
         Pipeline& p = *pipe;
-        const uint32_t sh[4] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeBindShaders, 4), p.vs.id, p.fs.id, p.gs.id};
-        emit(sh);
+        const uint32_t sh[6] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeBindShaders, p.tes.id ? 6 : 4), p.vs.id, p.fs.id, p.gs.id, p.tcs.id, p.tes.id};
+        cs_words(d, sh, p.tes.id ? 6 : 4);
+        if (p.tes.id) { // the levels are for draws without control shader
+            const float one = 1.0f;
+            const uint32_t l = f32_bits(one), tw[8] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetTessellation, 8), p.patch_vertices, l, l, l, l, l, l};
+            emit(tw);
+        }
         Vec<uint32_t> a;
         a.push(abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetVertexAttribs, static_cast<uint16_t>(2 + 4 * p.attribs.size())));
         a.push(static_cast<uint32_t>(p.attribs.size()));
@@ -776,7 +781,7 @@ struct Exec {
         if (r.depthClampEnable) f |= abi::kPipeRsDepthClamp;
         if (pipe->samples > 1) f |= abi::kPipeRsMultisample;
         if (r.depthBiasEnable) f |= abi::kPipeRsOffsetFill | abi::kPipeRsOffsetLine | abi::kPipeRsOffsetPoint;
-        const StageProgram& last = pipe->gs.id ? pipe->gs : pipe->vs;
+        const StageProgram& last = pipe->gs.id ? pipe->gs : pipe->tes.id ? pipe->tes : pipe->vs;
         if (last.point_size) f |= abi::kPipeRsProgPointSize;
         const uint32_t pm = r.polygonMode == VK_POLYGON_MODE_LINE ? 1u : r.polygonMode == VK_POLYGON_MODE_POINT ? 2u : 0u;
         const uint32_t clip = last.refl.clip_distances >= 8 ? 0xffu : (1u << last.refl.clip_distances) - 1u;
@@ -1122,6 +1127,8 @@ struct Exec {
             bind_stage(0, pipe->vs, desc_dirty);
             bind_stage(1, pipe->fs, desc_dirty);
             bind_stage(3, pipe->gs, desc_dirty);
+            bind_stage(4, pipe->tcs, desc_dirty);
+            bind_stage(5, pipe->tes, desc_dirty);
             push_dirty = desc_dirty = false;
         }
         return true;

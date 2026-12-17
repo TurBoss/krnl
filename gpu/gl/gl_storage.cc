@@ -26,10 +26,10 @@ bool layered_target(GLenum target) {
 
 } // namespace
 
-bool ssbo_ok() { return ctx().glsl && opt().storage_buffers; }
-bool counters_ok() { return ctx().glsl && opt().atomic_counters; }
-bool images_ok() { return ctx().glsl && opt().images; }
-bool compute_ok() { return ctx().glsl && opt().compute; }
+bool ssbo_ok() { return has_glsl(ctx()) && opt().storage_buffers; }
+bool counters_ok() { return has_glsl(ctx()) && opt().atomic_counters; }
+bool images_ok() { return has_glsl(ctx()) && opt().images; }
+bool compute_ok() { return has_glsl(ctx()) && opt().compute; }
 
 void storage_limits(sl::Options& o) {
     const abi::PipeCaps& c = ctx().pipe_caps;

@@ -1,4 +1,4 @@
-// Intel shader compiler (Gfx12, Gfx7.5, Gfx6): vendor-neutral shader IR to EU programs (SIMD8 VS and GS,
+// Intel shader compiler (Gfx12, Gfx7.5, Gfx6): vendor-neutral shader IR to EU programs (SIMD8 VS, HS, DS and GS,
 // SIMD8 and SIMD16 FS, either for CS)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
@@ -27,6 +27,11 @@ struct Gen; // gen.h
 //    the VUE: slot 0 header (point size in dword 3), slot 1 position, then Program::vue from slot 2.
 //  - GS: compiled for the vertex shader's VUE (CgOptions::prev_vue), which it reads through the vertex handles; writes the
 //    same kind of VUE per vertex, with the layer and the viewport index in dwords 1 and 2 of the header.
+//  - Control shaders (HS, Gfx12): compiled for the vertex shader's VUE, the vertices of the input patch and whether the domain of
+//    the evaluation shader is isolines; MULTI_PATCH dispatch with Program::gs_invocations instances, vertex handles and, with
+//    gs_prim_id, the primitive ids. Outputs go to the URB entry of the patch, Program::patch, with the reversed patch header.
+//  - Evaluation shaders (DS): compiled for that layout (CgOptions::prev_patch); SINGLE_PATCH dispatch without pushed patch data,
+//    W coordinate for triangles; write a VUE like a VS.
 //  - FS: attribute k of 3DSTATE_SBE_SWIZ is Program::fs_inputs[k], matched to a VUE slot by the driver;
 //    from attribute kSwizAttrs on, attribute k is VUE slot fs_first_slot + k. With no attributes and no push constants SBE must still declare one attribute (Mesa
 //    gfx9_ps_header_only_workaround).
@@ -74,6 +79,14 @@ struct VueSlot {
     uint8_t index = 0;
 };
 
+// URB entry of a patch, all slots of 16 bytes: outer and inner levels, values of the patch, then the values of each vertex
+struct PatchLayout {
+    gpu::Vec<VueSlot> patch, vertex;
+    uint32_t vertices = 0;
+    static constexpr uint32_t kLevels = 2;
+    uint32_t owords() const { return kLevels + static_cast<uint32_t>(patch.size()) + vertices * static_cast<uint32_t>(vertex.size()); }
+};
+
 // Four components of an output from first on, written to the buffer surface of this entry
 struct StreamOut {
     gpu::shader::Sem sem = gpu::shader::Sem::kGeneric;
@@ -104,7 +117,10 @@ struct CgOptions {
     uint32_t max_array_regs = 48; // GRFs for temp arrays, larger ones live in scratch memory
     bool optimize = true;         // false: selected code as it is, to narrow down code generation problems
     bool simd16 = true;           // FS: also build a 16 pixel program when it needs no spilling
-    const gpu::Vec<VueSlot>* prev_vue = nullptr; // GS, FS with more than kSwizAttrs inputs: Program::vue of the stage before
+    const gpu::Vec<VueSlot>* prev_vue = nullptr; // HS, GS, FS with more than kSwizAttrs inputs: Program::vue of the stage before
+    uint32_t patch_vertices = 0;  // HS: vertices of an input patch
+    bool isolines = false;        // HS: domain of the evaluation shader, whose outer levels are in reverse order
+    const PatchLayout* prev_patch = nullptr; // DS: Program::patch of the control shader
     bool gs_single = false;       // GS on Gfx7.5: one primitive per thread, also chosen when two need too many registers
     // Texture channel selects per unit, 3 bits each for r g b a from bit 0: 0 zero, 1 one, 4..7 r g b a of the texel, with
     // kTexSwizzle set; 0 for the entry is r g b a. Only before Gfx7.5, which has: bits 12..15, gathers of r g b a give integer 1.
@@ -157,14 +173,16 @@ struct Program {
     uint32_t rect_mask = 0;       // and of these, with coordinates in texels
     uint32_t grfs = 0;            // registers used
     uint32_t insts = 0;
-    // VS and GS
+    // VS, DS and GS
     gpu::Vec<VsAttr> vs_attrs;    // vertex elements read, in payload order
     gpu::Vec<VueSlot> vue;        // VUE slots from 2 on
     uint32_t urb_read_regs = 0;   // VS, and GS on Gfx7.5: vertex URB entry read length in 256-bit units
     uint32_t vue_slots = 0;       // total VUE slots including the header and position
     bool point_size = false, vertex_id = false, instance_id = false;
     uint8_t clip_mask = 0, cull_mask = 0; // the 8 distances in VUE slots 2 and 3: clip distance n at n, cull distances in free ones
-    // GS
+    // HS
+    PatchLayout patch;
+    // GS; HS, too: gs_entry_rows, gs_invocations (a thread each) and gs_prim_id, the latter for DS as well
     uint32_t gs_entry_rows = 0;   // URB entry size in 64 byte rows
     uint32_t gs_invocations = 1;
     uint32_t gs_ctl_hwords = 0;   // control data header: a bit per vertex that ends the strip after it, 0 without

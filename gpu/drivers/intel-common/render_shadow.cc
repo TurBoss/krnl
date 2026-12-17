@@ -439,13 +439,20 @@ bool depth_clear(Device& d, const P::Surface& zs, const P::Rect& r, bool depth, 
     return true;
 }
 
-// The stencil of the linear texels or of its own multisampled surface as unsigned integer in red, G and B 0, A 1
-static bool stencil_view(const P::Texture& t, HwSurf& out) {
+// Multisampled stencil is a surface of its own unless it is in the depth buffer.
+static bool stencil_apart(const Device& d, const P::Texture& t) { return t.samples > 1 && !hw_caps(d).zs_combined; }
+
+// The stencil as unsigned integer in red, G and B 0, A 1
+uint8_t channel_select(const Device& d, const P::Texture& t, uint32_t c) {
+    Aspect a;
+    if (!t.stencil || t.swizzle[c] > 3 || !aspect(t.fmt, ShadowKind::kStencil, a)) return channel_select(t.swizzle[c]);
+    return t.swizzle[c] ? t.swizzle[c] == 3 : static_cast<uint8_t>(4 + (stencil_apart(d, t) ? 0 : a.channel));
+}
+
+static bool stencil_view(const Device& d, const P::Texture& t, HwSurf& out) {
     Aspect a;
     if (!aspect(t.fmt, ShadowKind::kStencil, a)) return false;
-    const uint8_t stencil[4] = {static_cast<uint8_t>(4 + (t.samples > 1 ? 0 : a.channel)), 0, 0, 1};
-    out.format = t.samples > 1 ? a.view : a.linear, out.integer = true;
-    for (uint32_t k = 0; k < 4; ++k) out.swizzle[k] = t.swizzle[k] < 4 ? stencil[t.swizzle[k]] : channel_select(t.swizzle[k]);
+    out.format = stencil_apart(d, t) ? a.view : a.linear, out.integer = true;
     return true;
 }
 
@@ -456,8 +463,8 @@ bool tex_surface(Device& d, const P::Texture& t, HwSurf& out) {
     out = HwSurf{};
     out.format = fmt_tex(t.fmt), out.integer = fi.kind == P::kUint || fi.kind == P::kSint;
     out.width = t.width, out.height = t.height;
-    for (uint32_t k = 0; k < 4; ++k) out.swizzle[k] = channel_select(t.swizzle[k]);
-    if (t.stencil && !stencil_view(t, out)) return false;
+    for (uint32_t k = 0; k < 4; ++k) out.swizzle[k] = channel_select(d, t, k);
+    if (t.stencil && !stencil_view(d, t, out)) return false;
     if (t.target == abi::PipeTexTarget::kBuffer) {
         out.type = kSurftypeBuffer, out.pitch = fi.bytes, out.bytes = uint64_t{t.width} * fi.bytes;
         out.addr = pool_va(d, t.mem.vram);

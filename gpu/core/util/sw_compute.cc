@@ -152,7 +152,6 @@ bool dispatch(Run& r, const ip::Program* prog, const pipe::State& st, const uint
     }
     tex_stage_init(r.tex, r.vram, r.vram_size, st.tex[2]);
     m.set_tex(tex_sample, &r.tex);
-    m.set_mem(stage_mem_access, &r.cs);
     Inputs in;
     for (uint32_t i = 0; i < inf.inputs; ++i) {
         const Sem s = ip::input(prog, i).sem;
@@ -219,20 +218,31 @@ bool dispatch(Run& r, const ip::Program* prog, const pipe::State& st, const uint
 
 } // namespace
 
-void stage_mem_init(StageMem& m, uint8_t* vram, uint64_t vram_size, const pipe::Mem* sb, uint32_t nsb, const pipe::Image* img,
+namespace {
+
+void mem_access(void* user, const ip::MemReq& q);
+
+} // namespace
+
+void stage_mem_init(StageMem& m, ip::Machine& runner, uint8_t* vram, uint64_t vram_size, const pipe::Mem* sb, uint32_t nsb, const pipe::Image* img,
                     uint32_t nimg) {
     for (uint32_t i = 0; i < nsb; ++i) m.sb[i] = range(vram, vram_size, sb[i]);
     for (uint32_t i = 0; i < nimg; ++i) init_image(m.img[i], vram, vram_size, img[i]);
+    m.m = &runner;
+    runner.set_mem(mem_access, &m);
 }
 
-void stage_mem_access(void* user, const ip::MemReq& q) {
+namespace {
+
+void mem_access(void* user, const ip::MemReq& q) {
     const StageMem& cs = *static_cast<const StageMem*>(user);
+    const uint32_t writers = cs.writers >> (ip::kLanes * cs.m->group());
     ip::Reg& d = *q.dst;
     const ip::Reg& a = *q.src[0];
     const ip::Reg& s = *q.src[1];
     for (uint32_t l = 0; l < ip::kLanes; ++l) {
         if (!(q.lanes >> l & 1)) continue;
-        const bool w = cs.writers >> l & 1;
+        const bool w = writers >> l & 1;
         switch (q.op) {
         case Op::kLdG:
         case Op::kLdS:
@@ -299,6 +309,8 @@ void stage_mem_access(void* user, const ip::MemReq& q) {
     }
 }
 
+} // namespace
+
 bool sw_pipe_dispatch(uint8_t* vram, uint64_t vram_size, const pipe::State& st, const pipe::Dispatch& d) {
     uint32_t ng[3] = {d.groups[0], d.groups[1], d.groups[2]};
     if (d.indirect.size >= 12) {
@@ -319,7 +331,7 @@ bool sw_pipe_dispatch(uint8_t* vram, uint64_t vram_size, const pipe::State& st, 
     bool ok = r != nullptr;
     if (ok) {
         r->vram = vram, r->vram_size = vram_size;
-        stage_mem_init(r->cs, vram, vram_size, st.sbuf, pipe::kMaxStorageBufs, st.img, pipe::kMaxImages);
+        stage_mem_init(r->cs, r->m, vram, vram_size, st.sbuf, pipe::kMaxStorageBufs, st.img, pipe::kMaxImages);
         ok = dispatch(*r, prog, st, ng);
         gpu::destroy(r);
     }

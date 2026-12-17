@@ -33,7 +33,7 @@ struct HwCaps {
     bool compute = true;
     bool polygon_ids = true;     // primitive ids count quads and polygons, otherwise the triangles of them
     uint32_t storage_range = 0;  // bytes of a storage buffer when graphics stages read them, too
-    bool raw_images = false;     // images of shaders are raw buffers (eu::ImageAccess::bytes)
+    uint32_t raw_images = 0;     // images of shaders are raw buffers aligned to this (eu::ImageAccess::bytes), 0: typed
     bool gfx_stores = false;     // graphics stages write storage buffers, read and write images
     bool sample_shading = false; // eu::CgOptions::per_sample and what else programs take from single samples
     bool bptc = false;           // BC6H and BC7 textures
@@ -44,6 +44,8 @@ struct HwCaps {
     bool stencil_views = false;  // textures read the stencil of packed depth formats (Texture::stencil)
     bool empty_samples = false;  // multisampled draws without targets (State::empty_samples)
     bool gs_streams = false;     // geometry programs write stream output, vertices are URB entries of their own
+    bool tessellation = false;
+    uint32_t max_store = 16384;  // bytes of an ordered write with store commands, a draw copies more than that faster
 };
 const HwCaps& hw_caps(const Device& d); // of each driver
 
@@ -160,6 +162,10 @@ struct StageBind {
     uint32_t driver[eu::kCsSizes + eu::kMaxBufs / 4][4] = {};
 };
 
+struct TessBind {
+    StageBind tcs, tes;
+};
+
 // Draws counting what passes them: samples, primitives after the last vertex stage, primitives streamed out
 enum CountKind : uint32_t { kCountSamples, kCountGenerated, kCountWritten, kCountKinds };
 
@@ -169,6 +175,12 @@ struct DrawSetup {
     const struct HwShader* fs = nullptr;
     const struct HwShader* gs = nullptr;  // optional
     gpu::shader::GsPrim gs_in = gpu::shader::GsPrim::kPoints, gs_out = gpu::shader::GsPrim::kPoints;
+    const struct HwShader *tcs = nullptr, *tes = nullptr; // both or none
+    gpu::shader::Domain domain = gpu::shader::Domain::kTriangles; // of tes, with the next two
+    gpu::shader::Spacing spacing = gpu::shader::Spacing::kEqual;
+    bool ccw = false, point_mode = false;
+    uint32_t patch_vertices = 0;          // of input patches
+    const struct HwShader* last() const { return gs ? gs : tes ? tes : vs; } // feeds stream output, the clipper and fs
     HwSurf rt[gpu::pipe::kMaxTargets];
     bool rt_alpha_one[gpu::pipe::kMaxTargets] = {}; // format without alpha: destination alpha reads 1
     uint32_t nrt = 0;
@@ -184,6 +196,7 @@ struct DrawSetup {
     gpu::pipe::Multisample ms;
     StageBind stage[gpu::pipe::kGfxStages];
     const StageBind* gs_stage = nullptr;  // with gs
+    const TessBind* tess_stage = nullptr; // with tcs and tes
     HwVb vb[gpu::pipe::kMaxVertexBuffers];
     HwElem elem[gpu::pipe::kMaxAttribs];  // by VS input location
     bool elem_valid[gpu::pipe::kMaxAttribs] = {};
@@ -258,11 +271,12 @@ struct Shadow {
 
 // Entry sizes the URB is divided by, in rows of 512 bits or 4 VUE slots, the same for all draws of a batch
 struct UrbRows {
-    uint32_t vs = 8, gs = 0; // gs 0: without a geometry shader
-    bool holds(const UrbRows& r) const { return vs >= r.vs && gs >= r.gs; }
+    uint32_t vs = 8, hs = 0, ds = 0, gs = 0; // 0: without the stage
+    bool holds(const UrbRows& r) const { return vs >= r.vs && hs >= r.hs && ds >= r.ds && gs >= r.gs; }
 };
-inline constexpr uint32_t kMaxGsRows = 512;
-enum ScratchStage : uint32_t { kScratchVs, kScratchFs, kScratchGs, kScratchCs, kScratchShared, kScratchStages }; // kScratchShared: Gfx6
+inline constexpr uint32_t kMaxGsRows = 512; // of geometry and control shaders
+// kScratchShared: Gfx6
+enum ScratchStage : uint32_t { kScratchVs, kScratchFs, kScratchGs, kScratchHs, kScratchDs, kScratchCs, kScratchShared, kScratchStages };
 inline constexpr uint32_t kCsThreads = 112 * 6; // per dual subslice (Mesa intel_device_info.c)
 
 // Consecutive draws into the same targets share a batch that is submitted when anything else needs the engine.
@@ -393,6 +407,7 @@ inline uint32_t minify(uint32_t v, uint32_t l) { return v >> l ? v >> l : 1; }
 // render_shadow.cc: Y-tiled colour / depth / stencil and Intel mip layout copies of linear gpu::pipe surfaces
 bool depth_supported(Device& d, const gpu::pipe::Surface& zs);
 uint8_t channel_select(uint8_t swizzle); // of a pipe texture, as in HwSurf::swizzle
+uint8_t channel_select(const Device& d, const gpu::pipe::Texture& t, uint32_t c); // also where its stencil is
 bool gather_surface(HwSurf& s); // Gfx7.5: changes the surface of a texture to what gather4 needs; false: nothing to change
 Mem driver_alloc(Device& d, uint64_t bytes, bool cpu_visible = false);
 bool tex_supported(Device& d, const gpu::pipe::Texture& t);
