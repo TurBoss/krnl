@@ -692,7 +692,7 @@ A reset takes all queued work of an engine, also that of other clients. Each cli
 - A command that the server only refuses loses nothing: libvk returns `VK_ERROR_UNKNOWN` for that call and the device
   lives on. What a driver cannot do has to show in the limits, features and format properties before.
 
-A driver that gives its ring or channel up (amd-gcn, nv-tesla, nv-fermi when a wait times out) calls `gpu_reset` with
+A driver that gives its ring or channel up (amd-gcn, intel-gen6, nv-tesla, nv-fermi when a wait times out) calls `gpu_reset` with
 `ok` false and sets `FbDev::hw_lost` until it has a new ring. The device is lost, with no new error code:
 
 - The server answers `kErrReset` to pipe objects, shaders, draws, clears, copies, compute and the old 3D commands, also for
@@ -702,6 +702,8 @@ A driver that gives its ring or channel up (amd-gcn, nv-tesla, nv-fermi when a w
 - `kResetStatus` reports `kResetGpuDown` to every client. Freeing shaders, queries and buffers, `kResetStatus` and query
   results go on; queries and fences end with `kPipeQueryLost` at once, also with `kPipeQueryWait`, so no client waits
   forever. What is freed stays taken until there is a new ring, since the GPU may still use it.
+- Reads of buffers in a layout of the driver fail, also when the loss comes during the read: a driver's `color_read` and
+  `color_cpu_begin` with `keep` return false then (`ColorView`, `color_test.cc`).
 - The display is not the 3D engine: modesets, the console, dumb buffers and 2D commands go on with the CPU.
 - When the driver has a new ring it clears `hw_lost`. Opens from before stay refused and down (`DrmClientCtx::epoch`),
   clients make new ones (a new VkDevice, a new GL context); the server releases what it held.

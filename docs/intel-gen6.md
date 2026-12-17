@@ -83,7 +83,16 @@ Bridge can do after Intel's manual, with the state of the driver, is in [intel-g
   the request that hung and the last one that was lost; see "GPU resets" in `gpu-3d-interface.md`.
 - The kernel ends a call to the server after 5 s. libGL and libvk poll a fence before they read pixels, textures, buffers
   or query results, so longer draws are fine.
-- After a reset the ring runs before the setup commands of the engine go in, then drawing goes on (`rcs: restarted`).
+- After a reset the ring runs before the setup commands of the engine go in, then drawing goes on (`rcs: restarted`). The
+  engine counts as back when a fence behind the setup is answered within 100 ms.
+- Otherwise the device is lost (`rcs: disabled`, `FbDev::hw_lost`): fences are not passed, queries are lost, pixels are not
+  read, the CPU may still write the screen. `rest_hook` resets the lost engine again after 1 s, 2 s, 4 s and so on, 8 times,
+  and ends the state when all engines answer (`gt: the engines answer again`). It needs a pause of 50 ms without requests.
+  - A reset during the copy for a read ends the fence, not the copy, so the read fails instead of returning old pixels.
+  - `gpu/drivers/intel-gen6/test/run_lost.sh` runs the driver on a model of the engines: resets that work, that do not end, after
+    which the ring answers nothing, and that never work, for both engines and chips.
+  - Surface Pro 3, a test build that took the first two resets of the render engine as failed: the client got errors,
+    the third reset brought the engine back, then gltest and glsuite passed. Sandy Bridge ran only the host test.
 - The GT clock is RP0 from a submission until gpu-srv had no request for 50 ms and both engines are done, then RPn.
 - Then the GT may sleep (RC6). The first access to a GT register takes forcewake (`Device::wake`), `rest_hook` releases
   it. No state of the pipeline is kept, so the next command is preceded by the setup of the engine again.

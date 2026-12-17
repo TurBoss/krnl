@@ -83,7 +83,7 @@ bool gpu_idle(Device& d) {
     bool ok = true;
     if (d.bcs && d.bcs->ok) ok &= engine_idle(*d.bcs);
     if (d.rcs && d.rcs->ok) ok &= render_idle(d);
-    return ok;
+    return ok && !fbdev(d).hw_lost;
 }
 
 bool render_idle(Device& d) { return (!d.r3d || draws_submit(d)) && engine_idle(*d.rcs); }
@@ -252,7 +252,7 @@ void fence_hook(Device& d) {
     b.hw_fence_passed = [](FbDev* self, uint64_t token) {
         Device& dv = dev(self);
         return (!dv.rcs || engine_poll(*dv.rcs, static_cast<uint32_t>(token))) &&
-               (!dv.bcs || engine_poll(*dv.bcs, static_cast<uint32_t>(token >> 32)));
+               (!dv.bcs || engine_poll(*dv.bcs, static_cast<uint32_t>(token >> 32))) && !self->hw_lost; // may still use memory then
     };
 }
 
