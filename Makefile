@@ -1016,18 +1016,21 @@ I2C_SRV_OBJS := \
 	$(USER_DIR)/i2c_i801.o \
 	$(USER_DIR)/i2c_piix4.o \
 	$(USER_DIR)/i2c_probe.o \
+	$(USER_DIR)/i2c_ec_smbus.o \
+	$(USER_DIR)/i2c_acpi_ec.o \
+	$(USER_DIR)/acpi_client_client.o \
 	$(USER_DIR)/i2c_chips.o \
 	$(USER_DIR)/i2c_spd.o
-I2C_BUS_HDRS := i2c/busses/busses.h i2c/busses/smbus_host.h i2c/busses/match.h i2c/busses/i801_ids.h \
+I2C_BUS_HDRS := i2c/busses/busses.h i2c/busses/smbus_host.h i2c/busses/ec_smbus.h i2c/busses/match.h i2c/busses/i801_ids.h \
 	i2c/busses/piix4_ids.h gpu/core/vec.h user/common/vec.h
 
 $(USER_DIR)/i2c_%.o: i2c/core/%.cc $(I2C_CORE_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ii2c -c $< -o $@
 
-$(USER_DIR)/i2c_%.o: i2c/busses/%.cc $(I2C_CORE_HDRS) $(I2C_BUS_HDRS)
+$(USER_DIR)/i2c_%.o: i2c/busses/%.cc $(I2C_CORE_HDRS) $(I2C_BUS_HDRS) $(wildcard acpi/client/*.h)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Ii2c -c $< -o $@
+	$(CXX) $(USER_CXXFLAGS) -Ii2c -I. -c $< -o $@
 
 $(USER_DIR)/i2c_%.o: i2c/sensors/%.cc i2c/sensors/sensors.h gpu/core/vec.h user/common/vec.h i2c/sensors/jc42_ids.h hwmon/core/hwmon.h $(I2C_CORE_HDRS)
 	@mkdir -p $(dir $@)
