@@ -1373,6 +1373,177 @@ void stencil_updates() {
     glDeleteFramebuffers(2, f), glDeleteTextures(2, t), glDeleteProgram(show), glDeleteProgram(show_ms), glDeleteProgram(flat);
 }
 
+// ---- Depth and stencil beyond one surface of a copy ----
+
+// Textures of depth and stencil v / 256 and v, with samples or layers (never both)
+struct WideZs {
+    WideZs(GLint width, GLint height, GLint layers, GLint count) : w(width), h(height), samples(count), target(count ? GL_TEXTURE_2D_MULTISAMPLE : GL_TEXTURE_2D_ARRAY) {
+        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &old);
+        glGenTextures(3, t), glGenFramebuffers(2, f);
+        ok = w <= limit(GL_MAX_TEXTURE_SIZE) && h <= limit(GL_MAX_TEXTURE_SIZE) && layers <= limit(GL_MAX_ARRAY_TEXTURE_LAYERS) && samples <= limit(GL_MAX_DEPTH_TEXTURE_SAMPLES);
+        const char* const what = ok ? "memory for " : "";
+        for (GLint i = 0; i < 2 && ok; ++i) {
+            glBindTexture(target, t[i]);
+            if (samples) glTexImage2DMultisample(target, samples, GL_DEPTH24_STENCIL8, w, h, GL_TRUE);
+            else glTexStorage3D(target, 1, GL_DEPTH24_STENCIL8, w, h, i ? 1 : layers), nearest(target);
+            ok = alloc();
+        }
+        if (samples && ok) glBindTexture(GL_TEXTURE_2D, t[2]), glTexStorage2D(GL_TEXTURE_2D, 1, GL_DEPTH24_STENCIL8, w, h), ok = alloc();
+        if (ok) ok = (px = static_cast<GLuint*>(malloc(size() * 4))) != nullptr;
+        if (!ok) {
+            snprintf(g_lacks, sizeof g_lacks, "%s%d x %d with %d %s", what, w, h, samples ? samples : layers, samples ? "samples" : "layers");
+            return;
+        }
+        if (samples) glBindTexture(target, t[0]), glGetTexLevelParameteriv(target, 0, GL_TEXTURE_SAMPLES, &samples); // can be more
+        flat = pipeline(nullptr, "out vec4 o; void main() { o = vec4(1); }");
+        static const char* const kShow[2][2] = {
+            {"uniform sampler2DArray t; uniform ivec3 at; out vec4 o; void main() { o = vec4(texelFetch(t, ivec3(ivec2(gl_FragCoord.xy) + at.xy, at.z), 0).x, 0, 0, 1); }",
+             "uniform usampler2DArray t; uniform ivec3 at; out vec4 o; void main() { o = vec4(float(texelFetch(t, ivec3(ivec2(gl_FragCoord.xy) + at.xy, at.z), 0).x) / 256.0, 0, 0, 1); }"},
+            {"uniform sampler2DMS t; uniform ivec3 at; out vec4 o; void main() { o = vec4(texelFetch(t, ivec2(gl_FragCoord.xy) + at.xy, at.z).x, 0, 0, 1); }",
+             "uniform usampler2DMS t; uniform ivec3 at; out vec4 o; void main() { o = vec4(float(texelFetch(t, ivec2(gl_FragCoord.xy) + at.xy, at.z).x) / 256.0, 0, 0, 1); }"}};
+        for (int i = 0; i < 2; ++i) show[i] = !i || has("GL_ARB_stencil_texturing") ? pipeline(nullptr, kShow[samples > 0][i]) : 0;
+        for (GLuint i : f) glBindFramebuffer(GL_FRAMEBUFFER, i), glDrawBuffer(GL_NONE), glReadBuffer(GL_NONE);
+    }
+    ~WideZs() {
+        free(px);
+        glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(old)), glViewport(0, 0, kN, kN), glClearStencil(0), glClearDepth(1);
+        glDeleteFramebuffers(2, f), glDeleteTextures(3, t), glDeleteProgram(flat), glDeleteProgram(show[0]), glDeleteProgram(show[1]);
+    }
+    WideZs(const WideZs&) = delete;
+    WideZs& operator=(const WideZs&) = delete;
+
+    size_t size() const { return static_cast<size_t>(w) * static_cast<size_t>(h); }
+    static bool alloc() {
+        const GLenum e = glGetError();
+        if (e && e != GL_OUT_OF_MEMORY) printf("  allocation: error %x\n", e), g_ok = false;
+        return !e;
+    }
+    // Draws go to texture d, reads come from texture s
+    void bind(GLint d, GLint dk, GLint s, GLint sk) {
+        for (int i = 0; i < 2; ++i) {
+            const GLenum which = i ? GL_READ_FRAMEBUFFER : GL_DRAW_FRAMEBUFFER;
+            glBindFramebuffer(which, f[i]);
+            if (samples) glFramebufferTexture2D(which, GL_DEPTH_STENCIL_ATTACHMENT, (i ? s : d) == 2 ? GL_TEXTURE_2D : target, t[i ? s : d], 0);
+            else glFramebufferTextureLayer(which, GL_DEPTH_STENCIL_ATTACHMENT, t[i ? s : d], 0, i ? sk : dk);
+            that(glCheckFramebufferStatus(which) == GL_FRAMEBUFFER_COMPLETE, "framebuffer incomplete");
+        }
+    }
+    void fill(GLint x, GLint y, GLint width, GLint height, GLint v, bool draws) {
+        glEnable(GL_SCISSOR_TEST), glScissor(x, y, width, height);
+        if (draws) {
+            glEnable(GL_DEPTH_TEST), glDepthFunc(GL_ALWAYS), glDepthRange(v / 256.0, v / 256.0), glUseProgram(flat), glViewport(0, 0, w, h);
+            glEnable(GL_STENCIL_TEST), glStencilFunc(GL_ALWAYS, v, 255), glStencilOp(GL_REPLACE, GL_REPLACE, GL_REPLACE), draw();
+            glDisable(GL_STENCIL_TEST), glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP), glDisable(GL_DEPTH_TEST), glDepthFunc(GL_LESS), glDepthRange(0, 1);
+        } else {
+            glClearDepth(v / 256.0), glClearStencil(v), glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+        }
+        glDisable(GL_SCISSOR_TEST);
+    }
+    void blit(GLint x0, GLint y0, GLint x1, GLint y1, bool turned = false) {
+        const GLint dx0 = turned ? w - x0 : x0, dy0 = turned ? h - y0 : y0, dx1 = turned ? w - x1 : x1, dy1 = turned ? h - y1 : y1;
+        for (int i = 0; i < 2; ++i) // one after the other, so that whole texels are not copied
+            glBlitFramebuffer(x0, y0, x1, y1, dx0, dy0, dx1, dy1, static_cast<GLbitfield>(i ? GL_DEPTH_BUFFER_BIT : GL_STENCIL_BUFFER_BIT), GL_NEAREST);
+    }
+    // The whole read framebuffer, want(x, y)
+    template <class F> void holds(const char* what, GLint k, F&& want) {
+        int bad = 0;
+        glReadPixels(0, 0, w, h, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, px);
+        for (GLint y = 0; y < h; ++y)
+            for (GLint x = 0; x < w; ++x) {
+                const GLuint p = px[static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)], v = static_cast<GLuint>(want(x, y));
+                if (((p & 255) != v || (p >> 8) + 2 - (v << 16) > 4) && ++bad <= 4) printf("  %s, layer %d: pixel %d, %d: depth %x, stencil %u, not %u\n", what, k, x, y, p >> 8, p & 255, v);
+            }
+        if (bad) printf("  %s, layer %d: %d pixels differ\n", what, k, bad), g_ok = false;
+    }
+    // Layer or sample k of texture i as shaders see it, at both ends and in the middle
+    template <class F> void looks(const char* what, GLint i, GLint k, F&& want) {
+        glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(old)), glBindTexture(target, t[i]);
+        const GLint nx = w < kN ? w : kN, ny = h < kN ? h : kN;
+        glViewport(0, 0, nx, ny);
+        for (int a = 0; a < 2; ++a) {
+            if (!show[a]) continue;
+            glTexParameteri(target, GL_DEPTH_STENCIL_TEXTURE_MODE, a ? GL_STENCIL_INDEX : GL_DEPTH_COMPONENT), glUseProgram(show[a]);
+            for (GLint e = 0; e < 3 && g_ok; ++e) {
+                const GLint x0 = (w - nx) * e / 2, y0 = (h - ny) * e / 2;
+                glUniform3i(glGetUniformLocation(show[a], "at"), x0, y0, k), clear(), draw(), read();
+                for (GLint y = 0; y < ny; ++y)
+                    for (GLint x = 0; x < nx && g_ok; ++x) expect(x, y, static_cast<float>(want(x0 + x, y0 + y)) / 256, 0, 0, 1e-4f);
+                if (!g_ok) printf("  %s: %s at %d, %d, layer or sample %d\n", what, a ? "stencil" : "depth", x0, y0, k);
+            }
+        }
+    }
+
+    GLint  w, h, samples, old = 0;
+    GLenum target;
+    GLuint t[3] = {}, f[2] = {}, flat = 0, show[2] = {}, *px = nullptr;
+    bool   ok = false;
+};
+
+// The texels of all samples, side by side, are 16400 wide
+void wide_samples(GLint w, GLint samples) {
+    constexpr GLint kH = 64, kStrip = 64; // one begins at the limit
+    WideZs z(w, kH, 1, samples);
+    if (!z.ok) return;
+    const GLint x1 = w / 2 - 10, x2 = w - 20;
+    z.bind(0, 0, 0, 0);
+    for (GLint x = 0; x < w; x += kStrip) z.fill(x, 0, kStrip, kH, 1 + x / kStrip, false);
+    z.fill(x1, kH / 2, w - x1, 9, 150, true), z.fill(x2, 3, w - x2, 9, 151, true);
+    auto drawn = [&](GLint x, GLint y) { return x >= x1 && y >= kH / 2 && y < kH / 2 + 9 ? 150 : x >= x2 && y >= 3 && y < 12 ? 151 : 1 + x / kStrip; };
+    z.bind(2, 0, 0, 0), z.blit(0, 0, w, kH), z.bind(2, 0, 2, 0), z.holds("resolve", 0, drawn);
+
+    z.bind(0, 0, 0, 0), glEnable(GL_SAMPLE_MASK);
+    for (GLint i = 0; i < z.samples; ++i) glSampleMaski(0, 1u << i), z.fill(x1, 20, w - x1, 7, 200 + i, true);
+    glSampleMaski(0, ~0u), glDisable(GL_SAMPLE_MASK);
+    z.bind(1, 0, 0, 0), z.blit(0, 0, w, kH);
+    auto sample = [&](GLint i, GLint x, GLint y) { return x >= x1 && y >= 20 && y < 27 ? 200 + i : drawn(x, y); };
+    for (GLint i = 0; i < z.samples; ++i) z.looks("copy of samples", 1, i, [&](GLint x, GLint y) { return sample(i, x, y); });
+
+    const GLint px = w / 2 - 5, py = 5, ph = kH - 2 * py; // a part up to the last but one column
+    z.bind(0, 0, 1, 0), z.fill(0, 0, w, kH, 99, false), z.blit(px, py, w - 1, py + ph);
+    for (GLint i = 0; i < z.samples; ++i)
+        z.looks("copy of a part", 0, i, [&](GLint x, GLint y) { return x >= px && x < w - 1 && y >= py && y < py + ph ? sample(i, x, y) : 99; });
+}
+void wide_samples_4() { wide_samples(8200, 4); }
+void wide_samples_8() { wide_samples(4100, 8); }
+
+// Stencil in W tiles is copied as a surface of twice the width and half the height, with all layers below each other
+void wide_layers(GLint w, GLint h, GLint layers) {
+    const GLint kX = w > 64 ? 64 : 16, kY = 128;
+    WideZs z(w, h, layers, 0);
+    if (!z.ok) return;
+    const GLint last = layers - 1;
+    bool turned = false;
+    auto filled = [&](GLint k, GLint x, GLint y) { return 1 + (x / kX + y / kY + k * 10) % 250; };
+    auto first = [&](GLint k, GLint x, GLint y) { return k == last && x >= w / 2 && y >= h / 2 ? 251 : filled(k, x, y); };
+    auto want = [&](GLint k, GLint x, GLint y) { return turned && k == last - 1 ? first(last, w - 1 - x, h - 1 - y) : first(k, x, y); };
+    auto same_layers = [&](const char* what) {
+        for (GLint k = 0; k < layers && g_ok; ++k) {
+            auto at = [&](GLint x, GLint y) { return want(k, x, y); };
+            z.looks(what, 0, k, at), z.bind(1, 0, 0, k), z.holds(what, k, at);
+        }
+    };
+    for (GLint k = 0; k < layers; ++k)
+        if (k % 2) { // uploads and clears in turn
+            for (size_t i = 0; i < z.size(); ++i) {
+                const GLuint v = static_cast<GLuint>(filled(k, static_cast<GLint>(i) % w, static_cast<GLint>(i) / w));
+                z.px[i] = ((v << 16) - (v > 128)) << 8 | v;
+            }
+            glBindTexture(z.target, z.t[0]);
+            glTexSubImage3D(z.target, 0, 0, 0, k, w, h, 1, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, z.px);
+        } else {
+            z.bind(0, k, 1, 0);
+            for (GLint y = 0; y < h; y += kY)
+                for (GLint x = 0; x < w; x += kX) z.fill(x, y, kX, kY, filled(k, x, y), false);
+        }
+    z.bind(0, last, 1, 0), z.fill(w / 2, h / 2, w, h, 251, true);
+    same_layers("clears, uploads and a draw");
+    z.bind(1, 0, 0, last), z.blit(0, 0, w, h), z.bind(0, 0, 1, 0), z.holds("copy from the last layer", 0, [&](GLint x, GLint y) { return first(last, x, y); });
+    z.bind(0, last - 1, 1, 0), z.blit(0, 0, w, h, true), turned = true;
+    same_layers("a turned copy to the last layer but one");
+}
+void wide_stencil() { wide_layers(16384, 16, 2); }
+void tall_stencil() { wide_layers(64, 1024, 24); } // the rows count, not the width
+
 // ---- Refusal ----
 
 struct Text {
@@ -1535,6 +1706,10 @@ constexpr Test kTests[] = {
     {"depth_samples", depth_samples, {"GL_ARB_texture_multisample"}},
     {"stencil_texturing", stencil_texturing, {"GL_ARB_stencil_texturing", "GL_ARB_texture_storage"}},
     {"stencil_updates", stencil_updates, {"GL_ARB_stencil_texturing"}},
+    {"wide_samples_4", wide_samples_4, {"GL_ARB_texture_multisample", "GL_ARB_texture_storage"}},
+    {"wide_samples_8", wide_samples_8, {"GL_ARB_texture_multisample", "GL_ARB_texture_storage"}},
+    {"wide_stencil", wide_stencil, {"GL_ARB_texture_storage"}},
+    {"tall_stencil", tall_stencil, {"GL_ARB_texture_storage"}},
     {"gl43_refusal", refusal, {}},
 };
 
@@ -1556,7 +1731,7 @@ void gl43_tests(void (*check)(const char* name, bool ok), void (*skip)(const cha
             skip(t.name, missing);
             continue;
         }
-        g_ok = true, g_no_memory = false;
+        g_ok = true, g_no_memory = false, g_lacks[0] = 0;
         GLuint vao, fb, tex;
         glGenVertexArrays(1, &vao), glBindVertexArray(vao);
         glGenTextures(1, &tex), glBindTexture(GL_TEXTURE_2D, tex), glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, kN, kN, 0, GL_RGBA, GL_FLOAT, nullptr), glBindTexture(GL_TEXTURE_2D, 0);
@@ -1567,7 +1742,8 @@ void gl43_tests(void (*check)(const char* name, bool ok), void (*skip)(const cha
         glUseProgram(0), glBindFramebuffer(GL_FRAMEBUFFER, 0), glBindVertexArray(0);
         glDeleteFramebuffers(1, &fb), glDeleteTextures(1, &tex), glDeleteVertexArrays(1, &vao);
         if (g_no_memory) printf("  no memory\n");
-        check(t.name, g_ok);
+        if (g_ok && g_lacks[0]) skip(t.name, g_lacks);
+        else check(t.name, g_ok);
     }
     if (gl32) glPopAttrib(), glViewport(vp[0], vp[1], vp[2], vp[3]);
 }
