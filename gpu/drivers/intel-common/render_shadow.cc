@@ -316,10 +316,10 @@ bool tex_supported(Device& d, const P::Texture& t) {
 bool zs_target(Device& d, const P::Surface& zs, ShadowKind kind, bool write, bool discard, HwSurf& out) {
     Render& r = *d.r3d;
     Aspect a;
-    if (zs.samples > 1) return ms_target(d, zs, kind, out);
-    if (is_native(zs))
-        return (kind != ShadowKind::kDepth || hiz_access(d, native_texture(zs), zs.level, 1, zs.layer, zs.layers, write, discard)) &&
-               native_surface(d, zs, kind, out);
+    const bool ms = zs.samples > 1;
+    if (ms || is_native(zs))
+        return (kind != ShadowKind::kDepth || hiz_access(d, native_texture(zs), ms ? 0 : zs.level, 1, zs.layer, zs.layers, write, discard)) &&
+               (ms ? ms_target(d, zs, kind, out) : native_surface(d, zs, kind, out));
     if (!target_aspect(d, zs.fmt, kind, a)) return false;
     if (hw_caps(d).zs_combined) kind = ShadowKind::kDepth;
     Shadow* s = find(d, zs.mem.vram, kind);
@@ -401,6 +401,23 @@ bool depth_clear(Device& d, const P::Surface& zs, const P::Rect& r, bool depth, 
     const bool full = !r.x && !r.y && r.w >= zs.width && r.h >= zs.height;
     HwSurf t;
     bool sten = smask && has_stencil(zs);
+    const bool own = is_native(zs) || zs.samples > 1;
+    if (sten && own) stencil_wrote(d, zs.mem);
+    if (depth && full && own) {
+        const bool both = sten && smask == 0xff;
+        if (hiz_clear(d, zs, z, both ? &sval : nullptr)) depth = false, sten = sten && !both;
+    }
+    // A part of the image is drawn, so that the hierarchical depth stays current
+    if (depth && own && hiz_draw(d, zs, t) && t.hiz.bound()) {
+        HwSurf st;
+        if (sten && !zs_target(d, zs, ShadowKind::kStencil, true, false, st)) return false;
+        hiz_wrote(d, zs); // before the draws: a later layer may fail
+        for (uint32_t l = 0; l < zs.layers; ++l) {
+            const HwSurf tl = layer_of(t, l), sl = sten ? layer_of(st, l) : HwSurf{};
+            if (!rect_clear_zs(d, &tl, z, sten ? &sl : nullptr, smask, sval, r)) return false;
+        }
+        return true;
+    }
     if (zs.samples > 1) {
         HwSurf st;
         if ((depth && !zs_target(d, zs, ShadowKind::kDepth, true, full, t)) ||
@@ -411,20 +428,6 @@ bool depth_clear(Device& d, const P::Surface& zs, const P::Rect& r, bool depth, 
             if (!rect_clear_zs(d, depth ? &tl : nullptr, z, sten ? &sl : nullptr, smask, sval, r)) return false;
         }
         return true;
-    }
-    if (depth && full && is_native(zs)) {
-        const bool both = sten && smask == 0xff;
-        if (hiz_clear(d, zs, z, both ? &sval : nullptr)) depth = false, sten = sten && !both;
-    }
-    // A part of the image is drawn, so that the hierarchical depth stays current
-    if (depth && is_native(zs) && native_surface(d, zs, ShadowKind::kDepth, t) && hiz_draw(d, zs, t) && t.hiz.bound()) {
-        HwSurf st;
-        if (sten && !zs_target(d, zs, ShadowKind::kStencil, true, false, st)) return false;
-        for (uint32_t l = 0; l < zs.layers; ++l) {
-            const HwSurf tl = layer_of(t, l), sl = sten ? layer_of(st, l) : HwSurf{};
-            if (!rect_clear_zs(d, &tl, z, sten ? &sl : nullptr, smask, sval, r)) return false;
-        }
-        return hiz_wrote(d, zs), true;
     }
     if (depth) {
         Aspect a;
@@ -479,6 +482,23 @@ static bool stencil_view(const Device& d, const P::Texture& t, HwSurf& out) {
     return true;
 }
 
+// The stencil of t from its copy for the sampler
+static bool r8_surface(Device& d, const P::Texture& t, HwSurf& out) {
+    const bool ms = t.samples > 1;
+    Shadow* s = find(d, t.mem.vram, ShadowKind::kTexture);
+    if (s && (s->fmt != t.fmt || s->width != t.width || s->height != t.height || s->depth != t.depth || s->levels != t.levels || s->dim != t.samples))
+        drop(d, s), s = nullptr;
+    if (!s) {
+        const uint64_t bytes = ms ? ms_r8_bytes(d, t) : native_r8_bytes(d, t);
+        if (!bytes || !(s = create(d, t.mem, bytes))) return no(d, "stencil view memory");
+        s->fmt = t.fmt, s->width = t.width, s->height = t.height, s->depth = t.depth, s->levels = t.levels, s->dim = t.samples;
+    }
+    s->last_use = d.r3d->serial;
+    if (!s->shadow_valid && !(ms ? ms_r8_copy(d, t, s->mem.gtt) : native_r8_copy(d, t, s->mem.gtt))) return no(d, "stencil view copy");
+    s->shadow_valid = true;
+    return ms ? ms_r8_surface(d, t, s->mem.gtt, out) : native_r8_surface(d, t, s->mem.gtt, out);
+}
+
 bool tex_surface(Device& d, const P::Texture& t, HwSurf& out) {
     Render& r = *d.r3d;
     if (!tex_supported(d, t)) return false;
@@ -504,10 +524,14 @@ bool tex_surface(Device& d, const P::Texture& t, HwSurf& out) {
     case abi::PipeTexTarget::kCubeArray: out.type = kSurftypeCube; break;
     default: out.type = kSurftype2D; break;
     }
-    if (t.samples > 1) return out.depth = P::view_layers(t), out.layer = t.first_layer, ms_tex_surface(d, t, out);
+    const bool copy = kStencilW && t.stencil && stencil_apart(d, t);
+    if (t.samples > 1)
+        return out.depth = P::view_layers(t), out.layer = t.first_layer, copy ? r8_surface(d, t, out) :
+               (t.stencil || hiz_access(d, t, 0, 1, t.first_layer, out.depth, false, false)) && ms_tex_surface(d, t, out);
     const bool is3d = t.target == abi::PipeTexTarget::k3D;
     out.depth = P::view_layers(t) ? P::view_layers(t) : 1;
     out.layer = is3d ? 0 : t.first_layer;
+    if (copy) return r8_surface(d, t, out);
     if (is_native(t))
         return (t.stencil || hiz_access(d, t, out.min_lod, out.levels, t.first_layer, out.depth, false, false)) && native_tex_surface(d, t, out);
     const uint32_t dim = is3d ? 3 : is_1d(t) ? 1 : 2; // views of one texture share its shadow
@@ -546,6 +570,10 @@ bool tex_surface(Device& d, const P::Texture& t, HwSurf& out) {
 void shadows_gpu_wrote(Device& d, const P::Mem& m) {
     for (Shadow* s : d.r3d->shadows)
         if (s->src_valid && overlaps(s->src, m)) s->shadow_valid = false;
+}
+
+void stencil_wrote(Device& d, const P::Mem& m) {
+    if (kStencilW && !hw_caps(d).zs_combined) shadows_gpu_wrote(d, m);
 }
 
 void shadows_free(Device& d, const P::Mem& m) {

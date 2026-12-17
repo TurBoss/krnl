@@ -644,6 +644,7 @@ struct Ctx {
     void prim_setup(const Tri& t);
     void interp(shader::Op op, uint32_t input, const ip::Reg* at, ip::Reg* dst) const;
     void quad(const Tri& t, const Setup& s, int32_t qx, int32_t qy, uint32_t cov, VF b1, VF b2);
+    uint32_t depth_stencil(const float* z, int32_t qx, int32_t qy, uint32_t mask, bool front) const;
     void flush(const Tri& t, const Setup& s);
     void output(const Tri& t, uint32_t g, uint32_t mask);
 };
@@ -1991,6 +1992,16 @@ float point_coverage(const Tri& t, int32_t x, int32_t y) {
     return fm::clamp(t.psize * 0.5f - fm::sqrt(dx * dx + dy * dy), 0.0f, 1.0f);
 }
 
+// Depth is clamped for the test and the buffer only, gl_FragCoord.z is not (GL 4.6 section 17.3.6)
+uint32_t Ctx::depth_stencil(const float* z, int32_t qx, int32_t qy, uint32_t mask, bool front) const {
+    alignas(16) float in[4];
+    VF v;
+    __builtin_memcpy(&v, z, 16);
+    v = vclamp(v, splat(views[cur_view].zlo), splat(views[cur_view].zhi));
+    __builtin_memcpy(in, &v, 16);
+    return ds.quad(ds, ds.at(qx, qy), ds.pitch, in, mask, front);
+}
+
 // Coverage and the early tests of a quad
 void Ctx::quad(const Tri& t, const Setup& s, int32_t qx, int32_t qy, uint32_t cov, VF b1, VF b2) {
     // Stipples (GL 2.1 sections 3.4.2, 3.5.6): the line counter counts fragments along the major axis
@@ -2017,10 +2028,10 @@ void Ctx::quad(const Tri& t, const Setup& s, int32_t qx, int32_t qy, uint32_t co
     if (!cov) return;
     const uint32_t g = frags.n;
     float* const z = frags.z[g];
-    const VF zv = vclamp(s.z0 + b1 * s.dz1 + b2 * s.dz2, splat(views[cur_view].zlo), splat(views[cur_view].zhi));
+    const VF zv = s.z0 + b1 * s.dz1 + b2 * s.dz2;
     __builtin_memcpy(z, &zv, 16);
     uint32_t mask = cov;
-    if (early && !(mask = ds.quad(ds, ds.at(qx, qy), ds.pitch, z, mask, t.front))) return;
+    if (early && !(mask = depth_stencil(z, qx, qy, mask, t.front))) return;
     if (samples && (count_early || !fsp)) *samples += static_cast<uint32_t>(__builtin_popcount(mask));
     if (!fsp) return;
     __builtin_memcpy(frags.b1[g], &b1, 16), __builtin_memcpy(frags.b2[g], &b2, 16);
@@ -2099,9 +2110,9 @@ void Ctx::output(const Tri& t, uint32_t g, uint32_t mask) {
     if (!mask) return;
     if (depth_out != kNone) {
         const ip::Reg& d = fs_out(depth_out, g);
-        for (uint32_t l = 0; l < 4; ++l) z[l] = fm::clamp(f(d.v[0][l]), 0.0f, 1.0f);
+        for (uint32_t l = 0; l < 4; ++l) z[l] = f(d.v[0][l]);
     }
-    if (ds_on && !early && !(mask = ds.quad(ds, ds.at(qx, qy), ds.pitch, z, mask, t.front))) return;
+    if (ds_on && !early && !(mask = depth_stencil(z, qx, qy, mask, t.front))) return;
     if (samples && !count_early) *samples += static_cast<uint32_t>(__builtin_popcount(mask));
     // Antialiased lines and points multiply the fragment alpha by the coverage, once per colour output
     if (t.aa)

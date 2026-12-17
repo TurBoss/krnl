@@ -381,8 +381,10 @@ levels, layers and 3D (583311 checks).
   (`native_source()`). The PRM allows those for tiled surfaces, in steps of 4 and 2 texels.
 - Images stay raw buffers for all formats. The program calculates the byte in the Y tiles (`Isel::y_tiled()`) from the place of
   the level and the distance of its layers, which are pushed for each image.
-- Not yet: textures that sample the stencil (`HwCaps::stencil_views`). W tiles need a copy in Y tiles for that, and a mark when
-  the stencil was written since.
+- The sampler reads no W tiles. A texture that samples the stencil (`HwCaps::stencil_views`, `GL_ARB_stencil_texturing`) gets a
+  copy of it as R8_UINT in Y tiles (`r8_surface()`), a shadow made at the first use. Everything that writes stencil marks it as
+  stale (`stencil_wrote()`), then the next use copies all levels and layers again. With samples it keeps their interleaving
+  (`MSFMT_DEPTH_STENCIL`), which the PRM allows for `ld2dms`.
 
 Surface Pro 3, the same tree (20565f1b), kernel and clients, with and without `native_layout`. Quake as in "Quake on the Surface",
 modes as the game reports them, three runs each; `glbench raster` at 2160x1440 with a texture of 4096x4096:
@@ -405,7 +407,7 @@ pass, all without failures.
 
 ### Hierarchical depth
 
-Depth buffers of one sample have a hierarchical buffer behind depth and stencil (`hiz_size()`, `hiz_place()`, `emit_hiz75()`).
+Depth buffers have a hierarchical buffer behind depth and stencil (`hiz_size()`, `hiz_place()`, `emit_hiz75()`).
 `render_hiz.cc` in intel-common knows which levels and layers are current; `set hiz 0` in `/dev/fb0/ctl` turns it off.
 
 - It has 16 bytes for 8x4 pixels in Y tiles. The hardware derives the place of layers from the depth buffer, with an alignment
@@ -415,7 +417,9 @@ Depth buffers of one sample have a hierarchical buffer behind depth and stencil 
 - Depth flush and depth stall are `PIPE_CONTROL`s of their own.
 - A clear of a part of the buffer is a draw. Written as colour it needed a resolve and an ambiguate of the whole buffer, and
   Quake, which clears 640x480 of 2160x1440, went from 577 to 513 fps.
-- Not yet: multisampled depth, and the fast clear of aligned parts.
+- With 4 or 8 samples a block has 8x4 samples, so sizes count the samples of each axis, and rectangles are aligned to 4x2 or 2x2
+  pixels (PRM, "Depth Buffer Clear"). The host test compares them with `isl` as well.
+- Not yet: the fast clear of aligned parts.
 
 Surface Pro 3, one build, `set hiz 0` and 1; Quake X-tiled, modes as the game reports them, `glbench raster` at 2160x1440:
 
@@ -428,8 +432,9 @@ Surface Pro 3, one build, `set hiz 0` and 1; Quake X-tiled, modes as the game re
 | 16 layers, front to back | 837 us | 152 us |
 | 16 layers, back to front | 2418 us | 1038 us |
 | frame: clear, 16 layers, swap | 43.6 ms | 15.0 ms |
+| 4 samples, 16 layers | 10534 us | 4464 us |
 
-`glsuite` (with `depth_clears`) 149 pass, `vksuite` 2715 checks, `2dsuite` 2203 pass, all without failures.
+`glsuite` `depth_clears` and `depth_samples` compare clears, draws, blits and reads in random order with a model.
 
 ## Native layouts (design)
 
@@ -684,6 +689,9 @@ without depth test 1.16 ms, blended ones 0.08 ms, models 0.04 ms.
 
 - A flip waits for the GPU. Without that the GPU is idle for 0.7 instead of 6.8 % of the time, but the rate only goes from 138.4 to
   139.4 fps, most likely as the power limit then lowers its clock. At 640x480 it goes from 526 to 557 fps.
+- No fast colour clears. The surface state of Haswell has one bit per channel for the clear value, so 0 or 1, and Quake clears to
+  0.5. They also need a whole tiled surface of 32 bits per pixel or more without mip levels and layers, and a resolve before the
+  surface is sampled, shown or read. What a program that clears to black would gain is not measured. MCS for samples is another matter.
 - gpu-srv polls the fence for 90 % of a CPU. Sleeping until the interrupt of the fence saves 1.6 W and is slower: 114.9 instead of
   139.4 fps, 132.5 with `clock_floor`. A CPU that sleeps slows the ring between the GPU and the memory.
 
