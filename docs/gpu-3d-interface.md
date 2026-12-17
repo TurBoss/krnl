@@ -416,6 +416,15 @@ A reset takes all queued work of an engine, also that of other clients. Each cli
 - GL_KHR_robustness: after `glContextRobustness(access, GL_TRUE)` a new context reports its losses with
   `glGetGraphicsResetStatus()`. From a reported reset on it is lost: commands raise GL_CONTEXT_LOST. libGL looks for
   resets in this query only.
+- Work that makes progress without end is stopped, too: on Intel one request has 10 s (`intel-common/hang.h`).
+  Until then the server may wait and answer nobody. The kernel ends a request after 5 s (`kErrTimedOut`), so a program beside it
+  can lose a frame with an error before the reset comes: in GL `GL_INVALID_OPERATION`, and glgears ends.
+- After three guilty resets (`kMaxGuilty`) the server refuses all commands of that process with `kErrReset` and reports
+  `kResetGpuDown` to it: a new Vulkan device fails with `VK_ERROR_DEVICE_LOST`, a GL context with reset notification is lost.
+  Closing the device does not help, the count stays until the process ends. Requests shared by several clients count for none.
+- Known limit: a child process starts at 0, and work of a process that has ended or closed the device before the reset is not
+  counted. A program that wants to do harm can still take the GPU for 10 s at a time. GPU time would have to be shared out
+  fairly between processes; more counting does not solve it.
 - A command that the server only refuses loses nothing: libvk returns `VK_ERROR_UNKNOWN` for that call and the device
   lives on. What a driver cannot do has to show in the limits, features and format properties before.
 
@@ -432,7 +441,9 @@ without them returns `QueryState::kLost` for a query; its clients then see "unkn
   shaders, images, atomic counters, stores of fragment and vertex shaders, clip control and texture reads. Tests that need
   something the context lacks are reported as skipped; `gl43_refusal` checks that it is refused.
 - `gpu/core/util/test/run_tess.sh`: points and triangles of the software tessellator against Mesa's.
-- `gpu/gpu-srv/test/run_work_log.sh`: who is told what after a reset.
+- `gpu/gpu-srv/test/run_work_log.sh`: who is told what after a reset, when there is one, and who is refused.
+- `vklost` (`user/vklost/main.cc`): an endless draw on real hardware with two other processes (`vklost busy` while
+  other programs draw); `vklost long`: a draw that makes progress for hours; `vklost refused`: three resets, then the refusal.
 - `gpu/gpu-srv/test/run_fixed.sh`: server and T&L layer. Vertices against the GL 2.1 formulas in double precision,
   pictures against GLSL that does the same on the software pipe, split draws, two clients, random commands.
 - `gpu/drivers/matrox-mga/test/run_mga.sh`: registers and vertices of the Matrox driver on a model of the card, pictures

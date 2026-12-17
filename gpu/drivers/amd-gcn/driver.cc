@@ -1447,10 +1447,9 @@ void gcn_hw_status(FbDev* self, gpu::Vec<char>& out) {
     if (d->lost.where) buf[p++] = ' ', p = gcn_lost_str(d, buf, p);
     for (size_t i = 0; i < p; ++i) (void)out.push(buf[i]);
     if (d->mmio) { // MC_VM_FB_LOCATION, AGP_TOP, AGP_BOT, AGP_BASE, SYSTEM_APERTURE_LOW, _HIGH, _DEFAULT
-        for (const char* c = " upload_gpu="; *c; ++c) (void)out.push(*c);
-        (void)out.push(d->upload_gpu ? '1' : '0');
-        for (const char* c = " ring_write="; *c; ++c) (void)out.push(*c);
-        (void)out.push(d->ring_write ? '1' : '0');
+        char sw[96];
+        const size_t n = gcn_settings_str(d, sw, 0u);
+        for (size_t i = 0; i < n; ++i) (void)out.push(sw[i]);
         for (const char* c = " mc="; *c; ++c) (void)out.push(*c);
         static constexpr uintptr_t kMc[7] = {kRegMcVmFbLocation, kRegMcVmAgpTop, kRegMcVmAgpBot, 0x2030u,
                                              kRegMcVmSysAperLow, kRegMcVmSysAperHigh, kRegMcVmSysAperDefault};
@@ -2065,7 +2064,7 @@ void gcn_emit_static_init(GcnDev* d) {
     pm4_set_context_reg(emit, 0x28AC0u, 0u); // DB_PRELOAD_CONTROL
     pm4_set_context_reg(emit, 0x28AC8u, 0u); // DB_SRESULTS_COMPARE_STATE0
     pm4_set_context_reg(emit, 0x28ACCu, 0u); // DB_SRESULTS_COMPARE_STATE1
-    pm4_set_context_reg(emit, kCtxDbEqaa, 0u);
+    pm4_set_context_reg(emit, kCtxDbEqaa, kGcnDbEqaa);
     pm4_set_context_reg(emit, kCtxDbShaderControl, (1u << 4) | (1u << 12)); // EARLY_Z_THEN_LATE_Z | EXEC_ON_NOOP
     pm4_set_context_reg(emit, kCtxPaClVsOutCntl, 0u);
     pm4_set_context_reg(emit, 0x28820u, 0u); // PA_CL_NANINF_CNTL
@@ -2092,12 +2091,14 @@ void gcn_emit_static_init(GcnDev* d) {
     pm4_set_context_reg(emit, kCtxPaScCliprectRule, 0xFFFFu);
     pm4_set_context_reg(emit, kCtxPaScEdgerule, 0xAAAAAAAAu);
     pm4_set_context_reg(emit, kCtxPaScModeCntl0, 0u);
-    pm4_set_context_reg(emit, kCtxPaScModeCntl1, kGcnPaScModeCntl1);
+    const uint32_t mode1 = gcn_sc_mode_cntl1(gcn_tile_pipes(d), true, false);
+    pm4_set_context_reg(emit, kCtxPaScModeCntl1, mode1);
     pm4_set_context_reg(emit, kCtxPaScAaConfig, 0u);
     pm4_set_context_reg(emit, kCtxPaScAaMaskX0Y0X1Y0, 0xFFFFFFFFu);
     pm4_set_context_reg(emit, kCtxPaScAaMaskX0Y1X1Y1, 0xFFFFFFFFu);
     pm4_set_context_reg(emit, 0x28B70u, 0u); // DB_ALPHA_TO_MASK
     d->msaa = GcnMsaaRegs{};
+    d->msaa.mode1 = mode1;
 
     // SPI VS -> PS wiring (4 params: COLOR=0, SPEC=1, UV0=2, UV1=3)
     pm4_set_context_reg(emit, kCtxSpiVsOutConfig, (3u << 1)); // VS_EXPORT_COUNT = 3 (4 params)
