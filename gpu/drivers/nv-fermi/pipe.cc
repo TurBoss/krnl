@@ -1268,6 +1268,7 @@ void pipe_caps(FbDev*, abi::PipeCaps& c) {
     c.max_aniso = 16; // TSC MAX_ANISOTROPY up to 16 (make_tsc)
     c.features2 = abi::kPipeFeat2MirrorClamp; // TSC MIRROR_ONCE_CLAMP_TO_EDGE (make_tsc, Mesa nvc0)
     c.features2 |= abi::kPipeFeat2DepthBounds | abi::kPipeFeat2PipelineStats; // Mesa nvc0: depth_bounds_test, PIPELINE_STATISTICS
+    c.features2 |= abi::kPipeFeat2FineDerivatives | abi::kPipeFeat2TargetReads;
     c.samples_bits = 32; // per report; intervals sum in 64 bits
     c.point_size_gran = c.line_width_gran = fu(0.1f);
 }

@@ -179,6 +179,7 @@ private:
     bool int_texture(uint32_t unit) const;
     void cube_coord(Opnd c[3]);
     void kill(const gpu::shader::Inst& in);
+    Opnd vote(const gpu::shader::Inst& in); // the same in all channels
     Opnd payload(uint32_t grfs, bool last = false);
     void msg_mov(Opnd msg, uint32_t k, Opnd v); // value at GRF k of a payload
     void msg_header(Opnd msg, Opnd v);

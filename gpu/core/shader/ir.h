@@ -90,7 +90,9 @@ struct Dst {
     X(Emit, 0, kCtl) X(EndPrim, 0, kCtl)                                                                               \
     /* fragment shaders, s0 = an input: its value at the centroid, at sample s1.x (i32), or at the offset s1.xy (f32) */  \
     /* from the pixel centre along the axes of kFragCoord; flat inputs keep their value */                             \
-    X(InterpC, 1, kF) X(InterpS, 2, kF) X(InterpO, 2, kF)
+    X(InterpC, 1, kF) X(InterpS, 2, kF) X(InterpO, 2, kF)                                                              \
+    /* bool: s0.x is not 0 in this or another invocation that runs together with it and executes the instruction */    \
+    X(VoteAny, 1, kI)
 
 enum class Op : uint8_t {
 #define GPU_SHADER_OP_ENUM(n, s, c) k##n,
@@ -192,7 +194,8 @@ bool has_tex_offset(const Inst& i);
     kTessOuter,  /* TCS output / TES input: outer levels; a patch with one <= 0 or NaN that its domain uses is dropped */ \
     kTessInner,  /* TCS output / TES input: inner levels in .xy */                                                     \
     kTessCoord,  /* TES input: position in the domain in .xyz (u, v, and w = 1 - u - v for triangles, else 0) */       \
-    kPatchVertices /* TCS / TES input: i32 in .x, vertices of the input patch */
+    kPatchVertices, /* TCS / TES input: i32 in .x, vertices of the input patch */                                      \
+    kHelper      /* FS input: bool in .x, an invocation only for derivatives of its neighbours */
 enum class Sem : uint8_t { GPU_SHADER_SEMS };
 
 #define GPU_SHADER_INTERPS kSmooth, kFlat, kNoPerspective
