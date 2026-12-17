@@ -334,6 +334,7 @@ struct Parser {
     Type struct_spec();
     Type array_suffix(Type t);
     uint8_t check_prec(const Type& t, uint8_t prec, const Token& at);
+    uint8_t eff_prec(const Type& t, uint8_t prec) const;
 
     void external();
     uint32_t declaration(const Quals& q, const Type& t, uint8_t prec, const Token& at);
@@ -343,7 +344,7 @@ struct Parser {
     void redeclare_builtin(const Quals& q, const Type& t, const Token& name, uint32_t init);
     void check_io_type(const Quals& q, const Type& t, const Token& name);
     uint32_t switch_stmt();
-    void function(const Type& ret, const Token& name, const Quals* sub = nullptr);
+    void function(const Type& ret, const Token& name, const Quals* sub = nullptr, uint8_t prec = 0);
     void subroutine(Quals& q, const Token& at);
     bool subroutine_types(Quals& q);
     uint32_t sub_name(uint32_t name);
@@ -2559,7 +2560,16 @@ uint8_t Parser::check_prec(const Type& t, uint8_t prec, const Token& at) {
     return 0;
 }
 
-// GLSL ES 3.10 section 4.7.4
+// Precision of an ES declaration of type t, the default one without a qualifier; 0 outside ES and for other types
+uint8_t Parser::eff_prec(const Type& t, uint8_t prec) const {
+    if (prec || (!sh.es && !sh.es3) || t.base == Base::kBool || t.base == Base::kVoid || t.base == Base::kStruct) return prec;
+    const Type k = prec_type(t);
+    for (size_t i = precs.size(); i-- > 0;)
+        if (precs[i].type == k) return precs[i].prec;
+    return 0;
+}
+
+// GLSL ES 1.00 section 4.5.3, 3.10 section 4.7.4
 void Parser::default_precisions() {
     const bool fs = sh.stage == Stage::kFragment;
     if (!fs) precs.push({mk(Base::kFloat), kPrecHigh});
@@ -3069,7 +3079,7 @@ void Parser::subroutine(Quals& q, const Token& at) {
     if (!q.nsub && q.layout) error(at, "layout qualifiers do not apply to subroutine types");
     advance();
     check_prec(t, prec, at);
-    function(t, name, &q);
+    function(t, name, &q, prec);
 }
 
 // A function must match its subroutine types exactly
@@ -3153,7 +3163,7 @@ void Parser::subroutine_bodies() {
 }
 
 // sub: declared with 'subroutine', without types in front of it a subroutine type itself
-void Parser::function(const Type& ret, const Token& name, const Quals* sub) {
+void Parser::function(const Type& ret, const Token& name, const Quals* sub, uint8_t prec) {
     const bool type = sub && !sub->nsub;
     const uint32_t link_name = type ? sub_name(name.val) : name.val;
     advance(); // '('
@@ -3256,6 +3266,7 @@ void Parser::function(const Type& ret, const Token& name, const Quals* sub) {
         if (!same) continue;
         fid = f;
         if (fn.ret != ret) error(name, "function redeclared with a different return type");
+        else if (fn.ret_prec != eff_prec(ret, prec)) error(name, "function redeclared with a different return precision");
         // Parameter qualifiers including const must match the prototype (GLSL 1.10 section 6.1)
         for (uint32_t i = 0; i < fn.nparams; ++i) {
             const Symbol& a = sh.syms[sh.lists[fn.params + i]];
@@ -3273,7 +3284,7 @@ void Parser::function(const Type& ret, const Token& name, const Quals* sub) {
     if (sh.es && !builtin && !body && fid != kNone && !(sh.fns[fid].flags & kFnDefined)) error(name, "function prototype repeated");
     if (fid == kNone) {
         Function fn;
-        fn.name = link_name, fn.ret = ret, fn.line = name.line, fn.flags = type ? kFnSubType : 0;
+        fn.name = link_name, fn.ret = ret, fn.ret_prec = eff_prec(ret, prec), fn.line = name.line, fn.flags = type ? kFnSubType : 0;
         fn.params = list(params), fn.nparams = static_cast<uint32_t>(params.size());
         sh.fns.push(fn);
         fid = static_cast<uint32_t>(sh.fns.size() - 1);
@@ -3382,7 +3393,7 @@ void Parser::external() {
         const Token name = cur();
         advance();
         check_prec(t, prec, at);
-        function(t, name);
+        function(t, name, nullptr, prec);
         return;
     }
     declaration(q, t, prec, at);
@@ -3437,7 +3448,7 @@ uint32_t Parser::simple_or_decl() {
             if (sh.es || sh.version >= 120) error(at, "function prototypes are only allowed at global scope");
             const Token name = cur();
             advance();
-            function(t, name);
+            function(t, name, nullptr, prec);
             return kNone;
         }
         return declaration(q, t, prec, at);
@@ -3844,7 +3855,7 @@ static bool compile_all(Stage stage, const char* const* src, const size_t* len, 
         up.precf.push(0);
         up.push_scope();
         up.precf.back() = !(out.es && stage == Stage::kFragment);
-        if (out.es3) up.default_precisions();
+        if (out.es || out.es3) up.default_precisions();
         up.run(false);
         if (u + 1 == n) up.finish();
         failed |= up.failed;
