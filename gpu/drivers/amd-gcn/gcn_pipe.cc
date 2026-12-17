@@ -3681,7 +3681,9 @@ bool col_upload(GcnDev* d, const P::Texture& t, uint32_t level, uint32_t layer, 
     const P::PipeFmt uf = bpe == 1u ? P::PipeFmt::kR8Uint : bpe == 2u ? P::PipeFmt::kR16Uint : bpe == 4u ? P::PipeFmt::kR32Uint
                         : bpe == 8u ? P::PipeFmt::kR32G32Uint : bpe == 16u ? P::PipeFmt::kR32G32B32A32Uint : P::PipeFmt::kNone;
     GcnTexLevel cl;
-    if (!d->ring_ready || uf == P::PipeFmt::kNone || !col_chain_level(d, t, level, 0u, cl)) return true;
+    if (!d->ring_ready || !d->upload_gpu || uf == P::PipeFmt::kNone || !col_chain_level(d, t, level, 0u, cl) ||
+        !gcn_mem_gpu(d, t.mem.vram, cl.total))
+        return true;
     auto mip = [level](uint32_t v) { return v >> level ? v >> level : 1u; };
     const bool is3d = t.target == abi::PipeTexTarget::k3D;
     const uint32_t lw = mip(t.width), lh = mip(t.height), n = is3d ? mip(t.depth ? t.depth : 1u) : (t.depth ? t.depth : 1u);
