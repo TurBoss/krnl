@@ -283,8 +283,8 @@ bool blt_init(Device& d);
 bool color_2d_hook(FbDev* self, const ColorOp& op);
 bool tiles_read(Device& d, const ColorSurf& s, const gpu::pipe::Rect& r, CpuRows& out); // into d.readback
 bool tiles_rows(Device& d, const ColorSurf& s, const gpu::pipe::Rect& r, CpuRows& out);
-bool tiles_write(Device& d, const ColorSurf& s, const gpu::pipe::Rect& r);
-bool color_read_hook(FbDev* self, const ColorSurf& s, const gpu::pipe::Rect& r, uint8_t* out, uint32_t pitch);              // back from there
+bool tiles_write(Device& d, const ColorSurf& s, const gpu::pipe::Rect& r); // back from there
+bool color_read_hook(FbDev* self, const ColorSurf& s, const gpu::pipe::Rect& r, uint8_t* out, uint32_t pitch);
 
 // tiles.cc
 inline constexpr uint32_t kTileX = 512, kTileXRows = 8; // bytes wide
