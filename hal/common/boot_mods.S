@@ -349,6 +349,13 @@ g_mod_glgears_start:
     .incbin "glgears.elf"
 g_mod_glgears_end:
 
+.balign 16
+.global g_mod_bench_rt_start
+.global g_mod_bench_rt_end
+g_mod_bench_rt_start:
+    .incbin "bench_rt.elf"
+g_mod_bench_rt_end:
+
 #if defined(__x86_64__) || defined(__i386__)
 .balign 16
 .global g_mod_intel_temp_drv_start

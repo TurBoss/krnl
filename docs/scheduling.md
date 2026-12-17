@@ -88,3 +88,23 @@ permanently higher priority they would keep that process from running on one CPU
 
 Programs that poll with `kYield` gain nothing from the rules above: to the scheduler
 they are busy. They have to block to be woken.
+
+## Real-time class
+
+An explicit RT class sits above the nice levels. `kSetSched` (opcode 62) sets a task's FIFO
+priority 1..8 (8 highest, 0 returns to nice scheduling); setting needs uid 0 or `kCapSuper`.
+The scheduler has 8 RT levels (`g_ready[0..7]`, priority 8..1) followed by the 40 nice
+levels (`g_ready[8..47]`). RT tasks keep a 255-tick slice that no tick decrements, so they
+run until they block or a higher RT priority wakes; equal priorities are FIFO. When any RT
+task is ready on a CPU, the woken-service, IPC-handoff and service-queue shortcuts are
+skipped on that CPU, so a ready RT task is never bypassed. An RT task is never preempted by
+a server heuristic. A higher-priority RT task woken on a busy allowed CPU sets
+`need_resched` and sends an IPI; `on_timer_tick` and `on_irq` compare the effective priority
+(`outranks()`: any RT over nice, higher RT value, then nice). There is no priority
+inheritance yet: an RT task should not block on low-priority servers in its control loop.
+
+`kSleepAbs` (opcode 63) blocks until `timer_now() >= aux[0]`, an absolute deadline in timer
+counter ticks, using the same two-phase repeat behaviour as `kSleep` (returns `kErrAgain`
+while waiting; repeat the same SQE until 0). `user/bench/bench_rt.cc` pins itself to CPU 1,
+sets RT priority 8, and measures the lateness of a 1 kHz absolute-deadline loop with
+`rdtime`, reporting min/avg/p50/p99/max in ticks.

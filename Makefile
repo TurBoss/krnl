@@ -286,7 +286,8 @@ USER_ELFS := \
 	$(USER_DIR)/tri3d.elf \
 	$(USER_DIR)/gldemo.elf \
 	$(USER_DIR)/glgears.elf \
-	$(USER_DIR)/vkdemo.elf
+	$(USER_DIR)/vkdemo.elf \
+	$(USER_DIR)/bench_rt.elf
 
 # USB network functions: one shared engine (net/drivers/usb-net.cc), one framing each
 USB_NET_DRVS := usb-ncm usb-ecm usb-rndis
@@ -340,7 +341,7 @@ endif
 EXT2_TOOLS := $(RIVR_TOOLS) $(KRNL_RIVR_TOOLS) $(EXT2_CXX_TOOLS)
 EXT2_BIN_ELFS := $(EXT2_TOOLS:%=$(USER_DIR)/ext2_%.elf) $(USER_DIR)/hello_rivr.elf
 
-BENCH_NAMES := bench_ipc bench_timer bench_vm bench_smp bench_stress bench_fs bench_disk
+BENCH_NAMES := bench_ipc bench_timer bench_vm bench_smp bench_stress bench_fs bench_disk bench_rt
 BENCH_ELFS := $(BENCH_NAMES:%=$(USER_DIR)/%.elf)
 
 .PHONY: all run test test-gl-lists test-glgears clean bench
@@ -406,6 +407,23 @@ all: $(TARGET) $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS)
 $(TARGET): $(HAL_OBJS) $(KERN_LIB) $(HAL_DIR)/linker.ld
 	$(LD) $(LDFLAGS) -o $@ $(HAL_OBJS) $(KERN_LIB)
 
+ifeq ($(PLATFORM),visionfive2)
+FIT_LOAD_ADDR ?= 0x48000000
+
+all: $(BUILD_DIR)/vf2.itb
+
+.PHONY: fit
+fit: $(BUILD_DIR)/vf2.itb
+
+$(BUILD_DIR)/krnl.bin: $(TARGET)
+	@mkdir -p $(dir $@)
+	llvm-objcopy -O binary $< $@
+
+$(BUILD_DIR)/vf2.itb: $(BUILD_DIR)/krnl.bin scripts/mkfit.py scripts/vf2.its.in
+	@mkdir -p $(dir $@)
+	python3 scripts/mkfit.py $(BUILD_DIR)/krnl.bin $(FIT_LOAD_ADDR) $@ $(BUILD_DIR)/vf2.its
+endif
+
 ifeq ($(ARCH),x86)
 all: $(BUILD_DIR)/krnl.bzImage
 
@@ -426,6 +444,10 @@ $(BUILD_DIR)/hal/start.o: $(HAL_DIR)/start.S
 run: $(TARGET) $(DISK_IMG)
 ifeq ($(ARCH),mips64)
 	$(GXEMUL) $(GXEMULFLAGS) $(TARGET)
+else ifeq ($(PLATFORM),visionfive2)
+	@echo "VisionFive 2 FIT image: $(BUILD_DIR)/vf2.itb"
+	@echo "Copy vf2.itb to the board boot medium and boot it from U-Boot (e.g. bootm)."
+	@exit 1
 else
 	$(QEMU) $(QEMUFLAGS) -kernel $(TARGET)
 endif

@@ -1483,6 +1483,7 @@ struct Task {
     uint32_t syscalls;
     uint32_t switches;
     int8_t nice;
+    uint8_t rt_prio; // 0 = nice scheduling; 1..8 = RT FIFO priority, 8 highest
     uint8_t time_slice;
     bool computes; // a timer tick has passed since it last waited
     bool woke;     // it has made another task ready since it last waited
@@ -1498,6 +1499,7 @@ struct Task {
     TaskState state;
     void set_state(TaskState s); // the only writer of state
     void set_nice(int8_t value);
+    void set_rt_prio(uint8_t value);
     void enqueue_ready();
     uint8_t ready_level; // index in g_ready + 1 while runnable
     uint64_t poll_until;   // end of the kPoll in progress, 0 = none
@@ -1543,8 +1545,12 @@ kern::TaskSet g_unreclaimed; // slots of exited processes that still have their 
 kern::TaskSet g_in_state[5]; // slots by TaskState, written by set_state() under the kern lock
 
 // Runnable tasks by priority. A set bit in g_ready_levels may be stale, a clear one is not.
+// Levels 0..7 are real-time priorities 8..1 (RT preempts nice scheduling), followed by nice -20..19.
+constexpr int kRtPriLevels = 8;
 constexpr int kNiceMin = -20, kNiceLevels = 40;
-kern::TaskSet g_ready[kNiceLevels];
+constexpr int kSchedLevels = kRtPriLevels + kNiceLevels;
+static_assert(kSchedLevels <= 64, "g_ready_levels has one bit per level");
+kern::TaskSet g_ready[kSchedLevels];
 uint64_t g_ready_levels = 0;
 
 const kern::TaskSet& tasks_in(TaskState s) { return g_in_state[static_cast<size_t>(s)]; }
@@ -1647,7 +1653,8 @@ void Task::set_stop(uint8_t why, bool on) {
 }
 
 void Task::enqueue_ready() {
-    const auto level = static_cast<uint32_t>(nice - kNiceMin);
+    const auto level = static_cast<uint32_t>(
+        rt_prio != 0 ? (kRtPriLevels - rt_prio) : (kRtPriLevels + nice - kNiceMin));
     ready_level = static_cast<uint8_t>(level + 1u);
     g_ready[level].set(slot);
     g_ready_levels |= 1ULL << level;
@@ -1655,6 +1662,13 @@ void Task::enqueue_ready() {
 
 void Task::set_nice(int8_t value) {
     nice = value;
+    if (ready_level == 0) return;
+    g_ready[ready_level - 1u].clear(slot);
+    enqueue_ready();
+}
+
+void Task::set_rt_prio(uint8_t value) {
+    rt_prio = value;
     if (ready_level == 0) return;
     g_ready[ready_level - 1u].clear(slot);
     enqueue_ready();
@@ -2250,12 +2264,26 @@ void kick_idle_cpu_for(size_t task_idx) {
     g_place_due = true;
 }
 
+inline bool outranks(const Task& a, const Task& b); // defined below with the slice helpers
+
 void wake_cpu_for(const Task& t) {
     if (!t.runnable() || t.running_on_cpu >= 0) return;
     const uint32_t c = pick_idle_cpu(t);
     if (c != kern::CpuSet::kNone) {
         g_idle_cpus.clear(c); // claimed: the next wakeup looks elsewhere
         kick_cpu(c);
+        return;
+    }
+    if (t.rt_prio != 0) {
+        // An RT task ready on a busy CPU preempts a lower-priority task there.
+        for (uint32_t at = affinity(t).next(0); at != kern::CpuSet::kNone; at = affinity(t).next(at + 1u)) {
+            if (!g_online_cpus.test(at)) continue;
+            const size_t cur = __atomic_load_n(&g_per_cpu[at].current_idx, __ATOMIC_ACQUIRE);
+            if (cur < g_task_count && outranks(t, g_tasks[cur])) {
+                kick_cpu(at);
+                return;
+            }
+        }
         return;
     }
     // If the task cannot run on our CPU (e.g. pinned to Core 1 via kSpawnCore1),
@@ -2661,6 +2689,18 @@ inline uint8_t slice_for_nice(int8_t nice) {
     if (nice < 0) return 4u;
     if (nice == 0) return 2u;
     return 1u;
+}
+
+inline uint8_t slice_for(const Task& t) { return t.rt_prio != 0 ? 255u : slice_for_nice(t.nice); }
+
+// Effective priority: RT beats nice scheduling, higher RT priority wins, equal RT does not.
+inline bool outranks(const Task& a, const Task& b) {
+    if (a.rt_prio != 0 || b.rt_prio != 0) {
+        if (a.rt_prio == 0) return false;
+        if (b.rt_prio == 0) return true;
+        return a.rt_prio > b.rt_prio;
+    }
+    return a.nice < b.nice;
 }
 
 
@@ -3314,6 +3354,16 @@ bool held_too_long(PerCpu& pc) {
     return true;
 }
 
+// True when an RT task that may run on cpu is ready. Scans the sets because bits in g_ready_levels may be stale.
+bool any_rt_ready_for(hal::CpuId cpu) {
+    for (int level = 0; level < kRtPriLevels; ++level) {
+        for (uint32_t i = g_ready[level].next(0); i != kern::TaskSet::kNone; i = g_ready[level].next(i + 1u)) {
+            if (task_eligible_for_cpu(i, cpu)) return true;
+        }
+    }
+    return false;
+}
+
 // Unified symmetric SMP scheduler: called with g_kern_lock held, returns with g_kern_lock held.
 // Drops g_kern_lock while halted in idle so other CPUs run freely.
 void clock_work(bool busy = false);
@@ -3331,7 +3381,12 @@ void schedule_next() {
         if (next_idx != old_idx) {
             bool left = false;
             uint8_t slice_left = g_tasks[next_idx].time_slice;
-            if (donate) slice_left = old_idx < g_task_count ? g_tasks[old_idx].time_slice : 0;
+            if (donate) {
+                // RT tasks neither donate nor receive a nice slice; they keep their own FIFO budget.
+                slice_left = old_idx < g_task_count && !g_tasks[old_idx].rt_prio && !g_tasks[next_idx].rt_prio
+                                 ? g_tasks[old_idx].time_slice
+                                 : 0;
+            }
             release_held(g_per_cpu[cpu]);
             if (old_idx < g_task_count && !g_tasks[old_idx].runnable()) { // waiting ends a slice
                 note_wait(g_tasks[old_idx]);
@@ -3346,7 +3401,8 @@ void schedule_next() {
             if (!g_per_cpu[cpu].ticking) start_ticks(cpu);
             g_tasks[next_idx].running_on_cpu = static_cast<int32_t>(cpu);
             g_tasks[next_idx].last_cpu = cpu;
-            g_tasks[next_idx].time_slice = slice_left ? slice_left : slice_for_nice(g_tasks[next_idx].nice);
+            g_tasks[next_idx].time_slice =
+                slice_left ? slice_left : slice_for(g_tasks[next_idx]);
             ++g_context_switches;
             ++g_per_cpu[cpu].switches;
             ++g_tasks[next_idx].switches;
@@ -3358,7 +3414,7 @@ void schedule_next() {
         } else {
             g_tasks[next_idx].running_on_cpu = static_cast<int32_t>(cpu);
             g_tasks[next_idx].last_cpu = cpu;
-            g_tasks[next_idx].time_slice = slice_for_nice(g_tasks[next_idx].nice);
+            g_tasks[next_idx].time_slice = slice_for(g_tasks[next_idx]);
         }
         __atomic_store_n(&g_per_cpu[cpu].need_resched, 0u, __ATOMIC_RELEASE);
     };
@@ -3368,14 +3424,16 @@ void schedule_next() {
         const size_t old_idx = g_per_cpu[cpu].current_idx;
         // An expired slice goes to round robin; IPC preferences would hand the CPU straight back.
         const bool expired = old_idx < g_task_count && g_tasks[old_idx].runnable() && g_tasks[old_idx].time_slice == 0;
+        // A ready RT task is never bypassed by the service and IPC preferences below.
+        const bool rt_pending = any_rt_ready_for(cpu);
         // 0. Woken services, such as drivers with an interrupt. They use up the slice, so programs get their turn.
-        const size_t woken = expired ? kNoTask : pick_woken(cpu, old_idx, [](const Task& t) { return t.is_server; });
+        const size_t woken = (expired || rt_pending) ? kNoTask : pick_woken(cpu, old_idx, [](const Task& t) { return t.is_server; });
         if (woken != kNoTask) {
             switch_to(woken, true);
             return;
         }
         // 1. Direct IPC handoff (L4-style fast path) if eligible on this CPU.
-        if (!expired && g_handoff_target < g_task_count) {
+        if (!rt_pending && !expired && g_handoff_target < g_task_count) {
             const size_t target = g_handoff_target;
             bool queue_pressure = false;
             for (size_t i = 0; i < 8 && i < g_services.size(); ++i) {
@@ -3395,7 +3453,7 @@ void schedule_next() {
             }
         }
         // 2. Low-latency microkernel priority: prefer runnable servers with pending IPC messages.
-        for (size_t i = 0; !expired && i < g_services.size(); ++i) {
+        for (size_t i = 0; !rt_pending && !expired && i < g_services.size(); ++i) {
             if (g_services[i].active && g_services[i].head != g_services[i].tail) {
                 const size_t owner = g_services[i].owner_task_idx;
                 if (owner < g_task_count && owner != old_idx && task_eligible_for_cpu(owner, cpu)) {
@@ -5604,10 +5662,12 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (fd.kind == FdKind::kDevTime) {
         const uint64_t ticks = g_timer_ticks, us = timer_to_us(g_hal->timer_now());
         kern::String out;
-        out.fmt("uptime_ms=%llu ticks=%llu us=%llu",
+        out.fmt("uptime_ms=%llu ticks=%llu us=%llu freq_hz=%llu now=%llu",
                 static_cast<unsigned long long>(ticks * 10ULL),
                 static_cast<unsigned long long>(ticks),
-                static_cast<unsigned long long>(us));
+                static_cast<unsigned long long>(us),
+                static_cast<unsigned long long>(g_boot->timer_freq_hz),
+                static_cast<unsigned long long>(g_hal->timer_now()));
         return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kProcStatus) {
@@ -8181,7 +8241,8 @@ struct DynamicElfStage {
     t.switches = 0;
     t.parent_tid = parent ? parent->pid : 0;
     t.nice = parent ? parent->nice : 0;
-    t.time_slice = slice_for_nice(t.nice);
+    t.rt_prio = 0;
+    t.time_slice = slice_for(t);
     inherit_affinity(t, parent);
     t.running_on_cpu = -1;
     t.last_cpu = current_cpu();
@@ -8921,6 +8982,25 @@ int32_t handle_sleep(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     return abi::kErrAgain;
 }
 
+int32_t handle_sleep_abs(Task* t, const abi::Sqe& sqe, bool* should_resched) {
+    const uint64_t deadline = sqe.aux[0];
+    if (deadline == 0) return abi::kErrOk;
+    if (t->sleep_until == 0) {
+        if (has_passed(deadline)) return abi::kErrOk;
+        t->sleep_until = deadline;
+        t->sleep_call = TimedCall::of(sqe);
+        t->sleep_lazy = false;
+    }
+    if (has_passed(t->sleep_until)) {
+        t->sleep_until = 0;
+        return abi::kErrOk;
+    }
+    note_sleep(*t);
+    t->set_state(TaskState::kBlocked);
+    *should_resched = true;
+    return abi::kErrAgain;
+}
+
 int32_t handle_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     const uint32_t target_id = sqe.handle;
     const auto tell_signal = [&](const Task& c) {
@@ -9639,7 +9719,8 @@ int32_t handle_thread_spawn(Task* parent, const abi::Sqe& sqe) {
     t.syscalls = 0;
     t.switches = 0;
     t.nice = parent ? parent->nice : 0;
-    t.time_slice = slice_for_nice(t.nice);
+    t.rt_prio = 0;
+    t.time_slice = slice_for(t);
     inherit_affinity(t, parent);
     t.running_on_cpu = -1;
     t.last_cpu = current_cpu();
@@ -9788,7 +9869,8 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
     child.child_cpu_ticks = 0;
     child.switches = 0;
     child.nice = caller->nice;
-    child.time_slice = slice_for_nice(child.nice);
+    child.rt_prio = 0;
+    child.time_slice = slice_for(child);
     child.code_lo = parent->code_lo, child.code_hi = parent->code_hi;
     inherit_affinity(child, parent);
     child.running_on_cpu = -1;
@@ -10280,6 +10362,8 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return handle_kill(t, sqe);
         case abi::OpCode::kSleep:
             return handle_sleep(t, sqe, should_resched);
+        case abi::OpCode::kSleepAbs:
+            return handle_sleep_abs(t, sqe, should_resched);
         case abi::OpCode::kChdir:
             return handle_chdir(t, sqe, should_resched);
         case abi::OpCode::kWait:
@@ -10309,7 +10393,23 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 return abi::kErrPerm;
             }
             target->set_nice(static_cast<int8_t>(new_nice));
-            target->time_slice = slice_for_nice(target->nice);
+            target->time_slice = slice_for(*target);
+            return abi::kErrOk;
+        }
+        case abi::OpCode::kSetSched: {
+            Task* target = (sqe.handle == 0 || sqe.handle == 0xFFFFFFFFu) ? t : find_task_by_id(sqe.handle);
+            if (!target) return abi::kErrNoEnt;
+            if (sqe.op_flags == 0x7FFFFFFFu) {
+                return static_cast<int32_t>(target->rt_prio);
+            }
+            if (t->uid != 0 && (t->caps & kCapSuper) == 0) return abi::kErrPerm;
+            if (sqe.op_flags > static_cast<uint32_t>(kRtPriLevels)) return abi::kErrInval;
+            target->set_rt_prio(static_cast<uint8_t>(sqe.op_flags));
+            target->time_slice = slice_for(*target);
+            if (target->runnable() && target->running_on_cpu < 0) {
+                g_to_place.set(target->slot);
+                g_place_due = true;
+            }
             return abi::kErrOk;
         }
         case abi::OpCode::kUnshare:
@@ -11163,7 +11263,7 @@ void on_timer_tick() {
         }
         __atomic_fetch_sub(&g_pc_users, 1u, __ATOMIC_ACQ_REL);
         uint8_t slice = __atomic_load_n(&g_tasks[cur_idx].time_slice, __ATOMIC_RELAXED);
-        if (slice > 0) {
+        if (slice > 0 && __atomic_load_n(&g_tasks[cur_idx].rt_prio, __ATOMIC_RELAXED) == 0) {
             --slice;
             __atomic_store_n(&g_tasks[cur_idx].time_slice, slice, __ATOMIC_RELAXED);
         }
@@ -11195,7 +11295,11 @@ void on_timer_tick() {
     if (idle) return; // the idle loop looks at the run queue
     const size_t locked_cur = g_per_cpu[cpu].current_idx;
     if (locked_cur < g_task_count) deliver_pending_signal(g_tasks[locked_cur]);
-    const auto goes_first = [&](const Task& t) { return t.is_server || t.nice <= g_tasks[locked_cur].nice; };
+    const auto goes_first = [&](const Task& t) {
+        const Task& cur = g_tasks[locked_cur];
+        if (cur.rt_prio != 0) return t.rt_prio != 0 && outranks(t, cur);
+        return t.is_server || t.nice <= cur.nice || t.rt_prio != 0;
+    };
     bool need_preempt = (locked_cur >= g_task_count ||
                          !g_tasks[locked_cur].runnable() ||
                          g_tasks[locked_cur].time_slice == 0 ||
@@ -11204,13 +11308,13 @@ void on_timer_tick() {
     if (!need_preempt) {
         for (uint32_t i : tasks_in(TaskState::kRunnable)) {
             if (i != locked_cur && task_eligible_for_cpu(i, cpu) &&
-                g_tasks[i].nice < g_tasks[locked_cur].nice) {
+                outranks(g_tasks[i], g_tasks[locked_cur])) {
                 need_preempt = true;
                 break;
             }
         }
     }
-    if (!need_preempt) {
+    if (!need_preempt && g_tasks[locked_cur].rt_prio == 0) {
         for (size_t i = 0; i < g_services.size(); ++i) {
             if (g_services[i].active && g_services[i].head != g_services[i].tail) {
                 const size_t owner = g_services[i].owner_task_idx;
@@ -11665,7 +11769,7 @@ void init_per_cpu(uint32_t cpus) {
 bool TaskTable::init(size_t limit, uint32_t cpus) {
     const size_t words = kern::TaskSet::words_for(static_cast<uint32_t>(limit));
     constexpr size_t kStates = sizeof(g_in_state) / sizeof(g_in_state[0]);
-    auto* bits = boot_array<kern::TaskSet::Word>(words * (kStates + 4u + kNiceLevels));
+    auto* bits = boot_array<kern::TaskSet::Word>(words * (kStates + 4u + kSchedLevels));
     chunks_ = boot_array<Task*>((limit + kChunk - 1u) / kChunk);
     if (!bits || !chunks_) return false;
     for (size_t i = 0; i < kStates; ++i) g_in_state[i].attach(bits + i * words, static_cast<uint32_t>(limit));
@@ -11673,7 +11777,7 @@ bool TaskTable::init(size_t limit, uint32_t cpus) {
     g_unreclaimed.attach(bits + (kStates + 1u) * words, static_cast<uint32_t>(limit));
     g_woken.attach(bits + (kStates + 2u) * words, static_cast<uint32_t>(limit));
     g_to_place.attach(bits + (kStates + 3u) * words, static_cast<uint32_t>(limit));
-    for (size_t i = 0; i < kNiceLevels; ++i) g_ready[i].attach(bits + (kStates + 4u + i) * words, static_cast<uint32_t>(limit));
+    for (size_t i = 0; i < kSchedLevels; ++i) g_ready[i].attach(bits + (kStates + 4u + i) * words, static_cast<uint32_t>(limit));
     limit_ = limit;
     cpu_words_ = kern::CpuSet::words_for(cpus);
     return true;
@@ -11689,6 +11793,7 @@ bool TaskTable::grow() {
     chunks_[count_ / kChunk] = chunk;
     for (size_t i = 0; i < kChunk && count_ < limit_; ++i, ++count_) {
         chunk[i].slot = static_cast<uint32_t>(count_);
+        chunk[i].rt_prio = 0;
         chunk[i].cpus.attach(words + i * cpu_words_, cpu_words_);
         g_in_state[static_cast<size_t>(TaskState::kUnused)].set(chunk[i].slot);
     }
@@ -11907,6 +12012,8 @@ void msi_log_storm(uint32_t irq, IrqLine& line) {
 
 // Marks the interrupt pending for every claimant and wakes those waiting for it; true when one should preempt
 bool irq_wake_claims(uint32_t irq, hal::CpuId cpu) {
+    const size_t cur = g_per_cpu[cpu].current_idx;
+    const bool has_cur = cur < g_task_count;
     bool preempt = false;
     for (IrqClaim& c : g_irq_lines[irq].claims) {
         c.pending = true;
@@ -11917,7 +12024,13 @@ bool irq_wake_claims(uint32_t irq, hal::CpuId cpu) {
         t.blocked_irq = -1;
         t.blocked_svc_idx = -1;
         t.sleep_until = 0;
-        preempt |= task_eligible_for_cpu(c.slot, cpu) && pick_idle_cpu(t) == kern::CpuSet::kNone;
+        if (has_cur && task_eligible_for_cpu(c.slot, cpu) && pick_idle_cpu(t) == kern::CpuSet::kNone) {
+            if (g_tasks[cur].rt_prio != 0) {
+                if (t.rt_prio != 0 && outranks(t, g_tasks[cur])) preempt = true;
+            } else if (makes_way(g_tasks[cur]) || t.rt_prio != 0) {
+                preempt = true;
+            }
+        }
         kick_idle_cpu_for(c.slot);
     }
     return preempt;
@@ -11934,7 +12047,7 @@ void on_irq(hal::IrqId irq) {
     const size_t cur = g_per_cpu[cpu].current_idx;
     const bool preempt = irq_wake_claims(irq, cpu);
     const bool idle = __atomic_load_n(&g_per_cpu[cpu].idle, __ATOMIC_ACQUIRE) != 0u;
-    if (preempt && !idle && cur < g_task_count && makes_way(g_tasks[cur])) schedule_next();
+    if (preempt && !idle) schedule_next();
 }
 
 hal::PhysAddr pmm_alloc_pt_page() {
@@ -12078,7 +12191,8 @@ const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name) 
     t.syscalls = 0;
     t.switches = 0;
     t.nice = parent ? parent->nice : 0;
-    t.time_slice = slice_for_nice(t.nice);
+    t.rt_prio = 0;
+    t.time_slice = slice_for(t);
     inherit_affinity(t, parent);
     t.running_on_cpu = -1;
     t.last_cpu = current_cpu();

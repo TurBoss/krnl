@@ -68,3 +68,11 @@ Over 243 s the guest clock was within 0.2 ppm of the host, with a reading uncert
 
 On the DG1 machine (32 CPUs) the clock ran 18.3 ppm slow against another computer over 63 minutes, with a reading
 uncertainty of 1.3 ppm, and did not fall back to the HPET. It is as exact as the HPET that its rate comes from.
+
+## User-readable counter and /dev/time
+
+The RISC-V HALs set `scounteren.TM`, so user mode can execute `rdtime` directly (the raw
+`timer_now()` counter, 10 MHz on QEMU `virt`, 4 MHz on VisionFive 2). `/dev/time` reports
+`uptime_ms= ticks= us= freq_hz= now=`, where `freq_hz` is `BootInfo::timer_freq_hz` and
+`now` is a raw `timer_now()` sample. `kSleepAbs` takes an absolute `timer_now()` deadline
+in `aux[0]`; `user/bench/bench_rt.cc` uses it for periodic jitter measurement.

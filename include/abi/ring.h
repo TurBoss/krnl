@@ -120,6 +120,11 @@ enum class OpCode : uint8_t {
                        // kErrInval for pipes and terminals
     kUnserve = 61, // handle = endpoint of the caller, which ends as if its server had: waiting requests fail, descriptors
                    // of kServePrefix and kServeOpenNotify paths stay dead -> 0
+    kSetSched    = 62, // handle = tid (0 or 0xFFFFFFFF = self); op_flags = real-time priority 1..8 (8 highest, FIFO, no
+                       // time slice), 0 = back to nice scheduling, 0x7FFFFFFF = query -> current RT priority (0 = none).
+                       // Setting needs uid 0 or kCapSuper
+    kSleepAbs    = 63, // aux[0] = absolute deadline in timer counter ticks (rdtime on RISC-V, /dev/time freq_hz): blocks
+                       // until timer_now() >= aux[0]; returns kErrAgain while waiting like kSleep, repeat the same SQE -> 0
 };
 
 // kServe op_flags.
@@ -246,6 +251,7 @@ enum ConsoleDevKind : uint32_t {
     kConsoleCom1Io         = 3,
     kConsoleEsccMmio       = 4,
     kConsole16550Stride256 = 5, // SGI O2 MACE ISA 16550A (0x100 register stride)
+    kConsoleDwApbMmio      = 6, // Synopsys DW-APB UART: 32-bit registers, reg-shift=2 (JH7110 / VisionFive 2)
 };
 
 struct ConsoleDevInfo {

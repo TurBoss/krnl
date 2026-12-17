@@ -912,6 +912,7 @@ extern "C" [[noreturn]] void hal_secondary_main(Cpu* cpu) {
 
     // The secondary waits for the boot hart's ping before its first task.
     asm volatile("csrs sie, %0" : : "r"(kSieSsie) : "memory");
+    asm volatile("csrw scounteren, %0" : : "r"(2UL));
     cpu->entry(cpu->id);
     cpu_idle();
 }
@@ -1014,5 +1015,6 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .phys_map_base = g_direct_base,
     };
 
+    asm volatile("csrw scounteren, %0" : : "r"(2UL));
     kern_main(ops, boot);
 }
