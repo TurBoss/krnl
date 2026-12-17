@@ -394,6 +394,7 @@ constexpr TexFn kTexFns[] = {
     {"textureProj", kTexImplicit | tProj, f130, sProjR, false},
     {"textureLod", kTexLod, f130, sPlain | sC | sCA | sArr | s1S | s2S | s1AS, false},
     {"textureOffset", kTexImplicit | tOff, f130, sRect | sPlain | sArr | s1S | s2S | s1AS, false},
+    {"textureOffset", kTexImplicit | tOff, f130 | fDesk, s2AS, false},
     {"textureProjOffset", kTexImplicit | tProj | tOff, f130, sProjR, false},
     {"textureLodOffset", kTexLod | tOff, f130, sPlain | sArr | s1S | s2S | s1AS, false},
     {"textureProjLod", kTexLod | tProj, f130, sProj, false},
@@ -439,6 +440,7 @@ constexpr TexelFn kTexelFns[] = {
     {"textureSamples", In::kTexSamples, sMs, fDesk | fTexSmp},
     {"textureQueryLevels", In::kTexLevels, sPlain | sC | sCA | sCAS | sArr | s1S | s2S | sCS | s1AS | s2AS, fDesk | fLevels},
     {"textureQueryLOD", In::kTexLodq, sPlain | sC | sCA | sCAS | sArr | s1S | s2S | sCS | s1AS | s2AS, fDesk | fFrag | fLodq},
+    {"textureQueryLod", In::kTexLodq, sPlain | sC | sCA | sCAS | sArr | s1S | s2S | sCS | s1AS | s2AS, fDesk | fFrag | fLodq | f460},
     {"textureGather", In::kTexGather, s2 | s2A | sC | sCA | sGather5 | sCS | sCAS, fDesk | fGather},
     {"textureGatherOffset", In::kTexGatherOffset, s2 | s2A | sGather5, fDesk | fGather},
     {"textureGatherOffsets", In::kTexGatherOffsets, s2 | s2A | sGather5, fDesk | fGather | fGs5},
@@ -510,7 +512,7 @@ const char* unavailable(const Shader& sh, uint32_t flags, const uint32_t* exts) 
     if ((flags & f120) && (sh.es || sh.version < 120)) return "requires GLSL 1.20";
     if ((flags & f140) && (sh.es || sh.version < 140)) return "requires GLSL 1.40";
     if ((flags & f150) && (sh.es || sh.version < 150)) return "requires GLSL 1.50";
-    if ((flags & f460) && (sh.es || sh.version < 460)) return "requires GLSL 4.60";
+    if ((flags & f460) && (sh.es || sh.version < (flags & fLodq ? 400 : 460))) return flags & fLodq ? "requires GLSL 4.00" : "requires GLSL 4.60";
     if ((flags & fDerCtl) && !exts[kExtDerivControl]) return "requires '#extension GL_ARB_derivative_control'";
     if ((flags & fTexSmp) && !exts[kExtTexSamples]) return "requires '#extension GL_ARB_shader_texture_image_samples'";
     if ((flags & fVote) && !exts[kExtGroupVote]) return "requires '#extension GL_ARB_shader_group_vote'";

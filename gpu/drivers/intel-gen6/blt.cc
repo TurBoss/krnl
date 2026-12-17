@@ -12,6 +12,7 @@ namespace fb::gen6 {
 namespace {
 
 constexpr uint32_t kMaxPos = 0x7fff, kMaxPitch = 0x7fff;
+constexpr uint32_t kBltReadTexels = 24; // below, uncached reads are faster than a request, measured on Sandy Bridge
 
 uint32_t depth(uint32_t bytes) { return (bytes == 4 ? 3u : bytes == 2 ? 1u : 0u) << 24; }
 uint32_t rgba(uint32_t bytes) { return bytes == 4 ? reg::kBltRgba : 0u; }
@@ -165,17 +166,24 @@ bool mono_hook(FbDev* self, uint32_t off, uint32_t pitch_px, uint32_t x, uint32_
     return mono(dev(self), {off, pitch_px * 4, x, y}, w, h, fg, bg, bits, len);
 }
 
+// Memory for d.readback with at least that many bytes
+bool readback_reserve(Device& d, uint64_t bytes) {
+    if (d.readback.size >= bytes) return true;
+    if (d.readback && !engine_idle(*d.bcs)) return false;
+    if (d.readback) sysmem_free(d, d.readback);
+    return sysmem_alloc(d, d.readback, bytes);
+}
+
 // Reads through the aperture are uncached, so the blitter copies to cached memory first.
 bool read_rect_hook(FbDev* self, uint64_t vram_off, uint32_t level_off, uint32_t pitch, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                     uint32_t* dst) {
-    constexpr uint32_t kReadbackBytes = 1u << 20, kMinTexels = 64;
+    constexpr uint32_t kReadbackBytes = 1u << 20; // stays in the cache of the CPU
     Device& d = dev(self);
     const Surf s{uint64_t{vram_off} + level_off, pitch, x, y};
     const uint32_t row = (w * 4 + 63) & ~63u;
-    if (s.off >= d.vram_bytes || !rect_ok(d, s, w, h, 4) || row > kMaxPitch || uint64_t{w} * h < kMinTexels ||
-        (d.r3d && !before_cpu_access(d, rows(s, h), false))) return false;
-    if (!d.readback && !sysmem_alloc(d, d.readback, kReadbackBytes)) return false;
-    const auto most = static_cast<uint32_t>(d.readback.size) / row;
+    if (s.off >= d.vram_bytes || !rect_ok(d, s, w, h, 4) || row > kMaxPitch || uint64_t{w} * h < kBltReadTexels ||
+        (d.r3d && !before_cpu_access(d, rows(s, h), false)) || !readback_reserve(d, kReadbackBytes)) return false;
+    const uint32_t most = kReadbackBytes / row;
     for (uint32_t at = 0, n; at < h; at += n) {
         n = h - at < most ? h - at : most;
         Surf from = s;
@@ -358,6 +366,38 @@ bool blt_blit(Device& d, const gpu::pipe::Surface& ds, const gpu::pipe::Rect& dr
         return false;
     return copy(d, {ds.mem.vram, ds.pitch, dr.x * n, dr.y, ds.tiling != 0}, {ss.mem.vram, ss.pitch, sr.x * n, sr.y, ss.tiling != 0},
                 dr.w * n, dr.h, f.bytes / n);
+}
+
+// A few texels of X tiles, each read on its own
+static void read_tiles(const Device& d, const ColorSurf& s, const gpu::pipe::Rect& r, uint32_t row) {
+    for (uint32_t y = 0; y < r.h; ++y)
+        for (uint32_t x = 0; x < r.w; ++x) {
+            const uint32_t sy = r.y + y, at = (r.x + x) * 4, tile = sy / kTileXRows * (s.pitch / kTileX) + at / kTileX;
+            const uint64_t off = s.vram_off + uint64_t{tile} * kPage + sy % kTileXRows * kTileX + at % kTileX;
+            reinterpret_cast<uint32_t*>(d.readback.cpu + size_t{y} * row)[x] = *reinterpret_cast<const volatile uint32_t*>(d.aperture + off);
+        }
+}
+
+bool tiles_read(Device& d, const ColorSurf& s, const gpu::pipe::Rect& r, CpuRows& out) {
+    const Surf from{s.vram_off, s.pitch, r.x, r.y, true};
+    const uint32_t row = (r.w * 4 + 63) & ~63u;
+    if (gpu::pipe::fmt_info(s.fmt).bytes != 4 || !rect_ok(d, from, r.w, r.h, 4) || row > kMaxPitch ||
+        !before_read(d, rows(from, r.h)) || !readback_reserve(d, uint64_t{row} * r.h)) return false;
+    if (uint64_t{r.w} * r.h < kBltReadTexels) {
+        if (!gpu_idle(d)) return false;
+        read_tiles(d, s, r, row);
+    } else if (!emit_copy(d, static_cast<uint32_t>(d.readback.gtt), {0, row, 0, 0}, from, r.w, r.h, 4) ||
+               !engine_idle(*d.bcs)) {
+        return false;
+    }
+    out = {d.readback.cpu, row};
+    return true;
+}
+
+bool tiles_write(Device& d, const ColorSurf& s, const gpu::pipe::Rect& r) {
+    const Surf to{s.vram_off, s.pitch, r.x, r.y, true}, from{d.readback.gtt - d.pool, (r.w * 4 + 63) & ~63u, 0, 0};
+    const gpu::pipe::Mem m = rows(to, r.h);
+    return before_write(d, m) && emit_copy(d, d.pool + static_cast<uint32_t>(to.off), to, from, r.w, r.h, 4) && wrote(d, m);
 }
 
 // Pixels of more than 32 bits are copied as several.

@@ -153,12 +153,12 @@ Opnd Isel::atomic6(Atomic op, uint8_t bti, Opnd off, Opnd v, Opnd c, bool pred) 
     return old;
 }
 
-// Texel at of an image where f0.0 is set. There is no write below a dword: two atomics clear and set the bits of a smaller texel
-// and leave those beside it alone.
+// Texel at of an image where f0.0 is set, its byte with tiles. There is no write below a dword: two atomics clear and set the
+// bits of a smaller texel and leave those beside it alone.
 void Isel::raw_image6(const S::Inst& x, Atomic op, const ImageAccess& ia, Opnd at, const Opnd val[4], Opnd cmpv, Opnd raw[4]) {
     const bool st = x.op == S::Op::kStImg;
     if (ia.bytes < 4) {
-        Opnd byte = ia.bytes > 1 ? calc(Op::kShl, Type::kUD, at, imm(1, Type::kUD)) : at;
+        Opnd byte = ia.bytes > 1 && !ia.tiled ? calc(Op::kShl, Type::kUD, at, imm(1, Type::kUD)) : at;
         if (ia.skew) byte = calc(Op::kAdd, Type::kUD, byte, imm(ia.skew, Type::kUD));
         const Opnd dw = dwords(byte);
         const Opnd bit = calc(Op::kShl, Type::kUD, calc(Op::kAnd, Type::kUD, byte, imm(3, Type::kUD)), imm(3, Type::kUD));
@@ -173,7 +173,7 @@ void Isel::raw_image6(const S::Inst& x, Atomic op, const ImageAccess& ia, Opnd a
         return;
     }
     const uint32_t words = ia.bytes / 4u;
-    const Opnd first = words > 1 ? calc(Op::kShl, Type::kUD, at, imm(static_cast<uint32_t>(__builtin_ctz(words)), Type::kUD)) : at;
+    const Opnd first = ia.tiled ? dwords(at) : words > 1 ? calc(Op::kShl, Type::kUD, at, imm(static_cast<uint32_t>(__builtin_ctz(words)), Type::kUD)) : at;
     const Opnd dw = behind(first, ia.skew / 4u);
     if (x.op == S::Op::kAtomImg) {
         raw[0] = atomic6(op, ia.bti, dw, val[0], cmpv, true);

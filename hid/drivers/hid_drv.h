@@ -7,6 +7,7 @@
 #include "abi/endian.h"
 #include "abi/input.h"
 #include "abi/pci.h"
+#include "common/pci_client.h"
 #include "common/ring_client.h"
 
 namespace hid {

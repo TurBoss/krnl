@@ -403,6 +403,7 @@ Tested on the DG1: several replacements in a row, and a kill followed by a new g
   Cube directions are scaled so that their largest component is 1 (`cube_coord`, `nir_normalize_cubemap_coords` in
   Mesa on every generation); without it the DG1 picks a level of detail one too low where a quad reaches beyond the
   edge of its face. Explicit gradients belong to the unscaled direction, so `cube_lod` comes first.
+- **Doubles:** see below.
 - **Constants:** push constants, with an untyped-read pull path for overflow and relative addressing.
 - **RET** inside flow control masks lanes off through BREAK and guard IFs.
 - **Optimizer** (`opt.cc`): works on virtual registers between selection and allocation. Values that stay in one block
@@ -436,6 +437,41 @@ Tested on the DG1: several replacements in a row, and a kill followed by a new g
   sampler and scratch messages) as they are and optimized, scheduled or spilled (29333 checks).
 - **Not verified on hardware:** the OWORD block spill messages and SIMD16 dispatch,
   the optimizer and the scheduler, all of tessellation.
+
+### Doubles
+
+The EUs of the DG1 have no 64-bit float type. `eu::compile()` runs `lower_doubles()` with no native operation
+(`integer_doubles()` in `eu/cg.cc`), once and ahead of the programs of both widths. All stages of OpenGL and Vulkan come
+through there. The results are correctly rounded; denormals become 0.
+
+Instructions of the SIMD8 program and the time to compile it on a Zen 5 host, for both doubles of a register side by side and
+for one after the other in a loop (`in_turn`):
+
+| Program | Side by side | In turn |
+|---|---|---|
+| `a + b` of dvec2 | 278, 0.5 ms | 193, 0.3 ms |
+| `a * b` | 314, 0.5 ms | 210, 0.3 ms |
+| `a / b` | 334, 0.6 ms | 224, 0.3 ms |
+| `sqrt(a)`; `inversesqrt(a)` | 295, 0.5 ms; 540, 0.9 ms | 199, 0.3 ms; 328, 0.5 ms |
+| `sqrt()`, `*` and `+` in a loop | 804, 1.4 ms | 527, 0.9 ms |
+| dmat4 * dvec4 | 3516, 12 ms | 2090, 3.4 ms |
+| dmat4 * dmat4 * dvec4 | 17196, 107 ms, no SIMD16 | 10088, 22 ms |
+| `inverse(dmat4)` * dvec4 | 41583, 561 ms, no SIMD16 | 40160, 442 ms |
+
+No SIMD8 program of these spills. The SIMD16 programs are as large, and those marked do not find registers. In turn, 13 percent
+more instructions are executed for matrix products and 35 percent for random programs on the simulator. So programs take
+the first form up to 4096 IR instructions, which are about two products of a dmat4 and a dvec4, and the second beyond.
+`compact_temps()` is left out after the lowering: with it dmat4 * dmat4 finds no registers in SIMD16 and nothing gets smaller.
+Most of the time goes to the scheduler and to the dependencies it collects, which grow faster than the program.
+
+- **Products of 16 bits:** the hardware multiplies 32 by 16 bits, so `kIMul` takes three instructions. `Isel::note_words()`
+  notes the components that a mask or a shift bounds to 16 bits within a basic block, and their products take one. This makes
+  a multiplication of doubles 16 percent smaller, and dmat4 * dvec4 12 percent.
+- **Start values:** by the PRM (volume 9, "math") INV and SQRT are within 1 ulp and RSQ within 3, far better than the 2^-14
+  that `lower_doubles()` asks for. The integer code uses INV and SQRT only, to estimate the digits of a result.
+- **`kPipeFeat2DoubleFma` is not reported:** `fma()` of GLSL is `kDMad` then, which may round twice and takes 252
+  instead of 297 IR instructions.
+- **OpenGL:** libGL reports 4.5 with the caps and formats of the driver, and 3.3 when only the doubles are taken away.
 
 ### Gfx7.5 programs (`CgOptions::gen = gen_for(75)`)
 
@@ -477,9 +513,9 @@ The same backend compiles for Haswell; `Gen` holds the differences. Facts follow
 - **Instructions** (`legalize.cc`): MAD, BFE and BFI2 only exist with align16 operands; derivatives are align16 ADDs.
   There is no CSEL, and BFI2 stays SIMD8 (WaForceSIMD8ForBFIInstruction). There is no SWSB and no split SEND, so spill
   writes copy their data behind the header.
-- **Test:** `cg_test 75` runs the programs above on the simulator in SIMD4x2 (VS, GS with two or one primitives) and at both
-  FS widths, with elk's validator, a decode and encode round trip, and the region rules of compressed instructions.
-  2949238 checks; `tmp/mut75.sh` seeds faults to show that they are found.
+- **Test:** `cg_test 75` (`tmp/xe-cg-test75`) runs the programs above on the simulator in SIMD4x2 (VS, GS with two or one
+  primitives) and at both FS widths, with elk's validator, a decode and encode round trip, and the region rules of compressed
+  instructions. 11288749 checks; `tmp/mut75.sh` seeds faults to show that they are found.
 - **On hardware:** the results are in [intel-gen6.md](intel-gen6.md).
 
 ### 3D pipe (`render*.cc`, phase 4)
@@ -719,8 +755,10 @@ The same backend compiles for Haswell; `Gen` holds the differences. Facts follow
 - **Stores of fragment shaders:** the programs run with the vector mask, so their messages that write are predicated on the
   pixels in f1.0. The channels of the other stages are all real. It starts with the dispatch mask in g1.7 and loses discarded pixels. Images combine it with the check of the
   coordinates in f0.0. 3DSTATE_WM forces the dispatch and puts the tests behind the program (EDSC_PSEXEC), or before it for
-  `Module::early_depth` (EDSC_PREPS); 3DSTATE_PS_EXTRA has the UAV bit (iris_state.c, genX_gfx_state.c). UNVERIFIED on
-  hardware: the order of tests and stores.
+  `Module::early_depth` (EDSC_PREPS, which must not force the dispatch); 3DSTATE_PS_EXTRA has the UAV bit (iris_state.c,
+  genX_gfx_state.c). Tests and stores come in the right order on the DG1. Occlusion queries do not see discarded pixels also with
+  tests before the program: the hardware counts behind it (piglit `arb_shader_image_load_store-early-z`, "occlusion query
+  test/early-z pass", a known failure of Mesa on these generations too).
 - **Range of a storage buffer** in every stage: `RENDER_SURFACE_STATE` holds 32 bits of bytes for RAW buffers (Width 7, Height
   14, Depth 11 bits), so `max_storage_range` is 4 GiB - 4, the last dword a 32-bit byte address reaches. Haswell announces
   neither of the two.
@@ -921,9 +959,31 @@ tmp/xegen /home/ai/src/linux gpu/drivers/intel-xe/xe_tables.h
 8. **Engine workarounds:** whether the gen12 indirect-context timestamp WA and the AUX-table invalidation
    (`FLUSH_DW_CCS`, `GEN12_BCS0_AUX_INV`) are needed when CCS is never used.
 
+
+## Precision of single precision functions
+
+The version of OpenGL depends on section 4.7.1 of GLSL 4.60. The PRM (volume 9, "math") promises less than it for two functions,
+but the card keeps every limit. Largest errors of `glsuite --precision 64` on a DG1, 2026-12-17:
+
+| Function | GLSL | PRM | Measured |
+|---|---|---|---|
+| `inversesqrt()` | 2 ulp | 3 ulp | 0.97 ulp |
+| `log2()` outside of [0.5, 2] | 3 ulp | relative 2^-21, 4 to 8 ulp | 0.79 ulp |
+| `x / y`; `1.0 / x` | 2.5 ulp | 1 ulp for `1.0 / x` | 2.39 ulp; 0.99 ulp |
+| `exp2()` | 3 + 2 * abs(x) ulp | 3 ulp | 1.69 ulp, where 5 are allowed |
+
+These are samples and no proof. Should another card exceed a limit: a Newton step for `inversesqrt()` takes 5 instructions more,
+10 with a test that keeps the results for 0 and infinity, and `log2()` from the exponent and a polynomial of the mantissa 32 more.
+The exponent plus LOG of the mantissa does not suffice, as its absolute error of 2^-21 is 4 ulp for results between 1 and 2.
+
 ## Hardware status
 
 First run on 2026-12-15: DG1 `8086:4905` in an AMD Zen 2 machine whose firmware assigned neither BAR.
+
+Piglit on 2026-12-17: 5304 of 5642 tests pass and 161 do not apply, of 2820 more commands of its OpenGL profile 2386 pass and 420 do
+not apply. Run of 2026-12-17 (72abe417): `glsuite` 183/183, `vksuite` 4570/4570, `2dsuite` 2203/2203, `vklost` in all modes. New on the card
+were native tiling, HiZ, GPU resets, tessellation, storage buffers and images, Vulkan compute and doubles. `glbench`, clear, 16
+layers and swap at 1920x1080: 2.25 ms, 3.30 ms with `set hiz 0` and `set tile_tex 0`.
 
 - **Working:** pcode, LMEM (4024 MiB), GGTT, HDMI output at 1920x1080, BCS0 and RCS0 self-tests, GL and Vulkan
   through the 3D pipeline without software draws (`gltest` 30/30, `glsuite` 83/83, `2dsuite` 2195/2195, `vksuite` 22/22).
@@ -937,6 +997,8 @@ First run on 2026-12-15: DG1 `8086:4905` in an AMD Zen 2 machine whose firmware 
   - Cube directions with a largest component other than 1 select a level of detail that is too low where a pixel
     quad reaches beyond the edge of a face.
   - `PS_DEPTH_COUNT` does not advance for draws without `3DSTATE_WM` StatisticsEnable.
+  - Sampling a 1D surface in Y tiles, as depth always is, needs its pitch. The field is ignored for linear 1D surfaces only.
+  - A shader that writes a sample mask switches alpha to coverage off. The compiler combines both (`Isel::alpha_mask()`).
 
 ## Hardware bring-up checklist
 

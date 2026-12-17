@@ -443,6 +443,7 @@ UsbHcd* probe_ohci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     (void)r32(d.mmio, kOhciControl);
     usb_sleep_ms(ring, 50u);
 
+    usr::pci_dma_on(ring, pinfo);
     // Software reset, after which the controller has to be started within 2 ms
     w32(d.mmio, kOhciCmdStatus,   kOhciCmdHcr);
     for (uint32_t spin = 0; spin < 200000u; ++spin) {

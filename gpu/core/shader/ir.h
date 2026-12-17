@@ -411,13 +411,14 @@ bool lower_gather_lodq(const Module& in, const uint8_t* gather_unit, uint16_t lo
 constexpr uint32_t kLodqVec4sPerUnit = 5;
 
 // Copy of in where only the operations of native (double_bit() of each) are left of those on doubles. With native DAdd
-// and DMul the others become these, comparisons and conversions: division and roots are Newton steps within 2.5 ulp,
-// if kRcp, kRsq and kSqrt have a relative error of at most 2^-14 (1.7 ulp then, 8 with 2^-13): each backend has to check.
+// and DMul the others become these, comparisons and conversions: division and roots are Newton steps within 2.5 ulp.
+// start_error is the largest relative error of the backend's kRcp, kRsq and kSqrt, 2^-14 at most. From 2^-22 on the
+// reciprocal and the roots take fewer instructions.
 // Without them all is 32-bit integer and float operations, where add, mul, fma, division and root round correctly.
 // Denormals become 0, also in quotients and roots of the first case. in_turn puts the large ones of the second case in a
 // loop over both doubles: less code where each component takes an instruction of its own, but more of it is executed.
 // Every value has a temp of its own, compact_temps() packs them.
-bool lower_doubles(const Module& in, uint32_t native, Module& out, bool in_turn = false);
+bool lower_doubles(const Module& in, uint32_t native, Module& out, bool in_turn = false, float start_error = 0x1p-14f);
 
 // Drops writes to temps nobody reads and packs the temps by live range: arrays first (overlapping ones share
 // storage), then a linear scan over the rest. var_class[t] != 0 marks temps assigned more than once; without

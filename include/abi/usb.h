@@ -21,6 +21,8 @@ enum class UsbOp : uint32_t {
     kPipeOpen  = 6, // `pipe` -> pipe.id, pipe.shm_id, pipe.data
     kPipeReset = 7, // pipe `arg`: drops all transfers and restarts the data toggle
     kPipeClose = 8, // pipe `arg`
+    kReset     = 9, // resets the device through its port. The interfaces stay claimed, with setting 0; all pipes end (`gone`).
+                    // -> kErrBusy if others have claimed some, kErrNoEnt if the device did not come back as it was
 };
 
 constexpr uint32_t kUsbReqData  = 256;
@@ -38,6 +40,7 @@ struct UsbDevInfo {
     uint8_t  addr;
     uint16_t ep0_max_pkt;
     uint32_t max_buf;    // largest transfer buffer of the controller
+    uint32_t max_streams; // streams of a bulk pipe the controller supports
 };
 
 enum UsbPipeType : uint8_t { kUsbBulk = 0, kUsbIntr = 1, kUsbIsoc = 2 };
@@ -47,7 +50,7 @@ struct UsbPipeInfo {
     uint8_t  type;      // UsbPipeType
     uint16_t max_pkt;
     uint8_t  max_burst, interval;
-    uint16_t pad;
+    uint16_t streams;   // bulk streams 1 to `streams`, 0 = none
     uint32_t slots;     // power of two
     uint32_t bufs, buf_size;
     uint32_t id, shm_id;
@@ -76,7 +79,8 @@ struct UsbEvents {
 
 enum UsbXferStatus : uint32_t { kUsbPending = 0, kUsbDone = 1, kUsbError = 2 };
 
-// Transfers complete in order. All counters run freely; entry n is at n & (slots - 1).
+// Transfers complete in order, those of different streams are reported in order.
+// All counters run freely; entry n is at n & (slots - 1).
 struct UsbRing {
     uint32_t tail; // transfers queued by the client
     uint32_t done; // transfers finished by the service
@@ -86,7 +90,7 @@ struct UsbRing {
         uint32_t buf; // ~0 = zero-length packet
         uint32_t len; // requested, then transferred bytes
         uint32_t status;
-        uint32_t pad;
+        uint32_t stream; // 0 on a pipe without streams
     } xfer[];
 };
 

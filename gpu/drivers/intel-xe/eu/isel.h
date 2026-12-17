@@ -1,4 +1,4 @@
-// Intel shader compiler: instruction selection state shared by isel.cc, stage.cc, geom.cc, tess.cc, tess75.cc and compute.cc
+// Intel shader compiler: instruction selection state shared by isel.cc, fp64.cc and the files of the stages
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -28,6 +28,16 @@ enum class Gs6 : uint8_t {
     kEnd,    // s0.x = primitives streamed out
 };
 const char* lower_gs6(const gpu::shader::Module& in, const CgOptions& o, gpu::shader::Module& out);
+
+// Components an instruction writes, and those it reads of a source
+inline uint8_t written(const gpu::shader::Inst& in) {
+    const uint8_t m = in.dst.mask & gpu::shader::kMaskAll;
+    return gpu::shader::double_result(in.op) ? gpu::shader::double_words(m) : m;
+}
+inline uint8_t swizzle_read(const gpu::shader::Inst& in, uint32_t s) {
+    const uint8_t w = in.src[s].swizzle;
+    return gpu::shader::double_sources(in.op) ? gpu::shader::double_swizzle(w) : w;
+}
 
 class Isel {
 public:
@@ -60,6 +70,9 @@ private:
         uint32_t guards;
     };
     Vec<Flow> flow;
+    // temp components below 2^16 in all channels that run, noted in this block; words: the number of the block
+    Vec<uint32_t> words;
+    uint32_t block = 1;
     uint32_t top_guards = 0, ret_v = kNoV;
     // FS payload
     uint32_t bary_reg[6] = {}, src_depth_reg = 0, src_w_reg = 0, pos_reg = 0, mask_reg = 0;
@@ -111,6 +124,17 @@ private:
         bool fix = false;       // the last thread corrects the inner levels
     } tess;
 
+    // A double per channel: immediate, scalar or a register per 8 channels
+    struct Dbl {
+        Opnd h[2];
+        bool set = false;
+    };
+    struct {
+        bool on = false;
+        Vec<Dbl> held, saved; // doubles of temps and inputs in packed form; copies for the control flow around
+        Vec<uint32_t> home;   // registers of the doubles of temps that live in packed form, or kNoV
+    } fp;
+
     uint32_t new_v(uint32_t grfs, RegKind kind = RegKind::kValue);
     Opnd vtmp(Type t);
     Opnd phys(uint32_t nr, Type t);
@@ -148,6 +172,10 @@ private:
     Opnd fetch_raw(const gpu::shader::Src& s, uint32_t comp);
     Opnd fetch(const gpu::shader::Src& s, uint32_t comp, Type t, bool mods);
     int32_t push_slot(uint16_t buf, uint32_t vec4) const;
+    // Size of a buffer texture that is not the sampler's (PRM volume 4 part 1, resinfo)
+    bool buffer_size(const gpu::shader::Inst& i) const {
+        return g.verx10 < 70 && i.op == gpu::shader::Op::kTxs && i.target == gpu::shader::TexTarget::kBuffer && i.unit < kMaxTexUnits;
+    }
     Opnd push_const(uint32_t slot, uint32_t comp, Type t);
     bool overlaps(const gpu::shader::Inst& in) const;
     Opnd dst_comp(const gpu::shader::Dst& d, uint32_t c);
@@ -159,11 +187,33 @@ private:
     static Op math_op(gpu::shader::Op op, uint8_t& fn);
     void math(uint8_t fn, Opnd d, Opnd a, bool sat = false);
     void mul_word(Opnd d, Opnd a, Opnd w);
-    void imul(Opnd d, Opnd a, Opnd b);
+    void imul(Opnd d, Opnd a, Opnd b, bool word_a = false, bool word_b = false); // word: below 2^16
+    bool is_word(const gpu::shader::Src& s, uint32_t comp) const;
+    void note_words(const gpu::shader::Inst& in);
     void idiv(Opnd d, Opnd a, Opnd b, bool sign, bool rem);
     void quad_diff(Opnd d, Opnd s, uint32_t from, uint32_t to, bool sat);
     void alu(const gpu::shader::Inst& in, uint32_t c, Opnd d);
     void inst(const gpu::shader::Inst& in);
+
+    // fp64.cc
+    Dbl dbl_new(Type t);
+    uint32_t dbl_slot(gpu::shader::File f, uint32_t index, uint32_t rel, uint32_t k) const;
+    bool dbl_plan();
+    bool dbl_lives(uint32_t t, uint32_t k) const; // in packed form
+    Dbl dbl_home(uint32_t slot) const;
+    Dbl dbl_copy(const Dbl& s);
+    void dbl_mov(const Dbl& d, const Dbl& s);
+    void dbl_put(const Dbl& d, uint32_t w, Opnd v, bool fresh);
+    Dbl dbl_pack(Opnd lo, Opnd hi);
+    Dbl dbl_src(const gpu::shader::Src& s, uint32_t k);
+    Opnd dbl_word(const Dbl& d, uint32_t h, uint32_t w);
+    Opnd dbl_dword(const Dbl& d, uint32_t w, Opnd to);
+    void dbl_result(const gpu::shader::Dst& to, uint32_t k, const Dbl& d);
+    void dbl_store(const gpu::shader::Dst& to, uint32_t c, const Dbl& d, uint32_t w);
+    void dbl_op(const gpu::shader::Inst& in);
+    void dbl_forget(const gpu::shader::Dst& d, uint32_t mask);
+    void dbl_other(const gpu::shader::Inst& in);
+    void dbl_flow(const gpu::shader::Inst& in);
 
     // stage.cc: payloads, messages and the program ends
     const char* plan_constants();
@@ -191,6 +241,7 @@ private:
     void plan_distances();
     void plan_vue();
     uint32_t bary_mode(const gpu::shader::Io& io) const;
+    bool at_sample(bool centroid) const { return p.at_sample || (p.per_sample && centroid); } // barycentrics to take
     Opnd interpolated(uint32_t input, uint32_t comp, const Opnd* x, const Opnd* y); // x and y per 8 channels
     void interpolate(const gpu::shader::Inst& in);
     void bary_at(const gpu::shader::Inst& in, bool np, Opnd xy[2]);
@@ -205,6 +256,7 @@ private:
     void vue_write_vec4(uint32_t at, const Opnd* off, bool eot);
     Opnd urb_header_vec4(uint32_t rows, const Opnd* off, const Opnd* channels, bool last);
     void urb_row_vec4(Opnd msg, uint32_t row, Opnd v[4]);
+    Opnd alpha_mask(Opnd alpha, Opnd mask);
     void rt_writes();
 
     // geom.cc

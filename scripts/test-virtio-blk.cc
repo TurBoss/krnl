@@ -1,83 +1,66 @@
+// Host test of the virtio-blk queue: late and missing completions, the wrap of the index, and the reset after the time limit
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
-// Host regression test. From the repository root, run
-// c++ -std=c++20 -O2 -Iinclude -Iuser -Iblk scripts/test-virtio-blk.cc -o build/test-virtio-blk
-// build/test-virtio-blk
+// c++ -std=c++20 -O2 -Iinclude -Iuser -Iblk scripts/test-virtio-blk.cc -o build/test-virtio-blk && build/test-virtio-blk
 
-#include <cassert>
-#include "drivers/blk_drv.h"
+#include "fake-kernel.h"
 
-// Use the real queue submission code with memory-backed MMIO and a fake
-// ring call so device completion is independent of host scheduling.
-namespace usr {
-int32_t fake_ring_call(abi::IoRing&, const abi::Sqe&);
-}
-#define ring_call fake_ring_call
 #include "drivers/virtio-blk/driver.cc"
-#undef ring_call
 
 namespace {
 alignas(4096) uint8_t dma[4096];
 uint32_t regs[128];
 blk::VirtioBlkDev dev;
-unsigned irqs, yields, sleeps;
-bool stall, complete_on_irq;
+uint64_t done_at[2]; // when the next requests complete, 0 = never
 
 volatile uint16_t& used_idx() {
     return *reinterpret_cast<volatile uint16_t*>(dma + dev.used_off + 2);
 }
-} // namespace
 
-int32_t usr::fake_ring_call(abi::IoRing&, const abi::Sqe& sqe) {
-    switch (static_cast<abi::OpCode>(sqe.opcode)) {
-    case abi::OpCode::kIrqWait:
-        ++irqs;
-        if (complete_on_irq) {
-            dma[dev.buf_off + 0x300] = 0;
-            used_idx() = dev.avail_idx;
-        }
-        return 1; // Another device keeps asserting the shared line.
-    case abi::OpCode::kYield:
-        if (++yields == 1 && !stall) {
-            dma[dev.buf_off + 0x300] = 0;
-            used_idx() = 0xffff;
-        }
-        return 0;
-    case abi::OpCode::kSleep:
-        if (++sleeps == 2 && !stall) {
-            dma[dev.buf_off + 0x301] = 0;
-            used_idx() = 0;
-        }
-        return 0;
-    default:
-        assert(false);
-        return abi::kErrInval;
+void step() {
+    for (int i = 0; i < 2; ++i) {
+        if (!done_at[i] || fake::now_us < done_at[i]) continue;
+        done_at[i] = 0;
+        dma[dev.buf_off + 0x300 + i] = 0;
+        used_idx() = static_cast<uint16_t>(used_idx() + 1u);
+        fake::irq_pending = true;
     }
 }
+} // namespace
 
 int main() {
     abi::IoRing ring{};
+    usr::ring_init(ring);
+    fake::device = step;
     dev.ready = true;
-    dev.base.irq_id = 11;
+    dev.base.irq.id = 11;
     dev.mmio = reinterpret_cast<uintptr_t>(regs);
     dev.dma_va = dev.dma_pa = reinterpret_cast<uintptr_t>(dma);
     dev.avail_idx = 0xfffe;
     used_idx() = dev.avail_idx;
     const blk::DirectReq batch[] = {{false, 1, 4096, 512, 0}, {true, 2, 8192, 512, 1}};
 
-    // The second completion wraps the ring index and arrives after polling.
-    assert(blk::vblk_io_direct_batch(&dev.base, ring, batch, 2));
-    assert(irqs && yields && sleeps == 2 && dev.avail_idx == 0);
+    // The second completion wraps the index and comes later than a count of looks would allow.
+    done_at[0] = fake::now_us + 300, done_at[1] = fake::now_us + 12000000;
+    CHECK(blk::vblk_io_direct_batch(&dev.base, ring, batch, 2));
+    CHECK(dev.avail_idx == 0 && dev.base.irq.wakeups == 2 && fake::working >= 12);
 
-    // A timeout resets the device, which drops the live chain, and sets the queue up again.
+    // Another device on the line that interrupts all the time must not use up the wait.
+    fake::device = [] { step(); fake::irq_pending = true; };
+    done_at[0] = fake::now_us + 12000000;
+    CHECK(blk::vblk_io_direct_batch(&dev.base, ring, batch, 1));
+    fake::device = step;
+
+    // The time limit resets the device, which drops the live chain, and sets the queue up again.
     regs[blk::kVirtioQueueNumMax / 4] = 8;
-    stall = true;
-    assert(!blk::vblk_io_direct_batch(&dev.base, ring, batch, 1));
-    assert(dev.ready && dev.avail_idx == 0 && used_idx() == 0);
-    assert(regs[blk::kVirtioStatus / 4] == (1u | 2u | 8u | 4u));
+    const uint64_t t = fake::now_us;
+    CHECK(!blk::vblk_io_direct_batch(&dev.base, ring, batch, 1));
+    CHECK(fake::now_us - t >= blk::kIoTimeoutMs * 1000ull);
+    CHECK(dev.ready && dev.avail_idx == 0 && used_idx() == 0);
+    CHECK(regs[blk::kVirtioStatus / 4] == (1u | 2u | 8u | 4u));
 
-    // The reprogrammed queue serves the next request.
-    complete_on_irq = true;
-    assert(blk::vblk_io_direct_batch(&dev.base, ring, batch, 1));
-    assert(dev.avail_idx == 1);
+    done_at[0] = fake::now_us + 300;
+    CHECK(blk::vblk_io_direct_batch(&dev.base, ring, batch, 1));
+    CHECK(dev.avail_idx == 1);
+    return fake::result("virtio-blk");
 }

@@ -11,7 +11,7 @@ namespace {
 
 // Requirements besides the programmable pipeline (kGlsl)
 enum Need : uint8_t { kNone, kGlsl, kCube, kQuery, kNpot, kShadow, kTex3d, kInstancing, kIndepBlend, kIndepEnable, kDualSrc, kDepthClamp, kDepthFloat, kColorFloat, kSrgb, kPackedFloat, kTexArray,
-                      kInteger, kXfb, kTexLod, kRgtc, kSamples, kNormWide, kTexMs, kCubeFaces, kTexBuffer, kTimer, kCompat, kGather, kCubeArray, kRgb10Ui, kAniso, kImgRaw, kImgCopy, kTexView, kEnhanced, kDrawParams, kSampleShading, kViewports, kVertexLayer, kVertexView, kBptc, kCull, kStencilTex, kNoAttach, kSsbo, kCounters, kImages, kCompute, kTess, kGpuShader5, kSubroutine, kMirrorClamp, kTexBufferRgb, kPrecision, kEs3, kEs31, kFineDeriv, kTargetReads, kStats, kFp64, kAttrib64 };
+                      kInteger, kXfb, kTexLod, kRgtc, kSamples, kNormWide, kTexMs, kCubeFaces, kTexBuffer, kTimer, kCompat, kGather, kCubeArray, kRgb10Ui, kAniso, kImgRaw, kImgCopy, kTexView, kEnhanced, kDrawParams, kSampleShading, kViewports, kVertexLayer, kVertexView, kBptc, kCull, kStencilTex, kNoAttach, kSsbo, kCounters, kImages, kCompute, kTess, kGpuShader5, kSubroutine, kMirrorClamp, kTexBufferRgb, kPrecision, kEs3, kEs31, kFineDeriv, kTargetReads, kStats, kFp64, kAttrib64, kSpirv };
 
 struct Ext {
     const char* name;
@@ -101,6 +101,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_framebuffer_object", kGlsl},
     {"GL_ARB_framebuffer_sRGB", kSrgb},
     {"GL_ARB_get_texture_sub_image", kGlsl},
+    {"GL_ARB_gl_spirv", kSpirv},
     {"GL_ARB_half_float_pixel", kColorFloat},
     {"GL_ARB_half_float_vertex", kGlsl},
     {"GL_ARB_instanced_arrays", kInstancing},
@@ -149,6 +150,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_shader_texture_lod", kTexLod},
     {"GL_ARB_seamless_cube_map", kCubeFaces},
     {"GL_ARB_shadow", kShadow, true},
+    {"GL_ARB_spirv_extensions", kSpirv},
     {"GL_ARB_stencil_texturing", kStencilTex},
     {"GL_ARB_framebuffer_no_attachments", kNoAttach},
     {"GL_ARB_sync", kNone},
@@ -270,6 +272,7 @@ bool has(Need n) {
     case kEs3: return es3_ok();
     case kEs31: return es31_ok();
     case kStats: return stats_ok();
+    case kSpirv: return spirv_ok();
     case kPrecision: return g.pipe_caps.features2 & abi::kPipeFeat2ShaderPrecision;
     case kMirrorClamp: return mirror_clamp_ok();
     case kTexBufferRgb: return tex_buffer_rgb_ok();
@@ -299,7 +302,7 @@ consteval Need need_of(const char* name) {
 }
 
 // What a version adds: the extensions of the "New Features" lists of the core profile specifications of OpenGL 3.3 to
-// 4.5, as far as they need something of the device. GL_ARB_shader_precision is missing in 4.1 on purpose:
+// 4.6, as far as they need something of the device. GL_ARB_shader_precision is missing in 4.1 on purpose:
 // docs/gpu-3d-interface.md, "Versions"
 struct Part {
     uint8_t version;
@@ -341,6 +344,9 @@ constexpr Part kParts[] = {
     {45, "GL_ARB_clip_control"}, {45, "GL_ARB_cull_distance"}, {45, "GL_ARB_ES3_1_compatibility"}, {45, "GL_ARB_conditional_render_inverted"},
     {45, "GL_KHR_context_flush_control"}, {45, "GL_ARB_derivative_control"}, {45, "GL_ARB_direct_state_access"}, {45, "GL_ARB_get_texture_sub_image"},
     {45, "GL_KHR_robustness"}, {45, "GL_ARB_shader_texture_image_samples"}, {45, "GL_ARB_texture_barrier"},
+    {46, "GL_ARB_indirect_parameters"}, {46, "GL_ARB_pipeline_statistics_query"}, {46, "GL_ARB_polygon_offset_clamp"}, {46, "GL_KHR_no_error"},
+    {46, "GL_ARB_shader_atomic_counter_ops"}, {46, "GL_ARB_shader_draw_parameters"}, {46, "GL_ARB_shader_group_vote"}, {46, "GL_ARB_gl_spirv"},
+    {46, "GL_ARB_spirv_extensions"}, {46, "GL_ARB_texture_filter_anisotropic"}, {46, "GL_ARB_transform_feedback_overflow_query"},
 };
 
 // Minimum values of the same specifications' tables "Implementation Dependent Values". A limit of a feature above that
@@ -373,6 +379,7 @@ constexpr Limit kLimits[] = {
     {43, GL_MAX_FRAMEBUFFER_WIDTH, 16384}, {43, GL_MAX_FRAMEBUFFER_LAYERS, 2048}, {43, GL_MAX_UNIFORM_LOCATIONS, 1024},
     {44, GL_MAX_VERTEX_ATTRIB_STRIDE, 2048},
     {45, GL_MAX_CULL_DISTANCES, 8}, {45, GL_MAX_COMBINED_CLIP_AND_CULL_DISTANCES, 8}, {45, GL_MAX_SHADER_STORAGE_BLOCK_SIZE, 1 << 27},
+    {46, GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, 16},
 };
 
 bool meets(const Limit& l) {
@@ -382,7 +389,7 @@ bool meets(const Limit& l) {
     return err.ok() && (l.least < 0 ? v[0] <= l.least : v[0] >= l.least);
 }
 
-constexpr uint8_t kVersions[] = {30, 31, 32, 33, 40, 41, 42, 43, 44, 45};
+constexpr uint8_t kVersions[] = {30, 31, 32, 33, 40, 41, 42, 43, 44, 45, 46};
 
 // Besides extensions and limits. GLSL from 4.00 on follows the version of OpenGL.
 bool meets(uint32_t version) {
@@ -425,6 +432,8 @@ const char* extension_name(uint32_t i) {
 
 // GLSL ES 3.00 and the ETC2 formats on top of OpenGL 3.3
 bool es3_ok() { return gl33() && etc2_ok() && glsl_options().max_es >= 300; }
+// SPIR-V needs explicit locations and integers, which OpenGL 3.3 has
+bool spirv_ok() { return has_glsl(ctx()) && gl33(); }
 bool stats_ok() { return (ctx().pipe_caps.features2 & abi::kPipeFeat2PipelineStats) && gl30(); }
 bool es31_ok() { return es3_ok() && glsl_options().max_es >= 310; }
 
@@ -441,7 +450,7 @@ uint32_t device_version() {
 }
 
 // GLX_ARB_create_context: 3.1 is core when forward compatible and has GL_ARB_compatibility otherwise, the profile counts
-// from 3.2 on. Other versions may be later ones, as none up to 4.5 removes features of its profile.
+// from 3.2 on. Other versions may be later ones, as none up to 4.6 removes features of its profile.
 bool choose_version(const VersionRequest& want) {
     constexpr uint8_t kLastMinor[] = {5, 1, 3, 6};
     GlContext& g = ctx();
@@ -470,7 +479,7 @@ const char* version_string(bool glsl) {
 // The texts behind #version the compiler takes, the newest one in the context's profile first
 const char* glsl_version_text(uint32_t i) {
     constexpr struct { uint16_t version; const char *core, *compat; } kTexts[] = {
-        {450, "450 core", "450 compatibility"}, {440, "440 core", "440 compatibility"}, {430, "430 core", "430 compatibility"},
+        {460, "460 core", "460 compatibility"}, {450, "450 core", "450 compatibility"}, {440, "440 core", "440 compatibility"}, {430, "430 core", "430 compatibility"},
         {420, "420 core", "420 compatibility"}, {410, "410 core", "410 compatibility"}, {400, "400 core", "400 compatibility"},
         {330, "330 core", "330 compatibility"}, {150, "150 core", "150 compatibility"}, {140, "140", nullptr}, {130, "130", nullptr},
         {120, "120", nullptr}, {110, "", nullptr},

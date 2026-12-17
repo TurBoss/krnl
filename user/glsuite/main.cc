@@ -305,9 +305,10 @@ bool check_scanout(int frames) {
     return ok;
 }
 
+void count(const char* name, bool ok) { ok ? ++g_pass : ++g_fail, printf("[%s] %s\n", ok ? "PASS" : "FAIL", name); }
+
 void run_gl43(const char* only) {
-    gl43_tests([](const char* name, bool ok) { ok ? ++g_pass : ++g_fail, printf("[%s] %s\n", ok ? "PASS" : "FAIL", name); },
-               [](const char* name, const char* why) { ++g_skip, printf("[SKIP] %s: no %s\n", name, why); }, only);
+    gl43_tests(count, [](const char* name, const char* why) { ++g_skip, printf("[SKIP] %s: no %s\n", name, why); }, only);
 }
 
 int summary() {
@@ -317,11 +318,12 @@ int summary() {
 
 } // namespace
 
-// --gl43 [part of a name]: only the OpenGL 4.3 tests
+// --gl43 [part of a name]: only the OpenGL 4.3 tests; --precision [batches]: only those of the precision
 extern "C" int main(int argc, char** argv) {
     bool present = false, gl43 = false;
     const char* only = nullptr;
     const char* ppm_path = nullptr;
+    int precision = 0;
     g_argc = argc, g_argv = argv;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--present") == 0) present = true;
@@ -329,6 +331,10 @@ extern "C" int main(int argc, char** argv) {
         else if (strcmp(argv[i], "--gl43") == 0) {
             gl43 = true;
             if (i + 1 < argc && argv[i + 1][0] != '-') only = argv[++i];
+        }
+        else if (strcmp(argv[i], "--precision") == 0) {
+            precision = i + 1 < argc ? atoi(argv[i + 1]) : 0;
+            if (precision < 1) precision = 64;
         }
         else if (strcmp(argv[i], "--ppm") == 0 && i + 1 < argc) {
             ppm_path = argv[++i];
@@ -354,6 +360,10 @@ extern "C" int main(int argc, char** argv) {
     printf("[glsuite] renderer=%s %dx%d\n", renderer ? renderer : "unknown", g_W, g_H);
     if (gl43) {
         run_gl43(only);
+        return summary();
+    }
+    if (precision) {
+        precision_tests(count, skipped, precision);
         return summary();
     }
 
@@ -2380,6 +2390,28 @@ extern "C" int main(int argc, char** argv) {
                 ok = ok && !bad;
                 glBindFramebuffer(GL_READ_FRAMEBUFFER, fb);
             }
+            bool edges = true; // unscaled: pixels whose texel lies beyond an edge of the source keep their value
+            for (int k = 0; k < 32; ++k) {
+                const int x0 = k & 1 ? -5 : 7, y0 = k & 2 ? -3 : 6; // 14 x 13 texels
+                const bool mx = k & 4, my = k & 8;
+                static uint8_t got[14 * 13 * 4];
+                glClearColor(0, 0, 0, 1), glClear(GL_COLOR_BUFFER_BIT);
+                glBlitFramebuffer(mx ? x0 + 14 : x0, my ? y0 + 13 : y0, mx ? x0 : x0 + 14, my ? y0 : y0 + 13, 40, 50, 54, 63, GL_COLOR_BUFFER_BIT,
+                                  k & 16 ? GL_LINEAR : GL_NEAREST);
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+                glReadPixels(40, 50, 14, 13, GL_RGBA, GL_UNSIGNED_BYTE, got);
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, fb);
+                int bad = 0;
+                for (int y = 0; y < 13; ++y)
+                    for (int x = 0; x < 14; ++x) {
+                        const int sx = x0 + (mx ? 13 - x : x), sy = y0 + (my ? 12 - y : y);
+                        const uint32_t want = sx < 0 || sy < 0 || sx > 15 || sy > 15 ? 0u : px[sy * 16 + sx];
+                        for (int c = 0; c < 3; ++c) bad += got[(y * 14 + x) * 4 + c] != (want >> 8 * c & 0xffu);
+                    }
+                if (bad) printf("  unscaled blit %d beyond the source: %d channels differ\n", k, bad);
+                edges = edges && !bad;
+            }
+            check("blit_beyond_source", edges && glGetError() == GL_NO_ERROR);
             check("blit_scaled_clipped", ok && glGetError() == GL_NO_ERROR);
             glBindFramebuffer(GL_FRAMEBUFFER, 0), glDeleteFramebuffers(1, &fb), glDeleteTextures(1, &tex);
         }
@@ -2455,7 +2487,7 @@ extern "C" int main(int argc, char** argv) {
             check("blit_scaled_depth_stencil", ok && glGetError() == GL_NO_ERROR);
             check("depth_mipmap_average", mips);
         }
-        gl4_tests(check, skipped);
+        gl4_tests(check, skipped), precision_tests(count, skipped, 2);
     }
     run_gl43(nullptr);
 

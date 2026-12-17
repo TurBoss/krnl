@@ -73,8 +73,8 @@ bool service(Pipe* p) {
     const uint32_t tail = load(&p->ring->tail);
     while (u.tail != tail) {
         const volatile abi::UsbRing::Entry& e = p->ring->xfer[u.tail & (u.slots - 1u)];
-        const uint32_t buf = e.buf, len = e.len;
-        if (usb_pipe_submit(hcd, &u, buf, len)) continue;
+        const uint32_t buf = e.buf, len = e.len, stream = e.stream;
+        if (usb_pipe_submit(hcd, &u, buf, len, stream)) continue;
         p->broken = true;
         store(&p->ring->gone, 1u);
         return true;
@@ -139,7 +139,8 @@ int32_t open_pipe(Session* s, Device* d, abi::UsbPipeInfo* info) {
     if (iface < 0 || !claimed) return abi::kErrPerm;
     UsbHcd* hcd = d->host->hcd;
     if (!info->slots || info->slots > 256u || (info->slots & (info->slots - 1u)) || !info->bufs || info->bufs > info->slots ||
-        !info->buf_size || info->buf_size > hcd->max_buf || (info->buf_size & (info->buf_size - 1u)) || info->type > abi::kUsbIsoc) {
+        !info->buf_size || info->buf_size > hcd->max_buf || (info->buf_size & (info->buf_size - 1u)) || info->type > abi::kUsbIsoc ||
+        info->streams > hcd->max_streams) {
         return abi::kErrInval;
     }
     const uint32_t ring = (static_cast<uint32_t>(sizeof(abi::UsbRing)) + info->slots * static_cast<uint32_t>(sizeof(abi::UsbRing::Entry)) + 63u) & ~63u;
@@ -168,6 +169,7 @@ int32_t open_pipe(Session* s, Device* d, abi::UsbPipeInfo* info) {
     u.is_isoc   = info->type == abi::kUsbIsoc;
     u.max_burst = info->max_burst;
     u.interval  = info->interval;
+    u.streams   = info->streams;
     u.slots     = info->slots;
     u.bufs      = info->bufs;
     u.buf_size  = info->buf_size;
@@ -231,7 +233,7 @@ bool may_control(const Session* s, const Device* d, const SetupPacket& q) {
 void fill_info(const Device* d, abi::UsbDevInfo* i) {
     const UsbDevice& v = d->dev;
     *i = abi::UsbDevInfo{d->id, v.vendor, v.product, static_cast<uint8_t>(d->host->number), v.dev_class,
-                         static_cast<uint8_t>(v.speed), v.configs, v.config_val, v.addr, v.ep0_max_pkt, d->host->hcd->max_buf};
+                         static_cast<uint8_t>(v.speed), v.configs, v.config_val, v.addr, v.ep0_max_pkt, d->host->hcd->max_buf, d->host->hcd->max_streams};
 }
 
 int32_t attach_events(Session* s, uint32_t* shm_id) {
@@ -289,6 +291,11 @@ int32_t request(Session* s, abi::UsbRequest* shared) {
     case abi::UsbOp::kRelease:
         release(s, d);
         return abi::kErrOk;
+    case abi::UsbOp::kReset: {
+        if (d->claims.empty()) return abi::kErrPerm;
+        for (const Claim& c : d->claims) if (c.session != s->id) return abi::kErrBusy;
+        return device_reset(d) ? abi::kErrOk : abi::kErrNoEnt;
+    }
     case abi::UsbOp::kControl: {
         SetupPacket q;
         __builtin_memcpy(&q, r.setup, sizeof(q));
@@ -583,7 +590,7 @@ void device_list_changed() {
     }
 }
 
-void device_removed(Device* d) {
+void device_pipes_gone(Device* d) {
     for (Pipe* p = g_pipes; p; p = p->next) {
         if (p->dev != d) continue;
         p->dev = nullptr; // not serviced while the controller lets go of it
