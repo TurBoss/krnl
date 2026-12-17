@@ -131,8 +131,9 @@ struct Ds {
     uint64_t layer_stride;
     uint32_t pitch, bpp;
     PipeFmt fmt;
-    bool test, write, stencil;
+    bool test, write, stencil, bounds;
     PipeCompare zfunc;
+    float zmin, zmax;
     pipe::Stencil face[2]; // front, back
     DsFn quad;
     uint8_t* at(int32_t x, int32_t y) const { return base + uint64_t(y) * pitch + uint64_t(x) * bpp; }
@@ -186,6 +187,13 @@ template <PipeFmt Z> uint32_t ds_quad(const Ds& ds, uint8_t* px, uint32_t pitch,
         } else {
             zf = z[l], zsf = ldf(p);
             if constexpr (kFloatS8) sv = p[4];
+        }
+        if (ds.bounds) { // the stored depth, before the stencil test and without its updates
+            float zb;
+            if constexpr (Z == PipeFmt::kZ16Unorm) zb = static_cast<float>(zs) / 65535.0f;
+            else if constexpr (Z == PipeFmt::kZ24UnormS8Uint) zb = static_cast<float>(zs) / 16777215.0f;
+            else zb = zsf;
+            if (!(zb >= ds.zmin && zb <= ds.zmax)) continue;
         }
         bool ok = true;
         uint32_t nsv = sv;
@@ -739,8 +747,9 @@ bool Ctx::setup_targets() {
             ds.test = s.ds.depth_test, ds.write = s.ds.depth_write, ds.zfunc = s.ds.depth_func;
             ds.stencil = s.ds.stencil && pipe::fmt_has_stencil(s.zs.fmt);
             ds.face[0] = s.ds.front, ds.face[1] = s.ds.back;
-            ds.quad = select_ds(s.zs.fmt, ds.stencil);
-            ds_on = ds.test || ds.stencil;
+            ds.bounds = s.ds.bounds, ds.zmin = s.ds.zmin, ds.zmax = s.ds.zmax;
+            ds.quad = select_ds(s.zs.fmt, ds.stencil || ds.bounds); // z_quad has no bounds test
+            ds_on = ds.test || ds.stencil || ds.bounds;
             // Two unorm steps: one step at z >= 0.5 can round to the same stored value (rounded conversion)
             zres = s.zs.fmt == PipeFmt::kZ16Unorm ? 2.0f / 65536.0f : s.zs.fmt == PipeFmt::kZ24UnormS8Uint ? 2.0f / 16777216.0f : 0.0f;
         }
@@ -2245,7 +2254,7 @@ void sw_pipe_caps(abi::PipeCaps& c) {
     c.features2 = abi::kPipeFeat2SampleShading | abi::kPipeFeat2MultiViewport | abi::kPipeFeat2VertexLayer |
                   abi::kPipeFeat2TexBptc | abi::kPipeFeat2EmptySamples |
                   abi::kPipeFeat2CullDistance | abi::kPipeFeat2Tessellation | abi::kPipeFeat2FragmentStores | abi::kPipeFeat2VertexStores |
-                  abi::kPipeFeat2PipelineStats;
+                  abi::kPipeFeat2PipelineStats | abi::kPipeFeat2DepthBounds;
     c.max_patch_vertices = shader::kMaxPatchVertices, c.max_tess_level = shader::kMaxTessLevel;
     c.max_tess_vec4s = 32, c.max_patch_vec4s = 32, c.max_tess_total_vec4s = 1024;
     c.max_gather_comps = 4;

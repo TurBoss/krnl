@@ -1933,6 +1933,13 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
         st.ds.stencil = arg(1) & abi::kPipeDsStencil;
         st.ds.depth_func = static_cast<abi::PipeCompare>(arg(2) & 7);
         st.ds.front = stencil(cmd + 12), st.ds.back = stencil(cmd + 40);
+        st.ds.bounds = arg(1) & abi::kPipeDsDepthBounds;
+        if (st.ds.bounds) {
+            abi::PipeCaps caps;
+            pipe_caps(dev, caps);
+            if (!need(19) || !(caps.features2 & abi::kPipeFeat2DepthBounds)) return abi::kErrInval;
+            st.ds.zmin = argf(17), st.ds.zmax = argf(18);
+        }
         st.dirty |= pipe::kDirtyDs;
         return 0;
     case GpuCmdOp::kPipeSetRaster: {

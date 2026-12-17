@@ -218,8 +218,9 @@ struct Stencil {
 };
 
 struct DepthStencil {
-    bool depth_test = false, depth_write = false, stencil = false;
+    bool depth_test = false, depth_write = false, stencil = false, bounds = false;
     abi::PipeCompare depth_func = abi::PipeCompare::kLess;
+    float zmin = 0.0f, zmax = 1.0f; // kPipeDsDepthBounds
     Stencil front, back;
 };
 
