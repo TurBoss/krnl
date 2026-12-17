@@ -7,12 +7,7 @@
 namespace gpu::shader {
 namespace {
 
-constexpr OpInfo kOps[] = {
-#define GPU_SHADER_OP_INFO(n, s, c) {#n, s, OpClass::c},
-    GPU_SHADER_OPS(GPU_SHADER_OP_INFO)
-#undef GPU_SHADER_OP_INFO
-};
-static_assert(sizeof(kOps) / sizeof(kOps[0]) == static_cast<size_t>(Op::kCount));
+static_assert(sizeof(kOpInfo) / sizeof(kOpInfo[0]) == static_cast<size_t>(Op::kCount));
 
 // Resource limits for untrusted modules
 // Temps and immediates follow what the code can address (wire indices are 32 bits): 8 temp operands and 3
@@ -232,7 +227,6 @@ void put_reg(Out& o, File f, uint16_t buf, uint32_t idx, uint32_t rel, uint8_t r
 
 } // namespace
 
-const OpInfo& op_info(Op op) { return kOps[static_cast<uint8_t>(op) < static_cast<uint8_t>(Op::kCount) ? static_cast<uint8_t>(op) : 0]; }
 
 uint32_t Module::input(Sem sem, uint8_t index, Interp in, uint8_t mask) {
     for (uint32_t i = 0; i < inputs.size(); ++i)
