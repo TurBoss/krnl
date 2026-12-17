@@ -83,6 +83,32 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
     of 32_32.
   - Readback and uploads go through detile and blit draws. Z32FS8 detiles one plane per draw into
     the packed 8-byte texel.
+  - **HTILE (HiZ, fast depth clears)**, as radeonsi does it on GFX6-8:
+    - Who gets one: single-sampled depth gets an HTILE for level 0 only. GFX6-7 have no
+      TC-compatible HTILE, so every compressed level would need its own decompress before sampling.
+    - Layout (gcn_db_htile): placed after all levels at interleave x pipes. It is addrlib's shape
+      without TC compatibility: a dword per 8x8 tile, over pitch and rows aligned to the cache shape
+      of the depth tile mode's pipes. Each slice is aligned to 2 KiB x the pipes of GB_TILE_MODE0
+      (addrlib's m_pipes), and mip chains pow2-pad the slices. tmp/private/addr compares it with
+      addrlib on every chip table, interleave and NUM_PIPES.
+    - First bind: the HTILE is filled with HTILE_Z/ZS_UNCOMPRESSED. Binds of level 0 set:
+      - DB_Z_INFO: ALLOW_EXPCLEAR, TILE_SURFACE_ENABLE, ZRANGE_PRECISION (on unless the clear
+        value is 0), and on VI DECOMPRESS_ON_N_ZPLANES 15;
+      - DB_STENCIL_INFO: ALLOW_EXPCLEAR, or TILE_STENCIL_DISABLE without stencil;
+      - DB_DEPTH_INFO ADDR5_SWIZZLE_MASK;
+      - DB_HTILE_DATA_BASE at the layer's slice, DB_HTILE_SURFACE FULL_CACHE, DB_RENDER_OVERRIDE 0
+        (HiZ and HiS not forced off), and DB_DEPTH_CLEAR / DB_STENCIL_CLEAR.
+    - Fast clear: an unmasked clear of all of level 0 and all its layers (depth, plus stencil
+      where present) flushes the DB with FLUSH_AND_INV_DB_META. It then fills the HTILE with
+      HTILE_Z_CLEAR_REG or HTILE_ZS_CLEAR_REG by CP DMA and keeps the clear values. Other clears
+      of such a level draw, so the DB keeps the HTILE current; they never fill the planes by DMA.
+    - Decompress: before level 0 is sampled, stored to, read back, blitted from or DMA-copied
+      after draws, it is decompressed in place. This is si_blit_decompress_zs_in_place: one
+      rectangle per layer with no tests, DB_RENDER_CONTROL DEPTH_COMPRESS_DISABLE and
+      STENCIL_COMPRESS_DISABLE. radeonsi sets no RESUMMARIZE_ENABLE for it.
+    - A whole-surface DMA copy into a driver_zs drops that surface's HTILE, so its next bind
+      starts uncompressed.
+    - The debug setting hiz 0 leaves the HTILE out of new depth BOs. Existing ones keep theirs.
 - **Block-compressed layout:** elements are 4x4 blocks. Linear rows and chains count blocks, and the
   T# PITCH is in texels. Chains pow2-pad level sizes in texels first, as addrlib does.
 - **Colour chain tiling (col_tiled):** as radeonsi's si_choose_tiling. Chains are 2D_TILED_THIN1
