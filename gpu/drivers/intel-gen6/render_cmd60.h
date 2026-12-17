@@ -15,6 +15,8 @@ void emit_base(Batch& b);   // flushes, points the state bases at the batch and 
 void fill_surface(uint32_t* p, const HwSurf& h, bool rt);
 void fill_raw(uint32_t* p, uint64_t addr, uint32_t bytes);     // constants, for the sampler
 void fill_storage(uint32_t* p, uint64_t addr, uint32_t bytes); // for the data port
+// 16 bytes in place of storage buffers and images that are not bound: reads of null surfaces never return
+bool unbound_surfaces(Batch& b, const StageBind& bind, const eu::Program& p, const StageState& st);
 uint32_t border_color(Batch& b, const P::Sampler& s, const HwSurf& t);
 void fill_sampler(uint32_t* p, const P::Sampler& s, const HwSurf& t, uint32_t border_off);
 

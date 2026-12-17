@@ -990,37 +990,50 @@ const char* passthrough_control(const Module& tes, uint32_t patch_vertices, Modu
     return out.failed() ? "out of memory" : nullptr;
 }
 
+bool write_own_depth(const Module& in, Module& out) {
+    if (!out.copy_header(in)) return false;
+    out.code.clear();
+    const uint32_t at = out.input(Sem::kFragCoord);
+    out.emit(Op::kMov, odst(out.output(Sem::kDepth)), isrc(at, swz_rep(2))); // first, as the shader may return anywhere
+    for (const Inst& i : in.code) out.code.push(i);
+    return !out.failed();
+}
+
+// Coordinates of a sample that wrap: s for 1D, s and t for 2D and rectangles, s, t and r for 3D; those of cube maps do not
+static uint8_t wrapped_coords(const Inst& i) {
+    switch (i.op) {
+    case Op::kTex: case Op::kTxb: case Op::kTxl: case Op::kTxd: case Op::kTxp: case Op::kTg4: break;
+    default: return 0;
+    }
+    return i.target == TexTarget::kBuffer ? 1 : static_cast<uint8_t>((1u << offset_axes(i.target)) - 1);
+}
+
+// The coordinates of i in a temp for t, with the projective divide done
+static uint32_t divided_coords(const Inst& i, Inst& t, Module& out) {
+    const uint32_t c = out.temp();
+    if (i.op == Op::kTxp) {
+        const uint32_t r = out.temp();
+        out.emit(Op::kRcp, rdst(r, 0x1), swizzled(i.src[0], swz_rep(3)));
+        out.emit(Op::kMul, rdst(c), i.src[0], rsrc(r, swz_rep(0)));
+        t.op = Op::kTex;
+    } else {
+        out.emit(Op::kMov, rdst(c), i.src[0]);
+    }
+    return c;
+}
+
 bool clamp_tex_coords(const Module& in, const uint8_t* clamp, uint32_t units, Module& out) {
     if (!out.copy_header(in)) return false;
     out.code.clear();
     const uint32_t zero_f = out.imm_f(0.0f, 0.0f, 0.0f, 0.0f), zero_i = out.imm_u(0, 0, 0, 0);
     for (const Inst& i : in.code) {
         Inst t = i;
-        const bool coords = i.op == Op::kTex || i.op == Op::kTxb || i.op == Op::kTxl || i.op == Op::kTxd || i.op == Op::kTxp ||
-                            i.op == Op::kTg4;
-        // Coordinate components: s for 1D, s and t for 2D and rectangles, s, t and r for 3D; cube maps never clamp
-        uint8_t dims = 0;
-        switch (i.target) {
-        case TexTarget::k1D: case TexTarget::kBuffer: case TexTarget::k1DArray: case TexTarget::kShadow1D:
-        case TexTarget::kShadow1DArray: dims = 0x1; break;
-        case TexTarget::k3D: dims = 0x7; break;
-        case TexTarget::kCube: case TexTarget::kCubeArray: case TexTarget::kShadowCube: case TexTarget::kShadowCubeArray: break;
-        default: dims = 0x3; break;
-        }
-        const uint8_t mask = coords && i.unit < units ? static_cast<uint8_t>(clamp[i.unit] & dims) : 0u;
+        const uint8_t mask = i.unit < units ? static_cast<uint8_t>(clamp[i.unit] & wrapped_coords(i)) : 0u;
         if (!mask) {
             out.code.push(t);
             continue;
         }
-        const uint32_t c = out.temp();
-        if (i.op == Op::kTxp) { // the projective divide moves ahead of the clamp
-            const uint32_t r = out.temp();
-            out.emit(Op::kRcp, rdst(r, 0x1), swizzled(i.src[0], swz_rep(3)));
-            out.emit(Op::kMul, rdst(c), i.src[0], rsrc(r, swz_rep(0)));
-            t.op = Op::kTex;
-        } else {
-            out.emit(Op::kMov, rdst(c), i.src[0]);
-        }
+        const uint32_t c = divided_coords(i, t, out);
         const bool rect = i.target == TexTarget::kRect || i.target == TexTarget::kShadowRect;
         if (rect) {
             const uint32_t sz = out.temp();
@@ -1036,6 +1049,44 @@ bool clamp_tex_coords(const Module& in, const uint8_t* clamp, uint32_t units, Mo
         }
         t.src[0] = rsrc(c);
         out.code.push(t);
+    }
+    return !out.failed();
+}
+
+bool int_tex_borders(const Module& in, const TexBorder* borders, uint32_t units, Module& out) {
+    if (!out.copy_header(in)) return false;
+    out.code.clear();
+    for (const Inst& i : in.code) {
+        Inst t = i;
+        const uint8_t mask = i.unit < units ? static_cast<uint8_t>(borders[i.unit].wrap & wrapped_coords(i)) : 0u;
+        if (!mask) {
+            out.code.push(t);
+            continue;
+        }
+        const uint32_t c = divided_coords(i, t, out), o = out.temp(), at = out.temp(), texel = out.temp();
+        const bool rect = i.target == TexTarget::kRect;
+        out.emit(Op::kMov, rdst(at), rsrc(c));
+        if (rect || has_tex_offset(i)) {
+            const uint32_t size = out.temp(), off = out.imm_f(i.offset[0], i.offset[1], i.offset[2], 0.0f);
+            Inst& q = out.emit(Op::kTxs, rdst(size), msrc(out.imm_u(0, 0, 0, 0)));
+            q.unit = i.unit, q.target = i.target;
+            out.emit(Op::kI2F, rdst(size), rsrc(size));
+            if (!rect) out.emit(Op::kMul, rdst(at, mask), rsrc(c), rsrc(size));
+            out.emit(Op::kAdd, rdst(at, mask), rsrc(at), msrc(off));
+            out.emit(Op::kSge, rdst(o, mask), rsrc(at), rsrc(size));
+        } else {
+            out.emit(Op::kSge, rdst(o, mask), rsrc(at), msrc(out.imm_f(1.0f, 1.0f, 1.0f, 1.0f)));
+        }
+        out.emit(Op::kSlt, rdst(at, mask), rsrc(at), msrc(out.imm_f(0.0f, 0.0f, 0.0f, 0.0f)));
+        out.emit(Op::kOr, rdst(o, mask), rsrc(o), rsrc(at));
+        const uint8_t first = static_cast<uint8_t>(__builtin_ctz(mask));
+        for (uint8_t k = static_cast<uint8_t>(first + 1); k < 3; ++k)
+            if (mask >> k & 1) out.emit(Op::kOr, rdst(o, static_cast<uint8_t>(1u << first)), rsrc(o, swz_rep(first)), rsrc(o, swz_rep(k)));
+        t.src[0] = rsrc(c), t.dst = rdst(texel);
+        out.code.push(t);
+        const uint32_t* b = borders[i.unit].color;
+        Inst& sel = out.emit(Op::kSel, i.dst, rsrc(o, swz_rep(first)), msrc(out.imm_u(b[0], b[1], b[2], b[3])), rsrc(texel));
+        sel.exact = i.exact;
     }
     return !out.failed();
 }
