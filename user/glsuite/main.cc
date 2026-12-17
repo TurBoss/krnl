@@ -18,12 +18,14 @@ int g_fail = 0;
 char** g_argv = nullptr; // --skip <test name>: the OpenGL 4 tests not to run
 int g_argc = 0;
 
-bool skipped(const char* name) {
-    for (int i = 1; i + 1 < g_argc; ++i)
-        if (!strcmp(g_argv[i], "--skip") && !strcmp(g_argv[i + 1], name)) return true;
-    return false;
-}
 int g_skip = 0;
+
+bool skipped(const char* name, const char* why) {
+    for (int i = 1; i + 1 < g_argc && !why; ++i)
+        if (!strcmp(g_argv[i], "--skip") && !strcmp(g_argv[i + 1], name)) why = "--skip";
+    if (why) ++g_skip, printf("[SKIP] %s: %s\n", name, why);
+    return why;
+}
 int g_W = 1024;
 int g_H = 768;
 
