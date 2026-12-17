@@ -94,6 +94,7 @@ bool fence_take(Device& d, uint64_t off, uint64_t bytes, uint32_t pitch) {
 
 void color_hooks(Device& d) {
     if (!d.r3d || !d.r3d->ok || !d.tiles_x || !swizzle_agrees(d)) return;
+    d.tile_scanout = d.hsw(); // Sandy Bridge: not tried on hardware yet
     d.color_layout = color_layout_hook, d.color_show = color_show_hook, d.color_2d = color_2d_hook;
     d.color_cpu_begin = color_cpu_begin_hook, d.color_cpu_end = color_cpu_end_hook;
     d.pipe_vram_free = d.hw_vram_free, d.hw_vram_free = vram_free_hook;
