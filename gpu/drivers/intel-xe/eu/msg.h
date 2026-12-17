@@ -68,6 +68,7 @@ Msg hdc_typed(bool write, uint8_t bti, uint32_t channels, uint32_t group, const 
 Msg hdc_typed_atomic(Atomic op, uint8_t bti, uint32_t group, bool ret, const Gen& g = gfx12());
 Msg hdc_byte_scattered(bool write, uint8_t bti, uint32_t bits, uint32_t simd, const Gen& g = gfx12());
 Msg hdc_dword_scattered(bool write, uint8_t bti, uint32_t simd, const Gen& g = gfx12());
+Msg hdc_dword_atomic(Atomic op, uint8_t bti, const Gen& g); // Gfx6, SIMD8; always returns the old value
 Msg hdc_oword_block(bool write, uint8_t bti, uint32_t owords, bool aligned, const Gen& g = gfx12());
 Msg hdc_constant_block(uint8_t bti, uint32_t owords, bool aligned, const Gen& g = gfx12()); // read-only data cache
 Msg a64_untyped(bool write, uint32_t channels, uint32_t simd, const Gen& g = gfx12());

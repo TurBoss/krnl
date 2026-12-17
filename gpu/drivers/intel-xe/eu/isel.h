@@ -124,6 +124,7 @@ private:
     const gpu::shader::TempArray* array_of(uint32_t idx) const;
     Opnd array_read(const gpu::shader::Src& s, uint32_t comp);
     void array_write(const gpu::shader::Dst& d, uint32_t comp, Opnd val);
+    void port_header();
     void plan_scratch();
     const ScratchArray* scratch_array(uint32_t idx) const;
     bool in_memory(const gpu::shader::Dst& d) const;
@@ -226,6 +227,20 @@ private:
     Opnd unpack_channel(const ImageAccess& ia, const Opnd raw[4], uint32_t k);
     Opnd pack_texel(const ImageAccess& ia, const Opnd v[4], uint32_t dword = 0);
     Opnd pack_ufloat(Opnd x, uint32_t man);
+
+    // compute60.cc
+    uint32_t thread6 = 0; // register of CsThread6
+    const char* cs6_start();
+    Opnd cs6_thread(uint32_t dw) const;
+    void cs6_lanes();
+    void fence6();
+    void barrier6();
+    Opnd dwords(Opnd bytes);
+    Opnd behind(Opnd a, uint32_t add);
+    bool inside6(const gpu::shader::Inst& in, bool buf, Opnd at, bool& pred);
+    Opnd surface6(bool buf, Opnd at);
+    void mem_access6(const gpu::shader::Inst& in);
+    void mem_atomic6(const gpu::shader::Inst& in, Atomic op);
 };
 
 } // namespace fb::xe::eu::cg

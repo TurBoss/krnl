@@ -373,6 +373,56 @@ volatile int* g_handled; // shared with the parent
     for (;;) (void)usr::ring_call(g_handler_ring, usr::make_sqe(abi::OpCode::kSigReturn, 0, 0, 0, 0, 0));
 }
 
+// Whether only zeros are in n bytes of the file from `at` on.
+bool zeros(int fd, off_t at, size_t n) {
+    char b[512];
+    for (size_t done = 0; done < n;) {
+        const size_t want = n - done < sizeof(b) ? n - done : sizeof(b);
+        if (lseek(fd, at + static_cast<off_t>(done), SEEK_SET) < 0 || read(fd, b, want) != static_cast<ssize_t>(want)) return false;
+        for (size_t i = 0; i < want; ++i) if (b[i] != 0) return false;
+        done += want;
+    }
+    return true;
+}
+
+// Sizes set by one open file and seen by another.
+void sizes(const char* dir) {
+    char path[64], c = 0;
+    snprintf(path, sizeof(path), "%s/filetest.siz", dir);
+    const int a = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644), b = open(path, O_RDWR);
+    static char block[3000];
+    memset(block, 'x', sizeof(block));
+    check(write(a, block, sizeof(block)) == 3000 && lseek(b, 0, SEEK_END) == 3000, "size after a write", b);
+    check(ftruncate(b, 700) == 0 && lseek(a, 0, SEEK_END) == 700 && ftruncate(a, 2500) == 0 && zeros(b, 700, 1800), "ftruncate", errno);
+    check(pread(b, &c, 1, 699) == 1 && c == 'x', "what ftruncate leaves", c);
+    check(lseek(a, 5000, SEEK_SET) == 5000 && write(a, "y", 1) == 1 && zeros(b, 700, 4300) && read(b, &c, 1) == 1 && c == 'y', "write behind the end", c);
+    const int d = open(path, O_RDWR | O_TRUNC);
+    check(lseek(a, 0, SEEK_END) == 0 && read(a, &c, 1) == 0 && write(a, "new", 3) == 3 && holds(path, "new"), "file emptied by another open", d);
+    close(d);
+    check(rename(path, path) == 0 && holds(path, "new"), "rename to the same name", errno);
+    close(a);
+    close(b);
+    unlink(path);
+}
+
+// Open files whose name is gone or belongs to another file.
+void deleted(const char* dir) {
+    char path[64], other[64], c = 0;
+    snprintf(path, sizeof(path), "%s/filetest.siz", dir);
+    snprintf(other, sizeof(other), "%s/filetest.oth", dir);
+    const int a = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644), b = open(path, O_RDWR);
+    static char block[3000];
+    check(write(a, "new", 3) == 3 && unlink(path) == 0 && lseek(a, 0, SEEK_SET) == 0 && write(a, "gone", 4) == 4, "write to a deleted file", errno);
+    const int e = open(path, O_RDWR | O_CREAT | O_EXCL, 0644);
+    check(write(e, block, sizeof(block)) == 3000 && lseek(b, 1, SEEK_SET) == 1 && read(b, &c, 1) == 1 && c == 'o', "a deleted file beside a new one", c);
+    const int o = open(other, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    check(write(o, "old", 3) == 3 && rename(path, other) == 0 && lseek(o, 0, SEEK_SET) == 0 && read(o, &c, 1) == 1 && c == 'o' && lseek(e, 0, SEEK_END) == 3000,
+          "a replaced file", c);
+    const int open_files[] = {a, b, e, o};
+    for (const int fd : open_files) close(fd);
+    unlink(other);
+}
+
 // The processes that have an open file share its position, and write one after the other.
 void positions(const char* dir) {
     char path[64], other[64], command[300];
@@ -468,7 +518,7 @@ void positions(const char* dir) {
         usr::ring_init(g_handler_ring);
         g_handler_fd = fd;
         (void)usr::ring_call(g_handler_ring, usr::make_sqe(abi::OpCode::kSigAction, abi::kSigUsr1, reinterpret_cast<uintptr_t>(write_in_handler), 0, 0, 0));
-        for (int k = 0; k < 12; ++k) if (write(fd, record, sizeof(record)) != static_cast<ssize_t>(sizeof(record))) _exit(1);
+        for (int k = 0; k < 12 || *g_handled < 3; ++k) if (write(fd, record, sizeof(record)) != static_cast<ssize_t>(sizeof(record))) _exit(1);
         _exit(0);
     }
     int end = -1, sent = 0;
@@ -482,7 +532,7 @@ void positions(const char* dir) {
         if (text[i] == 'w') { ++run; continue; }
         ++handled, broken += run % kRecord != 0;
     }
-    check(end == 0 && run == 12 * kRecord && handled > 0 && static_cast<int>(handled) == *g_handled && broken == 0, "writes of a signal handler", static_cast<int>(handled));
+    check(end == 0 && run >= 12 * kRecord && run % kRecord == 0 && handled >= 3 && static_cast<int>(handled) == *g_handled && broken == 0, "writes of a signal handler", static_cast<int>(handled));
     free(text);
     munmap(const_cast<int*>(g_handled), 4096);
 
@@ -597,6 +647,8 @@ extern "C" int main(int argc, char** argv) {
     if (argc > 2 && strcmp(argv[1], "--directory") == 0) {
         creation(argv[2]);
         positions(argv[2]);
+        sizes(argv[2]);
+        deleted(argv[2]); // /fs and /ext2 do not keep such files yet
         printf("[filetest] %s failed=%d\n", argv[2], g_bad);
         return g_bad ? 1 : 0;
     }
@@ -612,7 +664,8 @@ extern "C" int main(int argc, char** argv) {
     environment();
     creation("/fs");
     positions("/fs");
-    if (access("/ext2/tmp", F_OK) == 0) creation("/ext2/tmp"), positions("/ext2/tmp");
+    sizes("/fs");
+    if (access("/ext2/tmp", F_OK) == 0) creation("/ext2/tmp"), positions("/ext2/tmp"), sizes("/ext2/tmp");
     short_write();
     close_on_exec();
     arguments();

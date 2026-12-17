@@ -15,6 +15,9 @@ inline constexpr uint32_t kNoV = 0xffffffffu;
 
 inline constexpr uint32_t kFirstGrf = 2;          // g0 and g1 hold thread state for the whole program
 inline constexpr uint32_t kMaxScratch = 2u << 20; // bytes per thread
+inline uint32_t max_cs_threads(const CgOptions& o) {
+    return o.cs_threads ? o.cs_threads : o.gen && o.gen->verx10 < 70 ? kMaxCsThreads6 : kMaxCsThreads;
+}
 
 // Virtual register of size GRFs. Payloads and responses of messages need consecutive registers; a message that ends the
 // thread must be sourced from g112 and up. Before Gfx7 payloads are in message registers, which cannot be read.
@@ -62,6 +65,9 @@ const char* optimize(Vec<VInst>& code, Vec<VReg>& regs, uint32_t payload, uint32
 const char* lower_constants(Vec<VInst>& code, Vec<VReg>& regs);
 // Reorders each basic block for latency while the registers in use stay below limit (sched.cc).
 const char* schedule(Vec<VInst>& code, const Vec<VReg>& regs, uint32_t payload, uint32_t limit, const Gen& g);
+
+// CS on Gfx6: the scratch memory of the thread in g0, for programs that use it (compute60.cc). thread: GRF of CsThread6
+const char* cs6_scratch(Vec<Inst>& prog, uint32_t thread);
 
 // Rewrites instructions to the forms older generations have, with align16 operands for 3 sources (legalize.cc).
 const char* legalize(Vec<Inst>& prog, const Gen& g);

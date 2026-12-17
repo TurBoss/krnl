@@ -137,6 +137,19 @@ const S::TempArray* Isel::array_of(uint32_t idx) const {
     return nullptr;
 }
 
+// Header of data port messages from g0: Gfx6 takes all of it without the offset (elk_oword_block_write_scratch), later
+// generations scratch space size and base of the thread (brw generate_scratch_header).
+void Isel::port_header() {
+    if (scratch_hdr.v != kNoV) return;
+    const bool old = g.verx10 < 70;
+    scratch_hdr = vreg(new_v(1), Type::kUD);
+    width(emit(Op::kMov, scratch_hdr, old ? phys(0, Type::kUD) : imm(0, Type::kUD)), 8).i.nomask = true;
+    auto at = [&](uint32_t dw) { return Opnd{grf(0, Type::kUD, dw * 4), scratch_hdr.v}; };
+    if (old) return void(once(emit(Op::kMov, at(2), imm(0, Type::kUD))).partial = true);
+    for (uint32_t dw = 3; dw <= 5; dw += 2)
+        once(emit(Op::kAnd, at(dw), Opnd{scalar(grf(0, Type::kUD, dw * 4)), kNoV}, imm(dw == 3 ? 0xfu : 0xfffffc00u, Type::kUD))).partial = true;
+}
+
 // Moves the largest temp arrays to scratch memory until the others fit the register budget.
 void Isel::plan_scratch() {
     Vec<ScratchArray> all;
@@ -164,20 +177,8 @@ void Isel::plan_scratch() {
     }
     if (all.failed() || mem.failed()) return fail("out of memory");
     if (mem.empty()) return;
-    // message header: scratch space size and base of this thread from g0, as brw generate_scratch_header
-    auto g0 = [](uint32_t dw) { return Opnd{scalar(grf(0, Type::kUD, dw * 4)), kNoV}; };
-    scratch_hdr = vreg(new_v(1), Type::kUD), lane_off = vtmp(Type::kUD);
-    width(emit(Op::kMov, scratch_hdr, g.verx10 < 70 ? phys(0, Type::kUD) : imm(0, Type::kUD)), 8).i.nomask = true;
-    if (g.verx10 < 70) { // all of g0, with the offset cleared (elk_oword_block_write_scratch)
-        Opnd h = scratch_hdr;
-        h.r = grf(0, Type::kUD, 8);
-        once(emit(Op::kMov, h, imm(0, Type::kUD))).partial = true;
-    }
-    for (uint32_t dw = 3; dw <= 5 && g.verx10 >= 70; dw += 2) {
-        Opnd h = scratch_hdr;
-        h.r = grf(0, Type::kUD, dw * 4);
-        once(emit(Op::kAnd, h, g0(dw), imm(dw == 3 ? 0xfu : 0xfffffc00u, Type::kUD))).partial = true;
-    }
+    port_header();
+    lane_off = vtmp(Type::kUD);
     const Opnd lane = vreg(new_v(1), Type::kUW);
     width(emit(Op::kMov, lane, imm(0x76543210u, g.verx10 < 70 ? Type::kV : Type::kUV)), 8).i.nomask = true;
     if (simd == 16) {
@@ -826,7 +827,7 @@ const char* Isel::run() {
     for (uint32_t& v : ov) v = kNoV;
     if (m.stage == S::Stage::kCompute) {
         const uint64_t n = uint64_t{m.local_size[0]} * m.local_size[1] * m.local_size[2];
-        if (n > uint64_t{simd} * kMaxCsThreads) return "workgroup needs too many threads";
+        if (n > uint64_t{simd} * max_cs_threads(o)) return "workgroup needs too many threads";
         p.simd = simd, p.many_threads = n > simd;
     }
     for (const S::StorageBuf& b : m.sbufs) p.sbuf_mask |= 1u << b.binding;

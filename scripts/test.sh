@@ -71,7 +71,7 @@ test_arch() {
         '\[sh\] \$ cat /dev/bus' \
         '\[sh\] cons\(kind=' \
         '\[sh\] \$ cat /etc/motd' \
-        '\[sh\] \$ cat /etc/version' \
+        '\[sh\] \$ cat /proc/version' \
         '\[sh\] \$ cat /tmp/note' \
         '\[sh\] hello from planB tmpfs!' \
         '\[sh\] \$ cat /net/mac' \
@@ -160,6 +160,8 @@ test_arch() {
         '\[sh\] PIPE-TO-FILE' \
         '\[sh\] bg pid=[0-9]+' \
         '\[sh\] wait pid=[0-9]+ exit=0' \
+        '\[sh\] wait pid=[0-9]+ exit=1' \
+        'PATH=/ext2/bin:/fs/bin:/boot:/nfs/[a-z0-9_]+/bin:/nfs/bin' \
         '\[kern\] killed task #5 \(tmpfs-srv\)' \
         '\[sh\] server_restart OK \(killed=#5, dead=ENOENT, respawned=#[0-9]+, read=OK\)' \
         "\[kern\] user fault isolated! killing task #$tmpfs_pid \(tmpfs-srv\)" \
@@ -179,7 +181,7 @@ test_arch() {
         '\[sh\] pipeline_out=(00000000  )?6b 72 6e 6c' \
         '\[sh\] httpd OK \(meminfo=200 fs=200 exit=0\)' \
         '\[sh\] rshd_pty OK \(rx=pty-rsh-ok exit=0\)' \
-        '\[sh\] ps mounts args argv env cwd meminfo top uptime cpuinfo cputopo cmdline rtc perf loadavg limits svc 0/ ' \
+        '\[sh\] ps mounts args argv env cwd meminfo top uptime cpuinfo cputopo cmdline version rtc perf loadavg limits svc 0/ ' \
         '\[sh\] .*ticks time bus klog rtc pci acpi dt isa null zero urandom power' \
         '\[sh\] cd: /nonexistent: no such directory' \
         '\[sh\] cd: /fs/persist: not a directory' \
@@ -223,14 +225,14 @@ test_arch() {
             echo "${out}"
             exit 1
         fi
-        if ! grep -Eq "\[sh\] etc/motd etc/version" <<<"${out}"; then
+        if ! grep -Eq "\[sh\] etc/motd" <<<"${out}"; then
             echo "FAIL (${arch}): missing sh ls multi-file output"
             echo "--- Full output ---"
             echo "${out}"
             exit 1
         fi
-        if ! grep -Eq "\[sh\] krnl 0\.16 \(planB multi-server microkernel\)" <<<"${out}"; then
-            echo "FAIL (${arch}): missing sh cat /etc/version output"
+        if ! grep -Eq "\[sh\] krnl 0\.16 \([0-9a-f]{8}(-dirty)?, " <<<"${out}"; then
+            echo "FAIL (${arch}): missing sh cat /proc/version output"
             echo "--- Full output ---"
             echo "${out}"
             exit 1
@@ -335,10 +337,11 @@ e1k_out="$(timeout 45 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M
     -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
     -device virtio-blk-pci,drive=hd0,disable-modern=on \
     -netdev user,id=net0,guestfwd=tcp:10.0.2.100:80-null -device e1000,netdev=net0,mac=52:54:00:12:34:56 \
-    -netdev user,id=net1 -device e1000,netdev=net1,mac=52:54:00:12:34:57 \
+    -netdev user,id=net1 -device e1000,netdev=net1,mac=52:54:00:12:34:57 -device pci-testdev \
     -kernel build/x86-pc-bios/krnl.elf < /dev/null 2>&1 || true)"
 for pat in \
     'e1000-net\(pci=0x[0-9a-f]+,irq=[0-9]+\)' \
+    'dma memory of a driver that did not stop its device ok' \
     '\[sh\] 52:54:00:12:34:56 \(tx=[0-9]+ rx=[0-9]+\)' \
     '\[sh\] gw=10\.0\.2\.2 mac=52:55:0a:00:02:02' \
     '\[sh\] 10\.0\.2\.2 icmp_echo_reply seq=1 ok' \
@@ -421,13 +424,14 @@ q35_out="$(timeout 60 qemu-system-x86_64 -machine q35 -smp 4 -nographic -no-rebo
     -device ide-hd,drive=hd1,bus=ide.0 \
     -drive format=raw,file=fat:rw:build/x86_64-efi/esp,if=none,id=esp0 \
     -device ide-hd,drive=esp0,bus=ide.1,bootindex=1 \
-    -device pcie-root-port,id=rp0,slot=1 \
+    -device pcie-root-port,id=rp0,slot=1 -device pci-testdev \
     -device pcie-root-port,id=rp1,slot=2 \
     -netdev user,id=net1 -device e1000,netdev=net1,bus=rp1,mac=52:54:00:12:34:57 \
     -netdev user,id=net0 -device e1000,netdev=net0,bus=rp0,mac=52:54:00:12:34:56 < /dev/null 2>&1 || true)"
 for pat in \
-    '\[acpi\] madt cpus=4 lapic=0xfee00000 ioapic=0xfec00000 iso0=2 ecam=0x[0-9a-f]+ buses=0\.\.[0-9]+' \
+    '\[acpi\] madt cpus=4 lapic=0xfee00000 ioapic=0xfec00000 ioapics=1 lines=24 iso0=2 ecam=0x[0-9a-f]+ buses=0\.\.[0-9]+' \
     '\[smp\] online_cpus=4 mask=0xf ipi_all=OK' \
+    'dma memory of a driver that did not stop its device ok' \
     '\[sh\] persistent-disk-ok' \
     '\[sh\] acpi=ok cpus=4 lapic=0xfee00000 ioapic=0xfec00000 hpet=0x[0-9a-f]+( hpet_hz=[1-9][0-9]*)? ecam=0x[0-9a-f]+ bus=0\.\.[0-9]+' \
     '\[sh\] ext2_rw OK' \
@@ -449,6 +453,21 @@ do
 done
 rm -f build/test-spare.img
 echo "PASS (x86_64-q35)"
+
+echo "=== Testing x86_64 with a second I/O APIC (microvm) ==="
+microvm_out="$(timeout 20 qemu-system-x86_64 -machine microvm,ioapic2=on,acpi=on,pcie=on,rtc=on -smp 2 -nographic -no-reboot -m 128M \
+    -kernel build/x86_64-efi/krnl.bzImage -append console=ttyS0 < /dev/null 2>&1 || true)"
+for pat in \
+    '\[acpi\] madt cpus=2 lapic=0xfee00000 ioapic=0xfec00000 ioapics=2 lines=48 ' \
+    '\[smp\] online_cpus=2 mask=0x3 ipi_all=OK'
+do
+    if ! grep -Eq "${pat}" <<<"${microvm_out}"; then
+        echo "FAIL (x86_64-microvm): missing expected pattern: ${pat}"
+        echo "${microvm_out}"
+        exit 1
+    fi
+done
+echo "PASS (x86_64-microvm)"
 
 if [[ $INTEL_PCI == 1 ]]; then
     exit 0

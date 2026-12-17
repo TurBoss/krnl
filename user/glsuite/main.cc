@@ -191,6 +191,107 @@ bool check_present() {
     return ok;
 }
 
+// Number after "<key>=" in /dev/fb0/ctl, or fallback when absent
+uint32_t ctl_field(const char* ctl, const char* key, uint32_t fallback) {
+    const char* p = strstr(ctl, key);
+    if (!p) return fallback;
+    p += strlen(key);
+    uint32_t v = 0;
+    while (*p >= '0' && *p <= '9') v = v * 10u + static_cast<uint32_t>(*p++ - '0');
+    return v;
+}
+
+// Frames of tiles in rotating colours, one tile textured, each frame read back from the shown buffer after its swap
+bool check_scanout(int frames) {
+    if (!glHasDoubleBuffer()) return false;
+    char ctl[1024]{};
+    const int cfd = open("/dev/fb0/ctl", O_RDONLY);
+    const ssize_t cn = cfd >= 0 ? read(cfd, ctl, sizeof(ctl) - 1) : -1;
+    if (cfd >= 0) close(cfd);
+    uint32_t sw = 0, sh = 0, bpp = 0;
+    if (cn <= 0 || sscanf(ctl, "%ux%ux%u", &sw, &sh, &bpp) != 3 || bpp != 32) {
+        printf("[glsuite] scanout: no 32-bit screen in /dev/fb0/ctl\n");
+        return false;
+    }
+    const uint32_t pitch = ctl_field(ctl, "pitch=", sw * 4u);
+    const int fd = open("/dev/fb0/data", O_RDONLY);
+    if (fd < 0) return false;
+    g_W = static_cast<int>(glGetWidth());
+    g_H = static_cast<int>(glGetHeight());
+    const int w = g_W < static_cast<int>(sw) ? g_W : static_cast<int>(sw);
+    const int h = g_H < static_cast<int>(sh) ? g_H : static_cast<int>(sh);
+    constexpr int kCols = 4, kRows = 3;
+    static const uint8_t kPal[kCols * kRows][3] = {
+        {255, 0, 0}, {0, 255, 0}, {0, 0, 255}, {255, 255, 0}, {255, 0, 255}, {0, 255, 255},
+        {255, 255, 255}, {128, 64, 0}, {0, 128, 64}, {64, 0, 128}, {192, 192, 64}, {32, 32, 32}};
+    const GLuint tex = make_solid_tex(8, 8, 255, 128, 0, 255);
+    uint8_t* row = static_cast<uint8_t*>(malloc(pitch));
+    bool ok = row != nullptr;
+    reset_state();
+    set_ortho_2d();
+    for (int f = 0; ok && f < frames; ++f) {
+        glClearColor(0, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        for (int t = 0; t < kCols * kRows; ++t) {
+            const uint8_t* c = kPal[(t + f) % (kCols * kRows)];
+            const float x0 = static_cast<float>(t % kCols * w / kCols), y0 = static_cast<float>(t / kCols * h / kRows);
+            const float x1 = static_cast<float>((t % kCols + 1) * w / kCols), y1 = static_cast<float>((t / kCols + 1) * h / kRows);
+            if (t == f % (kCols * kRows)) {
+                glEnable(GL_TEXTURE_2D);
+                glBindTexture(GL_TEXTURE_2D, tex);
+                glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+            }
+            glColor3ub(c[0], c[1], c[2]);
+            draw_quad(x0, y0, x1, y1);
+            glDisable(GL_TEXTURE_2D);
+        }
+        glSwapBuffers(false);
+        glFinish();
+        // Tile centres and inset corners; GL rows count from the bottom, scanout rows from the top
+        for (int t = 0; ok && t < kCols * kRows; ++t) {
+            const bool textured = t == f % (kCols * kRows);
+            const uint8_t* c = kPal[(t + f) % (kCols * kRows)];
+            const int er = textured ? 255 : c[0], eg = textured ? 128 : c[1], eb = textured ? 0 : c[2];
+            const int tx0 = t % kCols * w / kCols, ty0 = t / kCols * h / kRows;
+            const int tx1 = (t % kCols + 1) * w / kCols - 1, ty1 = (t / kCols + 1) * h / kRows - 1;
+            const int pts[5][2] = {{(tx0 + tx1) / 2, (ty0 + ty1) / 2}, {tx0 + 2, ty0 + 2}, {tx1 - 2, ty0 + 2},
+                                   {tx0 + 2, ty1 - 2}, {tx1 - 2, ty1 - 2}};
+            for (const auto& p : pts) {
+                const int sy = g_H - 1 - p[1];
+                if (sy < 0 || sy >= static_cast<int>(sh)) continue;
+                if (pread(fd, row, pitch, static_cast<off_t>(sy) * pitch) != static_cast<ssize_t>(pitch)) {
+                    printf("[glsuite] scanout frame %d: readback failed at row %d\n", f, sy);
+                    ok = false;
+                    break;
+                }
+                const uint8_t* px = row + p[0] * 4; // xrgb8888: b, g, r, x
+                if (iabs_val(px[2] - er) > 2 || iabs_val(px[1] - eg) > 2 || iabs_val(px[0] - eb) > 2) {
+                    printf("[glsuite] scanout frame %d tile %d @(%d,%d): expected %d %d %d, shown %u %u %u\n", f, t, p[0],
+                           sy, er, eg, eb, px[2], px[1], px[0]);
+                    ok = false;
+                    break;
+                }
+            }
+        }
+    }
+    // The driver's display address against gpu-srv's shown buffer, where both report them
+    const char* shown = strstr(ctl, " shown=");
+    const char* scan = strstr(ctl, " scanout=");
+    if (ok && shown && scan) {
+        char now[1024]{};
+        const int nfd = open("/dev/fb0/ctl", O_RDONLY);
+        if (nfd >= 0 && read(nfd, now, sizeof(now) - 1) > 0) {
+            const uint32_t a = ctl_field(now, " shown=", 0), b = ctl_field(now, " scanout=", 1);
+            if (a != b) printf("[glsuite] scanout: display shows %u, gpu-srv shows %u\n", b, a), ok = false;
+        }
+        if (nfd >= 0) close(nfd);
+    }
+    free(row);
+    glDeleteTextures(1, &tex);
+    close(fd);
+    return ok;
+}
+
 } // namespace
 
 extern "C" int main(int argc, char** argv) {
@@ -208,8 +309,11 @@ extern "C" int main(int argc, char** argv) {
         return 1;
     }
     if (present) {
-        const bool ok = check_present();
-        printf("[glsuite] present=%s\n", ok ? "PASS" : "FAIL");
+        const bool pok = check_present();
+        printf("[glsuite] present=%s\n", pok ? "PASS" : "FAIL");
+        const bool sok = check_scanout(24);
+        printf("[glsuite] scanout=%s\n", sok ? "PASS" : "FAIL");
+        const bool ok = pok && sok;
         glDestroyContext();
         return ok ? 0 : 1;
     }
