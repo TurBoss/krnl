@@ -1317,7 +1317,7 @@ NVT_HDRS := gpu/drivers/nv-tesla/nvt.h gpu/drivers/nv-tesla/accel.h $(wildcard g
 INTEL_RENDER := render render_rect render_shadow render_ms render_pipe render_query render_fmt
 INTEL_RENDER_HDRS := gpu/drivers/intel-common/render.h gpu/drivers/common/shader_cache.h gpu/drivers/intel-common/render_state.h gpu/drivers/intel-common/render_compute.h gpu/drivers/intel-common/device.h gpu/drivers/intel-common/hang.h gpu/core/util/sw_fmt.h gpu/core/pipe.h gpu/drivers/intel-xe/eu/cg.h
 
-GEN6_OBJS := $(patsubst %,$(USER_DIR)/fb_gen6_%.o,driver gt gtt ring blt rcs display render_gen render_state render_state60 render_compute render_compute60 layout watermark $(INTEL_RENDER)) $(USER_DIR)/fb_intel_io.o
+GEN6_OBJS := $(patsubst %,$(USER_DIR)/fb_gen6_%.o,driver gt gtt ring blt rcs display tiles crc render_gen render_state render_state60 render_compute render_compute60 layout watermark $(INTEL_RENDER)) $(USER_DIR)/fb_intel_io.o
 GEN6_HDRS := $(wildcard gpu/drivers/intel-gen6/*.h) $(INTEL_RENDER_HDRS) gpu/drivers/intel-xe/eu/gen.h gpu/drivers/intel-common/io.h gpu/drivers/intel-xe/mmio.h gpu/core/util/range_heap.h \
 	gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h user/common/lru_cache.h $(FB_DRV_H) $(ABI_HDRS) \
 	include/abi/pci.h user/common/ring_client.h user/common/stop.h user/common/shm_map.h
@@ -1362,6 +1362,10 @@ FB_DRV_OBJS := \
 ifneq ($(filter ppc mips64,$(ARCH)),)
 $(FB_DRV_OBJS) $(GPU_CORE_OBJS) $(GPU_SRV_OBJS) $(USER_DIR)/gpu-srv.elf: private USER_CXXFLAGS += -Oz
 $(FB_DRV_OBJS) $(GPU_CORE_OBJS) $(GPU_SRV_OBJS) $(USER_DIR)/gpu-srv.elf: Makefile
+endif
+ifeq ($(ARCH),mips64)
+# clang 23 -Oz leaves a branch of the interpreter out of range
+$(USER_DIR)/gpu_shader_interp.o: private USER_CXXFLAGS += -Os
 endif
 
 ifeq ($(ARCH),ppc)
@@ -1590,13 +1594,21 @@ $(USER_DIR)/glsuite.elf: user/glsuite/main.cc user/glsuite/gl4.cc user/glsuite/g
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/glsuite/gl4.cc -o $(USER_DIR)/glsuite_gl4.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/glsuite.o $(USER_DIR)/glsuite_gl4.o $(USER_GL_LIB) $(LIBC_LIB) $(USER_LIB)
 
+# What drawing puts on the screen: OpenGL frames read back from /dev/fb0/data; deployed over NFS with 2dsuite and glbench
+all: $(USER_DIR)/fbsuite.elf $(USER_DIR)/2dsuite.elf $(USER_DIR)/glbench.elf
+
+$(USER_DIR)/fbsuite.elf: user/fbsuite/main.cc user/common/fbshown.h include/GL/gl.h $(USER_GL_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/fbsuite/main.cc -o $(USER_DIR)/fbsuite.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/fbsuite.o $(USER_GL_LIB) $(LIBC_LIB) $(USER_LIB)
+
 $(USER_DIR)/glbench.elf: user/glbench/main.cc user/glbench/raster.cc user/glbench/bench.h include/GL/gl.h $(USER_GL_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/glbench/main.cc -o $(USER_DIR)/glbench.o
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/glbench/raster.cc -o $(USER_DIR)/glbench_raster.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/glbench.o $(USER_DIR)/glbench_raster.o $(USER_GL_LIB) $(LIBC_LIB) $(USER_LIB)
 
-$(USER_DIR)/2dsuite.elf: user/2dsuite/main.cc user/common/drm2d.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) include/SDL/SDL.h $(USER_SDL_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/2dsuite.elf: user/2dsuite/main.cc user/common/fbshown.h user/common/drm2d.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) include/SDL/SDL.h $(USER_SDL_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -Iinclude -c user/2dsuite/main.cc -o $(USER_DIR)/2dsuite.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/2dsuite.o $(USER_SDL_LIB) $(LIBC_LIB) $(USER_LIB)
@@ -1640,6 +1652,12 @@ $(USER_DIR)/shmbuf.elf: user/shmbuf/main.cc gpu/vk/vk_int.h $(VK_HDRS) $(ABI_HDR
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Wno-missing-field-initializers -Iinclude/libc -Igpu -c user/shmbuf/main.cc -o $(USER_DIR)/shmbuf.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/shmbuf.o $(USER_VK_LIB) $(LIBC_LIB) $(USER_LIB)
+
+# Colour buffers in the driver's layout, on the screen as well: run by hand
+$(USER_DIR)/tiletest.elf: user/tiletest/main.cc user/common/drm2d.h $(ABI_HDRS) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/tiletest/main.cc -o $(USER_DIR)/tiletest.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/tiletest.o $(LIBC_LIB) $(USER_LIB)
 
 # Speed of transfers between programs and the GPU: run by hand
 XFER_OBJS := $(patsubst %,$(USER_DIR)/xfer_%.o,main gl vk)
@@ -1710,7 +1728,7 @@ deploy-nfs: all $(USER_DIR)/gltest.elf $(USER_DIR)/glsuite.elf
 	@if [ -f $(BUILD_DIR)/krnl.bzImage ]; then cp $(BUILD_DIR)/krnl.bzImage $(NFS_DIR)/$(ARCH)/krnl.bzImage; fi
 	@if [ -f $(BUILD_DIR)/krnl64.elf ]; then cp $(BUILD_DIR)/krnl64.elf $(NFS_DIR)/$(ARCH)/krnl64.elf; fi
 	@if [ -f $(BUILD_DIR)/esp/EFI/BOOT/BOOTX64.EFI ]; then cp $(BUILD_DIR)/esp/EFI/BOOT/BOOTX64.EFI $(NFS_DIR)/$(ARCH)/BOOTX64.EFI; fi
-	@for f in gpu-srv term gltest glsuite tri3d vksuite vklost; do \
+	@for f in gpu-srv term gltest glsuite tri3d vksuite vklost fbsuite 2dsuite glbench; do \
 		if [ -f $(USER_DIR)/$$f.elf ]; then cp $(USER_DIR)/$$f.elf $(NFS_DIR)/$(ARCH)/bin/$$f; fi; \
 	done
 	@for f in $(EXT2_BIN_ELFS); do \

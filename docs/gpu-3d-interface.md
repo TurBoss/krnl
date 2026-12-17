@@ -277,7 +277,7 @@ Used by gpu-srv as soon as a driver sets the hooks. The driver chooses how a pla
 | 0, unknown | linear, as today | | |
 
 The switches are settings in `/dev/fb0/ctl` for new buffers of drivers with the four hooks and `pipe_draw`. `tile_scanout`
-starts off until tiled windows have been looked at on real displays, `set tile_scanout 1` turns it on. `tile_rt` starts on; a
+starts as `FbDev::tile_scanout` says, off unless the driver sets it for hardware where it was tried. `tile_rt` starts on; a
 driver that only wants shown buffers tiled returns false for the others. The status shows both and the number of `tiled`
 buffers. Linear stay: 2D surfaces, depth, buffers with mipmaps, the buffer that
 aliases the firmware's framebuffer, and a buffer for which video memory has no room in the tiled size.

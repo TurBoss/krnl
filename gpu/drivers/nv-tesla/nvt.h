@@ -77,6 +77,11 @@ struct Chan {
     uint32_t seq_done = 0; // last completed sequence read from USERD, refreshed only when it is behind
     bool work = false; // methods or data queued after the last fence
     bool lost = false; // a fence timed out: the channel is not used again
+    uint64_t waits = 0, wait_ns = 0, yields = 0, slow = 0; // fence_poll calls that waited, their time, yields, waits over 1 ms
+    // Slow waits by what was still busy 1 ms in: PFIFO fetching, PGRAPH, or neither; PGRAPH status and method then
+    uint64_t slow_fetch = 0, slow_gr = 0, slow_idle = 0;
+    uint32_t slow_gr_status = 0, slow_gr_mthd = 0;
+    uint64_t res_c = 0, res_c_bytes = 0, res_z = 0, res_z_bytes = 0; // colour and depth copies written back
 };
 
 struct Gr {
@@ -221,6 +226,8 @@ uint16_t cp_class(uint32_t chipset);
 void accel3d_hook(Device& d);
 void accel3d_lost(Device& d);
 void accel3d_hook_scanout(Device& d); // after nv::disp_hook: flips wait for resolved, finished rendering
+// Pitch surface (VRAM address and pitch) whose colour copy at VRAM address copy the display may read
+bool accel3d_scanout_copy(Device& d, uint64_t copy, uint64_t& key, uint32_t& pitch);
 
 // Push buffer writer: NV50 method headers (subchannel 13:15, method 2:12, count 18:28; 0x40000000 non-incr).
 class Pb {
