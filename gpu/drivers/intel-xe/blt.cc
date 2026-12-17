@@ -208,7 +208,7 @@ bool read_rect_hook(FbDev* self, uint64_t vram_off, uint32_t level_off, uint32_t
     Device& d = dev(self);
     if (off >= sys_pool(d)) return false; // the CPU reads system memory itself
     constexpr uint32_t kMinTexels = 64, kMaxSmallReads = 8, kColumn = 8192;
-    constexpr uint64_t kReadbackBytes = 1u << 20;
+    constexpr uint32_t kSlots = 4, kSlotBytes = 512u << 10; // the GPU fills some while the CPU empties others
     // Pitches from 64 KiB need the block copy, which takes positions within a column
     const bool wide = pitch >= 0x10000 || uint64_t{x} + w > 0x7fff;
     if (!d.bcs->ok || !w || !h || (wide ? !d.blt_tiled || !wide_ok(d, off, pitch, x, y, w, h) : !rect_ok(d, 4, off, pitch, x, y, w, h)))
@@ -220,32 +220,47 @@ bool read_rect_hook(FbDev* self, uint64_t vram_off, uint32_t level_off, uint32_t
     if (!t && small) return false;
     if (!t && d.r3d && !before_cpu_access(d, gpu::pipe::Mem{off, uint64_t{pitch} * (y + h)}, false)) return false;
     SysMem& m = d.readback;
-    if (!m.size && !sysmem_alloc(d, m, kReadbackBytes, d.ggtt_heap)) {
+    if (!m.size && !sysmem_alloc(d, m, kSlots * kSlotBytes, d.ggtt_heap)) {
         d.log("blt: no system memory for pixel reads, using the CPU");
         self->hw_read_rect = nullptr;
         return false;
     }
+    struct Part { uint32_t seqno, x, y, w, h, row; } parts[kSlots]; // by slot
+    uint32_t head = 0, tail = 0;                                    // parts requested and copied out
+    auto take = [&] {
+        const uint32_t slot = tail++ % kSlots;
+        const Part& p = parts[slot];
+        if (!engine_wait(*d.bcs, p.seqno)) return false;
+        const uint8_t* from = m.cpu + size_t{slot} * kSlotBytes;
+        for (uint32_t i = 0; i < p.h; ++i)
+            __builtin_memcpy(dst + size_t{p.y + i} * w + p.x, from + size_t{i} * p.row, size_t{p.w} * 4);
+        return true;
+    };
     for (uint32_t cx = 0, cw = 0; cx < w; cx += cw) {
         cw = w - cx < kColumn ? w - cx : kColumn;
-        const uint32_t row = (cw * 4 + 63) & ~63u, rows = static_cast<uint32_t>(m.size) / row, sx = x + cx;
+        const uint32_t row = (cw * 4 + 63) & ~63u, rows = kSlotBytes / row, sx = x + cx;
         for (uint32_t at = 0, n = 0; at < h; at += n) {
             n = h - at < rows ? h - at : rows;
+            if (head - tail == kSlots && !take()) return false;
+            const uint32_t slot = head % kSlots;
+            const uint64_t to = m.gtt + uint64_t{slot} * kSlotBytes;
             if (t) {
-                if (!blt_copy(d, 4, {m.gtt, row}, 0, 0, {t->mem.gtt, t->pitch, true}, sx, y + at, cw, n)) return false;
+                if (!blt_copy(d, 4, {to, row}, 0, 0, {t->mem.gtt, t->pitch, true}, sx, y + at, cw, n)) return false;
             } else if (wide) {
                 const uint64_t from = d.scanout.gtt + off + uint64_t{sx & ~15u} * 4; // bases are 64-byte aligned
-                if (!blt_copy(d, 4, {m.gtt, row}, 0, 0, {from, pitch}, sx & 15, y + at, cw, n)) return false;
+                if (!blt_copy(d, 4, {to, row}, 0, 0, {from, pitch}, sx & 15, y + at, cw, n)) return false;
             } else {
                 if (!ring_begin(d, 10)) return false;
                 emit_invalidate(d);
-                emit_fast_copy(d, m.gtt, row, 0, 0, d.scanout.gtt + off, pitch, sx, y + at, cw, n);
+                emit_fast_copy(d, to, row, 0, 0, d.scanout.gtt + off, pitch, sx, y + at, cw, n);
                 if (!emit_fini(d)) return false;
             }
-            if (!wait_idle(d)) return false;
-            for (uint32_t i = 0; i < n; ++i)
-                __builtin_memcpy(dst + size_t{at + i} * w + cx, m.cpu + size_t{i} * row, size_t{cw} * 4);
+            parts[slot] = {request_seqno(*d.bcs), cx, at, cw, n, row};
+            ++head;
         }
     }
+    while (tail != head)
+        if (!take()) return false;
     return true;
 }
 
