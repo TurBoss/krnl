@@ -206,7 +206,7 @@ enum : uint32_t {
     mClearStencil = 0x0da0, mPolyModeFront = 0x0dac, mPolySmooth = 0x0db4, mPolyOffsetPoint = 0x0dc0,
     mWatchdog = 0x0de4, mPrimRestartDa = 0x0de8, mWindowOffset = 0x0df8, mScissorEnable = 0x0e00,
     mCbAddr = 0x0f00, mCbData = 0x0f04, mGpAddress = 0x0f70, mVpAddress = 0x0f7c, mRunout = 0x0f84,
-    mColorMaskCommon = 0x0f90, mFpAddress = 0x0fa4, mUnk0fdc = 0x0fdc, mZetaAddress = 0x0fe0,
+    mColorMaskCommon = 0x0f90, mDepthBoundsRange = 0x0f9c, mFpAddress = 0x0fa4, mUnk0fdc = 0x0fdc, mZetaAddress = 0x0fe0,
     mScreenScissor = 0x0ff4, mVtxPerInstance = 0x1000, mVtxLimit = 0x1080, mVertexIdBase = 0x1118,
     mRtControl = 0x121c, mRtArrayMode = 0x1224, mZetaHoriz = 0x1228, mLinkedTsc = 0x1234, mRtHoriz = 0x1240,
     mCbDefAddress = 0x1280, mFpResultCount = 0x1298, mDepthTest = 0x12cc, mShadeModel = 0x12d4,
@@ -355,6 +355,7 @@ void pipe_after_cp(Device& d, Pb& pb);
 // Compute sampler units: TIC/TSC index of unit u in tic[u] for the bits of mask (kHwUnits entries)
 bool pipe_cp_textures(Device& d, const gpu::pipe::State& st, const Prog& pr, uint32_t* tic, uint32_t& mask, bool& written);
 const Prog* pipe_cp_variant(Device& d, Prog& base, const gpu::pipe::State& st);
+void pipe_cs_invocations(Device& d, uint64_t n); // adds a dispatch to the open kCsInvocations query
 inline constexpr uint32_t kPipeAfterCpWords = 8;
 void code_free(Device& d, Prog& pr);
 void batch_flush(Device& d);
