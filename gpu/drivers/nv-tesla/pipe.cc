@@ -512,6 +512,11 @@ PipeFmt zs_view(PipeFmt f) {
 }
 // Format a colour target draws in: depth formats bound as colour targets by the multisampled depth blits (in place
 // in their zeta storage type, as Mesa nv50_blit_set_dst) take their colour view
+// Colour BOs in the driver layout (ColorSurf::tiling): kTiled | tile mode, one block-linear level
+constexpr uint32_t kTiled = 0x100;
+inline bool placed(const P::Surface& s) { return !s.pitch || s.tiling; }
+inline bool placed(const P::Texture& t) { return t.driver_layout || t.tiling; }
+
 PipeFmt rt_view(PipeFmt f) { return P::fmt_info(f).kind == P::kDepth ? zs_view(f) : f; }
 
 // Pitch targets may draw through the colour copies, which hold raw bytes in 4-byte texels (unaligned pitches, depth),
@@ -522,7 +527,7 @@ bool colour_ok(const Device& d, const P::Surface& s) {
     if (!nv::g80::rt_fmt(rt_view(s.fmt)) || (rt_view(s.fmt) != s.fmt && s.samples < 2))
         return no(d, "colour target format", ev(s.fmt));
     if (s.samples > 1) return ms_vram(d, s) != ~0ull || no(d, "multisampled colour target");
-    if (!s.pitch) return native_slice_va(d, s) || no(d, "colour target in a driver layout");
+    if (placed(s)) return native_slice_va(d, s) || no(d, "colour target in a driver layout");
     if (bytes == 4) return pitch_surf_ok(d, s) || no(d, "colour target pitch");
     return (in_fb(d, s.mem.vram, s.mem.size) && s.width && s.height && s.width <= 8192 && s.height <= 8192 &&
             !(s.pitch % bytes) && s.pitch / bytes >= s.width && uint64_t{s.pitch} * s.height <= s.mem.size) ||
@@ -534,7 +539,8 @@ bool colour_ok(const Device& d, const P::Surface& s) {
 
 struct BlDims {
     uint32_t w = 0, h = 0, depth = 1, levels = 1, bpp = 0;
-    bool d3 = false; // depth counts the slices of a 3D texture, else layers each holding a chain
+    bool d3 = false;       // depth counts the slices of a 3D texture, else layers each holding a chain
+    uint32_t tile0 = ~0u;  // tile mode of level 0 if not the usual one (colour BOs, color_layout)
 };
 
 struct BlLevel {
@@ -543,9 +549,11 @@ struct BlLevel {
 };
 
 BlDims bl_dims(const P::Texture& t) {
+    if (t.tiling) return {t.width, t.height, 1, 1, P::fmt_info(t.fmt).bytes, false, t.tiling & 0xff};
     return {t.width, t.height, t.depth, t.levels, P::fmt_info(t.fmt).bytes, t.target == abi::PipeTexTarget::k3D};
 }
 BlDims bl_dims(const P::Surface& s) {
+    if (s.tiling) return {s.width, s.height, 1, 1, P::fmt_info(s.fmt).bytes, false, s.tiling & 0xff};
     return {s.tex_width, s.tex_height, s.depth, s.levels, P::fmt_info(s.fmt).bytes, s.target == abi::PipeTexTarget::k3D};
 }
 
@@ -560,7 +568,7 @@ inline uint32_t bl_align(uint32_t v, uint32_t a) { return (v + a - 1) & ~(a - 1)
 BlLevel bl_level(const BlDims& b, uint32_t level) {
     BlLevel o;
     for (uint32_t l = 0;; ++l) {
-        o.tile = bl_tile(mip(b.h, l)), o.pitch = bl_align(mip(b.w, l) * b.bpp, 64);
+        o.tile = l || b.tile0 == ~0u ? bl_tile(mip(b.h, l)) : b.tile0, o.pitch = bl_align(mip(b.w, l) * b.bpp, 64);
         o.rows = bl_align(mip(b.h, l), bl_tile_rows(o.tile)), o.slice = uint64_t{o.pitch} * o.rows;
         if (l == level) return o;
         o.off += o.slice * (b.d3 ? mip(b.depth, l) : 1);
@@ -613,7 +621,7 @@ BlSlice native_slice(const Device& d, const P::Surface& s) {
     BlSlice o;
     const BlDims b = bl_dims(s);
     const uint32_t slices = b.d3 ? mip(b.depth, s.level) : b.depth;
-    if (s.pitch || !in_fb(d, s.mem.vram, s.mem.size) || ((d.scanout_vram + s.mem.vram) & 0xff) || !s.width || !s.height ||
+    if (!placed(s) || !in_fb(d, s.mem.vram, s.mem.size) || ((d.scanout_vram + s.mem.vram) & 0xff) || !s.width || !s.height ||
         s.width > 8192 || s.height > 8192 || !b.w || b.w > 8192 || b.h > 8192 || s.level >= b.levels ||
         b.levels > abi::kMaxTexLevels || s.layer >= slices || bl_size(b) > s.mem.size)
         return o;
@@ -695,7 +703,7 @@ uint64_t inplace_stride(const Device& d, const P::Surface& s) {
 // Layers of a target fit its memory: pitch targets layer_stride apart (one block-linear copy of them all)
 bool layers_ok(const Device& d, const P::Surface& s) {
     if (s.layers <= 1) return true;
-    if (!s.pitch) return inplace_stride(d, s) != 0;
+    if (placed(s)) return inplace_stride(d, s) != 0;
     return s.layer_stride >= uint64_t{s.pitch} * s.height && !(s.layer_stride & 3) &&
            s.layer_stride * (s.layers - 1) + uint64_t{s.pitch} * s.height <= s.mem.size && in_fb(d, s.mem.vram, s.mem.size);
 }
@@ -731,7 +739,7 @@ bool targets_ok(const Device& d, const P::State& st) {
             const P::Surface& o = st.color[j];
             if (!o.valid()) continue;
             // slices of one native 3D texture share its memory but not their texels
-            if (!s.pitch && !o.pitch && s.mem.vram == o.mem.vram ? (s.samples > 1 ? ms_vram(d, s) == ms_vram(d, o)
+            if (placed(s) && placed(o) && s.mem.vram == o.mem.vram ? (s.samples > 1 ? ms_vram(d, s) == ms_vram(d, o)
                                                                                   : native_slice_va(d, s) == native_slice_va(d, o))
                                                                   : overlaps(s.mem.vram, s.mem.size, o.mem.vram, o.mem.size))
                 return no(d, "overlapping colour targets");
@@ -863,7 +871,7 @@ bool tex_ok(const Device& d, const P::TexBinding& tb, uint32_t& level, uint32_t&
     const uint32_t last = t.levels - 1 < t.max_level ? t.levels - 1 : t.max_level;
     if (level >= t.levels || !in_fb(d, t.mem.vram, t.mem.size)) return no(d, "texture base level or memory");
     if ((all_levels || tb.samp.mip != abi::PipeMipFilter::kNone) && last > level) levels = last - level + 1;
-    if (t.driver_layout) { // sampled in place
+    if (placed(t)) { // sampled in place
         copy = true;
         return (native_fmt(t) && bl_size(bl_dims(t)) <= t.mem.size && !((d.scanout_vram + t.mem.vram) & 0xff)) ||
                no(d, "texture in a driver layout");
@@ -1116,7 +1124,7 @@ bool acquire(Device& d, const P::State& st, Targets& t, uint32_t fill, bool fill
             if (!r.blk) return no(d, "multisampled colour view");
             continue;
         }
-        if (!s.pitch) { // driver layout, drawn in place
+        if (placed(s)) { // driver layout, drawn in place
             const BlSlice o = native_slice(d, s);
             r.blk = o.va, r.tile = o.tile, r.pitch = s.width, t.block = true;
             r.layer_stride = inplace_stride(d, s);
@@ -1646,7 +1654,7 @@ bool tex_entry(Device& d, uint32_t s, uint32_t u, const P::TexBinding& tb, uint3
         m.mem.vram = vram, m.va = base + vram, m.w = t.width << ms.sx, m.h = t.height << ms.sy, m.levels = 1;
         m.layers = t.target == abi::PipeTexTarget::k2DMSArray ? P::view_layers(t) : 1;
         make_tic_chain(d, t, m, w);
-    } else if (levels && tb.tex.driver_layout) {
+    } else if (levels && placed(tb.tex)) {
         // the whole chain from the view's first layer; the G80 class starts at the level instead (no layered chains)
         const P::Texture& t = tb.tex;
         const BlDims b = bl_dims(t);
@@ -1657,7 +1665,7 @@ bool tex_entry(Device& d, uint32_t s, uint32_t u, const P::TexBinding& tb, uint3
         m.tile = lv.tile, m.b128 = b.bpp == 16;
         m.w = mip(t.width, rebase ? level : 0), m.h = mip(t.height, rebase ? level : 0);
         m.d = b.d3 ? mip(t.depth, rebase ? level : 0) : 1, m.layers = tex_layers(t);
-        m.levels = rebase ? levels : t.levels, m.first = rebase ? 0 : level, m.count = levels;
+        m.levels = rebase ? levels : b.levels, m.first = rebase ? 0 : level, m.count = levels;
         make_tic_chain(d, t, m, w);
     } else if (levels) {
         const P::Texture& t = tb.tex;
@@ -2590,7 +2598,7 @@ enum class View { kFail, kDirect, kStaged };
 // otherwise it is resolved first. Pitch views need 64-byte pitches and 256-byte aligned bases; a valid surface
 // that misses only those is staged.
 View blit_view(Device& d, const P::Surface& s, const P::Rect& r, uint32_t fmt, Surf2d& v, CSurf*& cs) {
-    if (!s.pitch) { // driver layout
+    if (placed(s)) { // driver layout
         cs = nullptr;
         const BlSlice o = native_slice(d, s);
         v = {o.va, 0, s.width, s.height, true, fmt, o.tile};
@@ -2655,7 +2663,7 @@ bool raw_side(Device& d, const P::Surface& s, const P::Rect& r, RawSide& o) {
     const uint32_t bpp = P::fmt_info(s.fmt).bytes;
     if (uint64_t{r.x} + r.w > s.width || uint64_t{r.y} + r.h > s.height) return false;
     o.key = d.scanout_vram + s.mem.vram;
-    if (!s.pitch) {
+    if (placed(s)) {
         const BlSlice b = native_slice(d, s);
         o.tiled = true, o.va = b.va, o.bytes = s.mem.size, o.wb = b.pitch, o.h = b.rows, o.tile = b.tile;
         return o.va && o.wb <= kM2mfTiledRow;
@@ -2758,8 +2766,8 @@ bool blit_draw(FbDev* self, const P::Surface& dst, const P::Rect& area, const P:
     const P::FmtInfo &df = P::fmt_info(rt_view(dv.fmt)), &sf = P::fmt_info(sv.fmt);
     // sRGB sources decode in the TIC and sRGB targets encode, so filtering is linear (sw_pipe_blit_region)
     // a driver-layout slice is laid out as a single-level texture of its size
-    const BlSlice so = src.pitch ? BlSlice{} : native_slice(d, src);
-    if (!src.pitch && (!so.va || src.samples > 1)) return no(d, "blit source in a driver layout");
+    const BlSlice so = !placed(src) ? BlSlice{} : native_slice(d, src);
+    if (placed(src) && (!so.va || src.samples > 1)) return no(d, "blit source in a driver layout");
     if (df.kind == P::kDepth || sf.kind == P::kDepth || P::fmt_is_integer(dv.fmt) != P::fmt_is_integer(sv.fmt))
         return no(d, "blit formats dst<<8|src", ev(dst.fmt) << 8 | ev(src.fmt));
     Prog *vp = blit_vp(d), *fp = blit_fp(d);
@@ -2772,8 +2780,10 @@ bool blit_draw(FbDev* self, const P::Surface& dst, const P::Rect& area, const P:
     st.vs = reinterpret_cast<P::Shader*>(vp), st.fs = reinterpret_cast<P::Shader*>(fp);
     P::TexBinding& tb = st.tex[1][0];
     tb.tex.mem = sv.mem, tb.tex.fmt = sv.fmt, tb.tex.width = sv.width, tb.tex.height = sv.height, tb.tex.pitch = sv.pitch;
-    if (!src.pitch)
+    if (placed(src)) {
         tb.tex.mem = {sv.mem.vram + so.off, sv.mem.size - so.off}, tb.tex.target = abi::PipeTexTarget::kRect, tb.tex.driver_layout = true;
+        tb.tex.tiling = src.tiling, tb.tex.pitch = 0;
+    }
     tb.samp.wrap[0] = tb.samp.wrap[1] = tb.samp.wrap[2] = abi::PipeWrap::kClampToEdge;
     tb.samp.min = tb.samp.mag = filter, tb.samp.mip = abi::PipeMipFilter::kNone, tb.samp.unnormalized = true;
     st.cb[1][0].cpu = reinterpret_cast<const uint8_t*>(c0), st.cb[1][0].bytes = 16;
@@ -2828,7 +2838,7 @@ bool zs_convert(FbDev* self, const P::Surface& dst, const P::Rect& area, const P
     Device& d = dev(self);
     P::Surface dv = dst;
     const bool stencil = P::fmt_has_stencil(dst.fmt) && P::fmt_has_stencil(src.fmt);
-    if ((dv.fmt = zs_view(dst.fmt)) == PipeFmt::kNone || !src.pitch || src.samples > 1 || dst.samples > 1)
+    if ((dv.fmt = zs_view(dst.fmt)) == PipeFmt::kNone || placed(src) || src.samples > 1 || dst.samples > 1)
         return no(d, "depth conversion formats dst<<8|src", ev(dst.fmt) << 8 | ev(src.fmt));
     Prog *vp = blit_vp(d), *fp = zs_fp(d, dst.fmt, stencil);
     if (!vp || !fp) return no(d, "blit programs");
@@ -2863,7 +2873,7 @@ bool zs_convert(FbDev* self, const P::Surface& dst, const P::Rect& area, const P
 bool pipe_blit_region(FbDev* self, const P::Surface& dst, const P::Surface& src, const P::Blit& b) {
     const bool zs = b.mask & (abi::kPipeBlitDepth | abi::kPipeBlitStencil);
     if (dst.samples > 1 || src.samples > 1) return ms_blit_region(self, dst, src, b);
-    if (zs && (!src.pitch || !dst.pitch)) return false;
+    if (zs && (placed(src) || placed(dst))) return false;
     uint8_t cmask = 0xf;
     if (zs) {
         // scaled linear depth blits filter depth values (sw_pipe_blit_region)
@@ -2972,7 +2982,8 @@ bool draw_shadowed(FbDev* self, const P::State& st, const P::Draw& dr, uint32_t 
         const auto i = static_cast<uint32_t>(__builtin_ctz(m));
         const P::Surface& t = st.color[i];
         P::Surface sh;
-        if (t.samples > 1 || t.layers > 1 || !t.pitch) return no(d, "blend shadow of a multisampled, layered or 3D target", i);
+        if (t.samples > 1 || t.layers > 1 || (placed(t) && !native_slice_va(d, t)))
+            return no(d, "blend shadow of a multisampled or layered target", i);
         if (!shadow_surface(d, i, t, sh)) return no(d, "blend shadow memory", i);
         const uint32_t w1 = x1 < t.width ? x1 : t.width, h1 = y1 < t.height ? y1 : t.height;
         win[i] = {x0, y0, w1 > x0 ? w1 - x0 : 0, h1 > y0 ? h1 - y0 : 0};
@@ -3203,13 +3214,13 @@ bool pipe_blit(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::S
     // ones draw (blit_3d)
     const bool plain = dr.w == sr.w && dr.h == sr.h && !mirror_x && !mirror_y;
     const bool raw = (plain || (filter == abi::PipeFilter::kNearest && sb <= 4)) && sb <= 8;
-    const uint32_t k = sb == 16 && src.pitch && dst.pitch ? 4u : raw && sb == 8 && src.fmt == dst.fmt ? 2u : 1u;
+    const uint32_t k = sb == 16 && !placed(src) && !placed(dst) ? 4u : raw && sb == 8 && src.fmt == dst.fmt ? 2u : 1u;
     // sRGB texels copy raw as their linear format unless they are filtered (decoded first, as sw_pipe_blit_region)
     PipeFmt cf = dst.fmt;
     if (dst.fmt == src.fmt && P::fmt_info(cf).srgb &&
         (filter == abi::PipeFilter::kNearest || (dr.w == sr.w && dr.h == sr.h)))
         cf = cf == PipeFmt::kB8G8R8A8Srgb ? PipeFmt::kB8G8R8A8Unorm : cf == PipeFmt::kR8G8B8A8Srgb ? PipeFmt::kR8G8B8A8Unorm : cf;
-    if (sb == 16 && plain && dst.fmt == src.fmt && (!src.pitch || !dst.pitch)) {
+    if (sb == 16 && plain && dst.fmt == src.fmt && (placed(src) || placed(dst))) {
         if (raw_copy_ok(d, dst, dr, src, sr)) return raw_copy(d, dst, dr, src, sr);
         // rows past the M2MF limit: RGBA32_FLOAT on the 2D engine for every 16-byte format, as Mesa nv50_2d_format
         cf = PipeFmt::kR32G32B32A32Float;
@@ -3236,7 +3247,7 @@ bool pipe_blit(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::S
     if (dvk == View::kStaged) dv = {stage_va + doff, dpitch, dr.w * k, dr.h, false, dfmt}, d2.x = d2.y = 0;
     s2.x *= k, s2.w *= k, d2.x *= k, d2.w *= k;
     // A pitch destination changes behind its clean copies and the padded and mip copies of textures
-    if (!dcs && dst.pitch) csurf_dirty(d, dkey + uint64_t{dr.y} * dst.pitch, uint64_t{dr.h} * dst.pitch);
+    if (!dcs && !placed(dst)) csurf_dirty(d, dkey + uint64_t{dr.y} * dst.pitch, uint64_t{dr.h} * dst.pitch);
     nv::g80::BlitSpan xs[2], ys[2];
     const bool scaled = dr.w != sr.w || dr.h != sr.h, near = filter == abi::PipeFilter::kNearest;
     const uint32_t nx = nv::g80::blit_axis(d2.x, d2.w, s2.x, s2.w, mirror_x, near, xs),
@@ -3805,6 +3816,35 @@ uint32_t pipe_fmt_caps(FbDev*, PipeFmt f) {
     return c;
 }
 
+// ---- colour BOs in the driver layout (FbDev::color_layout): one block-linear level as a single-level 2D texture.
+// Shown ones get one GOB per block, the display's block-linear scanout (disp_flip); others Mesa's tile mode.
+
+bool color_layout(FbDev* self, fb::ColorSurf& s) {
+    constexpr uint32_t kShown = abi::kTexUseTarget | abi::kTexUseScanout;
+    const Device& d = dev(self);
+    const bool bgra = s.fmt == PipeFmt::kB8G8R8A8Unorm || s.fmt == PipeFmt::kB8G8R8A8Srgb;
+    if (!d.tiling || !(s.use & abi::kTexUseTarget) || !s.width || !s.height || s.width > 8192 || s.height > 8192 ||
+        (!bgra && s.fmt != PipeFmt::kR8G8B8A8Unorm && s.fmt != PipeFmt::kR8G8B8A8Srgb))
+        return false;
+    const bool shown = (s.use & kShown) == kShown && bgra && d.disp && d.disp->cls && d.disp->cls->m827d;
+    const uint32_t tile = shown ? 0 : bl_tile(s.height);
+    s.tiling = kTiled | tile, s.pitch = bl_align(s.width * 4, 64), s.align = 4096, s.shows = shown;
+    s.bytes = uint64_t{s.pitch} * bl_align(s.height, bl_tile_rows(tile));
+    return s.pitch / 64 <= 0x3ff || !shown;
+}
+
+bool color_show(FbDev* self, const fb::ColorSurf& s, bool vsync) {
+    Device& d = dev(self);
+    if (s.tiling != kTiled || !s.shows || !in_fb(d, s.vram_off, s.bytes)) return false;
+    batch_flush(d);
+    (void)fence_wait(d, fence_emit(d)); // the display reads it once the queued rendering is done
+    return nv::disp_flip(d, d.scanout_vram + s.vram_off, s.pitch / 64, vsync);
+}
+
+// No CPU view: gpu-srv copies through a linear BO with the pipe's blit.
+bool color_cpu_begin(FbDev*, const fb::ColorSurf&, const P::Rect&, bool, fb::CpuRows&) { return false; }
+void color_cpu_end(FbDev*, const fb::ColorSurf&, const P::Rect&, bool) {}
+
 void pipe_hook(Device& d) {
     if (!d.accel || !d.accel->pipe) return;
     FbDev& b = d.base;
@@ -3837,6 +3877,9 @@ void pipe_hook(Device& d) {
     b.pipe_query_result = query_result;
     b.pipe_timestamp = [](FbDev* self) { return dev(self).mmio.ns(); };
     b.pipe_tex_views = true;
+    b.color_layout = color_layout, b.color_show = color_show;
+    b.color_cpu_begin = color_cpu_begin, b.color_cpu_end = color_cpu_end;
+    b.tile_scanout = true; // flips to block-linear buffers, verified on the G86
 }
 
 // Restores what the fixed-function draws expect after the pipe path programmed the 3D object.

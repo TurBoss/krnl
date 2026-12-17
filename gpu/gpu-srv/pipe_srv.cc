@@ -25,7 +25,7 @@ struct SwReason {
 };
 gpu::Vec<SwReason> g_sw_reasons;
 constexpr char kOpShader[] = "shader", kOpDraw[] = "draw", kOpClear[] = "clear", kOpBlit[] = "blit",
-               kOpQuery[] = "query", kOpDispatch[] = "dispatch", kOpMode[] = "mode";
+               kOpQuery[] = "query", kOpDispatch[] = "dispatch", kOpMode[] = "mode", kOpCopy[] = "copy";
 
 // Pending notices, each NUL-terminated; taken from g_notice_at on
 gpu::Vec<char> g_notices;
@@ -76,6 +76,11 @@ void sw_used(const fb::FbDev* dev, const char* op, const char* why, uint32_t val
 const char* driver_why(const fb::FbDev* dev) { return dev->pipe_reason ? dev->pipe_reason : "declined, no reason given"; }
 void sw_used_driver(const fb::FbDev* dev, const char* op) { note(dev, false, op, driver_why(dev), dev->pipe_reason_val); }
 void hw_failed(const fb::FbDev* dev, const char* op) { note(dev, true, op, driver_why(dev), dev->pipe_reason_val); }
+// An operation that only the driver could do and has refused, or does not have
+int32_t refused(const fb::FbDev* dev, const char* op, bool has) {
+    if (has) return hw_failed(dev, op), abi::kErrInval;
+    return note(dev, true, op, "the driver has none", fb::FbDev::kPipeNoReasonVal), abi::kErrNotImpl;
+}
 
 void reason_clear(const fb::FbDev* dev) {
     dev->pipe_reason = nullptr, dev->pipe_reason_val = fb::FbDev::kPipeNoReasonVal, dev->pipe_reason_sw = false;
@@ -1016,7 +1021,8 @@ int32_t tex_write(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd, uint32_t wor
         if (!v.in_vram) return abi::kErrInval;
         pipe::Texture tt = t;
         tt.mem = {v.vram, v.size};
-        return dev->pipe_tex_write(dev, tt, level, layer, x, y, w, h, src) ? 0 : abi::kErrInval;
+        reason_clear(dev);
+        return dev->pipe_tex_write(dev, tt, level, layer, x, y, w, h, src) ? 0 : refused(dev, kOpCopy, true);
     }
     const uint64_t base = pipe::linear_offset(t, level, layer);
     const uint64_t pitch = uint64_t{(lw + bw - 1) / bw} * fi.bytes;
@@ -1032,8 +1038,10 @@ int32_t buf_copy(fb::FbDev* dev, uint32_t pid, uint32_t dh, uint32_t doff, uint3
     if (!bo_view(dev, dh, pid, d) || !bo_view(dev, sh, pid, s) || doff > d.size || n > d.size - doff ||
         soff > s.size || n > s.size - soff || d.tiled() || s.tiled())
         return abi::kErrInval;
-    if (hw_mode(dev) && d.in_vram && s.in_vram && dev->pipe_copy)
-        return dev->pipe_copy(dev, d.vram + doff, s.vram + soff, n) ? 0 : abi::kErrInval;
+    if (hw_mode(dev) && d.in_vram && s.in_vram && dev->pipe_copy) {
+        reason_clear(dev);
+        return dev->pipe_copy(dev, d.vram + doff, s.vram + soff, n) ? 0 : refused(dev, kOpCopy, true);
+    }
     if ((d.in_vram || s.in_vram) && dev->hw_wait_idle) dev->hw_wait_idle(dev);
     volatile uint8_t* dp = d.cpu + doff;
     const volatile uint8_t* sp = s.cpu + soff;
@@ -1188,11 +1196,12 @@ int32_t tex_copy_buffer(fb::FbDev* dev, uint32_t pid, TexCopy& c, uint32_t& budg
         const uint32_t n = most < rows - r0 ? most : rows - r0, ty = y + r0 * bw, th = n * bw < h - r0 * bw ? n * bw : h - r0 * bw;
         budget -= budget / cost ? n * cost : budget;
         if (own && !packed.resize(size_t{trow} * n)) return abi::kErrNoMem;
-        if (own && read && !dev->pipe_tex_read(dev, tt, level, layer + l, x, ty, w, th, packed.data())) return abi::kErrInval;
+        if (own) reason_clear(dev);
+        if (own && read && !dev->pipe_tex_read(dev, tt, level, layer + l, x, ty, w, th, packed.data())) return refused(dev, kOpCopy, true);
         for (uint32_t r = 0; r < n; ++r)
             tex_row_copy(own ? packed.data() + size_t{r} * trow : tv.cpu + tex_at(l, r0 + r), bv.cpu + buf_at(l, r0 + r), row, w,
                          aspect, zs, fi.bytes, to_buf);
-        if (own && !to_buf && !dev->pipe_tex_write(dev, tt, level, layer + l, x, ty, w, th, packed.data())) return abi::kErrInval;
+        if (own && !to_buf && !dev->pipe_tex_write(dev, tt, level, layer + l, x, ty, w, th, packed.data())) return refused(dev, kOpCopy, true);
         c.row += n;
         if (c.row == rows) c.row = 0, ++c.layer;
     }
@@ -1281,7 +1290,7 @@ int32_t blit(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd) {
         return cpu_blit(dev, ds, ss, b);
     }
     if (hw_mode(dev) && (!sw_fallback(dev) || !sw_linear(ds) || !sw_linear(ss)))
-        return dev->pipe_blit ? abi::kErrInval : abi::kErrNotImpl;
+        return refused(dev, kOpBlit, dev->pipe_blit);
     if (!g_sw_backend.blit) return abi::kErrNotImpl;
     if (hw_mode(dev)) dev->pipe_blit ? sw_used_driver(dev, kOpBlit) : sw_used(dev, kOpBlit, "no driver blits");
     if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
@@ -1375,7 +1384,7 @@ int32_t blit_region(fb::FbDev* dev, uint32_t pid, const uint8_t* cmd) {
     if (texels && hw_mode(dev) && dev->pipe_blit && driver_region_blit(dev, ds, ss, b)) return driver_ok(dev, kOpBlit), 0;
     if (g_fixed) return cpu_blit(dev, ds, ss, b);
     if (hw_mode(dev) && (!sw_fallback(dev) || !sw_linear(ds) || !sw_linear(ss)))
-        return dev->pipe_blit ? abi::kErrInval : abi::kErrNotImpl;
+        return refused(dev, kOpBlit, dev->pipe_blit);
     if (!g_sw_backend.blit_region) return abi::kErrNotImpl;
     if (hw_mode(dev)) {
         if (!dev->pipe_blit) sw_used(dev, kOpBlit, "no driver blits");
@@ -1477,7 +1486,7 @@ int32_t run_clear(fb::FbDev* dev, PipeClient& pc, const pipe::Clear& c) {
     reason_clear(dev);
     if (hw_mode(dev) && dev->pipe_clear && dev->pipe_clear(dev, st, c)) return driver_ok(dev, kOpClear), 0;
     if ((hw_mode(dev) && (!sw_fallback(dev) || !sw_linear(st))) || !g_sw_backend.clear)
-        return hw_mode(dev) ? abi::kErrInval : abi::kErrNotImpl;
+        return hw_mode(dev) ? refused(dev, kOpClear, dev->pipe_clear) : abi::kErrNotImpl;
     if (hw_mode(dev)) dev->pipe_clear ? sw_used_driver(dev, kOpClear) : sw_used(dev, kOpClear, "no driver clears");
     if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
     if (dev->hw_sync_front && st.ncolor > 0 && st.color[0].valid() && st.color[0].width == dev->width &&

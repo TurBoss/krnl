@@ -107,8 +107,8 @@ inline uintptr_t shm_map(abi::IoRing& ring, uint32_t id, uint32_t len = 0, uint3
     return ring_call(ring, sqe) == 0 ? static_cast<uintptr_t>(va) : 0;
 }
 
-inline int32_t shm_unmap(abi::IoRing& ring, uint32_t id) {
-    return ring_call(ring, make_sqe(abi::OpCode::kShmUnmap, id, 0, 0, 0, 201));
+inline int32_t shm_unmap(abi::IoRing& ring, uint32_t id, uint32_t flags = 0) {
+    return ring_call(ring, make_sqe(abi::OpCode::kShmUnmap, id, 0, 0, flags, 201));
 }
 
 // Scoped view over a single subpath carried by an IpcMsg (either inline in

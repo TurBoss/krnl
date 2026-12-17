@@ -23,7 +23,6 @@ constexpr uint32_t kMaxBulk = 2u << 20;
 
 uint32_t align(uint32_t v, uint32_t a) { return (v + a - 1) / a * a; }
 
-uint64_t hiz_start(uint64_t bytes) { return (bytes + 4095) & ~uint64_t{4095}; }
 bool is_color(const P::Texture& t) { return P::fmt_info(t.fmt).kind != P::kDepth; }
 uint32_t block(const P::Texture& t) { return P::fmt_info(t.fmt).compressed ? 4 : 1; }
 
@@ -167,12 +166,51 @@ bool store_small(Device& d, const P::Texture& t, uint32_t level, uint32_t slice,
     return true;
 }
 
+// The colour texture and its plane for a copy of the stencil at gtt
+bool r8_plane(const Device& d, const P::Texture& t, uint64_t gtt, P::Texture& r, Plane& p) {
+    r = t, r.fmt = P::PipeFmt::kR8Uint, r.stencil = false, r.mem.vram = 0;
+    if (!plane_of(d, r, ShadowKind::kColor, p)) return false;
+    p.start = gtt - pool_gtt(d);
+    return true;
+}
+
 } // namespace
+
+uint64_t native_r8_bytes(const Device& d, const P::Texture& t) {
+    P::Texture r;
+    Plane p;
+    return r8_plane(d, t, 0, r, p) ? p.y.bytes : 0;
+}
+
+bool native_r8_surface(const Device& d, const P::Texture& t, uint64_t gtt, HwSurf& out) {
+    P::Texture r;
+    Plane p;
+    if (!r8_plane(d, t, gtt, r, p)) return false;
+    place(d, r.mem, p, out);
+    out.native = false, out.format = p.a.view; // min_lod and layer are those of the view already
+    return true;
+}
+
+bool native_r8_copy(Device& d, const P::Texture& t, uint64_t gtt) {
+    P::Texture r;
+    Plane from, to;
+    if (!plane_of(d, t, ShadowKind::kStencil, from) || !r8_plane(d, t, gtt, r, to)) return false;
+    gpu::Vec<CopyRect> list;
+    for (uint32_t l = 0; l < t.levels; ++l)
+        for (uint32_t k = 0; k < layer_count(t); ++k) {
+            CopyRect c;
+            c.src = elements(d, t, from, l, k, c.sx, c.sy), c.dst = elements(d, r, to, l, k, c.dx, c.dy);
+            c.w = minify(t.width, l), c.h = minify(t.height, l);
+            if (!list.push(c)) return false;
+        }
+    return rect_copies(d, list.data(), static_cast<uint32_t>(list.size()));
+}
 
 P::Texture native_texture(const P::Surface& s) {
     P::Texture t;
     t.fmt = s.fmt, t.mem = s.mem, t.driver_layout = !s.driver_zs, t.driver_zs = s.driver_zs;
     t.width = s.width, t.height = s.height;
+    if (s.samples > 1) return t.samples = s.samples, t.depth = s.depth, t;
     if (!s.driver_zs) t.target = s.target, t.width = s.tex_width, t.height = s.tex_height, t.depth = s.depth, t.levels = s.levels;
     return t;
 }
@@ -202,8 +240,10 @@ uint64_t native_size(const Device& d, const P::Texture& t) {
 
 bool native_hiz(const Device& d, const P::Texture& t, uint32_t level, HwSurf& s) {
     Plane p[2];
-    const uint32_t n = is_native(t) && !is_color(t) && !hw_caps(d).zs_combined ? planes(d, t, p) : 0;
-    const uint64_t bytes = n ? hiz_size(d, t) : 0, start = bytes ? hiz_start(p[n - 1].start + p[n - 1].y.bytes) : 0;
+    if (is_color(t) || hw_caps(d).zs_combined) return false;
+    const uint32_t n = is_native(t) ? planes(d, t, p) : 0;
+    const uint64_t end = t.samples > 1 ? ms_plane_bytes(d, t) : n ? p[n - 1].start + p[n - 1].y.bytes : 0;
+    const uint64_t bytes = end ? hiz_size(d, t) : 0, start = hiz_start(end);
     if (!bytes || t.mem.size < start + bytes || !hiz_place(d, t, level, s.hiz)) return false;
     s.hiz.addr += pool_gtt(d) + t.mem.vram + start;
     return true;
@@ -273,6 +313,7 @@ bool native_write(Device& d, const P::Texture& t, uint32_t level, uint32_t slice
     const auto* from = static_cast<const uint8_t*>(data);
     const uint32_t row = r.w * P::fmt_info(t.fmt).bytes;
     if (!r.w || !r.h) return true;
+    stencil_wrote(d, t.mem);
     if (!hiz_access(d, t, level, 1, slice, 1, true, whole(t, level, px))) return false;
     if (store_small(d, t, level, slice, r, from)) return true;
     const uint32_t fit = kMaxBulk / row;
@@ -339,6 +380,7 @@ bool native_copy(Device& d, const P::Texture& t, uint32_t level, uint32_t slice,
     if (!region_draws(d, t, level, slice, r, aspect, lin, to_mem, list) || !rect_copies(d, list.data(), static_cast<uint32_t>(list.size())))
         return false;
     if (to_mem) shadows_gpu_wrote(d, m);
+    else if (aspect != abi::kPipeCopyDepth) stencil_wrote(d, t.mem);
     return true;
 }
 
@@ -347,6 +389,7 @@ bool native_move(Device& d, const P::Surface& dst, const P::Rect& dr, const P::S
     const P::Texture to = native_texture(dst), from = native_texture(src);
     const uint32_t row = dr.w * copy_bytes(to, aspect);
     if (!dr.w || !dr.h) return true;
+    if (aspect != abi::kPipeCopyDepth) stencil_wrote(d, to.mem);
     if (!staging(d, uint64_t{row} * dr.h)) return false;
     if (aspect != abi::kPipeCopyStencil && (!hiz_access(d, from, src.level, 1, src.layer, 1, false, false) ||
                                             !hiz_access(d, to, dst.level, 1, dst.layer, 1, true, whole(to, dst.level, dr) && !same_image(dst, src))))
