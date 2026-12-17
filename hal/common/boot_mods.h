@@ -103,6 +103,10 @@ extern const uint8_t g_mod_vkdemo_start[];
 extern const uint8_t g_mod_vkdemo_end[];
 extern const uint8_t g_mod_glgears_start[];
 extern const uint8_t g_mod_glgears_end[];
+#if defined(__riscv)
+extern const uint8_t g_mod_bench_rt_start[];
+extern const uint8_t g_mod_bench_rt_end[];
+#endif
 #if defined(__x86_64__) || defined(__i386__)
 extern const uint8_t g_mod_intel_temp_drv_start[];
 extern const uint8_t g_mod_intel_temp_drv_end[];
@@ -178,6 +182,9 @@ inline uint32_t fill_boot_modules(BootModule* mods) {
     add("gldemo",       g_mod_gldemo_start,   g_mod_gldemo_end);
     add("vkdemo",       g_mod_vkdemo_start,   g_mod_vkdemo_end);
     add("glgears",      g_mod_glgears_start,  g_mod_glgears_end);
+#if defined(__riscv)
+    add("bench_rt",     g_mod_bench_rt_start, g_mod_bench_rt_end);
+#endif
 #if defined(__x86_64__) || defined(__i386__)
     add("intel-temp-drv", g_mod_intel_temp_drv_start, g_mod_intel_temp_drv_end);
     add("intel-power-drv", g_mod_intel_power_drv_start, g_mod_intel_power_drv_end);
