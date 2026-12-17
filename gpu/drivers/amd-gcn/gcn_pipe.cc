@@ -15,7 +15,7 @@ size_t gcn_settings_str(const GcnDev* d, char* buf, size_t p) {
         const char* key;
         bool on;
     } set[] = {{" upload_gpu=", d->upload_gpu}, {" ring_write=", d->ring_write}, {" tex_2d=", d->tex_2d},
-               {" fast_clear=", d->fast_clear}, {" hiz=", d->hiz}};
+               {" fast_clear=", d->fast_clear}, {" hiz=", d->hiz}, {" dma_clear=", d->dma_clear}};
     for (const auto& s : set) p = usr::append_str(buf, p, s.key), buf[p++] = s.on ? '1' : '0';
     return p;
 }
@@ -366,9 +366,11 @@ struct VtxFmtDesc {
 };
 
 // Vertex attribute formats by component size and kind (ac_get_vtx_format_info): 8 / 16 / 32-bit components, one,
-// two or four of them (three only of 32 bits); missing components read 0, 0, 1
+// two or four of them (three only of 32 bits), and the packed 2_10_10_10 and 10_11_11; missing components read 0, 0, 1
 VtxFmtDesc map_vtx_fmt(P::PipeFmt f) {
     if (!P::fmt_is_vertex(f)) return {};
+    if (f == P::PipeFmt::kR10G10B10A2Unorm) return {kGcnBufFmt2_10_10_10, kGcnBufNumUnorm, {4u, 5u, 6u, 7u}, true};
+    if (f == P::PipeFmt::kR11G11B10Float) return {kGcnBufFmt10_11_11, kGcnBufNumFloat, {4u, 5u, 6u, 1u}, true};
     const P::FmtInfo& fi = P::fmt_info(f);
     const uint32_t cb = fi.comps ? fi.bytes / fi.comps : 0u;
     if (fi.srgb || fi.comps * cb != fi.bytes || (fi.comps == 3u && cb != 4u) || (cb == 1u && fi.kind == P::kFloat))
@@ -1926,6 +1928,65 @@ void gs_reset(Emit&& emit) {
     pm4_set_context_reg(emit, kCtxVgtGsInstanceCnt, 0u);
 }
 
+// The draw's bottom-of-pipe fence, and its VRAM ranges for CPU writes without ring_write: what it reads, and its
+// targets (written). Draws that store, stream out or count stay untracked; clean: no untracked work before it.
+void track_draw(GcnDev* d, const P::State& st, bool clean) {
+    if (!d->wb_va) return void(d->untracked = true);
+    auto emit = [d](uint32_t dw) { gcn_ring_emit(d, dw); };
+    ++d->draw_fence;
+    pm4_event_write_eop(emit, kEventBottomOfPipeTs, kEventIdxEop, d->wb_mc + kWbDrawIdx * 4u, 1u, 0u, d->draw_fence, 0u, 0u);
+    const auto* wb = reinterpret_cast<const volatile uint32_t*>(d->wb_va);
+    const uint32_t passed = abi::le32_to_cpu(wb[kWbDrawIdx]);
+    size_t keep = 0u;
+    for (size_t i = 0u; i < d->busy.size(); ++i)
+        if (static_cast<int32_t>(d->busy[i].seq - passed) > 0) d->busy[keep++] = d->busy[i];
+    d->busy.resize(keep);
+    bool ok = clean && !st.so.nbuf && !st.gfx_stores && !st.count_samples && !st.count_prims;
+    for (const auto& stage : st.gfx_sbuf)
+        for (const P::Mem& m : stage) ok = ok && !m.size;
+    for (const auto& stage : st.gfx_img)
+        for (const P::Image& im : stage) ok = ok && !im.bound();
+    auto add = [&](const P::Mem& m, bool write) {
+        if (ok && m.size) ok = d->busy.push({m.vram, m.vram + m.size, d->draw_fence, write});
+    };
+    for (const P::VertexBuffer& vb : st.vb) add(vb.mem, false);
+    if (st.ib.index_bytes) add(st.ib.mem, false);
+    for (const auto& stage : st.cb)
+        for (const P::CBuf& cb : stage) add(cb.mem, false);
+    for (const auto& stage : st.tex)
+        for (const P::TexBinding& tb : stage)
+            if (tb.tex.fmt != P::PipeFmt::kNone) add(tb.tex.mem, false);
+    for (uint32_t i = 0u; i < st.ncolor; ++i)
+        if (st.color[i].valid()) add(st.color[i].mem, true);
+    if (st.zs.valid()) add(st.zs.mem, true);
+    d->untracked = !ok;
+    d->tracked_work = d->ring_work;
+}
+
+// Before a CPU write of [lo, hi): the tracked draws that read the range have passed their fences; idle after
+// untracked work or for a range a draw renders to (its data may still sit in the CB and DB caches)
+void cpu_write_wait(GcnDev* d, uint64_t lo, uint64_t hi) {
+    if (!d->ring_ready) return;
+    if (d->untracked || d->ring_work != d->tracked_work) return gcn_wait_idle(&d->base);
+    uint32_t need = 0u;
+    bool used = false;
+    for (size_t i = 0u; i < d->busy.size(); ++i) {
+        const GcnBusy& b = d->busy[i];
+        if (b.lo >= hi || lo >= b.hi) continue;
+        if (b.write) return gcn_wait_idle(&d->base);
+        need = b.seq, used = true; // in fence order
+    }
+    if (!used) return;
+    const auto* wb = reinterpret_cast<const volatile uint32_t*>(d->wb_va);
+    if (d->ring_wptr != d->ring_committed_wptr) gcn_ring_commit(d);
+    for (uint32_t spin = 0u; spin < 5000000u; ++spin) {
+        if ((spin & 31u) == 0u) gcn_hdp_flush(d);
+        if (static_cast<int32_t>(abi::le32_to_cpu(wb[kWbDrawIdx]) - need) >= 0) return;
+        asm volatile("" ::: "memory");
+    }
+    gcn_wait_idle(&d->base); // the idle path takes down a hung ring
+}
+
 // Multisampling as radeonsi's si_emit_msaa_config and si_emit_sample_locations: the rasterizer takes the targets'
 // samples with kPipeRsMultisample, else every sample follows the pixel centre. The standard locations (gpu::pipe)
 // in 1/16 pixel from the centre for all four pixels of the quad, centroid priority by distance from the centre.
@@ -2031,6 +2092,8 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     if (!st.vs || !st.fs) return no(d, "program pair");
     if (dr.count == 0u) return true;
     if (!fc_resolve_state(d, st) || !hz_resolve_state(d, st)) return false;
+    const bool clean = !d->untracked && d->ring_work == d->tracked_work; // resolves are untracked work
+    const uint32_t idles = d->idles;
     const bool has_zs = st.zs.valid() && (st.ds.depth_test || st.ds.depth_write || st.ds.stencil || d->db_decompress);
     if (has_zs) hz_of(d, st.zs, true);
     if (d->vb_write_off + 65536u > d->vb_pool_bytes) gcn_wait_idle(self);
@@ -2201,7 +2264,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     for (uint32_t b = 0u; b < st.so.nbuf; ++b)
         if (!so_position(d, st.so.buf[b].mem.vram, st.so.buf[b].mem.vram + st.so.buf[b].mem.size, st.so.append, so_pos[b]))
             return false;
-    if (!gcn_ring_wait_space(d, 448u + (st.so.nbuf || st.count_prims ? kSoDwords : 0u) + (gs ? kGsDwords : 0u)))
+    if (!gcn_ring_wait_space(d, 456u + (st.so.nbuf || st.count_prims ? kSoDwords : 0u) + (gs ? kGsDwords : 0u)))
         return false;
     auto emit = [d](uint32_t dw) { gcn_ring_emit(d, dw); };
 
@@ -2681,6 +2744,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     if (st.so.nbuf) so_end(d, st, so_pos, emit);
     if (gs) gs_reset(emit); // later draws, blits and the 2D path run VS and PS only
     else if (st.count_prims) pm4_set_context_reg(emit, kCtxVgtStrmoutConfig, 0u);
+    track_draw(d, st, clean || d->idles != idles); // an idle during the draw passed the work before it
 
     // Defer CB+DB flush across back-to-back draws to the same render target, but kick the CP
     // ring every ~2048 dwords so the GPU overlaps execution with CPU command generation.
@@ -3080,6 +3144,7 @@ uint8_t float_to_unorm8(float v) {
     return static_cast<uint8_t>(v * 255.0f + 0.5f);
 }
 
+bool cb_linear_pitch_ok(const P::Surface& s);
 bool pipe_clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
     gcn_op(gcn_dev(self), 'C');
     GcnDev* d = gcn_dev(self);
@@ -3181,7 +3246,8 @@ bool pipe_clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
     const bool gpu_zs = !zs_why && (cd || cs);
     gcn_pipe_flush_rt(d);
 
-    // Whole unmasked RGBA8 rows fill by CP DMA; masked, scissored or other formats draw a rectangle
+    // Clears draw rectangles as radeonsi's (the CB and DB write faster than CP DMA); whole unmasked single-sample RGBA8
+    // rows fill by CP DMA with dma_clear and at linear pitches the CB does not take
     if (gpu_color) {
         for (uint32_t i = 0u; i < st.ncolor; ++i) {
             const P::Surface& s = st.color[i];
@@ -3190,7 +3256,8 @@ bool pipe_clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
             if (m == 0u) continue;
             const P::Rect r = clear_rect(st, s.width, s.height);
             if (r.w == 0u || r.h == 0u) continue;
-            if (m != 0xFu || col_layout(s) || (s.fmt != P::PipeFmt::kR8G8B8A8Unorm && s.fmt != P::PipeFmt::kB8G8R8A8Unorm)) {
+            if (!(d->dma_clear || !cb_linear_pitch_ok(s)) || m != 0xFu || col_layout(s) || s.samples > 1u ||
+                (s.fmt != P::PipeFmt::kR8G8B8A8Unorm && s.fmt != P::PipeFmt::kB8G8R8A8Unorm)) {
                 if (!clear_color_draw(d, s, m, r, c)) return false;
                 continue;
             }
@@ -3220,14 +3287,14 @@ bool pipe_clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
         }
     }
 
-    // Whole planes fill by CP DMA (a constant does not depend on the tiling); scissored or stencil-masked clears and
-    // those of level 0s with HTILE (which the DB keeps up to date) draw
+    // Whole planes of multisampled depth and with dma_clear fill by CP DMA (a constant does not depend on the
+    // tiling); others, scissored or stencil-masked clears and level 0s with HTILE (the DB keeps it current) draw
     if (gpu_zs) {
         if (st.zs.driver_zs) gcn_zs_seen(d, st.zs.mem.vram, st.zs.fmt, st.zs.width, st.zs.height, st.zs.pitch);
         const P::Rect r = clear_rect(st, st.zs.width, st.zs.height);
         const bool whole = r.x == 0u && r.y == 0u && r.w == st.zs.width && r.h == st.zs.height;
         if (r.w == 0u || r.h == 0u) {
-        } else if (!whole || (cs && swmask != 0xFFu) || hz_of(d, st.zs, true)) {
+        } else if (!(d->dma_clear || st.zs.samples > 1u) || !whole || (cs && swmask != 0xFFu) || hz_of(d, st.zs, true)) {
             if (!clear_zs_draw(d, st.zs, cd, cs, swmask, r, c)) return false;
         } else {
             const uint64_t db_mc = d->vram_mc_base + st.zs.mem.vram;
@@ -3303,7 +3370,7 @@ bool pipe_write_rows_hook(FbDev* self, uint64_t dst, uint64_t pitch, const void*
     if (ring_write_ok(d, dst, pitch, row, rows)) return ring_write(d, dst, pitch, static_cast<const uint8_t*>(data), row, rows);
     volatile uint8_t* p = gcn_mem_cpu(d, dst, pitch * (rows - 1u) + row);
     if (!p) return false;
-    if (d->ring_ready) gcn_wait_idle(self);
+    cpu_write_wait(d, dst, dst + pitch * (rows - 1u) + row);
     const auto* s = static_cast<const uint8_t*>(data);
     for (uint32_t r = 0u; r < rows; ++r)
         for (uint32_t i = 0u; i < row; ++i) p[pitch * r + i] = s[size_t{r} * row + i];
@@ -3319,7 +3386,7 @@ bool pipe_write_hook(FbDev* self, uint64_t dst, const void* data, uint32_t bytes
     volatile uint8_t* p = gcn_mem_cpu(d, dst, bytes);
     if (!p) return false;
     if (bytes == 0u) return true;
-    if (d->ring_ready) gcn_wait_idle(self);
+    cpu_write_wait(d, dst, dst + bytes);
     const auto* s = static_cast<const uint8_t*>(data);
     const uint32_t dw = ((dst & 3u) == 0u) ? (bytes >> 2) : 0u;
     if (dw > 0u) {
@@ -4715,8 +4782,9 @@ bool emit_fence(GcnDev* d, const GcnQSlot& s) {
     return true;
 }
 
-P::Query* query_create_hook(FbDev* self, abi::PipeQueryType type) {
+P::Query* query_create_hook(FbDev* self, abi::PipeQueryType type, uint32_t stream) {
     using T = abi::PipeQueryType;
+    if (stream) return no(gcn_dev(self), "query of a vertex stream"), nullptr;
     if (type != T::kSamplesPassed && type != T::kFence && type != T::kPrimsGenerated && type != T::kPrimsWritten)
         return no(gcn_dev(self), "query type", pipe_ev(type)), nullptr;
     GcnQuery* q = gpu::make<GcnQuery>();
@@ -4799,7 +4867,7 @@ QueryState query_result_hook(FbDev* self, P::Query* hq, bool wait, uint64_t& val
 } // namespace
 
 // Debug settings of /dev/fb0/ctl "set <key> <value>": scratch_waves (cap, 0 = computed), scratch_even, sync, tex_2d,
-// tex_nobc, cpu_flip, novsync, upload_gpu, ring_write, fast_clear, hiz, trace
+// tex_nobc, cpu_flip, novsync, upload_gpu, ring_write, fast_clear, hiz, dma_clear, trace
 bool hw_set_hook(FbDev* self, const char* key, size_t len, uint32_t v) {
     GcnDev* d = gcn_dev(self);
     auto is = [&](const char* k) {
@@ -4822,6 +4890,7 @@ bool hw_set_hook(FbDev* self, const char* key, size_t len, uint32_t v) {
         return d->fast_clear = v != 0u, ok;
     }
     if (is("hiz")) return d->hiz = v != 0u, true; // for depth BOs sized afterwards
+    if (is("dma_clear")) return d->dma_clear = v != 0u, true;
     if (is("trace")) {
         d->dbg_trace = v != 0u, d->trace_copies = v == 2u, d->trace_next = 0u, d->trace_parsed = d->ring_wptr, d->trace_ops.clear(), d->trace_vb.clear();
         return true;

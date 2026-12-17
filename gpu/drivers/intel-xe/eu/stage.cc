@@ -90,7 +90,10 @@ const char* Isel::plan_constants() {
     for (const S::Inst& in : m.code) driver |= in.op == S::Op::kInterpO;
     Vec<PushRef> cand;
     if (driver) cand.push({kDriverCb, 0});
-    for (const S::Image& i : m.images) cand.push({kDriverCb, 1u + i.unit});
+    for (const S::Image& i : m.images) {
+        cand.push({kDriverCb, 1u + i.unit});
+        if (const ImageAccess a = image_access(i.unit); a.tiled && a.bytes) cand.push({kDriverCb, kImagePlace + i.unit});
+    }
     uint32_t sizes = 0;
     for (const S::StorageBuf& b : m.sbufs) sizes |= g.verx10 < 70 ? 1u << b.binding / 4 : 0;
     for (uint32_t k = 0; k < kMaxBufs / 4; ++k)
@@ -382,8 +385,8 @@ const char* Isel::prologue() {
         p.fs_inputs.push({io.sem, io.index, flat});
         p.prim_id |= io.sem == S::Sem::kPrimitiveId;
         if (!flat) mode[i] = bary_mode(io), p.bary_mask |= 1u << mode[i];
-        // Gfx6 has no centroid values for unlit pixels, which the derivatives of the others need (elk_private.h)
-        if (!flat && io.centroid && g.verx10 < 70) p.bary_mask |= 1u << (mode[i] - 1), unlit = true;
+        // no centroid values for unlit pixels, which the derivatives of the others need (PRM, Barycentric Interpolation Mode)
+        if (!flat && io.centroid && g.verx10 < 80) p.bary_mask |= 1u << (mode[i] - 1), unlit = true;
     }
     for (const S::Inst& x : m.code) {
         if (!S::is_interp(x.op) || mode[x.src[0].index] == ~0u) continue;

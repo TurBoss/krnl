@@ -176,9 +176,11 @@ per command. Larger payloads corrupted terminal text on HD 3000. Wider rows use 
   (`HwCaps::system_copies`).
 - Stream output keeps its write offsets in registers, saved to memory after each draw.
 - Compute shaders run through the media pipeline (`render_compute.cc`): `MEDIA_VFE_STATE`, push constants by `MEDIA_CURBE_LOAD`,
-  `GPGPU_WALKER`, shared memory in an L3 partition. Images are raw buffers (`HwCaps::raw_images`), as there are no typed
-  reads but of 32 bit formats; the program packs and unpacks the texels. Such a surface has at most 1 GiB
-  (`HwCaps::raw_range`, Haswell PRM, `RENDER_SURFACE_STATE`, Height). Sandy Bridge counts 16 bytes an entry, up to 2 GiB.
+  `GPGPU_WALKER`, shared memory in an L3 partition. Images are raw buffers (`HwCaps::raw_images`), the program packs and unpacks
+  the texels: typed reads do not have all formats. The PRM (3D-Media-GPGPU Engine, p. 213) has two lists with the same title and an
+  empty project column. The first ends at 64 bits (`R16G16B16A16_UINT`) and fits what Mesa does on Haswell, the second has 128 bit
+  formats, too. Which one is for Haswell is open. Such a surface has at most 1 GiB (`HwCaps::raw_range`, Haswell PRM,
+  `RENDER_SURFACE_STATE`, Height). Sandy Bridge counts 16 bytes an entry, up to 2 GiB.
 - The counts of an indirect dispatch must not be 0 (Haswell PRM volume 7, "MMIO Registers for GPGPU Indirect Dispatch"). With
   0 x 5 x 5 groups the render engine of a Surface Pro 3 did not get done within minutes. A predicate skips such a walker.
 - All graphics stages read and write storage buffers and images (`HwCaps::storage_range`, `gfx_stores`), as compute shaders do.
@@ -350,15 +352,89 @@ The failures, from the logs of that run unless stated:
 Haswell passes 140 tests that are skipped here. 54 ask for `GL_ARB_texture_cube_map_array`, 80 for 6 or 8 samples, and
 `blit-mismatched-samples` for more than one sample count. 5 print no reason, by name they want 8 samples.
 
-## Native layouts (design, not built)
+## Native layouts of Haswell
+
+Textures and depth buffers exist once, in the layout of the hardware (`HwCaps::native_layout`, `render_native.cc`). There is no
+linear copy and no shadow that has to follow. `layout.cc` places them; a host test compares it with Mesa's `isl` for formats, sizes,
+levels, layers and 3D (583311 checks).
+
+| Surface | Layout |
+|---|---|
+| colour, 2D and cubes, arrays | Y tiles; levels and layers are named by number in the surface state |
+| 3D textures | Y tiles, level l has 2^l slices beside each other |
+| 1D textures | linear |
+| depth | Y tiles, `HALIGN_8` for D16 |
+| stencil | W tiles of their own behind the depth, 8 row alignment |
+
+- `RENDER_SURFACE_STATE` knows X and Y tiles only. Copies of stencil take the Y view of the W tiles with swizzled coordinates.
+- A 3D render target is a 3D surface with the depth of level 0 (`HwSurf::volume`) and names its slice. When such a surface is
+  sampled, `MinimumArrayElement` does not count, so a blit takes a slice as a 2D surface with `X Offset` and `Y Offset`
+  (`native_source()`). The PRM allows those for tiled surfaces, in steps of 4 and 2 texels.
+- Images stay raw buffers for all formats. The program calculates the byte in the Y tiles (`Isel::y_tiled()`) from the place of
+  the level and the distance of its layers, which are pushed for each image.
+- The sampler reads no W tiles. A texture that samples the stencil (`HwCaps::stencil_views`, `GL_ARB_stencil_texturing`) gets a
+  copy of it as R8_UINT in Y tiles (`r8_surface()`), a shadow made at the first use. Everything that writes stencil marks it as
+  stale (`stencil_wrote()`), then the next use copies all levels and layers again. With samples it keeps their interleaving
+  (`MSFMT_DEPTH_STENCIL`), which the PRM allows for `ld2dms`.
+
+Surface Pro 3, the same tree (20565f1b), kernel and clients, with and without `native_layout`. Quake as in "Quake on the Surface",
+modes as the game reports them, three runs each; `glbench raster` at 2160x1440 with a texture of 4096x4096:
+
+| Test | without | with |
+|---|---|---|
+| Quake 640 x 480 windowed, linear window | 448.9, 449.5, 449.6 fps | 450.3, 452.9, 451.8 fps |
+| Quake 640 x 480 windowed, X-tiled window | 558.7, 501.1, 557.7 fps | 579.0, 572.7, 577.2 fps |
+| Quake 2160 x 1440 windowed, linear window | 106.7, 106.7, 106.7 fps | 106.8, 106.9, 106.7 fps |
+| Quake 2160 x 1440 windowed, X-tiled window | 140.0, 140.2, 140.3 fps | 140.4, 140.3, 140.5 fps |
+| sample 1:1 along rows | 1742 us | 1597 us |
+| sample 1:1 along columns | 3637 us | 1725 us |
+| sample minified, trilinear | 3383 us | 2014 us |
+| sample magnified, linear | 874 us | 867 us |
+| 16 layers, back to front | 2432 us | 2460 us |
+
+So sampling gets faster where the texels are far apart in rows. Quake gains 3 % in the small window and nothing in the large one,
+where depth and colour take the time; its textures are small. `glsuite` 142 pass, 1 skipped; `vksuite` 1677 checks, `2dsuite` 2203
+pass, all without failures.
+
+### Hierarchical depth
+
+Depth buffers of one sample have a hierarchical buffer behind depth and stencil (`hiz_size()`, `hiz_place()`, `emit_hiz75()`).
+`render_hiz.cc` in intel-common knows which levels and layers are current; `set hiz 0` in `/dev/fb0/ctl` turns it off.
+
+- It has 16 bytes for 8x4 pixels in Y tiles. The hardware derives the place of layers from the depth buffer, with an alignment
+  of 8 (Haswell PRM, "Hierarchical Depth Buffer"); the host test compares pitch, size and distance with `isl`.
+- Clear, depth resolve and ambiguate are `RECTLIST` draws of whole 8x4 blocks. Level 0 is enlarged to them if that moves no
+  layer; a smaller level whose size is no multiple of 8x4 has no hierarchical depth.
+- Depth flush and depth stall are `PIPE_CONTROL`s of their own.
+- A clear of a part of the buffer is a draw. Written as colour it needed a resolve and an ambiguate of the whole buffer, and
+  Quake, which clears 640x480 of 2160x1440, went from 577 to 513 fps.
+- Not yet: multisampled depth, and the fast clear of aligned parts.
+
+Surface Pro 3, one build, `set hiz 0` and 1; Quake X-tiled, modes as the game reports them, `glbench raster` at 2160x1440:
+
+| Test | hiz 0 | hiz 1 |
+|---|---|---|
+| Quake 2160 x 1440 windowed | 140.9, 140.9, 140.9 fps | 213.8, 215.1, 214.4 fps |
+| Quake 640 x 480 windowed | 577.3, 573.5, 578.3 fps | 608.3, 610.5, 608.2, 594.3, 603.1 fps |
+| clear depth | 1079 us | 111 us |
+| clear depth and stencil | 1332 us | 274 us |
+| 16 layers, front to back | 837 us | 152 us |
+| 16 layers, back to front | 2418 us | 1038 us |
+| frame: clear, 16 layers, swap | 43.6 ms | 15.0 ms |
+
+`glsuite` (with `depth_clears`) 149 pass, `vksuite` 2715 checks, `2dsuite` 2203 pass, all without failures.
+
+## Native layouts (design)
+
+Textures and depth are built for Haswell, see above. This section stays as the plan for Gen6 and for fast colour clears on both.
 
 The rule is in coding-style.md, "GPU Data Paths". The shared part (`intel-common`: surfaces only in the native layout, no
 `render_shadow.cc`) belongs to the intel-xe work. This section says what Gen6 and Gen7.5 need from it, in its four steps.
 
 Sources: [P] Sandy Bridge PRM, [M] Mesa 27 (`isl`, `blorp`, `crocus`), [L] Linux i915, [C] our code. Nothing here was tried on
-hardware. "To check" marks what no source settles.
+hardware when it was written. "To check" marks what no source settles.
 
-### Today [C]
+### Gen6 today [C]
 
 | Surface | Linear original | Second copy |
 |---|---|---|
@@ -558,6 +634,51 @@ Some tests of plain `glbench`, 1024x768: clear colour 207, clear depth 287, 16 l
 170 for each, `update 16x16 + draw` 27, `update 256x256 + draw` 164.
 
 The Air has no numbers yet.
+
+### Quake on the Surface
+
+TyrQuake (NQ, GL) without changes to its renderer, linked to the libGL of the same commit. `demo1` of the registered game, 969
+frames, three runs each, started at 60 °C or less. Main of 17 December 2026: gpu-srv 308dec3f, libGL d8a200af; i7-4650U, HD 5000.
+Later numbers are in "Native layouts of Haswell".
+
+```
+echo set tile_scanout 1 > /dev/fb0/ctl      # or 0, for new windows
+tyr-glquake -basedir /nfs -nosound -mem 64 -window -width 2160 -height 1440 +vid_vsync 0 \
+    +vid_width 2160 +vid_height 1440 +vid_restart +vid_describecurrentmode +timedemo demo1
+```
+
+`vid_restart` is needed for `vid_vsync` and takes the size from `vid_width` and `vid_height`, not from the command line: without them
+the game draws 800x600. `vid_describecurrentmode` prints the mode, and `flips` and `copies` in `/dev/fb0/ctl` count the frames.
+
+| Mode the game reports | Linear window | X-tiled window |
+|---|---|---|
+| 2160 x 1440 windowed, flipped | 103.8, 104.3, 105.3 fps | 140.9, 141.3, 141.2 fps |
+| 640 x 480 windowed, copied | 413.0, 414.7, 409.9 fps | 498.7, 497.7, 500.3 fps |
+
+The package takes 16.9 W, 1.9 W over its TDP, of which the GPU has 10.6 to 10.8 W. It runs at 550 to 800 MHz with 1100 MHz
+requested, most likely held down by the power limit. That is not proven: `GT0_PERF_LIMIT_REASONS` exists from Gen11 on (Linux,
+`intel_gt.c`) and reads 0 here, the MSR for it (0x6b0) is not read yet. Of the CPUs one is asked for 1700 MHz, the others for 759
+to 1200 MHz; their real clock was not measured.
+
+Time on the GPU for a frame at 2160x1440, tiled, from timestamps around each batch. This and the rest of this section come from
+servers built for the measurement, so compare their rates only with each other:
+
+| Part | ms |
+|---|---|
+| drawing, 27 draws in 5.5 batches | 4.75 |
+| clear of colour and of depth | 1.76 |
+| uploads and small writes | 0.17 |
+| idle | 0.53 |
+| frame | 7.21 |
+
+With one thing taken away, drawing takes: one pixel as scissor 0.06 ms, no depth test and no depth writes 3.12 ms, no colour writes
+2.45 ms. So vertices, state and flushes do not matter, pixels and their memory do. Each draw in its own batch: world 3.74 ms, draws
+without depth test 1.16 ms, blended ones 0.08 ms, models 0.04 ms.
+
+- A flip waits for the GPU. Without that the GPU is idle for 0.7 instead of 6.8 % of the time, but the rate only goes from 138.4 to
+  139.4 fps, most likely as the power limit then lowers its clock. At 640x480 it goes from 526 to 557 fps.
+- gpu-srv polls the fence for 90 % of a CPU. Sleeping until the interrupt of the fence saves 1.6 W and is slower: 114.9 instead of
+  139.4 fps, 132.5 with `clock_floor`. A CPU that sleeps slows the ring between the GPU and the memory.
 
 ## Testing without a reboot
 

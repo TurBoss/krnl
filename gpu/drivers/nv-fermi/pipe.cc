@@ -959,8 +959,8 @@ struct FenceQuery {
 
 FenceQuery* fq(P::Query* q) { return reinterpret_cast<FenceQuery*>(q); }
 
-P::Query* query_create(FbDev*, abi::PipeQueryType type) {
-    if (type != abi::PipeQueryType::kFence) return nullptr;
+P::Query* query_create(FbDev*, abi::PipeQueryType type, uint32_t stream) {
+    if (type != abi::PipeQueryType::kFence || stream) return nullptr;
     return reinterpret_cast<P::Query*>(gpu::make<FenceQuery>());
 }
 

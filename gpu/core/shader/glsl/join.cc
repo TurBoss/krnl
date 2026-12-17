@@ -125,7 +125,7 @@ bool join(const Program* const (&src)[kLinkStages], Program& out) {
         const uint32_t str = static_cast<uint32_t>(out.strings.size()), uni = static_cast<uint32_t>(out.uniforms.size()),
                        blk = static_cast<uint32_t>(out.blocks.size()), smp = static_cast<uint32_t>(out.samplers.size()),
                        sto = static_cast<uint32_t>(out.storage.size()), ctr = static_cast<uint32_t>(out.counters.size()),
-                       img = static_cast<uint32_t>(out.images.size());
+                       img = static_cast<uint32_t>(out.images.size()), fit = static_cast<uint32_t>(out.sub_compat.size());
         out.strings.append(p->strings.data(), p->strings.size());
         for (Uniform u : p->uniforms) {
             u.name += str, u.stages &= stages, u.location = kNoSlot;
@@ -152,6 +152,11 @@ bool join(const Program* const (&src)[kLinkStages], Program& out) {
             u.uniform += uni, u.stages &= stages;
             out.samplers.push(u);
         }
+        out.sub_compat.append(p->sub_compat.data(), p->sub_compat.size());
+        for (Subroutine x : p->subroutines)
+            if (stages >> x.stage & 1u) x.name += str, out.subroutines.push(x);
+        for (SubUniform x : p->sub_uniforms)
+            if (stages >> x.stage & 1u) x.name += str, x.uniform += uni, x.compat += fit, out.sub_uniforms.push(x);
         if (p == v)
             for (Attribute a : p->attribs) a.name += str, out.attribs.push(a);
         if (p == f)
@@ -169,7 +174,7 @@ bool join(const Program* const (&src)[kLinkStages], Program& out) {
     for (uint32_t k = 0; k < kMaxCaptureBuffers; ++k) out.capture_stride[k] = last->capture_stride[k];
     out.capture_separate = last->capture_separate;
     ok = copy(out.capture_decls, last->capture_decls) && !out.strings.failed() && !out.uniforms.failed() && !out.blocks.failed() &&
-         !out.samplers.failed() && !out.storage.failed() && !out.counters.failed() && !out.buffer_vars.failed() && !out.images.failed() && !out.attribs.failed() && !out.frag_outputs.failed() && !out.captured.failed();
+         !out.samplers.failed() && !out.storage.failed() && !out.counters.failed() && !out.buffer_vars.failed() && !out.images.failed() && !out.subroutines.failed() && !out.sub_uniforms.failed() && !out.sub_compat.failed() && !out.attribs.failed() && !out.frag_outputs.failed() && !out.captured.failed();
     for (uint32_t s = 0; s < kLinkStages; ++s) ok = ok && !out.stage(s).failed();
     return out.ok = ok;
 }
