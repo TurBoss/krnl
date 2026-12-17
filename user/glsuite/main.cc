@@ -15,6 +15,14 @@ namespace {
 
 int g_pass = 0;
 int g_fail = 0;
+char** g_argv = nullptr; // --skip <test name>: the OpenGL 4 tests not to run
+int g_argc = 0;
+
+bool skipped(const char* name) {
+    for (int i = 1; i + 1 < g_argc; ++i)
+        if (!strcmp(g_argv[i], "--skip") && !strcmp(g_argv[i + 1], name)) return true;
+    return false;
+}
 int g_W = 1024;
 int g_H = 768;
 
@@ -299,8 +307,10 @@ bool check_scanout(int frames) {
 extern "C" int main(int argc, char** argv) {
     bool present = false;
     const char* ppm_path = nullptr;
+    g_argc = argc, g_argv = argv;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--present") == 0) present = true;
+        else if (strcmp(argv[i], "--skip") == 0 && i + 1 < argc) ++i;
         else if (strcmp(argv[i], "--ppm") == 0 && i + 1 < argc) {
             ppm_path = argv[++i];
         }
@@ -2312,7 +2322,7 @@ extern "C" int main(int argc, char** argv) {
             check("blit_scaled_depth_stencil", ok && glGetError() == GL_NO_ERROR);
             check("depth_mipmap_average", mips);
         }
-        gl4_tests(check);
+        gl4_tests(check, skipped);
     }
 
     glSwapBuffers(false);
