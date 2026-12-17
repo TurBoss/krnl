@@ -687,6 +687,8 @@ without them returns `QueryState::kLost` for a query; its clients then see "unkn
   model also reports work that does not wait for what is in a cache: 2D operations, texture reads and CPU reads.
 - `gpu/drivers/intel-i915/test/run_i915.sh`: the same for Intel Gen3. The model runs the pixel shaders and has the texture
   layouts of Mesa.
+- `gpu/drivers/intel-gen6/test/run_sysmem.sh`: GTT entries, flushes and pages of BOs in system memory, with the addresses, the
+  pages or the budget used up.
 
 The tests of the Radeon and Intel drivers share `gpu/drivers/common/test/fixed_driver.h`: random state, textures and
 triangles chosen by the caps of the driver. A driver adds a model of its card.
