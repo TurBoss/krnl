@@ -45,7 +45,7 @@ int main() {
                               " e_dram=11 tdp_mw=17000 limit=c7 locked=1 demote=c1,c3 undemote=c1,c3");
     // The same code stands for different states: 2 is C6 without retention on Sandy Bridge and C3 on Haswell.
     CHECK(package(0x2A, {{0xE2, 2}}) == "package=0 cpu=2 limit=c6n locked=0" && package(0x3C, {{0xE2, 2}}) == "package=0 cpu=2 limit=c3 locked=0");
-    CHECK(package(0x2A, {{0xE2, 7}}) == "package=0 cpu=2 limit=none locked=0" && package(0x3C, {{0xE2, 8}}) == "package=0 cpu=2 limit=none locked=0");
+    CHECK(package(0x2A, {{0xE2, 7}}) == "package=0 cpu=2 limit=unlimited locked=0" && package(0x3C, {{0xE2, 8}}) == "package=0 cpu=2 limit=unlimited locked=0");
     CHECK(package(0x2A, {{0xE2, 6}}) == "package=0 cpu=2 limit=reserved locked=0");
     CHECK(package(0x2A, {{0x606, 0}, {0x611, 0}}) == "package=0 cpu=2"); // a virtual machine without RAPL
     CHECK(package(0x17, m).empty());
