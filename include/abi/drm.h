@@ -531,6 +531,8 @@ constexpr uint32_t kPipeFeat2TargetReads = 1u << 15;     // a draw may sample te
 constexpr uint32_t kPipeFeat2TexEtc2 = 1u << 16;         // ETC2 and EAC textures
 constexpr uint32_t kPipeFeat2HelperInput = 1u << 17;     // Sem::kHelper
 constexpr uint32_t kPipeFeat2FloatExchange = 1u << 18;   // kAtomImg with AtomOp::kXchg on images of kR32Float
+constexpr uint32_t kPipeFeat2Doubles = 1u << 19;         // shader ops of class kD except kDFma
+constexpr uint32_t kPipeFeat2DoubleFma = 1u << 20;       // shader::Op::kDFma, rounded once; only with kPipeFeat2Doubles
 
 // Limits of the executing backend; 0 = no fixed limit. Point size and line width are f32 bits.
 struct PipeCaps {

@@ -131,9 +131,41 @@ tessellation and compute shaders are errors in contexts without these stages. In
 stencil images, the capture pass of polygons, the vertex of `glRasterPos`) pause the queries. Quads and polygons count as
 the triangles they are drawn with, which the extension leaves undefined.
 
-Doubles are the one large part of OpenGL 4.0: types, uniforms, varyings and built-in functions in the compiler, 64-bit
-operations in the IR and in every backend. Mesa lists DG1 without 64-bit floats and integers and builds doubles from 32-bit
-integer operations there; intel-xe would need the same.
+Doubles (ARB_gpu_shader_fp64) are the one large part of OpenGL 4.0 that is missing. The IR, its interpreter and the shared
+lowering have them. The compiler does not, so no driver reports `kPipeFeat2Doubles` yet, the software pipe neither.
+
+- A double is two 32-bit components of a register, low word first: `xy` is double 0, `zw` double 1. A dvec3 or dvec4 takes
+  two registers. Plain moves, selects, loads, stores, constants, inputs and outputs carry the words, so there are no
+  operations to pack or unpack a double.
+- The operations of class `kD` work on whole doubles. Bits 0 and 1 of their write mask are doubles 0 and 1, and the first two
+  swizzle entries pick double 0 or 1 of the source; `validate()` refuses anything else. A comparison or a conversion to 32 bits
+  writes component k for double k, a conversion from 32 bits reads component k. `neg` and `abs` apply to sources that
+  are doubles, `sat` to results that are doubles. `double_words()` and `double_swizzle()` give the components behind them.
+- Section 4.7.1 of GLSL 4.60 and the precision tables of Vulkan ask of doubles no more than of floats, let denormals become
+  0 and leave the rounding mode open within one ulp. The IR rounds to nearest even and wants division and roots within 2.5 ulp
+  of a double. The comment at `is_double()` in `ir.h` lists what is open.
+- `kDMad` may round after the multiplication or not, `kDFma` rounds once and has its own bit, `kPipeFeat2DoubleFma`. GLSL
+  `fma()` takes either. The server refuses modules with operations the driver does not report.
+
+`lower_doubles()` (`gpu/core/shader/doubles.cc`) is a pass for backends: it leaves the operations that the hardware has and
+replaces the others. With native addition and multiplication, division and roots are two Newton steps from a single
+precision start value on the mantissas alone. Without them everything is 32-bit code. That is large. These are the
+instructions of one operation on a register, thus on two doubles; a scalar backend needs about twice as many:
+
+| Operation | Integers | Add, mul, mad, compare, convert native |
+|---|---|---|
+| add; mul; mad; fma | 118; 133; 252; 297 | native; native; native; 297 |
+| div; rcp | 140; 121, with a loop of 5 rounds | 47; 31 |
+| sqrt; rsq | 118; 237, with loops of 4 and 5 rounds | 28; 27 |
+| floor; ceil; trunc; round; fract | 34; 35; 21; 45; 158 | 14; 17; 14; 11; 20 |
+| min, max; sign | 23; 8 | 3; 8 |
+| compare: less, equal | 33; 16 | native |
+| float, int, uint to double | 14; 20; 17 | native |
+| double to float, int, uint | 22; 17; 16 | native |
+
+`in_turn` puts the large ones in a loop over both doubles: for a scalar backend 150 instead of 236 instructions for an
+addition, 165 instead of 266 for a multiplication, 291 instead of 506 for `kDMad`, but 11 to 20 percent more are executed.
+The multiplications in it have factors of 14 bits.
 
 Denormal 32-bit floats may be kept or flushed to zero, GLSL and SPIR-V allow both and the IR does not choose. Sandy Bridge,
 Haswell and DG1 as we set it up flush them, the software pipe keeps them. No pass may depend on either. piglit's
@@ -534,6 +566,8 @@ without them returns `QueryState::kLost` for a query; its clients then see "unkn
 
 - `gl_glsl_test` (not in the repository) draws the GL tests on the software pipe, on the fixed-function level with the T&L
   layer, and random GL 1.x scenes on both.
+- `fp64_test` (not in the repository) compares every operation on doubles, in the interpreter and after `lower_doubles()` for
+  different sets of native ones, with the host: bit for bit, only division and roots from Newton steps within 2.5 ulp.
 - `glsuite` (`user/glsuite/gl4.cc`): pixels of the OpenGL 4 extensions that the driver has.
 - `glsuite --gl43 [part of a name]` (`user/glsuite/gl43.cc`, also part of the whole `glsuite`): storage buffers, compute
   shaders, images, atomic counters, stores of fragment and vertex shaders, clip control and texture reads. Tests that need
