@@ -730,8 +730,8 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageB
         fkey.id_shift = quads ? 1 : dr.prim == abi::PipePrim::kPolygon ? 31 : 0;
     }
     s.samples = P::target_samples(st), s.ms = st.ms;
-    const bool rejects = hw_caps(d).early_rejects && st.zs.valid() && st.ds.depth_test && st.ds.depth_func != abi::PipeCompare::kAlways;
-    if (st.fs && rejects) {
+    const bool tests = st.zs.valid() && st.ds.depth_test && st.ds.depth_func != abi::PipeCompare::kAlways;
+    if (st.fs && tests && hw_caps(d).early_rejects) {
         const eu::Program& fs = any_program(ps(st.fs)); // what it stores does not depend on the test
         fkey.own_depth = fs.stores && !fs.early_tests && !fs.writes_depth;
     }

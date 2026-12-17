@@ -107,7 +107,7 @@ Opnd Isel::dword6(uint8_t bti, Opnd at, const Opnd* v, bool pred) {
 }
 
 void Isel::mem_access6(const S::Inst& x) {
-    if (m.stage != S::Stage::kFragment && m.stage != S::Stage::kCompute) return fail("storage buffers of vertex and geometry shaders");
+    if (m.stage != S::Stage::kFragment && m.stage != S::Stage::kCompute) return fail("storage buffers of this stage");
     const bool buf = x.op == S::Op::kLdG || x.op == S::Op::kStG, st = x.op == S::Op::kStG || x.op == S::Op::kStS;
     const uint8_t bti = static_cast<uint8_t>(buf ? kBtBuf + x.unit : kBtShared);
     const Opnd base = dwords(fetch(x.src[0], 0, Type::kUD, false));
@@ -128,7 +128,7 @@ void Isel::mem_access6(const S::Inst& x) {
 }
 
 void Isel::mem_atomic6(const S::Inst& x, Atomic op) {
-    if (m.stage != S::Stage::kFragment && m.stage != S::Stage::kCompute) return fail("atomics of vertex and geometry shaders");
+    if (m.stage != S::Stage::kFragment && m.stage != S::Stage::kCompute) return fail("atomics of this stage");
     const bool buf = x.op == S::Op::kAtomG, cx = op == Atomic::kCmpWr;
     const Opnd at = dwords(fetch(x.src[0], 0, Type::kUD, false)), v = fetch(x.src[1], 0, Type::kUD, false);
     const Opnd c = cx ? fetch(x.src[2], 0, Type::kUD, false) : Opnd{};
