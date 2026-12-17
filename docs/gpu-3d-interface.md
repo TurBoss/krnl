@@ -417,8 +417,8 @@ A reset takes all queued work of an engine, also that of other clients. Each cli
   `glGetGraphicsResetStatus()`. From a reported reset on it is lost: commands raise GL_CONTEXT_LOST. libGL looks for
   resets in this query only.
 - Work that makes progress without end is stopped, too: on Intel one request has 10 s (`intel-common/hang.h`).
-  Until then the server may wait and answer nobody. The kernel ends a request after 5 s (`kErrTimedOut`), so a program beside it
-  can lose a frame with an error before the reset comes: in GL `GL_INVALID_OPERATION`, and glgears ends.
+  Until then the server may wait and answer nobody. It tells the kernel that it works (`kReplyWorking`), so programs beside it
+  wait for up to 30 s instead of 5 s and lose no frame. A driver does that in its blocking waits, on Intel in `HangWatch::look()`.
 - After three guilty resets (`kMaxGuilty`) the server refuses all commands of that process with `kErrReset` and reports
   `kResetGpuDown` to it: a new Vulkan device fails with `VK_ERROR_DEVICE_LOST`, a GL context with reset notification is lost.
   Closing the device does not help, the count stays until the process ends. Requests shared by several clients count for none.
