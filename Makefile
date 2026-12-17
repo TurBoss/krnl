@@ -888,10 +888,10 @@ $(USER_DIR)/filetest.elf: user/filetest/main.cc user/common/file_position.h user
 	$(CXX) $(USER_CXXFLAGS) -c user/filetest/main.cc -o $(USER_DIR)/filetest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/filetest.o $(LIBC_LIB)
 
-$(USER_DIR)/threadtest.elf: user/threadtest/main.cc include/libc/pthread.h include/libc/semaphore.h $(LIBC_LIB) $(USER_LD)
+$(USER_DIR)/threadtest.elf: user/threadtest/main.cc include/libc/pthread.h include/libc/semaphore.h user/common/ring_client.h $(LIBC_LIB) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/threadtest/main.cc -o $(USER_DIR)/threadtest.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/threadtest.o $(LIBC_LIB)
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/threadtest.o $(LIBC_LIB) $(USER_LIB)
 
 $(USER_DIR)/debugtest.elf: user/debugtest/main.cc user/libdbg/dbg.h user/common/vec.h $(DBG_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
@@ -1389,7 +1389,7 @@ $(USER_DIR)/gpu_ir_tgsi.o: gpu/core/ir/emit_tgsi.cc gpu/core/ir/ir.h gpu/core/st
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/gpu_bc.o: gpu/core/util/bc.cc gpu/core/util/bc.h gpu/core/util/bptc.h gpu/core/util/bptc_encode.h $(ABI_HDRS)
+$(USER_DIR)/gpu_bc.o: gpu/core/util/bc.cc gpu/core/util/bc.h gpu/core/util/etc2.h gpu/core/util/bptc.h gpu/core/util/bptc_encode.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
@@ -1743,6 +1743,14 @@ deploy-nfs: all $(USER_DIR)/gltest.elf $(USER_DIR)/glsuite.elf
 	elif [ -f build/$(ARCH)/tyr-glquake.elf ]; then cp build/$(ARCH)/tyr-glquake.elf $(NFS_DIR)/$(ARCH)/bin/tyr-glquake; \
 	elif [ -f build/$(ARCH)/tyr-glquake ]; then cp build/$(ARCH)/tyr-glquake $(NFS_DIR)/$(ARCH)/bin/tyr-glquake; fi
 	@echo "Deployed $(ARCH) to $(NFS_DIR)/$(ARCH)/"
+
+# libc has to replace the heap_ring() of libusr in every program that links both, whatever the order of the libraries.
+all: $(BUILD_DIR)/heap-ring.ok
+$(BUILD_DIR)/heap-ring.ok: $(USER_ELFS) $(EXT2_BIN_ELFS) $(USER_DIR)/fbsuite.elf $(USER_DIR)/glbench.elf $(USER_DIR)/vksuite.elf $(USER_DIR)/vklost.elf $(USER_DIR)/shmbuf.elf
+	@llvm-nm -A $(USER_DIR)/*.elf 2>/dev/null | awk '/ _ZN9krnl_libc6t_selfE$$/ { sub(/: .*/, ""); libc[$$0] = 1 } \
+		/ W _ZN3usr9heap_ringEv$$/ { sub(/: .*/, ""); weak[$$0] = 1 } / T _ZN3usr9heap_ringEv$$/ { ++n } \
+		END { for (f in weak) if (f in libc) { print f ": heap_ring() is not that of libc"; bad = 1 } exit bad || !n }'
+	@touch $@
 
 test-gl-lists:
 	@mkdir -p build

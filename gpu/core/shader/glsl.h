@@ -83,7 +83,9 @@ struct Options {
     uint32_t max_viewports = 0; // GL_ARB_viewport_array, GL_ARB_fragment_layer_viewport
     bool vertex_layer = false;  // GL_AMD_vertex_shader_layer, GL_AMD_vertex_shader_viewport_index
     uint32_t max_version = 120; // highest desktop #version accepted; 130 needs integer shader support, 140 buffer textures, 150 geometry
-                                // shaders, 330 the other OpenGL 3.3 features
+                                // shaders, 330 the other OpenGL 3.3 features; 400 to 460 take those of their OpenGL version
+    uint32_t max_es = 100; // highest GLSL ES #version accepted: 300 of GL_ARB_ES3_compatibility, 310 of GL_ARB_ES3_1_compatibility
+    uint32_t max_samples = 4; // gl_MaxSamples
     bool compat = true; // GL_ARB_compatibility: the fixed-function built-ins of GLSL 1.30 stay in later versions
     uint32_t max_uniform_vec4s = 4096; // per stage constant buffer
     uint32_t max_uniform_locations = 65536; // GL_ARB_explicit_uniform_location
@@ -102,6 +104,8 @@ struct Options {
     uint32_t max_patch_vertices = 32, max_tess_level = 64, max_patch_vec4s = 30, max_control_vec4s = 1024;
     uint32_t max_control_texture_units = 16, max_eval_texture_units = 16;
     bool gpu_shader5 = false; // GL_ARB_gpu_shader5
+    bool derivative_control = false; // GL_ARB_derivative_control
+    bool group_vote = false;  // the driver has Op::kVoteAny, else the groups of GL_ARB_shader_group_vote have one invocation
     uint32_t max_geometry_invocations = 32, max_vertex_streams = 4;
     uint32_t max_subroutines = 256, max_subroutine_locations = 1024; // GL_ARB_shader_subroutine, per stage
     bool tex_offsets = false; // the driver takes constant texel offsets in ir::Inst::offset (else coordinate shifts)
@@ -186,7 +190,8 @@ constexpr uint32_t kShDiscard = 1u << 0, kShFragDepth = 1u << 1, kShFragColor = 
                    kShBufLength = 1u << 11, kShImageSize = 1u << 12, // length() of runtime-sized arrays, imageSize()
                    kShNoSize = 1u << 13, // a storage block array that is not the last member has no size
                    kShStreams = 1u << 14, kShBadStream = 1u << 15, // emits to a vertex stream other than 0, beyond the limit
-                   kShPrecise = 1u << 16; // declares a precise variable, member or parameter
+                   kShPrecise = 1u << 16, // declares a precise variable, member or parameter
+                   kShTexSamples = 1u << 17; // textureSamples()
 
 // A compiled shader: log plus the checked AST link() consumes. Move-only.
 struct Shader {
@@ -194,6 +199,7 @@ struct Shader {
     bool ok = false;
     bool es = false;
     uint16_t version = 110;
+    uint16_t es3 = 0; // 300 or 310: GLSL ES 3, based on desktop GLSL version with es false
     uint32_t flags = 0;
     Options opt;
     Vec<char> log; // NUL-terminated "0:LINE(COL): error: ..." lines
@@ -435,8 +441,9 @@ struct Program {
     StageWords spare; // word of a component no uniform uses, per stage (kNoSlot: none)
     // First of the vec4 slots libGL fills with (LOD bias, min, max, 0), one per sampler of the stage's IR
     StageWords sampler_lod;
-    // The same for a word per storage buffer with the bytes bound, and a vec4 per image with the result of imageSize()
-    StageWords sbuf_size, image_size;
+    // The same for a word per storage buffer with the bytes bound, a vec4 per image with the results of
+    // imageSize() and imageSamples(), and a word per sampler with the samples of its texture
+    StageWords sbuf_size, image_size, tex_samples;
     uint32_t varying_vec4s = 0;  // user varying slots
     uint32_t color_outputs = 0;  // bit n: FS writes color output n
     uint32_t int_outputs = 0;    // bit n: color output n holds signed or unsigned integers
