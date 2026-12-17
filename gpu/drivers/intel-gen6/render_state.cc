@@ -408,7 +408,7 @@ template <class T> void put_constants(Batch& b, uint32_t regs, uint32_t data) {
     if (uint32_t* p = put_cmd(b, c); p && regs) b.reloc_cmd(p + 6);
 }
 
-bool emit_constants(Batch& b, const DrawSetup& s, StageState st[5]) {
+bool emit_constants(Batch& b, const DrawSetup& s, StageState st[5], bool tess) {
     const eu::Program &vs = s.vs->prog, &fs = s.fs->prog;
     const eu::Program* gs = s.gs ? &s.gs->prog : nullptr;
     const uint32_t base = s.draw.indexed ? static_cast<uint32_t>(s.draw.base_vertex) : s.draw.first;
@@ -430,6 +430,7 @@ bool emit_constants(Batch& b, const DrawSetup& s, StageState st[5]) {
     put_constants<T3DSTATE_CONSTANT_VS>(b, vs.push_regs, st[0].push);
     put_constants<T3DSTATE_CONSTANT_GS>(b, gs ? gs->push_regs : 0, st[2].push);
     put_constants<T3DSTATE_CONSTANT_PS>(b, fs.push_regs, st[1].push);
+    if (!tess) return !b.oom;
     put_constants<T3DSTATE_CONSTANT_HS>(b, s.tes ? s.tcs->prog.push_regs : 0, st[3].push);
     put_constants<T3DSTATE_CONSTANT_DS>(b, s.tes ? s.tes->prog.push_regs : 0, st[4].push);
     return !b.oom;
@@ -594,7 +595,7 @@ void emit_tessellation(Batch& b, const Render& r, const Limits& l, const DrawSet
     put_cmd(b, d);
 }
 
-void emit_geometry_stages(Device& d, Batch& b, const DrawSetup& s, const StageState st[5], uint32_t semaphores) {
+void emit_geometry_stages(Device& d, Batch& b, const DrawSetup& s, const StageState st[5], bool tess, uint32_t semaphores) {
     const Limits& l = limits(d);
     const Render& r = *d.r3d;
     const eu::Program& vs = s.vs->prog;
@@ -604,7 +605,7 @@ void emit_geometry_stages(Device& d, Batch& b, const DrawSetup& s, const StageSt
     x.Enable = true, x.StatisticsEnable = s.statistics, x.VSaccessesUAV = stores(s.stage[0]), x.MaximumNumberofThreads = l.vs_threads - 1;
     if (vs.scratch) x.PerThreadScratchSpace = scratch_code(r.scratch_thread[0]), x.ScratchSpaceBasePointer = r.scratch[0].gtt;
     put_cmd(b, x);
-    emit_tessellation(b, r, l, s, st, semaphores);
+    if (tess) emit_tessellation(b, r, l, s, st, semaphores);
     T3DSTATE_GS g;
     g.StatisticsEnable = s.statistics;
     if (!s.gs) {
@@ -839,7 +840,8 @@ bool draw_or_op(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRow
         return false;
     const eu::Program& last = s.last()->prog; // feeds stream output, the clipper and the fragment shader
     const UrbLimits& l = limits(d).urb;
-    const UrbSplit urb = urb_split(l, rows);
+    const bool tess = !next || rows.hs; // without control shaders in a batch their stages are turned off once
+    const UrbSplit urb = tess ? urb_split(l, rows) : UrbSplit{};
     if (!urb.fits) return false;
     StageState st[5]; // VS, PS, GS, HS, DS
 
@@ -851,7 +853,8 @@ bool draw_or_op(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRow
         st[3].nbt = bt_entries(s.tcs->prog, false, 0, s.tess_stage->tcs.image_end);
         st[4].nbt = bt_entries(s.tes->prog, false, 0, s.tess_stage->tes.image_end);
     }
-    for (StageState& x : st) {
+    for (uint32_t i = 0; i < (s.tes ? 5 : 3); ++i) {
+        StageState& x = st[i];
         uint32_t* q = nullptr;
         x.bt = b.alloc((x.nbt ? x.nbt : 1) * 4, 32, &q);
         if (!q || x.bt >= 0x10000) return false;
@@ -869,8 +872,8 @@ bool draw_or_op(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRow
         emit_depth(b, s);
     }
     emit_viewports(b, s);
-    if (!emit_blend(b, s) || !emit_constants(b, s, st) || !emit_tables(b, s, st, null_ss)) return false;
-    emit_geometry_stages(d, b, s, st, urb.semaphores);
+    if (!emit_blend(b, s) || !emit_constants(b, s, st, tess) || !emit_tables(b, s, st, null_ss)) return false;
+    emit_geometry_stages(d, b, s, st, tess, urb.semaphores);
     if (!emit_streamout(b, s, last)) return false;
     emit_raster(b, s, last);
     if (!emit_pixel(d, b, s, st[1], last)) return false;
