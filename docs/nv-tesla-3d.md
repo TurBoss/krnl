@@ -347,7 +347,10 @@ target but 3D. TICs carry the tile bits in word 2 (`tile << 18` for 7:4, `<< 17`
 range in word 7 (`last << 4 | first`, G84+); on the G80 class the TIC is rebased to the base level.
 Render targets in the driver layout give the level's tile mode in RT_ADDRESS word 3. Writes and reads
 (`pipe_tex_write`, `pipe_tex_read`) and copies go through 2D surfaces and M2MF with the tile mode;
-`stage_read_tiled` copies into the readback buffer (the 2D engine for rows over 64 KiB).
+`stage_read_tiled` copies into the readback buffer (the 2D engine for rows over 64 KiB). UNVERIFIED, off by default
+(`set tex_bar1 1`): writes under 64 KiB to a texture no queued work accesses are CPU stores in GOB order through
+BAR1, as `pipe_write` does for linear BOs. This needs the plain storage types to keep the GOB layout in memory.
+Targets drawn in place count as busy until their draw passes.
 
 Colour BOs (`color_layout`, docs/gpu-3d-interface.md) with the target hint and a BGRA8/RGBA8 format are one such level:
 `ColorSurf::tiling` = 0x100 | tile mode, pitch `align(w * 4, 64)`. Buffers that are also shown get tile mode 0, the
