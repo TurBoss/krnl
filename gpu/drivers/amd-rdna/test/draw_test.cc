@@ -263,7 +263,7 @@ void packets11() {
     uint32_t reg[kRegEnd / 4]{};
     decode(s, reg);
     auto r = [&](uint32_t a) { return reg[a / 4]; };
-    assert(r(0x28b54) == ((1u << 13) | (2u << 15) | (1u << 22) | (1u << 25) | (1u << 26)));
+    assert(r(0x28b54) == ((2u << 3) | (1u << 13) | (2u << 15) | (1u << 22) | (1u << 25) | (1u << 26)));
     assert(r(0xb320) == 0x12340000 && r(0xb324) == 0x11);
     assert((r(0xb228) & 63) == 1 && !(r(0xb228) >> 29) && (r(0xb228) & (3u << 25)) == 3u << 25);
     assert(r(0xb22c) == 16 && r(0xb204) == 1 && r(0xb21c) == 0x3fffff);

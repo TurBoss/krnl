@@ -111,7 +111,8 @@ struct Stream {
         user[6] = ~0u;
         user[7] = 0xfacu | (63u << 12) | (2u << 21);
         pm4_set_sh_reg_seq(*this, 0xb230, user, 8); // SPI_SHADER_USER_DATA_GS_0
-        ctx(0x28b54, (1u << 13) | (2u << 15) | (1u << 22) | (1u << 25) | (1u << 26));
+        // ES_STAGE_REAL, PRIMGEN_EN, MAX_PRIMGRP_IN_WAVE, GS_W32_EN, PRIMGEN_PASSTHRU_EN and _NO_MSG
+        ctx(0x28b54, (2u << 3) | (1u << 13) | (2u << 15) | (1u << 22) | (1u << 25) | (1u << 26));
         ctx(0x28708, 1); // SPI_SHADER_IDX_FORMAT, 1COMP primitive export
         ctx(0x287fc, kNggVerts); // GE_MAX_OUTPUT_PER_SUBGROUP
         ctx(0x28b4c, 1); // GE_NGG_SUBGRP_CNTL, PRIM_AMP_FACTOR
