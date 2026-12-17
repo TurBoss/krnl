@@ -80,6 +80,31 @@ void change() { // cheap commands, then costly ones
     }
 }
 
+// A GPU that hangs while a client is held: no driver has to notice it in hw_fence_passed
+void hang() {
+    static unsigned waits;
+    static bool gives_up;
+    for (bool gone : {false, true}) {
+        Sim s;
+        Pace::Client c, other;
+        waits = 0, gives_up = false;
+        s.dev.hw_wait_idle = [](fb::FbDev* d) { ++waits, Sim::self->now += 2000 * kMs, d->hw_lost = gives_up; };
+        s.run(c, 1000 * kMs, 2 * kUs, 20'000 * kMs); // slow, but each fence passes in time
+        check(!waits, "slow work is no stall");
+        const uint64_t since = s.now;
+        s.run(c, ~0ull / 4, 2 * kUs, since + 1500 * kMs);
+        if (gone) s.pace.forget(c);
+        Pace::Client& held = gone ? other : c;
+        while (!waits && s.now < since + 30'000 * kMs) s.now += s.submit(held, 20 * kUs) ? 2 * kUs : kMs;
+        check(waits == 1 && s.now - since < 10'000 * kMs, "the driver has to look at a stall");
+        s.run(held, 20 * kUs, 2 * kUs, s.now + 2500 * kMs); // kStall from the begin of the wait of 2 s
+        check(waits == 1, "not all the time");
+        gives_up = true;
+        while (Pace::works(&s.dev) && s.now < since + 60'000 * kMs) s.now += s.submit(held, 20 * kUs) ? 2 * kUs : kMs;
+        check(s.dev.hw_lost && waits == 2, "a lost GPU ends the wait");
+    }
+}
+
 void two_clients() {
     Sim s;
     Pace::Client heavy, light;
@@ -184,6 +209,7 @@ int main() {
     one_client();
     change();
     two_clients();
+    hang();
     std::thread(server_main, 0).detach();
     server();
     printf("pace_test: %d checks, %d failed\n", g_checks, g_failed);

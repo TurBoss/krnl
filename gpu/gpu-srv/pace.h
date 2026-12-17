@@ -39,6 +39,7 @@ class Pace {
 
 public:
     static constexpr uint64_t kLimit = 30'000'000; // unfinished work of all clients together; each gets an equal share
+    static constexpr uint64_t kStall = 5'000'000'000; // without a fence that passes: the driver has to look
     static constexpr uint32_t kMost = 64; // commands before the next fence: costly ones after many cheap ones show soon
 
     struct Client {
@@ -81,9 +82,13 @@ public:
             finished_ = now;
         }
         polled_ = now;
-        if (first_ == marks_.size() || !marks_[first_].client) return;
+        if (first_ == marks_.size()) return;
         const Mark& m = marks_[first_];
-        const double r = span(m.when > finished_ ? m.when : finished_, now) / expected(*m.client, m.work);
+        const uint64_t begin = m.when > finished_ ? m.when : finished_;
+        // Waits for idle have a limit, after which the driver gives a GPU up that hangs
+        if (dev->hw_wait_idle && span(begin > looked_ ? begin : looked_, now) > kStall) return looked_ = now, dev->hw_wait_idle(dev);
+        if (!m.client) return;
+        const double r = span(begin, now) / expected(*m.client, m.work);
         m.client->slower = r > 1 ? r : 1;
     }
 
@@ -146,6 +151,7 @@ private:
     gpu::Vec<Mark> marks_; // in the order of submission, those before first_ passed
     size_t first_ = 0;
     uint64_t finished_ = 0, polled_ = 0; // when the last fence passed, as far as seen, and the last look
+    uint64_t looked_ = 0; // when the driver last had to
     uint32_t busy_ = 0; // clients with unfinished work
 };
 

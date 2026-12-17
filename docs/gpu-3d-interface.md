@@ -649,6 +649,8 @@ client that has some. It only uses `hw_fence` and `hw_fence_passed`; drivers wit
   looks again each millisecond or with the next request and serves the others. Later requests of the same file wait in
   `DrmClientCtx::waiting`; closing the file answers them all with an error. A lost ring ends the limit, the stream then gets
   `kErrReset`.
+- No fence passed for 5 s: the server calls `hw_wait_idle`, where every driver has a limit and gives a GPU up that hangs, so
+  `hw_fence_passed` need not notice that.
 - Known limit: when commands of one kind get costlier by far at once, what was let in with the old estimate has to run once:
   with draws of 20 us followed by draws of 13 ms, up to 18 s in the simulation of `run_pace.sh`.
 
