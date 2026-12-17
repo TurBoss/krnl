@@ -453,8 +453,8 @@ depend on it.
   (docs/gpu-shared-memory.md) get entries in the same range, two for a CPU page of 8 KiB. gpu-srv
   owns and counts the pages, and the driver frees none of them. `sys_used` counts both kinds; the
   driver adds what hw_sys_take holds. `sys_reach` is the size of the GART. With hw_fence and
-  hw_fence_passed (an EOP fence after a cache flush, L2 written back) gpu-srv sets
-  kDrmCapShmBuffer. Draws and dispatches invalidate TC L1/L2 and K$ at their start. CP DMA from
+  hw_fence_passed (gcn_fence: an EOP fence after a cache flush, L2 written back) gpu-srv sets
+  kDrmCapShmBuffer; ctl fences 0 drops them for shared buffers too. Draws and dispatches invalidate TC L1/L2 and K$ at their start. CP DMA from
   system pages invalidates L2 first (gcn_sys_read_sync). While a shared buffer is mapped, fence
   queries write the caches back before their EOP, so the program sees what the GPU wrote.
   **Not yet run on hardware:** the Kabini has to show it (shmbuf, xferbench vk) before libvk relies on it.
@@ -792,6 +792,23 @@ stays 0 on CIK until it is found.
 - **Integer clears:** use the colour words as sent.
 - **Caps:** kPipeFeatSrgb and kPipeFeatFmtWide are set, so GL and VK offer sRGB, SNORM, 16-bit,
   packed float and integer formats.
+
+## Open on hardware
+
+The Kabini was switched off on 2026-12-17 with these open:
+
+- The GS fix 66e7fb89 (ESGS item of one vec4) is not confirmed on hardware. Before it, gs-conditional-emit,
+  primitive-id-out and vksuite geometry-rows still hung.
+- MSAA draws with partial coverage hang.
+- A dispatch with a real compute shader locks the Kabini up; the cs_nop dispatch passes. Compute stays
+  switched off (ctl compute).
+- Tessellation draws nothing.
+- After a hang, vksuite fails its submits with -4 and -13 in the same boot.
+- kabini-tex (GPU buffer <-> texture copies, shared buffers in the GART, layout chains of sampled
+  textures) has never run on hardware.
+- glsuite integer_border has not run (GL 3.2 needs msaa 1).
+- The boot of 66e7fb89 did not come back: ping answered, rshd and telnet did not. The cause is unknown;
+  the image changes against a02e74bc touch nothing that runs before rshd.
 
 ## Open items for big-endian hosts
 
