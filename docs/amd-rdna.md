@@ -1,6 +1,8 @@
 # AMD RDNA driver
 
 The first hardware target is Navi 23 (PCI `1002:73ff`, tested on an RX 6600 XT).
+Navi 33 (PCI `1002:7480`, RX 7600, GC 11.0.2) runs wave32 compute; its graphics
+ring and draws are not implemented yet.
 The driver keeps the boot firmware's 32-bit linear scanout. The GPU executes wave32 compute,
 aligned framebuffer fills and copies, and a subset of single-sample graphics
 draws. The shared software renderer handles other draws, composition and text. There is no DCN mode setting, page flipping
@@ -117,17 +119,52 @@ vertex stream.
 `rdna_isa.h` selects instruction encodings, waits and generation-specific
 hazard handling. `rdna_cg.cc` shares operand selection, control flow, storage,
 atomics, workgroup memory and ALU lowering. The shader ABI is in `rdna_cg.h`.
-The queue code has GFX10.1 and GFX10.3 resource allocation and register
-variants. GFX11 queue initialization is disabled. RDNA1 and RDNA3 have host
-compiler coverage only. Adding a chip requires independent verification of
-its firmware sequence, address layout, doorbells, queue and resource
-descriptors before enabling its PCI ID.
+`rdna_regs.h` holds the registers whose offsets differ per generation: fixed
+GC 10.1 and 10.3 maps, and a GC 11 map built from the bases in the IP
+discovery table (`rdna_discovery.cc`). The queue code has GFX10.1, GFX10.3
+and GFX11 resource allocation variants. RDNA1 has host compiler coverage
+only. Adding a chip requires independent verification of its firmware
+sequence, address layout, doorbells, queue and resource descriptors before
+enabling its PCI ID.
 
 The instruction references are AMD's RDNA, RDNA 2 and RDNA 3 Shader ISA
 manuals. The firmware and queue code uses the wire formats documented by
 AMD's Linux amdgpu headers `amdgpu_ucode.h` and `psp_gfx_if.h`, and the
 sequences in `psp_v11_0.c`, `amdgpu_psp.c`, `gfx_v10_0.c` and
 `amdgpu_amdkfd_gfx_v10.c`.
+
+## Navi 33 startup
+
+The GC is unpowered at boot, so all checks before the firmware load use the
+MP0, NBIO and MMHUB registers:
+
+1. Wait for the IFWI (MP0 C2PMSG_33 bit 31), read the IP discovery table
+   from the last 64 KiB of VRAM through MM_INDEX and require GC 11.0.2. The
+   board reports MP0/MP1 13.0.7, SDMA 6.0.2, MMHUB 3.0.2, HDP 6.0.1,
+   NBIF 4.3.1, DCN 3.2.1 and 2 SE × 2 SA × 4 WGP.
+2. Take the VRAM aperture from the MMHUB. The PSP boots from its bootloader
+   (KDB, SPL, system driver, secure OS; `psp_v13_0.c` hands the KDB to the
+   SPL step). The KM ring loads the TOC, the SMU, the TMR and 26 IP images in
+   `AMDGPU_UCODE_ID` order, then starts the RLC autoload.
+3. The RLC autoload completes only after the SMU powers the GC through its
+   GFX_IMU feature. `rdna_smu.cc` sends GetSmuVersion, EnableAllSmuFeatures
+   (the allowed mask only without SCPM) and DisallowGfxOff. MP1_FIRMWARE_FLAGS
+   reads 0 through RSMU on this board, so the mailbox reply is the liveness check.
+4. `rdna_gfx11.cc` sets the RS64 PFP, ME and MEC start addresses, gives VMID 0
+   the MMHUB system aperture and routes the GC doorbells (S2A entries in NBIO
+   segment 3, written through RSMU_INDEX/DATA). The compute queue is a direct
+   HQD on MEC pipe 0 without MES or KIQ. The MES images are loaded but MES
+   stays halted.
+
+Firmware, from `/nfs/firmware/amdgpu` or `/lib/firmware/amdgpu`:
+`psp_13_0_7_sos.bin`, `smu_13_0_7.bin`, `sdma_6_0_2.bin` and
+`gc_11_0_2_{pfp,me,mec,rlc,imu,mes_2,mes1}.bin` (`mes.bin` if `mes_2` is missing).
+A warm reboot resets the PSP. A server restart in the same boot finds the
+secure OS alive and adopts the firmware if the KM ring is its own.
+
+Results: `info=wave32_compute`, all four MEC pipes active, and the
+compute self-test passes. GL compute needs a raster pipe, so `glsuite --gl43`
+reports 52 failures (error 502) until the GFX11 graphics ring and NGG draws exist.
 
 ## Test order
 
@@ -152,7 +189,7 @@ sequences in `psp_v11_0.c`, `amdgpu_psp.c`, `gfx_v10_0.c` and
 
 ```sh
 LLVM_MC=llvm-mc-19 gpu/drivers/amd-rdna/test/run.sh
-# Optional additional arguments are directories containing the eight .bin files.
+# Optional additional arguments are firmware directories (dimgrey_cavefish or gc_11_0_2 sets).
 make -j8 ARCH=x86_64 INTERACTIVE=1 build/x86_64/user/gpu-srv.elf build/x86_64/user/glgears.elf \
     build/x86_64/user/glsuite.elf build/x86_64/user/vksuite.elf build/x86_64/user/2dsuite.elf
 ```
