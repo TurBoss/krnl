@@ -101,6 +101,8 @@ constexpr Ext kExts[] = {
     {"GL_NV_conditional_render", kQuery},
     {"GL_ARB_point_parameters", kGlsl, true},
     {"GL_ARB_point_sprite", kGlsl},
+    {"GL_ARB_polygon_offset_clamp", kGlsl},
+    {"GL_EXT_polygon_offset_clamp", kGlsl},
     {"GL_ARB_provoking_vertex", kGlsl},
     {"GL_ARB_get_program_binary", kGlsl},
     {"GL_ARB_multi_bind", kGlsl},
