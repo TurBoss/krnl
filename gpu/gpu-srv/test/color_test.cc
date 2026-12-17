@@ -572,6 +572,8 @@ void paths() {
     check(c.submit(GpuCmdOp::kFillRect, fill) >= 0 && c.submit(GpuCmdOp::kBlit2d, copy) >= 0 && c.submit(GpuCmdOp::kText, line) >= 0, "2D commands");
     check(g_fills == f + 1 && g_copies2d == p + 1 && g_monos == m + 1 && g_tiled_draws == d && g_tiled_blits == b && g_views == v,
           "the 2D engine comes first, a line of text is one operation");
+    const std::vector<uint32_t> over{t, l, kPipeNone, static_cast<uint32_t>(abi::CompOp::kSrc), 0, 0, 0xffffffff, 0, 0, kW, kH, 5, 6, 50, 40, 7, 8, 50, 40};
+    check(c.submit(GpuCmdOp::kComposite, over) >= 0 && g_copies2d == p + 2 && g_tiled_draws == d && g_tiled_blits == b, "also for a plain kComposite");
     g_off = kEngine;
     check(c.submit(GpuCmdOp::kFillRect, fill) >= 0 && c.submit(GpuCmdOp::kBlit2d, copy) >= 0 && c.submit(GpuCmdOp::kText, line) >= 0, "2D commands without it");
     check(g_tiled_draws + g_tiled_blits >= d + b + 3 && g_views == v, "then the pipe, not the CPU");
