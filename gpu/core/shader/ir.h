@@ -194,7 +194,7 @@ struct Io {
     Sem sem = Sem::kGeneric;
     uint8_t index = 0;
     Interp interp = Interp::kSmooth;
-    bool centroid = false;
+    bool centroid = false; // no effect in shaders that run per sample: they interpolate at the sample
     uint8_t mask = kMaskAll; // components read (inputs) or written (outputs)
     bool sample = false;     // FS input: interpolated at the sample
 };

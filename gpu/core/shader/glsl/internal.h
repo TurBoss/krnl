@@ -146,6 +146,8 @@ enum class Bi : uint8_t {
     kInstanceId,             // GL_ARB_draw_instanced
     kVertexId, kClipDistance, // GLSL 1.30
     kPrimitiveIdIn, kPrimitiveId, kLayer, // GLSL 1.50
+    kViewport,               // GL_ARB_viewport_array
+    kDrawParam,              // GL_ARB_shader_draw_parameters: uniforms listed as attributes
 };
 
 namespace detail {
@@ -154,6 +156,7 @@ struct Member {
     uint32_t name;
     Type type;
     bool row_major = false; // matrices of a uniform block member
+    uint32_t offset = kNone, align = 0; // layout(offset, align) of a uniform block member
 };
 
 struct Struct {
@@ -170,6 +173,7 @@ struct Block {
     bool instance = false;  // members are accessed through an instance name
     Packing packing = Packing::kShared;
     uint32_t sym = 0;       // the instance, or the first member's symbol
+    uint32_t binding = kNone; // layout(binding) of the first instance
 };
 
 // in / out Name { ... } [instance[array]]; every member is a symbol of its own called "Name.member"
@@ -180,6 +184,8 @@ struct IoBlock {
     bool instance = false;
     uint32_t first = 0, count = 0; // symbols of the members
 };
+
+constexpr uint8_t kNoComp = 0xff;
 
 // Symbol flags
 constexpr uint16_t kSymInvariant = 1, kSymCentroid = 2, kSymWritten = 4, kSymGlobal = 8, kSymBuiltin = 16,
@@ -199,6 +205,10 @@ struct Symbol {
     bool hidden = false;     // left out of a gl_PerVertex redeclaration
     uint32_t loc = kNone;   // built-in attribute location, or layout(location) of a user input / output
     uint8_t index = 0;      // layout(index) of a fragment output
+    uint8_t comp = kNoComp; // layout(component) of an input or output
+    uint32_t binding = kNone; // layout(binding) of a sampler
+    uint32_t xfb_offset = kNone; // layout(xfb_offset) of an output
+    uint8_t xfb_buffer = 0;
     uint32_t line = 0;
     uint32_t block = kNone, memb = kNone; // uniform block and the member declared without an instance name
     uint32_t io_block = kNone, io_name = kNone; // interface block and the member's own name
@@ -290,11 +300,13 @@ void log_str(Vec<char>& log, const char* s);
 
 // Type helpers
 void type_str(const Shader& sh, const Type& t, Str& out);
+constexpr uint8_t mask_n(uint32_t n) { return static_cast<uint8_t>((1u << n) - 1); } // the first n components
 uint32_t slots(const Shader& sh, const Type& t);    // vec4 slots (samplers take none)
 uint32_t samplers(const Shader& sh, const Type& t); // sampler leaves
 uint32_t comps(const Shader& sh, const Type& t);    // flattened scalar components
 bool has_sampler(const Shader& sh, const Type& t);
-bool same_struct_types(const Shader& a, const Type& ta, const Shader& b, const Type& tb);
+// located: structures matched by location may have different names
+bool same_struct_types(const Shader& a, const Type& ta, const Shader& b, const Type& tb, bool located = false);
 const Member& member(const Shader& sh, const Type& t, uint32_t i);
 
 // std140 layout in bytes (GL_ARB_uniform_buffer_object); rowm: matrices are stored by rows
@@ -388,7 +400,9 @@ uint32_t ext_id(const char* name); // known extension index or kNone
 constexpr uint32_t kExtTexRect = 0, kExtDerivatives = 1, kExtDrawBuffers = 2, kExtInstanced = 3, kExtTexArray = 4, kExtTexLod = 5,
                    kExtExplicitAttribLoc = 6, kExtTexMs = 7, kExtUbo = 8, kExtFragCoord = 9, kExtCompat = 10, kExtBitEnc = 11, kExtTexGather = 12,
                    kExtTexLodq = 13, kExtTexLevels = 14, kExtCubeArray = 15, kExtUniformLoc = 16, kExtPacking = 17, kExtAoA = 18,
-                   kExtSampleShading = 19, kNumExt = 20;
+                   kExtSampleShading = 19, kExt420Pack = 20, kExtConsDepth = 21, kExtAmdConsDepth = 22, kExtSeparate = 23,
+                   kExtEnhanced = 24, kExtDrawParams = 25, kExtViewport = 26, kExtFragLayer = 27, kExtVsLayer = 28,
+                   kExtVsViewport = 29, kNumExt = 30;
 
 // Built-in functions
 enum class In : uint8_t {
@@ -461,6 +475,7 @@ struct SymLink {
     uint8_t comp = 0;      // first component of a uniform packed into a shared slot
     uint16_t cbuf = 0;     // IR constant buffer of a uniform block's first element
     uint8_t index = 0;     // fragment output: source colour 0 or 1
+    bool aligned = false;  // packed with layout(component): every element in a slot of its own, from component comp on
 };
 
 struct LowerIn {

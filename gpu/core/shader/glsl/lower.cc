@@ -9,7 +9,6 @@ namespace {
 
 constexpr float kPi = 3.14159265358979323846f;
 
-uint8_t mask_n(uint32_t n) { return static_cast<uint8_t>((1u << n) - 1); }
 
 // A value or location: registers (file/index/rel/swizzle), a constant (cv into Shader::consts or an
 // immediate index), sampler index, or a dynamically selected vector component.
@@ -1982,7 +1981,7 @@ void Lower::prologue() {
             const Symbol& s = sh.syms[i];
             if (!(uses[i].flags & kSymUsed) || !(s.qual == Qual::kAttribute || s.bi == Bi::kAttrib)) continue;
             const Type t = eff_type(i);
-            for (uint32_t k = 0, n = slots(sh, t); k < n; ++k) locs.push((links[i].slot + k) << 8 | mask_n(t.rows));
+            for (uint32_t k = 0, n = slots(sh, t); k < n; ++k) locs.push((links[i].slot + k) << 8 | mask_n(t.rows) << links[i].comp);
         }
         for (uint32_t a = 1; a < locs.size(); ++a)
             for (uint32_t b = a; b > 0 && locs[b - 1] > locs[b]; --b) {
@@ -2010,6 +2009,13 @@ void Lower::prologue() {
         const bool dyn = uses[i].flags & kSymDynIndex;
         Val v;
         v.t = t;
+        if (vs && links[i].aligned && s.qual == Qual::kAttribute) {
+            v = tmp(t);
+            if (dyn) declare_array(v.index);
+            bind(i, v);
+            packed_io(i, v, false);
+            continue;
+        }
         if (vs && (s.qual == Qual::kAttribute || s.bi == Bi::kAttrib)) {
             const uint32_t loc = links[i].slot;
             v.file = File::kInput;
@@ -2026,7 +2032,7 @@ void Lower::prologue() {
             continue;
         }
         const bool frag_out = s.qual == Qual::kFragOut && s.bi == Bi::kNone;
-        const bool special = s.bi != Bi::kNone && s.bi != Bi::kState && s.bi != Bi::kAttrib && s.bi != Bi::kClipVertex;
+        const bool special = s.bi != Bi::kNone && s.bi != Bi::kState && s.bi != Bi::kDrawParam && s.bi != Bi::kAttrib && s.bi != Bi::kClipVertex;
         if (!user_var && !frag_out && !special) continue;
         if (user_var && links[i].slot == kNone) {
             if (!vs) {
@@ -2038,10 +2044,11 @@ void Lower::prologue() {
             }
             continue;
         }
-        if (user_var && links[i].packed) {
+        if ((user_var || frag_out) && links[i].packed) {
             v = tmp(t);
             if (dyn) declare_array(v.index);
             bind(i, v);
+            if (frag_out) continue;
             if (!vs) packed_io(i, v, false);
             else if (unwritten)
                 for (uint32_t k = 0; k < nslots; ++k) emit(Op::kMov, dst(v, k, lanes(k)), src(fimm(0.0f)));
@@ -2050,7 +2057,7 @@ void Lower::prologue() {
         uint8_t sidx = 0;
         const Sem sem = user_var ? Sem::kGeneric : frag_out ? (links[i].index ? Sem::kColor1 : Sem::kColor) : out_sem(s.bi, sidx);
         const uint32_t base = user_var || frag_out ? links[i].slot : sidx;
-        const Interp ip = s.flags & kSymFlat || s.bi == Bi::kPrimitiveId || s.bi == Bi::kSampleId || s.bi == Bi::kSamplePos ? Interp::kFlat : s.flags & kSymNoPersp ? Interp::kNoPerspective : Interp::kSmooth;
+        const Interp ip = s.flags & kSymFlat || s.bi == Bi::kPrimitiveId || s.bi == Bi::kLayer || s.bi == Bi::kViewport || s.bi == Bi::kSampleId || s.bi == Bi::kSamplePos ? Interp::kFlat : s.flags & kSymNoPersp ? Interp::kNoPerspective : Interp::kSmooth;
         const bool output = (vs && s.bi != Bi::kInstanceId && s.bi != Bi::kVertexId && s.bi != Bi::kPrimitiveIdIn) || frag_out || s.bi == Bi::kFragColor || s.bi == Bi::kFragData || s.bi == Bi::kFragDepth ||
                             s.bi == Bi::kSampleMask;
         uint32_t first = 0;
@@ -2089,12 +2096,15 @@ void Lower::prologue() {
 void Lower::packed_io(uint32_t sym, const Val& v, bool out) {
     const uint16_t f = sh.syms[sym].flags;
     const Interp ip = f & kSymFlat ? Interp::kFlat : f & kSymNoPersp ? Interp::kNoPerspective : Interp::kSmooth;
+    const SymLink& l = links[sym];
+    const Sem sem = sh.syms[sym].qual != Qual::kFragOut ? Sem::kGeneric : l.index ? Sem::kColor1 : Sem::kColor;
     Vec<SlotDesc> sl;
     slot_list(sh, v.t, sl);
-    for (uint32_t k = 0, at = links[sym].slot; k < sl.size(); ++k)
+    for (uint32_t k = 0, at = l.slot; k < sl.size(); ++k)
         for (uint8_t c = 0; c < sl[k].n; ++c, ++at) {
+            if (l.aligned) at = (l.slot + k) * 4 + l.comp + c;
             const uint8_t slot = static_cast<uint8_t>(at / 4), bit = static_cast<uint8_t>(1u << (at & 3));
-            const uint32_t idx = out ? m.output(Sem::kGeneric, slot, bit) : m.input(Sem::kGeneric, slot, ip, bit);
+            const uint32_t idx = out ? m.output(sem, slot, bit) : m.input(sem, slot, ip, bit);
             Io& io = out ? m.outputs[idx] : m.inputs[idx];
             io.mask |= bit, io.centroid = !out && (f & kSymCentroid);
             Src s = out ? src(v, k) : Src{};
@@ -2119,7 +2129,7 @@ void Lower::geom_in(uint32_t i) {
         uint32_t at = links[i].slot;
         for (uint32_t k = 0; k < n; ++k)
             for (uint8_t c = 0; c < sl[k].n; ++c) {
-                const uint32_t comp = clip ? at * 4 + k : at;
+                const uint32_t comp = clip ? at * 4 + k : links[i].aligned ? (links[i].slot + k) * 4 + links[i].comp + c : at;
                 if (!clip && at != kNone) ++at;
                 const uint8_t bit = static_cast<uint8_t>(1u << (comp & 3));
                 const uint32_t idx = links[i].slot == kNone ? 0 : m.input(Sem::kGeneric, static_cast<uint8_t>(comp / 4), Interp::kSmooth, bit);
@@ -2165,6 +2175,8 @@ void Lower::clip_in(uint32_t sym, const Type& t) {
 void Lower::epilogue() {
     for (const Shadow& s : shadows)
         for (uint32_t k = 0; k < s.slots; ++k) emit(Op::kMov, odst(s.out + k, m.outputs[s.out + k].mask), src(s.tmp, k));
+    for (uint32_t i = sh.prelude_syms; links && i < sh.syms.size(); ++i)
+        if (links[i].packed && sh.syms[i].qual == Qual::kFragOut) packed_io(i, var(i), true);
     if (sh.stage == Stage::kFragment) return;
     // Two-sided colour selection needs both faces; the one the shader leaves out is undefined
     for (uint32_t i = 0, n = static_cast<uint32_t>(m.outputs.size()); i < n; ++i) {
@@ -2237,7 +2249,8 @@ bool Lower::run(LowerIn& in) {
     for (size_t k = 0; need && k < need->size(); ++k) {
         const Io& io = (*need)[k];
         const uint32_t had = static_cast<uint32_t>(m.outputs.size());
-        if (io.sem != Sem::kPrimitiveId && m.output(io.sem, io.index, io.mask) == had) emit(Op::kMov, odst(had, io.mask), src(fimm(0.0f)));
+        if (io.sem == Sem::kPrimitiveId || io.sem == Sem::kLayer || io.sem == Sem::kViewport) continue; // 0 when not written
+        if (m.output(io.sem, io.index, io.mask) == had) emit(Op::kMov, odst(had, io.mask), src(fimm(0.0f)));
     }
     if (m.stage == Stage::kFragment) {
         bool kill = false, depth = false;
@@ -2365,6 +2378,7 @@ Sem out_sem(Bi bi, uint8_t& idx) {
     case Bi::kSampleMask: return Sem::kSampleMask;
     case Bi::kPrimitiveIdIn: case Bi::kPrimitiveId: return Sem::kPrimitiveId;
     case Bi::kLayer: return Sem::kLayer;
+    case Bi::kViewport: return Sem::kViewport;
     case Bi::kColor: return Sem::kColor;
     case Bi::kSecondaryColor: idx = 1; return Sem::kColor;
     default: return Sem::kGeneric;

@@ -296,6 +296,13 @@ Part S below.
 - 16-bit texel uploads use SIFC with R16_UNORM (0xee) on both sides, two texels per word with the first in
   bits 15:0; odd widths go one row per transfer.
 - Compression (ZETA_COMP_ENABLE, storage type 0x128) and ZCULL are not used.
+- Raw copies of 16-byte texels to or from native 3D slices (glCopyImageSubData uses RGBA32_UINT views) run
+  on M2MF in tiled mode, as Mesa `nv50_resource_copy_region` does. Slice to slice copies go through the
+  linear staging buffer. The 2D engine has no 16-byte integer format. Its RGBA32_FLOAT copies are UNVERIFIED
+  to keep NaN payloads and denormals bit for bit, and they are used only for slice rows over 64 KiB, which
+  M2MF does not copy (Mesa `nv50_m2mf_transfer_rect`). The same unverified 2D copies still carry 16-byte
+  native 3D uploads (`pipe_tex_write`) and 8-byte multisampled copies (RGBA16_FLOAT, `ms_copy`).
+  Other raw copies use 1, 2 and 4-byte 2D formats (8-byte texels as two BGRA8 texels).
 - GT200/GT215/MCP7x/MCP89: only the class numbers differ in this driver; not tested.
 - M2MF 0x5039 is bound but unused. MEASURED: a sequence of 4-byte `copy_linear` operations (TR:338-380 method
   order) took a PGRAPH trap on the second copy with a VM fault (0x100c90 bit 31); not investigated further.

@@ -2289,6 +2289,24 @@ bool sw_pipe_blit_region(uint8_t* vram, uint64_t vram_size, const pipe::Surface&
     return true;
 }
 
+// Clear colours beyond the range of an integer format become its nearest value, as hardware stores them
+static void clamp_int(PipeFmt fmt, const uint32_t c[4], uint32_t out[4]) {
+    const pipe::FmtInfo& fi = pipe::fmt_info(fmt);
+    const bool packed = fmt == PipeFmt::kR10G10B10A2Uint;
+    for (uint32_t i = 0; i < 4; ++i) {
+        const uint32_t bits = packed ? (i < 3 ? 10u : 2u) : fi.bytes * 8u / fi.comps;
+        out[i] = c[i];
+        if (bits >= 32u) continue;
+        if (fi.kind == pipe::kUint) {
+            const uint32_t max = (1u << bits) - 1u;
+            out[i] = c[i] < max ? c[i] : max;
+        } else {
+            const int32_t v = static_cast<int32_t>(c[i]), max = (1 << (bits - 1u)) - 1;
+            out[i] = static_cast<uint32_t>(v > max ? max : v < -max - 1 ? -max - 1 : v);
+        }
+    }
+}
+
 bool sw_pipe_clear(uint8_t* vram, uint64_t vram_size, const pipe::State& st, const pipe::Clear& clear) {
     if (const uint32_t n = pipe::target_samples(st); n > 1) {
         pipe::State* s = gpu::make<pipe::State>();
@@ -2316,8 +2334,10 @@ bool sw_pipe_clear(uint8_t* vram, uint64_t vram_size, const pipe::State& st, con
             chan_mask(cl, 0xf, all);
             bool full = true, any = false;
             for (int k = 0; k < 16; ++k) full &= wm[k] == all[k], any |= wm[k] != 0;
-            if (!any || !(pipe::fmt_is_integer(s.fmt) ? pack_int(s.fmt, clear.color_bits, px) : pack_any(s.fmt, clear.color, px)))
-                continue;
+            const bool ints = pipe::fmt_is_integer(s.fmt);
+            uint32_t c[4];
+            if (ints) clamp_int(s.fmt, clear.color_bits, c);
+            if (!any || !(ints ? pack_int(s.fmt, c, px) : pack_any(s.fmt, clear.color, px))) continue;
             fill_rows(mem_at(vram, s.mem.vram), s.pitch, clear_rect(st, w, h), bpp, px, wm, full);
         }
     }

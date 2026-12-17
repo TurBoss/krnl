@@ -301,9 +301,7 @@ void glVertexAttribIPointer(GLuint index, GLint size, GLenum type, GLsizei strid
     if (index >= gpu::pipe::kMaxAttribs) return set_err(GL_INVALID_VALUE);
     if (ctx().core && pointer && !ctx().bound_vbo) return set_err(GL_INVALID_OPERATION);
     if (!array_args(kArrAll & ~kArrFloats, 1, 4, false, size, type, stride, pointer)) return;
-    GlVertexAttrib& a = ctx().attribs[index];
-    a.size = size, a.type = type, a.normalized = false, a.integer = true, a.stride = stride;
-    a.ptr = pointer, a.vbo = ctx().bound_vbo;
+    attrib_pointer(index, size, type, false, true, stride, pointer);
 }
 void glGetVertexAttribIiv(GLuint index, GLenum pname, GLint* params) { get_attrib_int(index, pname, params); }
 void glGetVertexAttribIuiv(GLuint index, GLenum pname, GLuint* params) { get_attrib_int(index, pname, reinterpret_cast<GLint*>(params)); }

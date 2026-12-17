@@ -6,6 +6,7 @@
 
 #include "device.h"
 #include "core/pipe.h"
+#include "drivers/common/shader_cache.h"
 #include "drivers/intel-xe/eu/cg.h"
 
 namespace fb::INTEL_NS {
@@ -283,6 +284,7 @@ struct Render {
     gpu::Vec<Pending> pending; // in submission and arena order, entries before pending_first are done
     size_t pending_first = 0;
     gpu::Vec<KernelChunk*> kernels; // instruction memory, grows by chunks
+    ShaderCache shaders;            // those of the pipe hooks
     gpu::Vec<Shadow*> shadows;
     uint32_t serial = 0;
     HwShader* empty_fs = nullptr; // bound when the pipe state has no fragment shader
@@ -319,7 +321,8 @@ bool gpu_idle(Device& d);                    // both engines idle
 bool engine_order(Device& d, Engine& next);  // waits for the other engine before work on `next`
 
 HwShader* shader_create(Device& d, const gpu::shader::Module& ir, const eu::CgOptions& o);
-void shader_destroy(Device& d, HwShader* s);
+void shader_destroy(HwShader* s); // the GPU must be done with it
+bool shaders_trim(Device& d, size_t bytes); // frees unused shaders of the cache until they hold no more; false: nothing freed
 
 // render_state.cc: full pipeline state and the draw command of one DrawSetup
 // next: follows another draw into the same targets in this batch, the state they share is kept
@@ -429,6 +432,7 @@ bool clock_read(Device& d, uint64_t& ticks); // valid bits as in stored timestam
 
 // render_query.cc
 void query_hook(Device& d);
+void fence_hook(Device& d); // gpu-srv releases memory and shaders later instead of waiting
 void work_hook(Device& d); // what gpu-srv needs to tell clients about lost work
 bool slot_alloc(Device& d, QuerySlot& s); // 16 bytes of GPU and CPU visible memory, returned to Render::qfree
 void timestamp(Device& d, Batch& b, uint64_t addr); // render_state.cc: stores the time the commands before it completed

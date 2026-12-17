@@ -241,7 +241,7 @@ def test_guest(command):
             check(r"printf '%s\n' '--- a' '+++ b' '@@ -1 +1 @@' '-krnl' '+rivr' | patch /ext2/msg",
                   b"patching file", codes=(0, 0))
             check("/ext2/bin/cat /ext2/msg", rb"\nrivr\n")
-            check("printenv PATH TMPDIR", rb"/ext2/bin:/fs/bin:/boot\n/ext2/tmp\n")
+            check("printenv PATH TMPDIR", rb"/ext2/bin:/fs/bin:/boot:/nfs/\w+/bin:/nfs/bin\n/ext2/tmp\n")
             check(r"printf '%s|%s\n' 'two words' ''", rb"\ntwo words\|\n")
             check("cd /ext2/etc", codes=())
             check("/ext2/bin/pwd", rb"\n/ext2/etc\n")
@@ -326,10 +326,10 @@ def test_guest(command):
             check("yes ok | head -n 2", rb"ok\nok\n", codes=(0, 141))  # yes ends on SIGPIPE
 
             # A failed launch must leave the last successful job waitable.
-            job = check("hello &", rb"bg pid=[1-9]\d*", codes=())
+            job = check("sleep 4 &", rb"bg pid=[1-9]\d*", codes=())
             pid = re.search(rb"bg pid=(\d+)", job).group(1)
             check("nosuch &", b"bg FAIL", codes=())
-            check("echo $?", rb"\[sh\] 1\n", codes=())
+            check("echo $?", rb"\[sh\] 127\n", codes=())
             check("wait", rb"wait pid=%s exit=0\n" % pid, codes=())
             if b"#" + pid + b" " in check("cat /proc/ps", codes=()):
                 raise RuntimeError(f"reaped task {pid!r} still in /proc/ps")
