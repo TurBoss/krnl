@@ -599,7 +599,8 @@ void pipe_caps_hook(FbDev* self, abi::PipeCaps& c) {
                  abi::kPipeFeatDepthFloat | abi::kPipeFeatDualSrc | abi::kPipeFeatStreamOut |
                  abi::kPipeFeatGeometry;
     c.features2 = abi::kPipeFeat2TexBptc | abi::kPipeFeat2CullDistance | abi::kPipeFeat2FineDerivatives | abi::kPipeFeat2TargetReads |
-                  abi::kPipeFeat2GroupVote | abi::kPipeFeat2HelperInput | abi::kPipeFeat2FloatExchange;
+                  abi::kPipeFeat2GroupVote | abi::kPipeFeat2HelperInput | abi::kPipeFeat2FloatExchange |
+                  abi::kPipeFeat2Doubles | abi::kPipeFeat2DoubleFma; // native v_*_f64, the rest by lower_doubles()
     // multisampled targets and textures in 2D macro tiles on CIK / VI, at the standard sample locations; sample
     // shading runs every sample
     c.sample_counts = 1u;

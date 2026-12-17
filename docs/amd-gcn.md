@@ -14,6 +14,18 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
   compared against 0 by v_cmp and the two ORed, so every lane gets the same bool without SCC.
 - **Helper input** (kPipeFeat2HelperInput): true in the lanes s_wqm adds to the starting pixels and
   in those the stipple drops (not in r_live at the start of the fragment shader).
+- **Doubles** (kPipeFeat2Doubles, kPipeFeat2DoubleFma): each double of a source is copied into a VGPR
+  pair. Neg and abs become VOP3 modifiers, and results are written back word by word.
+  - Native: v_add/mul/fma/min/max_f64, the f64 compares, and the conversions to and from f32, i32
+    and u32. On GFX7+ also v_floor/ceil/trunc/rndne_f64. DMad and DFma both use v_fma_f64, which
+    rounds once.
+  - gcn_native_doubles() lists the native set. lower_doubles() replaces the other ops before
+    compiling: DDiv, DRcp, DSqrt and DRsq (v_rcp/v_rsq/v_sqrt_f64 are approximations), DFract
+    (v_fract_f64 stops below 1.0), DSign, and the rounding ops on GFX6.
+  - FLOAT_MODE keeps f64 denormals. Sat is the VOP3 clamp plus an add of +0, so a clamped -0
+    becomes +0.
+  - VALU ops on doubles read and write their pairs whole for liveness. Pairs never spill; the
+    single registers around them do.
 
 ## Compute
 
