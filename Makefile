@@ -527,7 +527,7 @@ $(USER_DIR)/libdbg_symbols.o: user/libdbg/symbols.cc user/libdbg/symbols.h user/
 $(DBG_LIB): $(USER_DIR)/libdbg.o $(USER_DIR)/libdbg_symbols.o
 	rm -f $@ && $(AR) rcs $@ $^
 
-$(USER_DIR)/libc.o: user/libc/libc.cc user/common/env_text.h user/common/file_position.h user/common/memops.h user/common/tlsf.h user/libc/fltconv.h user/libc/internal.h user/libc/lock.h include/libc/unistd.h include/libc/fcntl.h include/libc/sys/wait.h include/libc/string.h include/libc/stdlib.h include/libc/stdio.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
+$(USER_DIR)/libc.o: user/libc/libc.cc include/libc/sys/uio.h include/libc/sys/types.h include/libc/limits.h user/common/env_text.h user/common/file_position.h user/common/memops.h user/common/tlsf.h user/libc/fltconv.h user/libc/internal.h user/libc/lock.h include/libc/unistd.h include/libc/fcntl.h include/libc/sys/wait.h include/libc/string.h include/libc/stdlib.h include/libc/stdio.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
 
@@ -883,7 +883,7 @@ $(USER_DIR)/tasktest.elf: user/tasktest/main.cc include/abi/pci.h user/common/pc
 	$(CXX) $(USER_CXXFLAGS) -c user/tasktest/main.cc -o $(USER_DIR)/tasktest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/tasktest.o $(LIBC_LIB)
 
-$(USER_DIR)/filetest.elf: user/filetest/main.cc user/common/file_position.h user/common/ring_client.h $(LIBC_LIB) $(USER_LD)
+$(USER_DIR)/filetest.elf: user/filetest/main.cc include/libc/sys/select.h include/libc/sys/uio.h user/common/file_position.h user/common/ring_client.h $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/filetest/main.cc -o $(USER_DIR)/filetest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/filetest.o $(LIBC_LIB)

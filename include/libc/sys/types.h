@@ -33,6 +33,7 @@ typedef uint32_t gid_t;
 typedef int64_t time_t;
 #endif
 
+typedef off_t    off64_t;
 typedef int64_t  suseconds_t;
 typedef uint32_t useconds_t;
 typedef uint32_t dev_t;
