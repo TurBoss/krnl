@@ -216,7 +216,7 @@ bool read_back(VkDevice_T& d) {
     if (d.gpu_written.empty()) return true;
     if (!gpu_idle(d)) return false;
     for (Memory* m : d.gpu_written) {
-        uint8_t *known = m->known + m->gpu_lo, *host = m->shadow + m->gpu_lo;
+        uint8_t *known = m->known + m->gpu_lo, *host = m->host + m->gpu_lo;
         (void)buf_parts(d, m->gem, m->gpu_lo, m->gpu_hi - m->gpu_lo,
                         [&](const uint8_t* p, size_t pos, size_t n) { take_changes(p, known + pos, host + pos, n); });
         m->gpu_lo = ~uint64_t{0}, m->gpu_hi = 0;
@@ -244,6 +244,24 @@ bool gpu_idle(VkDevice_T& d) {
     return d.cs.idle = query_wait(d, kIdleQuery, v);
 }
 
+// Memory of the host-visible type: pages shared with the GPU, or a copy where gpu-srv has none
+bool mem_host(VkDevice_T& d, Memory& m) {
+    const auto n = static_cast<size_t>(m.size);
+    if (d.phys->inst->conn.caps & abi::kDrmCapShmBuffer) {
+        abi::DrmReq r{};
+        r.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate), r.flags = abi::kGemFlagBuffer | abi::kGemFlagShm;
+        r.width = static_cast<uint32_t>(m.size);
+        abi::DrmResp a{};
+        if (!drm_call(r, &a)) return false;
+        m.gem = a.handle, m.shm_id = a.shm_id;
+        return m.shm_id && (m.host = buf_map(m.shm_id, n));
+    }
+    m.host = static_cast<uint8_t*>(usr::malloc(n)), m.known = static_cast<uint8_t*>(usr::malloc(n));
+    if (!m.host || !m.known) return false;
+    __builtin_memset(m.host, 0, n), __builtin_memset(m.known, 0, n);
+    return true;
+}
+
 // Uploads the bytes the host changed. Equal ones between them join the same command, unless the GPU may be writing
 // them; with many such changes it is waited for instead.
 bool mem_gem(VkDevice_T& d, Memory& m) {
@@ -254,15 +272,15 @@ bool mem_gem(VkDevice_T& d, Memory& m) {
         r.width = static_cast<uint32_t>(m.size);
         m.gem = gem_create(r); // zeroed, as known is
         if (!m.gem) return false;
-        if (m.shadow) m.host_dirty = true;
+        if (m.known) m.host_dirty = true;
     }
-    if (!m.shadow || (!m.host_dirty && !m.mapped) || m.upload_epoch == d.epoch) return true;
+    if (!m.known || (!m.host_dirty && !m.mapped) || m.upload_epoch == d.epoch) return true;
     m.host_dirty = false, m.upload_epoch = d.epoch;
-    const Changes c{m.shadow, m.known, static_cast<size_t>(m.size)};
+    const Changes c{m.host, m.known, static_cast<size_t>(m.size)};
     size_t parts = 0;
     for (size_t at = 0, end; c.next(at, end, kChunk, m.gpu_hi != 0); at = end) {
         if (m.gpu_hi && ++parts > kSplit && !read_back(d)) return false;
-        __builtin_memcpy(m.known + at, m.shadow + at, end - at);
+        __builtin_memcpy(m.known + at, m.host + at, end - at);
         const uint32_t a[3] = {m.gem, static_cast<uint32_t>(at), static_cast<uint32_t>(end - at)};
         cs_data(d, GpuCmdOp::kBufWrite, a, 3, m.known + at, end - at);
     }
@@ -273,11 +291,15 @@ void mem_release(VkDevice_T& d, Memory& m) {
     for (size_t i = 0; i < d.gpu_written.size(); ++i)
         if (d.gpu_written[i] == &m) d.gpu_written[i] = d.gpu_written.back(), d.gpu_written.pop();
     gem_close(d, m.gem);
-    usr::free(m.shadow), usr::free(m.known);
+    if (m.shm_id) {
+        if (m.host) buf_unmap(m.shm_id);
+        return;
+    }
+    usr::free(m.host), usr::free(m.known);
 }
 
 void mem_written(VkDevice_T& d, Memory& m, uint64_t off, uint64_t bytes) {
-    if (!m.shadow || !bytes) return;
+    if (!m.known || !bytes) return;
     if (m.gpu_hi == 0) d.gpu_written.push(&m);
     if (off < m.gpu_lo) m.gpu_lo = off;
     if (off + bytes > m.gpu_hi) m.gpu_hi = off + bytes < m.size ? off + bytes : m.size;
@@ -1201,11 +1223,14 @@ struct Exec {
         if (!c.count || !c.buf->mem || !mem_gem(d, *c.buf->mem)) return;
         const uint32_t sz = c.indexed ? 20u : 16u;
         const uint64_t span = uint64_t{c.count - 1} * c.stride + sz;
-        Vec<uint8_t> p;
-        if (!p.resize(static_cast<size_t>(span)) || !buf_read(d, c.buf->mem->gem, c.buf->offset + c.off, p.data(), span)) return;
+        const Memory& m = *c.buf->mem;
+        const uint64_t at = c.buf->offset + c.off;
+        Vec<uint8_t> copy;
+        if (m.shm_id ? !gpu_idle(d) : !copy.resize(static_cast<size_t>(span)) || !buf_read(d, m.gem, at, copy.data(), span)) return;
+        const uint8_t* p = m.shm_id ? m.host + at : copy.data();
         for (uint32_t i = 0; i < c.count; ++i) {
             uint32_t v[5];
-            __builtin_memcpy(v, p.data() + uint64_t{i} * c.stride, sz);
+            __builtin_memcpy(v, p + uint64_t{i} * c.stride, sz);
             if (c.indexed) draw_indexed(v[0], v[1], v[2], static_cast<int32_t>(v[3]), v[4]);
             else draw(v[0], v[1], v[2], v[3]);
         }

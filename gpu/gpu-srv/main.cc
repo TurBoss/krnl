@@ -558,10 +558,10 @@ bool show(fb::FbDev* dev, const SurfaceView& s, bool vsync) {
     return true;
 }
 
-// Flips to a surface, or copies w x h pixels from (sx, sy) to (x, y) on the screen when the display cannot show it
-int32_t present(fb::FbDev* dev, DrmClientCtx& cctx, uint32_t handle, const SurfaceView& src, bool vsync, uint32_t x, uint32_t y,
-                uint32_t sx, uint32_t sy, uint32_t w, uint32_t h) {
-    if (show(dev, src, vsync)) return ++g_flips, note_shown(cctx, handle), 0;
+// Flips to a surface if it may, or copies w x h pixels from (sx, sy) to (x, y) on the screen
+int32_t present(fb::FbDev* dev, DrmClientCtx& cctx, uint32_t handle, const SurfaceView& src, bool may_flip, bool vsync, uint32_t x,
+                uint32_t y, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h) {
+    if (may_flip && show(dev, src, vsync)) return ++g_flips, note_shown(cctx, handle), 0;
     if (src.pixels == dev->pixels) return 0;
     ++g_copies;
     gpusrv::BoView dv, sv;
@@ -955,9 +955,10 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
                 if (perm_denied) return abi::kErrPerm;
             } else if (resolve_surface(dev, arg(1), &src, cctx.client_pid, cctx.client_uid, &perm_denied, true)) {
                 const bool vsync = (words >= 7u) ? ((arg(6) & abi::kPageFlipFlagVsync) != 0u) : true;
-                if (const int32_t r = present(dev, cctx, arg(1), src, vsync, arg(2), arg(3), arg(2), arg(3),
-                                              arg(4) ? arg(4) : src.width, arg(5) ? arg(5) : src.height))
-                    return r;
+                const uint32_t w = arg(4) ? arg(4) : src.width, h = arg(5) ? arg(5) : src.height;
+                // around a smaller rectangle the screen stays as it is
+                const bool whole = !arg(2) && !arg(3) && w >= dst.width && h >= dst.height;
+                if (const int32_t r = present(dev, cctx, arg(1), src, whole, vsync, arg(2), arg(3), arg(2), arg(3), w, h)) return r;
             } else if (perm_denied) {
                 return abi::kErrPerm;
             }
@@ -1879,6 +1880,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
         resp.status = 0;
         resp.handle = g_active_crtc_handle;
         resp.size = static_cast<uint32_t>(vram_total(dev));
+        resp.vram_off = static_cast<uint32_t>(gpusrv::SharedBufs::client_limit(dev) >> 20);
         resp.fence_seq = g_drm_fence_seq;
     } else if (op == abi::DrmOp::kGemCreate) {
         gem_create(ring, dev, cctx, req, resp);
@@ -1907,7 +1909,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
         if (resolve_surface(dev, req.handle, &s, cctx.client_pid, cctx.client_uid, &perm_denied, true)) {
             resp.status = 0;
             if (s.color.tiling) {
-                resp.status = present(dev, cctx, req.handle, s, false, 0, 0, 0, 0, s.width, s.height);
+                resp.status = present(dev, cctx, req.handle, s, true, false, 0, 0, 0, 0, s.width, s.height);
             } else {
                 note_shown(cctx, req.handle);
                 if (s.is_vram) (void)set_scanout(dev, s.vram_off, false);
@@ -1923,7 +1925,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
         bool perm_denied = false;
         if (resolve_surface(dev, abi::kDrmHandleScanout, &dst, cctx.client_pid, cctx.client_uid, &perm_denied) &&
             resolve_surface(dev, req.handle, &src, cctx.client_pid, cctx.client_uid, &perm_denied, true)) {
-            resp.status = present(dev, cctx, req.handle, src, (req.flags & abi::kPageFlipFlagVsync) != 0u, req.x, req.y, 0, 0,
+            resp.status = present(dev, cctx, req.handle, src, true, (req.flags & abi::kPageFlipFlagVsync) != 0u, req.x, req.y, 0, 0,
                                   req.width ? req.width : src.width, req.height ? req.height : src.height);
             ++g_drm_fence_seq;
             resp.handle = req.handle;

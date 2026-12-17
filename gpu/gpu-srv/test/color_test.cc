@@ -664,6 +664,21 @@ void display() {
     check(a.flip(small) == 0 && !g_display.tiled && (on_screen(99, 59) & 0xffffff) == (5u << 16 | 59 << 8 | 99) && on_screen(100, 59) == 0x77777777 && on_screen(99, 60) == 0x77777777,
           "a window smaller than the screen is copied");
 
+    for (uint32_t off : masks) { // a part of a buffer that could be shown as a whole
+        memset(at(0), 0x77, kPitch * kH), g_off = off;
+        const uint64_t f = g_flips, n = g_copies;
+        check(a.submit(GpuCmdOp::kPresent, {y, 0, 0, 100, 60, 0}) >= 0 && a.submit(GpuCmdOp::kPresent, {y, 200, 90, 30, 20, 0}) >= 0, "kPresent of a part (off %x)", off);
+        g_off = 0;
+        bool ok = !g_display.tiled && !g_display.off && g_flips == f && g_copies == n + 2;
+        for (uint32_t py = 0; py < kH; ++py)
+            for (uint32_t px2 = 0; px2 < kW; ++px2) {
+                const bool in = (px2 < 100 && py < 60) || (px2 >= 200 && px2 < 230 && py >= 90 && py < 110);
+                ok &= in ? (on_screen(px2, py) & 0xffffff) == (2u << 16 | py << 8 | (px2 & 0xff)) : on_screen(px2, py) == 0x77777777;
+            }
+        check(ok, "only that part changes on the screen (off %x)", off);
+    }
+    check(a.submit(GpuCmdOp::kPresent, {y, 0, 0, kW, kH, 0}) >= 0 && g_display.tiled && screen_is(2), "all of it: a flip");
+
     abi::DrmReq m{};
     m.op = static_cast<uint32_t>(abi::DrmOp::kModeSetCrtc), m.handle = x;
     check(a.ask(m).status == 0 && g_display.tiled && screen_is(1), "kModeSetCrtc");

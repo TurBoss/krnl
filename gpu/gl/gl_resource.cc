@@ -10,12 +10,16 @@ namespace {
 
 namespace sl = gpu::shader::glsl;
 
-enum : uint8_t { kUniform = 1, kBlock = 2, kInput = 4, kOutput = 8, kVarying = 16, kXfbBuffer = 32, kVars = kUniform | kInput | kOutput };
+enum : uint16_t { kUniform = 1, kBlock = 2, kInput = 4, kOutput = 8, kVarying = 16, kXfbBuffer = 32, kBufVar = 64, kStorage = 128, kCounters = 256,
+                  kVars = kUniform | kInput | kOutput, kBlocks = kBlock | kStorage | kCounters, kUnnamed = kXfbBuffer | kCounters };
 
-uint8_t interface_of(GLenum e) {
+uint16_t interface_of(GLenum e) {
     switch (e) {
     case GL_UNIFORM: return kUniform;
     case GL_UNIFORM_BLOCK: return kBlock;
+    case GL_BUFFER_VARIABLE: return ssbo_ok() ? kBufVar : 0;
+    case GL_SHADER_STORAGE_BLOCK: return ssbo_ok() ? kStorage : 0;
+    case GL_ATOMIC_COUNTER_BUFFER: return counters_ok() ? kCounters : 0;
     case GL_PROGRAM_INPUT: return kInput;
     case GL_PROGRAM_OUTPUT: return kOutput;
     case GL_TRANSFORM_FEEDBACK_VARYING: return xfb_ok() ? kVarying : 0;
@@ -25,24 +29,29 @@ uint8_t interface_of(GLenum e) {
 }
 
 // Interfaces a property applies to, 0 for an unknown one
-uint8_t interfaces_with(GLenum prop) {
+uint16_t interfaces_with(GLenum prop) {
     const bool enh = enhanced_ok();
+    constexpr uint16_t kMem = kUniform | kBufVar;
     switch (prop) {
-    case GL_NAME_LENGTH: return kVars | kBlock | kVarying;
+    case GL_NAME_LENGTH: return kVars | kBlock | kStorage | kBufVar | kVarying;
     case GL_TYPE:
-    case GL_ARRAY_SIZE: return kVars | kVarying;
-    case GL_OFFSET: return enh ? kUniform | kVarying : kUniform;
+    case GL_ARRAY_SIZE: return kVars | kBufVar | kVarying;
+    case GL_OFFSET: return enh ? kMem | kVarying : kMem;
     case GL_BLOCK_INDEX:
     case GL_ARRAY_STRIDE:
     case GL_MATRIX_STRIDE:
-    case GL_IS_ROW_MAJOR: return kUniform;
-    case GL_BUFFER_DATA_SIZE: return kBlock;
+    case GL_IS_ROW_MAJOR: return kMem;
+    case GL_ATOMIC_COUNTER_BUFFER_INDEX: return counters_ok() ? kUniform : 0;
+    case GL_TOP_LEVEL_ARRAY_SIZE:
+    case GL_TOP_LEVEL_ARRAY_STRIDE: return ssbo_ok() ? kBufVar : 0;
+    case GL_BUFFER_DATA_SIZE: return kBlocks;
     case GL_BUFFER_BINDING:
     case GL_NUM_ACTIVE_VARIABLES:
-    case GL_ACTIVE_VARIABLES: return kBlock | kXfbBuffer;
-    case GL_REFERENCED_BY_GEOMETRY_SHADER: return gs_ok() ? kVars | kBlock : 0;
+    case GL_ACTIVE_VARIABLES: return kBlocks | kXfbBuffer;
+    case GL_REFERENCED_BY_GEOMETRY_SHADER: return gs_ok() ? kVars | kBlocks | kBufVar : 0;
+    case GL_REFERENCED_BY_COMPUTE_SHADER: return compute_ok() ? kVars | kBlocks | kBufVar : 0;
     case GL_REFERENCED_BY_VERTEX_SHADER:
-    case GL_REFERENCED_BY_FRAGMENT_SHADER: return kVars | kBlock;
+    case GL_REFERENCED_BY_FRAGMENT_SHADER: return kVars | kBlocks | kBufVar;
     case GL_LOCATION: return kVars;
     case GL_LOCATION_INDEX: return kOutput;
     case GL_LOCATION_COMPONENT: return enh ? kInput | kOutput : 0;
@@ -56,9 +65,16 @@ struct Query {
     bool linked = false;
     gpu::Vec<uint32_t>* bind = nullptr;
     const sl::Program* p; // after what glsl_program() fills in
-    uint8_t iface;
+    GLuint name_of;
+    uint16_t iface;
 
-    Query(GLuint program, GLenum interface) : p(glsl_program(program, &bind, &linked)), iface(interface_of(interface)) {}
+    Query(GLuint program, GLenum interface) : p(glsl_program(program, &bind, &linked)), name_of(program), iface(interface_of(interface)) {}
+
+    const sl::Uniform& var(uint32_t i) const { return iface == kBufVar ? p->buffer_vars[i] : p->uniforms[i]; }
+    bool referenced(uint32_t stages, GLenum by) const {
+        if (p->compute) return by == GL_REFERENCED_BY_COMPUTE_SHADER && (stages & 1u);
+        return by != GL_REFERENCED_BY_COMPUTE_SHADER && (stages >> (by == GL_REFERENCED_BY_VERTEX_SHADER ? 0 : by == GL_REFERENCED_BY_FRAGMENT_SHADER ? 1 : 2) & 1u);
+    }
 
     const gpu::Vec<sl::Resource>& io() const { return iface == kInput ? p->inputs : p->outputs; }
     uint32_t count() const {
@@ -66,6 +82,9 @@ struct Query {
         switch (iface) {
         case kUniform: return p->active_uniforms;
         case kBlock: return static_cast<uint32_t>(p->blocks.size());
+        case kBufVar: return static_cast<uint32_t>(p->buffer_vars.size());
+        case kStorage: return static_cast<uint32_t>(p->storage.size());
+        case kCounters: return static_cast<uint32_t>(p->counters.size());
         case kVarying: return static_cast<uint32_t>(p->captured.size());
         case kXfbBuffer: {
             uint32_t n = 0;
@@ -78,8 +97,9 @@ struct Query {
     // Name of resource i and whether "[0]" follows it
     const char* name(uint32_t i, bool& array) const {
         array = false;
-        if (iface == kUniform) return array = p->uniforms[i].is_array, p->str(p->uniforms[i].name);
+        if (iface & (kUniform | kBufVar)) return array = var(i).is_array, p->str(var(i).name);
         if (iface == kBlock) return p->str(p->blocks[i].name);
+        if (iface == kStorage) return p->str(p->storage[i].name);
         if (iface == kVarying) return p->str(p->captured[i].name);
         return array = io()[i].is_array, p->str(io()[i].name);
     }
@@ -103,6 +123,8 @@ struct Query {
     }
     uint32_t variables(uint32_t i, GLint* out) const {
         if (iface == kBlock) return ubo_block_members(*p, i, out);
+        if (iface == kStorage) return storage_block_members(*p, i, out);
+        if (iface == kCounters) return counter_buffer_members(*p, i, out);
         const uint32_t b = xfb_buffer(i);
         uint32_t n = 0;
         for (uint32_t k = 0; k < p->captured.size(); ++k)
@@ -132,26 +154,33 @@ struct Query {
 GLint Query::value(uint32_t i, GLenum prop) const {
     if (prop == GL_NAME_LENGTH) return static_cast<GLint>(name_bytes(i));
     if (prop == GL_NUM_ACTIVE_VARIABLES) return static_cast<GLint>(variables(i, nullptr));
-    const uint32_t stage = prop == GL_REFERENCED_BY_VERTEX_SHADER ? 0 : prop == GL_REFERENCED_BY_FRAGMENT_SHADER ? 1 : 2;
-    if (iface == kUniform) {
-        const sl::Uniform& u = p->uniforms[i];
-        const bool blk = u.block != sl::kNoSlot;
+    if (iface & (kUniform | kBufVar)) {
+        const sl::Uniform& u = var(i);
+        const bool blk = u.block != sl::kNoSlot, mem = blk || u.counter != sl::kNoSlot;
         switch (prop) {
         case GL_TYPE: return static_cast<GLint>(u.type);
-        case GL_ARRAY_SIZE: return static_cast<GLint>(u.array);
-        case GL_OFFSET: return blk ? static_cast<GLint>(u.block_offset) : -1;
+        case GL_ARRAY_SIZE: return u.unsized ? 0 : static_cast<GLint>(u.array);
+        case GL_OFFSET: return mem ? static_cast<GLint>(u.block_offset) : -1;
+        case GL_ATOMIC_COUNTER_BUFFER_INDEX: return u.counter != sl::kNoSlot ? static_cast<GLint>(u.counter) : -1;
+        case GL_TOP_LEVEL_ARRAY_SIZE: return static_cast<GLint>(u.top_size);
+        case GL_TOP_LEVEL_ARRAY_STRIDE: return static_cast<GLint>(u.top_stride);
         case GL_BLOCK_INDEX: return blk ? static_cast<GLint>(u.block) : -1;
-        case GL_ARRAY_STRIDE: return blk ? static_cast<GLint>(u.array_stride) : -1;
-        case GL_MATRIX_STRIDE: return blk ? static_cast<GLint>(u.matrix_stride) : -1;
+        case GL_ARRAY_STRIDE: return mem ? static_cast<GLint>(u.array_stride) : -1;
+        case GL_MATRIX_STRIDE: return mem ? static_cast<GLint>(u.matrix_stride) : -1;
         case GL_IS_ROW_MAJOR: return u.row_major;
         case GL_LOCATION: return u.builtin || u.location == sl::kNoSlot ? -1 : static_cast<GLint>(u.location);
-        default: return u.stages >> stage & 1;
+        default: return referenced(u.stages, prop);
         }
+    }
+    if (iface & (kStorage | kCounters)) {
+        const sl::StorageBlock& b = iface == kStorage ? p->storage[i] : p->counters[i];
+        if (prop == GL_BUFFER_BINDING) return static_cast<GLint>(iface == kStorage ? *glsl_storage_bind(name_of, i) : b.binding);
+        return prop == GL_BUFFER_DATA_SIZE ? static_cast<GLint>(b.size) : referenced(b.stages, prop);
     }
     if (iface == kBlock) {
         const sl::UniformBlock& b = p->blocks[i];
         if (prop == GL_BUFFER_BINDING) return static_cast<GLint>((*bind)[i]);
-        return prop == GL_BUFFER_DATA_SIZE ? static_cast<GLint>(b.size) : b.stages >> stage & 1;
+        return prop == GL_BUFFER_DATA_SIZE ? static_cast<GLint>(b.size) : referenced(b.stages, prop);
     }
     if (iface == kXfbBuffer) {
         const uint32_t b = xfb_buffer(i);
@@ -173,7 +202,7 @@ GLint Query::value(uint32_t i, GLenum prop) const {
     case GL_LOCATION: return r.location == sl::kNoSlot ? -1 : static_cast<GLint>(r.location);
     case GL_LOCATION_INDEX: return r.builtin || r.stages != 2 ? -1 : r.index;
     case GL_LOCATION_COMPONENT: return r.component;
-    default: return r.stages >> stage & 1;
+    default: return referenced(r.stages, prop);
     }
 }
 
@@ -194,7 +223,7 @@ GLint resource_location(GLuint program, GLenum interface, const char* name, bool
     if (begin_reject()) return -1;
     const Query q(program, interface);
     if (!q.p) return -1;
-    if (!(q.iface & (index ? uint8_t{kOutput} : uint8_t{kVars}))) return set_err(GL_INVALID_ENUM), -1;
+    if (!(q.iface & (index ? uint16_t{kOutput} : uint16_t{kVars}))) return set_err(GL_INVALID_ENUM), -1;
     if (!q.linked) return set_err(GL_INVALID_OPERATION), -1;
     return name ? q.location(name, index) : -1;
 }
@@ -210,7 +239,7 @@ void glGetProgramInterfaceiv(GLuint program, GLenum programInterface, GLenum pna
     if (begin_reject()) return;
     const Query q(program, programInterface);
     if (!q.p) return;
-    const uint8_t lists = pname == GL_ACTIVE_RESOURCES ? 0xff : pname == GL_MAX_NAME_LENGTH ? 0xff & ~kXfbBuffer : pname == GL_MAX_NUM_ACTIVE_VARIABLES ? kBlock | kXfbBuffer : 0;
+    const uint16_t lists = pname == GL_ACTIVE_RESOURCES ? 0xffff : pname == GL_MAX_NAME_LENGTH ? 0xffff & ~kUnnamed : pname == GL_MAX_NUM_ACTIVE_VARIABLES ? kBlocks | kXfbBuffer : 0;
     if (!(lists & q.iface)) return set_err(GL_INVALID_OPERATION);
     const uint32_t n = q.count();
     uint32_t v = pname == GL_ACTIVE_RESOURCES ? n : 0;
@@ -225,7 +254,7 @@ GLuint glGetProgramResourceIndex(GLuint program, GLenum programInterface, const 
     if (begin_reject()) return GL_INVALID_INDEX;
     const Query q(program, programInterface);
     if (!q.p) return GL_INVALID_INDEX;
-    if (!q.iface || q.iface == kXfbBuffer) return set_err(GL_INVALID_ENUM), GL_INVALID_INDEX;
+    if (!q.iface || (q.iface & kUnnamed)) return set_err(GL_INVALID_ENUM), GL_INVALID_INDEX;
     return name ? q.find(name) : GL_INVALID_INDEX;
 }
 
@@ -233,7 +262,7 @@ void glGetProgramResourceName(GLuint program, GLenum programInterface, GLuint in
     if (begin_reject()) return;
     const Query q(program, programInterface);
     if (!q.p) return;
-    if (!q.iface || q.iface == kXfbBuffer) return set_err(GL_INVALID_ENUM);
+    if (!q.iface || (q.iface & kUnnamed)) return set_err(GL_INVALID_ENUM);
     if (index >= q.count() || bufSize < 0) return set_err(GL_INVALID_VALUE);
     bool array;
     const char *s = q.name(index, array), *sub = array ? "[0]" : "";
