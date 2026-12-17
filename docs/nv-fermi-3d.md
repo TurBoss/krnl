@@ -897,8 +897,13 @@ missing. Each step below has to keep its extensions in that list (tmp/run_tests.
 - **Seamless cube maps** (kPipeFeatCubeFaces): TEX_MISC 0x1664 is one switch for all units, SEAMLESS_CUBE_MAP in bit 2
   on the 3D class (gf100_3d.xml) and in bit 1 on the compute class (gf100_compute.xml). Each draw or dispatch sets it
   from its cube and cube array samplings with linear filtering of a non-integer format (nearest filtering never reads
-  across an edge); kPipeSamplerCubeFaces asks for faces apart. Samplings that disagree in one draw are refused: no
-  API that nv-fermi serves mixes them (GL's switch is global, Vulkan's cube maps are seamless).
+  across an edge); kPipeSamplerCubeFaces asks for faces apart. The TSC has no per-sampler bit before GK104
+  (CUBEMAP_INTERFACE_FILTERING, g80_texture.xml, GK104-). When samplings disagree in one draw, the switch keeps the
+  faces apart and each stage with a seamless one runs Program::seam_variant: shader::lower_gather_lodq() with seam
+  units (as nv-tesla before NVA0) filters cube maps from the footprint texels, fetched from the faces bound as a 2D
+  array on free units, whenever pipe::lodq_params() of the unit says seamless. Its parameters live in a driver
+  constant buffer (seam_cb) bound at a free slot. Seamless cube map arrays mixed with per-face samplers are refused:
+  the lowering covers kCube only.
 - **Transform feedback** (kPipeFeatStreamOut, gf100_3d.xml): per buffer b TFB_STREAM 0x0700+0x10b (0),
   TFB_VARYING_COUNT 0x0704+0x10b (components), TFB_BUFFER_STRIDE 0x0708+0x10b (bytes), TFB_VARYING_LOCS
   0x2800+0x80b (one byte per component: the output word, attribute address / 4 of sm20_attr_addr; 32 words, so
@@ -915,6 +920,8 @@ missing. Each step below has to keep its extensions in that list (tmp/run_tests.
 UNVERIFIED on hardware:
 - Kind 0xc3 together with ZETA_FORMAT 0x19, and the texture unit reading that kind as ZF32_X24S8 and as 0x05.
 - SEAMLESS_CUBE_MAP in bit 1 of the compute class's TEX_MISC (envytools names it there, Mesa never writes it).
+- That nothing before GK104 has a per-sampler seamless bit (envytools lists only the GK104 TSC bit; Mesa nvc0 takes
+  the last sampler's choice for the whole draw).
 - TFB stops at the first primitive that does not fit into every buffer (D3D10 semantics; BUFFER_SIZE is all the
   hardware gets) and records line loops with their closing segment.
 - Location 0xff skips a component, the QUERY_GET encoding 0x0d005002 with the buffer in bits 5-7, and its result in

@@ -159,6 +159,49 @@ bool cube_vote(const P::TexBinding& tb, int& seamless) {
     return true;
 }
 
+bool seam_plan(Device& d, const P::TexBinding* const* tex, const Program** progs, const gpu::shader::Module* const* irs,
+               uint32_t n, int& misc) {
+    misc = -1;
+    bool seam[kCbStages] = {}, mixed = false, arr = false;
+    for (uint32_t s = 0; s < n; ++s)
+        for (uint32_t u = 0; u < kHwUnits; ++u) {
+            if (!(progs[s]->tex_mask >> u & 1)) continue;
+            const P::TexBinding& tb = tex[s][progs[s]->unit_src[u]];
+            int one = -1;
+            if (!tb.bound() || (cube_vote(tb, one), one < 0)) continue;
+            seam[s] |= one == 1, arr |= one == 1 && tb.tex.target == abi::PipeTexTarget::kCubeArray;
+            mixed |= !cube_vote(tb, misc);
+        }
+    if (!mixed) return true;
+    // the TSC has no seamless bit before GK104: faces apart in hardware, the seamless ones in the shader
+    if (arr) return no(d, "seamless cube map array filtering mixed with per-face filtering");
+    misc = 0;
+    for (uint32_t s = 0; s < n; ++s) {
+        if (!seam[s]) continue;
+        if (!irs[s]) return no(d, "shader IR for seamless cube maps");
+        if (!(progs[s] = program_seam(d, *const_cast<Program*>(progs[s]), *irs[s]))) return false;
+    }
+    return true;
+}
+
+const P::TexBinding& unit_binding(const P::TexBinding* tex, const Program& p, uint32_t u, P::TexBinding& tmp) {
+    if (!(p.seam_mask >> u & 1)) return tex[p.unit_src[u]];
+    const P::TexBinding& src = tex[p.seam_src[u]];
+    tmp.tex = P::seam_texture(src.tex, p.seam_shadow >> u & 1), tmp.samp = P::seam_sampler(src.samp);
+    return tmp;
+}
+
+void seam_params(Device& d, uint32_t s, const Program& p, const P::TexBinding* tex, uint64_t& va, uint32_t& size) {
+    constexpr uint32_t kWords = gpu::shader::kLodqVec4sPerUnit * 4;
+    static_assert(kSeamCbBytes == 32 * kWords * 4);
+    uint32_t w[kSeamCbBytes / 4] = {};
+    const uint32_t units = p.lodq_units < 32 ? p.lodq_units : 32;
+    for (uint32_t u = 0; u < units; ++u)
+        if (tex[u].bound()) P::lodq_params(tex[u], reinterpret_cast<float*>(w + u * kWords), true);
+    va = ctx(d).seam_cb.va() + uint64_t{s} * kSeamCbBytes, size = kSeamCbBytes;
+    cb_data(d, s == kStageCs ? kCp : k3d, va, size, 0, w, units * kWords);
+}
+
 namespace {
 
 // ---- framebuffer ----
@@ -488,7 +531,8 @@ bool emit_cbufs(Device& d, const P::State& st, const Fb& fb, const Program* cons
             if (b >= kCbUser) return no(d, "constant buffer slot", b + 1);
             uint64_t va;
             uint32_t size;
-            if (!cb_source(d, s, b, st.cb[s][b], va, size)) return false;
+            if (b + 1 == p->lodq_cb) seam_params(d, s, *p, st.tex[s], va, size);
+            else if (!cb_source(d, s, b, st.cb[s][b], va, size)) return false;
             Pb pb(d, 8);
             if (!pb.ok()) return no(d, "push buffer");
             cb_bind(pb, c, s, b + 1, va, size);
@@ -717,13 +761,17 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
     uint32_t tex_mask[P::kGfxStages]{};
     bool tex_written = false, tex_barrier = c.tex_dirty;
     int seamless = -1;
+    {
+        const P::TexBinding* texs[P::kGfxStages] = {st.tex[0], st.tex[1]};
+        if (!seam_plan(d, texs, progs, irs, P::kGfxStages, seamless)) return false;
+    }
     for (uint32_t s = 0; s < P::kGfxStages; ++s)
         for (uint32_t u = 0; u < P::kMaxUnits; ++u) {
             if (!(progs[s]->tex_mask & (1u << u))) continue;
             if (u >= kHwUnits) return no(d, "texture unit", u);
-            const P::TexBinding& tb = st.tex[s][progs[s]->unit_src[u]];
+            P::TexBinding tmp;
+            const P::TexBinding& tb = unit_binding(st.tex[s], *progs[s], u, tmp);
             if (!tb.bound()) return no(d, "unbound texture unit", u);
-            if (!cube_vote(tb, seamless)) return no(d, "seamless and per-face cube filtering in one draw");
             if (!tex_entry(d, s, u, tb, tic[s][u], tex_written)) return false;
             tex_mask[s] |= 1u << u;
             for (const P::Mem& m : c.rt_written)
@@ -1379,8 +1427,9 @@ bool pipe_init(Device& d) {
     c->aux = d.alloc(d.gpu_heap, kAuxBytes * P::kGfxStages, 0x100);
     c->ucb = d.alloc(d.gpu_heap, uint64_t{kCbMax} * kCbStages * P::kMaxCbufs, 0x100);
     c->cp_aux = d.alloc(d.gpu_heap, kCpAuxBytes, 0x100);
+    c->seam_cb = d.alloc(d.gpu_heap, uint64_t{kSeamCbBytes} * kCbStages, 0x100);
     if (!d.accel->code_heap.init(kCodeAccel, kCodeSize - kCodeAccel)) return d.fail("pipe: no memory");
-    if (!c->aux || !c->ucb || !c->cp_aux || !c->staging.init(d, d.cpu_heap, kStagingShift, kStagingSegs))
+    if (!c->aux || !c->ucb || !c->cp_aux || !c->seam_cb || !c->staging.init(d, d.cpu_heap, kStagingShift, kStagingSegs))
         return d.fail("pipe: no vram");
     return true;
 }

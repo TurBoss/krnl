@@ -137,12 +137,17 @@ bool pipe_dispatch(FbDev* self, P::State& st, const P::Dispatch& dp) {
     uint32_t tic[kHwUnits]{}, tex_mask = 0;
     bool tex_written = false;
     int seamless = -1;
+    {
+        const P::TexBinding* texs[1] = {st.tex[kStageCs]};
+        const gpu::shader::Module* irs[1] = {st.cs_ir};
+        if (!seam_plan(d, texs, &p, irs, 1, seamless)) return false;
+    }
     for (uint32_t u = 0; u < P::kMaxUnits; ++u) {
         if (!(p->tex_mask >> u & 1)) continue;
         if (u >= kHwUnits) return nv::no(d, "texture unit", u);
-        const P::TexBinding& tb = st.tex[kStageCs][p->unit_src[u]];
+        P::TexBinding tmp;
+        const P::TexBinding& tb = unit_binding(st.tex[kStageCs], *p, u, tmp);
         if (!tb.bound()) return nv::no(d, "unbound texture unit", u);
-        if (!cube_vote(tb, seamless)) return nv::no(d, "seamless and per-face cube filtering in one dispatch");
         if (!tex_entry(d, kStageCs, u, tb, tic[u], tex_written)) return false;
         tex_mask |= 1u << u;
     }
@@ -154,7 +159,8 @@ bool pipe_dispatch(FbDev* self, P::State& st, const P::Dispatch& dp) {
     for (uint32_t b = 0; b < P::kMaxCbufs; ++b) {
         if (!(p->cbuf_mask >> b & 1)) continue;
         if (b >= kCbUser) return nv::no(d, "constant buffer slot", b + 1);
-        if (!cb_source(d, kStageCs, b, st.cb[kStageCs][b], cb_va[b], cb_size[b])) return false;
+        if (b + 1 == p->lodq_cb) seam_params(d, kStageCs, *p, st.tex[kStageCs], cb_va[b], cb_size[b]);
+        else if (!cb_source(d, kStageCs, b, st.cb[kStageCs][b], cb_va[b], cb_size[b])) return false;
     }
 
     pipe_cs_invocations(d, uint64_t{g[0]} * g[1] * g[2] * threads); // counted by the CPU, as Mesa nvc0

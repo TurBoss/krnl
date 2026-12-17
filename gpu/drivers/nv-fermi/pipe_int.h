@@ -31,6 +31,7 @@ inline constexpr uint32_t kStageCs = 2, kCbStages = P::kGfxStages + 1; // gpu::p
 // c[0] of every stage: driver words, storage buffer table and image info (Sm20 contract)
 inline constexpr uint32_t kAuxBytes = 1024, kCbMax = 65536, kCbUser = 15;
 inline constexpr uint32_t kCpAuxBytes = kAuxBytes;
+inline constexpr uint32_t kSeamCbBytes = 32 * gpu::shader::kLodqVec4sPerUnit * 16; // pipe::lodq_params of 32 units
 // IMAGE(i) at 0x20 i on 3D and COMPUTE (aliased): address high / low, width, height, format, tile mode
 inline constexpr uint32_t kImageSlots = 0x2700;
 inline constexpr uint32_t kHwUnits = 16;     // TEX_LIMITS 0x54: 16 samplers, 32 textures per stage
@@ -45,7 +46,7 @@ struct PipeCtx {
         uint32_t idx = 0;
         bool valid = false;
     };
-    Mem aux, ucb, cp_aux;
+    Mem aux, ucb, cp_aux, seam_cb; // seam_cb: kSeamCbBytes per stage, compute last
     Ring staging;
     uint32_t aux_shadow[P::kGfxStages][kAuxBytes / 4]{};
     uint32_t aux_shadow_n[P::kGfxStages]{}; // words of aux_shadow uploaded
@@ -98,6 +99,14 @@ bool tex_entry(Device& d, uint32_t stage, uint32_t unit, const P::TexBinding& tb
 // TEX_MISC SEAMLESS_CUBE_MAP is one switch for all units: the filtered cube samplings agree on it (seamless 1, faces
 // apart 0, -1 none yet); false on a conflict
 bool cube_vote(const P::TexBinding& tb, int& seamless);
+// TEX_MISC of a draw (n stages) or dispatch, -1 when no cube map is filtered. When the samplers disagree it keeps
+// the faces apart and the stages with seamless ones switch to Program::seam_variant. May fail.
+bool seam_plan(Device& d, const P::TexBinding* const* tex, const Program** progs, const gpu::shader::Module* const* irs,
+               uint32_t n, int& misc);
+// Binding hardware unit u of p reads: the 2D array of the faces for a seam unit
+const P::TexBinding& unit_binding(const P::TexBinding* tex, const Program& p, uint32_t u, P::TexBinding& tmp);
+// Uploads the seam parameters of p (if any) for stage s into its buffer: va and size to bind at slot p.lodq_cb
+void seam_params(Device& d, uint32_t s, const Program& p, const P::TexBinding* tex, uint64_t& va, uint32_t& size);
 // CB_POS/CB_DATA upload on subchannel subc into the buffer at va
 void cb_data(Device& d, uint32_t subc, uint64_t va, uint32_t size, uint32_t off, const uint32_t* w, uint32_t n);
 // Address and bound size of IR constant buffer b of stage s; user constants are uploaded first. May fail.
