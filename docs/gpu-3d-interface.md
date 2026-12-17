@@ -216,6 +216,14 @@ libvk records commands and sends them with vkQueueSubmit, which does not wait fo
 - Mapped memory is memory of the program. `Memory::known` is what the GPU buffer holds. A submission sends the bytes that
   the host changed, reading back takes only the bytes that the GPU changed, so both may write into the same memory object.
 - A command the server refuses makes the call return `VK_ERROR_UNKNOWN`, the device stays usable.
+- Draws of pipelines with rasterizer discard run their vertex stages (stores, statistics) with `kPipeRsDiscard`.
+
+Threads: every thread sends its requests through a ring and a shared memory window of its own, taken from a pool that
+grows with the number of threads at once. Requests and answers share the one `/dev/dri/card0` descriptor, so a lock
+keeps each request together with its answer. Entry points that change device state (memory, objects that upload, the
+queue, fences, events, queries, pipeline caches) take the device lock; `vkWaitForFences` and `vkQueueWaitIdle` drop it
+between polls, so another thread can set an event the queue waits for. Recording into command buffers takes no lock,
+as Vulkan has the application keep a pool to one thread. Locks wait on `usr::heap_ring()`, the calling thread's ring.
 
 ## Commands
 
