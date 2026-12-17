@@ -181,16 +181,19 @@ the margin for the first time can still be killed.
 
 ### Memory of the UEFI firmware (x86_64)
 
-The boot log has a line for each type of the UEFI memory map (`[efi] memory ...`). The kernel gets the free ranges
-at once and those of the boot services (43 MiB with OVMF, at every RAM size) later, in `take_boot_services_memory()`:
-the firmware's page tables, stack, GDT, IDT and the wait loop of the other CPUs are in there. By then the kernel runs
-on its own ones, and an INIT has taken the other CPUs out of that loop. Before that, page tables come from free ranges
-only. Never taken are the first MiB, ranges that hold an ACPI table or the framebuffer, and the memory of the loader
-and the runtime services.
+The boot log has a line for each type of the UEFI memory map (`[efi] memory ...`). The kernel gets the free ranges.
+With the boot option `efi=take` it also gets those of the boot services (43 MiB with OVMF, at every RAM size), in
+`take_boot_services_memory()`. The firmware's page tables, stack, GDT, IDT and the wait loop of the other CPUs are in
+there. By then the kernel runs on its own ones, and an INIT has taken the other CPUs out of that loop. Before that,
+page tables come from free ranges only. Never taken are the first MiB, ranges that hold an ACPI table or the
+framebuffer, and the memory of the loader and the runtime services.
 
-All of it is left alone when a CPU or a VT-d unit cannot be reached, without a local APIC, or with the boot option
-`efi=keep`. The option is for firmware whose drivers go on with DMA after `ExitBootServices()`, against the UEFI
-specification: their buffers are in this memory, and nothing here stops such a device.
+Firmware may leave devices running, such as a network card with its receive ring after a start over the network.
+`stop_firmware_dma()` clears the bus master bit of all PCI functions first, except bridges, interrupt controllers and
+displays, and the log names them (`[efi] dma stopped: ...`). All of the memory is left alone when a device, a CPU or a
+VT-d unit may be out of reach, or without a local APIC.
+
+GRUB passes the option on: `chainloader /BOOTX64.EFI efi=take`.
 
 ## Remaining limits
 

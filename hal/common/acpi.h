@@ -28,6 +28,7 @@ struct AcpiInfo {
     uint32_t ioapic_gsi_base = 0;
     uint64_t ecam_base = 0;
     uint32_t ecam_end_bus = 0;
+    bool     pci_segments = false; // MCFG lists others than segment 0
     uint32_t ecam_start_bus = 0;
     uint64_t hpet_base = 0;
     uint16_t hpet_min_tick = 0;
@@ -431,6 +432,7 @@ inline void parse_mcfg(const uint8_t* tbl, uint32_t len, AcpiInfo& out) {
         out.ecam_base = rd64(tbl + 44u); // Base of bus 0, regardless of the start bus
         out.ecam_start_bus = tbl[54u];
         out.ecam_end_bus = tbl[55u];
+        for (uint32_t off = 44u; off + 16u <= len; off += 16u) out.pci_segments |= rd16(tbl + off + 8u) != 0;
     }
 }
 

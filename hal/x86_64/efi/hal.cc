@@ -1365,6 +1365,7 @@ void ipi_send(hal::CpuId target_cpu) {
 
 bool g_rdmsr_fixup_ok = false;
 uint32_t g_vtd_units = 0, g_vtd_stopped = 0, g_vtd_unreachable = 0;
+uint32_t g_dma_stopped[0x10000 / 32]; // a bit for each bus, slot and function of the devices that stop_firmware_dma() stopped
 bool g_boot_services_taken = false;
 
 // Where the memory went that the kernel does not get.
@@ -1388,6 +1389,11 @@ void boot_report(void (*put)(const char* s, size_t len)) {
     hal::Report r{put};
     report_efi_memory(r);
     if (g_boot_efi) r.s("[efi] boot services memory ").s(g_boot_services_taken ? "taken\n" : "left alone\n");
+    for (uint32_t at = 0; at < 0x10000u; ++at) {
+        if (!(g_dma_stopped[at / 32] >> at % 32 & 1u)) continue;
+        const uint32_t id = pci_read32(static_cast<uint8_t>(at >> 8), (at >> 3) & 31u, at & 7u, 0x00);
+        r.s("[efi] dma stopped: ").u(at >> 8).s(":").u((at >> 3) & 31u).s(".").u(at & 7u).s(" vendor=").x(id & 0xFFFFu).s(" device=").x(id >> 16).s("\n");
+    }
     if (g_acpi_lapic_addr != 0) {
         r.s("[acpi] madt cpus=").u(g_cpu.count()).s(" lapic=").x(g_acpi_lapic_addr).s(" ioapic=").x(g_ioapic_base).s(" ioapics=").u(g_ioapic.count()).s(" lines=").u(g_ioapic.lines());
         r.s(" iso0=").u(g_acpi.iso_gsi[0]);
@@ -1650,10 +1656,34 @@ void keep_boot_services_range(uint64_t pa, uint64_t len) {
     });
 }
 
+// Devices may go on with DMA into buffers of the firmware, such as the receive ring after a start over the network.
+// Bridges, interrupt controllers and displays stay as they are. False if a device may be out of reach.
+bool stop_firmware_dma() {
+    constexpr uint32_t kBusMaster = 1u << 2;
+    if (g_acpi.pci_segments) return false;
+    bool any = false;
+    for (uint32_t at = 0; at < 0x10000u; ++at) { // every bus, slot and function
+        const uint8_t bus = static_cast<uint8_t>(at >> 8), slot = (at >> 3) & 31u, func = at & 7u;
+        const bool there = (pci_read32(bus, slot, func, 0x00) & 0xFFFFu) != 0xFFFFu;
+        const uint32_t header = there ? pci_read32(bus, slot, func, 0x0C) >> 16 & 0xFFu : 0u;
+        if (there) {
+            any = true;
+            const uint32_t cls = pci_read32(bus, slot, func, 0x08) >> 16, cmd = pci_read32(bus, slot, func, 0x04) & 0xFFFFu;
+            if ((header & 0x7Fu) == 0 && cls >> 8 != 0x03u && cls >> 8 != 0x06u && cls != 0x0800u && (cmd & kBusMaster)) {
+                pci_write32(bus, slot, func, 0x04, cmd & ~kBusMaster);
+                if (pci_read32(bus, slot, func, 0x04) & kBusMaster) return false;
+                g_dma_stopped[at / 32] |= 1u << at % 32;
+            }
+        }
+        if (func == 0 && !(header & 0x80u)) at += 7u;
+    }
+    return any;
+}
+
 // The firmware's page tables, stack, GDT and IDT are in this memory, and the loop in which the other CPUs wait.
 void take_boot_services_memory() {
-    if (!g_boot_efi || hal::cmdline_has(g_cmdline, "efi=keep")) return;
-    if (!g_lapic.active() || g_unreachable_cpus != 0 || g_vtd_unreachable != 0) return;
+    if (!g_boot_efi || !hal::cmdline_has(g_cmdline, "efi=take")) return;
+    if (!g_lapic.active() || g_unreachable_cpus != 0 || g_vtd_unreachable != 0 || !stop_firmware_dma()) return;
     init_secondary_cpus();
     g_boot_services_taken = true;
     const PageFmt fmt{g_giant_pages};
