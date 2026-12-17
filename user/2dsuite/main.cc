@@ -756,8 +756,9 @@ void shown(usr::Drm2d& d) {
     check("text");
     // frames that move: a stale or half presented frame differs
     for (uint32_t k = 0; k < 4; ++k) {
-        fill(0, 0, rw, rh, 0x101010u * (k + 1));
-        fill(10 + k * 37, 20 + k * 11, 60, 30, 0xffffffu), fill(rw - 80 - k * 23, rh - 40 - k * 13, 50, 25, 0x000000u);
+        // unequal channels, so that swapped colour bytes show too
+        fill(0, 0, rw, rh, 0x102040u + 0x201008u * k);
+        fill(10 + k * 37, 20 + k * 11, 60, 30, 0xffc080u), fill(rw - 80 - k * 23, rh - 40 - k * 13, 50, 25, 0x2080c0u);
         char what[32];
         snprintf(what, sizeof(what), "moving frame %u", k);
         check(what);
