@@ -1203,8 +1203,6 @@ bool tex_stage_ok(GcnDev* d, const P::State& st, uint32_t stg, const GcnPipeShad
         if (!img_type(tb.tex)) return no(d, "texture target", pipe_ev(tb.tex.target));
         const ImgFmtDesc tf = map_tex_fmt(tb.tex.fmt);
         if (!tf.valid || tf.internal) return no(d, "texture format", pipe_ev(tb.tex.fmt));
-        // TEMPORARY until tiled BC layouts: the texture unit locks up on block-compressed formats in linear layouts
-        if (P::fmt_info(tb.tex.fmt).compressed) return no(d, "compressed texture in linear layout", u);
         MsView mv;
         if (tb.tex.samples > 1u) {
             if (!ms_tex_view(d, tb.tex, mv)) return no(d, "multisampled texture layout", u);
@@ -2767,8 +2765,6 @@ const char* blit_draw_refusal(const P::Surface& ds, const P::Surface& ss, uint32
         return val = pipe_ev(ds.fmt), "blit destination format";
     }
     if (!map_tex_fmt(ss.fmt).valid || map_tex_fmt(ss.fmt).internal) return val = pipe_ev(ss.fmt), "blit source format";
-    // TEMPORARY until tiled BC layouts: the texture unit locks up on block-compressed formats in linear layouts
-    if (P::fmt_info(ss.fmt).compressed) return val = pipe_ev(ss.fmt), "compressed texture in linear layout";
     // integer texels pass through as raw words: both sides integer or neither
     if (!depth && P::fmt_is_integer(ss.fmt) != P::fmt_is_integer(ds.fmt))
         return val = pipe_ev(ss.fmt), "blit between integer and other formats";
