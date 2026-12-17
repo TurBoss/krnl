@@ -6,9 +6,10 @@
 // elk_compile_ff_gs.c). There is no stream output stage: the threads write the buffers.
 //
 // Every vertex is a URB entry of its own. FF_SYNC returns the first one and needs the number of primitives; a write that
-// completes a vertex returns the next, and the thread ends by releasing the one left over. lower_gs6() turns EMIT and
-// ENDPRIM into these steps (Gs6): right there when the number of vertices is known at compile time, or from temp arrays that
-// collect the vertices, at the end. All lanes hold the same values, whatever the dispatch mask is.
+// completes a vertex returns the next, and the thread ends by releasing the one left over. FF_SYNC waits for the threads
+// before to end their output (volume 2 part 1, 4.5), so it comes behind all the rest of a program. lower_gs6() turns EMIT and
+// ENDPRIM into these steps (Gs6): vertices known at compile time are kept in temps if they fit in the registers, and any
+// number in temp arrays. All lanes hold the same values, whatever the dispatch mask is.
 //
 // Invocations run in a loop of one thread. kMaxGsVertices limits them together: FF_SYNC counts up to 1024 primitives, or a
 // strip of 1024 vertices, per thread (Sandy Bridge PRM, volume 4 part 2, 2.4.4.1).
@@ -23,6 +24,7 @@ namespace {
 
 constexpr uint32_t kMinValues = 24;                       // registers left beside the payload
 constexpr uint32_t kMaxRows = 14;                         // of a URB write
+constexpr uint32_t kMaxHeld = 64;                         // registers for vertices until FF_SYNC
 constexpr uint32_t kFirstEdge = 1u << 8, kLastEdge = 1u << 9; // g0.2: first and last triangle of a polygon
 constexpr uint32_t kPrimType = 0x1f, kStrip = 5, kStripReverse = 13; // g0.2: topology, even and odd triangles of a strip
 
@@ -96,8 +98,8 @@ struct Lower {
     struct Strip {
         uint32_t len, prims; // and the primitives before
     };
-    // false when the vertices depend on control flow; strip: of every vertex
-    bool plan(gpu::Vec<Strip>& strips, uint32_t& total) const {
+    // false when the vertices depend on control flow, but early: the program may return before the first one; strip: of every vertex
+    bool plan(gpu::Vec<Strip>& strips, uint32_t& total, bool& early) const {
         uint32_t depth = 0;
         Strip s{0, 0};
         auto close = [&] {
@@ -108,6 +110,7 @@ struct Lower {
         for (const S::Inst& x : in.code) {
             if (x.op == S::Op::kIf || x.op == S::Op::kLoop) ++depth;
             else if (x.op == S::Op::kEndIf || x.op == S::Op::kEndLoop) --depth;
+            else if (depth && x.op == S::Op::kRet && !total && !s.prims) early = true;
             else if (depth && (x.op == S::Op::kEmit || x.op == S::Op::kEndPrim || x.op == S::Op::kRet)) return false;
             else if (x.op == S::Op::kRet) break;
             else if (x.op == S::Op::kEndPrim) close();
@@ -118,6 +121,41 @@ struct Lower {
         }
         close();
         return true;
+    }
+    // Can the vertices wait in registers? Stream output and the passes of the driver have little to do between them.
+    bool held(uint32_t total) const {
+        uint32_t comps = 0;
+        for (const S::Io& io : out.outputs) comps += static_cast<uint32_t>(__builtin_popcount(io.mask));
+        return total && comps * total <= kMaxHeld && !streams() && !o.gs_pass && !o.gs_polygon;
+    }
+    void hold(const gpu::Vec<Strip>& strips, uint32_t total, bool early) {
+        no = static_cast<uint32_t>(out.outputs.size()), verts = out.temp(total * no), now = out.temp();
+        if (early) out.emit(S::Op::kMov, S::rdst(now, 7), k(0)); // sizes for FF_SYNC, primitives, whether there are vertices
+        uint32_t done = 0, v = 0;
+        const auto vertex = [&](uint32_t oi) { return S::Src{S::File::kOutput, S::kSwzId, false, false, 0, 0, oi, S::kNoRel}; };
+        for (const S::Inst& x : in.code) {
+            if (done == total) break;
+            if (x.op == S::Op::kEndPrim) continue;
+            if (x.op != S::Op::kEmit) {
+                out.code.push(x);
+                continue;
+            }
+            for (uint32_t i = 0; i < no; ++i) out.emit(S::Op::kMov, S::rdst(verts + done * no + i, out.outputs[i].mask), vertex(i));
+            ++done;
+        }
+        const Strip& end = strips.back();
+        const uint32_t prims = end.prims + (end.len >= n ? end.len - n + 1 : 0), sizes = prims * n << 16 | prims;
+        if (early) out.emit(S::Op::kMov, S::rdst(now, 7), S::msrc(out.imm_u(sizes, prims, 1, 0)));
+        op(Gs6::kTail, {});
+        early ? sync(c(now, 0), c(now, 1)) : sync(k(sizes), k(prims));
+        if (early) out.emit(S::Op::kIf, {}, c(now, 2));
+        for (const Strip& s : strips)
+            for (uint32_t pos = 0; pos < s.len; ++pos, ++v) {
+                for (uint32_t i = 0; i < no; ++i) out.emit(S::Op::kMov, S::odst(i, out.outputs[i].mask), S::rsrc(verts + v * no + i));
+                op(Gs6::kWrite, {}, k((pos ? 0 : kUrbPrimStart) | (pos + 1 == s.len ? kUrbPrimEnd : 0)));
+            }
+        if (early) out.emit(S::Op::kEndIf);
+        op(Gs6::kEnd, {}, k(0));
     }
     void fixed(const gpu::Vec<Strip>& strips, uint32_t total) {
         uint32_t prims = 0, at = 0, pos = 0, done = 0;
@@ -271,8 +309,12 @@ struct Lower {
         start();
         gpu::Vec<Strip> strips;
         uint32_t total = 0;
-        if (plan(strips, total)) {
-            if (strips.failed()) return "out of memory";
+        bool early = false;
+        const bool known = plan(strips, total, early);
+        if (strips.failed()) return "out of memory";
+        if (known && held(total)) {
+            hold(strips, total, early);
+        } else if (known && !early) {
             fixed(strips, total);
         } else {
             if (o.gs_pass || o.gs_polygon) return "pass-through program with control flow";

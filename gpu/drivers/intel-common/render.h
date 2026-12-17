@@ -390,6 +390,7 @@ struct Render {
     gpu::Vec<HizImage*> hiz;
     uint32_t hiz_resets = 0;        // of the engine when their states were right
     bool use_hiz = true;            // `set hiz 0`
+    bool line_quads = true;         // `set line_quads 0`: smooth lines as the hardware has them
     uint32_t serial = 0;
     HwShader* empty_fs = nullptr; // bound when the pipe state has no fragment shader
     HwShader *rect_vs = nullptr, *rect_sample = nullptr, *rect_fetch = nullptr, *rect_const = nullptr,
