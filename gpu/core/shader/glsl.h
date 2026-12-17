@@ -266,10 +266,11 @@ bool compile(Stage stage, const char* src, size_t len, const Options& opt, Shade
 // preprocessed on its own and globals declared in several units are one variable.
 bool compile_units(Stage stage, const char* const* src, const size_t* len, uint32_t n, const Options& opt, Shader& out);
 
-// The cached built-in declarations of the process: keys held, copies made from them, keys parsed anew, bytes of the state held
+// The cached built-in declarations of the process: keys held, copies made from them, keys parsed anew, bytes of the state held;
+// pp_*: the same for the preprocessor's keyword and macro tables
 struct PreludeStats {
-    uint32_t count = 0, hits = 0, misses = 0;
-    size_t bytes = 0;
+    uint32_t count = 0, hits = 0, misses = 0, pp_count = 0;
+    size_t bytes = 0, pp_bytes = 0;
 };
 PreludeStats prelude_stats();
 

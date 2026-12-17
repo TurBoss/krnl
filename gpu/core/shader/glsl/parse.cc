@@ -3857,7 +3857,7 @@ static bool preprocess_all(Stage stage, const char* const* src, const size_t* le
         out.version = opt.es ? 100 : 110, out.es = opt.es, out.es3 = 0;
         out.opt.compat = opt.compat;
         Vec<Token> ut;
-        ok = preprocess(out, src[u], len[u], ut, uext) && starts.push(toks.size()) && toks.append(ut.data(), ut.size());
+        ok = preprocess(out, src[u], len[u], ut, uext, toks) && starts.push(toks.size()) && toks.append(ut.data(), ut.size());
         if (!ok) break;
         const uint32_t lang = out.es ? 100 : out.es3;
         if (u && lang != es) {
@@ -4028,6 +4028,7 @@ PreludeStats prelude_stats() {
         st.count = static_cast<uint32_t>(preludes.size()), st.hits = prelude_hits, st.misses = prelude_misses;
         for (const Prelude* p : preludes) st.bytes += p->bytes;
     });
+    pp_stats(st.pp_count, st.pp_bytes);
     return st;
 }
 
@@ -4095,8 +4096,7 @@ static bool compile_all(Stage stage, const char* const* src, const size_t* len, 
         };
         for (Token& tk : toks) {
             if (tk.text != kNone) name(tk.text);
-            const bool word = tk.kind == T::kIdent || tk.kind == T::kDoubleLit || (tk.kind >= T::kAttribute && tk.kind != T::kTypeName);
-            if (word) name(tk.val);
+            if (val_is_name(tk)) name(tk.val);
         }
     }
     if (!pre_log.empty()) log_str(out.log, pre_log.data());
