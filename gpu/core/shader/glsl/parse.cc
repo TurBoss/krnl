@@ -2535,7 +2535,7 @@ Type Parser::parse_type(uint8_t& prec, bool allow_array) {
         ty_ = array_suffix(ty_);
         if (!ty_.err() && (sh.es || sh.version < 120)) error(t, "array types require GLSL 1.20");
     }
-    if (prec && !sh.es && !ty_.numeric() && !has_sampler(sh, ty_) && !ty_.err())
+    if (prec && !ty_.numeric() && !has_sampler(sh, ty_) && !ty_.err())
         error(t, "precision qualifiers only apply to floating-point, integer and sampler types");
     return ty_;
 }
