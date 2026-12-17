@@ -28,10 +28,11 @@ const char* Isel::cs6_start() {
 
 Opnd Isel::cs6_thread(uint32_t dw) const { return {scalar(grf(thread6, Type::kUD, dw * 4)), kNoV}; }
 
-// Threads start with all channels on: those behind the end of the workgroup skip the program
+// Threads start with 16 channels on: those behind the end of the workgroup skip the program. With 8 in use the others have to be
+// off as well, a loop that all 8 have left would go on for them.
 void Isel::cs6_lanes() {
     const uint32_t* s = m.local_size;
-    if (!(s[0] * s[1] * s[2] % simd)) return;
+    if (simd == 16 && !(s[0] * s[1] * s[2] % simd)) return;
     once(emit(Op::kMov, Opnd{flag(0), kNoV}, Opnd{scalar(grf(thread6, Type::kUW, kCsLanes * 4)), kNoV}));
     emit(Op::kIf, Opnd{null_reg(Type::kD), kNoV}).i.pred = kPredNormal;
     ++top_guards;
