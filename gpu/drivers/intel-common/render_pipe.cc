@@ -275,7 +275,7 @@ VarKey stage_key(const Device& d, const P::State& st, uint32_t stage, P::Shader*
         const P::TexBinding& tb = st.tex[stage][u];
         if (!(units >> u & 1) || !tb.bound()) continue;
         uint32_t v = 0;
-        for (uint32_t c = 0; c < 4; ++c) v |= uint32_t{channel_select(tb.tex.swizzle[c])} << (3 * c);
+        for (uint32_t c = 0; c < 4; ++c) v |= uint32_t{channel_select(d, tb.tex, c)} << (3 * c);
         k.swizzle[u] = v == kIdentity ? 0 : static_cast<uint16_t>(v | eu::CgOptions::kTexSwizzle);
     }
     gather_ones(st, stage, any, k);
