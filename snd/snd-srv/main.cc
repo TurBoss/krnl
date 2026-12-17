@@ -157,9 +157,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     abi::IpcMsg msg{};
     for (;;) {
-        const int32_t r = usr::ring_call(ring, usr::make_sqe(
-            abi::OpCode::kIpcRecv, abi::kIpcRecvAny,
-            reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 256));
+        uint32_t wait_ms = 0;
+        for (size_t i = 0; i < card_count; ++i) {
+            const uint32_t ms = cards[i].drv->poll ? cards[i].drv->poll(cards[i].drv, ring) : 0u;
+            if (ms && (!wait_ms || ms < wait_ms)) wait_ms = ms;
+        }
+        abi::Sqe recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 256);
+        if (wait_ms) recv.op_flags = abi::kIpcRecvTimeout, recv.aux[1] = wait_ms;
+        const int32_t r = usr::ipc_recv(ring, recv);
         if (r <= 0) continue;
 
         const int32_t ep = static_cast<int32_t>(msg.reserved);

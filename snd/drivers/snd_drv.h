@@ -28,6 +28,8 @@ struct SndDev {
     int32_t (*write_pcm)(SndDev* self, abi::IoRing& ring, const void* pcm, size_t bytes) = nullptr;
     // Set output volume (0..100).
     bool    (*set_volume)(SndDev* self, uint8_t vol) = nullptr;
+    // Optional: ends playback that has run dry; returns the ms until it wants to be called again, 0 = at the next write.
+    uint32_t (*poll)(SndDev* self, abi::IoRing& ring) = nullptr;
 };
 
 constexpr size_t kMaxSndCards = 4;
