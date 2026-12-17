@@ -21,7 +21,9 @@
 #include "../common/file_position.h"
 #include "../common/memops.h"
 #include "../common/ring_client.h"
+#include "../common/session.h"
 #include "../common/tlsf.h"
+#include "usr/usr.h"
 #include "fltconv.h"
 #include "internal.h"
 
@@ -572,6 +574,16 @@ uintptr_t make_tls(uintptr_t at) {
 }
 
 } // namespace krnl_libc
+
+// Programs with a library that uses the heap of libusr have that heap, too. It takes ring and session of the thread from here.
+namespace usr {
+[[gnu::weak]] void heap_fork_begin();
+[[gnu::weak]] void heap_fork_end(bool child);
+}
+abi::IoRing* usr::heap_ring() { return &krnl_libc::t_self->ring; }
+
+static __thread usr::Session* t_session;
+usr::Session*& usr::heap_session() { return t_session; }
 
 bool krnl_libc::wait_ready(int fd, uint16_t events, uint16_t* now) {
     abi::PollFd p{fd, events, 0};
@@ -1158,7 +1170,9 @@ pid_t fork(void) {
     using krnl_libc::Fork;
     if (krnl_libc::g_thread_fork) krnl_libc::g_thread_fork(Fork::kPrepare);
     for (Lock* l : kForkLocks) l->lock();
+    if (usr::heap_fork_begin) usr::heap_fork_begin();
     const pid_t r = static_cast<pid_t>(usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kFork, 0, 0, 0, 0, 5)));
+    if (usr::heap_fork_end) usr::heap_fork_end(r == 0);
     if (r == 0) {
         g_pid = usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kGetId, 0, 0, 0, 0, 5));
         krnl_libc::t_self->tid = static_cast<uint32_t>(g_pid);
@@ -1223,8 +1237,15 @@ void _exit(int status) {
 }
 
 static void* heap_alloc(size_t size) {
-    if (void* p = g_heap.alloc(size)) return p;
-    return grow_heap(size) ? g_heap.alloc(size) : nullptr;
+    void* p = g_heap.alloc(size);
+    if (!p && grow_heap(size)) p = g_heap.alloc(size);
+    void* idle;
+    size_t bytes;
+    if (g_heap.take_idle(idle, bytes)) {
+        g_heap_mapped -= bytes;
+        usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kUnmap, 0, reinterpret_cast<uintptr_t>(idle), static_cast<uint32_t>(bytes), 0, 1));
+    }
+    return p;
 }
 
 void* malloc(size_t size) {
@@ -1860,8 +1881,11 @@ int chmod(const char* path, uint32_t mode) {
 }
 
 int fsync(int /*fd*/) {
-    sync();
-    return 0;
+    const bool ext2 = write_ctl_cmd("/ext2/.ctl", "sync") == 0 || errno != EIO;
+    const bool fs = write_ctl_cmd("/fs/ctl", "sync") == 0 || errno != EIO;
+    if (ext2 && fs) return 0;
+    errno = EIO;
+    return -1;
 }
 
 void sync(void) {

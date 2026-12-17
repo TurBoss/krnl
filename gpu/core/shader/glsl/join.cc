@@ -91,7 +91,7 @@ void feed(Module& vs, const Module& gs) {
 
 } // namespace
 
-bool join(const Program* const (&src)[kLinkStages], Program& out) {
+static bool join_all(const Program* const (&src)[kLinkStages], Program& out) {
     out.has_gs = src[kLinkGeometry], out.has_tc = src[kLinkControl], out.has_te = src[kLinkEval], out.separable = true;
     const Program *v = src[kLinkVertex], *f = src[kLinkFragment], *last = src[out.last()];
     bool ok = true;
@@ -99,7 +99,7 @@ bool join(const Program* const (&src)[kLinkStages], Program& out) {
         if (!src[s]) continue;
         ok = ok && copy_module(src[s]->stage(s), out.stage(s)) && copy(out.defaults[s], src[s]->defaults[s]);
         out.uniform_vec4s[s] = src[s]->uniform_vec4s[s], out.spare[s] = src[s]->spare[s], out.sampler_lod[s] = src[s]->sampler_lod[s];
-        out.sbuf_size[s] = src[s]->sbuf_size[s], out.image_size[s] = src[s]->image_size[s];
+        out.sbuf_size[s] = src[s]->sbuf_size[s], out.image_size[s] = src[s]->image_size[s], out.tex_samples[s] = src[s]->tex_samples[s];
     }
     if (!ok) return false;
     uint32_t a = kLinkVertex;
@@ -157,8 +157,10 @@ bool join(const Program* const (&src)[kLinkStages], Program& out) {
             if (stages >> x.stage & 1u) x.name += str, out.subroutines.push(x);
         for (SubUniform x : p->sub_uniforms)
             if (stages >> x.stage & 1u) x.name += str, x.uniform += uni, x.compat += fit, out.sub_uniforms.push(x);
-        if (p == v)
+        if (p == v) {
             for (Attribute a : p->attribs) a.name += str, out.attribs.push(a);
+            out.attrib_halves.append(p->attrib_halves.data(), p->attrib_halves.size());
+        }
         if (p == f)
             for (FragOutput o : p->frag_outputs) o.name += str, out.frag_outputs.push(o);
         if (p == last)
@@ -174,9 +176,13 @@ bool join(const Program* const (&src)[kLinkStages], Program& out) {
     for (uint32_t k = 0; k < kMaxCaptureBuffers; ++k) out.capture_stride[k] = last->capture_stride[k];
     out.capture_separate = last->capture_separate;
     ok = copy(out.capture_decls, last->capture_decls) && !out.strings.failed() && !out.uniforms.failed() && !out.blocks.failed() &&
-         !out.samplers.failed() && !out.storage.failed() && !out.counters.failed() && !out.buffer_vars.failed() && !out.images.failed() && !out.subroutines.failed() && !out.sub_uniforms.failed() && !out.sub_compat.failed() && !out.attribs.failed() && !out.frag_outputs.failed() && !out.captured.failed();
+         !out.samplers.failed() && !out.storage.failed() && !out.counters.failed() && !out.buffer_vars.failed() && !out.images.failed() && !out.subroutines.failed() && !out.sub_uniforms.failed() && !out.sub_compat.failed() && !out.attribs.failed() && !out.attrib_halves.failed() && !out.frag_outputs.failed() && !out.captured.failed();
     for (uint32_t s = 0; s < kLinkStages; ++s) ok = ok && !out.stage(s).failed();
-    return out.ok = ok;
+    return ok;
+}
+
+bool join(const Program* const (&src)[kLinkStages], Program& out) {
+    return fill(out, [&](Program& made) { return join_all(src, made); });
 }
 
 } // namespace gpu::shader::glsl

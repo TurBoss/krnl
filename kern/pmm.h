@@ -44,6 +44,12 @@ public:
     void drain_per_cpu_caches();
 
     uint64_t total_usable_bytes() const { return total_usable_bytes_; }
+    // Whether a program may have this many pages at once: the last ones are for first touches of memory it has already
+    // (stack, BSS, lazy mappings), which cannot return an error.
+    bool can_spare(size_t num_pages) const {
+        const size_t free = free_pages();
+        return free >= touch_reserve_ && num_pages <= free - touch_reserve_;
+    }
     size_t free_pages() const { return __atomic_load_n(&free_pages_, __ATOMIC_RELAXED); }
     size_t used_pages(PageUse use) const { return __atomic_load_n(&used_[static_cast<size_t>(use)], __ATOMIC_RELAXED); }
     size_t managed_pages() const { return managed_pages_; }
@@ -100,6 +106,7 @@ private:
     size_t used_[4]{}; // by PageUse
     Zone zones_[2]{};
     size_t low_reserve_ = 0;
+    size_t touch_reserve_ = 0;
     uint64_t total_usable_bytes_ = 0;
     uint32_t* bitmap_ = nullptr;
     uint32_t* refcnt_ = nullptr;

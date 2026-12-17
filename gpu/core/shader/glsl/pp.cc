@@ -68,6 +68,12 @@ constexpr const char* kReserved130[] = {
     "uimage1DArray", "uimage2DArray", "image1DShadow", "image2DShadow", "image1DArrayShadow", "image2DArrayShadow",
     "imageBuffer", "iimageBuffer", "uimageBuffer",
 };
+// Reserved by GLSL ES 3.00 and 3.10 besides kReservedWords (but packed); volatile to writeonly are keywords of 3.10
+constexpr const char* kReservedEs3[] = {
+    "attribute", "varying", "noperspective", "resource", "patch", "sample", "subroutine", "common", "partition", "active", "superp", "filter",
+};
+constexpr const char* kReservedEs300[] = {"coherent", "restrict", "readonly", "writeonly"};
+constexpr uint32_t kMaxName = 1024; // characters of a name in GLSL ES 3.00
 // Extensions that make 'layout' a keyword
 constexpr uint32_t kLayoutExts[] = {kExtExplicitAttribLoc, kExtUniformLoc, kExtUbo, kExtFragCoord, kExt420Pack,
                                     kExtConsDepth, kExtAmdConsDepth, kExtSeparate, kExtEnhanced, kExtSsbo, kExtCounters, kExtImages,
@@ -101,7 +107,9 @@ constexpr const char* kExtNames[] = {"GL_ARB_texture_rectangle", "GL_OES_standar
                                      "GL_ARB_shader_storage_buffer_object", "GL_ARB_shader_atomic_counters", "GL_ARB_shader_atomic_counter_ops",
                                      "GL_ARB_shader_image_load_store", "GL_ARB_shader_image_size", "GL_ARB_compute_shader",
                                      "GL_ARB_tessellation_shader", "GL_ARB_gpu_shader5", "GL_EXT_gpu_shader4",
-                                     "GL_ARB_shader_subroutine"};
+                                     "GL_ARB_shader_subroutine", "GL_ARB_derivative_control", "GL_ARB_shader_texture_image_samples",
+                                     "GL_ARB_shader_group_vote", "GL_ARB_ES3_1_compatibility", "GL_ARB_gpu_shader_fp64",
+                                     "GL_ARB_vertex_attrib_64bit", "GL_ARB_shader_precision"};
 static_assert(sizeof(kExtNames) / sizeof(kExtNames[0]) == kNumExt);
 
 struct Lexer {
@@ -197,8 +205,13 @@ bool Lexer::number(Token& t) {
                 }
                 exp += neg ? -e : e;
             }
-            if (i < n && (s[i] == 'f' || s[i] == 'F')) adv();
-            t.kind = T::kFloatLit, t.val = f2u(make_float(mant, exp));
+            if (i + 1 < n && ((s[i] == 'l' && s[i + 1] == 'f') || (s[i] == 'L' && s[i + 1] == 'F'))) {
+                t.kind = T::kDoubleLit, t.val = sh.names.intern(s + start, i - start);
+                adv(2);
+            } else {
+                if (i < n && (s[i] == 'f' || s[i] == 'F')) adv();
+                t.kind = T::kFloatLit, t.val = f2u(make_float(mant, exp));
+            }
         } else {
             uint64_t v = 0;
             const bool octal = s[start] == '0' && i - start > 1;
@@ -399,6 +412,9 @@ struct Pp {
     void expand(const Token* t, size_t n, Vec<Token>& out);
     void emit(const Token& t, Vec<Token>& out);
     void init_keywords();
+    void init_es3_keywords();
+    void set_keyword(const char* s, uint16_t v);
+    bool long_name(const Token& t);
     bool gs4_type(const Type& t, uint8_t av) const;
     uint32_t uint_kw() const;
     bool v130() const { return !sh.es && sh.version >= 130; }
@@ -624,13 +640,54 @@ bool Pp::paste(const Macro& m, const Vec<Token>* const* args, const Vec<uint32_t
     return !out.failed();
 }
 
+void Pp::set_keyword(const char* s, uint16_t v) {
+    const uint32_t id = name(s);
+    if (id == kNoSlot) return;
+    if (id >= kw_of.size()) kw_of.resize(id + 1);
+    if (id < kw_of.size()) kw_of[id] = v;
+}
+
+// GLSL ES 3.00 section 3.8, GLSL ES 3.10 and 3.20 section 3.7
+void Pp::init_es3_keywords() {
+    constexpr uint16_t kRes = static_cast<uint16_t>(T::kReserved);
+    const bool v310 = sh.es3 >= 310, v320 = sh.es3 >= 320;
+    for (const char* r : kReservedWords) set_keyword(r, str_eq(r, "packed") ? 0 : kRes);
+    for (const char* r : kReservedEs3) set_keyword(r, kRes);
+    for (const char* r : kReservedEs300) set_keyword(r, v310 ? 0 : kRes);
+    if (v310) set_keyword("precise", v320 ? 0 : kRes), set_keyword("volatile", 0);
+    for (const Kw& k : kKws)
+        if (k.t != T::kAttribute && k.t != T::kVarying && k.t != T::kNoPerspective) set_keyword(k.s, static_cast<uint16_t>(k.t));
+    layout_id = name("layout");
+    for (uint32_t k = 0; k < kNumExtKws; ++k) ext_kw[k] = v310 ? name(kExtKws[k].s) : kNoSlot;
+    constexpr uint32_t kSamps = 1u << uint32_t(Samp::k2D) | 1u << uint32_t(Samp::k3D) | 1u << uint32_t(Samp::kCube) | 1u << uint32_t(Samp::k2DArray);
+    constexpr uint32_t kShadows = 1u << uint32_t(Samp::k2DShadow) | 1u << uint32_t(Samp::kCubeShadow) | 1u << uint32_t(Samp::k2DArrayShadow);
+    constexpr uint32_t k320Images = 1u << uint32_t(Samp::kBuffer) | 1u << uint32_t(Samp::kCubeArray);
+    constexpr uint32_t k320 = k320Images | 1u << uint32_t(Samp::kCubeArrayShadow) | 1u << uint32_t(Samp::k2DMSArray);
+    for (uint32_t k = 0; k < kNumTypeKws; ++k) {
+        const Type& t = kTypeKws[k].type;
+        const uint32_t s = 1u << static_cast<uint32_t>(t.samp);
+        bool known = true, reserved = true;
+        if (t.base == Base::kSampler) known = s & (kSamps | kShadows) || (v310 && t.samp == Samp::k2DMS) || (v320 && s & k320), reserved = t.samp != Samp::kCubeArray && t.samp != Samp::kCubeArrayShadow;
+        if (t.base == Base::kImage) known = (v310 && s & kSamps) || (v320 && s & k320Images), reserved = kTypeKws[k].avail & kAvReserved;
+        if (t.base == Base::kAtomic) known = v310;
+        if (t.dbl()) known = false, reserved = kTypeKws[k].avail & kAvReserved;
+        set_keyword(kTypeKws[k].name, known ? static_cast<uint16_t>(static_cast<uint16_t>(T::kTypeName) | k << 8) : reserved ? kRes : 0);
+    }
+}
+
+bool Pp::long_name(const Token& t) {
+    if (!sh.es3 || t.kind != T::kIdent) return false;
+    const char* s = sh.names.str(t.val);
+    uint32_t n = 0;
+    while (n <= kMaxName && s[n]) ++n;
+    if (n <= kMaxName) return false;
+    error(t, "name of more than 1024 characters");
+    return true;
+}
+
 void Pp::init_keywords() {
-    auto set = [&](const char* s, uint16_t v) {
-        const uint32_t id = name(s);
-        if (id == kNoSlot) return;
-        if (id >= kw_of.size()) kw_of.resize(id + 1);
-        if (id < kw_of.size()) kw_of[id] = v;
-    };
+    if (sh.es3) return init_es3_keywords();
+    auto set = [&](const char* s, uint16_t v) { set_keyword(s, v); };
     const bool es = sh.es, v120 = !es && sh.version >= 120, v13 = v130(), v14 = sh.v140();
     for (const char* r : kReservedWords) set(r, static_cast<uint16_t>(T::kReserved));
     if (v13)
@@ -681,7 +738,7 @@ uint32_t Pp::uint_kw() const {
 
 bool Pp::gs4_type(const Type& t, uint8_t av) const {
     if (!(av & (kAv130 | kAv140))) return false;
-    if (t.base != Base::kSampler) return true;
+    if (t.base != Base::kSampler) return !t.dbl();
     if (t.samp == Samp::k2DMS || t.samp == Samp::k2DMSArray || t.samp == Samp::kCubeArray) return false;
     if (t.samp == Samp::kBuffer) return sh.opt.max_version >= 140;
     return true;
@@ -717,7 +774,7 @@ void Pp::emit(const Token& in, Vec<Token>& out) {
             t.kind = kind;
             if (t.kind == T::kTypeName) t.val = k >> 8;
         }
-        if ((ty.base == Base::kImage && !ext[kExtImages]) || (ty.base == Base::kAtomic && !ext[kExtCounters]))
+        if ((ty.base == Base::kImage && !ext[kExtImages]) || (ty.base == Base::kAtomic && !ext[kExtCounters]) || (ty.dbl() && !ext[kExtFp64]))
             t.kind = kTypeKws[k >> 8].avail & kAvReserved ? T::kReserved : T::kIdent, t.val = in.val;
     }
     if (t.kind == T::kIdent || t.kind == T::kReserved)
@@ -737,6 +794,11 @@ void Pp::emit(const Token& in, Vec<Token>& out) {
         }
         t.kind = T::kUintLit;
     }
+    if (t.kind == T::kDoubleLit && !ext[kExtFp64]) {
+        error(t, "double constants require GLSL 4.00 or '#extension GL_ARB_gpu_shader_fp64'");
+        return;
+    }
+    if (long_name(t)) return;
     if (t.kind == T::kHash || t.kind == T::kPaste) {
         error(t, "unexpected '#'");
         return;
@@ -788,7 +850,7 @@ struct Eval {
             if (k == T::kBang) return v == 0;
             return static_cast<int32_t>(v);
         }
-        if (k == T::kIdent && pp.v130()) {
+        if (k == T::kIdent && pp.v130() && (!ev || !pp.sh.es3)) {
             // An error by GLSL 1.30 section 3.3, zero in C and in every implementation shaders were written for
             if (ev) pp.warn(t[i], "undefined macro in preprocessor expression");
             ++i;
@@ -913,6 +975,7 @@ void Pp::do_define(const Token* t, size_t n) {
         return;
     }
     const char* nm = sh.names.str(t[0].val);
+    if (long_name(t[0])) return;
     if (starts_with(nm, "GL_")) {
         error(t[0], "macro names beginning with 'GL_' are reserved");
         return;
@@ -961,7 +1024,7 @@ void Pp::do_define(const Token* t, size_t n) {
     for (; k < n; ++k) {
         Token b = t[k];
         b.flags &= static_cast<uint8_t>(~kTokBol);
-        if (b.kind == T::kHash || (b.kind == T::kPaste && !v130())) {
+        if (b.kind == T::kHash || (b.kind == T::kPaste && (!v130() || sh.es3))) {
             error(b, b.kind == T::kHash ? "the '#' operator is not supported in GLSL" : "the '##' operator requires GLSL 1.30");
             return;
         }
@@ -1008,7 +1071,13 @@ void Pp::do_version(const Token* t, size_t n) {
         error(t[0], "#version must occur before anything else in the shader");
         return;
     }
-    const bool profile = n == 2 && t[0].val >= 150 && t[1].kind == T::kIdent;
+    const uint32_t v = t[0].val;
+    if (n == 2 && (v == 300 || v == 310 || v == 320) && v <= sh.opt.max_es && t[1].kind == T::kIdent && str_eq(sh.names.str(t[1].val), "es")) {
+        sh.es3 = static_cast<uint16_t>(v), sh.es = false, sh.version = v == 300 ? 330 : 430; // the desktop version with its features
+        sh.opt.compat = false, version_set = true;
+        return;
+    }
+    const bool profile = n == 2 && v >= 150 && t[1].kind == T::kIdent;
     const bool core = profile && str_eq(sh.names.str(t[1].val), "core"), compat = profile && str_eq(sh.names.str(t[1].val), "compatibility");
     if (compat && !ctx_compat) {
         error(t[1], "the compatibility profile is not supported");
@@ -1018,10 +1087,10 @@ void Pp::do_version(const Token* t, size_t n) {
         error(t[1], "unexpected tokens after #version");
         return;
     }
-    const uint32_t v = t[0].val;
     if (v == 100) {
         sh.es = true;
-    } else if ((v == 110 || v == 120 || v == 130 || v == 140 || v == 150 || v == 330 || v == 400 || v == 410 || v == 420 || v == 430) && v <= sh.opt.max_version && !sh.opt.es) {
+    } else if ((v == 110 || v == 120 || v == 130 || v == 140 || v == 150 || v == 330 || v == 400 || v == 410 || v == 420 || v == 430 || v == 440 || v == 450 ||
+                v == 460) && v <= sh.opt.max_version && !sh.opt.es) {
         sh.es = false;
     } else {
         Str s;
@@ -1036,27 +1105,35 @@ void Pp::do_version(const Token* t, size_t n) {
 
 // Extensions whose features are part of the shader's version
 bool Pp::in_version(uint32_t id) const {
-    constexpr struct {
+    struct Part {
         uint16_t version;
         uint32_t ext;
-    } kPart[] = {
+    };
+    constexpr Part kPart[] = {
         {140, kExtUbo}, {140, kExtTexRect}, {140, kExtInstanced}, {150, kExtFragCoord}, {150, kExtTexMs}, {330, kExtExplicitAttribLoc},
         {330, kExtBitEnc}, {400, kExtGpuShader5}, {400, kExtTess}, {400, kExtTexGather}, {400, kExtTexLodq}, {400, kExtCubeArray}, {400, kExtSampleShading},
-        {400, kExtSubroutine},
+        {400, kExtSubroutine}, {400, kExtFp64}, {410, kExtVertex64},
         {410, kExtSeparate}, {410, kExtViewport}, {420, kExt420Pack}, {420, kExtConsDepth}, {420, kExtPacking}, {420, kExtCounters},
         {420, kExtImages}, {430, kExtAoA}, {430, kExtUniformLoc}, {430, kExtTexLevels}, {430, kExtSsbo}, {430, kExtImageSize},
-        {430, kExtCompute}, {430, kExtFragLayer},
+        {430, kExtCompute}, {430, kExtFragLayer}, {440, kExtEnhanced}, {450, kExtCullDist}, {450, kExtDerivControl}, {450, kExtTexSamples}, {450, kExtEs31},
     };
+    constexpr Part kEs3[] = {
+        {300, kExtExplicitAttribLoc}, {300, kExtUbo}, {300, kExtInstanced}, {310, kExtAoA}, {310, kExtUniformLoc}, {310, kExtSsbo}, {310, kExtCounters},
+        {310, kExtImages}, {310, kExtImageSize}, {310, kExtCompute}, {310, kExtSeparate}, {310, kExtTexMs},
+        {310, kExtEs31}, {320, kExtGpuShader5}, {320, kExtTess}, {320, kExtCubeArray}, {320, kExtSampleShading},
+    };
+    for (const auto& p : kEs3)
+        if (p.ext == id && sh.es3 >= p.version) return true;
     for (const auto& p : kPart)
-        if (p.ext == id && !sh.es && sh.version >= p.version) return true;
+        if (p.ext == id && !sh.es && !sh.es3 && sh.version >= p.version) return true;
     return false;
 }
 
 // Extensions the context does not offer to the shader
 bool Pp::unsupported(uint32_t id) const {
     const Options& o = sh.opt;
-    if (id == kExtDerivatives) return !sh.es;
-    if (sh.es) return true;
+    if (id == kExtDerivatives) return !sh.es || !o.es_derivatives;
+    if (sh.es || sh.es3) return true;
     switch (id) {
     case kExtInstanced: return !o.instancing;
     case kExtTexArray: return !o.texture_array;
@@ -1084,6 +1161,13 @@ bool Pp::unsupported(uint32_t id) const {
     case kExtGpuShader5: return !o.gpu_shader5;
     case kExtGpuShader4: return o.max_version < 130;
     case kExtSubroutine: return o.max_version < 150;
+    case kExtDerivControl: return !o.derivative_control;
+    case kExtTexSamples: return !o.texture_ms;
+    case kExtGroupVote: return o.max_version < 130;
+    case kExtEs31: return o.max_es < 310;
+    case kExtFp64: return !o.fp64;
+    case kExtVertex64: return !o.fp64 || !o.vertex_attrib_64bit;
+    case kExtPrecision: return !o.shader_precision;
     default: return false;
     }
 }
@@ -1103,11 +1187,13 @@ void Pp::do_extension(const Token* t, size_t n) {
     if (str_eq(nm, "all")) {
         if (req || en) error(t[2], "extension 'all' only accepts 'warn' or 'disable'");
         else
-            for (uint32_t i = 0; i < kNumExt; ++i) ext[i] = warn_ || in_version(i);
+            for (uint32_t i = 0; i < kNumExt; ++i) ext[i] = (warn_ && !unsupported(i)) || in_version(i);
         return;
     }
     const uint32_t id = ext_id(nm);
-    if (id == kNone || unsupported(id)) {
+    // GLSL ES takes the EXT name only (the ARB one is no ES extension)
+    const bool es_instanced = (sh.es || sh.es3) && id == kExtInstanced && sh.opt.instancing && str_eq(nm, "GL_EXT_draw_instanced");
+    if (id == kNone || (unsupported(id) && !es_instanced)) {
         Str s;
         s << "extension '" << nm << "' is not supported";
         if (req) error(t[0], s.c_str());
@@ -1236,8 +1322,10 @@ void Pp::directive(Vec<Token>& out) {
             return (x.kind == T::kIdent || x.kind == T::kInvariant) && str_eq(sh.names.str(x.val), w);
         };
         if (na == 5 && word(args[0], "STDGL") && word(args[1], "invariant") && args[2].kind == T::kLParen &&
-            word(args[3], "all") && args[4].kind == T::kRParen)
+            word(args[3], "all") && args[4].kind == T::kRParen) {
+            if (sh.es3 && sh.stage == Stage::kFragment) error(d, "#pragma STDGL invariant(all) is not allowed in fragment shaders");
             sh.flags |= kShInvariantAll;
+        }
         // GLSL 1.10 section 3.3: debug and optimize pragmas only outside function definitions; the parser checks
         if (na && (word(args[0], "debug") || word(args[0], "optimize"))) {
             Token t = d;
@@ -1285,25 +1373,35 @@ bool Pp::run(Vec<Token>& out) {
         if (raw[k].kind == T::kHash && k + 2 < raw.size() && raw[k + 1].kind == T::kIdent &&
             str_eq(sh.names.str(raw[k + 1].val), "version")) {
             pos = k;
+            const Token at = raw[k];
             directive(out);
             if (!ok) return false;
+            // GLSL ES 3.00 section 3.4; the shaders of many applications begin with a comment or an empty line
+            bool first = true;
+            for (uint32_t c = 0; c < at.off; ++c) first &= src[c] == ' ' || src[c] == '\t';
+            if (sh.es3 && !first) warn(at, "#version must be in the first line of the shader");
         }
         break;
     }
+    if (sh.es3) ext[kExtTexRect] = 0;
     for (uint32_t i = 0; i < kNumExt; ++i) ext[i] |= in_version(i);
     init_keywords();
     predefine("__LINE__", 0, 1);
     predefine("__FILE__", 0, 2);
-    predefine("__VERSION__", sh.version);
-    if (sh.es) {
+    predefine("__VERSION__", sh.es3 ? sh.es3 : sh.version);
+    if (sh.es3) {
+        predefine("GL_ES", 1), predefine("GL_FRAGMENT_PRECISION_HIGH", 1);
+        if (sh.opt.instancing) predefine("GL_EXT_draw_instanced", 1);
+    } else if (sh.es) {
         predefine("GL_ES", 1);
         if (sh.stage == Stage::kFragment) predefine("GL_FRAGMENT_PRECISION_HIGH", 1);
-        predefine("GL_OES_standard_derivatives", 1);
+        if (sh.opt.es_derivatives) predefine("GL_OES_standard_derivatives", 1);
+        if (sh.opt.instancing) predefine("GL_EXT_draw_instanced", 1);
     } else {
         predefine("GL_ARB_texture_rectangle", 1);
         if (ctx_compat && sh.opt.max_version >= 140) predefine("GL_ARB_compatibility", 1);
         predefine("GL_ARB_draw_buffers", 1);
-        if (sh.opt.instancing) predefine("GL_ARB_draw_instanced", 1);
+        if (sh.opt.instancing) predefine("GL_ARB_draw_instanced", 1), predefine("GL_EXT_draw_instanced", 1);
         if (sh.opt.texture_array) predefine("GL_EXT_texture_array", 1);
         if (sh.opt.texture_ms) predefine("GL_ARB_texture_multisample", 1);
         if (sh.opt.uniform_blocks) predefine("GL_ARB_uniform_buffer_object", 1);
@@ -1362,6 +1460,8 @@ bool Pp::run(Vec<Token>& out) {
 uint32_t ext_id(const char* name) {
     for (uint32_t i = 0; i < kNumExt; ++i)
         if (str_eq(name, kExtNames[i])) return i;
+    // other names of the same shading language extension
+    if (str_eq(name, "GL_EXT_draw_instanced")) return kExtInstanced;
     return kNone;
 }
 

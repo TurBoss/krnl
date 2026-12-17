@@ -284,7 +284,8 @@ enum class GpuCmdOp : uint16_t {
     kPipeSetScissor     = 0x0205, // [hdr, enable, x, y, w, h]; both set number 0 and leave the only one
     kPipeSetBlend       = 0x0206, // [hdr, rt, enable, src_rgb, dst_rgb, eq_rgb, src_a, dst_a, eq_a, color_mask]
     kPipeSetBlendColor  = 0x0207, // [hdr, r, g, b, a (f32)]
-    kPipeSetDepthStencil= 0x0208, // [hdr, flags (kPipeDs*), zfunc, front PipeStencil (7), back PipeStencil (7)]
+    kPipeSetDepthStencil= 0x0208, // [hdr, flags (kPipeDs*), zfunc, front PipeStencil (7), back PipeStencil (7),
+                                  //  zmin, zmax (f32, with kPipeDsDepthBounds)]
     kPipeSetRaster      = 0x0209, // [hdr, flags (kPipeRs*), cull, poly_front, poly_back, offset_factor, offset_units,
                                   //  offset_clamp, point_size, line_width (f32), clip_mask, coord_row (optional): the
                                   //  target row FragCoord.y counts from, down, or up with kPipeRsFragCoordLowerLeft;
@@ -519,7 +520,19 @@ constexpr uint32_t kPipeFeat2Tessellation = 1u << 6; // control and evaluation s
 // Stores and atomics on storage buffers and images, MemBar; without the bit the stage only reads them
 constexpr uint32_t kPipeFeat2FragmentStores = 1u << 7; // fragment shaders, with Module::early_depth deciding their tests
 constexpr uint32_t kPipeFeat2VertexStores = 1u << 8;   // vertex, control, evaluation and geometry shaders
-constexpr uint32_t kPipeFeat2MirrorClamp = 1u << 11; // PipeWrap::kMirrorClampToEdge; 9 and 10 are taken
+constexpr uint32_t kPipeFeat2PipelineStats = 1u << 9;  // the statistics queries, PipeQueryType::kIaVertices to kCsInvocations
+constexpr uint32_t kPipeFeat2DepthBounds = 1u << 10;   // kPipeDsDepthBounds
+constexpr uint32_t kPipeFeat2MirrorClamp = 1u << 11;   // PipeWrap::kMirrorClampToEdge
+// Math operations keep the error limits of GL_ARB_shader_precision: kDiv 2.5 ulp, kRsq 2, kSqrt, kExp2 and kLog2 3, kPow 16
+constexpr uint32_t kPipeFeat2ShaderPrecision = 1u << 12;
+constexpr uint32_t kPipeFeat2GroupVote = 1u << 13;       // shader::Op::kVoteAny
+constexpr uint32_t kPipeFeat2FineDerivatives = 1u << 14; // kDdx within the pixel's own row of the quad, kDdy within its column
+constexpr uint32_t kPipeFeat2TargetReads = 1u << 15;     // a draw may sample texels of its own targets that earlier draws wrote
+constexpr uint32_t kPipeFeat2TexEtc2 = 1u << 16;         // ETC2 and EAC textures
+constexpr uint32_t kPipeFeat2HelperInput = 1u << 17;     // Sem::kHelper
+constexpr uint32_t kPipeFeat2FloatExchange = 1u << 18;   // kAtomImg with AtomOp::kXchg on images of kR32Float
+constexpr uint32_t kPipeFeat2Doubles = 1u << 19;         // shader ops of class kD except kDFma
+constexpr uint32_t kPipeFeat2DoubleFma = 1u << 20;       // shader::Op::kDFma, rounded once; only with kPipeFeat2Doubles
 
 // Limits of the executing backend; 0 = no fixed limit. Point size and line width are f32 bits.
 struct PipeCaps {
@@ -610,6 +623,8 @@ enum class PipeFmt : uint32_t {
     // kPipeSetTexture view format of a kZ24UnormS8Uint / kZ32FloatS8X24Uint texture: its stencil as uint in R (G, B 0,
     // A 1); drivers able to sample it report kFmtCapTexture for it
     kS8Uint,
+    kEtc2Rgb8Unorm, kEtc2Rgb8Srgb, kEtc2Rgb8A1Unorm, kEtc2Rgb8A1Srgb, kEtc2Rgba8Unorm, kEtc2Rgba8Srgb, // kPipeFeat2TexEtc2
+    kEacR11Unorm, kEacR11Snorm, kEacRg11Unorm, kEacRg11Snorm,
     kCount
 };
 
@@ -648,6 +663,8 @@ constexpr uint8_t kPipeSwzR = 0, kPipeSwzG = 1, kPipeSwzB = 2, kPipeSwzA = 3, kP
 constexpr uint32_t kPipeDsDepthTest  = 1u << 0;
 constexpr uint32_t kPipeDsDepthWrite = 1u << 1;
 constexpr uint32_t kPipeDsStencil    = 1u << 2;
+// Samples pass only where the stored depth lies in [zmin, zmax] (kPipeFeat2DepthBounds); without depth they pass
+constexpr uint32_t kPipeDsDepthBounds = 1u << 3;
 
 // Front facing when area = -1/2 * sum(x_i * y_(i+1) - x_(i+1) * y_i) over framebuffer coordinates (y down) is
 // positive with kPipeRsFrontCcw set, or negative without (Vulkan's definition: visually counter-clockwise).
@@ -696,8 +713,17 @@ constexpr uint32_t kPipeClearNoMasks = 1u << 8; // ignore write masks (Vulkan); 
 // kPipeQueryEnd, or when kPipeQueryEnd executes with kPipeQueryNow (ARB_timer_query).
 // kPrimsGenerated and kPrimsWritten (kPipeFeatGeometry) count the primitives after the last vertex stage and those
 // that fitted into the stream buffers, of one vertex stream (PipeCaps::max_vertex_streams).
-enum class PipeQueryType : uint32_t { kSamplesPassed, kTimeElapsed, kFence, kTimestamp, kPrimsGenerated, kPrimsWritten };
-constexpr uint32_t kPipeQueryTypes = 6;
+// Statistics (kPipeFeat2PipelineStats), in the order of VkQueryPipelineStatisticFlagBits: vertices and primitives
+// the draws assemble, vertex shader invocations, geometry shader invocations and the primitives they emit,
+// primitives reaching clipping and those it passes on, fragment shader invocations, patches of control shaders,
+// evaluation shader invocations, compute shader invocations of dispatches.
+enum class PipeQueryType : uint32_t {
+    kSamplesPassed, kTimeElapsed, kFence, kTimestamp, kPrimsGenerated, kPrimsWritten,
+    kIaVertices, kIaPrims, kVsInvocations, kGsInvocations, kGsPrims, kClipInvocations, kClipPrims, kFsInvocations,
+    kTcsPatches, kTesInvocations, kCsInvocations
+};
+constexpr uint32_t kPipeQueryTypes = 17;
+constexpr uint32_t kPipeQueryStatFirst = 6, kPipeQueryStats = 11;
 constexpr uint32_t kPipeQueryNow    = 1u << 1; // kPipeQueryBegin of a kTimestamp
 constexpr uint32_t kPipeQueryResume = 1u << 0; // kPipeQueryBegin: add to the previous result instead of restarting
 constexpr uint32_t kPipeQueryWait   = 1u << 0; // DrmOp::kPipeQuery: block until the result is available

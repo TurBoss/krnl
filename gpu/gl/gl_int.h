@@ -84,7 +84,8 @@ using gpu::core::util::ScreenTri;
 constexpr size_t kMatrixStackDepth = 32;
 // ARB_vertex_program matrices GL_MATRIXi_ARB and their stack depth
 constexpr uint32_t kMaxProgramMatrices = 8, kProgMatrixStackDepth = 8;
-constexpr size_t kMaxTexUnits      = 80; // storage, image_units() is the limit; fixed function uses the first kMaxFfUnits
+constexpr size_t kMaxTexUnits      = 96; // storage, image_units() is the limit; fixed function uses the first kMaxFfUnits
+constexpr size_t kMapAlign         = 64; // GL_MIN_MAP_BUFFER_ALIGNMENT
 constexpr size_t kMaxStageTexUnits = 32; // limit of the pipe applies, GL_MAX_(VERTEX_)TEXTURE_IMAGE_UNITS
 constexpr size_t kMaxFfUnits       = 4;
 constexpr size_t kMaxTexCoords     = 8; // GL_MAX_TEXTURE_COORDS: units with coordinates and texture matrices
@@ -109,7 +110,7 @@ constexpr size_t kDlBlockOps       = 128;
 
 struct GlBuffer {
     bool     allocated;
-    uint8_t* ptr;
+    uint8_t* ptr; // from buffer_alloc
     size_t   size;
     size_t   cap;
     GLenum   usage;
@@ -126,6 +127,8 @@ struct GlBuffer {
     // A mapping that keeps the buffer from being used otherwise
     bool locked() const { return mapped && !(map_access & GL_MAP_PERSISTENT_BIT); }
 };
+uint8_t* buffer_alloc(size_t bytes); // at a multiple of kMapAlign
+void buffer_release(uint8_t* p);
 
 // Fence sync object (ARB_sync): server query kSyncQuery + index
 struct GlSync {
@@ -170,11 +173,13 @@ struct GlXfbObject {
     uint64_t range_at[kMaxStreams]; // vertices ahead of the ranges that draws with one append to
     bool recording() const { return active && !paused; }
 };
-// Primitives that draws with a geometry shader recorded: counted by server query kCountQuery + index on behalf of a
-// feedback object and the query active meanwhile
+enum PrimQuery : uint32_t { kPrimsGenerated, kPrimsWritten, kStreamOverflow, kAnyOverflow, kPrimQueries, kPrimCounts = 2 };
+// Primitives that draws with a geometry shader made or recorded: counted by server query kCountQuery + index on behalf
+// of a feedback object and the queries active meanwhile. An overflow is the difference of the two counts.
 struct GlXfbCount {
     bool     allocated, ready, used; // used: the server has its query
-    uint32_t object, query;          // object: name + 1; 0 for none or gone
+    bool     generated;
+    uint32_t object, query, over[2]; // object: name + 1; 0 for none or gone. over: queries of the stream's and of any overflow
     uint64_t value;
     uint32_t stream;
 };
@@ -182,14 +187,14 @@ constexpr uint32_t kCountQuery = 0x40000000u; // above the query names
 struct GlXfb : GlXfbObject {
     uint32_t object; // its name
     uint32_t bound;  // GL_TRANSFORM_FEEDBACK_BUFFER
-    uint64_t generated, written; // primitives so far, without those of GlXfbCount
-    uint32_t query[2][kMaxStreams]; // active queries of these counts by vertex stream
-    uint32_t count[kMaxStreams];    // index + 1 of the open GlXfbCount
+    uint64_t generated, written, lost; // primitives so far, without those of GlXfbCount; lost: no room for them in a recording
+    uint32_t query[kPrimQueries][kMaxStreams]; // active queries by vertex stream, of kAnyOverflow the first only
+    uint32_t count[kPrimCounts][kMaxStreams];  // index + 1 of the open GlXfbCount
     uint32_t appends;            // name + 1 of the object the pipe can append to
 };
 
 // Uniform buffer binding points (gl_ubo.cc)
-constexpr uint32_t kMaxUboBindings = 60u, kUboAlign = 256u;
+constexpr uint32_t kMaxUboBindings = 84u, kUboAlign = 256u;
 struct GlUboBinding {
     uint32_t buf;
     size_t   off, size; // size 0: up to the end of the buffer
@@ -588,7 +593,8 @@ struct SavedAttrib {
     float grid1_u[2], grid2_u[2], grid2_v[2];
     // GL_CURRENT_BIT
     float cur_r, cur_g, cur_b, cur_a, cur_nx, cur_ny, cur_nz, cur_sec_r, cur_sec_g, cur_sec_b, cur_fog_coord;
-    float cur_index, cur_tex[kMaxTexCoords][4], attr_cur[gpu::pipe::kMaxAttribs][4];
+    float cur_index, cur_tex[kMaxTexCoords][4];
+    uint32_t attr_cur[gpu::pipe::kMaxAttribs][8];
     float raster_pos[4], raster_color[4], raster_color2[4], raster_tex[kMaxTexCoords][4], raster_dist, raster_index;
     bool raster_valid, edge_flag;
     // GL_VIEWPORT_BIT
@@ -679,6 +685,7 @@ struct GlVertexBinding {
 
 struct GlVertexAttrib {
     bool        enabled, normalized, integer; // integer: glVertexAttribIPointer, read without conversion
+    bool        dbl; // glVertexAttribLPointer, for inputs of doubles
     GLint       size;
     GLenum      type;
     GLsizei     stride; // as given to gl*Pointer, with ptr
@@ -842,6 +849,7 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     uint32_t  bound_tex_buf;
     uint32_t  bound_indirect; // ARB_draw_indirect
     uint32_t  bound_query_buf; // ARB_query_buffer_object
+    uint32_t  bound_param_buf; // ARB_indirect_parameters
     uint32_t  restart_index; // GL_PRIMITIVE_RESTART
     GLuint    base_instance; // first element of per-instance arrays in the draw in progress (ARB_base_instance)
     GLint     base_vertex;   // added to the indices of the draw in progress (ARB_draw_elements_base_vertex)
@@ -855,7 +863,10 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     uint32_t          bound_pipeline;
     DynArray<GlSync> syncs;  // fences, the GLsync of entry i is i + 1
     bool      core;          // core profile: fixed function and the other removed features do not exist
+    bool      no_error;      // created with GL_CONTEXT_FLAG_NO_ERROR_BIT
     bool      fwd_compat;    // created with the forward-compatible flag
+    uint32_t  device_version, version; // of OpenGL, 33 for 3.3: what the device can do from 3.0 on, and what the context is
+    char      gl_string[16], glsl_string[8];
     bool      debug_ctx, debug_output; // created as debug context, GL_DEBUG_OUTPUT
     struct DebugState* debug; // gl_debug.cc, with the first use
     bool      robust, lose_on_reset, lost; // GL_KHR_robustness, see glContextRobustness
@@ -918,7 +929,7 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     // Generic vertex attributes (GL 2.0)
     using GlAttrib = GlVertexAttrib;
     GlAttrib  attribs[gpu::pipe::kMaxAttribs];
-    uint32_t  attr_cur[gpu::pipe::kMaxAttribs][4]; // bits of the float or integer values
+    uint32_t  attr_cur[gpu::pipe::kMaxAttribs][8]; // bits of the float, integer or double values
     GLenum    cull_face;      // GL_FRONT, GL_BACK, GL_FRONT_AND_BACK
     bool      prog_point_size; // GL_VERTEX_PROGRAM_POINT_SIZE
 
@@ -1082,11 +1093,15 @@ inline bool buf_name_ok(const GlContext& g, uint32_t id) {
 }
 bool xfb_ok();
 bool gs5_ok(); // GL_ARB_gpu_shader5
+bool fp64_ok(), attrib64_ok(); // GL_ARB_gpu_shader_fp64, GL_ARB_vertex_attrib_64bit
 inline GLuint vertex_streams() { return gs5_ok() ? kMaxStreams : 1u; }
 // Enum passed as a float parameter; 0 for values that are none
 inline GLenum float_enum(GLfloat v) { return v >= 0.0f && v < 65536.0f ? static_cast<GLenum>(v) : 0u; }
 void array_element(GLint i); // glArrayElement without GL_PRIMITIVE_RESTART
 inline bool restart_ok() { return has_glsl(ctx()); } // GL_PRIMITIVE_RESTART
+bool es3_ok();   // GL_ARB_ES3_compatibility
+bool es31_ok();  // GL_ARB_ES3_1_compatibility
+bool stats_ok(); // GL_ARB_pipeline_statistics_query
 // Buffer textures (gl_texbuf.cc)
 constexpr GLintptr kTexBufferAlign = 16;
 struct TexBufferView {
@@ -1108,7 +1123,11 @@ size_t xfb_room(const GlXfbBinding& b); // bytes of the buffer range
 void prim_queries(bool on);
 bool xfb_query_result(uint32_t id, bool wait, uint64_t& v); // adds the counts of query id, false while one is pending
 void xfb_query_drop(uint32_t id);
-inline void xfb_count_close() { for (uint32_t& c : ctx().xfb.count) c = 0u; } // the next draw with a geometry shader starts another
+inline void xfb_count_close() { // the next draw with a geometry shader starts others
+    for (auto& k : ctx().xfb.count)
+        for (uint32_t& c : k) c = 0u;
+}
+inline bool overflow_target(GLenum target) { return target == GL_TRANSFORM_FEEDBACK_OVERFLOW || target == GL_TRANSFORM_FEEDBACK_STREAM_OVERFLOW; }
 GlXfbObject* xfb_object(GLuint name); // object of a name, 0 for the default one; nullptr with an error for others
 uint64_t xfb_verts(const GlXfbObject& o, uint32_t name, uint32_t stream); // vertices recorded, waits for those of geometry shaders
 bool xfb_uses_buffer(uint32_t id);     // by an object other than the bound one
@@ -1194,7 +1213,7 @@ abi::PipeFmt image_unit_fmt(GLenum format); // texel format of an image unit's a
 // Image a unit refers to for a variable of IR target ir; kNone handle when its accesses are undefined
 struct ImageView {
     GlTexture* tex;
-    uint32_t   handle, level, first, layers, size[4]; // size: as imageSize() returns it
+    uint32_t   handle, level, first, layers, size[4]; // size: as imageSize() returns it, then the samples
     abi::PipeFmt fmt;
 };
 bool image_view(const GlImageUnit& u, GLenum type, ImageView& v);
@@ -1227,6 +1246,7 @@ inline uint32_t* buf_binding(GlContext& g, GLenum target) {
     case GL_DISPATCH_INDIRECT_BUFFER: return compute_ok() ? &g.storage.dispatch_bound : nullptr;
     case GL_DRAW_INDIRECT_BUFFER: return has_glsl(g) ? &g.bound_indirect : nullptr;
     case GL_QUERY_BUFFER:         return has_glsl(g) ? &g.bound_query_buf : nullptr;
+    case GL_PARAMETER_BUFFER:     return has_glsl(g) ? &g.bound_param_buf : nullptr;
     case GL_TEXTURE_BUFFER:       return tex_buffer_ok() ? &g.bound_tex_buf : nullptr;
     default:                      return nullptr;
     }
@@ -1257,16 +1277,19 @@ constexpr uint32_t kQuerySamples = static_cast<uint32_t>(abi::PipeQueryType::kSa
 constexpr uint32_t kQueryTime    = static_cast<uint32_t>(abi::PipeQueryType::kTimeElapsed);
 constexpr uint32_t kQueryStamp   = static_cast<uint32_t>(abi::PipeQueryType::kTimestamp);
 constexpr uint32_t kNoQueryTarget = abi::kPipeQueryTypes;
+uint32_t stat_target(GLenum target); // query type of a pipeline statistic, kNoQueryTarget for those of missing stages, too
+// Occlusion queries with a boolean result; the conservative ones are exact, too
+inline bool any_samples(GLenum target) { return target == GL_ANY_SAMPLES_PASSED || (target == GL_ANY_SAMPLES_PASSED_CONSERVATIVE && es3_ok()); }
 // Query type of a query target; kNoQueryTarget for other enums and GL_TIME_ELAPSED_EXT without EXT_timer_query
 inline uint32_t query_target(GLenum target) {
-    if (target == GL_SAMPLES_PASSED || (target == GL_ANY_SAMPLES_PASSED && query_counter_bits())) return kQuerySamples;
-    return target == GL_TIME_ELAPSED_EXT && query_timer_bits() ? kQueryTime : kNoQueryTarget;
+    if (target == GL_SAMPLES_PASSED || (any_samples(target) && query_counter_bits())) return kQuerySamples;
+    return target == GL_TIME_ELAPSED_EXT && query_timer_bits() ? kQueryTime : stat_target(target);
 }
 // GL_QUERY_COUNTER_BITS of a target; primitives are counted by libGL
 inline uint32_t query_bits(GLenum target) {
     const uint32_t t = query_target(target);
-    if (target == GL_ANY_SAMPLES_PASSED) return 1u;
-    return t == kQuerySamples ? query_counter_bits() : t == kQueryTime ? query_timer_bits() : 32u;
+    if (any_samples(target) || overflow_target(target)) return 1u;
+    return t == kQuerySamples ? query_counter_bits() : t == kQueryTime ? query_timer_bits() : t != kNoQueryTarget ? 64u : 32u;
 }
 // Result of an ended server query; with wait it polls until there is one, kPending only without
 enum class QueryPoll : uint8_t { kPending, kReady, kLost };
@@ -1286,7 +1309,7 @@ void query_stop(GLenum target, uint32_t stream);
 void query_info(GLenum target, uint32_t stream, GLenum pname, GLint* params);
 // Queues a pipe query command for query name id (kPipeQueryBegin: the abi::PipeQueryType, flags)
 bool query_cmd(abi::GpuCmdOp op, uint32_t id, uint32_t type = kQuerySamples, uint32_t flags = 0u);
-// Internal passes (stencil image bit planes) are excluded from the active query
+// Keeps internal passes out of the active occlusion and statistics queries
 void query_pause(bool pause);
 
 void set_err(GLenum e, const char* where = __builtin_FUNCTION());
@@ -1438,7 +1461,7 @@ struct SavedClientAttrib {
     GlTexCoordArray tex[kMaxTexUnits];
     GlContext::GlAttrib attribs[gpu::pipe::kMaxAttribs];
     uint32_t        client_tex_unit, bound_vbo, bound_ibo, bound_vao, restart_index;
-    bool            vao_apple, restart;
+    bool            vao_apple, restart, restart_fixed;
     uint32_t        bound_pack_buf, bound_unpack_buf; // pixel-store attributes (ARB_pixel_buffer_object)
 };
 constexpr size_t kMaxClientAttribStack = 16; // GL_MAX_CLIENT_ATTRIB_STACK_DEPTH
@@ -1697,7 +1720,7 @@ constexpr GLenum kMiscCaps[] = {
     GL_POINT_SMOOTH, GL_POINT_SPRITE, GL_POLYGON_SMOOTH, GL_POLYGON_STIPPLE, GL_SAMPLE_ALPHA_TO_ONE,
     GL_SAMPLE_COVERAGE, GL_VERTEX_PROGRAM_TWO_SIDE, GL_VERTEX_PROGRAM_ARB, GL_FRAGMENT_PROGRAM_ARB, GL_DEPTH_CLAMP,
     GL_FRAMEBUFFER_SRGB, GL_RASTERIZER_DISCARD, GL_SAMPLE_MASK, GL_TEXTURE_CUBE_MAP_SEAMLESS,
-    GL_PRIMITIVE_RESTART, GL_SAMPLE_SHADING,
+    GL_PRIMITIVE_RESTART, GL_PRIMITIVE_RESTART_FIXED_INDEX, GL_SAMPLE_SHADING,
 };
 constexpr GLenum kUnitCaps[] = {GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T, GL_TEXTURE_GEN_R, GL_TEXTURE_GEN_Q};
 static_assert(sizeof(kMiscCaps) / sizeof(kMiscCaps[0]) + 18 <= 64);
@@ -1727,6 +1750,17 @@ template <GLenum cap> bool misc_cap_on() {
     static_assert(b >= 0);
     return ctx().misc_caps >> b & 1u;
 }
+
+// Index that restarts primitives in draws with indices of ib bytes; the fixed ones win (GL_ARB_ES3_compatibility)
+struct RestartCut {
+    bool     on;
+    uint32_t index;
+    bool operator==(const RestartCut& o) const { return on == o.on && (!on || index == o.index); }
+};
+inline RestartCut restart_cut(uint32_t ib) {
+    if (misc_cap_on<GL_PRIMITIVE_RESTART_FIXED_INDEX>()) return {true, 0xffffffffu >> (32u - 8u * ib)};
+    return {misc_cap_on<GL_PRIMITIVE_RESTART>(), ctx().restart_index};
+}
 uint64_t eval_cap_mask();     // misc_caps bits of GL_EVAL_BIT: the maps and GL_AUTO_NORMAL
 int eval_state(GLenum pname, GLfloat* p); // grid and order limit queries, 0 if pname is none of them
 // Selection and feedback (gl_select.cc): primitives between fb_begin and fb_end are reported, not drawn
@@ -1745,7 +1779,8 @@ void glsl_draw_elements(GLenum mode, GLsizei count, GLenum type, const void* ind
 // Vertex array objects (gl_vao.cc)
 void attribs_init(GlVertexAttrib* a);
 // State of gl{Vertex,VertexAttrib,VertexAttribI}Pointer for a generic array; the arguments are valid
-void attrib_pointer(GLuint index, GLint size, GLenum type, bool norm, bool integer, GLsizei stride, const void* ptr);
+enum class AttribKind : uint8_t { kFloat, kNorm, kInt, kDouble }; // of what the shader reads
+void attrib_pointer(GLuint index, GLint size, GLenum type, AttribKind kind, GLsizei stride, const void* ptr);
 uint32_t attrib_bytes(GLint size, GLenum type);
 bool vertex_indexed(GLenum target, GLuint index, GLint64& v); // as xfb_indexed
 bool vertex_binding_get(const GlVertexBinding& b, GLenum pname, GLint64& v);
@@ -1753,7 +1788,7 @@ bool attrib_get(const GlVertexAttrib* a, GLuint index, GLenum pname, GLint& v); 
 void vao_create(GLsizei n, GLuint* ids); // glCreateVertexArrays
 // Calls on the arrays a of an array object (gl_bind.cc)
 constexpr uint32_t kMaxVertexStride = 2048; // of buffers the pipe reads directly; offsets in an element are below it
-void attrib_format(GlVertexAttrib* a, GLuint index, GLint size, GLenum type, bool norm, bool integer, GLuint rel);
+void attrib_format(GlVertexAttrib* a, GLuint index, GLint size, GLenum type, AttribKind kind, GLuint rel);
 void attrib_binding(GlVertexAttrib* a, GLuint index, GLuint binding);
 void vertex_divisor(GlVertexAttrib* a, GLuint binding, GLuint divisor);
 void vertex_buffer(GlVertexAttrib* a, GLuint binding, GLuint buffer, GLintptr offset, GLsizei stride);
@@ -1783,10 +1818,16 @@ bool fixed_image_ok(uint32_t k, GLenum base, uint32_t w, uint32_t h); // texture
 bool s3tc_ok();                               // S3TC images, decoded where a programmable device does not sample them
 abi::PipeFmt fixed_store_fmt(GLenum ifmt);    // storage of a colour texture: 16-bit formats for few components
 void fixed_pack16(abi::PipeFmt f, const uint32_t* src, uint32_t n, uint8_t* dst); // texels of kColorFmt to them
-bool gl30(); // the device has everything OpenGL 3.0 requires
-bool gl31(); // and OpenGL 3.1
-bool gl32(); // and OpenGL 3.2
-bool gl33(); // and OpenGL 3.3
+// The device has everything the version of OpenGL requires; GlContext::version is that of the context
+inline bool gl30() { return ctx().device_version >= 30u; }
+inline bool gl31() { return ctx().device_version >= 31u; }
+inline bool gl32() { return ctx().device_version >= 32u; }
+inline bool gl33() { return ctx().device_version >= 33u; }
+uint32_t device_version(); // finds GlContext::device_version, with the compiler's options set
+struct VersionRequest { GLint major, minor; bool core, forward; };
+bool choose_version(const VersionRequest& want); // the context's version for a request, false: there is none
+const char* version_string(bool glsl);
+const char* glsl_version_text(uint32_t i); // GL_SHADING_LANGUAGE_VERSION, nullptr past the last one
 uint32_t max_cube_size(); // 0 without cube maps
 uint32_t max_tex_layers(); // 0 without array textures
 bool vao_is_apple();                    // rules of the bound object: APPLE or ARB
@@ -1832,9 +1873,10 @@ struct TexPlace {
 };
 bool tex_place(const GlTexture& t, uint32_t level, uint32_t face, TexPlace& o);
 // Compressed textures (gl_compress.cc)
-abi::PipeFmt comp_fmt(GLint internalformat);  // kNone unless an S3TC, RGTC or BPTC format
+abi::PipeFmt comp_fmt(GLint internalformat);  // kNone unless an S3TC, RGTC, BPTC, ETC2 or EAC format
 bool comp_sliced(uint32_t k, GLint internalformat); // whether images of target k with depth take the format
 bool bptc_ok();
+bool etc2_ok(); // ETC2 and EAC, the formats of GL_ARB_ES3_compatibility
 abi::PipeFmt comp_store_fmt(abi::PipeFmt f); // pipe copy of format f: f where sampled, its decoded format, kNone
 bool rgtc_ok();
 uint32_t comp_query_formats(GLint* out);      // GL_COMPRESSED_TEXTURE_FORMATS, returns their count
@@ -2007,7 +2049,8 @@ abi::PipeFmt tex_pipe_fmt(const GlTexture& t); // storage of a texture
 inline abi::PipeFmt raw_fmt(abi::PipeFmt f) {
     using F = abi::PipeFmt;
     return f == kSrgbFmt ? kColorFmt : f == F::kR8G8B8A8Srgb ? F::kR8G8B8A8Unorm : f == F::kBc1Srgb ? F::kBc1Unorm : f == F::kBc2Srgb ? F::kBc2Unorm : f == F::kBc3Srgb ? F::kBc3Unorm
-         : f == F::kBc7Srgb ? F::kBc7Unorm : f;
+         : f == F::kBc7Srgb ? F::kBc7Unorm : f == F::kEtc2Rgb8Srgb ? F::kEtc2Rgb8Unorm : f == F::kEtc2Rgb8A1Srgb ? F::kEtc2Rgb8A1Unorm
+         : f == F::kEtc2Rgba8Srgb ? F::kEtc2Rgba8Unorm : f;
 }
 // The same as a view of an image, kNone: the image's own format
 inline abi::PipeFmt raw_view(abi::PipeFmt f) { return raw_fmt(f) == f ? abi::PipeFmt::kNone : raw_fmt(f); }

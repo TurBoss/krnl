@@ -6,6 +6,7 @@
 
 #include "core/shader/spirv.h"
 #include "core/shader/spirv/defs.h"
+#include "common/session.h"
 
 namespace gpu::shader::spv {
 
@@ -36,6 +37,7 @@ struct Type {
     uint8_t sign = 0;
     uint8_t comps = 1;  // vector size; rows of a matrix
     uint8_t depth = 0;  // nesting depth
+    uint8_t wide = 0;   // the leaf scalars are doubles: two words each, two doubles to a register
     uint8_t dim = 0, shadow = 0, arrayed = 0, ms = 0, sampled = 0, format = 0;
     uint32_t elem = 0;   // component / column / element / pointee / image / return type id
     uint32_t count = 0;  // matrix columns, array length, struct members, function parameters
@@ -45,6 +47,12 @@ struct Type {
     uint32_t stride = 0; // ArrayStride
     uint32_t storage = 0;
     uint32_t block = 0;  // struct decorated Block / BufferBlock (1 / 2)
+};
+
+// Up to four doubles as operands of double operations: each swizzle picks the doubles of a register
+struct DVec {
+    Src s[2];
+    uint8_t n = 1;
 };
 
 enum DecoFlag : uint16_t {
@@ -86,8 +94,10 @@ struct Ptr {
     uint32_t vdyn = kNo;               // temp holding the dynamic vertex of an array of vertices
     uint32_t dfirst = 0, dlen = 0, dstep = 0; // slots dyn may select (tessellation interfaces), its multiple
     uint32_t dcomp = kNo;              // temp holding a dynamic vector component (registers)
-    uint32_t cstride = 4, mstride = 0; // buffers
+    uint32_t cstride = 0, mstride = 0; // buffers; cstride 0: components follow each other
     uint32_t texel = kNo;              // OpImageTexelPointer: texels_ index
+    uint32_t edyn = kNo, ecount = 0;   // arrays of blocks: temp holding a dynamic element, elements from elem
+    uint8_t edyn_c = 0;
     uint8_t dyn_c = 0, vdyn_c = 0, dcomp_c = 0, comp = 0xff, row_major = 0, dyn16 = 1, vcomps = 4;
 };
 
@@ -156,7 +166,8 @@ struct OutSlot {
 
 struct IoLeaf {
     uint32_t slot, loc, builtin, belem;
-    uint8_t comp, n, scalar, sign;
+    uint8_t comp, n, scalar, sign; // comp, n: words
+    uint8_t wide;
     uint16_t flags;
 };
 
@@ -191,6 +202,7 @@ public:
     bool assign_bindings();
     bool map_input(Var& v);
     bool collect_io(uint32_t type, const Deco& d, uint32_t& loc, uint32_t slot, uint16_t flags, uint32_t builtin, uint32_t depth);
+    bool words_io(const Type& t, uint32_t slot, uint32_t& loc, uint32_t builtin, uint8_t at, uint16_t flags);
     bool map_outputs();
     bool assemble();
     uint32_t push_block_size(uint32_t tid);
@@ -203,6 +215,7 @@ public:
     const Type* ty(uint32_t tid);
     const Type* val_type(uint32_t vid);
     bool is_value(uint32_t vid);
+    const Type* slot_type(uint32_t tid, uint32_t& slot);
     uint8_t slot_comps(uint32_t tid, uint32_t slot);
     uint32_t member_slot_type(uint32_t tid, uint32_t slot, uint32_t& base);
     const Deco& deco(uint32_t x);
@@ -231,6 +244,29 @@ public:
     Src to_temp(const Src& s, uint8_t n);
     void copy_slots(uint32_t dst_temp, uint32_t vid, uint32_t type, uint32_t nslots, uint32_t first = 0);
     uint8_t slot_mask(uint32_t tid, uint32_t slot) { const uint8_t c = slot_comps(tid, slot); return static_cast<uint8_t>((1u << c) - 1); }
+    // Dynamically indexed descriptor arrays: f runs for each element under the condition that the index selects it
+    template <class F> bool each_elem(const Ptr& p, F&& f) {
+        if (p.edyn == kNo) return f(p);
+        for (uint32_t k = 0; k < p.ecount && ok(); ++k) {
+            Ptr q = p;
+            q.edyn = kNo, q.elem += k;
+            emit(Op::kIf, {}, op2(Op::kIEq, 1, rsrc(p.edyn, swz_rep(p.edyn_c)), imm_s(k)));
+            if (!f(q)) return false;
+            emit(Op::kEndIf);
+        }
+        return ok();
+    }
+    template <class F> bool each_res(const Res& r, F&& f) {
+        if (r.dyn == kNo) return f(r);
+        for (uint32_t k = 0; k < r.count && ok(); ++k) {
+            Res q = r;
+            q.dyn = kNo, q.ielem += k;
+            emit(Op::kIf, {}, op2(Op::kIEq, 1, rsrc(r.dyn, swz_rep(r.dyn_c)), imm_s(k)));
+            if (!f(q)) return false;
+            emit(Op::kEndIf);
+        }
+        return ok();
+    }
 
     // instructions (inst.cc)
     bool emit_block(const Block& b);
@@ -248,6 +284,7 @@ public:
     bool interpolate(uint32_t rid, uint32_t type, uint32_t pid, Op op, const Src& at);
     bool load_ptr(const Ptr& p0, uint32_t rid, uint32_t type);
     bool store_ptr(const Ptr& p, uint32_t vid, uint32_t slot0);
+    bool dyn_block_load(const Ptr& p, uint32_t rid, uint32_t type);
     bool buf_load(const Ptr& p, uint32_t type, uint32_t out_base, uint32_t depth);
     bool array_length(const In& in);
     bool materialize_input(Var& v);
@@ -257,6 +294,37 @@ public:
     void mark_written(const Ptr& p, uint32_t type);
     Src sel_comp(const Src& v, const Src& idx, uint8_t n);
     Src bool_or(const Src& a, const Src& b);
+
+    // doubles (double.cc)
+    Src comp_words(const Src& s, uint8_t c, bool wide);
+    void set_comp(uint32_t rid, uint32_t type, const Ptr& p, const Src* v);
+    Src word_pairs(const Src& s, uint8_t lanes);
+    Src dwords(const Src& s);
+    DVec dsrc(const Src* words, uint8_t n);
+    DVec dval(uint32_t vid, uint32_t slot = 0);
+    void set_dvec(uint32_t rid, uint32_t type, const DVec& v);
+    DVec dimm(double x);
+    DVec dop(Op op, uint8_t n, const DVec& a, const DVec& b = {}, const DVec& c = {}, bool sat = false);
+    Src dnarrow(Op op, uint8_t n, const DVec& a, const DVec& b);
+    DVec dwiden(Op op, uint8_t n, const Src& a);
+    Src to_plain(const Src& s, uint8_t n);
+    DVec dsel(const Src& c, bool scalar, uint8_t n, const DVec& a, const DVec& b);
+    DVec dpack(const DVec* v, uint8_t n);
+    DVec dpick(const DVec& v, uint32_t i, uint32_t j, uint32_t k);
+    DVec dselect(const DVec& v, const Src& i);
+    DVec ddot(const DVec& a, const DVec& b);
+    DVec dcross(const DVec& a, const DVec& b);
+    DVec ddet(const DVec* c, uint32_t n, DVec* r);
+    Src dhigh(const DVec& v);
+    DVec dwith_high(const DVec& v, const Src& hi);
+    DVec dfrexp(const DVec& x, Src& expo);
+    DVec dldexp(const DVec& x, const Src& e);
+    bool double_arith(const In& in);
+    bool double_compare(const In& in);
+    bool double_convert(const In& in);
+    bool double_matrix(const In& in);
+    bool double_composite(const In& in);
+    bool double_ext(const In& in);
 
     // control flow (cfg.cc)
     uint8_t emit_seq(uint32_t blk, uint32_t stop, bool loop_header_entered);
@@ -388,6 +456,7 @@ public:
     bool upper_left_ = false, pixel_int_ = false, early_ = false, depth_repl_ = false, discard_ = false;
 };
 
+inline uint32_t comp_bytes(const Type* t) { return 4u << t->wide; }
 inline uint8_t mask_n(uint32_t n) { return static_cast<uint8_t>((1u << (n > 4 ? 4 : n)) - 1); }
 inline Src comp(const Src& s, uint8_t c) { return swizzled(s, swz_rep(c)); }
 inline uint32_t f2u(float f) { return __builtin_bit_cast(uint32_t, f); }

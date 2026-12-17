@@ -2,8 +2,8 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
-// Primitive counts work the same way with the clipper and stream output counters of the command streamer.
-// Only draws with 3DSTATE_WM StatisticsEnable advance the counter; while a query is open, draws outside of it go without.
+// Primitives and pipeline statistics work the same way with the counters of the command streamer.
+// Only draws with StatisticsEnable advance the counters. The driver's own rectangles and HiZ operations never have it.
 // The first counted draw of an interval stores the begin value in its own batch and every counted draw stores
 // the end value, which makes begin and end free of GPU work; the last draw's seqno completes the interval.
 
@@ -34,6 +34,23 @@ bool slot_alloc(Device& d, QuerySlot& s) {
     }
     s = r.qfree.back();
     r.qfree.pop();
+    s.weight = 1;
+    return true;
+}
+
+uint32_t stat_register(uint32_t kind) {
+    static constexpr uint32_t kRegs[abi::kPipeQueryStats] = {
+        0x2310, 0x2318, 0x2320, 0x2328, 0x2330, 0x2338, 0x2340, 0x2348, // IA vertices, primitives, VS, GS, GS primitives, CL, CL primitives, PS
+        0x2300, 0x2308, 0x2290};                                        // HS, DS, active channels of compute threads
+    return kRegs[kind - kCountStats];
+}
+
+bool query_cut(Device& d, HwQuery& h) {
+    if (!h.counted) return true;
+    QuerySlot next;
+    if (!h.pend.reserve(h.pend.size() + 2) || !slot_alloc(d, next)) return false;
+    (void)h.pend.push(h.open);
+    h.open = next, h.counted = false;
     return true;
 }
 
@@ -41,7 +58,7 @@ namespace {
 
 uint64_t slot_value(const volatile uint32_t* p) { return uint64_t{abi::le32_to_cpu(p[1])} << 32 | abi::le32_to_cpu(p[0]); }
 uint64_t slot_end(const QuerySlot& s) { return slot_value(s.cpu + 2); }
-uint64_t slot_count(const QuerySlot& s) { return slot_end(s) - slot_value(s.cpu); }
+uint64_t slot_count(const QuerySlot& s) { return (slot_end(s) - slot_value(s.cpu)) * s.weight; }
 
 // Timestamps have 36 valid bits (TIMESTAMP_BITS in Mesa's iris_query.c)
 constexpr uint64_t kTimeMask = (uint64_t{1} << 36) - 1;
@@ -101,8 +118,10 @@ P::Query* create_hook(FbDev* self, abi::PipeQueryType type, uint32_t stream) {
     const CountKind kind = type == abi::PipeQueryType::kSamplesPassed     ? kCountSamples
                            : type == abi::PipeQueryType::kPrimsGenerated ? kCountGenerated
                            : type == abi::PipeQueryType::kPrimsWritten   ? kCountWritten
-                                                                         : kCountKinds;
-    if (!d.r3d || (!timer && !fence && kind == kCountKinds)) return nullptr;
+                           : type >= abi::PipeQueryType::kIaVertices && d.r3d && hw_caps(d).statistics
+                               ? static_cast<CountKind>(stat_kind(type))
+                               : kNoCount;
+    if (!d.r3d || (!timer && !fence && kind == kNoCount)) return nullptr;
     if (stream && (stream >= hw_caps(d).vertex_streams || (kind != kCountGenerated && kind != kCountWritten))) return nullptr;
     if (timer && !clock_init(*d.r3d, d)) return nullptr;
     HwQuery* h = gpu::make<HwQuery>();
@@ -117,7 +136,7 @@ void destroy_hook(FbDev* self, P::Query* q) {
     Render* r = dev(self).r3d;
     for (const QuerySlot& s : h->pend) (void)r->qfree.push(s);
     if (h->active && !h->fence) (void)r->qfree.push(h->open);
-    if (h->kind < kCountKinds && r->query[h->kind] == h) r->query[h->kind] = nullptr;
+    if (h->kind < kNoCount && r->query[h->kind] == h) r->query[h->kind] = nullptr;
     gpu::destroy(h);
 }
 
@@ -171,7 +190,8 @@ QueryState result_hook(FbDev* self, P::Query* q, bool wait, uint64_t& value) {
     for (size_t i = 0; i < h->pend.size();) {
         const QuerySlot s = h->pend[i];
         if (h->stamp) h->total = ticks_ns(extend(slot_end(s) & kTimeMask, h->expected), d.r3d->clock_hz);
-        else h->total += h->timer ? ticks_ns(slot_count(s) & kTimeMask, d.r3d->clock_hz) : slot_count(s);
+        else if (h->timer) h->total += ticks_ns(slot_count(s) & kTimeMask, d.r3d->clock_hz);
+        else h->total += slot_count(s) >> (h->kind == stat_kind(abi::PipeQueryType::kFsInvocations) ? hw_caps(d).ps_count_shift : 0);
         (void)d.r3d->qfree.push(s);
         h->pend[i] = h->pend.back();
         h->pend.pop();

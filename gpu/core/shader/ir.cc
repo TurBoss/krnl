@@ -52,7 +52,7 @@ bool sem_ok(Stage st, bool out, Sem s) {
         return s == Sem::kGeneric || s == Sem::kColor || s == Sem::kTexCoord || s == Sem::kFog || s == Sem::kPrimitiveId ||
                s == Sem::kFragCoord || s == Sem::kFrontFace || s == Sem::kPointCoord || s == Sem::kLayer ||
                s == Sem::kSampleId || s == Sem::kSamplePos || s == Sem::kSampleMask || s == Sem::kViewport ||
-               s == Sem::kCullDist;
+               s == Sem::kCullDist || s == Sem::kHelper;
     return s == Sem::kColor || s == Sem::kDepth || s == Sem::kColor1 || s == Sem::kSampleMask;
 }
 
@@ -67,7 +67,7 @@ bool io_ok(const Module& m, const Vec<Io>& v, bool out) {
     if (v.size() > io_limit(m.stage, out)) return false;
     for (size_t i = 0; i < v.size(); ++i) {
         const Io& a = v[i];
-        if (a.sem > Sem::kPatchVertices || a.interp > Interp::kNoPerspective || a.mask > kMaskAll ||
+        if (a.sem > Sem::kHelper || a.interp > Interp::kNoPerspective || a.mask > kMaskAll ||
             !sem_ok(m.stage, out, a.sem))
             return false;
         for (size_t j = 0; j < i; ++j)
@@ -111,6 +111,16 @@ bool dst_ok(const Module& m, const Dst& d) {
         return false;
     if (d.file == File::kTemp) return d.index < m.temps;
     return d.file == File::kOutput && d.index < m.outputs.size();
+}
+
+// Masks, swizzles and modifiers of the ops on doubles, whose operands are otherwise checked
+bool double_ok(const Inst& in) {
+    if (in.dst.mask > 3 || (in.dst.sat && !double_result(in.op))) return false;
+    for (uint8_t i = 0; i < op_info(in.op).srcs; ++i) {
+        const Src& s = in.src[i];
+        if (double_sources(in.op) ? swz_comp(s.swizzle, 0) > 1 || swz_comp(s.swizzle, 1) > 1 : s.neg || s.abs) return false;
+    }
+    return true;
 }
 
 bool image_ok(const Module& m, const Inst& in) {
@@ -675,6 +685,13 @@ bool lower_gather_lodq(const Module& in, const uint8_t* gather_unit, uint16_t lo
     return !out.failed();
 }
 
+uint32_t double_ops(const Module& m) {
+    uint32_t set = 0;
+    for (const Inst& i : m.code)
+        if (is_double(i.op)) set |= double_bit(i.op);
+    return set;
+}
+
 bool Module::copy_header(const Module& m) {
     stage = m.stage, early_depth = m.early_depth, color0_all = m.color0_all, temps = m.temps;
     gs_in = m.gs_in, gs_out = m.gs_out, gs_max_vertices = m.gs_max_vertices, gs_invocations = m.gs_invocations;
@@ -1152,6 +1169,7 @@ bool validate(const Module& m, const char** err) {
             return fail("bad destination operand");
         }
         if (oi.cls == OpClass::kTex && !sampler_ok(m, in)) return fail("undeclared sampler or target mismatch");
+        if (oi.cls == OpClass::kD && !double_ok(in)) return fail("bad mask, swizzle or modifier of a double op");
         if (oi.cls == OpClass::kMem) {
             const bool g = in.op == Op::kLdG || in.op == Op::kStG || in.op == Op::kAtomG;
             const bool img = in.op == Op::kLdImg || in.op == Op::kStImg || in.op == Op::kAtomImg;
@@ -1246,7 +1264,8 @@ bool serialize(const Module& m, Vec<uint8_t>& out) {
     for (uint32_t v : m.imm) w.u32(v);
     for (const Inst& in : m.code) {
         w.u8(static_cast<uint8_t>(in.op)), w.u8(in.unit), w.u8(static_cast<uint8_t>(in.target)), w.u8(static_cast<uint8_t>(in.atom));
-        w.u8(static_cast<uint8_t>(in.dst.file)), w.u8(in.dst.mask), w.u8(in.dst.sat), w.u8(in.dst.rel_comp);
+        w.u8(static_cast<uint8_t>(in.dst.file)), w.u8(in.dst.mask), w.u8(static_cast<uint8_t>(in.dst.sat | in.exact << 1)),
+            w.u8(in.dst.rel_comp);
         w.u32(in.dst.index), w.u32(in.dst.rel);
         put_src(w, in.src[0], pack_offsets(in.offset));
         put_src(w, in.src[1]), put_src(w, in.src[2]);
@@ -1260,7 +1279,8 @@ bool deserialize(const uint8_t* p, size_t n, Module& m, const char** err) {
         if (err) *err = "bad header";
         return false;
     }
-    if (r.u32() != kWireVersion) {
+    const uint32_t ver = r.u32();
+    if (ver != kWireVersion && ver != kWireVersionPrev) {
         if (err) *err = "IR wire version mismatch: client and gpu-srv were built from different shader IR definitions";
         return false;
     }
@@ -1321,7 +1341,9 @@ bool deserialize(const uint8_t* p, size_t n, Module& m, const char** err) {
         Inst in;
         in.op = static_cast<Op>(r.u8()), in.unit = r.u8(), in.target = static_cast<TexTarget>(r.u8());
         in.atom = static_cast<AtomOp>(r.u8());
-        in.dst.file = static_cast<File>(r.u8()), in.dst.mask = r.u8(), in.dst.sat = r.u8() != 0;
+        in.dst.file = static_cast<File>(r.u8()), in.dst.mask = r.u8();
+        const uint8_t fl = r.u8();
+        in.dst.sat = fl & 1, in.exact = fl & 2;
         in.dst.rel_comp = r.u8(), in.dst.index = r.u32(), in.dst.rel = r.u32();
         uint16_t offs = 0;
         in.src[0] = get_src(r, &offs);
@@ -1356,6 +1378,7 @@ size_t dump(const Module& m, char* out, size_t cap) {
         for (int k = 0; k < depth; ++k) o.s("  ");
         o.s(op_info(in.op).name);
         if (in.dst.sat) o.s("_SAT");
+        if (in.exact) o.s(" EXACT");
         if (op_info(in.op).cls == OpClass::kTex || op_info(in.op).cls == OpClass::kMem || (in.op == Op::kEmit && in.unit)) o.s(" u"), o.u(in.unit);
         if (has_tex_offset(in)) {
             o.s(" off(");

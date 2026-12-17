@@ -1,5 +1,5 @@
-// S3TC, RGTC and BPTC compressed textures (GL 2.1 section 3.8.3, EXT_texture_compression_s3tc, ARB_texture_compression_rgtc,
-// ARB_texture_compression_bptc)
+// S3TC, RGTC, BPTC, ETC2 and EAC compressed textures (GL 2.1 section 3.8.3, EXT_texture_compression_s3tc,
+// ARB_texture_compression_rgtc, ARB_texture_compression_bptc, ARB_ES3_compatibility)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
@@ -51,14 +51,14 @@ void remove(GlCompImage& im) {
     --v.count;
 }
 
-// Words of an uncompressed texel: A8R8G8B8, or for BC6H four half floats R, G, B, A
-uint32_t texel_words(PipeFmt f) { return gpu::bc::is_float(f) ? 2u : 1u; }
+// Words of an uncompressed texel: A8R8G8B8, or for BC6H and EAC four half floats R, G, B, A
+uint32_t texel_words(PipeFmt f) { return gpu::bc::is_wide(f) ? 2u : 1u; }
 
 // Blocks covering the w x h texel rectangle at (x, y) of im, from a tight image of that size. Blocks reaching over
 // the image edge repeat the edge texels.
 void encode(GlCompImage& im, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint32_t* px) {
     const uint32_t bb = gpu::bc::block_bytes(im.fmt), stride = blocks(im.w) * bb;
-    const bool flt = gpu::bc::is_float(im.fmt);
+    const bool flt = gpu::bc::is_wide(im.fmt);
     const bool punch = im.ifmt == GL_COMPRESSED_RGBA_S3TC_DXT1_EXT || im.ifmt == GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT;
     for (uint32_t by = 0; by < blocks(h); ++by)
         for (uint32_t bx = 0; bx < blocks(w); ++bx) {
@@ -90,7 +90,7 @@ bool unpack(GLenum ifmt, uint32_t k, uint32_t w, uint32_t h, uint32_t z, GLenum 
     const size_t img = !tgt_depth_layers(k) && k != kTgt3D ? 0u : (g.unpack_img_height ? g.unpack_img_height : h) * (size_t{g.unpack_skip_imgs} + z);
     const auto* src = static_cast<const uint8_t*>(pixels) + (img + g.unpack_skip_rows) * stride + g.unpack_skip_px * bpp;
     const GLenum base = base_internal_format(static_cast<GLint>(ifmt));
-    if (gpu::bc::is_float(fmt)) {
+    if (gpu::bc::is_wide(fmt)) {
         auto* o = reinterpret_cast<uint16_t*>(out.data);
         for (uint32_t y = 0; y < h; ++y)
             for (uint32_t x = 0; x < w; ++x, o += 4) {
@@ -157,7 +157,7 @@ void changed(GlTexture& t, uint32_t k, uint32_t level, uint32_t face) {
         const GlCompImage* im = comp_find(t, level, face);
         DynArray<uint32_t> px{};
         if (im && comp_decode(*im, 0u, 0u, im->w, im->h, px)) {
-            if (gpu::bc::is_signed(im->fmt)) comp_clamp(px);
+            if (gpu::bc::is_signed(im->fmt) && !gpu::bc::is_wide(im->fmt)) comp_clamp(px);
             with_packed_transfer([&] { tex_gem_write(t, level, 0u, 0u, im->w, im->h, GL_BGRA, GL_UNSIGNED_BYTE, px.data); });
         }
         px.release();
@@ -198,12 +198,17 @@ bool s3tc_ok() { return has_glsl(ctx()) || (hw_fixed(ctx()) && (ctx().pipe_caps.
 static bool bptc_native() { return ctx().pipe_caps.features2 & abi::kPipeFeat2TexBptc; }
 bool bptc_ok() { return ctx().glsl && integer_ok() && (bptc_native() || (ctx().pipe_caps.features & abi::kPipeFeatTexFloat)); }
 
+// The same for ETC2; half floats hold the 11 bits of EAC
+static bool etc2_native() { return ctx().pipe_caps.features2 & abi::kPipeFeat2TexEtc2; }
+bool etc2_ok() { return ctx().glsl && integer_ok() && (etc2_native() || (ctx().pipe_caps.features & abi::kPipeFeatTexFloat)); }
+
 PipeFmt comp_store_fmt(PipeFmt f) {
+    if (gpu::bc::is_etc2(f)) return etc2_native() ? f : gpu::bc::is_eac(f) ? PipeFmt::kR16G16B16A16Float : gpu::bc::linear_fmt(f) != f ? kSrgbFmt : kColorFmt;
     if (f < PipeFmt::kBc4Unorm) return f != PipeFmt::kNone && (ctx().pipe_caps.features & abi::kPipeFeatTexCompressed) ? f : PipeFmt::kNone;
     if (f < PipeFmt::kBc6hUfloat || bptc_native()) return f;
-    return gpu::bc::is_float(f) ? PipeFmt::kR16G16B16A16Float : f == PipeFmt::kBc7Srgb ? kSrgbFmt : kColorFmt;
+    return gpu::bc::is_wide(f) ? PipeFmt::kR16G16B16A16Float : f == PipeFmt::kBc7Srgb ? kSrgbFmt : kColorFmt;
 }
-bool comp_sliced(uint32_t k, GLint ifmt) { return tgt_depth_layers(k) || (k == kTgt3D && comp_fmt(ifmt) >= PipeFmt::kBc6hUfloat); }
+bool comp_sliced(uint32_t k, GLint ifmt) { return tgt_depth_layers(k) || (k == kTgt3D && comp_fmt(ifmt) >= PipeFmt::kBc6hUfloat && !gpu::bc::is_etc2(comp_fmt(ifmt))); }
 
 bool rgtc_ok() { return ctx().glsl && (ctx().pipe_caps.features & abi::kPipeFeatTexRgtc); }
 
@@ -218,6 +223,16 @@ abi::PipeFmt comp_fmt(GLint ifmt) {
     case GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM: return !bptc_ok() ? PipeFmt::kNone : srgb_ok() ? PipeFmt::kBc7Srgb : PipeFmt::kBc7Unorm;
     case GL_COMPRESSED_RGB_BPTC_SIGNED_FLOAT: return bptc_ok() ? PipeFmt::kBc6hSfloat : PipeFmt::kNone;
     case GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT: return bptc_ok() ? PipeFmt::kBc6hUfloat : PipeFmt::kNone;
+    case GL_COMPRESSED_RGB8_ETC2: case GL_COMPRESSED_SRGB8_ETC2: case GL_COMPRESSED_RGB8_PUNCHTHROUGH_ALPHA1_ETC2:
+    case GL_COMPRESSED_SRGB8_PUNCHTHROUGH_ALPHA1_ETC2: case GL_COMPRESSED_RGBA8_ETC2_EAC: case GL_COMPRESSED_SRGB8_ALPHA8_ETC2_EAC: {
+        if (!etc2_ok()) return PipeFmt::kNone;
+        const PipeFmt f = static_cast<PipeFmt>(static_cast<uint32_t>(PipeFmt::kEtc2Rgb8Unorm) + (static_cast<GLenum>(ifmt) - GL_COMPRESSED_RGB8_ETC2));
+        return srgb_ok() ? f : gpu::bc::linear_fmt(f);
+    }
+    case GL_COMPRESSED_R11_EAC: return etc2_ok() ? PipeFmt::kEacR11Unorm : PipeFmt::kNone;
+    case GL_COMPRESSED_SIGNED_R11_EAC: return etc2_ok() ? PipeFmt::kEacR11Snorm : PipeFmt::kNone;
+    case GL_COMPRESSED_RG11_EAC: return etc2_ok() ? PipeFmt::kEacRg11Unorm : PipeFmt::kNone;
+    case GL_COMPRESSED_SIGNED_RG11_EAC: return etc2_ok() ? PipeFmt::kEacRg11Snorm : PipeFmt::kNone;
     case GL_COMPRESSED_RGB_S3TC_DXT1_EXT: case GL_COMPRESSED_RGBA_S3TC_DXT1_EXT: return PipeFmt::kBc1Unorm;
     case GL_COMPRESSED_RGBA_S3TC_DXT3_EXT: return PipeFmt::kBc2Unorm;
     case GL_COMPRESSED_RGBA_S3TC_DXT5_EXT: return PipeFmt::kBc3Unorm;
@@ -334,7 +349,7 @@ void comp_release() {
 
 // Texels of texel_words(); 8 bits for all formats when bytes
 static bool comp_texels(const GlCompImage& im, uint32_t x, uint32_t y, uint32_t w, uint32_t h, DynArray<uint32_t>& out, bool bytes) {
-    const bool flt = gpu::bc::is_float(im.fmt) && !bytes;
+    const bool flt = gpu::bc::is_wide(im.fmt) && !bytes;
     if (!out.resize(size_t{w} * h * (flt ? 2u : 1u))) return set_err(GL_OUT_OF_MEMORY), false;
     const uint32_t bb = gpu::bc::block_bytes(im.fmt), stride = blocks(im.w) * bb;
     for (uint32_t by = y / 4u; by * 4u < y + h; ++by)
@@ -342,9 +357,9 @@ static bool comp_texels(const GlCompImage& im, uint32_t x, uint32_t y, uint32_t 
             uint8_t t[64];
             uint16_t hf[48];
             const uint8_t* const blk = im.blocks + size_t{by} * stride + size_t{bx} * bb;
-            if (gpu::bc::is_float(im.fmt)) gpu::bc::decode_float(im.fmt, blk, hf);
+            if (gpu::bc::is_wide(im.fmt)) gpu::bc::decode_float(im.fmt, blk, hf);
             else gpu::bc::decode(im.fmt, blk, t);
-            for (uint32_t i = 0; gpu::bc::is_float(im.fmt) && bytes && i < 16u; ++i) {
+            for (uint32_t i = 0; gpu::bc::is_wide(im.fmt) && bytes && i < 16u; ++i) {
                 for (uint32_t c = 0; c < 3u; ++c) t[4u * i + c] = static_cast<uint8_t>(clamp01(gpu::sw::h2f(hf[3u * i + c])) * 255.0f + 0.5f);
                 t[4u * i + 3u] = 255;
             }
@@ -525,7 +540,9 @@ void comp_image(bool sliced, GLenum target, GLint level, GLenum ifmt, GLsizei wi
     uint32_t face;
     const uint32_t k = comp_target(target, ifmt, sliced, face);
     const PipeFmt f = comp_fmt(static_cast<GLint>(ifmt));
+    if (sliced && target == GL_TEXTURE_3D && gpu::bc::is_etc2(f)) return set_err(GL_INVALID_OPERATION);
     if (k == kTgtCount || f == PipeFmt::kNone) return set_err(GL_INVALID_ENUM);
+    if (border && gpu::bc::is_etc2(f)) return set_err(GL_INVALID_OPERATION);
     if (border) return set_err(GL_INVALID_VALUE);
     if (!tex_image_args(k, false, level, static_cast<GLint>(ifmt), width, height, depth, 0, GL_RGBA, GL_UNSIGNED_BYTE)) return;
     const uint32_t w = static_cast<uint32_t>(width), h = static_cast<uint32_t>(height), d = static_cast<uint32_t>(depth);

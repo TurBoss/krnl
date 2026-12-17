@@ -340,7 +340,7 @@ endif
 EXT2_TOOLS := $(RIVR_TOOLS) $(KRNL_RIVR_TOOLS) $(EXT2_CXX_TOOLS)
 EXT2_BIN_ELFS := $(EXT2_TOOLS:%=$(USER_DIR)/ext2_%.elf) $(USER_DIR)/hello_rivr.elf
 
-BENCH_NAMES := bench_ipc bench_timer bench_vm bench_smp bench_stress bench_fs
+BENCH_NAMES := bench_ipc bench_timer bench_vm bench_smp bench_stress bench_fs bench_disk
 BENCH_ELFS := $(BENCH_NAMES:%=$(USER_DIR)/%.elf)
 
 .PHONY: all run test test-gl-lists test-glgears clean bench
@@ -471,7 +471,14 @@ $(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS) $(BENCH_ELFS)
 
 LIBUSR_OBJS := \
 	$(USER_DIR)/libusr_mem.o \
-	$(USER_DIR)/libusr_alloc.o
+	$(USER_DIR)/libusr_alloc.o \
+	$(USER_DIR)/libusr_context.o
+
+$(LIBC_LIB): $(USER_DIR)/libusr_context.o
+
+$(USER_DIR)/libusr_context.o: user/libusr/context.S
+	@mkdir -p $(dir $@)
+	$(CXX) --target=$(USER_TRIPLE) $(USER_AFLAGS) -c $< -o $@
 
 ifneq ($(filter x86 ppc,$(ARCH)),)
 LIBUSR_OBJS += $(USER_DIR)/libusr_div64.o
@@ -507,7 +514,7 @@ $(USER_DIR)/libusr_mem.o: user/libusr/mem.cc user/common/memops.h
 ABI_HDRS := $(wildcard include/abi/*.h include/usr/*.h) user/common/read_all.h
 LIBC_HDRS := $(wildcard include/libc/*.h include/libc/*/*.h)
 
-$(USER_DIR)/libusr_alloc.o: user/libusr/alloc.cc user/common/tlsf.h include/usr/usr.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
+$(USER_DIR)/libusr_alloc.o: user/libusr/alloc.cc user/common/tlsf.h user/common/session.h include/libc/setjmp.h include/usr/usr.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
 
@@ -527,7 +534,7 @@ $(USER_DIR)/libdbg_symbols.o: user/libdbg/symbols.cc user/libdbg/symbols.h user/
 $(DBG_LIB): $(USER_DIR)/libdbg.o $(USER_DIR)/libdbg_symbols.o
 	rm -f $@ && $(AR) rcs $@ $^
 
-$(USER_DIR)/libc.o: user/libc/libc.cc user/common/env_text.h user/common/file_position.h user/common/memops.h user/common/tlsf.h user/libc/fltconv.h user/libc/internal.h user/libc/lock.h include/libc/unistd.h include/libc/fcntl.h include/libc/sys/wait.h include/libc/string.h include/libc/stdlib.h include/libc/stdio.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
+$(USER_DIR)/libc.o: user/libc/libc.cc user/common/session.h include/libc/setjmp.h user/common/env_text.h user/common/file_position.h user/common/memops.h user/common/tlsf.h user/libc/fltconv.h user/libc/internal.h user/libc/lock.h include/libc/unistd.h include/libc/fcntl.h include/libc/sys/wait.h include/libc/string.h include/libc/stdlib.h include/libc/stdio.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
 
@@ -626,6 +633,7 @@ BLK_DRV_OBJS := \
 	$(USER_DIR)/scsi_lsi.o \
 	$(USER_DIR)/scsi_aic7xxx.o \
 	$(USER_DIR)/blk_usb_msc.o \
+	$(USER_DIR)/blk_usb_uas.o \
 	$(USB_CLIENT_OBJS) \
 	$(USER_DIR)/firewire_core.o \
 	$(USER_DIR)/firewire_ohci.o \
@@ -655,7 +663,11 @@ $(USER_DIR)/blk_pata.o: blk/drivers/pata/driver.cc blk/drivers/blk_drv.h user/co
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
-$(USER_DIR)/blk_usb_msc.o: blk/drivers/usb-msc/driver.cc blk/drivers/blk_drv.h $(USB_HDRS) user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
+$(USER_DIR)/blk_usb_msc.o: blk/drivers/usb-msc/driver.cc blk/drivers/blk_drv.h blk/drivers/usb-uas/uas.h blk/scsi/scsi.h $(USB_HDRS) user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iblk -Iusb -c $< -o $@
+
+$(USER_DIR)/blk_usb_uas.o: blk/drivers/usb-uas/driver.cc blk/drivers/blk_drv.h blk/drivers/usb-uas/uas.h blk/scsi/scsi.h $(USB_HDRS) user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -Iusb -c $< -o $@
 
@@ -888,10 +900,10 @@ $(USER_DIR)/filetest.elf: user/filetest/main.cc user/common/file_position.h user
 	$(CXX) $(USER_CXXFLAGS) -c user/filetest/main.cc -o $(USER_DIR)/filetest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/filetest.o $(LIBC_LIB)
 
-$(USER_DIR)/threadtest.elf: user/threadtest/main.cc include/libc/pthread.h include/libc/semaphore.h $(LIBC_LIB) $(USER_LD)
+$(USER_DIR)/threadtest.elf: user/threadtest/main.cc user/common/session.h user/common/tlsf.h include/libc/pthread.h include/libc/semaphore.h user/common/ring_client.h $(LIBC_LIB) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/threadtest/main.cc -o $(USER_DIR)/threadtest.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/threadtest.o $(LIBC_LIB)
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/threadtest.o $(LIBC_LIB) $(USER_LIB)
 
 $(USER_DIR)/debugtest.elf: user/debugtest/main.cc user/libdbg/dbg.h user/common/vec.h $(DBG_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
@@ -923,10 +935,12 @@ else
 	$(LD) -pie -T user/user_pie.ld -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/pietest.o
 endif
 
-$(USER_DIR)/libctest.elf: user/libctest/main.cc include/libc/math.h $(LIBC_LIB) $(USER_LD)
+$(USER_DIR)/libctest.elf: user/libctest/main.cc user/libctest/jump.cc user/libctest/serve.cc user/common/ring_client.h user/common/shm_map.h include/libc/math.h include/libc/setjmp.h $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/libctest/main.cc -o $(USER_DIR)/libctest.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/libctest.o $(LIBC_LIB)
+	$(CXX) $(USER_CXXFLAGS) -c user/libctest/jump.cc -o $(USER_DIR)/libctest_jump.o
+	$(CXX) $(USER_CXXFLAGS) -c user/libctest/serve.cc -o $(USER_DIR)/libctest_serve.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/libctest.o $(USER_DIR)/libctest_jump.o $(USER_DIR)/libctest_serve.o $(LIBC_LIB)
 
 $(USER_DIR)/cxxtest.elf: user/cxxtest/main.cc $(LIBCXX_HEADERS) $(LIBCXX_LIB) $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
@@ -1244,9 +1258,10 @@ $(USER_DIR)/snd-srv.elf: snd/snd-srv/main.cc snd/snd-srv/convert.h user/common/v
 	$(CXX) $(USER_CXXFLAGS) -Isnd -c snd/snd-srv/main.cc -o $(USER_DIR)/snd-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/snd-srv.o $(SND_DRV_OBJS) $(USER_LIB)
 
-GPU_CORE_HDRS := $(wildcard gpu/core/*.h gpu/core/shader/*.h gpu/core/util/*.h) $(ABI_HDRS) user/common/vec.h user/common/mem.h
+GPU_CORE_HDRS := $(wildcard gpu/core/*.h gpu/core/shader/*.h gpu/core/util/*.h) $(ABI_HDRS) user/common/vec.h user/common/mem.h \
+	user/common/session.h user/common/lock.h user/common/tlsf.h user/common/ring_client.h user/common/shm_map.h include/libc/setjmp.h include/usr/usr.h
 FB_DRV_H := gpu/drivers/fb_drv.h $(GPU_CORE_HDRS)
-GPU_SHADER_OBJS := $(USER_DIR)/gpu_shader_ir.o $(USER_DIR)/gpu_shader_interp.o $(USER_DIR)/gpu_pipe.o \
+GPU_SHADER_OBJS := $(USER_DIR)/gpu_shader_ir.o $(USER_DIR)/gpu_shader_doubles.o $(USER_DIR)/gpu_shader_interp.o $(USER_DIR)/gpu_pipe.o \
 	$(USER_DIR)/gpu_sw_pipe.o $(USER_DIR)/gpu_sw_tess.o $(USER_DIR)/gpu_sw_tex.o $(USER_DIR)/gpu_sw_2d.o $(USER_DIR)/gpu_sw_compute.o
 GPU_SRV_OBJS := $(USER_DIR)/gpu_srv_pipe.o $(USER_DIR)/gpu_srv_sw.o $(USER_DIR)/gpu_srv_draw2d.o $(USER_DIR)/gpu_srv_draw2d_fs.o
 
@@ -1255,7 +1270,7 @@ $(USER_DIR)/gpu_shader_%.o: gpu/core/shader/%.cc $(GPU_CORE_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-GLSL_SRCS := binary builtins eval join link lower opt parse pp util
+GLSL_SRCS := binary builtins decimal eval join link lower opt parse pp util
 GLSL_OBJS := $(patsubst %,$(USER_DIR)/gpu_glsl_%.o,$(GLSL_SRCS))
 
 $(USER_DIR)/gpu_glsl_%.o: gpu/core/shader/glsl/%.cc gpu/core/shader/glsl/internal.h $(GPU_CORE_HDRS)
@@ -1290,21 +1305,22 @@ GPU_CORE_OBJS := \
 	$(USER_DIR)/gpu_ir_spirv.o \
 	$(USER_DIR)/gpu_ir_tgsi.o \
 	$(USER_DIR)/gpu_sw_tnl.o \
-	$(USER_DIR)/gpu_sw_rast.o
+	$(USER_DIR)/gpu_sw_rast.o \
+	$(USER_DIR)/gpu_prim_aa.o
 
 # Code shared by the NVIDIA Tesla and Fermi drivers: VBIOS, init scripts, PLLs, DDC and the EVO display.
 NVC_SRCS := bios init pll ddc disp
 NVC_OBJS := $(patsubst %,$(USER_DIR)/fb_nvc_%.o,$(NVC_SRCS))
 NVC_HDRS := gpu/drivers/nv-common/nv_mmio.h gpu/drivers/nv-common/gpu.h gpu/drivers/nv-common/bios.h \
-	gpu/drivers/nv-common/g80_state.h \
+	gpu/drivers/nv-common/g80_state.h gpu/drivers/nv-common/img_fmt.h \
 	gpu/drivers/nv-common/init.h gpu/drivers/nv-common/pll.h gpu/drivers/nv-common/ddc.h \
 	gpu/drivers/nv-common/disp.h gpu/drivers/common/mode.h gpu/drivers/common/edid.h $(I2C_CORE_HDRS) \
 	gpu/core/util/range_heap.h gpu/core/vec.h user/common/vec.h $(FB_DRV_H) $(ABI_HDRS)
 
-NVF_SRCS := driver vm fifo gr accel pipe prog sm20
+NVF_SRCS := driver vm fifo gr accel pipe compute prog sm20
 NVF_CG_SRCS := isel ra emit
 NVF_OBJS := $(patsubst %,$(USER_DIR)/fb_nvf_%.o,$(NVF_SRCS)) $(patsubst %,$(USER_DIR)/fb_nvf_cg_%.o,$(NVF_CG_SRCS))
-NVF_HDRS := gpu/drivers/nv-fermi/cg/sm20_cg.h gpu/drivers/nv-fermi/cg/lir.h gpu/drivers/nv-fermi/nvf.h gpu/drivers/nv-fermi/accel.h gpu/drivers/nv-fermi/prog.h gpu/drivers/nv-fermi/sm20.h gpu/drivers/nv-fermi/gr_gf100_data.h \
+NVF_HDRS := gpu/drivers/nv-fermi/cg/sm20_cg.h gpu/drivers/nv-fermi/cg/lir.h gpu/drivers/nv-fermi/nvf.h gpu/drivers/nv-fermi/accel.h gpu/drivers/nv-fermi/prog.h gpu/drivers/nv-fermi/pipe_int.h gpu/drivers/nv-fermi/sm20.h gpu/drivers/nv-fermi/gr_gf100_data.h gpu/drivers/nv-fermi/layout.h \
 	$(NVC_HDRS) user/common/ring_client.h user/common/shm_map.h
 
 NVT_SRCS := driver vm fifo gr grctx accel accel3d pipe compute
@@ -1323,7 +1339,7 @@ GEN6_HDRS := $(wildcard gpu/drivers/intel-gen6/*.h) $(INTEL_RENDER_HDRS) gpu/dri
 	include/abi/pci.h user/common/ring_client.h user/common/stop.h user/common/shm_map.h
 
 XE_SRCS := driver uncore mem disp_core dpll ddi gmbus modeset display engine blt tiles rcs render_state render_depth render_compute layout $(INTEL_RENDER)
-XE_EU_SRCS := gen encode flow msg swsb isel stage geom geom60 tess compute compute60 opt sched ra spill legalize cg
+XE_EU_SRCS := gen encode flow msg swsb isel stage geom geom60 tess tess75 compute compute60 opt sched ra spill legalize cg
 XE_OBJS := $(patsubst %,$(USER_DIR)/fb_xe_%.o,$(XE_SRCS)) $(patsubst %,$(USER_DIR)/fb_xe_eu_%.o,$(XE_EU_SRCS))
 XE_HDRS := gpu/drivers/intel-xe/xe.h gpu/drivers/intel-xe/render_cmd.h gpu/drivers/intel-xe/eu/gen.h gpu/drivers/intel-xe/gt.h $(INTEL_RENDER_HDRS) \
 	gpu/drivers/intel-xe/xe_genxml.h gpu/drivers/intel-xe/eu/cg.h gpu/core/util/sw_fmt.h gpu/drivers/intel-xe/regs.h gpu/drivers/intel-xe/mmio.h \
@@ -1389,7 +1405,7 @@ $(USER_DIR)/gpu_ir_tgsi.o: gpu/core/ir/emit_tgsi.cc gpu/core/ir/ir.h gpu/core/st
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/gpu_bc.o: gpu/core/util/bc.cc gpu/core/util/bc.h gpu/core/util/bptc.h gpu/core/util/bptc_encode.h $(ABI_HDRS)
+$(USER_DIR)/gpu_bc.o: gpu/core/util/bc.cc gpu/core/util/bc.h gpu/core/util/etc2.h gpu/core/util/bptc.h gpu/core/util/bptc_encode.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
@@ -1398,6 +1414,10 @@ $(USER_DIR)/gpu_sw_tnl.o: gpu/core/util/sw_tnl.cc gpu/core/util/sw_tnl.h gpu/cor
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
 $(USER_DIR)/gpu_sw_rast.o: gpu/core/util/sw_rast.cc gpu/core/util/sw_rast.h gpu/core/state.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/gpu_prim_aa.o: gpu/core/util/prim_aa.cc gpu/core/util/prim_aa.h $(GPU_CORE_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
@@ -1603,11 +1623,12 @@ $(USER_DIR)/fbsuite.elf: user/fbsuite/main.cc user/common/fbshown.h include/GL/g
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/fbsuite/main.cc -o $(USER_DIR)/fbsuite.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/fbsuite.o $(USER_GL_LIB) $(LIBC_LIB) $(USER_LIB)
 
-$(USER_DIR)/glbench.elf: user/glbench/main.cc user/glbench/raster.cc user/glbench/bench.h include/GL/gl.h $(USER_GL_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/glbench.elf: user/glbench/main.cc user/glbench/raster.cc user/glbench/glsl.cc user/glbench/bench.h include/GL/gl.h $(USER_GL_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/glbench/main.cc -o $(USER_DIR)/glbench.o
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/glbench/raster.cc -o $(USER_DIR)/glbench_raster.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/glbench.o $(USER_DIR)/glbench_raster.o $(USER_GL_LIB) $(LIBC_LIB) $(USER_LIB)
+	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/glbench/glsl.cc -o $(USER_DIR)/glbench_glsl.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/glbench.o $(USER_DIR)/glbench_raster.o $(USER_DIR)/glbench_glsl.o $(USER_GL_LIB) $(LIBC_LIB) $(USER_LIB)
 
 $(USER_DIR)/2dsuite.elf: user/2dsuite/main.cc user/common/fbshown.h user/common/drm2d.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) include/SDL/SDL.h $(USER_SDL_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
@@ -1742,6 +1763,14 @@ deploy-nfs: all $(USER_DIR)/gltest.elf $(USER_DIR)/glsuite.elf
 	elif [ -f build/$(ARCH)/tyr-glquake.elf ]; then cp build/$(ARCH)/tyr-glquake.elf $(NFS_DIR)/$(ARCH)/bin/tyr-glquake; \
 	elif [ -f build/$(ARCH)/tyr-glquake ]; then cp build/$(ARCH)/tyr-glquake $(NFS_DIR)/$(ARCH)/bin/tyr-glquake; fi
 	@echo "Deployed $(ARCH) to $(NFS_DIR)/$(ARCH)/"
+
+# libc has to replace heap_ring() and heap_session() of libusr in every program that links both, whatever the order of the libraries.
+all: $(BUILD_DIR)/heap-ring.ok
+$(BUILD_DIR)/heap-ring.ok: $(USER_ELFS) $(EXT2_BIN_ELFS) $(USER_DIR)/fbsuite.elf $(USER_DIR)/glbench.elf $(USER_DIR)/vksuite.elf $(USER_DIR)/vklost.elf $(USER_DIR)/shmbuf.elf
+	@llvm-nm -A $(USER_DIR)/*.elf 2>/dev/null | awk '/ _ZN9krnl_libc6t_selfE$$/ { sub(/: .*/, ""); libc[$$0] = 1 } \
+		/ W _ZN3usr(9heap_ring|12heap_session)Ev$$/ { sub(/: .*/, ""); weak[$$0] = 1 } / T _ZN3usr9heap_ringEv$$/ { ++n } \
+		END { for (f in weak) if (f in libc) { print f ": heap_ring() or heap_session() is not that of libc"; bad = 1 } exit bad || !n }'
+	@touch $@
 
 test-gl-lists:
 	@mkdir -p build

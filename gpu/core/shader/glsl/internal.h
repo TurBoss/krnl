@@ -5,13 +5,33 @@
 #pragma once
 
 #include "core/shader/glsl.h"
+#include "common/mem.h"
+#include "common/session.h"
 
 namespace gpu::shader::glsl {
 
 constexpr uint32_t kNone = 0xffffffffu;
 
+void log_str(Vec<char>& log, const char* s);
+
+// body(made) fills a Shader or a Program, which goes to out as the last step. Without memory for all of it out is empty but for
+// no_memory. Code in body() does not have to check allocations. Process-wide tables grow in Session::outside().
+template <class T, class Body> bool fill(T& out, Body&& body) {
+    out.~T(); // what out had is from before the session
+    new (&out) T();
+    const bool fits = usr::Session::run([&] {
+        T made;
+        made.ok = body(made);
+        out = static_cast<T&&>(made);
+    });
+    if (fits) return out.ok;
+    out.no_memory = true;
+    if (out.log.reserve(32)) log_str(out.log, "error: out of memory\n");
+    return false;
+}
+
 // kImage: samp is its dimension, ret the component type; kAtomic: atomic_uint
-enum class Base : uint8_t { kError, kVoid, kBool, kInt, kUint, kFloat, kSampler, kImage, kAtomic, kStruct };
+enum class Base : uint8_t { kError, kVoid, kBool, kInt, kUint, kFloat, kDouble, kSampler, kImage, kAtomic, kStruct };
 enum class Samp : uint8_t {
     k1D, k2D, k3D, kCube, k1DShadow, k2DShadow, k2DRect, k2DRectShadow, kCubeShadow,
     k1DArray, k2DArray, k1DArrayShadow, k2DArrayShadow, k2DMS, k2DMSArray, kBuffer, kCubeArray, kCubeArrayShadow,
@@ -42,7 +62,13 @@ struct Type {
     bool err() const { return base == Base::kError; }
     bool arr() const { return array != 0; }
     bool integer() const { return base == Base::kInt || base == Base::kUint; }
-    bool numeric() const { return integer() || base == Base::kFloat; }
+    bool dbl() const { return base == Base::kDouble; }
+    bool real() const { return base == Base::kFloat || dbl(); }
+    bool numeric() const { return integer() || real(); }
+    // Words of a column, the vec4 registers it takes and the words in register r of them: a double is two words
+    uint32_t words() const { return dbl() ? 2u * rows : rows; }
+    uint32_t regs() const { return (words() + 3) / 4; }
+    uint8_t lanes(uint32_t r) const { return static_cast<uint8_t>(words() - 4 * r < 4 ? words() - 4 * r : 4); }
     bool basic() const { return base == Base::kBool || numeric(); }
     bool scalar() const { return !array && basic() && rows == 1 && cols == 1; }
     bool vector() const { return !array && basic() && rows > 1 && cols == 1; }
@@ -159,6 +185,8 @@ enum class Bi : uint8_t {
     kDrawParam,              // GL_ARB_shader_draw_parameters: uniforms listed as attributes
     kInvocationId, kPatchVertices, kTessCoord, kTessOuter, kTessInner, // GL_ARB_tessellation_shader
     kSampleMaskIn,           // GL_ARB_gpu_shader5
+    kHelper,                 // GL_ARB_ES3_1_compatibility
+    kBoundingBox,            // GLSL ES 3.20: control shader patch output without a fixed semantic
     kNumGroups, kGroupSize, kGroupId, kLocalId, kGlobalId, kLocalIndex, // GL_ARB_compute_shader
 };
 
@@ -170,6 +198,7 @@ struct Member {
     bool row_major = false; // matrices of a block member
     uint32_t offset = kNone, align = 0; // layout(offset, align) of a block member
     uint8_t mem = 0; // kMem* of a storage block member
+    uint8_t prec = 0; // kPrec* in GLSL ES 3
     int32_t max_index = -1;   // unsized members: highest constant index, which sizes all but the last
     bool dyn_index = false;   // also indexed with other expressions, or asked for its length
 };
@@ -190,6 +219,7 @@ struct Block {
     Packing packing = Packing::kShared;
     uint32_t sym = 0;       // the instance, or the first member's symbol
     uint32_t binding = kNone; // layout(binding) of the first instance
+    bool oversize = false;  // larger than 2 GiB: past any GL_MAX_*_BLOCK_SIZE, a link error
     bool tight() const { return packing == Packing::kStd430; }
 };
 
@@ -203,6 +233,7 @@ struct IoBlock {
 };
 
 constexpr uint8_t kNoComp = 0xff;
+constexpr uint8_t kPrecLow = 1, kPrecMedium = 2, kPrecHigh = 3; // 0: none
 
 // Symbol flags
 constexpr uint16_t kSymInvariant = 1, kSymCentroid = 2, kSymWritten = 4, kSymGlobal = 8, kSymBuiltin = 16,
@@ -226,6 +257,7 @@ struct Symbol {
     uint32_t binding = kNone; // layout(binding) of a sampler, image or atomic counter
     uint32_t offset = 0;      // layout(offset) of an atomic counter
     uint8_t mem = 0;          // kMem*
+    uint8_t prec = 0;         // kPrec* of a global in GLSL ES 3
     uint16_t format = 0;      // format layout qualifier of an image, a GL enum
     uint32_t xfb_offset = kNone; // layout(xfb_offset) of an output
     uint8_t xfb_buffer = 0;
@@ -273,6 +305,7 @@ constexpr uint8_t kFnSubType = 16; // a subroutine type: calls the function of i
 struct Function {
     uint32_t name;
     Type ret;
+    uint8_t ret_prec = 0;     // GLSL ES precision of the result
     uint32_t params, nparams; // symbol ids in Shader::lists
     uint32_t body = kNone;
     uint32_t line = 0;
@@ -327,14 +360,17 @@ struct Str {
 
 // Log line "FILE:LINE(COL): error: msg"
 void diag(Vec<char>& log, bool error, uint32_t file, uint32_t line, uint32_t col, const char* msg);
-void log_str(Vec<char>& log, const char* s);
 
 // Type helpers
 void type_str(const Shader& sh, const Type& t, Str& out);
 constexpr uint8_t mask_n(uint32_t n) { return static_cast<uint8_t>((1u << n) - 1); } // the first n components
 uint32_t slots(const Shader& sh, const Type& t);    // vec4 slots (samplers take none)
 uint32_t samplers(const Shader& sh, const Type& t); // sampler and image leaves
-uint32_t comps(const Shader& sh, const Type& t);    // flattened scalar components
+uint32_t comps(const Shader& sh, const Type& t);    // flattened 32-bit components
+// Types of shader inputs the fragment shader has to declare flat
+bool needs_flat(const Shader& sh, const Type& t);
+// End of t in a transform feedback buffer when it starts at offset: doubles are aligned to 8 bytes, aggregates with one padded
+uint32_t capture_end(const Shader& sh, const Type& t, uint32_t offset);
 bool has_sampler(const Shader& sh, const Type& t);  // or another opaque type
 const char* opaque_name(const Type& t);             // "sampler", "image" or "atomic counter"
 // located: structures matched by location may have different names
@@ -343,6 +379,8 @@ const Member& member(const Shader& sh, const Type& t, uint32_t i);
 
 // std140 layout in bytes (GL_ARB_uniform_buffer_object); rowm: matrices are stored by rows; tight: std430, where arrays
 // and structures are not padded to multiples of a vec4
+// Sizes saturate here: a block or structure this large is past every GL_MAX_*_BLOCK_SIZE
+constexpr uint32_t kMaxBlockBytes = 0x80000000u;
 struct Std140 {
     uint32_t align = 4, size = 0, stride = 0; // stride: distance of array elements
 };
@@ -351,13 +389,16 @@ Std140 std140(const Shader& sh, const Type& t, bool rowm, bool tight = false);
 uint32_t std140_stride(const Shader& sh, const Type& t, bool rowm, bool tight = false);
 uint32_t std140_offset(const Shader& sh, const Struct& s, uint32_t member, bool rowm, bool tight = false);
 // Distance between the columns (rowm: rows) of matrix t
-inline uint32_t std140_matrix(const Type& t, bool rowm, bool tight) { return tight && (rowm ? t.cols : t.rows) == 2 ? 8 : 16; }
+inline uint32_t std140_matrix(const Type& t, bool rowm, bool tight) {
+    const uint32_t n = rowm ? t.cols : t.rows;
+    return (n == 2 ? tight || t.dbl() ? 8u : 16u : 16u) << (t.dbl() ? 1 : 0);
+}
 bool has_base(const Shader& sh, const Type& t, Base b);
 
 // Per-slot description of a type (in slot order)
 struct SlotDesc {
     uint32_t comp; // first flattened component
-    uint8_t n;     // components in the slot
+    uint8_t n;     // components in the slot, 2 per double
     Base base;
 };
 void slot_list(const Shader& sh, const Type& t, Vec<SlotDesc>& out);
@@ -371,6 +412,19 @@ inline uint32_t f2u(float f) {
     uint32_t u;
     __builtin_memcpy(&u, &f, 4);
     return u;
+}
+
+// A double is two words, the low one first
+inline double get_double(const uint32_t* w) {
+    const uint64_t u = uint64_t{w[1]} << 32 | w[0];
+    double d;
+    __builtin_memcpy(&d, &u, 8);
+    return d;
+}
+inline void put_double(uint32_t* w, double d) {
+    uint64_t u;
+    __builtin_memcpy(&u, &d, 8);
+    w[0] = static_cast<uint32_t>(u), w[1] = static_cast<uint32_t>(u >> 32);
 }
 
 inline bool str_eq(const char* a, const char* b) {
@@ -388,9 +442,16 @@ inline bool starts_with(const char* s, const char* p) {
     return true;
 }
 
+inline bool str_ends(const char* s, const char* end) {
+    size_t n = 0, k = 0;
+    while (s[n]) ++n;
+    while (end[k]) ++k;
+    return n >= k && str_eq(s + n - k, end);
+}
+
 // Preprocessor tokens
 enum class T : uint8_t {
-    kEof, kIdent, kIntLit, kUintLit, kFloatLit, kNewline, kHash, kPaste, kOther, kEndMacro,
+    kEof, kIdent, kIntLit, kUintLit, kFloatLit, kDoubleLit, kNewline, kHash, kPaste, kOther, kEndMacro,
     kLParen, kRParen, kLBracket, kRBracket, kLBrace, kRBrace, kDot, kComma, kColon, kSemi, kQuestion,
     kPlus, kMinus, kStar, kSlash, kPercent, kLt, kGt, kLe, kGe, kEqEq, kNe, kAndAnd, kOrOr, kXorXor,
     kBang, kTilde, kAmp, kPipe, kCaret, kShl, kShr, kInc, kDec,
@@ -413,7 +474,7 @@ struct Token {
     uint8_t flags = 0;
     uint16_t file = 0;
     uint32_t line = 0, col = 0;
-    uint32_t val = 0; // identifier name, literal bits, macro id, type keyword index
+    uint32_t val = 0; // identifier name, literal bits, name with the text of a double, macro id, type keyword index
     uint32_t off = 0, len = 0;  // source range (raw tokens)
     uint32_t text = 0xffffffffu; // name holding the spelling of a pasted token
 };
@@ -441,7 +502,8 @@ constexpr uint32_t kExtTexRect = 0, kExtDerivatives = 1, kExtDrawBuffers = 2, kE
                    kExtEnhanced = 24, kExtDrawParams = 25, kExtViewport = 26, kExtFragLayer = 27, kExtVsLayer = 28,
                    kExtVsViewport = 29, kExtCullDist = 30, kExtSsbo = 31, kExtCounters = 32, kExtCounterOps = 33, kExtImages = 34,
                     kExtImageSize = 35, kExtCompute = 36, kExtTess = 37, kExtGpuShader5 = 38, kExtGpuShader4 = 39,
-                   kExtSubroutine = 40, kNumExt = 41;
+                   kExtSubroutine = 40, kExtDerivControl = 41, kExtTexSamples = 42, kExtGroupVote = 43, kExtEs31 = 44,
+                   kExtFp64 = 45, kExtVertex64 = 46, kExtPrecision = 47, kNumExt = 48;
 
 // Built-in functions
 enum class In : uint8_t {
@@ -455,6 +517,8 @@ enum class In : uint8_t {
     kEmitVertex, kEndPrimitive, kEmitStreamVertex, kEndStreamPrimitive,
     kFma, kFrexp, kLdexp, kBitfieldExtract, kBitfieldInsert, kBitfieldReverse, kBitCount, kFindLsb, kFindMsb,
     kUaddCarry, kUsubBorrow, kUmulExtended, kImulExtended, kInterpCentroid, kInterpSample, kInterpOffset,
+    kVoteAny, kVoteAll, kVoteEqual,
+    kPackDouble2x32, kUnpackDouble2x32,
     kBufLen,        // length() of a runtime-sized array
     kMemoryBarrier, // and its variants
     kBarrier,
@@ -462,10 +526,10 @@ enum class In : uint8_t {
     kAtomicAdd, kAtomicMin, kAtomicMax, kAtomicAnd, kAtomicOr, kAtomicXor, kAtomicExchange, kAtomicCompSwap,
     kCounterRead, kCounterInc, kCounterDec,
     kCounterAdd, kCounterMin, kCounterMax, kCounterAnd, kCounterOr, kCounterXor, kCounterExchange, kCounterCompSwap, kCounterSub,
-    kImageLoad, kImageStore, kImageSize,
+    kImageLoad, kImageStore, kImageSize, kImageSamples,
     kImageAdd, kImageMin, kImageMax, kImageAnd, kImageOr, kImageXor, kImageExchange, kImageCompSwap,
     kTex, // sampling: kTex + TexMode + kTexProj + kTexOffset
-    kTexelFetch = kTex + 16, kTexelFetchOffset, kTexSize, kTexLevels, kTexLodq, kTexGather, kTexGatherOffset, kTexGatherOffsets,
+    kTexelFetch = kTex + 16, kTexelFetchOffset, kTexSize, kTexSamples, kTexLevels, kTexLodq, kTexGather, kTexGatherOffset, kTexGatherOffsets,
     kCount,
 };
 static_assert(static_cast<uint32_t>(In::kCount) <= 256); // Node::op
@@ -474,6 +538,8 @@ constexpr uint8_t kTexProj = 4, kTexOffset = 8;
 inline bool is_texture(In in) { return in >= In::kTex; }
 inline bool is_gather(In in) { return in >= In::kTexGather && in <= In::kTexGatherOffsets; }
 inline bool is_interpolate(In in) { return in >= In::kInterpCentroid && in <= In::kInterpOffset; }
+inline bool is_vote(In in) { return in >= In::kVoteAny && in <= In::kVoteEqual; }
+inline bool is_image_query(In in) { return in == In::kImageSize || in == In::kImageSamples; }
 inline bool is_emit(In in) { return in >= In::kEmitVertex && in <= In::kEndStreamPrimitive; }
 // First of the arguments a function writes to, kNone without any; all from there on are
 inline uint32_t out_args(In in) {
@@ -489,9 +555,9 @@ inline bool has_effects(In in) {
     return in == In::kMemoryBarrier || in == In::kBarrier || is_mem_atomic(in) || (is_counter(in) && in != In::kCounterRead) || in == In::kImageStore ||
            is_image_atomic(in);
 }
-// Argument index of the constant texel offset, 0 without one and for gathers
-inline uint32_t tex_offset_arg(In in) {
-    if (in == In::kTexelFetchOffset) return 3;
+// Argument index of the constant texel offset, 0 without one and for gathers; texelFetchOffset of a rectangle has no lod
+inline uint32_t tex_offset_arg(In in, Samp s) {
+    if (in == In::kTexelFetchOffset) return s == Samp::k2DRect ? 2 : 3;
     const uint32_t k = static_cast<uint32_t>(in) - static_cast<uint32_t>(In::kTex);
     if (in < In::kTex || k >= 16 || !(k & kTexOffset)) return 0;
     return (k & 3) == kTexGrad ? 4 : (k & 3) == kTexLod ? 3 : 2;
@@ -499,8 +565,14 @@ inline uint32_t tex_offset_arg(In in) {
 
 // Implicit conversion of an argument or operand; i2u: from int to uint (GL_ARB_gpu_shader5)
 inline bool conv_ok(const Type& from, const Type& to, bool i2u) {
-    return from.integer() && (to.base == Base::kFloat || (i2u && from.base == Base::kInt && to.base == Base::kUint)) && !from.arr() && !to.arr() &&
-           from.cols == 1 && to.cols == 1 && from.rows == to.rows;
+    if (from.arr() || to.arr() || from.rows != to.rows || from.cols != to.cols) return false;
+    if (from.base == Base::kFloat) return to.dbl();
+    return from.integer() && (to.real() || (i2u && from.base == Base::kInt && to.base == Base::kUint));
+}
+// Whether passing from as a is better than as b: exact before converted, an integer to float before double (GLSL 4.00 section 6.1)
+inline bool conv_better(const Type& from, const Type& a, const Type& b) {
+    if (from == a || from == b) return a != b && from == a;
+    return from.integer() && a.base == Base::kFloat && b.dbl();
 }
 
 struct BuiltinMatch {
@@ -515,18 +587,22 @@ struct BuiltinMatch {
 // -2 ambiguous, -3 not available in this stage/version (msg set).
 int resolve_builtin(const Shader& sh, const char* name, const Type* args, uint32_t n, bool allow_conv,
                     const uint32_t* exts, BuiltinMatch& out, const char** msg);
-bool is_builtin_fn(const char* name);
+bool is_builtin_fn(const Shader& sh, const char* name);
 bool intrin_const_foldable(In in);
 // Builtin declarations parsed before the user source
 void prelude_text(const Shader& sh, bool gpu_shader4, Str& out); // gpu_shader4: GL_EXT_gpu_shader4 enabled
 Bi builtin_var(const Shader& sh, const char* name, uint32_t& loc, bool& readonly);
+
+// The double a decimal constant stands for
+double parse_double(const char* s);
 
 // Constant folding through lowering into a scratch module and evaluation; replaces node id with kConst.
 bool fold_node(Shader& sh, uint32_t id);
 // Expression without side effects (no assignment, increment or user function call)
 bool pure_expr(const Shader& sh, uint32_t id);
 
-// IR evaluation of straight-line ALU code (constant folding); false on unsupported ops.
+// IR evaluation of straight-line ALU code (constant folding); false on unsupported ops. Sources have swizzle and modifiers
+// applied, those of operations on doubles as the words of both.
 bool eval_alu(const Inst& in, const uint32_t src[3][4], uint32_t out[4]);
 // Freestanding math used by the folder
 float fm_sin(float x);
@@ -562,7 +638,8 @@ struct LowerIn {
     Vec<char>* log;
     uint32_t sampler_lod = kNone; // Program::sampler_lod
     const Vec<Io>* need = nullptr; // outputs the next stage reads, written as zero if the shader leaves them out
-    uint32_t sbuf_size = kNone, image_size = kNone; // Program::sbuf_size and image_size
+    uint32_t sbuf_size = kNone, image_size = kNone, tex_samples = kNone; // Program::sbuf_size, image_size and tex_samples
+    const Vec<AttribHalf>* halves = nullptr; // Program::attrib_halves
     uint32_t scalar_shadow = 0; // out: bit per sampler index read by shadow functions returning float
     Vec<uint32_t> const_data;   // out: read-only constant arrays placed after cbuf_vec4s, 4 lanes per vec4 slot
 };

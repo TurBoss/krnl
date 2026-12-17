@@ -128,7 +128,8 @@ gpu-srv's software rasterizer reads depth BOs as pitch S8Z24 words. The driver k
 layout and renders into a **zeta copy** (`ZSurf`): the first GPU use copies BO → zeta with an unscaled raw
 32-bit 2D blit through the 0x20 view (Mesa `nv50_2d_format` copies 4-byte depth formats as colour, SU:58-80),
 except for a full clear; `resolve()` copies it back like the colour copies. A refused draw writes all copies
-back before gpu-srv draws it in software.
+back before gpu-srv draws it in software. Zeta copies remain only for pitch depth BOs (`set tiling 0`); by default
+depth lives in its zeta storage type in place (§12.1).
 
 G80-G98 have no Z16 zeta: ZETA format 0x13 Z16_UNORM and storage types 0x68-0x6f exist from GT200 only
 (RD:265, RV:121-131). The driver sets `hw_depth24` (`kDrmCapDepth24`), so libGL allocates Z24S8 depth
@@ -164,13 +165,10 @@ Z bit 0, S bit 1, RGBA bits 2-5, RT 9:6, LAYER 20:10 (R3:1201-1211). The clear r
 | Scissor | SCISSOR_ENABLE(0): enable, `x1<<16 \| x0`, `y1<<16 \| y0` | S:621-625 |
 | Lines | LINE_WIDTH (float, GL clamps it to [1, 10]), LINE_SMOOTH_ENABLE, LINE_STIPPLE_ENABLE, LINE_STIPPLE `pattern << 8 \| factor - 1`; LINE_SMOOTH_BLUR (0x1668) stays at its init value, as Mesa leaves it. Point and line width granularity 0.1 | nv50_state.c rasterizer, nv50_screen.c caps |
 
-Antialiased line coverage is the hardware's own (GL 2.1 section 3.4.2 leaves it implementation dependent).
-MEASURED on the G86 (tgt17): it differs from the ideal rectangle coverage that piglit probes, so
-`general-line-smooth-coverage` (255 at (0,1), 127 expected; each 1/4-pixel segment adds a full pixel) and
-`general-line-smooth-stipple` (24/94/24 at (9,1), 0/127/0 expected; stipple edges are blurred over about a pixel)
-fail. These are expected hardware coverage differences, not regressions. The software pipe computes exact coverage.
-Mesa nv50 programs the same state (LINE_WIDTH, LINE_SMOOTH_ENABLE, MULTISAMPLE_ENABLE 0 for single-sample targets),
-so it gets the same coverage; an in-driver analytic AA-line conversion (like Mesa's draw aaline stage) is not planned.
+The hardware's antialiased line coverage, MEASURED on the G86 (tgt17), differs from the rectangle coverage of
+GL 4.6 compatibility section 14.5.2.2 that piglit probes: `general-line-smooth-coverage` got 255 at (0,1) where
+127 is expected (each 1/4-pixel segment adds a full pixel), `general-line-smooth-stipple` 24/94/24 at (9,1) where
+0/127/0 is expected (stipple edges switch per pixel). So the programmable tier draws smooth lines as quads (see "OpenGL 3.3 limits and known piglit differences").
 
 ## 5. Programs
 
@@ -267,6 +265,10 @@ Sequence numbers for ring segments and TIC slots are taken after the draw's meth
 so a fence emitted by a push buffer wrap while they are written does not release them early. Code, constant and vertex ring space are reused after the
 per-allocation sequence numbers pass (`wait_seq`). On a channel error `accel_lost` disables the 2D hooks and
 `accel3d_lost` drops all 3D and pipe hooks; colour copies not yet resolved are lost with the channel.
+The first PGRAPH error is kept for /dev/fb0/ctl as `gr_error=` status:subchannel/method:data:class:trapped
+units:unit status:e10:e14:e18 (decimal; the unit status is the data error code, the M2MF status or the first TP's
+PROP TRAP, the last three PROP words only for PROP traps), as the console lines of `gr_take_error` are not seen
+over rshd.
 
 GPU reset status (`FbDev::hw_work`, `gpu_reset`):
 - **Requests:** the channel fences (`chan.seq`), engine 0. Work pushed after the newest fence completes with
@@ -340,19 +342,33 @@ Uncompressed colour textures get the driver layout (`pipe_tex_size`, gpu-srv `dr
 nv50_miptree_init_layout_tiled with GOB depth 1. Per level l: pitch `align(w_l * bpp, 64)`, tile mode
 `nv50_tex_choose_tile_dims` of h_l (block height 1-32 GOBs, bits 7:4), size `pitch * align(h_l, 4 << ty) * d_l`
 (d_l > 1 only for 3D); layers are `align(chain, 64 << (ty_0 + 2))` apart. Exceptions, which keep the gpu-srv pitch
-layout: storage images (`kTexUseStorage`, compute addresses images as pitch), depth, multisample and compressed
-formats, layered targets on the G80 class (0x5097 TICs have no first level) and, with `set tiling 0`, every
+layout: storage images (`kTexUseStorage`, compute addresses images as pitch), Z16 depth (no zeta before GT200),
+multisample and compressed formats, layered targets on the G80 class (0x5097 TICs have no first level) and, with `set tiling 0`, every
 target but 3D. TICs carry the tile bits in word 2 (`tile << 18` for 7:4, `<< 17` for 11:8) and the view's level
 range in word 7 (`last << 4 | first`, G84+); on the G80 class the TIC is rebased to the base level.
 Render targets in the driver layout give the level's tile mode in RT_ADDRESS word 3. Writes and reads
-(`pipe_tex_write`, `pipe_tex_read`) and copies go through 2D surfaces and M2MF with the tile mode;
-`stage_read_tiled` copies into the readback buffer (the 2D engine for rows over 64 KiB).
+(`pipe_tex_write`, `pipe_tex_read`) and copies go through 2D surfaces and M2MF with the tile mode, buffer copies
+(`pipe_tex_copy`, whole texels) through M2MF in order with the queued work;
+`stage_read_tiled` copies into the readback buffer (the 2D engine for rows over 64 KiB). UNVERIFIED, off by default
+(`set tex_bar1 1`): writes under 64 KiB to a texture no queued work accesses are CPU stores in GOB order through
+BAR1, as `pipe_write` does for linear BOs. This needs the plain storage types to keep the GOB layout in memory.
+Targets drawn in place count as busy until their draw passes.
 
 Colour BOs (`color_layout`, docs/gpu-3d-interface.md) with the target hint and a BGRA8/RGBA8 format are one such level:
 `ColorSurf::tiling` = 0x100 | tile mode, pitch `align(w * 4, 64)`. Buffers that are also shown get tile mode 0, the
 one-GOB blocks of the display's block-linear scanout (`disp_flip`, G84+ cores only); the others the tile mode of their
 height. They are drawn, sampled and copied in place like driver-layout textures. `color_show` waits for the queued
 rendering and flips; `color_cpu_begin` gives no view, so gpu-srv copies through a linear BO with the pipe's blit.
+Depth textures (Z24S8, Z32F, Z32F_S8X24) take the same layout in the window of their zeta storage type (`bl_base`:
+0x20, 0x40, 0x60 views); depth BOs without a typed texture (window and renderbuffer depth, `pipe_zs_size`, gpu-srv
+`driver_zs`) are one such level. Both are bound in place as ZETA with the level's tile mode in ZETA_ADDRESS word 3,
+sampled in place, written by M2MF (the 2D engine traps in ZF32_X24S8 pages) and copied unscaled by M2MF. Other
+depth blits draw (Mesa nv50_blit_3d): the source sampled in its depth format, the destination bound in place as
+the colour view of its format (Mesa nv50_blit_zeta_to_colour_format: RGBA8 for Z24S8, R32_FLOAT for Z32F,
+R32G32_FLOAT for Z32F_S8X24), as for multisampled depth. MEASURED on the G86: RG32UI in Z32_S8_X24 pages traps
+PROP RT_STORAGE_TYPE_MISMATCH (piglit getteximage-depth). Copies through colour copies and pitch surfaces keep the
+exact views (RGBA8 for Z32F, RG32UI for Z32F_S8X24).
+
 MEASURED on the G86: flips to these buffers (`tile_scanout` on by default); Quake in a 640x480 window 220 fps
 against 175 fps with linear buffers, whose presents copy the colour copy back first.
 
@@ -452,13 +468,24 @@ Hardware limits below the GL 3.3 minimums (Mesa nv50 has the same ones):
   MAX_FRAGMENT_INPUT_COMPONENTS 60 (minimum 128). Mesa nv50 reports 64 for vertex and geometry outputs
   (16 outputs including the position) and 60 for geometry and fragment inputs.
 
+The G86 limit was MEASURED (commit 965b1c75): with 64 components (VP_REG_ALLOC_RESULT 68) glsl-max-varyings
+lost the GPU (gr status 0x100000, data 0x44 at method 0x16b8), so gl-3.0-minmax and gl-3.1-minmax are expected
+failures on the G86.
+
 Rasterization the hardware does its own way (Mesa nv50 programs the same state; not emulated):
 - Smooth points (POINT_SMOOTH_ENABLE): edge coverage 0.322 where piglit's analytic disc gives 0.341, so
   gl-2.1-point-smooth warns.
-- Smooth lines (LINE_WIDTH, LINE_SMOOTH_ENABLE, LINE_STIPPLE as nv50_rasterizer_state_create): the coverage of
-  abutting segments overlaps (general-line-smooth-coverage: 255 where 127 adds up to one), and stippled smooth
-  lines switch per pixel instead of with piglit's one-pixel analytic ramp (general-line-smooth-stipple: 24 94 24
-  where 0 127 0 is expected).
+- Smooth lines are drawn as quads instead (Mesa nv50 uses LINE_SMOOTH_ENABLE): the line geometry program
+  (`gpu/core/util/prim_aa.cc` line_aa_gs, one per vertex program, flat output mask and provoking vertex) clips each segment
+  to w > 0 and emits a strip one pixel beyond its ends and half the width plus one pixel to its sides, with the
+  varyings at their perspective-correct values there and the flat ones from the provoking vertex. It adds the
+  varying (across, along, length, half width) in pixels. The fragment variant (line_aa_fs, Prog::variants with
+  kVariantLineAa) multiplies the colour alpha by the box-filter coverage across times the stippled share of
+  [along - 0.5, along + 0.5] within the segment. The quads are not culled, offset or two-sided, and front facing
+  reads true. Both programs read c[line_cb], filled by line_aa_params(). The hardware LINE_SMOOTH still draws
+  stippled strips and loops (their stipple counter runs on across segments), lines with an application geometry
+  shader, transform feedback or several viewports, and multisampled draws (GL 4.6 section 14.5.4). UNVERIFIED on
+  the G86.
 
 Blending of norm16 and snorm8 targets (beyond Mesa nv50, which marks them non-blendable and lets piglit skip the
 fbo-blending-formats / fbo-blending-snorm subtests through ARB_internalformat_query2 FRAMEBUFFER_BLEND):

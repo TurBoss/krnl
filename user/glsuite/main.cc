@@ -15,7 +15,7 @@ namespace {
 
 int g_pass = 0;
 int g_fail = 0;
-char** g_argv = nullptr; // --skip <test name>: the OpenGL 4 tests not to run
+char** g_argv = nullptr; // --skip <test name>: tests not to run (OpenGL 4 tests and those that check skipped())
 int g_argc = 0;
 
 int g_skip = 0;
@@ -2079,7 +2079,8 @@ extern "C" int main(int argc, char** argv) {
             glUseProgram(0), glDeleteTextures(1, &tex), glDeleteShader(fs), glDeleteProgram(p);
         }
 
-        if (ext && strstr(ext, "GL_ARB_texture_multisample") && strstr(ext, "GL_EXT_transform_feedback")) {
+        if (ext && strstr(ext, "GL_ARB_texture_multisample") && strstr(ext, "GL_EXT_transform_feedback") &&
+            !skipped("multisample_feedback", nullptr)) {
             // One pixel covered sample by sample: a vertex shader records its samples, a fragment shader shows them
             constexpr int kSteps = 8;
             const char* src[4] = {"#version 130\nattribute vec2 pos;\nvoid main() { gl_Position = vec4(pos, 0.0, 1.0); }\n",
@@ -2147,7 +2148,7 @@ extern "C" int main(int argc, char** argv) {
             for (GLuint p : prg) glDeleteProgram(p);
         }
 
-        if (ext && strstr(ext, "GL_ARB_texture_multisample")) {
+        if (ext && strstr(ext, "GL_ARB_texture_multisample") && !skipped("multisample_textures", nullptr)) {
             // A slanted edge in multisampled textures: its samples averaged by a shader match the resolve
             const char* fs_s = "#version 130\n#extension GL_ARB_texture_multisample : require\nuniform sampler2DMS t; uniform int n;\n"
                                "void main() { vec4 c = vec4(0.0); for (int i = 0; i < n; ++i) c += texelFetch(t, ivec2(gl_FragCoord.xy), i);"
@@ -2230,7 +2231,7 @@ extern "C" int main(int argc, char** argv) {
             constexpr int w = 1500, h = 800;
             auto* in = static_cast<float*>(malloc(w * h * 16));
             auto* out = static_cast<float*>(calloc(w * h, 16));
-            bool ok = in && out;
+            bool ok = in && out, short_of_memory = !ok;
             for (int i = 0; ok && i < w * h * 4; ++i) in[i] = static_cast<float>((i * 7) % 65521);
             GLuint tex = 0;
             glGenTextures(1, &tex), glBindTexture(GL_TEXTURE_2D, tex);
@@ -2241,11 +2242,12 @@ extern "C" int main(int argc, char** argv) {
                 int first = -1, n = 0;
                 for (int i = 0; i < w * h * 4; ++i)
                     if (memcmp(&in[i], &out[i], 4)) n++, first = first < 0 ? i : first;
-                ok = !n && err == GL_NO_ERROR;
+                ok = !n && err == GL_NO_ERROR, short_of_memory = err == GL_OUT_OF_MEMORY;
                 if (!ok) printf("  error %x, %d floats differ, first at texel (%d, %d) channel %d: %g, read %g\n", err, n,
                                 first < 0 ? 0 : first / 4 % w, first < 0 ? 0 : first / 4 / w, first < 0 ? 0 : first % 4,
                                 first < 0 ? 0.0 : in[first], first < 0 ? 0.0 : out[first]);
             }
+            if (short_of_memory) printf("  no memory\n");
             check("tex_image_bands", ok);
             glDeleteTextures(1, &tex), free(in), free(out);
         }

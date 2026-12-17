@@ -130,12 +130,15 @@ bool g80_compile(const gpu::shader::Module& m, const G80Options& o, G80Program& 
         e = cg::select(loop ? looped : m, o, L, p);
         if (!e) e = cg::zero_copies(L);
         if (!e) e = cg::drop_dead(L);
+        if (!e && pass == 0) e = cg::hoist_consts(L); // longer live ranges: not when allocation failed
         if (!e) e = cg::vector_stores(L);
         if (!e) e = cg::vector_loads(L);
         if (!e) e = cg::tuple_moves(L, pass == 0);
         if (!e) e = cg::if_convert(L);
         if (!e) e = cg::fuse_conditions(L);
+        if (!e) e = cg::same_consts(L);
         if (!e) e = cg::coalesce(L, pass == 0);
+        if (!e) e = cg::same_moves(L);
         if (!e && m.stage == gpu::shader::Stage::kVertex) e = cg::fuse_outputs(L);
         if (!e) {
             e = cg::allocate(L, o.max_gprs, phys, p.alloc_temp, p.spills);

@@ -121,11 +121,16 @@ bool compute75(Device& d, Batch& b, const ComputeSetup& s) {
         indirect_counts<MI_MATH, MI_MATH_ALU_INSTRUCTION, MI_LOAD_REGISTER_REG, MI_PREDICATE>(b, s.indirect, from, lri);
         skip_empty(b, s.indirect);
     }
+    const auto count = [&](uint64_t addr) {
+        for (uint32_t k = 0; k < 8; k += 4) store_reg(b, stat_register(kCountDispatched) + k, addr + k);
+    };
+    if (s.count) count(s.count); // end_of_pipe() or stall() came before
     put_cmd(b, compute_walker<GPGPU_WALKER>(s, t));
     put_cmd(b, MEDIA_STATE_FLUSH{});
 
     // what the shaders wrote is in memory before the 3D pipeline and its partitions come back
     end_of_pipe(b);
+    if (s.count) count(s.count + 8);
     invalidate(b);
     if (s.shared_bytes) partitions(b, false);
     select_pipeline(b, PIPELINE_SELECT::_3D);

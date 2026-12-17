@@ -6,6 +6,7 @@
 
 #include "core/shader/ir.h"
 #include "core/vec.h"
+#include "drivers/nv-common/img_fmt.h"
 #include <stdint.h>
 
 namespace fb::nvt {
@@ -58,24 +59,15 @@ inline constexpr uint32_t kG80FetchUnits = 16, kG80FetchTic = 32;
 inline constexpr uint32_t kG80UnitBinds = 16 + kG80FetchUnits;
 inline constexpr uint32_t g80_unit_tic(uint32_t h) { return h < 16 ? h : kG80FetchTic + h - 16; }
 
-// Storage image texel layout of the bound format: components from bit 0 in memory order
-enum G80ImgKind : uint8_t { kImgUnorm, kImgSnorm, kImgUint, kImgSint, kImgFloat };
-struct G80ImgFmt {
-    uint8_t bits[4] = {}; // per component; 16 float: half, 11 / 10 float: unsigned small floats; 0 ends
-    uint8_t kind = kImgUnorm;
-    bool bgra = false; // memory order B, G, R, A
-    bool srgb = false; // unorm R, G, B sRGB encoded
-    bool operator==(const G80ImgFmt&) const = default;
-};
-
 struct G80Options {
     uint32_t max_gprs = 63;          // r0..r62 ($r63 above REG_ALLOC_TEMP reads 0); lower values force spilling
     uint32_t max_local_bytes = 2048; // l[] per thread available in the driver's TLS
     bool flatshade = false;          // smooth FP kColor inputs use flat interpolation (glShadeModel)
     bool color0_broadcast = false;   // colour 0 is copied to every render target register (gl_FragColor)
     uint32_t targets = 1;            // render targets for color0_broadcast
+    uint8_t clamp_unorm = 0, clamp_snorm = 0; // FP: colour results of these render targets clamped to [0, 1] / [-1, 1]
     const uint8_t* unit_map = nullptr; // IR sampler unit -> TIC / TSC binding (32 entries), nullptr: the same
-    const G80ImgFmt* image_fmt = nullptr; // CS: per IR image unit (32 entries), the bound format
+    const nv::ImgFmt* image_fmt = nullptr; // CS: per IR image unit (32 entries), the bound format
 };
 
 struct G80Reloc {

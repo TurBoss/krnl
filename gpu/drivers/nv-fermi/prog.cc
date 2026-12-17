@@ -9,11 +9,14 @@
 
 namespace fb::nvf {
 
-Program* program_create(Device& d, const gpu::shader::Module& ir) {
+namespace {
+
+Program* compile(Device& d, const gpu::shader::Module& ir, const Sm20Image* img) {
     Accel& a = *d.accel;
-    if (ir.stage != gpu::shader::Stage::kVertex && ir.stage != gpu::shader::Stage::kFragment)
-        return nv::no(d, "shader stage", nv::ev(ir.stage)), nullptr;
+    using gpu::shader::Stage;
     Sm20Options o;
+    o.images = img;
+    o.img_global = ir.stage == Stage::kVertex; // the 3D IMAGE slots belong to the fragment shader (Mesa nvc0)
     o.max_local_bytes = kSm20LocalMax;
     o.color0_broadcast = ir.color0_all;
     uint8_t map[32], src[nv::kHwUnits];
@@ -31,11 +34,14 @@ Program* program_create(Device& d, const gpu::shader::Module& ir) {
     if (!off) return nv::no(d, "code heap full", static_cast<uint32_t>(bytes)), nullptr;
     Program* p = gpu::make<Program>();
     if (!p) return nv::no(d, "out of memory"), a.code_heap.release(off, bytes), nullptr;
-    p->stage = ir.stage == gpu::shader::Stage::kVertex ? 0 : 1;
+    p->stage = ir.stage == Stage::kVertex ? 0 : ir.stage == Stage::kFragment ? 1 : 2;
     p->off = off, p->bytes = bytes, p->gprs = static_cast<uint8_t>(sp.gprs), p->local_bytes = sp.local_bytes;
     p->cbuf_mask = sp.cbuf_mask >> 1, p->tex_mask = sp.tex_mask, p->input_mask = sp.attr_mask;
     __builtin_memcpy(p->unit_src, src, sizeof src);
     p->clip_mask = sp.clip_mask, p->writes_depth = sp.writes_depth, p->kills = sp.kills, p->early_z = sp.early_depth;
+    p->dual_source = sp.dual_source;
+    p->shared_bytes = sp.shared_bytes, p->sbuf_mask = sp.sbuf_mask, p->barriers = sp.barriers, p->img_units = sp.img_units;
+    p->stores = sp.stores;
     // The range may have held code of a destroyed program that earlier draws still run: drain, then upload
     // in stream order; pipe_draw issues the code MEM_BARRIER.
     {
@@ -48,10 +54,48 @@ Program* program_create(Device& d, const gpu::shader::Module& ir) {
     return p;
 }
 
+} // namespace
+
+Program* program_create(Device& d, const gpu::shader::Module& ir) {
+    using gpu::shader::Stage;
+    if (ir.stage != Stage::kVertex && ir.stage != Stage::kFragment && ir.stage != Stage::kCompute)
+        return nv::no(d, "shader stage", nv::ev(ir.stage)), nullptr;
+    const uint32_t stage = ir.stage == Stage::kVertex ? 0 : ir.stage == Stage::kFragment ? 1 : 2;
+    if (!ir.images.empty()) { // formats come with the bindings
+        Program* p = gpu::make<Program>();
+        if (!p) return nv::no(d, "out of memory"), nullptr;
+        p->stage = stage, p->img_shell = true;
+        return p;
+    }
+    return compile(d, ir, nullptr);
+}
+
+Program* program_variant(Device& d, Program& shell, const gpu::shader::Module& ir, const Sm20Image* key) {
+    for (Program* v = shell.img_variants; v; v = v->img_next) {
+        bool same = true;
+        for (uint32_t u = 0; u < 32 && same; ++u) same = v->img_key[u] == key[u];
+        if (same) return v->img_failed ? nullptr : v;
+    }
+    Program* v = compile(d, ir, key);
+    if (!v) { // remembered: the next dispatch with these images is refused without compiling again
+        v = gpu::make<Program>();
+        if (!v) return nullptr;
+        v->stage = shell.stage, v->img_failed = true;
+    }
+    for (uint32_t u = 0; u < 32; ++u) v->img_key[u] = key[u];
+    v->img_next = shell.img_variants, shell.img_variants = v;
+    return v->img_failed ? nullptr : v;
+}
+
 void program_destroy(Device& d, Program* p) {
     if (!p) return;
+    for (Program* v = p->img_variants; v;) {
+        Program* n = v->img_next;
+        program_destroy(d, v);
+        v = n;
+    }
     pipe_forget(d, p);
-    d.accel->code_heap.release(p->off, p->bytes);
+    if (p->bytes) d.accel->code_heap.release(p->off, p->bytes);
     gpu::destroy(p);
 }
 

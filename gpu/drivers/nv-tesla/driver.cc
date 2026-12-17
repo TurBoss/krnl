@@ -83,6 +83,28 @@ constexpr Chip kChips[] = {
 
 constinit Device g_dev;
 
+// Temperature and fan duty, registers read only. G84 and later: PTHERM 0x20400 in degrees C (nouveau g84_temp_get,
+// envytools TEMP_HIGH); nouveau first checks fuse 0x1a8, whose read needs a write to 0x1084, so out-of-range values
+// are dropped instead. The two PWMs at 0xe114 + 8 * i (divisor, duty) are reported when their GPIO line, 4 or 9,
+// has PWM mode in 0xe100 (nouveau nv50 pwm_info); whether the fan follows duty or its inverse is in the VBIOS.
+void thermal_status(Device& d, gpu::Vec<char>& out) {
+    char buf[96];
+    size_t n = 0;
+    if (d.chipset != 0x50) {
+        const uint32_t t = d.mmio.rd(0x20400);
+        n = usr::append_str(buf, n, " gpu_temp=");
+        n = t > 0 && t < 150 ? usr::append_str(buf, usr::append_uint(buf, n, t), "C") : usr::append_str(buf, n, "none");
+    }
+    const uint32_t mode = d.mmio.rd(0xe100), lines[2] = {4, 9};
+    for (uint32_t i = 0; i < 2; ++i) {
+        if (!(mode & 1u << lines[i])) continue;
+        const uint32_t div = d.mmio.rd(0xe114 + 8 * i) & 0xffffff, duty = d.mmio.rd(0xe118 + 8 * i) & 0xffffff;
+        n = usr::append_str(buf, n, i ? " fan_pwm1=" : " fan_pwm0=");
+        n = usr::append_uint(buf, n, duty), n = usr::append_str(buf, n, "/"), n = usr::append_uint(buf, n, div);
+    }
+    (void)out.append(buf, n);
+}
+
 // Fence wait counters, and what the display reads; a colour copy stands for its pitch surface
 void status_hook(FbDev* self, gpu::Vec<char>& out) {
     Device& d = *reinterpret_cast<Device*>(self);
@@ -103,6 +125,13 @@ void status_hook(FbDev* self, gpu::Vec<char>& out) {
         n = usr::append_uint(buf, n, c.res_c_bytes >> 10), n = usr::append_str(buf, n, "kib resolves_depth=");
         n = usr::append_uint(buf, n, c.res_z), n = usr::append_str(buf, n, ":");
         n = usr::append_uint(buf, n, c.res_z_bytes >> 10), n = usr::append_str(buf, n, "kib");
+        (void)out.append(buf, n);
+    }
+    thermal_status(d, out);
+    if (d.gr.err[0]) {
+        char buf[128];
+        size_t n = usr::append_str(buf, 0, " gr_error=");
+        for (uint32_t i = 0; i < 9; ++i) n = usr::append_uint(buf, i ? usr::append_str(buf, n, ":") : n, d.gr.err[i]);
         (void)out.append(buf, n);
     }
     nv::disp_scanout_status(d, out, [](nv::Gpu& g, uint64_t surf, uint64_t& key, uint32_t& pitch) {

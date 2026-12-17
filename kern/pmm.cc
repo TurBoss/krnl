@@ -100,7 +100,7 @@ void Pmm::init(const hal::MemRegion* regions, uint32_t count, uintptr_t phys_dir
     constexpr hal::PhysAddr kMask = kPageSize - 1;
     constexpr uint64_t kLowEnd = 1ULL << 32;
     segments_ = nullptr;
-    segment_count_ = managed_pages_ = free_pages_ = low_reserve_ = 0;
+    segment_count_ = managed_pages_ = free_pages_ = low_reserve_ = touch_reserve_ = 0;
     for (size_t& n : used_) n = 0;
     total_usable_bytes_ = 0;
     bitmap_ = nullptr;
@@ -195,6 +195,8 @@ void Pmm::init(const hal::MemRegion* regions, uint32_t count, uintptr_t phys_dir
         if (after < e) set_range_free(index_of(after), static_cast<size_t>((e - after) >> kPageShift));
     });
     if (zones_[1].free != 0) low_reserve_ = zones_[0].free / 4u;
+    constexpr size_t kMostReserve = (16u << 20) / kPageSize;
+    touch_reserve_ = free_pages_ / 16u < kMostReserve ? free_pages_ / 16u : kMostReserve;
 }
 
 size_t Pmm::alloc_batch_locked(hal::PhysAddr* out, size_t max_count) {

@@ -11,8 +11,9 @@
 // - Uniform and storage buffers: default IR cbuf binding = 1 + rank of the (set, binding, array element) among
 //   the uniform and storage blocks the entry point reads, ranked together, sorted by set, then binding, then
 //   element (at most 15 including the sizes cbuf below). Both are read through the constant buffer path with
-//   their explicit Offset / ArrayStride / MatrixStride layout. Storage buffers are read-only (Vulkan 1.0 without
-//   vertexPipelineStoresAndAtomics / fragmentStoresAndAtomics): stores and atomics fail the compile.
+//   their explicit Offset / ArrayStride / MatrixStride layout. Storage buffers are read-only unless
+//   SpirvOptions::gfx_stores (vertexPipelineStoresAndAtomics / fragmentStoresAndAtomics): stores and atomics
+//   fail the compile.
 //   With SpirvOptions::gfx_storage_buffers, graphics stages read storage blocks as compute does (IR storage buffer
 //   bindings in SpirvReflection::sbufs, below that count) instead, without the constant buffer size limit.
 // - A storage block ending in a runtime array declares kMaxStorageBufferBytes (all of a bound constant buffer);
@@ -41,6 +42,8 @@
 // - Numbering is per module and stage: libvk maps descriptors through the reflection of each stage.
 // - Location based varyings and vertex attributes map to Sem::kGeneric with index = Location (+ slot for
 //   matrices / arrays); fragment outputs map to Sem::kColor with index = Location, and Index 1 to Sem::kColor1.
+// - Float64 (SpirvOptions::float64): a double is two words, low word first; vectors of three and four and columns of
+//   matrices with as many rows take two locations, and fragment inputs of doubles are flat whatever the module says.
 namespace gpu::shader {
 
 constexpr uint32_t kNoBinding = 0xffffffffu;
@@ -99,12 +102,12 @@ struct ImageBinding {
     uint32_t size_offset = kNoBinding;
 };
 
-enum class BaseType : uint8_t { kFloat, kInt, kUint, kBool };
+enum class BaseType : uint8_t { kFloat, kInt, kUint, kBool, kDouble };
 
 struct IoBinding {
     uint32_t location = kNoBinding; // kNoBinding for built-ins
     uint32_t builtin = kNoBinding;  // SPIR-V BuiltIn
-    uint8_t component = 0, comps = 4;
+    uint8_t component = 0, comps = 4; // in 32-bit words
     BaseType type = BaseType::kFloat;
     uint32_t reg = 0; // index into Module::inputs / Module::outputs
 };
@@ -126,7 +129,7 @@ struct SpirvReflection {
     bool early_fragment_tests = false, depth_replacing = false, uses_discard = false;
 };
 
-// Optional caller mapping; a callback returning < 0 fails the compile.
+// Optional caller mapping; a callback returning < 0 fails the compile. It must not allocate (usr::Session).
 struct SpirvResolver {
     void* ctx = nullptr;
     int (*ubo)(void* ctx, uint32_t set, uint32_t binding, uint32_t index) = nullptr; // -> cbuf 1..15, all buffers
@@ -160,10 +163,16 @@ struct SpirvOptions {
     bool multi_viewport = false; // ViewportIndex of geometry and fragment shaders
     bool cull_distance = false;  // CullDistance (Sem::kCullDist)
     bool vertex_layer = false;   // Layer and ViewportIndex of vertex shaders (SPV_EXT_shader_viewport_index_layer)
+    bool float64 = false;        // the Float64 capability, as operations on doubles of the IR (kPipeFeat2Doubles)
+    bool double_fma = false;     // ... with one rounding in kDFma (kPipeFeat2DoubleFma)
     bool layered_inputs = false; // input attachments are arrays read at the layer of the fragment (geometry shaders)
     // Graphics stages read storage buffers as IR storage buffers 0..n-1 (read only, PipeCaps::max_gfx_storage_bufs);
     // 0: through constant buffers
     uint8_t gfx_storage_buffers = 0;
+    // Graphics stages address storage images as IR images 0..n-1 (PipeCaps::max_gfx_images) as compute does;
+    // 0: read through texture units
+    uint8_t gfx_images = 0;
+    bool gfx_stores = false; // graphics stages store to and take atomics on storage buffers and images
     SpirvTessModes tess;          // modes of the other tessellation stage (spirv_tess_modes)
     bool tess_upper_left = false; // the origin of the domain is its upper left corner (Vulkan default)
 };
@@ -172,9 +181,11 @@ struct SpirvError {
     const char* msg = nullptr;
     uint32_t word = 0;   // word offset of the offending instruction
     uint32_t opcode = 0; // its opcode, or a detail value
+    bool no_memory = false; // not the fault of the module
 };
 
-// Translates one entry point. Input is untrusted: malformed modules fail with an error, never crash.
+// Translates one entry point. Input is untrusted: malformed modules fail with an error, never crash. out and refl are
+// empty after a failure. Runs in a heap session: code in spirv/ does not have to check allocations.
 bool spirv_to_ir(const uint32_t* words, size_t count, const SpirvOptions& opt, Module& out,
                  SpirvReflection* refl = nullptr, SpirvError* err = nullptr);
 

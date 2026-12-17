@@ -39,30 +39,35 @@ inline float roundf_(float v) {
 struct UrbSplit {
     uint32_t vs = 0, hs = 0, ds = 0, gs = 0;
     uint32_t vs_start = 0, hs_start = 0, ds_start = 0, gs_start = 0;
+    uint32_t semaphores = 0; // UrbLimits::semaphore_bytes with control shaders: where they start, in 64 bytes
+    bool fits = true;        // the least entries of all stages
 };
 
 struct UrbLimits {
     uint32_t kb, push_kb;                    // push constants come first
     uint32_t vs_min, vs_max, gs_min, gs_max; // entries
     uint32_t hs_min = 0, hs_max = 0, ds_min = 0, ds_max = 0;
+    uint32_t semaphore_bytes = 0; // behind the entries of control shaders
 };
 
 // Each stage gets its minimum and a share of the rest by what it could use (intel_get_urb_config).
 inline UrbSplit urb_split(const UrbLimits& l, const UrbRows& rows) {
     struct Stage {
-        uint32_t rows, min, max, n = 0, want = 0;
-        uint32_t chunks(uint32_t count) const { return (count * rows * 64 + 8191) / 8192; }
+        uint32_t rows, min, max, extra = 0, n = 0, want = 0;
+        uint32_t chunks(uint32_t count) const { return (count * rows * 64 + extra + 8191) / 8192; }
         uint32_t entries() const {
             if (!rows) return 0;
-            const uint32_t c = n * 8192 / (rows * 64), e = c < max ? c : max;
+            const uint32_t c = (n * 8192 - extra) / (rows * 64), e = c < max ? c : max;
             return rows < 9 ? e & ~7u : e;
         }
     };
-    Stage st[] = {{rows.vs, l.vs_min, l.vs_max}, {rows.hs, l.hs_min, l.hs_max}, {rows.ds, l.ds_min, l.ds_max}, {rows.gs, l.gs_min, l.gs_max}};
+    Stage st[] = {{rows.vs, l.vs_min, l.vs_max}, {rows.hs, l.hs_min, l.hs_max, l.semaphore_bytes},
+                  {rows.ds, l.ds_min, l.ds_max}, {rows.gs, l.gs_min, l.gs_max}};
     uint32_t room = (l.kb - l.push_kb) / 8, wants = 0;
     for (Stage& x : st) {
         if (!x.rows) continue;
         x.n = x.chunks(x.rows < 9 ? (x.min + 7) & ~7u : x.min), x.want = x.chunks(x.max) - x.n;
+        if (room < x.n) return {.fits = false};
         room -= x.n, wants += x.want;
     }
     room = room < wants ? room : wants;
@@ -73,7 +78,8 @@ inline UrbSplit urb_split(const UrbLimits& l, const UrbRows& rows) {
     }
     uint32_t start[4], at = l.push_kb / 8; // stages without entries start at the beginning
     for (uint32_t i = 0; i < 4; ++i) start[i] = st[i].rows ? at : l.push_kb / 8, at += st[i].n;
-    return {st[0].entries(), st[1].entries(), st[2].entries(), st[3].entries(), start[0], start[1], start[2], start[3]};
+    return {st[0].entries(), st[1].entries(), st[2].entries(), st[3].entries(), start[0], start[1], start[2], start[3],
+            rows.hs ? ((start[1] + st[1].n) * 8192 - l.semaphore_bytes) / 64 : 0};
 }
 
 template <class T> uint32_t* put_cmd(Batch& b, const T& s) {

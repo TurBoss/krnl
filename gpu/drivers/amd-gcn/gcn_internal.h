@@ -193,6 +193,21 @@ constexpr uint32_t  kShSpiUserDataGs0           = 0x0B230u;
 constexpr uint32_t  kShSpiPgmRsrc3Es            = 0x0B31Cu; // CIK+
 constexpr uint32_t  kShSpiPgmLoEs               = 0x0B320u;
 constexpr uint32_t  kShSpiUserDataEs0           = 0x0B330u;
+constexpr uint32_t  kShSpiPgmRsrc3Hs            = 0x0B41Cu; // CIK+: WAVE_LIMIT, LOCK_LOW_THRESHOLD
+constexpr uint32_t  kShSpiPgmLoHs               = 0x0B420u;
+constexpr uint32_t  kShSpiUserDataHs0           = 0x0B430u;
+constexpr uint32_t  kShSpiPgmRsrc3Ls            = 0x0B51Cu; // CIK+
+constexpr uint32_t  kShSpiPgmLoLs               = 0x0B520u;
+constexpr uint32_t  kShSpiPgmRsrc2Ls            = 0x0B52Cu;
+constexpr uint32_t  kShSpiUserDataLs0           = 0x0B530u;
+// Tessellation (radeonsi GFX6-8: LS, HS, the TES as VS or ES; the TF and offchip rings)
+constexpr uint32_t  kCtxVgtHosMaxTessLevel      = 0x28A18u; // then MIN
+constexpr uint32_t  kCtxVgtLsHsConfig           = 0x28B58u;
+constexpr uint32_t  kCtxVgtTfParam              = 0x28B6Cu;
+constexpr uint32_t  kCfgVgtTfRingSizeSi         = 0x08988u;
+constexpr uint32_t  kCfgVgtHsOffchipParamSi     = 0x089B0u;
+constexpr uint32_t  kCfgVgtTfMemoryBaseSi       = 0x089B8u;
+constexpr uint32_t  kUcVgtTfRingSize            = 0x30938u; // then HS_OFFCHIP_PARAM, TF_MEMORY_BASE
 // Legacy geometry pipeline (radeonsi si_shader_gs_legacy / si_update_gs_ring_buffers)
 constexpr uint32_t  kCtxVgtGsMode               = 0x28A40u;
 constexpr uint32_t  kCtxVgtGsPerEs              = 0x28A54u; // then ES_PER_GS, GS_PER_VS
@@ -341,8 +356,14 @@ constexpr uint32_t  kEventZpassDone             = 21u; // EVENT_INDEX 1: each RB
 constexpr uint32_t  kPm4DrawIndex2              = 0x27u;
 // Stream output (legacy, GFX6-8): VGT counts what fits, the VS stores
 constexpr uint32_t  kEventSoVgtStreamoutFlush   = 31u;
+constexpr uint32_t  kEventPipelineStatStart     = 25u; // the statistics counters count (EVENT_INDEX 0)
+constexpr uint32_t  kEventSamplePipelineStat    = 30u; // EVENT_INDEX 2: the 11 64-bit statistics counters
 constexpr uint32_t  kEventSampleStreamoutStats  = 32u; // EVENT_INDEX 3: stream 0 {storage needed, written}
 constexpr uint32_t  kPm4StrmoutBufferUpdate     = 0x34u;
+constexpr uint32_t  kCtxTaBcBaseAddr            = 0x28080u; // _HI at 0x28084 from CIK
+constexpr uint32_t  kUcTaCsBcBaseAddr           = 0x30E00u; // CIK / VI, _HI at 0x30E04; SI config 0x0950C
+constexpr uint32_t  kCfgTaCsBcBaseAddrSi        = 0x0950Cu;
+constexpr uint32_t  kGcnMaxBorders              = 4096u;    // BORDER_COLOR_PTR, 12 bits
 constexpr uint32_t  kCfgCpStrmoutCntlSi         = 0x084FCu; // SI config register, CIK / VI 0x300FC uconfig
 constexpr uint32_t  kUcCpStrmoutCntl            = 0x300FCu;
 constexpr uint32_t  kCtxVgtStrmoutBufferSize0   = 0x28AD0u; // then VTX_STRIDE_0, 16 bytes per buffer
@@ -371,6 +392,7 @@ constexpr uint32_t  kVgtPrimLineLoop            = 18u;
 constexpr uint32_t  kVgtPrimQuadList            = 19u;
 constexpr uint32_t  kVgtPrimQuadStrip           = 20u;
 constexpr uint32_t  kVgtPrimPolygon             = 21u;
+constexpr uint32_t  kVgtPrimPatch               = 9u;
 
 // GCN CB / Texture / Buffer Data Formats
 constexpr uint32_t  kGcnCbFmt8                  = 1u;
@@ -686,11 +708,21 @@ struct GcnPipeShader;
 constexpr uint32_t  kGcnVtxDivOff               = 16u * 16u;
 constexpr uint32_t  kGcnVtxSoOff                = 2u * 16u * 16u; // stream output buffer V#s
 constexpr uint32_t  kGcnVtxRingOff              = kGcnVtxSoOff + abi::kPipeMaxStreamBuffers * 16u; // ES: ESGS, copy: GSVS
-constexpr uint32_t  kGcnVtxTabBytes             = kGcnVtxRingOff + 16u;
+constexpr uint32_t  kGcnVtxEdgeOff              = kGcnVtxRingOff + 16u; // VS: edge flag bytes (R8 UINT by vertex)
+constexpr uint32_t  kGcnVtxTessOff              = kGcnVtxEdgeOff + 16u; // TES: the offchip ring
+constexpr uint32_t  kGcnVtxTabBytes             = kGcnVtxTessOff + 16u;
 // GS: s[0:1] ring table (ESGS V#, GSVS V#), s[2:3] constants, s[4:5] textures; gs2vs offset, wave id, scratch follow
 constexpr uint32_t  kGcnGsUserSgprs             = 7u;
-constexpr uint32_t  kGcnGsTabBytes              = 32u;
+constexpr uint32_t  kGcnGsTabBytes              = 16u + 16u * gpu::shader::kMaxVertexStreams; // ESGS, GSVS per stream
 constexpr uint32_t  kGcnVsUserSgprs             = 7u; // s[0:1] vtab, s[2:3] constants, s[4:5] textures, s6 base instance
+// HS: s[0:1] tess table (offchip V#, TF V#), s[2:3] constants, s[4:5] textures, then the layout: s6 LDS bytes of a
+// patch's inputs, s7 LDS offset of the outputs, s8 offchip attribute stride, s9 offchip patch base, s10 offchip patch
+// stride, s11 input vertices; offchip offset, TF offset, scratch follow. TES: s[0:1] vtab, s[2:3], s[4:5], then s6
+// attribute stride, s7 patch base, s8 patch stride, s9 output vertices; the stream output system SGPRs and the
+// offchip offset (VS) or the offchip offset, an unused one and the es2gs offset (ES), scratch follow
+constexpr uint32_t  kGcnHsUserSgprs             = 12u;
+constexpr uint32_t  kGcnTesUserSgprs            = 10u;
+constexpr uint32_t  kGcnTessTabBytes            = 32u;
 // n / d = (t + ((n - t) >> s1)) >> s2, t = mulhi(m, n), for every 32-bit n and d >= 1
 inline void gcn_vtx_divisor(uint32_t d, uint32_t out[4]) {
     uint32_t l = 0u;
@@ -711,6 +743,11 @@ struct GcnZsSeen {
     uint64_t vram = 0;
     gpu::pipe::PipeFmt fmt = gpu::pipe::PipeFmt::kNone;
     uint32_t width = 0, height = 0, pitch = 0;
+};
+
+// Border colour of samplers (BORDER_COLOR_PTR): r, g, b, a as the sampler gives them
+struct GcnBorder {
+    uint32_t c[4] = {};
 };
 
 // A fast-cleared level 0 of a colour chain (level 0 of surf, all layers): CMASK says cleared to the words
@@ -793,6 +830,10 @@ struct GcnDev {
     bool         ring_write = true; // pipe_write in ring order (WRITE_DATA, staged CP DMA), else CPU copies after an idle wait
     bool         fast_clear = true; // CMASK fast clears of tiled level 0 (new textures), else clear draws
     bool         cb_eliminate = false; // the next draws run CB_ELIMINATE_FAST_CLEAR
+    bool         blit_draw = true;  // large 2D copies draw, else CP DMA
+    bool         gfx_stores = true; // caps offer stores and images in graphics stages (read at context creation)
+    bool         msaa_caps = true;  // caps and format caps offer sample counts above 1 (read at context creation)
+    bool         tess = true;       // caps offer tessellation (read at context creation)
     bool         dma_clear = false; // whole RGBA8 targets and depth planes clear by CP DMA, else by draws
     bool         hiz = true;        // HTILE (HiZ, fast depth clears) on single-sampled depth level 0 (new binds)
     bool         db_decompress = false; // the next draws decompress the bound depth in place
@@ -838,14 +879,18 @@ struct GcnDev {
     bool         pipe_active = false;
     bool         pipe_cb_dirty = false;
     bool         sh_ic_dirty = true;
-    uint64_t     last_pipe_cb_vram = ~0ULL;
-    uint64_t     last_pipe_zs_vram = ~0ULL;
+    // memory of the last draw's colour targets and depth target (offset, bytes; ~0 offset when unbound)
+    uint64_t     last_pipe_cb_vram[gpu::pipe::kMaxTargets] = {}, last_pipe_cb_bytes[gpu::pipe::kMaxTargets] = {};
+    uint64_t     last_pipe_zs_vram = ~0ULL, last_pipe_zs_bytes = 0u;
     GcnMsaaRegs  msaa; // multisampling registers as last written
     GcnPipeShader*      meta_sh[kGcnMetaShaders] = {}; // built on first use
     gpu::pipe::State*   meta_st = nullptr;              // state of internal rectangle draws
     gpu::pipe::State*   up_st = nullptr;                // state of texture upload dispatches, apart from meta_st
     gpu::Vec<GcnZsSeen> zs_seen;                        // DB layout depth surfaces by vram offset
     gpu::Vec<GcnFastClear> fc;                          // fast-cleared level 0s awaiting elimination
+    gpu::Vec<GcnBorder> bc;                             // border colour table entries (TA_BC_BASE_ADDR)
+    uint64_t            bc_off = 0;                     // table in video memory, room for bc_cap entries
+    uint32_t            bc_cap = 0;
     gpu::pipe::State*   fce_st = nullptr;               // state of fast clear eliminate draws, apart from meta_st
     gpu::Vec<GcnHiz>    hz;                             // depth level 0s with HTILE
     gpu::pipe::State*   hz_st = nullptr;                // state of depth decompress draws, apart from meta_st
@@ -904,6 +949,8 @@ struct GcnDev {
 
     // gpu::pipe shader code: the 64 KiB tail pool at kShPipeBase first, then video memory from gpu-srv (vram_take)
     gpu::RangeHeap* pipe_heap = nullptr;
+    gpu::pipe::State* aa_st = nullptr; // the draw of antialiased lines or points, the line constants (line_aa_params)
+    uint32_t     aa_cb[8] = {};
     gpu::Vec<GcnPipeShader*> pipe_shaders; // live pipe shaders, least recently drawn evicted first
     uint32_t     draw_serial = 0u;
     // SPI_TMPRING_SIZE scratch ring from vram_take: waves * wave_bytes
@@ -944,6 +991,11 @@ struct GcnDev {
     uint64_t     esgs_off = 0u, gsvs_off = 0u;
     uint32_t     esgs_bytes = 0u, gsvs_bytes = 0u;
     bool         gs_rings_dirty = false; // the VGT ring size registers are behind
+    // Tessellation rings from vram_take on the first tessellated draw (ac_fill_tess_info): the offchip ring of the
+    // HS outputs, hs_offchip_wg workgroups of gcn_offchip_wg_bytes, then the TF ring of tf_bytes
+    uint64_t     tess_off = 0u;
+    uint32_t     tess_bytes = 0u, tf_bytes = 0u, hs_offchip_wg = 0u;
+    bool         tess_rings_dirty = false; // VGT_TF_RING_SIZE, HS_OFFCHIP_PARAM, TF_MEMORY_BASE are behind
     uint32_t     so_serial = 0u;
     // GART (gcn_gart.cc): system pages at [gart_off, gart_off + gart_bytes) past VRAM, their PTEs at gart_pt_off
     uint64_t     gart_off = 0u, gart_bytes = 0u, gart_pt_off = 0u, gart_dummy = 0u;
@@ -964,6 +1016,8 @@ bool     gcn_track_clean(const GcnDev* d);
 bool     gcn_track_fence(GcnDev* d);
 bool     gcn_track_add(GcnDev* d, uint64_t lo, uint64_t hi, bool write);
 void     gcn_track_done(GcnDev* d, bool ok);
+bool     gcn_blit_2d_draw(GcnDev* d, uint32_t dst_off, uint32_t src_off, uint32_t pitch_px, uint32_t dx, uint32_t dy,
+                          uint32_t sx, uint32_t sy, uint32_t w, uint32_t h);
 void     gcn_invalidate_cache(GcnDev* d);
 void     gcn_emit_cache_sync(GcnDev* d, uint32_t coher_cntl,
                              uint32_t size_256b = 0xFFFFFFFFu, uint64_t base_mc = 0u);
@@ -1333,7 +1387,17 @@ struct GcnCgOpts {
     const struct GcnGsIn* es = nullptr;
     uint32_t es_slots = 0u;
     uint16_t gs_copy_max = 0u;
-    bool vs_primid = false; // VS without a GS: export the VGT primitive id (v2) for the FS
+    uint8_t gs_copy_streams = 1u; // copy shader: vertex streams of the GS, those above 0 for stream output only
+    bool vs_primid = false; // VS without a GS: export the VGT primitive id (v2, TES: the patch id) for the FS
+    // VS as LS: the control shader's per-vertex inputs in LDS slot order; HS: the evaluation shader's per-vertex
+    // and patch inputs in offchip ring slot order
+    const struct GcnGsIn* ls = nullptr;
+    uint32_t ls_slots = 0u;
+    const struct GcnGsIn *tes_vtx = nullptr, *tes_patch = nullptr;
+    uint32_t tes_vtx_n = 0u, tes_patch_n = 0u;
+    uint8_t tes_domain = 0u; // HS: gpu::shader::Domain of the TES, the tess factors it stores
+    bool hs = false;         // HS variant for these TES inputs and domain
+    bool edge_flag = false; // VS without a GS: export the edge flag of the vertex from its byte (kGcnVtxEdgeOff)
     uint8_t samples = 0u;   // FS: sample count InterpS takes the standard locations of (0: the input's value)
 };
 // A per-vertex geometry shader input: its ESGS slot is its position in the list
@@ -1354,12 +1418,12 @@ constexpr uint8_t kGcnFsPerSample = 1u << 3; // invocations per sample: inputs a
 constexpr uint32_t kGcnTexUnits = 32u, kGcnTexUnitsLow = 16u;
 constexpr uint32_t kGcnTexDwords = 12u;
 constexpr uint32_t kGcnScratchDescDw = kGcnTexUnitsLow * kGcnTexDwords;
-// Stage texture table after the scratch V#: the stipple V#, the V#s of the graphics stage's read-only storage
-// buffers, then the 32 stipple rows, row r for pixel rows y % 32 == r with bit i for x % 32 == i (gcn_pipe.cc
-// orients them)
+// Stage texture table after the scratch V#: the stipple V#, the addresses of the graphics stage's storage buffer table
+// (a V# per binding, as radeonsi's descriptor lists) and storage image table (GcnImgEntry per image of the shader),
+// then the 32 stipple rows, row r for pixel rows y % 32 == r with bit i for x % 32 == i (gcn_pipe.cc orients them)
 constexpr uint32_t kGcnStippleDescDw = kGcnScratchDescDw + 4u;
-constexpr uint32_t kGcnGfxSbufs = 8u, kGcnGfxSbufDescDw = kGcnStippleDescDw + 4u;
-constexpr uint32_t kGcnStippleRowsDw = kGcnGfxSbufDescDw + kGcnGfxSbufs * 4u;
+constexpr uint32_t kGcnGfxSbufs = 16u, kGcnGfxSbufPtrDw = kGcnStippleDescDw + 4u, kGcnGfxImgPtrDw = kGcnGfxSbufPtrDw + 2u;
+constexpr uint32_t kGcnStippleRowsDw = kGcnGfxSbufPtrDw + 4u;
 constexpr uint32_t kGcnTexHighDw = kGcnStippleRowsDw + 32u;
 constexpr uint32_t kGcnTexTableDw = kGcnTexHighDw + (kGcnTexUnits - kGcnTexUnitsLow) * kGcnTexDwords;
 // Dword offset of unit u's T# in the stage texture table
@@ -1367,6 +1431,7 @@ constexpr uint32_t gcn_tex_dw(uint32_t u) {
     return u < kGcnTexUnitsLow ? u * kGcnTexDwords : kGcnTexHighDw + (u - kGcnTexUnitsLow) * kGcnTexDwords;
 }
 static_assert(kGcnStippleRowsDw <= 256u, "SMRD dword offsets of the texture table");
+static_assert(kGcnGfxSbufs <= gpu::pipe::kMaxGfxStorageBufs && kGcnGfxSbufs <= gpu::pipe::kMaxStorageBufs);
 // CS user SGPRs: s[0:1] texture table, s[2:3] constant buffer table, s[4:5] storage buffer V#s, s[6:7] workgroup
 // counts, s[8:9] storage image table; the system SGPRs TGID X, Y, Z and the scratch wave offset follow
 constexpr uint32_t kGcnCsUserSgprs = 10u;
@@ -1379,7 +1444,7 @@ struct GcnImgEntry {
     uint32_t w, h, d;     // texels, rows, layers or slices; 0 when unbound
     uint32_t pitch, slice; // V#: bytes between rows and between layers / slices
     uint32_t shift;       // V#: log2 of the texel bytes
-    uint32_t atomics;     // 1: 32-bit integer texels take atomics
+    uint32_t atomics;     // 1: 32-bit integer texels take atomics, 2: 32-bit float ones exchanges only
     uint32_t tsharp;      // 1: desc is a T#
 };
 static_assert(sizeof(GcnImgEntry) == kGcnImgEntryBytes);
@@ -1404,10 +1469,13 @@ struct GcnPipeShader {
     bool     uses_front_face = false;
     bool     uses_instance_id = false;
     bool     vs_primid = false; // VS: exports VSPrimID, needs VGT_PRIMITIVEID_EN and VGPR_COMP_CNT 2
-    bool     writes_point_size = false, writes_layer = false;
-    uint8_t  clip_dist_mask = 0u;
-    uint8_t  pos_exports = 1u; // VS: POS0 and the misc and clip vectors after it
+    bool     edge_flag = false; // VS: exports the edge flag (misc vector y), needs USE_VTX_EDGE_FLAG
+    bool     writes_point_size = false, writes_layer = false, writes_viewport = false;
+    uint8_t  clip_dist_mask = 0u, cull_dist_mask = 0u; // VS: the slots of the 8 distances, clip ones first
+    uint8_t  pos_exports = 1u; // VS: POS0 and the misc and distance vectors after it
     bool     uses_kill = false;
+    bool     writes_mem = false;  // stores or atomics on storage buffers or images
+    bool     early_depth = false; // FS: Module::early_depth
     bool     writes_depth = false;
     bool     writes_mask = false;    // FS: Sem::kSampleMask output (MRTZ B)
     bool     per_sample = false;     // FS: gpu::shader::per_sample() of the module
@@ -1424,9 +1492,19 @@ struct GcnPipeShader {
     // Geometry: ESGS vec4 slots per vertex (ES, GS), GSVS dwords per vertex and output vertices (GS, copy shader)
     bool     es = false, gs_copy = false;
     uint16_t esgs_slots = 0u, gsvs_comps = 0u, gs_max_vert = 0u;
+    uint8_t  gs_streams = 1u;         // GS, copy shader: vertex streams, gsvs_comps each
     uint8_t  so_nbuf = 0u;            // VS: stream output buffers (SO_EN, SO_BASE0..n-1_EN)
+    // Tessellation: LS, HS: bytes per input vertex in LDS; HS: output vertices, bytes per output vertex and per patch
+    // in LDS, offchip ring slots per vertex and per patch; TES: its slots per vertex, the patch id (VGPR_COMP_CNT 3)
+    bool     ls = false, hs = false;
+    uint16_t lds_in_stride = 0u, lds_out_vtx = 0u, lds_out_patch = 0u;
+    uint8_t  hs_out_cp = 0u, hs_domain = 0u;
+    uint8_t  tess_vtx_slots = 0u, tess_patch_slots = 0u;
+    bool     tes_primid = false;
+    bool     uses_tess_primid = false; // HS, TES: reads the patch id (IA SWITCH_ON_EOI)
     struct GcnSoKey* so = nullptr;    // VS: the stream output or ES slots compiled for, owned
     struct GcnGsInfo* gsi = nullptr;  // GS: its inputs, primitives and copy shader, owned
+    struct GcnTessIo* tio = nullptr;  // TCS, TES: GcnTessIo, owned
     struct GcnPsVariants* variants = nullptr;
     uint8_t  mrt_mask = 0u;   // FS: bitmask of MRT outputs written
     // CS: storage buffers used, workgroup size, LDS bytes (shared memory and a dummy dword), local id VGPRs
@@ -1452,8 +1530,9 @@ struct GcnPipeShader {
 // Stream output a VS variant was compiled for
 struct GcnSoKey {
     gpu::Vec<gpu::pipe::StreamDecl> decl;
-    uint32_t nbuf = 0u, stride[abi::kPipeMaxStreamBuffers] = {};
+    uint32_t nbuf = 0u, stride[abi::kPipeMaxStreamBuffers] = {}, stream[abi::kPipeMaxStreamBuffers] = {};
     gpu::Vec<GcnGsIn> es; // ES variant: the GS inputs
+    gpu::Vec<GcnGsIn> ls, tes_vtx, tes_patch; // LS variant: the TCS inputs; HS variant: the TES inputs
 };
 struct GcnGsInfo {
     gpu::Vec<GcnGsIn> in;            // per-vertex inputs in ESGS slot order
@@ -1461,11 +1540,45 @@ struct GcnGsInfo {
     GcnPipeShader* copy = nullptr;   // VS stage reading the GSVS ring
     gpu::shader::GsPrim in_prim = gpu::shader::GsPrim::kPoints, out_prim = gpu::shader::GsPrim::kPoints;
     uint8_t invocations = 1u;
+    uint8_t streams = 1u;
+};
+struct GcnLineGs {
+    uint64_t key; // flat output mask, provoking vertex first in bit 63
+    GcnPipeShader* gs;
+};
+// Control and evaluation shaders: the per-vertex inputs (TCS: the LS stores them, TES: the HS stores them), the TES's
+// patch inputs and domain; owned by the shader created from the module
+struct GcnTessIo {
+    gpu::Vec<GcnGsIn> vtx, patch;
+    gpu::shader::Domain domain = gpu::shader::Domain::kTriangles;
+    gpu::shader::Spacing spacing = gpu::shader::Spacing::kEqual;
+    bool ccw = true, points = false;
 };
 struct GcnPsVariants {
     gpu::Vec<uint8_t> wire;           // gpu::shader::serialize() of the module
     gpu::Vec<GcnPipeShader*> list;
+    // Antialiased line quads (core/util/prim_aa.h): the FS coverage variant, a base shader, and its constant
+    // buffer; the VS outputs and the line geometry shaders made for them
+    GcnPipeShader* line_fs = nullptr;
+    uint16_t line_cb = 0u;
+    GcnPipeShader* point_fs = nullptr; // FS: the smooth point coverage variant (point_aa_fs)
+    bool outs_read = false;
+    gpu::Vec<gpu::shader::Io> outs;
+    gpu::Vec<GcnLineGs> line_gs;
 };
+
+// Operations on doubles (gpu::shader::double_bit()) the compiler emits natively
+constexpr uint32_t gcn_native_doubles(GcnGen gen) {
+    using gpu::shader::Op;
+    constexpr Op kAll[] = {Op::kDAdd, Op::kDMul, Op::kDMad, Op::kDFma, Op::kDMin, Op::kDMax, Op::kF2D, Op::kI2D,
+                           Op::kU2D, Op::kDLt, Op::kDGe, Op::kDEq, Op::kDNe, Op::kD2F, Op::kD2I, Op::kD2U};
+    constexpr Op kGfx7[] = {Op::kDFloor, Op::kDCeil, Op::kDTrunc, Op::kDRound}; // v_floor/ceil/trunc/rndne_f64
+    uint32_t n = 0;
+    for (Op o : kAll) n |= gpu::shader::double_bit(o);
+    if (gen != GcnGen::kSi)
+        for (Op o : kGfx7) n |= gpu::shader::double_bit(o);
+    return n;
+}
 
 // Implemented in gcn_cg.cc
 bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,

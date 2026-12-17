@@ -152,9 +152,11 @@ bool Front::tess_load(const Ptr& p, uint32_t rid, uint32_t type) {
     }
     auto at = [&](uint32_t s) { return tb == kNo ? tess_src(p, p.off + s) : dyn_rel(p, rsrc(tb + p.off - p.dfirst + s)); };
     if (p.comp != 0xff) {
-        set_src(rid, type, op1(Op::kMov, 1, comp(at(0), p.comp)));
+        set_src(rid, type, op1(Op::kMov, t->wide ? 2 : 1, comp_words(at(0), p.comp, t->wide)));
     } else if (p.dcomp != kNo) {
-        set_src(rid, type, sel_comp(to_temp(at(0), p.vcomps), rsrc(p.dcomp, swz_rep(p.dcomp_c)), p.vcomps));
+        Src v2[2];
+        for (uint32_t s = 0; s < (t->wide ? (p.vcomps + 1u) / 2 : 1); ++s) v2[s] = to_temp(at(s), static_cast<uint8_t>((uint32_t{p.vcomps} << t->wide) - 4 * s > 4 ? 4 : (uint32_t{p.vcomps} << t->wide) - 4 * s));
+        set_comp(rid, type, p, v2);
     } else {
         const uint32_t n = t->slots, r = val_temps(rid, type, n);
         for (uint32_t s = 0; s < n && ok(); ++s) emit(Op::kMov, rdst(r + s, slot_mask(type, s)), at(s));
@@ -178,14 +180,18 @@ bool Front::control_store(const Ptr& p, uint32_t type, uint32_t vid, uint32_t sl
         emit(Op::kMov, odst(control_reg(c), static_cast<uint8_t>(mask_n(count) << (c.comp + k))), s);
     };
     auto when = [&](uint32_t idx, uint8_t c, uint32_t value) { emit(Op::kIf, {}, op2(Op::kIEq, 1, rsrc(idx, swz_rep(c)), imm_s(value))); };
+    const uint32_t w = 1u << t->wide; // words of a component
     auto store = [&](uint32_t first) {
         for (uint32_t s = 0; s < t->slots && ok(); ++s) {
             const ControlSlot c = control_[v.base + first + s];
             const Src x = vsrc(vid, slot0 + s);
             if (p.comp != 0xff) {
-                put(c, p.comp, 1, comp(x, 0));
+                put(c, p.comp * w, w, comp_words(x, 0, t->wide));
             } else if (p.dcomp != kNo) {
-                for (uint32_t k = 0; k < p.vcomps; ++k) when(p.dcomp, p.dcomp_c, k), put(c, k, 1, comp(x, 0)), emit(Op::kEndIf);
+                for (uint32_t k = 0; k < p.vcomps; ++k) {
+                    const ControlSlot& to = control_[v.base + first + (t->wide ? k / 2 : 0)];
+                    when(p.dcomp, p.dcomp_c, k), put(to, t->wide ? k % 2 * 2 : k, w, comp_words(x, 0, t->wide)), emit(Op::kEndIf);
+                }
             } else {
                 put(c, 0, c.n, x);
             }

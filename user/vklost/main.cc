@@ -206,14 +206,13 @@ struct Dev {
     }
 };
 
-// What the server counts for this process
-void counts(uint32_t guilty, uint32_t innocent, uint32_t unknown) {
-    uint32_t id;
-    size_t bytes;
-    const uint8_t* res = vki::drm_shm(id, bytes) + sizeof(abi::DrmReq);
+// What the server counts for a device (its own gpu-srv client)
+void counts(const Dev& dev, uint32_t guilty, uint32_t innocent, uint32_t unknown) {
+    vki::Window w(dev.d->file);
+    const uint8_t* res = w.payload();
     abi::DrmReq r{};
-    r.op = static_cast<uint32_t>(abi::DrmOp::kResetStatus), r.cs_shm_id = id, r.cs_shm_off = sizeof(abi::DrmReq);
-    check(vki::drm_call(r, nullptr), "reset status");
+    r.op = static_cast<uint32_t>(abi::DrmOp::kResetStatus), r.cs_shm_id = w.id, r.cs_shm_off = sizeof(abi::DrmReq);
+    check(w.call(r, nullptr), "reset status");
     const uint32_t g = abi::rd_le32(res + 4), i = abi::rd_le32(res + 8), u = abi::rd_le32(res + 12);
     printf("%s: guilty %u, innocent %u, unknown %u, flags %x\n", who, g, i, u, abi::rd_le32(res + 16));
     check(g == guilty && i == innocent && u == unknown, "the counts");
@@ -250,8 +249,8 @@ int queued() {
     printf("%s: longest draw %lu ms, number %lu\n", who, static_cast<unsigned long>(longest), static_cast<unsigned long>(at));
     check(!wrong, "wrong samples without an error", wrong);
     printf("%s: result %d after %u draws and %lu ms\n", who, r, n, static_cast<unsigned long>(ms() - t));
-    if (others_draw && r == VK_SUCCESS) a.right("nothing was lost"), counts(0, 0, 0);
-    else want(r, VK_ERROR_DEVICE_LOST, "its work was lost"), a.lost(), counts(0, 1, 0);
+    if (others_draw && r == VK_SUCCESS) a.right("nothing was lost"), counts(a, 0, 0, 0);
+    else want(r, VK_ERROR_DEVICE_LOST, "its work was lost"), a.lost(), counts(a, 0, 1, 0);
     if (b.open()) b.right("a new device"), b.close();
     a.close();
     return end();
@@ -262,7 +261,7 @@ int without() {
     who = "without work";
     Dev a;
     if (!begin() || !a.open()) return 1;
-    a.right("before"), pause_ms(5000), a.right("after"), counts(0, 0, 0), a.close();
+    a.right("before"), pause_ms(5000), a.right("after"), counts(a, 0, 0, 0), a.close();
     return end();
 }
 
@@ -276,9 +275,9 @@ int hangs(bool alone) {
     const bool at_submit = r != VK_SUCCESS; // which waits when the host reads what the commands wrote
     if (!at_submit) r = a.wait();
     printf("%s: result %d of %s after %lu ms\n", who, r, at_submit ? "vkQueueSubmit" : "the wait", static_cast<unsigned long>(ms() - t));
-    want(r, VK_ERROR_DEVICE_LOST, "the endless draw"), a.lost(), counts(1, 0, 0);
-    if (b.open()) b.right("a new device"), b.right("again"), a.lost(), b.right("beside the lost one"), b.close();
-    a.close(), counts(1, 0, 0);
+    want(r, VK_ERROR_DEVICE_LOST, "the endless draw"), a.lost(), counts(a, 1, 0, 0);
+    if (b.open()) b.right("a new device"), counts(b, 0, 0, 0), b.right("again"), a.lost(), b.right("beside the lost one"), b.close();
+    a.close();
     return end();
 }
 
@@ -292,7 +291,7 @@ int takes_long() {
     if (r == VK_SUCCESS) r = a.wait();
     const uint64_t took = ms() - t;
     printf("%s: result %d after %lu ms\n", who, r, static_cast<unsigned long>(took));
-    want(r, VK_ERROR_DEVICE_LOST, "the long draw"), check(took >= 9500 && took < 12000, "the time limit", long(took)), counts(1, 0, 0);
+    want(r, VK_ERROR_DEVICE_LOST, "the long draw"), check(took >= 9500 && took < 12000, "the time limit", long(took)), counts(a, 1, 0, 0);
     if (b.open()) b.right("a new device"), b.close();
     a.close();
     return end();
@@ -309,7 +308,7 @@ int refused() {
         close(done[1]), (void)read(done[0], &c, 1);
         Dev a;
         if (!begin() || !a.open()) exit(1);
-        a.right("after the refusal"), counts(0, 0, 0), a.close(), exit(end());
+        a.right("after the refusal"), counts(a, 0, 0, 0), a.close(), exit(end());
     }
     who = "refused";
     if (!begin()) return 1;
@@ -318,7 +317,7 @@ int refused() {
         if (!a.open()) return 1;
         VkResult r = a.draw(1, 1, false);
         if (r == VK_SUCCESS) r = a.wait();
-        want(r, VK_ERROR_DEVICE_LOST, "the endless draw"), counts(i, 0, 0), a.close();
+        want(r, VK_ERROR_DEVICE_LOST, "the endless draw"), counts(a, 1, 0, 0), a.close();
     }
     const float prio = 1;
     VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, 0, 1, &prio};

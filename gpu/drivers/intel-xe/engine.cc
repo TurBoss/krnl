@@ -180,7 +180,7 @@ bool submit(Engine& e) {
         csb_process(e);
         return !e.pending || d.sys.stopping();
     }, kHangLookUs)) {
-        if (!hung(e, e.seqno + 1)) continue; // this one, not yet submitted
+        if (!hung(e, e.seqno)) continue; // this request, not yet submitted
         d.log(e.name, ~0ull, ": ELSQ load not promoted");
         engine_dump(e);
         return engine_reset(e); // this request is lost with the others

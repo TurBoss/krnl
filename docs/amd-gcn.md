@@ -10,6 +10,25 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
 - **Component-wise ALU destinations:** each component is written in place unless a component
   evaluated after it reads the same register. Components are evaluated after the other components
   that read their register. Only cycles (swaps, rotations) go through a temp, one per cycle.
+- **VoteAny** (kPipeFeat2GroupVote): v_cmp of the operand, ANDed with EXEC, then each half of the mask
+  compared against 0 by v_cmp and the two ORed, so every lane gets the same bool without SCC.
+- **Helper input** (kPipeFeat2HelperInput): true in the lanes s_wqm adds to the starting pixels and
+  in those the stipple drops (not in r_live at the start of the fragment shader).
+- **Doubles** (kPipeFeat2Doubles, kPipeFeat2DoubleFma): each double of a source is copied into a VGPR
+  pair. Neg and abs become VOP3 modifiers, and results are written back word by word.
+  - Native: v_add/mul/fma/min/max_f64, the f64 compares, and the conversions to and from f32, i32
+    and u32. On GFX7+ also v_floor/ceil/trunc/rndne_f64.
+  - DMad and DFma both use v_fma_f64. It rounds once: Sea Islands ISA (Feb 2013) section 12.10 says "A
+    single round is performed on the sum - the product of src0 and src1 is not truncated or rounded".
+    The Kabini confirmed it bit for bit (tmp/hw-am/f64p, 2026-12-17).
+  - gcn_native_doubles() lists the native set. lower_doubles() replaces the other ops before
+    compiling: DDiv, DRcp, DSqrt and DRsq (v_rcp/v_rsq/v_sqrt_f64 are approximations), DFract
+    (v_fract_f64 stops below 1.0), DSign, and the rounding ops on GFX6.
+  - FLOAT_MODE keeps f64 denormals. Sat is the VOP3 clamp alone. Section 6.2.1 of the same manual
+    says the clamp range is [-1.0, +1.0], but the Kabini clamps f64 results to [0, 1] and returns +0
+    for -0 and NaN (DX10_CLAMP).
+  - VALU ops on doubles read and write their pairs whole for liveness. Pairs never spill; the
+    single registers around them do.
 
 ## Compute
 
@@ -39,7 +58,8 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
     are allowed. buffer_load/store_format_xyzw and buffer_atomic_* use the byte offset
     (x << shift) + y * pitch + z * slice.
   - EXEC is limited to lanes whose coordinates are inside the level; loads of other lanes return 0.
-    Atomics only work on R32 integer texels.
+    Atomics only work on R32 integer texels; R32 float ones take exchanges (kPipeFeat2FloatExchange,
+    image/buffer_atomic_swap moving the bits as radeonsi's float imageAtomicExchange).
   - Linear textures are addressed as gpu::sw does. The driver's colour chains are addressed through
     gcn_tex_level, and buffer images directly.
   - The texture unit's linear modes need a 256-byte base and are not used for single-level tight
@@ -57,15 +77,39 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
   - ANISO_OVERRIDE on GFX8.
   PipeCaps::max_aniso is 16.
 - **Texture units:** 16 per stage (kGcnTexUnits, the Vulkan minimum). The texture table holds a T#
-  and an S# per unit, then the scratch V#, the stipple V#, the storage buffer V#s and the stipple
-  rows. Every V# stays below the 256-dword SMRD offset limit of SI and CIK.
+  and an S# per unit, then the scratch V#, the stipple V#, the addresses of the stage's storage
+  buffer and image tables, and the stipple rows. Every V# stays below the 256-dword SMRD offset
+  limit of SI and CIK.
 - **Vertex textures (kPipeFeatVsTexture):** the VS texture table is at s[4:5]. The VS samples at
   LOD 0 (IMAGE_SAMPLE_LZ); max_vs_units is kPipeMaxUnits.
 - **Colour targets:** up to 8 (CB_COLOR0..7). SPI_SHADER_COL_FORMAT and CB_SHADER_MASK give
   4 bits per target.
-- **Graphics storage buffers:** VS, GS and FS load from up to 8 read-only storage buffers
-  (max_gfx_storage_bufs). Their V#s are in the stage's texture table. Loads work as in compute;
-  stores and atomics are not compiled. max_storage_range is 2 GiB (32-bit offsets).
+- **Graphics storage buffers and images:** VS, GS and FS use up to 16 storage buffers
+  (max_gfx_storage_bufs, so GL places atomic counter buffers behind 8 blocks) and 16 images
+  (max_gfx_images), with loads, stores, atomics and MemBar as in compute
+  (kPipeFeat2FragmentStores, kPipeFeat2VertexStores). Both are descriptor lists as radeonsi's:
+  the storage buffer table (a V# per binding up to the highest used) and the image table
+  (GcnImgEntry per image, as compute's) are at the addresses the texture table holds after the
+  stipple V#. max_storage_range is 2 GiB (32-bit offsets).
+  - Fragment shaders store and do atomics only for live pixels: EXEC is narrowed to the exact
+    mask without the helper lanes of s_wqm, as in ACO's exact mode.
+  - DB_SHADER_CONTROL follows radeonsi's si_shader_ps table. Module::early_depth sets
+    DEPTH_BEFORE_SHADER and EARLY_Z_THEN_LATE_Z, plus EXEC_ON_NOOP when the shader writes memory.
+    A shader that writes memory without early tests gets LATE_Z and EXEC_ON_HIER_FAIL. All other
+    shaders get EARLY_Z_THEN_LATE_Z.
+  - A draw whose shaders declare stores (State::gfx_stores) ends with VS_PARTIAL_FLUSH,
+    PS_PARTIAL_FLUSH and the L1/L2 sync of dispatches, so later commands see the data.
+  - Debug setting gfx_stores 0 drops the two feature bits and max_gfx_images from the caps.
+    Contexts read the caps when they are created, so set it before clients start.
+- **Debug setting msaa 0:** caps offer sample count 1 only, with neither kPipeFeatTexMs nor sample
+  shading, and format caps drop kFmtCapMultisample. GL and Vulkan then offer no multisampled
+  visuals, renderbuffers or textures. Like gfx_stores, set it before clients start.
+- **Border colours:** S# BORDER_COLOR_TYPE TRANS_BLACK, OPAQUE_BLACK or OPAQUE_WHITE when the
+  colour is one of those (or no wrap mode uses it), else REGISTER with BORDER_COLOR_PTR into the
+  border table, as radeonsi does. The table has one entry per distinct colour and lives in video
+  memory from vram_take. It doubles from 64 entries up to the hardware's 4096; old entries are
+  copied and the old table is freed after an idle wait. Draws set TA_BC_BASE_ADDR(_HI) and
+  dispatches TA_CS_BC_BASE_ADDR.
 - **Rectangles:** 2D T#s sampled with MIMG UNRM. Unnormalized samplers set FORCE_UNNORMALIZED in
   the S#.
 - **Formats:** R, RG and RGBA with 8-, 16- and 32-bit UNORM / SNORM / UINT / SINT / FLOAT
@@ -142,13 +186,16 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
 - **Blits:** all sampled formats draw.
   - pipe_blit_region takes the single-sampled blits that pipe_blit's rectangles cannot express:
     - Scaled colour blits cut by the clip or the surface edges draw once over the clipped pixels,
-      with the source coordinates of blit_span at their ends.
+      with the source coordinates of blit_span at their ends. So do unscaled ones whose source
+      rectangle leaves the source (gpu-srv's exact rectangles need every source texel).
     - Depth/stencil between depth formats, or of one aspect, into the DB layout (GL's copies into
       depth textures) take the depth pass and the stencil bit passes of the multisampled copies.
   - Integer words pass through raw into integer targets. Integer and non-integer formats do not mix
     ("blit between integer and other formats").
   - sRGB decodes in the T# and encodes in the CB. Unscaled copies within one sRGB format use UNORM
     views on both sides, so the words are kept.
+  - Unscaled copies of a format the CB does not write (RGB9E5) draw its bits as the uint format of
+    its element size, like radeonsi's resource copies.
   - Linear targets need a pitch of a multiple of max(8, 64 / bpe) pixels for the CB (AddrLib's
     linear alignment). Other pitches, such as GL's readback rows 3 texels wide, draw into staging
     rows in the vertex pool, and CP DMA then copies those rows to the destination.
@@ -230,6 +277,19 @@ counts as a vec4 of the GSVS stride), 32 inputs and 32 outputs.
   - The copy shader is a VS reading input i component c at v0 * 4 + (i * 4 + c) * max_vertices * 64
     from the GSVS ring in its own vertex table. It is built from the GS outputs only (GcnGsInfo) and
     carries the stream output: its variants come from that list, not from a serialized module.
+- **Vertex streams** (max_vertex_streams 4, as radeonsi si_shader_gs and ac_nir_create_gs_copy_shader):
+  - Every stream the GS emits to holds all outputs. A GS lane's region of a stream is
+    components * max_vertices dwords, and the streams follow one another (RING_OFFSET_n, GSVS_RING_ITEMSIZE
+    the sum, GS_VERT_ITEMSIZE_n components of each stream used).
+  - The GS table holds one GSVS V# per stream, at the stream's region of a wave. EMIT and CUT of stream n
+    carry n in message bits 8-9, each stream with its own vertex count.
+  - The copy shader takes the stream of its wave from streamout config bits 24-25 when it writes stream
+    output. VGPR0 already points into that stream's region. Buffers of other streams store nothing, and
+    waves of streams above 0 end without exports.
+  - VGT_STRMOUT_CONFIG enables all four streams with RAST_STREAM 0, and VGT_STRMOUT_BUFFER_CONFIG the
+    buffers of each stream. Primitive queries of stream n sample SAMPLE_STREAMOUTSTATS1..3.
+  - A vertex shader that writes no position (in front of a GS that makes its own vertices) exports
+    (0, 0, 0, 1).
 - **VGT state:** GS_MODE SCENARIO_G with CUT_MODE by max_vertices and ES/GS_WRITE_OPTIMIZE;
   GS_PER_ES 128, ES_PER_GS 64, GS_PER_VS 2; ESGS_RING_ITEMSIZE slots * 4, GSVS_RING_ITEMSIZE and
   RING_OFFSET_1..3 components * max_vertices, GS_VERT_ITEMSIZE components, GS_MAX_VERT_OUT,
@@ -240,9 +300,18 @@ counts as a vec4 of the GSVS stride), 32 inputs and 32 outputs.
   256 per SE, at most 64 MiB per SE. Growing waits for the GPU; the next GS draw sends
   VS_PARTIAL_FLUSH, VGT_FLUSH and VGT_ESGS/GSVS_RING_SIZE (config on SI, uconfig later). Video memory
   pressure gives them back after the scratch ring.
-- **Position exports** come packed: POS0, the misc vector (point size x, layer z) with
-  VS_OUT_MISC_VEC_ENA and _SIDE_BUS_ENA, then clip distances with VS_OUT_CCDIST0/1_VEC_ENA.
+- **Edge flags:** polygons drawn as lines or points, without a GS or tessellation, take a VS variant.
+  It reads the vertex's byte through an R8 UINT V# at kGcnVtxEdgeOff (stride from the state), so
+  vertices past the buffer read 0. It exports min(byte, 1) in the misc vector's y and sets
+  USE_VTX_EDGE_FLAG (radeonsi).
+- **Position exports** come packed: POS0, the misc vector (point size x, edge flag y, layer z) with
+  VS_OUT_MISC_VEC_ENA and _SIDE_BUS_ENA, then the 8 distances with VS_OUT_CCDIST0/1_VEC_ENA.
   USE_VTX_RENDER_TARGET_INDX is set for layered targets only.
+- **Clip and cull distances** (kPipeFeat2CullDistance): clip distance k sits in distance slot k,
+  CLIP_DIST_ENA from the enabled planes. Cull distances are packed behind the written clip
+  components (radeonsi's culldist_mask << num_clipdist), with CULL_DIST_ENA for each slot. Both
+  also go out as parameters after the others while parameters are left, for fragment shaders that
+  read them.
 - **Layered targets:** the CB and DB take the layers from the base at the first one, CB_COLOR_VIEW and
   DB_DEPTH_VIEW SLICE_MAX the last, the slice stride from SLICE_TILE_MAX. Chain levels (cube faces, array
   layers, 3D slices) store their layers at that stride; linear surfaces must have it as layer stride
@@ -254,6 +323,53 @@ counts as a vec4 of the GSVS stride), 32 inputs and 32 outputs.
   polygons is not checked on hardware yet.
 - **Refused by name:** "geometry output size" (a GS lane's vertices reach 16 KiB), "geometry input
   primitive", "geometry rings".
+
+## Tessellation
+
+The GFX6-8 tessellation pipeline as radeonsi runs it (si_shader_tess, ac_nir_lower_tess_io_to_mem,
+ac_compute_num_tess_patches), with kPipeFeat2Tessellation: 32 patch vertices, level 64, 32 vec4s per
+vertex, 30 per patch besides the levels, 1024 in all. The `tess` switch (`echo set tess 0 > /dev/fb0/ctl`)
+takes the feature away from contexts created afterwards and refuses the draws. Untested on GCN hardware;
+the Kabini boot script keeps it at 0.
+- **Stages:** VGT_SHADER_STAGES_EN = LS_EN, HS_EN, DYNAMIC_HS and VS_EN DS, or ES_EN DS in front of a GS.
+  - The vertex shader runs as LS: a variant keyed by the control shader's per-vertex inputs
+    (GcnSoKey::ls) stores them to LDS at RelAutoIndex (v1) * stride + slot * 16, stride slots * 16 + 4.
+    The instance id moves to v2 (VGPR_COMP_CNT 2).
+  - The control shader runs as HS, a variant keyed by the evaluation shader's inputs and domain
+    (GcnSoKey::tes_vtx, tes_patch). v0 is the patch id, v1 the patch in the workgroup (bits 0-7) and the
+    invocation (bits 8-12). Its 12 user SGPRs: the ring table (offchip V#, TF V#), constants, textures,
+    then the layout (input patch bytes, LDS output base, offchip attribute stride, patch base and stride,
+    input vertices); then the offchip and TF offsets. Outputs it reads back and all patch outputs are
+    also written to LDS after the inputs of all patches.
+  - At its end, after a barrier, each invocation stores its vertex's outputs the TES reads to the offchip
+    ring at slot * attribute stride + (patch * vertices + vertex) * 16. Invocation 0 stores the patch
+    outputs from LDS at patch base + slot * patch stride + patch * 16, the dynamic control word
+    0x80000000 (patch 0) and the factors at 4 + patch * factors * 4 of the TF ring: outer, then inner,
+    isolines with the two outer levels swapped.
+  - The evaluation shader runs in the VS (or ES) stage with u, v, the patch in the workgroup and the
+    patch id in v0-v3 (VGPR_COMP_CNT 3 with the patch id), 10 user SGPRs (its table with the offchip V#,
+    constants, textures, attribute stride, patch base, patch stride, output vertices) and the offchip
+    offset (OC_LDS_EN) after the stream output SGPRs, or before an unused one and the es2gs offset.
+- **Workgroups:** patches per HS workgroup 192 / max(input, output vertices), at most 127, at most 16
+  on multi-SE parts without distributed tessellation, within the 32 KiB LDS and a workgroup's offchip
+  buffer (each attribute aligned to 256), without a partly filled last wave; GFX6 one wave.
+  VGT_LS_HS_CONFIG has them with the vertex counts, SET_CONTEXT_REG INDEX 2 from GFX7 on. LDS_SIZE of
+  RSRC2_LS (512 byte granules, 256 on GFX6) is written twice on GFX7 but Hawaii. IA_MULTI_VGT_PARAM
+  PRIMGROUP_SIZE is patches - 1, with SWITCH_ON_EOI and PARTIAL_ES_WAVE_ON for patch ids and
+  PARTIAL_VS_WAVE_ON where radeonsi has it.
+- **VGT_TF_PARAM:** the domain type, partitioning, topology (GL's counter-clockwise triangles as
+  OUTPUT_TRIANGLE_CW, points in point mode), DISTRIBUTION_MODE on GFX8 parts of two or more SEs
+  (DONUTS on Tonga, TRAPEZOIDS later). VGT_HOS_MAX_TESS_LEVEL 64, MIN 0.
+- **Rings:** from vram_take, the offchip ring for 4 workgroups per CU (127 per SE from GFX7 but
+  Carrizo and Stoney, 63 on GFX6) of 8K dwords (4K on Hawaii, with OFFCHIP_GRANULARITY), the TF ring
+  3 KiB per CU behind it. The next tessellated draw sends VS_PARTIAL_FLUSH, VGT_FLUSH,
+  VGT_TF_RING_SIZE, VGT_HS_OFFCHIP_PARAM (OFFCHIP_BUFFERING minus 1 on GFX8) and VGT_TF_MEMORY_BASE.
+  Video memory pressure gives them back after the GS rings.
+- **Refused by name:** "tessellation switched off", "tessellation shaders", "tessellation of" (other
+  primitives than patches), "patches without tessellation", "tessellation layout" (patch vertices),
+  "tessellation rings".
+- The host test runs LS, HS and TES end to end on the GFX8 emulator for each domain and spacing with
+  the driver's layout and compares the domain points of the stored factors with the sw tessellator.
 
 ## System memory BOs (GART)
 
@@ -389,6 +505,11 @@ verified.
   {storage needed, written} with bit 63 set at begin and 16 bytes further at end. Draws with
   State::count_prims and no stream output enable STREAMOUT_0_EN without buffers, as radeonsi does
   for generated queries.
+- **Pipeline statistics** (kPipeFeat2PipelineStats): PIPELINESTAT_START, then SAMPLE_PIPELINESTAT
+  (EVENT_INDEX 2) writes the 11 64-bit counters at begin and 88 bytes further at end. The hardware
+  order is PS invocations, clipper primitives out and in, VS, GS invocations, GS primitives, IA
+  primitives and vertices, HS, DS and CS invocations (radeonsi). The counters keep running. The
+  driver's own blit and clear draws count too, which Vulkan allows for clears.
 - **Slots:** come from 4 KiB pages of vram_take.
   - Slots of destroyed queries return once their fence passes.
   - hw_vram_reclaim gives back the pages once no slot is in use.
@@ -453,10 +574,12 @@ verified.
   tracked work are none). ctl cpu_waits=<untracked>,<written>,<fence>,<none>: then the idles after other work by the
   first operation after the last tracked one (gcn_op letter). dma_clear 1 clears whole RGBA8 targets and depth planes by CP DMA; by default
   clears draw rectangles as radeonsi's (CP DMA fills stalled the CP and the 32 KiB ring in the Quake profile).
+  2D copies (blit_2d, the present copies) of at least 16384 pixels between distinct 256-byte aligned surfaces at a
+  pitch the CB takes draw (blit draw, then the render caches flushed); blit_draw 0 keeps all of them on CP DMA.
   With ring_write 1 (the default) writes go in ring order as radeonsi's buffer uploads: the shaders of earlier draws drained, then
   WRITE_DATA with the bytes inline up to 1 KiB, else staged in the vertex pool and copied by CP DMA (the pool waits for
   idle only when it wraps). Quake spent ~80% of gpu-srv's time in the idle wait of every buffer write before. novsync 1 makes every flip immediate (Quake timedemo: 45.3 fps, 30.8 with vsync).
-  ctl also shows the settings (upload_gpu= ring_write= tex_2d= fast_clear= hiz=), mc= (MC_VM_FB_LOCATION, AGP_TOP/BOT/BASE, system aperture low/high/default) and vga=
+  ctl also shows the settings (upload_gpu= ring_write= tex_2d= fast_clear= hiz= dma_clear= blit_draw= gfx_stores= msaa=), mc= (MC_VM_FB_LOCATION, AGP_TOP/BOT/BASE, system aperture low/high/default) and vga=
   (VGA_RENDER_CONTROL, VGA_HDP_CONTROL, VGA_MEMORY_BASE_ADDRESS and _HIGH, D1..D6VGA_CONTROL). Init turns the legacy
   VGA render engine and its memory access off as amdgpu does; left on, it redraws its text buffer into VRAM on a timer.
 
@@ -470,6 +593,9 @@ verified.
   - Per-vertex sizes are used only with kPipeRsProgPointSize (USE_VTX_POINT_SIZE), clamped to
     [1, 2048] by PA_SU_POINT_MINMAX.
   - Without per-vertex sizes, MINMAX forces the state's size.
+- **Polygon offset:** POLY_OFFSET_FRONT_ENABLE and BACK_ENABLE are set per face. A face is offset
+  when the offset of the mode it is drawn in (fill, line or point) is enabled. PARA_ENABLE stays
+  off, so line and point primitives are not offset, as GL requires.
 - **Line stipple:** PA_SC_LINE_STIPPLE, reset per line of a list and per packet of strips and
   loops. It needs SWITCH_ON_EOP (and WD_SWITCH_ON_EOP from CIK) in IA_MULTI_VGT_PARAM.
 - **Point sprites:** kPointCoord inputs are PT_SPRITE_TEX parameters. SPI_INTERP_CONTROL_0
@@ -492,9 +618,34 @@ verified.
 - **Exec mask:** the fragment shader saves the starting pixels as the live mask before
   s_wqm adds the helper lanes, and restores it before the exports, as LLVM and ACO do: helper
   lanes never export with VM set.
+- **Smooth lines** (core/util/prim_aa.h, shared with nv-tesla): the rasterizer's smooth lines do not
+  cover pixels as GL says. Line lists, strips and loops get a line geometry shader per VS (keyed by
+  flat outputs and provoking vertex) that makes a quad per segment, and the FS coverage variant
+  (line_aa_fs). line_aa_params() goes into GS buffer 0 and the variant's buffer. For the quads,
+  hardware stipple, culling, offset and two-sided colour are off. A GS was chosen over a VS-only
+  expansion (stream output, then 4 or 6 vertices per segment read back from the buffer). Emulator
+  wave steps per 64 segments with 3 VS outputs, measured for the GS path: about 760 (ES 2 x 36,
+  GS 570, copy 4 x 30). For the VS-only path, estimated from the measured parts (segment setup
+  about 160 steps, one corner about 100): about 1080 with quads and 1590 with triangles, because
+  every vertex repeats the setup. The VS-only path also needs a second pass, a buffer sized by
+  the draw, and a vertex count the CPU knows.
+- **Smooth points:** point sprites with the FS variant point_aa_fs. It weights alpha by
+  clamp(size / 2 - distance, 0, 1), with the size taken from the PointCoord derivative. This covers
+  point lists, and polygons drawn as points on both sides.
+- With multisampling, smoothing is ignored (GL 4.6 sections 14.4.3, 14.5.4).
+- **Depth bounds** (kPipeFeat2DepthBounds): DB_DEPTH_CONTROL DEPTH_BOUNDS_ENABLE with
+  DB_DEPTH_BOUNDS_MIN/MAX. On its own it enables the DB; without a depth target, samples pass.
+- **Viewport arrays** (kPipeFeat2MultiViewport): a VS or GS copy shader that writes the viewport index
+  exports it in w of the misc position vector, read with USE_VTX_VIEWPORT_INDX. Every index in use
+  gets its own PA_CL_VPORT transform, PA_SC_VPORT_ZMIN/ZMAX and PA_SC_VPORT_SCISSOR. The screen,
+  window and generic scissors then cover the target. Without the output, only viewport 0 is set.
 - **Refused, named:**
-  - "smooth points";
-  - "smooth lines".
+  - "smooth points" (polygons with one face filled and the other drawn as points);
+  - "smooth lines" (polygons drawn as lines);
+  - "stippled smooth line strips" (the stipple runs on across segments);
+  - "smooth lines after a geometry or tessellation shader", "smooth points after a geometry or
+    tessellation shader";
+  - "smooth lines with stream output", "smooth lines in several viewports".
 
 ## Render targets and colour exports
 
@@ -505,6 +656,13 @@ verified.
 - **CB_COLOR_INFO:**
   - BLEND_CLAMP for normalized formats; BLEND_BYPASS (and no blending) for integer formats.
   - ROUND_MODE truncates everything except normalized formats.
+- **Logic ops:** CB_COLOR_CONTROL ROP3 is the GL op's truth table, radeonsi's func | func << 4. It
+  acts on UNORM and integer targets and turns their blending off. Float, SNORM and sRGB targets
+  ignore it (GL), and the draw keeps ROP3 COPY. Draws with targets of both kinds are refused, since
+  ROP3 holds for all targets.
+- **Exports:** an export reads its VGPRs after it issues. Writes to them wait for expcnt(0) first,
+  as do labels and branches while exports are outstanding; the same applies to the data VGPRs of
+  SI buffer stores.
 - **Export formats:** each target's SPI_SHADER_COL_FORMAT is chosen to carry all the components the
   CB stores and blends, including alpha (the blend-with-alpha choice of ac_choose_spi_color_formats):
   - FP16_ABGR, or UINT16 / SINT16_ABGR, for components of up to 16 bits;

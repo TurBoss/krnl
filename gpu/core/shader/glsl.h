@@ -83,7 +83,9 @@ struct Options {
     uint32_t max_viewports = 0; // GL_ARB_viewport_array, GL_ARB_fragment_layer_viewport
     bool vertex_layer = false;  // GL_AMD_vertex_shader_layer, GL_AMD_vertex_shader_viewport_index
     uint32_t max_version = 120; // highest desktop #version accepted; 130 needs integer shader support, 140 buffer textures, 150 geometry
-                                // shaders, 330 the other OpenGL 3.3 features
+                                // shaders, 330 the other OpenGL 3.3 features; 400 to 460 take those of their OpenGL version
+    uint32_t max_es = 100; // highest GLSL ES #version accepted: 300 of GL_ARB_ES3_compatibility, 310 of GL_ARB_ES3_1_compatibility
+    uint32_t max_samples = 4; // gl_MaxSamples
     bool compat = true; // GL_ARB_compatibility: the fixed-function built-ins of GLSL 1.30 stay in later versions
     uint32_t max_uniform_vec4s = 4096; // per stage constant buffer
     uint32_t max_uniform_locations = 65536; // GL_ARB_explicit_uniform_location
@@ -102,6 +104,12 @@ struct Options {
     uint32_t max_patch_vertices = 32, max_tess_level = 64, max_patch_vec4s = 30, max_control_vec4s = 1024;
     uint32_t max_control_texture_units = 16, max_eval_texture_units = 16;
     bool gpu_shader5 = false; // GL_ARB_gpu_shader5
+    bool derivative_control = false; // GL_ARB_derivative_control
+    bool fp64 = false, vertex_attrib_64bit = false; // GL_ARB_gpu_shader_fp64, GL_ARB_vertex_attrib_64bit
+    bool double_fma = false; // the driver has Op::kDFma
+    bool shader_precision = false; // GL_ARB_shader_precision (no language changes)
+    bool es_derivatives = true; // GL_OES_standard_derivatives in GLSL ES 1.00 (the context advertises it)
+    bool group_vote = false;  // the driver has Op::kVoteAny, else the groups of GL_ARB_shader_group_vote have one invocation
     uint32_t max_geometry_invocations = 32, max_vertex_streams = 4;
     uint32_t max_subroutines = 256, max_subroutine_locations = 1024; // GL_ARB_shader_subroutine, per stage
     bool tex_offsets = false; // the driver takes constant texel offsets in ir::Inst::offset (else coordinate shifts)
@@ -118,8 +126,13 @@ struct Options {
     uint32_t max_compute_texture_units = 0;
 };
 
-// Per-stage uniform components (gl_MaxVertexUniformComponents): the stage's whole buffer
-inline uint32_t stage_uniform_components(const Options& o) { return o.max_uniform_vec4s * 4; }
+// Per-stage uniform components (gl_MaxVertexUniformComponents). An element of an array takes a vec4 of the buffer, but
+// counts with its own components, one for a scalar (GL 4.6 section 7.6).
+inline uint32_t stage_uniform_components(const Options& o) {
+    constexpr uint32_t kRequired = 1024; // by OpenGL, also where scalar arrays of that size do not fit
+    const uint32_t n = o.max_uniform_vec4s;
+    return n >= kRequired ? n : n * 4 < kRequired ? n * 4 : kRequired;
+}
 
 // Uniform blocks of a program (GL_MAX_COMBINED_UNIFORM_BLOCKS): those of every stage
 inline uint32_t combined_blocks(const Options& o) { return o.max_stage_blocks * ((o.max_version >= 150 ? 3u : 2u) + (o.tessellation ? 2u : 0u)); }
@@ -147,7 +160,13 @@ enum class GlType : uint32_t {
     kSampler2DMSArray = 0x910B, kISampler2DMSArray = 0x910C, kUSampler2DMSArray = 0x910D,
     kImage1D = 0x904C, kUImage2DMSArray = 0x906C, // first and last of the 33 image types
     kAtomicCounter = 0x92DB,
+    kDouble = 0x140A, kDVec2 = 0x8FFC, kDVec3 = 0x8FFD, kDVec4 = 0x8FFE,
+    kDMat2 = 0x8F46, kDMat3 = 0x8F47, kDMat4 = 0x8F48, kDMat2x3 = 0x8F49, kDMat2x4 = 0x8F4A,
+    kDMat3x2 = 0x8F4B, kDMat3x4 = 0x8F4C, kDMat4x2 = 0x8F4D, kDMat4x3 = 0x8F4E,
 };
+constexpr bool is_double(GlType t) {
+    return t == GlType::kDouble || (t >= GlType::kDVec2 && t <= GlType::kDVec4) || (t >= GlType::kDMat2 && t <= GlType::kDMat4x3);
+}
 bool image_format(uint32_t gl_enum); // format layout qualifiers exist for (GL 4.2 table 8.26)
 constexpr bool is_image(GlType t) { return t >= GlType::kImage1D && t <= GlType::kUImage2DMSArray; }
 
@@ -185,14 +204,18 @@ constexpr uint32_t kShDiscard = 1u << 0, kShFragDepth = 1u << 1, kShFragColor = 
                    kShEarlyTests = 1u << 10,  // layout(early_fragment_tests) in
                    kShBufLength = 1u << 11, kShImageSize = 1u << 12, // length() of runtime-sized arrays, imageSize()
                    kShNoSize = 1u << 13, // a storage block array that is not the last member has no size
-                   kShStreams = 1u << 14, kShBadStream = 1u << 15; // emits to a vertex stream other than 0, beyond the limit
+                   kShStreams = 1u << 14, kShBadStream = 1u << 15, // emits to a vertex stream other than 0, beyond the limit
+                   kShPrecise = 1u << 16, // declares a precise variable, member or parameter
+                   kShTexSamples = 1u << 17; // textureSamples()
 
 // A compiled shader: log plus the checked AST link() consumes. Move-only.
 struct Shader {
     Stage stage = Stage::kVertex;
     bool ok = false;
+    bool no_memory = false; // nothing else is valid then
     bool es = false;
     uint16_t version = 110;
+    uint16_t es3 = 0; // 300 or 310: GLSL ES 3, based on desktop GLSL version with es false
     uint32_t flags = 0;
     Options opt;
     Vec<char> log; // NUL-terminated "0:LINE(COL): error: ..." lines
@@ -216,6 +239,7 @@ struct Shader {
     bool gs_has_in = false, gs_has_out = false;
     GsPrim gs_in = GsPrim::kPoints, gs_out = GsPrim::kPoints;
     uint32_t gs_max_vertices = kNoSlot, gs_invocations = kNoSlot;
+    uint16_t blend_support = 0; // GLSL ES 3.20 layout(blend_support_*) out: bit per equation, MULTIPLY to HSL_LUMINOSITY
     // Layout qualifiers of the tessellation stages; tess_set: kTess* declared by an evaluation shader
     uint32_t patch_vertices = kNoSlot;
     uint8_t tess_set = 0;
@@ -254,9 +278,11 @@ struct Uniform {
     uint32_t array = 1;        // active element count (1 for non-arrays)
     bool is_array = false;
     // First word in each stage's constant buffer, kNoSlot if the stage does not use it and for samplers;
-    // element k, column c, row r at offset[stage] + (k * cols + c) * 4 + r
+    // element k, column c, word r at offset[stage] + (k * cols + c) * col_slots() * 4 + r
     StageWords offset;
-    uint8_t cols = 1, rows = 1; // matrix columns (slots per element) and components per slot
+    uint8_t cols = 1, rows = 1; // matrix columns and components of one
+    uint32_t words() const { return is_double(type) ? 2u * rows : rows; } // of a column
+    uint32_t col_slots() const { return (words() + 3) / 4; }
     uint32_t sampler = kNoSlot; // first sampler index (element k uses sampler + k)
     uint32_t location = kNoSlot; // first index into Program::locations, none for built-ins and block members
     bool builtin = false;       // gl_* state, filled by libGL from fixed-function state
@@ -333,6 +359,11 @@ struct Attribute {
     bool is_array = false;
 };
 
+// A dvec3 or dvec4 attribute has one location and two inputs: the third and fourth double come in input instead
+struct AttribHalf {
+    uint8_t location = 0, input = 0; // Sem::kGeneric indices
+};
+
 // User-defined fragment output; element k of an array is draw buffer location + k
 struct FragOutput {
     uint32_t name = 0;
@@ -406,6 +437,7 @@ constexpr uint32_t kPrgPointSize = 1u << 0, kPrgClipVertex = 1u << 1, kPrgDiscar
 
 struct Program {
     bool ok = false;
+    bool no_memory = false; // nothing else is valid then
     bool compute = false;        // vs is a compute shader, the program's only stage with the index 0 of per-stage arrays
     Module vs, fs, gs, tc, te;   // validated IR
     bool has_gs = false, has_tc = false, has_te = false;
@@ -424,6 +456,7 @@ struct Program {
     Vec<SamplerUnit> samplers;   // indexed by sampler index
     Vec<ImageUnit> images;       // indexed by image index
     Vec<Attribute> attribs;
+    Vec<AttribHalf> attrib_halves;
     Vec<FragOutput> frag_outputs;
     Vec<Captured> captured;
     Vec<CaptureDecl> capture_decls; // ascending offsets per buffer
@@ -434,8 +467,9 @@ struct Program {
     StageWords spare; // word of a component no uniform uses, per stage (kNoSlot: none)
     // First of the vec4 slots libGL fills with (LOD bias, min, max, 0), one per sampler of the stage's IR
     StageWords sampler_lod;
-    // The same for a word per storage buffer with the bytes bound, and a vec4 per image with the result of imageSize()
-    StageWords sbuf_size, image_size;
+    // The same for a word per storage buffer with the bytes bound, a vec4 per image with the results of
+    // imageSize() and imageSamples(), and a word per sampler with the samples of its texture
+    StageWords sbuf_size, image_size, tex_samples;
     uint32_t varying_vec4s = 0;  // user varying slots
     uint32_t color_outputs = 0;  // bit n: FS writes color output n
     uint32_t int_outputs = 0;    // bit n: color output n holds signed or unsigned integers
@@ -468,9 +502,10 @@ bool link_compute(const Shader& cs, Program& out, bool separable = false);
 // program follow each other in stage order and keep their places in the stages' constant buffers.
 bool join(const Program* const (&src)[kLinkStages], Program& out);
 
-// Writes a linked program for load(), which refuses it under another key or from another build
+// Writes a linked program for load(), which refuses it under another key or from another build. Equal programs give equal
+// binaries. The bytes may come from anywhere: load() refuses values outside of the limits in opt and of the program itself.
 bool save(const Program& p, uint32_t key, Vec<uint8_t>& out);
-bool load(const uint8_t* data, size_t n, uint32_t key, Program& p);
+bool load(const uint8_t* data, size_t n, uint32_t key, const Options& opt, Program& p);
 
 // Resolves a glGetUniformLocation name ("a", "a[3]", "s[1].m", "arr[0]") to a uniform entry and
 // array element; returns false if not active.

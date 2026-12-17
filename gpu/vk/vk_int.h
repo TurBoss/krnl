@@ -58,8 +58,55 @@ inline uint32_t storage_range(const abi::PipeCaps& c) {
 }
 bool drm_open(Conn& c);                                       // connects and fills c; refcounted
 void drm_close();
-bool drm_call(const abi::DrmReq& req, abi::DrmResp* resp);    // true when resp.status == 0
-uint8_t* drm_shm(uint32_t& shm_id, size_t& bytes);            // window shared with gpu-srv; first 64 bytes for requests
+// Sleeping lock word: 0 free, 1 held, 2 held and waited for, the usr::Mutex protocol; the transport sleeps and wakes
+// (on krnl through usr::heap_ring(), in host tests without krnl futexes)
+void lock_wait(volatile uint32_t* w, uint32_t v); // returns after a wake or when *w != v, or for no reason
+void lock_wake(volatile uint32_t* w);
+struct Lock {
+    volatile uint32_t w = 0;
+    void lock() {
+        uint32_t e = 0;
+        if (__atomic_compare_exchange_n(&w, &e, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+        while (__atomic_exchange_n(&w, 2u, __ATOMIC_ACQUIRE)) lock_wait(&w, 2);
+    }
+    void unlock() {
+        if (__atomic_exchange_n(&w, 0u, __ATOMIC_RELEASE) == 2) lock_wake(&w);
+    }
+};
+class Guard {
+    Lock& l_;
+
+public:
+    explicit Guard(Lock& l) : l_(l) { l_.lock(); }
+    ~Guard() { l_.unlock(); }
+    Guard(const Guard&) = delete;
+    Guard& operator=(const Guard&) = delete;
+};
+inline constexpr size_t kWindowBytes = 64u * 1024u; // of a Window, transports provide this many
+// Transport side of Window: get returns the slot that owns the memory, nullptr without one
+void* window_get(uint8_t*& data, uint32_t& id, size_t& bytes);
+void window_put(void* slot);
+struct DrmFile; // an open of the device: a gpu-srv client of its own; nullptr: the instance's
+bool window_call(void* slot, DrmFile* f, const abi::DrmReq& req, abi::DrmResp* resp);
+DrmFile* drm_file_open(); // nullptr on failure
+void drm_file_close(DrmFile* f);
+// A window shared with gpu-srv for the calling thread while it lives; the first sizeof(DrmReq) bytes carry the
+// request, requests name it with cs_shm_id = id
+struct Window {
+    uint8_t* data = nullptr;
+    uint32_t id = 0;
+    size_t bytes = 0;
+    void* slot;
+    DrmFile* file;
+    explicit Window(DrmFile* f = nullptr) : slot(window_get(data, id, bytes)), file(f) {}
+    ~Window() { window_put(slot); }
+    Window(const Window&) = delete;
+    Window& operator=(const Window&) = delete;
+    uint8_t* payload() const { return data + sizeof(abi::DrmReq); }
+    size_t payload_bytes() const { return bytes > sizeof(abi::DrmReq) ? bytes - sizeof(abi::DrmReq) : 0; }
+    bool call(const abi::DrmReq& req, abi::DrmResp* resp) { return window_call(slot, file, req, resp); } // true: status 0
+};
+bool drm_call(const abi::DrmReq& req, abi::DrmResp* resp, DrmFile* f = nullptr); // without payload; true: status 0
 uint8_t* buf_map(uint32_t shm_id, size_t bytes);              // pages of a buffer shared with the GPU (kDrmCapShmBuffer)
 void buf_unmap(uint32_t shm_id);
 
@@ -253,9 +300,11 @@ struct Event {
 struct QueryPool {
     VkQueryType type = VK_QUERY_TYPE_OCCLUSION;
     uint32_t count = 0;
-    Vec<uint64_t> value;
-    Vec<uint8_t> avail; // QueryState
-    Vec<uint32_t> ids;  // pipe query id per query (0: not created yet)
+    uint32_t stats = 0;    // VkQueryPipelineStatisticFlags of a statistics pool
+    uint32_t nvals = 1;    // values per query: one per statistic
+    Vec<uint64_t> value;   // nvals per query
+    Vec<uint8_t> avail;    // QueryState per query
+    Vec<uint32_t> ids;     // pipe query id per value (0: not created yet)
 };
 enum QueryState : uint8_t { kUnavailable, kAvailable, kEnded }; // kEnded: the server has or gets the result
 
@@ -306,6 +355,7 @@ struct Swapchain {
 struct Display {
     VkDisplayModeParametersKHR mode{};
     bool queried = false;
+    Lock lock; // of the first query
 };
 
 // --- Command stream ---
@@ -372,6 +422,7 @@ struct VkDevice_T {
     bool has_alloc = false;
     bool ext_swapchain = false;
     VkPhysicalDeviceFeatures features{};
+    vki::DrmFile* file = nullptr;             // the device's own gpu-srv client: its objects and losses
     vki::Stream cs;
     uint64_t epoch = 1;                       // number of the batch being recorded
     uint64_t completed = 0;                   // last batch whose results reached the host
@@ -381,6 +432,7 @@ struct VkDevice_T {
     uint32_t scratch = 0;                     // GEM buffer for image to image copies
     uint32_t scratch_bytes = 0;
     vki::Vec<uint32_t> tex_temp;              // per-submission textures (texel buffer copies), closed after flush
+    vki::Lock lock;                           // of everything here: entry points touching the device take it
     const VkAllocationCallbacks* a() const { return has_alloc ? &alloc : nullptr; }
 };
 
@@ -402,12 +454,12 @@ void cs_words(VkDevice_T& d, const uint32_t* w, size_t n);
 void cs_data(VkDevice_T& d, abi::GpuCmdOp op, const uint32_t* args, size_t nargs, const void* data, size_t bytes);
 bool cs_flush(VkDevice_T& d);
 bool gpu_idle(VkDevice_T& d); // waits until the GPU completed every command; false when it is lost
-bool losses_read(Stream& s); // sets Stream::losses; false when the GPU executes nothing any more
+bool losses_read(VkDevice_T& d); // sets Stream::losses; false when the GPU executes nothing any more
 // After commands that began with `errors`; the device lives on when the server refused one
 inline VkResult device_status(const VkDevice_T& d, uint32_t errors) {
     return d.cs.lost ? VK_ERROR_DEVICE_LOST : d.cs.errors != errors ? VK_ERROR_UNKNOWN : VK_SUCCESS;
 }
-uint32_t gem_create(abi::DrmReq& r);
+uint32_t gem_create(VkDevice_T& d, abi::DrmReq& r);
 void gem_close(VkDevice_T& d, uint32_t h);
 bool mem_host(VkDevice_T& d, Memory& m);   // host and what belongs to it; mem_release also after a failure
 bool mem_gem(VkDevice_T& d, Memory& m);    // ensures the GEM buffer exists and holds the host's data
@@ -450,6 +502,8 @@ void batches_poll(VkDevice_T& d, bool wait);
 void batches_release(VkDevice_T& d);
 uint32_t query_id(); // a new pipe query id
 void query_fetch(VkDevice_T& d, QueryPool& q, uint32_t index, bool wait);
+// Values of query k as vkGetQueryPoolResults writes them, then availability by flags; returns the bytes
+uint32_t query_bytes(const QueryPool& q, uint32_t k, VkQueryResultFlags flags, uint8_t* dst);
 void query_pool_release(VkDevice_T& d, QueryPool& q);
 
 } // namespace vki
