@@ -438,8 +438,7 @@ $(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS) $(BENCH_ELFS)
 	@rm -rf $(IMAGE_DIR)/rootfs $(IMAGE_DIR)/ext2root $(IMAGE_DIR)/ext2.img
 	@mkdir -p $(dir $@) $(IMAGE_DIR)/rootfs/etc $(IMAGE_DIR)/ext2root/etc $(IMAGE_DIR)/ext2root/tmp $(IMAGE_DIR)/ext2root/bin $(IMAGE_DIR)/ext2root/drv
 	@printf 'Welcome to krnl planB USTAR FS!\n' > $(IMAGE_DIR)/rootfs/etc/motd
-	@printf 'krnl 0.16 (planB multi-server microkernel)\n' > $(IMAGE_DIR)/rootfs/etc/version
-	@tar --format=ustar -C $(IMAGE_DIR)/rootfs -cf $@ etc/motd etc/version
+	@tar --format=ustar -C $(IMAGE_DIR)/rootfs -cf $@ etc/motd
 	@truncate -s $$((1 + $(EXT2_SIZE_MIB)))M $@
 	@printf 'hello from real Linux ext2!' > $(IMAGE_DIR)/ext2root/etc/hello.txt
 	@printf 'krnl\n' > $(IMAGE_DIR)/ext2root/etc/hostname
@@ -1318,7 +1317,7 @@ NVT_HDRS := gpu/drivers/nv-tesla/nvt.h gpu/drivers/nv-tesla/accel.h $(wildcard g
 INTEL_RENDER := render render_rect render_shadow render_ms render_pipe render_query render_fmt
 INTEL_RENDER_HDRS := gpu/drivers/intel-common/render.h gpu/drivers/intel-common/render_state.h gpu/drivers/intel-common/render_compute.h gpu/drivers/intel-common/device.h gpu/drivers/intel-common/hang.h gpu/core/util/sw_fmt.h gpu/core/pipe.h gpu/drivers/intel-xe/eu/cg.h
 
-GEN6_OBJS := $(patsubst %,$(USER_DIR)/fb_gen6_%.o,driver gt gtt ring blt rcs display render_gen render_state render_state60 render_compute layout watermark $(INTEL_RENDER)) $(USER_DIR)/fb_intel_io.o
+GEN6_OBJS := $(patsubst %,$(USER_DIR)/fb_gen6_%.o,driver gt gtt ring blt rcs display render_gen render_state render_state60 render_compute render_compute60 layout watermark $(INTEL_RENDER)) $(USER_DIR)/fb_intel_io.o
 GEN6_HDRS := $(wildcard gpu/drivers/intel-gen6/*.h) $(INTEL_RENDER_HDRS) gpu/drivers/intel-xe/eu/gen.h gpu/drivers/intel-common/io.h gpu/drivers/intel-xe/mmio.h gpu/core/util/range_heap.h \
 	gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h user/common/lru_cache.h $(FB_DRV_H) $(ABI_HDRS) \
 	include/abi/pci.h user/common/ring_client.h user/common/stop.h user/common/shm_map.h
@@ -1640,7 +1639,13 @@ $(BUILD_DIR)/hal/trap.o: $(HAL_DIR)/trap.S
 	@mkdir -p $(dir $@)
 	$(AS) $(ASFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/hal/hal.o: $(HAL_DIR)/hal.cc $(wildcard $(HAL_DIR)/*.h hal/common/*.h include/hal/*.h include/abi/*.h)
+# Rewritten only when the version or source revision changes, so the objects that print it are rebuilt then
+KRNL_REV_STAMP := $(BUILD_DIR)/krnl_rev
+$(KRNL_REV_STAMP): FORCE
+	@mkdir -p $(dir $@)
+	@echo '$(KRNL_VERSION) $(KRNL_GIT_REV)' | cmp -s - $@ || echo '$(KRNL_VERSION) $(KRNL_GIT_REV)' > $@
+
+$(BUILD_DIR)/hal/hal.o: $(HAL_DIR)/hal.cc $(KRNL_REV_STAMP) $(wildcard $(HAL_DIR)/*.h hal/common/*.h include/hal/*.h include/abi/*.h)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
@@ -1662,7 +1667,7 @@ $(KERN_DIR)/pci.o: kern/pci.cc $(KERN_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(KERN_DIR)/main.o: kern/main.cc $(KERN_HDRS)
+$(KERN_DIR)/main.o: kern/main.cc $(KERN_HDRS) $(KRNL_REV_STAMP)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 

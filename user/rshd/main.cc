@@ -197,17 +197,15 @@ private:
         (void)password_.append(s, n);
     }
 
-    // Built per connection until /etc/version was read: early in boot the root file system may not be mounted.
+    // Built per connection until the host name was read: early in boot the root file system may not be mounted.
     void load_banner() {
         if (banner_ok_) return;
         banner_.reset();
         char version[96], host[64];
-        banner_ok_ = read_file("/etc/version", version, sizeof(version)) > 0;
-        if (!banner_ok_) cstr_ncopy(version, sizeof(version), "krnl", 4);
-        if (read_file("/etc/hostname", host, sizeof(host)) <= 0 &&
-            read_file("/ext2/etc/hostname", host, sizeof(host)) <= 0) {
-            cstr_ncopy(host, sizeof(host), "krnl", 4);
-        }
+        if (read_kernel_file("/proc/version", version, sizeof(version)) <= 0) cstr_ncopy(version, sizeof(version), "krnl", 4);
+        banner_ok_ = read_file("/etc/hostname", host, sizeof(host)) > 0 ||
+                     read_file("/ext2/etc/hostname", host, sizeof(host)) > 0;
+        if (!banner_ok_) cstr_ncopy(host, sizeof(host), "krnl", 4);
         (void)banner_.append("\r\n");
         (void)banner_.append(host);
         (void)banner_.append(" - ");

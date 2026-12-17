@@ -827,7 +827,7 @@ const char* Isel::run() {
     for (uint32_t& v : ov) v = kNoV;
     if (m.stage == S::Stage::kCompute) {
         const uint64_t n = uint64_t{m.local_size[0]} * m.local_size[1] * m.local_size[2];
-        if (n > uint64_t{simd} * max_cs_threads(g)) return "workgroup needs too many threads";
+        if (n > uint64_t{simd} * max_cs_threads(o)) return "workgroup needs too many threads";
         p.simd = simd, p.many_threads = n > simd;
     }
     for (const S::StorageBuf& b : m.sbufs) p.sbuf_mask |= 1u << b.binding;
