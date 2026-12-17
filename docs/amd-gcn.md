@@ -337,8 +337,10 @@ verified.
 - **Textures:** 2D_MSAA / 2D_MSAA_ARRAY T#s with the 2D tile index, LAST_LEVEL log2(samples).
   TXF is IMAGE_LOAD with the sample index last, without FMASK. Internal views of a depth
   texture's stencil slices use kR8Uint with driver_zs.
-- **Clears:** multisampled colour and depth targets always draw. The CP DMA fills of whole planes
-  only know linear rows and the 1D depth planes.
+- **Clears:** multisampled colour targets always draw; a linear CP DMA fill does not reach their
+  samples. Whole unscissored clears of multisampled depth fill the bound layers' slices of the 2D
+  depth and stencil planes by CP DMA at the GcnMsLayout offsets (a constant does not depend on the
+  tiling); scissored or stencil-masked clears draw.
 - **Blits (pipe_blit_region):** unscaled only.
   - Resolves: colour is the average of the samples (kMetaResolve2/4/8); integer colour,
     depth and stencil take sample 0. Depth only resolves into the DB layout.

@@ -682,7 +682,7 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageB
         s.has_stencil = ds.stencil && has_stencil(st.zs);
         const bool writes = ds.front.writemask || ds.back.writemask, one = hw_caps(d).zs_combined && s.has_stencil;
         if (one) s.has_depth = true, s.has_stencil = false; // in the same buffer
-        if (s.has_depth && is_native(st.zs) ? !native_surface(d, st.zs, ShadowKind::kDepth, s.depth) || !hiz_draw(d, st.zs, s.depth)
+        if (s.has_depth && (is_native(st.zs) || st.zs.samples > 1) ? !hiz_draw(d, st.zs, s.depth)
                                             : s.has_depth && !zs_target(d, st.zs, ShadowKind::kDepth, ds.depth_write || (one && writes), false, s.depth))
             return no(d, "depth target shadow");
         if (s.has_stencil && !zs_target(d, st.zs, ShadowKind::kStencil, writes, false, s.stencil))
@@ -934,6 +934,8 @@ bool draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     for (HwQuery* x : q)
         if (ok && x) x->counted = true;
     if (ok && s->has_depth && s->depth.hiz.bound() && s->ds.depth_test && s->ds.depth_write) hiz_wrote(d, st.zs);
+    if (ok && s->has_stencil && s->ds.stencil && (s->ds.front.writemask || s->ds.back.writemask) && (is_native(st.zs) || st.zs.samples > 1))
+        stencil_wrote(d, st.zs.mem);
     for (size_t k = d.r3d->stream_pos.size(); !ok && s->so_count && k-- > 0;) // nothing to append to
         if (d.r3d->stream_pos[k].pos.gtt == s->so_count) stream_forget(*d.r3d, k);
     if (ok)

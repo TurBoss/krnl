@@ -3344,9 +3344,16 @@ bool pipe_clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
                 // Z_24 words hold the depth in bits 0-23 (Mesa samples them as IMG_DATA_FORMAT_8_24)
                 zval = static_cast<uint32_t>(static_cast<double>(cl) * 16777215.0 + 0.5);
             }
-            if (cd && !gcn_emit_dma_fill(d, db_mc + l.z_off, zval, static_cast<uint32_t>(l.z_bytes))) return false;
+            uint64_t z_off = l.z_off, z_bytes = l.z_bytes, s_off = l.s_off, s_bytes = l.s_bytes;
+            GcnMsLayout ml;
+            if (ms_surf_layout(d, st.zs, ml)) { // the bound layers' depth and stencil slices of the 2D planes
+                const uint64_t first = ml.start(db_mc), n = st.zs.layers ? st.zs.layers : 1u;
+                z_off = first + ml.c.slice_bytes * st.zs.layer, z_bytes = ml.c.slice_bytes * n;
+                s_off = first + ml.s_off + ml.s.slice_bytes * st.zs.layer, s_bytes = ml.s.slice_bytes * n;
+            }
+            if (cd && !gcn_emit_dma_fill(d, db_mc + z_off, zval, static_cast<uint32_t>(z_bytes))) return false;
             const uint32_t sb = c.stencil;
-            if (cs && !gcn_emit_dma_fill(d, db_mc + l.s_off, sb * 0x01010101u, static_cast<uint32_t>(l.s_bytes)))
+            if (cs && !gcn_emit_dma_fill(d, db_mc + s_off, sb * 0x01010101u, static_cast<uint32_t>(s_bytes)))
                 return false;
             gcn_emit_cache_sync(d, kCoherDbActionEna | kCoherDbDestBaseEna);
         }
