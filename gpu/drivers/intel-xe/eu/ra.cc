@@ -129,6 +129,44 @@ struct Spans {
     }
 };
 
+// Waiting registers, the cheapest to spill for the room it frees first. Loads only fall, so an entry with an old load
+// is never too far back and is put in place when it comes up.
+struct Blocked {
+    struct Entry {
+        uint32_t cost, load, v;
+        bool before(const Entry& o) const {
+            const uint64_t a = uint64_t{cost} * o.load, b = uint64_t{o.cost} * load;
+            return a != b ? a < b : v < o.v;
+        }
+    };
+    Vec<Entry> heap;
+
+    void down(size_t k) {
+        for (const size_t n = heap.size();;) {
+            size_t least = k;
+            for (size_t c = 2 * k + 1; c <= 2 * k + 2 && c < n; ++c)
+                if (heap[c].before(heap[least])) least = c;
+            if (least == k) return;
+            const Entry t = heap[k];
+            heap[k] = heap[least], heap[least] = t, k = least;
+        }
+    }
+    void order() {
+        for (size_t k = heap.size() / 2; k-- > 0;) down(k);
+    }
+    uint32_t pop(const Vec<uint32_t>& load, const Vec<uint8_t>& state) {
+        while (!heap.empty()) {
+            Entry& top = heap[0];
+            const uint32_t v = top.v;
+            if (!state[v] && top.load == load[v]) return v;
+            if (state[v]) top = heap.back(), heap.pop();
+            else top.load = load[v];
+            down(0);
+        }
+        return kNoV;
+    }
+};
+
 // Adjacency in CSR form plus the colouring state. Message registers only neighbour each other.
 struct Graph {
     const Nodes& N;
@@ -192,16 +230,18 @@ struct Graph {
             for (uint32_t a = off[v]; a < off[v + 1]; ++a) load[v] += blocks(N.size_of(v), N.size_of(adj[a]));
             state[v] = load[v] < places(v);
         }
-        for (uint32_t v = nv; v-- > 0;)
+        Blocked blocked;
+        for (uint32_t v = nv; v-- > 0;) {
             if (state[v] == 1) low.push(v);
+            else if (!state[v] && !blocked.heap.push({cost[v], load[v], v})) return kNoMem;
+        }
+        blocked.order();
         for (; left; --left) {
             uint32_t pick = none;
             if (!low.empty()) {
                 pick = low.back(), low.pop();
-            } else { // blocked: the register that is cheapest to spill for the room it frees, coloured if possible
-                uint64_t pc = 0, pl = 1;
-                for (uint32_t v = 0; v < nv; ++v)
-                    if (!state[v] && (pick == none || uint64_t{cost[v]} * pl < pc * load[v])) pick = v, pc = cost[v], pl = load[v];
+            } else { // coloured if possible, else spilled
+                pick = blocked.pop(load, state);
             }
             state[pick] = 2;
             stack.push(pick);
@@ -252,22 +292,31 @@ const char* liveness(const Vec<VInst>& code, const Nodes& N, Liveness& L) {
             N.defs(code[ip], [&](uint32_t x) { bset(d, x); });
         }
     }
+    // Edges into each block; a block is looked at again when what it passes values to has changed
+    Vec<uint32_t> head, next;
+    Vec<uint8_t> todo;
+    if (!head.resize(nb) || !next.resize(L.edges.size()) || !todo.resize(nb)) return "out of memory";
+    for (size_t b = 0; b < nb; ++b) head[b] = kNoV, todo[b] = 1;
+    for (uint32_t e = 0; e < L.edges.size(); ++e) next[e] = head[L.edges[e].to], head[L.edges[e].to] = e;
     const size_t W = use.words;
-    for (bool changed = true; changed;) {
-        changed = false;
+    for (bool again = true; again;) {
+        again = false;
         for (size_t b = nb; b-- > 0;) {
-            uint32_t* o = L.out.row(b);
-            for (const CfgEdge& e : L.edges) {
-                if (e.from != b) continue;
-                const uint32_t* i = L.in.row(e.to);
-                for (size_t w = 0; w < W; ++w) o[w] |= i[w];
-            }
+            if (!todo[b]) continue;
+            todo[b] = 0;
             uint32_t* in = L.in.row(b);
-            const uint32_t *u = use.row(b), *d = def.row(b);
+            const uint32_t *u = use.row(b), *d = def.row(b), *o = L.out.row(b);
+            bool changed = false;
             for (size_t w = 0; w < W; ++w) {
                 const uint32_t x = u[w] | (o[w] & ~d[w]);
                 changed |= x != in[w];
                 in[w] = x;
+            }
+            for (uint32_t e = changed ? head[b] : kNoV; e != kNoV; e = next[e]) {
+                const uint32_t from = L.edges[e].from;
+                uint32_t* to = L.out.row(from);
+                for (size_t w = 0; w < W; ++w) to[w] |= in[w];
+                todo[from] = 1, again |= from >= b;
             }
         }
     }
