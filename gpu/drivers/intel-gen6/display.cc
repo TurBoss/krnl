@@ -32,6 +32,7 @@ bool show(Device& d, uint64_t off, uint64_t bytes, uint32_t pitch, bool tiled, b
     const uint32_t at = d.pool + static_cast<uint32_t>(off);
     if (pitch != d.disp.stride || tiled != d.disp.tiled) plane_layout(d, pitch, tiled);
     d.shown = off;
+    if (vsync && d.irq.on) return irq_flip(d, at, kFrameUs), true;
     wr(d, reg::kDspSurf, at); // taken up at the next vertical blank
     if (vsync) (void)d.wait_for([&] { return rd(d, reg::kDspSurfLive) == at; }, kFrameUs);
     return true;
