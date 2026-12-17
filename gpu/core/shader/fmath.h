@@ -186,6 +186,29 @@ inline double fma(double a, double b, double c) {
     return from_dbits((le > 971 || n > uint64_t{0x7ff} << 52 ? uint64_t{0x7ff} << 52 : n) | sign << 63);
 }
 
+// Correctly rounded square root, two bits of the radicand at a time, for CPUs without an instruction
+inline double sqrt_digits(double x) {
+    const uint64_t u = dbits(x), one = uint64_t{1} << 52;
+    if (!(u << 1) || u == uint64_t{0x7ff} << 52 || x != x) return x; // +-0, +Inf, NaN
+    if (u >> 63) return from_dbits(uint64_t{0x7ff8} << 48);
+    int32_t e = static_cast<int32_t>(u >> 52);
+    uint64_t m = u & (one - 1);
+    if (e) m |= one;
+    else for (e = 1; !(m & one); --e) m <<= 1;
+    e -= 1023;
+    if (e & 1) m <<= 1, --e; // even exponent; m in [2^52, 2^54)
+    // root = floor(sqrt(m * 2^54)): 53 bits and the round bit
+    uint64_t root = 0, rest = 0;
+    for (int32_t at = 52; at > -56; at -= 2) {
+        rest = rest << 2 | (at >= 0 ? m >> at & 3 : 0);
+        const uint64_t t = root << 2 | 1;
+        root <<= 1;
+        if (rest >= t) rest -= t, root |= 1;
+    }
+    const uint64_t q = (root >> 1) + (root & 1); // never halfway: an odd root is not exact
+    return from_dbits((static_cast<uint64_t>(e / 2 + 1023) << 52) + (q - one));
+}
+
 #if defined(__powerpc__) && !defined(__powerpc64__) && !defined(_ARCH_PPCSQ)
 // No fsqrt (e.g. G3/G4): correctly rounded digit-by-digit square root.
 inline float sqrt(float x) {
@@ -215,7 +238,7 @@ inline float sqrt(float x) {
     if (round && (sticky || (q & 1u))) ++q;
     return from_bits(static_cast<uint32_t>(e / 2 + 127) * 0x00800000u + (q - 0x00800000u));
 }
-inline double sqrt(double x) { return __builtin_sqrt(x); }
+inline double sqrt(double x) { return sqrt_digits(x); }
 #elif __has_builtin(__builtin_elementwise_sqrt)
 // llvm.sqrt without errno (no libcall); other compilers use the builtin (sqrtss / fsqrt).
 inline float sqrt(float x) { return __builtin_elementwise_sqrt(x); }

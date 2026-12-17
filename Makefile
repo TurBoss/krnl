@@ -1253,7 +1253,8 @@ $(USER_DIR)/snd-srv.elf: snd/snd-srv/main.cc snd/snd-srv/convert.h user/common/v
 	$(CXX) $(USER_CXXFLAGS) -Isnd -c snd/snd-srv/main.cc -o $(USER_DIR)/snd-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/snd-srv.o $(SND_DRV_OBJS) $(USER_LIB)
 
-GPU_CORE_HDRS := $(wildcard gpu/core/*.h gpu/core/shader/*.h gpu/core/util/*.h) $(ABI_HDRS) user/common/vec.h user/common/mem.h
+GPU_CORE_HDRS := $(wildcard gpu/core/*.h gpu/core/shader/*.h gpu/core/util/*.h) $(ABI_HDRS) user/common/vec.h user/common/mem.h \
+	user/common/session.h user/common/lock.h user/common/tlsf.h user/common/ring_client.h user/common/shm_map.h include/libc/setjmp.h include/usr/usr.h
 FB_DRV_H := gpu/drivers/fb_drv.h $(GPU_CORE_HDRS)
 GPU_SHADER_OBJS := $(USER_DIR)/gpu_shader_ir.o $(USER_DIR)/gpu_shader_doubles.o $(USER_DIR)/gpu_shader_interp.o $(USER_DIR)/gpu_pipe.o \
 	$(USER_DIR)/gpu_sw_pipe.o $(USER_DIR)/gpu_sw_tess.o $(USER_DIR)/gpu_sw_tex.o $(USER_DIR)/gpu_sw_2d.o $(USER_DIR)/gpu_sw_compute.o
