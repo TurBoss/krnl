@@ -8,6 +8,7 @@
 // textures are single-level pitch TICs. Other state runs in software per draw (pipe_draw_supported).
 
 #include "accel.h"
+#include "cg/line_aa.h"
 #include "../nv-common/g80_state.h"
 #include "../nv-common/units.h"
 #include "core/mem.h"
@@ -95,6 +96,9 @@ struct PipeCtx {
     Mem shadow[P::kMaxTargets]; // RGBA32F blend shadows of targets the hardware does not blend (draw_shadowed)
     uint32_t shadow_use[P::kMaxTargets]{};
     P::State shadow_st; // the draw on the shadows
+    P::State aa_st;     // antialiased lines drawn as quads
+    uint32_t fp_clamp = 0; // fragment program variant of the draws in progress: clamped targets (draw_shadowed)
+    bool fp_aa = false;    // and line coverage (draw_aa_lines)
     uint32_t stage_use = 0;
     uint32_t busy_read = 0; // chan.seq when busy_prune last read the fence counter
     // State of the last draw that the next one compares with: a copy of all of P::State costs more than the draw
@@ -482,17 +486,22 @@ bool resident(Device& d, const Prog* p) {
     return true;
 }
 
-// The draw's fragment program with the colour results of the targets in clamp clamped (clamp_key), built on first use
-Prog* fp_clamped(Device& d, const P::State& st, uint32_t clamp) {
+// The draw's fragment program with the colour results of the targets in clamp clamped and with antialiased line
+// coverage for aa (variant_key), built on first use
+Prog* fp_variant(Device& d, const P::State& st, uint32_t clamp, bool aa) {
     Prog* fp = st.fs ? prog(st.fs) : nullptr;
     if (!fp || !st.fs_ir) return nullptr;
-    const uint32_t targets = fp->color0_all && st.ncolor > 1 ? st.ncolor : 1, key = clamp | targets << 16;
-    for (Prog* v : fp->clamp_variants)
-        if (v->clamp_key == key) return v;
-    Prog* v = prog_create(d, *st.fs_ir, targets, nullptr, clamp);
+    const uint32_t targets = fp->color0_all && st.ncolor > 1 ? st.ncolor : 1;
+    const uint32_t key = clamp | targets << 16 | (aa ? kVariantLineAa : 0u);
+    for (Prog* v : fp->variants)
+        if (v->variant_key == key) return v;
+    S::Module lm;
+    uint16_t b = 0;
+    if (aa && !line_aa_fs(*st.fs_ir, lm, &b)) return no(d, "line coverage program"), nullptr;
+    Prog* v = prog_create(d, aa ? lm : *st.fs_ir, targets, nullptr, clamp);
     if (!v) return nullptr;
-    v->clamp_key = key, v->color0_all = false;
-    if (!fp->clamp_variants.push(v)) {
+    v->variant_key = key, v->color0_all = false, v->line_cb = aa ? b + 1u : 0u;
+    if (!fp->variants.push(v)) {
         code_free(d, *v);
         gpu::destroy(v);
         return nullptr;
@@ -503,6 +512,8 @@ Prog* fp_clamped(Device& d, const P::State& st, uint32_t clamp) {
 const Prog* fp_for(Device& d, const P::State& st) {
     if (!st.fs) return null_fs(d);
     Prog* fp = prog(st.fs);
+    const PipeCtx& c = ctx(d);
+    if (c.fp_clamp || c.fp_aa) return fp_variant(d, st, c.fp_clamp, c.fp_aa);
     if (!fp->color0_all || st.ncolor < 2 || st.ncolor > P::kMaxTargets) return fp;
     Prog*& v = fp->bcast[st.ncolor - 1];
     if (!v && st.fs_ir) v = prog_create(d, *st.fs_ir, st.ncolor);
@@ -1055,7 +1066,7 @@ bool draw_ok(Device& d, const P::State& st, const P::Draw& dr) {
         }
         for (uint32_t m = p.cbuf_mask & ~1u; m; m &= m - 1) {
             const auto b = static_cast<uint32_t>(__builtin_ctz(m));
-            if (b == progs[s]->lodq_cb) continue;
+            if (b == progs[s]->lodq_cb || b == progs[s]->line_cb) continue;
             if (b >= kCbSlots || b - 1 >= P::kMaxCbufs) return no(d, "constant buffer slot", b);
             const P::CBuf& cb = st.cb[kPipeStage[s]][b - 1];
             if (cb.mem.size) { // a buffer object is bound in place (Mesa nv50_constbufs_validate), 256-byte aligned
@@ -1590,8 +1601,14 @@ bool emit_cbufs(Device& d, const P::State& st, const Targets& t, const Prog* con
             }
             if (!cb_update(d, s, progs[s]->lodq_cb, c.scratch.data(), words)) return false;
         }
+        if (progs[s]->line_cb && (p.cbuf_mask >> progs[s]->line_cb & 1)) {
+            uint32_t lw[4 * kLineAaVec4s];
+            line_aa_params(st.vp.w, st.vp.h, st.rs.line_width, st.rs.flags & abi::kPipeRsLineStipple, st.rs.line_factor,
+                           st.rs.line_pattern, lw);
+            if (!cb_update(d, s, progs[s]->line_cb, lw, 4 * kLineAaVec4s)) return false;
+        }
         for (uint32_t b = 1; b < kCbSlots; ++b) {
-            if (!(p.cbuf_mask >> b & 1) || b == progs[s]->lodq_cb) continue;
+            if (!(p.cbuf_mask >> b & 1) || b == progs[s]->lodq_cb || b == progs[s]->line_cb) continue;
             const P::CBuf& cb = st.cb[kPipeStage[s]][b - 1];
             if (cb.mem.size && (cb.bytes & 0xff) && cb.bytes <= cb_bytes(b)) {
                 // CB_DEF counts 256-byte units: a range ending inside one reads from a zero-padded copy
@@ -2114,6 +2131,71 @@ bool draw_strip_adj(FbDev* self, const P::State& st, const P::Draw& dr, uint32_t
 
 bool prims_report(Device& d, PipeCtx& c, const P::State& st, QSlot (&pq)[kCounters][2], uint32_t e);
 
+bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr);
+
+// Antialiased lines the GPU draws as quads (line_aa.h): independent segments, strips and loops without a geometry
+// shader; stippled strips and loops carry the stipple counter across their segments, so the hardware draws those
+// (with LINE_SMOOTH), as lines with a geometry shader, transform feedback or several viewports. Multisampling
+// replaces line smoothing (GL 4.6 section 14.5.4).
+bool aa_lines(Device& d, const P::State& st, const P::Draw& dr) {
+    using PP = abi::PipePrim;
+    const uint32_t f = st.rs.flags;
+    if (!(f & abi::kPipeRsLineSmooth) || ctx(d).fp_aa || st.gs || !st.vs || !st.fs || !st.fs_ir) return false;
+    if (dr.prim != PP::kLines && dr.prim != PP::kLineStrip && dr.prim != PP::kLineLoop) return false;
+    if (((f & abi::kPipeRsLineStipple) && dr.prim != PP::kLines) || st.so.nbuf || (f & abi::kPipeRsDiscard) || st.views > 1)
+        return false;
+    bool ms = st.zs.valid() && st.zs.samples > 1;
+    for (uint32_t i = 0; i < st.ncolor && i < P::kMaxTargets; ++i) ms = ms || (st.color[i].valid() && st.color[i].samples > 1);
+    return !(ms && (f & abi::kPipeRsMultisample));
+}
+
+// The vertex program's line geometry program for the flat inputs of the fragment program and the provoking vertex
+Prog* line_gs(Device& d, const P::State& st) {
+    Prog& vp = *prog(st.vs);
+    const Prog& fs = *prog(st.fs);
+    uint64_t flat = 0;
+    for (uint32_t i = 0; i < vp.io.size() && i < 63; ++i) {
+        const S::Io& o = vp.io[i];
+        bool f = (o.sem == S::Sem::kColor || o.sem == S::Sem::kBackColor) && (st.rs.flags & abi::kPipeRsFlatShade);
+        for (const S::Io& in : fs.io) f = f || (in.sem == o.sem && in.index == o.index && in.interp == S::Interp::kFlat);
+        flat |= uint64_t{f} << i;
+    }
+    const bool first = st.rs.flags & abi::kPipeRsFlatFirst;
+    const uint64_t key = flat | uint64_t{first} << 63;
+    for (const Prog::LineGs& g : vp.line_gs)
+        if (g.key == key) return g.gs;
+    S::Module m;
+    if (vp.io.size() > 63 || !line_aa_gs(vp.io, flat, first, m)) return no(d, "line geometry program"), nullptr;
+    Prog* g = prog_create(d, m);
+    if (!g) return nullptr;
+    g->line_cb = 1;
+    if (!vp.line_gs.push({key, g})) {
+        code_free(d, *g);
+        gpu::destroy(g);
+        return nullptr;
+    }
+    return g;
+}
+
+// Draws through the line geometry program and the coverage fragment variant: -1 when they do not apply.
+// The quads are neither culled, offset nor two-sided; flat values are the same at all their vertices.
+int draw_aa_lines(FbDev* self, const P::State& st, const P::Draw& dr) {
+    Device& d = dev(self);
+    PipeCtx& c = ctx(d);
+    Prog* gs = line_gs(d, st);
+    if (!gs) return -1;
+    P::State& as = c.aa_st;
+    as = st;
+    as.gs = reinterpret_cast<P::Shader*>(gs);
+    as.rs.flags &= ~(abi::kPipeRsLineSmooth | abi::kPipeRsTwoSide | abi::kPipeRsFlatShade | abi::kPipeRsPolyStipple |
+                     abi::kPipeRsOffsetFill | abi::kPipeRsOffsetLine | abi::kPipeRsOffsetPoint);
+    as.rs.cull = abi::PipeCull::kNone, as.rs.poly_front = as.rs.poly_back = abi::PipePolyMode::kFill;
+    c.fp_aa = true;
+    const int r = !draw_ok(d, as, dr) ? -1 : pipe_draw(self, as, dr) ? 1 : 0;
+    c.fp_aa = false;
+    return r;
+}
+
 bool pipe_draw_supported(FbDev* self, const P::State& st, const P::Draw& dr) { return draw_ok(dev(self), st, dr); }
 uint32_t shadow_mask(const P::State& st);
 bool draw_shadowed(FbDev* self, const P::State& st, const P::Draw& dr, uint32_t mask);
@@ -2124,6 +2206,8 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
     PipeCtx& c = ctx(d);
     if (!draw_ok(d, st, dr)) return false;
     if (const uint32_t m = shadow_mask(st)) return draw_shadowed(self, st, dr, m);
+    if (aa_lines(d, st, dr))
+        if (const int r = draw_aa_lines(self, st, dr); r >= 0) return r;
     batch_flush(d);
     const Prog* progs[kDrvStages] = {prog(st.vs), fp_for(d, st), st.gs ? prog(st.gs) : nullptr};
     const Prog* last = progs[2] ? progs[2] : progs[0];
@@ -2336,7 +2420,7 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
         for (uint32_t m = progs[s] ? progs[s]->p.cbuf_mask & ((1u << kCbSlots) - 2) : 0u; m; m &= m - 1) {
             const auto b = static_cast<uint32_t>(__builtin_ctz(m));
             const P::CBuf& cb = st.cb[kPipeStage[s]][b - 1];
-            if (b != progs[s]->lodq_cb && cb.mem.size) busy_add(d, d.scanout_vram + cb.mem.vram, cb.mem.size, false);
+            if (b != progs[s]->lodq_cb && b != progs[s]->line_cb && cb.mem.size) busy_add(d, d.scanout_vram + cb.mem.vram, cb.mem.size, false);
         }
     for (uint32_t s = 0; s < kDrvStages; ++s)
         for (uint32_t m = progs[s] ? progs[s]->p.gmem_mask & ((1u << kG80GfxSbufs) - 1) : 0u; m; m &= m - 1) {
@@ -3065,16 +3149,14 @@ bool draw_shadowed(FbDev* self, const P::State& st, const P::Draw& dr, uint32_t 
     if (all_unorm) {
         ss.rs.flags |= abi::kPipeRsClampFragColor;
     } else if (st.fs) {
-        uint32_t clamp = 0;
         for (uint32_t m = mask; m; m &= m - 1) {
             const auto i = static_cast<uint32_t>(__builtin_ctz(m));
-            clamp |= (P::fmt_info(st.color[i].fmt).kind == P::kSnorm ? 0x100u : 1u) << i;
+            c.fp_clamp |= (P::fmt_info(st.color[i].fmt).kind == P::kSnorm ? 0x100u : 1u) << i;
         }
-        Prog* v = fp_clamped(d, st, clamp);
-        if (!v) return no(d, "clamped fragment program");
-        ss.fs = reinterpret_cast<P::Shader*>(v);
     }
-    if (!pipe_draw(self, ss, dr)) return false;
+    const bool drawn = pipe_draw(self, ss, dr);
+    c.fp_clamp = 0;
+    if (!drawn) return false;
     for (uint32_t m = mask; m; m &= m - 1) {
         const auto i = static_cast<uint32_t>(__builtin_ctz(m));
         if (win[i].w && win[i].h && !shadow_copy(self, st.color[i], win[i], ss.color[i])) return false;
@@ -3700,7 +3782,12 @@ void shader_destroy(FbDev* self, P::Shader* sh) {
         code_free(d, *v);
         gpu::destroy(v);
     }
-    for (Prog* v : p->clamp_variants) {
+    for (const Prog::LineGs& g : p->line_gs) {
+        if (c.last_gp == g.gs) c.valid = false, c.last_vp = c.last_fp = c.last_gp = nullptr;
+        code_free(d, *g.gs);
+        gpu::destroy(g.gs);
+    }
+    for (Prog* v : p->variants) {
         if (c.last_fp == v) c.valid = false, c.last_vp = c.last_fp = c.last_gp = nullptr;
         code_free(d, *v);
         gpu::destroy(v);
