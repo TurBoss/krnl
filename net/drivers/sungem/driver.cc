@@ -34,7 +34,7 @@ constexpr uintptr_t kMacRxReset     = 0x6004;
 constexpr uintptr_t kMacTxCfg       = 0x6030;
 constexpr uintptr_t kMacRxCfg       = 0x6034;
 constexpr uintptr_t kMacXifCfg      = 0x603C;
-constexpr uintptr_t kMacMaxFsz      = 0x6048;
+constexpr uintptr_t kMacMaxFsz      = 0x6054;
 constexpr uintptr_t kMacAddr0       = 0x6080; // mac[4..5]
 constexpr uintptr_t kMacAddr1       = 0x6084; // mac[2..3]
 constexpr uintptr_t kMacAddr2       = 0x6088; // mac[0..1]
@@ -45,7 +45,7 @@ constexpr uint64_t kTxdEop          = 1ULL << 30;
 constexpr uint64_t kRxdOwn          = 1ULL << 31;
 
 constexpr uint32_t kRingEntries     = 32u; // Hardware minimum GEM ring size (code 0 = 32)
-constexpr uint32_t kRxActiveSlots   = 8u;  // 8 RX packet buffers (8 * 1536 = 12288 bytes)
+constexpr uint32_t kRxBlock         = 4u;  // descriptors are handed over in blocks, one block stays back
 constexpr uint32_t kTxBufSlots      = 8u;  // 8 TX packet buffers (8 * 1536 = 12288 bytes)
 constexpr uint32_t kRxBufStride     = 1536u;
 constexpr uint32_t kTxBufStride     = 1536u;
@@ -69,6 +69,7 @@ struct SungemNic {
     uint64_t tx_pa = 0;
     uint32_t tx_cur = 0;
     uint32_t rx_cur = 0;
+    uint32_t rx_kick = kRingEntries - kRxBlock; // first block that the chip does not have
 };
 
 inline uint32_t r32(uintptr_t base, uintptr_t off) {
@@ -118,6 +119,22 @@ bool sungem_rx_has_pending(const NicDev* self) {
     return (st & kRxdOwn) == 0ULL;
 }
 
+void sungem_rx_repost(NicDev* self, uint32_t token) {
+    auto* d = reinterpret_cast<SungemNic*>(self);
+    d->rx_ring[token % kRingEntries].status_word = abi::cpu_to_le64(kRxdOwn | (static_cast<uint64_t>(kRxBufStride) << 16));
+    ++d->base.rx_reposted;
+    auto ready = [&] {
+        for (uint32_t i = 0; i < kRxBlock; ++i)
+            if (!(abi::le64_to_cpu(d->rx_ring[d->rx_kick + i].status_word) & kRxdOwn)) return false;
+        return (d->rx_kick + kRxBlock) % kRingEntries != d->rx_cur / kRxBlock * kRxBlock;
+    };
+    const uint32_t old = d->rx_kick;
+    while (ready()) d->rx_kick = (d->rx_kick + kRxBlock) % kRingEntries;
+    if (d->rx_kick == old) return;
+    nic_mb();
+    w32(d->mmio, kRxDmaKick, d->rx_kick);
+}
+
 bool sungem_rx_pop(NicDev* self, const volatile uint8_t** frame_out,
                    uint32_t* len_out, uint32_t* token_out) {
     auto* d = reinterpret_cast<SungemNic*>(self);
@@ -127,11 +144,9 @@ bool sungem_rx_pop(NicDev* self, const volatile uint8_t** frame_out,
     if ((st & kRxdOwn) != 0ULL) return false;
 
     const uint32_t pkt_len = static_cast<uint32_t>((st >> 16) & 0x7FFFu);
-    d->rx_cur = (idx + 1u) % kRxActiveSlots;
+    d->rx_cur = (idx + 1u) % kRingEntries;
     if (pkt_len < 14u || pkt_len > kRxBufStride) {
-        d->rx_ring[idx].status_word = abi::cpu_to_le64(kRxdOwn | (static_cast<uint64_t>(kRxBufStride) << 16));
-        nic_mb();
-        w32(d->mmio, kRxDmaKick, (d->rx_cur + kRxActiveSlots - 4u) % kRingEntries);
+        sungem_rx_repost(self, idx);
         return false;
     }
 
@@ -139,16 +154,6 @@ bool sungem_rx_pop(NicDev* self, const volatile uint8_t** frame_out,
     *len_out = pkt_len;
     *token_out = idx;
     return true;
-}
-
-void sungem_rx_repost(NicDev* self, uint32_t token) {
-    auto* d = reinterpret_cast<SungemNic*>(self);
-    const uint32_t idx = token % kRxActiveSlots;
-    d->rx_ring[idx].buffer      = abi::cpu_to_le64(d->pkt_pa + idx * kRxBufStride);
-    d->rx_ring[idx].status_word = abi::cpu_to_le64(kRxdOwn | (static_cast<uint64_t>(kRxBufStride) << 16));
-    nic_mb();
-    w32(d->mmio, kRxDmaKick, (idx + 1u) & ~3u);
-    ++d->base.rx_reposted;
 }
 
 } // namespace
@@ -168,16 +173,18 @@ NicDev* probe_sungem_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     for (uint32_t i = 0; i < 100000u; ++i) {
         if ((r32(mmio, kGregSwRst) & 0x03u) == 0u) break;
     }
+    w32(mmio, kMacTxCfg, 0);
+    w32(mmio, kMacRxCfg, 0);
     usr::pci_dma_on(ring, pinfo);
 
-    // 3. Allocate contiguous DMA buffers: 4 KiB descriptor rings + 16 KiB RX pool + 16 KiB TX pool.
+    // 3. Allocate contiguous DMA buffers: descriptor rings, RX and TX buffers.
     NicProbe<SungemNic> probe(ring);
     if (!probe.dev) return nullptr;
     SungemNic& d = *probe.dev;
     uint64_t desc_pa = 0, pkt_pa = 0, tx_pa = 0;
     const uintptr_t desc_va = nic_dma_alloc(&d.base, ring, 4096u, &desc_pa);
-    const uintptr_t pkt_va  = nic_dma_alloc(&d.base, ring, 16384u, &pkt_pa);
-    const uintptr_t tx_va   = nic_dma_alloc(&d.base, ring, 16384u, &tx_pa);
+    const uintptr_t pkt_va  = nic_dma_alloc(&d.base, ring, kRingEntries * kRxBufStride, &pkt_pa);
+    const uintptr_t tx_va   = nic_dma_alloc(&d.base, ring, kTxBufSlots * kTxBufStride, &tx_pa);
     if (!desc_va || !pkt_va || !tx_va) return nullptr;
 
     d.mmio = mmio;
@@ -202,8 +209,8 @@ NicDev* probe_sungem_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         d.base.mac[3] = 0x12; d.base.mac[4] = 0x34; d.base.mac[5] = 0x56;
     }
 
-    // 4. Populate RX descriptors (32-entry ring; first 8 backed by packet pool).
-    for (uint32_t i = 0; i < kRxActiveSlots; ++i) {
+    // 4. Populate RX descriptors.
+    for (uint32_t i = 0; i < kRingEntries; ++i) {
         d.rx_ring[i].buffer      = abi::cpu_to_le64(pkt_pa + i * kRxBufStride);
         d.rx_ring[i].status_word = abi::cpu_to_le64(kRxdOwn | (static_cast<uint64_t>(kRxBufStride) << 16));
     }
@@ -224,8 +231,8 @@ NicDev* probe_sungem_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
 
     w32(mmio, kRxDmaDbLow, static_cast<uint32_t>(d.rx_ring_pa & 0xFFFFFFFFULL));
     w32(mmio, kRxDmaDbHi,  static_cast<uint32_t>(d.rx_ring_pa >> 32));
+    w32(mmio, kRxDmaKick,  d.rx_kick);
     w32(mmio, kRxDmaCfg,   0x00000001u); // Enable RX DMA, 32-entry ring
-    w32(mmio, kRxDmaKick,  kRxActiveSlots - 4u);
 
     w32(mmio, kMacTxCfg,   0x00000001u); // Enable TX MAC
     w32(mmio, kMacRxCfg,   0x00000011u); // Enable RX MAC + Promiscuous/Broadcast
