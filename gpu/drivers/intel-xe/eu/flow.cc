@@ -172,6 +172,12 @@ const char* Flow::targets() {
     return nullptr;
 }
 
+// Jumps other than JMPI have 16 bits before Gfx8
+bool too_far(const Inst& i, const Gen& g) {
+    const int32_t reach = g.jump_unit * 32768;
+    return g.verx10 < 80 && i.op != Op::kJmpi && (i.jip >= reach || i.uip >= reach || i.jip < -reach || i.uip < -reach);
+}
+
 } // namespace
 
 const char* assemble(gpu::Vec<Inst>& p, gpu::Vec<uint32_t>& out, const Gen& g) {
@@ -200,7 +206,7 @@ const char* assemble(gpu::Vec<Inst>& p, gpu::Vec<uint32_t>& out, const Gen& g) {
         if (is_pseudo(p[k].op, g)) continue;
         uint64_t q[2];
         const char* err = nullptr;
-        if (!encode(p[k], q, &err, g)) return err ? err : "encoding failed";
+        if (!encode(p[k], q, &err, g)) return too_far(p[k], g) ? "branch or loop longer than a jump reaches" : err ? err : "encoding failed";
         for (uint64_t w : q) {
             out.push(static_cast<uint32_t>(w));
             out.push(static_cast<uint32_t>(w >> 32));

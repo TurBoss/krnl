@@ -113,7 +113,7 @@ bool emit_part(Device& d, Batch& b, const ComputeSetup& s, const ComputeThreads&
             if (!q) return false;
             q[eu::kCsGroup] = static_cast<uint32_t>(n % s.groups[0]), q[eu::kCsGroup + 1] = static_cast<uint32_t>(row % s.groups[1]);
             q[eu::kCsGroup + 2] = static_cast<uint32_t>(row / s.groups[1]), q[eu::kCsShared] = i * slice;
-            q[eu::kCsLanes] = k + 1 == t.n ? t.last_mask(p.simd) : all;
+            q[eu::kCsLanes] = k + 1 == t.n && p.sets == 1 ? t.last_mask(p.simd) : all;
             q[eu::kCsScratch] = scratch, q[eu::kCsScratchLog] = scratch_log;
             if (t.ids) __builtin_memcpy(q + 8, &b.state[st.push / 4 + (p.push_regs + k * t.ids) * 8], t.ids * 32);
         }

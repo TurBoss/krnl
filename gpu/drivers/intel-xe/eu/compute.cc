@@ -36,7 +36,7 @@ constexpr uint32_t pow2(int32_t e) { return static_cast<uint32_t>(127 + e) << 23
 
 // ------------------------------------------------------------------------------------------- payload
 
-// g0 header, push constants from g1 on, then a GRF of 16-bit ids per workgroup dimension with more than one invocation
+// g0 header, push constants from g1 on, then a GRF of 16-bit ids per set and workgroup dimension with more than one invocation
 const char* Isel::cs_prologue() {
     const uint32_t* size = m.local_size;
     Vec<uint8_t> used;
@@ -55,13 +55,15 @@ const char* Isel::cs_prologue() {
         once(emit(Op::kMov, sr, Opnd{scalar(grf(0, Type::kUW, 2)), kNoV})).order = kOrderWrite;
     }
     uint32_t next = push_base + p.push_regs + old;
-    Opnd local[3];
-    for (uint32_t c = 0; c < 3; ++c) {
-        local[c] = imm(0, Type::kUD);
+    Vec<Opnd> locals; // x, y, z of each set
+    if (!locals.resize(size_t{p.sets} * 3)) return "out of memory";
+    for (uint32_t k = 0; k < p.sets * 3; ++k) {
+        const uint32_t c = k % 3;
+        locals[k] = imm(0, Type::kUD);
         if (size[c] <= 1 || !(ids >> c & 1)) continue;
         p.local_ids |= static_cast<uint8_t>(1u << c);
-        local[c] = vtmp(Type::kUD);
-        emit(Op::kMov, local[c], phys(next++, Type::kUW));
+        locals[k] = vtmp(Type::kUD);
+        emit(Op::kMov, locals[k], phys(next++, Type::kUW));
     }
     payload_end = next > kFirstGrf ? next : kFirstGrf;
 
@@ -70,6 +72,7 @@ const char* Isel::cs_prologue() {
     for (uint32_t i = 0; i < m.inputs.size(); ++i) {
         const S::Sem s = m.inputs[i].sem;
         Opnd* v = &in[i * 4];
+        const Opnd* local = locals.data() + (m.inputs[i].index < p.sets ? m.inputs[i].index * 3u : 0);
         for (uint32_t c = 0; c < 3; ++c) {
             if (!(used[i] >> c & 1)) continue;
             if (s == S::Sem::kLocalId) {

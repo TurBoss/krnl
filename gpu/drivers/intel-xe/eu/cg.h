@@ -57,8 +57,9 @@ struct Gen; // gen.h
 //    the stream buffer as its pitch, the offset of the entry in its address and a format of as many components as are kept.
 //    Stream index 0 (3DSTATE_GS_SVB_INDEX) counts vertices in all of them and its maximum is the room for vertices.
 //  - CS: one MEDIA_OBJECT per thread, at most CgOptions::cs_threads in a workgroup. Its data follows the push constants: a GRF
-//    with the dwords of CsThread6, then the local ids. The shared memory of a workgroup is a part of the buffer at kBtShared,
-//    which no other running one uses. Vec4s from kCsSizes on of kDriverCb hold the dwords of storage buffers 0.., 0 for those
+//    with the dwords of CsThread6, then the local ids. A thread may have Program::sets of invocations, set k of thread n is
+//    k * threads + n; it has the local ids of each, 0xffff for channels without an invocation, and all channels in use.
+//    The shared memory of a workgroup is a part of the buffer at kBtShared, which no other running one uses. Vec4s from kCsSizes on of kDriverCb hold the dwords of storage buffers 0.., 0 for those
 //    not bound, which still need a surface of 16 bytes: reads of null surfaces never return. A program with a barrier needs the
 //    barrier id in g0; the barrier may write any byte. The slots of MEDIA_VFE_STATE's scratch space are not freed, it has to be
 //    off. Programs with Program::scratch use kCsScratchSlots parts by the number of the hardware thread. No images.
@@ -71,7 +72,7 @@ inline constexpr uint32_t kBtGather = kBtImage + kMaxImageUnits; // surfaces for
 inline constexpr uint32_t kBtEnd = 240;         // binding table indices from here on are reserved
 inline constexpr uint32_t kBtScratch = kBtEnd;  // Gfx7.5: raw buffer with the scratch memory of all threads of the stage
 inline constexpr uint32_t kImageTexelBits = 27; // log2 of the elements of a typed buffer surface
-inline constexpr uint32_t kMaxCsThreads = 64, kMaxCsThreads6 = 60; // of a workgroup; on Gfx6
+inline constexpr uint32_t kMaxCsThreads = 64, kMaxCsThreads6 = 60, kMaxCsItems = 1024; // of a workgroup; on Gfx6; invocations
 inline constexpr uint32_t kCsScratchSlots = 128;
 inline constexpr uint32_t kBtShared = kBtGather; // CS on Gfx6
 // Vec4s of kDriverCb after the sizes of images. Raw buffers in Y tiles: column and row of the level, rows from layer to layer,
@@ -226,6 +227,7 @@ struct Program {
     uint32_t simd = 8;            // channels per thread; FS: of the program at 0
     uint8_t local_ids = 0;        // workgroup dimensions whose ids are in the payload
     bool many_threads = false, barrier = false;
+    uint32_t sets = 1;            // of simd invocations each that a thread runs one after the other (Gfx6)
     uint32_t scratch = 0;         // scratch bytes per thread (3DSTATE_VS / PS PerThreadScratchSpace)
     uint32_t spilled = 0;         // values living in scratch for lack of registers
 };

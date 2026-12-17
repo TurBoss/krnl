@@ -14,12 +14,12 @@ inline constexpr uint32_t kGpgpuDispatchDimX = 0x2500; // and Y, Z
 
 struct ComputeThreads {
     uint32_t items = 0, n = 0; // invocations and threads of a workgroup
-    uint32_t ids = 0;          // GRFs of local ids per thread
+    uint32_t ids = 0;          // GRFs of local ids per set of a thread, all of them
     uint32_t regs = 0;         // and of the whole payload
     bool init(const ComputeSetup& s) {
         const eu::Program& p = s.cs->prog;
-        items = s.local_size[0] * s.local_size[1] * s.local_size[2], n = (items + p.simd - 1) / p.simd;
-        ids = static_cast<uint32_t>(__builtin_popcount(p.local_ids)), regs = p.push_regs + ids * n;
+        items = s.local_size[0] * s.local_size[1] * s.local_size[2], n = (items + p.simd * p.sets - 1) / (p.simd * p.sets);
+        ids = static_cast<uint32_t>(__builtin_popcount(p.local_ids)) * p.sets, regs = p.push_regs + ids * n;
         return items && n <= eu::kMaxCsThreads;
     }
     uint32_t last_mask(uint32_t simd) const { return (1u << (items % simd ? items % simd : simd)) - 1; } // of the last thread
@@ -42,7 +42,7 @@ template <class Hw> bool compute_surfaces(Batch& b, const ComputeSetup& s, Stage
     return stage_surfaces<Hw>(b, nullptr, 0, s.stage, p, null_ss, st);
 }
 
-// Push constants of all threads, then the local invocation ids of each
+// Push constants of all threads, then the local invocation ids of each, set after set
 template <class Copy>
 bool compute_payload(Batch& b, const ComputeSetup& s, const ComputeThreads& t, uint32_t& out, bool& copied, Copy&& copy) {
     const eu::Program& p = s.cs->prog;
@@ -56,11 +56,13 @@ bool compute_payload(Batch& b, const ComputeSetup& s, const ComputeThreads& t, u
                 copy(b, out + 16 * k + 4 * c, s.indirect + 4 * c), copied = true;
     const uint32_t* size = s.local_size;
     uint32_t at = out / 4 + p.push_regs * 8;
-    for (uint32_t i = 0; t.ids && i < t.n * p.simd; i += p.simd)
+    for (uint32_t i = 0; t.ids && i < t.n * p.sets; ++i)
         for (uint32_t k = 0; k < 3; ++k) {
             if (!(p.local_ids >> k & 1)) continue;
             for (uint32_t l = 0; l < p.simd; ++l) {
-                const uint32_t n = i + l, id = k == 0 ? n % size[0] : k == 1 ? n / size[0] % size[1] : n / (size[0] * size[1]);
+                const uint32_t n = (i % p.sets * t.n + i / p.sets) * p.simd + l;
+                uint32_t id = k == 0 ? n % size[0] : k == 1 ? n / size[0] % size[1] : n / (size[0] * size[1]);
+                if (p.sets > 1 && n >= t.items) id = ~0u;
                 b.state[at + l / 2] |= (id & 0xffff) << 16 * (l & 1);
             }
             at += 8;
