@@ -365,7 +365,8 @@ void register_callbacks(const hal::KernelCallbacks* callbacks) {
     g_callbacks = callbacks;
     g_aspaces.init(callbacks, phys_ptr, kMaxAspaces);
 }
-bool irq_enable(hal::IrqId) { return true; }
+// No driver for the interrupt controller yet: drivers of PCI devices poll.
+bool irq_enable(hal::IrqId irq) { return irq == kConsoleIrq; }
 
 void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr user_sp, hal::Word arg0) {
     auto* f = reinterpret_cast<TrapFrame*>(ctx->storage);
