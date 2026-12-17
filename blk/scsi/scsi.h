@@ -59,6 +59,9 @@ struct ScsiHba {
     // Optional: runs up to queue_depth commands of a unit at the same time and stores their results with the sense data.
     void (*exec_queue)(ScsiHba* hba, abi::IoRing& ring, uint8_t target, uint8_t lun, ScsiCmd* cmds, size_t count) = nullptr;
 
+    // Optional: frees the adapter with its only disk.
+    void (*release)(ScsiHba* hba) = nullptr;
+
     // Execute a single SCSI CDB on (target, lun).
     // Returns true if command completed with SCSI status GOOD (0x00).
     bool (*exec_cdb)(ScsiHba* hba, abi::IoRing& ring, uint8_t target, uint8_t lun,

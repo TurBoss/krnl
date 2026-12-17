@@ -227,6 +227,12 @@ bool read_capacity(ScsiHba* hba, abi::IoRing& ring, uint8_t target, uint64_t* se
     return true;
 }
 
+void scsi_release(BlkDev* self, abi::IoRing& /*ring*/) {
+    auto* d = reinterpret_cast<ScsiDiskDev*>(self);
+    d->hba->release(d->hba);
+    usr::destroy(d);
+}
+
 } // namespace
 
 BlkDev* attach_scsi_disk(ScsiHba* hba, abi::IoRing& ring) {
@@ -265,6 +271,7 @@ BlkDev* attach_scsi_disk(ScsiHba* hba, abi::IoRing& ring) {
         d->base.max_copy_bytes = hba->max_cmd_bytes * (hba->exec_queue ? hba->queue_depth : 1u);
         d->base.read_sector    = scsi_read_sector;
         d->base.write_sector   = scsi_write_sector;
+        if (hba->release) d->base.release = scsi_release;
         if (hba->exec_cdb_sg != nullptr) {
             d->base.io_direct_sg    = scsi_io_direct_sg;
             d->base.io_direct_batch = scsi_io_direct_batch;

@@ -39,7 +39,7 @@ static_assert(sizeof(TaskIu) == 16);
 constexpr uint32_t kCmdBuf = 64, kStatusBuf = 1024; // a status transfer holds whole packets
 constexpr uint32_t kDataBuf = 16384;
 constexpr uint32_t kQueueBytes = 65536;  // data of a full queue, the largest request of the block service
-constexpr uint32_t kCommandMs = 20000, kTaskMs = 5000, kSettleMs = 200; // clients wait 30 s
+constexpr uint32_t kCommandMs = 20000, kTaskMs = 2000, kSettleMs = 200; // clients wait 30 s, also for all resets
 
 struct Slot {
     ScsiCmd* cmd;     // null while the tag is free
@@ -206,7 +206,8 @@ bool reset_unit(UasDev* d) {
            (d->response == kTaskComplete || d->response == kTaskSucceeded);
 }
 
-// Ends all commands: the host stops its transfers first, then the unit is reset. Starts the interface over if that fails.
+// Ends all commands: the host stops its transfers first, then the unit is reset. If that fails the interface is started
+// over, and at last the device.
 bool recover(UasDev* d) {
     for (Slot& s : d->slots) s = Slot{};
     auto restart = [&] {
@@ -225,11 +226,22 @@ bool recover(UasDev* d) {
         d->fault = false;
         ok = reopen() && listen(d) && reset_unit(d);
     }
+    if (!ok) {
+        d->fault = false;
+        ok = usb::client_reset(d->hcd) && select_setting(d, d->fn.alt) && open_pipes(d) && listen(d) && reset_unit(d);
+    }
     d->resetting = false;
     if (ok) return true;
     d->dead = true;
     usr::KlogLine(*d->hcd->ring).s("usb-uas: disk does not answer after a reset");
     return false;
+}
+
+void uas_release(scsi::ScsiHba* hba) {
+    auto* d = reinterpret_cast<UasDev*>(hba);
+    close_pipes(d);
+    usb::client_close(d->hcd);
+    usr::destroy(d);
 }
 
 void uas_exec(scsi::ScsiHba* hba, abi::IoRing& /*ring*/, uint8_t /*target*/, uint8_t lun, ScsiCmd* cmds, size_t count) {
@@ -326,6 +338,7 @@ BlkDev* open_uas_disk(const abi::UsbDevInfo& info, const usb::UsbUasFunction& fn
     b.max_cmd_bytes = info.max_buf < kDataBuf ? info.max_buf : kDataBuf;
     b.cdb16         = true;
     b.exec_queue    = uas_exec;
+    b.release       = uas_release;
 
     uint32_t depth = kQueueBytes / b.max_cmd_bytes;
     if (d->streams) {

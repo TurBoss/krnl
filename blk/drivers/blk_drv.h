@@ -7,6 +7,7 @@
 #include "abi/endian.h"
 #include "abi/pci.h"
 #include "common/ring_client.h"
+#include "common/vec.h"
 
 namespace blk {
 
@@ -39,6 +40,7 @@ struct BlkDev {
     const char* name = nullptr;
     IrqLine irq;
     uint32_t pci_bdf = 0; // set when bound in /dev/pci
+    uint32_t usb_id = 0;  // device of the USB service, which can be unplugged
     uint32_t max_dma_bytes = 4096u;
     uint32_t max_copy_bytes = 512u; // largest read_sector/write_sector, a multiple of 512
 
@@ -130,15 +132,21 @@ BlkDev* probe_virtio_blk_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 BlkDev* probe_ahci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 BlkDev* probe_nvme_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 BlkDev* probe_pata_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
-// Disks of the USB service (USB Attached SCSI or Bulk-Only), at most `max`; returns their number.
-size_t  probe_usb_msc(abi::IoRing& ring, BlkDev** out, size_t max);
+
+// Disks of the USB service (USB Attached SCSI or Bulk-Only). Waits up to `wait_ms` for the service, false without it.
+bool usb_disks_attach(abi::IoRing& ring, uint32_t wait_ms);
+bool usb_disks_changed(); // devices came or went since the last usb_disks_find()
+void usb_disks_find(usr::Vec<BlkDev*>* out); // appends the disks that are new since the last call
+bool usb_disk_present(const BlkDev* dev);
+// Sleeping until then: the word differs from the value of usb_disks_arm() after a change; null without the service.
+const uint32_t* usb_disks_event();
+uint32_t usb_disks_arm();
 
 namespace sbp2 {
 BlkDev* probe_sbp2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 } // namespace sbp2
 
-// Bus-agnostic block device discovery (BootInfo MMIO + /dev/pci driver table).
-BlkDev* probe_blk(abi::IoRing& ring);
-size_t  probe_blk_all(abi::IoRing& ring, BlkDev** out_devs, size_t max_devs, uint32_t pid = 0);
+// Bus-agnostic block device discovery (BootInfo MMIO + /dev/pci driver table): USB disks, and others until there are `max`
+void probe_blk_all(abi::IoRing& ring, usr::Vec<BlkDev*>* out, size_t max, uint32_t pid = 0);
 
 } // namespace blk
