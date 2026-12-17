@@ -416,6 +416,16 @@ bool depth_clear(Device& d, const P::Surface& zs, const P::Rect& r, bool depth, 
         const bool both = sten && smask == 0xff;
         if (hiz_clear(d, zs, z, both ? &sval : nullptr)) depth = false, sten = sten && !both;
     }
+    // A part of the image is drawn, so that the hierarchical depth stays current
+    if (depth && is_native(zs) && native_surface(d, zs, ShadowKind::kDepth, t) && hiz_draw(d, zs, t) && t.hiz.bound()) {
+        HwSurf st;
+        if (sten && !zs_target(d, zs, ShadowKind::kStencil, true, false, st)) return false;
+        for (uint32_t l = 0; l < zs.layers; ++l) {
+            const HwSurf tl = layer_of(t, l), sl = sten ? layer_of(st, l) : HwSurf{};
+            if (!rect_clear_zs(d, &tl, z, sten ? &sl : nullptr, smask, sval, r)) return false;
+        }
+        return hiz_wrote(d, zs), true;
+    }
     if (depth) {
         Aspect a;
         const bool one = hw_caps(d).zs_combined && has_stencil(zs), both = one && smask == 0xff;
