@@ -107,6 +107,8 @@ struct PipeCtx {
     uint32_t fb_w = 0, fb_h = 0; // render area the viewport state was emitted for
     Words<target_words(P::kMaxTargets)> targets; // the target binding emitted last, current while valid
     Words<kMsWords> ms;                           // and the multisample state
+    // Bindings as emitted, current while valid (Mesa nv50 emits changed ones only); 0: unknown
+    uint32_t tsc_bound[kDrvStages][kHwUnits]{}, tic_bound[kDrvStages][kTicUnits]{};
     Prog* null_fs = nullptr; // bound when the state has no fragment shader (depth-only passes)
     Prog* clear_vp = nullptr; // position from attribute 0 (stencil clears with a partial write mask)
     Prog* blit_vp = nullptr;  // conversion blits (blit_3d)
@@ -1586,6 +1588,14 @@ bool tex_entry(Device& d, uint32_t s, uint32_t u, const P::TexBinding& tb, uint3
 
 // ---- vertex input (nv50_vertex_arrays_validate): array L feeds attribute L ----
 
+// TSC slot u / TIC slot i of a stage bound to an entry: a changed entry content takes a TSC or TIC flush instead
+void bind_tsc(Pb& pb, PipeCtx& c, uint32_t s, uint32_t u, uint32_t w) {
+    if (c.tsc_bound[s][u] != w) pb.mthd(k3d, mBindTsc + kHwStage[s] * 8, w), c.tsc_bound[s][u] = w;
+}
+void bind_tic(Pb& pb, PipeCtx& c, uint32_t s, uint32_t i, uint32_t w) {
+    if (c.tic_bound[s][i] != w) pb.mthd(k3d, mBindTic + kHwStage[s] * 8, w), c.tic_bound[s][i] = w;
+}
+
 bool emit_vertex(Device& d, Pb& pb, const P::State& st, const Prog& vp) {
     PipeCtx& c = ctx(d);
     uint32_t fetch = 0, inst = 0;
@@ -1899,6 +1909,9 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
     const Prog* progs[kDrvStages] = {prog(st.vs), fp_for(d, st), st.gs ? prog(st.gs) : nullptr};
     const Prog* last = progs[2] ? progs[2] : progs[0];
     if (!a.pipe_state) c.valid = false, c.fetch_mask |= a.fetch_mask;
+    if (!c.valid) {
+        __builtin_memset(c.tsc_bound, 0, sizeof(c.tsc_bound)), __builtin_memset(c.tic_bound, 0, sizeof(c.tic_bound));
+    }
     if (!resident(d, progs[0]) || !resident(d, progs[1]) || (progs[2] && !resident(d, progs[2])))
         return no(d, "program larger than its code window");
 
@@ -2014,18 +2027,17 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
         for (uint32_t s = 0; s < kDrvStages; ++s)
             for (uint32_t m = tex_mask[s]; m; m &= m - 1) {
                 const auto u = static_cast<uint32_t>(__builtin_ctz(m));
-                if (u < kHwUnits) pb.mthd(k3d, mBindTsc + kHwStage[s] * 8, tic[s][u] << 12 | u << 4 | 1);
-                pb.mthd(k3d, mBindTic + kHwStage[s] * 8, tic[s][u] << 9 | g80_unit_tic(u) << 1 | 1);
+                if (u < kHwUnits) bind_tsc(pb, c, s, u, tic[s][u] << 12 | u << 4 | 1);
+                bind_tic(pb, c, s, g80_unit_tic(u), tic[s][u] << 9 | g80_unit_tic(u) << 1 | 1);
             }
         for (uint32_t s = 0; s < kDrvStages; ++s) {
             const uint32_t fetch = tex_mask[s] >> kHwUnits;
             // fetch bindings and storage buffers name TSC 0: bound to one of their entries when unit 0 is unused
             if ((fetch || sb_mask[s]) && !(tex_mask[s] & 1))
-                pb.mthd(k3d, mBindTsc + kHwStage[s] * 8,
-                        (fetch ? tic[s][kHwUnits + __builtin_ctz(fetch)] : sbtic[s][__builtin_ctz(sb_mask[s])]) << 12 | 1);
+                bind_tsc(pb, c, s, 0, (fetch ? tic[s][kHwUnits + __builtin_ctz(fetch)] : sbtic[s][__builtin_ctz(sb_mask[s])]) << 12 | 1);
             for (uint32_t m = sb_mask[s]; m; m &= m - 1) {
                 const auto b = static_cast<uint32_t>(__builtin_ctz(m));
-                pb.mthd(k3d, mBindTic + kHwStage[s] * 8, sbtic[s][b] << 9 | (kG80SbufTic + b) << 1 | 1);
+                bind_tic(pb, c, s, kG80SbufTic + b, sbtic[s][b] << 9 | (kG80SbufTic + b) << 1 | 1);
             }
         }
         if (!emit_vertex(d, pb, st, *progs[0])) return false;
