@@ -30,5 +30,7 @@ bool    client_claim(UsbHcd* hcd, uint8_t iface, const char* driver);
 // *client_event() to differ from the value returned (futex or kIpcRecvWakeFutex).
 const uint32_t* client_event();
 uint32_t client_arm();
+// Waits for the event; true if `ms` have passed without one.
+bool     client_wait(uint32_t seen, uint32_t ms);
 
 } // namespace usb
