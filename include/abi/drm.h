@@ -522,6 +522,8 @@ constexpr uint32_t kPipeFeat2VertexStores = 1u << 8;   // vertex, control, evalu
 constexpr uint32_t kPipeFeat2MirrorClamp = 1u << 11; // PipeWrap::kMirrorClampToEdge; 9 and 10 are taken
 // Math operations keep the error limits of GL_ARB_shader_precision: kDiv 2.5 ulp, kRsq 2, kSqrt, kExp2 and kLog2 3, kPow 16
 constexpr uint32_t kPipeFeat2ShaderPrecision = 1u << 12;
+constexpr uint32_t kPipeFeat2GroupVote = 1u << 13;       // shader::Op::kVoteAny
+constexpr uint32_t kPipeFeat2FineDerivatives = 1u << 14; // kDdx within the pixel's own row of the quad, kDdy within its column
 
 // Limits of the executing backend; 0 = no fixed limit. Point size and line width are f32 bits.
 struct PipeCaps {

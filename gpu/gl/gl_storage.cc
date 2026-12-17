@@ -234,6 +234,7 @@ bool image_view(const GlImageUnit& u, GLenum type, ImageView& v) {
         v.first = b.offset, v.layers = v.size[0] = b.elements;
         return true;
     }
+    v.size[3] = t->samples; // known although such images cannot be accessed
     if (k == kBuffer || t->samples || !glsl_tex_base_ready(*t)) return false;
     const uint32_t level = static_cast<uint32_t>(u.level), base = t->base_level > 0 ? static_cast<uint32_t>(t->base_level) : 0u;
     TexPlace at;

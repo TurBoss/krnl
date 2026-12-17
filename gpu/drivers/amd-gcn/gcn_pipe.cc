@@ -578,7 +578,7 @@ void pipe_caps_hook(FbDev* self, abi::PipeCaps& c) {
                  abi::kPipeFeatTexCompressed | abi::kPipeFeatTexRgtc | abi::kPipeFeatSrgb | abi::kPipeFeatFmtWide |
                  abi::kPipeFeatDepthFloat | abi::kPipeFeatDualSrc | abi::kPipeFeatStreamOut |
                  abi::kPipeFeatGeometry;
-    c.features2 = abi::kPipeFeat2TexBptc;
+    c.features2 = abi::kPipeFeat2TexBptc | abi::kPipeFeat2FineDerivatives;
     // multisampled targets and textures in 2D macro tiles on CIK / VI, at the standard sample locations; sample
     // shading runs every sample
     c.sample_counts = 1u;

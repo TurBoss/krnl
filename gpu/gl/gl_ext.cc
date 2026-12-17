@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "gl/gl_int.h"
+#include "core/shader/glsl.h"
 
 namespace glint {
 
@@ -10,7 +11,7 @@ namespace {
 
 // Requirements besides the programmable pipeline (kGlsl)
 enum Need : uint8_t { kNone, kGlsl, kCube, kQuery, kNpot, kShadow, kTex3d, kInstancing, kIndepBlend, kIndepEnable, kDualSrc, kDepthClamp, kDepthFloat, kColorFloat, kSrgb, kPackedFloat, kTexArray,
-                      kInteger, kXfb, kTexLod, kRgtc, kSamples, kNormWide, kTexMs, kCubeFaces, kTexBuffer, kTimer, kCompat, kGather, kCubeArray, kRgb10Ui, kAniso, kImgRaw, kImgCopy, kTexView, kEnhanced, kDrawParams, kSampleShading, kViewports, kVertexLayer, kVertexView, kBptc, kCull, kStencilTex, kNoAttach, kSsbo, kCounters, kImages, kCompute, kTess, kGpuShader5, kSubroutine, kMirrorClamp, kTexBufferRgb, kPrecision };
+                      kInteger, kXfb, kTexLod, kRgtc, kSamples, kNormWide, kTexMs, kCubeFaces, kTexBuffer, kTimer, kCompat, kGather, kCubeArray, kRgb10Ui, kAniso, kImgRaw, kImgCopy, kTexView, kEnhanced, kDrawParams, kSampleShading, kViewports, kVertexLayer, kVertexView, kBptc, kCull, kStencilTex, kNoAttach, kSsbo, kCounters, kImages, kCompute, kTess, kGpuShader5, kSubroutine, kMirrorClamp, kTexBufferRgb, kPrecision, kFineDeriv };
 
 struct Ext {
     const char* name;
@@ -82,6 +83,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_draw_elements_base_vertex", kNone},
     {"GL_ARB_draw_indirect", kInstancing},
     {"GL_ARB_draw_instanced", kInstancing},
+    {"GL_ARB_derivative_control", kFineDeriv},
     {"GL_ARB_direct_state_access", kXfb},
     {"GL_ARB_enhanced_layouts", kEnhanced},
     {"GL_ARB_explicit_attrib_location", kGlsl},
@@ -130,6 +132,8 @@ constexpr Ext kExts[] = {
     {"GL_ARB_shader_image_load_store", kImages},
     {"GL_ARB_shader_image_size", kImages},
     {"GL_ARB_shader_precision", kPrecision},
+    {"GL_ARB_shader_group_vote", kInteger},
+    {"GL_ARB_shader_texture_image_samples", kTexMs},
     {"GL_ARB_shader_storage_buffer_object", kSsbo},
     {"GL_ARB_shader_bit_encoding", kInteger},
     {"GL_ARB_shading_language_420pack", kInteger},
@@ -249,6 +253,7 @@ bool has(Need n) {
     case kTess: return tess_ok();
     case kGpuShader5: return gs5_ok();
     case kSubroutine: return subroutine_ok();
+    case kFineDeriv: return glsl_options().derivative_control;
     case kPrecision: return g.pipe_caps.features2 & abi::kPipeFeat2ShaderPrecision;
     case kMirrorClamp: return mirror_clamp_ok();
     case kTexBufferRgb: return tex_buffer_rgb_ok();

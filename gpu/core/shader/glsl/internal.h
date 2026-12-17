@@ -388,6 +388,13 @@ inline bool starts_with(const char* s, const char* p) {
     return true;
 }
 
+inline bool str_ends(const char* s, const char* end) {
+    size_t n = 0, k = 0;
+    while (s[n]) ++n;
+    while (end[k]) ++k;
+    return n >= k && str_eq(s + n - k, end);
+}
+
 // Preprocessor tokens
 enum class T : uint8_t {
     kEof, kIdent, kIntLit, kUintLit, kFloatLit, kNewline, kHash, kPaste, kOther, kEndMacro,
@@ -441,7 +448,7 @@ constexpr uint32_t kExtTexRect = 0, kExtDerivatives = 1, kExtDrawBuffers = 2, kE
                    kExtEnhanced = 24, kExtDrawParams = 25, kExtViewport = 26, kExtFragLayer = 27, kExtVsLayer = 28,
                    kExtVsViewport = 29, kExtCullDist = 30, kExtSsbo = 31, kExtCounters = 32, kExtCounterOps = 33, kExtImages = 34,
                     kExtImageSize = 35, kExtCompute = 36, kExtTess = 37, kExtGpuShader5 = 38, kExtGpuShader4 = 39,
-                   kExtSubroutine = 40, kNumExt = 41;
+                   kExtSubroutine = 40, kExtDerivControl = 41, kExtTexSamples = 42, kExtGroupVote = 43, kNumExt = 44;
 
 // Built-in functions
 enum class In : uint8_t {
@@ -455,6 +462,7 @@ enum class In : uint8_t {
     kEmitVertex, kEndPrimitive, kEmitStreamVertex, kEndStreamPrimitive,
     kFma, kFrexp, kLdexp, kBitfieldExtract, kBitfieldInsert, kBitfieldReverse, kBitCount, kFindLsb, kFindMsb,
     kUaddCarry, kUsubBorrow, kUmulExtended, kImulExtended, kInterpCentroid, kInterpSample, kInterpOffset,
+    kVoteAny, kVoteAll, kVoteEqual,
     kBufLen,        // length() of a runtime-sized array
     kMemoryBarrier, // and its variants
     kBarrier,
@@ -462,10 +470,10 @@ enum class In : uint8_t {
     kAtomicAdd, kAtomicMin, kAtomicMax, kAtomicAnd, kAtomicOr, kAtomicXor, kAtomicExchange, kAtomicCompSwap,
     kCounterRead, kCounterInc, kCounterDec,
     kCounterAdd, kCounterMin, kCounterMax, kCounterAnd, kCounterOr, kCounterXor, kCounterExchange, kCounterCompSwap, kCounterSub,
-    kImageLoad, kImageStore, kImageSize,
+    kImageLoad, kImageStore, kImageSize, kImageSamples,
     kImageAdd, kImageMin, kImageMax, kImageAnd, kImageOr, kImageXor, kImageExchange, kImageCompSwap,
     kTex, // sampling: kTex + TexMode + kTexProj + kTexOffset
-    kTexelFetch = kTex + 16, kTexelFetchOffset, kTexSize, kTexLevels, kTexLodq, kTexGather, kTexGatherOffset, kTexGatherOffsets,
+    kTexelFetch = kTex + 16, kTexelFetchOffset, kTexSize, kTexSamples, kTexLevels, kTexLodq, kTexGather, kTexGatherOffset, kTexGatherOffsets,
     kCount,
 };
 static_assert(static_cast<uint32_t>(In::kCount) <= 256); // Node::op
@@ -474,6 +482,8 @@ constexpr uint8_t kTexProj = 4, kTexOffset = 8;
 inline bool is_texture(In in) { return in >= In::kTex; }
 inline bool is_gather(In in) { return in >= In::kTexGather && in <= In::kTexGatherOffsets; }
 inline bool is_interpolate(In in) { return in >= In::kInterpCentroid && in <= In::kInterpOffset; }
+inline bool is_vote(In in) { return in >= In::kVoteAny && in <= In::kVoteEqual; }
+inline bool is_image_query(In in) { return in == In::kImageSize || in == In::kImageSamples; }
 inline bool is_emit(In in) { return in >= In::kEmitVertex && in <= In::kEndStreamPrimitive; }
 // First of the arguments a function writes to, kNone without any; all from there on are
 inline uint32_t out_args(In in) {
@@ -562,7 +572,7 @@ struct LowerIn {
     Vec<char>* log;
     uint32_t sampler_lod = kNone; // Program::sampler_lod
     const Vec<Io>* need = nullptr; // outputs the next stage reads, written as zero if the shader leaves them out
-    uint32_t sbuf_size = kNone, image_size = kNone; // Program::sbuf_size and image_size
+    uint32_t sbuf_size = kNone, image_size = kNone, tex_samples = kNone; // Program::sbuf_size, image_size and tex_samples
     uint32_t scalar_shadow = 0; // out: bit per sampler index read by shadow functions returning float
     Vec<uint32_t> const_data;   // out: read-only constant arrays placed after cbuf_vec4s, 4 lanes per vec4 slot
 };

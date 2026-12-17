@@ -398,7 +398,7 @@ Program* create(const Module& m) {
         if (in.op == Op::kDp2) fm = 0x3;
         else if (in.op == Op::kDp3) fm = 0x7;
         else if (in.op == Op::kDp4 || oi.cls == OpClass::kTex) fm = 0xf;
-        else if (in.op == Op::kIf || in.op == Op::kKill) fm = 0x1;
+        else if (in.op == Op::kIf || in.op == Op::kKill || in.op == Op::kVoteAny) fm = 0x1;
         for (uint8_t i = 0; i < 3; ++i) {
             ok = ok && decode_src(m, *p, i < oi.srcs ? in.src[i] : Src{}, mods, d.s[i]);
             d.fm[i] = d.s[i].kind == kSNone ? 0 : fm;
@@ -767,6 +767,13 @@ bool Machine::resume() {
                 goto out;
             }
             continue;
+        case Op::kVoteAny: {
+            F1;
+            uint32_t t = 0;
+            COND(t);
+            EACH(O = splat(t & exec ? ~0u : 0u))
+            break;
+        }
         case Op::kEmit:
         case Op::kEndPrim:
             if (emit_) emit_(emit_user_, exec, in.op == Op::kEndPrim, in.unit);

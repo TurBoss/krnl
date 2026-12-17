@@ -3294,7 +3294,8 @@ void pipe_caps(FbDev* self, abi::PipeCaps& c) {
     c.max_tex_bindings = kG80UnitBinds;
     // MULTISAMPLE_MODE from target_samples without surfaces (UNVERIFIED); 16 viewports selected by the GP;
     // cull distances through CLIP_DISTANCE_MODE (Mesa nv50 cull_distance)
-    c.features2 |= abi::kPipeFeat2EmptySamples | abi::kPipeFeat2MultiViewport | abi::kPipeFeat2CullDistance;
+    c.features2 |= abi::kPipeFeat2EmptySamples | abi::kPipeFeat2MultiViewport | abi::kPipeFeat2CullDistance |
+                   abi::kPipeFeat2FineDerivatives;
     c.max_varyings = kVaryingSlots / 4, c.max_cbuf_vec4s = kCbUniformBytes / 16;
     c.sample_counts = 1 | 2 | 4;
     // Fixed G80 sample locations (Mesa nv50_context_get_sample_position); 4 samples match the standard ones

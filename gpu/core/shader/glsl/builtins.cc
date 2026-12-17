@@ -34,7 +34,9 @@ constexpr uint32_t fMem = 1u << 16,     // GL_ARB_shader_storage_buffer_object o
                    fGs5 = 1u << 22,     // GL_ARB_gpu_shader5
                    fComp = 1u << 18, fCtr = 1u << 19, fCtrOps = 1u << 20; // compute shaders, GL_ARB_shader_atomic_counters and _ops
 constexpr uint32_t fG4 = 1u << 23,     // GLSL 1.30 or GL_EXT_gpu_shader4
-                   fG4Only = 1u << 24; // names of GL_EXT_gpu_shader4
+                   fG4Only = 1u << 24, // names of GL_EXT_gpu_shader4
+                   fDerCtl = 1u << 25, fTexSmp = 1u << 26, fVote = 1u << 27, // GL_ARB_derivative_control, _shader_texture_image_samples, _shader_group_vote
+                   f460 = 1u << 28;    // names without the suffix of their extension
 
 struct Fn {
     const char* name;
@@ -71,6 +73,15 @@ constexpr Fn kFns[] = {
     {"atomicCounterXorARB", In::kCounterXor, pU, 2, {pA, pU}, fCtrOps},
     {"atomicCounterExchangeARB", In::kCounterExchange, pU, 2, {pA, pU}, fCtrOps},
     {"atomicCounterCompSwapARB", In::kCounterCompSwap, pU, 3, {pA, pU, pU}, fCtrOps},
+    {"atomicCounterAdd", In::kCounterAdd, pU, 2, {pA, pU}, fCtr | f460},
+    {"atomicCounterSubtract", In::kCounterSub, pU, 2, {pA, pU}, fCtr | f460},
+    {"atomicCounterMin", In::kCounterMin, pU, 2, {pA, pU}, fCtr | f460},
+    {"atomicCounterMax", In::kCounterMax, pU, 2, {pA, pU}, fCtr | f460},
+    {"atomicCounterAnd", In::kCounterAnd, pU, 2, {pA, pU}, fCtr | f460},
+    {"atomicCounterOr", In::kCounterOr, pU, 2, {pA, pU}, fCtr | f460},
+    {"atomicCounterXor", In::kCounterXor, pU, 2, {pA, pU}, fCtr | f460},
+    {"atomicCounterExchange", In::kCounterExchange, pU, 2, {pA, pU}, fCtr | f460},
+    {"atomicCounterCompSwap", In::kCounterCompSwap, pU, 3, {pA, pU, pU}, fCtr | f460},
     {"EmitVertex", In::kEmitVertex, pVoid, 0, {}, fGeom},
     {"EndPrimitive", In::kEndPrimitive, pVoid, 0, {}, fGeom},
     {"EmitStreamVertex", In::kEmitStreamVertex, pVoid, 1, {pI}, fGeom | fGs5},
@@ -215,6 +226,18 @@ constexpr Fn kFns[] = {
     {"dFdx", In::kDFdx, pG, 1, {pG}, fFrag | fDeriv},
     {"dFdy", In::kDFdy, pG, 1, {pG}, fFrag | fDeriv},
     {"fwidth", In::kFwidth, pG, 1, {pG}, fFrag | fDeriv},
+    {"dFdxFine", In::kDFdx, pG, 1, {pG}, fFrag | fDerCtl},
+    {"dFdxCoarse", In::kDFdx, pG, 1, {pG}, fFrag | fDerCtl},
+    {"dFdyFine", In::kDFdy, pG, 1, {pG}, fFrag | fDerCtl},
+    {"dFdyCoarse", In::kDFdy, pG, 1, {pG}, fFrag | fDerCtl},
+    {"fwidthFine", In::kFwidth, pG, 1, {pG}, fFrag | fDerCtl},
+    {"fwidthCoarse", In::kFwidth, pG, 1, {pG}, fFrag | fDerCtl},
+    {"anyInvocationARB", In::kVoteAny, pB, 1, {pB}, fDesk | fVote},
+    {"anyInvocation", In::kVoteAny, pB, 1, {pB}, fDesk | f460},
+    {"allInvocationsARB", In::kVoteAll, pB, 1, {pB}, fDesk | fVote},
+    {"allInvocations", In::kVoteAll, pB, 1, {pB}, fDesk | f460},
+    {"allInvocationsEqualARB", In::kVoteEqual, pB, 1, {pB}, fDesk | fVote},
+    {"allInvocationsEqual", In::kVoteEqual, pB, 1, {pB}, fDesk | f460},
     {"noise1", In::kNoise1, pF, 1, {pG}, fDesk},
     {"noise2", In::kNoise2, pV2, 1, {pG}, fDesk},
     {"noise3", In::kNoise3, pV3, 1, {pG}, fDesk},
@@ -404,6 +427,7 @@ constexpr TexelFn kTexelFns[] = {
     {"texelFetch", In::kTexelFetch, sPlain | sArr | sMs | sR | sBuf, f130},
     {"texelFetchOffset", In::kTexelFetchOffset, sPlain | sArr | sR, f130},
     {"textureSize", In::kTexSize, sPlain | sC | sCA | sCAS | sArr | s1S | s2S | sCS | s1AS | s2AS | sMs | sRect | sBuf, f130},
+    {"textureSamples", In::kTexSamples, sMs, fDesk | fTexSmp},
     {"textureQueryLevels", In::kTexLevels, sPlain | sC | sCA | sCAS | sArr | s1S | s2S | sCS | s1AS | s2AS, fDesk | fLevels},
     {"textureQueryLOD", In::kTexLodq, sPlain | sC | sCA | sCAS | sArr | s1S | s2S | sCS | s1AS | s2AS, fDesk | fFrag | fLodq},
     {"textureGather", In::kTexGather, s2 | s2A | sC | sCA | sGather5 | sCS | sCAS, fDesk | fGather},
@@ -457,6 +481,10 @@ const char* unavailable(const Shader& sh, uint32_t flags, const uint32_t* exts) 
     if ((flags & f120) && (sh.es || sh.version < 120)) return "requires GLSL 1.20";
     if ((flags & f140) && (sh.es || sh.version < 140)) return "requires GLSL 1.40";
     if ((flags & f150) && (sh.es || sh.version < 150)) return "requires GLSL 1.50";
+    if ((flags & f460) && (sh.es || sh.version < 460)) return "requires GLSL 4.60";
+    if ((flags & fDerCtl) && !exts[kExtDerivControl]) return "requires '#extension GL_ARB_derivative_control'";
+    if ((flags & fTexSmp) && !exts[kExtTexSamples]) return "requires '#extension GL_ARB_shader_texture_image_samples'";
+    if ((flags & fVote) && !exts[kExtGroupVote]) return "requires '#extension GL_ARB_shader_group_vote'";
     if ((flags & fFrag) && sh.stage != Stage::kFragment) return "is only available in fragment shaders";
     if ((flags & fLod) && !exts[kExtTexLod]) return "requires '#extension GL_ARB_shader_texture_lod'";
     const bool gs5 = exts[kExtGpuShader5];
@@ -487,7 +515,8 @@ constexpr struct {
     const char* name;
     In in;
 } kImageFns[] = {
-    {"imageLoad", In::kImageLoad}, {"imageStore", In::kImageStore}, {"imageSize", In::kImageSize}, {"imageAtomicAdd", In::kImageAdd},
+    {"imageLoad", In::kImageLoad}, {"imageStore", In::kImageStore}, {"imageSize", In::kImageSize}, {"imageSamples", In::kImageSamples},
+    {"imageAtomicAdd", In::kImageAdd},
     {"imageAtomicMin", In::kImageMin}, {"imageAtomicMax", In::kImageMax}, {"imageAtomicAnd", In::kImageAnd}, {"imageAtomicOr", In::kImageOr},
     {"imageAtomicXor", In::kImageXor}, {"imageAtomicExchange", In::kImageExchange}, {"imageAtomicCompSwap", In::kImageCompSwap},
 };
@@ -496,9 +525,11 @@ constexpr struct {
 int resolve_image(const char* name, const Type* args, uint32_t n, const uint32_t* exts, BuiltinMatch& out, const char** msg) {
     for (const auto& f : kImageFns) {
         if (!str_eq(f.name, name)) continue;
-        const uint32_t need = f.in == In::kImageSize ? kExtImageSize : kExtImages;
+        const uint32_t need = f.in == In::kImageSize ? kExtImageSize : f.in == In::kImageSamples ? kExtTexSamples : kExtImages;
         if (!exts[need]) {
-            *msg = need == kExtImages ? "requires '#extension GL_ARB_shader_image_load_store'" : "requires '#extension GL_ARB_shader_image_size'";
+            *msg = need == kExtImages      ? "requires '#extension GL_ARB_shader_image_load_store'"
+                   : need == kExtImageSize ? "requires '#extension GL_ARB_shader_image_size'"
+                                           : "requires '#extension GL_ARB_shader_texture_image_samples'";
             return -3;
         }
         if (!n || args[0].base != Base::kImage || args[0].arr()) return -1;
@@ -509,6 +540,9 @@ int resolve_image(const char* name, const Type* args, uint32_t n, const uint32_t
         out.params[np++] = im, out.in = f.in, out.conv_mask = 0;
         if (f.in == In::kImageSize) {
             out.ret = mk(Base::kInt, im.samp == Samp::kCube ? 2 : nc);
+        } else if (f.in == In::kImageSamples) {
+            if (!ms) return -1;
+            out.ret = mk(Base::kInt);
         } else {
             out.params[np++] = mk(Base::kInt, nc);
             if (ms) out.params[np++] = mk(Base::kInt);
@@ -553,7 +587,7 @@ int resolve_texture(const Shader& sh, const char* name, const Type* args, uint32
         if (!str_eq(f.name, name)) continue;
         named = true;
         const bool ms = samp && (sMs & sb(sk)); // these types come with their extension
-        if (const char* u = unavailable(sh, ms ? fDesk : f.flags & ~skip, exts)) {
+        if (const char* u = unavailable(sh, ms ? f.flags & (fDesk | fTexSmp) : f.flags & ~skip, exts)) {
             *msg = u;
             return -3;
         }
@@ -573,6 +607,10 @@ int resolve_texture(const Shader& sh, const char* name, const Type* args, uint32
             if (!gather || ss.shadow || !exts[kExtGpuShader5]) continue;
             out.params[np++] = mk(Base::kInt); // the component
             if (finish(f.in, ret, np)) return 1;
+            continue;
+        }
+        if (f.in == In::kTexSamples) {
+            if (finish(f.in, mk(Base::kInt), np)) return 1;
             continue;
         }
         if (f.in != In::kTexSize) out.params[np++] = mk(Base::kInt, nc);
@@ -652,6 +690,9 @@ constexpr BiVar kBiVars[] = {
     {"gl_BaseVertexARB", Bi::kDrawParam, bVs, 0, true},
     {"gl_BaseInstanceARB", Bi::kDrawParam, bVs, 0, true},
     {"gl_DrawIDARB", Bi::kDrawParam, bVs, 0, true},
+    {"gl_BaseVertex", Bi::kDrawParam, bVs, 0, true},
+    {"gl_BaseInstance", Bi::kDrawParam, bVs, 0, true},
+    {"gl_DrawID", Bi::kDrawParam, bVs, 0, true},
     {"gl_ClipDistance", Bi::kClipDistance, bOut, 0, false},
     {"gl_ClipDistance", Bi::kClipDistance, bFs, 0, true},
     {"gl_CullDistance", Bi::kCullDistance, bOut, 0, false},
@@ -953,6 +994,7 @@ void prelude_text(const Shader& sh, bool gpu_shader4, Str& s) {
         }
         s << "int gl_InstanceIDARB;\nint gl_InstanceID;\nvec4 gl_Position;\nfloat gl_PointSize;\n";
         if (o.draw_parameters && sh.v140()) s << "uniform int gl_BaseVertexARB, gl_BaseInstanceARB, gl_DrawIDARB;\n";
+        if (o.draw_parameters && sh.version >= 460) s << "uniform int gl_BaseVertex, gl_BaseInstance, gl_DrawID;\n";
         if (v13 && o.vertex_layer) s << (o.max_viewports ? "int gl_Layer;\nint gl_ViewportIndex;\n" : "int gl_Layer;\n");
         if (v13 || gpu_shader4) s << "int gl_VertexID;\n";
         if (v13) s << "varying float gl_ClipDistance[];\n";

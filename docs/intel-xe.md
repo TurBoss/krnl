@@ -659,6 +659,9 @@ The same backend compiles for Haswell; `Gen` holds the differences. Facts follow
     would rasterize all streams.
   - Queries: `CL_INVOCATION_COUNT` and `SO_PRIM_STORAGE_NEEDED1..3` for generated primitives, `SO_NUM_PRIMS_WRITTEN0..3`.
   - Not yet run on hardware.
+- **Votes** (`kPipeFeat2GroupVote`, GL_ARB_shader_group_vote): a group is a thread. f0.0 is cleared, a compare writes the bits
+  of its running channels, and the flag register moves to a register that all channels read. Discarded pixels are masked out.
+  Not yet run on hardware.
 - **Stencil views** (`kFmtCapTexture` of `kS8Uint`, GL_ARB_stencil_texturing, GL_ARB_texture_stencil8; Gfx12 and Gfx6): the stencil byte is read
   as a channel of the packed linear texels, alpha of `R8G8B8A8_UINT` for Z24S8 and green of `R32G32_UINT` for Z32F S8X24
   (whose X24 bits are 0). The channel select moves it to red, and the border colour is the same in all channels.

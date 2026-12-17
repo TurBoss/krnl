@@ -95,7 +95,7 @@ struct ProgObj {
     uint32_t pvm = 0;                // fixed-function hardware: per-vertex materials among the attributes
     bool separable = false, retrievable = false; // glProgramParameteri, used by the next link
     bool linked_retrievable = false;             // GL_PROGRAM_BINARY_RETRIEVABLE_HINT as of the last link
-    uint32_t draw_param[3] = {};             // uniform of each DrawParam + 1, 0 if unused
+    uint32_t draw_param[3][2] = {};          // uniforms of each DrawParam + 1, 0 if unused: the ARB name and the one of GLSL 4.60
     uint32_t num_samples = 0;                // the same of gl_NumSamples
     uint32_t pipe_refs = 0;                  // stages of pipeline objects using the program
     ProgObj* join_src[sl::kLinkStages] = {}; // programs this one joins
@@ -1055,7 +1055,8 @@ uint32_t load_uniform(const ProgObj& p, const sl::Uniform& u, uint32_t i) {
 bool add_builtin(ProgObj& p, uint32_t i) {
     const char* nm = p.prg.str(p.prg.uniforms[i].name);
     if (p.prg.uniforms[i].draw_param) {
-        p.draw_param[nm[3] == 'D' ? kDrawId : nm[7] == 'V' ? kBaseVertex : kBaseInstance] = i + 1u; // gl_DrawID, gl_BaseVertex, gl_BaseInstance
+        uint32_t(&at)[2] = p.draw_param[nm[3] == 'D' ? kDrawId : nm[7] == 'V' ? kBaseVertex : kBaseInstance]; // gl_DrawID, gl_BaseVertex, gl_BaseInstance
+        at[at[0] != 0u] = i + 1u;
         return true;
     }
     if (str_eq("gl_NumSamples", 13, nm)) return p.num_samples = i + 1u, true;
@@ -1065,7 +1066,8 @@ bool add_builtin(ProgObj& p, uint32_t i) {
 
 void update_builtins(ProgObj& p) {
     for (uint32_t k = 0; k < 3; ++k)
-        if (p.draw_param[k]) store_uniform(p, p.prg.uniforms[p.draw_param[k] - 1u], 0, ctx().draw_param[k]);
+        for (const uint32_t u : p.draw_param[k])
+            if (u) store_uniform(p, p.prg.uniforms[u - 1u], 0, ctx().draw_param[k]);
     const GlContext& g = ctx();
     if (p.num_samples) store_uniform(p, p.prg.uniforms[p.num_samples - 1u], 0, draw_samples(g) ? draw_samples(g) : 1u);
     // Only uniforms reading a state group changed since the last update; generations are read first
@@ -1494,7 +1496,7 @@ void install_program(ProgObj& p, sl::Program& np, bool keep, bool own_vs, bool o
     p.storage_bind.clear(), p.image_unit.clear();
     cb_ok &= p.storage_bind.resize(p.prg.storage.size()) && p.image_unit.resize(p.prg.images.size());
     p.builtins.clear();
-    for (uint32_t& d : p.draw_param) d = 0u;
+    for (auto& d : p.draw_param) d[0] = d[1] = 0u;
     p.num_samples = 0u;
     for (uint32_t i = 0; i < p.prg.uniforms.size(); ++i) {
         const sl::Uniform& u = p.prg.uniforms[i];
@@ -2457,10 +2459,16 @@ void emit_textures(const ProgObj& p) {
     }
 }
 
-// LOD bias and range of every sampler for shaders applying texel offsets themselves
-void update_sampler_lod(ProgObj& p) {
+// Word w of the constants of stage s
+void store_word(ProgObj& p, uint32_t s, uint32_t at, uint32_t w) {
+    if (at < p.cb[s].size() && p.cb[s][at] != w) p.cb[s][at] = w, ++p.cb_gen[s];
+}
+
+// What shaders ask about their samplers: LOD bias and range to apply texel offsets themselves, samples per texel
+void update_sampler_words(ProgObj& p) {
     bool used = false;
     for (uint32_t slot : p.prg.sampler_lod) used |= slot != sl::kNoSlot;
+    for (uint32_t slot : p.prg.tex_samples) used |= slot != sl::kNoSlot;
     if (!used) return;
     GlContext& g = ctx();
     for (uint32_t i = 0; i < p.prg.samplers.size(); ++i) {
@@ -2468,11 +2476,14 @@ void update_sampler_lod(ProgObj& p) {
         if (!t || t->target == GL_TEXTURE_BUFFER) continue;
         const GlSampling& sm = unit_sampling(g, p.units[i], *t);
         const float v[3] = {sampling_lod_bias(g, p.units[i], sm), sm.min_lod, sm.max_lod};
-        for (uint32_t s = 0; s < sl::kLinkStages; ++s)
+        for (uint32_t s = 0; s < sl::kLinkStages; ++s) {
+            if (p.prg.tex_samples[s] != sl::kNoSlot && (p.prg.samplers[i].stages >> s & 1u))
+                store_word(p, s, p.prg.tex_samples[s] * 4u + p.prg.samplers[i].unit[s], t->samples);
             for (uint32_t c = 0; c < 3 && p.prg.sampler_lod[s] != sl::kNoSlot && (p.prg.samplers[i].stages >> s & 1u); ++c) {
                 uint32_t& w = p.cb[s][(p.prg.sampler_lod[s] + p.prg.samplers[i].unit[s]) * 4u + c];
                 if (w != fbits(v[c])) w = fbits(v[c]), ++p.cb_gen[s];
             }
+        }
     }
 }
 
@@ -2495,11 +2506,6 @@ void emit_block_buffers(const ProgObj& p) {
             emit(kKeyUbo + s * gpu::pipe::kMaxCbufs + at, w, 6);
         }
     }
-}
-
-// Word w of the constants of stage s
-void store_word(ProgObj& p, uint32_t s, uint32_t at, uint32_t w) {
-    if (at < p.cb[s].size() && p.cb[s][at] != w) p.cb[s][at] = w, ++p.cb_gen[s];
 }
 
 // Shader storage and atomic counter buffers, images, and the sizes of them shaders ask for
@@ -2544,7 +2550,7 @@ void emit_storage(ProgObj& p) {
             else w[5] = v.level, w[6] = v.first, w[7] = v.layers;
             emit(kKeyImage + s * gpu::pipe::kMaxImages + at, w, n);
             for (uint32_t c = 0; c < 4 && p.prg.image_size[ls] != sl::kNoSlot; ++c)
-                store_word(p, ls, (p.prg.image_size[ls] + at) * 4u + c, ok ? v.size[c] : 0u);
+                store_word(p, ls, (p.prg.image_size[ls] + at) * 4u + c, ok || c == 3u ? v.size[c] : 0u);
         }
     }
     st->wr_bufs = static_cast<Vec<uint32_t>&&>(bufs), st->wr_texs = static_cast<Vec<uint32_t>&&>(texs);
@@ -2576,7 +2582,7 @@ void emit_constants(ProgObj& p) {
     GlslState* st = S();
     update_builtins(p);
     emit_block_buffers(p);
-    update_sampler_lod(p);
+    update_sampler_words(p);
     emit_storage(p);
     for (uint32_t s = 0; s < sl::kLinkStages; ++s) {
         const uint32_t bs = bind_stage(p, s);
@@ -3549,6 +3555,8 @@ bool glsl_init() {
     // Its gathers, interpolation functions and gl_SampleMaskIn come with these
     o.gpu_shader5 = o.max_version >= 150 && caps.max_vertex_streams >= o.max_vertex_streams && caps.max_gather_comps >= 4u && o.sample_shading && xfb_ok();
     tess_limits(o), storage_limits(o);
+    o.group_vote = caps.features2 & abi::kPipeFeat2GroupVote;
+    o.derivative_control = o.max_version >= 130 && (caps.features2 & abi::kPipeFeat2FineDerivatives);
     o.uniform_blocks = true, o.max_block_size = lim(caps.max_cbuf_vec4s, 4096) * 16u;
     auto grp = [st](uint32_t key, uint32_t n, uint32_t bit) {
         for (uint32_t i = 0; i < n; ++i) st->key_grp[key + i] = static_cast<uint8_t>(1u + sg_index(bit));
@@ -4710,10 +4718,10 @@ ProgObj* mix_build_program(const ProgObj& g, const ArbProg& ap, uint32_t stage, 
         }
         prg.vs = static_cast<SH::Module&&>(m);
         prg.int_outputs = gp.int_outputs, prg.sampler_lod[1] = gp.sampler_lod[1];
-        prg.sbuf_size[1] = gp.sbuf_size[1], prg.image_size[1] = gp.image_size[1];
+        prg.sbuf_size[1] = gp.sbuf_size[1], prg.image_size[1] = gp.image_size[1], prg.tex_samples[1] = gp.tex_samples[1];
     } else {
         prg.flags = gp.flags & sl::kPrgVertexId, prg.sampler_lod[0] = gp.sampler_lod[0];
-        prg.sbuf_size[0] = gp.sbuf_size[0], prg.image_size[0] = gp.image_size[0];
+        prg.sbuf_size[0] = gp.sbuf_size[0], prg.image_size[0] = gp.image_size[0], prg.tex_samples[0] = gp.tex_samples[0];
         ok = ok && vec_copy(prg.attribs, gp.attribs);
         // Fragment program samplers after the vertex shader's, mapped to their GL texture units
         uint8_t index_of[256] = {};
@@ -5837,7 +5845,7 @@ ProgObj* pix_variant(ProgObj& src, PixDraw kind) {
     a.type = sl::GlType::kVec2, a.name = 4, a.location = 1;
     ok = ok && prg.attribs.push(a);
     prg.uniform_vec4s[0] = kPixRasterSlots, prg.uniform_vec4s[1] = fslots;
-    prg.sbuf_size[1] = src.prg.sbuf_size[1], prg.image_size[1] = src.prg.image_size[1];
+    prg.sbuf_size[1] = src.prg.sbuf_size[1], prg.image_size[1] = src.prg.image_size[1], prg.tex_samples[1] = src.prg.tex_samples[1];
     ok = ok && !vs.failed() && !fs.failed() && SH::validate(vs) && SH::validate(fs) &&
          prg.defaults[0].resize(size_t{kPixRasterSlots} * 4u) && vec_copy(prg.defaults[1], src.prg.defaults[1]) &&
          p->cb[0].resize(size_t{kPixRasterSlots} * 4u) && vec_copy(p->cb[1], src.cb[1]);

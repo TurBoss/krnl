@@ -1033,8 +1033,8 @@ bool Parser::check_image(In in, uint32_t arg) {
     const uint8_t f = mem_flags(arg);
     const Symbol* s = root(arg);
     const char* why = nullptr;
-    if (in != In::kImageStore && in != In::kImageSize && (f & kMemWriteOnly)) why = "image is writeonly";
-    else if (in != In::kImageLoad && in != In::kImageSize && (f & kMemReadOnly)) why = "image is readonly";
+    if (in != In::kImageStore && !is_image_query(in) && (f & kMemWriteOnly)) why = "image is writeonly";
+    else if (in != In::kImageLoad && !is_image_query(in) && (f & kMemReadOnly)) why = "image is readonly";
     else if (is_image_atomic(in) && s && s->format && s->format != 0x8235 && s->format != 0x8236) // GL_R32I, GL_R32UI
         why = "atomic operations require an image of format r32i or r32ui";
     if (why) error_n(arg, why);
@@ -1106,7 +1106,8 @@ uint32_t Parser::call(uint32_t name, Vec<uint32_t>& args, const Token& at) {
             }
         }
         if (is_image(bm.in) && !check_image(bm.in, args[0])) return err_node(at);
-        if (bm.in == In::kImageSize) sh.flags |= kShImageSize;
+        if (is_image_query(bm.in)) sh.flags |= kShImageSize;
+        if (bm.in == In::kTexSamples) sh.flags |= kShTexSamples;
         if (const uint32_t o = tex_offset_arg(bm.in); o && !is_const(args[o])) {
             error_n(args[o], "texel offset must be a constant expression");
             return err_node(at);
@@ -1406,7 +1407,7 @@ uint32_t Parser::primary() {
             error(t, "gl_InstanceID requires '#extension GL_ARB_draw_instanced'");
             return err_node(t);
         }
-        if (sh.syms[e->id].bi == Bi::kDrawParam && !ext[kExtDrawParams]) {
+        if (sh.syms[e->id].bi == Bi::kDrawParam && !ext[kExtDrawParams] && str_ends(sh.names.str(t.val), "ARB")) {
             error(t, "draw parameters require '#extension GL_ARB_shader_draw_parameters'");
             return err_node(t);
         }

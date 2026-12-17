@@ -101,7 +101,8 @@ constexpr const char* kExtNames[] = {"GL_ARB_texture_rectangle", "GL_OES_standar
                                      "GL_ARB_shader_storage_buffer_object", "GL_ARB_shader_atomic_counters", "GL_ARB_shader_atomic_counter_ops",
                                      "GL_ARB_shader_image_load_store", "GL_ARB_shader_image_size", "GL_ARB_compute_shader",
                                      "GL_ARB_tessellation_shader", "GL_ARB_gpu_shader5", "GL_EXT_gpu_shader4",
-                                     "GL_ARB_shader_subroutine"};
+                                     "GL_ARB_shader_subroutine", "GL_ARB_derivative_control", "GL_ARB_shader_texture_image_samples",
+                                     "GL_ARB_shader_group_vote"};
 static_assert(sizeof(kExtNames) / sizeof(kExtNames[0]) == kNumExt);
 
 struct Lexer {
@@ -1021,7 +1022,8 @@ void Pp::do_version(const Token* t, size_t n) {
     const uint32_t v = t[0].val;
     if (v == 100) {
         sh.es = true;
-    } else if ((v == 110 || v == 120 || v == 130 || v == 140 || v == 150 || v == 330 || v == 400 || v == 410 || v == 420 || v == 430) && v <= sh.opt.max_version && !sh.opt.es) {
+    } else if ((v == 110 || v == 120 || v == 130 || v == 140 || v == 150 || v == 330 || v == 400 || v == 410 || v == 420 || v == 430 || v == 440 || v == 450 ||
+                v == 460) && v <= sh.opt.max_version && !sh.opt.es) {
         sh.es = false;
     } else {
         Str s;
@@ -1045,7 +1047,7 @@ bool Pp::in_version(uint32_t id) const {
         {400, kExtSubroutine},
         {410, kExtSeparate}, {410, kExtViewport}, {420, kExt420Pack}, {420, kExtConsDepth}, {420, kExtPacking}, {420, kExtCounters},
         {420, kExtImages}, {430, kExtAoA}, {430, kExtUniformLoc}, {430, kExtTexLevels}, {430, kExtSsbo}, {430, kExtImageSize},
-        {430, kExtCompute}, {430, kExtFragLayer},
+        {430, kExtCompute}, {430, kExtFragLayer}, {440, kExtEnhanced}, {450, kExtCullDist}, {450, kExtDerivControl}, {450, kExtTexSamples},
     };
     for (const auto& p : kPart)
         if (p.ext == id && !sh.es && sh.version >= p.version) return true;
@@ -1084,6 +1086,9 @@ bool Pp::unsupported(uint32_t id) const {
     case kExtGpuShader5: return !o.gpu_shader5;
     case kExtGpuShader4: return o.max_version < 130;
     case kExtSubroutine: return o.max_version < 150;
+    case kExtDerivControl: return !o.derivative_control;
+    case kExtTexSamples: return !o.texture_ms;
+    case kExtGroupVote: return o.max_version < 130;
     default: return false;
     }
 }

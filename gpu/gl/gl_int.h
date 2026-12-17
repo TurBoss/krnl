@@ -1198,7 +1198,7 @@ abi::PipeFmt image_unit_fmt(GLenum format); // texel format of an image unit's a
 // Image a unit refers to for a variable of IR target ir; kNone handle when its accesses are undefined
 struct ImageView {
     GlTexture* tex;
-    uint32_t   handle, level, first, layers, size[4]; // size: as imageSize() returns it
+    uint32_t   handle, level, first, layers, size[4]; // size: as imageSize() returns it, then the samples
     abi::PipeFmt fmt;
 };
 bool image_view(const GlImageUnit& u, GLenum type, ImageView& v);

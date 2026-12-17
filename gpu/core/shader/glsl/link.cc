@@ -492,6 +492,7 @@ void Linker::layout_uniforms() {
         if ((st(s).flags & kShTexOffset) && ssamp[s]) p.sampler_lod[s] = n, n += ssamp[s];
         if ((st(s).flags & kShBufLength) && sbufs[s]) p.sbuf_size[s] = n, n += (sbufs[s] + 3) / 4;
         if ((st(s).flags & kShImageSize) && simg[s]) p.image_size[s] = n, n += simg[s];
+        if ((st(s).flags & kShTexSamples) && ssamp[s]) p.tex_samples[s] = n, n += (ssamp[s] + 3) / 4;
         if (simg[s] > opt.max_images[kind(s)]) error("too many images in the ", stage_name(s), " shader");
         p.uniform_vec4s[s] = n;
         if (n > opt.max_uniform_vec4s) {
@@ -1647,7 +1648,7 @@ bool Linker::lower(uint32_t s, Module& m) {
     Vec<uint8_t> targets;
     for (const SamplerUnit& u : p.samplers) targets.push(static_cast<uint8_t>(u.target));
     LowerIn in{&st(s), links[s].data(), p.uniform_vec4s[s], targets.data(), static_cast<uint32_t>(targets.size()), &p.log, p.sampler_lod[s],
-               next(s) != kNone && next(s) != kLinkFragment ? &p.stage(next(s)).inputs : nullptr, p.sbuf_size[s], p.image_size[s], 0, {}};
+               next(s) != kNone && next(s) != kLinkFragment ? &p.stage(next(s)).inputs : nullptr, p.sbuf_size[s], p.image_size[s], p.tex_samples[s], 0, {}};
     if (!lower_shader(in, m)) return false;
     // Constant array data follows the stage's uniforms and size slots in its constant buffer
     if (!in.const_data.empty()) {
@@ -1817,7 +1818,7 @@ void reset(Program& out) {
     out.strings.reset(), out.uniforms.reset(), out.locations.reset(), out.blocks.reset(), out.samplers.reset(), out.attribs.reset();
     out.storage.reset(), out.counters.reset(), out.buffer_vars.reset(), out.images.reset();
     for (uint32_t s = 0; s < kLinkStages; ++s) {
-        out.uniform_vec4s[s] = 0, out.spare[s] = out.sampler_lod[s] = out.sbuf_size[s] = out.image_size[s] = kNoSlot;
+        out.uniform_vec4s[s] = 0, out.spare[s] = out.sampler_lod[s] = out.sbuf_size[s] = out.image_size[s] = out.tex_samples[s] = kNoSlot;
         out.defaults[s].reset();
     }
     out.log.reset(), out.io_in.reset(), out.io_out.reset(), out.inputs.reset(), out.outputs.reset();
