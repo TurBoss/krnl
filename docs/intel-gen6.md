@@ -357,10 +357,12 @@ five such kills the next client waited 10 s each time; free pages: 938599 before
 same program ended normally five times: 938370 each time after the next allocation. What took the pages of the first round is not known.
 
 `dbits` draws triangles with the depth of the fixed function, then again with `gl_FragDepth = gl_FragCoord.z` and `GL_EQUAL`, and
-counts the samples. It covers 16, 24 and 32F bits, 1 and 4 samples (these shaded per sample), two polygon offsets, depth clamping
+counts the samples. It covers 24 and 32F bits, 1 and 4 samples (these shaded per sample), two polygon offsets, depth clamping
 alone and with an offset, a reversed depth range, and triangles of 3 to 256 pixels or clipped ones. On the MacBook Air
-(`8086:0116`) with the server of main c74b1f31, one run of 1.15 s, all samples were equal in all 180 cases. A control one step
-beside the right depth passed for none. Not covered: lines, points, and 4 samples shaded per pixel.
+(`8086:0116`) with the server of main c74b1f31, one run of 1.15 s, all samples were equal. A control one step beside the right
+depth passed for none. 60 of the 180 cases of that run were named 16 bit, but libGL stores `GL_DEPTH_COMPONENT16` with 24 bits, so
+they are a repetition. Not covered: 4 samples shaded per pixel. Added later and not run on hardware yet: lines and points, how the
+fixed function rounds to 24 bits, and `depth-coord` of `vksuite`, which does the same with the 16 bit depth of Vulkan.
 
 `bigbuf [MiB [held MiB [kind [seconds]]]]` draws to, copies, uploads to and reads back more targets than the pool holds. Before colour
 and depth buffers got system pages, each draw to a renderbuffer failed with GL_INVALID_OPERATION once the pool was full. Now 640 MiB of
