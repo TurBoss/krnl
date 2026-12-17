@@ -133,7 +133,8 @@ void caps_hook(FbDev* self, abi::PipeCaps& c) {
         c.max_tess_vec4s = eu::kMaxAttrs, c.max_patch_vec4s = 32, c.max_tess_total_vec4s = 1024;
     }
     if (hw.storage_range) c.max_gfx_storage_bufs = P::kMaxGfxStorageBufs, c.max_storage_range = hw.storage_range;
-    if (hw.gfx_stores) c.features2 |= abi::kPipeFeat2FragmentStores | abi::kPipeFeat2VertexStores, c.max_gfx_images = P::kMaxGfxImages;
+    if (hw.gfx_stores) c.features2 |= abi::kPipeFeat2FragmentStores, c.max_gfx_images = P::kMaxGfxImages;
+    if (hw.gfx_stores) c.features2 |= hw.vertex_storage ? abi::kPipeFeat2VertexStores : abi::kPipeFeat2FragmentStorage;
     if (hw.stream_out) c.features |= abi::kPipeFeatStreamOut;
     if (hw.cube_arrays) c.features |= abi::kPipeFeatTexCubeArray;
     if (kCompute && hw.compute) {

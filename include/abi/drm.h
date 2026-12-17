@@ -519,6 +519,8 @@ constexpr uint32_t kPipeFeat2StencilTarget = 1u << 21;   // kPipeSetTargets with
 constexpr uint32_t kPipeFeat2Glsl150 = 1u << 22;
 // Active GLSL program changes may share a command stream without a submit.
 constexpr uint32_t kPipeFeat2ProgramBatch = 1u << 23;
+// max_gfx_storage_bufs and max_gfx_images hold for fragment shaders only, the other graphics stages have no slots
+constexpr uint32_t kPipeFeat2FragmentStorage = 1u << 24;
 
 // Limits of the executing backend; 0 = no fixed limit. Point size and line width are f32 bits.
 struct PipeCaps {

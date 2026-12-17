@@ -179,7 +179,9 @@ Measured on HD 3000 with a probe that offers stores, 1024 pixels with one store 
 | writes its own depth | 1024 | 1024 | 0 |
 | OpenGL asks for | 1024 | 1024 | 1024 |
 
-What the driver does about it. Nothing offers stores in fragment shaders yet:
+What the driver does about it. Nothing offers stores in fragment shaders yet. When they come, only fragment shaders get
+storage slots (`HwCaps::vertex_storage` false, `kPipeFeat2FragmentStorage`); the other stages read storage buffers through
+constant buffers and storage images through texture units, as before:
 
 | Draw | What it takes |
 |---|---|

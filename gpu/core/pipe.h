@@ -43,9 +43,16 @@ bool fmt_is_texel(PipeFmt f);   // texel buffers: textures and three whole 32-bi
 
 constexpr uint32_t kMaxTargets = 8, kMaxVertexBuffers = 16, kMaxAttribs = 16, kMaxCbufs = 16, kMaxUnits = 32;
 constexpr uint32_t kStages = 6, kGfxStages = 2; // vertex, fragment, compute, geometry, control, evaluation
-constexpr uint32_t kStageCs = 2, kStageGs = 3, kStageTcs = 4, kStageTes = 5;
+constexpr uint32_t kStageFs = 1, kStageCs = 2, kStageGs = 3, kStageTcs = 4, kStageTes = 5;
 constexpr uint32_t kMaxStorageBufs = 32, kMaxImages = 32;
 constexpr uint32_t kMaxGfxStorageBufs = 16, kMaxGfxImages = 16; // per graphics stage (PipeCaps::max_gfx_storage_bufs, max_gfx_images)
+// Slots of one graphics stage
+inline uint32_t gfx_storage_bufs(const abi::PipeCaps& c, bool fragment) {
+    return fragment || !(c.features2 & abi::kPipeFeat2FragmentStorage) ? c.max_gfx_storage_bufs : 0;
+}
+inline uint32_t gfx_images(const abi::PipeCaps& c, bool fragment) {
+    return fragment || !(c.features2 & abi::kPipeFeat2FragmentStorage) ? c.max_gfx_images : 0;
+}
 constexpr uint32_t kMaxSamples = 16;
 // x, y of each sample in the pixel for 1, 2, 4, 8 or 16 samples: the standard locations of Vulkan and Direct3D
 const float (*sample_positions(uint32_t samples))[2];

@@ -1021,8 +1021,9 @@ int32_t gfx_image_slot(fb::FbDev* dev, uint32_t stage, uint32_t slot) {
     if (stage == pipe::kStageCs) return 0;
     abi::PipeCaps caps;
     pipe_caps(dev, caps);
-    if (!caps.max_gfx_images) return abi::kErrNotImpl;
-    return slot >= caps.max_gfx_images || slot >= pipe::kMaxGfxImages ? abi::kErrInval : 0;
+    const uint32_t n = pipe::gfx_images(caps, stage == pipe::kStageFs);
+    if (!n) return abi::kErrNotImpl;
+    return slot >= n || slot >= pipe::kMaxGfxImages ? abi::kErrInval : 0;
 }
 
 // Storage buffers and images of a graphics stage: below the slots of the caps, written where the stage may
@@ -1030,12 +1031,13 @@ bool gfx_storage_ok(fb::FbDev* dev, const shader::Module& m) {
     if (m.sbufs.empty() && m.images.empty()) return true;
     abi::PipeCaps caps;
     pipe_caps(dev, caps);
-    const uint32_t bit = m.stage == shader::Stage::kFragment ? abi::kPipeFeat2FragmentStores : abi::kPipeFeat2VertexStores;
-    const bool stores = caps.features2 & bit;
+    const bool fs = m.stage == shader::Stage::kFragment;
+    const bool stores = caps.features2 & (fs ? abi::kPipeFeat2FragmentStores : abi::kPipeFeat2VertexStores);
+    const uint32_t bufs = pipe::gfx_storage_bufs(caps, fs), images = pipe::gfx_images(caps, fs);
     for (const shader::StorageBuf& b : m.sbufs)
-        if ((b.writes && !stores) || b.binding >= caps.max_gfx_storage_bufs || b.binding >= pipe::kMaxGfxStorageBufs) return false;
+        if ((b.writes && !stores) || b.binding >= bufs || b.binding >= pipe::kMaxGfxStorageBufs) return false;
     for (const shader::Image& i : m.images)
-        if ((i.writes && !stores) || i.unit >= caps.max_gfx_images || i.unit >= pipe::kMaxGfxImages) return false;
+        if ((i.writes && !stores) || i.unit >= images || i.unit >= pipe::kMaxGfxImages) return false;
     return true;
 }
 
@@ -2747,8 +2749,9 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, FileId file, const uint8_t* cm
         if (stage != pipe::kStageCs) {
             abi::PipeCaps caps;
             pipe_caps(dev, caps);
-            if (!caps.max_gfx_storage_bufs) return abi::kErrNotImpl;
-            if (slot >= caps.max_gfx_storage_bufs || slot >= pipe::kMaxGfxStorageBufs) return abi::kErrInval;
+            const uint32_t n = pipe::gfx_storage_bufs(caps, stage == pipe::kStageFs);
+            if (!n) return abi::kErrNotImpl;
+            if (slot >= n || slot >= pipe::kMaxGfxStorageBufs) return abi::kErrInval;
             pc.gfx_sbuf[stage][slot] = {arg(3), arg(4), arg(5)};
             st.dirty |= pipe::kDirtyCbufs;
             return 0;

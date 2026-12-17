@@ -421,7 +421,8 @@ A failed mode set falls back to the EDID's preferred timing. The sequence is tha
   the texels: typed reads do not have all formats. The PRM (3D-Media-GPGPU Engine, p. 213) has two lists with the same title and an
   empty project column. The first ends at 64 bits (`R16G16B16A16_UINT`) and fits what Mesa does on Haswell, the second has 128 bit
   formats, too. Which one is for Haswell is open. Such a surface has at most 1 GiB (`HwCaps::raw_range`, Haswell PRM,
-  `RENDER_SURFACE_STATE`, Height). Sandy Bridge counts 16 bytes an entry, up to 2 GiB.
+  `RENDER_SURFACE_STATE`, Height). Sandy Bridge counts 16 bytes an entry, up to 2 GiB, for storage buffers; its images have
+  one byte an entry and end at 2^27 bytes (V4P1 2.11.2.1.1).
 - The counts of an indirect dispatch must not be 0 (Haswell PRM volume 7, "MMIO Registers for GPGPU Indirect Dispatch"). With
   0 x 5 x 5 groups the render engine of a Surface Pro 3 did not get done within minutes. A predicate skips such a walker.
 - All graphics stages read and write storage buffers and images (`HwCaps::storage_range`, `gfx_stores`), as compute shaders do.
