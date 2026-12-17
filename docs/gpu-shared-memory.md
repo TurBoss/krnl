@@ -1,6 +1,8 @@
 # GPU access to the memory of programs
 
-Status: plan, nothing of it is built, and the user has not decided to build it yet. It applies to all GPU drivers, old and new.
+Status: decided as the direction of the project (2026-12-17): avoid expensive copies and double shadow copies wherever possible,
+in the long run zero copy, with DMA straight from and to the pages of programs, which the GPU reaches through its page tables. It
+applies to all GPU drivers, old and new. The kernel part of step 1 is in main, the rest is not built yet.
 "To check" marks what has not been verified in our code, in Linux or on hardware.
 
 ## Today
@@ -16,8 +18,8 @@ streams, up to `kDrmShmBulkBytes` (16 MiB) for large uploads, one round trip eac
 | Reads | GPU memory -> shared memory -> program, after a wait |
 
 - Writes between draws cost a copy by the GPU on top (`rect_upload()` of the Intel drivers), so that they stay in order.
-- **Vulkan sends a memory object again in full with every submit while it is mapped** (`mem_gem()`, `upload_epoch`).
-  Programs keep memory mapped, so a small change in a 64 MiB object moves 64 MiB, twice.
+- Vulkan compares mapped memory with a second copy (`Memory::known`) and sends only the bytes that changed. That replaced sending
+  all of it with every submit, but it is a double shadow copy, and the comparison reads the whole object. Shared buffers remove both.
 - Measured on the G86 (nv-tesla) by its session: with the piglit test streaming-texture-leak about 30 % of the samples are in the copy of
   gpu-srv from the shared memory into the staging memory of the driver.
 - A BO with `kGemFlagShm` can be mapped by the client, but it has one page and the GPU does not see it.
@@ -108,7 +110,7 @@ Each step can be merged on its own and is measured against step 0.
 0. **Measure**: a test program for buffer and texture uploads, streaming, and reads from 4 KiB to 64 MiB, in MB/s and CPU time.
 1. **Kernel**: addresses of a range, highest address for single pages. Tests in tasktest.
 2. **Shared buffers** in gpu-srv with the software path, then `hw_sys_map` for intel-gen6. Vulkan first, it gains the most. This
-   comes after the rework of `VkFence` and `vkQueueSubmit`: without a copy, a fence that is signalled early is wrong.
+   was waiting for the rework of `VkFence` and `vkQueueSubmit`, which is in main now: a fence signals when the GPU is done.
 3. **Buffers of libGL**, with new memory for buffers in use.
 4. **Staging** for textures and reads from a BO, intel-gen6 and the CPU copy for all others.
 5. **Other new cards**, each by the session that owns the driver: intel-xe; amd-gcn, where `sys_take()` already maps single pages;
@@ -116,7 +118,8 @@ Each step can be merged on its own and is measured against step 0.
 6. **Old cards**: i965 and i915 with the GTT, r600 and r300 with the PCIe GART, radeon with the PCI GART, then mga with
    contiguous staging pieces of at most `kDmaAllocMaxPages`. A card of each kind has to be at hand for the test.
 7. **User memory**: the kernel call, then `VK_EXT_external_memory_host` and large `glTexImage2D` calls. Here the client does name the
-   memory, against the rule for kinds 1 and 2, so this step needs a decision of its own.
+   memory, against the rule for kinds 1 and 2. It is part of the goal; how the pages are held safely (see Interface, kind 3)
+   has to be settled before it is built.
 8. **Page tables per program** (PPGTT on Gen6 and Gen7.5, VMIDs on GCN, a VM per client on NVIDIA). They keep shaders out of the
    memory of others and are the condition for command buffers written by the program itself.
 
