@@ -229,24 +229,35 @@ struct Opt {
     // components become immediates, and what then folds is folded
     bool propagate() {
         const size_t n = size_t{m.temps} * 4;
-        Vec<uint32_t> val, saved;
-        Vec<uint8_t> known, kn_saved;
+        Vec<uint32_t> val, stamp;
+        Vec<uint8_t> known;
+        // Inside IF frames every change logs the component's previous state, so a branch undoes and merges only what it
+        // changed; thens holds the then states of the frames in their ELSE part
+        struct Cell {
+            uint32_t k, val;
+            uint8_t known;
+        };
+        Vec<Cell> log, thens;
         struct Frame {
-            Op op;
-            uint32_t at;     // first state of the frame in saved / kn_saved
+            uint32_t at, then_at; // first entry of the frame in log and thens
             bool has_else;
         };
         Vec<Frame> frames;
+        uint32_t epoch = 0;
         if (!val.resize(n) || !known.resize(n)) return false;
         for (uint8_t& k : known) k = 0;
-        auto push_state = [&]() {
-            const uint32_t at = static_cast<uint32_t>(saved.size());
-            saved.append(val.data(), n), kn_saved.append(known.data(), n);
-            return at;
+        auto put = [&](size_t k, uint8_t kn, uint32_t v) {
+            if (known[k] == kn && (!kn || val[k] == v)) return;
+            if (!frames.empty()) log.push({static_cast<uint32_t>(k), val[k], known[k]});
+            known[k] = kn, val[k] = v;
+        };
+        // The merged state keeps a constant only where both arms have it
+        auto meet = [&](const Cell& other) {
+            if (!(other.known && known[other.k] && other.val == val[other.k])) put(other.k, 0, val[other.k]);
         };
         auto forget = [&](uint32_t t, uint8_t mask) {
             for (uint8_t c = 0; c < 4; ++c)
-                if (mask & (1u << c)) known[size_t{t} * 4 + c] = 0;
+                if (mask & (1u << c)) put(size_t{t} * 4 + c, 0, val[size_t{t} * 4 + c]);
         };
         // Components the instruction writes become unknown (relative writes: the whole array)
         auto clobber = [&](const Inst& in) {
@@ -283,25 +294,35 @@ struct Opt {
                     changed = true;
                     continue;
                 }
-                frames.push({Op::kIf, push_state(), false});
+                if (stamp.size() < n && !stamp.resize(n)) return changed;
+                frames.push({static_cast<uint32_t>(log.size()), static_cast<uint32_t>(thens.size()), false});
                 break;
             }
             case Op::kElse:
                 if (frames.empty()) return changed;
-                frames.back().has_else = true;
-                for (size_t k = 0; k < n; ++k) { // the then state goes into the frame, the state before the IF comes back
-                    const uint32_t v = saved[frames.back().at + k];
-                    const uint8_t kv = kn_saved[frames.back().at + k];
-                    saved[frames.back().at + k] = val[k], kn_saved[frames.back().at + k] = known[k];
-                    val[k] = v, known[k] = kv;
-                }
+            {
+                // the then state of what the arm changed goes into thens, the state before the IF comes back
+                Frame& f = frames.back();
+                f.has_else = true, ++epoch;
+                for (size_t e = f.at; e < log.size(); ++e)
+                    if (stamp[log[e].k] != epoch) stamp[log[e].k] = epoch, thens.push({log[e].k, val[log[e].k], known[log[e].k]});
+                for (size_t e = log.size(); e-- > f.at;) val[log[e].k] = log[e].val, known[log[e].k] = log[e].known;
+                log.resize(f.at);
                 break;
+            }
             case Op::kEndIf: {
                 if (frames.empty()) return changed;
-                const uint32_t at = frames.back().at;
-                for (size_t k = 0; k < n; ++k)
-                    if (!kn_saved[at + k] || saved[at + k] != val[k]) known[k] = 0;
-                saved.resize(at), kn_saved.resize(at), frames.pop();
+                // the other arm's state: the then states, else the oldest logged one (the state before the IF)
+                const Frame f = frames.back();
+                frames.pop();
+                ++epoch;
+                for (size_t e = f.then_at; e < thens.size(); ++e) stamp[thens[e].k] = epoch, meet(thens[e]);
+                for (size_t e = f.at, end = log.size(); e < end; ++e) {
+                    const Cell c = log[e];
+                    if (stamp[c.k] != epoch) stamp[c.k] = epoch, meet(c);
+                }
+                thens.resize(f.then_at);
+                if (frames.empty()) log.clear();
                 break;
             }
             case Op::kLoop:
@@ -385,7 +406,7 @@ struct Opt {
                 for (uint8_t c = 0; c < 4; ++c)
                     if (in.dst.mask & (1u << c)) {
                         const size_t at = size_t{in.dst.index} * 4 + c;
-                        known[at] = 1, val[at] = m.imm[in.src[0].index * 4 + swz_comp(in.src[0].swizzle, c)];
+                        put(at, 1, m.imm[in.src[0].index * 4 + swz_comp(in.src[0].swizzle, c)]);
                     }
         }
         return changed;
