@@ -199,6 +199,7 @@ struct Parser {
     bool erroneous(uint32_t n) const { return ty(n).err(); }
 
     bool v130() const { return !sh.es && sh.version >= 130; }
+    bool int130() const { return v130() || ext[kExtGpuShader4]; } // integer types, operators and varyings
     bool allow_conv() const { return !sh.es && sh.version >= 120; }
     bool can_conv(const Type& from, const Type& to) const {
         return allow_conv() && from.integer() && to.base == Base::kFloat && !from.arr() && !to.arr() &&
@@ -443,7 +444,7 @@ uint32_t Parser::unary(Uop op, uint32_t a, const Token& at) {
         return fold(node(NK::kUnary, t, at, a, kNone, kNone, kNone, op));
     }
     if (op == kBitNot) {
-        if (!v130()) {
+        if (!int130()) {
             error(at, "operator '~' requires GLSL 1.30");
             return err_node(at);
         }
@@ -494,7 +495,7 @@ Type Parser::arith(Bop op, uint32_t& l, uint32_t& r, const Token& at) {
 // Result type of % << >> & | ^ (GLSL 1.30 section 5.9): no implicit conversions
 Type Parser::int_arith(Bop op, uint32_t l, uint32_t r, const Token& at) {
     const Type a = ty(l), b = ty(r);
-    if (!v130()) {
+    if (!int130()) {
         error(at, "integer operators '%', '<<', '>>', '&', '|' and '^' require GLSL 1.30");
         return err_type();
     }
@@ -1267,7 +1268,7 @@ uint32_t Parser::primary() {
             error(t, m.c_str());
             return err_node(t);
         }
-        if (sh.syms[e->id].bi == Bi::kInstanceId && !ext[kExtInstanced]) {
+        if (sh.syms[e->id].bi == Bi::kInstanceId && !ext[kExtInstanced] && !ext[kExtGpuShader4]) {
             error(t, "gl_InstanceID requires '#extension GL_ARB_draw_instanced'");
             return err_node(t);
         }
@@ -1565,10 +1566,17 @@ bool Parser::parse_quals(Quals& q) {
             continue;
         }
         const uint16_t interp = is(T::kFlat) ? kSymFlat : is(T::kSmooth) ? kSymSmooth : is(T::kNoPerspective) ? kSymNoPersp : 0;
-        const bool io = (v130() && (is(T::kIn) || is(T::kOut) || is(T::kInout))) || ((is(T::kIn) || is(T::kOut)) && (t.flags & kTokIo) && global());
+        // GL_EXT_gpu_shader4 also takes a global 'out' for fragment shader outputs (Mesa ast_to_hir.cpp)
+        const bool io = (v130() && (is(T::kIn) || is(T::kOut) || is(T::kInout))) || ((is(T::kIn) || is(T::kOut)) && (t.flags & kTokIo) && global()) ||
+                        (fs && ext[kExtGpuShader4] && is(T::kOut) && global());
         const bool storage = io || is(T::kConst) || is(T::kAttribute) || is(T::kUniform) || is(T::kVarying) || is(T::kBuffer) || is(T::kShared);
         const bool prec = relaxed() && (is(T::kLowp) || is(T::kMediump) || is(T::kHighp));
         const uint32_t rank = is(T::kLayout) ? 0 : is(T::kInvariant) ? 1 : interp || is(T::kCentroid) ? 2 : 3;
+        // GL_EXT_gpu_shader4 declares fragment shader outputs 'varying out'
+        if (fs && ext[kExtGpuShader4] && is(T::kOut) && q.q == Qual::kVarying && st.kind == T::kVarying && last == 3) {
+            q.q = Qual::kFragOut, st = t;
+            continue;
+        }
         if ((rank == 3 && !storage && !prec) || (!rank && !global())) break;
         if (!relaxed() && (rank < last || (rank == last && (rank == 3 || rank == 1)) || (!rank && q.layout))) break;
         last = rank;
@@ -1600,7 +1608,8 @@ bool Parser::parse_quals(Quals& q) {
         }
     }
     const bool between = q.q == Qual::kVarying || q.q == Qual::kGeomIn; // two shader stages
-    if (q.interp && !(q.io && between)) {
+    // GL_EXT_gpu_shader4 allows them on 'varying' too
+    if (q.interp && !((q.io || ext[kExtGpuShader4]) && between)) {
         error(st, "interpolation qualifiers require a vertex shader output or fragment shader input");
         return false;
     }
@@ -1951,7 +1960,7 @@ void Parser::stage_layout(const Quals& q) {
 // Shader inputs and outputs are numeric, from GLSL 1.50 on also structures of such members
 bool Parser::io_base_ok(const Type& t) const {
     if (t.base == Base::kStruct) return sh.v150() && !has_base(sh, t, Base::kBool) && !has_sampler(sh, t);
-    return t.base == Base::kFloat || (t.integer() && v130());
+    return t.base == Base::kFloat || (t.integer() && int130());
 }
 
 // Redeclaration of the built-in block: gives arrays their size and hides the members it leaves out
@@ -2152,6 +2161,8 @@ Type Parser::struct_spec() {
     advance();
     uint32_t name = kNone;
     if (is(T::kIdent)) name = cur().val, advance();
+    // GLSL 1.10 section 3.7 reserves "gl_" identifiers; Mesa applies it to structure and member names too
+    if (!builtin && name != kNone && starts_with(sh.names.str(name), "gl_")) error(at, "identifiers starting with 'gl_' are reserved");
     if (!expect(T::kLBrace, "expected '{' in structure definition")) return err_type();
     if (!global() && !builtin && name != kNone && lookup_local(name)) {
         error(at, "structure name redefined in this scope");
@@ -2171,6 +2182,7 @@ Type Parser::struct_spec() {
         do {
             const Token nm = cur();
             if (!expect(T::kIdent, "expected member name")) return err_type();
+            if (!builtin && starts_with(sh.names.str(nm.val), "gl_")) error(nm, "identifiers starting with 'gl_' are reserved");
             const Type t = array_suffix(base);
             if (t.unsized()) error(nm, "structure member arrays must be sized");
             if (t.base == Base::kImage || t.base == Base::kAtomic) error(nm, "images and atomic counters cannot be structure members");
@@ -3260,7 +3272,7 @@ bool compile_units(Stage stage, const char* const* src, const size_t* len, uint3
     }
     out.version = version;
     Str pre;
-    prelude_text(out, pre);
+    prelude_text(out, ext.size() > kExtGpuShader4 && ext[kExtGpuShader4], pre);
     Vec<Token> ptoks;
     if (!tokenize_plain(out, pre.v.data(), pre.v.size(), ptoks)) {
         log_str(out.log, "internal error: built-in declarations failed to tokenize\n");
