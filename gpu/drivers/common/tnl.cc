@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "drivers/common/tnl.h"
+#include "drivers/common/x86_simd.h"
 
 #include "core/mem.h"
 #include "core/util/sw_fmt.h"
@@ -32,7 +33,8 @@ struct TV {
     float win[4]; // x, y, z, 1/w
     float psize;
     uint32_t code; // clip planes the vertex is outside of
-    bool edge;
+    uint32_t argb[2], spec_rgb[2], fog8; // pre-packed colours and fog for store()
+    bool edge, packed, color_unpacked;
 };
 constexpr uint32_t kLinear = __builtin_offsetof(TV, win) / sizeof(float);
 static_assert(sizeof(TV) % sizeof(float) == 0);
@@ -48,7 +50,18 @@ void normalize(float* v) {
     }
 }
 void mul(const pipe::Mat4& a, const float* v, float* o) {
+    if (simd::caps().dnow) {
+        simd::mul4_3dnow(a.m, v, o);
+        return;
+    }
     for (uint32_t r = 0; r < 4; ++r) o[r] = a.m[r] * v[0] + a.m[4 + r] * v[1] + a.m[8 + r] * v[2] + a.m[12 + r] * v[3];
+}
+void mul3(const pipe::Mat4& a, const float* v, float* o) {
+    if (simd::caps().dnow) {
+        simd::mul3_3dnow(a.m, v, o);
+        return;
+    }
+    for (uint32_t r = 0; r < 4; ++r) o[r] = a.m[r] * v[0] + a.m[4 + r] * v[1] + a.m[8 + r] * v[2] + a.m[12 + r];
 }
 bool identity(const pipe::Mat4& a) {
     const pipe::Mat4 one;
@@ -77,10 +90,21 @@ struct Engine {
     uint32_t vstride, ostride; // floats of a TV and of an output vertex
     uint32_t flags;            // raster flags
     uint32_t codes;            // clip planes in use
-    bool lit, two_side, sum, need_eye, need_normal, half_z, sprites;
+    bool lit, two_side, sum, need_eye, need_normal, need_texgen, atten_psize, half_z, sprites, fast_shade;
+    const pipe::State* last_st = nullptr;
+    const pipe::Fixed* last_ff = nullptr;
+    FbDev* last_dev = nullptr;
+    uint32_t g_fixed = 0, g_matrix = 0, g_vertex = 0, g_vp = 0;
+    float const_color[4] = {1, 1, 1, 1};
+    uint32_t const_argb = 0xffffffffu;
+    bool direct_rgba8 = false, direct_bgra8 = false;
     float sx, cx, sy, cy, sz, cz, zunit;
+    float eff_cx = 0, eff_cy = 0, eff_sz = 0, eff_cz = 0;
     float lim[4]; // x from, to, y from, to: the part of the view volume that is drawn, normalized
-    float point_size, line_width;
+    simd::VpSimd vp_simd;
+    bool direct_baked_xy = false, direct_baked_z = false, direct_simple_uv = false, direct_no_repeat = false, direct_nothing = false;
+    float point_size, clamped_psize, line_width;
+    uint32_t clamped_psize_bits = 0x3f800000u;
     pipe::Mat4 mvp;
     float nm[9]; // columns
     Fetch pos, normal, color, second, fog, tex[abi::kPipeFixedUnits], material[abi::kPipeMatSlots];
@@ -100,6 +124,8 @@ struct Engine {
     bool fill; // kind of the triangles in out
     uint32_t extra; // work beyond one unit per vertex
     bool ok;
+    DirectSink sink;
+    bool direct;
 
     TV* slot(uint32_t i) { return reinterpret_cast<TV*>(vtx.data() + size_t{i} * vstride); }
     float* tc(TV* v) const { return reinterpret_cast<float*>(v + 1); }
@@ -113,25 +139,28 @@ struct Engine {
     void load(const Fetch& f, uint32_t id, float* o) const;
     bool setup();
     void shade(uint32_t id, TV* v);
+    void shade_fast(uint32_t id, TV* v);
     void light(TV* v, const float* n, const float* color, const float (*vm)[4]) const;
     void texgen(TV* v, const float* obj, const float* n) const;
     float dist(const TV* v, uint32_t plane) const;
     void window(TV* v) const;
+    void pack(TV* v) const;
     void finish(TV* v);
     TV* get(uint32_t id, uint32_t (&pin)[3], uint32_t k);
 
     bool flush();
-    void store(float* o, const TV* v, uint32_t face, const TV* flat, float offset) const;
+    void store(float* o, TV* v, uint32_t face, TV* flat, float offset) const;
+    void emit_direct_tri(TV* v0, TV* v1, TV* v2, uint32_t face, TV* flat, float offset);
     void kind(bool filled);
     float* append();
-    TV* lerp(const TV* a, const TV* b, float t);
+    TV* lerp(TV* a, TV* b, float t);
     void tri(uint32_t a, uint32_t b, uint32_t c, uint32_t edges, uint32_t prov);
-    void polygon(TV* const* v, const uint8_t* fl, uint32_t n, const TV* prov);
+    void polygon(TV* const* v, const uint8_t* fl, uint32_t n, TV* prov);
     void line_prim(uint32_t a, uint32_t b);
-    void line(const TV* a, const TV* b, uint32_t face, float offset, const TV* flat);
+    void line(TV* a, TV* b, uint32_t face, float offset, TV* flat);
     void quad(const float (&corner)[4][kMaxOut]);
     void point_prim(uint32_t a);
-    void point(const TV* v, uint32_t face, float offset, const TV* flat);
+    void point(TV* v, uint32_t face, float offset, TV* flat);
 
     uint32_t index(uint32_t i, bool& restart) const;
     void end_strip();
@@ -161,12 +190,18 @@ void Engine::load(const Fetch& f, uint32_t id, float* o) const {
     const uint32_t e = f.divisor ? d->base_instance + at->instance / f.divisor : id;
     const uint64_t off = uint64_t{e} * f.stride;
     const uint8_t* p = f.size >= f.bytes && off <= f.size - f.bytes ? f.base + off : nullptr;
-    o[0] = o[1] = o[2] = 0.0f, o[3] = 1.0f;
-    if (!p) return;
     if (f.floats) {
+        if (!p) {
+            o[0] = o[1] = o[2] = 0.0f, o[3] = 1.0f;
+            return;
+        }
         for (uint32_t i = 0; i < f.floats; ++i) o[i] = gpu::sw::ldf(p + 4 * i);
+        for (uint32_t i = f.floats; i < 3u; ++i) o[i] = 0.0f;
+        if (f.floats < 4u) o[3] = 1.0f;
         return;
     }
+    o[0] = o[1] = o[2] = 0.0f, o[3] = 1.0f;
+    if (!p) return;
     uint32_t raw[4];
     gpu::sw::fetch_attr(f.fmt, p, raw);
     const uint8_t kind = pipe::fmt_info(f.fmt).kind;
@@ -176,88 +211,152 @@ void Engine::load(const Fetch& f, uint32_t id, float* o) const {
 }
 
 bool Engine::setup() {
-    const abi::PipeTexGen kOff = PipeTexGen::kOff;
-    unit_mask = tex_units(*st), units = unit_mask ? 32u - static_cast<uint32_t>(__builtin_clz(unit_mask)) : 0u;
-    vstride = sizeof(TV) / sizeof(float) + units * 4u, ostride = kHead + units * 4u;
-    flags = st->rs.flags, half_z = flags & abi::kPipeRsClipHalfZ, sprites = flags & abi::kPipeRsPointSprite;
-    lit = ff->light_flags & abi::kPipeLtEnable, two_side = lit && (flags & abi::kPipeRsTwoSide);
-    sum = pipe::color_sum(*ff);
-    codes = ((1u << kFrustum) - 1u) | st->rs.clip_mask << kFrustum;
-    const bool attenuate = ff->point_atten[1] != 0.0f || ff->point_atten[2] != 0.0f;
-    const bool fog_eye = ff->fog != abi::PipeFog::kOff && !(ff->frag_flags & abi::kPipeFragFogCoord);
-    need_eye = lit || fog_eye || st->rs.clip_mask || attenuate, need_normal = lit;
-    for (uint32_t u = 0; u < units; ++u) {
-        tex_id[u] = identity(ff->unit[u].matrix);
-        for (PipeTexGen g : ff->unit[u].gen) {
-            need_eye |= g != kOff && g != PipeTexGen::kObjectLinear && g != PipeTexGen::kNormal;
-            need_normal |= g >= PipeTexGen::kSphere;
-        }
-    }
-    for (uint32_t c = 0; c < 4; ++c) mul(ff->projection, ff->modelview.m + 4 * c, mvp.m + 4 * c);
+    const bool same = st == last_st && ff == last_ff && dev == last_dev;
+    last_st = st, last_ff = ff, last_dev = dev;
+    const bool d_fixed = !same || !st->gen_fixed || st->gen_fixed != g_fixed;
+    const bool d_matrix = !same || !st->gen_matrix || st->gen_matrix != g_matrix;
+    const bool d_vertex = !same || !st->gen_vertex || st->gen_vertex != g_vertex;
+    const bool d_vp = !same || !st->gen_vp || st->gen_vp != g_vp;
 
-    if (need_normal) {
-        // inverse transpose of the upper 3x3: the cofactors over the determinant
-        const float* m = ff->modelview.m;
-        for (uint32_t c = 0; c < 3; ++c) {
-            const uint32_t c1 = (c + 1) % 3 * 4, c2 = (c + 2) % 3 * 4;
-            for (uint32_t r = 0; r < 3; ++r) {
-                const uint32_t r1 = (r + 1) % 3, r2 = (r + 2) % 3;
-                nm[c * 3 + r] = m[c1 + r1] * m[c2 + r2] - m[c1 + r2] * m[c2 + r1];
+    if (d_fixed) {
+        const abi::PipeTexGen kOff = PipeTexGen::kOff;
+        unit_mask = tex_units(*st), units = unit_mask ? 32u - static_cast<uint32_t>(__builtin_clz(unit_mask)) : 0u;
+        vstride = sizeof(TV) / sizeof(float) + units * 4u, ostride = kHead + units * 4u;
+        flags = st->rs.flags, half_z = flags & abi::kPipeRsClipHalfZ, sprites = flags & abi::kPipeRsPointSprite;
+        lit = ff->light_flags & abi::kPipeLtEnable, two_side = lit && (flags & abi::kPipeRsTwoSide);
+        sum = pipe::color_sum(*ff);
+        codes = ((1u << kFrustum) - 1u) | st->rs.clip_mask << kFrustum;
+        const bool attenuate = ff->point_atten[1] != 0.0f || ff->point_atten[2] != 0.0f;
+        const bool fog_eye = ff->fog != abi::PipeFog::kOff && !(ff->frag_flags & abi::kPipeFragFogCoord);
+        need_eye = lit || fog_eye || st->rs.clip_mask || attenuate, need_normal = lit, need_texgen = false;
+        atten_psize = ff->point_atten[0] != 1.0f || ff->point_atten[1] != 0.0f || ff->point_atten[2] != 0.0f;
+        for (uint32_t u = 0; u < units; ++u) {
+            tex_id[u] = identity(ff->unit[u].matrix);
+            if (!tex_id[u]) need_texgen = true;
+            for (PipeTexGen g : ff->unit[u].gen) {
+                if (g != kOff) need_texgen = true;
+                need_eye |= g != kOff && g != PipeTexGen::kObjectLinear && g != PipeTexGen::kNormal;
+                need_normal |= g >= PipeTexGen::kSphere;
             }
         }
-        const float det = m[0] * nm[0] + m[1] * nm[1] + m[2] * nm[2];
-        float k = det != 0.0f ? 1.0f / det : 1.0f;
-        if (ff->light_flags & abi::kPipeLtRescaleNormal) { // by the last row of the inverse
-            const float l = dot3(nm + 6, nm + 6);
-            if (l > 0.0f) k = fm::rsqrt(l) * (k < 0.0f ? -1.0f : 1.0f);
+        lamps = 0;
+        for (uint32_t i = 0; lit && i < abi::kPipeFixedLights; ++i) {
+            if (!(ff->lights >> i & 1u)) continue;
+            const abi::PipeLight& l = ff->light[i];
+            Lamp& p = lamp[lamps++];
+            p.index = i;
+            for (uint32_t k = 0; k < 3; ++k) p.dir[k] = l.position[k], p.spot[k] = l.spot_dir[k];
+            normalize(p.dir), normalize(p.spot);
+            for (uint32_t k = 0; k < 3; ++k) p.half[k] = p.dir[k] + (k == 2 ? 1.0f : 0.0f);
+            normalize(p.half);
         }
-        for (float& n : nm) n *= k;
-    }
-    lamps = 0;
-    for (uint32_t i = 0; lit && i < abi::kPipeFixedLights; ++i) {
-        if (!(ff->lights >> i & 1u)) continue;
-        const abi::PipeLight& l = ff->light[i];
-        Lamp& p = lamp[lamps++];
-        p.index = i;
-        for (uint32_t k = 0; k < 3; ++k) p.dir[k] = l.position[k], p.spot[k] = l.spot_dir[k];
-        normalize(p.dir), normalize(p.spot);
-        for (uint32_t k = 0; k < 3; ++k) p.half[k] = p.dir[k] + (k == 2 ? 1.0f : 0.0f);
-        normalize(p.half);
+        vmat = lit ? ff->track / abi::kPipeMatVertex : 0u;
+        g_fixed = st->gen_fixed;
     }
 
-    pos = source(abi::kFixedPosition), normal = source(abi::kFixedNormal), color = source(abi::kFixedColor);
-    second = source(abi::kFixedSecondary), fog = source(abi::kFixedFogCoord);
-    for (uint32_t u = 0; u < units; ++u) tex[u] = source(abi::kFixedTexCoord + u);
-    vmat = lit ? ff->track / abi::kPipeMatVertex : 0u;
-    for (uint32_t i = 0; i < abi::kPipeMatSlots; ++i)
-        if (vmat >> i & 1u) material[i] = source(abi::kFixedMaterial[i]);
-
-    const pipe::Viewport& vp = st->vp;
-    sx = vp.w * 0.5f, cx = vp.x + sx, sy = vp.h * 0.5f, cy = vp.y + sy;
-    sz = half_z ? vp.zfar - vp.znear : (vp.zfar - vp.znear) * 0.5f, cz = half_z ? vp.znear : (vp.zfar + vp.znear) * 0.5f;
-    const pipe::Surface& target = st->ncolor && st->color[0].valid() ? st->color[0] : st->zs;
-    const float size[2] = {static_cast<float>(target.width), static_cast<float>(target.height)};
-    for (uint32_t i = 0; i < 2; ++i) { // the hardware has a limited range of coordinates
-        const float s = i ? sy : sx;
-        float& c = i ? cy : cx;
-        if (s == 0.0f) c = fm::clamp(c, -kGuard, size[i] + kGuard);
-        float lo = s != 0.0f ? (-kGuard - c) / s : -1.0f, hi = s != 0.0f ? (size[i] + kGuard - c) / s : 1.0f;
-        if (lo > hi) {
-            const float t = lo;
-            lo = hi, hi = t;
+    if (d_matrix) {
+        for (uint32_t c = 0; c < 4; ++c) mul(ff->projection, ff->modelview.m + 4 * c, mvp.m + 4 * c);
+        if (need_normal) {
+            // inverse transpose of the upper 3x3: the cofactors over the determinant
+            const float* m = ff->modelview.m;
+            for (uint32_t c = 0; c < 3; ++c) {
+                const uint32_t c1 = (c + 1) % 3 * 4, c2 = (c + 2) % 3 * 4;
+                for (uint32_t r = 0; r < 3; ++r) {
+                    const uint32_t r1 = (r + 1) % 3, r2 = (r + 2) % 3;
+                    nm[c * 3 + r] = m[c1 + r1] * m[c2 + r2] - m[c1 + r2] * m[c2 + r1];
+                }
+            }
+            const float det = m[0] * nm[0] + m[1] * nm[1] + m[2] * nm[2];
+            float k = det != 0.0f ? 1.0f / det : 1.0f;
+            if (ff->light_flags & abi::kPipeLtRescaleNormal) { // by the last row of the inverse
+                const float l = dot3(nm + 6, nm + 6);
+                if (l > 0.0f) k = fm::rsqrt(l) * (k < 0.0f ? -1.0f : 1.0f);
+            }
+            for (float& n : nm) n *= k;
         }
-        // A view volume beyond the range shrinks to the nearer bound, so that degenerate vertices stay within it too
-        lim[2 * i] = fm::max(lo, fm::min(hi, -1.0f)), lim[2 * i + 1] = fm::min(hi, fm::max(lo, 1.0f));
+        g_matrix = st->gen_matrix;
     }
-    // two steps, one can round to the same stored value
-    zunit = st->zs.fmt == abi::PipeFmt::kZ16Unorm ? 2.0f / 65536.0f : 2.0f / 16777216.0f;
-    point_size = st->rs.point_size, line_width = fm::max(fm::round_even(st->rs.line_width), 1.0f);
-    if (flags & abi::kPipeRsLineSmooth) note("smooth lines");
-    if (flags & abi::kPipeRsDepthClamp) note("depth clamp");
-    if ((flags & abi::kPipeRsPointSmooth) && !sprites) note("smooth points");
+
+    if (d_vertex) {
+        pos = source(abi::kFixedPosition), normal = source(abi::kFixedNormal), color = source(abi::kFixedColor);
+        second = source(abi::kFixedSecondary), fog = source(abi::kFixedFogCoord);
+        for (uint32_t u = 0; u < units; ++u) tex[u] = source(abi::kFixedTexCoord + u);
+        for (uint32_t i = 0; i < abi::kPipeMatSlots; ++i)
+            if (vmat >> i & 1u) material[i] = source(abi::kFixedMaterial[i]);
+        for (uint32_t k = 0; k < 4u; ++k) const_color[k] = fm::clamp(color.value[k], 0.0f, 1.0f);
+        auto u8 = [](float x) { return x > 0.0f ? static_cast<uint32_t>(static_cast<int32_t>(fm::min(x, 1.0f) * 255.0f + 0.5f)) : 0u; };
+        const_argb = u8(const_color[3]) << 24 | u8(const_color[0]) << 16 | u8(const_color[1]) << 8 | u8(const_color[2]);
+        direct_rgba8 = color.base && color.fmt == abi::PipeFmt::kR8G8B8A8Unorm;
+        direct_bgra8 = color.base && color.fmt == abi::PipeFmt::kB8G8R8A8Unorm;
+        g_vertex = st->gen_vertex;
+    }
+
+    if (d_vp) {
+        const pipe::Viewport& vp = st->vp;
+        sx = vp.w * 0.5f, cx = vp.x + sx, sy = vp.h * 0.5f, cy = vp.y + sy;
+        sz = half_z ? vp.zfar - vp.znear : (vp.zfar - vp.znear) * 0.5f, cz = half_z ? vp.znear : (vp.zfar + vp.znear) * 0.5f;
+        const pipe::Surface& target = st->ncolor && st->color[0].valid() ? st->color[0] : st->zs;
+        const float size[2] = {static_cast<float>(target.width), static_cast<float>(target.height)};
+        for (uint32_t i = 0; i < 2; ++i) { // the hardware has a limited range of coordinates
+            const float s = i ? sy : sx;
+            float& c = i ? cy : cx;
+            if (s == 0.0f) c = fm::clamp(c, -kGuard, size[i] + kGuard);
+            float lo = s != 0.0f ? (-kGuard - c) / s : -1.0f, hi = s != 0.0f ? (size[i] + kGuard - c) / s : 1.0f;
+            if (lo > hi) {
+                const float t = lo;
+                lo = hi, hi = t;
+            }
+            // A view volume beyond the range shrinks to the nearer bound, so that degenerate vertices stay within it too
+            lim[2 * i] = fm::max(lo, fm::min(hi, -1.0f)), lim[2 * i + 1] = fm::min(hi, fm::max(lo, 1.0f));
+        }
+        // two steps, one can round to the same stored value
+        zunit = st->zs.fmt == abi::PipeFmt::kZ16Unorm ? 2.0f / 65536.0f : 2.0f / 16777216.0f;
+        point_size = st->rs.point_size, clamped_psize = fm::clamp(point_size, ff->point_min, ff->point_max);
+        clamped_psize_bits = fm::bits(clamped_psize);
+        line_width = fm::max(fm::round_even(st->rs.line_width), 1.0f);
+        if (flags & abi::kPipeRsLineSmooth) note("smooth lines");
+        if (flags & abi::kPipeRsDepthClamp) note("depth clamp");
+        if ((flags & abi::kPipeRsPointSmooth) && !sprites) note("smooth points");
+        vp_simd = {{lim[0], lim[2]}, {lim[1], lim[3]}, {sx, sy}, {cx, cy}, {half_z ? 0.0f : -1.0f, 1.0f}, {sz, cz}, {1e-20f, 1e-20f}};
+        g_vp = st->gen_vp;
+    }
+
+    fast_shade = !need_eye && !need_normal && !lit && !need_texgen && !atten_psize &&
+                 ff->fog == abi::PipeFog::kOff && !st->edge.on && !st->rs.clip_mask &&
+                 (pos.floats == 2u || pos.floats == 3u) && !sum && !two_side;
 
     for (uint64_t& k : key) k = kNoKey;
-    next = scratch = nout = extra = 0, ok = fill = true;
+    next = scratch = nout = extra = 0, ok = fill = true, direct = false;
+    direct_baked_xy = direct_baked_z = direct_simple_uv = direct_no_repeat = direct_nothing = false;
+    if (dev->draw_begin && d->prim >= PipePrim::kTriangles &&
+        st->rs.poly_front == abi::PipePolyMode::kFill && st->rs.poly_back == abi::PipePolyMode::kFill &&
+        st->rs.cull != abi::PipeCull::kFrontAndBack) {
+        bool nothing = false, failed = false;
+        direct = dev->draw_begin(dev, *st, true, sink, nothing, failed);
+        if (failed) return ok = false, false;
+        if (nothing) return direct_nothing = true, true;
+    }
+    if (direct) {
+        const bool any_offset = (flags & (abi::kPipeRsOffsetFill | abi::kPipeRsOffsetLine | abi::kPipeRsOffsetPoint)) != 0u;
+        direct_baked_xy = true;
+        direct_baked_z = !any_offset;
+        eff_cx = cx + sink.x_bias, eff_cy = cy + sink.y_bias;
+        eff_sz = direct_baked_z ? sz * sink.zscale : sz;
+        eff_cz = direct_baked_z ? cz * sink.zscale : cz;
+        direct_simple_uv = !need_texgen;
+        direct_no_repeat = true;
+        for (uint32_t s = 0; s < sink.stages; ++s) {
+            const uint32_t u = sink.unit[s];
+            if ((tex[u].base && (tex[u].floats == 0u || tex[u].floats > 3u)) || !tex_id[u] ||
+                (!tex[u].base && tex[u].value[3] != 1.0f))
+                direct_simple_uv = false;
+            if (sink.repeat[s][0] || sink.repeat[s][1]) direct_no_repeat = false;
+        }
+    } else {
+        eff_cx = cx, eff_cy = cy, eff_sz = sz, eff_cz = cz;
+    }
+    vp_simd.bias[0] = eff_cx, vp_simd.bias[1] = eff_cy;
+    vp_simd.z_sb[0] = eff_sz, vp_simd.z_sb[1] = eff_cz;
     const size_t nv = size_t{kCache + kScratch} * vstride, no = size_t{kBatchVerts} * ostride;
     return (vtx.size() >= nv || vtx.resize(nv)) && (out.size() >= no || out.resize(no));
 }
@@ -358,9 +457,15 @@ void Engine::texgen(TV* v, const float* obj, const float* n) const {
 void Engine::shade(uint32_t id, TV* v) {
     float obj[4], n[4] = {0, 0, 1, 0}, c[4];
     load(pos, id, obj);
-    mul(mvp, obj, v->clip);
-    if (need_eye) mul(ff->modelview, obj, v->eye);
-    else v->eye[0] = v->eye[1] = v->eye[2] = v->eye[3] = 0.0f;
+    if (pos.floats == 3u) {
+        mul3(mvp, obj, v->clip);
+        if (need_eye) mul3(ff->modelview, obj, v->eye);
+        else v->eye[0] = v->eye[1] = v->eye[2] = v->eye[3] = 0.0f;
+    } else {
+        mul(mvp, obj, v->clip);
+        if (need_eye) mul(ff->modelview, obj, v->eye);
+        else v->eye[0] = v->eye[1] = v->eye[2] = v->eye[3] = 0.0f;
+    }
     if (need_normal) {
         load(normal, id, c);
         for (uint32_t r = 0; r < 3; ++r) n[r] = nm[r] * c[0] + nm[3 + r] * c[1] + nm[6 + r] * c[2];
@@ -375,14 +480,19 @@ void Engine::shade(uint32_t id, TV* v) {
         }
         light(v, n, c, vm);
     } else {
+        const uint32_t faces = two_side ? 2u : 1u;
         float s[4] = {};
         if (sum) load(second, id, s);
-        for (uint32_t f = 0; f < 2; ++f)
-            for (uint32_t k = 0; k < 4; ++k)
-                v->color[f][k] = fm::clamp(c[k], 0.0f, 1.0f), v->second[f][k] = k < 3 ? fm::clamp(s[k], 0.0f, 1.0f) : 0.0f;
+        for (uint32_t f = 0; f < faces; ++f) {
+            for (uint32_t k = 0; k < 4; ++k) v->color[f][k] = fm::clamp(c[k], 0.0f, 1.0f);
+            if (sum) {
+                for (uint32_t k = 0; k < 3; ++k) v->second[f][k] = fm::clamp(s[k], 0.0f, 1.0f);
+                v->second[f][3] = 0.0f;
+            }
+        }
     }
     for (uint32_t u = 0; u < units; ++u) load(tex[u], id, tc(v) + 4 * u);
-    texgen(v, obj, n);
+    if (need_texgen) texgen(v, obj, n);
 
     v->fog = 1.0f;
     if (ff->fog != abi::PipeFog::kOff) {
@@ -394,13 +504,15 @@ void Engine::shade(uint32_t id, TV* v) {
                         : fm::exp(ff->fog == abi::PipeFog::kExp ? -dz : -dz * dz);
         v->fog = fm::clamp(f, 0.0f, 1.0f);
     }
-    v->psize = point_size;
-    if (ff->point_atten[0] != 1.0f || ff->point_atten[1] != 0.0f || ff->point_atten[2] != 0.0f) {
+    if (atten_psize) {
+        v->psize = point_size;
         const float dd = dot3(v->eye, v->eye);
         const float a = ff->point_atten[0] + ff->point_atten[1] * fm::sqrt(dd) + ff->point_atten[2] * dd;
         if (a > 0.0f) v->psize *= fm::rsqrt(a);
+        v->psize = fm::clamp(v->psize, ff->point_min, ff->point_max);
+    } else {
+        v->psize = clamped_psize;
     }
-    v->psize = fm::clamp(v->psize, ff->point_min, ff->point_max);
 
     v->edge = true;
     if (st->edge.on) {
@@ -408,6 +520,103 @@ void Engine::shade(uint32_t id, TV* v) {
         if (off < st->edge.mem.size) v->edge = *reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(st->edge.mem.vram + off)) != 0;
     }
     finish(v);
+}
+
+void Engine::shade_fast(uint32_t id, TV* v) {
+    float obj[4];
+    const float* psrc = obj;
+    if (pos.base && pos.floats == 3u) {
+        const uint32_t e = pos.divisor ? d->base_instance + at->instance / pos.divisor : id;
+        const uint64_t off = uint64_t{e} * pos.stride;
+        if (pos.size >= 12u && off <= pos.size - 12u) {
+            psrc = reinterpret_cast<const float*>(pos.base + off);
+        } else {
+            obj[0] = obj[1] = obj[2] = 0.0f;
+        }
+    } else if (pos.base && pos.floats == 2u) {
+        const uint32_t e = pos.divisor ? d->base_instance + at->instance / pos.divisor : id;
+        const uint64_t off = uint64_t{e} * pos.stride;
+        if (pos.size >= 8u && off <= pos.size - 8u) {
+            const auto* p = reinterpret_cast<const float*>(pos.base + off);
+            obj[0] = p[0], obj[1] = p[1], obj[2] = 0.0f;
+        } else {
+            obj[0] = obj[1] = obj[2] = 0.0f;
+        }
+    } else {
+        load(pos, id, obj);
+    }
+    const bool use_dnow = simd::caps().dnow;
+    uint32_t code = 0u;
+    if (use_dnow) {
+        code = simd::mul3_win_3dnow(mvp.m, psrc, &vp_simd, v->clip, v->win);
+    } else {
+        mul3(mvp, psrc, v->clip);
+    }
+    bool packed = true;
+    if (!color.base) {
+        v->argb[0] = const_argb;
+        v->spec_rgb[0] = 0u;
+        v->fog8 = 0xff000000u;
+        v->color_unpacked = false;
+    } else if (direct_rgba8 || direct_bgra8) {
+        const uint32_t e = color.divisor ? d->base_instance + at->instance / color.divisor : id;
+        const uint64_t off = uint64_t{e} * color.stride;
+        if (color.size >= 4u && off <= color.size - 4u) {
+            const uint32_t raw = gpu::sw::ld32(color.base + off);
+            v->argb[0] = direct_rgba8
+                ? ((raw & 0xff00ff00u) | ((raw & 0xffu) << 16) | ((raw >> 16) & 0xffu))
+                : raw;
+        } else {
+            v->argb[0] = 0xff000000u;
+        }
+        v->spec_rgb[0] = 0u;
+        v->fog8 = 0xff000000u;
+        v->color_unpacked = false;
+    } else {
+        load(color, id, v->color[0]);
+        for (uint32_t k = 0; k < 4u; ++k) v->color[0][k] = fm::clamp(v->color[0][k], 0.0f, 1.0f);
+        v->color_unpacked = true;
+        packed = false;
+    }
+    for (uint32_t u = 0; u < units; ++u) {
+        float* dst = tc(v) + 4u * u;
+        const Fetch& f = tex[u];
+        if (f.base && f.floats == 2u) {
+            const uint32_t e = f.divisor ? d->base_instance + at->instance / f.divisor : id;
+            const uint64_t off = uint64_t{e} * f.stride;
+            if (f.size >= 8u && off <= f.size - 8u) {
+                uint32_t b0 = gpu::sw::ld32(f.base + off);
+                uint32_t b1 = gpu::sw::ld32(f.base + off + 4u);
+                if ((b0 & 0x7f800000u) == 0x7f800000u) b0 = 0u;
+                if ((b1 & 0x7f800000u) == 0x7f800000u) b1 = 0u;
+                auto* udst = reinterpret_cast<uint32_t*>(dst);
+                udst[0] = b0, udst[1] = b1, udst[2] = 0u, udst[3] = 0x3f800000u;
+            } else {
+                auto* udst = reinterpret_cast<uint32_t*>(dst);
+                udst[0] = 0u, udst[1] = 0u, udst[2] = 0u, udst[3] = 0x3f800000u;
+            }
+        } else {
+            load(f, id, dst);
+            for (uint32_t i = 0; i < 4u; ++i)
+                if (!fm::isfinite(dst[i])) dst[i] = 0.0f;
+        }
+    }
+    __builtin_memcpy(&v->fog, "\x00\x00\x80\x3f", 4u);
+    __builtin_memcpy(&v->psize, &clamped_psize_bits, 4u);
+    v->edge = true;
+    v->packed = packed;
+    if (!use_dnow) {
+        const float* c = v->clip;
+        const float w = c[3];
+        if (!((half_z ? c[2] : c[2] + w) >= 0.0f)) code |= 1u << 0;
+        if (!(w - c[2] >= 0.0f))                   code |= 1u << 1;
+        if (!(c[0] - lim[0] * w >= 0.0f))          code |= 1u << 2;
+        if (!(lim[1] * w - c[0] >= 0.0f))          code |= 1u << 3;
+        if (!(c[1] - lim[2] * w >= 0.0f))          code |= 1u << 4;
+        if (!(lim[3] * w - c[1] >= 0.0f))          code |= 1u << 5;
+        if (!code) window(v);
+    }
+    v->code = code;
 }
 
 float Engine::dist(const TV* v, uint32_t plane) const {
@@ -424,40 +633,86 @@ float Engine::dist(const TV* v, uint32_t plane) const {
 }
 
 void Engine::window(TV* v) const {
-    const float w = v->clip[3] > 1e-20f ? v->clip[3] : 1e-20f, iw = 1.0f / w;
-    // inside the frustum but for rounding; a NaN that clipping made of huge numbers ends at the lower bound
-    auto ndc = [iw](float c, float lo, float hi) { return c * iw > lo ? fm::min(c * iw, hi) : lo; };
-    v->win[0] = cx + ndc(v->clip[0], lim[0], lim[1]) * sx, v->win[1] = cy + ndc(v->clip[1], lim[2], lim[3]) * sy;
-    v->win[2] = cz + ndc(v->clip[2], half_z ? 0.0f : -1.0f, 1.0f) * sz, v->win[3] = fm::max(iw, 1e-20f);
+    const float w = v->clip[3] > 1e-20f ? v->clip[3] : 1e-20f;
+    const float iw = simd::caps().dnow ? simd::rcp_3dnow(w) : (1.0f / w);
+    auto ndc = [](float p, float lo, float hi) { return p > lo ? (p < hi ? p : hi) : lo; };
+    v->win[0] = eff_cx + ndc(v->clip[0] * iw, lim[0], lim[1]) * sx;
+    v->win[1] = eff_cy + ndc(v->clip[1] * iw, lim[2], lim[3]) * sy;
+    v->win[2] = eff_cz + ndc(v->clip[2] * iw, half_z ? 0.0f : -1.0f, 1.0f) * eff_sz;
+    v->win[3] = iw > 1e-20f ? iw : 1e-20f;
+}
+
+static inline uint32_t unorm8(float v) { return v > 0.0f ? static_cast<uint32_t>(static_cast<int32_t>(fm::min(v, 1.0f) * 255.0f + 0.5f)) : 0u; } // NaN: 0
+
+void Engine::pack(TV* v) const {
+    const uint32_t faces = two_side ? 2u : 1u;
+    for (uint32_t f = 0; f < faces; ++f) {
+        const float* c = v->color[f];
+        v->argb[f] = unorm8(c[3]) << 24 | unorm8(c[0]) << 16 | unorm8(c[1]) << 8 | unorm8(c[2]);
+        if (sum) {
+            const float* s = v->second[f];
+            v->spec_rgb[f] = unorm8(s[0]) << 16 | unorm8(s[1]) << 8 | unorm8(s[2]);
+        } else {
+            v->spec_rgb[f] = 0u;
+        }
+    }
+    v->fog8 = (ff->fog != abi::PipeFog::kOff) ? (unorm8(v->fog) << 24) : 0xff000000u;
+    float* t = tc(v);
+    for (uint32_t i = 0; i < units * 4u; ++i)
+        if (!fm::isfinite(t[i])) t[i] = 0.0f;
+    v->packed = true;
 }
 
 void Engine::finish(TV* v) {
-    v->code = 0;
-    for (uint32_t m = codes; m; m &= m - 1) {
-        const auto p = static_cast<uint32_t>(__builtin_ctz(m));
-        if (!(dist(v, p) >= 0.0f)) v->code |= 1u << p; // NaN is outside of every plane
+    const float* c = v->clip;
+    const float w = c[3];
+    uint32_t code = 0u;
+    if (!((half_z ? c[2] : c[2] + w) >= 0.0f)) code |= 1u << 0;
+    if (!(w - c[2] >= 0.0f))                   code |= 1u << 1;
+    if (!(c[0] - lim[0] * w >= 0.0f))          code |= 1u << 2;
+    if (!(lim[1] * w - c[0] >= 0.0f))          code |= 1u << 3;
+    if (!(c[1] - lim[2] * w >= 0.0f))          code |= 1u << 4;
+    if (!(lim[3] * w - c[1] >= 0.0f))          code |= 1u << 5;
+    if (st->rs.clip_mask) {
+        for (uint32_t m = st->rs.clip_mask; m; m &= m - 1) {
+            const auto p = static_cast<uint32_t>(__builtin_ctz(m));
+            if (!(dot4(v->eye, ff->clip[p]) >= 0.0f)) code |= 1u << (kFrustum + p);
+        }
     }
-    if (!v->code) window(v);
+    v->code = code;
+    v->packed = false;
+    v->color_unpacked = true;
+    if (!code) window(v);
 }
 
-// Vertex k of a primitive, shaded unless it is in the cache; slots in pin[0 .. k) keep their vertices
+// Vertex k of a primitive, shaded unless it is in the cache; slots in pin[0 .. k) keep their vertices.
+// 4-way set-associative over kCache=32 (8 sets x 4 ways): at most 4 comparisons per vertex, and k <= 2 < 4
+// guarantees at least 2 unpinned ways in the set.
 TV* Engine::get(uint32_t id, uint32_t (&pin)[3], uint32_t k) {
-    for (uint32_t i = 0; i < kCache; ++i)
-        if (key[i] == id) return slot(pin[k] = i);
-    auto pinned = [&] {
+    constexpr uint32_t kWays = 4u, kSets = kCache / kWays;
+    const uint32_t base = (id & (kSets - 1u)) * kWays;
+    for (uint32_t w = 0; w < kWays; ++w)
+        if (key[base + w] == id) return slot(pin[k] = base + w);
+    uint32_t w = next & (kWays - 1u);
+    auto pinned = [&](uint32_t s) {
         for (uint32_t i = 0; i < k; ++i)
-            if (pin[i] == next) return true;
+            if (pin[i] == s) return true;
         return false;
     };
-    while (pinned()) next = (next + 1) % kCache;
-    const uint32_t i = pin[k] = next;
-    next = (next + 1) % kCache;
-    shade(id, slot(i));
+    while (pinned(base + w)) w = (w + 1u) & (kWays - 1u);
+    const uint32_t i = pin[k] = base + w;
+    next = (w + 1u) & (kWays - 1u);
+    if (fast_shade) shade_fast(id, slot(i));
+    else shade(id, slot(i));
     key[i] = id;
     return slot(i);
 }
 
 bool Engine::flush() {
+    if (direct) {
+        direct = false;
+        if (ok && sink.flush) ok = sink.flush(dev, sink, false);
+    }
     if (nout && ok) {
         const Batch b{out.data(), ostride, nout, units, fill};
         ok = dev->draw_tris(dev, *st, b);
@@ -466,17 +721,203 @@ bool Engine::flush() {
     return ok;
 }
 
-uint32_t unorm8(float v) { return v > 0.0f ? static_cast<uint32_t>(static_cast<int32_t>(fm::min(v, 1.0f) * 255.0f + 0.5f)) : 0u; } // NaN: 0
+static inline uint32_t twice_argb(uint32_t c) {
+    uint32_t r = c & 0xff000000u;
+    for (uint32_t k = 0; k < 24u; k += 8u) {
+        const uint32_t v = (c >> k & 255u) * 2u;
+        r |= (v < 255u ? v : 255u) << k;
+    }
+    return r;
+}
+
+static inline uint32_t add_spec_argb(uint32_t argb, uint32_t spec_rgb) {
+    if (!spec_rgb) return argb;
+    uint32_t r = argb & 0xff000000u;
+    for (uint32_t k = 0; k < 24u; k += 8u) {
+        const uint32_t c = (argb >> k & 255u) + (spec_rgb >> k & 255u);
+        r |= (c < 255u ? c : 255u) << k;
+    }
+    return r;
+}
+
+void Engine::emit_direct_tri(TV* v0, TV* v1, TV* v2, uint32_t face, TV* flat, float offset) {
+    if (!sink.tri_left) {
+        if (!sink.flush(dev, sink, true)) {
+            ok = false;
+            direct = false;
+            return;
+        }
+    }
+    TV* vs[3] = {v0, v1, v2};
+    for (uint32_t k = 0; k < 3u; ++k)
+        if (!vs[k]->packed) pack(vs[k]);
+    if (flat && !flat->packed) pack(flat);
+
+    const uint32_t stages = sink.stages;
+    const uint32_t words = sink.words;
+    const bool two = stages == 2u;
+    const bool has_offset = offset != 0.0f;
+    const bool simple = !has_offset && !sum && !sink.sum && !sink.fog && !sink.double_color;
+    uint32_t* o = sink.dst;
+
+    if (simple && direct_simple_uv && direct_baked_xy && direct_baked_z) {
+        const uint32_t flat_argb = flat ? abi::cpu_to_le32(flat->argb[face]) : 0u;
+        if (direct_no_repeat) {
+            const uint32_t u0 = sink.unit[0] * 4u, u1 = sink.unit[1] * 4u;
+            for (uint32_t k = 0; k < 3u; ++k, o += words) {
+                const TV* v = vs[k];
+                __builtin_memcpy(o, v->win, 16u);
+                o[4] = flat ? flat_argb : abi::cpu_to_le32(v->argb[face]);
+                o[5] = abi::cpu_to_le32(0xff000000u);
+                if (stages) {
+                    const float* t = tc(v);
+                    __builtin_memcpy(o + 6, t + u0, 8u);
+                    if (two) __builtin_memcpy(o + 8, t + u1, 8u);
+                } else {
+                    o[6] = 0u;
+                    o[7] = 0u;
+                }
+            }
+        } else {
+            float shift[2][2] = {};
+            for (uint32_t s = 0; s < stages; ++s) {
+                const uint32_t uoff = sink.unit[s] * 4u;
+                const float* t0 = tc(vs[0]) + uoff;
+                const float* t1 = tc(vs[1]) + uoff;
+                const float* t2 = tc(vs[2]) + uoff;
+                for (uint32_t c = 0; c < 2u; ++c) {
+                    if (!sink.repeat[s][c]) continue;
+                    const float lo = fm::min(fm::min(t0[c], t1[c]), t2[c]);
+                    if ((lo >= 0.0f && lo < 1.0f) || !(fm::fabs(lo) < 1e6f)) continue;
+                    shift[s][c] = fm::floor(lo);
+                }
+            }
+            const uint32_t u0 = sink.unit[0] * 4u, u1 = sink.unit[1] * 4u;
+            const bool sh0 = shift[0][0] != 0.0f || shift[0][1] != 0.0f;
+            const bool sh1 = two && (shift[1][0] != 0.0f || shift[1][1] != 0.0f);
+            for (uint32_t k = 0; k < 3u; ++k, o += words) {
+                const TV* v = vs[k];
+                __builtin_memcpy(o, v->win, 16u);
+                o[4] = flat ? flat_argb : abi::cpu_to_le32(v->argb[face]);
+                o[5] = abi::cpu_to_le32(0xff000000u);
+                const float* t = tc(v);
+                if (!sh0) {
+                    __builtin_memcpy(o + 6, t + u0, 8u);
+                } else {
+                    o[6] = abi::cpu_to_le32(fm::bits(t[u0] - shift[0][0]));
+                    o[7] = abi::cpu_to_le32(fm::bits(t[u0 + 1u] - shift[0][1]));
+                }
+                if (two) {
+                    if (!sh1) {
+                        __builtin_memcpy(o + 8, t + u1, 8u);
+                    } else {
+                        o[8] = abi::cpu_to_le32(fm::bits(t[u1] - shift[1][0]));
+                        o[9] = abi::cpu_to_le32(fm::bits(t[u1 + 1u] - shift[1][1]));
+                    }
+                }
+            }
+        }
+        sink.dst = o;
+        ++sink.tri_emitted;
+        --sink.tri_left;
+        return;
+    }
+
+    float u[2][3][2], q[3] = {1.0f, 1.0f, 1.0f};
+    bool all_q1 = true;
+    for (uint32_t s = 0; s < stages; ++s) {
+        const uint32_t unit = sink.unit[s];
+        for (uint32_t k = 0; k < 3u; ++k) {
+            const float* t = tc(vs[k]) + unit * 4u;
+            if (t[3] == 1.0f) {
+                if (!s) q[k] = 1.0f;
+                else if (fm::fabs(1.0f - q[k]) > 1e-4f * q[k]) note("projective texture on one of two units");
+                u[s][k][0] = t[0], u[s][k][1] = t[1];
+            } else {
+                all_q1 = false;
+                const float qv = t[3] > 1e-6f ? t[3] : 1e-6f;
+                if (!s) q[k] = qv;
+                else if (fm::fabs(qv - q[k]) > 1e-4f * qv) note("projective texture on one of two units");
+                u[s][k][0] = t[0] / qv, u[s][k][1] = t[1] / qv;
+            }
+        }
+        for (uint32_t c = 0; c < 2u; ++c) {
+            if (!sink.repeat[s][c]) continue;
+            const float lo = fm::min(fm::min(u[s][0][c], u[s][1][c]), u[s][2][c]);
+            if (!(fm::fabs(lo) < 1e6f) || (lo >= 0.0f && lo < 1.0f)) continue;
+            const float by = fm::floor(lo);
+            u[s][0][c] -= by, u[s][1][c] -= by, u[s][2][c] -= by;
+        }
+    }
+
+    const float xb = direct_baked_xy ? 0.0f : sink.x_bias;
+    const float yb = direct_baked_xy ? 0.0f : sink.y_bias;
+    const float zs = direct_baked_z ? 1.0f : sink.zscale;
+    if (simple) {
+        const uint32_t flat_argb = flat ? abi::cpu_to_le32(flat->argb[face]) : 0u;
+        for (uint32_t k = 0; k < 3u; ++k, o += words) {
+            const TV* v = vs[k];
+            o[0] = abi::cpu_to_le32(fm::bits(v->win[0] + xb));
+            o[1] = abi::cpu_to_le32(fm::bits(v->win[1] + yb));
+            o[2] = abi::cpu_to_le32(fm::bits(v->win[2] * zs));
+            o[3] = abi::cpu_to_le32(fm::bits(all_q1 ? v->win[3] : v->win[3] * q[k]));
+            o[4] = flat ? flat_argb : abi::cpu_to_le32(v->argb[face]);
+            o[5] = abi::cpu_to_le32(0xff000000u);
+            if (stages) {
+                o[6] = abi::cpu_to_le32(fm::bits(u[0][k][0]));
+                o[7] = abi::cpu_to_le32(fm::bits(u[0][k][1]));
+                if (two) {
+                    o[8] = abi::cpu_to_le32(fm::bits(u[1][k][0]));
+                    o[9] = abi::cpu_to_le32(fm::bits(u[1][k][1]));
+                }
+            } else {
+                o[6] = 0u;
+                o[7] = 0u;
+            }
+        }
+    } else {
+        for (uint32_t k = 0; k < 3u; ++k, o += words) {
+            const TV* v = vs[k];
+            const TV* fl = flat ? flat : v;
+            const float z = has_offset ? fm::clamp(v->win[2] + offset, 0.0f, 1.0f) : v->win[2];
+            uint32_t argb = sink.sum ? fl->argb[face] : add_spec_argb(fl->argb[face], fl->spec_rgb[face]);
+            if (sink.double_color) argb = twice_argb(argb);
+            const uint32_t spec = (sink.fog ? v->fog8 : 0xff000000u) | (sink.sum ? fl->spec_rgb[face] : 0u);
+            o[0] = abi::cpu_to_le32(fm::bits(v->win[0] + xb));
+            o[1] = abi::cpu_to_le32(fm::bits(v->win[1] + yb));
+            o[2] = abi::cpu_to_le32(fm::bits(z * zs));
+            o[3] = abi::cpu_to_le32(fm::bits(all_q1 ? v->win[3] : v->win[3] * q[k]));
+            o[4] = abi::cpu_to_le32(argb);
+            o[5] = abi::cpu_to_le32(spec);
+            if (stages) {
+                o[6] = abi::cpu_to_le32(fm::bits(u[0][k][0]));
+                o[7] = abi::cpu_to_le32(fm::bits(u[0][k][1]));
+                if (two) {
+                    o[8] = abi::cpu_to_le32(fm::bits(u[1][k][0]));
+                    o[9] = abi::cpu_to_le32(fm::bits(u[1][k][1]));
+                }
+            } else {
+                o[6] = 0u;
+                o[7] = 0u;
+            }
+        }
+    }
+    sink.dst = o;
+    ++sink.tri_emitted;
+    --sink.tri_left;
+}
 
 // v as an output vertex with the colours of one face; flat: the provoking vertex with flat shading, else v
-void Engine::store(float* o, const TV* v, uint32_t face, const TV* flat, float offset) const {
+void Engine::store(float* o, TV* v, uint32_t face, TV* flat, float offset) const {
+    if (!v->packed) pack(v);
+    if (flat != v && !flat->packed) pack(flat);
     Vertex& w = *reinterpret_cast<Vertex*>(o);
-    const float *c = flat->color[face], *s = flat->second[face];
-    w.x = v->win[0], w.y = v->win[1], w.z = fm::clamp(v->win[2] + offset, 0.0f, 1.0f), w.rhw = v->win[3];
-    w.argb = unorm8(c[3]) << 24 | unorm8(c[0]) << 16 | unorm8(c[1]) << 8 | unorm8(c[2]);
-    w.spec = unorm8(v->fog) << 24 | (sum ? unorm8(s[0]) << 16 | unorm8(s[1]) << 8 | unorm8(s[2]) : 0u);
-    const float* t = tc(v);
-    for (uint32_t i = 0; i < units * 4u; ++i) o[kHead + i] = fm::isfinite(t[i]) ? t[i] : 0.0f;
+    w.x = v->win[0], w.y = v->win[1];
+    w.z = offset != 0.0f ? fm::clamp(v->win[2] + offset, 0.0f, 1.0f) : v->win[2];
+    w.rhw = v->win[3];
+    w.argb = flat->argb[face];
+    w.spec = v->fog8 | flat->spec_rgb[face];
+    if (units) __builtin_memcpy(o + kHead, tc(v), units * 16u);
 }
 
 void Engine::kind(bool filled) {
@@ -488,15 +929,27 @@ float* Engine::append() {
     return out.data() + size_t{nout++} * ostride;
 }
 
-TV* Engine::lerp(const TV* a, const TV* b, float t) {
+TV* Engine::lerp(TV* a, TV* b, float t) {
     if (scratch == kScratch) return nullptr;
+    auto ensure_color = [](TV* v) {
+        if (v->color_unpacked) return;
+        const uint32_t c = v->argb[0];
+        constexpr float kInv255 = 1.0f / 255.0f;
+        v->color[0][0] = static_cast<float>((c >> 16) & 255u) * kInv255;
+        v->color[0][1] = static_cast<float>((c >> 8) & 255u) * kInv255;
+        v->color[0][2] = static_cast<float>(c & 255u) * kInv255;
+        v->color[0][3] = static_cast<float>(c >> 24) * kInv255;
+        v->color_unpacked = true;
+    };
+    ensure_color(a);
+    ensure_color(b);
     TV* n = slot(kCache + scratch++);
     auto mix = [t](float* o, const float* x, const float* y, uint32_t c) {
         for (uint32_t i = 0; i < c; ++i) o[i] = x[i] + (y[i] - x[i]) * t;
     };
     mix(reinterpret_cast<float*>(n), reinterpret_cast<const float*>(a), reinterpret_cast<const float*>(b), kLinear);
     mix(tc(n), tc(a), tc(b), units * 4u);
-    n->psize = a->psize, n->code = 0, n->edge = true;
+    n->psize = a->psize, n->code = 0, n->edge = true, n->packed = false, n->color_unpacked = true;
     return n;
 }
 
@@ -539,14 +992,20 @@ void Engine::tri(uint32_t a, uint32_t b, uint32_t c, uint32_t edges, uint32_t pr
     polygon(poly[cur], fl[cur], n, v[prov]);
 }
 
-void Engine::polygon(TV* const* v, const uint8_t* fl, uint32_t n, const TV* prov) {
-    float area = 0.0f, best = 0.0f;
+void Engine::polygon(TV* const* v, const uint8_t* fl, uint32_t n, TV* prov) {
+    float area = 0.0f;
     uint32_t bi = 1;
-    for (uint32_t i = 1; i + 1 < n; ++i) {
-        const float a = (v[i]->win[0] - v[0]->win[0]) * (v[i + 1]->win[1] - v[0]->win[1]) -
-                        (v[i + 1]->win[0] - v[0]->win[0]) * (v[i]->win[1] - v[0]->win[1]);
-        area += a;
-        if (fm::fabs(a) > best) best = fm::fabs(a), bi = i;
+    if (n == 3u) {
+        area = (v[1]->win[0] - v[0]->win[0]) * (v[2]->win[1] - v[0]->win[1]) -
+               (v[2]->win[0] - v[0]->win[0]) * (v[1]->win[1] - v[0]->win[1]);
+    } else {
+        float best = 0.0f;
+        for (uint32_t i = 1; i + 1 < n; ++i) {
+            const float a = (v[i]->win[0] - v[0]->win[0]) * (v[i + 1]->win[1] - v[0]->win[1]) -
+                            (v[i + 1]->win[0] - v[0]->win[0]) * (v[i]->win[1] - v[0]->win[1]);
+            area += a;
+            if (fm::fabs(a) > best) best = fm::fabs(a), bi = i;
+        }
     }
     if (!(area != 0.0f)) return;
     const bool front = (area < 0.0f) == ((flags & abi::kPipeRsFrontCcw) != 0u); // y down
@@ -567,9 +1026,20 @@ void Engine::polygon(TV* const* v, const uint8_t* fl, uint32_t n, const TV* prov
     const bool flat = flags & abi::kPipeRsFlatShade;
     if (mode == abi::PipePolyMode::kFill) {
         kind(true);
+        if (!direct && dev->draw_begin && ok) {
+            bool nothing = false, failed = false;
+            direct = dev->draw_begin(dev, *st, true, sink, nothing, failed);
+            if (failed) { ok = false; return; }
+            if (nothing) return;
+        }
+        if (direct) {
+            for (uint32_t i = 1; i + 1 < n && ok; ++i)
+                emit_direct_tri(v[0], v[i], v[i + 1], face, flat ? prov : nullptr, offset);
+            return;
+        }
         for (uint32_t i = 1; i + 1 < n; ++i)
             for (uint32_t k = 0; k < 3; ++k) {
-                const TV* w = v[k ? i + k - 1 : 0];
+                TV* w = v[k ? i + k - 1 : 0];
                 store(append(), w, face, flat ? prov : w, offset);
             }
         return;
@@ -586,9 +1056,9 @@ void Engine::polygon(TV* const* v, const uint8_t* fl, uint32_t n, const TV* prov
 
 void Engine::line_prim(uint32_t ia, uint32_t ib) {
     uint32_t pin[3];
-    const TV *a = get(ia, pin, 0), *b = get(ib, pin, 1);
+    TV *a = get(ia, pin, 0), *b = get(ib, pin, 1);
     if (a->code & b->code) return;
-    const TV* flat = flags & abi::kPipeRsFlatShade ? (flags & abi::kPipeRsFlatFirst ? a : b) : nullptr;
+    TV* flat = flags & abi::kPipeRsFlatShade ? (flags & abi::kPipeRsFlatFirst ? a : b) : nullptr;
     float t0 = 0.0f, t1 = 1.0f;
     for (uint32_t m = a->code | b->code; m; m &= m - 1) {
         const auto p = static_cast<uint32_t>(__builtin_ctz(m));
@@ -598,7 +1068,7 @@ void Engine::line_prim(uint32_t ia, uint32_t ib) {
     }
     if (!(t0 < t1)) return;
     scratch = 0;
-    const TV *x = a, *y = b;
+    TV *x = a, *y = b;
     if (TV* n = a->code ? lerp(a, b, t0) : nullptr) window(n), x = n;
     if (TV* n = b->code ? lerp(a, b, t1) : nullptr) window(n), y = n;
     line(x, y, 0, 0.0f, flat);
@@ -628,7 +1098,7 @@ void lerp_out(float* o, const float* a, const float* b, float t, uint32_t floats
 }
 
 // Aliased lines (GL 2.1 sections 3.4.1, 3.4.2) as parallelograms of the line's width along the minor axis
-void Engine::line(const TV* a, const TV* b, uint32_t face, float offset, const TV* flat) {
+void Engine::line(TV* a, TV* b, uint32_t face, float offset, TV* flat) {
     const float dx = b->win[0] - a->win[0], dy = b->win[1] - a->win[1];
     const bool xmajor = fm::fabs(dx) >= fm::fabs(dy);
     const float major = xmajor ? dx : dy, len = fm::fabs(major), half = line_width * 0.5f;
@@ -666,12 +1136,12 @@ void Engine::line(const TV* a, const TV* b, uint32_t face, float offset, const T
 
 void Engine::point_prim(uint32_t a) {
     uint32_t pin[3];
-    const TV* v = get(a, pin, 0);
+    TV* v = get(a, pin, 0);
     if (!v->code) point(v, 0, 0.0f, v); // clipped by the centre
 }
 
 // Aliased points cover whole pixels (GL 2.1 section 3.3.1), sprites their exact square
-void Engine::point(const TV* v, uint32_t face, float offset, const TV* flat) {
+void Engine::point(TV* v, uint32_t face, float offset, TV* flat) {
     const float size = sprites ? v->psize : fm::max(fm::round_even(v->psize), 1.0f);
     float x = v->win[0] - size * 0.5f, y = v->win[1] - size * 0.5f;
     if (!sprites) x = fm::floor(x + 0.5f), y = fm::floor(y + 0.5f);
@@ -771,7 +1241,62 @@ void Engine::put(uint32_t id, bool last) {
 
 Result Engine::run(uint32_t& budget) {
     if (!setup()) return Result::kFailed;
+    if (direct_nothing) return Result::kDone;
     Cursor& c = *at;
+    if (d->prim == PipePrim::kTriangles && fast_shade && direct && direct_simple_uv &&
+        direct_baked_xy && direct_baked_z && d->instances == 1u &&
+        (!d->indexed || !st->ib.restart) && c.n == 0u && (c.pos % 3u) == 0u) {
+        const abi::PipeCull cull = st->rs.cull;
+        if (cull == abi::PipeCull::kFrontAndBack) {
+            c.pos = 0u, ++c.instance;
+            return flush() ? Result::kDone : Result::kFailed;
+        }
+        const bool flat = (flags & abi::kPipeRsFlatShade) != 0u;
+        const uint32_t prov = (flags & abi::kPipeRsFlatFirst) ? 0u : 2u;
+        const bool ccw = (flags & abi::kPipeRsFrontCcw) != 0u;
+        const bool idx = d->indexed;
+        const uint32_t ib_bytes = idx ? st->ib.index_bytes : 0u;
+        const auto* ib_base = idx ? reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(st->ib.mem.vram)) : nullptr;
+        const uint64_t ib_size = idx ? st->ib.mem.size : 0u;
+        const uint32_t base_v = static_cast<uint32_t>(d->base_vertex);
+        auto fetch_id = [&](uint32_t p) -> uint32_t {
+            if (!idx) return d->first + p;
+            const uint64_t off = (uint64_t{d->first} + p) * ib_bytes;
+            if (off + ib_bytes > ib_size) return base_v;
+            const uint8_t* ptr = ib_base + off;
+            return (ib_bytes == 2u ? gpu::sw::ld16(ptr) : ib_bytes == 4u ? gpu::sw::ld32(ptr) : uint32_t{*ptr}) + base_v;
+        };
+        const uint32_t limit = d->count - (d->count % 3u);
+        while (c.pos < limit) {
+            const uint32_t i0 = fetch_id(c.pos);
+            const uint32_t i1 = fetch_id(c.pos + 1u);
+            const uint32_t i2 = fetch_id(c.pos + 2u);
+            c.pos += 3u;
+            uint32_t pin[3];
+            TV* v0 = get(i0, pin, 0u);
+            TV* v1 = get(i1, pin, 1u);
+            TV* v2 = get(i2, pin, 2u);
+            const uint32_t any = v0->code | v1->code | v2->code;
+            if (!any) {
+                const float area = (v1->win[0] - v0->win[0]) * (v2->win[1] - v0->win[1]) -
+                                   (v2->win[0] - v0->win[0]) * (v1->win[1] - v0->win[1]);
+                if (area != 0.0f) {
+                    const bool front = (area < 0.0f) == ccw;
+                    if (cull != (front ? abi::PipeCull::kFront : abi::PipeCull::kBack)) {
+                        emit_direct_tri(v0, v1, v2, 0u, flat ? (prov ? v2 : v0) : nullptr, 0.0f);
+                    }
+                }
+            } else if (!(v0->code & v1->code & v2->code)) {
+                tri(i0, i1, i2, 7u, prov);
+            }
+            if (!ok) return Result::kFailed;
+            const uint32_t used = 3u + extra;
+            extra = 0u, budget = budget > used ? budget - used : 0u;
+            if (!budget && c.pos < limit) return flush() ? Result::kMore : Result::kFailed;
+        }
+        c.pos = 0u, ++c.instance;
+        return flush() ? Result::kDone : Result::kFailed;
+    }
     for (;;) {
         bool restart, sep = false;
         const uint32_t id = index(c.pos, restart);

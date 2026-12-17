@@ -17,6 +17,7 @@ namespace fb {
 
 namespace tnl {
 struct Batch;
+struct DirectSink;
 }
 
 // Driver DMA windows sit at fixed offsets just above the user image (+0x1A0000 ...). Slide them
@@ -372,6 +373,9 @@ struct FbDev {
     // closest mode and reported to mode_missing. Textures are always in the driver's layout (pipe_tex_size 0: it cannot
     // sample such a texture), vertex, index and constant buffers are not in VRAM.
     bool (*draw_tris)(FbDev* self, const gpu::pipe::State& st, const tnl::Batch& batch) = nullptr;
+    // Optional direct vertex DMA streaming for filled triangles (bypasses intermediate Batch buffer).
+    // Returns true if direct mode is active; sets `nothing` if draw is culled/empty, `failed` if HW cannot draw it.
+    bool (*draw_begin)(FbDev* self, const gpu::pipe::State& st, bool fill, tnl::DirectSink& sink, bool& nothing, bool& failed) = nullptr;
     // Set by gpu-srv: logs the name of a mode once.
     void (*mode_missing)(const FbDev* self, const char* mode) = nullptr;
     // Why the driver last declined a pipe operation (shader create, draw_supported, clear, blit, query create or

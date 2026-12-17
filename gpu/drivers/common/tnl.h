@@ -48,6 +48,24 @@ struct Batch {
     }
 };
 
+// Optional direct vertex DMA sink (e.g. Matrox WARP secondary DMA) that bypasses the intermediate Batch buffer.
+struct DirectSink {
+    uint32_t* dst = nullptr;     // current write pointer in DMA vertex buffer
+    uint32_t tri_left = 0;       // triangles remaining in current DMA chunk
+    uint32_t tri_emitted = 0;    // triangles written into current chunk so far
+    uint32_t words = 0;          // uint32 words per vertex (8 or 10)
+    uint32_t stages = 0;         // active texture stages (0, 1, or 2)
+    uint32_t unit[2] = {};       // GL texture unit index for each stage
+    bool repeat[2][2] = {};      // wrap repeat per stage & axis
+    bool sum = false;            // secondary specular passed in spec RGB
+    bool fog = false;            // fog factor passed in spec alpha
+    bool double_color = false;   // G200 2x color boost
+    float zscale = 1.0f;         // Z scale factor
+    float x_bias = -0.5f;        // WARP x pixel-center bias
+    float y_bias = -0.375f;      // WARP y pixel-center bias
+    bool (*flush)(FbDev* self, DirectSink& sink, bool more) = nullptr;
+};
+
 // Position of a draw that is executed in parts
 struct Cursor {
     uint32_t instance = 0, pos = 0; // next index

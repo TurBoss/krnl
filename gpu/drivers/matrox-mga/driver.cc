@@ -7,6 +7,7 @@
 #include "common/klog.h"
 #include "drivers/common/edid.h"
 #include "drivers/common/gpu_util.h"
+#include "drivers/common/x86_simd.h"
 #include "drivers/fb_drv.h"
 #include "drivers/matrox-mga/mmio.h"
 #include "drivers/matrox-mga/state.h"
@@ -268,6 +269,8 @@ struct MgaDev {
     uint32_t  prim_bytes = 0, prim_start = 0, prim_tail = 0; // start: of what the card was not told about yet
     uint32_t  warp_ucode_off = 0;
     uint32_t  vtx_off = 0, vtx_bytes = 0, vtx_start = 0, vtx_tail = 0;
+    uint32_t  busy_prim_lo = 0, busy_prim_hi = 0; // primary DMA range currently in flight
+    uint32_t  busy_vtx_lo = 0, busy_vtx_hi = 0;   // vertex/staging range currently in flight
     uint64_t  seq = 1, done = 1; // submissions sent and completed
     uint32_t  bdf = 0;
     uintptr_t pend_reg[4]{};
@@ -295,6 +298,9 @@ struct MgaDev {
     uint32_t  last_cxbndry = 0xFFFFFFFFu, last_ytop = 0xFFFFFFFFu, last_ybot = 0xFFFFFFFFu;
     uint32_t  fifo_avail = 0u;
     bool      alpha_inc_zeroed = false;
+    const pipe::State* prep_st = nullptr;
+    uint32_t  prep_gen = 0;
+    bool      prep_fill = false, prep_warp = false, prep_ok = false, prep_failed = false;
 };
 
 MgaDev g_mga{};
@@ -378,7 +384,7 @@ constexpr uint32_t kMgaVtxAlign = 32u; // where the vendor's driver starts verte
 constexpr uint32_t kMgaVtxChunk    = 16384u;
 constexpr uint32_t kMgaDmaSpare    = 256u;      // end of the primary buffer, for what a submission adds
 constexpr uint32_t kMgaSyncMask    = 0x3FFFFFFFu; // DWGSYNC has no bits 1:0
-constexpr uint64_t kMgaSpinUs      = 500u;     // a sleep takes a clock tick at least
+constexpr uint64_t kMgaSpinUs      = 10000u;   // a sleep takes a 10 ms PIT clock tick at least
 constexpr uint64_t kMgaFrameUs     = 50000u;   // longer than a frame of any mode
 constexpr uint64_t kMgaStallUs     = 2000000u;  // no register moved: no single triangle takes this long
 constexpr uint32_t kMgaBlindPolls  = 2000000u;  // without a clock
@@ -399,12 +405,19 @@ bool mga_dma_poll(MgaDev* m) {
     } else if (mga_dma_at_end(m)) {
         m->done = m->seq;
     }
-    return m->done == m->seq;
+    if (m->done == m->seq) {
+        m->busy_prim_lo = m->busy_prim_hi = 0u;
+        m->busy_vtx_lo = m->busy_vtx_hi = 0u;
+        return true;
+    }
+    return false;
 }
 
 void mga_dma_rewind(MgaDev* m) {
     m->prim_start = m->prim_tail = 0u;
     m->vtx_start = m->vtx_tail = 0u;
+    m->busy_prim_lo = m->busy_prim_hi = 0u;
+    m->busy_vtx_lo = m->busy_vtx_hi = 0u;
 }
 
 bool mga_vram_answers(MgaDev* m) {
@@ -456,7 +469,7 @@ void mga_engine_reset(MgaDev* m) {
 
 // Returns once submission `seq` completed; false: the card was reset
 bool mga_dma_wait_seq(MgaDev* m, uint64_t seq) {
-    for (uint32_t spin = 0; spin < 64u; ++spin) {
+    for (uint32_t spin = 0; spin < 32u; ++spin) {
         if (mga_dma_poll(m) || m->done >= seq) return true;
     }
     if (!m->ring) {
@@ -465,23 +478,38 @@ bool mga_dma_wait_seq(MgaDev* m, uint64_t seq) {
         }
         return mga_engine_reset(m), false;
     }
+    if (m->irq_claimed && (r32(m->mmio, kMgaStatus) & (kMgaStatusEndPrDma | kMgaSoftTrapBit)) == 0u) {
+        (void)usr::ring_call(*m->ring, usr::make_sqe(abi::OpCode::kIrqWait, m->irq, 0, 0, 50u, 134));
+        w32(m->mmio, kMgaIClear, kMgaSoftTrapBit);
+        if (mga_dma_poll(m) || m->done >= seq) return true;
+    }
+    for (uint32_t spin = 0; spin < 256u; ++spin) {
+        if (mga_dma_poll(m) || m->done >= seq) return true;
+    }
     uint32_t seen[3] = {};
     const uint64_t start = usr::clock_us(*m->ring);
+    uint64_t t = start;
+    uint32_t iter = 0;
     for (uint64_t since = start;;) {
         if (mga_dma_poll(m) || m->done >= seq) return true;
-        const uint32_t now[3] = {r32(m->mmio, kMgaPrimAddress), r32(m->mmio, kMgaSecAddress), r32(m->mmio, kMgaDwgSync)};
-        const uint64_t t = usr::clock_us(*m->ring);
-        if (now[0] != seen[0] || now[1] != seen[1] || now[2] != seen[2]) {
-            since = t;
-            for (uint32_t i = 0; i < 3u; ++i) seen[i] = now[i];
-        } else if (t - since > kMgaStallUs) {
-            return mga_engine_reset(m), false;
-        }
-        // The interrupt tells that the list was read, none that the drawing behind it ended
         const bool read = (r32(m->mmio, kMgaStatus) & (kMgaStatusEndPrDma | kMgaSoftTrapBit)) != 0u;
-        if (m->irq_claimed && !read) (void)usr::ring_call(*m->ring, usr::make_sqe(abi::OpCode::kIrqWait, m->irq, 0, 0, 50u, 134));
-        else if (t - start > kMgaSpinUs) usr::sleep_ms(*m->ring, 1u);
-        if (m->irq_claimed) w32(m->mmio, kMgaIClear, kMgaSoftTrapBit);
+        if (m->irq_claimed && !read) {
+            (void)usr::ring_call(*m->ring, usr::make_sqe(abi::OpCode::kIrqWait, m->irq, 0, 0, 50u, 134));
+            w32(m->mmio, kMgaIClear, kMgaSoftTrapBit);
+            if (mga_dma_poll(m) || m->done >= seq) return true;
+            iter = 0u;
+        }
+        if ((iter++ & 255u) == 0u) {
+            const uint32_t now[3] = {r32(m->mmio, kMgaPrimAddress), r32(m->mmio, kMgaSecAddress), r32(m->mmio, kMgaDwgSync)};
+            t = usr::clock_us(*m->ring);
+            if (now[0] != seen[0] || now[1] != seen[1] || now[2] != seen[2]) {
+                since = t;
+                for (uint32_t i = 0; i < 3u; ++i) seen[i] = now[i];
+            } else if (t - since > kMgaStallUs) {
+                return mga_engine_reset(m), false;
+            }
+            if (t - start > kMgaSpinUs) usr::sleep_ms(*m->ring, 1u);
+        }
     }
 }
 
@@ -563,16 +591,40 @@ void mga_dma_kick(MgaDev* m) {
     w32(mmio, kMgaPrimAddress, m->dma_pa + m->prim_start); // MGA_DMA_GENERAL = 0
     m->dma_end_pa = m->dma_pa + m->prim_tail;
     w32(mmio, kMgaPrimEnd, m->dma_end_pa);
+    m->busy_prim_lo = m->prim_start;
+    m->busy_prim_hi = m->prim_tail + 40u;
+    m->busy_vtx_lo = m->vtx_start;
+    m->busy_vtx_hi = m->vtx_tail;
     m->prim_start = m->prim_tail += 40u;
     m->vtx_start = m->vtx_tail;
 }
 
-// Space for so many bytes of registers and vertices, without a submission in between
+// Space for so many bytes of registers and vertices, without a submission in between.
+// Tracks the in-flight DMA ranges so wrapping to offset 0 can overlap CPU fill with GPU execution.
 bool mga_dma_room(MgaDev* m, uint32_t prim, uint32_t vtx) {
+    auto overlaps = [](uint32_t lo, uint32_t hi, uint32_t blo, uint32_t bhi) {
+        return blo < bhi && lo < bhi && hi > blo;
+    };
+    const uint32_t pneed = prim + kMgaDmaSpare, vneed = vtx + kMgaVtxAlign;
     const bool sent = m->pend_cnt == 0u && m->prim_tail == m->prim_start;
     if (sent && (m->prim_tail > m->prim_bytes / 4u || m->vtx_tail > m->vtx_bytes / 4u) && mga_dma_poll(m)) mga_dma_rewind(m);
-    if (m->prim_tail + prim + kMgaDmaSpare <= m->prim_bytes && m->vtx_tail + vtx + kMgaVtxAlign <= m->vtx_bytes) return true;
+    if (m->prim_tail + pneed <= m->prim_bytes && m->vtx_tail + vneed <= m->vtx_bytes &&
+        !overlaps(m->prim_tail, m->prim_tail + pneed, m->busy_prim_lo, m->busy_prim_hi) &&
+        !overlaps(m->vtx_tail, m->vtx_tail + vneed, m->busy_vtx_lo, m->busy_vtx_hi)) {
+        return true;
+    }
     mga_dma_kick(m);
+    if (mga_dma_poll(m)) {
+        mga_dma_rewind(m);
+        return m->dma_enabled;
+    }
+    if (pneed <= m->prim_bytes && vneed <= m->vtx_bytes &&
+        !overlaps(0u, pneed, m->busy_prim_lo, m->busy_prim_hi) &&
+        !overlaps(0u, vneed, m->busy_vtx_lo, m->busy_vtx_hi)) {
+        m->prim_start = m->prim_tail = 0u;
+        m->vtx_start = m->vtx_tail = 0u;
+        return m->dma_enabled;
+    }
     if (mga_dma_wait(m)) mga_dma_rewind(m);
     return m->dma_enabled;
 }
@@ -592,7 +644,11 @@ inline void mga_emit(MgaDev* m, uintptr_t reg, uint32_t val) {
         return;
     }
     // Before a block, as a submission may end any of them: the microcode follows the buffer
-    if (m->pend_cnt == 0u && m->prim_tail + kMgaDmaSpare > m->prim_bytes) (void)mga_dma_room(m, 0u, 0u);
+    if (m->pend_cnt == 0u &&
+        (m->prim_tail + kMgaDmaSpare > m->prim_bytes ||
+         (m->busy_prim_lo < m->busy_prim_hi && m->prim_tail < m->busy_prim_hi && m->prim_tail + kMgaDmaSpare > m->busy_prim_lo))) {
+        (void)mga_dma_room(m, 0u, 0u);
+    }
     m->pend_reg[m->pend_cnt] = reg;
     m->pend_val[m->pend_cnt] = val;
     if (++m->pend_cnt == 4u) mga_dma_pack_block(m);
@@ -1244,6 +1300,33 @@ bool mga_hw_upload_tex(FbDev* self, uint32_t tex_vram_off, uint32_t tex_w, uint3
     return true;
 }
 
+// Hardware VRAM zeroing for new BOs >= 64 KiB (avoids slow uncached aperture CPU stores).
+bool mga_hw_vram_clear(FbDev* self, uint64_t off, uint64_t bytes) {
+    auto* m = reinterpret_cast<MgaDev*>(self);
+    if (!bytes || (off & 31u) || (bytes & 3u) || off + bytes > m->base.vram_bytes) return false;
+    uint64_t cur = off, rem = bytes;
+    while (rem >= 4096u) {
+        const uint64_t avail = rem / 4096u;
+        const uint32_t rows = static_cast<uint32_t>(avail < 2048u ? avail : 2048u);
+        mga_fill(m, static_cast<uint32_t>(cur), 1024u, 4u, {0, 0, 1024u, rows}, 0u, ~0u);
+        cur += uint64_t{rows} * 4096u;
+        rem -= uint64_t{rows} * 4096u;
+    }
+    if (rem) {
+        const uint32_t px = static_cast<uint32_t>(rem / 4u);
+        const uint32_t pitch = (px + 31u) & ~31u;
+        if (cur + uint64_t{pitch} * 4u <= m->base.vram_bytes) {
+            mga_fill(m, static_cast<uint32_t>(cur), pitch, 4u, {0, 0, px, 1u}, 0u, ~0u);
+        } else {
+            mga_wait_idle(self);
+            auto* z = reinterpret_cast<volatile uint32_t*>(reinterpret_cast<volatile uint8_t*>(m->base.pixels) + cur);
+            for (uint32_t i = 0; i < px; ++i) z[i] = 0u;
+        }
+    }
+    if (m->dma_enabled) mga_dma_kick(m);
+    return true;
+}
+
 bool mga_hw_fill_rect(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
                       uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb) {
     auto* m = reinterpret_cast<MgaDev*>(self);
@@ -1291,7 +1374,47 @@ bool mga_hw_blit_mono1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     const size_t need_bytes = row_bytes * h;
     if (bits_len < need_bytes) return false;
 
-    // Drain any in-flight primary DMA before switching OPMODE to ILOAD.
+    // Bus-master DMA path: expand 1bpp into cached DMA staging and copy via bus-master BITBLT (no idle drain or MMIO ILOAD).
+    if (m->dma_enabled && !mga_is_storm(m) && !(dst_vram_off & 31u) && (pitch_px & 31u) == 0u &&
+        x + w < 4096u && y + h < 4096u) {
+        const uint32_t spitch = (w + 31u) & ~31u, sbytes = spitch * 4u;
+        if (sbytes + kMgaSysAlign + kMgaVtxAlign <= m->vtx_bytes) {
+            const uint32_t half_rows = m->vtx_bytes > 2u * (kMgaSysAlign + kMgaVtxAlign)
+                ? (m->vtx_bytes / 2u - kMgaSysAlign - kMgaVtxAlign) / sbytes : 0u;
+            const uint32_t most = fm::max(half_rows ? half_rows : (m->vtx_bytes / 4u / sbytes), 1u);
+            const uint32_t fg = fg_rgb & 0x00FFFFFFu, bg = bg_rgb & 0x00FFFFFFu;
+            for (uint32_t done = 0; done < h;) {
+                const uint32_t n = fm::min(h - done, most), bytes = n * sbytes;
+                if (!mga_dma_room(m, 512u, bytes + kMgaSysAlign)) return false;
+                m->vtx_tail = (m->vtx_tail + kMgaSysAlign - 1u) & ~(kMgaSysAlign - 1u);
+                const uint32_t off = m->vtx_off + m->vtx_tail, sys = (m->dma_pa + off) | kMgaOrgSystem;
+                auto* stage = reinterpret_cast<uint32_t*>(m->dma_va + off);
+                m->vtx_tail += bytes;
+                for (uint32_t r = 0; r < n; ++r) {
+                    const uint8_t* src_row = bits + size_t{done + r} * row_bytes;
+                    uint32_t* dst_row = stage + size_t{r} * spitch;
+                    for (size_t b = 0; b < row_bytes; ++b) {
+                        const uint8_t byte = src_row[b];
+                        uint32_t* p = dst_row + b * 8u;
+                        p[0] = (byte & 0x80u) ? fg : bg;
+                        p[1] = (byte & 0x40u) ? fg : bg;
+                        p[2] = (byte & 0x20u) ? fg : bg;
+                        p[3] = (byte & 0x10u) ? fg : bg;
+                        p[4] = (byte & 0x08u) ? fg : bg;
+                        p[5] = (byte & 0x04u) ? fg : bg;
+                        p[6] = (byte & 0x02u) ? fg : bg;
+                        p[7] = (byte & 0x01u) ? fg : bg;
+                    }
+                }
+                mga_copy(m, dst_vram_off, pitch_px, x, y + done, sys, spitch, 0, 0, w, n, 4u);
+                if (m->vtx_tail - m->vtx_start >= kMgaVtxChunk && mga_dma_poll(m)) mga_dma_kick(m);
+                done += n;
+            }
+            return true;
+        }
+    }
+
+    // Fallback: drain any in-flight primary DMA before switching OPMODE to ILOAD.
     const uint32_t org = mga_storm_org(m, dst_vram_off, 4u);
     mga_warp_suspend(m);
     mga_set_clip(m, 0, 0, x + w, y + h, pitch_px, org);
@@ -1691,7 +1814,7 @@ struct MgaDraw {
 };
 
 // False: nothing to draw, or with `failed` set nothing the hardware can do
-bool mga_prepare(MgaDev* m, const pipe::State& st, const tnl::Batch& b, bool warp, MgaDraw& d, bool& failed) {
+bool mga_prepare_uncached(MgaDev* m, const pipe::State& st, const tnl::Batch& b, bool warp, MgaDraw& d, bool& failed) {
     const FbDev* dev = &m->base;
     const bool g400 = mga_is_g400(m);
     const pipe::Surface &color = st.color[0], &zs = st.zs;
@@ -1740,6 +1863,20 @@ bool mga_prepare(MgaDev* m, const pipe::State& st, const tnl::Batch& b, bool war
         else note(dev, "fog without WARP microcode");
     }
     return true;
+}
+
+MgaDraw g_prep_draw;
+
+bool mga_prepare(MgaDev* m, const pipe::State& st, const tnl::Batch& b, bool warp, MgaDraw& d, bool& failed) {
+    if (&st == m->prep_st && st.gen_render && st.gen_render == m->prep_gen && b.fill == m->prep_fill && warp == m->prep_warp) {
+        d = g_prep_draw;
+        failed = m->prep_failed;
+        return m->prep_ok;
+    }
+    const bool ok = mga_prepare_uncached(m, st, b, warp, d, failed);
+    m->prep_st = &st, m->prep_gen = st.gen_render, m->prep_fill = b.fill, m->prep_warp = warp, m->prep_ok = ok, m->prep_failed = failed;
+    if (ok) g_prep_draw = d;
+    return ok;
 }
 
 // Registers both ways of drawing share, except DWGCTL
@@ -1814,10 +1951,16 @@ void mga_coords(const FbDev* dev, const MgaDraw& d, const tnl::Batch& b, uint32_
     for (uint32_t i = 0; i < d.c.stages; ++i) {
         for (uint32_t k = 0; k < 3; ++k) {
             const float* t = b.tex(first + k, d.c.unit[i]);
-            const float q = t[3] > 1e-6f ? t[3] : 1e-6f;
-            if (!i) o.q[k] = q;
-            else if (fm::fabs(q - o.q[k]) > 1e-4f * q) note(dev, "projective texture on one of two units");
-            o.u[i][k][0] = t[0] / q, o.u[i][k][1] = t[1] / q;
+            if (t[3] == 1.0f) {
+                if (!i) o.q[k] = 1.0f;
+                else if (fm::fabs(1.0f - o.q[k]) > 1e-4f * o.q[k]) note(dev, "projective texture on one of two units");
+                o.u[i][k][0] = t[0], o.u[i][k][1] = t[1];
+            } else {
+                const float q = t[3] > 1e-6f ? t[3] : 1e-6f;
+                if (!i) o.q[k] = q;
+                else if (fm::fabs(q - o.q[k]) > 1e-4f * q) note(dev, "projective texture on one of two units");
+                o.u[i][k][0] = t[0] / q, o.u[i][k][1] = t[1] / q;
+            }
         }
         for (uint32_t c = 0; c < 2; ++c) {
             if (!d.repeat[i][c]) continue;
@@ -1846,18 +1989,27 @@ bool mga_draw_warp(MgaDev* m, const MgaDraw& d, const tnl::Batch& b) {
         auto* out = reinterpret_cast<uint32_t*>(m->dma_va + off);
         for (uint32_t t = 0; t < n; ++t) {
             MgaCoords tc;
-            mga_coords(&m->base, d, b, (done + t) * 3u, tc);
+            if (d.c.stages) mga_coords(&m->base, d, b, (done + t) * 3u, tc);
             for (uint32_t k = 0; k < 3; ++k, out += words) {
                 const tnl::Vertex& v = b.vertex((done + t) * 3u + k);
                 const uint32_t argb = d.sum ? v.argb : tnl::color_with_spec(v);
                 // the WARP samples at integer coordinates, rows 1/8 pixel lower
-                const uint32_t head[6] = {fm::bits(v.x - 0.5f), fm::bits(v.y - 0.375f), fm::bits(v.z * d.zscale),
-                                          fm::bits(d.c.stages ? v.rhw * tc.q[k] : v.rhw), d.c.double_color ? mga_twice(argb) : argb,
-                                          (d.fog ? v.spec & 0xff000000u : 0xff000000u) | (d.sum ? v.spec & 0xffffffu : 0u)};
-                for (uint32_t i = 0; i < 6; ++i) out[i] = abi::cpu_to_le32(head[i]);
-                for (uint32_t i = 6; i < words; ++i) {
-                    const uint32_t unit = (i - 6u) / 2u;
-                    out[i] = unit < d.c.stages ? abi::cpu_to_le32(fm::bits(tc.u[unit][k][i & 1u])) : 0u;
+                out[0] = abi::cpu_to_le32(fm::bits(v.x - 0.5f));
+                out[1] = abi::cpu_to_le32(fm::bits(v.y - 0.375f));
+                out[2] = abi::cpu_to_le32(fm::bits(v.z * d.zscale));
+                out[3] = abi::cpu_to_le32(fm::bits(d.c.stages ? v.rhw * tc.q[k] : v.rhw));
+                out[4] = abi::cpu_to_le32(d.c.double_color ? mga_twice(argb) : argb);
+                out[5] = abi::cpu_to_le32((d.fog ? v.spec & 0xff000000u : 0xff000000u) | (d.sum ? v.spec & 0xffffffu : 0u));
+                if (d.c.stages) {
+                    out[6] = abi::cpu_to_le32(fm::bits(tc.u[0][k][0]));
+                    out[7] = abi::cpu_to_le32(fm::bits(tc.u[0][k][1]));
+                    if (two) {
+                        out[8] = abi::cpu_to_le32(fm::bits(tc.u[1][k][0]));
+                        out[9] = abi::cpu_to_le32(fm::bits(tc.u[1][k][1]));
+                    }
+                } else {
+                    out[6] = 0u;
+                    out[7] = 0u;
                 }
             }
         }
@@ -1943,6 +2095,76 @@ void mga_trapezoids(MgaDev* m, const MgaDraw& d, const tnl::Batch& b, uint32_t f
         if (dy1) emit_left_edge(m, e01), emit_trap_run(m, e01, e02, dy1);
         if (c[2].y > c[1].y) emit_left_edge(m, e12), emit_trap_run(m, e12, e02, c[2].y - c[1].y);
     }
+}
+
+MgaDraw g_direct_draw;
+uint32_t g_direct_off = 0;
+
+bool mga_draw_flush_chunk(FbDev* self, tnl::DirectSink& sink, bool more) {
+    auto* m = reinterpret_cast<MgaDev*>(self);
+    const MgaDraw& d = g_direct_draw;
+    if (sink.tri_emitted > 0u) {
+        const uint32_t bytes = sink.tri_emitted * sink.words * 12u;
+        m->vtx_tail += (bytes + kMgaVtxAlign - 1u) & ~(kMgaVtxAlign - 1u);
+        mga_set_clip(m, d.clip.x, d.clip.y, d.clip.x + d.clip.w, d.clip.y + d.clip.h, d.pitch, 0);
+        mga_textures(m, d, true);
+        mga_draw_state(m, d);
+        mga_set_reg(m, m->last_dwgctl, kMgaDwgCtl, d.dwgctl);
+        mga_begin(m, d.planes, 0);
+        const uint32_t pa = m->dma_pa + g_direct_off;
+        mga_align_block(m);
+        mga_emit(m, kMgaDmaPad, 0u);
+        mga_emit(m, kMgaDmaPad, 0u);
+        mga_emit(m, kMgaSecAddress, pa | 3u); // MGA_DMA_VERTEX
+        mga_emit(m, kMgaSecEnd, pa + bytes);
+        mga_end(m, d.planes, 0);
+        sink.tri_emitted = 0u;
+        if (m->vtx_tail - m->vtx_start >= kMgaVtxChunk && mga_dma_poll(m)) mga_dma_kick(m);
+    }
+    if (more) {
+        const uint32_t pipe = d.c.stages == 2 ? kMgaWarpPipeT2SF : kMgaWarpPipeT1SF;
+        if (m->warp_active_pipe != pipe) {
+            mga_set_clip(m, 1, 1, 2, 2, d.pitch, 0);
+            mga_emit_warp_pipe(m, pipe);
+        }
+        const uint32_t tri_bytes = sink.words * 12u;
+        const uint32_t most = kMgaVtxChunk / tri_bytes;
+        if (!mga_dma_room(m, 1024u, most * tri_bytes)) return pipe_decline(*self, "draw: engine reset");
+        g_direct_off = m->vtx_off + m->vtx_tail;
+        sink.dst = reinterpret_cast<uint32_t*>(m->dma_va + g_direct_off);
+        sink.tri_left = most;
+    }
+    return true;
+}
+
+bool mga_draw_begin(FbDev* self, const pipe::State& st, bool fill, tnl::DirectSink& sink, bool& nothing, bool& failed) {
+    auto* m = reinterpret_cast<MgaDev*>(self);
+    nothing = false, failed = false;
+    const bool warp = m->warp_enabled && m->dma_enabled && m->warp_pipe_pa[4] && (mga_is_g200(m) || m->warp_pipe_pa[5]);
+    if (!warp) return false;
+    tnl::Batch dummy{};
+    dummy.fill = fill;
+    g_direct_draw = MgaDraw{};
+    if (!mga_prepare(m, st, dummy, true, g_direct_draw, failed)) {
+        nothing = !failed;
+        return false;
+    }
+    const MgaDraw& d = g_direct_draw;
+    sink = tnl::DirectSink{};
+    sink.words = d.c.stages == 2 ? 10u : 8u;
+    sink.stages = d.c.stages;
+    sink.unit[0] = d.c.unit[0], sink.unit[1] = d.c.unit[1];
+    for (uint32_t i = 0; i < 2u; ++i)
+        for (uint32_t c = 0; c < 2u; ++c) sink.repeat[i][c] = d.repeat[i][c];
+    sink.sum = d.sum, sink.fog = d.fog, sink.double_color = d.c.double_color;
+    sink.zscale = d.zscale;
+    sink.x_bias = -0.5f, sink.y_bias = -0.375f;
+    sink.flush = mga_draw_flush_chunk;
+    if (!mga_draw_flush_chunk(self, sink, true)) {
+        failed = true;
+        return false;
+    }
+    return true;
 }
 
 bool mga_draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
@@ -2033,15 +2255,58 @@ bool mga_image_dma(MgaDev* m, uint32_t at, uint32_t pitch, uint32_t cpp, bool zs
     if (!m->dma_enabled || mga_is_storm(m) || (cpp != 2u && cpp != 4u) || (at & (kMgaSysAlign - 1u)) || !pitch || (pitch & 31u) || x + w >= 4096u || y + h >= 4096u)
         return false;
     if (at + uint64_t{y + h} * pitch * cpp > m->base.vram_bytes) return false;
-    const uint32_t spitch = (w + 31u) & ~31u, sbytes = spitch * cpp, most = fm::max(m->vtx_bytes / 4u / sbytes, 1u);
+    const uint32_t spitch = (w + 31u) & ~31u, sbytes = spitch * cpp;
     if (sbytes + kMgaSysAlign + kMgaVtxAlign > m->vtx_bytes) return false;
-    auto line = [&](uint8_t* dst, const uint8_t* src) {
-        if (!zs) return static_cast<void>(__builtin_memcpy(dst, src, row));
-        for (uint32_t i = 0; i < w; ++i) {
-            const uint32_t v = abi::rd_le32(src + i * 4u);
-            abi::wr_le32(dst + i * 4u, write ? v << 8 | v >> 24 : v >> 8 | v << 24);
+    const uint32_t half_rows = m->vtx_bytes > 2u * (kMgaSysAlign + kMgaVtxAlign)
+        ? (m->vtx_bytes / 2u - kMgaSysAlign - kMgaVtxAlign) / sbytes : 0u;
+    const uint32_t most = fm::max(half_rows ? half_rows : (m->vtx_bytes / 4u / sbytes), 1u);
+    auto copy_rows = [&](uint8_t* dst, const uint8_t* src, uint32_t n) {
+        if (!zs && sbytes == row) {
+            simd::memcpy_fast(dst, src, size_t{n} * row);
+            return;
+        }
+        for (uint32_t r = 0; r < n; ++r) {
+            uint8_t* d = dst + size_t{r} * (write ? sbytes : row);
+            const uint8_t* s = src + size_t{r} * (write ? row : sbytes);
+            if (!zs) {
+                simd::memcpy_fast(d, s, row);
+            } else {
+                for (uint32_t i = 0; i < w; ++i) {
+                    const uint32_t v = abi::rd_le32(s + i * 4u);
+                    abi::wr_le32(d + i * 4u, write ? v << 8 | v >> 24 : v >> 8 | v << 24);
+                }
+            }
         }
     };
+    // Double-buffered reads: overlap GPU DMA of chunk k+1 with CPU copy of chunk k.
+    if (!write && half_rows > 0u && h > half_rows) {
+        if (!mga_dma_wait(m)) return false;
+        m->vtx_tail = m->vtx_start = 0u;
+        const uint32_t half_off[2] = {
+            (m->vtx_off + kMgaSysAlign - 1u) & ~(kMgaSysAlign - 1u),
+            ((m->vtx_off + m->vtx_bytes / 2u) + kMgaSysAlign - 1u) & ~(kMgaSysAlign - 1u),
+        };
+        uint32_t cur = 0u, done = 0u;
+        uint32_t cur_n = fm::min(h, half_rows);
+        mga_copy(m, (m->dma_pa + half_off[0]) | kMgaOrgSystem, spitch, 0, 0, at, pitch, x, y, w, cur_n, cpp);
+        mga_dma_kick(m);
+        while (done < h) {
+            if (!mga_dma_wait(m)) return false;
+            mga_mb();
+            const uint32_t next_done = done + cur_n;
+            const uint32_t next_buf = cur ^ 1u;
+            const uint32_t next_n = next_done < h ? fm::min(h - next_done, half_rows) : 0u;
+            if (next_n) {
+                mga_copy(m, (m->dma_pa + half_off[next_buf]) | kMgaOrgSystem, spitch, 0, 0, at, pitch, x, y + next_done, w, next_n, cpp);
+                mga_dma_kick(m);
+            }
+            copy_rows(data + size_t{done} * row, reinterpret_cast<const uint8_t*>(m->dma_va + half_off[cur]), cur_n);
+            done = next_done;
+            cur = next_buf;
+            cur_n = next_n;
+        }
+        return true;
+    }
     for (uint32_t done = 0; done < h;) {
         const uint32_t n = fm::min(h - done, most), bytes = n * sbytes;
         if (!mga_dma_room(m, 512u, bytes + kMgaSysAlign)) return false;
@@ -2050,7 +2315,7 @@ bool mga_image_dma(MgaDev* m, uint32_t at, uint32_t pitch, uint32_t cpp, bool zs
         auto* stage = reinterpret_cast<uint8_t*>(m->dma_va + off);
         m->vtx_tail += bytes;
         if (write) {
-            for (uint32_t r = 0; r < n; ++r) line(stage + size_t{r} * sbytes, data + size_t{done + r} * row);
+            copy_rows(stage, data + size_t{done} * row, n);
             mga_copy(m, at, pitch, x, y + done, sys, spitch, 0, 0, w, n, cpp);
             if (m->vtx_tail - m->vtx_start >= kMgaVtxChunk && mga_dma_poll(m)) mga_dma_kick(m);
         } else {
@@ -2058,7 +2323,7 @@ bool mga_image_dma(MgaDev* m, uint32_t at, uint32_t pitch, uint32_t cpp, bool zs
             mga_dma_kick(m);
             if (!mga_dma_wait(m)) return false;
             mga_mb();
-            for (uint32_t r = 0; r < n; ++r) line(data + size_t{done + r} * row, stage + size_t{r} * sbytes);
+            copy_rows(data + size_t{done} * row, stage, n);
         }
         done += n;
     }
@@ -2107,16 +2372,85 @@ bool mga_pipe_tex_read(FbDev* self, const pipe::Texture& t, uint32_t level, uint
     return mga_tex_rows(m, t, level, x, y, w, h, dst, false);
 }
 
-// Copies of one format and size; gpu-srv does the others on the CPU
+// 2D fast path for same-format 1:1 copies; scaled, horizontally mirrored or format-converting
+// blits draw a textured quad through the 3D engine when the source pitch is a power of two.
 bool mga_pipe_blit(FbDev* self, const pipe::Surface& ds, const pipe::Rect& dr, const pipe::Surface& ss, const pipe::Rect& sr,
-                   abi::PipeFilter, bool mirror_x, bool mirror_y) {
+                   abi::PipeFilter filter, bool mirror_x, bool mirror_y) {
     auto* m = reinterpret_cast<MgaDev*>(self);
     uint32_t dst, dpitch, src, spitch;
-    if (mirror_x || ds.fmt != ss.fmt || dr.w != sr.w || dr.h != sr.h) return pipe_decline(*self, "blit: scaled, mirrored or converting");
     if (!mga_surface(ds, dst, dpitch) || !mga_surface(ss, src, spitch)) return pipe_decline(*self, "blit: pitch");
-    if (mirror_y && dst == src) return pipe_decline(*self, "blit: mirrored in place");
-    mga_copy(m, dst, dpitch, dr.x, dr.y, src, spitch, sr.x, sr.y, sr.w, sr.h, pipe::fmt_info(ds.fmt).bytes, mirror_y);
-    return true;
+    if (!mirror_x && ds.fmt == ss.fmt && dr.w == sr.w && dr.h == sr.h) {
+        if (mirror_y && dst == src) return pipe_decline(*self, "blit: mirrored in place");
+        mga_copy(m, dst, dpitch, dr.x, dr.y, src, spitch, sr.x, sr.y, sr.w, sr.h, pipe::fmt_info(ds.fmt).bytes, mirror_y);
+        return true;
+    }
+    const bool dst_ok = ds.fmt == PipeFmt::kB8G8R8A8Unorm || ds.fmt == PipeFmt::kB5G6R5Unorm;
+    const bool src_pow2 = spitch >= 32u && spitch <= 2048u && !(spitch & (spitch - 1u)) && ss.height <= 2048u;
+    if (!dst_ok || !sampled_fmt(ss.fmt) || !src_pow2 || dst == src || (src & 31u))
+        return pipe_decline(*self, "blit: scaled, mirrored or converting");
+    uint32_t th = 8u;
+    while (th < ss.height) th <<= 1u;
+    const uint32_t scpp = pipe::fmt_info(ss.fmt).bytes;
+    if (uint64_t{src} + uint64_t{spitch} * th * scpp > m->base.vram_bytes)
+        return pipe_decline(*self, "blit: scaled, mirrored or converting");
+
+    pipe::Fixed ff{};
+    ff.unit[0].flags = abi::kPipeEnvEnable;
+    ff.unit[0].env.op_rgb = static_cast<uint32_t>(abi::PipeEnvOp::kReplace);
+    ff.unit[0].env.op_a = static_cast<uint32_t>(abi::PipeEnvOp::kReplace);
+    ff.unit[0].env.src_rgb[0] = static_cast<uint32_t>(abi::PipeEnvSrc::kTexture);
+    ff.unit[0].env.src_a[0] = static_cast<uint32_t>(abi::PipeEnvSrc::kTexture);
+    ff.unit[0].env.operand_rgb[0] = static_cast<uint32_t>(abi::PipeEnvOperand::kColor);
+    ff.unit[0].env.operand_a[0] = static_cast<uint32_t>(abi::PipeEnvOperand::kAlpha);
+    pipe::State st{};
+    st.ff = &ff;
+    st.ncolor = 1u;
+    st.color[0] = ds;
+    st.blend[0].color_mask = 0xfu;
+    st.tex[1][0].tex.target = abi::PipeTexTarget::k2D;
+    st.tex[1][0].tex.fmt = ss.fmt;
+    st.tex[1][0].tex.width = spitch;
+    st.tex[1][0].tex.height = th;
+    st.tex[1][0].tex.depth = 1u;
+    st.tex[1][0].tex.levels = 1u;
+    st.tex[1][0].tex.samples = 1u;
+    st.tex[1][0].tex.mem.vram = src;
+    st.tex[1][0].tex.mem.size = uint64_t{spitch} * th * scpp;
+    st.tex[1][0].tex.driver_layout = true;
+    st.tex[1][0].samp.min = filter;
+    st.tex[1][0].samp.mag = filter;
+    st.tex[1][0].samp.mip = abi::PipeMipFilter::kNone;
+    st.tex[1][0].samp.wrap[0] = abi::PipeWrap::kClampToEdge;
+    st.tex[1][0].samp.wrap[1] = abi::PipeWrap::kClampToEdge;
+
+    const float x0 = static_cast<float>(dr.x), y0 = static_cast<float>(dr.y);
+    const float x1 = static_cast<float>(dr.x + dr.w), y1 = static_cast<float>(dr.y + dr.h);
+    float u0 = static_cast<float>(sr.x) / static_cast<float>(spitch);
+    float u1 = static_cast<float>(sr.x + sr.w) / static_cast<float>(spitch);
+    float v0 = static_cast<float>(sr.y) / static_cast<float>(th);
+    float v1 = static_cast<float>(sr.y + sr.h) / static_cast<float>(th);
+    if (mirror_x) { const float t = u0; u0 = u1; u1 = t; }
+    if (mirror_y) { const float t = v0; v0 = v1; v1 = t; }
+    constexpr uint32_t kStride = sizeof(tnl::Vertex) / sizeof(float) + 4u;
+    float verts[6 * kStride];
+    auto put = [&](uint32_t idx, float x, float y, float u, float v) {
+        float* o = verts + idx * kStride;
+        auto& vx = *reinterpret_cast<tnl::Vertex*>(o);
+        vx.x = x, vx.y = y, vx.z = 0.0f, vx.rhw = 1.0f;
+        vx.argb = 0xffffffffu, vx.spec = 0xff000000u;
+        o[sizeof(tnl::Vertex) / sizeof(float) + 0] = u;
+        o[sizeof(tnl::Vertex) / sizeof(float) + 1] = v;
+        o[sizeof(tnl::Vertex) / sizeof(float) + 2] = 0.0f;
+        o[sizeof(tnl::Vertex) / sizeof(float) + 3] = 1.0f;
+    };
+    put(0, x0, y0, u0, v0);
+    put(1, x1, y0, u1, v0);
+    put(2, x1, y1, u1, v1);
+    put(3, x0, y0, u0, v0);
+    put(4, x1, y1, u1, v1);
+    put(5, x0, y1, u0, v1);
+    const tnl::Batch batch{verts, kStride, 6u, 1u, true};
+    return mga_draw_tris(self, st, batch);
 }
 
 void mga_pipe_caps(FbDev* self, abi::PipeCaps& c) {
@@ -2146,7 +2480,7 @@ void mga_init_pipe(FbDev& b) {
     b.pipe_caps = mga_pipe_caps, b.pipe_fmt_caps = mga_pipe_fmt_caps;
     b.pipe_tex_size = mga_pipe_tex_size, b.pipe_tex_write = mga_pipe_tex_write, b.pipe_tex_read = mga_pipe_tex_read;
     b.pipe_zs_size = mga_pipe_zs_size;
-    b.pipe_clear = mga_pipe_clear, b.pipe_blit = mga_pipe_blit, b.draw_tris = mga_draw_tris;
+    b.pipe_clear = mga_pipe_clear, b.pipe_blit = mga_pipe_blit, b.draw_tris = mga_draw_tris, b.draw_begin = mga_draw_begin;
 }
 
 bool mga_hw_cursor_set(FbDev* self, const uint32_t* argb64x64, uint32_t hot_x, uint32_t hot_y) {
@@ -2188,7 +2522,7 @@ bool mga_hw_cursor_move(FbDev* self, int32_t x, int32_t y, bool visible) {
     return true;
 }
 
-size_t mga_probe_vram_bytes(volatile uint32_t* fb, size_t max_bytes) {
+size_t mga_probe_vram_bytes(abi::IoRing& ring, volatile uint32_t* fb, size_t max_bytes) {
     if (!fb || max_bytes <= 2u * 1024u * 1024u) return max_bytes;
     constexpr uint32_t kPat0 = 0xA55A5678u;
     constexpr uint32_t kPatP = 0x55AA1234u;
@@ -2206,6 +2540,7 @@ size_t mga_probe_vram_bytes(volatile uint32_t* fb, size_t max_bytes) {
         fb[0] = orig0;
         mga_mb();
         if (vP != kPatP || v0 != kPat0) {
+            usr::KlogLine(ring).s("[mga] vram probe stopped at ").u(probe >> 20).s(" MiB (v0=0x").x(v0).s(" vP=0x").x(vP).s(")");
             return probe;
         }
         detected = probe << 1;
@@ -2257,7 +2592,10 @@ void mga_stop(FbDev* self) {
     if (!m->base.hw_lost) (void)mga_dma_keep(m, false);
 }
 
-void mga_hw_flush(FbDev* self) { mga_dma_kick(reinterpret_cast<MgaDev*>(self)); }
+void mga_hw_flush(FbDev* self) {
+    auto* m = reinterpret_cast<MgaDev*>(self);
+    if (m->dma_enabled && mga_dma_poll(m)) mga_dma_kick(m);
+}
 
 uint64_t mga_hw_fence(FbDev* self) {
     auto* m = reinterpret_cast<MgaDev*>(self);
@@ -2322,7 +2660,8 @@ FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     const size_t bar_vram = (pinfo.bar[0].map_size < chip_max_vram)
         ? static_cast<size_t>(pinfo.bar[0].map_size) : chip_max_vram;
     auto* fb_ptr = reinterpret_cast<volatile uint32_t*>(abi::pci_bar_va(pinfo, 0));
-    const size_t mapped_vram = mga_probe_vram_bytes(fb_ptr, bar_vram);
+    mga_wait_idle_mmio(m.mmio);
+    const size_t mapped_vram = mga_probe_vram_bytes(ring, fb_ptr, bar_vram);
     usr::KlogLine(ring).s("[mga] ").s(m.base.name).s(", video memory ").u(mapped_vram >> 10).s(" KiB");
 
     m.base.hw_present         = true;
@@ -2335,6 +2674,7 @@ FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     m.base.hw_fill_rect       = mga_hw_fill_rect;
     m.base.hw_blit_2d         = mga_hw_blit_2d;
     m.base.hw_blit_mono1bpp   = mga_hw_blit_mono1bpp;
+    m.base.hw_vram_clear      = mga_hw_vram_clear;
     m.base.hw_set_mode        = mga_hw_set_mode;
     m.base.hw_set_scanout     = mga_hw_set_scanout;
     m.base.hw_wait_idle       = mga_wait_idle;
