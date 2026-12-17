@@ -42,6 +42,8 @@
 // - Numbering is per module and stage: libvk maps descriptors through the reflection of each stage.
 // - Location based varyings and vertex attributes map to Sem::kGeneric with index = Location (+ slot for
 //   matrices / arrays); fragment outputs map to Sem::kColor with index = Location, and Index 1 to Sem::kColor1.
+// - Float64 (SpirvOptions::float64): a double is two words, low word first; vectors of three and four and columns of
+//   matrices with as many rows take two locations, and fragment inputs of doubles are flat whatever the module says.
 namespace gpu::shader {
 
 constexpr uint32_t kNoBinding = 0xffffffffu;
@@ -100,12 +102,12 @@ struct ImageBinding {
     uint32_t size_offset = kNoBinding;
 };
 
-enum class BaseType : uint8_t { kFloat, kInt, kUint, kBool };
+enum class BaseType : uint8_t { kFloat, kInt, kUint, kBool, kDouble };
 
 struct IoBinding {
     uint32_t location = kNoBinding; // kNoBinding for built-ins
     uint32_t builtin = kNoBinding;  // SPIR-V BuiltIn
-    uint8_t component = 0, comps = 4;
+    uint8_t component = 0, comps = 4; // in 32-bit words
     BaseType type = BaseType::kFloat;
     uint32_t reg = 0; // index into Module::inputs / Module::outputs
 };
@@ -161,6 +163,8 @@ struct SpirvOptions {
     bool multi_viewport = false; // ViewportIndex of geometry and fragment shaders
     bool cull_distance = false;  // CullDistance (Sem::kCullDist)
     bool vertex_layer = false;   // Layer and ViewportIndex of vertex shaders (SPV_EXT_shader_viewport_index_layer)
+    bool float64 = false;        // the Float64 capability, as operations on doubles of the IR (kPipeFeat2Doubles)
+    bool double_fma = false;     // ... with one rounding in kDFma (kPipeFeat2DoubleFma)
     bool layered_inputs = false; // input attachments are arrays read at the layer of the fragment (geometry shaders)
     // Graphics stages read storage buffers as IR storage buffers 0..n-1 (read only, PipeCaps::max_gfx_storage_bufs);
     // 0: through constant buffers
