@@ -3867,7 +3867,8 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
             for (uint8_t c = 1; c < 4; ++c) g.copy(R(g.io_reg(g.in_vr, i, c)), H(kInl0));
         }
         if (slots > 255u || ir.gs_max_vertices == 0u) return false;
-        out_meta.esgs_slots = static_cast<uint16_t>(slots), out_meta.gs_max_vert = ir.gs_max_vertices;
+        // one vec4 at least: VGT_ESGS_RING_ITEMSIZE 0 hangs the VGT (radeonsi's ES vertex always holds its outputs)
+        out_meta.esgs_slots = static_cast<uint16_t>(slots ? slots : 1u), out_meta.gs_max_vert = ir.gs_max_vertices;
         out_meta.gsvs_comps = static_cast<uint16_t>(n_out * 4u);
     } else if (g.cs) {
         if (!cs_prologue(g, out_meta, hw_vgprs)) return false;

@@ -306,6 +306,10 @@ counts as a vec4 of the GSVS stride), 32 inputs and 32 outputs.
     hasUnwantedEffectsWhenEXECEmpty). GS_DONE goes with the EXEC the wave started with. Before
     2026-12-17 82 of the recorded piglit GS pipelines sent EMIT with EXEC 0 (gs-conditional-emit and
     triangle-strip among them), which hung the Kabini with VGT and SPI busy and the ring idle.
+  - A GS that reads no input still has an ESGS vertex of one vec4 (esgs_slots 1), never
+    VGT_ESGS_RING_ITEMSIZE 0. After the EXEC fix (a02e74bc) the Kabini still hung in exactly such
+    draws (gs-conditional-emit, primitive-id-out, vksuite geometry-rows: points in, nothing read from
+    gl_in); the item size 0 is the suspected cause, not yet confirmed on hardware.
   - The copy shader is a VS reading input i component c at v0 * 4 + (i * 4 + c) * max_vertices * 64
     from the GSVS ring in its own vertex table. It is built from the GS outputs only (GcnGsInfo) and
     carries the stream output: its variants come from that list, not from a serialized module.
