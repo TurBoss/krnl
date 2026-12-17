@@ -1246,7 +1246,8 @@ bool serialize(const Module& m, Vec<uint8_t>& out) {
     for (uint32_t v : m.imm) w.u32(v);
     for (const Inst& in : m.code) {
         w.u8(static_cast<uint8_t>(in.op)), w.u8(in.unit), w.u8(static_cast<uint8_t>(in.target)), w.u8(static_cast<uint8_t>(in.atom));
-        w.u8(static_cast<uint8_t>(in.dst.file)), w.u8(in.dst.mask), w.u8(in.dst.sat), w.u8(in.dst.rel_comp);
+        w.u8(static_cast<uint8_t>(in.dst.file)), w.u8(in.dst.mask), w.u8(static_cast<uint8_t>(in.dst.sat | in.exact << 1)),
+            w.u8(in.dst.rel_comp);
         w.u32(in.dst.index), w.u32(in.dst.rel);
         put_src(w, in.src[0], pack_offsets(in.offset));
         put_src(w, in.src[1]), put_src(w, in.src[2]);
@@ -1260,7 +1261,8 @@ bool deserialize(const uint8_t* p, size_t n, Module& m, const char** err) {
         if (err) *err = "bad header";
         return false;
     }
-    if (r.u32() != kWireVersion) {
+    const uint32_t ver = r.u32();
+    if (ver != kWireVersion && ver != kWireVersionPrev) {
         if (err) *err = "IR wire version mismatch: client and gpu-srv were built from different shader IR definitions";
         return false;
     }
@@ -1321,7 +1323,9 @@ bool deserialize(const uint8_t* p, size_t n, Module& m, const char** err) {
         Inst in;
         in.op = static_cast<Op>(r.u8()), in.unit = r.u8(), in.target = static_cast<TexTarget>(r.u8());
         in.atom = static_cast<AtomOp>(r.u8());
-        in.dst.file = static_cast<File>(r.u8()), in.dst.mask = r.u8(), in.dst.sat = r.u8() != 0;
+        in.dst.file = static_cast<File>(r.u8()), in.dst.mask = r.u8();
+        const uint8_t fl = r.u8();
+        in.dst.sat = fl & 1, in.exact = fl & 2;
         in.dst.rel_comp = r.u8(), in.dst.index = r.u32(), in.dst.rel = r.u32();
         uint16_t offs = 0;
         in.src[0] = get_src(r, &offs);
@@ -1356,6 +1360,7 @@ size_t dump(const Module& m, char* out, size_t cap) {
         for (int k = 0; k < depth; ++k) o.s("  ");
         o.s(op_info(in.op).name);
         if (in.dst.sat) o.s("_SAT");
+        if (in.exact) o.s(" EXACT");
         if (op_info(in.op).cls == OpClass::kTex || op_info(in.op).cls == OpClass::kMem || (in.op == Op::kEmit && in.unit)) o.s(" u"), o.u(in.unit);
         if (has_tex_offset(in)) {
             o.s(" off(");

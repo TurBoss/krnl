@@ -1806,7 +1806,7 @@ bool Parser::parse_quals(Quals& q) {
         if (interp) q.interp = interp;
         else if (is(T::kCentroid)) q.centroid = true;
         else if (is(T::kSample)) q.sample = true;
-        else if (is(T::kPrecise)) q.precise = true;
+        else if (is(T::kPrecise)) q.precise = true, sh.flags |= kShPrecise;
         else if (is(T::kPatch)) q.patch = true;
         else if (is(T::kInvariant)) q.invariant = true;
         else if (prec) q.prec = prec;
@@ -2314,7 +2314,7 @@ void Parser::io_block(const Quals& q) {
             const uint16_t interp = is(T::kFlat) ? kSymFlat : is(T::kSmooth) ? kSymSmooth : is(T::kNoPerspective) ? kSymNoPersp : 0;
             if (interp && !mq.interp) mq.interp = interp;
             else if ((is(T::kCentroid) || is(T::kSample)) && !mq.aux()) (is(T::kSample) ? mq.sample : mq.centroid) = true;
-            else if (is(T::kPrecise) && !mq.precise) mq.precise = true;
+            else if (is(T::kPrecise) && !mq.precise) mq.precise = true, sh.flags |= kShPrecise;
             else if (is(T::kInvariant) && !mq.invariant && !in) mq.invariant = true;
             else if (is(T::kPatch) && q.patch) {} // repeats the one of the block
             else if (is(in ? T::kIn : T::kOut) && !io) io = true;
@@ -2616,6 +2616,7 @@ void Parser::invariant_stmt() {
 // precise a, b; (GL_ARB_gpu_shader5) names variables of the same scope before their first use
 void Parser::precise_stmt() {
     advance();
+    sh.flags |= kShPrecise;
     do {
         const Token nm = cur();
         if (!expect(T::kIdent, "expected identifier after 'precise'")) return;
@@ -3182,7 +3183,7 @@ void Parser::function(const Type& ret, const Token& name, const Quals* sub) {
     while (!is(T::kRParen) && !dead) {
         Quals q;
         Token qt = cur();
-        if (accept(T::kPrecise)) q.precise = true;
+        if (accept(T::kPrecise)) q.precise = true, sh.flags |= kShPrecise;
         for (;; advance()) {
             const uint8_t prec = any_order() ? prec_qual(cur().kind) : 0;
             if (is(T::kConst)) {
@@ -3194,7 +3195,7 @@ void Parser::function(const Type& ret, const Token& name, const Quals* sub) {
             } else if (prec && !q.prec) {
                 q.prec = prec;
             } else if (relaxed() && is(T::kPrecise) && !q.precise) {
-                q.precise = true;
+                q.precise = true, sh.flags |= kShPrecise;
             } else if (const uint8_t m = mem_qual(cur().kind)) {
                 q.mem |= m;
             } else {
