@@ -351,7 +351,7 @@ template <uint32_t N, uint32_t B, bool S> struct PxComps {
 template <uint32_t N, uint32_t B, bool S> struct PxNorm : PxComps<N, B, S> {
     using C = PxComps<N, B, S>;
     static constexpr uint32_t kMax = S ? (1u << (8 * B - 1)) - 1 : (1u << (8 * B)) - 1;
-    static constexpr bool kUnorm = !S;
+    static constexpr bool kUnorm = !S, kSnorm = S;
     static void unpack(const uint8_t* p, float o[4]) {
         for (uint32_t i = 0; i < 4; ++i) {
             if (i >= N) {

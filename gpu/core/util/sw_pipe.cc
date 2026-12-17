@@ -311,6 +311,11 @@ inline VF blend_eq(PipeBlendEq e, VF s, VF sf, VF d, VF df) {
     }
 }
 
+template <PipeFmt F> constexpr bool is_snorm() {
+    if constexpr (requires { Px<F>::kSnorm; }) return Px<F>::kSnorm;
+    return false;
+}
+
 template <PipeFmt F, bool Blend> void rt_quad(const Rt& rt, uint8_t* px, uint32_t pitch, const ip::Reg& col, const ip::Reg& src1, uint32_t mask) {
     using P = Px<F>;
     for (uint32_t l = 0; l < 4; ++l) {
@@ -344,6 +349,8 @@ template <PipeFmt F, bool Blend> void rt_quad(const Rt& rt, uint8_t* px, uint32_
             __builtin_memcpy(v, r.v, 64);
             if constexpr (P::kUnorm)
                 for (int c = 0; c < 4; ++c) v[c] = vsat(v[c]);
+            if constexpr (Blend && is_snorm<F>())
+                for (int c = 0; c < 4; ++c) v[c] = vclamp(vsel(v[c] == v[c], v[c], VF{}), splat(-1.0f), splat(1.0f));
         };
         load(col, o);
         VU w{};
@@ -719,7 +726,8 @@ bool Ctx::setup_targets() {
         r.base = r.base0 = mem_at(vram, sf.mem.vram), r.layer_stride = sf.layer_stride;
         limit_layers(sf);
         r.pitch = sf.pitch, r.bpp = bpp, r.out = out, r.blend = b, r.full = full;
-        for (int k = 0; k < 4; ++k) r.bc[k] = unorm ? fm::clamp(s.blend_color[k], 0.0f, 1.0f) : s.blend_color[k];
+        const bool snorm = pipe::fmt_info(sf.fmt).kind == pipe::kSnorm;
+        for (int k = 0; k < 4; ++k) r.bc[k] = unorm || snorm ? fm::clamp(s.blend_color[k], snorm ? -1.0f : 0.0f, 1.0f) : s.blend_color[k];
         ++nrt;
     }
     ds_on = false;
