@@ -60,6 +60,13 @@ Project goal, decided by the maintainer on 2026-12-17. The plan and its steps ar
 - **Measure**: changes of upload, streaming and read paths are checked with `glbench`.
 - **Fastest native layout and features by default** (maintainer, 2026-12-17): drivers use the hardware's native tiling (macro/2D tiling, block-linear, X/Y/Tile4) for textures, render targets and depth buffers, and the fastest formats and features the hardware has (compression such as CMASK/HiZ, native formats over converted ones) throughout the stack. Linear layouts and simpler paths stay as fallbacks for cases the hardware cannot do, or as a debug switch to compare, never as the default.
 
+## Features the Hardware Has Only in Part
+Decided by the maintainer on 2026-12-17, for GPU drivers and all others.
+- **Build it when the hardware can carry it**: If a feature can be done halfway efficiently with what the hardware has, implement it, even if the hardware has no direct support or other drivers (Mesa, Linux) do not offer it. The vendor's manual decides what the hardware can do.
+- **Not at any price**: Leave it out, and do not report it, if it needs excessively complex code or does not perform reasonably. Write down what was considered and why it was left out, so that nobody starts again from zero.
+- **Measure first**: Before a larger emulation, a small probe on the real hardware shows that the idea works and what it costs. Normal paths must not get slower; only the cases that need the emulation pay for it.
+- **Offer it only when it works**: An extension or capability is reported when all of its functions and limits work. Where it goes beyond the version that a specification asks for, the driver's document says so.
+
 ## Git Workflow
 - **Always develop in an isolated `git worktree`**: Create a dedicated worktree and branch (`git worktree add -b <topic> ../krnl-<topic> main`) for every task so the primary checkout (`main`) stays clean and concurrent peer agents never collide.
 - **Verify, merge to `main`, and clean up**: Build and test inside the worktree, commit cleanly on the topic branch, merge into `main` once verified, and remove the temporary worktree and merged branch (`git worktree remove` / `git branch -d`) so stale build trees do not accumulate on disk.
