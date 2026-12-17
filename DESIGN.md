@@ -289,7 +289,7 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
 
 ## 10. Multi-Filesystem Suite (`ext2`/`ext4`, `FAT32`, `ISO 9660`, `VirtIO-9P`) & Security/Perf Hardening
 
-- **Root file systems and firmware**: `/ext2` (ext2-srv, partition 2 of the boot disk, or an empty in-memory volume without a disk), `/fat`, `/nfs` and the boot modules in `/boot` hold all files. init starts ext2-srv at every boot. The former KPFS (`/fs`, fs-srv in raw sectors 64-2000 of `/dev/blk0`) and the USTAR archive at the start of the disk image are gone; `motd`, `rc`, fonts and cursor live in `/ext2/etc`. Drivers load firmware from `/nfs/firmware/<vendor>/` first, then `/lib/firmware/<vendor>/` (amd-gcn, matrox-mga). `syslogd [file]` is started by hand only, writes `/dev/klog` to `/ext2/var/log/syslog` by default and fails if the directory is missing; `/nfs/...` serves machines without a krnl disk.
+- **Root file systems and firmware**: `/ext2` (ext2-srv: the volume that `root=` names, or an empty in-memory volume), volumes mounted on request ([docs/mounting.md](docs/mounting.md)), `/nfs` and the boot modules in `/boot` hold all files. init starts ext2-srv at every boot. The former KPFS (`/fs`, fs-srv in raw sectors 64-2000 of `/dev/blk0`) and the USTAR archive at the start of the disk image are gone; `motd`, `rc`, fonts and cursor live in `/ext2/etc`. Drivers load firmware from `/nfs/firmware/<vendor>/` first, then `/lib/firmware/<vendor>/` (amd-gcn, matrox-mga). `syslogd [file]` is started by hand only, writes `/dev/klog` to `/ext2/var/log/syslog` by default and fails if the directory is missing; `/nfs/...` serves machines without a krnl disk.
 - **Full `ext2` + Shared `ext4` Server (`fs/ext2-srv/main.cc`, mounted at `/ext2`)**:
   - **Variable Block Sizes & Multi-Group Support**: Full support for 1 KiB, 2 KiB, and 4 KiB filesystems (`gd_raw[4096]`, dynamic `cache_slot_count = 16384 / block_size`), multiple block groups (per-group bitmap & inode table indexing, dynamic descriptor sizes).
   - **Write-Back Dirty Block Cache & Performance**: Deferred write-back block cache (`cache_dirty[]`, `sb_gd_dirty` flushed on `fsync_all()` / `.ctl sync`), persistent `/dev/rtc` fd (eliminating per-write IPC overhead), and per-`client_id` `ClientChain g_chains[16]` for concurrent linked IPC batching (`op_flags=3`).
@@ -299,10 +299,10 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
     - 1 KiB `ext2` (`cp`, `mv`, `ln`, `chmod 0751`, `sync`, `stat`, `rm`, `cat`) — **PASS**.
     - 4 KiB `ext2` (`mke2fs -t ext2 -b 4096`: `cat`, `cp`, `sync`, `cat`, `stat`) — **PASS**.
     - 4 KiB `ext4` (`mke2fs -t ext4 -b 4096`: `mkdir`, 42 KiB ELF `cp` across 11 × 4K extent blocks, `sync`, `stat`, `exec /ext2/ext4dir/uname_copy uname -m` → `x86_64` `exit=0`, `rm`) — **PASS**.
-- **FAT32 + VFAT LFN Server (`fs/fat-srv/main.cc`, mounted at `/fat`)**:
+- **FAT32 + VFAT LFN Server (`fs/fat-srv/main.cc`, mounted on request)**:
   - Full read/write FAT32 server with VFAT Long File Name (LFN) UCS-2 decode/encode, 8.3 short-name generation + checksum, cluster chain allocation/freeing, 32-slot write-back sector cache, `.ctl sync`, and linked IPC batching (`op_flags=3`).
   - **Verification (`x86_64` QEMU, real FAT32 partition `/dev/blk0p3`)**: `mkdir /fat/LongDirName`, `cp`, `ls`, `cat`, `mv` to `/fat/RenamedLong.txt`, `stat`, `rm`, `rmdir` — **PASS**.
-- **ISO 9660 + Rock Ridge Server (`fs/iso9660-srv/main.cc`, mounted at `/iso`)**:
+- **ISO 9660 + Rock Ridge Server (`fs/iso9660-srv/main.cc`, mounted on request)**:
   - Read-only ISO 9660 server with Primary Volume Descriptor parsing, Rock Ridge SUSP `NM` (long POSIX filenames) and `PX` (mode/nlink/uid/gid) extensions, 8-slot 2 KiB block cache, and linked IPC batching (`op_flags=3`).
   - **Verification (`x86_64` QEMU, real `xorriso -as mkisofs -R` partition `/dev/blk0p4`)**: `ls /iso`, `ls /iso/docs`, `cat /iso/docs/HelloRockRidge.txt`, `stat` — **PASS**.
 - **VirtIO-9P / 9P2000.L Host-Share Server (`fs/p9-srv/main.cc`, mounted at `/host`)**:
@@ -345,8 +345,8 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
 - **ACPI Poweroff/Reboot (`/dev/power`) & PCI MSI/MSI-X (`kern/main.cc`, `include/hal/hal.h`, `hal/x86_64/efi/hal.cc`, `hal/common/ieee1275.h`)**:
   - Added `hal::HalOps::reboot` (x86_64 PCI `0xCF9` + 8042 `0xFE` + triple-fault fallback; PowerMac CUDA `0x11` reset), ACPI PM1a_CNT S5 `shutdown()`, and privileged `/dev/power` (`poweroff`/`halt`/`reboot`/`reset`).
   - Generalized PCI capability walking in `kern/main.cc` to detect MSI (`0x05`) and MSI-X (`0x11`) capabilities across all PCI devices and report them in `/dev/pci`.
-- **HFS+ / HFSX Read-Only Filesystem Server (`fs/hfs-srv/main.cc`, mounted at `/hfs`)**:
-  - Parses big-endian HFS+ Volume Header (`"H+"`/`"HX"` at LBA 2), Catalog B-Tree Header & Leaf node linked lists, UTF-16BE filenames, folder/file records, and 8-extent data forks; supports batched linked IPC (`op_flags=3`) and auto-probes `/dev/blk0p1..p8` + `/dev/blk0`.
+- **HFS+ / HFSX Read-Only Filesystem Server (`fs/hfs-srv/main.cc`, mounted on request)**:
+  - Parses big-endian HFS+ Volume Header (`"H+"`/`"HX"` at LBA 2), Catalog B-Tree Header & Leaf node linked lists, UTF-16BE filenames, folder/file records, and 8-extent data forks; supports batched linked IPC (`op_flags=3`).
   - Bumped `kMaxBootModules` from 32 to 48 in `include/hal/hal.h`.
   - **Verification (`x86_64` QEMU, real Apple Partition Map disk with `Apple_HFS` partition)**: `/dev/blk0.parts` reported `scheme=APM`, `hfs-srv` auto-mounted `/dev/blk0p2`, `cat /hfs/.ctl` → `hfs+ bsz=4096 blocks=256`, `ls /hfs` → `System/`, `cat /hfs/System/HelloMac.txt` → `Hello from HFS+ on Apple Partition Map!` — **PASS**.
 - **Shared IEEE 1275 Open Firmware Glue (`hal/common/ieee1275.h`) & `ppc64` (PowerPC 970 / G5) Port (`hal/ppc64/mac99/`, `rivr` `ppc64-krnl`)**:
@@ -984,7 +984,7 @@ on the session, `Ctrl-C`, and several sessions at once. Setup on real hardware: 
 - rshd uses 4 descriptors plus 3 per session. Descriptors per task and pipe memory follow the RAM (section 37).
 - Background jobs keep running after a hangup. Any task may open a PTY slave or ctl; only the master is
   owner-restricted. No TCP keepalive, so a silently vanished peer is noticed only when output fails.
-- Only x86 and x86_64 pass a kernel command line, so rshd cannot be configured at boot elsewhere.
+- mips64 passes no kernel command line, so rshd cannot be configured at boot there.
 
 ## 32. Serial Console Input & Read Offsets
 

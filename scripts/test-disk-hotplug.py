@@ -7,11 +7,11 @@
 #   scripts/test-disk-hotplug.py [xhci|ehci|uhci]-[uas|msc|hub]... [ahci|nvme|virtio|virtio-scsi|lsi|esp|ide]...
 #   Without arguments: all that QEMU can do
 
-import os, select, socket, subprocess, sys, tempfile, time
+import os, select, socket, struct, subprocess, sys, tempfile, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OVMF = os.environ.get('OVMF', '/usr/share/qemu/edk2-x86_64-code.fd')
-DISK = f'{ROOT}/objs/disk.img'  # its partitions are those of the disk that is plugged in as well
+DISK = f'{ROOT}/objs/disk.img'
 CONTROLLERS = {'xhci': 'qemu-xhci', 'ehci': 'usb-ehci', 'uhci': 'piix3-usb-uhci'}
 USB = ['xhci-uas', 'xhci-msc', 'xhci-hub', 'ehci-uas', 'ehci-msc', 'uhci-msc']
 PCI = {
@@ -29,9 +29,6 @@ PROMPT = b'krnl$ '
 class Guest:
     def __init__(self, devices, kind, image, directory):
         monitor = f'{directory}/monitor'
-        nvvars = f'{ROOT}/build/x86_64-efi/esp/NvVars'  # the firmware's boot list of another machine
-        if os.path.exists(nvvars):
-            os.remove(nvvars)
         self.kind = kind
         self.qemu = subprocess.Popen([
             'qemu-system-x86_64', '-machine', 'pc', '-smp', '2', '-no-reboot', '-m', '256M', '-display', 'none', '-serial', 'stdio',
@@ -39,7 +36,8 @@ class Guest:
             '-drive', f'file={DISK},format=raw,if=none,id=hd0,snapshot=on', '-device', 'virtio-blk-pci,drive=hd0,disable-modern=on',
             '-blockdev', f'driver=file,filename={image},node-name=file1', '-blockdev', 'driver=raw,file=file1,node-name=hd1',
             *[word for d in devices for word in ('-device', d)], '-monitor', f'unix:{monitor},server=on,wait=off',
-            '-drive', f'format=raw,file=fat:rw:{ROOT}/build/x86_64-efi/esp'],
+            '-drive', f'format=raw,file=fat:rw:{ROOT}/build/x86_64-efi/esp',
+            '-kernel', f'{ROOT}/build/x86_64-efi/esp/EFI/BOOT/BOOTX64.EFI', '-append', 'root=/dev/blk0p2'],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         if PROMPT.decode() not in self.until_prompt(90):
             raise RuntimeError('no shell prompt')
@@ -140,8 +138,10 @@ def test(name, directory):
     image = f'{directory}/disk.img'
     blocks = 64 if controller == 'xhci' else 8
     devices = PCI[name] if not usb else [f'{CONTROLLERS[controller]},id=usb'] + (['usb-hub,id=hub,bus=usb.0,port=1'] if kind == 'hub' else [])
-    with open(DISK, 'rb') as src, open(image, 'wb') as dst:
-        dst.write(src.read())
+    entries = b''.join(struct.pack('<B3xB3xII', 0, 0x83, 2048 + 8192 * i, 8192) for i in range(2))
+    with open(image, 'wb') as dst:
+        dst.write((bytes(446) + entries).ljust(510, b'\0') + b'\x55\xaa')
+        dst.truncate((2048 + 2 * 8192) * 512)
     failed = []
 
     def check(what, ok):

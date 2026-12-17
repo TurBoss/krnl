@@ -349,7 +349,7 @@ e1k_out="$(timeout 45 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M
     -device virtio-blk-pci,drive=hd0,disable-modern=on \
     -netdev user,id=net0,guestfwd=tcp:10.0.2.100:80-null -device e1000,netdev=net0,mac=52:54:00:12:34:56 \
     -netdev user,id=net1 -device e1000,netdev=net1,mac=52:54:00:12:34:57 -device pci-testdev \
-    -kernel build/x86-pc-bios/krnl.elf < /dev/null 2>&1 || true)"
+    -kernel build/x86-pc-bios/krnl.elf -append root=/dev/blk0p2 < /dev/null 2>&1 || true)"
 for pat in \
     'e1000-net\(pci=0x[0-9a-f]+,irq=[0-9]+\)' \
     'dma memory of a driver that did not stop its device ok' \
@@ -378,7 +378,7 @@ fb_out="$(timeout 45 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M 
     -device virtio-blk-pci,drive=hd0,disable-modern=on \
     -netdev user,id=net0 -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on \
     -device bochs-display -device virtio-keyboard-pci \
-    -kernel build/x86-pc-bios/krnl.elf < /dev/null 2>&1 || true)"
+    -kernel build/x86-pc-bios/krnl.elf -append root=/dev/blk0p2 < /dev/null 2>&1 || true)"
 for pat in \
     '\[sh\] hid_input OK \(drv=virtio-input kbd=A mouse=5,2,L\)' \
     '\[sh\] fb_gfx OK \(320x200x32 pitch=1280 fmt=xrgb8888 drv=bochs-vbe hw=1 hw_cursor=[01]( [a-z_]+=[^ ]+)* px=0x112233 term=OK\)' \
@@ -404,7 +404,7 @@ ahci_out="$(timeout 45 qemu-system-i386 -machine pc -nographic -no-reboot -m 128
     -drive file=build/test-spare.img,format=raw,if=none,id=hd1 \
     -device ahci,id=spare -device ide-hd,drive=hd1,bus=spare.0 \
     -netdev user,id=net0 -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on \
-    -kernel build/x86-pc-bios/krnl.elf < /dev/null 2>&1 || true)"
+    -kernel build/x86-pc-bios/krnl.elf -append root=/dev/blk0p2 < /dev/null 2>&1 || true)"
 for pat in \
     '\[sh\] persistent-disk-ok' \
     '\[sh\] ext2_rw OK \(host_read=OK mkdir=OK write_read=OK unlink=OK rename=OK indirect_exec=0 mbr=OK bin_exec=OK\)' \
@@ -422,11 +422,11 @@ rm -f build/test-spare.img
 echo "PASS (ahci)"
 
 echo "=== Testing x86_64 UEFI Q35 (ACPI MADT + IOAPIC + AHCI + GOP) ==="
-rm -f build/test-disk.img build/x86_64-efi/esp/NvVars
+rm -f build/test-disk.img
 make -s ARCH=x86_64 DISK_IMG=build/test-disk.img build/test-disk.img
 cp build/test-disk.img build/test-spare.img
 # PCI discovery sees the add-in controller first. The onboard ICH9
-# carries both the spare disk and the UEFI system partition.
+# carries both the spare disk and the FAT disk.
 q35_out="$(timeout 60 qemu-system-x86_64 -machine q35 -smp 4 -nographic -no-reboot -m 128M \
     -drive if=pflash,format=raw,readonly=on,file="$OVMF" \
     -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
@@ -434,7 +434,8 @@ q35_out="$(timeout 60 qemu-system-x86_64 -machine q35 -smp 4 -nographic -no-rebo
     -device ahci,id=bootahci -device ide-hd,drive=hd0,bus=bootahci.0 \
     -device ide-hd,drive=hd1,bus=ide.0 \
     -drive format=raw,file=fat:rw:build/x86_64-efi/esp,if=none,id=esp0 \
-    -device ide-hd,drive=esp0,bus=ide.1,bootindex=1 \
+    -device ide-hd,drive=esp0,bus=ide.1 \
+    -kernel build/x86_64-efi/esp/EFI/BOOT/BOOTX64.EFI -append root=/dev/blk0p2 \
     -device pcie-root-port,id=rp0,slot=1 -device pci-testdev \
     -device pcie-root-port,id=rp1,slot=2 \
     -netdev user,id=net1 -device e1000,netdev=net1,bus=rp1,mac=52:54:00:12:34:57 \
@@ -490,14 +491,14 @@ if [[ $SMP == 1 ]]; then
 ones() { printf 'f%.0s' $(seq $(($1 / 4))); }
 while read -r arch cpus cores limit args; do
     echo "=== Testing ${cpus} CPUs (${arch}) ==="
-    rm -f build/test-disk.img build/x86_64-efi/esp/NvVars
+    rm -f build/test-disk.img
     make -s ARCH="$arch" DISK_IMG=build/test-disk.img build/test-disk.img
     blk="virtio-blk-device" net="virtio-net-device" boot=()
     case $arch in
     x86) blk="virtio-blk-pci,disable-modern=on" net="virtio-net-pci,disable-modern=on" boot=(-kernel build/x86-pc-bios/krnl.elf) ;;
     x86_64)
         blk="virtio-blk-pci,disable-modern=on" net="virtio-net-pci,disable-modern=on"
-        boot=(-drive if=pflash,format=raw,readonly=on,file="$OVMF" -drive format=raw,file=fat:rw:build/x86_64-efi/esp) ;;
+        boot=(-drive if=pflash,format=raw,readonly=on,file="$OVMF" -kernel build/x86_64-efi/esp/EFI/BOOT/BOOTX64.EFI) ;;
     *) boot=(-kernel "build/${arch}-qemu-virt/krnl.elf") ;;
     esac
     qemu=qemu-system-$arch
@@ -505,7 +506,7 @@ while read -r arch cpus cores limit args; do
     # shellcheck disable=SC2086
     many_out="$(timeout "$limit" "$qemu" $args -nographic -no-reboot \
         -drive file=build/test-disk.img,format=raw,if=none,id=hd0 -device "$blk,drive=hd0" \
-        -netdev user,id=net0 -device "$net,netdev=net0" "${boot[@]}" < /dev/null 2>&1 || true)"
+        -netdev user,id=net0 -device "$net,netdev=net0" "${boot[@]}" -append root=/dev/blk0p2 < /dev/null 2>&1 || true)"
     pats=("\[smp\] online_cpus=${cpus} mask=0x$(ones "$cpus") ipi_all=OK"
           '\[sh\] thread_futex OK' '\[sh\] sched_prio OK \(prio=OK aff=OK exit=0\)' '\[sh\] exit 0')
     if [[ $cores != 0 ]]; then
@@ -534,7 +535,7 @@ nvme_out="$(timeout 45 qemu-system-i386 -machine pc -nographic -no-reboot -m 128
     -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
     -device nvme,drive=hd0,serial=krnl-nvme \
     -netdev user,id=net0 -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on \
-    -kernel build/x86-pc-bios/krnl.elf < /dev/null 2>&1 || true)"
+    -kernel build/x86-pc-bios/krnl.elf -append root=/dev/blk0p2 < /dev/null 2>&1 || true)"
 for pat in \
     '\[sh\] persistent-disk-ok' \
     '\[sh\] ext2_rw OK \(host_read=OK mkdir=OK write_read=OK unlink=OK rename=OK indirect_exec=0 mbr=OK bin_exec=OK\)' \
@@ -561,7 +562,7 @@ usb_out="$(timeout 60 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M
     -netdev user,id=net0,guestfwd=tcp:10.0.2.100:80-cmd:cat -audiodev none,id=snd0 \
     -drive file=build/usb-disk.img,format=raw,if=none,id=hd1 \
     -device "$hc",id=usb $opts \
-    -kernel build/x86-pc-bios/krnl.elf < /dev/null 2>&1 || true)"
+    -kernel build/x86-pc-bios/krnl.elf -append root=/dev/blk0p2 < /dev/null 2>&1 || true)"
 for pat in \
     '\[kern\] spawned task #5 \(usb-srv\)' \
     'blk-srv /dev/blk1 devfs' \
@@ -650,7 +651,7 @@ hid_out="$(timeout 60 "$QEMU_REDIR" -machine pc -nographic -no-reboot -m 128M \
     -device virtio-blk-pci,drive=hd0,disable-modern=on \
     -chardev socket,id=usb0,path=build/usb-hid.usb,server=on,wait=off \
     -device "$hc",id=usb -device usb-redir,chardev=usb0,bus=usb.0 \
-    -kernel build/x86-pc-bios/krnl.elf < /dev/null 2>&1 || true)"
+    -kernel build/x86-pc-bios/krnl.elf -append root=/dev/blk0p2 < /dev/null 2>&1 || true)"
 if ! wait "$usb_dev"; then
     echo "FAIL (usb-hid-device ${hc}): the device objected"
     cat build/usb-hid.log
@@ -708,7 +709,7 @@ usb_out="$(timeout 60 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M
     -netdev user,id=net0,guestfwd=tcp:10.0.2.100:80-cmd:cat \
     -device qemu-xhci,id=xhci ${hub:+-device usb-hub,bus=xhci.0,port=1} \
     -device usb-net,bus=xhci.0,port=${hub:+1.}1,netdev=net0,mac=52:54:00:12:34:56 \
-    -kernel build/x86-pc-bios/krnl.elf -append "net=${drv}" < /dev/null 2>&1 || true)"
+    -kernel build/x86-pc-bios/krnl.elf -append "root=/dev/blk0p2 net=${drv}" < /dev/null 2>&1 || true)"
 usb_net_check "$drv" "$drv" "$usb_out"
 echo "PASS (${drv}${hub:+ ${hub}})"
 done
@@ -733,7 +734,7 @@ usb_out="$(timeout 60 "$QEMU_REDIR" -machine pc -nographic -no-reboot -m 128M \
     -netdev stream,id=net1,server=on,addr.type=unix,addr.path=build/usb-net.net -netdev hubport,id=hub1,hubid=0,netdev=net1 \
     -chardev socket,id=usb0,path=build/usb-net.usb,server=on,wait=off \
     -device "$hc",id=usb -device usb-redir,chardev=usb0,bus=usb.0 \
-    -kernel build/x86-pc-bios/krnl.elf < /dev/null 2>&1 || true)"
+    -kernel build/x86-pc-bios/krnl.elf -append root=/dev/blk0p2 < /dev/null 2>&1 || true)"
 if ! wait "$usb_dev"; then
     echo "FAIL (usb-net-device): the adapter objected"
     cat build/usb-net.log
@@ -764,7 +765,7 @@ multi_out="$(timeout 60 qemu-system-i386 -machine pc -nographic -no-reboot -m 12
     -netdev user,id=net0,guestfwd=tcp:10.0.2.100:80-cmd:cat -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on \
     -netdev user,id=net1,net=10.0.3.0/24 -device e1000,netdev=net1,mac=52:54:00:12:34:57 \
     -netdev user,id=net2,net=10.0.4.0/24 -device rtl8139,netdev=net2,mac=52:54:00:12:34:58 \
-    -kernel build/x86-pc-bios/krnl.elf < /dev/null 2>&1 || true)"
+    -kernel build/x86-pc-bios/krnl.elf -append root=/dev/blk0p2 < /dev/null 2>&1 || true)"
 for pat in \
     'eth0 wired mac 52:54:00:12:34:56 driver virtio-net .*up link' \
     'eth1 wired mac 52:54:00:12:34:57 driver e1000 .*up link' \
@@ -785,12 +786,11 @@ done
 echo "PASS (multi-net)"
 
 echo "=== Testing x86_64 Diskless UEFI TFTP Net-Boot (no local ext2 disk) ==="
-rm -f build/x86_64-efi/esp/NvVars
 make -s ARCH=x86_64 pxe-stage
 pxe_out="$(timeout 60 qemu-system-x86_64 -machine pc -smp 2 -nographic -no-reboot -m 128M \
     -drive if=pflash,format=raw,readonly=on,file="$OVMF" \
-    -drive format=raw,file=fat:rw:build/x86_64-efi/esp,if=ide \
-    -netdev user,id=net0,tftp=$(pwd)/build/pxe,bootfile=BOOTX64.EFI \
+    -kernel build/pxe/BOOTX64.EFI -append root=tftp \
+    -netdev user,id=net0,tftp=$(pwd)/build/pxe \
     -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on < /dev/null 2>&1 || true)"
 for pat in \
     '\[sh\] pxe_tftp OK \(diskless_ext2=OK\)' \

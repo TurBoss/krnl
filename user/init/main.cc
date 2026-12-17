@@ -62,6 +62,7 @@ struct ManagedSvc {
     uint32_t    crash_count = 0;
     bool        exited_clean = false;
     bool        gave_up = false;
+    const char* args = nullptr;
 };
 
 bool str_eq(const char* a, const char* b) {
@@ -85,54 +86,6 @@ int32_t spawn_with_caps(abi::IoRing& ring, const char* name, uint32_t caps, uint
                                 op_flags, 10);
     if (args) sq.aux[0] = reinterpret_cast<uintptr_t>(args), sq.aux[1] = usr::cstr_len(args);
     return usr::ring_call(ring, sq);
-}
-
-// "dev=<volume> at=<directory> [rw] [root]" for a file system service
-struct VolumeArgs {
-    VolumeArgs(const char* dev, size_t dev_len, const char* at, const char* options) {
-        (void)text.append("dev=", 4);
-        (void)text.append(dev, dev_len);
-        (void)text.append(" at=", 4);
-        (void)text.append(at, usr::cstr_len(at));
-        (void)text.append(options, usr::cstr_len(options) + 1u);
-    }
-    usr::Vec<char> text;
-};
-
-struct MountedVolume {
-    const char* service;
-    int32_t pid;
-    char at[64];
-};
-
-// "mount <volume> <directory> [rw]": the first service that knows the format keeps running. Cuts cmd into words.
-int32_t mount_volume(abi::IoRing& ring, usr::Vec<MountedVolume>& volumes, char* cmd) {
-    char* words[3]{};
-    for (size_t n = 0; *cmd && n < 3;) {
-        while (*cmd == ' ') *cmd++ = 0;
-        if (*cmd) words[n++] = cmd;
-        while (*cmd && *cmd != ' ') ++cmd;
-    }
-    if (!words[1] || words[1][0] != '/' || usr::cstr_len(words[1]) >= sizeof(MountedVolume::at) || (words[2] && !str_eq(words[2], "rw"))) return abi::kErrInval;
-    char dev[usr::kDevicePath];
-    if (!usr::find_volume(ring, words[0], dev)) return abi::kErrNoEnt;
-    const VolumeArgs args(dev, usr::cstr_len(dev), words[1], words[2] ? " rw" : "");
-    static constexpr const char* kServices[] = {"ext2-srv", "fat-srv", "iso9660-srv", "hfs-srv"};
-    for (const char* name : kServices) {
-        const int32_t pid = spawn_with_caps(ring, name, abi::kCapServer, abi::kSpawnServer, args.text.data());
-        if (pid < 0) continue;
-        while (true) {
-            if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(pid), 0, 0, abi::kWaitNoHang, 36)) != abi::kErrAgain) break;
-            usr::Vec<char> mounts;
-            if (usr::read_all(ring, "/proc/mounts", mounts) && usr::volume::served(mounts.data(), words[1])) {
-                MountedVolume v{name, pid, {}};
-                __builtin_memcpy(v.at, words[1], usr::cstr_len(words[1]));
-                return volumes.push(v) ? static_cast<int32_t>(abi::kErrOk) : static_cast<int32_t>(abi::kErrNoMem);
-            }
-            sleep_ms(ring, 10);
-        }
-    }
-    return abi::kErrInval;
 }
 
 // The known task in /proc/ps ("#<id> <name> <state> ..."), or one of that name, which has not exited; otherwise -1.
@@ -210,7 +163,7 @@ void supervise_daemon(abi::IoRing& ring, ManagedSvc& d, uint32_t& restarts) {
     if (w == abi::kErrAgain || w < 0) return;
     d.pid = -1;
     if (w == 0 || d.gave_up || ++d.crash_count > kMaxCrashRestarts) return;
-    d.pid = spawn_with_caps(ring, d.name, d.caps, abi::kSpawnServer);
+    d.pid = spawn_with_caps(ring, d.name, d.caps, abi::kSpawnServer, d.args);
     ++restarts;
 }
 
@@ -237,6 +190,66 @@ bool remote_login_configured(abi::IoRing& ring) {
     }
     for (size_t i = 0; i < sizeof(buf); ++i) buf[i] = '\0';
     return !disabled;
+}
+
+// "dev=<volume> at=<directory> [rw] [root]" for a file system service
+struct VolumeArgs {
+    void set(const char* dev, size_t dev_len, const char* at, const char* options) {
+        (void)text.append("dev=", 4);
+        (void)text.append(dev, dev_len);
+        (void)text.append(" at=", 4);
+        (void)text.append(at, usr::cstr_len(at));
+        (void)text.append(options, usr::cstr_len(options) + 1u);
+    }
+    usr::Vec<char> text;
+};
+
+struct MountedVolume {
+    const char* service;
+    int32_t pid;
+    char at[64];
+};
+
+// "mount <volume> <directory> [rw]": the first service that knows the format keeps running. Cuts cmd into words.
+int32_t mount_volume(abi::IoRing& ring, usr::Vec<MountedVolume>& volumes, char* cmd) {
+    char* words[3]{};
+    for (size_t n = 0; *cmd && n < 3;) {
+        while (*cmd == ' ') *cmd++ = 0;
+        if (*cmd) words[n++] = cmd;
+        while (*cmd && *cmd != ' ') ++cmd;
+    }
+    if (!words[1] || words[1][0] != '/' || usr::cstr_len(words[1]) >= sizeof(MountedVolume::at) || (words[2] && !str_eq(words[2], "rw"))) return abi::kErrInval;
+    char dev[usr::kDevicePath];
+    if (!usr::find_volume(ring, words[0], dev)) return abi::kErrNoEnt;
+    usr::Vec<char> mounts;
+    if (!usr::read_all(ring, "/proc/mounts", mounts)) return abi::kErrIo;
+    if (usr::volume::served(mounts.data(), words[1])) return abi::kErrBusy;
+    for (size_t i = volumes.size(); i-- > 0;) { // its service has crashed
+        if (!str_eq(volumes[i].at, words[1])) continue;
+        volumes[i] = volumes[volumes.size() - 1u];
+        volumes.pop();
+    }
+    VolumeArgs args;
+    args.set(dev, usr::cstr_len(dev), words[1], words[2] ? " rw" : "");
+    static constexpr const char* kServices[] = {"ext2-srv", "fat-srv", "iso9660-srv", "hfs-srv"};
+    for (const char* name : kServices) {
+        const int32_t pid = spawn_with_caps(ring, name, abi::kCapServer, abi::kSpawnServer, args.text.data());
+        if (pid < 0) continue;
+        for (uint32_t ms = 0;; ms += 10) {
+            if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(pid), 0, 0, abi::kWaitNoHang, 36)) != abi::kErrAgain) break;
+            if (ms >= 30000u) { // a disk that does not answer must not hold up init
+                (void)stop_service(ring, name, pid);
+                return abi::kErrIo;
+            }
+            if (usr::read_all(ring, "/proc/mounts", mounts) && usr::volume::served(mounts.data(), words[1])) {
+                MountedVolume v{name, pid, {}};
+                __builtin_memcpy(v.at, words[1], usr::cstr_len(words[1]));
+                return volumes.push(v) ? static_cast<int32_t>(abi::kErrOk) : static_cast<int32_t>(abi::kErrNoMem);
+            }
+            sleep_ms(ring, 10);
+        }
+    }
+    return abi::kErrInval;
 }
 
 // Services that write have to store what they hold first, and stay while files are open.
@@ -286,11 +299,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         {"hid-srv",  abi::kCapConsole | abi::kCapServer, -1},
         {"gpu-srv",  abi::kCapConsole | abi::kCapServer, -1},
         {"snd-srv",  abi::kCapConsole | abi::kCapServer, -1},
-        {"fat-srv",  abi::kCapServer, -1},
-        {"iso9660-srv", abi::kCapServer, -1},
         {"p9-srv",   abi::kCapBlk | abi::kCapServer, -1},
         {"nfs-srv",  abi::kCapServer, -1},
-        {"hfs-srv",  abi::kCapServer, -1},
         {"wm-srv",   abi::kCapConsole | abi::kCapServer, -1},
         {"usb-srv",  abi::kCapConsole | abi::kCapServer, -1},
         {"acpi-srv", abi::kCapServer | abi::kCapSuper, -1},
@@ -307,7 +317,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 #if defined(KRNL_GUI) || defined(KRNL_INTERACTIVE)
     // The ACPI start methods come before the drivers: they may switch devices off.
     if (file_contains(ring, "/dev/acpi", "acpi=ok")) {
-        ManagedSvc& acpi = daemons[15];
+        ManagedSvc& acpi = daemons[12];
         daemons[4].pid = spawn_with_caps(ring, daemons[4].name, daemons[4].caps, abi::kSpawnServer);
         acpi.pid = spawn_with_caps(ring, acpi.name, acpi.caps, abi::kSpawnServer);
         if (acpi.pid >= 0) wait_for_service(ring, "/acpi/devices", acpi.pid);
@@ -315,10 +325,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 #endif
 
     // blk-srv and the other class drivers are waiting for it.
-    ManagedSvc& usb = daemons[14];
+    ManagedSvc& usb = daemons[11];
     if (file_contains(ring, "/dev/pci", "cls=0c:03")) usb.pid = spawn_with_caps(ring, usb.name, usb.caps, abi::kSpawnServer);
 
     // Only root= names a disk to mount; otherwise /ext2 is in memory.
+    VolumeArgs root_args;
     {
         usr::Vec<char> line;
         const char* root = nullptr;
@@ -327,8 +338,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             for (const char* p = line.data(); *p; ++p)
                 if ((p == line.data() || p[-1] == ' ') && starts_with(p, "root=")) root = p + 5;
         while (root && root[len] && root[len] != ' ' && root[len] != '\n') ++len;
-        const VolumeArgs args(root, len, "/ext2", " rw root");
-        daemons[3].pid = spawn_with_caps(ring, daemons[3].name, daemons[3].caps, abi::kSpawnServer, len ? args.text.data() : nullptr);
+        if (len) root_args.set(root, len, "/ext2", " rw root"), daemons[3].args = root_args.text.data();
+        daemons[3].pid = spawn_with_caps(ring, daemons[3].name, daemons[3].caps, abi::kSpawnServer, daemons[3].args);
     }
     if (daemons[3].pid >= 0) wait_for_service(ring, "/ext2", daemons[3].pid);
 
@@ -526,7 +537,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                                          0, 0, abi::kWaitNoHang, 25));
                             }
                             const uint32_t fl = ((daemons[i].caps & abi::kCapServer) != 0) ? abi::kSpawnServer : 0u;
-                            daemons[i].pid = spawn_with_caps(ring, daemons[i].name, daemons[i].caps, fl);
+                            daemons[i].pid = spawn_with_caps(ring, daemons[i].name, daemons[i].caps, fl, daemons[i].args);
                             daemons[i].gave_up = false;
                         }
                         break;
@@ -619,6 +630,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                     abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, daemons[i].caps,
                                                                 reinterpret_cast<uintptr_t>(elf_buf),
                                                                 static_cast<uint32_t>(total), sfl, 30);
+                                    if (daemons[i].args) sp.aux[0] = reinterpret_cast<uintptr_t>(daemons[i].args), sp.aux[1] = usr::cstr_len(daemons[i].args) + 1u;
                                     daemons[i].pid = usr::ring_call(ring, sp);
                                     daemons[i].gave_up = false;
                                     failed = daemons[i].pid < 0;

@@ -599,6 +599,8 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
     halt();
 }
 
+extern "C" char hal_bootargs[]; // filled by start.S
+
 extern "C" [[noreturn]] void hal_main(uint32_t of_entry) {
     // Store kernel trap stack in SPRG2 and install PowerPC exception vectors.
     const uint32_t trap_sp = reinterpret_cast<uint32_t>(_trap_stack_top);
@@ -712,6 +714,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t of_entry) {
         .dev_vsize = kFbApertureSize,
         .pci_io_phys = hal::ieee1275::kUniNorthPciIo,
         .call_frame = 8, // back chain and link register
+        .cmdline = hal_bootargs,
     };
 
     kern_main(ops, boot);
