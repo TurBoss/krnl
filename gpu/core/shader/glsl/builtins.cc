@@ -1039,7 +1039,7 @@ void prelude_text(const Shader& sh, bool gpu_shader4, Str& s) {
             for (uint32_t k = 0; compat && k < 6; ++k) s << ' ' << kCompat[k] << ';';
             s << (compat ? " vec4 gl_ClipVertex; } " : " } ") << inst << ";\n";
         };
-        if (sh.v150()) block("in", "gl_in[]"); // interface blocks
+        if (sh.v150() || tc || te) block("in", "gl_in[]"); // interface blocks; GLSL 1.20 geometry shaders have gl_PositionIn
         if (tc) block("out", "gl_out[]");
         if (tc || te) {
             s << "int gl_PatchVerticesIn;\nint gl_PrimitiveID;\n" << (tc ? "int gl_InvocationID;\n" : "vec3 gl_TessCoord;\nvec4 gl_Position;\nfloat gl_PointSize;\n");

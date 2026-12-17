@@ -3326,7 +3326,7 @@ void Parser::external() {
         return;
     }
     if (q.sub) return subroutine(q, at);
-    if (q.io && sh.v150() && !sh.es3 && is(T::kIdent) && la(1).kind == T::kLBrace) {
+    if (q.io && (sh.v150() || builtin) && !sh.es3 && is(T::kIdent) && la(1).kind == T::kLBrace) {
         if (q.q == Qual::kVarying || vertex_qual(q.q) || patch_qual(q.q)) return io_block(q);
         error(at, q.q == Qual::kAttribute ? "vertex shader inputs cannot be interface blocks" : "fragment shader outputs cannot be interface blocks");
     }
@@ -3803,8 +3803,9 @@ bool compile_units(Stage stage, const char* const* src, const size_t* len, uint3
         return false;
     }
     out.version = version;
-    if ((stage == Stage::kTessCtrl || stage == Stage::kTessEval) && (!ext[kExtTess] || !out.v150())) {
-        log_str(out.log, "error: tessellation shaders require GLSL 4.00, or GLSL 1.50 and '#extension GL_ARB_tessellation_shader'\n");
+    // GL_ARB_tessellation_shader enables the stages in any version (its GLSL 1.50 requirement is on implementations)
+    if ((stage == Stage::kTessCtrl || stage == Stage::kTessEval) && !ext[kExtTess]) {
+        log_str(out.log, "error: tessellation shaders require GLSL 4.00 or '#extension GL_ARB_tessellation_shader'\n");
         return false;
     }
     Str pre;
