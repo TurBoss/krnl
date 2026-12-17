@@ -181,16 +181,17 @@ template <class Copy> bool read_bands(Device& d, uint32_t row, uint32_t h, uint8
     const uint32_t most = row < kBandBytes ? kBandBytes / row : 1, band = most * row;
     if (!readback_reserve(d, h > most ? uint64_t{2} * (band > kBandBytes ? band : kBandBytes) : uint64_t{h} * row)) return false;
     Engine* e = nullptr;
-    uint32_t seqno[2] = {}, asked = 0;
+    uint32_t seqno[2] = {}, asked = 0, resets = 0;
     for (uint32_t y = 0, n; y < h; y += n) {
         for (; asked < h && asked - y < 2 * most; asked += most) {
             const uint32_t half = asked / most & 1;
             if (!(e = copy(asked, h - asked < most ? h - asked : most, d.readback.gtt + half * band))) return false;
+            if (!asked) resets = e->reset_log.count();
             (void)engine_poll(*e, seqno[half] = request_seqno(*e)); // a fence for each
         }
         const uint32_t half = y / most & 1;
         n = h - y < most ? h - y : most;
-        if (!engine_wait(*e, seqno[half])) return false;
+        if (!engine_wait(*e, seqno[half]) || e->reset_log.count() != resets) return false; // a reset ends the fence, not the copy
         for (uint32_t i = 0; i < n; ++i, dst += dst_row) __builtin_memcpy(dst, d.readback.cpu + size_t{half} * band + size_t{i} * row, bytes);
     }
     return true;
@@ -415,7 +416,7 @@ static Engine* copy_out(Device& d, const ColorSurf& s, const gpu::pipe::Rect& r,
 
 bool tiles_read(Device& d, const ColorSurf& s, const gpu::pipe::Rect& r, CpuRows& out) {
     const uint32_t row = row_bytes(s, r);
-    if (!before_read(d, {s.vram_off, s.bytes}) || !readback_reserve(d, uint64_t{row} * r.h)) return false;
+    if (d.hw_lost || !before_read(d, {s.vram_off, s.bytes}) || !readback_reserve(d, uint64_t{row} * r.h)) return false;
     if (uint64_t{r.w} * r.h < kBltReadTexels) {
         if (!gpu_idle(d)) return false;
         read_tiles(d, s, r, row);
@@ -436,7 +437,7 @@ bool tiles_rows(Device& d, const ColorSurf& s, const gpu::pipe::Rect& r, CpuRows
 
 bool color_read_hook(FbDev* self, const ColorSurf& s, const gpu::pipe::Rect& r, uint8_t* out, uint32_t pitch) {
     Device& d = dev(self);
-    if (!s.tiling || uint64_t{r.w} * r.h < kBltReadTexels || !before_read(d, {s.vram_off, s.bytes})) return false;
+    if (d.hw_lost || !s.tiling || uint64_t{r.w} * r.h < kBltReadTexels || !before_read(d, {s.vram_off, s.bytes})) return false;
     const uint32_t row = row_bytes(s, r);
     return read_bands(d, row, r.h, out, pitch, size_t{r.w} * gpu::pipe::fmt_info(s.fmt).bytes, [&](uint32_t y, uint32_t n, uint64_t gtt) {
         return copy_out(d, s, {r.x, r.y + y, r.w, n}, gtt, row);

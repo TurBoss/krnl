@@ -79,6 +79,7 @@ struct Engine {
     intel::HangWatch watch;
     intel::ResetLog reset_log;
     uint32_t work = 0;            // GpuWork::count
+    bool     lost = false;        // off since a reset
     uint64_t prologue = 0;        // batch that goes ahead of the next one, 0: none or done
 };
 
@@ -141,6 +142,8 @@ struct Device : FbDev, intel::Io {
     Display disp;
     mutable Power power;
     Irq irq;
+    uint32_t tries = 0;                   // to get lost engines back
+    uint64_t next_try = 0;                // us
     uint64_t shown = 0;                   // pool offset of the surface on the screen
     Mem readback;                         // cached rows for the CPU, one user at a time
     bool copied_rows = false;             // the open view of a tiled surface is in there
@@ -260,6 +263,7 @@ bool ring_begin(Engine& e, uint32_t dwords); // contiguous space, false when the
 void ring_emit(Engine& e, uint32_t v);
 void ring_submit(Engine& e);
 bool engine_idle(Engine& e);
+bool engines_return(Device& d); // ends FbDev::hw_lost when those lost start again and the others are done
 bool engine_wait(Engine& e, uint32_t seqno);
 bool engine_finish(Engine& e, uint32_t limit_us); // all work within the time, otherwise the engine is reset: false
 uint32_t seqno_done(const Engine& e); // newest fence reached

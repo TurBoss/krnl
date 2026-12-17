@@ -1,4 +1,4 @@
-// Host test mock of the register access: a GTT in memory, and system pages that know who still maps them
+// Host test mock of the register access: a GTT in memory, system pages that know who still maps them, and a place for engines
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -23,11 +23,14 @@ struct Card {
     uint64_t held = 0;
     bool     stale = false;          // entries changed since the last flush
     uint32_t errors = 0;
+    void   (*written)(uint32_t reg, uint32_t v) = nullptr; // after a write
+    uint64_t now = 0, step = 0;      // us, and what each look at the clock adds
 
     void wr(uint32_t reg, uint32_t v) {
         if (reg >= kPteBase) stale = true;
         else if (reg == kFlush) stale = false;
         regs[reg / 4] = v;
+        if (written) written(reg, v);
     }
 };
 inline Card g_card;
@@ -40,9 +43,9 @@ public:
 
 class Sys {
 public:
-    void sleep_ms(uint32_t) const {}
+    void sleep_ms(uint32_t ms) const { g_card.now += g_card.step ? ms * 1000 : 0; }
     void yield() const {}
-    uint64_t now_us() const { return 0; }
+    uint64_t now_us() const { return g_card.now += g_card.step; }
     void still_working() const {}
     bool stopping() const { return false; }
     void log(const char*, size_t) const {}
