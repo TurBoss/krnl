@@ -162,13 +162,22 @@ void marked() {
     const fb::FbDev card = g_card;
     g_card.pipe_draw = [](fb::FbDev*, gpu::pipe::State&, const gpu::pipe::Draw& d) { return seen = 1 + d.supported, true; };
     g_card.pipe_draw_supported = [](fb::FbDev*, const gpu::pipe::State&, const gpu::pipe::Draw&) { return true; };
+    g_card.pipe_query_create = [](fb::FbDev*, abi::PipeQueryType, uint32_t) { return reinterpret_cast<gpu::pipe::Query*>(new int); };
+    g_card.pipe_query_destroy = [](fb::FbDev*, gpu::pipe::Query* q) { delete reinterpret_cast<int*>(q); };
+    g_card.pipe_query_begin = g_card.pipe_query_end = [](fb::FbDev*, gpu::pipe::Query*) { return true; };
+    g_card.pipe_query_result = [](fb::FbDev*, gpu::pipe::Query*, bool, uint64_t& v) { return v = 0, fb::QueryState::kReady; };
     check(c.shader(1) && c.shader(2, 1) && c.submit({1, 2}, GpuCmdOp::kPipeBindShaders), "shaders");
     const std::vector<uint32_t> draw{static_cast<uint32_t>(abi::PipePrim::kTriangles), 0, 3, 1, 0};
     check(c.submit(draw, GpuCmdOp::kPipeDraw) && seen == 2, "accepted by pipe_draw_supported: marked");
+    // a samples query that begins changes the state after pipe_draw_supported: the next draw is checked again
+    check(c.submit({9, static_cast<uint32_t>(abi::PipeQueryType::kSamplesPassed), 0}, GpuCmdOp::kPipeQueryBegin), "query");
+    check(c.submit(draw, GpuCmdOp::kPipeDraw) && seen == 1, "counting samples from this draw on: not marked");
+    check(c.submit(draw, GpuCmdOp::kPipeDraw) && seen == 2, "then marked again");
+    check(c.submit({9}, GpuCmdOp::kPipeQueryEnd), "query end");
     g_card.pipe_draw_supported = nullptr, seen = 0;
     check(c.submit(draw, GpuCmdOp::kPipeDraw) && seen == 1, "without it: not marked");
-    g_card.pipe_draw = card.pipe_draw, g_card.pipe_draw_supported = card.pipe_draw_supported;
     c.leave();
+    g_card = card;
 }
 
 } // namespace

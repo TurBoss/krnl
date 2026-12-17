@@ -271,7 +271,7 @@ struct FbDev {
     // Compute (abi::kPipeFeatCompute in pipe_caps): st.cs with the stage 2 constants and textures, sbuf and img
     bool (*pipe_dispatch)(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Dispatch& d) = nullptr;
     // Optional: false when the driver cannot execute this resolved draw; gpu-srv then runs it in software
-    // (same conditions as the per-shader fallback).
+    // (same conditions as the per-shader fallback). A pipe_draw it accepted right before comes with Draw::supported.
     bool (*pipe_draw_supported)(FbDev* self, const gpu::pipe::State& st, const gpu::pipe::Draw& draw) = nullptr;
     bool (*pipe_clear)(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Clear& clear) = nullptr;
     // Writes and copies ordered with previously submitted GPU work.

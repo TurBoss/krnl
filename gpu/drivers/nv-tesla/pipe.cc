@@ -1004,6 +1004,7 @@ bool sbuf_tex(const P::State& st, uint32_t s, uint32_t b, P::TexBinding& tb) {
 }
 
 bool draw_ok(Device& d, const P::State& st, const P::Draw& dr) {
+    ++d.accel->draw_checks;
     const Prog* vp = st.vs ? prog(st.vs) : nullptr;
     const Prog* fp = fp_for(d, st);
     if (!vp || !fp || vp->stage != S::Stage::kVertex || fp->stage != S::Stage::kFragment) return no(d, "program pair");
@@ -2116,7 +2117,7 @@ bool draw_strip_adj(FbDev* self, const P::State& st, const P::Draw& dr, uint32_t
 
 bool prims_report(Device& d, PipeCtx& c, const P::State& st, QSlot (&pq)[kCounters][2], uint32_t e);
 
-bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr);
+bool draw_checked(FbDev* self, P::State& st, const P::Draw& dr);
 
 // Antialiased lines the GPU draws as quads (line_aa.h): independent segments, strips and loops without a geometry
 // shader; stippled strips and loops carry the stipple counter across their segments, so the hardware draws those
@@ -2176,20 +2177,24 @@ int draw_aa_lines(FbDev* self, const P::State& st, const P::Draw& dr) {
                      abi::kPipeRsOffsetFill | abi::kPipeRsOffsetLine | abi::kPipeRsOffsetPoint);
     as.rs.cull = abi::PipeCull::kNone, as.rs.poly_front = as.rs.poly_back = abi::PipePolyMode::kFill;
     c.fp_aa = true;
-    const int r = !draw_ok(d, as, dr) ? -1 : pipe_draw(self, as, dr) ? 1 : 0;
+    const int r = !draw_ok(d, as, dr) ? -1 : draw_checked(self, as, dr) ? 1 : 0;
     c.fp_aa = false;
     return r;
 }
 
 bool pipe_draw_supported(FbDev* self, const P::State& st, const P::Draw& dr) { return draw_ok(dev(self), st, dr); }
+// gpu-srv marks what pipe_draw_supported accepted just before; the driver's own draws are checked here
+bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
+    return (dr.supported || draw_ok(dev(self), st, dr)) && draw_checked(self, st, dr);
+}
 uint32_t shadow_mask(const P::State& st);
 bool draw_shadowed(FbDev* self, const P::State& st, const P::Draw& dr, uint32_t mask);
 
-bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
+// A draw draw_ok accepted
+bool draw_checked(FbDev* self, P::State& st, const P::Draw& dr) {
     Device& d = dev(self);
     Accel& a = *d.accel;
     PipeCtx& c = ctx(d);
-    if (!draw_ok(d, st, dr)) return false;
     if (const uint32_t m = shadow_mask(st)) return draw_shadowed(self, st, dr, m);
     if (aa_lines(d, st, dr))
         if (const int r = draw_aa_lines(self, st, dr); r >= 0) return r;
@@ -3143,7 +3148,7 @@ bool draw_shadowed(FbDev* self, const P::State& st, const P::Draw& dr, uint32_t 
             c.fp_clamp |= (P::fmt_info(st.color[i].fmt).kind == P::kSnorm ? 0x100u : 1u) << i;
         }
     }
-    const bool drawn = pipe_draw(self, ss, dr);
+    const bool drawn = draw_ok(dev(self), ss, dr) && draw_checked(self, ss, dr);
     c.fp_clamp = 0;
     if (!drawn) return false;
     for (uint32_t m = mask; m; m &= m - 1) {
