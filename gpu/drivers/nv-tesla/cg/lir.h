@@ -134,6 +134,8 @@ template <class Key> void sort_idx(uint32_t* a, size_t n, Key key) {
 
 // isel.cc: IR to LIR, fills the program state
 const char* select(const gpu::shader::Module& m, const G80Options& o, Lir& L, G80Program& p);
+// peep.cc: copies of a register the block set to zero read $r63 instead
+const char* zero_copies(Lir& L);
 // peep.cc: side effect free instructions whose result is never read go
 const char* drop_dead(Lir& L);
 // peep.cc: word stores to l[] in one block merge into b64 / b128 stores of register tuples

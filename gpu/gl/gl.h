@@ -86,6 +86,37 @@ typedef struct __GLsync* GLsync;
 #define GL_MAX_FRAGMENT_INTERPOLATION_OFFSET   0x8E5C
 #define GL_FRAGMENT_INTERPOLATION_OFFSET_BITS  0x8E5D
 
+// GL_ARB_shader_subroutine
+#define GL_ACTIVE_SUBROUTINES                   0x8DE5
+#define GL_ACTIVE_SUBROUTINE_UNIFORMS           0x8DE6
+#define GL_MAX_SUBROUTINES                      0x8DE7
+#define GL_MAX_SUBROUTINE_UNIFORM_LOCATIONS     0x8DE8
+#define GL_ACTIVE_SUBROUTINE_UNIFORM_LOCATIONS  0x8E47
+#define GL_ACTIVE_SUBROUTINE_MAX_LENGTH         0x8E48
+#define GL_ACTIVE_SUBROUTINE_UNIFORM_MAX_LENGTH 0x8E49
+#define GL_NUM_COMPATIBLE_SUBROUTINES           0x8E4A
+#define GL_COMPATIBLE_SUBROUTINES               0x8E4B
+#define GL_VERTEX_SUBROUTINE                    0x92E8
+#define GL_TESS_CONTROL_SUBROUTINE              0x92E9
+#define GL_TESS_EVALUATION_SUBROUTINE           0x92EA
+#define GL_GEOMETRY_SUBROUTINE                  0x92EB
+#define GL_FRAGMENT_SUBROUTINE                  0x92EC
+#define GL_COMPUTE_SUBROUTINE                   0x92ED
+#define GL_VERTEX_SUBROUTINE_UNIFORM            0x92EE
+#define GL_TESS_CONTROL_SUBROUTINE_UNIFORM      0x92EF
+#define GL_TESS_EVALUATION_SUBROUTINE_UNIFORM   0x92F0
+#define GL_GEOMETRY_SUBROUTINE_UNIFORM          0x92F1
+#define GL_FRAGMENT_SUBROUTINE_UNIFORM          0x92F2
+#define GL_COMPUTE_SUBROUTINE_UNIFORM           0x92F3
+GLint glGetSubroutineUniformLocation(GLuint program, GLenum shadertype, const GLchar *name);
+GLuint glGetSubroutineIndex(GLuint program, GLenum shadertype, const GLchar *name);
+void glGetActiveSubroutineUniformiv(GLuint program, GLenum shadertype, GLuint index, GLenum pname, GLint *values);
+void glGetActiveSubroutineUniformName(GLuint program, GLenum shadertype, GLuint index, GLsizei bufsize, GLsizei *length, GLchar *name);
+void glGetActiveSubroutineName(GLuint program, GLenum shadertype, GLuint index, GLsizei bufsize, GLsizei *length, GLchar *name);
+void glUniformSubroutinesuiv(GLenum shadertype, GLsizei count, const GLuint *indices);
+void glGetUniformSubroutineuiv(GLenum shadertype, GLint location, GLuint *params);
+void glGetProgramStageiv(GLuint program, GLenum shadertype, GLenum pname, GLint *values);
+
 // GL_ARB_tessellation_shader
 #define GL_PATCHES                  0x000Eu
 #define GL_PATCH_VERTICES                                    0x8E72

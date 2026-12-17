@@ -145,6 +145,7 @@ struct Linker {
     uint32_t explicit_loc(const char* name) const;
     uint32_t explicit_binding(const char* name);
     void reserve_locations();
+    void subroutines(uint32_t s);
     void assign_locations();
     void block_uniforms(Vec<Uniform>& to, const Shader& sh, const Type& t, Str& name, uint32_t off, bool rowm, bool tight, uint32_t block, uint8_t stages);
     void varyings();
@@ -315,7 +316,7 @@ void Linker::reserve_locations() {
         const Shader& sh = st(s);
         for (uint32_t i = sh.prelude_syms; i < sh.syms.size(); ++i) {
             const Symbol& sy = sh.syms[i];
-            if (!(sy.flags & kSymGlobal) || sy.qual != Qual::kUniform || sy.block != kNone || sy.loc == kNone) continue;
+            if (!(sy.flags & kSymGlobal) || sy.qual != Qual::kUniform || sy.block != kNone || sy.loc == kNone || sy.sub != kNone) continue;
             const char* nm = sh.names.str(sy.name);
             Type t = sy.type;
             if (t.arr() && t.unsized()) t = t.with_length(static_cast<int32_t>(active_size(t, use[s][i], 1)));
@@ -349,7 +350,7 @@ void Linker::assign_locations() {
         for (uint32_t k = 0; k < d.count; ++k) p.locations[d.loc + k].uniform = kInactiveUniform;
     }
     for (uint32_t i = 0; i < p.uniforms.size() && ok; ++i)
-        if (p.uniforms[i].location != kNoSlot) place(i);
+        if (p.uniforms[i].location != kNoSlot && !p.uniforms[i].subroutine) place(i);
     // First location from at on with n unused ones
     auto fit = [&](uint32_t at, uint32_t n) {
         uint32_t end = at;
@@ -360,7 +361,7 @@ void Linker::assign_locations() {
     uint32_t next = 0;
     for (uint32_t i = 0; i < p.uniforms.size() && ok; ++i) {
         Uniform& u = p.uniforms[i];
-        if (u.location != kNoSlot || u.builtin || u.block != kNoSlot || u.counter != kNoSlot) continue;
+        if (u.location != kNoSlot || u.builtin || u.subroutine || u.block != kNoSlot || u.counter != kNoSlot) continue;
         uint32_t at = fit(next, u.array);
         if (at + u.array > vs.opt.max_uniform_locations) at = fit(0, u.array); // gaps passed over before
         if (at + u.array > vs.opt.max_uniform_locations) return error("too many uniform locations");
@@ -519,7 +520,8 @@ void Linker::layout_uniforms() {
         const uint32_t o = u.first();
         Str name;
         name << u.sh[o]->names.str(u.sh[o]->syms[u.sym[o]].name);
-        next_loc = explicit_loc(name.c_str());
+        const Symbol& y = u.sh[o]->syms[u.sym[o]];
+        next_loc = y.sub != kNone ? y.loc : explicit_loc(name.c_str());
         flatten(u, active_type(u), name, u.slot, u.samp, u.size, true);
         defaults(u);
     }
@@ -572,7 +574,7 @@ void Linker::flatten(const UniSym& u, const Type& t, Str& name, const StageWords
     un.cols = e.cols, un.rows = e.rows;
     un.stages = u.stages;
     un.builtin = (sh.syms[u.sym[o]].flags & kSymBuiltin) != 0, un.draw_param = sh.syms[u.sym[o]].bi == Bi::kDrawParam;
-    un.has_init = u.init_sh != nullptr;
+    un.has_init = u.init_sh != nullptr, un.subroutine = sh.syms[u.sym[o]].sub != kNone;
     if (next_loc != kNone) un.location = next_loc, next_loc += cnt;
     if (e.base == Base::kAtomic) {
         const Symbol& y = sh.syms[u.sym[o]];
@@ -814,6 +816,77 @@ void Linker::counters() {
     if (all > opt.max_combined_counters || all_bufs > opt.max_combined_counter_buffers) error("too many atomic counters in the program");
 }
 
+// Subroutines of stage s and the uniforms that select them; locations as in assign_locations()
+void Linker::subroutines(uint32_t s) {
+    const Shader& sh = st(s);
+    struct Range { uint32_t at, n; };
+    Vec<Range> taken;
+    for (uint32_t i = sh.prelude_syms; i < sh.syms.size(); ++i) {
+        const Symbol& y = sh.syms[i];
+        if (y.sub == kNone || y.loc == kNone) continue;
+        const Type t = y.type.unsized() ? y.type.with_length(static_cast<int32_t>(active_size(y.type, use[s][i], 1))) : y.type;
+        const Range r{y.loc, t.count()};
+        for (const Range& o : taken)
+            if (r.at < o.at + o.n && o.at < r.at + r.n) return error("subroutine uniforms with overlapping locations in the ", stage_name(s), " shader");
+        taken.push(r);
+    }
+    Vec<uint32_t> at; // subroutine of every index
+    for (uint32_t f = 0; f < sh.fns.size(); ++f) {
+        const uint32_t k = sh.fns[f].index;
+        if (!sh.fns[f].nsub) continue;
+        while (at.size() <= k)
+            if (!at.push(kNone)) return error("out of memory");
+        at[k] = f;
+    }
+    for (uint32_t f : at)
+        if (f != kNone) p.subroutines.push({add_str(sh.names.str(sh.fns[f].name)), sh.fns[f].index, static_cast<uint8_t>(s)});
+    const uint32_t first = static_cast<uint32_t>(p.sub_uniforms.size());
+    for (uint32_t i = 0; i < p.uniforms.size(); ++i) {
+        Uniform& u = p.uniforms[i];
+        if (!u.subroutine || !(u.stages >> s & 1u)) continue;
+        SubUniform x;
+        const char* nm = p.str(u.name);
+        for (uint32_t k = 0; nm[k]; ++k)
+            if (nm[k] == ' ') x.name = u.name + k + 1;
+        x.uniform = i, x.location = u.location, x.array = u.array, x.is_array = u.is_array, x.stage = static_cast<uint8_t>(s);
+        u.location = kNoSlot;
+        uint32_t type = kNone;
+        for (const UniSym& y : unis) {
+            const char* whole = y.sym[s] == kNone ? "" : sh.names.str(sh.syms[y.sym[s]].name);
+            if (*whole && starts_with(nm, whole)) {
+                uint32_t k = 0;
+                while (whole[k]) ++k;
+                const char end = nm[k];
+                if (!end || end == '[') type = sh.syms[y.sym[s]].sub;
+            }
+        }
+        x.compat = static_cast<uint32_t>(p.sub_compat.size());
+        for (uint32_t f : at)
+            for (uint32_t k = 0; f != kNone && k < sh.fns[f].nsub; ++k)
+                if (sh.lists[sh.fns[f].sub + k] == type) {
+                    p.sub_compat.push(sh.fns[f].index), ++x.ncompat;
+                    break;
+                }
+        if (!x.ncompat) return error("subroutine uniform '", p.str(x.name), "' has no compatible subroutine");
+        for (uint32_t k = 0; k < u.array; ++k) p.defaults[s][u.offset[s] + k * 4] = p.sub_compat[x.compat];
+        p.sub_uniforms.push(x);
+    }
+    for (uint32_t i = first; i < p.sub_uniforms.size(); ++i) {
+        SubUniform& x = p.sub_uniforms[i];
+        if (x.location == kNoSlot) {
+            x.location = 0;
+            for (bool moved = true; moved;) {
+                moved = false;
+                for (const Range& o : taken)
+                    if (x.location < o.at + o.n && o.at < x.location + x.array) x.location = o.at + o.n, moved = true;
+            }
+            taken.push({x.location, x.array});
+        }
+        if (x.location + x.array > sh.opt.max_subroutine_locations) return error("too many subroutine uniforms in the ", stage_name(s), " shader");
+    }
+    if (taken.failed() || p.subroutines.failed() || p.sub_uniforms.failed() || p.sub_compat.failed()) error("out of memory");
+}
+
 // Uniforms read only by the stand-ins for fixed-function stages follow the ones applications see
 void Linker::list_active() {
     uint32_t own = 0;
@@ -824,10 +897,11 @@ void Linker::list_active() {
     uint32_t n = 0;
     for (uint32_t pass = 0; pass < 2; ++pass) {
         for (uint32_t i = 0; i < all.size(); ++i)
-            if (((all[i].stages & own) && !all[i].draw_param) ? !pass : pass) p.uniforms[at[i] = n++] = all[i];
+            if (((all[i].stages & own) && !all[i].draw_param && !all[i].subroutine) ? !pass : pass) p.uniforms[at[i] = n++] = all[i];
         if (!pass) p.active_uniforms = n;
     }
     for (SamplerUnit& s : p.samplers) s.uniform = at[s.uniform];
+    for (ImageUnit& i : p.images) i.uniform = at[i.uniform];
 }
 
 // Packs the components of all varyings with the same interpolation side by side; returns the slots after them
@@ -875,7 +949,7 @@ void Linker::aliasing(uint32_t s, Qual q) {
         const Type t = in_type(y), e = t.base_elem();
         const uint32_t n = t.arr() && t.array < 0 ? 1u : slots(sh, t);
         if (locs.size() < y.loc + n && !locs.resize(y.loc + n)) return error("out of memory");
-        const uint8_t mask = static_cast<uint8_t>(e.base == Base::kStruct || (y.comp == kNoComp && b) ? 15u : mask_n(e.rows) << first_comp(y));
+        const uint8_t mask = static_cast<uint8_t>(e.base == Base::kStruct ? 15u : mask_n(e.rows) << first_comp(y));
         const Base base = e.base == Base::kUint ? Base::kInt : e.base; // both are integers
         for (uint32_t k = 0; k < n; ++k) {
             LocUse& l = locs[y.loc + k];
@@ -1618,6 +1692,9 @@ bool Linker::shared_resources() {
     layout_uniforms();
     if (!ok) return false;
     list_active();
+    for (uint32_t s : stages())
+        if (ok) subroutines(s);
+    if (!ok) return false;
     assign_locations();
     return ok;
 }
@@ -1744,6 +1821,7 @@ void reset(Program& out) {
         out.defaults[s].reset();
     }
     out.log.reset(), out.io_in.reset(), out.io_out.reset(), out.inputs.reset(), out.outputs.reset();
+    out.subroutines.reset(), out.sub_uniforms.reset(), out.sub_compat.reset();
     out.has_gs = out.has_tc = out.has_te = out.separable = out.compute = false;
 }
 
@@ -1830,6 +1908,33 @@ bool find_resource(const Program& p, const Vec<Resource>& list, const char* name
         return true;
     }
     return false;
+}
+
+bool find_sub_uniform(const Program& p, uint32_t stage, const char* name, size_t len, uint32_t& uniform, uint32_t& element) {
+    size_t lb = len;
+    uint32_t idx = 0;
+    const bool sub = subscript(name, len, lb, idx);
+    for (uint32_t i = 0; i < p.sub_uniforms.size(); ++i) {
+        const SubUniform& u = p.sub_uniforms[i];
+        const bool whole = str_eqn(name, len, p.str(u.name));
+        if (u.stage != stage || (!whole && !(sub && u.is_array && idx < u.array && str_eqn(name, lb, p.str(u.name))))) continue;
+        return uniform = i, element = whole ? 0 : idx, true;
+    }
+    return false;
+}
+
+uint32_t sub_locations(const Program& p, uint32_t stage) {
+    uint32_t n = 0;
+    for (const SubUniform& u : p.sub_uniforms)
+        if (u.stage == stage && u.location + u.array > n) n = u.location + u.array;
+    return n;
+}
+
+uint32_t sub_indices(const Program& p, uint32_t stage) {
+    uint32_t n = 0;
+    for (const Subroutine& f : p.subroutines)
+        if (f.stage == stage && f.index >= n) n = f.index + 1;
+    return n;
 }
 
 int32_t find_attrib(const Program& p, const char* name, size_t len) {

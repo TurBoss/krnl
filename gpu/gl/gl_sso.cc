@@ -94,6 +94,7 @@ void glBindProgramPipeline(GLuint pipeline) {
     if (g.bound_pipeline == pipeline) return;
     g.bound_pipeline = pipeline;
     glsl_pipeline_changed();
+    if (!glsl_in_use()) subroutines_reset(~0u);
 }
 
 void glUseProgramStages(GLuint pipeline, GLbitfield stages, GLuint program) {
@@ -112,6 +113,9 @@ void glUseProgramStages(GLuint pipeline, GLbitfield stages, GLuint program) {
         if (stages & kStageBit[s]) take(p->stage[s], has >> s & 1u ? program : 0u);
     if (stages & GL_COMPUTE_SHADER_BIT) take(p->compute, has >> kGlStages ? program : 0u);
     p->validated = false;
+    uint32_t changed = stages & GL_COMPUTE_SHADER_BIT ? 1u << kGlStages : 0u;
+    for (uint32_t s = 0; s < kGlStages; ++s) changed |= stages & kStageBit[s] ? 1u << s : 0u;
+    if (bound && !glsl_in_use()) subroutines_reset(changed);
 }
 
 void glActiveShaderProgram(GLuint pipeline, GLuint program) {

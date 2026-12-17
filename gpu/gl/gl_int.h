@@ -1140,6 +1140,14 @@ bool tess_active(); // it has tessellation shaders
 inline bool prims_unknown() { return gs_active() || tess_active(); } // only the device knows how many primitives a draw makes
 // gl_tess.cc
 bool tess_ok(); // GL_ARB_tessellation_shader
+// GL_ARB_shader_subroutine (gl_subroutine.cc); stages by GlslState binding stage, kGlStages is compute
+bool subroutine_ok();
+uint32_t subroutine_stage(GLenum interface, bool& uniform); // stage of a program interface, kNoSlot for others
+bool glsl_in_use();                                         // glUseProgram, rather than a pipeline object
+void subroutines_reset(uint32_t stages);                    // the stages (bits) got another program: default functions
+const gpu::shader::glsl::Program* glsl_stage_program(uint32_t stage); // in use for a stage, or null
+void glsl_stage_store(uint32_t stage, uint32_t uniform, uint32_t element, uint32_t v); // subroutine uniform of that program
+uint32_t glsl_stage_load(uint32_t stage, uint32_t uniform, uint32_t element);
 void tess_limits(gpu::shader::glsl::Options& o);
 bool tess_get_integer(GLenum pname, const gpu::shader::glsl::Options& o, GLint& v);
 bool tess_program_iv(const gpu::shader::glsl::Program& p, bool linked, GLenum pname, GLint* params);
