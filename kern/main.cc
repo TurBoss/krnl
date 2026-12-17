@@ -8217,28 +8217,42 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
     return static_cast<int32_t>(new_id);
 }
 
+// Requests that the server has not taken yet fail.
+void end_service(size_t i) {
+    ServiceEndpoint& svc = g_services[i];
+    while (svc.head != svc.tail) {
+        const abi::IpcMsg& m = svc.at(svc.head);
+        wake_req_waiters(m.req_id, abi::kErrReset, kReqOwnerAny);
+        ++svc.head;
+    }
+    service_drained(i);
+    for (size_t k = g_lost_opens.size(); k-- > 0;)
+        if (g_lost_opens[k].svc_idx == i) g_lost_opens.erase(k);
+    svc.active = false;
+    svc.free_queue();
+    svc.late_notes.release();
+    if (svc.polls) forget_readiness(static_cast<uint32_t>(i));
+    wake_space_waiters(static_cast<uint32_t>(i));
+    svc.remote_cpu = 0;
+}
+
+int32_t handle_unserve(Task* t, const abi::Sqe& sqe) {
+    if (sqe.handle >= g_services.size() || !g_services[sqe.handle].active) return abi::kErrBadFd;
+    const ServiceEndpoint& svc = g_services[sqe.handle];
+    if (svc.remote_cpu != 0 || svc.owner_task_idx != process_of(t).slot) return abi::kErrPerm;
+    end_service(sqe.handle);
+    return abi::kErrOk;
+}
+
 void cleanup_task_services(uint32_t owner_idx, bool remote_only) {
     bool served = remote_only;
     for (size_t i = 0; i < g_services.size(); ++i) {
-        ServiceEndpoint& svc = g_services[i];
+        const ServiceEndpoint& svc = g_services[i];
         if (!svc.active) continue;
         const bool match = remote_only ? (svc.remote_cpu != 0) : (svc.remote_cpu == 0 && svc.owner_task_idx == owner_idx);
         if (!match) continue;
         served = true;
-        while (svc.head != svc.tail) {
-            const abi::IpcMsg& m = svc.at(svc.head);
-            wake_req_waiters(m.req_id, abi::kErrReset, kReqOwnerAny);
-            ++svc.head;
-        }
-        service_drained(i);
-        for (size_t k = g_lost_opens.size(); k-- > 0;)
-            if (g_lost_opens[k].svc_idx == i) g_lost_opens.erase(k);
-        svc.active = false;
-        svc.free_queue();
-        svc.late_notes.release();
-        if (svc.polls) forget_readiness(static_cast<uint32_t>(i));
-        wake_space_waiters(static_cast<uint32_t>(i));
-        svc.remote_cpu = 0;
+        end_service(i);
     }
     // Wake any client blocked on an already-popped in-flight single or batch request to this server.
     const uint32_t match_owner = remote_only ? kReqOwnerCore1 : owner_idx;
@@ -10109,6 +10123,8 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return handle_close(t, sqe);
         case abi::OpCode::kServe:
             return handle_serve(t, sqe);
+        case abi::OpCode::kUnserve:
+            return handle_unserve(t, sqe);
         case abi::OpCode::kIpcRecv: {
             int32_t res = handle_ipc_recv(t, sqe);
             if (res == abi::kErrAgain) {
