@@ -1,4 +1,4 @@
-// AMD RDNA graphics CP, legacy RB0 submission on ME0/pipe 0.
+// AMD RDNA graphics CP, RB0 submission on ME0/pipe 0 (GFX10.3 and GFX11 RS64).
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "drivers/amd-rdna/rdna_gfx_ring.h"
@@ -9,20 +9,35 @@
 namespace fb::rdna {
 namespace {
 
-// GC 10.3 register offsets in dwords. RB0 writes the read pointer to memory,
-// while the driver advances WPTR directly through MMIO. The MEC's separate
-// doorbell range and queue state survive graphics startup and shutdown.
-constexpr uint32_t kGc = 0x1260, kSelect = kGc + 0xdc2, kCpStat = kGc + 0xf40, kMe = kGc + 0xf56;
-constexpr uint32_t kRptr = kGc + 0xf60, kDelay = kGc + 0xf61, kBase = kGc + 0x1de0;
-constexpr uint32_t kControl = kGc + 0x1de1, kRptrWr = kGc + 0x1de2, kReport = kGc + 0x1de3;
-constexpr uint32_t kDeviceId = kGc + 0x1deb, kVmid = kGc + 0x1df1, kWptr = kGc + 0x1df4;
-constexpr uint32_t kMaxContext = kGc + 0x1e4e, kBaseHi = kGc + 0x1e51, kPoll = kGc + 0x1e8b;
-constexpr uint32_t kDoorbell = kGc + 0x1e8d, kActive = kGc + 0x1f40, kActive1 = kGc + 0x1f41;
-constexpr uint32_t kCsib = 0xa000 + 0x4ca2, kCsibLength = kCsib + 2;
-constexpr uint32_t kHalt = (1u << 24) | (1u << 26) | (1u << 28); // CE, PFP, ME
+// CP ring registers, GC segment 0 offsets shared by GC 10.3 and 11. The
+// queue writes the read pointer to memory. GFX10.3 advances RB0 WPTR through
+// MMIO, GFX11 maps its gfx HQD from an MQD and rings a doorbell. The MEC's
+// separate doorbell range and queue state survive graphics startup and shutdown.
+constexpr uint32_t kRptr = 0xf60, kDelay = 0xf61, kBase = 0x1de0;
+constexpr uint32_t kControl = 0x1de1, kRptrWr = 0x1de2, kReport = 0x1de3;
+constexpr uint32_t kDeviceId = 0x1deb, kVmid = 0x1df1, kWptr = 0x1df4;
+constexpr uint32_t kMaxContext = 0x1e4e, kBaseHi = 0x1e51, kPoll = 0x1e8b;
+constexpr uint32_t kDoorbell = 0x1e8d, kActive = 0x1f40, kActive1 = 0x1f41;
+constexpr uint32_t kBellLower = 0x1dfa, kBellUpper = 0x1dfb;
+// GFX11 doorbell at amdgpu's GFX_RING0 slot, above the MEC range. The RS64
+// PFP fetches nothing from an RB0 set up without an MQD (Navi 33).
+constexpr uint32_t kGfxBell = 0x8bu * 8u;
+constexpr uint32_t kGfxBellControl = kGfxBell | (1u << 30);
 constexpr uint32_t kRingDw = 1u << 14, kMask = kRingDw - 1;
 constexpr uint32_t kRptrMem = kRingDw * 4, kWptrMem = kRptrMem + 128, kFence = kWptrMem + 128;
-constexpr uint32_t kClear = kRptrMem + 4096, kBytes = kClear + 4096;
+constexpr uint32_t kMqd = kRptrMem + 2048, kClear = kRptrMem + 4096, kBytes = kClear + 4096;
+// GFX11 gfx HQD (gc_11_0_0_offset.h), imaged from dword 128 of the
+// v11_gfx_mqd at CP_GFX_MQD_BASE_ADDR, as KIQ MAP_QUEUES loads it.
+constexpr uint32_t kMqdBase = 0x1e7e, kHqdActive = 0x1e80, kHqdVmid = 0x1e81, kHqdPriority = 0x1e84;
+constexpr uint32_t kHqdQuantum = 0x1e85, kHqdBase = 0x1e86, kHqdRptr = 0x1e88, kHqdReport = 0x1e89;
+constexpr uint32_t kHqdControl = 0x1e8f, kHqdWptr = 0x1e91, kMqdControl = 0x1e9a;
+static_assert(kMqd + (128 + kMqdControl - kMqdBase + 1) * 4 <= kClear);
+// Queue state registers per generation: GFX10.3 RB0, GFX11 gfx HQD.
+struct QueueRegs { uint32_t active, base, base_hi, report, rptr; };
+constexpr QueueRegs queue_regs(Isa isa) {
+    return isa == Isa::kGfx11 ? QueueRegs{kHqdActive, kHqdBase, kHqdBase + 1, kHqdReport, kHqdRptr}
+                              : QueueRegs{kActive, kBase, kBaseHi, kReport, kRptr};
+}
 constexpr uint32_t kAlignDw = 256;
 static_assert(kGfxMaxDwords + kAlignDw + 24 < kRingDw);
 
@@ -30,7 +45,15 @@ static_assert(kGfxMaxDwords + kAlignDw + 24 < kRingDw);
 // The CP captures the power-on context in its preamble and restores it on
 // CLEAR_STATE. Specify every register in each defined extent, including
 // zeros, so a previous server's render targets cannot survive a restart.
-uint32_t initial_context(uint32_t n) {
+// clearstate_gfx11.h keeps the offsets and drops the VGT GS/ES, index,
+// multi-prim and reuse defaults, which are holes on GFX11.
+uint32_t initial_context(Isa isa, uint32_t n) {
+    if (isa == Isa::kGfx11) {
+        switch (n) {
+        case 0x100: case 0x295: case 0x296: case 0x297: case 0x2aa: case 0x316: case 0x317: return 0;
+        default: break;
+        }
+    }
     constexpr uint32_t tl = 1u << 31, br = (16384u << 16) | 16384u, one = 0x3f800000;
     if (n >= 0x094 && n < 0x0b4) return (n & 1) ? br : tl; // viewport scissors
     if (n >= 0x0b4 && n < 0x0d4) return (n & 1) ? one : 0; // viewport depth ranges
@@ -70,26 +93,36 @@ struct Stream {
 };
 
 // One copy for the RLC clear-state IB, the same sequence for the CP.
-void clear_preamble(Stream& s) {
+void clear_preamble(Isa isa, Stream& s) {
     s(pm4_type3(0x4a, 1)); s(2u << 28); // BEGIN_CLEAR_STATE
     s(pm4_type3(0x28, 2)); s(1u << 31); s(1u << 31); // CONTEXT_CONTROL, no shadowing
     struct Span { uint16_t first, count; };
-    constexpr Span spans[] = {{0, 215}, {0xd8, 272}, {0x1f5, 4}, {0x1ff, 158},
-                              {0x2a0, 2}, {0x2a3, 1}, {0x2a5, 66}, {0x2f5, 203}};
-    static_assert([](const auto& ranges) {
+    static constexpr Span gfx10[] = {{0, 215}, {0xd8, 272}, {0x1f5, 4}, {0x1ff, 158},
+                                     {0x2a0, 2}, {0x2a3, 1}, {0x2a5, 66}, {0x2f5, 203}};
+    static constexpr Span gfx11[] = {{0, 215}, {0xd8, 272}, {0x1f5, 4}, {0x1ff, 158},
+                                     {0x2a0, 2}, {0x2a3, 1}, {0x2a6, 282}};
+    constexpr auto fits = [](const auto& ranges) {
         uint32_t words = 12; // preamble, context control, tile steering, end, clear
         for (const auto& range : ranges) words += 2 + range.count;
         return words <= (kBytes - kClear) / 4;
-    }(spans));
-    for (const auto& span : spans) {
-        s(pm4_type3(kPm4SetContextReg, span.count + 1));
-        s(span.first);
-        for (uint32_t i = 0; i < span.count; ++i) s(initial_context(span.first + i));
-    }
-    pm4_set_context_reg(s, 0x2835c, 0); // GFX10.3 PA_SC_TILE_STEERING_OVERRIDE
+    };
+    static_assert(fits(gfx10) && fits(gfx11));
+    auto emit = [&](const auto& spans) {
+        for (const auto& span : spans) {
+            s(pm4_type3(kPm4SetContextReg, span.count + 1));
+            s(span.first);
+            for (uint32_t i = 0; i < span.count; ++i) s(initial_context(isa, span.first + i));
+        }
+    };
+    if (isa == Isa::kGfx11) emit(gfx11);
+    else emit(gfx10);
+    pm4_set_context_reg(s, 0x2835c, 0); // PA_SC_TILE_STEERING_OVERRIDE
     s(pm4_type3(0x4a, 1)); s(3u << 28); // END_CLEAR_STATE
     s(pm4_type3(0x12, 1)); s(0);
 }
+
+uint32_t rd(const Device& d, uint32_t reg) { return d.read(d.regs.cp(reg)); }
+void wr(const Device& d, uint32_t reg, uint32_t value) { d.write(d.regs.cp(reg), value); }
 
 uint64_t pair(Device& d, uint32_t reg) {
     return d.read(reg) | (uint64_t{d.read(reg + 1)} << 32);
@@ -102,18 +135,19 @@ void set_pair(Device& d, uint32_t reg, uint64_t addr) {
 
 void halt(Device& d, GfxRing& r, bool completed) {
     r.ready = false;
-    const uint32_t saved = d.read(kSelect);
-    d.write(kSelect, 0);
-    r.rptr = d.read(kRptr);
-    r.status = d.read(kCpStat);
-    d.write(kMe, d.read(kMe) | kHalt);
+    const uint32_t saved = d.read(d.regs.grbm_gfx_cntl);
+    d.write(d.regs.grbm_gfx_cntl, 0);
+    const QueueRegs q = queue_regs(d.isa);
+    r.rptr = rd(d, q.rptr);
+    r.status = d.read(d.regs.cp_stat);
+    d.write(d.regs.me_cntl, d.read(d.regs.me_cntl) | d.regs.me_halt);
     // Keep an unconfirmed batch identifiable across a service restart.
     // RPTR can reach WPTR before its draws finish writing memory.
-    if (d.wait(kCpStat, ~0u, 0, 100000) && completed) {
-        d.write(kActive, 0);
-        d.write(kCsibLength, 0);
+    if (d.wait(d.regs.cp_stat, ~0u, 0, 100000) && completed) {
+        wr(d, q.active, 0);
+        d.write(d.regs.csib + 2, 0);
     }
-    d.write(kSelect, saved);
+    d.write(d.regs.grbm_gfx_cntl, saved);
 }
 
 bool finish(Device& d, GfxRing& r, Stream& s) {
@@ -137,7 +171,8 @@ bool finish(Device& d, GfxRing& r, Stream& s) {
     const uintptr_t base = d.vram + r.offset;
     *reinterpret_cast<volatile uint64_t*>(base + kWptrMem) = abi::cpu_to_le64(r.wptr);
     d.flush();
-    set_pair(d, kWptr, r.wptr);
+    if (d.isa == Isa::kGfx11) *reinterpret_cast<volatile uint64_t*>(d.doorbell + kGfxBell) = abi::cpu_to_le64(r.wptr);
+    else set_pair(d, d.regs.cp(kWptr), r.wptr);
     const auto* fence = reinterpret_cast<volatile uint32_t*>(base + kFence);
     for (unsigned i = 0; i < 100000; ++i) {
         d.invalidate();
@@ -151,75 +186,131 @@ bool finish(Device& d, GfxRing& r, Stream& s) {
     return false;
 }
 
+// gfx_v11_0_gfx_mqd_init values: privileged VMID 0 kernel queue with the
+// doorbell at GFX_RING0, quantum enabled, normal priority.
+void map_gfx11(Device& d, uint32_t offset, uint32_t control) {
+    const uint64_t mc = d.mc + offset;
+    auto* mqd = reinterpret_cast<volatile uint32_t*>(d.vram + offset + kMqd);
+    auto set = [&](uint32_t reg, uint32_t value) {
+        mqd[128 + reg - kMqdBase] = abi::cpu_to_le32(value);
+        wr(d, reg, value);
+    };
+    auto addr = [&](uint32_t reg, uint64_t a) {
+        set(reg, static_cast<uint32_t>(a));
+        set(reg + 1, static_cast<uint32_t>(a >> 32));
+    };
+    *reinterpret_cast<volatile uint64_t*>(d.doorbell + kGfxBell) = 0;
+    addr(kMqdBase, mc + kMqd);
+    set(kMqdControl, 1u << 8);
+    set(kHqdVmid, 0);
+    set(kHqdPriority, 0);
+    set(kHqdQuantum, 0xa01);
+    addr(kHqdBase, mc >> 8);
+    addr(kHqdReport, mc + kRptrMem);
+    addr(kPoll, mc + kWptrMem);
+    set(kHqdControl, control);
+    set(kDoorbell, kGfxBellControl);
+    set(kHqdRptr, 0);
+    addr(kHqdWptr, 0);
+    wr(d, kBellLower, kGfxBell);
+    wr(d, kBellUpper, 0xffc);
+    mqd[128 + kHqdActive - kMqdBase] = abi::cpu_to_le32(1);
+    d.flush();
+    wr(d, kHqdActive, 1);
+}
+
 } // namespace
 
 bool gfx_ring_init(Device& d, GfxRing& r) {
-    if (r.offset || !d.mmio || !d.vram || sizeof(uintptr_t) < 8 || d.isa != Isa::kGfx103 ||
+    if (r.offset || !d.mmio || !d.vram || sizeof(uintptr_t) < 8 ||
+        (d.isa != Isa::kGfx103 && d.isa != Isa::kGfx11) ||
+        (d.isa == Isa::kGfx11 && (!d.doorbell || d.doorbell_bytes < kGfxBell + 8)) ||
         (d.mc & 4095u) || d.bytes < kBytes || d.mc > (1ull << 48) - d.bytes) return false;
-    const uint32_t saved = d.read(kSelect), me = d.read(kMe);
-    if (saved == ~0u || me == ~0u || (me & kHalt) != kHalt || d.read(kCpStat)) return false;
+    const uint32_t saved = d.read(d.regs.grbm_gfx_cntl), me = d.read(d.regs.me_cntl);
+    if (saved == ~0u || me == ~0u || (me & d.regs.me_halt) != d.regs.me_halt || d.read(d.regs.cp_stat)) return false;
     const uint32_t offset = (d.bytes - kBytes) & ~4095u;
     if (!offset || offset < d.floor) return false;
     const uint64_t mc = d.mc + offset;
-    d.write(kSelect, 0);
+    d.write(d.regs.grbm_gfx_cntl, 0);
     // Halt applies to both graphics pipes. Never take over another active
     // ring, even if its owner left the command processors halted.
-    const uint64_t old = d.read(kBase) | (uint64_t{d.read(kBaseHi)} << 32);
-    if (d.read(kActive1) & 1) {
-        d.write(kSelect, saved);
+    const QueueRegs q = queue_regs(d.isa);
+    const uint64_t old = rd(d, q.base) | (uint64_t{rd(d, q.base_hi)} << 32);
+    if (rd(d, kActive1) & 1) {
+        d.write(d.regs.grbm_gfx_cntl, saved);
         return false;
     }
-    if ((d.read(kActive) & 1) || d.read(kCsibLength)) {
-        const bool ours = old == (mc >> 8) && pair(d, kReport) == mc + kRptrMem &&
-                          pair(d, kPoll) == mc + kWptrMem && !(d.read(kDoorbell) & (1u << 30)) &&
-                          (!d.read(kCsibLength) || pair(d, kCsib) == mc + kClear);
-        if (!ours || ((d.read(kRptr) ^ d.read(kWptr)) & kMask)) {
-            d.write(kSelect, saved);
+    if ((rd(d, q.active) & 1) || d.read(d.regs.csib + 2)) {
+        const bool ours = old == (mc >> 8) && pair(d, d.regs.cp(q.report)) == mc + kRptrMem &&
+                          pair(d, d.regs.cp(kPoll)) == mc + kWptrMem && (rd(d, kDoorbell) & ~(1u << 31)) == (d.isa == Isa::kGfx11 ? kGfxBellControl : 0) &&
+                          (!d.read(d.regs.csib + 2) || pair(d, d.regs.csib) == mc + kClear);
+        const uint32_t wptr = d.isa == Isa::kGfx11 ? rd(d, kHqdWptr) : rd(d, kWptr);
+        if (!ours || ((rd(d, q.rptr) ^ wptr) & kMask)) {
+            d.write(d.regs.grbm_gfx_cntl, saved);
             return false;
         }
         d.invalidate();
         auto* prior = reinterpret_cast<const volatile uint32_t*>(d.vram + offset);
         if (prior[kFence / 4] != prior[kWptrMem / 4]) {
-            d.write(kSelect, saved);
+            d.write(d.regs.grbm_gfx_cntl, saved);
             return false;
         }
     }
     r.offset = d.alloc(kBytes, 4096);
     if (!r.offset) {
-        d.write(kSelect, saved);
+        d.write(d.regs.grbm_gfx_cntl, saved);
         return false;
     }
-    d.write(kActive, 0);
-    d.write(kCsibLength, 0);
+    wr(d, q.active, 0);
+    d.write(d.regs.csib + 2, 0);
     auto* cpu = reinterpret_cast<volatile uint32_t*>(d.vram + r.offset);
     for (uint32_t i = 0; i < kBytes / 4; ++i) cpu[i] = 0;
     Stream csib{cpu + kClear / 4, 0};
-    clear_preamble(csib);
+    clear_preamble(d.isa, csib);
     d.flush();
-    d.write(kCsib + 1, static_cast<uint32_t>((mc + kClear) >> 32));
-    d.write(kCsib, static_cast<uint32_t>(mc + kClear));
-    d.write(kCsibLength, static_cast<uint32_t>(csib.pos));
-    d.write(kDelay, 0);
-    d.write(kVmid, 0);
-    d.write(kDoorbell, 0);
-    constexpr uint32_t control = 13u | (11u << 8); // log2(ring bytes / 8), 1/4-ring report
-    d.write(kControl, control | (1u << 27) | (1u << 31)); // NO_UPDATE and RPTR_WR_ENA
-    d.write(kRptrWr, 0);
-    set_pair(d, kWptr, 0);
-    set_pair(d, kReport, mc + kRptrMem);
-    set_pair(d, kPoll, mc + kWptrMem);
-    d.delay(1000);
-    d.write(kControl, control);
-    d.write(kBase, static_cast<uint32_t>(mc >> 8));
-    d.write(kBaseHi, static_cast<uint32_t>(mc >> 40));
-    d.write(kActive, 1);
-    d.write(kMaxContext, 7);
-    d.write(kDeviceId, 1);
-    d.write(kSelect, saved);
-    d.write(kMe, me & ~kHalt);
+    d.write(d.regs.csib + 1, static_cast<uint32_t>((mc + kClear) >> 32));
+    d.write(d.regs.csib, static_cast<uint32_t>(mc + kClear));
+    d.write(d.regs.csib + 2, static_cast<uint32_t>(csib.pos));
+    wr(d, kDelay, 0);
+    wr(d, kVmid, 0);
+    wr(d, kDoorbell, 0);
+    // log2(ring bytes / 8), 1/4-ring report, GFX11 kernel queue
+    const uint32_t control = 13u | (11u << 8) | (d.isa == Isa::kGfx11 ? 1u << 29 : 0);
+    if (d.isa == Isa::kGfx11) {
+        // amdgpu's default GFX11 order: unhalt the RS64 PFP and ME, then map
+        // the queue from its MQD. CP_STAT settles once both are idle.
+        wr(d, kMaxContext, 7);
+        wr(d, kDeviceId, 1);
+        d.write(d.regs.me_cntl, me & ~d.regs.me_halt);
+        if (!d.wait(d.regs.cp_stat, ~0u, 0, 100000)) {
+            r.status = d.read(d.regs.cp_stat);
+            d.write(d.regs.me_cntl, d.read(d.regs.me_cntl) | d.regs.me_halt);
+            d.write(d.regs.grbm_gfx_cntl, saved);
+            return false;
+        }
+        map_gfx11(d, r.offset, control);
+        d.write(d.regs.grbm_gfx_cntl, saved);
+    } else {
+        wr(d, kControl, control | (1u << 27) | (1u << 31)); // NO_UPDATE and RPTR_WR_ENA
+        wr(d, kRptrWr, 0);
+        set_pair(d, d.regs.cp(kWptr), 0);
+        set_pair(d, d.regs.cp(kReport), mc + kRptrMem);
+        set_pair(d, d.regs.cp(kPoll), mc + kWptrMem);
+        d.delay(1000);
+        wr(d, kControl, control);
+        wr(d, kBase, static_cast<uint32_t>(mc >> 8));
+        wr(d, kBaseHi, static_cast<uint32_t>(mc >> 40));
+        wr(d, kActive, 1);
+        wr(d, kMaxContext, 7);
+        wr(d, kDeviceId, 1);
+        d.write(d.regs.grbm_gfx_cntl, saved);
+        d.write(d.regs.me_cntl, me & ~d.regs.me_halt);
+    }
     Stream s{cpu, 0};
-    clear_preamble(s);
-    s(pm4_type3(kPm4SetBase, 3)); s(3); s(0x8000); s(0x8000); // CE partition
+    clear_preamble(d.isa, s);
+    if (d.isa != Isa::kGfx11) {
+        s(pm4_type3(kPm4SetBase, 3)); s(3); s(0x8000); s(0x8000); // CE partition, no CE on GFX11
+    }
     r.ready = finish(d, r, s);
     return r.ready;
 }

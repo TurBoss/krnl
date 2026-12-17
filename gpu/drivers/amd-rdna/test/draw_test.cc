@@ -10,19 +10,31 @@ using namespace fb::rdna;
 
 void tiling() {
     DepthLayout z;
-    assert(!z.init(~0u, 64, 64));
-    assert(!z.init(0x343, 0, 32));
-    assert(!z.init(0x343, 100, 16385));
+    assert(!z.init(Isa::kGfx103, ~0u, 64, 64));
+    assert(!z.init(Isa::kGfx103, 0x343, 0, 32));
+    assert(!z.init(Isa::kGfx103, 0x343, 100, 16385));
     // GFX10.3, eight pipes, eight packers. Crossing a tile boundary
     // changes the address permutation in addition to the macro index.
-    assert(z.init(0x343, 257, 129) && z.tiles == 3 && z.bytes == 6 * 65536);
+    assert(z.init(Isa::kGfx103, 0x343, 257, 129) && z.tiles == 3 && z.bytes == 6 * 65536);
     assert(z.offset(0, 0) == 0 && z.offset(7, 7) == 252);
     assert(z.offset(16, 16) == 0x100 && z.offset(32, 32) == 0x8400);
     assert(z.offset(128, 0) == 0x14100 && z.offset(0, 128) == 0x32100);
     assert(z.offset(128, 128) == 0x46000);
-    const uint32_t configs[] = {0, 1, 2, 0x101, 0x102, 0x103, 0x202, 0x203, 0x204, 0x303, 0x304};
-    for (uint32_t config : configs) {
-        assert(z.init(config, 257, 129));
+    // GFX11 Navi 33 reference addresses from AMD addrlib (Gfx11Lib, SW_64KB_Z_X).
+    struct Point { uint32_t x, y, offset; };
+    constexpr Point navi33[] = {{0, 0, 0x0}, {7, 7, 0xfc}, {16, 16, 0x100}, {32, 32, 0x8400}, {128, 0, 0x14100},
+                                {0, 128, 0x32100}, {128, 128, 0x46000}, {200, 77, 0x1bd88}, {255, 128, 0x4ce54},
+                                {3, 100, 0xc494}, {97, 33, 0xa00c}, {256, 128, 0x52100}};
+    assert(!z.init(Isa::kGfx11, 0x606, 64, 64) && !z.init(Isa::kGfx101, 0x343, 64, 64));
+    assert(z.init(Isa::kGfx11, 0x343, 257, 129) && z.tiles == 3 && z.bytes == 6 * 65536);
+    for (const auto& p : navi33) assert(z.offset(p.x, p.y) == p.offset);
+    struct Config { Isa isa; uint32_t value; };
+    const Config configs[] = {{Isa::kGfx103, 0}, {Isa::kGfx103, 1}, {Isa::kGfx103, 2}, {Isa::kGfx103, 0x101},
+                              {Isa::kGfx103, 0x102}, {Isa::kGfx103, 0x103}, {Isa::kGfx103, 0x202}, {Isa::kGfx103, 0x203},
+                              {Isa::kGfx103, 0x204}, {Isa::kGfx103, 0x303}, {Isa::kGfx103, 0x304},
+                              {Isa::kGfx11, 0}, {Isa::kGfx11, 0x202}, {Isa::kGfx11, 0x303}, {Isa::kGfx11, 0x404}, {Isa::kGfx11, 0x505}};
+    for (const auto& config : configs) {
+        assert(z.init(config.isa, config.value, 257, 129));
         bool touched[6 * 128 * 128]{};
         for (uint32_t y = 0; y < 256; ++y) {
             for (uint32_t x = 0; x < 384; ++x) {
@@ -35,6 +47,8 @@ void tiling() {
         }
     }
 }
+
+constexpr uint32_t kRegEnd = 0x31200;
 
 void decode(const DrawState& s, uint32_t* reg) {
     uint32_t words[kDrawMaxDw]{};
@@ -57,7 +71,7 @@ void decode(const DrawState& s, uint32_t* reg) {
             assert(words[i] == s.vertices && words[i + 1] == 2);
             saw_draw = true;
         } else if (op == 0x2f) {
-            assert(size == 1 && words[i] == 1);
+            assert(size == 1 && words[i] == s.instances);
         } else {
             assert(op == 0x69 || op == 0x76 || op == 0x79 || op == 0x7a);
             const uint32_t base = op == 0x69 ? 0x28000 : op == 0x76 ? 0xb000 : 0x30000;
@@ -70,12 +84,12 @@ void decode(const DrawState& s, uint32_t* reg) {
             } else {
                 assert(!(words[i] >> 28));
             }
-            assert(first + size - 1 <= 1024);
+            assert(base + (first + size - 1) * 4 < kRegEnd);
             for (unsigned j = 1; j < size; ++j) reg[base / 4 + first + j - 1] = words[i + j];
         }
         i += size;
     }
-    assert(saw_draw && !reg[0x30928 / 4] && !reg[0x3092c / 4]);
+    assert(saw_draw && reg[0x30928 / 4] == static_cast<uint32_t>(s.base_vertex) && reg[0x3092c / 4] == s.restart);
     words[n - 1] = 0xfeedface;
     assert(!emit_draw(words, n - 1, s) && words[n - 1] == 0xfeedface);
 }
@@ -94,7 +108,7 @@ void packets() {
     s.depth_func = abi::PipeCompare::kGreaterEqual;
     s.ps_user_count = 12;
     s.ps_user[11] = 0x12345678;
-    uint32_t reg[0x31000 / 4]{};
+    uint32_t reg[kRegEnd / 4]{};
     decode(s, reg);
     assert(reg[0x30908 / 4] == 4);
     assert(reg[0x28818 / 4] == 0x300); // XY and Z in window space, W supplied as 1/w
@@ -232,10 +246,136 @@ void packets() {
     bad.vp_near = __builtin_nanf("");
     assert(!emit_draw(words, kDrawMaxDw, bad));
 }
+// GFX11 NGG passthrough with the attribute ring and the changed CB/DB fields.
+void packets11() {
+    DrawState s{.isa = Isa::kGfx11};
+    s.width = s.x1 = 64;
+    s.height = s.y1 = 64;
+    s.pitch = 256;
+    s.vs = 0x111234000000;
+    s.ps = 0x111234000200;
+    s.color = 0x111234001000;
+    s.depth = 0x111235000000;
+    s.attr_ring = 0x111240000000;
+    s.vertices = 3;
+    s.depth_write = true;
+    for (uint32_t i = 0; i < 4; ++i) s.vs_user[i] = 0x100 + i;
+    uint32_t reg[kRegEnd / 4]{};
+    decode(s, reg);
+    auto r = [&](uint32_t a) { return reg[a / 4]; };
+    assert(r(0x28b54) == ((1u << 13) | (2u << 15) | (1u << 22) | (1u << 25) | (1u << 26)));
+    assert(r(0xb320) == 0x12340000 && r(0xb324) == 0x11);
+    assert((r(0xb228) & 63) == 1 && !(r(0xb228) >> 29) && (r(0xb228) & (3u << 25)) == 3u << 25);
+    assert(r(0xb22c) == 16 && r(0xb204) == 1 && r(0xb21c) == 0x3fffff);
+    for (uint32_t i = 0; i < 4; ++i) assert(r(0xb230 + 4 * i) == 0x100 + i);
+    assert(r(0xb240) == 0x40000000 && r(0xb244) == 0xc0101112 && r(0xb248) == ~0u && r(0xb24c) == 0x43ffac);
+    assert(r(0x31110) == 0x12355123 && r(0x31114) == 0x1544d);
+    assert(r(0x31118) == 0x11124000 && r(0x3111c) == 0x20015);
+    assert(r(0x3096c) == (128u | (128u << 9) | (252u << 21)) && r(0x30998) == 2);
+    assert(r(0x28708) == 1 && r(0x287fc) == 128 && r(0x28b4c) == 1 && r(0x28838) == 30u << 2);
+    assert(r(0x286c4) == 0 && r(0x286d8) == 0x8001 && r(0xb01c) == 0x7fffff);
+    assert(r(0x28c70) == (10u | (1u << 11) | (1u << 15) | (1u << 17)) && r(0x28ee0) == 1u << 24);
+    assert(r(0x28040) == ((24u << 4) | 3u | (1u << 20)));
+    assert(r(0x28c48) == (16u | (1023u << 16)) && r(0x28c50) == 16);
+    // Registers without a GFX11 counterpart, and the legacy VS.
+    static constexpr uint32_t kGone[] = {0x28038u, 0x2803cu, 0x28c58u, 0xb104u, 0xb118u, 0xb11cu, 0xb120u, 0xb124u, 0xb128u, 0xb12cu, 0xb130u, 0xb1c0u};
+    for (uint32_t a : kGone)
+        assert(!r(a));
+
+    uint32_t words[kDrawMaxDw]{};
+    auto bad = s;
+    bad.attr_ring = 0;
+    assert(!emit_draw(words, kDrawMaxDw, bad));
+    bad.attr_ring = s.attr_ring + 0x8000;
+    assert(!emit_draw(words, kDrawMaxDw, bad));
+    bad.attr_ring = (1ull << 48) - 0x10000;
+    assert(!emit_draw(words, kDrawMaxDw, bad));
+    bad = s;
+    bad.vs_user_count = 5;
+    assert(!emit_draw(words, kDrawMaxDw, bad));
+    bad = s;
+    bad.vs_vgprs = 5;
+    assert(!emit_draw(words, kDrawMaxDw, bad));
+    bad = s;
+    bad.isa = Isa::kGfx101;
+    assert(!emit_draw(words, kDrawMaxDw, bad));
+}
+// Compiled pixel shader interface, MRT formats, blending and draw parameters.
+void general(Isa isa) {
+    DrawState s{.isa = isa};
+    s.width = s.x1 = 100;
+    s.height = s.y1 = 50;
+    s.vs = 0x111234000000;
+    s.ps = 0x111234000200;
+    s.attr_ring = 0x111240000000;
+    s.vertices = 6;
+    s.ntargets = 3;
+    s.targets[0] = {.mc = 0x111234010000, .pitch = 512, .blend = 0x40050504, .format = 16, .number = 0,
+                    .swap = 1, .bytes = 2, .mask = 7};
+    s.targets[2] = {.mc = 0x111234020000, .pitch = 1792, .blend = 0, .format = 14, .number = 7,
+                    .swap = 0, .bytes = 16, .mask = 15};
+    s.blend_color[1] = 0.5f;
+    s.rop3 = 0x66;
+    s.ps_general = true;
+    s.ps_vgprs = 41;
+    s.ps_input_ena = 0x302;
+    s.col_format = 0x904;
+    s.z_format = 1;
+    s.db_shader = 0x41;
+    s.shader_mask = 0xf0f;
+    s.vs_params = s.ps_params = 2;
+    s.ps_input_cntl[0] = 0;
+    s.ps_input_cntl[1] = 0x20 | (1u << 8);
+    s.base_vertex = -3;
+    s.instances = 4;
+    s.restart = true;
+    s.restart_index = 0xffff;
+    s.index_mc = 0x111234003000;
+    s.index_bytes = 2;
+    uint32_t reg[kRegEnd / 4]{};
+    decode(s, reg);
+    auto r = [&](uint32_t a) { return reg[a / 4]; };
+    const uint32_t fmt = isa == Isa::kGfx11 ? 0 : 2;
+    assert(r(0x28c60) == 0x12340100 && r(0x28c70) == ((16u << fmt) | (1u << 11) | (1u << 15) | (1u << 17)));
+    assert(r(0x28ec0) == ((255u << 14) | 49u) && r(0x28780) == 0x40050504);
+    assert(r(0x28c60 + 0x78) == 0x12340200 && r(0x28e48) == 0x11);
+    assert(r(0x28c70 + 0x78) == ((14u << fmt) | (7u << 8) | (1u << 17) | (1u << 18)));
+    assert(r(0x28ec8) == ((111u << 14) | 49u) && !r(0x28c70 + 0x3c) && !r(0x28c70 + 0x3c * 7));
+    assert(r(0x28238) == 0xf07 && r(0x2823c) == 0xf0f && r(0x28418) == 0x3f000000);
+    assert(r(0x28808) == ((0x66u << 16) | (1u << 4) | 1u));
+    assert((r(0xb028) & 63) == 5 && r(0x286cc) == 0x302 && r(0x286d0) == 0x302);
+    assert(r(0x28714) == 0x904 && r(0x28710) == 1 && r(0x2880c) == (0x41u | (1u << 4) | (1u << 11) | (1u << 15)));
+    assert(r(0x286c4) == 2 && r(0x28644) == 0 && r(0x28648) == 0x120 && r(0x286d8) == 0x8002);
+    assert(r(0x2840c) == 0xffff);
+    if (isa == Isa::kGfx11) assert(r(0xb244) == (0x1112u | (32u << 16) | (3u << 30)));
+
+    uint32_t words[kDrawMaxDw]{};
+    auto bad = s;
+    bad.targets[2].pitch = 1600 + 256;
+    assert(!emit_draw(words, kDrawMaxDw, bad));
+    bad = s;
+    bad.targets[0].bytes = 3;
+    assert(!emit_draw(words, kDrawMaxDw, bad));
+    bad = s;
+    bad.targets[0].mc += 64;
+    assert(!emit_draw(words, kDrawMaxDw, bad));
+    bad = s;
+    bad.ntargets = 9;
+    assert(!emit_draw(words, kDrawMaxDw, bad));
+    bad = s;
+    bad.instances = 0;
+    assert(!emit_draw(words, kDrawMaxDw, bad));
+    bad = s;
+    bad.ps_params = 33;
+    assert(!emit_draw(words, kDrawMaxDw, bad));
+}
 } // namespace
 
 int main() {
     tiling();
     packets();
+    packets11();
+    general(Isa::kGfx103);
+    general(Isa::kGfx11);
     std::puts("RDNA draw tests passed");
 }

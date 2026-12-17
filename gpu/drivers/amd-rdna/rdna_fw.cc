@@ -1,10 +1,11 @@
-// AMD PSP 11 boot and GFX10 firmware loading.
+// AMD PSP 11 and 13 boot, GFX10 and GFX11 firmware loading.
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "drivers/amd-rdna/rdna_fw.h"
 #include "drivers/amd-rdna/rdna_device.h"
 #include "drivers/common/amd_fw.h"
 #include "abi/endian.h"
+#include "core/vec.h"
 
 namespace fb::rdna {
 namespace {
@@ -23,11 +24,14 @@ struct Bytes {
     }
 };
 
-enum Part { kSos, kSmc, kSdma, kCe, kPfp, kMe, kMec, kRlc, kParts };
-constexpr const char* kNames[kParts] = {"sos", "smc", "sdma", "ce", "pfp", "me", "mec", "rlc"};
+// The PSP loads IP images in AMD's AMDGPU_UCODE_ID order (amdgpu_ucode.h),
+// used here as the rank. Interleaved code and stack images of the RS64
+// command processors make the order independent of the file order.
+enum Part { kSos, kSmc, kSdma, kCe, kPfp, kMe, kMec, kRlc, kImu, kMes, kMesKiq, kParts };
+constexpr const char* kNames[kParts] = {"sos", "smc", "sdma", "ce", "pfp", "me", "mec", "rlc", "imu", "mes", "mes1"};
 
 struct Payload {
-    uint32_t type;
+    uint32_t rank, type;
     Bytes data;
     const char* name;
 };
@@ -35,12 +39,16 @@ struct Payload {
 struct Images {
     Payload boot[4]{};
     Bytes toc{}, smu{};
-    Payload ip[20]{};
-    uint32_t count = 0;
+    gpu::Vec<Payload> ip;
+    CpStarts starts;
 
-    bool add(uint32_t type, Bytes data, const char* name) {
-        if (!data.size || data.size > kMiB || count == sizeof(ip) / sizeof(ip[0])) return false;
-        ip[count++] = {type, data, name};
+    bool add(uint32_t rank, uint32_t type, Bytes data, const char* name) {
+        if (!data.size || data.size > kMiB) return false;
+        size_t at = ip.size();
+        while (at && ip[at - 1].rank > rank) --at;
+        if (!ip.push({})) return false;
+        for (size_t i = ip.size() - 1; i > at; --i) ip[i] = ip[i - 1];
+        ip[at] = {rank, type, data, name};
         return true;
     }
 
@@ -48,35 +56,75 @@ struct Images {
     // descriptors are relative to the start of the payload, not the file.
     bool sos(Bytes header, Bytes data) {
         if (header.word(2) != 0x30001 || header.size < 116u) return false;
-        boot[0] = {0x80000, data.slice(header.word(15), header.word(16)), "PSP key database"};
-        boot[1] = {0x10000000, data.slice(header.word(18), header.word(19)), "PSP SPL"};
-        boot[2] = {0x10000, data.slice(0, header.word(9)), "PSP system driver"};
-        boot[3] = {0x20000, data.slice(header.word(9), header.word(10)), "PSP secure OS"};
+        boot[0] = {0, 0x80000, data.slice(header.word(15), header.word(16)), "PSP key database"};
+        boot[1] = {0, 0x10000000, data.slice(header.word(18), header.word(19)), "PSP SPL"};
+        boot[2] = {0, 0x10000, data.slice(0, header.word(9)), "PSP system driver"};
+        boot[3] = {0, 0x20000, data.slice(header.word(9), header.word(10)), "PSP secure OS"};
         toc = data.slice(header.word(12), header.word(13));
         for (const auto& image : boot) if (!image.data.size) return false;
         return toc.size != 0;
     }
 
-    // RLC v2 auxiliary arrays have absolute file offsets. The load order is
-    // significant: G is the last image, immediately before AUTOLOAD_RLC.
+    // PSP v2.x: 16-byte descriptors (type, version, offset, size) follow the
+    // header and count. psp_v13_0.c hands the key database to the SPL step.
+    bool sos2(Bytes file, Bytes data) {
+        const uint32_t minor = file.word(2) >> 16, first = minor ? 10 : 9;
+        if ((file.word(2) & 0xffffu) != 2 || minor > 1 || file.size < first * 4) return false;
+        const uint32_t count = file.word(8);
+        if (count > (file.size / 4 - first) / 4 || data.ptr < file.ptr + 4 * (first + 4 * count)) return false;
+        Bytes parts[6]{};
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t type = file.word(first + 4 * i);
+            const Bytes part = data.slice(file.word(first + 4 * i + 2), file.word(first + 4 * i + 3));
+            if (type >= 1 && type <= 5) {
+                if (!part.size) return false;
+                parts[type] = part;
+            }
+        }
+        boot[0] = {0, 0x80000, parts[3], "PSP key database"};
+        boot[1] = {0, 0x10000000, parts[3], "PSP SPL"};
+        boot[2] = {0, 0x10000, parts[2], "PSP system driver"};
+        boot[3] = {0, 0x20000, parts[1], "PSP secure OS"};
+        toc = parts[4];
+        for (const auto& image : boot) if (!image.data.size) return false;
+        return parts[5].size && toc.size;
+    }
+
+    // RLC v2 auxiliary arrays have absolute file offsets. Navi 23 boots
+    // with the v2.3 RLCP and RLCV sections of its v2.4 header loaded.
     bool rlc(Bytes header, Bytes file, Bytes data) {
         const uint32_t minor = header.word(2) >> 16;
         if ((header.word(2) & 0xffffu) != 2 || minor < 2 || minor > 4) return false;
-        struct Entry { uint32_t minor, size_dw, type; const char* name; };
+        struct Entry { uint32_t minor, size_dw, rank, type; const char* name; };
         static constexpr Entry sections[] = {
-            {4, 51, 27, "global TAP"}, {4, 53, 28, "SE0 TAP"}, {4, 55, 29, "SE1 TAP"},
-            {4, 57, 65, "SE2 TAP"}, {4, 59, 66, "SE3 TAP"},
-            {1, 29, 22, "RLC CNTL"}, {1, 33, 20, "RLC GPM"}, {1, 37, 21, "RLC SRM"},
-            {2, 39, 26, "RLC IRAM"}, {2, 41, 48, "RLC DRAM"},
-            {3, 45, 25, "RLC P"}, {3, 49, 7, "RLC V"},
+            {4, 51, 36, 27, "global TAP"}, {4, 53, 37, 28, "SE0 TAP"}, {4, 55, 38, 29, "SE1 TAP"},
+            {4, 57, 39, 65, "SE2 TAP"}, {4, 59, 40, 66, "SE3 TAP"},
+            {1, 29, 41, 22, "RLC CNTL"}, {1, 33, 42, 20, "RLC GPM"}, {1, 37, 43, 21, "RLC SRM"},
+            {2, 39, 44, 26, "RLC IRAM"}, {2, 41, 45, 48, "RLC DRAM"},
+            {3, 45, 48, 25, "RLC P"}, {3, 49, 49, 7, "RLC V"},
         };
         for (const auto& s : sections) {
             if (minor < s.minor) continue;
             if (header.size < (s.size_dw + 2u) * 4u) return false;
             const uint32_t n = header.word(s.size_dw), offset = header.word(s.size_dw + 1);
-            if (n && (offset < header.size || !add(s.type, file.slice(offset, n), s.name))) return false;
+            if (n && (offset < header.size || !add(s.rank, s.type, file.slice(offset, n), s.name))) return false;
         }
-        return add(8, data, "RLC G");
+        return add(50, 8, data, "RLC G");
+    }
+
+    // RS64 CP v2.0: code at the array offset, one stack image per pipe.
+    bool rs64(Part part, Bytes header, Bytes file) {
+        if (header.size < 60u) return false;
+        const Bytes code = file.slice(header.word(6), header.word(9));
+        const Bytes stack = file.slice(header.word(12), header.word(11));
+        Rs64Start& start = part == kPfp ? starts.pfp : part == kMe ? starts.me : starts.mec;
+        start = {header.word(13), header.word(14)};
+        const uint32_t base = part == kPfp ? 0 : part == kMe ? 1 : 2;
+        const uint32_t pipes = part == kMec ? 4 : 2, stack_rank = 18 + 2 * base;
+        if (!add(15 + base, 87 + base, code, kNames[part])) return false;
+        for (uint32_t i = 0; i < pipes; ++i)
+            if (!add(stack_rank + i, 90 + 2 * base + i, stack, "CP stack")) return false;
+        return true;
     }
 
     bool parse(Part part, Bytes file) {
@@ -86,31 +134,46 @@ struct Images {
         if (header.size < 32u || !data.size || file.word(6) < header.size) return false;
         const uint32_t version = header.word(2);
         switch (part) {
-            case kSos: return sos(header, data);
+            case kSos: return version == 2 || version == 0x10002 ? sos2(file, data) : sos(header, data);
             case kSmc:
                 if ((version != 2u && version != 0x10002u) || header.size < 44u) return false;
                 smu = data;
                 return true;
-            case kSdma: return version == 1u && header.size >= 48u && add(9, data, "SDMA");
+            case kSdma:
+                if (version == 2u && header.size >= 56u)
+                    return add(9, 71, file.slice(file.word(6), header.word(9)), "SDMA TH0") &&
+                           add(10, 72, file.slice(header.word(12), header.word(13)), "SDMA TH1");
+                return version == 1u && header.size >= 48u && add(1, 9, data, "SDMA");
             case kRlc: return rlc(header, file, data);
+            case kImu:
+                return version == 1u && header.size >= 48u &&
+                       add(34, 68, file.slice(file.word(6), header.word(8)), "IMU I") &&
+                       add(35, 69, file.slice(file.word(6) + header.word(8), header.word(10)), "IMU D");
+            case kMes:
+            case kMesKiq: {
+                const uint32_t rank = part == kMes ? 30 : 32;
+                return version == 1u && header.size >= 72u &&
+                       add(rank, part == kMes ? 33 : 81, file.slice(header.word(10), header.word(9)), "MES") &&
+                       add(rank + 1, part == kMes ? 34 : 82, file.slice(header.word(13), header.word(12)), "MES data");
+            }
             default: break;
         }
+        if (version == 2u && part != kCe) return rs64(part, header, file);
         if (version != 1u || header.size < 44u) return false;
         // The PSP autoload path consumes only the MEC code. It handles the
         // jump table itself, and both MECs use the same firmware on Navi 23.
         if (part == kMec) {
             const uint32_t start = header.word(9), words = header.word(10);
             if (start > data.size / 4u || words != data.size / 4u - start) return false;
-            return add(4, data.slice(0, 4u * start), "MEC");
+            return add(26, 4, data.slice(0, 4u * start), "MEC");
         }
-        return add(part == kCe ? 3 : part == kPfp ? 2 : 1, data, kNames[part]);
+        return add(part == kCe ? 12 : part == kPfp ? 13 : 14, part == kCe ? 3 : part == kPfp ? 2 : 1, data, kNames[part]);
     }
 };
 
 // MP0 v11 C2PMSG registers. Bootloader addresses are in MiB, the ring
 // doorbell is in dwords and all addresses inside a frame are byte addresses.
-constexpr uint32_t kMsg = 0x16000 + 0x40;
-constexpr uint32_t kBoot = kMsg + 35, kControl = kMsg + 64, kWritePtr = kMsg + 67, kAlive = kMsg + 81;
+constexpr uint32_t kBoot = 35, kControl = 64, kWritePtr = 67, kAlive = 81;
 constexpr uint32_t kResponse = 0x80000000u;
 constexpr uint32_t kPage = 4096;
 constexpr uint32_t kStatus = 864u / 4;
@@ -139,7 +202,7 @@ struct Psp {
     }
 
     bool response(uint32_t reg) const {
-        return dev.wait(reg, kResponse, kResponse, 2000000) && !(dev.read(reg) & 0xffffu);
+        return dev.wait(dev.regs.psp + reg, kResponse, kResponse, 2000000) && !(dev.read(dev.regs.psp + reg) & 0xffffu);
     }
 
     bool start(const Images& fw, const char*& error) {
@@ -151,19 +214,19 @@ struct Psp {
         if (!staging || !queue) return false;
 
         error = "PSP already running";
-        if (dev.read(kAlive)) return false; // No reset or takeover of an existing ring.
+        if (dev.read(dev.regs.psp + kAlive)) return false; // No reset or takeover of an existing ring.
         error = "PSP bootloader";
         if (!response(kBoot)) return false;
         for (const auto& image : fw.boot) {
             error = image.name;
             upload(image.data);
-            dev.write(kMsg + 36, static_cast<uint32_t>((dev.mc + staging) >> 20));
-            dev.write(kBoot, image.type);
+            dev.write(dev.regs.psp + 36, static_cast<uint32_t>((dev.mc + staging) >> 20));
+            dev.write(dev.regs.psp + kBoot, image.type);
             if (image.type == 0x20000) {
                 // Give the secure OS time to take over the mailbox.
                 dev.delay(20000);
-                for (unsigned i = 0; i < 2000 && !dev.read(kAlive); ++i) dev.delay(1000);
-                const uint32_t alive = dev.read(kAlive);
+                for (unsigned i = 0; i < 2000 && !dev.read(dev.regs.psp + kAlive); ++i) dev.delay(1000);
+                const uint32_t alive = dev.read(dev.regs.psp + kAlive);
                 if (!alive || alive == UINT32_MAX) return false;
             } else if (!response(kBoot)) return false;
         }
@@ -173,10 +236,10 @@ struct Psp {
         for (uint32_t i = 0; i < 3 * kPage / 4u; ++i) memory(queue)[i] = 0;
         dev.flush();
         const uint64_t mc = dev.mc + queue;
-        dev.write(kMsg + 69, static_cast<uint32_t>(mc));
-        dev.write(kMsg + 70, static_cast<uint32_t>(mc >> 32));
-        dev.write(kMsg + 71, kPage);
-        dev.write(kControl, 0x20000);
+        dev.write(dev.regs.psp + 69, static_cast<uint32_t>(mc));
+        dev.write(dev.regs.psp + 70, static_cast<uint32_t>(mc >> 32));
+        dev.write(dev.regs.psp + 71, kPage);
+        dev.write(dev.regs.psp + kControl, 0x20000);
         dev.delay(20000);
         return response(kControl);
     }
@@ -184,7 +247,7 @@ struct Psp {
     // One outstanding GPCOM command. The ring, command/response buffer and
     // fence each occupy their own page. No buffer is reused before its fence.
     bool submit(uint32_t op, uint64_t mc = 0, uint32_t size = 0, uint32_t flags = 0, uint64_t pa = 0) {
-        const uint32_t wptr = dev.read(kWritePtr);
+        const uint32_t wptr = dev.read(dev.regs.psp + kWritePtr);
         if (wptr >= kPage / 4u || (wptr & 15u)) return false;
         auto* frame = memory(queue) + wptr;
         auto* cmd = memory(queue + kPage);
@@ -199,7 +262,7 @@ struct Psp {
         address(frame + 3, dev.mc + queue + 2 * kPage);
         frame[5] = abi::cpu_to_le32(++seq);
         dev.flush();
-        dev.write(kWritePtr, (wptr + 16u) % (kPage / 4u));
+        dev.write(dev.regs.psp + kWritePtr, (wptr + 16u) % (kPage / 4u));
         for (unsigned i = 0; i < 2000; ++i) {
             dev.invalidate();
             if (abi::le32_to_cpu(*fence) == seq) {
@@ -228,7 +291,7 @@ struct Psp {
         const uint32_t tmr = dev.alloc(tmr_size, kMiB);
         if (!tmr || !submit(5, dev.mc + tmr, tmr_size, 2, dev.physical + tmr)) return false;
 
-        for (uint32_t i = 0; i < fw.count; ++i) {
+        for (size_t i = 0; i < fw.ip.size(); ++i) {
             const auto& image = fw.ip[i];
             error = image.name;
             upload(image.data);
@@ -246,14 +309,59 @@ struct Files {
     ~Files() { for (auto* file : raw) if (file) usr::free(file); }
 };
 
+// "<chip>_<part>.bin" for each component. Empty chips are not loaded.
+struct FileName {
+    char chip[24]{}, part[16]{};
+    const char* fallback = nullptr;
+};
+
+void version_name(char* out, const char* ip, uint32_t version) {
+    size_t p = usr::append_str(out, 0, ip);
+    p = usr::append_uint(out, p, version >> 16);
+    out[p++] = '_';
+    p = usr::append_uint(out, p, (version >> 8) & 0xffu);
+    out[p++] = '_';
+    p = usr::append_uint(out, p, version & 0xffu);
+    out[p] = '\0';
+}
+
+void copy_name(char* out, const char* in) { out[usr::append_str(out, 0, in)] = '\0'; }
+
+bool file_names(const Device& dev, const char* prefix, FileName (&names)[kParts]) {
+    if (dev.isa != Isa::kGfx11) {
+        if (!prefix || usr::cstr_len(prefix) >= sizeof(names[0].chip)) return false;
+        for (unsigned i = 0; i <= kRlc; ++i) {
+            copy_name(names[i].chip, prefix);
+            copy_name(names[i].part, kNames[i]);
+        }
+        return true;
+    }
+    const uint32_t gc = dev.ip.version(kHwGc), mp0 = dev.ip.version(kHwMp0);
+    const uint32_t mp1 = dev.ip.version(kHwMp1), sdma = dev.ip.version(kHwSdma0);
+    if (!gc || !mp0 || !mp1 || !sdma) return false;
+    version_name(names[kSos].chip, "psp_", mp0);
+    copy_name(names[kSos].part, "sos");
+    copy_name(names[kSmc].chip, "smu");
+    version_name(names[kSmc].part, "", mp1);
+    copy_name(names[kSdma].chip, "sdma");
+    version_name(names[kSdma].part, "", sdma);
+    static constexpr Part gc_parts[] = {kPfp, kMe, kMec, kRlc, kImu, kMes, kMesKiq};
+    for (Part part : gc_parts) {
+        version_name(names[part].chip, "gc_", gc);
+        copy_name(names[part].part, part == kMes ? "mes_2" : kNames[part]);
+    }
+    names[kMes].fallback = "mes";
+    return true;
+}
+
 } // namespace
 
 bool firmware_resident(Device& dev) {
-    const uint32_t alive = dev.read(kAlive);
-    if (!alive || alive == UINT32_MAX || dev.read(kControl) != 0x80020000u || dev.read(kMsg + 71) != kPage)
+    const uint32_t alive = dev.read(dev.regs.psp + kAlive);
+    if (!alive || alive == UINT32_MAX || dev.read(dev.regs.psp + kControl) != 0x80020000u || dev.read(dev.regs.psp + 71) != kPage)
         return false;
-    const uint64_t base = dev.read(kMsg + 69) | (uint64_t{dev.read(kMsg + 70)} << 32);
-    const uint32_t wptr = dev.read(kWritePtr);
+    const uint64_t base = dev.read(dev.regs.psp + 69) | (uint64_t{dev.read(dev.regs.psp + 70)} << 32);
+    const uint32_t wptr = dev.read(dev.regs.psp + kWritePtr);
     if (dev.bytes < kMiB + 3 * kPage || base != dev.mc + ((dev.bytes - kMiB) & ~(kMiB - 1)) - 3 * kPage ||
         wptr < 4 * 16 || wptr >= kPage / 4 || (wptr & 15)) return false;
     dev.invalidate();
@@ -269,18 +377,23 @@ bool firmware_resident(Device& dev) {
            abi::le32_to_cpu(cmd[2]) == 0x21 && cmd[kStatus] == 0;
 }
 
-bool load_firmware(Device& dev, const char* prefix, const char*& error) {
+namespace {
+bool firmware(Device& dev, const char* prefix, CpStarts& starts, const char*& error, bool submit) {
     error = "PSP device";
-    if (!prefix || !dev.ring || !dev.mmio || !dev.vram || dev.isa != Isa::kGfx103) return false;
+    if (!dev.ring || !dev.mmio || !dev.vram || dev.isa == Isa::kGfx101) return false;
+    FileName names[kParts];
+    if (!file_names(dev, prefix, names)) return false;
     // Validate the complete set before touching the boot mailbox. PSP firmware
     // authentication is performed by the hardware at each subsequent step.
     Files files;
     Images images;
     amd::FirmwareReader reader(*dev.ring);
     for (unsigned i = 0; i < kParts; ++i) {
+        if (!names[i].chip[0]) continue;
         error = kNames[i];
         size_t size = 0;
-        if (!reader.load(prefix, error, &files.raw[i], &size)) {
+        if (!reader.load(names[i].chip, names[i].part, &files.raw[i], &size) &&
+            (!names[i].fallback || !reader.load(names[i].chip, names[i].fallback, &files.raw[i], &size))) {
             error = "missing firmware";
             return false;
         }
@@ -289,7 +402,18 @@ bool load_firmware(Device& dev, const char* prefix, const char*& error) {
             return false;
         }
     }
-    return Psp{dev}.load(images, error);
+    starts = images.starts;
+    error = nullptr;
+    return !submit || Psp{dev}.load(images, error);
+}
+} // namespace
+
+bool load_firmware(Device& dev, const char* prefix, CpStarts& starts, const char*& error) {
+    return firmware(dev, prefix, starts, error, true);
+}
+
+bool read_firmware(Device& dev, const char* prefix, CpStarts& starts, const char*& error) {
+    return firmware(dev, prefix, starts, error, false);
 }
 
 } // namespace fb::rdna

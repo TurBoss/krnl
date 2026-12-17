@@ -22,6 +22,9 @@ bool depth_clear_tiles(Device& d, const gpu::pipe::Surface& zs, uint32_t bits);
 bool depth_acquire(Device& d, const gpu::pipe::Surface& zs, const DepthLayout& layout);
 bool depth_resolve(Device& d);
 void depth_discard(Device& d);
+bool depth_overlaps(const Device& d, uintptr_t start, uint64_t size);
+// Host access never fails: a lost writeback discards the cached tiles.
+bool depth_resolve_host(Device& d, uintptr_t start, uint64_t size);
 
 namespace depth {
 

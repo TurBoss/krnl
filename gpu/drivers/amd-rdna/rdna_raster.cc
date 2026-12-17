@@ -24,7 +24,7 @@ static_assert(sizeof(Vertex) == 32);
 // at 256-byte boundaries, depth tiles at 64 KiB boundaries.
 struct Frame {
     Device& d;
-    DrawState state{};
+    DrawState state{.isa = d.isa, .attr_ring = d.attr_ring ? d.mc + d.attr_ring : 0};
     uint32_t used = 0;
     bool direct_vb = false, direct_ib = false;
     uint8_t* alloc(uint64_t size, uint64_t& address, uint32_t alignment = 256) {
@@ -46,7 +46,7 @@ struct Frame {
     bool vertices(const Vertex* data, uint32_t count) {
         uint64_t mc;
         auto* dst = alloc(uint64_t{count} * sizeof(Vertex), mc);
-        if (!dst || !vertex_descriptor(mc, count, state.vs_user)) return false;
+        if (!dst || !vertex_descriptor(d.isa, mc, count, state.vs_user)) return false;
         state.vertices = count;
         for (uint32_t i = 0; i < count; ++i) {
             const auto& v = data[i];
@@ -162,7 +162,7 @@ struct Depth {
 
     bool bind(Frame& f, const P::DepthStencil& ds) {
         auto& s = f.state;
-        if (!layout.init(f.d.read(0x263e), s.width, s.height)) return false;
+        if (!layout.init(f.d.isa, f.d.read(f.d.regs.gb_addr_config), s.width, s.height)) return false;
         tiled = f.alloc(layout.bytes, s.depth, 65536);
         if (!tiled || !words.resize(layout.bytes / 4) || !columns.resize(s.width)) return false;
         for (uint32_t x = 0; x < s.width; ++x) columns[x] = layout.offset(x, 0);
@@ -314,7 +314,7 @@ bool native_vertices(Frame& f, const P::State& st, const P::Draw& draw, uint32_t
             if (!dst) return false;
             __builtin_memcpy(dst, c.cpu, c.bytes);
         }
-        raw_buffer(cb + 16 * u.binding, address, c.bytes);
+        raw_buffer(f.d.isa, cb + 16 * u.binding, address, c.bytes);
     }
     bool staged = false;
     for (const auto& io : st.vs_ir->inputs) {
@@ -341,12 +341,12 @@ bool native_vertices(Frame& f, const P::State& st, const P::Draw& draw, uint32_t
                 if (!dst) return false;
                 __builtin_memcpy(dst, src, span);
             }
-            raw_buffer(desc, mc, static_cast<uint32_t>(span));
+            raw_buffer(f.d.isa, desc, mc, static_cast<uint32_t>(span));
         } else {
             auto* dst = f.alloc(16, mc);
             if (!dst) return false;
             for (uint32_t j = 0; j < 4; ++j) abi::wr_le32(dst + 4*j, st.attrib_value[io.index][j]);
-            raw_buffer(desc, mc, 16);
+            raw_buffer(f.d.isa, desc, mc, 16);
         }
         desc += 16;
     }
@@ -396,7 +396,7 @@ Result direct_draw(Frame& f, const P::State& st, const gpu::sw::RasterBatch& bat
     s.x1 = s.x0 + batch.clip.w, s.y1 = s.y0 + batch.clip.h;
     DepthLayout layout;
     if (z) {
-        if (!layout.init(d.read(0x263e), c.width, c.height) || !f.alloc(layout.bytes, s.depth, 65536))
+        if (!layout.init(d.isa, d.read(d.regs.gb_addr_config), c.width, c.height) || !f.alloc(layout.bytes, s.depth, 65536))
             return Result::kDeclined;
         s.depth_func = st.ds.depth_func;
         s.depth_write = st.ds.depth_write;
@@ -492,7 +492,7 @@ bool triangle_test(Device& d) {
     f.state.width = f.state.height = f.state.x1 = f.state.y1 = 64;
     f.state.pitch = 256;
     DepthLayout layout;
-    if (!layout.init(d.read(0x263e), 64, 64)) return false;
+    if (!layout.init(d.isa, d.read(d.regs.gb_addr_config), 64, 64)) return false;
     auto* depth = f.alloc(layout.bytes, f.state.depth, 65536);
     if (!depth) return false;
     for (uint32_t i = 0; i < layout.bytes; i += 4) abi::wr_le32(depth + i, 0x3f800000);
@@ -510,12 +510,6 @@ bool triangle_test(Device& d) {
 }
 } // namespace
 
-static bool overlaps_depth(const Device& d, uintptr_t start, uint64_t size) {
-    const auto& z = d.cached_z.mem;
-    if (!size || !d.cached_z.valid()) return false;
-    return start <= z.vram ? z.vram - start < size : start - z.vram < z.size;
-}
-
 void attach_raster(Device& d) {
     if (!gfx_ring_init(d, d.gfx)) {
         d.graphics_info = "ring_failed";
@@ -527,19 +521,27 @@ void attach_raster(Device& d) {
         if (d.render) { d.render_bytes = size; break; }
     }
     if (!d.render) return;
+    if (d.isa == Isa::kGfx11) {
+        const uint32_t se = d.ip.gc.se;
+        if (!se || se > 8 || !(d.attr_ring = d.alloc(kAttrRingPerSe * se, 65536))) return;
+    }
     d.graphics_info = "shaders";
     if (!compile_graphics(d.isa, false, d.solid) || !compile_graphics(d.isa, true, d.flat) ||
         !compile_sample_graphics(d.isa, d.texture)) return;
     d.graphics_info = "triangle";
     if (!triangle_test(d)) return;
+    // The GFX11 pipe_draw backend replaces this GFX10.3 raster path.
+    if (d.isa == Isa::kGfx11) {
+        d.graphics_info = "triangle_ok";
+        return;
+    }
     d.graphics_info = "raster";
     d.base.pipe_resolve_host = [](FbDev* self, uintptr_t ptr, uint64_t size) {
-        auto& dev = *reinterpret_cast<Device*>(self);
-        return !overlaps_depth(dev, ptr, size) || depth_resolve(dev);
+        return depth_resolve_host(*reinterpret_cast<Device*>(self), ptr, size);
     };
     d.base.hw_vram_free = [](FbDev* self, uint64_t offset, uint64_t size) {
         auto& dev = *reinterpret_cast<Device*>(self);
-        if (overlaps_depth(dev, reinterpret_cast<uintptr_t>(self->pixels) + offset, size)) depth_discard(dev);
+        if (depth_overlaps(dev, reinterpret_cast<uintptr_t>(self->pixels) + offset, size)) depth_discard(dev);
     };
     d.base.pipe_raster = raster;
     d.base.pipe_raster_clear = clear;

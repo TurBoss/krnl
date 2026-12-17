@@ -19,7 +19,8 @@ constexpr uint32_t temp(uint32_t reg, uint32_t lane) { return FirstTemp + reg * 
 
 // s11 is scratch, s12..15 hold the V#, s16 saves EXEC around single instructions.
 // Each control construct has a reconvergence mask, loops also have an iteration mask.
-constexpr uint32_t Save = 16;
+// Pixel shaders keep image and sampler descriptors from s88 on.
+constexpr uint32_t Save = 16, StackTop = 88;
 struct Block {
     bool loop;
     size_t start;
@@ -30,11 +31,14 @@ struct Compiler : Encoder {
     const S::Module& ir;
     gpu::Vec<Block> stack;
     uint32_t uniform_binding = S::kNoRel;
+    FragmentIo* io = nullptr;
+    uint32_t live = 0;
 
     Compiler(Isa isa, const S::Module& m, gpu::Vec<uint32_t>& out) : Encoder{isa, out}, ir(m) {}
 
     uint32_t vs_input(uint32_t i) const { return temp(ir.temps + i, 0); }
     uint32_t vs_output(uint32_t i) const { return vs_input(static_cast<uint32_t>(ir.inputs.size()) + i); }
+    uint32_t tex_ops() const { return vs_output(static_cast<uint32_t>(ir.outputs.size())); }
 
     // One raw attribute descriptor for each declared input. The caller
     // validates the index and vertex buffer extents. Expand absent
@@ -71,18 +75,22 @@ struct Compiler : Encoder {
             }
             constexpr uint32_t ops[] = {12, 13, 15, 14}; // BUFFER_LOAD_DWORD, X2, X3, X4
             const uint32_t dst = vs_input(i);
-            word(0xe000d000u | ops[count - 1] << 18); // OFFEN, GLC, DLC
-            word(0x80030000u | dst << 8 | Addr); // s[12:15], SOFFSET = 0
-            word(0xbf8c3f70u); // S_WAITCNT VM_CNT(0)
+            if (gfx11()) word(0xe0006000u | (19u + count) << 18); // BUFFER_LOAD_B32..B128 OFFEN, GLC, DLC
+            else word(0xe000d000u | ops[count - 1] << 18);
+            word((gfx11() ? 0x80430000u : 0x80030000u) | dst << 8 | Addr); // s[12:15], SOFFSET = 0
+            wait_vm();
             for (uint32_t c = count; c < 4; ++c) imm(dst + c, c == 3 ? 0x3f800000 : 0);
         }
         return ok;
     }
 
-    bool vertex(const gpu::pipe::State& st, uint32_t pos, uint32_t param) {
+    // Exports the outputs listed in params as PARAM0.., kUnlinked as filler.
+    static constexpr uint8_t kUnlinked = 0xff;
+    bool vertex(const gpu::pipe::State& st, uint32_t pos, const uint8_t* params, uint32_t count) {
         // Unlike a compute return, every VS return must reach the exports
         // with its accumulated outputs. Preserve the original live lanes.
-        smov(4, kExec);
+        if (gfx11()) ngg_begin();
+        else smov(4, kExec);
         if (!fetch_inputs(st)) return false;
         // The supported VS has no storage accesses after vertex fetch.
         // Keep a single uniform V# live across control flow and loops.
@@ -93,11 +101,51 @@ struct Compiler : Encoder {
         }
         for (uint32_t r = vs_output(0); r < vs_output(ir.outputs.size()); ++r) imm(r, 0);
         if (!run()) return false;
+        // Unlinked slots repeat the position, the PS reads DEFAULT_VAL there.
+        uint32_t regs[32];
+        const uint32_t filler = vs_output(pos);
+        if (count > 32) return false;
+        for (uint32_t n = 0; n < count; ++n) regs[n] = params[n] == kUnlinked ? filler : vs_output(params[n]);
+        if (gfx11()) {
+            ngg_end(vs_output(pos), regs, count, T);
+            return ok;
+        }
         smov(kExec, 4);
         export4(12, vs_output(pos)); // POS0
-        export4(32, vs_output(param)); // PARAM0
+        for (uint32_t n = 0; n < count; ++n) export4(32 + n, regs[n]);
+        if (!count) export4(32, filler); // VS_EXPORT_COUNT covers at least one parameter
         end();
         return ok;
+    }
+
+    // Helper lanes run in whole quads. Discarded lanes leave the live mask and
+    // every reconvergence mask, returned lanes only the latter.
+    bool fragment(bool wqm) {
+        // GFX11 parameter loads also need whole quads.
+        smov(live, kExec);
+        if (wqm || gfx11()) word(gfx11() ? 0xbefe1c7eu : 0xbefe097eu); // S_WQM_B32 EXEC
+        if (!io->inputs(*this, ir, vs_input(0))) return false;
+        if (ir.cbufs.size() == 1) {
+            uniform_binding = ir.cbufs[0].binding;
+            if (uniform_binding >= gpu::pipe::kMaxCbufs) return false;
+            descriptor(true, uniform_binding);
+        }
+        for (uint32_t r = vs_output(0); r < tex_ops(); ++r) imm(r, 0);
+        if (!run()) return false;
+        smov(kExec, live);
+        if (!io->exports(*this, ir, vs_output(0))) return false;
+        end();
+        return ok;
+    }
+
+    // DPP16 quad permutation of src0, fetching inactive lanes.
+    void dpp(uint32_t op_word, uint32_t src, uint32_t perm) {
+        word(op_word | 0xfau);
+        word(src | perm << 8 | 1u << 18 | 0xffu << 24);
+    }
+    void derivative(bool y, uint32_t dst) {
+        dpp(0x7e000000u | T << 17 | Mov << 9, A, y ? 0x44 : 0xa0); // lanes 0,1,0,1 or 0,0,2,2
+        dpp(Sub << 25 | dst << 17 | T << 9, A, y ? 0xee : 0xf5); // lanes 2,3,2,3 or 1,1,3,3
     }
 
     void local_index(uint32_t dst) {
@@ -110,7 +158,7 @@ struct Compiler : Encoder {
     }
 
     void prologue() {
-        if (gfx11()) { // 10 bits per dimension, unpack before overwriting X
+        if (gfx11() && ir.stage == S::Stage::kCompute) { // 10 bits per dimension, unpack before overwriting X
             for (uint32_t c = 2; c; --c) {
                 v2(UShr, c, kZero + 10 * c, 0);
                 v2_imm(And, c, 1023, c);
@@ -210,7 +258,7 @@ struct Compiler : Encoder {
         const uint32_t c = S::swz_comp(s.swizzle, lane);
         switch (s.file) {
         case S::File::kInput:
-            if (ir.stage == S::Stage::kVertex) copy(dst, vs_input(s.index) + c);
+            if (ir.stage == S::Stage::kVertex || ir.stage == S::Stage::kFragment) copy(dst, vs_input(s.index) + c);
             else input(dst, ir.inputs[s.index].sem, c);
             break;
         case S::File::kOutput: copy(dst, vs_output(s.index) + c); break;
@@ -269,7 +317,8 @@ struct Compiler : Encoder {
         const Op op = i.op;
         if (op == Op::kIf || op == Op::kLoop) {
             const uint32_t saved = stack.empty() ? Save + 1 : stack.back().saved + (stack.back().loop ? 2 : 1);
-            if (saved + (op == Op::kLoop ? 1u : 0u) >= kVcc) {
+            // The GFX11 VS keeps its attribute ring descriptor above StackTop.
+            if (saved + (op == Op::kLoop ? 1u : 0u) >= StackTop) {
                 ok = false;
                 return;
             }
@@ -304,6 +353,20 @@ struct Compiler : Encoder {
                 and_not(b.saved, b.saved, kExec);
             }
             smov(kExec, kZero);
+        } else if (op == Op::kKill && io) {
+            if (i.src[0].file == S::File::kNone) smov(11, kExec);
+            else {
+                src(A, i.src[0], 0);
+                cmp(INe, kZero, A);
+                word(gfx11() ? 0x8b0b6a7eu : 0x870b6a7eu); // S_AND_B32 s11, exec_lo, vcc_lo
+            }
+            and_not(live, live, 11);
+            for (size_t n = stack.size(); n; --n) {
+                const Block& b = stack[n - 1];
+                if (b.loop) and_not(b.saved + 1, b.saved + 1, 11);
+                and_not(b.saved, b.saved, 11);
+            }
+            and_not(kExec, kExec, 11);
         } else if (op == Op::kBarrier) {
             // All loads and stores have already been waited on. Only the
             // execution barrier still needs a workgroup rendezvous.
@@ -469,6 +532,17 @@ struct Compiler : Encoder {
             cmp(INe, kZero, A);
             vote_any(dst);
             break;
+        case Op::kDdx:
+        case Op::kDdy:
+            if (!io) ok = false;
+            else derivative(op == Op::kDdy, dst);
+            break;
+        // Single-sample shading: centroid and sample positions are the pixel centre.
+        case Op::kInterpC:
+        case Op::kInterpS:
+            if (!io) ok = false;
+            else copy(dst, A);
+            break;
         default: ok = false; break;
         }
     }
@@ -500,6 +574,14 @@ struct Compiler : Encoder {
         }
     }
 
+    // Gather all four lanes of every operand, then let the backend address the image.
+    void texture(const S::Inst& i, const S::OpInfo& info) {
+        const bool mods = i.op != Op::kTxs;
+        for (uint8_t s = 0; s < info.srcs; ++s)
+            for (uint8_t c = 0; c < 4; ++c) src(tex_ops() + 4 * s + c, i.src[s], c, mods);
+        if (!io->texture(*this, i, tex_ops(), D)) ok = false;
+    }
+
     bool run() {
         prologue();
         for (const S::Inst& i : ir.code) {
@@ -509,7 +591,11 @@ struct Compiler : Encoder {
                 if (ir.stage != S::Stage::kCompute) return false;
                 memory(i);
             }
-            else if (info.cls == S::OpClass::kD || info.cls == S::OpClass::kTex) return false;
+            else if (info.cls == S::OpClass::kTex) {
+                if (!io) return false;
+                texture(i, info);
+            }
+            else if (info.cls == S::OpClass::kD) return false;
             else alu(i, info);
             if (!ok) return false;
             if (i.dst.file == S::File::kTemp || i.dst.file == S::File::kOutput) commit(i.dst);
@@ -541,33 +627,75 @@ bool compile_compute(Isa target, const S::Module& ir, ComputeShader& out) {
     return true;
 }
 
-bool compile_vertex(Isa target, const gpu::pipe::State& st, uint32_t fs_input, VertexShader& out) {
+bool compile_fragment(Isa target, const S::Module& ir, FragmentIo& io, uint32_t live_sgpr, FragmentShader& out) {
     out = {};
-    if ((target != Isa::kGfx101 && target != Isa::kGfx103) || !st.vs_ir || !st.fs_ir ||
-        st.nattrib > gpu::pipe::kMaxAttribs || fs_input >= st.fs_ir->inputs.size()) return false;
-    const auto& ir = *st.vs_ir;
-    const auto& in = st.fs_ir->inputs[fs_input];
-    if (ir.stage != S::Stage::kVertex || st.fs_ir->stage != S::Stage::kFragment || !S::validate(ir) || !ir.sbufs.empty() || !ir.images.empty() ||
-        !ir.samplers.empty() || ir.shared_bytes || st.rs.clip_mask || in.interp == S::Interp::kNoPerspective)
-        return false;
-    const uint32_t regs = wave32_vgpr_alloc(target, temp(ir.temps + ir.inputs.size() + ir.outputs.size(), 0));
-    if (regs > 256) return false;
-    uint32_t pos = S::kNoRel, param = S::kNoRel;
-    for (uint32_t i = 0; i < ir.outputs.size(); ++i) {
-        const auto& o = ir.outputs[i];
-        if (o.sem == S::Sem::kViewport || o.sem == S::Sem::kLayer || o.sem == S::Sem::kCullDist ||
-            (o.sem == S::Sem::kBackColor && (st.rs.flags & abi::kPipeRsTwoSide))) return false;
-        if (o.sem == S::Sem::kPosition && !o.index) pos = i;
-        if (o.sem == in.sem && o.index == in.index) param = i;
+    if (target > Isa::kGfx11 || ir.stage != S::Stage::kFragment || live_sgpr >= 11 || !S::validate(ir) ||
+        !ir.sbufs.empty() || !ir.images.empty()) return false;
+    bool tex = false;
+    for (const auto& i : ir.code) {
+        tex |= S::op_info(i.op).cls == S::OpClass::kTex;
+        out.kills |= i.op == Op::kKill;
+        out.derivatives |= i.op == Op::kDdx || i.op == Op::kDdy || i.op == Op::kTex || i.op == Op::kTxb ||
+                           i.op == Op::kTxp || i.op == Op::kLodq;
     }
-    if (pos == S::kNoRel || param == S::kNoRel || pos == param) return false;
+    const uint32_t end = temp(ir.temps + ir.inputs.size() + ir.outputs.size(), 0) + (tex ? FragmentIo::kTexRegs : 0);
+    const uint32_t regs = wave32_vgpr_alloc(target, end);
+    if (regs > 256) return false;
     Compiler cg(target, ir, out.code);
-    if (!cg.vertex(st, pos, param)) {
+    cg.io = &io;
+    cg.live = live_sgpr;
+    if (!cg.fragment(out.derivatives)) {
         out = {};
         return false;
     }
     out.num_vgprs = regs;
     return true;
+}
+
+bool compile_vertex(Isa target, const gpu::pipe::State& st, const uint8_t* fs_inputs, uint32_t count,
+                    VertexShader& out) {
+    out = {};
+    if (target > Isa::kGfx11 || !st.vs_ir || !st.fs_ir || count > 32 || st.nattrib > gpu::pipe::kMaxAttribs)
+        return false;
+    const auto& ir = *st.vs_ir;
+    if (ir.stage != S::Stage::kVertex || st.fs_ir->stage != S::Stage::kFragment || !S::validate(ir) || !ir.sbufs.empty() || !ir.images.empty() ||
+        !ir.samplers.empty() || ir.shared_bytes || st.rs.clip_mask)
+        return false;
+    const uint32_t regs = wave32_vgpr_alloc(target, temp(ir.temps + ir.inputs.size() + ir.outputs.size(), 0));
+    if (regs > 256) return false;
+    uint32_t pos = S::kNoRel;
+    uint8_t params[32];
+    for (uint32_t n = 0; n < count; ++n) params[n] = Compiler::kUnlinked;
+    for (uint32_t i = 0; i < ir.outputs.size(); ++i) {
+        const auto& o = ir.outputs[i];
+        if (o.sem == S::Sem::kViewport || o.sem == S::Sem::kLayer || o.sem == S::Sem::kCullDist ||
+            (o.sem == S::Sem::kBackColor && (st.rs.flags & abi::kPipeRsTwoSide))) return false;
+        if (o.sem == S::Sem::kPosition && !o.index) pos = i;
+        for (uint32_t n = 0; n < count; ++n) {
+            if (fs_inputs[n] >= st.fs_ir->inputs.size()) return false;
+            const auto& in = st.fs_ir->inputs[fs_inputs[n]];
+            if (o.sem == in.sem && o.index == in.index && o.sem != S::Sem::kPosition) params[n] = static_cast<uint8_t>(i);
+        }
+    }
+    if (pos == S::kNoRel || ir.outputs.size() >= Compiler::kUnlinked) return false;
+    Compiler cg(target, ir, out.code);
+    if (!cg.vertex(st, pos, params, count)) {
+        out = {};
+        return false;
+    }
+    out.num_vgprs = regs;
+    return true;
+}
+
+bool compile_vertex(Isa target, const gpu::pipe::State& st, uint32_t fs_input, VertexShader& out) {
+    out = {};
+    if (!st.fs_ir || fs_input >= st.fs_ir->inputs.size() || fs_input > 255) return false;
+    const auto& in = st.fs_ir->inputs[fs_input];
+    if (in.interp == S::Interp::kNoPerspective || !st.vs_ir) return false;
+    bool linked = false;
+    for (const auto& o : st.vs_ir->outputs) linked |= o.sem == in.sem && o.index == in.index && o.sem != S::Sem::kPosition;
+    const uint8_t input = static_cast<uint8_t>(fs_input);
+    return linked && compile_vertex(target, st, &input, 1, out);
 }
 
 } // namespace fb::rdna

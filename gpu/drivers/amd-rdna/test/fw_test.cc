@@ -1,5 +1,5 @@
 // Host test for PSP firmware parsing and the boot mailbox. Optionally pass a
-// directory with the uncompressed dimgrey_cavefish_*.bin firmware files.
+// directory with the uncompressed dimgrey_cavefish_*.bin or GC 11.0.2 files.
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "host_alloc.h"
@@ -72,7 +72,7 @@ void Device::delay(uint32_t) const {
     } else if (frames == 2) {
         assert(id == 5 && flags == 2 && abi::le32_to_cpu(cmd[9]) == 4 * kMiB);
         assert(addr(cmd + 7) == mc + bytes && addr(cmd + 11) == physical + bytes);
-    } else if (frames < 3 + expected->count) {
+    } else if (frames < 3 + expected->ip.size()) {
         const Payload& image = expected->ip[frames - 3];
         assert(id == 6 && flags == image.type && abi::le32_to_cpu(cmd[9]) == image.data.size);
         assert(!std::memcmp(mapped(*this, addr(cmd + 7)), image.data.ptr, image.data.size));
@@ -95,7 +95,7 @@ static void test(const Images& images) {
     expected = &images;
     Psp psp{d};
     assert(psp.load(images, error) && !error);
-    assert(frames == 4 + images.count);
+    assert(frames == 4 + images.ip.size());
     d.bytes = sizeof(vram); // simulate a fresh gpu-srv probe
     assert(firmware_resident(d));
     d.write(0x16085, d.read(0x16085) + 4096);
@@ -126,7 +126,7 @@ void run(const char* dir) {
     set(10, 0x40000010);
     assert(!Images{}.parse(kMec, file));
     set(1, 244); set(2, 0x40002); set(5, 64); set(29, 32); set(30, 320); set(51, 32); set(52, 352);
-    assert(images.parse(kRlc, file) && images.count == 4);
+    assert(images.parse(kRlc, file) && images.ip.size() == 4);
     assert(images.ip[1].type == 27 && images.ip[2].type == 22 && images.ip[3].type == 8);
     set(30, 508);
     assert(!Images{}.parse(kRlc, file));
@@ -137,18 +137,50 @@ void run(const char* dir) {
     if (!dir) return test(images);
 
     std::vector<uint8_t> raw[kParts];
-    Images real;
-    for (unsigned i = 0; i < kParts; ++i) {
+    auto read = [&](unsigned i, const char* chip, const char* part) {
         char path[512];
-        std::snprintf(path, sizeof(path), "%s/dimgrey_cavefish_%s.bin", dir, kNames[i]);
+        std::snprintf(path, sizeof(path), "%s/%s_%s.bin", dir, chip, part);
         FILE* f = std::fopen(path, "rb");
-        assert(f);
+        if (!f) return Bytes{};
         raw[i].resize(kMiB);
         const auto n = std::fread(raw[i].data(), 1, kMiB, f);
         std::fclose(f);
-        assert(real.parse(static_cast<Part>(i), {raw[i].data(), static_cast<uint32_t>(n)}));
+        return Bytes{raw[i].data(), static_cast<uint32_t>(n)};
+    };
+    Images real;
+    if (read(kSos, "dimgrey_cavefish", "sos").size) {
+        for (unsigned i = 0; i <= kRlc; ++i)
+            assert(real.parse(static_cast<Part>(i), read(i, "dimgrey_cavefish", kNames[i])));
+        assert(real.ip.size() >= 7 && real.ip[real.ip.size() - 1].type == 8);
+        return test(real);
     }
-    assert(real.count >= 7 && real.ip[real.count - 1].type == 8);
+    Device d{};
+    d.isa = Isa::kGfx11;
+    auto ip = [&](uint16_t id, uint8_t major, uint8_t minor, uint8_t rev) {
+        IpBlock block{};
+        block.hw_id = id, block.major = major, block.minor = minor, block.revision = rev;
+        assert(d.ip.ips.push(block));
+    };
+    ip(kHwGc, 11, 0, 2); ip(kHwMp0, 13, 0, 7); ip(kHwMp1, 13, 0, 7); ip(kHwSdma0, 6, 0, 2);
+    FileName names[kParts];
+    assert(file_names(d, nullptr, names));
+    assert(!std::strcmp(names[kSmc].chip, "smu") && !std::strcmp(names[kSmc].part, "13_0_7"));
+    assert(!std::strcmp(names[kSos].chip, "psp_13_0_7") && !names[kCe].chip[0]);
+    assert(!std::strcmp(names[kMes].part, "mes_2") && !std::strcmp(names[kMesKiq].chip, "gc_11_0_2"));
+    for (unsigned i = 0; i < kParts; ++i) {
+        if (!names[i].chip[0]) continue;
+        Bytes file = read(i, names[i].chip, names[i].part);
+        if (!file.size && names[i].fallback) file = read(i, names[i].chip, names[i].fallback);
+        assert(file.size && real.parse(static_cast<Part>(i), file));
+    }
+    // AMDGPU_UCODE_ID order with GFX_FW_TYPE values, RLC G last.
+    static constexpr uint32_t types[] = {71, 72, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97,
+                                         33, 34, 81, 82, 68, 69, 20, 21, 26, 48, 25, 7, 8};
+    assert(real.ip.size() == sizeof(types) / sizeof(types[0]));
+    for (size_t i = 0; i < real.ip.size(); ++i) assert(real.ip[i].type == types[i]);
+    assert(real.ip[5].data.ptr == real.ip[6].data.ptr && real.ip[9].data.size == real.ip[12].data.size);
+    assert(real.starts.mec.lo == 0x3000 && real.starts.mec.hi == 0x70000);
+    assert(real.boot[0].data.ptr == real.boot[1].data.ptr); // psp_v13_0 loads the KDB as SPL table
     test(real);
 }
 } // namespace fb::rdna

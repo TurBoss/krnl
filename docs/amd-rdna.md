@@ -1,6 +1,8 @@
 # AMD RDNA driver
 
 The first hardware target is Navi 23 (PCI `1002:73ff`, tested on an RX 6600 XT).
+Navi 33 (PCI `1002:7480`, RX 7600, GC 11.0.2) runs wave32 compute; its graphics
+ring and draws are not implemented yet.
 The driver keeps the boot firmware's 32-bit linear scanout. The GPU executes wave32 compute,
 aligned framebuffer fills and copies, and a subset of single-sample graphics
 draws. The shared software renderer handles other draws, composition and text. There is no DCN mode setting, page flipping
@@ -117,11 +119,22 @@ vertex stream.
 `rdna_isa.h` selects instruction encodings, waits and generation-specific
 hazard handling. `rdna_cg.cc` shares operand selection, control flow, storage,
 atomics, workgroup memory and ALU lowering. The shader ABI is in `rdna_cg.h`.
-The queue code has GFX10.1 and GFX10.3 resource allocation and register
-variants. GFX11 queue initialization is disabled. RDNA1 and RDNA3 have host
-compiler coverage only. Adding a chip requires independent verification of
-its firmware sequence, address layout, doorbells, queue and resource
-descriptors before enabling its PCI ID.
+`rdna_regs.h` holds the registers whose offsets differ per generation: fixed
+GC 10.1 and 10.3 maps, and a GC 11 map built from the bases in the IP
+discovery table (`rdna_discovery.cc`). The queue code has GFX10.1, GFX10.3
+and GFX11 resource allocation variants. RDNA1 has host compiler coverage
+only. On GFX11 the vertex stage is an NGG passthrough primitive shader
+(`isa::Encoder::ngg_begin`): it exports the primitive and position and
+stores the varying to the attribute ring. Pixel shaders interpolate with
+LDS_PARAM_LOAD and V_INTERP_P10/P2_F32 in whole quads. `emit_draw` programs
+the NGG stage without GS_ALLOC_REQ (PRIMGEN_PASSTHRU_NO_MSG), radeonsi's GE
+ring registers and an attribute ring of 1408 KiB per shader engine, whose
+descriptor follows the four vertex user SGPRs. On Navi 33 the raster path
+only runs the triangle probe (`triangle_ok`); the GFX11 draws come with the
+pipe_draw backend. The GFX11 depth
+equations come from AMD's addrlib (`Gfx11Lib`, SW_64KB_Z_X). Adding a chip requires independent verification of its firmware
+sequence, address layout, doorbells, queue and resource descriptors before
+enabling its PCI ID.
 
 The instruction references are AMD's RDNA, RDNA 2 and RDNA 3 Shader ISA
 manuals. The firmware and queue code uses the wire formats documented by
@@ -129,14 +142,47 @@ AMD's Linux amdgpu headers `amdgpu_ucode.h` and `psp_gfx_if.h`, and the
 sequences in `psp_v11_0.c`, `amdgpu_psp.c`, `gfx_v10_0.c` and
 `amdgpu_amdkfd_gfx_v10.c`.
 
+## Navi 33 startup
+
+The GC is unpowered at boot, so all checks before the firmware load use the
+MP0, NBIO and MMHUB registers:
+
+1. Wait for the IFWI (MP0 C2PMSG_33 bit 31), read the IP discovery table
+   from the last 64 KiB of VRAM through MM_INDEX and require GC 11.0.2. The
+   board reports MP0/MP1 13.0.7, SDMA 6.0.2, MMHUB 3.0.2, HDP 6.0.1,
+   NBIF 4.3.1, DCN 3.2.1 and 2 SE × 2 SA × 4 WGP.
+2. Take the VRAM aperture from the MMHUB. The PSP boots from its bootloader
+   (KDB, SPL, system driver, secure OS; `psp_v13_0.c` hands the KDB to the
+   SPL step). The KM ring loads the TOC, the SMU, the TMR and 26 IP images in
+   `AMDGPU_UCODE_ID` order, then starts the RLC autoload.
+3. The RLC autoload completes only after the SMU powers the GC through its
+   GFX_IMU feature. `rdna_smu.cc` sends GetSmuVersion, EnableAllSmuFeatures
+   (the allowed mask only without SCPM) and DisallowGfxOff. MP1_FIRMWARE_FLAGS
+   reads 0 through RSMU on this board, so the mailbox reply is the liveness check.
+4. `rdna_gfx11.cc` sets the RS64 PFP, ME and MEC start addresses, gives VMID 0
+   the MMHUB system aperture and routes the GC doorbells (S2A entries in NBIO
+   segment 3, written through RSMU_INDEX/DATA). The compute queue is a direct
+   HQD on MEC pipe 0 without MES or KIQ. The MES images are loaded but MES
+   stays halted.
+
+Firmware, from `/nfs/firmware/amdgpu` or `/lib/firmware/amdgpu`:
+`psp_13_0_7_sos.bin`, `smu_13_0_7.bin`, `sdma_6_0_2.bin` and
+`gc_11_0_2_{pfp,me,mec,rlc,imu,mes_2,mes1}.bin` (`mes.bin` if `mes_2` is missing).
+A warm reboot resets the PSP. A server restart in the same boot finds the
+secure OS alive and adopts the firmware if the KM ring is its own.
+
+Results: `info=wave32_compute`, all four MEC pipes active, and the
+compute self-test passes. GL compute needs a raster pipe, so `glsuite --gl43`
+reports 52 failures (error 502) until the GFX11 graphics ring and NGG draws exist.
+
 ## Test order
 
 1. Run the host tests below. They check firmware bounds and mailbox order,
    ownership, timeouts, fence rollover, staging, aliasing, depth tile addresses,
    PM4 draw packets, shader selection and texture descriptors.
    LLVM independently disassembles and reassembles the shaders for gfx1010,
-   gfx1032 and gfx1100 for compute, and gfx1010 and gfx1032 for vertex
-   shaders. A small decoder checks selected wave results.
+   gfx1032 and gfx1100 for compute, and gfx1010, gfx1032 and gfx1102 for
+   vertex and pixel shaders. A small decoder checks selected wave results.
 2. Build the server, the test clients and the system image. Check the
    software path without firmware before the first firmware startup.
 3. Check the PCI identity and scanout, then the firmware, queue and shader
@@ -152,7 +198,7 @@ sequences in `psp_v11_0.c`, `amdgpu_psp.c`, `gfx_v10_0.c` and
 
 ```sh
 LLVM_MC=llvm-mc-19 gpu/drivers/amd-rdna/test/run.sh
-# Optional additional arguments are directories containing the eight .bin files.
+# Optional additional arguments are firmware directories (dimgrey_cavefish or gc_11_0_2 sets).
 make -j8 ARCH=x86_64 INTERACTIVE=1 build/x86_64/user/gpu-srv.elf build/x86_64/user/glgears.elf \
     build/x86_64/user/glsuite.elf build/x86_64/user/vksuite.elf build/x86_64/user/2dsuite.elf
 ```
@@ -237,3 +283,56 @@ before any overlapping linear access, including software draws and clears.
 Discard tiles on buffer release. Test those transitions with
 `gpu/drivers/amd-rdna/test/depth_test.sh` and on hardware. The host tests
 cover shader encoding and ownership but cannot establish device coherency.
+
+## 2D status (notes for the generic 2D work)
+
+Baseline on the RX 7600 (Navi 33, 800×600 boot display, no 2D changes):
+2dsuite passed 2,203 checks and reported "composition on the CPU". The
+counters went from `draw_hw=0 draw_sw=0` to `draw_hw=22 draw_sw=2118`.
+`2dsuite --bench` (offscreen, average per operation): fill 127 µs, scroll by
+16 rows 152 µs, over with a scaled 512×512 source 9,228 µs (nearest) and
+19,163 µs (linear), text over all character cells 870 µs.
+
+Why almost everything runs on the CPU:
+
+* The driver has `pipe_raster` but no `pipe_draw`. `bo_home` in gpu-srv
+  therefore places 2D surfaces in system memory, and the 2D hooks only reach
+  the screen and `kGemFlagVram` surfaces.
+* `kComposite`, `kText` and format-converting `kBlit2d` use
+  `composite_pipe`/`text_pipe` in `draw2d.cc`. These require `pipe_draw` and
+  `pipe_2d_pitch`. If `pipe_draw` is set, gpu-srv switches GL and Vulkan to
+  `hw_mode` (VRAM offsets, no `pipe_raster`), so the driver cannot add
+  `pipe_draw` as a 2D-only adapter.
+* The draw2d programs need what the RDNA graphics path does not provide yet:
+  general fragment programs (FragCoord, Floor, F2I/F2U, integer and bit
+  operations, Min/Max/Mad, one constant buffer, up to three float4 varyings
+  plus two RGBA8 colour attributes for text); two sampled textures with
+  `kTxf` and `kTex`, nearest and linear filtering, clamp to edge and view
+  swizzles; the 13 Porter-Duff blend factor sets of `kOps`; R8, B5G6R5,
+  B5G5R5A1, B4G4R4A4, R10G10B10A2 and RGBA/BGRA8 targets and linear sources
+  at the `pipe_2d_pitch` multiple; and R32G32B32A32_FLOAT and R8G8B8A8_UNORM
+  vertex attributes from one non-indexed stream.
+
+SDMA has not been implemented. Findings for a later queue, from AMD's
+`sdma_v6_0.c` and `gc_11_0_0_offset.h`, not yet checked on hardware:
+
+* The kernel SDMA ring on GC 11 is programmed directly, even when MES is
+  enabled (`sdma_v6_0_gfx_resume_instance`). Without a doorbell, the write
+  pointer is written to `QUEUE0_RB_WPTR`/`_HI` in bytes. Lowering it requires
+  `MINOR_PTR_UPDATE=1`.
+* SDMA0 registers are in GC segment 0: CNTL 0x1c, STATUS_REG 0x25,
+  WATCHDOG_CNTL 0x2e, UTCL1_CNTL 0x3c, UTCL1_PAGE 0x3f, QUEUE0_RB_CNTL 0x80
+  (RB_ENABLE bit 0, RB_SIZE log2 dwords from bit 1, F32_WPTR_POLL_ENABLE bit 11,
+  RPTR_WRITEBACK_ENABLE bit 12, RB_PRIV bit 23), RB_BASE/HI 0x81/0x82 (>>8, >>40),
+  RB_RPTR/HI 0x83/0x84, RB_WPTR/HI 0x85/0x86, RPTR_ADDR_HI/LO 0x88/0x89,
+  IB_CNTL 0x8a, DOORBELL 0x92, DOORBELL_OFFSET 0xab, WPTR_POLL_ADDR_HI/LO
+  0xb2/0xb3, MINOR_PTR_UPDATE 0xb5. F32_CNTL (HALT bit 0, TH1_RESET bit 13)
+  is in GC segment 1 at 0x589a. SDMA1 adds 0x600 in segment 0 and 0x20 in
+  segment 1.
+* `sdma_6_0_2.bin` is already loaded by the PSP. SDMA 5.2 (Navi 23) offsets
+  were not extracted.
+* For overlapping copies, an in-queue barrier is a FENCE followed by
+  POLL_REGMEM on the fence address, as in `emit_pipeline_sync`. Copy through
+  a staging range with such a barrier, or copy row bands away from the overlap.
+* Before choosing SDMA or compute for each operation, measure the submission
+  latency of both. The compute queue currently waits for every dispatch.
