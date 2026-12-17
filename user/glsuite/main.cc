@@ -2234,7 +2234,7 @@ extern "C" int main(int argc, char** argv) {
                 glShaderSource(sh, 1, &src, nullptr), glCompileShader(sh);
                 return sh;
             };
-            // the vertex colour (pass 0) or the fragment colour (pass 1) is (NaN, 2, -1, 0.5) made at run time
+            // the vertex colour (pass 0) or the fragment colour (passes 1, 2) is (NaN, 2, -1, 0.5) made at run time
             const char* vs[2] = {"uniform float u_zero; void main() { gl_Position = gl_Vertex;\n"
                                  "  gl_FrontColor = vec4(u_zero / u_zero, 2.0, -1.0, 0.5); }\n",
                                  "void main() { gl_Position = gl_Vertex; }\n"};
@@ -2243,25 +2243,28 @@ extern "C" int main(int argc, char** argv) {
             bool ok = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
             float clear[4];
             glGetFloatv(GL_COLOR_CLEAR_VALUE, clear);
-            for (int pass = 0; pass < 2 && ok; ++pass) {
-                const GLuint v = shader(GL_VERTEX_SHADER, vs[pass]), f = shader(GL_FRAGMENT_SHADER, fs[pass]), p = glCreateProgram();
+            // pass 2 is the unclamped control: the shader really makes NaN there
+            for (int pass = 0; pass < 3 && ok; ++pass) {
+                const int sp = pass ? 1 : 0;
+                const GLuint v = shader(GL_VERTEX_SHADER, vs[sp]), f = shader(GL_FRAGMENT_SHADER, fs[sp]), p = glCreateProgram();
                 glAttachShader(p, v), glAttachShader(p, f), glLinkProgram(p), glUseProgram(p);
                 glUniform1f(glGetUniformLocation(p, "u_zero"), 0.0f);
-                glClampColor(GL_CLAMP_FRAGMENT_COLOR, pass ? GL_TRUE : GL_FIXED_ONLY);
+                glClampColor(GL_CLAMP_FRAGMENT_COLOR, pass == 2 ? GL_FALSE : pass ? GL_TRUE : GL_FIXED_ONLY);
                 glClearColor(0.25f, 0.25f, 0.25f, 0.25f), glClear(GL_COLOR_BUFFER_BIT);
                 glBegin(GL_QUADS);
                 glVertex2f(-1, -1), glVertex2f(1, -1), glVertex2f(1, 1), glVertex2f(-1, 1);
                 glEnd();
                 float px[8 * 8 * 4];
                 glReadPixels(0, 0, 8, 8, GL_RGBA, GL_FLOAT, px);
-                const float want[4] = {0.0f, 1.0f, 0.0f, 0.5f};
+                const float want[2][4] = {{0.0f, 1.0f, 0.0f, 0.5f}, {0.0f, 2.0f, -1.0f, 0.5f}};
                 int bad = -1;
                 for (int i = 0; i < 8 * 8 * 4 && bad < 0; ++i)
-                    if (!(px[i] == want[i % 4])) bad = i;
+                    if (pass == 2 && i % 4 == 0 ? px[i] == px[i] : !(px[i] == want[pass == 2][i % 4])) bad = i;
                 if (bad >= 0) {
                     uint32_t b;
                     memcpy(&b, &px[bad], 4);
-                    printf("  %s clamp: component %d of pixel %d is 0x%08x\n", pass ? "fragment" : "vertex", bad % 4, bad / 4, b);
+                    printf("  %s: component %d of pixel %d is 0x%08x\n", pass == 2 ? "unclamped" : pass ? "fragment clamp" : "vertex clamp", bad % 4,
+                           bad / 4, b);
                     ok = false;
                 }
                 glUseProgram(0), glDeleteProgram(p), glDeleteShader(v), glDeleteShader(f);
