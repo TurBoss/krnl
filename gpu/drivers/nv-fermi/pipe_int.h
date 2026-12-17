@@ -79,6 +79,11 @@ struct PipeCtx {
 
 inline PipeCtx& ctx(Device& d) { return *d.accel->pipe; }
 inline uint64_t gpu_va(const Device& d, uint64_t base, const P::Mem& m) { return base + d.scanout_vram + m.vram; }
+inline bool in_fb(const Device& d, const P::Mem& m, uint64_t bytes) {
+    return bytes && m.vram <= d.base.vram_bytes && bytes <= d.base.vram_bytes - m.vram;
+}
+// Texel buffer elements (Mesa nvc0_screen max_texel_buffer_elements; TIC 4 WIDTH has 30 bits)
+inline constexpr uint32_t kTexelBufferMax = 1u << 27;
 
 // pipe.cc
 // Pipe-owned TIC/TSC pair for (stage, unit); rewritten only when its contents change. May wait.
@@ -93,6 +98,8 @@ void pipe_cs_invocations(Device& d, uint64_t n);
 
 // compute.cc
 bool pipe_dispatch(FbDev* self, P::State& st, const P::Dispatch& dp);
+// VM address of a storage image's memory for img_slot: textures block-linear, buffers linear
+uint64_t img_va(const Device& d, const P::Image& im);
 // c[0] words a program with nimg images reads
 uint32_t storage_aux_words(uint32_t nimg);
 // c[0] storage buffer table of p from nsbuf bindings and the image info; false: refused

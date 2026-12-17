@@ -59,7 +59,29 @@ uint32_t vtx_fmt(PipeFmt f) {
 
 // ---- TIC / TSC ----
 
+// Texel buffer format: the texture table, R32_G32_B32 (GF100 and later, envytools g80_texture.xml) for RGB32
+const TexFmt& buf_fmt(PipeFmt f) {
+    using namespace nv::g80;
+    static constexpr TexFmt kNone{}, kRgb32F{0x02, kF, {2, 3, 4, kOneFloat}, 0, 0}, kRgb32Ui{0x02, kUi, {2, 3, 4, kOneInt}, 0, 0},
+                            kRgb32Si{0x02, kSi, {2, 3, 4, kOneInt}, 0, 0};
+    if (f == PipeFmt::kR32G32B32Float) return kRgb32F;
+    if (f == PipeFmt::kR32G32B32Uint) return kRgb32Ui;
+    if (f == PipeFmt::kR32G32B32Sint) return kRgb32Si;
+    const P::FmtInfo& fi = P::fmt_info(f);
+    return P::fmt_is_texture(f) && !fi.compressed && fi.kind != P::kDepth ? tex_fmt(f) : kNone;
+}
+
 void make_tic(const Device& d, const P::Texture& t, uint32_t* w) {
+    if (t.target == abi::PipeTexTarget::kBuffer) { // Mesa gf100_create_texture_view linear branch
+        const uint64_t va = gpu_va(d, kVmBase, t.mem);
+        w[0] = nv::g80::tic_format(buf_fmt(t.fmt), t.swizzle);
+        w[1] = lo(va);
+        // 0x1000 | BORDER_SOURCE_COLOR | LAYOUT_PITCH | ONE_D_BUFFER, unnormalized; TIC 4 holds the texel count
+        w[2] = 0x40059000u | hi(va) | nv::g80::tic2_srgb(t.fmt);
+        w[3] = 0, w[4] = t.width;
+        w[5] = w[6] = w[7] = 0;
+        return;
+    }
     w[0] = nv::g80::tic_format(t);
     const Layout ly = tex_layout(t);
     using T = abi::PipeTexTarget;
@@ -74,7 +96,7 @@ void make_tic(const Device& d, const P::Texture& t, uint32_t* w) {
     case T::k1DArray: type = 0x10000; break;
     case T::k2DArray: type = 0x14000; break;
     case T::kCubeArray: type = 0x20000, depth_field /= 6; break;
-    case T::kBuffer: case T::k2DMS: case T::k2DMSArray: break; // not offered by pipe_caps
+    case T::kBuffer: case T::k2DMS: case T::k2DMSArray: break; // buffers above, multisampling not offered
     }
     w[1] = lo(va);
     w[2] = 0x00001000 | 0x40000000 | (t.target == T::kRect ? 0u : 0x80000000u) | hi(va) | type |
@@ -95,6 +117,11 @@ bool tex_entry(Device& d, uint32_t stage, uint32_t unit, const P::TexBinding& tb
     PipeCtx& c = ctx(d);
     Accel& a = *d.accel;
     uint32_t w[16];
+    const P::Texture& t = tb.tex;
+    if (t.target == abi::PipeTexTarget::kBuffer &&
+        (!buf_fmt(t.fmt).size || !t.width || t.width > kTexelBufferMax || uint64_t{t.width} * P::fmt_info(t.fmt).bytes > t.mem.size ||
+         !in_fb(d, t.mem, t.mem.size) || (gpu_va(d, kVmBase, t.mem) & 15)))
+        return no(d, "buffer texture size, format or alignment");
     make_tic(d, tb.tex, w);
     if (tb.samp.unnormalized) w[2] &= ~0x80000000u; // NORMALIZED_COORDS
     make_tsc(tb.samp, tb.tex, w + 8);
@@ -1243,14 +1270,17 @@ void pipe_caps(FbDev*, abi::PipeCaps& c) {
     c.features2 |= abi::kPipeFeat2FragmentStores | abi::kPipeFeat2VertexStores | abi::kPipeFeat2FloatExchange;
     c.max_gfx_storage_bufs = kSm20MaxBufs, c.max_gfx_images = kSm20MaxImages;
     c.max_storage_range = 1u << 31; // 32-bit offsets in the shader
+    c.max_texel_buffer = kTexelBufferMax;
     c.point_size_gran = c.line_width_gran = fu(0.1f);
 }
 
 // Formats as this backend's draws, textures and vertex fetch accept them: colour targets of the TIC table (sRGB
-// formats share the unorm entry without encoding, so they do not render), no texel buffers, no multisampling
+// formats share the unorm entry without encoding, so they do not render), texel buffers, no multisampling
 uint32_t pipe_fmt_caps(FbDev*, PipeFmt f) {
     uint32_t c = vtx_fmt(f) ? abi::kFmtCapVertex : 0u;
-    if (f == PipeFmt::kNone || f >= PipeFmt::kCount || !P::fmt_is_texture(f)) return c;
+    if (f == PipeFmt::kNone || f >= PipeFmt::kCount) return c;
+    if (buf_fmt(f).size) c |= abi::kFmtCapTexBuffer;
+    if (!P::fmt_is_texture(f)) return c;
     const P::FmtInfo& fi = P::fmt_info(f);
     const TexFmt& t = tex_fmt(f);
     const bool integer = P::fmt_is_integer(f);

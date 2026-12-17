@@ -50,17 +50,13 @@ void cp_setup(Device& d, Pb& pb) {
     pb.sq(kCp, cTscAddress, hi(tsc), lo(tsc), kTexEntries - 1);
 }
 
-namespace {
-
-bool in_fb(const Device& d, const P::Mem& m, uint64_t bytes) {
-    return bytes && m.vram <= d.base.vram_bytes && bytes <= d.base.vram_bytes - m.vram;
-}
-
-} // namespace
-
 // One grid launch per dispatch: c[0] carries the storage buffer table, c[b + 1] IR constant buffer b. The COMPUTE
 // constant buffer and texture bindings alias the 3D ones (Mesa), so the 3D shadows are dropped afterwards; the
 // launch ends with WAIT_FOR_IDLE so later 3D, copies and CPU reads see its writes.
+uint64_t img_va(const Device& d, const P::Image& im) {
+    return gpu_va(d, im.tex.target == abi::PipeTexTarget::kBuffer ? kVmBase : kVmBlBase, im.tex.mem);
+}
+
 // c[0] words a program reads: the driver words and the buffer table, then the info of its images
 uint32_t storage_aux_words(uint32_t nimg) { return (nimg ? kSm20ImgInfo + kSm20ImgInfoStride * nimg : kSm20BufInfo + 16 * kSm20MaxBufs) / 4; }
 
@@ -94,7 +90,7 @@ const Program* image_program(Device& d, const Program* p, const gpu::shader::Mod
         const P::Image& b = bound[im.unit];
         if (!b.bound()) continue;
         ImgSlot s;
-        if (!in_fb(d, b.tex.mem, b.tex.mem.size) || !img_slot(b, gpu_va(d, kVmBlBase, b.tex.mem), s))
+        if (!in_fb(d, b.tex.mem, b.tex.mem.size) || !img_slot(b, img_va(d, b), s))
             return nv::no(d, "storage image", im.unit), nullptr;
         if (im.writes && s.raw && !global) return nv::no(d, "storage image format without stores", nv::ev(b.tex.fmt)), nullptr;
         key[im.unit] = s.key;
@@ -103,7 +99,7 @@ const Program* image_program(Device& d, const Program* p, const gpu::shader::Mod
     if (!p) return nv::no(d, "shader for the bound images"), nullptr;
     for (uint32_t u = 0; u < 32; ++u) {
         if (!(p->img_units >> u & 1)) continue;
-        if (key[u].fmt.bits[0]) img_slot(bound[u], gpu_va(d, kVmBlBase, bound[u].tex.mem), img[nimg]);
+        if (key[u].fmt.bits[0]) img_slot(bound[u], img_va(d, bound[u]), img[nimg]);
         else img[nimg].words[4] = 0x14000; // unbound, as Mesa nvc0_validate_suf
         ++nimg;
     }

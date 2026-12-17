@@ -307,9 +307,8 @@ TEX_CACHE_CTL (0x1338) and the MEM_BARRIER 0x021c = 0x1011 (in that order), and 
 code uploads. Storage buffers or images that overlap render targets written earlier get the same barrier.
 
 **GL.** gl_storage turns on GL storage buffers with 8 graphics storage buffers and `max_storage_range` >= 2^24, both
-of which nv-fermi now reports. GL images additionally need texel buffers (`max_texel_buffer` >= 65536), which nv-fermi
-lacks, and GL compute needs both. GL compute on nv-fermi therefore turns on once fragment images and storage buffers
-reach 8 (done here) and texel buffers are implemented.
+of which nv-fermi reports. GL images additionally need texel buffers (1.4.3) and renderable raw integer formats
+(`classes_ok`), GL compute both.
 
 **UNVERIFIED on hardware:**
 - Stores of helper invocations dropped by the hardware (neither Mesa nvc0 nor NAK masks them).
@@ -318,6 +317,29 @@ reach 8 (done here) and texel buffers are implemented.
 - L1 coherence of LD.E after SERIALIZE for data written by an earlier draw (default cache mode "ca").
 - SNORM stores of NaN (the shader gives 0, as gpu::sw).
 - API_MANDATED_EARLY_Z with a shader that has a depth output in its SPH (avoided: the output is dropped).
+
+### 1.4.3 Texel buffers (`max_texel_buffer` 2^27)
+
+Sources: envytools rnndb g80_texture.xml / g80_defs.xml (TIC fields, TEXTURE_TYPE ONE_D_BUFFER = 6, R32_G32_B32 = 0x02
+from GF100), Mesa `gf100_create_texture_view` (linear branch) and `nvc0_screen.c` limits; no Mesa code is copied.
+
+**Sampler units.** A kBuffer texture is a TIC over the linear range in the `kVmBase` view: word 0 the format and
+swizzle, 1/2 the address with `0x40059000` (0x1000, BORDER_SOURCE_COLOR, LAYOUT_PITCH, ONE_D_BUFFER, unnormalized),
+word 4 the texel count, words 3 and 5-7 zero. Formats: the TIC table without compressed and depth formats, plus RGB32
+FLOAT/UINT/SINT through R32_G32_B32. texelFetch is TLD.LZ 1D (buffers have one level), textureSize TXQ. Refused:
+ranges past the memory or VRAM, more than 2^27 texels (Mesa's limit; the WIDTH field has 30 bits), addresses not
+16-byte aligned (GL's `kTexBufferAlign`).
+
+**Images.** Buffer images take the global path of 1.4.2 in every stage with a linear address (info word 0 the texel
+count, 8/9 the address of texel 0): no IMAGE slot, so Mesa's 256-byte alignment of IMAGE bindings does not apply,
+only alignment to the texel size, and every format stores (the shader packs).
+
+**UNVERIFIED on hardware:**
+- 16-byte alignment of buffer TIC addresses on GF100 (Mesa nvc0 reports 256 on Fermi, citing IMAGE bindings, and 16
+  from GM107).
+- R32_G32_B32 in buffer TICs (envytools lists it for GF100 and later).
+- Texel buffers above 2^27 texels (not offered).
+- TLD on a buffer past its texel count returning 0, as the gpu::sw reference does.
 
 ### 1.5 Constant buffers
 

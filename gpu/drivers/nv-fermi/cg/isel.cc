@@ -509,7 +509,7 @@ private:
     void image(const Inst& in);
     Val img_unpack(const nv::ImgFmt& f, uint32_t raw, uint8_t m);
     Val img_pack(const nv::ImgFmt& f, const Val* v);
-    Val img_addr(uint16_t ib, Val x, Val y, Val z, bool has_y, bool has_z, bool l3d, uint32_t lb);
+    Val img_addr(uint16_t ib, Val x, Val y, Val z, bool has_y, bool has_z, bool l3d, uint32_t lb, bool linear = false);
     Val pack_unorm(Val x, uint32_t max);
     Val pack_snorm(Val x, uint32_t max, uint32_t bits);
     Val pack_ufloat(Val x, uint32_t mb);
@@ -1108,7 +1108,7 @@ void Isel::tex(const Inst& in) {
         }
         Val lod = src(in, 1, 0);
         lod.neg = lod.abs = false;
-        const bool lz = lod.k == kZero;
+        const bool lz = lod.k == kZero || in.target == TexTarget::kBuffer; // buffers have no levels
         Val s1v[2];
         unsigned n1 = 0;
         if (!lz) s1v[n1++] = lod;
@@ -1714,10 +1714,12 @@ Val Isel::img_unpack(const nv::ImgFmt& f, uint32_t raw, uint8_t m) {
 }
 
 // Image k is slot k: SULD.B raw loads converted here, SUST.P stores converted by the slot's rt format, atomics on
-// the SULEA address; the bounds predicate is explicit (the hardware out-of-range mode is not relied on)
+// the SULEA address; the bounds predicate is explicit (the hardware out-of-range mode is not relied on).
+// Buffers and img_global images use LD / ST / ATOM on the computed address instead.
 void Isel::image(const Inst& in) {
     using gpu::shader::AtomOp;
     const Sm20Image& key = o_.images[in.unit];
+    const bool buffer = in.target == TexTarget::kBuffer, global = o_.img_global || buffer;
     const nv::ImgFmt& f = key.fmt;
     const bool st = in.op == Op::kStImg, atom = in.op == Op::kAtomImg, alias = aliases(in);
     const uint32_t bytes = f.bytes(), nc = f.comps();
@@ -1749,7 +1751,7 @@ void Isel::image(const Inst& in) {
         for (uint8_t c = 0; c < 4; ++c) v[c] = operand(1, c);
         if (f.srgb)
             for (uint8_t c = 0; c < 3; ++c) v[c] = srgb(v[c], true);
-        if (o_.img_global) {
+        if (global) {
             val = img_pack(f, v);
         } else {
             val = vr(L_.vreg(4));
@@ -1790,8 +1792,8 @@ void Isel::image(const Inst& in) {
     const MemType mt = bytes == 1 ? MemType::kU8 : bytes == 2 ? MemType::kU16 : bytes == 4 ? MemType::kB32 : bytes == 8 ? MemType::kB64 : MemType::kB128;
     Val ct = kZ, gaddr = kZ;
     SuDim dim = SuDim::k1d;
-    if (o_.img_global) {
-        gaddr = img_addr(ib, x, y, z, has_y, has_z, l3d, lb);
+    if (global) {
+        gaddr = img_addr(ib, x, y, z, has_y, has_z, l3d, lb, buffer);
     } else {
         // slot coordinates: loads and atomics address bytes in x, stores texels
         Val hx = x;
@@ -1838,7 +1840,7 @@ void Isel::image(const Inst& in) {
     const uint8_t slot = static_cast<uint8_t>(k);
 
     if (st) {
-        if (o_.img_global) emit(with_pred(stg(kPh, 0, kPh, true, mt), p), val, gaddr, kZ, kZ, 0);
+        if (global) emit(with_pred(stg(kPh, 0, kPh, true, mt), p), val, gaddr, kZ, kZ, 0);
         else emit(with_pred(sust_p(kPh, 0xf, slot, dim, kPh), p), val, ct, kZ, kZ, 0);
         return finish();
     }
@@ -1860,7 +1862,7 @@ void Isel::image(const Inst& in) {
         }
         const bool cas = op == AtomHw::kCas;
         Val addr = gaddr;
-        if (!o_.img_global) {
+        if (!global) {
             addr = vr(L_.vreg(2));
             for (uint8_t w = 0; w < 2; ++w) mov_to(vr(addr.v, w), kZ);
             emit(with_pred(sulea(kPh, MemType::kB32, slot, dim, kPh), p), addr, ct); // as Mesa, only in bounds
@@ -1880,7 +1882,7 @@ void Isel::image(const Inst& in) {
     const uint32_t words = bytes < 4 ? 1 : bytes / 4;
     const uint32_t raw = L_.vreg(static_cast<uint8_t>(words));
     for (uint8_t w = 0; w < words; ++w) mov_to(vr(raw, w), kZ);
-    LInst& ld = o_.img_global ? emit(with_pred(ldg(kPh, kPh, 0, true, mt), p), vr(raw), gaddr)
+    LInst& ld = global ? emit(with_pred(ldg(kPh, kPh, 0, true, mt), p), vr(raw), gaddr)
                               : emit(with_pred(suld_b(kPh, mt, slot, dim, kPh), p), vr(raw), ct);
     ld.early_clobber = true;
     const bool flt = f.kind == nv::kImgUnorm || f.kind == nv::kImgSnorm || f.kind == nv::kImgFloat;
@@ -1901,11 +1903,17 @@ void Isel::image(const Inst& in) {
 
 // Global image path: u64 address of texel (x, y, z) in the block-linear VM view (GF100 GOB 64 bytes x 8 rows,
 // blocks of 2^ty GOB rows and 2^tz slices); offsets fit 32 bits (img_slot refuses larger layouts)
-Val Isel::img_addr(uint16_t ib, Val x, Val y, Val z, bool has_y, bool has_z, bool l3d, uint32_t lb) {
+Val Isel::img_addr(uint16_t ib, Val x, Val y, Val z, bool has_y, bool has_z, bool l3d, uint32_t lb, bool linear) {
     auto cb = [&](uint32_t w) { return CBuf{0, static_cast<uint16_t>(ib + 4 * w)}; };
     const Val xb = vr(L_.vreg()), off = vr(L_.vreg()), t = vr(L_.vreg());
     if (lb) emit(shl(kPh, R(x), IImm{lb}), xb, x);
     else mov_to(xb, x);
+    if (linear) { // buffers: texel x at x * bytes
+        const uint32_t pr = L_.vreg(2);
+        emit(iadd_cc(kPh, kPh, cb(8)), vr(pr, 0), xb);
+        emit(iadd_x(kPh, RZ, cb(9)), vr(pr, 1));
+        return vr(pr);
+    }
     emit(lop(kPh, LogicOp::kAnd, kPh, IImm{63}), off, xb);
     emit(shr(kPh, kPh, IImm{6}, false), t, xb); // GOB column, blocks of (9 + ty + tz) address bits
     emit(shl(kPh, kPh, cb(13)), t, t);
