@@ -199,6 +199,28 @@ Plan, not built yet (`gfx_stores` is off on Gen6). Everything here is an [infere
 - To be measured first: whether the depth in the payload equals the one of the fixed function to the last bit, with polygon offset
   and depth clamping too. If not, the depth test takes the pass over failing pixels as well.
 
+**No fragment runs twice.** Neither kind of two passes repeats the shader, so a linked list per pixel or a counter that numbers
+the fragments gives colours that fit its stores:
+
+| Draw | First pass | Second pass |
+|---|---|---|
+| Stencil test can fail | the shader, for the fragments that fail, without colour | the shader, for all others, with colour |
+| `early_fragment_tests` with `discard`, sample mask, alpha test | the shader, for the fragments that pass, with colour | no shader, only depth and stencil |
+
+**One pass instead** [inference, not measured]. `sendc` is "executed only when all the dependent threads in the TDR register are
+retired" (V4P2 8.3.45), and the WM "keeps a scoreboard of pixels being processed in outstanding PS threads in order to guarantee
+in-order rasterization results" (V2P1 7.1). A data port read sent with `sendc` then starts a part of the shader that overlapping
+fragments run in the order of their primitives. There the shader can test and write depth and stencil itself, with the fixed
+tests off:
+
+- `early_fragment_tests`: this part comes first, and fragments that fail do nothing else. Otherwise it comes after the stores.
+- It covers every draw, also overlapping primitives from one geometry shader thread, which cannot be drawn one by one.
+- Stencil and 16 bit depth share a DWord with other pixels. An atomic XOR with old ^ new changes only the own bits.
+- The depth cache has to be flushed before such a draw and the render cache after it. HiZ has to be resolved before and is
+  rebuilt after it. The shader counts the samples of occlusion queries.
+- To be measured: the order itself, also with more than the 4 dependent threads that the TDR holds, and how the hardware rounds
+  depth to 16 and 24 bits, which the shader has to repeat exactly.
+
 **Helper and killed pixels.** The payload has the pixel mask twice. The first one "must not be modified by the Pixel Shader
 kernel"; the copy "can be modified as the pixel shader thread executes in order to turn off pixels based on kill instructions"
 (V2P1, pixel shader payload, R1.7). Stores have to take the copy as their execution mask.
