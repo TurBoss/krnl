@@ -638,6 +638,11 @@ VkResult compile_stage(VkDevice device, PipelineCache* cache, const VkPipelineSh
     opt.layered_inputs = device->phys->inst->conn.pipe.features & abi::kPipeFeatGeometry;
     const uint32_t gsb = device->phys->inst->conn.pipe.max_gfx_storage_bufs;
     opt.gfx_storage_buffers = static_cast<uint8_t>(gsb < 32 ? gsb : 32);
+    const uint32_t gim = device->phys->inst->conn.pipe.max_gfx_images;
+    opt.gfx_images = static_cast<uint8_t>(gim < 32 ? gim : 32);
+    const uint32_t f2 = device->phys->inst->conn.pipe.features2;
+    opt.gfx_stores = stage == gpu::shader::Stage::kFragment ? (f2 & abi::kPipeFeat2FragmentStores) != 0
+                                                            : (f2 & abi::kPipeFeat2VertexStores) != 0;
     Vec<gpu::shader::SpecEntry> spec;
     if (const VkSpecializationInfo* si = st.pSpecializationInfo) {
         for (uint32_t i = 0; i < si->mapEntryCount; ++i)

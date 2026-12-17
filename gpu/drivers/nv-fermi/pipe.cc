@@ -1047,6 +1047,7 @@ void pipe_caps(FbDev*, abi::PipeCaps& c) {
     c.max_vs_insts = c.max_fs_insts = c.max_temps = 0; // registers spill to local memory
     c.max_point_size = fu(63.0f), c.max_line_width = fu(10.0f);
     c.max_aniso = 16; // TSC MAX_ANISOTROPY up to 16 (make_tsc)
+    c.features2 = abi::kPipeFeat2MirrorClamp; // TSC MIRROR_ONCE_CLAMP_TO_EDGE (make_tsc, Mesa nvc0)
     c.point_size_gran = c.line_width_gran = fu(0.1f);
 }
 
