@@ -1405,8 +1405,8 @@ struct GcnPipeShader {
     bool     uses_instance_id = false;
     bool     vs_primid = false; // VS: exports VSPrimID, needs VGT_PRIMITIVEID_EN and VGPR_COMP_CNT 2
     bool     writes_point_size = false, writes_layer = false;
-    uint8_t  clip_dist_mask = 0u;
-    uint8_t  pos_exports = 1u; // VS: POS0 and the misc and clip vectors after it
+    uint8_t  clip_dist_mask = 0u, cull_dist_mask = 0u; // VS: the slots of the 8 distances, clip ones first
+    uint8_t  pos_exports = 1u; // VS: POS0 and the misc and distance vectors after it
     bool     uses_kill = false;
     bool     writes_depth = false;
     bool     writes_mask = false;    // FS: Sem::kSampleMask output (MRTZ B)

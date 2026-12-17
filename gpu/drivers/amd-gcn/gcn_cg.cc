@@ -3316,7 +3316,8 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
         const uint8_t stip = opts.raster & kGcnFsStipple;
         auto varying = [](S::Sem v) {
             return v == S::Sem::kGeneric || v == S::Sem::kColor || v == S::Sem::kTexCoord || v == S::Sem::kFog ||
-                   v == S::Sem::kPointCoord || v == S::Sem::kPrimitiveId || v == S::Sem::kLayer;
+                   v == S::Sem::kPointCoord || v == S::Sem::kPrimitiveId || v == S::Sem::kLayer ||
+                   v == S::Sem::kClipDist || v == S::Sem::kCullDist;
         };
         // primitive id and layer: integer parameters of the GS copy shader, flat; point coordinates interpolate
         auto flat_in = [](const S::Io& in) {
@@ -3525,7 +3526,7 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
         g.sopp(kPWait, 0x0F70u);
         g.gs_msg(kMsgGsDone);
     } else if (g.vs) {
-        int32_t pos_idx = -1, psize_idx = -1, layer_idx = -1, clip_idx[2] = {-1, -1};
+        int32_t pos_idx = -1, psize_idx = -1, layer_idx = -1, clip_idx[2] = {-1, -1}, cull_idx[2] = {-1, -1};
         uint32_t params = 0;
         auto outv = [&](uint32_t o, uint8_t c) { return R(g.io_reg(g.out_vr, o, c)); };
         // Stream output (radeonsi's legacy streamout): lanes below the VGT's vertex count store their captured
@@ -3573,9 +3574,12 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
             } else if (o.sem == S::Sem::kClipDist && o.index < 2u) {
                 clip_idx[o.index] = static_cast<int32_t>(i);
                 out_meta.clip_dist_mask |= static_cast<uint8_t>(0xFu << (o.index * 4u));
-            } else if (o.sem == S::Sem::kGeneric || o.sem == S::Sem::kColor || o.sem == S::Sem::kTexCoord ||
-                       o.sem == S::Sem::kFog || o.sem == S::Sem::kBackColor || o.sem == S::Sem::kPrimitiveId ||
-                       o.sem == S::Sem::kLayer) {
+            } else if (o.sem == S::Sem::kCullDist && o.index < 2u) {
+                cull_idx[o.index] = static_cast<int32_t>(i);
+            }
+            if (o.sem == S::Sem::kGeneric || o.sem == S::Sem::kColor || o.sem == S::Sem::kTexCoord ||
+                o.sem == S::Sem::kFog || o.sem == S::Sem::kBackColor || o.sem == S::Sem::kPrimitiveId ||
+                o.sem == S::Sem::kLayer) {
                 if (o.sem == S::Sem::kLayer) layer_idx = static_cast<int32_t>(i), out_meta.writes_layer = true;
                 if (params >= GcnPipeShader::kMaxParams) return false;
                 out_meta.varyings[params] = {o.sem, o.index, o.interp};
@@ -3591,6 +3595,14 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
             const Opd v[4] = {R(g.r_vsprim), {}, {}, {}};
             g.exp(static_cast<uint8_t>(32u + params++), v, 0x1, 0); // .x, an integer
         }
+        // distances also as parameters for fragment shaders that read them, while parameters are left
+        for (uint32_t i = 0; i < n_out && params < GcnPipeShader::kMaxParams; ++i) {
+            const S::Io& o = ir.outputs[i];
+            if (o.sem != S::Sem::kClipDist && o.sem != S::Sem::kCullDist) continue;
+            out_meta.varyings[params] = {o.sem, o.index, o.interp};
+            const Opd v[4] = {outv(i, 0), outv(i, 1), outv(i, 2), outv(i, 3)};
+            g.exp(static_cast<uint8_t>(32u + params++), v, 0xF, 0);
+        }
         out_meta.num_params = params;
         // position vectors after POS0 come packed in the order the PA takes them: misc (point size x, layer z),
         // then clip distances 0..3 and 4..7 (radeonsi's VS_OUT_MISC_VEC_ENA, VS_OUT_CCDIST0/1_VEC_ENA)
@@ -3600,12 +3612,35 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
                               layer_idx >= 0 ? outv(static_cast<uint32_t>(layer_idx), 0) : Opd{}, {}};
             g.exp(static_cast<uint8_t>(12u + pos_n++), v, (psize_idx >= 0 ? 0x1u : 0u) | (layer_idx >= 0 ? 0x4u : 0u), 0);
         }
+        // the 8 distances of the PA: clip distance k in slot k, cull distances packed behind the written clip
+        // components (radeonsi's culldist_mask << num_clipdist)
+        Opd dist[8] = {};
         for (uint32_t c = 0; c < 2; ++c)
-            if (clip_idx[c] >= 0) {
-                const uint32_t o = static_cast<uint32_t>(clip_idx[c]);
-                const Opd v[4] = {outv(o, 0), outv(o, 1), outv(o, 2), outv(o, 3)};
-                g.exp(static_cast<uint8_t>(12u + pos_n++), v, 0xF, 0);
-            }
+            if (clip_idx[c] >= 0)
+                for (uint8_t k = 0; k < 4; ++k) dist[c * 4u + k] = outv(static_cast<uint32_t>(clip_idx[c]), k);
+        if (cull_idx[0] >= 0 || cull_idx[1] >= 0) {
+            uint32_t clip_n = 0;
+            for (uint32_t c = 0; c < 2; ++c)
+                if (clip_idx[c] >= 0) {
+                    const uint8_t m = ir.outputs[static_cast<uint32_t>(clip_idx[c])].mask & 0xFu;
+                    if (m) clip_n = c * 4u + (32u - static_cast<uint32_t>(__builtin_clz(m)));
+                }
+            out_meta.clip_dist_mask &= static_cast<uint8_t>((1u << clip_n) - 1u);
+            for (uint32_t c = 0; c < 2; ++c)
+                for (uint8_t k = 0; cull_idx[c] >= 0 && k < 4; ++k) {
+                    if (!(ir.outputs[static_cast<uint32_t>(cull_idx[c])].mask >> k & 1u)) continue;
+                    const uint32_t slot = clip_n + c * 4u + k;
+                    if (slot >= 8u) return false;
+                    dist[slot] = outv(static_cast<uint32_t>(cull_idx[c]), k);
+                    out_meta.cull_dist_mask |= static_cast<uint8_t>(1u << slot);
+                }
+        }
+        for (uint32_t c = 0; c < 2; ++c) {
+            const uint32_t m = ((out_meta.clip_dist_mask | out_meta.cull_dist_mask) >> (c * 4u)) & 0xFu;
+            if (!m) continue;
+            const Opd v[4] = {dist[c * 4u], dist[c * 4u + 1u], dist[c * 4u + 2u], dist[c * 4u + 3u]};
+            g.exp(static_cast<uint8_t>(12u + pos_n++), v, static_cast<uint8_t>(m), 0);
+        }
         out_meta.pos_exports = pos_n;
         const uint32_t o = static_cast<uint32_t>(pos_idx);
         const Opd v[4] = {outv(o, 0), outv(o, 1), outv(o, 2), outv(o, 3)};

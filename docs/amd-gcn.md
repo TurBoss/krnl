@@ -244,8 +244,13 @@ counts as a vec4 of the GSVS stride), 32 inputs and 32 outputs.
   VS_PARTIAL_FLUSH, VGT_FLUSH and VGT_ESGS/GSVS_RING_SIZE (config on SI, uconfig later). Video memory
   pressure gives them back after the scratch ring.
 - **Position exports** come packed: POS0, the misc vector (point size x, layer z) with
-  VS_OUT_MISC_VEC_ENA and _SIDE_BUS_ENA, then clip distances with VS_OUT_CCDIST0/1_VEC_ENA.
+  VS_OUT_MISC_VEC_ENA and _SIDE_BUS_ENA, then the 8 distances with VS_OUT_CCDIST0/1_VEC_ENA.
   USE_VTX_RENDER_TARGET_INDX is set for layered targets only.
+- **Clip and cull distances** (kPipeFeat2CullDistance): clip distance k sits in distance slot k,
+  CLIP_DIST_ENA from the enabled planes. Cull distances are packed behind the written clip
+  components (radeonsi's culldist_mask << num_clipdist), with CULL_DIST_ENA for each slot. Both
+  also go out as parameters after the others while parameters are left, for fragment shaders that
+  read them.
 - **Layered targets:** the CB and DB take the layers from the base at the first one, CB_COLOR_VIEW and
   DB_DEPTH_VIEW SLICE_MAX the last, the slice stride from SLICE_TILE_MAX. Chain levels (cube faces, array
   layers, 3D slices) store their layers at that stride; linear surfaces must have it as layer stride
