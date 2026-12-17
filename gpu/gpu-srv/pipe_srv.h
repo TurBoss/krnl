@@ -71,8 +71,8 @@ constexpr bool is_pipe_op(abi::GpuCmdOp op) {
     return op >= abi::GpuCmdOp::kPipeShaderCreate && op <= abi::GpuCmdOp::kPipeSetStorageTexelBuffer;
 }
 
-// Executes one validated-length command (words includes the header). Returns 0 or a negative kErr*. Vertex work of the
-// server is taken off *slice; when that runs out in a draw it returns kPipeMore and pipe_resume() goes on with it.
+// Executes one validated-length command (words includes the header). Returns 0 or a negative kErr*. Vertex work and
+// texel copies of the server are taken off *slice; when it runs out it returns kPipeMore and pipe_resume() goes on.
 constexpr int32_t kPipeMore = 1;
 int32_t pipe_resume(fb::FbDev* dev, PipeClient& pc, uint32_t pid, uint32_t& slice);
 // payload: the data of an upload_head() command, nullptr when it follows its head in cmd.

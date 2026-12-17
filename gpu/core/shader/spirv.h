@@ -135,6 +135,16 @@ struct SpirvResolver {
     int (*image)(void* ctx, const ImageBinding& key) = nullptr;                      // compute -> 0..31
 };
 
+// Execution modes the control and the evaluation shader may both declare, for either
+struct SpirvTessModes {
+    static constexpr uint8_t kDomain = 1, kVertices = 2;
+    uint8_t set = 0; // which of the two modes without a default were declared
+    Domain domain = Domain::kTriangles;
+    Spacing spacing = Spacing::kEqual;
+    bool ccw = true, point_mode = false; // ccw: VertexOrderCcw
+    uint8_t patch_vertices = 0;
+};
+
 struct SpirvOptions {
     Stage stage = Stage::kVertex;
     const char* entry = "main"; // nullptr: first entry point of the stage
@@ -154,6 +164,8 @@ struct SpirvOptions {
     // Graphics stages read storage buffers as IR storage buffers 0..n-1 (read only, PipeCaps::max_gfx_storage_bufs);
     // 0: through constant buffers
     uint8_t gfx_storage_buffers = 0;
+    SpirvTessModes tess;          // modes of the other tessellation stage (spirv_tess_modes)
+    bool tess_upper_left = false; // the origin of the domain is its upper left corner (Vulkan default)
 };
 
 struct SpirvError {
@@ -165,5 +177,8 @@ struct SpirvError {
 // Translates one entry point. Input is untrusted: malformed modules fail with an error, never crash.
 bool spirv_to_ir(const uint32_t* words, size_t count, const SpirvOptions& opt, Module& out,
                  SpirvReflection* refl = nullptr, SpirvError* err = nullptr);
+
+// Adds the tessellation modes an entry point of a control or evaluation shader declares; false: no such entry point
+bool spirv_tess_modes(const uint32_t* words, size_t count, const char* entry, Stage stage, SpirvTessModes& out);
 
 } // namespace gpu::shader

@@ -130,7 +130,7 @@ uint32_t clear_texel(GLenum ifmt, GLenum format, GLenum type, const void* data, 
     for (const TexelFmt& t : kRgb32)
         if (t.ifmt == ifmt) f = &t;
     if (!f || (f->comps != kColor && ctx().core)) return set_err(GL_INVALID_ENUM), 0u;
-    if (format == GL_STENCIL_INDEX || format == GL_COLOR_INDEX || depth_base(format) || px_error(format, type)) return set_err(GL_INVALID_VALUE), 0u;
+    if (format == GL_COLOR_INDEX || depth_base(format) || px_error(format, type)) return set_err(GL_INVALID_VALUE), 0u;
     const gpu::pipe::FmtInfo& fi = gpu::pipe::fmt_info(f->fmt);
     const bool sint = fi.kind == gpu::pipe::kSint, ints = sint || fi.kind == gpu::pipe::kUint;
     if (ints != int_pixels(format)) return set_err(GL_INVALID_OPERATION), 0u;

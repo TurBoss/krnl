@@ -94,7 +94,7 @@ void elements_indirect(GLenum mode, GLenum type, const GLvoid* indirect, GLsizei
 // Most work ends within a few polls; longer waits sleep between them, so other clients are served
 void glint::sync_finish() {
     GlContext& g = ctx();
-    if (!g.glsl) return flush_cs(); // drivers without the pipe run synchronously
+    if (!has_glsl(g)) return flush_cs(); // drivers without queries run synchronously
     if (g.imm_pending) glsl_imm_flush();
     if (g.gpu_idle && !g.cs_pos) return;
     query_cmd(abi::GpuCmdOp::kPipeQueryBegin, kFinishQuery, static_cast<uint32_t>(abi::PipeQueryType::kFence));
@@ -124,10 +124,10 @@ GLsync glFenceSync(GLenum condition, GLbitfield flags) {
     size_t i = 0;
     while (i < g.syncs.count && g.syncs[i].allocated) ++i;
     if (i == g.syncs.count && !g.syncs.resize(i + 1u)) return set_err(GL_OUT_OF_MEMORY), nullptr;
-    g.syncs[i] = GlSync{true, g.glsl == nullptr}; // drivers without the pipe run synchronously
+    g.syncs[i] = GlSync{true, !has_glsl(g)}; // drivers without queries run synchronously
     flush_tris();
     const GLsync s = reinterpret_cast<GLsync>(i + 1u);
-    if (g.glsl) {
+    if (has_glsl(g)) {
         query_cmd(abi::GpuCmdOp::kPipeQueryBegin, sync_query(s), static_cast<uint32_t>(abi::PipeQueryType::kFence));
         query_cmd(abi::GpuCmdOp::kPipeQueryEnd, sync_query(s));
     }
@@ -143,7 +143,8 @@ void glDeleteSync(GLsync sync) {
     if (begin_reject() || !sync) return;
     GlSync* o = find_sync(sync);
     if (!o) return set_err(GL_INVALID_VALUE);
-    if (ctx().glsl) query_cmd(abi::GpuCmdOp::kPipeQueryDestroy, sync_query(sync));
+    if (has_glsl(ctx())) query_cmd(abi::GpuCmdOp::kPipeQueryDestroy, sync_query(sync));
+    label_drop(GL_SYNC_FENCE, static_cast<GLuint>(reinterpret_cast<uintptr_t>(sync)));
     *o = GlSync{};
 }
 
@@ -169,6 +170,7 @@ void glWaitSync(GLsync sync, GLbitfield flags, GLuint64 timeout) {
 }
 
 void glGetSynciv(GLsync sync, GLenum pname, GLsizei size, GLsizei* length, GLint* values) {
+    if (ctx().lost && pname == GL_SYNC_STATUS && size > 0 && values) *values = GL_SIGNALED; // ends polling
     if (begin_reject()) return;
     GlSync* o = find_sync(sync);
     if (!o || size < 0) return set_err(GL_INVALID_VALUE);
