@@ -53,7 +53,7 @@ bool image_alloc(VkDevice_T& d, Image& img) {
     if (img.samples > 1) r.pitch = img.samples;
     r.x = image_use(img.usage);
     cs_flush(d);
-    img.gem = gem_create(r);
+    img.gem = gem_create(d, r);
     return img.gem != 0;
 }
 

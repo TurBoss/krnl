@@ -86,7 +86,10 @@ inline constexpr size_t kWindowBytes = 64u * 1024u; // of a Window, transports p
 // Transport side of Window: get returns the slot that owns the memory, nullptr without one
 void* window_get(uint8_t*& data, uint32_t& id, size_t& bytes);
 void window_put(void* slot);
-bool window_call(void* slot, const abi::DrmReq& req, abi::DrmResp* resp);
+struct DrmFile; // an open of the device: a gpu-srv client of its own; nullptr: the instance's
+bool window_call(void* slot, DrmFile* f, const abi::DrmReq& req, abi::DrmResp* resp);
+DrmFile* drm_file_open(); // nullptr on failure
+void drm_file_close(DrmFile* f);
 // A window shared with gpu-srv for the calling thread while it lives; the first sizeof(DrmReq) bytes carry the
 // request, requests name it with cs_shm_id = id
 struct Window {
@@ -94,15 +97,16 @@ struct Window {
     uint32_t id = 0;
     size_t bytes = 0;
     void* slot;
-    Window() : slot(window_get(data, id, bytes)) {}
+    DrmFile* file;
+    explicit Window(DrmFile* f = nullptr) : slot(window_get(data, id, bytes)), file(f) {}
     ~Window() { window_put(slot); }
     Window(const Window&) = delete;
     Window& operator=(const Window&) = delete;
     uint8_t* payload() const { return data + sizeof(abi::DrmReq); }
     size_t payload_bytes() const { return bytes > sizeof(abi::DrmReq) ? bytes - sizeof(abi::DrmReq) : 0; }
-    bool call(const abi::DrmReq& req, abi::DrmResp* resp) { return window_call(slot, req, resp); } // true: status 0
+    bool call(const abi::DrmReq& req, abi::DrmResp* resp) { return window_call(slot, file, req, resp); } // true: status 0
 };
-bool drm_call(const abi::DrmReq& req, abi::DrmResp* resp);    // without payload; true when resp.status == 0
+bool drm_call(const abi::DrmReq& req, abi::DrmResp* resp, DrmFile* f = nullptr); // without payload; true: status 0
 uint8_t* buf_map(uint32_t shm_id, size_t bytes);              // pages of a buffer shared with the GPU (kDrmCapShmBuffer)
 void buf_unmap(uint32_t shm_id);
 
@@ -418,6 +422,7 @@ struct VkDevice_T {
     bool has_alloc = false;
     bool ext_swapchain = false;
     VkPhysicalDeviceFeatures features{};
+    vki::DrmFile* file = nullptr;             // the device's own gpu-srv client: its objects and losses
     vki::Stream cs;
     uint64_t epoch = 1;                       // number of the batch being recorded
     uint64_t completed = 0;                   // last batch whose results reached the host
@@ -449,12 +454,12 @@ void cs_words(VkDevice_T& d, const uint32_t* w, size_t n);
 void cs_data(VkDevice_T& d, abi::GpuCmdOp op, const uint32_t* args, size_t nargs, const void* data, size_t bytes);
 bool cs_flush(VkDevice_T& d);
 bool gpu_idle(VkDevice_T& d); // waits until the GPU completed every command; false when it is lost
-bool losses_read(Stream& s); // sets Stream::losses; false when the GPU executes nothing any more
+bool losses_read(VkDevice_T& d); // sets Stream::losses; false when the GPU executes nothing any more
 // After commands that began with `errors`; the device lives on when the server refused one
 inline VkResult device_status(const VkDevice_T& d, uint32_t errors) {
     return d.cs.lost ? VK_ERROR_DEVICE_LOST : d.cs.errors != errors ? VK_ERROR_UNKNOWN : VK_SUCCESS;
 }
-uint32_t gem_create(abi::DrmReq& r);
+uint32_t gem_create(VkDevice_T& d, abi::DrmReq& r);
 void gem_close(VkDevice_T& d, uint32_t h);
 bool mem_host(VkDevice_T& d, Memory& m);   // host and what belongs to it; mem_release also after a failure
 bool mem_gem(VkDevice_T& d, Memory& m);    // ensures the GEM buffer exists and holds the host's data
