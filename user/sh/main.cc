@@ -2287,6 +2287,18 @@ void env_default(abi::IoRing& ring, const char* name, const char* value) {
              (rc == 0) ? "[sh] demand_paging OK (lazy=OK stack_grow=OK guard=OK exit=0)\n"
                        : "[sh] demand_paging FAIL\n");
 
+    const int32_t mid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0, reinterpret_cast<uintptr_t>(kMod),
+                                                           sizeof(kMod) - 1, 22u, 226));
+    const uint32_t lost = mid >= 0 ? static_cast<uint32_t>(wait_retry(ring, mid)) : ~0u;
+    char line[112];
+    size_t n = usr::append_str(line, 0, lost == 0 ? "[sh] lost_memory OK (perf=" : "[sh] lost_memory FAIL (perf=");
+    n = usr::append_str(line, n, lost & 1u ? "FAIL" : "OK");
+    n = usr::append_str(line, n, lost & 2u ? " init=FAIL" : " init=OK");
+    n = usr::append_str(line, n, lost & 4u ? " blk=FAIL" : " blk=OK");
+    n = usr::append_str(line, n, lost & 8u ? " killed=FAIL)\n" : " killed=OK)\n");
+    line[n] = '\0';
+    sh_print(ring, cons_fd, shm_id, shm_buf, line);
+
     // Dynamic long-argv spawn (> 128 B and > 15 args) via kSpawnArgv.
     ShText argv_blk;
     size_t pos = 0;

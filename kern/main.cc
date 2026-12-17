@@ -114,6 +114,7 @@ struct ShmObject {
     uint32_t npages;
     uint32_t refs;
     uint32_t owner;
+    bool given_up;                 // its creator has dropped it
     SlotList allowed;              // task slots, plus kShmCore1
     hal::PhysAddr page(size_t i) const { return i == 0 ? pa0 : more[i - 1u]; }
 };
@@ -7253,6 +7254,17 @@ void shm_unref(uint32_t shm_id, uint32_t n) {
     shm_free_if_unreferenced(shm_id - 1u);
 }
 
+void shm_give_up(uint32_t shm_id, uint32_t pid) {
+    kern::SpinLockGuard sg(g_shm_lock);
+    if (ShmObject* o = shm_obj_locked(shm_id)) o->given_up |= o->owner == pid;
+}
+
+bool shm_given_up(uint32_t shm_id) {
+    kern::SpinLockGuard sg(g_shm_lock);
+    const ShmObject* o = shm_obj_locked(shm_id);
+    return !o || o->given_up;
+}
+
 void release_pending_path_shm(Task* t) {
     if (!t || t->pending_path_shm == 0) return;
     const uint32_t sid = t->pending_path_shm;
@@ -7406,6 +7418,7 @@ int32_t handle_shm_unmap(Task* t, const abi::Sqe& sqe) {
         kern::SpinLockGuard sg(g_shm_lock);
         if (sid == 0 || sid > g_shm.size()) return abi::kErrInval;
     }
+    if ((sqe.op_flags & abi::kShmGivenUp) != 0 && !shm_given_up(sid)) return abi::kErrBusy;
     const uint32_t page_sz = g_boot->page_size;
     kern::VmMap& vm = process_of(t).vm;
     kern::ShmRef* r = vm.shm(sid);
@@ -7428,6 +7441,7 @@ int32_t handle_shm_unmap(Task* t, const abi::Sqe& sqe) {
     if (r && r->owned) {
         r->owned = 0;
         ++ref_dec;
+        shm_give_up(sid, t->pid);
     }
     vm.shm_drop_if_unused(sid);
     if (ref_dec > 0) shm_unref(sid, ref_dec);
@@ -7454,6 +7468,7 @@ void release_task_shm(Task& t, DmaKeep* keep = nullptr) {
     if (unmapped_any) tlb_shootdown_broadcast(aspace);
     for (const kern::ShmRef& r : t.vm.shms) {
         const uint32_t n = (r.va != 0 ? 1u : 0u) + (r.owned && !(keep && r.dma) ? 1u : 0u);
+        if (r.owned) shm_give_up(r.id, t.pid);
         if (n > 0) shm_unref(r.id, n);
     }
     if (keep) {

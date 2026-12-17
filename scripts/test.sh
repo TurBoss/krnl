@@ -140,6 +140,7 @@ test_arch() {
         '\[sh\] socketpair OK \(duplex=OK shm_pass=OK hup=OK exit=0\)' \
         "$pie_pattern" \
         '\[sh\] demand_paging OK \(lazy=OK stack_grow=OK guard=OK exit=0\)' \
+        '\[sh\] lost_memory OK \(perf=OK init=OK blk=OK killed=OK\)' \
         '\[sh\] dyn_args OK \(argc=24 exit=0\)' \
         '\[sh\] sched_prio OK \(prio=OK aff=OK exit=0\)' \
         '\[sh\] ns_scale OK \(unshare=OK whiteout=OK shm16k=OK exit=0\)' \
