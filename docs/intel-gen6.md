@@ -532,28 +532,28 @@ would be a sequence of 32 bit integer ones. Both are large, and neither was meas
 - `gl_PrimitiveID` without a geometry shader counts the triangles of quads and polygons (`HwCaps::polygon_ids`). Behind the
   program for stream output it is 0 for triangles, so that program writes the ids itself.
 
-Results on the MacBook Air (`8086:0116`), 1366×768, piglit with commit dd801b8b, the others with the geometry shader invocations:
+Results on the MacBook Air (`8086:0116`), 1366×768, 2026-12-17:
 
 | Test | Result |
 |---|---|
-| `2dsuite` | 2195 pass |
+| `2dsuite`, commit dd801b8b | 2195 pass |
 | `gltest` | 30 pass |
-| `glsuite` | 96 pass |
-| `vksuite` (2026-12-17) | 1405 checks, 0 failures, 57 dispatches on the GPU (`cs_sw=0`) |
-| piglit, every fourth test, multisampling, geometry shaders and OpenGL 3.3 (2102) | 1745 pass, 347 skip, 4 warn, 6 fail |
+| `glsuite` | 155 pass, 39 skip |
+| `vksuite` | 3315 checks, 0 failures, 111 dispatches on the GPU (`cs_sw=0`) |
+| piglit, all 4867 tests of the Haswell run, commit c74b1f31 | 4488 pass, 336 skip, 5 warn, 38 fail |
 
-The failures, from the logs of that run unless stated:
+No test drew in software. 30 of the failures are fixed since, each commit names its tests. Left are 8:
 
 - `arb_framebuffer_object-blit-scaled-linear`: up to 4/255 away from a filter calculated in the shader. The filter steps of 1/64
   were measured with a program of their own (see above). Volumes 1, 2 and 4 of the PRM give no precision, Mesa gives 8 bits for
   Gfx7 and 8 (`anv_device.c` of hasvk) and nothing for Gfx6. That the steps are the cause here is inferred.
-- `arb_texture_multisample-large-float-texture`: RGBA32F cannot be created with samples, it has too many bits to multisample
-  here. Both `--array` variants report `GL_OUT_OF_MEMORY`. `--fp16` alone reads zeros and reports no error. Inferred from its
-  source: it runs out of memory as well, and `create_float4_tex()` takes the error.
-- `gl-3.3/fb-null-attachment` wants a window of 1920×1080 and fails at x = 1366, the width of the screen.
+- These fail on Haswell as well: `arb_texture_multisample-large-float-texture` with `--array --fp16` and without arguments,
+  `general-line-smooth-coverage`, `general-line-smooth-stipple`, `general-vs-point_size-zero`, `glsl-fs-inline-explosion` and
+  `glsl-vs-inline-explosion`. RGBA32F has too many bits for samples here, which is why the first two fail (inferred for
+  `--fp16`, whose test does not look at the error).
 
-Haswell passes 140 tests that are skipped here. 54 ask for `GL_ARB_texture_cube_map_array`, 80 for 6 or 8 samples, and
-`blit-mismatched-samples` for more than one sample count. 5 print no reason, by name they want 8 samples.
+Haswell passes more tests that are skipped here: they ask for 6 or 8 samples, more than one sample count,
+`GL_ARB_gpu_shader5`, `GL_ARB_compute_shader`, GLSL 4.30 or a context newer than 3.3.
 
 ## Votes, helper invocations, derivatives, own targets and exchanges
 
