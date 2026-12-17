@@ -5223,8 +5223,8 @@ void test_pipeline_statistics() {
     vkCmdEndRenderPass(C.cmd);
     submit();
     if (stats_results(all, v, 11)) {
-        stats_check("clears: input assembly vertices", v[0], 12, 18); // libvk leaves draws out that discard
-        stats_check("clears: input assembly primitives", v[1], 4, 6);
+        stats_check("clears: input assembly vertices", v[0], 18, 18);
+        stats_check("clears: input assembly primitives", v[1], 6, 6);
         stats_check("clears: vertex shader invocations", v[2], 12, 18);
         stats_check("clears: clipping invocations", v[5], 4, 4);
         stats_check("clears: clipping primitives", v[6], 4, 4);
