@@ -31,6 +31,8 @@ public:
     hal::PhysAddr alloc_page();
     hal::PhysAddr alloc_contiguous(size_t num_pages);
     hal::PhysAddr alloc_contiguous_below(size_t num_pages, hal::PhysAddr max_pa, size_t boundary = 0);
+    // One page that ends at or below max_pa. Searches on from where the last call left `from`, 0 at first.
+    hal::PhysAddr alloc_page_below(hal::PhysAddr max_pa, size_t& from);
     void free_contiguous(hal::PhysAddr pa, size_t num_pages);
     bool retain_page(hal::PhysAddr pa);
     uint32_t ref_count(hal::PhysAddr pa) const;
@@ -78,6 +80,7 @@ private:
     void set_used(size_t idx);
     void take_run(size_t start, size_t count);
     size_t find_run(Zone& z, size_t num_pages);
+    size_t find_page_below(hal::PhysAddr max_pa, size_t from) const;
     size_t alloc_batch_locked(hal::PhysAddr* out, size_t max_count);
     void free_batch_locked(const hal::PhysAddr* pages, size_t count);
     hal::PhysAddr alloc_contiguous_locked(size_t num_pages);
