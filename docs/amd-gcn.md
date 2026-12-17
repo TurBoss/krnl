@@ -90,7 +90,17 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
   at its base alignment in the BO. 3D, 1D and chains of at most 2 rows stay linear (LINEAR_ALIGNED).
   - The debug setting tex_2d 0 keeps new uncompressed chains linear and compressed ones 1D.
   - Levels are render targets: CB_COLOR_BASE at the level start, PITCH and SLICE in 8x8 tiles of
-    the level, layers as SLICE_START..SLICE_MAX, the tile index in ATTRIB; no CMASK or FMASK yet.
+    the level, layers as SLICE_START..SLICE_MAX, the tile index in ATTRIB.
+  - **Fast clears** (radeonsi on GFX6-8): chains over 512x512 texels with elements of at most 8
+    bytes get a CMASK for level 0 after the chain (ac_compute_cmask: a nibble per 8x8 tile, pitch
+    and rows padded to the pipes' cache lines, a slice per layer). An unmasked clear of all of level
+    0 and all its layers flushes the CB with its metadata (FLUSH_AND_INV_CB_META), fills the CMASK
+    with CLEAR_REG (0) by CP DMA and keeps the colour for CLEAR_WORD0/1. Draws to level 0 then set
+    FAST_CLEAR. Before level 0 is sampled, stored to as an image, read, written by an upload or
+    blitted from, the eliminate pass (a rectangle per layer with CB_ELIMINATE_FAST_CLEAR) writes the
+    colour into the cleared tiles; afterwards FAST_CLEAR is off until the next fast clear, which
+    writes all of the CMASK, so it never needs an initial value. The debug setting fast_clear 0
+    leaves the CMASK out of new chains.
   - Clears and blits of tiled levels draw. A source level is a 2D view of the chain (BASE_LEVEL,
     BASE_ARRAY). CP DMA and the CPU handle linear rows only.
   - Uploads write tiled levels with image_store (col_upload). Reads detile with the CPU.

@@ -2289,6 +2289,12 @@ bool sw_pipe_blit_region(uint8_t* vram, uint64_t vram_size, const pipe::Surface&
     return true;
 }
 
+bool sw_pack_clear(abi::PipeFmt fmt, const pipe::Clear& clear, uint8_t out[16]) {
+    ChanLayout cl;
+    if (!chan_layout(fmt, cl)) return false;
+    return pipe::fmt_is_integer(fmt) ? pack_int(fmt, clear.color_bits, out) : pack_any(fmt, clear.color, out);
+}
+
 bool sw_pipe_clear(uint8_t* vram, uint64_t vram_size, const pipe::State& st, const pipe::Clear& clear) {
     if (const uint32_t n = pipe::target_samples(st); n > 1) {
         pipe::State* s = gpu::make<pipe::State>();

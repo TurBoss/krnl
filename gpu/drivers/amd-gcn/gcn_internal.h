@@ -351,6 +351,7 @@ constexpr uint32_t  kPm4DispatchIndirect        = 0x16u;
 constexpr uint32_t  kPm4PfpSyncMe               = 0x42u;
 constexpr uint32_t  kPm4ShaderTypeCompute       = 1u << 1; // type 3 header SHADER_TYPE of compute packets
 constexpr uint32_t  kEventCsPartialFlush        = 7u;
+constexpr uint32_t  kEventFlushAndInvCbMeta     = 46u; // EVENT_INDEX 0
 
 // VGT Primitive Types
 constexpr uint32_t  kVgtPrimPointList           = 1u;
@@ -696,6 +697,12 @@ struct GcnZsSeen {
     uint32_t width = 0, height = 0, pitch = 0;
 };
 
+// A fast-cleared level 0 of a colour chain (level 0 of surf, all layers): CMASK says cleared to the words
+struct GcnFastClear {
+    gpu::pipe::Surface surf;
+    uint32_t words[2] = {};
+};
+
 // System pages of a hw_sys_take BO at GART offset off (like a VRAM offset)
 struct GcnSysMap {
     uint64_t off = 0u, size = 0u;
@@ -741,6 +748,8 @@ struct GcnDev {
     uint32_t     vb_hold = 0;      // draws being built: gcn_wait_idle keeps their pool allocations
     bool         tex_2d = true;    // compressed textures in 2D_TILED_THIN1 where radeonsi picks it, else 1D
     bool         upload_gpu = true; // texture uploads by CP DMA and image_store, else CPU copies after an idle wait
+    bool         fast_clear = true; // CMASK fast clears of tiled level 0 (new textures), else clear draws
+    bool         cb_eliminate = false; // the next draws run CB_ELIMINATE_FAST_CLEAR
     uint32_t     shader_vram_off = 0;
     uintptr_t    shader_va = 0;
     uint32_t     mono_vram_off = 0;
@@ -772,6 +781,8 @@ struct GcnDev {
     gpu::pipe::State*   meta_st = nullptr;              // state of internal rectangle draws
     gpu::pipe::State*   up_st = nullptr;                // state of texture upload dispatches, apart from meta_st
     gpu::Vec<GcnZsSeen> zs_seen;                        // DB layout depth surfaces by vram offset
+    gpu::Vec<GcnFastClear> fc;                          // fast-cleared level 0s awaiting elimination
+    gpu::pipe::State*   fce_st = nullptr;               // state of fast clear eliminate draws, apart from meta_st
 
     int32_t      cur_x = 0;
     int32_t      cur_y = 0;
