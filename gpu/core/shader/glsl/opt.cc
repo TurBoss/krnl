@@ -502,13 +502,16 @@ struct Opt {
             if (!clear) continue;
             const bool sat = df.dst.sat || mv.dst.sat;
             const uint8_t mask = df.dst.mask;
-            df.dst = mv.dst;
+            // What the loop reads, as analyze() would leave it: t is gone, mv's destination is now written at d
+            const Dst x = mv.dst;
+            df.dst = x;
             df.dst.sat = sat, df.dst.mask = mask;
             mv = Inst{};
+            defs[t] = uses[t] = 0;
+            if (x.file == File::kTemp && x.rel == kNoRel && def_at[x.index] == u) def_at[x.index] = d;
             changed = true;
-            analyze();
         }
-        return changed;
+        return changed; // optimize() analyzes next
     }
 
     bool dce() {
