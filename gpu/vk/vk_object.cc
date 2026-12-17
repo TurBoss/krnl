@@ -93,6 +93,7 @@ template <class T> bool copy_array(Vec<T>& dst, const T* src, uint32_t n) {
 
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateBuffer(VkDevice device, const VkBufferCreateInfo* ci, const VkAllocationCallbacks* pAllocator,
                                               VkBuffer* pBuffer) {
+    Guard g(device->lock);
     auto* b = make<Buffer>(pick(device, pAllocator));
     if (!b) return VK_ERROR_OUT_OF_HOST_MEMORY;
     b->size = ci->size, b->usage = ci->usage;
@@ -101,6 +102,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateBuffer(VkDevice device, const VkBufferCre
 }
 
 VKAPI_ATTR void VKAPI_CALL vkDestroyBuffer(VkDevice device, VkBuffer buffer, const VkAllocationCallbacks* pAllocator) {
+    Guard g(device->lock);
     destroy(pick(device, pAllocator), VKO(Buffer, buffer));
 }
 
@@ -121,6 +123,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkBindBufferMemory(VkDevice, VkBuffer buffer, VkD
 
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateBufferView(VkDevice device, const VkBufferViewCreateInfo* ci,
                                                   const VkAllocationCallbacks* pAllocator, VkBufferView* pView) {
+    Guard g(device->lock);
     auto* v = make<BufferView>(pick(device, pAllocator));
     if (!v) return VK_ERROR_OUT_OF_HOST_MEMORY;
     v->buffer = VKO(Buffer, ci->buffer), v->format = ci->format, v->offset = ci->offset;
@@ -130,6 +133,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateBufferView(VkDevice device, const VkBuffe
 }
 
 VKAPI_ATTR void VKAPI_CALL vkDestroyBufferView(VkDevice device, VkBufferView view, const VkAllocationCallbacks* pAllocator) {
+    Guard g(device->lock);
     destroy(pick(device, pAllocator), VKO(BufferView, view));
 }
 
@@ -137,6 +141,7 @@ VKAPI_ATTR void VKAPI_CALL vkDestroyBufferView(VkDevice device, VkBufferView vie
 
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateImage(VkDevice device, const VkImageCreateInfo* ci, const VkAllocationCallbacks* pAllocator,
                                              VkImage* pImage) {
+    Guard g(device->lock);
     if (format_info(ci->format).pipe == abi::PipeFmt::kNone || !(sample_counts(device->phys->inst->conn, false) & ci->samples))
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     auto* img = make<Image>(pick(device, pAllocator));
@@ -150,6 +155,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateImage(VkDevice device, const VkImageCreat
 }
 
 VKAPI_ATTR void VKAPI_CALL vkDestroyImage(VkDevice device, VkImage image, const VkAllocationCallbacks* pAllocator) {
+    Guard g(device->lock);
     Image* img = VKO(Image, image);
     if (!img) return;
     if (img->gem && !img->swapchain) cs_flush(*device), gem_close(*device, img->gem);
@@ -165,6 +171,7 @@ VKAPI_ATTR void VKAPI_CALL vkGetImageMemoryRequirements(VkDevice, VkImage image,
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkBindImageMemory(VkDevice device, VkImage image, VkDeviceMemory memory, VkDeviceSize offset) {
+    Guard g(device->lock);
     Image* img = VKO(Image, image);
     img->mem = VKO(Memory, memory), img->offset = offset;
     if (img->tiling == VK_IMAGE_TILING_LINEAR) return VK_SUCCESS;
@@ -192,6 +199,7 @@ VKAPI_ATTR void VKAPI_CALL vkGetImageSubresourceLayout(VkDevice, VkImage image, 
 
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* ci,
                                                  const VkAllocationCallbacks* pAllocator, VkImageView* pView) {
+    Guard g(device->lock);
     auto* v = make<ImageView>(pick(device, pAllocator));
     if (!v) return VK_ERROR_OUT_OF_HOST_MEMORY;
     v->image = VKO(Image, ci->image), v->type = ci->viewType, v->format = ci->format, v->range = ci->subresourceRange;
@@ -208,11 +216,13 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateImageView(VkDevice device, const VkImageV
 }
 
 VKAPI_ATTR void VKAPI_CALL vkDestroyImageView(VkDevice device, VkImageView view, const VkAllocationCallbacks* pAllocator) {
+    Guard g(device->lock);
     destroy(pick(device, pAllocator), VKO(ImageView, view));
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateSampler(VkDevice device, const VkSamplerCreateInfo* ci, const VkAllocationCallbacks* pAllocator,
                                                VkSampler* pSampler) {
+    Guard g(device->lock);
     auto* s = make<Sampler>(pick(device, pAllocator));
     if (!s) return VK_ERROR_OUT_OF_HOST_MEMORY;
     s->ci = *ci;
@@ -222,6 +232,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateSampler(VkDevice device, const VkSamplerC
 }
 
 VKAPI_ATTR void VKAPI_CALL vkDestroySampler(VkDevice device, VkSampler sampler, const VkAllocationCallbacks* pAllocator) {
+    Guard g(device->lock);
     destroy(pick(device, pAllocator), VKO(Sampler, sampler));
 }
 
@@ -229,6 +240,7 @@ VKAPI_ATTR void VKAPI_CALL vkDestroySampler(VkDevice device, VkSampler sampler, 
 
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo* ci,
                                                     const VkAllocationCallbacks* pAllocator, VkShaderModule* pModule) {
+    Guard g(device->lock);
     auto* m = make<ShaderModule>(pick(device, pAllocator));
     if (!m) return VK_ERROR_OUT_OF_HOST_MEMORY;
     if (!m->words.append(ci->pCode, ci->codeSize / 4u)) return destroy(pick(device, pAllocator), m), VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -237,6 +249,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateShaderModule(VkDevice device, const VkSha
 }
 
 VKAPI_ATTR void VKAPI_CALL vkDestroyShaderModule(VkDevice device, VkShaderModule module, const VkAllocationCallbacks* pAllocator) {
+    Guard g(device->lock);
     destroy(pick(device, pAllocator), VKO(ShaderModule, module));
 }
 
@@ -497,6 +510,7 @@ VKAPI_ATTR void VKAPI_CALL vkGetRenderAreaGranularity(VkDevice, VkRenderPass, Vk
 
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateFramebuffer(VkDevice device, const VkFramebufferCreateInfo* ci,
                                                    const VkAllocationCallbacks* pAllocator, VkFramebuffer* pFb) {
+    Guard g(device->lock);
     auto* fb = make<Framebuffer>(pick(device, pAllocator));
     if (!fb) return VK_ERROR_OUT_OF_HOST_MEMORY;
     fb->width = ci->width, fb->height = ci->height, fb->layers = ci->layers;
@@ -507,6 +521,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateFramebuffer(VkDevice device, const VkFram
 }
 
 VKAPI_ATTR void VKAPI_CALL vkDestroyFramebuffer(VkDevice device, VkFramebuffer fb, const VkAllocationCallbacks* pAllocator) {
+    Guard g(device->lock);
     destroy(pick(device, pAllocator), VKO(Framebuffer, fb));
 }
 
@@ -783,6 +798,7 @@ VkResult create_graphics(VkDevice device, PipelineCache* cache, const VkGraphics
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(VkDevice device, VkPipelineCache cache, uint32_t n,
                                                          const VkGraphicsPipelineCreateInfo* ci,
                                                          const VkAllocationCallbacks* pAllocator, VkPipeline* pPipelines) {
+    Guard g(device->lock);
     VkResult res = VK_SUCCESS;
     for (uint32_t i = 0; i < n; ++i) {
         Pipeline* p = nullptr;
@@ -820,6 +836,7 @@ VkResult create_compute(VkDevice device, PipelineCache* cache, const VkComputePi
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(VkDevice device, VkPipelineCache cache, uint32_t n,
                                                         const VkComputePipelineCreateInfo* ci,
                                                         const VkAllocationCallbacks* pAllocator, VkPipeline* pPipelines) {
+    Guard g(device->lock);
     VkResult res = VK_SUCCESS;
     for (uint32_t i = 0; i < n; ++i) {
         Pipeline* p = nullptr;
@@ -831,5 +848,6 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(VkDevice device, VkPipel
 }
 
 VKAPI_ATTR void VKAPI_CALL vkDestroyPipeline(VkDevice device, VkPipeline pipeline, const VkAllocationCallbacks* pAllocator) {
+    Guard g(device->lock);
     pipeline_free(device, VKO(Pipeline, pipeline), pick(device, pAllocator));
 }

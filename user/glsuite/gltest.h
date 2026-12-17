@@ -14,6 +14,7 @@ constexpr int kN = 32;
 using Image = GLfloat[kN][kN][4];
 inline Image g_px;
 inline bool g_ok, g_no_memory; // of the running test
+inline char g_lacks[64]; // what the running test found missing: it is skipped
 
 inline const char* const kVs = "#version 150\nvoid main() { gl_Position = vec4(gl_VertexID == 1 ? 3 : -1, gl_VertexID == 2 ? 3 : -1, 0.5, 1); }";
 

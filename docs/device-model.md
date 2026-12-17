@@ -91,3 +91,13 @@ To move device register I/O completely out of the HAL into standalone user-space
 2. `kAllocDma` — allocate contiguous physical pages returning `(va, pa)` for descriptor rings / virtqueues.
 3. `kIrqBind` / `kIrqAck` — forward the device's IRQ line as a pollable fd (`kPoll`).
 4. Dynamic driver spawning by `devmgr` from `/boot` or `/ext2/sbin` with only that device's scoped handle.
+
+## Descriptors of a server that ended
+
+- A descriptor names its server by endpoint and epoch (`service_of()` in `kern/main.cc`). Once the server has ended it
+  reaches no server of another path, even when one takes the endpoint.
+- A descriptor without a fid (exact path without `kServeOpenNotify`, such as `/dev/cons`) goes on with the next server of
+  the same path.
+- A descriptor with a fid (`kServePrefix`, `kServeOpenNotify`) ends with its server, as fids mean nothing to the next one.
+  Once there is one, reads and writes fail with `kErrReset`; closing it tells the new server nothing. Open the file again.
+- Test: `libctest serve`, part of the shell's `libctest` (`[sh] server_descriptors OK`). It needs the right to run servers.
