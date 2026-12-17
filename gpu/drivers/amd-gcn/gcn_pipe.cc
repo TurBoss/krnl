@@ -610,8 +610,8 @@ void pipe_caps_hook(FbDev* self, abi::PipeCaps& c) {
     c.max_cs_threads = 1024u, c.max_cs_size_x = c.max_cs_size_y = 1024u, c.max_cs_size_z = 64u;
     c.max_cs_shared = 32768u, c.max_cs_storage_bufs = P::kMaxStorageBufs, c.max_cs_images = kGcnMaxImages;
     c.max_texel_buffer = kGcnMaxTexelBuffer;
-    // graphics stages access storage buffers through V#s in their texture table (32-bit byte offsets), images
-    // through the image table it points to
+    // graphics stages access storage buffers (32-bit byte offsets) and images through the tables their texture
+    // table points to
     c.max_gfx_storage_bufs = kGcnGfxSbufs, c.max_storage_range = 1u << 31;
     if (gcn_dev(self)->gfx_stores) {
         c.features2 |= abi::kPipeFeat2FragmentStores | abi::kPipeFeat2VertexStores;
@@ -1639,13 +1639,21 @@ uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t m
         write_vsharp(ttab + kGcnStippleDescDw, ttab_mc + kGcnStippleRowsDw * 4u, 0u, 32u * 4u, kGcnBufFmt32,
                      kGcnBufNumUint, swz);
     }
-    // Read-only storage buffers of a graphics stage: raw dword V#s clamped to the bound range
-    for (uint32_t b = 0u; b < kGcnGfxSbufs; ++b) {
-        const P::Mem& m = st.gfx_sbuf[stg][b];
-        if (!((sbuf_mask >> b) & 1u) || m.size == 0u) continue;
-        const uint8_t swz[4] = {4u, 5u, 6u, 7u};
-        const uint32_t n = static_cast<uint32_t>(m.size > 0xFFFFFFFCu ? 0xFFFFFFFCu : m.size & ~uint64_t{3});
-        write_vsharp(ttab + kGcnGfxSbufDescDw + b * 4u, d->vram_mc_base + m.vram, 0u, n, kGcnBufFmt32, kGcnBufNumFloat, swz);
+    // Storage buffers of a graphics stage: a table of raw dword V#s clamped to the bound ranges, up to the highest used
+    if (sbuf_mask) {
+        const uint32_t nb = 32u - static_cast<uint32_t>(__builtin_clz(sbuf_mask));
+        volatile uint32_t* sv = nullptr;
+        const uint64_t sv_mc = gcn_alloc_vb(d, nb * 16u, &sv);
+        for (uint32_t b = 0u; b < nb; ++b) {
+            const P::Mem& m = st.gfx_sbuf[stg][b];
+            for (uint32_t k = 0u; k < 4u; ++k) sv[b * 4u + k] = 0u;
+            if (!((sbuf_mask >> b) & 1u) || m.size == 0u) continue;
+            const uint8_t swz[4] = {4u, 5u, 6u, 7u};
+            const uint32_t n = static_cast<uint32_t>(m.size > 0xFFFFFFFCu ? 0xFFFFFFFCu : m.size & ~uint64_t{3});
+            write_vsharp(sv + b * 4u, d->vram_mc_base + m.vram, 0u, n, kGcnBufFmt32, kGcnBufNumFloat, swz);
+        }
+        ttab[kGcnGfxSbufPtrDw] = abi::cpu_to_le32(static_cast<uint32_t>(sv_mc));
+        ttab[kGcnGfxSbufPtrDw + 1u] = abi::cpu_to_le32(static_cast<uint32_t>(sv_mc >> 32));
     }
     ttab[kGcnGfxImgPtrDw] = abi::cpu_to_le32(static_cast<uint32_t>(img_mc));
     ttab[kGcnGfxImgPtrDw + 1u] = abi::cpu_to_le32(static_cast<uint32_t>(img_mc >> 32));

@@ -656,10 +656,10 @@ struct Cg {
         meta.cbuf_mask |= 1u << buf;
         return table_desc(cb_desc[buf], r_cb, buf);
     }
-    // CS: the storage buffer table; graphics stages: their V#s in the texture table
+    // CS: the storage buffer table; graphics stages: the table at the address in the texture table
     Opd sbuf_desc(uint32_t unit) {
         meta.sbuf_mask |= 1u << unit;
-        return table_desc(sb_desc[unit], r_sbuf, unit, cs ? 0u : kGcnGfxSbufDescDw * 4u);
+        return table_desc(sb_desc[unit], r_sbuf, unit);
     }
     // Storage image table entry e (GcnImgEntry): the T# or V#, then w, h, d, pitch, slice, shift, atomics, tsharp
     Opd img_desc(uint32_t e) { return table_desc(im_desc[e], r_img, 0, e * kGcnImgEntryBytes, 8); }
@@ -936,8 +936,8 @@ struct Cg {
 // Dword c at s0.x + 4c of storage buffer `unit` or shared memory; unaligned or out-of-range dwords read 0 and are not
 // written (gpu::sw compute). Buffers: unaligned lanes move past the V# range (num_records = size & ~3), which drops
 // the access; atomics also mask their result. Shared memory: EXEC holds the lanes inside for each dword.
-// Graphics stages: their kGcnGfxSbufs V#s in the texture table; fragment shaders store and add only for the live
-// pixels, not the helper lanes (r_live, as ACO's exact mode)
+// Graphics stages: kGcnGfxSbufs V#s in the table at the address in the texture table; fragment shaders store and add
+// only for the live pixels, not the helper lanes (r_live, as ACO's exact mode)
 bool Cg::emit_mem(const S::Inst& ins) {
     const S::Op op = ins.op;
     if (!cs && (op == S::Op::kLdS || op == S::Op::kStS || op == S::Op::kAtomS || op == S::Op::kBarrier)) return false;
@@ -3209,7 +3209,6 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
     g.regs[g.r_wave_off].flags = kRegWhole;
     g.regs[g.r_cb].flags = kRegWhole; // descriptor reloads may come after the last use seen now
     g.regs[g.r_tab].flags = kRegWhole;
-    g.r_sbuf = g.r_tab;
     g.r_live = g.vreg(Rc::kS, 2, 2, kRegSpill);
     g.r_run = g.vreg(Rc::kS, 2, 2, kRegSpill);
     if (!g.arrays.empty()) {
@@ -3219,6 +3218,14 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
         g.put(m);
         g.wait_lgkm();
         out_meta.uses_scratch = true;
+    }
+    bool sbufs = false;
+    for (const S::Inst& in : ir.code) sbufs |= in.op == S::Op::kLdG || in.op == S::Op::kStG || in.op == S::Op::kAtomG;
+    if (!g.cs && sbufs) { // graphics stages: the storage buffer table at the address in the texture table
+        const Opd t = g.smrd(kSmLoad2, R(g.r_tab), kGcnGfxSbufPtrDw * 4u, 2);
+        g.r_sbuf = t.v;
+        g.regs[g.r_sbuf].flags |= kRegWhole;
+        g.wait_lgkm();
     }
     if (!g.cs && !ir.images.empty()) { // graphics stages: the image table at the address in the texture table
         if (ir.images.size() > kGcnMaxImages) return false;
