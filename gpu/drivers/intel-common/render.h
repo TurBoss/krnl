@@ -39,6 +39,9 @@ struct HwCaps {
     bool multi_viewport = false; // several viewports, vertex shaders write the layer and viewport index
     uint32_t cs_threads = eu::kMaxCsThreads; // most of a workgroup
     bool cs_indirect = true;     // the GPU reads the counts of indirect dispatches
+    bool cull_distance = false;  // Sem::kCullDist
+    bool stencil_views = false;  // textures read the stencil of packed depth formats (Texture::stencil)
+    bool empty_samples = false;  // multisampled draws without targets (State::empty_samples)
     bool gs_streams = false;     // geometry programs write stream output, vertices are URB entries of their own
 };
 const HwCaps& hw_caps(const Device& d); // of each driver
@@ -265,7 +268,7 @@ struct OpenDraws {
     };
     Batch writes, draws;
     bool open = false;
-    uint32_t nrt = 0, samples = 1;
+    uint32_t nrt = 0, samples = 1, fb_width = 0, fb_height = 0;
     UrbRows urb;
     HwSurf rt[gpu::pipe::kMaxTargets], depth, stencil;
     bool has_depth = false, has_stencil = false;

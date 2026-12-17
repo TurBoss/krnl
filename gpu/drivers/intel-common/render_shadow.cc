@@ -298,6 +298,7 @@ bool depth_supported(Device& d, const P::Surface& zs) {
 
 bool tex_supported(Device& d, const P::Texture& t) {
     if (fmt_tex(t.fmt) == kNoSurfaceFormat) return no(d, "texture format", pipe_ev(t.fmt));
+    if (t.stencil && (!hw_caps(d).stencil_views || !P::fmt_has_stencil(t.fmt))) return no(d, "stencil view", pipe_ev(t.fmt));
     if (t.target == abi::PipeTexTarget::kBuffer)
         return (t.width && t.width <= kMaxTexelBuffer && !P::fmt_info(t.fmt).compressed && !(t.mem.vram % P::fmt_info(t.fmt).bytes)) ||
                no(d, "buffer texture range", t.width);
@@ -438,6 +439,16 @@ bool depth_clear(Device& d, const P::Surface& zs, const P::Rect& r, bool depth, 
     return true;
 }
 
+// The stencil of the linear texels or of its own multisampled surface as unsigned integer in red, G and B 0, A 1
+static bool stencil_view(const P::Texture& t, HwSurf& out) {
+    Aspect a;
+    if (!aspect(t.fmt, ShadowKind::kStencil, a)) return false;
+    const uint8_t stencil[4] = {static_cast<uint8_t>(4 + (t.samples > 1 ? 0 : a.channel)), 0, 0, 1};
+    out.format = t.samples > 1 ? a.view : a.linear, out.integer = true;
+    for (uint32_t k = 0; k < 4; ++k) out.swizzle[k] = t.swizzle[k] < 4 ? stencil[t.swizzle[k]] : channel_select(t.swizzle[k]);
+    return true;
+}
+
 bool tex_surface(Device& d, const P::Texture& t, HwSurf& out) {
     Render& r = *d.r3d;
     if (!tex_supported(d, t)) return false;
@@ -446,6 +457,7 @@ bool tex_surface(Device& d, const P::Texture& t, HwSurf& out) {
     out.format = fmt_tex(t.fmt), out.integer = fi.kind == P::kUint || fi.kind == P::kSint;
     out.width = t.width, out.height = t.height;
     for (uint32_t k = 0; k < 4; ++k) out.swizzle[k] = channel_select(t.swizzle[k]);
+    if (t.stencil && !stencil_view(t, out)) return false;
     if (t.target == abi::PipeTexTarget::kBuffer) {
         out.type = kSurftypeBuffer, out.pitch = fi.bytes, out.bytes = uint64_t{t.width} * fi.bytes;
         out.addr = pool_va(d, t.mem.vram);
