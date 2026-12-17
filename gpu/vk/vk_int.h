@@ -58,8 +58,50 @@ inline uint32_t storage_range(const abi::PipeCaps& c) {
 }
 bool drm_open(Conn& c);                                       // connects and fills c; refcounted
 void drm_close();
-bool drm_call(const abi::DrmReq& req, abi::DrmResp* resp);    // true when resp.status == 0
-uint8_t* drm_shm(uint32_t& shm_id, size_t& bytes);            // window shared with gpu-srv; first 64 bytes for requests
+// Sleeping lock word: 0 free, 1 held, 2 held and waited for; the transport sleeps and wakes
+void lock_wait(volatile uint32_t* w, uint32_t v); // returns after a wake or when *w != v, or for no reason
+void lock_wake(volatile uint32_t* w);
+struct Lock {
+    volatile uint32_t w = 0;
+    void lock() {
+        uint32_t e = 0;
+        if (__atomic_compare_exchange_n(&w, &e, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+        while (__atomic_exchange_n(&w, 2u, __ATOMIC_ACQUIRE)) lock_wait(&w, 2);
+    }
+    void unlock() {
+        if (__atomic_exchange_n(&w, 0u, __ATOMIC_RELEASE) == 2) lock_wake(&w);
+    }
+};
+class Guard {
+    Lock& l_;
+
+public:
+    explicit Guard(Lock& l) : l_(l) { l_.lock(); }
+    ~Guard() { l_.unlock(); }
+    Guard(const Guard&) = delete;
+    Guard& operator=(const Guard&) = delete;
+};
+inline constexpr size_t kWindowBytes = 64u * 1024u; // of a Window, transports provide this many
+// Transport side of Window: get returns the slot that owns the memory, nullptr without one
+void* window_get(uint8_t*& data, uint32_t& id, size_t& bytes);
+void window_put(void* slot);
+bool window_call(void* slot, const abi::DrmReq& req, abi::DrmResp* resp);
+// A window shared with gpu-srv for the calling thread while it lives; the first sizeof(DrmReq) bytes carry the
+// request, requests name it with cs_shm_id = id
+struct Window {
+    uint8_t* data = nullptr;
+    uint32_t id = 0;
+    size_t bytes = 0;
+    void* slot;
+    Window() : slot(window_get(data, id, bytes)) {}
+    ~Window() { window_put(slot); }
+    Window(const Window&) = delete;
+    Window& operator=(const Window&) = delete;
+    uint8_t* payload() const { return data + sizeof(abi::DrmReq); }
+    size_t payload_bytes() const { return bytes > sizeof(abi::DrmReq) ? bytes - sizeof(abi::DrmReq) : 0; }
+    bool call(const abi::DrmReq& req, abi::DrmResp* resp) { return window_call(slot, req, resp); } // true: status 0
+};
+bool drm_call(const abi::DrmReq& req, abi::DrmResp* resp);    // without payload; true when resp.status == 0
 uint8_t* buf_map(uint32_t shm_id, size_t bytes);              // pages of a buffer shared with the GPU (kDrmCapShmBuffer)
 void buf_unmap(uint32_t shm_id);
 
@@ -308,6 +350,7 @@ struct Swapchain {
 struct Display {
     VkDisplayModeParametersKHR mode{};
     bool queried = false;
+    Lock lock; // of the first query
 };
 
 // --- Command stream ---
@@ -383,6 +426,7 @@ struct VkDevice_T {
     uint32_t scratch = 0;                     // GEM buffer for image to image copies
     uint32_t scratch_bytes = 0;
     vki::Vec<uint32_t> tex_temp;              // per-submission textures (texel buffer copies), closed after flush
+    vki::Lock lock;                           // of everything here: entry points touching the device take it
     const VkAllocationCallbacks* a() const { return has_alloc ? &alloc : nullptr; }
 };
 

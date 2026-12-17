@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
 #include <time.h>
 
 #include "core/util/bptc.h"
@@ -22,10 +23,10 @@ constexpr VkFormat kColorFmt = VK_FORMAT_R8G8B8A8_UNORM;
 int g_checks = 0, g_failures = 0;
 const char* g_test = "";
 
-bool check(bool ok, const char* what) {
-    ++g_checks;
+bool check(bool ok, const char* what) { // also from the threads of test_threads
+    __atomic_fetch_add(&g_checks, 1, __ATOMIC_RELAXED);
     if (!ok) {
-        ++g_failures;
+        __atomic_fetch_add(&g_failures, 1, __ATOMIC_RELAXED);
         printf("[vksuite] FAIL %s: %s\n", g_test, what);
     }
     return ok;
@@ -5601,6 +5602,105 @@ void test_graphics_stores() {
     free_image(rt), free_image(img), free_buffer(vb), free_buffer(fb);
 }
 
+// Threads at once on one device: each creates buffers, memory, shader modules and pipelines, records copies in a
+// command buffer of its own pool and submits them (the queue under a lock, as Vulkan requires), then waits on its
+// fence while the others go on
+struct ThreadJob {
+    uint32_t index = 0;
+    VkRenderPass rp = VK_NULL_HANDLE;
+    pthread_mutex_t* queue_lock = nullptr;
+    uint32_t bad = 0, rounds = 0;
+};
+
+void* thread_job(void* arg) {
+    auto& j = *static_cast<ThreadJob*>(arg);
+    constexpr uint32_t kRounds = 6, kWords = 1024;
+    VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    if (vkCreateCommandPool(C.dev, &pci, nullptr, &pool) != VK_SUCCESS) return ++j.bad, nullptr;
+    VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    ai.commandPool = pool, ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, ai.commandBufferCount = 1;
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    const VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    if (vkAllocateCommandBuffers(C.dev, &ai, &cb) != VK_SUCCESS || vkCreateFence(C.dev, &fci, nullptr, &fence) != VK_SUCCESS)
+        return ++j.bad, nullptr;
+    for (uint32_t r = 0; r < kRounds; ++r) {
+        Buf src = make_buffer(kWords * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT), dst = make_buffer(kWords * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        if (!src.map || !dst.map) {
+            ++j.bad;
+            continue;
+        }
+        auto* sw = reinterpret_cast<uint32_t*>(src.map);
+        for (uint32_t k = 0; k < kWords; ++k) sw[k] = j.index << 24 | r << 16 | k;
+        memset(dst.map, 0, kWords * 4);
+        VkShaderModule vs = MODULE(kSpv_color_vert), fs = MODULE(kSpv_color_frag);
+        PipeDesc pd;
+        pd.vs = vs, pd.fs = fs, pd.layout = G.push_layout, pd.rp = j.rp, pd.cull = r & 1 ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE;
+        VkPipeline p = make_pipeline(pd);
+        j.bad += p == VK_NULL_HANDLE;
+        vkResetCommandBuffer(cb, 0);
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vkBeginCommandBuffer(cb, &bi);
+        const VkBufferCopy half[2] = {{0, 0, kWords * 2}, {kWords * 2, kWords * 2, kWords * 2}};
+        vkCmdCopyBuffer(cb, src.buf, dst.buf, 2, half);
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+        vkEndCommandBuffer(cb);
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.commandBufferCount = 1, si.pCommandBuffers = &cb;
+        vkResetFences(C.dev, 1, &fence);
+        pthread_mutex_lock(j.queue_lock);
+        const VkResult sr = vkQueueSubmit(C.queue, 1, &si, fence);
+        pthread_mutex_unlock(j.queue_lock);
+        if (sr != VK_SUCCESS || vkWaitForFences(C.dev, 1, &fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) ++j.bad;
+        const auto* dw = reinterpret_cast<const uint32_t*>(dst.map);
+        for (uint32_t k = 0; k < kWords; ++k) j.bad += dw[k] != sw[k];
+        if (p) vkDestroyPipeline(C.dev, p, nullptr);
+        vkDestroyShaderModule(C.dev, vs, nullptr), vkDestroyShaderModule(C.dev, fs, nullptr);
+        free_buffer(src), free_buffer(dst);
+        ++j.rounds;
+    }
+    vkDestroyFence(C.dev, fence, nullptr);
+    vkDestroyCommandPool(C.dev, pool, nullptr);
+    return nullptr;
+}
+
+void test_threads() {
+    g_test = "threads";
+#if !__STDC_HOSTED__
+    // the krnl heap needs its lock first (usr::malloc from several threads)
+    if (!getenv("VKSUITE_THREADS")) {
+        printf("[vksuite] skip %s: set VKSUITE_THREADS=1 once usr::malloc is thread-safe\n", g_test);
+        return;
+    }
+#endif
+    constexpr uint32_t kThreads = 4;
+    VkRenderPass rp = make_pass(1, VK_FORMAT_UNDEFINED);
+    pthread_mutex_t ql;
+    pthread_mutex_init(&ql, nullptr);
+    ThreadJob jobs[kThreads];
+    pthread_t th[kThreads];
+    bool started[kThreads] = {};
+    for (uint32_t i = 0; i < kThreads; ++i) {
+        jobs[i].index = i, jobs[i].rp = rp, jobs[i].queue_lock = &ql;
+        started[i] = pthread_create(&th[i], nullptr, thread_job, &jobs[i]) == 0;
+        check(started[i], "pthread_create");
+    }
+    for (uint32_t i = 0; i < kThreads; ++i) {
+        if (!started[i]) continue;
+        pthread_join(th[i], nullptr);
+        char msg[96];
+        snprintf(msg, sizeof(msg), "thread %u: %u rounds, %u wrong words or failed calls", i, jobs[i].rounds, jobs[i].bad);
+        check(jobs[i].rounds == 6 && !jobs[i].bad, msg);
+    }
+    pthread_mutex_destroy(&ql);
+    vkDestroyRenderPass(C.dev, rp, nullptr);
+}
+
 // Rasterizer discard: the draw still runs its vertex shader, whose stores and atomics land and whose input
 // stages count in pipeline statistics; no fragment runs and the target keeps its clear colour
 void test_discard_stores() {
@@ -6038,6 +6138,7 @@ extern "C" int main() { // krnl libc entry
         test_texture_units();
         test_graphics_stores();
         test_discard_stores();
+        test_threads();
         shutdown();
     }
     printf("[vksuite] %d checks, %d failures\n", g_checks, g_failures);

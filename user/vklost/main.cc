@@ -208,12 +208,11 @@ struct Dev {
 
 // What the server counts for this process
 void counts(uint32_t guilty, uint32_t innocent, uint32_t unknown) {
-    uint32_t id;
-    size_t bytes;
-    const uint8_t* res = vki::drm_shm(id, bytes) + sizeof(abi::DrmReq);
+    vki::Window w;
+    const uint8_t* res = w.payload();
     abi::DrmReq r{};
-    r.op = static_cast<uint32_t>(abi::DrmOp::kResetStatus), r.cs_shm_id = id, r.cs_shm_off = sizeof(abi::DrmReq);
-    check(vki::drm_call(r, nullptr), "reset status");
+    r.op = static_cast<uint32_t>(abi::DrmOp::kResetStatus), r.cs_shm_id = w.id, r.cs_shm_off = sizeof(abi::DrmReq);
+    check(w.call(r, nullptr), "reset status");
     const uint32_t g = abi::rd_le32(res + 4), i = abi::rd_le32(res + 8), u = abi::rd_le32(res + 12);
     printf("%s: guilty %u, innocent %u, unknown %u, flags %x\n", who, g, i, u, abi::rd_le32(res + 16));
     check(g == guilty && i == innocent && u == unknown, "the counts");
