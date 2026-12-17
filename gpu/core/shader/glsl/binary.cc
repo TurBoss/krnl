@@ -100,7 +100,7 @@ bool save(const Program& p, uint32_t key, Vec<uint8_t>& out) {
     return true;
 }
 
-bool load(const uint8_t* data, size_t n, uint32_t key, Program& p) {
+static bool load_all(const uint8_t* data, size_t n, uint32_t key, Program& p) {
     Load a{data, n};
     Header h{};
     a.pod(h);
@@ -109,7 +109,11 @@ bool load(const uint8_t* data, size_t n, uint32_t key, Program& p) {
     if (hash(a.p, a.left, 0x811c9dc5u) != h.sum) return false;
     fields(a, p);
     if (a.ok) log_str(p.log, "");
-    return p.ok = a.ok && !a.left && !p.log.failed();
+    return a.ok && !a.left;
+}
+
+bool load(const uint8_t* data, size_t n, uint32_t key, Program& p) {
+    return fill(p, [&](Program& made) { return load_all(data, n, key, made); });
 }
 
 } // namespace gpu::shader::glsl

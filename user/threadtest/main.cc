@@ -15,6 +15,7 @@
 #include "libc/unistd.h"
 #include "usr/usr.h"
 #include "../common/ring_client.h"
+#include "../common/session.h"
 
 namespace {
 
@@ -346,6 +347,79 @@ void test_usr_heap() {
     busy.join();
 }
 
+// Sessions: what a piece of work allocated is gone when one of its allocations fails.
+constexpr size_t kTooMuch = ~size_t{0} / 4; // refused by the heap itself
+
+// Blocks of many sizes, some freed or resized; then one that fails or not
+void work(unsigned seed, bool fail, void** out) {
+    uint8_t* p[40];
+    for (unsigned i = 0; i < 40; ++i) {
+        p[i] = static_cast<uint8_t*>(usr::malloc(1 + (seed = seed * 1103515245u + 12345u) % 3000));
+        p[i][0] = static_cast<uint8_t>(i);
+    }
+    for (unsigned i = 0; i < 40; i += 3) usr::free(p[i]);
+    for (unsigned i = 1; i < 40; i += 3) p[i] = static_cast<uint8_t*>(usr::realloc(p[i], 100 * i));
+    for (unsigned i = 1; i < 40; i += 3) check(p[i][0] == i, "block resized in a session", i);
+    if (fail) (void)usr::realloc(p[1], kTooMuch), check(false, "an allocation that cannot succeed came back");
+    for (unsigned i = 1; i < 40; ++i)
+        if (i % 3) out ? void(out[i] = p[i]) : usr::free(p[i]);
+}
+
+void* session_worker(void* arg) {
+    const auto me = static_cast<unsigned>(number(arg));
+    for (unsigned i = 0; i < 400; ++i) {
+        const bool fail = (i + me) % 3 == 0;
+        check(usr::Session::run([&] { work(i * 8 + me, fail, nullptr); }) == !fail, "session of a thread", i);
+        check(!usr::heap_session(), "session left open", i);
+    }
+    return nullptr;
+}
+
+void test_sessions() {
+    void* kept[40] = {};
+    check(usr::Session::run([&] { work(1, false, kept); }), "session");
+    for (void* p : kept) usr::free(p); // ordinary blocks now
+
+    // 3 GiB in all if nothing came back
+    for (int i = 0; i < 3000; ++i) check(!usr::Session::run([] { usr::malloc(1u << 20), usr::malloc(kTooMuch); }), "failure", i);
+    void* const big = usr::malloc(1u << 20);
+    check(big != nullptr, "memory of failed sessions");
+    usr::free(big);
+
+    // nested: a failure inside ends only the inner one; its blocks belong to the outer one otherwise
+    for (int inner = 0; inner < 2; ++inner)
+        for (int outer = 0; outer < 2; ++outer) {
+            bool inside = false, after = false;
+            char* volatile text = nullptr;
+            const bool done = usr::Session::run([&] {
+                char* const mine = static_cast<char*>(usr::malloc(500));
+                strcpy(mine, "outer");
+                inside = usr::Session::run([&] { text = static_cast<char*>(usr::malloc(50)), strcpy(text, "inner"), work(2, inner, nullptr); });
+                after = strcmp(mine, "outer") == 0 && (inner || strcmp(text, "inner") == 0);
+                if (outer) usr::malloc(kTooMuch);
+                usr::free(mine);
+            });
+            check(inside == !inner && after && done == !outer, "nested sessions", inner * 2 + outer);
+            if (!inner && !outer) usr::free(text);
+        }
+
+    // another thread frees a block while the session goes on
+    for (int fail = 0; fail < 2; ++fail)
+        check(usr::Session::run([&] {
+            void* p[3];
+            for (void*& q : p) q = usr::malloc(1000);
+            pthread_t t;
+            pthread_create(&t, nullptr, [](void* q) { return usr::free(q), q; }, p[1]);
+            pthread_join(t, nullptr);
+            usr::free(p[0]);
+            if (fail) usr::malloc(kTooMuch);
+            usr::free(p[2]);
+        }) == !fail, "block freed by another thread", fail);
+
+    Group(8, session_worker).join();
+    check(!usr::heap_session(), "session of the first thread");
+}
+
 // Detached threads come and go without using up the address space.
 void* leave(void*) {
     sem_post(&g_sem);
@@ -525,7 +599,7 @@ extern "C" int main() {
         const char* name;
         void (*run)();
     } const tests[] = {{"local", test_local_data}, {"locks", test_locks}, {"waits", test_waits}, {"files", test_files}, {"heap", test_heap},
-                       {"usr heap", test_usr_heap},
+                       {"usr heap", test_usr_heap}, {"sessions", test_sessions},
                        {"detached", test_detached}, {"exit", test_exit}, {"processes", test_processes}};
     for (const auto& t : tests) {
         const long t0 = ms_now();

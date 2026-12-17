@@ -100,6 +100,33 @@ template <class Match, class Apply> const char* fuse_pairs(Lir& L, unsigned ys_m
     return L.code.resize(w) ? nullptr : "out of memory";
 }
 
+// Register load of a constant: long immediate move or c[] word without address register into one scalar vreg
+bool const_load(const Lir& L, const LInst& in) {
+    if (in.kind != Kind::kNormal || in.defs != 1 || in.partial || in.slot[0].v == kNoV || in.slot[0].sub || in.slot[0].half ||
+        L.vregs[in.slot[0].v].fixed >= 0 || L.vregs[in.slot[0].v].size != 1 || in.imp_n)
+        return false;
+    for (unsigned k = 1; k < kSlots; ++k)
+        if (in.slot[k].v != kNoV) return false;
+    const uint32_t l = g80::lo(in.bits), h = g80::hi(in.bits);
+    const bool imm = (l & ~(0x3fu << 16)) == 0x10008001u && (h & 3) == 3 && !(h >> 28);
+    const bool cb = !in.predicated() && (l & 0xfc0001ffu) == 0x10000001u && (h & ~(0xfu << 22)) == 0x2400c780u;
+    return imm || cb;
+}
+// Defs per vreg, saturating at 2
+bool def_counts(const Lir& L, Vec<uint8_t>& ndef) {
+    if (!ndef.resize(L.vregs.size())) return false;
+    for (uint8_t& d : ndef) d = 0;
+    for (const LInst& in : L.code) for_defs(in, [&](uint32_t v) { ndef[v] += ndef[v] < 2; });
+    return true;
+}
+// Replaces vreg uses through map
+void rename(Lir& L, const Vec<uint32_t>& map) {
+    for (LInst& in : L.code)
+        for (unsigned k = 0; k < kSlots; ++k)
+            if (in.slot[k].v != kNoV) in.slot[k].v = map[in.slot[k].v];
+    for (uint32_t& v : L.imp) v = map[v];
+}
+
 } // namespace
 
 // "st b32 l[off] $r" without predicate or address register: off, else -1
@@ -878,6 +905,138 @@ const char* fuse_outputs(Lir& L) {
     for (size_t i = 0; i < L.code.size(); ++i)
         if (!into[i] || into[i] == ~0u) L.code[w++] = L.code[i];
     return L.code.resize(w) ? nullptr : "out of memory";
+}
+
+// Immediates and c[] words loaded into a register inside a loop are loaded in front of the outermost loop entered
+// only through its top that keeps the register peak of the program; the loads of one constant there become one
+const char* hoist_consts(Lir& L) {
+    const size_t n = L.code.size();
+    // registers live after each instruction and their peak
+    Vec<uint32_t> pr, live;
+    Live lv;
+    if (const char* e = liveness(L, lv)) return e;
+    if (!pr.resize(n) || !live.resize(lv.words)) return "out of memory";
+    uint32_t peak = 0;
+    for (size_t b = 0; b < lv.nb; ++b) {
+        uint32_t cnt = 0;
+        for (size_t w = 0; w < lv.words; ++w) live[w] = lv.lout[b * lv.words + w];
+        for (uint32_t v = 0; v < L.vregs.size(); ++v)
+            if ((live[v / 32] >> (v % 32)) & 1) cnt += L.vregs[v].size;
+        for (uint32_t i = lv.bstart[b + 1]; i-- > lv.bstart[b];) {
+            const LInst& in = L.code[i];
+            pr[i] = cnt, peak = cnt > peak ? cnt : peak;
+            for_defs(in, [&](uint32_t v) {
+                if (!in.partial && !in.predicated() && ((live[v / 32] >> (v % 32)) & 1))
+                    live[v / 32] &= ~(1u << (v % 32)), cnt -= L.vregs[v].size;
+            });
+            for_uses(L, in, [&](uint32_t v) {
+                if (!((live[v / 32] >> (v % 32)) & 1)) live[v / 32] |= 1u << (v % 32), cnt += L.vregs[v].size;
+            });
+        }
+    }
+    Vec<uint8_t> ndef, ends;
+    Vec<uint32_t> pos, to, map, loops;
+    if (!ends.resize(n) || !ndef.resize(L.vregs.size()) || !pos.resize(L.labels) || !to.resize(n) || !map.resize(L.vregs.size())) return "out of memory";
+    for (uint8_t& d : ndef) d = 0;
+    for (size_t i = 0; i < n; ++i) {
+        to[i] = kNoV, ends[i] = 0;
+        if (L.code[i].kind == Kind::kLabel) pos[L.code[i].target] = static_cast<uint32_t>(i);
+        for_defs(L.code[i], [&](uint32_t v) { ndef[v] += ndef[v] < 2; });
+    }
+    bool any = false;
+    // loops: backward branches to a label placed after a fall through and reached from nowhere else outside
+    for (size_t e = 0; e < n; ++e) {
+        const LInst& b = L.code[e];
+        if (b.kind != Kind::kBra || pos[b.target] >= e) continue;
+        const uint32_t s = pos[b.target];
+        if (!s || ends_block(L.code[s - 1].kind)) continue;
+        bool ok = true;
+        for (size_t k = 0; k < n && ok; ++k) {
+            const Kind kk = L.code[k].kind;
+            if ((k < s || k > e) && (kk == Kind::kBra || kk == Kind::kBrk || kk == Kind::kJoinAt || kk == Kind::kPreBrk))
+                ok = pos[L.code[k].target] < s || pos[L.code[k].target] > e;
+        }
+        for (size_t i = s + 1; i < e && ok; ++i)
+            if (const_load(L, L.code[i]) && ndef[L.code[i].slot[0].v] == 1) to[i] = 0;
+        if (ok) loops.push(s), loops.push(static_cast<uint32_t>(e));
+    }
+    // a peak that keeps the warps per multiprocessor: 8192 registers, at most 24 warps of 32 threads (G80 / G86)
+    auto warps = [](uint32_t r) { return r ? (256 / r < 24 ? 256 / r : 24) : 24; };
+    for (const uint32_t w = warps(peak); warps(peak + 1) == w && peak < g80::kMaxGpr;) ++peak;
+    // outermost first, a loop's constants as long as the register peak holds; one register per distinct constant
+    for (size_t i = 0; i < n; ++i) {
+        if (to[i] == kNoV) continue;
+        uint32_t best = kNoV, best_e = 0;
+        for (size_t k = 0; k < loops.size(); k += 2) {
+            const uint32_t s = loops[k], e = loops[k + 1];
+            if (s >= i || e <= i || (best != kNoV && s >= best)) continue;
+            bool dup = false;
+            for (size_t j = s + 1; j < i && !dup; ++j)
+                dup = to[j] == s && ends[j] && L.code[j].bits == L.code[i].bits;
+            uint32_t m = 0;
+            for (size_t j = s; j <= e && !dup; ++j) m = pr[j] > m ? pr[j] : m;
+            if (dup || m < peak) best = s, best_e = e;
+        }
+        to[i] = best;
+        if (best == kNoV) continue;
+        ends[i] = 1, any = true;
+        bool dup = false;
+        for (size_t j = best + 1; j < i && !dup; ++j) dup = to[j] == best && j != i && L.code[j].bits == L.code[i].bits;
+        if (!dup)
+            for (size_t j = best; j <= best_e; ++j) ++pr[j];
+    }
+    if (loops.failed()) return "out of memory";
+    if (!any) return nullptr;
+    Vec<LInst> out;
+    Vec<uint32_t> first; // hoisted loads of the current target: code index of each distinct constant
+    if (!out.reserve(n)) return "out of memory";
+    for (uint32_t v = 0; v < map.size(); ++v) map[v] = v;
+    // hoisted loads per target position, in code order
+    Vec<uint32_t> order;
+    for (size_t i = 0; i < n; ++i)
+        if (to[i] != kNoV) order.push(static_cast<uint32_t>(i));
+    sort_idx(order.data(), order.size(), [&](uint32_t i) { return uint64_t{to[i]} << 32 | i; });
+    size_t oi = 0;
+    for (size_t i = 0; i < n; ++i) {
+        first.clear();
+        for (; oi < order.size() && to[order[oi]] == i; ++oi) {
+            const LInst& c = L.code[order[oi]];
+            bool dup = false;
+            for (const uint32_t f : first)
+                if (L.code[f].bits == c.bits) map[c.slot[0].v] = L.code[f].slot[0].v, dup = true;
+            if (!dup) first.push(order[oi]), out.push(c);
+        }
+        if (to[i] == kNoV) out.push(L.code[i]);
+    }
+    if (out.failed() || order.failed() || first.failed()) return "out of memory";
+    L.code = static_cast<Vec<LInst>&&>(out);
+    rename(L, map);
+    return nullptr;
+}
+
+// A constant loaded again in one block (IF arms merged by if_convert, hoisted loads) reads the first load's register
+const char* same_consts(Lir& L) {
+    Vec<uint8_t> ndef, drop;
+    Vec<uint32_t> map, seen;
+    if (!def_counts(L, ndef) || !map.resize(L.vregs.size()) || !drop.resize(L.code.size())) return "out of memory";
+    for (uint32_t v = 0; v < map.size(); ++v) map[v] = v;
+    bool any = false;
+    for (size_t i = 0; i < L.code.size(); ++i) {
+        const LInst& in = L.code[i];
+        drop[i] = 0;
+        if (in.kind == Kind::kLabel || (i && ends_block(L.code[i - 1].kind))) seen.clear();
+        if (!const_load(L, in) || ndef[in.slot[0].v] != 1) continue;
+        for (const uint32_t k : seen)
+            if (L.code[k].bits == in.bits) map[in.slot[0].v] = L.code[k].slot[0].v, drop[i] = 1, any = true;
+        if (!drop[i] && !seen.push(static_cast<uint32_t>(i))) return "out of memory";
+    }
+    if (!any) return nullptr;
+    size_t w = 0;
+    for (size_t i = 0; i < L.code.size(); ++i)
+        if (!drop[i]) L.code[w++] = L.code[i];
+    if (!L.code.resize(w)) return "out of memory";
+    rename(L, map);
+    return nullptr;
 }
 
 } // namespace fb::nvt::cg

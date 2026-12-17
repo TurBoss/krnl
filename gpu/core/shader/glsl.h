@@ -190,12 +190,14 @@ constexpr uint32_t kShDiscard = 1u << 0, kShFragDepth = 1u << 1, kShFragColor = 
                    kShBufLength = 1u << 11, kShImageSize = 1u << 12, // length() of runtime-sized arrays, imageSize()
                    kShNoSize = 1u << 13, // a storage block array that is not the last member has no size
                    kShStreams = 1u << 14, kShBadStream = 1u << 15, // emits to a vertex stream other than 0, beyond the limit
-                   kShTexSamples = 1u << 16; // textureSamples()
+                   kShPrecise = 1u << 16, // declares a precise variable, member or parameter
+                   kShTexSamples = 1u << 17; // textureSamples()
 
 // A compiled shader: log plus the checked AST link() consumes. Move-only.
 struct Shader {
     Stage stage = Stage::kVertex;
     bool ok = false;
+    bool no_memory = false; // nothing else is valid then
     bool es = false;
     uint16_t version = 110;
     uint16_t es3 = 0; // 300 or 310: GLSL ES 3, based on desktop GLSL version with es false
@@ -412,6 +414,7 @@ constexpr uint32_t kPrgPointSize = 1u << 0, kPrgClipVertex = 1u << 1, kPrgDiscar
 
 struct Program {
     bool ok = false;
+    bool no_memory = false; // nothing else is valid then
     bool compute = false;        // vs is a compute shader, the program's only stage with the index 0 of per-stage arrays
     Module vs, fs, gs, tc, te;   // validated IR
     bool has_gs = false, has_tc = false, has_te = false;

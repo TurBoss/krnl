@@ -17,7 +17,12 @@
 #include "libc/poll.h"
 #include "abi/endian.h"
 
-extern "C" int main(void) {
+bool jump_ok();
+bool serve_ok();
+
+extern "C" int main(int argc, char** argv) {
+    if (argc > 1 && strcmp(argv[1], "serve") == 0) return serve_ok() ? 0 : 1; // needs kCapServer
+    if (!jump_ok()) return 6;
     // 1. Standard POSIX pipe + fork + write + read + waitpid.
     int p[2] = {-1, -1};
     bool fp_ok = false;
@@ -381,5 +386,12 @@ extern "C" int main(void) {
     if (munmap(big, kBig) != 0 || !big_ok) return 5;
 #endif
 
-    return (fp_ok && mem_ok && rng_ok && fs_ok && sock_ok && stdio_ok && env_ok && srv_sock_ok && exec_ok && rf_ok && path_max_ok) ? 0 : 1;
+    const struct {
+        const char* name;
+        bool ok;
+    } parts[] = {{"fp", fp_ok}, {"mem", mem_ok}, {"rng", rng_ok}, {"fs", fs_ok}, {"sock", sock_ok}, {"stdio", stdio_ok}, {"env", env_ok}, {"srv_sock", srv_sock_ok}, {"exec", exec_ok}, {"rf", rf_ok}, {"path_max", path_max_ok}};
+    bool all = true;
+    for (const auto& p : parts)
+        if (!p.ok) printf("[libctest] %s failed\n", p.name), all = false;
+    return all ? 0 : 1;
 }

@@ -11,6 +11,8 @@
 // Registers hold four 32-bit lanes; each op defines how it interprets them (f32, i32, u32).
 // Booleans are 0 / 0xffffffff. All ops are component-wise under the destination write mask
 // except DP2/DP3/DP4 (replicated), the texture ops and the control flow ops.
+// A double is two lanes, low word first: xy is double 0 of a register and zw double 1, a dvec3 or dvec4 takes two
+// registers. Only the ops of class kD know doubles, all others move or change the words.
 // Control flow is structured: IF/ELSE/ENDIF, LOOP/ENDLOOP with BREAK/CONT, KILL, RET.
 namespace gpu::shader {
 
@@ -39,7 +41,7 @@ constexpr uint32_t kMaxCode = 1u << 20; // instructions per module
 constexpr uint32_t kMaxIo = 48;         // inputs, and outputs, of a module
 constexpr uint32_t kMaxPatchIo = 80;    // per vertex and per patch: control shader outputs, evaluation shader inputs
 
-// Source operand. neg/abs apply to float ops only (abs first). rel adds the i32 in
+// Source operand. neg/abs apply to float ops and to the sign of the doubles of kD ops only (abs first). rel adds the i32 in
 // r[rel].rel_comp to index (kTemp inside a declared array, or kConst), or to the vertex number of a geometry or
 // tessellation shader input or of a control shader output. A control shader writes the outputs of its own vertex
 // (kInvocationId) and those of the patch; others see them after a Barrier.
@@ -56,7 +58,7 @@ struct Src {
 struct Dst {
     File file = File::kNone;
     uint8_t mask = kMaskAll;
-    bool sat = false; // clamp float result to [0, 1]
+    bool sat = false; // clamp float or double result to [0, 1]
     uint8_t rel_comp = 0;
     uint32_t index = 0;
     uint32_t rel = kNoRel;
@@ -92,7 +94,13 @@ struct Dst {
     /* from the pixel centre along the axes of kFragCoord; flat inputs keep their value */                             \
     X(InterpC, 1, kF) X(InterpS, 2, kF) X(InterpO, 2, kF)                                                              \
     /* bool: s0.x is not 0 in this or another invocation that runs together with it and executes the instruction */    \
-    X(VoteAny, 1, kI)
+    X(VoteAny, 1, kI)                                                                                                  \
+    /* doubles, see below: double results, double results of 32-bit sources, 32-bit results */                         \
+    X(DAdd, 2, kD) X(DMul, 2, kD) X(DMad, 3, kD) X(DFma, 3, kD) X(DDiv, 2, kD) X(DRcp, 1, kD) X(DSqrt, 1, kD)          \
+    X(DRsq, 1, kD) X(DMin, 2, kD) X(DMax, 2, kD) X(DFloor, 1, kD) X(DCeil, 1, kD) X(DTrunc, 1, kD)                     \
+    X(DRound, 1, kD) /* half to even */ X(DFract, 1, kD) X(DSign, 1, kD)                                               \
+    X(F2D, 1, kD) X(I2D, 1, kD) X(U2D, 1, kD)                                                                          \
+    X(DLt, 2, kD) X(DGe, 2, kD) X(DEq, 2, kD) X(DNe, 2, kD) /* -> bool */ X(D2F, 1, kD) X(D2I, 1, kD) X(D2U, 1, kD)
 
 enum class Op : uint8_t {
 #define GPU_SHADER_OP_ENUM(n, s, c) k##n,
@@ -101,7 +109,7 @@ enum class Op : uint8_t {
         kCount
 };
 
-enum class OpClass : uint8_t { kAny, kF, kI, kTex, kCtl, kMem };
+enum class OpClass : uint8_t { kAny, kF, kI, kTex, kCtl, kMem, kD };
 
 struct OpInfo {
     const char* name;
@@ -109,6 +117,25 @@ struct OpInfo {
     OpClass cls;
 };
 const OpInfo& op_info(Op op);
+
+// Class kD: bits 0 and 1 of the write mask stand for doubles 0 and 1, the others are 0. The x and y entries of a swizzle
+// pick the double (0 or 1) that double 0 and 1 of the result take, z and w are ignored. 32-bit operands of the
+// conversions and 32-bit results (bool, f32, i32, u32) are component k for double k and take neither neg, abs nor sat.
+// Add, mul, fma and conversions are rounded to nearest even (hardware may round differently by GLSL 4.60 section 4.7.1
+// and SPIR-V), DFma once, DMad after the multiplication or not. D2I and D2U truncate and saturate. Comparisons are those of
+// IEEE 754: with a NaN only DNe is true. Open are: whether denormals become 0, which operand DMin and DMax return for a
+// NaN or zeros of both signs, D2I, D2U, DSign and sat of a NaN, DSign of a denormal, the sign of a zero from DSign.
+// The specifications ask of doubles no more precision than of floats; DDiv, DRcp, DSqrt and DRsq here keep 2.5 ulp of the
+// double for normal operands and results.
+constexpr bool is_double(Op op) { return op >= Op::kDAdd && op <= Op::kD2U; }
+constexpr bool double_result(Op op) { return op >= Op::kDAdd && op <= Op::kU2D; }
+constexpr bool double_sources(Op op) { return is_double(op) && !(op >= Op::kF2D && op <= Op::kU2D); }
+// Components that hold the doubles of a mask, and the components a double swizzle reads
+constexpr uint8_t double_words(uint8_t mask) { return static_cast<uint8_t>((mask & 1 ? 0x3 : 0) | (mask & 2 ? 0xc : 0)); }
+constexpr uint8_t double_swizzle(uint8_t s) {
+    const uint8_t x = swz_comp(s, 0) & 1, y = swz_comp(s, 1) & 1;
+    return swz(static_cast<uint8_t>(2 * x), static_cast<uint8_t>(2 * x + 1), static_cast<uint8_t>(2 * y), static_cast<uint8_t>(2 * y + 1));
+}
 
 // Texture ops: s0 = coordinates (shadow reference in the component after the coordinates,
 // array layer after the coordinates and before the reference); TXB s1.x = bias; TXL s1.x = lod;
@@ -156,6 +183,7 @@ struct Inst {
     int8_t offset[3] = {};                 // constant texel offsets of Tex/Txb/Txl/Txd/Txf, kMinTexelOffset..kMaxTexelOffset
     Dst dst;                               // stores: kNone with the components to store in mask
     Src src[3];
+    bool exact = false; // float result neither contracted nor reassociated (GLSL precise / invariant)
 };
 bool has_tex_offset(const Inst& i);
 
@@ -322,6 +350,11 @@ uint32_t vertex_streams(const Module& m);
 // Fragment shaders that have to run once per sample whatever the state: gl_SampleID, gl_SamplePosition, sample inputs
 bool per_sample(const Module& m);
 
+// Operations on doubles the module uses, double_bit() of each
+constexpr uint32_t double_bit(Op op) { return 1u << (static_cast<uint32_t>(op) - static_cast<uint32_t>(Op::kDAdd)); }
+static_assert(static_cast<uint32_t>(Op::kD2U) - static_cast<uint32_t>(Op::kDAdd) < 32);
+uint32_t double_ops(const Module& m);
+
 // Operand helpers
 inline Src rsrc(uint32_t r, uint8_t s = kSwzId) { return {File::kTemp, s, false, false, 0, 0, r, kNoRel}; }
 inline Src isrc(uint32_t i, uint8_t s = kSwzId) { return {File::kInput, s, false, false, 0, 0, i, kNoRel}; }
@@ -374,6 +407,14 @@ bool lower_gather_lodq(const Module& in, const uint8_t* gather_unit, uint16_t lo
                        const uint8_t* seam_unit = nullptr);
 constexpr uint32_t kLodqVec4sPerUnit = 5;
 
+// Copy of in where only the operations of native (double_bit() of each) are left of those on doubles. With native DAdd
+// and DMul the others become these, comparisons and conversions: division and roots are Newton steps within 2.5 ulp.
+// Without them all is 32-bit integer and float operations, where add, mul, fma, division and root round correctly.
+// Denormals become 0, also in quotients and roots of the first case. in_turn puts the large ones of the second case in a
+// loop over both doubles: less code where each component takes an instruction of its own, but more of it is executed.
+// Every value has a temp of its own, compact_temps() packs them.
+bool lower_doubles(const Module& in, uint32_t native, Module& out, bool in_turn = false);
+
 // Drops writes to temps nobody reads and packs the temps by live range: arrays first (overlapping ones share
 // storage), then a linear scan over the rest. var_class[t] != 0 marks temps assigned more than once; without
 // it the pass derives that from the code (several writes, or a write that does not enclose every read).
@@ -386,7 +427,7 @@ bool deserialize(const uint8_t* p, size_t n, Module& m, const char** err = nullp
 // Wire format version: derived from the text of every serialized enum (names, order, op sources and classes),
 // so inserting, reordering or renaming any of them changes it without a manual bump. kWireLayout is the
 // record layout of serialize() and must change with it. Clients and gpu-srv built apart refuse each other.
-constexpr uint32_t kWireLayout = 7;
+constexpr uint32_t kWireLayout = 8; // 8: Inst::exact in bit 1 of the dst.sat byte
 constexpr uint32_t wire_hash(const char* s, uint32_t h) {
     for (; *s; ++s) h = (h ^ static_cast<uint8_t>(*s)) * 16777619u; // FNV-1a
     return (h ^ 0x2cu) * 16777619u;
@@ -394,8 +435,8 @@ constexpr uint32_t wire_hash(const char* s, uint32_t h) {
 #define GPU_SHADER_STR(...) #__VA_ARGS__
 #define GPU_SHADER_XSTR(...) GPU_SHADER_STR(__VA_ARGS__)
 #define GPU_SHADER_OP_TEXT(n, s, c) n s c;
-constexpr uint32_t kWireVersion =
-    wire_hash(GPU_SHADER_XSTR(GPU_SHADER_OPS(GPU_SHADER_OP_TEXT)),
+constexpr uint32_t wire_version(uint32_t layout) {
+    return wire_hash(GPU_SHADER_XSTR(GPU_SHADER_OPS(GPU_SHADER_OP_TEXT)),
               wire_hash(GPU_SHADER_XSTR(GPU_SHADER_TEX_TARGETS),
                         wire_hash(GPU_SHADER_XSTR(GPU_SHADER_SEMS),
                                   wire_hash(GPU_SHADER_XSTR(GPU_SHADER_FILES),
@@ -406,7 +447,10 @@ constexpr uint32_t kWireVersion =
                                                                           wire_hash(GPU_SHADER_XSTR(GPU_SHADER_ATOMS),
                                                                           wire_hash(GPU_SHADER_XSTR(GPU_SHADER_DOMAINS),
                                                                           wire_hash(GPU_SHADER_XSTR(GPU_SHADER_SPACINGS),
-                                                                                    2166136261u ^ kWireLayout)))))))))));
+                                                                                    2166136261u ^ layout)))))))))));
+}
+constexpr uint32_t kWireVersion = wire_version(kWireLayout);
+constexpr uint32_t kWireVersionPrev = wire_version(7); // records of layout 7 (exact false) still deserialize
 #undef GPU_SHADER_OP_TEXT
 
 // Human-readable listing for debugging; returns bytes written excluding NUL (truncates).

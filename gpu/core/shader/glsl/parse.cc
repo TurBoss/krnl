@@ -1806,7 +1806,7 @@ bool Parser::parse_quals(Quals& q) {
         if (interp) q.interp = interp;
         else if (is(T::kCentroid)) q.centroid = true;
         else if (is(T::kSample)) q.sample = true;
-        else if (is(T::kPrecise)) q.precise = true;
+        else if (is(T::kPrecise)) q.precise = true, sh.flags |= kShPrecise;
         else if (is(T::kPatch)) q.patch = true;
         else if (is(T::kInvariant)) q.invariant = true;
         else if (prec) q.prec = prec;
@@ -2314,7 +2314,7 @@ void Parser::io_block(const Quals& q) {
             const uint16_t interp = is(T::kFlat) ? kSymFlat : is(T::kSmooth) ? kSymSmooth : is(T::kNoPerspective) ? kSymNoPersp : 0;
             if (interp && !mq.interp) mq.interp = interp;
             else if ((is(T::kCentroid) || is(T::kSample)) && !mq.aux()) (is(T::kSample) ? mq.sample : mq.centroid) = true;
-            else if (is(T::kPrecise) && !mq.precise) mq.precise = true;
+            else if (is(T::kPrecise) && !mq.precise) mq.precise = true, sh.flags |= kShPrecise;
             else if (is(T::kInvariant) && !mq.invariant && !in) mq.invariant = true;
             else if (is(T::kPatch) && q.patch) {} // repeats the one of the block
             else if (is(in ? T::kIn : T::kOut) && !io) io = true;
@@ -2616,6 +2616,7 @@ void Parser::invariant_stmt() {
 // precise a, b; (GL_ARB_gpu_shader5) names variables of the same scope before their first use
 void Parser::precise_stmt() {
     advance();
+    sh.flags |= kShPrecise;
     do {
         const Token nm = cur();
         if (!expect(T::kIdent, "expected identifier after 'precise'")) return;
@@ -3182,7 +3183,7 @@ void Parser::function(const Type& ret, const Token& name, const Quals* sub) {
     while (!is(T::kRParen) && !dead) {
         Quals q;
         Token qt = cur();
-        if (accept(T::kPrecise)) q.precise = true;
+        if (accept(T::kPrecise)) q.precise = true, sh.flags |= kShPrecise;
         for (;; advance()) {
             const uint8_t prec = any_order() ? prec_qual(cur().kind) : 0;
             if (is(T::kConst)) {
@@ -3194,7 +3195,7 @@ void Parser::function(const Type& ret, const Token& name, const Quals* sub) {
             } else if (prec && !q.prec) {
                 q.prec = prec;
             } else if (relaxed() && is(T::kPrecise) && !q.precise) {
-                q.precise = true;
+                q.precise = true, sh.flags |= kShPrecise;
             } else if (const uint8_t m = mem_qual(cur().kind)) {
                 q.mem |= m;
             } else {
@@ -3755,21 +3756,7 @@ bool image_format(uint32_t gl_enum) {
     return false;
 }
 
-bool compile(Stage stage, const char* src, size_t len, const Options& opt, Shader& out) {
-    return compile_units(stage, &src, &len, 1, opt, out);
-}
-
-bool compile_units(Stage stage, const char* const* src, const size_t* len, uint32_t n, const Options& opt, Shader& out) {
-    // Field-wise reset avoids a memset of a large temporary in freestanding builds
-    out.ok = false, out.flags = 0, out.main = kNoSlot, out.prelude_syms = 0;
-    out.log.reset(), out.names.pool.reset(), out.names.off.reset(), out.names.hash.reset();
-    out.structs.reset(), out.members.reset(), out.syms.reset(), out.nodes.reset(), out.fns.reset();
-    out.edges.reset(), out.lists.reset(), out.consts.reset(), out.globals.reset(), out.inits.reset();
-    for (int k = 0; k < 2; ++k) out.per_vertex[k] = 0, out.per_vertex_bare[k] = false;
-    for (uint32_t& s : out.xfb_stride) s = kNoSlot;
-    for (uint32_t& s : out.local_size) s = 0;
-    out.blocks.reset(), out.io_blocks.reset(), out.gs_has_in = out.gs_has_out = false, out.gs_max_vertices = out.gs_invocations = kNoSlot;
-    out.patch_vertices = kNoSlot, out.tess_set = 0, out.domain = Domain::kTriangles, out.spacing = Spacing::kEqual, out.ccw = true, out.point_mode = false;
+static bool compile_all(Stage stage, const char* const* src, const size_t* len, uint32_t n, const Options& opt, Shader& out) {
     out.stage = stage, out.opt = opt, out.es = opt.es;
     // Each unit is preprocessed on its own; the token streams follow each other, every one ending in EOF
     Vec<Token> toks;
@@ -3925,8 +3912,15 @@ bool compile_units(Stage stage, const char* const* src, const size_t* len, uint3
         ok = false;
     }
     log_str(out.log, "");
-    out.ok = ok;
     return ok;
+}
+
+bool compile(Stage stage, const char* src, size_t len, const Options& opt, Shader& out) {
+    return compile_units(stage, &src, &len, 1, opt, out);
+}
+
+bool compile_units(Stage stage, const char* const* src, const size_t* len, uint32_t n, const Options& opt, Shader& out) {
+    return fill(out, [&](Shader& made) { return compile_all(stage, src, len, n, opt, made); });
 }
 
 } // namespace gpu::shader::glsl
