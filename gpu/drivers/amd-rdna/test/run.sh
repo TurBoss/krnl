@@ -14,6 +14,7 @@ build_test() {
     "$tmp/$name"
 }
 build_test fw
+build_test discovery "$drv"/rdna_discovery.cc
 for dir in "$@"; do "$tmp/fw" "$dir"; done
 build_test queue "$drv"/rdna_queue.cc
 build_test gfx_ring "$drv"/rdna_gfx_ring.cc

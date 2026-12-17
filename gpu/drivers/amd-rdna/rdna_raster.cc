@@ -162,7 +162,7 @@ struct Depth {
 
     bool bind(Frame& f, const P::DepthStencil& ds) {
         auto& s = f.state;
-        if (!layout.init(f.d.read(0x263e), s.width, s.height)) return false;
+        if (!layout.init(f.d.read(f.d.regs.gb_addr_config), s.width, s.height)) return false;
         tiled = f.alloc(layout.bytes, s.depth, 65536);
         if (!tiled || !words.resize(layout.bytes / 4) || !columns.resize(s.width)) return false;
         for (uint32_t x = 0; x < s.width; ++x) columns[x] = layout.offset(x, 0);
@@ -314,7 +314,7 @@ bool native_vertices(Frame& f, const P::State& st, const P::Draw& draw, uint32_t
             if (!dst) return false;
             __builtin_memcpy(dst, c.cpu, c.bytes);
         }
-        raw_buffer(cb + 16 * u.binding, address, c.bytes);
+        raw_buffer(f.d.isa, cb + 16 * u.binding, address, c.bytes);
     }
     bool staged = false;
     for (const auto& io : st.vs_ir->inputs) {
@@ -341,12 +341,12 @@ bool native_vertices(Frame& f, const P::State& st, const P::Draw& draw, uint32_t
                 if (!dst) return false;
                 __builtin_memcpy(dst, src, span);
             }
-            raw_buffer(desc, mc, static_cast<uint32_t>(span));
+            raw_buffer(f.d.isa, desc, mc, static_cast<uint32_t>(span));
         } else {
             auto* dst = f.alloc(16, mc);
             if (!dst) return false;
             for (uint32_t j = 0; j < 4; ++j) abi::wr_le32(dst + 4*j, st.attrib_value[io.index][j]);
-            raw_buffer(desc, mc, 16);
+            raw_buffer(f.d.isa, desc, mc, 16);
         }
         desc += 16;
     }
@@ -396,7 +396,7 @@ Result direct_draw(Frame& f, const P::State& st, const gpu::sw::RasterBatch& bat
     s.x1 = s.x0 + batch.clip.w, s.y1 = s.y0 + batch.clip.h;
     DepthLayout layout;
     if (z) {
-        if (!layout.init(d.read(0x263e), c.width, c.height) || !f.alloc(layout.bytes, s.depth, 65536))
+        if (!layout.init(d.read(d.regs.gb_addr_config), c.width, c.height) || !f.alloc(layout.bytes, s.depth, 65536))
             return Result::kDeclined;
         s.depth_func = st.ds.depth_func;
         s.depth_write = st.ds.depth_write;
@@ -492,7 +492,7 @@ bool triangle_test(Device& d) {
     f.state.width = f.state.height = f.state.x1 = f.state.y1 = 64;
     f.state.pitch = 256;
     DepthLayout layout;
-    if (!layout.init(d.read(0x263e), 64, 64)) return false;
+    if (!layout.init(d.read(d.regs.gb_addr_config), 64, 64)) return false;
     auto* depth = f.alloc(layout.bytes, f.state.depth, 65536);
     if (!depth) return false;
     for (uint32_t i = 0; i < layout.bytes; i += 4) abi::wr_le32(depth + i, 0x3f800000);

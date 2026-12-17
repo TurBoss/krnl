@@ -109,8 +109,7 @@ struct Images {
 
 // MP0 v11 C2PMSG registers. Bootloader addresses are in MiB, the ring
 // doorbell is in dwords and all addresses inside a frame are byte addresses.
-constexpr uint32_t kMsg = 0x16000 + 0x40;
-constexpr uint32_t kBoot = kMsg + 35, kControl = kMsg + 64, kWritePtr = kMsg + 67, kAlive = kMsg + 81;
+constexpr uint32_t kBoot = 35, kControl = 64, kWritePtr = 67, kAlive = 81;
 constexpr uint32_t kResponse = 0x80000000u;
 constexpr uint32_t kPage = 4096;
 constexpr uint32_t kStatus = 864u / 4;
@@ -139,7 +138,7 @@ struct Psp {
     }
 
     bool response(uint32_t reg) const {
-        return dev.wait(reg, kResponse, kResponse, 2000000) && !(dev.read(reg) & 0xffffu);
+        return dev.wait(dev.regs.psp + reg, kResponse, kResponse, 2000000) && !(dev.read(dev.regs.psp + reg) & 0xffffu);
     }
 
     bool start(const Images& fw, const char*& error) {
@@ -151,19 +150,19 @@ struct Psp {
         if (!staging || !queue) return false;
 
         error = "PSP already running";
-        if (dev.read(kAlive)) return false; // No reset or takeover of an existing ring.
+        if (dev.read(dev.regs.psp + kAlive)) return false; // No reset or takeover of an existing ring.
         error = "PSP bootloader";
         if (!response(kBoot)) return false;
         for (const auto& image : fw.boot) {
             error = image.name;
             upload(image.data);
-            dev.write(kMsg + 36, static_cast<uint32_t>((dev.mc + staging) >> 20));
-            dev.write(kBoot, image.type);
+            dev.write(dev.regs.psp + 36, static_cast<uint32_t>((dev.mc + staging) >> 20));
+            dev.write(dev.regs.psp + kBoot, image.type);
             if (image.type == 0x20000) {
                 // Give the secure OS time to take over the mailbox.
                 dev.delay(20000);
-                for (unsigned i = 0; i < 2000 && !dev.read(kAlive); ++i) dev.delay(1000);
-                const uint32_t alive = dev.read(kAlive);
+                for (unsigned i = 0; i < 2000 && !dev.read(dev.regs.psp + kAlive); ++i) dev.delay(1000);
+                const uint32_t alive = dev.read(dev.regs.psp + kAlive);
                 if (!alive || alive == UINT32_MAX) return false;
             } else if (!response(kBoot)) return false;
         }
@@ -173,10 +172,10 @@ struct Psp {
         for (uint32_t i = 0; i < 3 * kPage / 4u; ++i) memory(queue)[i] = 0;
         dev.flush();
         const uint64_t mc = dev.mc + queue;
-        dev.write(kMsg + 69, static_cast<uint32_t>(mc));
-        dev.write(kMsg + 70, static_cast<uint32_t>(mc >> 32));
-        dev.write(kMsg + 71, kPage);
-        dev.write(kControl, 0x20000);
+        dev.write(dev.regs.psp + 69, static_cast<uint32_t>(mc));
+        dev.write(dev.regs.psp + 70, static_cast<uint32_t>(mc >> 32));
+        dev.write(dev.regs.psp + 71, kPage);
+        dev.write(dev.regs.psp + kControl, 0x20000);
         dev.delay(20000);
         return response(kControl);
     }
@@ -184,7 +183,7 @@ struct Psp {
     // One outstanding GPCOM command. The ring, command/response buffer and
     // fence each occupy their own page. No buffer is reused before its fence.
     bool submit(uint32_t op, uint64_t mc = 0, uint32_t size = 0, uint32_t flags = 0, uint64_t pa = 0) {
-        const uint32_t wptr = dev.read(kWritePtr);
+        const uint32_t wptr = dev.read(dev.regs.psp + kWritePtr);
         if (wptr >= kPage / 4u || (wptr & 15u)) return false;
         auto* frame = memory(queue) + wptr;
         auto* cmd = memory(queue + kPage);
@@ -199,7 +198,7 @@ struct Psp {
         address(frame + 3, dev.mc + queue + 2 * kPage);
         frame[5] = abi::cpu_to_le32(++seq);
         dev.flush();
-        dev.write(kWritePtr, (wptr + 16u) % (kPage / 4u));
+        dev.write(dev.regs.psp + kWritePtr, (wptr + 16u) % (kPage / 4u));
         for (unsigned i = 0; i < 2000; ++i) {
             dev.invalidate();
             if (abi::le32_to_cpu(*fence) == seq) {
@@ -249,11 +248,11 @@ struct Files {
 } // namespace
 
 bool firmware_resident(Device& dev) {
-    const uint32_t alive = dev.read(kAlive);
-    if (!alive || alive == UINT32_MAX || dev.read(kControl) != 0x80020000u || dev.read(kMsg + 71) != kPage)
+    const uint32_t alive = dev.read(dev.regs.psp + kAlive);
+    if (!alive || alive == UINT32_MAX || dev.read(dev.regs.psp + kControl) != 0x80020000u || dev.read(dev.regs.psp + 71) != kPage)
         return false;
-    const uint64_t base = dev.read(kMsg + 69) | (uint64_t{dev.read(kMsg + 70)} << 32);
-    const uint32_t wptr = dev.read(kWritePtr);
+    const uint64_t base = dev.read(dev.regs.psp + 69) | (uint64_t{dev.read(dev.regs.psp + 70)} << 32);
+    const uint32_t wptr = dev.read(dev.regs.psp + kWritePtr);
     if (dev.bytes < kMiB + 3 * kPage || base != dev.mc + ((dev.bytes - kMiB) & ~(kMiB - 1)) - 3 * kPage ||
         wptr < 4 * 16 || wptr >= kPage / 4 || (wptr & 15)) return false;
     dev.invalidate();

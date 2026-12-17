@@ -8,6 +8,7 @@ namespace fb {
 namespace rdna {
 namespace {
 
+// GFX11 chips take their firmware names and register bases from IP discovery.
 struct Chip {
     uint16_t id;
     Isa isa;
@@ -16,33 +17,87 @@ struct Chip {
 };
 constexpr Chip kChips[] = {
     {abi::kPciDevAmdNavi23, Isa::kGfx103, "amd-navi23", "dimgrey_cavefish"},
+    {abi::kPciDevAmdNavi33, Isa::kGfx11, "amd-navi33", nullptr},
 };
 
-// GC 10.3 MMIO segments 0 and 1.
-constexpr uint32_t kGc = 0x1260, kGc1 = 0xa000;
-constexpr uint32_t kFbBase = kGc + 0x16fc, kFbTop = kGc + 0x16fd, kFbOffset = kGc + 0x16e7;
-constexpr uint32_t kLow = kGc + 0x1701, kHigh = kGc + 0x1702;
-constexpr uint32_t kCpStat = kGc + 0xf40, kMec = kGc + 0xf55, kMe = kGc + 0xf56;
-constexpr uint32_t kBoot = kGc1 + 0x4e8d, kContext = kGc + 0x15fc;
-constexpr uint32_t kMemSize = 0xd20 + 0xc3; // NBIO RCC_CONFIG_MEMSIZE, MiB
+// Fixed on all SOC15 parts (amdgpu_discovery.c): NBIO RCC_CONFIG_MEMSIZE in
+// MiB and MP0 C2PMSG_33, whose bit 31 reports IFWI initialization done.
+constexpr uint32_t kMemSize = 0xde3, kIfwiDone = 0x16061;
 
 Device device;
 
+// MMHUB 3.0.2 moved its MC block 0x80 dwords down (mmhub_3_0_x_offset.h).
+uint32_t mmhub_mc(const Device& d) {
+    const uint32_t base = d.ip.base(kHwMmhub, 0);
+    return d.ip.version(kHwMmhub) == ip_version(3, 0, 2) ? base + 0x86c : base + 0x8ec;
+}
+
 void status(FbDev* self, gpu::Vec<char>& out) {
     auto& d = *reinterpret_cast<Device*>(self);
+    auto text = [&](const char* s) { while (*s) (void)out.push(*s++); };
     auto hex = [&](const char* key, uint32_t value) {
-        while (*key) (void)out.push(*key++);
+        text(key);
         for (int n = 28; n >= 0; n -= 4) (void)out.push("0123456789abcdef"[value >> n & 15u]);
     };
-    for (const char* s = " gfx="; *s; ++s) (void)out.push(*s);
-    for (const char* s = d.graphics_info; *s; ++s) (void)out.push(*s);
+    auto psp = [&](uint32_t n) { return d.read(d.regs.psp + n); };
+    text(" gfx=");
+    text(d.graphics_info);
+    hex(" mem_mib=", d.read(d.regs.memsize));
+    hex(" psp_boot=", psp(35));
+    hex(" psp_cmd=", psp(64));
+    hex(" psp_status=", d.psp_status);
+    hex(" psp_wptr=", psp(67));
+    hex(" psp_alive=", psp(81));
+    if (d.isa == Isa::kGfx11) {
+        // IP versions and segment 0 bases as hw_id:version@base.
+        text(" ip=");
+        for (size_t i = 0; i < d.ip.ips.size(); ++i) {
+            const auto& b = d.ip.ips[i];
+            if (i) text(",");
+            hex("", (uint32_t{b.hw_id} << 16) | (b.instance << 8) | b.harvest);
+            hex(":", b.version());
+            hex("@", b.bases ? d.ip.base_list[b.first_base] : 0);
+        }
+        hex(" gc_se=", d.ip.gc.se);
+        hex(" gc_sa=", d.ip.gc.sa_per_se);
+        hex(" gc_wgp=", d.ip.gc.wgp_per_sa);
+        hex(" gc_rb=", d.ip.gc.rb_per_se);
+        hex(" psp_ifwi=", psp(33));
+        hex(" psp_sos_ver=", psp(58));
+        const uint32_t mm = mmhub_mc(d);
+        hex(" mm_fb_base=", d.read(mm));
+        hex(" mm_fb_top=", d.read(mm + 1));
+        hex(" mm_sys_low=", d.read(mm + 5));
+        hex(" mm_sys_high=", d.read(mm + 6));
+        hex(" mm_fb_offset=", d.read(mm - 0x15));
+        // DCN 3.2 segment 2: VM FB location, then per pipe HUBP and OTG state.
+        if (const uint32_t dcn = d.ip.base(kHwDmu, 2)) {
+            hex(" dcn_fb_base=", d.read(dcn + 0x475));
+            hex(" dcn_fb_top=", d.read(dcn + 0x476));
+            hex(" dcn_fb_offset=", d.read(dcn + 0x477));
+            for (uint32_t pipe = 0; pipe < 4; ++pipe) {
+                const uint32_t hubp = dcn + pipe * 0xdc, otg = dcn + pipe * 0x80;
+                hex(" otg_cntl=", d.read(otg + 0x1b41));
+                hex(" otg_h=", d.read(otg + 0x1b2a));
+                hex(" otg_v=", d.read(otg + 0x1b2f));
+                hex(" hubp_cfg=", d.read(hubp + 0x5e5));
+                hex(" hubp_tiling=", d.read(hubp + 0x5e7));
+                hex(" hubp_size=", d.read(hubp + 0x5ea));
+                hex(" hubp_pitch=", d.read(hubp + 0x607));
+                hex(" hubp_addr=", d.read(hubp + 0x60a));
+                hex(" hubp_addr_hi=", d.read(hubp + 0x60b));
+            }
+        }
+        // GC registers are only valid once the RLC has booted the IMU and GFX.
+        if (!d.gc_on) return;
+    }
     hex(" pixel=", d.probe_pixel);
     hex(" depth=", d.probe_z);
     hex(" gfx_rptr=", d.gfx.rptr);
     hex(" gfx_wptr=", static_cast<uint32_t>(d.gfx.wptr));
     hex(" gfx_stat=", d.gfx.status);
     hex(" gfx_off=", d.gfx.offset);
-    hex(" addr_cfg=", d.read(0x263e));
+    hex(" addr_cfg=", d.read(d.regs.gb_addr_config));
     hex(" rasters=", d.draws);
     hex(" sampled=", d.sampled);
     hex(" direct=", d.direct);
@@ -54,26 +109,20 @@ void status(FbDev* self, gpu::Vec<char>& out) {
     hex(" z_loads=", d.z_loads);
     hex(" z_stores=", d.z_stores);
     if (!d.gfx.ready) {
-        hex(" active0=", d.read(0x31a0));
-        hex(" active1=", d.read(0x31a1));
-        hex(" csib=", d.read(0xeca4));
+        hex(" active0=", d.read(d.regs.cp(0x1f40)));
+        hex(" active1=", d.read(d.regs.cp(0x1f41)));
+        hex(" csib=", d.read(d.regs.csib + 2));
     }
-    hex(" fb_base=", d.read(kFbBase));
-    hex(" fb_top=", d.read(kFbTop));
-    hex(" fb_offset=", d.read(kFbOffset));
-    hex(" mem_mib=", d.read(kMemSize));
-    hex(" sys_low=", d.read(kLow));
-    hex(" sys_high=", d.read(kHigh));
-    hex(" ctx0=", d.read(kContext));
-    hex(" cp_stat=", d.read(kCpStat));
-    hex(" mec=", d.read(kMec));
-    hex(" me=", d.read(kMe));
-    hex(" rlc_boot=", d.read(kBoot));
-    hex(" psp_boot=", d.read(0x16063));
-    hex(" psp_cmd=", d.read(0x16080));
-    hex(" psp_status=", d.psp_status);
-    hex(" psp_wptr=", d.read(0x16083));
-    hex(" psp_alive=", d.read(0x16091));
+    hex(" fb_base=", d.read(d.regs.fb_base));
+    hex(" fb_top=", d.read(d.regs.fb_top));
+    hex(" fb_offset=", d.read(d.regs.fb_offset));
+    hex(" sys_low=", d.read(d.regs.sys_low));
+    hex(" sys_high=", d.read(d.regs.sys_high));
+    hex(" ctx0=", d.read(d.regs.context0));
+    hex(" cp_stat=", d.read(d.regs.cp_stat));
+    hex(" mec=", d.read(d.regs.mec_cntl));
+    hex(" me=", d.read(d.regs.me_cntl));
+    hex(" rlc_boot=", d.read(d.regs.rlc_boot));
     hex(" q_wptr=", static_cast<uint32_t>(d.queue.wptr));
     if (!d.queue.ready && (d.queue.offset || d.queue.active)) {
         hex(" q_base=", d.queue.base);
@@ -87,13 +136,36 @@ void status(FbDev* self, gpu::Vec<char>& out) {
     }
 }
 
+// The IP discovery table selects the GC 11 register segments. Only the IP
+// set verified on hardware is accepted.
+const char* discover(Device& d) {
+    if (!d.wait(kIfwiDone, 0x80000000, 0x80000000, 2000000)) return "IFWI not ready";
+    const uint32_t mb = d.read(kMemSize);
+    if (!mb || mb == UINT32_MAX || (uint64_t{mb} << 20) < kDiscoveryOffset) return "invalid VRAM size";
+    gpu::Vec<uint8_t> bin;
+    if (!bin.resize(kDiscoveryBytes)) return "discovery memory";
+    d.vram_read((uint64_t{mb} << 20) - kDiscoveryOffset, bin.data(), kDiscoveryBytes);
+    if (!d.ip.parse(bin.data(), kDiscoveryBytes)) return "invalid IP discovery table";
+    const uint32_t gc0 = d.ip.base(kHwGc, 0), gc1 = d.ip.base(kHwGc, 1), mp0 = d.ip.base(kHwMp0, 0);
+    const uint32_t nbio1 = d.ip.base(kHwNbif, 1), nbio2 = d.ip.base(kHwNbif, 2);
+    if (d.ip.version(kHwGc) != ip_version(11, 0, 2)) return "unsupported GC version";
+    if (!gc0 || !gc1 || !mp0 || !nbio1 || !nbio2) return "missing register bases";
+    d.regs = gc11_regs(gc0, gc1, nbio1, nbio2, mp0);
+    if (d.regs.memsize != kMemSize) return "unexpected NBIO base";
+    return nullptr;
+}
+
 const char* start(Device& d, const Chip& chip, uint64_t visible, uint64_t front_end) {
     if (sizeof(uintptr_t) < 8 || !d.doorbell || d.doorbell_bytes < 4096) return "no compute doorbell";
+    if (d.isa == Isa::kGfx11) {
+        if (const char* why = discover(d)) return why;
+        return "gfx11 bring-up pending";
+    }
 
     // VMID 0 uses the firmware's existing MC aperture, not the PCI address.
     // Respect both the physical memory limit (excludes firmware reservations)
     // and the CPU-visible part of BAR0, including with resizable BAR enabled.
-    const uint32_t base = d.read(kFbBase), top = d.read(kFbTop), mb = d.read(kMemSize);
+    const uint32_t base = d.read(d.regs.fb_base), top = d.read(d.regs.fb_top), mb = d.read(kMemSize);
     if (top < base || top > 0xffffff || !mb || mb > (top - base + 1u) * 16u) return "invalid VRAM range";
     const uint64_t usable = uint64_t{mb} << 20;
     if (visible > usable) visible = usable;
@@ -102,23 +174,23 @@ const char* start(Device& d, const Chip& chip, uint64_t visible, uint64_t front_
     d.floor = static_cast<uint32_t>(front_end);
     d.bytes = static_cast<uint32_t>(visible);
     d.mc = uint64_t{base} << 24;
-    d.physical = uint64_t{d.read(kFbOffset)} << 24;
-    if (d.read(kLow) > d.mc >> 18 || d.read(kHigh) < (d.mc + visible - 1) >> 18 || (d.read(kContext) & 1u))
+    d.physical = uint64_t{d.read(d.regs.fb_offset)} << 24;
+    if (d.read(d.regs.sys_low) > d.mc >> 18 || d.read(d.regs.sys_high) < (d.mc + visible - 1) >> 18 || (d.read(d.regs.context0) & 1u))
         return "no VMID0 aperture";
 
     // Keep the PSP, its command pages and trusted memory separate from
     // the queue across gpu-srv restarts, regardless of the TOC's size.
     const uint32_t firmware_floor = d.bytes - (32u << 20);
     // Never take over another driver's firmware or live command queues.
-    if ((d.read(kMec) & 0x50000000) != 0x50000000 || (d.read(kMe) & 0x15000000) != 0x15000000 ||
-        d.read(kCpStat)) return "command processor busy";
-    if (d.read(kBoot) & 0x80000000) {
+    if ((d.read(d.regs.mec_cntl) & 0x50000000) != 0x50000000 || (d.read(d.regs.me_cntl) & 0x15000000) != 0x15000000 ||
+        d.read(d.regs.cp_stat)) return "command processor busy";
+    if (d.read(d.regs.rlc_boot) & 0x80000000) {
         if (!firmware_resident(d)) return "unknown resident firmware";
     } else {
         const char* why = nullptr;
         d.floor = firmware_floor;
         if (!load_firmware(d, chip.firmware, why)) return why;
-        if (!d.wait(kBoot, 0x80000000, 0x80000000, 2000000) || !d.wait(kCpStat, ~0u, 0, 2000000))
+        if (!d.wait(d.regs.rlc_boot, 0x80000000, 0x80000000, 2000000) || !d.wait(d.regs.cp_stat, ~0u, 0, 2000000))
             return "RLC autoload timeout";
     }
     d.floor = static_cast<uint32_t>(front_end);
@@ -147,6 +219,7 @@ FbDev* probe(Device& d, abi::IoRing& ring, const abi::PciDevInfo& p, const Chip&
     d.mmio = abi::pci_bar_va(p, 5);
     d.doorbell = abi::pci_bar_va(p, 2);
     d.doorbell_bytes = static_cast<uint32_t>(p.bar[2].map_size);
+    d.gc_on = chip.isa != Isa::kGfx11;
     auto& b = d.base;
     b.name = chip.name;
     b.hw_present = true;

@@ -10,24 +10,26 @@
 namespace fb::rdna {
 namespace {
 
-// GC 10.1 / 10.3 register maps, absolute dwords. Direct HQD programming
-// follows AMD's amdgpu_amdkfd_gfx_v10 and gfx_v10_0 queue descriptions.
-// One resident PM4 queue on MEC1, pipe 0, queue 0, VMID 0. No KIQ scheduler.
-constexpr uint32_t kDoorbellAperture = 0x0de0, kGrbmGfxCntl = 0x2022, kShMemConfig = 0x230d;
-constexpr uint32_t kMecRangeLo = 0x305c, kMecRangeHi = 0x305d, kWptrPoll = 0x3083, kPqStatus = 0x30b8;
-constexpr uint32_t kMqdBase = 0x3209, kActive = 0x320b, kVmid = 0x320c, kPersistent = 0x320d;
-constexpr uint32_t kPqBase = 0x3211, kRptr = 0x3213, kReport = 0x3214, kPoll = 0x3216;
-constexpr uint32_t kDoorbell = 0x3218, kPqControl = 0x321a, kIbControl = 0x321e, kDequeue = 0x3221;
-constexpr uint32_t kMqdControl = 0x322b, kEopBase = 0x322e, kEopControl = 0x3230, kEopRptr = 0x3231;
-constexpr uint32_t kWptr = 0x323f;
-constexpr uint32_t kMec1 = 1u << 2, kHalt = (1u << 30) | (1u << 28);
+// CP queue registers, GC segment 0 offsets shared by GC 10.x and 11
+// (gc_10_3_0_offset.h, gc_11_0_0_offset.h). Direct HQD programming follows
+// AMD's amdgpu_amdkfd_gfx_v10/v11 and gfx_v10_0/gfx_v11_0 queue descriptions.
+// One resident PM4 queue on MEC1, pipe 0, queue 0, VMID 0. No KIQ or MES.
+constexpr uint32_t kMecRangeLo = 0x1dfc, kMecRangeHi = 0x1dfd, kWptrPoll = 0x1e23, kPqStatus = 0x1e58;
+constexpr uint32_t kMqdBase = 0x1fa9, kActive = 0x1fab, kVmid = 0x1fac, kPersistent = 0x1fad;
+constexpr uint32_t kPqBase = 0x1fb1, kRptr = 0x1fb3, kReport = 0x1fb4, kPoll = 0x1fb6;
+constexpr uint32_t kDoorbell = 0x1fb8, kPqControl = 0x1fba, kIbControl = 0x1fbe, kIqRptr = 0x1fc0, kDequeue = 0x1fc1;
+constexpr uint32_t kMqdControl = 0x1fcb, kEopBase = 0x1fce, kEopControl = 0x1fd0, kEopRptr = 0x1fd1;
+constexpr uint32_t kEopWptr = 0x1fd2, kEopEvents = 0x1fd3, kError = 0x1fdc, kEopWptrMem = 0x1fdd, kWptr = 0x1fdf;
+constexpr uint32_t kMec1 = 1u << 2;
 constexpr uint32_t kBellBytes = 3u * 8u; // BAR2 byte offset, first ordinary MEC ring
-uint32_t mec_cntl(Isa isa) { return isa == Isa::kGfx103 ? 0x21b5 : 0x208d; }
 
 // Separate cache lines for all writebacks. CP expects queue/EOP sizes as
 // log2(dwords)-1, and their base addresses in units of 256 bytes.
 constexpr uint32_t kRingDw = 1024, kMqd = 4096, kEop = 8192, kRptrMem = 10240;
 constexpr uint32_t kWptrMem = kRptrMem + 128, kFence = kWptrMem + 128, kBytes = 12288;
+
+uint32_t rd(const Device& d, uint32_t reg) { return d.read(d.regs.cp(reg)); }
+void wr(const Device& d, uint32_t reg, uint32_t value) { d.write(d.regs.cp(reg), value); }
 
 void configure(Device& d, uint32_t offset) {
     const uint64_t base = d.mc + offset;
@@ -43,26 +45,26 @@ void configure(Device& d, uint32_t offset) {
         mqd[23 + i] = 0xffffffffu; // STATIC_THREAD_MGMT_SE0/1
         mqd[26 + i] = 0xffffffffu; // STATIC_THREAD_MGMT_SE2/3
     }
-    mqd[32] = abi::cpu_to_le32(3); // COMPUTE_MISC_RESERVED reset value
+    mqd[32] = abi::cpu_to_le32(d.isa == Isa::kGfx11 ? 7 : 3); // COMPUTE_MISC_RESERVED reset value
 
     auto set = [&](uint32_t reg, uint32_t value) {
         mqd[128 + reg - kMqdBase] = abi::cpu_to_le32(value);
-        d.write(reg, value);
+        wr(d, reg, value);
     };
     auto addr = [&](uint32_t reg, uint64_t a) {
         set(reg, static_cast<uint32_t>(a));
         set(reg + 1, static_cast<uint32_t>(a >> 32));
     };
-    d.write(kWptrPoll, d.read(kWptrPoll) & ~(1u << 31));
-    d.write(kDoorbell, 0);
+    wr(d, kWptrPoll, rd(d, kWptrPoll) & ~(1u << 31));
+    wr(d, kDoorbell, 0);
     addr(kEopBase, (base + kEop) >> 8);
     // Drain leaves EOP and IQ pointers from the old queue in the HQD.
     // The replacement starts with an empty EOP ring and a fresh packet stream.
     set(kEopRptr, 0);
-    set(0x3232, 0); // EOP_WPTR
-    set(0x3233, 0); // EOP_EVENTS
-    set(0x323d, 0); // EOP_WPTR_MEM
-    set(0x3220, 0); // IQ_RPTR
+    set(kEopWptr, 0);
+    set(kEopEvents, 0);
+    set(kEopWptrMem, 0);
+    set(kIqRptr, 0);
     set(kEopControl, 8); // 512 dwords
     addr(kMqdBase, base + kMqd);
     set(kMqdControl, 1u << 8); // privileged MQD, VMID 0
@@ -76,43 +78,43 @@ void configure(Device& d, uint32_t offset) {
     set(kRptr, 0);
     addr(kWptr, 0);
     set(kVmid, 0);
-    set(kPersistent, (0x53u << 8) | 1u); // preload the compute state
-    d.write(kMecRangeLo, kBellBytes);
-    d.write(kMecRangeHi, kBellBytes + 4);
+    set(kPersistent, d.isa == Isa::kGfx11 ? 0x0be05501u : (0x53u << 8) | 1u); // preload the compute state
+    wr(d, kMecRangeLo, kBellBytes);
+    wr(d, kMecRangeHi, kBellBytes + 4);
     set(kDoorbell, (1u << 30) | kBellBytes);
     mqd[128 + kActive - kMqdBase] = abi::cpu_to_le32(1);
     d.flush();
-    d.write(kEopRptr, 1u << 31); // start EOP fetcher
-    d.write(kActive, 1);
-    d.write(kPqStatus, d.read(kPqStatus) | 2u);
+    wr(d, kEopRptr, 1u << 31); // start EOP fetcher
+    wr(d, kActive, 1);
+    wr(d, kPqStatus, rd(d, kPqStatus) | 2u);
 }
 
 void snapshot(Device& d, Queue& q) {
-    q.rptr = d.read(kRptr);
-    q.hw_wptr = d.read(kWptr);
-    q.active = d.read(kActive);
-    q.error = d.read(0x323c);
-    q.eop_rptr = d.read(kEopRptr);
-    q.eop_wptr = d.read(0x3232);
-    q.bell = d.read(kDoorbell);
-    q.base = d.read(kPqBase);
+    q.rptr = rd(d, kRptr);
+    q.hw_wptr = rd(d, kWptr);
+    q.active = rd(d, kActive);
+    q.error = rd(d, kError);
+    q.eop_rptr = rd(d, kEopRptr);
+    q.eop_wptr = rd(d, kEopWptr);
+    q.bell = rd(d, kDoorbell);
+    q.base = rd(d, kPqBase);
 }
 
 // Abort this queue on timeout. Never reuse the writeback or retry a
 // potentially non-idempotent dispatch, even if RESET_WAVES times out.
 void stop(Device& d, Queue& q, bool drain) {
     q.ready = false;
-    const uint32_t saved = d.read(kGrbmGfxCntl);
-    d.write(kGrbmGfxCntl, kMec1);
+    const uint32_t saved = d.read(d.regs.grbm_gfx_cntl);
+    d.write(d.regs.grbm_gfx_cntl, kMec1);
     if (!drain) snapshot(d, q);
-    d.write(kDoorbell, 0);
-    if (drain) d.write(kDequeue, 1); // DRAIN_PIPE
-    if (!drain || !d.wait(kActive, 1, 0, 100000)) {
-        d.write(kDequeue, 2); // RESET_WAVES
-        d.wait(kActive, 1, 0, 100000);
+    wr(d, kDoorbell, 0);
+    if (drain) wr(d, kDequeue, 1); // DRAIN_PIPE
+    if (!drain || !d.wait(d.regs.cp(kActive), 1, 0, 100000)) {
+        wr(d, kDequeue, 2); // RESET_WAVES
+        d.wait(d.regs.cp(kActive), 1, 0, 100000);
     }
-    d.write(kGrbmGfxCntl, saved);
-    d.write(mec_cntl(d.isa), kHalt);
+    d.write(d.regs.grbm_gfx_cntl, saved);
+    d.write(d.regs.mec_cntl, d.regs.mec_halt);
     d.delay(50);
 }
 
@@ -166,42 +168,42 @@ bool submit(Device& d, Queue& q, Batch& b) {
 } // namespace
 
 bool queue_init(Device& d, Queue& q) {
-    if (q.offset || !d.mmio || (d.isa != Isa::kGfx101 && d.isa != Isa::kGfx103) ||
+    if (q.offset || !d.mmio || !d.regs.gc ||
         sizeof(uintptr_t) < 8 || !d.doorbell || (d.doorbell & 7u) || d.doorbell_bytes < kBellBytes + 8 ||
         !d.vram || d.bytes < kBytes || (d.mc & 4095u) || d.mc > (1ull << 48) - d.bytes) return false;
 
-    const uint32_t saved = d.read(kGrbmGfxCntl);
+    const uint32_t saved = d.read(d.regs.grbm_gfx_cntl);
     if (saved == 0xffffffffu) return false;
-    d.write(kGrbmGfxCntl, kMec1);
+    d.write(d.regs.grbm_gfx_cntl, kMec1);
     const uint64_t expected = d.mc + ((d.bytes - kBytes) & ~4095u);
-    const auto pair = [&](uint32_t reg) { return d.read(reg) | (uint64_t{d.read(reg + 1)} << 32); };
+    const auto pair = [&](uint32_t reg) { return rd(d, reg) | (uint64_t{rd(d, reg + 1)} << 32); };
     // Only reset our own halted pipe after a service restart. A foreign HQD
     // or any live MEC must be left untouched.
     if (pair(kPqBase) == (expected >> 8) && pair(kMqdBase) == expected + kMqd &&
-        (d.read(mec_cntl(d.isa)) & kHalt) == kHalt) {
-        if ((d.read(kActive) & 1u) && !d.read(kDoorbell) && d.read(kRptr) == d.read(kWptr)) {
-            d.write(kActive, 0);
-            d.write(kEopRptr, 1u << 28); // RESET_FETCHER
+        (d.read(d.regs.mec_cntl) & d.regs.mec_halted) == d.regs.mec_halted) {
+        if ((rd(d, kActive) & 1u) && !rd(d, kDoorbell) && rd(d, kRptr) == rd(d, kWptr)) {
+            wr(d, kActive, 0);
+            wr(d, kEopRptr, 1u << 28); // RESET_FETCHER
             d.delay(50);
         }
     }
-    const bool active = d.read(kActive) & 1u;
+    const bool active = rd(d, kActive) & 1u;
     if (active) snapshot(d, q);
-    d.write(kGrbmGfxCntl, saved);
+    d.write(d.regs.grbm_gfx_cntl, saved);
     if (active) return false;
     q.offset = d.alloc(kBytes, 4096);
     if (!q.offset) return false;
 
-    d.write(mec_cntl(d.isa), kHalt);
+    d.write(d.regs.mec_cntl, d.regs.mec_halt);
     d.delay(50);
-    d.write(kDoorbellAperture, d.read(kDoorbellAperture) | 1u);
-    d.write(kGrbmGfxCntl, 0);
+    d.write(d.regs.doorbell_aper, d.read(d.regs.doorbell_aper) | 1u);
+    d.write(d.regs.grbm_gfx_cntl, 0);
     // VMID 0 uses buffer descriptors only. SH_MEM_BASES (flat scratch/LDS) stays untouched.
-    d.write(kShMemConfig, (3u << 14) | (3u << 2)); // prefetch, unaligned, 64-bit
-    d.write(kGrbmGfxCntl, kMec1);
+    d.write(d.regs.sh_mem_config, (3u << 14) | (3u << 2)); // prefetch, unaligned, 64-bit
+    d.write(d.regs.grbm_gfx_cntl, kMec1);
     configure(d, q.offset);
-    d.write(kGrbmGfxCntl, saved);
-    d.write(mec_cntl(d.isa), 0);
+    d.write(d.regs.grbm_gfx_cntl, saved);
+    d.write(d.regs.mec_cntl, d.regs.mec_run);
     d.delay(50);
 
     // A queue that cannot deliver a fence must never be exposed to the pipe.
@@ -228,7 +230,7 @@ bool queue_dispatch(Device& d, Queue& q, const QueueDispatch& a) {
     // RDNA2 ISA 3.6.4/6: the allocation units doubled relative to RDNA1,
     // while the register encodings still count 8 VGPRs and 512 LDS bytes.
     const uint32_t vgprs = wave32_vgpr_alloc(d.isa, a.vgprs);
-    const uint32_t gran = d.isa == Isa::kGfx103 ? 1024 : 512;
+    const uint32_t gran = d.isa == Isa::kGfx101 ? 512 : 1024;
     const uint32_t lds = (a.lds_bytes + gran - 1) & ~(gran - 1);
     if (vgprs * ((waves + 3) / 4) > 1024) return false; // four SIMDs per WGP
 

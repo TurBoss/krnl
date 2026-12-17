@@ -9,17 +9,15 @@
 namespace fb::rdna {
 namespace {
 
-// GC 10.3 register offsets in dwords. RB0 writes the read pointer to memory,
-// while the driver advances WPTR directly through MMIO. The MEC's separate
-// doorbell range and queue state survive graphics startup and shutdown.
-constexpr uint32_t kGc = 0x1260, kSelect = kGc + 0xdc2, kCpStat = kGc + 0xf40, kMe = kGc + 0xf56;
-constexpr uint32_t kRptr = kGc + 0xf60, kDelay = kGc + 0xf61, kBase = kGc + 0x1de0;
-constexpr uint32_t kControl = kGc + 0x1de1, kRptrWr = kGc + 0x1de2, kReport = kGc + 0x1de3;
-constexpr uint32_t kDeviceId = kGc + 0x1deb, kVmid = kGc + 0x1df1, kWptr = kGc + 0x1df4;
-constexpr uint32_t kMaxContext = kGc + 0x1e4e, kBaseHi = kGc + 0x1e51, kPoll = kGc + 0x1e8b;
-constexpr uint32_t kDoorbell = kGc + 0x1e8d, kActive = kGc + 0x1f40, kActive1 = kGc + 0x1f41;
-constexpr uint32_t kCsib = 0xa000 + 0x4ca2, kCsibLength = kCsib + 2;
-constexpr uint32_t kHalt = (1u << 24) | (1u << 26) | (1u << 28); // CE, PFP, ME
+// CP ring registers, GC segment 0 offsets shared by GC 10.3 and 11. RB0
+// writes the read pointer to memory, while the driver advances WPTR directly
+// through MMIO. The MEC's separate doorbell range and queue state survive
+// graphics startup and shutdown.
+constexpr uint32_t kRptr = 0xf60, kDelay = 0xf61, kBase = 0x1de0;
+constexpr uint32_t kControl = 0x1de1, kRptrWr = 0x1de2, kReport = 0x1de3;
+constexpr uint32_t kDeviceId = 0x1deb, kVmid = 0x1df1, kWptr = 0x1df4;
+constexpr uint32_t kMaxContext = 0x1e4e, kBaseHi = 0x1e51, kPoll = 0x1e8b;
+constexpr uint32_t kDoorbell = 0x1e8d, kActive = 0x1f40, kActive1 = 0x1f41;
 constexpr uint32_t kRingDw = 1u << 14, kMask = kRingDw - 1;
 constexpr uint32_t kRptrMem = kRingDw * 4, kWptrMem = kRptrMem + 128, kFence = kWptrMem + 128;
 constexpr uint32_t kClear = kRptrMem + 4096, kBytes = kClear + 4096;
@@ -91,6 +89,9 @@ void clear_preamble(Stream& s) {
     s(pm4_type3(0x12, 1)); s(0);
 }
 
+uint32_t rd(const Device& d, uint32_t reg) { return d.read(d.regs.cp(reg)); }
+void wr(const Device& d, uint32_t reg, uint32_t value) { d.write(d.regs.cp(reg), value); }
+
 uint64_t pair(Device& d, uint32_t reg) {
     return d.read(reg) | (uint64_t{d.read(reg + 1)} << 32);
 }
@@ -102,18 +103,18 @@ void set_pair(Device& d, uint32_t reg, uint64_t addr) {
 
 void halt(Device& d, GfxRing& r, bool completed) {
     r.ready = false;
-    const uint32_t saved = d.read(kSelect);
-    d.write(kSelect, 0);
-    r.rptr = d.read(kRptr);
-    r.status = d.read(kCpStat);
-    d.write(kMe, d.read(kMe) | kHalt);
+    const uint32_t saved = d.read(d.regs.grbm_gfx_cntl);
+    d.write(d.regs.grbm_gfx_cntl, 0);
+    r.rptr = rd(d, kRptr);
+    r.status = d.read(d.regs.cp_stat);
+    d.write(d.regs.me_cntl, d.read(d.regs.me_cntl) | d.regs.me_halt);
     // Keep an unconfirmed batch identifiable across a service restart.
     // RPTR can reach WPTR before its draws finish writing memory.
-    if (d.wait(kCpStat, ~0u, 0, 100000) && completed) {
-        d.write(kActive, 0);
-        d.write(kCsibLength, 0);
+    if (d.wait(d.regs.cp_stat, ~0u, 0, 100000) && completed) {
+        wr(d, kActive, 0);
+        d.write(d.regs.csib + 2, 0);
     }
-    d.write(kSelect, saved);
+    d.write(d.regs.grbm_gfx_cntl, saved);
 }
 
 bool finish(Device& d, GfxRing& r, Stream& s) {
@@ -137,7 +138,7 @@ bool finish(Device& d, GfxRing& r, Stream& s) {
     const uintptr_t base = d.vram + r.offset;
     *reinterpret_cast<volatile uint64_t*>(base + kWptrMem) = abi::cpu_to_le64(r.wptr);
     d.flush();
-    set_pair(d, kWptr, r.wptr);
+    set_pair(d, d.regs.cp(kWptr), r.wptr);
     const auto* fence = reinterpret_cast<volatile uint32_t*>(base + kFence);
     for (unsigned i = 0; i < 100000; ++i) {
         d.invalidate();
@@ -156,67 +157,67 @@ bool finish(Device& d, GfxRing& r, Stream& s) {
 bool gfx_ring_init(Device& d, GfxRing& r) {
     if (r.offset || !d.mmio || !d.vram || sizeof(uintptr_t) < 8 || d.isa != Isa::kGfx103 ||
         (d.mc & 4095u) || d.bytes < kBytes || d.mc > (1ull << 48) - d.bytes) return false;
-    const uint32_t saved = d.read(kSelect), me = d.read(kMe);
-    if (saved == ~0u || me == ~0u || (me & kHalt) != kHalt || d.read(kCpStat)) return false;
+    const uint32_t saved = d.read(d.regs.grbm_gfx_cntl), me = d.read(d.regs.me_cntl);
+    if (saved == ~0u || me == ~0u || (me & d.regs.me_halt) != d.regs.me_halt || d.read(d.regs.cp_stat)) return false;
     const uint32_t offset = (d.bytes - kBytes) & ~4095u;
     if (!offset || offset < d.floor) return false;
     const uint64_t mc = d.mc + offset;
-    d.write(kSelect, 0);
+    d.write(d.regs.grbm_gfx_cntl, 0);
     // Halt applies to both graphics pipes. Never take over another active
     // ring, even if its owner left the command processors halted.
-    const uint64_t old = d.read(kBase) | (uint64_t{d.read(kBaseHi)} << 32);
-    if (d.read(kActive1) & 1) {
-        d.write(kSelect, saved);
+    const uint64_t old = rd(d, kBase) | (uint64_t{rd(d, kBaseHi)} << 32);
+    if (rd(d, kActive1) & 1) {
+        d.write(d.regs.grbm_gfx_cntl, saved);
         return false;
     }
-    if ((d.read(kActive) & 1) || d.read(kCsibLength)) {
-        const bool ours = old == (mc >> 8) && pair(d, kReport) == mc + kRptrMem &&
-                          pair(d, kPoll) == mc + kWptrMem && !(d.read(kDoorbell) & (1u << 30)) &&
-                          (!d.read(kCsibLength) || pair(d, kCsib) == mc + kClear);
-        if (!ours || ((d.read(kRptr) ^ d.read(kWptr)) & kMask)) {
-            d.write(kSelect, saved);
+    if ((rd(d, kActive) & 1) || d.read(d.regs.csib + 2)) {
+        const bool ours = old == (mc >> 8) && pair(d, d.regs.cp(kReport)) == mc + kRptrMem &&
+                          pair(d, d.regs.cp(kPoll)) == mc + kWptrMem && !(rd(d, kDoorbell) & (1u << 30)) &&
+                          (!d.read(d.regs.csib + 2) || pair(d, d.regs.csib) == mc + kClear);
+        if (!ours || ((rd(d, kRptr) ^ rd(d, kWptr)) & kMask)) {
+            d.write(d.regs.grbm_gfx_cntl, saved);
             return false;
         }
         d.invalidate();
         auto* prior = reinterpret_cast<const volatile uint32_t*>(d.vram + offset);
         if (prior[kFence / 4] != prior[kWptrMem / 4]) {
-            d.write(kSelect, saved);
+            d.write(d.regs.grbm_gfx_cntl, saved);
             return false;
         }
     }
     r.offset = d.alloc(kBytes, 4096);
     if (!r.offset) {
-        d.write(kSelect, saved);
+        d.write(d.regs.grbm_gfx_cntl, saved);
         return false;
     }
-    d.write(kActive, 0);
-    d.write(kCsibLength, 0);
+    wr(d, kActive, 0);
+    d.write(d.regs.csib + 2, 0);
     auto* cpu = reinterpret_cast<volatile uint32_t*>(d.vram + r.offset);
     for (uint32_t i = 0; i < kBytes / 4; ++i) cpu[i] = 0;
     Stream csib{cpu + kClear / 4, 0};
     clear_preamble(csib);
     d.flush();
-    d.write(kCsib + 1, static_cast<uint32_t>((mc + kClear) >> 32));
-    d.write(kCsib, static_cast<uint32_t>(mc + kClear));
-    d.write(kCsibLength, static_cast<uint32_t>(csib.pos));
-    d.write(kDelay, 0);
-    d.write(kVmid, 0);
-    d.write(kDoorbell, 0);
+    d.write(d.regs.csib + 1, static_cast<uint32_t>((mc + kClear) >> 32));
+    d.write(d.regs.csib, static_cast<uint32_t>(mc + kClear));
+    d.write(d.regs.csib + 2, static_cast<uint32_t>(csib.pos));
+    wr(d, kDelay, 0);
+    wr(d, kVmid, 0);
+    wr(d, kDoorbell, 0);
     constexpr uint32_t control = 13u | (11u << 8); // log2(ring bytes / 8), 1/4-ring report
-    d.write(kControl, control | (1u << 27) | (1u << 31)); // NO_UPDATE and RPTR_WR_ENA
-    d.write(kRptrWr, 0);
-    set_pair(d, kWptr, 0);
-    set_pair(d, kReport, mc + kRptrMem);
-    set_pair(d, kPoll, mc + kWptrMem);
+    wr(d, kControl, control | (1u << 27) | (1u << 31)); // NO_UPDATE and RPTR_WR_ENA
+    wr(d, kRptrWr, 0);
+    set_pair(d, d.regs.cp(kWptr), 0);
+    set_pair(d, d.regs.cp(kReport), mc + kRptrMem);
+    set_pair(d, d.regs.cp(kPoll), mc + kWptrMem);
     d.delay(1000);
-    d.write(kControl, control);
-    d.write(kBase, static_cast<uint32_t>(mc >> 8));
-    d.write(kBaseHi, static_cast<uint32_t>(mc >> 40));
-    d.write(kActive, 1);
-    d.write(kMaxContext, 7);
-    d.write(kDeviceId, 1);
-    d.write(kSelect, saved);
-    d.write(kMe, me & ~kHalt);
+    wr(d, kControl, control);
+    wr(d, kBase, static_cast<uint32_t>(mc >> 8));
+    wr(d, kBaseHi, static_cast<uint32_t>(mc >> 40));
+    wr(d, kActive, 1);
+    wr(d, kMaxContext, 7);
+    wr(d, kDeviceId, 1);
+    d.write(d.regs.grbm_gfx_cntl, saved);
+    d.write(d.regs.me_cntl, me & ~d.regs.me_halt);
     Stream s{cpu, 0};
     clear_preamble(s);
     s(pm4_type3(kPm4SetBase, 3)); s(3); s(0x8000); s(0x8000); // CE partition

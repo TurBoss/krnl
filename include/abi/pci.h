@@ -290,6 +290,7 @@ constexpr uint16_t kPciDevAtiM6Ly          = 0x4C59u; // ATI Radeon Mobility M6 
 constexpr uint16_t kPciDevAtiM6Lz          = 0x4C5Au; // ATI Radeon Mobility M6 (RV100 LZ)
 constexpr uint16_t kPciDevAtiRv200         = 0x5157u; // ATI Radeon 7500 (RV200 QW)
 constexpr uint16_t kPciDevAmdNavi23       = 0x73FFu; // Radeon RX 6600 series (gfx1032)
+constexpr uint16_t kPciDevAmdNavi33       = 0x7480u; // Radeon RX 7600 series (gfx1102)
 constexpr uint16_t kPciDevAmdR600          = 0x9400u; // AMD Radeon HD 2900 XT (R600)
 constexpr uint16_t kPciDevAmdRv610         = 0x94C1u; // AMD Radeon HD 2400 XT (RV610)
 constexpr uint16_t kPciDevAmdRv610Pro      = 0x94C3u; // AMD Radeon HD 2400 PRO (RV610)
@@ -572,6 +573,7 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
                 if (device >= 0x1304u && device <= 0x131Du) return "amd-kaveri";
                 if (device >= 0x9850u && device <= 0x985Fu) return "amd-mullins";
                 if (device == kPciDevAmdNavi23)            return "amd-navi23";
+                if (device == kPciDevAmdNavi33)            return "amd-navi33";
                 if (pci_is_amd_gcn_si(device))              return "amd-gcn-si";
                 if (pci_is_amd_gcn_cik(device))             return "amd-gcn-cik";
                 if (pci_is_amd_gcn_vi(device))              return "amd-gcn-vi";
