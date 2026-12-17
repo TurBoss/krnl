@@ -717,6 +717,48 @@ const char* fuse_tests(Lir& L) {
         if (!drop[i]) L.code[w++] = L.code[i];
     return L.code.resize(w) ? nullptr : "out of memory";
 }
+// A compare into $c equal to the last write of that $c in the block, with its operands unchanged since, goes
+// (IFs on one condition each test it again)
+const char* redundant_tests(Lir& L) {
+    Live lv;
+    if (const char* e = liveness(L, lv)) return e;
+    Vec<uint8_t> drop;
+    if (!drop.resize(L.code.size())) return "out of memory";
+    for (uint8_t& d : drop) d = 0;
+    bool any = false;
+    for (size_t b = 0; b < lv.nb; ++b) {
+        uint32_t last[4] = {~0u, ~0u, ~0u, ~0u}; // per $c: the flag-only compare that wrote it last
+        for (uint32_t i = lv.bstart[b]; i < lv.bstart[b + 1]; ++i) {
+            const LInst& in = L.code[i];
+            const bool test = in.kind == Kind::kNormal && in.defs == 0 && !in.predicated() && (lo(in.bits) & 3) == 1 &&
+                              (hi(in.bits) & 3) != 3 && (hi(in.bits) & 0x48) == 0x48 && (lo(in.bits) >> 28 == 0x3 || lo(in.bits) >> 28 == 0xb);
+            const uint8_t c = static_cast<uint8_t>((hi(in.bits) >> 4) & 3);
+            if (test && last[c] != ~0u) {
+                const LInst& p = L.code[last[c]];
+                bool same = p.bits == in.bits;
+                for (unsigned k = 0; k < kSlots && same; ++k)
+                    same = p.slot[k].v == in.slot[k].v && p.slot[k].sub == in.slot[k].sub && p.slot[k].half == in.slot[k].half;
+                if (same) {
+                    drop[i] = 1, any = true;
+                    continue;
+                }
+            }
+            for (uint8_t k = 0; k < 4; ++k)
+                if (writes_c(in, k)) last[k] = ~0u;
+            for_defs(in, [&](uint32_t v) {
+                for (uint32_t& l : last)
+                    for (unsigned k = 0; l != ~0u && k < kSlots; ++k)
+                        if (L.code[l].slot[k].v == v) l = ~0u;
+            });
+            if (test) last[c] = i;
+        }
+    }
+    if (!any) return nullptr;
+    size_t w = 0;
+    for (size_t i = 0; i < L.code.size(); ++i)
+        if (!drop[i]) L.code[w++] = L.code[i];
+    return L.code.resize(w) ? nullptr : "out of memory";
+}
 } // namespace
 
 // "set $r cc a b; set $c # ne u32 $r 0" with $r dead after the test becomes "set $c # cc a b": the set results
@@ -740,7 +782,8 @@ const char* fuse_conditions(Lir& L) {
         },
         [](LInst& x, const LInst& y) { x.slot[0] = y.slot[0]; });
     if (e) return e;
-    return fuse_tests(L);
+    if ((e = fuse_tests(L))) return e;
+    return redundant_tests(L);
 }
 
 // "op $r ...; ...; st b32 o[w] $r" in one block, with $r read only by the store and dead after it, becomes
