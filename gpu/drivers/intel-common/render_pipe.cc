@@ -934,6 +934,8 @@ bool draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     for (HwQuery* x : q)
         if (ok && x) x->counted = true;
     if (ok && s->has_depth && s->depth.hiz.bound() && s->ds.depth_test && s->ds.depth_write) hiz_wrote(d, st.zs);
+    if (ok && s->has_stencil && s->ds.stencil && (s->ds.front.writemask || s->ds.back.writemask) && (is_native(st.zs) || st.zs.samples > 1))
+        stencil_wrote(d, st.zs.mem);
     for (size_t k = d.r3d->stream_pos.size(); !ok && s->so_count && k-- > 0;) // nothing to append to
         if (d.r3d->stream_pos[k].pos.gtt == s->so_count) stream_forget(*d.r3d, k);
     if (ok)

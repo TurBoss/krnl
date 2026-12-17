@@ -1233,6 +1233,63 @@ void stencil_texturing() {
     glDeleteFramebuffers(1, &f), glDeleteTextures(2, t), glDeleteProgram(stencil), glDeleteProgram(depth);
 }
 
+// A stencil view shows what clears, draws, blits and uploads wrote since it was last sampled, on levels, layers and samples
+void stencil_updates() {
+    const GLuint show = pipeline(nullptr, "uniform usampler2DArray t; uniform ivec2 at; out vec4 o; void main() { o = vec4(texelFetch(t, ivec3(gl_FragCoord.xy, at.x), at.y).x, 0, 0, 255) / 255.0; }");
+    const GLuint show_ms = pipeline(nullptr, "uniform usampler2DMS t; uniform ivec2 at; out vec4 o; void main() { o = vec4(texelFetch(t, ivec2(gl_FragCoord.xy), at.y).x, 0, 0, 255) / 255.0; }");
+    const GLuint flat = pipeline(nullptr, "out vec4 o; void main() { o = vec4(1); }");
+    GLuint t[2], f[2];
+    GLint old = 0, samples = 0;
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &old);
+    glGenTextures(2, t), glGenFramebuffers(2, f);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, t[0]), glTexStorage3D(GL_TEXTURE_2D_ARRAY, 2, GL_DEPTH24_STENCIL8, 2 * kN, 2 * kN, 3), nearest(GL_TEXTURE_2D_ARRAY);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_DEPTH_STENCIL_TEXTURE_MODE, GL_STENCIL_INDEX);
+    for (GLuint i : f) glBindFramebuffer(GL_FRAMEBUFFER, i), glDrawBuffer(GL_NONE), glReadBuffer(GL_NONE);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, f[0]);
+    auto target = [&](GLenum which, GLint level, GLint layer) { glFramebufferTextureLayer(which, GL_DEPTH_STENCIL_ATTACHMENT, t[0], level, layer); };
+    auto looks = [&](const char* what, GLuint p, GLint layer, GLint level, GLint left, GLint right) { // of column 16
+        glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(old)), glViewport(0, 0, kN, kN), glUseProgram(p);
+        glUniform2i(glGetUniformLocation(p, "at"), layer, level), clear(), draw(), read();
+        const bool before = g_ok;
+        g_ok = true;
+        for (int y = 1; y < kN; y += 5)
+            for (int x = 1; x < kN; x += 5) expect(x, y, static_cast<float>(x < 16 ? left : right) / 255, 0, 0, 1e-4f);
+        if (!g_ok) printf("  after %s: layer %d, level or sample %d\n", what, layer, level);
+        g_ok = g_ok && before;
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, f[0]), glBindFramebuffer(GL_READ_FRAMEBUFFER, f[1]);
+    };
+    for (GLint i = 0; i < 6; ++i) target(GL_DRAW_FRAMEBUFFER, i / 3, i % 3), glClearStencil(10 + i), glClearDepth(0.5), glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    for (GLint i = 0; i < 6; ++i) looks("clears", show, i % 3, i / 3, 10 + i, 10 + i);
+    target(GL_DRAW_FRAMEBUFFER, 1, 2), glEnable(GL_SCISSOR_TEST), glScissor(16, 0, 16, kN), glClearStencil(77), glClear(GL_STENCIL_BUFFER_BIT), glDisable(GL_SCISSOR_TEST);
+    looks("a clear of a part", show, 2, 1, 15, 77);
+    target(GL_DRAW_FRAMEBUFFER, 1, 1), glEnable(GL_STENCIL_TEST), glStencilFunc(GL_ALWAYS, 99, 255), glStencilOp(GL_REPLACE, GL_REPLACE, GL_REPLACE);
+    glUseProgram(flat), glViewport(0, 0, 16, kN), draw(), glDisable(GL_STENCIL_TEST), glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+    looks("a draw", show, 1, 1, 99, 14);
+    target(GL_READ_FRAMEBUFFER, 1, 2), target(GL_DRAW_FRAMEBUFFER, 0, 1), glBlitFramebuffer(0, 0, kN, kN, 0, 0, kN, kN, GL_STENCIL_BUFFER_BIT, GL_NEAREST);
+    looks("a blit", show, 1, 0, 15, 77);
+    static GLuint px[kN * kN];
+    for (GLint i = 0; i < kN * kN; ++i) px[i] = i % kN < 16 ? 201 : 202;
+    glBindTexture(GL_TEXTURE_2D_ARRAY, t[0]), glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 1, 0, 0, 0, kN, kN, 1, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, px);
+    looks("an upload", show, 0, 1, 201, 202);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, 0), glGetIntegerv(GL_MAX_DEPTH_TEXTURE_SAMPLES, &samples);
+    if (samples >= 4) {
+        glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, t[1]), glTexImage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, 4, GL_DEPTH24_STENCIL8, kN, kN, GL_TRUE);
+        glTexParameteri(GL_TEXTURE_2D_MULTISAMPLE, GL_DEPTH_STENCIL_TEXTURE_MODE, GL_STENCIL_INDEX);
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D_MULTISAMPLE, t[1], 0);
+        that(glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "multisampled framebuffer incomplete");
+        glViewport(0, 0, kN, kN), glClearStencil(33), glClear(GL_STENCIL_BUFFER_BIT);
+        for (GLint i = 0; i < 4; ++i) looks("a multisampled clear", show_ms, 0, i, 33, 33);
+        glEnable(GL_STENCIL_TEST), glEnable(GL_SAMPLE_MASK), glStencilFunc(GL_ALWAYS, 0, 255), glStencilOp(GL_REPLACE, GL_REPLACE, GL_REPLACE);
+        glUseProgram(flat), glViewport(16, 0, 16, kN);
+        for (GLint i = 0; i < 4; ++i) glSampleMaski(0, 1u << i), glStencilFunc(GL_ALWAYS, 50 + i, 255), draw();
+        glSampleMaski(0, ~0u), glDisable(GL_SAMPLE_MASK), glDisable(GL_STENCIL_TEST), glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP), glStencilFunc(GL_ALWAYS, 0, 255);
+        for (GLint i = 0; i < 4; ++i) looks("draws to single samples", show_ms, 0, i, 33, 50 + i);
+        glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, 0);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(old)), glViewport(0, 0, kN, kN), glClearStencil(0), glClearDepth(1);
+    glDeleteFramebuffers(2, f), glDeleteTextures(2, t), glDeleteProgram(show), glDeleteProgram(show_ms), glDeleteProgram(flat);
+}
+
 // ---- Refusal ----
 
 struct Text {
@@ -1392,6 +1449,7 @@ constexpr Test kTests[] = {
     {"depth_levels", depth_levels, {"GL_ARB_texture_storage"}},
     {"depth_clears", depth_clears, {"GL_ARB_texture_storage"}},
     {"stencil_texturing", stencil_texturing, {"GL_ARB_stencil_texturing", "GL_ARB_texture_storage"}},
+    {"stencil_updates", stencil_updates, {"GL_ARB_stencil_texturing"}},
     {"gl43_refusal", refusal, {}},
 };
 

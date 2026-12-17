@@ -372,8 +372,10 @@ levels, layers and 3D (583311 checks).
   (`native_source()`). The PRM allows those for tiled surfaces, in steps of 4 and 2 texels.
 - Images stay raw buffers for all formats. The program calculates the byte in the Y tiles (`Isel::y_tiled()`) from the place of
   the level and the distance of its layers, which are pushed for each image.
-- Not yet: textures that sample the stencil (`HwCaps::stencil_views`). W tiles need a copy in Y tiles for that, and a mark when
-  the stencil was written since.
+- The sampler reads no W tiles. A texture that samples the stencil (`HwCaps::stencil_views`, `GL_ARB_stencil_texturing`) gets a
+  copy of it as R8_UINT in Y tiles (`r8_surface()`), a shadow made at the first use. Everything that writes stencil marks it as
+  stale (`stencil_wrote()`), then the next use copies all levels and layers again. With samples it keeps their interleaving
+  (`MSFMT_DEPTH_STENCIL`), which the PRM allows for `ld2dms`.
 
 Surface Pro 3, the same tree (20565f1b), kernel and clients, with and without `native_layout`. Quake as in "Quake on the Surface",
 modes as the game reports them, three runs each; `glbench raster` at 2160x1440 with a texture of 4096x4096:
