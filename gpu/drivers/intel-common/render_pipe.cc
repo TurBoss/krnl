@@ -26,17 +26,18 @@ struct VarKey {
     uint8_t id_shift = 0;           // CgOptions::prim_id_shift
     uint8_t samples = 0;            // CgOptions::samples of programs that depend on them
     bool per_sample = false;
-    // Control programs: CgOptions::patch_vertices and isolines. Evaluation programs: vertices of the patch and how many of the
-    // outputs before are values of the patch
+    // Control programs: CgOptions::patch_vertices, domain and spacing, only isolines without HwCaps::tess_domain. Evaluation
+    // programs: vertices of the patch and how many of the outputs before are values of the patch
     uint8_t patch_vertices = 0, patch_slots = 0;
-    bool isolines = false;
+    S::Domain domain = S::Domain::kTriangles;
+    S::Spacing spacing = S::Spacing::kEqual;
     bool operator==(const VarKey& k) const {
         for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u)
             if (swizzle[u] != k.swizzle[u]) return false;
         return clamp == k.clamp && targets == k.targets && flat == k.flat && a0 == k.a0 && pull == k.pull && pass == k.pass &&
                pass_id == k.pass_id && polygon == k.polygon && pv_first == k.pv_first && strip == k.strip && id_shift == k.id_shift &&
                samples == k.samples && per_sample == k.per_sample && patch_vertices == k.patch_vertices && patch_slots == k.patch_slots &&
-               isolines == k.isolines;
+               domain == k.domain && spacing == k.spacing;
     }
     // As the program was first compiled, but for targets and flat
     bool plain() const {
@@ -105,6 +106,7 @@ void caps_hook(FbDev* self, abi::PipeCaps& c) {
     if (hw.etc2) c.features2 |= abi::kPipeFeat2TexEtc2;
     if (hw.multi_viewport) c.features2 |= abi::kPipeFeat2MultiViewport | abi::kPipeFeat2VertexLayer;
     if (hw.cull_distance) c.features2 |= abi::kPipeFeat2CullDistance;
+    if (hw.statistics) c.features2 |= abi::kPipeFeat2PipelineStats;
     if (hw.empty_samples) c.features2 |= abi::kPipeFeat2EmptySamples;
     if (hw.geometry) c.features |= abi::kPipeFeatGeometry, c.max_vertex_streams = hw.vertex_streams;
     if (hw.tessellation) {
@@ -187,7 +189,7 @@ HwShader* variant(Device& d, PipeShader* p, const S::Module& ir, const VarKey& k
     o.pull_bufs = key.pull, o.prim_id_shift = key.id_shift;
     if (key.samples) o.samples = key.samples, o.sample_pos = P::sample_positions(key.samples), o.per_sample = key.per_sample;
     for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u) o.tex_swizzle[u] = key.swizzle[u];
-    o.patch_vertices = key.patch_vertices, o.isolines = key.isolines;
+    o.patch_vertices = key.patch_vertices, o.domain = key.domain, o.spacing = key.spacing;
     eu::PatchLayout patch;
     if (ir.stage == S::Stage::kTessEval) {
         for (size_t i = 0; i < v->prev.size(); ++i) ok = ok && (i < key.patch_slots ? patch.patch : patch.vertex).push(v->prev[i]);
@@ -613,7 +615,9 @@ bool setup_tess(Device& d, const P::State& st, DrawSetup& s, TessBind& bind, con
     if (!st.tcs || !st.tcs_ir || !st.tes_ir) return no(d, "no control shader");
     const S::Module& ir = *st.tes_ir;
     VarKey hkey = stage_key(d, st, P::kStageTcs, st.tcs), dkey = stage_key(d, st, P::kStageTes, st.tes);
-    hkey.patch_vertices = static_cast<uint8_t>(st.patch_vertices), hkey.isolines = ir.domain == S::Domain::kIsolines;
+    hkey.patch_vertices = static_cast<uint8_t>(st.patch_vertices);
+    if (hw_caps(d).tess_domain) hkey.domain = ir.domain, hkey.spacing = ir.spacing;
+    else if (ir.domain == S::Domain::kIsolines) hkey.domain = ir.domain;
     s.tcs = variant(d, ps(st.tcs), *st.tcs_ir, hkey, s.vs->prog.vue, tcs_img);
     if (!s.tcs) return no(d, "control program variant");
     gpu::Vec<eu::VueSlot> out;
@@ -920,6 +924,16 @@ bool append_draw(Device& d, const DrawSetup& s) {
     return true;
 }
 
+// Whether the draw counts in queries of a kind: a geometry program of the driver does not, nor what is discarded before the clipper
+bool counts_in(const P::State& st, uint32_t kind) {
+    using T = abi::PipeQueryType;
+    if (kind == kCountSamples) return st.count_samples;
+    if (kind < kCountStats) return st.count_prims;
+    if (kind == stat_kind(T::kGsInvocations) || kind == stat_kind(T::kGsPrims)) return st.count_stats && st.gs;
+    const bool raster = kind >= stat_kind(T::kClipInvocations) && kind <= stat_kind(T::kFsInvocations);
+    return st.count_stats && !(raster && (st.rs.flags & abi::kPipeRsDiscard));
+}
+
 bool draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     Device& d = dev(self);
     if (!d.r3d || !d.r3d->ok) return no(d, "no render engine");
@@ -934,12 +948,19 @@ bool draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     ++d.r3d->serial;
     bool ok = setup_draw(d, st, dr, *s, gs_stage, tess), counts = false;
     HwQuery* q[kCountKinds];
+    bool open = false;
     for (uint32_t k = 0; k < kCountKinds; ++k) {
-        q[k] = (k == kCountSamples ? st.count_samples : st.count_prims) ? d.r3d->query[k] : nullptr;
+        HwQuery* h = d.r3d->query[k];
+        q[k] = h && counts_in(st, k) ? h : nullptr;
+        if (!h) continue;
+        open = true;
+        const uint32_t weight = q[k] && hw_caps(d).gs_loops && k == stat_kind(abi::PipeQueryType::kGsInvocations) ? st.gs_ir->gs_invocations : 1;
+        if ((!q[k] || h->open.weight != weight) && !query_cut(d, *h)) ok = ok && no(d, "query memory");
         if (!q[k]) continue;
-        s->count[k] = {q[k]->counted ? 0 : q[k]->open.gtt, q[k]->open.gtt + 8}, counts = true;
+        if (!h->counted) h->open.weight = weight;
+        s->count[k] = {h->counted ? 0 : h->open.gtt, h->open.gtt + 8}, counts = true;
     }
-    s->statistics = s->count[kCountSamples].end || !d.r3d->query[kCountSamples]; // no draw counts in somebody else's query
+    s->statistics = !open || st.count_samples || st.count_prims || st.count_stats; // no draw counts in somebody else's query
     if (ok) keep_zs(d.r3d->od, *s, hw_caps(d).zs_combined);
     if (ok && !scratch_ready(d, *s)) ok = no(d, "scratch space");
     ok = ok && (append_draw(d, *s) || no(d, "draw batch")) && (!counts || draws_submit(d) || no(d, "query submission"));
@@ -1005,14 +1026,20 @@ bool read_counts(Device& d, P::Dispatch& x) {
     if (x.indirect.size && !hw_caps(d).cs_indirect && !read_counts(d, x)) return no_else(d, "indirect buffer sync");
     for (uint32_t k = 0; k < 3 && !x.indirect.size; ++k)
         if (!x.groups[k] || x.groups[k] > P::kMaxGroups) return true;
+    HwQuery* h = d.r3d->query[kCountDispatched];
+    if (h && !query_cut(d, *h)) return no(d, "query memory");
     auto* s = gpu::make<ComputeSetup>();
     if (!s) return no(d, "out of memory");
     ++d.r3d->serial;
     Batch b;
     bool ok = setup_dispatch(d, st, x, *s);
+    if (h && x.indirect.size) s->count = h->open.gtt; // counts known here need no counter
     ok = ok && ((emit_compute(d, b, *s) && render_submit(d, b)) || no_else(d, "dispatch batch"));
     gpu::destroy(s);
     if (!ok) return false;
+    const uint32_t* size = st.cs_ir->local_size;
+    if (h && x.indirect.size) h->counted = true;
+    else if (h) h->total += uint64_t{size[0]} * size[1] * size[2] * x.groups[0] * x.groups[1] * x.groups[2];
     shader_wrote(d, st.cs_ir, st.sbuf, st.img);
     return true;
 }

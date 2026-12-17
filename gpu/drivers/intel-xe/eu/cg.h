@@ -42,6 +42,9 @@ struct Gen; // gen.h
 // Gfx7.5 differs in (docs/intel-xe.md, Gfx7.5 programs):
 //  - VS: SIMD4x2 dispatch, grf_start 1; two vertex elements per 32 bytes of URB read length.
 //  - GS: SIMD4x2 dispatch of two primitives, or one; reads the pushed vertex entries from their start, no vertex handles.
+//  - HS: also compiled for the domain and the spacing of the evaluation shader; SINGLE_PATCH dispatch, Program::gs_invocations
+//    instances of two invocations, vertex handles, a semaphore with more than one instance. The primitive id is always there.
+//  - DS: SIMD4x2 dispatch, reads the entry of the patch from its start.
 //  - FS: color_mask 0 still writes to binding table entry 0, which then has to be a null surface.
 // Gfx6 is like Gfx7.5 and differs further in:
 //  - Pulled constant buffers are typed buffers of R32G32B32A32_FLOAT with a pitch of 16 bytes.
@@ -123,7 +126,9 @@ struct CgOptions {
     bool simd16 = true;           // FS: also build a 16 pixel program when it needs no spilling
     const gpu::Vec<VueSlot>* prev_vue = nullptr; // HS, GS, FS with more than kSwizAttrs inputs: Program::vue of the stage before
     uint32_t patch_vertices = 0;  // HS: vertices of an input patch
-    bool isolines = false;        // HS: domain of the evaluation shader, whose outer levels are in reverse order
+    // HS: of the evaluation shader. Gfx12 only has to know isolines, whose outer levels are in reverse order
+    gpu::shader::Domain domain = gpu::shader::Domain::kTriangles;
+    gpu::shader::Spacing spacing = gpu::shader::Spacing::kEqual;
     const PatchLayout* prev_patch = nullptr; // DS: Program::patch of the control shader
     bool gs_single = false;       // GS on Gfx7.5: one primitive per thread, also chosen when two need too many registers
     // Texture channel selects per unit, 3 bits each for r g b a from bit 0: 0 zero, 1 one, 4..7 r g b a of the texel, with
@@ -137,7 +142,7 @@ struct CgOptions {
     bool gs_strip = false;        // a triangle strip, with or without adjacency, is drawn with this GS
     bool gs_polygon = false;      // and is a triangle of a quad or polygon
     uint32_t max_grfs = 0;        // when set, values use only this many GRFs after the payload (tests spilling)
-    // FS on Gfx12: samples per pixel and their positions in it; per_sample: shaded one by one even if the shader does not ask
+    // FS: samples per pixel and their positions in it; per_sample: shaded one by one even if the shader does not ask
     uint32_t samples = 1;
     const float (*sample_pos)[2] = nullptr;
     bool per_sample = false;
@@ -180,7 +185,7 @@ struct Program {
     // VS, DS and GS
     gpu::Vec<VsAttr> vs_attrs;    // vertex elements read, in payload order
     gpu::Vec<VueSlot> vue;        // VUE slots from 2 on
-    uint32_t urb_read_regs = 0;   // VS, and GS on Gfx7.5: vertex URB entry read length in 256-bit units
+    uint32_t urb_read_regs = 0;   // VS, GS and DS on Gfx7.5: URB entry read length in 256-bit units
     uint32_t vue_slots = 0;       // total VUE slots including the header and position
     bool point_size = false, vertex_id = false, instance_id = false;
     uint8_t clip_mask = 0, cull_mask = 0; // the 8 distances in VUE slots 2 and 3: clip distance n at n, cull distances in free ones
@@ -213,7 +218,7 @@ struct Program {
     bool sample_table = false;    // FS: depends on CgOptions::samples without per_sample
     bool dual_source = false;     // FS: target 0 gets two colours, which only SIMD8 messages carry
     // CS
-    uint32_t simd = 8;            // channels per thread
+    uint32_t simd = 8;            // channels per thread; FS: of the program at 0
     uint8_t local_ids = 0;        // workgroup dimensions whose ids are in the payload
     bool many_threads = false, barrier = false;
     uint32_t scratch = 0;         // scratch bytes per thread (3DSTATE_VS / PS PerThreadScratchSpace)
