@@ -704,7 +704,7 @@ void rt_block(Pb& pb, const CSurf& c) {
 
 void surf2d(Pb& pb, uint32_t mthd, const Surf2d& s) {
     if (s.block) {
-        pb.mthd(k2d, mthd, s.fmt, 0, 0, 1, 0);
+        pb.mthd(k2d, mthd, s.fmt, 0, s.tile, 1, 0);
         pb.mthd(k2d, mthd + 0x18, s.w, s.h, hi(s.va), lo(s.va));
     } else {
         pb.mthd(k2d, mthd, s.fmt, 1);
@@ -1870,6 +1870,38 @@ bool stage_drain(Device& d) {
     return true;
 }
 
+bool stage_read_tiled(Device& d, uint64_t blk, uint32_t width_bytes, uint32_t height, uint32_t tile, uint32_t x_bytes,
+                      uint32_t y, uint32_t line_bytes, uint32_t lines, uint32_t fmt2d, uint32_t texel, uint8_t* out) {
+    Staging& st = d.stage;
+    const uint32_t sp = (line_bytes + 63) & ~63u;
+    const bool m2mf = width_bytes <= 65536; // M2MF breaks at the 64 KiB boundary of tiled rows (Mesa nv50_transfer.c)
+    if (!st.bytes || !lines || sp > st.bytes || (!m2mf && (!texel || line_bytes % texel || x_bytes % texel))) return false;
+    if (!stage_map(d) || !stage_drain(d)) return false;
+    batch_flush(d);
+    const uint32_t rows = st.bytes / sp;
+    for (uint32_t r = 0; r < lines; r += rows) {
+        const uint32_t n = lines - r < rows ? lines - r : rows;
+        if (m2mf) {
+            Pb pb(d, 2 + m2mf_tiled_words(n));
+            if (!pb.ok()) return false;
+            pb.mthd(k3d, mSerialize, 0);
+            m2mf_tiled(pb, blk, width_bytes, height, x_bytes, y + r, kVmSysBase, sp, line_bytes, n, true, tile);
+        } else {
+            Pb pb(d, kCopyWords);
+            if (!pb.ok()) return false;
+            const Surf2d src{blk, 0, width_bytes / texel, height, true, fmt2d, tile};
+            copy_rect(pb, {kVmSysBase, sp, line_bytes / texel, n, false, fmt2d}, src, 0, 0, x_bytes / texel, y + r,
+                      line_bytes / texel, n);
+        }
+        // The fence after the report passes with it and retires the copy's sequence for later waits
+        const uint32_t seq = stage_fence(d, true);
+        if (!seq || !report_wait(d, seq) || !fence_wait(d, fence_emit(d))) return false;
+        for (uint32_t i = 0; i < n; ++i)
+            __builtin_memcpy(out + size_t{r + i} * line_bytes, const_cast<const uint8_t*>(st.cpu) + size_t{i} * sp, line_bytes);
+    }
+    return true;
+}
+
 namespace {
 
 // Readback through the system memory staging: the 2D engine copies the rectangle from the colour copy or the
@@ -2105,9 +2137,9 @@ bool self_test(Device& d) {
 } // namespace
 
 void m2mf_tiled(Pb& pb, uint64_t blk, uint32_t width_bytes, uint32_t height, uint32_t x_bytes, uint32_t y, uint64_t lin,
-                uint32_t pitch, uint32_t line_bytes, uint32_t lines, bool to_linear) {
+                uint32_t pitch, uint32_t line_bytes, uint32_t lines, bool to_linear, uint32_t tile) {
     const uint32_t tiled = to_linear ? 0x0200 : 0x021c, linear = to_linear ? 0x021c : 0x0200; // LINEAR_IN / OUT
-    pb.mthd(kM2mf, tiled, 0, 0, width_bytes, height, 1, 0); // tile mode 0, one slice at z 0
+    pb.mthd(kM2mf, tiled, 0, tile, width_bytes, height, 1, 0); // one slice at z 0
     pb.mthd(kM2mf, linear, 1);
     pb.mthd(kM2mf, to_linear ? 0x0318 : 0x0314, pitch); // PITCH_OUT / PITCH_IN
     for (uint32_t done = 0; done < lines;) {
