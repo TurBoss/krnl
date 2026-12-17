@@ -102,6 +102,7 @@ Opnd Isel::dword6(uint8_t bti, Opnd at, const Opnd* v, bool pred) {
     if (v) msg_mov(msg, 1 + wr, *v);
     const Opnd r = send(hdc_dword_scattered(v, bti, simd, g), msg, n, v ? 0 : wr, true);
     code.back().order = v ? kOrderWrite : kOrderRead;
+    if (ordered && !v) code.back().i.op = Op::kSendc, code.back().order = kOrderWrite, ordered = false;
     if (pred) code.back().i.pred = kPredNormal;
     return v ? Opnd{} : selected(resp(r, 0, Type::kUD), pred);
 }

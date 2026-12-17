@@ -756,6 +756,12 @@ bool draw_at(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows& 
     vst.StatisticsEnable = s.statistics;
     put_cmd(b, vst);
     store_counts(b, s, false, s.so_count);
+    if (s.passed.gtt) { // the program adds to the second value
+        before_flush(b);
+        PIPE_CONTROL zero;
+        zero.PostSyncOperation = PIPE_CONTROL::WriteImmediateData;
+        flush(b, zero, s.passed.gtt), flush(b, zero, s.passed.gtt + 8);
+    }
     T3DPRIMITIVE p;
     p.PrimitiveTopologyType = op ? kRectList : topology(s);
     p.VertexAccessType = s.draw.indexed ? T3DPRIMITIVE::RANDOM : T3DPRIMITIVE::SEQUENTIAL;

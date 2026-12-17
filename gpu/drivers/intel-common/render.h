@@ -198,7 +198,7 @@ struct StageBind {
     gpu::Vec<ImageSurf> images;
     uint32_t image_end = 0;   // binding table entries up to the last image
     // eu::kDriverCb: workgroup counts (graphics stages get their vec4 with the draw), images, sizes of storage buffers
-    uint32_t driver[eu::kCsSizes + eu::kMaxBufs / 4][4] = {};
+    uint32_t driver[eu::kTexSizes][4] = {};
 };
 
 struct TessBind {
@@ -222,6 +222,13 @@ struct DrawPart {
     uint32_t first, count;
 };
 
+// Counter values at the begin and end of one interval of a query, complete with HwQuery::end_seqno.
+struct QuerySlot {
+    uint64_t gtt = 0;
+    volatile uint32_t* cpu = nullptr;
+    uint32_t weight = 1; // of the counted
+};
+
 // Complete hardware state of one draw; pipe draws and internal rect draws both build one.
 struct DrawSetup {
     const struct HwShader* vs = nullptr;
@@ -242,6 +249,8 @@ struct DrawSetup {
     bool has_depth = false, has_stencil = false;
     uint32_t loan = 0; // targets that are copies (borrow()): a bit for each colour and kLoanZs
     HwSurf depth, stencil;
+    bool shader_zs = false;               // only the fragment program accesses depth, which has both (S::FragmentTests)
+    QuerySlot passed;                     // where it counts the samples that pass
     gpu::pipe::DepthStencil ds;
     gpu::pipe::Raster rs;
     gpu::pipe::View view[abi::kPipeMaxViewports];
@@ -285,12 +294,6 @@ struct ComputeSetup {
     uint32_t local_size[3] = {1, 1, 1}, shared_bytes = 0;
 };
 
-// Counter values at the begin and end of one interval of a query, complete with HwQuery::end_seqno.
-struct QuerySlot {
-    uint64_t gtt = 0;
-    volatile uint32_t* cpu = nullptr;
-    uint32_t weight = 1; // of the counted
-};
 struct HwQuery {
     gpu::Vec<QuerySlot> pend; // ended intervals not summed yet
     QuerySlot open;
@@ -384,6 +387,7 @@ struct Render {
     gpu::Vec<Shadow*> shadows;
     uint64_t shadows_made = 0, shadow_bytes = 0; // since the start: copies of surfaces, bytes converted to and from them
     uint64_t stencil_copies = 0, stencil_bytes = 0; // and those of W tiles for the sampler
+    uint64_t shader_tests = 0; // draws with S::FragmentTests
     gpu::Vec<HizImage*> hiz;
     uint32_t hiz_resets = 0;        // of the engine when their states were right
     bool use_hiz = true;            // `set hiz 0`
