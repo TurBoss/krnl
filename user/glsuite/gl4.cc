@@ -194,6 +194,59 @@ void vertex_buffers() {
     glDeleteBuffers(2, b), glDeleteProgram(p);
 }
 
+// Every face of four cubes in two levels, with comparisons and from a view of the cubes in the middle
+void cube_arrays() {
+    constexpr int kCubes = 4, kSize = 8, kFaces = kCubes * 6;
+    static GLfloat texel[2][kFaces][kSize * kSize][4], depth[kFaces][kSize * kSize];
+    for (int f = 0; f < kFaces; ++f)
+        for (int i = 0; i < kSize * kSize; ++i) {
+            for (int l = 0; l < 2; ++l) texel[l][f][i][0] = static_cast<float>(f % 6) / 8, texel[l][f][i][1] = static_cast<float>(f / 6) / 8, texel[l][f][i][2] = static_cast<float>(l + 1) / 4;
+            depth[f][i] = static_cast<float>(f + 1) / 32;
+        }
+    const GLenum target = GL_TEXTURE_CUBE_MAP_ARRAY;
+    GLuint t[2];
+    glGenTextures(2, t);
+    for (GLuint k = 0; k < 2; ++k) glActiveTexture(GL_TEXTURE0 + k), glBindTexture(target, t[k]), nearest(target);
+    glTexImage3D(target, 0, GL_DEPTH_COMPONENT32F, kSize, kSize, kFaces, 0, GL_DEPTH_COMPONENT, GL_FLOAT, depth), glTexParameteri(target, GL_TEXTURE_MAX_LEVEL, 0);
+    glTexParameteri(target, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE), glTexParameteri(target, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
+    glActiveTexture(GL_TEXTURE0);
+    for (int l = 0; l < 2; ++l) {
+        glTexImage3D(target, l, GL_RGBA16F, kSize >> l, kSize >> l, kFaces, 0, GL_RGBA, GL_FLOAT, nullptr);
+        for (int f = 0; f < kFaces; ++f) glTexSubImage3D(target, l, 0, 0, f, kSize >> l, kSize >> l, 1, GL_RGBA, GL_FLOAT, texel[l][f]);
+    }
+    glTexParameteri(target, GL_TEXTURE_MAX_LEVEL, 1), glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+    // Faces from left to right, cubes from bottom to top, the directions are off the centres of the faces
+    const GLuint p = program(kVs, "#version 150\n#extension GL_ARB_texture_cube_map_array : require\nuniform samplerCubeArray t; uniform samplerCubeArrayShadow s; uniform int mode; out vec4 o;\n"
+                                  "void main() { ivec2 c = ivec2(gl_FragCoord.xy) / ivec2(5, 8); vec3 d = vec3(0.3, -0.2, 0.4); d[c.x / 2 % 3] = (c.x & 1) == 1 ? -2.0 : 2.0;\n"
+                                  " vec4 at = vec4(d, c.y); float z = float(c.y * 6 + c.x + 1) / 32; vec3 no = vec3(0);\n"
+                                  " if (mode < 2) o = textureLod(t, at, float(mode));\n"
+                                  " else if (mode == 2) o = textureGrad(t, at, no, no);\n"
+                                  " else if (mode == 3) o = vec4(texture(s, at, z - 0.01), texture(s, at, z + 0.01), 0.5, 1);\n"
+                                  " else o = vec4(textureSize(t, 1), 1) / 8; }");
+    glUseProgram(p), glUniform1i(glGetUniformLocation(p, "s"), 1);
+    const GLint mode = glGetUniformLocation(p, "mode");
+    const auto face = [](int f) { return f % 6 * 5 + 2; };
+    for (int m = 0; m < 5; ++m) {
+        glUniform1i(mode, m), clear(), draw(), read();
+        for (int f = 0; f < kFaces; ++f) {
+            const int y = f / 6 * 8 + 3;
+            if (m == 3) expect(face(f), y, 1, 0, 0.5f);
+            else if (m == 4) expect(face(f), y, 0.5f, 0.5f, 0.5f);
+            else expect(face(f), y, static_cast<float>(f % 6) / 8, static_cast<float>(f / 6) / 8, m == 1 ? 0.5f : 0.25f);
+        }
+    }
+    if (has("GL_ARB_texture_view")) { // cubes 1 and 2, the index is clamped to them
+        GLuint v[2];
+        glGenTextures(2, v), glBindTexture(target, v[0]), glTexStorage3D(target, 1, GL_RGBA16F, kSize, kSize, kFaces);
+        glTexSubImage3D(target, 0, 0, 0, 0, kSize, kSize, kFaces, GL_RGBA, GL_FLOAT, texel[0]);
+        glTextureView(v[1], target, v[0], GL_RGBA16F, 0, 1, 6, 12), glBindTexture(target, v[1]), nearest(target);
+        glUniform1i(mode, 0), clear(), draw(), read();
+        for (int f = 0; f < kFaces; ++f) expect(face(f), f / 6 * 8 + 3, static_cast<float>(f % 6) / 8, f < 6 ? 0.125f : 0.25f, 0.25f);
+        glDeleteTextures(2, v);
+    }
+    glDeleteTextures(2, t), glDeleteProgram(p);
+}
+
 void feedback() {
     // Feedback objects: paused, resumed and drawn without a count
     const GLuint p = glCreateProgram();
@@ -324,6 +377,7 @@ void gl4_tests(void (*check)(const char* name, bool ok)) {
     run("GL_ARB_shader_draw_parameters", draw_parameters);
     run("GL_ARB_vertex_attrib_binding", vertex_buffers);
     run("GL_ARB_transform_feedback2", feedback);
+    run("GL_ARB_texture_cube_map_array", cube_arrays);
     run("GL_ARB_sample_shading", [&] { sample_shading(fb); });
     run("GL_ARB_viewport_array", [&] { viewports(fb); });
     run("GL_ARB_direct_state_access", direct_state);
