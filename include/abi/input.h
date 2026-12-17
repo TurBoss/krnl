@@ -27,6 +27,9 @@ struct InputEvent {
 
 static_assert(sizeof(InputEvent) == 12, "InputEvent ABI size");
 
+// A SHM read from /dev/kbd at this offset returns the latest key press if it is still held.
+constexpr uint64_t kKbdHeldKeyOffset = UINT64_MAX;
+
 constexpr uint8_t kModShift = 1u << 0;
 constexpr uint8_t kModCtrl  = 1u << 1;
 constexpr uint8_t kModAlt   = 1u << 2;
