@@ -653,8 +653,11 @@ lanes of the upper row. **UNVERIFIED** on hardware, but it is consistent with Me
 Explicit gradients on cube maps do not take this quad lowering: neighbours at c + d may lie on other faces (piglit
 tex-miplevel-selection textureGrad Cube: level 0 instead of 1 on the G86). lower_tex samples them with TXL at the GL
 lod on c's face, computed as for seamless filtering (ir.cc cube_lod). Shadow cube maps keep the quad lowering, as TXL
-would need 5 arguments; combined with the seamless lowering their programs exceed the registers for texture tuples
-(refused), **OPEN**.
+would need 5 arguments. Next to the seamless lowering the other values of such a program took 61 of 63 registers
+before the quad lanes needed their 4-register tuple, and the register class keeps a register for the whole program, so
+the programs were refused (piglit tex-miplevel-selection textureGrad CubeShadow: "unknown value" on TWO). The allocator
+now keeps the top registers for the region values when that happens, as many as they need at once, and spills other
+values instead (g80_test cube_grad_shadow: 60 registers, 12 spills).
 
 ## S.3 Memory spaces
 
@@ -702,7 +705,8 @@ the next stack entry. Resuming a joinat entry that way continues *after* the joi
 `quadon` "temporarily enables all threads in the current quad, even if they were disabled before [by diverging,
 exitting, or not getting started at all]" (C:193-201). Its writes therefore reach registers of lanes that wait on
 another path. The allocator gives every value defined between `quadon` and `quadpop` a register that no other value
-uses (ra.cc register class). The test `fp_txd_divergent` fails without this.
+uses (ra.cc register class). The test `fp_txd_divergent` fails without this. When the other values have taken all
+registers that a region tuple could use, the allocation starts again with the top registers kept for region values.
 
 ## S.6 Program I/O and driver state (contract in `g80_cg.h`)
 
