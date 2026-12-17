@@ -1,4 +1,4 @@
-// Shared ATI/AMD PM4 Command Processor packet builders (R600 / R700 / Evergreen / GCN SI-CIK-VI)
+// Shared ATI/AMD PM4 Command Processor packet builders (R600 / R700 / Evergreen / GCN / RDNA)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -155,16 +155,20 @@ inline void pm4_wait_reg_mem(Emit&& emit, uint32_t engine_func,
     emit(poll_interval);
 }
 
+// SHADER_TYPE is bit 1 of the type-3 header for SET_SH_REG and dispatch packets.
+enum class Pm4Shader : uint32_t { kGraphics = 0, kCompute = 1u << 1 };
+
 template <typename Emit>
-inline void pm4_set_sh_reg(Emit&& emit, uint32_t reg, uint32_t val) {
-    emit(pm4_type3(kPm4SetShReg, 2u));
+inline void pm4_set_sh_reg(Emit&& emit, uint32_t reg, uint32_t val, Pm4Shader shader = Pm4Shader::kGraphics) {
+    emit(pm4_type3(kPm4SetShReg, 2u) | static_cast<uint32_t>(shader));
     emit((reg - kPm4ShRegBase) >> 2);
     emit(val);
 }
 
 template <typename Emit>
-inline void pm4_set_sh_reg_seq(Emit&& emit, uint32_t reg, const uint32_t* vals, uint32_t n) {
-    emit(pm4_type3(kPm4SetShReg, n + 1u));
+inline void pm4_set_sh_reg_seq(Emit&& emit, uint32_t reg, const uint32_t* vals, uint32_t n,
+                               Pm4Shader shader = Pm4Shader::kGraphics) {
+    emit(pm4_type3(kPm4SetShReg, n + 1u) | static_cast<uint32_t>(shader));
     emit((reg - kPm4ShRegBase) >> 2);
     for (uint32_t i = 0; i < n; ++i) emit(vals[i]);
 }

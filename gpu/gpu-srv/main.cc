@@ -537,6 +537,8 @@ bool resolve_surface(fb::FbDev* dev, uint32_t handle, SurfaceView* out, gpusrv::
                 if (out_perm_denied) *out_perm_denied = true;
                 return false;
             }
+            if (dev->pipe_resolve_host && !dev->pipe_resolve_host(dev, reinterpret_cast<uintptr_t>(g_gem_bos[i].pixels),
+                                                                  g_gem_bos[i].size)) return false;
             const uint32_t bps = (g_gem_bos[i].bpp >= 8u) ? (g_gem_bos[i].bpp / 8u) : 4u;
             out->pixels   = g_gem_bos[i].pixels;
             out->width    = g_gem_bos[i].width;
@@ -559,7 +561,7 @@ bool resolve_surface(fb::FbDev* dev, uint32_t handle, SurfaceView* out, gpusrv::
 
 } // namespace
 
-bool gpusrv::bo_view(fb::FbDev* dev, uint32_t handle, FileId file, BoView& out) {
+bool gpusrv::bo_view(fb::FbDev* dev, uint32_t handle, FileId file, BoView& out, bool depth_attachment) {
     out = {};
     if (!dev || !dev->pixels) return false;
     if (handle == abi::kDrmHandleScanout) {
@@ -574,6 +576,8 @@ bool gpusrv::bo_view(fb::FbDev* dev, uint32_t handle, FileId file, BoView& out) 
     for (const GemBo& bo : g_gem_bos) {
         if (!bo.used || bo.handle != handle || (!bo.pixels && !bo.color.tiling)) continue;
         if (!bo_accessible(bo, file)) return false;
+        if (!depth_attachment && dev->pipe_resolve_host &&
+            !dev->pipe_resolve_host(dev, reinterpret_cast<uintptr_t>(bo.pixels), bo.size)) return false;
         out.cpu = reinterpret_cast<uint8_t*>(const_cast<uint32_t*>(bo.pixels));
         out.in_vram = bo.in_vram && dev->hw_present, out.vram = bo.vram_off, out.size = bo.size;
         out.width = bo.width, out.height = bo.height, out.pitch = bo.pitch, out.bpp = bo.bpp, out.flags = bo.flags;
@@ -1754,7 +1758,13 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
     const uint64_t aligned = (bytes + 4095u) & ~uint64_t{4095};
     // Fixed-function cards sample their own VRAM, the server reads vertices and indices.
     const bool fixed = pipe_bo && gpusrv::pipe_is_fixed(cctx.pipe), fixed_buf = fixed && (req.flags & abi::kGemFlagBuffer);
-    const BoHome home = fixed_buf ? BoHome::kSystem : bo_home(req.flags, dev->pipe_draw || fixed, host_2d);
+    // A host-addressed raster driver can fetch linear buffers and render
+    // into resident attachments. Keep sample-only textures close to the
+    // interpreter when the driver implements only a subset of samplers.
+    const bool raster_bo = dev->pipe_raster && ((req.flags & abi::kGemFlagBuffer) ||
+        ((req.flags & abi::kGemFlagTexture) && tex.samples == 1 &&
+         (req.x & (abi::kTexUseTarget | abi::kTexUseDepth | abi::kTexUseStorage))));
+    const BoHome home = fixed_buf ? BoHome::kSystem : bo_home(req.flags, dev->pipe_draw || fixed || raster_bo, host_2d);
     const bool want_vram = home == BoHome::kVram;
     if (shared) {
         gpusrv::SharedBuf s;
@@ -1938,7 +1948,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
                 (dev->hw_depth24  ? abi::kDrmCapDepth24 : 0u) |
                 (dev->hw_tex_any  ? abi::kDrmCapTexAny  : 0u) |
                 ((dev->pipe_draw || gpusrv::g_sw_backend.draw) ? abi::kDrmCapPipe : 0u) |
-                (dev->pipe_draw   ? abi::kDrmCapPipeHw  : 0u) | abi::kDrmCapComposite |
+                ((dev->pipe_draw || dev->pipe_raster) ? abi::kDrmCapPipeHw : 0u) | abi::kDrmCapComposite |
                 (dev->pipe_draw && dev->pipe_2d_pitch ? abi::kDrmCapCompositeHw : 0u) |
                 (gpusrv::SharedBufs::offered(dev) ? abi::kDrmCapShmBuffer : 0u) |
                 (has_color_layout(dev) && g_tile_scanout ? abi::kDrmCapTileScanout : 0u);

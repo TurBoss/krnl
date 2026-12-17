@@ -30,7 +30,7 @@ struct FileId {
 };
 
 // Implemented by the server core (BO table owner).
-bool bo_view(fb::FbDev* dev, uint32_t handle, FileId file, BoView& out);
+bool bo_view(fb::FbDev* dev, uint32_t handle, FileId file, BoView& out, bool depth_attachment = false);
 
 // Software execution of the pipeline: for drivers without pipe hooks (Mem = CPU addresses, base nullptr),
 // and per draw for shaders a linear-layout driver rejects (Mem relative to base = mapped VRAM).

@@ -268,7 +268,20 @@ struct FbDev {
     // Queued GPU work no longer uses the shader (hw_fence or hw_wait_idle)
     void (*pipe_shader_destroy)(FbDev* self, gpu::pipe::Shader* sh) = nullptr;
     bool (*pipe_draw)(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Draw& draw) = nullptr;
-    // Compute (abi::kPipeFeatCompute in pipe_caps): st.cs with the stage 2 constants and textures, sbuf and img
+    // Optional hardware rasterization with host buffers and shared vertex
+    // processing. Decline only before submission, with no visible writes.
+    enum class RasterResult { kDeclined, kSubmitted, kFailed };
+    RasterResult (*pipe_raster)(FbDev*, const gpu::pipe::State&, const gpu::pipe::Draw&) = nullptr;
+    // A host raster driver may retain native depth tiles between draws.
+    // Resolve overlaps before any other access to the linear host range.
+    bool (*pipe_resolve_host)(FbDev*, uintptr_t start, uint64_t bytes) = nullptr;
+    RasterResult (*pipe_raster_clear)(FbDev*, const gpu::pipe::State&, const gpu::pipe::Clear&) = nullptr;
+    // Compute (abi::kPipeFeatCompute in pipe_caps): st.cs with the stage 2 constants and textures, sbuf and img.
+    // Compute-only drivers can opt into CPU addresses in Mem (as in the software pipe).
+    // A graphics driver that loses pipe_draw must never receive those addresses as VRAM offsets.
+    bool pipe_compute_host = false;
+    // Reject unsupported bindings before submission. A failed dispatch itself must never be replayed.
+    bool (*pipe_dispatch_supported)(FbDev* self, const gpu::pipe::State& st, const gpu::pipe::Dispatch& d) = nullptr;
     bool (*pipe_dispatch)(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Dispatch& d) = nullptr;
     // Optional: false when the driver cannot execute this resolved draw; gpu-srv then runs it in software
     // (same conditions as the per-shader fallback).
@@ -379,6 +392,7 @@ FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_ati_radeon_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_amd_r300_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_amd_r600_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_amd_rdna_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_amd_gcn_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_nv_fermi_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_nv_tesla_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);

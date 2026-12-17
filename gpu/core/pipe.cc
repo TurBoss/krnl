@@ -99,6 +99,28 @@ uint64_t linear_offset(const Texture& t, uint32_t level, uint32_t layer) {
     return (off + level_bytes(t.fmt, t.width, t.height, level) * layer) * t.samples;
 }
 
+bool linear_image(const Image& im, LinearImage& v) {
+    const Texture& t = im.tex;
+    const FmtInfo& info = fmt_info(t.fmt);
+    const uint32_t l = im.level;
+    if (!info.bytes || info.compressed || t.driver_layout || t.driver_zs || t.tiling ||
+        t.samples != 1 || l >= t.levels || l >= 32) return false;
+    const bool is3d = t.target == abi::PipeTexTarget::k3D;
+    v.fmt = t.fmt;
+    v.w = mip(t.width, l), v.h = mip(t.height, l);
+    v.d = im.slice ? 1 : is3d ? mip(t.depth, l) : view_layers(t);
+    if (!v.d || v.w > UINT32_MAX / info.bytes) return false;
+    v.offset = linear_offset(t, l, is3d && !im.slice ? 0 : t.first_layer);
+    v.pitch = v.w * info.bytes;
+    v.slice = uint64_t{v.pitch} * v.h;
+    if (t.pitch && t.levels == 1 && t.target == abi::PipeTexTarget::k2D) {
+        if (t.pitch < v.pitch) return false;
+        v.slice = uint64_t{t.pitch} * (v.h - 1) + v.pitch;
+        v.pitch = t.pitch;
+    }
+    return v.offset <= t.mem.size && v.slice <= (t.mem.size - v.offset) / v.d;
+}
+
 uint64_t linear_size(PipeFmt f, abi::PipeTexTarget target, uint32_t w, uint32_t h, uint32_t depth, uint32_t levels,
                      uint32_t samples) {
     Texture t;

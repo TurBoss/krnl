@@ -509,6 +509,8 @@ struct View {
 };
 
 struct Ctx {
+    RasterBatch* batch = nullptr;
+    bool batch_failed = false;
     uint8_t* vram = nullptr;
     uint64_t vram_size = 0;
     const pipe::State* st = nullptr;
@@ -1063,6 +1065,14 @@ bool Ctx::setup(uint8_t* vr, uint64_t vsize, const pipe::State& s, const pipe::D
         early = count_early = ds_on;
     }
 
+    if (batch) {
+        if (batch->input >= fins.size()) return false;
+        const FsIn& in = fins[batch->input];
+        if (in.kind != kFsFlat && (in.kind != kFsVary || in.np)) return false;
+        const auto& r = views[0].tri;
+        if (r.x1 <= r.x0 || r.y1 <= r.y0) return true;
+        batch->clip = {uint32_t(r.x0), uint32_t(r.y0), uint32_t(r.x1 - r.x0), uint32_t(r.y1 - r.y0)};
+    }
     const uint32_t nplanes = kPlaneUser + ncd, maxpoly = 3 + nplanes;
     scratch_cap = 2 * nplanes + 7;
     if (!vbuf.resize(size_t(kTessBase) * vstride) || !scratch.resize(size_t(scratch_cap) * vstride) ||
@@ -1777,7 +1787,19 @@ void Ctx::polygon(Vtx* const* pv, const uint8_t* fl, uint32_t n, const Vtx* prov
                 const Vtx* v = pv[idx[k]];
                 t.X[k] = X[idx[k]], t.Y[k] = Y[idx[k]], t.z[k] = v->win[2], t.q[k] = v->win[3], t.a[k] = attr(v);
             }
-            raster(t);
+            if (batch) {
+                if (batch_failed || batch->vertices.size() + 3 > batch->limit) {
+                    batch_failed = true;
+                    return;
+                }
+                const auto& in = fins[batch->input];
+                for (int k = 0; k < 3; ++k) {
+                    const auto* v = pv[idx[k]];
+                    const float* p = (in.kind == kFsFlat ? flat : attr(v)) + (front ? in.off : in.off_back);
+                    if (!batch->vertices.push({v->win[0], v->win[1], v->win[2], v->win[3], {p[0], p[1], p[2], p[3]}}))
+                        batch_failed = true;
+                }
+            } else raster(t);
         }
     } else if (mode == PipePolyMode::kLine) {
         stip = 0;
@@ -2358,6 +2380,25 @@ bool draw_pass(uint8_t* vram, uint64_t vram_size, const pipe::State& st, const p
     return ok;
 }
 } // namespace
+
+bool prepare_triangles(const pipe::State& st, const pipe::Draw& draw, RasterBatch& batch) {
+    // A declined batch can be run by the interpreter. Exclude side effects,
+    // queries and all paths that can generate lines or points before shading.
+    if (!st.vs || !st.fs || st.gs || st.gs_ir || st.tcs || st.tcs_ir || st.tes || st.tes_ir ||
+        st.so.nbuf || st.views != 1 ||
+        draw.prim < PipePrim::kTriangles || draw.prim > PipePrim::kPolygon ||
+        st.rs.poly_front != PipePolyMode::kFill || st.rs.poly_back != PipePolyMode::kFill ||
+        st.rs.flags & (abi::kPipeRsDiscard | abi::kPipeRsPolyStipple | abi::kPipeRsDepthClamp | abi::kPipeRsOffsetFill) ||
+        pipe::target_samples(st) != 1 || !(st.ms.mask & 1) || st.ms.alpha_to_coverage || st.ms.alpha_to_one ||
+        ip::info(sw_shader_program(st.vs)).stores || ip::info(sw_shader_program(st.fs)).stores) return false;
+    Ctx* c = gpu::make<Ctx>();
+    if (!c) return false;
+    c->batch = &batch;
+    batch.vertices.clear();
+    const bool ok = c->setup(nullptr, UINT64_MAX, st, draw) && !c->batch_failed && !batch.vertices.failed();
+    gpu::destroy(c);
+    return ok;
+}
 
 bool sw_pipe_draw(uint8_t* vram, uint64_t vram_size, const pipe::State& st, const pipe::Draw& draw, uint64_t* samples,
                   pipe::PrimCount* prims) {
