@@ -84,6 +84,12 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
 - **Debug setting msaa 0:** caps offer sample count 1 only, with neither kPipeFeatTexMs nor sample
   shading, and format caps drop kFmtCapMultisample. GL and Vulkan then offer no multisampled
   visuals, renderbuffers or textures. Like gfx_stores, set it before clients start.
+- **Border colours:** S# BORDER_COLOR_TYPE TRANS_BLACK, OPAQUE_BLACK or OPAQUE_WHITE when the
+  colour is one of those (or no wrap mode uses it), else REGISTER with BORDER_COLOR_PTR into the
+  border table, as radeonsi does. The table has one entry per distinct colour and lives in video
+  memory from vram_take. It doubles from 64 entries up to the hardware's 4096; old entries are
+  copied and the old table is freed after an idle wait. Draws set TA_BC_BASE_ADDR(_HI) and
+  dispatches TA_CS_BC_BASE_ADDR.
 - **Rectangles:** 2D T#s sampled with MIMG UNRM. Unnormalized samplers set FORCE_UNNORMALIZED in
   the S#.
 - **Formats:** R, RG and RGBA with 8-, 16- and 32-bit UNORM / SNORM / UINT / SINT / FLOAT
@@ -275,8 +281,13 @@ counts as a vec4 of the GSVS stride), 32 inputs and 32 outputs.
   VS_PARTIAL_FLUSH, VGT_FLUSH and VGT_ESGS/GSVS_RING_SIZE (config on SI, uconfig later). Video memory
   pressure gives them back after the scratch ring.
 - **Position exports** come packed: POS0, the misc vector (point size x, layer z) with
-  VS_OUT_MISC_VEC_ENA and _SIDE_BUS_ENA, then clip distances with VS_OUT_CCDIST0/1_VEC_ENA.
+  VS_OUT_MISC_VEC_ENA and _SIDE_BUS_ENA, then the 8 distances with VS_OUT_CCDIST0/1_VEC_ENA.
   USE_VTX_RENDER_TARGET_INDX is set for layered targets only.
+- **Clip and cull distances** (kPipeFeat2CullDistance): clip distance k sits in distance slot k,
+  CLIP_DIST_ENA from the enabled planes. Cull distances are packed behind the written clip
+  components (radeonsi's culldist_mask << num_clipdist), with CULL_DIST_ENA for each slot. Both
+  also go out as parameters after the others while parameters are left, for fragment shaders that
+  read them.
 - **Layered targets:** the CB and DB take the layers from the base at the first one, CB_COLOR_VIEW and
   DB_DEPTH_VIEW SLICE_MAX the last, the slice stride from SLICE_TILE_MAX. Chain levels (cube faces, array
   layers, 3D slices) store their layers at that stride; linear surfaces must have it as layer stride
@@ -541,6 +552,13 @@ verified.
 - **CB_COLOR_INFO:**
   - BLEND_CLAMP for normalized formats; BLEND_BYPASS (and no blending) for integer formats.
   - ROUND_MODE truncates everything except normalized formats.
+- **Logic ops:** CB_COLOR_CONTROL ROP3 is the GL op's truth table, radeonsi's func | func << 4. It
+  acts on UNORM and integer targets and turns their blending off. Float, SNORM and sRGB targets
+  ignore it (GL), and the draw keeps ROP3 COPY. Draws with targets of both kinds are refused, since
+  ROP3 holds for all targets.
+- **Exports:** an export reads its VGPRs after it issues. Writes to them wait for expcnt(0) first,
+  as do labels and branches while exports are outstanding; the same applies to the data VGPRs of
+  SI buffer stores.
 - **Export formats:** each target's SPI_SHADER_COL_FORMAT is chosen to carry all the components the
   CB stores and blends, including alpha (the blend-with-alpha choice of ac_choose_spi_color_formats):
   - FP16_ABGR, or UINT16 / SINT16_ABGR, for components of up to 16 bits;
