@@ -4,6 +4,7 @@
 
 #include "common/klog.h"
 #include "common/lru_cache.h"
+#include "common/mount_args.h"
 #include "common/open_files.h"
 #include "common/read_all.h"
 #include "common/ring_client.h"
@@ -18,10 +19,6 @@ using abi::rd_le16;
 using abi::rd_le32;
 using abi::wr_le16;
 using abi::wr_le32;
-
-// ext2 partition starts at LBA 2048 (1 MiB offset in the disk image).
-constexpr uint32_t kExt2BaseSector = 2048;
-uint32_t g_ext2_base_sector = 0u;
 
 // Fallback in-memory ext2 disk for non-VirtIO targets (ppc/mips64) when LBA 2048 has no ext2 superblock.
 constexpr uint32_t kMemDiskBlocks = 128; // 128 KiB built-in fallback (mapped lazily only if needed)
@@ -79,7 +76,7 @@ bool blk_read_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, char* s
     rd.flags = abi::kSqeFlagShm;
     rd.aux[0] = shm_id;
     rd.offset = kSectorBounceOff;
-    rd.aux[1] = static_cast<uint64_t>(g_ext2_base_sector + part_sector) << 9;
+    rd.aux[1] = static_cast<uint64_t>(part_sector) << 9;
     int32_t r = abi::kErrAgain;
     while (r == abi::kErrAgain) r = usr::ring_call(ring, rd);
     if (r < 0) return false;
@@ -104,7 +101,7 @@ bool blk_write_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, char* 
     wr.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply; // the answer tells of errors, and that the buffer is free
     wr.aux[0] = shm_id;
     wr.offset = kWriteOff;
-    wr.aux[1] = static_cast<uint64_t>(g_ext2_base_sector + part_sector) << 9;
+    wr.aux[1] = static_cast<uint64_t>(part_sector) << 9;
     int32_t r = abi::kErrAgain;
     while (r == abi::kErrAgain) r = usr::ring_call(ring, wr);
     if (r < 0) return false;
@@ -122,6 +119,7 @@ struct Ext2Fs {
     gpu::Vec<uint32_t>* released_blocks = nullptr; // heap-owned: no exit-time destructor
     bool release_failed = false;
     int32_t blk_fd;
+    bool is_root;
     uint32_t shm_id;
     char* shm_buf;
     uint32_t run_shm_id;
@@ -198,7 +196,7 @@ struct Ext2Fs {
         sq.flags = abi::kSqeFlagShm | (is_write ? abi::kSqeFlagWaitReply : 0u);
         sq.aux[0] = shm_id;
         sq.offset = kBlockBounceOff;
-        sq.aux[1] = static_cast<uint64_t>(g_ext2_base_sector + start_sec) << 9;
+        sq.aux[1] = static_cast<uint64_t>(start_sec) << 9;
         int32_t r = abi::kErrAgain;
         while (r == abi::kErrAgain) r = usr::ring_call(*ring, sq);
         if (r < 0) return false;
@@ -249,7 +247,7 @@ struct Ext2Fs {
         sq.flags = abi::kSqeFlagShm;
         sq.aux[0] = run_shm_id;
         sq.offset = 0;
-        sq.aux[1] = static_cast<uint64_t>(g_ext2_base_sector + blk * sec_per_blk) << 9;
+        sq.aux[1] = static_cast<uint64_t>(blk * sec_per_blk) << 9;
         int32_t r = abi::kErrAgain;
         while (r == abi::kErrAgain) r = usr::ring_call(*ring, sq);
         return r == static_cast<int32_t>(bytes);
@@ -1382,16 +1380,18 @@ struct Ext2Fs {
         return true;
     }
 
-    bool mount() {
-        bool ok = blk_read_sector(*ring, blk_fd, shm_id, shm_buf, ext2::kSuperOffset / 512u, sb_raw) &&
+    // Without a volume, /ext2 is in memory.
+    bool mount(bool rw, bool tftp) {
+        bool ok = blk_fd >= 0 && blk_read_sector(*ring, blk_fd, shm_id, shm_buf, ext2::kSuperOffset / 512u, sb_raw) &&
                   blk_read_sector(*ring, blk_fd, shm_id, shm_buf, ext2::kSuperOffset / 512u + 1u, sb_raw + 512) &&
                   readable(sb_raw);
-        read_only = ok ? why_read_only(sb_raw) : nullptr;
+        read_only = !ok ? nullptr : rw ? why_read_only(sb_raw) : "not mounted with rw";
         orphans_released = false;
-        if (read_only) usr::KlogLine(*ring).s("[ext2] mounted read only: ").s(read_only);
+        if (read_only && rw) usr::KlogLine(*ring).s("[ext2] mounted read only: ").s(read_only);
         if (!ok && rd_le16(sb_raw + ext2::kSbMagic) == ext2::kMagic) usr::KlogLine(*ring).s("[ext2] not mounted: unknown features");
         if (!ok) {
-            if (!try_tftp_ramdisk()) {
+            if (blk_fd >= 0 && !is_root) return false;
+            if (!tftp || !try_tftp_ramdisk()) {
                 format_mem_fallback();
             }
             blk_read_sector(*ring, blk_fd, shm_id, shm_buf, ext2::kSuperOffset / 512u, sb_raw);
@@ -1510,57 +1510,30 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     const uintptr_t run_va = run_shm_id > 0 ? usr::shm_map(ring, static_cast<uint32_t>(run_shm_id), kExt2RunBytes) : 0;
     const bool run_ok = run_va != 0;
 
-    // Prefer MBR-discovered partition /dev/blk0p2 (zero hardcoded LBA!); fall back to /dev/blk0.
-    // Exclusive: the mounted partition is refused to mkfs; whole disk only when no partition table exists
-    constexpr uint32_t kDevFlags = abi::kOpenRead | abi::kOpenWrite | abi::kOpenExclusive;
-    // blk-srv serves the partition list last: before that a missing partition may just not be there yet (USB disks).
-    // Without blk-srv no disk comes: the volume is then in memory.
-    auto blk_srv_running = [&ring] {
-        usr::Vec<char> ps;
-        if (!usr::read_all(ring, "/proc/ps", ps)) return true;
-        for (size_t i = 0; i + 9 <= ps.size(); ++i)
-            if (__builtin_memcmp(ps.data() + i, " blk-srv ", 9) == 0) return true;
-        return false;
-    };
-    int32_t list = -1;
-    bool have_blk = true;
-    for (uint32_t i = 1; (list = usr::p9_open(ring, "/dev/blk0.parts", abi::kOpenRead)) < 0; ++i) {
-        if (i % 100u == 0 && !(have_blk = blk_srv_running())) break;
-        usr::sleep_ms(ring, 10u);
-    }
-    if (list >= 0) usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(list), 0, 0, 0, 0));
-    int32_t blk_fd = have_blk ? usr::p9_open(ring, "/dev/blk0p2", kDevFlags) : -1;
-    if (!have_blk) {
-        g_ext2_base_sector = 0u;
-    } else if (blk_fd >= 0) {
-        g_ext2_base_sector = 0u;
-    } else if (blk_fd != abi::kErrNoEnt) {
-        while (blk_fd < 0) blk_fd = usr::p9_open(ring, "/dev/blk0p2", kDevFlags);
-        g_ext2_base_sector = 0u;
-    } else {
-        g_ext2_base_sector = kExt2BaseSector;
-        while (blk_fd < 0) {
-            blk_fd = usr::p9_open(ring, "/dev/blk0", kDevFlags);
-        }
-    }
+    static constexpr char kRoot[] = "/ext2";
+    const usr::MountArgs args(ring);
+    const char* const at = args.at ? args.at : kRoot;
+    const bool tftp = args.dev && usr::volume::same(args.dev, "tftp", 5, false);
+    const int32_t blk_fd = tftp ? -1 : args.open(ring);
+    if (args.dev && blk_fd < 0 && !args.root) usr::exit(ring, 1);
 
     static Ext2Fs fs{};
     fs.ring = &ring;
     fs.blk_fd = blk_fd;
+    fs.is_root = args.root;
     fs.shm_id = static_cast<uint32_t>(shm_id);
     fs.shm_buf = shm_buf;
     fs.run_shm_id = run_ok ? static_cast<uint32_t>(run_shm_id) : 0u;
     fs.run_buf = run_ok ? reinterpret_cast<uint8_t*>(run_va) : nullptr;
-    fs.mount();
+    if (!fs.mount(args.rw, tftp) && !args.root && args.dev) usr::exit(ring, 1);
 
-    static constexpr char kExt2Root[] = "/ext2";
     const int32_t ep_root = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
-                                                               reinterpret_cast<uintptr_t>(kExt2Root),
-                                                               sizeof(kExt2Root) - 1,
+                                                               reinterpret_cast<uintptr_t>(at),
+                                                               static_cast<uint32_t>(usr::cstr_len(at)),
                                                                abi::kServePrefix | abi::kServeBatch | abi::kServeFiles, 102));
 
     abi::IpcMsg msg;
-    for (;;) {
+    for (bool ending = false;;) {
         const int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcRecv,
                                                              static_cast<uint32_t>(ep_root),
                                                              reinterpret_cast<uintptr_t>(&msg),
@@ -1819,9 +1792,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 bool custom_resp = false;
                 bool perm_denied = false;
                 bool io_error = false;
+                bool busy = false;
                 if (clen >= 4 && cmd[0] == 's' && cmd[1] == 'y' && cmd[2] == 'n' && cmd[3] == 'c') {
                     ok_ctl = fs.fsync_all();
                     io_error = !ok_ctl;
+                } else if (clen == 7 && __builtin_memcmp(cmd, "unmount", 7) == 0) {
+                    bool in_use = args.root || !args.dev;
+                    for (size_t i = 0; i < g_fids.size(); ++i) in_use |= g_fids[i].used;
+                    if (msg.client_uid != 0) perm_denied = true;
+                    else if (in_use) busy = true;
+                    else ending = ok_ctl = fs.fsync_all(), io_error = !ok_ctl;
                 } else if (clen > 9 && __builtin_memcmp(cmd, "readlink ", 9) == 0) {
                     const uint32_t ino = fs.resolve_path(cmd + 9, clen - 9, false);
                     uint8_t raw[128];
@@ -2021,6 +2001,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     g_ctl_resp[4] = '\0';
                 }
                 reply_status = perm_denied ? abi::kErrPerm
+                             : busy        ? abi::kErrBusy
                              : io_error    ? abi::kErrIo
                              : ok_ctl      ? static_cast<int32_t>(msg.len)
                                            : abi::kErrInval;
@@ -2314,5 +2295,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
                                            0, 0, static_cast<uint32_t>(reply_status), 104));
+        if (ending) usr::exit(ring, 0);
     }
 }

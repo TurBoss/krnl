@@ -30,6 +30,17 @@ inline bool field_is(const char* line, const char* end, const char* key, const c
     return false;
 }
 
+// Whether /proc/mounts has a service at that path.
+inline bool served(const char* mounts, const char* at) {
+    const size_t n = cstr_len(at);
+    for (const char* p = mounts; *p;) {
+        while (*p && *p != ' ' && *p != '\n') ++p;
+        if (*p == ' ' && same(p + 1, at, n, false) && p[n + 1] == ' ') return true;
+        while (*p && *p++ != '\n') {}
+    }
+    return false;
+}
+
 // UUID= and LABEL= of ext2, ext3 and ext4
 inline bool super_matches(const uint8_t* sb, const char* want, bool label) {
     if (abi::rd_le16(sb + ext2::kSbMagic) != ext2::kMagic) return false;
