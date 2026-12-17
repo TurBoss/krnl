@@ -49,6 +49,15 @@ int main() {
     CHECK(package(0x2A, {{0xE2, 6}}) == "package=0 cpu=2 limit=reserved locked=0");
     CHECK(package(0x2A, {{0x606, 0}, {0x611, 0}}) == "package=0 cpu=2"); // a virtual machine without RAPL
     CHECK(package(0x17, m).empty());
+    // 15 W over 28 s, 25 W over 2.44 ms, and limit 2 switched off; units of 1/8 W and 1/1024 s.
+    CHECK(package(0x45, {{0x606, 0xA0E03}, {0x610, 0x004280C800DD8078}}) ==
+          "package=0 cpu=2 shift=14 pl1_mw=15000 pl1_us=28000000 pl2_mw=25000 pl2_us=2441 pl_locked=0");
+    CHECK(package(0x2A, {{0x606, 0xA0E03}, {0x610, 0x8000000000DD8078}}) ==
+          "package=0 cpu=2 shift=14 pl1_mw=15000 pl1_us=28000000 pl_locked=1");
+    CHECK(package(0x45, {{0x1B1, 0x88380C02}, {0x690, 0x0C000400}, {0x6B0, 0x05000100}, {0x6B1, 0}}) ==
+          "package=0 cpu=2 by_package=power log_package=thermal,power by_cores=pl1 log_cores=pl1,pl2"
+          " by_graphics=current log_graphics=current,pl1 by_ring=none log_ring=none");
+    CHECK(package(0x2A, {{0x1B1, 0x3F}, {0x690, 1}}) == "package=0 cpu=2 by_package=thermal,prochot,critical log_package=thermal,prochot,critical");
     printf("%s test-cpu-power: %d failed\n", fails ? "FAIL" : "ok", fails);
     return fails != 0;
 }
