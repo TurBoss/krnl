@@ -102,7 +102,9 @@ struct Dst {
     X(DRsq, 1, kD) X(DMin, 2, kD) X(DMax, 2, kD) X(DFloor, 1, kD) X(DCeil, 1, kD) X(DTrunc, 1, kD)                     \
     X(DRound, 1, kD) /* half to even */ X(DFract, 1, kD) X(DSign, 1, kD)                                               \
     X(F2D, 1, kD) X(I2D, 1, kD) X(U2D, 1, kD)                                                                          \
-    X(DLt, 2, kD) X(DGe, 2, kD) X(DEq, 2, kD) X(DNe, 2, kD) /* -> bool */ X(D2F, 1, kD) X(D2I, 1, kD) X(D2U, 1, kD)
+    X(DLt, 2, kD) X(DGe, 2, kD) X(DEq, 2, kD) X(DNe, 2, kD) /* -> bool */ X(D2F, 1, kD) X(D2I, 1, kD) X(D2U, 1, kD) \
+    /* fragment shaders: what follows runs after all earlier fragments of the pixel or sample are done */              \
+    X(Order, 0, kCtl)
 
 enum class Op : uint8_t {
 #define GPU_SHADER_OP_ENUM(n, s, c) k##n,

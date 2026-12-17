@@ -925,12 +925,27 @@ fb::FbDev* fb::probe_fb(abi::IoRing&) {
     return &d;
 }
 
+// Depth and stencil from two images: the GPU has one size for both, so the server takes only images that agree
+void stencil_image() {
+    Client c{60};
+    const auto caps = g_card.pipe_caps;
+    const auto zs = [&](uint32_t w, uint32_t h, uint32_t bits) { return c.make(w, h, abi::kGemFlagVram | bits, abi::kTexUseDepth); };
+    const uint32_t z = zs(256, 128, abi::kGemFlagDepth24S8), same = zs(256, 128, abi::kGemFlagDepth24S8);
+    const auto with = [&](uint32_t s) { return c.submit(GpuCmdOp::kPipeSetTargets, {0, z, 0, 0, 0, s, 0, 0}); };
+    check(with(same) < 0 && with(kPipeNone) >= 0, "two images need the feature");
+    g_card.pipe_caps = [](fb::FbDev*, abi::PipeCaps& k) { gpu::sw::sw_pipe_caps(k), k.features2 |= abi::kPipeFeat2StencilTarget; };
+    check(with(same) >= 0, "two images of one size");
+    check(with(zs(128, 128, abi::kGemFlagDepth24S8)) < 0 && with(zs(256, 64, abi::kGemFlagDepth24S8)) < 0 && with(zs(512, 128, abi::kGemFlagDepth24S8)) < 0, "stencil of another size");
+    check(with(zs(256, 128, abi::kGemFlagDepth)) < 0, "an image without stencil");
+    g_card.pipe_caps = caps, c.leave();
+}
+
 int main(int argc, char** argv) {
     if (argc > 2) g_seed = strtoull(argv[2], nullptr, 0);
     std::thread(server_main, 0).detach();
     display();
     g_tile_scanout = true, parts();
-    paths(), lost();
+    paths(), stencil_image(), lost();
     g_card.pipe_tex_linear = true, commands(argc > 1 ? static_cast<uint32_t>(atoi(argv[1])) : 39);
     g_card.pipe_tex_linear = false, commands(13); // sources are copied before they are sampled
     g_card.pipe_tex_linear = true, full_pool();

@@ -64,6 +64,7 @@ private:
     bool returned = false;
     bool halts = false; // KILL ends the pixel with HALT
     bool live = false;  // stores are only for the pixels in live_flag
+    bool ordered = false; // the next read waits for earlier threads with the same pixels
     // structured flow; RET inside it sets ret_v and masks the lane off through BREAK or guard IFs
     struct Flow {
         bool loop, ret;

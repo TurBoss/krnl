@@ -52,6 +52,7 @@ void status_hook(FbDev* self, gpu::Vec<char>& out) {
     if (const Render* r = d.r3d) {
         add(out, " shadows=", r->shadows_made), add(out, " shadow_kib=", r->shadow_bytes >> 10);
         add(out, " stencil_copies=", r->stencil_copies), add(out, " stencil_copy_kib=", r->stencil_bytes >> 10);
+        add(out, " shader_tests=", r->shader_tests);
     }
     if (d.disp.self_refresh) add(out, " self_refresh=1 underrun=", underrun_seen(d) ? 1u : 0u);
 }

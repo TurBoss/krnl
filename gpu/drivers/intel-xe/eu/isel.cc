@@ -825,6 +825,10 @@ void Isel::inst(const S::Inst& in) {
     case S::Op::kLdImg: case S::Op::kStImg: case S::Op::kAtomImg: image(in); return;
     case S::Op::kBarrier: barrier(); return;
     case S::Op::kMemBar: fence(); return;
+    case S::Op::kOrder:
+        if (g.verx10 >= 70) return fail("ordered access");
+        ordered = true;
+        return;
     case S::Op::kRet:
         if (flow.empty()) {
             returned = true;

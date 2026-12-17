@@ -305,6 +305,13 @@ Opnd Isel::y_tiled(const S::Inst& in, const ImageAccess& ia, Opnd x, Opnd y, Opn
         imul(r, a, b);
         return r;
     };
+    if (S::is_ms(in.target)) { // of depth: 2x2 pixels have a block of 2x2 texels for each of 4 samples
+        const Opnd s = fetch(in.src[0], in.target == S::TexTarget::k2DMS ? 2 : 3, Type::kUD, false);
+        auto spread = [&](Opnd a, Opnd bit) {
+            return op(Op::kAdd, op(Op::kAdd, a, op(Op::kAnd, a, num(~1u))), op(Op::kAnd, bit, num(2)));
+        };
+        x = spread(x, op(Op::kShl, s, num(1))), y = spread(y, s);
+    }
     Opnd col = op(Op::kAdd, x, at(0)), row = y.r.is_imm() ? op(Op::kAdd, at(1), y) : op(Op::kAdd, y, at(1));
     if (in.target == S::TexTarget::k3D) { // level l has 2^l slices beside each other
         if (z.r.is_imm()) z = materialize(z);
@@ -335,7 +342,8 @@ void Isel::image(const S::Inst& x) {
     bool used[3] = {true, false, false};
     const bool flat = S::is_1d(x.target), line = x.target == S::TexTarget::k1DArray;
     if (!flat && !line) c[1] = fetch(x.src[0], 1, Type::kUD, false), used[1] = true;
-    if (!flat && x.target != S::TexTarget::k2D) c[2] = fetch(x.src[0], line ? 1 : 2, Type::kUD, false), used[2] = true;
+    if (!flat && x.target != S::TexTarget::k2D && x.target != S::TexTarget::k2DMS)
+        c[2] = fetch(x.src[0], line ? 1 : 2, Type::kUD, false), used[2] = true;
     Opnd val[4], cmpv;
     for (uint32_t k = 0; k < (st ? 4u : atom ? 1u : 0u); ++k) val[k] = fetch(x.src[1], k, Type::kUD, false);
     if (cx) cmpv = fetch(x.src[2], 0, Type::kUD, false);

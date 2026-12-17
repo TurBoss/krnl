@@ -763,7 +763,7 @@ int32_t resolve(fb::FbDev* dev, PipeClient& pc, FileId file, bool draw, bool ind
     if (pc.stencil_h != kPipeNone) {
         const pipe::Surface &z = st.zs, &s = st.stencil;
         if (!z.valid() || !surface(dev, file, pc.stencil_h, true, pc.stencil_level, pc.stencil_layer, st.stencil) || !pipe::fmt_has_stencil(s.fmt) ||
-            s.samples != z.samples || s.layers != z.layers)
+            s.width != z.width || s.height != z.height || s.samples != z.samples || s.layers != z.layers)
             return abi::kErrInval;
     }
     const uint32_t samples = pipe::target_samples(st);

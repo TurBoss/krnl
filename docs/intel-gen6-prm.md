@@ -179,48 +179,52 @@ Measured on HD 3000 with a probe that offers stores, 1024 pixels with one store 
 | writes its own depth | 1024 | 1024 | 0 |
 | OpenGL asks for | 1024 | 1024 | 1024 |
 
-What follows from it [inference]. Built are the first two rows and the depth test, the others are a plan. Nothing offers stores in
-fragment shaders before all of it works:
+What the driver does about it. Nothing offers stores in fragment shaders yet:
 
 | Draw | What it takes |
 |---|---|
 | No depth or stencil test that can fail | nothing |
-| `early_fragment_tests` without `discard`, sample mask or alpha test | nothing, as far as measured; the manual does not promise the early test |
-| `early_fragment_tests` with one of these | two passes: first the shader, testing but not writing depth and stencil; then depth and stencil alone |
+| `early_fragment_tests` without `discard`, sample mask or alpha to coverage | nothing, as far as measured; the manual does not promise the early test |
+| `early_fragment_tests` with one of these | the tests run in the shader, before the rest of it |
 | Depth test can fail | the shader writes its interpolated depth (`HwCaps::early_rejects`, `write_own_depth()` in gpu/core/shader) |
-| Stencil test can fail | first a pass over the pixels that fail: functions inverted, stencil kept, no depth test, no colour; then the normal draw |
+| Stencil test can fail | the tests run in the shader, after the rest of it |
 
-- The two passes of a stencil test run each fragment once, so what stores and atomics return may go into colour, depth or `discard`.
-- That holds while the draw does not change the outcome of its own tests. A draw that writes stencil, or depth in the case of
-  `early_fragment_tests`, has to go primitive by primitive, as the pixels of one primitive do not overlap.
-- Transform feedback, queries of vertices and primitives and the stores of other stages belong to one of the passes only.
 - With 4 samples, computed depth has restrictions on the dispatch width per pixel (V2P1 3DSTATE_WM), and the interpolated depth is
   one value for all samples. Such draws run per sample, which GL 4.6 allows (7.13.1: 1 to N invocations for N covered samples).
 - Computed Depth must be off without a depth buffer (V2P1 3DSTATE_WM).
 - The depth in the payload is the one of the fixed function to the last bit, measured with `dbits` for 24 and 32F bits (see
   intel-gen6.md). 16 bits are not measured yet.
 
-**No fragment runs twice.** Neither kind of two passes repeats the shader, so a linked list per pixel or a counter that numbers
-the fragments gives colours that fit its stores:
+**Tests in the shader** (`test_fragments()` in gpu/core/shader/fragtest.cc, `shader_tests()` and `bind_tests()` in render_pipe.cc).
+`sendc` is "executed only when all the dependent threads in the TDR register are retired" (V4P2 8.3.45), and the WM "keeps a
+scoreboard of pixels being processed in outstanding PS threads in order to guarantee in-order rasterization results" (V2P1 7.1). So
+overlapping fragments run what follows a data port read sent with `sendc` in the order of their primitives:
 
-| Draw | First pass | Second pass |
-|---|---|---|
-| Stencil test can fail | the shader, for the fragments that fail, without colour | the shader, for all others, with colour |
-| `early_fragment_tests` with `discard`, sample mask, alpha test | the shader, for the fragments that pass, with colour | no shader, only depth and stencil |
+- The depth buffer is a raw buffer of the shader and not bound for the fixed function. HiZ is resolved before and invalid afterwards.
+- Stencil in W tiles next to native depth is copied into one buffer with it before the draw, and back after it.
+- With 4 samples the shader runs for each of them. Sample mask and alpha to coverage after the shader are part of the tests.
+- Depth is rounded to floor(z * (2^n - 1) + 0.5). 32 bit floats do not hold that product, so the shader takes z * 2^n, which is
+  exact, in a whole and a fractional part and compares the fraction with z.
+- Without `early_fragment_tests` PS_DEPTH_COUNT should see the fragments that the shader did not discard [inference]. With it the
+  shader counts in memory, as a later `discard` does not change an occlusion query.
+- Such a draw cannot share a batch with others that use the same depth buffer. `shader_tests` in /dev/fb0/ctl counts them.
 
-**One pass instead** [inference, not measured]. `sendc` is "executed only when all the dependent threads in the TDR register are
-retired" (V4P2 8.3.45), and the WM "keeps a scoreboard of pixels being processed in outstanding PS threads in order to guarantee
-in-order rasterization results" (V2P1 7.1). A data port read sent with `sendc` then starts a part of the shader that overlapping
-fragments run in the order of their primitives. There the shader can test and write depth and stencil itself, with the fixed
-tests off:
+Measured on HD 3000 with a probe that ran the same tests in hand written shaders. The order was right in all cases, also with 4
+samples per pixel; without `sendc` 27 and 47 texels were wrong. Milliseconds for draws of overlapping triangles:
 
-- `early_fragment_tests`: this part comes first, and fragments that fail do nothing else. Otherwise it comes after the stores.
-- It covers every draw, also overlapping primitives from one geometry shader thread, which cannot be drawn one by one.
-- Stencil and 16 bit depth share a DWord with other pixels. An atomic XOR with old ^ new changes only the own bits.
-- The depth cache has to be flushed before such a draw and the render cache after it. HiZ has to be resolved before and is
-  rebuilt after it. The shader counts the samples of occlusion queries.
-- To be measured: the order itself, also with more than the 4 dependent threads that the TDR holds, and how the hardware rounds
-  depth to 16 and 24 bits, which the shader has to repeat exactly.
+| Draw | Fixed tests, no store | Store, no test | Store, tests in the shader | The same with `sendc` |
+|---|---|---|---|---|
+| 40 full screen | 6.5 | 70.0 | 94.1 | 93.7 |
+| 20000 of 8 pixels | 4.96 | 6.78 | 12.03 | 11.95 |
+| the same within 128 x 128 | 3.90 | 6.79 | 8.06 | 8.10 |
+| 2000 of 80 pixels | 5.15 | 18.77 | 39.02 | 40.08 |
+
+`test_fragments()` itself has run in the interpreter and in the simulator, but not on hardware yet.
+
+**The stall between draws.** `emit_geometry_stages()` sends a depth stall after 3DSTATE_VS for the constants of the vertex
+shader, with the CS stall and the write that V2P1 1.7.4.1 wants before a depth stall. So no two draws of a batch overlap. The
+manual has no such requirement: neither 3DSTATE_CONSTANT_VS (V2P1 3.2.1.4) nor 3DSTATE_VS mentions a flush or stall. Whether it
+is needed, and for which draws, has to be measured.
 
 **Helper and killed pixels.** The payload has the pixel mask twice. The first one "must not be modified by the Pixel Shader
 kernel"; the copy "can be modified as the pixel shader thread executes in order to turn off pixels based on kill instructions"
