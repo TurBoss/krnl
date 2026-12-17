@@ -102,6 +102,7 @@ void caps_hook(FbDev* self, abi::PipeCaps& c) {
     c.features2 |= abi::kPipeFeat2MirrorClamp | abi::kPipeFeat2GroupVote | abi::kPipeFeat2FineDerivatives | abi::kPipeFeat2TargetReads |
                    abi::kPipeFeat2HelperInput | abi::kPipeFeat2FloatExchange;
     if (hw.sample_shading) c.features2 |= abi::kPipeFeat2SampleShading;
+    if (hw.doubles) c.features2 |= abi::kPipeFeat2Doubles | abi::kPipeFeat2DoubleFma;
     if (hw.bptc) c.features2 |= abi::kPipeFeat2TexBptc;
     if (hw.etc2) c.features2 |= abi::kPipeFeat2TexEtc2;
     if (hw.multi_viewport) c.features2 |= abi::kPipeFeat2MultiViewport | abi::kPipeFeat2VertexLayer;

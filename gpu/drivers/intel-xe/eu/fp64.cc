@@ -44,9 +44,10 @@ uint32_t native_doubles(const Gen& g) {
                                      S::Op::kDEq,  S::Op::kDNe,  S::Op::kD2F,  S::Op::kD2I,  S::Op::kD2U};
     uint32_t set = 0;
     for (const S::Op op : kOps) set |= S::double_bit(op);
+    if (g.verx10 == 75) set |= S::double_bit(S::Op::kDFma); // MAD rounds once, measured as well
     return g.has(Type::kDF) ? set : 0;
 }
-// Measured on Haswell, the PRM states none (docs/intel-gen6.md)
+// Below 2^-23 on Haswell for all mantissas, the PRM states none (docs/intel-gen6.md)
 float start_error(const Gen& g) { return g.verx10 == 75 ? 0x1p-22f : 0x1p-14f; }
 
 Inst keep_denormals() {
@@ -179,7 +180,7 @@ void Isel::dbl_op(const S::Inst& in) {
     switch (in.op) {
     case S::Op::kDAdd: op = Op::kAdd; break;
     case S::Op::kDMul: op = Op::kMul; break;
-    case S::Op::kDMad: op = Op::kMad; break;
+    case S::Op::kDMad: case S::Op::kDFma: op = Op::kMad; break;
     case S::Op::kDMin: op = Op::kSel, cm = kCmL; break;
     case S::Op::kDMax: op = Op::kSel, cm = kCmGe; break;
     case S::Op::kDLt: op = Op::kCmp, cm = kCmL; break;

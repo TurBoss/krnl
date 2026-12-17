@@ -227,7 +227,7 @@ specification lists as new, with the conditions of the extension table, and `kLi
 limits, which are read through `glGetIntegerv`. `GL_VERSION`, the numbers, the list of GLSL versions, the `#version` that
 compiles and the choice of a context all follow from it.
 
-Of the drivers only the software pipe reaches 4.5. The others stay at 3.3 until they report doubles. One limit of 3.2 counts
+The software pipe and Haswell (intel-gen6) reach 4.5. Drivers that do not report doubles stay at 3.3. One limit of 3.2 counts
 from 4.0 on only: the G80 has fewer than 128 components of fragment inputs and everything else of 3.3.
 
 `glContextAttribs()` and GLUT ask for a version by the rules of GLX_ARB_create_context:

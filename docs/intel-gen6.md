@@ -420,14 +420,13 @@ of floats; those of Haswell were compiled and validated.
 
 ## Doubles of Haswell (`../intel-xe/eu/fp64.cc`)
 
-The compiler takes operations on doubles for Haswell. `kPipeFeat2Doubles` is off until control, evaluation and geometry
-shaders have run on the hardware; compute, vertex and pixel shaders have. The random programs of the host
-test ran in the EU simulator for vertex, control, evaluation, geometry and pixel shaders (8 and 16 pixels). Compute programs
-were compiled and validated only.
+The driver reports `kPipeFeat2Doubles` and `kPipeFeat2DoubleFma` for Haswell, which makes it OpenGL 4.5 (read on a Surface
+Pro 3). All six stages have run on the hardware. The random programs of the host test ran in the EU simulator for vertex,
+control, evaluation, geometry and pixel shaders (8 and 16 pixels). Those for compute were compiled and validated only.
 
 - The EU has 15 operations: addition, multiplication, MAD, minimum, maximum, the comparisons, and conversions from and to floats
-  and integers. `lower_doubles()` makes the others of these. No `kDFma` yet: the PRM does not say whether MAD rounds
-  once, the hardware does (below).
+  and integers. `lower_doubles()` makes the others of these. MAD is `kDMad` and `kDFma`: the PRM does not say whether it
+  rounds once, the hardware does (below).
 - The IR keeps a double as two dwords, in two registers for 8 channels. The EU wants them side by side. An operation therefore
   packs its operands, which takes 4 instructions each, and unpacks its result with 2. `fp.held` remembers the packed form of
   temps and inputs up to their next write, so a chain of operations packs nothing. Dwords that nobody reads are dead code.
@@ -453,15 +452,16 @@ Denormal doubles follow bit 6 of cr0.0, which thread dispatch sets (Haswell PRM,
   instruction elsewhere. All others are left alone.
 - Floats always flush denormals in arithmetic. Conversions and raw moves keep those of either type in any mode.
 
-Measured on a Surface Pro 3 (GT2, 0x0a26) in compute, vertex and pixel shaders, 4096 operands with all special cases:
+Measured on a Surface Pro 3 (GT2, 0x0a26) in all six stages, 4096 operands each with all special cases:
 
 - With denormals kept every result is that of the CPU: addition, multiplication, MAD, minimum, maximum, comparisons and
   conversions. Doubles out of range saturate in the conversion to integers, NaN gives 0.
 - MAD rounds once, in 2000 of 2000 cases that tell the difference.
 - With denormals flushed, a result becomes 0 when it is below the smallest normal number before rounding, also when rounding
   would lift it there: 0x0010000000000000 times 0xbfefffffffffffff is -0.
-- INV, RSQ and SQRT of floats: the largest error is below 2^-22.6 (0.002 x 2^-14, rounded), for all floats of 1 to 4 and
-  samples with exponents of -125 to 124. The PRM states no accuracy for them.
+- The PRM states no accuracy for INV, RSQ and SQRT of floats. The largest relative errors of all floats of 0.5 to 2 are
+  1.9814 x 2^-24 for INV (at 0x3f7eff80), 1.7452 x 2^-24 for RSQ (0x3f74fff1) and 1.6254 x 2^-24 for SQRT (0x3f8eff75).
+  16777216 samples each with exponents of -125 to 124 have the same maxima. `start_error()` states 2^-22, twice that.
 
 ## Native layouts of Haswell
 
