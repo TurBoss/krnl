@@ -366,9 +366,11 @@ struct VtxFmtDesc {
 };
 
 // Vertex attribute formats by component size and kind (ac_get_vtx_format_info): 8 / 16 / 32-bit components, one,
-// two or four of them (three only of 32 bits); missing components read 0, 0, 1
+// two or four of them (three only of 32 bits), and the packed 2_10_10_10 and 10_11_11; missing components read 0, 0, 1
 VtxFmtDesc map_vtx_fmt(P::PipeFmt f) {
     if (!P::fmt_is_vertex(f)) return {};
+    if (f == P::PipeFmt::kR10G10B10A2Unorm) return {kGcnBufFmt2_10_10_10, kGcnBufNumUnorm, {4u, 5u, 6u, 7u}, true};
+    if (f == P::PipeFmt::kR11G11B10Float) return {kGcnBufFmt10_11_11, kGcnBufNumFloat, {4u, 5u, 6u, 1u}, true};
     const P::FmtInfo& fi = P::fmt_info(f);
     const uint32_t cb = fi.comps ? fi.bytes / fi.comps : 0u;
     if (fi.srgb || fi.comps * cb != fi.bytes || (fi.comps == 3u && cb != 4u) || (cb == 1u && fi.kind == P::kFloat))
@@ -3244,8 +3246,8 @@ bool pipe_clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
     const bool gpu_zs = !zs_why && (cd || cs);
     gcn_pipe_flush_rt(d);
 
-    // Clears draw rectangles as radeonsi's (the CB and DB write faster than CP DMA); whole unmasked RGBA8 rows fill by
-    // CP DMA with dma_clear and at linear pitches the CB does not take
+    // Clears draw rectangles as radeonsi's (the CB and DB write faster than CP DMA); whole unmasked single-sample RGBA8
+    // rows fill by CP DMA with dma_clear and at linear pitches the CB does not take
     if (gpu_color) {
         for (uint32_t i = 0u; i < st.ncolor; ++i) {
             const P::Surface& s = st.color[i];
@@ -3254,7 +3256,7 @@ bool pipe_clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
             if (m == 0u) continue;
             const P::Rect r = clear_rect(st, s.width, s.height);
             if (r.w == 0u || r.h == 0u) continue;
-            if (!(d->dma_clear || !cb_linear_pitch_ok(s)) || m != 0xFu || col_layout(s) ||
+            if (!(d->dma_clear || !cb_linear_pitch_ok(s)) || m != 0xFu || col_layout(s) || s.samples > 1u ||
                 (s.fmt != P::PipeFmt::kR8G8B8A8Unorm && s.fmt != P::PipeFmt::kB8G8R8A8Unorm)) {
                 if (!clear_color_draw(d, s, m, r, c)) return false;
                 continue;
