@@ -6,6 +6,7 @@
 
 #include "core/shader/spirv.h"
 #include "core/shader/spirv/defs.h"
+#include "common/session.h"
 
 namespace gpu::shader::spv {
 
