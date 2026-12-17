@@ -3791,6 +3791,30 @@ uint32_t glsl_stages(GLuint name) {
     return p && p->exec ? (p->own_vs ? 1u : 0u) | (p->own_fs ? 2u : 0u) | (p->prg.has_gs ? 4u : 0u) | (p->prg.has_tc ? 8u : 0u) | (p->prg.has_te ? 16u : 0u) : 0u;
 }
 
+bool glsl_in_use() { return S() && S()->cur_name; }
+
+// Program in use for a binding stage, also from the bound pipeline object
+static ProgObj* stage_prog(uint32_t stage) {
+    GLuint name[sl::kLinkStages] = {}, used = S() ? S()->cur_name : 0u;
+    if (S() && !used) {
+        pipeline_stages(name);
+        used = stage < sl::kLinkStages ? name[stage] : pipeline_compute();
+    }
+    return used && (glsl_stages(used) >> stage & 1u) ? obj(used)->p : nullptr;
+}
+const sl::Program* glsl_stage_program(uint32_t stage) {
+    const ProgObj* p = stage_prog(stage);
+    return p ? &p->prg : nullptr;
+}
+void glsl_stage_store(uint32_t stage, uint32_t uniform, uint32_t element, uint32_t v) {
+    ProgObj* p = stage_prog(stage);
+    store_uniform(*p, p->prg.uniforms[uniform], element * 4u, v);
+}
+uint32_t glsl_stage_load(uint32_t stage, uint32_t uniform, uint32_t element) {
+    const ProgObj* p = stage_prog(stage);
+    return load_uniform(*p, p->prg.uniforms[uniform], element * 4u);
+}
+
 bool glsl_separable(GLuint name) {
     ProgObj* p = program(name);
     if (p && (!p->linked || !p->prg.separable)) set_err(GL_INVALID_OPERATION);
@@ -6422,6 +6446,8 @@ bool glsl_get_integer(GLenum pname, GLint* params) {
     case GL_MAX_VERTEX_UNIFORM_COMPONENTS:
     case GL_MAX_FRAGMENT_UNIFORM_COMPONENTS: *params = static_cast<GLint>(sl::stage_uniform_components(o)); return true;
     case GL_MAX_UNIFORM_LOCATIONS: *params = static_cast<GLint>(o.max_uniform_locations); return true;
+    case GL_MAX_SUBROUTINES: *params = static_cast<GLint>(o.max_subroutines); return subroutine_ok();
+    case GL_MAX_SUBROUTINE_UNIFORM_LOCATIONS: *params = static_cast<GLint>(o.max_subroutine_locations); return subroutine_ok();
     case GL_MAX_VARYING_FLOATS: *params = static_cast<GLint>(o.max_varying_vec4s * 4u); return true;
     // GL_ARB_ES2_compatibility: vec4 counts, an online compiler and no binary formats
     case GL_MAX_VERTEX_UNIFORM_VECTORS:
@@ -6654,6 +6680,7 @@ void glUseProgram(GLuint prog) {
     ProgObj* old = old_name ? st->cur : nullptr;
     st->cur = p, st->cur_name = prog, st->pipe_stale = !prog;
     if (old && old != p && old->del && !old->pipe_refs) free_program(old_name);
+    subroutines_reset(~0u);
 }
 
 void glValidateProgram(GLuint prog) {

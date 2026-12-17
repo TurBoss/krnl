@@ -376,6 +376,32 @@ void gpu_shader5() {
     glActiveTexture(GL_TEXTURE0), glDeleteTextures(2, t), glDeleteBuffers(2, b), glDeleteQueries(2, q), glDeleteProgram(p), glDeleteProgram(f);
 }
 
+// Functions that uniforms select per stage, with arguments, results and an array
+void subroutines() {
+#define SUB_HEAD "#version 150\n#extension GL_ARB_shader_subroutine : require\n"
+    const GLuint p = program(SUB_HEAD "subroutine vec2 P(vec2 p); subroutine(P) vec2 keep(vec2 p) { return p; } subroutine(P) vec2 left(vec2 p) { return vec2(min(p.x, 0.0), p.y); }\n"
+                                      "subroutine uniform P place; void main() { gl_Position = vec4(place(vec2(gl_VertexID & 1, gl_VertexID >> 1) * 2 - 1), 0.5, 1); }",
+                             SUB_HEAD "subroutine void F(inout vec4 c, float k);\n"
+                                      "subroutine(F) void red(inout vec4 c, float k) { c.r += k; }\nsubroutine(F) void green(inout vec4 c, float k) { c.g += k; }\n"
+                                      "subroutine(F) void swap(inout vec4 c, float k) { c = c.gbra * k; }\n"
+                                      "subroutine uniform F f[3]; out vec4 o; void main() { o = vec4(0, 0, 0, 1); for (int i = 0; i < 3; ++i) f[i](o, 0.25 * (i + 1)); }");
+    GLuint id[3];
+    const char* names[3] = {"red", "green", "swap"};
+    for (int i = 0; i < 3; ++i) id[i] = glGetSubroutineIndex(p, GL_FRAGMENT_SHADER, names[i]);
+    glUseProgram(p);
+    static const int pick[4][3] = {{0, 0, 0}, {0, 1, 1}, {1, 0, 2}, {2, 1, 0}};
+    static const GLfloat want[4][3] = {{1.5f, 0, 0}, {0.25f, 1.25f, 0}, {0.1875f, 0, 0.375f}, {0.75f, 0.5f, 0}};
+    for (int k = 0; k < 4; ++k) {
+        const GLuint sel[3] = {id[pick[k][0]], id[pick[k][1]], id[pick[k][2]]}, half = glGetSubroutineIndex(p, GL_VERTEX_SHADER, k & 1 ? "left" : "keep");
+        glUniformSubroutinesuiv(GL_FRAGMENT_SHADER, 3, sel), glUniformSubroutinesuiv(GL_VERTEX_SHADER, 1, &half);
+        clear(), glDrawArrays(GL_TRIANGLE_STRIP, 0, 4), read();
+        expect(9, 20, want[k][0], want[k][1], want[k][2]);
+        if (k & 1) expect(25, 20, 0, 0, 0);
+        else expect(25, 20, want[k][0], want[k][1], want[k][2]);
+    }
+    glDeleteProgram(p);
+}
+
 // State created, filled and read without a binding
 void direct_state() {
     static GLfloat texel[8][8][4];
@@ -430,6 +456,7 @@ void gl4_tests(void (*check)(const char* name, bool ok), bool (*skip)(const char
     run("GL_ARB_viewport_array", [&] { viewports(fb); });
     run("GL_ARB_tessellation_shader", tessellation);
     run("GL_ARB_gpu_shader5", gpu_shader5);
+    run("GL_ARB_shader_subroutine", subroutines);
     run("GL_ARB_direct_state_access", direct_state);
     glPopAttrib();
     glViewport(vp[0], vp[1], vp[2], vp[3]);
