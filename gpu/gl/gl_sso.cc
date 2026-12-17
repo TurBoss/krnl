@@ -52,6 +52,7 @@ extern "C" {
 
 void glGenProgramPipelines(GLsizei n, GLuint* pipelines) {
     if (begin_reject()) return;
+    if (!has_glsl(ctx())) return set_err(GL_INVALID_OPERATION);
     gen_names(ctx().pipelines, n, pipelines);
 }
 

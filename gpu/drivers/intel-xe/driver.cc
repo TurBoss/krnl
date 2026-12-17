@@ -97,6 +97,7 @@ FbDev* probe_intel_xe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     }
     if (!lmem_ready(d)) return nullptr;
     fw_init(d);
+    if (!engines_stop(d)) d.log("probe: engines do not stop");
     if (!lmem_init(d) || !ggtt_init(d, kRegBytes - kGsmOffset) || !pool_init(d)) return nullptr;
 
     FbDev& b = d.base;
