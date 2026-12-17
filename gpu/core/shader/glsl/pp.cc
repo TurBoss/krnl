@@ -667,7 +667,11 @@ void Pp::init_es3_keywords() {
 }
 
 bool Pp::long_name(const Token& t) {
-    if (!sh.es3 || t.kind != T::kIdent || __builtin_strlen(sh.names.str(t.val)) <= kMaxName) return false;
+    if (!sh.es3 || t.kind != T::kIdent) return false;
+    const char* s = sh.names.str(t.val);
+    uint32_t n = 0;
+    while (n <= kMaxName && s[n]) ++n;
+    if (n <= kMaxName) return false;
     error(t, "name of more than 1024 characters");
     return true;
 }
