@@ -386,6 +386,13 @@ g_mod_acpi_button_drv_start:
 g_mod_acpi_button_drv_end:
 
 .balign 16
+.global g_mod_acpi_battery_drv_start
+.global g_mod_acpi_battery_drv_end
+g_mod_acpi_battery_drv_start:
+    .incbin "acpi-battery-drv.elf"
+g_mod_acpi_battery_drv_end:
+
+.balign 16
 .global g_mod_cpu_power_drv_start
 .global g_mod_cpu_power_drv_end
 g_mod_cpu_power_drv_start:

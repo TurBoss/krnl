@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "gen.h"
+#include "cg.h"
 
 namespace fb::xe::eu {
 
@@ -337,7 +338,8 @@ constexpr Gen gen(const char* name, uint16_t verx10, const Layout* l, const OpTa
     g.has_lsc = g.has_systolic = verx10 >= 125;
     g.has_dword_mul = verx10 >= 80 && verx10 < 110;
     g.vec4_dispatch = verx10 < 80, g.split_send = verx10 >= 90;
-    g.stateless_bti = verx10 >= 80 ? 253 : 255;
+    g.scratch_surface = verx10 >= 70 && verx10 < 80;
+    g.scratch_bti = g.scratch_surface ? kBtScratch : verx10 >= 80 ? 253 : 255;
     return g;
 }
 
