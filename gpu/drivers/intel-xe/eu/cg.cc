@@ -51,7 +51,7 @@ const char* compile_width(const gpu::shader::Module& m, const CgOptions& o, uint
     const bool gs6 = g.verx10 < 70 && m.stage == gpu::shader::Stage::kGeometry;
     gpu::shader::Module looped, steps, dbl;
     const bool doubles = g.has(Type::kDF) && gpu::shader::double_ops(m);
-    if (doubles && !gpu::shader::lower_doubles(m, native_doubles(g), dbl)) return "out of memory";
+    if (doubles && !gpu::shader::lower_doubles(m, native_doubles(g), dbl, false, start_error(g))) return "out of memory";
     if (gs6) {
         const bool loop = m.gs_invocations > 1; // the hardware has no instances
         if (const char* bad = loop ? gpu::shader::lower_gs_invocations(m, looped) : nullptr) return bad;
