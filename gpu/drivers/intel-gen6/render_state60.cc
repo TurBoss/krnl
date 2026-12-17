@@ -197,8 +197,7 @@ uint32_t cull_mode(abi::PipeCull c) {
 }
 
 // What all draws of a batch share besides the targets
-void emit_shared(Batch& b, const Limits& l, const DrawSetup& s, const UrbRows& rows, uint32_t pixel) {
-    constexpr uint32_t kRowsPerUnit = 2;
+void emit_shared(Batch& b, const DrawSetup& s, uint32_t pixel) {
     T3DSTATE_DRAWING_RECTANGLE dr;
     dr.ClippedDrawingRectangleXMax = s.fb_width - 1, dr.ClippedDrawingRectangleYMax = s.fb_height - 1;
     put_cmd(b, dr);
@@ -214,7 +213,55 @@ void emit_shared(Batch& b, const Limits& l, const DrawSetup& s, const UrbRows& r
     vst.StatisticsEnable = true;
     put_cmd(b, vst);
 
-    // Halves with a geometry program. The flush before every batch covers the URB changing hands.
+}
+
+void put_vb(Batch& b, uint32_t slot, const HwVb& v) {
+    VERTEX_BUFFER_STATE x;
+    x.VertexBufferIndex = slot, x.BufferPitch = v.stride, x.NullVertexBuffer = !v.size;
+    if (!x.NullVertexBuffer) x.BufferStartingAddress = v.addr, x.EndAddress = v.addr + v.size - 1;
+    if (v.divisor) x.BufferAccessType = VERTEX_BUFFER_STATE::INSTANCEDATA, x.InstanceDataStepRate = v.divisor;
+    if (uint32_t* p = put_cmd(b, x); p && v.local) b.reloc_cmd(p + 1), b.reloc_cmd(p + 2);
+}
+
+void put_element(Batch& b, uint32_t vb, uint32_t format, uint32_t offset, const uint32_t c[4], bool edge = false) {
+    VERTEX_ELEMENT_STATE e;
+    e.Valid = true, e.VertexBufferIndex = vb, e.SourceElementFormat = format, e.SourceElementOffset = offset, e.EdgeFlagEnable = edge;
+    e.Component0Control = c[0], e.Component1Control = c[1], e.Component2Control = c[2], e.Component3Control = c[3];
+    put_cmd(b, e);
+}
+
+// The vertex shader must not take URB space of the geometry shader without a draw in between that has the URB for itself
+// (PRM volume 2 part 1, 1.4.7). Nothing of it gets past the clipper; the viewport state has to be set.
+void emit_gs_fence(Batch& b) {
+    constexpr uint32_t k0 = 2, k1f = 3, kRgba32Float = 0, kMinEntries = 24, kPointList = 1; // VFCOMP_STORE_*
+    const uint32_t header[4] = {k0, k0, k0, k0}, position[4] = {k0, k0, k0, k1f};
+    T3DSTATE_URB u;
+    u.VSNumberofURBEntries = kMinEntries;
+    put_cmd(b, u);
+    put_cmd(b, T3DSTATE_CONSTANT_VS{}), put_cmd(b, T3DSTATE_VS{});
+    put_cmd(b, T3DSTATE_CONSTANT_GS{}), put_cmd(b, T3DSTATE_GS{});
+    T3DSTATE_CLIP c;
+    c.ClipEnable = true, c.ClipMode = T3DSTATE_CLIP::CLIPMODE_REJECT_ALL;
+    put_cmd(b, c);
+    T3DSTATE_VERTEX_BUFFERS vbs;
+    vbs.DWordLength = VERTEX_BUFFER_STATE::kLength + 1 - T3DSTATE_VERTEX_BUFFERS::kBias;
+    put_cmd(b, vbs);
+    put_vb(b, kConstVb, {});
+    T3DSTATE_VERTEX_ELEMENTS ves;
+    ves.DWordLength = VERTEX_ELEMENT_STATE::kLength * 2 + 1 - T3DSTATE_VERTEX_ELEMENTS::kBias;
+    put_cmd(b, ves);
+    put_element(b, kConstVb, kRgba32Float, 0, header), put_element(b, kConstVb, kRgba32Float, 0, position);
+    T3DPRIMITIVE p;
+    p.PrimitiveTopologyType = kPointList, p.VertexAccessType = T3DPRIMITIVE::SEQUENTIAL;
+    p.VertexCountPerInstance = p.InstanceCount = 1;
+    put_cmd(b, p);
+    end_of_pipe(b);
+}
+
+// Halves with a geometry program. Returns Device::gs_urb with this batch.
+uint32_t emit_urb(const Device& d, Batch& b, const UrbRows& rows) {
+    constexpr uint32_t kRowsPerUnit = 2;
+    const Limits& l = limits(d);
     const uint32_t space = l.urb_kb * 1024 / (rows.gs ? 2 : 1);
     const auto units = [](uint32_t r) { return (r + kRowsPerUnit - 1) / kRowsPerUnit; };
     const auto entries = [&](uint32_t size, uint32_t most) { return (space / (size * 128) < most ? space / (size * 128) : most) & ~3u; };
@@ -222,7 +269,11 @@ void emit_shared(Batch& b, const Limits& l, const DrawSetup& s, const UrbRows& r
     T3DSTATE_URB u;
     u.VSURBEntryAllocationSize = vs - 1, u.GSURBEntryAllocationSize = gs - 1;
     u.VSNumberofURBEntries = entries(vs, l.vs_entries), u.GSNumberofURBEntries = rows.gs ? entries(gs, l.gs_entries) : 0;
+    const uint32_t vs_end = vs * u.VSNumberofURBEntries;
+    uint32_t gs_urb = d.gs_urb;
+    if (gs_urb && vs_end > gs_urb) emit_gs_fence(b), gs_urb = 0;
     put_cmd(b, u);
+    return rows.gs && (!gs_urb || vs_end < gs_urb) ? vs_end : gs_urb;
 }
 
 // Depth and stencil share a buffer of D24_UNORM_S8_UINT or D32_FLOAT_S8X24_UINT (HwCaps::zs_combined): the stencil buffer of
@@ -510,21 +561,6 @@ void emit_pixel(Device& d, Batch& b, const DrawSetup& s, const StageState& st) {
     put_cmd(b, x);
 }
 
-void put_vb(Batch& b, uint32_t slot, const HwVb& v) {
-    VERTEX_BUFFER_STATE x;
-    x.VertexBufferIndex = slot, x.BufferPitch = v.stride, x.NullVertexBuffer = !v.size;
-    if (!x.NullVertexBuffer) x.BufferStartingAddress = v.addr, x.EndAddress = v.addr + v.size - 1;
-    if (v.divisor) x.BufferAccessType = VERTEX_BUFFER_STATE::INSTANCEDATA, x.InstanceDataStepRate = v.divisor;
-    if (uint32_t* p = put_cmd(b, x); p && v.local) b.reloc_cmd(p + 1), b.reloc_cmd(p + 2);
-}
-
-void put_element(Batch& b, uint32_t vb, uint32_t format, uint32_t offset, const uint32_t c[4], bool edge = false) {
-    VERTEX_ELEMENT_STATE e;
-    e.Valid = true, e.VertexBufferIndex = vb, e.SourceElementFormat = format, e.SourceElementOffset = offset, e.EdgeFlagEnable = edge;
-    e.Component0Control = c[0], e.Component1Control = c[1], e.Component2Control = c[2], e.Component3Control = c[3];
-    put_cmd(b, e);
-}
-
 void emit_vertex_fetch(Batch& b, const DrawSetup& s, const eu::Program& vs) {
     constexpr uint32_t kSrc = 1, k0 = 2, k1f = 3, k1i = 4, kVid = 5, kIid = 6; // VFCOMP_STORE_*
     constexpr uint32_t kRgba32Uint = 2, kRg32Uint = 135, kR8Uint = 323;
@@ -594,8 +630,9 @@ bool draw_at(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows& 
     const HwSurf* zs = s.has_depth ? &s.depth : s.has_stencil ? &s.stencil : nullptr;
     if (!next) emit_base(b);
     before_flush(b);
-    if (!next) emit_shared(b, limits(d), s, rows, pixel), emit_depth(b, zs);
+    if (!next) emit_shared(b, s, pixel), emit_depth(b, zs);
     emit_viewports(b, s);
+    const uint32_t gs_urb = next ? d.gs_urb : emit_urb(d, b, rows);
     if (!emit_blend(b, s, zs) || !gather_constants(b, s, st) || !emit_tables(b, s, st, null_ss)) return false;
     emit_geometry_stages(d, b, s, st);
     if (!emit_raster(b, s, s.gs ? s.gs->prog : vs)) return false;
@@ -620,7 +657,9 @@ bool draw_at(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows& 
     put_cmd(b, p);
     for (uint32_t k = 0; k < kCountKinds; ++k) store_count(b, k, s.count[k].end);
     if (s.so_count) store_count(b, kCountWritten, s.so_count + 8);
-    return !b.oom;
+    if (b.oom) return false;
+    d.gs_urb = gs_urb;
+    return true;
 }
 
 bool draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows& rows) {

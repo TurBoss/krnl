@@ -127,6 +127,7 @@ struct Device : FbDev, intel::Io {
     Engine* bcs = nullptr;
     Engine* rcs = nullptr;
     Render* r3d = nullptr;                // 3D pipeline state (pipe hooks)
+    uint32_t gs_urb = 0;                  // Sandy Bridge: URB units from which on geometry shaders had entries, 0: none
     Display disp;
     mutable Power power;
     uint64_t shown = 0;                   // pool offset of the surface on the screen
