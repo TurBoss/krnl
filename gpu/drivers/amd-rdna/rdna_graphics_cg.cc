@@ -67,14 +67,23 @@ constexpr uint32_t kImage = 88, kSampler = 96, kScratch = 10;
 // Address components per target: coordinates, layer index and MIMG DIM.
 struct ImageDims {
     uint8_t coords, layer, dim;
+    int8_t ref;
+    bool cube;
 };
 bool image_dims(S::TexTarget t, ImageDims& out) {
     switch (t) {
-    case S::TexTarget::k1D: out = {1, 0, 0}; return true;
-    case S::TexTarget::k2D: case S::TexTarget::kRect: out = {2, 0, 1}; return true;
-    case S::TexTarget::k3D: out = {3, 0, 2}; return true;
-    case S::TexTarget::k1DArray: out = {1, 1, 4}; return true;
-    case S::TexTarget::k2DArray: out = {2, 1, 5}; return true;
+    case S::TexTarget::k1D: out = {1, 0, 0, -1, false}; return true;
+    case S::TexTarget::k2D: case S::TexTarget::kRect: out = {2, 0, 1, -1, false}; return true;
+    case S::TexTarget::k3D: out = {3, 0, 2, -1, false}; return true;
+    case S::TexTarget::kCube: out = {3, 0, 3, -1, true}; return true;
+    case S::TexTarget::k1DArray: out = {1, 1, 4, -1, false}; return true;
+    case S::TexTarget::k2DArray: out = {2, 1, 5, -1, false}; return true;
+    case S::TexTarget::kCubeArray: out = {3, 1, 3, -1, true}; return true;
+    case S::TexTarget::kShadow1D: out = {1, 0, 0, 1, false}; return true;
+    case S::TexTarget::kShadow2D: case S::TexTarget::kShadowRect: out = {2, 0, 1, 2, false}; return true;
+    case S::TexTarget::kShadowCube: out = {3, 0, 3, 3, true}; return true;
+    case S::TexTarget::kShadow1DArray: out = {1, 1, 4, 2, false}; return true;
+    case S::TexTarget::kShadow2DArray: out = {2, 1, 5, 3, false}; return true;
     default: return false;
     }
 }
@@ -145,33 +154,63 @@ struct PixelIo final : FragmentIo {
         case Op::kTxs: op10 = 14, op11 = 23, sampled = false; break; // IMAGE_GET_RESINFO
         default: return false;
         }
-        // Address order: offset, bias, derivatives, coordinates, layer, LOD.
+        if (d.cube && (i.op == Op::kTxf || i.op == Op::kTxd || i.op == Op::kTxp || (d.layer && i.op == Op::kTxs)))
+            return (why = "cube texture op"), false;
+        if (d.ref >= 0) {
+            if (!sampled || (i.op == Op::kTxp && d.ref >= 3)) return (why = "shadow texture op"), false;
+            op10 += 8, op11 += 5; // IMAGE_SAMPLE_C*
+        }
+        // Address order: offset, bias, z_compare, derivatives, coordinates, layer, LOD.
         const uint32_t base = ops + 12;
         uint32_t n = 0;
         auto at = [&] { return base + n++; };
         if (i.op == Op::kTxs) enc.copy(at(), ops);
         else {
+            if (i.op == Op::kTxp) enc.v1(isa::Rcp, kScratch, isa::v(ops + 3));
             if (offset && sampled)
                 enc.imm(at(), (uint32_t(i.offset[0]) & 63) | (uint32_t(i.offset[1]) & 63) << 8 | (uint32_t(i.offset[2]) & 63) << 16);
             if (i.op == Op::kTxb) enc.copy(at(), ops + 4);
+            if (d.ref >= 0) {
+                const uint32_t r = at();
+                if (i.op == Op::kTxp) enc.v2(isa::Mul, r, isa::v(ops + d.ref), kScratch);
+                else enc.copy(r, ops + d.ref);
+            }
             if (i.op == Op::kTxd) {
                 for (uint32_t k = 0; k < d.coords; ++k) enc.copy(at(), ops + 4 + k);
                 for (uint32_t k = 0; k < d.coords; ++k) enc.copy(at(), ops + 8 + k);
             }
-            if (i.op == Op::kTxp) enc.v1(isa::Rcp, kScratch, isa::v(ops + 3));
-            for (uint32_t k = 0; k < d.coords; ++k) {
-                const uint32_t r = at();
-                if (i.op == Op::kTxp) enc.v2(isa::Mul, r, isa::v(ops + k), kScratch);
-                else if (i.op == Op::kTxf && i.offset[k]) enc.v2_imm(isa::IAdd, r, uint32_t(int32_t(i.offset[k])), ops + k);
-                else enc.copy(r, ops + k);
-            }
-            if (d.layer) {
-                const uint32_t r = at();
-                if (sampled) {
-                    // Nearest layer as in gpu::sw. Clamping is part of the descriptor.
-                    enc.v2_imm(isa::Add, r, 0x3f000000u, ops + d.coords);
-                    enc.v1(isa::Floor, r, isa::v(r));
-                } else enc.copy(r, ops + d.coords);
+            if (d.cube) {
+                const uint32_t u = at(), vr = at(), id = at();
+                enc.cube(3, kScratch, ops, ops + 1, ops + 2); // ma = 2 * max(|x|,|y|,|z|)
+                enc.v1(isa::Rcp, kScratch, isa::v(kScratch));
+                enc.cube(1, u, ops, ops + 1, ops + 2); // sc
+                enc.cube(2, vr, ops, ops + 1, ops + 2); // tc
+                enc.cube(0, id, ops, ops + 1, ops + 2); // face id
+                enc.v2(isa::Mul, u, isa::v(u), kScratch);
+                enc.v2_imm(isa::Add, u, 0x3fc00000u, u); // + 1.5
+                enc.v2(isa::Mul, vr, isa::v(vr), kScratch);
+                enc.v2_imm(isa::Add, vr, 0x3fc00000u, vr); // + 1.5
+                if (d.layer) {
+                    enc.v2_imm(isa::Add, kScratch, 0x3f000000u, ops + 3);
+                    enc.v1(isa::Floor, kScratch, isa::v(kScratch));
+                    enc.v2_imm(isa::Mul, kScratch, 0x41000000u, kScratch); // * 8.0
+                    enc.v2(isa::Add, id, isa::v(kScratch), id);
+                }
+            } else {
+                for (uint32_t k = 0; k < d.coords; ++k) {
+                    const uint32_t r = at();
+                    if (i.op == Op::kTxp) enc.v2(isa::Mul, r, isa::v(ops + k), kScratch);
+                    else if (i.op == Op::kTxf && i.offset[k]) enc.v2_imm(isa::IAdd, r, uint32_t(int32_t(i.offset[k])), ops + k);
+                    else enc.copy(r, ops + k);
+                }
+                if (d.layer) {
+                    const uint32_t r = at();
+                    if (sampled) {
+                        // Nearest layer as in gpu::sw. Clamping is part of the descriptor.
+                        enc.v2_imm(isa::Add, r, 0x3f000000u, ops + d.coords);
+                        enc.v1(isa::Floor, r, isa::v(r));
+                    } else enc.copy(r, ops + d.coords);
+                }
             }
             if (i.op == Op::kTxl || i.op == Op::kTxf) enc.copy(at(), ops + 4);
         }

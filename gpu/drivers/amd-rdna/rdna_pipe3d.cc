@@ -195,20 +195,24 @@ const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& 
         pl.noop = true;
         return nullptr;
     }
-    if (draw.prim < abi::PipePrim::kTriangles || draw.prim > abi::PipePrim::kPolygon) return "primitive type";
-    const uint32_t min_verts = draw.prim == abi::PipePrim::kQuads || draw.prim == abi::PipePrim::kQuadStrip ? 4u : 3u;
+    const bool is_pt = draw.prim == abi::PipePrim::kPoints;
+    const bool is_line = draw.prim == abi::PipePrim::kLines || draw.prim == abi::PipePrim::kLineStrip ||
+                         draw.prim == abi::PipePrim::kLineLoop;
+    if (draw.prim > abi::PipePrim::kPolygon) return "primitive type";
+    const uint32_t min_verts = is_pt ? 1u : is_line ? 2u
+                               : (draw.prim == abi::PipePrim::kQuads || draw.prim == abi::PipePrim::kQuadStrip) ? 4u : 3u;
     if (draw.count < min_verts) {
         pl.noop = true;
         return nullptr;
     }
-    if (st.rs.poly_front != abi::PipePolyMode::kFill || st.rs.poly_back != abi::PipePolyMode::kFill) return "polygon mode";
-    if (rs & (abi::kPipeRsPolyStipple)) return "polygon stipple";
-    if (rs & abi::kPipeRsDepthClamp) return "depth clamp";
-    if ((rs & abi::kPipeRsOffsetFill) && (st.rs.offset_factor != 0 || st.rs.offset_units != 0)) return "polygon offset";
+    const bool poly_pt = st.rs.poly_front == abi::PipePolyMode::kPoint || st.rs.poly_back == abi::PipePolyMode::kPoint;
+    const bool poly_line = st.rs.poly_front == abi::PipePolyMode::kLine || st.rs.poly_back == abi::PipePolyMode::kLine;
+    if ((is_pt || poly_pt) && (rs & (abi::kPipeRsPointSmooth | abi::kPipeRsProgPointSize))) return "point state";
+    if ((is_line || poly_line) && (rs & (abi::kPipeRsLineSmooth | abi::kPipeRsLineStipple))) return "line state";
+    if (rs & abi::kPipeRsPolyStipple) return "polygon stipple";
     if (P::target_samples(st) != 1) return "multisampling";
     if (!(st.ms.mask & 1) || st.ms.alpha_to_coverage || st.ms.alpha_to_one) return "sample mask";
     if (st.ds.stencil) return "stencil";
-    if (st.ds.bounds) return "depth bounds";
     if (st.stencil.valid()) return "separate stencil";
     if (st.ib.restart && draw.indexed && st.ib.index_bytes == 1) return "8-bit restart";
     // Targets: linear, 256-byte aligned rows in VRAM.
@@ -233,7 +237,7 @@ const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& 
         if (c.height < pl.height) pl.height = c.height;
         pl.ntargets = i + 1;
     }
-    pl.depth = st.zs.valid() && st.ds.depth_test;
+    pl.depth = st.zs.valid() && (st.ds.depth_test || st.ds.bounds);
     if (pl.depth) {
         const auto& z = st.zs;
         if (z.fmt != F::kZ24UnormS8Uint && z.fmt != F::kZ32Float) return "depth format";
@@ -468,6 +472,9 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
         s.depth = d.mc + d.render;
         s.depth_func = st.ds.depth_func;
         s.depth_write = st.ds.depth_write;
+        s.depth_test = st.ds.depth_test;
+        s.depth_bounds = st.ds.bounds;
+        s.zmin = st.ds.zmin, s.zmax = st.ds.zmax;
     }
     Frame f{d};
     f.used = (depth_reserve(d) + 65535u) & ~65535u;
@@ -540,7 +547,8 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
     s.prim = draw.prim;
     s.vertices = draw.count;
     if (!s.restart) {
-        if (draw.prim == abi::PipePrim::kTriangles) s.vertices -= s.vertices % 3u;
+        if (draw.prim == abi::PipePrim::kLines) s.vertices -= s.vertices % 2u;
+        else if (draw.prim == abi::PipePrim::kTriangles) s.vertices -= s.vertices % 3u;
         else if (draw.prim == abi::PipePrim::kQuads) s.vertices -= s.vertices % 4u;
         else if (draw.prim == abi::PipePrim::kQuadStrip) s.vertices -= s.vertices % 2u;
     }
@@ -550,6 +558,25 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
     s.front_ccw = st.rs.flags & abi::kPipeRsFrontCcw;
     s.half_z = st.rs.flags & abi::kPipeRsClipHalfZ;
     s.flat_first = st.rs.flags & abi::kPipeRsFlatFirst;
+    s.depth_clamp = st.rs.flags & abi::kPipeRsDepthClamp;
+    s.poly_front = st.rs.poly_front, s.poly_back = st.rs.poly_back;
+    auto face_off = [&](abi::PipePolyMode m) {
+        const uint32_t f = m == abi::PipePolyMode::kFill ? abi::kPipeRsOffsetFill
+                           : m == abi::PipePolyMode::kLine ? abi::kPipeRsOffsetLine : abi::kPipeRsOffsetPoint;
+        return (st.rs.flags & f) != 0u;
+    };
+    s.offset_front = face_off(st.rs.poly_front);
+    s.offset_back = face_off(st.rs.poly_back);
+    if (s.offset_front || s.offset_back) {
+        const bool zfloat = st.zs.valid() && st.zs.fmt == F::kZ32Float;
+        s.offset_float = zfloat;
+        s.offset_db_bits = zfloat ? 23u : 24u;
+        s.offset_factor = st.rs.offset_factor;
+        s.offset_units = st.rs.offset_units * (zfloat ? 1.0f : 2.0f);
+        s.offset_clamp = st.rs.offset_clamp;
+    }
+    s.point_size = st.rs.point_size;
+    s.line_width = st.rs.line_width;
     s.vp_x = st.vp.x, s.vp_y = st.vp.y, s.vp_w = st.vp.w, s.vp_h = st.vp.h;
     s.vp_near = st.vp.znear, s.vp_far = st.vp.zfar;
     s.x0 = 0, s.y0 = 0, s.x1 = s.width, s.y1 = s.height;

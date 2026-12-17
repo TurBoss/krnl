@@ -73,6 +73,11 @@ struct Encoder {
         word((gfx11() ? 0xd6130000u : 0xd54b0000u) | dst);
         word(v(a) | v(b) << 9 | c << 18 | (neg_a ? 1u << 29 : 0u));
     }
+    // 0: V_CUBEID_F32, 1: V_CUBESC_F32, 2: V_CUBETC_F32, 3: V_CUBEMA_F32
+    void cube(uint32_t kind, uint32_t dst, uint32_t x, uint32_t y, uint32_t z) {
+        word(((gfx11() ? 0xd60cu : 0xd544u) + kind) << 16 | dst);
+        word(v(x) | v(y) << 9 | v(z) << 18);
+    }
     void finish_div(uint32_t dst, uint32_t rem, uint32_t recip, uint32_t q, uint32_t den, uint32_t num) {
         word((gfx11() ? 0xd6370000u : 0xd56f0000u) | rem); // V_DIV_FMAS_F32
         word(v(rem) | v(recip) << 9 | v(q) << 18);

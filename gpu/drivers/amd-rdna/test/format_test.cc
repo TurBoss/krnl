@@ -77,8 +77,11 @@ void images() {
     assert(!image_view(t, v.offset, v.bytes, why));
     t.width = 128, t.mem = {0, 1024 + 256};
     assert(image_view(t, v.offset, v.bytes, why) && v.offset == 1024 && v.bytes == 256);
-    t.target = abi::PipeTexTarget::kCube;
+    t.target = abi::PipeTexTarget::kBuffer;
     assert(!image_view(t, v.offset, v.bytes, why) && why);
+    t.target = abi::PipeTexTarget::kCube;
+    t.depth = 6, t.levels = 1, t.base_level = 0, t.width = 64, t.height = 64, t.mem = {0, 6 * 256 * 64};
+    assert(image_descriptor(Isa::kGfx11, t, kMc, v, why) && (v.words[3] >> 28) == 11 && (v.words[4] & 0x1fff) == 5);
     // gpu-srv's padded linear rows (Texture::row_align): every level at 256 bytes, also in arrays.
     t = {};
     t.fmt = F::kR8G8B8A8Unorm;
@@ -143,7 +146,7 @@ void samplers() {
     s.wrap[0] = abi::PipeWrap::kRepeat;
     assert(sampler_descriptor(Isa::kGfx103, b, w, why));
     s.compare = static_cast<uint32_t>(abi::PipeCompare::kLess);
-    assert(!sampler_descriptor(Isa::kGfx103, b, w, why));
+    assert(sampler_descriptor(Isa::kGfx103, b, w, why) && (w[0] >> 12 & 7) == 1);
     s.compare = abi::kPipeNone;
     // Rectangles: unnormalized, no mipmapping, no anisotropy.
     b.tex.target = abi::PipeTexTarget::kRect;

@@ -353,7 +353,7 @@ void general(Isa isa) {
     auto r = [&](uint32_t a) { return reg[a / 4]; };
     const uint32_t fmt = isa == Isa::kGfx11 ? 0 : 2;
     assert(r(0x28c60) == 0x12340100 && r(0x28c70) == ((16u << fmt) | (1u << 11) | (1u << 15) | (1u << 17)));
-    assert(r(0x28ec0) == ((255u << 14) | 49u) && r(0x28780) == 0x40050504);
+    assert(r(0x28ec0) == ((255u << 14) | 49u) && r(0x28780) == (0x40050504u | (isa == Isa::kGfx11 ? 1u << 31 : 0u)));
     assert(r(0x28c60 + 0x78) == 0x12340200 && r(0x28e48) == 0x11);
     assert(r(0x28c70 + 0x78) == ((14u << fmt) | (7u << 8) | (1u << 17) | (1u << 18)));
     assert(r(0x28ec8) == ((111u << 14) | 49u) && !r(0x28c70 + 0x3c) && !r(0x28c70 + 0x3c * 7));

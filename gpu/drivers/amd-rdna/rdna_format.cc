@@ -94,6 +94,7 @@ uint32_t image_type(abi::PipeTexTarget t) {
     case abi::PipeTexTarget::k1D: return 8;
     case abi::PipeTexTarget::k2D: case abi::PipeTexTarget::kRect: return 9;
     case abi::PipeTexTarget::k3D: return 10;
+    case abi::PipeTexTarget::kCube: case abi::PipeTexTarget::kCubeArray: return 11;
     case abi::PipeTexTarget::k1DArray: return 12;
     case abi::PipeTexTarget::k2DArray: return 13;
     default: return 0;
@@ -227,7 +228,7 @@ bool image_descriptor(Isa isa, const P::Texture& t, uint64_t mc, ImageView& out,
     d[2] = ((w - 1) >> 2) | ((h - 1) << 14) | (gfx11 ? 0 : 1u << 31); // RESOURCE_LEVEL on GFX10
     d[3] = sel | (0u << 20) | (type << 28); // BASE_LEVEL = LAST_LEVEL = 0, SW_LINEAR
     // 2D linear: DEPTH carries the custom pitch (GFX10.3 and GFX11). Arrays: the last layer.
-    const bool array = type == 12 || type == 13;
+    const bool array = type == 11 || type == 12 || type == 13;
     const uint32_t depth = flat2d ? pitch - 1 : is3d ? layers - 1 : array ? t.first_layer + layers - 1 : 0;
     d[4] = (depth & 0x1fff) | (flat2d ? ((pitch - 1) >> 13 & 1) << 13 : 0) | (array ? (t.first_layer & 0x1fff) << 16 : 0);
     d[5] = 4u << 20; // PERF_MOD
@@ -249,7 +250,7 @@ bool sampler_descriptor(Isa, const P::TexBinding& b, uint32_t out[4], const char
         }
         uses_border |= clamp[i] == 4 || clamp[i] == 6;
     }
-    if (s.compare != abi::kPipeNone) {
+    if (s.compare != abi::kPipeNone && s.compare > 7) {
         why = "shadow sampler";
         return false;
     }
@@ -273,8 +274,9 @@ bool sampler_descriptor(Isa, const P::TexBinding& b, uint32_t out[4], const char
     for (uint32_t r = s.max_aniso; r > 1 && aniso < 4; r >>= 1) ++aniso;
     if (unnorm) aniso = 0;
     const bool point = s.min == abi::PipeFilter::kNearest && s.mag == abi::PipeFilter::kNearest;
-    out[0] = clamp[0] | clamp[1] << 3 | clamp[2] << 6 | aniso << 9 | uint32_t{unnorm} << 15 |
-             uint32_t{point} << 27; // TRUNC_COORD for nearest filtering
+    const uint32_t cmp = s.compare != abi::kPipeNone ? s.compare : 0u;
+    out[0] = clamp[0] | clamp[1] << 3 | clamp[2] << 6 | aniso << 9 | cmp << 12 | uint32_t{unnorm} << 15 |
+             uint32_t{point} << 27 | uint32_t{s.cube_faces} << 28; // TRUNC_COORD, DISABLE_CUBE_WRAP
     const float lo = s.min_lod < 0 ? 0 : s.min_lod, hi = s.max_lod;
     out[1] = ufixed(lo, 0, 15, 8) | ufixed(hi < lo ? lo : hi, 0, 15, 8) << 12;
     const uint32_t bias = static_cast<uint32_t>(static_cast<int32_t>(

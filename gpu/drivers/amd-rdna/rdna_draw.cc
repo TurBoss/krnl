@@ -28,16 +28,29 @@ uint32_t bits(float v) { return __builtin_bit_cast(uint32_t, v); }
 // primitives unless primitive restart is enabled so a malformed count never
 // changes the provoking vertex.
 uint32_t primitive(abi::PipePrim prim, uint32_t n, bool restart) {
-    if (n < 3) return 0;
     switch (prim) {
-    case abi::PipePrim::kTriangles:     return !restart && (n % 3) ? 0 : 4;
-    case abi::PipePrim::kTriangleFan:   return 5;
-    case abi::PipePrim::kTriangleStrip: return 6;
+    case abi::PipePrim::kPoints:        return n < 1 ? 0 : 1;
+    case abi::PipePrim::kLines:         return n < 2 || (!restart && (n % 2)) ? 0 : 2;
+    case abi::PipePrim::kLineStrip:     return n < 2 ? 0 : 3;
+    case abi::PipePrim::kLineLoop:      return n < 2 ? 0 : 12;
+    case abi::PipePrim::kTriangles:     return n < 3 || (!restart && (n % 3)) ? 0 : 4;
+    case abi::PipePrim::kTriangleFan:   return n < 3 ? 0 : 5;
+    case abi::PipePrim::kTriangleStrip: return n < 3 ? 0 : 6;
     case abi::PipePrim::kQuads:         return n < 4 || (!restart && (n % 4)) ? 0 : 19;
     case abi::PipePrim::kQuadStrip:     return n < 4 || (!restart && (n % 2)) ? 0 : 20;
-    case abi::PipePrim::kPolygon:       return 21;
-    default:                           return 0;
+    case abi::PipePrim::kPolygon:       return n < 3 ? 0 : 21;
+    default:                            return 0;
     }
+}
+
+uint32_t half_12p4(float v) {
+    if (!(v > 0.0f)) return 0;
+    const float h = v * 8.0f;
+    return h >= 65535.0f ? 65535u : static_cast<uint32_t>(h + 0.5f);
+}
+
+uint32_t poly_mode_bits(abi::PipePolyMode m) {
+    return m == abi::PipePolyMode::kPoint ? 0u : m == abi::PipePolyMode::kLine ? 1u : 2u;
 }
 
 bool valid_viewport(const DrawState& d) {
@@ -168,7 +181,7 @@ struct Stream {
         ctx(0x28c78 + 0x3c * n, 2u << 2); // DCC disabled
         ctx(0x28ec0 + 4 * n, ((pitch_px - 1) << 14) | (height - 1));
         ctx(0x28ee0 + 4 * n, gfx11 ? 1u << 24 : (1u << 24) | (1u << 26) | (1u << 27)); // 2D, CMASK aligned, level 1
-        ctx(0x28780 + 4 * n, blend); // CB_BLENDn_CONTROL
+        ctx(0x28780 + 4 * n, blend | (gfx11 && (blend & (1u << 30)) ? 1u << 31 : 0)); // CB_BLENDn_CONTROL (DISABLE_ROP3 on GFX11)
     }
 
     void targets(const DrawState& d) {
@@ -219,7 +232,13 @@ struct Stream {
         ctx(0x28070, static_cast<uint32_t>(d.depth >> 40));
         ctx(0x28abc, 0); // DB_HTILE_SURFACE
         const uint32_t zfunc = static_cast<uint32_t>(d.depth_func);
-        ctx(0x28800, d.depth && d.depth_test ? 2u | (uint32_t{d.depth_write} << 2) | (zfunc << 4) : 0);
+        uint32_t db_ctl = d.depth && d.depth_test ? 2u | (uint32_t{d.depth_write} << 2) | (zfunc << 4) : 0;
+        if (d.depth && d.depth_bounds) {
+            db_ctl |= 1u << 3;
+            const uint32_t zb[2] = {bits(d.zmin), bits(d.zmax)};
+            pm4_set_context_reg_seq(*this, 0x28020, zb, 2); // DB_DEPTH_BOUNDS_MIN/MAX
+        }
+        ctx(0x28800, db_ctl);
         ctx(0x28804, (3u << 16) | (1u << 20)); // DB_EQAA, single sample
         // EARLY_Z_THEN_LATE_Z as radv: the DB tests late itself for kill and Z export; LATE_Z is for memory writes.
         ctx(0x2880c, d.db_shader | (1u << 4) | (1u << 11) | (1u << 15)); // no alpha mask or dual quad
@@ -246,12 +265,33 @@ struct Stream {
             const float oz = d.half_z ? d.vp_near : (d.vp_near + d.vp_far) * 0.5f;
             const uint32_t vp[] = {bits(sx), bits(d.vp_x + sx), bits(sy), bits(d.vp_y + sy), bits(sz), bits(oz)};
             pm4_set_context_reg_seq(*this, 0x2843c, vp, 6); // PA_CL_VPORT_{X,Y,Z}{SCALE,OFFSET}
-            ctx(0x28810, (uint32_t{d.half_z} << 19) | (1u << 24)); // [0,W] or [-W,W], linear attribute clipping
+            const float zlo = d.vp_near < d.vp_far ? d.vp_near : d.vp_far;
+            const float zhi = d.vp_near > d.vp_far ? d.vp_near : d.vp_far;
+            const uint32_t zr[2] = {bits(d.depth_clamp ? zlo : 0.0f), bits(d.depth_clamp ? zhi : 1.0f)};
+            pm4_set_context_reg_seq(*this, 0x282d0, zr, 2); // PA_SC_VPORT_ZMIN/ZMAX_0
+            ctx(0x28810, (uint32_t{d.half_z} << 19) | (1u << 24) |
+                         (d.depth_clamp ? (1u << 26) | (1u << 27) : 0u)); // [0,W] or [-W,W], linear attr clip, depth clamp
             // Front winding is specified after the viewport transform. A
             // polygon takes its flat attributes from the first vertex in GL.
             const bool last = !d.flat_first && d.prim != abi::PipePrim::kPolygon;
-            ctx(0x28814, static_cast<uint32_t>(d.cull) | (uint32_t{!d.front_ccw} << 2) | (uint32_t{last} << 19));
+            uint32_t su_sc = static_cast<uint32_t>(d.cull) | (uint32_t{!d.front_ccw} << 2) | (uint32_t{last} << 19);
+            if (d.poly_front != abi::PipePolyMode::kFill || d.poly_back != abi::PipePolyMode::kFill)
+                su_sc |= (1u << 3) | (poly_mode_bits(d.poly_front) << 5) | (poly_mode_bits(d.poly_back) << 8);
+            if (d.offset_front || d.offset_back) {
+                su_sc |= (uint32_t{d.offset_front} << 11) | (uint32_t{d.offset_back} << 12);
+                const uint32_t db_fmt = (0x100u - d.offset_db_bits) | (uint32_t{d.offset_float} << 8);
+                ctx(0x28b78, db_fmt); // PA_SU_POLY_OFFSET_DB_FMT_CNTL
+                ctx(0x28b7c, bits(d.offset_clamp)); // PA_SU_POLY_OFFSET_CLAMP
+                const uint32_t off[4] = {bits(d.offset_factor * 16.0f), bits(d.offset_units),
+                                         bits(d.offset_factor * 16.0f), bits(d.offset_units)};
+                pm4_set_context_reg_seq(*this, 0x28b80, off, 4); // PA_SU_POLY_OFFSET_{FRONT,BACK}_{SCALE,OFFSET}
+            }
+            ctx(0x28814, su_sc);
             ctx(0x28818, 0x43f); // VTX_W0_FMT, reciprocal W, viewport scale and offset on all axes
+            const uint32_t psize = half_12p4(d.point_size);
+            ctx(0x28a00, psize | (psize << 16)); // PA_SU_POINT_SIZE
+            ctx(0x28a04, psize | (psize << 16)); // PA_SU_POINT_MINMAX
+            ctx(0x28a08, half_12p4(d.line_width)); // PA_SU_LINE_CNTL
         } else {
             // The common frontend already clips and maps vertices to window space.
             ctx(0x28810, (1u << 19) | (1u << 16)); // DX clip space, disable clipping
@@ -283,7 +323,10 @@ struct Stream {
         const uint32_t ring[] = {0x12355123, 0x1544d, static_cast<uint32_t>(d.attr_ring >> 16),
                                  ((kAttrRingPerSe >> 16) - 1) | (1u << 17)};
         ucfg_seq(0x31110, ring, 4);
-        ucfg(0x30998, 2); // VGT_GS_OUT_PRIM_TYPE, triangle strip
+        const uint32_t out_prim = d.prim == abi::PipePrim::kPoints ? 0u
+                                  : (d.prim == abi::PipePrim::kLines || d.prim == abi::PipePrim::kLineStrip ||
+                                     d.prim == abi::PipePrim::kLineLoop) ? 1u : 2u;
+        ucfg(0x30998, out_prim); // VGT_GS_OUT_PRIM_TYPE: 0=pointlist, 1=linestrip, 2=tristrip
     }
 
     void draw(uint32_t prim, const DrawState& d) {
