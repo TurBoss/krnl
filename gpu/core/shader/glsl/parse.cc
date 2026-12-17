@@ -30,7 +30,8 @@ struct Quals {
     uint32_t max_vertices = kNone;       // layout(max_vertices = N)
     uint32_t vertices = kNone;           // layout(vertices = N) of a control shader
     uint16_t tess = 0;                   // evaluation shader layouts: bits in kTessLayouts
-    bool patch = false;
+    bool patch = false, sample = false, precise = false;
+    uint32_t invocations = kNone, stream = kNone; // layout(invocations = N) in, layout(stream = N) out
     uint8_t depth = 0;                   // layout(depth_any: 1, depth_greater: 2, depth_less: 3, depth_unchanged: 4)
     uint32_t binding = kNone, component = kNone, offset = kNone, align = kNone;
     uint32_t xfb_buffer = kNone, xfb_offset = kNone, xfb_stride = kNone;
@@ -40,6 +41,7 @@ struct Quals {
     bool early = false;                  // layout(early_fragment_tests)
     bool layout = false;                 // has a layout qualifier, the first at token at
     Token at{};
+    uint16_t aux() const { return static_cast<uint16_t>((centroid ? kSymCentroid : 0) | (sample ? kSymSample : 0)); }
 };
 
 struct Parser {
@@ -50,7 +52,7 @@ struct Parser {
     size_t p = 0, start = 0; // start: first token of the compilation unit
     uint32_t unit_syms = 0, unit_structs = 0, unit_blocks = 0, unit_io = 0; // those of earlier compilation units lie below
     Packing def_packing[2] = {Packing::kShared, Packing::kShared}; // layout(...) uniform; and layout(...) buffer;
-    uint8_t def_major[2] = {1, 1}, def_xfb = 0; // layout(xfb_buffer = N) out;
+    uint8_t def_major[2] = {1, 1}, def_xfb = 0, def_stream = 0; // layout(xfb_buffer = N, stream = N) out;
     Vec<uint32_t> counter_end; // per binding: offset of the next atomic counter
     Vec<uint32_t> unread;      // nodes of variables that are only written or whose size is taken
     bool coord_used = false, coord_decl = false; // gl_FragCoord used, and redeclared with the layout qualifiers
@@ -205,8 +207,7 @@ struct Parser {
     bool v130() const { return !sh.es && sh.version >= 130; }
     bool allow_conv() const { return !sh.es && sh.version >= 120; }
     bool can_conv(const Type& from, const Type& to) const {
-        return allow_conv() && from.integer() && to.base == Base::kFloat && !from.arr() && !to.arr() &&
-               from.cols == 1 && to.cols == 1 && from.rows == to.rows;
+        return allow_conv() && conv_ok(from, to, ext[kExtGpuShader5]);
     }
 
     bool const_all(uint32_t n, float v) const {
@@ -233,10 +234,14 @@ struct Parser {
     uint8_t mem_flags(uint32_t n) const;
     void check_reads(uint32_t first);
     bool check_image(In in, uint32_t arg);
+    bool check_gather(In in, const Vec<uint32_t>& args);
+    bool check_stage_fn(In in, const Vec<uint32_t>& args);
+    uint8_t stream_of(const Quals& q) const;
     uint32_t unary(Uop op, uint32_t a, const Token& at);
     uint32_t binary(Bop op, uint32_t l, uint32_t r, const Token& at);
     Type arith(Bop op, uint32_t& l, uint32_t& r, const Token& at);
-    Type int_arith(Bop op, uint32_t l, uint32_t r, const Token& at);
+    Type int_arith(Bop op, uint32_t& l, uint32_t& r, const Token& at);
+    bool to_uint(uint32_t& l, uint32_t& r, Type& a, Type& b);
     uint32_t logical(T op, uint32_t l, uint32_t r, const Token& at);
     uint32_t assign(Bop op, uint32_t l, uint32_t r, const Token& at);
     uint32_t ternary(uint32_t c, uint32_t a, uint32_t b, const Token& at);
@@ -310,6 +315,7 @@ struct Parser {
     bool stmt_is_decl() const;
     void precision_stmt();
     void invariant_stmt();
+    void precise_stmt();
 
     void run(bool prelude);
     void resolve_prototypes();
@@ -482,6 +488,14 @@ uint32_t Parser::unary(Uop op, uint32_t a, const Token& at) {
     return node(NK::kUnary, t, at, a, kNone, kNone, kNone, op);
 }
 
+// Operands of different signedness become unsigned (GL_ARB_gpu_shader5)
+bool Parser::to_uint(uint32_t& l, uint32_t& r, Type& a, Type& b) {
+    if (!ext[kExtGpuShader5] || !a.integer() || !b.integer() || a.base == b.base) return false;
+    if (a.base == Base::kInt) l = conv(l, a = a.with(Base::kUint));
+    else r = conv(r, b = b.with(Base::kUint));
+    return true;
+}
+
 // Result type of + - * / after implicit conversion; converts l/r in place
 Type Parser::arith(Bop op, uint32_t& l, uint32_t& r, const Token& at) {
     if (op >= kMod) return int_arith(op, l, r, at);
@@ -490,7 +504,7 @@ Type Parser::arith(Bop op, uint32_t& l, uint32_t& r, const Token& at) {
         type_error(l, "invalid operands to arithmetic operator:", a, " and ", &b);
         return err_type();
     }
-    if (a.base != b.base) {
+    if (a.base != b.base && !to_uint(l, r, a, b)) {
         if (b.base == Base::kFloat && allow_conv()) l = conv(l, a = a.with(Base::kFloat));
         else if (a.base == Base::kFloat && allow_conv()) r = conv(r, b = b.with(Base::kFloat));
         else {
@@ -511,9 +525,9 @@ Type Parser::arith(Bop op, uint32_t& l, uint32_t& r, const Token& at) {
     return err_type();
 }
 
-// Result type of % << >> & | ^ (GLSL 1.30 section 5.9): no implicit conversions
-Type Parser::int_arith(Bop op, uint32_t l, uint32_t r, const Token& at) {
-    const Type a = ty(l), b = ty(r);
+// Result type of % << >> & | ^ (GLSL 1.30 section 5.9): no implicit conversions but the one to unsigned
+Type Parser::int_arith(Bop op, uint32_t& l, uint32_t& r, const Token& at) {
+    Type a = ty(l), b = ty(r);
     if (!v130()) {
         error(at, "integer operators '%', '<<', '>>', '&', '|' and '^' require GLSL 1.30");
         return err_type();
@@ -523,7 +537,7 @@ Type Parser::int_arith(Bop op, uint32_t l, uint32_t r, const Token& at) {
         return err_type();
     }
     const bool shift = op == kShl || op == kShr;
-    if (!shift && a.base != b.base) {
+    if (!shift && a.base != b.base && !to_uint(l, r, a, b)) {
         type_error(l, "operands differ in signedness:", a, " and ", &b);
         return err_type();
     }
@@ -733,8 +747,8 @@ uint32_t Parser::index(uint32_t base, uint32_t idx, const Token& at) {
             return err_node(at);
         }
         // Desktop GLSL before 1.30 allows non-constant indices into plain sampler arrays (as Mesa)
-        const bool samp_dyn = rt.base == Base::kImage || rt.base == Base::kAtomic || (!sh.es && sh.version < 130 && bt.arr() && rt.base == Base::kSampler);
-        if (const Node& b = sh.nodes[base]; b.kind == NK::kVar && sh.syms[b.a].block != kNone && sh.syms[b.a].memb == kNone) {
+        const bool samp_dyn = rt.base == Base::kImage || rt.base == Base::kAtomic || (ext[kExtGpuShader5] && bt.arr() && rt.base == Base::kSampler) || (!sh.es && sh.version < 130 && bt.arr() && rt.base == Base::kSampler);
+        if (const Node& b = sh.nodes[base]; b.kind == NK::kVar && sh.syms[b.a].block != kNone && sh.syms[b.a].memb == kNone && !ext[kExtGpuShader5]) {
             error_n(idx, "block arrays must be indexed with constant expressions");
             return err_node(at);
         }
@@ -899,10 +913,8 @@ uint32_t Parser::ctor(const Type& t, Vec<uint32_t>& args, const Token& at) {
 }
 
 uint32_t Parser::user_call(uint32_t name, Vec<uint32_t>& args, const Token& at) {
-    uint32_t best = kNone;
-    int matches = 0;
-    for (int pass = 0; pass < 2 && !matches; ++pass) {
-        if (pass && !allow_conv()) break;
+    Vec<uint32_t> found;
+    for (int pass = 0; pass < (allow_conv() ? 2 : 1) && found.empty(); ++pass) {
         for (uint32_t f = 0; f < sh.fns.size(); ++f) {
             const Function& fn = sh.fns[f];
             if (fn.name != name || fn.nparams != args.size() || !(fn.flags & kFnVisible)) continue;
@@ -916,16 +928,32 @@ uint32_t Parser::user_call(uint32_t name, Vec<uint32_t>& args, const Token& at) 
                 else if (ps.qual == Qual::kInout) ok = false;
                 else ok = can_conv(a, ps.type);
             }
-            if (ok) best = f, ++matches;
+            if (ok) found.push(f);
         }
     }
-    if (!matches) {
+    auto exact = [&](uint32_t f, uint32_t i) { return sh.syms[sh.lists[sh.fns[f].params + i]].type == ty(args[i]); };
+    // GLSL 4.00: f converts fewer arguments than g and none that g does not
+    auto better = [&](uint32_t f, uint32_t g) {
+        bool less = false;
+        for (uint32_t i = 0; i < args.size(); ++i) {
+            if (!exact(f, i) && exact(g, i)) return false;
+            less |= exact(f, i) && !exact(g, i);
+        }
+        return less;
+    };
+    uint32_t best = kNone;
+    for (uint32_t f : found) {
+        bool first = found.size() == 1 || ext[kExtGpuShader5];
+        for (uint32_t g : found) first = first && (f == g || better(f, g));
+        if (first) best = f;
+    }
+    if (found.empty()) {
         Str m;
         m << "no matching overload for call to '" << sh.names.str(name) << "'";
         error(at, m.c_str());
         return err_node(at);
     }
-    if (matches > 1) {
+    if (best == kNone) {
         Str m;
         m << "ambiguous call to overloaded function '" << sh.names.str(name) << "'";
         error(at, m.c_str());
@@ -963,6 +991,31 @@ bool Parser::check_image(In in, uint32_t arg) {
     return !why;
 }
 
+// Offsets and component of a gather: constant expressions, but GL_ARB_gpu_shader5 lifts this for a single offset
+bool Parser::check_gather(In in, const Vec<uint32_t>& args) {
+    uint32_t k = 2u + samp_shape(ty(args[0]).samp).shadow;
+    if (in != In::kTexGather) {
+        if (!is_const(args[k]) && (in == In::kTexGatherOffsets || !ext[kExtGpuShader5])) return error_n(args[k], "texel offset must be a constant expression"), false;
+        ++k;
+    }
+    if (k == args.size() || (is_const(args[k]) && cval(args[k]) < 4)) return true;
+    return error_n(args[k], "the component of a gather must be a constant expression of 0 to 3"), false;
+}
+
+// Arguments of interpolation functions and of those for vertex streams
+bool Parser::check_stage_fn(In in, const Vec<uint32_t>& args) {
+    if (is_interpolate(in)) {
+        uint32_t n = args[0];
+        while (sh.nodes[n].kind == NK::kField || (sh.nodes[n].kind == NK::kIndex && !ty(sh.nodes[n].a).vector())) n = sh.nodes[n].a;
+        if (sh.nodes[n].kind == NK::kVar && sh.syms[sh.nodes[n].a].qual == Qual::kVarying) return true;
+        return error_n(args[0], "interpolation functions require a shader input or an element of one"), false;
+    }
+    if (in != In::kEmitStreamVertex && in != In::kEndStreamPrimitive) return true;
+    if (!is_const(args[0])) return error_n(args[0], "the vertex stream must be a constant expression"), false;
+    if (cval(args[0])) sh.flags |= cval(args[0]) < sh.opt.max_vertex_streams ? kShStreams : kShBadStream;
+    return true;
+}
+
 uint32_t Parser::call(uint32_t name, Vec<uint32_t>& args, const Token& at) {
     for (uint32_t a : args)
         if (erroneous(a)) return err_node(at);
@@ -981,10 +1034,11 @@ uint32_t Parser::call(uint32_t name, Vec<uint32_t>& args, const Token& at) {
     if (r == 1) {
         for (uint32_t i = 0; i < bm.n; ++i)
             if (bm.conv_mask & (1u << i)) args[i] = conv(args[i], bm.params[i]);
-        if (bm.in == In::kModf) {
-            if (!lvalue(args[1], true, "out parameter")) return err_node(at);
-            unread.push(args[1]);
+        for (uint32_t i = out_args(bm.in); i < bm.n; ++i) {
+            if (!lvalue(args[i], true, "out parameter")) return err_node(at);
+            unread.push(args[i]);
         }
+        if ((is_gather(bm.in) && !check_gather(bm.in, args)) || !check_stage_fn(bm.in, args)) return err_node(at);
         if (is_mem_atomic(bm.in)) {
             const Symbol* s = root(args[0]);
             if (!s || (s->qual != Qual::kBuffer && s->qual != Qual::kShared)) {
@@ -1391,7 +1445,7 @@ bool Parser::qual_start() const {
     switch (cur().kind) {
     case T::kConst: case T::kAttribute: case T::kUniform: case T::kVarying: case T::kCentroid: case T::kInvariant:
     case T::kFlat: case T::kSmooth: case T::kNoPerspective: case T::kIn: case T::kOut: case T::kInout: case T::kLayout:
-    case T::kBuffer: case T::kShared: case T::kPatch:
+    case T::kBuffer: case T::kShared: case T::kPatch: case T::kSample: case T::kPrecise:
         return true;
     default: return mem_qual(cur().kind) != 0;
     }
@@ -1522,6 +1576,10 @@ bool Parser::parse_layout(Quals& q, uint8_t member) {
         uint32_t Quals::*at = gs && layout_name(nm, "max_vertices") ? &Quals::max_vertices : nullptr;
         if (sh.stage == Stage::kTessCtrl && !member && layout_name(nm, "vertices")) at = &Quals::vertices;
         uint32_t bit = at ? 1u << 31 : 0;
+        if (sh.stage == Stage::kGeometry && ext[kExtGpuShader5] && member != kInUniform) {
+            if (layout_name(nm, "stream")) at = &Quals::stream, bit = 1u << 30;
+            if (!member && layout_name(nm, "invocations")) at = &Quals::invocations, bit = 1u << 29;
+        }
         for (uint32_t k = 0; k < sizeof(kLayoutValues) / sizeof(kLayoutValues[0]); ++k) {
             const LayoutValue& v = kLayoutValues[k];
             if (str_eq(nm, v.name) && (!member || (v.member & member)) && (ext[v.ext[0]] || ext[v.ext[1]] || ext[v.ext[2]] || ext[v.ext[3]])) at = v.at, bit = 1u << k;
@@ -1532,7 +1590,7 @@ bool Parser::parse_layout(Quals& q, uint8_t member) {
             error(id, m.c_str());
             return false;
         }
-        if ((seen & bit) && !ext[kExtEnhanced] && at != &Quals::binding && at != &Quals::offset) { // the last of these counts
+        if ((seen & bit) && !ext[kExtEnhanced] && at != &Quals::binding && at != &Quals::offset && at != &Quals::stream) { // the last of these counts
             error(id, "layout qualifier given twice");
             return false;
         }
@@ -1580,7 +1638,9 @@ bool Parser::check_layout(const Quals& q) {
     if (q.tess && (q.q != Qual::kVertIn || blk || q.loc != kNone || !is(T::kSemi))) return bad("tessellation layout qualifiers only apply to 'in' alone");
     if (q.vertices != kNone && (q.q != Qual::kVertOut || blk || q.loc != kNone || !is(T::kSemi)))
         return bad("layout(vertices) only applies to 'out' alone");
-    if ((q.prims || q.max_vertices != kNone) && (blk || q.loc != kNone || q.index != kNone || !q.io || !is(T::kSemi)))
+    if (q.stream != kNone && !(out && sh.stage == Stage::kGeometry)) return bad("layout(stream) only applies to geometry shader outputs");
+    if (q.stream != kNone && q.stream >= sh.opt.max_vertex_streams) return bad("layout(stream) exceeds GL_MAX_VERTEX_STREAMS");
+    if ((q.prims || q.max_vertices != kNone || q.invocations != kNone) && (blk || q.loc != kNone || q.index != kNone || !q.io || !is(T::kSemi)))
         return bad("geometry shader layout qualifiers only apply to 'in' or 'out' alone");
     if (q.coord && (!(q.q == Qual::kVarying && fs) || blk || q.loc != kNone || q.index != kNone))
         return bad("fragment coordinate layout qualifiers only apply to 'in vec4 gl_FragCoord'");
@@ -1608,7 +1668,7 @@ bool Parser::check_layout(const Quals& q) {
     return true;
 }
 
-// Qualifiers of a declaration; before GLSL 4.20 they come as layout, invariant, interpolation and centroid, storage
+// Qualifiers of a declaration; before GLSL 4.20 they come as layout, precise, invariant, interpolation and centroid, storage
 bool Parser::parse_quals(Quals& q) {
     Token st = cur(); // the storage qualifier
     for (uint32_t last = 0;; advance()) {
@@ -1621,24 +1681,27 @@ bool Parser::parse_quals(Quals& q) {
         const bool io = (v130() && (is(T::kIn) || is(T::kOut) || is(T::kInout))) || ((is(T::kIn) || is(T::kOut)) && (t.flags & kTokIo) && global());
         const bool storage = io || is(T::kConst) || is(T::kAttribute) || is(T::kUniform) || is(T::kVarying) || is(T::kBuffer) || is(T::kShared);
         const bool prec = relaxed() && (is(T::kLowp) || is(T::kMediump) || is(T::kHighp));
-        const uint32_t rank = is(T::kLayout) ? 0 : is(T::kInvariant) ? 1 : interp || is(T::kCentroid) || is(T::kPatch) ? 2 : 3;
-        if ((rank == 3 && !storage && !prec) || (!rank && !global())) break;
-        if (!relaxed() && (rank < last || (rank == last && (rank == 3 || rank == 1)) || (!rank && q.layout))) break;
+        const bool aux = is(T::kCentroid) || is(T::kSample);
+        const uint32_t rank = is(T::kLayout) ? 0 : is(T::kPrecise) ? 1 : is(T::kInvariant) ? 2 : interp || aux || is(T::kPatch) ? 3 : 4;
+        if ((rank == 4 && !storage && !prec) || (!rank && !global())) break;
+        if (!relaxed() && (rank < last || (rank == last && rank && rank != 3) || (!rank && q.layout))) break;
         last = rank;
         if (!rank) {
             if (!parse_layout(q)) return false;
             --p; // the loop advances
             continue;
         }
-        const bool twice = interp ? q.interp != 0 : is(T::kCentroid) ? q.centroid : is(T::kPatch) ? q.patch : is(T::kInvariant) ? q.invariant : prec ? q.prec : q.q != Qual::kNone;
+        const bool twice = interp ? q.interp != 0 : aux ? q.aux() != 0 : is(T::kPrecise) ? q.precise : is(T::kPatch) ? q.patch : is(T::kInvariant) ? q.invariant : prec ? q.prec : q.q != Qual::kNone;
         if (twice) {
-            error(t, interp ? "more than one interpolation qualifier" : is(T::kCentroid) ? "duplicate 'centroid' qualifier" : is(T::kPatch) ? "duplicate 'patch' qualifier"
+            error(t, interp ? "more than one interpolation qualifier" : aux ? "more than one of 'centroid' and 'sample'" : is(T::kPrecise) ? "duplicate 'precise' qualifier" : is(T::kPatch) ? "duplicate 'patch' qualifier"
                      : is(T::kInvariant) ? "duplicate 'invariant' qualifier" : prec ? "more than one precision qualifier"
                                          : "more than one storage qualifier");
             return false;
         }
         if (interp) q.interp = interp;
         else if (is(T::kCentroid)) q.centroid = true;
+        else if (is(T::kSample)) q.sample = true;
+        else if (is(T::kPrecise)) q.precise = true;
         else if (is(T::kPatch)) q.patch = true;
         else if (is(T::kInvariant)) q.invariant = true;
         else if (prec) q.prec = true;
@@ -1659,7 +1722,7 @@ bool Parser::parse_quals(Quals& q) {
             error(st, "'patch' requires a control shader output or an evaluation shader input");
             return false;
         }
-        if (q.interp || q.centroid) {
+        if (q.interp || q.aux()) {
             error(st, "variables of the patch have no interpolation qualifiers");
             return false;
         }
@@ -1670,9 +1733,9 @@ bool Parser::parse_quals(Quals& q) {
         error(st, "interpolation qualifiers require a vertex shader output or fragment shader input");
         return false;
     }
-    if (q.invariant && !q.centroid && q.q == Qual::kFragOut) return check_layout(q);
-    if ((q.invariant || q.centroid) && !between) {
-        error(st, q.centroid ? "'centroid' requires a varying" : "'invariant' requires a varying or an output");
+    if (q.invariant && !q.aux() && q.q == Qual::kFragOut) return check_layout(q);
+    if ((q.invariant || q.aux()) && !between) {
+        error(st, q.sample ? "'sample' requires a varying" : q.centroid ? "'centroid' requires a varying" : "'invariant' requires a varying or an output");
         return false;
     }
     return check_layout(q);
@@ -2022,7 +2085,12 @@ void Parser::tess_layout(const Quals& q) {
     }
 }
 
-// layout(primitive) in;  layout(primitive, max_vertices = N) out;  layout(xfb_buffer = N, xfb_stride = N) out;
+// Vertex stream of an output
+uint8_t Parser::stream_of(const Quals& q) const {
+    return q.stream != kNone ? static_cast<uint8_t>(q.stream) : def_stream;
+}
+
+// layout(primitive, invocations = N) in;  layout(primitive, max_vertices = N, stream = N) out;  layout(xfb_buffer = N, xfb_stride = N) out;
 void Parser::stage_layout(const Quals& q) {
     const Token& at = q.at;
     if (q.size_x != kNone || q.size_y != kNone || q.size_z != kNone) return local_size(q);
@@ -2032,8 +2100,16 @@ void Parser::stage_layout(const Quals& q) {
     }
     if (q.tess || q.vertices != kNone) return tess_layout(q);
     const bool in = q.q == Qual::kVertIn, xfb = q.xfb_buffer != kNone || q.xfb_stride != kNone;
-    if ((!q.prims && q.max_vertices == kNone && !xfb) || q.xfb_offset != kNone) return error(at, "layout qualifier without a declaration");
+    const bool other = xfb || q.invocations != kNone || q.stream != kNone;
+    if ((!q.prims && q.max_vertices == kNone && !other) || q.xfb_offset != kNone) return error(at, "layout qualifier without a declaration");
     if (xfb) def_xfb = xfb_buffer(q, def_xfb);
+    if (q.stream != kNone) def_stream = static_cast<uint8_t>(q.stream);
+    if (q.invocations != kNone) {
+        if (!in) return error(at, "layout(invocations) only applies to geometry shader inputs");
+        if (!q.invocations || q.invocations > sh.opt.max_geometry_invocations) return error(at, "layout(invocations) must be 1 to GL_MAX_GEOMETRY_SHADER_INVOCATIONS");
+        if (sh.gs_invocations != kNone && sh.gs_invocations != q.invocations) return error(at, "conflicting layout(invocations)");
+        sh.gs_invocations = q.invocations;
+    }
     if (!q.prims && q.max_vertices == kNone) return;
     const GsLayout* l = nullptr;
     for (uint32_t k = 0; k < sizeof(kGsLayouts) / sizeof(kGsLayouts[0]); ++k)
@@ -2109,7 +2185,7 @@ void Parser::io_block(const Quals& q) {
     Vec<Symbol> mem;
     uint32_t next_loc = q.loc; // of a member without a location of its own
     bool with_loc = false, without = false;
-    const uint8_t xfb = in ? 0 : xfb_buffer(q, def_xfb);
+    const uint8_t xfb = in ? 0 : xfb_buffer(q, def_xfb), stream = in ? 0 : stream_of(q);
     uint32_t next_xfb = q.xfb_offset;
     while (!is(T::kRBrace) && !is(T::kEof) && !dead) {
         Quals mq;
@@ -2124,7 +2200,8 @@ void Parser::io_block(const Quals& q) {
             }
             const uint16_t interp = is(T::kFlat) ? kSymFlat : is(T::kSmooth) ? kSymSmooth : is(T::kNoPerspective) ? kSymNoPersp : 0;
             if (interp && !mq.interp) mq.interp = interp;
-            else if (is(T::kCentroid) && !mq.centroid) mq.centroid = true;
+            else if ((is(T::kCentroid) || is(T::kSample)) && !mq.aux()) (is(T::kSample) ? mq.sample : mq.centroid) = true;
+            else if (is(T::kPrecise) && !mq.precise) mq.precise = true;
             else if (is(T::kInvariant) && !mq.invariant && !in) mq.invariant = true;
             else if (is(T::kPatch) && q.patch) {} // repeats the one of the block
             else if (is(in ? T::kIn : T::kOut) && !io) io = true;
@@ -2136,6 +2213,7 @@ void Parser::io_block(const Quals& q) {
         }
         if (!dead && !check_layout(mq)) dead = true;
         if (!in && mq.layout && xfb_buffer(mq, xfb) != xfb) error(mq.at, "layout(xfb_buffer) differs from that of the block");
+        if (mq.stream != kNone && mq.stream != stream) error(mq.at, "layout(stream) differs from that of the block");
         if (is(T::kStruct)) error(cur(), "structures cannot be defined in an interface block");
         const Token mt = cur();
         bool prec = false;
@@ -2151,7 +2229,8 @@ void Parser::io_block(const Quals& q) {
             const uint16_t interp = mq.interp ? mq.interp : q.interp;
             const bool ints = s.type.integer() || (s.type.base == Base::kStruct && (has_base(sh, s.type, Base::kInt) || has_base(sh, s.type, Base::kUint)));
             if (ints && sh.stage == Stage::kFragment && interp != kSymFlat) error(n, "integer fragment shader inputs must be qualified 'flat'");
-            s.flags = static_cast<uint16_t>(kSymGlobal | interp | (mq.centroid || q.centroid ? kSymCentroid : 0) |
+            s.stream = stream;
+            s.flags = static_cast<uint16_t>(kSymGlobal | interp | (mq.aux() ? mq.aux() : q.aux()) |
                                             (mq.invariant || q.invariant ? kSymInvariant : 0));
             if (is(T::kAssign)) {
                 error(cur(), "interface block members cannot be initialized");
@@ -2231,7 +2310,7 @@ void Parser::io_block(const Quals& q) {
             const Symbol& m = sh.syms[o.first + k];
             same = m.io_name == mem[k].io_name && m.type.base_elem() == mem[k].type.base_elem() && m.loc == mem[k].loc &&
                    m.comp == mem[k].comp && m.xfb_offset == mem[k].xfb_offset && m.xfb_buffer == mem[k].xfb_buffer &&
-                   ((m.flags ^ mem[k].flags) & (kSymInterp | kSymCentroid)) == 0;
+                   ((m.flags ^ mem[k].flags) & (kSymInterp | kSymAux)) == 0 && m.stream == mem[k].stream;
         }
         if (!same) return error(nm, "interface block declared differently in another shader of the stage");
         id = i;
@@ -2392,6 +2471,20 @@ void Parser::invariant_stmt() {
     expect(T::kSemi, "expected ';'");
 }
 
+// precise a, b; (GL_ARB_gpu_shader5) names variables of the same scope before their first use
+void Parser::precise_stmt() {
+    advance();
+    do {
+        const Token nm = cur();
+        if (!expect(T::kIdent, "expected identifier after 'precise'")) return;
+        const Ent* e = lookup_local(nm.val);
+        if (!e && global()) e = lookup(nm.val);
+        if (!e || e->kind != kEntVar) error(nm, "precise declaration of an identifier that is no variable of this scope");
+        else if (sh.syms[e->id].flags & kSymUsed) error(nm, "precise declaration after a use of the variable");
+    } while (accept(T::kComma));
+    expect(T::kSemi, "expected ';'");
+}
+
 // The component a layout places the first one of a variable in (GL_ARB_enhanced_layouts)
 uint8_t Parser::check_component(const Quals& q, const Type& t, const Token& nm) {
     if (t.base == Base::kStruct || t.cols > 1) error(nm, "layout(component) does not apply to matrices and structures");
@@ -2443,7 +2536,7 @@ void Parser::redeclare_builtin(const Quals& q, const Type& t, const Token& nm, u
         return;
     }
     // GL_ARB_fragment_coord_conventions: before any use, and always with the same qualifiers
-    if (s && s->bi == Bi::kFragCoord && ext[kExtFragCoord] && t == s->type && !q.interp && !q.centroid && !q.invariant) {
+    if (s && s->bi == Bi::kFragCoord && ext[kExtFragCoord] && t == s->type && !q.interp && !q.aux() && !q.invariant) {
         if (coord_used && !coord_decl) error(nm, "gl_FragCoord redeclared after its first use");
         else if (coord_decl && coord != q.coord) error(nm, "gl_FragCoord redeclared with different layout qualifiers");
         coord_decl = true, coord = q.coord;
@@ -2462,7 +2555,7 @@ void Parser::redeclare_builtin(const Quals& q, const Type& t, const Token& nm, u
                              s->bi == Bi::kBackSecondaryColor || s->bi == Bi::kColor || s->bi == Bi::kSecondaryColor);
     if (xfb && t == s->type && !q.interp) return;
     if (color && q.io && t == s->type) {
-        s->flags = static_cast<uint16_t>((s->flags & ~kSymInterp) | q.interp | (q.centroid ? kSymCentroid : 0) |
+        s->flags = static_cast<uint16_t>((s->flags & ~kSymInterp) | q.interp | q.aux() |
                                          (q.invariant ? kSymInvariant : 0));
         return;
     }
@@ -2584,7 +2677,8 @@ uint32_t Parser::declarator(const Quals& q, Type t, const Token& nm, bool local)
     check_io_type(q, t, nm);
     if (vertex_qual(qq) && t.arr()) t = t.with_length(vertex_size(qq == Qual::kVertOut, t.length(), nm));
     const uint8_t comp = q.component != kNone ? check_component(q, t, nm) : kNoComp;
-    const uint8_t xfb = qq == Qual::kVarying && sh.stage != Stage::kFragment ? xfb_buffer(q, def_xfb) : 0;
+    const bool gout = qq == Qual::kVarying && sh.stage != Stage::kFragment;
+    const uint8_t xfb = gout ? xfb_buffer(q, def_xfb) : 0, stream = gout ? stream_of(q) : 0;
     if (q.xfb_offset != kNone && t.unsized()) error(nm, "unsized arrays cannot be captured by transform feedback");
     if (q.binding != kNone) {
         if (!has_sampler(sh, t) || t.base == Base::kStruct) error(nm, "layout(binding) only applies to samplers, images, atomic counters and blocks");
@@ -2644,9 +2738,10 @@ uint32_t Parser::declarator(const Quals& q, Type t, const Token& nm, bool local)
                 error(nm, "global variable declared with a different type in another shader of the stage");
                 return kNone;
             }
-            if (qq == Qual::kVarying && (q.centroid != ((ps.flags & kSymCentroid) != 0) ||
+            if (qq == Qual::kVarying && (q.aux() != (ps.flags & kSymAux) ||
                                          q.invariant != ((ps.flags & kSymInvariant) != 0))) {
-                error(nm, q.centroid != ((ps.flags & kSymCentroid) != 0)
+                error(nm, q.sample || ps.flags & kSymSample ? "varying declared with mismatched sample qualifiers in another shader of the stage"
+                              : q.centroid != ((ps.flags & kSymCentroid) != 0)
                               ? "varying declared with mismatched centroid qualifiers in another shader of the stage"
                               : "varying declared with mismatched invariant qualifiers in another shader of the stage");
                 return kNone;
@@ -2683,6 +2778,10 @@ uint32_t Parser::declarator(const Quals& q, Type t, const Token& nm, bool local)
                     return kNone;
                 }
             }
+            if (stream != ps.stream) {
+                error(nm, "output declared with different vertex streams in another shader of the stage");
+                return kNone;
+            }
             if (comp != kNoComp && ps.comp != kNoComp && comp != ps.comp) {
                 error(nm, "explicit components differ between shaders of the stage");
                 return kNone;
@@ -2708,12 +2807,11 @@ uint32_t Parser::declarator(const Quals& q, Type t, const Token& nm, bool local)
     s.name = nm.val, s.type = t, s.qual = qq, s.line = nm.line;
     if (init != kNone && !local) s.flags |= kSymInitialized;
     if (q.invariant) s.flags |= kSymInvariant;
-    if (q.centroid) s.flags |= kSymCentroid;
-    s.flags |= q.interp;
+    s.flags |= q.interp | q.aux();
     if (constant) s.flags |= kSymReadOnly;
     s.binding = q.binding, s.mem = q.mem;
     if (qq == Qual::kUniform && (t.base == Base::kImage || t.base == Base::kAtomic)) opaque_uniform(q, t, nm, s);
-    s.comp = comp, s.xfb_offset = q.xfb_offset, s.xfb_buffer = xfb;
+    s.comp = comp, s.xfb_offset = q.xfb_offset, s.xfb_buffer = xfb, s.stream = stream;
     if (q.loc != kNone) s.loc = q.loc, s.index = static_cast<uint8_t>(q.index != kNone ? q.index : 0);
     if (!local) s.flags |= kSymGlobal;
     if (init != kNone && (qq == Qual::kConst || qq == Qual::kUniform)) s.value = sh.nodes[init].a;
@@ -2775,6 +2873,7 @@ void Parser::function(const Type& ret, const Token& name) {
     while (!is(T::kRParen) && !dead) {
         Quals q;
         Token qt = cur();
+        if (accept(T::kPrecise)) q.precise = true;
         for (;; advance()) {
             const bool prec = relaxed() && (is(T::kLowp) || is(T::kMediump) || is(T::kHighp));
             if (is(T::kConst)) {
@@ -2785,6 +2884,8 @@ void Parser::function(const Type& ret, const Token& name) {
                 qt = cur(), q.q = is(T::kIn) ? Qual::kIn : is(T::kOut) ? Qual::kOut : Qual::kInout;
             } else if (prec && !q.prec) {
                 q.prec = true;
+            } else if (relaxed() && is(T::kPrecise) && !q.precise) {
+                q.precise = true;
             } else if (const uint8_t m = mem_qual(cur().kind)) {
                 q.mem |= m;
             } else {
@@ -2902,6 +3003,7 @@ void Parser::external() {
         invariant_stmt();
         return;
     }
+    if (is(T::kPrecise) && la(1).kind == T::kIdent && !type_start(1)) return precise_stmt();
     Quals q;
     if (!parse_quals(q)) {
         while (!is(T::kSemi) && !is(T::kEof)) advance();
@@ -2949,7 +3051,7 @@ void Parser::external() {
         return;
     }
     if (is(T::kIdent) && la(1).kind == T::kLParen) {
-        if (q.q != Qual::kNone || q.invariant || q.centroid || q.interp) error(at, "qualifiers are not allowed on functions");
+        if (q.q != Qual::kNone || q.invariant || q.precise || q.aux() || q.interp) error(at, "qualifiers are not allowed on functions");
         const Token name = cur();
         advance();
         check_prec(t, prec, at);
@@ -2965,6 +3067,7 @@ bool Parser::stmt_is_decl() const {
     case T::kStruct: case T::kLowp: case T::kMediump: case T::kHighp:
     case T::kFlat: case T::kSmooth: case T::kNoPerspective: case T::kIn: case T::kOut: case T::kInout:
     case T::kBuffer: case T::kShared: case T::kCoherent: case T::kVolatile: case T::kRestrict: case T::kReadOnly: case T::kWriteOnly: case T::kPatch:
+    case T::kSample: case T::kPrecise:
         return true;
     case T::kTypeName:
     case T::kIdent: {
@@ -2988,6 +3091,7 @@ bool Parser::stmt_is_decl() const {
 
 uint32_t Parser::simple_or_decl() {
     const Token at = cur();
+    if (is(T::kPrecise) && la(1).kind == T::kIdent && !type_start(1)) return precise_stmt(), kNone;
     if (stmt_is_decl()) {
         Quals q;
         if (!parse_quals(q)) {
@@ -3058,7 +3162,7 @@ uint32_t Parser::switch_stmt() {
     const Token at = cur();
     advance();
     if (!expect(T::kLParen, "expected '(' after 'switch'")) return kNone;
-    const uint32_t sel = expr();
+    uint32_t sel = expr();
     if (!erroneous(sel) && (!ty(sel).integer() || !ty(sel).scalar()))
         type_error(sel, "switch expression must be an integer scalar, found", ty(sel));
     expect(T::kRParen, "expected ')'");
@@ -3070,11 +3174,13 @@ uint32_t Parser::switch_stmt() {
     while (!is(T::kRBrace) && !is(T::kEof) && !dead) {
         const Token lt = cur();
         if (accept(T::kCase)) {
-            const uint32_t v = conditional();
+            uint32_t v = conditional();
             expect(T::kColon, "expected ':' after case label");
             if (dead) break;
             label_last = true;
             if (erroneous(v) || erroneous(sel)) continue;
+            if (can_conv(ty(v), ty(sel))) v = conv(v, ty(sel));
+            else if (ty(v).integer() && can_conv(ty(sel), ty(v))) sel = conv(sel, ty(v));
             if (!is_const(v) || ty(v) != ty(sel)) {
                 error(lt, "case label must be a constant expression of the type of the switch expression");
                 continue;
@@ -3345,7 +3451,7 @@ bool compile_units(Stage stage, const char* const* src, const size_t* len, uint3
     for (int k = 0; k < 2; ++k) out.per_vertex[k] = 0, out.per_vertex_bare[k] = false;
     for (uint32_t& s : out.xfb_stride) s = kNoSlot;
     for (uint32_t& s : out.local_size) s = 0;
-    out.blocks.reset(), out.io_blocks.reset(), out.gs_has_in = out.gs_has_out = false, out.gs_max_vertices = kNoSlot;
+    out.blocks.reset(), out.io_blocks.reset(), out.gs_has_in = out.gs_has_out = false, out.gs_max_vertices = out.gs_invocations = kNoSlot;
     out.patch_vertices = kNoSlot, out.tess_set = 0, out.domain = Domain::kTriangles, out.spacing = Spacing::kEqual, out.ccw = true, out.point_mode = false;
     out.stage = stage, out.opt = opt, out.es = opt.es;
     // Each unit is preprocessed on its own; the token streams follow each other, every one ending in EOF

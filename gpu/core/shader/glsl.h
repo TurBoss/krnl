@@ -101,6 +101,8 @@ struct Options {
     bool tessellation = false;
     uint32_t max_patch_vertices = 32, max_tess_level = 64, max_patch_vec4s = 30, max_control_vec4s = 1024;
     uint32_t max_control_texture_units = 16, max_eval_texture_units = 16;
+    bool gpu_shader5 = false; // GL_ARB_gpu_shader5
+    uint32_t max_geometry_invocations = 32, max_vertex_streams = 4;
     bool tex_offsets = false; // the driver takes constant texel offsets in ir::Inst::offset (else coordinate shifts)
     // Writable memory. Per-stage limits are indexed by Stage.
     // GL_ARB_shader_storage_buffer_object, GL_ARB_shader_atomic_counters and _ops, GL_ARB_shader_image_load_store and _size
@@ -181,7 +183,8 @@ constexpr uint32_t kShDiscard = 1u << 0, kShFragDepth = 1u << 1, kShFragColor = 
                    kShUpperLeft = 1u << 8, kShPixelInteger = 1u << 9, // layout qualifiers of gl_FragCoord
                    kShEarlyTests = 1u << 10,  // layout(early_fragment_tests) in
                    kShBufLength = 1u << 11, kShImageSize = 1u << 12, // length() of runtime-sized arrays, imageSize()
-                   kShNoSize = 1u << 13; // a storage block array that is not the last member has no size
+                   kShNoSize = 1u << 13, // a storage block array that is not the last member has no size
+                   kShStreams = 1u << 14, kShBadStream = 1u << 15; // emits to a vertex stream other than 0, beyond the limit
 
 // A compiled shader: log plus the checked AST link() consumes. Move-only.
 struct Shader {
@@ -211,7 +214,7 @@ struct Shader {
     // Layout qualifiers of a geometry shader
     bool gs_has_in = false, gs_has_out = false;
     GsPrim gs_in = GsPrim::kPoints, gs_out = GsPrim::kPoints;
-    uint32_t gs_max_vertices = kNoSlot;
+    uint32_t gs_max_vertices = kNoSlot, gs_invocations = kNoSlot;
     // Layout qualifiers of the tessellation stages; tess_set: kTess* declared by an evaluation shader
     uint32_t patch_vertices = kNoSlot;
     uint8_t tess_set = 0;

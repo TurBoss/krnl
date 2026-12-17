@@ -158,6 +158,7 @@ enum class Bi : uint8_t {
     kViewport,               // GL_ARB_viewport_array
     kDrawParam,              // GL_ARB_shader_draw_parameters: uniforms listed as attributes
     kInvocationId, kPatchVertices, kTessCoord, kTessOuter, kTessInner, // GL_ARB_tessellation_shader
+    kSampleMaskIn,           // GL_ARB_gpu_shader5
     kNumGroups, kGroupSize, kGroupId, kLocalId, kGlobalId, kLocalIndex, // GL_ARB_compute_shader
 };
 
@@ -206,8 +207,8 @@ constexpr uint8_t kNoComp = 0xff;
 // Symbol flags
 constexpr uint16_t kSymInvariant = 1, kSymCentroid = 2, kSymWritten = 4, kSymGlobal = 8, kSymBuiltin = 16,
                    kSymParam = 32, kSymReadOnly = 64, kSymDynIndex = 128, kSymUsed = 256, kSymInitialized = 512,
-                   kSymFlat = 1024, kSymNoPersp = 2048, kSymSmooth = 4096;
-constexpr uint16_t kSymInterp = kSymFlat | kSymNoPersp | kSymSmooth;
+                   kSymFlat = 1024, kSymNoPersp = 2048, kSymSmooth = 4096, kSymSample = 8192;
+constexpr uint16_t kSymInterp = kSymFlat | kSymNoPersp | kSymSmooth, kSymAux = kSymCentroid | kSymSample;
 
 struct Symbol {
     uint32_t name;
@@ -228,6 +229,7 @@ struct Symbol {
     uint16_t format = 0;      // format layout qualifier of an image, a GL enum
     uint32_t xfb_offset = kNone; // layout(xfb_offset) of an output
     uint8_t xfb_buffer = 0;
+    uint8_t stream = 0; // vertex stream of a geometry shader output
     uint32_t line = 0;
     uint32_t block = kNone, memb = kNone; // uniform block and the member declared without an instance name
     uint32_t io_block = kNone, io_name = kNone; // interface block and the member's own name
@@ -395,7 +397,7 @@ enum class T : uint8_t {
     kAttribute, kConst, kUniform, kVarying, kCentroid, kInvariant, kBreak, kContinue, kDo, kFor, kWhile, kIf,
     kElse, kIn, kOut, kInout, kTrue, kFalse, kDiscard, kReturn, kStruct, kVoid, kPrecision, kLowp, kMediump,
     kHighp, kTypeName, kReserved, kFlat, kSmooth, kNoPerspective, kSwitch, kCase, kDefault, kLayout,
-    kBuffer, kShared, kCoherent, kVolatile, kRestrict, kReadOnly, kWriteOnly, kPatch,
+    kBuffer, kShared, kCoherent, kVolatile, kRestrict, kReadOnly, kWriteOnly, kPatch, kSample, kPrecise,
 };
 
 // kTokIo: 'in' / 'out' with GL_ARB_explicit_attrib_location enabled, usable as global storage qualifiers; kTokUint: integer
@@ -434,7 +436,7 @@ constexpr uint32_t kExtTexRect = 0, kExtDerivatives = 1, kExtDrawBuffers = 2, kE
                    kExtSampleShading = 19, kExt420Pack = 20, kExtConsDepth = 21, kExtAmdConsDepth = 22, kExtSeparate = 23,
                    kExtEnhanced = 24, kExtDrawParams = 25, kExtViewport = 26, kExtFragLayer = 27, kExtVsLayer = 28,
                    kExtVsViewport = 29, kExtCullDist = 30, kExtSsbo = 31, kExtCounters = 32, kExtCounterOps = 33, kExtImages = 34,
-                   kExtImageSize = 35, kExtCompute = 36, kExtTess = 37, kNumExt = 38;
+                   kExtImageSize = 35, kExtCompute = 36, kExtTess = 37, kExtGpuShader5 = 38, kNumExt = 39;
 
 // Built-in functions
 enum class In : uint8_t {
@@ -445,7 +447,9 @@ enum class In : uint8_t {
     kPackSnorm4x8, kUnpackUnorm2x16, kUnpackSnorm2x16, kUnpackUnorm4x8, kUnpackSnorm4x8, kPackHalf2x16, kUnpackHalf2x16, kLessThan, kLessThanEqual, kGreaterThan, kGreaterThanEqual, kEqual, kNotEqual,
     kAny, kAll, kNot, kDFdx, kDFdy, kFwidth, kNoise1, kNoise2, kNoise3, kNoise4,
     kSinh, kCosh, kTanh, kAsinh, kAcosh, kAtanh, kTrunc, kRound, kIsnan, kIsinf, kModf, kMixSel, kBitcast,
-    kEmitVertex, kEndPrimitive,
+    kEmitVertex, kEndPrimitive, kEmitStreamVertex, kEndStreamPrimitive,
+    kFma, kFrexp, kLdexp, kBitfieldExtract, kBitfieldInsert, kBitfieldReverse, kBitCount, kFindLsb, kFindMsb,
+    kUaddCarry, kUsubBorrow, kUmulExtended, kImulExtended, kInterpCentroid, kInterpSample, kInterpOffset,
     kBufLen,        // length() of a runtime-sized array
     kMemoryBarrier, // and its variants
     kBarrier,
@@ -456,11 +460,21 @@ enum class In : uint8_t {
     kImageLoad, kImageStore, kImageSize,
     kImageAdd, kImageMin, kImageMax, kImageAnd, kImageOr, kImageXor, kImageExchange, kImageCompSwap,
     kTex, // sampling: kTex + TexMode + kTexProj + kTexOffset
-    kTexelFetch = kTex + 16, kTexelFetchOffset, kTexSize, kTexLevels, kTexLodq, kTexGather, kTexGatherOffset,
+    kTexelFetch = kTex + 16, kTexelFetchOffset, kTexSize, kTexLevels, kTexLodq, kTexGather, kTexGatherOffset, kTexGatherOffsets,
+    kCount,
 };
+static_assert(static_cast<uint32_t>(In::kCount) <= 256); // Node::op
 enum TexMode : uint8_t { kTexImplicit, kTexBias, kTexLod, kTexGrad };
 constexpr uint8_t kTexProj = 4, kTexOffset = 8;
 inline bool is_texture(In in) { return in >= In::kTex; }
+inline bool is_gather(In in) { return in >= In::kTexGather && in <= In::kTexGatherOffsets; }
+inline bool is_interpolate(In in) { return in >= In::kInterpCentroid && in <= In::kInterpOffset; }
+inline bool is_emit(In in) { return in >= In::kEmitVertex && in <= In::kEndStreamPrimitive; }
+// First of the arguments a function writes to, kNone without any; all from there on are
+inline uint32_t out_args(In in) {
+    if (in == In::kModf || in == In::kFrexp) return 1;
+    return in >= In::kUaddCarry && in <= In::kImulExtended ? 2 : kNone;
+}
 inline bool is_mem_atomic(In in) { return in >= In::kAtomicAdd && in <= In::kAtomicCompSwap; }
 inline bool is_counter(In in) { return in >= In::kCounterRead && in <= In::kCounterSub; }
 inline bool is_image(In in) { return in >= In::kImageLoad && in <= In::kImageCompSwap; }
@@ -470,13 +484,18 @@ inline bool has_effects(In in) {
     return in == In::kMemoryBarrier || in == In::kBarrier || is_mem_atomic(in) || (is_counter(in) && in != In::kCounterRead) || in == In::kImageStore ||
            is_image_atomic(in);
 }
-// Argument index of the constant texel offset, 0 without one
+// Argument index of the constant texel offset, 0 without one and for gathers
 inline uint32_t tex_offset_arg(In in) {
     if (in == In::kTexelFetchOffset) return 3;
-    if (in == In::kTexGatherOffset) return 2;
     const uint32_t k = static_cast<uint32_t>(in) - static_cast<uint32_t>(In::kTex);
     if (in < In::kTex || k >= 16 || !(k & kTexOffset)) return 0;
     return (k & 3) == kTexGrad ? 4 : (k & 3) == kTexLod ? 3 : 2;
+}
+
+// Implicit conversion of an argument or operand; i2u: from int to uint (GL_ARB_gpu_shader5)
+inline bool conv_ok(const Type& from, const Type& to, bool i2u) {
+    return from.integer() && (to.base == Base::kFloat || (i2u && from.base == Base::kInt && to.base == Base::kUint)) && !from.arr() && !to.arr() &&
+           from.cols == 1 && to.cols == 1 && from.rows == to.rows;
 }
 
 struct BuiltinMatch {

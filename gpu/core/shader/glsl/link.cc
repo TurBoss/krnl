@@ -833,7 +833,7 @@ void Linker::list_active() {
 // Packs the components of all varyings with the same interpolation side by side; returns the slots after them
 uint32_t Linker::pack_varyings(uint32_t a, uint32_t b, uint32_t first) {
     const Shader &pr = st(a), &co = st(b);
-    constexpr uint16_t kClass = kSymInterp | kSymCentroid;
+    constexpr uint16_t kClass = kSymInterp | kSymAux;
     auto in = [&](uint32_t i) { return links[b][i].slot != kNone && co.syms[i].bi == Bi::kNone && co.syms[i].qual == in_qual(co.stage); };
     Vec<uint16_t> classes;
     for (uint32_t i = 0; i < co.syms.size(); ++i) {
@@ -880,9 +880,9 @@ void Linker::aliasing(uint32_t s, Qual q) {
         for (uint32_t k = 0; k < n; ++k) {
             LocUse& l = locs[y.loc + k];
             if (l.mask & mask) return error("the location of '", sh.names.str(y.name), "' is used by another variable");
-            if (l.mask && (l.base != base || l.interp != (y.flags & (kSymInterp | kSymCentroid))))
+            if (l.mask && (l.base != base || l.interp != (y.flags & (kSymInterp | kSymAux))))
                 return error("variables sharing the location of '", sh.names.str(y.name), "' differ in type or interpolation");
-            l.mask |= mask, l.base = base, l.interp = y.flags & (kSymInterp | kSymCentroid);
+            l.mask |= mask, l.base = base, l.interp = y.flags & (kSymInterp | kSymAux);
         }
     }
 }
@@ -1069,6 +1069,8 @@ void Linker::connect(uint32_t a, uint32_t b, bool patch) {
         if ((pr.es ? ver < 300 : ver >= 120 && ver < 420) && inv != ((f.flags & kSymInvariant) != 0))
             error("varying '", nm, "' has mismatched invariant qualifiers");
         if ((pr.syms[v].flags ^ f.flags) & kSymInterp) error("varying '", nm, "' has mismatched interpolation qualifiers");
+        if ((pr.syms[v].flags ^ f.flags) & kSymSample) error("varying '", nm, "' has mismatched sample qualifiers");
+        if (pr.syms[v].stream) error("varying '", nm, "' belongs to a vertex stream that is not rasterized");
         place(co, i, links[b][i], t);
         links[b][i].size = sized(co, f);
         links[a][v] = links[b][i];
@@ -1652,6 +1654,8 @@ bool Linker::run(const AttribBinding* binds, size_t nb, const AttribBinding* fra
     if (gs) {
         if (!gs->gs_has_in || !gs->gs_has_out || gs->gs_max_vertices == kNoSlot)
             error("geometry shader declares no ", !gs->gs_has_in ? "input primitive" : !gs->gs_has_out ? "output primitive" : "max_vertices");
+        if (gs->flags & kShBadStream) error("geometry shader emits to a vertex stream beyond GL_MAX_VERTEX_STREAMS");
+        if ((gs->flags & kShStreams) && gs->gs_out != GsPrim::kPoints) error("a geometry shader with several vertex streams must output points");
     }
     capture_symbols(cap);
     if (!ok) return false;

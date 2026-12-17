@@ -36,6 +36,8 @@ struct Val {
     bool tight = false; // std430 layout
     uint8_t step = 4;
     uint32_t unit = 0, moff = kNone;
+    // Element register bdyn.x of an array of bn uniform or storage blocks, buf or unit is that of the first
+    uint32_t bdyn = kNone, bn = 0;
     // kIoMem: index counts in Lower::iomap. Dynamic indices other than that of the vertex stay pending: register moff.x
     // is a multiple of dstep to add, within dlen slots from dfirst on
     uint32_t dfirst = 0, dlen = 0, dstep = 0;
@@ -397,6 +399,12 @@ struct Lower {
     Val buffer_length(const Val& v) {
         const Type U = mk(Base::kUint);
         if (v.mem != Val::kBufMem) return iimm(v.t.length());
+        if (v.bdyn != kNone) {
+            const Val r = tmp(mk(Base::kInt));
+            emit(Op::kMov, dst(r, 0, 1), src(iimm(0)));
+            each_block(v, [&](const Val& e) { emit(Op::kMov, dst(r, 0, 1), src(buffer_length(e))); });
+            return r;
+        }
         const Val size{.t = U, .file = File::kConst, .swz = swz_rep(static_cast<uint8_t>(v.unit & 3)), .index = sbuf_size + v.unit / 4};
         const Val n = alu(Op::kUDiv, U, alu(Op::kISub, U, size, uimm(v.boff, U)), uimm(std140_stride(sh, v.t, v.rowm, v.tight), U));
         return with_type(sel(alu(Op::kUGe, mk(Base::kBool), size, uimm(v.boff, U)), n, uimm(0, U)), mk(Base::kInt));
@@ -409,6 +417,12 @@ struct Lower {
         return kOps[op];
     }
     Val mem_atomic(uint32_t op, const Val& v, const Val& x, const Val& y) {
+        if (v.bdyn != kNone) {
+            const Val r = tmp(mk(x.t.base));
+            emit(Op::kMov, dst(r, 0, 1), src(iimm(0)));
+            each_block(v, [&](const Val& e) { emit(Op::kMov, dst(r, 0, 1), src(mem_atomic(op, e, x, y))); });
+            return r;
+        }
         const AtomOp ao = atom_op(op, x.t.base);
         const bool cas = ao == AtomOp::kCmpXchg;
         const Val r = tmp(mk(x.t.base));
@@ -565,8 +579,34 @@ struct Lower {
         return r;
     }
 
+    // Calls fn with the location in the block element the dynamic index of v names, the others are not accessed
+    template <class F>
+    void each_block(const Val& v, const F& fn) {
+        const Val idx{.t = mk(Base::kInt), .file = File::kTemp, .swz = swz_rep(0), .index = v.bdyn};
+        for (uint32_t k = 0; k < v.bn; ++k) {
+            Val e = v;
+            e.bdyn = kNone;
+            if (v.mem) e.unit += k;
+            else e.buf = static_cast<uint16_t>(e.buf + k);
+            emit(Op::kIf, {}, src(bcast(alu(Op::kIEq, mk(Base::kBool), idx, iimm(static_cast<int32_t>(k))), 4)));
+            fn(e);
+            emit(Op::kEndIf, {});
+        }
+    }
+    void block_index(Val& v, const Val& i) {
+        const Type e = v.t.elem(), I = mk(Base::kInt);
+        Val r = e.arr() ? alu(Op::kIMul, I, i, iimm(static_cast<int32_t>(e.count()))) : i;
+        if (v.bdyn == kNone) v.bn = v.t.count();
+        else r = alu(Op::kIAdd, I, r, Val{.t = I, .file = File::kTemp, .swz = swz_rep(0), .index = v.bdyn});
+        const Val o = tmp(I);
+        emit(Op::kMov, dst(o, 0, 1), src(r));
+        v.bdyn = o.index, v.t = e;
+    }
+
     // Copies all slots of src into the location dst (same type)
     void copy(const Val& d, const Val& s) {
+        if (s.bdyn != kNone) return copy(d, load(s));
+        if (d.bdyn != kNone) return each_block(d, [&](const Val& e) { copy(e, s); });
         if (d.mem == Val::kIoMem) return io_store(d, s);
         if (s.mem == Val::kIoMem) return copy(d, io_load(s));
         if (d.mem || s.mem) return mem_copy(d, s);
@@ -586,6 +626,10 @@ struct Lower {
 
     // Stores a scalar / vector / aggregate value through a location
     void store(const Val& d, Val s) {
+        if (d.bdyn != kNone) {
+            s = load(s);
+            return each_block(d, [&](const Val& e) { store(e, s); });
+        }
         if (!basic(d.t)) {
             copy(d, s);
             return;
@@ -624,6 +668,14 @@ struct Lower {
 
     // Reads a location as a value
     Val load(Val v) {
+        if (v.bdyn != kNone) {
+            const Val r = tmp(v.t);
+            Vec<SlotDesc> sl;
+            slot_list(sh, v.t, sl);
+            for (uint32_t k = 0; k < sl.size(); ++k) emit(Op::kMov, dst(r, k, mask_n(sl[k].n)), src(iimm(0)));
+            each_block(v, [&](const Val& e) { copy(r, load(e)); });
+            return r;
+        }
         if (v.mem == Val::kIoMem) return io_load(v);
         if (v.mem) {
             if (basic(v.t)) return mem_load(v);
@@ -855,6 +907,8 @@ struct Lower {
     }
 
     void static_index(Val& v, uint32_t k) {
+        if (v.bdyn != kNone && v.t.arr() && v.t.base == Base::kStruct && is_block(v.t)) return block_index(v, iimm(static_cast<int32_t>(k)));
+        if (v.bdyn != kNone && v.blk && v.t.matrix()) v = load(v);
         const Type t = v.t;
         if (v.reg_mem()) return mem_static_index(v, k);
         if (v.vtx) {
@@ -890,6 +944,8 @@ struct Lower {
         }
     }
     void dyn_index(Val& v, Val i) {
+        if ((v.blk || v.reg_mem()) && v.t.arr() && v.t.base == Base::kStruct && is_block(v.t)) return block_index(v, i);
+        if (v.bdyn != kNone && v.blk && v.t.matrix()) v = load(v);
         const Type t = v.t;
         if (v.reg_mem()) return mem_dyn_index(v, i);
         i = reg(i);
@@ -1051,6 +1107,11 @@ struct Lower {
     Val intrin(const Node& n);
     Val sample(In in, const Type& rt, const Val* a);
     Val sample_unit(In in, const Type& rt, const Val* a);
+    Val gather(In in, const Val* a);
+    Val interp_at(In in, uint32_t arg, const Type& rt, const Val& at);
+    Val msb(const Val& v, const Type& rt);
+    Val split(In in, const Val* a, const Val* d);
+    Val bit_op(In in, const Type& rt, const Val* a);
     bool native_offset(const Val& off, TexTarget tt, int8_t out[3]) const;
     Val offset_coord(const Val& sv, Val coord, uint8_t mode, const Val* extra, const Val& off);
     Val txs(const Val& sv, const Val& lod);
@@ -1347,6 +1408,163 @@ Val Lower::acos_(const Val& x) {
     return sel(ltz, f2(Op::kAdd, neg(r), fimm(kPi)), r);
 }
 
+// Results in two parts: the first or both are stored through d, the other is returned
+Val Lower::split(In in, const Val* a, const Val* d) {
+    const Type t = a[0].t, B = t.with(Base::kBool), U = t.with(Base::kUint);
+    auto u = [&](uint32_t x) { return uimm(x, mk(Base::kUint)); };
+    if (in == In::kModf) {
+        const Val w = f1(Op::kTrunc, a[0]), r = f2(Op::kAdd, a[0], neg(w));
+        store(d[0], w);
+        return r;
+    }
+    if (in == In::kFrexp) { // zeros, infinities and NaN stay themselves
+        auto expo = [&](const Val& v) { return alu(Op::kAnd, U, alu(Op::kUShr, U, with_type(v, U), u(23)), u(0xff)); };
+        const Val den = alu(Op::kIEq, B, expo(a[0]), u(0)), x = sel(den, f2(Op::kMul, a[0], fimm(0x1p25f)), a[0]), e = expo(x);
+        const Val special = alu(Op::kOr, B, alu(Op::kIEq, B, e, u(0)), alu(Op::kIEq, B, e, u(0xff)));
+        const Val m = alu(Op::kOr, U, alu(Op::kAnd, U, with_type(x, U), u(0x807fffff)), u(0x3f000000));
+        const Val zero = with_type(u(0), U), bias = sel(den, with_type(u(126 + 25), U), with_type(u(126), U));
+        store(d[0], with_type(sel(special, zero, alu(Op::kISub, U, e, bias)), t.with(Base::kInt)));
+        return sel(special, a[0], with_type(m, t));
+    }
+    if (in == In::kUaddCarry || in == In::kUsubBorrow) {
+        const bool add = in == In::kUaddCarry;
+        const Val r = alu(add ? Op::kIAdd : Op::kISub, t, a[0], a[1]);
+        store(d[0], with_type(alu(Op::kAnd, t, add ? alu(Op::kULt, B, r, a[0]) : alu(Op::kULt, B, a[0], a[1]), u(1)), t));
+        return r;
+    }
+    // High word of the product from 16-bit halves
+    auto lo = [&](const Val& v) { return alu(Op::kAnd, U, v, u(0xffff)); };
+    auto hi = [&](const Val& v) { return alu(Op::kUShr, U, v, u(16)); };
+    auto add = [&](const Val& x, const Val& y) { return alu(Op::kIAdd, U, x, y); };
+    auto mul = [&](const Val& x, const Val& y) { return alu(Op::kIMul, U, x, y); };
+    const Val al = lo(a[0]), ah = hi(a[0]), bl = lo(a[1]), bh = hi(a[1]), lh = mul(al, bh), hl = mul(ah, bl);
+    const Val mid = add(hi(mul(al, bl)), add(lo(lh), lo(hl)));
+    Val h = add(add(mul(ah, bh), hi(lh)), add(hi(hl), hi(mid)));
+    if (in == In::kImulExtended) {
+        const Val zero = with_type(iimm(0), t);
+        for (int k = 0; k < 2; ++k) h = alu(Op::kISub, U, h, sel(alu(Op::kILt, B, a[k], iimm(0)), a[1 - k], zero));
+    }
+    const Val low = alu(Op::kIMul, t, a[0], a[1]);
+    store(d[0], with_type(h, t));
+    store(d[1], low);
+    return {};
+}
+
+// Number of the highest set bit, -1 without one: the exponent of it as a float
+Val Lower::msb(const Val& v, const Type& rt) {
+    auto u = [&](uint32_t x) { return uimm(x, mk(Base::kUint)); };
+    const Type U = rt.with(Base::kUint);
+    Val x = v;
+    for (uint32_t s = 1; s <= 16; s *= 2) x = alu(Op::kOr, U, x, alu(Op::kUShr, U, x, u(s)));
+    const Val top = alu(Op::kXor, U, x, alu(Op::kUShr, U, x, u(1)));
+    const Val e = alu(Op::kISub, rt, alu(Op::kUShr, U, with_type(alu(Op::kU2F, rt.with(Base::kFloat), top), U), u(23)), iimm(127));
+    return sel(alu(Op::kIEq, rt.with(Base::kBool), v, iimm(0)), with_type(iimm(-1), rt), e);
+}
+
+Val Lower::bit_op(In in, const Type& rt, const Val* a) {
+    const Type S = mk(Base::kUint), B = mk(Base::kBool);
+    auto u = [&](uint32_t x) { return uimm(x, S); };
+    const Val v = plain(a[0]);
+    switch (in) {
+    case In::kBitCount: {
+        Val x = alu(Op::kISub, rt, v, alu(Op::kAnd, rt, alu(Op::kUShr, rt, v, u(1)), u(0x55555555)));
+        x = alu(Op::kIAdd, rt, alu(Op::kAnd, rt, x, u(0x33333333)), alu(Op::kAnd, rt, alu(Op::kUShr, rt, x, u(2)), u(0x33333333)));
+        x = alu(Op::kAnd, rt, alu(Op::kIAdd, rt, x, alu(Op::kUShr, rt, x, u(4))), u(0x0f0f0f0f));
+        return alu(Op::kUShr, rt, alu(Op::kIMul, rt, x, u(0x01010101)), u(24));
+    }
+    case In::kBitfieldReverse: {
+        constexpr uint32_t kMask[5] = {0x55555555u, 0x33333333u, 0x0f0f0f0fu, 0x00ff00ffu, 0x0000ffffu};
+        Val x = v;
+        for (uint32_t i = 0; i < 5; ++i)
+            x = alu(Op::kOr, rt, alu(Op::kAnd, rt, alu(Op::kUShr, rt, x, u(1u << i)), u(kMask[i])), alu(Op::kShl, rt, alu(Op::kAnd, rt, x, u(kMask[i])), u(1u << i)));
+        return x;
+    }
+    case In::kFindLsb: return msb(alu(Op::kAnd, rt, v, alu(Op::kINeg, rt, v)), rt);
+    case In::kFindMsb: return msb(v.t.base == Base::kInt ? alu(Op::kXor, rt, v, alu(Op::kIShr, rt, v, u(31))) : v, rt);
+    case In::kBitfieldInsert: {
+        const Val ones = alu(Op::kISub, S, alu(Op::kShl, S, u(1), a[3]), u(1)), all = sel(alu(Op::kIGe, B, a[3], iimm(32)), u(~0u), ones);
+        const Val mask = alu(Op::kShl, S, all, a[2]);
+        return alu(Op::kOr, rt, alu(Op::kAnd, rt, v, alu(Op::kNot, S, mask)), alu(Op::kAnd, rt, alu(Op::kShl, rt, a[1], a[2]), mask));
+    }
+    default: { // kBitfieldExtract: the field to the top, then down with sign or zeros
+        const Val up = alu(Op::kISub, S, alu(Op::kISub, S, u(32), a[1]), a[2]), down = alu(Op::kISub, S, u(32), a[2]);
+        const Val x = alu(rt.base == Base::kInt ? Op::kIShr : Op::kUShr, rt, alu(Op::kShl, rt, v, up), down);
+        return sel(alu(Op::kIEq, B, a[2], iimm(0)), with_type(iimm(0), rt), x);
+    }
+    }
+}
+
+// Input arg at another place of the pixel: the centroid, sample at.x or at.xy from the centre. Its components may be
+// spread over registers shared with other inputs
+Val Lower::interp_at(In in, uint32_t arg, const Type& rt, const Val& at) {
+    const Type I = mk(Base::kInt);
+    uint32_t slot = 0, step = 0, id = arg;
+    Val dyn;
+    auto scan = [&](auto& self, uint32_t n) -> Type {
+        const Node& x = sh.nodes[n];
+        if (x.kind == NK::kVar) return id = x.a, eff_type(x.a);
+        const Type t = self(self, x.a);
+        if (x.kind == NK::kField) {
+            for (uint32_t k = 0; k < x.b; ++k) slot += slots(sh, sh.members[sh.structs[t.strct].first + k].type);
+            return sh.members[sh.structs[t.strct].first + x.b].type;
+        }
+        const Type e = t.arr() ? t.elem() : t.col();
+        const uint32_t n1 = t.arr() ? slots(sh, e) : 1;
+        if (sh.nodes[x.b].kind == NK::kConst) return slot += sh.consts[sh.nodes[x.b].a] * n1, e;
+        const Val o = alu(Op::kIMul, I, load(expr(x.b)), iimm(static_cast<int32_t>(n1)));
+        dyn = step ? alu(Op::kIAdd, I, dyn, o) : o;
+        for (uint32_t g = n1; g;) { // the greatest common divisor
+            const uint32_t r = step % g;
+            step = g, g = r;
+        }
+        return e;
+    };
+    scan(scan, arg);
+    if (!ok) return {};
+    const Symbol& s = sh.syms[id];
+    const SymLink& l = links[id];
+    Vec<SlotDesc> sl;
+    slot_list(sh, eff_type(id), sl);
+    uint8_t sidx = 0;
+    const bool user = s.bi == Bi::kNone, dist = is_distance(s.bi);
+    const Sem sem = user || dist ? Sem::kGeneric : out_sem(s.bi, sidx);
+    const Interp ip = s.flags & kSymFlat ? Interp::kFlat : s.flags & kSymNoPersp ? Interp::kNoPerspective : Interp::kSmooth;
+    const Op op = in == In::kInterpCentroid ? Op::kInterpC : in == In::kInterpSample ? Op::kInterpS : Op::kInterpO;
+    Val where = at;
+    if (in == In::kInterpOffset && (sh.flags & kShUpperLeft)) { // the axes of kFragCoord, while y of the offset points up
+        const Val up = materialize(at);
+        emit(Op::kMov, dst(up, 0, 2), src(neg(at)));
+        where = up;
+    }
+    const Src place = where.file == File::kNone ? Src{} : src(where);
+    auto value = [&](uint32_t k) {
+        const Val r = tmp(rt);
+        if ((user || dist) && l.slot == kNone) return emit(Op::kMov, dst(r, 0, mask_n(rt.rows)), src(fimm(0.0f))), r;
+        for (uint8_t c = 0; c < rt.rows;) {
+            auto find = [&](uint8_t j) { // register * 4 + component
+                if (dist) return l.slot * 4 + k;
+                if (user && l.packed && !l.aligned) return l.slot + sl[k].comp + j;
+                return ((user ? l.slot : sidx) + k) * 4 + (user && l.aligned ? l.comp : 0u) + j;
+            };
+            const uint32_t from = find(c), reg = from / 4;
+            uint8_t m1 = 0, sw[4] = {};
+            for (; c < rt.rows && find(c) / 4 == reg; ++c) m1 |= static_cast<uint8_t>(1u << c), sw[c] = static_cast<uint8_t>(find(c) & 3);
+            uint8_t lanes = 0;
+            for (uint8_t j = 0; j < 4; ++j) lanes |= m1 >> j & 1 ? static_cast<uint8_t>(1u << sw[j]) : uint8_t{0};
+            const uint32_t i = m.input(sem, static_cast<uint8_t>(reg), ip, lanes);
+            m.inputs[i].mask |= lanes;
+            emit(op, dst(r, 0, m1), isrc(i, swz(sw[0], sw[1], sw[2], sw[3])), place);
+        }
+        return r;
+    };
+    if (!step) return value(slot);
+    const Val idx = reg(dyn);
+    Val r = value(slot % step);
+    for (uint32_t k = slot % step + step; k < sl.size(); k += step)
+        r = sel(alu(Op::kIEq, mk(Base::kBool), idx, iimm(static_cast<int32_t>(k) - static_cast<int32_t>(slot))), value(k), r);
+    return r;
+}
+
 // a: sampler, coordinates, then bias, lod or gradients, then the texel offset
 Val Lower::sample(In in, const Type& rt, const Val* a) {
     if (a[0].samp == kNone) {
@@ -1424,6 +1642,53 @@ bool Lower::native_offset(const Val& off, TexTarget tt, int8_t out[3]) const {
     return true;
 }
 
+// a: sampler, coordinates, shadow reference, offsets, component of a sampler without reference
+Val Lower::gather(In in, const Val* a) {
+    const Val& sv = a[0];
+    const Samp sk = sv.t.samp;
+    const SampShape ss = samp_shape(sk);
+    const TexTarget tt = samp_target(sk);
+    const uint8_t unit = static_cast<uint8_t>(sv.samp);
+    const Val c = plain(a[1]), ref = ss.shadow ? plain(a[2]) : Val{}, &off = a[2 + ss.shadow], &cv = a[(in == In::kTexGather ? 2 : 3) + ss.shadow];
+    if (ss.shadow) scalar_shadow |= 1u << unit; // the results of the comparison themselves
+    Val coord = c, s1 = iimm(cv.file == File::kNone || ss.shadow ? 0 : static_cast<int32_t>(sh.consts[cv.cv + swz_comp(cv.swz, 0)]));
+    if (sk == Samp::kCubeArrayShadow) {
+        s1 = tmp(mk(Base::kFloat, 2));
+        emit(Op::kMov, dst(s1, 0, 1), src(fimm(0.0f)));
+        emit(Op::kMov, dst(s1, 0, 2), src(bcast(ref, 4)));
+    } else if (ss.shadow) {
+        coord = tmp(mk(Base::kFloat, 4));
+        emit(Op::kMov, dst(coord, 0, mask_n(c.t.rows)), src(c));
+        emit(Op::kMov, dst(coord, 0, static_cast<uint8_t>(1u << c.t.rows)), src(bcast(ref, 4)));
+    }
+    const Val r = tmp(mk(sv.t.ret, 4));
+    const bool constant = off.file == File::kImm && off.cv != kNone;
+    if (in == In::kTexGatherOffset && !constant) { // in texels of the base level
+        Val o = convert(off, Base::kFloat);
+        if (!((1u << static_cast<uint32_t>(tt)) & (1u << static_cast<uint32_t>(TexTarget::kRect) | 1u << static_cast<uint32_t>(TexTarget::kShadowRect)))) {
+            Val size = txs(sv, iimm(0));
+            size.t = mk(Base::kInt, 2);
+            o = alu(Op::kDiv, o.t, o, convert(size, Base::kFloat));
+        }
+        const Val n = materialize(coord);
+        emit(Op::kAdd, dst(n, 0, 3), src(coord), src(o));
+        coord = n;
+    }
+    const uint32_t runs = in == In::kTexGatherOffsets ? 4 : 1;
+    for (uint32_t k = 0; k < runs; ++k) {
+        const Val t = runs > 1 ? tmp(r.t) : r;
+        Inst& i = emit(Op::kTg4, dst(t, 0, kMaskAll), src(coord), src(s1));
+        i.unit = unit, i.target = tt;
+        // Results of offsets beyond the limits are undefined
+        for (uint8_t d = 0; in != In::kTexGather && constant && d < 2; ++d) {
+            const int32_t v = static_cast<int32_t>(sh.consts[off.cv + (runs > 1 ? k * 2u + d : swz_comp(off.swz, d))]);
+            i.offset[d] = static_cast<int8_t>(v < kMinTexelOffset ? kMinTexelOffset : v > kMaxTexelOffset ? kMaxTexelOffset : v);
+        }
+        if (runs > 1) emit(Op::kMov, dst(r, 0, static_cast<uint8_t>(1u << k)), src(bcast(comp(t, 3), 4))); // texel i0, j0
+    }
+    return r;
+}
+
 Val Lower::sample_unit(In in, const Type& rt, const Val* a) {
     const Val& sv = a[0];
     const Samp sk = sv.t.samp;
@@ -1441,17 +1706,8 @@ Val Lower::sample_unit(In in, const Type& rt, const Val* a) {
         i.unit = unit, i.target = tt;
         return with_type(q, rt);
     }
+    if (is_gather(in)) return with_type(gather(in, a), rt);
     Val r = tmp(mk(sv.t.ret, 4));
-    if (in == In::kTexGather || in == In::kTexGatherOffset) {
-        Inst& i = emit(Op::kTg4, dst(r, 0, kMaskAll), src(plain(a[1])), src(iimm(0)));
-        i.unit = unit, i.target = tt;
-        // Results of offsets beyond the limits are undefined
-        for (uint8_t c = 0; in == In::kTexGatherOffset && c < ss.dims; ++c) {
-            const int32_t v = static_cast<int32_t>(sh.consts[a[2].cv + swz_comp(a[2].swz, c)]);
-            i.offset[c] = static_cast<int8_t>(v < kMinTexelOffset ? kMinTexelOffset : v > kMaxTexelOffset ? kMaxTexelOffset : v);
-        }
-        return with_type(r, rt);
-    }
     if (in == In::kTexelFetch || in == In::kTexelFetchOffset) {
         Val c = a[1];
         int8_t fo[3] = {0, 0, 0};
@@ -1540,16 +1796,18 @@ Val Lower::intrin(const Node& n) {
         const Val d = ref(list_at(sh, n, 0)), x = load(expr(list_at(sh, n, 1))), y = n.c > 2 ? load(expr(list_at(sh, n, 2))) : Val{};
         return mem_atomic(static_cast<uint32_t>(in) - static_cast<uint32_t>(In::kAtomicAdd), d, x, y);
     }
-    if (in == In::kEmitVertex || in == In::kEndPrimitive) {
-        if (in == In::kEmitVertex) epilogue();
-        emit(in == In::kEmitVertex ? Op::kEmit : Op::kEndPrim, {});
+    if (is_emit(in)) {
+        const bool vertex = in == In::kEmitVertex || in == In::kEmitStreamVertex;
+        const uint32_t stream = n.c ? sh.consts[sh.nodes[list_at(sh, n, 0)].a] : 0;
+        if (vertex) epilogue();
+        emit(vertex ? Op::kEmit : Op::kEndPrim, {}).unit = static_cast<uint8_t>(stream);
         return {};
     }
-    if (in == In::kModf) {
-        const Val x = load(expr(list_at(sh, n, 0))), d = ref(list_at(sh, n, 1));
-        const Val w = f1(Op::kTrunc, x), r = f2(Op::kAdd, x, neg(w));
-        store(d, w);
-        return r;
+    if (is_interpolate(in)) return interp_at(in, list_at(sh, n, 0), rt, n.c > 1 ? plain(load(expr(list_at(sh, n, 1)))) : Val{});
+    if (const uint32_t first = out_args(in); first != kNone) {
+        Val d[2];
+        for (uint32_t i = 0; i < n.c; ++i) (i < first ? a[i] : d[i - first]) = i < first ? plain(load(expr(list_at(sh, n, i)))) : ref(list_at(sh, n, i));
+        return split(in, a, d);
     }
     for (uint32_t i = 0; i < n.c && i < 5; ++i) a[i] = opaque && i == 0 ? ref(list_at(sh, n, i)) : load(expr(list_at(sh, n, i)));
     if (is_counter(in)) return counter(in, a);
@@ -1746,6 +2004,18 @@ Val Lower::intrin(const Node& n) {
             }
         return r;
     }
+    case In::kFma: return alu(Op::kMad, rt, a[0], a[1], a[2]);
+    case In::kLdexp: { // in two steps, as 2^e alone may not be a normal number
+        const Type ti = rt.with(Base::kInt);
+        const Val half = alu(Op::kIShr, ti, a[1], iimm(1)), rest = alu(Op::kISub, ti, a[1], half);
+        auto scale = [&](const Val& e) {
+            const Val k = alu(Op::kIMin, ti, alu(Op::kIMax, ti, e, iimm(-126)), iimm(127));
+            return with_type(alu(Op::kShl, ti, alu(Op::kIAdd, ti, k, iimm(127)), iimm(23)), rt);
+        };
+        return f2(Op::kMul, f2(Op::kMul, a[0], scale(half)), scale(rest));
+    }
+    case In::kBitfieldExtract: case In::kBitfieldInsert: case In::kBitfieldReverse: case In::kBitCount: case In::kFindLsb: case In::kFindMsb:
+        return bit_op(in, rt, a);
     case In::kPackUnorm2x16: return pack_norm(a[0], 2, 16, false);
     case In::kPackSnorm2x16: return pack_norm(a[0], 2, 16, true);
     case In::kPackUnorm4x8: return pack_norm(a[0], 4, 8, false);
@@ -2373,6 +2643,7 @@ void Lower::prologue() {
             } else {
                 idx = m.input(sem, static_cast<uint8_t>(base + k), ip, lanes(k));
                 if (s.flags & kSymCentroid) m.inputs[idx].centroid = true;
+                if (s.flags & kSymSample) m.inputs[idx].sample = true;
             }
             if (!k) first = idx;
             else if (idx != first + k) fail("internal error: varying slots not contiguous");
@@ -2411,7 +2682,7 @@ void Lower::packed_io(uint32_t sym, const Val& v, bool out) {
             const uint8_t slot = static_cast<uint8_t>(at / 4), bit = static_cast<uint8_t>(1u << (at & 3));
             const uint32_t idx = out ? m.output(sem, slot, bit) : m.input(sem, slot, ip, bit);
             Io& io = out ? m.outputs[idx] : m.inputs[idx];
-            io.mask |= bit, io.centroid = !out && (f & kSymCentroid);
+            io.mask |= bit, io.centroid = !out && (f & kSymCentroid), io.sample = !out && sh.stage == Stage::kFragment && (f & kSymSample);
             Src s = out ? src(v, k) : Src{};
             if (out) s.swizzle = swz_rep(swz_comp(s.swizzle, c));
             else s.file = File::kInput, s.index = idx, s.swizzle = swz_rep(static_cast<uint8_t>(at & 3));
@@ -2559,6 +2830,7 @@ bool Lower::run(const LowerIn& in) {
     for (uint32_t k = 0; k < 3 && sh.stage == Stage::kCompute; ++k) m.local_size[k] = sh.local_size[k];
     need = in.need, clip_out = !in.need;
     m.gs_in = sh.gs_in, m.gs_out = sh.gs_out, m.gs_max_vertices = static_cast<uint16_t>(sh.gs_max_vertices == kNoSlot ? 0 : sh.gs_max_vertices);
+    m.gs_invocations = static_cast<uint8_t>(sh.gs_invocations == kNoSlot ? 1 : sh.gs_invocations);
     m.patch_vertices = static_cast<uint8_t>(sh.patch_vertices == kNoSlot ? 0 : sh.patch_vertices);
     m.domain = sh.domain, m.spacing = sh.spacing, m.ccw = sh.ccw, m.point_mode = sh.point_mode;
     m.stage = sh.stage;
@@ -2653,7 +2925,7 @@ struct UseWalk {
             [[fallthrough]];
         case NK::kCtor:
             for (uint32_t i = 0; i < n.c; ++i)
-                expr(list_at(sh, n, i), n.kind == NK::kIntrin && ((i == 1 && static_cast<In>(n.op) == In::kModf) || (!i && is_mem_atomic(static_cast<In>(n.op)))));
+                expr(list_at(sh, n, i), n.kind == NK::kIntrin && (i >= out_args(static_cast<In>(n.op)) || (!i && is_mem_atomic(static_cast<In>(n.op)))));
             return;
         default: expr(n.a, false), expr(n.b, false), expr(n.c, false); return;
         }
@@ -2706,7 +2978,7 @@ Sem out_sem(Bi bi, uint8_t& idx) {
     case Bi::kFragDepth: return Sem::kDepth;
     case Bi::kSampleId: return Sem::kSampleId;
     case Bi::kSamplePos: return Sem::kSamplePos;
-    case Bi::kSampleMask: return Sem::kSampleMask;
+    case Bi::kSampleMask: case Bi::kSampleMaskIn: return Sem::kSampleMask;
     case Bi::kNumGroups: return Sem::kNumGroups;
     case Bi::kGroupId: return Sem::kGroupId;
     case Bi::kLocalId: return Sem::kLocalId;
@@ -2758,8 +3030,7 @@ bool pure_expr(const Shader& sh, uint32_t id) {
     case NK::kIndex: return pure(n.a) && pure(n.b);
     case NK::kField: case NK::kSwizzle: return pure(n.a);
     case NK::kIntrin: case NK::kCtor:
-        if (n.kind == NK::kIntrin && (static_cast<In>(n.op) == In::kModf || static_cast<In>(n.op) == In::kEmitVertex ||
-                                      static_cast<In>(n.op) == In::kEndPrimitive || has_effects(static_cast<In>(n.op))))
+        if (n.kind == NK::kIntrin && (out_args(static_cast<In>(n.op)) != kNone || is_emit(static_cast<In>(n.op)) || has_effects(static_cast<In>(n.op))))
             return false;
         for (uint32_t i = 0; i < n.c; ++i)
             if (!pure(list_at(sh, n, i))) return false;

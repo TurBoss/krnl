@@ -83,6 +83,7 @@ constexpr ExtKw kExtKws[] = {
     {"coherent", T::kCoherent, {kExtSsbo, kExtImages}}, {"volatile", T::kVolatile, {kExtSsbo, kExtImages}},
     {"restrict", T::kRestrict, {kExtSsbo, kExtImages}}, {"readonly", T::kReadOnly, {kExtSsbo, kExtImages}},
     {"writeonly", T::kWriteOnly, {kExtSsbo, kExtImages}}, {"patch", T::kPatch, {kExtTess, kExtTess}},
+    {"sample", T::kSample, {kExtGpuShader5, kExtGpuShader5}}, {"precise", T::kPrecise, {kExtGpuShader5, kExtGpuShader5}},
 };
 constexpr uint32_t kNumExtKws = sizeof(kExtKws) / sizeof(kExtKws[0]);
 constexpr const char* kExtNames[] = {"GL_ARB_texture_rectangle", "GL_OES_standard_derivatives", "GL_ARB_draw_buffers",
@@ -98,7 +99,7 @@ constexpr const char* kExtNames[] = {"GL_ARB_texture_rectangle", "GL_OES_standar
                                      "GL_AMD_vertex_shader_viewport_index", "GL_ARB_cull_distance",
                                      "GL_ARB_shader_storage_buffer_object", "GL_ARB_shader_atomic_counters", "GL_ARB_shader_atomic_counter_ops",
                                      "GL_ARB_shader_image_load_store", "GL_ARB_shader_image_size", "GL_ARB_compute_shader",
-                                     "GL_ARB_tessellation_shader"};
+                                     "GL_ARB_tessellation_shader", "GL_ARB_gpu_shader5"};
 static_assert(sizeof(kExtNames) / sizeof(kExtNames[0]) == kNumExt);
 
 struct Lexer {
@@ -984,7 +985,7 @@ bool Pp::in_version(uint32_t id) const {
         uint32_t ext;
     } kPart[] = {
         {140, kExtUbo}, {140, kExtTexRect}, {140, kExtInstanced}, {150, kExtFragCoord}, {150, kExtTexMs}, {330, kExtExplicitAttribLoc},
-        {330, kExtBitEnc}, {400, kExtTess}, {400, kExtTexGather}, {400, kExtTexLodq}, {400, kExtCubeArray}, {400, kExtSampleShading},
+        {330, kExtBitEnc}, {400, kExtGpuShader5}, {400, kExtTess}, {400, kExtTexGather}, {400, kExtTexLodq}, {400, kExtCubeArray}, {400, kExtSampleShading},
         {410, kExtSeparate}, {410, kExtViewport}, {420, kExt420Pack}, {420, kExtConsDepth}, {420, kExtPacking}, {420, kExtCounters},
         {420, kExtImages}, {430, kExtAoA}, {430, kExtUniformLoc}, {430, kExtTexLevels}, {430, kExtSsbo}, {430, kExtImageSize},
         {430, kExtCompute}, {430, kExtFragLayer},
@@ -1023,6 +1024,7 @@ bool Pp::unsupported(uint32_t id) const {
     case kExtImages: case kExtImageSize: return !o.images;
     case kExtCompute: return !o.compute;
     case kExtTess: return !o.tessellation;
+    case kExtGpuShader5: return !o.gpu_shader5;
     default: return false;
     }
 }
