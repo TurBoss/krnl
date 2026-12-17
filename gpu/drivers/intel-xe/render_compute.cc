@@ -96,11 +96,13 @@ bool emit_compute(Device& d, Batch& b, const ComputeSetup& s) {
     put_cmd(b, load);
 
     if (s.indirect) indirect_counts<MI_MATH, MI_MATH_ALU_INSTRUCTION, MI_LOAD_REGISTER_REG, MI_PREDICATE>(b, s.indirect, load_mem, lri);
+    if (s.count) store_counter(b, kCountDispatched, s.count); // after the stall above
     put_cmd(b, compute_walker<GPGPU_WALKER>(s, t));
     put_cmd(b, MEDIA_STATE_FLUSH{});
 
     // write caches flushed and read caches invalidated before the next pipeline is selected
     flush_writes(b, scratch);
+    if (s.count) store_counter(b, kCountDispatched, s.count + 8);
     PIPE_CONTROL inv;
     inv.TextureCacheInvalidationEnable = inv.ConstantCacheInvalidationEnable = inv.StateCacheInvalidationEnable = true;
     inv.InstructionCacheInvalidateEnable = true, inv.CommandStreamerStallEnable = true;

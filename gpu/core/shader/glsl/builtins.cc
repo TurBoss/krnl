@@ -21,6 +21,7 @@ enum P : uint8_t {
     pMR, pMC,        // vecR / vecC (outerProduct)
     pMS,             // square matCxC
     pA,              // atomic_uint
+    pD, pU2,         // double, uvec2
 };
 
 constexpr uint8_t fFrag = 1, fVert = 2, fDesk = 4, f120 = 8, fDeriv = 16, fArr = 32, f130 = 64,
@@ -38,7 +39,8 @@ constexpr uint32_t fG4 = 1u << 23,     // GLSL 1.30 or GL_EXT_gpu_shader4
                    fDerCtl = 1u << 25, fTexSmp = 1u << 26, fVote = 1u << 27, // GL_ARB_derivative_control, _shader_texture_image_samples, _shader_group_vote
                    f460 = 1u << 28,    // names without the suffix of their extension
                    f310 = 1u << 29,    // also in GLSL ES 3.10
-                   fSel = 1u << 30;    // GLSL ES 3.10, GLSL 4.50 or GL_ARB_ES3_1_compatibility
+                   fSel = 1u << 30,    // GLSL ES 3.10, GLSL 4.50 or GL_ARB_ES3_1_compatibility
+                   fDbl = 1u << 31;    // also with doubles in place of floats (GL_ARB_gpu_shader_fp64)
 
 struct Fn {
     const char* name;
@@ -88,9 +90,9 @@ constexpr Fn kFns[] = {
     {"EndPrimitive", In::kEndPrimitive, pVoid, 0, {}, fGeom},
     {"EmitStreamVertex", In::kEmitStreamVertex, pVoid, 1, {pI}, fGeom | fGs5},
     {"EndStreamPrimitive", In::kEndStreamPrimitive, pVoid, 1, {pI}, fGeom | fGs5},
-    {"fma", In::kFma, pG, 3, {pG, pG, pG}, fGs5},
-    {"frexp", In::kFrexp, pG, 2, {pG, pGIO}, fGs5 | f310},
-    {"ldexp", In::kLdexp, pG, 2, {pG, pGI}, fGs5 | f310},
+    {"fma", In::kFma, pG, 3, {pG, pG, pG}, fGs5 | fDbl},
+    {"frexp", In::kFrexp, pG, 2, {pG, pGIO}, fGs5 | f310 | fDbl},
+    {"ldexp", In::kLdexp, pG, 2, {pG, pGI}, fGs5 | f310 | fDbl},
     {"bitfieldExtract", In::kBitfieldExtract, pGI, 3, {pGI, pI, pI}, fGs5 | f310},
     {"bitfieldExtract", In::kBitfieldExtract, pGU, 3, {pGU, pI, pI}, fGs5 | f310},
     {"bitfieldInsert", In::kBitfieldInsert, pGI, 4, {pGI, pGI, pI, pI}, fGs5 | f310},
@@ -124,15 +126,15 @@ constexpr Fn kFns[] = {
     {"log", In::kLog, pG, 1, {pG}, 0},
     {"exp2", In::kExp2, pG, 1, {pG}, 0},
     {"log2", In::kLog2, pG, 1, {pG}, 0},
-    {"sqrt", In::kSqrt, pG, 1, {pG}, 0},
-    {"inversesqrt", In::kInvSqrt, pG, 1, {pG}, 0},
-    {"abs", In::kAbs, pG, 1, {pG}, 0},
-    {"sign", In::kSign, pG, 1, {pG}, 0},
-    {"floor", In::kFloor, pG, 1, {pG}, 0},
-    {"ceil", In::kCeil, pG, 1, {pG}, 0},
-    {"fract", In::kFract, pG, 1, {pG}, 0},
-    {"mod", In::kMod, pG, 2, {pG, pG}, 0},
-    {"mod", In::kMod, pG, 2, {pG, pF}, 0},
+    {"sqrt", In::kSqrt, pG, 1, {pG}, fDbl},
+    {"inversesqrt", In::kInvSqrt, pG, 1, {pG}, fDbl},
+    {"abs", In::kAbs, pG, 1, {pG}, fDbl},
+    {"sign", In::kSign, pG, 1, {pG}, fDbl},
+    {"floor", In::kFloor, pG, 1, {pG}, fDbl},
+    {"ceil", In::kCeil, pG, 1, {pG}, fDbl},
+    {"fract", In::kFract, pG, 1, {pG}, fDbl},
+    {"mod", In::kMod, pG, 2, {pG, pG}, fDbl},
+    {"mod", In::kMod, pG, 2, {pG, pF}, fDbl},
     // Integer abs/sign/min/max/clamp are GLSL 1.30 but offered in every version, as other implementations do.
     {"abs", In::kAbs, pGI, 1, {pGI}, 0},
     {"sign", In::kSign, pGI, 1, {pGI}, 0},
@@ -148,15 +150,15 @@ constexpr Fn kFns[] = {
     {"max", In::kMax, pGU, 2, {pGU, pU}, f130 | fG4},
     {"clamp", In::kClamp, pGU, 3, {pGU, pGU, pGU}, f130 | fG4},
     {"clamp", In::kClamp, pGU, 3, {pGU, pU, pU}, f130 | fG4},
-    {"min", In::kMin, pG, 2, {pG, pG}, 0},
-    {"min", In::kMin, pG, 2, {pG, pF}, 0},
-    {"max", In::kMax, pG, 2, {pG, pG}, 0},
-    {"max", In::kMax, pG, 2, {pG, pF}, 0},
-    {"clamp", In::kClamp, pG, 3, {pG, pG, pG}, 0},
-    {"clamp", In::kClamp, pG, 3, {pG, pF, pF}, 0},
-    {"mix", In::kMix, pG, 3, {pG, pG, pG}, 0},
-    {"mix", In::kMix, pG, 3, {pG, pG, pF}, 0},
-    {"mix", In::kMixSel, pG, 3, {pG, pG, pGB}, f130},
+    {"min", In::kMin, pG, 2, {pG, pG}, fDbl},
+    {"min", In::kMin, pG, 2, {pG, pF}, fDbl},
+    {"max", In::kMax, pG, 2, {pG, pG}, fDbl},
+    {"max", In::kMax, pG, 2, {pG, pF}, fDbl},
+    {"clamp", In::kClamp, pG, 3, {pG, pG, pG}, fDbl},
+    {"clamp", In::kClamp, pG, 3, {pG, pF, pF}, fDbl},
+    {"mix", In::kMix, pG, 3, {pG, pG, pG}, fDbl},
+    {"mix", In::kMix, pG, 3, {pG, pG, pF}, fDbl},
+    {"mix", In::kMixSel, pG, 3, {pG, pG, pGB}, f130 | fDbl},
     {"mix", In::kMixSel, pGI, 3, {pGI, pGI, pGB}, fSel},
     {"mix", In::kMixSel, pGU, 3, {pGU, pGU, pGB}, fSel},
     {"mix", In::kMixSel, pGB, 3, {pGB, pGB, pGB}, fSel},
@@ -166,35 +168,35 @@ constexpr Fn kFns[] = {
     {"asinh", In::kAsinh, pG, 1, {pG}, f130},
     {"acosh", In::kAcosh, pG, 1, {pG}, f130},
     {"atanh", In::kAtanh, pG, 1, {pG}, f130},
-    {"trunc", In::kTrunc, pG, 1, {pG}, f130},
-    {"round", In::kRound, pG, 1, {pG}, f130 | fG4},
+    {"trunc", In::kTrunc, pG, 1, {pG}, f130 | fDbl},
+    {"round", In::kRound, pG, 1, {pG}, f130 | fG4 | fDbl},
     {"truncate", In::kTrunc, pG, 1, {pG}, fG4Only},
-    {"roundEven", In::kRound, pG, 1, {pG}, f130},
-    {"isnan", In::kIsnan, pGB, 1, {pG}, f130},
-    {"isinf", In::kIsinf, pGB, 1, {pG}, f130},
+    {"roundEven", In::kRound, pG, 1, {pG}, f130 | fDbl},
+    {"isnan", In::kIsnan, pGB, 1, {pG}, f130 | fDbl},
+    {"isinf", In::kIsinf, pGB, 1, {pG}, f130 | fDbl},
     {"floatBitsToInt", In::kBitcast, pGI, 1, {pG}, fDesk | fBits},
     {"floatBitsToUint", In::kBitcast, pGU, 1, {pG}, fDesk | fBits},
     {"intBitsToFloat", In::kBitcast, pG, 1, {pGI}, fDesk | fBits},
     {"uintBitsToFloat", In::kBitcast, pG, 1, {pGU}, fDesk | fBits},
-    {"modf", In::kModf, pG, 2, {pG, pGO}, f130},
-    {"step", In::kStep, pG, 2, {pG, pG}, 0},
-    {"step", In::kStep, pG, 2, {pF, pG}, 0},
-    {"smoothstep", In::kSmoothstep, pG, 3, {pG, pG, pG}, 0},
-    {"smoothstep", In::kSmoothstep, pG, 3, {pF, pF, pG}, 0},
-    {"length", In::kLength, pF, 1, {pG}, 0},
-    {"distance", In::kDistance, pF, 2, {pG, pG}, 0},
-    {"dot", In::kDot, pF, 2, {pG, pG}, 0},
-    {"cross", In::kCross, pV3, 2, {pV3, pV3}, 0},
-    {"normalize", In::kNormalize, pG, 1, {pG}, 0},
+    {"modf", In::kModf, pG, 2, {pG, pGO}, f130 | fDbl},
+    {"step", In::kStep, pG, 2, {pG, pG}, fDbl},
+    {"step", In::kStep, pG, 2, {pF, pG}, fDbl},
+    {"smoothstep", In::kSmoothstep, pG, 3, {pG, pG, pG}, fDbl},
+    {"smoothstep", In::kSmoothstep, pG, 3, {pF, pF, pG}, fDbl},
+    {"length", In::kLength, pF, 1, {pG}, fDbl},
+    {"distance", In::kDistance, pF, 2, {pG, pG}, fDbl},
+    {"dot", In::kDot, pF, 2, {pG, pG}, fDbl},
+    {"cross", In::kCross, pV3, 2, {pV3, pV3}, fDbl},
+    {"normalize", In::kNormalize, pG, 1, {pG}, fDbl},
     {"ftransform", In::kFtransform, pV4, 0, {}, fVert | fDesk},
-    {"faceforward", In::kFaceforward, pG, 3, {pG, pG, pG}, 0},
-    {"reflect", In::kReflect, pG, 2, {pG, pG}, 0},
-    {"refract", In::kRefract, pG, 3, {pG, pG, pF}, 0},
-    {"matrixCompMult", In::kMatrixCompMult, pM, 2, {pM, pM}, 0},
-    {"outerProduct", In::kOuterProduct, pM, 2, {pMR, pMC}, fDesk | f120},
-    {"transpose", In::kTranspose, pMT, 1, {pM}, fDesk | f120},
-    {"determinant", In::kDeterminant, pF, 1, {pMS}, fDesk | f150},
-    {"inverse", In::kInverse, pMS, 1, {pMS}, fDesk | f140},
+    {"faceforward", In::kFaceforward, pG, 3, {pG, pG, pG}, fDbl},
+    {"reflect", In::kReflect, pG, 2, {pG, pG}, fDbl},
+    {"refract", In::kRefract, pG, 3, {pG, pG, pF}, fDbl},
+    {"matrixCompMult", In::kMatrixCompMult, pM, 2, {pM, pM}, fDbl},
+    {"outerProduct", In::kOuterProduct, pM, 2, {pMR, pMC}, fDesk | f120 | fDbl},
+    {"transpose", In::kTranspose, pMT, 1, {pM}, fDesk | f120 | fDbl},
+    {"determinant", In::kDeterminant, pF, 1, {pMS}, fDesk | f150 | fDbl},
+    {"inverse", In::kInverse, pMS, 1, {pMS}, fDesk | f140 | fDbl},
     {"packUnorm2x16", In::kPackUnorm2x16, pU, 1, {pV2}, fDesk | fPack | fGs5},
     {"packSnorm2x16", In::kPackSnorm2x16, pU, 1, {pV2}, fDesk | fPack},
     {"packUnorm4x8", In::kPackUnorm4x8, pU, 1, {pV4}, fDesk | fPack | fGs5 | f310},
@@ -205,18 +207,20 @@ constexpr Fn kFns[] = {
     {"unpackSnorm4x8", In::kUnpackSnorm4x8, pV4, 1, {pU}, fDesk | fPack | fGs5 | f310},
     {"packHalf2x16", In::kPackHalf2x16, pU, 1, {pV2}, fDesk | fPack},
     {"unpackHalf2x16", In::kUnpackHalf2x16, pV2, 1, {pU}, fDesk | fPack},
-    {"lessThan", In::kLessThan, pBN, 2, {pVN, pVN}, 0},
+    {"packDouble2x32", In::kPackDouble2x32, pD, 1, {pU2}, fDesk | fDbl},
+    {"unpackDouble2x32", In::kUnpackDouble2x32, pU2, 1, {pD}, fDesk | fDbl},
+    {"lessThan", In::kLessThan, pBN, 2, {pVN, pVN}, fDbl},
     {"lessThan", In::kLessThan, pBN, 2, {pIN, pIN}, 0},
-    {"lessThanEqual", In::kLessThanEqual, pBN, 2, {pVN, pVN}, 0},
+    {"lessThanEqual", In::kLessThanEqual, pBN, 2, {pVN, pVN}, fDbl},
     {"lessThanEqual", In::kLessThanEqual, pBN, 2, {pIN, pIN}, 0},
-    {"greaterThan", In::kGreaterThan, pBN, 2, {pVN, pVN}, 0},
+    {"greaterThan", In::kGreaterThan, pBN, 2, {pVN, pVN}, fDbl},
     {"greaterThan", In::kGreaterThan, pBN, 2, {pIN, pIN}, 0},
-    {"greaterThanEqual", In::kGreaterThanEqual, pBN, 2, {pVN, pVN}, 0},
+    {"greaterThanEqual", In::kGreaterThanEqual, pBN, 2, {pVN, pVN}, fDbl},
     {"greaterThanEqual", In::kGreaterThanEqual, pBN, 2, {pIN, pIN}, 0},
-    {"equal", In::kEqual, pBN, 2, {pVN, pVN}, 0},
+    {"equal", In::kEqual, pBN, 2, {pVN, pVN}, fDbl},
     {"equal", In::kEqual, pBN, 2, {pIN, pIN}, 0},
     {"equal", In::kEqual, pBN, 2, {pBN, pBN}, 0},
-    {"notEqual", In::kNotEqual, pBN, 2, {pVN, pVN}, 0},
+    {"notEqual", In::kNotEqual, pBN, 2, {pVN, pVN}, fDbl},
     {"notEqual", In::kNotEqual, pBN, 2, {pIN, pIN}, 0},
     {"notEqual", In::kNotEqual, pBN, 2, {pBN, pBN}, 0},
     {"any", In::kAny, pB, 1, {pBN}, 0},
@@ -464,6 +468,8 @@ Type concrete(P p, uint8_t n, uint8_t c, uint8_t r) {
     case pMC: return mk(Base::kFloat, c);
     case pMS: return c == r ? mk(Base::kFloat, r, c) : mk(Base::kVoid);
     case pA: return mk(Base::kAtomic);
+    case pD: return mk(Base::kDouble);
+    case pU2: return mk(Base::kUint, 2);
     }
     return mk(Base::kVoid);
 }
@@ -786,12 +792,40 @@ int resolve_builtin(const Shader& sh, const char* name, const Type* args, uint32
     if (const int r = resolve_image(sh, name, args, n, exts, out, msg)) return r;
     bool named = false, many = false;
     const char* why = nullptr;
-    const bool i2u = exts[kExtGpuShader5];
+    const bool i2u = exts[kExtGpuShader5], fp64 = exts[kExtFp64];
     Vec<BuiltinMatch> found;
+    // Adds f with the sizes nn, c and r, in_double: with doubles in place of floats
+    auto add = [&](const Fn& f, uint8_t nn, uint8_t c, uint8_t r, bool in_double, bool convert) {
+        auto form = [&](P p) {
+            const Type t = concrete(p, nn, c, r);
+            return in_double && t.base == Base::kFloat ? t.with(Base::kDouble) : t;
+        };
+        BuiltinMatch b;
+        b.in = f.in, b.ret = form(f.ret), b.n = f.np, b.conv_mask = 0;
+        for (uint8_t i = 0; i < f.np; ++i) {
+            const Type pt = b.params[i] = form(f.p[i]);
+            if (pt == args[i]) continue;
+            if (!convert || is_out(f.p[i]) || !conv_ok(args[i], pt, i2u)) return;
+            b.conv_mask |= static_cast<uint8_t>(1u << i);
+        }
+        // The same concrete signature may come from two patterns, e.g. mod(g, f) with N = 1
+        for (const BuiltinMatch& o : found) {
+            bool same = o.in == b.in;
+            for (uint8_t i = 0; i < f.np && same; ++i) same = o.params[i] == b.params[i];
+            if (same) return;
+        }
+        const bool fixed = f.in == In::kFtransform && !sh.es && !sh.compat();
+        const bool vonly = f.in == In::kFtransform && sh.stage != Stage::kVertex;
+        const uint32_t flags = in_double ? f.flags & ~fGs5 : f.flags;
+        if (const char* u = vonly ? "is only available in vertex shaders" : fixed ? "requires a compatibility context in GLSL 1.40" : unavailable(sh, flags, exts)) why = u;
+        else found.push(b);
+    };
     for (int pass = 0; pass < (allow_conv ? 2 : 1) && found.empty(); ++pass) {
         for (const Fn& f : kFns) {
             if (!str_eq(f.name, name)) continue;
             named = true;
+            const bool only = f.in == In::kPackDouble2x32 || f.in == In::kUnpackDouble2x32; // have no form with floats
+            if (only && !fp64) why = "requires '#extension GL_ARB_gpu_shader_fp64'";
             if (f.np != n) continue;
             // genType patterns include the scalar (N = 1), vecN patterns start at 2
             auto gen = [](P p) { return p == pG || p == pGI || p == pGU || p == pGB; };
@@ -800,36 +834,20 @@ int resolve_builtin(const Shader& sh, const char* name, const Type* args, uint32
             for (uint8_t nn = gn ? (g1 ? 1 : 2) : 1; nn <= (gn ? 4 : 1); ++nn)
                 for (uint8_t c = gm ? 2 : 1; c <= (gm ? 4 : 1); ++c)
                     for (uint8_t r = gm ? 2 : 1; r <= (gm ? 4 : 1); ++r) {
-                        BuiltinMatch b;
-                        b.in = f.in, b.ret = concrete(f.ret, nn, c, r), b.n = f.np, b.conv_mask = 0;
-                        bool ok = true;
-                        for (uint8_t i = 0; i < f.np && ok; ++i) {
-                            const Type pt = b.params[i] = concrete(f.p[i], nn, c, r);
-                            if (pt == args[i]) continue;
-                            if (pass && !is_out(f.p[i]) && conv_ok(args[i], pt, i2u)) b.conv_mask |= static_cast<uint8_t>(1u << i);
-                            else ok = false;
-                        }
-                        // The same concrete signature may come from two patterns, e.g. mod(g, f) with N = 1
-                        for (const BuiltinMatch& o : found) {
-                            bool same = o.in == b.in;
-                            for (uint8_t i = 0; i < f.np && same; ++i) same = o.params[i] == b.params[i];
-                            ok &= !same;
-                        }
-                        if (!ok) continue;
-                        const bool fixed = f.in == In::kFtransform && !sh.es && !sh.compat();
-                        const bool vonly = f.in == In::kFtransform && sh.stage != Stage::kVertex;
-                        if (const char* u = vonly ? "is only available in vertex shaders" : fixed ? "requires a compatibility context in GLSL 1.40" : unavailable(sh, f.flags, exts)) {
-                            why = u;
-                            continue;
-                        }
-                        if (!found.push(b)) return -1;
+                        if (!only) add(f, nn, c, r, false, pass);
+                        if (fp64 && (f.flags & fDbl)) add(f, nn, c, r, true, pass);
                     }
         }
     }
-    // GLSL 4.00: the one that converts fewer arguments than, and none besides those of, every other one
+    // GLSL 4.00 section 6.1: the one that is better than every other for an argument and worse for none
     for (const BuiltinMatch& b : found) {
-        bool best = found.size() == 1 || i2u;
-        for (const BuiltinMatch& o : found) best = best && (&o == &b || (b.conv_mask != o.conv_mask && !(b.conv_mask & ~o.conv_mask)));
+        bool best = found.size() == 1 || i2u || fp64;
+        for (const BuiltinMatch& o : found) {
+            if (&o == &b) continue;
+            bool less = false;
+            for (uint32_t i = 0; i < n; ++i) less |= conv_better(args[i], b.params[i], o.params[i]), best = best && !conv_better(args[i], o.params[i], b.params[i]);
+            best = best && less;
+        }
         if (best) return out = b, 1;
         many = true;
     }

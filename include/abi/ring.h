@@ -14,7 +14,7 @@ inline constexpr uint32_t kRingMask = kRingCapacity - 1;
 inline constexpr uint32_t kDmaAllocMaxPages = 64; // largest kDmaAlloc, in pages of at least 4 KiB
 inline constexpr size_t   kPathMax = 4096;    // POSIX PATH_MAX (including NUL)
 inline constexpr size_t   kNameMax = 255;     // POSIX NAME_MAX
-inline constexpr uint32_t kIpcRecvAny = 0xFFFFFFFFu; // Receive from any owned service endpoint
+inline constexpr uint32_t kIpcRecvAny = 0xFFFFFFFFu; // Receive from any owned service endpoint, in the order of arrival
 inline constexpr uint32_t kIpcRecvNoWait = 1u;  // kIpcRecvAny op_flags: poll, kErrAgain when idle
 inline constexpr uint32_t kIpcRecvWakeIrq = 2u; // kIpcRecvAny op_flags: claimed IRQ aux[0] also ends the wait; 0 if it was pending already
 inline constexpr uint32_t kIrqAny = 0xFFFFFFFFu; // kIrqWait handle, kIpcRecvWakeIrq aux[0]: every line the task claimed
@@ -42,7 +42,8 @@ enum class OpCode : uint8_t {
     kExit      = 5,  // op_flags = exit code
     kServe     = 6,  // addr = service path, len = path len -> endpoint handle
     kIpcRecv   = 7,  // handle = endpoint, addr = IpcMsg* buf, len = sizeof(IpcMsg) -> bytes or kErrAgain
-    kIpcReply  = 8,  // handle = req_id, op_flags = status -> 0; aux[0] = kReplyQuery only asks -> 1 if a client waits for it
+    kIpcReply  = 8,  // handle = req_id, op_flags = status -> 0; aux[0] = kReplyQuery only asks -> 1 if a client waits for it;
+                     // aux[0] = kReplyWorking: nobody is answered now as the server works, see there -> 0
     kDevMap    = 9,  // capability-gated: op_flags=0 console, op_flags=1 virtio-blk
     kShmCreate = 10, // allocates a shared memory object of len bytes (min one page) -> shm_id
                      // op_flags = kShmDma, needs the rights of kDmaAlloc: for the caller and task `handle` alone,
@@ -273,6 +274,9 @@ inline constexpr uint32_t kWaitNoHang = 1u;
 inline constexpr uint32_t kWaitCpuTicks = 2u;
 // A server that answers a read later maps the client's memory, asks whether the client still waits, then writes.
 inline constexpr uint64_t kReplyQuery = 1u;
+// Clients get kErrTimedOut after 5 s. While a server says at least every 5 s that it works, all that wait for it, also behind
+// other servers or with a request it has not taken yet, go on waiting, for 30 s in all.
+inline constexpr uint64_t kReplyWorking = 2u;
 inline constexpr uint32_t kWaitChildren = 4u; // handle 0: children only, kErrNoEnt without any
 
 struct StatInfo {

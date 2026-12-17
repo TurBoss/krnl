@@ -31,7 +31,7 @@ template <class T, class Body> bool fill(T& out, Body&& body) {
 }
 
 // kImage: samp is its dimension, ret the component type; kAtomic: atomic_uint
-enum class Base : uint8_t { kError, kVoid, kBool, kInt, kUint, kFloat, kSampler, kImage, kAtomic, kStruct };
+enum class Base : uint8_t { kError, kVoid, kBool, kInt, kUint, kFloat, kDouble, kSampler, kImage, kAtomic, kStruct };
 enum class Samp : uint8_t {
     k1D, k2D, k3D, kCube, k1DShadow, k2DShadow, k2DRect, k2DRectShadow, kCubeShadow,
     k1DArray, k2DArray, k1DArrayShadow, k2DArrayShadow, k2DMS, k2DMSArray, kBuffer, kCubeArray, kCubeArrayShadow,
@@ -62,7 +62,13 @@ struct Type {
     bool err() const { return base == Base::kError; }
     bool arr() const { return array != 0; }
     bool integer() const { return base == Base::kInt || base == Base::kUint; }
-    bool numeric() const { return integer() || base == Base::kFloat; }
+    bool dbl() const { return base == Base::kDouble; }
+    bool real() const { return base == Base::kFloat || dbl(); }
+    bool numeric() const { return integer() || real(); }
+    // Words of a column, the vec4 registers it takes and the words in register r of them: a double is two words
+    uint32_t words() const { return dbl() ? 2u * rows : rows; }
+    uint32_t regs() const { return (words() + 3) / 4; }
+    uint8_t lanes(uint32_t r) const { return static_cast<uint8_t>(words() - 4 * r < 4 ? words() - 4 * r : 4); }
     bool basic() const { return base == Base::kBool || numeric(); }
     bool scalar() const { return !array && basic() && rows == 1 && cols == 1; }
     bool vector() const { return !array && basic() && rows > 1 && cols == 1; }
@@ -360,7 +366,11 @@ void type_str(const Shader& sh, const Type& t, Str& out);
 constexpr uint8_t mask_n(uint32_t n) { return static_cast<uint8_t>((1u << n) - 1); } // the first n components
 uint32_t slots(const Shader& sh, const Type& t);    // vec4 slots (samplers take none)
 uint32_t samplers(const Shader& sh, const Type& t); // sampler and image leaves
-uint32_t comps(const Shader& sh, const Type& t);    // flattened scalar components
+uint32_t comps(const Shader& sh, const Type& t);    // flattened 32-bit components
+// Types of shader inputs the fragment shader has to declare flat
+bool needs_flat(const Shader& sh, const Type& t);
+// End of t in a transform feedback buffer when it starts at offset: doubles are aligned to 8 bytes, aggregates with one padded
+uint32_t capture_end(const Shader& sh, const Type& t, uint32_t offset);
 bool has_sampler(const Shader& sh, const Type& t);  // or another opaque type
 const char* opaque_name(const Type& t);             // "sampler", "image" or "atomic counter"
 // located: structures matched by location may have different names
@@ -379,13 +389,16 @@ Std140 std140(const Shader& sh, const Type& t, bool rowm, bool tight = false);
 uint32_t std140_stride(const Shader& sh, const Type& t, bool rowm, bool tight = false);
 uint32_t std140_offset(const Shader& sh, const Struct& s, uint32_t member, bool rowm, bool tight = false);
 // Distance between the columns (rowm: rows) of matrix t
-inline uint32_t std140_matrix(const Type& t, bool rowm, bool tight) { return tight && (rowm ? t.cols : t.rows) == 2 ? 8 : 16; }
+inline uint32_t std140_matrix(const Type& t, bool rowm, bool tight) {
+    const uint32_t n = rowm ? t.cols : t.rows;
+    return (n == 2 ? tight || t.dbl() ? 8u : 16u : 16u) << (t.dbl() ? 1 : 0);
+}
 bool has_base(const Shader& sh, const Type& t, Base b);
 
 // Per-slot description of a type (in slot order)
 struct SlotDesc {
     uint32_t comp; // first flattened component
-    uint8_t n;     // components in the slot
+    uint8_t n;     // components in the slot, 2 per double
     Base base;
 };
 void slot_list(const Shader& sh, const Type& t, Vec<SlotDesc>& out);
@@ -399,6 +412,19 @@ inline uint32_t f2u(float f) {
     uint32_t u;
     __builtin_memcpy(&u, &f, 4);
     return u;
+}
+
+// A double is two words, the low one first
+inline double get_double(const uint32_t* w) {
+    const uint64_t u = uint64_t{w[1]} << 32 | w[0];
+    double d;
+    __builtin_memcpy(&d, &u, 8);
+    return d;
+}
+inline void put_double(uint32_t* w, double d) {
+    uint64_t u;
+    __builtin_memcpy(&u, &d, 8);
+    w[0] = static_cast<uint32_t>(u), w[1] = static_cast<uint32_t>(u >> 32);
 }
 
 inline bool str_eq(const char* a, const char* b) {
@@ -425,7 +451,7 @@ inline bool str_ends(const char* s, const char* end) {
 
 // Preprocessor tokens
 enum class T : uint8_t {
-    kEof, kIdent, kIntLit, kUintLit, kFloatLit, kNewline, kHash, kPaste, kOther, kEndMacro,
+    kEof, kIdent, kIntLit, kUintLit, kFloatLit, kDoubleLit, kNewline, kHash, kPaste, kOther, kEndMacro,
     kLParen, kRParen, kLBracket, kRBracket, kLBrace, kRBrace, kDot, kComma, kColon, kSemi, kQuestion,
     kPlus, kMinus, kStar, kSlash, kPercent, kLt, kGt, kLe, kGe, kEqEq, kNe, kAndAnd, kOrOr, kXorXor,
     kBang, kTilde, kAmp, kPipe, kCaret, kShl, kShr, kInc, kDec,
@@ -448,7 +474,7 @@ struct Token {
     uint8_t flags = 0;
     uint16_t file = 0;
     uint32_t line = 0, col = 0;
-    uint32_t val = 0; // identifier name, literal bits, macro id, type keyword index
+    uint32_t val = 0; // identifier name, literal bits, name with the text of a double, macro id, type keyword index
     uint32_t off = 0, len = 0;  // source range (raw tokens)
     uint32_t text = 0xffffffffu; // name holding the spelling of a pasted token
 };
@@ -477,7 +503,7 @@ constexpr uint32_t kExtTexRect = 0, kExtDerivatives = 1, kExtDrawBuffers = 2, kE
                    kExtVsViewport = 29, kExtCullDist = 30, kExtSsbo = 31, kExtCounters = 32, kExtCounterOps = 33, kExtImages = 34,
                     kExtImageSize = 35, kExtCompute = 36, kExtTess = 37, kExtGpuShader5 = 38, kExtGpuShader4 = 39,
                    kExtSubroutine = 40, kExtDerivControl = 41, kExtTexSamples = 42, kExtGroupVote = 43, kExtEs31 = 44,
-                   kExtPrecision = 45, kNumExt = 46;
+                   kExtFp64 = 45, kExtVertex64 = 46, kExtPrecision = 47, kNumExt = 48;
 
 // Built-in functions
 enum class In : uint8_t {
@@ -492,6 +518,7 @@ enum class In : uint8_t {
     kFma, kFrexp, kLdexp, kBitfieldExtract, kBitfieldInsert, kBitfieldReverse, kBitCount, kFindLsb, kFindMsb,
     kUaddCarry, kUsubBorrow, kUmulExtended, kImulExtended, kInterpCentroid, kInterpSample, kInterpOffset,
     kVoteAny, kVoteAll, kVoteEqual,
+    kPackDouble2x32, kUnpackDouble2x32,
     kBufLen,        // length() of a runtime-sized array
     kMemoryBarrier, // and its variants
     kBarrier,
@@ -538,8 +565,14 @@ inline uint32_t tex_offset_arg(In in, Samp s) {
 
 // Implicit conversion of an argument or operand; i2u: from int to uint (GL_ARB_gpu_shader5)
 inline bool conv_ok(const Type& from, const Type& to, bool i2u) {
-    return from.integer() && (to.base == Base::kFloat || (i2u && from.base == Base::kInt && to.base == Base::kUint)) && !from.arr() && !to.arr() &&
-           from.cols == 1 && to.cols == 1 && from.rows == to.rows;
+    if (from.arr() || to.arr() || from.rows != to.rows || from.cols != to.cols) return false;
+    if (from.base == Base::kFloat) return to.dbl();
+    return from.integer() && (to.real() || (i2u && from.base == Base::kInt && to.base == Base::kUint));
+}
+// Whether passing from as a is better than as b: exact before converted, an integer to float before double (GLSL 4.00 section 6.1)
+inline bool conv_better(const Type& from, const Type& a, const Type& b) {
+    if (from == a || from == b) return a != b && from == a;
+    return from.integer() && a.base == Base::kFloat && b.dbl();
 }
 
 struct BuiltinMatch {
@@ -560,12 +593,16 @@ bool intrin_const_foldable(In in);
 void prelude_text(const Shader& sh, bool gpu_shader4, Str& out); // gpu_shader4: GL_EXT_gpu_shader4 enabled
 Bi builtin_var(const Shader& sh, const char* name, uint32_t& loc, bool& readonly);
 
+// The double a decimal constant stands for
+double parse_double(const char* s);
+
 // Constant folding through lowering into a scratch module and evaluation; replaces node id with kConst.
 bool fold_node(Shader& sh, uint32_t id);
 // Expression without side effects (no assignment, increment or user function call)
 bool pure_expr(const Shader& sh, uint32_t id);
 
-// IR evaluation of straight-line ALU code (constant folding); false on unsupported ops.
+// IR evaluation of straight-line ALU code (constant folding); false on unsupported ops. Sources have swizzle and modifiers
+// applied, those of operations on doubles as the words of both.
 bool eval_alu(const Inst& in, const uint32_t src[3][4], uint32_t out[4]);
 // Freestanding math used by the folder
 float fm_sin(float x);
@@ -602,6 +639,7 @@ struct LowerIn {
     uint32_t sampler_lod = kNone; // Program::sampler_lod
     const Vec<Io>* need = nullptr; // outputs the next stage reads, written as zero if the shader leaves them out
     uint32_t sbuf_size = kNone, image_size = kNone, tex_samples = kNone; // Program::sbuf_size, image_size and tex_samples
+    const Vec<AttribHalf>* halves = nullptr; // Program::attrib_halves
     uint32_t scalar_shadow = 0; // out: bit per sampler index read by shadow functions returning float
     Vec<uint32_t> const_data;   // out: read-only constant arrays placed after cbuf_vec4s, 4 lanes per vec4 slot
 };
