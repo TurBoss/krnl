@@ -96,8 +96,11 @@ Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt
 
 Buffers with the hints target and scanout in a format of the plane (BGRA8, also sRGB) get X tiles from `color_layout`, 512 bytes x
 8 rows each. Other buffers stay linear for now. They are drawn to, sampled and copied as they are, without a copy in Y tiles.
-`tile_scanout` starts on for Haswell and off for Sandy Bridge, where `tiletest` did not run yet. The first buffer of a GL window is the
-firmware's framebuffer and stays linear.
+`tile_scanout` starts on for Haswell and off for Sandy Bridge, where `tiletest` did not run yet. The firmware's framebuffer
+stays linear. The first buffer with `kGemFlagScanout` is placed there; while a program holds it, windows have two tiled buffers.
+`tiled=` in the status counts the buffers in tiles.
+
+Surface Pro 3, glgears at 2160x1440 with both buffers linear and in tiles: 194 and 330 frames per second, 60.0 each with vsync.
 
 Surface Pro 3, `glbench raster` with `tile_scanout` 0 and 1, in us: clear colour 968 and 716, large texture along rows 2161 and 1711,
 along columns 5290 and 3649, magnified 2065 and 828, trilinear 3317 and 2712, 16 layers back to front 2562 and 2455, frame with swap
