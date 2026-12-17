@@ -70,7 +70,7 @@ struct Opt {
                 const Src& sr = in.src[s];
                 if (sr.rel != kNoRel) rel_use[sr.rel] = 1, ++uses[sr.rel], rmask[sr.rel] |= static_cast<uint8_t>(1u << sr.rel_comp);
                 if (sr.file != File::kTemp) continue;
-                if (arr_of[sr.index] != kNone) arr_read[arr_of[sr.index]] = 1;
+                if (arr_of[sr.index] != kNone && sr.rel != kNoRel) arr_read[arr_of[sr.index]] = 1;
                 rmask[sr.index] |= read_mask(in, sr);
                 ++uses[sr.index], use_at[sr.index] = i;
             }
@@ -89,6 +89,24 @@ struct Opt {
         for (uint32_t a = 0; a < m.arrays.size(); ++a)
             if (arr_read[a])
                 for (uint32_t k = 0; k < m.arrays[a].len; ++k) rmask[m.arrays[a].first + k] = kMaskAll;
+    }
+
+    // Arrays nothing addresses relatively any more are plain temps
+    bool drop_arrays() {
+        Vec<uint8_t> rel;
+        if (!rel.resize(m.arrays.size())) return false;
+        for (uint8_t& r : rel) r = 0;
+        for (const Inst& in : m.code) {
+            for (uint32_t s = 0; s < nsrc(in); ++s)
+                if (in.src[s].file == File::kTemp && in.src[s].rel != kNoRel && arr_of[in.src[s].index] != kNone) rel[arr_of[in.src[s].index]] = 1;
+            if (!is_ctl(in.op) && in.dst.file == File::kTemp && in.dst.rel != kNoRel && arr_of[in.dst.index] != kNone) rel[arr_of[in.dst.index]] = 1;
+        }
+        uint32_t n = 0;
+        for (uint32_t a = 0; a < m.arrays.size(); ++a)
+            if (rel[a]) m.arrays[n++] = m.arrays[a];
+        if (n == m.arrays.size()) return false;
+        m.arrays.resize(n);
+        return true;
     }
 
     static bool foldable(Op op) {
@@ -225,10 +243,45 @@ struct Opt {
             default:
                 break;
             }
+            // relative accesses with a known index become direct ones; temp arrays read 0 out of range, writes drop
+            auto rel_known = [&](uint32_t rel, uint8_t rc, int64_t& v) {
+                if (rel == kNoRel || !known[size_t{rel} * 4 + (rc & 3)]) return false;
+                v = static_cast<int32_t>(val[size_t{rel} * 4 + (rc & 3)]);
+                return true;
+            };
+            int64_t off = 0;
+            for (uint32_t s = 0; s < nsrc(in); ++s) {
+                Src& sr = in.src[s];
+                if (!rel_known(sr.rel, sr.rel_comp, off)) continue;
+                const int64_t at = int64_t{sr.index} + off;
+                if (sr.file == File::kTemp && arr_of[sr.index] != kNone) {
+                    const TempArray& a = m.arrays[arr_of[sr.index]];
+                    if (at >= a.first && at < int64_t{a.first} + a.len) sr.index = static_cast<uint32_t>(at), sr.rel = kNoRel, changed = true;
+                    else if (foldable(in.op)) {
+                        const bool ng = sr.neg, ab = sr.abs;
+                        sr = msrc(m.imm_u(0, 0, 0, 0)), sr.neg = ng, sr.abs = ab, changed = true;
+                    }
+                } else if (sr.file == File::kConst) {
+                    for (const ConstBuf& cb : m.cbufs)
+                        if (cb.binding == sr.buf && at >= 0 && at < int64_t{cb.vec4s})
+                            sr.index = static_cast<uint32_t>(at), sr.rel = kNoRel, changed = true;
+                }
+            }
+            if (!is_ctl(in.op) && in.dst.file == File::kTemp && arr_of[in.dst.index] != kNone &&
+                rel_known(in.dst.rel, in.dst.rel_comp, off)) {
+                const TempArray& a = m.arrays[arr_of[in.dst.index]];
+                const int64_t at = int64_t{in.dst.index} + off;
+                if (at >= a.first && at < int64_t{a.first} + a.len) {
+                    in.dst.index = static_cast<uint32_t>(at), in.dst.rel = kNoRel, changed = true;
+                } else if (foldable(in.op)) {
+                    in = Inst{}, changed = true;
+                    continue;
+                }
+            }
             if (foldable(in.op))
                 for (uint32_t s = 0; s < nsrc(in); ++s) {
                     Src& sr = in.src[s];
-                    if (sr.file != File::kTemp || sr.rel != kNoRel || arr_of[sr.index] != kNone) continue;
+                    if (sr.file != File::kTemp || sr.rel != kNoRel) continue;
                     const uint8_t rd = read_mask(in, sr);
                     bool all = true;
                     for (uint8_t c = 0; c < 4; ++c)
@@ -247,7 +300,7 @@ struct Opt {
             changed |= fold_inst(in);
             clobber(in);
             if (in.op == Op::kMov && in.dst.file == File::kTemp && in.dst.rel == kNoRel && !in.dst.sat &&
-                arr_of[in.dst.index] == kNone && in.src[0].file == File::kImm && in.src[0].rel == kNoRel && !in.src[0].neg &&
+                in.src[0].file == File::kImm && in.src[0].rel == kNoRel && !in.src[0].neg &&
                 !in.src[0].abs)
                 for (uint8_t c = 0; c < 4; ++c)
                     if (in.dst.mask & (1u << c)) {
@@ -368,7 +421,11 @@ struct Opt {
                 continue;
             }
             if (in.dst.rel != kNoRel) {
-                if (arr_of[t] != kNone && !arr_read[arr_of[t]]) in = Inst{}, changed = true;
+                if (arr_of[t] == kNone) continue;
+                const TempArray& a = m.arrays[arr_of[t]];
+                uint8_t read = 0;
+                for (uint32_t k = 0; k < a.len; ++k) read |= rmask[a.first + k];
+                if (!(read & in.dst.mask)) in = Inst{}, changed = true;
                 continue;
             }
             const uint8_t live = in.dst.mask & rmask[t];
@@ -573,6 +630,7 @@ void optimize(Module& m) {
         bool changed = o.fold_consts();
         o.analyze();
         changed |= o.propagate();
+        if (o.drop_arrays()) changed = true, o.analyze();
         changed |= o.forward();
         changed |= o.backward();
         o.analyze();

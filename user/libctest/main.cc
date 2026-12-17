@@ -18,8 +18,10 @@
 #include "abi/endian.h"
 
 bool jump_ok();
+bool serve_ok();
 
-extern "C" int main(void) {
+extern "C" int main(int argc, char** argv) {
+    if (argc > 1 && strcmp(argv[1], "serve") == 0) return serve_ok() ? 0 : 1; // needs kCapServer
     if (!jump_ok()) return 6;
     // 1. Standard POSIX pipe + fork + write + read + waitpid.
     int p[2] = {-1, -1};
