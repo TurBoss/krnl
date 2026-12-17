@@ -383,6 +383,140 @@ struct Opt {
         return changed;
     }
 
+    // Lanes the instruction reads of an immediate source all equal v (float ops: after neg / abs)
+    bool imm_is(const Inst& in, uint32_t i, uint32_t v) const {
+        const Src& sr = in.src[i];
+        if (sr.file != File::kImm || sr.rel != kNoRel || !componentwise(in.op)) return false;
+        const bool fl = op_info(in.op).cls == OpClass::kF || (in.op == Op::kSel && i > 0);
+        for (uint8_t k = 0; k < 4; ++k) {
+            if (!(in.dst.mask & (1u << k))) continue;
+            uint32_t x = m.imm[sr.index * 4 + swz_comp(sr.swizzle, k)];
+            if (fl && sr.abs) x &= 0x7fffffffu;
+            if (fl && sr.neg) x ^= 0x80000000u;
+            if (x != v) return false;
+        }
+        return true;
+    }
+    // Every lane read of an immediate condition is nonzero (1), zero (0), or mixed / not an immediate (-1)
+    int imm_truth(const Inst& in, uint32_t i) const {
+        const Src& sr = in.src[i];
+        if (sr.file != File::kImm || sr.rel != kNoRel) return -1;
+        int t = -2;
+        for (uint8_t k = 0; k < 4; ++k)
+            if (in.dst.mask & (1u << k)) {
+                const int b = m.imm[sr.index * 4 + swz_comp(sr.swizzle, k)] != 0;
+                if (t != -2 && t != b) return -1;
+                t = b;
+            }
+        return t < 0 ? -1 : t;
+    }
+    static bool same_src(const Src& a, const Src& b) {
+        return a.file == b.file && a.swizzle == b.swizzle && a.neg == b.neg && a.abs == b.abs && a.buf == b.buf &&
+               a.index == b.index && a.rel == b.rel && (a.rel == kNoRel || a.rel_comp == b.rel_comp);
+    }
+    static void to_mov(Inst& in, const Src& s) {
+        const Dst d = in.dst;
+        in = Inst{};
+        in.op = Op::kMov, in.dst = d, in.src[0] = s;
+    }
+
+    // Exact algebraic identities (IEEE signed zero, infinities and NaN; integers wrap): x * 1, x + -0.0, mad by 1,
+    // min / max / sel of one value, integer identities. x + 0.0 and x * 0.0 are not exact and stay.
+    bool simplify() {
+        constexpr uint32_t kOne = 0x3f800000u, kMinusOne = 0xbf800000u, kMinusZero = 0x80000000u;
+        bool changed = false;
+        for (Inst& in : m.code) {
+            const Src a = in.src[0], b = in.src[1], c = in.src[2];
+            const Inst orig = in;
+            // integer ops ignore float modifiers, which a MOV would apply
+            if (op_info(in.op).cls == OpClass::kI && (a.neg || a.abs || b.neg || b.abs)) continue;
+            const uint32_t zero = 0;
+            bool done = true;
+            switch (in.op) {
+            case Op::kMul:
+                if (imm_is(in, 1, kOne)) to_mov(in, a);
+                else if (imm_is(in, 0, kOne)) to_mov(in, b);
+                else if (imm_is(in, 1, kMinusOne)) to_mov(in, neg(a));
+                else if (imm_is(in, 0, kMinusOne)) to_mov(in, neg(b));
+                else done = false;
+                break;
+            case Op::kAdd:
+                if (imm_is(in, 1, kMinusZero)) to_mov(in, a);
+                else if (imm_is(in, 0, kMinusZero)) to_mov(in, b);
+                else done = false;
+                break;
+            case Op::kMad:
+                if (imm_is(in, 1, kOne) || imm_is(in, 1, kMinusOne)) {
+                    const bool n = imm_is(in, 1, kMinusOne);
+                    in.op = Op::kAdd, in.src[0] = n ? neg(a) : a, in.src[1] = c, in.src[2] = Src{};
+                } else if (imm_is(in, 0, kOne) || imm_is(in, 0, kMinusOne)) {
+                    const bool n = imm_is(in, 0, kMinusOne);
+                    in.op = Op::kAdd, in.src[0] = n ? neg(b) : b, in.src[1] = c, in.src[2] = Src{};
+                } else if (imm_is(in, 2, kMinusZero)) {
+                    in.op = Op::kMul, in.src[2] = Src{};
+                } else {
+                    done = false;
+                }
+                break;
+            case Op::kMin:
+            case Op::kMax:
+            case Op::kIMin:
+            case Op::kIMax:
+            case Op::kUMin:
+            case Op::kUMax:
+            case Op::kAnd:
+            case Op::kOr:
+                if (same_src(a, b)) to_mov(in, a);
+                else if (in.op == Op::kAnd && (imm_is(in, 1, ~0u) || imm_is(in, 0, ~0u))) to_mov(in, imm_is(in, 1, ~0u) ? a : b);
+                else if (in.op == Op::kAnd && (imm_is(in, 1, 0) || imm_is(in, 0, 0))) to_mov(in, msrc(m.imm_u(0, 0, 0, 0)));
+                else if (in.op == Op::kOr && (imm_is(in, 1, 0) || imm_is(in, 0, 0))) to_mov(in, imm_is(in, 1, 0) ? a : b);
+                else done = false;
+                break;
+            case Op::kSel:
+                if (same_src(b, c)) to_mov(in, b);
+                else if (!a.neg && !a.abs && imm_truth(in, 0) == 1) to_mov(in, b);
+                else if (!a.neg && !a.abs && imm_truth(in, 0) == 0) to_mov(in, c);
+                else done = false;
+                break;
+            case Op::kIAdd:
+            case Op::kXor:
+                if (imm_is(in, 1, zero)) to_mov(in, a);
+                else if (imm_is(in, 0, zero)) to_mov(in, b);
+                else if (in.op == Op::kXor && same_src(a, b)) to_mov(in, msrc(m.imm_u(0, 0, 0, 0)));
+                else done = false;
+                break;
+            case Op::kISub:
+                if (imm_is(in, 1, zero)) to_mov(in, a);
+                else if (same_src(a, b)) to_mov(in, msrc(m.imm_u(0, 0, 0, 0)));
+                else done = false;
+                break;
+            case Op::kIMul:
+                if (imm_is(in, 1, 1)) to_mov(in, a);
+                else if (imm_is(in, 0, 1)) to_mov(in, b);
+                else if (imm_is(in, 1, 0) || imm_is(in, 0, 0)) to_mov(in, msrc(m.imm_u(0, 0, 0, 0)));
+                else done = false;
+                break;
+            case Op::kShl:
+            case Op::kIShr:
+            case Op::kUShr: {
+                bool none = b.file == File::kImm && b.rel == kNoRel;
+                for (uint8_t k = 0; k < 4 && none; ++k)
+                    if (in.dst.mask & (1u << k)) none = (m.imm[b.index * 4 + swz_comp(b.swizzle, k)] & 31) == 0;
+                if (none) to_mov(in, a);
+                else done = false;
+                break;
+            }
+            default:
+                done = false;
+                break;
+            }
+            // ir.h leaves neg / abs to float ops: no MOV that would need them
+            if (done && in.op == Op::kMov && (in.src[0].neg || in.src[0].abs)) in = orig, done = false;
+            changed |= done;
+        }
+        return changed;
+    }
+
     bool peephole() {
         bool changed = false;
         Vec<uint32_t> idx; // non-nop instruction indices
@@ -443,6 +577,7 @@ void optimize(Module& m) {
         changed |= o.backward();
         o.analyze();
         changed |= o.dce();
+        changed |= o.simplify();
         changed |= o.peephole();
         o.compact_code();
         if (!changed) break;
