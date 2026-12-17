@@ -196,6 +196,11 @@ const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& 
         return nullptr;
     }
     if (draw.prim < abi::PipePrim::kTriangles || draw.prim > abi::PipePrim::kPolygon) return "primitive type";
+    const uint32_t min_verts = draw.prim == abi::PipePrim::kQuads || draw.prim == abi::PipePrim::kQuadStrip ? 4u : 3u;
+    if (draw.count < min_verts) {
+        pl.noop = true;
+        return nullptr;
+    }
     if (st.rs.poly_front != abi::PipePolyMode::kFill || st.rs.poly_back != abi::PipePolyMode::kFill) return "polygon mode";
     if (rs & (abi::kPipeRsPolyStipple)) return "polygon stipple";
     if (rs & abi::kPipeRsDepthClamp) return "depth clamp";
@@ -266,7 +271,13 @@ const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& 
         const char* why = nullptr;
         if (!vertex_descriptor(d.isa, at.fmt, vb.stride, vram_mc(d, vb.mem.vram) + at.offset, vb.mem.size, w, why)) return why;
     }
-    if (draw.indexed && (!in_vram(d, st.ib.mem) || !st.ib.index_bytes)) return "index buffer memory";
+    if (draw.indexed) {
+        const uint32_t n = st.ib.index_bytes;
+        const uint64_t first = uint64_t{draw.first} * n;
+        if (!in_vram(d, st.ib.mem) || (n != 1 && n != 2 && n != 4) ||
+            first > st.ib.mem.size || uint64_t{draw.count} * n > st.ib.mem.size - first)
+            return "index buffer memory";
+    }
     for (uint32_t s = 0; s < 2; ++s) {
         const auto& cbufs = s ? st.fs_ir->cbufs : st.vs_ir->cbufs;
         for (const auto& u : cbufs) {
@@ -481,7 +492,8 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
     s.vs_user[0] = static_cast<uint32_t>(in_table), s.vs_user[1] = static_cast<uint32_t>(in_table >> 32);
     s.vs_user[2] = static_cast<uint32_t>(vs_cb), s.vs_user[3] = static_cast<uint32_t>(vs_cb >> 32);
     s.vs_user_count = 4;
-    s.vs_vgprs = vs->vs.num_vgprs < 8 ? 8 : vs->vs.num_vgprs;
+    const uint32_t min_vgprs = d.isa == Isa::kGfx11 && vs->vs.instance_id ? 9u : 8u;
+    s.vs_vgprs = vs->vs.num_vgprs < min_vgprs ? min_vgprs : vs->vs.num_vgprs;
     const auto rows = P::coord_rows(st.rs.flags, st.rs.coord_row, s.height);
     s.ps_user[0] = static_cast<uint32_t>(img), s.ps_user[1] = static_cast<uint32_t>(img >> 32);
     s.ps_user[2] = static_cast<uint32_t>(ps_cb), s.ps_user[3] = static_cast<uint32_t>(ps_cb >> 32);
@@ -527,6 +539,11 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
     s.native_vs = true;
     s.prim = draw.prim;
     s.vertices = draw.count;
+    if (!s.restart) {
+        if (draw.prim == abi::PipePrim::kTriangles) s.vertices -= s.vertices % 3u;
+        else if (draw.prim == abi::PipePrim::kQuads) s.vertices -= s.vertices % 4u;
+        else if (draw.prim == abi::PipePrim::kQuadStrip) s.vertices -= s.vertices % 2u;
+    }
     s.instances = draw.instances;
     s.instance_id = vs->vs.instance_id;
     s.cull = st.rs.cull;
@@ -567,12 +584,25 @@ bool clear(FbDev* self, P::State& st, const P::Clear& op) {
     auto& d = *reinterpret_cast<Device*>(self);
     const bool all = op.mask & abi::kPipeClearNoMasks;
     if (!d.queue.ready || !self->hw_fill_area) return false;
-    if (st.scissor_en && !all) {
-        self->pipe_reason = "scissored clear";
-        return false;
-    }
     if (P::target_samples(st) != 1) {
         self->pipe_reason = "multisampled clear";
+        return false;
+    }
+    auto rect = [&](uint32_t w, uint32_t h, uint32_t& x0, uint32_t& y0, uint32_t& rw, uint32_t& rh) {
+        x0 = 0, y0 = 0, rw = w, rh = h;
+        if (!st.scissor_en) return;
+        const auto& r = st.scissor;
+        if (r.x >= w || r.y >= h || !r.w || !r.h) { rw = rh = 0; return; }
+        x0 = r.x, y0 = r.y;
+        rw = r.w < w - r.x ? r.w : w - r.x;
+        rh = r.h < h - r.y ? r.h : h - r.y;
+    };
+    const auto& z = st.zs;
+    const bool depth = (op.mask & abi::kPipeClearDepth) && (all || st.ds.depth_write) && z.valid();
+    const uint32_t stencil = op.mask & abi::kPipeClearStencil && z.valid() ? (all ? 255u : st.ds.front.writemask) : 0;
+    if ((depth || stencil) && (st.scissor_en || (z.fmt != F::kZ24UnormS8Uint && z.fmt != F::kZ32Float) ||
+                               z.tiling || z.driver_zs || !z.pitch || z.layers != 1 || !in_vram(d, z.mem))) {
+        self->pipe_reason = st.scissor_en ? "scissored clear" : "depth clear";
         return false;
     }
     uint8_t pixel[16];
@@ -580,32 +610,30 @@ bool clear(FbDev* self, P::State& st, const P::Clear& op) {
         for (uint32_t i = 0; i < st.ncolor && i < P::kMaxTargets; ++i) {
             const auto& c = st.color[i];
             if (!c.valid()) continue;
+            uint32_t x0, y0, rw, rh;
+            rect(c.width, c.height, x0, y0, rw, rh);
+            if (!rw || !rh) continue;
             const uint32_t bytes = P::fmt_info(c.fmt).bytes;
-            if ((bytes != 1 && bytes != 2 && bytes != 4) || c.tiling || c.driver_zs || c.layers != 1 || !c.pitch ||
-                !in_vram(d, c.mem) || (!all && (st.blend[i].color_mask & 15) != 15) ||
-                !gpu::sw::sw_pack_clear(c.fmt, op, pixel)) {
+            if ((bytes != 1 && bytes != 2 && bytes != 4) || ((uint64_t{x0} * bytes) & 3u) || ((uint64_t{rw} * bytes) & 3u) ||
+                c.tiling || c.driver_zs || c.layers != 1 || !c.pitch || !in_vram(d, c.mem) ||
+                (!all && (st.blend[i].color_mask & 15) != 15) || !gpu::sw::sw_pack_clear(c.fmt, op, pixel)) {
                 self->pipe_reason = "colour clear";
                 return false;
             }
         }
     }
-    const auto& z = st.zs;
-    const bool depth = (op.mask & abi::kPipeClearDepth) && (all || st.ds.depth_write) && z.valid();
-    const uint32_t stencil = op.mask & abi::kPipeClearStencil && z.valid() ? (all ? 255u : st.ds.front.writemask) : 0;
-    if ((depth || stencil) && ((z.fmt != F::kZ24UnormS8Uint && z.fmt != F::kZ32Float) || z.tiling || z.driver_zs ||
-                               !z.pitch || z.layers != 1 || !in_vram(d, z.mem))) {
-        self->pipe_reason = "depth clear";
-        return false;
-    }
     if (op.mask & abi::kPipeClearColor) {
         for (uint32_t i = 0; i < st.ncolor && i < P::kMaxTargets; ++i) {
             const auto& c = st.color[i];
             if (!c.valid()) continue;
+            uint32_t x0, y0, rw, rh;
+            rect(c.width, c.height, x0, y0, rw, rh);
+            if (!rw || !rh) continue;
             overlap_resolve(d, c.mem.vram, c.mem.size);
             const uint32_t bytes = P::fmt_info(c.fmt).bytes;
             gpu::sw::sw_pack_clear(c.fmt, op, pixel);
             const uint32_t value = bytes == 1 ? pixel[0] : bytes == 2 ? abi::rd_le16(pixel) : abi::rd_le32(pixel);
-            if (!self->hw_fill_area(self, Area{c.mem.vram, c.pitch}, c.width, c.height, bytes, value)) return false;
+            if (!self->hw_fill_area(self, Area{c.mem.vram, c.pitch, x0, y0}, rw, rh, bytes, value)) return false;
         }
     }
     if (depth || stencil) {
@@ -683,7 +711,9 @@ void attach_pipe3d(Device& d) {
     // Every CPU or software access waits for the GPU first: write back the tiles.
     b.hw_wait_idle = [](FbDev* self) { (void)depth_resolve(*reinterpret_cast<Device*>(self)); };
     b.pipe_resolve_host = [](FbDev* self, uintptr_t ptr, uint64_t size) {
-        return depth_resolve_host(*reinterpret_cast<Device*>(self), ptr, size);
+        auto& dev = *reinterpret_cast<Device*>(self);
+        const uintptr_t addr = ptr < self->vram_bytes ? static_cast<uintptr_t>(host_address(dev, ptr)) : ptr;
+        return depth_resolve_host(dev, addr, size);
     };
     b.pipe_cpu_wrote = [](FbDev* self, uint64_t off, uint64_t size) {
         auto& dev = *reinterpret_cast<Device*>(self);

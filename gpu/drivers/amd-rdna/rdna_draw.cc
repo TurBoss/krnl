@@ -25,15 +25,16 @@ constexpr uint32_t xy(uint32_t x, uint32_t y) { return x | (y << 16); }
 uint32_t bits(float v) { return __builtin_bit_cast(uint32_t, v); }
 
 // DI_PT encodings shared by the legacy GFX10 frontends. Require whole
-// primitives so a malformed count never changes the provoking vertex.
-uint32_t primitive(abi::PipePrim prim, uint32_t n) {
+// primitives unless primitive restart is enabled so a malformed count never
+// changes the provoking vertex.
+uint32_t primitive(abi::PipePrim prim, uint32_t n, bool restart) {
     if (n < 3) return 0;
     switch (prim) {
-    case abi::PipePrim::kTriangles:     return n % 3 ? 0 : 4;
+    case abi::PipePrim::kTriangles:     return !restart && (n % 3) ? 0 : 4;
     case abi::PipePrim::kTriangleFan:   return 5;
     case abi::PipePrim::kTriangleStrip: return 6;
-    case abi::PipePrim::kQuads:         return n % 4 ? 0 : 19;
-    case abi::PipePrim::kQuadStrip:     return n % 2 ? 0 : 20;
+    case abi::PipePrim::kQuads:         return n < 4 || (!restart && (n % 4)) ? 0 : 19;
+    case abi::PipePrim::kQuadStrip:     return n < 4 || (!restart && (n % 2)) ? 0 : 20;
     case abi::PipePrim::kPolygon:       return 21;
     default:                           return 0;
     }
@@ -336,7 +337,7 @@ bool targets_valid(const DrawState& d) {
 } // namespace
 
 uint32_t emit_draw(uint32_t* words, uint32_t capacity, const DrawState& d) {
-    const uint32_t prim = primitive(d.prim, d.vertices);
+    const uint32_t prim = primitive(d.prim, d.vertices, d.restart);
     if (d.index_bytes || d.index_mc) {
         if ((d.index_bytes != 2 && d.index_bytes != 4) || !d.index_mc || (d.index_mc & (d.index_bytes - 1)) ||
             d.index_mc > kLimit - uint64_t{d.vertices} * d.index_bytes) return 0;

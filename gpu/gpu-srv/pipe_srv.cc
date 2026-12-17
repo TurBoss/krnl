@@ -1675,8 +1675,8 @@ int32_t run_dispatch(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Di
     query_for(dev, pc, dispatch_query, pc.sw_dispatch);
     if (!pc.sw_dispatch) {
         reason_clear(dev);
-        // A compute-only queue has no graphics query hooks. Indirect counts may alias a shader output.
-        QueryObj* q = hw_mode(dev) ? nullptr : pc.active(abi::PipeQueryType::kCsInvocations);
+        // A driver without hardware query hooks counts compute invocations on the CPU.
+        QueryObj* q = hw_queries(dev) ? nullptr : pc.active(abi::PipeQueryType::kCsInvocations);
         const uint64_t invocations = q ? cs_invocations(sm, pc.st, d) : 0;
         if (dev->pipe_dispatch(dev, pc.st, d)) {
             if (q) q->sw += invocations;
