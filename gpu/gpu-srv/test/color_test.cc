@@ -129,14 +129,14 @@ bool card_draw(fb::FbDev*, P::State& st, const P::Draw& d) {
     Linear l;
     for (uint32_t i = 0; i < s->ncolor; ++i) g_tiled_draws += s->color[i].tiling != 0, l.take(s->color[i], true, "a draw");
     for (P::TexBinding& b : s->tex[1]) g_tiled_draws += b.tex.tiling != 0, l.take(b.tex, "a texture");
-    return gpu::sw::sw_pipe_draw(at(0), kVram + kScratch, *s, d, nullptr, nullptr);
+    return gpu::sw::sw_pipe_draw(at(0), kSysAt + kSys, *s, d, nullptr, nullptr);
 }
 bool card_clear(fb::FbDev*, P::State& st, const P::Clear& c) {
     if (g_no_clear) return false;
     auto s = std::make_unique<P::State>(st);
     Linear l;
     for (uint32_t i = 0; i < s->ncolor; ++i) l.take(s->color[i], true, "a clear");
-    return gpu::sw::sw_pipe_clear(at(0), kVram + kScratch, *s, c);
+    return gpu::sw::sw_pipe_clear(at(0), kSysAt + kSys, *s, c);
 }
 bool card_blit(fb::FbDev*, const P::Surface& d, const P::Rect& dr, const P::Surface& s, const P::Rect& sr, abi::PipeFilter f, bool mx, bool my) {
     if (mx || my || declines(kBlit)) return false;
@@ -144,7 +144,7 @@ bool card_blit(fb::FbDev*, const P::Surface& d, const P::Rect& dr, const P::Surf
     P::Surface ds = d, ss = s;
     Linear l;
     l.take(ss, false, "the source of a blit"), l.take(ds, true, "a blit");
-    return gpu::sw::sw_pipe_blit(at(0), kVram + kScratch, ds, dr, ss, sr, f);
+    return gpu::sw::sw_pipe_blit(at(0), kSysAt + kSys, ds, dr, ss, sr, f);
 }
 
 bool card_layout(fb::FbDev*, fb::ColorSurf& s) {
@@ -353,8 +353,11 @@ struct Full {
     Client c{50};
     std::vector<uint32_t> all;
     explicit Full(bool fill = true) {
+        const auto take = g_card.hw_sys_take;
+        g_card.hw_sys_take = nullptr; // video memory only
         for (uint32_t side = 1024; fill && side >= 32; side /= 2)
             for (bool in = true; in;) all.push_back(c.make(side, side, abi::kGemFlagVram)), in = bo(all.back()).in_vram;
+        g_card.hw_sys_take = take;
     }
     ~Full() { c.leave(); }
 };
@@ -809,7 +812,7 @@ void full_pool() {
         Full f;
         const uint32_t x = a.make(kW, kH, abi::kGemFlagVram, kShown), y = a.make(kW, kH, abi::kGemFlagVram, abi::kTexUseTarget), l = a.make(kW, kH, abi::kGemFlagVram);
         for (uint32_t h : {x, y}) check(bo(h).sys && bo(h).color.tiling == kY && !bo(h).color.shows && !bo(h).pixels && bo(h).vram_off >= kSysAt, "tiles in system pages");
-        check(!bo(l).sys && !bo(l).color.tiling && bo(l).pixels, "without a hint: rows");
+        check(bo(l).sys && !bo(l).color.tiling && bo(l).pixels, "without a hint: rows");
         paint(pool, 1), paint(x, 2), paint(y, 3);
         for (uint32_t off : {0u, uint32_t{kEngine}, uint32_t{kEngine | kPipe}, uint32_t{kPipe}}) { // without a view: no room for the linear copy
             check(a.flip(pool) == 0 && g_display.tiled && screen_is(1), "a flip to the pool"), g_off = off;
@@ -819,8 +822,12 @@ void full_pool() {
         const GemBo& z = bo(a.make(kW, kH, abi::kGemFlagVram | abi::kGemFlagDepth24S8, abi::kTexUseDepth));
         check(z.sys && z.in_vram && !z.color.tiling && z.vram_off >= kSysAt, "a depth buffer in system pages");
         a.control("set tile_rt 0");
-        const uint32_t n = g_sys_takes, r = a.make(kW, kH, abi::kGemFlagVram, kShown);
-        check(g_sys_takes == n && !bo(r).color.tiling && bo(r).pixels, "tile_rt off: rows");
+        for (uint32_t use : {kShown, uint32_t{abi::kTexUseTarget}}) { // as with drivers that have no layout of their own
+            const uint32_t r = a.make(kW, kH, abi::kGemFlagVram, use);
+            check(bo(r).sys && !bo(r).color.tiling && bo(r).pixels && bo(r).vram_off >= kSysAt, "tile_rt off: rows in system pages");
+            paint(r, 4), check(a.flip(pool) == 0 && screen_is(1), "back to the pool");
+            check(a.flip(r) == 0 && !g_display.tiled && !g_display.off && screen_is(4) && data_is(a, 4), "a flip to rows in system pages copies");
+        }
         a.control("set tile_rt 1");
         std::vector<uint32_t> all; // until the system has none left, too
         while (bo(all.emplace_back(a.make(1000, 1000, abi::kGemFlagVram, abi::kTexUseTarget))).color.tiling) {}
