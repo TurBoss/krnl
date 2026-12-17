@@ -40,17 +40,16 @@ template<class... T> void cmd(GpuCmdOp op, T... args) {
 }
 int32_t submit() {
     if (g_cs.empty()) return 0;
-    uint32_t id;
-    size_t bytes;
-    uint8_t* p = vki::drm_shm(id, bytes) + sizeof(abi::DrmReq);
+    vki::Window w;
+    uint8_t* p = w.payload();
     abi::DrmReq r{};
-    r.op = static_cast<uint32_t>(abi::DrmOp::kCsSubmit), r.cs_shm_id = id, r.cs_shm_off = sizeof(r);
+    r.op = static_cast<uint32_t>(abi::DrmOp::kCsSubmit), r.cs_shm_id = w.id, r.cs_shm_off = sizeof(r);
     r.cs_bytes = static_cast<uint32_t>(g_cs.size() * 4);
-    if (sizeof(r) + r.cs_bytes > bytes) return abi::kErrInval;
+    if (r.cs_bytes > w.payload_bytes()) return abi::kErrInval;
     for (size_t i = 0; i < g_cs.size(); ++i) abi::wr_le32(p + i * 4, g_cs[i]);
     g_cs.clear();
     abi::DrmResp a{};
-    return vki::drm_call(r, &a) ? 0 : a.status ? a.status : -1;
+    return w.call(r, &a) ? 0 : a.status ? a.status : -1;
 }
 // Submits the commands with a fence behind them
 uint32_t fence() {
@@ -60,12 +59,11 @@ uint32_t fence() {
     return g_fence;
 }
 bool passed(uint32_t f, bool& lost) {
-    uint32_t id;
-    size_t bytes;
-    const uint8_t* res = vki::drm_shm(id, bytes) + sizeof(abi::DrmReq);
+    vki::Window w;
+    const uint8_t* res = w.payload();
     abi::DrmReq r{};
-    r.op = static_cast<uint32_t>(abi::DrmOp::kPipeQuery), r.handle = f, r.cs_shm_id = id, r.cs_shm_off = sizeof(r);
-    lost = !vki::drm_call(r, nullptr) || abi::rd_le32(res + 4) == abi::kPipeQueryLost;
+    r.op = static_cast<uint32_t>(abi::DrmOp::kPipeQuery), r.handle = f, r.cs_shm_id = w.id, r.cs_shm_off = sizeof(r);
+    lost = !w.call(r, nullptr) || abi::rd_le32(res + 4) == abi::kPipeQueryLost;
     return lost || abi::rd_le32(res + 4) == abi::kPipeQueryReady;
 }
 bool wait(uint32_t f) {
