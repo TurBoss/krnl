@@ -249,6 +249,12 @@ bool engine_wait(Engine& e, uint32_t seqno) {
     return seqno_passed(e, seqno);
 }
 
+bool engine_finish(Engine& e, uint32_t limit_us) {
+    const uint32_t seqno = request_seqno(e);
+    if (!e.ok || !close_fence(e, seqno)) return false;
+    return e.d->wait_for([&] { return seqno_passed(e, seqno); }, limit_us) || recover(e);
+}
+
 bool engine_poll(Engine& e, uint32_t seqno) {
     if (!e.ok || seqno_passed(e, seqno) || !close_fence(e, seqno)) return true;
     if (!e.watch.poll(*e.d, e.base, e.render, seqno_done(e))) return false;

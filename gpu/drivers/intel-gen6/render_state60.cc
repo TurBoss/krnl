@@ -685,13 +685,14 @@ void threads(const Device& d, uint32_t n[3]) {
 constexpr StateGen kState60 = {draw, end_of_pipe, timestamp, threads};
 
 // The first draw after graphics power was off: a point at 0, 0 that tests depth and writes nothing (PRM volume 2 part 1,
-// chapter 8, errata BK83 and BJ84). The manual gives the addresses, every entry of the GTT is valid.
+// chapter 8, errata BK83 and BJ84). The manual gives the addresses, every entry of the GTT is valid. 3D works without it, too.
 bool power_up60(Device& d) {
     constexpr uint32_t kSize = 32, kColorAt = 0x10000, kDepthAt = 0x20000; // a page of Y tiles
+    constexpr uint32_t kLimitUs = 1000000;
     const uint32_t black[4] = {};
     const float at[4] = {-1.0f, -1.0f, 0.0f, 1.0f};
     auto* s = gpu::make<DrawSetup>();
-    if (!s) return false;
+    if (!s) return true;
     s->vs = d.r3d->rect_vs, s->fs = d.r3d->rect_const;
     __builtin_memcpy(s->elem_const[0], at, sizeof(at));
     s->nrt = 1, s->rt[0].type = kSurftypeNull;
@@ -703,9 +704,10 @@ bool power_up60(Device& d) {
     s->stage[1].cb[0].cpu = reinterpret_cast<const uint8_t*>(black), s->stage[1].cb[0].bytes = sizeof(black);
     s->draw.prim = abi::PipePrim::kPoints, s->draw.count = s->draw.instances = 1;
     Batch b;
-    const bool ok = draw_at(d, b, *s, false, {}, T3DSTATE_MULTISAMPLE::UL_CORNER) && render_submit(d, b);
+    if (!draw_at(d, b, *s, false, {}, T3DSTATE_MULTISAMPLE::UL_CORNER) || !render_submit(d, b) || !engine_finish(*d.rcs, kLimitUs))
+        d.log("render: the draw after power up failed, going on without it");
     gpu::destroy(s);
-    return ok || d.fail("render: the draw after power up failed");
+    return d.rcs->ok;
 }
 
 } // namespace fb::gen6

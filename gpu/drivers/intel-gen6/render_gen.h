@@ -17,7 +17,7 @@ struct StateGen {
 };
 extern const StateGen kState60, kState75;
 
-bool power_up60(Device& d); // the first batch with a draw
+bool power_up60(Device& d); // the first batch with a draw; false: the engine does not run any more
 
 // emit_compute() of the generations
 bool compute60(Device& d, Batch& b, const ComputeSetup& s);
