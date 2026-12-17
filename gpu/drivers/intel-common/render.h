@@ -13,6 +13,8 @@ namespace fb::INTEL_NS {
 
 inline constexpr uint32_t kRelocState = 1u << 31, kRelocBulk = 1u << 30;
 
+inline constexpr uint32_t kMaxSlices = 2048; // of 3D textures
+
 // What differs between the generations of a driver
 struct HwCaps {
     uint32_t max_dim = 16384, max_layers = 2048; // of surfaces, and the layers of a render target
@@ -25,6 +27,8 @@ struct HwCaps {
     bool surface_swizzle = true; // surfaces select the channels, otherwise the shaders do (CgOptions::tex_swizzle)
     bool copy_consts = true;     // constants in GPU memory can be copied into push buffers, otherwise they are pulled
     bool system_copies = false;  // tiled copies may use system memory when the pool is full
+    bool int_borders = true;     // samplers have borders for integer textures, also without half a texel of the edge
+    bool edge_quads = true;      // edge flags of quads
     bool any_restart = true;     // any restart index with all primitives, otherwise all ones with lists and strips
     bool zs_combined = false;    // depth and stencil are one buffer
     bool zs_apart = false;       // but not in native textures where hierarchical depth always works, see zs_combined()
@@ -38,6 +42,7 @@ struct HwCaps {
     uint32_t raw_images = 0;     // images of shaders are raw buffers aligned to this (eu::ImageAccess::bytes), 0: typed
     uint32_t raw_range = 0x7fffffffu; // bytes of a raw buffer surface
     bool gfx_stores = false;     // graphics stages write storage buffers, read and write images
+    bool early_rejects = false;  // fragments that fail the depth test never run, unless the shader writes their depth
     bool sample_shading = false; // eu::CgOptions::per_sample and what else programs take from single samples
     bool bptc = false;           // BC6H and BC7 textures
     bool etc2 = false;           // ETC2 and EAC textures
@@ -212,6 +217,10 @@ enum CountKind : uint32_t {
 constexpr uint32_t stat_kind(abi::PipeQueryType t) { return kCountStats + static_cast<uint32_t>(t) - abi::kPipeQueryStatFirst; }
 static_assert(stat_kind(abi::PipeQueryType::kCsInvocations) == kCountDispatched);
 
+struct DrawPart {
+    uint32_t first, count;
+};
+
 // Complete hardware state of one draw; pipe draws and internal rect draws both build one.
 struct DrawSetup {
     const struct HwShader* vs = nullptr;
@@ -257,6 +266,8 @@ struct DrawSetup {
     bool ib_restart = false;
     uint32_t restart_index = 0;
     gpu::pipe::Draw draw;
+    const DrawPart* part = nullptr; // of it, drawn one by one
+    uint32_t parts = 0;
     struct {
         uint64_t begin = 0, end = 0; // GPU addresses of the value before and after the draw, 0: not stored, not counted
     } count[kCountKinds];
@@ -380,6 +391,7 @@ struct Render {
     HwShader *rect_vs = nullptr, *rect_sample = nullptr, *rect_fetch = nullptr, *rect_const = nullptr,
              *rect_mono = nullptr, *rect_nearest = nullptr;
     Mem staging;                  // linear memory of reads and moves of native surfaces, grown on demand
+    Mem indices;                  // of indices_rewrite(), grown on demand
     Mem loan[gpu::pipe::kMaxTargets + 1]; // targets of borrow(), grown on demand
     HwShader* rect_zs[4] = {};       // + 1: between W tiles, + 2: scaled; all but the first created on first use
     HwShader* rect_depth[2] = {};    // depth from a fetched or filtered texel, created on first use
@@ -388,7 +400,7 @@ struct Render {
         uint32_t key;
         HwShader* fs;
     };
-    gpu::Vec<CopyFs> rect_swizzled;  // rect_fetch and rect_w with channel selects, without HwCaps::surface_swizzle
+    gpu::Vec<CopyFs> rect_swizzled;  // rect_fetch, rect_w and rect_zs with channel selects, without HwCaps::surface_swizzle
     HwShader* rect_resolve[4] = {}; // by log2(samples) - 1, created on first use
     Mem scratch[kScratchStages];  // shader scratch memory, grown on demand
     uint32_t scratch_thread[kScratchStages] = {}; // bytes per thread, a power of two
@@ -535,6 +547,16 @@ bool before_gpu_write(Device& d, const gpu::pipe::Mem& m);            // ... wri
 bool before_cpu_access(Device& d, const gpu::pipe::Mem& m, bool write);
 bool shadows_to_linear(Device& d);                                    // every linear copy current
 
+// render_index.cc: draws without HwCaps::any_restart or edge_quads
+struct IndexList {
+    uint64_t addr = 0; // indices of 32 bits in Render::indices until the next list
+    bool cut = false;  // at ~0
+    gpu::pipe::Draw draw; // all of them, drawn in parts: several only for polygons
+    gpu::Vec<DrawPart> draws;
+};
+bool indices_native(const Device& d, const gpu::pipe::State& st, const gpu::pipe::Draw& dr);
+bool indices_rewrite(Device& d, const gpu::pipe::State& st, const gpu::pipe::Draw& dr, IndexList& out);
+
 // render_native.cc: single-sampled textures and depth buffers in the driver's layout (FbDev::pipe_tex_size, pipe_zs_size)
 inline bool is_native(const gpu::pipe::Texture& t) { return (t.driver_layout || t.driver_zs) && t.samples <= 1; }
 inline bool is_native(const gpu::pipe::Surface& s) { return (s.driver_zs || (!s.pitch && s.tex_width)) && s.samples <= 1; }
@@ -566,6 +588,7 @@ bool native_copy(Device& d, const gpu::pipe::Texture& t, uint32_t level, uint32_
                  uint64_t vram, uint32_t pitch, bool to_mem);
 bool native_hiz(const Device& d, const gpu::pipe::Texture& t, uint32_t level, HwSurf& s); // s.hiz of that level; false: it has none
 bool staging(Device& d, uint64_t bytes); // Render::staging has that size
+bool index_memory(Device& d, uint64_t bytes); // and Render::indices
 // A copy of a target as a surface of that size without other levels, for draws that cannot have it where it is; stencil is with
 // depth. Render::loan[slot] has it. The second one writes it back after the draw.
 struct TargetSize {

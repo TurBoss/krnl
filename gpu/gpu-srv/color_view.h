@@ -53,8 +53,10 @@ public:
         const uint64_t bytes = uint64_t{copy_.pitch} * r.h;
         if (!vram_alloc(dev, bytes, copy_.vram_off)) return dev_ = nullptr, false;
         copy_.bytes = bytes;
-        if (keep && !blit(false)) return drop(), dev_ = nullptr, false;
+        bool ok = !keep || (!dev->hw_lost && blit(false));
         if (dev->hw_wait_idle && !dev->hw_lost) dev->hw_wait_idle(dev);
+        ok &= !keep || !dev->hw_lost; // also when the wait lost it
+        if (!ok) return drop(), dev_ = nullptr, false;
         rows_ = {reinterpret_cast<uint8_t*>(const_cast<uint32_t*>(dev->pixels)) + copy_.vram_off, copy_.pitch};
         return true;
     }
@@ -66,7 +68,7 @@ public:
             dev_->color_cpu_end(dev_, s_, r_, written);
         } else {
             if (written && dev_->pipe_cpu_wrote) dev_->pipe_cpu_wrote(dev_, copy_.vram_off, copy_.bytes);
-            ok = !written || blit(true);
+            ok = !written || (!dev_->hw_lost && blit(true));
             drop();
         }
         dev_ = nullptr;

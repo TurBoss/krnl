@@ -111,7 +111,7 @@ struct Sampler {
     float lod_bias = 0.0f, min_lod = -1000.0f, max_lod = 1000.0f;
     uint32_t max_aniso = 1;
     uint32_t compare = abi::kPipeNone; // PipeCompare for shadow samplers
-    float border[4] = {};
+    float border[4] = {}; // the bits of integers for integer formats and stencil, so any value
     bool unnormalized = false; // abi::kPipeSamplerUnnormalized
     bool cube_faces = false;   // abi::kPipeSamplerCubeFaces
 };

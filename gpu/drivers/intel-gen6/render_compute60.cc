@@ -23,29 +23,14 @@ void select_pipeline(Batch& b, uint32_t pipeline) {
     put_cmd(b, s);
 }
 
-// Raw buffers in the binding table: the shared memory, and 16 bytes in place of storage buffers and images that are not bound
-bool own_surfaces(Batch& b, const ComputeSetup& s, const StageState& st, const Mem& shared) {
-    const auto surface = [&](uint32_t bti, uint64_t addr, uint32_t bytes, bool local) {
-        uint32_t* q = nullptr;
-        const uint32_t off = b.alloc(Hw::kSurf, Hw::kSurf, &q);
-        if (!q) return false;
-        Hw::raw(q, addr, bytes);
-        if (local) b.reloc_state(off + Hw::kAddr);
-        b.state[st.bt / 4 + bti] = off;
-        return true;
-    };
-    for (uint32_t k = 0; k < eu::kMaxBufs; ++k) {
-        if (!(s.cs->prog.sbuf_mask >> k & 1) || s.stage.buf[k].bytes) continue;
-        uint32_t* q = nullptr;
-        if (const uint32_t none = b.alloc(16, 16, &q); !q || !surface(eu::kBtBuf + k, none, 16, true)) return false;
-    }
+// The shared memory as a raw buffer in the binding table
+bool shared_surface(Batch& b, const StageState& st, const Mem& shared) {
     uint32_t* q = nullptr;
-    for (uint32_t k = eu::kBtImage; k < s.stage.image_end; ++k) {
-        bool bound = false;
-        for (const ImageSurf& i : s.stage.images) bound |= i.bti == k;
-        if (const uint32_t none = bound ? 0 : b.alloc(16, 16, &q); !bound && (!q || !surface(k, none, 16, true))) return false;
-    }
-    return !s.shared_bytes || surface(eu::kBtShared, shared.gtt, static_cast<uint32_t>(shared.size), false);
+    const uint32_t off = b.alloc(Hw::kSurf, Hw::kSurf, &q);
+    if (!q) return false;
+    Hw::storage(q, shared.gtt, static_cast<uint32_t>(shared.size));
+    b.state[st.bt / 4 + eu::kBtShared] = off;
+    return true;
 }
 
 // Workgroups first to first + count - 1 as a complete batch
@@ -57,7 +42,8 @@ bool emit_part(Device& d, Batch& b, const ComputeSetup& s, const ComputeThreads&
     uint32_t unused = 0;
     bool copied = false;
     if (!compute_surfaces<Hw>(b, s, st, unused, s.shared_bytes ? eu::kBtShared + 1 : 0)) return false;
-    if (!own_surfaces(b, s, st, r.scratch[kScratchShared])) return false;
+    if (!snb::unbound_surfaces(b, s.stage, p, st)) return false;
+    if (s.shared_bytes && !shared_surface(b, st, r.scratch[kScratchShared])) return false;
     if (!compute_payload(b, s, t, st.push, copied, [](Batch&, uint32_t, uint64_t) {}) || copied) return false; // GPU memory is pulled
 
     // Workgroups with a barrier or shared memory run in rounds, each has a barrier and a part of the memory for itself

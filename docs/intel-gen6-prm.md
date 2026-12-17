@@ -156,12 +156,12 @@ surface messages, byte scattered, scratch block, memory fence.
 
 | Question | Manual | Driver | Gap |
 |---|---|---|---|
-| Which stages may write | No restriction by stage found [inference from absence]. 3.3: "Prior to End of Thread with a URB_WRITE, the kernel must ensure all writes are complete by sending the final write as a committed write for all non-pixel shaders". V2P1 4.5 lists for the GS "data written to memory buffers via the DataPort" | compute only; stage.cc returns "stores of fragment shaders on this hardware generation" | **missing in VS, GS, PS** |
-| Atomics | 3.9.8: add, sub, inc, dec, min, max, signed min and max, exchange, compare and exchange, and, or, xor; 8 lanes; 32 bit | compute only | no float, no 64 bit in hardware |
+| Which stages may write | No restriction by stage found [inference from absence]. 3.3: "Prior to End of Thread with a URB_WRITE, the kernel must ensure all writes are complete by sending the final write as a committed write for all non-pixel shaders". V2P1 4.5 lists for the GS "data written to memory buffers via the DataPort" | compute and fragment shaders, no capability offers the latter yet | VS and GS: no extension of the HD 3000 needs them, their limits stay 0 |
+| Atomics | 3.9.8: add, sub, inc, dec, min, max, signed min and max, exchange, compare and exchange, and, or, xor; 8 lanes; 32 bit | same stages | no float, no 64 bit in hardware |
 | Ordering | 3.4: in order from the same thread | | no fence message; commit writes do it |
 | Image writes | 3.9.9.2.1: "101: SIMD8_IMAGE_WR: SIMD8 2D/3D Image Write ... [DevSNB Only]"; buffers to 8K elements; one layer per message; pixel shader threads only. From a compute thread it wrote nothing on the HD 3000 | raw writes, packed by the shader | formats converted by hardware possible |
 | Stores below 32 bits | no message | read, modify, write | none |
-| Helper pixels | R1.7 pixel mask, "not a duplicate of the Dispatch Mask"; scattered and atomic messages must use it | g1.7 used on newer generations | same method |
+| Helper pixels | R1.7 pixel mask, "not a duplicate of the Dispatch Mask"; scattered and atomic messages must use it | same | none |
 | Early depth | 7.5.2: on DevSNB+ "always enabled", no bit to turn it off | | see below the table |
 
 **Can the depth test be late?** The early test has no disable bit and is called "only a performance feature". Only a shader with
@@ -179,14 +179,15 @@ Measured on HD 3000 with a probe that offers stores, 1024 pixels with one store 
 | writes its own depth | 1024 | 1024 | 0 |
 | OpenGL asks for | 1024 | 1024 | 1024 |
 
-Plan, not built yet (`gfx_stores` is off on Gen6). Everything here is an [inference] from the table above:
+What follows from it [inference]. Built are the first two rows and the depth test, the others are a plan. Nothing offers stores in
+fragment shaders before all of it works:
 
 | Draw | What it takes |
 |---|---|
 | No depth or stencil test that can fail | nothing |
 | `early_fragment_tests` without `discard`, sample mask or alpha test | nothing, as far as measured; the manual does not promise the early test |
 | `early_fragment_tests` with one of these | two passes: first the shader, testing but not writing depth and stencil; then depth and stencil alone |
-| Depth test can fail | the shader writes its interpolated depth |
+| Depth test can fail | the shader writes its interpolated depth (`HwCaps::early_rejects`, `write_own_depth()` in gpu/core/shader) |
 | Stencil test can fail | first a pass over the pixels that fail: functions inverted, stencil kept, no depth test, no colour; then the normal draw |
 
 - The two passes of a stencil test run each fragment once, so what stores and atomics return may go into colour, depth or `discard`.
@@ -196,7 +197,8 @@ Plan, not built yet (`gfx_stores` is off on Gen6). Everything here is an [infere
 - With 4 samples, computed depth has restrictions on the dispatch width per pixel (V2P1 3DSTATE_WM), and the interpolated depth is
   one value for all samples. Such draws run per sample, which GL 4.6 allows (7.13.1: 1 to N invocations for N covered samples).
 - Computed Depth must be off without a depth buffer (V2P1 3DSTATE_WM).
-- The depth in the payload is the one of the fixed function to the last bit, measured with `dbits` (see intel-gen6.md).
+- The depth in the payload is the one of the fixed function to the last bit, measured with `dbits` for 24 and 32F bits (see
+  intel-gen6.md). 16 bits are not measured yet.
 
 **No fragment runs twice.** Neither kind of two passes repeats the shader, so a linked list per pixel or a counter that numbers
 the fragments gives colours that fit its stores:
@@ -222,7 +224,8 @@ tests off:
 
 **Helper and killed pixels.** The payload has the pixel mask twice. The first one "must not be modified by the Pixel Shader
 kernel"; the copy "can be modified as the pixel shader thread executes in order to turn off pixels based on kill instructions"
-(V2P1, pixel shader payload, R1.7). Stores have to take the copy as their execution mask.
+(V2P1, pixel shader payload, R1.7). A flag starts with the copy and loses the killed pixels, writes and atomics run where it is
+set. The shader runs without colour writes too (3DSTATE_WM, Thread Dispatch Enable).
 
 **Barriers.** What the manual says about the caches:
 
@@ -242,6 +245,10 @@ What follows from it [inference]:
 - `glMemoryBarrier()` takes two PIPE_CONTROL: one with bits 20 and 12, then one with the read caches that the barrier bits
   name. In a single one the read caches would be invalid before the writes are in memory. Bit 1 must not be in the first.
 - Between two draws that store to the same buffer without a barrier OpenGL promises no order, so nothing is needed.
+
+What the driver does: a draw that reads or writes a range which an open draw writes starts a batch, whether there was a barrier or
+not. Every batch starts with both PIPE_CONTROL (`emit_base()`), so `glMemoryBarrier()` needs nothing of its own. A pixel shader
+does not wait for its writes at the end, V4P1 3.3 asks for that of "all non-pixel shaders".
 
 ## Compute through the media pipeline (V2P2)
 
@@ -271,6 +278,7 @@ which the ring starts after a flush. The same serves indirect draws, whose comma
 | Vertex buffers | 33 buffers, 34 elements, pitch to 2048, step rate U32 | offered | none |
 | Instancing, base instance, base vertex | StartInstance and BaseVertex in 3DPRIMITIVE | offered | none |
 | Primitive restart | 2.2.1: only the largest index of the type; "DevSNB: N" for fans, quads, quad strips, polygons, line loops | other cases converted | none |
+| Edge flags | VERTEX_ELEMENT_STATE: "not supported for QUADLIST" | one polygon for each quad, indices by the CPU | none |
 | VUE size | 1.4.7: entry of 1 to 5 rows of 1024 bits | max_vs_rows 10 | none |
 | Constants | 3DSTATE_CONSTANT_*: four buffers, 1 to 3 with "GraphicsAddress[31:5]", buffer 0 by INSTPM; sum at most 32 registers in VS, 64 in GS and PS | copied by the CPU or pulled | **push from GPU memory** |
 | GS limits | 1024 primitives; stream output 3066 vertices per thread (V4P2 2.4.4.1) | 256 vertices | above GL's minimum |

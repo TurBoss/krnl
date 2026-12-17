@@ -7,7 +7,8 @@
 //   list: one "label<TAB>command" per line. outdir receives results.tsv and <n>.log for non-passing tests.
 //   The setup commands run whenever the machine has no /dev/fb0 (first connect, after a reboot).
 //   RSHD_PASSWORD overrides the default password "test". MAX_GPU_TEMP=<C> stops the run once the driver's
-//   gpu_temp= in /dev/fb0/ctl reaches it.
+//   gpu_temp= in /dev/fb0/ctl reaches it. PAUSE_TEMP=<C>:<C> waits at the first temperature of the sensor file
+//   TEMP_FILE (default /dev/hwmon/intel-temp) until the second one. RESUME=1 goes on with the tests that outdir lacks.
 //   The target has to run an INTERACTIVE=1 image: in a plain one the console shell exits after its self-tests
 //   and the kernel powers off when this session, the last client, ends.
 #include <netdb.h>
@@ -15,13 +16,16 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -140,6 +144,7 @@ std::string result_of(const std::string& out) {
 
 struct Draws {
     long hw = -1, sw = -1, temp = -1;
+    bool down = false; // an engine of intel-gen6
 };
 
 Draws draws(Shell& sh) {
@@ -151,7 +156,16 @@ Draws draws(Shell& sh) {
     if (w != std::string::npos) d.sw = std::atol(s.c_str() + w + 8);
     if (const size_t t = s.find("gpu_temp="); t != std::string::npos && std::isdigit(static_cast<unsigned char>(s[t + 9])))
         d.temp = std::atol(s.c_str() + t + 9);
+    d.down = s.find("cs=down") != std::string::npos;
     return d;
+}
+
+// The first temperature of a hwmon file, -1 without one
+long sensor(Shell& sh, const std::string& file) {
+    std::string s;
+    if (!sh.run("cat " + file, s, 10.0)) return -1;
+    const size_t t = s.find("type=temp value=");
+    return t == std::string::npos ? -1 : std::atol(s.c_str() + t + 16) / 1000;
 }
 
 } // namespace
@@ -170,8 +184,18 @@ int main(int argc, char** argv) {
     }
     const std::string dir = argv[3];
     std::filesystem::create_directories(dir);
-    std::ofstream tsv(dir + "/results.tsv");
+    const bool resume = std::getenv("RESUME") != nullptr;
+    std::set<std::string> have;
     std::map<std::string, int> count;
+    if (std::ifstream old(dir + "/results.tsv"); resume)
+        for (std::string line; std::getline(old, line);) {
+            const size_t a = line.find('\t'), b = line.find('\t', a + 1);
+            if (b != std::string::npos && have.insert(line.substr(0, a)).second) ++count[line.substr(a + 1, b - a - 1)];
+        }
+    std::ofstream tsv(dir + "/results.tsv", resume ? std::ios::app : std::ios::trunc);
+    const char *pause = std::getenv("PAUSE_TEMP"), *colon = pause ? std::strchr(pause, ':') : nullptr, *file = std::getenv("TEMP_FILE");
+    const long hot = colon ? std::atol(pause) : 0, cool = colon ? std::atol(colon + 1) : 0;
+    long top = 0;
 
     Shell sh(argv[1], std::vector<std::string>(argv + (argc > 5 ? 5 : argc), argv + argc));
     if (!sh.connect(120.0)) {
@@ -183,6 +207,7 @@ int main(int argc, char** argv) {
     const long limit = max_temp ? std::atol(max_temp) : 0;
     int rc = 0;
     for (size_t i = 0; i < tests.size(); ++i) {
+        if (have.count(tests[i].first)) continue;
         std::string out;
         const auto t0 = Clock::now();
         const bool done = sh.run(tests[i].second, out, timeout);
@@ -207,12 +232,31 @@ int main(int argc, char** argv) {
             std::printf("%s does not answer after test %zu\n", argv[1], i + 1);
             break;
         }
+        if (now.down) {
+            std::printf("an engine is down after test %zu: stopped\n", i + 1);
+            rc = 3;
+            break;
+        }
         if (limit > 0 && now.temp >= limit) {
             std::printf("GPU at %ld C after test %zu, MAX_GPU_TEMP %ld: stopped\n", now.temp, i + 1, limit);
             rc = 3;
             break;
         }
+        for (long limit_c = hot; hot;) {
+            const long t = sensor(sh, file ? file : "/dev/hwmon/intel-temp");
+            if (t < 0) {
+                std::printf("no temperature after test %zu: stopped\n", i + 1);
+                rc = 3;
+                break;
+            }
+            top = std::max(top, t);
+            if (t < limit_c) break;
+            limit_c = cool;
+            std::this_thread::sleep_for(std::chrono::seconds(3));
+        }
+        if (rc) break;
     }
+    if (hot) std::printf("hottest after a test: %ld C\n", top);
     std::printf("SUMMARY:");
     for (const auto& [k, v] : count) std::printf(" %s=%d", k.c_str(), v);
     std::printf(" total=%zu\n", tests.size());

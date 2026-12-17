@@ -108,10 +108,20 @@ void buffer_size(RENDER_SURFACE_STATE& r, uint32_t elements) {
     r.Width = n & 0x7f, r.Height = n >> 7 & 0x1fff, r.Depth = n >> 20 & 0x7f;
 }
 
+void raw_surface(uint32_t* p, uint64_t addr, uint32_t bytes, bool read_write) {
+    constexpr uint32_t kRgba32Float = 0, kVec4 = 16;
+    RENDER_SURFACE_STATE r;
+    r.SurfaceType = kSurftypeBuffer, r.SurfaceFormat = kRgba32Float, r.SurfaceBaseAddress = addr, r.SurfacePitch = kVec4 - 1;
+    r.RenderCacheReadWriteMode = read_write;
+    buffer_size(r, (bytes + kVec4 - 1) / kVec4);
+    r.pack(p);
+}
+
 } // namespace
 
 // V4P1 2.11.2.1.1. The shaders select the channels.
 void snb::fill_surface(uint32_t* p, const HwSurf& h, bool rt) {
+    constexpr uint32_t kMaxExtent = 512; // of the slices of a volume
     constexpr uint32_t kRgba8Unorm = 0xc7; // the only format of null surfaces
     RENDER_SURFACE_STATE r;
     r.SurfaceType = h.type;
@@ -139,18 +149,38 @@ void snb::fill_surface(uint32_t* p, const HwSurf& h, bool rt) {
     }
     r.MinimumArrayElement = h.layer, r.XOffset = h.x_off / 4, r.YOffset = h.y_off / 2;
     r.Depth = h.type == kSurftypeCube ? h.depth / 6 - 1 : (rt && h.volume ? h.volume : h.depth) - 1;
-    if (rt) r.MIPCountLOD = h.lod, r.RenderTargetViewExtent = h.depth - 1;
+    if (rt) r.MIPCountLOD = h.lod, r.RenderTargetViewExtent = (h.depth < kMaxExtent ? h.depth : kMaxExtent) - 1;
     else r.MIPCountLOD = h.levels - 1, r.SurfaceMinLOD = h.min_lod;
     r.pack(p);
 }
 
 // Pulled constants are fetched as vec4 elements (cg.h).
-void snb::fill_raw(uint32_t* p, uint64_t addr, uint32_t bytes) {
-    constexpr uint32_t kRgba32Float = 0, kVec4 = 16;
-    RENDER_SURFACE_STATE r;
-    r.SurfaceType = kSurftypeBuffer, r.SurfaceFormat = kRgba32Float, r.SurfaceBaseAddress = addr, r.SurfacePitch = kVec4 - 1;
-    buffer_size(r, (bytes + kVec4 - 1) / kVec4);
-    r.pack(p);
+void snb::fill_raw(uint32_t* p, uint64_t addr, uint32_t bytes) { raw_surface(p, addr, bytes, false); }
+
+// V4P1 3.9.3, 3.9.7: reads through the render cache need its read/write mode, which is reserved for the sampler (2.11.2.1.1)
+void snb::fill_storage(uint32_t* p, uint64_t addr, uint32_t bytes) { raw_surface(p, addr, bytes, true); }
+
+bool snb::unbound_surfaces(Batch& b, const StageBind& bind, const eu::Program& p, const StageState& st) {
+    uint32_t surface = 0; // one for all
+    const auto put = [&](uint32_t bti) {
+        uint32_t* q = nullptr;
+        if (!surface) {
+            const uint32_t none = b.alloc(16, 16, &q);
+            if (q) surface = b.alloc(Hw::kSurf, Hw::kSurf, &q);
+            if (!q) return false;
+            Hw::storage(q, none, 16), b.reloc_state(surface + Hw::kAddr);
+        }
+        b.state[st.bt / 4 + bti] = surface;
+        return true;
+    };
+    for (uint32_t k = 0; k < eu::kMaxBufs; ++k)
+        if (p.sbuf_mask >> k & 1 && !bind.buf[k].bytes && !put(eu::kBtBuf + k)) return false;
+    for (uint32_t k = eu::kBtImage; k < bind.image_end; ++k) {
+        bool bound = false;
+        for (const ImageSurf& i : bind.images) bound |= i.bti == k;
+        if (!bound && !put(k)) return false;
+    }
+    return true;
 }
 
 // The colour in every encoding a texel may have
@@ -159,7 +189,7 @@ uint32_t snb::border_color(Batch& b, const P::Sampler& s, const HwSurf&) {
 #define CHANNEL(c, v)                                                                                 \
     bc.BorderColorFloat##c = v, bc.BorderColorFloat16##c = gpu::sw::f2h(v);                           \
     bc.BorderColorUnorm##c = gpu::sw::unorm(v, 0xff), bc.BorderColorUnorm16##c = gpu::sw::unorm(v, 0xffff); \
-    bc.BorderColorSnorm16##c = static_cast<int32_t>(roundf_(clampf(v, -1.0f, 1.0f) * 32767.0f));      \
+    bc.BorderColorSnorm16##c = static_cast<int32_t>(roundf_(gpu::fmath::clamp(v, -1.0f, 1.0f) * 32767.0f));      \
     bc.BorderColorSnorm8##c = bc.BorderColorSnorm16##c >> 8
     CHANNEL(Red, s.border[0]);
     CHANNEL(Green, s.border[1]);
@@ -462,6 +492,7 @@ void emit_stream_index(Batch& b, const DrawSetup& s) {
 bool emit_tables(Batch& b, const DrawSetup& s, StageState st[3], uint32_t null_ss) {
     if (!stage_surfaces<Hw>(b, s, s.stage[0], s.vs->prog, null_ss, st[0]) ||
         !stage_surfaces<Hw>(b, s, s.stage[1], s.fs->prog, null_ss, st[1]) ||
+        !unbound_surfaces(b, s.stage[1], s.fs->prog, st[1]) ||
         (s.gs && !stage_surfaces<Hw>(b, s, *s.gs_stage, s.gs->prog, null_ss, st[2])) || !stream_surfaces(b, s, st[2]))
         return false;
     T3DSTATE_BINDING_TABLE_POINTERS bt;
@@ -512,7 +543,7 @@ bool emit_raster(Batch& b, const DrawSetup& s, const eu::Program& last, bool op)
     c.ClipEnable = c.GuardbandClipTestEnable = true, c.StatisticsEnable = s.statistics;
     c.APIMode = s.rs.flags & abi::kPipeRsClipHalfZ ? T3DSTATE_CLIP::APIMODE_D3D : T3DSTATE_CLIP::APIMODE_OGL;
     c.ViewportXYClipTestEnable = !points_or_lines(s), c.ViewportZClipTestEnable = !(s.rs.flags & abi::kPipeRsDepthClamp);
-    c.MinimumPointWidth = 0.125f, c.MaximumPointWidth = kMaxPointSize;
+    c.MinimumPointWidth = kMinPointSize, c.MaximumPointWidth = kMaxPointSize;
     c.UserClipDistanceClipTestEnableBitmask = s.rs.clip_mask & last.clip_mask;
     c.UserClipDistanceCullTestEnableBitmask = last.cull_mask;
     c.NonPerspectiveBarycentricEnable = (fs.bary_mask & kBaryNonPersp) != 0;
@@ -613,7 +644,7 @@ void emit_pixel(Device& d, Batch& b, const DrawSetup& s, const StageState& st, c
     if (fs.at_sample) x.PositionZWInterpolationMode = T3DSTATE_WM::INTERP_SAMPLE;
     x.oMaskPresenttoRenderTarget = fs.sample_mask;
     x.PixelShaderKillsPixel = fs.kills || a2c || fs.sample_mask;
-    x.ThreadDispatchEnable = writable || fs.writes_depth || x.PixelShaderKillsPixel;
+    x.ThreadDispatchEnable = writable || fs.writes_depth || x.PixelShaderKillsPixel || fs.stores;
     x.DualSourceBlendEnable = fs.dual_source && s.nrt && s.blend[0].enable && s.blend[0].dual_source();
     if (s.samples > 1) {
         if (s.rs.flags & abi::kPipeRsMultisample) x.MultisampleRasterizationMode = T3DSTATE_WM::MSRASTMODE_ON_PATTERN;
@@ -685,7 +716,7 @@ bool draw_at(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows& 
     StageState st[3]; // VS, PS, GS
 
     // binding tables first: their pointers are 64 KB offsets from the surface state base
-    st[0].nbt = bt_entries(vs, false, 0), st[1].nbt = bt_entries(s.fs->prog, true, s.nrt);
+    st[0].nbt = bt_entries(vs, false, 0), st[1].nbt = bt_entries(s.fs->prog, true, s.nrt, s.stage[1].image_end);
     if (s.gs) st[2].nbt = s.so.ndecl ? eu::kBtStream + s.so.ndecl : bt_entries(s.gs->prog, false, 0);
     for (StageState& x : st) {
         uint32_t* q = nullptr;
@@ -728,10 +759,14 @@ bool draw_at(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows& 
     T3DPRIMITIVE p;
     p.PrimitiveTopologyType = op ? kRectList : topology(s);
     p.VertexAccessType = s.draw.indexed ? T3DPRIMITIVE::RANDOM : T3DPRIMITIVE::SEQUENTIAL;
-    p.VertexCountPerInstance = s.draw.count, p.StartVertexLocation = s.draw.first;
     p.InstanceCount = s.draw.instances, p.StartInstanceLocation = s.draw.base_instance;
     p.BaseVertexLocation = s.draw.indexed ? s.draw.base_vertex : 0;
-    put_cmd(b, p);
+    const DrawPart all{s.draw.first, s.draw.count};
+    for (uint32_t i = 0; i < (s.parts ? s.parts : 1); ++i) {
+        const DrawPart& part = s.parts ? s.part[i] : all;
+        p.VertexCountPerInstance = part.count, p.StartVertexLocation = part.first;
+        put_cmd(b, p);
+    }
     store_counts(b, s, true, s.so_count ? s.so_count + 8 : 0);
     if (uncounted) no_depth_count(b, false);
     if (b.oom) return false;

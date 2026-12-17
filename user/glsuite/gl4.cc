@@ -798,6 +798,92 @@ void subroutines() {
     glDeleteProgram(p);
 }
 
+// Every primitive with restart indices against a draw for each run: pixels, then what a geometry shader gets
+void primitive_restart() {
+    static const GLuint index[] = {3, 9, 14, 6, 1, 99, 12, 2, 99, 99, 8, 15, 4, 10, 7, 0, 13, 5, 99, 11, 3, 6, 9, 14, 2, 8, 12, 1, 4, 99, 7, 5, 10, 0, 15, 13, 11};
+    constexpr GLsizei n = sizeof index / sizeof *index;
+    const GLuint flat = program("#version 130\nflat out vec4 c; void main() { int i = gl_VertexID; c = vec4(i & 3, i >> 2 & 3, i >> 1 & 3, 3) / 3 * 0.9 + 0.1;\n"
+                                "  gl_Position = vec4(vec2(i * 7 % 16, i * 11 % 17) / 8 - 1, 0, 1); }",
+                                "#version 130\nflat in vec4 c; out vec4 o; void main() { o = c; }");
+    GLuint ib, to, q;
+    glGenBuffers(1, &ib), glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ib), glGenBuffers(1, &to), glGenQueries(1, &q);
+    glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, to), glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, 4096, nullptr, GL_DYNAMIC_COPY);
+    static const GLenum type[] = {GL_UNSIGNED_BYTE, GL_UNSIGNED_SHORT, GL_UNSIGNED_INT};
+    // The indices with one of two restart indices, from the second one on
+    auto fill = [&](int size, GLuint cut) {
+        static GLubyte raw[(n + 1) * 4];
+        for (GLsizei i = 0; i < n; ++i) {
+            const GLuint v = index[i] == 99 ? cut : index[i];
+            const GLushort s = static_cast<GLushort>(v);
+            if (size == 1) raw[i + 1] = static_cast<GLubyte>(v);
+            else if (size == 2) memcpy(raw + (i + 1) * 2, &s, 2);
+            else memcpy(raw + (i + 1) * 4, &v, 4);
+        }
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, (n + 1) * size, raw, GL_DYNAMIC_DRAW), glPrimitiveRestartIndex(cut);
+    };
+    auto whole = [&](GLenum mode, int t) {
+        glEnable(GL_PRIMITIVE_RESTART), glDrawElements(mode, n, type[t], reinterpret_cast<const void*>(size_t{1} << t)), glDisable(GL_PRIMITIVE_RESTART);
+    };
+    auto runs = [&](GLenum mode, int t) {
+        for (GLsizei i = 0, at = 0; i <= n; ++i)
+            if (i == n || index[i] == 99) {
+                if (i > at) glDrawElements(mode, i - at, type[t], reinterpret_cast<const void*>(static_cast<size_t>(at + 1) << t));
+                at = i + 1;
+            }
+    };
+    auto each = [&](auto&& test) { // types, restart indices and provoking vertices
+        for (int k = 0; k < 12; ++k) {
+            const int t = k % 3, size = 1 << t;
+            fill(size, k / 3 & 1 ? 77 : size == 4 ? ~0u : (1u << 8 * size) - 1);
+            glProvokingVertexEXT(k / 6 ? GL_FIRST_VERTEX_CONVENTION : GL_LAST_VERTEX_CONVENTION);
+            test(t, k);
+        }
+    };
+    static Image want;
+    static const GLenum drawn[] = {GL_POINTS, GL_LINES, GL_LINE_LOOP, GL_LINE_STRIP, GL_TRIANGLES, GL_TRIANGLE_STRIP, GL_TRIANGLE_FAN, GL_QUADS, GL_QUAD_STRIP, GL_POLYGON};
+    for (const GLenum mode : drawn)
+        each([&](int t, int k) {
+            glUseProgram(flat), clear(), runs(mode, t), read(), memcpy(want, g_px, sizeof want);
+            clear(), whole(mode, t), read();
+            int bad = 0, lit = 0;
+            for (int i = 0; i < kN * kN * 4; ++i) bad += want[0][0][i] != g_px[0][0][i], lit += want[0][0][i] > 0;
+            if (bad || !lit) printf("  mode %x, case %d: %d of %d values differ\n", mode, k, bad, lit), g_ok = false;
+        });
+    static const struct {
+        const char* in;
+        GLenum mode[3];
+    } geometry[] = {{"points", {GL_POINTS}}, {"lines", {GL_LINES, GL_LINE_LOOP, GL_LINE_STRIP}}, {"triangles", {GL_TRIANGLES, GL_TRIANGLE_STRIP, GL_TRIANGLE_FAN}},
+                    {"lines_adjacency", {GL_LINES_ADJACENCY, GL_LINE_STRIP_ADJACENCY}}, {"triangles_adjacency", {GL_TRIANGLES_ADJACENCY, GL_TRIANGLE_STRIP_ADJACENCY}}};
+    glEnable(GL_RASTERIZER_DISCARD);
+    for (const auto& g : geometry) {
+        char src[512];
+        snprintf(src, sizeof src, "#version 150\nlayout(%s) in; layout(points, max_vertices = 1) out; flat in int v[]; flat out ivec4 a, b;\n"
+                 "void main() { a = b = ivec4(-1); for (int i = 0; i < v.length(); ++i) if (i < 4) a[i] = v[i]; else b[i - 4] = v[i];\n"
+                 "  b.w = gl_PrimitiveIDIn; gl_Position = vec4(0); EmitVertex(); }", g.in);
+        const GLuint p = glCreateProgram();
+        attach(p, GL_VERTEX_SHADER, "#version 150\nflat out int v; void main() { v = gl_VertexID; gl_Position = vec4(0); }"), attach(p, GL_GEOMETRY_SHADER, src);
+        const char* names[2] = {"a", "b"};
+        glTransformFeedbackVaryings(p, 2, names, GL_INTERLEAVED_ATTRIBS), link(p), glUseProgram(p);
+        for (size_t m = 0; m < 3 && (!m || g.mode[m]); ++m)
+            each([&](int t, int k) {
+                static GLint out[2][64][8];
+                GLuint made[2] = {};
+                for (int pass = 0; pass < 2; ++pass) {
+                    glBeginQuery(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, q), glBeginTransformFeedback(GL_POINTS);
+                    pass ? whole(g.mode[m], t) : runs(g.mode[m], t);
+                    glEndTransformFeedback(), glEndQuery(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN), glGetQueryObjectuiv(q, GL_QUERY_RESULT, &made[pass]);
+                    glGetBufferSubData(GL_TRANSFORM_FEEDBACK_BUFFER, 0, sizeof out[0], out[pass]);
+                }
+                int bad = made[0] != made[1];
+                for (GLuint i = 0; i < made[0] && i < 64; ++i) out[0][i][7] = static_cast<GLint>(i), bad += memcmp(out[0][i], out[1][i], sizeof out[0][i]) != 0;
+                if (bad || !made[0]) printf("  %s from mode %x, case %d: %d differ, %u of %u primitives\n", g.in, g.mode[m], k, bad, made[1], made[0]), g_ok = false;
+            });
+        glDeleteProgram(p);
+    }
+    glDisable(GL_RASTERIZER_DISCARD), glProvokingVertexEXT(GL_LAST_VERTEX_CONVENTION), glPrimitiveRestartIndex(0);
+    glDeleteBuffers(1, &ib), glDeleteBuffers(1, &to), glDeleteQueries(1, &q), glDeleteProgram(flat);
+}
+
 // State created, filled and read without a binding
 void direct_state() {
     static GLfloat texel[8][8][4];
@@ -870,6 +956,7 @@ void gl4_tests(void (*check)(const char* name, bool ok), bool (*skip)(const char
     run("GL_ARB_gpu_shader5", gpu_shader5);
     run("GL_ARB_shader_subroutine", subroutines);
     run("GL_ARB_direct_state_access", direct_state);
+    run("primitive restart", primitive_restart, "GL_ARB_framebuffer_object");
     glPopAttrib();
     glViewport(vp[0], vp[1], vp[2], vp[3]);
 }

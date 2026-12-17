@@ -469,8 +469,9 @@ bool color_sys_take(fb::FbDev* dev, abi::Fmt2d fmt, uint32_t w, uint32_t h, uint
     return dev->hw_sys_give(dev, off), false;
 }
 
-bool set_scanout(fb::FbDev* dev, uint32_t off, bool vsync) {
-    const bool ok = dev->hw_set_scanout && dev->hw_set_scanout(dev, off, vsync);
+bool set_scanout(fb::FbDev* dev, uint64_t at, bool vsync) {
+    const uint32_t off = static_cast<uint32_t>(at);
+    const bool ok = at < vram_total(dev) && dev->hw_set_scanout && dev->hw_set_scanout(dev, off, vsync); // no plane reads system pages
     if (ok) g_scanout = off, g_scanout_pitch = 0;
     return ok;
 }
@@ -611,7 +612,7 @@ bool g_hw3d_enabled = true;
 
 // Makes the display read a surface; false if it cannot
 bool show(fb::FbDev* dev, const SurfaceView& s, bool vsync) {
-    if (!s.color.tiling) return flippable(dev, s) && set_scanout(dev, static_cast<uint32_t>(s.vram_off), vsync);
+    if (!s.color.tiling) return flippable(dev, s) && set_scanout(dev, s.vram_off, vsync);
     if (!s.color.shows || s.width != dev->width || s.height < dev->height || !dev->color_show(dev, s.color, vsync)) return false;
     g_scanout = static_cast<uint32_t>(s.vram_off), g_scanout_pitch = s.color.pitch;
     return true;
@@ -1844,7 +1845,8 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
             gpusrv::vram_zero(dev, off, aligned);
         } else if (plain_color && !(req.flags & abi::kGemFlagScanout) && color_sys_take(dev, fmt, w, h, req.x, color, off)) {
             place_color(), bo.sys = true, warn_full(bo.alloc_sz);
-        } else if (uint8_t* cpu = nullptr; want_vram && (pipe_bo || depth) && dev->hw_sys_take && dev->hw_sys_take(dev, aligned, off, cpu)) {
+        } else if (uint8_t* cpu = nullptr; want_vram && (pipe_bo || depth || (plain_color && !(req.flags & abi::kGemFlagScanout))) &&
+                   dev->hw_sys_take && dev->hw_sys_take(dev, aligned, off, cpu)) {
             warn_full(aligned);
             bo.in_vram = bo.sys = true, bo.alloc = bo.vram_off = off, bo.alloc_sz = aligned;
             bo.pixels = reinterpret_cast<volatile uint32_t*>(cpu);

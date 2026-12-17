@@ -1969,11 +1969,12 @@ bool wrap_border(abi::PipeWrap w, bool linear) {
 uint32_t border_word(GcnDev* d, const P::Sampler& s) {
     const bool lin = s.min == abi::PipeFilter::kLinear || s.mag == abi::PipeFilter::kLinear;
     if (!wrap_border(s.wrap[0], lin) && !wrap_border(s.wrap[1], lin) && !wrap_border(s.wrap[2], lin)) return 0u;
-    const float* c = s.border;
-    if (c[0] == 0.0f && c[1] == 0.0f && c[2] == 0.0f && (c[3] == 0.0f || c[3] == 1.0f)) return c[3] == 0.0f ? 0u : 1u << 30;
-    if (c[0] == 1.0f && c[1] == 1.0f && c[2] == 1.0f && c[3] == 1.0f) return 2u << 30;
-    GcnBorder b;
-    for (uint32_t k = 0u; k < 4u; ++k) b.c[k] = f32_bits(c[k]);
+    constexpr uint32_t kOne = 0x3f800000u;
+    GcnBorder b; // compared as bits, integers may look like any float
+    static_assert(sizeof b.c == sizeof s.border);
+    __builtin_memcpy(b.c, s.border, sizeof b.c);
+    if (!(b.c[0] | b.c[1] | b.c[2]) && (!b.c[3] || b.c[3] == kOne)) return b.c[3] ? 1u << 30 : 0u;
+    if (b.c[0] == kOne && b.c[1] == kOne && b.c[2] == kOne && b.c[3] == kOne) return 2u << 30;
     uint32_t i = 0u;
     while (i < d->bc.size() && __builtin_memcmp(d->bc[i].c, b.c, sizeof b.c)) ++i;
     if (i == d->bc.size()) {

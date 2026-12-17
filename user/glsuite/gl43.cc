@@ -1376,6 +1376,89 @@ void stencil_texturing() {
     glDeleteFramebuffers(1, &f), glDeleteTextures(2, t), glDeleteProgram(stencil), glDeleteProgram(depth);
 }
 
+// Integer textures with a border colour: every texel up to the edge, and the colour outside
+void integer_border() {
+    GLuint p[2][2];
+    for (int sign = 0; sign < 2; ++sign)
+        for (int moved = 0; moved < 2; ++moved) {
+            char src[220];
+            snprintf(src, sizeof(src), "uniform %csampler2D t; uniform ivec4 base; out vec4 o; void main() { o = vec4(ivec4(textureOffset(t, gl_FragCoord.xy / 16.0 - 0.5, ivec2(%d, %d))) - base) / 255.0; }",
+                     sign ? 'i' : 'u', moved * 2, -moved);
+            p[sign][moved] = pipeline(nullptr, src);
+        }
+    static const struct {
+        GLenum ifmt, fmt;
+        bool sign;
+    } formats[] = {{GL_R8UI, GL_RED_INTEGER, false}, {GL_RG8I, GL_RG_INTEGER, true}, {GL_RGBA8UI, GL_RGBA_INTEGER, false}, {GL_R16UI, GL_RED_INTEGER, false},
+                   {GL_RGBA16I, GL_RGBA_INTEGER, true}, {GL_R32UI, GL_RED_INTEGER, false}, {GL_RG32I, GL_RG_INTEGER, true}, {GL_RGBA32UI, GL_RGBA_INTEGER, false}};
+    // As floats all but the first set would not be finite
+    static const GLint borders[][4] = {{90, 60, 30, 1}, {-1, -2, -3, -4}, {0x7f800001, 0x7fc00000, -0x7fffff, -0x800000}};
+    GLuint t;
+    glGenTextures(1, &t), glBindTexture(GL_TEXTURE_2D, t), nearest(GL_TEXTURE_2D);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER), glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER);
+    for (const auto& f : formats) for (int set = 0; set < 3; ++set) {
+        const bool wide = f.ifmt == GL_R32UI || f.ifmt == GL_RG32I || f.ifmt == GL_RGBA32UI;
+        if (!wide && (set == 2 || (set && !f.sign))) continue; // not a value of the format
+        const GLint* const border = borders[set];
+        GLint base[4];
+        for (int c = 0; c < 4; ++c) base[c] = set ? border[c] - 50 : 0;
+        glTexParameterIiv(GL_TEXTURE_2D, GL_TEXTURE_BORDER_COLOR, border);
+        const int n = f.fmt == GL_RED_INTEGER ? 1 : f.fmt == GL_RG_INTEGER ? 2 : 4;
+        static GLint texel[8 * 8 * 4];
+        for (int i = 0; i < 64 * n; ++i) texel[i] = base[i % n] + i % 100 + 10;
+        glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(f.ifmt), 8, 8, 0, f.fmt, f.sign ? GL_INT : GL_UNSIGNED_INT, texel);
+        for (int moved = 0; moved < 2; ++moved) {
+            glUseProgram(p[f.sign][moved]), glUniform4iv(glGetUniformLocation(p[f.sign][moved], "base"), 1, base), clear(), draw(), read();
+            int in = 0, out = 0, x0 = 0, y0 = 0;
+            for (int y = 0; y < kN; ++y)
+                for (int x = 0; x < kN; ++x) {
+                    const int tx = x / 2 - 4 + moved * 2, ty = y / 2 - 4 - moved;
+                    const bool inside = tx >= 0 && tx < 8 && ty >= 0 && ty < 8;
+                    for (int c = 0; c < n; ++c)
+                        if (!close(g_px[y][x][c] * 255, static_cast<float>((inside ? texel[(ty * 8 + tx) * n + c] : border[c]) - base[c]), 0.01f)) ++(inside ? in : out), x0 = x, y0 = y;
+                }
+            if (in || out) printf("  format %x, border %d, offset %d: %d values inside and %d outside are wrong, %d at %d, %d\n", f.ifmt, set, moved, in, out, static_cast<int>(g_px[y0][x0][0] * 255), x0, y0), g_ok = false;
+        }
+    }
+    glDeleteTextures(1, &t), glDeleteProgram(p[0][0]), glDeleteProgram(p[0][1]), glDeleteProgram(p[1][0]), glDeleteProgram(p[1][1]);
+}
+
+// Layers with the stencil attached alone, cleared, drawn and cleared together
+void stencil_layers() {
+    const GLuint show = pipeline(nullptr, "uniform usampler2DArray t; uniform int at; out vec4 o; void main() { o = vec4(float(texture(t, vec3(gl_FragCoord.xy / 32.0, at)))) / 255.0; }");
+    const GLuint flat = pipeline(nullptr, "out vec4 o; void main() { o = vec4(1); }");
+    constexpr int kLayers = 6;
+    GLuint t, f;
+    GLint old = 0;
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &old);
+    for (int k = 0; k < 6; ++k) {
+        const int way = k % 3;
+        glGenTextures(1, &t), glBindTexture(GL_TEXTURE_2D_ARRAY, t);
+        if (k < 3) nearest(GL_TEXTURE_2D_ARRAY); // else with room for the other levels
+        glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_DEPTH24_STENCIL8, kN, kN, kLayers, 0, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, nullptr);
+        glGenFramebuffers(1, &f), glBindFramebuffer(GL_FRAMEBUFFER, f), glDrawBuffer(GL_NONE), glReadBuffer(GL_NONE);
+        for (int i = 0; i < (way == 2 ? 1 : kLayers); ++i) {
+            if (way == 2) glFramebufferTexture(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, t, 0);
+            else glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, t, 0, i);
+            that(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "framebuffer incomplete");
+            if (way != 1) glClearStencil(40 + i * 30), glClear(GL_STENCIL_BUFFER_BIT);
+            else glEnable(GL_STENCIL_TEST), glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE), glStencilFunc(GL_ALWAYS, 40 + i * 30, 255), glUseProgram(flat), draw();
+            glDisable(GL_STENCIL_TEST);
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(old)), glUseProgram(show), nearest(GL_TEXTURE_2D_ARRAY);
+        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_DEPTH_STENCIL_TEXTURE_MODE, GL_STENCIL_INDEX);
+        for (int i = 0; i < 2 * kLayers; ++i) {
+            static const GLenum axes[] = {GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T, GL_TEXTURE_WRAP_R};
+            for (const GLenum axis : axes)
+                glTexParameteri(GL_TEXTURE_2D_ARRAY, axis, i < kLayers ? GL_CLAMP_TO_EDGE : GL_CLAMP_TO_BORDER);
+            glUniform1i(glGetUniformLocation(show, "at"), i % kLayers), clear(), draw(), read();
+            for (int c = 0; c < 4; ++c) expect(c % 2 * 24 + 3, c / 2 * 24 + 5, static_cast<float>(40 + (way == 2 ? 0 : i % kLayers * 30)) / 255, static_cast<float>(40 + (way == 2 ? 0 : i % kLayers * 30)) / 255, static_cast<float>(40 + (way == 2 ? 0 : i % kLayers * 30)) / 255, 1e-4f);
+        }
+        glDeleteFramebuffers(1, &f), glDeleteTextures(1, &t);
+    }
+    glClearStencil(0), glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP), glDeleteProgram(show), glDeleteProgram(flat);
+}
+
 // A stencil view shows what clears, draws, blits and uploads wrote since it was last sampled, on levels, layers and samples
 void stencil_updates() {
     const GLuint show = pipeline(nullptr, "uniform usampler2DArray t; uniform ivec2 at; out vec4 o; void main() { o = vec4(texelFetch(t, ivec3(gl_FragCoord.xy, at.x), at.y).x, 0, 0, 255) / 255.0; }");
@@ -2126,6 +2209,8 @@ constexpr Test kTests[] = {
     {"depth_samples", depth_samples, {"GL_ARB_texture_multisample"}},
     {"one_sample_mask", one_sample, {"GL_ARB_texture_multisample"}},
     {"stencil_texturing", stencil_texturing, {"GL_ARB_stencil_texturing", "GL_ARB_texture_storage"}},
+    {"integer_border", integer_border, {"GL_EXT_texture_integer"}},
+    {"stencil_layers", stencil_layers, {"GL_ARB_stencil_texturing"}},
     {"stencil_updates", stencil_updates, {"GL_ARB_stencil_texturing"}},
     {"wide_samples_4", wide_samples_4, {"GL_ARB_texture_multisample", "GL_ARB_texture_storage"}},
     {"wide_samples_8", wide_samples_8, {"GL_ARB_texture_multisample", "GL_ARB_texture_storage"}},

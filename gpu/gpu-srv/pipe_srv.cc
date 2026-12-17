@@ -2292,7 +2292,8 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, FileId file, const uint8_t* cm
         s.max_lod = clampf(argf(11), -1000.0f, 1000.0f);
         s.max_aniso = arg(12) < 1 ? 1 : (arg(12) > 16 ? 16 : arg(12));
         s.compare = arg(13);
-        for (uint32_t k = 0; k < 4; ++k) s.border[k] = finite(argf(14 + k)) ? argf(14 + k) : 0.0f;
+        const uint32_t border[4] = {arg(14), arg(15), arg(16), arg(17)};
+        __builtin_memcpy(s.border, border, sizeof(border));
         if (need(19) && (arg(18) & ~(abi::kPipeSamplerUnnormalized | abi::kPipeSamplerCubeFaces))) return abi::kErrInval;
         s.cube_faces = need(19) && (arg(18) & abi::kPipeSamplerCubeFaces);
         s.unnormalized = need(19) && (arg(18) & abi::kPipeSamplerUnnormalized);
