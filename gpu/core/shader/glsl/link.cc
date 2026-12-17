@@ -1083,6 +1083,10 @@ void Linker::connect(uint32_t a, uint32_t b, bool patch) {
             links[a][v].slot = next++;
             if (read) links[b][i].slot = links[a][v].slot;
         }
+    } else if (control) {
+        // Patch slots of gl_BoundingBox, which only the control shader's invocations read
+        const uint32_t v = find_bi(pr, Bi::kBoundingBox, from);
+        if (v != kNone && (use[a][v].flags & kSymUsed)) links[a][v].slot = next, next += slots(pr, pr.syms[v].type);
     }
     const uint32_t user = next;
     const bool open = open_out(a, b), open_b = open_in(a);

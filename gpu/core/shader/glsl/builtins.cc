@@ -749,6 +749,7 @@ constexpr BiVar kBiVars[] = {
     {"gl_TessCoord", Bi::kTessCoord, bTe, 0, true},
     {"gl_TessLevelOuter", Bi::kTessOuter, bTc | bTe, 0, true}, // outputs of control shaders are not read-only
     {"gl_TessLevelInner", Bi::kTessInner, bTc | bTe, 0, true},
+    {"gl_BoundingBox", Bi::kBoundingBox, bTc, 0, false},
     {"gl_NumWorkGroups", Bi::kNumGroups, bCs, 0, true},
     {"gl_WorkGroupSize", Bi::kGroupSize, bCs, 0, true},
     {"gl_WorkGroupID", Bi::kGroupId, bCs, 0, true},
