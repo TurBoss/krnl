@@ -5729,15 +5729,27 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 out += g_boot->modules[i].name;
             }
         } else if (fd.server_fid == 7) { // /
-            out += "boot/ dev/ etc/ ";
+            static constexpr const char* kRootDirs[] = {"boot", "dev", "etc", "net", "proc", "srv", "tmp"};
+            for (const char* name : kRootDirs) {
+                if (!out.empty()) out += ' ';
+                out += name;
+                out += '/';
+            }
             for (size_t i = 0; i < g_services.size(); ++i) {
                 const ServiceEndpoint& svc = g_services[i];
-                if (svc.active && svc.is_prefix && str_eq(svc.path.data(), svc.path.size(), "/ext2")) {
-                    out += "ext2/ ";
-                    break;
-                }
+                if (!svc.active || !svc.is_prefix || svc.path.size() <= 1) continue;
+                const char* name = svc.path.data() + 1;
+                const size_t len = svc.path.size() - 1;
+                size_t pos = 0;
+                while (pos < len && name[pos] != '/') ++pos;
+                if (pos != len) continue;
+                bool listed = false;
+                for (const char* builtin : kRootDirs) listed |= str_eq(name, len, builtin);
+                if (listed) continue;
+                out += ' ';
+                out += name;
+                out += '/';
             }
-            out += "net/ proc/ srv/ tmp/";
         } else if (fd.server_fid == 8) { // /srv
             static constexpr const char* kSrvNames[] = {"cons", "blk", "ext2", "net", "tmpfs", "svc"};
             bool first = true;
