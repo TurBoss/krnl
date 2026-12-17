@@ -149,6 +149,9 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
     ("blit between integer and other formats").
   - sRGB decodes in the T# and encodes in the CB. Unscaled copies within one sRGB format use UNORM
     views on both sides, so the words are kept.
+  - Linear targets need a pitch of a multiple of max(8, 64 / bpe) pixels for the CB (AddrLib's
+    linear alignment). Other pitches, such as GL's readback rows 3 texels wide, draw into staging
+    rows in the vertex pool, and CP DMA then copies those rows to the destination.
 - **Integer gathers:** GFX6-8 gather integer texels from a footprint half a texel up and to the right.
   The coordinates move back by -0.5 / size of the base level (from the T#), or by -0.5 for rectangles
   and unnormalized samplers (FORCE_UNNORMALIZED, read from the S# in the shader).
