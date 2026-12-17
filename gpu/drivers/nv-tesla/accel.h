@@ -109,6 +109,10 @@ struct Prog {
     bool img_shell = false, img_failed = false;
     G80ImgFmt img_key[32] = {}; // per IR image unit
     gpu::Vec<Prog*> img_variants;
+    // Fragment programs with colour results clamped per render target (blend shadows):
+    // clamp_unorm | clamp_snorm << 8 | broadcast targets << 16
+    uint32_t clamp_key = 0;
+    gpu::Vec<Prog*> clamp_variants;
 };
 
 // Zeta surface: a block-linear Z24S8 copy (storage type 0x20) of a pitch Z24S8 gpu-srv BO. The BO stays the

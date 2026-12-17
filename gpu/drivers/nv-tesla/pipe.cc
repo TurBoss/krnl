@@ -263,7 +263,7 @@ G80ImgFmt img_fmt(PipeFmt f) {
     return r;
 }
 
-Prog* prog_create(Device& d, const S::Module& in, uint32_t targets = 1, const G80ImgFmt* img = nullptr) {
+Prog* prog_create(Device& d, const S::Module& in, uint32_t targets = 1, const G80ImgFmt* img = nullptr, uint32_t clamp = 0) {
     const bool cs = in.stage == S::Stage::kCompute;
     if (cs && !d.accel->cp_ok) return no(d, "compute init"), nullptr;
     Prog* pr = gpu::make<Prog>();
@@ -281,6 +281,7 @@ Prog* prog_create(Device& d, const S::Module& in, uint32_t targets = 1, const G8
     o.max_local_bytes = kG80LocalMax;
     o.color0_broadcast = pr->color0_all = m.stage == S::Stage::kFragment && m.color0_all;
     o.targets = targets;
+    o.clamp_unorm = static_cast<uint8_t>(clamp), o.clamp_snorm = static_cast<uint8_t>(clamp >> 8);
     if (cs) {
         // Striped $r: a register of a warp takes half a 64-word group (envytools mp.xml LOC0), two warps share
         // one, so a block needs ceil(warps / 2) * REG_ALLOC_TEMP groups of 128 (8192 registers, 256 from GT200)
@@ -479,6 +480,24 @@ bool resident(Device& d, const Prog* p) {
     PipeCtx& c = ctx(d);
     if (c.code_epoch != d.accel->code_epoch) c.code_epoch = d.accel->code_epoch, c.last_vp = c.last_fp = c.last_gp = nullptr;
     return true;
+}
+
+// The draw's fragment program with the colour results of the targets in clamp clamped (clamp_key), built on first use
+Prog* fp_clamped(Device& d, const P::State& st, uint32_t clamp) {
+    Prog* fp = st.fs ? prog(st.fs) : nullptr;
+    if (!fp || !st.fs_ir) return nullptr;
+    const uint32_t targets = fp->color0_all && st.ncolor > 1 ? st.ncolor : 1, key = clamp | targets << 16;
+    for (Prog* v : fp->clamp_variants)
+        if (v->clamp_key == key) return v;
+    Prog* v = prog_create(d, *st.fs_ir, targets, nullptr, clamp);
+    if (!v) return nullptr;
+    v->clamp_key = key, v->color0_all = false;
+    if (!fp->clamp_variants.push(v)) {
+        code_free(d, *v);
+        gpu::destroy(v);
+        return nullptr;
+    }
+    return v;
 }
 
 const Prog* fp_for(Device& d, const P::State& st) {
@@ -3039,10 +3058,22 @@ bool draw_shadowed(FbDev* self, const P::State& st, const P::Draw& dr, uint32_t 
         ss.blend[i].color_mask &= static_cast<uint8_t>((1u << fi.comps) - 1); // missing components stay 0, 0, 1
         snorm_only = snorm_only && fi.kind == P::kSnorm;
     }
-    // fixed-point targets clamp the constant and the source colour before blending; snorm sources stay unclamped
+    // fixed-point targets clamp the constant and the source colour before blending (GL 4.6 section 17.3.6.1):
+    // FRAG_COLOR_CLAMP to [0, 1] for unorm targets only, else the program clamps per target
     const float lo = snorm_only ? -1.0f : 0.0f;
     for (float& v : ss.blend_color) v = v < lo ? lo : v > 1.0f ? 1.0f : v;
-    if (all_unorm) ss.rs.flags |= abi::kPipeRsClampFragColor;
+    if (all_unorm) {
+        ss.rs.flags |= abi::kPipeRsClampFragColor;
+    } else if (st.fs) {
+        uint32_t clamp = 0;
+        for (uint32_t m = mask; m; m &= m - 1) {
+            const auto i = static_cast<uint32_t>(__builtin_ctz(m));
+            clamp |= (P::fmt_info(st.color[i].fmt).kind == P::kSnorm ? 0x100u : 1u) << i;
+        }
+        Prog* v = fp_clamped(d, st, clamp);
+        if (!v) return no(d, "clamped fragment program");
+        ss.fs = reinterpret_cast<P::Shader*>(v);
+    }
     if (!pipe_draw(self, ss, dr)) return false;
     for (uint32_t m = mask; m; m &= m - 1) {
         const auto i = static_cast<uint32_t>(__builtin_ctz(m));
@@ -3666,6 +3697,11 @@ void shader_destroy(FbDev* self, P::Shader* sh) {
     Prog* p = prog(sh);
     if (!p) return;
     for (Prog* v : p->img_variants) {
+        code_free(d, *v);
+        gpu::destroy(v);
+    }
+    for (Prog* v : p->clamp_variants) {
+        if (c.last_fp == v) c.valid = false, c.last_vp = c.last_fp = c.last_gp = nullptr;
         code_free(d, *v);
         gpu::destroy(v);
     }
